@@ -1,0 +1,980 @@
+// sqlsh_parse: SQL lexer and recursive-descent parser for sqlsh.
+//
+// Supports WITH [RECURSIVE] CTEs, UNION [ALL], FROM-first queries, and
+// flexible SELECT placement (start, middle, end, or omitted for SELECT *).
+
+import "strings"
+import "./sqlsh_ast"
+
+type Val = sqlsh_ast.Val
+type Expr = sqlsh_ast.Expr
+type BinOp = sqlsh_ast.BinOp
+type UnOp = sqlsh_ast.UnOp
+type WhenBranch = sqlsh_ast.WhenBranch
+type SelectItem = sqlsh_ast.SelectItem
+type SourceSpec = sqlsh_ast.SourceSpec
+type FromItem = sqlsh_ast.FromItem
+type JoinKind = sqlsh_ast.JoinKind
+type JoinItem = sqlsh_ast.JoinItem
+type OrderItem = sqlsh_ast.OrderItem
+type QueryBlock = sqlsh_ast.QueryBlock
+type Cte = sqlsh_ast.Cte
+type SetOp = sqlsh_ast.SetOp
+type QueryTail = sqlsh_ast.QueryTail
+type Query = sqlsh_ast.Query
+type Stmt = sqlsh_ast.Stmt
+
+type TokKind = value closed {
+    Eof
+    Ident
+    Str
+    Int
+    Float
+    Sym
+}
+
+type Tok = record {
+    kind: TokKind
+    text: str
+    upper: str
+    pos: int
+}
+
+fn isAlpha(c: byte): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn isDigit(c: byte): bool {
+    return c >= '0' && c <= '9'
+}
+
+fn isIdentCont(c: byte): bool {
+    return isAlpha(c) || isDigit(c)
+}
+
+fn tokenize(src: &str): Result[[]Tok, str] {
+    var toks: []Tok = []
+    let n = len(src)
+    var i = 0
+    while i < n {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        // Line comment --
+        if c == '-' && i + 1 < n && src[i + 1] == '-' {
+            i += 2
+            while i < n && src[i] != '\n' { i += 1 }
+            continue
+        }
+        // Block comment /* ... */
+        if c == '/' && i + 1 < n && src[i + 1] == '*' {
+            i += 2
+            var done = false
+            while i + 1 < n {
+                if src[i] == '*' && src[i + 1] == '/' {
+                    i += 2
+                    done = true
+                    break
+                }
+                i += 1
+            }
+            if !done { return Err("unterminated block comment") }
+            continue
+        }
+        // Single-quoted string '...'
+        if c == '\'' {
+            let start = i
+            i += 1
+            var buf = ""
+            var done = false
+            while i < n {
+                if src[i] == '\'' {
+                    if i + 1 < n && src[i + 1] == '\'' {
+                        buf.addByte('\'')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    done = true
+                    break
+                }
+                buf.addByte(src[i])
+                i += 1
+            }
+            if !done { return Err("unterminated string literal at offset " + start.toStr()) }
+            append(mut &toks, Tok{kind: TokKind.Str, text: buf, upper: "", pos: start})
+            continue
+        }
+        // Quoted identifier "..." or `...`
+        if c == '"' || c == '`' {
+            let q = c
+            let start = i
+            i += 1
+            var buf = ""
+            var done = false
+            while i < n {
+                if src[i] == q {
+                    if i + 1 < n && src[i + 1] == q {
+                        buf.addByte(q)
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    done = true
+                    break
+                }
+                buf.addByte(src[i])
+                i += 1
+            }
+            if !done { return Err("unterminated quoted identifier at offset " + start.toStr()) }
+            // Mark quoted identifiers with empty upper so keywords inside quotes work as identifiers
+            append(mut &toks, Tok{kind: TokKind.Ident, text: buf, upper: "", pos: start})
+            continue
+        }
+        // Numbers
+        if isDigit(c) {
+            let start = i
+            var isFloat = false
+            while i < n && isDigit(src[i]) { i += 1 }
+            if i < n && src[i] == '.' && i + 1 < n && isDigit(src[i + 1]) {
+                isFloat = true
+                i += 1
+                while i < n && isDigit(src[i]) { i += 1 }
+            }
+            if i < n && (src[i] == 'e' || src[i] == 'E') {
+                isFloat = true
+                i += 1
+                if i < n && (src[i] == '+' || src[i] == '-') { i += 1 }
+                if i >= n || !isDigit(src[i]) {
+                    return Err("invalid exponent in number at offset " + start.toStr())
+                }
+                while i < n && isDigit(src[i]) { i += 1 }
+            }
+            let raw = src[start..i].clone()
+            append(mut &toks, Tok{
+                kind: if isFloat { TokKind.Float } else { TokKind.Int },
+                text: raw,
+                upper: "",
+                pos: start
+            })
+            continue
+        }
+        // Identifiers / keywords
+        if isAlpha(c) {
+            let start = i
+            i += 1
+            while i < n && isIdentCont(src[i]) { i += 1 }
+            let raw = src[start..i].clone()
+            let up = strings.toUpperAscii(&raw)
+            append(mut &toks, Tok{kind: TokKind.Ident, text: raw, upper: up, pos: start})
+            continue
+        }
+        // Multi-char operators
+        let start = i
+        if i + 2 < n && src[i..i + 3] == "!~*" {
+            append(mut &toks, Tok{kind: TokKind.Sym, text: "!~*", upper: "!~*", pos: start})
+            i += 3
+            continue
+        }
+        if i + 1 < n {
+            let two = src[i..i + 2]
+            if two == "<=" || two == ">=" || two == "<>" || two == "!=" ||
+               two == "==" || two == "||" || two == "::" || two == "~*" || two == "!~" {
+                append(mut &toks, Tok{kind: TokKind.Sym, text: two.clone(), upper: two.clone(), pos: start})
+                i += 2
+                continue
+            }
+        }
+        // Single-char symbols
+        if c == '(' || c == ')' || c == ',' || c == '.' || c == ';' ||
+           c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
+           c == '=' || c == '<' || c == '>' || c == '~' {
+            let s = src[i..i + 1].clone()
+            append(mut &toks, Tok{kind: TokKind.Sym, text: s, upper: s.clone(), pos: start})
+            i += 1
+            continue
+        }
+        return Err("unexpected character '" + src[i..i + 1] + "' at offset " + start.toStr())
+    }
+    append(mut &toks, Tok{kind: TokKind.Eof, text: "", upper: "", pos: n})
+    return Ok(toks)
+}
+
+fn isReservedClauseOrOp(up: &str): bool {
+    return up == "SELECT" || up == "FROM" || up == "WHERE" || up == "GROUP" ||
+           up == "HAVING" || up == "ORDER" || up == "LIMIT" || up == "OFFSET" ||
+           up == "JOIN" || up == "INNER" || up == "LEFT" || up == "OUTER" ||
+           up == "CROSS" || up == "ON" || up == "UNION" || up == "INTERSECT" ||
+           up == "EXCEPT" || up == "AS" || up == "WITH" || up == "BY" ||
+           up == "AND" || up == "OR" || up == "NOT" || up == "IS" ||
+           up == "IN" || up == "LIKE" || up == "ILIKE" || up == "BETWEEN" ||
+           up == "CASE" || up == "WHEN" || up == "THEN" || up == "ELSE" ||
+           up == "END" || up == "EXISTS" || up == "NULL" || up == "TRUE" ||
+           up == "FALSE" || up == "DISTINCT" || up == "ASC" || up == "DESC" ||
+           up == "NULLS" || up == "FIRST" || up == "LAST" || up == "ALL" ||
+           up == "RECURSIVE" || up == "LET"
+}
+
+type Parser = record {
+    toks: []Tok
+    pos: int
+}
+
+fn (p: &Parser) peek(): &Tok {
+    if p.pos >= len(p.toks) { return &p.toks[len(p.toks) - 1] }
+    return &p.toks[p.pos]
+}
+
+fn (p: &Parser) peekAt(off: int): &Tok {
+    let idx = p.pos + off
+    if idx < 0 || idx >= len(p.toks) { return &p.toks[len(p.toks) - 1] }
+    return &p.toks[idx]
+}
+
+fn (p: &Parser) atEof(): bool {
+    match p.peek().kind {
+        TokKind.Eof { return true }
+        else { return false }
+    }
+}
+
+fn (p: &Parser) isKw(kw: &str): bool {
+    let t = p.peek()
+    match t.kind {
+        TokKind.Ident { return t.upper == kw }
+        else { return false }
+    }
+}
+
+fn (p: &Parser) isKwAt(off: int, kw: &str): bool {
+    let t = p.peekAt(off)
+    match t.kind {
+        TokKind.Ident { return t.upper == kw }
+        else { return false }
+    }
+}
+
+fn (p: &Parser) isSym(s: &str): bool {
+    let t = p.peek()
+    match t.kind {
+        TokKind.Sym { return t.text == s }
+        else { return false }
+    }
+}
+
+fn (p: mut &Parser) bump(): Tok {
+    let t = p.peek()
+    let out = Tok{kind: t.kind, text: t.text.clone(), upper: t.upper.clone(), pos: t.pos}
+    if p.pos + 1 < len(p.toks) { p.pos += 1 }
+    return out
+}
+
+fn (p: mut &Parser) eatKw(kw: &str): bool {
+    if p.isKw(kw) {
+        p.bump()
+        return true
+    }
+    return false
+}
+
+fn (p: mut &Parser) eatSym(s: &str): bool {
+    if p.isSym(s) {
+        p.bump()
+        return true
+    }
+    return false
+}
+
+fn (p: mut &Parser) expectKw(kw: &str): Result[Unit, str] {
+    if p.eatKw(kw) { return Ok(Unit{}) }
+    return Err("expected " + kw + " near '" + p.peek().text + "'")
+}
+
+fn (p: mut &Parser) expectSym(s: &str): Result[Unit, str] {
+    if p.eatSym(s) { return Ok(Unit{}) }
+    return Err("expected '" + s + "' near '" + p.peek().text + "'")
+}
+
+fn (p: mut &Parser) expectIdent(): Result[str, str] {
+    let t = p.peek()
+    match t.kind {
+        TokKind.Ident {
+            let name = t.text.clone()
+            p.bump()
+            return Ok(name)
+        }
+        else { return Err("expected identifier near '" + t.text + "'") }
+    }
+}
+
+fn (p: &Parser) isAliasIdent(): bool {
+    let t = p.peek()
+    match t.kind {
+        TokKind.Ident {
+            if len(t.upper) == 0 { return true }
+            return !isReservedClauseOrOp(&t.upper)
+        }
+        else { return false }
+    }
+}
+
+fn (p: mut &Parser) parseOptAlias(): Result[str, str] {
+    if p.eatKw("AS") {
+        let t = p.peek()
+        match t.kind {
+            TokKind.Ident {
+                let name = t.text.clone()
+                p.bump()
+                return Ok(name)
+            }
+            TokKind.Str {
+                let name = t.text.clone()
+                p.bump()
+                return Ok(name)
+            }
+            else { return Err("expected alias after AS near '" + t.text + "'") }
+        }
+    }
+    if p.isAliasIdent() {
+        return Ok(p.bump().text)
+    }
+    return Ok("")
+}
+
+// ---------------------------------------------------------------- expressions
+
+fn (p: mut &Parser) parseExpr(): Result[Expr, str] {
+    return p.parseOr()
+}
+
+fn (p: mut &Parser) parseOr(): Result[Expr, str] {
+    var left = try p.parseAnd()
+    while p.eatKw("OR") {
+        let right = try p.parseAnd()
+        left = Expr.Binary{op: BinOp.Or, left: left, right: right}
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseAnd(): Result[Expr, str] {
+    var left = try p.parseNot()
+    while p.eatKw("AND") {
+        let right = try p.parseNot()
+        left = Expr.Binary{op: BinOp.And, left: left, right: right}
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseNot(): Result[Expr, str] {
+    if p.eatKw("NOT") {
+        let inner = try p.parseNot()
+        return Ok(Expr.Unary{op: UnOp.Not, expr: inner})
+    }
+    return p.parseCompare()
+}
+
+fn (p: mut &Parser) parseCompare(): Result[Expr, str] {
+    var left = try p.parseConcat()
+    while true {
+        if p.eatKw("IS") {
+            let neg = p.eatKw("NOT")
+            try p.expectKw("NULL")
+            left = Expr.IsNull{expr: left, negated: neg}
+            continue
+        }
+        var neg = false
+        if p.isKw("NOT") && (p.isKwAt(1, "IN") || p.isKwAt(1, "LIKE") || p.isKwAt(1, "ILIKE") || p.isKwAt(1, "BETWEEN")) {
+            p.bump()
+            neg = true
+        }
+        if p.eatKw("IN") {
+            try p.expectSym("(")
+            if p.isKw("SELECT") || p.isKw("FROM") || p.isKw("WITH") {
+                let sub = try p.parseQuery()
+                try p.expectSym(")")
+                left = Expr.InSub{expr: left, sub: sub, negated: neg}
+            } else {
+                var items: []Expr = []
+                if !p.isSym(")") {
+                    while true {
+                        append(mut &items, try p.parseExpr())
+                        if !p.eatSym(",") { break }
+                    }
+                }
+                try p.expectSym(")")
+                left = Expr.InList{expr: left, items: items, negated: neg}
+            }
+            continue
+        }
+        if p.eatKw("BETWEEN") {
+            let lo = try p.parseConcat()
+            try p.expectKw("AND")
+            let hi = try p.parseConcat()
+            left = Expr.Between{expr: left, lo: lo, hi: hi, negated: neg}
+            continue
+        }
+        if p.eatKw("LIKE") {
+            let pat = try p.parseConcat()
+            let cmp = Expr.Binary{op: BinOp.Like, left: left, right: pat}
+            left = if neg { Expr.Unary{op: UnOp.Not, expr: cmp} } else { cmp }
+            continue
+        }
+        if p.eatKw("ILIKE") {
+            let pat = try p.parseConcat()
+            let cmp = Expr.Binary{op: BinOp.ILike, left: left, right: pat}
+            left = if neg { Expr.Unary{op: UnOp.Not, expr: cmp} } else { cmp }
+            continue
+        }
+        if p.eatSym("=") || p.eatSym("==") {
+            let right = try p.parseConcat()
+            left = Expr.Binary{op: BinOp.Eq, left: left, right: right}
+            continue
+        }
+        if p.eatSym("!=") || p.eatSym("<>") {
+            let right = try p.parseConcat()
+            left = Expr.Binary{op: BinOp.Ne, left: left, right: right}
+            continue
+        }
+        if p.eatSym("<") {
+            let right = try p.parseConcat()
+            left = Expr.Binary{op: BinOp.Lt, left: left, right: right}
+            continue
+        }
+        if p.eatSym("<=") {
+            let right = try p.parseConcat()
+            left = Expr.Binary{op: BinOp.Le, left: left, right: right}
+            continue
+        }
+        if p.eatSym(">") {
+            let right = try p.parseConcat()
+            left = Expr.Binary{op: BinOp.Gt, left: left, right: right}
+            continue
+        }
+        if p.eatSym(">=") {
+            let right = try p.parseConcat()
+            left = Expr.Binary{op: BinOp.Ge, left: left, right: right}
+            continue
+        }
+        if p.eatSym("~") {
+            let right = try p.parseConcat()
+            left = Expr.Binary{op: BinOp.Regex, left: left, right: right}
+            continue
+        }
+        if p.eatSym("~*") {
+            let right = try p.parseConcat()
+            left = Expr.Binary{op: BinOp.IRegex, left: left, right: right}
+            continue
+        }
+        if p.eatSym("!~") {
+            let right = try p.parseConcat()
+            left = Expr.Unary{op: UnOp.Not, expr: Expr.Binary{op: BinOp.Regex, left: left, right: right}}
+            continue
+        }
+        if p.eatSym("!~*") {
+            let right = try p.parseConcat()
+            left = Expr.Unary{op: UnOp.Not, expr: Expr.Binary{op: BinOp.IRegex, left: left, right: right}}
+            continue
+        }
+        break
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseConcat(): Result[Expr, str] {
+    var left = try p.parseAdd()
+    while p.eatSym("||") {
+        let right = try p.parseAdd()
+        left = Expr.Binary{op: BinOp.Concat, left: left, right: right}
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseAdd(): Result[Expr, str] {
+    var left = try p.parseMul()
+    while true {
+        if p.eatSym("+") {
+            let right = try p.parseMul()
+            left = Expr.Binary{op: BinOp.Add, left: left, right: right}
+        } else if p.eatSym("-") {
+            let right = try p.parseMul()
+            left = Expr.Binary{op: BinOp.Sub, left: left, right: right}
+        } else {
+            break
+        }
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseMul(): Result[Expr, str] {
+    var left = try p.parseUnary()
+    while true {
+        if p.eatSym("*") {
+            let right = try p.parseUnary()
+            left = Expr.Binary{op: BinOp.Mul, left: left, right: right}
+        } else if p.eatSym("/") {
+            let right = try p.parseUnary()
+            left = Expr.Binary{op: BinOp.Div, left: left, right: right}
+        } else if p.eatSym("%") {
+            let right = try p.parseUnary()
+            left = Expr.Binary{op: BinOp.Mod, left: left, right: right}
+        } else {
+            break
+        }
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseUnary(): Result[Expr, str] {
+    if p.eatSym("-") {
+        let inner = try p.parseUnary()
+        return Ok(Expr.Unary{op: UnOp.Neg, expr: inner})
+    }
+    if p.eatSym("+") {
+        return p.parseUnary()
+    }
+    return p.parsePostfix()
+}
+
+fn (p: mut &Parser) parsePostfix(): Result[Expr, str] {
+    var e = try p.parsePrimary()
+    while p.eatSym("::") {
+        let ty = try p.expectIdent()
+        e = Expr.Cast{expr: e, typeName: strings.toLowerAscii(&ty)}
+    }
+    return Ok(e)
+}
+
+fn (p: mut &Parser) parsePrimary(): Result[Expr, str] {
+    if p.eatSym("*") {
+        return Ok(Expr.Star{table: ""})
+    }
+    if p.eatKw("NULL") {
+        return Ok(Expr.Lit(Val.Null))
+    }
+    if p.eatKw("TRUE") {
+        return Ok(Expr.Lit(Val.Bool(true)))
+    }
+    if p.eatKw("FALSE") {
+        return Ok(Expr.Lit(Val.Bool(false)))
+    }
+    if p.eatKw("EXISTS") {
+        try p.expectSym("(")
+        let sub = try p.parseQuery()
+        try p.expectSym(")")
+        return Ok(Expr.Exists{sub: sub})
+    }
+    if p.eatKw("CASE") {
+        var base: Option[Expr] = None
+        if !p.isKw("WHEN") {
+            base = Some(try p.parseExpr())
+        }
+        var branches: []WhenBranch = []
+        while p.eatKw("WHEN") {
+            let cond = try p.parseExpr()
+            try p.expectKw("THEN")
+            let th = try p.parseExpr()
+            append(mut &branches, WhenBranch{cond: cond, thenExpr: th})
+        }
+        if len(branches) == 0 { return Err("CASE requires at least one WHEN branch") }
+        var el: Option[Expr] = None
+        if p.eatKw("ELSE") {
+            el = Some(try p.parseExpr())
+        }
+        try p.expectKw("END")
+        return Ok(Expr.Case{base: base, branches: branches, elseExpr: el})
+    }
+    if p.eatKw("CAST") {
+        try p.expectSym("(")
+        let inner = try p.parseExpr()
+        try p.expectKw("AS")
+        let ty = try p.expectIdent()
+        try p.expectSym(")")
+        return Ok(Expr.Cast{expr: inner, typeName: strings.toLowerAscii(&ty)})
+    }
+    if p.eatSym("(") {
+        if p.isKw("SELECT") || p.isKw("FROM") || p.isKw("WITH") {
+            let sub = try p.parseQuery()
+            try p.expectSym(")")
+            return Ok(Expr.ScalarSub{sub: sub})
+        }
+        let inner = try p.parseExpr()
+        try p.expectSym(")")
+        return Ok(inner)
+    }
+
+    let t = p.peek()
+    match t.kind {
+        TokKind.Int {
+            let raw = t.text.clone()
+            p.bump()
+            match strings.parseInt(&raw) {
+                Ok(n) { return Ok(Expr.Lit(Val.Int(n))) }
+                Err(_) { return Err("invalid integer literal: " + raw) }
+            }
+        }
+        TokKind.Float {
+            let raw = t.text.clone()
+            p.bump()
+            var f = 0.0f
+            if parseFloat(&raw, mut &f) { return Ok(Expr.Lit(Val.Float(f))) }
+            return Err("invalid float literal: " + raw)
+        }
+        TokKind.Str {
+            let s = t.text.clone()
+            p.bump()
+            return Ok(Expr.Lit(Val.Text(s)))
+        }
+        TokKind.Ident {
+            let name = t.text.clone()
+            p.bump()
+            if p.eatSym("(") {
+                var distinct = false
+                var star = false
+                var args: []Expr = []
+                if p.eatSym("*") {
+                    star = true
+                } else if !p.isSym(")") {
+                    if p.eatKw("DISTINCT") { distinct = true }
+                    while true {
+                        append(mut &args, try p.parseExpr())
+                        if !p.eatSym(",") { break }
+                    }
+                }
+                try p.expectSym(")")
+                return Ok(Expr.Call{name: strings.toLowerAscii(&name), args: args, distinct: distinct, star: star})
+            }
+            if p.eatSym(".") {
+                if p.eatSym("*") {
+                    return Ok(Expr.Star{table: name})
+                }
+                let col = try p.expectIdent()
+                return Ok(Expr.Col{table: name, name: col})
+            }
+            return Ok(Expr.Col{table: "", name: name})
+        }
+        else {
+            return Err("unexpected token '" + t.text + "' in expression")
+        }
+    }
+}
+
+// ---------------------------------------------------------------- queries
+
+fn (p: mut &Parser) parseSelectItems(): Result[[]SelectItem, str] {
+    var items: []SelectItem = []
+    while true {
+        let ex = try p.parseExpr()
+        var alias = ""
+        match &ex {
+            Expr.Star(_) {}
+            else { alias = try p.parseOptAlias() }
+        }
+        append(mut &items, SelectItem{expr: ex, alias: alias})
+        if !p.eatSym(",") { break }
+    }
+    return Ok(items)
+}
+
+fn (p: mut &Parser) parseFromItem(): Result[FromItem, str] {
+    if p.eatSym("(") {
+        let sub = try p.parseQuery()
+        try p.expectSym(")")
+        let alias = try p.parseOptAlias()
+        return Ok(FromItem{spec: SourceSpec.Subquery{query: sub}, alias: alias})
+    }
+    var schema = ""
+    var name = try p.expectIdent()
+    if p.eatSym(".") {
+        schema = strings.toLowerAscii(&name)
+        name = try p.expectIdent()
+    }
+    let normName = strings.toLowerAscii(&name)
+    if p.eatSym("(") {
+        var args: []Expr = []
+        if !p.isSym(")") {
+            while true {
+                append(mut &args, try p.parseExpr())
+                if !p.eatSym(",") { break }
+            }
+        }
+        try p.expectSym(")")
+        let alias = try p.parseOptAlias()
+        return Ok(FromItem{
+            spec: SourceSpec.TableFn{schema: schema, name: normName, args: args},
+            alias: alias
+        })
+    }
+    let alias = try p.parseOptAlias()
+    return Ok(FromItem{
+        spec: SourceSpec.Table{schema: schema, name: normName},
+        alias: alias
+    })
+}
+
+fn (p: mut &Parser) parseJoins(joins: mut &[]JoinItem): Result[Unit, str] {
+    while true {
+        if p.eatSym(",") {
+            let item = try p.parseFromItem()
+            append(mut &joins, JoinItem{kind: JoinKind.Cross, item: item, onExpr: None})
+            continue
+        }
+        var kind = JoinKind.Inner
+        var isJoin = false
+        if p.eatKw("CROSS") {
+            try p.expectKw("JOIN")
+            kind = JoinKind.Cross
+            isJoin = true
+        } else if p.eatKw("LEFT") {
+            let _o = p.eatKw("OUTER")
+            try p.expectKw("JOIN")
+            kind = JoinKind.Left
+            isJoin = true
+        } else if p.eatKw("INNER") {
+            try p.expectKw("JOIN")
+            kind = JoinKind.Inner
+            isJoin = true
+        } else if p.eatKw("JOIN") {
+            kind = JoinKind.Inner
+            isJoin = true
+        }
+        if !isJoin { break }
+        let item = try p.parseFromItem()
+        var onExpr: Option[Expr] = None
+        match kind {
+            JoinKind.Cross {
+                if p.eatKw("ON") { onExpr = Some(try p.parseExpr()) }
+            }
+            else {
+                try p.expectKw("ON")
+                onExpr = Some(try p.parseExpr())
+            }
+        }
+        append(mut &joins, JoinItem{kind: kind, item: item, onExpr: onExpr})
+    }
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) parseOrderItems(): Result[[]OrderItem, str] {
+    var items: []OrderItem = []
+    while true {
+        let ex = try p.parseExpr()
+        var desc = false
+        if p.eatKw("DESC") {
+            desc = true
+        } else {
+            let _a = p.eatKw("ASC")
+        }
+        var nf: Option[bool] = None
+        if p.eatKw("NULLS") {
+            if p.eatKw("FIRST") {
+                nf = Some(true)
+            } else if p.eatKw("LAST") {
+                nf = Some(false)
+            } else {
+                return Err("expected FIRST or LAST after NULLS")
+            }
+        }
+        append(mut &items, OrderItem{expr: ex, desc: desc, nullsFirst: nf})
+        if !p.eatSym(",") { break }
+    }
+    return Ok(items)
+}
+
+fn emptyBlock(): QueryBlock {
+    return QueryBlock{
+        distinct: false,
+        selectItems: [],
+        hasSelect: false,
+        fromItem: None,
+        joins: [],
+        whereExpr: None,
+        groupBy: [],
+        havingExpr: None,
+        orderBy: [],
+        limitExpr: None,
+        offsetExpr: None
+    }
+}
+
+fn (p: mut &Parser) parseRemainingClauses(b: mut &QueryBlock, allowSelect: bool): Result[Unit, str] {
+    var hasWhere = false
+    var hasGroup = false
+    var hasHaving = false
+    var hasOrder = false
+    var hasLimit = false
+    var hasOffset = false
+
+    while true {
+        if p.isKw("SELECT") {
+            if !allowSelect || b.hasSelect {
+                return Err("duplicate SELECT clause in query block")
+            }
+            p.bump()
+            b.hasSelect = true
+            b.distinct = p.eatKw("DISTINCT")
+            b.selectItems = try p.parseSelectItems()
+            continue
+        }
+        if p.eatKw("WHERE") {
+            if hasWhere { return Err("duplicate WHERE clause") }
+            hasWhere = true
+            b.whereExpr = Some(try p.parseExpr())
+            continue
+        }
+        if p.eatKw("GROUP") {
+            if hasGroup { return Err("duplicate GROUP BY clause") }
+            try p.expectKw("BY")
+            hasGroup = true
+            while true {
+                append(mut &b.groupBy, try p.parseExpr())
+                if !p.eatSym(",") { break }
+            }
+            continue
+        }
+        if p.eatKw("HAVING") {
+            if hasHaving { return Err("duplicate HAVING clause") }
+            hasHaving = true
+            b.havingExpr = Some(try p.parseExpr())
+            continue
+        }
+        if p.eatKw("ORDER") {
+            if hasOrder { return Err("duplicate ORDER BY clause") }
+            try p.expectKw("BY")
+            hasOrder = true
+            b.orderBy = try p.parseOrderItems()
+            continue
+        }
+        if p.eatKw("LIMIT") {
+            if hasLimit { return Err("duplicate LIMIT clause") }
+            hasLimit = true
+            b.limitExpr = Some(try p.parseExpr())
+            continue
+        }
+        if p.eatKw("OFFSET") {
+            if hasOffset { return Err("duplicate OFFSET clause") }
+            hasOffset = true
+            b.offsetExpr = Some(try p.parseExpr())
+            continue
+        }
+        break
+    }
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) parseQueryBlock(): Result[QueryBlock, str] {
+    var b = emptyBlock()
+    if p.eatKw("FROM") {
+        b.fromItem = Some(try p.parseFromItem())
+        try p.parseJoins(mut &b.joins)
+        try p.parseRemainingClauses(mut &b, true)
+        return Ok(b)
+    }
+    if p.eatKw("SELECT") {
+        b.hasSelect = true
+        b.distinct = p.eatKw("DISTINCT")
+        b.selectItems = try p.parseSelectItems()
+        if p.eatKw("FROM") {
+            b.fromItem = Some(try p.parseFromItem())
+            try p.parseJoins(mut &b.joins)
+        }
+        try p.parseRemainingClauses(mut &b, false)
+        return Ok(b)
+    }
+    return Err("expected SELECT or FROM near '" + p.peek().text + "'")
+}
+
+fn (p: mut &Parser) parseCtes(): Result[[]Cte, str] {
+    var ctes: []Cte = []
+    if !p.eatKw("WITH") { return Ok(ctes) }
+    let rec = p.eatKw("RECURSIVE")
+    while true {
+        let name = try p.expectIdent()
+        var cols: []str = []
+        if p.eatSym("(") {
+            while true {
+                append(mut &cols, try p.expectIdent())
+                if !p.eatSym(",") { break }
+            }
+            try p.expectSym(")")
+        }
+        try p.expectKw("AS")
+        try p.expectSym("(")
+        let q = try p.parseQuery()
+        try p.expectSym(")")
+        append(mut &ctes, Cte{
+            name: strings.toLowerAscii(&name),
+            cols: cols,
+            recursive: rec,
+            query: q
+        })
+        if !p.eatSym(",") { break }
+    }
+    return Ok(ctes)
+}
+
+fn (p: mut &Parser) parseQuery(): Result[Query, str] {
+    let ctes = try p.parseCtes()
+    let head = try p.parseQueryBlock()
+    var tail: []QueryTail = []
+    while p.eatKw("UNION") {
+        let isAll = p.eatKw("ALL")
+        let blk = try p.parseQueryBlock()
+        append(mut &tail, QueryTail{
+            op: if isAll { SetOp.UnionAll } else { SetOp.Union },
+            block: blk
+        })
+    }
+    var ob: []OrderItem = []
+    var lim: Option[Expr] = None
+    var off: Option[Expr] = None
+    if len(tail) > 0 {
+        // After UNION, trailing ORDER BY/LIMIT/OFFSET belong to the whole query.
+        if len(tail[len(tail) - 1].block.orderBy) > 0 {
+            ob = replace(mut &tail[len(tail) - 1].block.orderBy, [])
+        }
+        if tail[len(tail) - 1].block.limitExpr.isSome() {
+            lim = replace(mut &tail[len(tail) - 1].block.limitExpr, None)
+        }
+        if tail[len(tail) - 1].block.offsetExpr.isSome() {
+            off = replace(mut &tail[len(tail) - 1].block.offsetExpr, None)
+        }
+    }
+    return Ok(Query{ctes: ctes, head: head, tail: tail, orderBy: ob, limitExpr: lim, offsetExpr: off})
+}
+
+pub fn parseStmt(sql: &str): Result[Stmt, str] {
+    let toks = try tokenize(sql)
+    var p = Parser{toks: toks, pos: 0}
+    if p.eatKw("SHOW") {
+        try p.expectKw("TABLES")
+        let _s = p.eatSym(";")
+        if !p.atEof() { return Err("unexpected trailing token '" + p.peek().text + "'") }
+        return Ok(Stmt.ShowTables)
+    }
+    if p.eatKw("DESCRIBE") || p.eatKw("DESC") {
+        var name = try p.expectIdent()
+        if p.eatSym(".") {
+            let sub = try p.expectIdent()
+            name = strings.toLowerAscii(&name) + "." + strings.toLowerAscii(&sub)
+        } else {
+            name = strings.toLowerAscii(&name)
+        }
+        let _s = p.eatSym(";")
+        if !p.atEof() { return Err("unexpected trailing token '" + p.peek().text + "'") }
+        return Ok(Stmt.Describe(name))
+    }
+    if p.eatKw("LET") {
+        let name = try p.expectIdent()
+        try p.expectSym("=")
+        let q = try p.parseQuery()
+        let _s = p.eatSym(";")
+        if !p.atEof() { return Err("unexpected trailing token '" + p.peek().text + "'") }
+        return Ok(Stmt.Let{name: strings.toLowerAscii(&name), query: q})
+    }
+    let q = try p.parseQuery()
+    let _s = p.eatSym(";")
+    if !p.atEof() { return Err("unexpected trailing token '" + p.peek().text + "'") }
+    return Ok(Stmt.RunQuery(q))
+}

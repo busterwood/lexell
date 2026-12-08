@@ -1,0 +1,1911 @@
+// sqlsh_exec: expression evaluator and query executor for sqlsh.
+//
+// Executes WITH [RECURSIVE] CTEs, FROM-first / flexible-SELECT queries,
+// lateral/correlated table functions, joins, Option A SELECT alias
+// visibility, grouping/aggregates, sorting, DISTINCT, LIMIT/OFFSET, and UNION.
+
+import "collections"
+import "json"
+import "math"
+import "paths"
+import "regex"
+import "strings"
+import "time"
+import "./sqlsh_ast"
+import "./sqlsh_sources"
+
+type Val = sqlsh_ast.Val
+type Expr = sqlsh_ast.Expr
+type BinOp = sqlsh_ast.BinOp
+type UnOp = sqlsh_ast.UnOp
+type SelectItem = sqlsh_ast.SelectItem
+type SourceSpec = sqlsh_ast.SourceSpec
+type FromItem = sqlsh_ast.FromItem
+type JoinKind = sqlsh_ast.JoinKind
+type JoinItem = sqlsh_ast.JoinItem
+type OrderItem = sqlsh_ast.OrderItem
+type QueryBlock = sqlsh_ast.QueryBlock
+type Cte = sqlsh_ast.Cte
+type SetOp = sqlsh_ast.SetOp
+type Query = sqlsh_ast.Query
+type Stmt = sqlsh_ast.Stmt
+type TableData = sqlsh_sources.TableData
+type SourceHint = sqlsh_sources.SourceHint
+
+pub type Session = record {
+    pub vars: FastMap[str, TableData]
+    pub cachedStdin: Option[str]
+    activeAliases: FastMap[str, bool]
+}
+
+pub fn newSession(): Session {
+    return Session{
+        vars: newFastMap[str, TableData](),
+        cachedStdin: None,
+        activeAliases: newFastMap[str, bool]()
+    }
+}
+
+type ColMeta = record {
+    table: str
+    name: str
+}
+
+type ExecCtx = record {
+    cols: []ColMeta
+    aliasIdx: FastMap[str, int]
+    ctes: FastMap[str, TableData]
+}
+
+fn emptyCtx(ctes: &FastMap[str, TableData]): ExecCtx {
+    return ExecCtx{
+        cols: [],
+        aliasIdx: newFastMap[str, int](),
+        ctes: cloneTableMap(ctes)
+    }
+}
+
+fn cloneTableData(t: &TableData): TableData {
+    var cols: []str = []
+    for c in t.cols { append(mut &cols, c.clone()) }
+    var rows: [][]Val = []
+    for r in t.rows {
+        var row: []Val = []
+        for v in r { append(mut &row, v.clone()) }
+        append(mut &rows, row)
+    }
+    return TableData{cols: cols, rows: rows}
+}
+
+fn cloneTableMap(m: &FastMap[str, TableData]): FastMap[str, TableData] {
+    var out = newFastMap[str, TableData]()
+    for k in m.keys() {
+        match m.get(k) {
+            Some(v) { out.put(k.clone(), cloneTableData(v)) }
+            None {}
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- regex / LIKE
+
+fn likeToRegex(pat: &str, caseInsensitive: bool): str {
+    var out = if caseInsensitive { "(?is)^" } else { "(?s)^" }
+    for i in 0..len(pat) {
+        let c = pat[i]
+        if c == '%' {
+            out += ".*"
+        } else if c == '_' {
+            out.addByte('.')
+        } else {
+            if c == '.' || c == '+' || c == '*' || c == '?' || c == '(' ||
+               c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
+               c == '^' || c == '$' || c == '|' || c == '\\' {
+                out.addByte('\\')
+            }
+            out.addByte(c)
+        }
+    }
+    out.addByte('$')
+    return out
+}
+
+fn evalLike(text: &str, pat: &str, ci: bool): Result[bool, str] {
+    let rePat = likeToRegex(pat, ci)
+    let re = try regex.compile(&rePat).mapErr(fn(e: regex.Error): str { return e.toStr() })
+    return Ok(re.isMatch(text))
+}
+
+fn evalRegexMatch(text: &str, pat: &str, ci: bool): Result[bool, str] {
+    let eff = if ci { "(?i)" + pat } else { pat.clone() }
+    let re = try regex.compile(&eff).mapErr(fn(e: regex.Error): str { return e.toStr() })
+    return Ok(re.isMatch(text))
+}
+
+// ---------------------------------------------------------------- arithmetic & scalar ops
+
+fn evalArith(op: BinOp, a: &Val, b: &Val): Result[Val, str] {
+    if a.isNull() || b.isNull() { return Ok(Val.Null) }
+    match op {
+        BinOp.Concat {
+            return Ok(Val.Text(a.asText() + b.asText()))
+        }
+        else {}
+    }
+    let bothInt = match a {
+        Val.Int(_) {
+            match b {
+                Val.Int(_) { true }
+                else { false }
+            }
+        }
+        else { false }
+    }
+    if bothInt {
+        let x = a.asInt().unwrapOr(0)
+        let y = b.asInt().unwrapOr(0)
+        match op {
+            BinOp.Add { return Ok(Val.Int(x + y)) }
+            BinOp.Sub { return Ok(Val.Int(x - y)) }
+            BinOp.Mul { return Ok(Val.Int(x * y)) }
+            BinOp.Div {
+                if y == 0 { return Err("division by zero") }
+                return Ok(Val.Int(x / y))
+            }
+            BinOp.Mod {
+                if y == 0 { return Err("modulo by zero") }
+                return Ok(Val.Int(x % y))
+            }
+            else {}
+        }
+    }
+    let fx = match a.asFloat() {
+        Some(v) { v }
+        None { return Err("cannot convert '" + a.toDisplayStr() + "' to number") }
+    }
+    let fy = match b.asFloat() {
+        Some(v) { v }
+        None { return Err("cannot convert '" + b.toDisplayStr() + "' to number") }
+    }
+    match op {
+        BinOp.Add { return Ok(Val.Float(fx + fy)) }
+        BinOp.Sub { return Ok(Val.Float(fx - fy)) }
+        BinOp.Mul { return Ok(Val.Float(fx * fy)) }
+        BinOp.Div {
+            if fy == 0.0f { return Err("division by zero") }
+            return Ok(Val.Float(fx / fy))
+        }
+        BinOp.Mod {
+            if fy == 0.0f { return Err("modulo by zero") }
+            return Ok(Val.Float(fx - (fx / fy).floor() * fy))
+        }
+        else { return Err("unsupported binary operator") }
+    }
+}
+
+fn evalCast(v: Val, typeName: &str): Result[Val, str] {
+    if v.isNull() { return Ok(Val.Null) }
+    let t = strings.toLowerAscii(typeName)
+    if t == "int" || t == "integer" || t == "bigint" || t == "int8" || t == "int4" {
+        match v.asInt() {
+            Some(n) { return Ok(Val.Int(n)) }
+            None { return Err("cannot cast '" + v.toDisplayStr() + "' to " + typeName) }
+        }
+    }
+    if t == "float" || t == "double" || t == "real" || t == "float8" || t == "numeric" || t == "decimal" {
+        match v.asFloat() {
+            Some(f) { return Ok(Val.Float(f)) }
+            None { return Err("cannot cast '" + v.toDisplayStr() + "' to " + typeName) }
+        }
+    }
+    if t == "bool" || t == "boolean" {
+        match v.asBool() {
+            Some(b) { return Ok(Val.Bool(b)) }
+            None { return Err("cannot cast '" + v.toDisplayStr() + "' to bool") }
+        }
+    }
+    if t == "text" || t == "varchar" || t == "string" || t == "str" {
+        return Ok(Val.Text(v.asText()))
+    }
+    return Err("unknown cast target type: " + typeName)
+}
+
+fn formatHumanBytes(bytes: int): str {
+    let neg = bytes < 0
+    var v = if neg { float(-bytes) } else { float(bytes) }
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    var ui = 0
+    while v >= 1024.0f && ui + 1 < len(units) {
+        v = v / 1024.0f
+        ui += 1
+    }
+    let sign = if neg { "-" } else { "" }
+    if ui == 0 {
+        return sign + (if neg { -bytes } else { bytes }).toStr() + " B"
+    }
+    let tenths = int((v * 10.0f).round())
+    let whole = tenths / 10
+    let frac = tenths % 10
+    return $"{sign}{whole}.{frac} {units[ui]}"
+}
+
+fn evalScalarFn(name: &str, args: &[]Val): Result[Val, str] {
+    if name == "coalesce" || name == "ifnull" {
+        for a in args {
+            if !a.isNull() { return Ok(a.clone()) }
+        }
+        return Ok(Val.Null)
+    }
+    if name == "nullif" {
+        if len(args) != 2 { return Err("nullif requires 2 arguments") }
+        if args[0].isNull() { return Ok(Val.Null) }
+        if !args[1].isNull() && args[0].cmpNonNull(&args[1]) == 0 { return Ok(Val.Null) }
+        return Ok(args[0].clone())
+    }
+    if name == "iif" {
+        if len(args) != 3 { return Err("iif requires 3 arguments") }
+        let cond = args[0].asBool().unwrapOr(false)
+        return Ok(if cond { args[1].clone() } else { args[2].clone() })
+    }
+    if name == "typeof" {
+        if len(args) != 1 { return Err("typeof requires 1 argument") }
+        return Ok(Val.Text(args[0].typeName()))
+    }
+    if name == "now" {
+        return Ok(Val.Int(time.unixSeconds()))
+    }
+    if name == "kb" {
+        if len(args) != 1 { return Err("kb requires 1 argument") }
+        if args[0].isNull() { return Ok(Val.Null) }
+        return Ok(Val.Int(args[0].asInt().unwrapOr(0) * 1024))
+    }
+    if name == "mb" {
+        if len(args) != 1 { return Err("mb requires 1 argument") }
+        if args[0].isNull() { return Ok(Val.Null) }
+        return Ok(Val.Int(args[0].asInt().unwrapOr(0) * 1024 * 1024))
+    }
+    if name == "gb" {
+        if len(args) != 1 { return Err("gb requires 1 argument") }
+        if args[0].isNull() { return Ok(Val.Null) }
+        return Ok(Val.Int(args[0].asInt().unwrapOr(0) * 1024 * 1024 * 1024))
+    }
+    if name == "concat" {
+        var b = ""
+        for a in args {
+            if !a.isNull() { b += &a.asText() }
+        }
+        return Ok(Val.Text(b))
+    }
+
+    // Single-argument null-propagating helpers
+    if len(args) >= 1 && args[0].isNull() {
+        return Ok(Val.Null)
+    }
+
+    if name == "lower" {
+        if len(args) != 1 { return Err("lower requires 1 argument") }
+        return Ok(Val.Text(strings.toLowerAscii(&args[0].asText())))
+    }
+    if name == "upper" {
+        if len(args) != 1 { return Err("upper requires 1 argument") }
+        return Ok(Val.Text(strings.toUpperAscii(&args[0].asText())))
+    }
+    if name == "trim" {
+        if len(args) != 1 { return Err("trim requires 1 argument") }
+        return Ok(Val.Text(strings.trim(&args[0].asText())))
+    }
+    if name == "ltrim" {
+        if len(args) != 1 { return Err("ltrim requires 1 argument") }
+        return Ok(Val.Text(strings.trimLeft(&args[0].asText())))
+    }
+    if name == "rtrim" {
+        if len(args) != 1 { return Err("rtrim requires 1 argument") }
+        return Ok(Val.Text(strings.trimRight(&args[0].asText())))
+    }
+    if name == "length" || name == "char_length" {
+        if len(args) != 1 { return Err("length requires 1 argument") }
+        return Ok(Val.Int(strings.runeCount(&args[0].asText())))
+    }
+    if name == "octet_length" {
+        if len(args) != 1 { return Err("octet_length requires 1 argument") }
+        return Ok(Val.Int(len(args[0].asText())))
+    }
+    if name == "substr" || name == "substring" {
+        if len(args) < 2 || len(args) > 3 { return Err("substr requires 2 or 3 arguments") }
+        let s = args[0].asText()
+        let start1 = args[1].asInt().unwrapOr(1)
+        let start0 = max(0, start1 - 1)
+        if start0 >= len(s) { return Ok(Val.Text("")) }
+        if len(args) == 2 {
+            return Ok(Val.Text(s[start0..].clone()))
+        }
+        let ln = max(0, args[2].asInt().unwrapOr(0))
+        let endIdx = min(len(s), start0 + ln)
+        return Ok(Val.Text(s[start0..endIdx].clone()))
+    }
+    if name == "replace" {
+        if len(args) != 3 { return Err("replace requires 3 arguments") }
+        if args[1].isNull() || args[2].isNull() { return Ok(Val.Null) }
+        let s = args[0].asText()
+        let old = args[1].asText()
+        let nw = args[2].asText()
+        if len(old) == 0 { return Ok(Val.Text(s)) }
+        return Ok(Val.Text(strings.replaceAll(&s, &old, &nw)))
+    }
+    if name == "split_part" {
+        if len(args) != 3 { return Err("split_part requires 3 arguments") }
+        if args[1].isNull() || args[2].isNull() { return Ok(Val.Null) }
+        let s = args[0].asText()
+        let sep = args[1].asText()
+        let part = args[2].asInt().unwrapOr(1)
+        if part <= 0 || len(sep) == 0 { return Ok(Val.Text("")) }
+        let ps = strings.split(&s, &sep)
+        if part - 1 >= len(ps) { return Ok(Val.Text("")) }
+        return Ok(Val.Text(ps[part - 1].clone()))
+    }
+    if name == "contains" {
+        if len(args) != 2 { return Err("contains requires 2 arguments") }
+        if args[1].isNull() { return Ok(Val.Null) }
+        return Ok(Val.Bool(strings.contains(&args[0].asText(), &args[1].asText())))
+    }
+    if name == "starts_with" {
+        if len(args) != 2 { return Err("starts_with requires 2 arguments") }
+        if args[1].isNull() { return Ok(Val.Null) }
+        return Ok(Val.Bool(strings.startsWith(&args[0].asText(), &args[1].asText())))
+    }
+    if name == "ends_with" {
+        if len(args) != 2 { return Err("ends_with requires 2 arguments") }
+        if args[1].isNull() { return Ok(Val.Null) }
+        return Ok(Val.Bool(strings.endsWith(&args[0].asText(), &args[1].asText())))
+    }
+    if name == "regexp_extract" {
+        if len(args) < 2 || len(args) > 3 { return Err("regexp_extract requires 2 or 3 arguments") }
+        if args[1].isNull() { return Ok(Val.Null) }
+        let s = args[0].asText()
+        let pat = args[1].asText()
+        let grp = if len(args) == 3 { args[2].asInt().unwrapOr(0) } else { 0 }
+        let re = try regex.compile(&pat).mapErr(fn(e: regex.Error): str { return e.toStr() })
+        match re.captures(&s) {
+            Some(c) {
+                if grp < 0 || grp >= c.count() { return Ok(Val.Null) }
+                return Ok(Val.Text(c.str(grp)))
+            }
+            None { return Ok(Val.Null) }
+        }
+    }
+    if name == "regexp_replace" {
+        if len(args) != 3 { return Err("regexp_replace requires 3 arguments") }
+        if args[1].isNull() || args[2].isNull() { return Ok(Val.Null) }
+        let s = args[0].asText()
+        let pat = args[1].asText()
+        let repl = args[2].asText()
+        let re = try regex.compile(&pat).mapErr(fn(e: regex.Error): str { return e.toStr() })
+        return Ok(Val.Text(re.replaceAll(&s, &repl)))
+    }
+    if name == "basename" {
+        if len(args) != 1 { return Err("basename requires 1 argument") }
+        return Ok(Val.Text(paths.lastComponent(&args[0].asText())))
+    }
+    if name == "dirname" {
+        if len(args) != 1 { return Err("dirname requires 1 argument") }
+        return Ok(Val.Text(paths.parentOf(&args[0].asText())))
+    }
+    if name == "ext" {
+        if len(args) != 1 { return Err("ext requires 1 argument") }
+        return Ok(Val.Text(paths.ext(&args[0].asText())))
+    }
+    if name == "human_bytes" {
+        if len(args) != 1 { return Err("human_bytes requires 1 argument") }
+        match args[0].asInt() {
+            Some(n) { return Ok(Val.Text(formatHumanBytes(n))) }
+            None { return Ok(Val.Null) }
+        }
+    }
+    if name == "abs" {
+        if len(args) != 1 { return Err("abs requires 1 argument") }
+        match &args[0] {
+            Val.Int(n) { return Ok(Val.Int(if n < 0 { -n } else { n })) }
+            Val.Float(f) { return Ok(Val.Float(if f < 0.0f { -f } else { f })) }
+            else { return Err("abs expects number") }
+        }
+    }
+    if name == "floor" {
+        if len(args) != 1 { return Err("floor requires 1 argument") }
+        match args[0].asFloat() {
+            Some(f) { return Ok(Val.Float(f.floor())) }
+            None { return Err("floor expects number") }
+        }
+    }
+    if name == "ceil" {
+        if len(args) != 1 { return Err("ceil requires 1 argument") }
+        match args[0].asFloat() {
+            Some(f) { return Ok(Val.Float(f.ceil())) }
+            None { return Err("ceil expects number") }
+        }
+    }
+    if name == "round" {
+        if len(args) < 1 || len(args) > 2 { return Err("round requires 1 or 2 arguments") }
+        let digits = if len(args) == 2 { args[1].asInt().unwrapOr(0) } else { 0 }
+        let f = match args[0].asFloat() {
+            Some(v) { v }
+            None { return Err("round expects number") }
+        }
+        if digits <= 0 {
+            return Ok(Val.Float(f.round()))
+        }
+        var scale = 1.0f
+        for _i in 0..digits { scale = scale * 10.0f }
+        return Ok(Val.Float((f * scale).round() / scale))
+    }
+    if name == "strftime" {
+        if len(args) < 1 || len(args) > 2 { return Err("strftime requires 1 or 2 arguments") }
+        let sec = match args[0].asInt() {
+            Some(n) { n }
+            None { return Err("strftime expects epoch seconds") }
+        }
+        let fmt = if len(args) == 2 { args[1].asText() } else { "%Y-%m-%d %H:%M:%S" }
+        let tm = time.gmtimeOf(sec)
+        return Ok(Val.Text(time.strftime(&tm, &fmt, "UTC")))
+    }
+    if name == "json_get" {
+        if len(args) < 2 { return Err("json_get requires at least 2 arguments") }
+        let raw = args[0].asText()
+        let j = match json.parse(&raw) {
+            Ok(v) { v }
+            Err(_) { return Ok(Val.Null) }
+        }
+        var keys: []str = []
+        for i in 1..len(args) {
+            append(mut &keys, args[i].asText())
+        }
+        match j.path(&keys) {
+            None { return Ok(Val.Null) }
+            Some(v) {
+                match v.kind() {
+                    json.Kind.Null { return Ok(Val.Null) }
+                    json.Kind.Bool { return Ok(Val.Bool(v.asBool().unwrapOr(false))) }
+                    json.Kind.String { return Ok(Val.Text(v.asStr().unwrapOr(""))) }
+                    json.Kind.Number {
+                        match v.asInt() {
+                            Some(n) { return Ok(Val.Int(n)) }
+                            None { return Ok(Val.Float(v.asFloat().unwrapOr(0.0f))) }
+                        }
+                    }
+                    else { return Ok(Val.Text(v.toStr())) }
+                }
+            }
+        }
+    }
+    if name == "json_type" {
+        if len(args) != 1 { return Err("json_type requires 1 argument") }
+        let raw = args[0].asText()
+        match json.parse(&raw) {
+            Ok(v) { return Ok(Val.Text(v.kind().toStr())) }
+            Err(_) { return Ok(Val.Null) }
+        }
+    }
+    if name == "to_int" {
+        return evalCast(args[0].clone(), "int")
+    }
+    if name == "to_float" {
+        return evalCast(args[0].clone(), "float")
+    }
+    if name == "to_str" {
+        return Ok(Val.Text(args[0].asText()))
+    }
+    return Err("unknown function: " + name)
+}
+
+fn isAggName(name: &str): bool {
+    return name == "count" || name == "sum" || name == "avg" ||
+           name == "min" || name == "max" || name == "string_agg" ||
+           name == "group_concat"
+}
+
+fn exprHasAgg(e: &Expr): bool {
+    match e {
+        Expr.Call(name, args, _, _) {
+            if isAggName(name) { return true }
+            for a in args { if exprHasAgg(a) { return true } }
+            return false
+        }
+        Expr.Unary(_, inner) { return exprHasAgg(inner) }
+        Expr.Binary(_, l, r) { return exprHasAgg(l) || exprHasAgg(r) }
+        Expr.IsNull(inner, _) { return exprHasAgg(inner) }
+        Expr.Between(ex, lo, hi, _) { return exprHasAgg(ex) || exprHasAgg(lo) || exprHasAgg(hi) }
+        Expr.InList(ex, items, _) {
+            if exprHasAgg(ex) { return true }
+            for it in items { if exprHasAgg(it) { return true } }
+            return false
+        }
+        Expr.Case(base, branches, el) {
+            match base {
+                Some(b) { if exprHasAgg(b) { return true } }
+                None {}
+            }
+            for br in branches {
+                if exprHasAgg(&br.cond) || exprHasAgg(&br.thenExpr) { return true }
+            }
+            match el {
+                Some(ee) { if exprHasAgg(ee) { return true } }
+                None {}
+            }
+            return false
+        }
+        Expr.Cast(inner, _) { return exprHasAgg(inner) }
+        else { return false }
+    }
+}
+
+fn resolveColIdx(cols: &[]ColMeta, table: &str, name: &str): Result[Option[int], str] {
+    let wantTbl = strings.toLowerAscii(table)
+    let wantCol = strings.toLowerAscii(name)
+    var found = -1
+    for i in 0..len(cols) {
+        if strings.toLowerAscii(&cols[i].name) == wantCol {
+            if len(wantTbl) == 0 || strings.toLowerAscii(&cols[i].table) == wantTbl {
+                if found >= 0 && len(wantTbl) == 0 {
+                    // Ambiguous unqualified column across joined tables
+                    return Err("ambiguous column reference: " + name)
+                }
+                found = i
+            }
+        }
+    }
+    if found >= 0 { return Ok(Some(found)) }
+    return Ok(None)
+}
+
+fn threeValAnd(lb: Option[bool], rb: Option[bool]): Val {
+    match lb {
+        Some(a) { if !a { return Val.Bool(false) } }
+        None {}
+    }
+    match rb {
+        Some(b) {
+            if !b { return Val.Bool(false) }
+            match lb {
+                Some(a) { return if a { Val.Bool(true) } else { Val.Null } }
+                None { return Val.Null }
+            }
+        }
+        None { return Val.Null }
+    }
+}
+
+fn threeValOr(lb: Option[bool], rb: Option[bool]): Val {
+    match lb {
+        Some(a) { if a { return Val.Bool(true) } }
+        None {}
+    }
+    match rb {
+        Some(b) {
+            if b { return Val.Bool(true) }
+            match lb {
+                Some(a) { return if !a { Val.Bool(false) } else { Val.Null } }
+                None { return Val.Null }
+            }
+        }
+        None { return Val.Null }
+    }
+}
+
+fn evalNonLogicBin(op: BinOp, lv: &Val, rv: &Val): Result[Val, str] {
+    match op {
+        BinOp.Eq {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(lv.cmpNonNull(rv) == 0))
+        }
+        BinOp.Ne {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(lv.cmpNonNull(rv) != 0))
+        }
+        BinOp.Lt {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(lv.cmpNonNull(rv) < 0))
+        }
+        BinOp.Le {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(lv.cmpNonNull(rv) <= 0))
+        }
+        BinOp.Gt {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(lv.cmpNonNull(rv) > 0))
+        }
+        BinOp.Ge {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(lv.cmpNonNull(rv) >= 0))
+        }
+        BinOp.Like {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(try evalLike(&lv.asText(), &rv.asText(), false)))
+        }
+        BinOp.ILike {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(try evalLike(&lv.asText(), &rv.asText(), true)))
+        }
+        BinOp.Regex {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(try evalRegexMatch(&lv.asText(), &rv.asText(), false)))
+        }
+        BinOp.IRegex {
+            if lv.isNull() || rv.isNull() { return Ok(Val.Null) }
+            return Ok(Val.Bool(try evalRegexMatch(&lv.asText(), &rv.asText(), true)))
+        }
+        else {
+            return evalArith(op, lv, rv)
+        }
+    }
+}
+
+fn evalExprRow(e: &Expr, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[Val, str] {
+    match e {
+        Expr.Lit(v) { return Ok(v.clone()) }
+        Expr.Star(_) { return Err("'*' cannot be used as a scalar expression") }
+        Expr.Col(table, name) {
+            let idxOpt = try resolveColIdx(&ctx.cols, table, name)
+            match idxOpt {
+                Some(idx) { return Ok(row[idx].clone()) }
+                None {}
+            }
+            if len(table) == 0 {
+                let lo = strings.toLowerAscii(name)
+                if ctx.aliasIdx.has(&lo) && !sess.activeAliases.has(&lo) {
+                    let si = match ctx.aliasIdx.get(&lo) {
+                        Some(idx) { idx }
+                        None { return Err("unknown column: " + name) }
+                    }
+                    sess.activeAliases.put(lo.clone(), true)
+                    let res = evalExprRow(&selItems[si].expr, row, selItems, ctx, mut &sess)
+                    let _r = sess.activeAliases.remove(&lo)
+                    return res
+                }
+            }
+            let full = if len(table) > 0 { table + "." + name } else { name.clone() }
+            return Err("unknown column: " + full)
+        }
+        Expr.Unary(op, inner) {
+            let v = try evalExprRow(inner, row, selItems, ctx, mut &sess)
+            match op {
+                UnOp.Neg {
+                    if v.isNull() { return Ok(Val.Null) }
+                    match &v {
+                        Val.Int(n) { return Ok(Val.Int(-n)) }
+                        Val.Float(f) { return Ok(Val.Float(-f)) }
+                        else { return Err("unary '-' expects number") }
+                    }
+                }
+                UnOp.Not {
+                    if v.isNull() { return Ok(Val.Null) }
+                    match v.asBool() {
+                        Some(b) { return Ok(Val.Bool(!b)) }
+                        None { return Err("NOT expects boolean") }
+                    }
+                }
+            }
+        }
+        Expr.Binary(op, left, right) {
+            match op {
+                BinOp.And {
+                    let lv = try evalExprRow(left, row, selItems, ctx, mut &sess)
+                    let lb = lv.asBool()
+                    match lb {
+                        Some(a) { if !a { return Ok(Val.Bool(false)) } }
+                        None {}
+                    }
+                    let rv = try evalExprRow(right, row, selItems, ctx, mut &sess)
+                    return Ok(threeValAnd(lb, rv.asBool()))
+                }
+                BinOp.Or {
+                    let lv = try evalExprRow(left, row, selItems, ctx, mut &sess)
+                    let lb = lv.asBool()
+                    match lb {
+                        Some(a) { if a { return Ok(Val.Bool(true)) } }
+                        None {}
+                    }
+                    let rv = try evalExprRow(right, row, selItems, ctx, mut &sess)
+                    return Ok(threeValOr(lb, rv.asBool()))
+                }
+                else {}
+            }
+            let lv = try evalExprRow(left, row, selItems, ctx, mut &sess)
+            let rv = try evalExprRow(right, row, selItems, ctx, mut &sess)
+            return evalNonLogicBin(op, &lv, &rv)
+        }
+        Expr.IsNull(inner, negated) {
+            let v = try evalExprRow(inner, row, selItems, ctx, mut &sess)
+            let isN = v.isNull()
+            return Ok(Val.Bool(if negated { !isN } else { isN }))
+        }
+        Expr.Between(ex, lo, hi, negated) {
+            let v = try evalExprRow(ex, row, selItems, ctx, mut &sess)
+            let lv = try evalExprRow(lo, row, selItems, ctx, mut &sess)
+            let hv = try evalExprRow(hi, row, selItems, ctx, mut &sess)
+            if v.isNull() || lv.isNull() || hv.isNull() { return Ok(Val.Null) }
+            let ok = v.cmpNonNull(&lv) >= 0 && v.cmpNonNull(&hv) <= 0
+            return Ok(Val.Bool(if negated { !ok } else { ok }))
+        }
+        Expr.InList(ex, items, negated) {
+            let v = try evalExprRow(ex, row, selItems, ctx, mut &sess)
+            if v.isNull() { return Ok(Val.Null) }
+            var sawNull = false
+            for it in items {
+                let iv = try evalExprRow(it, row, selItems, ctx, mut &sess)
+                if iv.isNull() {
+                    sawNull = true
+                } else if v.cmpNonNull(&iv) == 0 {
+                    return Ok(Val.Bool(!negated))
+                }
+            }
+            if sawNull { return Ok(Val.Null) }
+            return Ok(Val.Bool(negated))
+        }
+        Expr.InSub(ex, sub, negated) {
+            let v = try evalExprRow(ex, row, selItems, ctx, mut &sess)
+            if v.isNull() { return Ok(Val.Null) }
+            let tbl = try execQueryOuter(sub, &ctx.ctes, row, &ctx.cols, mut &sess)
+            var sawNull = false
+            for r in tbl.rows {
+                if len(r) == 0 { continue }
+                if r[0].isNull() {
+                    sawNull = true
+                } else if v.cmpNonNull(&r[0]) == 0 {
+                    return Ok(Val.Bool(!negated))
+                }
+            }
+            if sawNull { return Ok(Val.Null) }
+            return Ok(Val.Bool(negated))
+        }
+        Expr.Exists(sub) {
+            let tbl = try execQueryOuter(sub, &ctx.ctes, row, &ctx.cols, mut &sess)
+            return Ok(Val.Bool(len(tbl.rows) > 0))
+        }
+        Expr.ScalarSub(sub) {
+            let tbl = try execQueryOuter(sub, &ctx.ctes, row, &ctx.cols, mut &sess)
+            if len(tbl.rows) == 0 { return Ok(Val.Null) }
+            if len(tbl.rows) > 1 { return Err("scalar subquery returned more than one row") }
+            if len(tbl.rows[0]) == 0 { return Ok(Val.Null) }
+            return Ok(tbl.rows[0][0].clone())
+        }
+        Expr.Case(base, branches, el) {
+            match base {
+                Some(b) {
+                    let bv = try evalExprRow(b, row, selItems, ctx, mut &sess)
+                    for br in branches {
+                        let cv = try evalExprRow(&br.cond, row, selItems, ctx, mut &sess)
+                        if !bv.isNull() && !cv.isNull() && bv.cmpNonNull(&cv) == 0 {
+                            return evalExprRow(&br.thenExpr, row, selItems, ctx, mut &sess)
+                        }
+                    }
+                }
+                None {
+                    for br in branches {
+                        let cv = try evalExprRow(&br.cond, row, selItems, ctx, mut &sess)
+                        if cv.asBool().unwrapOr(false) {
+                            return evalExprRow(&br.thenExpr, row, selItems, ctx, mut &sess)
+                        }
+                    }
+                }
+            }
+            match el {
+                Some(ee) { return evalExprRow(ee, row, selItems, ctx, mut &sess) }
+                None { return Ok(Val.Null) }
+            }
+        }
+        Expr.Cast(inner, ty) {
+            let v = try evalExprRow(inner, row, selItems, ctx, mut &sess)
+            return evalCast(v, ty)
+        }
+        Expr.Call(name, args, _, _) {
+            if isAggName(name) {
+                return Err("aggregate function " + name + "() is not allowed in this clause")
+            }
+            var av: []Val = []
+            for a in args {
+                append(mut &av, try evalExprRow(a, row, selItems, ctx, mut &sess))
+            }
+            return evalScalarFn(name, &av)
+        }
+    }
+}
+
+fn evalAggCall(name: &str, args: &[]Expr, distinct: bool, star: bool, grpRows: &[][]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[Val, str] {
+    if name == "count" {
+        if star {
+            return Ok(Val.Int(len(grpRows)))
+        }
+        if len(args) != 1 { return Err("count requires 1 argument") }
+        if distinct {
+            var seen = newFastMap[str, bool]()
+            var cnt = 0
+            for r in grpRows {
+                let v = try evalExprRow(&args[0], r, selItems, ctx, mut &sess)
+                if !v.isNull() {
+                    let k = v.keyStr()
+                    if !seen.has(&k) {
+                        seen.put(k, true)
+                        cnt += 1
+                    }
+                }
+            }
+            return Ok(Val.Int(cnt))
+        }
+        var cnt = 0
+        for r in grpRows {
+            let v = try evalExprRow(&args[0], r, selItems, ctx, mut &sess)
+            if !v.isNull() { cnt += 1 }
+        }
+        return Ok(Val.Int(cnt))
+    }
+    if name == "sum" {
+        if len(args) != 1 { return Err("sum requires 1 argument") }
+        var hasVal = false
+        var isFloat = false
+        var intAcc = 0
+        var fltAcc = 0.0f
+        for r in grpRows {
+            let v = try evalExprRow(&args[0], r, selItems, ctx, mut &sess)
+            if v.isNull() { continue }
+            hasVal = true
+            match &v {
+                Val.Int(n) {
+                    if isFloat { fltAcc = fltAcc + float(n) } else { intAcc += n }
+                }
+                else {
+                    if !isFloat {
+                        isFloat = true
+                        fltAcc = float(intAcc)
+                    }
+                    fltAcc = fltAcc + v.asFloat().unwrapOr(0.0f)
+                }
+            }
+        }
+        if !hasVal { return Ok(Val.Null) }
+        return Ok(if isFloat { Val.Float(fltAcc) } else { Val.Int(intAcc) })
+    }
+    if name == "avg" {
+        if len(args) != 1 { return Err("avg requires 1 argument") }
+        var cnt = 0
+        var acc = 0.0f
+        for r in grpRows {
+            let v = try evalExprRow(&args[0], r, selItems, ctx, mut &sess)
+            if v.isNull() { continue }
+            cnt += 1
+            acc = acc + v.asFloat().unwrapOr(0.0f)
+        }
+        if cnt == 0 { return Ok(Val.Null) }
+        return Ok(Val.Float(acc / float(cnt)))
+    }
+    if name == "min" || name == "max" {
+        if len(args) != 1 { return Err(name + " requires 1 argument") }
+        let wantMax = name == "max"
+        var best = Val.Null
+        for r in grpRows {
+            let v = try evalExprRow(&args[0], r, selItems, ctx, mut &sess)
+            if v.isNull() { continue }
+            if best.isNull() {
+                best = v
+            } else {
+                let c = v.cmpNonNull(&best)
+                if (wantMax && c > 0) || (!wantMax && c < 0) { best = v }
+            }
+        }
+        return Ok(best)
+    }
+    if name == "string_agg" || name == "group_concat" {
+        if len(args) < 1 || len(args) > 2 { return Err(name + " requires 1 or 2 arguments") }
+        var sep = ","
+        if len(args) == 2 && len(grpRows) > 0 {
+            let sv = try evalExprRow(&args[1], &grpRows[0], selItems, ctx, mut &sess)
+            if !sv.isNull() { sep = sv.asText() }
+        }
+        var parts: []str = []
+        for r in grpRows {
+            let v = try evalExprRow(&args[0], r, selItems, ctx, mut &sess)
+            if !v.isNull() { append(mut &parts, v.asText()) }
+        }
+        if len(parts) == 0 { return Ok(Val.Null) }
+        return Ok(Val.Text(strings.join(&parts, &sep)))
+    }
+    return Err("unknown aggregate: " + name)
+}
+
+fn evalExprGroup(e: &Expr, grpRows: &[][]Val, repRow: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[Val, str] {
+    match e {
+        Expr.Call(name, args, distinct, star) {
+            if isAggName(name) {
+                return evalAggCall(name, args, distinct, star, grpRows, selItems, ctx, mut &sess)
+            }
+            var av: []Val = []
+            for a in args {
+                append(mut &av, try evalExprGroup(a, grpRows, repRow, selItems, ctx, mut &sess))
+            }
+            return evalScalarFn(name, &av)
+        }
+        Expr.Unary(op, inner) {
+            let v = try evalExprGroup(inner, grpRows, repRow, selItems, ctx, mut &sess)
+            match op {
+                UnOp.Neg {
+                    if v.isNull() { return Ok(Val.Null) }
+                    match &v {
+                        Val.Int(n) { return Ok(Val.Int(-n)) }
+                        Val.Float(f) { return Ok(Val.Float(-f)) }
+                        else { return Err("unary '-' expects number") }
+                    }
+                }
+                UnOp.Not {
+                    if v.isNull() { return Ok(Val.Null) }
+                    return Ok(Val.Bool(!v.asBool().unwrapOr(false)))
+                }
+            }
+        }
+        Expr.Binary(op, left, right) {
+            let lv = try evalExprGroup(left, grpRows, repRow, selItems, ctx, mut &sess)
+            let rv = try evalExprGroup(right, grpRows, repRow, selItems, ctx, mut &sess)
+            match op {
+                BinOp.And { return Ok(threeValAnd(lv.asBool(), rv.asBool())) }
+                BinOp.Or { return Ok(threeValOr(lv.asBool(), rv.asBool())) }
+                else { return evalNonLogicBin(op, &lv, &rv) }
+            }
+        }
+        Expr.IsNull(inner, negated) {
+            let v = try evalExprGroup(inner, grpRows, repRow, selItems, ctx, mut &sess)
+            let isN = v.isNull()
+            return Ok(Val.Bool(if negated { !isN } else { isN }))
+        }
+        Expr.Cast(inner, ty) {
+            let v = try evalExprGroup(inner, grpRows, repRow, selItems, ctx, mut &sess)
+            return evalCast(v, ty)
+        }
+        Expr.Case(base, branches, el) {
+            match base {
+                Some(b) {
+                    let bv = try evalExprGroup(b, grpRows, repRow, selItems, ctx, mut &sess)
+                    for br in branches {
+                        let cv = try evalExprGroup(&br.cond, grpRows, repRow, selItems, ctx, mut &sess)
+                        if !bv.isNull() && !cv.isNull() && bv.cmpNonNull(&cv) == 0 {
+                            return evalExprGroup(&br.thenExpr, grpRows, repRow, selItems, ctx, mut &sess)
+                        }
+                    }
+                }
+                None {
+                    for br in branches {
+                        let cv = try evalExprGroup(&br.cond, grpRows, repRow, selItems, ctx, mut &sess)
+                        if cv.asBool().unwrapOr(false) {
+                            return evalExprGroup(&br.thenExpr, grpRows, repRow, selItems, ctx, mut &sess)
+                        }
+                    }
+                }
+            }
+            match el {
+                Some(ee) { return evalExprGroup(ee, grpRows, repRow, selItems, ctx, mut &sess) }
+                None { return Ok(Val.Null) }
+            }
+        }
+        else {
+            if len(repRow) == 0 {
+                return Err("column reference in aggregate without matching row")
+            }
+            return evalExprRow(e, repRow, selItems, ctx, mut &sess)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- source loading & pushdown
+
+fn extractPidHint(e: &Expr): Option[int] {
+    match e {
+        Expr.Binary(op, l, r) {
+            match op {
+                BinOp.And {
+                    match extractPidHint(l) {
+                        Some(p) { return Some(p) }
+                        None { return extractPidHint(r) }
+                    }
+                }
+                BinOp.Eq {
+                    match l {
+                        Expr.Col(_, nm) {
+                            if strings.toLowerAscii(nm) == "pid" {
+                                match r {
+                                    Expr.Lit(v) { return v.asInt() }
+                                    else {}
+                                }
+                            }
+                        }
+                        else {}
+                    }
+                    match r {
+                        Expr.Col(_, nm) {
+                            if strings.toLowerAscii(nm) == "pid" {
+                                match l {
+                                    Expr.Lit(v) { return v.asInt() }
+                                    else {}
+                                }
+                            }
+                        }
+                        else {}
+                    }
+                }
+                else {}
+            }
+        }
+        else {}
+    }
+    return None
+}
+
+fn exprHasCol(e: &Expr): bool {
+    match e {
+        Expr.Col(_, _) { return true }
+        Expr.Star(_) { return true }
+        Expr.Unary(_, inner) { return exprHasCol(inner) }
+        Expr.Binary(_, l, r) { return exprHasCol(l) || exprHasCol(r) }
+        Expr.IsNull(inner, _) { return exprHasCol(inner) }
+        Expr.Between(ex, lo, hi, _) { return exprHasCol(ex) || exprHasCol(lo) || exprHasCol(hi) }
+        Expr.InList(ex, items, _) {
+            if exprHasCol(ex) { return true }
+            for it in items { if exprHasCol(it) { return true } }
+            return false
+        }
+        Expr.Cast(inner, _) { return exprHasCol(inner) }
+        Expr.Call(_, args, _, _) {
+            for a in args { if exprHasCol(a) { return true } }
+            return false
+        }
+        else { return false }
+    }
+}
+
+fn loadFromItem(item: &FromItem, hint: &SourceHint, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[TableData, str] {
+    match &item.spec {
+        SourceSpec.Subquery(q) {
+            return execQueryOuter(q, &ctx.ctes, row, &ctx.cols, mut &sess)
+        }
+        SourceSpec.Table(schema, name) {
+            if len(schema) == 0 {
+                let lo = strings.toLowerAscii(name)
+                match ctx.ctes.get(&lo) {
+                    Some(t) { return Ok(cloneTableData(t)) }
+                    None {}
+                }
+                match sess.vars.get(&lo) {
+                    Some(t) { return Ok(cloneTableData(t)) }
+                    None {}
+                }
+            }
+            return sqlsh_sources.loadSource(schema, name, &[], hint, &sess.cachedStdin)
+        }
+        SourceSpec.TableFn(schema, name, args) {
+            var av: []Val = []
+            for a in args {
+                append(mut &av, try evalExprRow(a, row, selItems, ctx, mut &sess))
+            }
+            return sqlsh_sources.loadSource(schema, name, &av, hint, &sess.cachedStdin)
+        }
+    }
+}
+
+fn effectiveAlias(item: &FromItem): str {
+    if len(item.alias) > 0 { return item.alias.clone() }
+    match &item.spec {
+        SourceSpec.Table(_, name) { return name.clone() }
+        SourceSpec.TableFn(_, name, _) { return name.clone() }
+        SourceSpec.Subquery(_) { return "_sub" }
+    }
+}
+
+fn inferSelectName(item: &SelectItem, idx: int): str {
+    if len(item.alias) > 0 { return item.alias.clone() }
+    match &item.expr {
+        Expr.Col(_, nm) { return nm.clone() }
+        Expr.Call(fnName, _, _, _) { return fnName.clone() }
+        else { return "col_" + (idx + 1).toStr() }
+    }
+}
+
+// ---------------------------------------------------------------- sorting
+
+type SortEntry = record {
+    pub row: []Val
+    pub keys: []Val
+}
+
+fn cmpSortEntry(a: &SortEntry, b: &SortEntry, orderBy: &[]OrderItem): int {
+    for i in 0..len(orderBy) {
+        let oi = &orderBy[i]
+        let nf = match oi.nullsFirst {
+            Some(v) { v }
+            None { oi.desc }
+        }
+        let c = a.keys[i].sortCmp(&b.keys[i], nf)
+        if c != 0 {
+            return if oi.desc { -c } else { c }
+        }
+    }
+    return 0
+}
+
+fn sortEntries(entries: mut &[]SortEntry, orderBy: &[]OrderItem) {
+    // Bottom-up merge sort for O(n log n) stability without recursion limits
+    let n = len(entries)
+    if n <= 1 { return }
+    var width = 1
+    while width < n {
+        var i = 0
+        while i < n {
+            let mid = min(i + width, n)
+            let hi = min(i + 2 * width, n)
+            if mid < hi {
+                var merged: []SortEntry = []
+                var l = i
+                var r = mid
+                while l < mid && r < hi {
+                    if cmpSortEntry(&entries[l], &entries[r], orderBy) <= 0 {
+                        append(mut &merged, SortEntry{row: cloneValSlice(&entries[l].row), keys: cloneValSlice(&entries[l].keys)})
+                        l += 1
+                    } else {
+                        append(mut &merged, SortEntry{row: cloneValSlice(&entries[r].row), keys: cloneValSlice(&entries[r].keys)})
+                        r += 1
+                    }
+                }
+                while l < mid {
+                    append(mut &merged, SortEntry{row: cloneValSlice(&entries[l].row), keys: cloneValSlice(&entries[l].keys)})
+                    l += 1
+                }
+                while r < hi {
+                    append(mut &merged, SortEntry{row: cloneValSlice(&entries[r].row), keys: cloneValSlice(&entries[r].keys)})
+                    r += 1
+                }
+                for k in 0..len(merged) {
+                    entries[i + k] = replace(mut &merged[k], SortEntry{row: [], keys: []})
+                }
+            }
+            i += 2 * width
+        }
+        width = width * 2
+    }
+}
+
+fn cloneValSlice(vs: &[]Val): []Val {
+    var out: []Val = []
+    for v in vs { append(mut &out, v.clone()) }
+    return out
+}
+
+fn rowKeyStr(row: &[]Val): str {
+    var b = ""
+    for i in 0..len(row) {
+        if i > 0 { b.addByte('\x1f') }
+        b += &row[i].keyStr()
+    }
+    return b
+}
+
+fn exprColsIn(e: &Expr, cols: &[]ColMeta): bool {
+    match e {
+        Expr.Lit(_) { return true }
+        Expr.Col(tbl, nm) {
+            match resolveColIdx(cols, tbl, nm) {
+                Ok(opt) { return opt.isSome() }
+                Err(_) { return false }
+            }
+        }
+        Expr.Unary(_, inner) { return exprColsIn(inner, cols) }
+        Expr.Binary(_, l, r) { return exprColsIn(l, cols) && exprColsIn(r, cols) }
+        Expr.IsNull(inner, _) { return exprColsIn(inner, cols) }
+        Expr.Between(ex, lo, hi, _) {
+            return exprColsIn(ex, cols) && exprColsIn(lo, cols) && exprColsIn(hi, cols)
+        }
+        Expr.InList(ex, items, _) {
+            if !exprColsIn(ex, cols) { return false }
+            for it in items { if !exprColsIn(it, cols) { return false } }
+            return true
+        }
+        Expr.Case(base, branches, el) {
+            match base {
+                Some(b) { if !exprColsIn(b, cols) { return false } }
+                None {}
+            }
+            for br in branches {
+                if !exprColsIn(&br.cond, cols) || !exprColsIn(&br.thenExpr, cols) { return false }
+            }
+            match el {
+                Some(ee) { if !exprColsIn(ee, cols) { return false } }
+                None {}
+            }
+            return true
+        }
+        Expr.Cast(inner, _) { return exprColsIn(inner, cols) }
+        Expr.Call(name, args, _, _) {
+            if isAggName(name) { return false }
+            for a in args { if !exprColsIn(a, cols) { return false } }
+            return true
+        }
+        else { return false }
+    }
+}
+
+fn evalPreJoinWhere(w: &Expr, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[bool, str] {
+    match w {
+        Expr.Binary(op, l, r) {
+            match op {
+                BinOp.And {
+                    if !try evalPreJoinWhere(l, row, selItems, ctx, mut &sess) { return Ok(false) }
+                    return evalPreJoinWhere(r, row, selItems, ctx, mut &sess)
+                }
+                else {}
+            }
+        }
+        else {}
+    }
+    if exprColsIn(w, &ctx.cols) {
+        let v = try evalExprRow(w, row, selItems, ctx, mut &sess)
+        return Ok(v.asBool().unwrapOr(false))
+    }
+    return Ok(true)
+}
+
+// ---------------------------------------------------------------- block execution
+
+fn blockIsAgg(b: &QueryBlock): bool {
+    if len(b.groupBy) > 0 || b.havingExpr.isSome() { return true }
+    for it in b.selectItems {
+        if exprHasAgg(&it.expr) { return true }
+    }
+    return false
+}
+
+type SelSlot = value closed {
+    StarCol(int)
+    Orig(int)
+}
+
+fn cloneCols(cs: &[]ColMeta): []ColMeta {
+    var out: []ColMeta = []
+    for c in cs { append(mut &out, ColMeta{table: c.table.clone(), name: c.name.clone()}) }
+    return out
+}
+
+fn expandSelectSlots(items: &[]SelectItem, cols: &[]ColMeta): Result[[]SelSlot, str] {
+    var out: []SelSlot = []
+    for i in 0..len(items) {
+        match &items[i].expr {
+            Expr.Star(tbl) {
+                var matched = false
+                let wantTbl = strings.toLowerAscii(tbl)
+                for ci in 0..len(cols) {
+                    if len(wantTbl) == 0 || strings.toLowerAscii(&cols[ci].table) == wantTbl {
+                        matched = true
+                        append(mut &out, SelSlot.StarCol(ci))
+                    }
+                }
+                if !matched && len(wantTbl) > 0 {
+                    return Err("unknown table alias in " + tbl + ".*")
+                }
+            }
+            else {
+                append(mut &out, SelSlot.Orig(i))
+            }
+        }
+    }
+    return Ok(out)
+}
+
+fn evalSlotRow(slot: SelSlot, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[Val, str] {
+    match slot {
+        SelSlot.StarCol(ci) { return Ok(row[ci].clone()) }
+        SelSlot.Orig(si) { return evalExprRow(&selItems[si].expr, row, selItems, ctx, mut &sess) }
+    }
+}
+
+fn evalSlotGroup(slot: SelSlot, grpRows: &[][]Val, repRow: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[Val, str] {
+    match slot {
+        SelSlot.StarCol(ci) {
+            if len(repRow) == 0 { return Err("column reference in aggregate without matching row") }
+            return Ok(repRow[ci].clone())
+        }
+        SelSlot.Orig(si) { return evalExprGroup(&selItems[si].expr, grpRows, repRow, selItems, ctx, mut &sess) }
+    }
+}
+
+fn execBlock(b: &QueryBlock, ctes: &FastMap[str, TableData], outerRow: &[]Val, outerCols: &[]ColMeta, sess: mut &Session): Result[TableData, str] {
+    var ctx = emptyCtx(ctes)
+    let selRef = &b.selectItems
+    // Populate aliasIdx from SELECT items (for Option A alias visibility in WHERE/GROUP BY/ORDER BY)
+    let isAgg = blockIsAgg(b)
+    for si in 0..len(b.selectItems) {
+        let it = &b.selectItems[si]
+        if len(it.alias) > 0 && !exprHasAgg(&it.expr) {
+            let lo = strings.toLowerAscii(&it.alias)
+            if !ctx.aliasIdx.has(&lo) {
+                ctx.aliasIdx.put(lo, si)
+            }
+        }
+    }
+
+    // Build source hint
+    var hint = sqlsh_sources.defaultHint()
+    match &b.whereExpr {
+        Some(w) { hint.pid = extractPidHint(w) }
+        None {}
+    }
+    if !isAgg && !b.distinct && len(b.orderBy) == 0 && len(b.joins) == 0 {
+        match &b.limitExpr {
+            Some(le) {
+                var emptyRow: []Val = []
+                let lv = try evalExprRow(le, &emptyRow, selRef, &ctx, mut &sess)
+                match lv.asInt() {
+                    Some(n) {
+                        var off = 0
+                        match &b.offsetExpr {
+                            Some(oe) {
+                                let ov = try evalExprRow(oe, &emptyRow, selRef, &ctx, mut &sess)
+                                off = max(0, ov.asInt().unwrapOr(0))
+                            }
+                            None {}
+                        }
+                        hint.maxRows = max(0, n) + off
+                    }
+                    None {}
+                }
+            }
+            None {}
+        }
+    }
+
+    // Seed rows from FROM (or single empty row when SELECT without FROM)
+    var curCols: []ColMeta = []
+    for oc in outerCols {
+        append(mut &curCols, ColMeta{table: oc.table.clone(), name: oc.name.clone()})
+    }
+    var curRows: [][]Val = []
+    match &b.fromItem {
+        None {
+            append(mut &curRows, cloneValSlice(outerRow))
+        }
+        Some(fi) {
+            ctx.cols = cloneCols(&curCols)
+            let t0 = try loadFromItem(fi, &hint, outerRow, selRef, &ctx, mut &sess)
+            let tblAlias = effectiveAlias(fi)
+            for c in t0.cols {
+                append(mut &curCols, ColMeta{table: tblAlias.clone(), name: c.clone()})
+            }
+            for r in t0.rows {
+                var combined = cloneValSlice(outerRow)
+                for v in r { append(mut &combined, v.clone()) }
+                append(mut &curRows, combined)
+            }
+        }
+    }
+
+    // Process JOINs (pushing down single-side WHERE conjuncts before lateral joins)
+    for j in b.joins {
+        ctx.cols = cloneCols(&curCols)
+        match &b.whereExpr {
+            Some(w) {
+                var kept: [][]Val = []
+                for r in curRows {
+                    if try evalPreJoinWhere(w, r, selRef, &ctx, mut &sess) {
+                        append(mut &kept, cloneValSlice(r))
+                    }
+                }
+                curRows = kept
+            }
+            None {}
+        }
+        let jAlias = effectiveAlias(&j.item)
+        var isCorrelated = false
+        match &j.item.spec {
+            SourceSpec.TableFn(_, _, args) {
+                for a in args { if exprHasCol(a) { isCorrelated = true; break } }
+            }
+            SourceSpec.Subquery(_) { isCorrelated = true }
+            else {}
+        }
+        var cachedRight: Option[TableData] = None
+        if !isCorrelated {
+            var emptyRow: []Val = []
+            cachedRight = Some(try loadFromItem(&j.item, &sqlsh_sources.defaultHint(), &emptyRow, selRef, &ctx, mut &sess))
+        }
+        var rightCols: []str = []
+        match &cachedRight {
+            Some(rt) {
+                for c in rt.cols { append(mut &rightCols, c.clone()) }
+            }
+            None {}
+        }
+
+        var nextRows: [][]Val = []
+        var knownRightCols = len(rightCols) > 0
+        for lrow in curRows {
+            let rtbl = match &cachedRight {
+                Some(rt) { cloneTableData(rt) }
+                None { try loadFromItem(&j.item, &sqlsh_sources.defaultHint(), &lrow, selRef, &ctx, mut &sess) }
+            }
+            if !knownRightCols {
+                for c in rtbl.cols { append(mut &rightCols, c.clone()) }
+                knownRightCols = true
+            }
+            var jCols: []ColMeta = []
+            for c in curCols { append(mut &jCols, ColMeta{table: c.table.clone(), name: c.name.clone()}) }
+            for c in rightCols { append(mut &jCols, ColMeta{table: jAlias.clone(), name: c.clone()}) }
+            ctx.cols = jCols
+
+            var matchedAny = false
+            for rrow in rtbl.rows {
+                var combined = cloneValSlice(&lrow)
+                for v in rrow { append(mut &combined, v.clone()) }
+                var pass = true
+                match &j.onExpr {
+                    Some(onE) {
+                        let ov = try evalExprRow(onE, &combined, selRef, &ctx, mut &sess)
+                        pass = ov.asBool().unwrapOr(false)
+                    }
+                    None {}
+                }
+                if pass {
+                    matchedAny = true
+                    append(mut &nextRows, combined)
+                }
+            }
+            if !matchedAny {
+                match j.kind {
+                    JoinKind.Left {
+                        var combined = cloneValSlice(&lrow)
+                        for _c in rightCols { append(mut &combined, Val.Null) }
+                        append(mut &nextRows, combined)
+                    }
+                    else {}
+                }
+            }
+        }
+        for c in rightCols {
+            append(mut &curCols, ColMeta{table: jAlias.clone(), name: c.clone()})
+        }
+        curRows = nextRows
+    }
+
+    // Strip outerCols prefix from curCols/curRows if outerCols was non-empty
+    if len(outerCols) > 0 {
+        let dropN = len(outerCols)
+        var trimmedCols: []ColMeta = []
+        for i in dropN..len(curCols) {
+            append(mut &trimmedCols, ColMeta{table: curCols[i].table.clone(), name: curCols[i].name.clone()})
+        }
+        var trimmedRows: [][]Val = []
+        for r in curRows {
+            var nr: []Val = []
+            for i in dropN..len(r) { append(mut &nr, r[i].clone()) }
+            append(mut &trimmedRows, nr)
+        }
+        curCols = trimmedCols
+        curRows = trimmedRows
+    }
+    ctx.cols = cloneCols(&curCols)
+
+    // WHERE filter
+    match &b.whereExpr {
+        Some(w) {
+            var filtered: [][]Val = []
+            for r in curRows {
+                let v = try evalExprRow(w, r, selRef, &ctx, mut &sess)
+                if v.asBool().unwrapOr(false) {
+                    append(mut &filtered, cloneValSlice(r))
+                }
+            }
+            curRows = filtered
+        }
+        None {}
+    }
+
+    // Determine effective SELECT slots
+    var selSlots: []SelSlot = []
+    if b.hasSelect {
+        selSlots = try expandSelectSlots(selRef, &curCols)
+    } else {
+        for ci in 0..len(curCols) {
+            append(mut &selSlots, SelSlot.StarCol(ci))
+        }
+    }
+    var outCols: []str = []
+    for outIdx in 0..len(selSlots) {
+        match selSlots[outIdx] {
+            SelSlot.StarCol(ci) { append(mut &outCols, curCols[ci].name.clone()) }
+            SelSlot.Orig(si) { append(mut &outCols, inferSelectName(&selRef[si], outIdx)) }
+        }
+    }
+
+    // Project & collect SortEntry list (handling GROUP BY / aggregates vs row-wise)
+    var entries: []SortEntry = []
+    if isAgg {
+        var groupOrder: []str = []
+        var groups = newFastMap[str, [][]Val]()
+        if len(b.groupBy) == 0 {
+            append(mut &groupOrder, "__all__")
+            groups.put("__all__", curRows)
+        } else {
+            for r in curRows {
+                var keyParts: []str = []
+                for gExpr in b.groupBy {
+                    var gv = Val.Null
+                    match gExpr {
+                        Expr.Lit(lv) {
+                            match lv {
+                                Val.Int(pos1) {
+                                    if pos1 >= 1 && pos1 <= len(selSlots) {
+                                        gv = try evalSlotRow(selSlots[pos1 - 1], r, selRef, &ctx, mut &sess)
+                                    } else {
+                                        return Err("GROUP BY position out of range: " + pos1.toStr())
+                                    }
+                                }
+                                else { gv = try evalExprRow(gExpr, r, selRef, &ctx, mut &sess) }
+                            }
+                        }
+                        else { gv = try evalExprRow(gExpr, r, selRef, &ctx, mut &sess) }
+                    }
+                    append(mut &keyParts, gv.keyStr())
+                }
+                let gkey = strings.join(&keyParts, "\x1f")
+                match groups.get(&gkey) {
+                    Some(existing) {
+                        var list = cloneRowsList(existing)
+                        append(mut &list, cloneValSlice(r))
+                        groups.put(gkey, list)
+                    }
+                    None {
+                        append(mut &groupOrder, gkey.clone())
+                        groups.put(gkey, [cloneValSlice(r)])
+                    }
+                }
+            }
+        }
+
+        for gk in groupOrder {
+            let grp = match groups.get(&gk) {
+                Some(g) { g }
+                None { continue }
+            }
+            var emptyRep: []Val = []
+            let rep: &[]Val = if len(grp) > 0 { &grp[0] } else { &emptyRep }
+            match &b.havingExpr {
+                Some(hv) {
+                    let hres = try evalExprGroup(hv, grp, rep, selRef, &ctx, mut &sess)
+                    if !hres.asBool().unwrapOr(false) { continue }
+                }
+                None {}
+            }
+            var projRow: []Val = []
+            for sl in selSlots {
+                append(mut &projRow, try evalSlotGroup(sl, grp, rep, selRef, &ctx, mut &sess))
+            }
+            var ordKeys: []Val = []
+            for oi in b.orderBy {
+                var kv = Val.Null
+                var resolvedFromOut = false
+                match &oi.expr {
+                    Expr.Lit(lv) {
+                        match lv {
+                            Val.Int(pos1) {
+                                if pos1 >= 1 && pos1 <= len(projRow) {
+                                    kv = projRow[pos1 - 1].clone()
+                                    resolvedFromOut = true
+                                }
+                            }
+                            else {}
+                        }
+                    }
+                    Expr.Col(tbl, nm) {
+                        if len(tbl) == 0 {
+                            let lo = strings.toLowerAscii(nm)
+                            for ci in 0..len(outCols) {
+                                if strings.toLowerAscii(&outCols[ci]) == lo {
+                                    kv = projRow[ci].clone()
+                                    resolvedFromOut = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    else {}
+                }
+                if !resolvedFromOut {
+                    kv = try evalExprGroup(&oi.expr, grp, rep, selRef, &ctx, mut &sess)
+                }
+                append(mut &ordKeys, kv)
+            }
+            append(mut &entries, SortEntry{row: projRow, keys: ordKeys})
+        }
+    } else {
+        for r in curRows {
+            var projRow: []Val = []
+            for sl in selSlots {
+                append(mut &projRow, try evalSlotRow(sl, r, selRef, &ctx, mut &sess))
+            }
+            var ordKeys: []Val = []
+            for oi in b.orderBy {
+                var kv = Val.Null
+                var resolvedFromOut = false
+                match &oi.expr {
+                    Expr.Lit(lv) {
+                        match lv {
+                            Val.Int(pos1) {
+                                if pos1 >= 1 && pos1 <= len(projRow) {
+                                    kv = projRow[pos1 - 1].clone()
+                                    resolvedFromOut = true
+                                }
+                            }
+                            else {}
+                        }
+                    }
+                    else {}
+                }
+                if !resolvedFromOut {
+                    kv = try evalExprRow(&oi.expr, r, selRef, &ctx, mut &sess)
+                }
+                append(mut &ordKeys, kv)
+            }
+            append(mut &entries, SortEntry{row: projRow, keys: ordKeys})
+        }
+    }
+
+    // DISTINCT
+    if b.distinct {
+        var seen = newFastMap[str, bool]()
+        var uniq: []SortEntry = []
+        for ent in entries {
+            let k = rowKeyStr(&ent.row)
+            if !seen.has(&k) {
+                seen.put(k, true)
+                append(mut &uniq, SortEntry{row: cloneValSlice(&ent.row), keys: cloneValSlice(&ent.keys)})
+            }
+        }
+        entries = uniq
+    }
+
+    // ORDER BY
+    if len(b.orderBy) > 0 {
+        sortEntries(mut &entries, &b.orderBy)
+    }
+
+    // OFFSET & LIMIT
+    var emptyRow: []Val = []
+    var offset = 0
+    match &b.offsetExpr {
+        Some(oe) {
+            let ov = try evalExprRow(oe, &emptyRow, selRef, &ctx, mut &sess)
+            offset = max(0, ov.asInt().unwrapOr(0))
+        }
+        None {}
+    }
+    var limit = -1
+    match &b.limitExpr {
+        Some(le) {
+            let lv = try evalExprRow(le, &emptyRow, selRef, &ctx, mut &sess)
+            limit = max(0, lv.asInt().unwrapOr(0))
+        }
+        None {}
+    }
+
+    var finalRows: [][]Val = []
+    var idx = offset
+    while idx < len(entries) {
+        if limit >= 0 && len(finalRows) >= limit { break }
+        append(mut &finalRows, cloneValSlice(&entries[idx].row))
+        idx += 1
+    }
+    return Ok(TableData{cols: outCols, rows: finalRows})
+}
+
+fn cloneRowsList(rs: &[][]Val): [][]Val {
+    var out: [][]Val = []
+    for r in rs { append(mut &out, cloneValSlice(r)) }
+    return out
+}
+
+fn renameCteCols(t: TableData, cols: &[]str): Result[TableData, str] {
+    if len(cols) == 0 { return Ok(t) }
+    if len(cols) != len(t.cols) {
+        return Err("CTE column list has " + len(cols).toStr() + " names, query produces " + len(t.cols).toStr())
+    }
+    var nc: []str = []
+    for c in cols { append(mut &nc, c.clone()) }
+    var mutT = t
+    return Ok(TableData{cols: nc, rows: replace(mut &mutT.rows, [])})
+}
+
+fn execQueryOuter(q: &Query, parentCtes: &FastMap[str, TableData], outerRow: &[]Val, outerCols: &[]ColMeta, sess: mut &Session): Result[TableData, str] {
+    var ctes = cloneTableMap(parentCtes)
+    for cte in q.ctes {
+        if cte.recursive && len(cte.query.tail) > 0 {
+            let seed = try renameCteCols(try execBlock(&cte.query.head, &ctes, outerRow, outerCols, mut &sess), &cte.cols)
+            var acc = cloneTableData(&seed)
+            var working = seed
+            var seen = newFastMap[str, bool]()
+            for r in acc.rows { seen.put(rowKeyStr(r), true) }
+            var iter = 0
+            while len(working.rows) > 0 && iter < 10000 {
+                iter += 1
+                ctes.put(cte.name.clone(), working)
+                var deltaRows: [][]Val = []
+                for t in cte.query.tail {
+                    let step = try execBlock(&t.block, &ctes, outerRow, outerCols, mut &sess)
+                    for r in step.rows {
+                        match t.op {
+                            SetOp.Union {
+                                let k = rowKeyStr(r)
+                                if !seen.has(&k) {
+                                    seen.put(k, true)
+                                    append(mut &deltaRows, cloneValSlice(r))
+                                    append(mut &acc.rows, cloneValSlice(r))
+                                }
+                            }
+                            SetOp.UnionAll {
+                                append(mut &deltaRows, cloneValSlice(r))
+                                append(mut &acc.rows, cloneValSlice(r))
+                            }
+                        }
+                    }
+                }
+                working = TableData{cols: cloneStrs(&acc.cols), rows: deltaRows}
+            }
+            ctes.put(cte.name.clone(), acc)
+        } else {
+            let res = try renameCteCols(try execQueryOuter(&cte.query, &ctes, outerRow, outerCols, mut &sess), &cte.cols)
+            ctes.put(cte.name.clone(), res)
+        }
+    }
+
+    var res = try execBlock(&q.head, &ctes, outerRow, outerCols, mut &sess)
+    for t in q.tail {
+        let rhs = try execBlock(&t.block, &ctes, outerRow, outerCols, mut &sess)
+        if len(rhs.cols) != len(res.cols) && len(res.cols) > 0 {
+            return Err("UNION branch column count mismatch")
+        }
+        match t.op {
+            SetOp.UnionAll {
+                for r in rhs.rows { append(mut &res.rows, cloneValSlice(r)) }
+            }
+            SetOp.Union {
+                var seen = newFastMap[str, bool]()
+                var uniq: [][]Val = []
+                for r in res.rows {
+                    let k = rowKeyStr(r)
+                    if !seen.has(&k) {
+                        seen.put(k, true)
+                        append(mut &uniq, cloneValSlice(r))
+                    }
+                }
+                for r in rhs.rows {
+                    let k = rowKeyStr(r)
+                    if !seen.has(&k) {
+                        seen.put(k, true)
+                        append(mut &uniq, cloneValSlice(r))
+                    }
+                }
+                res.rows = uniq
+            }
+        }
+    }
+
+    if len(q.orderBy) > 0 {
+        var ctx = emptyCtx(&ctes)
+        let noSel: []SelectItem = []
+        for c in res.cols { append(mut &ctx.cols, ColMeta{table: "", name: c.clone()}) }
+        var entries: []SortEntry = []
+        for r in res.rows {
+            var keys: []Val = []
+            for oi in q.orderBy {
+                var kv = Val.Null
+                var gotPos = false
+                match &oi.expr {
+                    Expr.Lit(lv) {
+                        match lv {
+                            Val.Int(pos1) {
+                                if pos1 >= 1 && pos1 <= len(r) {
+                                    kv = r[pos1 - 1].clone()
+                                    gotPos = true
+                                }
+                            }
+                            else {}
+                        }
+                    }
+                    else {}
+                }
+                if !gotPos {
+                    kv = try evalExprRow(&oi.expr, r, &noSel, &ctx, mut &sess)
+                }
+                append(mut &keys, kv)
+            }
+            append(mut &entries, SortEntry{row: cloneValSlice(r), keys: keys})
+        }
+        sortEntries(mut &entries, &q.orderBy)
+        var sorted: [][]Val = []
+        for ent in entries { append(mut &sorted, cloneValSlice(&ent.row)) }
+        res.rows = sorted
+    }
+
+    if q.offsetExpr.isSome() || q.limitExpr.isSome() {
+        var ctx = emptyCtx(&ctes)
+        let noSel: []SelectItem = []
+        var emptyRow: []Val = []
+        var off = 0
+        match &q.offsetExpr {
+            Some(oe) {
+                let ov = try evalExprRow(oe, &emptyRow, &noSel, &ctx, mut &sess)
+                off = max(0, ov.asInt().unwrapOr(0))
+            }
+            None {}
+        }
+        var lim = -1
+        match &q.limitExpr {
+            Some(le) {
+                let lv = try evalExprRow(le, &emptyRow, &noSel, &ctx, mut &sess)
+                lim = max(0, lv.asInt().unwrapOr(0))
+            }
+            None {}
+        }
+        var sliced: [][]Val = []
+        var idx = off
+        while idx < len(res.rows) {
+            if lim >= 0 && len(sliced) >= lim { break }
+            append(mut &sliced, cloneValSlice(&res.rows[idx]))
+            idx += 1
+        }
+        res.rows = sliced
+    }
+    return Ok(res)
+}
+
+fn cloneStrs(xs: &[]str): []str {
+    var out: []str = []
+    for x in xs { append(mut &out, x.clone()) }
+    return out
+}
+
+pub type ExecOutput = closed {
+    Rows(TableData)
+    Message(str)
+}
+
+pub fn execStmt(st: &Stmt, sess: mut &Session): Result[ExecOutput, str] {
+    var emptyCtes = newFastMap[str, TableData]()
+    var emptyRow: []Val = []
+    var emptyCols: []ColMeta = []
+    match st {
+        Stmt.RunQuery(q) {
+            return Ok(ExecOutput.Rows(try execQueryOuter(q, &emptyCtes, &emptyRow, &emptyCols, mut &sess)))
+        }
+        Stmt.Let(name, q) {
+            let res = try execQueryOuter(q, &emptyCtes, &emptyRow, &emptyCols, mut &sess)
+            let count = len(res.rows)
+            sess.vars.put(name.clone(), res)
+            return Ok(ExecOutput.Message($"LET {name} ({count} rows)"))
+        }
+        Stmt.ShowTables {
+            return Ok(ExecOutput.Rows(sqlsh_sources.showTablesData()))
+        }
+        Stmt.Describe(name) {
+            match sess.vars.get(name) {
+                Some(t) {
+                    var rows: [][]Val = []
+                    for c in t.cols {
+                        append(mut &rows, [Val.Text(c.clone()), Val.Text("session_var")])
+                    }
+                    return Ok(ExecOutput.Rows(TableData{cols: ["column", "source"], rows: rows}))
+                }
+                None {}
+            }
+            match sqlsh_sources.describeMeta(name) {
+                Some(m) {
+                    return Ok(ExecOutput.Rows(TableData{
+                        cols: ["schema_name", "table_name", "kind", "columns", "description"],
+                        rows: [[Val.Text(m.schema.clone()), Val.Text(m.name.clone()), Val.Text(m.kind.clone()), Val.Text(m.cols.clone()), Val.Text(m.desc.clone())]]
+                    }))
+                }
+                None { return Err("unknown table or variable: " + name) }
+            }
+        }
+    }
+}

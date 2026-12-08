@@ -1,0 +1,1072 @@
+// sqlsh_sources: Linux /proc, /sys, /etc, filesystem, file-content, and
+// shell data sources for sqlsh.
+
+import "collections"
+import "csv"
+import "fs"
+import "glob"
+import "io"
+import "json"
+import "os"
+import "paths"
+import "proc"
+import "regex"
+import "strings"
+import "./htop_proc" as hp
+import "./sqlsh_ast"
+
+type Val = sqlsh_ast.Val
+
+pub type TableData = record {
+    pub cols: []str
+    pub rows: [][]Val
+}
+
+pub type SourceHint = record {
+    pub pid: Option[int]
+    pub maxRows: int
+}
+
+pub fn defaultHint(): SourceHint {
+    return SourceHint{pid: None, maxRows: -1}
+}
+
+pub type TableMeta = record {
+    pub schema: str
+    pub name: str
+    pub kind: str
+    pub cols: str
+    pub desc: str
+}
+
+pub fn catalogMeta(): []TableMeta {
+    return [
+        TableMeta{schema: "proc", name: "processes", kind: "table", cols: "pid, ppid, uid, user, state, threads, priority, nice, virt_bytes, rss_bytes, shr_bytes, utime, stime, comm, cmdline, is_kthread", desc: "Running Linux processes (/proc)"},
+        TableMeta{schema: "proc", name: "threads", kind: "table", cols: "pid, tgid, ppid, uid, user, state, threads, priority, nice, virt_bytes, rss_bytes, shr_bytes, utime, stime, comm, cmdline, is_thread, is_kthread", desc: "All processes and kernel/user threads (/proc/*/task)"},
+        TableMeta{schema: "proc", name: "open_files", kind: "table / table_fn(pid?)", cols: "pid, fd, path, kind", desc: "Open file descriptors (/proc/<pid>/fd)"},
+        TableMeta{schema: "proc", name: "env", kind: "table / table_fn(pid?)", cols: "pid, name, value", desc: "Process environment variables (/proc/<pid>/environ)"},
+        TableMeta{schema: "proc", name: "meminfo", kind: "table", cols: "key, kb, bytes", desc: "Kernel memory counters (/proc/meminfo)"},
+        TableMeta{schema: "proc", name: "cpu_stat", kind: "table", cols: "cpu, user, nice, system, idle, iowait, irq, softirq, steal, guest", desc: "Cumulative CPU jiffy counters (/proc/stat)"},
+        TableMeta{schema: "proc", name: "loadavg", kind: "table", cols: "one, five, fifteen, running, entities", desc: "System load average (/proc/loadavg)"},
+        TableMeta{schema: "proc", name: "mounts", kind: "table", cols: "device, mountpoint, fstype, options, dump_freq, pass_no", desc: "Mounted filesystems (/proc/mounts)"},
+        TableMeta{schema: "proc", name: "sockets", kind: "table", cols: "proto, state, local_addr, local_port, remote_addr, remote_port, uid, inode, path", desc: "TCP, UDP, and Unix domain sockets (/proc/net/*)"},
+        TableMeta{schema: "sys", name: "users", kind: "table", cols: "username, uid, gid, gecos, home, shell", desc: "Local users (/etc/passwd)"},
+        TableMeta{schema: "sys", name: "groups", kind: "table", cols: "name, gid, members", desc: "Local groups (/etc/group)"},
+        TableMeta{schema: "sys", name: "env", kind: "table", cols: "name, value", desc: "Current shell environment variables"},
+        TableMeta{schema: "sys", name: "tables", kind: "table", cols: "schema_name, table_name, kind, columns, description", desc: "Catalog of built-in virtual tables and functions"},
+        TableMeta{schema: "fs", name: "ls", kind: "table / table_fn(path?)", cols: "name, path, kind, size, mtime, mode, perm, uid, gid, ino, nlink, ext", desc: "Non-recursive directory entries"},
+        TableMeta{schema: "fs", name: "files", kind: "table / table_fn(root?, max_depth?)", cols: "name, path, dir, ext, kind, size, mtime, mode, perm, uid, gid, ino, nlink", desc: "Recursive directory walk (defaults to '.')"},
+        TableMeta{schema: "fs", name: "lines", kind: "table_fn(path)", cols: "path, line_no, line", desc: "Lines of a text file"},
+        TableMeta{schema: "fs", name: "grep", kind: "table_fn(path_or_glob, pattern)", cols: "path, line_no, line", desc: "Regex search across a file, directory, or glob"},
+        TableMeta{schema: "fs", name: "read_text", kind: "table_fn(path)", cols: "path, size, content", desc: "Whole file contents as text"},
+        TableMeta{schema: "fs", name: "read_csv", kind: "table_fn(path, delim?)", cols: "<header columns>", desc: "CSV/TSV file parsed with header row"},
+        TableMeta{schema: "fs", name: "read_json", kind: "table_fn(path)", cols: "<inferred columns>", desc: "JSON file (object or array of objects)"},
+        TableMeta{schema: "fs", name: "read_jsonl", kind: "table_fn(path)", cols: "<inferred columns>", desc: "Newline-delimited JSON file"},
+        TableMeta{schema: "sh", name: "exec", kind: "table_fn(cmd)", cols: "line_no, line", desc: "Stdout lines from running a shell command"},
+        TableMeta{schema: "sh", name: "stdin", kind: "table / table_fn()", cols: "line_no, line", desc: "Lines from standard input"},
+    ]
+}
+
+type SchemaName = record {
+    schema: str
+    name: str
+}
+
+fn resolveAlias(schema: &str, name: &str): SchemaName {
+    if len(schema) > 0 { return SchemaName{schema: schema.clone(), name: name.clone()} }
+    if name == "processes" || name == "ps" { return SchemaName{schema: "proc", name: "processes"} }
+    if name == "threads" { return SchemaName{schema: "proc", name: "threads"} }
+    if name == "open_files" || name == "lsof" { return SchemaName{schema: "proc", name: "open_files"} }
+    if name == "meminfo" { return SchemaName{schema: "proc", name: "meminfo"} }
+    if name == "cpu_stat" { return SchemaName{schema: "proc", name: "cpu_stat"} }
+    if name == "loadavg" { return SchemaName{schema: "proc", name: "loadavg"} }
+    if name == "mounts" { return SchemaName{schema: "proc", name: "mounts"} }
+    if name == "sockets" || name == "ss" { return SchemaName{schema: "proc", name: "sockets"} }
+    if name == "users" { return SchemaName{schema: "sys", name: "users"} }
+    if name == "groups" { return SchemaName{schema: "sys", name: "groups"} }
+    if name == "env" { return SchemaName{schema: "sys", name: "env"} }
+    if name == "tables" { return SchemaName{schema: "sys", name: "tables"} }
+    if name == "ls" { return SchemaName{schema: "fs", name: "ls"} }
+    if name == "files" { return SchemaName{schema: "fs", name: "files"} }
+    if name == "lines" { return SchemaName{schema: "fs", name: "lines"} }
+    if name == "grep" { return SchemaName{schema: "fs", name: "grep"} }
+    if name == "read_text" { return SchemaName{schema: "fs", name: "read_text"} }
+    if name == "read_csv" { return SchemaName{schema: "fs", name: "read_csv"} }
+    if name == "read_json" { return SchemaName{schema: "fs", name: "read_json"} }
+    if name == "read_jsonl" { return SchemaName{schema: "fs", name: "read_jsonl"} }
+    if name == "exec" { return SchemaName{schema: "sh", name: "exec"} }
+    if name == "stdin" { return SchemaName{schema: "sh", name: "stdin"} }
+    return SchemaName{schema: "", name: name.clone()}
+}
+
+pub fn describeMeta(rawName: &str): Option[TableMeta] {
+    var sc = ""
+    var nm = strings.toLowerAscii(rawName)
+    match strings.cut(&nm, ".") {
+        Some(c) { sc = c.before.clone(); nm = c.after.clone() }
+        None {}
+    }
+    let resolved = resolveAlias(&sc, &nm)
+    for m in catalogMeta() {
+        if m.schema == resolved.schema && m.name == resolved.name {
+            return Some(TableMeta{
+                schema: m.schema.clone(),
+                name: m.name.clone(),
+                kind: m.kind.clone(),
+                cols: m.cols.clone(),
+                desc: m.desc.clone()
+            })
+        }
+    }
+    return None
+}
+
+pub fn showTablesData(): TableData {
+    let cols = ["schema_name", "table_name", "kind", "columns", "description"]
+    var rows: [][]Val = []
+    for m in catalogMeta() {
+        append(mut &rows, [
+            Val.Text(m.schema.clone()),
+            Val.Text(m.name.clone()),
+            Val.Text(m.kind.clone()),
+            Val.Text(m.cols.clone()),
+            Val.Text(m.desc.clone())
+        ])
+    }
+    return TableData{cols: cols, rows: rows}
+}
+
+// ---------------------------------------------------------------- /proc helpers
+
+fn readProcProcesses(includeThreads: bool, hint: &SourceHint): TableData {
+    let snap = hp.sampleProc(4)
+    let users = hp.loadPasswdCache()
+    var rows: [][]Val = []
+    let cols = if includeThreads {
+        ["pid", "tgid", "ppid", "uid", "user", "state", "threads", "priority", "nice", "virt_bytes", "rss_bytes", "shr_bytes", "utime", "stime", "comm", "cmdline", "is_thread", "is_kthread"]
+    } else {
+        ["pid", "ppid", "uid", "user", "state", "threads", "priority", "nice", "virt_bytes", "rss_bytes", "shr_bytes", "utime", "stime", "comm", "cmdline", "is_kthread"]
+    }
+    for p in snap.procs {
+        if !includeThreads && p.isThread { continue }
+        match hint.pid {
+            Some(wantPid) { if p.pid != wantPid { continue } }
+            None {}
+        }
+        let uname = match users.get(&p.uid) {
+            Some(u) { u.clone() }
+            None { p.uid.toStr() }
+        }
+        let stStr = strFromBytes(&[p.state])
+        if includeThreads {
+            append(mut &rows, [
+                Val.Int(p.pid),
+                Val.Int(p.tgid),
+                Val.Int(p.ppid),
+                Val.Int(p.uid),
+                Val.Text(uname),
+                Val.Text(stStr),
+                Val.Int(p.numThreads),
+                Val.Int(p.priority),
+                Val.Int(p.nice),
+                Val.Int(p.virtKb * 1024),
+                Val.Int(p.resKb * 1024),
+                Val.Int(p.shrKb * 1024),
+                Val.Int(p.utime),
+                Val.Int(p.stime),
+                Val.Text(p.comm.clone()),
+                Val.Text(p.cmdline.clone()),
+                Val.Bool(p.isThread),
+                Val.Bool(p.isKernelThread)
+            ])
+        } else {
+            append(mut &rows, [
+                Val.Int(p.pid),
+                Val.Int(p.ppid),
+                Val.Int(p.uid),
+                Val.Text(uname),
+                Val.Text(stStr),
+                Val.Int(p.numThreads),
+                Val.Int(p.priority),
+                Val.Int(p.nice),
+                Val.Int(p.virtKb * 1024),
+                Val.Int(p.resKb * 1024),
+                Val.Int(p.shrKb * 1024),
+                Val.Int(p.utime),
+                Val.Int(p.stime),
+                Val.Text(p.comm.clone()),
+                Val.Text(p.cmdline.clone()),
+                Val.Bool(p.isKernelThread)
+            ])
+        }
+        if hint.maxRows >= 0 && len(rows) >= hint.maxRows { break }
+    }
+    return TableData{cols: cols, rows: rows}
+}
+
+fn isAllDigits(s: &str): bool {
+    if len(s) == 0 { return false }
+    for i in 0..len(s) {
+        if s[i] < '0' || s[i] > '9' { return false }
+    }
+    return true
+}
+
+fn fdTargetKind(target: &str): str {
+    if strings.startsWith(target, "socket:[") { return "socket" }
+    if strings.startsWith(target, "pipe:[") { return "pipe" }
+    if strings.startsWith(target, "anon_inode:[") { return "anon_inode" }
+    if strings.startsWith(target, "/dev/") { return "device" }
+    if strings.startsWith(target, "/") { return "file" }
+    return "other"
+}
+
+fn appendPidOpenFiles(pid: int, rows: mut &[][]Val, maxRows: int) {
+    let fdDir = "/proc/" + pid.toStr() + "/fd"
+    let entries = match fs.list(&fdDir) {
+        Ok(es) { es }
+        Err(_) { return }
+    }
+    for e in entries {
+        if maxRows >= 0 && len(rows) >= maxRows { break }
+        let fdNum = strings.parseIntOpt(&e.name).unwrapOr(-1)
+        if fdNum < 0 { continue }
+        let linkPath = fdDir + "/" + e.name
+        let target = match fs.readlink(&linkPath) {
+            Ok(t) { t }
+            Err(_) { continue }
+        }
+        let kind = fdTargetKind(&target)
+        append(mut &rows, [Val.Int(pid), Val.Int(fdNum), Val.Text(target), Val.Text(kind)])
+    }
+}
+
+fn readOpenFiles(pidArg: Option[int], hint: &SourceHint): TableData {
+    let cols = ["pid", "fd", "path", "kind"]
+    var rows: [][]Val = []
+    let effPid = match pidArg {
+        Some(p) { Some(p) }
+        None { hint.pid }
+    }
+    match effPid {
+        Some(p) {
+            appendPidOpenFiles(p, mut &rows, hint.maxRows)
+            return TableData{cols: cols, rows: rows}
+        }
+        None {}
+    }
+    let procEntries = match fs.list("/proc") {
+        Ok(es) { es }
+        Err(_) { return TableData{cols: cols, rows: rows} }
+    }
+    for e in procEntries {
+        if !isAllDigits(&e.name) { continue }
+        let pid = strings.parseIntOpt(&e.name).unwrapOr(-1)
+        if pid <= 0 { continue }
+        appendPidOpenFiles(pid, mut &rows, hint.maxRows)
+        if hint.maxRows >= 0 && len(rows) >= hint.maxRows { break }
+    }
+    return TableData{cols: cols, rows: rows}
+}
+
+fn appendPidEnv(pid: int, rows: mut &[][]Val, maxRows: int) {
+    let p = "/proc/" + pid.toStr() + "/environ"
+    let text = match io.read(&p) {
+        Ok(s) { s }
+        Err(_) { return }
+    }
+    var start = 0
+    let n = len(text)
+    for i in 0..n + 1 {
+        if i == n || text[i] == 0 {
+            if i > start {
+                let entry = text[start..i]
+                let eq = strings.indexOfByte(entry, '=', 0)
+                if eq > 0 {
+                    append(mut &rows, [
+                        Val.Int(pid),
+                        Val.Text(entry[..eq].clone()),
+                        Val.Text(entry[eq + 1..].clone())
+                    ])
+                    if maxRows >= 0 && len(rows) >= maxRows { return }
+                }
+            }
+            start = i + 1
+        }
+    }
+}
+
+fn readProcEnv(pidArg: Option[int], hint: &SourceHint): TableData {
+    let cols = ["pid", "name", "value"]
+    var rows: [][]Val = []
+    let effPid = match pidArg {
+        Some(p) { Some(p) }
+        None { hint.pid }
+    }
+    match effPid {
+        Some(p) {
+            appendPidEnv(p, mut &rows, hint.maxRows)
+            return TableData{cols: cols, rows: rows}
+        }
+        None {}
+    }
+    let procEntries = match fs.list("/proc") {
+        Ok(es) { es }
+        Err(_) { return TableData{cols: cols, rows: rows} }
+    }
+    for e in procEntries {
+        if !isAllDigits(&e.name) { continue }
+        let pid = strings.parseIntOpt(&e.name).unwrapOr(-1)
+        if pid <= 0 { continue }
+        appendPidEnv(pid, mut &rows, hint.maxRows)
+        if hint.maxRows >= 0 && len(rows) >= hint.maxRows { break }
+    }
+    return TableData{cols: cols, rows: rows}
+}
+
+fn readMemInfo(): Result[TableData, str] {
+    let text = try io.read("/proc/meminfo").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let cols = ["key", "kb", "bytes"]
+    var rows: [][]Val = []
+    for line in strings.lines(&text) {
+        let colon = strings.indexOfByte(line, ':', 0)
+        if colon <= 0 { continue }
+        let key = line[..colon].clone()
+        let rest = strings.trim(line[colon + 1..])
+        let fs = strings.fields(&rest)
+        if len(fs) == 0 { continue }
+        let kb = strings.parseIntOpt(fs[0]).unwrapOr(0)
+        append(mut &rows, [Val.Text(key), Val.Int(kb), Val.Int(kb * 1024)])
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn readCpuStat(): Result[TableData, str] {
+    let text = try io.read("/proc/stat").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let st = hp.parseProcStat(&text)
+    let cols = ["cpu", "user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal", "guest"]
+    var rows: [][]Val = []
+    let t = st.total
+    append(mut &rows, [
+        Val.Text("cpu"),
+        Val.Int(t.user), Val.Int(t.nice), Val.Int(t.system), Val.Int(t.idle),
+        Val.Int(t.iowait), Val.Int(t.irq), Val.Int(t.softirq), Val.Int(t.steal), Val.Int(t.guest)
+    ])
+    for c in st.cpus {
+        append(mut &rows, [
+            Val.Text("cpu" + c.id.toStr()),
+            Val.Int(c.user), Val.Int(c.nice), Val.Int(c.system), Val.Int(c.idle),
+            Val.Int(c.iowait), Val.Int(c.irq), Val.Int(c.softirq), Val.Int(c.steal), Val.Int(c.guest)
+        ])
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn readLoadAvg(): Result[TableData, str] {
+    let text = try io.read("/proc/loadavg").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let la = hp.parseLoadAvg(&text)
+    var f1 = 0.0f
+    var f5 = 0.0f
+    var f15 = 0.0f
+    let _1 = parseFloat(&la.one, mut &f1)
+    let _5 = parseFloat(&la.five, mut &f5)
+    let _15 = parseFloat(&la.fifteen, mut &f15)
+    return Ok(TableData{
+        cols: ["one", "five", "fifteen", "running", "entities"],
+        rows: [[Val.Float(f1), Val.Float(f5), Val.Float(f15), Val.Int(la.running), Val.Int(la.entities)]]
+    })
+}
+
+fn readMounts(): Result[TableData, str] {
+    let text = try io.read("/proc/mounts").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let cols = ["device", "mountpoint", "fstype", "options", "dump_freq", "pass_no"]
+    var rows: [][]Val = []
+    for line in strings.lines(&text) {
+        if len(line) == 0 { continue }
+        let fs = strings.split(line, " ")
+        if len(fs) < 4 { continue }
+        let df = if len(fs) >= 5 { strings.parseIntOpt(fs[4]).unwrapOr(0) } else { 0 }
+        let pn = if len(fs) >= 6 { strings.parseIntOpt(fs[5]).unwrapOr(0) } else { 0 }
+        append(mut &rows, [
+            Val.Text(fs[0].clone()),
+            Val.Text(fs[1].clone()),
+            Val.Text(fs[2].clone()),
+            Val.Text(fs[3].clone()),
+            Val.Int(df),
+            Val.Int(pn)
+        ])
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn hexDigitVal(c: byte): int {
+    if c >= '0' && c <= '9' { return int(c - '0') }
+    if c >= 'a' && c <= 'f' { return int(c - 'a') + 10 }
+    if c >= 'A' && c <= 'F' { return int(c - 'A') + 10 }
+    return -1
+}
+
+fn parseHexInt(s: &str): int {
+    var acc = 0
+    for i in 0..len(s) {
+        let d = hexDigitVal(s[i])
+        if d < 0 { return 0 }
+        acc = (acc << 4) | d
+    }
+    return acc
+}
+
+fn parseHexByte(s: &str, off: int): int {
+    return (hexDigitVal(s[off]) << 4) | hexDigitVal(s[off + 1])
+}
+
+type AddrPort = record {
+    addr: str
+    port: int
+}
+
+fn decodeProcAddr(hexAddr: &str, isV6: bool): AddrPort {
+    match strings.cut(hexAddr, ":") {
+        None { return AddrPort{addr: hexAddr.clone(), port: 0} }
+        Some(c) {
+            let ipHex = c.before
+            let port = parseHexInt(&c.after)
+            if !isV6 && len(ipHex) == 8 {
+                // Little-endian 32-bit IPv4 on x86-64 Linux
+                let b0 = parseHexByte(&ipHex, 6)
+                let b1 = parseHexByte(&ipHex, 4)
+                let b2 = parseHexByte(&ipHex, 2)
+                let b3 = parseHexByte(&ipHex, 0)
+                return AddrPort{addr: $"{b0}.{b1}.{b2}.{b3}", port: port}
+            }
+            if isV6 && len(ipHex) == 32 {
+                if ipHex == "00000000000000000000000000000000" {
+                    return AddrPort{addr: "::", port: port}
+                }
+                if ipHex == "00000000000000000000000001000000" {
+                    return AddrPort{addr: "::1", port: port}
+                }
+                // Format as 8 colon-separated 16-bit groups (uncompressing 4 LE words)
+                var parts: []str = []
+                for w in 0..4 {
+                    let base = w * 8
+                    let g1 = ipHex[base + 6..base + 8] + ipHex[base + 4..base + 6]
+                    let g2 = ipHex[base + 2..base + 4] + ipHex[base..base + 2]
+                    append(mut &parts, g1)
+                    append(mut &parts, g2)
+                }
+                return AddrPort{addr: strings.join(&parts, ":"), port: port}
+            }
+            return AddrPort{addr: ipHex.clone(), port: port}
+        }
+    }
+}
+
+fn tcpStateName(hexState: &str): str {
+    let code = parseHexInt(hexState)
+    if code == 1 { return "ESTABLISHED" }
+    if code == 2 { return "SYN_SENT" }
+    if code == 3 { return "SYN_RECV" }
+    if code == 4 { return "FIN_WAIT1" }
+    if code == 5 { return "FIN_WAIT2" }
+    if code == 6 { return "TIME_WAIT" }
+    if code == 7 { return "CLOSE" }
+    if code == 8 { return "CLOSE_WAIT" }
+    if code == 9 { return "LAST_ACK" }
+    if code == 10 { return "LISTEN" }
+    if code == 11 { return "CLOSING" }
+    return "UNKNOWN"
+}
+
+fn appendInetSockets(path: &str, proto: &str, isV6: bool, rows: mut &[][]Val) {
+    let text = match io.read(path) {
+        Ok(s) { s }
+        Err(_) { return }
+    }
+    var first = true
+    for line in strings.lines(&text) {
+        if first { first = false; continue }
+        let fs = strings.fields(line)
+        if len(fs) < 10 { continue }
+        let loc = decodeProcAddr(&fs[1], isV6)
+        let rem = decodeProcAddr(&fs[2], isV6)
+        let st = tcpStateName(&fs[3])
+        let uid = strings.parseIntOpt(fs[7]).unwrapOr(0)
+        let inode = strings.parseIntOpt(fs[9]).unwrapOr(0)
+        append(mut &rows, [
+            Val.Text(proto.clone()),
+            Val.Text(st),
+            Val.Text(loc.addr.clone()),
+            Val.Int(loc.port),
+            Val.Text(rem.addr.clone()),
+            Val.Int(rem.port),
+            Val.Int(uid),
+            Val.Int(inode),
+            Val.Null
+        ])
+    }
+}
+
+fn appendUnixSockets(rows: mut &[][]Val) {
+    let text = match io.read("/proc/net/unix") {
+        Ok(s) { s }
+        Err(_) { return }
+    }
+    var first = true
+    for line in strings.lines(&text) {
+        if first { first = false; continue }
+        let fs = strings.fields(line)
+        if len(fs) < 7 { continue }
+        let stNum = parseHexInt(&fs[5])
+        let st = if stNum == 1 { "FREE" } else if stNum == 2 { "UNCONNECTED" } else if stNum == 3 { "CONNECTING" } else if stNum == 4 { "CONNECTED" } else { "LISTEN" }
+        let inode = strings.parseIntOpt(fs[6]).unwrapOr(0)
+        let p = if len(fs) >= 8 { Val.Text(fs[7].clone()) } else { Val.Null }
+        append(mut &rows, [
+            Val.Text("unix"),
+            Val.Text(st),
+            Val.Null,
+            Val.Null,
+            Val.Null,
+            Val.Null,
+            Val.Null,
+            Val.Int(inode),
+            p
+        ])
+    }
+}
+
+fn readSockets(): TableData {
+    let cols = ["proto", "state", "local_addr", "local_port", "remote_addr", "remote_port", "uid", "inode", "path"]
+    var rows: [][]Val = []
+    appendInetSockets("/proc/net/tcp", "tcp", false, mut &rows)
+    appendInetSockets("/proc/net/tcp6", "tcp6", true, mut &rows)
+    appendInetSockets("/proc/net/udp", "udp", false, mut &rows)
+    appendInetSockets("/proc/net/udp6", "udp6", true, mut &rows)
+    appendUnixSockets(mut &rows)
+    return TableData{cols: cols, rows: rows}
+}
+
+// ---------------------------------------------------------------- /etc & env
+
+fn readUsers(): Result[TableData, str] {
+    let text = try io.read("/etc/passwd").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let cols = ["username", "uid", "gid", "gecos", "home", "shell"]
+    var rows: [][]Val = []
+    for line in strings.lines(&text) {
+        if len(line) == 0 || line[0] == '#' { continue }
+        let parts = strings.split(line, ":")
+        if len(parts) < 7 { continue }
+        append(mut &rows, [
+            Val.Text(parts[0].clone()),
+            Val.Int(strings.parseIntOpt(parts[2]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(parts[3]).unwrapOr(0)),
+            Val.Text(parts[4].clone()),
+            Val.Text(parts[5].clone()),
+            Val.Text(parts[6].clone())
+        ])
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn readGroups(): Result[TableData, str] {
+    let text = try io.read("/etc/group").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let cols = ["name", "gid", "members"]
+    var rows: [][]Val = []
+    for line in strings.lines(&text) {
+        if len(line) == 0 || line[0] == '#' { continue }
+        let parts = strings.split(line, ":")
+        if len(parts) < 4 { continue }
+        append(mut &rows, [
+            Val.Text(parts[0].clone()),
+            Val.Int(strings.parseIntOpt(parts[2]).unwrapOr(0)),
+            Val.Text(parts[3].clone())
+        ])
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn readShellEnv(): TableData {
+    let cols = ["name", "value"]
+    var rows: [][]Val = []
+    for e in os.environ() {
+        append(mut &rows, [Val.Text(e.name.clone()), Val.Text(e.value.clone())])
+    }
+    return TableData{cols: cols, rows: rows}
+}
+
+// ---------------------------------------------------------------- filesystem
+
+fn formatOctalPerm(perm: int): str {
+    let d3 = (perm >> 9) & 7
+    let d2 = (perm >> 6) & 7
+    let d1 = (perm >> 3) & 7
+    let d0 = perm & 7
+    if d3 > 0 { return $"{d3}{d2}{d1}{d0}" }
+    return $"0{d2}{d1}{d0}"
+}
+
+fn joinChildPath(dir: &str, name: &str): str {
+    if dir == "." { return name.clone() }
+    if dir == "/" { return "/" + name }
+    if strings.endsWith(dir, "/") { return dir + name }
+    return dir + "/" + name
+}
+
+fn readLs(rootOpt: Option[str]): Result[TableData, str] {
+    let dir = rootOpt.unwrapOr(".")
+    let entries = try fs.list(&dir).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let cols = ["name", "path", "kind", "size", "mtime", "mode", "perm", "uid", "gid", "ino", "nlink", "ext"]
+    var rows: [][]Val = []
+    for e in entries {
+        let full = joinChildPath(&dir, &e.name)
+        match fs.lstat(&full) {
+            Ok(st) {
+                append(mut &rows, [
+                    Val.Text(e.name.clone()),
+                    Val.Text(full.clone()),
+                    Val.Text(st.kind().toStr()),
+                    Val.Int(st.size),
+                    Val.Int(st.mtime),
+                    Val.Int(st.mode),
+                    Val.Text(formatOctalPerm(st.perm())),
+                    Val.Int(st.uid),
+                    Val.Int(st.gid),
+                    Val.Int(st.ino),
+                    Val.Int(st.nlink),
+                    Val.Text(paths.ext(&full))
+                ])
+            }
+            Err(_) {
+                append(mut &rows, [
+                    Val.Text(e.name.clone()),
+                    Val.Text(full.clone()),
+                    Val.Text(e.kind.toStr()),
+                    Val.Null, Val.Null, Val.Null, Val.Null, Val.Null, Val.Null, Val.Null, Val.Null,
+                    Val.Text(paths.ext(&full))
+                ])
+            }
+        }
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn walkFilesRec(dir: &str, depth: int, maxDepth: int, rows: mut &[][]Val, maxRows: int) {
+    if maxDepth >= 0 && depth > maxDepth { return }
+    if maxRows >= 0 && len(rows) >= maxRows { return }
+    let entries = match fs.list(dir) {
+        Ok(es) { es }
+        Err(_) { return }
+    }
+    for e in entries {
+        if maxRows >= 0 && len(rows) >= maxRows { return }
+        let full = joinChildPath(dir, &e.name)
+        match fs.lstat(&full) {
+            Ok(st) {
+                let isDir = st.isDir()
+                append(mut &rows, [
+                    Val.Text(e.name.clone()),
+                    Val.Text(full.clone()),
+                    Val.Text(dir.clone()),
+                    Val.Text(paths.ext(&full)),
+                    Val.Text(st.kind().toStr()),
+                    Val.Int(st.size),
+                    Val.Int(st.mtime),
+                    Val.Int(st.mode),
+                    Val.Text(formatOctalPerm(st.perm())),
+                    Val.Int(st.uid),
+                    Val.Int(st.gid),
+                    Val.Int(st.ino),
+                    Val.Int(st.nlink)
+                ])
+                if isDir && (maxDepth < 0 || depth < maxDepth) {
+                    walkFilesRec(&full, depth + 1, maxDepth, mut &rows, maxRows)
+                }
+            }
+            Err(_) {}
+        }
+    }
+}
+
+fn readFiles(rootOpt: Option[str], maxDepth: int, hint: &SourceHint): Result[TableData, str] {
+    let root = rootOpt.unwrapOr(".")
+    let cols = ["name", "path", "dir", "ext", "kind", "size", "mtime", "mode", "perm", "uid", "gid", "ino", "nlink"]
+    var rows: [][]Val = []
+    if !fs.exists(&root) {
+        return Err("path does not exist: " + root)
+    }
+    match fs.lstat(&root) {
+        Ok(st) {
+            if !st.isDir() {
+                append(mut &rows, [
+                    Val.Text(paths.lastComponent(&root)),
+                    Val.Text(root.clone()),
+                    Val.Text(paths.parentOf(&root)),
+                    Val.Text(paths.ext(&root)),
+                    Val.Text(st.kind().toStr()),
+                    Val.Int(st.size),
+                    Val.Int(st.mtime),
+                    Val.Int(st.mode),
+                    Val.Text(formatOctalPerm(st.perm())),
+                    Val.Int(st.uid),
+                    Val.Int(st.gid),
+                    Val.Int(st.ino),
+                    Val.Int(st.nlink)
+                ])
+                return Ok(TableData{cols: cols, rows: rows})
+            }
+        }
+        Err(e) { return Err(e.toStr()) }
+    }
+    walkFilesRec(&root, 1, maxDepth, mut &rows, hint.maxRows)
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn readLinesFile(path: &str): Result[TableData, str] {
+    let ls = try io.readLines(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let cols = ["path", "line_no", "line"]
+    var rows: [][]Val = []
+    for i in 0..len(ls) {
+        append(mut &rows, [Val.Text(path.clone()), Val.Int(i + 1), Val.Text(ls[i].clone())])
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn readTextFile(path: &str): Result[TableData, str] {
+    let text = try io.read(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    return Ok(TableData{
+        cols: ["path", "size", "content"],
+        rows: [[Val.Text(path.clone()), Val.Int(len(text)), Val.Text(text)]]
+    })
+}
+
+fn expandTargetFiles(spec: &str): Result[[]str, str] {
+    let meta = strings.indexOfAny(spec, "*?[", 0)
+    if meta >= 0 {
+        // Split longest literal directory prefix before the first glob metacharacter
+        var slash = -1
+        var i = meta - 1
+        while i >= 0 {
+            if spec[i] == '/' { slash = i; break }
+            i -= 1
+        }
+        var root = "."
+        var pat = spec.clone()
+        if slash == 0 {
+            root = "/"
+            pat = spec[1..].clone()
+        } else if slash > 0 {
+            root = spec[..slash].clone()
+            pat = spec[slash + 1..].clone()
+        }
+        var gopts = glob.defaults()
+        gopts.globstar = true
+        let compiled = try glob.compileWith(&pat, gopts).mapErr(fn(e: glob.Error): str { return e.toStr() })
+        var rows: [][]Val = []
+        let maxD = if strings.contains(&pat, "**") { -1 } else { 1 + strings.count(&pat, "/") }
+        walkFilesRec(&root, 1, maxD, mut &rows, 100000)
+        var out: []str = []
+        let prefix = if root == "." { "" } else if root == "/" { "/" } else { root + "/" }
+        for r in rows {
+            if r[4].asText() != "file" { continue }
+            let full = r[1].asText()
+            let rel = if len(prefix) > 0 && strings.startsWith(&full, &prefix) {
+                full[len(prefix)..].clone()
+            } else {
+                full.clone()
+            }
+            if compiled.matches(&rel) {
+                append(mut &out, full)
+            }
+        }
+        return Ok(out)
+    }
+    if fs.isDir(spec) {
+        var rows: [][]Val = []
+        walkFilesRec(spec, 1, -1, mut &rows, 50000)
+        var out: []str = []
+        for r in rows {
+            if r[4].asText() == "file" {
+                append(mut &out, r[1].asText())
+            }
+        }
+        return Ok(out)
+    }
+    return Ok([spec.clone()])
+}
+
+fn readGrep(target: &str, pattern: &str): Result[TableData, str] {
+    let re = try regex.compile(pattern).mapErr(fn(e: regex.Error): str { return e.toStr() })
+    let files = try expandTargetFiles(target)
+    let cols = ["path", "line_no", "line"]
+    var rows: [][]Val = []
+    for fp in files {
+        let ls = match io.readLines(&fp) {
+            Ok(xs) { xs }
+            Err(_) { continue }
+        }
+        for i in 0..len(ls) {
+            if re.isMatch(&ls[i]) {
+                append(mut &rows, [Val.Text(fp.clone()), Val.Int(i + 1), Val.Text(ls[i].clone())])
+            }
+        }
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn readCsvFile(path: &str, delimOpt: Option[str]): Result[TableData, str] {
+    let text = try io.read(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var opts = csv.defaults()
+    match delimOpt {
+        Some(d) {
+            if len(d) > 0 { opts.delimiter = d[0] }
+        }
+        None {
+            if strings.endsWith(path, ".tsv") { opts = csv.tsv() }
+        }
+    }
+    let tbl = try csv.parseTableWith(&text, opts).mapErr(fn(e: csv.Error): str { return e.toStr() })
+    var cols: []str = []
+    for h in tbl.headers { append(mut &cols, h.clone()) }
+    var rows: [][]Val = []
+    for r in tbl.rows {
+        var row: []Val = []
+        for i in 0..len(cols) {
+            if i < r.len() {
+                if r.isNull(i) {
+                    append(mut &row, Val.Null)
+                } else {
+                    append(mut &row, Val.Text(r.get(i).clone()))
+                }
+            } else {
+                append(mut &row, Val.Null)
+            }
+        }
+        append(mut &rows, row)
+    }
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+fn jsonToVal(j: &json.Json): Val {
+    match j.kind() {
+        json.Kind.Null { return Val.Null }
+        json.Kind.Bool { return Val.Bool(j.asBool().unwrapOr(false)) }
+        json.Kind.String { return Val.Text(j.asStr().unwrapOr("")) }
+        json.Kind.Number {
+            match j.asInt() {
+                Some(n) { return Val.Int(n) }
+                None { return Val.Float(j.asFloat().unwrapOr(0.0f)) }
+            }
+        }
+        else { return Val.Text(j.toStr()) }
+    }
+}
+
+fn jsonItemsToTable(items: &[json.Json]): TableData {
+    var cols: []str = []
+    var colIdx = newFastMap[str, int]()
+    var hasObj = false
+    for it in items {
+        if it.isObject() {
+            hasObj = true
+            for k in it.keys() {
+                if !colIdx.has(&k) {
+                    colIdx.put(k.clone(), len(cols))
+                    append(mut &cols, k)
+                }
+            }
+        }
+    }
+    if !hasObj {
+        var rows: [][]Val = []
+        for it in items {
+            append(mut &rows, [jsonToVal(it)])
+        }
+        return TableData{cols: ["value"], rows: rows}
+    }
+    var rows: [][]Val = []
+    for it in items {
+        var row: []Val = []
+        for _i in 0..len(cols) { append(mut &row, Val.Null) }
+        if it.isObject() {
+            for ci in 0..len(cols) {
+                match it.get(&cols[ci]) {
+                    Some(v) { row[ci] = jsonToVal(v) }
+                    None {}
+                }
+            }
+        } else {
+            // Scalar mixed into object array: store in first column if any
+            if len(cols) > 0 { row[0] = jsonToVal(it) }
+        }
+        append(mut &rows, row)
+    }
+    return TableData{cols: cols, rows: rows}
+}
+
+fn readJsonFile(path: &str): Result[TableData, str] {
+    let text = try io.read(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let j = try json.parse(&text).mapErr(fn(e: json.Error): str { return e.toStr() })
+    if j.isArray() {
+        var items: []json.Json = []
+        for i in 0..j.size() {
+            append(mut &items, j.item(i))
+        }
+        return Ok(jsonItemsToTable(&items))
+    }
+    return Ok(jsonItemsToTable(&[j]))
+}
+
+fn readJsonlFile(path: &str): Result[TableData, str] {
+    let ls = try io.readLines(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var items: []json.Json = []
+    for line in ls {
+        let t = strings.trim(&line)
+        if len(t) == 0 { continue }
+        let j = try json.parse(&t).mapErr(fn(e: json.Error): str { return e.toStr() })
+        append(mut &items, j)
+    }
+    return Ok(jsonItemsToTable(&items))
+}
+
+fn readExecLines(cmdStr: &str): Result[TableData, str] {
+    let cmd = proc.command("/bin/sh", ["-c", cmdStr.clone()])
+    let out = try proc.output(&cmd, here()).mapErr(fn(e: proc.ProcError): str { return e.toStr() })
+    let text = out.stdoutStr()
+    var rows: [][]Val = []
+    var ln = 0
+    for line in strings.lines(&text) {
+        ln += 1
+        append(mut &rows, [Val.Int(ln), Val.Text(line.clone())])
+    }
+    return Ok(TableData{cols: ["line_no", "line"], rows: rows})
+}
+
+fn readStdinLines(cachedStdin: &Option[str]): Result[TableData, str] {
+    let text = match cachedStdin {
+        Some(s) { s.clone() }
+        None {
+            if io.isTerminal(0) { "" } else {
+                try io.readStdin().mapErr(fn(e: io.IoError): str { return e.toStr() })
+            }
+        }
+    }
+    var rows: [][]Val = []
+    var ln = 0
+    for line in strings.lines(&text) {
+        ln += 1
+        append(mut &rows, [Val.Int(ln), Val.Text(line.clone())])
+    }
+    return Ok(TableData{cols: ["line_no", "line"], rows: rows})
+}
+
+// ---------------------------------------------------------------- dispatch
+
+fn argStr(args: &[]Val, idx: int, fnName: &str): Result[str, str] {
+    if idx >= len(args) { return Err(fnName + " missing required argument #" + (idx + 1).toStr()) }
+    if args[idx].isNull() { return Err(fnName + " argument #" + (idx + 1).toStr() + " cannot be NULL") }
+    return Ok(args[idx].asText())
+}
+
+fn argOptStr(args: &[]Val, idx: int): Option[str] {
+    if idx >= len(args) || args[idx].isNull() { return None }
+    return Some(args[idx].asText())
+}
+
+fn argOptInt(args: &[]Val, idx: int): Result[Option[int], str] {
+    if idx >= len(args) || args[idx].isNull() { return Ok(None) }
+    match args[idx].asInt() {
+        Some(n) { return Ok(Some(n)) }
+        None { return Err("expected integer argument") }
+    }
+}
+
+pub fn loadSource(schema: &str, name: &str, args: &[]Val, hint: &SourceHint, cachedStdin: &Option[str]): Result[TableData, str] {
+    let resolved = resolveAlias(schema, name)
+    let sc = resolved.schema.clone()
+    let nm = resolved.name.clone()
+
+    if sc == "proc" && nm == "processes" {
+        return Ok(readProcProcesses(false, hint))
+    }
+    if sc == "proc" && nm == "threads" {
+        return Ok(readProcProcesses(true, hint))
+    }
+    if sc == "proc" && nm == "open_files" {
+        let p = try argOptInt(args, 0)
+        return Ok(readOpenFiles(p, hint))
+    }
+    if sc == "proc" && nm == "env" {
+        let p = try argOptInt(args, 0)
+        return Ok(readProcEnv(p, hint))
+    }
+    if sc == "proc" && nm == "meminfo" {
+        return readMemInfo()
+    }
+    if sc == "proc" && nm == "cpu_stat" {
+        return readCpuStat()
+    }
+    if sc == "proc" && nm == "loadavg" {
+        return readLoadAvg()
+    }
+    if sc == "proc" && nm == "mounts" {
+        return readMounts()
+    }
+    if sc == "proc" && nm == "sockets" {
+        return Ok(readSockets())
+    }
+    if sc == "sys" && nm == "users" {
+        return readUsers()
+    }
+    if sc == "sys" && nm == "groups" {
+        return readGroups()
+    }
+    if sc == "sys" && nm == "env" {
+        return Ok(readShellEnv())
+    }
+    if sc == "sys" && nm == "tables" {
+        return Ok(showTablesData())
+    }
+    if sc == "fs" && nm == "ls" {
+        return readLs(argOptStr(args, 0))
+    }
+    if sc == "fs" && nm == "files" {
+        let root = argOptStr(args, 0)
+        let maxD = (try argOptInt(args, 1)).unwrapOr(-1)
+        return readFiles(root, maxD, hint)
+    }
+    if sc == "fs" && nm == "lines" {
+        let path = try argStr(args, 0, "fs.lines")
+        return readLinesFile(&path)
+    }
+    if sc == "fs" && nm == "read_text" {
+        let path = try argStr(args, 0, "fs.read_text")
+        return readTextFile(&path)
+    }
+    if sc == "fs" && nm == "grep" {
+        let target = try argStr(args, 0, "fs.grep")
+        let pat = try argStr(args, 1, "fs.grep")
+        return readGrep(&target, &pat)
+    }
+    if sc == "fs" && nm == "read_csv" {
+        let path = try argStr(args, 0, "fs.read_csv")
+        let delim = argOptStr(args, 1)
+        return readCsvFile(&path, delim)
+    }
+    if sc == "fs" && nm == "read_json" {
+        let path = try argStr(args, 0, "fs.read_json")
+        return readJsonFile(&path)
+    }
+    if sc == "fs" && nm == "read_jsonl" {
+        let path = try argStr(args, 0, "fs.read_jsonl")
+        return readJsonlFile(&path)
+    }
+    if sc == "sh" && nm == "exec" {
+        let cmd = try argStr(args, 0, "sh.exec")
+        return readExecLines(&cmd)
+    }
+    if sc == "sh" && nm == "stdin" {
+        return readStdinLines(cachedStdin)
+    }
+    let full = if len(schema) > 0 { schema + "." + name } else { name.clone() }
+    return Err("unknown table or function: " + full)
+}
