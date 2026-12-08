@@ -2090,7 +2090,7 @@ Pure-Lexell cryptography for digests, MACs, key derivation, symmetric encryption
 - **Asymmetric**: Ed25519 (`ed25519Keygen`, `ed25519PublicKey`, `ed25519Sign`, `ed25519Verify` with 32-byte raw keys and 64-byte signatures); X25519 (`x25519Keygen`, `x25519PublicKey`, `x25519SharedSecret` with 32-byte raw keys); ECDSA P-256 (`ecdsaP256Keygen`, `ecdsaP256Sign`, `ecdsaP256Verify` with DER keys and SHA-256).
 - **Helpers**: `randomBytes`, `hex`, `unhex`, `base64`, `unbase64`.
 - **Post-quantum (`crypto_pq`)**: FIPS 202 (`sha3_256`, `sha3_384`, `sha3_512`, `shake128`, `shake256`, streaming `KeccakSponge`) and FIPS 203 (`mlkem768*`, `mlkem1024*`), used by default in TLS 1.3 (`X25519MLKEM768`).
-- Tests: `crypto_basic`, `crypto_modern`, `crypto_hash_test`, `crypto_sym_test`, `crypto_rsa_test`, `crypto_ecc_test`, `crypto_fiat_test`, `crypto_pq_test`.
+- Tests: `crypto_basic`, `crypto_modern`, `crypto_hash_test`, `crypto_sym_test`, `crypto_rsa_test`, `crypto_ecc_test`, `crypto_fiat_test`, `crypto_pq_test`, plus the standalone [Wycheproof v1 runner](../tools/wycheproof.lxl).
 
 ### tns, oracle
 

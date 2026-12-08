@@ -1,0 +1,1092 @@
+// wycheproof.lxl: Pure-Lexell Project Wycheproof v1 test vector runner.
+//
+// Usage:
+//   lxlc lexell/tools/wycheproof.lxl -O --run -- [--dir PATH] [--fast] [--filter SUBSTR]
+//
+// Exercises Lexell's pure cryptography stack against C2SP/Wycheproof v1 JSON vectors:
+//   - AES-GCM (hardware AES-NI + PCLMULQDQ and software Pornin GHASH fallback)
+//   - ChaCha20-Poly1305
+//   - AES-CBC PKCS#5/PKCS#7 (128/192/256-bit, constant-time padding validation)
+//   - HMAC (SHA-1, SHA-256, SHA-384, SHA-512)
+//   - HKDF (SHA-1, SHA-256, SHA-384, SHA-512)
+//   - PBKDF2-HMAC (SHA-1, SHA-256, SHA-384, SHA-512)
+//   - X25519 (RFC 7748 + low-order/all-zero shared secret rejection)
+//   - Ed25519 (RFC 8032 signature verification)
+//   - ECDH P-256 / P-384 / P-521 (both raw ecpoint and ASN.1 SPKI DER)
+//   - ECDSA P-256 / P-384 / P-521 (DER and P1363 raw, SHA-256/384/512 & SHA3-256/384/512)
+//   - RSA PKCS#1 v1.5 verify & sign-gen (2048/3072/4096/8192 + PKCS#8 private key parsing)
+//   - RSA-PSS verify (2048/3072/4096/misc)
+//   - ML-KEM-768 and ML-KEM-1024 (keygen seed, encaps validation, decaps)
+
+import "io"
+import "fs"
+import "os"
+import "json"
+import "strings"
+import "asn1" as a1
+import "x509"
+import "crypto_hash" as ch
+import "crypto_sym" as cs
+import "crypto_ecc" as ecc
+import "crypto_rsa" as cr
+import "crypto_pq" as pq
+
+type SuiteStats = record {
+    name: str
+    passed: int
+    failed: int
+    unsupported: int
+    acceptableOk: int
+    acceptableRej: int
+    errors: []str
+}
+
+fn newStats(name: &str): SuiteStats {
+    return SuiteStats{
+        name: name.clone(),
+        passed: 0,
+        failed: 0,
+        unsupported: 0,
+        acceptableOk: 0,
+        acceptableRej: 0,
+        errors: [],
+    }
+}
+
+fn (s: mut &SuiteStats) pass() { s.passed += 1 }
+fn (s: mut &SuiteStats) skipUnsup() { s.unsupported += 1 }
+fn (s: mut &SuiteStats) accOk() { s.passed += 1; s.acceptableOk += 1 }
+fn (s: mut &SuiteStats) accRej() { s.passed += 1; s.acceptableRej += 1 }
+
+fn (s: mut &SuiteStats) fail(tcId: int, msg: &str) {
+    s.failed += 1
+    if len(s.errors) < 10 {
+        append(mut &s.errors, $"tcId={tcId}: {msg}")
+    }
+}
+
+fn (s: mut &SuiteStats) merge(o: &SuiteStats) {
+    s.passed += o.passed
+    s.failed += o.failed
+    s.unsupported += o.unsupported
+    s.acceptableOk += o.acceptableOk
+    s.acceptableRej += o.acceptableRej
+}
+
+// ---------------------------------------------------------------- Helpers
+
+fn hexNib(c: byte): int {
+    let v = int(c)
+    if v >= 48 && v <= 57 { return v - 48 }
+    if v >= 97 && v <= 102 { return v - 87 }
+    if v >= 65 && v <= 70 { return v - 55 }
+    return -1
+}
+
+fn unhex(h: &str): Result[[]byte, str] {
+    if len(h) % 2 != 0 { return Err("odd hex length") }
+    var out = array(len(h) / 2, byte(0))
+    for i in 0..len(out) {
+        let hi = hexNib(h[2 * i])
+        let lo = hexNib(h[2 * i + 1])
+        if hi < 0 || lo < 0 { return Err("bad hex char") }
+        out[i] = byte((hi << 4) | lo)
+    }
+    return Ok(out)
+}
+
+fn bytesEq(a: &[byte], b: &[byte]): bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn allSentinel(b: &[byte], val: byte): bool {
+    for x in b {
+        if x != val { return false }
+    }
+    return true
+}
+
+fn jStr(obj: &json.Json, k: &str): str {
+    return match obj.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+fn jInt(obj: &json.Json, k: &str, d: int): int {
+    return match obj.get(k) {
+        Some(v) { v.asInt().unwrapOr(d) }
+        None { d }
+    }
+}
+
+fn jHex(obj: &json.Json, k: &str): Result[[]byte, str] {
+    let s = jStr(obj, k)
+    return unhex(&s)
+}
+
+fn hasFlag(tc: &json.Json, target: &str): bool {
+    match tc.get("flags") {
+        Some(arr) {
+            for fl in &arr.items() {
+                if fl.asStr().unwrapOr("") == target { return true }
+            }
+        }
+        None {}
+    }
+    return false
+}
+
+fn parseHashAlg(name: &str): Option[ch.HashAlg] {
+    if name == "SHA-1" { return Some(ch.HashAlg.Sha1) }
+    if name == "SHA-256" { return Some(ch.HashAlg.Sha256) }
+    if name == "SHA-384" { return Some(ch.HashAlg.Sha384) }
+    if name == "SHA-512" { return Some(ch.HashAlg.Sha512) }
+    return None
+}
+
+fn computeDigest(name: &str, msg: &[byte]): Option[[]byte] {
+    if name == "SHA-1" { return Some(ch.digest(ch.HashAlg.Sha1, msg)) }
+    if name == "SHA-256" { return Some(ch.digest(ch.HashAlg.Sha256, msg)) }
+    if name == "SHA-384" { return Some(ch.digest(ch.HashAlg.Sha384, msg)) }
+    if name == "SHA-512" { return Some(ch.digest(ch.HashAlg.Sha512, msg)) }
+    if name == "SHA3-256" { return Some(pq.sha3_256(msg)) }
+    if name == "SHA3-384" { return Some(pq.sha3_384(msg)) }
+    if name == "SHA3-512" { return Some(pq.sha3_512(msg)) }
+    return None
+}
+
+fn parseCurveName(name: &str): Option[ecc.EcCurve] {
+    if name == "secp256r1" { return Some(ecc.EcCurve.P256) }
+    if name == "secp384r1" { return Some(ecc.EcCurve.P384) }
+    if name == "secp521r1" { return Some(ecc.EcCurve.P521) }
+    return None
+}
+
+// Normalizes a Wycheproof unsigned big-endian integer scalar into coordLen bytes.
+// Strips leading zeros; returns None if magnitude requires more than coordLen bytes.
+fn normalizeScalar(raw: &[byte], coordLen: int): Option[[]byte] {
+    var start = 0
+    while start < len(raw) && raw[start] == byte(0) { start += 1 }
+    let magLen = len(raw) - start
+    if magLen > coordLen { return None }
+    var out = array(coordLen, byte(0))
+    let off = coordLen - magLen
+    for i in 0..magLen { out[off + i] = raw[start + i] }
+    return Some(out)
+}
+
+fn bytesToPositiveInt(b: &[byte]): Option[int] {
+    var start = 0
+    while start < len(b) && b[start] == byte(0) { start += 1 }
+    let n = len(b) - start
+    if n == 0 || n > 4 { return None }
+    var acc = 0
+    for i in start..len(b) {
+        acc = (acc << 8) | int(b[i])
+    }
+    if acc > 0x7fffffff { return None }
+    return Some(acc)
+}
+
+// Parses ASN.1 SubjectPublicKeyInfo for ECDSA/ECDH named curves.
+fn parseEcSpkiPoint(der: &[byte], c: ecc.EcCurve): Result[[]byte, str] {
+    var top = a1.newDerReader(der)
+    var spki = try top.readTaggedReader(a1.TAG_SEQUENCE)
+    if !top.empty() { return Err("spki: trailing top bytes") }
+    var algSeq = try spki.readTaggedReader(a1.TAG_SEQUENCE)
+    let algOid = try algSeq.readOid()
+    if !algOid.eqInts(&[1, 2, 840, 10045, 2, 1]) { return Err("spki: not ecPublicKey") }
+    let curveOid = try algSeq.readOid()
+    if !algSeq.empty() { return Err("spki: trailing alg params") }
+    let wantOid: []int = match c {
+        ecc.EcCurve.P256 { [1, 2, 840, 10045, 3, 1, 7] }
+        ecc.EcCurve.P384 { [1, 3, 132, 0, 34] }
+        ecc.EcCurve.P521 { [1, 3, 132, 0, 35] }
+    }
+    if !curveOid.eqInts(&wantOid) { return Err("spki: curve OID mismatch") }
+    let bs = try spki.readBitString()
+    if !spki.empty() { return Err("spki: trailing spki bytes") }
+    if bs.bitLen != len(bs.bytes) * 8 { return Err("spki: non-zero bitstring unusedBits") }
+    return Ok(bs.bytes)
+}
+
+// ---------------------------------------------------------------- Suite Runners
+
+fn checkAesGcmVariant(s: mut &SuiteStats, tcId: int, res: &str, g: &cs.AesGcm, key: &[byte], iv: &[byte], aad: &[byte], msg: &[byte], ct: &[byte], tag: &[byte], label: &str) {
+    var ptBuf = array(len(ct), byte(0xa5))
+    let openOk = g.open(iv, aad, ct, tag, mut &ptBuf)
+    if res == "valid" {
+        if !openOk || !bytesEq(&ptBuf, msg) {
+            s.fail(tcId, $"{label} open failed on valid")
+            return
+        }
+        var ctOut = array(len(msg), byte(0))
+        var tagOut = array(16, byte(0))
+        match g.seal(iv, aad, msg, mut &ctOut, mut &tagOut) {
+            Ok(_) {
+                if !bytesEq(&ctOut, ct) || !bytesEq(&tagOut, tag) {
+                    s.fail(tcId, $"{label} seal mismatch")
+                    return
+                }
+            }
+            Err(e) {
+                s.fail(tcId, $"{label} seal error: {e}")
+                return
+            }
+        }
+        s.pass()
+    } else if res == "invalid" {
+        if openOk {
+            s.fail(tcId, $"{label} accepted invalid vector")
+            return
+        }
+        if !allSentinel(&ptBuf, byte(0xa5)) {
+            s.fail(tcId, $"{label} overwrote dst on open failure")
+            return
+        }
+        s.pass()
+    } else {
+        s.skipUnsup()
+    }
+}
+
+fn runAesGcm(root: &json.Json, s: mut &SuiteStats) {
+    let groups = root.field("testGroups").items()
+    for g in &groups {
+        let keySize = jInt(g, "keySize", 0)
+        let ivSize = jInt(g, "ivSize", 0)
+        let tagSize = jInt(g, "tagSize", 0)
+        let supported = (keySize == 128 || keySize == 256) && ivSize == 96 && tagSize == 128
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let key = jHex(tc, "key").unwrap()
+            let iv = jHex(tc, "iv").unwrap()
+            let aad = jHex(tc, "aad").unwrap()
+            let msg = jHex(tc, "msg").unwrap()
+            let ct = jHex(tc, "ct").unwrap()
+            let tag = jHex(tc, "tag").unwrap()
+            if !supported {
+                // Verify Lexell rejects unsupported AES-192-GCM / non-96-bit IV / non-128-bit tag cleanly.
+                match cs.newAesGcm(&key) {
+                    Ok(gcm) {
+                        var pt = array(len(ct), byte(0))
+                        if gcm.open(&iv, &aad, &ct, &tag, mut &pt) {
+                            s.fail(tcId, "accepted unsupported GCM params")
+                        } else {
+                            s.skipUnsup()
+                        }
+                    }
+                    Err(_) { s.skipUnsup() }
+                }
+                continue
+            }
+            let hwRes = cs.newAesGcm(&key)
+            if hwRes.isErr() { s.fail(tcId, $"newAesGcm err: {hwRes.unwrapErr()}"); continue }
+            let swRes = cs.newAesGcmSoftware(&key)
+            if swRes.isErr() { s.fail(tcId, $"newAesGcmSoftware err: {swRes.unwrapErr()}"); continue }
+            let hw = hwRes.unwrap()
+            let sw = swRes.unwrap()
+            checkAesGcmVariant(s, tcId, &res, &hw, &key, &iv, &aad, &msg, &ct, &tag, "hw")
+            checkAesGcmVariant(s, tcId, &res, &sw, &key, &iv, &aad, &msg, &ct, &tag, "sw")
+        }
+    }
+}
+
+fn runChaChaPoly(root: &json.Json, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        let keySize = jInt(g, "keySize", 0)
+        let ivSize = jInt(g, "ivSize", 0)
+        let tagSize = jInt(g, "tagSize", 0)
+        let supported = keySize == 256 && ivSize == 96 && tagSize == 128
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let key = jHex(tc, "key").unwrap()
+            let iv = jHex(tc, "iv").unwrap()
+            let aad = jHex(tc, "aad").unwrap()
+            let msg = jHex(tc, "msg").unwrap()
+            let ct = jHex(tc, "ct").unwrap()
+            let tag = jHex(tc, "tag").unwrap()
+            if !supported {
+                match cs.newChaCha20Poly1305(&key) {
+                    Ok(cc) {
+                        var pt = array(len(ct), byte(0))
+                        if cc.open(&iv, &aad, &ct, &tag, mut &pt) {
+                            s.fail(tcId, "accepted unsupported ChaCha params")
+                        } else {
+                            s.skipUnsup()
+                        }
+                    }
+                    Err(_) { s.skipUnsup() }
+                }
+                continue
+            }
+            let ccRes = cs.newChaCha20Poly1305(&key)
+            if ccRes.isErr() { s.fail(tcId, $"newChaCha err: {ccRes.unwrapErr()}"); continue }
+            let cc = ccRes.unwrap()
+            var ptBuf = array(len(ct), byte(0xa5))
+            let ok = cc.open(&iv, &aad, &ct, &tag, mut &ptBuf)
+            if res == "valid" {
+                if !ok || !bytesEq(&ptBuf, &msg) {
+                    s.fail(tcId, "open failed on valid")
+                    continue
+                }
+                var ctOut = array(len(msg), byte(0))
+                var tagOut = array(16, byte(0))
+                match cc.seal(&iv, &aad, &msg, mut &ctOut, mut &tagOut) {
+                    Ok(_) {
+                        if !bytesEq(&ctOut, &ct) || !bytesEq(&tagOut, &tag) {
+                            s.fail(tcId, "seal mismatch")
+                        } else {
+                            s.pass()
+                        }
+                    }
+                    Err(e) { s.fail(tcId, $"seal err: {e}") }
+                }
+            } else if res == "invalid" {
+                if ok { s.fail(tcId, "accepted invalid") }
+                else if !allSentinel(&ptBuf, byte(0xa5)) { s.fail(tcId, "overwrote dst on fail") }
+                else { s.pass() }
+            } else {
+                s.skipUnsup()
+            }
+        }
+    }
+}
+
+fn runAesCbcPkcs5(root: &json.Json, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let key = jHex(tc, "key").unwrap()
+            let iv = jHex(tc, "iv").unwrap()
+            let msg = jHex(tc, "msg").unwrap()
+            let ct = jHex(tc, "ct").unwrap()
+            let dec = cs.aesCbcDecrypt(&key, &iv, &ct, true)
+            if res == "valid" {
+                match dec {
+                    Ok(pt) {
+                        if !bytesEq(&pt, &msg) { s.fail(tcId, "plaintext mismatch") }
+                        else {
+                            match cs.aesCbcEncrypt(&key, &iv, &msg, true) {
+                                Ok(gotCt) {
+                                    if bytesEq(&gotCt, &ct) { s.pass() }
+                                    else { s.fail(tcId, "encrypt ciphertext mismatch") }
+                                }
+                                Err(e) { s.fail(tcId, $"encrypt err: {e}") }
+                            }
+                        }
+                    }
+                    Err(e) { s.fail(tcId, $"decrypt err on valid: {e}") }
+                }
+            } else if res == "invalid" {
+                match dec {
+                    Ok(_) { s.fail(tcId, "accepted invalid CBC padding/vector") }
+                    Err(_) { s.pass() }
+                }
+            } else {
+                s.skipUnsup()
+            }
+        }
+    }
+}
+
+fn runHmac(root: &json.Json, alg: ch.HashAlg, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        let tagBits = jInt(g, "tagSize", 0)
+        if tagBits <= 0 || tagBits % 8 != 0 || tagBits / 8 > alg.size() {
+            for _ in &g.field("tests").items() { s.skipUnsup() }
+            continue
+        }
+        let tagBytes = tagBits / 8
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let key = jHex(tc, "key").unwrap()
+            let msg = jHex(tc, "msg").unwrap()
+            let tag = jHex(tc, "tag").unwrap()
+            let full = ch.hmac(alg, &key, &msg)
+            let got = &full[0..tagBytes]
+            let matches = len(tag) == tagBytes && ch.constantTimeEq(got, &tag)
+            if res == "valid" {
+                if matches { s.pass() } else { s.fail(tcId, "HMAC mismatch") }
+            } else if res == "invalid" {
+                if !matches { s.pass() } else { s.fail(tcId, "invalid HMAC matched") }
+            } else {
+                s.skipUnsup()
+            }
+        }
+    }
+}
+
+fn runHkdf(root: &json.Json, alg: ch.HashAlg, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let ikm = jHex(tc, "ikm").unwrap()
+            let salt = jHex(tc, "salt").unwrap()
+            let info = jHex(tc, "info").unwrap()
+            let size = jInt(tc, "size", 0)
+            let okm = jHex(tc, "okm").unwrap()
+            let got = ch.hkdf(alg, &salt, &ikm, &info, size)
+            if res == "valid" {
+                match got {
+                    Ok(out) {
+                        if bytesEq(&out, &okm) { s.pass() }
+                        else { s.fail(tcId, "HKDF output mismatch") }
+                    }
+                    Err(e) { s.fail(tcId, $"HKDF err on valid: {e}") }
+                }
+            } else if res == "invalid" {
+                match got {
+                    Ok(_) { s.fail(tcId, "HKDF accepted invalid size") }
+                    Err(_) { s.pass() }
+                }
+            } else {
+                s.skipUnsup()
+            }
+        }
+    }
+}
+
+fn runPbkdf2(root: &json.Json, alg: ch.HashAlg, fast: bool, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let iters = jInt(tc, "iterationCount", 0)
+            if fast && iters > 200000 {
+                s.skipUnsup()
+                continue
+            }
+            let pass = jHex(tc, "password").unwrap()
+            let salt = jHex(tc, "salt").unwrap()
+            let dkLen = jInt(tc, "dkLen", 0)
+            let dk = jHex(tc, "dk").unwrap()
+            let got = ch.pbkdf2(alg, &pass, &salt, iters, dkLen)
+            if res == "valid" {
+                match got {
+                    Ok(out) {
+                        if bytesEq(&out, &dk) { s.pass() }
+                        else { s.fail(tcId, "PBKDF2 mismatch") }
+                    }
+                    Err(e) { s.fail(tcId, $"PBKDF2 err on valid: {e}") }
+                }
+            } else if res == "invalid" {
+                match got {
+                    Ok(_) { s.fail(tcId, "PBKDF2 accepted invalid") }
+                    Err(_) { s.pass() }
+                }
+            } else {
+                s.skipUnsup()
+            }
+        }
+    }
+}
+
+fn runX25519(root: &json.Json, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let pubB = jHex(tc, "public").unwrap()
+            let privB = jHex(tc, "private").unwrap()
+            let want = jHex(tc, "shared").unwrap()
+            let got = ecc.x25519SharedSecret(&privB, &pubB)
+            if res == "valid" {
+                match got {
+                    Ok(sec) {
+                        if bytesEq(&sec, &want) { s.pass() }
+                        else { s.fail(tcId, "shared secret mismatch") }
+                    }
+                    Err(e) { s.fail(tcId, $"x25519 err on valid: {e}") }
+                }
+            } else if res == "invalid" {
+                match got {
+                    Ok(sec) {
+                        if bytesEq(&sec, &want) { s.fail(tcId, "x25519 accepted invalid") }
+                        else { s.pass() }
+                    }
+                    Err(_) { s.pass() }
+                }
+            } else if res == "acceptable" {
+                let isLowZero = hasFlag(tc, "ZeroSharedSecret") || hasFlag(tc, "LowOrderPublic")
+                match got {
+                    Ok(sec) {
+                        if isLowZero { s.fail(tcId, "x25519 failed to reject all-zero shared secret") }
+                        else if bytesEq(&sec, &want) { s.accOk() }
+                        else { s.fail(tcId, "x25519 acceptable shared mismatch") }
+                    }
+                    Err(_) { s.accRej() }
+                }
+            }
+        }
+    }
+}
+
+fn runEd25519(root: &json.Json, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        let pkObj = g.field("publicKey")
+        let pk = jHex(&pkObj, "pk").unwrap()
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let msg = jHex(tc, "msg").unwrap()
+            let sig = jHex(tc, "sig").unwrap()
+            let got = ecc.ed25519Verify(&pk, &msg, &sig)
+            let verified = match got {
+                Ok(v) { v }
+                Err(_) { false }
+            }
+            if res == "valid" {
+                if verified { s.pass() } else { s.fail(tcId, "valid Ed25519 sig rejected") }
+            } else if res == "invalid" {
+                if !verified { s.pass() } else { s.fail(tcId, "invalid Ed25519 sig accepted") }
+            } else if res == "acceptable" {
+                if verified { s.accOk() } else { s.accRej() }
+            }
+        }
+    }
+}
+
+fn checkEcdhOutcome(s: mut &SuiteStats, tcId: int, res: &str, computed: &Result[[]byte, str], want: &[byte]) {
+    if res == "valid" {
+        match computed {
+            Ok(sec) {
+                if bytesEq(sec, want) { s.pass() }
+                else { s.fail(tcId, "ECDH shared mismatch") }
+            }
+            Err(e) { s.fail(tcId, $"ECDH err on valid: {e}") }
+        }
+    } else if res == "invalid" {
+        match computed {
+            Ok(_) { s.fail(tcId, "ECDH accepted invalid vector") }
+            Err(_) { s.pass() }
+        }
+    } else if res == "acceptable" {
+        match computed {
+            Ok(sec) {
+                if bytesEq(sec, want) { s.accOk() }
+                else { s.fail(tcId, "ECDH acceptable shared mismatch") }
+            }
+            Err(_) { s.accRej() }
+        }
+    }
+}
+
+fn runEcdh(root: &json.Json, c: ecc.EcCurve, s: mut &SuiteStats) {
+    let clen = c.coordLen()
+    for g in &root.field("testGroups").items() {
+        let enc = jStr(g, "encoding")
+        if enc != "ecpoint" && enc != "asn" {
+            for _ in &g.field("tests").items() { s.skipUnsup() }
+            continue
+        }
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let rawPub = jHex(tc, "public").unwrap()
+            let rawPriv = jHex(tc, "private").unwrap()
+            let want = jHex(tc, "shared").unwrap()
+
+            let privOpt = normalizeScalar(&rawPriv, clen)
+            let pubRes: Result[[]byte, str] = if enc == "ecpoint" {
+                Ok(rawPub)
+            } else {
+                parseEcSpkiPoint(&rawPub, c)
+            }
+            var computed: Result[[]byte, str] = Err("uninitialized")
+            match privOpt {
+                None { computed = Err("private scalar overflow") }
+                Some(privD) {
+                    match pubRes {
+                        Err(e) { computed = Err(e) }
+                        Ok(pt) { computed = ecc.ecdhSharedSecret(c, &privD, &pt) }
+                    }
+                }
+            }
+            checkEcdhOutcome(s, tcId, &res, &computed, &want)
+        }
+    }
+}
+
+fn parseEcPemPublicPoint(pemText: &str, c: ecc.EcCurve): Result[[]byte, str] {
+    let blocks = a1.pemDecodeAll(pemText)
+    for blk in &blocks {
+        if blk.kind == "PUBLIC KEY" { return parseEcSpkiPoint(&blk.data, c) }
+    }
+    return Err("pem: no PUBLIC KEY block")
+}
+
+fn runEcdhPem(root: &json.Json, c: ecc.EcCurve, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let pubPem = jStr(tc, "public")
+            let privPem = jStr(tc, "private")
+            let want = jHex(tc, "shared").unwrap()
+            var computed: Result[[]byte, str] = Err("uninitialized")
+            match parseEcPemPublicPoint(&pubPem, c) {
+                Err(e) { computed = Err(e) }
+                Ok(pt) {
+                    match x509.parsePrivateKeyPem(&privPem) {
+                        Err(e) { computed = Err(e) }
+                        Ok(pk) {
+                            match pk {
+                                x509.PrivateKey.Ecdsa(pc, privD, _) {
+                                    if !pc.eq(c) { computed = Err("curve mismatch") }
+                                    else { computed = ecc.ecdhSharedSecret(c, &privD, &pt) }
+                                }
+                                else { computed = Err("non-EC private key") }
+                            }
+                        }
+                    }
+                }
+            }
+            checkEcdhOutcome(s, tcId, &res, &computed, &want)
+        }
+    }
+}
+
+fn runEcdsa(root: &json.Json, c: ecc.EcCurve, s: mut &SuiteStats) {
+    let clen = c.coordLen()
+    for g in &root.field("testGroups").items() {
+        let gType = jStr(g, "type")
+        let shaName = jStr(g, "sha")
+        let pubObj = g.field("publicKey")
+        let pubPt = jHex(&pubObj, "uncompressed").unwrap()
+        let isP1363 = gType == "EcdsaP1363Verify"
+        for tc in &g.field("tests").items() {
+            let tcId = jInt(tc, "tcId", 0)
+            let res = jStr(tc, "result")
+            let msg = jHex(tc, "msg").unwrap()
+            let sig = jHex(tc, "sig").unwrap()
+            let digOpt = computeDigest(&shaName, &msg)
+            if digOpt.isNone() {
+                s.skipUnsup()
+                continue
+            }
+            let dig = digOpt.unwrap()
+            let vRes: Result[bool, str] = if isP1363 {
+                if len(sig) != 2 * clen {
+                    Ok(false)
+                } else {
+                    ecc.ecdsaVerifyDigestRaw(c, &pubPt, &dig, &sig[0..clen], &sig[clen..2 * clen])
+                }
+            } else {
+                ecc.ecdsaVerifyDigest(c, &pubPt, &dig, &sig)
+            }
+            let ok = match vRes {
+                Ok(v) { v }
+                Err(_) { false }
+            }
+            if res == "valid" {
+                if ok { s.pass() } else { s.fail(tcId, "valid ECDSA sig rejected") }
+            } else if res == "invalid" {
+                if !ok { s.pass() } else { s.fail(tcId, "invalid ECDSA sig accepted") }
+            } else if res == "acceptable" {
+                if ok { s.accOk() } else { s.accRej() }
+            }
+        }
+    }
+}
+
+fn runRsaPkcs1Verify(root: &json.Json, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        let shaName = jStr(g, "sha")
+        let algOpt = parseHashAlg(&shaName)
+        if algOpt.isNone() {
+            for _ in &g.field("tests").items() { s.skipUnsup() }
+            continue
+        }
+        let alg = algOpt.unwrap()
+        let pubObj = g.field("publicKey")
+        let modBytes = jHex(&pubObj, "modulus").unwrap()
+        let expBytes = jHex(&pubObj, "publicExponent").unwrap()
+        let expOpt = bytesToPositiveInt(&expBytes)
+        if expOpt.isNone() {
+            for _ in &g.field("tests").items() { s.skipUnsup() }
+            continue
+        }
+        let pkRes = cr.newRsaPublicKey(&modBytes, expOpt.unwrap())
+        match pkRes {
+            Err(_) {
+                for _ in &g.field("tests").items() { s.skipUnsup() }
+                continue
+            }
+            Ok(pubK) {
+                for tc in &g.field("tests").items() {
+                    let tcId = jInt(tc, "tcId", 0)
+                    let res = jStr(tc, "result")
+                    let msg = jHex(tc, "msg").unwrap()
+                    let sig = jHex(tc, "sig").unwrap()
+                    let dig = ch.digest(alg, &msg)
+                    let ok = cr.rsaVerifyPkcs1v15(&pubK, Some(alg), &dig, &sig)
+                    if res == "valid" {
+                        if ok { s.pass() } else { s.fail(tcId, "valid RSA v1.5 sig rejected") }
+                    } else if res == "invalid" {
+                        if !ok { s.pass() } else { s.fail(tcId, "invalid RSA v1.5 sig accepted") }
+                    } else if res == "acceptable" {
+                        if ok { s.accOk() } else { s.accRej() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn runRsaPkcs1SignGen(root: &json.Json, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        let shaName = jStr(g, "sha")
+        let algOpt = parseHashAlg(&shaName)
+        let pkcs8 = jHex(g, "privateKeyPkcs8").unwrap()
+        if algOpt.isNone() || len(pkcs8) == 0 {
+            for _ in &g.field("tests").items() { s.skipUnsup() }
+            continue
+        }
+        let alg = algOpt.unwrap()
+        let keyRes = x509.parsePkcs8Private(&pkcs8)
+        match keyRes {
+            Err(e) {
+                for tc in &g.field("tests").items() {
+                    let tcId = jInt(tc, "tcId", 0)
+                    if jStr(tc, "result") == "invalid" { s.pass() }
+                    else { s.fail(tcId, $"PKCS#8 RSA parse failed: {e}") }
+                }
+            }
+            Ok(pk) {
+                match pk {
+                    x509.PrivateKey.Rsa(priv) {
+                        for tc in &g.field("tests").items() {
+                            let tcId = jInt(tc, "tcId", 0)
+                            let res = jStr(tc, "result")
+                            let msg = jHex(tc, "msg").unwrap()
+                            let wantSig = jHex(tc, "sig").unwrap()
+                            let dig = ch.digest(alg, &msg)
+                            let got = cr.rsaSignPkcs1v15(&priv, Some(alg), &dig)
+                            if res == "valid" || res == "acceptable" {
+                                match got {
+                                    Ok(sig) {
+                                        if bytesEq(&sig, &wantSig) {
+                                            if res == "valid" { s.pass() } else { s.accOk() }
+                                        } else {
+                                            s.fail(tcId, "RSA v1.5 sig-gen mismatch")
+                                        }
+                                    }
+                                    Err(e) { s.fail(tcId, $"RSA v1.5 sign err: {e}") }
+                                }
+                            } else if res == "invalid" {
+                                match got {
+                                    Ok(_) { s.fail(tcId, "accepted invalid sig-gen") }
+                                    Err(_) { s.pass() }
+                                }
+                            }
+                        }
+                    }
+                    else {
+                        for tc in &g.field("tests").items() {
+                            s.fail(jInt(tc, "tcId", 0), "PKCS#8 parsed non-RSA key")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn runRsaPssVerify(root: &json.Json, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        let shaName = jStr(g, "sha")
+        let mgf = jStr(g, "mgf")
+        let mgfSha = jStr(g, "mgfSha")
+        let sLen = jInt(g, "sLen", -1)
+        let algOpt = parseHashAlg(&shaName)
+        if algOpt.isNone() || mgf != "MGF1" || mgfSha != shaName {
+            for _ in &g.field("tests").items() { s.skipUnsup() }
+            continue
+        }
+        let alg = algOpt.unwrap()
+        let pubObj = g.field("publicKey")
+        let modBytes = jHex(&pubObj, "modulus").unwrap()
+        let expBytes = jHex(&pubObj, "publicExponent").unwrap()
+        let expOpt = bytesToPositiveInt(&expBytes)
+        if expOpt.isNone() {
+            for _ in &g.field("tests").items() { s.skipUnsup() }
+            continue
+        }
+        match cr.newRsaPublicKey(&modBytes, expOpt.unwrap()) {
+            Err(_) {
+                for _ in &g.field("tests").items() { s.skipUnsup() }
+            }
+            Ok(pubK) {
+                for tc in &g.field("tests").items() {
+                    let tcId = jInt(tc, "tcId", 0)
+                    let res = jStr(tc, "result")
+                    let msg = jHex(tc, "msg").unwrap()
+                    let sig = jHex(tc, "sig").unwrap()
+                    let dig = ch.digest(alg, &msg)
+                    let ok = cr.rsaVerifyPss(&pubK, alg, &dig, &sig, sLen)
+                    if res == "valid" {
+                        if ok { s.pass() } else { s.fail(tcId, "valid RSA-PSS sig rejected") }
+                    } else if res == "invalid" {
+                        if !ok { s.pass() } else { s.fail(tcId, "invalid RSA-PSS sig accepted") }
+                    } else if res == "acceptable" {
+                        if ok { s.accOk() } else { s.accRej() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn runMlKem768(gType: &str, tc: &json.Json, s: mut &SuiteStats) {
+    let tcId = jInt(tc, "tcId", 0)
+    let res = jStr(tc, "result")
+    if gType == "MLKEMKeyGen" {
+        let seed = jHex(tc, "seed").unwrap()
+        let wantEk = jHex(tc, "ek").unwrap()
+        match pq.mlkem768NewDecapsKeyFromSeed(&seed) {
+            Ok(dk) {
+                if bytesEq(&dk.encapsulationKey().bytes(), &wantEk) { s.pass() }
+                else { s.fail(tcId, "ML-KEM-768 ek mismatch") }
+            }
+            Err(e) { s.fail(tcId, $"keygen err: {e}") }
+        }
+    } else if gType == "MLKEMTest" {
+        let seed = jHex(tc, "seed").unwrap()
+        let wantEk = jHex(tc, "ek").unwrap()
+        let ct = jHex(tc, "c").unwrap()
+        let wantK = jHex(tc, "K").unwrap()
+        match pq.mlkem768NewDecapsKeyFromSeed(&seed) {
+            Err(e) {
+                if res == "invalid" { s.pass() } else { s.fail(tcId, $"dk err: {e}") }
+            }
+            Ok(dk) {
+                if len(wantEk) > 0 && !bytesEq(&dk.encapsulationKey().bytes(), &wantEk) {
+                    s.fail(tcId, "ML-KEM-768 ek mismatch")
+                    return
+                }
+                match dk.decapsulate(&ct) {
+                    Ok(gotK) {
+                        if res == "valid" {
+                            if bytesEq(&gotK, &wantK) { s.pass() }
+                            else { s.fail(tcId, "ML-KEM-768 K mismatch") }
+                        } else {
+                            s.fail(tcId, "ML-KEM-768 decaps accepted invalid")
+                        }
+                    }
+                    Err(e) {
+                        if res == "invalid" { s.pass() } else { s.fail(tcId, $"decaps err: {e}") }
+                    }
+                }
+            }
+        }
+    } else if gType == "MLKEMEncapsTest" {
+        let m = jHex(tc, "m").unwrap()
+        let ekBytes = jHex(tc, "ek").unwrap()
+        let wantC = jHex(tc, "c").unwrap()
+        let wantK = jHex(tc, "K").unwrap()
+        match pq.mlkem768NewEncapsKey(&ekBytes) {
+            Err(e) {
+                if res == "invalid" { s.pass() } else { s.fail(tcId, $"ek parse err on valid: {e}") }
+            }
+            Ok(ek) {
+                if res == "invalid" {
+                    s.fail(tcId, "ML-KEM-768 accepted invalid ek")
+                    return
+                }
+                match ek.encapsulateDerand(&m) {
+                    Ok(enc) {
+                        if bytesEq(&enc.ciphertext, &wantC) && bytesEq(&enc.sharedKey, &wantK) { s.pass() }
+                        else { s.fail(tcId, "ML-KEM-768 encaps mismatch") }
+                    }
+                    Err(e) { s.fail(tcId, $"encaps err: {e}") }
+                }
+            }
+        }
+    } else {
+        s.skipUnsup()
+    }
+}
+
+fn runMlKem1024(gType: &str, tc: &json.Json, s: mut &SuiteStats) {
+    let tcId = jInt(tc, "tcId", 0)
+    let res = jStr(tc, "result")
+    if gType == "MLKEMKeyGen" {
+        let seed = jHex(tc, "seed").unwrap()
+        let wantEk = jHex(tc, "ek").unwrap()
+        match pq.mlkem1024NewDecapsKeyFromSeed(&seed) {
+            Ok(dk) {
+                if bytesEq(&dk.encapsulationKey().bytes(), &wantEk) { s.pass() }
+                else { s.fail(tcId, "ML-KEM-1024 ek mismatch") }
+            }
+            Err(e) { s.fail(tcId, $"keygen err: {e}") }
+        }
+    } else if gType == "MLKEMTest" {
+        let seed = jHex(tc, "seed").unwrap()
+        let wantEk = jHex(tc, "ek").unwrap()
+        let ct = jHex(tc, "c").unwrap()
+        let wantK = jHex(tc, "K").unwrap()
+        match pq.mlkem1024NewDecapsKeyFromSeed(&seed) {
+            Err(e) {
+                if res == "invalid" { s.pass() } else { s.fail(tcId, $"dk err: {e}") }
+            }
+            Ok(dk) {
+                if len(wantEk) > 0 && !bytesEq(&dk.encapsulationKey().bytes(), &wantEk) {
+                    s.fail(tcId, "ML-KEM-1024 ek mismatch")
+                    return
+                }
+                match dk.decapsulate(&ct) {
+                    Ok(gotK) {
+                        if res == "valid" {
+                            if bytesEq(&gotK, &wantK) { s.pass() }
+                            else { s.fail(tcId, "ML-KEM-1024 K mismatch") }
+                        } else {
+                            s.fail(tcId, "ML-KEM-1024 decaps accepted invalid")
+                        }
+                    }
+                    Err(e) {
+                        if res == "invalid" { s.pass() } else { s.fail(tcId, $"decaps err: {e}") }
+                    }
+                }
+            }
+        }
+    } else if gType == "MLKEMEncapsTest" {
+        let m = jHex(tc, "m").unwrap()
+        let ekBytes = jHex(tc, "ek").unwrap()
+        let wantC = jHex(tc, "c").unwrap()
+        let wantK = jHex(tc, "K").unwrap()
+        match pq.mlkem1024NewEncapsKey(&ekBytes) {
+            Err(e) {
+                if res == "invalid" { s.pass() } else { s.fail(tcId, $"ek parse err on valid: {e}") }
+            }
+            Ok(ek) {
+                if res == "invalid" {
+                    s.fail(tcId, "ML-KEM-1024 accepted invalid ek")
+                    return
+                }
+                match ek.encapsulateDerand(&m) {
+                    Ok(enc) {
+                        if bytesEq(&enc.ciphertext, &wantC) && bytesEq(&enc.sharedKey, &wantK) { s.pass() }
+                        else { s.fail(tcId, "ML-KEM-1024 encaps mismatch") }
+                    }
+                    Err(e) { s.fail(tcId, $"encaps err: {e}") }
+                }
+            }
+        }
+    } else {
+        s.skipUnsup()
+    }
+}
+
+fn runMlKem(root: &json.Json, bits: int, s: mut &SuiteStats) {
+    for g in &root.field("testGroups").items() {
+        let gType = jStr(g, "type")
+        for tc in &g.field("tests").items() {
+            if bits == 768 { runMlKem768(&gType, tc, s) }
+            else { runMlKem1024(&gType, tc, s) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Dispatch
+
+fn runFile(dir: &str, name: &str, fast: bool, total: mut &SuiteStats): bool {
+    let path = fs.join(dir, name)
+    let raw = io.read(&path).unwrap()
+    let root = json.parse(&raw).unwrap()
+    var s = newStats(name)
+    var handled = true
+
+    if name == "aes_gcm_test.json" { runAesGcm(&root, mut &s) }
+    else if name == "chacha20_poly1305_test.json" { runChaChaPoly(&root, mut &s) }
+    else if name == "aes_cbc_pkcs5_test.json" { runAesCbcPkcs5(&root, mut &s) }
+    else if name == "hmac_sha1_test.json" { runHmac(&root, ch.HashAlg.Sha1, mut &s) }
+    else if name == "hmac_sha256_test.json" { runHmac(&root, ch.HashAlg.Sha256, mut &s) }
+    else if name == "hmac_sha384_test.json" { runHmac(&root, ch.HashAlg.Sha384, mut &s) }
+    else if name == "hmac_sha512_test.json" { runHmac(&root, ch.HashAlg.Sha512, mut &s) }
+    else if name == "hkdf_sha1_test.json" { runHkdf(&root, ch.HashAlg.Sha1, mut &s) }
+    else if name == "hkdf_sha256_test.json" { runHkdf(&root, ch.HashAlg.Sha256, mut &s) }
+    else if name == "hkdf_sha384_test.json" { runHkdf(&root, ch.HashAlg.Sha384, mut &s) }
+    else if name == "hkdf_sha512_test.json" { runHkdf(&root, ch.HashAlg.Sha512, mut &s) }
+    else if name == "pbkdf2_hmacsha1_test.json" { runPbkdf2(&root, ch.HashAlg.Sha1, fast, mut &s) }
+    else if name == "pbkdf2_hmacsha256_test.json" { runPbkdf2(&root, ch.HashAlg.Sha256, fast, mut &s) }
+    else if name == "pbkdf2_hmacsha384_test.json" { runPbkdf2(&root, ch.HashAlg.Sha384, fast, mut &s) }
+    else if name == "pbkdf2_hmacsha512_test.json" { runPbkdf2(&root, ch.HashAlg.Sha512, fast, mut &s) }
+    else if name == "x25519_test.json" { runX25519(&root, mut &s) }
+    else if name == "ed25519_test.json" { runEd25519(&root, mut &s) }
+    else if name == "ecdh_secp256r1_test.json" || name == "ecdh_secp256r1_ecpoint_test.json" { runEcdh(&root, ecc.EcCurve.P256, mut &s) }
+    else if name == "ecdh_secp384r1_test.json" || name == "ecdh_secp384r1_ecpoint_test.json" { runEcdh(&root, ecc.EcCurve.P384, mut &s) }
+    else if name == "ecdh_secp521r1_test.json" || name == "ecdh_secp521r1_ecpoint_test.json" { runEcdh(&root, ecc.EcCurve.P521, mut &s) }
+    else if name == "ecdh_secp256r1_pem_test.json" { runEcdhPem(&root, ecc.EcCurve.P256, mut &s) }
+    else if name == "ecdh_secp384r1_pem_test.json" { runEcdhPem(&root, ecc.EcCurve.P384, mut &s) }
+    else if name == "ecdh_secp521r1_pem_test.json" { runEcdhPem(&root, ecc.EcCurve.P521, mut &s) }
+    else if strings.startsWith(name, "ecdsa_secp256r1_") { runEcdsa(&root, ecc.EcCurve.P256, mut &s) }
+    else if strings.startsWith(name, "ecdsa_secp384r1_") { runEcdsa(&root, ecc.EcCurve.P384, mut &s) }
+    else if strings.startsWith(name, "ecdsa_secp521r1_") { runEcdsa(&root, ecc.EcCurve.P521, mut &s) }
+    else if strings.startsWith(name, "rsa_signature_") { runRsaPkcs1Verify(&root, mut &s) }
+    else if strings.startsWith(name, "rsa_pkcs1_") && strings.endsWith(name, "_sig_gen_test.json") { runRsaPkcs1SignGen(&root, mut &s) }
+    else if strings.startsWith(name, "rsa_pss_") { runRsaPssVerify(&root, mut &s) }
+    else if name == "mlkem_768_test.json" || name == "mlkem_768_keygen_seed_test.json" || name == "mlkem_768_encaps_test.json" { runMlKem(&root, 768, mut &s) }
+    else if name == "mlkem_1024_test.json" || name == "mlkem_1024_keygen_seed_test.json" || name == "mlkem_1024_encaps_test.json" { runMlKem(&root, 1024, mut &s) }
+    else { handled = false }
+
+    if !handled { return false }
+
+    let accNote = if s.acceptableOk + s.acceptableRej > 0 { $" (acc ok={s.acceptableOk} rej={s.acceptableRej})" } else { "" }
+    let unsupNote = if s.unsupported > 0 { $" unsup={s.unsupported}" } else { "" }
+    let status = if s.failed == 0 { "PASS" } else { "FAIL" }
+    println($"{status} {s.name}: pass={s.passed} fail={s.failed}{unsupNote}{accNote}")
+    for err in &s.errors {
+        println($"  ! {err}")
+    }
+    total.merge(&s)
+    return true
+}
+
+pub fn main() {
+    var dir = "/home/chris/Work/ref/wycheproof/testvectors_v1"
+    var fast = false
+    var filter = ""
+    let argv = os.argv()
+    var i = 1
+    while i < len(argv) {
+        let a = &argv[i]
+        if a == "--dir" && i + 1 < len(argv) {
+            i += 1
+            dir = argv[i].clone()
+        } else if a == "--fast" {
+            fast = true
+        } else if a == "--filter" && i + 1 < len(argv) {
+            i += 1
+            filter = argv[i].clone()
+        }
+        i += 1
+    }
+
+    var names = fs.listNames(&dir).unwrap()
+    sort(mut &names)
+    var total = newStats("TOTAL")
+    var filesRun = 0
+    for name in &names {
+        if !strings.endsWith(name, ".json") { continue }
+        if len(filter) > 0 && !strings.contains(name, &filter) { continue }
+        if runFile(&dir, name, fast, mut &total) {
+            filesRun += 1
+        }
+    }
+    println("---")
+    println($"Wycheproof summary: files={filesRun} passed={total.passed} failed={total.failed} unsupported={total.unsupported} acceptable_ok={total.acceptableOk} acceptable_rej={total.acceptableRej}")
+    if total.failed > 0 {
+        exit(1)
+    }
+}

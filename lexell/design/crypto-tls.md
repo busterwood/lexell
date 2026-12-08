@@ -147,7 +147,29 @@ The repository ships **26 dedicated crypto, ASN.1, X.509, TLS, and QUIC-TLS test
 - **Windows x64 (`--target win64`) verification:**
   - Pure-Lexell crypto, ASN.1, X.509, and in-memory TLS tests compile to native PE32+ and pass under Wine with zero OpenSSL DLLs installed (`lexell/tests/run_win.py`).
 
-### 4.5 Concrete Bugs Caught and Fixed During Hardening
+### 4.5 Project Wycheproof v1 Suite (`tools/wycheproof.lxl`)
+
+[tools/wycheproof.lxl](../tools/wycheproof.lxl) is a standalone pure-Lexell runner over C2SP's independent **Project Wycheproof v1** test vector corpus (`/home/chris/Work/ref/wycheproof/testvectors_v1`, or `--dir PATH`). Verified on 8 December 2026 under `LXL_CHECK=1`:
+
+- **Native backend (`--native -O`, full run):** **109 files, 23,306 checks passed, 0 failed** (`323` `"acceptable"` accepted, `1,413` `"acceptable"` rejected, `7,285` unsupported parameter/hash variants cleanly rejected or skipped).
+- **C backend (`--c`, `--fast` skipping 1 PBKDF2 `> 200k` iteration case):** **109 files, 23,305 checks passed, 0 failed**.
+
+| Family | Files | Passed | Failed | Notes on `acceptable` / `unsupported` |
+|---|---:|---:|---:|---|
+| AES-GCM (`aes_gcm_test.json`, HW + SW) | 1 | 266 | 0 | Both `newAesGcm` (AES-NI + PCLMULQDQ) and `newAesGcmSoftware` (Pornin GHASH) pass; `183` unsupported (AES-192, non-96-bit IV, or `<128`-bit tag) rejected cleanly |
+| ChaCha20-Poly1305 | 1 | 316 | 0 | Valid seal/open + sentinel untouched on failure; `9` non-96-bit IVs rejected |
+| AES-CBC PKCS#5/7 | 1 | 216 | 0 | 128/192/256-bit constant-time padding validation |
+| HMAC / HKDF / PBKDF2 (`SHA-1`/`256`/`384`/`512`) | 12 | 1,271 | 0 | Includes full 16.7M-iteration PBKDF2-HMAC-SHA1 case |
+| X25519 | 1 | 518 | 0 | `223` acceptable ok, `31` rejected (all-zero / low-order shared secrets refused per RFC 7748) |
+| Ed25519 | 1 | 210 | 0 | `29` acceptable ok (`SmallOrderPublicKey`/`MixedOrderPublicKey`) |
+| ECDH (P-256 / P-384 / P-521) | 9 | 6,956 | 0 | Raw `ecpoint`, ASN.1 SPKI DER, and PEM (`parsePrivateKeyPem`); `9` acceptable ok (compressed), `1,370` rejected (`InvalidAsn` / modified curve params) |
+| ECDSA (P-256 / P-384 / P-521, DER & P1363) | 22 | 7,212 | 0 | SHA-256/384/512 and SHA3-256/384/512; `2,440` unsupported (SHAKE128/SHAKE256) |
+| RSA PKCS#1 v1.5 Verify (2048–8192 bit) | 24 | 3,106 | 0 | `12` acceptable rejected (`MissingNull` DigestInfo strictly refused per RFC 8017); `3,096` unsupported (SHA-224 / SHA-3 / truncated SHA-512) |
+| RSA PKCS#1 Sign-Gen (1024–4096 bit + PKCS#8) | 5 | 134 | 0 | Parses `privateKeyPkcs8` via `x509.parsePkcs8Private` + deterministic signature match; `24` unsupported (SHA-224) |
+| RSA-PSS Verify (2048–4096 bit) | 26 | 1,964 | 0 | `SHA-1`/`256`/`384`/`512` where `mgfSha == sha`; `1,533` unsupported (mismatched MGF hashes, SHAKE, SHA-512/224/256) |
+| ML-KEM-768 & ML-KEM-1024 | 6 | 1,137 | 0 | Seed keygen, encapsulation key modulus-overflow rejection, encaps & decaps |
+
+### 4.6 Concrete Bugs Caught and Fixed During Hardening
 
 Testing against Go's stdlib test suite and running live cross-interop caught real protocol and parser bugs before release, including:
 
@@ -194,5 +216,5 @@ If you are evaluating this stack for production use, weigh these limitations car
 
 1. **Bitsliced software AES fallback** for non-AES-NI CPUs that explicitly use AES-CBC or AES-GCM.
 2. **Explicit memory zeroization (`crypto.zeroize`)** backed by a compiler-opaque runtime barrier on drop for secret key buffers and TLS key schedules.
-3. **Continuous fuzzing and BoGo integration:** Run coverage-guided fuzzing (`libFuzzer` via the C backend) over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl`, and wire BoringSSL's `BoGo` TLS test runner into CI.
+3. **External test suites and continuous fuzzing:** Wycheproof v1 vector verification (`23,306` checks) is implemented via [tools/wycheproof.lxl](../tools/wycheproof.lxl); remaining items are **Trail of Bits `x509-limbo`** for independent X.509 validation, coverage-guided `libFuzzer` over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl` via the C backend, and BoringSSL's `BoGo` TLS test runner in CI.
 4. **Post-quantum signatures (`ML-DSA-44/65/87`, FIPS 204)** in `crypto_pq.lxl`, `x509.lxl`, and TLS 1.3 `CertificateVerify`.
