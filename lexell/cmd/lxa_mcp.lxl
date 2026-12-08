@@ -1,0 +1,2355 @@
+// lxa_mcp: Model Context Protocol (MCP) JSON-RPC 2.0 client.
+//
+// Supports two transports over Lexell cooperative tasks:
+// - Stdio (`proc.start` with stdin/stdout/stderr pipes): background reader tasks
+//   for newline-delimited JSON-RPC frames and stderr tail capture, with graceful
+//   close (close stdin -> grace -> SIGTERM -> grace -> SIGKILL via proc).
+// - Streamable HTTP (`http.Client` + `sse.Decoder`): POST JSON-RPC with
+//   `Accept: application/json, text/event-stream`, tracking `Mcp-Session-Id`,
+//   parsing both JSON and SSE responses, sending `DELETE` on close, and
+//   handling legacy HTTP+SSE `endpoint` handshake fallback.
+import "json"
+import "http"
+import "sse"
+import "proc"
+import "task"
+import "time"
+import "url"
+import "strings"
+import "./lxa_core"
+import "./lxa_config"
+import "./lxa_log"
+
+pub const PROTOCOL_VERSION = "2025-03-26"
+pub const LEGACY_PROTOCOL_VERSION = "2024-11-05"
+
+const DEFAULT_STARTUP_MS = 30000
+const DEFAULT_CATALOG_MS = 30000
+const DEFAULT_CALL_MS = 60000
+const STDIO_CLOSE_GRACE_MS = 1500
+const HTTP_DELETE_TIMEOUT_MS = 2000
+const MAX_FRAME_BYTES = 16777216
+const STDERR_TAIL_BYTES = 2048
+const MAX_LIST_PAGES = 1000
+const CLIENT_NAME = "lxa"
+const CLIENT_VERSION = "0.1.0"
+
+// ---------------------------------------------------------------- errors
+
+pub type ErrorKind = value closed {
+    Config
+    Connect
+    Http
+    Tls
+    Timeout
+    Cancelled
+    Protocol
+    Rpc
+    Closed
+    Io
+}
+
+pub fn (k: ErrorKind) toStr(): str {
+    return match k {
+        ErrorKind.Config { "config" }
+        ErrorKind.Connect { "connect" }
+        ErrorKind.Http { "http" }
+        ErrorKind.Tls { "tls" }
+        ErrorKind.Timeout { "timeout" }
+        ErrorKind.Cancelled { "cancelled" }
+        ErrorKind.Protocol { "protocol" }
+        ErrorKind.Rpc { "rpc" }
+        ErrorKind.Closed { "closed" }
+        ErrorKind.Io { "io" }
+    }
+}
+
+pub type McpError = record {
+    pub kind: ErrorKind
+    pub code: int
+    pub msg: str
+    pub stderr: str
+}
+
+pub fn (e: &McpError) toStr(): str {
+    var s = if len(e.msg) > 0 { e.msg.clone() } else { e.kind.toStr() }
+    if e.kind == ErrorKind.Rpc && e.code != 0 { s = $"RPC {e.code}: {s}" }
+    else if e.kind == ErrorKind.Http && e.code != 0 && !strings.contains(&s, "HTTP ") {
+        s = $"HTTP {e.code}: {s}"
+    }
+    let tail = strings.trim(&e.stderr)
+    if len(tail) > 0 { s += " (stderr: " + tail + ")" }
+    return s
+}
+
+fn mcpErr(kind: ErrorKind, code: int, msg: &str, stderr: &str): McpError {
+    return McpError{kind: kind, code: code, msg: msg.clone(), stderr: stderr.clone()}
+}
+
+// ---------------------------------------------------------------- naming & schema types
+
+// Replaces any character outside [a-zA-Z0-9_-] with '_', matching OpenCode.
+pub fn sanitizeName(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let b = s[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '_' || b == '-'
+        out.addByte(if ok { b } else { '_' })
+    }
+    return out
+}
+
+// OpenCode-compatible MCP tool name: <sanitized_server>_<sanitized_tool>.
+pub fn toolName(server: &str, tool: &str): str {
+    return sanitizeName(server) + "_" + sanitizeName(tool)
+}
+
+pub type ServerInfo = record {
+    pub name: str
+    pub title: str
+    pub version: str
+}
+
+pub type Capabilities = value record {
+    pub tools: bool
+    pub toolsListChanged: bool
+    pub resources: bool
+    pub resourcesSubscribe: bool
+    pub resourcesListChanged: bool
+    pub prompts: bool
+    pub promptsListChanged: bool
+    pub logging: bool
+}
+
+pub fn emptyCapabilities(): Capabilities {
+    return Capabilities{tools: false, toolsListChanged: false, resources: false, resourcesSubscribe: false,
+        resourcesListChanged: false, prompts: false, promptsListChanged: false, logging: false}
+}
+
+pub type Tool = record {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub inputSchema: json.Json
+    pub outputSchema: Option[json.Json]
+    pub annotations: Option[json.Json]
+    pub readOnlyHint: bool
+    pub idempotentHint: bool
+}
+
+pub fn (t: &Tool) toToolSpec(server: &str): lxa_core.ToolSpec {
+    return lxa_core.ToolSpec{
+        name: toolName(server, &t.name),
+        description: t.description.clone(),
+        schema: json.write(&t.inputSchema, &json.compact()),
+    }
+}
+
+pub type Resource = record {
+    pub name: str
+    pub uri: str
+    pub description: str
+    pub mimeType: str
+}
+
+pub type ResourceTemplate = record {
+    pub name: str
+    pub uriTemplate: str
+    pub description: str
+    pub mimeType: str
+}
+
+pub type ContentPart = closed {
+    Text(str)
+    Media { data: str; mimeType: str; uri: str }
+    ResourceLink { uri: str; name: str; description: str; mimeType: str }
+}
+
+pub type CallToolResult = record {
+    pub isError: bool
+    pub content: []ContentPart
+    pub structured: Option[json.Json]
+}
+
+// Joins all text content parts with "\n".
+pub fn (r: &CallToolResult) text(): str {
+    var out = ""
+    for p in &r.content {
+        match p {
+            ContentPart.Text(t) {
+                if len(out) > 0 { out += "\n" }
+                out += t
+            }
+            else {}
+        }
+    }
+    return out
+}
+
+pub type ResourceContentItem = closed {
+    Text { uri: str; text: str; mimeType: str }
+    Blob { uri: str; blob: str; mimeType: str }
+}
+
+pub type ReadResourceResult = record {
+    pub contents: []ResourceContentItem
+}
+
+pub type PromptArg = record {
+    pub name: str
+    pub description: str
+    pub required: bool
+}
+
+pub type Prompt = record {
+    pub name: str
+    pub description: str
+    pub arguments: []PromptArg
+}
+
+pub type PromptMessage = record {
+    pub role: str
+    pub content: []ContentPart
+}
+
+pub type GetPromptResult = record {
+    pub description: str
+    pub messages: []PromptMessage
+}
+
+pub type Notification = value closed {
+    ToolsListChanged
+    ResourcesListChanged
+    PromptsListChanged
+    Other { method: str; params: str }
+}
+
+// ---------------------------------------------------------------- options
+
+pub type StdioOptions = record {
+    pub name: str
+    pub command: str
+    pub args: []str
+    pub cwd: str
+    pub env: []lxa_config.McpResolvedEntry
+    pub timeout: lxa_config.McpTimeout
+    pub roots: []str
+}
+
+pub type HttpOptions = record {
+    pub name: str
+    pub url: str
+    pub headers: []lxa_config.McpResolvedEntry
+    pub proxy: str
+    pub caFile: str
+    pub insecureSkipVerify: bool
+    pub timeout: lxa_config.McpTimeout
+    pub roots: []str
+}
+
+// ---------------------------------------------------------------- internal shared state
+
+type TransportKind = value closed { Stdio; Http }
+
+type RpcOutcome = closed {
+    Ok(json.Json)
+    RpcErr { code: int; msg: str }
+    Failed(McpError)
+}
+
+type PendingReq = record {
+    idKey: str
+    promise: task.Promise[RpcOutcome]
+}
+
+type NotifySink = record { f: box fn(&Notification) }
+type NotifyHandler = value record { sh: task.Shared[NotifySink] }
+
+fn (h: &NotifyHandler) share(): NotifyHandler { return NotifyHandler{sh: h.sh.share()} }
+fn (h: &NotifyHandler) emit(n: &Notification) { h.sh.with(fn(s: mut &NotifySink) { s.f(n) }) }
+
+type ErrSink = record { f: box fn(&McpError) }
+type ErrHandler = value record { sh: task.Shared[ErrSink] }
+
+fn (h: &ErrHandler) share(): ErrHandler { return ErrHandler{sh: h.sh.share()} }
+fn (h: &ErrHandler) emit(e: &McpError) { h.sh.with(fn(s: mut &ErrSink) { s.f(e) }) }
+
+type State = record {
+    kind: TransportKind
+    name: str
+    timeout: lxa_config.McpTimeout
+    roots: []str
+    nextId: int
+    isClosed: bool
+    eof: bool
+    // Negotiated server metadata
+    protocolVersion: str
+    serverInfo: ServerInfo
+    capabilities: Capabilities
+    instructions: str
+    // Stdio transport
+    child: Option[proc.Child]
+    stdin: Option[proc.PipeWriter]
+    writing: bool
+    writeWaiters: []task.Promise[int]
+    stderrTail: str
+    stderrDoneF: Option[task.Future[int]]
+    stdoutF: Option[task.Future[int]]
+    stderrF: Option[task.Future[int]]
+    // HTTP transport
+    httpClient: Option[http.Client]
+    baseUrl: str
+    postUrl: str
+    headers: []lxa_config.McpResolvedEntry
+    sessionId: str
+    legacySse: bool
+    sseStopP: Option[task.Promise[int]]
+    sseF: Option[task.Future[int]]
+    // Correlation & events
+    pending: []PendingReq
+    lastError: Option[McpError]
+    onNotify: Option[NotifyHandler]
+    onErr: Option[ErrHandler]
+}
+
+// A connected MCP client handle. share() returns another handle to the same session.
+pub type Client = value record {
+    sh: task.Shared[State]
+}
+
+pub fn (c: &Client) share(): Client { return Client{sh: c.sh.share()} }
+
+pub fn (c: &Client) name(): str {
+    var out = ""
+    c.sh.with(fn(s: mut &State) { out = s.name.clone() })
+    return out
+}
+
+pub fn (c: &Client) protocolVersion(): str {
+    var out = ""
+    c.sh.with(fn(s: mut &State) { out = s.protocolVersion.clone() })
+    return out
+}
+
+pub fn (c: &Client) serverInfo(): ServerInfo {
+    var out = ServerInfo{name: "", title: "", version: ""}
+    c.sh.with(fn(s: mut &State) { out = s.serverInfo.clone() })
+    return out
+}
+
+pub fn (c: &Client) capabilities(): Capabilities {
+    var out = emptyCapabilities()
+    c.sh.with(fn(s: mut &State) { out = s.capabilities })
+    return out
+}
+
+pub fn (c: &Client) instructions(): str {
+    var out = ""
+    c.sh.with(fn(s: mut &State) { out = s.instructions.clone() })
+    return out
+}
+
+pub fn (c: &Client) sessionId(): str {
+    var out = ""
+    c.sh.with(fn(s: mut &State) { out = s.sessionId.clone() })
+    return out
+}
+
+pub fn (c: &Client) stderrTail(): str {
+    var out = ""
+    c.sh.with(fn(s: mut &State) { out = s.stderrTail.clone() })
+    return out
+}
+
+pub fn (c: &Client) lastError(): Option[McpError] {
+    var out: Option[McpError] = None
+    c.sh.with(fn(s: mut &State) { out = s.lastError.clone() })
+    return out
+}
+
+pub fn (c: &Client) onNotification(f: box fn(&Notification)) {
+    let h = NotifyHandler{sh: task.shared(NotifySink{f: f})}
+    c.sh.with(fn(s: mut &State) { s.onNotify = Some(h.share()) })
+}
+
+pub fn (c: &Client) onError(f: box fn(&McpError)) {
+    let h = ErrHandler{sh: task.shared(ErrSink{f: f})}
+    c.sh.with(fn(s: mut &State) { s.onErr = Some(h.share()) })
+}
+
+// ---------------------------------------------------------------- timeouts
+
+fn startupTimeout(t: lxa_config.McpTimeout): int {
+    return if t.startupMs > 0 { t.startupMs } else { DEFAULT_STARTUP_MS }
+}
+
+fn catalogTimeout(t: lxa_config.McpTimeout): int {
+    return if t.catalogMs > 0 { t.catalogMs } else { DEFAULT_CATALOG_MS }
+}
+
+fn callTimeout(t: lxa_config.McpTimeout): int {
+    return if t.callMs > 0 { t.callMs } else { DEFAULT_CALL_MS }
+}
+
+// ---------------------------------------------------------------- connect entrypoints
+
+// Connects to an MCP server described by config, resolving env, headers, and cwd.
+pub fn connect(scope: mut &task.Scope, srv: &lxa_config.McpServer, root: &str): Result[Client, McpError] {
+    if !srv.enabled {
+        return Err(mcpErr(ErrorKind.Config, 0, &("MCP server " + srv.name + " is disabled"), ""))
+    }
+    match srv.kind {
+        lxa_config.McpTransport.Local {
+            if len(srv.command) == 0 || len(srv.command[0]) == 0 {
+                return Err(mcpErr(ErrorKind.Config, 0, &("MCP server " + srv.name + " has an empty command"), ""))
+            }
+            let env = match lxa_config.resolveMcpEntries(&srv.env) {
+                Ok(e) { e }
+                Err(msg) { return Err(mcpErr(ErrorKind.Config, 0, &("MCP server " + srv.name + " env: " + msg), "")) }
+            }
+            var args: []str = []
+            for i in 1..len(srv.command) {
+                append(mut &args, lxa_config.substituteTemplate(&srv.command[i]))
+            }
+            return connectStdio(scope, StdioOptions{
+                name: srv.name.clone(),
+                command: lxa_config.substituteTemplate(&srv.command[0]),
+                args: args,
+                cwd: lxa_config.resolveMcpCwd(root, &srv.cwd),
+                env: env,
+                timeout: srv.timeout,
+                roots: if len(root) > 0 { [root.clone()] } else { [] },
+            })
+        }
+        lxa_config.McpTransport.Remote {
+            let resolvedUrl = lxa_config.substituteTemplate(&srv.url)
+            if len(resolvedUrl) == 0 {
+                return Err(mcpErr(ErrorKind.Config, 0, &("MCP server " + srv.name + " has an empty url"), ""))
+            }
+            let hdrs = match lxa_config.resolveMcpEntries(&srv.headers) {
+                Ok(h) { h }
+                Err(msg) { return Err(mcpErr(ErrorKind.Config, 0, &("MCP server " + srv.name + " headers: " + msg), "")) }
+            }
+            return connectHttp(scope, HttpOptions{
+                name: srv.name.clone(),
+                url: resolvedUrl,
+                headers: hdrs,
+                proxy: srv.proxy.clone(),
+                caFile: srv.caFile.clone(),
+                insecureSkipVerify: srv.insecureSkipVerify,
+                timeout: srv.timeout,
+                roots: if len(root) > 0 { [root.clone()] } else { [] },
+            })
+        }
+    }
+}
+
+// Connects to a local stdio MCP server and performs `initialize` + `notifications/initialized`.
+pub fn connectStdio(scope: mut &task.Scope, opts: StdioOptions): Result[Client, McpError] {
+    if len(opts.command) == 0 {
+        return Err(mcpErr(ErrorKind.Config, 0, "MCP stdio command is empty", ""))
+    }
+    var cmd = proc.command(&opts.command, opts.args.clone())
+    if len(opts.cwd) > 0 { cmd.cwd = opts.cwd.clone() }
+    cmd.newGroup = true
+    cmd.stdin = proc.Stdio.Pipe
+    cmd.stdout = proc.Stdio.Pipe
+    cmd.stderr = proc.Stdio.Pipe
+    for e in &opts.env { cmd.setEnv(&e.key, &e.value) }
+
+    var child = match proc.start(&cmd) {
+        Ok(c) { c }
+        Err(e) {
+            return Err(mcpErr(ErrorKind.Connect, 0,
+                &("failed to start MCP server " + opts.name + ": " + e.toStr()), ""))
+        }
+    }
+    let sin = child.takeStdin()
+    let sout = child.takeStdout()
+    let serr = child.takeStderr()
+    let task.Handoff{promise: errDoneP, future: errDoneF} = task.promise[int]()
+
+    let st = State{
+        kind: TransportKind.Stdio,
+        name: opts.name.clone(),
+        timeout: opts.timeout,
+        roots: opts.roots.clone(),
+        nextId: 0,
+        isClosed: false,
+        eof: false,
+        protocolVersion: "",
+        serverInfo: ServerInfo{name: "", title: "", version: ""},
+        capabilities: emptyCapabilities(),
+        instructions: "",
+        child: Some(child),
+        stdin: Some(sin),
+        writing: false,
+        writeWaiters: [],
+        stderrTail: "",
+        stderrDoneF: Some(errDoneF),
+        stdoutF: None,
+        stderrF: None,
+        httpClient: None,
+        baseUrl: "",
+        postUrl: "",
+        headers: [],
+        sessionId: "",
+        legacySse: false,
+        sseStopP: None,
+        sseF: None,
+        pending: [],
+        lastError: None,
+        onNotify: None,
+        onErr: None,
+    }
+    let sh = task.shared(st)
+    let stderrFuture = scope.start(stdioStderrTask, StderrJob{sh: sh.share(), pipe: serr, done: errDoneP})
+    let stdoutFuture = scope.start(stdioStdoutTask, StdoutJob{sh: sh.share(), pipe: sout})
+    var outBox = Some(stdoutFuture)
+    var errBox = Some(stderrFuture)
+    sh.with(fn(s: mut &State) {
+        s.stdoutF = replace(mut &outBox, None)
+        s.stderrF = replace(mut &errBox, None)
+    })
+
+    let client = Client{sh: sh}
+    match initializeSession(&client, startupTimeout(opts.timeout)) {
+        Ok(_) { return Ok(client) }
+        Err(e) {
+            let tail = client.stderrTail()
+            client.close()
+            if len(e.stderr) == 0 && len(tail) > 0 {
+                return Err(mcpErr(e.kind, e.code, &e.msg, &tail))
+            }
+            return Err(e)
+        }
+    }
+}
+
+// Connects to a remote Streamable HTTP (with legacy HTTP+SSE fallback) MCP server.
+pub fn connectHttp(scope: mut &task.Scope, opts: HttpOptions): Result[Client, McpError] {
+    match url.parse(&opts.url) {
+        Ok(_) {}
+        Err(e) { return Err(mcpErr(ErrorKind.Config, 0, &("invalid MCP server URL " + opts.url + ": " + e.msg), "")) }
+    }
+    var ho = http.defaults()
+    ho.timeoutMs = 0
+    ho.proxy = opts.proxy.clone()
+    ho.tls.caFile = opts.caFile.clone()
+    ho.tls.insecureSkipVerify = opts.insecureSkipVerify
+    ho.userAgent = CLIENT_NAME
+    ho.trace = lxa_log.httpTracer()
+    let hc = http.newClient(ho)
+
+    let st = State{
+        kind: TransportKind.Http,
+        name: opts.name.clone(),
+        timeout: opts.timeout,
+        roots: opts.roots.clone(),
+        nextId: 0,
+        isClosed: false,
+        eof: false,
+        protocolVersion: "",
+        serverInfo: ServerInfo{name: "", title: "", version: ""},
+        capabilities: emptyCapabilities(),
+        instructions: "",
+        child: None,
+        stdin: None,
+        writing: false,
+        writeWaiters: [],
+        stderrTail: "",
+        stderrDoneF: None,
+        stdoutF: None,
+        stderrF: None,
+        httpClient: Some(hc),
+        baseUrl: opts.url.clone(),
+        postUrl: opts.url.clone(),
+        headers: opts.headers.clone(),
+        sessionId: "",
+        legacySse: false,
+        sseStopP: None,
+        sseF: None,
+        pending: [],
+        lastError: None,
+        onNotify: None,
+        onErr: None,
+    }
+    let client = Client{sh: task.shared(st)}
+    match initializeHttpSession(scope, &client, startupTimeout(opts.timeout)) {
+        Ok(_) { return Ok(client) }
+        Err(e) {
+            client.close()
+            return Err(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- stdio background tasks
+
+type StderrJob = record {
+    sh: task.Shared[State]
+    pipe: proc.PipeReader
+    done: task.Promise[int]
+}
+
+fn stdioStderrTask(var j: StderrJob): int {
+    var name = ""
+    j.sh.with(fn(s: mut &State) { name = s.name.clone() })
+    var buf = array(4096, byte(0))
+    while true {
+        match j.pipe.read(mut &buf) {
+            Ok(n) {
+                if n == 0 { break }
+                let chunk = strFromBytes(&buf[0..n])
+                if lxa_log.enabled() {
+                    let trimmed = strings.trim(&chunk)
+                    if len(trimmed) > 0 { lxa_log.log("mcp", &("[" + name + " stderr] " + trimmed)) }
+                }
+                j.sh.with(fn(s: mut &State) {
+                    s.stderrTail += chunk
+                    if len(s.stderrTail) > STDERR_TAIL_BYTES {
+                        s.stderrTail = s.stderrTail[len(s.stderrTail) - STDERR_TAIL_BYTES..].clone()
+                    }
+                })
+            }
+            Err(_) { break }
+        }
+    }
+    j.pipe.close()
+    let p = replace(mut &j.done, task.promise[int]().promise)
+    p.complete(0)
+    return 0
+}
+
+type StdoutJob = record {
+    sh: task.Shared[State]
+    pipe: proc.PipeReader
+}
+
+fn stdioStdoutTask(var j: StdoutJob): int {
+    var buf = array(65536, byte(0))
+    var pending = ""
+    var oversized = false
+    var readErr = ""
+
+    while true {
+        match j.pipe.read(mut &buf) {
+            Ok(n) {
+                if n == 0 { break }
+                pending += strFromBytes(&buf[0..n])
+                if len(pending) > MAX_FRAME_BYTES {
+                    oversized = true
+                    break
+                }
+                var start = 0
+                while true {
+                    let nl = strings.indexOfByte(&pending, '\n', start)
+                    if nl < 0 { break }
+                    var line = pending[start..nl]
+                    if len(line) > 0 && line[len(line) - 1] == '\r' {
+                        line = line[0..len(line) - 1]
+                    }
+                    start = nl + 1
+                    let trimmed = strings.trim(line)
+                    if len(trimmed) > 0 { handleIncomingText(&j.sh, &trimmed) }
+                }
+                if start > 0 { pending = pending[start..].clone() }
+            }
+            Err(e) {
+                if !e.isCancelled() { readErr = e.toStr() }
+                break
+            }
+        }
+    }
+    if !oversized && len(strings.trim(&pending)) > 0 {
+        handleIncomingText(&j.sh, &strings.trim(&pending))
+    }
+    j.pipe.close()
+
+    // Let stderr drain briefly so unexpected-exit diagnostics include the stderr tail.
+    var errDone: Option[task.Future[int]] = None
+    var alreadyClosed = false
+    j.sh.with(fn(s: mut &State) {
+        alreadyClosed = s.isClosed
+        errDone = replace(mut &s.stderrDoneF, None)
+    })
+    match replace(mut &errDone, None) {
+        Some(f) {
+            let _w = f.waitFor(300)
+        }
+        None {}
+    }
+    if !alreadyClosed {
+        let _s = task.sleep(20)
+    }
+
+    var tail = ""
+    var name = ""
+    var exitText = ""
+    var exitCode = 0
+    var drain: []PendingReq = []
+    var eh: Option[ErrHandler] = None
+
+    j.sh.with(fn(s: mut &State) {
+        s.eof = true
+        alreadyClosed = s.isClosed
+        name = s.name.clone()
+        tail = s.stderrTail.clone()
+        var cOpt = replace(mut &s.child, None)
+        if cOpt.isSome() {
+            var c = replace(mut &cOpt, None).unwrap()
+            match c.tryWait() {
+                Ok(opt) {
+                    match opt {
+                        Some(ex) {
+                            exitText = ex.toStr()
+                            exitCode = ex.code()
+                        }
+                        None {}
+                    }
+                }
+                Err(_) {}
+            }
+            s.child = Some(c)
+        }
+        drain = replace(mut &s.pending, [])
+        if !alreadyClosed {
+            eh = cloneErr(&s.onErr)
+        }
+    })
+
+    if !alreadyClosed {
+        var msg = if oversized {
+            $"MCP server {name} frame exceeded {MAX_FRAME_BYTES} bytes"
+        } else if len(readErr) > 0 {
+            $"MCP server {name} read failed: {readErr}"
+        } else if len(exitText) > 0 {
+            $"MCP server {name} exited ({exitText})"
+        } else {
+            $"MCP server {name} closed stdout unexpectedly"
+        }
+        let err = mcpErr(if oversized { ErrorKind.Protocol } else { ErrorKind.Io }, exitCode, &msg, &tail)
+        j.sh.with(fn(s: mut &State) { s.lastError = Some(err.clone()) })
+        for pr in drain { pr.promise.complete(RpcOutcome.Failed(err.clone())) }
+        match eh {
+            Some(h) { h.emit(&err) }
+            None {}
+        }
+    } else {
+        let err = mcpErr(ErrorKind.Closed, 0, "MCP client closed", &tail)
+        for pr in drain { pr.promise.complete(RpcOutcome.Failed(err.clone())) }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- JSON-RPC message dispatch
+
+fn cloneNotify(o: &Option[NotifyHandler]): Option[NotifyHandler] {
+    return match o {
+        Some(h) { Some(h.share()) }
+        None { None }
+    }
+}
+
+fn cloneErr(o: &Option[ErrHandler]): Option[ErrHandler] {
+    return match o {
+        Some(h) { Some(h.share()) }
+        None { None }
+    }
+}
+
+fn idKeyOf(j: &json.Json): Option[str] {
+    match j.asInt() {
+        Some(n) { return Some("i:" + n.toStr()) }
+        None {}
+    }
+    match j.asStr() {
+        Some(s) { return Some("s:" + s) }
+        None {}
+    }
+    return None
+}
+
+fn emitProtocolErr(sh: &task.Shared[State], msg: &str) {
+    var tail = ""
+    var eh: Option[ErrHandler] = None
+    sh.with(fn(s: mut &State) {
+        tail = s.stderrTail.clone()
+        eh = cloneErr(&s.onErr)
+    })
+    let err = mcpErr(ErrorKind.Protocol, 0, msg, &tail)
+    sh.with(fn(s: mut &State) { s.lastError = Some(err.clone()) })
+    match eh {
+        Some(h) { h.emit(&err) }
+        None {}
+    }
+}
+
+fn handleIncomingText(sh: &task.Shared[State], text: &str) {
+    let parsedOpt = json.parse(text)
+    if parsedOpt.isErr() {
+        emitProtocolErr(sh, &("invalid JSON-RPC frame: " + parsedOpt.unwrapErr().toStr()))
+        return
+    }
+    let parsed = parsedOpt.unwrap()
+    if parsed.isArray() {
+        for item in parsed.items() { handleIncomingMessage(sh, &item) }
+        return
+    }
+    handleIncomingMessage(sh, &parsed)
+}
+
+fn handleIncomingMessage(sh: &task.Shared[State], msg: &json.Json) {
+    if !msg.isObject() {
+        emitProtocolErr(sh, "invalid JSON-RPC frame: expected JSON object")
+        return
+    }
+    let hasMethod = msg.get("method").isSome()
+    let idOpt = msg.get("id")
+    let idKey: Option[str] = match idOpt {
+        Some(v) { if v.isNull() { None } else { idKeyOf(v) } }
+        None { None }
+    }
+
+    if hasMethod && idKey.isSome() {
+        // Server-initiated request
+        let method = msg.field("method").asStr().unwrapOr("")
+        let rawId = msg.field("id")
+        handleServerRequest(sh, &method, &rawId)
+        return
+    }
+    if hasMethod {
+        // Notification
+        let method = msg.field("method").asStr().unwrapOr("")
+        let paramsText = match msg.get("params") {
+            Some(p) { json.write(p, &json.compact()) }
+            None { "" }
+        }
+        let ev = if method == "notifications/tools/list_changed" { Notification.ToolsListChanged }
+            else if method == "notifications/resources/list_changed" { Notification.ResourcesListChanged }
+            else if method == "notifications/prompts/list_changed" { Notification.PromptsListChanged }
+            else { Notification.Other{method: method, params: paramsText} }
+        var nh: Option[NotifyHandler] = None
+        sh.with(fn(s: mut &State) { nh = cloneNotify(&s.onNotify) })
+        match nh {
+            Some(h) { h.emit(&ev) }
+            None {}
+        }
+        return
+    }
+    match idKey {
+        Some(key) {
+            // Response correlated by id
+            var found: Option[task.Promise[RpcOutcome]] = None
+            sh.with(fn(s: mut &State) {
+                var i = 0
+                while i < len(s.pending) {
+                    if s.pending[i].idKey == key {
+                        let last = len(s.pending) - 1
+                        if i != last { swap(mut &s.pending, i, last) }
+                        found = Some(pop(mut &s.pending).promise)
+                        break
+                    }
+                    i += 1
+                }
+            })
+            match replace(mut &found, None) {
+                Some(pr) { pr.complete(outcomeFromResponse(msg)) }
+                None {}
+            }
+        }
+        None {
+            emitProtocolErr(sh, "invalid JSON-RPC message: missing method and id")
+        }
+    }
+}
+
+fn outcomeFromResponse(msg: &json.Json): RpcOutcome {
+    match msg.get("error") {
+        Some(e) {
+            if !e.isNull() {
+                let code = e.field("code").asInt().unwrapOr(-32000)
+                let emsg = e.field("message").asStr().unwrapOr("JSON-RPC error")
+                return RpcOutcome.RpcErr{code: code, msg: emsg}
+            }
+        }
+        None {}
+    }
+    match msg.get("result") {
+        Some(r) { return RpcOutcome.Ok(r.clone()) }
+        None {
+            return RpcOutcome.Failed(mcpErr(ErrorKind.Protocol, 0,
+                "invalid JSON-RPC response: missing result and error", ""))
+        }
+    }
+}
+
+fn handleServerRequest(sh: &task.Shared[State], method: &str, rawId: &json.Json) {
+    var resp = json.object()
+    resp.set("jsonrpc", json.string("2.0"))
+    resp.set("id", rawId.clone())
+    if method == "ping" {
+        resp.set("result", json.object())
+    } else if method == "roots/list" {
+        var roots: []str = []
+        sh.with(fn(s: mut &State) { roots = s.roots.clone() })
+        var arr = json.emptyArray()
+        for r in &roots {
+            var entry = json.object()
+            let uri = if strings.startsWith(r, "file://") { r.clone() } else { "file://" + r }
+            entry.set("uri", json.string(&uri))
+            arr.push(entry)
+        }
+        var res = json.object()
+        res.set("roots", arr)
+        resp.set("result", res)
+    } else {
+        var eobj = json.object()
+        eobj.set("code", json.integer(-32601))
+        eobj.set("message", json.string(&("Method not found: " + method)))
+        resp.set("error", eobj)
+    }
+    let frame = json.write(&resp, &json.compact())
+    var isStdio = false
+    sh.with(fn(s: mut &State) { isStdio = s.kind == TransportKind.Stdio })
+    if isStdio {
+        let _w = writeStdioFrame(sh, &frame)
+    } else {
+        let _p = postHttpFireAndForget(sh, &frame)
+    }
+}
+
+// ---------------------------------------------------------------- stdio writing
+
+fn writeStdioFrame(sh: &task.Shared[State], jsonText: &str): Result[Unit, McpError] {
+    while true {
+        var pwOpt: Option[proc.PipeWriter] = None
+        var waitFut: Option[task.Future[int]] = None
+        var failErr: Option[McpError] = None
+        sh.with(fn(s: mut &State) {
+            if s.isClosed {
+                failErr = Some(mcpErr(ErrorKind.Closed, 0, "MCP client closed", &s.stderrTail))
+            } else if s.eof {
+                failErr = Some(match &s.lastError {
+                    Some(e) { e.clone() }
+                    None { mcpErr(ErrorKind.Io, 0, "MCP server pipe closed", &s.stderrTail) }
+                })
+            } else if !s.writing {
+                s.writing = true
+                pwOpt = replace(mut &s.stdin, None)
+            } else {
+                let task.Handoff{promise: pr, future: fv} = task.promise[int]()
+                append(mut &s.writeWaiters, pr)
+                waitFut = Some(fv)
+            }
+        })
+        match failErr {
+            Some(e) { return Err(e) }
+            None {}
+        }
+        match replace(mut &pwOpt, None) {
+            Some(pw0) {
+                let line = jsonText + "\n"
+                let wr = pw0.writeStr(&line)
+                var pwBox = Some(pw0)
+                var wake: Option[task.Promise[int]] = None
+                var tail = ""
+                sh.with(fn(s: mut &State) {
+                    s.writing = false
+                    tail = s.stderrTail.clone()
+                    if !s.isClosed {
+                        s.stdin = replace(mut &pwBox, None)
+                    }
+                    if len(s.writeWaiters) > 0 { wake = Some(pop(mut &s.writeWaiters)) }
+                })
+                match replace(mut &pwBox, None) {
+                    Some(p0) {
+                        var p = p0
+                        p.close()
+                    }
+                    None {}
+                }
+                match replace(mut &wake, None) {
+                    Some(p) { p.complete(0) }
+                    None {}
+                }
+                return match wr {
+                    Ok(_) { Ok(Unit{}) }
+                    Err(e) { Err(mcpErr(ErrorKind.Io, 0, &("stdin write failed: " + e.toStr()), &tail)) }
+                }
+            }
+            None {}
+        }
+        match replace(mut &waitFut, None) {
+            Some(f) {
+                match f.wait() {
+                    Ok(_) {}
+                    Err(k) {
+                        return Err(mcpErr(if k == task.Cancelled.Timeout { ErrorKind.Timeout } else { ErrorKind.Cancelled },
+                            0, &k.toStr(), ""))
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    return Err(mcpErr(ErrorKind.Io, 0, "unreachable", ""))
+}
+
+// ---------------------------------------------------------------- HTTP transport
+
+fn makeHttpRequest(method: &str, u: &str, headers: &[]lxa_config.McpResolvedEntry, sessionId: &str,
+        proto: &str, accept: &str, body: &str): http.Request {
+    var rq = http.request(method, u)
+    for h in headers { rq.header(&h.key, &h.value) }
+    if len(accept) > 0 { rq.headers.set("Accept", accept) }
+    if len(body) > 0 {
+        rq.headers.set("Content-Type", "application/json")
+        rq.body = body.clone()
+    }
+    if len(sessionId) > 0 { rq.headers.set("Mcp-Session-Id", sessionId) }
+    if len(proto) > 0 { rq.headers.set("MCP-Protocol-Version", proto) }
+    return rq
+}
+
+fn mapHttpError(e: &http.Error): McpError {
+    let k = if e.kind == http.Kind.Timeout { ErrorKind.Timeout }
+        else if e.kind == http.Kind.Cancelled { ErrorKind.Cancelled }
+        else if e.kind == http.Kind.Tls { ErrorKind.Tls }
+        else if e.kind == http.Kind.Protocol { ErrorKind.Protocol }
+        else { ErrorKind.Http }
+    return mcpErr(k, 0, &e.toStr(), "")
+}
+
+fn readErrorSnippet(var resp: http.Response): str {
+    var buf = array(4096, byte(0))
+    var out = ""
+    while len(out) < 4096 {
+        match resp.read(mut &buf) {
+            Ok(n) {
+                if n == 0 { break }
+                out += strFromBytes(&buf[0..n])
+            }
+            Err(_) { break }
+        }
+    }
+    return strings.trim(&out)
+}
+
+fn httpErrorStatus(status: int, var resp: http.Response): McpError {
+    let snippet = readErrorSnippet(resp)
+    let msg = if len(snippet) > 0 { $"HTTP {status}: {snippet}" } else { $"HTTP {status}" }
+    return mcpErr(ErrorKind.Http, status, &msg, "")
+}
+
+fn postHttpFireAndForget(sh: &task.Shared[State], body: &str): Result[Unit, McpError] {
+    var hcOpt: Option[http.Client] = None
+    var postUrl = ""
+    var hdrs: []lxa_config.McpResolvedEntry = []
+    var sid = ""
+    var proto = ""
+    sh.with(fn(s: mut &State) {
+        if !s.isClosed {
+            match &s.httpClient {
+                Some(c) { hcOpt = Some(c.share()) }
+                None {}
+            }
+            postUrl = s.postUrl.clone()
+            hdrs = s.headers.clone()
+            sid = s.sessionId.clone()
+            proto = s.protocolVersion.clone()
+        }
+    })
+    let hc = match replace(mut &hcOpt, None) {
+        Some(c) { c }
+        None { return Err(mcpErr(ErrorKind.Closed, 0, "MCP client closed", "")) }
+    }
+    let rq = makeHttpRequest("POST", &postUrl, &hdrs, &sid, &proto, "application/json, text/event-stream", body)
+    let resp = match hc.send(&rq) {
+        Ok(r) { r }
+        Err(e) { return Err(mapHttpError(&e)) }
+    }
+    match resp.header("Mcp-Session-Id") {
+        Some(newSid) {
+            let trimmed = strings.trim(newSid)
+            if len(trimmed) > 0 {
+                sh.with(fn(s: mut &State) { s.sessionId = trimmed.clone() })
+            }
+        }
+        None {}
+    }
+    if resp.status >= 400 { return Err(httpErrorStatus(resp.status, resp)) }
+    let _d = resp.text()
+    return Ok(Unit{})
+}
+
+fn initializeHttpSession(scope: mut &task.Scope, client: &Client, startupMs: int): Result[Unit, McpError] {
+    var version = PROTOCOL_VERSION
+    var triedLegacy = false
+    while true {
+        let idNum = nextRequestId(&client.sh)
+        let idKey = "i:" + idNum.toStr()
+        let body = buildRequestJson(idNum, "initialize", &initParams(&version))
+
+        var hcOpt: Option[http.Client] = None
+        var baseUrl = ""
+        var postUrl = ""
+        var hdrs: []lxa_config.McpResolvedEntry = []
+        var isLegacy = false
+        client.sh.with(fn(s: mut &State) {
+            match &s.httpClient {
+                Some(c) { hcOpt = Some(c.share()) }
+                None {}
+            }
+            baseUrl = s.baseUrl.clone()
+            postUrl = s.postUrl.clone()
+            hdrs = s.headers.clone()
+            isLegacy = s.legacySse
+        })
+        let hc = match replace(mut &hcOpt, None) {
+            Some(c) { c }
+            None { return Err(mcpErr(ErrorKind.Closed, 0, "MCP client closed", "")) }
+        }
+
+        if isLegacy {
+            let outcome = try sendLegacyHttpRequest(client, idNum, &idKey, &body, startupMs)
+            match outcome {
+                RpcOutcome.Ok(res) {
+                    applyInitResult(&client.sh, &res, &version)
+                    try client.notify("notifications/initialized", json.null())
+                    return Ok(Unit{})
+                }
+                RpcOutcome.RpcErr(code, msg) {
+                    if !triedLegacy && shouldFallbackProtocol(code, &msg) {
+                        triedLegacy = true
+                        version = LEGACY_PROTOCOL_VERSION
+                        continue
+                    }
+                    return Err(mcpErr(ErrorKind.Rpc, code, &msg, ""))
+                }
+                RpcOutcome.Failed(e) { return Err(e) }
+            }
+        }
+
+        let rq = makeHttpRequest("POST", &postUrl, &hdrs, "", "", "application/json, text/event-stream", &body)
+        let res = task.within(startupMs, fn(): Result[InitHttpReply, McpError] {
+            var resp = match hc.send(&rq) {
+                Ok(r) { r }
+                Err(e) { return Err(mapHttpError(&e)) }
+            }
+            match resp.header("Mcp-Session-Id") {
+                Some(sid) {
+                    let trimmed = strings.trim(sid)
+                    if len(trimmed) > 0 { client.sh.with(fn(s: mut &State) { s.sessionId = trimmed.clone() }) }
+                }
+                None {}
+            }
+            // Classic legacy HTTP+SSE server rejects POST /sse with 404/405/501 -> GET SSE handshake.
+            if resp.status == 404 || resp.status == 405 || resp.status == 501 {
+                let _d = readErrorSnippet(resp)
+                return Ok(InitHttpReply.NeedGetSse)
+            }
+            if resp.status >= 400 { return Err(httpErrorStatus(resp.status, resp)) }
+            let ct = strings.toLowerAscii(&(resp.header("Content-Type").unwrapOr("")))
+            if strings.contains(&ct, "text/event-stream") {
+                return readInitSseResponse(scope, client, &baseUrl, resp, &idKey)
+            }
+            let text = match resp.text() {
+                Ok(t) { t }
+                Err(e) { return Err(mapHttpError(&e)) }
+            }
+            return Ok(InitHttpReply.Outcome(parseJsonRpcBody(&client.sh, &text, &idKey)))
+        })
+
+        let reply = try res
+        match move(reply) {
+            InitHttpReply.Outcome(out) {
+                match out {
+                    RpcOutcome.Ok(r) {
+                        applyInitResult(&client.sh, &r, &version)
+                        try client.notify("notifications/initialized", json.null())
+                        return Ok(Unit{})
+                    }
+                    RpcOutcome.RpcErr(code, msg) {
+                        if !triedLegacy && shouldFallbackProtocol(code, &msg) {
+                            triedLegacy = true
+                            version = LEGACY_PROTOCOL_VERSION
+                            continue
+                        }
+                        return Err(mcpErr(ErrorKind.Rpc, code, &msg, ""))
+                    }
+                    RpcOutcome.Failed(e) { return Err(e) }
+                }
+            }
+            InitHttpReply.NeedGetSse {
+                try openLegacyGetSse(scope, client, &hc, &baseUrl, &hdrs, startupMs)
+                continue
+            }
+            InitHttpReply.EndpointFromPost(waitOpt) {
+                match move(waitOpt) {
+                    Some(fut) {
+                        // Server sent endpoint event on POST and kept SSE open; give it a brief
+                        // moment in case the initialize reply is already arriving on this stream,
+                        // otherwise re-POST initialize to the new endpoint URL.
+                        let probeMs = if startupMs < 50 { startupMs } else { 50 }
+                        match fut.waitFor(probeMs) {
+                            Ok(out) {
+                                match out {
+                                    RpcOutcome.Ok(r) {
+                                        applyInitResult(&client.sh, &r, &version)
+                                        try client.notify("notifications/initialized", json.null())
+                                        return Ok(Unit{})
+                                    }
+                                    RpcOutcome.RpcErr(code, msg) {
+                                        if !triedLegacy && shouldFallbackProtocol(code, &msg) {
+                                            triedLegacy = true
+                                            version = LEGACY_PROTOCOL_VERSION
+                                            continue
+                                        }
+                                        return Err(mcpErr(ErrorKind.Rpc, code, &msg, ""))
+                                    }
+                                    RpcOutcome.Failed(e) {
+                                        if e.kind == ErrorKind.Closed || e.kind == ErrorKind.Io {
+                                            continue
+                                        }
+                                        return Err(e)
+                                    }
+                                }
+                            }
+                            Err(k) {
+                                removePending(&client.sh, &idKey)
+                                if k == task.Cancelled.Timeout { continue }
+                                return Err(mcpErr(ErrorKind.Cancelled, 0, &("initialize: " + k.toStr()), ""))
+                            }
+                        }
+                    }
+                    None {
+                        // Stream closed immediately after endpoint event -> POST initialize to postUrl.
+                        continue
+                    }
+                }
+            }
+        }
+    }
+    return Err(mcpErr(ErrorKind.Protocol, 0, "initialize failed", ""))
+}
+
+type InitHttpReply = closed {
+    Outcome(RpcOutcome)
+    NeedGetSse
+    EndpointFromPost(Option[task.Future[RpcOutcome]])
+}
+
+fn readInitSseResponse(scope: mut &task.Scope, client: &Client, baseUrl: &str, var resp: http.Response,
+        idKey: &str): Result[InitHttpReply, McpError] {
+    var dec = sse.newDecoder()
+    var buf = array(16384, byte(0))
+    var gotOutcome: Option[RpcOutcome] = None
+
+    while true {
+        while true {
+            match dec.next() {
+                Some(ev) {
+                    if ev.name == "endpoint" {
+                        let resolved = try resolveEndpointUrl(baseUrl, &ev.data)
+                        let task.Handoff{promise: pr, future: fut} = task.promise[RpcOutcome]()
+                        var prBox = Some(pr)
+                        client.sh.with(fn(s: mut &State) {
+                            s.legacySse = true
+                            s.postUrl = resolved.clone()
+                            match replace(mut &prBox, None) {
+                                Some(p) { append(mut &s.pending, PendingReq{idKey: idKey.clone(), promise: p}) }
+                                None {}
+                            }
+                        })
+                        startSseReader(scope, &client.sh, resp, dec)
+                        return Ok(InitHttpReply.EndpointFromPost(Some(fut)))
+                    }
+                    let trimmed = strings.trim(&ev.data)
+                    if len(trimmed) > 0 {
+                        match captureOrDispatch(&client.sh, &trimmed, idKey) {
+                            Some(out) { gotOutcome = Some(out) }
+                            None {}
+                        }
+                    }
+                }
+                None { break }
+            }
+        }
+        if gotOutcome.isSome() { break }
+        let n = match resp.read(mut &buf) {
+            Ok(k) { k }
+            Err(e) { return Err(mapHttpError(&e)) }
+        }
+        if n == 0 { break }
+        dec.push(&strFromBytes(&buf[0..n]))
+    }
+
+    match move(gotOutcome) {
+        Some(o) { return Ok(InitHttpReply.Outcome(o)) }
+        None {
+            return Err(mcpErr(ErrorKind.Protocol, 0, "SSE response ended without JSON-RPC response", ""))
+        }
+    }
+}
+
+fn openLegacyGetSse(scope: mut &task.Scope, client: &Client, hc: &http.Client, baseUrl: &str,
+        hdrs: &[]lxa_config.McpResolvedEntry, startupMs: int): Result[Unit, McpError] {
+    let rq = makeHttpRequest("GET", baseUrl, hdrs, "", "", "text/event-stream", "")
+    return task.within(startupMs, fn(): Result[Unit, McpError] {
+        var resp = match hc.send(&rq) {
+            Ok(r) { r }
+            Err(e) { return Err(mapHttpError(&e)) }
+        }
+        if resp.status >= 400 { return Err(httpErrorStatus(resp.status, resp)) }
+        var dec = sse.newDecoder()
+        var buf = array(16384, byte(0))
+        while true {
+            while true {
+                match dec.next() {
+                    Some(ev) {
+                        if ev.name == "endpoint" {
+                            let resolved = try resolveEndpointUrl(baseUrl, &ev.data)
+                            client.sh.with(fn(s: mut &State) {
+                                s.legacySse = true
+                                s.postUrl = resolved.clone()
+                            })
+                            startSseReader(scope, &client.sh, resp, dec)
+                            return Ok(Unit{})
+                        }
+                        let trimmed = strings.trim(&ev.data)
+                        if len(trimmed) > 0 { handleIncomingText(&client.sh, &trimmed) }
+                    }
+                    None { break }
+                }
+            }
+            let n = match resp.read(mut &buf) {
+                Ok(k) { k }
+                Err(e) { return Err(mapHttpError(&e)) }
+            }
+            if n == 0 {
+                return Err(mcpErr(ErrorKind.Protocol, 0, "legacy SSE stream closed before endpoint event", ""))
+            }
+            dec.push(&strFromBytes(&buf[0..n]))
+        }
+        return Err(mcpErr(ErrorKind.Protocol, 0, "unreachable", ""))
+    })
+}
+
+fn resolveEndpointUrl(baseUrl: &str, rawEndpoint: &str): Result[str, McpError] {
+    let ep = strings.trim(rawEndpoint)
+    if len(ep) == 0 {
+        return Err(mcpErr(ErrorKind.Protocol, 0, "empty SSE endpoint event", ""))
+    }
+    let b = match url.parse(baseUrl) {
+        Ok(u) { u }
+        Err(e) { return Err(mcpErr(ErrorKind.Config, 0, &e.msg, "")) }
+    }
+    let r = match b.resolve(&ep) {
+        Ok(u) { u }
+        Err(e) { return Err(mcpErr(ErrorKind.Protocol, 0, &("bad SSE endpoint URL '" + ep + "': " + e.msg), "")) }
+    }
+    return Ok(r.toStr())
+}
+
+type SseReaderJob = record {
+    sh: task.Shared[State]
+    resp: Option[http.Response]
+    dec: sse.Decoder
+    stopF: Option[task.Future[int]]
+}
+
+fn startSseReader(scope: mut &task.Scope, sh: &task.Shared[State], resp: http.Response, dec: sse.Decoder) {
+    let task.Handoff{promise: stopP, future: stopF} = task.promise[int]()
+    let f = scope.start(sseReaderSupervisor, SseReaderJob{sh: sh.share(), resp: Some(resp), dec: dec, stopF: Some(stopF)})
+    var sp = Some(stopP)
+    var fb = Some(f)
+    sh.with(fn(s: mut &State) {
+        s.sseStopP = replace(mut &sp, None)
+        s.sseF = replace(mut &fb, None)
+    })
+}
+
+fn sseReaderSupervisor(var j: SseReaderJob): int {
+    let SseReaderJob{sh: sh, resp: rOpt, dec: dec, stopF: sfOpt} = move(j)
+    var respBox = [rOpt.unwrap()]
+    var stopBox = [sfOpt.unwrap()]
+    var decBox = [dec]
+    let _r = task.scoped(fn(sub: mut &task.Scope): int {
+        let reader = sub.start(sseReadLoop, SseLoopArg{sh: sh.share(), resp: pop(mut &respBox), dec: pop(mut &decBox)})
+        let stopper = sub.start(waitStopFuture, pop(mut &stopBox))
+        return task.any([reader, stopper]).unwrapOr(0)
+    })
+    // Fail any remaining pending requests if stream ended unexpectedly.
+    var drain: []PendingReq = []
+    var isClosed = false
+    sh.with(fn(s: mut &State) {
+        isClosed = s.isClosed
+        drain = replace(mut &s.pending, [])
+    })
+    let err = mcpErr(if isClosed { ErrorKind.Closed } else { ErrorKind.Io }, 0,
+        if isClosed { "MCP client closed" } else { "MCP SSE stream closed" }, "")
+    for pr in drain { pr.promise.complete(RpcOutcome.Failed(err.clone())) }
+    return 0
+}
+
+fn waitStopFuture(f: task.Future[int]): int {
+    let _w = f.wait()
+    return 1
+}
+
+type SseLoopArg = record {
+    sh: task.Shared[State]
+    resp: http.Response
+    dec: sse.Decoder
+}
+
+fn sseReadLoop(var a: SseLoopArg): int {
+    var buf = array(16384, byte(0))
+    while true {
+        while true {
+            match a.dec.next() {
+                Some(ev) {
+                    if ev.name == "endpoint" {
+                        // Ignore duplicate endpoint or update postUrl
+                        var bUrl = ""
+                        a.sh.with(fn(s: mut &State) { bUrl = s.baseUrl.clone() })
+                        match resolveEndpointUrl(&bUrl, &ev.data) {
+                            Ok(u) { a.sh.with(fn(s: mut &State) { s.postUrl = u.clone() }) }
+                            Err(_) {}
+                        }
+                    } else {
+                        let trimmed = strings.trim(&ev.data)
+                        if len(trimmed) > 0 { handleIncomingText(&a.sh, &trimmed) }
+                    }
+                }
+                None { break }
+            }
+        }
+        match a.resp.read(mut &buf) {
+            Ok(n) {
+                if n == 0 { break }
+                a.dec.push(&strFromBytes(&buf[0..n]))
+            }
+            Err(_) { break }
+        }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- JSON-RPC request & response helpers
+
+fn nextRequestId(sh: &task.Shared[State]): int {
+    var id = 0
+    sh.with(fn(s: mut &State) {
+        s.nextId += 1
+        id = s.nextId
+    })
+    return id
+}
+
+fn removePending(sh: &task.Shared[State], idKey: &str) {
+    sh.with(fn(s: mut &State) {
+        var i = 0
+        while i < len(s.pending) {
+            if s.pending[i].idKey == idKey {
+                let last = len(s.pending) - 1
+                if i != last { swap(mut &s.pending, i, last) }
+                let _gone = pop(mut &s.pending)
+                return
+            }
+            i += 1
+        }
+    })
+}
+
+fn buildRequestJson(id: int, method: &str, params: &json.Json): str {
+    var obj = json.object()
+    obj.set("jsonrpc", json.string("2.0"))
+    obj.set("id", json.integer(id))
+    obj.set("method", json.string(method))
+    if !params.isNull() { obj.set("params", params.clone()) }
+    return json.write(&obj, &json.compact())
+}
+
+fn buildNotificationJson(method: &str, params: &json.Json): str {
+    var obj = json.object()
+    obj.set("jsonrpc", json.string("2.0"))
+    obj.set("method", json.string(method))
+    if !params.isNull() { obj.set("params", params.clone()) }
+    return json.write(&obj, &json.compact())
+}
+
+fn captureOrDispatch(sh: &task.Shared[State], text: &str, targetIdKey: &str): Option[RpcOutcome] {
+    let parsedOpt = json.parse(text)
+    if parsedOpt.isErr() {
+        let err = mcpErr(ErrorKind.Protocol, 0, &("invalid JSON-RPC frame: " + parsedOpt.unwrapErr().toStr()), "")
+        emitProtocolErr(sh, &err.msg)
+        return Some(RpcOutcome.Failed(err))
+    }
+    let parsed = parsedOpt.unwrap()
+    if parsed.isArray() {
+        var matched: Option[RpcOutcome] = None
+        for item in parsed.items() {
+            match checkItemForTarget(sh, &item, targetIdKey) {
+                Some(o) { matched = Some(o) }
+                None {}
+            }
+        }
+        return matched
+    }
+    return checkItemForTarget(sh, &parsed, targetIdKey)
+}
+
+fn checkItemForTarget(sh: &task.Shared[State], item: &json.Json, targetIdKey: &str): Option[RpcOutcome] {
+    if item.isObject() && item.get("method").isNone() {
+        match item.get("id") {
+            Some(v) {
+                if !v.isNull() {
+                    match idKeyOf(v) {
+                        Some(k) {
+                            if k == targetIdKey { return Some(outcomeFromResponse(item)) }
+                        }
+                        None {}
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    handleIncomingMessage(sh, item)
+    return None
+}
+
+fn parseJsonRpcBody(sh: &task.Shared[State], text: &str, targetIdKey: &str): RpcOutcome {
+    let parsed = match json.parse(text) {
+        Ok(v) { v }
+        Err(e) {
+            return RpcOutcome.Failed(mcpErr(ErrorKind.Protocol, 0, &("invalid JSON response: " + e.toStr()), ""))
+        }
+    }
+    if parsed.isArray() {
+        var matched: Option[RpcOutcome] = None
+        for item in parsed.items() {
+            match checkItemForTarget(sh, &item, targetIdKey) {
+                Some(o) { matched = Some(o) }
+                None {}
+            }
+        }
+        return match matched {
+            Some(o) { o }
+            None { RpcOutcome.Failed(mcpErr(ErrorKind.Protocol, 0, "JSON batch had no matching response", "")) }
+        }
+    }
+    match checkItemForTarget(sh, &parsed, targetIdKey) {
+        Some(o) { return o }
+        None {
+            return RpcOutcome.Failed(mcpErr(ErrorKind.Protocol, 0, "HTTP JSON response did not match request id", ""))
+        }
+    }
+}
+
+fn sendLegacyHttpRequest(client: &Client, idNum: int, idKey: &str, body: &str, timeoutMs: int): Result[RpcOutcome, McpError] {
+    var hcOpt: Option[http.Client] = None
+    var postUrl = ""
+    var hdrs: []lxa_config.McpResolvedEntry = []
+    var sid = ""
+    var proto = ""
+    let task.Handoff{promise: pr, future: fut} = task.promise[RpcOutcome]()
+    var isClosed = false
+
+    var prBox = Some(pr)
+    client.sh.with(fn(s: mut &State) {
+        if s.isClosed {
+            isClosed = true
+        } else {
+            match &s.httpClient {
+                Some(c) { hcOpt = Some(c.share()) }
+                None {}
+            }
+            postUrl = s.postUrl.clone()
+            hdrs = s.headers.clone()
+            sid = s.sessionId.clone()
+            proto = s.protocolVersion.clone()
+            match replace(mut &prBox, None) {
+                Some(p) { append(mut &s.pending, PendingReq{idKey: idKey.clone(), promise: p}) }
+                None {}
+            }
+        }
+    })
+    if isClosed { return Err(mcpErr(ErrorKind.Closed, 0, "MCP client closed", "")) }
+    let hc = replace(mut &hcOpt, None).unwrap()
+
+    let rq = makeHttpRequest("POST", &postUrl, &hdrs, &sid, &proto, "application/json, text/event-stream", body)
+    let sendRes = task.within(timeoutMs, fn(): Result[Option[RpcOutcome], McpError] {
+        var resp = match hc.send(&rq) {
+            Ok(r) { r }
+            Err(e) { return Err(mapHttpError(&e)) }
+        }
+        if resp.status >= 400 { return Err(httpErrorStatus(resp.status, resp)) }
+        if resp.status == 202 || resp.status == 204 {
+            let _d = resp.text()
+            return Ok(None)
+        }
+        let ct = strings.toLowerAscii(&(resp.header("Content-Type").unwrapOr("")))
+        if strings.contains(&ct, "text/event-stream") {
+            let text = match resp.text() {
+                Ok(t) { t }
+                Err(e) { return Err(mapHttpError(&e)) }
+            }
+            if len(strings.trim(&text)) == 0 { return Ok(None) }
+            // Parse SSE payload inline if POST directly returned events.
+            var dec = sse.newDecoder()
+            dec.push(&text)
+            while true {
+                match dec.next() {
+                    Some(ev) {
+                        let trimmed = strings.trim(&ev.data)
+                        if len(trimmed) > 0 {
+                            match captureOrDispatch(&client.sh, &trimmed, idKey) {
+                                Some(o) { return Ok(Some(o)) }
+                                None {}
+                            }
+                        }
+                    }
+                    None { break }
+                }
+            }
+            return Ok(None)
+        }
+        let text = match resp.text() {
+            Ok(t) { t }
+            Err(e) { return Err(mapHttpError(&e)) }
+        }
+        if len(strings.trim(&text)) == 0 { return Ok(None) }
+        return Ok(Some(parseJsonRpcBody(&client.sh, &text, idKey)))
+    })
+
+    match sendRes {
+        Ok(opt) {
+            match opt {
+                Some(o) {
+                    removePending(&client.sh, idKey)
+                    return Ok(o)
+                }
+                None {}
+            }
+        }
+        Err(e) {
+            removePending(&client.sh, idKey)
+            return Err(e)
+        }
+    }
+
+    let waited = if timeoutMs > 0 { fut.waitFor(timeoutMs) } else { fut.wait() }
+    match waited {
+        Ok(o) { return Ok(o) }
+        Err(k) {
+            removePending(&client.sh, idKey)
+            return Err(mcpErr(if k == task.Cancelled.Timeout { ErrorKind.Timeout } else { ErrorKind.Cancelled },
+                0, &("MCP request timed out or cancelled (" + k.toStr() + ")"), ""))
+        }
+    }
+}
+
+fn sendStreamableHttpRequest(client: &Client, idNum: int, idKey: &str, body: &str, timeoutMs: int): Result[RpcOutcome, McpError] {
+    var hcOpt: Option[http.Client] = None
+    var postUrl = ""
+    var hdrs: []lxa_config.McpResolvedEntry = []
+    var sid = ""
+    var proto = ""
+    var isClosed = false
+    client.sh.with(fn(s: mut &State) {
+        if s.isClosed {
+            isClosed = true
+        } else {
+            match &s.httpClient {
+                Some(c) { hcOpt = Some(c.share()) }
+                None {}
+            }
+            postUrl = s.postUrl.clone()
+            hdrs = s.headers.clone()
+            sid = s.sessionId.clone()
+            proto = s.protocolVersion.clone()
+        }
+    })
+    if isClosed { return Err(mcpErr(ErrorKind.Closed, 0, "MCP client closed", "")) }
+    let hc = replace(mut &hcOpt, None).unwrap()
+    let rq = makeHttpRequest("POST", &postUrl, &hdrs, &sid, &proto, "application/json, text/event-stream", body)
+
+    let run = fn(): Result[RpcOutcome, McpError] {
+        var resp = match hc.send(&rq) {
+            Ok(r) { r }
+            Err(e) { return Err(mapHttpError(&e)) }
+        }
+        match resp.header("Mcp-Session-Id") {
+            Some(newSid) {
+                let trimmed = strings.trim(newSid)
+                if len(trimmed) > 0 { client.sh.with(fn(s: mut &State) { s.sessionId = trimmed.clone() }) }
+            }
+            None {}
+        }
+        if resp.status >= 400 { return Err(httpErrorStatus(resp.status, resp)) }
+        let ct = strings.toLowerAscii(&(resp.header("Content-Type").unwrapOr("")))
+        if strings.contains(&ct, "text/event-stream") {
+            var dec = sse.newDecoder()
+            var buf = array(16384, byte(0))
+            var matched: Option[RpcOutcome] = None
+            while true {
+                while true {
+                    match dec.next() {
+                        Some(ev) {
+                            let trimmed = strings.trim(&ev.data)
+                            if len(trimmed) > 0 {
+                                match captureOrDispatch(&client.sh, &trimmed, idKey) {
+                                    Some(o) { matched = Some(o) }
+                                    None {}
+                                }
+                            }
+                        }
+                        None { break }
+                    }
+                }
+                if matched.isSome() { break }
+                let n = match resp.read(mut &buf) {
+                    Ok(k) { k }
+                    Err(e) { return Err(mapHttpError(&e)) }
+                }
+                if n == 0 { break }
+                dec.push(&strFromBytes(&buf[0..n]))
+            }
+            return match move(matched) {
+                Some(o) { Ok(o) }
+                None { Err(mcpErr(ErrorKind.Protocol, 0, "SSE stream ended without response", "")) }
+            }
+        }
+        let text = match resp.text() {
+            Ok(t) { t }
+            Err(e) { return Err(mapHttpError(&e)) }
+        }
+        return Ok(parseJsonRpcBody(&client.sh, &text, idKey))
+    }
+    return if timeoutMs > 0 { task.within(timeoutMs, run) } else { run() }
+}
+
+fn sendStdioRequest(client: &Client, idNum: int, idKey: &str, body: &str, timeoutMs: int): Result[RpcOutcome, McpError] {
+    let task.Handoff{promise: pr, future: fut} = task.promise[RpcOutcome]()
+    var failErr: Option[McpError] = None
+    var prBox = Some(pr)
+    client.sh.with(fn(s: mut &State) {
+        if s.isClosed {
+            failErr = Some(mcpErr(ErrorKind.Closed, 0, "MCP client closed", &s.stderrTail))
+        } else if s.eof {
+            failErr = Some(match &s.lastError {
+                Some(e) { e.clone() }
+                None { mcpErr(ErrorKind.Io, 0, "MCP server closed stdout", &s.stderrTail) }
+            })
+        } else {
+            match replace(mut &prBox, None) {
+                Some(p) { append(mut &s.pending, PendingReq{idKey: idKey.clone(), promise: p}) }
+                None {}
+            }
+        }
+    })
+    match failErr {
+        Some(e) { return Err(e) }
+        None {}
+    }
+
+    match writeStdioFrame(&client.sh, body) {
+        Ok(_) {}
+        Err(e) {
+            removePending(&client.sh, idKey)
+            return Err(e)
+        }
+    }
+
+    let waited = if timeoutMs > 0 { fut.waitFor(timeoutMs) } else { fut.wait() }
+    match waited {
+        Ok(o) { return Ok(o) }
+        Err(k) {
+            removePending(&client.sh, idKey)
+            if k == task.Cancelled.Abandoned {
+                var err = mcpErr(ErrorKind.Io, 0, "MCP server closed before responding", "")
+                client.sh.with(fn(s: mut &State) {
+                    match &s.lastError {
+                        Some(le) { err = le.clone() }
+                        None { err.stderr = s.stderrTail.clone() }
+                    }
+                })
+                return Err(err)
+            }
+            // Best-effort cancellation notification per MCP spec.
+            var cp = json.object()
+            cp.set("requestId", json.integer(idNum))
+            cp.set("reason", json.string(&k.toStr()))
+            let _n = writeStdioFrame(&client.sh, &buildNotificationJson("notifications/cancelled", &cp))
+            return Err(mcpErr(if k == task.Cancelled.Timeout { ErrorKind.Timeout } else { ErrorKind.Cancelled },
+                0, &("MCP request " + k.toStr()), &client.stderrTail()))
+        }
+    }
+}
+
+// Sends a JSON-RPC 2.0 request and waits for its response up to timeoutMs.
+pub fn (c: &Client) request(method: &str, params: json.Json, timeoutMs: int): Result[json.Json, McpError] {
+    let idNum = nextRequestId(&c.sh)
+    let idKey = "i:" + idNum.toStr()
+    let body = buildRequestJson(idNum, method, &params)
+
+    var kind = TransportKind.Stdio
+    var legacy = false
+    c.sh.with(fn(s: mut &State) {
+        kind = s.kind
+        legacy = s.legacySse
+    })
+
+    let outcome = match kind {
+        TransportKind.Stdio { try sendStdioRequest(c, idNum, &idKey, &body, timeoutMs) }
+        TransportKind.Http {
+            if legacy { try sendLegacyHttpRequest(c, idNum, &idKey, &body, timeoutMs) }
+            else { try sendStreamableHttpRequest(c, idNum, &idKey, &body, timeoutMs) }
+        }
+    }
+    return match outcome {
+        RpcOutcome.Ok(r) { Ok(r) }
+        RpcOutcome.RpcErr(code, msg) { Err(mcpErr(ErrorKind.Rpc, code, &msg, &c.stderrTail())) }
+        RpcOutcome.Failed(e) { Err(e) }
+    }
+}
+
+// Sends a JSON-RPC 2.0 notification.
+pub fn (c: &Client) notify(method: &str, params: json.Json): Result[Unit, McpError] {
+    let body = buildNotificationJson(method, &params)
+    var kind = TransportKind.Stdio
+    c.sh.with(fn(s: mut &State) { kind = s.kind })
+    return match kind {
+        TransportKind.Stdio { writeStdioFrame(&c.sh, &body) }
+        TransportKind.Http { postHttpFireAndForget(&c.sh, &body) }
+    }
+}
+
+// ---------------------------------------------------------------- initialization
+
+fn initParams(version: &str): json.Json {
+    var p = json.object()
+    p.set("protocolVersion", json.string(version))
+    p.set("capabilities", json.object())
+    var info = json.object()
+    info.set("name", json.string(CLIENT_NAME))
+    info.set("version", json.string(CLIENT_VERSION))
+    p.set("clientInfo", info)
+    return p
+}
+
+fn shouldFallbackProtocol(code: int, msg: &str): bool {
+    let lower = strings.toLowerAscii(msg)
+    return code == -32602 || strings.contains(&lower, "protocol") || strings.contains(&lower, "version")
+}
+
+fn parseCapabilities(j: &json.Json): Capabilities {
+    var cap = emptyCapabilities()
+    match j.get("tools") {
+        Some(t) {
+            if t.isObject() {
+                cap.tools = true
+                cap.toolsListChanged = t.field("listChanged").asBool().unwrapOr(false)
+            }
+        }
+        None {}
+    }
+    match j.get("resources") {
+        Some(r) {
+            if r.isObject() {
+                cap.resources = true
+                cap.resourcesSubscribe = r.field("subscribe").asBool().unwrapOr(false)
+                cap.resourcesListChanged = r.field("listChanged").asBool().unwrapOr(false)
+            }
+        }
+        None {}
+    }
+    match j.get("prompts") {
+        Some(p) {
+            if p.isObject() {
+                cap.prompts = true
+                cap.promptsListChanged = p.field("listChanged").asBool().unwrapOr(false)
+            }
+        }
+        None {}
+    }
+    match j.get("logging") {
+        Some(l) { if l.isObject() { cap.logging = true } }
+        None {}
+    }
+    return cap
+}
+
+fn applyInitResult(sh: &task.Shared[State], res: &json.Json, requestedVersion: &str) {
+    let pv = res.field("protocolVersion").asStr().unwrapOr(requestedVersion.clone())
+    var info = ServerInfo{name: "", title: "", version: ""}
+    match res.get("serverInfo") {
+        Some(si) {
+            info.name = si.field("name").asStr().unwrapOr("")
+            info.title = si.field("title").asStr().unwrapOr("")
+            info.version = si.field("version").asStr().unwrapOr("")
+        }
+        None {}
+    }
+    let caps = match res.get("capabilities") {
+        Some(c) { parseCapabilities(c) }
+        None { emptyCapabilities() }
+    }
+    let inst = strings.trim(&(res.field("instructions").asStr().unwrapOr("")))
+    sh.with(fn(s: mut &State) {
+        s.protocolVersion = pv.clone()
+        s.serverInfo = info.clone()
+        s.capabilities = caps
+        s.instructions = inst.clone()
+    })
+}
+
+fn initializeSession(client: &Client, startupMs: int): Result[Unit, McpError] {
+    var version = PROTOCOL_VERSION
+    var triedLegacy = false
+    while true {
+        match client.request("initialize", initParams(&version), startupMs) {
+            Ok(res) {
+                applyInitResult(&client.sh, &res, &version)
+                try client.notify("notifications/initialized", json.null())
+                return Ok(Unit{})
+            }
+            Err(e) {
+                if !triedLegacy && e.kind == ErrorKind.Rpc && shouldFallbackProtocol(e.code, &e.msg) {
+                    triedLegacy = true
+                    version = LEGACY_PROTOCOL_VERSION
+                    continue
+                }
+                return Err(e)
+            }
+        }
+    }
+    return Err(mcpErr(ErrorKind.Protocol, 0, "initialize failed", ""))
+}
+
+// ---------------------------------------------------------------- MCP methods
+
+pub fn (c: &Client) ping(): Result[Unit, McpError] {
+    var ms = DEFAULT_CATALOG_MS
+    c.sh.with(fn(s: mut &State) { ms = catalogTimeout(s.timeout) })
+    let _r = try c.request("ping", json.object(), ms)
+    return Ok(Unit{})
+}
+
+fn catalogTimeoutOf(c: &Client): int {
+    var ms = DEFAULT_CATALOG_MS
+    c.sh.with(fn(s: mut &State) { ms = catalogTimeout(s.timeout) })
+    return ms
+}
+
+fn callTimeoutOf(c: &Client): int {
+    var ms = DEFAULT_CALL_MS
+    c.sh.with(fn(s: mut &State) { ms = callTimeout(s.timeout) })
+    return ms
+}
+
+// Lists all tools advertised by the server (capability-gated, paginated via nextCursor).
+pub fn (c: &Client) listTools(): Result[[]Tool, McpError] {
+    if !c.capabilities().tools { return Ok([]) }
+    let ms = catalogTimeoutOf(c)
+    var out: []Tool = []
+    var cursor = ""
+    for page in 0..MAX_LIST_PAGES {
+        var params = json.object()
+        if len(cursor) > 0 { params.set("cursor", json.string(&cursor)) }
+        let res = try c.request("tools/list", params, ms)
+        match res.get("tools") {
+            Some(arr) {
+                for item in arr.items() {
+                    if !item.isObject() { continue }
+                    let tname = item.field("name").asStr().unwrapOr("")
+                    if len(tname) == 0 { continue }
+                    var schema = match item.get("inputSchema") {
+                        Some(s) { if s.isObject() { s.clone() } else { json.object() } }
+                        None { json.object() }
+                    }
+                    if schema.get("type").isNone() { schema.set("type", json.string("object")) }
+                    let outSchema: Option[json.Json] = match item.get("outputSchema") {
+                        Some(o) { if o.isObject() { Some(o.clone()) } else { None } }
+                        None { None }
+                    }
+                    let ann: Option[json.Json] = match item.get("annotations") {
+                        Some(a) { if a.isObject() { Some(a.clone()) } else { None } }
+                        None { None }
+                    }
+                    let ro = match &ann {
+                        Some(a) { a.field("readOnlyHint").asBool().unwrapOr(false) }
+                        None { false }
+                    }
+                    let idem = match &ann {
+                        Some(a) { a.field("idempotentHint").asBool().unwrapOr(false) }
+                        None { false }
+                    }
+                    append(mut &out, Tool{
+                        name: tname,
+                        title: item.field("title").asStr().unwrapOr(""),
+                        description: item.field("description").asStr().unwrapOr(""),
+                        inputSchema: schema,
+                        outputSchema: outSchema,
+                        annotations: ann,
+                        readOnlyHint: ro,
+                        idempotentHint: idem,
+                    })
+                }
+            }
+            None {}
+        }
+        let next = res.field("nextCursor").asStr().unwrapOr("")
+        if len(next) == 0 || next == cursor { break }
+        cursor = next
+    }
+    return Ok(out)
+}
+
+// Lists all resources advertised by the server (capability-gated, paginated via nextCursor).
+pub fn (c: &Client) listResources(): Result[[]Resource, McpError] {
+    if !c.capabilities().resources { return Ok([]) }
+    let ms = catalogTimeoutOf(c)
+    var out: []Resource = []
+    var cursor = ""
+    for page in 0..MAX_LIST_PAGES {
+        var params = json.object()
+        if len(cursor) > 0 { params.set("cursor", json.string(&cursor)) }
+        let res = try c.request("resources/list", params, ms)
+        match res.get("resources") {
+            Some(arr) {
+                for item in arr.items() {
+                    if !item.isObject() { continue }
+                    let uri = item.field("uri").asStr().unwrapOr("")
+                    if len(uri) == 0 { continue }
+                    append(mut &out, Resource{
+                        name: item.field("name").asStr().unwrapOr(""),
+                        uri: uri,
+                        description: item.field("description").asStr().unwrapOr(""),
+                        mimeType: item.field("mimeType").asStr().unwrapOr(""),
+                    })
+                }
+            }
+            None {}
+        }
+        let next = res.field("nextCursor").asStr().unwrapOr("")
+        if len(next) == 0 || next == cursor { break }
+        cursor = next
+    }
+    return Ok(out)
+}
+
+// Lists all resource templates advertised by the server (capability-gated, paginated via nextCursor).
+pub fn (c: &Client) listResourceTemplates(): Result[[]ResourceTemplate, McpError] {
+    if !c.capabilities().resources { return Ok([]) }
+    let ms = catalogTimeoutOf(c)
+    var out: []ResourceTemplate = []
+    var cursor = ""
+    for page in 0..MAX_LIST_PAGES {
+        var params = json.object()
+        if len(cursor) > 0 { params.set("cursor", json.string(&cursor)) }
+        let res = try c.request("resources/templates/list", params, ms)
+        match res.get("resourceTemplates") {
+            Some(arr) {
+                for item in arr.items() {
+                    if !item.isObject() { continue }
+                    let tpl = item.field("uriTemplate").asStr().unwrapOr("")
+                    if len(tpl) == 0 { continue }
+                    append(mut &out, ResourceTemplate{
+                        name: item.field("name").asStr().unwrapOr(""),
+                        uriTemplate: tpl,
+                        description: item.field("description").asStr().unwrapOr(""),
+                        mimeType: item.field("mimeType").asStr().unwrapOr(""),
+                    })
+                }
+            }
+            None {}
+        }
+        let next = res.field("nextCursor").asStr().unwrapOr("")
+        if len(next) == 0 || next == cursor { break }
+        cursor = next
+    }
+    return Ok(out)
+}
+
+// Lists all prompts advertised by the server (capability-gated, paginated via nextCursor).
+pub fn (c: &Client) listPrompts(): Result[[]Prompt, McpError] {
+    if !c.capabilities().prompts { return Ok([]) }
+    let ms = catalogTimeoutOf(c)
+    var out: []Prompt = []
+    var cursor = ""
+    for page in 0..MAX_LIST_PAGES {
+        var params = json.object()
+        if len(cursor) > 0 { params.set("cursor", json.string(&cursor)) }
+        let res = try c.request("prompts/list", params, ms)
+        match res.get("prompts") {
+            Some(arr) {
+                for item in arr.items() {
+                    if !item.isObject() { continue }
+                    let pname = item.field("name").asStr().unwrapOr("")
+                    if len(pname) == 0 { continue }
+                    var args: []PromptArg = []
+                    match item.get("arguments") {
+                        Some(pargs) {
+                            for pa in pargs.items() {
+                                if !pa.isObject() { continue }
+                                let aname = pa.field("name").asStr().unwrapOr("")
+                                if len(aname) == 0 { continue }
+                                append(mut &args, PromptArg{
+                                    name: aname,
+                                    description: pa.field("description").asStr().unwrapOr(""),
+                                    required: pa.field("required").asBool().unwrapOr(false),
+                                })
+                            }
+                        }
+                        None {}
+                    }
+                    append(mut &out, Prompt{
+                        name: pname,
+                        description: item.field("description").asStr().unwrapOr(""),
+                        arguments: args,
+                    })
+                }
+            }
+            None {}
+        }
+        let next = res.field("nextCursor").asStr().unwrapOr("")
+        if len(next) == 0 || next == cursor { break }
+        cursor = next
+    }
+    return Ok(out)
+}
+
+fn decodeContentPart(part: &json.Json, out: mut &[]ContentPart) {
+    if !part.isObject() { return }
+    let kind = part.field("type").asStr().unwrapOr("")
+    if kind == "text" {
+        append(out, ContentPart.Text(part.field("text").asStr().unwrapOr("")))
+    } else if kind == "image" || kind == "audio" {
+        append(out, ContentPart.Media{
+            data: part.field("data").asStr().unwrapOr(""),
+            mimeType: part.field("mimeType").asStr().unwrapOr(""),
+            uri: "",
+        })
+    } else if kind == "resource_link" {
+        append(out, ContentPart.ResourceLink{
+            uri: part.field("uri").asStr().unwrapOr(""),
+            name: part.field("name").asStr().unwrapOr(""),
+            description: part.field("description").asStr().unwrapOr(""),
+            mimeType: part.field("mimeType").asStr().unwrapOr(""),
+        })
+    } else if kind == "resource" {
+        match part.get("resource") {
+            Some(r) {
+                let uri = r.field("uri").asStr().unwrapOr("")
+                if r.get("text").isSome() {
+                    append(out, ContentPart.Text(r.field("text").asStr().unwrapOr("")))
+                } else if r.get("blob").isSome() {
+                    append(out, ContentPart.Media{
+                        data: r.field("blob").asStr().unwrapOr(""),
+                        mimeType: r.field("mimeType").asStr().unwrapOr(""),
+                        uri: uri,
+                    })
+                } else if len(uri) > 0 {
+                    append(out, ContentPart.Text(uri))
+                }
+            }
+            None {}
+        }
+    }
+}
+
+// Calls `tools/call` on the MCP server.
+pub fn (c: &Client) callTool(name: &str, args: &json.Json): Result[CallToolResult, McpError] {
+    return c.callToolWithTimeout(name, args, callTimeoutOf(c))
+}
+
+pub fn (c: &Client) callToolWithTimeout(name: &str, args: &json.Json, timeoutMs: int): Result[CallToolResult, McpError] {
+    var params = json.object()
+    params.set("name", json.string(name))
+    params.set("arguments", if args.isNull() { json.object() } else { args.clone() })
+    let res = try c.request("tools/call", params, timeoutMs)
+    let isErr = res.field("isError").asBool().unwrapOr(false)
+    var parts: []ContentPart = []
+    match res.get("content") {
+        Some(arr) { for item in arr.items() { decodeContentPart(&item, mut &parts) } }
+        None {}
+    }
+    let structured: Option[json.Json] = match res.get("structuredContent") {
+        Some(sc) { if sc.isNull() { None } else { Some(sc.clone()) } }
+        None { None }
+    }
+    return Ok(CallToolResult{isError: isErr, content: parts, structured: structured})
+}
+
+// Calls `resources/read` on the MCP server.
+pub fn (c: &Client) readResource(uri: &str): Result[ReadResourceResult, McpError] {
+    var params = json.object()
+    params.set("uri", json.string(uri))
+    let res = try c.request("resources/read", params, callTimeoutOf(c))
+    var items: []ResourceContentItem = []
+    match res.get("contents") {
+        Some(arr) {
+            for item in arr.items() {
+                if !item.isObject() { continue }
+                let itemUri = item.field("uri").asStr().unwrapOr("")
+                let mime = item.field("mimeType").asStr().unwrapOr("")
+                if item.get("text").isSome() {
+                    append(mut &items, ResourceContentItem.Text{
+                        uri: itemUri,
+                        text: item.field("text").asStr().unwrapOr(""),
+                        mimeType: mime,
+                    })
+                } else if item.get("blob").isSome() {
+                    append(mut &items, ResourceContentItem.Blob{
+                        uri: itemUri,
+                        blob: item.field("blob").asStr().unwrapOr(""),
+                        mimeType: mime,
+                    })
+                }
+            }
+        }
+        None {}
+    }
+    return Ok(ReadResourceResult{contents: items})
+}
+
+// Calls `prompts/get` on the MCP server.
+pub fn (c: &Client) getPrompt(name: &str, args: &json.Json): Result[GetPromptResult, McpError] {
+    var params = json.object()
+    params.set("name", json.string(name))
+    if !args.isNull() { params.set("arguments", args.clone()) }
+    let res = try c.request("prompts/get", params, callTimeoutOf(c))
+    let desc = res.field("description").asStr().unwrapOr("")
+    var msgs: []PromptMessage = []
+    match res.get("messages") {
+        Some(arr) {
+            for m in arr.items() {
+                if !m.isObject() { continue }
+                let role = m.field("role").asStr().unwrapOr("")
+                var parts: []ContentPart = []
+                match m.get("content") {
+                    Some(cnt) {
+                        if cnt.isArray() {
+                            for p in cnt.items() { decodeContentPart(&p, mut &parts) }
+                        } else if cnt.isObject() {
+                            decodeContentPart(cnt, mut &parts)
+                        }
+                    }
+                    None {}
+                }
+                append(mut &msgs, PromptMessage{role: role, content: parts})
+            }
+        }
+        None {}
+    }
+    return Ok(GetPromptResult{description: desc, messages: msgs})
+}
+
+// ---------------------------------------------------------------- shutdown
+
+// Gracefully closes the MCP client session and waits for background tasks to stop.
+pub fn (c: &Client) close() {
+    var kind = TransportKind.Stdio
+    var pwOpt: Option[proc.PipeWriter] = None
+    var childOpt: Option[proc.Child] = None
+    var stdoutF: Option[task.Future[int]] = None
+    var stderrF: Option[task.Future[int]] = None
+    var sseStopP: Option[task.Promise[int]] = None
+    var sseF: Option[task.Future[int]] = None
+    var hcOpt: Option[http.Client] = None
+    var postUrl = ""
+    var hdrs: []lxa_config.McpResolvedEntry = []
+    var sid = ""
+    var proto = ""
+    var drain: []PendingReq = []
+    var writeWake: []task.Promise[int] = []
+    var alreadyClosed = false
+
+    c.sh.with(fn(s: mut &State) {
+        if s.isClosed {
+            alreadyClosed = true
+            return
+        }
+        s.isClosed = true
+        kind = s.kind
+        pwOpt = replace(mut &s.stdin, None)
+        childOpt = replace(mut &s.child, None)
+        stdoutF = replace(mut &s.stdoutF, None)
+        stderrF = replace(mut &s.stderrF, None)
+        sseStopP = replace(mut &s.sseStopP, None)
+        sseF = replace(mut &s.sseF, None)
+        match &s.httpClient {
+            Some(h) { hcOpt = Some(h.share()) }
+            None {}
+        }
+        postUrl = s.postUrl.clone()
+        hdrs = s.headers.clone()
+        sid = s.sessionId.clone()
+        proto = s.protocolVersion.clone()
+        drain = replace(mut &s.pending, [])
+        writeWake = replace(mut &s.writeWaiters, [])
+    })
+    if alreadyClosed { return }
+
+    let closeErr = mcpErr(ErrorKind.Closed, 0, "MCP client closed", "")
+    for pr in drain { pr.promise.complete(RpcOutcome.Failed(closeErr.clone())) }
+    for w in writeWake { w.complete(0) }
+
+    match kind {
+        TransportKind.Stdio {
+            match replace(mut &pwOpt, None) {
+                Some(pw0) {
+                    var pw = pw0
+                    pw.close()
+                }
+                None {}
+            }
+            match replace(mut &childOpt, None) {
+                Some(ch0) {
+                    var ch = ch0
+                    let _ex = task.within(STDIO_CLOSE_GRACE_MS, fn(): Result[proc.Exit, proc.ProcError] {
+                        return ch.wait()
+                    })
+                }
+                None {}
+            }
+            match replace(mut &stdoutF, None) {
+                Some(f) { let _w = f.wait() }
+                None {}
+            }
+            match replace(mut &stderrF, None) {
+                Some(f) { let _w = f.wait() }
+                None {}
+            }
+        }
+        TransportKind.Http {
+            match replace(mut &sseStopP, None) {
+                Some(p) { p.complete(0) }
+                None {}
+            }
+            match replace(mut &sseF, None) {
+                Some(f) { let _w = f.wait() }
+                None {}
+            }
+            match replace(mut &hcOpt, None) {
+                Some(hc) {
+                    if len(sid) > 0 {
+                        let rq = makeHttpRequest("DELETE", &postUrl, &hdrs, &sid, &proto, "", "")
+                        let _d = task.within(HTTP_DELETE_TIMEOUT_MS, fn(): Result[Unit, http.Error] {
+                            let r = try hc.send(&rq)
+                            let _b = r.text()
+                            return Ok(Unit{})
+                        })
+                    }
+                    hc.closeIdle()
+                }
+                None {}
+            }
+        }
+    }
+}

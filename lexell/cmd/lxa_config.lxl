@@ -26,6 +26,7 @@ import "json"
 import "io"
 import "os"
 import "fs"
+import "url"
 import "strings"
 import "proc"
 import "crypto"
@@ -165,6 +166,70 @@ pub type Command = record {
     pub file: str
 }
 
+// How an MCP server is reached.
+pub type McpTransport = value closed { Local; Remote }
+
+pub fn (t: McpTransport) toStr(): str {
+    return match t {
+        McpTransport.Local { "local" }
+        McpTransport.Remote { "remote" }
+    }
+}
+
+// Timeout bounds for an MCP server in milliseconds (0 = default).
+pub type McpTimeout = value record {
+    pub startupMs: int
+    pub catalogMs: int
+    pub callMs: int
+}
+
+pub fn noMcpTimeout(): McpTimeout { return McpTimeout{startupMs: 0, catalogMs: 0, callMs: 0} }
+
+// A value in MCP env or headers: either a literal/template string
+// ("Bearer {env:TOK}") or a KeySource mapping ({ env: NAME }, { file: PATH },
+// { command: [...] }).
+pub type McpValue = closed {
+    Text(str)
+    Source(KeySource)
+}
+
+pub type McpEntry = record {
+    pub key: str
+    pub value: McpValue
+}
+
+pub type McpResolvedEntry = record {
+    pub key: str
+    pub value: str
+}
+
+// OAuth settings for a remote MCP server (`oauth: false` or mapping).
+pub type McpOAuth = record {
+    pub enabled: bool
+    pub clientId: str
+    pub clientSecret: McpValue
+    pub scope: str
+    pub callbackPort: int     // 0 when unset; 1..65535 when set
+    pub redirectUri: str
+}
+
+// An MCP server entry under `mcp:`.
+pub type McpServer = record {
+    pub name: str
+    pub kind: McpTransport
+    pub enabled: bool
+    pub command: []str
+    pub cwd: str
+    pub env: []McpEntry
+    pub url: str
+    pub headers: []McpEntry
+    pub oauth: Option[McpOAuth]
+    pub proxy: str
+    pub caFile: str
+    pub insecureSkipVerify: bool
+    pub timeout: McpTimeout
+}
+
 pub type Config = record {
     pub model: str
     pub smallModel: str
@@ -175,6 +240,7 @@ pub type Config = record {
     pub title: TitleConf
     pub skills: []Skill
     pub commands: []Command
+    pub mcp: []McpServer
     pub files: []str          // the files read, user first
     pub problems: []str
     pub digest: str           // a hash of the merged settings: equal digests, equal configs (reload skips no-ops)
@@ -221,7 +287,7 @@ fn decodeTitle(n: &yaml.Node, probs: mut &[]str): TitleConf {
 // An empty config: no providers, nothing to resolve.
 pub fn noConfig(): Config {
     return Config{model: "", smallModel: "", providers: [], agents: [], rules: [], compaction: noCompactConf(),
-        title: noTitleConf(), skills: [], commands: [], files: [], problems: [], digest: ""}
+        title: noTitleConf(), skills: [], commands: [], mcp: [], files: [], problems: [], digest: ""}
 }
 
 // The compaction settings of one level (global, model or agent); unset
@@ -877,6 +943,10 @@ pub fn parseText(text: &str): Result[Config, str] {
 }
 
 // over's keys win; mappings present in both are merged key by key.
+// Under `mcp:`, a server entry in over that declares a transport (`type`,
+// `command`, or `url`) replaces the base server of the same name completely;
+// partial overrides (such as `{ enabled: false }` or `{ timeout: ... }`)
+// merge over the base server.
 fn merge(var base: yaml.Node, over: &yaml.Node): yaml.Node {
     for e in over.entries() {
         if e.key.strView().isNone() { continue }
@@ -885,9 +955,38 @@ fn merge(var base: yaml.Node, over: &yaml.Node): yaml.Node {
         var next = yaml.null()
         match base.get(&k) {
             Some(b) {
-                if b.isMap() && e.value.isMap() {
+                if k == "mcp" && b.isMap() && e.value.isMap() {
+                    next = mergeMcpMap(b.clone(), &e.value)
+                    merged = true
+                } else if b.isMap() && e.value.isMap() {
                     next = merge(b.clone(), &e.value)
                     merged = true
+                }
+            }
+            None {}
+        }
+        if merged { base.set(&k, next) } else { base.set(&k, e.value.clone()) }
+    }
+    return base
+}
+
+fn mergeMcpMap(var base: yaml.Node, over: &yaml.Node): yaml.Node {
+    for e in over.entries() {
+        if e.key.strView().isNone() { continue }
+        let k = keyOf(&e.key)
+        var merged = false
+        var next = yaml.null()
+        match base.get(&k) {
+            Some(b) {
+                if b.isMap() && e.value.isMap() {
+                    let redefines = e.value.has("type") || e.value.has("command") || e.value.has("url")
+                    if !redefines {
+                        var m = merge(b.clone(), &e.value)
+                        if e.value.has("enabled") && !e.value.has("disabled") { let _r = m.remove("disabled") }
+                        if e.value.has("disabled") && !e.value.has("enabled") { let _r = m.remove("enabled") }
+                        next = m
+                        merged = true
+                    }
                 }
             }
             None {}
@@ -915,7 +1014,8 @@ pub fn (c: &Config) same(o: &Config): bool { return c.digest == o.digest }
 
 fn decode(root: &yaml.Node): Config {
     var c = Config{model: "", smallModel: "", providers: [], agents: [], rules: [],
-        compaction: noCompactConf(), title: noTitleConf(), skills: [], commands: [], files: [], problems: [], digest: digestOf(root)}
+        compaction: noCompactConf(), title: noTitleConf(), skills: [], commands: [], mcp: [], files: [], problems: [],
+        digest: digestOf(root)}
     var probs: []str = []
     for e in root.entries() {
         let k = keyOf(&e.key)
@@ -938,6 +1038,22 @@ fn decode(root: &yaml.Node): Config {
         else if k == "permissions" { decodeRules(&e.value, "permissions", mut &c.rules, mut &probs) }
         else if k == "compaction" { c.compaction = decodeCompact(&e.value, "compaction", mut &probs) }
         else if k == "title" { c.title = decodeTitle(&e.value, mut &probs) }
+        else if k == "mcp" {
+            if e.value.isNull() {}
+            else if !e.value.isMap() { append(mut &probs, "mcp: want a mapping") } else {
+                for me in e.value.entries() {
+                    let mn = keyOf(&me.key)
+                    if len(strings.trim(&mn)) == 0 {
+                        append(mut &probs, "mcp: empty server name")
+                        continue
+                    }
+                    match decodeMcpServer(&mn, &me.value, mut &probs) {
+                        Some(srv) { append(mut &c.mcp, srv) }
+                        None {}
+                    }
+                }
+            }
+        }
         else if k == "session" {
             if !e.value.isMap() { append(mut &probs, "session: want a mapping") } else {
                 for se in e.value.entries() {
@@ -1339,6 +1455,11 @@ pub fn (c: &Config) agent(name: &str): Option[&AgentConf] {
     return None
 }
 
+pub fn (c: &Config) mcpServer(name: &str): Option[&McpServer] {
+    for i in 0..len(c.mcp) { if c.mcp[i].name == name { return Some(&c.mcp[i]) } }
+    return None
+}
+
 // Merges params into out: a later value of the same name replaces the earlier.
 pub fn mergeParams(out: mut &[]lxa_core.Param, ps: &[]lxa_core.Param) {
     for p in ps {
@@ -1469,11 +1590,17 @@ pub fn readKey(provider: &str, k: &KeySource): Result[str, str] {
         KeySource.SignIn(name) { return lxa_signin.accessToken(name, false) }
         else {}
     }
+    return readKeySource(k, &keyEnvName(provider))
+}
+
+fn readKeySource(k: &KeySource, overrideVar: &str): Result[str, str] {
     match k {
         KeySource.Command(argv) {
-            match os.env(&keyEnvName(provider)) {
-                Some(v) { if len(strings.trim(&v)) > 0 { return Ok(strings.trim(&v)) } }
-                None {}
+            if len(overrideVar) > 0 {
+                match os.env(overrideVar) {
+                    Some(v) { if len(strings.trim(&v)) > 0 { return Ok(strings.trim(&v)) } }
+                    None {}
+                }
             }
             if len(argv) == 0 { return Err("empty key command") }
             var rest: []str = []
@@ -1482,20 +1609,441 @@ pub fn readKey(provider: &str, k: &KeySource): Result[str, str] {
             cmd.stderr = proc.Stdio.Null
             let out = match proc.output(&cmd) {
                 Ok(o) { o }
-                Err(e) { return Err("key command " + argv[0] + ": " + e.toStr()) }
+                Err(e) { return Err("command " + argv[0] + ": " + e.toStr()) }
             }
-            if !out.exit.ok() { return Err("key command " + argv[0] + " failed: " + out.exit.toStr()) }
+            if !out.exit.ok() { return Err("command " + argv[0] + " failed: " + out.exit.toStr()) }
             let key = strings.trim(firstLine(&out.stdoutStr()))
-            if len(key) == 0 { return Err("key command " + argv[0] + " gave no key") }
+            if len(key) == 0 { return Err("command " + argv[0] + " gave no output") }
             return Ok(key)
         }
         else {
-            return match lxa_provider.keyFrom(&providerKey(k), &keyEnvName(provider)) {
+            return match lxa_provider.keyFrom(&providerKey(k), overrideVar) {
                 Ok(key) { Ok(key) }
                 Err(e) { Err(e.msg) }
             }
         }
     }
+}
+
+// ---- mcp decoding, resolution and checking
+
+fn hasTemplate(s: &str): bool {
+    return strings.contains(s, "{env:") || strings.contains(s, "{file:")
+}
+
+fn checkTemplateSyntax(s: &str, at: &str, probs: mut &[]str) {
+    var i = 0
+    while i < len(s) {
+        var prefixLen = 0
+        if strings.startsWith(&s[i..], "{env:") { prefixLen = 5 }
+        else if strings.startsWith(&s[i..], "{file:") { prefixLen = 6 }
+        if prefixLen == 0 {
+            i += 1
+            continue
+        }
+        let close = strings.indexOfByte(s, '}', i + prefixLen)
+        if close < 0 {
+            append(probs, at + ": unclosed template substitution")
+            return
+        }
+        if len(strings.trim(&s[i + prefixLen..close])) == 0 {
+            append(probs, at + ": empty template reference")
+            return
+        }
+        i = close + 1
+    }
+}
+
+// Substitutes {env:NAME} and {file:PATH} in s (missing env/file yields "").
+pub fn substituteTemplate(s: &str): str {
+    if !hasTemplate(s) { return s.clone() }
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        if strings.startsWith(&s[i..], "{env:") {
+            let close = strings.indexOfByte(s, '}', i + 5)
+            if close >= 0 {
+                let name = strings.trim(&s[i + 5..close])
+                out += os.env(&name).unwrapOr("")
+                i = close + 1
+                continue
+            }
+        } else if strings.startsWith(&s[i..], "{file:") {
+            let close = strings.indexOfByte(s, '}', i + 6)
+            if close >= 0 {
+                let p = expandHome(&strings.trim(&s[i + 6..close]))
+                out += strings.trim(&io.read(&p).unwrapOr(""))
+                i = close + 1
+                continue
+            }
+        }
+        out.addByte(s[i])
+        i += 1
+    }
+    return out
+}
+
+// Resolves an McpValue (literal/template string or KeySource mapping).
+pub fn resolveMcpValue(v: &McpValue): Result[str, str] {
+    return match v {
+        McpValue.Text(s) { Ok(substituteTemplate(s)) }
+        McpValue.Source(k) { readKeySource(k, "") }
+    }
+}
+
+// Resolves a list of MCP env or header entries.
+pub fn resolveMcpEntries(xs: &[]McpEntry): Result[[]McpResolvedEntry, str] {
+    var out: []McpResolvedEntry = []
+    for x in xs {
+        let v = try resolveMcpValue(&x.value)
+        append(mut &out, McpResolvedEntry{key: x.key.clone(), value: v})
+    }
+    return Ok(out)
+}
+
+// Resolves an MCP local server's working directory against root, expanding ~/.
+pub fn resolveMcpCwd(root: &str, cwd: &str): str {
+    if len(cwd) == 0 { return root.clone() }
+    let p = expandHome(cwd)
+    if fs.isAbs(&p) { return fs.clean(&p) }
+    return fs.clean(&fs.join(root, &p))
+}
+
+fn decodeMcpValue(n: &yaml.Node, at: &str, probs: mut &[]str): McpValue {
+    match n.strView() {
+        Some(s) {
+            checkTemplateSyntax(&s, at, probs)
+            return McpValue.Text(s.clone())
+        }
+        None {}
+    }
+    if n.isMap() && n.size() == 1 {
+        for e in n.entries() {
+            let k = keyOf(&e.key)
+            if k == "env" {
+                let v = strAt(&e.value, &(at + ".env"), probs)
+                if len(strings.trim(&v)) == 0 { append(probs, at + ".env: empty variable name") }
+                return McpValue.Source(KeySource.Env(v))
+            }
+            if k == "file" {
+                let p = expandHome(&strAt(&e.value, &(at + ".file"), probs))
+                if len(strings.trim(&p)) == 0 { append(probs, at + ".file: empty path") }
+                return McpValue.Source(KeySource.File(p))
+            }
+            if k == "command" {
+                var argv: []str = []
+                if e.value.isSeq() {
+                    for item in e.value.items() { append(mut &argv, strAt(&item, &(at + ".command"), probs)) }
+                } else {
+                    append(probs, at + ".command: want a list of words")
+                }
+                if len(argv) == 0 { append(probs, at + ".command: empty") }
+                return McpValue.Source(KeySource.Command(argv))
+            }
+            append(probs, at + "." + k + ": want { env: NAME }, { file: PATH }, { command: [...] } or a string")
+            return McpValue.Text("")
+        }
+    }
+    append(probs, at + ": want a string or { env: NAME }, { file: PATH }, { command: [...] }")
+    return McpValue.Text("")
+}
+
+fn isHeaderName(s: &str): bool {
+    if len(s) == 0 { return false }
+    for i in 0..len(s) {
+        let b = s[i]
+        if b <= byte(0x20) || b >= byte(0x7f) || b == ':' { return false }
+    }
+    return true
+}
+
+fn decodeMcpEntries(n: &yaml.Node, at: &str, isHeaders: bool, probs: mut &[]str): []McpEntry {
+    var out: []McpEntry = []
+    if n.isNull() { return out }
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return out
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if len(strings.trim(&k)) == 0 {
+            append(probs, at + ": empty key")
+            continue
+        }
+        if isHeaders && !isHeaderName(&k) {
+            append(probs, here + ": invalid HTTP header name")
+        }
+        append(mut &out, McpEntry{key: k, value: decodeMcpValue(&e.value, &here, probs)})
+    }
+    return out
+}
+
+fn posIntAt(n: &yaml.Node, path: &str, probs: mut &[]str): int {
+    match n.asInt() {
+        Some(i) {
+            if i <= 0 {
+                append(probs, path + ": want a positive number of milliseconds")
+                return 0
+            }
+            return i
+        }
+        None {}
+    }
+    append(probs, path + ": want a positive whole number")
+    return 0
+}
+
+fn decodeMcpTimeout(n: &yaml.Node, at: &str, probs: mut &[]str): McpTimeout {
+    var t = noMcpTimeout()
+    if n.asInt().isSome() {
+        let ms = posIntAt(n, at, probs)
+        return McpTimeout{startupMs: ms, catalogMs: ms, callMs: ms}
+    }
+    if !n.isMap() {
+        append(probs, at + ": want a positive number or a mapping { startup, catalog, call/execution }")
+        return t
+    }
+    var hasCall = false
+    var hasExec = false
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "startup" { t.startupMs = posIntAt(&e.value, &here, probs) }
+        else if k == "catalog" { t.catalogMs = posIntAt(&e.value, &here, probs) }
+        else if k == "call" {
+            hasCall = true
+            t.callMs = posIntAt(&e.value, &here, probs)
+        }
+        else if k == "execution" {
+            hasExec = true
+            t.callMs = posIntAt(&e.value, &here, probs)
+        }
+        else { append(probs, here + ": unknown key") }
+    }
+    if hasCall && hasExec { append(probs, at + ": cannot set both call and execution") }
+    return t
+}
+
+fn decodeMcpOAuth(n: &yaml.Node, at: &str, probs: mut &[]str): Option[McpOAuth] {
+    match n.asBool() {
+        Some(b) {
+            if b {
+                append(probs, at + ": want false or a mapping")
+                return None
+            }
+            return Some(McpOAuth{enabled: false, clientId: "", clientSecret: McpValue.Text(""), scope: "",
+                callbackPort: 0, redirectUri: ""})
+        }
+        None {}
+    }
+    if !n.isMap() {
+        append(probs, at + ": want false or a mapping")
+        return None
+    }
+    var o = McpOAuth{enabled: true, clientId: "", clientSecret: McpValue.Text(""), scope: "",
+        callbackPort: 0, redirectUri: ""}
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "client_id" {
+            o.clientId = strAt(&e.value, &here, probs)
+            checkTemplateSyntax(&o.clientId, &here, probs)
+        } else if k == "client_secret" {
+            o.clientSecret = decodeMcpValue(&e.value, &here, probs)
+        } else if k == "scope" {
+            o.scope = strAt(&e.value, &here, probs)
+            checkTemplateSyntax(&o.scope, &here, probs)
+        } else if k == "callback_port" {
+            match e.value.asInt() {
+                Some(p) {
+                    if p < 1 || p > 65535 { append(probs, here + ": want a port from 1 to 65535") }
+                    else { o.callbackPort = p }
+                }
+                None { append(probs, here + ": want a port from 1 to 65535") }
+            }
+        } else if k == "redirect_uri" {
+            o.redirectUri = strAt(&e.value, &here, probs)
+            checkTemplateSyntax(&o.redirectUri, &here, probs)
+            if len(o.redirectUri) > 0 && !hasTemplate(&o.redirectUri) {
+                match url.parse(&o.redirectUri) {
+                    Ok(_) {}
+                    Err(err) { append(probs, here + ": invalid URL: " + err.msg) }
+                }
+            }
+        } else {
+            append(probs, here + ": unknown key")
+        }
+    }
+    return Some(o)
+}
+
+fn decodeMcpServer(name: &str, n: &yaml.Node, probs: mut &[]str): Option[McpServer] {
+    let at = "mcp." + name
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return None
+    }
+    var explicitType = ""
+    var hasCommand = false
+    var hasUrl = false
+    var hasLocalOnly = false
+    var hasRemoteOnly = false
+    var localOnlyKeys: []str = []
+    var remoteOnlyKeys: []str = []
+
+    var command: []str = []
+    var cwd = ""
+    var env: []McpEntry = []
+    var serverUrl = ""
+    var headers: []McpEntry = []
+    var oauth: Option[McpOAuth] = None
+    var proxy = ""
+    var caFile = ""
+    var insecureSkipVerify = false
+    var timeout = noMcpTimeout()
+    var hasTimeout = false
+    var hasTimeoutMs = false
+    var hasEnabled = false
+    var enabledVal = true
+    var hasDisabled = false
+    var disabledVal = false
+
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "type" {
+            explicitType = strAt(&e.value, &here, probs)
+            if explicitType != "local" && explicitType != "remote" {
+                append(probs, here + ": want local or remote")
+            }
+        } else if k == "command" {
+            hasCommand = true
+            hasLocalOnly = true
+            append(mut &localOnlyKeys, k)
+            if !e.value.isSeq() {
+                append(probs, here + ": want a list of strings")
+            } else {
+                for item in e.value.items() {
+                    let s = strAt(&item, &here, probs)
+                    checkTemplateSyntax(&s, &here, probs)
+                    append(mut &command, s)
+                }
+                if len(command) == 0 || len(command[0]) == 0 {
+                    append(probs, here + ": empty command")
+                }
+            }
+        } else if k == "cwd" {
+            hasLocalOnly = true
+            append(mut &localOnlyKeys, k)
+            cwd = expandHome(&strAt(&e.value, &here, probs))
+        } else if k == "env" {
+            hasLocalOnly = true
+            append(mut &localOnlyKeys, k)
+            env = decodeMcpEntries(&e.value, &here, false, probs)
+        } else if k == "url" {
+            hasUrl = true
+            hasRemoteOnly = true
+            append(mut &remoteOnlyKeys, k)
+            serverUrl = strAt(&e.value, &here, probs)
+            checkTemplateSyntax(&serverUrl, &here, probs)
+            if len(serverUrl) == 0 {
+                append(probs, here + ": empty url")
+            } else if !hasTemplate(&serverUrl) {
+                match url.parse(&serverUrl) {
+                    Ok(_) {}
+                    Err(err) { append(probs, here + ": invalid URL: " + err.msg) }
+                }
+            }
+        } else if k == "headers" {
+            hasRemoteOnly = true
+            append(mut &remoteOnlyKeys, k)
+            headers = decodeMcpEntries(&e.value, &here, true, probs)
+        } else if k == "oauth" {
+            hasRemoteOnly = true
+            append(mut &remoteOnlyKeys, k)
+            oauth = decodeMcpOAuth(&e.value, &here, probs)
+        } else if k == "proxy" {
+            hasRemoteOnly = true
+            append(mut &remoteOnlyKeys, k)
+            proxy = strAt(&e.value, &here, probs)
+        } else if k == "ca_file" {
+            hasRemoteOnly = true
+            append(mut &remoteOnlyKeys, k)
+            caFile = expandHome(&strAt(&e.value, &here, probs))
+        } else if k == "insecure_skip_verify" {
+            hasRemoteOnly = true
+            append(mut &remoteOnlyKeys, k)
+            match e.value.asBool() {
+                Some(b) { insecureSkipVerify = b }
+                None { append(probs, here + ": want true or false") }
+            }
+        } else if k == "enabled" {
+            hasEnabled = true
+            match e.value.asBool() {
+                Some(b) { enabledVal = b }
+                None { append(probs, here + ": want true or false") }
+            }
+        } else if k == "disabled" {
+            hasDisabled = true
+            match e.value.asBool() {
+                Some(b) { disabledVal = b }
+                None { append(probs, here + ": want true or false") }
+            }
+        } else if k == "timeout_ms" {
+            hasTimeoutMs = true
+            let ms = posIntAt(&e.value, &here, probs)
+            if !hasTimeout { timeout = McpTimeout{startupMs: ms, catalogMs: ms, callMs: ms} }
+        } else if k == "timeout" {
+            hasTimeout = true
+            timeout = decodeMcpTimeout(&e.value, &here, probs)
+        } else {
+            append(probs, here + ": unknown key")
+        }
+    }
+
+    if hasTimeout && hasTimeoutMs {
+        append(probs, at + ": cannot set both timeout and timeout_ms")
+    }
+    if hasEnabled && hasDisabled && enabledVal == disabledVal {
+        append(probs, at + ": conflicting enabled and disabled")
+    }
+    let enabled = if hasEnabled { enabledVal } else if hasDisabled { !disabledVal } else { true }
+
+    var kind = McpTransport.Local
+    if explicitType == "local" {
+        kind = McpTransport.Local
+        if !hasCommand { append(probs, at + ": local server needs command") }
+        for k in &remoteOnlyKeys { append(probs, at + "." + k + ": only valid for remote servers") }
+    } else if explicitType == "remote" {
+        kind = McpTransport.Remote
+        if !hasUrl { append(probs, at + ": remote server needs url") }
+        for k in &localOnlyKeys { append(probs, at + "." + k + ": only valid for local servers") }
+    } else if len(explicitType) == 0 {
+        if hasCommand && hasUrl {
+            append(probs, at + ": cannot set both command and url")
+            return None
+        } else if hasCommand {
+            kind = McpTransport.Local
+            for k in &remoteOnlyKeys { append(probs, at + "." + k + ": only valid for remote servers") }
+        } else if hasUrl {
+            kind = McpTransport.Remote
+            for k in &localOnlyKeys { append(probs, at + "." + k + ": only valid for local servers") }
+        } else {
+            if hasLocalOnly && hasRemoteOnly {
+                append(probs, at + ": cannot mix local and remote fields")
+            } else {
+                append(probs, at + ": missing command (local) or url (remote)")
+            }
+            return None
+        }
+    } else {
+        return None
+    }
+
+    return Some(McpServer{name: name.clone(), kind: kind, enabled: enabled, command: command, cwd: cwd, env: env,
+        url: serverUrl, headers: headers, oauth: oauth, proxy: proxy, caFile: caFile,
+        insecureSkipVerify: insecureSkipVerify, timeout: timeout})
 }
 
 // A safe, secret-free summary of where a provider's key comes from.
@@ -1603,30 +2151,80 @@ pub fn (c: &Config) check(): []str {
             Err(e) { append(mut &out, "providers." + p.id + ".api_key: " + e) }
         }
     }
+    for s in &c.mcp {
+        if len(s.caFile) > 0 && !fs.isFile(&s.caFile) {
+            append(mut &out, "mcp." + s.name + ".ca_file: cannot find " + s.caFile)
+        }
+        if !s.enabled { continue }
+        for e in &s.env { checkMcpKeySource(&e.value, &("mcp." + s.name + ".env." + e.key), mut &out) }
+        for e in &s.headers { checkMcpKeySource(&e.value, &("mcp." + s.name + ".headers." + e.key), mut &out) }
+        match &s.oauth {
+            Some(o) {
+                if o.enabled {
+                    checkMcpKeySource(&o.clientSecret, &("mcp." + s.name + ".oauth.client_secret"), mut &out)
+                }
+            }
+            None {}
+        }
+    }
     return out
+}
+
+fn checkMcpKeySource(v: &McpValue, at: &str, out: mut &[]str) {
+    match v {
+        McpValue.Source(k) {
+            match readKeySource(k, "") {
+                Ok(_) {}
+                Err(e) { append(out, at + ": " + e) }
+            }
+        }
+        McpValue.Text(_) {}
+    }
 }
 
 // ---- lxa config import-opencode
 
-// The provider block of an opencode.json, as lxa YAML (a `providers:`
-// mapping). Literal keys longer than a placeholder are not copied: the
-// provider gets { env: NAME_API_KEY } and a comment instead.
+// The provider and mcp blocks of an opencode.json, as lxa YAML (`providers:`
+// and/or `mcp:` mappings). Literal provider keys longer than a placeholder are
+// not copied: the provider gets { env: NAME_API_KEY } and a comment instead.
 pub fn importOpencode(text: &str): Result[str, str] {
     let j = match json.parse(text) {
         Ok(j) { j }
         Err(e) { return Err("opencode.json: " + e.toStr()) }
     }
-    // OpenCode's schema calls it provider; some files say providers.
-    let block = match j.get("provider") {
-        Some(b) { b.clone() }
-        None {
-            match j.get("providers") {
-                Some(b) { b.clone() }
-                None { return Err("opencode.json has no provider block") }
-            }
+    let hasProv = j.get("provider").isSome() || j.get("providers").isSome()
+    let hasMcp = j.get("mcp").isSome()
+    if !hasProv && !hasMcp { return Err("opencode.json has no provider or mcp block") }
+
+    var out = yaml.mapping()
+    if hasProv {
+        let block = match j.get("provider") {
+            Some(b) { b.clone() }
+            None { j.get("providers").unwrap().clone() }
         }
+        if !block.isObject() { return Err("opencode.json: provider is not an object") }
+        out.set("providers", importOpencodeProviders(&block))
     }
-    if !block.isObject() { return Err("opencode.json: provider is not an object") }
+    if hasMcp {
+        let mblock = j.get("mcp").unwrap()
+        if !mblock.isObject() { return Err("opencode.json: mcp is not an object") }
+        var expTimeout = 0
+        match j.path(&["experimental", "mcp_timeout"]) {
+            Some(v) {
+                match v.asInt() {
+                    Some(n) { if n > 0 { expTimeout = n } }
+                    None {}
+                }
+            }
+            None {}
+        }
+        let ym = importOpencodeMcp(mblock, expTimeout)
+        if ym.size() > 0 { out.set("mcp", ym) }
+    }
+    return Ok(yaml.write(&out, &yaml.writeDefaults()))
+}
+
+fn importOpencodeProviders(block: &json.Json): yaml.Node {
     var provs = yaml.mapping()
     for id in block.keys() {
         let p = block.field(&id)
@@ -1705,8 +2303,246 @@ pub fn importOpencode(text: &str): Result[str, str] {
         y.set("models", models)
         provs.set(&id, y)
     }
-    let out = yaml.mapping().with("providers", provs)
-    return Ok(yaml.write(&out, &yaml.writeDefaults()))
+    return provs
+}
+
+fn isDirectLegacyMcp(v: &json.Json): bool {
+    if !v.isObject() { return false }
+    let t = match v.get("type") {
+        Some(x) { x.asStr().unwrapOr("") }
+        None { "" }
+    }
+    return t == "local" || t == "remote"
+}
+
+fn isEnabledOnlyMcp(v: &json.Json): bool {
+    return v.isObject() && v.get("type").isNone() && v.get("command").isNone() && v.get("url").isNone() &&
+        match v.get("enabled") { Some(x) { x.asBool().isSome() } None { false } }
+}
+
+fn importOpencodeMcp(block: &json.Json, expTimeout: int): yaml.Node {
+    var dfltTimeout = yaml.null()
+    if expTimeout > 0 {
+        dfltTimeout = yaml.mapping().with("catalog", yaml.integer(expTimeout)).with("execution", yaml.integer(expTimeout))
+    }
+    match block.get("timeout") {
+        Some(tv) {
+            if !isDirectLegacyMcp(tv) {
+                match tv.asInt() {
+                    Some(n) { if n > 0 { dfltTimeout = yaml.integer(n) } }
+                    None {
+                        if tv.isObject() {
+                            var tm = yaml.mapping()
+                            for tk in ["startup", "catalog", "execution"] {
+                                match tv.get(tk) {
+                                    Some(x) { if x.asInt().isSome() { tm.set(tk, yaml.fromJson(x)) } }
+                                    None {}
+                                }
+                            }
+                            if tm.size() > 0 { dfltTimeout = tm }
+                        }
+                    }
+                }
+            }
+        }
+        None {}
+    }
+
+    var out = yaml.mapping()
+    // V1 entries first (everything except V2 `servers` and `timeout`, unless direct legacy server).
+    for k in block.keys() {
+        let v = block.field(&k)
+        if k == "servers" && !isDirectLegacyMcp(&v) { continue }
+        if k == "timeout" && !isDirectLegacyMcp(&v) { continue }
+        if isEnabledOnlyMcp(&v) { continue }
+        if !v.isObject() { continue }
+        out.set(&k, importMcpEntry(&v, &dfltTimeout))
+    }
+    // V2 `mcp.servers` entries win over V1 entries of the same name.
+    match block.get("servers") {
+        Some(srvs) {
+            if srvs.isObject() && !isDirectLegacyMcp(srvs) {
+                for k in srvs.keys() {
+                    let v = srvs.field(&k)
+                    if !v.isObject() { continue }
+                    out.set(&k, importMcpEntry(&v, &dfltTimeout))
+                }
+            }
+        }
+        None {}
+    }
+    return out
+}
+
+fn importMcpEntry(v: &json.Json, dfltTimeout: &yaml.Node): yaml.Node {
+    var y = yaml.mapping()
+    var kind = match v.get("type") {
+        Some(t) { t.asStr().unwrapOr("") }
+        None { "" }
+    }
+    if len(kind) == 0 {
+        if v.get("command").isSome() { kind = "local" } else if v.get("url").isSome() { kind = "remote" }
+    }
+    if len(kind) > 0 { y.set("type", yaml.string(&kind)) }
+
+    if kind == "local" {
+        match v.get("command") {
+            Some(c) {
+                if c.isArray() {
+                    var args: []str = []
+                    for item in c.items() { append(mut &args, item.asStr().unwrapOr("")) }
+                    y.set("command", yaml.seqOfStrings(&args).withStyle(yaml.Style.Flow))
+                }
+            }
+            None {}
+        }
+        match v.get("cwd") {
+            Some(c) { match c.asStr() { Some(s) { if len(s) > 0 { y.set("cwd", yaml.string(&s)) } } None {} } }
+            None {}
+        }
+        match v.get("environment") {
+            Some(env) {
+                if env.isObject() && env.size() > 0 { y.set("env", importMcpMap(env)) }
+            }
+            None {}
+        }
+    } else if kind == "remote" {
+        match v.get("url") {
+            Some(u) { match u.asStr() { Some(s) { y.set("url", yaml.string(&s)) } None {} } }
+            None {}
+        }
+        match v.get("headers") {
+            Some(hs) {
+                if hs.isObject() && hs.size() > 0 { y.set("headers", importMcpMap(hs)) }
+            }
+            None {}
+        }
+        match v.get("oauth") {
+            Some(oa) {
+                match oa.asBool() {
+                    Some(b) { if !b { y.set("oauth", yaml.boolean(false)) } }
+                    None {
+                        if oa.isObject() {
+                            let yo = importMcpOAuth(oa)
+                            if yo.size() > 0 { y.set("oauth", yo) }
+                        }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+
+    var disabled = false
+    var hasState = false
+    match v.get("enabled") {
+        Some(x) {
+            match x.asBool() {
+                Some(b) { hasState = true; disabled = !b }
+                None {}
+            }
+        }
+        None {}
+    }
+    match v.get("disabled") {
+        Some(x) {
+            match x.asBool() {
+                Some(b) { hasState = true; disabled = b }
+                None {}
+            }
+        }
+        None {}
+    }
+    if hasState && disabled { y.set("enabled", yaml.boolean(false)) }
+
+    var wroteTimeout = false
+    match v.get("timeout") {
+        Some(tv) {
+            match tv.asInt() {
+                Some(n) {
+                    if n > 0 {
+                        y.set("timeout_ms", yaml.integer(n))
+                        wroteTimeout = true
+                    }
+                }
+                None {
+                    if tv.isObject() {
+                        var tm = yaml.mapping()
+                        for tk in ["startup", "catalog", "execution"] {
+                            match tv.get(tk) {
+                                Some(x) { if x.asInt().isSome() { tm.set(tk, yaml.fromJson(x)) } }
+                                None {}
+                            }
+                        }
+                        if tm.size() > 0 {
+                            y.set("timeout", tm.withStyle(yaml.Style.Flow))
+                            wroteTimeout = true
+                        }
+                    }
+                }
+            }
+        }
+        None {}
+    }
+    if !wroteTimeout && !dfltTimeout.isNull() {
+        match dfltTimeout.asInt() {
+            Some(n) { y.set("timeout_ms", yaml.integer(n)) }
+            None { y.set("timeout", dfltTimeout.clone().withStyle(yaml.Style.Flow)) }
+        }
+    }
+    return y
+}
+
+fn importMcpValue(s: &str): yaml.Node {
+    if strings.startsWith(s, "{env:") && strings.endsWith(s, "}") &&
+            strings.indexOfByte(s, '}', 5) == len(s) - 1 {
+        return yaml.flowMapping().with("env", yaml.string(&strings.trim(&s[5..len(s) - 1])))
+    }
+    if strings.startsWith(s, "{file:") && strings.endsWith(s, "}") &&
+            strings.indexOfByte(s, '}', 6) == len(s) - 1 {
+        return yaml.flowMapping().with("file", yaml.string(&strings.trim(&s[6..len(s) - 1])))
+    }
+    return yaml.string(s)
+}
+
+fn importMcpMap(obj: &json.Json): yaml.Node {
+    var m = yaml.mapping()
+    for k in obj.keys() {
+        match obj.field(&k).asStr() {
+            Some(s) { m.set(&k, importMcpValue(&s)) }
+            None {}
+        }
+    }
+    return m
+}
+
+fn importMcpOAuth(oa: &json.Json): yaml.Node {
+    var y = yaml.mapping()
+    let cid = match oa.get("clientId") {
+        Some(x) { x.asStr().unwrapOr("") }
+        None { match oa.get("client_id") { Some(x) { x.asStr().unwrapOr("") } None { "" } } }
+    }
+    if len(cid) > 0 { y.set("client_id", yaml.string(&cid)) }
+    let csec = match oa.get("clientSecret") {
+        Some(x) { x.asStr().unwrapOr("") }
+        None { match oa.get("client_secret") { Some(x) { x.asStr().unwrapOr("") } None { "" } } }
+    }
+    if len(csec) > 0 { y.set("client_secret", importMcpValue(&csec)) }
+    match oa.get("scope") {
+        Some(x) { match x.asStr() { Some(s) { if len(s) > 0 { y.set("scope", yaml.string(&s)) } } None {} } }
+        None {}
+    }
+    let port = match oa.get("callbackPort") {
+        Some(x) { x.asInt().unwrapOr(0) }
+        None { match oa.get("callback_port") { Some(x) { x.asInt().unwrapOr(0) } None { 0 } } }
+    }
+    if port > 0 { y.set("callback_port", yaml.integer(port)) }
+    let redir = match oa.get("redirectUri") {
+        Some(x) { x.asStr().unwrapOr("") }
+        None { match oa.get("redirect_uri") { Some(x) { x.asStr().unwrapOr("") } None { "" } } }
+    }
+    if len(redir) > 0 { y.set("redirect_uri", yaml.string(&redir)) }
+    return y
 }
 
 type VariantIn = record { id: str; body: json.Json }

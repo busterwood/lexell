@@ -1,0 +1,896 @@
+// lxa_mcp: MCP JSON-RPC 2.0 client over stdio and Streamable HTTP / legacy SSE:
+// initialize (with protocolVersion fallback) + notifications/initialized,
+// instructions, capability-gated paginated tools/list, tools/call (text,
+// structuredContent, isError), resources/list, resources/templates/list,
+// resources/read (text and blob), prompts/list, prompts/get, list_changed
+// notifications, malformed frames, stderr capture, request timeouts,
+// Mcp-Session-Id + DELETE on close, legacy HTTP+SSE endpoint handshake fallback,
+// tool naming sanitization, and graceful shutdown.
+// expect: sanitize: my_srv_1_get_user_info
+// expect: stdio info: mock-stdio/1.2.3 proto=2025-03-26 inst=Use tools carefully.
+// expect: stdio tools: 3 -> [t1, t2, t3] spec=mock_t1
+// expect: stdio call ok: echo:hello-mcp | structured=42 | isErr=false
+// expect: stdio call err: isErr=true text=boom
+// expect: stdio resources: 1 tpl=1 read_text=file-body read_blob=AQID
+// expect: stdio prompts: 1 get=prompt-desc:user:hi-alice
+// expect: stdio notifs: tools=1 resources=1 prompts=1
+// expect: stdio malformed: captured protocol err=true | ping after=true
+// expect: stdio timeout: kind=timeout cancelled_seen=true
+// expect: stdio gated: tools=0 resources=0 prompts=0
+// expect: stdio fallback: proto=2024-11-05
+// expect: stdio crash: kind=io stderr_ok=true
+// expect: stdio hang close: closed
+// expect: http streamable: info=mock-http/2.0 sid=sess-123 hdr=Bearer tok-http tools=2 call=http-ok:x
+// expect: http notifs: tools=1
+// expect: http delete: true
+// expect: http legacy get sse: info=mock-legacy/1.0 tools=1 call=leg-ok
+// expect: http legacy post sse: info=mock-post-sse/1.0 tools=1 call=psse-ok
+// expect: config connect: local=mock-stdio remote=mock-http disabled=config
+import "../../../cmd/lxa_mcp"
+import "../../../cmd/lxa_config"
+import "../support/srvrun" as sr
+import "httpserver" as hs
+import "sse"
+import "net"
+import "io"
+import "os"
+import "json"
+import "task"
+import "time"
+import "strings"
+
+// ---------------------------------------------------------------- mock stdio server (self-reexec)
+
+fn sendLine(j: &json.Json) {
+    println(json.write(j, &json.compact()))
+    let _f = io.flushStdout()
+}
+
+fn rpcResult(id: &json.Json, res: json.Json): json.Json {
+    var o = json.object()
+    o.set("jsonrpc", json.string("2.0"))
+    o.set("id", id.clone())
+    o.set("result", res)
+    return o
+}
+
+fn rpcError(id: &json.Json, code: int, msg: &str): json.Json {
+    var o = json.object()
+    o.set("jsonrpc", json.string("2.0"))
+    o.set("id", id.clone())
+    var e = json.object()
+    e.set("code", json.integer(code))
+    e.set("message", json.string(msg))
+    o.set("error", e)
+    return o
+}
+
+fn rpcNotif(method: &str): json.Json {
+    var o = json.object()
+    o.set("jsonrpc", json.string("2.0"))
+    o.set("method", json.string(method))
+    return o
+}
+
+fn runMockStdio(mode: &str) {
+    var sin = io.stdin()
+    var sawInit = false
+    var cancelledFile = os.envOr("LXA_MCP_CANCEL_FILE", "")
+    while true {
+        let lineOpt = match sin.readLine() {
+            Ok(o) { o }
+            Err(_) { break }
+        }
+        let line = match lineOpt {
+            Some(l) { strings.trim(&l) }
+            None { break }
+        }
+        if len(line) == 0 { continue }
+        let msg = match json.parse(&line) {
+            Ok(j) { j }
+            Err(_) { continue }
+        }
+        let method = msg.field("method").asStr().unwrapOr("")
+        let hasId = msg.get("id").isSome() && !msg.field("id").isNull()
+        let id = msg.field("id")
+        let params = msg.field("params")
+
+        if !hasId {
+            if method == "notifications/initialized" {
+                sawInit = true
+            } else if method == "notifications/cancelled" && len(cancelledFile) > 0 {
+                let _w = io.write(&cancelledFile, "cancelled")
+            }
+            continue
+        }
+
+        if method == "initialize" {
+            if mode == "fallback" && params.field("protocolVersion").asStr().unwrapOr("") == "2025-03-26" {
+                sendLine(&rpcError(&id, -32602, "unsupported protocolVersion"))
+                continue
+            }
+            if mode == "crash" {
+                eprintln("fatal mock startup boom")
+                os.quit(2)
+            }
+            var res = json.object()
+            let pv = if mode == "fallback" { "2024-11-05" } else { "2025-03-26" }
+            res.set("protocolVersion", json.string(pv))
+            var si = json.object()
+            si.set("name", json.string("mock-stdio"))
+            si.set("title", json.string("Mock Stdio"))
+            si.set("version", json.string("1.2.3"))
+            res.set("serverInfo", si)
+            var caps = json.object()
+            if mode == "gated" {
+                // Only logging capability, no tools/resources/prompts
+                caps.set("logging", json.object())
+            } else {
+                var tc = json.object()
+                tc.set("listChanged", json.boolean(true))
+                caps.set("tools", tc)
+                var rc = json.object()
+                rc.set("listChanged", json.boolean(true))
+                caps.set("resources", rc)
+                var pc = json.object()
+                pc.set("listChanged", json.boolean(true))
+                caps.set("prompts", pc)
+            }
+            res.set("capabilities", caps)
+            res.set("instructions", json.string("  Use tools carefully.  "))
+            sendLine(&rpcResult(&id, res))
+        } else if method == "ping" {
+            sendLine(&rpcResult(&id, json.object()))
+        } else if method == "tools/list" {
+            let cursor = params.field("cursor").asStr().unwrapOr("")
+            var res = json.object()
+            var arr = json.emptyArray()
+            if len(cursor) == 0 {
+                for tn in ["t1", "t2"] {
+                    var t = json.object()
+                    t.set("name", json.string(tn))
+                    t.set("description", json.string(&("tool " + tn)))
+                    var sc = json.object()
+                    sc.set("type", json.string("object"))
+                    t.set("inputSchema", sc)
+                    arr.push(t)
+                }
+                res.set("tools", arr)
+                res.set("nextCursor", json.string("p2"))
+            } else {
+                var t = json.object()
+                t.set("name", json.string("t3"))
+                t.set("description", json.string("tool t3"))
+                var sc = json.object()
+                sc.set("type", json.string("object"))
+                t.set("inputSchema", sc)
+                arr.push(t)
+                res.set("tools", arr)
+            }
+            sendLine(&rpcResult(&id, res))
+        } else if method == "tools/call" {
+            let tn = params.field("name").asStr().unwrapOr("")
+            let args = params.field("arguments")
+            if tn == "t_hang" {
+                // Read next line (expecting notifications/cancelled) instead of blocking stdin!
+                let nextOpt = sin.readLine()
+                match nextOpt {
+                    Ok(nlOpt) {
+                        match nlOpt {
+                            Some(nl) {
+                                match json.parse(&strings.trim(&nl)) {
+                                    Ok(nj) {
+                                        if nj.field("method").asStr().unwrapOr("") == "notifications/cancelled" && len(cancelledFile) > 0 {
+                                            let _w = io.write(&cancelledFile, "cancelled")
+                                        }
+                                    }
+                                    Err(_) {}
+                                }
+                            }
+                            None {}
+                        }
+                    }
+                    Err(_) {}
+                }
+                continue
+            }
+            if tn == "t_malformed" {
+                println("{not-valid-json")
+                let _f = io.flushStdout()
+                sendLine(&rpcResult(&id, json.object()))
+                continue
+            }
+            if tn == "t_notify" {
+                sendLine(&rpcNotif("notifications/tools/list_changed"))
+                sendLine(&rpcNotif("notifications/resources/list_changed"))
+                sendLine(&rpcNotif("notifications/prompts/list_changed"))
+                var res = json.object()
+                res.set("content", json.emptyArray())
+                sendLine(&rpcResult(&id, res))
+                continue
+            }
+            if tn == "t_crash_next" {
+                eprintln("stderr-tail-diagnostic")
+                os.quit(7)
+            }
+            if tn == "t_err" {
+                var res = json.object()
+                res.set("isError", json.boolean(true))
+                var p = json.object()
+                p.set("type", json.string("text"))
+                p.set("text", json.string("boom"))
+                var c = json.emptyArray()
+                c.push(p)
+                res.set("content", c)
+                sendLine(&rpcResult(&id, res))
+                continue
+            }
+            var res = json.object()
+            res.set("isError", json.boolean(false))
+            var p = json.object()
+            p.set("type", json.string("text"))
+            p.set("text", json.string(&("echo:" + args.field("msg").asStr().unwrapOr(""))))
+            var c = json.emptyArray()
+            c.push(p)
+            res.set("content", c)
+            var sc = json.object()
+            sc.set("n", json.integer(42))
+            res.set("structuredContent", sc)
+            sendLine(&rpcResult(&id, res))
+        } else if method == "resources/list" {
+            var res = json.object()
+            var r = json.object()
+            r.set("name", json.string("readme"))
+            r.set("uri", json.string("mem://readme"))
+            r.set("mimeType", json.string("text/plain"))
+            var arr = json.emptyArray()
+            arr.push(r)
+            res.set("resources", arr)
+            sendLine(&rpcResult(&id, res))
+        } else if method == "resources/templates/list" {
+            var res = json.object()
+            var rt = json.object()
+            rt.set("name", json.string("item"))
+            rt.set("uriTemplate", json.string("mem://item/{id}"))
+            var arr = json.emptyArray()
+            arr.push(rt)
+            res.set("resourceTemplates", arr)
+            sendLine(&rpcResult(&id, res))
+        } else if method == "resources/read" {
+            let uri = params.field("uri").asStr().unwrapOr("")
+            var res = json.object()
+            var c1 = json.object()
+            c1.set("uri", json.string(&uri))
+            c1.set("mimeType", json.string("text/plain"))
+            c1.set("text", json.string("file-body"))
+            var c2 = json.object()
+            c2.set("uri", json.string("mem://bin"))
+            c2.set("mimeType", json.string("application/octet-stream"))
+            c2.set("blob", json.string("AQID"))
+            var arr = json.emptyArray()
+            arr.push(c1)
+            arr.push(c2)
+            res.set("contents", arr)
+            sendLine(&rpcResult(&id, res))
+        } else if method == "prompts/list" {
+            var res = json.object()
+            var pr = json.object()
+            pr.set("name", json.string("greet"))
+            pr.set("description", json.string("greets"))
+            var pa = json.object()
+            pa.set("name", json.string("who"))
+            pa.set("required", json.boolean(true))
+            var pargs = json.emptyArray()
+            pargs.push(pa)
+            pr.set("arguments", pargs)
+            var arr = json.emptyArray()
+            arr.push(pr)
+            res.set("prompts", arr)
+            sendLine(&rpcResult(&id, res))
+        } else if method == "prompts/get" {
+            let who = params.field("arguments").field("who").asStr().unwrapOr("")
+            var res = json.object()
+            res.set("description", json.string("prompt-desc"))
+            var m = json.object()
+            m.set("role", json.string("user"))
+            var mc = json.object()
+            mc.set("type", json.string("text"))
+            mc.set("text", json.string(&("hi-" + who)))
+            m.set("content", mc)
+            var arr = json.emptyArray()
+            arr.push(m)
+            res.set("messages", arr)
+            sendLine(&rpcResult(&id, res))
+        } else {
+            sendLine(&rpcError(&id, -32601, "Method not found"))
+        }
+    }
+    if mode == "hang" {
+        // Ignore stdin EOF until killed by SIGTERM/SIGKILL.
+        while true {
+            let _s = task.sleep(500)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- mock HTTP / SSE MCP server
+
+type HttpMockState = record {
+    deleted: bool
+    stopped: bool
+    legacyFeed: sse.Feed
+    postSseFeed: sse.Feed
+}
+
+type HttpMockApp = value record {
+    sh: task.Shared[HttpMockState]
+}
+
+fn handleStreamableMcp(app: &HttpMockApp, rq: mut &hs.Request, w: mut &hs.Response): Result[Unit, hs.Error] {
+    if rq.method == "DELETE" {
+        let sid = rq.header("Mcp-Session-Id").unwrapOr("").clone()
+        if sid == "sess-123" {
+            app.sh.with(fn(s: mut &HttpMockState) { s.deleted = true })
+            w.status(204)
+            return w.text("")
+        }
+        w.status(400)
+        return w.text("missing session")
+    }
+    let body = try rq.text(65536)
+    let jOpt = json.parse(&body)
+    if jOpt.isErr() {
+        w.status(400)
+        return w.text("bad json")
+    }
+    let j = jOpt.unwrap()
+    let method = j.field("method").asStr().unwrapOr("")
+    let hasId = j.get("id").isSome() && !j.field("id").isNull()
+    if !hasId {
+        w.status(202)
+        return w.text("")
+    }
+    let id = j.field("id")
+    if method == "initialize" {
+        let auth = rq.header("Authorization").unwrapOr("").clone()
+        w.header("Mcp-Session-Id", "sess-123")
+        var res = json.object()
+        res.set("protocolVersion", json.string("2025-03-26"))
+        var si = json.object()
+        si.set("name", json.string("mock-http"))
+        si.set("version", json.string("2.0"))
+        res.set("serverInfo", si)
+        var caps = json.object()
+        var tc = json.object()
+        tc.set("listChanged", json.boolean(true))
+        caps.set("tools", tc)
+        res.set("capabilities", caps)
+        res.set("instructions", json.string(&auth))
+        return w.json(&json.write(&rpcResult(&id, res), &json.compact()))
+    }
+    let sid = rq.header("Mcp-Session-Id").unwrapOr("").clone()
+    if sid != "sess-123" {
+        w.status(400)
+        return w.text("missing Mcp-Session-Id")
+    }
+    if method == "tools/list" {
+        var res = json.object()
+        var arr = json.emptyArray()
+        for tn in ["h1", "h2"] {
+            var t = json.object()
+            t.set("name", json.string(tn))
+            var sc = json.object()
+            sc.set("type", json.string("object"))
+            t.set("inputSchema", sc)
+            arr.push(t)
+        }
+        res.set("tools", arr)
+        return w.json(&json.write(&rpcResult(&id, res), &json.compact()))
+    }
+    if method == "tools/call" {
+        // Respond using Streamable HTTP text/event-stream with a notification + response!
+        let arg = j.field("params").field("arguments").field("v").asStr().unwrapOr("")
+        try w.startEvents()
+        try w.event("message", &json.write(&rpcNotif("notifications/tools/list_changed"), &json.compact()))
+        var res = json.object()
+        var part = json.object()
+        part.set("type", json.string("text"))
+        part.set("text", json.string(&("http-ok:" + arg)))
+        var content = json.emptyArray()
+        content.push(part)
+        res.set("content", content)
+        return w.event("message", &json.write(&rpcResult(&id, res), &json.compact()))
+    }
+    w.status(400)
+    return w.text("unknown method")
+}
+
+// Legacy HTTP+SSE Server A: rejects POST /legacy with 405, serves GET /legacy with event: endpoint
+fn handleLegacyGet(app: &HttpMockApp, rq: mut &hs.Request, w: mut &hs.Response): Result[Unit, hs.Error] {
+    if rq.method != "GET" {
+        w.status(405)
+        return w.text("method not allowed")
+    }
+    var feed = sse.newFeed()
+    app.sh.with(fn(s: mut &HttpMockState) { feed = s.legacyFeed.share() })
+    var cur = feed.subscribe()
+    try w.startEvents()
+    try w.event("endpoint", "/legacy/msg?sid=leg1")
+    while true {
+        var stp = false
+        app.sh.with(fn(s: mut &HttpMockState) { stp = s.stopped })
+        if stp { return Ok(Unit{}) }
+        match cur.wait(100, here()) {
+            Ok(opt) {
+                match opt {
+                    Some(ev) { try w.event(&ev.name, &ev.data) }
+                    None {}
+                }
+            }
+            Err(_) { return Ok(Unit{}) }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn handleLegacyPost(app: &HttpMockApp, rq: mut &hs.Request, w: mut &hs.Response): Result[Unit, hs.Error] {
+    let body = try rq.text(65536)
+    let j = json.parse(&body).unwrap()
+    let method = j.field("method").asStr().unwrapOr("")
+    let hasId = j.get("id").isSome() && !j.field("id").isNull()
+    if !hasId {
+        w.status(202)
+        return w.text("")
+    }
+    let id = j.field("id")
+    var out = json.null()
+    if method == "initialize" {
+        var res = json.object()
+        res.set("protocolVersion", json.string("2024-11-05"))
+        var si = json.object()
+        si.set("name", json.string("mock-legacy"))
+        si.set("version", json.string("1.0"))
+        res.set("serverInfo", si)
+        var caps = json.object()
+        caps.set("tools", json.object())
+        res.set("capabilities", caps)
+        out = rpcResult(&id, res)
+    } else if method == "tools/list" {
+        var res = json.object()
+        var t = json.object()
+        t.set("name", json.string("lt1"))
+        var sc = json.object()
+        sc.set("type", json.string("object"))
+        t.set("inputSchema", sc)
+        var arr = json.emptyArray()
+        arr.push(t)
+        res.set("tools", arr)
+        out = rpcResult(&id, res)
+    } else if method == "tools/call" {
+        var res = json.object()
+        var part = json.object()
+        part.set("type", json.string("text"))
+        part.set("text", json.string("leg-ok"))
+        var arr = json.emptyArray()
+        arr.push(part)
+        res.set("content", arr)
+        out = rpcResult(&id, res)
+    }
+    var feed = sse.newFeed()
+    app.sh.with(fn(s: mut &HttpMockState) { feed = s.legacyFeed.share() })
+    feed.publish(sse.Event{id: "", name: "message", data: json.write(&out, &json.compact())})
+    w.status(202)
+    return w.text("")
+}
+
+// Legacy HTTP+SSE Server B: POST /post-sse responds directly with event: endpoint
+fn handlePostSseEndpoint(app: &HttpMockApp, rq: mut &hs.Request, w: mut &hs.Response): Result[Unit, hs.Error] {
+    let _body = try rq.text(65536)
+    var feed = sse.newFeed()
+    app.sh.with(fn(s: mut &HttpMockState) { feed = s.postSseFeed.share() })
+    var cur = feed.subscribe()
+    try w.startEvents()
+    try w.event("endpoint", "/post-sse/msg?sid=leg2")
+    while true {
+        var stp = false
+        app.sh.with(fn(s: mut &HttpMockState) { stp = s.stopped })
+        if stp { return Ok(Unit{}) }
+        match cur.wait(100, here()) {
+            Ok(opt) {
+                match opt {
+                    Some(ev) { try w.event(&ev.name, &ev.data) }
+                    None {}
+                }
+            }
+            Err(_) { return Ok(Unit{}) }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn handlePostSseMsg(app: &HttpMockApp, rq: mut &hs.Request, w: mut &hs.Response): Result[Unit, hs.Error] {
+    let body = try rq.text(65536)
+    let j = json.parse(&body).unwrap()
+    let method = j.field("method").asStr().unwrapOr("")
+    let hasId = j.get("id").isSome() && !j.field("id").isNull()
+    if !hasId {
+        w.status(202)
+        return w.text("")
+    }
+    let id = j.field("id")
+    var out = json.null()
+    if method == "initialize" {
+        var res = json.object()
+        res.set("protocolVersion", json.string("2024-11-05"))
+        var si = json.object()
+        si.set("name", json.string("mock-post-sse"))
+        si.set("version", json.string("1.0"))
+        res.set("serverInfo", si)
+        var caps = json.object()
+        caps.set("tools", json.object())
+        res.set("capabilities", caps)
+        out = rpcResult(&id, res)
+    } else if method == "tools/list" {
+        var res = json.object()
+        var t = json.object()
+        t.set("name", json.string("pt1"))
+        var sc = json.object()
+        sc.set("type", json.string("object"))
+        t.set("inputSchema", sc)
+        var arr = json.emptyArray()
+        arr.push(t)
+        res.set("tools", arr)
+        out = rpcResult(&id, res)
+    } else if method == "tools/call" {
+        var res = json.object()
+        var part = json.object()
+        part.set("type", json.string("text"))
+        part.set("text", json.string("psse-ok"))
+        var arr = json.emptyArray()
+        arr.push(part)
+        res.set("content", arr)
+        out = rpcResult(&id, res)
+    }
+    var feed = sse.newFeed()
+    app.sh.with(fn(s: mut &HttpMockState) { feed = s.postSseFeed.share() })
+    feed.publish(sse.Event{id: "", name: "message", data: json.write(&out, &json.compact())})
+    w.status(202)
+    return w.text("")
+}
+
+fn handleMockStop(app: &HttpMockApp, rq: mut &hs.Request, w: mut &hs.Response): Result[Unit, hs.Error] {
+    app.sh.with(fn(s: mut &HttpMockState) { s.stopped = true })
+    return sr.stop(app, rq, w)
+}
+
+fn mockRoutes(): hs.Router[HttpMockApp] {
+    var r = hs.router[HttpMockApp]()
+    r.handle("POST /mcp", handleStreamableMcp)
+    r.handle("DELETE /mcp", handleStreamableMcp)
+    r.handle("GET /legacy", handleLegacyGet)
+    r.handle("POST /legacy", handleLegacyGet)
+    r.handle("POST /legacy/msg", handleLegacyPost)
+    r.handle("POST /post-sse", handlePostSseEndpoint)
+    r.handle("POST /post-sse/msg", handlePostSseMsg)
+    r.handle("POST /stop", handleMockStop)
+    return r
+}
+
+// ---------------------------------------------------------------- tests
+
+fn testStdio(exe: &str) {
+    let cancelFile = os.tempDir() + $"/lxa-mcp-cancel-{os.pid()}"
+    let _rm = io.write(&cancelFile, "")
+
+    task.scope(fn(s: mut &task.Scope) {
+        let c = lxa_mcp.connectStdio(mut &s, lxa_mcp.StdioOptions{
+            name: "mock",
+            command: exe.clone(),
+            args: ["--mock-stdio", "normal"],
+            cwd: "",
+            env: [lxa_config.McpResolvedEntry{key: "LXA_MCP_CANCEL_FILE", value: cancelFile.clone()}],
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 5000},
+            roots: [],
+        }).unwrap()
+
+        let si = c.serverInfo()
+        println($"stdio info: {si.name}/{si.version} proto={c.protocolVersion()} inst={c.instructions()}")
+
+        let tools = c.listTools().unwrap()
+        var tnames: []str = []
+        for t in &tools { append(mut &tnames, t.name.clone()) }
+        var joined = ""
+        for i in 0..len(tnames) {
+            if i > 0 { joined += ", " }
+            joined += tnames[i]
+        }
+        let spec0 = tools[0].toToolSpec("mock")
+        println($"stdio tools: {len(tools)} -> [{joined}] spec={spec0.name}")
+
+        var callArgs = json.object()
+        callArgs.set("msg", json.string("hello-mcp"))
+        let res1 = c.callTool("t1", &callArgs).unwrap()
+        let sn = match &res1.structured {
+            Some(sc) { sc.field("n").asInt().unwrapOr(0) }
+            None { 0 }
+        }
+        println($"stdio call ok: {res1.text()} | structured={sn} | isErr={res1.isError}")
+
+        let resErr = c.callTool("t_err", &json.object()).unwrap()
+        println($"stdio call err: isErr={resErr.isError} text={resErr.text()}")
+
+        let resources = c.listResources().unwrap()
+        let tpls = c.listResourceTemplates().unwrap()
+        let readRes = c.readResource("mem://readme").unwrap()
+        var rText = ""
+        var rBlob = ""
+        for it in &readRes.contents {
+            match it {
+                lxa_mcp.ResourceContentItem.Text(_, txt, _) { rText = txt.clone() }
+                lxa_mcp.ResourceContentItem.Blob(_, blb, _) { rBlob = blb.clone() }
+            }
+        }
+        println($"stdio resources: {len(resources)} tpl={len(tpls)} read_text={rText} read_blob={rBlob}")
+
+        let prompts = c.listPrompts().unwrap()
+        var pargs = json.object()
+        pargs.set("who", json.string("alice"))
+        let gotPrompt = c.getPrompt("greet", &pargs).unwrap()
+        var pMsg = ""
+        if len(gotPrompt.messages) > 0 {
+            let m = &gotPrompt.messages[0]
+            var txt = ""
+            match &m.content[0] {
+                lxa_mcp.ContentPart.Text(txtVal) { txt = txtVal.clone() }
+                else {}
+            }
+            pMsg = $"{m.role}:{txt}"
+        }
+        println($"stdio prompts: {len(prompts)} get={gotPrompt.description}:{pMsg}")
+
+        // Notifications
+        let nCounts = task.shared([0, 0, 0])
+        let nSh = nCounts.share()
+        c.onNotification(box fn(n: &lxa_mcp.Notification) {
+            nSh.with(fn(arr: mut &[]int) {
+                match n {
+                    lxa_mcp.Notification.ToolsListChanged { arr[0] += 1 }
+                    lxa_mcp.Notification.ResourcesListChanged { arr[1] += 1 }
+                    lxa_mcp.Notification.PromptsListChanged { arr[2] += 1 }
+                    else {}
+                }
+            })
+        })
+        let _rn = c.callTool("t_notify", &json.object()).unwrap()
+        var n0 = 0
+        var n1 = 0
+        var n2 = 0
+        nCounts.with(fn(arr: mut &[]int) { n0 = arr[0]; n1 = arr[1]; n2 = arr[2] })
+        println($"stdio notifs: tools={n0} resources={n1} prompts={n2}")
+
+        // Malformed frame followed by ping
+        let sawProtoErr = task.shared(false)
+        let eSh = sawProtoErr.share()
+        c.onError(box fn(e: &lxa_mcp.McpError) {
+            if e.kind == lxa_mcp.ErrorKind.Protocol {
+                eSh.with(fn(b: mut &bool) { b = true })
+            }
+        })
+        let _rmal = c.callTool("t_malformed", &json.object()).unwrap()
+        let pingOk = c.ping().isOk()
+        var gotMal = false
+        sawProtoErr.with(fn(b: mut &bool) { gotMal = b })
+        println($"stdio malformed: captured protocol err={gotMal} | ping after={pingOk}")
+
+        // Timeout + notifications/cancelled
+        let tRes = c.callToolWithTimeout("t_hang", &json.object(), 100)
+        let _sleep = task.sleep(50)
+        let cSaw = strings.contains(&(io.read(&cancelFile).unwrapOr("")), "cancelled")
+        println($"stdio timeout: kind={tRes.unwrapErr().kind.toStr()} cancelled_seen={cSaw}")
+
+        c.close()
+    })
+
+    // Capability gating
+    task.scope(fn(s: mut &task.Scope) {
+        let c = lxa_mcp.connectStdio(mut &s, lxa_mcp.StdioOptions{
+            name: "gated",
+            command: exe.clone(),
+            args: ["--mock-stdio", "gated"],
+            cwd: "",
+            env: [],
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 5000},
+            roots: [],
+        }).unwrap()
+        println($"stdio gated: tools={len(c.listTools().unwrap())} resources={len(c.listResources().unwrap())} prompts={len(c.listPrompts().unwrap())}")
+        c.close()
+    })
+
+    // Protocol version fallback compatibility
+    task.scope(fn(s: mut &task.Scope) {
+        let c = lxa_mcp.connectStdio(mut &s, lxa_mcp.StdioOptions{
+            name: "fallback",
+            command: exe.clone(),
+            args: ["--mock-stdio", "fallback"],
+            cwd: "",
+            env: [],
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 5000},
+            roots: [],
+        }).unwrap()
+        println($"stdio fallback: proto={c.protocolVersion()}")
+        c.close()
+    })
+
+    // Crash during call -> stderr capture
+    task.scope(fn(s: mut &task.Scope) {
+        let c = lxa_mcp.connectStdio(mut &s, lxa_mcp.StdioOptions{
+            name: "crash",
+            command: exe.clone(),
+            args: ["--mock-stdio", "normal"],
+            cwd: "",
+            env: [],
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 5000},
+            roots: [],
+        }).unwrap()
+        let err = c.callTool("t_crash_next", &json.object()).unwrapErr()
+        println($"stdio crash: kind={err.kind.toStr()} stderr_ok={strings.contains(&err.stderr, "stderr-tail-diagnostic")}")
+        c.close()
+    })
+
+    // Hang on stdin EOF -> SIGTERM/SIGKILL graceful close
+    task.scope(fn(s: mut &task.Scope) {
+        let c = lxa_mcp.connectStdio(mut &s, lxa_mcp.StdioOptions{
+            name: "hang",
+            command: exe.clone(),
+            args: ["--mock-stdio", "hang"],
+            cwd: "",
+            env: [],
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 5000},
+            roots: [],
+        }).unwrap()
+        c.close()
+        println("stdio hang close: closed")
+    })
+}
+
+fn testHttp() {
+    let sh = task.shared(HttpMockState{deleted: false, stopped: false, legacyFeed: sse.newFeed(), postSseFeed: sse.newFeed()})
+    task.scope(fn(s: mut &task.Scope) {
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let addr = ln.localAddr()
+        let srv = s.start(sr.serveJob[HttpMockApp], sr.Job[HttpMockApp]{ln: ln, app: HttpMockApp{sh: sh.share()}, r: mockRoutes(), cfg: sr.config()})
+
+        // 1. Streamable HTTP (JSON + SSE response + Mcp-Session-Id + DELETE)
+        let c1 = lxa_mcp.connectHttp(mut &s, lxa_mcp.HttpOptions{
+            name: "http-srv",
+            url: "http://" + addr + "/mcp",
+            headers: [lxa_config.McpResolvedEntry{key: "Authorization", value: "Bearer tok-http"}],
+            proxy: "",
+            caFile: "",
+            insecureSkipVerify: false,
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 5000},
+            roots: [],
+        }).unwrap()
+        let notifCount = task.shared(0)
+        let nSh = notifCount.share()
+        c1.onNotification(box fn(n: &lxa_mcp.Notification) {
+            match n {
+                lxa_mcp.Notification.ToolsListChanged { nSh.with(fn(x: mut &int) { x += 1 }) }
+                else {}
+            }
+        })
+        let tools1 = c1.listTools().unwrap()
+        var args1 = json.object()
+        args1.set("v", json.string("x"))
+        let res1 = c1.callTool("h1", &args1).unwrap()
+        let si1 = c1.serverInfo()
+        println($"http streamable: info={si1.name}/{si1.version} sid={c1.sessionId()} hdr={c1.instructions()} tools={len(tools1)} call={res1.text()}")
+        var nc = 0
+        notifCount.with(fn(x: mut &int) { nc = x })
+        println($"http notifs: tools={nc}")
+        c1.close()
+        var del = false
+        sh.with(fn(st: mut &HttpMockState) { del = st.deleted })
+        println($"http delete: {del}")
+
+        // 2. Legacy HTTP+SSE fallback (POST 405 -> GET -> event: endpoint)
+        let c2 = lxa_mcp.connectHttp(mut &s, lxa_mcp.HttpOptions{
+            name: "legacy-get",
+            url: "http://" + addr + "/legacy",
+            headers: [],
+            proxy: "",
+            caFile: "",
+            insecureSkipVerify: false,
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 5000},
+            roots: [],
+        }).unwrap()
+        let tools2 = c2.listTools().unwrap()
+        let res2 = c2.callTool("lt1", &json.object()).unwrap()
+        let si2 = c2.serverInfo()
+        println($"http legacy get sse: info={si2.name}/{si2.version} tools={len(tools2)} call={res2.text()}")
+        c2.close()
+
+        // 3. Legacy HTTP+SSE fallback (POST returns SSE event: endpoint)
+        let c3 = lxa_mcp.connectHttp(mut &s, lxa_mcp.HttpOptions{
+            name: "legacy-post",
+            url: "http://" + addr + "/post-sse",
+            headers: [],
+            proxy: "",
+            caFile: "",
+            insecureSkipVerify: false,
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 5000},
+            roots: [],
+        }).unwrap()
+        let tools3 = c3.listTools().unwrap()
+        let res3 = c3.callTool("pt1", &json.object()).unwrap()
+        let si3 = c3.serverInfo()
+        println($"http legacy post sse: info={si3.name}/{si3.version} tools={len(tools3)} call={res3.text()}")
+        c3.close()
+
+        // Stop mock HTTP server
+        let _r = lxa_mcp.connectHttp(mut &s, lxa_mcp.HttpOptions{
+            name: "stop",
+            url: "http://" + addr + "/stop",
+            headers: [],
+            proxy: "",
+            caFile: "",
+            insecureSkipVerify: false,
+            timeout: lxa_config.McpTimeout{startupMs: 1000, catalogMs: 1000, callMs: 1000},
+            roots: [],
+        })
+        let _w = srv.wait()
+    })
+}
+
+fn testConfigConnect(exe: &str) {
+    let sh = task.shared(HttpMockState{deleted: false, stopped: false, legacyFeed: sse.newFeed(), postSseFeed: sse.newFeed()})
+    os.setEnv("LXA_MCP_BRIDGE_TOK", "Bearer bridge-tok").unwrap()
+    task.scope(fn(s: mut &task.Scope) {
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let addr = ln.localAddr()
+        let srv = s.start(sr.serveJob[HttpMockApp], sr.Job[HttpMockApp]{ln: ln, app: HttpMockApp{sh: sh.share()}, r: mockRoutes(), cfg: sr.config()})
+
+        let y = "mcp:\n" +
+            "  loc:\n" +
+            "    command: [\"" + exe + "\", \"--mock-stdio\", \"normal\"]\n" +
+            "    env: { E: \"v\" }\n" +
+            "  rem:\n" +
+            "    url: \"http://" + addr + "/mcp\"\n" +
+            "    headers: { Authorization: \"{env:LXA_MCP_BRIDGE_TOK}\" }\n" +
+            "  off:\n" +
+            "    command: [\"" + exe + "\"]\n" +
+            "    enabled: false\n"
+        let cfg = lxa_config.parseText(&y).unwrap()
+        let cl = lxa_mcp.connect(mut &s, cfg.mcpServer("loc").unwrap(), "").unwrap()
+        let cr = lxa_mcp.connect(mut &s, cfg.mcpServer("rem").unwrap(), "").unwrap()
+        let cd = lxa_mcp.connect(mut &s, cfg.mcpServer("off").unwrap(), "").unwrapErr()
+        println($"config connect: local={cl.serverInfo().name} remote={cr.serverInfo().name} disabled={cd.kind.toStr()}")
+        cl.close()
+        cr.close()
+
+        let _r = lxa_mcp.connectHttp(mut &s, lxa_mcp.HttpOptions{
+            name: "stop",
+            url: "http://" + addr + "/stop",
+            headers: [],
+            proxy: "",
+            caFile: "",
+            insecureSkipVerify: false,
+            timeout: lxa_config.McpTimeout{startupMs: 1000, catalogMs: 1000, callMs: 1000},
+            roots: [],
+        })
+        let _w = srv.wait()
+    })
+}
+
+fn main() {
+    let args = os.arguments()
+    if len(args) >= 2 && args[0] == "--mock-stdio" {
+        runMockStdio(&args[1])
+        return
+    }
+    println("sanitize: " + lxa_mcp.toolName("my.srv/1", "get:user info"))
+    let exe = os.argv()[0].clone()
+    testStdio(&exe)
+    testHttp()
+    testConfigConnect(&exe)
+}
