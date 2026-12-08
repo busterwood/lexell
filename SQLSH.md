@@ -1,0 +1,192 @@
+# sqlsh
+
+**An in-process SQL shell for Linux — `/proc`, filesystems, file contents, and commands in one ~956 KB executable.**
+
+`sqlsh` is a single-binary SQL shell written in [Lexell](README.md) for composing queries across Linux process state, directory trees, and structured or line-oriented files without `cat | grep | awk | sort | sed` text-parsing pipelines or a client-server daemon.
+
+* **In-process, no daemon.** Runs directly in your terminal with `cd`, `pwd`, `!cmd`, and sub-10 ms startup; queries execute in memory over typed values (`int`, `float`, `bool`, `text`, `NULL`).
+* **`FROM`-first and flexible `SELECT`.** Put `SELECT` at the start (classic SQL), in the middle (`FROM ... SELECT ... WHERE ...`), at the end (`FROM ... WHERE ... ORDER BY ... LIMIT ... SELECT ...`), or omit `SELECT` completely for `SELECT *`.
+* **Built-in Linux & file sources.** Query `/proc` (`processes`, `threads`, `open_files`, `env`, `meminfo`, `cpu_stat`, `loadavg`, `mounts`, `sockets`), `/etc` (`users`, `groups`), directory walks (`ls`, `files`), file contents (`lines`, `grep`, `read_text`, `read_csv`, `read_json`, `read_jsonl`), `exec(cmd)`, and `stdin()`.
+* **Composable SQL.** Supports `WITH` and `WITH RECURSIVE` CTEs, `LET` session tables, `INNER` / `LEFT` / `CROSS` joins, correlated lateral table functions (`JOIN open_files(p.pid)`), `GROUP BY` / `HAVING`, `DISTINCT`, `UNION [ALL]`, subqueries, and regex (`~`, `~*`).
+
+---
+
+## Quick start
+
+From the repository root:
+
+```sh
+lexell/compiler/out/lxlc lexell/cmd/sqlsh.lxl -O -o lexell/cmd/out/sqlsh
+
+# Interactive REPL
+./lexell/cmd/out/sqlsh
+
+# One-shot query
+./lexell/cmd/out/sqlsh -c "FROM files('lexell/cmd', 1) WHERE ext = 'lxl' ORDER BY size DESC LIMIT 8 SELECT name, human_bytes(size) AS size, perm"
+
+# Query passed via stdin
+./lexell/cmd/out/sqlsh <<'EOF'
+FROM meminfo
+WHERE key IN ('MemTotal', 'MemAvailable')
+ORDER BY kb DESC
+SELECT key, human_bytes(bytes) AS size
+EOF
+```
+
+---
+
+## A tour
+
+### Finding and sorting files without `find | xargs stat | sort -h`
+
+`FROM`-first queries let you filter and sort first, then append `SELECT` at the end once you know which columns you want (or leave `SELECT` off entirely for `SELECT *`):
+
+![Interactive sqlsh session listing the largest .lxl files in lexell/cmd using FROM-first syntax and human_bytes](lexell/docs/sqlsh/sqlsh-files.png)
+
+In the interactive REPL, lines ending in `\` or with unclosed `(` / quotes continue onto `...>`, and complete single-line queries run immediately on Enter without a trailing `;`.
+
+### Inspecting `/proc` with middle-`SELECT` alias visibility
+
+`SELECT` can also sit right after `FROM` so computed aliases (like `rss_mb`) are immediately visible to `WHERE` and `ORDER BY`:
+
+![Interactive sqlsh session querying proc.processes and proc.meminfo](lexell/docs/sqlsh/sqlsh-proc.png)
+
+### Cross-file `grep` with CTEs (`WITH`)
+
+`grep(path_or_glob, regex)` searches across files, directories, or `**` globs, and `WITH` CTEs let you aggregate or join results without temporary files:
+
+![Interactive sqlsh session counting public functions across sqlsh*.lxl using grep and a WITH CTE](lexell/docs/sqlsh/sqlsh-grep-cte.png)
+
+### Session variables (`LET`), `\vars`, and expanded display (`\x`)
+
+Save intermediate results across prompts with `LET`, inspect them with `\vars`, and toggle vertical record display with `\x`:
+
+![Interactive sqlsh session saving a LET variable, listing \vars, and toggling \x expanded mode](lexell/docs/sqlsh/sqlsh-repl-let.png)
+
+---
+
+## Replacing Unix text pipelines
+
+| Task | Traditional pipeline | `sqlsh` |
+|---|---|---|
+| Top 10 processes by RSS | `ps -eo pid,user,rss,comm --sort=-rss \| head -11` | `FROM processes ORDER BY rss_bytes DESC LIMIT 10 SELECT pid, user, human_bytes(rss_bytes) AS rss, comm` |
+| Open log files per process | `lsof \| awk '$9 ~ /^\/var\/log/ ...'` | `FROM processes p JOIN open_files(p.pid) fd ON true WHERE fd.path LIKE '/var/log/%' SELECT p.pid, p.comm, fd.fd, fd.path` |
+| Listening TCP sockets | `ss -tlnp \| awk ...` | `FROM sockets WHERE proto LIKE 'tcp%' AND state = 'LISTEN' ORDER BY local_port SELECT proto, local_addr, local_port, uid` |
+| Files > 10 MiB under `/var/log` | `find /var/log -type f -size +10M -exec ls -lh {} +` | `FROM files('/var/log') WHERE kind = 'file' AND size > mb(10) ORDER BY size DESC SELECT path, human_bytes(size) AS size` |
+| Grep across code with per-file counts | `grep -rnE '^pub fn ' lexell/cmd \| cut -d: -f1 \| sort \| uniq -c` | `FROM grep('lexell/cmd/*.lxl', '^pub fn ') GROUP BY path ORDER BY n DESC SELECT basename(path) AS file, count(*) AS n` |
+| Filter piped text | `cat app.log \| grep -n ERROR` | `cat app.log \| sqlsh -c "FROM stdin() WHERE line ~ 'ERROR' SELECT line_no, line"` |
+| Join CSV with JSON | Python / `awk` / `jq` script | `FROM read_csv('people.csv') p LEFT JOIN read_json('depts.json') d ON p.dept = d.dept SELECT p.name, d.floor` |
+
+---
+
+## Flexible `SELECT` syntax
+
+Within a query block, `FROM` (plus any `JOIN`s) stays together as the source clause, and `SELECT` can go anywhere around the remaining clauses (`WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`):
+
+```sql
+-- 1. Classic SQL
+SELECT name, size FROM ls('.') WHERE kind = 'file' ORDER BY size DESC LIMIT 5
+
+-- 2. SELECT omitted (implicit SELECT *)
+FROM ls('.') WHERE kind = 'file' ORDER BY size DESC LIMIT 5
+
+-- 3. SELECT in the middle (aliases like kb are visible in WHERE and ORDER BY)
+FROM ls('.') SELECT name, size / 1024 AS kb WHERE kb > 10 ORDER BY kb DESC
+
+-- 4. SELECT at the end (ORDER BY can still sort on unprojected columns like size)
+FROM ls('.') WHERE kind = 'file' ORDER BY size DESC LIMIT 5 SELECT name, perm
+```
+
+At most one `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, and `OFFSET` is allowed per query block.
+
+---
+
+## Built-in tables and functions
+
+Unqualified aliases (`processes`, `ls`, `files`, `grep`, `lines`, `sockets`, `meminfo`, etc.) work in `FROM` without typing the schema prefix. Run `SHOW TABLES` or `\tables` inside `sqlsh` for the live catalog.
+
+### `/proc` and system tables
+
+| Table / Function | Columns | Notes |
+|---|---|---|
+| `proc.processes` (`processes`, `ps`) | `pid, ppid, uid, user, state, threads, priority, nice, virt_bytes, rss_bytes, shr_bytes, utime, stime, comm, cmdline, is_kthread` | Running processes (pushes down `WHERE pid = N`) |
+| `proc.threads` (`threads`) | `pid, tgid, ppid, uid, user, state, threads, priority, nice, virt_bytes, rss_bytes, shr_bytes, utime, stime, comm, cmdline, is_thread, is_kthread` | All processes and threads |
+| `proc.open_files([pid])` (`open_files`, `lsof`) | `pid, fd, path, kind` | Open fds via `/proc/<pid>/fd` (pushes down `WHERE pid = N`) |
+| `proc.env([pid])` | `pid, name, value` | Process environment from `/proc/<pid>/environ` |
+| `proc.meminfo` (`meminfo`) | `key, kb, bytes` | `/proc/meminfo` |
+| `proc.cpu_stat` (`cpu_stat`) | `cpu, user, nice, system, idle, iowait, irq, softirq, steal, guest` | Cumulative jiffy counters from `/proc/stat` |
+| `proc.loadavg` (`loadavg`) | `one, five, fifteen, running, entities` | `/proc/loadavg` |
+| `proc.mounts` (`mounts`) | `device, mountpoint, fstype, options, dump_freq, pass_no` | `/proc/mounts` |
+| `proc.sockets` (`sockets`, `ss`) | `proto, state, local_addr, local_port, remote_addr, remote_port, uid, inode, path` | `/proc/net/{tcp,tcp6,udp,udp6,unix}` |
+| `sys.users` (`users`) | `username, uid, gid, gecos, home, shell` | `/etc/passwd` |
+| `sys.groups` (`groups`) | `name, gid, members` | `/etc/group` |
+| `sys.env` (`env`) | `name, value` | Current shell environment |
+| `sys.tables` (`tables`) | `schema_name, table_name, kind, columns, description` | Built-in catalog |
+
+### Filesystem, file contents, and shell bridges
+
+| Table / Function | Columns | Notes |
+|---|---|---|
+| `fs.ls([path])` (`ls`) | `name, path, kind, size, mtime, mode, perm, uid, gid, ino, nlink, ext` | Non-recursive listing (defaults to `.`) |
+| `fs.files([root [, max_depth]])` (`files`) | `name, path, dir, ext, kind, size, mtime, mode, perm, uid, gid, ino, nlink` | Recursive walk (defaults to `.`, skips unreadable dirs) |
+| `fs.lines(path)` (`lines`) | `path, line_no, line` | Lines of a text file |
+| `fs.grep(path_or_glob, pattern)` (`grep`) | `path, line_no, line` | Regex search across a file, directory, or `**` glob |
+| `fs.read_text(path)` (`read_text`) | `path, size, content` | Whole file content as text |
+| `fs.read_csv(path [, delim])` (`read_csv`) | *header columns* | CSV / `.tsv` parsed via header row |
+| `fs.read_json(path)` (`read_json`) | *inferred keys* | JSON object or array of objects |
+| `fs.read_jsonl(path)` (`read_jsonl`) | *inferred keys* | Newline-delimited JSON |
+| `sh.exec(cmd)` (`exec`) | `line_no, line` | Stdout lines from `/bin/sh -c cmd` |
+| `sh.stdin()` (`stdin`) | `line_no, line` | Lines from piped standard input |
+
+### Scalar and aggregate functions
+
+* **Aggregates:** `count(*)`, `count(x)`, `count(DISTINCT x)`, `sum`, `avg`, `min`, `max`, `string_agg` / `group_concat`.
+* **Strings & regex:** `lower`, `upper`, `trim`, `ltrim`, `rtrim`, `length`, `octet_length`, `substr` / `substring`, `replace`, `split_part`, `concat`, `contains`, `starts_with`, `ends_with`, `regexp_extract`, `regexp_replace`, plus `LIKE`, `ILIKE`, `~`, `~*`, `!~`, `!~*`.
+* **Paths, sizes & time:** `basename`, `dirname`, `ext`, `human_bytes`, `kb`, `mb`, `gb`, `now()`, `strftime(epoch [, fmt])`.
+* **JSON, math & null handling:** `json_get(str, key...)`, `json_type(str)`, `abs`, `floor`, `ceil`, `round`, `coalesce`, `ifnull`, `nullif`, `iif`, `typeof`, `to_int`, `to_float`, `to_str`, `CAST(x AS type)`, `x::type`.
+
+---
+
+## CLI options and interactive commands
+
+### Command-line flags
+
+* `-c`, `--command SQL` — Execute `;`-separated SQL statements and exit (can be repeated)
+* `-f`, `--file FILE` — Execute SQL statements from a file and exit
+* `-F`, `--format FMT` — `unicode` (default), `aligned`, `csv`, `tsv`, `json`, `jsonl`, `unaligned`, `html`
+* `-x`, `--expanded` — Vertical record display
+* `-H`, `--no-header` / `-t` — Omit headers and row-count footer
+* `-q`, `--quiet` — Omit row-count footer and `LET` status messages
+* `--timing` — Print query execution time
+* `-h`, `--help` — Show usage
+
+When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads SQL statements from stdin. When `-c` or `-f` *is* given and stdin is piped, stdin is exposed as `stdin()`.
+
+### Interactive REPL commands
+
+* `cd [DIR]`, `pwd`, `! <shell command>` — Navigate directories or shell out to `/bin/sh`
+* `\tables` / `\dt` / `SHOW TABLES` — List built-in tables and functions
+* `\d <name>` / `DESCRIBE <name>` — Describe a built-in source or session `LET` variable
+* `\vars` — List session `LET` variables
+* `\format <fmt>`, `\x`, `\timing`, `help` / `?`, `exit` / `quit` / `\q`
+
+---
+
+## Scope and relationship to BusyBox
+
+`sqlsh` is **not** a replacement for POSIX `ash` scripts, file-mutating coreutils (`cp`, `mv`, `rm`, `chmod`, `kill`, `tar`), or constant-memory multi-gigabyte byte-stream processing (`tail -f`, streaming `grep`/`awk` over 50 GB logs):
+
+* `sqlsh` is strictly **read-only** on `/proc` and the filesystem.
+* Query inputs currently materialize `TableData` rows in memory rather than streaming indefinitely; `fs.files()` calls `lstat()` per visited entry (with `LIMIT` early-out when ungrouped/unsorted), and `fs.grep()` reads lines per file up to its walk bounds.
+
+Where `sqlsh` shines is interactive diagnostics, ad-hoc reporting, and structured composition — joining live `/proc`, directory trees, logs, CSV, and JSON in one place — alongside [BusyBox](lexell/busybox/README.md) (`exec(...)`, `stdin()`, `!cmd`).
+
+---
+
+## Testing
+
+```sh
+python3 lexell/cmd/sqlsh_gate.py
+```
+
+The gate suite ([sqlsh_gate.py](/home/chris/Work/lexell/lexell/cmd/sqlsh_gate.py)) builds `sqlsh` natively with `-O` and runs every test with `LXL_CHECK=1` leak detection enabled.

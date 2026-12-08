@@ -216,6 +216,10 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 [lxa](LXA.md) is a terminal coding agent in the style of OpenCode, written in Lexell as one 3 MB executable. It has subagents you can watch and walk into, a summary view of the work, sessions that resume with their subagents where they were, and history search beyond compaction. It stays under 50 MB in normal use and under 100 MB with twenty subagents at once. [LXA.md](LXA.md) describes it, with its memory measurements.
 
+## sqlsh
+
+[sqlsh](SQLSH.md) is an in-process SQL shell for Linux in one ~956 KB executable. It queries `/proc`, filesystems, file contents (`lines`, `grep`, CSV, JSON, JSONL), and command outputs using `FROM`-first SQL with flexible `SELECT` placement, CTEs, and joins instead of text pipelines. [SQLSH.md](SQLSH.md) covers the syntax, examples, and built-in sources.
+
 ## Why I built Lexell
 
 I’ve been writing software professionally since the 1990s. I remember how fast Turbo Pascal felt. I followed Niklaus Wirth’s work from Pascal to Oberon because I admired his insistence on simplicity. Years later, Rust got me interested in checked ownership, though on my laptop the toolchain felt larger and slower than I wanted. Then I came across [group borrowing](https://verdagon.dev/blog/valen-group-borrowing) on Hacker News. I wondered whether I could get that quick edit–compile–run loop back in a language with braces, a small compiler and borrow checking without lifetime annotations.
@@ -251,6 +255,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [Pure-Lexell TLS & cryptography](lexell/design/crypto-tls.md) | Provenance (Go 1.27 / MIT Fiat-Crypto / BearSSL GHASH), RFC/Wycheproof/x509-limbo/Go/OpenSSL test & interop coverage, and security caveats. |
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
+| [sqlsh](SQLSH.md) | The in-process SQL shell for Linux (`/proc`, filesystem, files, and commands). |
 | [Lexell performance](PERFORMANCE.md) and [native versus C](lexell/design/native-vs-c.md) | Language, library, HTTP server, and CLI measurements, caveats, and the two backends. |
 | [Windows x64 (experimental)](lexell/design/win64.md) | Experimental `--target win64` PE32+ cross-compilation from Linux, Wine suite status, and known gaps. |
 | [Repository guide](lexell/README.md) and [project history](HISTORY.md) | The source tree, test suites and how the project evolved. |
