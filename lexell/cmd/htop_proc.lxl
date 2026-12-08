@@ -4,13 +4,20 @@
 // Kept free of terminal I/O so every calculation and state transition can be
 // tested deterministically offscreen with synthetic /proc fixtures.
 import "collections"
-import "fs"
 import "io"
 import "strings"
 
 // ---------------------------------------------------------------- constants
 
 pub const PF_KTHREAD = 0x00200000
+
+// Direct /proc syscalls avoiding io.read / fs.list heap allocations on every poll.
+extern "c" fn procOpen(path: &str, how: int): int as "lxl_open"
+extern "c" fn procRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn procClose(fd: i32): i32 as "close"
+extern "c" fn procDirOpen(path: &str): int as "lxllib_dir_open"
+extern "c" fn procDirRead(fd: int, buf: mut &[byte], n: int): int as "lxllib_dir_read"
+extern "c" fn procStatInto(path: &str, follow: int, out: mut &[int]): int as "lxllib_stat_into"
 
 // ---------------------------------------------------------------- types
 
@@ -390,7 +397,7 @@ pub fn parsePasswd(text: &str): FastMap[int, str] {
 }
 
 // Parses NUL-separated /proc/[pid]/cmdline bytes into a single space-joined string.
-pub fn parseCmdline(raw: &str): str {
+fn parseCmdlineBytes(raw: &[byte]): str {
     var out = ""
     var inArg = false
     for i in 0..len(raw) {
@@ -411,6 +418,11 @@ pub fn parseCmdline(raw: &str): str {
     return strings.trimRight(&out)
 }
 
+pub fn parseCmdline(raw: &str): str {
+    let bs = strToBytes(raw)
+    return parseCmdlineBytes(&bs)
+}
+
 // Extracts real UID from /proc/[pid]/status ("Uid:\t1000\t1000..."), or -1 if absent.
 pub fn parseStatusUid(text: &str): int {
     for line in strings.lines(text) {
@@ -423,59 +435,157 @@ pub fn parseStatusUid(text: &str): int {
     return -1
 }
 
-// Parses /proc/[pid]/statm ("size resident shared ...").
-pub fn parseStatm(text: &str, pageSizeKb: int): StatmInfo {
-    let fs = strings.fields(text)
-    if len(fs) < 3 { return StatmInfo{virtKb: 0, resKb: 0, shrKb: 0} }
-    let sz = strings.parseIntOpt(fs[0]).unwrapOr(0) * pageSizeKb
-    let res = strings.parseIntOpt(fs[1]).unwrapOr(0) * pageSizeKb
-    let shr = strings.parseIntOpt(fs[2]).unwrapOr(0) * pageSizeKb
+fn isSpaceByte(b: byte): bool {
+    return b == byte(' ') || b == byte('\t') || b == byte('\n') || b == byte('\r')
+}
+
+fn skipWsBytes(b: &[byte], n: int, start: int): int {
+    var i = start
+    while i < n && isSpaceByte(b[i]) { i += 1 }
+    return i
+}
+
+fn tokenEndBytes(b: &[byte], n: int, start: int): int {
+    var i = start
+    while i < n && !isSpaceByte(b[i]) { i += 1 }
+    return i
+}
+
+fn parseIntSpan(b: &[byte], start: int, end: int, fallback: int): int {
+    if start >= end { return fallback }
+    var i = start
+    var neg = false
+    if b[i] == byte('-') {
+        neg = true
+        i += 1
+        if i >= end { return fallback }
+    } else if b[i] == byte('+') {
+        i += 1
+        if i >= end { return fallback }
+    }
+    var acc = 0
+    while i < end {
+        let ch = b[i]
+        if ch < byte('0') || ch > byte('9') { return fallback }
+        acc = acc * 10 + int(ch - byte('0'))
+        i += 1
+    }
+    return if neg { -acc } else { acc }
+}
+
+// Parses /proc/[pid]/statm ("size resident shared ...") without temporary splits.
+fn parseStatmBytes(b: &[byte], pageSizeKb: int): StatmInfo {
+    let n = len(b)
+    var pos = 0
+    pos = skipWsBytes(b, n, pos)
+    if pos >= n { return StatmInfo{virtKb: 0, resKb: 0, shrKb: 0} }
+    let e0 = tokenEndBytes(b, n, pos)
+    let sz = parseIntSpan(b, pos, e0, 0) * pageSizeKb
+    pos = skipWsBytes(b, n, e0)
+    if pos >= n { return StatmInfo{virtKb: 0, resKb: 0, shrKb: 0} }
+    let e1 = tokenEndBytes(b, n, pos)
+    let res = parseIntSpan(b, pos, e1, 0) * pageSizeKb
+    pos = skipWsBytes(b, n, e1)
+    if pos >= n { return StatmInfo{virtKb: 0, resKb: 0, shrKb: 0} }
+    let e2 = tokenEndBytes(b, n, pos)
+    let shr = parseIntSpan(b, pos, e2, 0) * pageSizeKb
     return StatmInfo{virtKb: sz, resKb: res, shrKb: shr}
+}
+
+pub fn parseStatm(text: &str, pageSizeKb: int): StatmInfo {
+    let bs = strToBytes(text)
+    return parseStatmBytes(&bs, pageSizeKb)
+}
+
+type ParsedStat = record {
+    pub proc: RawProc
+    pub starttime: int
+}
+
+// Parses one /proc/[pid]/stat byte slice without allocating a temporary field list.
+fn parseProcStatBytes(b: &[byte], pageSizeKb: int): Option[ParsedStat] {
+    let n = len(b)
+    var lp = -1
+    for i in 0..n {
+        if b[i] == byte('(') { lp = i; break }
+    }
+    if lp <= 0 { return None }
+    var rp = -1
+    var k = n - 1
+    while k > lp {
+        if b[k] == byte(')') { rp = k; break }
+        k -= 1
+    }
+    if rp <= lp || rp + 2 > n { return None }
+    var ps = skipWsBytes(b, lp, 0)
+    var pe = lp
+    while pe > ps && isSpaceByte(b[pe - 1]) { pe -= 1 }
+    let pid = parseIntSpan(b, ps, pe, -1)
+    if pid < 0 { return None }
+    let comm = strFromBytes(&b[lp + 1..rp])
+
+    var pos = rp + 1
+    var state = byte('?')
+    var ppid = 0
+    var flags = 0
+    var utime = 0
+    var stime = 0
+    var priority = 0
+    var nice = 0
+    var numThreads = 1
+    var starttime = 0
+    var vsizeBytes = 0
+    var rssPages = 0
+    for idx in 0..22 {
+        pos = skipWsBytes(b, n, pos)
+        if pos >= n { return None }
+        let end = tokenEndBytes(b, n, pos)
+        if idx == 0 { state = b[pos] }
+        else if idx == 1 { ppid = parseIntSpan(b, pos, end, 0) }
+        else if idx == 6 { flags = parseIntSpan(b, pos, end, 0) }
+        else if idx == 11 { utime = parseIntSpan(b, pos, end, 0) }
+        else if idx == 12 { stime = parseIntSpan(b, pos, end, 0) }
+        else if idx == 15 { priority = parseIntSpan(b, pos, end, 0) }
+        else if idx == 16 { nice = parseIntSpan(b, pos, end, 0) }
+        else if idx == 17 { numThreads = parseIntSpan(b, pos, end, 1) }
+        else if idx == 19 { starttime = parseIntSpan(b, pos, end, 0) }
+        else if idx == 20 { vsizeBytes = parseIntSpan(b, pos, end, 0) }
+        else if idx == 21 { rssPages = parseIntSpan(b, pos, end, 0) }
+        pos = end
+    }
+    let isKthread = (flags & PF_KTHREAD) != 0 || pid == 2 || ppid == 2
+    return Some(ParsedStat{
+        proc: RawProc{
+            pid: pid,
+            tgid: pid,
+            ppid: ppid,
+            uid: 0,
+            state: state,
+            flags: flags,
+            utime: utime,
+            stime: stime,
+            priority: priority,
+            nice: nice,
+            numThreads: numThreads,
+            virtKb: vsizeBytes / 1024,
+            resKb: rssPages * pageSizeKb,
+            shrKb: 0,
+            comm: comm,
+            cmdline: "",
+            isThread: false,
+            isKernelThread: isKthread,
+        },
+        starttime: starttime,
+    })
 }
 
 // Parses one /proc/[pid]/stat line. Handles process comms containing spaces or ')'.
 pub fn parseProcStatLine(line: &str, pageSizeKb: int): Option[RawProc] {
-    let lp = strings.indexOfByte(line, '(', 0)
-    let rp = strings.lastIndexOfByte(line, ')')
-    if lp <= 0 || rp <= lp || rp + 2 > len(line) { return None }
-    let pid = match strings.parseIntOpt(strings.trim(line[0..lp])) {
-        Some(n) { n }
-        None { return None }
+    let bs = strToBytes(line)
+    return match parseProcStatBytes(&bs, pageSizeKb) {
+        Some(ps) { Some(ps.proc) }
+        None { None }
     }
-    let comm = line[lp + 1..rp].clone()
-    let rest = strings.fields(line[rp + 1..])
-    if len(rest) < 22 { return None }
-    let state = if len(rest[0]) > 0 { rest[0][0] } else { byte('?') }
-    let ppid = strings.parseIntOpt(rest[1]).unwrapOr(0)
-    let flags = strings.parseIntOpt(rest[6]).unwrapOr(0)
-    let utime = strings.parseIntOpt(rest[11]).unwrapOr(0)
-    let stime = strings.parseIntOpt(rest[12]).unwrapOr(0)
-    let priority = strings.parseIntOpt(rest[15]).unwrapOr(0)
-    let nice = strings.parseIntOpt(rest[16]).unwrapOr(0)
-    let numThreads = strings.parseIntOpt(rest[17]).unwrapOr(1)
-    let vsizeBytes = strings.parseIntOpt(rest[20]).unwrapOr(0)
-    let rssPages = strings.parseIntOpt(rest[21]).unwrapOr(0)
-    let isKthread = (flags & PF_KTHREAD) != 0 || pid == 2 || ppid == 2
-    return Some(RawProc{
-        pid: pid,
-        tgid: pid,
-        ppid: ppid,
-        uid: 0,
-        state: state,
-        flags: flags,
-        utime: utime,
-        stime: stime,
-        priority: priority,
-        nice: nice,
-        numThreads: numThreads,
-        virtKb: vsizeBytes / 1024,
-        resKb: rssPages * pageSizeKb,
-        shrKb: 0,
-        comm: comm,
-        cmdline: "",
-        isThread: false,
-        isKernelThread: isKthread,
-    })
 }
 
 // ---------------------------------------------------------------- deltas & formatting
@@ -687,7 +797,8 @@ pub fn buildSystemView(prev: Option[&Snapshot], curr: &Snapshot, users: &FastMap
     let memTotalF = if curr.mem.memTotalKb > 0 { float(curr.mem.memTotalKb) } else { 1.0f }
 
     var entries: []ProcEntry = []
-    let qLower = strings.toLowerAscii(&strings.trim(&cfg.filterText))
+    let filterTerms = parseFilterTerms(&cfg.filterText)
+    let hasFilter = len(filterTerms) > 0
     for rp in &curr.procs {
         if cfg.hideKernelThreads && rp.isKernelThread { continue }
         if cfg.hideUserlandThreads && rp.isThread { continue }
@@ -737,9 +848,9 @@ pub fn buildSystemView(prev: Option[&Snapshot], curr: &Snapshot, users: &FastMap
             isThread: rp.isThread,
             isKernelThread: rp.isKernelThread,
         }
-        if len(qLower) > 0 {
+        if hasFilter {
             let cmd = displayCommand(&pe, cfg.showProgramPath)
-            if !procMatchesQuery(&pe, &cmd, &qLower) { continue }
+            if !procMatchesTerms(&pe, &cmd, &filterTerms) { continue }
         }
         append(mut &entries, pe)
     }
@@ -762,14 +873,63 @@ pub fn buildSystemView(prev: Option[&Snapshot], curr: &Snapshot, users: &FastMap
     }
 }
 
-// Case-insensitive match against command, comm, user, or PID.
-pub fn procMatchesQuery(p: &ProcEntry, cmd: &str, qLower: &str): bool {
-    if len(qLower) == 0 { return true }
-    if strings.contains(&strings.toLowerAscii(cmd), qLower) { return true }
-    if strings.contains(&strings.toLowerAscii(&p.comm), qLower) { return true }
-    if strings.contains(&strings.toLowerAscii(&p.user), qLower) { return true }
-    if strings.contains(&p.pid.toStr(), qLower) { return true }
+fn foldAsciiByte(b: byte): byte {
+    if b >= byte('A') && b <= byte('Z') { return byte(int(b) + 32) }
+    return b
+}
+
+// Case-insensitive ASCII substring check without heap allocations.
+fn containsFoldAscii(hay: &str, needleLower: &str): bool {
+    let n = len(needleLower)
+    if n == 0 { return true }
+    let h = len(hay)
+    if n > h { return false }
+    let first = needleLower[0]
+    let limit = h - n + 1
+    var i = 0
+    while i < limit {
+        if foldAsciiByte(hay[i]) == first {
+            var j = 1
+            while j < n && foldAsciiByte(hay[i + j]) == needleLower[j] {
+                j += 1
+            }
+            if j == n { return true }
+        }
+        i += 1
+    }
     return false
+}
+
+// Splits a pipe-delimited filter/search query into trimmed, lowercased non-empty terms.
+pub fn parseFilterTerms(query: &str): []str {
+    var out: []str = []
+    for seg in strings.split(query, "|") {
+        let trimmed = strings.trim(seg)
+        if len(trimmed) > 0 { append(mut &out, strings.toLowerAscii(&trimmed)) }
+    }
+    return out
+}
+
+// Matches a process entry against pre-parsed OR filter terms.
+pub fn procMatchesTerms(p: &ProcEntry, cmd: &str, terms: &[]str): bool {
+    if len(terms) == 0 { return true }
+    var pidText = ""
+    for term in terms {
+        if containsFoldAscii(cmd, term) { return true }
+        if containsFoldAscii(&p.comm, term) { return true }
+        if containsFoldAscii(&p.user, term) { return true }
+        if isDigits(term) {
+            if len(pidText) == 0 { pidText = p.pid.toStr() }
+            if strings.contains(&pidText, term) { return true }
+        }
+    }
+    return false
+}
+
+// Case-insensitive match against command, comm, user, or PID (supports `|` OR lists).
+pub fn procMatchesQuery(p: &ProcEntry, cmd: &str, qLower: &str): bool {
+    let terms = parseFilterTerms(qLower)
+    return procMatchesTerms(p, cmd, &terms)
 }
 
 fn cmpInt(a: int, b: int): int {
@@ -932,101 +1092,296 @@ fn isDigits(s: &str): bool {
     return true
 }
 
-// Reads a live Snapshot from Linux /proc.
-pub fn sampleProc(pageSizeKb: int): Snapshot {
-    let statText = io.read("/proc/stat").unwrapOr("")
+type CachedPid = record {
+    pub starttime: int
+    pub uid: int
+    pub comm: str
+    pub cmdline: str
+    pub procTicks: int
+    pub numThreads: int
+    pub statVirtKb: int
+    pub statResKb: int
+    pub virtKb: int
+    pub resKb: int
+    pub shrKb: int
+    pub threads: []RawProc
+}
+
+// Stateful Linux /proc sampler that reuses I/O scratch buffers across polls and
+// skips redundant syscalls for kernel threads, single-threaded PIDs, and
+// unchanged sleeping thread groups.
+pub type Sampler = record {
+    pageSizeKb: int
+    procRoot: str
+    tick: int
+    cache: FastMap[int, CachedPid]
+    pidDirBuf: []byte
+    tidDirBuf: []byte
+    fileBuf: []byte
+    sysBuf: []byte
+    statBuf: []int
+}
+
+pub fn newSamplerIn(procRoot: &str, pageSizeKb: int): Sampler {
+    return Sampler{
+        pageSizeKb: pageSizeKb,
+        procRoot: procRoot.clone(),
+        tick: 0,
+        cache: newFastMap[int, CachedPid](),
+        pidDirBuf: array(32768, byte(0)),
+        tidDirBuf: array(16384, byte(0)),
+        fileBuf: array(8192, byte(0)),
+        sysBuf: array(16384, byte(0)),
+        statBuf: array(12, 0),
+    }
+}
+
+pub fn newSampler(pageSizeKb: int): Sampler {
+    return newSamplerIn("/proc", pageSizeKb)
+}
+
+fn readProcSmall(path: &str, buf: mut &[byte]): int {
+    var fd = procOpen(path, 0)
+    while fd == -4 { fd = procOpen(path, 0) }
+    if fd < 0 { return -1 }
+    let cap = len(buf)
+    var n = procRead(fd, buf, cap)
+    while n == -4 { n = procRead(fd, buf, cap) }
+    procClose(i32(fd))
+    return if n < 0 { -1 } else { n }
+}
+
+fn (s: mut &Sampler) readProcFull(path: &str): str {
+    var fd = procOpen(path, 0)
+    while fd == -4 { fd = procOpen(path, 0) }
+    if fd < 0 { return "" }
+    var total = 0
+    while true {
+        if total == len(s.sysBuf) {
+            var grown = array(len(s.sysBuf) * 2, byte(0))
+            for i in 0..total { grown[i] = s.sysBuf[i] }
+            s.sysBuf = grown
+        }
+        let n = procRead(fd, mut &s.sysBuf[total..len(s.sysBuf)], len(s.sysBuf) - total)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        total += n
+    }
+    procClose(i32(fd))
+    return strFromBytes(&s.sysBuf[0..total])
+}
+
+fn readNumericDirs(path: &str, dirBuf: mut &[byte]): []int {
+    var ids: []int = []
+    var fd = procDirOpen(path)
+    while fd == -4 { fd = procDirOpen(path) }
+    if fd < 0 { return ids }
+    let cap = len(dirBuf)
+    while true {
+        let n = procDirRead(fd, dirBuf, cap)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        var at = 0
+        while at + 19 <= n {
+            let reclen = int(dirBuf[at + 16]) + int(dirBuf[at + 17]) * 256
+            if reclen <= 0 || at + reclen > n { break }
+            let kind = int(dirBuf[at + 18])
+            if kind == 4 || kind == 0 {
+                var i = at + 19
+                let end = at + reclen
+                var id = 0
+                var ok = i < end && dirBuf[i] >= byte('1') && dirBuf[i] <= byte('9')
+                if ok {
+                    while i < end && dirBuf[i] != 0 {
+                        let b = dirBuf[i]
+                        if b < byte('0') || b > byte('9') {
+                            ok = false
+                            break
+                        }
+                        id = id * 10 + int(b - byte('0'))
+                        i += 1
+                    }
+                }
+                if ok && id > 0 { append(mut &ids, id) }
+            }
+            at += reclen
+        }
+    }
+    procClose(i32(fd))
+    return ids
+}
+
+fn cloneThreadProc(t: &RawProc, tgidPid: int, uid: int, virtKb: int, resKb: int, shrKb: int, cmdline: str): RawProc {
+    return RawProc{
+        pid: t.pid,
+        tgid: tgidPid,
+        ppid: tgidPid,
+        uid: uid,
+        state: t.state,
+        flags: t.flags,
+        utime: t.utime,
+        stime: t.stime,
+        priority: t.priority,
+        nice: t.nice,
+        numThreads: t.numThreads,
+        virtKb: virtKb,
+        resKb: resKb,
+        shrKb: shrKb,
+        comm: t.comm.clone(),
+        cmdline: cmdline,
+        isThread: true,
+        isKernelThread: false,
+    }
+}
+
+pub fn (s: mut &Sampler) sample(): Snapshot {
+    s.tick += 1
+    let statPath = s.procRoot + "/stat"
+    let memPath = s.procRoot + "/meminfo"
+    let loadPath = s.procRoot + "/loadavg"
+    let upPath = s.procRoot + "/uptime"
+    let statText = s.readProcFull(&statPath)
     let stCpu = parseProcStat(&statText)
     let cpuTotal = stCpu.total
     let cpus = stCpu.cpus
-    let memText = io.read("/proc/meminfo").unwrapOr("")
+    let memText = s.readProcFull(&memPath)
     let mem = parseMemInfo(&memText)
-    let loadText = io.read("/proc/loadavg").unwrapOr("")
+    let loadText = s.readProcFull(&loadPath)
     let load = parseLoadAvg(&loadText)
-    let upText = io.read("/proc/uptime").unwrapOr("")
+    let upText = s.readProcFull(&upPath)
     let uptimeSecs = parseUptimeSecs(&upText)
 
+    let pids = readNumericDirs(&s.procRoot, mut &s.pidDirBuf)
     var procs: []RawProc = []
-    match fs.list("/proc") {
-        Ok(entries) {
-            for e in entries {
-                if e.kind != fs.Kind.Dir { continue }
-                if !isDigits(&e.name) { continue }
-                let pid = strings.parseIntOpt(&e.name).unwrapOr(0)
-                if pid <= 0 { continue }
-                samplePid(pid, pageSizeKb, mut &procs)
+    var nextCache = newFastMap[int, CachedPid]()
+    let refreshStride = 12
+
+    for pid in pids {
+        let base = s.procRoot + "/" + pid.toStr()
+        let sn = readProcSmall(&(base + "/stat"), mut &s.fileBuf)
+        if sn <= 0 { continue }
+        let ps = match parseProcStatBytes(&s.fileBuf[0..sn], s.pageSizeKb) {
+            Some(v) { v }
+            None { continue }
+        }
+        let starttime = ps.starttime
+        var mainProc = ps.proc
+        if mainProc.isKernelThread {
+            append(mut &procs, mainProc)
+            continue
+        }
+
+        var cacheHit = false
+        var cached = CachedPid{starttime: 0, uid: -1, comm: "", cmdline: "",
+            procTicks: -1, numThreads: 0, statVirtKb: -1, statResKb: -1,
+            virtKb: 0, resKb: 0, shrKb: 0, threads: []}
+        match s.cache.remove(&pid) {
+            Some(c) {
+                if c.starttime == starttime {
+                    cacheHit = true
+                    cached = c
+                }
+            }
+            None {}
+        }
+
+        let stagger = ((pid + s.tick) % refreshStride) == 0
+        let sameComm = cacheHit && mainProc.comm == cached.comm
+        if !sameComm || stagger {
+            if procStatInto(&base, 1, mut &s.statBuf) == 0 {
+                mainProc.uid = s.statBuf[5]
+            } else if cacheHit {
+                mainProc.uid = cached.uid
+            } else {
+                continue
+            }
+        } else {
+            mainProc.uid = cached.uid
+        }
+
+        let statVirtKb = mainProc.virtKb
+        let statResKb = mainProc.resKb
+        if cacheHit && cached.statVirtKb == statVirtKb && cached.statResKb == statResKb && !stagger {
+            mainProc.virtKb = cached.virtKb
+            mainProc.resKb = cached.resKb
+            mainProc.shrKb = cached.shrKb
+        } else {
+            let mn = readProcSmall(&(base + "/statm"), mut &s.fileBuf)
+            if mn > 0 {
+                let stMem = parseStatmBytes(&s.fileBuf[0..mn], s.pageSizeKb)
+                if stMem.virtKb > 0 { mainProc.virtKb = stMem.virtKb }
+                if stMem.resKb >= 0 { mainProc.resKb = stMem.resKb }
+                mainProc.shrKb = stMem.shrKb
             }
         }
-        Err(_) {}
+
+        if sameComm && !stagger {
+            mainProc.cmdline = replace(mut &cached.cmdline, "")
+        } else {
+            let cn = readProcSmall(&(base + "/cmdline"), mut &s.fileBuf)
+            if cn > 0 { mainProc.cmdline = parseCmdlineBytes(&s.fileBuf[0..cn]) }
+        }
+
+        let procTicks = mainProc.utime + mainProc.stime
+        let mainUid = mainProc.uid
+        let mainComm = mainProc.comm.clone()
+        let mainCmdline = mainProc.cmdline.clone()
+        let mainVirt = mainProc.virtKb
+        let mainRes = mainProc.resKb
+        let mainShr = mainProc.shrKb
+        let mainNumThreads = mainProc.numThreads
+        append(mut &procs, mainProc)
+
+        var threads: []RawProc = []
+        if mainNumThreads > 1 {
+            if cacheHit && cached.numThreads == mainNumThreads && cached.procTicks == procTicks && !stagger {
+                threads = replace(mut &cached.threads, [])
+                for ti in 0..len(threads) {
+                    let copy = cloneThreadProc(&threads[ti], pid, mainUid, mainVirt, mainRes, mainShr, mainCmdline.clone())
+                    append(mut &procs, copy)
+                }
+            } else {
+                let taskDir = base + "/task"
+                let tids = readNumericDirs(&taskDir, mut &s.tidDirBuf)
+                for tid in tids {
+                    if tid == pid { continue }
+                    let tStatPath = taskDir + "/" + tid.toStr() + "/stat"
+                    let tn = readProcSmall(&tStatPath, mut &s.fileBuf)
+                    if tn <= 0 { continue }
+                    match parseProcStatBytes(&s.fileBuf[0..tn], s.pageSizeKb) {
+                        Some(tps) {
+                            let tp = cloneThreadProc(&tps.proc, pid, mainUid, mainVirt, mainRes, mainShr, mainCmdline.clone())
+                            append(mut &threads, tp.clone())
+                            append(mut &procs, tp)
+                        }
+                        None {}
+                    }
+                }
+            }
+        }
+
+        nextCache.put(pid, CachedPid{
+            starttime: starttime,
+            uid: mainUid,
+            comm: mainComm,
+            cmdline: mainCmdline,
+            procTicks: procTicks,
+            numThreads: mainNumThreads,
+            statVirtKb: statVirtKb,
+            statResKb: statResKb,
+            virtKb: mainVirt,
+            resKb: mainRes,
+            shrKb: mainShr,
+            threads: threads,
+        })
     }
+
+    s.cache = nextCache
     return Snapshot{cpuTotal: cpuTotal, cpus: cpus, mem: mem, load: load, uptimeSecs: uptimeSecs, procs: procs}
 }
 
-fn samplePid(pid: int, pageSizeKb: int, out: mut &[]RawProc) {
-    let base = "/proc/" + pid.toStr()
-    let uid = match fs.stat(&base) {
-        Ok(st) { st.uid }
-        Err(_) { return }
-    }
-    let statLine = match io.read(&(base + "/stat")) {
-        Ok(s) { s }
-        Err(_) { return }
-    }
-    var mainProc = match parseProcStatLine(&statLine, pageSizeKb) {
-        Some(p) { p }
-        None { return }
-    }
-    mainProc.uid = uid
-    match io.read(&(base + "/statm")) {
-        Ok(sm) {
-            let stMem = parseStatm(&sm, pageSizeKb)
-            if stMem.virtKb > 0 { mainProc.virtKb = stMem.virtKb }
-            if stMem.resKb >= 0 { mainProc.resKb = stMem.resKb }
-            mainProc.shrKb = stMem.shrKb
-        }
-        Err(_) {}
-    }
-    match io.read(&(base + "/cmdline")) {
-        Ok(rawCmd) { mainProc.cmdline = parseCmdline(&rawCmd) }
-        Err(_) {}
-    }
-    let mainCmdline = mainProc.cmdline.clone()
-    let mainVirt = mainProc.virtKb
-    let mainRes = mainProc.resKb
-    let mainShr = mainProc.shrKb
-    let mainKthread = mainProc.isKernelThread
-    append(out, mainProc)
-
-    // Sample userland threads under /proc/[pid]/task/
-    let taskDir = base + "/task"
-    match fs.list(&taskDir) {
-        Ok(tids) {
-            for te in tids {
-                if !isDigits(&te.name) { continue }
-                let tid = strings.parseIntOpt(&te.name).unwrapOr(0)
-                if tid <= 0 || tid == pid { continue }
-                let tbase = taskDir + "/" + te.name
-                let tStat = match io.read(&(tbase + "/stat")) {
-                    Ok(s) { s }
-                    Err(_) { continue }
-                }
-                match parseProcStatLine(&tStat, pageSizeKb) {
-                    Some(tproc) {
-                        var tp = tproc
-                        tp.tgid = pid
-                        tp.ppid = pid
-                        tp.uid = uid
-                        tp.virtKb = mainVirt
-                        tp.resKb = mainRes
-                        tp.shrKb = mainShr
-                        tp.cmdline = mainCmdline.clone()
-                        tp.isThread = true
-                        tp.isKernelThread = mainKthread
-                        append(out, tp)
-                    }
-                    None {}
-                }
-            }
-        }
-        Err(_) {}
-    }
+// Reads a live Snapshot from Linux /proc.
+pub fn sampleProc(pageSizeKb: int): Snapshot {
+    var sampler = newSampler(pageSizeKb)
+    return sampler.sample()
 }
