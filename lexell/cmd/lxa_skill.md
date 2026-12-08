@@ -231,6 +231,43 @@ Rules for `mcp:`:
 - **Importing from OpenCode**: `lxa config import-opencode [PATH]` converts an `opencode.json` `mcp` block (both V1 entries and V2 `mcp.servers`) into `lxa` YAML.
 - **Current status**: `mcp:` parsing, merging, `lxa config import-opencode`, `lxa config check`, and the stdio/HTTP+SSE MCP client (`lxa_mcp`) are implemented; wiring MCP servers into live agent sessions and the UI is not yet active, so verify configs with `lxa config check` without expecting MCP tools in sessions yet.
 
+## Databases
+
+Named database connections live under `databases:` (supporting `postgres`, `sqlserver`, `oracle`, `sqlite`, and `lexdb`). Connections are opened explicitly by name with `db_open`, queried with `db_query` (requiring `timeout_ms` and `limit`), inspected with `db_status`, and closed with `db_close`.
+
+```yaml
+databases:
+  analytics:
+    type: postgres                      # postgres | sqlserver | oracle | sqlite | lexdb
+    description: Read-only analytics DB # shown to the agent
+    host: db.internal
+    port: 5432
+    database: analytics
+    user: readonly_agent
+    password: { env: ANALYTICS_DB_PASS }
+    read_only: true                     # default: true
+
+  warehouse:
+    type: lexdb
+    wire: postgres                      # postgres (default) | sqlserver | oracle
+    description: LexDB reporting warehouse
+    dsn: { env: WAREHOUSE_DSN }
+
+  local_app:
+    type: sqlite
+    description: Local SQLite store
+    path: ./var/app.db
+    read_only: true
+    max_rows: 500
+    max_timeout_ms: 30000
+```
+
+Rules for `databases:`:
+- **No default connection**: the agent picks a connection by its name and sees each enabled database's `description`.
+- **Read-only by default**: `read_only: true` blocks mutating SQL statements across all dialects (and opens SQLite read-only). Set `read_only: false` only when write queries are intended.
+- **Secrets and templates**: `dsn` and `password` accept `{ command: [...] }`, `{ env: VAR }`, `{ file: PATH }`, or strings with `{env:VAR}` / `{file:PATH}` substitutions.
+- **Merging user + project**: in `.lxa/config.yaml`, an entry under `databases:` that sets `type`, `dsn`, `path`, or `host` replaces the base entry; partial entries (such as `enabled: false`, `read_only: false`, or `max_rows`) merge over it.
+
 ## Agents
 
 An agent file is Markdown with YAML front matter; the body is the agent's instructions,
@@ -255,7 +292,8 @@ each bug you find with the file, the line, and why it is wrong. Change nothing.
 - `tools` lists the tools the agent may use (words, or a list). Without it, a primary
   agent gets every tool and a subagent every tool but task, agents and stop.
   The tools are: read write edit glob grep list bash bash_output
-  bash_stop plan task send wait agents stop history_search history_read skill.
+  bash_stop plan task send wait agents stop history_search history_read skill
+  db_open db_query db_close db_status.
 - A file named after a built-in agent (build, general, explore) replaces its
   instructions and keeps its tools unless `tools` is given.
 - Primary agents show in the agent picker (Tab cycles them); subagents are offered to
@@ -299,6 +337,6 @@ Explain $ARGUMENTS: what it is for, its main parts, and how the rest of the code
 
 ## Checking
 
-- `lxa config check` reports unknown keys, bad values, missing `ca_file` paths, and `{ env / file / command }` keys it cannot find (including under enabled `mcp:` servers).
+- `lxa config check` reports unknown keys, bad values, missing `ca_file` paths, and `{ env / file / command }` keys it cannot find (including under enabled `mcp:` and `databases:` entries).
 - After adding a provider, the model picker (`/model`) lists its models.
 - A new agent, skill or command is there at the next prompt; no restart is needed.

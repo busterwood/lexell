@@ -153,6 +153,14 @@ says so when you send.
 
 ![A prompt with a pasted screenshot, "[Image 1] pasted image · 900×220 PNG, 6 KB" under it; the agent reads docs/latency.png, which is attached as an image, and describes the chart](lexell/docs/lxa/lxa-images.png)
 
+### Query databases directly
+
+Configured connections under `databases:` in `config.yaml` let the agent query **PostgreSQL**, **SQL Server**, **Oracle**, **SQLite**, and **LexDB** without shelling out to external CLI tools. Each entry has a name, a description, and its SQL syntax (`PostgreSQL SQL`, `SQL Server T-SQL`, `Oracle SQL`, `SQLite SQL`, or `LexDB`'s wire dialect), all surfaced to the agent with no implicit default.
+
+Connections are **read-only by default** (`read_only: true`) and managed explicitly per session: `db_status` inspects configured connections and live states, `db_open` opens and holds a connection open across queries, `db_query` executes SQL with required `timeout_ms` and `limit` bounds, and `db_close` closes it. In the detailed view (`Ctrl+O`), query results render as aligned tables with box-drawing borders, right-aligned numbers, italic `NULL`s, row and timing summaries, and automatic stacked block layout on narrow terminals:
+
+![The detailed view of a database query: db_open shows the connection's SQL syntax, read-only mode, and description; db_query renders the orders result table with box-drawing borders, right-aligned numbers, and italic NULL; db_close closes the connection](lexell/docs/lxa/lxa-database.png)
+
 ### Kind to local models
 
 On a local model, the wait before the first token can be long. lxa is built to make it
@@ -397,7 +405,7 @@ nothing. The design, with every decision and its reasons, is in
 - **The real program in tmux.** `lexell/cmd/lxa_ui_gate.py` starts the real program
   against a scripted model and types into it. It checks the first prompt, queueing and
   interrupts, permission asks, switching sessions, the pickers, live reload, background
-  jobs, undo and the timeline, and can save screenshots.
+  jobs, database queries and table rendering, undo and the timeline, and can save screenshots.
 - **Kill and resume.** `lexell/cmd/lxa_gate.py` has 13 cases. Each kills lxa at a
   chosen moment (during a stream, a command or a subagent), resumes it, and checks the
   outcome and peak memory.
