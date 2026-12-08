@@ -1422,8 +1422,9 @@ The gate measures it: a scripted session against the fake provider ends by readi
 `VmHWM` from `/proc/self/status`. The test fails over 100 MB and warns over 50 MB. The
 `/status` dialog shows current memory.
 
-**Baseline, measured today:** a Lexell `-O` program that loads OpenSSL and libsqlite3,
-does one HTTPS fetch and creates an FTS5 table peaks at **15.5 MB**. The libraries cost
+**Baseline:** the `-O` build starts at **9.8 MB** RSS (with `libsqlite3`, `libzstd`,
+and pure-Lexell TLS 1.3 built in; an earlier prototype that also loaded OpenSSL peaked
+at **15.5 MB** across an HTTPS fetch and FTS5 table creation). The libraries cost
 little, so the rest of the budget goes on lxa's own data. The rules:
 
 1. **Only what the next request needs stays in memory.** Each running agent holds its

@@ -1,6 +1,6 @@
 # lxa
 
-**OpenCode's way of working, in a 2.9 MB executable that runs in about 25 MB.**
+**OpenCode's way of working, in a 3.8 MB executable that runs in about 25 MB.**
 
 lxa is a terminal coding agent written in [Lexell](README.md). If you have used
 [OpenCode](https://opencode.ai), you already know how to use it: a full-screen session,
@@ -21,18 +21,18 @@ running at once. The [measurements](#memory-measured) show it stays within both.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lxa-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lxa-summary-light.svg">
-  <img alt="lxa against OpenCode 2.4.4: a 2.9 MB executable against 266.8 MB (532.4 MB installed); 13.0 MB at start, 25.2 MB over a real DeepSeek session and 94.5 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
+  <img alt="lxa against OpenCode 2.4.4: a 3.8 MB executable against 266.8 MB (532.4 MB installed); 9.8 MB at start, 25.2 MB over a real DeepSeek session and 95.6 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
 </picture>
 
 | | lxa | OpenCode 2.4.4 |
 |---|---|---|
-| On disk | 2.9 MB, one executable (2.8 MB with `--strip`) | 266.8 MB executable, 532.4 MB installed |
-| At start | 12.9 MB | about 410 MB, idle, before any prompt |
-| A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 25.2 MB peak | |
+| On disk | 3.8 MB, one executable (3.7 MB with `--strip`) | 266.8 MB executable, 532.4 MB installed |
+| At start | 9.8 MB | about 410 MB, idle, before any prompt |
+| A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 25.2 MB peak *(measured 2026-12-04)* | |
 | 200 scripted turns, with compaction | levels off at 28–30 MB | |
-| 20 subagents at once, each making 60 tool calls | 94.5 MB peak | |
+| 20 subagents at once, each making 60 tool calls | 95.6 MB peak | |
 
-lxa uses the system's OpenSSL, SQLite and zstd, which aren't counted here.
+lxa links the system's libc, `libm`, SQLite and zstd, which aren't counted here; TLS 1.3 and cryptography are built in with pure Lexell.
 
 ---
 
@@ -217,7 +217,7 @@ All figures are resident memory (VmRSS and its peak, VmHWM, from `/proc`) of the
 build, sampled by [`lexell/cmd/lxa_soak.py`](lexell/cmd/lxa_soak.py). The harness drives
 the real full-screen program in a private tmux session, just as a person would.
 
-**With a real model** (`lxa_soak.py --live`). There were ten prompts to DeepSeek V4.1
+**With a real model** (`lxa_soak.py --live`, measured 2026-12-04). There were ten prompts to DeepSeek V4.1
 Flash against a small Python project:
 - list and explain the files
 - run the tests, then fix the failing one
@@ -257,9 +257,9 @@ stands in for the model, so long sessions and big fan-outs can be repeated exact
 
 | Subagents running at once | Peak RSS |
 |---|---|
-| 5 | 27.7 MB |
-| 10 | 44.9 MB |
-| 20 | 94.5 MB |
+| 5 | 27.3 MB |
+| 10 | 45.8 MB |
+| 20 | 95.6 MB |
 
 **OpenCode, for comparison.** OpenCode 2.4.4 was started in an empty project with its
 own empty home directory, no model call and no prompt. A minute later its two processes
@@ -267,15 +267,16 @@ own empty home directory, no model call and no prompt. A minute later its two pr
 is OpenCode at rest, before any work, so it is a floor, not a like-for-like session.
 
 The runtime gate also reads lxa's peak at the end of a scripted session with resumes
-and kills. It fails over 100 MB and warns over 50 MB; today it reads 25.6 MB.
+and kills. It fails over 100 MB and warns over 50 MB; today it reads 21.7 MB.
 
 ## Why it stays small
 
 Most of the saving comes from what is never loaded, and from keeping only what the next
 request needs.
 
-- **No JavaScript runtime and no browser engine.** lxa is a native executable linked
-  only against libc, OpenSSL, SQLite and zstd. Those libraries add only a few megabytes.
+- **No JavaScript runtime and no browser engine.** lxa is a native executable with pure-Lexell
+  TLS 1.3 and cryptography built in; it links only the system's libc, `libm`, SQLite and
+  zstd, which add only a few megabytes.
 - **Agents are tasks, not processes or threads.** Every agent, subagent, tool call, model
   stream and the screen itself is a Lexell task on one event loop. A subagent costs its
   conversation and a task stack (256 KiB of virtual memory, of which only the touched
@@ -302,7 +303,7 @@ Build it with the Lexell compiler, from the repository's root:
 lexell/compiler/out/lxlc lexell/cmd/lxa.lxl -O -o lexell/cmd/out/lxa
 ```
 
-Pass `--strip` to omit the symbol table (2.8 MB). Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
+Pass `--strip` to omit the symbol table (3.7 MB). Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
 `~/.config/lxa/config.yaml` and set your providers and models, or start lxa and use
 `/connect`. A project's `.lxa/config.yaml` is merged over the user's. API keys are never
 stored in the config. Each one is read from an environment variable, or from a command
