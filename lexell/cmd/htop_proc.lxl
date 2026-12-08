@@ -1,0 +1,1032 @@
+// htop_proc: Linux /proc parsing, CPU & memory deltas, UID caching,
+// sorting, tree building, filtering, and search for htop.
+//
+// Kept free of terminal I/O so every calculation and state transition can be
+// tested deterministically offscreen with synthetic /proc fixtures.
+import "collections"
+import "fs"
+import "io"
+import "strings"
+
+// ---------------------------------------------------------------- constants
+
+pub const PF_KTHREAD = 0x00200000
+
+// ---------------------------------------------------------------- types
+
+// Raw cumulative jiffy counters from one `cpu` or `cpuN` line in /proc/stat.
+pub type CpuTimes = value record {
+    pub id: int          // -1 for aggregate "cpu", 0..N-1 for "cpuN"
+    pub user: int
+    pub nice: int
+    pub system: int
+    pub idle: int
+    pub iowait: int
+    pub irq: int
+    pub softirq: int
+    pub steal: int
+    pub guest: int
+    pub guestNice: int
+}
+
+pub fn (c: CpuTimes) total(): int {
+    // In Linux /proc/stat, guest and guest_nice are already included in user and nice.
+    return c.user + c.nice + c.system + c.idle + c.iowait + c.irq + c.softirq + c.steal
+}
+
+// Computed CPU percentages (0.0 .. 100.0) for one core or aggregate over a sample interval.
+pub type CpuUsage = value record {
+    pub id: int
+    pub userPct: float
+    pub nicePct: float
+    pub sysPct: float
+    pub ioWaitPct: float
+    pub irqPct: float
+    pub stealPct: float
+    pub totalPct: float
+}
+
+// Memory and swap statistics in KiB from /proc/meminfo.
+pub type MemInfo = value record {
+    pub memTotalKb: int
+    pub memFreeKb: int
+    pub memAvailableKb: int
+    pub buffersKb: int
+    pub cachedKb: int
+    pub sReclaimableKb: int
+    pub shmemKb: int
+    pub swapTotalKb: int
+    pub swapFreeKb: int
+    // Derived htop segments (KiB): used + buffers + cached <= memTotalKb.
+    pub usedKb: int
+    pub cachedEffKb: int
+    pub swapUsedKb: int
+}
+
+// Load averages and task counts from /proc/loadavg.
+pub type LoadAvg = record {
+    pub one: str
+    pub five: str
+    pub fifteen: str
+    pub running: int
+    pub entities: int
+}
+
+// Raw parsed process/thread snapshot before delta CPU% calculation.
+pub type RawProc = record {
+    pub pid: int
+    pub tgid: int
+    pub ppid: int
+    pub uid: int
+    pub state: byte
+    pub flags: int
+    pub utime: int
+    pub stime: int
+    pub priority: int
+    pub nice: int
+    pub numThreads: int
+    pub virtKb: int
+    pub resKb: int
+    pub shrKb: int
+    pub comm: str
+    pub cmdline: str
+    pub isThread: bool
+    pub isKernelThread: bool
+}
+
+// Process row enriched with user name, computed CPU%/MEM%, and formatted fields.
+pub type ProcEntry = record {
+    pub pid: int
+    pub tgid: int
+    pub ppid: int
+    pub uid: int
+    pub user: str
+    pub state: byte
+    pub priority: int
+    pub nice: int
+    pub numThreads: int
+    pub virtKb: int
+    pub resKb: int
+    pub shrKb: int
+    pub totalTicks: int
+    pub cpuPct: float
+    pub memPct: float
+    pub comm: str
+    pub cmdline: str
+    pub isThread: bool
+    pub isKernelThread: bool
+}
+
+// Complete parsed system snapshot at one instant.
+pub type Snapshot = record {
+    pub cpuTotal: CpuTimes
+    pub cpus: []CpuTimes
+    pub mem: MemInfo
+    pub load: LoadAvg
+    pub uptimeSecs: int
+    pub procs: []RawProc
+}
+
+// Sort columns supported by htop.
+pub type SortKey = value closed {
+    Pid
+    User
+    Priority
+    Nice
+    Virt
+    Res
+    Shr
+    State
+    Cpu
+    Mem
+    Time
+    Command
+}
+
+pub fn (k: SortKey) label(): str {
+    return match k {
+        SortKey.Pid { "PID" }
+        SortKey.User { "USER" }
+        SortKey.Priority { "PRI" }
+        SortKey.Nice { "NI" }
+        SortKey.Virt { "VIRT" }
+        SortKey.Res { "RES" }
+        SortKey.Shr { "SHR" }
+        SortKey.State { "S" }
+        SortKey.Cpu { "CPU%" }
+        SortKey.Mem { "MEM%" }
+        SortKey.Time { "TIME+" }
+        SortKey.Command { "Command" }
+    }
+}
+
+pub fn (k: SortKey) defaultAscending(): bool {
+    return match k {
+        SortKey.Pid, SortKey.User, SortKey.Priority, SortKey.Nice, SortKey.State, SortKey.Command { true }
+        SortKey.Virt, SortKey.Res, SortKey.Shr, SortKey.Cpu, SortKey.Mem, SortKey.Time { false }
+    }
+}
+
+pub fn parseSortKey(name: &str): Option[SortKey] {
+    let u = strings.toUpperAscii(name)
+    return match u {
+        "PID" { Some(SortKey.Pid) }
+        "USER" { Some(SortKey.User) }
+        "PRI", "PRIORITY" { Some(SortKey.Priority) }
+        "NI", "NICE" { Some(SortKey.Nice) }
+        "VIRT", "M_VIRT", "M_SIZE" { Some(SortKey.Virt) }
+        "RES", "M_RESIDENT", "RSS" { Some(SortKey.Res) }
+        "SHR", "M_SHARE" { Some(SortKey.Shr) }
+        "S", "STATE" { Some(SortKey.State) }
+        "CPU", "CPU%", "PERCENT_CPU" { Some(SortKey.Cpu) }
+        "MEM", "MEM%", "PERCENT_MEM" { Some(SortKey.Mem) }
+        "TIME", "TIME+" { Some(SortKey.Time) }
+        "CMD", "COMMAND", "COMM" { Some(SortKey.Command) }
+        else { None }
+    }
+}
+
+pub fn allSortKeys(): []SortKey {
+    return [SortKey.Pid, SortKey.User, SortKey.Priority, SortKey.Nice, SortKey.Virt, SortKey.Res,
+        SortKey.Shr, SortKey.State, SortKey.Cpu, SortKey.Mem, SortKey.Time, SortKey.Command]
+}
+
+// Configuration controlling filtering, sorting, and tree formatting.
+pub type ViewConfig = record {
+    pub sortKey: SortKey
+    pub sortAscending: bool
+    pub treeMode: bool
+    pub hideKernelThreads: bool
+    pub hideUserlandThreads: bool
+    pub showProgramPath: bool
+    pub filterUser: str          // empty = all users
+    pub filterPids: []int        // empty = all PIDs
+    pub filterText: str          // live substring filter (case-insensitive)
+}
+
+pub fn defaultViewConfig(): ViewConfig {
+    return ViewConfig{
+        sortKey: SortKey.Cpu,
+        sortAscending: false,
+        treeMode: false,
+        hideKernelThreads: false,
+        hideUserlandThreads: false,
+        showProgramPath: true,
+        filterUser: "",
+        filterPids: [],
+        filterText: "",
+    }
+}
+
+// One displayable row in the process table (with optional tree prefix).
+pub type DisplayRow = record {
+    pub proc: ProcEntry
+    pub treePrefix: str
+    pub commandText: str
+}
+
+// Summary of tasks across the sampled system.
+pub type TaskSummary = value record {
+    pub tasks: int
+    pub threads: int
+    pub kernelThreads: int
+    pub running: int
+}
+
+// Complete computed frame state ready for rendering.
+pub type SystemView = record {
+    pub cpuTotal: CpuUsage
+    pub cpus: []CpuUsage
+    pub mem: MemInfo
+    pub load: LoadAvg
+    pub uptimeSecs: int
+    pub summary: TaskSummary
+    pub rows: []DisplayRow
+}
+
+// ---------------------------------------------------------------- parsers
+
+pub type ProcStatSample = record {
+    pub total: CpuTimes
+    pub cpus: []CpuTimes
+}
+
+pub type StatmInfo = value record {
+    pub virtKb: int
+    pub resKb: int
+    pub shrKb: int
+}
+
+// Parses /proc/stat text into aggregate CpuTimes and per-core CpuTimes slice.
+pub fn parseProcStat(text: &str): ProcStatSample {
+    var total = CpuTimes{id: -1, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guestNice: 0}
+    var cores: []CpuTimes = []
+    for line in strings.lines(text) {
+        if !strings.startsWith(line, "cpu") { continue }
+        let fs = strings.fields(line)
+        if len(fs) < 5 { continue }
+        let tag = fs[0]
+        var id = -1
+        if tag != "cpu" {
+            match strings.parseIntOpt(tag[3..]) {
+                Some(n) { id = n }
+                None { continue }
+            }
+        }
+        let ct = CpuTimes{
+            id: id,
+            user: fieldInt(&fs, 1),
+            nice: fieldInt(&fs, 2),
+            system: fieldInt(&fs, 3),
+            idle: fieldInt(&fs, 4),
+            iowait: fieldInt(&fs, 5),
+            irq: fieldInt(&fs, 6),
+            softirq: fieldInt(&fs, 7),
+            steal: fieldInt(&fs, 8),
+            guest: fieldInt(&fs, 9),
+            guestNice: fieldInt(&fs, 10),
+        }
+        if id < 0 {
+            total = ct
+        } else {
+            append(mut &cores, ct)
+        }
+    }
+    return ProcStatSample{total: total, cpus: cores}
+}
+
+fn fieldInt(fs: &[]&str, idx: int): int {
+    if idx < 0 || idx >= len(fs) { return 0 }
+    return strings.parseIntOpt(fs[idx]).unwrapOr(0)
+}
+
+// Parses /proc/meminfo text and computes htop memory segments in KiB.
+pub fn parseMemInfo(text: &str): MemInfo {
+    var m = MemInfo{memTotalKb: 0, memFreeKb: 0, memAvailableKb: 0, buffersKb: 0, cachedKb: 0,
+        sReclaimableKb: 0, shmemKb: 0, swapTotalKb: 0, swapFreeKb: 0,
+        usedKb: 0, cachedEffKb: 0, swapUsedKb: 0}
+    for line in strings.lines(text) {
+        let colon = strings.indexOfByte(line, ':', 0)
+        if colon <= 0 { continue }
+        let key = line[0..colon]
+        let rest = strings.trimLeft(line[colon + 1..])
+        var it = strings.fieldsIter(rest)
+        let val = match it.next() {
+            Some(s) { strings.parseIntOpt(s).unwrapOr(0) }
+            None { 0 }
+        }
+        match key {
+            "MemTotal" { m.memTotalKb = val }
+            "MemFree" { m.memFreeKb = val }
+            "MemAvailable" { m.memAvailableKb = val }
+            "Buffers" { m.buffersKb = val }
+            "Cached" { m.cachedKb = val }
+            "SReclaimable" { m.sReclaimableKb = val }
+            "Shmem" { m.shmemKb = val }
+            "SwapTotal" { m.swapTotalKb = val }
+            "SwapFree" { m.swapFreeKb = val }
+            else {}
+        }
+    }
+    var cached = m.cachedKb + m.sReclaimableKb - m.shmemKb
+    if cached < 0 { cached = 0 }
+    let totalUsed = if m.memTotalKb > m.memFreeKb { m.memTotalKb - m.memFreeKb } else { 0 }
+    var used = totalUsed - m.buffersKb - cached
+    if used < 0 {
+        used = 0
+        if m.buffersKb + cached > totalUsed {
+            cached = if totalUsed > m.buffersKb { totalUsed - m.buffersKb } else { 0 }
+        }
+    }
+    m.cachedEffKb = cached
+    m.usedKb = used
+    m.swapUsedKb = if m.swapTotalKb > m.swapFreeKb { m.swapTotalKb - m.swapFreeKb } else { 0 }
+    return m
+}
+
+// Parses /proc/loadavg text ("0.47 0.31 0.70 3/1559 39").
+pub fn parseLoadAvg(text: &str): LoadAvg {
+    let fs = strings.fields(text)
+    var out = LoadAvg{one: "0.00", five: "0.00", fifteen: "0.00", running: 0, entities: 0}
+    if len(fs) >= 1 { out.one = fs[0].clone() }
+    if len(fs) >= 2 { out.five = fs[1].clone() }
+    if len(fs) >= 3 { out.fifteen = fs[2].clone() }
+    if len(fs) >= 4 {
+        match strings.cut(fs[3], "/") {
+            Some(c) {
+                out.running = strings.parseIntOpt(c.before).unwrapOr(0)
+                out.entities = strings.parseIntOpt(c.after).unwrapOr(0)
+            }
+            None {}
+        }
+    }
+    return out
+}
+
+// Parses integer seconds from /proc/uptime ("155629.12 2162994.76").
+pub fn parseUptimeSecs(text: &str): int {
+    let fs = strings.fields(text)
+    if len(fs) == 0 { return 0 }
+    let dot = strings.indexOfByte(fs[0], '.', 0)
+    if dot >= 0 { return strings.parseIntOpt(fs[0][0..dot]).unwrapOr(0) }
+    return strings.parseIntOpt(fs[0]).unwrapOr(0)
+}
+
+// Parses /etc/passwd text into a uid -> username map.
+pub fn parsePasswd(text: &str): FastMap[int, str] {
+    var map = newFastMap[int, str]()
+    for line in strings.lines(text) {
+        if len(line) == 0 || line[0] == '#' { continue }
+        let parts = strings.split(line, ":")
+        if len(parts) < 3 { continue }
+        match strings.parseIntOpt(parts[2]) {
+            Some(uid) {
+                if !map.has(&uid) { map.put(uid, parts[0].clone()) }
+            }
+            None {}
+        }
+    }
+    return map
+}
+
+// Parses NUL-separated /proc/[pid]/cmdline bytes into a single space-joined string.
+pub fn parseCmdline(raw: &str): str {
+    var out = ""
+    var inArg = false
+    for i in 0..len(raw) {
+        let b = raw[i]
+        if b == 0 {
+            if inArg {
+                out.addByte(' ')
+                inArg = false
+            }
+        } else if b == '\n' || b == '\r' || b == '\t' {
+            out.addByte(' ')
+            inArg = true
+        } else {
+            out.addByte(b)
+            inArg = true
+        }
+    }
+    return strings.trimRight(&out)
+}
+
+// Extracts real UID from /proc/[pid]/status ("Uid:\t1000\t1000..."), or -1 if absent.
+pub fn parseStatusUid(text: &str): int {
+    for line in strings.lines(text) {
+        if strings.startsWith(line, "Uid:") {
+            let fs = strings.fields(line[4..])
+            if len(fs) > 0 { return strings.parseIntOpt(fs[0]).unwrapOr(-1) }
+            return -1
+        }
+    }
+    return -1
+}
+
+// Parses /proc/[pid]/statm ("size resident shared ...").
+pub fn parseStatm(text: &str, pageSizeKb: int): StatmInfo {
+    let fs = strings.fields(text)
+    if len(fs) < 3 { return StatmInfo{virtKb: 0, resKb: 0, shrKb: 0} }
+    let sz = strings.parseIntOpt(fs[0]).unwrapOr(0) * pageSizeKb
+    let res = strings.parseIntOpt(fs[1]).unwrapOr(0) * pageSizeKb
+    let shr = strings.parseIntOpt(fs[2]).unwrapOr(0) * pageSizeKb
+    return StatmInfo{virtKb: sz, resKb: res, shrKb: shr}
+}
+
+// Parses one /proc/[pid]/stat line. Handles process comms containing spaces or ')'.
+pub fn parseProcStatLine(line: &str, pageSizeKb: int): Option[RawProc] {
+    let lp = strings.indexOfByte(line, '(', 0)
+    let rp = strings.lastIndexOfByte(line, ')')
+    if lp <= 0 || rp <= lp || rp + 2 > len(line) { return None }
+    let pid = match strings.parseIntOpt(strings.trim(line[0..lp])) {
+        Some(n) { n }
+        None { return None }
+    }
+    let comm = line[lp + 1..rp].clone()
+    let rest = strings.fields(line[rp + 1..])
+    if len(rest) < 22 { return None }
+    let state = if len(rest[0]) > 0 { rest[0][0] } else { byte('?') }
+    let ppid = strings.parseIntOpt(rest[1]).unwrapOr(0)
+    let flags = strings.parseIntOpt(rest[6]).unwrapOr(0)
+    let utime = strings.parseIntOpt(rest[11]).unwrapOr(0)
+    let stime = strings.parseIntOpt(rest[12]).unwrapOr(0)
+    let priority = strings.parseIntOpt(rest[15]).unwrapOr(0)
+    let nice = strings.parseIntOpt(rest[16]).unwrapOr(0)
+    let numThreads = strings.parseIntOpt(rest[17]).unwrapOr(1)
+    let vsizeBytes = strings.parseIntOpt(rest[20]).unwrapOr(0)
+    let rssPages = strings.parseIntOpt(rest[21]).unwrapOr(0)
+    let isKthread = (flags & PF_KTHREAD) != 0 || pid == 2 || ppid == 2
+    return Some(RawProc{
+        pid: pid,
+        tgid: pid,
+        ppid: ppid,
+        uid: 0,
+        state: state,
+        flags: flags,
+        utime: utime,
+        stime: stime,
+        priority: priority,
+        nice: nice,
+        numThreads: numThreads,
+        virtKb: vsizeBytes / 1024,
+        resKb: rssPages * pageSizeKb,
+        shrKb: 0,
+        comm: comm,
+        cmdline: "",
+        isThread: false,
+        isKernelThread: isKthread,
+    })
+}
+
+// ---------------------------------------------------------------- deltas & formatting
+
+fn clampPct(v: float): float {
+    if v < 0.0f { return 0.0f }
+    if v > 100.0f { return 100.0f }
+    return v
+}
+
+// Computes CPU usage percentages from two CpuTimes snapshots.
+pub fn cpuDelta(prev: Option[CpuTimes], curr: CpuTimes): CpuUsage {
+    let p = match prev {
+        Some(x) { x }
+        None {
+            return CpuUsage{id: curr.id, userPct: 0.0f, nicePct: 0.0f, sysPct: 0.0f,
+                ioWaitPct: 0.0f, irqPct: 0.0f, stealPct: 0.0f, totalPct: 0.0f}
+        }
+    }
+    let dt = curr.total() - p.total()
+    if dt <= 0 {
+        return CpuUsage{id: curr.id, userPct: 0.0f, nicePct: 0.0f, sysPct: 0.0f,
+            ioWaitPct: 0.0f, irqPct: 0.0f, stealPct: 0.0f, totalPct: 0.0f}
+    }
+    let fdt = float(dt)
+    let du = if curr.user > p.user { curr.user - p.user } else { 0 }
+    let dn = if curr.nice > p.nice { curr.nice - p.nice } else { 0 }
+    let ds = if curr.system > p.system { curr.system - p.system } else { 0 }
+    let diw = if curr.iowait > p.iowait { curr.iowait - p.iowait } else { 0 }
+    let dirq = (if curr.irq > p.irq { curr.irq - p.irq } else { 0 }) +
+               (if curr.softirq > p.softirq { curr.softirq - p.softirq } else { 0 })
+    let dst = if curr.steal > p.steal { curr.steal - p.steal } else { 0 }
+    let userPct = clampPct(100.0f * float(du) / fdt)
+    let nicePct = clampPct(100.0f * float(dn) / fdt)
+    let sysPct = clampPct(100.0f * float(ds) / fdt)
+    let ioWaitPct = clampPct(100.0f * float(diw) / fdt)
+    let irqPct = clampPct(100.0f * float(dirq) / fdt)
+    let stealPct = clampPct(100.0f * float(dst) / fdt)
+    let totalPct = clampPct(userPct + nicePct + sysPct + irqPct + stealPct)
+    return CpuUsage{
+        id: curr.id,
+        userPct: userPct,
+        nicePct: nicePct,
+        sysPct: sysPct,
+        ioWaitPct: ioWaitPct,
+        irqPct: irqPct,
+        stealPct: stealPct,
+        totalPct: totalPct,
+    }
+}
+
+// Formats KiB as compact htop size (" 5976", "12.4M", "4.44G", "1.20T") in <= 5-6 chars.
+pub fn formatKb(kb: int): str {
+    if kb < 0 { return "0K" }
+    if kb < 10000 { return kb.toStr() + "K" }
+    let mb = float(kb) / 1024.0f
+    if mb < 100.0f { return $"{mb:.1f}M" }
+    if mb < 1000.0f { return $"{int(mb + 0.5f)}M" }
+    let gb = mb / 1024.0f
+    if gb < 10.0f { return $"{gb:.2f}G" }
+    if gb < 100.0f { return $"{gb:.1f}G" }
+    if gb < 1000.0f { return $"{int(gb + 0.5f)}G" }
+    let tb = gb / 1024.0f
+    return $"{tb:.1f}T"
+}
+
+// Formats KiB for memory meter labels ("4.44G", "512M", "50.8G").
+pub fn formatMemBarKb(kb: int): str {
+    if kb < 1024 { return kb.toStr() + "K" }
+    let mb = float(kb) / 1024.0f
+    if mb < 1024.0f { return $"{int(mb + 0.5f)}M" }
+    let gb = mb / 1024.0f
+    if gb < 10.0f { return $"{gb:.2f}G" }
+    if gb < 100.0f { return $"{gb:.1f}G" }
+    return $"{int(gb + 0.5f)}G"
+}
+
+// Formats process CPU ticks (utime + stime) as htop TIME+ ("0:01.23", "1h23:45").
+pub fn formatTimePlus(totalTicks: int, clkTck: int): str {
+    let hz = if clkTck > 0 { clkTck } else { 100 }
+    let cs = if totalTicks > 0 { totalTicks * 100 / hz } else { 0 }
+    let totalSecs = cs / 100
+    let remCs = cs % 100
+    let mins = totalSecs / 60
+    let secs = totalSecs % 60
+    if mins < 60 {
+        return $"{mins}:{pad2(secs)}.{pad2(remCs)}"
+    }
+    let hrs = mins / 60
+    let remMins = mins % 60
+    if hrs < 100 {
+        return $"{hrs}h{pad2(remMins)}:{pad2(secs)}"
+    }
+    return $"{hrs}h{pad2(remMins)}"
+}
+
+// Formats uptime seconds ("03:45:12" or "2 days, 03:45:12").
+pub fn formatUptime(secs: int): str {
+    let s = if secs > 0 { secs } else { 0 }
+    let days = s / 86400
+    let rem = s % 86400
+    let hrs = rem / 3600
+    let mins = (rem % 3600) / 60
+    let sec = rem % 60
+    let hms = $"{pad2(hrs)}:{pad2(mins)}:{pad2(sec)}"
+    if days == 0 { return hms }
+    if days == 1 { return "1 day, " + hms }
+    return $"{days} days, {hms}"
+}
+
+fn pad2(n: int): str {
+    return if n < 10 { "0" + n.toStr() } else { n.toStr() }
+}
+
+// Extracts basename of argv[0] while preserving arguments ("/usr/bin/py -m x" -> "py -m x").
+pub fn stripCommandPath(cmd: &str): str {
+    if len(cmd) == 0 { return "" }
+    let sp = strings.indexOfByte(cmd, ' ', 0)
+    let end = if sp >= 0 { sp } else { len(cmd) }
+    let slash = strings.lastIndexOfByte(cmd[0..end], '/')
+    if slash >= 0 && slash + 1 < end {
+        return cmd[slash + 1..].clone()
+    }
+    return cmd.clone()
+}
+
+// Computes the display command string for a process given showProgramPath.
+pub fn displayCommand(p: &ProcEntry, showProgramPath: bool): str {
+    if p.isKernelThread {
+        if len(p.cmdline) > 0 { return p.cmdline.clone() }
+        return "[" + p.comm + "]"
+    }
+    if len(p.cmdline) == 0 {
+        return if len(p.comm) > 0 { p.comm.clone() } else { "?" }
+    }
+    if showProgramPath { return p.cmdline.clone() }
+    return stripCommandPath(&p.cmdline)
+}
+
+// ---------------------------------------------------------------- view builder
+
+// Computes TaskSummary over all raw processes in a snapshot.
+pub fn summarizeTasks(procs: &[]RawProc): TaskSummary {
+    var tasks = 0
+    var threads = 0
+    var kthreads = 0
+    var running = 0
+    for p in procs {
+        if p.state == 'R' { running += 1 }
+        if p.isKernelThread {
+            kthreads += 1
+        } else if p.isThread {
+            threads += 1
+        } else {
+            tasks += 1
+        }
+    }
+    return TaskSummary{tasks: tasks, threads: threads, kernelThreads: kthreads, running: running}
+}
+
+fn matchesUserFilter(user: &str, uid: int, filterUser: &str): bool {
+    if len(filterUser) == 0 { return true }
+    if user == filterUser { return true }
+    match strings.parseIntOpt(filterUser) {
+        Some(fuid) { return uid == fuid }
+        None { return false }
+    }
+}
+
+fn matchesPidFilter(pid: int, tgid: int, pids: &[]int): bool {
+    if len(pids) == 0 { return true }
+    for target in pids {
+        if pid == target || tgid == target { return true }
+    }
+    return false
+}
+
+// Builds a full SystemView from prev/curr snapshots, user map, and ViewConfig.
+pub fn buildSystemView(prev: Option[&Snapshot], curr: &Snapshot, users: &FastMap[int, str],
+        cfg: &ViewConfig, clkTck: int): SystemView {
+    let cpuTotal = match prev {
+        Some(ps) { cpuDelta(Some(ps.cpuTotal), curr.cpuTotal) }
+        None { cpuDelta(None, curr.cpuTotal) }
+    }
+    var cpus: []CpuUsage = []
+    for i in 0..len(curr.cpus) {
+        let pCpu = match prev {
+            Some(ps) { if i < len(ps.cpus) { Some(ps.cpus[i]) } else { None } }
+            None { None }
+        }
+        append(mut &cpus, cpuDelta(pCpu, curr.cpus[i]))
+    }
+
+    // Per-core CPU period ticks across the sample interval: totalCpuDelta / numCpus.
+    let numCpus = if len(curr.cpus) > 0 { len(curr.cpus) } else { 1 }
+    var periodTicks = 0.0f
+    var prevTicks = newFastMap[int, int]()
+    match prev {
+        Some(ps) {
+            let totalDelta = curr.cpuTotal.total() - ps.cpuTotal.total()
+            if totalDelta > 0 { periodTicks = float(totalDelta) / float(numCpus) }
+            for rp in &ps.procs {
+                prevTicks.put(rp.pid, rp.utime + rp.stime)
+            }
+        }
+        None {}
+    }
+    let maxCpuPct = float(numCpus) * 100.0f
+    let memTotalF = if curr.mem.memTotalKb > 0 { float(curr.mem.memTotalKb) } else { 1.0f }
+
+    var entries: []ProcEntry = []
+    let qLower = strings.toLowerAscii(&strings.trim(&cfg.filterText))
+    for rp in &curr.procs {
+        if cfg.hideKernelThreads && rp.isKernelThread { continue }
+        if cfg.hideUserlandThreads && rp.isThread { continue }
+        if !matchesPidFilter(rp.pid, rp.tgid, &cfg.filterPids) { continue }
+        let uname = match users.find(&rp.uid) {
+            Some(name) { name.clone() }
+            None { rp.uid.toStr() }
+        }
+        if !matchesUserFilter(&uname, rp.uid, &cfg.filterUser) { continue }
+
+        let tot = rp.utime + rp.stime
+        var cpuPct = 0.0f
+        if periodTicks > 0.0f {
+            match prevTicks.find(&rp.pid) {
+                Some(oldTot) {
+                    let dp = tot - oldTot
+                    if dp > 0 {
+                        cpuPct = 100.0f * float(dp) / periodTicks
+                        if cpuPct > maxCpuPct { cpuPct = maxCpuPct }
+                    }
+                }
+                None {}
+            }
+        }
+        var memPct = 100.0f * float(rp.resKb) / memTotalF
+        if memPct > 100.0f { memPct = 100.0f }
+        if memPct < 0.0f { memPct = 0.0f }
+
+        let pe = ProcEntry{
+            pid: rp.pid,
+            tgid: rp.tgid,
+            ppid: rp.ppid,
+            uid: rp.uid,
+            user: uname,
+            state: rp.state,
+            priority: rp.priority,
+            nice: rp.nice,
+            numThreads: rp.numThreads,
+            virtKb: rp.virtKb,
+            resKb: rp.resKb,
+            shrKb: rp.shrKb,
+            totalTicks: tot,
+            cpuPct: cpuPct,
+            memPct: memPct,
+            comm: rp.comm.clone(),
+            cmdline: rp.cmdline.clone(),
+            isThread: rp.isThread,
+            isKernelThread: rp.isKernelThread,
+        }
+        if len(qLower) > 0 {
+            let cmd = displayCommand(&pe, cfg.showProgramPath)
+            if !procMatchesQuery(&pe, &cmd, &qLower) { continue }
+        }
+        append(mut &entries, pe)
+    }
+
+    let _unused = clkTck
+    sortProcs(mut &entries, cfg.sortKey, cfg.sortAscending, cfg.showProgramPath)
+    let rows = if cfg.treeMode {
+        buildTreeRows(entries, cfg.showProgramPath)
+    } else {
+        buildFlatRows(entries, cfg.showProgramPath)
+    }
+    return SystemView{
+        cpuTotal: cpuTotal,
+        cpus: cpus,
+        mem: curr.mem,
+        load: curr.load.clone(),
+        uptimeSecs: curr.uptimeSecs,
+        summary: summarizeTasks(&curr.procs),
+        rows: rows,
+    }
+}
+
+// Case-insensitive match against command, comm, user, or PID.
+pub fn procMatchesQuery(p: &ProcEntry, cmd: &str, qLower: &str): bool {
+    if len(qLower) == 0 { return true }
+    if strings.contains(&strings.toLowerAscii(cmd), qLower) { return true }
+    if strings.contains(&strings.toLowerAscii(&p.comm), qLower) { return true }
+    if strings.contains(&strings.toLowerAscii(&p.user), qLower) { return true }
+    if strings.contains(&p.pid.toStr(), qLower) { return true }
+    return false
+}
+
+fn cmpInt(a: int, b: int): int {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+fn cmpFloat(a: float, b: float): int {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+fn cmpStr(a: &str, b: &str): int {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+fn cmpCommand(a: &ProcEntry, b: &ProcEntry, showPath: bool): int {
+    let ca = displayCommand(a, showPath)
+    let cb = displayCommand(b, showPath)
+    return cmpStr(&strings.toLowerAscii(&ca), &strings.toLowerAscii(&cb))
+}
+
+pub fn sortProcs(xs: mut &[]ProcEntry, key: SortKey, ascending: bool, showPath: bool) {
+    collections.sortBy(xs, fn(a: &ProcEntry, b: &ProcEntry): int {
+        let c = match key {
+            SortKey.Pid { cmpInt(a.pid, b.pid) }
+            SortKey.User { cmpStr(&a.user, &b.user) }
+            SortKey.Priority { cmpInt(a.priority, b.priority) }
+            SortKey.Nice { cmpInt(a.nice, b.nice) }
+            SortKey.Virt { cmpInt(a.virtKb, b.virtKb) }
+            SortKey.Res { cmpInt(a.resKb, b.resKb) }
+            SortKey.Shr { cmpInt(a.shrKb, b.shrKb) }
+            SortKey.State { cmpInt(int(a.state), int(b.state)) }
+            SortKey.Cpu { cmpFloat(a.cpuPct, b.cpuPct) }
+            SortKey.Mem { cmpFloat(a.memPct, b.memPct) }
+            SortKey.Time { cmpInt(a.totalTicks, b.totalTicks) }
+            SortKey.Command { cmpCommand(a, b, showPath) }
+        }
+        if c == 0 {
+            let tie = cmpInt(a.pid, b.pid)
+            return tie
+        }
+        return if ascending { c } else { -c }
+    })
+}
+
+fn buildFlatRows(entries: []ProcEntry, showPath: bool): []DisplayRow {
+    var rows: []DisplayRow = []
+    for p in move(entries) {
+        let cmd = displayCommand(&p, showPath)
+        append(mut &rows, DisplayRow{proc: p, treePrefix: "", commandText: cmd})
+    }
+    return rows
+}
+
+// Builds parent-child PPID trees with box-drawing prefixes ("├─ ", "└─ ", "│  ").
+pub fn buildTreeRows(entries: []ProcEntry, showPath: bool): []DisplayRow {
+    let n = len(entries)
+    if n == 0 { return [] }
+    var pidToIdx = newFastMap[int, int]()
+    for i in 0..n { pidToIdx.put(entries[i].pid, i) }
+
+    var children: [][]int = []
+    for _i in 0..n { append(mut &children, []) }
+    var roots: []int = []
+
+    for i in 0..n {
+        let p = &entries[i]
+        let parentPid = if p.isThread && p.tgid != p.pid { p.tgid } else { p.ppid }
+        var isRoot = parentPid <= 0 || parentPid == p.pid
+        if !isRoot {
+            match pidToIdx.find(&parentPid) {
+                Some(pi) {
+                    if pi == i {
+                        isRoot = true
+                    } else {
+                        append(mut &children[pi], i)
+                    }
+                }
+                None { isRoot = true }
+            }
+        }
+        if isRoot { append(mut &roots, i) }
+    }
+
+    var visited = array(n, false)
+    var order: []int = []
+    var prefixes: []str = []
+    var active: []bool = []
+    for r in roots {
+        if !visited[r] {
+            visitTree(r, 0, false, &children, mut &visited, mut &active, mut &order, mut &prefixes)
+        }
+    }
+    // Safety net for any cycle in malformed fixtures.
+    for i in 0..n {
+        if !visited[i] {
+            visitTree(i, 0, false, &children, mut &visited, mut &active, mut &order, mut &prefixes)
+        }
+    }
+
+    var slots: []Option[ProcEntry] = []
+    for p in move(entries) { append(mut &slots, Some(p)) }
+    var rows: []DisplayRow = []
+    for k in 0..len(order) {
+        let idx = order[k]
+        let p = replace(mut &slots[idx], None).unwrap()
+        let cmd = displayCommand(&p, showPath)
+        append(mut &rows, DisplayRow{proc: p, treePrefix: prefixes[k].clone(), commandText: cmd})
+    }
+    return rows
+}
+
+fn visitTree(idx: int, depth: int, isLast: bool, children: &[][]int, visited: mut &[]bool,
+        active: mut &[]bool, order: mut &[]int, prefixes: mut &[]str) {
+    if visited[idx] { return }
+    visited[idx] = true
+    var prefix = ""
+    if depth > 0 {
+        for d in 1..depth {
+            if d < len(active) && active[d] {
+                prefix += "│  "
+            } else {
+                prefix += "   "
+            }
+        }
+        prefix += if isLast { "└─ " } else { "├─ " }
+    }
+    append(order, idx)
+    append(prefixes, prefix)
+
+    let kids = &children[idx]
+    let nk = len(kids)
+    while len(active) <= depth + 1 { append(active, false) }
+    for k in 0..nk {
+        active[depth + 1] = k + 1 < nk
+        visitTree(kids[k], depth + 1, k + 1 == nk, children, visited, active, order, prefixes)
+    }
+}
+
+// ---------------------------------------------------------------- live /proc sampler
+
+// Reads /etc/passwd once and returns a cached uid -> username FastMap.
+pub fn loadPasswdCache(): FastMap[int, str] {
+    match io.read("/etc/passwd") {
+        Ok(text) { return parsePasswd(&text) }
+        Err(_) { return newFastMap[int, str]() }
+    }
+}
+
+fn isDigits(s: &str): bool {
+    if len(s) == 0 { return false }
+    for i in 0..len(s) {
+        if s[i] < '0' || s[i] > '9' { return false }
+    }
+    return true
+}
+
+// Reads a live Snapshot from Linux /proc.
+pub fn sampleProc(pageSizeKb: int): Snapshot {
+    let statText = io.read("/proc/stat").unwrapOr("")
+    let stCpu = parseProcStat(&statText)
+    let cpuTotal = stCpu.total
+    let cpus = stCpu.cpus
+    let memText = io.read("/proc/meminfo").unwrapOr("")
+    let mem = parseMemInfo(&memText)
+    let loadText = io.read("/proc/loadavg").unwrapOr("")
+    let load = parseLoadAvg(&loadText)
+    let upText = io.read("/proc/uptime").unwrapOr("")
+    let uptimeSecs = parseUptimeSecs(&upText)
+
+    var procs: []RawProc = []
+    match fs.list("/proc") {
+        Ok(entries) {
+            for e in entries {
+                if e.kind != fs.Kind.Dir { continue }
+                if !isDigits(&e.name) { continue }
+                let pid = strings.parseIntOpt(&e.name).unwrapOr(0)
+                if pid <= 0 { continue }
+                samplePid(pid, pageSizeKb, mut &procs)
+            }
+        }
+        Err(_) {}
+    }
+    return Snapshot{cpuTotal: cpuTotal, cpus: cpus, mem: mem, load: load, uptimeSecs: uptimeSecs, procs: procs}
+}
+
+fn samplePid(pid: int, pageSizeKb: int, out: mut &[]RawProc) {
+    let base = "/proc/" + pid.toStr()
+    let uid = match fs.stat(&base) {
+        Ok(st) { st.uid }
+        Err(_) { return }
+    }
+    let statLine = match io.read(&(base + "/stat")) {
+        Ok(s) { s }
+        Err(_) { return }
+    }
+    var mainProc = match parseProcStatLine(&statLine, pageSizeKb) {
+        Some(p) { p }
+        None { return }
+    }
+    mainProc.uid = uid
+    match io.read(&(base + "/statm")) {
+        Ok(sm) {
+            let stMem = parseStatm(&sm, pageSizeKb)
+            if stMem.virtKb > 0 { mainProc.virtKb = stMem.virtKb }
+            if stMem.resKb >= 0 { mainProc.resKb = stMem.resKb }
+            mainProc.shrKb = stMem.shrKb
+        }
+        Err(_) {}
+    }
+    match io.read(&(base + "/cmdline")) {
+        Ok(rawCmd) { mainProc.cmdline = parseCmdline(&rawCmd) }
+        Err(_) {}
+    }
+    let mainCmdline = mainProc.cmdline.clone()
+    let mainVirt = mainProc.virtKb
+    let mainRes = mainProc.resKb
+    let mainShr = mainProc.shrKb
+    let mainKthread = mainProc.isKernelThread
+    append(out, mainProc)
+
+    // Sample userland threads under /proc/[pid]/task/
+    let taskDir = base + "/task"
+    match fs.list(&taskDir) {
+        Ok(tids) {
+            for te in tids {
+                if !isDigits(&te.name) { continue }
+                let tid = strings.parseIntOpt(&te.name).unwrapOr(0)
+                if tid <= 0 || tid == pid { continue }
+                let tbase = taskDir + "/" + te.name
+                let tStat = match io.read(&(tbase + "/stat")) {
+                    Ok(s) { s }
+                    Err(_) { continue }
+                }
+                match parseProcStatLine(&tStat, pageSizeKb) {
+                    Some(tproc) {
+                        var tp = tproc
+                        tp.tgid = pid
+                        tp.ppid = pid
+                        tp.uid = uid
+                        tp.virtKb = mainVirt
+                        tp.resKb = mainRes
+                        tp.shrKb = mainShr
+                        tp.cmdline = mainCmdline.clone()
+                        tp.isThread = true
+                        tp.isKernelThread = mainKthread
+                        append(out, tp)
+                    }
+                    None {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+}
