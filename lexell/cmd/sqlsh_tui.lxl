@@ -1,0 +1,1494 @@
+// sqlsh_tui: full-screen Elm-architecture TUI workbench for sqlsh built over
+// lib/tui, lib/tui_tea, lib/tui_textarea, and lib/tui_widgets.
+//
+// Provides a three-pane interactive workspace (catalog sidebar, multi-line SQL
+// editor with Tab autocomplete popup, and sortable/filterable/searchable results
+// grid with JSON/cell inspector, clipboard copy, CSV/TSV/JSON export, and live
+// auto-refresh). All UI state runs deterministically through Program[TuiMsg] so
+// it is both interactive in the terminal and verifiable offscreen.
+
+import "collections"
+import "io"
+import "json"
+import "os"
+import "paths"
+import "strings"
+import "task"
+import "term"
+import "time"
+import "tui"
+import "tui_tea" as tea
+import "tui_text"
+import "tui_textarea" as ta
+import "tui_widgets" as w
+import "./sqlsh_ast"
+import "./sqlsh_complete"
+import "./sqlsh_exec"
+import "./sqlsh_parse"
+import "./sqlsh_sources"
+
+type Val = sqlsh_ast.Val
+type TableData = sqlsh_sources.TableData
+type Session = sqlsh_exec.Session
+
+const MIN_COL_W = 5
+const MAX_COL_W = 32
+const SIDEBAR_W = 28
+const AUTO_REFRESH_MS = 2000
+
+pub type TuiMsg = closed {
+    Noop
+}
+
+pub type FocusPane = value closed {
+    Editor
+    Grid
+    Tables
+}
+
+pub type GridPrompt = value closed {
+    None
+    Search
+    Filter
+    Export
+}
+
+pub type Overlay = value closed {
+    None
+    Inspect
+    Help
+}
+
+type CatalogEntry = record {
+    schema: str
+    name: str
+    cols: str
+    isVar: bool
+}
+
+type ColHit = record {
+    col: int
+    x: int
+    w: int
+}
+
+pub type SqlshTui = record {
+    th: tui.Theme
+    sessSh: task.Shared[Session]
+    focus: FocusPane
+    showSidebar: bool
+    cols: int
+    rows: int
+    now: int
+
+    // Sidebar catalog + session LET vars
+    catalog: []CatalogEntry
+    tableIdx: int
+    tableScroll: int
+
+    // SQL Editor & autocomplete popup
+    pub editor: ta.TextArea
+    acOpen: bool
+    acCandidates: []str
+    acIdx: int
+    acReplaceStart: int
+    acCursorEnd: int
+
+    // Query & results grid
+    lastSql: str
+    data: TableData
+    colWidths: []int
+    pub viewRows: []int
+    pub curRow: int
+    pub curCol: int
+    rowOff: int
+    colOff: int
+    sortCol: int
+    sortDir: int // 0 = none, 1 = asc, -1 = desc
+    filterQuery: str
+    searchQuery: str
+    matchRows: []int
+    matchCols: []int
+    curMatch: int
+
+    // Inline grid prompt
+    gridPrompt: GridPrompt
+    promptBuf: str
+
+    // Status & timing
+    statusMsg: str
+    statusIsErr: bool
+    elapsedMs: int
+    autoRefreshMs: int
+    nextRefreshAt: int
+
+    // Overlay modal (Cell/JSON inspector or Help)
+    overlay: Overlay
+    inspectLines: []str
+    inspectTitle: str
+    inspectRaw: str
+    inspectScroll: int
+
+    // Cached geometry for mouse hits
+    sidebarRect: tui.Rect
+    editorRect: tui.Rect
+    gridRect: tui.Rect
+    headerY: int
+    dataY0: int
+    dataH: int
+    colHits: []ColHit
+}
+
+fn buildCatalog(sessSh: &task.Shared[Session]): []CatalogEntry {
+    var out: []CatalogEntry = []
+    sessSh.with(fn(s: mut &Session) {
+        for k in s.vars.keys() {
+            match s.vars.get(k) {
+                Some(v) {
+                    append(mut &out, CatalogEntry{
+                        schema: "let",
+                        name: k.clone(),
+                        cols: strings.join(&v.cols, ", "),
+                        isVar: true
+                    })
+                }
+                None {}
+            }
+        }
+    }, here())
+    for m in sqlsh_sources.catalogMeta() {
+        append(mut &out, CatalogEntry{
+            schema: m.schema.clone(),
+            name: m.name.clone(),
+            cols: m.cols.clone(),
+            isVar: false
+        })
+    }
+    return out
+}
+
+fn sessionVarCols(sessSh: &task.Shared[Session]): FastMap[str, []str] {
+    var out = newFastMap[str, []str]()
+    sessSh.with(fn(s: mut &Session) {
+        for k in s.vars.keys() {
+            match s.vars.get(k) {
+                Some(v) {
+                    var cols: []str = []
+                    for c in v.cols { append(mut &cols, c.clone()) }
+                    out.put(k.clone(), cols)
+                }
+                None {}
+            }
+        }
+    }, here())
+    return out
+}
+
+fn computeColWidths(d: &TableData): []int {
+    var ws: []int = []
+    for c in 0..len(d.cols) {
+        var w = tui.width(&d.cols[c]) + 2
+        if w < MIN_COL_W { w = MIN_COL_W }
+        if w > MAX_COL_W { w = MAX_COL_W }
+        append(mut &ws, w)
+    }
+    let lim = min(len(d.rows), 200)
+    for r in 0..lim {
+        let row = &d.rows[r]
+        for c in 0..min(len(row), len(ws)) {
+            let cw = tui.width(&row[c].toDisplayStr())
+            if cw > ws[c] {
+                ws[c] = if cw > MAX_COL_W { MAX_COL_W } else { cw }
+            }
+        }
+    }
+    return ws
+}
+
+fn (m: mut &SqlshTui) rebuildView() {
+    var filtered: []int = []
+    let fq = strings.toLowerAscii(&strings.trim(&m.filterQuery))
+    for ri in 0..len(m.data.rows) {
+        if len(fq) == 0 {
+            append(mut &filtered, ri)
+            continue
+        }
+        let row = &m.data.rows[ri]
+        var matched = false
+        for cell in row {
+            if strings.contains(&strings.toLowerAscii(&cell.toDisplayStr()), &fq) {
+                matched = true
+                break
+            }
+        }
+        if matched { append(mut &filtered, ri) }
+    }
+    if m.sortCol >= 0 && m.sortCol < len(m.data.cols) && m.sortDir != 0 && len(filtered) > 1 {
+        let sc = m.sortCol
+        let desc = m.sortDir < 0
+        // Bottom-up merge sort by column Val using Val.sortCmp
+        let n = len(filtered)
+        var width = 1
+        while width < n {
+            var i = 0
+            while i < n {
+                let mid = min(i + width, n)
+                let hi = min(i + 2 * width, n)
+                if mid < hi {
+                    var merged: []int = []
+                    var l = i
+                    var r = mid
+                    while l < mid && r < hi {
+                        let aIdx = filtered[l]
+                        let bIdx = filtered[r]
+                        let aVal = &m.data.rows[aIdx][sc]
+                        let bVal = &m.data.rows[bIdx][sc]
+                        let rawC = aVal.sortCmp(bVal, desc)
+                        let cmp = if desc { -rawC } else { rawC }
+                        if cmp <= 0 {
+                            append(mut &merged, aIdx)
+                            l += 1
+                        } else {
+                            append(mut &merged, bIdx)
+                            r += 1
+                        }
+                    }
+                    while l < mid { append(mut &merged, filtered[l]); l += 1 }
+                    while r < hi { append(mut &merged, filtered[r]); r += 1 }
+                    for k in 0..len(merged) { filtered[i + k] = merged[k] }
+                }
+                i += 2 * width
+            }
+            width = width * 2
+        }
+    }
+    m.viewRows = filtered
+    m.clampCursor()
+    m.rebuildMatches()
+}
+
+fn (m: mut &SqlshTui) rebuildMatches() {
+    m.matchRows = []
+    m.matchCols = []
+    m.curMatch = -1
+    let sq = strings.toLowerAscii(&m.searchQuery)
+    if len(sq) == 0 { return }
+    for vi in 0..len(m.viewRows) {
+        let ri = m.viewRows[vi]
+        let row = &m.data.rows[ri]
+        for ci in 0..len(row) {
+            if strings.contains(&strings.toLowerAscii(&row[ci].toDisplayStr()), &sq) {
+                append(mut &m.matchRows, vi)
+                append(mut &m.matchCols, ci)
+            }
+        }
+    }
+    if len(m.matchRows) > 0 { m.curMatch = 0 }
+}
+
+fn (m: mut &SqlshTui) clampCursor() {
+    let nr = len(m.viewRows)
+    let nc = len(m.data.cols)
+    if nr == 0 {
+        m.curRow = 0
+        m.rowOff = 0
+    } else {
+        if m.curRow < 0 { m.curRow = 0 }
+        if m.curRow >= nr { m.curRow = nr - 1 }
+    }
+    if nc == 0 {
+        m.curCol = 0
+        m.colOff = 0
+    } else {
+        if m.curCol < 0 { m.curCol = 0 }
+        if m.curCol >= nc { m.curCol = nc - 1 }
+    }
+    let visH = max(1, m.dataH)
+    if m.curRow < m.rowOff { m.rowOff = m.curRow }
+    if m.curRow >= m.rowOff + visH { m.rowOff = m.curRow - visH + 1 }
+    if m.curCol < m.colOff { m.colOff = m.curCol }
+}
+
+fn (m: &SqlshTui) currentCellValue(): str {
+    if m.curRow < 0 || m.curRow >= len(m.viewRows) { return "" }
+    let ri = m.viewRows[m.curRow]
+    if ri < 0 || ri >= len(m.data.rows) { return "" }
+    let row = &m.data.rows[ri]
+    if m.curCol < 0 || m.curCol >= len(row) { return "" }
+    return row[m.curCol].toDisplayStr()
+}
+
+fn (m: mut &SqlshTui) applyData(td: TableData, resetScroll: bool) {
+    m.data = td
+    m.colWidths = computeColWidths(&m.data)
+    if resetScroll {
+        m.curRow = 0
+        m.curCol = 0
+        m.rowOff = 0
+        m.colOff = 0
+        m.sortCol = -1
+        m.sortDir = 0
+    }
+    m.rebuildView()
+}
+
+pub fn (m: mut &SqlshTui) runSql(rawSql: &str, keepCursor: bool) {
+    let trimmed = strings.trim(rawSql)
+    if len(trimmed) == 0 { return }
+    let t0 = time.monotonicNs()
+    if trimmed == "\\tables" || trimmed == "\\dt" {
+        m.lastSql = "SHOW TABLES"
+        m.runSql(&"SHOW TABLES", keepCursor)
+        return
+    }
+    if trimmed == "\\vars" {
+        var rows: [][]Val = []
+        m.sessSh.with(fn(s: mut &Session) {
+            for k in s.vars.keys() {
+                match s.vars.get(k) {
+                    Some(v) {
+                        append(mut &rows, [
+                            Val.Text(k.clone()),
+                            Val.Int(len(v.rows)),
+                            Val.Text(strings.join(&v.cols, ", "))
+                        ])
+                    }
+                    None {}
+                }
+            }
+        }, here())
+        m.elapsedMs = (time.monotonicNs() - t0) / 1000000
+        let nr = len(rows)
+        m.applyData(TableData{cols: ["name", "rows", "columns"], rows: rows}, !keepCursor)
+        m.statusMsg = nr.toStr() + " session var(s)"
+        m.statusIsErr = false
+        return
+    }
+
+    let stmts = sqlsh_parse.splitSqlStatements(trimmed)
+    var lastData: Option[TableData] = None
+    var lastMsg = ""
+    var runErr = ""
+    m.sessSh.with(fn(s: mut &Session) {
+        for stSrc in stmts {
+            match sqlsh_parse.parseStmt(&stSrc) {
+                Err(pe) {
+                    runErr = "parse error: " + pe
+                    return
+                }
+                Ok(stmt) {
+                    match sqlsh_exec.execStmt(&stmt, mut &s) {
+                        Err(ee) {
+                            runErr = ee
+                            return
+                        }
+                        Ok(res) {
+                            match res {
+                                sqlsh_exec.ExecOutput.Rows(td) { lastData = Some(td) }
+                                sqlsh_exec.ExecOutput.Message(msg) { lastMsg = msg }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }, here())
+
+    m.elapsedMs = (time.monotonicNs() - t0) / 1000000
+    m.lastSql = trimmed.clone()
+    if len(runErr) > 0 {
+        m.statusMsg = runErr
+        m.statusIsErr = true
+        return
+    }
+    m.catalog = buildCatalog(&m.sessSh)
+    match lastData {
+        Some(td) {
+            let n = len(td.rows)
+            m.applyData(td, !keepCursor)
+            m.statusMsg = n.toStr() + " row(s) · " + m.elapsedMs.toStr() + " ms"
+            m.statusIsErr = false
+        }
+        None {
+            if len(lastMsg) > 0 {
+                m.statusMsg = lastMsg
+            } else {
+                m.statusMsg = "OK · " + m.elapsedMs.toStr() + " ms"
+            }
+            m.statusIsErr = false
+        }
+    }
+}
+
+fn formatCsvCell(s: &str, delim: byte): str {
+    var needsQ = false
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == delim || c == '"' || c == '\n' || c == '\r' {
+            needsQ = true
+            break
+        }
+    }
+    if !needsQ { return s.clone() }
+    var out = "\""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == '"' { out += "\"\"" } else { out.addByte(c) }
+    }
+    out.addByte('"')
+    return out
+}
+
+fn (m: &SqlshTui) exportVisible(path: &str): Result[int, str] {
+    let lo = strings.toLowerAscii(path)
+    var text = ""
+    if strings.endsWith(&lo, ".json") {
+        var arr: []json.Json = []
+        for ri in m.viewRows {
+            let row = &m.data.rows[ri]
+            var obj = json.object()
+            for ci in 0..len(m.data.cols) {
+                let v = if ci < len(row) {
+                    match &row[ci] {
+                        Val.Null { json.null() }
+                        Val.Int(n) { json.integer(n) }
+                        Val.Float(f) { json.number(f) }
+                        Val.Bool(b) { json.boolean(b) }
+                        Val.Text(s) { json.string(s) }
+                    }
+                } else { json.null() }
+                obj.set(&m.data.cols[ci], v)
+            }
+            append(mut &arr, obj)
+        }
+        text = json.arrayOf(arr).pretty() + "\n"
+    } else if strings.endsWith(&lo, ".jsonl") || strings.endsWith(&lo, ".ndjson") {
+        for ri in m.viewRows {
+            let row = &m.data.rows[ri]
+            var obj = json.object()
+            for ci in 0..len(m.data.cols) {
+                let v = if ci < len(row) {
+                    match &row[ci] {
+                        Val.Null { json.null() }
+                        Val.Int(n) { json.integer(n) }
+                        Val.Float(f) { json.number(f) }
+                        Val.Bool(b) { json.boolean(b) }
+                        Val.Text(s) { json.string(s) }
+                    }
+                } else { json.null() }
+                obj.set(&m.data.cols[ci], v)
+            }
+            text += obj.toStr() + "\n"
+        }
+    } else {
+        let delim: byte = if strings.endsWith(&lo, ".tsv") { '\t' } else { ',' }
+        var hdrParts: []str = []
+        for c in m.data.cols { append(mut &hdrParts, formatCsvCell(c, delim)) }
+        var sep = ""
+        sep.addByte(delim)
+        text += strings.join(&hdrParts, &sep) + "\n"
+        for ri in m.viewRows {
+            let row = &m.data.rows[ri]
+            var parts: []str = []
+            for ci in 0..len(m.data.cols) {
+                let cell = if ci < len(row) && !row[ci].isNull() { row[ci].toDisplayStr() } else { "" }
+                append(mut &parts, formatCsvCell(&cell, delim))
+            }
+            text += strings.join(&parts, &sep) + "\n"
+        }
+    }
+    try io.write(path, &text).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    return Ok(len(m.viewRows))
+}
+
+fn wrapTextLines(s: &str, width: int): []str {
+    let w = max(20, width)
+    var out: []str = []
+    for raw in strings.lines(s) {
+        if tui.width(raw) <= w {
+            append(mut &out, raw.clone())
+            continue
+        }
+        var rest = raw.clone()
+        while tui.width(&rest) > w {
+            let chunk = tui_text.truncate(&rest, w, tui_text.Side.Right)
+            // truncate adds '…'; slice exact bytes cleanly without ellipsis for inspect wrapping
+            var cut = min(w, len(rest))
+            while cut > 0 && tui.width(&rest[..cut]) > w { cut -= 1 }
+            if cut <= 0 { cut = 1 }
+            append(mut &out, rest[..cut].clone())
+            rest = rest[cut..].clone()
+        }
+        if len(rest) > 0 { append(mut &out, rest) }
+    }
+    if len(out) == 0 { append(mut &out, "") }
+    return out
+}
+
+fn (m: mut &SqlshTui) openInspect() {
+    if m.curRow < 0 || m.curRow >= len(m.viewRows) || m.curCol < 0 || m.curCol >= len(m.data.cols) {
+        return
+    }
+    let raw = m.currentCellValue()
+    let colName = &m.data.cols[m.curCol]
+    m.inspectTitle = $"Row {m.curRow + 1} · {colName}"
+    m.inspectRaw = raw.clone()
+    var formatted = raw.clone()
+    let trimmed = strings.trim(&raw)
+    if (strings.startsWith(&trimmed, "{") || strings.startsWith(&trimmed, "[")) {
+        match json.parse(&trimmed) {
+            Ok(j) { formatted = j.pretty() }
+            Err(_) {}
+        }
+    }
+    m.inspectLines = wrapTextLines(&formatted, max(40, min(80, m.cols - 10)))
+    m.inspectScroll = 0
+    m.overlay = Overlay.Inspect
+}
+
+fn (m: mut &SqlshTui) openAutocomplete() {
+    let txt = m.editor.shown()
+    let cur = m.editor.shownCursor()
+    let varCols = sessionVarCols(&m.sessSh)
+    var res = sqlsh_complete.completeInput(&txt, cur, &varCols)
+    if len(res.insertText) > 0 {
+        let localStart = res.replaceStart
+        if localStart >= 0 && localStart <= cur {
+            let nextTxt = txt[..localStart] + res.insertText + txt[cur..]
+            m.editor.setText(&nextTxt)
+            m.editor.setCursor(localStart + len(res.insertText))
+        }
+        m.acOpen = false
+        m.acCandidates = []
+        return
+    }
+    if len(res.candidates) > 1 {
+        m.acOpen = true
+        m.acReplaceStart = res.replaceStart
+        m.acCandidates = replace(mut &res.candidates, [])
+        m.acIdx = 0
+        m.acCursorEnd = cur
+    } else {
+        m.acOpen = false
+    }
+}
+
+fn (m: mut &SqlshTui) acceptAutocomplete() {
+    if !m.acOpen || m.acIdx < 0 || m.acIdx >= len(m.acCandidates) {
+        m.acOpen = false
+        return
+    }
+    let cand = &m.acCandidates[m.acIdx]
+    let txt = m.editor.shown()
+    let rs = max(0, min(m.acReplaceStart, len(txt)))
+    let ce = max(rs, min(m.acCursorEnd, len(txt)))
+    let nextTxt = txt[..rs] + cand + txt[ce..]
+    m.editor.setText(&nextTxt)
+    m.editor.setCursor(rs + len(cand))
+    m.acOpen = false
+    m.acCandidates = []
+}
+
+fn (m: mut &SqlshTui) cycleFocus(forward: bool) {
+    if forward {
+        if m.focus == FocusPane.Editor {
+            m.focus = FocusPane.Grid
+        } else if m.focus == FocusPane.Grid {
+            m.focus = if m.showSidebar { FocusPane.Tables } else { FocusPane.Editor }
+        } else {
+            m.focus = FocusPane.Editor
+        }
+    } else {
+        if m.focus == FocusPane.Editor {
+            m.focus = if m.showSidebar { FocusPane.Tables } else { FocusPane.Grid }
+        } else if m.focus == FocusPane.Grid {
+            m.focus = FocusPane.Editor
+        } else {
+            m.focus = FocusPane.Grid
+        }
+    }
+}
+
+fn (m: mut &SqlshTui) toggleSort(colIdx: int, preferDesc: bool) {
+    if colIdx < 0 || colIdx >= len(m.data.cols) { return }
+    if m.sortCol != colIdx {
+        m.sortCol = colIdx
+        m.sortDir = if preferDesc { -1 } else { 1 }
+    } else if !preferDesc {
+        if m.sortDir == 1 { m.sortDir = -1 }
+        else if m.sortDir == -1 { m.sortCol = -1; m.sortDir = 0 }
+        else { m.sortDir = 1 }
+    } else {
+        if m.sortDir == -1 { m.sortDir = 1 }
+        else if m.sortDir == 1 { m.sortCol = -1; m.sortDir = 0 }
+        else { m.sortDir = -1 }
+    }
+    m.rebuildView()
+}
+
+fn (m: mut &SqlshTui) jumpMatch(step: int) {
+    if len(m.matchRows) == 0 {
+        m.statusMsg = "no matches for '" + m.searchQuery + "'"
+        m.statusIsErr = false
+        return
+    }
+    if m.curMatch < 0 { m.curMatch = 0 }
+    else {
+        m.curMatch = (m.curMatch + step + len(m.matchRows)) % len(m.matchRows)
+    }
+    m.curRow = m.matchRows[m.curMatch]
+    m.curCol = m.matchCols[m.curMatch]
+    m.clampCursor()
+    m.statusMsg = $"match {m.curMatch + 1}/{len(m.matchRows)} for '{m.searchQuery}'"
+    m.statusIsErr = false
+}
+
+fn (m: mut &SqlshTui) insertSelectedSource(runNow: bool) {
+    if m.tableIdx < 0 || m.tableIdx >= len(m.catalog) { return }
+    let cat = &m.catalog[m.tableIdx]
+    let full = if cat.isVar { cat.name.clone() } else { cat.schema + "." + cat.name }
+    let sql = if runNow { $"FROM {full} LIMIT 100" } else { $"FROM {full} " }
+    m.editor.setText(&sql)
+    m.editor.setCursor(len(sql))
+    if runNow {
+        m.runSql(&sql, false)
+        m.focus = FocusPane.Grid
+    } else {
+        m.focus = FocusPane.Editor
+    }
+}
+
+pub fn newApp(th: tui.Theme, sh: task.Shared[Session], initialSql: &str, cols: int, rows: int, now: int): SqlshTui {
+    var ed = ta.newTextArea()
+    ed.setNow(now)
+    ed.placeholder = "FROM processes LIMIT 50  (Enter: run, Shift+Enter: newline, Tab: complete, F2: grid)"
+    let catalog = buildCatalog(&sh)
+    let emptyData = TableData{cols: [], rows: []}
+    let zeroRect = tui.Rect{x: 0, y: 0, w: 0, h: 0}
+    var app = SqlshTui{
+        th: th,
+        sessSh: sh,
+        focus: FocusPane.Editor,
+        showSidebar: cols >= 90,
+        cols: cols,
+        rows: rows,
+        now: now,
+        catalog: catalog,
+        tableIdx: 0,
+        tableScroll: 0,
+        editor: ed,
+        acOpen: false,
+        acCandidates: [],
+        acIdx: 0,
+        acReplaceStart: 0,
+        acCursorEnd: 0,
+        lastSql: "",
+        data: emptyData,
+        colWidths: [],
+        viewRows: [],
+        curRow: 0,
+        curCol: 0,
+        rowOff: 0,
+        colOff: 0,
+        sortCol: -1,
+        sortDir: 0,
+        filterQuery: "",
+        searchQuery: "",
+        matchRows: [],
+        matchCols: [],
+        curMatch: -1,
+        gridPrompt: GridPrompt.None,
+        promptBuf: "",
+        statusMsg: "Ready — F1 help · F2 switch pane · Ctrl+B sources · Ctrl+Q quit",
+        statusIsErr: false,
+        elapsedMs: 0,
+        autoRefreshMs: 0,
+        nextRefreshAt: 0,
+        overlay: Overlay.None,
+        inspectLines: [],
+        inspectTitle: "",
+        inspectRaw: "",
+        inspectScroll: 0,
+        sidebarRect: zeroRect,
+        editorRect: zeroRect,
+        gridRect: zeroRect,
+        headerY: -1,
+        dataY0: -1,
+        dataH: 10,
+        colHits: []
+    }
+    let initTrim = strings.trim(initialSql)
+    if len(initTrim) > 0 {
+        app.editor.setText(initialSql)
+        app.editor.setCursor(len(initialSql))
+        app.runSql(initialSql, false)
+        if len(app.viewRows) > 0 { app.focus = FocusPane.Grid }
+    } else {
+        app.runSql(&"SHOW TABLES", false)
+    }
+    return app
+}
+
+fn isCh(k: term.Key, c: byte): bool {
+    return k.code == term.Code.Char && k.ch == int(c) && (k.mods & (term.CTRL | term.ALT | term.SUPER)) == 0
+}
+
+fn (m: mut &SqlshTui) handleOverlayKey(k: term.Key): tea.Cmd[TuiMsg] {
+    if k.code == term.Code.Escape || isCh(k, 'q') || isCh(k, 'Q') {
+        m.overlay = Overlay.None
+        return tea.Cmd.None
+    }
+    if m.overlay == Overlay.Help {
+        if k.code == term.Code.F1 || k.code == term.Code.Enter { m.overlay = Overlay.None }
+        return tea.Cmd.None
+    }
+    // Inspect overlay
+    if k.code == term.Code.Enter {
+        m.overlay = Overlay.None
+        return tea.Cmd.None
+    }
+    if isCh(k, 'c') {
+        m.statusMsg = "Copied inspected value (" + len(m.inspectRaw).toStr() + " bytes)"
+        m.statusIsErr = false
+        return tea.Cmd.Clipboard(m.inspectRaw.clone())
+    }
+    let maxScr = max(0, len(m.inspectLines) - 10)
+    if k.code == term.Code.Up || isCh(k, 'k') {
+        m.inspectScroll = max(0, m.inspectScroll - 1)
+    } else if k.code == term.Code.Down || isCh(k, 'j') {
+        m.inspectScroll = min(maxScr, m.inspectScroll + 1)
+    } else if k.code == term.Code.PageUp {
+        m.inspectScroll = max(0, m.inspectScroll - 10)
+    } else if k.code == term.Code.PageDown {
+        m.inspectScroll = min(maxScr, m.inspectScroll + 10)
+    }
+    return tea.Cmd.None
+}
+
+fn (m: mut &SqlshTui) handleGridPromptKey(k: term.Key): tea.Cmd[TuiMsg] {
+    if k.code == term.Code.Escape {
+        if m.gridPrompt == GridPrompt.Filter && len(m.filterQuery) > 0 {
+            m.filterQuery = ""
+            m.rebuildView()
+        }
+        m.gridPrompt = GridPrompt.None
+        m.promptBuf = ""
+        return tea.Cmd.None
+    }
+    if k.code == term.Code.Enter {
+        let val = strings.trim(&m.promptBuf)
+        match m.gridPrompt {
+            GridPrompt.Search {
+                m.searchQuery = val
+                m.rebuildMatches()
+                if len(m.searchQuery) > 0 { m.jumpMatch(0) }
+            }
+            GridPrompt.Filter {
+                m.filterQuery = val
+                m.rebuildView()
+                m.statusMsg = len(m.viewRows).toStr() + " row(s) matching filter"
+                m.statusIsErr = false
+            }
+            GridPrompt.Export {
+                if len(val) > 0 {
+                    match m.exportVisible(&val) {
+                        Ok(n) {
+                            m.statusMsg = $"Exported {n} row(s) to {val}"
+                            m.statusIsErr = false
+                        }
+                        Err(e) {
+                            m.statusMsg = "export error: " + e
+                            m.statusIsErr = true
+                        }
+                    }
+                }
+            }
+            GridPrompt.None {}
+        }
+        m.gridPrompt = GridPrompt.None
+        m.promptBuf = ""
+        return tea.Cmd.None
+    }
+    if k.code == term.Code.Backspace {
+        if len(m.promptBuf) > 0 {
+            m.promptBuf = m.promptBuf[..len(m.promptBuf) - 1].clone()
+            if m.gridPrompt == GridPrompt.Filter {
+                m.filterQuery = strings.trim(&m.promptBuf)
+                m.rebuildView()
+            }
+        }
+        return tea.Cmd.None
+    }
+    if k.code == term.Code.Char && (k.mods & (term.CTRL | term.ALT | term.SUPER)) == 0 && k.ch >= 32 {
+        var ch = ""
+        strings.addRune(mut &ch, k.ch)
+        m.promptBuf += &ch
+        if m.gridPrompt == GridPrompt.Filter {
+            m.filterQuery = strings.trim(&m.promptBuf)
+            m.rebuildView()
+        }
+    }
+    return tea.Cmd.None
+}
+
+fn (m: mut &SqlshTui) handleGridKey(k: term.Key): tea.Cmd[TuiMsg] {
+    if k.code == term.Code.Tab {
+        m.cycleFocus((k.mods & term.SHIFT) == 0)
+        return tea.Cmd.None
+    }
+    if k.code == term.Code.Escape || isCh(k, 'i') {
+        m.focus = FocusPane.Editor
+        return tea.Cmd.None
+    }
+    if isCh(k, 'q') {
+        return tea.Cmd.Quit("")
+    }
+    if isCh(k, '?') {
+        m.overlay = Overlay.Help
+        return tea.Cmd.None
+    }
+    let page = max(1, m.dataH - 1)
+    if k.code == term.Code.Up || isCh(k, 'k') {
+        m.curRow -= 1
+        m.clampCursor()
+    } else if k.code == term.Code.Down || isCh(k, 'j') {
+        m.curRow += 1
+        m.clampCursor()
+    } else if k.code == term.Code.Left || isCh(k, 'h') {
+        m.curCol -= 1
+        m.clampCursor()
+    } else if k.code == term.Code.Right || isCh(k, 'l') {
+        m.curCol += 1
+        m.clampCursor()
+    } else if k.code == term.Code.PageUp {
+        m.curRow -= page
+        m.clampCursor()
+    } else if k.code == term.Code.PageDown {
+        m.curRow += page
+        m.clampCursor()
+    } else if k.code == term.Code.Home || isCh(k, 'g') {
+        m.curRow = 0
+        m.clampCursor()
+    } else if k.code == term.Code.End || isCh(k, 'G') {
+        m.curRow = max(0, len(m.viewRows) - 1)
+        m.clampCursor()
+    } else if isCh(k, 's') {
+        m.toggleSort(m.curCol, false)
+    } else if isCh(k, 'S') {
+        m.toggleSort(m.curCol, true)
+    } else if isCh(k, '/') {
+        m.gridPrompt = GridPrompt.Search
+        m.promptBuf = m.searchQuery.clone()
+    } else if isCh(k, 'n') {
+        m.jumpMatch(1)
+    } else if isCh(k, 'N') {
+        m.jumpMatch(-1)
+    } else if isCh(k, 'f') {
+        m.gridPrompt = GridPrompt.Filter
+        m.promptBuf = m.filterQuery.clone()
+    } else if isCh(k, 'e') {
+        m.gridPrompt = GridPrompt.Export
+        m.promptBuf = "result.csv"
+    } else if isCh(k, 'r') {
+        m.runSql(&m.lastSql.clone(), true)
+    } else if isCh(k, 'A') {
+        if m.autoRefreshMs > 0 {
+            m.autoRefreshMs = 0
+            m.statusMsg = "Auto-refresh off"
+        } else {
+            m.autoRefreshMs = AUTO_REFRESH_MS
+            m.nextRefreshAt = m.now + AUTO_REFRESH_MS
+            m.statusMsg = "Auto-refresh every 2s"
+        }
+        m.statusIsErr = false
+    } else if isCh(k, 'c') {
+        let cell = m.currentCellValue()
+        m.statusMsg = "Copied cell (" + len(cell).toStr() + " bytes)"
+        m.statusIsErr = false
+        return tea.Cmd.Clipboard(cell)
+    } else if k.code == term.Code.Enter || isCh(k, 'v') {
+        m.openInspect()
+    }
+    return tea.Cmd.None
+}
+
+fn (m: mut &SqlshTui) handleTablesKey(k: term.Key): tea.Cmd[TuiMsg] {
+    if k.code == term.Code.Tab {
+        m.cycleFocus((k.mods & term.SHIFT) == 0)
+        return tea.Cmd.None
+    }
+    if k.code == term.Code.Escape || isCh(k, 'i') {
+        m.focus = FocusPane.Editor
+        return tea.Cmd.None
+    }
+    if isCh(k, 'q') {
+        return tea.Cmd.Quit("")
+    }
+    let n = len(m.catalog)
+    if n == 0 { return tea.Cmd.None }
+    if k.code == term.Code.Up || isCh(k, 'k') {
+        if m.tableIdx > 0 { m.tableIdx -= 1 }
+    } else if k.code == term.Code.Down || isCh(k, 'j') {
+        if m.tableIdx + 1 < n { m.tableIdx += 1 }
+    } else if k.code == term.Code.PageUp {
+        m.tableIdx = max(0, m.tableIdx - 8)
+    } else if k.code == term.Code.PageDown {
+        m.tableIdx = min(n - 1, m.tableIdx + 8)
+    } else if k.code == term.Code.Enter {
+        m.insertSelectedSource(false)
+    } else if isCh(k, 'o') {
+        m.insertSelectedSource(true)
+    }
+    let visH = max(1, m.sidebarRect.h - 2)
+    if m.tableIdx < m.tableScroll { m.tableScroll = m.tableIdx }
+    if m.tableIdx >= m.tableScroll + visH { m.tableScroll = m.tableIdx - visH + 1 }
+    return tea.Cmd.None
+}
+
+fn (m: mut &SqlshTui) handleMouse(ms: term.Mouse): tea.Cmd[TuiMsg] {
+    if m.overlay != Overlay.None {
+        if ms.kind == term.MouseKind.Press { m.overlay = Overlay.None }
+        else if ms.kind == term.MouseKind.WheelUp { m.inspectScroll = max(0, m.inspectScroll - 3) }
+        else if ms.kind == term.MouseKind.WheelDown { m.inspectScroll = min(max(0, len(m.inspectLines) - 10), m.inspectScroll + 3) }
+        return tea.Cmd.None
+    }
+    if ms.kind == term.MouseKind.WheelUp {
+        if m.showSidebar && m.sidebarRect.contains(ms.x, ms.y) {
+            m.tableIdx = max(0, m.tableIdx - 3)
+            m.tableScroll = max(0, m.tableScroll - 3)
+        } else if m.gridRect.contains(ms.x, ms.y) {
+            m.curRow = max(0, m.curRow - 3)
+            m.clampCursor()
+        }
+        return tea.Cmd.None
+    }
+    if ms.kind == term.MouseKind.WheelDown {
+        if m.showSidebar && m.sidebarRect.contains(ms.x, ms.y) {
+            m.tableIdx = min(max(0, len(m.catalog) - 1), m.tableIdx + 3)
+        } else if m.gridRect.contains(ms.x, ms.y) {
+            m.curRow = min(max(0, len(m.viewRows) - 1), m.curRow + 3)
+            m.clampCursor()
+        }
+        return tea.Cmd.None
+    }
+    if ms.kind == term.MouseKind.Press {
+        if m.showSidebar && m.sidebarRect.contains(ms.x, ms.y) {
+            m.focus = FocusPane.Tables
+            let idx = m.tableScroll + (ms.y - (m.sidebarRect.y + 1))
+            if idx >= 0 && idx < len(m.catalog) {
+                if idx == m.tableIdx { m.insertSelectedSource(true) }
+                else { m.tableIdx = idx }
+            }
+            return tea.Cmd.None
+        }
+        if m.editorRect.contains(ms.x, ms.y) {
+            m.focus = FocusPane.Editor
+            m.acOpen = false
+            return tea.Cmd.None
+        }
+        if m.gridRect.contains(ms.x, ms.y) {
+            m.focus = FocusPane.Grid
+            if ms.y == m.headerY {
+                var hitCol = -1
+                for h in &m.colHits {
+                    if ms.x >= h.x && ms.x < h.x + h.w {
+                        hitCol = h.col
+                        break
+                    }
+                }
+                if hitCol >= 0 {
+                    m.curCol = hitCol
+                    m.toggleSort(hitCol, false)
+                }
+            } else if ms.y >= m.dataY0 && ms.y < m.dataY0 + m.dataH {
+                let r = m.rowOff + (ms.y - m.dataY0)
+                if r >= 0 && r < len(m.viewRows) {
+                    m.curRow = r
+                }
+                var hitCol = -1
+                for h in &m.colHits {
+                    if ms.x >= h.x && ms.x < h.x + h.w {
+                        hitCol = h.col
+                        break
+                    }
+                }
+                if hitCol >= 0 { m.curCol = hitCol }
+                m.clampCursor()
+            }
+            return tea.Cmd.None
+        }
+    }
+    return tea.Cmd.None
+}
+
+pub fn (m: mut &SqlshTui) update(ev: tea.Event[TuiMsg]): tea.Cmd[TuiMsg] {
+    m.now = tea.nowMs()
+    m.editor.setNow(m.now)
+    match ev {
+        tea.Event.Init {
+            return tea.Cmd.WindowTitle("sqlsh")
+        }
+        tea.Event.Resize(sz) {
+            m.cols = sz.cols
+            m.rows = sz.rows
+            return tea.Cmd.Redraw
+        }
+        tea.Event.Close {
+            return tea.Cmd.Quit("")
+        }
+        tea.Event.Msg(_) { return tea.Cmd.None }
+        tea.Event.Tick(now) {
+            m.now = now
+            if m.autoRefreshMs > 0 && now >= m.nextRefreshAt && len(m.lastSql) > 0 {
+                m.runSql(&m.lastSql.clone(), true)
+                m.nextRefreshAt = now + m.autoRefreshMs
+            }
+            return tea.Cmd.None
+        }
+        tea.Event.Input(inp) {
+            match &inp {
+                term.Input.Mouse(ms) { return m.handleMouse(ms) }
+                term.Input.Paste(_) {
+                    if m.focus == FocusPane.Editor && m.overlay == Overlay.None && m.gridPrompt == GridPrompt.None {
+                        let _ = m.editor.update(&inp)
+                    }
+                    return tea.Cmd.None
+                }
+                term.Input.Press(k) {
+                    if m.overlay != Overlay.None {
+                        return m.handleOverlayKey(k)
+                    }
+                    if m.gridPrompt != GridPrompt.None {
+                        return m.handleGridPromptKey(k)
+                    }
+                    if k.isCtrl('q') {
+                        return tea.Cmd.Quit("")
+                    }
+                    if k.code == term.Code.F1 {
+                        m.overlay = Overlay.Help
+                        return tea.Cmd.None
+                    }
+                    if k.isCtrl('b') {
+                        m.showSidebar = !m.showSidebar
+                        if !m.showSidebar && m.focus == FocusPane.Tables {
+                            m.focus = FocusPane.Editor
+                        }
+                        return tea.Cmd.None
+                    }
+                    if k.isCtrl('t') {
+                        if m.autoRefreshMs > 0 {
+                            m.autoRefreshMs = 0
+                            m.statusMsg = "Auto-refresh off"
+                        } else {
+                            m.autoRefreshMs = AUTO_REFRESH_MS
+                            m.nextRefreshAt = m.now + AUTO_REFRESH_MS
+                            m.statusMsg = "Auto-refresh every 2s"
+                        }
+                        m.statusIsErr = false
+                        return tea.Cmd.None
+                    }
+                    if k.code == term.Code.F2 || (k.code == term.Code.Tab && (k.mods & term.SHIFT) != 0) {
+                        m.acOpen = false
+                        m.cycleFocus(k.code == term.Code.F2)
+                        return tea.Cmd.None
+                    }
+                    if k.code == term.Code.F5 {
+                        m.acOpen = false
+                        let sql = m.editor.value()
+                        m.runSql(&sql, false)
+                        return tea.Cmd.None
+                    }
+                    if m.focus == FocusPane.Grid {
+                        return m.handleGridKey(k)
+                    }
+                    if m.focus == FocusPane.Tables {
+                        return m.handleTablesKey(k)
+                    }
+                    // Editor focus
+                    if m.acOpen {
+                        if k.code == term.Code.Escape {
+                            m.acOpen = false
+                            return tea.Cmd.None
+                        }
+                        if k.code == term.Code.Tab || k.code == term.Code.Down {
+                            m.acIdx = (m.acIdx + 1) % len(m.acCandidates)
+                            return tea.Cmd.None
+                        }
+                        if k.code == term.Code.Up {
+                            m.acIdx = (m.acIdx - 1 + len(m.acCandidates)) % len(m.acCandidates)
+                            return tea.Cmd.None
+                        }
+                        if k.code == term.Code.Enter {
+                            m.acceptAutocomplete()
+                            return tea.Cmd.None
+                        }
+                        m.acOpen = false
+                    }
+                    if k.code == term.Code.Tab {
+                        m.openAutocomplete()
+                        return tea.Cmd.None
+                    }
+                    if k.code == term.Code.Escape {
+                        m.focus = FocusPane.Grid
+                        return tea.Cmd.None
+                    }
+                    match m.editor.update(&inp) {
+                        ta.Edit.Submit(txt) {
+                            let sql = strings.trim(&txt)
+                            if len(sql) > 0 {
+                                // Keep edited SQL visible so user can tweak and re-run cleanly
+                                m.editor.setText(&txt)
+                                m.editor.setCursor(len(m.editor.shown()))
+                                m.runSql(&sql, false)
+                            }
+                        }
+                        ta.Edit.SubmitNow(txt) {
+                            let sql = strings.trim(&txt)
+                            if len(sql) > 0 {
+                                m.editor.setText(&txt)
+                                m.editor.setCursor(len(m.editor.shown()))
+                                m.runSql(&sql, false)
+                            }
+                        }
+                        ta.Edit.Exit { return tea.Cmd.Quit("") }
+                        ta.Edit.ExitArmed {
+                            m.statusMsg = m.editor.exitMessage()
+                            m.statusIsErr = false
+                        }
+                        ta.Edit.Cleared(_) {
+                            m.statusMsg = "Cleared SQL buffer"
+                            m.statusIsErr = false
+                        }
+                        else {}
+                    }
+                    return tea.Cmd.None
+                }
+                else {}
+            }
+            return tea.Cmd.None
+        }
+    }
+}
+
+pub fn (m: &SqlshTui) nextWake(now: int): int {
+    if m.autoRefreshMs > 0 && m.nextRefreshAt > 0 {
+        return max(50, m.nextRefreshAt - now)
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------- rendering
+
+fn (m: mut &SqlshTui) drawHeader(scr: mut &tui.Screen, r: tui.Rect) {
+    let bg = m.th.solidBg(m.th.backgroundPanel)
+    scr.fill(r, tui.Style.bg(bg))
+    var x = scr.put(r.x, r.y, " sqlsh ", tui.Style.of(m.th.background, m.th.primary).bold())
+    let paneLabel = match m.focus {
+        FocusPane.Editor { " [EDITOR] " }
+        FocusPane.Grid { " [GRID] " }
+        FocusPane.Tables { " [TABLES] " }
+    }
+    x = scr.put(x + 1, r.y, paneLabel, tui.Style.of(m.th.accent, bg).bold())
+    let cwd = os.cwd()
+    let avail = max(0, r.right() - x - 34)
+    if avail > 6 {
+        x = scr.put(x + 1, r.y, &tui_text.truncate(&cwd, avail, tui_text.Side.Left), tui.Style.of(m.th.textMuted, bg))
+    }
+    var rightInfo = ""
+    if m.autoRefreshMs > 0 { rightInfo += "AUTO 2s · " }
+    if len(m.filterQuery) > 0 { rightInfo += "FILT:" + m.filterQuery + " · " }
+    rightInfo += $"{len(m.viewRows)} rows · F1 Help"
+    scr.putRight(r.right() - 1, r.y, &rightInfo, tui.Style.of(m.th.textMuted, bg))
+}
+
+fn (m: mut &SqlshTui) drawSidebar(scr: mut &tui.Screen, r: tui.Rect) {
+    m.sidebarRect = r
+    let active = m.focus == FocusPane.Tables
+    let bg = m.th.solidBg(m.th.backgroundPanel)
+    let bdrSt = tui.Style.of(if active { m.th.borderActive } else { m.th.border }, bg)
+    scr.fill(r, tui.Style.bg(bg))
+    scr.box(r, tui.Border.Rounded, bdrSt)
+    let titleSt = tui.Style.of(if active { m.th.primary } else { m.th.text }, bg).bold()
+    scr.put(r.x + 2, r.y, " Sources (o run) ", titleSt)
+
+    let inner = r.inset(1)
+    if inner.isEmpty() { return }
+    scr.setClip(inner)
+    for dy in 0..inner.h {
+        let idx = m.tableScroll + dy
+        if idx >= len(m.catalog) { break }
+        let entry = &m.catalog[idx]
+        let isSel = idx == m.tableIdx
+        let rowBg = if isSel { m.th.backgroundElement } else { bg }
+        let rowRect = tui.Rect{x: inner.x, y: inner.y + dy, w: inner.w, h: 1}
+        scr.fill(rowRect, tui.Style.bg(rowBg))
+        let mark = if isSel { "▌" } else { " " }
+        let prefix = if entry.isVar { "let " } else { entry.schema + "." }
+        let label = prefix + entry.name
+        let fg = if entry.isVar { m.th.accent } else if isSel { m.th.primary } else { m.th.text }
+        var st = tui.Style.of(fg, rowBg)
+        if isSel { st = st.bold() }
+        scr.put(inner.x, inner.y + dy, mark, tui.Style.of(m.th.primary, rowBg))
+        scr.put(inner.x + 1, inner.y + dy, &tui_text.truncate(&label, max(1, inner.w - 2), tui_text.Side.Right), st)
+    }
+    scr.clearClip()
+}
+
+fn (m: mut &SqlshTui) drawEditor(scr: mut &tui.Screen, r: tui.Rect) {
+    m.editorRect = r
+    let active = m.focus == FocusPane.Editor
+    let bg = m.th.solidBg(m.th.backgroundPanel)
+    let bdrSt = tui.Style.of(if active { m.th.borderActive } else { m.th.border }, bg)
+    scr.fill(r, tui.Style.bg(bg))
+    scr.box(r, tui.Border.Rounded, bdrSt)
+    let titleSt = tui.Style.of(if active { m.th.primary } else { m.th.text }, bg).bold()
+    scr.put(r.x + 2, r.y, " SQL (Enter: run · Tab: complete · F2: grid) ", titleSt)
+    let inner = r.inset(1)
+    if inner.isEmpty() { return }
+    m.editor.draw(mut &scr, inner, &m.th, bg)
+    if !active || m.overlay != Overlay.None || m.gridPrompt != GridPrompt.None || m.acOpen {
+        scr.hideCursor()
+    }
+}
+
+fn (m: mut &SqlshTui) drawGrid(scr: mut &tui.Screen, r: tui.Rect) {
+    m.gridRect = r
+    m.colHits = []
+    let active = m.focus == FocusPane.Grid
+    let bg = m.th.solidBg(m.th.background)
+    let bdrSt = tui.Style.of(if active { m.th.borderActive } else { m.th.border }, bg)
+    scr.fill(r, tui.Style.bg(bg))
+    scr.box(r, tui.Border.Rounded, bdrSt)
+    let titleSt = tui.Style.of(if active { m.th.primary } else { m.th.text }, bg).bold()
+    var title = $" Results ({len(m.viewRows)} rows) "
+    if active { title = $" Results ({len(m.viewRows)} rows · s:sort /:find f:filt v:inspect e:export) " }
+    scr.put(r.x + 2, r.y, &tui_text.truncate(&title, max(1, r.w - 4), tui_text.Side.Right), titleSt)
+
+    let inner = r.inset(1)
+    if inner.isEmpty() || len(m.data.cols) == 0 {
+        m.headerY = -1
+        m.dataY0 = -1
+        m.dataH = max(1, inner.h - 1)
+        if !inner.isEmpty() {
+            scr.put(inner.x + 1, inner.y, "(no columns — run a SQL query above)", tui.Style.of(m.th.textMuted, bg))
+        }
+        return
+    }
+
+    scr.setClip(inner)
+    m.headerY = inner.y
+    m.dataY0 = inner.y + 1
+    m.dataH = max(1, inner.h - 1)
+    m.clampCursor()
+
+    // Ensure curCol is scrolled into horizontal view cleanly
+    var xCheck = inner.x
+    var visibleCols = 0
+    for c in m.colOff..len(m.data.cols) {
+        let w = m.colWidths[c]
+        if visibleCols > 0 && xCheck + w + 1 > inner.right() { break }
+        xCheck += w + 2
+        visibleCols += 1
+    }
+    if m.curCol >= m.colOff + visibleCols {
+        m.colOff = max(0, m.curCol - max(0, visibleCols - 1))
+    }
+
+    // Header row
+    let hdrBg = m.th.solidBg(m.th.backgroundPanel)
+    scr.fill(tui.Rect{x: inner.x, y: inner.y, w: inner.w, h: 1}, tui.Style.bg(hdrBg))
+    var cx = inner.x + 1
+    for c in m.colOff..len(m.data.cols) {
+        if cx >= inner.right() { break }
+        let cw = min(m.colWidths[c], inner.right() - cx)
+        append(mut &m.colHits, ColHit{col: c, x: cx, w: cw})
+        var lbl = m.data.cols[c].clone()
+        if m.sortCol == c {
+            lbl += if m.sortDir > 0 { " ▲" } else if m.sortDir < 0 { " ▼" } else { "" }
+        }
+        let hfg = if c == m.curCol && active { m.th.primary } else { m.th.text }
+        scr.put(cx, inner.y, &tui_text.truncate(&lbl, cw, tui_text.Side.Right), tui.Style.of(hfg, hdrBg).bold())
+        cx += cw + 2
+        if cx - 1 < inner.right() {
+            scr.put(cx - 2, inner.y, "│", tui.Style.of(m.th.borderSubtle, hdrBg))
+        }
+    }
+
+    // Data rows
+    for dy in 0..m.dataH {
+        let vi = m.rowOff + dy
+        if vi >= len(m.viewRows) { break }
+        let ri = m.viewRows[vi]
+        let row = &m.data.rows[ri]
+        let y = m.dataY0 + dy
+        let isCurRow = vi == m.curRow
+        let rowBg = if isCurRow && active { m.th.backgroundElement } else { bg }
+        scr.fill(tui.Rect{x: inner.x, y: y, w: inner.w, h: 1}, tui.Style.bg(rowBg))
+        for hit in &m.colHits {
+            let c = hit.col
+            let raw = if c < len(row) { row[c].toDisplayStr() } else { "" }
+            let clean = strings.replaceAll(&raw, "\n", "↵")
+            let isCurCell = isCurRow && c == m.curCol && active
+            let cellBg = if isCurCell { m.th.primary } else { rowBg }
+            let cellFg = if isCurCell {
+                m.th.background
+            } else if c < len(row) && row[c].isNull() {
+                m.th.textMuted
+            } else {
+                m.th.text
+            }
+            if isCurCell {
+                scr.fill(tui.Rect{x: hit.x, y: y, w: hit.w, h: 1}, tui.Style.bg(cellBg))
+            }
+            var cst = tui.Style.of(cellFg, cellBg)
+            if isCurCell { cst = cst.bold() }
+            scr.put(hit.x, y, &tui_text.truncate(&clean, hit.w, tui_text.Side.Right), cst)
+            if hit.x + hit.w + 1 < inner.right() {
+                scr.put(hit.x + hit.w, y, "│", tui.Style.of(m.th.borderSubtle, rowBg))
+            }
+        }
+    }
+    scr.clearClip()
+}
+
+fn (m: mut &SqlshTui) drawAutocomplete(scr: mut &tui.Screen) {
+    if !m.acOpen || len(m.acCandidates) == 0 || m.focus != FocusPane.Editor { return }
+    let maxShow = min(8, len(m.acCandidates))
+    var boxW = 24
+    for i in 0..len(m.acCandidates) {
+        let w = tui.width(&m.acCandidates[i]) + 4
+        if w > boxW { boxW = w }
+    }
+    boxW = min(boxW, max(20, m.editorRect.w - 4))
+    let boxH = maxShow + 2
+    var bx = m.editorRect.x + 2
+    var by = m.editorRect.bottom()
+    if by + boxH > m.rows - 1 {
+        by = max(1, m.editorRect.y - boxH)
+    }
+    let boxRect = tui.Rect{x: bx, y: by, w: boxW, h: boxH}
+    let bg = m.th.solidBg(m.th.backgroundMenu)
+    scr.fill(boxRect, tui.Style.bg(bg))
+    scr.box(boxRect, tui.Border.Rounded, tui.Style.of(m.th.borderActive, bg))
+    let startIdx = max(0, m.acIdx - maxShow + 1)
+    for dy in 0..maxShow {
+        let ci = startIdx + dy
+        if ci >= len(m.acCandidates) { break }
+        let isSel = ci == m.acIdx
+        let itemBg = if isSel { m.th.primary } else { bg }
+        let itemFg = if isSel { m.th.background } else { m.th.text }
+        let lineR = tui.Rect{x: boxRect.x + 1, y: boxRect.y + 1 + dy, w: boxW - 2, h: 1}
+        scr.fill(lineR, tui.Style.bg(itemBg))
+        scr.put(lineR.x + 1, lineR.y, &tui_text.truncate(&m.acCandidates[ci], max(1, lineR.w - 2), tui_text.Side.Right), tui.Style.of(itemFg, itemBg))
+    }
+}
+
+fn (m: mut &SqlshTui) drawOverlay(scr: mut &tui.Screen) {
+    if m.overlay == Overlay.None { return }
+    if m.overlay == Overlay.Help {
+        var dlg = w.newDialog(&"sqlsh TUI Keybindings", w.DialogSize.Medium)
+        dlg.hints = [w.Hint{key: "Esc / q", label: "close"}]
+        let body = dlg.draw(mut &scr, &m.th, 13)
+        let bg = m.th.solidBg(m.th.backgroundPanel)
+        let st = tui.Style.of(m.th.text, bg)
+        let muted = tui.Style.of(m.th.textMuted, bg)
+        let lines = [
+            "Global:   F2 / Shift+Tab cycle panes · Ctrl+B toggle sources · Ctrl+T auto-refresh · Ctrl+Q quit",
+            "Editor:   Enter run SQL · Shift+Enter / Ctrl+J newline · Tab autocomplete · Ctrl+R history",
+            "Grid:     Arrows/hjkl move · s/S sort col · / search (n/N) · f filter · e export · c copy",
+            "Grid:     Enter / v inspect cell (auto pretty-prints JSON) · r re-run · A auto-refresh · i edit",
+            "Sources:  Up/Down select · Enter insert FROM <table> · o run FROM <table> LIMIT 100"
+        ]
+        for i in 0..min(len(lines), body.h) {
+            scr.put(body.x, body.y + i * 2, &tui_text.truncate(&lines[i], body.w, tui_text.Side.Right), if i == 0 { st.bold() } else { muted })
+        }
+        return
+    }
+    // Inspect overlay
+    let bodyH = min(max(8, m.rows / 2), max(8, len(m.inspectLines)))
+    var dlg = w.newDialog(&m.inspectTitle, w.DialogSize.Large)
+    dlg.hints = [
+        w.Hint{key: "Up/Down", label: "scroll"},
+        w.Hint{key: "c", label: "copy"},
+        w.Hint{key: "Esc", label: "close"}
+    ]
+    let body = dlg.draw(mut &scr, &m.th, bodyH)
+    let bg = m.th.solidBg(m.th.backgroundPanel)
+    scr.setClip(body)
+    for dy in 0..body.h {
+        let li = m.inspectScroll + dy
+        if li >= len(m.inspectLines) { break }
+        scr.put(body.x, body.y + dy, &tui_text.truncate(&m.inspectLines[li], body.w, tui_text.Side.Right), tui.Style.of(m.th.text, bg))
+    }
+    scr.clearClip()
+}
+
+fn (m: mut &SqlshTui) drawStatus(scr: mut &tui.Screen, r: tui.Rect) {
+    let bg = m.th.solidBg(m.th.backgroundPanel)
+    scr.fill(r, tui.Style.bg(bg))
+    if m.gridPrompt != GridPrompt.None {
+        let lbl = match m.gridPrompt {
+            GridPrompt.Search { " search /: " }
+            GridPrompt.Filter { " filter: " }
+            GridPrompt.Export { " export path (.csv/.tsv/.json/.jsonl): " }
+            GridPrompt.None { "" }
+        }
+        var x = scr.put(r.x, r.y, lbl, tui.Style.of(m.th.accent, bg).bold())
+        x = scr.put(x, r.y, &m.promptBuf, tui.Style.of(m.th.text, bg))
+        scr.setCursor(min(r.right() - 1, x), r.y)
+        return
+    }
+    let fg = if m.statusIsErr { m.th.error } else { m.th.text }
+    scr.put(r.x + 1, r.y, &tui_text.truncate(&m.statusMsg, max(1, r.w - 2), tui_text.Side.Right), tui.Style.of(fg, bg))
+}
+
+pub fn (m: mut &SqlshTui) draw(scr: mut &tui.Screen) {
+    let area = scr.area()
+    m.cols = area.w
+    m.rows = area.h
+    if area.w < 40 || area.h < 12 {
+        scr.drawTooSmall(tui.Style.of(m.th.warning, m.th.solidBg(m.th.background)))
+        scr.hideCursor()
+        return
+    }
+    let vRows = tui.splitV(area, &[tui.Constraint.Fixed(1), tui.Constraint.Fill(1), tui.Constraint.Fixed(1)])
+    m.drawHeader(mut &scr, vRows[0])
+    m.drawStatus(mut &scr, vRows[2])
+
+    var workArea = vRows[1]
+    if m.showSidebar && workArea.w >= 72 {
+        let hSplit = tui.splitH(workArea, &[tui.Constraint.Fixed(SIDEBAR_W), tui.Constraint.Fill(1)])
+        m.drawSidebar(mut &scr, hSplit[0])
+        workArea = hSplit[1]
+    } else {
+        m.sidebarRect = tui.Rect{x: 0, y: 0, w: 0, h: 0}
+    }
+
+    let lineCnt = max(2, strings.count(&m.editor.shown(), "\n") + 1)
+    let edH = min(max(4, lineCnt + 2), max(5, workArea.h / 3))
+    let mainSplit = tui.splitV(workArea, &[tui.Constraint.Fixed(edH), tui.Constraint.Fill(1)])
+    m.drawEditor(mut &scr, mainSplit[0])
+    m.drawGrid(mut &scr, mainSplit[1])
+    m.drawAutocomplete(mut &scr)
+    m.drawOverlay(mut &scr)
+}
+
+// ---------------------------------------------------------------- runner
+
+pub fn run(sess: mut &Session, initialSql: &str): Result[Unit, str] {
+    var owned = replace(mut &sess, sqlsh_exec.newSession())
+    let sh = task.shared(owned)
+    let initSql = initialSql.clone()
+    var opts = tea.defaultOptions()
+    let runRes = tea.start[TuiMsg, SqlshTui](&opts, fn(env: &tea.Env): SqlshTui {
+        return newApp(env.theme.clone(), sh.share(), &initSql, env.size.cols, env.size.rows, tea.nowMs())
+    })
+    sh.with(fn(s: mut &Session) {
+        let taken = replace(mut &s, sqlsh_exec.newSession())
+        let _ = replace(mut &sess, taken)
+    }, here())
+    match runRes {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err(e.toStr()) }
+    }
+}

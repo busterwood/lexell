@@ -218,7 +218,7 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 ## sqlsh
 
-[sqlsh](SQLSH.md) is an in-process SQL shell for Linux in one ~1.4 MB executable. It queries `/proc`, filesystems, file contents (`lines`, `grep`, CSV/TSV with headers, JSON, JSONL), and command outputs using `FROM`-first SQL with flexible `SELECT` placement, CTEs, joins, Tab autocomplete, and full SQL/JSON support (`JSON_TABLE`, `JSON_VALUE`/`QUERY`/`EXISTS`, `IS JSON`, `->`/`->>`, JSONPath, and JSON aggregates) instead of text pipelines. [SQLSH.md](SQLSH.md) covers the syntax, examples, and built-in sources.
+[sqlsh](SQLSH.md) is an in-process SQL shell for Linux in one ~1.6 MB executable with CLI batch, raw-mode REPL, and full-screen `--tui` modes. It queries `/proc`, filesystems, file contents (`lines`, `grep`, CSV/TSV with headers, JSON, JSONL), and command outputs using `FROM`-first streaming SQL with flexible `SELECT` placement, CTEs, joins, Tab autocomplete, and full SQL/JSON support (`JSON_TABLE`, `JSON_VALUE`/`QUERY`/`EXISTS`, `IS JSON`, `->`/`->>`, JSONPath, and JSON aggregates) instead of text pipelines. [SQLSH.md](SQLSH.md) covers the syntax, examples, TUI, and built-in sources.
 
 ## Why I built Lexell
 

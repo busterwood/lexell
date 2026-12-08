@@ -1,6 +1,6 @@
 # sqlsh
 
-**An in-process SQL shell for Linux — `/proc`, filesystems, CSV/TSV, full SQL/JSON, and commands in one ~1.4 MB executable.**
+**An in-process SQL shell for Linux — `/proc`, filesystems, CSV/TSV, full SQL/JSON, streaming execution, and an interactive TUI in one ~1.6 MB executable.**
 
 `sqlsh` is a single-binary SQL shell written in [Lexell](README.md) for composing queries across Linux process state, directory trees, and structured or line-oriented files without `cat | grep | awk | sort | sed` text-parsing pipelines or a client-server daemon.
 
@@ -204,8 +204,9 @@ SELECT f.name AS file,
 
 ### Command-line flags
 
-* `-c`, `--command SQL` — Execute `;`-separated SQL statements and exit (can be repeated)
-* `-f`, `--file FILE` — Execute SQL statements from a file and exit
+* `-c`, `--command SQL` — Execute `;`-separated SQL statements and exit (can be repeated, or pre-load in `--tui`)
+* `-f`, `--file FILE` — Execute SQL statements from a file and exit (or pre-load in `--tui`)
+* `-T`, `--tui` — Launch the full-screen `tui_tea` TUI workbench
 * `-F`, `--format FMT` — `unicode` (default), `aligned`, `csv`, `tsv`, `json`, `jsonl`, `unaligned`, `html`
 * `-x`, `--expanded` — Vertical record display
 * `-H`, `--no-header` / `-t` — Omit headers and row-count footer
@@ -228,7 +229,20 @@ When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads S
 * `\tables` / `\dt` / `SHOW TABLES` — List built-in tables and functions
 * `\d <name>` / `DESCRIBE <name>` — Describe a built-in source or session `LET` variable
 * `\vars` — List session `LET` variables
-* `\format <fmt>`, `\x`, `\timing`, `help` / `?`, `exit` / `quit` / `\q`
+* `\format <fmt>`, `\x`, `\timing`, `\tui`, `help` / `?`, `exit` / `quit` / `\q`
+
+### Full-screen TUI mode (`--tui` / `\tui`)
+
+Built with Lexell's TUI framework (`tui`, `tui_tea`, `tui_textarea`, `tui_widgets`) in [sqlsh_tui.lxl](lexell/cmd/sqlsh_tui.lxl):
+
+```sh
+./lexell/cmd/out/sqlsh --tui
+./lexell/cmd/out/sqlsh --tui -c "FROM proc.processes ORDER BY rss_bytes DESC LIMIT 50"
+```
+
+* **Three-pane layout:** toggleable `Sources` catalog sidebar (`proc.*`, `fs.*`, `sys.*`, `sh.*`, `json.*`, and session `LET` vars), multi-line `SQL` editor with a floating `Tab` autocomplete popup, and a scrollable/clickable `Results` grid.
+* **Grid tools:** sort ascending/descending (`s` / `S` or click column header), live row filter (`f`), substring search (`/` with `n`/`N`), export visible rows to `.csv`/`.tsv`/`.json`/`.jsonl` (`e`), copy cell to clipboard (`c`), inspect cell / pretty-print JSON (`v` / `Enter`), and 2s auto-refresh (`A` / `Ctrl+T`) for live `/proc` views.
+* **Key navigation:** `F2` / `Shift+Tab` cycles panes, `Ctrl+B` toggles the `Sources` drawer, `F1` shows all keybindings, `Ctrl+Q` quits (preserving `LET` vars when entered via `\tui` from the REPL).
 
 ---
 

@@ -603,11 +603,13 @@ fn main() {{
     let r10 = sqlsh_complete.completeInput("FROM my_procs WHERE cust", 24, &vars)
     check(r10.insertText == "custom_col ", "LET col -> " + r10.insertText)
 
-    // SQL/JSON completion
+    // SQL/JSON & TUI REPL completion
     let r11 = sqlsh_complete.completeInput("SELECT JSON_VAL", 15, &vars)
     check(r11.insertText == "JSON_VALUE(", "JSON_VAL -> " + r11.insertText)
     let r12 = sqlsh_complete.completeInput("FROM JSON_TAB", 13, &vars)
     check(r12.insertText == "JSON_TABLE(", "FROM JSON_TAB -> " + r12.insertText)
+    let r13 = sqlsh_complete.completeInput("\\\\tu", 3, &vars)
+    check(r13.insertText == "\\\\tui", "\\\\tu -> " + r13.insertText)
 
     println("complete_ok")
 }}
@@ -628,6 +630,148 @@ fn main() {{
         finally:
             if os.path.exists(comp_test):
                 os.remove(comp_test)
+
+        # 11. Full-screen TUI offscreen test (via sqlsh_tui module) & --help check
+        help_out, _ = run_sqlsh(exe, ["--help"])
+        assert "--tui" in help_out, help_out
+
+        tui_test = os.path.join(HERE, "_tmp_tui_test.lxl")
+        tui_exe = os.path.join(tmp, "tui_test")
+        tui_csv = os.path.join(tmp, "tui_export.csv")
+        with open(tui_test, "w") as f:
+            f.write(
+                f'''import "strings"
+import "task"
+import "term"
+import "tui"
+import "tui_tea" as tea
+import "./sqlsh_exec"
+import "./sqlsh_tui"
+
+fn check(ok: bool, msg: &str) {{
+    if !ok {{ panic(msg) }}
+}}
+
+fn k(s: &str): tea.Event[sqlsh_tui.TuiMsg] {{
+    return tea.Event.Input(term.Input.Press(term.parseKey(s).unwrap()))
+}}
+
+fn send(app: mut &sqlsh_tui.SqlshTui, s: &str): tea.Cmd[sqlsh_tui.TuiMsg] {{
+    return app.update(k(s))
+}}
+
+fn sendDrop(app: mut &sqlsh_tui.SqlshTui, s: &str) {{
+    let _c = app.update(k(s))
+}}
+
+fn typeStr(app: mut &sqlsh_tui.SqlshTui, txt: &str) {{
+    for i in 0..len(txt) {{
+        let ch = txt[i]
+        let key = term.Key{{code: term.Code.Char, ch: int(ch), mods: 0}}
+        let _c = app.update(tea.Event.Input(term.Input.Press(key)))
+    }}
+}}
+
+fn main() {{
+    let sess = sqlsh_exec.newSession()
+    let sh = task.shared(sess)
+    let initSql = "SELECT 2 AS id, '{{\\\"user\\\":\\\"Bob\\\"}}' AS meta UNION SELECT 1 AS id, '{{\\\"user\\\":\\\"Alice\\\"}}' AS meta ORDER BY id"
+    var app = sqlsh_tui.newApp(tui.defaultTheme(true), sh.share(), &initSql, 110, 32, 1000)
+    var scr = tui.newScreen(110, 32)
+
+    // Initial render with Grid focused and JSON rows loaded
+    app.draw(mut &scr)
+    let d0 = scr.dumpText()
+    check(strings.contains(&d0, "sqlsh"), "header missing")
+    check(strings.contains(&d0, "[GRID]"), "grid focus missing")
+    check(strings.contains(&d0, "Sources"), "sidebar missing")
+    check(strings.contains(&d0, "Alice"), "row 1 missing")
+    check(strings.contains(&d0, "Bob"), "row 2 missing")
+
+    // Inspect cell (JSON pretty-print) via 'v', then close via Escape
+    sendDrop(mut &app, "v")
+    app.draw(mut &scr)
+    let dInsp = scr.dumpText()
+    check(strings.contains(&dInsp, "Row 1"), "inspect title missing")
+    check(strings.contains(&dInsp, "\\"user\\""), "inspect pretty JSON missing")
+    sendDrop(mut &app, "escape")
+
+    // Copy cell to clipboard ('c')
+    let copyCmd = send(mut &app, "c")
+    let isClip = match copyCmd {{
+        tea.Cmd.Clipboard(_) {{ true }}
+        else {{ false }}
+    }}
+    check(isClip, "expected Cmd.Clipboard on c")
+
+    // Reverse sort on id ('S') -> Bob (id=2) moves to row 0
+    sendDrop(mut &app, "S")
+    check(len(app.viewRows) == 2 && app.viewRows[0] == 1, "reverse sort failed")
+
+    // Filter ('f' + "Alice" + Enter) -> 1 row
+    sendDrop(mut &app, "f")
+    typeStr(mut &app, "Alice")
+    sendDrop(mut &app, "enter")
+    check(len(app.viewRows) == 1, "filter failed")
+
+    // Export visible filtered row to CSV ('e' + path + Enter)
+    sendDrop(mut &app, "e")
+    for _bi in 0..16 {{ sendDrop(mut &app, "backspace") }}
+    typeStr(mut &app, "{tui_csv}")
+    sendDrop(mut &app, "enter")
+    app.draw(mut &scr)
+    check(strings.contains(&scr.dumpText(), "Exported 1 row"), "export status missing")
+
+    // Toggle Help ('?') then close ('escape')
+    sendDrop(mut &app, "?")
+    app.draw(mut &scr)
+    check(strings.contains(&scr.dumpText(), "Keybindings"), "help dialog missing")
+    sendDrop(mut &app, "escape")
+
+    // Focus Editor ('i'), type LET statement, verify session LET persists via shared handle
+    sendDrop(mut &app, "i")
+    sendDrop(mut &app, "ctrl+c")
+    typeStr(mut &app, "LET my_tbl = SELECT 42 AS answer")
+    sendDrop(mut &app, "enter")
+    app.draw(mut &scr)
+    check(strings.contains(&scr.dumpText(), "my_tbl"), "LET var missing in sidebar")
+
+    // Test Tab autocomplete inside Editor ("FROM proces" -> "FROM processes ")
+    sendDrop(mut &app, "ctrl+c")
+    typeStr(mut &app, "FROM proces")
+    sendDrop(mut &app, "tab")
+    check(strings.contains(&app.editor.shown(), "processes"), "TUI tab completion failed: " + app.editor.shown())
+
+    // Quit ('ctrl+q') returns Cmd.Quit
+    let qCmd = send(mut &app, "ctrl+q")
+    let isQuit = match qCmd {{
+        tea.Cmd.Quit(_) {{ true }}
+        else {{ false }}
+    }}
+    check(isQuit, "expected Cmd.Quit on ctrl+q")
+
+    println("tui_ok")
+}}
+'''
+            )
+        try:
+            bres = subprocess.run(
+                [DEFAULT_LXLC, tui_test, "-o", tui_exe],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            if bres.returncode != 0:
+                raise RuntimeError(f"tui test compile failed:\n{bres.stdout}\n{bres.stderr}")
+            env = os.environ.copy()
+            env["LXL_CHECK"] = "1"
+            rres = subprocess.run([tui_exe], capture_output=True, text=True, env=env)
+            if rres.returncode != 0 or rres.stdout.strip() != "tui_ok":
+                raise AssertionError(f"tui test failed ({rres.returncode}):\n{rres.stdout}\n{rres.stderr}")
+            with open(tui_csv) as f:
+                csv_content = f.read()
+            assert "Alice" in csv_content and "Bob" not in csv_content, csv_content
+        finally:
+            if os.path.exists(tui_test):
+                os.remove(tui_test)
 
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0
