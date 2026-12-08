@@ -89,8 +89,8 @@ def make_http_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 840, 410
     groups = [
-        ("HTTP/1.1 (10 clients)", [("Lexell", 143.9, t["lex"]), ("Node.js", 109.0, t["peer2"]), ("Go net/http", 92.7, t["peer1"])], "1.55× Go · 1.32× Node"),
-        ("HTTP/1.1 (100 clients)", [("Lexell", 139.3, t["lex"]), ("Node.js", 109.3, t["peer2"]), ("Go net/http", 90.8, t["peer1"])], "1.53× Go · 1.27× Node"),
+        ("HTTP/1.1 (10 clients)", [("Lexell", 158.7, t["lex"]), ("Node.js", 120.2, t["peer2"]), ("Go net/http", 99.2, t["peer1"])], "1.60× Go · 1.32× Node"),
+        ("HTTP/1.1 (100 clients)", [("Lexell", 155.2, t["lex"]), ("Node.js", 120.1, t["peer2"]), ("Go net/http", 98.0, t["peer1"])], "1.58× Go · 1.29× Node"),
         ("HTTP/2 h2c (10×10)", [("Lexell", 294.0, t["lex"]), ("Node.js", 82.7, t["peer2"]), ("Go net/http", 42.9, t["peer1"])], "6.86× Go · 3.56× Node"),
         ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 276.1, t["lex"]), ("Node.js", 68.3, t["peer2"]), ("Go net/http", 41.4, t["peer1"])], "6.67× Go · 4.04× Node"),
         ("HTTP/3 QUIC (1×100)", [("Lexell", 111.8, t["lex"]), ("Go quic-go", 90.2, t["peer1"])], "1.24× Go quic-go"),
@@ -660,25 +660,25 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     w, h = 840, 560
     # All 19 shared normal scalar benchmarks (Lexell / Rust ratio, <1.0 = Lexell faster)
     rows = [
-        ("alloc", 22, 501),
-        ("lists", 94, 605),
-        ("trees", 76, 422),
-        ("matmul", 47, 179),
-        ("strings", 95, 348),
-        ("maps", 313, 750),
-        ("bitpack", 307, 469),
-        ("fib", 715, 1064),
-        ("sieve", 380, 511),
-        ("array", 325, 436),
-        ("enum_eval", 153, 179),
-        ("interp", 169, 190),
+        ("alloc", 22, 428),
+        ("lists", 92, 599),
+        ("trees", 76, 417),
+        ("strings", 94, 339),
+        ("matmul", 47, 133),
+        ("maps", 320, 792),
+        ("interp", 167, 283),
+        ("bitpack", 292, 464),
+        ("fib", 713, 1076),
+        ("sieve", 382, 573),
+        ("array", 328, 439),
+        ("enum_eval", 156, 172),
+        ("hashagg", 157, 167),
         ("varint_csv", 96, 101),
-        ("hashagg", 155, 161),
+        ("btree", 130, 131),
         ("loop", 534, 534),
-        ("btree", 132, 131),
-        ("tokens", 141, 133),
-        ("closures", 86, 79),
-        ("nbody", 233, 208),
+        ("closures", 84, 82),
+        ("tokens", 143, 134),
+        ("nbody", 233, 209),
     ]
     max_ratio = 1.25
     left = 108
@@ -690,7 +690,7 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     parts = [
         text_el(22, 30, "Scalar Microbenchmarks — Lexell vs Rust (Relative Wall Time)", size=15.5, fill=t["title"], weight="700"),
         text_el(22, 48, "Ratio = Lexell / Rust at fixed 3.8 GHz (native -O vs rustc opt-level=3) — lower is better (below 1.0× favors Lexell)", size=11.5, fill=t["sub"]),
-        draw_legend([("Lexell faster or level (<= 1.02×)", t["lex"]), ("Rust faster (> 1.02×)", t["peer1"]), ("Rust baseline (1.0×)", t["peer2"])], 22, 70, t),
+        draw_legend([("Lexell faster or level (<= 1.00×)", t["lex"]), ("Rust faster (> 1.00×)", t["peer1"]), ("Rust baseline (1.0×)", t["peer2"])], 22, 70, t),
     ]
 
     for tick in [0.0, 0.5, 1.0]:
@@ -707,17 +707,17 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     for name, lv, rv in rows:
         ratio = lv / rv
         bw = max(4.0, (ratio / max_ratio) * bar_span)
-        col = t["lex"] if ratio <= 1.02 else t["peer1"]
+        col = t["lex"] if ratio <= 1.005 else t["peer1"]
         parts.append(text_el(left - 10, y + 12, name, size=11, fill=t["label"], weight="600", anchor="end"))
         parts.append(f'  <rect x="{left:.1f}" y="{y+1:.1f}" width="{bw:.1f}" height="14" rx="3" fill="{col}"/>')
-        parts.append(text_el(left + bw + 6, y + 12, f"{ratio:.2f}×", size=10.5, fill=t["val"] if ratio <= 1.02 else t["val_muted"], weight="700" if ratio <= 1.02 else "400"))
+        parts.append(text_el(left + bw + 6, y + 12, f"{ratio:.2f}×", size=10.5, fill=t["val"] if ratio <= 1.005 else t["val_muted"], weight="700" if ratio <= 1.005 else "400"))
         parts.append(text_el(w - 20, y + 12, f"{lv:,} ms vs {rv:,} ms", size=10, fill=t["val_muted"], anchor="end"))
         y += 21.4
 
     by = 516
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(98, by + 18, "14/19 faster than Rust (2 level, max 1.12×) · 14/20 faster than warm Java · pingpong 1.79× Go (246 vs 440 ms)", size=10.6, fill=t["label"], weight="500"))
+    parts.append(text_el(98, by + 18, "15/19 faster than Rust (1 level, max 1.12×) · 15/20 faster than warm Java · pingpong 1.78× Go (243 vs 432 ms)", size=10.6, fill=t["label"], weight="500"))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
@@ -726,28 +726,28 @@ def make_lexell_micro_java_chart(theme_name: str) -> str:
     w, h = 840, 580
     # All 20 normal scalar benchmarks (Lexell / Java 21 warm C2 JIT ratio, <1.0 = Lexell faster)
     rows = [
-        ("pingpong", 246, 980),
-        ("closures", 86, 220),
-        ("interp", 169, 424),
-        ("bitpack", 307, 742),
-        ("sieve", 380, 661),
-        ("tokens", 141, 240),
+        ("pingpong", 243, 5299),
+        ("closures", 84, 218),
+        ("interp", 167, 430),
+        ("bitpack", 292, 750),
+        ("sieve", 382, 670),
         ("alloc", 22, 36),
-        ("varint_csv", 96, 131),
+        ("tokens", 143, 229),
+        ("varint_csv", 96, 132),
         ("nbody", 233, 317),
         ("loop", 534, 677),
-        ("fib", 715, 793),
-        ("array", 325, 351),
-        ("hashagg", 155, 157),
-        ("maps", 313, 315),
-        ("btree", 132, 126),
-        ("enum_eval", 153, 143),
-        ("matmul", 47, 39),
-        ("lists", 94, 73),
-        ("trees", 76, 50),
-        ("strings", 95, 56),
+        ("hashagg", 157, 189),
+        ("fib", 713, 800),
+        ("array", 328, 358),
+        ("btree", 130, 136),
+        ("maps", 320, 327),
+        ("enum_eval", 156, 143),
+        ("matmul", 47, 40),
+        ("lists", 92, 73),
+        ("trees", 76, 48),
+        ("strings", 94, 57),
     ]
-    max_ratio = 2.75
+    max_ratio = 2.0
     left = 108
     right = 620
     bar_span = right - left
@@ -757,10 +757,10 @@ def make_lexell_micro_java_chart(theme_name: str) -> str:
     parts = [
         text_el(22, 30, "Scalar Microbenchmarks — Lexell vs Java 21 Warm JIT (Relative Wall Time)", size=15.5, fill=t["title"], weight="700"),
         text_el(22, 48, "Ratio = Lexell / Java 21 (warm C2 JIT) at fixed 3.8 GHz — lower is better (below 1.0× favors Lexell)", size=11.5, fill=t["sub"]),
-        draw_legend([("Lexell faster or level (<= 1.02×)", t["lex"]), ("Java 21 C2 JIT faster (> 1.02×)", t["peer1"]), ("Java baseline (1.0×)", t["peer2"])], 22, 70, t),
+        draw_legend([("Lexell faster or level (<= 1.00×)", t["lex"]), ("Java 21 C2 JIT faster (> 1.00×)", t["peer1"]), ("Java baseline (1.0×)", t["peer2"])], 22, 70, t),
     ]
 
-    for tick in [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]:
+    for tick in [0.0, 0.5, 1.0, 1.5, 2.0]:
         tx = left + (tick / max_ratio) * bar_span
         is_base = tick == 1.0
         stroke = t["peer2"] if is_base else t["grid"]
@@ -774,17 +774,17 @@ def make_lexell_micro_java_chart(theme_name: str) -> str:
     for name, lv, jv in rows:
         ratio = lv / jv
         bw = max(4.0, (ratio / max_ratio) * bar_span)
-        col = t["lex"] if ratio <= 1.02 else t["peer1"]
+        col = t["lex"] if ratio <= 1.005 else t["peer1"]
         parts.append(text_el(left - 10, y + 12, name, size=11, fill=t["label"], weight="600", anchor="end"))
         parts.append(f'  <rect x="{left:.1f}" y="{y+1:.1f}" width="{bw:.1f}" height="14" rx="3" fill="{col}"/>')
-        parts.append(text_el(left + bw + 6, y + 12, f"{ratio:.2f}×", size=10.5, fill=t["val"] if ratio <= 1.02 else t["val_muted"], weight="700" if ratio <= 1.02 else "400"))
+        parts.append(text_el(left + bw + 6, y + 12, f"{ratio:.2f}×", size=10.5, fill=t["val"] if ratio <= 1.005 else t["val_muted"], weight="700" if ratio <= 1.005 else "400"))
         parts.append(text_el(w - 20, y + 12, f"{lv:,} ms vs {jv:,} ms", size=10, fill=t["val_muted"], anchor="end"))
         y += 21.4
 
     by = 538
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(98, by + 18, "14/20 faster than warm Java (pingpong 4.0×, closures 2.6×, interp 2.5×, bitpack 2.4×) · 2–163 MB RSS vs JVM 50–2,381 MB", size=10.6, fill=t["label"], weight="500"))
+    parts.append(text_el(98, by + 18, "15/20 faster than warm Java (pingpong 21.8×, interp/closures/bitpack 2.6×) · 2–156 MB RSS vs JVM 43–2,055 MB", size=10.6, fill=t["label"], weight="500"))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
@@ -792,13 +792,13 @@ def make_lexell_simd_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 840, 360
     groups = [
-        ("array_vec", 94, 91, 77, "3.46× vs scalar"),
-        ("sieve_vec", 329, 337, 454, "0.98× Rust · 0.72× Java"),
-        ("matmul_vec", 54, 44, 48, "1.85× vs scalar · 1.12× Java"),
-        ("bitpack_vec", 209, 204, 381, "2.44× vs scalar · 0.55× Java"),
-        ("dot_vec", 45, 45, 36, "1.00× Rust AVX2"),
+        ("array_vec", 90, 92, 102, "3.64× vs scalar · 0.88× Java"),
+        ("sieve_vec", 307, 310, 380, "0.99× Rust · 0.81× Java"),
+        ("matmul_vec", 53, 44, 49, "1.13× vs scalar · 1.07× Java"),
+        ("bitpack_vec", 210, 212, 372, "1.39× vs scalar · 0.56× Java"),
+        ("dot_vec", 46, 45, 43, "1.03× Rust · 1.07× Java"),
     ]
-    max_val = 480.0
+    max_val = 420.0
     left = 112
     right = 640
     bar_span = right - left
@@ -807,7 +807,7 @@ def make_lexell_simd_chart(theme_name: str) -> str:
 
     parts = [
         text_el(22, 30, "Explicit 256-bit AVX2 SIMD — Safe vector[T] vs Rust unsafe & Java Vector API", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Wall time in milliseconds at fixed 3.8 GHz — lower is better · Lexell RSS 3–31 MB vs JVM 144–277 MB", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Wall time in milliseconds at fixed 3.8 GHz — lower is better · Lexell RSS 3–31 MB vs JVM 99–686 MB", size=11.5, fill=t["sub"]),
         draw_legend([("Lexell vector[T] (safe)", t["lex"]), ("Rust std::arch AVX2 (unsafe)", t["peer1"]), ("Java 21 Vector API (warm)", t["peer2"])], 22, 70, t),
     ]
 
