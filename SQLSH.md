@@ -232,14 +232,16 @@ When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads S
 
 ---
 
-## Scope and relationship to BusyBox
+## Scope, streaming, and relationship to BusyBox
 
-`sqlsh` is **not** a replacement for POSIX `ash` scripts, file-mutating coreutils (`cp`, `mv`, `rm`, `chmod`, `kill`, `tar`), or constant-memory multi-gigabyte byte-stream processing (`tail -f`, streaming `grep`/`awk` over 50 GB logs):
+`sqlsh` is **not** a replacement for POSIX `ash` scripts or file-mutating coreutils (`cp`, `mv`, `rm`, `chmod`, `kill`, `tar`):
 
 * `sqlsh` is strictly **read-only** on `/proc` and the filesystem.
-* Query inputs currently materialize `TableData` rows in memory rather than streaming indefinitely; `fs.files()` calls `lstat()` per visited entry (with `LIMIT` early-out when ungrouped/unsorted), and `fs.grep()` reads lines per file up to its walk bounds.
+* **Lazy streaming & early stop:** `fs.grep`, `fs.lines`, `fs.files`, `sh.stdin`, `sh.exec`, and `fs.read_jsonl` stream lazily using 64 KiB buffered readers / pipes (`io.Reader`, `proc.PipeReader`). Queries without `GROUP BY`, `DISTINCT`, or `ORDER BY` stop pulling from the source immediately once `OFFSET + LIMIT` post-`WHERE` / post-`JOIN` rows are found (and terminate spawned `exec` processes on early exit, so `FROM exec('yes ...') LIMIT N` and infinite piped `stdin()` finish immediately).
+* **Bounded Top-K sorting:** Un-grouped `ORDER BY ... LIMIT N` queries maintain a bounded size-`N` (`+ OFFSET`) heap over the stream rather than sorting all input rows.
+* Unbounded queries (`GROUP BY`, `DISTINCT`, `UNION`, `LET`, or `SELECT` with no `LIMIT`) materialize retained rows in memory.
 
-Where `sqlsh` shines is interactive diagnostics, ad-hoc reporting, and structured composition — joining live `/proc`, directory trees, logs, CSV, and JSON in one place — alongside [BusyBox](lexell/busybox/README.md) (`exec(...)`, `stdin()`, `!cmd`).
+Where `sqlsh` shines is interactive diagnostics, ad-hoc reporting, and structured composition — joining live `/proc`, directory trees, logs, CSV/TSV, and JSON in one place — alongside [BusyBox](lexell/busybox/README.md) (`exec(...)`, `stdin()`, `!cmd`).
 
 ---
 

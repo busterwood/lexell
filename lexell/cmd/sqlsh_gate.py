@@ -467,7 +467,91 @@ def main(argv):
         assert r_jagg[1]["dept"] == "sales", r_jagg
         assert json.loads(r_jagg[1]["members"]) == ["Bob"], r_jagg
 
-        # 9. Context-aware autocomplete unit test (via sqlsh_complete module)
+        # 9. Streaming early termination & Top-K heap
+        # 9a. Infinite exec stream terminates cleanly at OFFSET + LIMIT
+        r_exec_inf = run_json(
+            exe,
+            "FROM exec('yes tick') OFFSET 2 LIMIT 3 SELECT line_no, line",
+        )
+        assert r_exec_inf == [
+            {"line_no": 3, "line": "tick"},
+            {"line_no": 4, "line": "tick"},
+            {"line_no": 5, "line": "tick"},
+        ], r_exec_inf
+
+        # 9b. Infinite piped stdin stream stops immediately once LIMIT is met
+        yes_proc = subprocess.Popen(
+            ["yes", "stream_ok"],
+            stdout=subprocess.PIPE,
+            text=False,
+        )
+        try:
+            env_st = os.environ.copy()
+            env_st["LXL_CHECK"] = "1"
+            s_res = subprocess.run(
+                [exe, "-F", "json", "-c", "FROM stdin() OFFSET 4 LIMIT 3 SELECT line_no, line"],
+                stdin=yes_proc.stdout,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env_st,
+            )
+            yes_proc.stdout.close()
+        finally:
+            yes_proc.terminate()
+            yes_proc.wait(timeout=5)
+        assert s_res.returncode == 0, s_res.stderr
+        r_stdin_inf = json.loads(s_res.stdout)
+        assert r_stdin_inf == [
+            {"line_no": 5, "line": "stream_ok"},
+            {"line_no": 6, "line": "stream_ok"},
+            {"line_no": 7, "line": "stream_ok"},
+        ], r_stdin_inf
+
+        # 9c. WHERE + LIMIT on files() must not truncate raw walk before WHERE filters
+        stream_dir = os.path.join(tmp, "stream_tree")
+        os.makedirs(stream_dir, exist_ok=True)
+        for idx in range(6):
+            with open(os.path.join(stream_dir, f"00_{idx}.ign"), "w") as f:
+                f.write("ignore me\n")
+        for idx in range(3):
+            with open(os.path.join(stream_dir, f"zz_{idx}.hit"), "w") as f:
+                f.write(f"alpha {idx}\nMATCH_KEY k={10 - idx}\nomega\n")
+        r_f_filt = run_json(
+            exe,
+            f"FROM files('{stream_dir}') WHERE ext = 'hit' ORDER BY name LIMIT 2 SELECT name",
+        )
+        assert r_f_filt == [{"name": "zz_0.hit"}, {"name": "zz_1.hit"}], r_f_filt
+
+        # 9d. Streaming grep with WHERE + OFFSET + LIMIT, plus Top-K ORDER BY ... LIMIT N stability on ties
+        r_g_lim = run_json(
+            exe,
+            f"FROM grep('{stream_dir}/**/*.hit', 'MATCH_KEY') WHERE line ~ 'k=' OFFSET 1 LIMIT 2 SELECT line_no, line",
+        )
+        assert len(r_g_lim) == 2 and all(r["line_no"] == 2 for r in r_g_lim), r_g_lim
+
+        tie_log = os.path.join(tmp, "ties.log")
+        with open(tie_log, "w") as f:
+            f.write("prio=2 tag=first\nprio=1 tag=low\nprio=2 tag=second\nprio=3 tag=top\nprio=2 tag=third\n")
+        r_topk = run_json(
+            exe,
+            f"""
+            FROM lines('{tie_log}')
+            SELECT line_no,
+                   regexp_extract(line, 'prio=(\\d+)', 1)::int AS prio,
+                   regexp_extract(line, 'tag=(\\w+)', 1) AS tag
+            ORDER BY prio DESC
+            OFFSET 1
+            LIMIT 3
+            """,
+        )
+        assert r_topk == [
+            {"line_no": 1, "prio": 2, "tag": "first"},
+            {"line_no": 3, "prio": 2, "tag": "second"},
+            {"line_no": 5, "prio": 2, "tag": "third"},
+        ], r_topk
+
+        # 10. Context-aware autocomplete unit test (via sqlsh_complete module)
         comp_test = os.path.join(HERE, "_tmp_complete_test.lxl")
         comp_exe = os.path.join(tmp, "comp_test")
         with open(comp_test, "w") as f:

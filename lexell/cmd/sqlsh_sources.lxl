@@ -663,85 +663,419 @@ fn readLs(rootOpt: Option[str]): Result[TableData, str] {
     return Ok(TableData{cols: cols, rows: rows})
 }
 
-fn walkFilesRec(dir: &str, depth: int, maxDepth: int, rows: mut &[][]Val, maxRows: int) {
-    if maxDepth >= 0 && depth > maxDepth { return }
-    if maxRows >= 0 && len(rows) >= maxRows { return }
-    let entries = match fs.list(dir) {
-        Ok(es) { es }
-        Err(_) { return }
+fn buildFilesRow(name: &str, full: &str, dir: &str, st: &fs.Stat): []Val {
+    return [
+        Val.Text(name.clone()),
+        Val.Text(full.clone()),
+        Val.Text(dir.clone()),
+        Val.Text(paths.ext(full)),
+        Val.Text(st.kind().toStr()),
+        Val.Int(st.size),
+        Val.Int(st.mtime),
+        Val.Int(st.mode),
+        Val.Text(formatOctalPerm(st.perm())),
+        Val.Int(st.uid),
+        Val.Int(st.gid),
+        Val.Int(st.ino),
+        Val.Int(st.nlink)
+    ]
+}
+
+type DirFrame = record {
+    dir: str
+    entries: []fs.Entry
+    idx: int
+    depth: int
+}
+
+type FilesState = record {
+    stack: []DirFrame
+    maxDepth: int
+    singleRow: Option[[]Val]
+    done: bool
+}
+
+type StreamTag = value closed {
+    Mem
+    Lines
+    Exec
+    Files
+    Grep
+}
+
+pub type SourceStream = record {
+    pub cols: []str
+    tag: StreamTag
+    memRows: [][]Val
+    memIdx: int
+    reader: Option[io.Reader]
+    curPath: str
+    includePath: bool
+    lineNo: int
+    child: Option[proc.Child]
+    pipe: Option[proc.PipeReader]
+    buf: []byte
+    pos: int
+    end: int
+    eof: bool
+    files: FilesState
+    grepWalk: bool
+    grepSinglePath: str
+    grepSingleDone: bool
+    patGlob: Option[glob.Pattern]
+    prefix: str
+    grepRe: Option[regex.Regex]
+    done: bool
+}
+
+fn emptyFilesState(): FilesState {
+    return FilesState{stack: [], maxDepth: -1, singleRow: None, done: true}
+}
+
+fn emptyStream(cols: []str, tag: StreamTag): SourceStream {
+    return SourceStream{
+        cols: cols,
+        tag: tag,
+        memRows: [],
+        memIdx: 0,
+        reader: None,
+        curPath: "",
+        includePath: false,
+        lineNo: 0,
+        child: None,
+        pipe: None,
+        buf: [],
+        pos: 0,
+        end: 0,
+        eof: false,
+        files: emptyFilesState(),
+        grepWalk: false,
+        grepSinglePath: "",
+        grepSingleDone: false,
+        patGlob: None,
+        prefix: "",
+        grepRe: None,
+        done: false
     }
-    for e in entries {
-        if maxRows >= 0 && len(rows) >= maxRows { return }
-        let full = joinChildPath(dir, &e.name)
+}
+
+pub fn streamFromTable(t: TableData): SourceStream {
+    var mt = t
+    var s = emptyStream(replace(mut &mt.cols, []), StreamTag.Mem)
+    s.memRows = replace(mut &mt.rows, [])
+    return s
+}
+
+fn nextFileStep(st: mut &FilesState): Option[[]Val] {
+    if st.done { return None }
+    match replace(mut &st.singleRow, None) {
+        Some(r) {
+            st.done = true
+            return Some(r)
+        }
+        None {}
+    }
+    while len(st.stack) > 0 {
+        let topIdx = len(st.stack) - 1
+        if st.stack[topIdx].idx >= len(st.stack[topIdx].entries) {
+            let _ = pop(mut &st.stack)
+            continue
+        }
+        let ei = st.stack[topIdx].idx
+        st.stack[topIdx].idx = ei + 1
+        let eName = st.stack[topIdx].entries[ei].name.clone()
+        let dir = st.stack[topIdx].dir.clone()
+        let depth = st.stack[topIdx].depth
+        let full = joinChildPath(&dir, &eName)
         match fs.lstat(&full) {
-            Ok(st) {
-                let isDir = st.isDir()
-                append(mut &rows, [
-                    Val.Text(e.name.clone()),
-                    Val.Text(full.clone()),
-                    Val.Text(dir.clone()),
-                    Val.Text(paths.ext(&full)),
-                    Val.Text(st.kind().toStr()),
-                    Val.Int(st.size),
-                    Val.Int(st.mtime),
-                    Val.Int(st.mode),
-                    Val.Text(formatOctalPerm(st.perm())),
-                    Val.Int(st.uid),
-                    Val.Int(st.gid),
-                    Val.Int(st.ino),
-                    Val.Int(st.nlink)
-                ])
-                if isDir && (maxDepth < 0 || depth < maxDepth) {
-                    walkFilesRec(&full, depth + 1, maxDepth, mut &rows, maxRows)
+            Ok(stat) {
+                let isDir = stat.isDir()
+                let row = buildFilesRow(&eName, &full, &dir, &stat)
+                if isDir && (st.maxDepth < 0 || depth < st.maxDepth) {
+                    match fs.list(&full) {
+                        Ok(es) {
+                            append(mut &st.stack, DirFrame{
+                                dir: full,
+                                entries: es,
+                                idx: 0,
+                                depth: depth + 1
+                            })
+                        }
+                        Err(_) {}
+                    }
                 }
+                return Some(row)
             }
             Err(_) {}
         }
     }
+    st.done = true
+    return None
 }
 
-fn readFiles(rootOpt: Option[str], maxDepth: int, hint: &SourceHint): Result[TableData, str] {
-    let root = rootOpt.unwrapOr(".")
-    let cols = ["name", "path", "dir", "ext", "kind", "size", "mtime", "mode", "perm", "uid", "gid", "ino", "nlink"]
+fn nextLineRow(s: mut &SourceStream): Result[Option[[]Val], str] {
+    if s.done { return Ok(None) }
+    match replace(mut &s.reader, None) {
+        None {
+            s.done = true
+            return Ok(None)
+        }
+        Some(rdr0) {
+            var rdr = rdr0
+            match rdr.readLine() {
+                Ok(opt) {
+                    match opt {
+                        Some(line) {
+                            s.reader = Some(rdr)
+                            s.lineNo += 1
+                            if s.includePath {
+                                return Ok(Some([Val.Text(s.curPath.clone()), Val.Int(s.lineNo), Val.Text(line)]))
+                            }
+                            return Ok(Some([Val.Int(s.lineNo), Val.Text(line)]))
+                        }
+                        None {
+                            s.done = true
+                            return Ok(None)
+                        }
+                    }
+                }
+                Err(e) {
+                    s.done = true
+                    return Err(e.toStr())
+                }
+            }
+        }
+    }
+}
+
+fn closeExecStream(s: mut &SourceStream) {
+    s.pipe = None
+    match replace(mut &s.child, None) {
+        Some(ch0) {
+            var ch = ch0
+            let _ = ch.wait(here())
+        }
+        None {}
+    }
+}
+
+fn nextExecRow(s: mut &SourceStream): Result[Option[[]Val], str] {
+    if s.done { return Ok(None) }
+    if len(s.buf) == 0 { s.buf = array(65536, 0) }
+    var line = ""
+    var any = false
+    while true {
+        if s.pos == s.end {
+            if s.eof { break }
+            var nRead = 0
+            match replace(mut &s.pipe, None) {
+                None {
+                    s.eof = true
+                    break
+                }
+                Some(p) {
+                    match p.read(mut &s.buf, here()) {
+                        Ok(n) { nRead = n }
+                        Err(e) {
+                            s.done = true
+                            return Err(e.toStr())
+                        }
+                    }
+                    if nRead > 0 { s.pipe = Some(p) }
+                }
+            }
+            if nRead == 0 {
+                s.eof = true
+                closeExecStream(mut &s)
+                break
+            }
+            s.pos = 0
+            s.end = nRead
+        }
+        any = true
+        let from = s.pos
+        var nl = -1
+        for k in from..s.end {
+            if s.buf[k] == '\n' { nl = k; break }
+        }
+        if nl >= 0 {
+            var segEnd = nl
+            if segEnd > from && s.buf[segEnd - 1] == '\r' {
+                segEnd -= 1
+            } else if segEnd == from && len(line) > 0 && line[len(line) - 1] == '\r' {
+                line = line[..len(line) - 1].clone()
+            }
+            if segEnd > from {
+                line += &strFromBytes(&s.buf[from..segEnd])
+            }
+            s.pos = nl + 1
+            s.lineNo += 1
+            return Ok(Some([Val.Int(s.lineNo), Val.Text(line)]))
+        }
+        line += &strFromBytes(&s.buf[from..s.end])
+        s.pos = s.end
+    }
+    s.done = true
+    if !any || len(line) == 0 { return Ok(None) }
+    if line[len(line) - 1] == '\r' {
+        line = line[..len(line) - 1].clone()
+    }
+    s.lineNo += 1
+    return Ok(Some([Val.Int(s.lineNo), Val.Text(line)]))
+}
+
+fn nextGrepFilePath(s: mut &SourceStream): Option[str] {
+    if !s.grepWalk {
+        if s.grepSingleDone { return None }
+        s.grepSingleDone = true
+        return Some(s.grepSinglePath.clone())
+    }
+    while true {
+        match nextFileStep(mut &s.files) {
+            None { return None }
+            Some(r) {
+                if r[4].asText() != "file" { continue }
+                let full = r[1].asText()
+                match &s.patGlob {
+                    None { return Some(full) }
+                    Some(compiled) {
+                        let rel = if len(s.prefix) > 0 && strings.startsWith(&full, &s.prefix) {
+                            full[len(s.prefix)..].clone()
+                        } else {
+                            full.clone()
+                        }
+                        if compiled.matches(&rel) {
+                            return Some(full)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return None
+}
+
+fn nextGrepRow(s: mut &SourceStream): Result[Option[[]Val], str] {
+    if s.done { return Ok(None) }
+    while true {
+        match replace(mut &s.reader, None) {
+            Some(rdr0) {
+                var rdr = rdr0
+                match rdr.readLine() {
+                    Ok(opt) {
+                        match opt {
+                            Some(line) {
+                                s.lineNo += 1
+                                let matched = match &s.grepRe {
+                                    Some(re) { re.isMatch(&line) }
+                                    None { false }
+                                }
+                                s.reader = Some(rdr)
+                                if matched {
+                                    return Ok(Some([
+                                        Val.Text(s.curPath.clone()),
+                                        Val.Int(s.lineNo),
+                                        Val.Text(line)
+                                    ]))
+                                }
+                                continue
+                            }
+                            None {}
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            None {}
+        }
+        match nextGrepFilePath(mut &s) {
+            None {
+                s.done = true
+                return Ok(None)
+            }
+            Some(fp) {
+                match io.open(&fp) {
+                    Ok(rdr) {
+                        s.curPath = fp
+                        s.lineNo = 0
+                        s.reader = Some(rdr)
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+    }
+    return Ok(None)
+}
+
+pub fn (s: mut &SourceStream) next(): Result[Option[[]Val], str] {
+    match s.tag {
+        StreamTag.Mem {
+            if s.memIdx >= len(s.memRows) { return Ok(None) }
+            let row = replace(mut &s.memRows[s.memIdx], [])
+            s.memIdx += 1
+            return Ok(Some(row))
+        }
+        StreamTag.Lines { return nextLineRow(mut &s) }
+        StreamTag.Exec { return nextExecRow(mut &s) }
+        StreamTag.Files { return Ok(nextFileStep(mut &s.files)) }
+        StreamTag.Grep { return nextGrepRow(mut &s) }
+    }
+}
+
+pub fn (s: mut &SourceStream) drain(maxRows: int): Result[TableData, str] {
     var rows: [][]Val = []
-    if !fs.exists(&root) {
+    while true {
+        if maxRows >= 0 && len(rows) >= maxRows { break }
+        match try s.next() {
+            Some(r) { append(mut &rows, r) }
+            None { break }
+        }
+    }
+    return Ok(TableData{cols: s.cols.clone(), rows: rows})
+}
+
+fn initFilesState(root: &str, maxDepth: int): Result[FilesState, str] {
+    if !fs.exists(root) {
         return Err("path does not exist: " + root)
     }
-    match fs.lstat(&root) {
+    match fs.lstat(root) {
         Ok(st) {
             if !st.isDir() {
-                append(mut &rows, [
-                    Val.Text(paths.lastComponent(&root)),
-                    Val.Text(root.clone()),
-                    Val.Text(paths.parentOf(&root)),
-                    Val.Text(paths.ext(&root)),
-                    Val.Text(st.kind().toStr()),
-                    Val.Int(st.size),
-                    Val.Int(st.mtime),
-                    Val.Int(st.mode),
-                    Val.Text(formatOctalPerm(st.perm())),
-                    Val.Int(st.uid),
-                    Val.Int(st.gid),
-                    Val.Int(st.ino),
-                    Val.Int(st.nlink)
-                ])
-                return Ok(TableData{cols: cols, rows: rows})
+                let dir = paths.parentOf(root)
+                let row = buildFilesRow(&paths.lastComponent(root), root, &dir, &st)
+                return Ok(FilesState{stack: [], maxDepth: maxDepth, singleRow: Some(row), done: false})
             }
         }
         Err(e) { return Err(e.toStr()) }
     }
-    walkFilesRec(&root, 1, maxDepth, mut &rows, hint.maxRows)
-    return Ok(TableData{cols: cols, rows: rows})
+    var stack: []DirFrame = []
+    if maxDepth < 0 || maxDepth >= 1 {
+        match fs.list(root) {
+            Ok(es) {
+                append(mut &stack, DirFrame{dir: root.clone(), entries: es, idx: 0, depth: 1})
+            }
+            Err(_) {}
+        }
+    }
+    return Ok(FilesState{stack: stack, maxDepth: maxDepth, singleRow: None, done: len(stack) == 0})
 }
 
-fn readLinesFile(path: &str): Result[TableData, str] {
-    let ls = try io.readLines(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
-    let cols = ["path", "line_no", "line"]
-    var rows: [][]Val = []
-    for i in 0..len(ls) {
-        append(mut &rows, [Val.Text(path.clone()), Val.Int(i + 1), Val.Text(ls[i].clone())])
-    }
-    return Ok(TableData{cols: cols, rows: rows})
+fn openFilesStream(rootOpt: Option[str], maxDepth: int): Result[SourceStream, str] {
+    let root = rootOpt.unwrapOr(".")
+    let cols = ["name", "path", "dir", "ext", "kind", "size", "mtime", "mode", "perm", "uid", "gid", "ino", "nlink"]
+    var s = emptyStream(cols, StreamTag.Files)
+    s.files = try initFilesState(&root, maxDepth)
+    return Ok(s)
+}
+
+fn openLinesStream(path: &str): Result[SourceStream, str] {
+    let rdr = try io.open(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var s = emptyStream(["path", "line_no", "line"], StreamTag.Lines)
+    s.reader = Some(rdr)
+    s.curPath = path.clone()
+    s.includePath = true
+    return Ok(s)
 }
 
 fn readTextFile(path: &str): Result[TableData, str] {
@@ -752,78 +1086,45 @@ fn readTextFile(path: &str): Result[TableData, str] {
     })
 }
 
-fn expandTargetFiles(spec: &str): Result[[]str, str] {
-    let meta = strings.indexOfAny(spec, "*?[", 0)
+fn openGrepStream(target: &str, pattern: &str): Result[SourceStream, str] {
+    let re = try regex.compile(pattern).mapErr(fn(e: regex.Error): str { return e.toStr() })
+    var s = emptyStream(["path", "line_no", "line"], StreamTag.Grep)
+    s.grepRe = Some(re)
+    let meta = strings.indexOfAny(target, "*?[", 0)
     if meta >= 0 {
-        // Split longest literal directory prefix before the first glob metacharacter
         var slash = -1
         var i = meta - 1
         while i >= 0 {
-            if spec[i] == '/' { slash = i; break }
+            if target[i] == '/' { slash = i; break }
             i -= 1
         }
         var root = "."
-        var pat = spec.clone()
+        var pat = target.clone()
         if slash == 0 {
             root = "/"
-            pat = spec[1..].clone()
+            pat = target[1..].clone()
         } else if slash > 0 {
-            root = spec[..slash].clone()
-            pat = spec[slash + 1..].clone()
+            root = target[..slash].clone()
+            pat = target[slash + 1..].clone()
         }
         var gopts = glob.defaults()
         gopts.globstar = true
         let compiled = try glob.compileWith(&pat, gopts).mapErr(fn(e: glob.Error): str { return e.toStr() })
-        var rows: [][]Val = []
         let maxD = if strings.contains(&pat, "**") { -1 } else { 1 + strings.count(&pat, "/") }
-        walkFilesRec(&root, 1, maxD, mut &rows, 100000)
-        var out: []str = []
-        let prefix = if root == "." { "" } else if root == "/" { "/" } else { root + "/" }
-        for r in rows {
-            if r[4].asText() != "file" { continue }
-            let full = r[1].asText()
-            let rel = if len(prefix) > 0 && strings.startsWith(&full, &prefix) {
-                full[len(prefix)..].clone()
-            } else {
-                full.clone()
-            }
-            if compiled.matches(&rel) {
-                append(mut &out, full)
-            }
-        }
-        return Ok(out)
+        s.files = initFilesState(&root, maxD).unwrapOr(emptyFilesState())
+        s.patGlob = Some(compiled)
+        s.prefix = if root == "." { "" } else if root == "/" { "/" } else { root + "/" }
+        s.grepWalk = true
+        return Ok(s)
     }
-    if fs.isDir(spec) {
-        var rows: [][]Val = []
-        walkFilesRec(spec, 1, -1, mut &rows, 50000)
-        var out: []str = []
-        for r in rows {
-            if r[4].asText() == "file" {
-                append(mut &out, r[1].asText())
-            }
-        }
-        return Ok(out)
+    if fs.isDir(target) {
+        s.files = initFilesState(target, -1).unwrapOr(emptyFilesState())
+        s.grepWalk = true
+        return Ok(s)
     }
-    return Ok([spec.clone()])
-}
-
-fn readGrep(target: &str, pattern: &str): Result[TableData, str] {
-    let re = try regex.compile(pattern).mapErr(fn(e: regex.Error): str { return e.toStr() })
-    let files = try expandTargetFiles(target)
-    let cols = ["path", "line_no", "line"]
-    var rows: [][]Val = []
-    for fp in files {
-        let ls = match io.readLines(&fp) {
-            Ok(xs) { xs }
-            Err(_) { continue }
-        }
-        for i in 0..len(ls) {
-            if re.isMatch(&ls[i]) {
-                append(mut &rows, [Val.Text(fp.clone()), Val.Int(i + 1), Val.Text(ls[i].clone())])
-            }
-        }
-    }
-    return Ok(TableData{cols: cols, rows: rows})
+    s.grepWalk = false
+    s.grepSinglePath = target.clone()
+    return Ok(s)
 }
 
 fn readCsvFile(path: &str, delimOpt: Option[str]): Result[TableData, str] {
@@ -929,47 +1230,59 @@ fn readJsonFile(path: &str): Result[TableData, str] {
     return Ok(jsonItemsToTable(&[j]))
 }
 
-fn readJsonlFile(path: &str): Result[TableData, str] {
-    let ls = try io.readLines(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+fn readJsonlFile(path: &str, maxRows: int): Result[TableData, str] {
+    var rdr = try io.open(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
     var items: []json.Json = []
-    for line in ls {
-        let t = strings.trim(&line)
-        if len(t) == 0 { continue }
-        let j = try json.parse(&t).mapErr(fn(e: json.Error): str { return e.toStr() })
-        append(mut &items, j)
+    while true {
+        if maxRows >= 0 && len(items) >= maxRows { break }
+        match try rdr.readLine().mapErr(fn(e: io.IoError): str { return e.toStr() }) {
+            None { break }
+            Some(line) {
+                let t = strings.trim(&line)
+                if len(t) == 0 { continue }
+                let j = try json.parse(&t).mapErr(fn(e: json.Error): str { return e.toStr() })
+                append(mut &items, j)
+            }
+        }
     }
     return Ok(jsonItemsToTable(&items))
 }
 
-fn readExecLines(cmdStr: &str): Result[TableData, str] {
-    let cmd = proc.command("/bin/sh", ["-c", cmdStr.clone()])
-    let out = try proc.output(&cmd, here()).mapErr(fn(e: proc.ProcError): str { return e.toStr() })
-    let text = out.stdoutStr()
-    var rows: [][]Val = []
-    var ln = 0
-    for line in strings.lines(&text) {
-        ln += 1
-        append(mut &rows, [Val.Int(ln), Val.Text(line.clone())])
-    }
-    return Ok(TableData{cols: ["line_no", "line"], rows: rows})
+fn openExecStream(cmdStr: &str): Result[SourceStream, str] {
+    var cmd = proc.command("/bin/sh", ["-c", cmdStr.clone()])
+    cmd.stdin = proc.Stdio.Null
+    cmd.stdout = proc.Stdio.Pipe
+    cmd.stderr = proc.Stdio.Null
+    var child = try proc.start(&cmd).mapErr(fn(e: proc.ProcError): str { return e.toStr() })
+    let pipe = child.takeStdout()
+    var s = emptyStream(["line_no", "line"], StreamTag.Exec)
+    s.child = Some(child)
+    s.pipe = Some(pipe)
+    return Ok(s)
 }
 
-fn readStdinLines(cachedStdin: &Option[str]): Result[TableData, str] {
-    let text = match cachedStdin {
-        Some(s) { s.clone() }
-        None {
-            if io.isTerminal(0) { "" } else {
-                try io.readStdin().mapErr(fn(e: io.IoError): str { return e.toStr() })
+fn openStdinStream(cachedStdin: &Option[str]): Result[SourceStream, str] {
+    match cachedStdin {
+        Some(s) {
+            var rows: [][]Val = []
+            var ln = 0
+            for line in strings.lines(s) {
+                ln += 1
+                append(mut &rows, [Val.Int(ln), Val.Text(line.clone())])
             }
+            return Ok(streamFromTable(TableData{cols: ["line_no", "line"], rows: rows}))
+        }
+        None {
+            if io.isTerminal(0) {
+                return Ok(streamFromTable(TableData{cols: ["line_no", "line"], rows: []}))
+            }
+            var s = emptyStream(["line_no", "line"], StreamTag.Lines)
+            s.reader = Some(io.stdin())
+            s.curPath = "<stdin>"
+            s.includePath = false
+            return Ok(s)
         }
     }
-    var rows: [][]Val = []
-    var ln = 0
-    for line in strings.lines(&text) {
-        ln += 1
-        append(mut &rows, [Val.Int(ln), Val.Text(line.clone())])
-    }
-    return Ok(TableData{cols: ["line_no", "line"], rows: rows})
 }
 
 // ---------------------------------------------------------------- dispatch
@@ -993,92 +1306,92 @@ fn argOptInt(args: &[]Val, idx: int): Result[Option[int], str] {
     }
 }
 
-pub fn loadSource(schema: &str, name: &str, args: &[]Val, hint: &SourceHint, cachedStdin: &Option[str]): Result[TableData, str] {
+pub fn loadSourceStream(schema: &str, name: &str, args: &[]Val, hint: &SourceHint, cachedStdin: &Option[str]): Result[SourceStream, str] {
     let resolved = resolveAlias(schema, name)
     let sc = resolved.schema.clone()
     let nm = resolved.name.clone()
 
     if sc == "proc" && nm == "processes" {
-        return Ok(readProcProcesses(false, hint))
+        return Ok(streamFromTable(readProcProcesses(false, hint)))
     }
     if sc == "proc" && nm == "threads" {
-        return Ok(readProcProcesses(true, hint))
+        return Ok(streamFromTable(readProcProcesses(true, hint)))
     }
     if sc == "proc" && nm == "open_files" {
         let p = try argOptInt(args, 0)
-        return Ok(readOpenFiles(p, hint))
+        return Ok(streamFromTable(readOpenFiles(p, hint)))
     }
     if sc == "proc" && nm == "env" {
         let p = try argOptInt(args, 0)
-        return Ok(readProcEnv(p, hint))
+        return Ok(streamFromTable(readProcEnv(p, hint)))
     }
     if sc == "proc" && nm == "meminfo" {
-        return readMemInfo()
+        return Ok(streamFromTable(try readMemInfo()))
     }
     if sc == "proc" && nm == "cpu_stat" {
-        return readCpuStat()
+        return Ok(streamFromTable(try readCpuStat()))
     }
     if sc == "proc" && nm == "loadavg" {
-        return readLoadAvg()
+        return Ok(streamFromTable(try readLoadAvg()))
     }
     if sc == "proc" && nm == "mounts" {
-        return readMounts()
+        return Ok(streamFromTable(try readMounts()))
     }
     if sc == "proc" && nm == "sockets" {
-        return Ok(readSockets())
+        return Ok(streamFromTable(readSockets()))
     }
     if sc == "sys" && nm == "users" {
-        return readUsers()
+        return Ok(streamFromTable(try readUsers()))
     }
     if sc == "sys" && nm == "groups" {
-        return readGroups()
+        return Ok(streamFromTable(try readGroups()))
     }
     if sc == "sys" && nm == "env" {
-        return Ok(readShellEnv())
+        return Ok(streamFromTable(readShellEnv()))
     }
     if sc == "sys" && nm == "tables" {
-        return Ok(showTablesData())
+        return Ok(streamFromTable(showTablesData()))
     }
     if sc == "fs" && nm == "ls" {
-        return readLs(argOptStr(args, 0))
+        return Ok(streamFromTable(try readLs(argOptStr(args, 0))))
     }
     if sc == "fs" && nm == "files" {
         let root = argOptStr(args, 0)
         let maxD = (try argOptInt(args, 1)).unwrapOr(-1)
-        return readFiles(root, maxD, hint)
+        return openFilesStream(root, maxD)
     }
     if sc == "fs" && nm == "lines" {
         let path = try argStr(args, 0, "fs.lines")
-        return readLinesFile(&path)
+        return openLinesStream(&path)
     }
     if sc == "fs" && nm == "read_text" {
         let path = try argStr(args, 0, "fs.read_text")
-        return readTextFile(&path)
+        return Ok(streamFromTable(try readTextFile(&path)))
     }
     if sc == "fs" && nm == "grep" {
         let target = try argStr(args, 0, "fs.grep")
         let pat = try argStr(args, 1, "fs.grep")
-        return readGrep(&target, &pat)
+        return openGrepStream(&target, &pat)
     }
     if sc == "fs" && nm == "read_csv" {
         let path = try argStr(args, 0, "fs.read_csv")
         let delim = argOptStr(args, 1)
-        return readCsvFile(&path, delim)
+        return Ok(streamFromTable(try readCsvFile(&path, delim)))
     }
     if sc == "fs" && nm == "read_json" {
         let path = try argStr(args, 0, "fs.read_json")
-        return readJsonFile(&path)
+        return Ok(streamFromTable(try readJsonFile(&path)))
     }
     if sc == "fs" && nm == "read_jsonl" {
         let path = try argStr(args, 0, "fs.read_jsonl")
-        return readJsonlFile(&path)
+        return Ok(streamFromTable(try readJsonlFile(&path, hint.maxRows)))
     }
     if sc == "sh" && nm == "exec" {
         let cmd = try argStr(args, 0, "sh.exec")
-        return readExecLines(&cmd)
+        return openExecStream(&cmd)
     }
     if sc == "sh" && nm == "stdin" {
-        return readStdinLines(cachedStdin)
+        return openStdinStream(cachedStdin)
     }
     if sc == "json" {
         if len(args) < 1 { return Err(nm + " requires at least 1 argument") }
@@ -1087,26 +1400,31 @@ pub fn loadSource(schema: &str, name: &str, args: &[]Val, hint: &SourceHint, cac
             let asText = nm == "json_each_text" || nm == "jsonb_each_text"
             let jb = nm == "jsonb_each" || nm == "jsonb_each_text"
             let rows = try sqlsh_json.eachRows(doc, asText, jb)
-            return Ok(TableData{cols: ["key", "value"], rows: rows})
+            return Ok(streamFromTable(TableData{cols: ["key", "value"], rows: rows}))
         }
         if nm == "json_array_elements" || nm == "jsonb_array_elements" || nm == "json_array_elements_text" || nm == "jsonb_array_elements_text" {
             let asText = nm == "json_array_elements_text" || nm == "jsonb_array_elements_text"
             let jb = nm == "jsonb_array_elements" || nm == "jsonb_array_elements_text"
             let rows = try sqlsh_json.arrayElemRows(doc, asText, jb)
-            return Ok(TableData{cols: ["value"], rows: rows})
+            return Ok(streamFromTable(TableData{cols: ["value"], rows: rows}))
         }
         if nm == "json_object_keys" || nm == "jsonb_object_keys" {
             let jb = nm == "jsonb_object_keys"
             let rows = try sqlsh_json.objectKeyRows(doc, jb)
-            return Ok(TableData{cols: ["key"], rows: rows})
+            return Ok(streamFromTable(TableData{cols: ["key"], rows: rows}))
         }
         if nm == "jsonb_path_query" {
             if len(args) < 2 { return Err("jsonb_path_query requires at least 2 arguments") }
             let varsV = if len(args) >= 3 { args[2].clone() } else { Val.Null }
             let rows = try sqlsh_json.pathQueryRows(doc, &args[1], &varsV)
-            return Ok(TableData{cols: ["value"], rows: rows})
+            return Ok(streamFromTable(TableData{cols: ["value"], rows: rows}))
         }
     }
     let full = if len(schema) > 0 { schema + "." + name } else { name.clone() }
     return Err("unknown table or function: " + full)
+}
+
+pub fn loadSource(schema: &str, name: &str, args: &[]Val, hint: &SourceHint, cachedStdin: &Option[str]): Result[TableData, str] {
+    var st = try loadSourceStream(schema, name, args, hint, cachedStdin)
+    return st.drain(hint.maxRows)
 }
