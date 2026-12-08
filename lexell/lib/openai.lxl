@@ -57,6 +57,7 @@ pub type Config = record {
     pub proxy: str             // HTTP proxy URL ("" uses HTTPS_PROXY/HTTP_PROXY/NO_PROXY; "direct" disables)
     pub caFile: str            // PEM CA certificate bundle for https ("" uses the system's store)
     pub insecureSkipVerify: bool // skip TLS certificate verification for https (self-signed servers)
+    pub trace: Option[http.Tracer] // optional diagnostic trace sink passed to http.Client
 }
 
 // baseUrl and apiKey with reasoning_content, 60 s to the head, 120 s of
@@ -67,7 +68,8 @@ pub fn config(baseUrl: &str, apiKey: &str): Config {
     while len(b) > 0 && b[len(b) - 1] == '/' { b = b[0..len(b) - 1].clone() }
     return Config{baseUrl: b, apiKey: apiKey.clone(), reasoningField: "reasoning_content",
         connectTimeoutMs: 60000, idleTimeoutMs: 120000, maxAttempts: 4, retryBaseMs: 1000, retryMaxMs: 20000,
-        maxRetryAfterMs: 60000, streamOptions: true, headers: [], proxy: "", caFile: "", insecureSkipVerify: false}
+        maxRetryAfterMs: 60000, streamOptions: true, headers: [], proxy: "", caFile: "", insecureSkipVerify: false,
+        trace: None}
 }
 
 // What went wrong: the server could not be reached or the connection
@@ -229,7 +231,25 @@ pub fn newClient(cfg: Config): Client {
     if len(cfg.proxy) > 0 { o.proxy = cfg.proxy.clone() }
     if len(cfg.caFile) > 0 { o.tls.caFile = cfg.caFile.clone() }
     if cfg.insecureSkipVerify { o.tls.insecureSkipVerify = true }
+    match &cfg.trace {
+        Some(t) { o.trace = Some(t.clone()) }
+        None {}
+    }
     return Client{cfg: cfg, hc: http.newClient(o)}
+}
+
+fn cloneTrace(tr: &Option[http.Tracer]): Option[http.Tracer] {
+    match tr {
+        Some(t) { return Some(t.clone()) }
+        None { return None }
+    }
+}
+
+fn emitTrace(tr: &Option[http.Tracer], msg: &str) {
+    match tr {
+        Some(t) { t.log(msg) }
+        None {}
+    }
 }
 
 pub fn (c: &Client) cfg(): &Config { return &c.cfg }
@@ -266,15 +286,23 @@ fn (c: &Client) policy(): Policy {
 
 // Sends rq until its reply head says 200, waiting between tries as the
 // policy says; attempts counts the tries (it may already hold earlier ones).
-fn open(hc: &http.Client, rq: &http.Request, p: Policy, attempts: mut &int): Result[http.Response, Error] {
+fn open(hc: &http.Client, rq: &http.Request, p: Policy, tr: &Option[http.Tracer], attempts: mut &int): Result[http.Response, Error] {
     while true {
         attempts += 1
-        var e = match tryOnce(hc, rq, p.connectMs) {
+        if tr.isSome() {
+            emitTrace(tr, &("openai open " + rq.method + " " + rq.url + " attempt=" + intToStr(attempts) +
+                " bodyBytes=" + intToStr(len(rq.body))))
+        }
+        var e = match tryOnce(hc, rq, p.connectMs, tr) {
             Ok(r) { return Ok(r) }
             Err(e) { e }
         }
         e.attempts = attempts
         let wait = waitBefore(&e, p, attempts)
+        if tr.isSome() {
+            emitTrace(tr, &("openai open err attempt=" + intToStr(attempts) + " waitMs=" + intToStr(wait) +
+                " kind=" + e.kind.toStr() + " status=" + intToStr(e.status) + " msg=" + e.msg))
+        }
         if wait < 0 { return Err(e) }
         try pause(wait, &e)
     }
@@ -282,22 +310,34 @@ fn open(hc: &http.Client, rq: &http.Request, p: Policy, attempts: mut &int): Res
 }
 
 // One try: the reply when its status is 200, else the error it makes.
-fn tryOnce(hc: &http.Client, rq: &http.Request, connectMs: int): Result[http.Response, Error] {
+fn tryOnce(hc: &http.Client, rq: &http.Request, connectMs: int, tr: &Option[http.Tracer]): Result[http.Response, Error] {
     let start = time.monotonicNs()
     let sent = task.within(connectMs, fn(): Result[http.Response, http.Error] { return hc.send(rq) })
     if sent.isErr() {
         let e = sent.unwrapErr()
         let waited = (time.monotonicNs() - start) / 1000000
         if e.kind == http.Kind.Timeout && waited < connectMs - 10 {
+            if tr.isSome() { emitTrace(tr, &("openai tryOnce cancelled after " + intToStr(waited) + " ms")) }
             return Err(newError(Kind.Cancelled, "the caller's deadline passed", false))
         }
-        return Err(fromHttp(&e, true))
+        let oe = fromHttp(&e, true)
+        if tr.isSome() {
+            emitTrace(tr, &("openai tryOnce http err waitedMs=" + intToStr(waited) + " kind=" + e.kind.toStr() +
+                " retryable=" + (if oe.retryable { "true" } else { "false" }) + " msg=" + e.toStr()))
+        }
+        return Err(oe)
     }
     var resp = sent.unwrap()
-    if resp.status == 200 { return Ok(resp) }
+    if resp.status == 200 {
+        if tr.isSome() { emitTrace(tr, &("openai tryOnce ok status=200 proto=" + resp.proto)) }
+        return Ok(resp)
+    }
     let status = resp.status
     let after = retryAfter(&resp)
     let text = readBody(mut &resp, 65536, connectMs).unwrapOr("")
+    if tr.isSome() {
+        emitTrace(tr, &("openai tryOnce status=" + intToStr(status) + " bodyBytes=" + intToStr(len(text))))
+    }
     var e = newError(Kind.Status, &(serverMessage(&text)), status == 408 || status == 429 || (status >= 500 && status != 501))
     e.code = serverCode(&text)
     e.status = status
@@ -594,7 +634,7 @@ pub fn (c: &Client) models(): Result[[]str, Error] {
 pub fn (c: &Client) modelInfos(): Result[[]ModelInfo, Error] {
     let rq = c.request("GET", "/models", "")
     var attempts = 0
-    var resp = try open(&c.hc, &rq, c.policy(), mut &attempts)
+    var resp = try open(&c.hc, &rq, c.policy(), &c.cfg.trace, mut &attempts)
     let text = match readBody(mut &resp, 16 << 20, c.cfg.connectTimeoutMs) {
         Ok(t) { t }
         Err(e) { return Err(fromHttp(&e, false)) }
@@ -654,6 +694,7 @@ pub type Stream = record {
     done: bool
     idleMs: int
     parser: box Parser
+    trace: Option[http.Tracer]
 }
 
 // Turns a reply's events into deltas. The Chat Completions one is built
@@ -689,13 +730,13 @@ pub fn (c: &Client) streamBody(body: str): Result[Stream, Error] {
 pub fn (c: &Client) streamWith(path: &str, body: str, parser: box Parser): Result[Stream, Error] {
     var rq = c.request("POST", path, body)
     var attempts = 0
-    let resp = try open(&c.hc, &rq, c.policy(), mut &attempts)
+    let resp = try open(&c.hc, &rq, c.policy(), &c.cfg.trace, mut &attempts)
     // No try is left (the caller retries, or maxAttempts is spent): the body
     // is not needed again, so it is not held while the reply streams.
     if attempts >= c.cfg.maxAttempts { rq.body = "" }
     return Ok(Stream{hc: c.hc.share(), rq: rq, p: c.policy(), attempts: attempts, given: false, resp: resp,
         dec: sse.newDecoder(), buf: array(16384, byte(0)), pending: [], pi: 0, done: false,
-        idleMs: c.cfg.idleTimeoutMs, parser: parser})
+        idleMs: c.cfg.idleTimeoutMs, parser: parser, trace: cloneTrace(&c.cfg.trace)})
 }
 
 // The tries made so far (1 when the first one worked).
@@ -747,11 +788,15 @@ pub fn (s: mut &Stream) next(): Result[Option[Delta], Error] {
 // go better on another try, waits and sends the request again; else e.
 fn (s: mut &Stream) retry(var e: Error): Result[Unit, Error] {
     e.attempts = s.attempts
+    if s.trace.isSome() {
+        emitTrace(&s.trace, &("openai stream err attempt=" + intToStr(s.attempts) +
+            " given=" + (if s.given { "true" } else { "false" }) + " msg=" + e.msg))
+    }
     if s.given { return Err(e) }
     let wait = waitBefore(&e, s.p, s.attempts)
     if wait < 0 { return Err(e) }
     try pause(wait, &e)
-    s.resp = try open(&s.hc, &s.rq, s.p, mut &s.attempts)
+    s.resp = try open(&s.hc, &s.rq, s.p, &s.trace, mut &s.attempts)
     s.dec = sse.newDecoder()
     s.pending = []
     s.pi = 0
@@ -775,6 +820,9 @@ fn (s: mut &Stream) fill(): Result[int, Error] {
                     return Err(newError(Kind.Idle, &("the server sent nothing for " + seconds(s.idleMs)), true))
                 }
                 return Err(newError(Kind.Cancelled, "the caller's deadline passed", false))
+            }
+            if s.trace.isSome() {
+                emitTrace(&s.trace, &("openai stream fill err kind=" + e.kind.toStr() + " msg=" + e.toStr()))
             }
             return Err(fromHttp(&e, false))
         }

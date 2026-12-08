@@ -550,6 +550,78 @@ def case_sessions(c):
     c.check_store()
 
 
+def case_debug_log(c):
+    """--debug-log PATH and LXA_DEBUG_LOG write startup, config, agent, provider, HTTP, and tool traces."""
+    import http.server
+    import threading
+
+    script = {"agents": {"build": [
+        {"calls": [call("write", path="hi.txt", content="hi\n")]},
+        {"text": "done"},
+    ]}}
+    cfg = CONFIG.replace("api_key: dummy", "api_key: sk-secret-never-logged\n    proxy: http://user:secretpass@127.0.0.1:9")
+    c2 = Case(os.path.dirname(c.dir), "dbg", script, config=cfg, lxa=c.lxa)
+    log1 = os.path.join(c2.dir, "cli.log")
+    code, out, err = c2.run(["--debug-log", log1, "run", "--yes", "hello"])
+    check(code == 0, "--debug-log run failed: %d %s" % (code, err))
+    txt1 = open(log1).read()
+    for needle in ("=== debug log opened", "[config] provider id=test", "[agent] provider agent=",
+                   "[tool] start ", "[tool] done ", "[lxa] exiting"):
+        check(needle in txt1, "missing %r in debug log:\n%s" % (needle, txt1))
+    check("sk-secret-never-logged" not in txt1, "API key leaked into debug log")
+    check("secretpass" not in txt1, "proxy password leaked into debug log")
+    check("http://***@127.0.0.1:9" in txt1, "proxy URL not redacted in debug log")
+
+    log2 = os.path.join(c2.dir, "env.log")
+    code, out, err = c2.run(["run", "-c", "again"], extra={"LXA_DEBUG_LOG": log2})
+    check(code == 0, "LXA_DEBUG_LOG run failed: %d %s" % (code, err))
+    txt2 = open(log2).read()
+    check("=== debug log opened" in txt2 and "[lxa] exiting" in txt2, "env debug log missing markers")
+
+    # Exercise real HTTP/OpenAI/provider tracing with a local 401 server (no retries).
+    class Fail401(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln:
+                self.rfile.read(ln)
+            body = b'{"error":{"message":"bad key","type":"invalid_request_error"}}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fail401)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        cfg_http = CONFIG.replace("http://127.0.0.1:9/v1", "http://127.0.0.1:%d/v1" % port)
+        cfg_http = cfg_http.replace("api_key: dummy", "api_key: sk-secret-never-logged")
+        c3 = Case(os.path.dirname(c.dir), "dbg_http", {}, config=cfg_http, lxa=c.lxa)
+        log_http = os.path.join(c3.dir, "http.log")
+        code, out, err = c3.run(["--debug-log", log_http, "run", "hi"], extra={"LXA_SCRIPT": ""})
+        check(code == 1, "expected 401 fail exit 1, got %d %s" % (code, err))
+        txth = open(log_http).read()
+        for needle in ("[provider] stream start", "[http] dial tcp ok", "[http] h1 head status=401",
+                       "[agent] agent=1 FAILED:"):
+            check(needle in txth, "missing %r in http debug log:\n%s" % (needle, txth))
+        check("sk-secret-never-logged" not in txth, "API key leaked into http debug log")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    log3 = os.path.join(c2.dir, "eq.log")
+    code, out, err = c2.run(["--debug-log=" + log3, "config", "check"])
+    check(code == 0, "--debug-log=PATH failed: %d %s" % (code, err))
+    check("[config]" in open(log3).read(), "--debug-log=PATH missing [config]")
+
+    code, out, err = c2.run(["--debug-log"])
+    check(code == 2 and "--debug-log needs a file path" in err, "missing path not rejected: %d %r" % (code, err))
+
+
 CASES = [
     ("mid-stream", case_mid_stream),
     ("clean-stream", case_clean_stream),
@@ -563,6 +635,7 @@ CASES = [
     ("one-driver", case_one_driver),
     ("repeated-kills", case_repeated_kills),
     ("sessions", case_sessions),
+    ("debug-log", case_debug_log),
     ("memory", case_memory),
 ]
 

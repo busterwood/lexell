@@ -604,6 +604,42 @@ type CodecList = record {
     items: []box ContentCodec
 }
 
+type TraceSink = record {
+    f: box fn(&str)
+}
+
+// A task-safe diagnostic sink for Options.trace.
+pub type Tracer = value record {
+    sh: task.Shared[TraceSink]
+}
+
+// Builds a Tracer that passes short diagnostic messages to f.
+pub fn tracer(f: box fn(&str)): Tracer {
+    return Tracer{sh: task.shared(TraceSink{f: f})}
+}
+
+pub fn (t: &Tracer) clone(): Tracer {
+    return Tracer{sh: t.sh.share()}
+}
+
+pub fn (t: &Tracer) log(msg: &str) {
+    t.sh.with(fn(s: mut &TraceSink) { s.f(msg) })
+}
+
+fn cloneTrace(tr: &Option[Tracer]): Option[Tracer] {
+    match tr {
+        Some(t) { return Some(t.clone()) }
+        None { return None }
+    }
+}
+
+fn emitTrace(tr: &Option[Tracer], msg: &str) {
+    match tr {
+        Some(t) { t.log(msg) }
+        None {}
+    }
+}
+
 fn cloneCodecs(c: &Option[task.Shared[CodecList]]): Option[task.Shared[CodecList]] {
     match c {
         Some(sh) { return Some(sh.share()) }
@@ -744,6 +780,7 @@ pub type Options = value record {
     pub http2: bool                // negotiate HTTP/2 over TLS (ALPN "h2"); true by default
     pub h2c: bool                  // use prior-knowledge cleartext HTTP/2 for http:// URLs; false by default
     pub proxy: str                 // HTTP proxy URL ("" reads HTTPS_PROXY/HTTP_PROXY/NO_PROXY; "direct" disables)
+    pub trace: Option[Tracer]      // optional diagnostic callback for connection/TLS/HTTP trace
     codecs: Option[task.Shared[CodecList]]
 }
 
@@ -755,7 +792,12 @@ pub fn defaults(): Options {
     t.alpn = "h2,http/1.1"
     return Options{maxPerHost: 16, timeoutMs: 30000, maxBody: 16777216, redirects: true, maxRedirects: 10,
                    allowHttpsToHttp: false, idleTimeoutMs: 90000, userAgent: "lxl", tls: t, http2: true, h2c: false,
-                   proxy: "", codecs: None}
+                   proxy: "", trace: None, codecs: None}
+}
+
+// Registers a diagnostic trace callback on o.
+pub fn (o: mut &Options) setTrace(f: box fn(&str)) {
+    o.trace = Some(tracer(f))
 }
 
 // Register a ContentCodec (e.g. zstd.codec(), zlib.gzipCodec(), zlib.deflateCodec())
@@ -791,7 +833,7 @@ pub fn (o: &Options) clone(): Options {
         redirects: o.redirects, maxRedirects: o.maxRedirects,
         allowHttpsToHttp: o.allowHttpsToHttp, idleTimeoutMs: o.idleTimeoutMs,
         userAgent: o.userAgent.clone(), tls: o.tls.clone(), http2: o.http2, h2c: o.h2c,
-        proxy: o.proxy.clone(), codecs: cloneCodecs(&o.codecs)
+        proxy: o.proxy.clone(), trace: cloneTrace(&o.trace), codecs: cloneCodecs(&o.codecs)
     }
 }
 
@@ -1338,6 +1380,39 @@ type Dialed = closed {
     H2(h2client.Conn)
 }
 
+fn traceDialErr(opts: &Options, u: &url.Url, proxy: &Proxy, dialTarget: &str, e: &io.IoError, w: Where): Error {
+    if opts.trace.isSome() {
+        emitTrace(&opts.trace, &("dial tcp err op=" + e.op + " errno=" + intToStr(e.errno) +
+            " path=" + e.path + " msg=" + e.toStr()))
+        if e.op == "connect" {
+            let rh = if proxy.active { &proxy.host } else { &u.host }
+            let rp = if proxy.active { proxy.port } else { u.port }
+            match net.resolve(rh, rp, w) {
+                Ok(addrs) {
+                    var joined = ""
+                    for a in &addrs {
+                        if len(joined) > 0 { joined += ", " }
+                        joined += a
+                    }
+                    emitTrace(&opts.trace, &("resolved " + dialTarget + " -> [" + joined + "]"))
+                }
+                Err(re) {
+                    emitTrace(&opts.trace, &("resolve err errno=" + intToStr(re.errno) + " msg=" + re.toStr()))
+                }
+            }
+        }
+    }
+    return ioErr(sockErr(e.clone()), true, &u.toStr())
+}
+
+fn traceTlsErr(opts: &Options, us: &str, e: &tls.Error): Error {
+    if opts.trace.isSome() {
+        emitTrace(&opts.trace, &("tls err kind=" + e.kind.toStr() + " cause_errno=" + intToStr(e.cause.errno) +
+            " cause_op=" + e.cause.op + " cause_path=" + e.cause.path + " msg=" + e.toStr()))
+    }
+    return ioErr(tlsErr(e.clone()), true, us)
+}
+
 // A new connection to u's server (or via proxy); for https, with its TLS handshake done
 // (the server's certificate verified for u.host). Negotiates HTTP/2 when
 // ALPN chooses "h2" (or when opts.h2c is set on direct plain http://).
@@ -1358,35 +1433,67 @@ fn dialConn(sh: &task.Shared[PoolState], opts: &Options, u: &url.Url, proxy: &Pr
         ctx = Some(pctx)
     }
     let dialTarget = if proxy.active { proxy.hostPort.clone() } else { u.hostPort() }
+    if opts.trace.isSome() {
+        emitTrace(&opts.trace, &("dial tcp target=" + dialTarget + " scheme=" + u.scheme +
+            (if proxy.active { " proxy=" + proxy.scheme + "://" + proxy.hostPort } else { "" })))
+    }
     let nc = match net.dial(&dialTarget, w) {
         Ok(x) { x }
-        Err(e) { return Err(ioErr(sockErr(e), true, us)) }
+        Err(e) { return Err(traceDialErr(opts, u, proxy, &dialTarget, &e, w)) }
+    }
+    if opts.trace.isSome() {
+        emitTrace(&opts.trace, &("dial tcp ok local=" + nc.localAddr() + " peer=" + nc.peerAddr()))
     }
     // TCP_NODELAY is a latency hint; some proxies and Winsock providers reject it.
-    let _nd = nc.setNoDelay(true)
+    match nc.setNoDelay(true) {
+        Ok(_) {}
+        Err(e) {
+            if opts.trace.isSome() {
+                emitTrace(&opts.trace, &("setsockopt TCP_NODELAY err errno=" + intToStr(e.errno) + " msg=" + e.toStr()))
+            }
+        }
+    }
     if proxy.active && u.scheme == "https" {
-        try tunnelConnect(&nc, u, proxy, us, w)
+        if opts.trace.isSome() { emitTrace(&opts.trace, &("proxy CONNECT " + u.hostPort())) }
+        match tunnelConnect(&nc, u, proxy, us, w) {
+            Ok(_) {
+                if opts.trace.isSome() { emitTrace(&opts.trace, &("proxy CONNECT ok " + u.hostPort())) }
+            }
+            Err(e) {
+                if opts.trace.isSome() { emitTrace(&opts.trace, &("proxy CONNECT err " + e.toStr())) }
+                return Err(e)
+            }
+        }
     }
     var tcOpt: Option[tls.Context] = None
     match move(ctx) {
         Some(x) { tcOpt = Some(x) }
         None {
             if !proxy.active && opts.h2c {
+                if opts.trace.isSome() { emitTrace(&opts.trace, "connected h2c") }
                 return Ok(Dialed.H2(h2client.newConn(nc, None, opts.idleTimeoutMs)))
             }
+            if opts.trace.isSome() { emitTrace(&opts.trace, "connected h1 (plain)") }
             return Ok(Dialed.H1(Conn{s: Stream.Tcp(nc), buf: array(BUF, byte(0)), r: 0, w: 0, idleSince: 0, idleUntil: 0, check: false}))
         }
     }
     let tc = replace(mut &tcOpt, None).unwrap()
     let tlsHost = if u.scheme == "https" { &u.host } else { &proxy.host }
+    if opts.trace.isSome() {
+        emitTrace(&opts.trace, &("tls handshake host=" + tlsHost + " alpn=" + opts.tls.alpn +
+            " caFile=" + opts.tls.caFile + " skipVerify=" + (if opts.tls.insecureSkipVerify { "true" } else { "false" })))
+    }
     let t = match tc.connect(nc, tlsHost, w) {
         Ok(x) { x }
-        Err(e) { return Err(ioErr(tlsErr(e), true, us)) }
+        Err(e) { return Err(traceTlsErr(opts, us, &e)) }
     }
+    if opts.trace.isSome() { emitTrace(&opts.trace, &("tls ok alpn=" + t.alpn())) }
     if u.scheme == "https" && opts.http2 && t.alpn() == "h2" {
         let tls.Parts{engine: eng, sock: sock} = t.intoParts()
+        if opts.trace.isSome() { emitTrace(&opts.trace, "connected h2") }
         return Ok(Dialed.H2(h2client.newConn(sock, Some(eng), opts.idleTimeoutMs)))
     }
+    if opts.trace.isSome() { emitTrace(&opts.trace, "connected h1 (tls)") }
     return Ok(Dialed.H1(Conn{s: Stream.Tls(t), buf: array(BUF, byte(0)), r: 0, w: 0, idleSince: 0, idleUntil: 0, check: false}))
 }
 
@@ -1648,6 +1755,7 @@ pub type Response = record {
     idleMs: int
     deadline: int                 // monotonic ns, or 0: none
     codecs: Option[task.Shared[CodecList]]
+    trace: Option[Tracer]
     autoDecompress: bool          // true when the client added Accept-Encoding itself
 }
 
@@ -1712,9 +1820,28 @@ fn (r: &Response) msLeft(): int {
 pub fn (r: mut &Response) read(buf: mut &[byte], w: Where): Result[int, Error] {
     if r.done || len(buf) == 0 { return Ok(0) }
     let ms = r.msLeft()
-    if ms < 0 { return r.readBody(buf, w) }
-    if ms == 0 { return Err(err(Kind.Timeout, "deadline passed (read)", &r.us)) }
-    return task.within(ms, fn(): Result[int, Error] { return r.readBody(buf, w) })
+    if ms < 0 {
+        let res = r.readBody(buf, w)
+        if r.trace.isSome() {
+            match &res {
+                Err(e) { emitTrace(&r.trace, &("body read err " + e.toStr())) }
+                Ok(_) {}
+            }
+        }
+        return res
+    }
+    if ms == 0 {
+        if r.trace.isSome() { emitTrace(&r.trace, &("body read timeout " + r.us)) }
+        return Err(err(Kind.Timeout, "deadline passed (read)", &r.us))
+    }
+    let res = task.within(ms, fn(): Result[int, Error] { return r.readBody(buf, w) })
+    if r.trace.isSome() {
+        match &res {
+            Err(e) { emitTrace(&r.trace, &("body read err " + e.toStr())) }
+            Ok(_) {}
+        }
+    }
+    return res
 }
 
 // Wraps an owned http.Response as an io.Read using the call-site Where captured at construction.
@@ -2248,7 +2375,7 @@ fn h2Exchange(c: &Client, hc: &h2client.Conn, opts: &Options, u: &url.Url, us: &
         key: key.clone(), framing: if done { F_EMPTY } else if cl >= 0 { F_LENGTH } else { F_CHUNKED },
         length: cl, left: if cl >= 0 { cl } else { 0 }, chunk: C_SIZE, extBytes: 0, done: done,
         keep: true, keepMs: -1, maxBody: opts.maxBody, idleMs: opts.idleTimeoutMs, deadline: deadline,
-        codecs: cloneCodecs(&opts.codecs), autoDecompress: autoDecomp,
+        codecs: cloneCodecs(&opts.codecs), trace: cloneTrace(&opts.trace), autoDecompress: autoDecomp,
     })
 }
 
@@ -2288,6 +2415,9 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
                     match res {
                         Ok(resp) { return Ok(resp) }
                         Err(e) {
+                            if opts.trace.isSome() {
+                                emitTrace(&opts.trace, &("h2 reuse err kind=" + e.kind.toStr() + " msg=" + e.msg))
+                            }
                             if e.kind == h2client.ErrKind.Refused || e.kind == h2client.ErrKind.Unavailable {
                                 if refusedRetries >= 8 { return Err(h2Err(&e, us)) }
                                 refusedRetries += 1
@@ -2365,6 +2495,9 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
                                 match res {
                                     Ok(resp) { return Ok(resp) }
                                     Err(e) {
+                                        if opts.trace.isSome() {
+                                            emitTrace(&opts.trace, &("h2 err kind=" + e.kind.toStr() + " msg=" + e.msg))
+                                        }
                                         if (e.kind == h2client.ErrKind.Refused || e.kind == h2client.ErrKind.Unavailable) && refusedRetries < 8 {
                                             refusedRetries += 1
                                             count(&c.sh, false)
@@ -2417,6 +2550,7 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
         }
     }
     if reused && conn.check && !conn.s.quiet() {
+        if opts.trace.isSome() { emitTrace(&opts.trace, "h1 idle quiet() failed; redialing") }
         reused = false                   // closed by the server meanwhile (or it sent something): a new one
         let d = try dialHeld(c, opts, key, u, proxy, us, w)
         count(&c.sh, true)
@@ -2432,9 +2566,15 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
             Dialed.H1(h1c) { conn = h1c }
         }
     }
+    if opts.trace.isSome() {
+        emitTrace(&opts.trace, &("h1 roundTrip reused=" + (if reused { "true" } else { "false" }) + " " + wire.method + " " + us))
+    }
     var first = conn.roundTrip(wire, reused, us, w)
     if first.isErr() {
         let f = first.unwrapErr()
+        if opts.trace.isSome() {
+            emitTrace(&opts.trace, &("h1 roundTrip err stale=" + (if f.stale { "true" } else { "false" }) + " msg=" + f.e.toStr()))
+        }
         if !(f.stale && reused && idempotent(&wire.method)) {
             release(&c.sh, key, None)
             return Err(f.e.clone())
@@ -2455,11 +2595,14 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
         }
         first = conn.roundTrip(wire, false, us, w)
         if first.isErr() {
+            let e2 = first.unwrapErr().e
+            if opts.trace.isSome() { emitTrace(&opts.trace, &("h1 retry roundTrip err msg=" + e2.toStr())) }
             release(&c.sh, key, None)
-            return Err(first.unwrapErr().e.clone())
+            return Err(e2)
         }
     }
     let head = first.unwrap()
+    if opts.trace.isSome() { emitTrace(&opts.trace, &("h1 head status=" + intToStr(head.status))) }
     let framed = framingOf(&head, &wire.method)
     if framed.isErr() {
         release(&c.sh, key, None)
@@ -2474,7 +2617,7 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
                        key: key.clone(), framing: fr.framing, length: fr.length, left: if fr.framing == F_LENGTH { fr.length } else { 0 },
                        chunk: C_SIZE, extBytes: 0, done: done, keep: fr.keep, keepMs: fr.keepMs, maxBody: opts.maxBody,
                        idleMs: opts.idleTimeoutMs, deadline: deadline,
-                       codecs: cloneCodecs(&opts.codecs), autoDecompress: autoDecomp})
+                       codecs: cloneCodecs(&opts.codecs), trace: cloneTrace(&opts.trace), autoDecompress: autoDecomp})
 }
 
 // The wire form of a request to u: its head (request line, Host,
@@ -2639,6 +2782,10 @@ fn (c: &Client) follow(opts: &Options, rq: &Request, first: url.Url, deadline: i
     while true {
         let auth = u.authority()
         let proxy = try resolveProxy(opts, &u, &us)
+        if opts.trace.isSome() {
+            emitTrace(&opts.trace, &("request " + method + " " + us +
+                (if proxy.active { " via " + proxy.scheme + "://" + proxy.hostPort } else { " (direct)" })))
+        }
         let absTarget = proxy.active && u.scheme == "http"
         let proxyAuth: &str = if absTarget { &proxy.auth } else { "" }
         let curHdrs: &Headers = if hops == 0 { &rq.headers } else { &h }
