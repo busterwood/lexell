@@ -337,6 +337,6 @@ Explain $ARGUMENTS: what it is for, its main parts, and how the rest of the code
 
 ## Checking
 
-- `lxa config check` reports unknown keys, bad values, missing `ca_file` paths, and `{ env / file / command }` keys it cannot find (including under enabled `mcp:` servers).
+- `lxa config check` reports unknown keys, bad values, missing `ca_file` paths, and `{ env / file / command }` keys it cannot find (including under enabled `mcp:` and `databases:` entries).
 - After adding a provider, the model picker (`/model`) lists its models.
 - A new agent, skill or command is there at the next prompt; no restart is needed.

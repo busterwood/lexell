@@ -19,6 +19,7 @@ frame lxa says it drew (LXA_FRAME_DUMP) with what tmux shows.
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -413,6 +414,37 @@ key ctrl+c
 expect-exit 0
 """])
 
+CASES["database-query"] = ({"agents": {"build": [
+    {"reasoning": "I will open the sales database, check the top orders by total, and close it.",
+     "calls": [
+         {"name": "db_open", "args": {"connection": "sales"}},
+         {"name": "db_query", "args": {"connection": "sales",
+             "sql": "SELECT id, customer, region, total FROM orders ORDER BY total DESC",
+             "timeout_ms": 5000, "limit": 10}},
+         {"name": "db_close", "args": {"connection": "sales"}}
+     ]},
+    {"text": "Acme Corp leads at **1420.50** in `eu-west`, followed by Northwind at **890.00**."}]},
+    "titles": {"build": [{"text": "Top orders in sales"}]}},
+    [START + """
+run $DIR/run.sh
+wait-idle
+type show the top orders in sales
+key enter
+expect-text Acme Corp leads at 1420.50
+wait-idle 8000
+expect-text ✓ ran 1 query
+snap summary
+key ctrl+o
+wait-idle
+expect-text │ customer
+expect-text ─┼─
+expect-text Acme Corp
+snap detailed
+key ctrl+c
+key ctrl+c
+expect-exit 0
+"""])
+
 
 def build(work):
     exe = os.path.join(work, "lxa")
@@ -426,7 +458,29 @@ def case(work, exe, name, script, drives, png):
     d = os.path.join(work, name)
     os.makedirs(os.path.join(d, "proj"))
     with open(os.path.join(d, "config.yaml"), "w") as f:
-        f.write(CONFIG)
+        cfg = CONFIG
+        if name == "database-query":
+            cfg += (
+                "databases:\n"
+                "  sales:\n"
+                "    type: sqlite\n"
+                "    description: Regional customer orders\n"
+                "    path: sales.db\n"
+            )
+            con = sqlite3.connect(os.path.join(d, "proj", "sales.db"))
+            con.execute("CREATE TABLE orders(id INTEGER PRIMARY KEY, customer TEXT, region TEXT, total REAL)")
+            con.executemany(
+                "INSERT INTO orders VALUES (?, ?, ?, ?)",
+                [
+                    (104, "Acme Corp", "eu-west", 1420.50),
+                    (101, "Northwind", "us-east", 890.00),
+                    (103, "Initech", "us-west", 415.25),
+                    (102, "Globex", "ap-south", None),
+                ],
+            )
+            con.commit()
+            con.close()
+        f.write(cfg)
     with open(os.path.join(d, "script.json"), "w") as f:
         json.dump(script, f)
     with open(os.path.join(d, "proj", "README.md"), "w") as f:
