@@ -1012,8 +1012,8 @@ try c.close()                                       // close_notify
 
 Tests: `tests/run/tls_*.lxl` (against `openssl s_server`, two engines in
 memory, and a server in the program, with a PKI made by the `openssl`
-command at test time; skipped without the `openssl` CLI) and
-`http_tls.lxl`.
+command at test time; skipped without the `openssl` CLI),
+`http_tls.lxl`, `tests/run/x509_*.lxl`, and [tools/x509_limbo.lxl](../tools/x509_limbo.lxl).
 
 ### url
 

@@ -4,7 +4,7 @@ Status: shipped on `main` (2026-12-07), replacing the earlier OpenSSL 3 FFI wrap
 
 Replacing a widely deployed C TLS library with an in-language implementation is not something any reader should take on faith. This document explains **why** Lexell replaced OpenSSL, **where every cryptographic primitive and parser came from** (and what was mechanically generated vs. ported vs. written fresh), **what has actually been tested and cross-interoperated**, **which real bugs our audits and interop tests caught**, and **what the known limitations and remaining security gaps are**.
 
-> **Security notice:** This stack has been through two structured internal audit passes, standard RFC/NIST/Wycheproof/Go test suites, and live cross-interoperability testing against OpenSSL 3 and Go 1.27 `crypto/tls`, **but it has not undergone an independent third-party cryptographic audit**. Read [Section 6 (Known Limitations and Honest Caveats)](#6-known-limitations-and-honest-caveats) before deploying it in high-stakes or adversarial multi-tenant environments.
+> **Security notice:** This stack has been through two structured internal audit passes, RFC/NIST/Go test suites, **Project Wycheproof v1** (`23,306` checks) and **Trail of Bits `x509-limbo`** (`9,726 / 9,763` conformant), and live cross-interoperability testing against OpenSSL 3 and Go 1.27 `crypto/tls`, **but it has not undergone an independent third-party cryptographic audit**. Read [Section 6 (Known Limitations and Honest Caveats)](#6-known-limitations-and-honest-caveats) before deploying it in high-stakes or adversarial multi-tenant environments.
 
 ---
 
@@ -109,7 +109,7 @@ The repository ships **26 dedicated crypto, ASN.1, X.509, TLS, and QUIC-TLS test
 | Test file | Checks | What is verified |
 |---|---:|---|
 | `asn1_pem_test.lxl` | 11 | Ported Go `encoding/asn1` and `encoding/pem` edge cases: non-minimal DER lengths, indefinite lengths, non-canonical integers, bad BIT STRING unused-bit counts, invalid OIDs / UTCTime / GeneralizedTime, trailing garbage, and linear-time rejection of unclosed PEM blocks. |
-| `x509_test.lxl` | 33 | Certificate & PKCS#1/SEC1/PKCS#8 key parsing, chain building, validity windows, BasicConstraints, `maxPathLen`, KeyUsage, EKU, SAN DNS/wildcard/IP matching, permitted/excluded NameConstraints, SHA-1/MD5 rejection. |
+| `x509_test.lxl` | 34 | Certificate & PKCS#1/SEC1/PKCS#8 key parsing, chain building, validity windows, BasicConstraints, `maxPathLen`, KeyUsage, EKU, SAN DNS/wildcard/IP matching, permitted/excluded NameConstraints (including intermediate CA SANs), v3 root & EE constraints, SHA-1/MD5 rejection. |
 | `x509_go_test.lxl` | 14 | Direct ports of Go `crypto/x509` tricky fixtures: intermediate chains, unknown critical extensions, IPv4-mapped IPv6 rejection in SANs and NameConstraints, exact RFC 6125 wildcard boundaries, PKCS#8 trailing bytes, key-algorithm mismatches. |
 
 ### 4.3 TLS State Machine & Adversarial Negative Tests (1 file, 35 scenarios)
@@ -169,15 +169,36 @@ The repository ships **26 dedicated crypto, ASN.1, X.509, TLS, and QUIC-TLS test
 | RSA-PSS Verify (2048–4096 bit) | 26 | 1,964 | 0 | `SHA-1`/`256`/`384`/`512` where `mgfSha == sha`; `1,533` unsupported (mismatched MGF hashes, SHAKE, SHA-512/224/256) |
 | ML-KEM-768 & ML-KEM-1024 | 6 | 1,137 | 0 | Seed keygen, encapsulation key modulus-overflow rejection, encaps & decaps |
 
-### 4.6 Concrete Bugs Caught and Fixed During Hardening
+### 4.6 Trail of Bits `x509-limbo` Suite (`tools/x509_limbo.lxl`)
 
-Testing against Go's stdlib test suite and running live cross-interop caught real protocol and parser bugs before release, including:
+[tools/x509_limbo.lxl](../tools/x509_limbo.lxl) is a standalone pure-Lexell runner for C2SP / Trail of Bits' **x509-limbo** RFC 5280 & WebPKI certificate chain validation suite (`/home/chris/Work/ref/x509-limbo/limbo.json`, or `--path PATH`). Verified on 8 December 2026 under `LXL_CHECK=1` on both `--native -O` and `--c` backends (identical results on both):
+
+- **Evaluated: `9,763` (`9,726` conformant / `99.62%`, `false_accept=33`, `false_reject=4`, `skipped=44`)**
+- Skipped (`44` total): `has-crl` (`22`, no CRL support), `validation_kind != SERVER` (`10`, RFC 822 email tests), `has-mldsa` (`6`, no ML-DSA certs yet), `max-chain-depth` (`5`), `has_key_usage != digitalSignature` / unsupported EKU (`1`).
+
+| Namespace | Conformant | False Accept | False Reject | Skipped | Notes |
+|---|---:|---:|---:|---:|---|
+| `bettertls` | 9,572 | 0 | 0 | 0 | Full NameConstraints & path-building matrix |
+| `pathological` | 10 | 0 | 0 | 1 | Includes quadratic NameConstraints DoS checks (`nc-dos-1`, `nc-dos-2`) |
+| `cve` | 3 | 0 | 0 | 0 | `CVE-2024-0567`, `CVE-2025-61727` variants |
+| `online` | 14 | 0 | 0 | 0 | |
+| `invalid` | 1 | 0 | 0 | 0 | |
+| `pathlen` | 7 | 0 | 1 | 5 | `validation-ignores-pathlen-in-leaf` rejected because leaf has `keyCertSign`-only KU without `digitalSignature` |
+| `rfc5280` | 84 | 12 | 3 | 10 | Remaining acceptances are missing AKI/SKI (`6`), serial format (`2`), `PolicyConstraints` (`1`), non-critical BC on root (`1`), and Go-aligned leading-dot NC / non-critical NC / underscore DNS (`3` total across sections) |
+| `webpki` | 35 | 21 | 0 | 0 | Remaining acceptances are strict CABF checks omitted by Go-style validators: root AKI fields (`5`), CN-vs-SAN byte equality (`9`), pedantic WebPKI EKU rules (`4`), public-suffix wildcards (`2`), critical SAN with non-empty Subject (`1`) |
+
+### 4.7 Concrete Bugs Caught and Fixed During Hardening
+
+Testing against Go's stdlib test suite, live cross-interop, and `x509-limbo` caught real protocol, parser, and chain-validation bugs, including:
 
 1. **Multi-record handshake chunking (`tls_msg.lxl`):** Handshake messages larger than `MAX_PLAINTEXT` (16 KiB) — such as large multi-certificate chains — initially failed to fragment across TLS records; caught by the Go client `srv_hugechain` interop test and fixed in `emitHandshake`.
 2. **Trailing-dot SNI handling (`tls.lxl`, `tls_msg.lxl`):** Trailing dots in hostnames were sent verbatim in SNI and rejected by Go's TLS server with `decode_error`; fixed to strip trailing dots on the client and reject them on the server per RFC 6066 §3.
 3. **IPv4-mapped IPv6 addresses in X.509 (`x509.lxl`):** Caught by porting Go's `TestIPv4MappedIPsParse`; now explicitly rejected in both SAN `iPAddress` and `NameConstraints`.
 4. **Unclosed PEM scanning (`asn1.lxl`):** `pemDecodeAll` could perform unnecessary scanning on inputs missing a `-----END ` marker; fixed to break in linear time.
 5. **HRR & TLS 1.3 strictness (`tls_msg.lxl`):** Second-pass internal audit caught HRR `s.ver = VER_TLS13` tracking (needed so middlebox CCS after HRR is accepted), advertising PKCS#1 SHA-256/384/512 for TLS 1.3 certificate chains (while keeping `CertificateVerify` strictly PSS-only), RFC 8446 §5.1 CCS/AppData non-interleaving during fragmented handshake messages, and Windows `ROOT` store retry fail-closed handling.
+6. **X.509 intermediate NameConstraints, key-strength floor, and DoS cap (`x509.lxl`, caught by `x509-limbo`):**
+   - Intermediate CA SANs were not checked against ancestor CA `NameConstraints`; fixed to constrain all non-self-issued intermediates (`j > 0`) per RFC 5280 §6.1.4(b), with a `MAX_NC_CHECKS` (`250,000`) comparison cap to block quadratic SAN×NC DoS bombs.
+   - Enforced the `>= 2048`-bit (and `% 8 == 0`) RSA / supported-key check in `checkValidity` (leaf + CA certs), rejected non-critical SAN with empty Subject, rejected malformed/empty `AuthorityInfoAccess`, rejected `NameConstraints` and `keyCertSign` on end-entity certs, required `BasicConstraints CA:TRUE` on v3 trust anchors, and rejected `CA:TRUE` non-root leaves under `EKU_SERVER_AUTH` / `EKU_CLIENT_AUTH`.
 
 ---
 
@@ -216,5 +237,5 @@ If you are evaluating this stack for production use, weigh these limitations car
 
 1. **Bitsliced software AES fallback** for non-AES-NI CPUs that explicitly use AES-CBC or AES-GCM.
 2. **Explicit memory zeroization (`crypto.zeroize`)** backed by a compiler-opaque runtime barrier on drop for secret key buffers and TLS key schedules.
-3. **External test suites and continuous fuzzing:** Wycheproof v1 vector verification (`23,306` checks) is implemented via [tools/wycheproof.lxl](../tools/wycheproof.lxl); remaining items are **Trail of Bits `x509-limbo`** for independent X.509 validation, coverage-guided `libFuzzer` over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl` via the C backend, and BoringSSL's `BoGo` TLS test runner in CI.
+3. **External test suites and continuous fuzzing:** Wycheproof v1 (`23,306` checks via [tools/wycheproof.lxl](../tools/wycheproof.lxl)) and `x509-limbo` (`9,763` evaluated / `9,726` conformant via [tools/x509_limbo.lxl](../tools/x509_limbo.lxl)) are implemented; remaining items are BoringSSL's `BoGo` TLS test runner in CI and coverage-guided `libFuzzer` over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl` via the C backend.
 4. **Post-quantum signatures (`ML-DSA-44/65/87`, FIPS 204)** in `crypto_pq.lxl`, `x509.lxl`, and TLS 1.3 `CertificateVerify`.

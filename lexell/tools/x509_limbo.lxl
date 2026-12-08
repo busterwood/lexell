@@ -1,0 +1,274 @@
+// x509_limbo.lxl: Pure-Lexell runner for Trail of Bits / C2SP x509-limbo.
+//
+// Usage:
+//   lxlc lexell/tools/x509_limbo.lxl -O --run -- [--path PATH] [--filter SUBSTR] [--pedantic] [--max-fails N]
+//
+// Evaluates x509.parseCertificatesFromPem + x509.verifyChain + x509.verifyHostname
+// against limbo.json testcases and prints per-namespace and aggregate conformance stats.
+
+import "io"
+import "os"
+import "json"
+import "time"
+import "strings"
+import "x509"
+
+type NsStats = record {
+    name: str
+    conform: int
+    falseAccept: int
+    falseReject: int
+    skipped: int
+}
+
+fn newNs(name: &str): NsStats {
+    return NsStats{name: name.clone(), conform: 0, falseAccept: 0, falseReject: 0, skipped: 0}
+}
+
+fn jStr(obj: &json.Json, k: &str): str {
+    return match obj.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+fn namespaceOf(id: &str): str {
+    match strings.cut(id, "::") {
+        Some(c) { return c.before.clone() }
+        None { return "other" }
+    }
+}
+
+fn hasStrItem(obj: &json.Json, field: &str, target: &str): bool {
+    match obj.get(field) {
+        Some(arr) {
+            for x in &arr.items() {
+                if x.asStr().unwrapOr("") == target { return true }
+            }
+        }
+        None {}
+    }
+    return false
+}
+
+fn arrayNonEmpty(obj: &json.Json, field: &str): bool {
+    return match obj.get(field) {
+        Some(arr) { arr.isArray() && arr.size() > 0 }
+        None { false }
+    }
+}
+
+fn parseEku(tc: &json.Json): Option[int] {
+    match tc.get("extended_key_usage") {
+        None { return Some(x509.EKU_SERVER_AUTH) }
+        Some(arr) {
+            if !arr.isArray() || arr.size() == 0 { return Some(x509.EKU_SERVER_AUTH) }
+            if arr.size() > 1 { return None }
+            let k = arr.item(0).asStr().unwrapOr("")
+            if k == "serverAuth" { return Some(x509.EKU_SERVER_AUTH) }
+            if k == "clientAuth" { return Some(x509.EKU_CLIENT_AUTH) }
+            if k == "anyExtendedKeyUsage" { return Some(x509.EKU_ANY) }
+            return None
+        }
+    }
+}
+
+fn checkSkipReason(tc: &json.Json): Option[str] {
+    if jStr(tc, "validation_kind") != "SERVER" {
+        return Some("validation_kind != SERVER")
+    }
+    if hasStrItem(tc, "features", "has-crl") { return Some("has-crl") }
+    if hasStrItem(tc, "features", "has-mldsa") { return Some("has-mldsa") }
+    if hasStrItem(tc, "features", "max-chain-depth") { return Some("max-chain-depth") }
+    match tc.get("max_chain_depth") {
+        Some(v) { if !v.isNull() { return Some("max_chain_depth set") } }
+        None {}
+    }
+    if arrayNonEmpty(tc, "signature_algorithms") { return Some("signature_algorithms") }
+    match tc.get("key_usage") {
+        Some(arr) {
+            if arr.isArray() && arr.size() > 0 {
+                if !hasStrItem(tc, "key_usage", "digitalSignature") {
+                    return Some("unsupported key_usage")
+                }
+            }
+        }
+        None {}
+    }
+    if parseEku(tc).isNone() { return Some("unsupported extended_key_usage") }
+    return None
+}
+
+fn parseValidationTime(tc: &json.Json, fallbackSec: int): Option[int] {
+    match tc.get("validation_time") {
+        None { return Some(fallbackSec) }
+        Some(v) {
+            if v.isNull() { return Some(fallbackSec) }
+            let s = v.asStr().unwrapOr("")
+            match time.parseOffsetDateTime(&s) {
+                Some(odt) { return Some(odt.instant().sec) }
+                None { return None }
+            }
+        }
+    }
+}
+
+fn evalTestcase(tc: &json.Json, nowDefault: int): Result[bool, str] {
+    let tsOpt = parseValidationTime(tc, nowDefault)
+    if tsOpt.isNone() { return Err("bad validation_time") }
+    let nowSec = tsOpt.unwrap()
+    let eku = parseEku(tc).unwrap()
+
+    var peerName = ""
+    match tc.get("expected_peer_name") {
+        Some(pn) {
+            if !pn.isNull() {
+                let kind = jStr(pn, "kind")
+                let val = jStr(pn, "value")
+                if kind == "DNS" || kind == "IP" {
+                    peerName = val
+                } else {
+                    return Err($"unsupported peer_name kind {kind}")
+                }
+            }
+        }
+        None {}
+    }
+
+    var roots = x509.newCertPool()
+    match tc.get("trusted_certs") {
+        Some(arr) {
+            for p in &arr.items() {
+                let txt = p.asStr().unwrapOr("")
+                let _ = roots.appendPem(&txt)
+            }
+        }
+        None {}
+    }
+
+    var interPool = x509.newCertPool()
+    match tc.get("untrusted_intermediates") {
+        Some(arr) {
+            for p in &arr.items() {
+                let txt = p.asStr().unwrapOr("")
+                let _ = interPool.appendPem(&txt)
+            }
+        }
+        None {}
+    }
+
+    let peerPem = jStr(tc, "peer_certificate")
+    let leafRes = x509.parseCertificatesFromPem(&peerPem)
+    match leafRes {
+        Err(e) { return Ok(false) }
+        Ok(leaves) {
+            if len(leaves) != 1 { return Ok(false) }
+            let vr = x509.verifyChain(&leaves[0], &interPool.certs, &roots, &peerName, eku, nowSec)
+            return Ok(vr.isOk())
+        }
+    }
+}
+
+fn findOrAddNs(list: mut &[]NsStats, name: &str): int {
+    for i in 0..len(list) {
+        if list[i].name == name { return i }
+    }
+    let idx = len(list)
+    append(list, newNs(name))
+    return idx
+}
+
+pub fn main() {
+    var path = "/home/chris/Work/ref/x509-limbo/limbo.json"
+    var filter = ""
+    var maxFails = 50
+    let argv = os.argv()
+    var i = 1
+    while i < len(argv) {
+        let a = &argv[i]
+        if a == "--path" && i + 1 < len(argv) {
+            i += 1
+            path = argv[i].clone()
+        } else if a == "--filter" && i + 1 < len(argv) {
+            i += 1
+            filter = argv[i].clone()
+        } else if a == "--max-fails" && i + 1 < len(argv) {
+            i += 1
+            maxFails = strings.parseInt(&argv[i]).unwrapOr(50)
+        }
+        i += 1
+    }
+
+    let raw = io.read(&path).unwrap()
+    let root = json.parse(&raw).unwrap()
+    let nowDefault = time.unixSeconds()
+
+    var byNs: []NsStats = []
+    var totalConform = 0
+    var totalFA = 0
+    var totalFR = 0
+    var totalSkip = 0
+    var shownFails = 0
+
+    for tc in &root.field("testcases").items() {
+        let id = jStr(tc, "id")
+        if len(filter) > 0 && !strings.contains(&id, &filter) { continue }
+        let nsName = namespaceOf(&id)
+        let nIdx = findOrAddNs(mut &byNs, &nsName)
+        let expected = jStr(tc, "expected_result")
+
+        match checkSkipReason(tc) {
+            Some(why) {
+                byNs[nIdx].skipped += 1
+                totalSkip += 1
+                continue
+            }
+            None {}
+        }
+
+        match evalTestcase(tc, nowDefault) {
+            Err(why) {
+                byNs[nIdx].skipped += 1
+                totalSkip += 1
+            }
+            Ok(accepted) {
+                let actual = if accepted { "SUCCESS" } else { "FAILURE" }
+                if actual == expected {
+                    byNs[nIdx].conform += 1
+                    totalConform += 1
+                } else {
+                    if accepted {
+                        byNs[nIdx].falseAccept += 1
+                        totalFA += 1
+                    } else {
+                        byNs[nIdx].falseReject += 1
+                        totalFR += 1
+                    }
+                    if shownFails < maxFails {
+                        shownFails += 1
+                        var feats = ""
+                        match tc.get("features") {
+                            Some(arr) {
+                                for f in &arr.items() {
+                                    if len(feats) > 0 { feats += "," }
+                                    feats += f.asStr().unwrapOr("")
+                                }
+                            }
+                            None {}
+                        }
+                        let imp = jStr(tc, "importance")
+                        println($"DIFF {id} [imp={imp} feats={feats}] expected={expected} actual={actual}")
+                    }
+                }
+            }
+        }
+    }
+
+    println("---")
+    for ns in &byNs {
+        println($"ns={ns.name}: conform={ns.conform} false_accept={ns.falseAccept} false_reject={ns.falseReject} skipped={ns.skipped}")
+    }
+    println("---")
+    let totalEval = totalConform + totalFA + totalFR
+    println($"x509-limbo summary: evaluated={totalEval} conform={totalConform} false_accept={totalFA} false_reject={totalFR} skipped={totalSkip}")
+}

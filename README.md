@@ -248,7 +248,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [Programs and examples](lexell/cmd/README.md) | How to build and run the programs, with supported behaviour and test instructions. |
 | [Database streaming](lexell/design/db-streaming.md) | How typed row mapping and bounded batches work. |
 | [Concurrency](lexell/design/concurrency.md) | Tasks, the event loop and worker processes. |
-| [Pure-Lexell TLS & cryptography](lexell/design/crypto-tls.md) | Provenance (Go 1.27 / MIT Fiat-Crypto / BearSSL GHASH), RFC/Wycheproof/Go/OpenSSL test & interop coverage, and security caveats. |
+| [Pure-Lexell TLS & cryptography](lexell/design/crypto-tls.md) | Provenance (Go 1.27 / MIT Fiat-Crypto / BearSSL GHASH), RFC/Wycheproof/x509-limbo/Go/OpenSSL test & interop coverage, and security caveats. |
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
 | [Lexell performance](PERFORMANCE.md) and [native versus C](lexell/design/native-vs-c.md) | Language, library, HTTP server, and CLI measurements, caveats, and the two backends. |

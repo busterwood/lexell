@@ -582,6 +582,9 @@ fn processExtensions(cert: mut &Certificate, extBody: &[byte]): Result[Unit, str
             cert.isCa = isCa
             cert.maxPathLen = mpl
         } else if oid.eqInts(&[2, 5, 29, 17]) {
+            if len(cert.rawSubject) <= 2 && !critical {
+                return Err("x509: SAN must be critical when subject is empty")
+            }
             cert.hasSan = true
             let seq = try vr.readTagged(a1.TAG_SEQUENCE)
             if !vr.empty() { return Err("x509: trailing SAN bytes") }
@@ -633,8 +636,10 @@ fn processExtensions(cert: mut &Certificate, extBody: &[byte]): Result[Unit, str
                 cert.authorityKeyId = try ak.readTagged(a1.ctxTag(0, false))
             }
         } else if oid.eqInts(&[1, 3, 6, 1, 5, 5, 7, 1, 1]) {
-            // AuthorityInfoAccess MUST NOT be critical (RFC 5280 §4.2.2.1)
+            // AuthorityInfoAccess MUST NOT be critical (RFC 5280 §4.2.2.1) and non-empty SEQUENCE
             if critical { return Err("x509: authorityInfoAccess must not be critical") }
+            var aia = try vr.readTaggedReader(a1.TAG_SEQUENCE)
+            if !vr.empty() || aia.empty() { return Err("x509: malformed authorityInfoAccess") }
         } else {
             // Including CertificatePolicies & CRLDistributionPoints: safe when non-critical,
             // rejected when marked critical per RFC 5280 §4.2
@@ -1329,8 +1334,17 @@ fn (p: &CertPool) findBySubject(rawIssuer: &[byte]): []int {
     }
 }
 
+fn weakPublicKey(pubK: &PublicKey): bool {
+    return match pubK {
+        PublicKey.Rsa(rsaPub) { rsaPub.bitLen() < 2048 || (rsaPub.bitLen() % 8) != 0 }
+        PublicKey.Unknown { true }
+        else { false }
+    }
+}
+
 fn checkValidity(c: &Certificate, nowSec: int): VerifyCode {
     if c.unhandledCriticalExt { return VerifyCode.UnhandledCriticalExt }
+    if weakPublicKey(&c.publicKey) { return VerifyCode.BadSignature }
     if nowSec < c.notBefore { return VerifyCode.NotYetValid }
     if nowSec > c.notAfter { return VerifyCode.Expired }
     return VerifyCode.Ok
@@ -1341,7 +1355,7 @@ fn checkCaValidity(parent: &Certificate, child: &Certificate, numIntermediates: 
     if !vc.isOk() { return vc }
     if !bytesEq(&child.rawIssuer, &parent.rawSubject) { return VerifyCode.UnableToGetIssuer }
     if !isRoot && (!parent.basicConstraintsValid || !parent.isCa) { return VerifyCode.InvalidCa }
-    if isRoot && parent.version == 3 && parent.basicConstraintsValid && !parent.isCa { return VerifyCode.InvalidCa }
+    if isRoot && parent.version == 3 && (!parent.basicConstraintsValid || !parent.isCa) { return VerifyCode.InvalidCa }
     if parent.hasKeyUsage && (parent.keyUsage & KU_KEY_CERT_SIGN) == 0 { return VerifyCode.InvalidCa }
     if parent.basicConstraintsValid && parent.maxPathLen >= 0 && numIntermediates > parent.maxPathLen {
         return VerifyCode.PathLenExceeded
@@ -1389,13 +1403,19 @@ fn matchIpNet(net: &IpNet, ip: &[byte]): bool {
     return true
 }
 
-fn checkCaDnsAgainst(ca: &Certificate, dns: &str): bool {
+const MAX_NC_CHECKS = 250000
+
+fn checkCaDnsAgainst(ca: &Certificate, dns: &str, checks: mut &int): bool {
     for ex in &ca.excludedDns {
+        checks += 1
+        if checks > MAX_NC_CHECKS { return false }
         if matchDnsConstraint(ex, dns) { return false }
     }
     if len(ca.permittedDns) > 0 {
         var ok = false
         for pm in &ca.permittedDns {
+            checks += 1
+            if checks > MAX_NC_CHECKS { return false }
             if matchDnsConstraint(pm, dns) { ok = true; break }
         }
         if !ok { return false }
@@ -1403,13 +1423,17 @@ fn checkCaDnsAgainst(ca: &Certificate, dns: &str): bool {
     return true
 }
 
-fn checkCaIpAgainst(ca: &Certificate, ip: &[byte]): bool {
+fn checkCaIpAgainst(ca: &Certificate, ip: &[byte], checks: mut &int): bool {
     for ex in &ca.excludedIps {
+        checks += 1
+        if checks > MAX_NC_CHECKS { return false }
         if matchIpNet(ex, ip) { return false }
     }
     if len(ca.permittedIps) > 0 {
         var ok = false
         for pm in &ca.permittedIps {
+            checks += 1
+            if checks > MAX_NC_CHECKS { return false }
             if matchIpNet(pm, ip) { ok = true; break }
         }
         if !ok { return false }
@@ -1419,26 +1443,32 @@ fn checkCaIpAgainst(ca: &Certificate, ip: &[byte]): bool {
 
 fn checkChainNameConstraints(chain: &[Certificate], targetHost: &str): VerifyCode {
     if len(chain) < 2 { return VerifyCode.Ok }
-    let leaf = &chain[0]
     let targetIp = if len(targetHost) > 0 { parseIpStr(targetHost) } else { None }
+    var checks = 0
     for i in 1..len(chain) {
         let ca = &chain[i]
         if !ca.hasNameConstraints { continue }
-        for dns in &leaf.dnsNames {
-            if !checkCaDnsAgainst(ca, dns) { return VerifyCode.NameConstraint }
-        }
-        for ip in &leaf.ipAddrs {
-            if !checkCaIpAgainst(ca, ip) { return VerifyCode.NameConstraint }
+        for j in 0..i {
+            let sub = &chain[j]
+            // RFC 5280 §4.2.1.10 / §6.1.4(b): NameConstraints do not apply to self-issued
+            // intermediate CA certificates (key-rollover intermediates), only to leaf & non-self-issued CAs.
+            if j > 0 && bytesEq(&sub.rawSubject, &sub.rawIssuer) { continue }
+            for dns in &sub.dnsNames {
+                if !checkCaDnsAgainst(ca, dns, mut &checks) { return VerifyCode.NameConstraint }
+            }
+            for ip in &sub.ipAddrs {
+                if !checkCaIpAgainst(ca, ip, mut &checks) { return VerifyCode.NameConstraint }
+            }
         }
         // Also enforce CA name constraints directly on the verified target host
         // (prevents wildcard SANs like *.example.com from bypassing excluded subtrees like bad.example.com)
         if len(targetHost) > 0 {
             match &targetIp {
                 Some(ip) {
-                    if !checkCaIpAgainst(ca, ip) { return VerifyCode.NameConstraint }
+                    if !checkCaIpAgainst(ca, ip, mut &checks) { return VerifyCode.NameConstraint }
                 }
                 None {
-                    if !checkCaDnsAgainst(ca, targetHost) { return VerifyCode.NameConstraint }
+                    if !checkCaDnsAgainst(ca, targetHost, mut &checks) { return VerifyCode.NameConstraint }
                 }
             }
         }
@@ -1555,6 +1585,18 @@ pub fn verifyChain(
 ): Result[[]Certificate, VerifyCode] {
     let leafVc = checkValidity(leaf, nowSec)
     if !leafVc.isOk() { return Err(leafVc) }
+
+    if !leaf.isCa && leaf.hasNameConstraints {
+        return Err(VerifyCode.InvalidPurpose)
+    }
+
+    if !leaf.isCa && leaf.hasKeyUsage && (leaf.keyUsage & KU_KEY_CERT_SIGN) != 0 {
+        return Err(VerifyCode.InvalidPurpose)
+    }
+
+    if (requiredEku == EKU_SERVER_AUTH || requiredEku == EKU_CLIENT_AUTH) && !roots.containsRaw(&leaf.raw) && leaf.isCa {
+        return Err(VerifyCode.InvalidPurpose)
+    }
 
     if requiredEku != EKU_ANY && leaf.hasKeyUsage {
         let leafKuMask = KU_DIGITAL_SIGNATURE | KU_KEY_ENCIPHERMENT | KU_KEY_AGREEMENT
