@@ -1,6 +1,6 @@
 # lxa
 
-**OpenCode's way of working, in a 3.8 MB executable that runs in about 25 MB.**
+**OpenCode's way of working, in a 3.8 MB executable that runs in about 23 MB.**
 
 lxa is a terminal coding agent written in [Lexell](README.md). If you have used
 [OpenCode](https://opencode.ai), you already know how to use it: a full-screen session,
@@ -21,14 +21,14 @@ running at once. The [measurements](#memory-measured) show it stays within both.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lxa-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lxa-summary-light.svg">
-  <img alt="lxa against OpenCode 2.4.4: a 3.8 MB executable against 266.8 MB (532.4 MB installed); 9.8 MB at start, 25.2 MB over a real DeepSeek session and 95.6 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
+  <img alt="lxa against OpenCode 2.4.4: a 3.8 MB executable against 266.8 MB (532.4 MB installed); 9.8 MB at start, 23.4 MB over a real DeepSeek session and 95.6 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
 </picture>
 
 | | lxa | OpenCode 2.4.4 |
 |---|---|---|
 | On disk | 3.8 MB, one executable (3.7 MB with `--strip`) | 266.8 MB executable, 532.4 MB installed |
 | At start | 9.8 MB | about 410 MB, idle, before any prompt |
-| A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 25.2 MB peak *(measured 2026-12-04)* | |
+| A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 23.4 MB peak | |
 | 200 scripted turns, with compaction | levels off at 28–30 MB | |
 | 20 subagents at once, each making 60 tool calls | 95.6 MB peak | |
 
@@ -217,7 +217,7 @@ All figures are resident memory (VmRSS and its peak, VmHWM, from `/proc`) of the
 build, sampled by [`lexell/cmd/lxa_soak.py`](lexell/cmd/lxa_soak.py). The harness drives
 the real full-screen program in a private tmux session, just as a person would.
 
-**With a real model** (`lxa_soak.py --live`, measured 2026-12-04). There were ten prompts to DeepSeek V4.1
+**With a real model** (`lxa_soak.py --live`). There were ten prompts to DeepSeek V4.1
 Flash against a small Python project:
 - list and explain the files
 - run the tests, then fix the failing one
@@ -233,15 +233,15 @@ started a new one.
 
 | Point in the session | RSS |
 |---|---|
-| Start | 13.0 MB |
-| After prompts 1–6 | 18.5–18.9 MB |
-| After the five-subagent prompt | 25.0 MB |
-| After prompt 10 | 25.1 MB |
-| After scrolling to the top and back | 25.1 MB |
-| After `/compact`, then `/new`, then 10 s idle | 25.2 MB |
+| Start | 9.8 MB |
+| After prompts 1–6 | 14.1–16.6 MB |
+| After the five-subagent prompt | 23.1 MB |
+| After prompt 8 / `/compact` (peak) | 23.4 MB |
+| After prompt 10 and scrolling to top and back | 22.7 MB |
+| After `/compact`, then `/new`, then 10 s idle | 22.7 MB |
 
-The whole run cost **$0.0105**. Earlier live runs of the same prompts peaked between
-22.4 and 25.0 MB.
+The whole run cost **$0.0121**. Earlier live runs of the same prompts (when OpenSSL was linked) peaked between
+22.4 and 25.2 MB.
 
 ![A session from the soak: a four-step plan, every step done and folded to a tally of what it did, then the reply](lexell/docs/lxa/lxa-summary.png)
 

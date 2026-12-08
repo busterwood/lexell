@@ -494,18 +494,18 @@ def make_lexdb_compression_chart(theme_name: str) -> str:
 
 
 def make_lxa_summary_chart(theme_name: str) -> str:
-    """lxa against OpenCode 2.4.4 (LXA.md). Disk: lxa's -O executable (3,841,080 bytes;
+    """lxa against OpenCode 2.4.4, measured 2026-12-08 (LXA.md). Disk: lxa's -O executable (3,841,080 bytes;
     TLS 1.3 and crypto are pure Lexell, while it links the system's libc, libm, SQLite and zstd, not counted) against
     OpenCode's executable (266,795,184 bytes, opencode.exe) and its whole install (532,380,655 bytes, du -sb). Memory:
-    lxa's resident memory (VmRSS) from lexell/cmd/lxa_soak.py, at start (2026-12-08), the peak of a live DeepSeek
-    V4.1 Flash session (10 prompts, 5 subagents at once, 2026-12-04), and the peak with 20 scripted subagents at
-    once each making 60 tool calls (2026-12-08); OpenCode's two processes (TUI and serve) idle a minute after start in
-    an empty project with no prompt, PSS (476 MB RSS)."""
+    lxa's resident memory (VmRSS) from lexell/cmd/lxa_soak.py, at start, the peak of a live DeepSeek V4.1 Flash session
+    (10 prompts, 5 subagents at once), and the peak with 20 scripted subagents at once each making 60 tool calls;
+    OpenCode's two processes (TUI and serve) idle a minute after start in an empty project with no prompt, PSS
+    (476 MB RSS)."""
     t = THEMES[theme_name]
     w, h = 840, 470
     parts = [
         text_el(22, 30, "lxa vs. OpenCode: Size on Disk and Memory While Running", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Smaller is better · lxa is one native executable written in Lexell · Executable & scripted memory 2026-12-08; live session 2026-12-04", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Smaller is better · lxa is one native executable written in Lexell · Measured 2026-12-08", size=11.5, fill=t["sub"]),
     ]
 
     def panel(py, ph, title, rows, scale, unit_fmt):
@@ -533,7 +533,7 @@ def make_lxa_summary_chart(theme_name: str) -> str:
     panel(64, 156, "On disk", disk, 532.4, lambda v: f"{v:.1f} MB")
     mem = [
         ("lxa", "at start", 9.8, t["lex"], ""),
-        ("lxa", "a real DeepSeek session, peak", 25.2, t["lex"], "16× less than OpenCode idle"),
+        ("lxa", "a real DeepSeek session, peak", 23.4, t["lex"], "18× less than OpenCode idle"),
         ("lxa", "20 subagents at once, peak", 95.6, t["lex_cold"], ""),
         ("OpenCode 2.4.4", "idle, no prompt yet", 410.0, t["peer1"], ""),
     ]
