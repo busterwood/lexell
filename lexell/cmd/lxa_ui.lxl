@@ -39,6 +39,7 @@ import "./lxa_jobs"
 import "./lxa_connect"
 import "./lxa_signin"
 import "./lxa_attach"
+import "./lxa_db"
 import "fswatch"
 import "fs"
 import "proc"
@@ -67,6 +68,10 @@ pub type AppMsg = closed {
     Pick { kind: str; value: str }
     OpenSession(int)
     CopyText(str)
+    ExportGrid(lxa_grid.ExportReq)
+    AskGrid(lxa_grid.AskReq)
+    RunSql(lxa_grid.SqlReq)
+    DbDone { res: lxa_db.DbQueryRes; openGrid: bool }
     ConnectStartJob(lxa_connect.Job)
     ConnectCancelJob
     ConnectSaved { msg: str; ms: int }
@@ -145,6 +150,8 @@ pub type App = record {
     undone: str                      // the prompt the last /undo put in the editor (cleared by /redo)
     connGen: int                     // the newest /connect dialog's number: an older one's job is dropped
     zones: tui.Zones
+    activeDb: str                    // currently selected/last-used database connection name
+    adhocGrids: []lxa_grid.GridTable // results from /dt, /dv, /d, /sql, /db status
 }
 
 // A finished subagent stays in the tasks area this long.
@@ -169,6 +176,17 @@ fn commands(): [][]str {
     ["undo", "", "go back to before your last prompt; it returns to the editor"],
     ["redo", "", "put back what /undo took away"], ["timeline", "", "your prompts: go back to before any of them"],
     ["details", "", "switch the summary and detailed view"], ["grid", "", "browse query results in a full-screen cell grid"],
+    ["db", "[status|open NAME|close|use NAME]", "inspect, open, select, or close a configured database"],
+    ["sql", "SQL", "run a SQL query on the active database and browse results"],
+    ["d", "[NAME]", "describe table/view columns or list relations (\\d, /d+)"],
+    ["dt", "[PATTERN]", "list database tables (\\dt, /dt+)"],
+    ["dv", "[PATTERN]", "list database views (\\dv, /dv+)"],
+    ["di", "[PATTERN]", "list database indexes (\\di, /di+)"],
+    ["ds", "[PATTERN]", "list database sequences (\\ds, /ds+)"],
+    ["df", "[PATTERN]", "list database functions / procedures (\\df, /df+)"],
+    ["dn", "[PATTERN]", "list database schemas (\\dn, /dn+)"],
+    ["du", "[PATTERN]", "list database roles / users (\\du, \\dg, /du+)"],
+    ["l", "", "list databases on the active connection (\\l, /l+)"],
     ["help", "", "list the commands"], ["quit", "", "leave lxa"]]
 }
 
@@ -233,7 +251,8 @@ pub fn newApp(rt: &lxa_agent.Runtime, session: int, main: int, th: &tui.Theme, c
         switchTo: -1, stopping: false, switching: false, connectWaiting: false,
         attached: [], newThinking: "", mainDef: "build", compMenu: w.newPopupMenu([]), compShut: "",
         parents: newFastMap(), activities: newFastMap(), shownActivities: newFastMap(), activityAt: newFastMap(),
-        startedAt: newFastMap(), doneAt: newFastMap(), taskSel: -1, undone: "", connGen: 0, zones: tui.newZones()}
+        startedAt: newFastMap(), doneAt: newFastMap(), taskSel: -1, undone: "", connGen: 0, zones: tui.newZones(),
+        activeDb: "", adhocGrids: []}
     a.loadHistory()
     if session != 0 { let _c = a.load() }
     a.refreshModel()
@@ -979,11 +998,28 @@ fn (a: mut &App) beginSwitch(id: int): tea.Cmd[AppMsg] {
     return tea.Cmd.None
 }
 
-// Enter (turn_end) or Alt+Enter (next_step): a /command, or a prompt for the agent in focus.
+fn translateDbShortcut(trimmed: &str): str {
+    if !strings.startsWith(trimmed, "\\") { return trimmed.clone() }
+    let sp = strings.indexOfByte(trimmed, ' ', 0)
+    let cmd = if sp < 0 { trimmed[1..].clone() } else { trimmed[1..sp].clone() }
+    let rest = if sp < 0 { "".clone() } else { strings.trim(&trimmed[sp + 1..]).clone() }
+    let known = ["d", "d+", "dt", "dt+", "dv", "dv+", "di", "di+", "ds", "ds+", "df", "df+",
+                 "dn", "dn+", "du", "du+", "dg", "dg+", "l", "l+"]
+    for k in &known {
+        if cmd == k { return "/" + cmd + (if len(rest) > 0 { " " + rest } else { "" }) }
+    }
+    if cmd == "c" || cmd == "connect" {
+        return if len(rest) > 0 { "/db open " + rest } else { "/db status" }
+    }
+    if cmd == "conninfo" { return "/db status" }
+    return trimmed.clone()
+}
+
+// Enter (turn_end) or Alt+Enter (next_step): a /command (or \dt/\d shortcut), or a prompt for the agent in focus.
 fn (a: mut &App) send(text: &str, delivery: &str): tea.Cmd[AppMsg] {
     a.status = ""
     a.saveHistory()
-    let t = strings.trim(text)
+    let t = translateDbShortcut(strings.trim(text))
     if strings.startsWith(&t, "/") {
         let r = a.runCommand(&t)
         if r.matched { return r.cmd }
@@ -1087,6 +1123,19 @@ fn (a: mut &App) runCommand(text: &str): CmdOutcome {
         a.toggleView()
     } else if name == "/grid" {
         a.openGrid("")
+    } else if name == "/db" {
+        out = a.runDbCmd(&rest)
+    } else if name == "/sql" {
+        if len(rest) == 0 {
+            a.toastMsg("/sql SQL runs SQL on the active database", w.ToastKind.Info)
+        } else {
+            let db = a.activeDb.clone()
+            out = a.runDirectSqlCmd(&db, &rest)
+        }
+    } else if isIntrospectSlash(name) {
+        let plus = strings.endsWith(name, "+")
+        let base = if plus { name[1..len(name) - 1].clone() } else { name[1..].clone() }
+        out = a.runIntrospectCmd(&base, &rest, plus)
     } else if name == "/compact" {
         if a.session == 0 {
             a.toastMsg("nothing to compact yet", w.ToastKind.Info)
@@ -1920,6 +1969,10 @@ fn (a: mut &App) openPalette() {
     let items = [["New session", "Session", "/new", ""], ["Sessions", "Session", "/resume", ""],
         ["Switch the summary and detailed view", "View", "/details", "ctrl+o"],
         ["Browse query results grid", "View", "/grid", "alt+g"],
+        ["Database connections and status", "Database", "/db status", ""],
+        ["List database tables", "Database", "/dt", ""],
+        ["List database views", "Database", "/dv", ""],
+        ["Describe table or list relations", "Database", "/d", ""],
         ["Choose the model", "Agent", "/model", ""], ["Choose the thinking level", "Agent", "/thinking", "ctrl+t"],
         ["Choose the agent", "Agent", "/agent", "tab"],
         ["Compact the conversation", "Session", "/compact", ""], ["Name the session again", "Session", "/title", ""],
@@ -1944,9 +1997,143 @@ fn (a: mut &App) openPalette() {
 
 // Opens the full-screen cell grid for tabular query results in the focused
 // transcript, hydrating full untruncated tool outputs from the store.
+fn isIntrospectSlash(name: &str): bool {
+    let xs = ["/d", "/d+", "/dt", "/dt+", "/dv", "/dv+", "/di", "/di+", "/ds", "/ds+",
+              "/df", "/df+", "/dn", "/dn+", "/du", "/du+", "/dg", "/dg+", "/l", "/l+"]
+    for x in &xs { if name == x { return true } }
+    return false
+}
+
+fn (a: mut &App) runDbCmd(rest: &str): tea.Cmd[AppMsg] {
+    let trimmed = strings.trim(rest)
+    let mgr = a.rt.dbs.share()
+    let cfg = a.rt.config()
+    let root = a.root.clone()
+    if len(trimmed) == 0 || trimmed == "status" {
+        let filterName = if strings.startsWith(&trimmed, "status ") { strings.trim(&trimmed[7..]) } else { "" }
+        a.status = "checking databases"
+        return tea.Cmd.Run(box fn(): AppMsg {
+            let o = lxa_db.status(&mgr, &cfg, &root, &filterName)
+            return AppMsg.DbDone{
+                res: lxa_db.DbQueryRes{title: "Databases", connection: "", sql: "", output: o.output.clone(), isError: o.isError},
+                openGrid: true
+            }
+        })
+    }
+    let sp = strings.indexOfByte(&trimmed, ' ', 0)
+    let sub = if sp < 0 { trimmed.clone() } else { trimmed[0..sp].clone() }
+    let arg = if sp < 0 { "".clone() } else { strings.trim(&trimmed[sp + 1..]) }
+    if sub == "use" {
+        if len(arg) == 0 {
+            a.toastMsg("usage: /db use NAME", w.ToastKind.Info)
+            return tea.Cmd.None
+        }
+        match cfg.database(&arg) {
+            Some(c) {
+                if !c.enabled {
+                    a.toastMsg(&$"database '{arg}' is disabled", w.ToastKind.Error)
+                } else {
+                    a.activeDb = arg.clone()
+                    a.toastMsg(&$"active database: {arg}", w.ToastKind.Success)
+                }
+            }
+            None { a.toastMsg(&$"unknown database '{arg}'", w.ToastKind.Error) }
+        }
+        return tea.Cmd.None
+    }
+    if sub == "open" {
+        if len(arg) == 0 {
+            a.toastMsg("usage: /db open NAME", w.ToastKind.Info)
+            return tea.Cmd.None
+        }
+        a.activeDb = arg.clone()
+        a.status = "opening " + arg
+        return tea.Cmd.Run(box fn(): AppMsg {
+            let o = lxa_db.openConn(&mgr, &cfg, &root, &arg)
+            return AppMsg.DbDone{
+                res: lxa_db.DbQueryRes{title: $"open {arg}", connection: arg.clone(), sql: "", output: o.output.clone(), isError: o.isError},
+                openGrid: false
+            }
+        })
+    }
+    if sub == "close" {
+        let target = if len(arg) > 0 { arg.clone() } else { a.activeDb.clone() }
+        if len(target) == 0 {
+            a.toastMsg("usage: /db close NAME", w.ToastKind.Info)
+            return tea.Cmd.None
+        }
+        if a.activeDb == target { a.activeDb = "" }
+        return tea.Cmd.Run(box fn(): AppMsg {
+            let o = lxa_db.closeConn(&mgr, &cfg, &target)
+            return AppMsg.DbDone{
+                res: lxa_db.DbQueryRes{title: $"close {target}", connection: target.clone(), sql: "", output: o.output.clone(), isError: o.isError},
+                openGrid: false
+            }
+        })
+    }
+    a.toastMsg("usage: /db [status | open NAME | use NAME | close NAME]", w.ToastKind.Info)
+    return tea.Cmd.None
+}
+
+fn (a: mut &App) runIntrospectCmd(baseCmd: &str, arg: &str, plus: bool): tea.Cmd[AppMsg] {
+    let mgr = a.rt.dbs.share()
+    let cfg = a.rt.config()
+    let root = a.root.clone()
+    let pref = a.activeDb.clone()
+    let cmdName = baseCmd.clone()
+    let pat = arg.clone()
+    a.status = "\\" + cmdName + (if plus { "+" } else { "" }) + (if len(pat) > 0 { " " + pat } else { "" })
+    return tea.Cmd.Run(box fn(): AppMsg {
+        let res = lxa_db.runIntrospect(&mgr, &cfg, &root, &pref, &cmdName, &pat, plus)
+        return AppMsg.DbDone{res: res, openGrid: true}
+    })
+}
+
+fn (a: mut &App) runDirectSqlCmd(connHint: &str, sql: &str): tea.Cmd[AppMsg] {
+    let mgr = a.rt.dbs.share()
+    let cfg = a.rt.config()
+    let root = a.root.clone()
+    let pref = if len(connHint) > 0 { connHint.clone() } else { a.activeDb.clone() }
+    let q = sql.clone()
+    a.status = "running SQL"
+    return tea.Cmd.Run(box fn(): AppMsg {
+        let res = lxa_db.runDirectSql(&mgr, &cfg, &root, &pref, "", &q)
+        return AppMsg.DbDone{res: res, openGrid: true}
+    })
+}
+
+fn (a: mut &App) onDbDone(res: &lxa_db.DbQueryRes, showGrid: bool) {
+    a.status = ""
+    if res.isError {
+        a.toastMsg(&res.output, w.ToastKind.Error)
+        return
+    }
+    if len(res.connection) > 0 { a.activeDb = res.connection.clone() }
+    if showGrid {
+        let gid = $"adhoc:{len(a.adhocGrids) + 1}"
+        match lxa_grid.parseGridTable(&gid, &res.title, &res.output) {
+            Some(parsed) {
+                var tbl = parsed
+                tbl.connection = res.connection.clone()
+                tbl.sql = res.sql.clone()
+                if len(a.adhocGrids) >= 24 {
+                    var trimmed: []lxa_grid.GridTable = []
+                    for i in 1..len(a.adhocGrids) { append(mut &trimmed, a.adhocGrids[i].clone()) }
+                    a.adhocGrids = trimmed
+                }
+                append(mut &a.adhocGrids, tbl)
+                a.openGrid(&gid)
+                return
+            }
+            None {}
+        }
+    }
+    a.toastMsg(&firstLine(&res.output), w.ToastKind.Success)
+}
+
 fn (a: mut &App) openGrid(targetId: &str) {
     let srcs = a.tr.gridSources()
-    if len(srcs) == 0 {
+    if len(srcs) == 0 && len(a.adhocGrids) == 0 {
         a.toastMsg("no query results in this view", w.ToastKind.Info)
         return
     }
@@ -1970,22 +2157,56 @@ fn (a: mut &App) openGrid(targetId: &str) {
     for s in &srcs {
         let raw = if fullByCall.has(&s.id) { fullByCall.getOr(&s.id, s.text.clone()) } else { s.text.clone() }
         match lxa_grid.parseGridTable(&s.id, &s.title, &raw) {
-            Some(tbl) {
+            Some(parsed) {
+                var tbl = parsed
+                tbl.connection = s.connection.clone()
+                tbl.sql = s.sql.clone()
                 if len(targetId) > 0 && &tbl.id == targetId { startIdx = len(tables) }
                 append(mut &tables, tbl)
             }
             None {}
         }
     }
+    for ag in &a.adhocGrids {
+        if len(targetId) > 0 && &ag.id == targetId { startIdx = len(tables) }
+        append(mut &tables, ag.clone())
+    }
     if len(tables) == 0 {
         a.toastMsg("no query results in this view", w.ToastKind.Info)
         return
     }
     if startIdx < 0 { startIdx = len(tables) - 1 }
-    let m = lxa_grid.newGridModal[AppMsg](tables, startIdx, Some(box fn(v: &str): AppMsg {
+    var m = lxa_grid.newGridModal[AppMsg](tables, startIdx, Some(box fn(v: &str): AppMsg {
         return AppMsg.CopyText(v.clone())
     }))
+    m.onExport = Some(box fn(req: &lxa_grid.ExportReq): AppMsg {
+        return AppMsg.ExportGrid(req.clone())
+    })
+    m.onAsk = Some(box fn(req: &lxa_grid.AskReq): AppMsg {
+        return AppMsg.AskGrid(req.clone())
+    })
+    m.onRunSql = Some(box fn(req: &lxa_grid.SqlReq): AppMsg {
+        return AppMsg.RunSql(req.clone())
+    })
     a.modals.push(m)
+}
+
+fn (a: mut &App) exportGridFile(req: &lxa_grid.ExportReq) {
+    let dest = if strings.startsWith(&req.path, "/") { req.path.clone() } else { fs.join(&a.root, &req.path) }
+    match fs.writeAtomic(&dest, &req.content) {
+        Ok(_) { a.toastMsg(&$"exported {req.format} to {req.path}", w.ToastKind.Success) }
+        Err(e) { a.toastMsg(&$"export failed: {e.toStr()}", w.ToastKind.Error) }
+    }
+}
+
+fn (a: mut &App) askFromGrid(req: &lxa_grid.AskReq): tea.Cmd[AppMsg] {
+    let full = if len(req.question) > 0 { req.context + "\n\n" + req.question } else { req.context + "\n\n" }
+    if req.sendNow {
+        return a.sendPrompt(&full, "turn_end")
+    }
+    a.prompt.setText(&full)
+    a.prompt.setCursor(len(full))
+    return tea.Cmd.None
 }
 
 // The sessions of this project, newest first, grouped by day.
@@ -2737,7 +2958,7 @@ fn (a: &App) drawStatus(scr: mut &tui.Screen, status: tui.Rect, color: tui.Rgb) 
         scr.put(x, status.y, &tui_text.truncate(&a.status, room, tui_text.Side.Right), tui.Style.fg(th.warning))
     } else {
         var hints = [w.hint("enter", "send"), w.hint("ctrl+o", if a.tr.view == lxa_view.SUMMARY { "details" } else { "summary" })]
-        if a.tr.hasGrid() { append(mut &hints, w.hint("alt+g", "grid")) }
+        if a.tr.hasGrid() || len(a.adhocGrids) > 0 { append(mut &hints, w.hint("alt+g", "grid")) }
         append(mut &hints, w.hint("ctrl+p", "commands"))
         append(mut &hints, w.hint("ctrl+c", "quit"))
         w.drawHints(scr, x, status.y, room, &hints, th, th.background)
@@ -3002,6 +3223,10 @@ fn (a: mut &App) handleMsg(m: AppMsg): tea.Cmd[AppMsg] {
         AppMsg.Pick(kind, value) { append(mut &out, a.picked(&kind, &value)) }
         AppMsg.OpenSession(id) { append(mut &out, a.beginSwitch(id)) }
         AppMsg.CopyText(t) { a.copySelection(&t) }
+        AppMsg.ExportGrid(req) { a.exportGridFile(&req) }
+        AppMsg.AskGrid(req) { append(mut &out, a.askFromGrid(&req)) }
+        AppMsg.RunSql(req) { append(mut &out, a.runDirectSqlCmd(&req.connection, &req.sql)) }
+        AppMsg.DbDone(res, openGrid) { a.onDbDone(&res, openGrid) }
         AppMsg.ConnectStartJob(j) {
             a.connectWaiting = true
             a.nextTick = a.now + SPIN_MS

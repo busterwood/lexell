@@ -451,6 +451,39 @@ expect-text Acme Corp
 snap detailed
 click-text Acme Corp
 expect-text row 1/4 · col 1/4
+type +
+type -
+key shift+right
+key shift+left
+type a
+type /
+type west
+expect-text 1/2 matches
+key enter
+expect-text row 1/4 · col 3/4 (region)
+type n
+expect-text row 3/4 · col 3/4 (region)
+type s
+expect-text region ▲
+type f
+type east
+expect-text filtered 1/4
+key enter
+type F
+expect-text Initech
+type S
+type v
+expect-text SQL [sales]:
+expect-text SELECT id, customer
+type Y
+type v
+expect-no-text Y: copy sql
+type e
+type _
+key tab
+key esc
+type ?
+key esc
 click-text Initech
 expect-text row 3/4 · col 2/4 (customer)
 click-text × close
@@ -459,6 +492,18 @@ key alt+g
 expect-text GRID
 key esc
 expect-text │ customer
+type \\\\dt
+key enter
+expect-text List of tables
+expect-text orders
+key esc
+expect-no-text List of tables
+type /d orders
+key enter
+expect-text Table "orders"
+expect-text customer
+key esc
+expect-no-text Table "orders"
 key ctrl+c
 key ctrl+c
 expect-exit 0

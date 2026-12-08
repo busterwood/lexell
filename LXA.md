@@ -157,7 +157,7 @@ says so when you send.
 
 Configured connections under `databases:` in `config.yaml` let the agent query **PostgreSQL**, **SQL Server**, **Oracle**, **SQLite**, and **LexDB** without shelling out to external CLI tools. Each entry has a name, a description, and its SQL syntax (`PostgreSQL SQL`, `SQL Server T-SQL`, `Oracle SQL`, `SQLite SQL`, or `LexDB`'s wire dialect), all surfaced to the agent with no implicit default.
 
-Connections are **read-only by default** (`read_only: true`) and managed explicitly per session: `db_status` inspects configured connections and live states, `db_open` opens and holds a connection open across queries, `db_query` executes SQL with required `timeout_ms` and `limit` bounds, and `db_close` closes it. In the detailed view (`Ctrl+O`), query results render as aligned tables with box-drawing borders, right-aligned numbers, italic `NULL`s, row and timing summaries, and automatic stacked block layout on narrow terminals. Press `Alt+G` (or run `/grid`, or single-click `[grid]` / a query result table) to toggle into the full-screen cell grid browser with individual cell cursor navigation (`↑↓←→`/`hjkl`/`Tab`, horizontal/vertical scrolling, full-cell inspector, `c` to copy cell, and mouse click selection):
+Connections are **read-only by default** (`read_only: true`) and managed explicitly per session: `db_status` inspects configured connections and live states, `db_open` opens and holds a connection open across queries, `db_query` executes SQL with required `timeout_ms` and `limit` bounds, and `db_close` closes it. In the detailed view (`Ctrl+O`), query results render as aligned tables with box-drawing borders, right-aligned numbers, italic `NULL`s, row and timing summaries, and automatic stacked block layout on narrow terminals. Press `Alt+G` (or run `/grid`, or single-click `[grid]` / a query result table) to toggle into the full-screen cell grid browser with individual cell cursor navigation (`↑↓←→`/`hjkl`/`Tab`), generating SQL drawer and actions (`v` to show SQL, `Y` to copy SQL, `E` to edit & re-run), column sorting (`s`/`S` or clicking the active header), row filtering (`f`/`F`), `/` search in the results (`n`/`N` match stepping), resizable columns (`+`/`-`/`Shift+Left`/`Shift+Right`/divider-drag and `a` to reset), export to CSV/TSV/Markdown/JSON (`e`), cell copy (`c`), and LLM follow-up questions (`?`) carrying both the generating SQL and selected data context. Direct `psql`-style shortcuts (`/db`, `/sql`, `/d`, `/dt`, `/dv`, `/di`, `/ds`, `/df`, `/dn`, `/du`, `/l`, as well as backslash `\dt`, `\dv`, `\d`, `\c`) also work directly from the composer and open into the grid:
 
 ![The detailed view of a database query: db_open shows the connection's SQL syntax, read-only mode, and description; db_query renders the orders result table with box-drawing borders, right-aligned numbers, and italic NULL; db_close closes the connection](lexell/docs/lxa/lxa-database.png)
 
@@ -366,7 +366,7 @@ In the session, the most-used keys are:
 
 Type `/` for the commands: `/new`, `/resume`, `/model`, `/connect`, `/thinking`,
 `/agent`, `/prompt`, `/copy`, `/save`, `/compact`, `/stop`, `/title`, `/rename`, `/undo`,
-`/redo`, `/timeline`, `/details`, `/grid`, `/help` and `/quit`.
+`/redo`, `/timeline`, `/details`, `/grid`, `/db`, `/sql`, `/d`, `/dt`, `/dv`, `/di`, `/ds`, `/df`, `/dn`, `/du`, `/l`, `/help` and `/quit`.
 
 ## How it is built
 

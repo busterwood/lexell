@@ -1,10 +1,13 @@
 // lxa_grid: full-screen interactive spreadsheet-style grid browser for
 // database query results and Markdown tables in lxa.
 //
-// Each cell can be browsed with the cell cursor using arrow keys, hjkl,
-// Tab/Shift-Tab, PageUp/PageDown, Home/End, or mouse clicks; Alt+G, Esc,
-// q, or clicking the close pill exits back to the transcript.
+// Supports cell-cursor navigation (arrows/hjkl/Tab/PgUp/PgDn/Home/End/g/G),
+// column sorting (s/S or second click on column header), row filtering (f/F),
+// inline "/" search (with n/N match jumping), column resizing (+/- /a or drag
+// dividers), export to CSV/TSV/Markdown/JSON (e), copying cell values (c),
+// and asking the LLM a follow-up question about the selected row or table (?).
 import "strings"
+import "json"
 import "tui"
 import "tui_text"
 import "tui_tea"
@@ -13,17 +16,43 @@ import "term"
 
 const MAX_COL_WIDTH = 36
 const MIN_COL_WIDTH = 4
+const COL_RESIZE_STEP = 2
 
 pub type GridAlign = value closed { Left; Center; Right }
+
+// Active inline bottom prompt inside GridModal.
+pub type PromptMode = value closed { None; Search; Filter; Export; Ask; SqlEdit }
 
 // One parsed tabular result ready for full-screen grid browsing.
 pub type GridTable = record {
     pub id: str
     pub title: str
     pub summary: str
+    pub connection: str
+    pub sql: str
     pub headers: []str
     pub aligns: []GridAlign
     pub rows: [][]str
+}
+
+// Payload emitted when editing/re-running SQL from inside GridModal.
+pub type SqlReq = record {
+    pub connection: str
+    pub sql: str
+}
+
+// Payload emitted when exporting the current (filtered/sorted) grid view.
+pub type ExportReq = record {
+    pub path: str
+    pub format: str
+    pub content: str
+}
+
+// Payload emitted when asking the LLM a follow-up question from the grid.
+pub type AskReq = record {
+    pub context: str
+    pub question: str
+    pub sendNow: bool
 }
 
 // A clickable region cached during draw for mouse cell/button hit-testing.
@@ -42,15 +71,42 @@ pub type GridModal[M] = record {
     pub rowOff: int
     pub colOff: int
     pub onCopy: Option[box fn(&str): M]
-    // Hit geometry refreshed on draw().
+    pub onExport: Option[box fn(&ExportReq): M]
+    pub onAsk: Option[box fn(&AskReq): M]
+    pub onRunSql: Option[box fn(&SqlReq): M]
+    // Per-table custom column widths (0 = auto-computed width).
+    pub tableWidths: [][]int
+    // Filtered & sorted visible row indices into tables[curTable].rows.
+    pub viewRows: []int
+    pub sortCol: int
+    pub sortDir: int // 0 none, 1 asc, -1 desc
+    pub filterQuery: str
+    // Generating SQL drawer toggle.
+    pub showSql: bool
+    // Unified inline prompt mode (Search, Filter, Export, Ask, SqlEdit).
+    pub promptMode: PromptMode
+    pub promptBuf: str
+    // Active "/" search state.
+    pub searchQuery: str
+    matchRows: []int
+    matchCols: []int
+    pub curMatch: int
+    // Hit geometry & drag state refreshed on draw().
     lastArea: tui.Rect
     closeBtn: tui.Rect
+    sqlBtn: tui.Rect
+    sqlCopyBtn: tui.Rect
+    sqlEditBtn: tui.Rect
+    askBtn: tui.Rect
+    searchBtn: tui.Rect
     prevBtn: tui.Rect
     nextBtn: tui.Rect
     headerY: int
     dataY0: int
     dataH: int
     colHits: []ColHit
+    dragCol: int
+    dragOriginX: int
 }
 
 pub fn newGridModal[M](tables: []GridTable, startIdx: int, onCopy: Option[box fn(&str): M]): GridModal[M] {
@@ -58,14 +114,35 @@ pub fn newGridModal[M](tables: []GridTable, startIdx: int, onCopy: Option[box fn
     if idx < 0 { idx = 0 }
     if idx >= len(tables) { idx = len(tables) - 1 }
     if idx < 0 { idx = 0 }
-    let none = tui.Rect{x: 0, y: 0, w: 0, h: 0}
-    return GridModal{
-        tables: tables, curTable: idx, curRow: 0, curCol: 0, rowOff: 0, colOff: 0, onCopy: onCopy,
-        lastArea: none, closeBtn: none, prevBtn: none, nextBtn: none, headerY: -1, dataY0: -1, dataH: 0, colHits: []
+    var widths: [][]int = []
+    for tbl in &tables {
+        append(mut &widths, array(len(tbl.headers), 0))
     }
+    let none = tui.Rect{x: 0, y: 0, w: 0, h: 0}
+    var gm = GridModal{
+        tables: tables, curTable: idx, curRow: 0, curCol: 0, rowOff: 0, colOff: 0,
+        onCopy: onCopy, onExport: None, onAsk: None, onRunSql: None,
+        tableWidths: widths, viewRows: [], sortCol: -1, sortDir: 0, filterQuery: "", showSql: false,
+        promptMode: PromptMode.None, promptBuf: "", searchQuery: "", matchRows: [], matchCols: [], curMatch: -1,
+        lastArea: none, closeBtn: none, sqlBtn: none, sqlCopyBtn: none, sqlEditBtn: none,
+        askBtn: none, searchBtn: none, prevBtn: none, nextBtn: none,
+        headerY: -1, dataY0: -1, dataH: 0, colHits: [], dragCol: -1, dragOriginX: 0
+    }
+    gm.rebuildView()
+    return gm
 }
 
-// Splits a Markdown pipe table row on unescaped '|', stripping optional outer pipes.
+// Activates inline /search, optionally pre-seeding query and jumping to first match.
+pub fn (m: mut &GridModal[M]) startSearch(query: &str) {
+    m.searchQuery = query.clone()
+    m.promptBuf = query.clone()
+    m.promptMode = if len(query) == 0 { PromptMode.Search } else { PromptMode.None }
+    m.rebuildSearchMatches()
+    if len(query) > 0 { m.jumpSearchFrom(0, 0) }
+}
+
+// ---------------------------------------------------------------- Markdown table parsing
+
 fn splitPipeRow(line: &str): []str {
     var t = strings.trim(line)
     if strings.startsWith(&t, "|") { t = t[1..].clone() }
@@ -92,7 +169,6 @@ fn splitPipeRow(line: &str): []str {
     return out
 }
 
-// Parses a Markdown alignment row (:?-+:?), returning None if invalid.
 fn parseDelimRow(cells: &[]str): Option[[]GridAlign] {
     var out: []GridAlign = []
     for c in cells {
@@ -155,6 +231,7 @@ pub fn parseGridTable(id: &str, title: &str, text: &str): Option[GridTable] {
                         let summary = strings.join(&summaryParts, " · ")
                         return Some(GridTable{
                             id: id.clone(), title: title.clone(), summary: summary,
+                            connection: "", sql: "",
                             headers: headers, aligns: aligns, rows: rows
                         })
                     }
@@ -171,27 +248,19 @@ pub fn hasMarkdownTable(text: &str): bool {
     return parseGridTable("", "", text).isSome()
 }
 
+// ---------------------------------------------------------------- text & sizing helpers
+
 fn singleLineText(s: &str): str {
     var out = ""
-    var i = 0
-    while i < len(s) {
-        if s[i] == '\r' {
-            i += 1
-            continue
-        }
-        if s[i] == '\n' {
-            out += "↵"
-        } else if s[i] == '\t' {
-            out.addByte(' ')
-        } else {
-            out.addByte(s[i])
-        }
-        i += 1
+    for i in 0..len(s) {
+        if s[i] == '\r' { continue }
+        if s[i] == '\n' { out += "↵" }
+        else if s[i] == '\t' { out.addByte(' ') }
+        else { out.addByte(s[i]) }
     }
     return out
 }
 
-// Formats escaped "\n" sequences stored by sanitizeTableCell back cleanly for the inspector.
 fn inspectorText(s: &str): str {
     var out = ""
     var i = 0
@@ -201,13 +270,9 @@ fn inspectorText(s: &str): str {
             i += 2
             continue
         }
-        if s[i] == '\n' {
-            out += "↵ "
-        } else if s[i] == '\t' {
-            out.addByte(' ')
-        } else {
-            out.addByte(s[i])
-        }
+        if s[i] == '\n' { out += "↵ " }
+        else if s[i] == '\t' { out.addByte(' ') }
+        else if s[i] != '\r' { out.addByte(s[i]) }
         i += 1
     }
     return out
@@ -239,12 +304,20 @@ fn digitCount(n: int): int {
     return d
 }
 
-fn computeColWidths(tbl: &GridTable, maxW: int): []int {
+fn headerLabel(tbl: &GridTable, c: int, sortCol: int, sortDir: int): str {
+    let h = tbl.headers[c].clone()
+    if c == sortCol && sortDir != 0 {
+        return h + (if sortDir > 0 { " ▲" } else { " ▼" })
+    }
+    return h
+}
+
+fn computeColWidths(tbl: &GridTable, maxW: int, sortCol: int, sortDir: int): []int {
     let nc = len(tbl.headers)
     var widths: []int = array(nc, MIN_COL_WIDTH)
     let cap = if maxW < MIN_COL_WIDTH { MIN_COL_WIDTH } else if maxW > MAX_COL_WIDTH { MAX_COL_WIDTH } else { maxW }
     for c in 0..nc {
-        var w = tui.width(&tbl.headers[c])
+        var w = tui.width(&headerLabel(tbl, c, sortCol, sortDir))
         if w < MIN_COL_WIDTH { w = MIN_COL_WIDTH }
         if w > cap { w = cap }
         widths[c] = w
@@ -261,6 +334,406 @@ fn computeColWidths(tbl: &GridTable, maxW: int): []int {
     return widths
 }
 
+fn resolveColWidths(tbl: &GridTable, custom: &[]int, maxW: int, sortCol: int, sortDir: int): []int {
+    let nc = len(tbl.headers)
+    var widths = computeColWidths(tbl, maxW, sortCol, sortDir)
+    let limit = if maxW > MIN_COL_WIDTH { maxW } else { MIN_COL_WIDTH }
+    for c in 0..nc {
+        if c < len(custom) && custom[c] > 0 {
+            var w = custom[c]
+            if w < MIN_COL_WIDTH { w = MIN_COL_WIDTH }
+            if w > limit { w = limit }
+            widths[c] = w
+        }
+    }
+    return widths
+}
+
+fn (m: &GridModal[M]) gridBodyW(area: tui.Rect): int {
+    let nr = if m.curTable >= 0 && m.curTable < len(m.tables) { len(m.tables[m.curTable].rows) } else { 0 }
+    let rowNumsW = if digitCount(nr) + 2 > 4 { digitCount(nr) + 2 } else { 4 }
+    let gutterW = rowNumsW + 1
+    let raw = area.w - gutterW - 1
+    return if raw > 4 { raw } else { 4 }
+}
+
+fn (m: mut &GridModal[M]) resizeCol(col: int, delta: int, maxW: int) {
+    if m.curTable < 0 || m.curTable >= len(m.tables) { return }
+    let nc = len(m.tables[m.curTable].headers)
+    if col < 0 || col >= nc { return }
+    let curWidths = resolveColWidths(&m.tables[m.curTable], &m.tableWidths[m.curTable], maxW, m.sortCol, m.sortDir)
+    var next = curWidths[col] + delta
+    let cap = if maxW > MIN_COL_WIDTH { maxW } else { MIN_COL_WIDTH }
+    if next < MIN_COL_WIDTH { next = MIN_COL_WIDTH }
+    if next > cap { next = cap }
+    m.tableWidths[m.curTable][col] = next
+}
+
+fn (m: mut &GridModal[M]) resetColWidth(col: int, allCols: bool) {
+    if m.curTable < 0 || m.curTable >= len(m.tables) { return }
+    let nc = len(m.tableWidths[m.curTable])
+    if allCols {
+        for c in 0..nc { m.tableWidths[m.curTable][c] = 0 }
+    } else if col >= 0 && col < nc {
+        m.tableWidths[m.curTable][col] = 0
+    }
+}
+
+// ---------------------------------------------------------------- filter, sort & search
+
+fn rowMatchesFilter(row: &[]str, qLower: &str): bool {
+    for c in row {
+        if strings.contains(&strings.toLowerAscii(c), qLower) { return true }
+    }
+    return false
+}
+
+fn cmpCellValues(a: &str, b: &str, numericHint: bool): int {
+    let aNull = a == "_NULL_" || len(a) == 0
+    let bNull = b == "_NULL_" || len(b) == 0
+    if aNull && bNull { return 0 }
+    if aNull { return 1 } // Nulls/blanks always sort last.
+    if bNull { return -1 }
+    if numericHint {
+        match Decimal.parse(a) {
+            Ok(da) {
+                match Decimal.parse(b) {
+                    Ok(db) { return if da < db { -1 } else if da > db { 1 } else { 0 } }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+    } else {
+        // Also compare as decimals if both values parse cleanly.
+        match Decimal.parse(a) {
+            Ok(da) {
+                match Decimal.parse(b) {
+                    Ok(db) { return if da < db { -1 } else if da > db { 1 } else { 0 } }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+    let la = strings.toLowerAscii(a)
+    let lb = strings.toLowerAscii(b)
+    return if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+fn sortBefore(tbl: &GridTable, ra: int, rb: int, col: int, dir: int): bool {
+    let a = if col < len(tbl.rows[ra]) { &tbl.rows[ra][col] } else { "" }
+    let b = if col < len(tbl.rows[rb]) { &tbl.rows[rb][col] } else { "" }
+    let aNull = a == "_NULL_" || len(a) == 0
+    let bNull = b == "_NULL_" || len(b) == 0
+    if aNull && bNull { return ra < rb }
+    if aNull { return false }
+    if bNull { return true }
+    let numeric = match tbl.aligns[col] {
+        GridAlign.Right { true }
+        else { false }
+    }
+    let c = cmpCellValues(a, b, numeric)
+    if c == 0 { return ra < rb }
+    return if dir > 0 { c < 0 } else { c > 0 }
+}
+
+fn mergeSortRange(tbl: &GridTable, idx: mut &[]int, tmp: mut &[]int, lo: int, hi: int, col: int, dir: int) {
+    if hi - lo <= 1 { return }
+    let mid = lo + (hi - lo) / 2
+    mergeSortRange(tbl, idx, tmp, lo, mid, col, dir)
+    mergeSortRange(tbl, idx, tmp, mid, hi, col, dir)
+    var i = lo
+    var j = mid
+    var k = lo
+    while i < mid && j < hi {
+        if sortBefore(tbl, idx[i], idx[j], col, dir) {
+            tmp[k] = idx[i]
+            i += 1
+        } else {
+            tmp[k] = idx[j]
+            j += 1
+        }
+        k += 1
+    }
+    while i < mid { tmp[k] = idx[i]; i += 1; k += 1 }
+    while j < hi { tmp[k] = idx[j]; j += 1; k += 1 }
+    for p in lo..hi { idx[p] = tmp[p] }
+}
+
+fn (m: mut &GridModal[M]) rebuildView() {
+    let prevRawRow = if m.curTable >= 0 && m.curTable < len(m.tables) && m.curRow >= 0 && m.curRow < len(m.viewRows) {
+        m.viewRows[m.curRow]
+    } else {
+        -1
+    }
+    m.viewRows = []
+    if m.curTable < 0 || m.curTable >= len(m.tables) {
+        m.rebuildSearchMatches()
+        return
+    }
+    let tbl = &m.tables[m.curTable]
+    let fq = strings.toLowerAscii(&m.filterQuery)
+    for r in 0..len(tbl.rows) {
+        if len(fq) == 0 || rowMatchesFilter(&tbl.rows[r], &fq) {
+            append(mut &m.viewRows, r)
+        }
+    }
+    if m.sortCol >= 0 && m.sortCol < len(tbl.headers) && m.sortDir != 0 && len(m.viewRows) > 1 {
+        var tmp = array(len(m.viewRows), 0)
+        mergeSortRange(tbl, mut &m.viewRows, mut &tmp, 0, len(m.viewRows), m.sortCol, m.sortDir)
+    }
+    if prevRawRow >= 0 {
+        var found = 0
+        for vr in 0..len(m.viewRows) {
+            if m.viewRows[vr] == prevRawRow {
+                found = vr
+                break
+            }
+        }
+        m.curRow = found
+    } else {
+        m.curRow = 0
+    }
+    if len(m.viewRows) == 0 { m.curRow = 0; m.rowOff = 0 }
+    else if m.curRow >= len(m.viewRows) { m.curRow = len(m.viewRows) - 1 }
+    m.rebuildSearchMatches()
+}
+
+fn (m: mut &GridModal[M]) cycleSort(col: int) {
+    if m.curTable < 0 || m.curTable >= len(m.tables) { return }
+    if col < 0 || col >= len(m.tables[m.curTable].headers) { return }
+    if m.sortCol != col {
+        m.sortCol = col
+        m.sortDir = 1
+    } else if m.sortDir == 1 {
+        m.sortDir = -1
+    } else {
+        m.sortCol = -1
+        m.sortDir = 0
+    }
+    m.rebuildView()
+}
+
+fn (m: mut &GridModal[M]) rebuildSearchMatches() {
+    m.matchRows = []
+    m.matchCols = []
+    m.curMatch = -1
+    if len(m.searchQuery) == 0 || m.curTable < 0 || m.curTable >= len(m.tables) { return }
+    let q = strings.toLowerAscii(&m.searchQuery)
+    let tbl = &m.tables[m.curTable]
+    for vr in 0..len(m.viewRows) {
+        let r = m.viewRows[vr]
+        for c in 0..len(tbl.rows[r]) {
+            if strings.contains(&strings.toLowerAscii(&tbl.rows[r][c]), &q) {
+                append(mut &m.matchRows, vr)
+                append(mut &m.matchCols, c)
+            }
+        }
+    }
+    m.syncCurMatch()
+}
+
+fn (m: mut &GridModal[M]) syncCurMatch() {
+    m.curMatch = -1
+    for i in 0..len(m.matchRows) {
+        if m.matchRows[i] == m.curRow && m.matchCols[i] == m.curCol {
+            m.curMatch = i
+            return
+        }
+    }
+}
+
+fn (m: mut &GridModal[M]) jumpSearchFrom(startRow: int, startCol: int) {
+    if len(m.matchRows) == 0 {
+        m.curMatch = -1
+        return
+    }
+    var pick = 0
+    for i in 0..len(m.matchRows) {
+        let r = m.matchRows[i]
+        let c = m.matchCols[i]
+        if r > startRow || (r == startRow && c >= startCol) {
+            pick = i
+            break
+        }
+    }
+    m.curRow = m.matchRows[pick]
+    m.curCol = m.matchCols[pick]
+    m.curMatch = pick
+}
+
+fn (m: mut &GridModal[M]) stepSearch(forward: bool) {
+    if len(m.matchRows) == 0 {
+        m.curMatch = -1
+        return
+    }
+    let n = len(m.matchRows)
+    var pick = if forward { 0 } else { n - 1 }
+    if forward {
+        for i in 0..n {
+            let r = m.matchRows[i]
+            let c = m.matchCols[i]
+            if r > m.curRow || (r == m.curRow && c > m.curCol) {
+                pick = i
+                break
+            }
+        }
+    } else {
+        var i = n - 1
+        while i >= 0 {
+            let r = m.matchRows[i]
+            let c = m.matchCols[i]
+            if r < m.curRow || (r == m.curRow && c < m.curCol) {
+                pick = i
+                break
+            }
+            i -= 1
+        }
+    }
+    m.curRow = m.matchRows[pick]
+    m.curCol = m.matchCols[pick]
+    m.curMatch = pick
+}
+
+// ---------------------------------------------------------------- export & follow-up helpers
+
+fn csvEscape(s: &str): str {
+    var quote = false
+    for i in 0..len(s) {
+        let b = s[i]
+        if b == ',' || b == '"' || b == '\n' || b == '\r' {
+            quote = true
+            break
+        }
+    }
+    if !quote { return s.clone() }
+    return "\"" + strings.replaceAll(s, "\"", "\"\"") + "\""
+}
+
+fn mdCellEscape(s: &str): str {
+    return strings.replaceAll(&singleLineText(s), "|", "\\|")
+}
+
+fn detectExportFormat(path: &str): str {
+    let low = strings.toLowerAscii(strings.trim(path))
+    if strings.endsWith(&low, ".tsv") { return "tsv" }
+    if strings.endsWith(&low, ".md") || strings.endsWith(&low, ".markdown") { return "markdown" }
+    if strings.endsWith(&low, ".json") { return "json" }
+    return "csv"
+}
+
+fn cycleExportExt(path: &str): str {
+    let trimmed = strings.trim(path)
+    let exts = [".csv", ".tsv", ".md", ".json"]
+    let low = strings.toLowerAscii(&trimmed)
+    var base = trimmed.clone()
+    var nextIdx = 1
+    for i in 0..len(exts) {
+        if strings.endsWith(&low, exts[i]) {
+            base = trimmed[0..len(trimmed) - len(exts[i])].clone()
+            nextIdx = (i + 1) % len(exts)
+            break
+        }
+    }
+    if len(base) == 0 { base = "query_results" }
+    return base + exts[nextIdx]
+}
+
+// Serializes the currently visible (filtered/sorted) rows as CSV, TSV, Markdown, or JSON.
+pub fn exportGridData(tbl: &GridTable, viewRows: &[]int, path: &str): ExportReq {
+    let fmt = detectExportFormat(path)
+    var out = ""
+    if fmt == "json" {
+        var arr: []json.Json = []
+        for vr in viewRows {
+            var obj = json.object()
+            for c in 0..len(tbl.headers) {
+                let raw = if c < len(tbl.rows[vr]) { &tbl.rows[vr][c] } else { "" }
+                let v = if raw == "_NULL_" { json.Json.Null } else { json.Json.Str(raw.clone()) }
+                obj.set(&tbl.headers[c], v)
+            }
+            append(mut &arr, obj)
+        }
+        out = json.write(&json.arrayOf(arr), &json.pretty())
+    } else if fmt == "markdown" {
+        var hdrs: []str = []
+        var sep: []str = []
+        for c in 0..len(tbl.headers) {
+            append(mut &hdrs, mdCellEscape(&tbl.headers[c]))
+            let al = match tbl.aligns[c] {
+                GridAlign.Right { "---:" }
+                GridAlign.Center { ":---:" }
+                GridAlign.Left { ":---" }
+            }
+            append(mut &sep, al)
+        }
+        var lines = ["| " + strings.join(&hdrs, " | ") + " |", "| " + strings.join(&sep, " | ") + " |"]
+        for vr in viewRows {
+            var cells: []str = []
+            for c in 0..len(tbl.headers) {
+                let raw = if c < len(tbl.rows[vr]) { &tbl.rows[vr][c] } else { "" }
+                append(mut &cells, mdCellEscape(raw))
+            }
+            append(mut &lines, "| " + strings.join(&cells, " | ") + " |")
+        }
+        out = strings.join(&lines, "\n") + "\n"
+    } else {
+        let delim = if fmt == "tsv" { "\t" } else { "," }
+        var lines: []str = []
+        var hdrs: []str = []
+        for h in &tbl.headers {
+            append(mut &hdrs, if fmt == "tsv" { singleLineText(h) } else { csvEscape(h) })
+        }
+        append(mut &lines, strings.join(&hdrs, delim))
+        for vr in viewRows {
+            var cells: []str = []
+            for c in 0..len(tbl.headers) {
+                let raw = if c < len(tbl.rows[vr]) { &tbl.rows[vr][c] } else { "" }
+                append(mut &cells, if fmt == "tsv" { singleLineText(raw) } else { csvEscape(raw) })
+            }
+            append(mut &lines, strings.join(&cells, delim))
+        }
+        out = strings.join(&lines, "\n") + "\n"
+    }
+    return ExportReq{path: strings.trim(path), format: fmt, content: out}
+}
+
+fn (m: &GridModal[M]) buildAskContext(): str {
+    let tbl = &m.tables[m.curTable]
+    var head = $"Regarding results `{tbl.title}` ({len(m.viewRows)}/{len(tbl.rows)} rows"
+    if len(m.filterQuery) > 0 { head += $", filter='{m.filterQuery}'" }
+    if m.sortCol >= 0 && m.sortCol < len(tbl.headers) && m.sortDir != 0 {
+        let dirName = if m.sortDir > 0 { "asc" } else { "desc" }
+        head += $", sorted by {tbl.headers[m.sortCol]} {dirName}"
+    }
+    head += ")"
+    if len(tbl.sql) > 0 {
+        let connPart = if len(tbl.connection) > 0 { $" [{tbl.connection}]" } else { "" }
+        head += $"\nSQL{connPart}: `{singleLineText(&tbl.sql)}`"
+    }
+    if m.curRow >= 0 && m.curRow < len(m.viewRows) {
+        let r = m.viewRows[m.curRow]
+        var pairs: []str = []
+        for c in 0..len(tbl.headers) {
+            let v = if c < len(tbl.rows[r]) { inspectorText(&tbl.rows[r][c]) } else { "" }
+            append(mut &pairs, $"{tbl.headers[c]}={v}")
+        }
+        let colName = if m.curCol >= 0 && m.curCol < len(tbl.headers) { &tbl.headers[m.curCol] } else { "" }
+        head += $"\nSelected row #{r + 1} (cursor col `{colName}`): " + strings.join(&pairs, ", ")
+    }
+    return head + ":"
+}
+
+fn popLastRune(s: &str): str {
+    if len(s) == 0 { return "" }
+    var end = len(s) - 1
+    while end > 0 && (int(s[end]) & 0xc0) == 0x80 {
+        end -= 1
+    }
+    return s[0..end].clone()
+}
+
 fn (m: mut &GridModal[M]) clampState(bodyW: int, gridH: int, colWidths: &[]int) {
     if len(m.tables) == 0 {
         m.curTable = 0
@@ -273,7 +746,7 @@ fn (m: mut &GridModal[M]) clampState(bodyW: int, gridH: int, colWidths: &[]int) 
     if m.curTable < 0 { m.curTable = 0 }
     if m.curTable >= len(m.tables) { m.curTable = len(m.tables) - 1 }
     let tbl = &m.tables[m.curTable]
-    let nr = len(tbl.rows)
+    let nr = len(m.viewRows)
     let nc = len(tbl.headers)
     if nc <= 0 { m.curCol = 0 } else if m.curCol < 0 { m.curCol = 0 } else if m.curCol >= nc { m.curCol = nc - 1 }
     if nr <= 0 { m.curRow = 0 } else if m.curRow < 0 { m.curRow = 0 } else if m.curRow >= nr { m.curRow = nr - 1 }
@@ -306,9 +779,11 @@ fn (m: mut &GridModal[M]) clampState(bodyW: int, gridH: int, colWidths: &[]int) 
 fn (m: &GridModal[M]) activeCellValue(): str {
     if m.curTable < 0 || m.curTable >= len(m.tables) { return "" }
     let tbl = &m.tables[m.curTable]
-    if m.curRow < 0 || m.curRow >= len(tbl.rows) { return "" }
-    if m.curCol < 0 || m.curCol >= len(tbl.rows[m.curRow]) { return "" }
-    return tbl.rows[m.curRow][m.curCol].clone()
+    if m.curRow < 0 || m.curRow >= len(m.viewRows) { return "" }
+    let r = m.viewRows[m.curRow]
+    if r < 0 || r >= len(tbl.rows) { return "" }
+    if m.curCol < 0 || m.curCol >= len(tbl.rows[r]) { return "" }
+    return tbl.rows[r][m.curCol].clone()
 }
 
 fn (m: mut &GridModal[M]) switchTable(delta: int) {
@@ -322,13 +797,143 @@ fn (m: mut &GridModal[M]) switchTable(delta: int) {
         m.curCol = 0
         m.rowOff = 0
         m.colOff = 0
+        m.sortCol = -1
+        m.sortDir = 0
+        m.filterQuery = ""
+        m.promptMode = PromptMode.None
+        m.promptBuf = ""
+        m.dragCol = -1
+        m.rebuildView()
     }
+}
+
+fn sqlWrappedLines(sql: &str, width: int, st: tui.Style): []tui_text.Line {
+    let w = if width > 8 { width } else { 8 }
+    let base = tui_text.plain(&singleLineText(sql), st)
+    var lines = tui_text.wrap(&base, w)
+    if len(lines) > 3 {
+        var cut = lines[2].clone()
+        cut.add(" …", st)
+        lines = [lines[0].clone(), lines[1].clone(), tui_text.truncateLine(&cut, w)]
+    }
+    return lines
+}
+
+fn (m: &GridModal[M]) sqlPaneHeight(area: tui.Rect): int {
+    if !m.showSql || area.h < 10 || m.curTable < 0 || m.curTable >= len(m.tables) { return 0 }
+    let tbl = &m.tables[m.curTable]
+    if len(tbl.sql) == 0 { return 0 }
+    let n = len(sqlWrappedLines(&tbl.sql, area.w - 4, tui.PLAIN))
+    return 1 + (if n > 0 { n } else { 1 }) + 1 // header + wrapped SQL + separator
 }
 
 fn (m: &GridModal[M]) visibleRowsH(area: tui.Rect): int {
     let footerH = if area.h >= 7 { 3 } else { 2 }
-    let h = area.h - 3 - footerH
+    let sqlH = m.sqlPaneHeight(area)
+    let h = area.h - 3 - sqlH - footerH
     return if h > 0 { h } else { 1 }
+}
+
+// Handles all active inline prompts (Search, Filter, Export, Ask) uniformly.
+fn (m: mut &GridModal[M]) handlePromptKey(k: term.Key): tui_tea.ModalAction[M] {
+    let plain = k.mods == 0
+    let mode = m.promptMode
+
+    if k.code == term.Code.Escape && plain {
+        m.promptMode = PromptMode.None
+        m.promptBuf = ""
+        if mode == PromptMode.Search {
+            m.searchQuery = ""
+            m.rebuildSearchMatches()
+        } else if mode == PromptMode.Filter {
+            m.filterQuery = ""
+            m.rebuildView()
+        }
+        return tui_tea.ModalAction.Keep
+    }
+
+    if k.code == term.Code.Enter && plain {
+        if mode == PromptMode.Export {
+            let path = if len(strings.trim(&m.promptBuf)) > 0 { m.promptBuf.clone() } else { "query_results.csv".clone() }
+            let req = exportGridData(&m.tables[m.curTable], &m.viewRows, &path)
+            m.promptMode = PromptMode.None
+            m.promptBuf = ""
+            match &m.onExport {
+                Some(cb) { return tui_tea.ModalAction.Emit(cb(&req)) }
+                None {}
+            }
+            return tui_tea.ModalAction.Keep
+        }
+        if mode == PromptMode.Ask {
+            let ctx = m.buildAskContext()
+            let q = strings.trim(&m.promptBuf)
+            m.promptMode = PromptMode.None
+            m.promptBuf = ""
+            match &m.onAsk {
+                Some(cb) {
+                    let req = AskReq{context: ctx, question: q, sendNow: len(q) > 0}
+                    return tui_tea.ModalAction.CloseEmit(cb(&req))
+                }
+                None { return tui_tea.ModalAction.Close }
+            }
+        }
+        if mode == PromptMode.SqlEdit {
+            let edited = strings.trim(&m.promptBuf)
+            m.promptMode = PromptMode.None
+            m.promptBuf = ""
+            if len(edited) > 0 {
+                let conn = m.tables[m.curTable].connection.clone()
+                match &m.onRunSql {
+                    Some(cb) {
+                        let req = SqlReq{connection: conn, sql: edited}
+                        return tui_tea.ModalAction.CloseEmit(cb(&req))
+                    }
+                    None {}
+                }
+            }
+            return tui_tea.ModalAction.Keep
+        }
+        m.promptMode = PromptMode.None
+        m.promptBuf = ""
+        return tui_tea.ModalAction.Keep
+    }
+
+    if mode == PromptMode.Export && k.code == term.Code.Tab && plain {
+        m.promptBuf = cycleExportExt(&m.promptBuf)
+        return tui_tea.ModalAction.Keep
+    }
+    if mode == PromptMode.Search && k.code == term.Code.Down && plain {
+        m.stepSearch(true)
+        return tui_tea.ModalAction.Keep
+    }
+    if mode == PromptMode.Search && k.code == term.Code.Up && plain {
+        m.stepSearch(false)
+        return tui_tea.ModalAction.Keep
+    }
+
+    var changed = false
+    if k.code == term.Code.Backspace && plain {
+        m.promptBuf = popLastRune(&m.promptBuf)
+        changed = true
+    } else if k.isCtrl('u') {
+        m.promptBuf = ""
+        changed = true
+    } else if k.code == term.Code.Char && (k.mods == 0 || k.mods == term.SHIFT) && k.ch >= 32 {
+        strings.addRune(mut &m.promptBuf, k.ch)
+        changed = true
+    }
+
+    if changed {
+        if mode == PromptMode.Search {
+            m.searchQuery = m.promptBuf.clone()
+            m.rebuildSearchMatches()
+            m.jumpSearchFrom(m.curRow, m.curCol)
+        } else if mode == PromptMode.Filter {
+            m.filterQuery = m.promptBuf.clone()
+            m.rebuildView()
+        }
+    }
+    return tui_tea.ModalAction.Keep
 }
 
 pub fn (m: mut &GridModal[M]) onInput(input: &term.Input, area: tui.Rect): tui_tea.ModalAction[M] {
@@ -342,62 +947,164 @@ pub fn (m: mut &GridModal[M]) onInput(input: &term.Input, area: tui.Rect): tui_t
         }
         return tui_tea.ModalAction.Keep
     }
-    let tbl = &m.tables[m.curTable]
-    let nr = len(tbl.rows)
-    let nc = len(tbl.headers)
+    let nr = len(m.viewRows)
+    let nc = len(m.tables[m.curTable].headers)
+    let hasSql = len(m.tables[m.curTable].sql) > 0
     let page = m.visibleRowsH(area)
+    let bodyW = m.gridBodyW(area)
 
     match input {
+        term.Input.Paste(text) {
+            if m.promptMode != PromptMode.None {
+                m.promptBuf += singleLineText(text)
+                if m.promptMode == PromptMode.Search {
+                    m.searchQuery = m.promptBuf.clone()
+                    m.rebuildSearchMatches()
+                    m.jumpSearchFrom(m.curRow, m.curCol)
+                } else if m.promptMode == PromptMode.Filter {
+                    m.filterQuery = m.promptBuf.clone()
+                    m.rebuildView()
+                }
+                return tui_tea.ModalAction.Keep
+            }
+        }
         term.Input.Press(k) {
+            if m.promptMode != PromptMode.None {
+                return m.handlePromptKey(k)
+            }
             let plain = k.mods == 0
-            // Alt+G toggles back off symmetrically; Esc and q also close.
             if (k.code == term.Code.Char && k.ch == int('g') && k.mods == term.ALT) ||
                (k.code == term.Code.Escape && plain) ||
                (k.code == term.Code.Char && k.ch == int('q') && plain) {
                 return tui_tea.ModalAction.Close
             }
+            if (k.code == term.Code.Char && k.ch == int('/') && (plain || k.mods == term.SHIFT)) || k.isCtrl('f') {
+                m.startSearch("")
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('f') && plain {
+                m.promptMode = PromptMode.Filter
+                m.promptBuf = m.filterQuery.clone()
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('F') && (plain || k.mods == term.SHIFT) {
+                m.filterQuery = ""
+                m.rebuildView()
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('s') && plain {
+                m.cycleSort(m.curCol)
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('S') && (plain || k.mods == term.SHIFT) {
+                m.sortCol = -1
+                m.sortDir = 0
+                m.rebuildView()
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('e') && plain {
+                m.promptMode = PromptMode.Export
+                m.promptBuf = "query_results.csv"
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('?') && (plain || k.mods == term.SHIFT) {
+                m.promptMode = PromptMode.Ask
+                m.promptBuf = ""
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('v') && plain {
+                if hasSql { m.showSql = !m.showSql }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('Y') && (plain || k.mods == term.SHIFT) {
+                if hasSql {
+                    let sqlCopy = m.tables[m.curTable].sql.clone()
+                    match &m.onCopy {
+                        Some(cb) { return tui_tea.ModalAction.Emit(cb(&sqlCopy)) }
+                        None {}
+                    }
+                }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('E') && (plain || k.mods == term.SHIFT) {
+                if hasSql {
+                    m.promptMode = PromptMode.SqlEdit
+                    m.promptBuf = singleLineText(&m.tables[m.curTable].sql)
+                }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('n') && plain {
+                m.stepSearch(true)
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('N') && (plain || k.mods == term.SHIFT) {
+                m.stepSearch(false)
+                return tui_tea.ModalAction.Keep
+            }
+            if (k.code == term.Code.Right && k.mods == term.SHIFT) ||
+               (k.code == term.Code.Char && (k.ch == int('+') || k.ch == int('=') || k.ch == int('>')) && (plain || k.mods == term.SHIFT)) {
+                m.resizeCol(m.curCol, COL_RESIZE_STEP, bodyW)
+                return tui_tea.ModalAction.Keep
+            }
+            if (k.code == term.Code.Left && k.mods == term.SHIFT) ||
+               (k.code == term.Code.Char && (k.ch == int('-') || k.ch == int('_') || k.ch == int('<')) && (plain || k.mods == term.SHIFT)) {
+                m.resizeCol(m.curCol, -COL_RESIZE_STEP, bodyW)
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('a') && plain {
+                m.resetColWidth(m.curCol, false)
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.ch == int('A') && (plain || k.mods == term.SHIFT) {
+                m.resetColWidth(m.curCol, true)
+                return tui_tea.ModalAction.Keep
+            }
             if (k.code == term.Code.Left && plain) || (k.code == term.Code.Char && k.ch == int('h') && plain) ||
                (k.code == term.Code.Tab && k.mods == term.SHIFT) {
-                if m.curCol > 0 { m.curCol -= 1 }
+                if m.curCol > 0 { m.curCol -= 1; m.syncCurMatch() }
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.Right && plain) || (k.code == term.Code.Char && k.ch == int('l') && plain) ||
                (k.code == term.Code.Tab && plain) {
-                if m.curCol + 1 < nc { m.curCol += 1 }
+                if m.curCol + 1 < nc { m.curCol += 1; m.syncCurMatch() }
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.Up && plain) || (k.code == term.Code.Char && k.ch == int('k') && plain) {
-                if m.curRow > 0 { m.curRow -= 1 }
+                if m.curRow > 0 { m.curRow -= 1; m.syncCurMatch() }
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.Down && plain) || (k.code == term.Code.Char && k.ch == int('j') && plain) {
-                if m.curRow + 1 < nr { m.curRow += 1 }
+                if m.curRow + 1 < nr { m.curRow += 1; m.syncCurMatch() }
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.Home && plain) || (k.code == term.Code.Char && (k.ch == int('0') || k.ch == int('^')) && plain) {
                 m.curCol = 0
+                m.syncCurMatch()
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.End && plain) || (k.code == term.Code.Char && k.ch == int('$') && plain) {
-                if nc > 0 { m.curCol = nc - 1 }
+                if nc > 0 { m.curCol = nc - 1; m.syncCurMatch() }
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.PageUp && plain) || k.isCtrl('u') {
                 m.curRow = if m.curRow - page > 0 { m.curRow - page } else { 0 }
+                m.syncCurMatch()
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.PageDown && plain) || k.isCtrl('d') {
                 if nr > 0 {
                     m.curRow = if m.curRow + page < nr - 1 { m.curRow + page } else { nr - 1 }
                 }
+                m.syncCurMatch()
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.Home && k.mods == term.CTRL) || (k.code == term.Code.Char && k.ch == int('g') && plain) {
                 m.curRow = 0
+                m.syncCurMatch()
                 return tui_tea.ModalAction.Keep
             }
             if (k.code == term.Code.End && k.mods == term.CTRL) || (k.code == term.Code.Char && k.ch == int('G') && (plain || k.mods == term.SHIFT)) {
-                if nr > 0 { m.curRow = nr - 1 }
+                if nr > 0 { m.curRow = nr - 1; m.syncCurMatch() }
                 return tui_tea.ModalAction.Keep
             }
             if k.code == term.Code.Char && (k.ch == int('[') || k.ch == int('{')) && plain {
@@ -417,16 +1124,62 @@ pub fn (m: mut &GridModal[M]) onInput(input: &term.Input, area: tui.Rect): tui_t
             }
         }
         term.Input.Mouse(ms) {
+            if ms.kind == term.MouseKind.Drag && m.dragCol >= 0 {
+                var w = ms.x - m.dragOriginX
+                let cap = if bodyW > MIN_COL_WIDTH { bodyW } else { MIN_COL_WIDTH }
+                if w < MIN_COL_WIDTH { w = MIN_COL_WIDTH }
+                if w > cap { w = cap }
+                if m.dragCol < len(m.tableWidths[m.curTable]) {
+                    m.tableWidths[m.curTable][m.dragCol] = w
+                }
+                return tui_tea.ModalAction.Keep
+            }
+            if ms.kind == term.MouseKind.Release && m.dragCol >= 0 {
+                m.dragCol = -1
+                return tui_tea.ModalAction.Keep
+            }
             if ms.kind == term.MouseKind.WheelUp {
                 m.curRow = if m.curRow - 3 > 0 { m.curRow - 3 } else { 0 }
+                m.syncCurMatch()
                 return tui_tea.ModalAction.Keep
             }
             if ms.kind == term.MouseKind.WheelDown {
                 if nr > 0 { m.curRow = if m.curRow + 3 < nr - 1 { m.curRow + 3 } else { nr - 1 } }
+                m.syncCurMatch()
                 return tui_tea.ModalAction.Keep
             }
             if ms.kind == term.MouseKind.Press && ms.button == 0 {
                 if m.closeBtn.contains(ms.x, ms.y) { return tui_tea.ModalAction.Close }
+                if m.sqlBtn.contains(ms.x, ms.y) {
+                    if hasSql { m.showSql = !m.showSql }
+                    return tui_tea.ModalAction.Keep
+                }
+                if m.sqlCopyBtn.contains(ms.x, ms.y) {
+                    if hasSql {
+                        let sqlCopy = m.tables[m.curTable].sql.clone()
+                        match &m.onCopy {
+                            Some(cb) { return tui_tea.ModalAction.Emit(cb(&sqlCopy)) }
+                            None {}
+                        }
+                    }
+                    return tui_tea.ModalAction.Keep
+                }
+                if m.sqlEditBtn.contains(ms.x, ms.y) {
+                    if hasSql {
+                        m.promptMode = PromptMode.SqlEdit
+                        m.promptBuf = singleLineText(&m.tables[m.curTable].sql)
+                    }
+                    return tui_tea.ModalAction.Keep
+                }
+                if m.searchBtn.contains(ms.x, ms.y) {
+                    m.startSearch("")
+                    return tui_tea.ModalAction.Keep
+                }
+                if m.askBtn.contains(ms.x, ms.y) {
+                    m.promptMode = PromptMode.Ask
+                    m.promptBuf = ""
+                    return tui_tea.ModalAction.Keep
+                }
                 if m.prevBtn.contains(ms.x, ms.y) {
                     m.switchTable(-1)
                     return tui_tea.ModalAction.Keep
@@ -435,7 +1188,16 @@ pub fn (m: mut &GridModal[M]) onInput(input: &term.Input, area: tui.Rect): tui_t
                     m.switchTable(1)
                     return tui_tea.ModalAction.Keep
                 }
-                // Click a visible column header or data cell to move the cell cursor.
+                if ms.y >= m.headerY && ms.y < m.dataY0 + m.dataH {
+                    for h in &m.colHits {
+                        if ms.x == h.x + h.w {
+                            m.dragCol = h.col
+                            m.dragOriginX = h.x
+                            m.curCol = h.col
+                            return tui_tea.ModalAction.Keep
+                        }
+                    }
+                }
                 var hitCol = -1
                 for h in &m.colHits {
                     if ms.x >= h.x && ms.x < h.x + h.w {
@@ -445,7 +1207,13 @@ pub fn (m: mut &GridModal[M]) onInput(input: &term.Input, area: tui.Rect): tui_t
                 }
                 if hitCol >= 0 {
                     if ms.y == m.headerY {
-                        m.curCol = hitCol
+                        // Clicking the active column header cycles sort; another header focuses it.
+                        if hitCol == m.curCol {
+                            m.cycleSort(hitCol)
+                        } else {
+                            m.curCol = hitCol
+                            m.syncCurMatch()
+                        }
                         return tui_tea.ModalAction.Keep
                     }
                     if ms.y >= m.dataY0 && ms.y < m.dataY0 + m.dataH {
@@ -453,6 +1221,7 @@ pub fn (m: mut &GridModal[M]) onInput(input: &term.Input, area: tui.Rect): tui_t
                         if r >= 0 && r < nr {
                             m.curRow = r
                             m.curCol = hitCol
+                            m.syncCurMatch()
                         }
                         return tui_tea.ModalAction.Keep
                     }
@@ -473,11 +1242,76 @@ fn activeCellStyle(th: &tui.Theme): tui.Style {
     return tui.Style.of(th.selectedListItemText, th.solidBg(th.primary)).bold()
 }
 
+fn (m: &GridModal[M]) drawPromptBar(scr: mut &tui.Screen, area: tui.Rect, y: int, th: &tui.Theme, bg: tui.Rgb, elemBg: tui.Rgb) {
+    if m.promptMode == PromptMode.None { return }
+    scr.fill(tui.Rect{x: area.x, y: y, w: area.w, h: 1}, tui.Style.of(th.text, elemBg))
+    var prefix = "/"
+    var rightHint = ""
+    var hintColor = th.textMuted
+    match m.promptMode {
+        PromptMode.Search {
+            prefix = "/"
+            let cnt = if len(m.searchQuery) == 0 {
+                "".clone()
+            } else if len(m.matchRows) == 0 {
+                "0 matches".clone()
+            } else if m.curMatch >= 0 {
+                $"{m.curMatch + 1}/{len(m.matchRows)} matches"
+            } else {
+                $"{len(m.matchRows)} matches"
+            }
+            if len(m.searchQuery) > 0 && len(m.matchRows) == 0 { hintColor = th.error }
+            rightHint = if len(cnt) > 0 { $"{cnt} · Enter: keep · ↑↓: next/prev · Esc: clear" } else { "type to search cells · Esc: cancel" }
+        }
+        PromptMode.Filter {
+            prefix = "filter: "
+            let total = len(m.tables[m.curTable].rows)
+            rightHint = $"{len(m.viewRows)}/{total} rows · Enter: keep · Esc: clear"
+            if len(m.viewRows) == 0 { hintColor = th.warning }
+        }
+        PromptMode.Export {
+            prefix = "export: "
+            let fmt = detectExportFormat(&m.promptBuf)
+            rightHint = $"[{fmt}] · Tab: format · Enter: save ({len(m.viewRows)} rows) · Esc: cancel"
+        }
+        PromptMode.Ask {
+            prefix = "ask LLM: "
+            rightHint = "Enter: send · empty Enter: edit in prompt · Esc: cancel"
+        }
+        PromptMode.SqlEdit {
+            prefix = "sql: "
+            let connTag = &m.tables[m.curTable].connection
+            let target = if len(connTag) > 0 { connTag.clone() } else { "active db".clone() }
+            rightHint = $"Enter: run on {target} · Esc: cancel"
+        }
+        PromptMode.None {}
+    }
+
+    let shW = tui.width(&rightHint)
+    var qRoom = area.w - 3
+    if shW + 18 < area.w {
+        let _sr = scr.put(area.right() - shW - 1, y, &rightHint, tui.Style.of(hintColor, elemBg))
+        qRoom = area.w - shW - 4
+    }
+    let px = scr.put(area.x + 1, y, &prefix, tui.Style.of(th.accent, elemBg).bold())
+    let avail = qRoom - tui.width(&prefix)
+    if avail > 0 {
+        let qShown = tui_text.truncate(&m.promptBuf, avail, tui_text.Side.Left)
+        let cxPos = scr.put(px, y, &qShown, tui.Style.of(th.text, elemBg).bold())
+        let _cur = scr.put(cxPos, y, "█", tui.Style.of(th.accent, elemBg))
+    }
+}
+
 pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: int) {
     let area = scr.area()
     m.lastArea = area
     let none = tui.Rect{x: 0, y: 0, w: 0, h: 0}
     m.closeBtn = none
+    m.sqlBtn = none
+    m.sqlCopyBtn = none
+    m.sqlEditBtn = none
+    m.askBtn = none
+    m.searchBtn = none
     m.prevBtn = none
     m.nextBtn = none
     m.headerY = -1
@@ -499,28 +1333,28 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
 
     if m.curTable < 0 { m.curTable = 0 }
     if m.curTable >= len(m.tables) { m.curTable = len(m.tables) - 1 }
-    let initNr = len(m.tables[m.curTable].rows)
+    let rawNr = len(m.tables[m.curTable].rows)
     let hasFooterSep = area.h >= 7
     let footerH = if hasFooterSep { 3 } else { 2 }
-    let gridH = area.h - 3 - footerH
-    let rowNumsW = if digitCount(initNr) + 2 > 4 { digitCount(initNr) + 2 } else { 4 }
-    let gutterW = rowNumsW + 1 // "...│"
+    let sqlH = m.sqlPaneHeight(area)
+    let gridH = area.h - 3 - sqlH - footerH
+    let rowNumsW = if digitCount(rawNr) + 2 > 4 { digitCount(rawNr) + 2 } else { 4 }
+    let gutterW = rowNumsW + 1
     let rawBodyW = area.w - gutterW - 1
     let bodyW = if rawBodyW > 4 { rawBodyW } else { 4 }
 
-    let colWidths = computeColWidths(&m.tables[m.curTable], bodyW)
+    let colWidths = resolveColWidths(&m.tables[m.curTable], &m.tableWidths[m.curTable], bodyW, m.sortCol, m.sortDir)
     m.clampState(bodyW, gridH, &colWidths)
-    let nr = len(m.tables[m.curTable].rows)
+    let nr = len(m.viewRows)
     let nc = len(m.tables[m.curTable].headers)
 
-    // 1. Top title bar (row area.y).
+    // 1. Top title bar.
     scr.fill(tui.Rect{x: area.x, y: area.y, w: area.w, h: 1}, tui.Style.of(th.text, headerBg))
     var tx = area.x + 1
     let badgeSt = if th.accent.isDefault() { tui.Style.fg(th.text).bold().reverse() } else { tui.Style.of(th.selectedListItemText, th.solidBg(th.accent)).bold() }
     tx = scr.put(tx, area.y, " GRID ", badgeSt) + 1
 
-    // Close button anchored at right edge.
-    let closeLabel = " × close · Alt+G "
+    let closeLabel = " × close "
     let closeW = tui.width(closeLabel)
     let closeX = area.right() - closeW - 1
     if closeX > tx + 4 {
@@ -529,7 +1363,35 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
     }
     var rightBound = if m.closeBtn.w > 0 { m.closeBtn.x - 1 } else { area.right() - 1 }
 
-    // Optional prev/next result buttons when multiple tables exist.
+    let askLabel = " ? ask "
+    let aw = tui.width(askLabel)
+    if rightBound - aw > tx + 10 {
+        let ax = rightBound - aw
+        let _ab = scr.put(ax, area.y, askLabel, tui.Style.of(if m.promptMode == PromptMode.Ask { th.accent } else { th.text }, elemBg))
+        m.askBtn = tui.Rect{x: ax, y: area.y, w: aw, h: 1}
+        rightBound = ax - 1
+    }
+
+    let searchLabel = " / search "
+    let sw = tui.width(searchLabel)
+    if rightBound - sw > tx + 10 {
+        let sx = rightBound - sw
+        let _sb = scr.put(sx, area.y, searchLabel, tui.Style.of(if m.promptMode == PromptMode.Search { th.accent } else { th.text }, elemBg))
+        m.searchBtn = tui.Rect{x: sx, y: area.y, w: sw, h: 1}
+        rightBound = sx - 1
+    }
+
+    if len(m.tables[m.curTable].sql) > 0 {
+        let sqlLabel = " sql "
+        let sqlW = tui.width(sqlLabel)
+        if rightBound - sqlW > tx + 10 {
+            let lx = rightBound - sqlW
+            let _lb = scr.put(lx, area.y, sqlLabel, tui.Style.of(if m.showSql { th.accent } else { th.text }, elemBg))
+            m.sqlBtn = tui.Rect{x: lx, y: area.y, w: sqlW, h: 1}
+            rightBound = lx - 1
+        }
+    }
+
     if len(m.tables) > 1 && rightBound > tx + 24 {
         let navLabel = $" {m.curTable + 1}/{len(m.tables)} "
         let nw = tui.width(&navLabel)
@@ -545,13 +1407,17 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
         }
     }
 
-    // Cursor coordinate indicator and title using tbl after button rects are stored.
     let tbl = &m.tables[m.curTable]
-    if nc > 0 && rightBound > tx + 14 {
-        let rowPart = if nr > 0 { $"{m.curRow + 1}/{nr}" } else { "0/0" }
+    if nc > 0 && rightBound > tx + 10 {
+        let rowPart = if nr > 0 { $"{m.curRow + 1}/{nr}" } else { $"0/{rawNr}" }
         let colName = tui_text.truncate(&tbl.headers[m.curCol], 16, tui_text.Side.Right)
-        let posText = $"row {rowPart} · col {m.curCol + 1}/{nc} ({colName})"
-        let posW = tui.width(&posText)
+        let filtTag = if len(m.filterQuery) > 0 && nr != rawNr { $" [filtered {nr}/{rawNr}]" } else { "".clone() }
+        var posText = $"row {rowPart}{filtTag} · col {m.curCol + 1}/{nc} ({colName})"
+        var posW = tui.width(&posText)
+        if rightBound - posW - 2 <= tx {
+            posText = $"row {rowPart}{filtTag}"
+            posW = tui.width(&posText)
+        }
         if rightBound - posW - 2 > tx {
             let _p = scr.put(rightBound - posW, area.y, &posText, tui.Style.of(th.textMuted, headerBg))
             rightBound = rightBound - posW - 2
@@ -563,7 +1429,6 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
         let _t = scr.put(tx, area.y, &tStr, tui.Style.of(th.text, headerBg).bold())
     }
 
-    // Determine visible columns starting at colOff.
     var visCols: []int = []
     var used = 0
     for c in m.colOff..nc {
@@ -575,9 +1440,40 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
         if used >= bodyW { break }
     }
 
-    // 2. Column headers (area.y + 1) and separator (area.y + 2).
-    let hy = area.y + 1
-    let sy = area.y + 2
+    // 1b. Optional SQL pane above column headers.
+    var tableTop = area.y + 1
+    if sqlH > 0 {
+        let sqlBarY = tableTop
+        scr.fill(tui.Rect{x: area.x, y: sqlBarY, w: area.w, h: sqlH - 1}, tui.Style.of(th.text, elemBg))
+        let connTag = if len(tbl.connection) > 0 { $" [{tbl.connection}]" } else { "" }
+        let _sh = scr.put(area.x + 1, sqlBarY, &$"SQL{connTag}:", tui.Style.of(th.accent, elemBg).bold())
+        var sRight = area.right() - 1
+        let editLabel = " E: edit & run "
+        let ew = tui.width(editLabel)
+        if sRight - ew > area.x + 18 {
+            let ex = sRight - ew
+            let _eb = scr.put(ex, sqlBarY, editLabel, tui.Style.of(th.text, headerBg))
+            m.sqlEditBtn = tui.Rect{x: ex, y: sqlBarY, w: ew, h: 1}
+            sRight = ex - 1
+        }
+        let copyLabel = " Y: copy sql "
+        let cwSql = tui.width(copyLabel)
+        if sRight - cwSql > area.x + 18 {
+            let cy = sRight - cwSql
+            let _cb = scr.put(cy, sqlBarY, copyLabel, tui.Style.of(th.text, headerBg))
+            m.sqlCopyBtn = tui.Rect{x: cy, y: sqlBarY, w: cwSql, h: 1}
+        }
+        let wLines = sqlWrappedLines(&tbl.sql, area.w - 4, tui.Style.of(th.text, elemBg))
+        for li in 0..len(wLines) {
+            tui_text.draw(scr, area.x + 2, sqlBarY + 1 + li, area.w - 4, &wLines[li])
+        }
+        let _ssep = scr.put(area.x, sqlBarY + sqlH - 1, &strings.repeat("─", area.w), tui.Style.of(th.borderSubtle, bg))
+        tableTop += sqlH
+    }
+
+    // 2. Column headers and separator.
+    let hy = tableTop
+    let sy = tableTop + 1
     var colHits: []ColHit = []
     scr.fill(tui.Rect{x: area.x, y: hy, w: area.w, h: 1}, tui.Style.of(th.text, bg))
     let gutHead = padAligned("#", rowNumsW - 1, GridAlign.Right) + " "
@@ -592,15 +1488,16 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
         let drawW = if cx + cw > area.x + gutterW + bodyW { area.x + gutterW + bodyW - cx } else { cw }
         if drawW <= 0 { break }
         let isCurCol = c == m.curCol
-        let hText = padAligned(&tbl.headers[c], drawW, GridAlign.Left)
+        let hLabel = headerLabel(tbl, c, m.sortCol, m.sortDir)
+        let hText = padAligned(&hLabel, drawW, GridAlign.Left)
         let hSt = if isCurCol { tui.Style.of(th.accent, elemBg).bold() } else { tui.Style.of(th.text, bg).bold() }
         let _hs = scr.put(cx, hy, &hText, hSt)
         append(mut &colHits, ColHit{col: c, x: cx, w: drawW})
         let sepSeg = strings.repeat("─", drawW)
         let _ss = scr.put(cx, sy, &sepSeg, tui.Style.of(if isCurCol { th.border } else { th.borderSubtle }, bg))
         cx += drawW
-        if vi + 1 < len(visCols) && cx < area.x + gutterW + bodyW {
-            let _cdiv = scr.put(cx, hy, "│", tui.Style.of(th.borderSubtle, bg))
+        if cx < area.x + gutterW + bodyW {
+            let _cdiv = scr.put(cx, hy, "│", tui.Style.of(if m.dragCol == c { th.accent } else { th.borderSubtle }, bg))
             let _csep = scr.put(cx, sy, "┼", tui.Style.of(th.borderSubtle, bg))
             cx += 1
         }
@@ -616,21 +1513,24 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
         let _ra = scr.put(area.right() - 2, hy, "▶", tui.Style.of(th.accent, bg).bold())
     }
 
-    // 3. Data rows (area.y + 3 .. area.y + 3 + gridH).
-    let dy0 = area.y + 3
+    // 3. Data rows (from viewRows).
+    let dy0 = tableTop + 2
     let cellCursorSt = activeCellStyle(th)
+    let qLower = if len(m.searchQuery) > 0 { strings.toLowerAscii(&m.searchQuery) } else { "" }
     if nr == 0 && gridH > 0 {
-        let _e = scr.put(area.x + gutterW, dy0, "(0 rows)", tui.Style.of(th.textMuted, bg).italic())
+        let emptyMsg = if len(m.filterQuery) > 0 { "(no rows match filter)" } else { "(0 rows)" }
+        let _e = scr.put(area.x + gutterW, dy0, emptyMsg, tui.Style.of(th.textMuted, bg).italic())
     } else {
         for vr in 0..gridH {
-            let r = m.rowOff + vr
-            if r >= nr { break }
+            let vIdx = m.rowOff + vr
+            if vIdx >= nr { break }
+            let rawRowIdx = m.viewRows[vIdx]
             let y = dy0 + vr
-            let isCurRow = r == m.curRow
+            let isCurRow = vIdx == m.curRow
             let rowBg = if isCurRow { elemBg } else { bg }
             scr.fill(tui.Rect{x: area.x, y: y, w: area.w, h: 1}, tui.Style.of(th.text, rowBg))
 
-            let rNum = padAligned(&(r + 1).toStr(), rowNumsW - 1, GridAlign.Right) + " "
+            let rNum = padAligned(&(rawRowIdx + 1).toStr(), rowNumsW - 1, GridAlign.Right) + " "
             let rNumSt = if isCurRow { tui.Style.of(th.accent, rowBg).bold() } else { tui.Style.of(th.textMuted, rowBg) }
             let _rn = scr.put(area.x, y, &rNum, rNumSt)
             let _rd = scr.put(area.x + rowNumsW, y, "│", tui.Style.of(th.borderSubtle, rowBg))
@@ -638,25 +1538,27 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
             for vi in 0..len(visCols) {
                 let hit = &colHits[vi]
                 let c = hit.col
-                let raw = &tbl.rows[r][c]
+                let raw = &tbl.rows[rawRowIdx][c]
                 let padded = padAligned(raw, hit.w, tbl.aligns[c])
                 let active = isCurRow && c == m.curCol
+                let isMatch = len(qLower) > 0 && strings.contains(&strings.toLowerAscii(raw), &qLower)
                 let cellSt = if active {
                     cellCursorSt
+                } else if isMatch {
+                    tui.Style.of(th.warning, rowBg).bold().underline()
                 } else if raw == "_NULL_" {
                     tui.Style.of(th.textMuted, rowBg).italic()
                 } else {
                     tui.Style.of(th.text, rowBg)
                 }
                 let _cs = scr.put(hit.x, y, &padded, cellSt)
-                if vi + 1 < len(visCols) && hit.x + hit.w < area.x + gutterW + bodyW {
-                    let _cd = scr.put(hit.x + hit.w, y, "│", tui.Style.of(th.borderSubtle, rowBg))
+                if hit.x + hit.w < area.x + gutterW + bodyW {
+                    let _cd = scr.put(hit.x + hit.w, y, "│", tui.Style.of(if m.dragCol == c { th.accent } else { th.borderSubtle }, rowBg))
                 }
             }
         }
     }
 
-    // Slim vertical scrollbar when rows overflow the viewport.
     if nr > gridH && gridH > 0 {
         let sx = area.right() - 1
         let thumbH = if gridH >= 8 { gridH / 8 } else { 1 }
@@ -667,46 +1569,64 @@ pub fn (m: mut &GridModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: 
         for yy in ty..ty + thumbH { let _st = scr.put(sx, yy, "┃", tui.Style.of(th.border, bg)) }
     }
 
-    // 4. Footer: separator (optional), full active cell inspector, and hints/summary bar.
+    // 4. Footer: separator, cell inspector, and inline prompt or hints/summary bar.
     var fy = area.bottom() - footerH
     if hasFooterSep {
         let _fs = scr.put(area.x, fy, &strings.repeat("─", area.w), tui.Style.of(th.borderSubtle, bg))
         fy += 1
     }
 
-    // Selected cell inspector line (untruncated up to terminal width).
     scr.fill(tui.Rect{x: area.x, y: fy, w: area.w, h: 1}, tui.Style.of(th.text, headerBg))
     if nc > 0 && area.w > 6 {
         let colLabel = tbl.headers[m.curCol].clone() + ": "
         let ix = scr.put(area.x + 1, fy, &tui_text.truncate(&colLabel, area.w / 3, tui_text.Side.Right), tui.Style.of(th.accent, headerBg).bold())
         let avail = area.right() - 1 - ix
-        if avail > 0 && nr > 0 && m.curRow < nr && m.curCol < len(tbl.rows[m.curRow]) {
-            let val = inspectorText(&tbl.rows[m.curRow][m.curCol])
-            let shownVal = tui_text.truncate(&val, avail, tui_text.Side.Right)
-            let vSt = if val == "_NULL_" { tui.Style.of(th.textMuted, headerBg).italic() } else { tui.Style.of(th.text, headerBg) }
-            let _iv = scr.put(ix, fy, &shownVal, vSt)
+        if avail > 0 && nr > 0 && m.curRow < nr {
+            let rawIdx = m.viewRows[m.curRow]
+            if rawIdx < len(tbl.rows) && m.curCol < len(tbl.rows[rawIdx]) {
+                let val = inspectorText(&tbl.rows[rawIdx][m.curCol])
+                let shownVal = tui_text.truncate(&val, avail, tui_text.Side.Right)
+                let vSt = if val == "_NULL_" { tui.Style.of(th.textMuted, headerBg).italic() } else { tui.Style.of(th.text, headerBg) }
+                let _iv = scr.put(ix, fy, &shownVal, vSt)
+            }
         }
     }
     fy += 1
 
-    // Keybinding hints + query summary bar.
-    scr.fill(tui.Rect{x: area.x, y: fy, w: area.w, h: 1}, tui.Style.of(th.textMuted, bg))
-    var hints = "↑↓←→/hjkl: cell · Tab: col · PgUp/Dn · Home/End · c: copy cell · Alt+G/Esc/q: close"
-    if len(m.tables) > 1 { hints = "[/]: table · " + hints }
-    let sumRight = singleLineText(&tbl.summary)
-    var hintMax = area.w - 2
-    if len(sumRight) > 0 && area.w > 40 {
-        let sw = tui.width(&sumRight)
-        if sw + 20 < area.w {
-            let _sr = scr.put(area.right() - sw - 1, fy, &sumRight, tui.Style.of(th.textMuted, bg))
-            hintMax = area.w - sw - 4
+    if m.promptMode != PromptMode.None {
+        m.drawPromptBar(scr, area, fy, th, bg, elemBg)
+    } else {
+        scr.fill(tui.Rect{x: area.x, y: fy, w: area.w, h: 1}, tui.Style.of(th.textMuted, bg))
+        var hints = "/: search · f: filter · s: sort · +/-: width · e: export · v: sql · ?: ask · c: copy · q: close"
+        if len(m.filterQuery) > 0 {
+            hints = $"filter='{m.filterQuery}' (F clear) · " + hints
+        }
+        if len(m.searchQuery) > 0 {
+            let tag = if len(m.matchRows) == 0 {
+                $"/{m.searchQuery} (0)"
+            } else if m.curMatch >= 0 {
+                $"/{m.searchQuery} ({m.curMatch + 1}/{len(m.matchRows)})"
+            } else {
+                $"/{m.searchQuery} ({len(m.matchRows)})"
+            }
+            hints = tag + " · n/N · " + hints
+        } else if len(m.tables) > 1 {
+            hints = "[/]: table · " + hints
+        }
+        let sumRight = singleLineText(&tbl.summary)
+        var hintMax = area.w - 2
+        if len(sumRight) > 0 && area.w > 40 {
+            let ssw = tui.width(&sumRight)
+            if ssw + 20 < area.w {
+                let _sr = scr.put(area.right() - ssw - 1, fy, &sumRight, tui.Style.of(th.textMuted, bg))
+                hintMax = area.w - ssw - 4
+            }
+        }
+        if hintMax > 4 {
+            let _hl = scr.put(area.x + 1, fy, &tui_text.truncate(&hints, hintMax, tui_text.Side.Right), tui.Style.of(th.textMuted, bg))
         }
     }
-    if hintMax > 4 {
-        let _hl = scr.put(area.x + 1, fy, &tui_text.truncate(&hints, hintMax, tui_text.Side.Right), tui.Style.of(th.textMuted, bg))
-    }
 
-    // Store hit geometry after releasing tbl borrow.
     m.headerY = hy
     m.dataY0 = dy0
     m.dataH = gridH
