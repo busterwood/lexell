@@ -1,6 +1,6 @@
 ---
 name: lxa
-description: How to configure lxa itself - add a provider or model, set up an API key, write an agent, a skill or a command, change permissions. Load it before changing any lxa config file.
+description: How to configure lxa itself - add a provider or model, set up an API key, add an MCP server, write an agent, a skill or a command, change permissions. Load it before changing any lxa config file.
 ---
 
 # Configuring lxa
@@ -185,6 +185,52 @@ user the list before writing it.
 lxa keeps the thought signatures Gemini puts on tool calls and sends them back, as
 Gemini requires.
 
+## MCP servers
+
+Configure Model Context Protocol (MCP) servers under `mcp:` in
+`~/.config/lxa/config.yaml` (user) or `.lxa/config.yaml` (project):
+
+```yaml
+mcp:
+  filesystem:
+    type: local                         # optional when `command` is given
+    command: [npx, "-y", "@modelcontextprotocol/server-filesystem", "."]
+    cwd: .                              # optional; relative paths resolve from project root (`~` expands)
+    env:
+      NODE_ENV: production
+      API_TOKEN: { command: [secret-tool, lookup, service, lxa, mcp, filesystem] }
+      ALT_TOKEN: "Bearer {env:MY_TOKEN}" # also supports {file:PATH}, { env: VAR }, { file: PATH }
+    timeout: { startup: 10000, catalog: 20000, execution: 30000 }
+
+  github:
+    type: remote                        # optional when `url` is given
+    url: https://mcp.example.com/mcp    # Streamable HTTP with legacy SSE fallback
+    headers:
+      Authorization: "Bearer {env:GITHUB_TOKEN}"
+      X-Api-Key: { file: ~/.config/lxa/keys/github-mcp }
+    oauth:                              # optional: `false` disables OAuth, or configure settings
+      client_id: my-client
+      client_secret: { env: MCP_OAUTH_SECRET }
+      scope: tools
+      callback_port: 8443
+      redirect_uri: http://127.0.0.1:8443/callback
+    # proxy: http://proxy.corp:8080     # or "direct" to bypass HTTPS_PROXY / HTTP_PROXY
+    # ca_file: ~/certs/corp-ca.pem      # custom PEM CA bundle for https
+    # insecure_skip_verify: true        # skip TLS certificate verification for https
+
+  disabled_example:
+    command: [my-mcp-server]
+    enabled: false                      # or `disabled: true`; skipped by secret checks in `lxa config check`
+```
+
+Rules for `mcp:`:
+- **Transport**: set `type: local` (requires `command`) or `type: remote` (requires `url`), or omit `type` to infer it from `command` vs `url`. Never mix local (`command`, `cwd`, `env`) and remote (`url`, `headers`, `oauth`, `proxy`, `ca_file`, `insecure_skip_verify`) fields on the same server.
+- **Secrets and templates**: follow the API key rule — never write secrets directly into config files. `env`, `headers`, and `oauth.client_secret` accept `{ command: [...] }`, `{ env: VAR }`, `{ file: PATH }`, or strings with `{env:VAR}` / `{file:PATH}` substitutions (which also work in `command`, `url`, `oauth.client_id`, `oauth.scope`, and `oauth.redirect_uri`).
+- **Timeouts**: use `timeout_ms: N` or `timeout: N` (milliseconds for startup, catalog, and calls) or `timeout: { startup, catalog, execution }` (`call` is an alias for `execution`). Do not set both `timeout` and `timeout_ms`, or both `call` and `execution`.
+- **Merging user + project**: in `.lxa/config.yaml`, an entry under `mcp:` that declares `type`, `command`, or `url` replaces the user server of the same name; a partial entry (such as `enabled: false` or a `timeout` override) merges over it.
+- **Importing from OpenCode**: `lxa config import-opencode [PATH]` converts an `opencode.json` `mcp` block (both V1 entries and V2 `mcp.servers`) into `lxa` YAML.
+- **Current status**: `mcp:` parsing, merging, `lxa config import-opencode`, `lxa config check`, and the stdio/HTTP+SSE MCP client (`lxa_mcp`) are implemented; wiring MCP servers into live agent sessions and the UI is not yet active, so verify configs with `lxa config check` without expecting MCP tools in sessions yet.
+
 ## Agents
 
 An agent file is Markdown with YAML front matter; the body is the agent's instructions,
@@ -253,6 +299,6 @@ Explain $ARGUMENTS: what it is for, its main parts, and how the rest of the code
 
 ## Checking
 
-- `lxa config check` reports unknown keys, bad values and keys it cannot find.
+- `lxa config check` reports unknown keys, bad values, missing `ca_file` paths, and `{ env / file / command }` keys it cannot find (including under enabled `mcp:` servers).
 - After adding a provider, the model picker (`/model`) lists its models.
 - A new agent, skill or command is there at the next prompt; no restart is needed.
