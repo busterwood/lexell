@@ -1,0 +1,397 @@
+// sqlsh_match: SQL:2016 MATCH_RECOGNIZE NFA pattern compiler and explicit-stack VM.
+
+import "strings"
+import "./sqlsh_ast"
+
+type PatNode = sqlsh_ast.PatNode
+
+pub const OP_VAR = 1
+pub const OP_ANCHOR_START = 2
+pub const OP_ANCHOR_END = 3
+pub const OP_SPLIT = 4
+pub const OP_JMP = 5
+pub const OP_LOOP_BEGIN = 6
+pub const OP_MATCH = 7
+
+pub type MrIns = record {
+    pub op: int
+    pub a: int
+    pub b: int      // for OP_VAR: 1 if excluded ({- -}), 0 if included
+    pub arg: int    // varId or loopId
+}
+
+pub type MrProg = record {
+    pub code: []MrIns
+    pub varNames: []str      // canonical uppercase variable name per varId
+    pub varKeys: []str       // lowercased key for case-insensitive lookup
+    pub varMap: FastMap[str, int]
+    pub nLoops: int
+}
+
+pub type MrCap = value record {
+    pub rowIdx: int
+    pub varId: int
+    pub included: bool
+}
+
+pub type MrMatch = record {
+    pub startPos: int
+    pub endPos: int
+    pub caps: []MrCap
+}
+
+type Compiler = record {
+    code: []MrIns
+    varNames: []str
+    varKeys: []str
+    varMap: FastMap[str, int]
+    nLoops: int
+}
+
+fn (c: mut &Compiler) emit(op: int, a: int, b: int, arg: int): int {
+    let idx = len(c.code)
+    append(mut &c.code, MrIns{op: op, a: a, b: b, arg: arg})
+    return idx
+}
+
+fn (c: mut &Compiler) internVar(rawName: &str): int {
+    let lo = strings.toLowerAscii(rawName)
+    match c.varMap.get(&lo) {
+        Some(id) { return id }
+        None {}
+    }
+    let id = len(c.varNames)
+    let up = strings.toUpperAscii(rawName)
+    append(mut &c.varNames, up)
+    append(mut &c.varKeys, lo.clone())
+    c.varMap.put(lo, id)
+    return id
+}
+
+pub fn clonePat(n: &PatNode): PatNode {
+    match n {
+        PatNode.Var(name) { return PatNode.Var{name: name.clone()} }
+        PatNode.AnchorStart { return PatNode.AnchorStart }
+        PatNode.AnchorEnd { return PatNode.AnchorEnd }
+        PatNode.Concat(parts) {
+            var ps: []PatNode = []
+            for p in parts { append(mut &ps, clonePat(p)) }
+            return PatNode.Concat{parts: ps}
+        }
+        PatNode.Alt(alts) {
+            var al: []PatNode = []
+            for a in alts { append(mut &al, clonePat(a)) }
+            return PatNode.Alt{alts: al}
+        }
+        PatNode.Permute(parts) {
+            var ps: []PatNode = []
+            for p in parts { append(mut &ps, clonePat(p)) }
+            return PatNode.Permute{parts: ps}
+        }
+        PatNode.Exclude(inner) {
+            return PatNode.Exclude{inner: clonePat(inner)}
+        }
+        PatNode.Repeat(inner, mn, mx, rel) {
+            return PatNode.Repeat{inner: clonePat(inner), min: mn, max: mx, reluctant: rel}
+        }
+    }
+}
+
+fn buildPermutations(parts: &[]PatNode, used: mut &[]bool, cur: mut &[]PatNode, out: mut &[]PatNode) {
+    if len(cur) == len(parts) {
+        var cp: []PatNode = []
+        for p in cur { append(mut &cp, clonePat(p)) }
+        append(mut &out, PatNode.Concat{parts: cp})
+        return
+    }
+    for i in 0..len(parts) {
+        if used[i] { continue }
+        used[i] = true
+        append(mut &cur, clonePat(&parts[i]))
+        buildPermutations(parts, mut &used, mut &cur, mut &out)
+        let _pop = pop(mut &cur)
+        used[i] = false
+    }
+}
+
+fn (c: mut &Compiler) compileNode(node: &PatNode, excluded: bool): Result[Unit, str] {
+    match node {
+        PatNode.Var(name) {
+            let vid = c.internVar(name)
+            let _i = c.emit(OP_VAR, 0, if excluded { 1 } else { 0 }, vid)
+            return Ok(Unit{})
+        }
+        PatNode.AnchorStart {
+            let _i = c.emit(OP_ANCHOR_START, 0, 0, 0)
+            return Ok(Unit{})
+        }
+        PatNode.AnchorEnd {
+            let _i = c.emit(OP_ANCHOR_END, 0, 0, 0)
+            return Ok(Unit{})
+        }
+        PatNode.Concat(parts) {
+            for p in parts {
+                try c.compileNode(p, excluded)
+            }
+            return Ok(Unit{})
+        }
+        PatNode.Alt(alts) {
+            if len(alts) == 0 { return Ok(Unit{}) }
+            if len(alts) == 1 { return c.compileNode(&alts[0], excluded) }
+            var endJmps: []int = []
+            for i in 0..len(alts) - 1 {
+                let splitPc = c.emit(OP_SPLIT, len(c.code) + 1, 0, 0)
+                c.code[splitPc].a = len(c.code)
+                try c.compileNode(&alts[i], excluded)
+                let jPc = c.emit(OP_JMP, 0, 0, 0)
+                append(mut &endJmps, jPc)
+                c.code[splitPc].b = len(c.code)
+            }
+            try c.compileNode(&alts[len(alts) - 1], excluded)
+            let endPc = len(c.code)
+            for jPc in endJmps {
+                c.code[jPc].a = endPc
+            }
+            return Ok(Unit{})
+        }
+        PatNode.Permute(parts) {
+            if len(parts) == 0 { return Ok(Unit{}) }
+            if len(parts) == 1 { return c.compileNode(&parts[0], excluded) }
+            if len(parts) > 5 {
+                return Err("PERMUTE supports at most 5 arguments")
+            }
+            var used: []bool = []
+            for _i in 0..len(parts) { append(mut &used, false) }
+            var cur: []PatNode = []
+            var perms: []PatNode = []
+            buildPermutations(parts, mut &used, mut &cur, mut &perms)
+            let alt = PatNode.Alt{alts: perms}
+            return c.compileNode(&alt, excluded)
+        }
+        PatNode.Exclude(inner) {
+            return c.compileNode(inner, true)
+        }
+        PatNode.Repeat(inner, minCnt, maxCnt, reluctant) {
+            if minCnt < 0 || (maxCnt >= 0 && maxCnt < minCnt) {
+                return Err("invalid pattern quantifier bounds")
+            }
+            if maxCnt == 0 { return Ok(Unit{}) }
+            for _r in 0..minCnt {
+                try c.compileNode(inner, excluded)
+            }
+            if maxCnt < 0 {
+                let loopId = c.nLoops
+                c.nLoops += 1
+                let splitPc = c.emit(OP_SPLIT, 0, 0, 0)
+                let bodyPc = len(c.code)
+                let _lb = c.emit(OP_LOOP_BEGIN, 0, 0, loopId)
+                try c.compileNode(inner, excluded)
+                let _j = c.emit(OP_JMP, splitPc, 0, 0)
+                let exitPc = len(c.code)
+                if reluctant {
+                    c.code[splitPc].a = exitPc
+                    c.code[splitPc].b = bodyPc
+                } else {
+                    c.code[splitPc].a = bodyPc
+                    c.code[splitPc].b = exitPc
+                }
+                return Ok(Unit{})
+            }
+            let optCnt = maxCnt - minCnt
+            if optCnt > 64 {
+                return Err("pattern quantifier upper bound too large (max 64 optional repetitions)")
+            }
+            for _o in 0..optCnt {
+                let splitPc = c.emit(OP_SPLIT, 0, 0, 0)
+                let bodyPc = len(c.code)
+                try c.compileNode(inner, excluded)
+                let skipPc = len(c.code)
+                if reluctant {
+                    c.code[splitPc].a = skipPc
+                    c.code[splitPc].b = bodyPc
+                } else {
+                    c.code[splitPc].a = bodyPc
+                    c.code[splitPc].b = skipPc
+                }
+            }
+            return Ok(Unit{})
+        }
+    }
+}
+
+pub fn compilePattern(pat: &PatNode, definedVars: &[]str): Result[MrProg, str] {
+    var c = Compiler{
+        code: [],
+        varNames: [],
+        varKeys: [],
+        varMap: newFastMap[str, int](),
+        nLoops: 0
+    }
+    for dv in definedVars {
+        let _v = c.internVar(dv)
+    }
+    try c.compileNode(pat, false)
+    let _m = c.emit(OP_MATCH, 0, 0, 0)
+    return Ok(MrProg{
+        code: replace(mut &c.code, []),
+        varNames: replace(mut &c.varNames, []),
+        varKeys: replace(mut &c.varKeys, []),
+        varMap: replace(mut &c.varMap, newFastMap[str, int]()),
+        nLoops: c.nLoops
+    })
+}
+
+pub type StepResult = closed {
+    NeedVar { varId: int; pos: int }
+    Matched { res: MrMatch }
+    Failed
+    Error { msg: str }
+}
+
+pub type Matcher = record {
+    partLen: int
+    startPos: int
+    stackPc: []int
+    stackPos: []int
+    pub caps: []MrCap
+    lastLoopPos: []int
+    steps: int
+    maxSteps: int
+    curPc: int
+    curPos: int
+    alive: bool
+    waitingVar: bool
+    waitVarId: int
+    waitExcl: bool
+}
+
+pub fn startMatcher(prog: &MrProg, partLen: int, startPos: int): Matcher {
+    var lps: []int = []
+    for _i in 0..prog.nLoops { append(mut &lps, -1) }
+    return Matcher{
+        partLen: partLen,
+        startPos: startPos,
+        stackPc: [0],
+        stackPos: [startPos],
+        caps: [],
+        lastLoopPos: lps,
+        steps: 0,
+        maxSteps: 500000,
+        curPc: 0,
+        curPos: startPos,
+        alive: false,
+        waitingVar: false,
+        waitVarId: 0,
+        waitExcl: false
+    }
+}
+
+fn (m: mut &Matcher) cutCaps(n: int) {
+    while len(m.caps) > n {
+        let _p = pop(mut &m.caps)
+    }
+}
+
+pub fn (m: mut &Matcher) step(prog: &MrProg, varMatched: bool): StepResult {
+    if m.waitingVar {
+        m.waitingVar = false
+        if varMatched {
+            append(mut &m.caps, MrCap{rowIdx: m.curPos, varId: m.waitVarId, included: !m.waitExcl})
+            m.curPos += 1
+            m.curPc += 1
+        } else {
+            m.alive = false
+        }
+    }
+
+    while true {
+        if !m.alive {
+            while len(m.stackPc) > 0 {
+                let pc = pop(mut &m.stackPc)
+                let pos = pop(mut &m.stackPos)
+                if pc <= -2 {
+                    let lid = -2 - pc
+                    if lid >= 0 && lid < len(m.lastLoopPos) {
+                        m.lastLoopPos[lid] = pos
+                    }
+                    continue
+                }
+                m.cutCaps(pos - m.startPos)
+                m.curPc = pc
+                m.curPos = pos
+                m.alive = true
+                break
+            }
+            if !m.alive {
+                return StepResult.Failed
+            }
+        }
+
+        while m.alive {
+            m.steps += 1
+            if m.steps > m.maxSteps {
+                return StepResult.Error{msg: "MATCH_RECOGNIZE exceeded maximum NFA backtracking steps"}
+            }
+            let ins = &prog.code[m.curPc]
+            if ins.op == OP_MATCH {
+                var outCaps: []MrCap = []
+                for cp in m.caps { append(mut &outCaps, cp) }
+                return StepResult.Matched{
+                    res: MrMatch{startPos: m.startPos, endPos: m.curPos, caps: outCaps}
+                }
+            }
+            if ins.op == OP_JMP {
+                m.curPc = ins.a
+                continue
+            }
+            if ins.op == OP_ANCHOR_START {
+                if m.curPos != 0 {
+                    m.alive = false
+                } else {
+                    m.curPc += 1
+                }
+                continue
+            }
+            if ins.op == OP_ANCHOR_END {
+                if m.curPos != m.partLen {
+                    m.alive = false
+                } else {
+                    m.curPc += 1
+                }
+                continue
+            }
+            if ins.op == OP_LOOP_BEGIN {
+                let lid = ins.arg
+                if m.lastLoopPos[lid] == m.curPos {
+                    m.alive = false
+                } else {
+                    let prev = m.lastLoopPos[lid]
+                    append(mut &m.stackPc, -2 - lid)
+                    append(mut &m.stackPos, prev)
+                    m.lastLoopPos[lid] = m.curPos
+                    m.curPc += 1
+                }
+                continue
+            }
+            if ins.op == OP_SPLIT {
+                append(mut &m.stackPc, ins.b)
+                append(mut &m.stackPos, m.curPos)
+                m.curPc = ins.a
+                continue
+            }
+            if ins.op == OP_VAR {
+                if m.curPos >= m.partLen {
+                    m.alive = false
+                } else {
+                    m.waitingVar = true
+                    m.waitVarId = ins.arg
+                    m.waitExcl = ins.b != 0
+                    return StepResult.NeedVar{varId: ins.arg, pos: m.curPos}
+                }
+                continue
+            }
+            return StepResult.Error{msg: "internal MATCH_RECOGNIZE opcode error"}
+        }
+    }
+    return StepResult.Failed
+}

@@ -30,6 +30,9 @@ const J_WRAP_COND = 2
 const J_QUOTES_KEEP = 0
 const J_QUOTES_OMIT = 1
 type SelectItem = sqlsh_ast.SelectItem
+type PatNode = sqlsh_ast.PatNode
+type MrMeasure = sqlsh_ast.MrMeasure
+type MatchRecogSpec = sqlsh_ast.MatchRecogSpec
 type SourceSpec = sqlsh_ast.SourceSpec
 type FromItem = sqlsh_ast.FromItem
 type JoinKind = sqlsh_ast.JoinKind
@@ -216,7 +219,8 @@ fn tokenize(src: &str): Result[[]Tok, str] {
         // Single-char symbols
         if c == '(' || c == ')' || c == ',' || c == '.' || c == ';' ||
            c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
-           c == '=' || c == '<' || c == '>' || c == '~' || c == ':' || c == '?' {
+           c == '=' || c == '<' || c == '>' || c == '~' || c == ':' || c == '?' ||
+           c == '{' || c == '}' || c == '^' || c == '$' || c == '|' {
             let s = src[i..i + 1].clone()
             append(mut &toks, Tok{kind: TokKind.Sym, text: s, upper: s.clone(), pos: start})
             i += 1
@@ -240,7 +244,8 @@ fn isReservedClauseOrOp(up: &str): bool {
            up == "END" || up == "EXISTS" || up == "NULL" || up == "TRUE" ||
            up == "FALSE" || up == "DISTINCT" || up == "ASC" || up == "DESC" ||
            up == "NULLS" || up == "FIRST" || up == "LAST" || up == "ALL" ||
-           up == "RECURSIVE" || up == "LET" || up == "WINDOW" || up == "QUALIFY"
+           up == "RECURSIVE" || up == "LET" || up == "WINDOW" || up == "QUALIFY" ||
+           up == "MATCH_RECOGNIZE"
 }
 
 type Parser = record {
@@ -651,6 +656,12 @@ fn (p: mut &Parser) parsePrimary(): Result[Expr, str] {
         let sub = try p.parseQuery()
         try p.expectSym(")")
         return Ok(Expr.Exists{sub: sub})
+    }
+    if (p.isKw("RUNNING") || p.isKw("FINAL")) && p.isMrScopeFollow() {
+        let isFin = p.eatKw("FINAL")
+        if !isFin { let _r = p.eatKw("RUNNING") }
+        let inner = try p.parsePrimary()
+        return Ok(Expr.MrScope{isFinal: isFin, inner: inner})
     }
     if p.eatKw("CASE") {
         var base: Option[Expr] = None
@@ -1149,43 +1160,336 @@ fn (p: mut &Parser) parseSelectItems(): Result[[]SelectItem, str] {
     return Ok(items)
 }
 
-fn (p: mut &Parser) parseFromItem(): Result[FromItem, str] {
-    if p.eatSym("(") {
-        let sub = try p.parseQuery()
-        try p.expectSym(")")
-        let alias = try p.parseOptAlias()
-        return Ok(FromItem{spec: SourceSpec.Subquery{query: sub}, alias: alias})
-    }
-    var schema = ""
-    var name = try p.expectIdent()
-    if p.eatSym(".") {
-        schema = strings.toLowerAscii(&name)
-        name = try p.expectIdent()
-    }
-    let normName = strings.toLowerAscii(&name)
-    if p.eatSym("(") {
-        if len(schema) == 0 && normName == "json_table" {
-            return p.parseJsonTable()
+fn (p: &Parser) isMrScopeFollow(): bool {
+    let nxt = p.peekAt(1)
+    if nxt.text == "(" { return true }
+    match nxt.kind {
+        TokKind.Ident {
+            if len(nxt.upper) == 0 { return true }
+            if nxt.upper == "FIRST" || nxt.upper == "LAST" || nxt.upper == "CASE" || nxt.upper == "CAST" {
+                return true
+            }
+            return !isReservedClauseOrOp(&nxt.upper)
         }
-        var args: []Expr = []
+        else { return false }
+    }
+}
+
+fn (p: mut &Parser) parseMrPatAtom(): Result[PatNode, str] {
+    if p.eatSym("^") { return Ok(PatNode.AnchorStart) }
+    if p.eatSym("$") { return Ok(PatNode.AnchorEnd) }
+    if p.eatSym("{") {
+        if !p.eatSym("-") {
+            return Err("expected '-' after '{' in MATCH_RECOGNIZE PATTERN exclusion")
+        }
+        let inner = try p.parseMrPatAlt()
+        if !p.eatSym("-") || !p.eatSym("}") {
+            return Err("expected '-}' to close PATTERN exclusion")
+        }
+        return Ok(PatNode.Exclude{inner: inner})
+    }
+    if p.eatSym("(") {
+        let inner = if p.isSym(")") { PatNode.Concat{parts: []} } else { try p.parseMrPatAlt() }
+        try p.expectSym(")")
+        return Ok(inner)
+    }
+    if p.isKw("PERMUTE") && p.isSymAt(1, "(") {
+        let _p = p.bump()
+        let _lp = p.bump()
+        var parts: []PatNode = []
         if !p.isSym(")") {
             while true {
-                append(mut &args, try p.parseExpr())
+                append(mut &parts, try p.parseMrPatAlt())
                 if !p.eatSym(",") { break }
             }
         }
         try p.expectSym(")")
-        let alias = try p.parseOptAlias()
-        return Ok(FromItem{
-            spec: SourceSpec.TableFn{schema: schema, name: normName, args: args},
-            alias: alias
-        })
+        return Ok(PatNode.Permute{parts: parts})
     }
+    let t = p.peek()
+    match t.kind {
+        TokKind.Ident {
+            // Stop before DEFINE/SUBSET/closing paren if malformed
+            if t.upper == "DEFINE" || t.upper == "SUBSET" {
+                return Err("expected pattern variable near '" + t.text + "'")
+            }
+            let nm = if len(t.upper) > 0 { t.upper.clone() } else { t.text.clone() }
+            p.bump()
+            return Ok(PatNode.Var{name: nm})
+        }
+        else { return Err("unexpected token in MATCH_RECOGNIZE PATTERN near '" + t.text + "'") }
+    }
+}
+
+fn (p: mut &Parser) parsePatInt(): Result[int, str] {
+    let t = p.peek()
+    match t.kind {
+        TokKind.Int {
+            let v = strings.parseInt(&t.text).unwrapOr(-1)
+            p.bump()
+            return Ok(v)
+        }
+        else { return Err("expected integer quantifier bound near '" + t.text + "'") }
+    }
+}
+
+fn (p: mut &Parser) parseMrPatFactor(): Result[PatNode, str] {
+    var node = try p.parseMrPatAtom()
+    while true {
+        if p.eatSym("*") {
+            let rel = p.eatSym("?")
+            node = PatNode.Repeat{inner: node, min: 0, max: -1, reluctant: rel}
+            continue
+        }
+        if p.eatSym("+") {
+            let rel = p.eatSym("?")
+            node = PatNode.Repeat{inner: node, min: 1, max: -1, reluctant: rel}
+            continue
+        }
+        if p.eatSym("?") {
+            let rel = p.eatSym("?")
+            node = PatNode.Repeat{inner: node, min: 0, max: 1, reluctant: rel}
+            continue
+        }
+        if p.isSym("{") && !p.isSymAt(1, "-") {
+            let _lb = p.bump()
+            var mn = 0
+            var mx = -1
+            if p.eatSym(",") {
+                mx = try p.parsePatInt()
+            } else {
+                mn = try p.parsePatInt()
+                if p.eatSym(",") {
+                    if !p.isSym("}") {
+                        mx = try p.parsePatInt()
+                    }
+                } else {
+                    mx = mn
+                }
+            }
+            try p.expectSym("}")
+            let rel = p.eatSym("?")
+            node = PatNode.Repeat{inner: node, min: mn, max: mx, reluctant: rel}
+            continue
+        }
+        break
+    }
+    return Ok(node)
+}
+
+fn (p: &Parser) isMrPatStop(): bool {
+    if p.atEof() { return true }
+    if p.isSym(")") || p.isSym("|") || p.isSym(",") || p.isSym("-") { return true }
+    return p.isKw("SUBSET") || p.isKw("DEFINE")
+}
+
+fn (p: mut &Parser) parseMrPatConcat(): Result[PatNode, str] {
+    var parts: []PatNode = []
+    while !p.isMrPatStop() {
+        append(mut &parts, try p.parseMrPatFactor())
+    }
+    if len(parts) == 1 { return Ok(replace(mut &parts[0], PatNode.AnchorStart)) }
+    return Ok(PatNode.Concat{parts: parts})
+}
+
+fn (p: mut &Parser) parseMrPatAlt(): Result[PatNode, str] {
+    var alts: []PatNode = [try p.parseMrPatConcat()]
+    while p.eatSym("|") {
+        append(mut &alts, try p.parseMrPatConcat())
+    }
+    if len(alts) == 1 { return Ok(replace(mut &alts[0], PatNode.AnchorStart)) }
+    return Ok(PatNode.Alt{alts: alts})
+}
+
+fn (p: mut &Parser) parseMatchRecognize(input: FromItem): Result[FromItem, str] {
+    try p.expectKw("MATCH_RECOGNIZE")
+    try p.expectSym("(")
+
+    var partBy: []Expr = []
+    if p.eatKw("PARTITION") {
+        try p.expectKw("BY")
+        while true {
+            append(mut &partBy, try p.parseExpr())
+            if !p.eatSym(",") { break }
+        }
+    }
+
+    var orderBy: []OrderItem = []
+    if p.eatKw("ORDER") {
+        try p.expectKw("BY")
+        orderBy = try p.parseOrderItems()
+    }
+
+    var measures: []MrMeasure = []
+    if p.eatKw("MEASURES") {
+        while true {
+            let ex = try p.parseExpr()
+            var al = try p.parseOptAlias()
+            if len(al) == 0 {
+                return Err("MEASURES column requires an alias (AS name)")
+            }
+            append(mut &measures, MrMeasure{expr: ex, alias: al})
+            if !p.eatSym(",") { break }
+        }
+    }
+
+    var rowMode = sqlsh_ast.MrRowMode.OneRow
+    if p.eatKw("ONE") {
+        try p.expectKw("ROW")
+        try p.expectKw("PER")
+        try p.expectKw("MATCH")
+        rowMode = sqlsh_ast.MrRowMode.OneRow
+    } else if p.eatKw("ALL") {
+        try p.expectKw("ROWS")
+        try p.expectKw("PER")
+        try p.expectKw("MATCH")
+        rowMode = sqlsh_ast.MrRowMode.AllShowEmpty
+        if p.eatKw("SHOW") {
+            try p.expectKw("EMPTY")
+            try p.expectKw("MATCHES")
+            rowMode = sqlsh_ast.MrRowMode.AllShowEmpty
+        } else if p.eatKw("OMIT") {
+            try p.expectKw("EMPTY")
+            try p.expectKw("MATCHES")
+            rowMode = sqlsh_ast.MrRowMode.AllOmitEmpty
+        } else if p.eatKw("WITH") {
+            try p.expectKw("UNMATCHED")
+            try p.expectKw("ROWS")
+            rowMode = sqlsh_ast.MrRowMode.AllWithUnmatched
+        }
+    }
+
+    var skipSpec = sqlsh_ast.MrSkipSpec{kind: sqlsh_ast.MrSkipKind.PastLast, varName: ""}
+    if p.eatKw("AFTER") {
+        try p.expectKw("MATCH")
+        try p.expectKw("SKIP")
+        if p.eatKw("TO") {
+            if p.eatKw("NEXT") {
+                try p.expectKw("ROW")
+                skipSpec = sqlsh_ast.MrSkipSpec{kind: sqlsh_ast.MrSkipKind.ToNext, varName: ""}
+            } else if p.eatKw("FIRST") {
+                let vn = try p.expectIdent()
+                skipSpec = sqlsh_ast.MrSkipSpec{kind: sqlsh_ast.MrSkipKind.ToFirst, varName: vn}
+            } else if p.eatKw("LAST") {
+                let vn = try p.expectIdent()
+                skipSpec = sqlsh_ast.MrSkipSpec{kind: sqlsh_ast.MrSkipKind.ToLast, varName: vn}
+            } else {
+                let _p = p.eatKw("PAST")
+                if p.eatKw("LAST") {
+                    try p.expectKw("ROW")
+                    skipSpec = sqlsh_ast.MrSkipSpec{kind: sqlsh_ast.MrSkipKind.PastLast, varName: ""}
+                } else {
+                    let vn = try p.expectIdent()
+                    skipSpec = sqlsh_ast.MrSkipSpec{kind: sqlsh_ast.MrSkipKind.ToLast, varName: vn}
+                }
+            }
+        } else if p.eatKw("PAST") {
+            try p.expectKw("LAST")
+            try p.expectKw("ROW")
+            skipSpec = sqlsh_ast.MrSkipSpec{kind: sqlsh_ast.MrSkipKind.PastLast, varName: ""}
+        } else {
+            return Err("unexpected AFTER MATCH SKIP clause")
+        }
+    }
+
+    try p.expectKw("PATTERN")
+    try p.expectSym("(")
+    let pat = if p.isSym(")") { sqlsh_ast.PatNode.Concat{parts: []} } else { try p.parseMrPatAlt() }
+    try p.expectSym(")")
+
+    var subsets: []sqlsh_ast.MrSubset = []
+    if p.eatKw("SUBSET") {
+        while true {
+            let sname = try p.expectIdent()
+            try p.expectSym("=")
+            try p.expectSym("(")
+            var svars: []str = []
+            while true {
+                append(mut &svars, try p.expectIdent())
+                if !p.eatSym(",") { break }
+            }
+            try p.expectSym(")")
+            append(mut &subsets, sqlsh_ast.MrSubset{name: sname, vars: svars})
+            if !p.eatSym(",") { break }
+        }
+    }
+
+    var defs: []sqlsh_ast.MrDef = []
+    if p.eatKw("DEFINE") {
+        while true {
+            let vname = try p.expectIdent()
+            try p.expectKw("AS")
+            let cond = try p.parseExpr()
+            append(mut &defs, sqlsh_ast.MrDef{varName: vname, cond: cond})
+            if !p.eatSym(",") { break }
+        }
+    }
+
+    try p.expectSym(")")
     let alias = try p.parseOptAlias()
     return Ok(FromItem{
-        spec: SourceSpec.Table{schema: schema, name: normName},
+        spec: SourceSpec.MatchRecognize{
+            spec: sqlsh_ast.MatchRecogSpec{
+                input: input,
+                partitionBy: partBy,
+                orderBy: orderBy,
+                measures: measures,
+                rowsPerMatch: rowMode,
+                afterSkip: skipSpec,
+                pattern: pat,
+                subsets: subsets,
+                defines: defs
+            }
+        },
         alias: alias
     })
+}
+
+fn (p: mut &Parser) parseFromItem(): Result[FromItem, str] {
+    var base = FromItem{spec: SourceSpec.Table{schema: "", name: ""}, alias: ""}
+    if p.eatSym("(") {
+        let sub = try p.parseQuery()
+        try p.expectSym(")")
+        let alias = try p.parseOptAlias()
+        base = FromItem{spec: SourceSpec.Subquery{query: sub}, alias: alias}
+    } else {
+        var schema = ""
+        var name = try p.expectIdent()
+        if p.eatSym(".") {
+            schema = strings.toLowerAscii(&name)
+            name = try p.expectIdent()
+        }
+        let normName = strings.toLowerAscii(&name)
+        if p.eatSym("(") {
+            if len(schema) == 0 && normName == "json_table" {
+                base = try p.parseJsonTable()
+            } else {
+                var args: []Expr = []
+                if !p.isSym(")") {
+                    while true {
+                        append(mut &args, try p.parseExpr())
+                        if !p.eatSym(",") { break }
+                    }
+                }
+                try p.expectSym(")")
+                let alias = try p.parseOptAlias()
+                base = FromItem{
+                    spec: SourceSpec.TableFn{schema: schema, name: normName, args: args},
+                    alias: alias
+                }
+            }
+        } else {
+            let alias = try p.parseOptAlias()
+            base = FromItem{
+                spec: SourceSpec.Table{schema: schema, name: normName},
+                alias: alias
+            }
+        }
+    }
+    while p.isKw("MATCH_RECOGNIZE") {
+        base = try p.parseMatchRecognize(base)
+    }
+    return Ok(base)
 }
 
 fn (p: mut &Parser) parseJoins(joins: mut &[]JoinItem): Result[Unit, str] {

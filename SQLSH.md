@@ -6,8 +6,8 @@
 
 * **In-process, no daemon.** Runs directly in your terminal with `cd`, `pwd`, `!cmd`, and sub-10 ms startup; queries execute in memory over typed values (`int`, `float`, `bool`, `text`, `NULL`).
 * **`FROM`-first and flexible `SELECT`.** Put `SELECT` at the start (classic SQL), in the middle (`FROM ... SELECT ... WHERE ...`), at the end (`FROM ... WHERE ... ORDER BY ... LIMIT ... SELECT ...`), or omit `SELECT` completely for `SELECT *`.
-* **Built-in Linux & file sources.** Query `/proc` (`processes`, `threads`, `open_files`, `env`, `meminfo`, `cpu_stat`, `loadavg`, `mounts`, `sockets`), `/etc` (`users`, `groups`), `generate_series`, directory walks (`ls`, `files`), file contents (`lines`, `grep`, `read_text`, `read_csv`, `read_json`, `read_jsonl`), `exec(cmd)`, and `stdin()`.
-* **Composable analytical SQL.** Supports `WITH` / `WITH RECURSIVE` CTEs, `LET` session tables, `INNER` / `LEFT` / `CROSS` joins, correlated lateral functions (`JOIN open_files(p.pid)`), window functions (`OVER`, `WINDOW`, `QUALIFY`), `FILTER (WHERE ...)`, `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS` / `GROUPING()`, `DISTINCT ON (...)`, `UNION` / `INTERSECT` / `EXCEPT [ALL]`, subqueries (`IN`, `EXISTS`, scalar), and regex (`~`, `~*`).
+* **Built-in Linux & file sources.** Query `/proc` (`processes`, `threads`, `open_files`, `env`, `meminfo`, `cpu_stat`, `loadavg`, `mounts`, `sockets`), **volatile time-series `/proc` snapshot streams** (`watch(src, sec [, count])`, `watch_processes`, `watch_meminfo`, `watch_cpu_stat`, `watch_loadavg`, `watch_sockets`), `/etc` (`users`, `groups`), `generate_series`, directory walks (`ls`, `files`), file contents (`lines`, `grep`, `read_text`, `read_csv`, `read_json`, `read_jsonl`), `exec(cmd)`, and `stdin()`.
+* **Composable analytical SQL & pattern matching.** Supports `WITH` / `WITH RECURSIVE` CTEs, `LET` session tables, `INNER` / `LEFT` / `CROSS` joins, correlated lateral functions (`JOIN open_files(p.pid)`), **SQL:2016 `MATCH_RECOGNIZE` row pattern recognition** (`PARTITION BY`, `ORDER BY`, `MEASURES`, `ONE ROW`/`ALL ROWS PER MATCH`, `AFTER MATCH SKIP`, `PERMUTE`, `{- -}`, `SUBSET`, `PREV`/`NEXT`/`FIRST`/`LAST`/`CLASSIFIER()`/`MATCH_NUMBER()`/`RUNNING`/`FINAL`), window functions (`OVER`, `WINDOW`, `QUALIFY`), `FILTER (WHERE ...)`, `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS` / `GROUPING()`, `DISTINCT ON (...)`, `UNION` / `INTERSECT` / `EXCEPT [ALL]`, subqueries (`IN`, `EXISTS`, scalar), regex (`~`, `~*`), and Unicode visual/stat helpers (`sparkline()`, `bar()`, `median()`, `percentile_cont()`, `stddev()`, `variance()`).
 
 ---
 
@@ -118,6 +118,13 @@ Unqualified aliases (`processes`, `ls`, `files`, `grep`, `lines`, `sockets`, `me
 | `proc.loadavg` (`loadavg`) | `one, five, fifteen, running, entities` | `/proc/loadavg` |
 | `proc.mounts` (`mounts`) | `device, mountpoint, fstype, options, dump_freq, pass_no` | `/proc/mounts` |
 | `proc.sockets` (`sockets`, `ss`) | `proto, state, local_addr, local_port, remote_addr, remote_port, uid, inode, path` | `/proc/net/{tcp,tcp6,udp,udp6,unix}` |
+| `proc.watch(source, interval_sec? [, count?])` (`watch`) | `sample_no, elapsed_ms, <source columns>` | Streaming periodic `/proc` snapshots (`processes`, `threads`, `meminfo`, `cpu_stat`, `loadavg`, `sockets`; lazy on `LIMIT`) |
+| `proc.watch_processes(interval_sec? [, count?])` (`watch_processes`, `watch_ps`) | `sample_no, elapsed_ms, <processes columns>` | Periodic process snapshots every `interval_sec` seconds (e.g. `0.5`; unlimited when `count` omitted) |
+| `proc.watch_meminfo(interval_sec? [, count?])` (`watch_meminfo`) | `sample_no, elapsed_ms, key, kb, bytes` | Periodic `/proc/meminfo` snapshots |
+| `proc.watch_cpu_stat(interval_sec? [, count?])` (`watch_cpu_stat`) | `sample_no, elapsed_ms, cpu, user, nice, system, idle, iowait, irq, softirq, steal, guest` | Periodic `/proc/stat` snapshots |
+| `proc.watch_loadavg(interval_sec? [, count?])` (`watch_loadavg`) | `sample_no, elapsed_ms, one, five, fifteen, running, entities` | Periodic `/proc/loadavg` snapshots |
+| `proc.watch_sockets(interval_sec? [, count?])` (`watch_sockets`) | `sample_no, elapsed_ms, <sockets columns>` | Periodic socket table snapshots |
+| `proc.watch_threads(interval_sec? [, count?])` (`watch_threads`) | `sample_no, elapsed_ms, <threads columns>` | Periodic thread snapshots |
 | `sys.users` (`users`) | `username, uid, gid, gecos, home, shell` | `/etc/passwd` |
 | `sys.groups` (`groups`) | `name, gid, members` | `/etc/group` |
 | `sys.env` (`env`) | `name, value` | Current shell environment |
@@ -192,6 +199,33 @@ SELECT f.name AS file,
        r.content::jsonb -> 'customer' ->> 'tier' AS tier;
 ```
 
+### `MATCH_RECOGNIZE` row pattern recognition & volatile `/proc` streams
+
+`sqlsh` includes an explicit-stack NFA `MATCH_RECOGNIZE` engine (`sqlsh_match`) that works over static tables, CSV/JSON files, AND periodic volatile `watch_*` `/proc` streams:
+
+* **Full pattern algebra:** concatenation, alternation (`|`), anchors (`^`, `$`), `PERMUTE(A, B, ...)`, `{- ... -}` exclusions, greedy and reluctant quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`, `{,m}`, `*?`, `+?`, `??`, `{...}?`).
+* **Clauses:** `PARTITION BY`, `ORDER BY`, `MEASURES` (with `RUNNING` / `FINAL`), `ONE ROW PER MATCH`, `ALL ROWS PER MATCH [SHOW EMPTY MATCHES | OMIT EMPTY MATCHES | WITH UNMATCHED ROWS]`, `AFTER MATCH SKIP (PAST LAST ROW | TO NEXT ROW | TO [FIRST | LAST] var)`, `SUBSET`, and `DEFINE`.
+* **Navigation & match functions:** `PREV(expr [, offset [, default]])`, `NEXT(...)`, `FIRST(expr [, offset])`, `LAST(...)`, `CLASSIFIER([var])`, `MATCH_NUMBER()`, plus any aggregate (including `sparkline()`, `median()`, `stddev()`) scoped per pattern variable or `SUBSET`.
+
+```sql
+-- Sample /proc every 0.5s for 10 snapshots and spot processes whose RSS rises cleanly
+FROM watch_processes(0.5, 10) MATCH_RECOGNIZE (
+    PARTITION BY pid
+    ORDER BY sample_no
+    MEASURES
+        FIRST(comm) AS comm,
+        FIRST(A.rss_bytes) AS start_rss,
+        LAST(GROW.rss_bytes) AS end_rss,
+        sparkline(U.rss_bytes) AS rss_trend,
+        count(*) AS streak
+    ONE ROW PER MATCH
+    PATTERN (A GROW+ $)
+    SUBSET U = (A, GROW)
+    DEFINE GROW AS GROW.rss_bytes > PREV(GROW.rss_bytes)
+)
+WHERE end_rss > start_rss;
+```
+
 ### Window functions, `QUALIFY`, `ROLLUP`/`CUBE`, and set operations
 
 * **Window functions (`sqlsh_window`):** `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`, `ntile(n)`, `lag(x [, offset [, default]])`, `lead(...)`, `first_value(x)`, `last_value(x)`, `nth_value(x, n)` (all supporting `IGNORE NULLS` / `RESPECT NULLS`), plus framed aggregates (`count`, `sum`, `avg`, `min`, `max`, `string_agg`, `json_agg`, `json_object_agg` with `FILTER (WHERE ...)`).
@@ -221,8 +255,8 @@ ORDER BY gmask, kind, total_size DESC;
 
 ### Scalar and aggregate functions
 
-* **Aggregates:** `count(*)`, `count(x)`, `count(DISTINCT x)`, `sum`, `avg`, `min`, `max`, `string_agg` / `group_concat`, `json_agg` / `jsonb_agg`, `json_object_agg` / `jsonb_object_agg`.
-* **Strings & regex:** `lower`, `upper`, `trim`, `ltrim`, `rtrim`, `length`, `octet_length`, `substr` / `substring`, `replace`, `split_part`, `concat`, `contains`, `starts_with`, `ends_with`, `regexp_extract`, `regexp_replace`, plus `LIKE`, `ILIKE`, `~`, `~*`, `!~`, `!~*`.
+* **Aggregates & visual analytics:** `count(*)`, `count(x)`, `count(DISTINCT x)`, `sum`, `avg`, `min`, `max`, `sparkline(x)` (renders Unicode `▁▂▃▄▅▆▇█` trendlines per group/window/match), `median(x)`, `percentile_cont(x, p)`, `stddev` / `stddev_samp` / `stddev_pop`, `variance` / `var_samp` / `var_pop`, `string_agg` / `group_concat`, `json_agg` / `jsonb_agg`, `json_object_agg` / `jsonb_object_agg`.
+* **Strings, bars & regex:** `bar(val, max [, width])` (renders proportional Unicode bars `█▉...`), `lower`, `upper`, `trim`, `ltrim`, `rtrim`, `length`, `octet_length`, `substr` / `substring`, `replace`, `split_part`, `concat`, `contains`, `starts_with`, `ends_with`, `regexp_extract`, `regexp_replace`, plus `LIKE`, `ILIKE`, `~`, `~*`, `!~`, `!~*`.
 * **Paths, sizes & time:** `basename`, `dirname`, `ext`, `human_bytes`, `kb`, `mb`, `gb`, `now()`, `strftime(epoch [, fmt])`.
 * **JSON, math & null handling:** `json_get(str, key...)`, `json_type(str)`, `json_typeof`, `json_array_length`, `json_strip_nulls`, `json_pretty`, `jsonb_set`, `jsonb_path_*`, `abs`, `floor`, `ceil`, `round`, `coalesce`, `ifnull`, `nullif`, `iif`, `typeof`, `to_int`, `to_float`, `to_str`, `CAST(x AS type)`, `x::type`.
 
@@ -240,6 +274,8 @@ ORDER BY gmask, kind, total_size DESC;
 * `-H`, `--no-header` / `-t` — Omit headers and row-count footer
 * `-q`, `--quiet` — Omit row-count footer and `LET` status messages
 * `--timing` — Print query execution time
+* `-w`, `--watch SEC` — Re-run `-c` / `-f` queries every `SEC` seconds (supports floats like `0.5`)
+* `-n`, `--count N` — Stop `--watch` after `N` refreshes
 * `-h`, `--help` — Show usage
 
 When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads SQL statements from stdin. When `-c` or `-f` *is* given and stdin is piped, stdin is exposed as `stdin()`.
@@ -257,7 +293,7 @@ When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads S
 * `\tables` / `\dt` / `SHOW TABLES` — List built-in tables and functions
 * `\d <name>` / `DESCRIBE <name>` — Describe a built-in source or session `LET` variable
 * `\vars` — List session `LET` variables
-* `\format <fmt>`, `\x`, `\timing`, `\tui`, `help` / `?`, `exit` / `quit` / `\q`
+* `\format <fmt>`, `\x`, `\timing`, `\watch [sec] <sql>`, `\tui`, `help` / `?`, `exit` / `quit` / `\q`
 
 ### Full-screen TUI mode (`--tui` / `\tui`)
 

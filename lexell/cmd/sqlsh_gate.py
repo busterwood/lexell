@@ -975,6 +975,248 @@ fn main() {{
         )
         assert r_int_all == [{"n": 1}, {"n": 1}], r_int_all
 
+        # 13. Volatile /proc time-series snapshots, MATCH_RECOGNIZE, and visual/stat analytics
+        # 13a. Volatile watch_* streams with float intervals & lazy LIMIT early-stop
+        import time as pytime
+        t0 = pytime.monotonic()
+        r_wlim = run_json(exe, "FROM watch_loadavg(0.8) LIMIT 1 SELECT sample_no, elapsed_ms, running")
+        dt_wlim = pytime.monotonic() - t0
+        assert len(r_wlim) == 1 and r_wlim[0]["sample_no"] == 1, r_wlim
+        assert dt_wlim < 0.5, f"watch_loadavg(0.8) LIMIT 1 should not sleep before stopping: {dt_wlim}"
+
+        t1 = pytime.monotonic()
+        r_w3 = run_json(exe, "FROM watch_loadavg(0.05, 3) SELECT sample_no, elapsed_ms, running ORDER BY sample_no")
+        dt_w3 = pytime.monotonic() - t1
+        assert [row["sample_no"] for row in r_w3] == [1, 2, 3], r_w3
+        assert r_w3[0]["elapsed_ms"] <= r_w3[1]["elapsed_ms"] <= r_w3[2]["elapsed_ms"], r_w3
+        assert dt_w3 >= 0.08, f"expected >=2x 50ms intervals, got {dt_w3}"
+
+        r_wgen = run_json(exe, "FROM proc.watch('meminfo', 0.01, 2) WHERE key = 'MemTotal' SELECT sample_no, key")
+        assert [row["sample_no"] for row in r_wgen] == [1, 2] and r_wgen[0]["key"] == "MemTotal", r_wgen
+
+        r_wproc = run_json(exe, "FROM watch_processes(0.01, 2) WHERE pid = 1 SELECT sample_no, pid, comm ORDER BY sample_no")
+        assert len(r_wproc) <= 2, r_wproc
+        if len(r_wproc) == 2:
+            assert [row["sample_no"] for row in r_wproc] == [1, 2], r_wproc
+
+        r_wcpu = run_json(exe, "FROM watch_cpu_stat(0.01, 2) WHERE cpu = 'cpu' SELECT sample_no, cpu ORDER BY sample_no")
+        assert [row["sample_no"] for row in r_wcpu] == [1, 2], r_wcpu
+
+        # 13b. MATCH_RECOGNIZE V-shape + SKIP TO LAST + ONE ROW PER MATCH
+        r_vshape = run_json(
+            exe,
+            """
+            WITH ticker AS (
+                SELECT 1 AS d, 10 AS p UNION ALL
+                SELECT 2 AS d, 7  AS p UNION ALL
+                SELECT 3 AS d, 5  AS p UNION ALL
+                SELECT 4 AS d, 8  AS p UNION ALL
+                SELECT 5 AS d, 12 AS p UNION ALL
+                SELECT 6 AS d, 6  AS p UNION ALL
+                SELECT 7 AS d, 9  AS p
+            )
+            SELECT * FROM ticker MATCH_RECOGNIZE (
+                ORDER BY d
+                MEASURES
+                    FIRST(A.d) AS s_day,
+                    LAST(DOWN.d) AS bot_day,
+                    min(DOWN.p) AS bot_p,
+                    LAST(UP.d) AS e_day,
+                    max(UP.p) AS peak_p,
+                    MATCH_NUMBER() AS mno
+                ONE ROW PER MATCH
+                AFTER MATCH SKIP TO LAST UP
+                PATTERN (A DOWN+ UP+)
+                DEFINE
+                    DOWN AS DOWN.p < PREV(DOWN.p),
+                    UP AS UP.p > PREV(UP.p)
+            )
+            ORDER BY mno
+            """,
+        )
+        assert r_vshape == [
+            {"s_day": 1, "bot_day": 3, "bot_p": 5, "e_day": 5, "peak_p": 12, "mno": 1},
+            {"s_day": 5, "bot_day": 6, "bot_p": 6, "e_day": 7, "peak_p": 9, "mno": 2},
+        ], r_vshape
+
+        # 13c. MATCH_RECOGNIZE PARTITION BY, ALL ROWS PER MATCH, RUNNING/FINAL, CLASSIFIER, SUBSET, EXCLUDE, PERMUTE, anchors, NEXT/PREV
+        r_all = run_json(
+            exe,
+            """
+            WITH ev AS (
+                SELECT 's1' AS grp, 1 AS t, 5 AS v UNION ALL
+                SELECT 's1' AS grp, 2 AS t, 15 AS v UNION ALL
+                SELECT 's1' AS grp, 3 AS t, 20 AS v UNION ALL
+                SELECT 's1' AS grp, 4 AS t, 2 AS v UNION ALL
+                SELECT 's2' AS grp, 1 AS t, 10 AS v UNION ALL
+                SELECT 's2' AS grp, 2 AS t, 12 AS v
+            )
+            SELECT grp, t, cls, mno, run_s, fin_s, nxt_v, v
+            FROM ev MATCH_RECOGNIZE (
+                PARTITION BY grp
+                ORDER BY t
+                MEASURES
+                    CLASSIFIER() AS cls,
+                    MATCH_NUMBER() AS mno,
+                    RUNNING sum(U.v) AS run_s,
+                    FINAL sum(U.v) AS fin_s,
+                    NEXT(v) AS nxt_v
+                ALL ROWS PER MATCH
+                PATTERN ({- LO? -} HI{2})
+                SUBSET U = (LO, HI)
+                DEFINE
+                    LO AS v < 10,
+                    HI AS v >= 10
+            )
+            ORDER BY grp, t
+            """,
+        )
+        assert r_all == [
+            {"grp": "s1", "t": 2, "cls": "HI", "mno": 1, "run_s": 20, "fin_s": 40, "nxt_v": 20, "v": 15},
+            {"grp": "s1", "t": 3, "cls": "HI", "mno": 1, "run_s": 40, "fin_s": 40, "nxt_v": 2, "v": 20},
+            {"grp": "s2", "t": 1, "cls": "HI", "mno": 1, "run_s": 10, "fin_s": 22, "nxt_v": 12, "v": 10},
+            {"grp": "s2", "t": 2, "cls": "HI", "mno": 1, "run_s": 22, "fin_s": 22, "nxt_v": None, "v": 12},
+        ], r_all
+
+        r_perm = run_json(
+            exe,
+            """
+            WITH seq AS (
+                SELECT 1 AS id, 'b' AS kind UNION ALL
+                SELECT 2 AS id, 'a' AS kind UNION ALL
+                SELECT 3 AS id, 'x' AS kind UNION ALL
+                SELECT 4 AS id, 'a' AS kind UNION ALL
+                SELECT 5 AS id, 'b' AS kind
+            )
+            SELECT id, kind, lo, hi, mno
+            FROM seq MATCH_RECOGNIZE (
+                ORDER BY id
+                MEASURES FIRST(U.id) AS lo, LAST(U.id) AS hi, MATCH_NUMBER() AS mno
+                ALL ROWS PER MATCH WITH UNMATCHED ROWS
+                PATTERN (PERMUTE(A, B))
+                SUBSET U = (A, B)
+                DEFINE A AS kind = 'a', B AS kind = 'b'
+            )
+            WHERE mno IS NULL
+            ORDER BY id
+            """,
+        )
+        # Row 3 ('x') is unmatched; rows 1-2 ('b','a') and 4-5 ('a','b') matched PERMUTE(A, B)
+        assert r_perm == [{"id": 3, "kind": "x", "lo": None, "hi": None, "mno": None}], r_perm
+
+        # Verify WITH UNMATCHED ROWS directly via subquery columns
+        r_unm = run_json(
+            exe,
+            """
+            WITH seq AS (
+                SELECT 1 AS id, 'b' AS kind UNION ALL
+                SELECT 2 AS id, 'a' AS kind UNION ALL
+                SELECT 3 AS id, 'x' AS kind UNION ALL
+                SELECT 4 AS id, 'a' AS kind UNION ALL
+                SELECT 5 AS id, 'b' AS kind
+            )
+            SELECT id, kind, cls, mno
+            FROM seq MATCH_RECOGNIZE (
+                ORDER BY id
+                MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS mno
+                ALL ROWS PER MATCH WITH UNMATCHED ROWS
+                PATTERN (PERMUTE(A, B))
+                DEFINE A AS kind = 'a', B AS kind = 'b'
+            )
+            ORDER BY id
+            """,
+        )
+        assert [row["cls"] for row in r_unm] == ["B", "A", None, "A", "B"], r_unm
+        assert [row["mno"] for row in r_unm] == [1, 1, None, 2, 2], r_unm
+
+        # Reluctant +? quantifier + anchors ^ and $ + SKIP TO NEXT ROW
+        r_rel = run_json(
+            exe,
+            """
+            WITH s AS (
+                SELECT 1 AS k, 1 AS x UNION ALL
+                SELECT 2 AS k, 2 AS x UNION ALL
+                SELECT 3 AS k, 3 AS x UNION ALL
+                SELECT 4 AS k, 4 AS x
+            )
+            SELECT s_k, e_k, cnt, mno
+            FROM s MATCH_RECOGNIZE (
+                ORDER BY k
+                MEASURES FIRST(P.k) AS s_k, LAST(Q.k) AS e_k, count(*) AS cnt, MATCH_NUMBER() AS mno
+                ONE ROW PER MATCH
+                AFTER MATCH SKIP TO NEXT ROW
+                PATTERN (^ P+? Q+ $ | P+? Q)
+                DEFINE P AS x > 0, Q AS x > 0
+            )
+            ORDER BY mno
+            """,
+        )
+        assert r_rel[0] == {"s_k": 1, "e_k": 4, "cnt": 4, "mno": 1}, r_rel
+
+        # 13d. MATCH_RECOGNIZE combined with volatile watch_loadavg stream + sparkline
+        r_mr_proc = run_json(
+            exe,
+            """
+            SELECT * FROM watch_loadavg(0.01, 4) MATCH_RECOGNIZE (
+                ORDER BY sample_no
+                MEASURES
+                    FIRST(S.sample_no) AS s1,
+                    LAST(S.sample_no) AS sN,
+                    count(*) AS n_samples,
+                    sparkline(S.one) AS load_spark,
+                    median(S.one) AS med_one
+                ONE ROW PER MATCH
+                PATTERN (^ S+ $)
+                DEFINE S AS sample_no >= 1
+            )
+            """,
+        )
+        assert len(r_mr_proc) == 1 and r_mr_proc[0]["s1"] == 1 and r_mr_proc[0]["sN"] == 4 and r_mr_proc[0]["n_samples"] == 4, r_mr_proc
+        assert len(r_mr_proc[0]["load_spark"]) == 4, r_mr_proc
+
+        # 13e. Surprise visual & statistical functions (sparkline, bar, median, percentile_cont, stddev, variance)
+        r_vis = run_json(
+            exe,
+            """
+            WITH nums AS (
+                SELECT 1 AS x, 0 AS v UNION ALL
+                SELECT 2 AS x, 50 AS v UNION ALL
+                SELECT 3 AS x, 100 AS v UNION ALL
+                SELECT 4 AS x, 50 AS v
+            )
+            SELECT
+                sparkline(v) AS sp,
+                median(v) AS med,
+                percentile_cont(v, 0.75) AS p75,
+                round(stddev_pop(v), 2) AS sd_pop,
+                round(var_pop(v), 1) AS v_pop,
+                bar(10, 20, 4) AS half_bar
+            FROM nums
+            """,
+        )
+        assert len(r_vis) == 1, r_vis
+        assert r_vis[0]["sp"] == "▁▅█▅", r_vis
+        assert r_vis[0]["med"] == 50.0 and r_vis[0]["p75"] == 62.5, r_vis
+        assert r_vis[0]["half_bar"] == "██", r_vis
+
+        r_win_sp = run_json(
+            exe,
+            """
+            WITH pts AS (SELECT 1 AS k, 10 AS v UNION ALL SELECT 2 AS k, 30 AS v UNION ALL SELECT 3 AS k, 20 AS v)
+            SELECT k, sparkline(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sp
+            FROM pts ORDER BY k
+            """,
+        )
+        assert r_win_sp == [
+            {"k": 1, "sp": "▄"},
+            {"k": 2, "sp": "▁█"},
+            {"k": 3, "sp": "▁█▅"},
+        ], r_win_sp
+
+        # 13f. CLI --watch SEC --count N
+        out_w, err_w = run_sqlsh(exe, ["--watch", "0.01", "--count", "3", "-F", "csv", "-c", "SELECT sample_no FROM watch_loadavg(0, 1)"])
+        assert out_w.count("-- watch #") == 3, (out_w, err_w)
+
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0
 
