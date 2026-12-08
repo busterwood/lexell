@@ -198,20 +198,20 @@ def make_lexdb_olap_chart(theme_name: str) -> str:
             22, 84, 388, 278,
             "Warm Cache (seconds, lower is better)",
             [
-                ("TPC-H SF1 (22q)", 3.11, 9.23, "2.96× faster", 12.2),
-                ("ClickBench 1M (43q)", 4.21, 11.40, "2.71× faster", 12.2),
-                ("35 Analytic (1M)", 3.25, 4.77, "1.70× geomean", 12.2),
-                ("JSONBench 1M (5q, 1c)", 0.88, 1.98, "2.26× faster", 12.2),
+                ("TPC-H SF1 (22q)", 3.15, 8.93, "2.83× faster", 12.2),
+                ("ClickBench 1M (43q)", 4.36, 11.47, "2.63× faster", 12.2),
+                ("35 Analytic (1M)", 3.40, 4.86, "1.64× geomean", 12.2),
+                ("JSONBench 1M (5q, 1c)", 0.84, 1.98, "2.37× faster", 12.2),
             ],
         ),
         (
             430, 84, 388, 278,
             "True Disk-Cold (drop_caches=3 per trial)",
             [
-                ("TPC-H SF1 (22q)", 12.48, 39.86, "3.19× faster", 42.0),
-                ("ClickBench 1M (43q)", 18.97, 21.83, "1.15× faster", 42.0),
-                ("Social Graph (11q, 1c)", 0.88, 8.15, "9.31× faster", 42.0),
-                ("JSONBench 1M (5q, 1c)", 2.79, 21.21, "7.60× faster", 42.0),
+                ("TPC-H SF1 (22q)", 13.53, 39.86, "2.95× faster", 42.0),
+                ("ClickBench 1M (43q)", 19.83, 21.83, "1.10× faster", 42.0),
+                ("Social Graph (11q, 1c)", 0.84, 8.15, "9.68× faster", 42.0),
+                ("JSONBench 1M (5q, 1c)", 3.20, 21.21, "6.62× faster", 42.0),
             ],
         ),
     ]
@@ -250,9 +250,9 @@ def make_lexdb_oltp_chart(theme_name: str) -> str:
             22, 84, 388, 222,
             "Durable Updates (pgbench, commits/s)",
             [
-                ("1 client", 3.98, 1.61, "2.48×", 72.0),
-                ("8 clients", 18.09, 6.72, "2.69×", 72.0),
-                ("32 clients", 66.68, 25.04, "2.66×", 72.0),
+                ("1 client", 4.06, 1.50, "2.71×", 72.0),
+                ("8 clients", 17.57, 6.54, "2.69×", 72.0),
+                ("32 clients", 65.25, 23.41, "2.79×", 72.0),
             ],
             lambda v: f"{v:.1f}k/s",
         ),
@@ -260,9 +260,9 @@ def make_lexdb_oltp_chart(theme_name: str) -> str:
             430, 84, 388, 222,
             "Point Selects (1c & 3-Replica 32c, ops/s)",
             [
-                ("pgbench 1c (1 proc)", 82.8, 64.3, "1.29×", 520.0),
-                ("pgbench 32c (3 rep)", 477.2, 321.3, "1.49×", 520.0),
-                ("sysbench 32c (3 rep)", 431.3, 334.1, "1.29×", 520.0),
+                ("pgbench 1c (1 proc)", 81.6, 64.3, "1.27×", 520.0),
+                ("pgbench 32c (3 rep)", 470.8, 325.1, "1.45×", 520.0),
+                ("sysbench 32c (3 rep)", 424.7, 334.1, "1.27×", 520.0),
             ],
             lambda v: f"{v:.1f}k/s",
         ),
@@ -301,10 +301,10 @@ def make_lexdb_graph_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "Social Graph 11q (1.1M edges, ms)", size=12.5, fill=t["title"], weight="600"))
     social = [
-        ("LexDB (#1)", 487.6, t["lex"], "1.0×"),
-        ("DuckDB + DuckPGQ", 962.2, t["peer2"], "1.97×"),
-        ("Kùzu 0.11.3", 1367.4, t["peer3"], "2.80×"),
-        ("PostgreSQL 18", 5660.5, t["peer1"], "11.6×"),
+        ("LexDB (#1)", 451.2, t["lex"], "1.0×"),
+        ("DuckDB + DuckPGQ", 962.2, t["peer2"], "2.13×"),
+        ("Kùzu 0.11.3", 1367.4, t["peer3"], "3.03×"),
+        ("PostgreSQL 18", 5660.5, t["peer1"], "12.5×"),
     ]
     bar_x = px + 130
     bar_w = pw - 216
@@ -324,10 +324,10 @@ def make_lexdb_graph_chart(theme_name: str) -> str:
     parts.append(text_el(px + 14, py + 22, "LDBC LSQB SF1 (22.2M edges, seconds)", size=12.5, fill=t["title"], weight="600"))
     lsqb = [
         ("DuckPGQ (+FK, mem)", 4.56, t["peer2"], "in-mem"),
-        ("LexDB (#1 disk DB)", 8.63, t["lex"], "1.0×"),
+        ("LexDB (#1 disk DB)", 7.13, t["lex"], "1.0×"),
         ("PG 18 (8/9, Q9 T/O)", 98.10, t["peer1"], "8/9"),
-        ("Kùzu 0.11.3", 104.96, t["peer3"], "12.2×"),
-        ("Neo4j 5.26 CE", 156.04, t["peer4"], "18.1×"),
+        ("Kùzu 0.11.3", 104.96, t["peer3"], "14.7×"),
+        ("Neo4j 5.26 CE", 156.04, t["peer4"], "21.9×"),
     ]
     bar_x = px + 132
     bar_w = pw - 220
@@ -348,15 +348,15 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 840, 458
     rows = [
-        ("TPC-H SF1 (Disk-Cold, 22q)", 3.19, "12.48 s vs 39.86 s · 18/22 faster", t["lex_cold"]),
-        ("TPC-H SF1 (Warm, 22q)", 2.96, "3.11 s vs 9.23 s · 3.37× less CPU", t["lex"]),
-        ("ClickBench 1M (Warm, 43q)", 2.71, "4.21 s vs 11.40 s · 43/43 faster", t["lex"]),
-        ("Durable OLTP Updates (32c)", 2.66, "66.7k/s vs 25.0k/s · 0.42 ms p50", t["lex"]),
-        ("Bulk \\copy Load (10M rows)", 2.52, "3.18 s vs 8.01 s · 2.1 GB RSS", t["lex"]),
-        ("JSONBench 1M (Warm, 5q, 1 core)", 2.32, "0.85 s vs 1.98 s · 5/5 faster · cold 7.60×", t["lex"]),
-        ("JSON Output (TPC-H, 10q, 1 core)", 1.92, "geomean · 9/10 faster · bulk 3.9–5.0×", t["lex"]),
-        ("OLTP Selects (32c, 3 replicas)", 1.49, "475–480k/s vs 321.3k/s · 0.17 ms lag", t["lex"]),
-        ("ClickBench 1M (Disk-Cold, 43q)", 1.15, "18.97 s vs 21.83 s · 26/43 faster", t["lex_cold"]),
+        ("TPC-H SF1 (Disk-Cold, 22q)", 2.95, "13.53 s vs 39.86 s · parallel cold I/O", t["lex_cold"]),
+        ("TPC-H SF1 (Warm, 22q)", 2.83, "3.15 s vs 8.93 s · 3.24× less CPU", t["lex"]),
+        ("Durable OLTP Updates (32c)", 2.79, "65.2k/s vs 23.4k/s · 0.41 ms p50", t["lex"]),
+        ("ClickBench 1M (Warm, 43q)", 2.63, "4.36 s vs 11.47 s · 43/43 faster", t["lex"]),
+        ("JSONBench 1M (Warm, 5q, 1 core)", 2.37, "0.84 s vs 1.98 s · 5/5 faster · cold 6.62×", t["lex"]),
+        ("Bulk \\copy Load (10M rows)", 2.16, "3.53 s vs 7.64 s · 2.1 GB RSS", t["lex"]),
+        ("JSON Output (TPC-H, 10q, 1 core)", 1.96, "0.51× geomean · 9/10 level/ahead · bulk 4.1–5.0×", t["lex"]),
+        ("OLTP Selects (32c, 3 replicas)", 1.45, "470–472k/s vs 325.1k/s · 0.18 ms lag", t["lex"]),
+        ("ClickBench 1M (Disk-Cold, 43q)", 1.10, "19.83 s vs 21.83 s · parallel read-ahead", t["lex_cold"]),
     ]
     max_val = 3.5
     left = 205
@@ -394,7 +394,7 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
     by = 414
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Property Graphs (1 core):", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(174, by + 18, "Social 11q: 11.6× PG 18 (488 ms, #1 vs DuckPGQ & Kùzu) · LDBC LSQB SF1: 8.63 s (#1 disk-backed DB, 12.2× Kùzu)", size=11, fill=t["label"], weight="500"))
+    parts.append(text_el(174, by + 18, "Social 11q: 12.5× PG 18 (451 ms, #1 vs DuckPGQ & Kùzu) · LDBC LSQB SF1: 7.13 s (#1 disk-backed DB, 14.7× Kùzu)", size=11, fill=t["label"], weight="500"))
 
     return svg_wrap(w, h, "\n".join(parts), t)
 
@@ -403,9 +403,9 @@ def make_lexdb_mv_skip_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 840, 354
     parts = [
-        text_el(22, 30, "Incremental Materialized Views & Data Skipping Indexes (1M Rows)", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Fixed 3.8 GHz (4 cores) — lower is better · Unmodified base-table queries transparently rewritten or block-pruned", size=11.5, fill=t["sub"]),
-        draw_legend([("LexDB FAST / Skip Index", t["lex"]), ("LexDB MV Query Rewrite", t["lex_cold"]), ("PG 18 REFRESH (4p) / Baseline", t["peer1"])], 22, 70, t),
+        text_el(22, 30, "Incremental Materialized Views & Transparent Query Rewrite (1M Rows)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Fixed 3.8 GHz (4 cores) — lower is better · Unmodified base-table queries transparently rewritten and updated in O(Δ)", size=11.5, fill=t["sub"]),
+        draw_legend([("LexDB FAST Update", t["lex"]), ("LexDB MV Query Rewrite", t["lex_cold"]), ("PG 18 REFRESH (4p) / Base Query", t["peer1"])], 22, 70, t),
     ]
 
     # Left panel: Incremental FAST update vs PG 18 4-proc REFRESH (ms, shared scale)
@@ -413,10 +413,10 @@ def make_lexdb_mv_skip_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "1-Row Live Update: LexDB FAST vs PG REFRESH", size=12, fill=t["title"], weight="600"))
     left_rows = [
-        ("Grouped MV", 0.50, 58.9, "118× faster"),
-        ("3-Level DAG", 0.45, 133.9, "298× faster"),
-        ("4 Analytic MVs", 4.73, 243.2, "51× faster"),
-        ("HLL++ / t-digest", 0.49, 359.7, "734× faster"),
+        ("Grouped MV", 0.83, 60.6, "73× faster"),
+        ("3-Level DAG", 0.50, 152.7, "305× faster"),
+        ("4 Analytic MVs", 4.53, 236.3, "52× faster"),
+        ("HLL++ / t-digest", 0.47, 415.6, "884× faster"),
     ]
     bar_x = px + 118
     bar_w = pw - 196
@@ -424,8 +424,8 @@ def make_lexdb_mv_skip_chart(theme_name: str) -> str:
     for label, lv, pv, badge in left_rows:
         parts.append(text_el(bar_x - 10, ry + 12, label, size=11, fill=t["label"], weight="600", anchor="end"))
         parts.append(text_el(bar_x - 10, ry + 25, badge, size=10, fill=t["badge_fg"], weight="600", anchor="end"))
-        lw = max(4.0, (lv / 375.0) * bar_w)
-        pw_bar = max(4.0, (pv / 375.0) * bar_w)
+        lw = max(4.0, (lv / 435.0) * bar_w)
+        pw_bar = max(4.0, (pv / 435.0) * bar_w)
         parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="12" rx="3" fill="{t["lex"]}"/>')
         parts.append(text_el(bar_x + lw + 6, ry + 10, f"{lv:.2f} ms", size=10.5, fill=t["val"], weight="700"))
         parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+16:.1f}" width="{pw_bar:.1f}" height="12" rx="3" fill="{t["peer1"]}"/>')
@@ -435,12 +435,12 @@ def make_lexdb_mv_skip_chart(theme_name: str) -> str:
     # Right panel: Query latency Before vs After (per-row normalized to baseline = 100%)
     px, py, pw, ph = 430, 84, 388, 250
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
-    parts.append(text_el(px + 14, py + 22, "Query Latency: Baseline vs MV / Skip Index", size=12, fill=t["title"], weight="600"))
+    parts.append(text_el(px + 14, py + 22, "Query Latency: Baseline Scan vs MV Rewrite", size=12, fill=t["title"], weight="600"))
     right_rows = [
-        ("Sketch MV rewrite", 0.55, 228.5, "415× faster", t["lex_cold"]),
-        ("Grouped MV rewrite", 0.18, 9.54, "53× faster", t["lex_cold"]),
-        ("CB q19 (Bloom)", 8.77, 57.3, "6.53× faster", t["lex"]),
-        ("CB q22 (ngrambf)", 40.34, 82.9, "2.05× faster", t["lex"]),
+        ("Sketch MV rewrite", 0.52, 219.5, "422× faster", t["lex_cold"]),
+        ("Grouped MV rewrite", 0.21, 8.74, "42× faster", t["lex_cold"]),
+        ("CB q27 (counter MV)", 0.52, 131.1, "252× faster", t["lex"]),
+        ("CB q8 (region MV)", 2.92, 70.8, "24× faster", t["lex"]),
     ]
     bar_x = px + 132
     bar_w = pw - 210
@@ -1105,8 +1105,8 @@ def make_lexdb_jsonbench_chart(theme_name: str) -> str:
         draw_legend([("LexDB", t["lex"]), ("LexDB compressed", t["lex_cold"]), ("PostgreSQL 1 core", t["peer1"]), ("PostgreSQL 4 proc", t["peer2"])], 22, 70, t),
     ]
     panels = [
-        (22, "Warm cache", [("1M documents", [0.853, 0.795, 2.284, 1.976]), ("10M documents", [9.40, 8.60, 23.37, 16.36])]),
-        (430, "Disk-cold (page cache dropped before every run)", [("1M documents", [2.79, 2.25, 21.56, 21.21]), ("10M documents", [29.33, 24.29, 218.53, 179.02])]),
+        (22, "Warm cache", [("1M documents", [0.835, 0.774, 2.284, 1.976]), ("10M documents", [9.33, 8.43, 23.37, 16.36])]),
+        (430, "Disk-cold (page cache dropped before every run)", [("1M documents", [3.20, 2.23, 21.56, 21.21]), ("10M documents", [32.69, 24.10, 218.53, 179.02])]),
     ]
     cols = [t["lex"], t["lex_cold"], t["peer1"], t["peer2"]]
     for px, ptitle, groups in panels:
@@ -1141,11 +1141,11 @@ def make_lexdb_jsonout_chart(theme_name: str) -> str:
     ]
     panels = [
         (22, "API pages (customers 1000–1009, one day)", [
-            ("q1 row as JSON", 0.5, 1.4), ("q3 flat object", 1.2, 2.7), ("q5 order + lines", 1.6, 2.7),
-            ("q7 cust→order→line", 2.1, 2.8), ("q9 one array", 0.6, 1.3)]),
+            ("q1 row as JSON", 0.6, 1.4), ("q3 flat object", 1.1, 2.7), ("q5 order + lines", 1.6, 2.7),
+            ("q7 cust→order→line", 2.1, 2.8), ("q9 one array", 0.5, 1.3)]),
         (430, "Bulk exports (thousands of documents)", [
-            ("q2 row as JSONB", 88.0, 439.0), ("q4 flat object", 168.0, 656.9), ("q6 order + lines", 162.4, 220.2),
-            ("q8 cust→order→line", 707.6, 730.6), ("q10 one array", 162.6, 133.9)]),
+            ("q2 row as JSONB", 89.2, 450.2), ("q4 flat object", 167.5, 683.0), ("q6 order + lines", 166.0, 219.8),
+            ("q8 cust→order→line", 736.9, 726.5), ("q10 one array", 188.4, 169.1)]),
     ]
     for px, ptitle, rows in panels:
         py, pw, ph = 84, 388, 244
