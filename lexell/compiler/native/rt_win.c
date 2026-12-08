@@ -4315,6 +4315,7 @@ static int rt_net_init(void) {
 /* Winsock's errors as errno's */
 static int rt_wsa(int e) {
     switch (e) {
+    case 0: return 0;
     case 10004: return 4;        /* WSAEINTR */
     case 10013: return 13;       /* WSAEACCES */
     case 10014: return 14;       /* WSAEFAULT */
@@ -4489,7 +4490,9 @@ int64_t lxllib_net_connect(int64_t fam, const uint8_t* a, int64_t port, int64_t*
             return -(int64_t)rt_wsa(e);
         }
     }
-    return rt_net_adopt(s);
+    int64_t fd = rt_net_adopt(s);
+    if (fd >= 0 && *pending) rt_fds[fd].extra = (void*)1;
+    return fd;
 }
 int64_t lxllib_net_accept(int64_t fd) {
     SOCKET s = rt_net_h(fd);
@@ -4567,6 +4570,7 @@ int64_t lxllib_net_write(int64_t fd, const void* b, int64_t n) {
 int64_t lxllib_net_addr(int64_t fd, int64_t peer, uint8_t* out) {
     SOCKET s = rt_net_h(fd);
     if (!s) return -9;
+    if (peer && rt_fds[fd].extra) return -107;           /* ENOTCONN: async connect still pending */
     unsigned char ss[128];
     int n = sizeof ss;
     int r = peer ? getpeername(s, ss, &n) : rt_wsa_getsockname(s, ss, &n);
@@ -4591,7 +4595,23 @@ int64_t lxllib_net_soerror(int64_t fd) {
     if (!s) return 9;
     int v = 0, n = sizeof v;
     if (rt_wsa_getsockopt(s, SOL_SOCKET_W, SO_ERROR_W, (char*)&v, &n) != 0) return rt_wsa(WSAGetLastError());
-    return rt_wsa(v);
+    if (v != 0) return rt_wsa(v);
+    if (rt_fds[fd].extra) {
+        rt_fdset wr, ex;
+        memset(&wr, 0, sizeof wr);
+        memset(&ex, 0, sizeof ex);
+        wr.count = 1; wr.fds[0] = s;
+        ex.count = 1; ex.fds[0] = s;
+        rt_timeval tv = {0, 0};
+        int r = select(0, 0, &wr, &ex, &tv);
+        if (r > 0 && ex.count > 0) {
+            v = 0; n = sizeof v;
+            if (rt_wsa_getsockopt(s, SOL_SOCKET_W, SO_ERROR_W, (char*)&v, &n) == 0 && v != 0) return rt_wsa(v);
+            return 111;
+        }
+        if (r > 0 && wr.count > 0) rt_fds[fd].extra = 0;
+    }
+    return 0;
 }
 int64_t lxllib_net_keepalive(int64_t fd, int64_t on, int64_t idle, int64_t intvl, int64_t cnt) {
     (void)idle; (void)intvl; (void)cnt;
