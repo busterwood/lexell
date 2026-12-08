@@ -120,7 +120,7 @@ by the server in practice, so the cost stays linear in the reply size.
 |---|---|---|
 | NUMBER, FLOAT, INTEGER | `Dec` (Decimal), `int` when integral and in range | base-100 digits, exact both ways; 1 to 40 digits on the wire, Decimal holds 38 (E_INEXACT beyond); exponent range 1e-130 to 1e125 |
 | BINARY_FLOAT, BINARY_DOUBLE | `Float` | sign-flipped IEEE bytes, exact |
-| VARCHAR2, CHAR, LONG | `Text` | the database character set must be AL32UTF8 (873); other sets are refused at connect |
+| VARCHAR2, CHAR, LONG | `Text` | AL32UTF8 (873) on the wire; the server converts from the database character set |
 | NVARCHAR2, NCHAR | `Text` | UTF-16BE (AL16UTF16, 2000) on the wire; strict decode |
 | CLOB, NCLOB | `Text` | O4; fetched as LONG through a define, like python-oracledb's `fetch_lobs=False` |
 | RAW, LONG RAW, BLOB (O4) | `Bytes` | |
@@ -194,8 +194,7 @@ round trips sized by bytes"). `masked()` hides the password.
 
 ## Out of scope
 
-Native Network Encryption and checksumming; character sets other than
-AL32UTF8 for the database character set; Oracle client wallets (`cwallet.sso`;
+Native Network Encryption and checksumming; Oracle client wallets (`cwallet.sso`;
 PEM files work through `tls`); `tnsnames.ora` lookup.
 
 ## Language gaps
