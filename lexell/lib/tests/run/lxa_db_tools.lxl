@@ -1,0 +1,196 @@
+// lxa_db: tool schemas (required timeout_ms & limit), explicit open/query/
+// status/close lifecycle, read-only enforcement, read-write opt-in, agent
+// single-turn chaining, and TUI table visualization (wide + narrow fallback).
+// needs: sqlite3
+// expect: missing timeout_ms: missing argument timeout_ms
+// expect: missing limit: missing argument limit
+// expect: query before open: true
+// expect: status initial: closed
+// expect: open ok: true
+// expect: query ok: 2 rows
+// expect: ro blocked insert: true
+// expect: ro blocked attach: true
+// expect: ro blocked pragma: true
+// expect: pragma readonly ok: true
+// expect: limit trunc: true
+// expect: timeout enforced: true
+// expect: status open count: 3
+// expect: close ok: true
+// expect: rw insert ok: true
+// expect: agent turn ok: true
+// expect: summary tally: ran 1 query
+// expect: detailed wide border: true
+// expect: detailed narrow fallback: true
+import "../support/lxarun" as h
+import "../support/tuitest" as t
+import "../../../cmd/lxa_agent"
+import "../../../cmd/lxa_config"
+import "../../../cmd/lxa_core"
+import "../../../cmd/lxa_db"
+import "../../../cmd/lxa_store"
+import "../../../cmd/lxa_tools"
+import "../../../cmd/lxa_view"
+import "fs"
+import "io"
+import "os"
+import "sqlite"
+import "strings"
+import "tui"
+
+fn views(xs: &[]str): []&str {
+    var out: []&str = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
+
+fn main() {
+    let base = fs.join(&os.tempDir(), &$"lxa-db-tools-{os.pid()}")
+    fs.mkdirAll(&base).unwrap()
+    let roPath = fs.join(&base, "ro.db")
+    let rwPath = fs.join(&base, "rw.db")
+
+    // Seed both SQLite databases.
+    let s1 = sqlite.open(&roPath).unwrap()
+    s1.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, price TEXT); " +
+            "INSERT INTO items VALUES (1, 'alpha', '10.50'), (2, 'beta|pipe', NULL), (3, 'gamma', '25.00');").unwrap()
+    s1.close().unwrap()
+
+    let s2 = sqlite.open(&rwPath).unwrap()
+    s2.exec("CREATE TABLE log(id INTEGER PRIMARY KEY, msg TEXT);").unwrap()
+    s2.close().unwrap()
+
+    // 1. Tool schema checks: timeout_ms and limit are required.
+    println("missing timeout_ms: " + lxa_tools.check("db_query", `{"connection":"ro","sql":"SELECT 1","limit":10}`).unwrapErr())
+    println("missing limit: " + lxa_tools.check("db_query", `{"connection":"ro","sql":"SELECT 1","timeout_ms":1000}`).unwrapErr())
+
+    let cfgYaml = "providers:\n" +
+        "  test:\n" +
+        "    api: chat\n" +
+        "    base_url: http://127.0.0.1:9/v1\n" +
+        "    api_key: dummy\n" +
+        "    models: { m: { context: 200000 } }\n" +
+        "model: test/m\n" +
+        "databases:\n" +
+        "  ro:\n" +
+        "    type: sqlite\n" +
+        "    description: Read-only catalog\n" +
+        "    path: " + roPath + "\n" +
+        "    max_rows: 2\n" +
+        "    max_timeout_ms: 5000\n" +
+        "  rw:\n" +
+        "    type: sqlite\n" +
+        "    description: Writable log\n" +
+        "    path: " + rwPath + "\n" +
+        "    read_only: false\n"
+
+    let cfg = lxa_config.parseText(&cfgYaml).unwrap()
+    let mgr = lxa_db.newManager()
+
+    // 2. Query before open fails; status shows closed.
+    let q0 = lxa_db.query(&mgr, &cfg, "ro", "SELECT id FROM items", 2000, 10)
+    println($"query before open: {q0.isError && strings.contains(&q0.output, "not open")}")
+
+    let st0 = lxa_db.status(&mgr, &cfg, &base, "ro")
+    println("status initial: " + (if !st0.isError && strings.contains(&st0.output, "| closed |") { "closed" } else { st0.output.clone() }))
+
+    // 3. Explicit open + multiple queries + read-only guards + limit + timeout.
+    let op = lxa_db.openConn(&mgr, &cfg, &base, "ro")
+    println($"open ok: {!op.isError && strings.contains(&op.output, "opened connection 'ro'")}")
+
+    let q1 = lxa_db.query(&mgr, &cfg, "ro", "SELECT id, name, price FROM items ORDER BY id", 2000, 2)
+    let q1Ok = !q1.isError && strings.contains(&q1.output, "| alpha |") && strings.contains(&q1.output, "| beta\\|pipe |") && strings.contains(&q1.output, "| _NULL_ |")
+    println("query ok: " + (if q1Ok { "2 rows" } else { q1.output.clone() }))
+
+    let ins = lxa_db.query(&mgr, &cfg, "ro", "INSERT INTO items VALUES (4, 'x', '1.00')", 2000, 10)
+    println($"ro blocked insert: {ins.isError && strings.contains(&ins.output, "read-only")}")
+
+    let att = lxa_db.query(&mgr, &cfg, "ro", "ATTACH DATABASE ':memory:' AS extra", 2000, 10)
+    println($"ro blocked attach: {att.isError && strings.contains(&att.output, "ATTACH")}")
+
+    let prw = lxa_db.query(&mgr, &cfg, "ro", "PRAGMA query_only = OFF", 2000, 10)
+    println($"ro blocked pragma: {prw.isError && strings.contains(&prw.output, "PRAGMA")}")
+
+    let pro = lxa_db.query(&mgr, &cfg, "ro", "PRAGMA table_info('items')", 2000, 10)
+    println($"pragma readonly ok: {!pro.isError && strings.contains(&pro.output, "| name |")}")
+
+    // 3 rows exist, limit=5 requested, max_rows=2 in config -> clamped & truncated.
+    let qlim = lxa_db.query(&mgr, &cfg, "ro", "SELECT id FROM items ORDER BY id", 2000, 5)
+    println($"limit trunc: {!qlim.isError && strings.contains(&qlim.output, "truncated at limit 2")}")
+
+    // Timeout enforcement via slow recursive CTE on SQLite.
+    let qto = lxa_db.query(&mgr, &cfg, "ro",
+        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 10000000) SELECT count(*) FROM r",
+        15, 10)
+    println($"timeout enforced: {qto.isError && strings.contains(&qto.output, "timed out")}")
+
+    let st1 = lxa_db.status(&mgr, &cfg, &base, "ro")
+    println($"status open count: {if strings.contains(&st1.output, "| open |") && strings.contains(&st1.output, "| 3 |") { 3 } else { 0 }}")
+
+    let cl = lxa_db.closeConn(&mgr, &cfg, "ro")
+    println($"close ok: {!cl.isError && strings.contains(&cl.output, "closed connection 'ro'")}")
+
+    // 4. Read-write database allows INSERT and subsequent SELECT on same open connection.
+    let _op2 = lxa_db.openConn(&mgr, &cfg, &base, "rw")
+    let w1 = lxa_db.query(&mgr, &cfg, "rw", "INSERT INTO log(msg) VALUES ('hello')", 2000, 10)
+    let w2 = lxa_db.query(&mgr, &cfg, "rw", "SELECT msg FROM log", 2000, 10)
+    println($"rw insert ok: {!w1.isError && !w2.isError && strings.contains(&w2.output, "hello")}")
+    mgr.closeAll()
+
+    // 5. Full agent loop: single turn chains db_open -> db_query -> db_status -> db_close cleanly.
+    let script = `{"agents": {"build": [` +
+        `{"calls": [` +
+        `{"name": "db_open", "args": {"connection": "ro"}}, ` +
+        `{"name": "db_query", "args": {"connection": "ro", "sql": "SELECT id, name FROM items ORDER BY id", "timeout_ms": 3000, "limit": 2}}, ` +
+        `{"name": "db_status", "args": {"connection": "ro"}}, ` +
+        `{"name": "db_close", "args": {"connection": "ro"}}` +
+        `]}, ` +
+        `{"text": "Found alpha and beta."}` +
+        `]}}`
+    let env = h.setup(&script, &cfgYaml)
+    let mainId = lxa_agent.startMain(&env.st, &env.cfg, env.session, &base, "build", "test/m", "check ro").unwrap()
+    let rt = h.runtime(&env, h.options(&env))
+    let _res = lxa_agent.run(rt).unwrap()
+    let entries = env.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
+        return lxa_store.rangeEntries(db, mainId, 0, 200)
+    }).unwrap()
+    var sawAlpha = false
+    var sawOpenState = false
+    var sawClosed = false
+    for en in &entries {
+        match &en.part {
+            lxa_core.Part.ToolResult(_, out, isErr) {
+                if !isErr && strings.contains(out, "| alpha |") { sawAlpha = true }
+                if !isErr && strings.contains(out, "| open |") { sawOpenState = true }
+                if !isErr && strings.contains(out, "closed connection 'ro'") { sawClosed = true }
+            }
+            else {}
+        }
+    }
+    println($"agent turn ok: {sawAlpha && sawOpenState && sawClosed}")
+
+    // 6. TUI visualization: summary tally + wide table + narrow fallback.
+    let th = t.theme()
+    var tvSum = lxa_view.newTranscript(&th, th.accent, lxa_view.SUMMARY)
+    for en in &entries { tvSum.add(en) }
+    var sumLines: []str = []
+    for i in 0..tvSum.count() {
+        for l in tvSum.render(i, 80, lxa_view.SUMMARY) { append(mut &sumLines, l.text()) }
+    }
+    let sumText = strings.join(&views(&sumLines), "\n")
+    println("summary tally: " + (if strings.contains(&sumText, "ran 1 query") { "ran 1 query" } else { sumText }))
+
+    var tvDet = lxa_view.newTranscript(&th, th.accent, lxa_view.DETAILED)
+    for en in &entries { tvDet.add(en) }
+    var wideLines: []str = []
+    var narrowLines: []str = []
+    for i in 0..tvDet.count() {
+        for l in tvDet.render(i, 80, lxa_view.DETAILED) { append(mut &wideLines, l.text()) }
+        for l in tvDet.render(i, 12, lxa_view.DETAILED) { append(mut &narrowLines, l.text()) }
+    }
+    let wideText = strings.join(&views(&wideLines), "\n")
+    let narrowText = strings.join(&views(&narrowLines), "\n")
+    println($"detailed wide border: {strings.contains(&wideText, "│") && strings.contains(&wideText, "─┼─")}")
+    println($"detailed narrow fallback: {strings.contains(&narrowText, "id: 1")}")
+
+    let _rm = fs.removeAll(&base)
+}

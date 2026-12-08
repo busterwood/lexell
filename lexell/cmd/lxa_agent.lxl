@@ -41,6 +41,7 @@ import "./lxa_provider"
 import "./lxa_script"
 import "./lxa_jobs"
 import "./lxa_log"
+import "./lxa_db"
 import "fs"
 
 // Limits (decision R12).
@@ -113,17 +114,19 @@ pub type Runtime = record {
     pub bus: lxa_bus.Bus
     reg: task.Shared[Reg]
     jobs: lxa_jobs.Jobs
+    pub dbs: lxa_db.DbManager
 }
 
 pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts: Options): Runtime {
     let paused = opts.paused
     return Runtime{store: st.share(), bus: bus.share(), reg: task.shared(Reg{opts: opts, cfg: cfg, active: [], waiting: [],
         deadlocked: [], stops: [], pokes: [], wake: [], waiters: [], asks: [], nextAsk: 1, stopping: false, paused: paused,
-        keys: [], refreshing: false, hb: [], stopped: [], jobStarts: [], jobStops: [], jobDone: [], sizes: []}), jobs: lxa_jobs.newJobs()}
+        keys: [], refreshing: false, hb: [], stopped: [], jobStarts: [], jobStops: [], jobDone: [], sizes: []}),
+        jobs: lxa_jobs.newJobs(), dbs: lxa_db.newManager()}
 }
 
 pub fn (rt: &Runtime) share(): Runtime {
-    return Runtime{store: rt.store.share(), bus: rt.bus.share(), reg: rt.reg.share(), jobs: rt.jobs.share()}
+    return Runtime{store: rt.store.share(), bus: rt.bus.share(), reg: rt.reg.share(), jobs: rt.jobs.share(), dbs: rt.dbs.share()}
 }
 
 // ---- the config: read at each request, swapped by a reload
@@ -488,6 +491,7 @@ pub fn run(rt: Runtime): Result[str, str] {
         // Quitting, or lxa run with every agent idle: the jobs stop.
         jobFs = []
     })
+    rt.dbs.closeAll()
     let _r5 = rt.store.releaseSession(o.session, pid)
     return Ok(rt.summary())
 }
@@ -737,7 +741,7 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
                 }
                 continue
             }
-            if lxa_core.isShellTool(&c.name) || c.name == "send" {
+            if lxa_core.isShellTool(&c.name) || c.name == "send" || c.name == "db_open" || c.name == "db_query" || c.name == "db_close" {
                 let _r9 = try commitOut(db, agent, &c, &lxa_tools.fail(STOPPED_RUNNING), "interrupted", ir)
                 append(mut &settled, c.entry)
                 continue
@@ -1743,9 +1747,23 @@ fn commitTool(st: &lxa_store.Store, bus: &lxa_bus.Bus, agent: int, c: &Call, o: 
             id = st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] { return commitOut(db, agent, c, &fail, "error", ir) }).unwrapOr(0)
         }
     }
-    bus.publish(lxa_core.Event.ToolFinished{agent: agent, call: c.id.clone(), ok: !o.isError, summary: firstLine(&o.output)})
+    let sum = if !o.isError && (c.name == "db_query" || c.name == "db_status") {
+        lastNonEmptyLine(&o.output)
+    } else {
+        firstLine(&o.output).clone()
+    }
+    bus.publish(lxa_core.Event.ToolFinished{agent: agent, call: c.id.clone(), ok: !o.isError, summary: sum})
     if id > 0 { bus.publish(lxa_core.Event.EntryAdded{agent: agent, entry: id}) }
     return id
+}
+
+fn lastNonEmptyLine(s: &str): str {
+    var last = ""
+    for l in strings.split(s, "\n") {
+        let t = strings.trim(l)
+        if len(t) > 0 { last = t.clone() }
+    }
+    return last
 }
 
 // ---- undo, redo and the timeline (design 10)
@@ -1950,6 +1968,38 @@ fn bashTask(b: BashJob): int {
         else if c.name == "skill" { rt.skill(&args) } else { rt.bash(agent, &c, &args) }
     if task.cancelled() { return 0 }
     return commitTool(&rt.store, &rt.bus, agent, &c, &o)
+}
+
+fn isDbTool(name: &str): bool {
+    return name == "db_open" || name == "db_query" || name == "db_close" || name == "db_status"
+}
+
+fn (rt: &Runtime) runDbCall(c: &Call, args: &json.Json): lxa_tools.Out {
+    let cfg = rt.config()
+    let root = rt.options().root
+    let conn = lxa_tools.argStr(args, "connection")
+    if c.name == "db_open" { return lxa_db.openConn(&rt.dbs, &cfg, &root, &conn) }
+    if c.name == "db_close" { return lxa_db.closeConn(&rt.dbs, &cfg, &conn) }
+    if c.name == "db_status" { return lxa_db.status(&rt.dbs, &cfg, &root, &conn) }
+    let sql = lxa_tools.argStr(args, "sql")
+    let timeoutMs = lxa_tools.argInt(args, "timeout_ms", 0)
+    let limit = lxa_tools.argInt(args, "limit", 0)
+    return lxa_db.query(&rt.dbs, &cfg, &conn, &sql, timeoutMs, limit)
+}
+
+fn dbChainTask(var jobs: []BashJob): int {
+    for b in replace(mut &jobs, []) {
+        if task.cancelled() { return 0 }
+        let BashJob{rt: rt, agent: agent, call: c, args: args} = move(b)
+        if lxa_log.enabled() { lxa_log.log("tool", &($"start agent={agent} tool={c.name} id={c.id}")) }
+        let o = rt.runDbCall(&c, &args)
+        if lxa_log.enabled() {
+            lxa_log.log("tool", &($"done agent={agent} tool={c.name} id={c.id} isError={o.isError} outBytes={len(o.output)}"))
+        }
+        if task.cancelled() { return 0 }
+        let _id = commitTool(&rt.store, &rt.bus, agent, &c, &o)
+    }
+    return 0
 }
 
 // skill: a skill's instructions and its other files (design 7.11).
@@ -2278,12 +2328,24 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
         }
         var chains: [][]ToolJob = []
         var chainOf: FastMap[str, int] = newFastMap()
+        var dbChains: [][]BashJob = []
+        var dbChainOf: FastMap[str, int] = newFastMap()
         for i in 0..len(workers) {
             let c = &workers[i]
             if c.name == "wait" {
                 append(mut &fs, s.start(waitTask, WaitJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}))
             } else if lxa_core.isShellTool(&c.name) || lxa_core.isShellOutputTool(&c.name) || lxa_core.isShellStopTool(&c.name) || c.name == "skill" {
                 append(mut &fs, s.start(bashTask, BashJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}))
+            } else if isDbTool(&c.name) {
+                let connKey = strings.trim(&lxa_tools.argStr(&argsOf[i], "connection"))
+                let key = if len(connKey) > 0 { "db:" + connKey } else { "db:__all__" }
+                let bj = BashJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}
+                if dbChainOf.has(&key) {
+                    append(mut &dbChains[dbChainOf.getOr(&key, 0)], bj)
+                } else {
+                    dbChainOf.put(key, len(dbChains))
+                    append(mut &dbChains, [bj])
+                }
             } else {
                 let job = lxa_tools.Job{root: o.root.clone(), store: rt.store.share(), session: o.session, project: o.project,
                     entry: c.entry, agent: agent, name: c.name.clone(), args: argsOf[i].clone()}
@@ -2302,6 +2364,7 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
             }
         }
         for ch in chains { append(mut &fs, s.start(chainTask, ch)) }
+        for dch in dbChains { append(mut &fs, s.start(dbChainTask, dch)) }
         let w = s.start(allTask, fs)
         return rt.race(agent, s, w)
     })
@@ -2316,6 +2379,8 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
                         if c.status != "running" { continue }
                         if lxa_core.isShellTool(&c.name) {
                             let _r26 = try commitOut(db, agent, &c, &lxa_tools.fail("lxa stopped this session while this ran: the command was stopped (SIGTERM, then SIGKILL); it may have partly run, so check before repeating it"), "interrupted", ir)
+                        } else if c.name == "db_open" || c.name == "db_query" || c.name == "db_close" {
+                            let _r26b = try commitOut(db, agent, &c, &lxa_tools.fail(STOPPED_RUNNING), "interrupted", ir)
                         } else if c.name == "write" || c.name == "edit" {
                             let out = match try lxa_store.effectOf(db, c.entry) {
                                 Some(f) { lxa_tools.settleEffect(&f[0], &f[1], &f[2], &o.root) }

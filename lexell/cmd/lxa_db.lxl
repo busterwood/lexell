@@ -1,0 +1,942 @@
+// lxa_db: session-scoped database connection manager and SQL query tools
+// for lxa (Postgres, SQL Server, Oracle, SQLite, and LexDB).
+//
+// Connections configured under `databases:` in config.yaml are opened
+// explicitly (`db_open`), held open across tool calls (`db_query`), inspected
+// (`db_status`), and closed explicitly (`db_close`) or on runtime shutdown.
+// Read-only mode is the default and enforced both client-side (reusing
+// psql_db.findMutatingStatement plus SQLite/Postgres guards) and via
+// dialect-native read-only flags where available.
+import "strings"
+import "time"
+import "task"
+import "fs"
+import "sqldialect"
+import "sqlite"
+import "postgres"
+import "pgwire"
+import "sqlserver"
+import "oracle"
+import "./psql_db"
+import "./lxa_config"
+import "./lxa_tools"
+import "./lxa_store"
+
+pub const DB_MAX_TIMEOUT_MS = 600000
+pub const DB_MAX_ROWS = 2000
+const DB_OUT_MAX = 51200
+const DB_CELL_MAX = 512
+const DEFAULT_CONNECT_TIMEOUT_MS = 15000
+
+type ConnSlot = record {
+    name: str
+    kind: lxa_config.DbKind
+    dialect: sqldialect.Dialect
+    readOnly: bool
+    description: str
+    target: str
+    db: Option[box sqldialect.Db]
+    isOpen: bool
+    busy: bool
+    openedAt: int
+    lastQueryAt: int
+    queryCount: int
+    lastError: str
+}
+
+type Table = record {
+    slots: []ConnSlot
+}
+
+// Shared handle to all database connections in one lxa runtime session.
+pub type DbManager = record {
+    t: task.Shared[Table]
+}
+
+pub fn newManager(): DbManager {
+    return DbManager{t: task.shared(Table{slots: []})}
+}
+
+pub fn (m: &DbManager) share(): DbManager {
+    return DbManager{t: m.t.share()}
+}
+
+// Closes every open connection on runtime shutdown.
+pub fn (m: &DbManager) closeAll() {
+    m.t.with(fn(tbl: mut &Table) {
+        for i in 0..len(tbl.slots) {
+            let _dropped = replace(mut &tbl.slots[i].db, None)
+            tbl.slots[i].isOpen = false
+            tbl.slots[i].busy = false
+        }
+    })
+}
+
+fn findSlot(slots: &[]ConnSlot, name: &str): int {
+    for i in 0..len(slots) {
+        if slots[i].name == name { return i }
+    }
+    return -1
+}
+
+fn enabledListText(cfg: &lxa_config.Config): str {
+    let dbs = cfg.enabledDatabases()
+    if len(dbs) == 0 { return "none (configure under databases: in config.yaml)" }
+    var parts: []str = []
+    for d in dbs { append(mut &parts, d.name.clone()) }
+    return strings.join(&parts, ", ")
+}
+
+fn missingDbMsg(cfg: &lxa_config.Config, name: &str): str {
+    let avail = enabledListText(cfg)
+    return match cfg.database(name) {
+        Some(_) { $"database '{name}' is disabled in config; enabled: {avail}" }
+        None { $"unknown database '{name}'; configured: {avail}" }
+    }
+}
+
+fn modeText(ro: bool): str { return if ro { "read-only" } else { "read-write" } }
+
+fn kindLabel(conf: &lxa_config.DbConf): str {
+    if conf.kind == lxa_config.DbKind.Lexdb {
+        return "lexdb/" + conf.wire.toStr()
+    }
+    return conf.kind.toStr()
+}
+
+fn wireDialect(conf: &lxa_config.DbConf): sqldialect.Dialect {
+    return match conf.kind {
+        lxa_config.DbKind.Sqlite { sqldialect.Dialect.Sqlite }
+        lxa_config.DbKind.Postgres { sqldialect.Dialect.Postgres }
+        lxa_config.DbKind.SqlServer { sqldialect.Dialect.SqlServer }
+        lxa_config.DbKind.Oracle { sqldialect.Dialect.Oracle }
+        lxa_config.DbKind.Lexdb {
+            match conf.wire {
+                lxa_config.DbWire.Postgres { sqldialect.Dialect.Postgres }
+                lxa_config.DbWire.SqlServer { sqldialect.Dialect.SqlServer }
+                lxa_config.DbWire.Oracle { sqldialect.Dialect.Oracle }
+            }
+        }
+    }
+}
+
+fn safeTarget(conf: &lxa_config.DbConf, root: &str): str {
+    if conf.kind == lxa_config.DbKind.Sqlite {
+        if len(conf.path) > 0 {
+            if conf.path == ":memory:" || strings.startsWith(&conf.path, "file:") { return conf.path.clone() }
+            return lxa_tools.rel(&lxa_tools.resolve(root, &conf.path), root)
+        }
+        return match &conf.dsn {
+            lxa_config.McpValue.Text(s) {
+                if strings.startsWith(s, "file:") || s == ":memory:" { s.clone() } else { "(dsn)" }
+            }
+            lxa_config.McpValue.Source(_) { "(dsn)" }
+        }
+    }
+    if len(conf.host) > 0 {
+        let defPort = match wireDialect(conf) {
+            sqldialect.Dialect.Postgres { if conf.kind == lxa_config.DbKind.Lexdb { 5433 } else { 5432 } }
+            sqldialect.Dialect.SqlServer, sqldialect.Dialect.SqlServerOdbc { 1433 }
+            sqldialect.Dialect.Oracle { 1521 }
+            sqldialect.Dialect.Sqlite { 0 }
+        }
+        let port = if conf.port > 0 { conf.port } else { defPort }
+        var t = conf.host + ":" + port.toStr()
+        if len(conf.database) > 0 { t += "/" + conf.database }
+        return t
+    }
+    return match &conf.dsn {
+        lxa_config.McpValue.Text(s) { redactUriTarget(s) }
+        lxa_config.McpValue.Source(_) { "(dsn)" }
+    }
+}
+
+fn redactUriTarget(s: &str): str {
+    let u = match psql_db.parseDbUri(s) {
+        Some(u) { u }
+        None { return "(dsn)" }
+    }
+    var t = u.host.clone()
+    if u.hasPort { t += ":" + u.port.toStr() }
+    if len(u.path) > 0 { t += "/" + u.path }
+    return if len(t) > 0 { t } else { "(dsn)" }
+}
+
+fn resolveOptSecret(v: &lxa_config.McpValue, what: &str): Result[str, str] {
+    let empty = match v {
+        lxa_config.McpValue.Text(s) { len(s) == 0 }
+        lxa_config.McpValue.Source(_) { false }
+    }
+    if empty { return Ok("") }
+    return lxa_config.resolveMcpValue(v).mapErr(fn(e: str): str { return what + ": " + e })
+}
+
+type OpenedDb = record {
+    db: box sqldialect.Db
+    dialect: sqldialect.Dialect
+    target: str
+}
+
+fn openSqlite(conf: &lxa_config.DbConf, root: &str, dsn: &str): Result[OpenedDb, str] {
+    var path = if len(dsn) > 0 {
+        dsn.clone()
+    } else if conf.path == ":memory:" || strings.startsWith(&conf.path, "file:") {
+        conf.path.clone()
+    } else {
+        lxa_tools.resolve(root, &conf.path)
+    }
+    let isMem = path == ":memory:"
+    let flags = if conf.readOnly && !isMem {
+        sqlite.OPEN_READONLY | sqlite.OPEN_URI
+    } else {
+        sqlite.OPEN_READWRITE | sqlite.OPEN_CREATE | sqlite.OPEN_URI
+    }
+    let raw = match sqlite.openWith(&path, flags) {
+        Ok(d) { d }
+        Err(e) { return Err("sqlite open: " + e.toStr()) }
+    }
+    if conf.readOnly {
+        let _ro = raw.exec("PRAGMA query_only = ON")
+    }
+    let _bt = raw.exec("PRAGMA busy_timeout = 5000")
+    let boxed: box sqldialect.Db = raw.conn()
+    let target = if isMem { ":memory:" } else if strings.startsWith(&path, "file:") { path } else { lxa_tools.rel(&path, root) }
+    return Ok(OpenedDb{db: boxed, dialect: sqldialect.Dialect.Sqlite, target: target})
+}
+
+fn buildPostgresConnStr(conf: &lxa_config.DbConf, pw: &str): str {
+    let isLexdb = conf.kind == lxa_config.DbKind.Lexdb
+    var connStr = ""
+    let host = if len(conf.host) > 0 { conf.host.clone() } else { "127.0.0.1" }
+    let port = if conf.port > 0 { conf.port } else if isLexdb { 5433 } else { 5432 }
+    psql_db.appendLibpqKv(mut &connStr, "host", &host)
+    psql_db.appendLibpqKv(mut &connStr, "port", &(port.toStr()))
+    let dbName = if len(conf.database) > 0 { conf.database.clone() } else { "postgres" }
+    psql_db.appendLibpqKv(mut &connStr, "dbname", &dbName)
+    if len(conf.user) > 0 { psql_db.appendLibpqKv(mut &connStr, "user", &conf.user) }
+    if len(pw) > 0 { psql_db.appendLibpqKv(mut &connStr, "password", pw) }
+    if len(conf.encrypt) > 0 { psql_db.appendLibpqKv(mut &connStr, "sslmode", &conf.encrypt) }
+    return connStr
+}
+
+fn openPostgres(conf: &lxa_config.DbConf, dsn: &str, pw: &str): Result[OpenedDb, str] {
+    let connStr = if len(dsn) > 0 { dsn.clone() } else { buildPostgresConnStr(conf, pw) }
+    var cfg = match pgwire.parseConfig(&connStr) {
+        Ok(c) { c }
+        Err(e) { return Err("postgres config: " + e.toStr()) }
+    }
+    if len(pw) > 0 && cfg.password.isNone() { cfg.password = Some(pw.clone()) }
+    if len(conf.user) > 0 && len(cfg.user) == 0 { cfg.user = conf.user.clone() }
+    let timeoutMs = if conf.connectTimeoutMs > 0 { conf.connectTimeoutMs } else { DEFAULT_CONNECT_TIMEOUT_MS }
+    cfg.connectTimeoutMs = timeoutMs
+    var conn = match postgres.Conn.open(&cfg, here()) {
+        Ok(c) { c }
+        Err(e) { return Err("connect failed: " + e.toStr()) }
+    }
+    if conf.readOnly {
+        let _ro = conn.exec("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", here())
+    }
+    let host = if len(cfg.endpoints) > 0 { cfg.endpoints[0].host.clone() } else { "" }
+    let port = if len(cfg.endpoints) > 0 { cfg.endpoints[0].port } else { 5432 }
+    var target = host + ":" + port.toStr()
+    if len(cfg.dbname) > 0 { target += "/" + cfg.dbname }
+    let boxed: box sqldialect.Db = conn
+    return Ok(OpenedDb{db: boxed, dialect: sqldialect.Dialect.Postgres, target: target})
+}
+
+fn buildSqlServerConnStr(conf: &lxa_config.DbConf, dsn: &str, pw: &str): str {
+    if len(dsn) > 0 {
+        match psql_db.parseDbUri(dsn) {
+            Some(u) {
+                var out = ""
+                let host = if len(conf.host) > 0 { conf.host.clone() } else if u.hasHost { u.host.clone() } else { "127.0.0.1" }
+                let port = if conf.port > 0 { conf.port } else if u.hasPort { u.port } else { 1433 }
+                psql_db.appendSemiKv(mut &out, "Server", &(host + "," + port.toStr()))
+                let db = if len(conf.database) > 0 { conf.database.clone() } else { u.path.clone() }
+                if len(db) > 0 { psql_db.appendSemiKv(mut &out, "Database", &db) }
+                let user = if len(conf.user) > 0 { conf.user.clone() } else { u.user.clone() }
+                if len(user) > 0 { psql_db.appendSemiKv(mut &out, "UID", &user) }
+                let pwd = if len(pw) > 0 { pw.clone() } else { u.password.clone() }
+                if len(pwd) > 0 { psql_db.appendSemiKv(mut &out, "PWD", &pwd) }
+                var hasEnc = false
+                if len(u.query) > 0 {
+                    for part in strings.split(&u.query, "&") {
+                        match strings.cut(&part, "=") {
+                            Some(c) {
+                                let k = psql_db.decodePct(c.before)
+                                let v = psql_db.decodePct(c.after)
+                                if strings.equalFoldAscii(&k, "encrypt") { hasEnc = true }
+                                psql_db.appendSemiKv(mut &out, &k, &v)
+                            }
+                            None {}
+                        }
+                    }
+                }
+                if !hasEnc {
+                    let enc = if len(conf.encrypt) > 0 { conf.encrypt.clone() } else { "optional" }
+                    psql_db.appendSemiKv(mut &out, "Encrypt", &enc)
+                }
+                return out
+            }
+            None {
+                var out = dsn.clone()
+                if len(conf.host) > 0 {
+                    let srv = if conf.port > 0 { conf.host + "," + conf.port.toStr() } else { conf.host.clone() }
+                    psql_db.appendSemiKv(mut &out, "Server", &srv)
+                }
+                if len(conf.database) > 0 { psql_db.appendSemiKv(mut &out, "Database", &conf.database) }
+                if len(conf.user) > 0 { psql_db.appendSemiKv(mut &out, "UID", &conf.user) }
+                if len(pw) > 0 { psql_db.appendSemiKv(mut &out, "PWD", pw) }
+                return out
+            }
+        }
+    }
+    var out = ""
+    let host = if len(conf.host) > 0 { conf.host.clone() } else { "127.0.0.1" }
+    let port = if conf.port > 0 { conf.port } else { 1433 }
+    psql_db.appendSemiKv(mut &out, "Server", &(host + "," + port.toStr()))
+    if len(conf.database) > 0 { psql_db.appendSemiKv(mut &out, "Database", &conf.database) }
+    if len(conf.user) > 0 { psql_db.appendSemiKv(mut &out, "UID", &conf.user) }
+    if len(pw) > 0 { psql_db.appendSemiKv(mut &out, "PWD", pw) }
+    let enc = if len(conf.encrypt) > 0 { conf.encrypt.clone() } else { "optional" }
+    psql_db.appendSemiKv(mut &out, "Encrypt", &enc)
+    if enc == "optional" { psql_db.appendSemiKv(mut &out, "TrustServerCertificate", "yes") }
+    return out
+}
+
+fn openSqlServer(conf: &lxa_config.DbConf, dsn: &str, pw: &str): Result[OpenedDb, str] {
+    let connStr = buildSqlServerConnStr(conf, dsn, pw)
+    var st = match sqlserver.parseConnString(&connStr) {
+        Ok(s) { s }
+        Err(e) { return Err("sqlserver config: " + e.toStr()) }
+    }
+    if conf.connectTimeoutMs > 0 { st.connectTimeoutMs = conf.connectTimeoutMs }
+    if conf.readOnly { st.config.readOnlyIntent = true }
+    let conn = match sqlserver.connectWith(&st, here()) {
+        Ok(c) { c }
+        Err(e) { return Err("connect failed: " + e.toStr()) }
+    }
+    let dbName = if len(conn.database()) > 0 { conn.database() } else { st.config.database.clone() }
+    var target = st.config.host + ":" + st.config.port.toStr()
+    if len(dbName) > 0 { target += "/" + dbName }
+    let boxed: box sqldialect.Db = conn
+    return Ok(OpenedDb{db: boxed, dialect: sqldialect.Dialect.SqlServer, target: target})
+}
+
+fn buildOracleConnStr(conf: &lxa_config.DbConf, dsn: &str, pw: &str): str {
+    if len(dsn) > 0 {
+        match psql_db.parseDbUri(dsn) {
+            Some(u) {
+                var out = ""
+                let host = if len(conf.host) > 0 { conf.host.clone() } else if u.hasHost { u.host.clone() } else { "127.0.0.1" }
+                let port = if conf.port > 0 { conf.port } else if u.hasPort { u.port } else { 1521 }
+                let svc = if len(u.path) > 0 { u.path.clone() } else if len(conf.database) > 0 { conf.database.clone() } else { "FREEPDB1" }
+                let ds = (if u.scheme == "tcps" { "tcps://" } else { "" }) + host + ":" + port.toStr() + "/" + svc
+                psql_db.appendSemiKv(mut &out, "Data Source", &ds)
+                let user = if len(conf.user) > 0 { conf.user.clone() } else { u.user.clone() }
+                if len(user) > 0 { psql_db.appendSemiKv(mut &out, "User Id", &user) }
+                let pwd = if len(pw) > 0 { pw.clone() } else { u.password.clone() }
+                if len(pwd) > 0 { psql_db.appendSemiKv(mut &out, "Password", &pwd) }
+                if len(u.query) > 0 {
+                    for part in strings.split(&u.query, "&") {
+                        match strings.cut(&part, "=") {
+                            Some(c) {
+                                psql_db.appendSemiKv(mut &out, &(psql_db.decodePct(c.before)), &(psql_db.decodePct(c.after)))
+                            }
+                            None {}
+                        }
+                    }
+                }
+                return out
+            }
+            None {
+                var out = dsn.clone()
+                if len(conf.host) > 0 || conf.port > 0 {
+                    let host = if len(conf.host) > 0 { conf.host.clone() } else { "127.0.0.1" }
+                    let port = if conf.port > 0 { conf.port } else { 1521 }
+                    let svc = if len(conf.database) > 0 { conf.database.clone() } else { "FREEPDB1" }
+                    psql_db.appendSemiKv(mut &out, "Data Source", &(host + ":" + port.toStr() + "/" + svc))
+                }
+                if len(conf.user) > 0 { psql_db.appendSemiKv(mut &out, "User Id", &conf.user) }
+                if len(pw) > 0 { psql_db.appendSemiKv(mut &out, "Password", pw) }
+                return out
+            }
+        }
+    }
+    var out = ""
+    let host = if len(conf.host) > 0 { conf.host.clone() } else { "127.0.0.1" }
+    let port = if conf.port > 0 { conf.port } else { 1521 }
+    let svc = if len(conf.database) > 0 { conf.database.clone() } else { "FREEPDB1" }
+    let ds = (if strings.equalFoldAscii(&conf.encrypt, "yes") || strings.equalFoldAscii(&conf.encrypt, "true") { "tcps://" } else { "" }) +
+        host + ":" + port.toStr() + "/" + svc
+    psql_db.appendSemiKv(mut &out, "Data Source", &ds)
+    if len(conf.user) > 0 { psql_db.appendSemiKv(mut &out, "User Id", &conf.user) }
+    if len(pw) > 0 { psql_db.appendSemiKv(mut &out, "Password", pw) }
+    return out
+}
+
+fn openOracle(conf: &lxa_config.DbConf, dsn: &str, pw: &str): Result[OpenedDb, str] {
+    let connStr = buildOracleConnStr(conf, dsn, pw)
+    var st = match oracle.parseConnString(&connStr) {
+        Ok(s) { s }
+        Err(e) { return Err("oracle config: " + e.toStr()) }
+    }
+    if conf.connectTimeoutMs > 0 { st.connectTimeoutMs = conf.connectTimeoutMs }
+    let conn = match oracle.connectWith(&st, here()) {
+        Ok(c) { c }
+        Err(e) { return Err("connect failed: " + e.toStr()) }
+    }
+    var target = st.config.host + ":" + st.config.port.toStr()
+    if len(st.config.service) > 0 { target += "/" + st.config.service }
+    let boxed: box sqldialect.Db = conn
+    return Ok(OpenedDb{db: boxed, dialect: sqldialect.Dialect.Oracle, target: target})
+}
+
+fn connectDb(conf: &lxa_config.DbConf, root: &str): Result[OpenedDb, str] {
+    let dsn = try resolveOptSecret(&conf.dsn, "dsn")
+    let pw = try resolveOptSecret(&conf.password, "password")
+    return match wireDialect(conf) {
+        sqldialect.Dialect.Sqlite { openSqlite(conf, root, &dsn) }
+        sqldialect.Dialect.Postgres { openPostgres(conf, &dsn, &pw) }
+        sqldialect.Dialect.SqlServer, sqldialect.Dialect.SqlServerOdbc { openSqlServer(conf, &dsn, &pw) }
+        sqldialect.Dialect.Oracle { openOracle(conf, &dsn, &pw) }
+    }
+}
+
+fn findEnabledDb(cfg: &lxa_config.Config, name: &str): Result[lxa_config.DbConf, str] {
+    return match cfg.database(name) {
+        Some(c) { if c.enabled { Ok(c.clone()) } else { Err(missingDbMsg(cfg, name)) } }
+        None { Err(missingDbMsg(cfg, name)) }
+    }
+}
+
+// Opens a configured connection by name and keeps it open in the session.
+pub fn openConn(mgr: &DbManager, cfg: &lxa_config.Config, root: &str, name: &str): lxa_tools.Out {
+    let trimmed = strings.trim(name)
+    if len(trimmed) == 0 { return lxa_tools.fail("connection name must not be empty") }
+    let conf = match findEnabledDb(cfg, &trimmed) {
+        Ok(c) { c }
+        Err(e) { return lxa_tools.fail(e) }
+    }
+
+    var alreadyOpen = false
+    var busy = false
+    var curTarget = ""
+    var curMode = ""
+    mgr.t.with(fn(tbl: mut &Table) {
+        let idx = findSlot(&tbl.slots, &trimmed)
+        if idx >= 0 {
+            if tbl.slots[idx].busy {
+                busy = true
+            } else if tbl.slots[idx].isOpen {
+                alreadyOpen = true
+                curTarget = tbl.slots[idx].target.clone()
+                curMode = modeText(tbl.slots[idx].readOnly)
+            } else {
+                tbl.slots[idx].busy = true
+            }
+        } else {
+            append(mut &tbl.slots, ConnSlot{
+                name: trimmed.clone(),
+                kind: conf.kind,
+                dialect: wireDialect(&conf),
+                readOnly: conf.readOnly,
+                description: conf.description.clone(),
+                target: safeTarget(&conf, root),
+                db: None,
+                isOpen: false,
+                busy: true,
+                openedAt: 0,
+                lastQueryAt: 0,
+                queryCount: 0,
+                lastError: ""
+            })
+        }
+    })
+    if busy { return lxa_tools.fail($"connection '{trimmed}' is busy") }
+    if alreadyOpen {
+        var msg = $"connection '{trimmed}' is already open ({kindLabel(&conf)}, {curMode}, target={curTarget})"
+        if len(conf.description) > 0 { msg += $": {conf.description}" }
+        return lxa_tools.ok(msg)
+    }
+
+    let opened = connectDb(&conf, root)
+    match move(opened) {
+        Ok(o) {
+            let OpenedDb{db: db, dialect: dialect, target: target} = move(o)
+            var wrap = [db]
+            let now = time.unixSeconds()
+            mgr.t.with(fn(tbl: mut &Table) {
+                let idx = findSlot(&tbl.slots, &trimmed)
+                if idx >= 0 {
+                    tbl.slots[idx].kind = conf.kind
+                    tbl.slots[idx].dialect = dialect
+                    tbl.slots[idx].readOnly = conf.readOnly
+                    tbl.slots[idx].description = conf.description.clone()
+                    tbl.slots[idx].target = target.clone()
+                    let _old = replace(mut &tbl.slots[idx].db, Some(pop(mut &wrap)))
+                    tbl.slots[idx].isOpen = true
+                    tbl.slots[idx].busy = false
+                    tbl.slots[idx].openedAt = now
+                    tbl.slots[idx].lastError = ""
+                }
+            })
+            var msg = $"opened connection '{trimmed}' ({kindLabel(&conf)}, {modeText(conf.readOnly)}, target={target})"
+            if len(conf.description) > 0 { msg += $"\ndescription: {conf.description}" }
+            return lxa_tools.ok(msg)
+        }
+        Err(errMsg) {
+            mgr.t.with(fn(tbl: mut &Table) {
+                let idx = findSlot(&tbl.slots, &trimmed)
+                if idx >= 0 {
+                    tbl.slots[idx].isOpen = false
+                    tbl.slots[idx].busy = false
+                    tbl.slots[idx].lastError = errMsg.clone()
+                }
+            })
+            return lxa_tools.fail($"failed to open '{trimmed}': {errMsg}")
+        }
+    }
+}
+
+// Closes an open connection in the session.
+pub fn closeConn(mgr: &DbManager, cfg: &lxa_config.Config, name: &str): lxa_tools.Out {
+    let trimmed = strings.trim(name)
+    if len(trimmed) == 0 { return lxa_tools.fail("connection name must not be empty") }
+    var found = false
+    var wasOpen = false
+    var busy = false
+    mgr.t.with(fn(tbl: mut &Table) {
+        let idx = findSlot(&tbl.slots, &trimmed)
+        if idx >= 0 {
+            found = true
+            if tbl.slots[idx].busy {
+                busy = true
+            } else {
+                wasOpen = tbl.slots[idx].isOpen
+                let _old = replace(mut &tbl.slots[idx].db, None)
+                tbl.slots[idx].isOpen = false
+            }
+        }
+    })
+    if busy { return lxa_tools.fail($"connection '{trimmed}' is busy running a query") }
+    if !found && cfg.database(&trimmed).isNone() {
+        return lxa_tools.fail(missingDbMsg(cfg, &trimmed))
+    }
+    if !wasOpen { return lxa_tools.ok($"connection '{trimmed}' is already closed") }
+    return lxa_tools.ok($"closed connection '{trimmed}'")
+}
+
+// ---------------------------------------------------------------- read-only guards
+
+fn firstSqlWord(stmt: &str): str {
+    let clean = psql_db.skipWsAndComments(stmt)
+    var end = 0
+    while end < len(clean) {
+        let b = clean[end]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { break }
+        end += 1
+    }
+    if end == 0 { return "" }
+    return strings.toUpperAscii(&clean[0..end])
+}
+
+// Checks whether a statement contains an unquoted '=' (used for SQLite PRAGMA writes).
+fn hasUnquotedEquals(stmt: &str): bool {
+    var i = 0
+    let n = len(stmt)
+    while i < n {
+        let c = stmt[i]
+        if c == '-' && i + 1 < n && stmt[i + 1] == '-' {
+            i += 2; while i < n && stmt[i] != '\n' { i += 1 }; continue
+        }
+        if c == '/' && i + 1 < n && stmt[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(stmt[i] == '*' && stmt[i + 1] == '/') { i += 1 }
+            i += 2; continue
+        }
+        if c == '\'' || c == '"' {
+            let q = c
+            i += 1
+            while i < n {
+                if stmt[i] == q {
+                    if i + 1 < n && stmt[i + 1] == q { i += 2; continue }
+                    i += 1; break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == '=' { return true }
+        i += 1
+    }
+    return false
+}
+
+// Checks whether sql contains any mutating statement for dialect d.
+pub fn checkReadOnlySql(d: sqldialect.Dialect, rawSql: &str): Option[str] {
+    match psql_db.findMutatingStatement(d, rawSql) {
+        Some(v) { return Some(v) }
+        None {}
+    }
+    // Extra dialect-specific guards beyond psql_db.findMutatingStatement:
+    // - SQLite: ATTACH, DETACH, and mutating PRAGMA name = value.
+    // - Postgres: SET ... READ WRITE / SET default_transaction_read_only.
+    let stmts = strings.split(rawSql, ";")
+    for s in stmts {
+        let w = firstSqlWord(&s)
+        if d == sqldialect.Dialect.Sqlite {
+            if w == "ATTACH" || w == "DETACH" { return Some(w) }
+            if w == "PRAGMA" && hasUnquotedEquals(&s) { return Some("PRAGMA =") }
+        }
+        if d == sqldialect.Dialect.Postgres && w == "SET" {
+            let up = strings.toUpperAscii(&s)
+            if strings.contains(&up, "READ WRITE") || strings.contains(&up, "DEFAULT_TRANSACTION_READ_ONLY") {
+                return Some("SET (read-only mode)")
+            }
+        }
+    }
+    return None
+}
+
+// ---------------------------------------------------------------- formatting
+
+fn sanitizeTableCell(s: &str, maxBytes: int): str {
+    var out = ""
+    for i in 0..len(s) {
+        let b = s[i]
+        if b == '|' {
+            out += "\\|"
+        } else if b == '\n' {
+            out += "\\n"
+        } else if b == '\r' {
+        } else if b == '\t' {
+            out.addByte(' ')
+        } else if b < byte(32) || b == byte(127) {
+            out.addByte(' ')
+        } else {
+            out.addByte(b)
+        }
+        if len(out) >= maxBytes {
+            return lxa_store.cutUtf8(&out, maxBytes) + "..."
+        }
+    }
+    return out
+}
+
+fn formatHexBytes(b: &str): str {
+    let h = "0x" + sqldialect.hex(b)
+    return if len(h) > DB_CELL_MAX { h[0..DB_CELL_MAX].clone() + "..." } else { h }
+}
+
+fn formatValueCell(v: &sqldialect.Value): str {
+    return match v {
+        sqldialect.Value.Null { "_NULL_" }
+        sqldialect.Value.Int(n) { n.toStr() }
+        sqldialect.Value.Float(f) { f.toStr() }
+        sqldialect.Value.Bool(b) { b.toStr() }
+        sqldialect.Value.Text(s) { sanitizeTableCell(s, DB_CELL_MAX) }
+        sqldialect.Value.Bytes(b) { formatHexBytes(b) }
+        sqldialect.Value.Dec(d) { d.toStr() }
+    }
+}
+
+fn isNumericValue(v: &sqldialect.Value): bool {
+    return match v {
+        sqldialect.Value.Int(_) { true }
+        sqldialect.Value.Float(_) { true }
+        sqldialect.Value.Dec(_) { true }
+        else { false }
+    }
+}
+
+fn mdRow(cells: &[]str): str {
+    return "| " + strings.join(&viewsOf(cells), " | ") + " |"
+}
+
+fn viewsOf(xs: &[]str): []&str {
+    var out: []&str = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
+
+fn formatRowsResult(rows: &sqldialect.Rows, limit: int, clampedTo: int, elapsedMs: int, readOnly: bool): str {
+    let nc = rows.columnCount()
+    let nr = rows.rowCount()
+    let aff = rows.affected()
+    let mode = modeText(readOnly)
+
+    if nc == 0 {
+        if aff >= 0 {
+            let p = if aff == 1 { "" } else { "s" }
+            return $"OK ({aff} row{p} affected) · {elapsedMs} ms · {mode}"
+        }
+        return $"OK · {elapsedMs} ms · {mode}"
+    }
+
+    var headers: []str = []
+    var numeric = array(nc, false)
+    var seenNonNull = array(nc, false)
+    for c in 0..nc {
+        var name = rows.columnName(c).unwrapOr("")
+        if len(strings.trim(&name)) == 0 { name = $"col_{c + 1}" }
+        append(mut &headers, sanitizeTableCell(&name, 128))
+    }
+
+    let maxCheck = if nr < limit { nr } else { limit }
+    for r in 0..maxCheck {
+        for c in 0..nc {
+            match rows.value(r, c) {
+                Ok(v) {
+                    match v {
+                        sqldialect.Value.Null {}
+                        else {
+                            if !seenNonNull[c] {
+                                seenNonNull[c] = true
+                                numeric[c] = isNumericValue(&v)
+                            } else if numeric[c] && !isNumericValue(&v) {
+                                numeric[c] = false
+                            }
+                        }
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+
+    var aligns: []str = []
+    for c in 0..nc {
+        append(mut &aligns, if numeric[c] { "---:" } else { ":---" })
+    }
+
+    var out = mdRow(&headers) + "\n" + mdRow(&aligns)
+    var shown = 0
+    var byteCapped = false
+    for r in 0..maxCheck {
+        var cells: []str = []
+        for c in 0..nc {
+            let cell = match rows.value(r, c) {
+                Ok(v) { formatValueCell(&v) }
+                Err(e) { sanitizeTableCell(&("<err: " + e.msg + ">"), DB_CELL_MAX) }
+            }
+            append(mut &cells, cell)
+        }
+        let line = "\n" + mdRow(&cells)
+        if len(out) + len(line) > DB_OUT_MAX - 256 {
+            byteCapped = true
+            break
+        }
+        out += line
+        shown += 1
+    }
+
+    let capNote = if clampedTo > 0 { $", capped at {limit}" } else { "" }
+    var summary = if byteCapped {
+        $"{shown} of {nr} rows shown (output byte limit reached)"
+    } else if nr > limit {
+        $"{shown} rows (truncated at limit {limit}{capNote}; {nr} returned)"
+    } else {
+        $"{shown} row" + (if shown == 1 { "" } else { "s" })
+    }
+    summary += $" · {elapsedMs} ms · {mode}"
+    return out + "\n\n" + summary
+}
+
+fn shouldDropOnErr(d: sqldialect.Dialect, code: int): bool {
+    if code == sqldialect.E_IO || code == sqldialect.E_CLOSED { return true }
+    if d != sqldialect.Dialect.Sqlite && (code == sqldialect.E_TIMEOUT || code == sqldialect.E_CANCELLED) { return true }
+    return false
+}
+
+// Executes SQL against an open connection with explicit timeout_ms and row limit.
+pub fn query(mgr: &DbManager, cfg: &lxa_config.Config, name: &str, sql: &str, timeoutMs: int, limit: int): lxa_tools.Out {
+    let cname = strings.trim(name)
+    if len(cname) == 0 { return lxa_tools.fail("connection must not be empty") }
+    if len(strings.trim(sql)) == 0 { return lxa_tools.fail("sql must not be empty") }
+    if timeoutMs <= 0 { return lxa_tools.fail("timeout_ms must be a positive integer") }
+    if limit <= 0 { return lxa_tools.fail("limit must be a positive integer") }
+
+    let conf = match findEnabledDb(cfg, &cname) {
+        Ok(c) { c }
+        Err(e) { return lxa_tools.fail(e) }
+    }
+
+    var effTimeout = if timeoutMs > DB_MAX_TIMEOUT_MS { DB_MAX_TIMEOUT_MS } else { timeoutMs }
+    if conf.maxTimeoutMs > 0 && effTimeout > conf.maxTimeoutMs { effTimeout = conf.maxTimeoutMs }
+
+    var effLimit = if limit > DB_MAX_ROWS { DB_MAX_ROWS } else { limit }
+    var clampedTo = 0
+    if conf.maxRows > 0 && effLimit > conf.maxRows {
+        effLimit = conf.maxRows
+        clampedTo = conf.maxRows
+    } else if limit > DB_MAX_ROWS {
+        clampedTo = DB_MAX_ROWS
+    }
+
+    var notOpen = false
+    var busy = false
+    var taken: []box sqldialect.Db = []
+    var dialect = wireDialect(&conf)
+    var slotRo = conf.readOnly
+
+    mgr.t.with(fn(tbl: mut &Table) {
+        let idx = findSlot(&tbl.slots, &cname)
+        if idx < 0 || !tbl.slots[idx].isOpen {
+            notOpen = true
+            return
+        }
+        if tbl.slots[idx].busy {
+            busy = true
+            return
+        }
+        match replace(mut &tbl.slots[idx].db, None) {
+            Some(d) {
+                append(mut &taken, d)
+                tbl.slots[idx].busy = true
+                dialect = tbl.slots[idx].dialect
+                slotRo = tbl.slots[idx].readOnly
+            }
+            None { notOpen = true }
+        }
+    })
+    if notOpen { return lxa_tools.fail($"connection '{cname}' is not open; call db_open first") }
+    if busy { return lxa_tools.fail($"connection '{cname}' is busy running another query") }
+
+    var db = pop(mut &taken)
+    let ro = slotRo || conf.readOnly
+
+    if ro {
+        match checkReadOnlySql(dialect, sql) {
+            Some(verb) {
+                var put = [db]
+                mgr.t.with(fn(tbl: mut &Table) {
+                    let idx = findSlot(&tbl.slots, &cname)
+                    if idx >= 0 {
+                        let _old = replace(mut &tbl.slots[idx].db, Some(pop(mut &put)))
+                        tbl.slots[idx].busy = false
+                    }
+                })
+                return lxa_tools.fail($"connection '{cname}' is read-only: blocked {verb} statement")
+            }
+            None {}
+        }
+    }
+
+    let t0 = time.monotonicNs()
+    let res = task.within(effTimeout, fn(): Result[box sqldialect.Rows, sqldialect.DbError] {
+        return db.queryRows(sql, &[], here())
+    })
+    let elapsedMs = (time.monotonicNs() - t0) / 1000000
+
+    match move(res) {
+        Ok(rows) {
+            var put = [db]
+            let now = time.unixSeconds()
+            mgr.t.with(fn(tbl: mut &Table) {
+                let idx = findSlot(&tbl.slots, &cname)
+                if idx >= 0 {
+                    let _old = replace(mut &tbl.slots[idx].db, Some(pop(mut &put)))
+                    tbl.slots[idx].busy = false
+                    tbl.slots[idx].queryCount += 1
+                    tbl.slots[idx].lastQueryAt = now
+                    tbl.slots[idx].lastError = ""
+                }
+            })
+            return lxa_tools.ok(formatRowsResult(&rows, effLimit, clampedTo, elapsedMs, ro))
+        }
+        Err(e) {
+            let dropConn = shouldDropOnErr(dialect, e.code)
+            let isSqliteTimeout = dialect == sqldialect.Dialect.Sqlite && e.code == 9 && !task.cancelled()
+            let errText = if e.code == sqldialect.E_TIMEOUT || isSqliteTimeout {
+                $"query timed out after {effTimeout} ms"
+            } else {
+                e.toStr()
+            }
+            var put = [db]
+            mgr.t.with(fn(tbl: mut &Table) {
+                let idx = findSlot(&tbl.slots, &cname)
+                if idx >= 0 {
+                    tbl.slots[idx].busy = false
+                    tbl.slots[idx].lastError = errText.clone()
+                    if dropConn {
+                        let _drop = pop(mut &put)
+                        tbl.slots[idx].isOpen = false
+                    } else {
+                        let _old = replace(mut &tbl.slots[idx].db, Some(pop(mut &put)))
+                    }
+                }
+            })
+            let suffix = if dropConn { " (connection closed; call db_open to reconnect)" } else { "" }
+            return lxa_tools.fail($"query failed on '{cname}': {errText}{suffix}")
+        }
+    }
+}
+
+// Reports configured databases and their live session state.
+pub fn status(mgr: &DbManager, cfg: &lxa_config.Config, root: &str, filterName: &str): lxa_tools.Out {
+    let want = strings.trim(filterName)
+    if len(want) > 0 && cfg.database(&want).isNone() {
+        var hasSlot = false
+        mgr.t.with(fn(tbl: mut &Table) { hasSlot = findSlot(&tbl.slots, &want) >= 0 })
+        if !hasSlot { return lxa_tools.fail(missingDbMsg(cfg, &want)) }
+    }
+
+    var snap: []ConnSlot = []
+    mgr.t.with(fn(tbl: mut &Table) {
+        for s in &tbl.slots {
+            append(mut &snap, ConnSlot{
+                name: s.name.clone(), kind: s.kind, dialect: s.dialect, readOnly: s.readOnly,
+                description: s.description.clone(), target: s.target.clone(), db: None,
+                isOpen: s.isOpen, busy: s.busy, openedAt: s.openedAt, lastQueryAt: s.lastQueryAt,
+                queryCount: s.queryCount, lastError: s.lastError.clone()
+            })
+        }
+    })
+
+    var headers = ["name", "type", "state", "mode", "target", "queries", "description"]
+    var aligns = [":---", ":---", ":---", ":---", ":---", "---:", ":---"]
+    var out = mdRow(&headers) + "\n" + mdRow(&aligns)
+    var count = 0
+    var errNotes: []str = []
+
+    for conf in &cfg.databases {
+        if !conf.enabled && len(want) == 0 { continue }
+        if len(want) > 0 && conf.name != want { continue }
+        let idx = findSlot(&snap, &conf.name)
+        var state = if !conf.enabled { "disabled" } else { "closed" }
+        var target = safeTarget(conf, root)
+        var qCount = 0
+        var lastErr = ""
+        if idx >= 0 {
+            let s = &snap[idx]
+            state = if s.busy { "busy" } else if s.isOpen { "open" } else if !conf.enabled { "disabled" } else { "closed" }
+            if len(s.target) > 0 { target = s.target.clone() }
+            qCount = s.queryCount
+            lastErr = s.lastError.clone()
+        }
+        let desc = if len(conf.description) > 0 { conf.description.clone() } else { "-" }
+        let row = [
+            sanitizeTableCell(&conf.name, 64),
+            sanitizeTableCell(&kindLabel(conf), 32),
+            state,
+            modeText(conf.readOnly),
+            sanitizeTableCell(&target, 128),
+            qCount.toStr(),
+            sanitizeTableCell(&desc, 160)
+        ]
+        out += "\n" + mdRow(&row)
+        if len(lastErr) > 0 { append(mut &errNotes, $"- {conf.name}: {lastErr}") }
+        count += 1
+    }
+
+    if count == 0 {
+        return lxa_tools.ok("no databases configured (add a `databases:` section to config.yaml)")
+    }
+    var footer = $"{count} database" + (if count == 1 { "" } else { "s" })
+    if len(errNotes) > 0 {
+        footer += "\n\nLast errors:\n" + strings.join(&viewsOf(&errNotes), "\n")
+    }
+    return lxa_tools.ok(out + "\n\n" + footer)
+}
