@@ -17,6 +17,7 @@ says why. After a change, run `lxa config check` with bash to see any problems.
 | agents | `~/.config/lxa/agents/NAME.md` | `.lxa/agents/NAME.md` |
 | skills | `~/.config/lxa/skills/NAME/SKILL.md` | `.lxa/skills/NAME/SKILL.md` |
 | commands | `~/.config/lxa/commands/NAME.md` | `.lxa/commands/NAME.md` |
+| themes | `~/.config/lxa/themes/NAME.json` | `.lxa/themes/NAME.json` |
 
 `$LXA_CONFIG` names a different user config file; `$XDG_CONFIG_HOME` moves `~/.config`.
 The project's `.lxa/` is the nearest one from the working directory upwards. A project
@@ -91,6 +92,26 @@ compaction:
 title:
   auto: true                            # name sessions from the first prompt
   model: deepseek/deepseek-flash
+
+ui:
+  theme: system                         # system | dark | light | custom theme name
+  # mode: dark                          # dark | light
+  # view: summary                       # summary | detailed
+
+themes:                                 # inline OpenCode themes (defs + theme tokens)
+  night-owl:
+    defs:
+      bg: "#011627"
+      fg: "#d6deeb"
+      blue: "#82aaff"
+      purple: "#c792ea"
+      cyan: "#7fdbca"
+    theme:
+      background: bg
+      text: fg
+      primary: blue
+      secondary: purple
+      accent: cyan
 ```
 
 Rules:
