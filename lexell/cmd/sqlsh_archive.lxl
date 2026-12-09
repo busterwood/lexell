@@ -1,0 +1,552 @@
+// sqlsh_archive: streaming decompression (gzip / zstd / plain), POSIX/USTAR/GNU/PAX tar reader,
+// and YAML-to-JSON conversion helpers for sqlsh.
+
+import "glob"
+import "io"
+import "json"
+import "strings"
+import "yaml"
+import "zlib"
+import "zstd"
+import "./sqlsh_ast"
+
+type Val = sqlsh_ast.Val
+
+type DecompKind = value closed {
+    Plain
+    Gzip
+    Zstd
+}
+
+pub type AutoReader = record {
+    rdr: io.Reader
+    kind: DecompKind
+    probed: bool
+    inf: Option[zlib.Inflater]
+    zst: Option[zstd.Decompressor]
+    buf: str
+    pos: int
+    rawEof: bool
+    done: bool
+}
+
+pub fn openAutoFile(path: &str): Result[AutoReader, str] {
+    let rdr = try io.open(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    return Ok(AutoReader{
+        rdr: rdr,
+        kind: DecompKind.Plain,
+        probed: false,
+        inf: None,
+        zst: None,
+        buf: "",
+        pos: 0,
+        rawEof: false,
+        done: false
+    })
+}
+
+pub fn fromIoReader(rdr: io.Reader): AutoReader {
+    return AutoReader{
+        rdr: rdr,
+        kind: DecompKind.Plain,
+        probed: false,
+        inf: None,
+        zst: None,
+        buf: "",
+        pos: 0,
+        rawEof: false,
+        done: false
+    }
+}
+
+fn feedChunk(ar: mut &AutoReader, chunk: &str): Result[str, str] {
+    match ar.kind {
+        DecompKind.Plain { return Ok(chunk.clone()) }
+        DecompKind.Gzip {
+            match replace(mut &ar.inf, None) {
+                Some(inf0) {
+                    var inf = inf0
+                    let r = inf.write(chunk)
+                    ar.inf = Some(inf)
+                    return r.mapErr(fn(e: zlib.Error): str { return e.toStr() })
+                }
+                None { return Err("gzip stream not initialized") }
+            }
+        }
+        DecompKind.Zstd {
+            match replace(mut &ar.zst, None) {
+                Some(zst0) {
+                    var zst = zst0
+                    let r = zst.write(chunk)
+                    ar.zst = Some(zst)
+                    return r.mapErr(fn(e: zstd.Error): str { return e.toStr() })
+                }
+                None { return Err("zstd stream not initialized") }
+            }
+        }
+    }
+}
+
+fn finishDecomp(ar: mut &AutoReader): Result[Unit, str] {
+    match ar.kind {
+        DecompKind.Plain { return Ok(Unit{}) }
+        DecompKind.Gzip {
+            match replace(mut &ar.inf, None) {
+                Some(inf0) {
+                    var inf = inf0
+                    let r = inf.finish()
+                    ar.inf = Some(inf)
+                    return r.mapErr(fn(e: zlib.Error): str { return e.toStr() })
+                }
+                None { return Ok(Unit{}) }
+            }
+        }
+        DecompKind.Zstd {
+            match replace(mut &ar.zst, None) {
+                Some(zst0) {
+                    var zst = zst0
+                    let r = zst.finish()
+                    ar.zst = Some(zst)
+                    return r.mapErr(fn(e: zstd.Error): str { return e.toStr() })
+                }
+                None { return Ok(Unit{}) }
+            }
+        }
+    }
+}
+
+fn refillMore(ar: mut &AutoReader): Result[bool, str] {
+    if ar.pos > 0 {
+        if ar.pos >= len(ar.buf) {
+            ar.buf = ""
+        } else {
+            ar.buf = ar.buf[ar.pos..].clone()
+        }
+        ar.pos = 0
+    }
+    while !ar.rawEof {
+        var raw = array(16384, byte(0))
+        let n = try ar.rdr.read(mut &raw).mapErr(fn(e: io.IoError): str { return e.toStr() })
+        if n <= 0 {
+            ar.rawEof = true
+            if ar.probed {
+                try finishDecomp(mut &ar)
+            }
+            return Ok(len(ar.buf) > ar.pos)
+        }
+        let chunk = strFromBytes(&raw[0..n])
+        if !ar.probed {
+            ar.probed = true
+            if n >= 2 && raw[0] == byte(0x1F) && raw[1] == byte(0x8B) {
+                var inf = try zlib.newGunzip().mapErr(fn(e: zlib.Error): str { return e.toStr() })
+                inf.setMaxOut(-1)
+                ar.kind = DecompKind.Gzip
+                ar.inf = Some(inf)
+            } else if n >= 4 && raw[0] == byte(0x28) && raw[1] == byte(0xB5) && raw[2] == byte(0x2F) && raw[3] == byte(0xFD) {
+                var zst = try zstd.newDecompressor().mapErr(fn(e: zstd.Error): str { return e.toStr() })
+                zst.setMaxOut(-1)
+                ar.kind = DecompKind.Zstd
+                ar.zst = Some(zst)
+            } else {
+                ar.kind = DecompKind.Plain
+            }
+        }
+        let out = try feedChunk(mut &ar, &chunk)
+        if len(out) > 0 {
+            ar.buf += &out
+            return Ok(true)
+        }
+    }
+    return Ok(len(ar.buf) > ar.pos)
+}
+
+pub fn (ar: mut &AutoReader) readLine(): Result[Option[str], str] {
+    if ar.done { return Ok(None) }
+    while true {
+        let n = len(ar.buf)
+        var nl = -1
+        for k in ar.pos..n {
+            if ar.buf[k] == '\n' { nl = k; break }
+        }
+        if nl >= 0 {
+            var segEnd = nl
+            if segEnd > ar.pos && ar.buf[segEnd - 1] == '\r' {
+                segEnd -= 1
+            }
+            let line = ar.buf[ar.pos..segEnd].clone()
+            ar.pos = nl + 1
+            return Ok(Some(line))
+        }
+        if ar.rawEof {
+            ar.done = true
+            if ar.pos >= len(ar.buf) { return Ok(None) }
+            var endIdx = len(ar.buf)
+            if endIdx > ar.pos && ar.buf[endIdx - 1] == '\r' { endIdx -= 1 }
+            let tail = ar.buf[ar.pos..endIdx].clone()
+            ar.buf = ""
+            ar.pos = 0
+            return Ok(Some(tail))
+        }
+        let _got = try refillMore(mut &ar)
+    }
+}
+
+pub fn (ar: mut &AutoReader) readExact(want: int): Result[Option[str], str] {
+    if want <= 0 { return Ok(Some("")) }
+    while len(ar.buf) - ar.pos < want {
+        if ar.rawEof {
+            if len(ar.buf) - ar.pos == 0 { return Ok(None) }
+            return Err("unexpected EOF in archive stream")
+        }
+        let _got = try refillMore(mut &ar)
+    }
+    let out = ar.buf[ar.pos..ar.pos + want].clone()
+    ar.pos += want
+    return Ok(Some(out))
+}
+
+pub fn (ar: mut &AutoReader) skipExact(nBytes: int): Result[Unit, str] {
+    var rem = nBytes
+    while rem > 0 {
+        let avail = len(ar.buf) - ar.pos
+        if avail > 0 {
+            let take = min(avail, rem)
+            ar.pos += take
+            rem -= take
+            continue
+        }
+        if ar.rawEof { return Err("unexpected EOF while skipping archive entry") }
+        let _got = try refillMore(mut &ar)
+    }
+    return Ok(Unit{})
+}
+
+pub fn (ar: mut &AutoReader) readAll(): Result[str, str] {
+    var out = ""
+    if ar.pos < len(ar.buf) {
+        out += &ar.buf[ar.pos..]
+        ar.buf = ""
+        ar.pos = 0
+    }
+    while !ar.rawEof {
+        let _got = try refillMore(mut &ar)
+        if ar.pos < len(ar.buf) {
+            out += &ar.buf[ar.pos..]
+            ar.buf = ""
+            ar.pos = 0
+        }
+    }
+    ar.done = true
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------- Streaming TAR Reader
+
+fn tarIsZeroBlock(blk: &str): bool {
+    for i in 0..len(blk) {
+        if blk[i] != '\0' { return false }
+    }
+    return true
+}
+
+fn tarCStr(blk: &str, off: int, maxLen: int): str {
+    var end = off
+    let limit = min(len(blk), off + maxLen)
+    while end < limit && blk[end] != '\0' { end += 1 }
+    return blk[off..end].clone()
+}
+
+fn tarParseNum(blk: &str, off: int, width: int): int {
+    if off >= len(blk) { return 0 }
+    if (int(blk[off]) & 0x80) != 0 {
+        var acc = 0
+        for i in 0..width {
+            var b = int(blk[off + i]) & 0xFF
+            if i == 0 { b = b & 0x7F }
+            acc = (acc << 8) | b
+        }
+        return acc
+    }
+    var acc = 0
+    var i = off
+    let limit = min(len(blk), off + width)
+    while i < limit && (blk[i] == ' ' || blk[i] == '\0') { i += 1 }
+    while i < limit {
+        let c = blk[i]
+        if c < '0' || c > '7' { break }
+        acc = acc * 8 + int(c - '0')
+        i += 1
+    }
+    return acc
+}
+
+fn tarModeStr(mode: int): str {
+    let chars = ['-', '-', '-', '-', '-', '-', '-', '-', '-']
+    let bits = [256, 128, 64, 32, 16, 8, 4, 2, 1]
+    let letters = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x']
+    var out = ""
+    for i in 0..9 {
+        out.addByte(if (mode & bits[i]) != 0 { letters[i] } else { chars[i] })
+    }
+    return out
+}
+
+fn tarKindName(tf: byte): str {
+    if tf == '0' || tf == '\0' { return "file" }
+    if tf == '1' { return "hardlink" }
+    if tf == '2' { return "symlink" }
+    if tf == '3' { return "chardev" }
+    if tf == '4' { return "blockdev" }
+    if tf == '5' { return "dir" }
+    if tf == '6' { return "fifo" }
+    return "other"
+}
+
+fn parsePaxAttrs(raw: &str, paxPath: mut &Option[str], paxLink: mut &Option[str], paxSize: mut &Option[int]) {
+    var i = 0
+    let n = len(raw)
+    while i < n {
+        let sp = strings.indexOfByte(raw, ' ', i)
+        if sp < 0 || sp <= i { break }
+        let lenStr = raw[i..sp]
+        let recLen = strings.parseIntOpt(&lenStr).unwrapOr(0)
+        if recLen <= 0 || i + recLen > n || sp + 1 > i + recLen { break }
+        let kv = raw[sp + 1..i + recLen]
+        let trimmed = strings.trimRight(&kv)
+        match strings.cut(&trimmed, "=") {
+            Some(c) {
+                if c.before == "path" { paxPath = Some(c.after.clone()) }
+                else if c.before == "linkpath" { paxLink = Some(c.after.clone()) }
+                else if c.before == "size" { paxSize = strings.parseIntOpt(&c.after) }
+            }
+            None {}
+        }
+        i += recLen
+    }
+}
+
+pub type TarStream = record {
+    ar: AutoReader
+    patGlob: Option[glob.Pattern]
+    longName: Option[str]
+    longLink: Option[str]
+    paxPath: Option[str]
+    paxLink: Option[str]
+    paxSize: Option[int]
+    pub done: bool
+}
+
+pub fn openTarStream(path: &str, patOpt: Option[str]): Result[TarStream, str] {
+    let ar = try openAutoFile(path)
+    var g: Option[glob.Pattern] = None
+    match patOpt {
+        Some(pat) {
+            if len(pat) > 0 {
+                var opts = glob.defaults()
+                opts.globstar = true
+                g = Some(try glob.compileWith(&pat, opts).mapErr(fn(e: glob.Error): str { return e.toStr() }))
+            }
+        }
+        None {}
+    }
+    return Ok(TarStream{
+        ar: ar,
+        patGlob: g,
+        longName: None,
+        longLink: None,
+        paxPath: None,
+        paxLink: None,
+        paxSize: None,
+        done: false
+    })
+}
+
+fn pickOverride(pax: mut &Option[str], gnu: mut &Option[str], fallback: str): str {
+    let g = replace(mut &gnu, None)
+    match replace(mut &pax, None) {
+        Some(p) { return p }
+        None {}
+    }
+    match g {
+        Some(s) { return s }
+        None { return fallback }
+    }
+}
+
+pub fn (ts: mut &TarStream) nextRow(): Result[Option[[]Val], str] {
+    if ts.done { return Ok(None) }
+    while true {
+        var blk = ""
+        match try ts.ar.readExact(512) {
+            None {
+                ts.done = true
+                return Ok(None)
+            }
+            Some(b) { blk = b }
+        }
+        if tarIsZeroBlock(&blk) {
+            ts.done = true
+            return Ok(None)
+        }
+        let tf = blk[156]
+        var size = tarParseNum(&blk, 124, 12)
+        if tf == 'L' || tf == 'K' || tf == 'x' || tf == 'g' {
+            let pad = ((size + 511) / 512) * 512
+            let metaRaw = (try ts.ar.readExact(pad)).unwrapOr("")
+            let payload = metaRaw[..min(size, len(metaRaw))]
+            let cleanStr = strings.trimRight(&strings.replaceAll(&payload, &"\0", &""))
+            if tf == 'L' { ts.longName = Some(cleanStr) }
+            else if tf == 'K' { ts.longLink = Some(cleanStr) }
+            else if tf == 'x' {
+                parsePaxAttrs(&payload, mut &ts.paxPath, mut &ts.paxLink, mut &ts.paxSize)
+            }
+            continue
+        }
+
+        let namePart = tarCStr(&blk, 0, 100)
+        let prefix = tarCStr(&blk, 345, 155)
+        let defaultName = if len(prefix) > 0 { prefix + "/" + namePart } else { namePart }
+        let entryPath = pickOverride(mut &ts.paxPath, mut &ts.longName, defaultName)
+        let linkTarget = pickOverride(mut &ts.paxLink, mut &ts.longLink, tarCStr(&blk, 157, 100))
+        match replace(mut &ts.paxSize, None) {
+            Some(ps) { size = ps }
+            None {}
+        }
+
+        let mode = tarParseNum(&blk, 100, 8)
+        let uid = tarParseNum(&blk, 108, 8)
+        let gid = tarParseNum(&blk, 116, 8)
+        let mtime = tarParseNum(&blk, 136, 12)
+        let uname = tarCStr(&blk, 265, 32)
+        let gname = tarCStr(&blk, 297, 32)
+
+        let pad = ((size + 511) / 512) * 512
+        if pad > 0 {
+            try ts.ar.skipExact(pad)
+        }
+
+        var matches = true
+        match &ts.patGlob {
+            Some(g) { matches = g.matches(&entryPath) }
+            None {}
+        }
+        if !matches { continue }
+
+        return Ok(Some([
+            Val.Text(entryPath),
+            Val.Text(tarKindName(tf)),
+            Val.Int(size),
+            Val.Int(mtime),
+            Val.Int(mode & 0xFFF),
+            Val.Text(tarModeStr(mode)),
+            Val.Int(uid),
+            Val.Int(gid),
+            Val.Text(uname),
+            Val.Text(gname),
+            Val.Text(linkTarget)
+        ]))
+    }
+    return Ok(None)
+}
+
+pub fn readTarMember(archivePath: &str, wantMember: &str): Result[str, str] {
+    var ar = try openAutoFile(archivePath)
+    var longName: Option[str] = None
+    var paxPath: Option[str] = None
+    var paxLink: Option[str] = None
+    var paxSize: Option[int] = None
+    while true {
+        var blk = ""
+        match try ar.readExact(512) {
+            None { break }
+            Some(b) { blk = b }
+        }
+        if tarIsZeroBlock(&blk) { break }
+        let tf = blk[156]
+        var size = tarParseNum(&blk, 124, 12)
+        if tf == 'L' || tf == 'K' || tf == 'x' || tf == 'g' {
+            let pad = ((size + 511) / 512) * 512
+            let metaRaw = (try ar.readExact(pad)).unwrapOr("")
+            let payload = metaRaw[..min(size, len(metaRaw))]
+            let cleanStr = strings.trimRight(&strings.replaceAll(&payload, &"\0", &""))
+            if tf == 'L' { longName = Some(cleanStr) }
+            else if tf == 'x' { parsePaxAttrs(&payload, mut &paxPath, mut &paxLink, mut &paxSize) }
+            continue
+        }
+        let namePart = tarCStr(&blk, 0, 100)
+        let prefix = tarCStr(&blk, 345, 155)
+        let defaultName = if len(prefix) > 0 { prefix + "/" + namePart } else { namePart }
+        let entryPath = pickOverride(mut &paxPath, mut &longName, defaultName)
+        let _dlink = replace(mut &paxLink, None)
+        match replace(mut &paxSize, None) {
+            Some(ps) { size = ps }
+            None {}
+        }
+        let pad = ((size + 511) / 512) * 512
+        let w1 = strings.trimPrefix(wantMember, "./")
+        let normWant = strings.trimPrefix(&w1, "/")
+        let g1 = strings.trimPrefix(&entryPath, "./")
+        let normGot = strings.trimPrefix(&g1, "/")
+        if entryPath == wantMember || normGot == normWant {
+            let data = (try ar.readExact(pad)).unwrapOr("")
+            return Ok(data[..min(size, len(data))].clone())
+        }
+        if pad > 0 {
+            try ar.skipExact(pad)
+        }
+    }
+    return Err($"tar member not found in {archivePath}: {wantMember}")
+}
+
+// ---------------------------------------------------------------- YAML conversion
+
+pub fn yamlNodeToJson(n: &yaml.Node): json.Json {
+    match n.kind() {
+        yaml.Kind.Null { return json.null() }
+        yaml.Kind.Bool { return json.boolean(n.asBool().unwrapOr(false)) }
+        yaml.Kind.Int {
+            match n.asInt() {
+                Some(iv) { return json.integer(iv) }
+                None { return json.number(n.asFloat().unwrapOr(0.0f)) }
+            }
+        }
+        yaml.Kind.Float { return json.number(n.asFloat().unwrapOr(0.0f)) }
+        yaml.Kind.Str { return json.string(&n.asStr().unwrapOr("")) }
+        yaml.Kind.Seq {
+            var arr: []json.Json = []
+            for it in n.items() {
+                append(mut &arr, yamlNodeToJson(it))
+            }
+            return json.arrayOf(arr)
+        }
+        yaml.Kind.Map {
+            var obj = json.object()
+            for ent in n.entries() {
+                let k = ent.key.asStr().unwrapOr(yamlNodeToJson(&ent.key).toStr())
+                obj.set(&k, yamlNodeToJson(&ent.value))
+            }
+            return obj
+        }
+    }
+}
+
+pub fn yamlStrToJsonItems(text: &str): Result[[]json.Json, str] {
+    let docs = try yaml.parseAll(text).mapErr(fn(e: yaml.Error): str { return e.toStr() })
+    var out: []json.Json = []
+    for d in docs {
+        let j = yamlNodeToJson(d)
+        if len(docs) == 1 && j.isArray() {
+            for i in 0..j.size() {
+                append(mut &out, j.item(i))
+            }
+        } else {
+            append(mut &out, j)
+        }
+    }
+    return Ok(out)
+}
+
+pub fn yamlToJsonStr(text: &str): Result[str, str] {
+    let n = try yaml.parse(text).mapErr(fn(e: yaml.Error): str { return e.toStr() })
+    return Ok(yamlNodeToJson(&n).toStr())
+}

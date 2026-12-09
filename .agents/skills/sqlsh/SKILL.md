@@ -65,9 +65,11 @@ sqlsh -F json -c "FROM grep('src/**/*.lxl', 'fn main') LIMIT 20 SELECT path, lin
 # CSV analytics with QUALIFY (top 2 per group)
 sqlsh -F json -c "FROM read_csv('data.csv') SELECT dept, name, salary::int AS sal, row_number() OVER (PARTITION BY dept ORDER BY salary::int DESC) AS rnk QUALIFY rnk <= 2"
 
-# SQL/JSON extraction and JSON_TABLE expansion
+# SQL/JSON, YAML, and compressed archives (.gz/.zst/.tar)
 sqlsh -F json -c "FROM read_json('package.json') SELECT name, scripts->>'test' AS test_cmd"
-sqlsh -F json -c "FROM read_jsonl('events.jsonl') WHERE payload->>'level' = 'error' LIMIT 50"
+sqlsh -F json -c "FROM read_yaml('config.yaml') SELECT *"
+sqlsh -F json -c "FROM read_jsonl('events.jsonl.gz') WHERE payload->>'level' = 'error' LIMIT 50"
+sqlsh -F json -c "FROM tar('bundle.tar.gz', '*.log') ORDER BY size DESC LIMIT 10"
 
 # Volatile /proc sampling with sparkline trend & delta
 sqlsh -c "FROM watch_processes(0.5, 6) GROUP BY pid, comm HAVING max(rss_bytes) > min(rss_bytes) SELECT pid, comm, sparkline(rss_bytes) AS trend, human_bytes(max(rss_bytes)-min(rss_bytes)) AS delta"

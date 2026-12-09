@@ -19,6 +19,7 @@ import "regex"
 import "strings"
 import "time"
 import "./htop_proc" as hp
+import "./sqlsh_archive"
 import "./sqlsh_ast"
 import "./sqlsh_inotify"
 import "./sqlsh_json"
@@ -80,10 +81,13 @@ pub fn catalogMeta(): []TableMeta {
         TableMeta{schema: "fs", name: "du", kind: "table / table_fn(root?, max_depth?)", cols: "path, dir, depth, bytes, files, dirs", desc: "Recursive directory disk usage summary (alias: du)"},
         TableMeta{schema: "fs", name: "lines", kind: "table_fn(path)", cols: "path, line_no, line", desc: "Lines of a text file"},
         TableMeta{schema: "fs", name: "grep", kind: "table_fn(path_or_glob, pattern)", cols: "path, line_no, line", desc: "Regex search across a file, directory, or glob"},
-        TableMeta{schema: "fs", name: "read_text", kind: "table_fn(path)", cols: "path, size, content", desc: "Whole file contents as text"},
-        TableMeta{schema: "fs", name: "read_csv", kind: "table_fn(path, delim?)", cols: "<header columns>", desc: "CSV/TSV file parsed with header row"},
-        TableMeta{schema: "fs", name: "read_json", kind: "table_fn(path)", cols: "<inferred columns>", desc: "JSON file (object or array of objects)"},
-        TableMeta{schema: "fs", name: "read_jsonl", kind: "table_fn(path)", cols: "<inferred columns>", desc: "Newline-delimited JSON file"},
+        TableMeta{schema: "fs", name: "read_text", kind: "table_fn(path)", cols: "path, size, content", desc: "Whole file contents as text (auto-decompresses .gz / .zst)"},
+        TableMeta{schema: "fs", name: "read_csv", kind: "table_fn(path, delim?)", cols: "<header columns>", desc: "CSV/TSV file parsed with header row (auto-decompresses .gz / .zst)"},
+        TableMeta{schema: "fs", name: "read_json", kind: "table_fn(path)", cols: "<inferred columns>", desc: "JSON file (object or array of objects; supports .gz / .zst)"},
+        TableMeta{schema: "fs", name: "read_jsonl", kind: "table_fn(path)", cols: "<inferred columns>", desc: "Newline-delimited JSON file (supports .gz / .zst)"},
+        TableMeta{schema: "fs", name: "read_yaml", kind: "table_fn(path)", cols: "<inferred columns>", desc: "YAML file parsed into rows (single/multi-doc or sequence; supports .gz / .zst)"},
+        TableMeta{schema: "fs", name: "tar", kind: "table_fn(path, glob?)", cols: "path, kind, size, mtime, mode, perm, uid, gid, uname, gname, linkname", desc: "Stream tar archive members (.tar, .tar.gz/.tgz, .tar.zst/.tzst)"},
+        TableMeta{schema: "fs", name: "tar_read", kind: "table_fn(archive, member)", cols: "archive, path, size, content", desc: "Read a single member file from a tar archive (.tar, .tar.gz, .tar.zst)"},
         TableMeta{schema: "fs", name: "watch", kind: "table_fn(path?, duration_sec?, max_depth?, events?)", cols: "seq, elapsed_ms, ts, event, events, path, dir, name, is_dir, cookie, wd, mask", desc: "Stream live Linux inotify filesystem events (aliases: watch_fs, inotify)"},
         TableMeta{schema: "sh", name: "exec", kind: "table_fn(cmd)", cols: "line_no, line", desc: "Stdout lines from running a shell command"},
         TableMeta{schema: "sh", name: "stdin", kind: "table / table_fn()", cols: "line_no, line", desc: "Lines from standard input"},
@@ -135,6 +139,9 @@ fn resolveAlias(schema: &str, name: &str): SchemaName {
     if name == "read_csv" { return SchemaName{schema: "fs", name: "read_csv"} }
     if name == "read_json" { return SchemaName{schema: "fs", name: "read_json"} }
     if name == "read_jsonl" { return SchemaName{schema: "fs", name: "read_jsonl"} }
+    if name == "read_yaml" { return SchemaName{schema: "fs", name: "read_yaml"} }
+    if name == "tar" { return SchemaName{schema: "fs", name: "tar"} }
+    if name == "tar_read" { return SchemaName{schema: "fs", name: "tar_read"} }
     if name == "watch_fs" || name == "inotify" { return SchemaName{schema: "fs", name: "watch"} }
     if name == "exec" { return SchemaName{schema: "sh", name: "exec"} }
     if name == "stdin" { return SchemaName{schema: "sh", name: "stdin"} }
@@ -739,6 +746,7 @@ type StreamTag = value closed {
     Series
     Watch
     Inotify
+    Tar
 }
 
 pub type SourceStream = record {
@@ -746,7 +754,7 @@ pub type SourceStream = record {
     tag: StreamTag
     memRows: [][]Val
     memIdx: int
-    reader: Option[io.Reader]
+    autoReader: Option[sqlsh_archive.AutoReader]
     curPath: str
     includePath: bool
     lineNo: int
@@ -773,6 +781,7 @@ pub type SourceStream = record {
     watchStartNs: int
     watchHint: SourceHint
     inotify: Option[sqlsh_inotify.InotifyStream]
+    tar: Option[sqlsh_archive.TarStream]
     done: bool
 }
 
@@ -786,7 +795,7 @@ fn emptyStream(cols: []str, tag: StreamTag): SourceStream {
         tag: tag,
         memRows: [],
         memIdx: 0,
-        reader: None,
+        autoReader: None,
         curPath: "",
         includePath: false,
         lineNo: 0,
@@ -813,6 +822,7 @@ fn emptyStream(cols: []str, tag: StreamTag): SourceStream {
         watchStartNs: 0,
         watchHint: defaultHint(),
         inotify: None,
+        tar: None,
         done: false
     }
 }
@@ -873,7 +883,7 @@ fn nextFileStep(st: mut &FilesState): Option[[]Val] {
 
 fn nextLineRow(s: mut &SourceStream): Result[Option[[]Val], str] {
     if s.done { return Ok(None) }
-    match replace(mut &s.reader, None) {
+    match replace(mut &s.autoReader, None) {
         None {
             s.done = true
             return Ok(None)
@@ -884,7 +894,7 @@ fn nextLineRow(s: mut &SourceStream): Result[Option[[]Val], str] {
                 Ok(opt) {
                     match opt {
                         Some(line) {
-                            s.reader = Some(rdr)
+                            s.autoReader = Some(rdr)
                             s.lineNo += 1
                             if s.includePath {
                                 return Ok(Some([Val.Text(s.curPath.clone()), Val.Int(s.lineNo), Val.Text(line)]))
@@ -899,7 +909,7 @@ fn nextLineRow(s: mut &SourceStream): Result[Option[[]Val], str] {
                 }
                 Err(e) {
                     s.done = true
-                    return Err(e.toStr())
+                    return Err(e)
                 }
             }
         }
@@ -1016,7 +1026,7 @@ fn nextGrepFilePath(s: mut &SourceStream): Option[str] {
 fn nextGrepRow(s: mut &SourceStream): Result[Option[[]Val], str] {
     if s.done { return Ok(None) }
     while true {
-        match replace(mut &s.reader, None) {
+        match replace(mut &s.autoReader, None) {
             Some(rdr0) {
                 var rdr = rdr0
                 match rdr.readLine() {
@@ -1028,7 +1038,7 @@ fn nextGrepRow(s: mut &SourceStream): Result[Option[[]Val], str] {
                                     Some(re) { re.isMatch(&line) }
                                     None { false }
                                 }
-                                s.reader = Some(rdr)
+                                s.autoReader = Some(rdr)
                                 if matched {
                                     return Ok(Some([
                                         Val.Text(s.curPath.clone()),
@@ -1052,13 +1062,18 @@ fn nextGrepRow(s: mut &SourceStream): Result[Option[[]Val], str] {
                 return Ok(None)
             }
             Some(fp) {
-                match io.open(&fp) {
+                match sqlsh_archive.openAutoFile(&fp) {
                     Ok(rdr) {
                         s.curPath = fp
                         s.lineNo = 0
-                        s.reader = Some(rdr)
+                        s.autoReader = Some(rdr)
                     }
-                    Err(_) {}
+                    Err(_) {
+                        if !s.grepWalk {
+                            s.done = true
+                            return Err("cannot open file: " + fp)
+                        }
+                    }
                 }
             }
         }
@@ -1204,6 +1219,22 @@ pub fn (s: mut &SourceStream) next(): Result[Option[[]Val], str] {
                 None { return Ok(None) }
             }
         }
+        StreamTag.Tar {
+            match replace(mut &s.tar, None) {
+                Some(ts0) {
+                    var ts = ts0
+                    let res = ts.nextRow()
+                    match &res {
+                        Ok(opt) {
+                            if opt.isSome() { s.tar = Some(ts) } else { s.done = true }
+                        }
+                        Err(_) { s.done = true }
+                    }
+                    return res
+                }
+                None { return Ok(None) }
+            }
+        }
     }
 }
 
@@ -1254,16 +1285,17 @@ fn openFilesStream(rootOpt: Option[str], maxDepth: int): Result[SourceStream, st
 }
 
 fn openLinesStream(path: &str): Result[SourceStream, str] {
-    let rdr = try io.open(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let rdr = try sqlsh_archive.openAutoFile(path)
     var s = emptyStream(["path", "line_no", "line"], StreamTag.Lines)
-    s.reader = Some(rdr)
+    s.autoReader = Some(rdr)
     s.curPath = path.clone()
     s.includePath = true
     return Ok(s)
 }
 
 fn readTextFile(path: &str): Result[TableData, str] {
-    let text = try io.read(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var ar = try sqlsh_archive.openAutoFile(path)
+    let text = try ar.readAll()
     return Ok(TableData{
         cols: ["path", "size", "content"],
         rows: [[Val.Text(path.clone()), Val.Int(len(text)), Val.Text(text)]]
@@ -1312,14 +1344,17 @@ fn openGrepStream(target: &str, pattern: &str): Result[SourceStream, str] {
 }
 
 fn readCsvFile(path: &str, delimOpt: Option[str]): Result[TableData, str] {
-    let text = try io.read(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var ar = try sqlsh_archive.openAutoFile(path)
+    let text = try ar.readAll()
     var opts = csv.defaults()
     match delimOpt {
         Some(d) {
             if len(d) > 0 { opts.delimiter = d[0] }
         }
         None {
-            if strings.endsWith(path, ".tsv") { opts = csv.tsv() }
+            if strings.endsWith(path, ".tsv") || strings.endsWith(path, ".tsv.gz") || strings.endsWith(path, ".tsv.zst") {
+                opts = csv.tsv()
+            }
         }
     }
     let tbl = try csv.parseTableWith(&text, opts).mapErr(fn(e: csv.Error): str { return e.toStr() })
@@ -1402,7 +1437,8 @@ fn jsonItemsToTable(items: &[json.Json]): TableData {
 }
 
 fn readJsonFile(path: &str): Result[TableData, str] {
-    let text = try io.read(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var ar = try sqlsh_archive.openAutoFile(path)
+    let text = try ar.readAll()
     let j = try json.parse(&text).mapErr(fn(e: json.Error): str { return e.toStr() })
     if j.isArray() {
         var items: []json.Json = []
@@ -1415,11 +1451,11 @@ fn readJsonFile(path: &str): Result[TableData, str] {
 }
 
 fn readJsonlFile(path: &str, maxRows: int): Result[TableData, str] {
-    var rdr = try io.open(path).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var rdr = try sqlsh_archive.openAutoFile(path)
     var items: []json.Json = []
     while true {
         if maxRows >= 0 && len(items) >= maxRows { break }
-        match try rdr.readLine().mapErr(fn(e: io.IoError): str { return e.toStr() }) {
+        match try rdr.readLine() {
             None { break }
             Some(line) {
                 let t = strings.trim(&line)
@@ -1430,6 +1466,35 @@ fn readJsonlFile(path: &str, maxRows: int): Result[TableData, str] {
         }
     }
     return Ok(jsonItemsToTable(&items))
+}
+
+fn readYamlFile(path: &str): Result[TableData, str] {
+    var ar = try sqlsh_archive.openAutoFile(path)
+    let text = try ar.readAll()
+    let items = try sqlsh_archive.yamlStrToJsonItems(&text)
+    return Ok(jsonItemsToTable(&items))
+}
+
+pub fn yamlToJson(text: &str): Result[str, str] {
+    return sqlsh_archive.yamlToJsonStr(text)
+}
+
+fn openTarListStream(path: &str, patOpt: Option[str]): Result[SourceStream, str] {
+    let ts = try sqlsh_archive.openTarStream(path, patOpt)
+    var s = emptyStream(
+        ["path", "kind", "size", "mtime", "mode", "perm", "uid", "gid", "uname", "gname", "linkname"],
+        StreamTag.Tar
+    )
+    s.tar = Some(ts)
+    return Ok(s)
+}
+
+fn readTarEntry(archivePath: &str, member: &str): Result[TableData, str] {
+    let content = try sqlsh_archive.readTarMember(archivePath, member)
+    return Ok(TableData{
+        cols: ["archive", "path", "size", "content"],
+        rows: [[Val.Text(archivePath.clone()), Val.Text(member.clone()), Val.Int(len(content)), Val.Text(content)]]
+    })
 }
 
 fn openExecStream(cmdStr: &str): Result[SourceStream, str] {
@@ -1461,7 +1526,7 @@ fn openStdinStream(cachedStdin: &Option[str]): Result[SourceStream, str] {
                 return Ok(streamFromTable(TableData{cols: ["line_no", "line"], rows: []}))
             }
             var s = emptyStream(["line_no", "line"], StreamTag.Lines)
-            s.reader = Some(io.stdin())
+            s.autoReader = Some(sqlsh_archive.fromIoReader(io.stdin()))
             s.curPath = "<stdin>"
             s.includePath = false
             return Ok(s)
@@ -2084,6 +2149,20 @@ pub fn loadSourceStream(schema: &str, name: &str, args: &[]Val, hint: &SourceHin
     if sc == "fs" && nm == "read_jsonl" {
         let path = expandPath(&try argStr(args, 0, "fs.read_jsonl"))
         return Ok(streamFromTable(try readJsonlFile(&path, hint.maxRows)))
+    }
+    if sc == "fs" && nm == "read_yaml" {
+        let path = expandPath(&try argStr(args, 0, "fs.read_yaml"))
+        return Ok(streamFromTable(try readYamlFile(&path)))
+    }
+    if sc == "fs" && nm == "tar" {
+        let path = expandPath(&try argStr(args, 0, "fs.tar"))
+        let pat = argOptStr(args, 1)
+        return openTarListStream(&path, pat)
+    }
+    if sc == "fs" && nm == "tar_read" {
+        let archive = expandPath(&try argStr(args, 0, "fs.tar_read"))
+        let member = try argStr(args, 1, "fs.tar_read")
+        return Ok(streamFromTable(try readTarEntry(&archive, &member)))
     }
     if sc == "fs" && nm == "watch" {
         let target = expandPath(&argOptStr(args, 0).unwrapOr("."))

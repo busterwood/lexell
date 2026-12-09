@@ -1700,6 +1700,91 @@ fn main() {{
         assert rc["hx_int"] == "ff" and rc["hx_str"] == "415a" and rc["unhx"] == "AZ", rc
         assert rc["rl_link"] == hash_file and rc["rl_reg"] is None and rc["rp_eq"] is True, rc
 
+        # ------------------------------------------------------------------
+        # 19. Bundle 2: Transparent .gz/.zst, fs.tar, fs.tar_read, YAML
+        # ------------------------------------------------------------------
+        import gzip, shutil, tarfile
+
+        gz_log = os.path.join(tmp, "app.log.gz")
+        with gzip.open(gz_log, "wt", encoding="utf-8") as gf:
+            gf.write("INFO boot ok\nERROR disk full\nWARN retrying\nERROR timeout\n")
+
+        tsv_gz = os.path.join(tmp, "items.tsv.gz")
+        with gzip.open(tsv_gz, "wt", encoding="utf-8") as gf:
+            gf.write("sku\tqty\nA1\t5\nB2\t9\n")
+
+        jsonl_gz = os.path.join(tmp, "stream.jsonl.gz")
+        with gzip.open(jsonl_gz, "wt", encoding="utf-8") as gf:
+            gf.write('{"id":1,"lvl":"warn"}\n{"id":2,"lvl":"err"}\n')
+
+        yaml_path = os.path.join(tmp, "config.yaml")
+        with open(yaml_path, "w") as yf:
+            yf.write("service: api\nport: 8080\ntags:\n  - prod\n  - fast\nmeta:\n  owner: alice\n")
+
+        yaml_gz = os.path.join(tmp, "services.yaml.gz")
+        with gzip.open(yaml_gz, "wt", encoding="utf-8") as yf:
+            yf.write("---\nname: auth\nport: 9000\n---\nname: billing\nport: 9001\n")
+
+        r_gz = run_json(
+            exe,
+            f"""
+            SELECT
+                (FROM lines('{gz_log}') WHERE line LIKE 'ERROR%' SELECT count(*)) AS gz_errs,
+                (FROM grep('{tmp}/*.log.gz', 'timeout') SELECT count(*)) AS gz_grep,
+                (FROM read_text('{gz_log}') SELECT contains(content, 'disk full')) AS gz_txt,
+                (FROM read_csv('{tsv_gz}') SELECT sum(qty::int)) AS tsv_sum,
+                (FROM read_jsonl('{jsonl_gz}') LIMIT 1 SELECT id) AS jsonl_first,
+                (FROM read_yaml('{yaml_path}') SELECT service, port, meta->>'owner' AS owner) AS y_svc,
+                (FROM read_yaml('{yaml_gz}') WHERE port > 9000 SELECT name) AS y_multi,
+                from_yaml('k: 42')->'k' AS y_scalar
+            """,
+        )
+        assert r_gz == [{
+            "gz_errs": 2,
+            "gz_grep": 1,
+            "gz_txt": True,
+            "tsv_sum": 14,
+            "jsonl_first": 1,
+            "y_svc": "api",
+            "y_multi": "billing",
+            "y_scalar": "42",
+        }], r_gz
+
+        # TAR / TAR.GZ with subdirectories, long PAX filename (>120 chars), and symlink
+        tar_gz = os.path.join(tmp, "bundle.tar.gz")
+        long_member = "deep/" + ("sub_" * 28) + "hello.txt"
+        src_hello = os.path.join(tmp, "tar_hello.txt")
+        src_cfg = os.path.join(tmp, "tar_cfg.json")
+        with open(src_hello, "w") as fh:
+            fh.write("inside tar hello\n")
+        with open(src_cfg, "w") as fh:
+            fh.write('{"v":3}')
+        with tarfile.open(tar_gz, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+            tf.add(src_hello, arcname=long_member)
+            tf.add(src_cfg, arcname="etc/cfg.json")
+            ti = tarfile.TarInfo("etc/cfg.link")
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = "cfg.json"
+            tf.addfile(ti)
+
+        r_tar = run_json(exe, f"FROM fs.tar('{tar_gz}') ORDER BY path SELECT path, kind, size, linkname")
+        assert len(r_tar) == 3, r_tar
+        assert r_tar[0]["path"] == long_member and r_tar[0]["kind"] == "file" and r_tar[0]["size"] == len("inside tar hello\n"), r_tar
+        assert r_tar[1]["path"] == "etc/cfg.json" and r_tar[2]["kind"] == "symlink" and r_tar[2]["linkname"] == "cfg.json", r_tar
+
+        r_tar_glob = run_json(exe, f"FROM tar('{tar_gz}', 'etc/*') ORDER BY path SELECT path")
+        assert [x["path"] for x in r_tar_glob] == ["etc/cfg.json", "etc/cfg.link"], r_tar_glob
+
+        r_tar_read = run_json(exe, f"FROM tar_read('{tar_gz}', '{long_member}') SELECT size, content")
+        assert r_tar_read == [{"size": len("inside tar hello\n"), "content": "inside tar hello\n"}], r_tar_read
+
+        # Optional zstd smoke test when zstd binary is installed on host
+        if shutil.which("zstd"):
+            zst_file = os.path.join(tmp, "app.log.zst")
+            subprocess.run(["zstd", "-q", "-k", "-f", os.path.join(tmp, "a.log"), "-o", zst_file], check=True)
+            r_zst = run_json(exe, f"FROM lines('{zst_file}') SELECT count(*) AS n")
+            assert len(r_zst) == 1 and r_zst[0]["n"] >= 1, r_zst
+
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0
 

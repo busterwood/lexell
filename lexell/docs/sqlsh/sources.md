@@ -139,12 +139,15 @@ See [Row pattern recognition (`MATCH_RECOGNIZE`)](match-recognize.md) for correl
 | `fs.files([root [, max_depth]])` | `files` | `name, path, dir, ext, kind, size, mtime, mode, perm, uid, gid, ino, nlink` | Lazy streaming recursive walk (default `'.'`, skips unreadable dirs) |
 | `fs.df([path])` | `df` | `device, mountpoint, fstype, total_bytes, used_bytes, avail_bytes, pct_used, inodes_total, inodes_free` | Filesystem disk & inode usage (`statvfs`) |
 | `fs.du([root [, max_depth]])` | `du` | `path, dir, depth, bytes, files, dirs` | Recursive directory disk usage summary (deduplicates hardlinks) |
-| `fs.lines(path)` | `lines` | `path, line_no, line` | Lazy streaming line reader (64 KiB buffer) |
-| `fs.grep(path_or_glob, pattern)` | `grep` | `path, line_no, line` | Lazy streaming regex search over a file, directory, or `**` glob |
-| `fs.read_text(path)` | `read_text` | `path, size, content` | Whole file as a single row |
-| `fs.read_csv(path [, delim])` | `read_csv` | *header columns* | CSV/TSV with header row (auto-selects tab for `.tsv`; columns are text — cast with `::int`/`::float`) |
-| `fs.read_json(path)` | `read_json` | *inferred keys* | JSON object (1 row) or array of objects (N rows) |
-| `fs.read_jsonl(path)` | `read_jsonl` | *inferred keys* | Newline-delimited JSON (one object per line) |
+| `fs.lines(path)` | `lines` | `path, line_no, line` | Lazy streaming line reader (64 KiB buffer; auto-decompresses `.gz` / `.zst`) |
+| `fs.grep(path_or_glob, pattern)` | `grep` | `path, line_no, line` | Lazy streaming regex search over files, dirs, globs, `.gz`, and `.zst` |
+| `fs.read_text(path)` | `read_text` | `path, size, content` | Whole file as a single row (auto-decompresses `.gz` / `.zst`) |
+| `fs.read_csv(path [, delim])` | `read_csv` | *header columns* | CSV/TSV with header row (auto-selects tab for `.tsv`/`.tsv.gz`/`.tsv.zst`; cast numbers with `::int`/`::float`) |
+| `fs.read_json(path)` | `read_json` | *inferred keys* | JSON object (1 row) or array of objects (N rows; supports `.gz` / `.zst`) |
+| `fs.read_jsonl(path)` | `read_jsonl` | *inferred keys* | Newline-delimited JSON (supports `.gz` / `.zst`) |
+| `fs.read_yaml(path)` | `read_yaml` | *inferred keys* | YAML file parsed into rows (single/multi-doc or sequence; supports `.gz` / `.zst`) |
+| `fs.tar(path [, glob])` | `tar` | `path, kind, size, mtime, mode, perm, uid, gid, uname, gname, linkname` | Stream members of `.tar`, `.tar.gz`/`.tgz`, or `.tar.zst`/`.tzst` |
+| `fs.tar_read(archive, member)` | `tar_read` | `archive, path, size, content` | Read a single member file from a `.tar`, `.tar.gz`, or `.tar.zst` archive |
 
 > **Environment variable & tilde expansion:** All `fs.*` path arguments (as well as REPL `cd`, TUI export paths, and Tab path completion) automatically expand `$VAR`, `${VAR}`, `${VAR:-default}`, `\$` escapes, and leading `~/`:
 > ```sql
@@ -165,6 +168,11 @@ SELECT name, dept, salary::int AS sal;
 -- TSV auto-detected from .tsv extension, or pass an explicit 1-char delimiter
 FROM read_csv('metrics.tsv') LIMIT 20;
 FROM read_csv('export.psv', '|') LIMIT 20;
+
+-- Compressed logs, YAML configs, and tar archives work directly in-process
+FROM grep('/var/log/*.log.gz', 'ERROR') LIMIT 20 SELECT path, line_no, line;
+FROM fs.tar('release.tar.gz', '*.md') ORDER BY size DESC SELECT path, human_bytes(size) AS sz;
+FROM read_yaml('docker-compose.yml') SELECT services->>'web' AS web_cfg;
 ```
 
 ---

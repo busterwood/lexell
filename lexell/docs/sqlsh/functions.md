@@ -93,6 +93,7 @@ Every aggregate works in `GROUP BY`, inside `OVER (...)` window frames, and insi
 | `iif(cond, then_val, else_val)` | Inline conditional |
 | `typeof(x)` | Runtime type name (`'null'`, `'int'`, `'float'`, `'bool'`, `'text'`) |
 | `to_int(x)` / `to_float(x)` / `to_str(x)` | Explicit conversions (also `CAST(x AS type)` and `x::type`) |
+| `from_yaml(s)` / `yaml_to_json(s)` | Convert YAML text into JSON text usable with `->` / `->>` / `JSON_VALUE` |
 
 ---
 
