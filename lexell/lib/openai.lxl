@@ -722,7 +722,7 @@ pub fn (c: &Client) stream(model: &str, messages: &[Message], tools: &[Tool], pa
 
 // stream for a body written with newBody (or requestBody).
 pub fn (c: &Client) streamBody(body: str): Result[Stream, Error] {
-    return c.streamWith("/chat/completions", body, ChatParser{reasoningField: c.cfg.reasoningField.clone(), calls: 0})
+    return c.streamWith("/chat/completions", body, ChatParser{reasoningField: c.cfg.reasoningField.clone(), calls: 0, thinkState: 0, thinkBuf: ""})
 }
 
 // Posts body to path (under baseUrl) and streams the reply's events
@@ -834,12 +834,19 @@ fn seconds(ms: int): str {
     return ms.toStr() + " ms"
 }
 
+const THINK_OPEN = "<think>"
+const THINK_CLOSE = "</think>"
+
 // The Chat Completions events: each a chat.completion.chunk, or [DONE].
 // calls: the tool calls seen so far (pieces without an index number on from them).
-type ChatParser = record { reasoningField: str; calls: int }
+// thinkState: 0 before non-whitespace text, 1 inside a leading <think>...</think> block, 2 normal text.
+type ChatParser = record { reasoningField: str; calls: int; thinkState: int; thinkBuf: str }
 
 pub fn (p: mut &ChatParser) event(name: &str, data: &str, out: mut &[]Delta): Result[bool, Error] {
-    if data == "[DONE]" { return Ok(true) }
+    if data == "[DONE]" {
+        p.flushContent(out)
+        return Ok(true)
+    }
     let j = match json.parse(data) {
         Ok(v) { v }
         Err(e) { return Err(protocolError(&("an event is not JSON: " + e.toStr()))) }
@@ -859,7 +866,10 @@ pub fn (p: mut &ChatParser) event(name: &str, data: &str, out: mut &[]Delta): Re
                 match c0.get("finish_reason") {
                     Some(f) {
                         match f.asStr() {
-                            Some(r) { append(out, Delta.Finish(r)) }
+                            Some(r) {
+                                p.flushContent(out)
+                                append(out, Delta.Finish(r))
+                            }
                             None {}
                         }
                     }
@@ -896,11 +906,105 @@ fn prefillOf(pf: &json.Json): Delta {
         cached: wholeOf(pf, "cached_tokens", 1.0f), tokPerS: wholeOf(pf, "tok_s", 1.0f), etaMs: wholeOf(pf, "eta_s", 1000.0f)}
 }
 
+fn reasoningOf(d: &json.Json, primary: &str): str {
+    let r = strField(d, primary)
+    if len(r) > 0 { return r }
+    if primary == "reasoning_content" {
+        let alt = strField(d, "reasoning")
+        if len(alt) > 0 { return alt }
+        match d.get("reasoning_details") {
+            Some(rd) {
+                if rd.isArray() {
+                    var out = ""
+                    for item in rd.items() {
+                        let txt = strField(&item, "text")
+                        if len(txt) > 0 {
+                            out += txt
+                        } else {
+                            out += strField(&item, "summary")
+                        }
+                    }
+                    if len(out) > 0 { return out }
+                }
+            }
+            None {}
+        }
+    }
+    return ""
+}
+
+fn suffixMatchLen(s: &str, tag: &str): int {
+    let sl = len(s)
+    let tl = len(tag)
+    var n = if sl < tl - 1 { sl } else { tl - 1 }
+    while n > 0 {
+        if strings.endsWith(s, tag[0..n]) { return n }
+        n -= 1
+    }
+    return 0
+}
+
+fn (p: mut &ChatParser) flushContent(out: mut &[]Delta) {
+    let rem = replace(mut &p.thinkBuf, "")
+    if len(rem) > 0 {
+        if p.thinkState == 1 { append(out, Delta.Reasoning(rem)) }
+        else { append(out, Delta.Text(rem)) }
+    }
+    p.thinkState = 2
+}
+
+fn (p: mut &ChatParser) pushContent(t: &str, out: mut &[]Delta) {
+    if len(t) == 0 { return }
+    if p.thinkState == 2 {
+        append(out, Delta.Text(t.clone()))
+        return
+    }
+    p.thinkBuf += t
+    while len(p.thinkBuf) > 0 {
+        if p.thinkState == 0 {
+            var ws = 0
+            while ws < len(p.thinkBuf) {
+                let b = p.thinkBuf[ws]
+                if b != ' ' && b != '\t' && b != '\r' && b != '\n' { break }
+                ws += 1
+            }
+            if ws == len(p.thinkBuf) { break }
+            let tail = p.thinkBuf[ws..].clone()
+            if strings.startsWith(&tail, THINK_OPEN) {
+                p.thinkBuf = tail[len(THINK_OPEN)..].clone()
+                p.thinkState = 1
+                continue
+            }
+            if len(tail) < len(THINK_OPEN) && strings.startsWith(THINK_OPEN, &tail) { break }
+            let text = replace(mut &p.thinkBuf, "")
+            if len(text) > 0 { append(out, Delta.Text(text)) }
+            p.thinkState = 2
+            break
+        }
+        let closeAt = strings.indexOf(&p.thinkBuf, THINK_CLOSE, 0)
+        if closeAt >= 0 {
+            if closeAt > 0 { append(out, Delta.Reasoning(p.thinkBuf[0..closeAt].clone())) }
+            let after = p.thinkBuf[closeAt + len(THINK_CLOSE)..].clone()
+            p.thinkBuf = ""
+            p.thinkState = 2
+            if len(after) > 0 { append(out, Delta.Text(after)) }
+            break
+        }
+        let keep = suffixMatchLen(&p.thinkBuf, THINK_CLOSE)
+        let emitLen = len(p.thinkBuf) - keep
+        if emitLen > 0 {
+            append(out, Delta.Reasoning(p.thinkBuf[0..emitLen].clone()))
+            p.thinkBuf = p.thinkBuf[emitLen..].clone()
+        }
+        break
+    }
+}
+
 fn (p: mut &ChatParser) delta(d: &json.Json, out: mut &[]Delta) {
-    let r = strField(d, &p.reasoningField)
+    let r = reasoningOf(d, &p.reasoningField)
     if len(r) > 0 { append(out, Delta.Reasoning(r)) }
     let t = strField(d, "content")
-    if len(t) > 0 { append(out, Delta.Text(t)) }
+    if len(t) > 0 { p.pushContent(&t, out) }
     match d.get("tool_calls") {
         Some(tcs) {
             for i in 0..tcs.size() {
