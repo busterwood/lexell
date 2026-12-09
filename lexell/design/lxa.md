@@ -1139,11 +1139,11 @@ Mermaid code fences in replies, interim tool-turn replies, and subagent reports 
 directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
 `tui_ttf.lxl`, `tui_gfx.lxl`):
 
-- **Supported Mermaid types (15):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
+- **Supported Mermaid types (16):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
   `sequenceDiagram`, `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`,
   `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`,
-  `xychart` / `xychart-beta`, `architecture` / `architecture-beta`, and
-  `block` / `block-beta`.
+  `xychart` / `xychart-beta`, `architecture` / `architecture-beta`,
+  `block` / `block-beta`, and `kanban`.
 - **Chat transcript rendering:**
   - On terminals with **Kitty graphics** support (Kitty, Ghostty, Konsole), committed
     Mermaid diagrams render inline as crisp pixel graphics over reserved transcript cells,
@@ -1164,7 +1164,7 @@ directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
     images show compact TrueColor `"▀"` inline thumbnails and `[image]` badges in both
     summary and detailed views; clicking opens full-screen `ImageModal` (`/image`, `Alt+I`).
 
-All 15 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixel renderer
+All 16 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixel renderer
 (displayed inline in Kitty, Ghostty, and Konsole chat transcripts and full-screen in `/diagram` / `Alt+D`):
 
 ![Mermaid Flowchart rendered with lxa Kitty graphics](images/mermaid-flowchart.png)
@@ -1196,6 +1196,8 @@ All 15 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixe
 ![Mermaid Architecture diagram rendered with lxa Kitty graphics](images/mermaid-architecture.png)
 
 ![Mermaid Block diagram rendered with lxa Kitty graphics](images/mermaid-block.png)
+
+![Mermaid Kanban board rendered with lxa Kitty graphics](images/mermaid-kanban.png)
 
 ## 8. Agents, tools and messages
 
