@@ -1154,9 +1154,10 @@ directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
   rasterizer (`tui_ttf.lxl`, 4×4 supersampled glyph contours from system sans-serif TTFs).
 - **Full-screen viewers (`Alt+D`, `Alt+I`, or click):**
   - Clicking an inline diagram or running `/diagram` (`Alt+D`) opens the full-screen
-    diagram viewer (`DiagramModal`: `Tab` cycles graphic / Unicode / source, `[/]` switches
-    diagrams, `c` copies source, `o` exports/opens SVG). On Kitty/Konsole/Ghostty, Sixel,
-    and TrueColor terminals, images display cleanly without stretching.
+    diagram viewer (`DiagramModal`: `Tab` cycles graphic / Unicode / source, `+`/`-`/`0` zoom
+    and reset with `↑↓←→` pan, `[/]` switches diagrams, `c` copies source, `o` exports/opens
+    SVG). On Kitty/Konsole/Ghostty, Sixel, and TrueColor terminals, images display cleanly
+    without stretching.
   - Prompt screenshot attachments, `read`-tool images, and local Markdown `![alt](path)`
     images show compact TrueColor `"▀"` inline thumbnails and `[image]` badges in both
     summary and detailed views; clicking opens full-screen `ImageModal` (`/image`, `Alt+I`).
