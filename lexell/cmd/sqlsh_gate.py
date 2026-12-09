@@ -801,6 +801,17 @@ fn main() {{
     }}, here())
     check(hasLet, "TUI LET variable was not persisted back to session")
 
+    // F1 Help modal wraps long lines cleanly without truncating
+    sendDrop(mut &app, "f1")
+    var scrHelp = tui.newScreen(90, 32)
+    app.draw(mut &scrHelp)
+    let dHelp = scrHelp.dumpText()
+    check(strings.contains(&dHelp, "Ctrl+Q quit"), "Help Global end missing: " + dHelp)
+    check(strings.contains(&dHelp, "Ctrl+R") && strings.contains(&dHelp, "history"), "Help Editor end missing: " + dHelp)
+    check(strings.contains(&dHelp, "auto-fit") && strings.contains(&dHelp, "A refresh"), "Help Grid end missing: " + dHelp)
+    check(strings.contains(&dHelp, "LIMIT 100"), "Help Sources end missing: " + dHelp)
+    sendDrop(mut &app, "esc")
+
     // Quit ('ctrl+q') returns Cmd.Quit
     let qCmd = send(mut &app, "ctrl+q")
     let isQuit = match qCmd {{
