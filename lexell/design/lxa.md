@@ -1135,15 +1135,18 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
 
 ### 7.12 Diagrams, inline graphics, and images
 
-Mermaid and inline ```` ```svg ```` code fences in replies, interim tool-turn replies, and subagent
-reports render directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
-`tui_svg.lxl`, `tui_ttf.lxl`, `tui_gfx.lxl`):
+Mermaid, Graphviz DOT (```` ```dot ```` / ```` ```graphviz ````), and inline ```` ```svg ```` code fences in
+replies, interim tool-turn replies, and subagent reports render directly in Lexell without
+requiring external diagram tools (`tui_mermaid.lxl`, `tui_svg.lxl`, `tui_ttf.lxl`, `tui_gfx.lxl`):
 
 - **Supported Mermaid types (17):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
   `sequenceDiagram`, `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`,
   `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`,
   `xychart` / `xychart-beta`, `architecture` / `architecture-beta`,
   `block` / `block-beta`, `kanban`, and `ishikawa` / `ishikawa-beta`.
+- **Graphviz DOT (`parseDot`):** Pure-Lexell lexer/parser supporting `digraph`/`graph`,
+  `rankdir`, `subgraph cluster_*`, node/edge/graph defaults, `box`/`record`/HTML/diamond/
+  circle/cylinder/hexagon shapes, dashed/bold/bidirectional edges, and `{ a b } -> c` groups.
 - **Inline SVG (`tui_svg.lxl`):** ```` ```svg ```` blocks (and local `.svg` images in
   `![alt](path)`) parse via `xml.lxl` and rasterize with 2D affine transforms, paths
   (`M/L/H/V/C/S/Q/T/A/Z`), gradients/markers, `<use>`, 4xAA even-odd/nonzero scanline
@@ -1214,6 +1217,10 @@ All 17 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixe
 Inline ```` ```svg ```` vector diagram rendered with `tui_svg.lxl`:
 
 ![Inline SVG rendered with lxa Kitty graphics](images/svg-inline-example.png)
+
+Graphviz DOT (`digraph`) rendered in pure Lexell:
+
+![Graphviz DOT graph rendered with lxa Kitty graphics](images/dot-graph.png)
 
 ## 8. Agents, tools and messages
 

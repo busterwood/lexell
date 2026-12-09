@@ -163,14 +163,15 @@ Connections are **read-only by default** (`read_only: true`) and managed explici
 
 ### Diagrams rendered right in the terminal
 
-Mermaid and inline ```` ```svg ```` code fences in replies, interim tool turns, and subagent reports
-render directly in pure Lexell with no external tools required, across **17 Mermaid diagram types**:
-`flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`), `sequenceDiagram`,
-`stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, `gantt`,
-`gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, `xychart` / `xychart-beta`,
-`architecture` / `architecture-beta`, `block` / `block-beta`, `kanban`, and
-`ishikawa` / `ishikawa-beta`, as well as
-**inline SVG** (`<svg>` code blocks and local `.svg` Markdown images via `tui_svg`).
+Mermaid, Graphviz DOT (```` ```dot ```` / ```` ```graphviz ````), and inline ```` ```svg ```` code fences in
+replies, interim tool turns, and subagent reports render directly in pure Lexell with no external
+tools required, across **17 Mermaid diagram types** (`flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`,
+`BT`), `sequenceDiagram`, `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`,
+`gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, `xychart` / `xychart-beta`,
+`architecture` / `architecture-beta`, `block` / `block-beta`, `kanban`, `ishikawa` /
+`ishikawa-beta`), **Graphviz DOT** (`digraph`/`graph`, `subgraph cluster_*`, node shapes,
+`record`/HTML labels, chains and `{ A B } -> C` fan-out groups), and **inline SVG** (`<svg>`
+code blocks and local `.svg` Markdown images via `tui_svg`).
 
 - **Inline Kitty graphics:** On terminals with Kitty graphics support (Kitty, Ghostty,
   Konsole), committed diagrams appear inline inside the chat transcript as high-DPI
@@ -231,6 +232,10 @@ All 17 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel 
 Inline ```` ```svg ```` vector diagram rendered with `lxa`'s pure-Lexell SVG rasterizer (`tui_svg`):
 
 ![Inline SVG rendered with lxa Kitty graphics](lexell/design/images/svg-inline-example.png)
+
+Graphviz DOT (`digraph`) rendered cleanly in pure Lexell (`subgraph cluster_*`, `record`, diamond, cylinder, and HTML labels):
+
+![Graphviz DOT graph rendered with lxa Kitty graphics](lexell/design/images/dot-graph.png)
 
 ### Kind to local models
 
