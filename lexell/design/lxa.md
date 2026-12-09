@@ -1139,11 +1139,11 @@ Mermaid and inline ```` ```svg ```` code fences in replies, interim tool-turn re
 reports render directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
 `tui_svg.lxl`, `tui_ttf.lxl`, `tui_gfx.lxl`):
 
-- **Supported Mermaid types (16):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
+- **Supported Mermaid types (17):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
   `sequenceDiagram`, `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`,
   `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`,
   `xychart` / `xychart-beta`, `architecture` / `architecture-beta`,
-  `block` / `block-beta`, and `kanban`.
+  `block` / `block-beta`, `kanban`, and `ishikawa` / `ishikawa-beta`.
 - **Inline SVG (`tui_svg.lxl`):** ```` ```svg ```` blocks (and local `.svg` images in
   `![alt](path)`) parse via `xml.lxl` and rasterize with 2D affine transforms, paths
   (`M/L/H/V/C/S/Q/T/A/Z`), gradients/markers, `<use>`, 4xAA even-odd/nonzero scanline
@@ -1169,7 +1169,7 @@ reports render directly in Lexell without requiring external diagram tools (`tui
     images show compact TrueColor `"▀"` inline thumbnails and `[image]` badges in both
     summary and detailed views; clicking opens full-screen `ImageModal` (`/image`, `Alt+I`).
 
-All 16 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixel renderer
+All 17 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixel renderer
 (displayed inline in Kitty, Ghostty, and Konsole chat transcripts and full-screen in `/diagram` / `Alt+D`):
 
 ![Mermaid Flowchart rendered with lxa Kitty graphics](images/mermaid-flowchart.png)
@@ -1203,6 +1203,8 @@ All 16 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixe
 ![Mermaid Block diagram rendered with lxa Kitty graphics](images/mermaid-block.png)
 
 ![Mermaid Kanban board rendered with lxa Kitty graphics](images/mermaid-kanban.png)
+
+![Mermaid Ishikawa diagram rendered with lxa Kitty graphics](images/mermaid-ishikawa.png)
 
 Inline ```` ```svg ```` vector diagram rendered with `tui_svg.lxl`:
 

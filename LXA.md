@@ -164,11 +164,12 @@ Connections are **read-only by default** (`read_only: true`) and managed explici
 ### Diagrams rendered right in the terminal
 
 Mermaid and inline ```` ```svg ```` code fences in replies, interim tool turns, and subagent reports
-render directly in pure Lexell with no external tools required, across **16 Mermaid diagram types**:
+render directly in pure Lexell with no external tools required, across **17 Mermaid diagram types**:
 `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`), `sequenceDiagram`,
 `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, `gantt`,
 `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, `xychart` / `xychart-beta`,
-`architecture` / `architecture-beta`, `block` / `block-beta`, and `kanban`, as well as
+`architecture` / `architecture-beta`, `block` / `block-beta`, `kanban`, and
+`ishikawa` / `ishikawa-beta`, as well as
 **inline SVG** (`<svg>` code blocks and local `.svg` Markdown images via `tui_svg`).
 
 - **Inline Kitty graphics:** On terminals with Kitty graphics support (Kitty, Ghostty,
@@ -186,7 +187,7 @@ render directly in pure Lexell with no external tools required, across **16 Merm
 
 ![The full-screen diagram viewer opened with Alt+D on the xychart, showing the 100% zoom toolbar, Kitty pixel dimensions, and navigation hints](lexell/docs/lxa/lxa-diagram-viewer.png)
 
-All 16 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel renderer:
+All 17 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel renderer:
 
 ![Mermaid Flowchart rendered with lxa Kitty graphics](lexell/design/images/mermaid-flowchart.png)
 
@@ -219,6 +220,8 @@ All 16 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel 
 ![Mermaid Block diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-block.png)
 
 ![Mermaid Kanban board rendered with lxa Kitty graphics](lexell/design/images/mermaid-kanban.png)
+
+![Mermaid Ishikawa diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-ishikawa.png)
 
 Inline ```` ```svg ```` vector diagram rendered with `lxa`'s pure-Lexell SVG rasterizer (`tui_svg`):
 
