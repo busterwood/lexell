@@ -1,0 +1,542 @@
+// sqlsh_sys: Linux network, hardware, disk, CPU, and sysctl tables for sqlsh.
+//
+// Reads getifaddrs(3), /sys/class/net/*, /proc/net/{dev,route,arp},
+// /proc/diskstats, /proc/cpuinfo, and /proc/sys/*.
+
+import "ffi"
+import "fs"
+import "io"
+import "paths"
+import "strings"
+import "./sqlsh_ast"
+
+type Val = sqlsh_ast.Val
+
+pub type TableData = record {
+    pub cols: []str
+    pub rows: [][]Val
+}
+
+extern "c" fn cGetifaddrs(ifap: mut &ptr): i32 as "getifaddrs"
+extern "c" fn cFreeifaddrs(ifa: ptr) as "freeifaddrs"
+
+fn hexNibble(b: byte): int {
+    if b >= '0' && b <= '9' { return int(b - '0') }
+    if b >= 'a' && b <= 'f' { return int(b - 'a') + 10 }
+    if b >= 'A' && b <= 'F' { return int(b - 'A') + 10 }
+    return -1
+}
+
+fn parseHexU32(s: &str): Option[int] {
+    let t = strings.trim(s)
+    if len(t) == 0 || len(t) > 8 { return None }
+    var acc = 0
+    for i in 0..len(t) {
+        let v = hexNibble(t[i])
+        if v < 0 { return None }
+        acc = (acc << 4) | v
+    }
+    return Some(acc)
+}
+
+fn decodeProcLeIp4(hexStr: &str): str {
+    match parseHexU32(hexStr) {
+        None { return hexStr.clone() }
+        Some(v) {
+            let b0 = v & 0xFF
+            let b1 = (v >> 8) & 0xFF
+            let b2 = (v >> 16) & 0xFF
+            let b3 = (v >> 24) & 0xFF
+            return $"{b0}.{b1}.{b2}.{b3}"
+        }
+    }
+}
+
+fn readTrimmedFile(path: &str): str {
+    match io.read(path) {
+        Ok(s) { return strings.trim(&s) }
+        Err(_) { return "" }
+    }
+}
+
+fn cPtrStr(p: ptr): str {
+    if isNull(p) { return "" }
+    var out = ""
+    var i = 0
+    while i < 256 {
+        let b = ffi.peek(p, i)
+        if b == byte(0) { break }
+        out.addByte(b)
+        i += 1
+    }
+    return out
+}
+
+fn popcountByte(b0: byte): int {
+    var x = int(b0) & 0xFF
+    var cnt = 0
+    while x > 0 {
+        cnt += x & 1
+        x = x >> 1
+    }
+    return cnt
+}
+
+fn formatIpv4Sockaddr(sa: ptr): str {
+    let a0 = int(ffi.peek(sa, 4)) & 0xFF
+    let a1 = int(ffi.peek(sa, 5)) & 0xFF
+    let a2 = int(ffi.peek(sa, 6)) & 0xFF
+    let a3 = int(ffi.peek(sa, 7)) & 0xFF
+    return $"{a0}.{a1}.{a2}.{a3}"
+}
+
+fn mask4Bits(sa: ptr): int {
+    var bits = 0
+    for i in 0..4 {
+        bits += popcountByte(ffi.peek(sa, 4 + i))
+    }
+    return bits
+}
+
+fn formatIpv6Sockaddr(sa: ptr): str {
+    var groups: []int = []
+    for g in 0..8 {
+        let hi = int(ffi.peek(sa, 8 + g * 2)) & 0xFF
+        let lo = int(ffi.peek(sa, 8 + g * 2 + 1)) & 0xFF
+        append(mut &groups, (hi << 8) | lo)
+    }
+    // Find longest run of >= 2 zero hextets for :: compression (RFC 5952)
+    var bestStart = -1
+    var bestLen = 0
+    var curStart = -1
+    var curLen = 0
+    for g in 0..8 {
+        if groups[g] == 0 {
+            if curStart < 0 {
+                curStart = g
+                curLen = 1
+            } else {
+                curLen += 1
+            }
+            if curLen >= 2 && curLen > bestLen {
+                bestStart = curStart
+                bestLen = curLen
+            }
+        } else {
+            curStart = -1
+            curLen = 0
+        }
+    }
+    var out = ""
+    var i = 0
+    while i < 8 {
+        if bestStart >= 0 && i == bestStart {
+            out += "::"
+            i += bestLen
+            continue
+        }
+        if i > 0 && !(bestStart >= 0 && i == bestStart + bestLen) {
+            out += ":"
+        }
+        out += &strings.hex(groups[i])
+        i += 1
+    }
+    return out
+}
+
+fn mask6Bits(sa: ptr): int {
+    var bits = 0
+    for i in 0..16 {
+        bits += popcountByte(ffi.peek(sa, 8 + i))
+    }
+    return bits
+}
+
+type NetDevCounters = value record {
+    rxBytes: int
+    rxPackets: int
+    rxErrs: int
+    txBytes: int
+    txPackets: int
+    txErrs: int
+}
+
+type IfAddrAccum = record {
+    up: bool
+    loopback: bool
+    v4s: []str
+    v6s: []str
+}
+
+pub fn readNetInterfaces(): Result[TableData, str] {
+    var devOrder: []str = []
+    var counters = newFastMap[str, NetDevCounters]()
+    match io.read("/proc/net/dev") {
+        Ok(txt) {
+            var lineNo = 0
+            for ln in strings.lines(&txt) {
+                lineNo += 1
+                if lineNo <= 2 { continue }
+                match strings.cut(ln, ":") {
+                    Some(sp) {
+                        let iface = strings.trim(&sp.before)
+                        let rest = strings.trim(&sp.after)
+                        let fs = strings.fields(&rest)
+                        if len(iface) > 0 && len(fs) >= 11 {
+                            append(mut &devOrder, iface.clone())
+                            counters.put(iface, NetDevCounters{
+                                rxBytes: strings.parseIntOpt(&fs[0]).unwrapOr(0),
+                                rxPackets: strings.parseIntOpt(&fs[1]).unwrapOr(0),
+                                rxErrs: strings.parseIntOpt(&fs[2]).unwrapOr(0),
+                                txBytes: strings.parseIntOpt(&fs[8]).unwrapOr(0),
+                                txPackets: strings.parseIntOpt(&fs[9]).unwrapOr(0),
+                                txErrs: strings.parseIntOpt(&fs[10]).unwrapOr(0)
+                            })
+                        }
+                    }
+                    None {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+
+    var addrs = newFastMap[str, IfAddrAccum]()
+    var head = nullPtr()
+    if cGetifaddrs(mut &head) == 0 && !isNull(head) {
+        var cur = head
+        while !isNull(cur) {
+            let nameP = ffi.peekPtr(cur, 1)    // offset 8: ifa_name
+            let ifName = cPtrStr(nameP)
+            let flags = int(ffi.peekI32(cur, 4)) // offset 16: ifa_flags
+            let sa = ffi.peekPtr(cur, 3)       // offset 24: ifa_addr
+            let nm = ffi.peekPtr(cur, 4)       // offset 32: ifa_netmask
+            if len(ifName) > 0 {
+                if !counters.has(&ifName) && !addrs.has(&ifName) {
+                    append(mut &devOrder, ifName.clone())
+                }
+                var acc = match addrs.get(&ifName) {
+                    Some(existing) {
+                        IfAddrAccum{
+                            up: existing.up || (flags & 1) != 0,
+                            loopback: existing.loopback || (flags & 8) != 0,
+                            v4s: cloneStrSlice(&existing.v4s),
+                            v6s: cloneStrSlice(&existing.v6s)
+                        }
+                    }
+                    None {
+                        IfAddrAccum{
+                            up: (flags & 1) != 0,
+                            loopback: (flags & 8) != 0,
+                            v4s: [],
+                            v6s: []
+                        }
+                    }
+                }
+                if !isNull(sa) {
+                    let lo = int(ffi.peek(sa, 0)) & 0xFF
+                    let hi = int(ffi.peek(sa, 1)) & 0xFF
+                    let fam = lo | (hi << 8)
+                    if fam == 2 {
+                        let ip = formatIpv4Sockaddr(sa)
+                        let s = if !isNull(nm) { $"{ip}/{mask4Bits(nm)}" } else { ip }
+                        append(mut &acc.v4s, s)
+                    } else if fam == 10 {
+                        let ip = formatIpv6Sockaddr(sa)
+                        let s = if !isNull(nm) { $"{ip}/{mask6Bits(nm)}" } else { ip }
+                        append(mut &acc.v6s, s)
+                    }
+                }
+                addrs.put(ifName, acc)
+            }
+            cur = ffi.peekPtr(cur, 0)          // offset 0: ifa_next
+        }
+        cFreeifaddrs(head)
+    }
+
+    var rows: [][]Val = []
+    for ifn in devOrder {
+        let sysBase = "/sys/class/net/" + ifn
+        let mac = readTrimmedFile(&(sysBase + "/address"))
+        let mtuStr = readTrimmedFile(&(sysBase + "/mtu"))
+        let mtu = strings.parseIntOpt(&mtuStr).unwrapOr(0)
+        var state = readTrimmedFile(&(sysBase + "/operstate"))
+        var isUp = false
+        var isLo = false
+        var v4 = ""
+        var v6 = ""
+        match addrs.get(&ifn) {
+            Some(a) {
+                isUp = a.up
+                isLo = a.loopback
+                v4 = strings.join(&a.v4s, ", ")
+                v6 = strings.join(&a.v6s, ", ")
+            }
+            None {}
+        }
+        if len(state) == 0 { state = if isUp { "up" } else { "down" } }
+        let cnt = counters.get(&ifn).unwrapOr(NetDevCounters{
+            rxBytes: 0, rxPackets: 0, rxErrs: 0, txBytes: 0, txPackets: 0, txErrs: 0
+        })
+        append(mut &rows, [
+            Val.Text(ifn.clone()),
+            Val.Text(state),
+            Val.Bool(isUp),
+            Val.Bool(isLo),
+            Val.Text(mac),
+            Val.Int(mtu),
+            Val.Text(v4),
+            Val.Text(v6),
+            Val.Int(cnt.rxBytes),
+            Val.Int(cnt.rxPackets),
+            Val.Int(cnt.rxErrs),
+            Val.Int(cnt.txBytes),
+            Val.Int(cnt.txPackets),
+            Val.Int(cnt.txErrs)
+        ])
+    }
+    return Ok(TableData{
+        cols: ["iface", "state", "up", "loopback", "mac", "mtu", "ipv4", "ipv6", "rx_bytes", "rx_packets", "rx_errs", "tx_bytes", "tx_packets", "tx_errs"],
+        rows: rows
+    })
+}
+
+fn cloneStrSlice(xs: &[]str): []str {
+    var out: []str = []
+    for x in xs { append(mut &out, x.clone()) }
+    return out
+}
+
+fn decodeRouteFlags(f: int): str {
+    var s = ""
+    if (f & 1) != 0 { s += "U" }
+    if (f & 2) != 0 { s += "G" }
+    if (f & 4) != 0 { s += "H" }
+    return s
+}
+
+pub fn readNetRoutes(): Result[TableData, str] {
+    let txt = try io.read("/proc/net/route").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var rows: [][]Val = []
+    var first = true
+    for ln in strings.lines(&txt) {
+        if first { first = false; continue }
+        let t = strings.trim(ln)
+        if len(t) == 0 { continue }
+        let fs = strings.fields(&t)
+        if len(fs) < 10 { continue }
+        let fNum = strings.parseIntOpt(&fs[3]).unwrapOr(0)
+        append(mut &rows, [
+            Val.Text(fs[0].clone()),
+            Val.Text(decodeProcLeIp4(&fs[1])),
+            Val.Text(decodeProcLeIp4(&fs[2])),
+            Val.Text(decodeProcLeIp4(&fs[7])),
+            Val.Text(decodeRouteFlags(fNum)),
+            Val.Int(strings.parseIntOpt(&fs[6]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[8]).unwrapOr(0))
+        ])
+    }
+    return Ok(TableData{
+        cols: ["iface", "destination", "gateway", "netmask", "flags", "metric", "mtu"],
+        rows: rows
+    })
+}
+
+pub fn readNetArp(): Result[TableData, str] {
+    let txt = try io.read("/proc/net/arp").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var rows: [][]Val = []
+    var first = true
+    for ln in strings.lines(&txt) {
+        if first { first = false; continue }
+        let t = strings.trim(ln)
+        if len(t) == 0 { continue }
+        let fs = strings.fields(&t)
+        if len(fs) < 6 { continue }
+        append(mut &rows, [
+            Val.Text(fs[0].clone()),
+            Val.Text(fs[1].clone()),
+            Val.Text(fs[2].clone()),
+            Val.Text(fs[3].clone()),
+            Val.Text(fs[4].clone()),
+            Val.Text(fs[5].clone())
+        ])
+    }
+    return Ok(TableData{
+        cols: ["ip", "hw_type", "flags", "mac", "mask", "iface"],
+        rows: rows
+    })
+}
+
+pub fn readDiskStats(): Result[TableData, str] {
+    let txt = try io.read("/proc/diskstats").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var rows: [][]Val = []
+    for ln in strings.lines(&txt) {
+        let t = strings.trim(ln)
+        if len(t) == 0 { continue }
+        let fs = strings.fields(&t)
+        if len(fs) < 14 { continue }
+        append(mut &rows, [
+            Val.Int(strings.parseIntOpt(&fs[0]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[1]).unwrapOr(0)),
+            Val.Text(fs[2].clone()),
+            Val.Int(strings.parseIntOpt(&fs[3]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[4]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[5]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[6]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[7]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[8]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[9]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[10]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[11]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[12]).unwrapOr(0)),
+            Val.Int(strings.parseIntOpt(&fs[13]).unwrapOr(0))
+        ])
+    }
+    return Ok(TableData{
+        cols: [
+            "major", "minor", "device",
+            "reads_ok", "reads_merged", "read_sectors", "read_ms",
+            "writes_ok", "writes_merged", "write_sectors", "write_ms",
+            "io_in_progress", "io_ms", "weighted_io_ms"
+        ],
+        rows: rows
+    })
+}
+
+fn parseFloatSimple(s: &str): Option[float] {
+    var f = 0.0f
+    if parseFloat(s, mut &f) { return Some(f) }
+    return None
+}
+
+pub fn readCpuInfo(): Result[TableData, str] {
+    let txt = try io.read("/proc/cpuinfo").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var rows: [][]Val = []
+    var procId = -1
+    var vendor = ""
+    var modelName = ""
+    var family = 0
+    var model = 0
+    var stepping = 0
+    var mhz = 0.0f
+    var cacheKb = 0
+    var physId = 0
+    var coreId = 0
+    var cores = 0
+    var siblings = 0
+    var flags = ""
+    var inStanza = false
+
+    for ln in strings.lines(&txt) {
+        let t = strings.trim(ln)
+        if len(t) == 0 {
+            if inStanza && procId >= 0 {
+                append(mut &rows, [
+                    Val.Int(procId), Val.Text(vendor), Val.Text(modelName),
+                    Val.Int(family), Val.Int(model), Val.Int(stepping),
+                    Val.Float(mhz), Val.Int(cacheKb),
+                    Val.Int(physId), Val.Int(coreId), Val.Int(cores), Val.Int(siblings),
+                    Val.Text(flags)
+                ])
+                procId = -1
+                vendor = ""; modelName = ""; family = 0; model = 0; stepping = 0
+                mhz = 0.0f; cacheKb = 0; physId = 0; coreId = 0; cores = 0; siblings = 0; flags = ""
+                inStanza = false
+            }
+            continue
+        }
+        match strings.cut(&t, ":") {
+            Some(sp) {
+                let k = strings.trim(&sp.before)
+                let v = strings.trim(&sp.after)
+                inStanza = true
+                if k == "processor" { procId = strings.parseIntOpt(&v).unwrapOr(0) }
+                else if k == "vendor_id" { vendor = v }
+                else if k == "model name" { modelName = v }
+                else if k == "cpu family" { family = strings.parseIntOpt(&v).unwrapOr(0) }
+                else if k == "model" { model = strings.parseIntOpt(&v).unwrapOr(0) }
+                else if k == "stepping" { stepping = strings.parseIntOpt(&v).unwrapOr(0) }
+                else if k == "cpu MHz" { mhz = parseFloatSimple(&v).unwrapOr(0.0f) }
+                else if k == "cache size" {
+                    let parts = strings.fields(&v)
+                    if len(parts) > 0 { cacheKb = strings.parseIntOpt(&parts[0]).unwrapOr(0) }
+                }
+                else if k == "physical id" { physId = strings.parseIntOpt(&v).unwrapOr(0) }
+                else if k == "core id" { coreId = strings.parseIntOpt(&v).unwrapOr(0) }
+                else if k == "cpu cores" { cores = strings.parseIntOpt(&v).unwrapOr(0) }
+                else if k == "siblings" { siblings = strings.parseIntOpt(&v).unwrapOr(0) }
+                else if k == "flags" { flags = v }
+            }
+            None {}
+        }
+    }
+    if inStanza && procId >= 0 {
+        append(mut &rows, [
+            Val.Int(procId), Val.Text(vendor), Val.Text(modelName),
+            Val.Int(family), Val.Int(model), Val.Int(stepping),
+            Val.Float(mhz), Val.Int(cacheKb),
+            Val.Int(physId), Val.Int(coreId), Val.Int(cores), Val.Int(siblings),
+            Val.Text(flags)
+        ])
+    }
+    return Ok(TableData{
+        cols: ["processor", "vendor_id", "model_name", "cpu_family", "model", "stepping", "mhz", "cache_kb", "physical_id", "core_id", "cpu_cores", "siblings", "flags"],
+        rows: rows
+    })
+}
+
+fn sysctlWalk(dir: &str, rows: mut &[][]Val) {
+    match fs.list(dir) {
+        Err(_) { return }
+        Ok(entries) {
+            for e in entries {
+                let full = if dir == "/" { "/" + e.name } else { dir + "/" + e.name }
+                match e.kind {
+                    fs.Kind.Dir { sysctlWalk(&full, mut &rows) }
+                    fs.Kind.File {
+                        match io.read(&full) {
+                            Ok(valText) {
+                                let rel = strings.trimPrefix(&full, "/proc/sys/")
+                                let key = strings.replaceAll(&rel, &"/", &".")
+                                let cleanVal = strings.trimRight(&valText)
+                                append(mut &rows, [Val.Text(key), Val.Text(cleanVal)])
+                            }
+                            Err(_) {}
+                        }
+                    }
+                    else {}
+                }
+            }
+        }
+    }
+}
+
+pub fn readSysctl(prefixOpt: Option[str]): Result[TableData, str] {
+    var root = "/proc/sys"
+    match prefixOpt {
+        Some(p) {
+            let trimmed = strings.trim(&p)
+            if len(trimmed) > 0 {
+                let sub = strings.replaceAll(&trimmed, &".", &"/")
+                let clean = strings.trimPrefix(&sub, "/")
+                root = "/proc/sys/" + clean
+            }
+        }
+        None {}
+    }
+    var rows: [][]Val = []
+    match fs.lstat(&root) {
+        Err(e) { return Err(e.toStr()) }
+        Ok(st) {
+            if st.isFile() {
+                let txt = try io.read(&root).mapErr(fn(e: io.IoError): str { return e.toStr() })
+                let rel = strings.trimPrefix(&root, "/proc/sys/")
+                let key = strings.replaceAll(&rel, &"/", &".")
+                append(mut &rows, [Val.Text(key), Val.Text(strings.trimRight(&txt))])
+            } else {
+                sysctlWalk(&root, mut &rows)
+            }
+        }
+    }
+    return Ok(TableData{cols: ["key", "value"], rows: rows})
+}

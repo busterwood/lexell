@@ -52,7 +52,10 @@ sqlsh -F json -c "FROM df SELECT mountpoint, human_bytes(total_bytes) AS total, 
 sqlsh -F json -c "FROM du('$HOME/Work', 1) ORDER BY bytes DESC LIMIT 10"
 sqlsh -F json -c "FROM files('.') WHERE kind = 'file' LIMIT 20 SELECT path, size, file_sha256(path) AS sha256"
 
-# Open sockets or files for a specific process
+# Open sockets, interfaces, diskstats, or sysctl
+sqlsh -F json -c "FROM net.interfaces SELECT iface, state, ipv4, rx_bytes, tx_bytes"
+sqlsh -F json -c "FROM proc.diskstats SELECT device, reads_ok, writes_ok, io_ms"
+sqlsh -F json -c "FROM proc.sysctl('kernel') LIMIT 20"
 sqlsh -F json -c "FROM open_files(1234) WHERE kind = 'file' SELECT fd, path"
 sqlsh -F json -c "FROM sockets WHERE state = 'LISTEN' SELECT proto, local_addr, local_port, uid"
 

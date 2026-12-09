@@ -19,6 +19,9 @@ Every built-in table and table-valued function (TVF) is strictly **read-only**. 
 | `proc.loadavg` | `loadavg` | `one, five, fifteen, running, entities` | `/proc/loadavg` |
 | `proc.mounts` | `mounts` | `device, mountpoint, fstype, options, dump_freq, pass_no` | `/proc/mounts` |
 | `proc.sockets` | `sockets`, `ss` | `proto, state, local_addr, local_port, remote_addr, remote_port, uid, inode, path` | `/proc/net/{tcp,tcp6,udp,udp6,unix}` |
+| `proc.diskstats` | `diskstats`, `iostat` | `major, minor, device, reads_ok, reads_merged, read_sectors, read_ms, writes_ok, writes_merged, write_sectors, write_ms, io_in_progress, io_ms, weighted_io_ms` | Block device I/O stats (`/proc/diskstats`) |
+| `proc.cpuinfo` | `cpuinfo`, `lscpu` | `processor, vendor_id, model_name, cpu_family, model, stepping, mhz, cache_kb, physical_id, core_id, cpu_cores, siblings, flags` | Per-CPU hardware metadata (`/proc/cpuinfo`) |
+| `proc.sysctl([prefix])` | `sysctl` | `key, value` | Kernel sysctl tree under `/proc/sys/*` (optional dotted prefix like `'net.ipv4'`) |
 
 ```sql
 -- Listening TCP/TCP6 ports
@@ -48,10 +51,11 @@ Instead of a single point-in-time read, the `proc.watch*` functions sample `/pro
 | `proc.watch_cpu_stat([interval_sec [, count]])` | `watch_cpu_stat` | `sample_no, elapsed_ms, cpu, user, nice, system, idle, iowait, irq, softirq, steal, guest` |
 | `proc.watch_loadavg([interval_sec [, count]])` | `watch_loadavg` | `sample_no, elapsed_ms, one, five, fifteen, running, entities` |
 | `proc.watch_sockets([interval_sec [, count]])` | `watch_sockets` | `sample_no, elapsed_ms, <sockets columns>` |
+| `proc.watch_diskstats([interval_sec [, count]])` | `watch_diskstats` | `sample_no, elapsed_ms, <diskstats columns>` |
 
 ### Arguments & streaming behavior
 
-- **`source`** (for `proc.watch`): `'processes'` (`'ps'`), `'threads'`, `'meminfo'`, `'cpu_stat'`, `'loadavg'`, or `'sockets'` (`'ss'`).
+- **`source`** (for `proc.watch`): `'processes'` (`'ps'`), `'threads'`, `'meminfo'`, `'cpu_stat'`, `'loadavg'`, `'sockets'` (`'ss'`), or `'diskstats'` (`'iostat'`).
 - **`interval_sec`**: seconds between snapshots (int or float, default `0.5`). Snapshot `#1` is emitted immediately with `elapsed_ms = 0`; `sqlsh` sleeps *between* snapshots, never after the last one.
 - **`count`**: number of snapshots to capture. When omitted (or `< 0`), the stream runs indefinitely until `LIMIT` stops pulling or `Ctrl+C` interrupts it.
 - **Important:** When feeding a `watch_*` stream into a blocking operator (`GROUP BY`, `ORDER BY`, or `MATCH_RECOGNIZE`), always pass a finite `count`.
@@ -129,6 +133,16 @@ ORDER BY hits DESC;
 
 See [Row pattern recognition (`MATCH_RECOGNIZE`)](match-recognize.md) for correlating atomic editor saves and renames via `cookie` on live `inotify` streams.
 
+### Live log tailing (`fs.tail` / `tail`)
+
+```sql
+-- Follow newly appended lines via inotify and stop after 20 lines (supports log rotation & truncation)
+FROM fs.tail('/var/log/syslog') LIMIT 20 SELECT line_no, elapsed_ms, line;
+
+-- Tail for 10s starting from existing lines (`from_start = true`)
+FROM tail('/tmp/app.log', 10, true) WHERE line LIKE '%ERROR%';
+```
+
 ---
 
 ## 4. Filesystem & file content sources
@@ -177,10 +191,13 @@ FROM read_yaml('docker-compose.yml') SELECT services->>'web' AS web_cfg;
 
 ---
 
-## 5. System, series, shell & JSON sources
+## 5. Network, system, series, shell & JSON sources
 
 | Table / Function | Aliases | Columns | Notes |
 |---|---|---|---|
+| `net.interfaces` | `interfaces`, `ifconfig`, `ip_addr` | `iface, state, up, loopback, mac, mtu, ipv4, ipv6, rx_bytes, rx_packets, rx_errs, tx_bytes, tx_packets, tx_errs` | `getifaddrs(3)` + `/sys/class/net/*` + `/proc/net/dev` |
+| `net.routes` | `routes`, `route` | `iface, destination, gateway, netmask, flags, metric, mtu` | IPv4 routes (`/proc/net/route`) |
+| `net.arp` | `arp` | `ip, hw_type, flags, mac, mask, iface` | ARP cache (`/proc/net/arp`) |
 | `sys.users` | `users` | `username, uid, gid, gecos, home, shell` | `/etc/passwd` |
 | `sys.groups` | `groups` | `name, gid, members` | `/etc/group` |
 | `sys.env` | `env` | `name, value` | Current shell environment variables |

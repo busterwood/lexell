@@ -1785,6 +1785,88 @@ fn main() {{
             r_zst = run_json(exe, f"FROM lines('{zst_file}') SELECT count(*) AS n")
             assert len(r_zst) == 1 and r_zst[0]["n"] >= 1, r_zst
 
+        # ------------------------------------------------------------------
+        # 20. Bundle 3: fs.tail, net.interfaces/routes/arp, proc.diskstats/cpuinfo/sysctl
+        # ------------------------------------------------------------------
+        r_net = run_json(exe, "FROM net.interfaces WHERE iface = 'lo' SELECT iface, loopback, mtu, ipv4, ipv6")
+        assert len(r_net) == 1 and r_net[0]["loopback"] is True and r_net[0]["mtu"] > 0, r_net
+        assert "127.0.0.1/8" in r_net[0]["ipv4"] and "::1/128" in r_net[0]["ipv6"], r_net
+
+        _r_routes = run_json(exe, "FROM net.routes")
+        _r_arp = run_json(exe, "FROM net.arp")
+
+        r_cpu = run_json(exe, "FROM proc.cpuinfo SELECT count(*) AS n, min(cpu_cores) AS c")
+        assert len(r_cpu) == 1 and r_cpu[0]["n"] >= 1, r_cpu
+
+        r_ds = run_json(exe, "FROM proc.diskstats LIMIT 5 SELECT device, reads_ok, writes_ok")
+        assert isinstance(r_ds, list), r_ds
+        r_wds = run_json(exe, "FROM proc.watch_diskstats(0.01, 2) SELECT max(sample_no) AS mx")
+        assert len(r_wds) == 1 and r_wds[0]["mx"] == 2, r_wds
+
+        r_sysctl = run_json(exe, "FROM proc.sysctl('kernel') WHERE key = 'kernel.ostype' SELECT value")
+        assert r_sysctl == [{"value": "Linux"}], r_sysctl
+
+        # 20b. fs.tail live append + early exit on LIMIT + from_start=true + MATCH_RECOGNIZE
+        tail_log = os.path.join(tmp, "live_app.log")
+        with open(tail_log, "w") as lf:
+            lf.write("INIT boot\n")
+
+        def drive_tail_append():
+            pytime.sleep(0.12)
+            with open(tail_log, "a") as lf:
+                lf.write("RETRY attempt 1\n")
+                lf.flush()
+            pytime.sleep(0.06)
+            with open(tail_log, "a") as lf:
+                lf.write("RETRY attempt 2\n")
+                lf.write("OK recovered\n")
+                lf.flush()
+
+        th_t1 = threading.Thread(target=drive_tail_append, daemon=True)
+        th_t1.start()
+        r_tail_lim = run_json(exe, f"FROM fs.tail('{tail_log}') LIMIT 2 SELECT line_no, line")
+        th_t1.join(timeout=2.0)
+        assert r_tail_lim == [
+            {"line_no": 1, "line": "RETRY attempt 1"},
+            {"line_no": 2, "line": "RETRY attempt 2"},
+        ], r_tail_lim
+
+        # from_start = true + finite duration + MATCH_RECOGNIZE over appended events
+        tail_mr = os.path.join(tmp, "live_mr.log")
+        with open(tail_mr, "w") as lf:
+            lf.write("ERR down\n")
+
+        def drive_tail_mr():
+            pytime.sleep(0.12)
+            with open(tail_mr, "a") as lf:
+                lf.write("RETRY one\n")
+                lf.write("RETRY two\n")
+                lf.write("OK healthy\n")
+                lf.flush()
+
+        th_t2 = threading.Thread(target=drive_tail_mr, daemon=True)
+        th_t2.start()
+        r_tail_mr = run_json(
+            exe,
+            f"""
+            SELECT * FROM tail('{tail_mr}', 0.45, true) MATCH_RECOGNIZE (
+                ORDER BY line_no
+                MEASURES
+                    FIRST(ERR.line) AS err_line,
+                    count(R.*) AS retries,
+                    LAST(OKL.line) AS ok_line
+                ONE ROW PER MATCH
+                PATTERN (ERR R+ OKL)
+                DEFINE
+                    ERR AS line LIKE 'ERR%',
+                    R   AS line LIKE 'RETRY%',
+                    OKL AS line LIKE 'OK%'
+            )
+            """,
+        )
+        th_t2.join(timeout=2.0)
+        assert r_tail_mr == [{"err_line": "ERR down", "retries": 2, "ok_line": "OK healthy"}], r_tail_mr
+
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0
 

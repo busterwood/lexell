@@ -407,3 +407,255 @@ pub fn (st: mut &InotifyStream) nextRow(): Result[Option[[]Val], str] {
     st.pendIdx += 1
     return Ok(Some(row))
 }
+
+// ---------------------------------------------------------------- Live file tail (fs.tail)
+
+pub fn tailCols(): []str {
+    return ["line_no", "elapsed_ms", "ts", "path", "line"]
+}
+
+pub type TailStream = record {
+    fd: int
+    targetPath: str
+    parentDir: str
+    baseName: str
+    rdr: Option[io.Reader]
+    offset: int
+    partial: str
+    startNs: int
+    deadlineNs: int
+    lineNo: int
+    rawBuf: []byte
+    chunkBuf: []byte
+    pending: [][]Val
+    pendIdx: int
+    done: bool
+}
+
+pub fn (t: mut &TailStream) drop() {
+    if t.fd >= 0 {
+        let _r = cClose(i32(t.fd))
+        t.fd = -1
+    }
+}
+
+fn pushTailLines(t: mut &TailStream, text: &str) {
+    t.partial += text
+    let elapsedMs = (time.monotonicNs() - t.startNs) / 1000000
+    let tsSec = time.unixSeconds()
+    var scanStart = 0
+    let n = len(t.partial)
+    var i = 0
+    while i < n {
+        if t.partial[i] == '\n' {
+            var endIdx = i
+            if endIdx > scanStart && t.partial[endIdx - 1] == '\r' {
+                endIdx -= 1
+            }
+            let line = t.partial[scanStart..endIdx].clone()
+            t.lineNo += 1
+            append(mut &t.pending, [
+                Val.Int(t.lineNo),
+                Val.Int(elapsedMs),
+                Val.Int(tsSec),
+                Val.Text(t.targetPath.clone()),
+                Val.Text(line)
+            ])
+            scanStart = i + 1
+        }
+        i += 1
+    }
+    if scanStart > 0 {
+        if scanStart >= n {
+            t.partial = ""
+        } else {
+            t.partial = t.partial[scanStart..].clone()
+        }
+    }
+}
+
+fn drainTailReader(t: mut &TailStream) {
+    match fs.lstat(&t.targetPath) {
+        Ok(st) {
+            if st.size < t.offset {
+                // File truncated in place: rewind to 0
+                match io.open(&t.targetPath) {
+                    Ok(nr) {
+                        t.rdr = Some(nr)
+                        t.offset = 0
+                        t.partial = ""
+                    }
+                    Err(_) {}
+                }
+            } else if t.rdr.isNone() {
+                match io.open(&t.targetPath) {
+                    Ok(nr) {
+                        t.rdr = Some(nr)
+                        t.offset = 0
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) { return }
+    }
+    match replace(mut &t.rdr, None) {
+        None { return }
+        Some(r0) {
+            var r = r0
+            while true {
+                match r.read(mut &t.chunkBuf) {
+                    Ok(n) {
+                        if n <= 0 { break }
+                        t.offset += n
+                        let chunk = strFromBytes(&t.chunkBuf[0..n])
+                        pushTailLines(mut &t, &chunk)
+                    }
+                    Err(_) { break }
+                }
+            }
+            t.rdr = Some(r)
+        }
+    }
+}
+
+fn checkRotationEvents(t: mut &TailStream, nbytes: int): bool {
+    var rotated = false
+    var off = 0
+    while off + 16 <= nbytes {
+        let mask = readU32LE(&t.rawBuf, off + 4)
+        let nameLen = readU32LE(&t.rawBuf, off + 12)
+        off += 16
+        if nameLen < 0 || off + nameLen > nbytes { break }
+        var nameEnd = off
+        let lim = off + nameLen
+        while nameEnd < lim && t.rawBuf[nameEnd] != byte(0) {
+            nameEnd += 1
+        }
+        let nameStr = if nameEnd > off { strFromBytes(&t.rawBuf[off..nameEnd]) } else { "" }
+        off = lim
+        if nameStr == t.baseName && ((mask & IN_CREATE) != 0 || (mask & IN_MOVED_TO) != 0) {
+            rotated = true
+        }
+    }
+    return rotated
+}
+
+pub fn openTail(targetPath: &str, durationMs: int, fromStart: bool): Result[TailStream, str] {
+    if fs.isDir(targetPath) {
+        return Err("fs.tail expects a file path, got directory: " + targetPath)
+    }
+    var parent = paths.parentOf(targetPath)
+    if len(parent) == 0 { parent = "." }
+    let base = paths.lastComponent(targetPath)
+    if !fs.isDir(&parent) {
+        return Err("parent directory does not exist: " + parent)
+    }
+    var rdrOpt: Option[io.Reader] = None
+    var initOff = 0
+    match io.open(targetPath) {
+        Ok(r0) {
+            var r = r0
+            if !fromStart {
+                initOff = r.seek(0, io.Whence.End).unwrapOr(0)
+            }
+            rdrOpt = Some(r)
+        }
+        Err(_) {}
+    }
+    let fd = int(inotifyInit(i32(IN_NONBLOCK | IN_CLOEXEC)))
+    if fd < 0 {
+        return Err("inotify_init1 failed (errno " + cErrno().toStr() + ")")
+    }
+    let watchMask = IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_ATTRIB
+    let wd = int(inotifyAdd(i32(fd), &parent, u32(watchMask)))
+    if wd < 0 {
+        let eno = cErrno()
+        let _c = cClose(i32(fd))
+        return Err("inotify_add_watch failed on '" + parent + "' (errno " + eno.toStr() + ")")
+    }
+    let nowNs = time.monotonicNs()
+    let dlNs = if durationMs >= 0 { nowNs + durationMs * 1000000 } else { -1 }
+    var ts = TailStream{
+        fd: fd,
+        targetPath: targetPath.clone(),
+        parentDir: parent,
+        baseName: base,
+        rdr: rdrOpt,
+        offset: initOff,
+        partial: "",
+        startNs: nowNs,
+        deadlineNs: dlNs,
+        lineNo: 0,
+        rawBuf: array(16384, byte(0)),
+        chunkBuf: array(16384, byte(0)),
+        pending: [],
+        pendIdx: 0,
+        done: false
+    }
+    if fromStart {
+        drainTailReader(mut &ts)
+    }
+    return Ok(ts)
+}
+
+pub fn (t: mut &TailStream) nextRow(): Result[Option[[]Val], str] {
+    if t.done || t.fd < 0 { return Ok(None) }
+    while t.pendIdx >= len(t.pending) {
+        t.pending = []
+        t.pendIdx = 0
+
+        // Drain any already-buffered inotify events non-blockingly first
+        var sawRotate = false
+        while true {
+            let nb = sysRead(t.fd, mut &t.rawBuf, len(t.rawBuf))
+            if nb > 0 {
+                if checkRotationEvents(mut &t, nb) { sawRotate = true }
+            } else {
+                break
+            }
+        }
+        if sawRotate {
+            match io.open(&t.targetPath) {
+                Ok(nr) {
+                    t.rdr = Some(nr)
+                    t.offset = 0
+                    t.partial = ""
+                }
+                Err(_) {}
+            }
+        }
+        drainTailReader(mut &t)
+        if len(t.pending) > 0 { break }
+
+        var waitMs = -1
+        if t.deadlineNs >= 0 {
+            let remNs = t.deadlineNs - time.monotonicNs()
+            if remNs <= 0 {
+                t.done = true
+                return Ok(None)
+            }
+            waitMs = (remNs + 999999) / 1000000
+            if waitMs <= 0 { waitMs = 1 }
+        }
+
+        var fds = [io.pollFd(t.fd, io.POLLIN)]
+        match io.poll(mut &fds, waitMs, u64(0)) {
+            Ok(polled) {
+                if polled.ready == 0 {
+                    if t.deadlineNs >= 0 && time.monotonicNs() >= t.deadlineNs {
+                        t.done = true
+                        return Ok(None)
+                    }
+                }
+            }
+            Err(_) {
+                t.done = true
+                return Ok(None)
+            }
+        }
+    }
+    let row = replace(mut &t.pending[t.pendIdx], [])
+    t.pendIdx += 1
+    return Ok(Some(row))
+}
