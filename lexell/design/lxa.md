@@ -1135,15 +1135,20 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
 
 ### 7.12 Diagrams, inline graphics, and images
 
-Mermaid code fences in replies, interim tool-turn replies, and subagent reports render
-directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
-`tui_ttf.lxl`, `tui_gfx.lxl`):
+Mermaid and inline ```` ```svg ```` code fences in replies, interim tool-turn replies, and subagent
+reports render directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
+`tui_svg.lxl`, `tui_ttf.lxl`, `tui_gfx.lxl`):
 
 - **Supported Mermaid types (16):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
   `sequenceDiagram`, `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`,
   `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`,
   `xychart` / `xychart-beta`, `architecture` / `architecture-beta`,
   `block` / `block-beta`, and `kanban`.
+- **Inline SVG (`tui_svg.lxl`):** ```` ```svg ```` blocks (and local `.svg` images in
+  `![alt](path)`) parse via `xml.lxl` and rasterize with 2D affine transforms, paths
+  (`M/L/H/V/C/S/Q/T/A/Z`), gradients/markers, `<use>`, 4xAA even-odd/nonzero scanline
+  fills, strokes, and TrueType text (`tui_ttf`), falling back to TrueColor half-blocks on
+  non-Kitty terminals.
 - **Chat transcript rendering:**
   - On terminals with **Kitty graphics** support (Kitty, Ghostty, Konsole), committed
     Mermaid diagrams render inline as crisp pixel graphics over reserved transcript cells,
@@ -1198,6 +1203,10 @@ All 16 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixe
 ![Mermaid Block diagram rendered with lxa Kitty graphics](images/mermaid-block.png)
 
 ![Mermaid Kanban board rendered with lxa Kitty graphics](images/mermaid-kanban.png)
+
+Inline ```` ```svg ```` vector diagram rendered with `tui_svg.lxl`:
+
+![Inline SVG rendered with lxa Kitty graphics](images/svg-inline-example.png)
 
 ## 8. Agents, tools and messages
 

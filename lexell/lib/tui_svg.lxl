@@ -1,0 +1,1486 @@
+// tui_svg: pure-Lexell SVG parser and high-DPI anti-aliased vector rasterizer.
+// Supports SVG 1.1/2.0 DOM via xml, transforms, CSS inline styles & presentation
+// inheritance, <defs>/<use>/gradients/markers, all basic shapes, full path d
+// commands (M/L/H/V/C/S/Q/T/A/Z), evenodd/nonzero scanline fill, strokes, and
+// TrueType text rendering.
+import "xml"
+import "math"
+import "strings"
+import "term"
+import "tui"
+import "tui_gfx"
+import "tui_ttf"
+
+// ---------------------------------------------------------------- public API
+
+pub fn isSvg(src: &str): bool {
+    var t = strings.trim(src)
+    if len(t) >= 3 && t[0] == byte(0xef) && t[1] == byte(0xbb) && t[2] == byte(0xbf) {
+        t = strings.trim(t[3..])
+    }
+    let low = strings.toLowerAscii(&t)
+    if !strings.startsWith(&low, "<svg") && !strings.startsWith(&low, "<?xml") &&
+            !strings.startsWith(&low, "<!doctype svg") && !strings.startsWith(&low, "<!--") {
+        return false
+    }
+    if strings.indexOf(&low, "<svg", 0) < 0 { return false }
+    match xml.parse(&t) {
+        Ok(doc) {
+            match doc.root() {
+                Some(rt) { return strings.toLowerAscii(rt.tag()) == "svg" }
+                None { return false }
+            }
+        }
+        Err(_) { return false }
+    }
+}
+
+pub fn viewportSize(src: &str): term.Size {
+    let t = stripBomTrim(src)
+    match xml.parse(&t) {
+        Ok(doc) {
+            match doc.root() {
+                Some(rt) {
+                    if strings.toLowerAscii(rt.tag()) != "svg" { return term.Size{cols: 0, rows: 0} }
+                    let vp = readViewport(rt)
+                    let pw = int(vp.pxW.round())
+                    let ph = int(vp.pxH.round())
+                    return term.Size{
+                        cols: if pw < 1 { 1 } else { pw },
+                        rows: if ph < 1 { 1 } else { ph }
+                    }
+                }
+                None { return term.Size{cols: 0, rows: 0} }
+            }
+        }
+        Err(_) { return term.Size{cols: 0, rows: 0} }
+    }
+}
+
+pub fn graphicBoxSize(src: &str, maxCols: int, maxRows: int, _th: &tui.Theme, _bg: tui.Rgb, caps: term.Caps): Option[term.Size] {
+    let cw = if caps.cellW > 0 { caps.cellW } else { 9 }
+    let ch = if caps.cellH > 0 { caps.cellH } else { 18 }
+    let mc = if maxCols < 12 { 12 } else { maxCols }
+    let mr = if maxRows < 4 { 4 } else { maxRows }
+    let t = stripBomTrim(src)
+    let doc = match xml.parse(&t) {
+        Ok(d) { d }
+        Err(_) { return None }
+    }
+    let rt = match doc.root() {
+        Some(r) { r }
+        None { return None }
+    }
+    if strings.toLowerAscii(rt.tag()) != "svg" { return None }
+    let vp = readViewport(rt)
+    let availW = mc * cw
+    let availH = mr * ch
+    let dim = computeTargetPixels(vp.pxW, vp.pxH, availW, availH, true)
+    var cols = (dim[0] + cw - 1) / cw
+    var rows = (dim[1] + ch - 1) / ch
+    if cols < 1 { cols = 1 } else if cols > mc { cols = mc }
+    if rows < 1 { rows = 1 } else if rows > mr { rows = mr }
+    return Some(term.Size{cols: cols, rows: rows})
+}
+
+pub fn rasterizeTo(src: &str, th: &tui.Theme, bg: tui.Rgb, maxW: int, maxH: int): Option[tui_gfx.Image] {
+    return rasterizeInternal(src, th, bg, maxW, maxH, 100, false)
+}
+
+pub fn rasterizeInline(src: &str, th: &tui.Theme, bg: tui.Rgb, maxW: int, maxH: int): Option[tui_gfx.Image] {
+    return rasterizeInternal(src, th, bg, maxW, maxH, 100, true)
+}
+
+pub fn rasterizeZoomed(src: &str, th: &tui.Theme, bg: tui.Rgb, maxW: int, maxH: int, zoomPct: int): Option[tui_gfx.Image] {
+    let z = if zoomPct <= 0 { 100 } else { zoomPct }
+    return rasterizeInternal(src, th, bg, maxW, maxH, z, false)
+}
+
+// Rasterizes at exact requested box dimensions (for Unicode TrueColor half-block fallback).
+pub fn rasterizePreview(src: &str, th: &tui.Theme, bg: tui.Rgb, maxCols: int, maxRows: int): Option[tui_gfx.Image] {
+    let pxW = (if maxCols < 8 { 8 } else { maxCols }) * 2 / 2
+    let pxH = (if maxRows < 4 { 4 } else { maxRows }) * 2
+    return rasterizeInternal(src, th, bg, pxW, pxH, 100, false)
+}
+
+// ---------------------------------------------------------------- types & geometry
+
+type Vec2 = value record {
+    x: float
+    y: float
+}
+
+type Matrix2D = value record {
+    // [a c e; b d f]
+    a: float
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+}
+
+fn matIdentity(): Matrix2D {
+    return Matrix2D{a: 1.0f, b: 0.0f, c: 0.0f, d: 1.0f, e: 0.0f, f: 0.0f}
+}
+
+fn matMul(m1: Matrix2D, m2: Matrix2D): Matrix2D {
+    return Matrix2D{
+        a: m1.a * m2.a + m1.c * m2.b,
+        b: m1.b * m2.a + m1.d * m2.b,
+        c: m1.a * m2.c + m1.c * m2.d,
+        d: m1.b * m2.c + m1.d * m2.d,
+        e: m1.a * m2.e + m1.c * m2.f + m1.e,
+        f: m1.b * m2.e + m1.d * m2.f + m1.f
+    }
+}
+
+fn matApply(m: Matrix2D, p: Vec2): Vec2 {
+    return Vec2{x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f}
+}
+
+fn matScaleFactor(m: Matrix2D): float {
+    let det = (m.a * m.d - m.b * m.c).abs()
+    let s = det.sqrt()
+    return if s < 0.05f { 0.05f } else { s }
+}
+
+type SvgViewport = value record {
+    vbX: float
+    vbY: float
+    vbW: float
+    vbH: float
+    pxW: float
+    pxH: float
+}
+
+type SvgStyle = record {
+    fill: tui.Rgb
+    fillNone: bool
+    fillExplicit: bool
+    fillAlpha: float
+    stroke: tui.Rgb
+    strokeNone: bool
+    strokeAlpha: float
+    strokeWidth: float
+    dashed: bool
+    opacity: float
+    color: tui.Rgb
+    fontSize: float
+    bold: bool
+    anchor: str
+    baseline: str
+    nonZero: bool
+    markerStart: bool
+    markerEnd: bool
+}
+
+type DefGrad = record {
+    id: str
+    col: tui.Rgb
+    alpha: float
+}
+
+type GfxFont = record {
+    reg: tui_ttf.TtfFont
+    hasReg: bool
+    bold: tui_ttf.TtfFont
+    hasBold: bool
+}
+
+type SvgCtx = record {
+    doc: &xml.Doc
+    th: &tui.Theme
+    bg: tui.Rgb
+    img: mut &tui_gfx.Image
+    gf: mut &GfxFont
+    grads: []DefGrad
+    idNodes: []int
+    idNames: []str
+    inDefs: bool
+}
+
+fn stripBomTrim(src: &str): str {
+    var t = strings.trim(src)
+    if len(t) >= 3 && t[0] == byte(0xef) && t[1] == byte(0xbb) && t[2] == byte(0xbf) {
+        t = strings.trim(t[3..])
+    }
+    return t
+}
+
+fn parseFloatTrim(s: &str): Option[float] {
+    var t = strings.trim(s)
+    if len(t) == 0 { return None }
+    return math.parse(&t)
+}
+
+fn parseLength(s: &str, pctBase: float): Option[float] {
+    var t = strings.toLowerAscii(strings.trim(s))
+    if len(t) == 0 { return None }
+    if strings.endsWith(&t, "%") {
+        let p = parseFloatTrim(t[0..len(t) - 1])
+        return match p {
+            Some(v) { Some(v * pctBase / 100.0f) }
+            None { None }
+        }
+    }
+    var mult = 1.0f
+    var numPart = t.clone()
+    if strings.endsWith(&t, "px") { numPart = t[0..len(t) - 2].clone() }
+    else if strings.endsWith(&t, "pt") { numPart = t[0..len(t) - 2].clone(); mult = 4.0f / 3.0f }
+    else if strings.endsWith(&t, "pc") { numPart = t[0..len(t) - 2].clone(); mult = 16.0f }
+    else if strings.endsWith(&t, "in") { numPart = t[0..len(t) - 2].clone(); mult = 96.0f }
+    else if strings.endsWith(&t, "cm") { numPart = t[0..len(t) - 2].clone(); mult = 96.0f / 2.54f }
+    else if strings.endsWith(&t, "mm") { numPart = t[0..len(t) - 2].clone(); mult = 96.0f / 25.4f }
+    else if strings.endsWith(&t, "em") || strings.endsWith(&t, "rem") {
+        let suffixLen = if strings.endsWith(&t, "rem") { 3 } else { 2 }
+        numPart = t[0..len(t) - suffixLen].clone()
+        mult = 16.0f
+    }
+    return match parseFloatTrim(&numPart) {
+        Some(v) { Some(v * mult) }
+        None { None }
+    }
+}
+
+fn parseNums(s: &str): []float {
+    var out: []float = []
+    var i = 0
+    while i < len(s) {
+        while i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == ',') {
+            i += 1
+        }
+        if i >= len(s) { break }
+        let start = i
+        if s[i] == '+' || s[i] == '-' { i += 1 }
+        while i < len(s) && s[i] >= '0' && s[i] <= '9' { i += 1 }
+        if i < len(s) && s[i] == '.' {
+            i += 1
+            while i < len(s) && s[i] >= '0' && s[i] <= '9' { i += 1 }
+        }
+        if i < len(s) && (s[i] == 'e' || s[i] == 'E') && i + 1 < len(s) {
+            let nextC = s[i + 1]
+            if (nextC >= '0' && nextC <= '9') || nextC == '+' || nextC == '-' {
+                i += 1
+                if s[i] == '+' || s[i] == '-' { i += 1 }
+                while i < len(s) && s[i] >= '0' && s[i] <= '9' { i += 1 }
+            }
+        }
+        if i > start {
+            match math.parse(s[start..i]) {
+                Some(v) { append(mut &out, v) }
+                None {}
+            }
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
+fn readViewport(rt: xml.Node): SvgViewport {
+    var hasW = false
+    var rawW = 0.0f
+    match rt.attr("width") {
+        Some(ws) {
+            if !strings.contains(ws, "%") {
+                match parseLength(ws, 400.0f) {
+                    Some(v) { if v > 0.0f { rawW = v; hasW = true } }
+                    None {}
+                }
+            }
+        }
+        None {}
+    }
+    var hasH = false
+    var rawH = 0.0f
+    match rt.attr("height") {
+        Some(hs) {
+            if !strings.contains(hs, "%") {
+                match parseLength(hs, 300.0f) {
+                    Some(v) { if v > 0.0f { rawH = v; hasH = true } }
+                    None {}
+                }
+            }
+        }
+        None {}
+    }
+    var vbX = 0.0f
+    var vbY = 0.0f
+    var vbW = if hasW { rawW } else { 400.0f }
+    var vbH = if hasH { rawH } else { 300.0f }
+    var hasVb = false
+    match rt.attr("viewBox") {
+        Some(vbs) {
+            let ns = parseNums(vbs)
+            if len(ns) >= 4 && ns[2] > 0.0f && ns[3] > 0.0f {
+                vbX = ns[0]
+                vbY = ns[1]
+                vbW = ns[2]
+                vbH = ns[3]
+                hasVb = true
+            }
+        }
+        None {}
+    }
+    if hasVb {
+        if !hasW && hasH { rawW = rawH * vbW / vbH; hasW = true }
+        else if !hasH && hasW { rawH = rawW * vbH / vbW; hasH = true }
+    }
+    let pxW = if hasW { rawW } else { vbW }
+    let pxH = if hasH { rawH } else { vbH }
+    return SvgViewport{vbX: vbX, vbY: vbY, vbW: vbW, vbH: vbH, pxW: pxW, pxH: pxH}
+}
+
+fn computeTargetPixels(natW: float, natH: float, maxW: int, maxH: int, boostTiny: bool): []int {
+    let nw = if natW < 1.0f { 100.0f } else { natW }
+    let nh = if natH < 1.0f { 100.0f } else { natH }
+    var w = nw
+    var h = nh
+    if boostTiny && w < 220.0f && h < 180.0f {
+        let up = if 240.0f / w < 220.0f / h { 240.0f / w } else { 220.0f / h }
+        w *= up
+        h *= up
+    }
+    let mw = float(if maxW < 8 { 8 } else { maxW })
+    let mh = float(if maxH < 8 { 8 } else { maxH })
+    let sx = mw / w
+    let sy = mh / h
+    let s = if sx < sy { sx } else { sy }
+    if s < 1.0f || !boostTiny {
+        // When fitting full target viewport (zoom / modal), scale cleanly up or down within maxW x maxH
+        let fitS = if !boostTiny { s } else { if s < 1.0f { s } else { 1.0f } }
+        w *= fitS
+        h *= fitS
+    }
+    let iw = int(w.round())
+    let ih = int(h.round())
+    return [if iw < 1 { 1 } else { iw }, if ih < 1 { 1 } else { ih }]
+}
+
+// ---------------------------------------------------------------- font loading
+
+fn loadGfxFont(): GfxFont {
+    let rOpt = tui_ttf.systemSans(false)
+    let bOpt = tui_ttf.systemSans(true)
+    var gf = GfxFont{reg: tui_ttf.emptyFont(), hasReg: false, bold: tui_ttf.emptyFont(), hasBold: false}
+    match rOpt {
+        Some(f) { gf.reg = f; gf.hasReg = true }
+        None {}
+    }
+    match bOpt {
+        Some(f) { gf.bold = f; gf.hasBold = true }
+        None {}
+    }
+    return gf
+}
+
+// ---------------------------------------------------------------- color & style parsing
+
+fn namedSvgColor(name: &str): Option[tui.Rgb] {
+    let k = strings.toLowerAscii(strings.trim(name))
+    if k == "black" { return Some(tui.rgb(0, 0, 0)) }
+    if k == "white" { return Some(tui.rgb(255, 255, 255)) }
+    if k == "red" { return Some(tui.rgb(255, 0, 0)) }
+    if k == "green" { return Some(tui.rgb(0, 128, 0)) }
+    if k == "lime" { return Some(tui.rgb(0, 255, 0)) }
+    if k == "blue" { return Some(tui.rgb(0, 0, 255)) }
+    if k == "yellow" { return Some(tui.rgb(255, 255, 0)) }
+    if k == "cyan" || k == "aqua" { return Some(tui.rgb(0, 255, 255)) }
+    if k == "magenta" || k == "fuchsia" { return Some(tui.rgb(255, 0, 255)) }
+    if k == "gray" || k == "grey" { return Some(tui.rgb(128, 128, 128)) }
+    if k == "lightgray" || k == "lightgrey" { return Some(tui.rgb(211, 211, 211)) }
+    if k == "darkgray" || k == "darkgrey" { return Some(tui.rgb(169, 169, 169)) }
+    if k == "silver" { return Some(tui.rgb(192, 192, 192)) }
+    if k == "dimgray" || k == "dimgrey" { return Some(tui.rgb(105, 105, 105)) }
+    if k == "orange" { return Some(tui.rgb(255, 165, 0)) }
+    if k == "purple" { return Some(tui.rgb(128, 0, 128)) }
+    if k == "pink" { return Some(tui.rgb(255, 192, 203)) }
+    if k == "teal" { return Some(tui.rgb(0, 128, 128)) }
+    if k == "navy" { return Some(tui.rgb(0, 0, 128)) }
+    if k == "maroon" { return Some(tui.rgb(128, 0, 0)) }
+    if k == "olive" { return Some(tui.rgb(128, 128, 0)) }
+    if k == "indigo" { return Some(tui.rgb(75, 0, 130)) }
+    if k == "violet" { return Some(tui.rgb(238, 130, 238)) }
+    if k == "gold" { return Some(tui.rgb(255, 215, 0)) }
+    if k == "coral" { return Some(tui.rgb(255, 127, 80)) }
+    if k == "salmon" { return Some(tui.rgb(250, 128, 114)) }
+    if k == "crimson" { return Some(tui.rgb(220, 20, 60)) }
+    if k == "tomato" { return Some(tui.rgb(255, 99, 71)) }
+    if k == "brown" { return Some(tui.rgb(165, 42, 42)) }
+    if k == "skyblue" { return Some(tui.rgb(135, 206, 235)) }
+    if k == "steelblue" { return Some(tui.rgb(70, 130, 180)) }
+    if k == "royalblue" { return Some(tui.rgb(65, 105, 225)) }
+    if k == "dodgerblue" { return Some(tui.rgb(30, 144, 255)) }
+    if k == "cornflowerblue" { return Some(tui.rgb(100, 149, 237)) }
+    if k == "forestgreen" { return Some(tui.rgb(34, 139, 34)) }
+    if k == "seagreen" { return Some(tui.rgb(46, 139, 87)) }
+    if k == "mediumseagreen" { return Some(tui.rgb(60, 179, 113)) }
+    if k == "limegreen" { return Some(tui.rgb(50, 205, 50)) }
+    if k == "slateblue" { return Some(tui.rgb(106, 90, 205)) }
+    if k == "slategray" || k == "slategrey" { return Some(tui.rgb(112, 128, 144)) }
+    if k == "darkslategray" || k == "darkslategrey" { return Some(tui.rgb(47, 79, 79)) }
+    if k == "whitesmoke" { return Some(tui.rgb(245, 245, 245)) }
+    if k == "ivory" { return Some(tui.rgb(255, 255, 240)) }
+    if k == "beige" { return Some(tui.rgb(245, 245, 220)) }
+    return None
+}
+
+fn clamp01(f: float): float { return if f < 0.0f { 0.0f } else if f > 1.0f { 1.0f } else { f } }
+fn clamp255(n: int): int { return if n < 0 { 0 } else if n > 255 { 255 } else { n } }
+
+fn hslToRgb(hDeg: float, sPct: float, lPct: float): tui.Rgb {
+    var h = hDeg
+    while h < 0.0f { h += 360.0f }
+    while h >= 360.0f { h -= 360.0f }
+    let s = clamp01(sPct / 100.0f)
+    let l = clamp01(lPct / 100.0f)
+    let c = (1.0f - (2.0f * l - 1.0f).abs()) * s
+    let hp = h / 60.0f
+    var mod2 = hp
+    while mod2 >= 2.0f { mod2 -= 2.0f }
+    let x = c * (1.0f - (mod2 - 1.0f).abs())
+    var r1 = 0.0f
+    var g1 = 0.0f
+    var b1 = 0.0f
+    if hp < 1.0f { r1 = c; g1 = x }
+    else if hp < 2.0f { r1 = x; g1 = c }
+    else if hp < 3.0f { g1 = c; b1 = x }
+    else if hp < 4.0f { g1 = x; b1 = c }
+    else if hp < 5.0f { r1 = x; b1 = c }
+    else { r1 = c; b1 = x }
+    let m = l - c / 2.0f
+    return tui.rgb(int(((r1 + m) * 255.0f).round()), int(((g1 + m) * 255.0f).round()), int(((b1 + m) * 255.0f).round()))
+}
+
+type SvgPaint = value record {
+    kind: int   // 0=invalid/ignore, 1=color, 2=none, 3=currentColor
+    col: tui.Rgb
+    alpha: float
+}
+
+fn hexVal(c: byte): int {
+    if c >= '0' && c <= '9' { return int(c - '0') }
+    if c >= 'a' && c <= 'f' { return 10 + int(c - 'a') }
+    if c >= 'A' && c <= 'F' { return 10 + int(c - 'A') }
+    return 0
+}
+
+fn parseSvgPaint(val: &str, grads: &[]DefGrad, curCol: tui.Rgb): SvgPaint {
+    let t = strings.trim(val)
+    let low = strings.toLowerAscii(&t)
+    if len(low) == 0 { return SvgPaint{kind: 0, col: tui.DEFAULT, alpha: 1.0f} }
+    if low == "none" { return SvgPaint{kind: 2, col: tui.DEFAULT, alpha: 0.0f} }
+    if low == "transparent" { return SvgPaint{kind: 1, col: tui.rgb(0, 0, 0), alpha: 0.0f} }
+    if low == "currentcolor" { return SvgPaint{kind: 3, col: curCol, alpha: 1.0f} }
+
+    if strings.startsWith(&low, "url(#") {
+        let endP = strings.indexOf(&t, ")", 5)
+        if endP > 5 {
+            let gid = strings.trim(t[5..endP])
+            for g in grads {
+                if g.id == gid { return SvgPaint{kind: 1, col: g.col, alpha: g.alpha} }
+            }
+        }
+        return SvgPaint{kind: 0, col: tui.DEFAULT, alpha: 1.0f}
+    }
+
+    if strings.startsWith(&t, "#") {
+        match tui.hex(&t) {
+            Some(c) {
+                var a = 1.0f
+                if len(t) == 5 { a = float(hexVal(t[4]) * 17) / 255.0f }
+                else if len(t) == 9 { a = float(hexVal(t[7]) * 16 + hexVal(t[8])) / 255.0f }
+                return SvgPaint{kind: 1, col: c, alpha: a}
+            }
+            None { return SvgPaint{kind: 0, col: tui.DEFAULT, alpha: 1.0f} }
+        }
+    }
+
+    if strings.startsWith(&low, "rgb(") || strings.startsWith(&low, "rgba(") {
+        let ns = parseNums(&t)
+        if len(ns) >= 3 {
+            let r = clamp255(int(ns[0].round()))
+            let g = clamp255(int(ns[1].round()))
+            let b = clamp255(int(ns[2].round()))
+            let a = if len(ns) >= 4 { clamp01(ns[3]) } else { 1.0f }
+            return SvgPaint{kind: 1, col: tui.rgb(r, g, b), alpha: a}
+        }
+    }
+
+    if strings.startsWith(&low, "hsl(") || strings.startsWith(&low, "hsla(") {
+        let ns = parseNums(&t)
+        if len(ns) >= 3 {
+            let c = hslToRgb(ns[0], ns[1], ns[2])
+            let a = if len(ns) >= 4 { clamp01(ns[3]) } else { 1.0f }
+            return SvgPaint{kind: 1, col: c, alpha: a}
+        }
+    }
+
+    match namedSvgColor(&low) {
+        Some(c) { return SvgPaint{kind: 1, col: c, alpha: 1.0f} }
+        None { return SvgPaint{kind: 0, col: tui.DEFAULT, alpha: 1.0f} }
+    }
+}
+
+fn defaultSvgStyle(th: &tui.Theme, bg: tui.Rgb): SvgStyle {
+    let fg = if bg.luma() < 128000 { th.text } else { tui.rgb(24, 24, 34) }
+    return SvgStyle{
+        fill: fg, fillNone: false, fillExplicit: false, fillAlpha: 1.0f,
+        stroke: tui.DEFAULT, strokeNone: true, strokeAlpha: 1.0f, strokeWidth: 1.0f,
+        dashed: false, opacity: 1.0f, color: th.text,
+        fontSize: 16.0f, bold: false, anchor: "start", baseline: "",
+        nonZero: false, markerStart: false, markerEnd: false
+    }
+}
+
+fn applySvgProp(st: mut &SvgStyle, kRaw: &str, vRaw: &str, grads: &[]DefGrad) {
+    let k = strings.toLowerAscii(strings.trim(kRaw))
+    let v = strings.trim(vRaw)
+    if len(v) == 0 { return }
+    if k == "color" {
+        let p = parseSvgPaint(&v, grads, st.color)
+        if p.kind == 1 { st.color = p.col }
+    } else if k == "fill" {
+        let p = parseSvgPaint(&v, grads, st.color)
+        if p.kind == 2 {
+            st.fillNone = true
+            st.fillExplicit = true
+        } else if p.kind == 1 || p.kind == 3 {
+            st.fillNone = false
+            st.fillExplicit = true
+            st.fill = if p.kind == 3 { st.color } else { p.col }
+            st.fillAlpha *= p.alpha
+        }
+    } else if k == "stroke" {
+        let p = parseSvgPaint(&v, grads, st.color)
+        if p.kind == 2 {
+            st.strokeNone = true
+        } else if p.kind == 1 || p.kind == 3 {
+            st.strokeNone = false
+            st.stroke = if p.kind == 3 { st.color } else { p.col }
+            st.strokeAlpha *= p.alpha
+        }
+    } else if k == "stroke-width" {
+        match parseLength(&v, 100.0f) {
+            Some(w) { if w >= 0.0f { st.strokeWidth = w } }
+            None {}
+        }
+    } else if k == "stroke-dasharray" {
+        let lv = strings.toLowerAscii(&v)
+        st.dashed = lv != "none" && len(lv) > 0 && lv != "0"
+    } else if k == "opacity" {
+        match parseFloatTrim(&v) {
+            Some(o) { st.opacity *= clamp01(o) }
+            None {}
+        }
+    } else if k == "fill-opacity" {
+        match parseFloatTrim(&v) {
+            Some(o) { st.fillAlpha = clamp01(o) }
+            None {}
+        }
+    } else if k == "stroke-opacity" {
+        match parseFloatTrim(&v) {
+            Some(o) { st.strokeAlpha = clamp01(o) }
+            None {}
+        }
+    } else if k == "font-size" {
+        match parseLength(&v, st.fontSize) {
+            Some(fs) { if fs > 0.5f { st.fontSize = fs } }
+            None {}
+        }
+    } else if k == "font-weight" {
+        let lv = strings.toLowerAscii(&v)
+        st.bold = lv == "bold" || lv == "bolder" || lv == "600" || lv == "700" || lv == "800" || lv == "900"
+    } else if k == "text-anchor" {
+        st.anchor = strings.toLowerAscii(&v)
+    } else if k == "dominant-baseline" {
+        st.baseline = strings.toLowerAscii(&v)
+    } else if k == "fill-rule" {
+        st.nonZero = strings.toLowerAscii(&v) == "nonzero"
+    } else if k == "marker-end" {
+        st.markerEnd = strings.toLowerAscii(&v) != "none"
+    } else if k == "marker-start" {
+        st.markerStart = strings.toLowerAscii(&v) != "none"
+    }
+}
+
+fn inheritSvgStyle(n: xml.Node, parent: &SvgStyle, grads: &[]DefGrad): SvgStyle {
+    var st = parent.clone()
+    // Marker properties do not inherit onto children implicitly in SVG
+    st.markerStart = false
+    st.markerEnd = false
+    for at in &n.attrs() {
+        let an = &at.name.local
+        if an != "style" && an != "transform" && an != "d" && an != "points" {
+            applySvgProp(mut &st, an, &at.value, grads)
+        }
+    }
+    match n.attr("style") {
+        Some(css) {
+            for decl in strings.split(css, ";") {
+                match strings.cut(&decl, ":") {
+                    Some(c) { applySvgProp(mut &st, &c.before, &c.after, grads) }
+                    None {}
+                }
+            }
+        }
+        None {}
+    }
+    return st
+}
+
+// ---------------------------------------------------------------- transform parsing
+
+fn parseTransformAttr(s: &str): Matrix2D {
+    var res = matIdentity()
+    let low = strings.toLowerAscii(s)
+    var i = 0
+    while i < len(low) {
+        while i < len(low) && (low[i] < 'a' || low[i] > 'z') { i += 1 }
+        if i >= len(low) { break }
+        let fnStart = i
+        while i < len(low) && ((low[i] >= 'a' && low[i] <= 'z') || (low[i] >= '0' && low[i] <= '9')) {
+            i += 1
+        }
+        let fnName = low[fnStart..i]
+        while i < len(low) && low[i] != '(' { i += 1 }
+        if i >= len(low) { break }
+        let argStart = i + 1
+        let closeP = strings.indexOf(&low, ")", argStart)
+        if closeP < 0 { break }
+        let nums = parseNums(low[argStart..closeP])
+        var m = matIdentity()
+        if fnName == "translate" && len(nums) >= 1 {
+            let ty = if len(nums) >= 2 { nums[1] } else { 0.0f }
+            m = Matrix2D{a: 1.0f, b: 0.0f, c: 0.0f, d: 1.0f, e: nums[0], f: ty}
+        } else if fnName == "scale" && len(nums) >= 1 {
+            let sy = if len(nums) >= 2 { nums[1] } else { nums[0] }
+            m = Matrix2D{a: nums[0], b: 0.0f, c: 0.0f, d: sy, e: 0.0f, f: 0.0f}
+        } else if fnName == "rotate" && len(nums) >= 1 {
+            let rad = nums[0] * math.PI / 180.0f
+            let cs = rad.cos()
+            let sn = rad.sin()
+            let rMat = Matrix2D{a: cs, b: sn, c: -sn, d: cs, e: 0.0f, f: 0.0f}
+            if len(nums) >= 3 {
+                let t1 = Matrix2D{a: 1.0f, b: 0.0f, c: 0.0f, d: 1.0f, e: nums[1], f: nums[2]}
+                let t2 = Matrix2D{a: 1.0f, b: 0.0f, c: 0.0f, d: 1.0f, e: -nums[1], f: -nums[2]}
+                m = matMul(t1, matMul(rMat, t2))
+            } else {
+                m = rMat
+            }
+        } else if fnName == "skewx" && len(nums) >= 1 {
+            let rad = nums[0] * math.PI / 180.0f
+            m = Matrix2D{a: 1.0f, b: 0.0f, c: rad.sin() / rad.cos(), d: 1.0f, e: 0.0f, f: 0.0f}
+        } else if fnName == "skewy" && len(nums) >= 1 {
+            let rad = nums[0] * math.PI / 180.0f
+            m = Matrix2D{a: 1.0f, b: rad.sin() / rad.cos(), c: 0.0f, d: 1.0f, e: 0.0f, f: 0.0f}
+        } else if fnName == "matrix" && len(nums) >= 6 {
+            m = Matrix2D{a: nums[0], b: nums[1], c: nums[2], d: nums[3], e: nums[4], f: nums[5]}
+        }
+        res = matMul(res, m)
+        i = closeP + 1
+    }
+    return res
+}
+
+// ---------------------------------------------------------------- path & curve flattening
+
+type Subpath = record {
+    pts: []Vec2
+    isClosed: bool
+}
+
+fn flattenQuad(p0: Vec2, p1: Vec2, p2: Vec2, out: mut &[]Vec2) {
+    let steps = 12
+    for s in 1..(steps + 1) {
+        let t = float(s) / float(steps)
+        let u = 1.0f - t
+        let x = u * u * p0.x + 2.0f * u * t * p1.x + t * t * p2.x
+        let y = u * u * p0.y + 2.0f * u * t * p1.y + t * t * p2.y
+        append(mut &out, Vec2{x: x, y: y})
+    }
+}
+
+fn flattenCubic(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, out: mut &[]Vec2) {
+    let steps = 16
+    for s in 1..(steps + 1) {
+        let t = float(s) / float(steps)
+        let u = 1.0f - t
+        let u2 = u * u
+        let t2 = t * t
+        let x = u2 * u * p0.x + 3.0f * u2 * t * p1.x + 3.0f * u * t2 * p2.x + t2 * t * p3.x
+        let y = u2 * u * p0.y + 3.0f * u2 * t * p1.y + 3.0f * u * t2 * p2.y + t2 * t * p3.y
+        append(mut &out, Vec2{x: x, y: y})
+    }
+}
+
+fn vecAngle(ux: float, uy: float, vx: float, vy: float): float {
+    let dot = ux * vx + uy * vy
+    let lenSq = (ux * ux + uy * uy) * (vx * vx + vy * vy)
+    if lenSq <= 0.0f { return 0.0f }
+    var ratio = dot / lenSq.sqrt()
+    if ratio > 1.0f { ratio = 1.0f } else if ratio < -1.0f { ratio = -1.0f }
+    let ang = ratio.acos()
+    return if ux * vy - uy * vx < 0.0f { -ang } else { ang }
+}
+
+fn flattenArc(p0: Vec2, rxIn: float, ryIn: float, xRotDeg: float,
+        largeArc: bool, sweep: bool, p1: Vec2, out: mut &[]Vec2) {
+    if (p0.x - p1.x).abs() < 0.0001f && (p0.y - p1.y).abs() < 0.0001f { return }
+    var rx = rxIn.abs()
+    var ry = ryIn.abs()
+    if rx < 0.0001f || ry < 0.0001f {
+        append(mut &out, p1)
+        return
+    }
+    let phi = xRotDeg * math.PI / 180.0f
+    let cPhi = phi.cos()
+    let sPhi = phi.sin()
+    let dx2 = (p0.x - p1.x) / 2.0f
+    let dy2 = (p0.y - p1.y) / 2.0f
+    let x1p = cPhi * dx2 + sPhi * dy2
+    let y1p = -sPhi * dx2 + cPhi * dy2
+
+    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0f {
+        let s = lam.sqrt()
+        rx *= s
+        ry *= s
+    }
+
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let denom = rx2 * y1p2 + ry2 * x1p2
+    var factor = 0.0f
+    if denom > 0.000001f {
+        var num = rx2 * ry2 - denom
+        if num < 0.0f { num = 0.0f }
+        factor = (num / denom).sqrt()
+        if largeArc == sweep { factor = -factor }
+    }
+    let cxp = factor * rx * y1p / ry
+    let cyp = -factor * ry * x1p / rx
+
+    let cx = cPhi * cxp - sPhi * cyp + (p0.x + p1.x) / 2.0f
+    let cy = sPhi * cxp + cPhi * cyp + (p0.y + p1.y) / 2.0f
+
+    let theta1 = vecAngle(1.0f, 0.0f, (x1p - cxp) / rx, (y1p - cyp) / ry)
+    var dTheta = vecAngle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+    if !sweep && dTheta > 0.0f { dTheta -= math.TAU }
+    if sweep && dTheta < 0.0f { dTheta += math.TAU }
+
+    var segs = int((dTheta.abs() / (math.PI / 16.0f)).ceil())
+    if segs < 1 { segs = 1 } else if segs > 64 { segs = 64 }
+    for k in 1..(segs + 1) {
+        let ang = theta1 + dTheta * float(k) / float(segs)
+        let px = rx * ang.cos()
+        let py = ry * ang.sin()
+        append(mut &out, Vec2{x: cx + cPhi * px - sPhi * py, y: cy + sPhi * px + cPhi * py})
+    }
+}
+
+type PathScanner = record {
+    src: str
+    pos: int
+}
+
+fn (sc: mut &PathScanner) skipWsComma() {
+    while sc.pos < len(sc.src) {
+        let c = sc.src[sc.pos]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' {
+            sc.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn (sc: mut &PathScanner) hasNum(): bool {
+    sc.skipWsComma()
+    if sc.pos >= len(sc.src) { return false }
+    let c = sc.src[sc.pos]
+    return (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+}
+
+fn (sc: mut &PathScanner) nextNum(): float {
+    sc.skipWsComma()
+    let start = sc.pos
+    if sc.pos < len(sc.src) && (sc.src[sc.pos] == '+' || sc.src[sc.pos] == '-') { sc.pos += 1 }
+    while sc.pos < len(sc.src) && sc.src[sc.pos] >= '0' && sc.src[sc.pos] <= '9' { sc.pos += 1 }
+    if sc.pos < len(sc.src) && sc.src[sc.pos] == '.' {
+        sc.pos += 1
+        while sc.pos < len(sc.src) && sc.src[sc.pos] >= '0' && sc.src[sc.pos] <= '9' { sc.pos += 1 }
+    }
+    if sc.pos < len(sc.src) && (sc.src[sc.pos] == 'e' || sc.src[sc.pos] == 'E') && sc.pos + 1 < len(sc.src) {
+        let n = sc.src[sc.pos + 1]
+        if (n >= '0' && n <= '9') || n == '+' || n == '-' {
+            sc.pos += 1
+            if sc.src[sc.pos] == '+' || sc.src[sc.pos] == '-' { sc.pos += 1 }
+            while sc.pos < len(sc.src) && sc.src[sc.pos] >= '0' && sc.src[sc.pos] <= '9' { sc.pos += 1 }
+        }
+    }
+    if sc.pos > start {
+        return math.parse(sc.src[start..sc.pos]).unwrapOr(0.0f)
+    }
+    return 0.0f
+}
+
+fn (sc: mut &PathScanner) nextFlag(): bool {
+    sc.skipWsComma()
+    if sc.pos >= len(sc.src) { return false }
+    let c = sc.src[sc.pos]
+    sc.pos += 1
+    return c == '1'
+}
+
+fn parsePathSubpaths(d: &str): []Subpath {
+    var out: []Subpath = []
+    var sc = PathScanner{src: d.clone(), pos: 0}
+    var curPts: []Vec2 = []
+    var cur = Vec2{x: 0.0f, y: 0.0f}
+    var subStart = Vec2{x: 0.0f, y: 0.0f}
+    var lastCtrl = Vec2{x: 0.0f, y: 0.0f}
+    var prevCmd = byte(0)
+    var cmd = byte(0)
+
+    while sc.pos < len(sc.src) {
+        sc.skipWsComma()
+        if sc.pos >= len(sc.src) { break }
+        let ch = sc.src[sc.pos]
+        if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') {
+            cmd = ch
+            sc.pos += 1
+        } else if !sc.hasNum() {
+            sc.pos += 1
+            continue
+        }
+
+        if cmd == 'Z' || cmd == 'z' {
+            if len(curPts) > 0 {
+                append(mut &out, Subpath{pts: curPts, isClosed: true})
+                curPts = []
+            }
+            cur = subStart
+            lastCtrl = cur
+            prevCmd = cmd
+            cmd = byte(0)
+            continue
+        }
+        if cmd == byte(0) { break }
+
+        let rel = cmd >= 'a' && cmd <= 'z'
+        let up = if rel { byte(int(cmd) - 32) } else { cmd }
+
+        if up == 'M' {
+            let x = sc.nextNum() + (if rel { cur.x } else { 0.0f })
+            let y = sc.nextNum() + (if rel { cur.y } else { 0.0f })
+            if len(curPts) > 0 {
+                append(mut &out, Subpath{pts: curPts, isClosed: false})
+                curPts = []
+            }
+            cur = Vec2{x: x, y: y}
+            subStart = cur
+            lastCtrl = cur
+            append(mut &curPts, cur)
+            prevCmd = cmd
+            cmd = if rel { 'l' } else { 'L' }
+        } else if up == 'L' {
+            let x = sc.nextNum() + (if rel { cur.x } else { 0.0f })
+            let y = sc.nextNum() + (if rel { cur.y } else { 0.0f })
+            cur = Vec2{x: x, y: y}
+            lastCtrl = cur
+            append(mut &curPts, cur)
+            prevCmd = cmd
+        } else if up == 'H' {
+            let x = sc.nextNum() + (if rel { cur.x } else { 0.0f })
+            cur = Vec2{x: x, y: cur.y}
+            lastCtrl = cur
+            append(mut &curPts, cur)
+            prevCmd = cmd
+        } else if up == 'V' {
+            let y = sc.nextNum() + (if rel { cur.y } else { 0.0f })
+            cur = Vec2{x: cur.x, y: y}
+            lastCtrl = cur
+            append(mut &curPts, cur)
+            prevCmd = cmd
+        } else if up == 'C' {
+            let ox = if rel { cur.x } else { 0.0f }
+            let oy = if rel { cur.y } else { 0.0f }
+            let c1 = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            let c2 = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            let p = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            flattenCubic(cur, c1, c2, p, mut &curPts)
+            cur = p
+            lastCtrl = c2
+            prevCmd = cmd
+        } else if up == 'S' {
+            let ox = if rel { cur.x } else { 0.0f }
+            let oy = if rel { cur.y } else { 0.0f }
+            let c1 = if prevCmd == 'C' || prevCmd == 'c' || prevCmd == 'S' || prevCmd == 's' {
+                Vec2{x: 2.0f * cur.x - lastCtrl.x, y: 2.0f * cur.y - lastCtrl.y}
+            } else { cur }
+            let c2 = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            let p = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            flattenCubic(cur, c1, c2, p, mut &curPts)
+            cur = p
+            lastCtrl = c2
+            prevCmd = cmd
+        } else if up == 'Q' {
+            let ox = if rel { cur.x } else { 0.0f }
+            let oy = if rel { cur.y } else { 0.0f }
+            let c1 = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            let p = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            flattenQuad(cur, c1, p, mut &curPts)
+            cur = p
+            lastCtrl = c1
+            prevCmd = cmd
+        } else if up == 'T' {
+            let ox = if rel { cur.x } else { 0.0f }
+            let oy = if rel { cur.y } else { 0.0f }
+            let c1 = if prevCmd == 'Q' || prevCmd == 'q' || prevCmd == 'T' || prevCmd == 't' {
+                Vec2{x: 2.0f * cur.x - lastCtrl.x, y: 2.0f * cur.y - lastCtrl.y}
+            } else { cur }
+            let p = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            flattenQuad(cur, c1, p, mut &curPts)
+            cur = p
+            lastCtrl = c1
+            prevCmd = cmd
+        } else if up == 'A' {
+            let rx = sc.nextNum()
+            let ry = sc.nextNum()
+            let rot = sc.nextNum()
+            let large = sc.nextFlag()
+            let sweep = sc.nextFlag()
+            let ox = if rel { cur.x } else { 0.0f }
+            let oy = if rel { cur.y } else { 0.0f }
+            let p = Vec2{x: sc.nextNum() + ox, y: sc.nextNum() + oy}
+            flattenArc(cur, rx, ry, rot, large, sweep, p, mut &curPts)
+            cur = p
+            lastCtrl = cur
+            prevCmd = cmd
+        } else {
+            break
+        }
+    }
+    if len(curPts) > 0 { append(mut &out, Subpath{pts: curPts, isClosed: false}) }
+    return out
+}
+
+// ---------------------------------------------------------------- anti-aliased rasterizer
+
+fn transformSubpaths(subs: &[]Subpath, m: Matrix2D): []Subpath {
+    var out: []Subpath = []
+    for sp in subs {
+        var npts: []Vec2 = []
+        for p in &sp.pts { append(mut &npts, matApply(m, p)) }
+        append(mut &out, Subpath{pts: npts, isClosed: sp.isClosed})
+    }
+    return out
+}
+
+type SpanHit = value record {
+    x: float
+    dir: int
+}
+
+fn fillSubpathsAA(img: mut &tui_gfx.Image, subs: &[]Subpath, col: tui.Rgb, alpha255: int, nonZero: bool) {
+    if alpha255 <= 0 || len(subs) == 0 { return }
+    var minX = float(img.w)
+    var minY = float(img.h)
+    var maxX = 0.0f
+    var maxY = 0.0f
+    for sp in subs {
+        for p in &sp.pts {
+            if p.x < minX { minX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.x > maxX { maxX = p.x }
+            if p.y > maxY { maxY = p.y }
+        }
+    }
+    var y0 = int(minY.floor())
+    var y1 = int(maxY.ceil())
+    var x0 = int(minX.floor()) - 1
+    var x1 = int(maxX.ceil()) + 1
+    if y0 < 0 { y0 = 0 }
+    if y1 > img.h { y1 = img.h }
+    if x0 < 0 { x0 = 0 }
+    if x1 > img.w { x1 = img.w }
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let rowSpanW = x1 - x0
+    var cov = array(rowSpanW, 0)
+    for py in y0..y1 {
+        for i in 0..rowSpanW { cov[i] = 0 }
+        for sub in 0..4 {
+            let sy = float(py) + (float(sub) + 0.5f) / 4.0f
+            var hits: []SpanHit = []
+            for sp in subs {
+                let np = len(sp.pts)
+                if np < 2 { continue }
+                for k in 0..np {
+                    let nextK = if k + 1 < np { k + 1 } else { 0 }
+                    let p0 = sp.pts[k]
+                    let p1 = sp.pts[nextK]
+                    if (p0.y <= sy && p1.y > sy) || (p1.y <= sy && p0.y > sy) {
+                        let ix = p0.x + (sy - p0.y) * (p1.x - p0.x) / (p1.y - p0.y)
+                        let dir = if p1.y > p0.y { 1 } else { -1 }
+                        append(mut &hits, SpanHit{x: ix, dir: dir})
+                    }
+                }
+            }
+            // Insertion sort hits by x
+            for i in 1..len(hits) {
+                let key = hits[i]
+                var j = i - 1
+                while j >= 0 && hits[j].x > key.x {
+                    hits[j + 1] = hits[j]
+                    j -= 1
+                }
+                hits[j + 1] = key
+            }
+            if !nonZero {
+                var hi = 0
+                while hi + 1 < len(hits) {
+                    let lx = hits[hi].x
+                    let rx = hits[hi + 1].x
+                    hi += 2
+                    if rx <= float(x0) || lx >= float(x1) { continue }
+                    let cStart = int(lx.floor())
+                    let cEnd = int(rx.floor())
+                    if cStart == cEnd {
+                        let px = cStart - x0
+                        if px >= 0 && px < rowSpanW {
+                            cov[px] += int(((rx - lx) * 64.0f).round())
+                        }
+                    } else {
+                        if cStart >= x0 && cStart < x1 {
+                            cov[cStart - x0] += int(((float(cStart + 1) - lx) * 64.0f).round())
+                        }
+                        var cx = if cStart + 1 > x0 { cStart + 1 } else { x0 }
+                        let lim = if cEnd < x1 { cEnd } else { x1 }
+                        while cx < lim {
+                            cov[cx - x0] += 64
+                            cx += 1
+                        }
+                        if cEnd >= x0 && cEnd < x1 {
+                            cov[cEnd - x0] += int(((rx - float(cEnd)) * 64.0f).round())
+                        }
+                    }
+                }
+            } else {
+                var wind = 0
+                for hi in 0..(len(hits) - 1) {
+                    wind += hits[hi].dir
+                    if wind == 0 { continue }
+                    let lx = hits[hi].x
+                    let rx = hits[hi + 1].x
+                    if rx <= lx || rx <= float(x0) || lx >= float(x1) { continue }
+                    let cStart = int(lx.floor())
+                    let cEnd = int(rx.floor())
+                    if cStart == cEnd {
+                        let px = cStart - x0
+                        if px >= 0 && px < rowSpanW {
+                            cov[px] += int(((rx - lx) * 64.0f).round())
+                        }
+                    } else {
+                        if cStart >= x0 && cStart < x1 {
+                            cov[cStart - x0] += int(((float(cStart + 1) - lx) * 64.0f).round())
+                        }
+                        var cx = if cStart + 1 > x0 { cStart + 1 } else { x0 }
+                        let lim = if cEnd < x1 { cEnd } else { x1 }
+                        while cx < lim {
+                            cov[cx - x0] += 64
+                            cx += 1
+                        }
+                        if cEnd >= x0 && cEnd < x1 {
+                            cov[cEnd - x0] += int(((rx - float(cEnd)) * 64.0f).round())
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..rowSpanW {
+            let c = cov[i]
+            if c > 0 {
+                let cc = if c > 256 { 256 } else { c }
+                let a = (cc * alpha255 + 128) / 256
+                if a > 0 { img.blendPx(x0 + i, py, col, a) }
+            }
+        }
+    }
+}
+
+fn strokeSubpathsAA(img: mut &tui_gfx.Image, subs: &[]Subpath, col: tui.Rgb, thick: int, dashed: bool,
+        markerStart: bool, markerEnd: bool) {
+    let thk = if thick < 1 { 1 } else { thick }
+    let arrSz = if thk * 4 + 4 < 8 { 8 } else { thk * 4 + 4 }
+    for sp in subs {
+        let np = len(sp.pts)
+        if np < 2 { continue }
+        for k in 0..(np - 1) {
+            let p0 = sp.pts[k]
+            let p1 = sp.pts[k + 1]
+            img.drawLine(int(p0.x.round()), int(p0.y.round()), int(p1.x.round()), int(p1.y.round()), thk, dashed, col)
+        }
+        if sp.isClosed {
+            let p0 = sp.pts[np - 1]
+            let p1 = sp.pts[0]
+            img.drawLine(int(p0.x.round()), int(p0.y.round()), int(p1.x.round()), int(p1.y.round()), thk, dashed, col)
+        } else {
+            if markerEnd {
+                let p0 = sp.pts[np - 2]
+                let p1 = sp.pts[np - 1]
+                img.drawArrowHead(int(p0.x.round()), int(p0.y.round()), int(p1.x.round()), int(p1.y.round()), arrSz, col)
+            }
+            if markerStart {
+                let p0 = sp.pts[1]
+                let p1 = sp.pts[0]
+                img.drawArrowHead(int(p0.x.round()), int(p0.y.round()), int(p1.x.round()), int(p1.y.round()), arrSz, col)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- element rendering
+
+fn attrFloat(n: xml.Node, name: &str, pctBase: float, defVal: float): float {
+    match n.attr(name) {
+        Some(v) { return parseLength(v, pctBase).unwrapOr(defVal) }
+        None { return defVal }
+    }
+}
+
+fn paintShapeSubpaths(ctx: mut &SvgCtx, subs: &[]Subpath, st: &SvgStyle, m: Matrix2D) {
+    let tSubs = transformSubpaths(subs, m)
+    if !st.fillNone {
+        let fa = clamp255(int((st.opacity * st.fillAlpha * 255.0f).round()))
+        if fa > 0 { fillSubpathsAA(ctx.img, &tSubs, st.fill, fa, st.nonZero) }
+    }
+    if !st.strokeNone && st.strokeWidth > 0.0f {
+        let sc = matScaleFactor(m)
+        let thick = int((st.strokeWidth * sc).round())
+        let effThick = if thick < 1 { 1 } else { thick }
+        let sa = st.opacity * st.strokeAlpha
+        let sCol = if sa < 0.99f { tui.mix(ctx.bg, st.stroke, clamp255(int((sa * 255.0f).round()))) } else { st.stroke }
+        strokeSubpathsAA(ctx.img, &tSubs, sCol, effThick, st.dashed, st.markerStart, st.markerEnd)
+    }
+}
+
+fn renderTextNode(ctx: mut &SvgCtx, n: xml.Node, st: &SvgStyle, m: Matrix2D) {
+    let x = attrFloat(n, "x", 100.0f, 0.0f)
+    let y = attrFloat(n, "y", 100.0f, 0.0f)
+    let dx = attrFloat(n, "dx", 100.0f, 0.0f)
+    let dy = attrFloat(n, "dy", 100.0f, 0.0f)
+    let pt = matApply(m, Vec2{x: x + dx, y: y + dy})
+    let txt = strings.trim(&n.text())
+    if len(txt) == 0 || st.fillNone { return }
+
+    let sc = matScaleFactor(m)
+    var px = int((st.fontSize * sc).round())
+    if px < 7 { px = 7 } else if px > 96 { px = 96 }
+    let fa = clamp255(int((st.opacity * st.fillAlpha * 255.0f).round()))
+    if fa <= 0 { return }
+    let col = if fa < 252 { tui.mix(ctx.bg, st.fill, fa) } else { st.fill }
+
+    let tw = if st.bold && ctx.gf.hasBold { ctx.gf.bold.measureWidth(&txt, px) }
+        else if ctx.gf.hasReg { ctx.gf.reg.measureWidth(&txt, px) }
+        else { tui_gfx.textWidth(&txt, if px >= 16 { 2 } else { 1 }) }
+
+    var drawX = int(pt.x.round())
+    if st.anchor == "middle" { drawX -= tw / 2 }
+    else if st.anchor == "end" { drawX -= tw }
+
+    var baseY = int(pt.y.round())
+    if st.baseline == "middle" || st.baseline == "central" {
+        baseY += (px * 35) / 100
+    } else if st.baseline == "hanging" || st.baseline == "text-before-edge" {
+        baseY += (px * 80) / 100
+    }
+
+    if st.bold && ctx.gf.hasBold {
+        ctx.gf.bold.drawText(ctx.img, drawX, baseY, &txt, px, col)
+    } else if ctx.gf.hasReg {
+        ctx.gf.reg.drawText(ctx.img, drawX, baseY, &txt, px, col)
+    } else {
+        let s = if px >= 16 { 2 } else { 1 }
+        ctx.img.drawText(drawX, baseY - 7 * s, &txt, s, col)
+    }
+}
+
+fn collectDefs(ctx: mut &SvgCtx, n: xml.Node) {
+    let tag = strings.toLowerAscii(n.tag())
+    match n.attr("id") {
+        Some(idv) {
+            append(mut &ctx.idNames, idv.clone())
+            append(mut &ctx.idNodes, n.id())
+        }
+        None {}
+    }
+    if tag == "lineargradient" || tag == "radialgradient" {
+        match n.attr("id") {
+            Some(gid) {
+                var stopCol = ctx.th.primary
+                var stopA = 1.0f
+                for ch in n.elementChildren() {
+                    if strings.toLowerAscii(ch.tag()) == "stop" {
+                        match ch.attr("stop-color") {
+                            Some(scv) {
+                                let p = parseSvgPaint(scv, &[], ctx.th.primary)
+                                if p.kind == 1 {
+                                    stopCol = p.col
+                                    stopA = p.alpha
+                                }
+                            }
+                            None {}
+                        }
+                        match ch.attr("style") {
+                            Some(css) {
+                                for decl in strings.split(css, ";") {
+                                    match strings.cut(&decl, ":") {
+                                        Some(c) {
+                                            if strings.toLowerAscii(strings.trim(c.before)) == "stop-color" {
+                                                let p = parseSvgPaint(&strings.trim(c.after), &[], ctx.th.primary)
+                                                if p.kind == 1 { stopCol = p.col; stopA = p.alpha }
+                                            }
+                                        }
+                                        None {}
+                                    }
+                                }
+                            }
+                            None {}
+                        }
+                        break
+                    }
+                }
+                append(mut &ctx.grads, DefGrad{id: gid.clone(), col: stopCol, alpha: stopA})
+            }
+            None {}
+        }
+    }
+    for ch in n.elementChildren() { collectDefs(mut &ctx, ch) }
+}
+
+fn rectSubpath(x: float, y: float, w: float, h: float, rxIn: float, ryIn: float): []Subpath {
+    var rx = rxIn
+    var ry = ryIn
+    if rx < 0.0f { rx = 0.0f }
+    if ry < 0.0f { ry = 0.0f }
+    if rx > w / 2.0f { rx = w / 2.0f }
+    if ry > h / 2.0f { ry = h / 2.0f }
+    if rx <= 0.1f || ry <= 0.1f {
+        return [Subpath{pts: [
+            Vec2{x: x, y: y}, Vec2{x: x + w, y: y},
+            Vec2{x: x + w, y: y + h}, Vec2{x: x, y: y + h}
+        ], isClosed: true}]
+    }
+    var pts: []Vec2 = []
+    append(mut &pts, Vec2{x: x + rx, y: y})
+    append(mut &pts, Vec2{x: x + w - rx, y: y})
+    flattenQuad(Vec2{x: x + w - rx, y: y}, Vec2{x: x + w, y: y}, Vec2{x: x + w, y: y + ry}, mut &pts)
+    append(mut &pts, Vec2{x: x + w, y: y + h - ry})
+    flattenQuad(Vec2{x: x + w, y: y + h - ry}, Vec2{x: x + w, y: y + h}, Vec2{x: x + w - rx, y: y + h}, mut &pts)
+    append(mut &pts, Vec2{x: x + rx, y: y + h})
+    flattenQuad(Vec2{x: x + rx, y: y + h}, Vec2{x: x, y: y + h}, Vec2{x: x, y: y + h - ry}, mut &pts)
+    append(mut &pts, Vec2{x: x, y: y + ry})
+    flattenQuad(Vec2{x: x, y: y + ry}, Vec2{x: x, y: y}, Vec2{x: x + rx, y: y}, mut &pts)
+    return [Subpath{pts: pts, isClosed: true}]
+}
+
+fn ellipseSubpath(cx: float, cy: float, rx: float, ry: float): []Subpath {
+    var pts: []Vec2 = []
+    let segs = 48
+    for i in 0..segs {
+        let ang = math.TAU * float(i) / float(segs)
+        append(mut &pts, Vec2{x: cx + rx * ang.cos(), y: cy + ry * ang.sin()})
+    }
+    return [Subpath{pts: pts, isClosed: true}]
+}
+
+fn renderSvgNode(ctx: mut &SvgCtx, n: xml.Node, parentSt: &SvgStyle, parentMat: Matrix2D, vpW: float, vpH: float) {
+    let tag = strings.toLowerAscii(n.tag())
+    if tag == "defs" || tag == "title" || tag == "desc" || tag == "metadata" || tag == "style" ||
+            tag == "marker" || tag == "lineargradient" || tag == "radialgradient" || tag == "clippath" {
+        return
+    }
+
+    let st = inheritSvgStyle(n, parentSt, &ctx.grads)
+    var mat = parentMat
+    match n.attr("transform") {
+        Some(tf) { mat = matMul(parentMat, parseTransformAttr(tf)) }
+        None {}
+    }
+
+    if tag == "svg" {
+        let x = attrFloat(n, "x", vpW, 0.0f)
+        let y = attrFloat(n, "y", vpH, 0.0f)
+        var innerMat = matMul(mat, Matrix2D{a: 1.0f, b: 0.0f, c: 0.0f, d: 1.0f, e: x, f: y})
+        for ch in n.elementChildren() { renderSvgNode(mut &ctx, ch, &st, innerMat, vpW, vpH) }
+        return
+    }
+    if tag == "g" || tag == "a" || tag == "symbol" {
+        for ch in n.elementChildren() { renderSvgNode(mut &ctx, ch, &st, mat, vpW, vpH) }
+        return
+    }
+    if tag == "use" {
+        let ux = attrFloat(n, "x", vpW, 0.0f)
+        let uy = attrFloat(n, "y", vpH, 0.0f)
+        let href = match n.attr("href") {
+            Some(h) { h.clone() }
+            None {
+                match n.attr("xlink:href") {
+                    Some(xh) { xh.clone() }
+                    None { "" }
+                }
+            }
+        }
+        if strings.startsWith(&href, "#") {
+            let tid = strings.trim(href[1..])
+            for ii in 0..len(ctx.idNames) {
+                if ctx.idNames[ii] == tid {
+                    match ctx.doc.node(ctx.idNodes[ii]) {
+                        Some(target) {
+                            let useMat = matMul(mat, Matrix2D{a: 1.0f, b: 0.0f, c: 0.0f, d: 1.0f, e: ux, f: uy})
+                            renderSvgNode(mut &ctx, target, &st, useMat, vpW, vpH)
+                        }
+                        None {}
+                    }
+                    break
+                }
+            }
+        }
+        return
+    }
+    if tag == "rect" {
+        let x = attrFloat(n, "x", vpW, 0.0f)
+        let y = attrFloat(n, "y", vpH, 0.0f)
+        let w = attrFloat(n, "width", vpW, 0.0f)
+        let h = attrFloat(n, "height", vpH, 0.0f)
+        if w <= 0.0f || h <= 0.0f { return }
+        var rx = attrFloat(n, "rx", w, -1.0f)
+        var ry = attrFloat(n, "ry", h, -1.0f)
+        if rx < 0.0f && ry >= 0.0f { rx = ry }
+        if ry < 0.0f && rx >= 0.0f { ry = rx }
+        if rx < 0.0f { rx = 0.0f }
+        if ry < 0.0f { ry = 0.0f }
+        let subs = rectSubpath(x, y, w, h, rx, ry)
+        paintShapeSubpaths(mut &ctx, &subs, &st, mat)
+        return
+    }
+    if tag == "circle" {
+        let cx = attrFloat(n, "cx", vpW, 0.0f)
+        let cy = attrFloat(n, "cy", vpH, 0.0f)
+        let r = attrFloat(n, "r", vpW, 0.0f)
+        if r <= 0.0f { return }
+        let subs = ellipseSubpath(cx, cy, r, r)
+        paintShapeSubpaths(mut &ctx, &subs, &st, mat)
+        return
+    }
+    if tag == "ellipse" {
+        let cx = attrFloat(n, "cx", vpW, 0.0f)
+        let cy = attrFloat(n, "cy", vpH, 0.0f)
+        let rx = attrFloat(n, "rx", vpW, 0.0f)
+        let ry = attrFloat(n, "ry", vpH, 0.0f)
+        if rx <= 0.0f || ry <= 0.0f { return }
+        let subs = ellipseSubpath(cx, cy, rx, ry)
+        paintShapeSubpaths(mut &ctx, &subs, &st, mat)
+        return
+    }
+    if tag == "line" {
+        let x1 = attrFloat(n, "x1", vpW, 0.0f)
+        let y1 = attrFloat(n, "y1", vpH, 0.0f)
+        let x2 = attrFloat(n, "x2", vpW, 0.0f)
+        let y2 = attrFloat(n, "y2", vpH, 0.0f)
+        var lineSt = st.clone()
+        lineSt.fillNone = true
+        let subs = [Subpath{pts: [Vec2{x: x1, y: y1}, Vec2{x: x2, y: y2}], isClosed: false}]
+        paintShapeSubpaths(mut &ctx, &subs, &lineSt, mat)
+        return
+    }
+    if tag == "polyline" || tag == "polygon" {
+        match n.attr("points") {
+            Some(ps) {
+                let ns = parseNums(ps)
+                var pts: []Vec2 = []
+                var pi = 0
+                while pi + 1 < len(ns) {
+                    append(mut &pts, Vec2{x: ns[pi], y: ns[pi + 1]})
+                    pi += 2
+                }
+                if len(pts) >= 2 {
+                    var polySt = st.clone()
+                    if tag == "polyline" && !polySt.fillExplicit { polySt.fillNone = true }
+                    let subs = [Subpath{pts: pts, isClosed: tag == "polygon"}]
+                    paintShapeSubpaths(mut &ctx, &subs, &polySt, mat)
+                }
+            }
+            None {}
+        }
+        return
+    }
+    if tag == "path" {
+        match n.attr("d") {
+            Some(d) {
+                let subs = parsePathSubpaths(d)
+                if len(subs) > 0 { paintShapeSubpaths(mut &ctx, &subs, &st, mat) }
+            }
+            None {}
+        }
+        return
+    }
+    if tag == "text" {
+        renderTextNode(mut &ctx, n, &st, mat)
+        return
+    }
+}
+
+fn rasterizeInternal(src: &str, th: &tui.Theme, bg: tui.Rgb, maxW: int, maxH: int,
+        zoomPct: int, inlineMode: bool): Option[tui_gfx.Image] {
+    let t = stripBomTrim(src)
+    let doc = match xml.parse(&t) {
+        Ok(d) { d }
+        Err(_) { return None }
+    }
+    let rt = match doc.root() {
+        Some(r) { r }
+        None { return None }
+    }
+    if strings.toLowerAscii(rt.tag()) != "svg" { return None }
+
+    let vp = readViewport(rt)
+    let targetW = if maxW > 8 { maxW } else { 480 }
+    let targetH = if maxH > 8 { maxH } else { 320 }
+    let z = if zoomPct <= 0 { 100 } else { zoomPct }
+    let dim = computeTargetPixels(vp.pxW, vp.pxH, (targetW * z) / 100, (targetH * z) / 100, inlineMode)
+    let w = dim[0]
+    let h = dim[1]
+
+    let baseSt = defaultSvgStyle(th, bg)
+    var img = tui_gfx.newImage(w, h, bg)
+    var gf = loadGfxFont()
+    var ctx = SvgCtx{
+        doc: &doc, th: th, bg: bg, img: mut &img, gf: mut &gf,
+        grads: [], idNodes: [], idNames: [], inDefs: false
+    }
+    collectDefs(mut &ctx, rt)
+
+    let scX = float(w) / vp.vbW
+    let scY = float(h) / vp.vbH
+    let sc = if scX < scY { scX } else { scY }
+    let offX = (float(w) - vp.vbW * sc) / 2.0f - vp.vbX * sc
+    let offY = (float(h) - vp.vbH * sc) / 2.0f - vp.vbY * sc
+    let rootMat = Matrix2D{a: sc, b: 0.0f, c: 0.0f, d: sc, e: offX, f: offY}
+
+    var rtSt = inheritSvgStyle(rt, &baseSt, &ctx.grads)
+    var finalMat = rootMat
+    match rt.attr("transform") {
+        Some(tf) { finalMat = matMul(rootMat, parseTransformAttr(tf)) }
+        None {}
+    }
+    for ch in rt.elementChildren() {
+        renderSvgNode(mut &ctx, ch, &rtSt, finalMat, vp.vbW, vp.vbH)
+    }
+    return Some(img)
+}

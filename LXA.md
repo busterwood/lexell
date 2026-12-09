@@ -163,12 +163,13 @@ Connections are **read-only by default** (`read_only: true`) and managed explici
 
 ### Diagrams rendered right in the terminal
 
-Mermaid code fences in replies, interim tool turns, and subagent reports render
-directly in pure Lexell with no external tools required, across **16 diagram types**:
+Mermaid and inline ```` ```svg ```` code fences in replies, interim tool turns, and subagent reports
+render directly in pure Lexell with no external tools required, across **16 Mermaid diagram types**:
 `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`), `sequenceDiagram`,
 `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, `gantt`,
 `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, `xychart` / `xychart-beta`,
-`architecture` / `architecture-beta`, `block` / `block-beta`, and `kanban`.
+`architecture` / `architecture-beta`, `block` / `block-beta`, and `kanban`, as well as
+**inline SVG** (`<svg>` code blocks and local `.svg` Markdown images via `tui_svg`).
 
 - **Inline Kitty graphics:** On terminals with Kitty graphics support (Kitty, Ghostty,
   Konsole), committed diagrams appear inline inside the chat transcript as high-DPI
@@ -218,6 +219,10 @@ All 16 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel 
 ![Mermaid Block diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-block.png)
 
 ![Mermaid Kanban board rendered with lxa Kitty graphics](lexell/design/images/mermaid-kanban.png)
+
+Inline ```` ```svg ```` vector diagram rendered with `lxa`'s pure-Lexell SVG rasterizer (`tui_svg`):
+
+![Inline SVG rendered with lxa Kitty graphics](lexell/design/images/svg-inline-example.png)
 
 ### Kind to local models
 
