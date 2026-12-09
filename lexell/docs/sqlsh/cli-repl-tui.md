@@ -113,7 +113,7 @@ Press `v` or `Enter` on any cell to inspect its full contents (JSON objects and 
 | Global | `F2` / `Shift+Tab` | Cycle focus across `Sources` → `Editor` → `Grid` |
 | Global | `Ctrl+B` | Toggle `Sources` sidebar |
 | Global | `Ctrl+T` | Toggle 2s auto-refresh |
-| Global | `F1` / `?` | Open keybindings help modal |
+| Global | `F1` / `?` | Open wrapped, scrollable keybindings help modal (`Up`/`Down` scroll, `Esc`/`q` close) |
 | Global | `Ctrl+Q` | Quit TUI (returns to REPL if opened via `\tui`, keeping `LET` vars) |
 | Editor | `Enter` | Execute SQL query |
 | Editor | `Shift+Enter` / `Ctrl+J` | Insert newline |
@@ -126,7 +126,7 @@ Press `v` or `Enter` on any cell to inspect its full contents (JSON objects and 
 | Grid | Drag `│` / `[` `]` / double-click `│` / `=` | Resize column width / auto-fit column |
 | Grid | `v` / `Enter` | Open Cell / JSON inspector modal |
 | Grid | `c` | Copy focused cell to clipboard |
-| Grid | `e` | Export visible rows to `.csv`, `.tsv`, `.json`, or `.jsonl` |
+| Grid | `e` | Export visible rows to `.csv`, `.tsv`, `.json`, or `.jsonl` (supports `$VAR`/`~/`) |
 | Grid | `r` / `A` | Re-run last query / toggle 2s auto-refresh |
 | Grid | `i` / `Esc` | Jump back to SQL Editor |
 | Sources | `Enter` / `o` | Insert `FROM <table>` into editor / run `FROM <table> LIMIT 100` immediately |
@@ -135,7 +135,7 @@ Press `v` or `Enter` on any cell to inspect its full contents (JSON objects and 
 
 ## 4. Streaming & performance semantics
 
-- **Lazy streaming & early stop:** `fs.grep`, `fs.lines`, `fs.files`, `sh.stdin`, `sh.exec`, `sys.generate_series`, `proc.watch*`, and `fs.watch` (`inotify`) pull rows lazily. Queries without `GROUP BY`, `DISTINCT`, window functions, or `ORDER BY` stop pulling the instant `OFFSET + LIMIT` post-`WHERE` / post-`JOIN` rows are found — immediately terminating spawned `exec` children and closing kernel `inotify` descriptors.
+- **Lazy streaming & early stop:** `fs.grep`, `fs.lines`, `fs.files`, `fs.tar`, `fs.tail`, `fs.watch` (`inotify`), `sh.stdin`, `sh.exec`, `sys.generate_series`, and `proc.watch*` pull rows lazily (auto-decompressing `.gz`/`.zst` streams on the fly). Queries without `GROUP BY`, `DISTINCT`, window functions, or `ORDER BY` stop pulling the instant `OFFSET + LIMIT` post-`WHERE` / post-`JOIN` rows are found — immediately terminating spawned `exec` children and closing kernel `inotify` descriptors.
 - **Bounded Top-K sorting:** Un-grouped `ORDER BY ... LIMIT N` queries maintain a bounded size-`N` (`+ OFFSET`) heap over the stream rather than materializing and sorting all input rows.
 - **`/proc` pushdown:** `WHERE pid = N` pushes down directly into `processes`, `open_files`, `proc.env`, and `watch_processes` so non-matching `/proc/<pid>` entries are skipped.
 - **Materializing operators:** `GROUP BY`, `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`, `MATCH_RECOGNIZE`, window functions, `LET`, and unbounded `ORDER BY` materialize their retained rows in memory.

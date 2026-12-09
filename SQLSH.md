@@ -1,12 +1,12 @@
 # sqlsh
 
-**An in-process, read-only SQL shell for Linux — query `/proc`, live `inotify` events, files, CSV/TSV, JSON, and commands from one ~1.9 MB binary written in [Lexell](README.md).**
+**An in-process, read-only SQL shell for Linux — query `/proc`, `/sys`, network interfaces, live `inotify` & `tail` streams, files, `.gz`/`.zst`/`.tar` archives, CSV/TSV, JSON/YAML, and commands from one ~2.3 MiB binary written in [Lexell](README.md).**
 
 ![Full-screen sqlsh TUI showing Sources catalog sidebar, SQL editor, and Results grid with inline Unicode bars](lexell/docs/sqlsh/sqlsh-tui-workbench.png)
 
-* **Three modes:** CLI batch & `--watch` dashboards, raw-mode REPL with Tab autocomplete, and a full-screen `--tui` workbench with mouse-resizable columns, live filter/sort, and JSON cell inspector.
-* **`FROM`-first SQL:** Put `SELECT` at the start, middle, or end — or omit it for `SELECT *`. Includes `WITH [RECURSIVE]`, `LET`, lateral joins, window functions + `QUALIFY`, `ROLLUP`/`CUBE`, SQL/JSON, and SQL:2016 `MATCH_RECOGNIZE`.
-* **Live & streaming sources:** `/proc` tables, periodic `watch_*` `/proc` snapshot streams, Linux `inotify` (`fs.watch`), lazy `files`/`grep`/`lines`/`exec`/`stdin`/`generate_series` with early `LIMIT` stop, plus `sparkline()` and `bar()`.
+* **Three modes:** CLI batch & `--watch` dashboards, raw-mode REPL with Tab autocomplete, and a full-screen `--tui` workbench with mouse-resizable columns, wrapped/scrollable `F1` help, live filter/sort, and JSON cell inspector.
+* **`FROM`-first SQL:** Put `SELECT` at the start, middle, or end — or omit it for `SELECT *`. Includes `WITH [RECURSIVE]`, `LET`, SQL `LATERAL` joins + `AS alias(c1, c2)` column lists, window functions + `QUALIFY`, `ROLLUP`/`CUBE`, SQL/JSON, and SQL:2016 `MATCH_RECOGNIZE`.
+* **Live streams, archives & system inspection:** `/proc` (`processes`, `diskstats`, `cpuinfo`, `sysctl`), `net.{interfaces,routes,arp}`, `sys.info` (`uname`/`uptime`), periodic `watch_*` streams, Linux `inotify` (`fs.watch`) & `fs.tail`, `df`/`du`, streaming `.gz`/`.zst`/`fs.tar`/`read_yaml`, file hashes, `$VAR`/`~/` path expansion, plus `sparkline()` and `bar()`.
 * **Built for humans and LLMs:** `-F json`/`jsonl`/`csv`, `--help-llm` live catalog reference, and a bundled agent skill at [.agents/skills/sqlsh/SKILL.md](.agents/skills/sqlsh/SKILL.md).
 
 ---
@@ -16,12 +16,12 @@
 | Page | What it covers |
 |---|---|
 | [Documentation index](lexell/docs/sqlsh/README.md) | Guide map and live self-documentation (`--help-llm`, `SHOW TABLES`, `DESCRIBE`). |
-| [SQL syntax, CTEs & joins](lexell/docs/sqlsh/syntax.md) | Formal grammar, `FROM`-first `SELECT`, CTEs, `LET`, lateral joins, `DISTINCT ON`, set ops, regex, and casts. |
-| [Data sources, `/proc`, watch & `inotify`](lexell/docs/sqlsh/sources.md) | All virtual tables & TVFs, volatile `watch_*` streams, Linux `inotify`, CSV/TSV/JSON/JSONL, and pushdown. |
+| [SQL syntax, CTEs & joins](lexell/docs/sqlsh/syntax.md) | Formal grammar, `FROM`-first `SELECT`, CTEs, `LET`, `LATERAL` joins + `AS t(c1, c2)`, `DISTINCT ON`, set ops, regex, and casts. |
+| [Data sources, `/proc`, `net.*`, archives & `tail`](lexell/docs/sqlsh/sources.md) | Every `proc.*`, `net.*`, `fs.*`, `sys.*`, `sh.*`, and `json.*` source — `watch_*`, `inotify`, `tail`, `df`/`du`, `.gz`/`.zst`/`tar`, YAML, and `$VAR`/`~/` paths. |
 | [Windows, grouping & visual analytics](lexell/docs/sqlsh/analytics.md) | Window functions (`OVER`, `WINDOW`, `QUALIFY`, frames), `ROLLUP`/`CUBE`/`FILTER`, `sparkline()`, `bar()`, and stats. |
 | [Row pattern recognition (`MATCH_RECOGNIZE`)](lexell/docs/sqlsh/match-recognize.md) | SQL:2016 `MATCH_RECOGNIZE` grammar, clauses, and examples over static data, `watch_processes`, and `inotify`. |
 | [SQL/JSON reference](lexell/docs/sqlsh/json.md) | `read_json`/`read_jsonl`, `->`/`->>`/`@>`/`?`, `IS JSON`, `JSON_VALUE`/`QUERY`/`EXISTS`/`OBJECT`/`ARRAY`/`TABLE`, and JSONPath. |
-| [Scalar & aggregate functions](lexell/docs/sqlsh/functions.md) | Complete reference of all built-in scalar, aggregate, visual, path, size, string, regex, and time functions. |
+| [Scalar & aggregate functions](lexell/docs/sqlsh/functions.md) | Scalar, aggregate, visual, path/env, hashing (`md5`/`sha256`/`file_sha256`), encoding (`base64`/`hex`), and time helpers. |
 | [CLI, REPL, TUI & LLM usage](lexell/docs/sqlsh/cli-repl-tui.md) | All CLI flags, output formats, `--watch`, REPL commands, TUI keybindings/mouse controls, streaming, and LLM usage. |
 
 ---
@@ -121,6 +121,28 @@ See [Row pattern recognition (`MATCH_RECOGNIZE`)](lexell/docs/sqlsh/match-recogn
 
 ![Interactive sqlsh session saving a LET variable, listing \vars, and toggling \x expanded mode](lexell/docs/sqlsh/sqlsh-repl-let.png)
 
+### `LATERAL` joins, compressed archives, `tail`, and BusyBox-style system tables
+
+```sql
+-- LATERAL join: count lines and grab the first public function in the largest files
+SELECT f.name, lc.lines, m.ln AS first_pub_line, trim(m.txt) AS sig
+FROM (FROM files('$HOME/Work', 2) WHERE ext = 'lxl' ORDER BY size DESC LIMIT 3) f
+CROSS JOIN LATERAL (SELECT count(*) AS lines FROM lines(f.path)) lc
+LEFT JOIN LATERAL (
+    SELECT ln, txt FROM lines(f.path) AS l(pth, ln, txt)
+    WHERE txt LIKE 'pub fn %' ORDER BY ln ASC LIMIT 1
+) m ON true;
+
+-- Disk space (df), directory totals (du), compressed tarballs, and SHA-256 checksums
+FROM df ORDER BY pct_used DESC SELECT mountpoint, fstype, human_bytes(total_bytes) AS total, pct_used;
+FROM fs.tar('release.tar.gz', '**/*.log') ORDER BY size DESC LIMIT 20;
+FROM files('.') WHERE kind = 'file' LIMIT 10 SELECT path, size, file_sha256(path) AS sha256;
+
+-- Network interfaces, kernel sysctl, and live log tailing with rotation support
+FROM net.interfaces SELECT iface, state, mtu, ipv4, ipv6, human_bytes(rx_bytes) AS rx;
+FROM fs.tail('/var/log/app.log') WHERE line LIKE '%ERROR%' LIMIT 20;
+```
+
 ### Window functions, `QUALIFY`, `ROLLUP`, and SQL/JSON
 
 ```sql
@@ -159,13 +181,13 @@ See [Windows, grouping & visual analytics](lexell/docs/sqlsh/analytics.md) and [
 
 ## Scope, streaming, and relationship to BusyBox
 
-`sqlsh` is **not** a replacement for POSIX `ash` scripts or file-mutating coreutils (`cp`, `mv`, `rm`, `chmod`, `kill`, `tar`):
+`sqlsh` is **not** a replacement for POSIX `ash` scripts or file-/process-mutating coreutils (`cp`, `mv`, `rm`, `chmod`, `kill`, `mkdir`, `tar -x/-c`):
 
-* Strictly **read-only** on `/proc` and the filesystem.
-* **Lazy streaming & early stop:** `fs.grep`, `fs.lines`, `fs.files`, `fs.watch` (`inotify`), `proc.watch*`, `sys.generate_series`, `sh.stdin`, and `sh.exec` pull lazily and stop immediately once `OFFSET + LIMIT` matching rows are emitted (killing spawned `exec` children and closing kernel `inotify` descriptors automatically).
+* Strictly **read-only** on `/proc`, `/sys`, network state, and the filesystem (covering read-only BusyBox equivalents like `ps`, `lsof`, `ss`, `df`, `du`, `ls`, `find`, `grep`, `cat`/`zcat`, `tail -F`, `tar -t`, `sha256sum`, `base64`, `readlink`, `uname`, `uptime`, `ifconfig`, `route`, `arp`, `iostat`, `lscpu`, and `sysctl` in-process).
+* **Lazy streaming & early stop:** `fs.grep`, `fs.lines`, `fs.files`, `fs.tar`, `fs.tail`, `fs.watch` (`inotify`), `proc.watch*`, `sys.generate_series`, `sh.stdin`, and `sh.exec` pull lazily (auto-decompressing `.gz`/`.zst` streams on the fly) and stop immediately once `OFFSET + LIMIT` matching rows are emitted — killing spawned `exec` children and closing kernel `inotify` descriptors automatically.
 * **Bounded Top-K sorting:** Un-grouped `ORDER BY ... LIMIT N` queries maintain a bounded size-`N` (`+ OFFSET`) heap over the stream.
 
-Where `sqlsh` shines is interactive diagnostics, ad-hoc reporting, and structured composition — joining live `/proc`, `inotify`, directory trees, logs, CSV/TSV, and JSON in one place — alongside [BusyBox](lexell/busybox/README.md) (`exec(...)`, `stdin()`, `!cmd`).
+Where `sqlsh` shines is interactive diagnostics, ad-hoc reporting, and structured composition — joining live `/proc`, `net.*`, `inotify`, `tail`, directory trees, `.tar.gz`/`.zst` archives, YAML, CSV/TSV, and JSON in one place — alongside [BusyBox](lexell/busybox/README.md) (`exec(...)`, `stdin()`, `!cmd`).
 
 ---
 
