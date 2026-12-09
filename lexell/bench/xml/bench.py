@@ -46,6 +46,29 @@ def build_rust(tmp):
     return os.path.join(tmp, 'rust-target', 'release', 'xml_bench')
 
 
+def build_peak(tmp):
+    if shutil.which('gcc') is None:
+        return None
+    peak_c = os.path.normpath(os.path.join(HERE, '..', 'peak.c'))
+    if not os.path.exists(peak_c):
+        return None
+    out = os.path.join(tmp, 'peak')
+    r = subprocess.run(['gcc', '-O2', '-static', '-o', out, peak_c], capture_output=True)
+    return out if r.returncode == 0 else None
+
+
+def peak_rss_mb(peak_bin, cmd, env):
+    if peak_bin is None:
+        return None
+    r = subprocess.run([peak_bin] + cmd, capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        return None
+    for line in r.stderr.splitlines():
+        if line.startswith('peak '):
+            return int(line.split()[1]) / 1024.0
+    return None
+
+
 def main():
     os.environ.setdefault('LXL_HASH_SEED', '42')
     ap = argparse.ArgumentParser()
@@ -62,10 +85,13 @@ def main():
         if not files:
             med = os.path.join(tmp, 'catalog_3k.xml')
             big = os.path.join(tmp, 'catalog_25k.xml')
+            xl = os.path.join(tmp, 'catalog_100k.xml')
             subprocess.run([sys.executable, os.path.join(HERE, 'gen_corpus.py'), med, '3000'], check=True)
             subprocess.run([sys.executable, os.path.join(HERE, 'gen_corpus.py'), big, '25000'], check=True)
-            files = [med, big]
+            subprocess.run([sys.executable, os.path.join(HERE, 'gen_corpus.py'), xl, '100000'], check=True)
+            files = [med, big, xl]
 
+        peak_bin = build_peak(tmp)
         drivers = []
         src = os.path.join(HERE, 'xml_bench.lxl')
         for label, flags in (('lxl native -O', ['--native', '-O']),) + (() if a.no_c else (('lxl C', ['--c']),)):
@@ -102,6 +128,13 @@ def main():
             for s in STEPS:
                 vals = [('%.2f' % res[s][1]) if res is not None else 'err' for _, res in results]
                 print('| %s | %s |' % (s, ' | '.join(vals)))
+            if peak_bin is not None:
+                for m in ('stream', 'dom'):
+                    mvals = []
+                    for _, exe in drivers:
+                        mb = peak_rss_mb(peak_bin, ['taskset', '-c', '4-7', exe, path, '1', m], env)
+                        mvals.append(('%.1f MB' % mb) if mb is not None else 'err')
+                    print('| peak RSS (%s) | %s |' % (m, ' | '.join(mvals)))
             # Verify stream element+attr count matches across passing engines
             scounts = {res['stream'][0] for _, res in results if res is not None}
             if len(scounts) > 1:

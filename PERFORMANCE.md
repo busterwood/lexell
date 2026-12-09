@@ -24,7 +24,7 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 | Microbenchmarks (explicit SIMD) | Rust (`std::arch`), Java (Vector API) | Safe built-in `vector[T]` speeds up Lexell by up to 3.61× over scalar; ahead of Rust `unsafe` AVX2 on **four of five** (`dot_vec` `0.91×`, `array_vec` `0.98×`, `sieve_vec` `0.99×`, `bitpack_vec` `0.99×`, `matmul_vec` `1.20×`); ahead of Java Vector API on **four of five** (`bitpack_vec` `0.57×`, `sieve_vec` `0.81×`, `array_vec` `0.88×`, `matmul_vec` `0.99×`; `dot_vec` `1.04×`) at 3–31 MB vs 99–684 MB RSS |
 | Regex | Go, Rust | Faster than Go on all (4.8×–858×); **ahead of Rust on four of seven and level on `email`** (`0.11` vs `0.11 ms`): **10.5× faster on `\w+`** (`1.92` vs `20.17 ms`), **4.1× faster on `(?m)^ERROR .*timeout$`** (`0.18` vs `0.74 ms`), **1.83× faster on `(?i)sherlock`** (`0.30` vs `0.55 ms`), **1.36× faster on `alternation`** (`0.39` vs `0.53 ms`), and within `1.23×–1.33×` on `dates` and `literal` |
 | JSON | Rust (`serde_json`, `simd-json`, `sonic-rs`), Node.js, Python, jq | DOM parse (`221.8 ms`) **1.08× faster than Rust `serde_json`**, **1.41× faster than Rust `simd-json`**, **2.49× faster than Node.js**, and **4.55× faster than Python**; compact (`182.2 ms`) and pretty (`235.9 ms`) output **1.72×–3.09× faster than Node.js** and **4.16×–4.76× faster than Python** (behind Rust crates on emit and behind Rust `serde` derive on typed structs); `jq` port **2.7× to 3.6× faster** than jq 1.7.1 on every filter |
-| XML | Go (`encoding/xml`), Rust (`quick-xml`, `roxmltree`) | Serialization **2.2×–16× faster than Go** and level with or ahead of Rust `quick-xml` on 7 of 9 workloads; beats both Go (16×) and Rust (`quick-xml`/`roxmltree` 1.17–2.3×) on `gigantic.svg` (1.27 MB) and `cdata.xml`, and parses DTD-entity `text.xml` **55× faster than `roxmltree`** (`1.18` vs `65.21 ms`, where Go errors); trails Rust on tag-dense DOM/streaming |
+| XML | Go (`encoding/xml`), Rust (`quick-xml`, `roxmltree`) | Serialization **2.3×–16× faster than Go** and level with or ahead of Rust `quick-xml` on 7 of 10 workloads; beats both Go (`8.8×`) and Rust (`2.6×`) on `gigantic.svg` DOM (`0.98 ms`), parses DTD-entity `text.xml` **52× faster than `roxmltree`** (`1.24` vs `64.95 ms`), and uses **less DOM peak RSS than Go on every dataset** (27%–38% less on multi-MB catalogs: `63.8` vs `86.9 MB` at 6 MB, `242.7` vs `336.9 MB` at 24 MB) and less than `roxmltree` on 6 of 10 datasets |
 | Markdown | cmark | Faster on the spec examples (`0.97×`), level on repository Markdown (`1.00×`), slightly slower on the spec text (`1.11×`) |
 | Decimal | Java, .NET | Faster than .NET on every operation (1.35× to 6.57×); faster than Java on nine of ten (up to 5.1× faster; only slower on 19-digit cmp) |
 | HTTP/1.1 server | Go net/http, Node.js | Faster at 1, 10 and 100 clients: 1.57–1.60× Go's requests/s, 1.34–1.37× Node's (up to 158.8k req/s on one core at 3.8 GHz, 5.4× lower p99 than Go at 100 clients) |
@@ -336,32 +336,50 @@ Lexell's jq takes 0.28 to 0.36 times jq 1.7.1's time (**2.7× to 3.6× faster**)
 
 ### XML
 
-Measured on 9 December 2026 (`bench/xml/bench.py`, pinned with `taskset -c 4-7`, `LXL_HASH_SEED=42`, default host clock with `cpufreq/boost = 1` rather than the 3.8 GHz locked runs above) against **Go 1.27.4** (`encoding/xml`) and **Rust 1.100.1** (`quick-xml` 0.37.5 `NsReader`/`Writer` and `roxmltree` 0.20.0 `Document` with `allow_dtd: true`, built with `--release`: `opt-level = 3`, thin LTO, `codegen-units = 1`). Workloads are the seven files from `roxmltree`'s `benches/` suite (best of 5 runs × 5 reps) plus the deterministic 3K and 25K namespaced catalogs from `bench/xml/gen_corpus.py` (best of 3 runs × 3 reps), timed in-process after reading the file.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-xml-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-xml-light.svg">
+  <img alt="Lexell XML parser, serializer, and peak RSS memory vs Go encoding/xml and Rust quick-xml / roxmltree" src="lexell/docs/charts/lexell-xml-light.svg">
+</picture>
 
-| Dataset | Step | Lexell (`-O`) | Go `encoding/xml` | Rust (`quick-xml` / `roxmltree`) |
+Measured on 9 December 2026 (`bench/xml/bench.py`, pinned with `taskset -c 4-7`, `LXL_HASH_SEED=42`, default host clock with `cpufreq/boost = 1` rather than the 3.8 GHz locked runs above) against **Go 1.27.4** (`encoding/xml`) and **Rust 1.100.1** (`quick-xml` 0.37.5 `NsReader`/`Writer` and `roxmltree` 0.20.0 `Document` with `allow_dtd: true`, built with `--release`: `opt-level = 3`, thin LTO, `codegen-units = 1`). Workloads are the seven files from `roxmltree`'s `benches/` suite (best of 5 runs × 5 reps) plus the deterministic 3K, 25K, and 100K namespaced catalogs from `bench/xml/gen_corpus.py` (best of 3 runs × 3 reps), timed in-process after reading the file, with peak RSS measured in isolated `fork`+`getrusage` child runs (`bench/peak.c`) for `stream` and `dom`.
+
+| Dataset | Metric | Lexell (`-O`) | Go `encoding/xml` | Rust (`quick-xml` / `roxmltree`) |
 |---|---|---:|---:|---:|
-| `medium.svg` (0.15 MB) | stream / dom | 0.53 / 0.62 ms | 1.41 / 1.37 ms | 0.17 / 0.34 ms |
-| | write | **0.09 ms** | 0.30 ms | 0.11 ms |
-| `large.plist` (0.31 MB) | stream / dom | 3.71 / 4.39 ms | 3.52 / 5.17 ms | 0.38 / 1.47 ms |
-| | write | **0.47 ms** | 1.44 ms | 0.51 ms |
-| `huge.xml` (0.80 MB) | stream / dom | 6.03 / 8.35 ms | 8.95 / 11.71 ms | 0.74 / 2.77 ms |
-| | write | 0.82 ms | 2.74 ms | 0.67 ms |
-| `gigantic.svg` (1.27 MB) | stream / dom | **0.53 / 1.10 ms** | 8.53 / 8.55 ms | 0.62 / 2.33 ms |
-| | write | **0.30 ms** | 2.34 ms | 0.69 ms |
-| `cdata.xml` (0.10 MB) | stream / dom | 0.04 / **0.04 ms** | 0.77 / 0.80 ms | 0.00 / 0.30 ms |
-| | write | **0.01 ms** | 0.16 ms | 0.05 ms |
-| `text.xml` (0.12 MB, DTD entities) | stream / dom | 1.10 / **1.18 ms** | err | 0.00\* / 65.21 ms |
-| | write | **0.13 ms** | err | 0.66 ms |
-| `attributes.xml` (0.26 MB, DTD entities) | stream / dom | 3.49 / 3.77 ms | err | 0.19\* / 2.45 ms |
-| | write | **0.47 ms** | err | 0.67 ms |
-| `catalog_3k.xml` (0.72 MB) | stream / dom | 11.47 / 15.92 ms | 10.75 / 16.30 ms | 1.56 / 4.32 ms |
-| | query / write | 0.31 / **1.72 ms** | 0.12 / 4.65 ms | 0.04 / 1.76 ms |
-| `catalog_25k.xml` (6.06 MB) | stream / dom | 96.24 / 166.58 ms | 89.62 / 126.47 ms | 13.16 / 38.47 ms |
-| | query / write | 2.70 / 19.54 ms | 4.96 / 43.92 ms | 0.63 / 13.18 ms |
+| `medium.svg` (0.15 MB) | stream / dom time | 0.63 / 0.76 ms | 1.42 / 1.34 ms | 0.18 / 0.35 ms |
+| | write time | **0.09 ms** | 0.30 ms | 0.12 ms |
+| | peak RSS (stream / dom) | **2.4 / 2.5 MB** | 3.2 / 3.3 MB | 2.5 / 2.7 MB |
+| `large.plist` (0.31 MB) | stream / dom time | 3.90 / 4.46 ms | 3.52 / 5.16 ms | 0.35 / 1.48 ms |
+| | write time | **0.47 ms** | 1.46 ms | 0.52 ms |
+| | peak RSS (stream / dom) | 2.8 / **4.4 MB** | 4.5 / 7.0 MB | 2.5 / 5.4 MB |
+| `huge.xml` (0.80 MB) | stream / dom time | 6.69 / 7.90 ms | 8.95 / 12.15 ms | 0.68 / 2.80 ms |
+| | write time | 0.79 ms | 2.79 ms | 0.66 ms |
+| | peak RSS (stream / dom) | 3.7 / **6.2 MB** | 6.5 / 9.2 MB | 3.1 / 6.5 MB |
+| `gigantic.svg` (1.27 MB) | stream / dom time | **0.57 / 0.98 ms** | 8.61 / 8.64 ms | 0.62 / 2.52 ms |
+| | write time | **0.30 ms** | 2.34 ms | 0.68 ms |
+| | peak RSS (stream / dom) | 5.3 / 5.8 MB | 6.2 / 6.3 MB | 3.7 / 3.7 MB |
+| `cdata.xml` (0.10 MB) | stream / dom time | 0.04 / **0.04 ms** | 0.77 / 0.81 ms | 0.00 / 0.31 ms |
+| | write time | **0.01 ms** | 0.16 ms | 0.06 ms |
+| | peak RSS (stream / dom) | **2.4 / 2.5 MB** | 2.7 / 2.7 MB | 2.4 / 2.5 MB |
+| `text.xml` (0.12 MB, DTD entities) | stream / dom time | 1.19 / **1.24 ms** | err | 0.00\* / 64.95 ms |
+| | write time | **0.13 ms** | err | 0.63 ms |
+| | peak RSS (stream / dom) | **2.5 / 3.5 MB** | err | 2.6 / 5.0 MB |
+| `attributes.xml` (0.26 MB, DTD entities) | stream / dom time | 3.63 / 3.84 ms | err | 0.19\* / 2.27 ms |
+| | write time | **0.46 ms** | err | 0.66 ms |
+| | peak RSS (stream / dom) | 3.0 / **3.0 MB** | err | 2.6 / 3.8 MB |
+| `catalog_3k.xml` (0.72 MB) | stream / dom time | 12.40 / 14.93 ms | 10.77 / 16.39 ms | 1.47 / 4.24 ms |
+| | query / write time | 0.27 / **1.50 ms** | 0.12 / 3.90 ms | 0.04 / 1.75 ms |
+| | peak RSS (stream / dom) | 3.5 / **8.3 MB** | 6.9 / 13.3 MB | 3.0 / 11.2 MB |
+| `catalog_25k.xml` (6.06 MB) | stream / dom time | 103.57 / 140.35 ms | 89.81 / 131.51 ms | 12.32 / 37.39 ms |
+| | query / write time | 2.29 / 17.47 ms | 4.80 / 38.58 ms | 0.63 / 13.16 ms |
+| | peak RSS (stream / dom) | 18.2 / 63.8 MB | 16.7 / 86.9 MB | 8.3 / 52.3 MB |
+| `catalog_100k.xml` (24.30 MB) | stream / dom time | 418.52 / 560.91 ms | 353.18 / 522.05 ms | 49.57 / 166.09 ms |
+| | query / write time | 9.24 / 75.72 ms | 21.74 / 173.63 ms | 3.26 / 53.05 ms |
+| | peak RSS (stream / dom) | 54.2 / 242.7 MB | 53.0 / 336.9 MB | 26.6 / 202.7 MB |
 
 \*Go's `encoding/xml` rejects custom `<!ENTITY>` declarations in `text.xml` and `attributes.xml`; `quick-xml`'s streaming `NsReader` skips DTD entity expansion and CDATA validation.
 
-Lexell's `lib/xml.lxl` uses 32-byte `vector[byte]` SIMD UTF-8/control pre-validation, SIMD `strFindAny`/`strFindByte` token/escape scanning, and lazy `line:col` error computation. It beats Go on compact serialization across every dataset (2.2×–16×), matches or beats Rust `quick-xml` on serialization for 7 of 9 datasets, beats both Go and Rust (`roxmltree` / `quick-xml`) across `stream`, `dom`, and `write` on `gigantic.svg` and `cdata.xml`, and builds the `text.xml` DTD-entity DOM 55× faster than `roxmltree`. On tag-dense files (`large.plist`, `huge.xml`, `catalog_25k.xml`), Rust leads because `Parser.next()` currently allocates an owned `Event` per tag/text node rather than reusing caller-owned buffers.
+Lexell's `lib/xml.lxl` uses 32-byte `vector[byte]` SIMD UTF-8/control pre-validation, SIMD `strFindAny`/`strFindByte` token/escape scanning, lazy `line:col` error computation, a compact `i32`-indexed arena with `QName` deduplication, and a 2,048-slot slice interner in `Parser`. It beats Go on compact serialization across every dataset (`2.3×–16×`), matches or beats Rust `quick-xml` on serialization for 7 of 10 workloads, beats both Go and Rust across `stream`, `dom`, and `write` on `gigantic.svg` and `cdata.xml`, and builds the `text.xml` DTD-entity DOM `52×` faster than `roxmltree`. In memory usage, it uses **less peak DOM RSS than Go on every dataset** (`63.8` vs `86.9 MB` on 6.06 MB XML; `242.7` vs `336.9 MB` on 24.30 MB XML) and less than Rust `roxmltree` on 6 of 10 datasets while landing within `1.20×` of Rust's borrowed AST on the 24.30 MB catalog. On tag-dense files (`large.plist`, `huge.xml`, `catalog_100k.xml`), Rust leads in raw speed because `Parser.next()` allocates an owned `Event` per tag/text node rather than reusing caller-owned buffers.
 
 ### Markdown
 

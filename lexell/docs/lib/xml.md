@@ -160,7 +160,7 @@ fn main() {
   - External entities (`SYSTEM` / `PUBLIC`) are **never fetched or resolved** (`ErrorKind.ExternalEntity`).
   - Use **`xml.parseNoDtd()`** to reject `<!DOCTYPE ...>` declarations outright (`defusedxml`-style).
   - Internal `<!ENTITY>` expansions enforce cycle detection (`CyclicEntity`), §4.3.2 balanced-tag checks, and default budgets (`maxEntityDepth: 8`, `maxEntityExpansions: 10000`, `maxExpandedBytes: 1048576`), blocking Billion Laughs and quadratic expansion bombs.
-  - Structural limits guard against resource exhaustion: `maxDepth` (256), `maxAttrs` (4096), `maxNodes` (1,000,000), `maxNameLen` (65,536).
+  - Structural limits guard against resource exhaustion: `maxDepth` (256), `maxAttrs` (4096), `maxNodes` (10,000,000), `maxNameLen` (65,536).
 
 ---
 

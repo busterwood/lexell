@@ -82,15 +82,21 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let text = fs::read_to_string(&args[1]).unwrap();
     let reps: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+    let mode = args.get(3).map(|s| s.as_str()).unwrap_or("all");
 
-    let mut check = 0usize;
-    let mut best = Duration::MAX;
-    for _ in 0..reps {
-        let t0 = Instant::now();
-        check = stream_quickxml(text.as_bytes());
-        best = best.min(t0.elapsed());
+    if mode == "all" || mode == "stream" {
+        let mut check = 0usize;
+        let mut best = Duration::MAX;
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            check = stream_quickxml(text.as_bytes());
+            best = best.min(t0.elapsed());
+        }
+        println!("stream {} {}", check, ms(best));
+        if mode == "stream" {
+            return;
+        }
     }
-    println!("stream {} {}", check, ms(best));
 
     let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
     let mut best_dom = Duration::MAX;
@@ -102,7 +108,11 @@ fn main() {
     }
     let doc = roxmltree::Document::parse_with_options(&text, opt).unwrap();
     println!("dom {} {}", doc.descendants().count(), ms(best_dom));
+    if mode == "dom" {
+        return;
+    }
 
+    let mut check = 0usize;
     let mut best_q = Duration::MAX;
     for _ in 0..reps {
         let t0 = Instant::now();

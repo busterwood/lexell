@@ -1172,6 +1172,89 @@ def make_lexdb_jsonout_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexell_xml_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 420
+    parts = [
+        text_el(22, 30, "XML Library — Lexell vs Go & Rust (quick-xml / roxmltree)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Wall time (ms, best of 5/3 runs) and peak RSS (MB via fork getrusage) at default boost clock — lower is better", size=11.5, fill=t["sub"]),
+        draw_legend([
+            ("Lexell (-O)", t["lex"]),
+            ("Go encoding/xml", t["peer2"]),
+            ("Rust (quick-xml / roxmltree)", t["peer1"]),
+        ], 22, 70, t),
+    ]
+
+    def draw_group_panel(px: int, py: int, pw: int, ph: int, heading: str, groups):
+        parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(px + 14, py + 22, heading, size=12, fill=t["title"], weight="600"))
+        bar_x = px + 130
+        bar_w = pw - 204
+        ry = py + 42
+        for label, note, rows in groups:
+            scale = max(v for v, _, _, _ in rows if v is not None)
+            parts.append(text_el(bar_x - 8, ry + 18, label, size=10.5, fill=t["label"], weight="700", anchor="end"))
+            parts.append(text_el(bar_x - 8, ry + 31, note, size=9.5, fill=t["badge_fg"], weight="600", anchor="end"))
+            for k, (val, vstr, col, bold) in enumerate(rows):
+                y = ry + k * 14.5
+                if val is None:
+                    parts.append(text_el(bar_x, y + 9.5, vstr, size=9.5, fill=t["val_muted"]))
+                    continue
+                bw = max(4.0, (val / scale) * bar_w)
+                parts.append(f'  <rect x="{bar_x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="11" rx="2.5" fill="{col}"/>')
+                parts.append(text_el(bar_x + bw + 5, y + 9.0, vstr, size=9.5, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "400"))
+            ry += 68
+
+    time_groups = [
+        ("gigantic.svg", "dom: 2.6× Rust · 8.8× Go", [
+            (0.98, "0.98 ms", t["lex"], True),
+            (8.64, "8.64 ms", t["peer2"], False),
+            (2.52, "2.52 ms", t["peer1"], False),
+        ]),
+        ("text.xml (DTD)", "dom: 52× vs roxmltree", [
+            (1.24, "1.24 ms", t["lex"], True),
+            (None, "err (custom DTD)", t["peer2"], False),
+            (64.95, "64.95 ms", t["peer1"], False),
+        ]),
+        ("catalog_100k", "write: 2.3× faster Go", [
+            (75.72, "75.7 ms", t["lex"], True),
+            (173.63, "173.6 ms", t["peer2"], False),
+            (53.05, "53.1 ms", t["peer1"], False),
+        ]),
+        ("catalog_100k", "dom: 1.07× vs Go", [
+            (560.91, "560.9 ms", t["lex"], True),
+            (522.05, "522.1 ms", t["peer2"], False),
+            (166.09, "166.1 ms", t["peer1"], False),
+        ]),
+    ]
+    rss_groups = [
+        ("huge.xml", "dom (0.80 MB)", [
+            (6.2, "6.2 MB", t["lex"], True),
+            (9.2, "9.2 MB", t["peer2"], False),
+            (6.5, "6.5 MB", t["peer1"], False),
+        ]),
+        ("catalog_3k", "dom (0.72 MB NS)", [
+            (8.3, "8.3 MB", t["lex"], True),
+            (13.3, "13.3 MB", t["peer2"], False),
+            (11.2, "11.2 MB", t["peer1"], False),
+        ]),
+        ("catalog_100k", "stream (24.30 MB)", [
+            (54.2, "54.2 MB", t["lex"], True),
+            (53.0, "53.0 MB", t["peer2"], False),
+            (26.6, "26.6 MB", t["peer1"], False),
+        ]),
+        ("catalog_100k", "dom · 28% < Go", [
+            (242.7, "242.7 MB", t["lex"], True),
+            (336.9, "336.9 MB", t["peer2"], False),
+            (202.7, "202.7 MB", t["peer1"], False),
+        ]),
+    ]
+
+    draw_group_panel(22, 84, 390, 318, "Wall Time (ms, lower is better)", time_groups)
+    draw_group_panel(428, 84, 390, 318, "Peak RSS Memory (MB, lower is better)", rss_groups)
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
@@ -1180,6 +1263,7 @@ GENERATORS = {
     "lexell-simd": make_lexell_simd_chart,
     "lexell-regex": make_lexell_regex_chart,
     "lexell-json": make_lexell_json_chart,
+    "lexell-xml": make_lexell_xml_chart,
     "lexell-decimal": make_lexell_decimal_chart,
     "lexell-commands": make_lexell_commands_chart,
     "lexdb-summary": make_lexdb_summary_chart,

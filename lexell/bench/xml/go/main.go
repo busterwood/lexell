@@ -119,20 +119,29 @@ func main() {
 	if len(os.Args) > 2 {
 		reps, _ = strconv.Atoi(os.Args[2])
 	}
+	mode := "all"
+	if len(os.Args) > 3 {
+		mode = os.Args[3]
+	}
 	// Go encoding/xml skips whitespace text outside root cleanly, keep same metric check
 	_ = strings.Builder{}
 
 	var check int
 	var best time.Duration
-	for r := 0; r < reps; r++ {
-		t0 := time.Now()
-		check = streamCount(data)
-		dt := time.Since(t0)
-		if r == 0 || dt < best {
-			best = dt
+	if mode == "all" || mode == "stream" {
+		for r := 0; r < reps; r++ {
+			t0 := time.Now()
+			check = streamCount(data)
+			dt := time.Since(t0)
+			if r == 0 || dt < best {
+				best = dt
+			}
+		}
+		fmt.Printf("stream %d %s\n", check, ms(best))
+		if mode == "stream" {
+			return
 		}
 	}
-	fmt.Printf("stream %d %s\n", check, ms(best))
 
 	var root *Node
 	for r := 0; r < reps; r++ {
@@ -144,6 +153,9 @@ func main() {
 		}
 	}
 	fmt.Printf("dom %d %s\n", len(root.Children), ms(best))
+	if mode == "dom" {
+		return
+	}
 
 	for r := 0; r < reps; r++ {
 		t0 := time.Now()

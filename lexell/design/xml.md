@@ -21,8 +21,8 @@ adapted to Lexell's ownership and borrow-class value types:
    `readText()` and `skipElement()` helpers that eliminate manual depth state
    machines.
 2. **Flat arena read-only DOM (`Doc` + borrow-class `Node`)**
-   (`roxmltree`-style): contiguous `[]RawNode`, `[]Attr`, and `[]NsDecl`
-   arenas with zero-allocation `Node` handles (`value record { doc: &Doc; id: int }`)
+   (`roxmltree`-style): contiguous `i32`-indexed `[]RawNode`, `[]RawAttr`,
+   `[]NsDecl`, and deduplicated `[]QName` arenas with zero-allocation `Node` handles (`value record { doc: &Doc; id: int }`)
    and zero-copy traversal iterators (`children`, `elementChildren`,
    `descendants`, `ancestors`).
 3. **Copy-on-write `Element` builder & streaming `Writer[W: Sink]`**:
@@ -62,8 +62,8 @@ println(el.pretty())
   namespace stacks balanced. `resolvePrefix(prefix)` resolves active bindings.
 
 ### Layer 2: Arena DOM (`Doc` & `Node`)
-- `Doc` stores `nodes: []RawNode`, `attrs: []Attr`, and `nsDecls: []NsDecl`
-  in three flat contiguous arrays (`node 0` is `NodeKind.Root`).
+- `Doc` stores `nodes: []RawNode`, `attrs: []RawAttr`, `nsDecls: []NsDecl`, and
+  deduplicated `qnames: []QName` in flat contiguous arrays (`node 0` is `NodeKind.Root`).
 - `Node` is a 16-byte borrow-class `value record { doc: &Doc; id: int }`,
   giving `children()`, `elementChildren()`, `descendants()`, `ancestors()`,
   `child(tag)`, `childNs(ns, local)`, `find(tag)`, `findAll(tag)`, `path(&[...])`,
