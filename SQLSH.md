@@ -291,7 +291,8 @@ ORDER BY gmask, kind, total_size DESC;
 * `--timing` — Print query execution time
 * `-w`, `--watch SEC` — Re-run `-c` / `-f` queries every `SEC` seconds (supports floats like `0.5`)
 * `-n`, `--count N` — Stop `--watch` after `N` refreshes
-* `-h`, `--help` — Show usage
+* `-h`, `--help` — Show concise CLI usage summary
+* `--help-full` / `--help-llm` / `--reference` — Print complete token-efficient reference (live table catalog with exact columns, SQL dialect, functions, gotchas, and examples) suitable for humans and LLMs
 
 When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads SQL statements from stdin. When `-c` or `-f` *is* given and stdin is piped, stdin is exposed as `stdin()`.
 
@@ -308,7 +309,9 @@ When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads S
 * `\tables` / `\dt` / `SHOW TABLES` — List built-in tables and functions
 * `\d <name>` / `DESCRIBE <name>` — Describe a built-in source or session `LET` variable
 * `\vars` — List session `LET` variables
-* `\format <fmt>`, `\x`, `\timing`, `\watch [sec] <sql>`, `\tui`, `help` / `?`, `exit` / `quit` / `\q`
+* `\format <fmt>`, `\x`, `\timing`, `\watch [sec] <sql>`, `\tui`, `help` / `help full` / `?`, `exit` / `quit` / `\q`
+
+An agent skill for LLMs is also bundled at [.agents/skills/sqlsh/SKILL.md](.agents/skills/sqlsh/SKILL.md).
 
 ### Full-screen TUI mode (`--tui` / `\tui`)
 

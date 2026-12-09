@@ -635,9 +635,12 @@ fn main() {{
             if os.path.exists(comp_test):
                 os.remove(comp_test)
 
-        # 11. Full-screen TUI offscreen test (via sqlsh_tui module) & --help check
+        # 11. Full-screen TUI offscreen test (via sqlsh_tui module) & --help / --help-llm check
         help_out, _ = run_sqlsh(exe, ["--help"])
-        assert "--tui" in help_out, help_out
+        assert "--tui" in help_out and "--help-full" in help_out and "--help-llm" in help_out, help_out
+        full_help_out, _ = run_sqlsh(exe, ["--help-llm"])
+        for needle in ["proc.processes", "proc.watch_processes", "fs.watch", "MATCH_RECOGNIZE", "read_csv", "sparkline", "QUALIFY"]:
+            assert needle in full_help_out, f"missing {needle!r} in --help-llm"
 
         tui_test = os.path.join(HERE, "_tmp_tui_test.lxl")
         tui_exe = os.path.join(tmp, "tui_test")
