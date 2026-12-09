@@ -34,8 +34,7 @@ sqlsh -F json -c "DESCRIBE processes"   # Exact columns for any table or LET var
 
 1. **Strictly read-only:** No `CREATE`, `INSERT`, `UPDATE`, or `DELETE`. Use `WITH [RECURSIVE]` CTEs or `LET name = <query>;` for intermediate results across `;`-separated statements.
 2. **CSV columns are TEXT:** `read_csv(path [, delim])` returns every column as text; cast numeric columns with `col::int` or `col::float` before sorting or arithmetic.
-3. **Correlated lateral joins:** Join table-valued functions against left-hand columns using `ON true`, e.g.:
-   `FROM processes p JOIN open_files(p.pid) fd ON true`
+3. **Correlated `LATERAL` joins:** Use `CROSS JOIN LATERAL (SELECT ...) AS alias(c1, c2)`, `LEFT JOIN LATERAL (...) alias ON true`, or `, LATERAL (...)` for correlated subqueries (e.g. Top-N per group). Table-valued functions (`JOIN open_files(p.pid) fd ON true`) and `JSON_TABLE` are also implicitly lateral.
 4. **Bare `env` vs `proc.env`:** Unqualified `env` is `sys.env` (shell environment); use `proc.env([pid])` for process environments.
 5. **Streaming & bounded windows:**
    - `grep`, `lines`, `files`, `exec`, `stdin`, `generate_series`, `watch_*`, and `inotify` stream lazily and stop immediately once `LIMIT` (+ `OFFSET`) is satisfied.

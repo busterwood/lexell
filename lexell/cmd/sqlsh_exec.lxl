@@ -59,8 +59,14 @@ type ColMeta = record {
     name: str
 }
 
+type OuterScope = record {
+    cols: []ColMeta
+    row: []Val
+}
+
 type ExecCtx = record {
     cols: []ColMeta
+    outerScopes: []OuterScope
     aliasIdx: FastMap[str, int]
     ctes: FastMap[str, TableData]
     winIdx: FastMap[str, int]
@@ -73,6 +79,7 @@ type ExecCtx = record {
 fn emptyCtx(ctes: &FastMap[str, TableData]): ExecCtx {
     return ExecCtx{
         cols: [],
+        outerScopes: [],
         aliasIdx: newFastMap[str, int](),
         ctes: cloneTableMap(ctes),
         winIdx: newFastMap[str, int](),
@@ -81,6 +88,38 @@ fn emptyCtx(ctes: &FastMap[str, TableData]): ExecCtx {
         activeGroupMask: [],
         bypassGroupMask: false
     }
+}
+
+fn cloneOuterScopes(scopes: &[]OuterScope): []OuterScope {
+    var out: []OuterScope = []
+    for s in scopes {
+        append(mut &out, OuterScope{cols: cloneCols(&s.cols), row: cloneValSlice(&s.row)})
+    }
+    return out
+}
+
+fn makeChildScopes(ctx: &ExecCtx, row: &[]Val): []OuterScope {
+    var out = cloneOuterScopes(&ctx.outerScopes)
+    if len(ctx.cols) > 0 {
+        append(mut &out, OuterScope{cols: cloneCols(&ctx.cols), row: cloneValSlice(row)})
+    }
+    return out
+}
+
+fn resolveOuterCol(scopes: &[]OuterScope, table: &str, name: &str): Result[Option[Val], str] {
+    var i = len(scopes) - 1
+    while i >= 0 {
+        let s = &scopes[i]
+        match try resolveColIdx(&s.cols, table, name) {
+            Some(idx) {
+                if idx >= len(s.row) { return Ok(None) }
+                return Ok(Some(s.row[idx].clone()))
+            }
+            None {}
+        }
+        i -= 1
+    }
+    return Ok(None)
 }
 
 fn cloneTableData(t: &TableData): TableData {
@@ -908,7 +947,12 @@ fn evalExprRow(e: &Expr, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, se
         Expr.Col(table, name) {
             let idxOpt = try resolveColIdx(&ctx.cols, table, name)
             match idxOpt {
-                Some(idx) { return Ok(row[idx].clone()) }
+                Some(idx) {
+                    if idx >= len(row) {
+                        return Err("column reference in aggregate without matching row")
+                    }
+                    return Ok(row[idx].clone())
+                }
                 None {}
             }
             if len(table) == 0 {
@@ -923,6 +967,10 @@ fn evalExprRow(e: &Expr, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, se
                     let _r = sess.activeAliases.remove(&lo)
                     return res
                 }
+            }
+            match try resolveOuterCol(&ctx.outerScopes, table, name) {
+                Some(v) { return Ok(v) }
+                None {}
             }
             let full = if len(table) > 0 { table + "." + name } else { name.clone() }
             return Err("unknown column: " + full)
@@ -1010,7 +1058,8 @@ fn evalExprRow(e: &Expr, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, se
         Expr.InSub(ex, sub, negated) {
             let v = try evalExprRow(ex, row, selItems, ctx, mut &sess)
             if v.isNull() { return Ok(Val.Null) }
-            let tbl = try execQueryOuter(sub, &ctx.ctes, row, &ctx.cols, mut &sess)
+            let scopes = makeChildScopes(ctx, row)
+            let tbl = try execQueryOuter(sub, &ctx.ctes, &scopes, mut &sess)
             var sawNull = false
             for r in tbl.rows {
                 if len(r) == 0 { continue }
@@ -1024,11 +1073,13 @@ fn evalExprRow(e: &Expr, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, se
             return Ok(Val.Bool(negated))
         }
         Expr.Exists(sub) {
-            let tbl = try execQueryOuter(sub, &ctx.ctes, row, &ctx.cols, mut &sess)
+            let scopes = makeChildScopes(ctx, row)
+            let tbl = try execQueryOuter(sub, &ctx.ctes, &scopes, mut &sess)
             return Ok(Val.Bool(len(tbl.rows) > 0))
         }
         Expr.ScalarSub(sub) {
-            let tbl = try execQueryOuter(sub, &ctx.ctes, row, &ctx.cols, mut &sess)
+            let scopes = makeChildScopes(ctx, row)
+            let tbl = try execQueryOuter(sub, &ctx.ctes, &scopes, mut &sess)
             if len(tbl.rows) == 0 { return Ok(Val.Null) }
             if len(tbl.rows) > 1 { return Err("scalar subquery returned more than one row") }
             if len(tbl.rows[0]) == 0 { return Ok(Val.Null) }
@@ -1374,7 +1425,12 @@ fn evalExprGroup(e: &Expr, grpRows: &[][]Val, repRow: &[]Val, selItems: &[]Selec
                     }
                 }
             }
-            return Err("unknown column: " + name)
+            match try resolveOuterCol(&ctx.outerScopes, table, name) {
+                Some(v) { return Ok(v) }
+                None {}
+            }
+            let full = if len(table) > 0 { table + "." + name } else { name.clone() }
+            return Err("unknown column: " + full)
         }
         Expr.Call(name, args, distinct, star, filterExpr, over) {
             match over {
@@ -1501,9 +1557,6 @@ fn evalExprGroup(e: &Expr, grpRows: &[][]Val, repRow: &[]Val, selItems: &[]Selec
             }
         }
         else {
-            if len(repRow) == 0 {
-                return Err("column reference in aggregate without matching row")
-            }
             return evalExprRow(e, repRow, selItems, ctx, mut &sess)
         }
     }
@@ -2267,8 +2320,8 @@ fn containsInt(xs: &[]int, target: int): bool {
     return false
 }
 
-fn evalMatchRecognize(spec: &MatchRecogSpec, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[TableData, str] {
-    var inStream = try loadFromItemStream(&spec.input, &sqlsh_sources.defaultHint(), row, selItems, ctx, mut &sess)
+fn evalMatchRecognize(spec: &MatchRecogSpec, forceLateral: bool, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[TableData, str] {
+    var inStream = try loadFromItemStream(&spec.input, forceLateral, &sqlsh_sources.defaultHint(), row, selItems, ctx, mut &sess)
     var inTbl = try inStream.drain(-1)
     let inAlias = effectiveAlias(&spec.input)
     var inColsMeta: []ColMeta = []
@@ -2277,6 +2330,7 @@ fn evalMatchRecognize(spec: &MatchRecogSpec, row: &[]Val, selItems: &[]SelectIte
     }
     var inCtx = emptyCtx(&ctx.ctes)
     inCtx.cols = cloneCols(&inColsMeta)
+    inCtx.outerScopes = cloneOuterScopes(&ctx.outerScopes)
 
     var defVars: []str = []
     var defs = newFastMap[str, Expr]()
@@ -2661,10 +2715,28 @@ fn evalMatchRecognize(spec: &MatchRecogSpec, row: &[]Val, selItems: &[]SelectIte
     return Ok(TableData{cols: outCols, rows: outRows})
 }
 
-fn loadFromItemStream(item: &FromItem, hint: &SourceHint, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[sqlsh_sources.SourceStream, str] {
+fn applyColAliases(s0: sqlsh_sources.SourceStream, aliases: &[]str): Result[sqlsh_sources.SourceStream, str] {
+    if len(aliases) == 0 { return Ok(s0) }
+    var s = s0
+    if len(s.cols) == 0 {
+        s.cols = cloneStrs(aliases)
+        return Ok(s)
+    }
+    if len(aliases) > len(s.cols) {
+        return Err($"FROM column alias list has {len(aliases)} columns, source has {len(s.cols)}")
+    }
+    for i in 0..len(aliases) {
+        s.cols[i] = aliases[i].clone()
+    }
+    return Ok(s)
+}
+
+fn loadBaseFromItemStream(item: &FromItem, forceLateral: bool, hint: &SourceHint, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[sqlsh_sources.SourceStream, str] {
+    let useLat = item.lateral || forceLateral
     match &item.spec {
         SourceSpec.Subquery(q) {
-            return Ok(sqlsh_sources.streamFromTable(try execQueryOuter(q, &ctx.ctes, row, &ctx.cols, mut &sess)))
+            let scopes = if useLat { makeChildScopes(ctx, row) } else { cloneOuterScopes(&ctx.outerScopes) }
+            return Ok(sqlsh_sources.streamFromTable(try execQueryOuter(q, &ctx.ctes, &scopes, mut &sess)))
         }
         SourceSpec.Table(schema, name) {
             if len(schema) == 0 {
@@ -2703,9 +2775,14 @@ fn loadFromItemStream(item: &FromItem, hint: &SourceHint, row: &[]Val, selItems:
             return Ok(sqlsh_sources.streamFromTable(TableData{cols: colNames, rows: rows}))
         }
         SourceSpec.MatchRecognize(spec) {
-            return Ok(sqlsh_sources.streamFromTable(try evalMatchRecognize(spec, row, selItems, ctx, mut &sess)))
+            return Ok(sqlsh_sources.streamFromTable(try evalMatchRecognize(spec, useLat, row, selItems, ctx, mut &sess)))
         }
     }
+}
+
+fn loadFromItemStream(item: &FromItem, forceLateral: bool, hint: &SourceHint, row: &[]Val, selItems: &[]SelectItem, ctx: &ExecCtx, sess: mut &Session): Result[sqlsh_sources.SourceStream, str] {
+    let s = try loadBaseFromItemStream(item, forceLateral, hint, row, selItems, ctx, mut &sess)
+    return applyColAliases(s, &item.colAliases)
 }
 
 fn effectiveAlias(item: &FromItem): str {
@@ -3407,7 +3484,6 @@ type StreamExecState = record {
     seenCount: int
     stop: bool
     seq: int
-    dropOuter: int
     colsReady: bool
     finalCols: []ColMeta
     selSlots: []SelSlot
@@ -3453,11 +3529,7 @@ fn projectRowEntry(b: &QueryBlock, row: &[]Val, selSlots: &[]SelSlot, ctx: &Exec
 
 fn ensureSinkCols(b: &QueryBlock, curCols: &[]ColMeta, st: mut &StreamExecState): Result[Unit, str] {
     if st.colsReady { return Ok(Unit{}) }
-    let dropN = st.dropOuter
-    var trimmedCols: []ColMeta = []
-    for i in dropN..len(curCols) {
-        append(mut &trimmedCols, ColMeta{table: curCols[i].table.clone(), name: curCols[i].name.clone()})
-    }
+    var trimmedCols = cloneCols(curCols)
     var selSlots: []SelSlot = []
     if b.hasSelect {
         selSlots = try expandSelectSlots(&b.selectItems, &trimmedCols)
@@ -3482,14 +3554,7 @@ fn ensureSinkCols(b: &QueryBlock, curCols: &[]ColMeta, st: mut &StreamExecState)
 
 fn emitLeafRow(b: &QueryBlock, curCols: &[]ColMeta, fullRow: []Val, ctx: mut &ExecCtx, sess: mut &Session, st: mut &StreamExecState): Result[Unit, str] {
     let _ = try ensureSinkCols(b, curCols, mut &st)
-    var postRow = fullRow
-    if st.dropOuter > 0 {
-        var nr: []Val = []
-        for i in st.dropOuter..len(postRow) {
-            append(mut &nr, postRow[i].clone())
-        }
-        postRow = nr
-    }
+    let postRow = fullRow
     ctx.cols = cloneCols(&st.finalCols)
     match &b.whereExpr {
         Some(w) {
@@ -3597,7 +3662,7 @@ fn processJoinStep(
         }
         None {
             ctx.cols = cloneCols(curCols)
-            var rstream = try loadFromItemStream(&j.item, &sqlsh_sources.defaultHint(), lrow, &b.selectItems, ctx, mut &sess)
+            var rstream = try loadFromItemStream(&j.item, false, &sqlsh_sources.defaultHint(), lrow, &b.selectItems, ctx, mut &sess)
             if len(rightCols) == 0 {
                 for c in rstream.cols { append(mut &rightCols, c.clone()) }
             }
@@ -3628,8 +3693,39 @@ fn processJoinStep(
     return Ok(Unit{})
 }
 
-fn execBlock(b: &QueryBlock, ctes: &FastMap[str, TableData], outerRow: &[]Val, outerCols: &[]ColMeta, sess: mut &Session): Result[TableData, str] {
+fn inferSubqueryCols(hb: &QueryBlock): []str {
+    var cols: []str = []
+    if !hb.hasSelect { return cols }
+    for idx in 0..len(hb.selectItems) {
+        match &hb.selectItems[idx].expr {
+            Expr.Star(_) { return [] }
+            else { append(mut &cols, inferSelectName(&hb.selectItems[idx], idx)) }
+        }
+    }
+    return cols
+}
+
+fn sourceIsCorrelated(item: &FromItem, hasOuter: bool): bool {
+    if item.lateral { return true }
+    match &item.spec {
+        SourceSpec.TableFn(_, _, args) {
+            for a in args { if exprHasCol(a) { return true } }
+            return false
+        }
+        SourceSpec.JsonTable(doc, path, passing, _, _) {
+            if exprHasCol(doc) || exprHasCol(path) { return true }
+            for pa in passing { if exprHasCol(&pa.expr) { return true } }
+            return false
+        }
+        SourceSpec.Subquery(_) { return hasOuter }
+        SourceSpec.MatchRecognize(spec) { return sourceIsCorrelated(&spec.input, hasOuter) }
+        else { return false }
+    }
+}
+
+fn execBlock(b: &QueryBlock, ctes: &FastMap[str, TableData], outerScopes: &[]OuterScope, sess: mut &Session): Result[TableData, str] {
     var ctx = emptyCtx(ctes)
+    ctx.outerScopes = cloneOuterScopes(outerScopes)
     let selRef = &b.selectItems
     // Populate aliasIdx from SELECT items (for Option A alias visibility in WHERE/GROUP BY/ORDER BY)
     let isAgg = blockIsAgg(b)
@@ -3681,15 +3777,12 @@ fn execBlock(b: &QueryBlock, ctes: &FastMap[str, TableData], outerRow: &[]Val, o
 
     // Prepare base FROM stream
     var baseCols: []ColMeta = []
-    for oc in outerCols {
-        append(mut &baseCols, ColMeta{table: oc.table.clone(), name: oc.name.clone()})
-    }
-    var srcStream = sqlsh_sources.streamFromTable(TableData{cols: [], rows: [cloneValSlice(outerRow)]})
+    var srcStream = sqlsh_sources.streamFromTable(TableData{cols: [], rows: [[]]})
     match &b.fromItem {
         None {}
         Some(fi) {
-            ctx.cols = cloneCols(&baseCols)
-            let s = try loadFromItemStream(fi, &hint, outerRow, selRef, &ctx, mut &sess)
+            ctx.cols = []
+            let s = try loadFromItemStream(fi, false, &hint, &emptyRow, selRef, &ctx, mut &sess)
             let tblAlias = effectiveAlias(fi)
             for c in s.cols {
                 append(mut &baseCols, ColMeta{table: tblAlias.clone(), name: c.clone()})
@@ -3703,31 +3796,27 @@ fn execBlock(b: &QueryBlock, ctes: &FastMap[str, TableData], outerRow: &[]Val, o
     var staticCols = cloneCols(&baseCols)
     for j in b.joins {
         let jAlias = effectiveAlias(&j.item)
-        var isCorrelated = false
-        match &j.item.spec {
-            SourceSpec.TableFn(_, _, args) {
-                for a in args { if exprHasCol(a) { isCorrelated = true; break } }
-            }
-            SourceSpec.JsonTable(doc, path, passing, _, _) {
-                if exprHasCol(doc) || exprHasCol(path) { isCorrelated = true }
-                for pa in passing { if exprHasCol(&pa.expr) { isCorrelated = true; break } }
-            }
-            SourceSpec.Subquery(_) { isCorrelated = true }
-            else {}
-        }
+        let isCorrelated = sourceIsCorrelated(&j.item, len(ctx.outerScopes) > 0)
         var cachedRight: Option[TableData] = None
         var knownCols: []str = []
         if !isCorrelated {
-            var rstream = try loadFromItemStream(&j.item, &sqlsh_sources.defaultHint(), &emptyRow, selRef, &ctx, mut &sess)
+            var rstream = try loadFromItemStream(&j.item, false, &sqlsh_sources.defaultHint(), &emptyRow, selRef, &ctx, mut &sess)
             let rt = try rstream.drain(-1)
             for c in rt.cols { append(mut &knownCols, c.clone()) }
             cachedRight = Some(rt)
         } else {
-            match &j.item.spec {
-                SourceSpec.JsonTable(_, _, _, jcols, _) {
-                    for c in jcols { append(mut &knownCols, c.name.clone()) }
+            if len(j.item.colAliases) > 0 {
+                for ca in j.item.colAliases { append(mut &knownCols, ca.clone()) }
+            } else {
+                match &j.item.spec {
+                    SourceSpec.JsonTable(_, _, _, jcols, _) {
+                        for c in jcols { append(mut &knownCols, c.name.clone()) }
+                    }
+                    SourceSpec.Subquery(q) {
+                        knownCols = inferSubqueryCols(&q.head)
+                    }
+                    else {}
                 }
-                else {}
             }
         }
         for c in knownCols {
@@ -3751,7 +3840,6 @@ fn execBlock(b: &QueryBlock, ctes: &FastMap[str, TableData], outerRow: &[]Val, o
         seenCount: 0,
         stop: false,
         seq: 0,
-        dropOuter: len(outerCols),
         colsReady: false,
         finalCols: [],
         selSlots: [],
@@ -3766,12 +3854,7 @@ fn execBlock(b: &QueryBlock, ctes: &FastMap[str, TableData], outerRow: &[]Val, o
             match try srcStream.next() {
                 None { break }
                 Some(r0) {
-                    var combined = cloneValSlice(outerRow)
-                    if b.fromItem.isSome() {
-                        for v in r0 { append(mut &combined, v.clone()) }
-                    } else {
-                        combined = r0
-                    }
+                    var combined = r0
                     try processJoinStep(0, b, &plans, &baseCols, &combined, mut &ctx, mut &sess, mut &st)
                 }
             }
@@ -4177,11 +4260,11 @@ fn applySetOp(lhs: &[][]Val, rhs: &[][]Val, op: SetOp): [][]Val {
     }
 }
 
-fn execQueryOuter(q: &Query, parentCtes: &FastMap[str, TableData], outerRow: &[]Val, outerCols: &[]ColMeta, sess: mut &Session): Result[TableData, str] {
+fn execQueryOuter(q: &Query, parentCtes: &FastMap[str, TableData], outerScopes: &[]OuterScope, sess: mut &Session): Result[TableData, str] {
     var ctes = cloneTableMap(parentCtes)
     for cte in q.ctes {
         if cte.recursive && len(cte.query.tail) > 0 {
-            let seed = try renameCteCols(try execBlock(&cte.query.head, &ctes, outerRow, outerCols, mut &sess), &cte.cols)
+            let seed = try renameCteCols(try execBlock(&cte.query.head, &ctes, outerScopes, mut &sess), &cte.cols)
             var acc = cloneTableData(&seed)
             var working = seed
             var seen = newFastMap[str, bool]()
@@ -4192,7 +4275,7 @@ fn execQueryOuter(q: &Query, parentCtes: &FastMap[str, TableData], outerRow: &[]
                 ctes.put(cte.name.clone(), working)
                 var deltaRows: [][]Val = []
                 for t in cte.query.tail {
-                    let step = try execBlock(&t.block, &ctes, outerRow, outerCols, mut &sess)
+                    let step = try execBlock(&t.block, &ctes, outerScopes, mut &sess)
                     match t.op {
                         SetOp.Union {
                             for r in step.rows {
@@ -4220,16 +4303,16 @@ fn execQueryOuter(q: &Query, parentCtes: &FastMap[str, TableData], outerRow: &[]
             }
             ctes.put(cte.name.clone(), acc)
         } else {
-            let res = try renameCteCols(try execQueryOuter(&cte.query, &ctes, outerRow, outerCols, mut &sess), &cte.cols)
+            let res = try renameCteCols(try execQueryOuter(&cte.query, &ctes, outerScopes, mut &sess), &cte.cols)
             ctes.put(cte.name.clone(), res)
         }
     }
 
-    var res = try execBlock(&q.head, &ctes, outerRow, outerCols, mut &sess)
+    var res = try execBlock(&q.head, &ctes, outerScopes, mut &sess)
     // Fold initial INTERSECT terms directly onto res before lower-precedence UNION/EXCEPT
     var ti = 0
     while ti < len(q.tail) && (q.tail[ti].op == SetOp.Intersect || q.tail[ti].op == SetOp.IntersectAll) {
-        let rhs = try execBlock(&q.tail[ti].block, &ctes, outerRow, outerCols, mut &sess)
+        let rhs = try execBlock(&q.tail[ti].block, &ctes, outerScopes, mut &sess)
         if len(rhs.cols) != len(res.cols) && len(res.cols) > 0 {
             return Err("set operation column count mismatch")
         }
@@ -4238,13 +4321,13 @@ fn execQueryOuter(q: &Query, parentCtes: &FastMap[str, TableData], outerRow: &[]
     }
     while ti < len(q.tail) {
         let op = q.tail[ti].op
-        var term = try execBlock(&q.tail[ti].block, &ctes, outerRow, outerCols, mut &sess)
+        var term = try execBlock(&q.tail[ti].block, &ctes, outerScopes, mut &sess)
         if len(term.cols) != len(res.cols) && len(res.cols) > 0 {
             return Err("set operation column count mismatch")
         }
         ti += 1
         while ti < len(q.tail) && (q.tail[ti].op == SetOp.Intersect || q.tail[ti].op == SetOp.IntersectAll) {
-            let rhs = try execBlock(&q.tail[ti].block, &ctes, outerRow, outerCols, mut &sess)
+            let rhs = try execBlock(&q.tail[ti].block, &ctes, outerScopes, mut &sess)
             if len(rhs.cols) != len(res.cols) && len(res.cols) > 0 {
                 return Err("set operation column count mismatch")
             }
@@ -4256,6 +4339,7 @@ fn execQueryOuter(q: &Query, parentCtes: &FastMap[str, TableData], outerRow: &[]
 
     if len(q.orderBy) > 0 {
         var ctx = emptyCtx(&ctes)
+        ctx.outerScopes = cloneOuterScopes(outerScopes)
         let noSel: []SelectItem = []
         for c in res.cols { append(mut &ctx.cols, ColMeta{table: "", name: c.clone()}) }
         var entries: []SortEntry = []
@@ -4293,6 +4377,7 @@ fn execQueryOuter(q: &Query, parentCtes: &FastMap[str, TableData], outerRow: &[]
 
     if q.offsetExpr.isSome() || q.limitExpr.isSome() {
         var ctx = emptyCtx(&ctes)
+        ctx.outerScopes = cloneOuterScopes(outerScopes)
         let noSel: []SelectItem = []
         var emptyRow: []Val = []
         var off = 0
@@ -4336,14 +4421,13 @@ pub type ExecOutput = closed {
 
 pub fn execStmt(st: &Stmt, sess: mut &Session): Result[ExecOutput, str] {
     var emptyCtes = newFastMap[str, TableData]()
-    var emptyRow: []Val = []
-    var emptyCols: []ColMeta = []
+    var emptyScopes: []OuterScope = []
     match st {
         Stmt.RunQuery(q) {
-            return Ok(ExecOutput.Rows(try execQueryOuter(q, &emptyCtes, &emptyRow, &emptyCols, mut &sess)))
+            return Ok(ExecOutput.Rows(try execQueryOuter(q, &emptyCtes, &emptyScopes, mut &sess)))
         }
         Stmt.Let(name, q) {
-            let res = try execQueryOuter(q, &emptyCtes, &emptyRow, &emptyCols, mut &sess)
+            let res = try execQueryOuter(q, &emptyCtes, &emptyScopes, mut &sess)
             let count = len(res.rows)
             sess.vars.put(name.clone(), res)
             return Ok(ExecOutput.Message($"LET {name} ({count} rows)"))

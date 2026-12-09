@@ -614,6 +614,10 @@ fn main() {{
     check(r14.insertText == "row_number(", "row_num -> " + r14.insertText)
     let r15 = sqlsh_complete.completeInput("FROM generate_s", 15, &vars)
     check(r15.insertText == "generate_series(", "FROM generate_s -> " + r15.insertText)
+    let r16 = sqlsh_complete.completeInput("FROM depts d CROSS JOIN LAT", 27, &vars)
+    check(r16.insertText == "LATERAL ", "CROSS JOIN LAT -> " + r16.insertText)
+    let r17 = sqlsh_complete.completeInput("FROM processes p JOIN LATERAL processes q WHERE q.cmdl", 54, &vars)
+    check(r17.insertText == "q.cmdline ", "JOIN LATERAL q.cmdl -> " + r17.insertText)
 
     println("complete_ok")
 }}
@@ -1374,6 +1378,161 @@ fn main() {{
         assert len(r_ino_mr) == 1, r_ino_mr
         assert r_ino_mr[0]["src_name"] == "config.tmp" and r_ino_mr[0]["dst_name"] == "config.yaml", r_ino_mr
         assert r_ino_mr[0]["rename_cookie"] > 0 and r_ino_mr[0]["mno"] == 1, r_ino_mr
+
+        # ------------------------------------------------------------------
+        # 16. LATERAL joins + FROM column alias lists
+        # ------------------------------------------------------------------
+        # 16a. Top-N per group via CROSS JOIN LATERAL + ORDER BY + LIMIT + column alias list
+        r_lat_topn = run_json(
+            exe,
+            f"""
+            WITH staff AS (
+                FROM read_csv('{csv_path}')
+                SELECT name, dept, salary::int AS sal
+            )
+            SELECT d.dept, top_s.who, top_s.pay
+            FROM (SELECT DISTINCT dept FROM staff) d
+            CROSS JOIN LATERAL (
+                SELECT s.name, s.sal
+                FROM staff s
+                WHERE s.dept = d.dept
+                ORDER BY s.sal DESC, s.name ASC
+                LIMIT 1
+            ) AS top_s(who, pay)
+            ORDER BY d.dept
+            """,
+        )
+        assert r_lat_topn == [
+            {"dept": "eng", "who": "Carol", "pay": 150},
+            {"dept": "sales", "who": "Bob", "pay": 90},
+        ], r_lat_topn
+
+        # 16b. LEFT JOIN LATERAL preserving unmatched outer rows + ungrouped agg over empty inner set
+        r_lat_left = run_json(
+            exe,
+            f"""
+            WITH depts AS (
+                SELECT 'eng' AS dept
+                UNION ALL
+                SELECT 'ops' AS dept
+            ),
+            staff AS (
+                FROM read_csv('{csv_path}')
+                SELECT name, dept, salary::int AS sal
+            )
+            SELECT d.dept, j.name, ag.cnt, ag.tag
+            FROM depts d
+            LEFT JOIN LATERAL (
+                SELECT s.name FROM staff s WHERE s.dept = d.dept ORDER BY s.sal DESC LIMIT 1
+            ) j ON true
+            CROSS JOIN LATERAL (
+                SELECT count(*) AS cnt, upper(d.dept) AS tag FROM staff s WHERE s.dept = d.dept
+            ) ag
+            ORDER BY d.dept
+            """,
+        )
+        assert r_lat_left == [
+            {"dept": "eng", "name": "Carol", "cnt": 2, "tag": "ENG"},
+            {"dept": "ops", "name": None, "cnt": 0, "tag": "OPS"},
+        ], r_lat_left
+
+        # 16c. LEFT JOIN LATERAL when left table itself is empty preserves static subquery column headers
+        out_el, _ = run_sqlsh(
+            exe,
+            [
+                "-F", "csv", "-c",
+                "FROM (SELECT 1 AS value WHERE false) g LEFT JOIN LATERAL (SELECT g.value AS gv, 'x' AS tag) sub ON true SELECT g.value, sub.gv, sub.tag",
+            ],
+        )
+        assert out_el.strip() == "value,gv,tag", out_el
+
+        # 16d. Comma LATERAL join, INNER JOIN LATERAL, and chained LATERAL (c sees a and b)
+        r_lat_chain = run_json(
+            exe,
+            """
+            SELECT a.value AS a, b.b_val, c.c_val
+            FROM generate_series(1, 2) a,
+                 LATERAL (SELECT a.value * 10 AS b_val) b
+            INNER JOIN LATERAL (SELECT a.value + b.b_val AS c_val) c ON c.c_val > 12
+            """,
+        )
+        assert r_lat_chain == [
+            {"a": 2, "b_val": 20, "c_val": 22},
+        ], r_lat_chain
+
+        # 16e. Inner column shadows outer column, while qualified outer column still resolves;
+        #      plus 2-level nested LATERAL
+        r_lat_nested = run_json(
+            exe,
+            """
+            SELECT o.id AS outer_id, sub.inner_sum
+            FROM (SELECT 10 AS id UNION ALL SELECT 20 AS id) o
+            CROSS JOIN LATERAL (
+                SELECT sum(nested.v) AS inner_sum
+                FROM (SELECT 1 AS id UNION ALL SELECT 2 AS id) mid
+                CROSS JOIN LATERAL (
+                    SELECT o.id + mid.id + id AS v
+                    FROM (SELECT 100 AS id) leaf
+                ) nested
+                WHERE id >= 1
+            ) sub
+            ORDER BY o.id
+            """,
+        )
+        assert r_lat_nested == [
+            {"outer_id": 10, "inner_sum": (10 + 1 + 100) + (10 + 2 + 100)},
+            {"outer_id": 20, "inner_sum": (20 + 1 + 100) + (20 + 2 + 100)},
+        ], r_lat_nested
+
+        # 16f. Non-LATERAL subquery must NOT see left sibling FROM columns
+        _out_nl, err_nl = run_sqlsh(
+            exe,
+            [
+                "-c",
+                "SELECT * FROM generate_series(1, 2) g JOIN (SELECT g.value AS v) sub ON true",
+            ],
+            expect_rc=1,
+        )
+        assert "unknown column" in err_nl.lower(), err_nl
+
+        # 16g. Explicit LATERAL with TVF + column alias list + MATCH_RECOGNIZE inside LATERAL
+        r_lat_mr = run_json(
+            exe,
+            f"""
+            WITH pts AS (
+                SELECT 1 AS grp, 1 AS seq, 10 AS v
+                UNION ALL SELECT 1, 2, 30
+                UNION ALL SELECT 2, 1, 5
+                UNION ALL SELECT 2, 2, 25
+            )
+            SELECT g.grp, m.pk
+            FROM (SELECT DISTINCT grp FROM pts) g
+            CROSS JOIN LATERAL (SELECT seq, v FROM pts p WHERE p.grp = g.grp) MATCH_RECOGNIZE (
+                ORDER BY seq
+                MEASURES MAX(UP.v) AS pk
+                ONE ROW PER MATCH
+                PATTERN (BASE UP+)
+                DEFINE BASE AS true, UP AS v > PREV(v)
+            ) m
+            ORDER BY g.grp
+            """,
+        )
+        assert r_lat_mr == [
+            {"grp": 1, "pk": 30},
+            {"grp": 2, "pk": 25},
+        ], r_lat_mr
+
+        # Check explicit column alias list on TableFn too
+        r_fn_cols = run_json(
+            exe,
+            """
+            SELECT s.n
+            FROM generate_series(1, 2) g
+            CROSS JOIN LATERAL generate_series(g.value, g.value + 1) AS s(n)
+            ORDER BY g.value, s.n
+            """,
+        )
+        assert r_fn_cols == [{"n": 1}, {"n": 2}, {"n": 2}, {"n": 3}], r_fn_cols
 
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0
