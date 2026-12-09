@@ -137,6 +137,8 @@ See [Row pattern recognition (`MATCH_RECOGNIZE`)](match-recognize.md) for correl
 |---|---|---|---|
 | `fs.ls([path])` | `ls` | `name, path, kind, size, mtime, mode, perm, uid, gid, ino, nlink, ext` | Non-recursive directory listing (default `'.'`) |
 | `fs.files([root [, max_depth]])` | `files` | `name, path, dir, ext, kind, size, mtime, mode, perm, uid, gid, ino, nlink` | Lazy streaming recursive walk (default `'.'`, skips unreadable dirs) |
+| `fs.df([path])` | `df` | `device, mountpoint, fstype, total_bytes, used_bytes, avail_bytes, pct_used, inodes_total, inodes_free` | Filesystem disk & inode usage (`statvfs`) |
+| `fs.du([root [, max_depth]])` | `du` | `path, dir, depth, bytes, files, dirs` | Recursive directory disk usage summary (deduplicates hardlinks) |
 | `fs.lines(path)` | `lines` | `path, line_no, line` | Lazy streaming line reader (64 KiB buffer) |
 | `fs.grep(path_or_glob, pattern)` | `grep` | `path, line_no, line` | Lazy streaming regex search over a file, directory, or `**` glob |
 | `fs.read_text(path)` | `read_text` | `path, size, content` | Whole file as a single row |
@@ -174,6 +176,7 @@ FROM read_csv('export.psv', '|') LIMIT 20;
 | `sys.users` | `users` | `username, uid, gid, gecos, home, shell` | `/etc/passwd` |
 | `sys.groups` | `groups` | `name, gid, members` | `/etc/group` |
 | `sys.env` | `env` | `name, value` | Current shell environment variables |
+| `sys.info` | `uname, uptime` | `sysname, hostname, release, version, machine, uptime_sec, idle_sec, cpus, uid, gid, user, pid, cwd` | Kernel `uname`, `/proc/uptime`, CPU count, and user/process identity |
 | `sys.tables` | `tables` | `schema_name, table_name, kind, columns, description` | Built-in catalog |
 | `sys.generate_series(start, stop [, step])` | `generate_series` | `value` | Lazy streaming integer generator (ascending or descending) |
 | `sh.exec(cmd)` | `exec` | `line_no, line` | Lazy streaming stdout from `/bin/sh -c cmd` (kills child on `LIMIT` early exit) |

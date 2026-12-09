@@ -39,11 +39,27 @@ Every aggregate works in `GROUP BY`, inside `OVER (...)` window frames, and insi
 | `basename(path)` | Final path component | `basename('/var/log/syslog')` → `'syslog'` |
 | `dirname(path)` | Parent directory of path | `dirname('/var/log/syslog')` → `'/var/log'` |
 | `ext(path)` | File extension without dot | `ext('sqlsh.lxl')` → `'lxl'` |
+| `readlink(path)` | Symlink target (`NULL` if not a symlink) | `readlink('/bin/sh')` |
+| `realpath(path)` | Canonicalized absolute path resolving symlinks | `realpath('~/Work')` |
 | `getenv(name)` / `env(name)` | Look up environment variable (`NULL` if unset) | `getenv('HOME')` → `'/home/chris'` |
 | `expand_env(s)` | Expand `$VAR`, `${VAR}`, `${VAR:-default}`, and `\$` | `expand_env('$HOME/Work')` |
 | `expand_path(s)` | Expand env vars plus leading `~` / `~/` | `expand_path('~/Work')` |
+| `hostname()` / `uname([part])` | Kernel host name or `uname` string/field (`s,n,r,v,m`) | `uname('release')` |
+| `uptime()` / `uid()` / `gid()` / `username()` / `pwd()` | System uptime seconds, user/group ID, login name, and working dir | `uptime()` |
 | `now()` | Current Unix timestamp in seconds (`int`) | `now() - mtime` |
 | `strftime(epoch [, fmt])` | Format Unix epoch seconds (default `'%Y-%m-%d %H:%M:%S'`, UTC) | `strftime(mtime, '%Y-%m-%d')` |
+
+---
+
+## 2b. Hashing and encoding functions
+
+| Function | Description | Example |
+|---|---|---|
+| `md5(s)` / `sha1(s)` / `sha256(s)` / `sha512(s)` | Lowercase hex digest of text | `sha256('abc')` |
+| `crc32c(s)` / `crc32(s)` | CRC-32C checksum integer | `crc32c('abc')` |
+| `file_md5(p)` / `file_sha1(p)` / `file_sha256(p)` / `file_sha512(p)` | Streaming 64 KiB file checksum (supports `$VAR`/`~/`) | `file_sha256(path)` |
+| `base64_encode(s)` / `base64_decode(s)` | Base64 encode / decode | `base64_encode('hello')` |
+| `hex(x)` / `unhex(h)` | Lowercase hex encode (int or bytes) / decode | `hex(255)` → `'ff'` |
 
 ---
 

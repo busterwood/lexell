@@ -1,10 +1,15 @@
 // sqlsh_sources: Linux /proc, /sys, /etc, filesystem, file-content, and
 // shell data sources for sqlsh.
 
+import "base64"
 import "collections"
+import "crypto"
+import "crypto_hash" as ch
 import "csv"
+import "ffi"
 import "fs"
 import "glob"
+import "hash"
 import "io"
 import "json"
 import "os"
@@ -17,6 +22,10 @@ import "./htop_proc" as hp
 import "./sqlsh_ast"
 import "./sqlsh_inotify"
 import "./sqlsh_json"
+
+extern "c" fn cStatvfs(path: &str, buf: ptr): i32 as "statvfs" blocking
+extern "c" fn cUname(buf: ptr): i32 as "uname"
+extern "c" fn cErrno(): int as "lxl_errno"
 
 type Val = sqlsh_ast.Val
 
@@ -64,8 +73,11 @@ pub fn catalogMeta(): []TableMeta {
         TableMeta{schema: "sys", name: "groups", kind: "table", cols: "name, gid, members", desc: "Local groups (/etc/group)"},
         TableMeta{schema: "sys", name: "env", kind: "table", cols: "name, value", desc: "Current shell environment variables"},
         TableMeta{schema: "sys", name: "tables", kind: "table", cols: "schema_name, table_name, kind, columns, description", desc: "Catalog of built-in virtual tables and functions"},
+        TableMeta{schema: "sys", name: "info", kind: "table", cols: "sysname, hostname, release, version, machine, uptime_sec, idle_sec, cpus, uid, gid, user, pid, cwd", desc: "Host kernel, uname, uptime, CPU count, and user/process identity (aliases: uname, uptime)"},
         TableMeta{schema: "fs", name: "ls", kind: "table / table_fn(path?)", cols: "name, path, kind, size, mtime, mode, perm, uid, gid, ino, nlink, ext", desc: "Non-recursive directory entries"},
         TableMeta{schema: "fs", name: "files", kind: "table / table_fn(root?, max_depth?)", cols: "name, path, dir, ext, kind, size, mtime, mode, perm, uid, gid, ino, nlink", desc: "Recursive directory walk (defaults to '.')"},
+        TableMeta{schema: "fs", name: "df", kind: "table / table_fn(path?)", cols: "device, mountpoint, fstype, total_bytes, used_bytes, avail_bytes, pct_used, inodes_total, inodes_free", desc: "Filesystem disk space and inode usage via statvfs (alias: df)"},
+        TableMeta{schema: "fs", name: "du", kind: "table / table_fn(root?, max_depth?)", cols: "path, dir, depth, bytes, files, dirs", desc: "Recursive directory disk usage summary (alias: du)"},
         TableMeta{schema: "fs", name: "lines", kind: "table_fn(path)", cols: "path, line_no, line", desc: "Lines of a text file"},
         TableMeta{schema: "fs", name: "grep", kind: "table_fn(path_or_glob, pattern)", cols: "path, line_no, line", desc: "Regex search across a file, directory, or glob"},
         TableMeta{schema: "fs", name: "read_text", kind: "table_fn(path)", cols: "path, size, content", desc: "Whole file contents as text"},
@@ -111,9 +123,12 @@ fn resolveAlias(schema: &str, name: &str): SchemaName {
     if name == "groups" { return SchemaName{schema: "sys", name: "groups"} }
     if name == "env" { return SchemaName{schema: "sys", name: "env"} }
     if name == "tables" { return SchemaName{schema: "sys", name: "tables"} }
+    if name == "info" || name == "uname" || name == "uptime" { return SchemaName{schema: "sys", name: "info"} }
     if name == "generate_series" { return SchemaName{schema: "sys", name: "generate_series"} }
     if name == "ls" { return SchemaName{schema: "fs", name: "ls"} }
     if name == "files" { return SchemaName{schema: "fs", name: "files"} }
+    if name == "df" { return SchemaName{schema: "fs", name: "df"} }
+    if name == "du" { return SchemaName{schema: "fs", name: "du"} }
     if name == "lines" { return SchemaName{schema: "fs", name: "lines"} }
     if name == "grep" { return SchemaName{schema: "fs", name: "grep"} }
     if name == "read_text" { return SchemaName{schema: "fs", name: "read_text"} }
@@ -1579,6 +1594,351 @@ pub fn expandPath(raw: &str): str {
     return s
 }
 
+fn memU64Le(m: &ffi.Mem, off: int): int {
+    var acc = 0
+    for k in 0..8 {
+        acc = acc | (int(m.get(off + k)) << (k * 8))
+    }
+    return acc
+}
+
+fn memCStr(m: &ffi.Mem, off: int, maxLen: int): str {
+    var out = ""
+    for i in 0..maxLen {
+        let b = m.get(off + i)
+        if b == byte(0) { break }
+        out.addByte(b)
+    }
+    return out
+}
+
+type StatvfsInfo = value record {
+    totalBytes: int
+    usedBytes: int
+    availBytes: int
+    pctUsed: float
+    inodesTotal: int
+    inodesFree: int
+}
+
+fn callStatvfs(path: &str): Result[StatvfsInfo, str] {
+    var buf = ffi.alloc(112)
+    if cStatvfs(path, buf.ptr()) != 0 {
+        let eno = cErrno()
+        return Err(io.ioError(eno, "statvfs", path).toStr())
+    }
+    let fBsize = memU64Le(&buf, 0)
+    let fFrsize = memU64Le(&buf, 8)
+    let fBlocks = memU64Le(&buf, 16)
+    let fBfree = memU64Le(&buf, 24)
+    let fBavail = memU64Le(&buf, 32)
+    let fFiles = memU64Le(&buf, 40)
+    let fFfree = memU64Le(&buf, 48)
+    let blk = if fFrsize > 0 { fFrsize } else { fBsize }
+    let total = fBlocks * blk
+    let used = (fBlocks - fBfree) * blk
+    let avail = fBavail * blk
+    let denom = used + avail
+    let rawPct = if denom > 0 { float(used) * 100.0f / float(denom) } else { 0.0f }
+    let pct = float(int(rawPct * 10.0f + 0.5f)) / 10.0f
+    return Ok(StatvfsInfo{
+        totalBytes: total,
+        usedBytes: used,
+        availBytes: avail,
+        pctUsed: pct,
+        inodesTotal: fFiles,
+        inodesFree: fFfree
+    })
+}
+
+fn readDf(pathOpt: Option[str]): Result[TableData, str] {
+    let cols = ["device", "mountpoint", "fstype", "total_bytes", "used_bytes", "avail_bytes", "pct_used", "inodes_total", "inodes_free"]
+    var rows: [][]Val = []
+    match pathOpt {
+        Some(p) {
+            let st = try callStatvfs(&p)
+            var dev = ""
+            var fst = ""
+            var bestMp = ""
+            match readMounts() {
+                Ok(mt) {
+                    let absP = fs.realpath(&p).unwrapOr(p.clone())
+                    for r in mt.rows {
+                        let d = r[0].asText()
+                        let mp = r[1].asText()
+                        let ft = r[2].asText()
+                        if (absP == mp || mp == "/" || strings.startsWith(&absP, &(mp + "/"))) && len(mp) > len(bestMp) {
+                            bestMp = mp
+                            dev = d
+                            fst = ft
+                        }
+                    }
+                }
+                Err(_) {}
+            }
+            append(mut &rows, [
+                Val.Text(dev),
+                Val.Text(if len(bestMp) > 0 { bestMp } else { p.clone() }),
+                Val.Text(fst),
+                Val.Int(st.totalBytes),
+                Val.Int(st.usedBytes),
+                Val.Int(st.availBytes),
+                Val.Float(st.pctUsed),
+                Val.Int(st.inodesTotal),
+                Val.Int(st.inodesFree)
+            ])
+            return Ok(TableData{cols: cols, rows: rows})
+        }
+        None {
+            let mt = try readMounts()
+            for r in mt.rows {
+                let dev = r[0].asText()
+                let mp = r[1].asText()
+                let ft = r[2].asText()
+                match callStatvfs(&mp) {
+                    Ok(st) {
+                        if st.totalBytes <= 0 { continue }
+                        append(mut &rows, [
+                            Val.Text(dev),
+                            Val.Text(mp),
+                            Val.Text(ft),
+                            Val.Int(st.totalBytes),
+                            Val.Int(st.usedBytes),
+                            Val.Int(st.availBytes),
+                            Val.Float(st.pctUsed),
+                            Val.Int(st.inodesTotal),
+                            Val.Int(st.inodesFree)
+                        ])
+                    }
+                    Err(_) {}
+                }
+            }
+            return Ok(TableData{cols: cols, rows: rows})
+        }
+    }
+}
+
+type DuTotals = value record {
+    bytes: int
+    files: int
+    dirs: int
+}
+
+fn duWalk(dir: &str, depth: int, maxDepth: int, seen: mut &FastMap[str, bool], rows: mut &[][]Val) : DuTotals {
+    let keep = maxDepth < 0 || depth <= maxDepth
+    var slot = -1
+    if keep {
+        slot = len(rows)
+        append(mut &rows, [
+            Val.Text(dir.clone()),
+            Val.Text(paths.parentOf(dir)),
+            Val.Int(depth),
+            Val.Int(0),
+            Val.Int(0),
+            Val.Int(0)
+        ])
+    }
+    var totB = 0
+    var totF = 0
+    var totD = 0
+    match fs.list(dir) {
+        Ok(entries) {
+            for e in entries {
+                let full = joinChildPath(dir, &e.name)
+                match fs.lstat(&full) {
+                    Ok(st) {
+                        if st.isDir() {
+                            let sub = duWalk(&full, depth + 1, maxDepth, mut &seen, mut &rows)
+                            totB += sub.bytes
+                            totF += sub.files
+                            totD += 1 + sub.dirs
+                        } else {
+                            if st.nlink > 1 {
+                                let hk = st.dev.toStr() + ":" + st.ino.toStr()
+                                if !seen.has(&hk) {
+                                    seen.put(hk, true)
+                                    totB += st.size
+                                }
+                            } else {
+                                totB += st.size
+                            }
+                            totF += 1
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+    if slot >= 0 {
+        rows[slot][3] = Val.Int(totB)
+        rows[slot][4] = Val.Int(totF)
+        rows[slot][5] = Val.Int(totD)
+    }
+    return DuTotals{bytes: totB, files: totF, dirs: totD}
+}
+
+fn readDu(rootOpt: Option[str], maxDepth: int): Result[TableData, str] {
+    let root = rootOpt.unwrapOr(".")
+    let st = try fs.lstat(&root).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let cols = ["path", "dir", "depth", "bytes", "files", "dirs"]
+    if !st.isDir() {
+        return Ok(TableData{
+            cols: cols,
+            rows: [[Val.Text(root.clone()), Val.Text(paths.parentOf(&root)), Val.Int(0), Val.Int(st.size), Val.Int(1), Val.Int(0)]]
+        })
+    }
+    var seen = newFastMap[str, bool]()
+    var rows: [][]Val = []
+    let _tot = duWalk(&root, 0, maxDepth, mut &seen, mut &rows)
+    return Ok(TableData{cols: cols, rows: rows})
+}
+
+pub type UnameInfo = value record {
+    pub sysname: str
+    pub nodename: str
+    pub release: str
+    pub version: str
+    pub machine: str
+}
+
+pub fn readUname(): Result[UnameInfo, str] {
+    var buf = ffi.alloc(390)
+    if cUname(buf.ptr()) != 0 {
+        return Err(io.ioError(cErrno(), "uname", "").toStr())
+    }
+    return Ok(UnameInfo{
+        sysname: memCStr(&buf, 0, 65),
+        nodename: memCStr(&buf, 65, 65),
+        release: memCStr(&buf, 130, 65),
+        version: memCStr(&buf, 195, 65),
+        machine: memCStr(&buf, 260, 65)
+    })
+}
+
+pub fn readUptimeSecs(): Result[[]float, str] {
+    let txt = try io.read("/proc/uptime").mapErr(fn(e: io.IoError): str { return e.toStr() })
+    let trimmed = strings.trim(&txt)
+    let parts = strings.fields(&trimmed)
+    if len(parts) < 2 { return Err("unexpected /proc/uptime format") }
+    var up = 0.0f
+    var idle = 0.0f
+    if !parseFloat(&parts[0], mut &up) || !parseFloat(&parts[1], mut &idle) {
+        return Err("invalid /proc/uptime float")
+    }
+    return Ok([up, idle])
+}
+
+fn countProcCpus(): int {
+    match io.read("/proc/cpuinfo") {
+        Ok(txt) {
+            var n = 0
+            for ln in strings.lines(&txt) {
+                if strings.startsWith(&ln, "processor") { n += 1 }
+            }
+            return n
+        }
+        Err(_) { return 0 }
+    }
+}
+
+fn readSysInfo(): Result[TableData, str] {
+    let un = try readUname()
+    let ut = readUptimeSecs().unwrapOr([0.0f, 0.0f])
+    let cpus = countProcCpus()
+    return Ok(TableData{
+        cols: ["sysname", "hostname", "release", "version", "machine", "uptime_sec", "idle_sec", "cpus", "uid", "gid", "user", "pid", "cwd"],
+        rows: [[
+            Val.Text(un.sysname.clone()),
+            Val.Text(un.nodename.clone()),
+            Val.Text(un.release.clone()),
+            Val.Text(un.version.clone()),
+            Val.Text(un.machine.clone()),
+            Val.Float(ut[0]),
+            Val.Float(ut[1]),
+            Val.Int(cpus),
+            Val.Int(os.uid()),
+            Val.Int(os.gid()),
+            Val.Text(os.userName()),
+            Val.Int(os.pid()),
+            Val.Text(os.cwd())
+        ]]
+    })
+}
+
+pub fn hashStrHex(algName: &str, data: &str): Result[str, str] {
+    let alg = if algName == "md5" { ch.HashAlg.Md5 }
+        else if algName == "sha1" { ch.HashAlg.Sha1 }
+        else if algName == "sha256" { ch.HashAlg.Sha256 }
+        else if algName == "sha512" { ch.HashAlg.Sha512 }
+        else { return Err("unknown hash algorithm: " + algName) }
+    var h = ch.newHasher(alg)
+    h.updateStr(data)
+    let raw = strFromBytes(&h.finish())
+    return Ok(crypto.hex(&raw))
+}
+
+pub fn hashFileHex(algName: &str, rawPath: &str): Result[str, str] {
+    let alg = if algName == "md5" { ch.HashAlg.Md5 }
+        else if algName == "sha1" { ch.HashAlg.Sha1 }
+        else if algName == "sha256" { ch.HashAlg.Sha256 }
+        else if algName == "sha512" { ch.HashAlg.Sha512 }
+        else { return Err("unknown hash algorithm: " + algName) }
+    let p = expandPath(rawPath)
+    var rdr = try io.open(&p).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    var h = ch.newHasher(alg)
+    var buf = array(65536, byte(0))
+    while true {
+        let n = try rdr.read(mut &buf).mapErr(fn(e: io.IoError): str { return e.toStr() })
+        if n <= 0 { break }
+        h.update(&buf[0..n])
+    }
+    let raw = strFromBytes(&h.finish())
+    return Ok(crypto.hex(&raw))
+}
+
+pub fn crc32cStr(data: &str): int {
+    return int(hash.crc32c(data.bytes()))
+}
+
+pub fn hexEncode(data: &str): str {
+    return crypto.hex(data)
+}
+
+pub fn hexDecode(hexStr: &str): Result[str, str] {
+    match crypto.unhex(hexStr) {
+        Some(s) { return Ok(s) }
+        None { return Err("invalid hex string") }
+    }
+}
+
+pub fn base64Encode(data: &str): str {
+    return base64.encode(data)
+}
+
+pub fn base64Decode(text: &str): Result[str, str] {
+    return base64.decodeLenient(text)
+}
+
+pub fn readlinkPath(rawPath: &str): Result[Option[str], str] {
+    let p = expandPath(rawPath)
+    let st = try fs.lstat(&p).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    if !st.isLink() { return Ok(None) }
+    let target = try fs.readlink(&p).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    return Ok(Some(target))
+}
+
+pub fn realpathPath(rawPath: &str): Result[str, str] {
+    let p = expandPath(rawPath)
+    return fs.realpath(&p).mapErr(fn(e: io.IoError): str { return e.toStr() })
+}
+
+pub fn osUid(): int { return os.uid() }
+pub fn osGid(): int { return os.gid() }
+pub fn osUser(): str { return os.userName() }
+pub fn osCwd(): str { return os.cwd() }
+
 fn expandOptPath(opt: Option[str]): Option[str] {
     match opt {
         Some(p) { return Some(expandPath(&p)) }
@@ -1654,6 +2014,9 @@ pub fn loadSourceStream(schema: &str, name: &str, args: &[]Val, hint: &SourceHin
     if sc == "sys" && nm == "tables" {
         return Ok(streamFromTable(showTablesData()))
     }
+    if sc == "sys" && nm == "info" {
+        return Ok(streamFromTable(try readSysInfo()))
+    }
     if sc == "sys" && nm == "generate_series" {
         if len(args) < 2 { return Err("generate_series requires at least 2 arguments (start, stop)") }
         let startOpt = try argOptInt(args, 0)
@@ -1687,6 +2050,14 @@ pub fn loadSourceStream(schema: &str, name: &str, args: &[]Val, hint: &SourceHin
         let root = expandOptPath(argOptStr(args, 0))
         let maxD = (try argOptInt(args, 1)).unwrapOr(-1)
         return openFilesStream(root, maxD)
+    }
+    if sc == "fs" && nm == "df" {
+        return Ok(streamFromTable(try readDf(expandOptPath(argOptStr(args, 0)))))
+    }
+    if sc == "fs" && nm == "du" {
+        let root = expandOptPath(argOptStr(args, 0))
+        let maxD = (try argOptInt(args, 1)).unwrapOr(-1)
+        return Ok(streamFromTable(try readDu(root, maxD)))
     }
     if sc == "fs" && nm == "lines" {
         let path = expandPath(&try argStr(args, 0, "fs.lines"))

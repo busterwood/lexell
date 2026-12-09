@@ -47,6 +47,11 @@ sqlsh -F json -c "DESCRIBE processes"   # Exact columns for any table or LET var
 # Top processes by memory (JSON)
 sqlsh -F json -c "FROM processes ORDER BY rss_bytes DESC LIMIT 10 SELECT pid, user, comm, rss_bytes, human_bytes(rss_bytes) AS rss"
 
+# File sizes / mounts / host / hashes
+sqlsh -F json -c "FROM df SELECT mountpoint, human_bytes(total_bytes) AS total, pct_used"
+sqlsh -F json -c "FROM du('$HOME/Work', 1) ORDER BY bytes DESC LIMIT 10"
+sqlsh -F json -c "FROM files('.') WHERE kind = 'file' LIMIT 20 SELECT path, size, file_sha256(path) AS sha256"
+
 # Open sockets or files for a specific process
 sqlsh -F json -c "FROM open_files(1234) WHERE kind = 'file' SELECT fd, path"
 sqlsh -F json -c "FROM sockets WHERE state = 'LISTEN' SELECT proto, local_addr, local_port, uid"

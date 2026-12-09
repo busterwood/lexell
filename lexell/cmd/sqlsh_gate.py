@@ -1614,6 +1614,92 @@ fn main() {{
         )
         assert "$SQLSH_MISSING_ROOT_999" in err_un, err_un
 
+        # ------------------------------------------------------------------
+        # 18. Bundle 1: df, du, sys.info/uname/uptime, hashes, base64, hex, links
+        # ------------------------------------------------------------------
+        import hashlib, base64 as pyb64
+
+        r_df = run_json(exe, "FROM df SELECT device, mountpoint, total_bytes, avail_bytes, pct_used")
+        assert len(r_df) >= 1 and all(r["total_bytes"] > 0 for r in r_df), r_df
+        r_df_path = run_json(exe, f"FROM df('{tmp}') SELECT total_bytes, avail_bytes, inodes_total")
+        assert len(r_df_path) == 1 and r_df_path[0]["total_bytes"] > 0, r_df_path
+
+        du_dir = os.path.join(tmp, "du_tree")
+        du_sub = os.path.join(du_dir, "nested")
+        os.makedirs(du_sub)
+        du_f1 = os.path.join(du_dir, "a.bin")
+        du_f2 = os.path.join(du_sub, "b.bin")
+        du_hl = os.path.join(du_sub, "a_hardlink.bin")
+        with open(du_f1, "wb") as fh:
+            fh.write(b"x" * 1000)
+        with open(du_f2, "wb") as fh:
+            fh.write(b"y" * 250)
+        os.link(du_f1, du_hl)
+
+        r_du = run_json(exe, f"FROM du('{du_dir}', 1) ORDER BY depth, path")
+        assert len(r_du) == 2, r_du
+        assert r_du[0]["depth"] == 0 and r_du[0]["bytes"] == 1250 and r_du[0]["files"] == 3 and r_du[0]["dirs"] == 1, r_du
+        assert r_du[1]["depth"] == 1 and r_du[1]["files"] == 2, r_du
+
+        r_info = run_json(
+            exe,
+            """
+            SELECT
+                s.sysname, s.hostname, s.machine, s.cpus, s.uptime_sec,
+                hostname() AS hfn, uname('m') AS arch, uname() AS ufull,
+                uptime() >= 0 AS up_ok, uid() >= 0 AS uid_ok, gid() >= 0 AS gid_ok,
+                length(username()) > 0 AS user_ok, pwd() = cwd() AS cwd_ok
+            FROM sys.info s
+            """,
+        )
+        assert len(r_info) == 1 and r_info[0]["sysname"] == "Linux", r_info
+        assert r_info[0]["hostname"] == r_info[0]["hfn"] and r_info[0]["machine"] == r_info[0]["arch"], r_info
+        assert r_info[0]["up_ok"] and r_info[0]["uid_ok"] and r_info[0]["gid_ok"] and r_info[0]["user_ok"] and r_info[0]["cwd_ok"], r_info
+        assert r_info[0]["cpus"] >= 1 and r_info[0]["machine"] in r_info[0]["ufull"], r_info
+
+        # Hashes, base64, hex, readlink, realpath
+        payload = b"hello sqlsh busybox\n"
+        payload_s = payload.decode("utf-8")
+        hash_file = os.path.join(tmp, "hash_src.txt")
+        link_file = os.path.join(tmp, "hash_link.txt")
+        with open(hash_file, "wb") as fh:
+            fh.write(payload)
+        os.symlink(hash_file, link_file)
+
+        r_crypto = run_json(
+            exe,
+            f"""
+            SELECT
+                md5('hello sqlsh busybox\n') AS m5,
+                sha1('hello sqlsh busybox\n') AS s1,
+                sha256('hello sqlsh busybox\n') AS s256,
+                sha512('hello sqlsh busybox\n') AS s512,
+                crc32c('abc') > 0 AS c32_ok,
+                file_md5('{hash_file}') AS fm5,
+                file_sha1('{hash_file}') AS fs1,
+                file_sha256('{hash_file}') AS fs256,
+                file_sha512('{hash_file}') AS fs512,
+                base64_encode('hello!') AS b64e,
+                base64_decode(base64_encode('hello!')) AS b64d,
+                hex(255) AS hx_int,
+                hex('AZ') AS hx_str,
+                unhex(hex('AZ')) AS unhx,
+                readlink('{link_file}') AS rl_link,
+                readlink('{hash_file}') AS rl_reg,
+                realpath('{link_file}') = realpath('{hash_file}') AS rp_eq
+            """,
+        )
+        assert len(r_crypto) == 1, r_crypto
+        rc = r_crypto[0]
+        assert rc["m5"] == hashlib.md5(payload).hexdigest() == rc["fm5"], rc
+        assert rc["s1"] == hashlib.sha1(payload).hexdigest() == rc["fs1"], rc
+        assert rc["s256"] == hashlib.sha256(payload).hexdigest() == rc["fs256"], rc
+        assert rc["s512"] == hashlib.sha512(payload).hexdigest() == rc["fs512"], rc
+        assert rc["c32_ok"], rc
+        assert rc["b64e"] == pyb64.b64encode(b"hello!").decode() and rc["b64d"] == "hello!", rc
+        assert rc["hx_int"] == "ff" and rc["hx_str"] == "415a" and rc["unhx"] == "AZ", rc
+        assert rc["rl_link"] == hash_file and rc["rl_reg"] is None and rc["rp_eq"] is True, rc
+
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0
 
