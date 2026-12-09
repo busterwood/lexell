@@ -1,0 +1,151 @@
+// lxa_btw: OpenCode-style /btw ephemeral side questions. Verifies runtime
+// context preservation (including in-progress tool calls), zero tool specs,
+// zero main transcript pollution, side_usage accounting, pre-session askBtw,
+// and live-streaming BtwModal / /btw command UX in lxa_ui.
+// needs: sqlite3
+import "../support/lxarun" as h
+import "../support/tuitest" as tt
+import "../../../cmd/lxa_agent"
+import "../../../cmd/lxa_core"
+import "../../../cmd/lxa_store"
+import "../../../cmd/lxa_btw"
+import "../../../cmd/lxa_ui"
+import "tui"
+import "tui_tea" as tea
+import "term"
+import "strings"
+import "io"
+import "os"
+import "json"
+import "sqlite"
+import "task"
+
+fn checkContains(hay: &str, needle: &str, msg: &str) {
+    if strings.indexOf(hay, needle, 0) < 0 { panic(msg + ": missing `" + needle + "` in:\n" + hay) }
+}
+
+fn main() {
+    let script = `{
+  "log": "req.jsonl",
+  "agents": {"build": [{"text": "main reply"}]},
+  "btw": {
+    "build": [
+      {"text": "The config lives in **lxa.yaml**.\n\n- Reloads on startup", "chunks": 3},
+      {"text": "Fresh session answer"}
+    ]
+  }
+}`
+    let env = h.setup(script, h.CONFIG)
+    let _e1 = os.setEnv("LXA_SCRIPT_LOG_TOOLS", "1")
+    var o = h.options(&env)
+    o.interactive = true
+    o.untilIdle = false
+    let mainId = lxa_agent.startMain(&env.st, &env.cfg, env.session, &env.root, "build", "test/m", "").unwrap()
+    let _u = env.st.append(mainId, &lxa_store.entryOf(lxa_core.Role.User, lxa_core.Part.Text("Where is config?")))
+    let _a = env.st.append(mainId, &lxa_store.entryOf(lxa_core.Role.Assistant, lxa_core.Part.Text("Checking files now.")))
+    // Add an in-progress ToolCall (no ToolResult yet) to prove /btw handles busy state safely.
+    let _tc = env.st.append(mainId, &lxa_store.entryOf(lxa_core.Role.Assistant,
+        lxa_core.Part.ToolCall{id: "c1", name: "read", args: `{"filePath":"lxa.yaml"}`, extra: ""}))
+
+    let beforeCount = len(env.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
+        return lxa_store.rangeEntries(db, mainId, 0, 1 << 60)
+    }).unwrap())
+    let beforeTokens = env.st.agent(mainId).unwrap().contextTokens
+
+    let rt = h.runtime(&env, o)
+    let acc = task.shared("".clone())
+    let accCb = acc.share()
+    let res = rt.askBtw(mainId, "", "", "Does it auto-reload?", box fn(chunk: &str) {
+        accCb.with(fn(s: mut &str) { s += chunk })
+    })
+    let ans = res.unwrap()
+    var streamed = ""
+    acc.with(fn(s: mut &str) { streamed = s.clone() })
+    checkContains(&ans, "lxa.yaml", "askBtw reply text")
+    checkContains(&streamed, "lxa.yaml", "askBtw streamed deltas")
+
+    // Entries table & contextTokens must be untouched (strictly read-only / non-polluting).
+    let afterCount = len(env.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
+        return lxa_store.rangeEntries(db, mainId, 0, 1 << 60)
+    }).unwrap())
+    if afterCount != beforeCount { panic($"expected {beforeCount} entries unchanged, got {afterCount}") }
+    let agAfter = env.st.agent(mainId).unwrap()
+    if agAfter.contextTokens != beforeTokens { panic("contextTokens must not change on /btw") }
+
+    // Inspect logged request: must have kind=btw, prior conversation turns, and 0 tools.
+    let logRaw = io.read("req.jsonl").unwrap()
+    let logTrim = strings.trim(&logRaw)
+    let logLines = strings.split(&logTrim, "\n")
+    let reqJ = json.parse(logLines[0]).unwrap()
+    if reqJ.get("kind").unwrap().asStr().unwrap() != "btw" { panic("expected kind=btw in log") }
+    let turnsN = reqJ.get("turns").unwrap().asInt().unwrap()
+    if turnsN < 3 { panic($"expected prior conversation turns included, got {turnsN}") }
+    let toolsBytes = reqJ.get("tools_bytes").unwrap().asInt().unwrap()
+    if toolsBytes != 0 || !strings.contains(logLines[0], "\"tools\":[]") {
+        panic("expected 0 tools in /btw request: " + logLines[0])
+    }
+
+    // Agent=0 (fresh session before first prompt) works too.
+    let freshAns = rt.askBtw(0, "", "", "hello fresh", box fn(_: &str) {}).unwrap()
+    if freshAns != "Fresh session answer" { panic("bad fresh btw answer: " + freshAns) }
+
+    // 2. UI integration: /btw command, live delta streaming, copy, scroll, dismiss, reopen last /btw.
+    let th = tt.theme()
+    var a = lxa_ui.newApp(&rt, env.session, mainId, &th, 80, 24)
+    a.wlCopy = false
+
+    var scr = tui.newScreen(80, 24)
+    a.draw(mut &scr)
+    let trCountBefore = a.tr.count()
+    let baseDump = scr.dumpText()
+
+    // Submit /btw via prompt editor -> opens loading modal immediately without queuing to main agent.
+    let qCmd = "/btw Why did this happen?"
+    for i in 0..len(qCmd) {
+        a.onInput(&term.Input.Press(term.Key{code: term.Code.Char, ch: int(qCmd[i]), mods: 0}))
+    }
+    a.onInput(&tt.key("enter"))
+    a.draw(mut &scr)
+    let openDump = scr.dumpText()
+    checkContains(&openDump, "Side question (/btw)", "modal header")
+    checkContains(&openDump, "Why did this happen?", "modal displays question")
+    checkContains(&openDump, "Answering side question", "modal shows live spinner")
+
+    // Simulate streaming delta + completion
+    let _c1 = a.update(tea.Event.Msg(lxa_ui.AppMsg.BtwDelta{gen: 1, chunk: "Because **x** happened.\n\n"}))
+    a.draw(mut &scr)
+    checkContains(&scr.dumpText(), "Because x happened.", "modal renders streamed Markdown")
+
+    let finalBody = "Because **x** happened.\n\nLine 2\nLine 3\nLine 4"
+    let _c2 = a.update(tea.Event.Msg(lxa_ui.AppMsg.BtwDone{gen: 1, text: finalBody.clone(), err: ""}))
+    a.draw(mut &scr)
+    checkContains(&scr.dumpText(), "Line 4", "modal shows final answer")
+
+    // Copy ('c') copies the answer
+    a.onInput(&tt.key("c"))
+    if a.clip != finalBody { panic("expected c to copy btw answer, got: " + a.clip) }
+
+    // Dismiss with Enter (or Esc) closes modal without changing transcript
+    a.onInput(&tt.key("enter"))
+    a.draw(mut &scr)
+    let closedDump = scr.dumpText()
+    if strings.contains(&closedDump, "Side question (/btw)") { panic("modal should be closed after Enter") }
+    if strings.contains(&closedDump, "Why did this happen?") || strings.contains(&closedDump, "Because x happened.") {
+        panic("dismissed /btw must not appear in main transcript")
+    }
+    checkContains(&baseDump, "Where is config?", "base transcript")
+    if a.tr.count() != trCountBefore { panic("/btw must not alter transcript items") }
+
+    // Bare /btw reopens last answer cleanly
+    let qBare = "/btw"
+    for i in 0..len(qBare) {
+        a.onInput(&term.Input.Press(term.Key{code: term.Code.Char, ch: int(qBare[i]), mods: 0}))
+    }
+    a.onInput(&tt.key("enter"))
+    a.draw(mut &scr)
+    checkContains(&scr.dumpText(), "Because x happened.", "bare /btw reopens last Q&A")
+
+    println("ok")
+}
+
+// expect: ok

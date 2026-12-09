@@ -1281,6 +1281,137 @@ pub fn (rt: &Runtime) complete(agent: int, model: &str, thinking: &str, system: 
     return Ok(text)
 }
 
+const BTW_SYSTEM_NOTE = "\n\n[Side Question Mode (/btw)]\nAnswer the user's side question concisely and directly using ONLY the conversation context so far. You have no tools in /btw mode — do not claim to run commands or modify files. This exchange is ephemeral and will not be saved to the conversation history."
+
+fn btwSystemPrompt(base: &str): str {
+    return if len(strings.trim(base)) > 0 { base + BTW_SYSTEM_NOTE } else { strings.trim(BTW_SYSTEM_NOTE) }
+}
+
+fn appendBtwQuestion(turns: mut &[]lxa_core.Turn, question: &str) {
+    let q = strings.trim(question)
+    if len(turns) > 0 && turns[len(turns) - 1].role == lxa_core.Role.User {
+        // Keep strict User/Assistant alternation when the last stored entry is User/ToolResult.
+        let last = mut &turns[len(turns) - 1]
+        append(mut &last.parts, lxa_core.Part.Text("\n\n[/btw side question]: " + q))
+        return
+    }
+    append(mut &turns, lxa_core.Turn{role: lxa_core.Role.User, parts: [lxa_core.Part.Text(q)]})
+}
+
+fn formatBtwAcpPrompt(turns: &[]lxa_core.Turn, question: &str): str {
+    var hist = ""
+    for t in turns {
+        let who = if t.role == lxa_core.Role.User { "User" } else { "Assistant" }
+        var body = ""
+        for p in &t.parts {
+            match p {
+                lxa_core.Part.Text(s) { if len(s) > 0 { body += s + "\n" } }
+                lxa_core.Part.Message(_, s) { if len(s) > 0 { body += s + "\n" } }
+                lxa_core.Part.ToolCall(_, name, _, _) { body += $"[called tool: {name}]\n" }
+                lxa_core.Part.ToolResult(_, out, isErr) {
+                    let tag = if isErr { "tool error" } else { "tool output" }
+                    let snippet = if len(out) > 600 { out[0..600] + "…" } else { out.clone() }
+                    body += $"[{tag}: {snippet}]\n"
+                }
+                else {}
+            }
+        }
+        let tb = strings.trim(&body)
+        if len(tb) > 0 { hist += who + ":\n" + tb + "\n\n" }
+    }
+    if len(hist) > 16000 { hist = "…(earlier context omitted)…\n\n" + hist[len(hist) - 16000..] }
+    if len(hist) == 0 { return question.clone() }
+    return "Conversation context so far:\n\n" + hist + "---\nSide question (/btw): " + strings.trim(question)
+}
+
+fn (rt: &Runtime) runBtw(agent: int, res: &lxa_config.Resolved, a: &lxa_store.Agent, baseSys: &str,
+        turns: mut &[]lxa_core.Turn, q: &str, onDelta: box fn(&str)): Result[str, str] {
+    let btwSys = btwSystemPrompt(baseSys)
+    if res.api == "acp" && len(rt.options().script) == 0 {
+        let prompt = formatBtwAcpPrompt(turns, q)
+        let r = try rt.completeAcp(agent, res, &btwSys, &prompt)
+        if len(r) > 0 { onDelta(&r) }
+        return Ok(r)
+    }
+    appendBtwQuestion(turns, q)
+    let prov = try rt.provider(res, a, false)
+    if lxa_log.enabled() { lxa_log.log("agent", &($"btw start agent={agent} model={res.model} turns={len(turns)}")) }
+    var streamed = ""
+    let repRes = prov.stream(&res.model, &btwSys, replace(turns, []), &[], &res.params, fn(ev: &lxa_core.StreamEvent) {
+        match ev {
+            lxa_core.StreamEvent.TextDelta(d) {
+                streamed += d
+                onDelta(d)
+            }
+            else {}
+        }
+    })
+    if repRes.isErr() {
+        let e = repRes.unwrapErr()
+        if lxa_log.enabled() { lxa_log.log("agent", &($"btw err agent={agent} status={e.status} msg={e.msg}")) }
+        return Err(e.msg.clone())
+    }
+    let reply = repRes.unwrap()
+    if agent > 0 {
+        let u = reply.usage
+        let cost = costOf(res, &u)
+        let _u = rt.store.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+            return lxa_store.addSideUsage(db, agent, u, cost)
+        })
+    }
+    var text = ""
+    for p in &reply.parts {
+        match p {
+            lxa_core.Part.Text(t) { text += t }
+            else {}
+        }
+    }
+    if len(text) == 0 { text = streamed }
+    return Ok(text)
+}
+
+// Ephemeral /btw side question against agent's conversation context so far:
+// strictly read-only (never appends to transcript entries, no tools), with usage
+// accounted under side_usage when agent > 0.
+pub fn (rt: &Runtime) askBtw(agent: int, modelHint: &str, thinkingHint: &str, question: &str,
+        onDelta: box fn(&str)): Result[str, str] {
+    let q = strings.trim(question)
+    if len(q) == 0 { return Err("empty question") }
+    if agent > 0 {
+        let su = try rt.setup(agent)
+        var res = su.res.clone()
+        if len(strings.trim(modelHint)) > 0 || len(strings.trim(thinkingHint)) > 0 {
+            let mRef = if len(strings.trim(modelHint)) > 0 { modelHint.clone() } else { su.a.model.clone() }
+            let tLvl = if len(strings.trim(thinkingHint)) > 0 { thinkingHint.clone() } else { su.res.thinking.clone() }
+            res = try su.cfg.resolve(&mRef, &su.rec.params, &tLvl)
+        }
+        var v = match rt.store.use(fn(db: &sqlite.Db): Result[lxa_compact.View, lxa_store.Error] {
+            return lxa_compact.view(db, agent, &su.rec.system, res.preserve, 0)
+        }) {
+            Ok(vw) { vw }
+            Err(e) { return Err("store: " + e.toStr()) }
+        }
+        if lxa_attach.count(&v.turns, 0) > 0 {
+            var takes = res.images
+            if takes < 0 && len(rt.options().script) == 0 { takes = rt.advertised(&res).images }
+            lxa_attach.prepare(&rt.store, mut &v.turns, takes == 1, &res.model)
+        }
+        return rt.runBtw(agent, &res, &su.a, &su.rec.system, mut &v.turns, &q, onDelta)
+    }
+    let cfg = rt.config()
+    let mRef = if len(strings.trim(modelHint)) > 0 { modelHint.clone() } else { cfg.model.clone() }
+    if len(mRef) == 0 { return Err("no model configured") }
+    let res = try cfg.resolve(&mRef, &[], thinkingHint)
+    let a = lxa_store.Agent{
+        id: 0, session: 0, parent: 0, label: "build", def: "build", model: mRef.clone(), variant: "",
+        color: "", state: lxa_core.AgentState.Idle, segment: 0, parentCall: "", background: false,
+        baseAgent: 0, baseSeq: 0, contextTokens: 0, tokensIn: 0, tokensCached: 0, tokensOut: 0,
+        cost: Decimal.zero(), draft: "", promptTokens: 0, promptSeq: 0, replies: 0, definition: ""
+    }
+    var emptyTurns: []lxa_core.Turn = []
+    return rt.runBtw(0, &res, &a, "", mut &emptyTurns, &q, onDelta)
+}
+
 fn costOf(res: &lxa_config.Resolved, u: &lxa_core.Usage): Decimal {
     if res.price.isNone() { return Decimal.zero() }
     let p = res.price.unwrap()
@@ -4122,11 +4253,13 @@ fn (rt: &Runtime) completeAcp(agent: int, res: &lxa_config.Resolved, system: &st
                 sess.close()
                 match r {
                     Ok(tr) {
-                        let u = tr.usage
-                        let cost = costOf(res, &u)
-                        let _u = rt.store.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
-                            return lxa_store.addSideUsage(db, agent, u, cost)
-                        })
+                        if agent > 0 {
+                            let u = tr.usage
+                            let cost = costOf(res, &u)
+                            let _u = rt.store.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+                                return lxa_store.addSideUsage(db, agent, u, cost)
+                            })
+                        }
                         return Ok(tr.text)
                     }
                     Err(e) { return Err(e.msg) }
