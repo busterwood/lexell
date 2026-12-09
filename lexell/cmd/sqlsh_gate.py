@@ -746,6 +746,26 @@ fn main() {{
     sendDrop(mut &app, "tab")
     check(strings.contains(&app.editor.shown(), "processes"), "TUI tab completion failed: " + app.editor.shown())
 
+    // Run parking queries (exec pipe I/O + volatile watch_loadavg + LET) in TUI without parking inside Shared.with
+    let execSql = "LET t_exec = FROM exec('echo tui_exec_ok'); FROM t_exec"
+    var appExec = sqlsh_tui.newApp(tui.defaultTheme(true), sh.share(), &execSql, 110, 32, 1000)
+    appExec.draw(mut &scr)
+    let dExec = scr.dumpText()
+    check(strings.contains(&dExec, "tui_exec_ok"), "TUI exec query failed: " + dExec)
+
+    let watchSql = "FROM watch_loadavg(0.01, 2) SELECT sample_no"
+    var appWatch = sqlsh_tui.newApp(tui.defaultTheme(true), sh.share(), &watchSql, 110, 32, 1000)
+    appWatch.draw(mut &scr)
+    let dWatch = scr.dumpText()
+    check(strings.contains(&dWatch, "2 row(s)"), "TUI watch_loadavg failed: " + dWatch)
+
+    // Verify LET variable survived out of TUI back into Shared[Session]
+    var hasLet = false
+    sh.with(fn(s: mut &sqlsh_exec.Session) {{
+        hasLet = s.vars.has("t_exec")
+    }}, here())
+    check(hasLet, "TUI LET variable was not persisted back to session")
+
     // Quit ('ctrl+q') returns Cmd.Quit
     let qCmd = send(mut &app, "ctrl+q")
     let isQuit = match qCmd {{
