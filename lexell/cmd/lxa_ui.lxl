@@ -51,6 +51,8 @@ import "./lxa_db"
 import "fswatch"
 import "fs"
 import "proc"
+import "collections"
+import "./lxa_tools"
 
 // No bytes from the model for this long: the status line says so (7.5).
 const STALL_MS = 20000
@@ -164,8 +166,15 @@ pub type App = record {
     pub attached: []Attached         // images attached to the prompt being written, in order
     newThinking: str                 // the thinking level chosen for a new session ("" the model's default)
     pub mainDef: str                 // the main agent's definition (build, plan)
-    compMenu: w.PopupMenu
+    pub compMenu: w.PopupMenu
     compShut: str                    // the prompt text Esc closed the completion for
+    compMode: str                    // "", "/", "/model", or "@"
+    atCache: []lxa_tools.PathItem    // cached project files/dirs for @ completion
+    atIndexed: bool                  // whether atCache was populated for root
+    atStale: bool                    // whether a tool finished since atCache was built
+    atIndexedAt: int                 // a.now when atCache was built
+    atRecent: FastMap[str, int]      // selected @paths -> recency rank
+    atPickCount: int                 // monotonic counter for atRecent
     parents: FastMap[int, int]       // agent -> its parent (0 for the main agent)
     activities: FastMap[int, str]    // agent -> what it is doing now (live)
     shownActivities: FastMap[int, str] // agent -> debounced activity shown on screen
@@ -307,7 +316,8 @@ pub fn newApp(rt: &lxa_agent.Runtime, session: int, main: int, th: &tui.Theme, c
         cost: Decimal.zero(), root: o.root.clone(), agentDef: "build", newModel: "", titleSource: "",
         titleAsked: false, windowTitle: "lxa", clip: "", pendingClip: "", sel: tsel.new(), selIn: 0, clickX: -1, clickY: -1, wlCopy: true,
         switchTo: -1, stopping: false, switching: false, connectWaiting: false,
-        attached: [], newThinking: "", mainDef: "build", compMenu: w.newPopupMenu([]), compShut: "",
+        attached: [], newThinking: "", mainDef: "build", compMenu: w.newPopupMenu([]), compShut: "", compMode: "",
+        atCache: [], atIndexed: false, atStale: false, atIndexedAt: 0, atRecent: newFastMap(), atPickCount: 0,
         parents: newFastMap(), activities: newFastMap(), shownActivities: newFastMap(), activityAt: newFastMap(),
         startedAt: newFastMap(), doneAt: newFastMap(), taskSel: -1, undone: "", connGen: 0, zones: tui.newZones(),
         activeDb: "", adhocGrids: [],
@@ -690,6 +700,7 @@ fn (a: mut &App) onEvent(e: &lxa_core.Event): tea.Cmd[AppMsg] {
             if agent == a.focus { a.tr.setCallStatus(call, "running") }
         }
         lxa_core.Event.ToolFinished(agent, call, ok, _) {
+            a.atStale = true
             if agent == a.focus { a.tr.setCallStatus(call, if ok { "done" } else { "failed" }) }
         }
         lxa_core.Event.UsageAdded(agent, _) { a.refreshModel() }
@@ -893,6 +904,12 @@ fn (a: mut &App) onInput1(input: &term.Input): tea.Cmd[AppMsg] {
         }
         term.Input.Focus(_) { return tea.Cmd.None }
         term.Input.Mouse(m) {
+            if !a.prompt.isSearching() {
+                match a.completionInput(input) {
+                    Some(c) { return c }
+                    None {}
+                }
+            }
             match a.selectMouse(m) {
                 Some(c) { return c }
                 None {}
@@ -2435,7 +2452,196 @@ pub fn (a: mut &App) reloadConfig() {
     }
 }
 
-// ---------------------------------------------------------------- / completion
+// ---------------------------------------------------------------- / and @ completion
+
+const AT_CACHE_TTL_MS = 5000
+const AT_INDEX_MAX = 8000
+const AT_INDEX_MS = 150
+const AT_MENU_MAX = 50
+
+type AtSpan = record {
+    start: int
+    end: int
+    query: str
+}
+
+type AtScored = record {
+    item: lxa_tools.PathItem
+    score: int
+}
+
+fn isAtWordSep(b: byte): bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// The @token ending at the cursor, when preceded by start of text, whitespace,
+// or an attachment/paste block; None otherwise.
+fn (a: &App) atMention(): Option[AtSpan] {
+    if !a.modals.isEmpty() { return None }
+    let raw = a.prompt.rawText()
+    let cur = a.prompt.cursorAt()
+    if cur <= 0 || cur > len(raw) { return None }
+    var i = cur - 1
+    while i >= 0 {
+        let b = raw[i]
+        if isAtWordSep(b) { return None }
+        if b == '@' {
+            let okStart = i == 0 || isAtWordSep(raw[i - 1]) ||
+                (i >= 4 && raw[i - 4] == byte(0xf3) && raw[i - 3] >= byte(0xb0))
+            if !okStart { return None }
+            return Some(AtSpan{start: i, end: cur, query: raw[i + 1..cur].clone()})
+        }
+        i -= 1
+    }
+    return None
+}
+
+fn splitLineSuffix(q: &str): []str {
+    for i in 0..len(q) {
+        if q[i] == '#' || q[i] == ':' {
+            return [q[0..i].clone(), q[i..len(q)].clone()]
+        }
+    }
+    return [q.clone(), ""]
+}
+
+fn (a: mut &App) ensureAtCache() {
+    let expired = a.atIndexed && a.now > 0 && a.atIndexedAt > 0 && a.now - a.atIndexedAt >= AT_CACHE_TTL_MS
+    if !a.atIndexed || a.atStale || expired {
+        a.atCache = lxa_tools.listProjectPaths(&a.root, AT_INDEX_MAX, AT_INDEX_MS)
+        a.atIndexed = true
+        a.atStale = false
+        a.atIndexedAt = a.now
+    }
+}
+
+fn (a: &App) probeAtDir(baseQuery: &str): []lxa_tools.PathItem {
+    if len(baseQuery) == 0 { return [] }
+    let slash = strings.lastIndexOfByte(baseQuery, '/')
+    let hasDot = baseQuery[0] == '.' || strings.contains(baseQuery, "/.")
+    if slash < 0 && !hasDot { return [] }
+    let relDir = if slash >= 0 { baseQuery[0..slash].clone() } else { "" }
+    if strings.startsWith(&relDir, "/") || relDir == ".." || strings.startsWith(&relDir, "../") ||
+       strings.contains(&relDir, "/../") || strings.endsWith(&relDir, "/..") {
+        return []
+    }
+    let seg = if slash >= 0 { baseQuery[slash + 1..len(baseQuery)].clone() } else { baseQuery.clone() }
+    let hidden = (len(seg) > 0 && seg[0] == '.') || strings.startsWith(&relDir, ".") || strings.contains(&relDir, "/.")
+    return lxa_tools.listDirPaths(&a.root, &relDir, hidden)
+}
+
+fn scoreAtCandidate(c: &lxa_tools.PathItem, baseQuery: &str, hasSlash: bool, dirPrefix: bool,
+                    recent: &FastMap[str, int]): int {
+    let displayPath = if c.isDir { c.path + "/" } else { c.path.clone() }
+    var sc = 0
+    if len(baseQuery) == 0 {
+        sc = 100 - c.depth * 10
+        if sc < 1 { sc = 1 }
+        if !c.isDir { sc += 2 }
+    } else {
+        if dirPrefix && displayPath == baseQuery { return 0 }
+        let sFull = w.fuzzyScore(baseQuery, &displayPath)
+        if sFull <= 0 { return 0 }
+        let sl = strings.lastIndexOfByte(&c.path, '/')
+        let baseName: &str = if sl >= 0 { c.path[sl + 1..] } else { &c.path }
+        let sBase = if !hasSlash { w.fuzzyScore(baseQuery, baseName) } else { 0 }
+        sc = sFull + sBase * 2
+        if baseName == baseQuery || displayPath == baseQuery || c.path == baseQuery { sc += 200 }
+        if strings.startsWith(&displayPath, baseQuery) { sc += 60 }
+        if !hasSlash && strings.startsWith(baseName, baseQuery) { sc += 50 }
+        if dirPrefix && strings.startsWith(&displayPath, baseQuery) && len(displayPath) > len(baseQuery) {
+            sc += 120 - c.depth * 5
+        }
+        if !c.isDir { sc += 4 }
+        sc -= c.depth * 3
+        if sc < 1 { sc = 1 }
+    }
+    let rec = recent.getOr(&displayPath, 0)
+    if rec > 0 { sc += 15 + (if rec > 20 { 20 } else { rec }) }
+    return sc
+}
+
+fn (a: mut &App) atCompletionItems(span: &AtSpan): []w.MenuItem {
+    let parts = splitLineSuffix(&span.query)
+    let baseQuery = &parts[0]
+    let suffix = &parts[1]
+    a.ensureAtCache()
+    let extra = a.probeAtDir(baseQuery)
+    var scored: []AtScored = []
+    let hasSlash = strings.contains(baseQuery, "/")
+    let dirPrefix = strings.endsWith(baseQuery, "/")
+    for c in &a.atCache {
+        let sc = scoreAtCandidate(c, baseQuery, hasSlash, dirPrefix, &a.atRecent)
+        if sc > 0 { append(mut &scored, AtScored{item: c.clone(), score: sc}) }
+    }
+    for it in &extra {
+        var seen = false
+        for c in &a.atCache {
+            if c.path == it.path && c.isDir == it.isDir {
+                seen = true
+                break
+            }
+        }
+        if seen { continue }
+        let sc = scoreAtCandidate(it, baseQuery, hasSlash, dirPrefix, &a.atRecent)
+        if sc > 0 { append(mut &scored, AtScored{item: it.clone(), score: sc}) }
+    }
+    collections.sortBy(mut &scored, fn(x: &AtScored, y: &AtScored): int {
+        if x.score != y.score { return if x.score > y.score { -1 } else { 1 } }
+        if x.item.depth != y.item.depth { return if x.item.depth < y.item.depth { -1 } else { 1 } }
+        if len(x.item.path) != len(y.item.path) { return if len(x.item.path) < len(y.item.path) { -1 } else { 1 } }
+        return if x.item.path < y.item.path { -1 } else if x.item.path > y.item.path { 1 } else { 0 }
+    })
+    var out: []w.MenuItem = []
+    let limit = if len(scored) < AT_MENU_MAX { len(scored) } else { AT_MENU_MAX }
+    for i in 0..limit {
+        let it = &scored[i].item
+        let base = if it.isDir { it.path + "/" } else { it.path.clone() }
+        let val = if !it.isDir && len(suffix) > 0 { base + suffix } else { base }
+        append(mut &out, w.MenuItem{label: val.clone(), detail: "", value: val})
+    }
+    return out
+}
+
+type ModelScored = record {
+    opt: w.SelectOption
+    score: int
+}
+
+fn (a: &App) modelCompletions(val: &str): []w.MenuItem {
+    if !a.modals.isEmpty() || val == a.compShut { return [] }
+    if !strings.startsWith(val, "/model ") || strings.contains(val, "\n") { return [] }
+    let query = strings.trim(&val[7..len(val)])
+    if len(query) == 0 { return [] }
+    let opts = a.buildModelOptions()
+    var scored: []ModelScored = []
+    for o in &opts {
+        let sRef = w.fuzzyScore(query, &o.value)
+        let sTitle = w.fuzzyScore(query, &o.title)
+        let sCat = w.fuzzyScore(query, &o.category)
+        if sRef <= 0 && sTitle <= 0 && sCat <= 0 { continue }
+        var sc = sRef * 2 + sTitle * 2 + sCat
+        if o.value == query || o.title == query { sc += 200 }
+        if strings.startsWith(&o.value, query) { sc += 60 }
+        if strings.startsWith(&o.title, query) { sc += 40 }
+        append(mut &scored, ModelScored{opt: o.clone(), score: sc})
+    }
+    collections.sortBy(mut &scored, fn(x: &ModelScored, y: &ModelScored): int {
+        if x.score != y.score { return if x.score > y.score { -1 } else { 1 } }
+        return if len(x.opt.value) < len(y.opt.value) { -1 } else if len(x.opt.value) > len(y.opt.value) { 1 } else { 0 }
+    })
+    if len(scored) == 1 && scored[0].opt.value == query { return [] }
+    var out: []w.MenuItem = []
+    let limit = if len(scored) < AT_MENU_MAX { len(scored) } else { AT_MENU_MAX }
+    for i in 0..limit {
+        let o = &scored[i].opt
+        let sl = strings.lastIndexOfByte(&o.value, '/')
+        let modelId: &str = if sl >= 0 { o.value[sl + 1..] } else { &o.value }
+        let label = if len(o.title) > 0 && o.title != modelId { o.value + "  (" + o.title + ")" } else { o.value.clone() }
+        append(mut &out, w.MenuItem{label: label, detail: "", value: o.value.clone()})
+    }
+    return out
+}
 
 // The commands the prompt's text starts, while it is a lone "/word".
 pub fn (a: &App) completions(): []int {
@@ -2453,16 +2659,34 @@ pub fn (a: &App) completions(): []int {
 }
 
 fn (a: mut &App) syncCompletions() {
-    let cs = a.completions()
+    let val = a.prompt.value()
+    if len(a.compShut) > 0 && val != a.compShut { a.compShut = "" }
     var items: []w.MenuItem = []
+    var mode = ""
+    let cs = a.completions()
     if len(cs) > 0 {
+        mode = "/"
         let cmds = a.cmdList()
         for ci in cs {
             let c = &cmds[ci]
             let label = "/" + c[0] + (if len(c[1]) > 0 { " " + c[1] } else { "" })
             append(mut &items, w.MenuItem{label: label, detail: c[2].clone(), value: c[0].clone()})
         }
+    } else {
+        items = a.modelCompletions(&val)
+        if len(items) > 0 {
+            mode = "/model"
+        } else if val != a.compShut {
+            match a.atMention() {
+                Some(sp) {
+                    items = a.atCompletionItems(&sp)
+                    if len(items) > 0 { mode = "@" }
+                }
+                None {}
+            }
+        }
     }
+    a.compMode = mode
     let prev = a.compMenu.selected
     a.compMenu.setItems(items)
     if prev < len(a.compMenu.items) { a.compMenu.selected = prev }
@@ -2477,10 +2701,49 @@ fn (a: mut &App) completionInput(input: &term.Input): Option[tea.Cmd[AppMsg]] {
         w.MenuEvent.Moved(_) { return Some(tea.Cmd.None) }
         w.MenuEvent.Closed {
             a.compShut = a.prompt.value()
+            a.compMode = ""
+            a.compMenu.setItems([])
             return Some(tea.Cmd.None)
         }
         w.MenuEvent.Chosen(val, viaTab) {
             a.compMenu.selected = 0
+            a.compShut = ""
+            if a.compMode == "@" {
+                match a.atMention() {
+                    Some(sp) {
+                        let isDir = strings.endsWith(&val, "/")
+                        if isDir && viaTab {
+                            let _e = a.prompt.replaceSpan(sp.start, sp.end, &("@" + val))
+                            a.syncCompletions()
+                            return Some(tea.Cmd.None)
+                        }
+                        a.atPickCount += 1
+                        a.atRecent.put(val.clone(), a.atPickCount)
+                        let raw = a.prompt.rawText()
+                        let hasSpace = sp.end < len(raw) && raw[sp.end] == ' '
+                        let rep = "@" + val + (if hasSpace { "" } else { " " })
+                        let _e = a.prompt.replaceSpan(sp.start, sp.end, &rep)
+                        if hasSpace { a.prompt.setCursor(a.prompt.cursorAt() + 1) }
+                    }
+                    None {}
+                }
+                a.compMode = ""
+                a.compMenu.setItems([])
+                return Some(tea.Cmd.None)
+            }
+            if a.compMode == "/model" {
+                a.compMode = ""
+                a.compMenu.setItems([])
+                if viaTab {
+                    a.prompt.setText(&("/model " + val))
+                    return Some(tea.Cmd.None)
+                }
+                a.prompt.setText("")
+                a.setModel(&val)
+                return Some(tea.Cmd.None)
+            }
+            a.compMode = ""
+            a.compMenu.setItems([])
             let cmds = a.cmdList()
             for c in &cmds {
                 if &c[0] == &val {
@@ -3502,7 +3765,8 @@ pub fn (a: mut &App) draw(scr: mut &tui.Screen) {
     a.drawTasks(scr, tasksArea, &tasks)
     a.drawStatus(scr, status, color)
     a.syncCompletions()
-    a.compMenu.drawAbove(scr, box, 8, 64, &th)
+    let menuW = if a.compMode == "/" { 64 } else { 76 }
+    a.compMenu.drawAbove(scr, box, 8, menuW, &th)
 
     if (a.diagramOpen || a.imageOpen) && a.modals.isEmpty() {
         if a.termCaps.kitty { scr.addOverlay(&tui_gfx.kittyDeleteAll()) }

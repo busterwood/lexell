@@ -278,6 +278,15 @@ expect-line 0 Plan the work
 expect-text plan · m2 · low
 key tab
 expect-text build · m2 · low
+type /model Two
+expect-text test/m2  (Model Two)
+key esc
+expect-no-text test/m2  (Model Two)
+key ctrl+u
+type /model m
+expect-text test/m
+key enter
+expect-text build · m · low
 # /help lists the commands; Enter on one that takes words puts it in the prompt.
 type /he
 key enter
@@ -286,6 +295,31 @@ expect-text add a provider
 snap help
 key esc
 expect-no-text add a provider
+key ctrl+c
+key ctrl+c
+expect-exit 0
+expect-modes-reset
+"""])
+
+
+# T-UI-52: @ file name autocomplete (fuzzy filter, Tab drills into a directory,
+# Enter completes the file and keeps typing/sending working).
+CASES["at-complete"] = ({"agents": {"build": [{"text": "Read src/sub/app.lxl."}]}}, [START + """
+run $DIR/run.sh
+wait-idle
+shell mkdir -p $DIR/proj/src/sub && echo x > $DIR/proj/src/sub/app.lxl && echo '*.tmp' > $DIR/proj/.gitignore && echo x > $DIR/proj/junk.tmp
+type explain @src
+expect-text src/
+expect-no-text junk.tmp
+snap at-dir
+key tab
+expect-text src/sub/
+key down
+key enter
+expect-text explain @src/sub/app.lxl
+key enter
+expect-text Read src/sub/app.lxl.
+wait-idle 8000
 key ctrl+c
 key ctrl+c
 expect-exit 0
