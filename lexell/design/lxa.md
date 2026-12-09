@@ -1165,9 +1165,14 @@ reports render directly in Lexell without requiring external diagram tools (`tui
     and reset with `↑↓←→` pan, `[/]` switches diagrams, `c` copies source, `o` exports/opens
     SVG). On Kitty/Konsole/Ghostty, Sixel, and TrueColor terminals, images display cleanly
     without stretching.
-  - Prompt screenshot attachments, `read`-tool images, and local Markdown `![alt](path)`
-    images show compact TrueColor `"▀"` inline thumbnails and `[image]` badges in both
-    summary and detailed views; clicking opens full-screen `ImageModal` (`/image`, `Alt+I`).
+  - Prompt screenshot attachments, `read`-tool images, `render_diagram` outputs, and local
+    Markdown `![alt](path)` images show compact TrueColor `"▀"` inline thumbnails and
+    `[image]` badges in both summary and detailed views; clicking opens full-screen
+    `ImageModal` (`/image`, `Alt+I`).
+- **`render_diagram` documentation export tool:** Allows agents to render any supported
+  Mermaid diagram or inline `<svg>` markup directly to a `.png` or `.svg` file (`dark` or
+  `light` theme, configurable `width`/`height`, external-directory permission checks,
+  timeline/undo effect tracking, and automatic `Part.Image` attachment on PNG exports).
 
 All 17 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixel renderer
 (displayed inline in Kitty, Ghostty, and Konsole chat transcripts and full-screen in `/diagram` / `Alt+D`):

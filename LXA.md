@@ -182,6 +182,11 @@ render directly in pure Lexell with no external tools required, across **17 Merm
   pressing `Alt+D` opens the full-screen viewer with zoom (`+`/`-`/`0`), panning
   (`↑↓←→`), switching between diagrams (`[/]`), `Tab` mode cycling (Kitty/Sixel/half-block
   graphic, Unicode, or source), copy (`c`), and SVG export (`o`).
+- **Saving images for documentation (`render_diagram`):** Models can call
+  `render_diagram` (`path`, `source`, optional `theme` `"dark"`/`"light"`, `width`,
+  `height`) to render any supported Mermaid diagram or `<svg>` markup directly to a
+  `.png` or `.svg` file in the project, attaching the PNG preview back for self-inspection
+  and `[image]` display in the transcript.
 
 ![The lxa chat view in a Kitty-graphics terminal showing an inline flowchart and xychart-beta chart rendered directly as TrueType pixel graphics inside the transcript](lexell/docs/lxa/lxa-diagrams.png)
 

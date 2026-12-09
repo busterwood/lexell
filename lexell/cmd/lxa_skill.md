@@ -326,7 +326,7 @@ each bug you find with the file, the line, and why it is wrong. Change nothing.
 
 - `tools` lists the tools the agent may use (words, or a list). Without it, a primary
   agent gets every tool and a subagent every tool but task, agents and stop.
-  The tools are: read write edit glob grep list bash bash_output
+  The tools are: read write edit render_diagram glob grep list bash bash_output
   bash_stop plan task send wait agents stop history_search history_read skill
   db_open db_query db_close db_status.
 - A file named after a built-in agent (build, general, explore) replaces its
