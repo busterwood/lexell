@@ -62,7 +62,7 @@ providers:
         thinking: { style: qwen, default: high, preserve: true }
         images: true                    # it takes images (Ctrl+V, read of a .png). Left
                                         # out, lxa takes what the server advertises
-        variants:                       # parameter presets, picked as model:variant
+        variants:                       # named presets: model:variant, /variant, or Ctrl+T cycles
           coding: {}
           general: { temperature: 1.0, presence_penalty: 1.5 }
 
@@ -130,7 +130,11 @@ Rules:
   server. A `context` larger than the server takes makes long sessions fail. Give
   `output` and `price` when known.
 - `params` (provider, model, variant, agent) are merged in that order and passed to the
-  request as they are; `temperature`, `top_p`, `top_k` and `max_tokens` are checked.
+  request as they are; `temperature`, `top_p`, `top_k` and `max_tokens` are checked. Each
+  variant can set any request parameters (such as `reasoning_effort`, `temperature`, or
+  `chat_template_kwargs`), overriding the model's default `thinking` settings unless an
+  explicit `/thinking` or `--thinking` level is in force; `Ctrl+T` cycles through a
+  model's variants (`default` then each variant in order) and `/variant` opens a picker.
 - `thinking.style` says how lxa's levels (off, low, medium, high, xhigh) become request
   parameters: `effort` (reasoning_effort: OpenAI and most servers), `deepseek`, `qwen`
   (on or off through chat_template_kwargs), `responses`, or `none`. `default` is the
@@ -369,5 +373,5 @@ Explain $ARGUMENTS: what it is for, its main parts, and how the rest of the code
 ## Checking
 
 - `lxa config check` reports unknown keys, bad values, missing `ca_file` paths, and `{ env / file / command }` keys it cannot find (including under enabled `mcp:` and `databases:` entries).
-- After adding a provider, the model picker (`/model`) lists its models.
+- After adding a provider, the model picker (`/model`) lists its models; `/variant` (or `Ctrl+T`) picks or cycles a model's variants.
 - A new agent, skill or command is there at the next prompt; no restart is needed.

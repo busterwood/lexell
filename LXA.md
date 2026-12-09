@@ -362,9 +362,10 @@ In the session, the most-used keys are:
 | drag, double-click, triple-click | select text, a word or a line; it is copied when you let go |
 | Down, then Enter | open a running subagent's view or a job's output; Esc on an empty prompt goes back |
 | Tab | the next primary agent (build, plan) |
+| Ctrl+T | cycle the model's named variants (`default` → each variant) |
 | Ctrl+C twice | quit; everything resumes with `lxa -c` |
 
-Type `/` for the commands: `/new`, `/resume`, `/model`, `/connect`, `/thinking`,
+Type `/` for the commands: `/new`, `/resume`, `/model`, `/variant`, `/connect`, `/thinking`,
 `/agent`, `/prompt`, `/copy`, `/save`, `/compact`, `/stop`, `/title`, `/rename`, `/undo`,
 `/redo`, `/timeline`, `/details`, `/grid`, `/db`, `/sql`, `/d`, `/dt`, `/dv`, `/di`, `/ds`, `/df`, `/dn`, `/du`, `/l`, `/help` and `/quit`.
 
