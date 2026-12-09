@@ -161,6 +161,58 @@ Connections are **read-only by default** (`read_only: true`) and managed explici
 
 ![The detailed view of a database query: db_open shows the connection's SQL syntax, read-only mode, and description; db_query renders the orders result table with box-drawing borders, right-aligned numbers, and italic NULL; db_close closes the connection](lexell/docs/lxa/lxa-database.png)
 
+### Diagrams rendered right in the terminal
+
+Mermaid code fences in replies, interim tool turns, and subagent reports render
+directly in pure Lexell with no external tools required, across **13 diagram types**:
+`flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`), `sequenceDiagram`,
+`stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, `gantt`,
+`gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, and
+`xychart` / `xychart-beta`.
+
+- **Inline Kitty graphics:** On terminals with Kitty graphics support (Kitty, Ghostty,
+  Konsole), committed diagrams appear inline inside the chat transcript as high-DPI
+  pixel graphics rendered in pure Lexell with anti-aliased vectors (`tui_gfx`) and a
+  TrueType font rasterizer (`tui_ttf`), scrolling cleanly and hiding behind dialogs or
+  selections. While streaming, and on terminals without Kitty graphics (such as GNOME
+  Terminal 43), diagrams render with coloured Unicode box-drawing characters.
+- **Full-screen viewer (`Alt+D`, `/diagram`, or click):** Clicking an inline diagram or
+  pressing `Alt+D` opens the full-screen viewer with zoom (`+`/`-`/`0`), panning
+  (`↑↓←→`), switching between diagrams (`[/]`), `Tab` mode cycling (Kitty/Sixel/half-block
+  graphic, Unicode, or source), copy (`c`), and SVG export (`o`).
+
+![The lxa chat view in a Kitty-graphics terminal showing an inline flowchart and xychart-beta chart rendered directly as TrueType pixel graphics inside the transcript](lexell/docs/lxa/lxa-diagrams.png)
+
+![The full-screen diagram viewer opened with Alt+D on the xychart, showing the 100% zoom toolbar, Kitty pixel dimensions, and navigation hints](lexell/docs/lxa/lxa-diagram-viewer.png)
+
+All 13 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel renderer:
+
+![Mermaid Flowchart rendered with lxa Kitty graphics](lexell/design/images/mermaid-flowchart.png)
+
+![Mermaid Sequence diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-sequence.png)
+
+![Mermaid State diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-state.png)
+
+![Mermaid Class diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-class.png)
+
+![Mermaid ER diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-er.png)
+
+![Mermaid Pie donut chart rendered with lxa Kitty graphics](lexell/design/images/mermaid-pie.png)
+
+![Mermaid Gantt chart rendered with lxa Kitty graphics](lexell/design/images/mermaid-gantt.png)
+
+![Mermaid Git graph rendered with lxa Kitty graphics](lexell/design/images/mermaid-git.png)
+
+![Mermaid Mindmap rendered with lxa Kitty graphics](lexell/design/images/mermaid-mindmap.png)
+
+![Mermaid Timeline rendered with lxa Kitty graphics](lexell/design/images/mermaid-timeline.png)
+
+![Mermaid Quadrant chart rendered with lxa Kitty graphics](lexell/design/images/mermaid-quadrant.png)
+
+![Mermaid User journey rendered with lxa Kitty graphics](lexell/design/images/mermaid-journey.png)
+
+![Mermaid XY chart rendered with lxa Kitty graphics](lexell/design/images/mermaid-xychart.png)
+
 ### Kind to local models
 
 On a local model, the wait before the first token can be long. lxa is built to make it
@@ -356,6 +408,8 @@ In the session, the most-used keys are:
 | Esc Esc | interrupt the agent |
 | Ctrl+O | summary or detailed view |
 | Alt+G | toggle the full-screen query results cell grid |
+| Alt+D | open the full-screen Mermaid diagram viewer |
+| Alt+I | open the full-screen image viewer |
 | Ctrl+P | the command palette |
 | Ctrl+B | move the command the agent waits on to the background |
 | Ctrl+V | paste: an image on the clipboard is attached, text is pasted |
@@ -367,7 +421,7 @@ In the session, the most-used keys are:
 
 Type `/` for the commands: `/new`, `/resume`, `/model`, `/variant`, `/connect`, `/thinking`,
 `/agent`, `/prompt`, `/copy`, `/save`, `/compact`, `/stop`, `/title`, `/rename`, `/undo`,
-`/redo`, `/timeline`, `/details`, `/grid`, `/db`, `/sql`, `/d`, `/dt`, `/dv`, `/di`, `/ds`, `/df`, `/dn`, `/du`, `/l`, `/help` and `/quit`.
+`/redo`, `/timeline`, `/details`, `/diagram`, `/image`, `/btw`, `/mcp`, `/theme`, `/grid`, `/db`, `/sql`, `/d`, `/dt`, `/dv`, `/di`, `/ds`, `/df`, `/dn`, `/du`, `/l`, `/help` and `/quit`.
 
 ## How it is built
 
