@@ -1139,10 +1139,11 @@ Mermaid code fences in replies, interim tool-turn replies, and subagent reports 
 directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
 `tui_ttf.lxl`, `tui_gfx.lxl`):
 
-- **Supported Mermaid types (13):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
+- **Supported Mermaid types (15):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
   `sequenceDiagram`, `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`,
-  `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, and
-  `xychart` / `xychart-beta`.
+  `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`,
+  `xychart` / `xychart-beta`, `architecture` / `architecture-beta`, and
+  `block` / `block-beta`.
 - **Chat transcript rendering:**
   - On terminals with **Kitty graphics** support (Kitty, Ghostty, Konsole), committed
     Mermaid diagrams render inline as crisp pixel graphics over reserved transcript cells,
@@ -1163,7 +1164,7 @@ directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
     images show compact TrueColor `"▀"` inline thumbnails and `[image]` badges in both
     summary and detailed views; clicking opens full-screen `ImageModal` (`/image`, `Alt+I`).
 
-All 13 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixel renderer
+All 15 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixel renderer
 (displayed inline in Kitty, Ghostty, and Konsole chat transcripts and full-screen in `/diagram` / `Alt+D`):
 
 ![Mermaid Flowchart rendered with lxa Kitty graphics](images/mermaid-flowchart.png)
@@ -1191,6 +1192,10 @@ All 13 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixe
 ![Mermaid User journey rendered with lxa Kitty graphics](images/mermaid-journey.png)
 
 ![Mermaid XY chart rendered with lxa Kitty graphics](images/mermaid-xychart.png)
+
+![Mermaid Architecture diagram rendered with lxa Kitty graphics](images/mermaid-architecture.png)
+
+![Mermaid Block diagram rendered with lxa Kitty graphics](images/mermaid-block.png)
 
 ## 8. Agents, tools and messages
 

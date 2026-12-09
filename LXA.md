@@ -164,11 +164,11 @@ Connections are **read-only by default** (`read_only: true`) and managed explici
 ### Diagrams rendered right in the terminal
 
 Mermaid code fences in replies, interim tool turns, and subagent reports render
-directly in pure Lexell with no external tools required, across **13 diagram types**:
+directly in pure Lexell with no external tools required, across **15 diagram types**:
 `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`), `sequenceDiagram`,
 `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, `gantt`,
-`gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, and
-`xychart` / `xychart-beta`.
+`gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, `xychart` / `xychart-beta`,
+`architecture` / `architecture-beta`, and `block` / `block-beta`.
 
 - **Inline Kitty graphics:** On terminals with Kitty graphics support (Kitty, Ghostty,
   Konsole), committed diagrams appear inline inside the chat transcript as high-DPI
@@ -185,7 +185,7 @@ directly in pure Lexell with no external tools required, across **13 diagram typ
 
 ![The full-screen diagram viewer opened with Alt+D on the xychart, showing the 100% zoom toolbar, Kitty pixel dimensions, and navigation hints](lexell/docs/lxa/lxa-diagram-viewer.png)
 
-All 13 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel renderer:
+All 15 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel renderer:
 
 ![Mermaid Flowchart rendered with lxa Kitty graphics](lexell/design/images/mermaid-flowchart.png)
 
@@ -212,6 +212,10 @@ All 13 supported Mermaid diagram types rendered by `lxa`'s Kitty-graphics pixel 
 ![Mermaid User journey rendered with lxa Kitty graphics](lexell/design/images/mermaid-journey.png)
 
 ![Mermaid XY chart rendered with lxa Kitty graphics](lexell/design/images/mermaid-xychart.png)
+
+![Mermaid Architecture diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-architecture.png)
+
+![Mermaid Block diagram rendered with lxa Kitty graphics](lexell/design/images/mermaid-block.png)
 
 ### Kind to local models
 
