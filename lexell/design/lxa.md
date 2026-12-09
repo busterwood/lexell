@@ -1163,25 +1163,34 @@ directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
     images show compact TrueColor `"▀"` inline thumbnails and `[image]` badges in both
     summary and detailed views; clicking opens full-screen `ImageModal` (`/image`, `Alt+I`).
 
-![Mermaid Flowchart rendered by lxa](images/mermaid-flowchart.png)
+All 13 supported Mermaid diagram types rendered with `lxa`'s Kitty-graphics pixel renderer
+(displayed inline in Kitty, Ghostty, and Konsole chat transcripts and full-screen in `/diagram` / `Alt+D`):
 
-![Mermaid Sequence diagram rendered by lxa](images/mermaid-sequence.png)
+![Mermaid Flowchart rendered with lxa Kitty graphics](images/mermaid-flowchart.png)
 
-![Mermaid Pie donut chart rendered by lxa](images/mermaid-pie.png)
+![Mermaid Sequence diagram rendered with lxa Kitty graphics](images/mermaid-sequence.png)
 
-![Mermaid Gantt chart rendered by lxa](images/mermaid-gantt.png)
+![Mermaid State diagram rendered with lxa Kitty graphics](images/mermaid-state.png)
 
-![Mermaid Git graph rendered by lxa](images/mermaid-git.png)
+![Mermaid Class diagram rendered with lxa Kitty graphics](images/mermaid-class.png)
 
-![Mermaid Mindmap rendered by lxa](images/mermaid-mindmap.png)
+![Mermaid ER diagram rendered with lxa Kitty graphics](images/mermaid-er.png)
 
-![Mermaid Timeline rendered by lxa](images/mermaid-timeline.png)
+![Mermaid Pie donut chart rendered with lxa Kitty graphics](images/mermaid-pie.png)
 
-![Mermaid Quadrant chart rendered by lxa](images/mermaid-quadrant.png)
+![Mermaid Gantt chart rendered with lxa Kitty graphics](images/mermaid-gantt.png)
 
-![Mermaid User journey rendered by lxa](images/mermaid-journey.png)
+![Mermaid Git graph rendered with lxa Kitty graphics](images/mermaid-git.png)
 
-![Mermaid XY chart rendered by lxa](images/mermaid-xychart.png)
+![Mermaid Mindmap rendered with lxa Kitty graphics](images/mermaid-mindmap.png)
+
+![Mermaid Timeline rendered with lxa Kitty graphics](images/mermaid-timeline.png)
+
+![Mermaid Quadrant chart rendered with lxa Kitty graphics](images/mermaid-quadrant.png)
+
+![Mermaid User journey rendered with lxa Kitty graphics](images/mermaid-journey.png)
+
+![Mermaid XY chart rendered with lxa Kitty graphics](images/mermaid-xychart.png)
 
 ## 8. Agents, tools and messages
 
