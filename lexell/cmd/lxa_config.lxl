@@ -95,7 +95,7 @@ pub type Model = record {
 pub type Provider = record {
     pub id: str
     pub name: str
-    pub api: str              // chat | responses | anthropic
+    pub api: str              // chat | responses | acp | anthropic
     pub baseUrl: str
     pub key: KeySource
     pub reasoningField: str
@@ -103,6 +103,9 @@ pub type Provider = record {
     pub proxy: str
     pub caFile: str
     pub insecureSkipVerify: bool
+    pub command: []str        // api: acp stdio command argv
+    pub acpEnv: []McpEntry    // api: acp subprocess env
+    pub acpCwd: str           // api: acp working directory override
     pub params: []lxa_core.Param
     pub models: []Model
 }
@@ -605,6 +608,9 @@ pub type Resolved = record {
     pub proxy: str
     pub caFile: str
     pub insecureSkipVerify: bool
+    pub command: []str
+    pub acpEnv: []McpEntry
+    pub acpCwd: str
     pub model: str
     pub name: str
     pub context: int
@@ -816,7 +822,7 @@ fn addSignIns(c: mut &Config) {
     let label = if len(acct.email) > 0 { "ChatGPT (" + acct.email + ")" } else { "ChatGPT" }
     append(mut &c.providers, Provider{id: name.clone(), name: label, api: "responses", baseUrl: lxa_signin.CHATGPT_BASE,
         key: KeySource.SignIn(name.clone()), reasoningField: "", sendReasoning: false, proxy: "", caFile: "",
-        insecureSkipVerify: false, params: [], models: models})
+        insecureSkipVerify: false, command: [], acpEnv: [], acpCwd: "", params: [], models: models})
     var seen = c.digest + "\x00signin:" + name + ":" + acct.clientId
     for m in &acct.models { seen += ":" + m.id }
     c.digest = match crypto.sha256(&seen) {
@@ -1353,10 +1359,27 @@ fn intAt(n: &yaml.Node, path: &str, probs: mut &[]str): int {
     return 0
 }
 
+fn decodeCommandList(n: &yaml.Node, here: &str, probs: mut &[]str): []str {
+    var command: []str = []
+    if !n.isSeq() {
+        append(probs, here + ": want a list of strings")
+        return command
+    }
+    for item in n.items() {
+        let s = strAt(&item, here, probs)
+        checkTemplateSyntax(&s, here, probs)
+        append(mut &command, s)
+    }
+    if len(command) == 0 || len(command[0]) == 0 {
+        append(probs, here + ": empty command")
+    }
+    return command
+}
+
 fn decodeProvider(id: &str, n: &yaml.Node, probs: mut &[]str): Provider {
     var p = Provider{id: id.clone(), name: id.clone(), api: "chat", baseUrl: "", key: KeySource.NoKey,
         reasoningField: "reasoning_content", sendReasoning: false, proxy: "", caFile: "", insecureSkipVerify: false,
-        params: [], models: []}
+        command: [], acpEnv: [], acpCwd: "", params: [], models: []}
     let at = "providers." + id
     if !n.isMap() {
         append(probs, at + ": want a mapping")
@@ -1368,14 +1391,17 @@ fn decodeProvider(id: &str, n: &yaml.Node, probs: mut &[]str): Provider {
         if k == "name" { p.name = strAt(&e.value, &here, probs) }
         else if k == "api" {
             p.api = strAt(&e.value, &here, probs)
-            if p.api != "chat" && p.api != "responses" && p.api != "anthropic" {
-                append(probs, here + ": want chat, responses or anthropic")
+            if p.api != "chat" && p.api != "responses" && p.api != "acp" && p.api != "anthropic" {
+                append(probs, here + ": want chat, responses, acp or anthropic")
             } else if p.api == "anthropic" {
-                append(probs, here + ": only chat and responses are supported so far")
+                append(probs, here + ": only chat, responses and acp are supported so far")
             }
         }
         else if k == "base_url" { p.baseUrl = strAt(&e.value, &here, probs) }
         else if k == "api_key" { p.key = decodeKey(&e.value, &here, probs) }
+        else if k == "command" { p.command = decodeCommandList(&e.value, &here, probs) }
+        else if k == "env" { p.acpEnv = decodeMcpEntries(&e.value, &here, false, probs) }
+        else if k == "cwd" { p.acpCwd = expandHome(&strAt(&e.value, &here, probs)) }
         else if k == "reasoning_field" { p.reasoningField = strAt(&e.value, &here, probs) }
         else if k == "send_reasoning" {
             match e.value.asBool() {
@@ -1401,7 +1427,15 @@ fn decodeProvider(id: &str, n: &yaml.Node, probs: mut &[]str): Provider {
         }
         else { append(probs, here + ": unknown key") }
     }
-    if len(p.baseUrl) == 0 { append(probs, at + ": no base_url") }
+    if p.api == "acp" {
+        if len(p.command) == 0 { append(probs, at + ": no command") }
+        if len(p.baseUrl) > 0 { append(probs, at + ".base_url: only valid for HTTP providers") }
+    } else {
+        if len(p.command) > 0 { append(probs, at + ".command: only valid for api: acp") }
+        if len(p.acpEnv) > 0 { append(probs, at + ".env: only valid for api: acp") }
+        if len(p.acpCwd) > 0 { append(probs, at + ".cwd: only valid for api: acp") }
+        if len(p.baseUrl) == 0 { append(probs, at + ": no base_url") }
+    }
     return p
 }
 
@@ -1764,43 +1798,42 @@ pub fn (r: &Resolved) thinkingOf(): lxa_provider.Thinking {
     return lxa_provider.Thinking{style: styleOf(&r.thinkingStyle), preserve: r.preserve}
 }
 
-// Resolves "provider/model[:variant]": params merged provider, model,
-// variant, agent, then the thinking level's (design 3.1). level is the
-// session's or the agent definition's choice; "" takes the model's default.
-pub fn (c: &Config) resolve(ref: &str, agentParams: &[]lxa_core.Param, level: &str): Result[Resolved, str] {
-    let r = match lxa_core.parseModelRef(ref) {
-        Some(r) { r }
-        None { return Err("bad model " + ref + " (want provider/model[:variant])") }
-    }
-    var pi = -1
-    for i in 0..len(c.providers) { if c.providers[i].id == r.provider { pi = i } }
-    if pi < 0 { return Err("no provider " + r.provider + " in the config") }
-    let p = &c.providers[pi]
-    for m in &p.models {
-        if m.id != r.model { continue }
-        var ps: []lxa_core.Param = []
-        mergeParams(mut &ps, &p.params)
-        mergeParams(mut &ps, &m.params)
-        if len(r.variant) > 0 {
-            var found = false
-            for v in &m.variants {
-                if v.name == r.variant {
-                    mergeParams(mut &ps, &v.params)
-                    found = true
-                }
+fn resolveWithModel(p: &Provider, m: &Model, r: &lxa_core.ModelRef, agentParams: &[]lxa_core.Param,
+        level: &str): Result[Resolved, str] {
+    var ps: []lxa_core.Param = []
+    mergeParams(mut &ps, &p.params)
+    mergeParams(mut &ps, &m.params)
+    if len(r.variant) > 0 {
+        var found = false
+        for v in &m.variants {
+            if v.name == r.variant {
+                mergeParams(mut &ps, &v.params)
+                found = true
             }
-            if !found { return Err("model " + r.provider + "/" + r.model + " has no variant " + r.variant) }
         }
-        mergeParams(mut &ps, agentParams)
-        let th = &m.thinking
+        if !found { return Err("model " + r.provider + "/" + r.model + " has no variant " + r.variant) }
+    }
+    mergeParams(mut &ps, agentParams)
+    let th = &m.thinking
+    var levels: []str = []
+    var lv = ""
+    var preserve = false
+    if p.api == "acp" && (th.style == "none" || len(th.style) == 0) {
+        for l in lxa_provider.levelsOf(lxa_provider.ThinkingStyle.Effort) { append(mut &levels, l.toStr()) }
+        if len(level) > 0 {
+            lv = lxa_provider.nearestLevel(lxa_provider.ThinkingStyle.Effort,
+                lxa_provider.parseLevel(level).unwrapOr(lxa_provider.Level.High)).toStr()
+        } else if len(th.default) > 0 {
+            lv = th.default.clone()
+        }
+    } else {
         let style = styleOf(&th.style)
-        var levels: []str = []
         for l in lxa_provider.levelsOf(style) { append(mut &levels, l.toStr()) }
         let want = if len(level) > 0 { level.clone() } else if len(th.default) > 0 { th.default.clone() } else { "high" }
-        let lv = if len(levels) == 0 { "" } else {
+        lv = if len(levels) == 0 { "" } else {
             lxa_provider.nearestLevel(style, lxa_provider.parseLevel(&want).unwrapOr(lxa_provider.Level.High)).toStr()
         }
-        let preserve = if th.preserve >= 0 { th.preserve == 1 } else { lxa_provider.thinking(style).preserve }
+        preserve = if th.preserve >= 0 { th.preserve == 1 } else { lxa_provider.thinking(style).preserve }
         if len(lv) > 0 {
             var extras: []lxa_core.Param = []
             var replaced = false
@@ -1814,14 +1847,43 @@ pub fn (c: &Config) resolve(ref: &str, agentParams: &[]lxa_core.Param, level: &s
                 &extras, replaced)
             mergeParams(mut &ps, &tp)
         }
-        // preserve_thinking for qwen and effort is lxa_provider's (setThinking).
-        let field = if len(th.field) > 0 { th.field.clone() } else { p.reasoningField.clone() }
-        return Ok(Resolved{ref: lxa_core.ModelRef{provider: r.provider.clone(), model: r.model.clone(),
-                variant: r.variant.clone()}, provider: p.id.clone(), api: p.api.clone(), baseUrl: p.baseUrl.clone(),
-            key: cloneKey(&p.key), reasoningField: field, sendReasoning: p.sendReasoning || preserve,
-            proxy: p.proxy.clone(), caFile: p.caFile.clone(), insecureSkipVerify: p.insecureSkipVerify,
-            model: m.id.clone(), name: m.name.clone(), context: m.context, output: m.output, price: m.price,
-            params: ps, thinkingStyle: th.style.clone(), thinking: lv, levels: levels, preserve: preserve, images: m.images})
+    }
+    // preserve_thinking for qwen and effort is lxa_provider's (setThinking).
+    let field = if len(th.field) > 0 { th.field.clone() } else { p.reasoningField.clone() }
+    return Ok(Resolved{ref: lxa_core.ModelRef{provider: r.provider.clone(), model: r.model.clone(),
+            variant: r.variant.clone()}, provider: p.id.clone(), api: p.api.clone(), baseUrl: p.baseUrl.clone(),
+        key: cloneKey(&p.key), reasoningField: field, sendReasoning: p.sendReasoning || preserve,
+        proxy: p.proxy.clone(), caFile: p.caFile.clone(), insecureSkipVerify: p.insecureSkipVerify,
+        command: strings.owned(&p.command), acpEnv: cloneMcpEntries(&p.acpEnv), acpCwd: p.acpCwd.clone(),
+        model: m.id.clone(), name: m.name.clone(), context: m.context, output: m.output, price: m.price,
+        params: ps, thinkingStyle: th.style.clone(), thinking: lv, levels: levels, preserve: preserve, images: m.images})
+}
+
+fn cloneMcpEntries(xs: &[]McpEntry): []McpEntry {
+    var out: []McpEntry = []
+    for x in xs { append(mut &out, x.clone()) }
+    return out
+}
+
+// Resolves "provider/model[:variant]": params merged provider, model,
+// variant, agent, then the thinking level's (design 3.1). level is the
+// session's or the agent definition's choice; "" takes the model's default.
+pub fn (c: &Config) resolve(ref: &str, agentParams: &[]lxa_core.Param, level: &str): Result[Resolved, str] {
+    let r = match lxa_core.parseModelRef(ref) {
+        Some(r) { r }
+        None { return Err("bad model " + ref + " (want provider/model[:variant])") }
+    }
+    var pi = -1
+    for i in 0..len(c.providers) { if c.providers[i].id == r.provider { pi = i } }
+    if pi < 0 { return Err("no provider " + r.provider + " in the config") }
+    let p = &c.providers[pi]
+    for m in &p.models {
+        if m.id == r.model { return resolveWithModel(p, m, &r, agentParams, level) }
+    }
+    if p.api == "acp" {
+        let fallback = Model{id: r.model.clone(), name: r.model.clone(), context: 0, output: 0, price: None,
+            params: [], variants: [], compaction: noCompactConf(), thinking: noThinking(), images: -1}
+        return resolveWithModel(p, &fallback, &r, agentParams, level)
     }
     return Err("provider " + r.provider + " has no model " + r.model)
 }
@@ -2188,18 +2250,7 @@ fn decodeMcpServer(name: &str, n: &yaml.Node, probs: mut &[]str): Option[McpServ
             hasCommand = true
             hasLocalOnly = true
             append(mut &localOnlyKeys, k)
-            if !e.value.isSeq() {
-                append(probs, here + ": want a list of strings")
-            } else {
-                for item in e.value.items() {
-                    let s = strAt(&item, &here, probs)
-                    checkTemplateSyntax(&s, &here, probs)
-                    append(mut &command, s)
-                }
-                if len(command) == 0 || len(command[0]) == 0 {
-                    append(probs, here + ": empty command")
-                }
-            }
+            command = decodeCommandList(&e.value, &here, probs)
         } else if k == "cwd" {
             hasLocalOnly = true
             append(mut &localOnlyKeys, k)
@@ -2615,7 +2666,7 @@ pub fn (c: &Config) check(): []str {
     }
     for w in seen { append(mut &out, w) }
     for p in &c.providers {
-        if len(p.models) == 0 { append(mut &out, "providers." + p.id + ": no models") }
+        if p.api != "acp" && len(p.models) == 0 { append(mut &out, "providers." + p.id + ": no models") }
         if len(p.caFile) > 0 && !fs.isFile(&p.caFile) {
             append(mut &out, "providers." + p.id + ".ca_file: cannot find " + p.caFile)
         }
@@ -2623,6 +2674,7 @@ pub fn (c: &Config) check(): []str {
             Ok(_) {}
             Err(e) { append(mut &out, "providers." + p.id + ".api_key: " + e) }
         }
+        for e in &p.acpEnv { checkMcpKeySource(&e.value, &("providers." + p.id + ".env." + e.key), mut &out) }
     }
     for s in &c.mcp {
         if len(s.caFile) > 0 && !fs.isFile(&s.caFile) {

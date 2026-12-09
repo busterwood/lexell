@@ -1,0 +1,320 @@
+// lxa_acp_host: manages warm ACP agent sessions and their in-process lxa MCP
+// tool bridges inside Runtime's task scope, plus cached model discovery.
+import "json"
+import "task"
+import "strings"
+import "./lxa_acp"
+import "./lxa_mcp_srv"
+import "./lxa_core"
+import "./lxa_config"
+import "./lxa_log"
+
+type Slot = record {
+    agent: int
+    key: str
+    sess: lxa_acp.Session
+    srv: Option[lxa_mcp_srv.Server]
+}
+
+type OpenReq = record {
+    agent: int
+    key: str
+    opts: lxa_acp.SessionOptions
+    bridgeSpecs: []lxa_core.ToolSpec
+    bridgeExec: Option[box lxa_mcp_srv.Executor]
+    reply: task.Promise[Result[lxa_acp.Session, str]]
+}
+
+type AcpState = record {
+    stopped: bool
+    hasSupervisor: bool
+    slots: []Slot
+    opens: []OpenReq
+    wake: []task.Promise[int]
+    discovered: []DiscoveredProvider
+}
+
+type DiscoveredProvider = record {
+    digest: str
+    models: []lxa_acp.ModelInfo
+}
+
+pub type AcpManager = value record {
+    sh: task.Shared[AcpState]
+}
+
+pub fn newManager(): AcpManager {
+    return AcpManager{sh: task.shared(AcpState{
+        stopped: false,
+        hasSupervisor: false,
+        slots: [],
+        opens: [],
+        wake: [],
+        discovered: [],
+    })}
+}
+
+pub fn (m: &AcpManager) share(): AcpManager { return AcpManager{sh: m.sh.share()} }
+
+pub fn (m: &AcpManager) hasSupervisor(): bool {
+    var ok = false
+    m.sh.with(fn(st: mut &AcpState) { ok = st.hasSupervisor && !st.stopped })
+    return ok
+}
+
+pub fn (m: &AcpManager) stop() {
+    var wake: []task.Promise[int] = []
+    var opens: []OpenReq = []
+    m.sh.with(fn(st: mut &AcpState) {
+        st.stopped = true
+        while len(st.wake) > 0 { append(mut &wake, pop(mut &st.wake)) }
+        opens = replace(mut &st.opens, [])
+    })
+    for w in wake { w.complete(0) }
+    while len(opens) > 0 { pop(mut &opens).reply.complete(Err("ACP supervisor stopped")) }
+}
+
+// Closes any cached ACP session for agent (e.g. on /undo, /new, or error reset).
+pub fn (m: &AcpManager) dropAgent(agent: int) {
+    var dead: []Slot = []
+    m.sh.with(fn(st: mut &AcpState) {
+        var keep: []Slot = []
+        for sl in replace(mut &st.slots, []) {
+            if sl.agent == agent { append(mut &dead, sl) } else { append(mut &keep, sl) }
+        }
+        st.slots = keep
+    })
+    closeSlots(dead)
+}
+
+fn closeSlots(var xs: []Slot) {
+    for i in 0..len(xs) {
+        xs[i].sess.close()
+        match replace(mut &xs[i].srv, None) {
+            Some(srv0) {
+                var srv = srv0
+                srv.stop()
+            }
+            None {}
+        }
+    }
+}
+
+pub fn sessionKey(segment: int, provider: &str, command: &[]str, cwd: &str, bridgeSig: &str): str {
+    return $"{segment}\x00{provider}\x00{strings.join(command, "\x1f")}\x00{cwd}\x00{bridgeSig}"
+}
+
+// Returns an existing live ACP session for agent+key, or asks the supervisor
+// task to open one inside its long-lived task.Scope.
+pub fn (m: &AcpManager) acquire(agent: int, key: &str, opts: lxa_acp.SessionOptions,
+        bridgeSpecs: []lxa_core.ToolSpec, bridgeExec: Option[box lxa_mcp_srv.Executor]): Result[lxa_acp.Session, str] {
+    var existing: Option[lxa_acp.Session] = None
+    var stale: []Slot = []
+    var stopped = false
+    var hasSup = false
+    m.sh.with(fn(st: mut &AcpState) {
+        stopped = st.stopped
+        hasSup = st.hasSupervisor
+        if stopped { return }
+        var keep: []Slot = []
+        for sl in replace(mut &st.slots, []) {
+            if sl.agent == agent {
+                if sl.key == key && sl.sess.isAlive() {
+                    existing = Some(sl.sess.share())
+                    append(mut &keep, sl)
+                } else {
+                    append(mut &stale, sl)
+                }
+            } else {
+                append(mut &keep, sl)
+            }
+        }
+        st.slots = keep
+    })
+    closeSlots(stale)
+    if stopped { return Err("ACP manager stopped") }
+    match existing {
+        Some(sess) {
+            let tms = if opts.startupMs > 0 { opts.startupMs } else { 30000 }
+            let _c = sess.configure(&opts.model, &opts.thinking, tms)
+            return Ok(sess)
+        }
+        None {}
+    }
+    if !hasSup { return Err("ACP supervisor is not running") }
+
+    let task.Handoff{promise: p, future: f} = task.promise[Result[lxa_acp.Session, str]]()
+    var pp = [p]
+    var optsBox = Some(opts)
+    var specsBox = bridgeSpecs
+    var execBox = bridgeExec
+    var wake: []task.Promise[int] = []
+    m.sh.with(fn(st: mut &AcpState) {
+        if st.stopped { return }
+        append(mut &st.opens, OpenReq{
+            agent: agent,
+            key: key.clone(),
+            opts: popOptOpts(mut &optsBox),
+            bridgeSpecs: replace(mut &specsBox, []),
+            bridgeExec: replace(mut &execBox, None),
+            reply: pop(mut &pp),
+        })
+        while len(st.wake) > 0 { append(mut &wake, pop(mut &st.wake)) }
+    })
+    if len(pp) > 0 {
+        pop(mut &pp).complete(Err("ACP supervisor stopped"))
+        return Err("ACP supervisor stopped")
+    }
+    for w in wake { w.complete(0) }
+    return match f.wait() {
+        Ok(r) { r }
+        Err(k) { Err("ACP open cancelled: " + k.toStr()) }
+    }
+}
+
+fn popOptOpts(o: mut &Option[lxa_acp.SessionOptions]): lxa_acp.SessionOptions {
+    let v = replace(o, None)
+    return v.unwrap()
+}
+
+pub fn runSupervisor(m: AcpManager): int {
+    m.sh.with(fn(st: mut &AcpState) {
+        st.stopped = false
+        st.hasSupervisor = true
+    })
+    task.scope(fn(ms: mut &task.Scope) {
+        while true {
+            var stopped = false
+            var reqOpt: Option[OpenReq] = None
+            var waitF: Option[task.Future[int]] = None
+            m.sh.with(fn(st: mut &AcpState) {
+                stopped = st.stopped
+                if stopped { return }
+                if len(st.opens) > 0 {
+                    var rest: []OpenReq = []
+                    var first = true
+                    for r in replace(mut &st.opens, []) {
+                        if first { reqOpt = Some(r); first = false } else { append(mut &rest, r) }
+                    }
+                    st.opens = rest
+                } else {
+                    let task.Handoff{promise: p, future: f} = task.promise[int]()
+                    append(mut &st.wake, p)
+                    waitF = Some(f)
+                }
+            })
+            if stopped { break }
+            match replace(mut &reqOpt, None) {
+                Some(req0) {
+                    let OpenReq{agent: reqAgent, key: reqKey, opts: opts0, bridgeSpecs: bspecs,
+                        bridgeExec: bexec0, reply: reply} = move(req0)
+                    var srvOpt: Option[lxa_mcp_srv.Server] = None
+                    var bridgeUrl = ""
+                    var bexec = bexec0
+                    if len(bspecs) > 0 && bexec.isSome() {
+                        let ex = replace(mut &bexec, None).unwrap()
+                        match lxa_mcp_srv.start(mut &ms, bspecs, ex) {
+                            Ok(srv) {
+                                bridgeUrl = srv.url()
+                                srvOpt = Some(srv)
+                            }
+                            Err(e) {
+                                if lxa_log.enabled() { lxa_log.log("acp", &("mcp bridge start err: " + e)) }
+                            }
+                        }
+                    }
+                    var opts = opts0
+                    opts.mcpBridgeUrl = bridgeUrl
+                    match lxa_acp.openSession(mut &ms, opts) {
+                        Ok(sess) {
+                            let sessShare = sess.share()
+                            var slotOk = true
+                            var srvBox = srvOpt
+                            var sessBox = Some(sessShare)
+                            m.sh.with(fn(st: mut &AcpState) {
+                                if st.stopped { slotOk = false; return }
+                                append(mut &st.slots, Slot{
+                                    agent: reqAgent,
+                                    key: reqKey.clone(),
+                                    sess: popSess(mut &sessBox),
+                                    srv: replace(mut &srvBox, None),
+                                })
+                            })
+                            if !slotOk {
+                                sess.close()
+                                match replace(mut &srvBox, None) {
+                                    Some(srv0) { var sv = srv0; sv.stop() }
+                                    None {}
+                                }
+                                reply.complete(Err("ACP supervisor stopped"))
+                            } else {
+                                reply.complete(Ok(sess))
+                            }
+                        }
+                        Err(e) {
+                            match replace(mut &srvOpt, None) {
+                                Some(srv0) { var sv = srv0; sv.stop() }
+                                None {}
+                            }
+                            reply.complete(Err(e))
+                        }
+                    }
+                    continue
+                }
+                None {}
+            }
+            match replace(mut &waitF, None) {
+                Some(f) { let _w = f.wait() }
+                None {}
+            }
+        }
+        var cleanup: []Slot = []
+        m.sh.with(fn(st: mut &AcpState) {
+            st.hasSupervisor = false
+            cleanup = replace(mut &st.slots, [])
+        })
+        closeSlots(cleanup)
+    })
+    return 0
+}
+
+fn popSess(o: mut &Option[lxa_acp.Session]): lxa_acp.Session {
+    let v = replace(o, None)
+    return v.unwrap()
+}
+
+// Returns cached ACP models for provider p, running one-shot discovery if not yet cached.
+pub fn (m: &AcpManager) discoverProvider(p: &lxa_config.Provider, root: &str): Result[[]lxa_acp.ModelInfo, str] {
+    if p.api != "acp" { return Ok([]) }
+    let cwd = lxa_config.resolveMcpCwd(root, &p.acpCwd)
+    let dig = $"{p.id}\x00{strings.join(&p.command, "\x1f")}\x00{cwd}"
+    var cached: Option[[]lxa_acp.ModelInfo] = None
+    m.sh.with(fn(st: mut &AcpState) {
+        for d in &st.discovered {
+            if d.digest == dig {
+                cached = Some(d.models.clone())
+                return
+            }
+        }
+    })
+    match cached {
+        Some(ms) { return Ok(ms) }
+        None {}
+    }
+    let ms = try lxa_acp.discoverModels(&p.command, &p.acpEnv, &cwd)
+    var msCopy = ms.clone()
+    m.sh.with(fn(st: mut &AcpState) {
+        var found = false
+        for i in 0..len(st.discovered) {
+            if st.discovered[i].digest == dig {
+                st.discovered[i].models = replace(mut &msCopy, [])
+                found = true
+                break
+            }
+        }
+        if !found {
+            append(mut &st.discovered, DiscoveredProvider{digest: dig.clone(), models: replace(mut &msCopy, [])})
+        }
+    })
+    return Ok(ms)
+}

@@ -36,7 +36,7 @@ small_model: deepseek/deepseek-flash    # session titles, when title.model is no
 providers:
   deepseek:                             # the provider's id, used in provider/model
     name: DeepSeek                      # shown in the model picker
-    api: chat                           # Chat Completions (the only API so far)
+    api: chat                           # chat | responses | acp
     base_url: https://api.deepseek.com
     api_key: { command: [secret-tool, lookup, service, lxa, provider, deepseek] }
     models:
@@ -65,6 +65,15 @@ providers:
         variants:                       # parameter presets, picked as model:variant
           coding: {}
           general: { temperature: 1.0, presence_penalty: 1.5 }
+
+  # claude:                             # ACP provider (Claude Code, OpenCode, etc.)
+  #   name: Claude Code (ACP)
+  #   api: acp
+  #   command: [npx, -y, "@agentclientprotocol/claude-agent-acp"]
+  #   # cwd: ~/project                  # optional working directory override
+  #   # env: { ANTHROPIC_API_KEY: { env: ANTHROPIC_API_KEY } }
+  #   models:                           # optional for acp; also auto-discovered via /models
+  #     opus: { name: Claude Opus }
 
 permissions:                            # per tool: allow, ask or deny; or by pattern
   bash:

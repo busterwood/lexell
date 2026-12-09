@@ -1,0 +1,475 @@
+// lxa_acp: config, /connect, model discovery, ACP protocol, MCP subagent bridge
+// (Opus/ACP main session delegating to cheaper-model lxa subagent), permission
+// bridging, warm session reuse, and session/resume.
+// needs: sqlite3
+// timeout: 120
+// expect: config ok: true
+// expect: config errs: true
+// expect: connect presets: claude=true opencode=true
+// expect: connect write ok: true
+// expect: discover ok: 2 [opus/Claude Opus, sonnet/Claude Sonnet]
+// expect: bridge tools: agents, history_read, history_search, plan, send, stop, task, wait
+// expect: build (idle)
+// expect:   u: delegate and report
+// expect:   think: checking subagents
+// expect:   call read README.md [done]
+// expect:   result: README ok
+// expect:   call task find-secret [done]
+// expect:   result: find-secret (done): cheap-mini-ok\n
+// expect:   a: main done via explore: find-secret (done): cheap-mini-ok\n
+// expect:   u: second turn
+// expect:   a: second reply
+// expect: find-secret (done)
+// expect:   u: inspect
+// expect:   a: cheap-mini-ok
+// expect: resumed session match: true
+// expect: warm single-init: true
+import "../support/lxarun" as h
+import "../../../cmd/lxa_agent"
+import "../../../cmd/lxa_acp"
+import "../../../cmd/lxa_bus"
+import "../../../cmd/lxa_config"
+import "../../../cmd/lxa_connect"
+import "../../../cmd/lxa_core"
+import "../../../cmd/lxa_mcp"
+import "../../../cmd/lxa_store"
+import "openai_fake" as fake
+import "io"
+import "os"
+import "fs"
+import "json"
+import "task"
+import "strings"
+import "collections"
+
+// ---------------------------------------------------------------- mock ACP agent (self-reexec)
+
+fn sendAcp(j: &json.Json) {
+    println(json.write(j, &json.compact()))
+    let _f = io.flushStdout()
+}
+
+fn acpResp(id: &json.Json, res: json.Json): json.Json {
+    return json.object().with("jsonrpc", json.string("2.0")).with("id", id.clone()).with("result", res)
+}
+
+fn acpUpdate(sid: &str, upd: json.Json): json.Json {
+    return json.object().with("jsonrpc", json.string("2.0")).with("method", json.string("session/update")).
+        with("params", json.object().with("sessionId", json.string(sid)).with("update", upd))
+}
+
+fn mockModelOpts(cur: &str, effort: &str): json.Json {
+    let models = json.arrayOf([
+        json.object().with("value", json.string("opus")).with("name", json.string("Claude Opus")),
+        json.object().with("value", json.string("sonnet")).with("name", json.string("Claude Sonnet")),
+    ])
+    let efforts = json.arrayOf([
+        json.object().with("value", json.string("low")).with("name", json.string("Low")),
+        json.object().with("value", json.string("high")).with("name", json.string("High")),
+        json.object().with("value", json.string("max")).with("name", json.string("Max")),
+    ])
+    return json.arrayOf([
+        json.object().with("id", json.string("model")).with("name", json.string("Model")).
+            with("category", json.string("model")).with("type", json.string("select")).
+            with("currentValue", json.string(cur)).with("options", models),
+        json.object().with("id", json.string("effort")).with("name", json.string("Effort")).
+            with("category", json.string("thought_level")).with("type", json.string("select")).
+            with("currentValue", json.string(effort)).with("options", efforts),
+    ])
+}
+
+fn callBridgeTask(bridgeUrl: &str, logFile: &str): str {
+    var out = ""
+    task.scope(fn(ms: mut &task.Scope) {
+        let clr = lxa_mcp.connectHttp(mut &ms, lxa_mcp.HttpOptions{
+            name: "lxa-bridge-test",
+            url: bridgeUrl.clone(),
+            headers: [],
+            proxy: "",
+            caFile: "",
+            insecureSkipVerify: false,
+            timeout: lxa_config.McpTimeout{startupMs: 5000, catalogMs: 5000, callMs: 15000},
+            roots: [],
+        })
+        if clr.isErr() {
+            out = "connect err: " + clr.unwrapErr().toStr()
+            return
+        }
+        let cl = clr.unwrap()
+        let ts = cl.listTools().unwrapOr([])
+        var tnames: []str = []
+        for t in &ts { append(mut &tnames, t.name.clone()) }
+        collections.sort(mut &tnames)
+        if len(logFile) > 0 {
+            let prev = io.read(logFile).unwrapOr("")
+            let _w = io.write(logFile, &(prev + "TOOLS=" + strings.join(&tnames, ", ") + "\n"))
+        }
+        let res = cl.callTool("task", &json.object().
+            with("agent", json.string("explore")).
+            with("description", json.string("find-secret")).
+            with("prompt", json.string("inspect")).
+            with("background", json.boolean(false)))
+        cl.close()
+        match res {
+            Ok(r) { out = r.text() }
+            Err(e) { out = "call err: " + e.toStr() }
+        }
+    })
+    return out
+}
+
+fn runMockAcp() {
+    var sin = io.stdin()
+    let logFile = os.envOr("LXA_ACP_TEST_LOG", "")
+    let sid = "acp-ses-1"
+    var curModel = "sonnet"
+    var curEffort = "low"
+    var bridgeUrl = ""
+    var turnNo = 0
+    var permAsked = false
+    var nextReq = 100
+
+    while true {
+        let lineOpt = match sin.readLine() {
+            Ok(o) { o }
+            Err(_) { break }
+        }
+        let line = match lineOpt {
+            Some(l) { strings.trim(&l) }
+            None { break }
+        }
+        if len(line) == 0 { continue }
+        let msg = match json.parse(&line) {
+            Ok(j) { j }
+            Err(_) { continue }
+        }
+        let hasMethod = msg.has("method") && msg.field("method").asStr().isSome()
+        let hasId = msg.has("id") && !msg.field("id").isNull()
+        if !hasMethod { continue }
+        let method = msg.field("method").asStr().unwrapOr("")
+        let id = msg.field("id")
+        let params = msg.field("params")
+
+        if len(logFile) > 0 && hasId {
+            let prev = io.read(logFile).unwrapOr("")
+            let _w = io.write(logFile, &(prev + "METHOD=" + method + "\n"))
+        }
+
+        if method == "initialize" {
+            let res = json.object().
+                with("protocolVersion", json.integer(1)).
+                with("agentCapabilities", json.object().
+                    with("loadSession", json.boolean(true)).
+                    with("mcpCapabilities", json.object().with("http", json.boolean(true)).with("sse", json.boolean(false))).
+                    with("promptCapabilities", json.object().with("image", json.boolean(true))).
+                    with("sessionCapabilities", json.object().with("resume", json.object()))).
+                with("agentInfo", json.object().with("name", json.string("MockACP")).with("version", json.string("1.0")))
+            sendAcp(&acpResp(&id, res))
+            continue
+        }
+        if method == "session/new" || method == "session/resume" {
+            if method == "session/resume" && len(logFile) > 0 {
+                let prev = io.read(logFile).unwrapOr("")
+                let rsid = params.field("sessionId").asStr().unwrapOr("")
+                let _w = io.write(logFile, &(prev + "RESUME_SID=" + rsid + "\n"))
+            }
+            if params.field("mcpServers").isArray() {
+                for ms in params.field("mcpServers").items() {
+                    if ms.field("name").asStr().unwrapOr("") == "lxa" {
+                        bridgeUrl = ms.field("url").asStr().unwrapOr("")
+                    }
+                }
+            }
+            let res = json.object().
+                with("sessionId", json.string(sid)).
+                with("configOptions", mockModelOpts(&curModel, &curEffort))
+            sendAcp(&acpResp(&id, res))
+            continue
+        }
+        if method == "session/set_config_option" {
+            let cid = params.field("configId").asStr().unwrapOr("")
+            let val = params.field("value").asStr().unwrapOr("")
+            if cid == "model" { curModel = val }
+            else if cid == "effort" { curEffort = val }
+            sendAcp(&acpResp(&id, json.object().with("configOptions", mockModelOpts(&curModel, &curEffort))))
+            continue
+        }
+        if method == "session/prompt" {
+            turnNo += 1
+            var promptTxt = ""
+            if params.field("prompt").isArray() {
+                for b in params.field("prompt").items() {
+                    promptTxt += b.field("text").asStr().unwrapOr("") + "\n"
+                }
+            }
+            if len(logFile) > 0 {
+                let prev = io.read(logFile).unwrapOr("")
+                let hasSubGuide = strings.contains(&promptTxt, "explore (model: cheap/mini)")
+                let hasSecond = strings.contains(&promptTxt, "second turn")
+                let hasFirst = strings.contains(&promptTxt, "delegate and report")
+                let _w = io.write(logFile, &(prev + $"PROMPT_{turnNo}:subguide={hasSubGuide},first={hasFirst},second={hasSecond}\n"))
+            }
+            if turnNo == 1 && !strings.contains(&promptTxt, "resume check") {
+                sendAcp(&acpUpdate(sid, json.object().
+                    with("sessionUpdate", json.string("agent_thought_chunk")).
+                    with("content", json.object().with("type", json.string("text")).with("text", json.string("checking subagents")))))
+                // Exercise permission request + read tool_call
+                sendAcp(&acpUpdate(sid, json.object().
+                    with("sessionUpdate", json.string("tool_call")).
+                    with("toolCallId", json.string("tc_read")).
+                    with("title", json.string("read README.md")).
+                    with("kind", json.string("read")).
+                    with("status", json.string("pending")).
+                    with("rawInput", json.object().with("path", json.string("README.md")))))
+                if !permAsked {
+                    permAsked = true
+                    nextReq += 1
+                    let pid = json.integer(nextReq)
+                    let preq = json.object().with("jsonrpc", json.string("2.0")).with("id", pid).
+                        with("method", json.string("session/request_permission")).
+                        with("params", json.object().
+                            with("sessionId", json.string(sid)).
+                            with("toolCall", json.object().with("toolCallId", json.string("tc_read")).
+                                with("title", json.string("read README.md")).with("kind", json.string("read")).
+                                with("rawInput", json.object().with("path", json.string("README.md")))).
+                            with("options", json.arrayOf([
+                                json.object().with("optionId", json.string("allow_once")).with("name", json.string("Allow")).with("kind", json.string("allow_once")),
+                                json.object().with("optionId", json.string("reject_once")).with("name", json.string("Deny")).with("kind", json.string("reject_once")),
+                            ])))
+                    sendAcp(&preq)
+                    // Consume client's permission response frame.
+                    let _pr = sin.readLine()
+                }
+                sendAcp(&acpUpdate(sid, json.object().
+                    with("sessionUpdate", json.string("tool_call_update")).
+                    with("toolCallId", json.string("tc_read")).
+                    with("status", json.string("completed")).
+                    with("rawOutput", json.string("README ok"))))
+
+                // Call lxa's MCP bridge `task` tool so lxa spawns cheap-mini `explore`.
+                let taskRes = if len(bridgeUrl) > 0 { callBridgeTask(&bridgeUrl, &logFile) } else { "no bridge" }
+                sendAcp(&acpUpdate(sid, json.object().
+                    with("sessionUpdate", json.string("tool_call")).
+                    with("toolCallId", json.string("tc_task")).
+                    with("title", json.string("mcp__lxa__task")).
+                    with("kind", json.string("other")).
+                    with("status", json.string("in_progress")).
+                    with("rawInput", json.object().with("agent", json.string("explore")).with("description", json.string("find-secret")))))
+                sendAcp(&acpUpdate(sid, json.object().
+                    with("sessionUpdate", json.string("tool_call_update")).
+                    with("toolCallId", json.string("tc_task")).
+                    with("status", json.string("completed")).
+                    with("rawOutput", json.string(&taskRes))))
+
+                sendAcp(&acpUpdate(sid, json.object().
+                    with("sessionUpdate", json.string("agent_message_chunk")).
+                    with("content", json.object().with("type", json.string("text")).with("text", json.string(&("main done via explore: " + taskRes))))))
+            } else if strings.contains(&promptTxt, "second turn") {
+                sendAcp(&acpUpdate(sid, json.object().
+                    with("sessionUpdate", json.string("agent_message_chunk")).
+                    with("content", json.object().with("type", json.string("text")).with("text", json.string("second reply")))))
+            } else {
+                sendAcp(&acpUpdate(sid, json.object().
+                    with("sessionUpdate", json.string("agent_message_chunk")).
+                    with("content", json.object().with("type", json.string("text")).with("text", json.string("resumed reply")))))
+            }
+            let ures = json.object().
+                with("stopReason", json.string("end_turn")).
+                with("usage", json.object().with("inputTokens", json.integer(120)).with("outputTokens", json.integer(40)))
+            sendAcp(&acpResp(&id, ures))
+            continue
+        }
+    }
+}
+
+// ---------------------------------------------------------------- test cases
+
+fn testConfigAndConnect() {
+    let okCfg = "model: claude/opus\nproviders:\n  claude:\n    api: acp\n    command: [claude-agent-acp]\n"
+    let c = lxa_config.parseText(okCfg).unwrap()
+    let probs = c.check()
+    let r = c.resolve("claude/opus", &[], "high")
+    var okRes = len(probs) == 0 && r.isOk()
+    if okRes { okRes = r.unwrap().api == "acp" }
+    println($"config ok: {okRes}")
+
+    let badCfg = "model: a/m\nproviders:\n  a:\n    api: acp\n    base_url: http://127.0.0.1:9/v1\n  b:\n    api: chat\n    command: [echo]\n    base_url: http://127.0.0.1:9/v1\n"
+    let bc = lxa_config.parseText(badCfg).unwrap()
+    let s = strings.join(&bc.problems, "|")
+    let hasErrs = strings.contains(&s, "no command") && strings.contains(&s, "only valid for HTTP providers") &&
+        strings.contains(&s, "only valid for api: acp")
+    println($"config errs: {hasErrs}")
+
+    var hasClaude = false
+    var hasOpencode = false
+    for p in lxa_connect.presets() {
+        if p.id == "claude" && p.api == "acp" { hasClaude = true }
+        if p.id == "opencode" && p.api == "acp" { hasOpencode = true }
+    }
+    println($"connect presets: claude={hasClaude} opencode={hasOpencode}")
+
+    let plan = lxa_connect.Plan{
+        id: "claude",
+        name: "Claude Code (ACP)",
+        api: "acp",
+        baseUrl: "",
+        command: ["claude-agent-acp"],
+        keyLine: "",
+        models: [lxa_connect.Found{id: "opus", name: "Claude Opus", context: 0, live: false, output: 0,
+            thinking: "", price: [], group: "", note: "", recommended: false}],
+    }
+    let y = lxa_connect.putProvider("", &plan).unwrap()
+    let rc = lxa_config.parseText(&y).unwrap()
+    let rp = rc.provider("claude").unwrap()
+    let wOk = rp.api == "acp" && len(rp.command) == 1 && rp.command[0] == "claude-agent-acp" && len(rp.models) == 1
+    println($"connect write ok: {wOk}")
+}
+
+fn testDiscover(exe: &str) {
+    let ms = lxa_acp.discoverModels(&[exe.clone(), "--mock-acp"], &[], &os.cwd()).unwrap()
+    var ls: []str = []
+    for m in &ms { append(mut &ls, m.id + "/" + m.name) }
+    let joined = strings.join(&ls, ", ")
+    println($"discover ok: {len(ms)} [{joined}]")
+}
+
+fn warmDriver(rt: lxa_agent.Runtime): str {
+    return match lxa_agent.run(rt) {
+        Ok(s) { s }
+        Err(e) { "error: " + e }
+    }
+}
+
+fn busDriver(var j: WarmJob): int {
+    var idleCount = 0
+    while true {
+        match j.bus.next() {
+            Some(evs) {
+                for ev in evs {
+                    match ev {
+                        lxa_core.Event.StateChanged(ag, st) {
+                            if ag == j.mainId && st == lxa_core.AgentState.Idle {
+                                idleCount += 1
+                                if idleCount == 1 {
+                                    let _q = j.rt.submit(j.mainId, "second turn", "turn_end")
+                                } else if idleCount >= 2 {
+                                    j.rt.shutdown()
+                                    return 0
+                                }
+                            }
+                        }
+                        else {}
+                    }
+                }
+            }
+            None { return 0 }
+        }
+    }
+    return 0
+}
+
+type WarmJob = record {
+    rt: lxa_agent.Runtime
+    bus: lxa_bus.Bus
+    mainId: int
+}
+
+fn testHybridAndResume(exe: &str) {
+    h.fresh()
+    let here = os.cwd()
+    let root = fs.join(&here, "proj")
+    fs.mkdirAll(&root)
+    let logFile = fs.join(&here, "acp.log")
+    let _rm = io.write(&logFile, "")
+
+    task.scope(fn(s: mut &task.Scope) {
+        // Cheaper subagent HTTP server (`cheap/mini`).
+        let f = fake.start(s, [])
+        f.add(fake.events([fake.chunk("{\"content\":\"cheap-mini-ok\"}", "\"stop\""), fake.done()]))
+
+        let cfgText = "providers:\n" +
+            "  mockacp:\n" +
+            "    api: acp\n" +
+            "    command: [\"" + exe + "\", \"--mock-acp\"]\n" +
+            "    env:\n" +
+            "      LXA_ACP_TEST_LOG: \"" + logFile + "\"\n" +
+            "    models:\n" +
+            "      opus: { name: Claude Opus }\n" +
+            "  cheap:\n" +
+            "    api: chat\n" +
+            "    base_url: " + f.baseUrl + "\n" +
+            "    api_key: dummy\n" +
+            "    models:\n" +
+            "      mini: { context: 128000 }\n" +
+            "agents:\n" +
+            "  explore:\n" +
+            "    model: cheap/mini\n" +
+            "permissions:\n" +
+            "  read: allow\n" +
+            "model: mockacp/opus\n"
+        let cfg = lxa_config.parseText(&cfgText).unwrap()
+        let st = lxa_store.open(&fs.join(&here, "lxa.db")).unwrap()
+        let proj = st.project(&root).unwrap()
+        let sid = st.newSession(proj, "acp-test").unwrap()
+
+        // Run 1: warm persistent session across 2 prompts inside one Runtime.run.
+        let bus1 = lxa_bus.newBus()
+        let opts1 = lxa_agent.Options{root: root.clone(), session: sid, project: proj, yes: false,
+            interactive: false, script: "", thinking: "high", paused: false, untilIdle: false}
+        let rt1 = lxa_agent.new(&st, &bus1, cfg.clone(), opts1)
+        let mainId = lxa_agent.startMain(&st, &cfg, sid, &root, "build", "mockacp/opus", "delegate and report").unwrap()
+        task.scoped(fn(ws: mut &task.Scope): int {
+            let rf = ws.start(warmDriver, rt1.share())
+            let bf = ws.start(busDriver, WarmJob{rt: rt1.share(), bus: bus1.share(), mainId: mainId})
+            let _b = bf.wait()
+            let _r = rf.wait()
+            bus1.close()
+            return 0
+        })
+
+        // Run 2: fresh Runtime resumes persisted ACP sessionId via session/resume.
+        let opts2 = lxa_agent.Options{root: root.clone(), session: sid, project: proj, yes: false,
+            interactive: false, script: "", thinking: "high", paused: false, untilIdle: true}
+        let rt2 = lxa_agent.new(&st, &lxa_bus.newBus(), cfg.clone(), opts2)
+        let _q3 = rt2.submit(mainId, "resume check", "turn_end").unwrap()
+        let _s3 = h.drive(&rt2)
+
+        let log = io.read(&logFile).unwrapOr("")
+        for line in strings.split(&log, "\n") {
+            if strings.startsWith(line, "TOOLS=") {
+                println("bridge tools: " + line[6..])
+                break
+            }
+        }
+        let es = st.transcript(mainId).unwrap()
+        println($"build ({st.agent(mainId).unwrap().state.toStr()})")
+        for e in &es {
+            let txt = h.line(e)
+            if strings.contains(&txt, "resume check") || strings.contains(&txt, "resumed reply") { continue }
+            println("  " + txt)
+        }
+        let ags = st.agentsOf(sid).unwrap()
+        for ag in &ags {
+            if ag.id == mainId { continue }
+            println($"{ag.label} ({ag.state.toStr()})")
+            for e in &st.transcript(ag.id).unwrap() { println("  " + h.line(e)) }
+        }
+        let initCount = len(strings.split(&log, "METHOD=initialize")) - 1
+        let resumedOk = strings.contains(&log, "METHOD=session/resume") && strings.contains(&log, "RESUME_SID=acp-ses-1")
+        let warmOk = initCount == 2 && strings.contains(&log, "PROMPT_2:subguide=false,first=false,second=true")
+        println($"resumed session match: {resumedOk}")
+        println($"warm single-init: {warmOk}")
+    })
+}
+
+fn main() {
+    let args = os.arguments()
+    if len(args) >= 1 && args[0] == "--mock-acp" {
+        runMockAcp()
+        return
+    }
+    let exe = os.argv()[0].clone()
+    testConfigAndConnect()
+    testDiscover(&exe)
+    testHybridAndResume(&exe)
+}

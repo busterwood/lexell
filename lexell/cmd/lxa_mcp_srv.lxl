@@ -1,0 +1,325 @@
+// lxa_mcp_srv: lightweight in-process Streamable HTTP MCP server for lxa tools.
+// Exposed to ACP sessions via session/new's `mcpServers` so ACP agents (e.g.,
+// Claude Code ACP or OpenCode ACP) can spawn and coordinate lxa subagents on
+// cheaper models alongside history and plan tools.
+//
+// Implemented directly on net + io (never lib/httpserver, which shares a C
+// write extern collision with lib/term in binaries that also link the UI).
+import "net"
+import "io"
+import "json"
+import "task"
+import "strings"
+import "crypto"
+import "./lxa_core"
+import "./lxa_tools"
+import "./lxa_log"
+
+const MAX_HEADER_BYTES = 65536
+const MAX_BODY_BYTES = 16777216
+const IO_TIMEOUT_MS = 30000
+
+// Executes an allowed lxa tool call on behalf of an MCP caller. shareExec()
+// must return an independent handle safe to run in a spawned task (without
+// holding locks across blocking work such as foreground subagents).
+pub type Executor = interface {
+    fn (&Self) exec(name: &str, args: &json.Json): lxa_tools.Out
+    fn (&Self) shareExec(): box Executor
+}
+
+type SrvState = record {
+    stopped: bool
+    sessionId: str
+    specs: []lxa_core.ToolSpec
+}
+
+// Running local MCP server handle.
+pub type Server = record {
+    addr: str
+    url: str
+    sh: task.Shared[SrvState]
+    acceptF: Option[task.Future[int]]
+}
+
+pub fn (s: &Server) url(): str { return s.url.clone() }
+
+pub fn (s: mut &Server) stop() {
+    s.sh.with(fn(st: mut &SrvState) { st.stopped = true })
+    s.acceptF = None
+}
+
+// Starts a Streamable HTTP MCP server on 127.0.0.1:0 scoped to scope.
+pub fn start(scope: mut &task.Scope, specs: []lxa_core.ToolSpec, exec: box Executor): Result[Server, str] {
+    let ln = match net.listen("127.0.0.1:0") {
+        Ok(l) { l }
+        Err(e) { return Err("mcp bridge listen: " + e.toStr()) }
+    }
+    let addr = ln.localAddr()
+    let sid = match crypto.randomBytes(12) {
+        Ok(b) { crypto.hex(&b) }
+        Err(_) { "lxa-mcp-1".clone() }
+    }
+    let st = task.shared(SrvState{stopped: false, sessionId: sid, specs: specs})
+    let job = AcceptJob{ln: ln, sh: st.share(), exec: exec}
+    let f = scope.start(acceptLoop, job)
+    if lxa_log.enabled() { lxa_log.log("acp", &($"mcp bridge listening url=http://{addr}/mcp")) }
+    return Ok(Server{addr: addr.clone(), url: $"http://{addr}/mcp", sh: st, acceptF: Some(f)})
+}
+
+type AcceptJob = record {
+    ln: net.Listener
+    sh: task.Shared[SrvState]
+    exec: box Executor
+}
+
+type ConnJob = record {
+    conn: net.Conn
+    sh: task.Shared[SrvState]
+    exec: box Executor
+}
+
+fn acceptLoop(var j: AcceptJob): int {
+    task.scope(fn(cs: mut &task.Scope) {
+        while true {
+            var stopped = false
+            j.sh.with(fn(st: mut &SrvState) { stopped = st.stopped })
+            if stopped { break }
+            match j.ln.accept() {
+                Ok(c) {
+                    let cj = ConnJob{conn: c, sh: j.sh.share(), exec: j.exec.shareExec()}
+                    cs.spawn(handleConn, cj)
+                }
+                Err(_) { break }
+            }
+        }
+    })
+    return 0
+}
+
+type HttpReq = record {
+    method: str
+    path: str
+    contentLen: int
+    body: str
+}
+
+fn strFromBytes(bs: &[byte]): str {
+    var out = ""
+    for b in bs { out.addByte(b) }
+    return out
+}
+
+fn parseIntDec(s: &str): int {
+    let t = strings.trim(s)
+    if len(t) == 0 { return 0 }
+    var n = 0
+    for i in 0..len(t) {
+        let c = t[i]
+        if c < '0' || c > '9' { return -1 }
+        n = n * 10 + int(c - '0')
+    }
+    return n
+}
+
+fn readHttpRequest(c: &net.Conn): Result[HttpReq, str] {
+    var raw = ""
+    var buf = array(4096, byte(0))
+    var headerEnd = -1
+    while len(raw) < MAX_HEADER_BYTES {
+        headerEnd = strings.indexOf(&raw, "\r\n\r\n", 0)
+        if headerEnd >= 0 { break }
+        match c.readFor(mut &buf, IO_TIMEOUT_MS) {
+            Ok(n) {
+                if n == 0 { return Err("eof") }
+                raw += strFromBytes(&buf[0..n])
+            }
+            Err(e) { return Err(e.toStr()) }
+        }
+    }
+    if headerEnd < 0 { return Err("header too large") }
+    let head = raw[0..headerEnd]
+    var body = raw[headerEnd + 4..].clone()
+
+    let lines = strings.split(&head, "\r\n")
+    if len(lines) == 0 { return Err("empty request") }
+    let parts = strings.fields(&lines[0])
+    if len(parts) < 2 { return Err("bad request line") }
+    let method = strings.toUpperAscii(&parts[0])
+    var path = parts[1].clone()
+    let q = strings.indexOfByte(&path, '?', 0)
+    if q >= 0 { path = path[0..q].clone() }
+
+    var contentLen = 0
+    var chunked = false
+    for i in 1..len(lines) {
+        let col = strings.indexOfByte(&lines[i], ':', 0)
+        if col <= 0 { continue }
+        let name = strings.toLowerAscii(&strings.trim(&lines[i][0..col]))
+        let val = strings.trim(&lines[i][col + 1..])
+        if name == "content-length" {
+            contentLen = parseIntDec(&val)
+            if contentLen < 0 || contentLen > MAX_BODY_BYTES { return Err("invalid content-length") }
+        } else if name == "transfer-encoding" && strings.contains(&strings.toLowerAscii(&val), "chunked") {
+            chunked = true
+        }
+    }
+    if chunked { return Err("chunked request body not supported") }
+    while len(body) < contentLen {
+        match c.readFor(mut &buf, IO_TIMEOUT_MS) {
+            Ok(n) {
+                if n == 0 { break }
+                body += strFromBytes(&buf[0..n])
+            }
+            Err(e) { return Err(e.toStr()) }
+        }
+    }
+    if contentLen > 0 && len(body) > contentLen { body = body[0..contentLen].clone() }
+    return Ok(HttpReq{method: method, path: path, contentLen: contentLen, body: body})
+}
+
+fn writeHttp(c: &net.Conn, status: int, reason: &str, sid: &str, ctype: &str, extraHeaders: &str, body: &str) {
+    var hdr = $"HTTP/1.1 {status} {reason}\r\n"
+    if len(ctype) > 0 { hdr += $"Content-Type: {ctype}\r\n" }
+    if len(sid) > 0 { hdr += $"Mcp-Session-Id: {sid}\r\n" }
+    if len(extraHeaders) > 0 { hdr += extraHeaders.clone() }
+    hdr += $"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    let full = hdr + body
+    let _w = c.writeFor(&(full.bytes()), IO_TIMEOUT_MS)
+}
+
+fn rpcResult(id: &json.Json, res: json.Json): json.Json {
+    return json.object().with("jsonrpc", json.string("2.0")).with("id", id.clone()).with("result", res)
+}
+
+fn rpcError(id: &json.Json, code: int, msg: &str): json.Json {
+    return json.object().with("jsonrpc", json.string("2.0")).with("id", id.clone()).
+        with("error", json.object().with("code", json.integer(code)).with("message", json.string(msg)))
+}
+
+fn handleMessage(msg: &json.Json, sh: &task.Shared[SrvState], exec: &box Executor): Option[json.Json] {
+    if !msg.isObject() {
+        return Some(rpcError(&json.null(), -32600, "invalid JSON-RPC request"))
+    }
+    let hasId = msg.has("id") && !msg.field("id").isNull()
+    let id = if hasId { msg.field("id").clone() } else { json.null() }
+    let method = match msg.get("method") {
+        Some(m) { m.asStr().unwrapOr("") }
+        None { "" }
+    }
+    if len(method) == 0 {
+        if !hasId { return None }
+        return Some(rpcError(&id, -32600, "missing method"))
+    }
+    // Notifications carry no id and receive 202 Accepted.
+    if !hasId { return None }
+    let params = match msg.get("params") {
+        Some(p) { p.clone() }
+        None { json.object() }
+    }
+    if method == "initialize" {
+        var proto = "2025-03-26"
+        match params.get("protocolVersion") {
+            Some(v) {
+                let s = v.asStr().unwrapOr("")
+                if len(s) > 0 { proto = s }
+            }
+            None {}
+        }
+        let res = json.object().
+            with("protocolVersion", json.string(&proto)).
+            with("capabilities", json.object().with("tools", json.object().with("listChanged", json.boolean(false)))).
+            with("serverInfo", json.object().with("name", json.string("lxa")).with("version", json.string("0.1.0")))
+        return Some(rpcResult(&id, res))
+    }
+    if method == "ping" {
+        return Some(rpcResult(&id, json.object()))
+    }
+    if method == "tools/list" {
+        var specs: []lxa_core.ToolSpec = []
+        sh.with(fn(st: mut &SrvState) { specs = st.specs.clone() })
+        var arr: []json.Json = []
+        for sp in &specs {
+            let schema = json.parse(&sp.schema).unwrapOr(json.object())
+            append(mut &arr, json.object().
+                with("name", json.string(&sp.name)).
+                with("description", json.string(&sp.description)).
+                with("inputSchema", schema))
+        }
+        return Some(rpcResult(&id, json.object().with("tools", json.arrayOf(arr))))
+    }
+    if method == "tools/call" {
+        let name = match params.get("name") {
+            Some(n) { n.asStr().unwrapOr("") }
+            None { "" }
+        }
+        var allowed = false
+        sh.with(fn(st: mut &SrvState) {
+            for sp in &st.specs {
+                if sp.name == name { allowed = true; break }
+            }
+        })
+        if !allowed {
+            return Some(rpcError(&id, -32602, &("unknown or disallowed tool: " + name)))
+        }
+        let args = match params.get("arguments") {
+            Some(a) { if a.isObject() { a.clone() } else { json.object() } }
+            None { json.object() }
+        }
+        let out = exec.exec(&name, &args)
+        let content = json.arrayOf([json.object().with("type", json.string("text")).with("text", json.string(&out.output))])
+        return Some(rpcResult(&id, json.object().with("content", content).with("isError", json.boolean(out.isError))))
+    }
+    return Some(rpcError(&id, -32601, &("method not found: " + method)))
+}
+
+fn handleConn(var j: ConnJob): int {
+    let req = match readHttpRequest(&j.conn) {
+        Ok(r) { r }
+        Err(_) { return 0 }
+    }
+    var sid = ""
+    j.sh.with(fn(st: mut &SrvState) { sid = st.sessionId.clone() })
+    if req.path != "/mcp" && req.path != "/" {
+        writeHttp(&j.conn, 404, "Not Found", &sid, "text/plain", "", "not found")
+        return 0
+    }
+    if req.method == "DELETE" {
+        writeHttp(&j.conn, 200, "OK", &sid, "", "", "")
+        return 0
+    }
+    if req.method == "GET" {
+        writeHttp(&j.conn, 405, "Method Not Allowed", &sid, "", "Allow: POST, DELETE\r\n", "")
+        return 0
+    }
+    if req.method != "POST" {
+        writeHttp(&j.conn, 405, "Method Not Allowed", &sid, "", "Allow: POST, DELETE\r\n", "")
+        return 0
+    }
+    let pr = json.parse(&req.body)
+    if pr.isErr() {
+        let errBody = rpcError(&json.null(), -32700, &("parse error: " + pr.unwrapErr().toStr())).toStr()
+        writeHttp(&j.conn, 200, "OK", &sid, "application/json", "", &errBody)
+        return 0
+    }
+    let parsed = pr.unwrap()
+    if parsed.isArray() {
+        var replies: []json.Json = []
+        for item in parsed.items() {
+            match handleMessage(&item, &j.sh, &j.exec) {
+                Some(r) { append(mut &replies, r) }
+                None {}
+            }
+        }
+        if len(replies) == 0 {
+            writeHttp(&j.conn, 202, "Accepted", &sid, "", "", "")
+            return 0
+        }
+        writeHttp(&j.conn, 200, "OK", &sid, "application/json", "", &json.arrayOf(replies).toStr())
+        return 0
+    }
+    match handleMessage(&parsed, &j.sh, &j.exec) {
+        Some(r) { writeHttp(&j.conn, 200, "OK", &sid, "application/json", "", &r.toStr()) }
+        None { writeHttp(&j.conn, 202, "Accepted", &sid, "", "", "") }
+    }
+    return 0
+}

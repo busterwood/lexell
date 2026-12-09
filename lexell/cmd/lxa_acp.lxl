@@ -1,0 +1,1492 @@
+// lxa_acp: Agent Client Protocol (ACP) client over stdio JSON-RPC 2.0.
+// Drives ACP coding agents (such as `@agentclientprotocol/claude-agent-acp`
+// or `opencode acp`) as persistent lxa model backends while streaming text,
+// reasoning, tool activity, usage, and permission requests into lxa.
+import "json"
+import "proc"
+import "task"
+import "time"
+import "strings"
+import "fs"
+import "./lxa_core"
+import "./lxa_config"
+import "./lxa_log"
+
+const DEFAULT_STARTUP_MS = 30000
+const DISCOVER_TIMEOUT_MS = 12000
+const CLOSE_GRACE_MS = 1500
+const CANCEL_GRACE_MS = 1500
+const MAX_FRAME_BYTES = 16777216
+const STDERR_TAIL_BYTES = 2048
+
+pub type ModelInfo = record {
+    pub id: str
+    pub name: str
+    pub description: str
+}
+
+pub type ConfigChoice = record {
+    pub value: str
+    pub name: str
+}
+
+pub type ConfigOption = record {
+    pub id: str
+    pub category: str
+    pub currentValue: str
+    pub options: []ConfigChoice
+}
+
+pub type ToolEvent = record {
+    pub callId: str
+    pub name: str
+    pub args: str
+    pub status: str
+    pub output: str
+    pub isError: bool
+    pub rawInput: str
+    pub title: str
+    pub kind: str
+}
+
+pub type PermissionOption = record {
+    pub optionId: str
+    pub name: str
+    pub kind: str
+}
+
+pub type PermissionRequest = record {
+    pub sessionId: str
+    pub toolCallId: str
+    pub title: str
+    pub kind: str
+    pub rawInput: str
+    pub options: []PermissionOption
+}
+
+pub type Capabilities = value record {
+    pub loadSession: bool
+    pub mcpHttp: bool
+    pub image: bool
+    pub resume: bool
+}
+
+// Handles agent -> client permission requests outside Shared locks.
+pub type PermissionResponder = interface {
+    fn (&Self) decide(req: &PermissionRequest): Option[str]
+    fn (&Self) sharePerm(): box PermissionResponder
+}
+
+// Receives streaming ACP updates during a prompt turn.
+pub type TurnSink = interface {
+    fn (&Self) onText(s: &str)
+    fn (&Self) onReasoning(s: &str)
+    fn (&Self) onTool(ev: &ToolEvent)
+    fn (&Self) onActivity(text: &str)
+    fn (&Self) onUsage(used: int, size: int, costUsd: &str)
+    fn (&Self) shareSink(): box TurnSink
+}
+
+pub type SessionOptions = record {
+    pub command: []str
+    pub env: []lxa_config.McpEntry
+    pub cwd: str
+    pub mcpBridgeUrl: str
+    pub mcpServers: []lxa_config.McpServer
+    pub resumeSessionId: str
+    pub model: str
+    pub thinking: str
+    pub startupMs: int
+    pub perm: box PermissionResponder
+}
+
+pub type TurnItem = closed {
+    Text(str)
+    Reasoning(str)
+    Tool(int)   // index into TurnResult.tools
+}
+
+pub type TurnResult = record {
+    pub stopReason: str
+    pub usage: lxa_core.Usage
+    pub contextUsed: int
+    pub contextSize: int
+    pub costUsd: str
+    pub parts: []lxa_core.Part
+    pub tools: []ToolEvent
+    pub text: str
+    pub reasoning: str
+}
+
+type RpcOutcome = closed {
+    Ok(json.Json)
+    RpcErr { code: int; msg: str }
+    Failed(str)
+}
+
+type PendingReq = record {
+    idKey: str
+    promise: task.Promise[RpcOutcome]
+}
+
+type TurnState = record {
+    active: bool
+    items: []TurnItem
+    tools: []ToolEvent
+    text: str
+    reasoning: str
+    contextUsed: int
+    contextSize: int
+    costUsd: str
+    sink: Option[box TurnSink]
+}
+
+fn emptyTurnState(): TurnState {
+    return TurnState{active: false, items: [], tools: [], text: "", reasoning: "",
+        contextUsed: 0, contextSize: 0, costUsd: "", sink: None}
+}
+
+type State = record {
+    nextId: int
+    isClosed: bool
+    eof: bool
+    child: Option[proc.Child]
+    stdin: Option[proc.PipeWriter]
+    writing: bool
+    writeWaiters: []task.Promise[int]
+    stderrTail: str
+    stderrDoneF: Option[task.Future[int]]
+    stdoutF: Option[task.Future[int]]
+    stderrF: Option[task.Future[int]]
+    pending: []PendingReq
+    lastError: str
+    caps: Capabilities
+    agentName: str
+    agentVersion: str
+    authHint: str
+    sessionId: str
+    resumed: bool
+    turns: int
+    configOptions: []ConfigOption
+    legacyModels: []ModelInfo
+    legacyModel: str
+    perm: Option[box PermissionResponder]
+    turn: TurnState
+}
+
+pub type Session = value record {
+    sh: task.Shared[State]
+}
+
+pub fn (s: &Session) share(): Session { return Session{sh: s.sh.share()} }
+
+pub fn (s: &Session) sessionId(): str {
+    var out = ""
+    s.sh.with(fn(st: mut &State) { out = st.sessionId.clone() })
+    return out
+}
+
+pub fn (s: &Session) wasResumed(): bool {
+    var out = false
+    s.sh.with(fn(st: mut &State) { out = st.resumed })
+    return out
+}
+
+pub fn (s: &Session) hasHistory(): bool {
+    var out = false
+    s.sh.with(fn(st: mut &State) { out = st.resumed || st.turns > 0 })
+    return out
+}
+
+pub fn (s: &Session) capabilities(): Capabilities {
+    var out = Capabilities{loadSession: false, mcpHttp: false, image: false, resume: false}
+    s.sh.with(fn(st: mut &State) { out = st.caps })
+    return out
+}
+
+pub fn (s: &Session) models(): []ModelInfo {
+    var out: []ModelInfo = []
+    s.sh.with(fn(st: mut &State) {
+        for c in &st.configOptions {
+            if c.category == "model" || c.id == "model" {
+                for ch in &c.options {
+                    append(mut &out, ModelInfo{id: ch.value.clone(), name: ch.name.clone(), description: ""})
+                }
+                if len(out) == 0 && len(c.currentValue) > 0 {
+                    append(mut &out, ModelInfo{id: c.currentValue.clone(), name: c.currentValue.clone(), description: ""})
+                }
+                return
+            }
+        }
+        out = st.legacyModels.clone()
+    })
+    return out
+}
+
+pub fn (s: &Session) isAlive(): bool {
+    var ok = false
+    s.sh.with(fn(st: mut &State) { ok = !st.isClosed && !st.eof && len(st.sessionId) > 0 })
+    return ok
+}
+
+pub fn (s: &Session) partialTurn(): TurnResult {
+    var out = TurnResult{stopReason: "cancelled", usage: lxa_core.Usage{input: 0, output: 0, cached: 0, reasoning: 0},
+        contextUsed: 0, contextSize: 0, costUsd: "", parts: [], tools: [], text: "", reasoning: ""}
+    s.sh.with(fn(st: mut &State) {
+        out = finalizeTurn(&st.turn, "cancelled", lxa_core.Usage{input: 0, output: 0, cached: 0, reasoning: 0})
+    })
+    return out
+}
+
+// ---------------------------------------------------------------- JSON-RPC transport
+
+fn strFromBytes(bs: &[byte]): str {
+    var out = ""
+    for b in bs { out.addByte(b) }
+    return out
+}
+
+fn idKeyOf(id: &json.Json): str {
+    match id.asInt() {
+        Some(n) { return "i:" + n.toStr() }
+        None {}
+    }
+    match id.asStr() {
+        Some(s) { return "s:" + s }
+        None {}
+    }
+    return id.toStr()
+}
+
+fn formatFrameError(msg: &str, tail: &str): str {
+    let t = strings.trim(tail)
+    if len(t) == 0 { return msg.clone() }
+    return msg + "\nstderr: " + t
+}
+
+fn writeFrame(sh: &task.Shared[State], jsonText: &str): Result[Unit, str] {
+    while true {
+        var pwOpt: Option[proc.PipeWriter] = None
+        var waitFut: Option[task.Future[int]] = None
+        var failErr = ""
+        sh.with(fn(s: mut &State) {
+            if s.isClosed {
+                failErr = "ACP session closed"
+            } else if s.eof {
+                failErr = formatFrameError(if len(s.lastError) > 0 { &s.lastError } else { "ACP process exited" }, &s.stderrTail)
+            } else if !s.writing {
+                s.writing = true
+                pwOpt = replace(mut &s.stdin, None)
+            } else {
+                let task.Handoff{promise: pr, future: fv} = task.promise[int]()
+                append(mut &s.writeWaiters, pr)
+                waitFut = Some(fv)
+            }
+        })
+        if len(failErr) > 0 { return Err(failErr) }
+        match replace(mut &pwOpt, None) {
+            Some(pw0) {
+                let line = jsonText + "\n"
+                let wr = pw0.writeStr(&line)
+                var pwBox = Some(pw0)
+                var wake: Option[task.Promise[int]] = None
+                var tail = ""
+                sh.with(fn(s: mut &State) {
+                    s.writing = false
+                    tail = s.stderrTail.clone()
+                    if !s.isClosed { s.stdin = replace(mut &pwBox, None) }
+                    if len(s.writeWaiters) > 0 { wake = Some(pop(mut &s.writeWaiters)) }
+                })
+                match replace(mut &pwBox, None) {
+                    Some(p0) { var p = p0; p.close() }
+                    None {}
+                }
+                match replace(mut &wake, None) {
+                    Some(p) { p.complete(0) }
+                    None {}
+                }
+                return match wr {
+                    Ok(_) { Ok(Unit{}) }
+                    Err(e) { Err(formatFrameError(&("ACP stdin write failed: " + e.toStr()), &tail)) }
+                }
+            }
+            None {}
+        }
+        match replace(mut &waitFut, None) {
+            Some(f) {
+                match f.wait() {
+                    Ok(_) {}
+                    Err(k) { return Err("ACP write cancelled: " + k.toStr()) }
+                }
+            }
+            None {}
+        }
+    }
+    return Err("unreachable")
+}
+
+fn callRpc(sh: &task.Shared[State], method: &str, params: json.Json, timeoutMs: int): Result[json.Json, str] {
+    var id = 0
+    let task.Handoff{promise: pr, future: fut} = task.promise[RpcOutcome]()
+    var prBox = Some(pr)
+    var fail = ""
+    sh.with(fn(s: mut &State) {
+        if s.isClosed {
+            fail = "ACP session closed"
+            return
+        }
+        if s.eof {
+            fail = formatFrameError(if len(s.lastError) > 0 { &s.lastError } else { "ACP process exited" }, &s.stderrTail)
+            return
+        }
+        s.nextId += 1
+        id = s.nextId
+        append(mut &s.pending, PendingReq{idKey: "i:" + id.toStr(), promise: popOptPromise(mut &prBox)})
+    })
+    if len(fail) > 0 { return Err(fail) }
+    let req = json.object().
+        with("jsonrpc", json.string("2.0")).
+        with("id", json.integer(id)).
+        with("method", json.string(method)).
+        with("params", params)
+    let frame = json.write(&req, &json.compact())
+    if lxa_log.enabled() { lxa_log.log("acp", &($"-> {method} id={id}")) }
+    match writeFrame(sh, &frame) {
+        Ok(_) {}
+        Err(e) {
+            dropPending(sh, &("i:" + id.toStr()))
+            return Err(e)
+        }
+    }
+    let out = if timeoutMs > 0 { fut.waitFor(timeoutMs) } else { fut.wait() }
+    match out {
+        Ok(o) {
+            return match o {
+                RpcOutcome.Ok(j) { Ok(j) }
+                RpcOutcome.RpcErr(code, msg) { Err($"ACP error {code}: {msg}") }
+                RpcOutcome.Failed(msg) { Err(msg) }
+            }
+        }
+        Err(k) {
+            dropPending(sh, &("i:" + id.toStr()))
+            return Err($"ACP {method}: {k.toStr()}")
+        }
+    }
+}
+
+fn notifyRpc(sh: &task.Shared[State], method: &str, params: json.Json): Result[Unit, str] {
+    let req = json.object().
+        with("jsonrpc", json.string("2.0")).
+        with("method", json.string(method)).
+        with("params", params)
+    let frame = json.write(&req, &json.compact())
+    if lxa_log.enabled() { lxa_log.log("acp", &($"-> notify {method}")) }
+    return writeFrame(sh, &frame)
+}
+
+fn popOptPromise(p: mut &Option[task.Promise[RpcOutcome]]): task.Promise[RpcOutcome] {
+    let v = replace(p, None)
+    return v.unwrap()
+}
+
+fn dropPending(sh: &task.Shared[State], key: &str) {
+    sh.with(fn(s: mut &State) {
+        var keep: []PendingReq = []
+        for p in replace(mut &s.pending, []) {
+            if p.idKey != key { append(mut &keep, p) }
+        }
+        s.pending = keep
+    })
+}
+
+// ---------------------------------------------------------------- stdio background readers
+
+type StderrJob = record {
+    sh: task.Shared[State]
+    pipe: proc.PipeReader
+    done: task.Promise[int]
+}
+
+fn stderrTask(var j: StderrJob): int {
+    var buf = array(4096, byte(0))
+    while true {
+        match j.pipe.read(mut &buf) {
+            Ok(n) {
+                if n == 0 { break }
+                let chunk = strFromBytes(&buf[0..n])
+                if lxa_log.enabled() {
+                    let t = strings.trim(&chunk)
+                    if len(t) > 0 { lxa_log.log("acp", &("[stderr] " + t)) }
+                }
+                j.sh.with(fn(s: mut &State) {
+                    s.stderrTail += chunk
+                    if len(s.stderrTail) > STDERR_TAIL_BYTES {
+                        s.stderrTail = s.stderrTail[len(s.stderrTail) - STDERR_TAIL_BYTES..].clone()
+                    }
+                })
+            }
+            Err(_) { break }
+        }
+    }
+    j.pipe.close()
+    let p = replace(mut &j.done, task.promise[int]().promise)
+    p.complete(0)
+    return 0
+}
+
+type StdoutJob = record {
+    sh: task.Shared[State]
+    pipe: proc.PipeReader
+}
+
+fn stdoutTask(var j: StdoutJob): int {
+    var buf = array(65536, byte(0))
+    var pending = ""
+    var oversized = false
+    var readErr = ""
+
+    task.scope(fn(rs: mut &task.Scope) {
+        while true {
+            match j.pipe.read(mut &buf) {
+                Ok(n) {
+                    if n == 0 { break }
+                    pending += strFromBytes(&buf[0..n])
+                    if len(pending) > MAX_FRAME_BYTES {
+                        oversized = true
+                        break
+                    }
+                    var start = 0
+                    while true {
+                        let nl = strings.indexOfByte(&pending, '\n', start)
+                        if nl < 0 { break }
+                        var line = pending[start..nl]
+                        if len(line) > 0 && line[len(line) - 1] == '\r' { line = line[0..len(line) - 1] }
+                        start = nl + 1
+                        let trimmed = strings.trim(line)
+                        if len(trimmed) > 0 { handleIncoming(rs, &j.sh, &trimmed) }
+                    }
+                    if start > 0 { pending = pending[start..].clone() }
+                }
+                Err(e) {
+                    if !e.isCancelled() { readErr = e.toStr() }
+                    break
+                }
+            }
+        }
+        if !oversized && len(strings.trim(&pending)) > 0 {
+            handleIncoming(rs, &j.sh, &strings.trim(&pending))
+        }
+    })
+    j.pipe.close()
+
+    var errDone: Option[task.Future[int]] = None
+    var alreadyClosed = false
+    j.sh.with(fn(s: mut &State) {
+        alreadyClosed = s.isClosed
+        errDone = replace(mut &s.stderrDoneF, None)
+    })
+    match replace(mut &errDone, None) {
+        Some(f) { let _w = f.waitFor(300) }
+        None {}
+    }
+
+    var waiters: []PendingReq = []
+    var writeWake: []task.Promise[int] = []
+    var msg = ""
+    j.sh.with(fn(s: mut &State) {
+        s.eof = true
+        if !alreadyClosed {
+            if oversized { msg = "ACP server frame exceeded 16 MiB" }
+            else if len(readErr) > 0 { msg = "ACP stdout read error: " + readErr }
+            else { msg = "ACP server closed stdout" }
+            msg = formatFrameError(&msg, &s.stderrTail)
+            s.lastError = msg.clone()
+        } else {
+            msg = "ACP session closed"
+        }
+        waiters = replace(mut &s.pending, [])
+        writeWake = replace(mut &s.writeWaiters, [])
+    })
+    while len(waiters) > 0 { pop(mut &waiters).promise.complete(RpcOutcome.Failed(msg.clone())) }
+    while len(writeWake) > 0 { pop(mut &writeWake).complete(0) }
+    return 0
+}
+
+// ---------------------------------------------------------------- incoming messages
+
+fn handleIncoming(rs: mut &task.Scope, sh: &task.Shared[State], line: &str) {
+    let msg = match json.parse(line) {
+        Ok(m) { m }
+        Err(_) { return }
+    }
+    if !msg.isObject() { return }
+    let hasMethod = msg.has("method") && msg.field("method").asStr().isSome()
+    let hasId = msg.has("id") && !msg.field("id").isNull()
+    if hasMethod && hasId {
+        let method = msg.field("method").asStr().unwrapOr("")
+        let rawId = msg.field("id").clone()
+        let params = if msg.has("params") { msg.field("params").clone() } else { json.object() }
+        var permOpt: Option[box PermissionResponder] = None
+        sh.with(fn(s: mut &State) {
+            match &s.perm {
+                Some(p) { permOpt = Some(p.sharePerm()) }
+                None {}
+            }
+        })
+        rs.spawn(handleAgentRequest, AgentReqJob{sh: sh.share(), id: rawId, method: method,
+            params: params, perm: permOpt})
+        return
+    }
+    if hasMethod {
+        let method = msg.field("method").asStr().unwrapOr("")
+        let params = if msg.has("params") { msg.field("params").clone() } else { json.object() }
+        handleNotification(sh, &method, &params)
+        return
+    }
+    if hasId {
+        let key = idKeyOf(&msg.field("id"))
+        var matched: Option[task.Promise[RpcOutcome]] = None
+        sh.with(fn(s: mut &State) {
+            var keep: []PendingReq = []
+            for p in replace(mut &s.pending, []) {
+                if p.idKey == key && matched.isNone() { matched = Some(p.promise) }
+                else { append(mut &keep, p) }
+            }
+            s.pending = keep
+        })
+        match replace(mut &matched, None) {
+            Some(p) {
+                if msg.has("error") && !msg.field("error").isNull() {
+                    let e = msg.field("error")
+                    let code = e.field("code").asInt().unwrapOr(0)
+                    let emsg = e.field("message").asStr().unwrapOr("ACP error")
+                    p.complete(RpcOutcome.RpcErr{code: code, msg: emsg})
+                } else {
+                    p.complete(RpcOutcome.Ok(msg.field("result").clone()))
+                }
+            }
+            None {}
+        }
+    }
+}
+
+type AgentReqJob = record {
+    sh: task.Shared[State]
+    id: json.Json
+    method: str
+    params: json.Json
+    perm: Option[box PermissionResponder]
+}
+
+fn sendRpcReply(sh: &task.Shared[State], id: &json.Json, res: Option[json.Json], errCode: int, errMsg: &str) {
+    var resp = json.object().with("jsonrpc", json.string("2.0")).with("id", id.clone())
+    match res {
+        Some(r) { resp.set("result", r) }
+        None { resp.set("error", json.object().with("code", json.integer(errCode)).with("message", json.string(errMsg))) }
+    }
+    let _w = writeFrame(sh, &json.write(&resp, &json.compact()))
+}
+
+fn handleAgentRequest(var j: AgentReqJob): int {
+    if j.method == "session/request_permission" {
+        let req = parsePermissionRequest(&j.params)
+        var picked: Option[str] = None
+        match &j.perm {
+            Some(p) { picked = p.decide(&req) }
+            None {}
+        }
+        let outcome = match picked {
+            Some(oid) { json.object().with("outcome", json.string("selected")).with("optionId", json.string(&oid)) }
+            None { json.object().with("outcome", json.string("cancelled")) }
+        }
+        sendRpcReply(&j.sh, &j.id, Some(json.object().with("outcome", outcome)), 0, "")
+        return 0
+    }
+    if j.method == "ping" {
+        sendRpcReply(&j.sh, &j.id, Some(json.object()), 0, "")
+        return 0
+    }
+    sendRpcReply(&j.sh, &j.id, None, -32601, &("method not supported by lxa client: " + j.method))
+    return 0
+}
+
+fn parsePermissionRequest(params: &json.Json): PermissionRequest {
+    let sid = params.field("sessionId").asStr().unwrapOr("")
+    let tc = params.field("toolCall")
+    let tcid = tc.field("toolCallId").asStr().unwrapOr("")
+    let title = tc.field("title").asStr().unwrapOr("")
+    let kind = tc.field("kind").asStr().unwrapOr("")
+    let rawInput = if tc.has("rawInput") && !tc.field("rawInput").isNull() { tc.field("rawInput").toStr() } else { "" }
+    var opts: []PermissionOption = []
+    if params.field("options").isArray() {
+        for o in params.field("options").items() {
+            append(mut &opts, PermissionOption{
+                optionId: o.field("optionId").asStr().unwrapOr(""),
+                name: o.field("name").asStr().unwrapOr(""),
+                kind: o.field("kind").asStr().unwrapOr(""),
+            })
+        }
+    }
+    return PermissionRequest{sessionId: sid, toolCallId: tcid, title: title, kind: kind, rawInput: rawInput, options: opts}
+}
+
+fn extractTextBlock(upd: &json.Json): str {
+    if upd.has("content") {
+        let c = upd.field("content")
+        match c.field("text").asStr() {
+            Some(s) { return s }
+            None {}
+        }
+        match c.asStr() {
+            Some(s) { return s }
+            None {}
+        }
+    }
+    return upd.field("text").asStr().unwrapOr("")
+}
+
+fn extractToolOutput(upd: &json.Json): str {
+    var parts: []str = []
+    if upd.has("content") && upd.field("content").isArray() {
+        for item in upd.field("content").items() {
+            let ty = item.field("type").asStr().unwrapOr("")
+            if ty == "content" && item.has("content") {
+                let inner = item.field("content")
+                let t = inner.field("text").asStr().unwrapOr("")
+                if len(t) > 0 { append(mut &parts, t) }
+            } else if ty == "diff" {
+                let path = item.field("path").asStr().unwrapOr("")
+                if len(path) > 0 { append(mut &parts, "edited " + path) }
+            } else {
+                let t = item.field("text").asStr().unwrapOr("")
+                if len(t) > 0 { append(mut &parts, t) }
+            }
+        }
+    }
+    if len(parts) > 0 { return strings.join(&parts, "\n") }
+    if upd.has("rawOutput") && !upd.field("rawOutput").isNull() {
+        let ro = upd.field("rawOutput")
+        match ro.asStr() {
+            Some(s) { return s }
+            None { return ro.toStr() }
+        }
+    }
+    return ""
+}
+
+fn toolArgsJson(rawInput: &str): str {
+    let t = strings.trim(rawInput)
+    if len(t) == 0 { return "{}" }
+    match json.parse(&t) {
+        Ok(j) {
+            if j.isObject() { return t }
+            return json.object().with("input", j).toStr()
+        }
+        Err(_) { return json.object().with("input", json.string(&t)).toStr() }
+    }
+}
+
+fn normalizeBridgeName(raw: &str): str {
+    var name = raw.clone()
+    if strings.startsWith(&name, "mcp__lxa__") { name = name[10..].clone() }
+    else if strings.startsWith(&name, "lxa_") { name = name[4..].clone() }
+    if name == "task" || name == "send" || name == "wait" || name == "agents" || name == "stop" ||
+            name == "history_search" || name == "history_read" || name == "plan" {
+        return name
+    }
+    return ""
+}
+
+fn toolNameFrom(title: &str, kind: &str): str {
+    let t = strings.trim(title)
+    if len(t) > 0 {
+        let ws = strings.fields(&t)
+        if len(ws) > 0 {
+            let base = ws[0].clone()
+            let norm = normalizeBridgeName(&base)
+            if len(norm) > 0 { return norm }
+            if len(base) <= 40 { return base }
+        }
+    }
+    let k = strings.trim(kind)
+    return if len(k) > 0 { k } else { "tool".clone() }
+}
+
+fn upsertTool(t: mut &TurnState, upd: &json.Json): Option[ToolEvent] {
+    let cid = upd.field("toolCallId").asStr().unwrapOr("")
+    if len(cid) == 0 { return None }
+    var idx = -1
+    for i in 0..len(t.tools) {
+        if t.tools[i].callId == cid { idx = i; break }
+    }
+    if idx < 0 {
+        let title = upd.field("title").asStr().unwrapOr("")
+        let kind = upd.field("kind").asStr().unwrapOr("")
+        let status = upd.field("status").asStr().unwrapOr("pending")
+        let rawInput = if upd.has("rawInput") && !upd.field("rawInput").isNull() { upd.field("rawInput").toStr() } else { "" }
+        let out = extractToolOutput(upd)
+        let ev = ToolEvent{
+            callId: cid,
+            name: toolNameFrom(&title, &kind),
+            args: toolArgsJson(&rawInput),
+            status: status.clone(),
+            output: out,
+            isError: status == "failed",
+            rawInput: rawInput,
+            title: title,
+            kind: kind,
+        }
+        idx = len(t.tools)
+        append(mut &t.tools, ev)
+        append(mut &t.items, TurnItem.Tool(idx))
+    } else {
+        var ev = t.tools[idx].clone()
+        match upd.field("title").asStr() {
+            Some(s) { if len(s) > 0 { ev.title = s } }
+            None {}
+        }
+        match upd.field("kind").asStr() {
+            Some(s) { if len(s) > 0 { ev.kind = s } }
+            None {}
+        }
+        if upd.has("rawInput") && !upd.field("rawInput").isNull() {
+            let ri = upd.field("rawInput").toStr()
+            if len(ri) > 0 && ri != "{}" {
+                ev.rawInput = ri
+                ev.args = toolArgsJson(&ev.rawInput)
+            }
+        }
+        ev.name = toolNameFrom(&ev.title, &ev.kind)
+        match upd.field("status").asStr() {
+            Some(s) { if len(s) > 0 { ev.status = s } }
+            None {}
+        }
+        let out = extractToolOutput(upd)
+        if len(out) > 0 { ev.output = out }
+        ev.isError = ev.status == "failed"
+        t.tools[idx] = ev
+    }
+    return Some(t.tools[idx].clone())
+}
+
+fn appendTurnText(t: mut &TurnState, s: &str) {
+    t.text += s
+    let n = len(t.items)
+    if n > 0 {
+        match &t.items[n - 1] {
+            TurnItem.Text(prev) {
+                t.items[n - 1] = TurnItem.Text(prev + s)
+                return
+            }
+            else {}
+        }
+    }
+    append(mut &t.items, TurnItem.Text(s.clone()))
+}
+
+fn appendTurnReasoning(t: mut &TurnState, s: &str) {
+    t.reasoning += s
+    let n = len(t.items)
+    if n > 0 {
+        match &t.items[n - 1] {
+            TurnItem.Reasoning(prev) {
+                t.items[n - 1] = TurnItem.Reasoning(prev + s)
+                return
+            }
+            else {}
+        }
+    }
+    append(mut &t.items, TurnItem.Reasoning(s.clone()))
+}
+
+fn handleNotification(sh: &task.Shared[State], method: &str, params: &json.Json) {
+    if method != "session/update" { return }
+    let upd = params.field("update")
+    if !upd.isObject() { return }
+    let kind = upd.field("sessionUpdate").asStr().unwrapOr(upd.field("type").asStr().unwrapOr(""))
+    if kind == "config_option_update" {
+        if upd.field("configOptions").isArray() {
+            var parsed = parseConfigOptions(&upd.field("configOptions"))
+            sh.with(fn(s: mut &State) { s.configOptions = replace(mut &parsed, []) })
+        }
+        return
+    }
+    var sinkOpt: Option[box TurnSink] = None
+    var textDelta = ""
+    var reasDelta = ""
+    var toolEv: Option[ToolEvent] = None
+    var activity = ""
+    var usageHit = false
+    var usedTok = 0
+    var sizeTok = 0
+    var costUsd = ""
+
+    sh.with(fn(s: mut &State) {
+        if !s.turn.active { return }
+        match &s.turn.sink {
+            Some(sk) { sinkOpt = Some(sk.shareSink()) }
+            None {}
+        }
+        if kind == "agent_message_chunk" {
+            let txt = extractTextBlock(&upd)
+            if len(txt) > 0 {
+                appendTurnText(mut &s.turn, &txt)
+                textDelta = txt
+            }
+        } else if kind == "agent_thought_chunk" {
+            let txt = extractTextBlock(&upd)
+            if len(txt) > 0 {
+                appendTurnReasoning(mut &s.turn, &txt)
+                reasDelta = txt
+            }
+        } else if kind == "tool_call" || kind == "tool_call_update" {
+            toolEv = upsertTool(mut &s.turn, &upd)
+            match &toolEv {
+                Some(ev) {
+                    if ev.status == "pending" || ev.status == "in_progress" {
+                        activity = if len(ev.title) > 0 { ev.title.clone() } else { "Running " + ev.name }
+                    }
+                }
+                None {}
+            }
+        } else if kind == "usage_update" {
+            usedTok = upd.field("used").asInt().unwrapOr(0)
+            sizeTok = upd.field("size").asInt().unwrapOr(0)
+            if upd.has("cost") && upd.field("cost").isObject() {
+                costUsd = upd.field("cost").field("amount").toStr()
+                if costUsd == "null" { costUsd = "" }
+            }
+            if usedTok > 0 { s.turn.contextUsed = usedTok }
+            if sizeTok > 0 { s.turn.contextSize = sizeTok }
+            if len(costUsd) > 0 { s.turn.costUsd = costUsd.clone() }
+            usageHit = true
+        }
+    })
+
+    match sinkOpt {
+        Some(sk) {
+            if len(textDelta) > 0 { sk.onText(&textDelta) }
+            if len(reasDelta) > 0 { sk.onReasoning(&reasDelta) }
+            match &toolEv {
+                Some(ev) { sk.onTool(ev) }
+                None {}
+            }
+            if len(activity) > 0 { sk.onActivity(&activity) }
+            if usageHit { sk.onUsage(usedTok, sizeTok, &costUsd) }
+        }
+        None {}
+    }
+}
+
+// ---------------------------------------------------------------- setup & handshake
+
+fn parseConfigOptions(arr: &json.Json): []ConfigOption {
+    var out: []ConfigOption = []
+    if !arr.isArray() { return out }
+    for item in arr.items() {
+        var choices: []ConfigChoice = []
+        if item.field("options").isArray() {
+            for op in item.field("options").items() {
+                let v = op.field("value").asStr().unwrapOr("")
+                if len(v) == 0 { continue }
+                let n = op.field("name").asStr().unwrapOr(v.clone())
+                append(mut &choices, ConfigChoice{value: v, name: n})
+            }
+        }
+        append(mut &out, ConfigOption{
+            id: item.field("id").asStr().unwrapOr(""),
+            category: item.field("category").asStr().unwrapOr(""),
+            currentValue: item.field("currentValue").asStr().unwrapOr(""),
+            options: choices,
+        })
+    }
+    return out
+}
+
+type LegacyModels = record {
+    models: []ModelInfo
+    current: str
+}
+
+fn parseLegacyModels(res: &json.Json): LegacyModels {
+    var out: []ModelInfo = []
+    let ms = res.field("models")
+    if !ms.isObject() { return LegacyModels{models: out, current: ""} }
+    let cur = ms.field("currentModelId").asStr().unwrapOr("")
+    if ms.field("availableModels").isArray() {
+        for m in ms.field("availableModels").items() {
+            let id = m.field("modelId").asStr().unwrapOr("")
+            if len(id) == 0 { continue }
+            append(mut &out, ModelInfo{
+                id: id.clone(),
+                name: m.field("name").asStr().unwrapOr(id.clone()),
+                description: m.field("description").asStr().unwrapOr(""),
+            })
+        }
+    }
+    return LegacyModels{models: out, current: cur}
+}
+
+fn buildMcpServers(bridgeUrl: &str, cfgMcps: &[]lxa_config.McpServer, allowHttp: bool): []json.Json {
+    var out: []json.Json = []
+    if len(bridgeUrl) > 0 && allowHttp {
+        append(mut &out, json.object().
+            with("type", json.string("http")).
+            with("name", json.string("lxa")).
+            with("url", json.string(bridgeUrl)).
+            with("headers", json.emptyArray()))
+    }
+    for srv in cfgMcps {
+        if !srv.enabled || srv.name == "lxa" { continue }
+        match srv.kind {
+            lxa_config.McpTransport.Local {
+                if len(srv.command) == 0 { continue }
+                let exe = lxa_config.substituteTemplate(&srv.command[0])
+                if len(exe) == 0 { continue }
+                var args = json.emptyArray()
+                for i in 1..len(srv.command) {
+                    args.push(json.string(&lxa_config.substituteTemplate(&srv.command[i])))
+                }
+                var envArr = json.emptyArray()
+                match lxa_config.resolveMcpEntries(&srv.env) {
+                    Ok(es) {
+                        for e in &es {
+                            envArr.push(json.object().with("name", json.string(&e.key)).with("value", json.string(&e.value)))
+                        }
+                    }
+                    Err(_) {}
+                }
+                append(mut &out, json.object().
+                    with("name", json.string(&srv.name)).
+                    with("command", json.string(&exe)).
+                    with("args", args).
+                    with("env", envArr))
+            }
+            lxa_config.McpTransport.Remote {
+                if !allowHttp { continue }
+                let u = lxa_config.substituteTemplate(&srv.url)
+                if len(u) == 0 { continue }
+                var hArr = json.emptyArray()
+                match lxa_config.resolveMcpEntries(&srv.headers) {
+                    Ok(hs) {
+                        for h in &hs {
+                            hArr.push(json.object().with("name", json.string(&h.key)).with("value", json.string(&h.value)))
+                        }
+                    }
+                    Err(_) {}
+                }
+                append(mut &out, json.object().
+                    with("type", json.string("http")).
+                    with("name", json.string(&srv.name)).
+                    with("url", json.string(&u)).
+                    with("headers", hArr))
+            }
+        }
+    }
+    return out
+}
+
+fn initializeAgent(sess: &Session, timeoutMs: int): Result[Unit, str] {
+    let params = json.object().
+        with("protocolVersion", json.integer(1)).
+        with("clientCapabilities", json.object()).
+        with("clientInfo", json.object().with("name", json.string("lxa")).with("version", json.string("0.1.0")))
+    let res = try callRpc(&sess.sh, "initialize", params, timeoutMs)
+    let ac = res.field("agentCapabilities")
+    let mc = ac.field("mcpCapabilities")
+    let pc = ac.field("promptCapabilities")
+    let sc = ac.field("sessionCapabilities")
+    let caps = Capabilities{
+        loadSession: ac.field("loadSession").asBool().unwrapOr(false),
+        mcpHttp: mc.field("http").asBool().unwrapOr(false),
+        image: pc.field("image").asBool().unwrapOr(false),
+        resume: sc.has("resume") && !sc.field("resume").isNull(),
+    }
+    let ai = res.field("agentInfo")
+    let aname = ai.field("name").asStr().unwrapOr("")
+    let aver = ai.field("version").asStr().unwrapOr("")
+    var authHint = ""
+    if res.field("authMethods").isArray() {
+        for m in res.field("authMethods").items() {
+            let desc = m.field("description").asStr().unwrapOr(m.field("name").asStr().unwrapOr(""))
+            if len(desc) > 0 { authHint = desc; break }
+        }
+    }
+    sess.sh.with(fn(s: mut &State) {
+        s.caps = caps
+        s.agentName = aname.clone()
+        s.agentVersion = aver.clone()
+        s.authHint = authHint.clone()
+    })
+    return Ok(Unit{})
+}
+
+fn recordSessionMeta(sess: &Session, res: &json.Json, fallbackSid: &str, resumed: bool) {
+    let sid = res.field("sessionId").asStr().unwrapOr(fallbackSid.clone())
+    var copts = parseConfigOptions(&res.field("configOptions"))
+    var lm = parseLegacyModels(res)
+    var lmodels = replace(mut &lm.models, [])
+    let lcur = lm.current.clone()
+    sess.sh.with(fn(s: mut &State) {
+        s.sessionId = sid.clone()
+        s.resumed = resumed
+        s.configOptions = replace(mut &copts, [])
+        s.legacyModels = replace(mut &lmodels, [])
+        s.legacyModel = lcur.clone()
+    })
+}
+
+fn thoughtCandidates(level: &str): []str {
+    if level == "off" { return ["off", "none", "disabled", "minimal", "low", "default"] }
+    if level == "low" { return ["low", "minimal", "default"] }
+    if level == "medium" { return ["medium", "med", "default", "high", "low"] }
+    if level == "high" { return ["high", "default", "max"] }
+    if level == "xhigh" { return ["xhigh", "max", "high"] }
+    return [level.clone()]
+}
+
+fn pickThoughtChoice(opts: &[]ConfigChoice, want: &str): str {
+    for cand in thoughtCandidates(want) {
+        for o in opts {
+            if strings.toLowerAscii(&o.value) == cand { return o.value.clone() }
+        }
+    }
+    return ""
+}
+
+fn setConfigOption(sess: &Session, sid: &str, configId: &str, value: &str, timeoutMs: int): Result[Unit, str] {
+    let params = json.object().
+        with("sessionId", json.string(sid)).
+        with("configId", json.string(configId)).
+        with("value", json.string(value))
+    let res = try callRpc(&sess.sh, "session/set_config_option", params, timeoutMs)
+    if res.field("configOptions").isArray() {
+        var parsed = parseConfigOptions(&res.field("configOptions"))
+        sess.sh.with(fn(s: mut &State) { s.configOptions = replace(mut &parsed, []) })
+    }
+    return Ok(Unit{})
+}
+
+// Applies model and thinking level to an already-open ACP session.
+pub fn (s: &Session) configure(model: &str, thinking: &str, timeoutMs: int): Result[Unit, str] {
+    let tms = if timeoutMs > 0 { timeoutMs } else { DEFAULT_STARTUP_MS }
+    var sid = ""
+    var copts: []ConfigOption = []
+    var lcur = ""
+    var hasLegacy = false
+    s.sh.with(fn(st: mut &State) {
+        sid = st.sessionId.clone()
+        copts = st.configOptions.clone()
+        lcur = st.legacyModel.clone()
+        hasLegacy = len(st.legacyModels) > 0
+    })
+    if len(sid) == 0 { return Err("ACP session has no sessionId") }
+    if len(model) > 0 {
+        var modelCfgId = ""
+        var modelCur = ""
+        for c in &copts {
+            if c.category == "model" || c.id == "model" {
+                modelCfgId = c.id.clone()
+                modelCur = c.currentValue.clone()
+                break
+            }
+        }
+        if len(modelCfgId) > 0 {
+            if modelCur != model {
+                try setConfigOption(s, &sid, &modelCfgId, model, tms)
+                s.sh.with(fn(st: mut &State) { copts = st.configOptions.clone() })
+            }
+        } else if hasLegacy && lcur != model {
+            let _r = try callRpc(&s.sh, "session/set_model",
+                json.object().with("sessionId", json.string(&sid)).with("modelId", json.string(model)), tms)
+            s.sh.with(fn(st: mut &State) { st.legacyModel = model.clone() })
+        }
+    }
+    if len(thinking) > 0 {
+        for c in &copts {
+            if c.category == "thought_level" || c.id == "effort" || c.id == "thinking" {
+                let picked = pickThoughtChoice(&c.options, thinking)
+                if len(picked) > 0 && picked != c.currentValue {
+                    // Best-effort: do not fail turn if a server rejects an effort alias.
+                    let _r = setConfigOption(s, &sid, &c.id, &picked, tms)
+                }
+                break
+            }
+        }
+    }
+    return Ok(Unit{})
+}
+
+// Opens (starts and initializes) an ACP subprocess session scoped to scope.
+pub fn openSession(scope: mut &task.Scope, opts: SessionOptions): Result[Session, str] {
+    if len(opts.command) == 0 { return Err("ACP provider has an empty command") }
+    var argv: []str = []
+    for w in &opts.command {
+        let sub = lxa_config.substituteTemplate(w)
+        if len(sub) > 0 { append(mut &argv, sub) }
+    }
+    if len(argv) == 0 { return Err("ACP provider command resolved to empty") }
+
+    let envEntries = match lxa_config.resolveMcpEntries(&opts.env) {
+        Ok(e) { e }
+        Err(msg) { return Err("ACP env: " + msg) }
+    }
+    var rest: []str = []
+    for i in 1..len(argv) { append(mut &rest, argv[i].clone()) }
+    var cmd = proc.command(&argv[0], rest)
+    if len(opts.cwd) > 0 { cmd.cwd = opts.cwd.clone() }
+    cmd.newGroup = true
+    cmd.stdin = proc.Stdio.Pipe
+    cmd.stdout = proc.Stdio.Pipe
+    cmd.stderr = proc.Stdio.Pipe
+    for e in &envEntries { cmd.setEnv(&e.key, &e.value) }
+
+    var child = match proc.start(&cmd) {
+        Ok(c) { c }
+        Err(e) { return Err($"failed to start ACP command {argv[0]}: {e.toStr()}") }
+    }
+    let sin = child.takeStdin()
+    let sout = child.takeStdout()
+    let serr = child.takeStderr()
+    let task.Handoff{promise: errDoneP, future: errDoneF} = task.promise[int]()
+
+    let st = State{
+        nextId: 0,
+        isClosed: false,
+        eof: false,
+        child: Some(child),
+        stdin: Some(sin),
+        writing: false,
+        writeWaiters: [],
+        stderrTail: "",
+        stderrDoneF: Some(errDoneF),
+        stdoutF: None,
+        stderrF: None,
+        pending: [],
+        lastError: "",
+        caps: Capabilities{loadSession: false, mcpHttp: false, image: false, resume: false},
+        agentName: "",
+        agentVersion: "",
+        authHint: "",
+        sessionId: "",
+        resumed: false,
+        turns: 0,
+        configOptions: [],
+        legacyModels: [],
+        legacyModel: "",
+        perm: Some(opts.perm.sharePerm()),
+        turn: emptyTurnState(),
+    }
+    let sh = task.shared(st)
+    let errF = scope.start(stderrTask, StderrJob{sh: sh.share(), pipe: serr, done: errDoneP})
+    let outF = scope.start(stdoutTask, StdoutJob{sh: sh.share(), pipe: sout})
+    var outBox = Some(outF)
+    var errBox = Some(errF)
+    sh.with(fn(s: mut &State) {
+        s.stdoutF = replace(mut &outBox, None)
+        s.stderrF = replace(mut &errBox, None)
+    })
+
+    let sess = Session{sh: sh}
+    let tms = if opts.startupMs > 0 { opts.startupMs } else { DEFAULT_STARTUP_MS }
+    match initializeAgent(&sess, tms) {
+        Ok(_) {}
+        Err(e) {
+            sess.close()
+            return Err(e)
+        }
+    }
+
+    var caps = Capabilities{loadSession: false, mcpHttp: false, image: false, resume: false}
+    sess.sh.with(fn(s: mut &State) { caps = s.caps })
+    let cwd = if len(opts.cwd) > 0 { opts.cwd.clone() } else { "." }
+    let mcps = json.arrayOf(buildMcpServers(&opts.mcpBridgeUrl, &opts.mcpServers, caps.mcpHttp))
+
+    var created = false
+    if len(opts.resumeSessionId) > 0 && (caps.resume || caps.loadSession) {
+        let method = if caps.resume { "session/resume" } else { "session/load" }
+        let rparams = json.object().
+            with("sessionId", json.string(&opts.resumeSessionId)).
+            with("cwd", json.string(&cwd)).
+            with("mcpServers", mcps.clone())
+        match callRpc(&sess.sh, method, rparams, tms) {
+            Ok(res) {
+                recordSessionMeta(&sess, &res, &opts.resumeSessionId, true)
+                created = true
+            }
+            Err(e) {
+                if lxa_log.enabled() { lxa_log.log("acp", &($"{method} fallback to new: {e}")) }
+            }
+        }
+    }
+    if !created {
+        let nparams = json.object().
+            with("cwd", json.string(&cwd)).
+            with("mcpServers", mcps)
+        match callRpc(&sess.sh, "session/new", nparams, tms) {
+            Ok(res) { recordSessionMeta(&sess, &res, "", false) }
+            Err(e) {
+                sess.close()
+                return Err(e)
+            }
+        }
+    }
+    match sess.configure(&opts.model, &opts.thinking, tms) {
+        Ok(_) {}
+        Err(e) {
+            sess.close()
+            return Err(e)
+        }
+    }
+    return Ok(sess)
+}
+
+fn finalizeTurn(t: &TurnState, stopReason: &str, mutUsage: lxa_core.Usage): TurnResult {
+    var usage = mutUsage
+    if usage.input == 0 && t.contextUsed > 0 { usage.input = t.contextUsed }
+    var parts: []lxa_core.Part = []
+    for it in &t.items {
+        match it {
+            TurnItem.Reasoning(s) { if len(s) > 0 { append(mut &parts, lxa_core.Part.Reasoning(s.clone())) } }
+            TurnItem.Text(s) { if len(s) > 0 { append(mut &parts, lxa_core.Part.Text(s.clone())) } }
+            TurnItem.Tool(idx) {
+                let ev = &t.tools[idx]
+                append(mut &parts, lxa_core.Part.ToolCall{id: ev.callId.clone(), name: ev.name.clone(),
+                    args: ev.args.clone(), extra: ""})
+                let out = if len(ev.output) > 0 { ev.output.clone() }
+                    else if ev.isError { "tool failed".clone() }
+                    else if ev.status == "completed" { "(ok)".clone() }
+                    else { $"status: {ev.status}" }
+                append(mut &parts, lxa_core.Part.ToolResult{id: ev.callId.clone(), output: out, isError: ev.isError})
+            }
+        }
+    }
+    return TurnResult{
+        stopReason: stopReason.clone(),
+        usage: usage,
+        contextUsed: t.contextUsed,
+        contextSize: t.contextSize,
+        costUsd: t.costUsd.clone(),
+        parts: parts,
+        tools: t.tools.clone(),
+        text: t.text.clone(),
+        reasoning: t.reasoning.clone(),
+    }
+}
+
+type PromptJob = record {
+    sh: task.Shared[State]
+    sid: str
+    blocks: []json.Json
+}
+
+type PromptOutcome = closed {
+    Ok(json.Json)
+    Err(str)
+    Cancelled(int)
+}
+
+fn promptWorker(var j: PromptJob): PromptOutcome {
+    let params = json.object().
+        with("sessionId", json.string(&j.sid)).
+        with("prompt", json.arrayOf(replace(mut &j.blocks, [])))
+    return match callRpc(&j.sh, "session/prompt", params, 0) {
+        Ok(res) { PromptOutcome.Ok(res) }
+        Err(e) { PromptOutcome.Err(e) }
+    }
+}
+
+type CancelWatch = record {
+    sh: task.Shared[State]
+    sid: str
+    fs: []task.Future[int]
+}
+
+fn cancelWorker(var j: CancelWatch): PromptOutcome {
+    let f = pop(mut &j.fs)
+    let code = match f.wait() {
+        Ok(c) { c }
+        Err(_) { 1 }
+    }
+    let _c = notifyRpc(&j.sh, "session/cancel", json.object().with("sessionId", json.string(&j.sid)))
+    return PromptOutcome.Cancelled(code)
+}
+
+// Sends prompt content blocks on the open ACP session and waits for the turn to
+// complete or be cancelled via optional cancelF.
+pub fn (s: &Session) prompt(blocks: []json.Json, sink: box TurnSink, cancelF: Option[task.Future[int]]): Result[TurnResult, lxa_core.ProviderError] {
+    var sid = ""
+    var already = false
+    var sinkBox = Some(sink.shareSink())
+    s.sh.with(fn(st: mut &State) {
+        sid = st.sessionId.clone()
+        already = st.turn.active
+        if !already {
+            st.turns += 1
+            st.turn = TurnState{active: true, items: [], tools: [], text: "", reasoning: "",
+                contextUsed: 0, contextSize: 0, costUsd: "", sink: replace(mut &sinkBox, None)}
+        }
+    })
+    if already { return Err(lxa_core.ProviderError{msg: "ACP turn already in flight", status: 0, retryAfterMs: -1}) }
+    if len(sid) == 0 {
+        s.sh.with(fn(st: mut &State) { st.turn = emptyTurnState() })
+        return Err(lxa_core.ProviderError{msg: "ACP session has no sessionId", status: 0, retryAfterMs: -1})
+    }
+
+    let shPrompt = s.sh.share()
+    let shCancel = s.sh.share()
+    var blocksBox = blocks
+    var cfBox = cancelF
+    var outcome = PromptOutcome.Cancelled(1)
+    if cfBox.isSome() {
+        var cf = [replace(mut &cfBox, None).unwrap()]
+        outcome = task.scoped(fn(ts: mut &task.Scope): PromptOutcome {
+            let pf = ts.start(promptWorker, PromptJob{sh: shPrompt.share(), sid: sid.clone(), blocks: replace(mut &blocksBox, [])})
+            let wf = ts.start(cancelWorker, CancelWatch{sh: shCancel.share(), sid: sid.clone(), fs: [pop(mut &cf)]})
+            return match task.any([pf, wf]) {
+                Ok(v) { v }
+                Err(_) { PromptOutcome.Cancelled(1) }
+            }
+        })
+    } else {
+        let params = json.object().
+            with("sessionId", json.string(&sid)).
+            with("prompt", json.arrayOf(replace(mut &blocksBox, [])))
+        outcome = match callRpc(&s.sh, "session/prompt", params, 0) {
+            Ok(j) { PromptOutcome.Ok(j) }
+            Err(e) { PromptOutcome.Err(e) }
+        }
+    }
+
+    var snap = emptyTurnState()
+    var hint = ""
+    s.sh.with(fn(st: mut &State) {
+        snap = replace(mut &st.turn, emptyTurnState())
+        hint = st.authHint.clone()
+    })
+
+    match outcome {
+        PromptOutcome.Cancelled(code) {
+            return Err(lxa_core.ProviderError{msg: $"cancelled ({code})", status: 0, retryAfterMs: -1})
+        }
+        PromptOutcome.Ok(j) {
+            let stop = j.field("stopReason").asStr().unwrapOr("end_turn")
+            let u = j.field("usage")
+            let usage = lxa_core.Usage{
+                input: u.field("inputTokens").asInt().unwrapOr(0),
+                output: u.field("outputTokens").asInt().unwrapOr(0),
+                cached: u.field("cachedReadTokens").asInt().unwrapOr(0),
+                reasoning: u.field("thoughtTokens").asInt().unwrapOr(0),
+            }
+            return Ok(finalizeTurn(&snap, &stop, usage))
+        }
+        PromptOutcome.Err(msg) {
+            var full = msg.clone()
+            if len(hint) > 0 && (strings.contains(&strings.toLowerAscii(&full), "auth") ||
+                    strings.contains(&strings.toLowerAscii(&full), "login") ||
+                    strings.contains(&strings.toLowerAscii(&full), "credential")) {
+                full += $" ({hint})"
+            }
+            return Err(lxa_core.ProviderError{msg: full, status: 0, retryAfterMs: -1})
+        }
+    }
+}
+
+pub fn (s: &Session) cancelTurn(): TurnResult {
+    var sid = ""
+    var snap = emptyTurnState()
+    s.sh.with(fn(st: mut &State) {
+        sid = st.sessionId.clone()
+        snap = replace(mut &st.turn, emptyTurnState())
+    })
+    if len(sid) > 0 {
+        let _c = notifyRpc(&s.sh, "session/cancel", json.object().with("sessionId", json.string(&sid)))
+    }
+    return finalizeTurn(&snap, "cancelled", lxa_core.Usage{input: 0, output: 0, cached: 0, reasoning: 0})
+}
+
+pub fn (s: &Session) close() {
+    var pwOpt: Option[proc.PipeWriter] = None
+    var childOpt: Option[proc.Child] = None
+    var stdoutF: Option[task.Future[int]] = None
+    var stderrF: Option[task.Future[int]] = None
+    var drain: []PendingReq = []
+    var writeWake: []task.Promise[int] = []
+    var alreadyClosed = false
+
+    s.sh.with(fn(st: mut &State) {
+        if st.isClosed {
+            alreadyClosed = true
+            return
+        }
+        st.isClosed = true
+        pwOpt = replace(mut &st.stdin, None)
+        childOpt = replace(mut &st.child, None)
+        stdoutF = replace(mut &st.stdoutF, None)
+        stderrF = replace(mut &st.stderrF, None)
+        drain = replace(mut &st.pending, [])
+        writeWake = replace(mut &st.writeWaiters, [])
+    })
+    if alreadyClosed { return }
+    while len(drain) > 0 { pop(mut &drain).promise.complete(RpcOutcome.Failed("ACP session closed")) }
+    while len(writeWake) > 0 { pop(mut &writeWake).complete(0) }
+    match replace(mut &pwOpt, None) {
+        Some(pw0) { var pw = pw0; pw.close() }
+        None {}
+    }
+    match replace(mut &childOpt, None) {
+        Some(ch0) {
+            var ch = ch0
+            let ex = task.within(CLOSE_GRACE_MS, fn(): Result[proc.Exit, proc.ProcError] { return ch.wait() })
+            if ex.isErr() {
+                let _s = ch.signal(15)
+                let _w1 = task.within(500, fn(): Result[proc.Exit, proc.ProcError] { return ch.wait() })
+                if _w1.isErr() {
+                    let _k = ch.kill()
+                    let _w2 = task.within(500, fn(): Result[proc.Exit, proc.ProcError] { return ch.wait() })
+                }
+            }
+        }
+        None {}
+    }
+    stdoutF = None
+    stderrF = None
+}
+
+type NoopPerm = record {}
+
+fn (n: &NoopPerm) decide(req: &PermissionRequest): Option[str] { return None }
+fn (n: &NoopPerm) sharePerm(): box PermissionResponder { return NoopPerm{} }
+
+// Starts a short-lived ACP session and returns its advertised models.
+pub fn discoverModels(command: &[]str, env: &[]lxa_config.McpEntry, cwd: &str): Result[[]ModelInfo, str] {
+    return task.scoped(fn(sc: mut &task.Scope): Result[[]ModelInfo, str] {
+        let perm: box PermissionResponder = NoopPerm{}
+        let opts = SessionOptions{
+            command: strings.owned(command),
+            env: cloneEntries(env),
+            cwd: cwd.clone(),
+            mcpBridgeUrl: "",
+            mcpServers: [],
+            resumeSessionId: "",
+            model: "",
+            thinking: "",
+            startupMs: DISCOVER_TIMEOUT_MS,
+            perm: perm,
+        }
+        match openSession(mut &sc, opts) {
+            Ok(sess) {
+                let ms = sess.models()
+                sess.close()
+                return Ok(ms)
+            }
+            Err(e) { return Err(e) }
+        }
+    })
+}
+
+fn cloneEntries(xs: &[]lxa_config.McpEntry): []lxa_config.McpEntry {
+    var out: []lxa_config.McpEntry = []
+    for x in xs { append(mut &out, x.clone()) }
+    return out
+}

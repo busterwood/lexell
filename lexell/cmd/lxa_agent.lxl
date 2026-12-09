@@ -43,6 +43,9 @@ import "./lxa_jobs"
 import "./lxa_log"
 import "./lxa_db"
 import "./lxa_mcp_host"
+import "./lxa_acp"
+import "./lxa_acp_host"
+import "./lxa_mcp_srv"
 import "fs"
 
 // Limits (decision R12).
@@ -117,6 +120,7 @@ pub type Runtime = record {
     jobs: lxa_jobs.Jobs
     pub dbs: lxa_db.DbManager
     pub mcp: lxa_mcp_host.McpManager
+    pub acp: lxa_acp_host.AcpManager
 }
 
 pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts: Options): Runtime {
@@ -124,12 +128,18 @@ pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts
     return Runtime{store: st.share(), bus: bus.share(), reg: task.shared(Reg{opts: opts, cfg: cfg, active: [], waiting: [],
         deadlocked: [], stops: [], pokes: [], wake: [], waiters: [], asks: [], nextAsk: 1, stopping: false, paused: paused,
         keys: [], refreshing: false, hb: [], stopped: [], jobStarts: [], jobStops: [], jobDone: [], sizes: []}),
-        jobs: lxa_jobs.newJobs(), dbs: lxa_db.newManager(), mcp: lxa_mcp_host.newManager()}
+        jobs: lxa_jobs.newJobs(), dbs: lxa_db.newManager(), mcp: lxa_mcp_host.newManager(),
+        acp: lxa_acp_host.newManager()}
 }
 
 pub fn (rt: &Runtime) share(): Runtime {
     return Runtime{store: rt.store.share(), bus: rt.bus.share(), reg: rt.reg.share(), jobs: rt.jobs.share(), dbs: rt.dbs.share(),
-        mcp: rt.mcp.share()}
+        mcp: rt.mcp.share(), acp: rt.acp.share()}
+}
+
+// Discovers models offered by an ACP provider via session/new configOptions (cached per provider config).
+pub fn (rt: &Runtime) discoverAcp(p: &lxa_config.Provider): Result[[]lxa_acp.ModelInfo, str] {
+    return rt.acp.discoverProvider(p, &rt.options().root)
 }
 
 // ---- the config: read at each request, swapped by a reload
@@ -239,6 +249,7 @@ pub fn (rt: &Runtime) interrupt(agent: int) {
     for k in kids { rt.interrupt(k) }
     var hit = false
     var p: []task.Promise[int] = []
+    var askDeny: []task.Promise[int] = []
     rt.reg.with(fn(r: mut &Reg) {
         var keep: []Stop = []
         while len(r.stops) > 0 {
@@ -246,11 +257,19 @@ pub fn (rt: &Runtime) interrupt(agent: int) {
             if s.agent == agent { append(mut &p, s.p) } else { append(mut &keep, s) }
         }
         r.stops = keep
+        var keepAsks: []Ask = []
+        while len(r.asks) > 0 {
+            let a = pop(mut &r.asks)
+            if a.agent == agent { append(mut &askDeny, a.p) } else { append(mut &keepAsks, a) }
+        }
+        r.asks = keepAsks
         hit = len(p) > 0
         // Between two steps: the next one stops at once.
         if !hit { for x in &r.active { if x == agent { append(mut &r.stopped, agent) } } }
     })
     for x in p { x.complete(STOP_INTERRUPT) }
+    for x in askDeny { x.complete(2) }
+    rt.pokeWaiter(agent)
     if !hit {
         // No step running: settle it here.
         let ir = rt.store.indexReasoning
@@ -291,6 +310,7 @@ pub fn (rt: &Runtime) shutdown() {
     for x in p { x.complete(STOP_SHUTDOWN) }
     for x in w { x.complete(0) }
     rt.mcp.stop()
+    rt.acp.stop()
 }
 
 // What will carry on next time: "2 agents will resume with lxa -c".
@@ -447,6 +467,7 @@ pub fn run(rt: Runtime): Result[str, str] {
     task.scope(fn(s: mut &task.Scope) {
         s.spawn(heartbeat, rt.share())
         s.spawn(lxa_mcp_host.runSupervisor, rt.mcp.share())
+        s.spawn(lxa_acp_host.runSupervisor, rt.acp.share())
         // The tasks of running jobs: dropping one's future cancels it, which
         // stops its command (SIGTERM, 2 s, SIGKILL).
         var jobFs: []JobF = []
@@ -521,6 +542,7 @@ pub fn run(rt: Runtime): Result[str, str] {
         }
         rt.reg.with(fn(r: mut &Reg) { while len(r.hb) > 0 { pop(mut &r.hb).complete(0) } })
         rt.mcp.stop()
+        rt.acp.stop()
         // Quitting, or lxa run with every agent idle: the jobs stop.
         jobFs = []
     })
@@ -1061,6 +1083,9 @@ pub fn (rt: &Runtime) takesImages(res: &lxa_config.Resolved): int {
 // context_length; 0 when it gives none or does not answer within seconds)
 // and whether the model takes images (OpenRouter's input_modalities).
 fn (rt: &Runtime) advertised(res: &lxa_config.Resolved): Advertised {
+    if res.api == "acp" {
+        return Advertised{baseUrl: "", model: res.model.clone(), context: res.context, images: res.images}
+    }
     match rt.sizeOf(&res.baseUrl, &res.model) {
         Some(a) { return a }
         None {}
@@ -1232,6 +1257,7 @@ pub fn (rt: &Runtime) complete(agent: int, model: &str, thinking: &str, system: 
         Ok(x) { x }
         Err(e) { return Err(e.toStr()) }
     }
+    if res.api == "acp" { return rt.completeAcp(agent, &res, system, prompt) }
     let prov = try rt.provider(&res, &a, false)
     let turns = [lxa_core.Turn{role: lxa_core.Role.User, parts: [lxa_core.Part.Text(prompt.clone())]}]
     if lxa_log.enabled() { lxa_log.log("agent", &($"complete agent={agent} model={model}")) }
@@ -1412,6 +1438,9 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
     let su = match rt.setup(agent) {
         Ok(s) { s }
         Err(e) { return rt.failed(agent, &e) }
+    }
+    if su.res.api == "acp" && len(rt.options().script) == 0 {
+        return rt.requestAcp(agent, &su, ctx)
     }
     let ir = rt.store.indexReasoning
     let es = match rt.store.use(fn(db: &sqlite.Db): Result[[]lxa_store.Meta, lxa_store.Error] { return lxa_store.segmentMeta(db, agent) }) {
@@ -1727,25 +1756,62 @@ fn (rt: &Runtime) stopped(agent: int) {
 }
 
 fn (rt: &Runtime) commitReply(agent: int, su: &Setup, reply: &lxa_core.Reply, lastSeq: int) {
+    rt.commitReplyWith(agent, su, reply, lastSeq, false)
+}
+
+fn acpToolErrored(parts: &[]lxa_core.Part, callId: &str): bool {
+    for p in parts {
+        match p {
+            lxa_core.Part.ToolResult(id, _, isErr) { if id == callId { return isErr } }
+            else {}
+        }
+    }
+    return false
+}
+
+fn acpToolName(parts: &[]lxa_core.Part, callId: &str): str {
+    for p in parts {
+        match p {
+            lxa_core.Part.ToolCall(id, name, _, _) { if id == callId { return name.clone() } }
+            else {}
+        }
+    }
+    return ""
+}
+
+fn (rt: &Runtime) commitReplyWith(agent: int, su: &Setup, reply: &lxa_core.Reply, lastSeq: int, completedTools: bool) {
     let ir = rt.store.indexReasoning
     let cost = costOf(&su.res, &reply.usage)
     let u = reply.usage
     var ids: []int = []
     let r = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
         var any = false
+        var endedTool = false
         for p in &reply.parts {
-            var e = lxa_store.entryOf(lxa_core.Role.Assistant, p.clone())
+            var e = match p {
+                lxa_core.Part.ToolResult(_, _, _) { lxa_store.entryOf(lxa_core.Role.Tool, p.clone()) }
+                else { lxa_store.entryOf(lxa_core.Role.Assistant, p.clone()) }
+            }
             match p {
-                lxa_core.Part.ToolCall(_, name, _, _) {
-                    e.status = "pending"
+                lxa_core.Part.ToolCall(cid, name, _, _) {
+                    e.status = if completedTools {
+                        if acpToolErrored(&reply.parts, cid) { "error".clone() } else { "done".clone() }
+                    } else {
+                        "pending".clone()
+                    }
                     e.tool = name.clone()
+                    endedTool = false
                 }
-                else {}
+                lxa_core.Part.ToolResult(cid, _, _) {
+                    e.tool = acpToolName(&reply.parts, cid)
+                    endedTool = true
+                }
+                else { endedTool = false }
             }
             append(mut &ids, try lxa_store.appendEntry(db, agent, &e, ir))
             any = true
         }
-        if !any {
+        if !any || (completedTools && endedTool) {
             append(mut &ids, try lxa_store.appendEntry(db, agent, &lxa_store.entryOf(lxa_core.Role.Assistant, lxa_core.Part.Text("")), ir))
         }
         let seq = try lxa_store.lastSeq(db, agent)
@@ -1898,6 +1964,7 @@ pub fn (rt: &Runtime) undo(agent: int, prompt: int): Result[Undone, str] {
     }).unwrapOr([])
     for k in kids { rt.interrupt(k) }
     for id in rt.jobs.reassign(agent, b, p.entry) { rt.stopJob(id, "stopped by /undo") }
+    rt.acp.dropAgent(agent)
     rt.wakeSupervisor()
     return Ok(Undone{agent: b, text: p.text})
 }
@@ -1918,6 +1985,7 @@ pub fn (rt: &Runtime) redo(agent: int): Result[int, str] {
     }
     if base == 0 { return Err("there is nothing to redo") }
     rt.jobs.moveAll(agent, base)
+    rt.acp.dropAgent(agent)
     rt.wakeSupervisor()
     return Ok(base)
 }
@@ -2322,6 +2390,29 @@ fn answerTask(f: task.Future[int]): Done {
     }
 }
 
+// Asks the user without registering an extra r.stops waiter (for tasks nested
+// under an outer rt.race such as ACP callbacks). interrupt() and shutdown()
+// both complete r.asks for this agent.
+fn (rt: &Runtime) askUserRaw(agent: int, tool: &str, detail: &str): Option[bool] {
+    let task.Handoff{promise: p, future: f} = task.promise[int]()
+    var id = 0
+    var stopped = false
+    var pp = [p]
+    rt.reg.with(fn(r: mut &Reg) {
+        if r.stopping { stopped = true; return }
+        for s in &r.stopped { if s == agent { stopped = true; return } }
+        id = r.nextAsk
+        r.nextAsk += 1
+        append(mut &r.asks, Ask{id: id, agent: agent, p: pop(mut &pp)})
+    })
+    if stopped { return None }
+    rt.bus.publish(lxa_core.Event.AskPermission{agent: agent, ask: id, tool: tool.clone(), detail: detail.clone()})
+    return match f.wait() {
+        Ok(v) { if rt.stopping() { None } else { Some(v == 1) } }
+        Err(_) { None }
+    }
+}
+
 // Asks the user whether agent may run a call; true to allow.
 fn (rt: &Runtime) askUser(agent: int, tool: &str, detail: &str): Option[bool] {
     let task.Handoff{promise: p, future: f} = task.promise[int]()
@@ -2547,6 +2638,92 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
     }
 }
 
+type StopTx = record { out: lxa_tools.Out; ok: bool; mailTo: int; stopNow: int }
+type SendTx = record { out: lxa_tools.Out; ok: bool; mailTo: int }
+type TaskTx = record { out: lxa_tools.Out; ok: bool; started: int; bg: bool; label: str }
+
+fn stopSubagentDb(db: &sqlite.Db, agent: int, me: &lxa_store.Agent, label: &str, mode: &str, reason: &str): Result[StopTx, lxa_store.Error] {
+    let target = try lxa_store.agentByLabel(db, me.session, label)
+    var problem = ""
+    if target == 0 { problem = "there is no agent " + label }
+    else if !(try descendsFrom(db, target, agent)) { problem = label + " is not one of your subagents" }
+    if len(problem) > 0 { return Ok(StopTx{out: lxa_tools.fail(problem), ok: false, mailTo: 0, stopNow: 0}) }
+    let ta = try lxa_store.agentRow(db, target)
+    if ta.state != lxa_core.AgentState.Running && ta.state != lxa_core.AgentState.Waiting {
+        return Ok(StopTx{out: lxa_tools.ok(label + " is not running (it is " + ta.state.toStr() + "); nothing to stop"),
+            ok: true, mailTo: 0, stopNow: 0})
+    }
+    let why = if len(reason) > 0 { " (" + reason + ")" } else { "" }
+    if mode == "wrap_up" {
+        let _rd = try lxa_store.queueMail(db, target, &me.label, &("[stop" + why + "] Finish the step you are on, " +
+            "start nothing new, and end now with your report: what you did, what you found, and what is left."), "next_step")
+        return Ok(StopTx{out: lxa_tools.ok("asked " + label + " to wrap up; its report will come to you " +
+            (if ta.background { "as a message" } else { "as its task's result" })), ok: true, mailTo: target, stopNow: 0})
+    }
+    let sofar = try lastText(db, target)
+    return Ok(StopTx{out: lxa_tools.ok("stopped " + label + why + ": its stream is cancelled and its commands " +
+        "are ended; its transcript keeps what it did (history_read)." + (if len(sofar) > 0 { " Its last words: " + sofar } else { "" })),
+        ok: true, mailTo: 0, stopNow: target})
+}
+
+fn sendMessageDb(db: &sqlite.Db, agent: int, me: &lxa_store.Agent, to: &str, text: &str): Result[SendTx, lxa_store.Error] {
+    var problem = ""
+    let byParent = to == "parent" && me.parent != 0
+    let target = if byParent { me.parent } else { try lxa_store.agentByLabel(db, me.session, to) }
+    if len(text) == 0 { problem = "the message is empty" }
+    else if len(text) > MAX_MESSAGE { problem = "the message is over 64 KiB: write it to a file and send the path" }
+    else if target == 0 { problem = if to == "parent" { "you have no parent agent".clone() } else { "there is no agent " + to } }
+    else {
+        // Only between a parent and its direct children (decision R9).
+        let ta = try lxa_store.agentRow(db, target)
+        if ta.parent != agent && me.parent != target {
+            problem = "messages go only between an agent and its parent or its own subagents"
+        }
+    }
+    if len(problem) > 0 { return Ok(SendTx{out: lxa_tools.fail(problem), ok: false, mailTo: 0}) }
+    let _r30 = try lxa_store.queueMail(db, target, &me.label, text, "next_step")
+    return Ok(SendTx{out: lxa_tools.ok("sent to " + to), ok: true, mailTo: target})
+}
+
+fn startSubagentDb(db: &sqlite.Db, cfg: &lxa_config.Config, root: &str, agent: int, me: &lxa_store.Agent,
+        defIn: &str, desc: &str, prompt: &str, parentCall: &str, bg: bool, ir: bool): Result[TaskTx, lxa_store.Error] {
+    var depth = 1
+    var up = me.parent
+    while up != 0 {
+        depth += 1
+        up = (try lxa_store.agentRow(db, up)).parent
+    }
+    if depth > MAX_DEPTH {
+        return Ok(TaskTx{out: lxa_tools.fail($"subagents nest at most {MAX_DEPTH} levels deep"),
+            ok: false, started: 0, bg: bg, label: ""})
+    }
+    var def = if len(defIn) > 0 { defIn.clone() } else { "general".clone() }
+    var names = ""
+    var known = false
+    for sd in lxa_defs.subagents(cfg, "") {
+        if sd.name == def { known = true }
+        names += (if len(names) > 0 { ", " } else { "" }) + sd.name
+    }
+    if !known {
+        return Ok(TaskTx{out: lxa_tools.fail($"there is no subagent {def}; there are: {names}"),
+            ok: false, started: 0, bg: bg, label: ""})
+    }
+    let rec = lxa_defs.current(cfg, &def, root, true)
+    var model = me.model.clone()
+    match cfg.agent(&def) {
+        Some(ac) { if len(ac.model) > 0 { model = ac.model.clone() } }
+        None {}
+    }
+    let label = try lxa_store.nextLabel(db, me.session, &def, desc)
+    let child = try lxa_store.newAgent(db, &lxa_store.NewAgent{session: me.session, parent: agent, label: label.clone(),
+        def: def.clone(), model: model, color: "", parentCall: parentCall.clone(), background: bg,
+        state: lxa_core.AgentState.Running, definition: lxa_defs.encode(&rec)})
+    let _r33 = try lxa_store.appendEntry(db, child, &lxa_store.entryOf(lxa_core.Role.User,
+        lxa_core.Part.Text(prompt.clone())), ir)
+    return Ok(TaskTx{out: lxa_tools.ok($"started {label} in the background; its report will come to you as a message"),
+        ok: true, started: child, bg: bg, label: label})
+}
+
 // plan, send and task.
 fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): bool {
     let o = rt.options()
@@ -2554,6 +2731,7 @@ fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): b
     var started = 0
     var mailTo = 0
     var stopNow = 0
+    let cfg = rt.config()
     let r = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
         if c.name == "agents" {
             let text = try agentsList(db, agent, su.a.session, lxa_tools.argBool(args, "all"))
@@ -2561,37 +2739,11 @@ fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): b
             return Ok(Unit{})
         }
         if c.name == "stop" {
-            let label = lxa_tools.argStr(args, "agent")
-            let mode = lxa_tools.argStr(args, "mode")
-            let reason = lxa_tools.argStr(args, "reason")
-            let target = try lxa_store.agentByLabel(db, su.a.session, &label)
-            var problem = ""
-            if target == 0 { problem = "there is no agent " + label }
-            else if !(try descendsFrom(db, target, agent)) { problem = label + " is not one of your subagents" }
-            if len(problem) > 0 {
-                let _rb = try commitOut(db, agent, c, &lxa_tools.fail(problem), "error", ir)
-                return Ok(Unit{})
-            }
-            let ta = try lxa_store.agentRow(db, target)
-            if ta.state != lxa_core.AgentState.Running && ta.state != lxa_core.AgentState.Waiting {
-                let _rc = try commitOut(db, agent, c, &lxa_tools.ok(label + " is not running (it is " + ta.state.toStr() +
-                    "); nothing to stop"), "done", ir)
-                return Ok(Unit{})
-            }
-            let why = if len(reason) > 0 { " (" + reason + ")" } else { "" }
-            if mode == "wrap_up" {
-                let _rd = try lxa_store.queueMail(db, target, &su.a.label, &("[stop" + why + "] Finish the step you are on, " +
-                    "start nothing new, and end now with your report: what you did, what you found, and what is left."), "next_step")
-                let _re = try commitOut(db, agent, c, &lxa_tools.ok("asked " + label + " to wrap up; its report will come to you " +
-                    (if ta.background { "as a message" } else { "as its task's result" })), "done", ir)
-                mailTo = target
-                return Ok(Unit{})
-            }
-            let sofar = try lastText(db, target)
-            let _rf = try commitOut(db, agent, c, &lxa_tools.ok("stopped " + label + why + ": its stream is cancelled and its commands " +
-                "are ended; its transcript keeps what it did (history_read)." + (if len(sofar) > 0 { " Its last words: " + sofar } else { "" })),
-                "done", ir)
-            stopNow = target
+            let sr = try stopSubagentDb(db, agent, &su.a, &lxa_tools.argStr(args, "agent"),
+                &lxa_tools.argStr(args, "mode"), &lxa_tools.argStr(args, "reason"))
+            let _rb = try commitOut(db, agent, c, &sr.out, if sr.ok { "done" } else { "error" }, ir)
+            mailTo = sr.mailTo
+            stopNow = sr.stopNow
             return Ok(Unit{})
         }
         if c.name == "plan" {
@@ -2601,73 +2753,24 @@ fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): b
             return Ok(Unit{})
         }
         if c.name == "send" {
-            let to = lxa_tools.argStr(args, "to")
-            let text = lxa_tools.argStr(args, "text")
-            var problem = ""
-            let byParent = to == "parent" && su.a.parent != 0
-            let target = if byParent { su.a.parent } else { try lxa_store.agentByLabel(db, su.a.session, &to) }
-            if len(text) == 0 { problem = "the message is empty" }
-            else if len(text) > MAX_MESSAGE { problem = "the message is over 64 KiB: write it to a file and send the path" }
-            else if target == 0 { problem = if to == "parent" { "you have no parent agent".clone() } else { "there is no agent " + to } }
-            else {
-                // Only between a parent and its direct children (decision R9).
-                let ta = try lxa_store.agentRow(db, target)
-                if ta.parent != agent && su.a.parent != target {
-                    problem = "messages go only between an agent and its parent or its own subagents"
-                }
-            }
-            if len(problem) > 0 {
-                let _r29 = try commitOut(db, agent, c, &lxa_tools.fail(problem), "error", ir)
-                return Ok(Unit{})
-            }
-            let _r30 = try lxa_store.queueMail(db, target, &su.a.label, &text, "next_step")
-            let _r31 = try commitOut(db, agent, c, &lxa_tools.ok("sent to " + to), "done", ir)
-            mailTo = target
+            let sr = try sendMessageDb(db, agent, &su.a, &lxa_tools.argStr(args, "to"), &lxa_tools.argStr(args, "text"))
+            let _r29 = try commitOut(db, agent, c, &sr.out, if sr.ok { "done" } else { "error" }, ir)
+            mailTo = sr.mailTo
             return Ok(Unit{})
         }
-        // task: a subagent, with its prompt, in the same transaction as the call's running mark.
-        var depth = 1
-        var up = su.a.parent
-        while up != 0 {
-            depth += 1
-            up = (try lxa_store.agentRow(db, up)).parent
-        }
-        if depth > MAX_DEPTH {
-            let _r32 = try commitOut(db, agent, c, &lxa_tools.fail($"subagents nest at most {MAX_DEPTH} levels deep"), "error", ir)
+        let tr = try startSubagentDb(db, &cfg, &o.root, agent, &su.a, &lxa_tools.argStr(args, "agent"),
+            &lxa_tools.argStr(args, "description"), &lxa_tools.argStr(args, "prompt"), &c.id,
+            lxa_tools.argBool(args, "background"), ir)
+        if !tr.ok {
+            let _r32 = try commitOut(db, agent, c, &tr.out, "error", ir)
             return Ok(Unit{})
         }
-        var def = lxa_tools.argStr(args, "agent")
-        if len(def) == 0 { def = "general" }
-        let bg = lxa_tools.argBool(args, "background")
-        let cfg = rt.config()
-        var names = ""
-        var known = false
-        for sd in lxa_defs.subagents(&cfg, "") {
-            if sd.name == def { known = true }
-            names += (if len(names) > 0 { ", " } else { "" }) + sd.name
-        }
-        if !known {
-            let _r35 = try commitOut(db, agent, c, &lxa_tools.fail($"there is no subagent {def}; there are: {names}"), "error", ir)
-            return Ok(Unit{})
-        }
-        let rec = lxa_defs.current(&cfg, &def, &o.root, true)
-        var model = su.a.model.clone()
-        match cfg.agent(&def) {
-            Some(ac) { if len(ac.model) > 0 { model = ac.model.clone() } }
-            None {}
-        }
-        let label = try lxa_store.nextLabel(db, su.a.session, &def, &lxa_tools.argStr(args, "description"))
-        let child = try lxa_store.newAgent(db, &lxa_store.NewAgent{session: su.a.session, parent: agent, label: label.clone(),
-            def: def.clone(), model: model, color: "", parentCall: c.id.clone(), background: bg,
-            state: lxa_core.AgentState.Running, definition: lxa_defs.encode(&rec)})
-        let _r33 = try lxa_store.appendEntry(db, child, &lxa_store.entryOf(lxa_core.Role.User,
-            lxa_core.Part.Text(lxa_tools.argStr(args, "prompt"))), ir)
-        if bg {
-            let _r34 = try commitOut(db, agent, c, &lxa_tools.ok($"started {label} in the background; its report will come to you as a message"), "done", ir)
+        if tr.bg {
+            let _r34 = try commitOut(db, agent, c, &tr.out, "done", ir)
         } else {
             try lxa_store.setStatus(db, c.entry, "running")
         }
-        started = child
+        started = tr.started
         return Ok(Unit{})
     })
     if r.isErr() {
@@ -3061,14 +3164,16 @@ fn finished(s: lxa_core.AgentState): bool {
         s == lxa_core.AgentState.Idle
 }
 
-fn waitTask(j: WaitJob): int {
-    let WaitJob{rt: rt, agent: agent, call: c, args: args} = move(j)
-    let ir = rt.store.indexReasoning
-    var labels: []str = []
-    match args.get("agents") {
-        Some(a) { for x in a.items() { append(mut &labels, x.asStr().unwrapOr("")) } }
-        None {}
-    }
+fn (rt: &Runtime) agentInterrupted(agent: int): bool {
+    var hit = false
+    rt.reg.with(fn(r: mut &Reg) {
+        if r.stopping { hit = true; return }
+        for s in &r.stopped { if s == agent { hit = true; return } }
+    })
+    return hit
+}
+
+fn (rt: &Runtime) waitAgentsLoop(agent: int, var labels: []str, any: bool, timeout: int, allowMailWake: bool): Option[lxa_tools.Out] {
     if len(labels) == 0 {
         // All of one's own subagents.
         match rt.store.use(fn(db: &sqlite.Db): Result[[]str, lxa_store.Error] {
@@ -3081,9 +3186,6 @@ fn waitTask(j: WaitJob): int {
             Err(_) {}
         }
     }
-    let mode = lxa_tools.argStr(&args, "mode")
-    let any = mode == "any"
-    let timeout = lxa_tools.argInt(&args, "timeout_ms", 600000)
     let deadline = if timeout > 0 { time.unixMillis() + timeout } else { 0 }
     var out = lxa_tools.ok("")
     while true {
@@ -3112,11 +3214,11 @@ fn waitTask(j: WaitJob): int {
                 }
             }
             if len(problem) > 0 { return Ok(["error", problem]) }
-            let mail = try lxa_store.waitingMail(db, agent)
             var from = ""
-            for m in &mail { if m.delivery != "user_turn" { from = m.from.clone() } }
-            // With no subagents, a subagent waits for a message from its parent;
-            // the main agent has nothing to wait for.
+            if allowMailWake {
+                let mail = try lxa_store.waitingMail(db, agent)
+                for m in &mail { if m.delivery != "user_turn" { from = m.from.clone() } }
+            }
             let all = if len(labels) == 0 { me.parent == 0 } else { done == len(labels) }
             let state = if all || (any && done > 0) { "done" } else if len(from) > 0 { "mail:" + from } else { "wait" }
             var res = [state]
@@ -3177,15 +3279,32 @@ fn waitTask(j: WaitJob): int {
         })
         match w {
             Ok(_) {}
-            Err(why) { if why != task.Cancelled.Timeout { return 0 } }
+            Err(why) { if why != task.Cancelled.Timeout { return None } }
         }
-        if rt.stopping() { return 0 }
+        if rt.agentInterrupted(agent) { return None }
     }
     rt.reg.with(fn(r: mut &Reg) {
         var keep: []int = []
         for x in &r.deadlocked { if x != agent { append(mut &keep, x) } }
         r.deadlocked = keep
     })
+    return Some(out)
+}
+
+fn waitTask(j: WaitJob): int {
+    let WaitJob{rt: rt, agent: agent, call: c, args: args} = move(j)
+    let ir = rt.store.indexReasoning
+    var labels: []str = []
+    match args.get("agents") {
+        Some(a) { for x in a.items() { append(mut &labels, x.asStr().unwrapOr("")) } }
+        None {}
+    }
+    let mode = lxa_tools.argStr(&args, "mode")
+    let timeout = lxa_tools.argInt(&args, "timeout_ms", 600000)
+    let out = match rt.waitAgentsLoop(agent, labels, mode == "any", timeout, true) {
+        Some(o) { o }
+        None { return 0 }
+    }
     let id = rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
         return commitOut(db, agent, &c, &out, if out.isError { "error" } else { "done" }, ir)
     }).unwrapOr(0)
@@ -3384,4 +3503,622 @@ pub fn (rt: &Runtime) compactNow(agent: int, r: &lxa_compact.Request): Result[Un
     rt.unpause()
     rt.poke(agent)
     return Ok(Unit{})
+}
+
+// ---- ACP execution (Claude Code ACP, OpenCode ACP, etc.)
+
+type AcpCursor = record {
+    provider: str
+    sessionId: str
+    sentSeq: int
+}
+
+fn acpCursorKey(agent: int, segment: int): str { return $"agent:{agent}:{segment}" }
+
+fn loadAcpCursor(st: &lxa_store.Store, agent: int, segment: int): AcpCursor {
+    let raw = st.setting("acp", &acpCursorKey(agent, segment)).unwrapOr(None).unwrapOr("")
+    if len(raw) == 0 { return AcpCursor{provider: "", sessionId: "", sentSeq: 0} }
+    let j = json.parse(&raw).unwrapOr(json.object())
+    return AcpCursor{
+        provider: j.field("provider").asStr().unwrapOr(""),
+        sessionId: j.field("sessionId").asStr().unwrapOr(""),
+        sentSeq: j.field("sentSeq").asInt().unwrapOr(0),
+    }
+}
+
+fn saveAcpCursor(st: &lxa_store.Store, agent: int, segment: int, c: &AcpCursor) {
+    let val = json.object().
+        with("provider", json.string(&c.provider)).
+        with("sessionId", json.string(&c.sessionId)).
+        with("sentSeq", json.integer(c.sentSeq)).toStr()
+    let _r = st.setSetting("acp", &acpCursorKey(agent, segment), &val)
+}
+
+type AcpPerm = record {
+    rt: Runtime
+    agent: int
+    rules: []lxa_config.Rule
+}
+
+fn mapAcpToolKind(kind: &str, title: &str): str {
+    let k = strings.toLowerAscii(kind)
+    if k == "execute" { return if os.isWindows() { "cmd".clone() } else { "bash".clone() } }
+    if k == "edit" || k == "delete" || k == "move" { return "edit" }
+    if k == "read" { return "read" }
+    if k == "search" { return "grep" }
+    if k == "fetch" { return "fetch" }
+    if len(k) > 0 { return k }
+    let ws = strings.fields(title)
+    return if len(ws) > 0 { strings.toLowerAscii(&ws[0]) } else { "tool" }
+}
+
+fn pickPermOption(opts: &[]lxa_acp.PermissionOption, allow: bool): Option[str] {
+    let firstKind = if allow { "allow_once" } else { "reject_once" }
+    let secondKind = if allow { "allow_always" } else { "reject_always" }
+    for o in opts { if o.kind == firstKind { return Some(o.optionId.clone()) } }
+    for o in opts { if o.kind == secondKind { return Some(o.optionId.clone()) } }
+    return None
+}
+
+fn (p: &AcpPerm) decide(req: &lxa_acp.PermissionRequest): Option[str] {
+    let o = p.rt.options()
+    let tool = mapAcpToolKind(&req.kind, &req.title)
+    let args = json.parse(&req.rawInput).unwrapOr(json.object())
+    let eff = lxa_tools.decide(&p.rules, &tool, &args, &o.root)
+    match eff {
+        lxa_config.Effect.Allow { return pickPermOption(&req.options, true) }
+        lxa_config.Effect.Deny { return pickPermOption(&req.options, false) }
+        lxa_config.Effect.Ask {
+            if o.yes { return pickPermOption(&req.options, true) }
+            if !o.interactive { return pickPermOption(&req.options, false) }
+            let label = if len(req.title) > 0 { req.title.clone() } else { tool.clone() }
+            let detail = if len(req.rawInput) > 0 { req.rawInput.clone() } else { label.clone() }
+            return match p.rt.askUserRaw(p.agent, &label, &detail) {
+                Some(yes) { pickPermOption(&req.options, yes) }
+                None { None }
+            }
+        }
+    }
+}
+
+fn (p: &AcpPerm) sharePerm(): box lxa_acp.PermissionResponder {
+    return AcpPerm{rt: p.rt.share(), agent: p.agent, rules: cloneRules(&p.rules)}
+}
+
+fn cloneRules(xs: &[]lxa_config.Rule): []lxa_config.Rule {
+    var out: []lxa_config.Rule = []
+    for x in xs { append(mut &out, x.clone()) }
+    return out
+}
+
+type AcpSinkState = record {
+    started: []str
+    finished: []str
+    lastDraft: int
+}
+
+type AcpSink = record {
+    rt: Runtime
+    agent: int
+    partial: task.Shared[Partial]
+    state: task.Shared[AcpSinkState]
+}
+
+fn hasStr(xs: &[]str, s: &str): bool {
+    for x in xs { if x == s { return true } }
+    return false
+}
+
+fn (sk: &AcpSink) onText(s: &str) {
+    var draft = ""
+    sk.partial.with(fn(p: mut &Partial) {
+        p.text += s
+        draft = p.text.clone()
+    })
+    sk.rt.bus.publish(lxa_core.Event.Text{agent: sk.agent, text: s.clone()})
+    let now = time.unixMillis()
+    var writeDraft = false
+    sk.state.with(fn(st: mut &AcpSinkState) {
+        if now - st.lastDraft >= 1000 {
+            st.lastDraft = now
+            writeDraft = true
+        }
+    })
+    if writeDraft { let _r = sk.rt.store.setDraft(sk.agent, &draft) }
+}
+
+fn (sk: &AcpSink) onReasoning(s: &str) {
+    sk.partial.with(fn(p: mut &Partial) { p.reasoning += s })
+    sk.rt.bus.publish(lxa_core.Event.Reasoning{agent: sk.agent, text: s.clone()})
+}
+
+fn (sk: &AcpSink) onActivity(text: &str) {
+    sk.rt.bus.publish(lxa_core.Event.Activity{agent: sk.agent, text: text.clone()})
+}
+
+fn (sk: &AcpSink) onUsage(used: int, size: int, costUsd: &str) {}
+
+fn (sk: &AcpSink) onTool(ev: &lxa_acp.ToolEvent) {
+    var emitStart = false
+    var emitDone = false
+    let cid = &ev.callId
+    let stStr = &ev.status
+    let ready = stStr != "pending" || len(ev.title) > 0 || len(ev.rawInput) > 0
+    sk.state.with(fn(st: mut &AcpSinkState) {
+        if ready && !hasStr(&st.started, cid) {
+            append(mut &st.started, cid.clone())
+            emitStart = true
+        }
+        if (stStr == "completed" || stStr == "failed") && !hasStr(&st.finished, cid) {
+            if !hasStr(&st.started, cid) {
+                append(mut &st.started, cid.clone())
+                emitStart = true
+            }
+            append(mut &st.finished, cid.clone())
+            emitDone = true
+        }
+    })
+    if emitStart {
+        let sum = if len(ev.title) > 0 { ev.title.clone() } else { lxa_store.callLine(&ev.name, &ev.args) }
+        sk.rt.bus.publish(lxa_core.Event.ToolStarted{agent: sk.agent, call: ev.callId.clone(), tool: ev.name.clone(), summary: sum})
+    }
+    if emitDone {
+        let sum = if len(ev.output) > 0 { firstLine(&ev.output).clone() } else { ev.title.clone() }
+        sk.rt.bus.publish(lxa_core.Event.ToolFinished{agent: sk.agent, call: ev.callId.clone(), ok: !ev.isError, summary: sum})
+    }
+}
+
+fn (sk: &AcpSink) shareSink(): box lxa_acp.TurnSink {
+    return AcpSink{rt: sk.rt.share(), agent: sk.agent, partial: sk.partial.share(), state: sk.state.share()}
+}
+
+type AcpExec = record {
+    rt: Runtime
+    agent: int
+}
+
+fn (ex: &AcpExec) shareExec(): box lxa_mcp_srv.Executor {
+    return AcpExec{rt: ex.rt.share(), agent: ex.agent}
+}
+
+fn (ex: &AcpExec) exec(name: &str, args: &json.Json): lxa_tools.Out {
+    let su = match ex.rt.setup(ex.agent) {
+        Ok(s) { s }
+        Err(e) { return lxa_tools.fail(e) }
+    }
+    let o = ex.rt.options()
+    match lxa_tools.check(name, &args.toStr()) {
+        Ok(_) {}
+        Err(e) { return lxa_tools.fail(e) }
+    }
+    var has = false
+    for t in &su.rec.tools { if t == name { has = true; break } }
+    if !has { return lxa_tools.fail($"this agent has no tool {name}") }
+    let eff = lxa_tools.decide(&su.rec.rules, name, args, &o.root)
+    match eff {
+        lxa_config.Effect.Allow {}
+        lxa_config.Effect.Deny { return lxa_tools.fail("the permission rules deny this call") }
+        lxa_config.Effect.Ask {
+            if !o.yes {
+                if !o.interactive {
+                    return lxa_tools.fail("this call needs the user's permission, and lxa run was not given --yes")
+                }
+                match ex.rt.askUserRaw(ex.agent, name, &lxa_store.callLine(name, &args.toStr())) {
+                    Some(yes) { if !yes { return lxa_tools.fail("the user denied this call") } }
+                    None { return lxa_tools.fail(INTERRUPTED) }
+                }
+            }
+        }
+    }
+    if name == "history_search" || name == "history_read" {
+        return lxa_tools.run(lxa_tools.Job{root: o.root.clone(), store: ex.rt.store.share(), session: o.session,
+            project: o.project, entry: 0, agent: ex.agent, name: name.clone(), args: args.clone()})
+    }
+    if name == "plan" {
+        var n = 0
+        match args.get("stages") { Some(s) { n = len(s.items()) } None {} }
+        ex.rt.bus.publish(lxa_core.Event.PlanChanged{agent: ex.agent})
+        return lxa_tools.ok($"plan updated: {n} stages")
+    }
+    if name == "agents" {
+        let exAgent = ex.agent
+        let exSess = su.a.session
+        let showAll = lxa_tools.argBool(args, "all")
+        return match ex.rt.store.use(fn(db: &sqlite.Db): Result[str, lxa_store.Error] {
+            return agentsList(db, exAgent, exSess, showAll)
+        }) {
+            Ok(t) { lxa_tools.ok(t) }
+            Err(e) { lxa_tools.fail("store: " + e.toStr()) }
+        }
+    }
+    if name == "send" {
+        let exAgent = ex.agent
+        let me = su.a.clone()
+        let toArg = lxa_tools.argStr(args, "to")
+        let txtArg = lxa_tools.argStr(args, "text")
+        var sr = SendTx{out: lxa_tools.ok(""), ok: true, mailTo: 0}
+        let r = ex.rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+            sr = try sendMessageDb(db, exAgent, &me, &toArg, &txtArg)
+            return Ok(Unit{})
+        })
+        if r.isErr() { return lxa_tools.fail("store: cannot deliver message") }
+        if sr.mailTo != 0 {
+            ex.rt.bus.publish(lxa_core.Event.InboxChanged{agent: sr.mailTo})
+            ex.rt.poke(sr.mailTo)
+        }
+        return replace(mut &sr.out, lxa_tools.ok(""))
+    }
+    if name == "stop" {
+        let exAgent = ex.agent
+        let me = su.a.clone()
+        let agArg = lxa_tools.argStr(args, "agent")
+        let modeArg = lxa_tools.argStr(args, "mode")
+        let whyArg = lxa_tools.argStr(args, "reason")
+        var sr = StopTx{out: lxa_tools.ok(""), ok: true, mailTo: 0, stopNow: 0}
+        let r = ex.rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+            sr = try stopSubagentDb(db, exAgent, &me, &agArg, &modeArg, &whyArg)
+            return Ok(Unit{})
+        })
+        if r.isErr() { return lxa_tools.fail("store: cannot stop agent") }
+        if sr.mailTo != 0 {
+            ex.rt.bus.publish(lxa_core.Event.InboxChanged{agent: sr.mailTo})
+            ex.rt.poke(sr.mailTo)
+        }
+        if sr.stopNow != 0 { ex.rt.interrupt(sr.stopNow) }
+        return replace(mut &sr.out, lxa_tools.ok(""))
+    }
+    if name == "wait" {
+        var labels: []str = []
+        match args.get("agents") {
+            Some(a) { for x in a.items() { append(mut &labels, x.asStr().unwrapOr("")) } }
+            None {}
+        }
+        let any = lxa_tools.argStr(args, "mode") == "any"
+        let timeout = lxa_tools.argInt(args, "timeout_ms", 600000)
+        return match ex.rt.waitAgentsLoop(ex.agent, labels, any, timeout, false) {
+            Some(res) { res }
+            None { lxa_tools.fail(INTERRUPTED) }
+        }
+    }
+    // task: spawn lxa subagent, and wait cleanly if foreground.
+    let cfg = ex.rt.config()
+    let ir = ex.rt.store.indexReasoning
+    let exAgent = ex.agent
+    let rootDir = o.root.clone()
+    let me = su.a.clone()
+    let defArg = lxa_tools.argStr(args, "agent")
+    let descArg = lxa_tools.argStr(args, "description")
+    let promptArg = lxa_tools.argStr(args, "prompt")
+    let bgArg = lxa_tools.argBool(args, "background")
+    var tt = TaskTx{out: lxa_tools.ok(""), ok: false, started: 0, bg: false, label: ""}
+    let r = ex.rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        tt = try startSubagentDb(db, &cfg, &rootDir, exAgent, &me, &defArg, &descArg, &promptArg, "", bgArg, ir)
+        return Ok(Unit{})
+    })
+    if r.isErr() { return lxa_tools.fail("store: cannot start subagent") }
+        if !tt.ok { return replace(mut &tt.out, lxa_tools.ok("")) }
+        ex.rt.bus.publish(lxa_core.Event.AgentStarted{agent: tt.started, parent: ex.agent, label: tt.label.clone()})
+        ex.rt.poke(tt.started)
+        if tt.bg { return replace(mut &tt.out, lxa_tools.ok("")) }
+    return match ex.rt.waitAgentsLoop(ex.agent, [tt.label.clone()], false, 600000, false) {
+        Some(res) { res }
+        None { lxa_tools.fail(INTERRUPTED) }
+    }
+}
+
+fn acpBridgeTools(allowed: &[]str): []lxa_core.ToolSpec {
+    let want = ["task", "send", "wait", "agents", "stop", "history_search", "history_read", "plan"]
+    var names: []str = []
+    for w in &want {
+        for a in allowed {
+            if a == w {
+                append(mut &names, w.clone())
+                break
+            }
+        }
+    }
+    return lxa_tools.specs(&names)
+}
+
+fn acpSessionContext(rt: &Runtime, su: &Setup, root: &str): str {
+    var out = "[lxa session context]\nWorking directory: " + root + "\nYou are running as the `" + su.a.def +
+        "` agent inside lxa.\n"
+    let cfg = rt.config()
+    match cfg.agent(&su.a.def) {
+        Some(ac) {
+            if len(strings.trim(&ac.prompt)) > 0 { out += "\nAgent instructions:\n" + strings.trim(&ac.prompt) + "\n" }
+            if len(strings.trim(&ac.body)) > 0 { out += "\n" + strings.trim(&ac.body) + "\n" }
+        }
+        None {}
+    }
+    var hasTask = false
+    for t in &su.rec.tools { if t == "task" { hasTask = true; break } }
+    if hasTask {
+        let subs = lxa_defs.subagents(&cfg, "")
+        if len(subs) > 0 {
+            out += "\nSubagents & cheaper-model delegation:\n" +
+                "Prefer calling the `lxa` MCP tools (`task`, `wait`, `send`, `agents`, `stop`) instead of any internal subagent tool when delegating subtasks, so each subagent runs on its configured lxa model and shows in lxa's tasks UI.\n" +
+                "Available lxa subagents:\n"
+            for sd in &subs {
+                var subModel = su.a.model.clone()
+                match cfg.agent(&sd.name) {
+                    Some(ac) { if len(ac.model) > 0 { subModel = ac.model.clone() } }
+                    None {}
+                }
+                out += $"- {sd.name} (model: {subModel}): {sd.description}\n"
+            }
+        }
+    }
+    return strings.trim(&out)
+}
+
+fn formatPriorEntry(e: &lxa_core.Entry): str {
+    match &e.part {
+        lxa_core.Part.Text(s) {
+            return if len(strings.trim(s)) > 0 { $"{e.role.toStr()}: {s}" } else { "" }
+        }
+        lxa_core.Part.Message(from, s) { return $"[{from}]: {s}" }
+        lxa_core.Part.Summary(s) { return $"[summary]: {s}" }
+        lxa_core.Part.ToolCall(_, name, args, _) { return $"call {name}({lxa_store.callLine(name, args)})" }
+        lxa_core.Part.ToolResult(_, out, isErr) {
+            let cut = if len(out) > 400 { lxa_store.cutUtf8(out, 400) + "..." } else { out.clone() }
+            return (if isErr { "tool error: " } else { "tool result: " }) + cut
+        }
+        else { return "" }
+    }
+}
+
+type AcpPromptBuild = record {
+    blocks: []json.Json
+    maxSeq: int
+}
+
+fn buildAcpBlocks(rt: &Runtime, su: &Setup, agent: int, root: &str, sentSeq: int, resumed: bool,
+        takesImages: bool): Result[AcpPromptBuild, str] {
+    let es = match rt.store.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
+        return lxa_store.segmentEntries(db, agent)
+    }) {
+        Ok(x) { x }
+        Err(e) { return Err("store: " + e.toStr()) }
+    }
+    var maxSeq = sentSeq
+    var blocks: []json.Json = []
+    if !resumed {
+        let ctxText = acpSessionContext(rt, su, root)
+        var priorLines: []str = []
+        if sentSeq > 0 {
+            for e in &es {
+                if e.seq <= sentSeq {
+                    let line = formatPriorEntry(e)
+                    if len(line) > 0 { append(mut &priorLines, line) }
+                }
+            }
+        }
+        var intro = ctxText
+        if len(priorLines) > 0 {
+            intro += "\n\n[earlier conversation before this ACP session]\n" + strings.join(&priorLines, "\n")
+        }
+        if len(strings.trim(&intro)) > 0 {
+            append(mut &blocks, json.object().with("type", json.string("text")).with("text", json.string(&intro)))
+        }
+    }
+    var userTexts: []str = []
+    var userImgs: []lxa_core.Part = []
+    for e in &es {
+        if e.seq <= sentSeq { continue }
+        if e.seq > maxSeq { maxSeq = e.seq }
+        if e.role == lxa_core.Role.Assistant || e.role == lxa_core.Role.Tool { continue }
+        match &e.part {
+            lxa_core.Part.Text(s) { if len(s) > 0 { append(mut &userTexts, s.clone()) } }
+            lxa_core.Part.Message(from, s) { append(mut &userTexts, $"[message from {from}]\n{s}") }
+            lxa_core.Part.Summary(s) { append(mut &userTexts, $"[summary]\n{s}") }
+            lxa_core.Part.Image(_, _, _, _, _) { append(mut &userImgs, e.part.clone()) }
+            else {}
+        }
+    }
+    if len(userTexts) > 0 {
+        append(mut &blocks, json.object().with("type", json.string("text")).with("text", json.string(&strings.join(&userTexts, "\n\n"))))
+    }
+    if len(userImgs) > 0 {
+        var ts = [lxa_core.Turn{role: lxa_core.Role.User, parts: userImgs}]
+        lxa_attach.prepare(&rt.store, mut &ts, takesImages, &su.a.model)
+        for p in &ts[0].parts {
+            match p {
+                lxa_core.Part.Image(_, mime, _, _, data) {
+                    if len(data) > 0 && takesImages {
+                        append(mut &blocks, json.object().with("type", json.string("image")).
+                            with("data", json.string(data)).with("mimeType", json.string(mime)))
+                    }
+                }
+                lxa_core.Part.Text(s) {
+                    append(mut &blocks, json.object().with("type", json.string("text")).with("text", json.string(s)))
+                }
+                else {}
+            }
+        }
+    }
+    if len(blocks) == 0 {
+        append(mut &blocks, json.object().with("type", json.string("text")).with("text", json.string("Continue.")))
+    }
+    return Ok(AcpPromptBuild{blocks: blocks, maxSeq: maxSeq})
+}
+
+type AcpPromptRunJob = record {
+    sess: lxa_acp.Session
+    blocks: []json.Json
+    sink: box lxa_acp.TurnSink
+}
+
+fn acpPromptRunTask(var j: AcpPromptRunJob): Done {
+    let r = j.sess.prompt(replace(mut &j.blocks, []), j.sink.shareSink(), None)
+    match r {
+        Ok(tr0) {
+            var tr = tr0
+            return Done.Replied(Ok(lxa_core.Reply{parts: replace(mut &tr.parts, []), usage: tr.usage,
+                finish: tr.stopReason.clone()}))
+        }
+        Err(e) { return Done.Replied(Err(e)) }
+    }
+}
+
+fn (rt: &Runtime) requestAcp(agent: int, su: &Setup, ctx: mut &Ctx): bool {
+    let o = rt.options()
+    let cfg = rt.config()
+    let cwd = lxa_config.resolveMcpCwd(&o.root, &su.res.acpCwd)
+    let bridgeSpecs = acpBridgeTools(&su.rec.tools)
+    var bnames: []str = []
+    for sp in &bridgeSpecs { append(mut &bnames, sp.name.clone()) }
+    var mcpNames: []str = []
+    for srv in &cfg.mcp { if srv.enabled { append(mut &mcpNames, srv.name.clone()) } }
+    let bridgeSig = strings.join(&bnames, ",") + "|" + strings.join(&mcpNames, ",")
+    let key = lxa_acp_host.sessionKey(su.a.segment, &su.res.provider, &su.res.command, &cwd, &bridgeSig)
+
+    var cursor = loadAcpCursor(&rt.store, agent, su.a.segment)
+    let resumeSid = if cursor.provider == su.res.provider { cursor.sessionId.clone() } else { "" }
+    let perm: box lxa_acp.PermissionResponder = AcpPerm{rt: rt.share(), agent: agent, rules: cloneRules(&su.rec.rules)}
+    var execOpt: Option[box lxa_mcp_srv.Executor] = None
+    if len(bridgeSpecs) > 0 {
+        let ex: box lxa_mcp_srv.Executor = AcpExec{rt: rt.share(), agent: agent}
+        execOpt = Some(ex)
+    }
+
+    let opts = lxa_acp.SessionOptions{
+        command: strings.owned(&su.res.command),
+        env: cloneAcpEntries(&su.res.acpEnv),
+        cwd: cwd.clone(),
+        mcpBridgeUrl: "",
+        mcpServers: cfg.mcp.clone(),
+        resumeSessionId: resumeSid,
+        model: su.res.model.clone(),
+        thinking: su.res.thinking.clone(),
+        startupMs: 30000,
+        perm: perm,
+    }
+    let acq = rt.acp.acquire(agent, &key, opts, bridgeSpecs, execOpt)
+    if acq.isErr() { return rt.failed(agent, &acq.unwrapErr()) }
+    let sess = acq.unwrap()
+
+    let hasHistory = sess.hasHistory() && cursor.provider == su.res.provider &&
+        cursor.sessionId == sess.sessionId() && cursor.sentSeq > 0
+    if cursor.provider != su.res.provider || cursor.sessionId != sess.sessionId() {
+        cursor = AcpCursor{provider: su.res.provider.clone(), sessionId: sess.sessionId(),
+            sentSeq: if hasHistory { cursor.sentSeq } else { 0 }}
+        saveAcpCursor(&rt.store, agent, su.a.segment, &cursor)
+    }
+
+    let imgs = if su.res.images >= 0 { su.res.images == 1 } else { sess.capabilities().image }
+    let bres = buildAcpBlocks(rt, su, agent, &o.root, if hasHistory { cursor.sentSeq } else { 0 }, hasHistory, imgs)
+    if bres.isErr() { return rt.failed(agent, &bres.unwrapErr()) }
+    var built = bres.unwrap()
+
+    let lastSeq = rt.store.use(fn(db: &sqlite.Db): Result[int, lxa_store.Error] { return lxa_store.lastSeq(db, agent) }).unwrapOr(0)
+    let partial = task.shared(Partial{text: "", reasoning: ""})
+    let sinkState = task.shared(AcpSinkState{started: [], finished: [], lastDraft: time.unixMillis()})
+    let sink: box lxa_acp.TurnSink = AcpSink{rt: rt.share(), agent: agent, partial: partial.share(), state: sinkState}
+
+    rt.bus.publish(lxa_core.Event.RequestStarted{agent: agent, after: lastSeq})
+    rt.bus.publish(lxa_core.Event.Activity{agent: agent, text: "Waiting for the model"})
+
+    let sessShare = sess.share()
+    var blocksBox = replace(mut &built.blocks, [])
+    let sinkShare = sink.shareSink()
+    let d = task.scoped(fn(s: mut &task.Scope): Done {
+        let w = s.start(acpPromptRunTask, AcpPromptRunJob{sess: sessShare.share(), blocks: replace(mut &blocksBox, []),
+            sink: sinkShare.shareSink()})
+        return rt.race(agent, s, w)
+    })
+
+    match d {
+        Done.Replied(r) {
+            match r {
+                Ok(reply) {
+                    cursor.sentSeq = built.maxSeq
+                    saveAcpCursor(&rt.store, agent, su.a.segment, &cursor)
+                    ctx.lengthRetries = 0
+                    ctx.emptyRetries = 0
+                    rt.commitReplyWith(agent, su, &reply, lastSeq, true)
+                    return true
+                }
+                Err(e) {
+                    rt.keepPartial(agent, &partial, "interrupted")
+                    rt.acp.dropAgent(agent)
+                    rt.fail(agent, &e.msg)
+                    return false
+                }
+            }
+        }
+        Done.Stopped(code) {
+            let _tr = sess.cancelTurn()
+            if code == STOP_INTERRUPT {
+                rt.keepPartial(agent, &partial, "interrupted")
+                rt.stopped(agent)
+            }
+            return false
+        }
+        else { return false }
+    }
+}
+
+fn cloneAcpEntries(xs: &[]lxa_config.McpEntry): []lxa_config.McpEntry {
+    var out: []lxa_config.McpEntry = []
+    for x in xs { append(mut &out, x.clone()) }
+    return out
+}
+
+type NoopAcpPerm = record {}
+
+fn (n: &NoopAcpPerm) decide(req: &lxa_acp.PermissionRequest): Option[str] { return pickPermOption(&req.options, false) }
+fn (n: &NoopAcpPerm) sharePerm(): box lxa_acp.PermissionResponder { return NoopAcpPerm{} }
+
+type BufSink = record {}
+
+fn (b: &BufSink) onText(s: &str) {}
+fn (b: &BufSink) onReasoning(s: &str) {}
+fn (b: &BufSink) onTool(ev: &lxa_acp.ToolEvent) {}
+fn (b: &BufSink) onActivity(text: &str) {}
+fn (b: &BufSink) onUsage(used: int, size: int, costUsd: &str) {}
+fn (b: &BufSink) shareSink(): box lxa_acp.TurnSink { return BufSink{} }
+
+fn (rt: &Runtime) completeAcp(agent: int, res: &lxa_config.Resolved, system: &str, prompt: &str): Result[str, str] {
+    let o = rt.options()
+    let cwd = lxa_config.resolveMcpCwd(&o.root, &res.acpCwd)
+    let full = if len(strings.trim(system)) > 0 { system + "\n\n" + prompt } else { prompt.clone() }
+    let cmd = strings.owned(&res.command)
+    let env = cloneAcpEntries(&res.acpEnv)
+    let model = res.model.clone()
+    let thinking = res.thinking.clone()
+    return task.scoped(fn(sc: mut &task.Scope): Result[str, str] {
+        let perm: box lxa_acp.PermissionResponder = NoopAcpPerm{}
+        let opts = lxa_acp.SessionOptions{
+            command: strings.owned(&cmd),
+            env: cloneAcpEntries(&env),
+            cwd: cwd.clone(),
+            mcpBridgeUrl: "",
+            mcpServers: [],
+            resumeSessionId: "",
+            model: model.clone(),
+            thinking: thinking.clone(),
+            startupMs: 30000,
+            perm: perm,
+        }
+        match lxa_acp.openSession(mut &sc, opts) {
+            Ok(sess) {
+                let sink: box lxa_acp.TurnSink = BufSink{}
+                let r = sess.prompt([json.object().with("type", json.string("text")).with("text", json.string(&full))], sink, None)
+                sess.close()
+                match r {
+                    Ok(tr) {
+                        let u = tr.usage
+                        let cost = costOf(res, &u)
+                        let _u = rt.store.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+                            return lxa_store.addSideUsage(db, agent, u, cost)
+                        })
+                        return Ok(tr.text)
+                    }
+                    Err(e) { return Err(e.msg) }
+                }
+            }
+            Err(e) { return Err(e) }
+        }
+    })
 }
