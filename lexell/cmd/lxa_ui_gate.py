@@ -37,7 +37,13 @@ CONFIG = """providers:
     api_key: dummy
     models:
       m: {context: 200000}
-      m2: {name: Model Two, context: 64000, thinking: {style: effort}}
+      m2:
+        name: Model Two
+        context: 64000
+        thinking: {style: effort}
+        variants:
+          low: {reasoning_effort: low, temperature: 0.5}
+          fast: {reasoning_effort: none, temperature: 0.7}
 model: test/m
 agents:
   plan:
@@ -252,17 +258,26 @@ type /thinking low
 key enter
 expect-text build · m2 · low
 key ctrl+t
-expect-text build · m2 · medium
+expect-text build · m2:low
+key ctrl+t
+expect-text build · m2:fast
+key ctrl+t
+expect-text build · m2 · low
+type /variant fast
+key enter
+expect-text build · m2:fast
+key ctrl+t
+expect-text build · m2 · low
 key tab
-expect-text plan · m2 · medium
+expect-text plan · m2 · low
 type plan the work
 key enter
 expect-text Planning only.
 wait-idle 8000
 expect-line 0 Plan the work
-expect-text plan · m2 · medium
+expect-text plan · m2 · low
 key tab
-expect-text build · m2 · medium
+expect-text build · m2 · low
 # /help lists the commands; Enter on one that takes words puts it in the prompt.
 type /he
 key enter
