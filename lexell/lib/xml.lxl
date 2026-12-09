@@ -1,0 +1,3647 @@
+// xml: XML 1.0 (5th Edition) and XML Namespaces 1.0 parser, arena DOM,
+// streaming pull Parser, copy-on-write Element builder, and streaming Writer.
+// design/xml.md has the design rationale.
+//
+//     // Read-only arena DOM (roxmltree-style flat storage + borrow-class Node)
+//     let doc = try xml.parse(`<catalog><book id="1"><title>Lexell</title></book></catalog>`)
+//     let root = doc.root().unwrap()
+//     let title = root.path(&["book", "title"]).unwrap().text()
+//
+//     // Streaming pull Parser with lexical namespace resolution (quick-xml NsReader-style)
+//     var p = xml.parser(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="10"/></svg>`)
+//     while true {
+//         match try p.next() {
+//             Some(ev) { ... }
+//             None { break }
+//         }
+//     }
+//
+//     // Builder & Writer
+//     let msg = xml.element("item").withAttr("id", "1").withText("a & b").toStr()
+//
+// Security defaults: external entities (XXE) are never resolved, DTD entity
+// expansions are bounded by depth/count/bytes (Billion Laughs protection), and
+// nesting/attribute/node counts are bounded.
+
+import "strings"
+import "codepage"
+
+type VB = vector[byte]
+
+pub const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
+pub const XMLNS_NS: str = "http://www.w3.org/2000/xmlns/"
+
+// ---------------------------------------------------------------- spans & errors
+
+// Source location in the decoded UTF-8 input. Lines and columns count from 1
+// (column in bytes); offset is the 0-based byte offset. Zero for constructed nodes.
+pub type Span = value record {
+    pub line: int
+    pub col: int
+    pub offset: int
+}
+
+pub fn noSpan(): Span { return Span{line: 0, col: 0, offset: 0} }
+
+pub fn (s: Span) hasPos(): bool { return s.line > 0 }
+
+pub fn (s: Span) toStr(): str {
+    if s.line <= 0 { return "" }
+    var out = "line "
+    out.addInt(s.line)
+    out += ", column "
+    out.addInt(s.col)
+    return out
+}
+
+pub type ErrorKind = value closed {
+    Eof
+    Syntax
+    InvalidChar
+    InvalidUtf8
+    InvalidName
+    UnclosedTag
+    MismatchedTag
+    DuplicateAttr
+    InvalidEntity
+    UndefinedEntity
+    CyclicEntity
+    ExternalEntity
+    EntityLimit
+    InvalidNamespace
+    UnboundPrefix
+    InvalidDecl
+    InvalidComment
+    InvalidPI
+    InvalidCData
+    InvalidDtd
+    MissingRoot
+    MultipleRoots
+    TrailingContent
+    DepthLimit
+    AttrLimit
+    NodeLimit
+    UnsupportedEncoding
+}
+
+pub fn (k: ErrorKind) toStr(): str {
+    return match k {
+        ErrorKind.Eof { "unexpected end of input" }
+        ErrorKind.Syntax { "syntax error" }
+        ErrorKind.InvalidChar { "invalid XML character" }
+        ErrorKind.InvalidUtf8 { "invalid UTF-8" }
+        ErrorKind.InvalidName { "invalid XML name" }
+        ErrorKind.UnclosedTag { "unclosed tag" }
+        ErrorKind.MismatchedTag { "mismatched end tag" }
+        ErrorKind.DuplicateAttr { "duplicate attribute" }
+        ErrorKind.InvalidEntity { "invalid entity or character reference" }
+        ErrorKind.UndefinedEntity { "undefined entity" }
+        ErrorKind.CyclicEntity { "cyclic entity reference" }
+        ErrorKind.ExternalEntity { "external entity resolution is disabled" }
+        ErrorKind.EntityLimit { "entity expansion limit exceeded" }
+        ErrorKind.InvalidNamespace { "invalid XML namespace declaration" }
+        ErrorKind.UnboundPrefix { "unbound namespace prefix" }
+        ErrorKind.InvalidDecl { "invalid XML declaration" }
+        ErrorKind.InvalidComment { "invalid XML comment" }
+        ErrorKind.InvalidPI { "invalid processing instruction" }
+        ErrorKind.InvalidCData { "invalid CDATA section" }
+        ErrorKind.InvalidDtd { "invalid DOCTYPE declaration" }
+        ErrorKind.MissingRoot { "missing root element" }
+        ErrorKind.MultipleRoots { "multiple root elements" }
+        ErrorKind.TrailingContent { "unexpected trailing content" }
+        ErrorKind.DepthLimit { "maximum element nesting depth exceeded" }
+        ErrorKind.AttrLimit { "maximum attribute count exceeded" }
+        ErrorKind.NodeLimit { "maximum node count exceeded" }
+        ErrorKind.UnsupportedEncoding { "unsupported character encoding" }
+    }
+}
+
+pub type Error = value record {
+    pub kind: ErrorKind
+    pub message: str
+    pub span: Span
+}
+
+pub fn (e: &Error) toStr(): str {
+    var out = "xml: "
+    out += &e.message
+    if e.span.line > 0 {
+        out += " at line "
+        out.addInt(e.span.line)
+        out += ", column "
+        out.addInt(e.span.col)
+    }
+    return out
+}
+
+fn makeError(kind: ErrorKind, msg: &str, sp: Span): Error {
+    return Error{kind: kind, message: msg.clone(), span: sp}
+}
+
+// ---------------------------------------------------------------- names & attrs
+
+// A qualified XML name with optional resolved namespace URI.
+pub type QName = value record {
+    pub ns: str      // resolved namespace URI ("" if unbound / no namespace)
+    pub prefix: str  // prefix before ':' ("" if unprefixed)
+    pub local: str   // local name (or raw name when namespaces == false)
+    pub raw: str     // original qualified name as written
+}
+
+pub fn qname(ns: &str, prefix: &str, local: &str): QName {
+    let raw = if len(prefix) > 0 { prefix + ":" + local } else { local.clone() }
+    return QName{ns: ns.clone(), prefix: prefix.clone(), local: local.clone(), raw: raw}
+}
+
+pub fn (q: &QName) matches(ns: &str, local: &str): bool {
+    return q.ns == ns && q.local == local
+}
+
+pub type Attr = value record {
+    pub name: QName
+    pub value: str
+    pub span: Span
+}
+
+pub type NsDecl = value record {
+    pub prefix: str  // "" for default xmlns="..."
+    pub uri: str
+}
+
+// ---------------------------------------------------------------- options
+
+pub type ParseOptions = value record {
+    pub namespaces: bool         // resolve XML Namespaces 1.0 (default true)
+    pub allowDtd: bool           // permit <!DOCTYPE ...> declarations (default true)
+    pub preserveComments: bool   // store Comment nodes in Doc (default true)
+    pub preservePIs: bool        // store PI nodes in Doc (default true)
+    pub coalesceText: bool       // merge adjacent Text/CDATA into one Text node in Doc (default true)
+    pub stripBom: bool           // strip leading UTF-8/UTF-16 BOM (default true)
+    pub maxDepth: int            // maximum element nesting depth (default 256)
+    pub maxAttrs: int            // maximum attributes per element (default 4096)
+    pub maxNodes: int            // maximum total nodes in Doc (default 1000000)
+    pub maxNameLen: int          // maximum XML name length in bytes (default 65536)
+    pub maxEntityDepth: int      // maximum nested entity expansion depth (default 8)
+    pub maxEntityExpansions: int // maximum total entity expansions per document (default 1000)
+    pub maxExpandedBytes: int    // maximum total bytes produced by custom entities (default 1048576)
+}
+
+pub fn parseDefaults(): ParseOptions {
+    return ParseOptions{
+        namespaces: true,
+        allowDtd: true,
+        preserveComments: true,
+        preservePIs: true,
+        coalesceText: true,
+        stripBom: true,
+        maxDepth: 256,
+        maxAttrs: 4096,
+        maxNodes: 1000000,
+        maxNameLen: 65536,
+        maxEntityDepth: 8,
+        maxEntityExpansions: 10000,
+        maxExpandedBytes: 1048576,
+    }
+}
+
+// Hardened preset that forbids <!DOCTYPE ...> completely (defusedxml-style).
+pub fn parseNoDtd(): ParseOptions {
+    var o = parseDefaults()
+    o.allowDtd = false
+    return o
+}
+
+pub type WriteOptions = value record {
+    pub indent: int          // spaces per level; 0 writes compactly
+    pub tab: bool            // indent with tabs instead of spaces
+    pub declaration: bool    // emit <?xml version="1.0" encoding="UTF-8"?>
+    pub selfClose: bool      // emit <tag/> for empty elements (default true)
+    pub escapeGreater: bool  // escape '>' as '&gt;' in text (default false; ']]>' always escaped)
+}
+
+pub fn writeDefaults(): WriteOptions {
+    return WriteOptions{
+        indent: 2,
+        tab: false,
+        declaration: false,
+        selfClose: true,
+        escapeGreater: false,
+    }
+}
+
+pub fn pretty(): WriteOptions { return writeDefaults() }
+
+pub fn compact(): WriteOptions {
+    return WriteOptions{
+        indent: 0,
+        tab: false,
+        declaration: false,
+        selfClose: true,
+        escapeGreater: false,
+    }
+}
+
+pub fn writeWithDecl(): WriteOptions {
+    var o = writeDefaults()
+    o.declaration = true
+    return o
+}
+
+// ---------------------------------------------------------------- XML 1.0 character & name tables
+
+// XML 1.0 §2.2 Char: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
+pub fn isXmlChar(r: int): bool {
+    if r >= 0x20 && r <= 0xD7FF { return true }
+    if r == 0x9 || r == 0xA || r == 0xD { return true }
+    if r >= 0xE000 && r <= 0xFFFD { return true }
+    if r >= 0x10000 && r <= 0x10FFFF { return true }
+    return false
+}
+
+// ASCII byte flags: bit 0 = NameStartChar, bit 1 = NameChar
+// NameStartChar ASCII: ':' (58), 'A'-'Z' (65..90), '_' (95), 'a'-'z' (97..122)
+// NameChar adds: '-' (45), '.' (46), '0'-'9' (48..57)
+fn asciiNameClass(b: byte): int {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':' {
+        return 3
+    }
+    if (b >= '0' && b <= '9') || b == '-' || b == '.' {
+        return 2
+    }
+    return 0
+}
+
+// XML 1.0 5th Edition §2.3 NameStartChar
+pub fn isNameStartChar(r: int): bool {
+    if r < 0x80 {
+        return (asciiNameClass(byte(r)) & 1) != 0
+    }
+    if r >= 0xC0 && r <= 0xD6 { return true }
+    if r >= 0xD8 && r <= 0xF6 { return true }
+    if r >= 0xF8 && r <= 0x2FF { return true }
+    if r >= 0x370 && r <= 0x37D { return true }
+    if r >= 0x37F && r <= 0x1FFF { return true }
+    if r == 0x200C || r == 0x200D { return true }
+    if r >= 0x2070 && r <= 0x218F { return true }
+    if r >= 0x2C00 && r <= 0x2FEF { return true }
+    if r >= 0x3001 && r <= 0xD7FF { return true }
+    if r >= 0xF900 && r <= 0xFDCF { return true }
+    if r >= 0xFDF0 && r <= 0xFFFD { return true }
+    if r >= 0x10000 && r <= 0xEFFFF { return true }
+    return false
+}
+
+// XML 1.0 5th Edition §2.3 NameChar
+pub fn isNameChar(r: int): bool {
+    if r < 0x80 {
+        return asciiNameClass(byte(r)) != 0
+    }
+    if isNameStartChar(r) { return true }
+    if r == 0xB7 { return true }
+    if r >= 0x0300 && r <= 0x036F { return true }
+    if r == 0x203F || r == 0x2040 { return true }
+    return false
+}
+
+fn isXmlSpaceByte(b: byte): bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn isValidName(s: &str): bool {
+    let n = len(s)
+    if n == 0 { return false }
+    let d0 = strings.decodeAt(s, 0)
+    if !d0.ok || !isNameStartChar(d0.rune) { return false }
+    var i = d0.size
+    while i < n {
+        let b = strByte(s, i)
+        if b < byte(0x80) {
+            if asciiNameClass(b) == 0 { return false }
+            i += 1
+        } else {
+            let d = strings.decodeAt(s, i)
+            if !d.ok || !isNameChar(d.rune) { return false }
+            i += d.size
+        }
+    }
+    return true
+}
+
+pub fn isValidNCName(s: &str): bool {
+    if !isValidName(s) { return false }
+    return strings.indexOfByte(s, ':', 0) < 0
+}
+
+// ---------------------------------------------------------------- input decoding & line normalization
+
+fn decodeUtf16(raw: &str, littleEndian: bool): Result[str, Error] {
+    let n = len(raw)
+    if (n - 2) % 2 != 0 {
+        return Err(makeError(ErrorKind.InvalidUtf8, "truncated UTF-16 input", Span{line: 1, col: 1, offset: n}))
+    }
+    var out = ""
+    var i = 2
+    while i < n {
+        let b0 = int(strByte(raw, i))
+        let b1 = int(strByte(raw, i + 1))
+        let u = if littleEndian { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 3 >= n {
+                return Err(makeError(ErrorKind.InvalidUtf8, "unpaired UTF-16 high surrogate", Span{line: 1, col: 1, offset: i}))
+            }
+            let c0 = int(strByte(raw, i + 2))
+            let c1 = int(strByte(raw, i + 3))
+            let lo = if littleEndian { c0 | (c1 << 8) } else { (c0 << 8) | c1 }
+            if lo < 0xDC00 || lo > 0xDFFF {
+                return Err(makeError(ErrorKind.InvalidUtf8, "invalid UTF-16 surrogate pair", Span{line: 1, col: 1, offset: i + 2}))
+            }
+            let cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+            strings.addRune(mut &out, cp)
+            i += 4
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            return Err(makeError(ErrorKind.InvalidUtf8, "unpaired UTF-16 low surrogate", Span{line: 1, col: 1, offset: i}))
+        } else {
+            if !isXmlChar(u) {
+                return Err(makeError(ErrorKind.InvalidChar, "disallowed XML character in input", Span{line: 1, col: 1, offset: i}))
+            }
+            strings.addRune(mut &out, u)
+            i += 2
+        }
+    }
+    return Ok(out)
+}
+
+// Normalizes \r\n and standalone \r to \n per XML 1.0 §2.11, and validates
+// UTF-8 + XML Char range across the whole buffer in one SIMD-accelerated pass.
+fn normalizeAndValidateUtf8(src: &str): Result[str, Error] {
+    let n = len(src)
+    let vSpace = VB.splat(byte(0x20))
+    let vHi = VB.splat(byte(0x80))
+    var hasCr = false
+    var i = 0
+    var line = 1
+    var lineStart = 0
+    while i < n {
+        while i + 32 <= n {
+            let v = VB.load(src, i)
+            let mask = ((v < vSpace) | (v >= vHi)).bitmask()
+            if mask == u64(0) {
+                i += 32
+                continue
+            }
+            i += int(mask.trailingZeros())
+            break
+        }
+        if i >= n { break }
+        let b = strByte(src, i)
+        if b < byte(0x80) {
+            if b == '\r' {
+                hasCr = true
+                line += 1
+                if i + 1 < n && strByte(src, i + 1) == '\n' {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                lineStart = i
+                continue
+            }
+            if b == '\n' {
+                line += 1
+                i += 1
+                lineStart = i
+                continue
+            }
+            if b < byte(0x20) && b != '\t' {
+                return Err(makeError(ErrorKind.InvalidChar, "disallowed control character in XML", Span{line: line, col: i - lineStart + 1, offset: i}))
+            }
+            i += 1
+        } else {
+            let d = strings.decodeAt(src, i)
+            if !d.ok {
+                return Err(makeError(ErrorKind.InvalidUtf8, "invalid UTF-8 byte sequence", Span{line: line, col: i - lineStart + 1, offset: i}))
+            }
+            if !isXmlChar(d.rune) {
+                return Err(makeError(ErrorKind.InvalidChar, "disallowed Unicode character in XML", Span{line: line, col: i - lineStart + 1, offset: i}))
+            }
+            i += d.size
+        }
+    }
+    if !hasCr { return Ok(src.clone()) }
+    var out = ""
+    var segStart = 0
+    var j = 0
+    while j < n {
+        let cr = strFindByte(src, j, '\r')
+        if cr < 0 { break }
+        if cr > segStart { out += src[segStart..cr] }
+        out.addByte('\n')
+        if cr + 1 < n && strByte(src, cr + 1) == '\n' {
+            j = cr + 2
+        } else {
+            j = cr + 1
+        }
+        segStart = j
+    }
+    if segStart < n { out += src[segStart..n] }
+    return Ok(out)
+}
+
+fn sniffDeclaredEncoding(s: &str): str {
+    // Quick pre-scan of <?xml ... encoding="..." ?> at byte 0 for single-byte codepages
+    if len(s) < 6 || s[0..5] != "<?xml" { return "" }
+    let endPi = strings.indexOf(s, "?>", 5)
+    if endPi < 0 || endPi > 256 { return "" }
+    let head = s[5..endPi]
+    var i = 0
+    while i < len(head) {
+        if i + 8 <= len(head) && head[i..i + 8] == "encoding" {
+            let prevOk = i == 0 || isXmlSpaceByte(strByte(head, i - 1))
+            if prevOk {
+                var j = i + 8
+                while j < len(head) && isXmlSpaceByte(strByte(head, j)) { j += 1 }
+                if j < len(head) && strByte(head, j) == '=' {
+                    j += 1
+                    while j < len(head) && isXmlSpaceByte(strByte(head, j)) { j += 1 }
+                    if j < len(head) && (strByte(head, j) == '"' || strByte(head, j) == '\'') {
+                        let q = strByte(head, j)
+                        j += 1
+                        let qEnd = strings.indexOfByte(head, q, j)
+                        if qEnd >= 0 { return head[j..qEnd].clone() }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn prepareSource(raw: &str, stripBom: bool): Result[str, Error] {
+    var work: &str = raw
+    var bomKind = 0 // 0=none, 1=utf8, 2=utf16
+    if stripBom && len(raw) >= 2 {
+        let b0 = strByte(raw, 0)
+        let b1 = strByte(raw, 1)
+        if b0 == byte(0xFF) && b1 == byte(0xFE) {
+            let u = try decodeUtf16(raw, true)
+            let norm = try normalizeAndValidateUtf8(&u)
+            let decEnc = sniffDeclaredEncoding(&norm)
+            if len(decEnc) > 0 && !strings.equalFoldAscii(&decEnc, "UTF-16") && !strings.equalFoldAscii(&decEnc, "UTF-16LE") {
+                return Err(makeError(ErrorKind.InvalidDecl, &("UTF-16LE BOM conflicts with declared encoding '" + decEnc + "'"), Span{line: 1, col: 1, offset: 0}))
+            }
+            return Ok(norm)
+        }
+        if b0 == byte(0xFE) && b1 == byte(0xFF) {
+            let u = try decodeUtf16(raw, false)
+            let norm = try normalizeAndValidateUtf8(&u)
+            let decEnc = sniffDeclaredEncoding(&norm)
+            if len(decEnc) > 0 && !strings.equalFoldAscii(&decEnc, "UTF-16") && !strings.equalFoldAscii(&decEnc, "UTF-16BE") {
+                return Err(makeError(ErrorKind.InvalidDecl, &("UTF-16BE BOM conflicts with declared encoding '" + decEnc + "'"), Span{line: 1, col: 1, offset: 0}))
+            }
+            return Ok(norm)
+        }
+        if len(raw) >= 3 && b0 == byte(0xEF) && b1 == byte(0xBB) && strByte(raw, 2) == byte(0xBF) {
+            work = raw[3..]
+            bomKind = 1
+        }
+    }
+    let enc = sniffDeclaredEncoding(work)
+    if len(enc) > 0 {
+        if bomKind == 1 && !strings.equalFoldAscii(&enc, "UTF-8") {
+            return Err(makeError(ErrorKind.InvalidDecl, &("UTF-8 BOM conflicts with declared encoding '" + enc + "'"), Span{line: 1, col: 1, offset: 0}))
+        }
+        if strings.equalFoldAscii(&enc, "ISO-8859-1") || strings.equalFoldAscii(&enc, "LATIN1") || strings.equalFoldAscii(&enc, "ISO_8859-1") {
+            match codepage.decode(codepage.ISO_8859_1, work) {
+                Ok(decoded) { return normalizeAndValidateUtf8(&decoded) }
+                Err(msg) { return Err(makeError(ErrorKind.UnsupportedEncoding, &msg, Span{line: 1, col: 1, offset: 0})) }
+            }
+        }
+        if strings.equalFoldAscii(&enc, "WINDOWS-1252") || strings.equalFoldAscii(&enc, "CP1252") {
+            match codepage.decode(codepage.WINDOWS_1252, work) {
+                Ok(decoded) { return normalizeAndValidateUtf8(&decoded) }
+                Err(msg) { return Err(makeError(ErrorKind.UnsupportedEncoding, &msg, Span{line: 1, col: 1, offset: 0})) }
+            }
+        }
+        if !strings.equalFoldAscii(&enc, "UTF-8") && !strings.equalFoldAscii(&enc, "US-ASCII") && !strings.equalFoldAscii(&enc, "ASCII") {
+            return Err(makeError(ErrorKind.UnsupportedEncoding, &("unsupported XML encoding '" + enc + "'"), Span{line: 1, col: 1, offset: 0}))
+        }
+    }
+    return normalizeAndValidateUtf8(work)
+}
+
+// ---------------------------------------------------------------- streaming pull parser
+
+pub type EventKind = value closed {
+    Decl
+    DocType
+    StartElement
+    EmptyElement
+    EndElement
+    Text
+    CData
+    Comment
+    PI
+}
+
+pub fn (k: EventKind) toStr(): str {
+    return match k {
+        EventKind.Decl { "decl" }
+        EventKind.DocType { "doctype" }
+        EventKind.StartElement { "start-element" }
+        EventKind.EmptyElement { "empty-element" }
+        EventKind.EndElement { "end-element" }
+        EventKind.Text { "text" }
+        EventKind.CData { "cdata" }
+        EventKind.Comment { "comment" }
+        EventKind.PI { "pi" }
+    }
+}
+
+pub type Event = value record {
+    pub kind: EventKind
+    pub name: QName
+    pub attrs: []Attr
+    pub nsDecls: []NsDecl
+    pub text: str
+    pub target: str
+    pub encoding: str
+    pub standalone: Option[bool]
+    pub span: Span
+}
+
+fn blankEvent(kind: EventKind, sp: Span): Event {
+    return Event{
+        kind: kind,
+        name: QName{ns: "", prefix: "", local: "", raw: ""},
+        attrs: [],
+        nsDecls: [],
+        text: "",
+        target: "",
+        encoding: "",
+        standalone: None,
+        span: sp,
+    }
+}
+
+type EntityDef = value record {
+    value: str
+    isExternal: bool
+    isUnparsed: bool
+}
+
+type NsBinding = value record {
+    prefix: str
+    uri: str
+}
+
+type OpenTag = value record {
+    raw: str
+    qname: QName
+    nsCount: int
+    span: Span
+}
+
+type SourceFrame = value record {
+    src: str
+    pos: int
+    line: int
+    col: int
+    openDepth: int
+    entityName: str
+}
+
+type DocStage = value closed {
+    Start       // byte 0, before XMLDecl or anything
+    Prolog      // after optional XMLDecl, before root element
+    InRoot      // inside root element (depth > 0)
+    Epilog      // after root element closed
+    Done        // EOF verified and finished
+}
+
+pub type Parser = record {
+    src: str
+    pos: int
+    line: int
+    col: int
+    opts: ParseOptions
+    prepErr: Option[Error]
+    stage: DocStage
+    seenDtd: bool
+    version: str
+    encoding: str
+    standalone: Option[bool]
+    entities: SecureMap[str, EntityDef]
+    paramEntities: SecureMap[str, EntityDef]
+    nonCdataAttrs: SecureMap[str, bool]
+    entityExpansions: int
+    expandedBytes: int
+    frames: []SourceFrame
+    openTags: []OpenTag
+    nsStack: []NsBinding
+    pending: []Event
+    pendingIdx: int
+}
+
+pub fn parser(src: &str): Parser {
+    return parserWith(src, &parseDefaults())
+}
+
+pub fn parserWith(src: &str, opts: &ParseOptions): Parser {
+    var prepErr: Option[Error] = None
+    var clean = ""
+    match prepareSource(src, opts.stripBom) {
+        Ok(s) { clean = s }
+        Err(e) { prepErr = Some(e) }
+    }
+    var nsInit: []NsBinding = []
+    if opts.namespaces {
+        append(mut &nsInit, NsBinding{prefix: "xml", uri: XML_NS.clone()})
+    }
+    return Parser{
+        src: clean,
+        pos: 0,
+        line: 1,
+        col: 1,
+        opts: opts.clone(),
+        prepErr: prepErr,
+        stage: DocStage.Start,
+        seenDtd: false,
+        version: "",
+        encoding: "",
+        standalone: None,
+        entities: newSecureMap(),
+        paramEntities: newSecureMap(),
+        nonCdataAttrs: newSecureMap(),
+        entityExpansions: 0,
+        expandedBytes: 0,
+        frames: [],
+        openTags: [],
+        nsStack: nsInit,
+        pending: [],
+        pendingIdx: 0,
+    }
+}
+
+pub fn (p: &Parser) depth(): int { return len(p.openTags) }
+pub fn (p: &Parser) version(): &str { return &p.version }
+pub fn (p: &Parser) encoding(): &str { return &p.encoding }
+pub fn (p: &Parser) standalone(): Option[bool] { return p.standalone }
+
+// Resolves a prefix in the current lexical namespace scope ("" for default namespace).
+pub fn (p: &Parser) resolvePrefix(prefix: &str): Option[&str] {
+    var i = len(p.nsStack) - 1
+    while i >= 0 {
+        if p.nsStack[i].prefix == prefix {
+            if len(p.nsStack[i].uri) == 0 { return None }
+            return Some(&p.nsStack[i].uri)
+        }
+        i -= 1
+    }
+    return None
+}
+
+fn spanAt(src: &str, offset: int): Span {
+    var line = 1
+    var lineStart = 0
+    var i = 0
+    let lim = if offset < len(src) { offset } else { len(src) }
+    while i < lim {
+        let nl = strFindByte(src, i, '\n')
+        if nl < 0 || nl >= lim { break }
+        line += 1
+        i = nl + 1
+        lineStart = i
+    }
+    return Span{line: line, col: lim - lineStart + 1, offset: lim}
+}
+
+fn (p: &Parser) errSpan(sp: Span): Span {
+    if sp.line > 0 { return sp }
+    if len(p.frames) > 0 {
+        return spanAt(&p.frames[0].src, p.frames[0].pos)
+    }
+    return spanAt(&p.src, sp.offset)
+}
+
+fn (p: &Parser) curSpan(): Span {
+    return Span{line: 0, col: 0, offset: p.pos}
+}
+
+fn (p: &Parser) atEof(): bool {
+    return p.pos >= len(p.src)
+}
+
+fn (p: &Parser) peek(): int {
+    if p.pos >= len(p.src) { return -1 }
+    return int(strByte(p.src, p.pos))
+}
+
+fn (p: &Parser) peekAt(off: int): int {
+    let idx = p.pos + off
+    if idx < 0 || idx >= len(p.src) { return -1 }
+    return int(strByte(p.src, idx))
+}
+
+fn (p: &Parser) startsWith(s: &str): bool {
+    let n = len(s)
+    if p.pos + n > len(p.src) { return false }
+    return p.src[p.pos..p.pos + n] == s
+}
+
+fn (p: mut &Parser) advanceByte(): byte {
+    let b = strByte(p.src, p.pos)
+    p.pos += 1
+    return b
+}
+
+fn (p: mut &Parser) advanceBytes(k: int) {
+    p.pos += k
+}
+
+fn (p: mut &Parser) skipSpace(): bool {
+    let n = len(p.src)
+    var i = p.pos
+    while i < n {
+        let b = strByte(p.src, i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    let skipped = i > p.pos
+    p.pos = i
+    return skipped
+}
+
+fn (p: mut &Parser) readName(): Result[str, Error] {
+    let n = len(p.src)
+    var i = p.pos
+    if i >= n {
+        return Err(makeError(ErrorKind.InvalidName, "expected XML name", p.errSpan(p.curSpan())))
+    }
+    let start = i
+    let firstB = strByte(p.src, i)
+    if firstB < byte(0x80) {
+        if (asciiNameClass(firstB) & 1) == 0 {
+            return Err(makeError(ErrorKind.InvalidName, "invalid XML name start character", p.errSpan(p.curSpan())))
+        }
+        i += 1
+    } else {
+        let d0 = strings.decodeAt(&p.src, i)
+        if !d0.ok || !isNameStartChar(d0.rune) {
+            return Err(makeError(ErrorKind.InvalidName, "invalid XML name start character", p.errSpan(p.curSpan())))
+        }
+        i += d0.size
+    }
+    while i < n {
+        let b = strByte(p.src, i)
+        if b < byte(0x80) {
+            if asciiNameClass(b) == 0 { break }
+            i += 1
+        } else {
+            let d = strings.decodeAt(&p.src, i)
+            if !d.ok || !isNameChar(d.rune) { break }
+            i += d.size
+        }
+        if i - start > p.opts.maxNameLen {
+            return Err(makeError(ErrorKind.InvalidName, "XML name exceeds maxNameLen", p.errSpan(Span{line: 0, col: 0, offset: start})))
+        }
+    }
+    p.pos = i
+    return Ok(p.src[start..i].clone())
+}
+
+fn splitQNameCheck(raw: &str, namespaces: bool, sp: Span): Result[QName, Error] {
+    if !namespaces {
+        return Ok(QName{ns: "", prefix: "", local: raw.clone(), raw: raw.clone()})
+    }
+    let colon = strings.indexOfByte(raw, ':', 0)
+    if colon < 0 {
+        return Ok(QName{ns: "", prefix: "", local: raw.clone(), raw: raw.clone()})
+    }
+    if colon == 0 || colon == len(raw) - 1 {
+        return Err(makeError(ErrorKind.InvalidName, &("invalid qualified name '" + raw + "'"), sp))
+    }
+    if strings.indexOfByte(raw, ':', colon + 1) >= 0 {
+        return Err(makeError(ErrorKind.InvalidName, &("multiple colons in qualified name '" + raw + "'"), sp))
+    }
+    let prefix = raw[0..colon].clone()
+    let local = raw[colon + 1..].clone()
+    return Ok(QName{ns: "", prefix: prefix, local: local, raw: raw.clone()})
+}
+
+fn (p: mut &Parser) parseCharRef(): Result[int, Error] {
+    // Caller just consumed "&#" (or positioned at digit/'x')
+    let sp = p.curSpan()
+    var isHex = false
+    if p.peek() == int('x') {
+        isHex = true
+        p.advanceByte()
+    }
+    var val = 0
+    var digits = 0
+    while p.pos < len(p.src) {
+        let c = p.peek()
+        if c == int(';') {
+            p.advanceByte()
+            if digits == 0 {
+                return Err(makeError(ErrorKind.InvalidEntity, "empty character reference", sp))
+            }
+            if !isXmlChar(val) {
+                return Err(makeError(ErrorKind.InvalidChar, "character reference outside XML Char range", sp))
+            }
+            return Ok(val)
+        }
+        var d = -1
+        if c >= int('0') && c <= int('9') {
+            d = c - int('0')
+        } else if isHex && c >= int('a') && c <= int('f') {
+            d = 10 + (c - int('a'))
+        } else if isHex && c >= int('A') && c <= int('F') {
+            d = 10 + (c - int('A'))
+        } else {
+            return Err(makeError(ErrorKind.InvalidEntity, "invalid character in character reference", p.curSpan()))
+        }
+        digits += 1
+        if val <= 0x10FFFF {
+            val = val * (if isHex { 16 } else { 10 }) + d
+        }
+        p.advanceByte()
+    }
+    return Err(makeError(ErrorKind.InvalidEntity, "unterminated character reference", sp))
+}
+
+fn predefinedEntity(name: &str): Option[&str] {
+    if name == "lt" { return Some("<") }
+    if name == "gt" { return Some(">") }
+    if name == "amp" { return Some("&") }
+    if name == "apos" { return Some("'") }
+    if name == "quot" { return Some("\"") }
+    return None
+}
+
+fn (p: &Parser) checkEntityCycle(name: &str, sp: Span): Result[Unit, Error] {
+    for f in p.frames {
+        if f.entityName == name {
+            return Err(makeError(ErrorKind.CyclicEntity, &("cyclic entity reference '&" + name + ";'"), sp))
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) bumpEntityBudget(addedBytes: int, sp: Span): Result[Unit, Error] {
+    p.entityExpansions += 1
+    if p.entityExpansions > p.opts.maxEntityExpansions {
+        return Err(makeError(ErrorKind.EntityLimit, "maximum entity expansion count exceeded", sp))
+    }
+    p.expandedBytes += addedBytes
+    if p.expandedBytes > p.opts.maxExpandedBytes {
+        return Err(makeError(ErrorKind.EntityLimit, "maximum expanded entity byte limit exceeded", sp))
+    }
+    return Ok(Unit{})
+}
+
+// Expands an entity reference inside an attribute value (recursively up to maxEntityDepth).
+// Rejects '<' in expanded entities per XML 1.0 §3.1.
+fn (p: mut &Parser) expandAttrEntity(name: &str, depth: int, seen: &[]str, out: mut &str, sp: Span): Result[Unit, Error] {
+    match predefinedEntity(name) {
+        Some(v) {
+            out += v
+            return Ok(Unit{})
+        }
+        None {}
+    }
+    for s in seen {
+        if s == name {
+            return Err(makeError(ErrorKind.CyclicEntity, &("cyclic entity reference '&" + name + ";'"), sp))
+        }
+    }
+    if depth >= p.opts.maxEntityDepth {
+        return Err(makeError(ErrorKind.EntityLimit, "maximum entity nesting depth exceeded", sp))
+    }
+    var defVal = ""
+    var isExt = false
+    var isUnp = false
+    match p.entities.find(name) {
+        Some(d) {
+            defVal = d.value.clone()
+            isExt = d.isExternal
+            isUnp = d.isUnparsed
+        }
+        None {
+            return Err(makeError(ErrorKind.UndefinedEntity, &("undefined entity '&" + name + ";'"), sp))
+        }
+    }
+    if isUnp {
+        return Err(makeError(ErrorKind.InvalidEntity, &("reference to unparsed entity '&" + name + ";'"), sp))
+    }
+    if isExt {
+        return Err(makeError(ErrorKind.ExternalEntity, &("reference to external entity '&" + name + ";'"), sp))
+    }
+    try p.bumpEntityBudget(len(defVal), sp)
+    var nextSeen: []str = []
+    for s in seen { append(mut &nextSeen, s.clone()) }
+    append(mut &nextSeen, name.clone())
+    var sub = Parser{
+        src: defVal,
+        pos: 0,
+        line: sp.line,
+        col: sp.col,
+        opts: p.opts.clone(),
+        prepErr: None,
+        stage: DocStage.InRoot,
+        seenDtd: p.seenDtd,
+        version: "",
+        encoding: "",
+        standalone: None,
+        entities: newSecureMap(),
+        paramEntities: newSecureMap(),
+        nonCdataAttrs: newSecureMap(),
+        entityExpansions: 0,
+        expandedBytes: 0,
+        frames: [],
+        openTags: [],
+        nsStack: [],
+        pending: [],
+        pendingIdx: 0,
+    }
+    // Share entity definitions by scanning references via outer parser's entities
+    while sub.pos < len(sub.src) {
+        let c = sub.peek()
+        if c == int('<') {
+            return Err(makeError(ErrorKind.InvalidEntity, "character '<' not allowed in attribute entity expansion", sp))
+        }
+        if c == int('&') {
+            sub.advanceByte()
+            if sub.peek() == int('#') {
+                sub.advanceByte()
+                let r = try sub.parseCharRef()
+                strings.addRune(out, r)
+            } else {
+                let refName = try sub.readName()
+                if sub.peek() != int(';') {
+                    return Err(makeError(ErrorKind.InvalidEntity, "expected ';' after entity name", sp))
+                }
+                sub.advanceByte()
+                try p.expandAttrEntity(&refName, depth + 1, &nextSeen, out, sp)
+            }
+        } else if c == int(' ') || c == int('\t') || c == int('\n') || c == int('\r') {
+            out.addByte(' ')
+            sub.advanceByte()
+        } else {
+            out.addByte(sub.advanceByte())
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) parseAttrValue(): Result[str, Error] {
+    let sp = p.curSpan()
+    let q = p.peek()
+    if q != int('"') && q != int('\'') {
+        return Err(makeError(ErrorKind.Syntax, "expected quoted attribute value", p.errSpan(sp)))
+    }
+    p.pos += 1
+    let stopSet = if q == int('"') { "\"<&\t\n\r" } else { "'<&\t\n\r" }
+    var out = ""
+    var segStart = p.pos
+    var copied = false
+    while p.pos < len(p.src) {
+        let hit = strFindAny(&p.src, p.pos, stopSet)
+        if hit < 0 { break }
+        p.pos = hit
+        let c = int(strByte(p.src, hit))
+        if c == q {
+            p.pos = hit + 1
+            if !copied { return Ok(p.src[segStart..hit].clone()) }
+            out += p.src[segStart..hit]
+            return Ok(out)
+        }
+        if c == int('<') {
+            return Err(makeError(ErrorKind.Syntax, "unescaped '<' in attribute value", p.errSpan(p.curSpan())))
+        }
+        if c == int('&') {
+            if !copied {
+                copied = true
+                out += p.src[segStart..hit]
+            } else if hit > segStart {
+                out += p.src[segStart..hit]
+            }
+            let refSp = p.curSpan()
+            p.pos = hit + 1
+            if p.peek() == int('#') {
+                p.pos += 1
+                let r = try p.parseCharRef()
+                strings.addRune(mut &out, r)
+            } else {
+                let name = try p.readName()
+                if p.peek() != int(';') {
+                    return Err(makeError(ErrorKind.InvalidEntity, "expected ';' after entity reference", p.errSpan(p.curSpan())))
+                }
+                p.pos += 1
+                let emptySeen: []str = []
+                try p.expandAttrEntity(&name, 0, &emptySeen, mut &out, refSp)
+            }
+            segStart = p.pos
+            continue
+        }
+        // '\t', '\n', '\r'
+        if !copied {
+            copied = true
+            out += p.src[segStart..hit]
+        } else if hit > segStart {
+            out += p.src[segStart..hit]
+        }
+        out.addByte(' ')
+        p.pos = hit + 1
+        segStart = p.pos
+    }
+    return Err(makeError(ErrorKind.Eof, "unterminated attribute value", p.errSpan(sp)))
+}
+
+fn (p: mut &Parser) parseComment(): Result[Event, Error] {
+    let sp = p.curSpan()
+    p.pos += 4 // "<!--"
+    let start = p.pos
+    let n = len(p.src)
+    while p.pos < n {
+        let dash = strFindByte(&p.src, p.pos, '-')
+        if dash < 0 { break }
+        p.pos = dash
+        if dash + 1 < n && strByte(p.src, dash + 1) == '-' {
+            if dash + 2 < n && strByte(p.src, dash + 2) == '>' {
+                let text = p.src[start..dash].clone()
+                p.pos = dash + 3
+                var ev = blankEvent(EventKind.Comment, sp)
+                ev.text = text
+                return Ok(ev)
+            }
+            return Err(makeError(ErrorKind.InvalidComment, "'--' is not allowed inside XML comments", p.errSpan(p.curSpan())))
+        }
+        p.pos = dash + 1
+    }
+    return Err(makeError(ErrorKind.InvalidComment, "unterminated XML comment", p.errSpan(sp)))
+}
+
+fn (p: mut &Parser) parseDeclQuoted(): Result[str, Error] {
+    let sp = p.curSpan()
+    let q = p.peek()
+    if q != int('"') && q != int('\'') {
+        return Err(makeError(ErrorKind.InvalidDecl, "expected quoted value in XML declaration", sp))
+    }
+    p.advanceByte()
+    let start = p.pos
+    while p.pos < len(p.src) {
+        let c = p.peek()
+        if c == q {
+            let endPos = p.pos
+            p.advanceByte()
+            return Ok(p.src[start..endPos].clone())
+        }
+        p.advanceByte()
+    }
+    return Err(makeError(ErrorKind.InvalidDecl, "unterminated quoted value in XML declaration", sp))
+}
+
+fn (p: mut &Parser) parseXmlDecl(): Result[Event, Error] {
+    let sp = p.curSpan()
+    p.advanceBytes(5) // "<?xml"
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDecl, "expected whitespace after '<?xml'", p.curSpan()))
+    }
+    // version="1.x" (required first)
+    let vSp = p.curSpan()
+    let vName = try p.readName()
+    if vName != "version" {
+        return Err(makeError(ErrorKind.InvalidDecl, "XML declaration must start with 'version'", vSp))
+    }
+    p.skipSpace()
+    if p.peek() != int('=') {
+        return Err(makeError(ErrorKind.InvalidDecl, "expected '=' after 'version'", p.curSpan()))
+    }
+    p.advanceByte()
+    p.skipSpace()
+    let ver = try p.parseDeclQuoted()
+    if len(ver) < 3 || ver[0..2] != "1." {
+        return Err(makeError(ErrorKind.InvalidDecl, &("unsupported XML version '" + ver + "'"), vSp))
+    }
+    for i in 2..len(ver) {
+        let b = strByte(ver, i)
+        if b < '0' || b > '9' {
+            return Err(makeError(ErrorKind.InvalidDecl, &("invalid XML version '" + ver + "'"), vSp))
+        }
+    }
+
+    var enc = ""
+    var sa: Option[bool] = None
+    var hadSpace = p.skipSpace()
+
+    if !p.startsWith("?>") {
+        if !hadSpace {
+            return Err(makeError(ErrorKind.InvalidDecl, "expected whitespace in XML declaration", p.curSpan()))
+        }
+        let k1Sp = p.curSpan()
+        let k1 = try p.readName()
+        if k1 == "encoding" {
+            p.skipSpace()
+            if p.peek() != int('=') {
+                return Err(makeError(ErrorKind.InvalidDecl, "expected '=' after 'encoding'", p.curSpan()))
+            }
+            p.advanceByte()
+            p.skipSpace()
+            enc = try p.parseDeclQuoted()
+            if len(enc) == 0 || !isValidEncName(&enc) {
+                return Err(makeError(ErrorKind.InvalidDecl, &("invalid encoding name '" + enc + "'"), k1Sp))
+            }
+            hadSpace = p.skipSpace()
+            if !p.startsWith("?>") {
+                if !hadSpace {
+                    return Err(makeError(ErrorKind.InvalidDecl, "expected whitespace before 'standalone'", p.curSpan()))
+                }
+                let k2Sp = p.curSpan()
+                let k2 = try p.readName()
+                if k2 != "standalone" {
+                    return Err(makeError(ErrorKind.InvalidDecl, &("unexpected attribute '" + k2 + "' in XML declaration"), k2Sp))
+                }
+                sa = Some(try p.parseStandaloneVal())
+                p.skipSpace()
+            }
+        } else if k1 == "standalone" {
+            sa = Some(try p.parseStandaloneVal())
+            p.skipSpace()
+        } else {
+            return Err(makeError(ErrorKind.InvalidDecl, &("unexpected attribute '" + k1 + "' in XML declaration"), k1Sp))
+        }
+    }
+
+    if !p.startsWith("?>") {
+        return Err(makeError(ErrorKind.InvalidDecl, "expected '?>' to close XML declaration", p.curSpan()))
+    }
+    p.advanceBytes(2)
+
+    p.version = ver.clone()
+    p.encoding = enc.clone()
+    p.standalone = sa
+    var ev = blankEvent(EventKind.Decl, sp)
+    ev.target = ver
+    ev.encoding = enc
+    ev.standalone = sa
+    return Ok(ev)
+}
+
+fn isValidEncName(s: &str): bool {
+    if len(s) == 0 { return false }
+    let b0 = strByte(s, 0)
+    if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')) { return false }
+    for i in 1..len(s) {
+        let b = strByte(s, i)
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') {
+            return false
+        }
+    }
+    return true
+}
+
+fn (p: mut &Parser) parseStandaloneVal(): Result[bool, Error] {
+    p.skipSpace()
+    if p.peek() != int('=') {
+        return Err(makeError(ErrorKind.InvalidDecl, "expected '=' after 'standalone'", p.curSpan()))
+    }
+    p.advanceByte()
+    p.skipSpace()
+    let sp = p.curSpan()
+    let v = try p.parseDeclQuoted()
+    if v == "yes" { return Ok(true) }
+    if v == "no" { return Ok(false) }
+    return Err(makeError(ErrorKind.InvalidDecl, &("standalone must be 'yes' or 'no', got '" + v + "'"), sp))
+}
+
+fn (p: mut &Parser) parsePI(): Result[Event, Error] {
+    let sp = p.curSpan()
+    p.advanceBytes(2) // "<?"
+    let target = try p.readName()
+    if strings.equalFoldAscii(&target, "xml") {
+        return Err(makeError(ErrorKind.InvalidPI, "processing instruction target cannot be 'xml'", sp))
+    }
+    if p.opts.namespaces && strings.indexOfByte(&target, ':', 0) >= 0 {
+        return Err(makeError(ErrorKind.InvalidPI, "processing instruction target cannot contain ':' when namespaces are enabled", sp))
+    }
+    var data = ""
+    if p.startsWith("?>") {
+        p.advanceBytes(2)
+    } else {
+        if !p.skipSpace() {
+            return Err(makeError(ErrorKind.InvalidPI, "expected whitespace after PI target", p.curSpan()))
+        }
+        let dStart = p.pos
+        while p.pos < len(p.src) {
+            if p.startsWith("?>") {
+                data = p.src[dStart..p.pos].clone()
+                p.advanceBytes(2)
+                var ev = blankEvent(EventKind.PI, sp)
+                ev.target = target
+                ev.text = data
+                return Ok(ev)
+            }
+            p.advanceByte()
+        }
+        return Err(makeError(ErrorKind.InvalidPI, "unterminated processing instruction", sp))
+    }
+    var ev = blankEvent(EventKind.PI, sp)
+    ev.target = target
+    ev.text = data
+    return Ok(ev)
+}
+
+// ---------------------------------------------------------------- DTD internal subset (safe, non-validating)
+
+fn (p: mut &Parser) parseQuotedLiteral(): Result[str, Error] {
+    let sp = p.curSpan()
+    let q = p.peek()
+    if q != int('"') && q != int('\'') {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected quoted literal in DTD", sp))
+    }
+    p.advanceByte()
+    let start = p.pos
+    while p.pos < len(p.src) {
+        if p.peek() == q {
+            let s = p.src[start..p.pos].clone()
+            p.advanceByte()
+            return Ok(s)
+        }
+        p.advanceByte()
+    }
+    return Err(makeError(ErrorKind.InvalidDtd, "unterminated quoted literal in DTD", sp))
+}
+
+fn (p: mut &Parser) parseEntityValue(seenPe: &[]str): Result[str, Error] {
+    let sp = p.curSpan()
+    let q = p.peek()
+    if q != int('"') && q != int('\'') {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected quoted entity value", sp))
+    }
+    p.advanceByte()
+    var out = ""
+    while p.pos < len(p.src) {
+        let c = p.peek()
+        if c == q {
+            p.advanceByte()
+            return Ok(out)
+        }
+        if c == int('&') {
+            // Character references &#...; are expanded immediately in EntityValue;
+            // general entity references &name; are kept literal for later expansion.
+            if p.peekAt(1) == int('#') {
+                p.advanceBytes(2)
+                let r = try p.parseCharRef()
+                strings.addRune(mut &out, r)
+                continue
+            }
+            out.addByte(p.advanceByte())
+            let nm = try p.readName()
+            if p.peek() != int(';') {
+                return Err(makeError(ErrorKind.InvalidEntity, "expected ';' after entity reference in entity value", p.curSpan()))
+            }
+            p.advanceByte()
+            out += &nm
+            out.addByte(';')
+            continue
+        }
+        if c == int('%') {
+            return Err(makeError(ErrorKind.InvalidDtd, "parameter entity reference inside internal subset entity value is not permitted", p.curSpan()))
+        }
+        out.addByte(p.advanceByte())
+    }
+    return Err(makeError(ErrorKind.InvalidDtd, "unterminated entity value", sp))
+}
+
+fn isPubidChar(b: byte): bool {
+    if b == ' ' || b == '\r' || b == '\n' { return true }
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { return true }
+    let allowed = "-'()+,./:=?;!*#@$_%"
+    return strings.indexOfByte(allowed, b, 0) >= 0
+}
+
+fn (p: mut &Parser) parsePubidLiteral(): Result[str, Error] {
+    let sp = p.curSpan()
+    let lit = try p.parseQuotedLiteral()
+    for i in 0..len(lit) {
+        if !isPubidChar(strByte(lit, i)) {
+            return Err(makeError(ErrorKind.InvalidDtd, "invalid character in PUBLIC identifier", sp))
+        }
+    }
+    return Ok(lit)
+}
+
+fn (p: mut &Parser) skipExternalId(): Result[bool, Error] {
+    if p.startsWith("SYSTEM") && (p.pos + 6 >= len(p.src) || isXmlSpaceByte(strByte(p.src, p.pos + 6))) {
+        p.advanceBytes(6)
+        if !p.skipSpace() { return Err(makeError(ErrorKind.InvalidDtd, "expected space after SYSTEM", p.curSpan())) }
+        let _sys = try p.parseQuotedLiteral()
+        return Ok(true)
+    }
+    if p.startsWith("PUBLIC") && (p.pos + 6 >= len(p.src) || isXmlSpaceByte(strByte(p.src, p.pos + 6))) {
+        p.advanceBytes(6)
+        if !p.skipSpace() { return Err(makeError(ErrorKind.InvalidDtd, "expected space after PUBLIC", p.curSpan())) }
+        let _pub = try p.parsePubidLiteral()
+        if !p.skipSpace() { return Err(makeError(ErrorKind.InvalidDtd, "expected space after PUBLIC literal", p.curSpan())) }
+        let _sys = try p.parseQuotedLiteral()
+        return Ok(true)
+    }
+    return Ok(false)
+}
+
+fn (p: mut &Parser) parseEntityDecl(): Result[Unit, Error] {
+    p.advanceBytes(8) // "<!ENTITY"
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected space after '<!ENTITY'", p.curSpan()))
+    }
+    var isParam = false
+    if p.peek() == int('%') {
+        isParam = true
+        p.advanceByte()
+        if !p.skipSpace() {
+            return Err(makeError(ErrorKind.InvalidDtd, "expected space after '%' in entity declaration", p.curSpan()))
+        }
+    }
+    let name = try p.readName()
+    if p.opts.namespaces && strings.indexOfByte(&name, ':', 0) >= 0 {
+        return Err(makeError(ErrorKind.InvalidName, "entity name cannot contain ':' when namespaces are enabled", p.curSpan()))
+    }
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected space after entity name", p.curSpan()))
+    }
+
+    var def = EntityDef{value: "", isExternal: false, isUnparsed: false}
+    let q = p.peek()
+    if q == int('"') || q == int('\'') {
+        let empty: []str = []
+        def.value = try p.parseEntityValue(&empty)
+        p.skipSpace()
+    } else {
+        let hasExt = try p.skipExternalId()
+        if !hasExt {
+            return Err(makeError(ErrorKind.InvalidDtd, "expected entity value or SYSTEM/PUBLIC in <!ENTITY>", p.curSpan()))
+        }
+        def.isExternal = true
+        let sp2 = p.skipSpace()
+        if !isParam && sp2 && p.startsWith("NDATA") {
+            p.advanceBytes(5)
+            if !p.skipSpace() {
+                return Err(makeError(ErrorKind.InvalidDtd, "expected space after NDATA", p.curSpan()))
+            }
+            let _ndata = try p.readName()
+            def.isUnparsed = true
+            p.skipSpace()
+        }
+    }
+
+    if p.peek() != int('>') {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected '>' closing <!ENTITY>", p.curSpan()))
+    }
+    p.advanceByte()
+
+    // XML 1.0 §4.2: first declaration of an entity wins
+    if isParam {
+        if !p.paramEntities.has(&name) { p.paramEntities.put(name, def) }
+    } else {
+        if !p.entities.has(&name) { p.entities.put(name, def) }
+    }
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) readNmtoken(): Result[str, Error] {
+    let sp = p.curSpan()
+    let start = p.pos
+    while p.pos < len(p.src) {
+        let b = strByte(p.src, p.pos)
+        if b < byte(0x80) {
+            if asciiNameClass(b) == 0 { break }
+            p.advanceByte()
+        } else {
+            let d = strings.decodeAt(&p.src, p.pos)
+            if !d.ok || !isNameChar(d.rune) { break }
+            p.advanceBytes(d.size)
+        }
+        if p.pos - start > p.opts.maxNameLen {
+            return Err(makeError(ErrorKind.InvalidName, "XML Nmtoken exceeds maxNameLen", sp))
+        }
+    }
+    if p.pos == start {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected XML Nmtoken", sp))
+    }
+    return Ok(p.src[start..p.pos].clone())
+}
+
+fn (p: mut &Parser) parseContentGroup(depth: int): Result[Unit, Error] {
+    if depth >= p.opts.maxDepth {
+        return Err(makeError(ErrorKind.DepthLimit, "content model nesting depth exceeded", p.curSpan()))
+    }
+    p.advanceByte() // '('
+    p.skipSpace()
+    if depth == 0 && p.startsWith("#PCDATA") {
+        p.advanceBytes(7)
+        p.skipSpace()
+        var hasChoices = false
+        while p.peek() == int('|') {
+            hasChoices = true
+            p.advanceByte()
+            p.skipSpace()
+            let _nm = try p.readName()
+            p.skipSpace()
+        }
+        if p.peek() != int(')') {
+            return Err(makeError(ErrorKind.InvalidDtd, "expected ')' closing mixed content model", p.curSpan()))
+        }
+        p.advanceByte()
+        if p.peek() == int('*') {
+            p.advanceByte()
+        } else if hasChoices {
+            return Err(makeError(ErrorKind.InvalidDtd, "mixed content model with choices must end with '*'", p.curSpan()))
+        }
+        return Ok(Unit{})
+    }
+    // children: '(' S? cp ( S? (',' | '|') S? cp )* S? ')' ('?' | '*' | '+')?
+    try p.parseContentParticle(depth + 1)
+    p.skipSpace()
+    var sep = 0 // 0=unset, ',' or '|'
+    while p.peek() == int(',') || p.peek() == int('|') {
+        let curSep = p.peek()
+        if sep == 0 {
+            sep = curSep
+        } else if sep != curSep {
+            return Err(makeError(ErrorKind.InvalidDtd, "cannot mix ',' and '|' in the same content model group", p.curSpan()))
+        }
+        p.advanceByte()
+        p.skipSpace()
+        try p.parseContentParticle(depth + 1)
+        p.skipSpace()
+    }
+    if p.peek() != int(')') {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected ')' closing content model group", p.curSpan()))
+    }
+    p.advanceByte()
+    let occ = p.peek()
+    if occ == int('?') || occ == int('*') || occ == int('+') {
+        p.advanceByte()
+    }
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) parseContentParticle(depth: int): Result[Unit, Error] {
+    if p.peek() == int('(') {
+        return p.parseContentGroup(depth)
+    }
+    let _nm = try p.readName()
+    let occ = p.peek()
+    if occ == int('?') || occ == int('*') || occ == int('+') {
+        p.advanceByte()
+    }
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) parseElementDecl(): Result[Unit, Error] {
+    p.advanceBytes(9) // "<!ELEMENT"
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after '<!ELEMENT'", p.curSpan()))
+    }
+    let _elName = try p.readName()
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after element name in <!ELEMENT>", p.curSpan()))
+    }
+    if p.startsWith("EMPTY") && (p.pos + 5 >= len(p.src) || isXmlSpaceByte(strByte(p.src, p.pos + 5)) || strByte(p.src, p.pos + 5) == '>') {
+        p.advanceBytes(5)
+    } else if p.startsWith("ANY") && (p.pos + 3 >= len(p.src) || isXmlSpaceByte(strByte(p.src, p.pos + 3)) || strByte(p.src, p.pos + 3) == '>') {
+        p.advanceBytes(3)
+    } else if p.peek() == int('(') {
+        try p.parseContentGroup(0)
+    } else {
+        return Err(makeError(ErrorKind.InvalidDtd, "invalid contentspec in <!ELEMENT>", p.curSpan()))
+    }
+    p.skipSpace()
+    if p.peek() != int('>') {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected '>' closing <!ELEMENT>", p.curSpan()))
+    }
+    p.advanceByte()
+    return Ok(Unit{})
+}
+
+fn isTokenizedAttType(s: &str): bool {
+    return s == "CDATA" || s == "ID" || s == "IDREF" || s == "IDREFS" || s == "ENTITY" || s == "ENTITIES" || s == "NMTOKEN" || s == "NMTOKENS"
+}
+
+fn (p: mut &Parser) parseAttListDecl(): Result[Unit, Error] {
+    p.advanceBytes(9) // "<!ATTLIST"
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after '<!ATTLIST'", p.curSpan()))
+    }
+    let elemName = try p.readName()
+    while true {
+        let hadWs = p.skipSpace()
+        if p.peek() == int('>') {
+            p.advanceByte()
+            return Ok(Unit{})
+        }
+        if !hadWs {
+            return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace before attribute definition in <!ATTLIST>", p.curSpan()))
+        }
+        let attName = try p.readName()
+        if !p.skipSpace() {
+            return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after attribute name in <!ATTLIST>", p.curSpan()))
+        }
+        var isCdata = false
+        if p.peek() == int('(') {
+            p.advanceByte()
+            p.skipSpace()
+            let _tok = try p.readNmtoken()
+            p.skipSpace()
+            while p.peek() == int('|') {
+                p.advanceByte()
+                p.skipSpace()
+                let _nxt = try p.readNmtoken()
+                p.skipSpace()
+            }
+            if p.peek() != int(')') {
+                return Err(makeError(ErrorKind.InvalidDtd, "expected ')' closing attribute enumeration", p.curSpan()))
+            }
+            p.advanceByte()
+        } else {
+            let tName = try p.readName()
+            if tName == "CDATA" { isCdata = true }
+            if tName == "NOTATION" {
+                if !p.skipSpace() {
+                    return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after NOTATION", p.curSpan()))
+                }
+                if p.peek() != int('(') {
+                    return Err(makeError(ErrorKind.InvalidDtd, "expected '(' after NOTATION", p.curSpan()))
+                }
+                p.advanceByte()
+                p.skipSpace()
+                let _n0 = try p.readName()
+                p.skipSpace()
+                while p.peek() == int('|') {
+                    p.advanceByte()
+                    p.skipSpace()
+                    let _nn = try p.readName()
+                    p.skipSpace()
+                }
+                if p.peek() != int(')') {
+                    return Err(makeError(ErrorKind.InvalidDtd, "expected ')' closing NOTATION list", p.curSpan()))
+                }
+                p.advanceByte()
+            } else if !isTokenizedAttType(&tName) {
+                return Err(makeError(ErrorKind.InvalidDtd, &("unknown attribute type '" + tName + "' in <!ATTLIST>"), p.curSpan()))
+            }
+        }
+        let key = elemName + "\x00" + attName
+        if !isCdata && !p.nonCdataAttrs.has(&key) {
+            p.nonCdataAttrs.put(key, true)
+        }
+        if !p.skipSpace() {
+            return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace before default declaration in <!ATTLIST>", p.curSpan()))
+        }
+        if p.startsWith("#REQUIRED") {
+            p.advanceBytes(9)
+        } else if p.startsWith("#IMPLIED") {
+            p.advanceBytes(8)
+        } else {
+            if p.startsWith("#FIXED") {
+                p.advanceBytes(6)
+                if !p.skipSpace() {
+                    return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after #FIXED", p.curSpan()))
+                }
+            }
+            let _defVal = try p.parseAttrValue()
+        }
+    }
+}
+
+fn (p: mut &Parser) parseNotationDecl(): Result[Unit, Error] {
+    p.advanceBytes(10) // "<!NOTATION"
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after '<!NOTATION'", p.curSpan()))
+    }
+    let nName = try p.readName()
+    if p.opts.namespaces && strings.indexOfByte(&nName, ':', 0) >= 0 {
+        return Err(makeError(ErrorKind.InvalidName, "notation name cannot contain ':' when namespaces are enabled", p.curSpan()))
+    }
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after notation name", p.curSpan()))
+    }
+    if p.startsWith("SYSTEM") && (p.pos + 6 >= len(p.src) || isXmlSpaceByte(strByte(p.src, p.pos + 6))) {
+        p.advanceBytes(6)
+        if !p.skipSpace() { return Err(makeError(ErrorKind.InvalidDtd, "expected space after SYSTEM", p.curSpan())) }
+        let _sys = try p.parseQuotedLiteral()
+    } else if p.startsWith("PUBLIC") && (p.pos + 6 >= len(p.src) || isXmlSpaceByte(strByte(p.src, p.pos + 6))) {
+        p.advanceBytes(6)
+        if !p.skipSpace() { return Err(makeError(ErrorKind.InvalidDtd, "expected space after PUBLIC", p.curSpan())) }
+        let _pub = try p.parsePubidLiteral()
+        let hadWs = p.skipSpace()
+        if hadWs && (p.peek() == int('"') || p.peek() == int('\'')) {
+            let _sys = try p.parseQuotedLiteral()
+        }
+    } else {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected SYSTEM or PUBLIC in <!NOTATION>", p.curSpan()))
+    }
+    p.skipSpace()
+    if p.peek() != int('>') {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected '>' closing <!NOTATION>", p.curSpan()))
+    }
+    p.advanceByte()
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) parseDocType(): Result[Event, Error] {
+    let sp = p.curSpan()
+    if !p.opts.allowDtd {
+        return Err(makeError(ErrorKind.InvalidDtd, "DOCTYPE declarations are disabled", sp))
+    }
+    if p.seenDtd {
+        return Err(makeError(ErrorKind.InvalidDtd, "multiple DOCTYPE declarations are not allowed", sp))
+    }
+    p.seenDtd = true
+    p.advanceBytes(9) // "<!DOCTYPE"
+    if !p.skipSpace() {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected whitespace after '<!DOCTYPE'", p.curSpan()))
+    }
+    let rootName = try p.readName()
+    let hasWs = p.skipSpace()
+    if hasWs && (p.startsWith("SYSTEM") || p.startsWith("PUBLIC")) {
+        try p.skipExternalId()
+        p.skipSpace()
+    }
+
+    if p.peek() == int('[') {
+        p.advanceByte()
+        while p.pos < len(p.src) {
+            p.skipSpace()
+            if p.peek() == int(']') {
+                p.advanceByte()
+                break
+            }
+            if p.startsWith("<!--") {
+                let _c = try p.parseComment()
+                continue
+            }
+            if p.startsWith("<?") {
+                let _pi = try p.parsePI()
+                continue
+            }
+            if p.startsWith("<!ENTITY") && (p.pos + 8 < len(p.src) && isXmlSpaceByte(strByte(p.src, p.pos + 8))) {
+                try p.parseEntityDecl()
+                continue
+            }
+            if p.startsWith("<!ELEMENT") {
+                try p.parseElementDecl()
+                continue
+            }
+            if p.startsWith("<!ATTLIST") {
+                try p.parseAttListDecl()
+                continue
+            }
+            if p.startsWith("<!NOTATION") {
+                try p.parseNotationDecl()
+                continue
+            }
+            if p.peek() == int('%') {
+                p.advanceByte()
+                let peName = try p.readName()
+                if p.peek() != int(';') {
+                    return Err(makeError(ErrorKind.InvalidDtd, "expected ';' after parameter entity", p.curSpan()))
+                }
+                p.advanceByte()
+                match p.paramEntities.find(&peName) {
+                    Some(def) {
+                        if def.isExternal {
+                            return Err(makeError(ErrorKind.ExternalEntity, &("external parameter entity '%" + peName + ";' disabled"), p.curSpan()))
+                        }
+                    }
+                    None {
+                        return Err(makeError(ErrorKind.UndefinedEntity, &("undefined parameter entity '%" + peName + ";'"), p.curSpan()))
+                    }
+                }
+                continue
+            }
+            return Err(makeError(ErrorKind.InvalidDtd, "unexpected token in DOCTYPE internal subset", p.curSpan()))
+        }
+        p.skipSpace()
+    }
+
+    if p.peek() != int('>') {
+        return Err(makeError(ErrorKind.InvalidDtd, "expected '>' closing DOCTYPE declaration", p.curSpan()))
+    }
+    p.advanceByte()
+    var ev = blankEvent(EventKind.DocType, sp)
+    ev.text = rootName
+    return Ok(ev)
+}
+
+// ---------------------------------------------------------------- element & content parsing
+
+fn normalizeNonCdataSpaces(s: &str): str {
+    var out = ""
+    var i = 0
+    let n = len(s)
+    while i < n && strByte(s, i) == ' ' { i += 1 }
+    var inSpace = false
+    while i < n {
+        let b = strByte(s, i)
+        if b == ' ' {
+            inSpace = true
+        } else {
+            if inSpace {
+                out.addByte(' ')
+                inSpace = false
+            }
+            out.addByte(b)
+        }
+        i += 1
+    }
+    return out
+}
+
+fn (p: mut &Parser) parseStartOrEmptyTag(): Result[Event, Error] {
+    let sp = p.curSpan()
+    p.advanceByte() // '<'
+    let rawTag = try p.readName()
+    var tagQ = try splitQNameCheck(&rawTag, p.opts.namespaces, sp)
+
+    var rawAttrs: []Attr = []
+    var nsDecls: []NsDecl = []
+    var pushedNs = 0
+
+    while p.pos < len(p.src) {
+        let hadWs = p.skipSpace()
+        if p.startsWith("/>") || p.peek() == int('>') { break }
+        if !hadWs {
+            return Err(makeError(ErrorKind.Syntax, "expected whitespace before attribute", p.curSpan()))
+        }
+        if len(rawAttrs) >= p.opts.maxAttrs {
+            return Err(makeError(ErrorKind.AttrLimit, "maximum attribute count per element exceeded", p.curSpan()))
+        }
+        let aSp = p.curSpan()
+        let aRaw = try p.readName()
+        p.skipSpace()
+        if p.peek() != int('=') {
+            return Err(makeError(ErrorKind.Syntax, &("expected '=' after attribute '" + aRaw + "'"), p.curSpan()))
+        }
+        p.advanceByte()
+        p.skipSpace()
+        var aVal = try p.parseAttrValue()
+        let attKey = rawTag + "\x00" + aRaw
+        if p.nonCdataAttrs.has(&attKey) {
+            aVal = normalizeNonCdataSpaces(&aVal)
+        }
+
+        // Duplicate raw attribute check
+        for prev in rawAttrs {
+            if prev.name.raw == aRaw {
+                return Err(makeError(ErrorKind.DuplicateAttr, &("duplicate attribute '" + aRaw + "'"), aSp))
+            }
+        }
+
+        if p.opts.namespaces && (aRaw == "xmlns" || (len(aRaw) > 6 && aRaw[0..6] == "xmlns:")) {
+            let nsPrefix = if aRaw == "xmlns" { "" } else { aRaw[6..].clone() }
+            if len(nsPrefix) > 0 && strings.indexOfByte(&nsPrefix, ':', 0) >= 0 {
+                return Err(makeError(ErrorKind.InvalidNamespace, &("invalid namespace prefix '" + nsPrefix + "'"), aSp))
+            }
+            if nsPrefix == "xmlns" {
+                return Err(makeError(ErrorKind.InvalidNamespace, "prefix 'xmlns' cannot be declared", aSp))
+            }
+            if nsPrefix == "xml" && aVal != XML_NS {
+                return Err(makeError(ErrorKind.InvalidNamespace, "prefix 'xml' can only bind to http://www.w3.org/XML/1998/namespace", aSp))
+            }
+            if aVal == XML_NS && nsPrefix != "xml" {
+                return Err(makeError(ErrorKind.InvalidNamespace, "XML namespace URI can only be bound to prefix 'xml'", aSp))
+            }
+            if aVal == XMLNS_NS {
+                return Err(makeError(ErrorKind.InvalidNamespace, "xmlns namespace URI cannot be bound", aSp))
+            }
+            if len(nsPrefix) > 0 && len(aVal) == 0 {
+                return Err(makeError(ErrorKind.InvalidNamespace, &("empty namespace URI not allowed for prefix '" + nsPrefix + "'"), aSp))
+            }
+            for d in nsDecls {
+                if d.prefix == nsPrefix {
+                    return Err(makeError(ErrorKind.DuplicateAttr, &("duplicate namespace declaration for '" + nsPrefix + "'"), aSp))
+                }
+            }
+            append(mut &nsDecls, NsDecl{prefix: nsPrefix.clone(), uri: aVal.clone()})
+            append(mut &p.nsStack, NsBinding{prefix: nsPrefix, uri: aVal.clone()})
+            pushedNs += 1
+            let aLocal = if aRaw == "xmlns" { "xmlns" } else { aRaw[6..].clone() }
+            let aPref = if aRaw == "xmlns" { "" } else { "xmlns" }
+            let aq = QName{ns: XMLNS_NS.clone(), prefix: aPref.clone(), local: aLocal, raw: aRaw}
+            append(mut &rawAttrs, Attr{name: aq, value: aVal, span: aSp})
+        } else {
+            let aq = try splitQNameCheck(&aRaw, p.opts.namespaces, aSp)
+            append(mut &rawAttrs, Attr{name: aq, value: aVal, span: aSp})
+        }
+    }
+
+    var isEmpty = false
+    if p.startsWith("/>") {
+        isEmpty = true
+        p.advanceBytes(2)
+    } else if p.peek() == int('>') {
+        p.advanceByte()
+    } else {
+        // Pop any pushed namespaces on error
+        for _ in 0..pushedNs { pop(mut &p.nsStack) }
+        return Err(makeError(ErrorKind.UnclosedTag, &("unclosed start tag '<" + rawTag + "'"), sp))
+    }
+
+    if p.opts.namespaces {
+        // Resolve tag namespace
+        let tagNs = match p.resolvePrefix(&tagQ.prefix) {
+            Some(uri) { uri.clone() }
+            None { "" }
+        }
+        if len(tagNs) == 0 && len(tagQ.prefix) > 0 {
+            for _ in 0..pushedNs { pop(mut &p.nsStack) }
+            return Err(makeError(ErrorKind.UnboundPrefix, &("unbound namespace prefix '" + tagQ.prefix + "'"), sp))
+        }
+        tagQ.ns = tagNs
+        // Resolve prefixed attribute namespaces & check expanded (ns, local) uniqueness
+        for i in 0..len(rawAttrs) {
+            if len(rawAttrs[i].name.prefix) > 0 && rawAttrs[i].name.prefix != "xmlns" {
+                let attrNs = match p.resolvePrefix(&rawAttrs[i].name.prefix) {
+                    Some(uri) { uri.clone() }
+                    None { "" }
+                }
+                if len(attrNs) == 0 {
+                    let pref = rawAttrs[i].name.prefix.clone()
+                    let asp = rawAttrs[i].span
+                    for _ in 0..pushedNs { pop(mut &p.nsStack) }
+                    return Err(makeError(ErrorKind.UnboundPrefix, &("unbound attribute prefix '" + pref + "'"), asp))
+                }
+                rawAttrs[i].name.ns = attrNs
+            }
+            for j in 0..i {
+                if rawAttrs[j].name.ns == rawAttrs[i].name.ns && rawAttrs[j].name.local == rawAttrs[i].name.local {
+                    let asp = rawAttrs[i].span
+                    let loc = rawAttrs[i].name.local.clone()
+                    for _ in 0..pushedNs { pop(mut &p.nsStack) }
+                    return Err(makeError(ErrorKind.DuplicateAttr, &("duplicate expanded attribute '" + loc + "'"), asp))
+                }
+            }
+        }
+    }
+
+    if len(p.openTags) >= p.opts.maxDepth {
+        for _ in 0..pushedNs { pop(mut &p.nsStack) }
+        return Err(makeError(ErrorKind.DepthLimit, "maximum element nesting depth exceeded", sp))
+    }
+
+    if isEmpty {
+        for _ in 0..pushedNs { pop(mut &p.nsStack) }
+        var ev = blankEvent(EventKind.EmptyElement, sp)
+        ev.name = tagQ
+        ev.attrs = rawAttrs
+        ev.nsDecls = nsDecls
+        return Ok(ev)
+    }
+
+    append(mut &p.openTags, OpenTag{raw: rawTag, qname: tagQ.clone(), nsCount: pushedNs, span: sp})
+    var ev = blankEvent(EventKind.StartElement, sp)
+    ev.name = tagQ
+    ev.attrs = rawAttrs
+    ev.nsDecls = nsDecls
+    return Ok(ev)
+}
+
+fn (p: mut &Parser) parseEndTag(): Result[Event, Error] {
+    let sp = p.curSpan()
+    p.advanceBytes(2) // "</"
+    let raw = try p.readName()
+    p.skipSpace()
+    if p.peek() != int('>') {
+        return Err(makeError(ErrorKind.UnclosedTag, &("expected '>' closing '</" + raw + "'"), sp))
+    }
+    p.advanceByte()
+    if len(p.openTags) == 0 {
+        return Err(makeError(ErrorKind.MismatchedTag, &("unexpected end tag '</" + raw + ">'"), sp))
+    }
+    if len(p.frames) > 0 && len(p.openTags) <= p.frames[len(p.frames) - 1].openDepth {
+        return Err(makeError(ErrorKind.MismatchedTag, &("end tag '</" + raw + ">' closes element opened outside entity"), sp))
+    }
+    let open = pop(mut &p.openTags)
+    if open.raw != raw {
+        return Err(makeError(ErrorKind.MismatchedTag, &("expected '</" + open.raw + ">', got '</" + raw + ">'"), sp))
+    }
+    for _ in 0..open.nsCount { pop(mut &p.nsStack) }
+    var ev = blankEvent(EventKind.EndElement, sp)
+    ev.name = open.qname
+    return Ok(ev)
+}
+
+fn (p: mut &Parser) parseCData(): Result[Event, Error] {
+    let sp = p.curSpan()
+    p.pos += 9 // "<![CDATA["
+    let start = p.pos
+    let n = len(p.src)
+    while p.pos < n {
+        let br = strFindByte(&p.src, p.pos, ']')
+        if br < 0 { break }
+        if br + 2 < n && strByte(p.src, br + 1) == ']' && strByte(p.src, br + 2) == '>' {
+            let text = p.src[start..br].clone()
+            p.pos = br + 3
+            var ev = blankEvent(EventKind.CData, sp)
+            ev.text = text
+            return Ok(ev)
+        }
+        p.pos = br + 1
+    }
+    return Err(makeError(ErrorKind.InvalidCData, "unterminated CDATA section", p.errSpan(sp)))
+}
+
+fn (p: mut &Parser) pushEntitySource(name: &str, sp: Span): Result[Unit, Error] {
+    try p.checkEntityCycle(name, sp)
+    if len(p.frames) >= p.opts.maxEntityDepth {
+        return Err(makeError(ErrorKind.EntityLimit, "maximum entity nesting depth exceeded", sp))
+    }
+    var defVal = ""
+    var isExt = false
+    var isUnp = false
+    match p.entities.find(name) {
+        Some(d) {
+            defVal = d.value.clone()
+            isExt = d.isExternal
+            isUnp = d.isUnparsed
+        }
+        None {
+            return Err(makeError(ErrorKind.UndefinedEntity, &("undefined entity '&" + name + ";'"), sp))
+        }
+    }
+    if isUnp {
+        return Err(makeError(ErrorKind.InvalidEntity, &("reference to unparsed entity '&" + name + ";'"), sp))
+    }
+    if isExt {
+        return Err(makeError(ErrorKind.ExternalEntity, &("reference to external entity '&" + name + ";'"), sp))
+    }
+    try p.bumpEntityBudget(len(defVal), sp)
+    let saved = SourceFrame{
+        src: replace(mut &p.src, defVal),
+        pos: p.pos,
+        line: p.line,
+        col: p.col,
+        openDepth: len(p.openTags),
+        entityName: name.clone(),
+    }
+    append(mut &p.frames, saved)
+    p.pos = 0
+    p.line = sp.line
+    p.col = sp.col
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) popSourceFrameIfEmpty(): Result[bool, Error] {
+    if p.pos < len(p.src) || len(p.frames) == 0 { return Ok(false) }
+    let prev = pop(mut &p.frames)
+    if len(p.openTags) != prev.openDepth {
+        let unclosed = p.openTags[len(p.openTags) - 1].raw.clone()
+        let usp = p.openTags[len(p.openTags) - 1].span
+        return Err(makeError(ErrorKind.UnclosedTag, &("unclosed element '<" + unclosed + ">' inside entity '" + prev.entityName + "'"), usp))
+    }
+    p.pos = prev.pos
+    p.line = prev.line
+    p.col = prev.col
+    p.src = prev.src
+    return Ok(true)
+}
+
+fn (p: mut &Parser) parseText(): Result[Event, Error] {
+    let sp = p.curSpan()
+    var out = ""
+    var segStart = p.pos
+    var copied = false
+    while p.pos < len(p.src) {
+        let hit = strFindAny(&p.src, p.pos, "<&]")
+        if hit < 0 {
+            p.pos = len(p.src)
+            break
+        }
+        let c = strByte(p.src, hit)
+        if c == '<' {
+            p.pos = hit
+            break
+        }
+        if c == ']' {
+            if hit + 2 < len(p.src) && strByte(p.src, hit + 1) == ']' && strByte(p.src, hit + 2) == '>' {
+                return Err(makeError(ErrorKind.Syntax, "']]>' is not allowed in character data outside CDATA", p.errSpan(Span{line: 0, col: 0, offset: hit + 2})))
+            }
+            p.pos = hit + 1
+            continue
+        }
+        // c == '&'
+        if !copied {
+            copied = true
+            out += p.src[segStart..hit]
+        } else if hit > segStart {
+            out += p.src[segStart..hit]
+        }
+        let refSp = Span{line: 0, col: 0, offset: hit}
+        p.pos = hit + 1
+        if p.peek() == int('#') {
+            p.pos += 1
+            let r = try p.parseCharRef()
+            strings.addRune(mut &out, r)
+            segStart = p.pos
+            continue
+        }
+        let name = try p.readName()
+        if p.peek() != int(';') {
+            return Err(makeError(ErrorKind.InvalidEntity, "expected ';' after entity reference", p.errSpan(p.curSpan())))
+        }
+        p.pos += 1
+        match predefinedEntity(&name) {
+            Some(v) {
+                out += v
+                segStart = p.pos
+                continue
+            }
+            None {}
+        }
+        try p.pushEntitySource(&name, refSp)
+        if len(out) > 0 {
+            var ev = blankEvent(EventKind.Text, sp)
+            ev.text = out
+            return Ok(ev)
+        }
+        segStart = p.pos
+        copied = false
+    }
+    var text = if copied { out + p.src[segStart..p.pos] } else { p.src[segStart..p.pos].clone() }
+    if len(text) == 0 && (try p.popSourceFrameIfEmpty()) {
+        return p.parseText()
+    }
+    var ev = blankEvent(EventKind.Text, sp)
+    ev.text = text
+    return Ok(ev)
+}
+
+fn onlyXmlWhitespace(s: &str): bool {
+    for i in 0..len(s) {
+        if !isXmlSpaceByte(strByte(s, i)) { return false }
+    }
+    return true
+}
+
+// Pulls the next XML Event, or None at the end of the document.
+pub fn (p: mut &Parser) next(): Result[Option[Event], Error] {
+    match replace(mut &p.prepErr, None) {
+        Some(e) { return Err(e) }
+        None {}
+    }
+    if p.pendingIdx < len(p.pending) {
+        let ev = p.pending[p.pendingIdx].clone()
+        p.pendingIdx += 1
+        if p.pendingIdx == len(p.pending) {
+            p.pending = []
+            p.pendingIdx = 0
+        }
+        return Ok(Some(ev))
+    }
+
+    while true {
+        while (try p.popSourceFrameIfEmpty()) {}
+
+        if p.stage == DocStage.Done {
+            return Ok(None)
+        }
+
+        if p.stage == DocStage.Start {
+            if p.atEof() {
+                return Err(makeError(ErrorKind.MissingRoot, "empty XML document", p.curSpan()))
+            }
+            if p.startsWith("<?xml") && (p.pos + 5 >= len(p.src) || isXmlSpaceByte(strByte(p.src, p.pos + 5))) {
+                p.stage = DocStage.Prolog
+                return Ok(Some(try p.parseXmlDecl()))
+            }
+            p.stage = DocStage.Prolog
+            continue
+        }
+
+        if p.stage == DocStage.Prolog {
+            p.skipSpace()
+            if p.atEof() {
+                return Err(makeError(ErrorKind.MissingRoot, "missing root element", p.curSpan()))
+            }
+            if p.startsWith("<!--") {
+                return Ok(Some(try p.parseComment()))
+            }
+            if p.startsWith("<?") {
+                return Ok(Some(try p.parsePI()))
+            }
+            if p.startsWith("<!DOCTYPE") && (p.pos + 9 >= len(p.src) || isXmlSpaceByte(strByte(p.src, p.pos + 9))) {
+                return Ok(Some(try p.parseDocType()))
+            }
+            if p.startsWith("<![CDATA[") {
+                return Err(makeError(ErrorKind.InvalidCData, "CDATA section is not allowed in prolog", p.curSpan()))
+            }
+            if p.startsWith("</") {
+                return Err(makeError(ErrorKind.MismatchedTag, "unexpected end tag before root element", p.curSpan()))
+            }
+            if p.peek() == int('<') {
+                let ev = try p.parseStartOrEmptyTag()
+                if ev.kind == EventKind.EmptyElement {
+                    p.stage = DocStage.Epilog
+                } else {
+                    p.stage = DocStage.InRoot
+                }
+                return Ok(Some(ev))
+            }
+            return Err(makeError(ErrorKind.Syntax, "character data is not allowed before root element", p.curSpan()))
+        }
+
+        if p.stage == DocStage.InRoot {
+            if p.atEof() {
+                if len(p.frames) > 0 {
+                    while (try p.popSourceFrameIfEmpty()) {}
+                    continue
+                }
+                let unclosed = p.openTags[len(p.openTags) - 1].raw.clone()
+                let sp = p.openTags[len(p.openTags) - 1].span
+                return Err(makeError(ErrorKind.UnclosedTag, &("unclosed element '<" + unclosed + ">'"), sp))
+            }
+            if p.startsWith("<!--") {
+                return Ok(Some(try p.parseComment()))
+            }
+            if p.startsWith("<![CDATA[") {
+                return Ok(Some(try p.parseCData()))
+            }
+            if p.startsWith("<?") {
+                return Ok(Some(try p.parsePI()))
+            }
+            if p.startsWith("</") {
+                if len(p.frames) > 0 && p.pos == 0 {
+                    // Wait: end tag must match in the same entity or be well-formed
+                }
+                let ev = try p.parseEndTag()
+                if len(p.openTags) == 0 {
+                    if len(p.frames) > 0 {
+                        return Err(makeError(ErrorKind.MismatchedTag, "unbalanced end tag inside entity expansion", ev.span))
+                    }
+                    p.stage = DocStage.Epilog
+                }
+                return Ok(Some(ev))
+            }
+            if p.startsWith("<!") {
+                return Err(makeError(ErrorKind.Syntax, "unexpected '<!' declaration inside element content", p.curSpan()))
+            }
+            if p.peek() == int('<') {
+                return Ok(Some(try p.parseStartOrEmptyTag()))
+            }
+            let txt = try p.parseText()
+            if len(txt.text) == 0 { continue }
+            return Ok(Some(txt))
+        }
+
+        // Epilog
+        p.skipSpace()
+        if p.atEof() {
+            p.stage = DocStage.Done
+            return Ok(None)
+        }
+        if p.startsWith("<!--") {
+            return Ok(Some(try p.parseComment()))
+        }
+        if p.startsWith("<?") {
+            return Ok(Some(try p.parsePI()))
+        }
+        if p.startsWith("</") {
+            return Err(makeError(ErrorKind.MismatchedTag, "unexpected end tag after root element", p.curSpan()))
+        }
+        if p.peek() == int('<') {
+            if p.startsWith("<![CDATA[") {
+                return Err(makeError(ErrorKind.InvalidCData, "CDATA section not allowed after root element", p.curSpan()))
+            }
+            if p.startsWith("<!DOCTYPE") {
+                return Err(makeError(ErrorKind.InvalidDtd, "DOCTYPE not allowed after root element", p.curSpan()))
+            }
+            return Err(makeError(ErrorKind.MultipleRoots, "multiple root elements are not allowed", p.curSpan()))
+        }
+        return Err(makeError(ErrorKind.TrailingContent, "unexpected character data after root element", p.curSpan()))
+    }
+}
+
+// Reads text/CDATA inside the current StartElement up to its matching EndElement.
+// Comments and processing instructions inside are skipped; nested child elements
+// return an error.
+pub fn (p: mut &Parser) readText(): Result[str, Error] {
+    if len(p.openTags) == 0 {
+        return Err(makeError(ErrorKind.Syntax, "readText called outside an open element", p.curSpan()))
+    }
+    let startDepth = len(p.openTags)
+    var out = ""
+    while true {
+        match try p.next() {
+            None { return Err(makeError(ErrorKind.Eof, "unexpected EOF while reading element text", p.curSpan())) }
+            Some(ev) {
+                match ev.kind {
+                    EventKind.Text, EventKind.CData { out += &ev.text }
+                    EventKind.Comment, EventKind.PI {}
+                    EventKind.EndElement {
+                        if len(p.openTags) < startDepth { return Ok(out) }
+                    }
+                    EventKind.StartElement, EventKind.EmptyElement {
+                        return Err(makeError(ErrorKind.Syntax, &("unexpected child element '<" + ev.name.raw + ">' inside readText"), ev.span))
+                    }
+                    else {}
+                }
+            }
+        }
+    }
+}
+
+// Skips the current open StartElement and all of its descendants cleanly,
+// stopping right after its matching EndElement.
+pub fn (p: mut &Parser) skipElement(): Result[Unit, Error] {
+    if len(p.openTags) == 0 {
+        return Err(makeError(ErrorKind.Syntax, "skipElement called outside an open element", p.curSpan()))
+    }
+    let targetDepth = len(p.openTags) - 1
+    while true {
+        match try p.next() {
+            None { return Err(makeError(ErrorKind.Eof, "unexpected EOF while skipping element", p.curSpan())) }
+            Some(ev) {
+                if ev.kind == EventKind.EndElement && len(p.openTags) == targetDepth {
+                    return Ok(Unit{})
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- arena DOM (roxmltree-style)
+
+pub type NodeKind = value closed {
+    Root
+    Element
+    Text
+    Comment
+    PI
+}
+
+pub fn (k: NodeKind) toStr(): str {
+    return match k {
+        NodeKind.Root { "root" }
+        NodeKind.Element { "element" }
+        NodeKind.Text { "text" }
+        NodeKind.Comment { "comment" }
+        NodeKind.PI { "pi" }
+    }
+}
+
+type RawNode = value record {
+    kind: NodeKind
+    parent: int
+    firstChild: int
+    lastChild: int
+    prevSibling: int
+    nextSibling: int
+    name: QName
+    text: str
+    attrStart: int
+    attrCount: int
+    nsStart: int
+    nsCount: int
+    span: Span
+}
+
+pub type Doc = record {
+    nodes: []RawNode
+    attrs: []Attr
+    nsDecls: []NsDecl
+    pub version: str
+    pub encoding: str
+    pub standalone: Option[bool]
+    pub doctype: str
+    rootElemId: int
+}
+
+pub type Node = value record {
+    doc: &Doc
+    id: int
+}
+
+pub fn parse(src: &str): Result[Doc, Error] {
+    return parseWith(src, &parseDefaults())
+}
+
+pub fn parseWith(src: &str, opts: &ParseOptions): Result[Doc, Error] {
+    var p = parserWith(src, opts)
+    var nodes: []RawNode = [RawNode{
+        kind: NodeKind.Root,
+        parent: -1,
+        firstChild: -1,
+        lastChild: -1,
+        prevSibling: -1,
+        nextSibling: -1,
+        name: QName{ns: "", prefix: "", local: "", raw: ""},
+        text: "",
+        attrStart: 0,
+        attrCount: 0,
+        nsStart: 0,
+        nsCount: 0,
+        span: Span{line: 1, col: 1, offset: 0},
+    }]
+    var attrs: []Attr = []
+    var nsDecls: []NsDecl = []
+    var stack: []int = [0]
+    var rootElemId = -1
+    var doctype = ""
+
+    while true {
+        match try p.next() {
+            None { break }
+            Some(ev) {
+                let parentId = stack[len(stack) - 1]
+                match ev.kind {
+                    EventKind.Decl {}
+                    EventKind.DocType { doctype = ev.text.clone() }
+                    EventKind.StartElement, EventKind.EmptyElement {
+                        if len(nodes) >= opts.maxNodes {
+                            return Err(makeError(ErrorKind.NodeLimit, "maximum node count exceeded", p.errSpan(ev.span)))
+                        }
+                        var mev = ev
+                        let aStart = len(attrs)
+                        let ea = replace(mut &mev.attrs, [])
+                        let aCount = len(ea)
+                        for a in move(ea) { append(mut &attrs, a) }
+                        let nStart = len(nsDecls)
+                        let en = replace(mut &mev.nsDecls, [])
+                        let nCount = len(en)
+                        for d in move(en) { append(mut &nsDecls, d) }
+                        let nid = len(nodes)
+                        append(mut &nodes, RawNode{
+                            kind: NodeKind.Element,
+                            parent: parentId,
+                            firstChild: -1,
+                            lastChild: -1,
+                            prevSibling: -1,
+                            nextSibling: -1,
+                            name: mev.name.clone(),
+                            text: "",
+                            attrStart: aStart,
+                            attrCount: aCount,
+                            nsStart: nStart,
+                            nsCount: nCount,
+                            span: mev.span,
+                        })
+                        linkChild(mut &nodes, parentId, nid)
+                        if parentId == 0 && rootElemId < 0 { rootElemId = nid }
+                        if mev.kind == EventKind.StartElement {
+                            append(mut &stack, nid)
+                        }
+                    }
+                    EventKind.EndElement {
+                        pop(mut &stack)
+                    }
+                    EventKind.Text, EventKind.CData {
+                        let last = nodes[parentId].lastChild
+                        if opts.coalesceText && last >= 0 && nodes[last].kind == NodeKind.Text {
+                            nodes[last].text += &ev.text
+                        } else {
+                            if len(nodes) >= opts.maxNodes {
+                                return Err(makeError(ErrorKind.NodeLimit, "maximum node count exceeded", ev.span))
+                            }
+                            let nid = len(nodes)
+                            append(mut &nodes, RawNode{
+                                kind: NodeKind.Text,
+                                parent: parentId,
+                                firstChild: -1,
+                                lastChild: -1,
+                                prevSibling: -1,
+                                nextSibling: -1,
+                                name: QName{ns: "", prefix: "", local: "", raw: ""},
+                                text: ev.text.clone(),
+                                attrStart: 0,
+                                attrCount: 0,
+                                nsStart: 0,
+                                nsCount: 0,
+                                span: ev.span,
+                            })
+                            linkChild(mut &nodes, parentId, nid)
+                        }
+                    }
+                    EventKind.Comment {
+                        if opts.preserveComments {
+                            if len(nodes) >= opts.maxNodes {
+                                return Err(makeError(ErrorKind.NodeLimit, "maximum node count exceeded", ev.span))
+                            }
+                            let nid = len(nodes)
+                            append(mut &nodes, RawNode{
+                                kind: NodeKind.Comment,
+                                parent: parentId,
+                                firstChild: -1,
+                                lastChild: -1,
+                                prevSibling: -1,
+                                nextSibling: -1,
+                                name: QName{ns: "", prefix: "", local: "", raw: ""},
+                                text: ev.text.clone(),
+                                attrStart: 0,
+                                attrCount: 0,
+                                nsStart: 0,
+                                nsCount: 0,
+                                span: ev.span,
+                            })
+                            linkChild(mut &nodes, parentId, nid)
+                        }
+                    }
+                    EventKind.PI {
+                        if opts.preservePIs {
+                            if len(nodes) >= opts.maxNodes {
+                                return Err(makeError(ErrorKind.NodeLimit, "maximum node count exceeded", ev.span))
+                            }
+                            let nid = len(nodes)
+                            append(mut &nodes, RawNode{
+                                kind: NodeKind.PI,
+                                parent: parentId,
+                                firstChild: -1,
+                                lastChild: -1,
+                                prevSibling: -1,
+                                nextSibling: -1,
+                                name: QName{ns: "", prefix: "", local: ev.target.clone(), raw: ev.target.clone()},
+                                text: ev.text.clone(),
+                                attrStart: 0,
+                                attrCount: 0,
+                                nsStart: 0,
+                                nsCount: 0,
+                                span: ev.span,
+                            })
+                            linkChild(mut &nodes, parentId, nid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return Ok(Doc{
+        nodes: nodes,
+        attrs: attrs,
+        nsDecls: nsDecls,
+        version: p.version.clone(),
+        encoding: p.encoding.clone(),
+        standalone: p.standalone,
+        doctype: doctype,
+        rootElemId: rootElemId,
+    })
+}
+
+fn linkChild(nodes: mut &[]RawNode, parentId: int, childId: int) {
+    let prev = nodes[parentId].lastChild
+    nodes[childId].prevSibling = prev
+    if prev >= 0 {
+        nodes[prev].nextSibling = childId
+    } else {
+        nodes[parentId].firstChild = childId
+    }
+    nodes[parentId].lastChild = childId
+}
+
+pub fn (d: &Doc) document(): Node { return Node{doc: d, id: 0} }
+
+pub fn (d: &Doc) root(): Option[Node] {
+    if d.rootElemId < 0 { return None }
+    return Some(Node{doc: d, id: d.rootElemId})
+}
+
+pub fn (d: &Doc) nodeCount(): int { return len(d.nodes) }
+
+pub fn (d: &Doc) node(id: int): Option[Node] {
+    if id < 0 || id >= len(d.nodes) { return None }
+    return Some(Node{doc: d, id: id})
+}
+
+pub fn (d: &Doc) toStr(): str {
+    return writeDoc(d, &writeDefaults())
+}
+
+pub fn (d: &Doc) compact(): str {
+    return writeDoc(d, &compact())
+}
+
+// ---------------------------------------------------------------- Node queries & iterators
+
+pub fn (n: Node) id(): int { return n.id }
+pub fn (n: Node) kind(): NodeKind { return n.doc.nodes[n.id].kind }
+pub fn (n: Node) isRoot(): bool { return n.doc.nodes[n.id].kind == NodeKind.Root }
+pub fn (n: Node) isElement(): bool { return n.doc.nodes[n.id].kind == NodeKind.Element }
+pub fn (n: Node) isText(): bool { return n.doc.nodes[n.id].kind == NodeKind.Text }
+pub fn (n: Node) isComment(): bool { return n.doc.nodes[n.id].kind == NodeKind.Comment }
+pub fn (n: Node) isPI(): bool { return n.doc.nodes[n.id].kind == NodeKind.PI }
+pub fn (n: Node) span(): Span { return n.doc.nodes[n.id].span }
+
+pub fn (n: Node) qname(): &QName { return &n.doc.nodes[n.id].name }
+pub fn (n: Node) tag(): &str { return &n.doc.nodes[n.id].name.local }
+pub fn (n: Node) rawTag(): &str { return &n.doc.nodes[n.id].name.raw }
+pub fn (n: Node) prefix(): &str { return &n.doc.nodes[n.id].name.prefix }
+pub fn (n: Node) ns(): &str { return &n.doc.nodes[n.id].name.ns }
+pub fn (n: Node) target(): &str { return &n.doc.nodes[n.id].name.local }
+
+pub fn (n: Node) hasTag(local: &str): bool {
+    return n.isElement() && n.doc.nodes[n.id].name.local == local
+}
+
+pub fn (n: Node) hasTagNs(ns: &str, local: &str): bool {
+    if !n.isElement() { return false }
+    let q = &n.doc.nodes[n.id].name
+    return q.ns == ns && q.local == local
+}
+
+pub fn (n: Node) attrCount(): int { return n.doc.nodes[n.id].attrCount }
+
+pub fn (n: Node) attrs(): &[Attr] {
+    let rn = &n.doc.nodes[n.id]
+    return n.doc.attrs[rn.attrStart..rn.attrStart + rn.attrCount]
+}
+
+pub fn (n: Node) attr(name: &str): Option[&str] {
+    let rn = &n.doc.nodes[n.id]
+    for i in rn.attrStart..rn.attrStart + rn.attrCount {
+        let a = &n.doc.attrs[i]
+        if a.name.raw == name || (len(a.name.ns) == 0 && a.name.local == name) {
+            return Some(&a.value)
+        }
+    }
+    return None
+}
+
+pub fn (n: Node) attrNs(ns: &str, local: &str): Option[&str] {
+    let rn = &n.doc.nodes[n.id]
+    for i in rn.attrStart..rn.attrStart + rn.attrCount {
+        let a = &n.doc.attrs[i]
+        if a.name.ns == ns && a.name.local == local {
+            return Some(&a.value)
+        }
+    }
+    return None
+}
+
+pub fn (n: Node) hasAttr(name: &str): bool {
+    return n.attr(name).isSome()
+}
+
+pub fn (n: Node) nsDecls(): &[NsDecl] {
+    let rn = &n.doc.nodes[n.id]
+    return n.doc.nsDecls[rn.nsStart..rn.nsStart + rn.nsCount]
+}
+
+pub fn (n: Node) lookupNs(prefix: &str): Option[&str] {
+    var cur = n.id
+    while cur >= 0 {
+        let rn = &n.doc.nodes[cur]
+        var i = rn.nsStart + rn.nsCount - 1
+        while i >= rn.nsStart {
+            if n.doc.nsDecls[i].prefix == prefix {
+                if len(n.doc.nsDecls[i].uri) == 0 { return None }
+                return Some(&n.doc.nsDecls[i].uri)
+            }
+            i -= 1
+        }
+        cur = rn.parent
+    }
+    if prefix == "xml" { return Some(XML_NS) }
+    return None
+}
+
+// Borrowed view when n is a Text/Comment/PI node, or an Element with a single Text child.
+pub fn (n: Node) rawText(): Option[&str] {
+    let rn = &n.doc.nodes[n.id]
+    if rn.kind == NodeKind.Text || rn.kind == NodeKind.Comment || rn.kind == NodeKind.PI {
+        return Some(&rn.text)
+    }
+    if rn.kind == NodeKind.Element && rn.firstChild >= 0 && rn.firstChild == rn.lastChild {
+        let c = &n.doc.nodes[rn.firstChild]
+        if c.kind == NodeKind.Text { return Some(&c.text) }
+    }
+    return None
+}
+
+// Concatenated text of direct Text children (or node's own text for Text/Comment/PI).
+pub fn (n: Node) ownText(): str {
+    let rn = &n.doc.nodes[n.id]
+    if rn.kind != NodeKind.Element && rn.kind != NodeKind.Root {
+        return rn.text.clone()
+    }
+    var out = ""
+    var cid = rn.firstChild
+    while cid >= 0 {
+        if n.doc.nodes[cid].kind == NodeKind.Text {
+            out += &n.doc.nodes[cid].text
+        }
+        cid = n.doc.nodes[cid].nextSibling
+    }
+    return out
+}
+
+// Concatenated text of all descendant Text nodes (or own text for Text/Comment/PI).
+pub fn (n: Node) text(): str {
+    let rn = &n.doc.nodes[n.id]
+    if rn.kind != NodeKind.Element && rn.kind != NodeKind.Root {
+        return rn.text.clone()
+    }
+    var out = ""
+    for d in n.descendants() {
+        if d.isText() {
+            out += &n.doc.nodes[d.id].text
+        }
+    }
+    return out
+}
+
+pub fn (n: Node) parent(): Option[Node] {
+    let p = n.doc.nodes[n.id].parent
+    if p < 0 { return None }
+    return Some(Node{doc: n.doc, id: p})
+}
+
+pub fn (n: Node) firstChild(): Option[Node] {
+    let c = n.doc.nodes[n.id].firstChild
+    if c < 0 { return None }
+    return Some(Node{doc: n.doc, id: c})
+}
+
+pub fn (n: Node) lastChild(): Option[Node] {
+    let c = n.doc.nodes[n.id].lastChild
+    if c < 0 { return None }
+    return Some(Node{doc: n.doc, id: c})
+}
+
+pub fn (n: Node) prevSibling(): Option[Node] {
+    let s = n.doc.nodes[n.id].prevSibling
+    if s < 0 { return None }
+    return Some(Node{doc: n.doc, id: s})
+}
+
+pub fn (n: Node) nextSibling(): Option[Node] {
+    let s = n.doc.nodes[n.id].nextSibling
+    if s < 0 { return None }
+    return Some(Node{doc: n.doc, id: s})
+}
+
+pub fn (n: Node) firstElementChild(): Option[Node] {
+    var c = n.doc.nodes[n.id].firstChild
+    while c >= 0 {
+        if n.doc.nodes[c].kind == NodeKind.Element { return Some(Node{doc: n.doc, id: c}) }
+        c = n.doc.nodes[c].nextSibling
+    }
+    return None
+}
+
+pub fn (n: Node) lastElementChild(): Option[Node] {
+    var c = n.doc.nodes[n.id].lastChild
+    while c >= 0 {
+        if n.doc.nodes[c].kind == NodeKind.Element { return Some(Node{doc: n.doc, id: c}) }
+        c = n.doc.nodes[c].prevSibling
+    }
+    return None
+}
+
+pub fn (n: Node) prevElementSibling(): Option[Node] {
+    var s = n.doc.nodes[n.id].prevSibling
+    while s >= 0 {
+        if n.doc.nodes[s].kind == NodeKind.Element { return Some(Node{doc: n.doc, id: s}) }
+        s = n.doc.nodes[s].prevSibling
+    }
+    return None
+}
+
+pub fn (n: Node) nextElementSibling(): Option[Node] {
+    var s = n.doc.nodes[n.id].nextSibling
+    while s >= 0 {
+        if n.doc.nodes[s].kind == NodeKind.Element { return Some(Node{doc: n.doc, id: s}) }
+        s = n.doc.nodes[s].nextSibling
+    }
+    return None
+}
+
+// Iterators
+
+pub type ChildIter = value record {
+    doc: &Doc
+    cur: int
+}
+
+pub fn (n: Node) children(): ChildIter {
+    return ChildIter{doc: n.doc, cur: n.doc.nodes[n.id].firstChild}
+}
+
+pub fn (it: mut &ChildIter) next(): Option[Node] {
+    if it.cur < 0 { return None }
+    let id = it.cur
+    it.cur = it.doc.nodes[id].nextSibling
+    return Some(Node{doc: it.doc, id: id})
+}
+
+pub type ElemIter = value record {
+    doc: &Doc
+    cur: int
+}
+
+pub fn (n: Node) elementChildren(): ElemIter {
+    var c = n.doc.nodes[n.id].firstChild
+    while c >= 0 && n.doc.nodes[c].kind != NodeKind.Element {
+        c = n.doc.nodes[c].nextSibling
+    }
+    return ElemIter{doc: n.doc, cur: c}
+}
+
+pub fn (it: mut &ElemIter) next(): Option[Node] {
+    if it.cur < 0 { return None }
+    let id = it.cur
+    var nxt = it.doc.nodes[id].nextSibling
+    while nxt >= 0 && it.doc.nodes[nxt].kind != NodeKind.Element {
+        nxt = it.doc.nodes[nxt].nextSibling
+    }
+    it.cur = nxt
+    return Some(Node{doc: it.doc, id: id})
+}
+
+pub type AncestorIter = value record {
+    doc: &Doc
+    cur: int
+}
+
+pub fn (n: Node) ancestors(): AncestorIter {
+    return AncestorIter{doc: n.doc, cur: n.doc.nodes[n.id].parent}
+}
+
+pub fn (it: mut &AncestorIter) next(): Option[Node] {
+    if it.cur < 0 { return None }
+    let id = it.cur
+    it.cur = it.doc.nodes[id].parent
+    return Some(Node{doc: it.doc, id: id})
+}
+
+pub type DescendantIter = value record {
+    doc: &Doc
+    rootId: int
+    cur: int
+}
+
+pub fn (n: Node) descendants(): DescendantIter {
+    return DescendantIter{doc: n.doc, rootId: n.id, cur: n.doc.nodes[n.id].firstChild}
+}
+
+pub fn (it: mut &DescendantIter) next(): Option[Node] {
+    if it.cur < 0 { return None }
+    let id = it.cur
+    let rn = &it.doc.nodes[id]
+    if rn.firstChild >= 0 {
+        it.cur = rn.firstChild
+    } else if rn.nextSibling >= 0 {
+        it.cur = rn.nextSibling
+    } else {
+        var p = rn.parent
+        var found = -1
+        while p >= 0 && p != it.rootId {
+            if it.doc.nodes[p].nextSibling >= 0 {
+                found = it.doc.nodes[p].nextSibling
+                break
+            }
+            p = it.doc.nodes[p].parent
+        }
+        it.cur = found
+    }
+    return Some(Node{doc: it.doc, id: id})
+}
+
+// Element lookup helpers
+
+pub fn (n: Node) child(tag: &str): Option[Node] {
+    for c in n.elementChildren() {
+        if c.doc.nodes[c.id].name.local == tag { return Some(c) }
+    }
+    return None
+}
+
+pub fn (n: Node) childNs(ns: &str, local: &str): Option[Node] {
+    for c in n.elementChildren() {
+        if c.hasTagNs(ns, local) { return Some(c) }
+    }
+    return None
+}
+
+pub fn (n: Node) childrenNamed(tag: &str): []Node {
+    var out: []Node = []
+    for c in n.elementChildren() {
+        if c.doc.nodes[c.id].name.local == tag { append(mut &out, c) }
+    }
+    return out
+}
+
+pub fn (n: Node) find(tag: &str): Option[Node] {
+    for d in n.descendants() {
+        if d.hasTag(tag) { return Some(d) }
+    }
+    return None
+}
+
+pub fn (n: Node) findNs(ns: &str, local: &str): Option[Node] {
+    for d in n.descendants() {
+        if d.hasTagNs(ns, local) { return Some(d) }
+    }
+    return None
+}
+
+pub fn (n: Node) findAll(tag: &str): []Node {
+    var out: []Node = []
+    for d in n.descendants() {
+        if d.hasTag(tag) { append(mut &out, d) }
+    }
+    return out
+}
+
+pub fn (n: Node) path(tags: &[&str]): Option[Node] {
+    var curId = n.id
+    for t in tags {
+        match (Node{doc: n.doc, id: curId}).child(t) {
+            Some(nxt) { curId = nxt.id }
+            None { return None }
+        }
+    }
+    return Some(Node{doc: n.doc, id: curId})
+}
+
+// ---------------------------------------------------------------- owned Element builder (copy-on-write)
+
+pub type AttrPair = value record {
+    pub name: str
+    pub value: str
+}
+
+pub fn attr(name: &str, value: &str): AttrPair {
+    return AttrPair{name: name.clone(), value: value.clone()}
+}
+
+pub type Child = closed {
+    Elem(Element)
+    Text(str)
+    CData(str)
+    Comment(str)
+    PI { target: str; data: str }
+}
+
+pub fn (c: &Child) clone(): Child {
+    return match c {
+        Child.Elem(e) { Child.Elem(e.clone()) }
+        Child.Text(s) { Child.Text(s.clone()) }
+        Child.CData(s) { Child.CData(s.clone()) }
+        Child.Comment(s) { Child.Comment(s.clone()) }
+        Child.PI(t, d) { Child.PI{target: t.clone(), data: d.clone()} }
+    }
+}
+
+type ElementBox = record {
+    tag: str
+    attrs: []AttrPair
+    children: []Child
+}
+
+// Copy-on-write XML element builder. clone() is O(1); mutators unshare on write.
+pub type Element = value record {
+    box: rc ElementBox
+}
+
+pub fn element(tag: &str): Element {
+    return Element{box: rc(ElementBox{tag: tag.clone(), attrs: [], children: []})}
+}
+
+pub fn (e: &Element) clone(): Element {
+    return Element{box: e.box.share()}
+}
+
+fn (b: &ElementBox) clone(): ElementBox {
+    var clonedAttrs: []AttrPair = []
+    for a in b.attrs { append(mut &clonedAttrs, a.clone()) }
+    var clonedKids: []Child = []
+    for c in b.children { append(mut &clonedKids, c.clone()) }
+    return ElementBox{tag: b.tag.clone(), attrs: clonedAttrs, children: clonedKids}
+}
+
+fn unshareElement(e: mut &Element): mut &ElementBox {
+    return e.box.unshare()
+}
+
+pub fn (e: &Element) tag(): &str { return &e.box.tag }
+pub fn (e: &Element) attrs(): &[AttrPair] { return &e.box.attrs }
+pub fn (e: &Element) children(): &[Child] { return &e.box.children }
+
+pub fn (e: &Element) attr(name: &str): Option[&str] {
+    for a in e.box.attrs {
+        if a.name == name { return Some(&a.value) }
+    }
+    return None
+}
+
+pub fn (e: &Element) text(): str {
+    var out = ""
+    appendElementText(e, mut &out)
+    return out
+}
+
+fn appendElementText(e: &Element, out: mut &str) {
+    for c in e.box.children {
+        match c {
+            Child.Text(s) { out += &s }
+            Child.CData(s) { out += &s }
+            Child.Elem(sub) { appendElementText(&sub, out) }
+            else {}
+        }
+    }
+}
+
+pub fn (e: mut &Element) setTag(tag: &str) {
+    let b = unshareElement(e)
+    b.tag = tag.clone()
+}
+
+pub fn (e: mut &Element) setAttr(name: &str, value: &str) {
+    let b = unshareElement(e)
+    for i in 0..len(b.attrs) {
+        if b.attrs[i].name == name {
+            b.attrs[i].value = value.clone()
+            return
+        }
+    }
+    append(mut &b.attrs, AttrPair{name: name.clone(), value: value.clone()})
+}
+
+pub fn (e: mut &Element) removeAttr(name: &str): bool {
+    let b = unshareElement(e)
+    for i in 0..len(b.attrs) {
+        if b.attrs[i].name == name {
+            var next: []AttrPair = []
+            for j in 0..len(b.attrs) {
+                if j != i { append(mut &next, b.attrs[j].clone()) }
+            }
+            b.attrs = next
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (e: mut &Element) addChild(c: Child) {
+    let b = unshareElement(e)
+    append(mut &b.children, c)
+}
+
+pub fn (e: mut &Element) addElement(sub: Element) {
+    e.addChild(Child.Elem(sub))
+}
+
+pub fn (e: mut &Element) addText(s: &str) {
+    e.addChild(Child.Text(s.clone()))
+}
+
+pub fn (e: mut &Element) addCData(s: &str) {
+    e.addChild(Child.CData(s.clone()))
+}
+
+pub fn (e: mut &Element) addComment(s: &str) {
+    e.addChild(Child.Comment(s.clone()))
+}
+
+pub fn (e: mut &Element) addPI(target: &str, data: &str) {
+    e.addChild(Child.PI{target: target.clone(), data: data.clone()})
+}
+
+pub fn (var e: Element) withAttr(name: &str, value: &str): Element {
+    e.setAttr(name, value)
+    return e
+}
+
+pub fn (var e: Element) withNs(prefix: &str, uri: &str): Element {
+    let k = if len(prefix) == 0 { "xmlns" } else { "xmlns:" + prefix }
+    e.setAttr(&k, uri)
+    return e
+}
+
+pub fn (var e: Element) withChild(sub: Element): Element {
+    e.addElement(sub)
+    return e
+}
+
+pub fn (var e: Element) withText(s: &str): Element {
+    e.addText(s)
+    return e
+}
+
+pub fn (var e: Element) withCData(s: &str): Element {
+    e.addCData(s)
+    return e
+}
+
+pub fn (var e: Element) withComment(s: &str): Element {
+    e.addComment(s)
+    return e
+}
+
+pub fn (var e: Element) withPI(target: &str, data: &str): Element {
+    e.addPI(target, data)
+    return e
+}
+
+pub fn (e: &Element) toStr(): str { return writeElement(e, &compact()) }
+pub fn (e: &Element) pretty(): str { return writeElement(e, &pretty()) }
+
+// Converts an Element Node from a parsed Doc into a mutable copy-on-write Element.
+pub fn (d: &Doc) toElement(n: Node): Option[Element] {
+    if !n.isElement() { return None }
+    return Some(nodeToElementRec(n))
+}
+
+fn nodeToElementRec(n: Node): Element {
+    var out = element(n.rawTag())
+    for ns in n.nsDecls() {
+        let k = if len(ns.prefix) == 0 { "xmlns" } else { "xmlns:" + ns.prefix }
+        out.setAttr(&k, &ns.uri)
+    }
+    for a in n.attrs() {
+        if a.name.ns != XMLNS_NS {
+            out.setAttr(&a.name.raw, &a.value)
+        }
+    }
+    for c in n.children() {
+        match c.kind() {
+            NodeKind.Element { out.addElement(nodeToElementRec(c)) }
+            NodeKind.Text { out.addText(&c.doc.nodes[c.id].text) }
+            NodeKind.Comment { out.addComment(&c.doc.nodes[c.id].text) }
+            NodeKind.PI { out.addPI(c.target(), &c.doc.nodes[c.id].text) }
+            else {}
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- Sink, escaping & Writer
+
+pub type Sink = interface {
+    fn (mut &Self) write(s: &str)
+    fn (mut &Self) writeByte(c: byte)
+}
+
+pub type Buf = record { text: str }
+
+pub fn newBuf(): Buf { return Buf{text: ""} }
+pub fn (b: mut &Buf) write(s: &str) { b.text += s }
+pub fn (b: mut &Buf) writeByte(c: byte) { b.text.addByte(c) }
+pub fn (b: &Buf) toStr(): str { return b.text.clone() }
+pub fn (b: &Buf) size(): int { return len(b.text) }
+pub fn (b: mut &Buf) clear() { b.text.clear() }
+
+fn writeEscapedText[W: Sink](w: mut &W, s: &str, escapeGreater: bool) {
+    let n = len(s)
+    var seg = 0
+    var i = 0
+    while i < n {
+        let hit = strFindAny(s, i, "&<>")
+        if hit < 0 { break }
+        let b = strByte(s, hit)
+        if b == '&' {
+            if hit > seg { w.write(s[seg..hit]) }
+            w.write("&amp;")
+            seg = hit + 1
+        } else if b == '<' {
+            if hit > seg { w.write(s[seg..hit]) }
+            w.write("&lt;")
+            seg = hit + 1
+        } else if escapeGreater || (hit >= 2 && strByte(s, hit - 1) == ']' && strByte(s, hit - 2) == ']') {
+            if hit > seg { w.write(s[seg..hit]) }
+            w.write("&gt;")
+            seg = hit + 1
+        }
+        i = hit + 1
+    }
+    if seg == 0 {
+        w.write(s)
+    } else if seg < n {
+        w.write(s[seg..n])
+    }
+}
+
+fn writeEscapedAttr[W: Sink](w: mut &W, s: &str) {
+    let n = len(s)
+    var seg = 0
+    var i = 0
+    while i < n {
+        let hit = strFindAny(s, i, "&<\"\n\r\t")
+        if hit < 0 { break }
+        if hit > seg { w.write(s[seg..hit]) }
+        let b = strByte(s, hit)
+        if b == '&' {
+            w.write("&amp;")
+        } else if b == '<' {
+            w.write("&lt;")
+        } else if b == '"' {
+            w.write("&quot;")
+        } else if b == '\n' {
+            w.write("&#10;")
+        } else if b == '\r' {
+            w.write("&#13;")
+        } else {
+            w.write("&#9;")
+        }
+        seg = hit + 1
+        i = hit + 1
+    }
+    if seg == 0 {
+        w.write(s)
+    } else if seg < n {
+        w.write(s[seg..n])
+    }
+}
+
+pub fn escapeText(s: &str): str {
+    var b = newBuf()
+    writeEscapedText(mut &b, s, false)
+    return b.toStr()
+}
+
+pub fn escapeAttr(s: &str): str {
+    var b = newBuf()
+    writeEscapedAttr(mut &b, s)
+    return b.toStr()
+}
+
+pub type Writer[W: Sink] = record {
+    sink: W
+    opts: WriteOptions
+    stack: []str
+    hasContent: []bool
+    hasChildElem: []bool
+}
+
+pub fn writer[W: Sink](sink: W): Writer[W] {
+    return writerWith(sink, &writeDefaults())
+}
+
+pub fn writerWith[W: Sink](sink: W, opts: &WriteOptions): Writer[W] {
+    return Writer[W]{sink: sink, opts: opts.clone(), stack: [], hasContent: [], hasChildElem: []}
+}
+
+pub fn (w: &Writer[W]) sink(): &W { return &w.sink }
+pub fn (w: mut &Writer[W]) sinkMut(): mut &W { return mut &w.sink }
+pub fn (w: &Writer[W]) depth(): int { return len(w.stack) }
+
+fn (w: mut &Writer[W]) writeIndent(level: int) {
+    if w.opts.indent <= 0 && !w.opts.tab { return }
+    if w.opts.tab {
+        for _ in 0..level { w.sink.writeByte('\t') }
+    } else {
+        for _ in 0..(level * w.opts.indent) { w.sink.writeByte(' ') }
+    }
+}
+
+fn (w: mut &Writer[W]) prepareChild(isElement: bool) {
+    let d = len(w.stack)
+    if d > 0 {
+        if !w.hasContent[d - 1] {
+            w.hasContent[d - 1] = true
+            if (w.opts.indent > 0 || w.opts.tab) && isElement {
+                w.sink.writeByte('\n')
+                w.writeIndent(d)
+            }
+        } else if (w.opts.indent > 0 || w.opts.tab) && isElement {
+            w.sink.writeByte('\n')
+            w.writeIndent(d)
+        }
+        if isElement { w.hasChildElem[d - 1] = true }
+    }
+}
+
+pub fn (w: mut &Writer[W]) writeDecl(version: &str, encoding: &str, standalone: Option[bool]) {
+    w.sink.write("<?xml version=\"")
+    w.sink.write(version)
+    w.sink.writeByte('"')
+    if len(encoding) > 0 {
+        w.sink.write(" encoding=\"")
+        w.sink.write(encoding)
+        w.sink.writeByte('"')
+    }
+    match standalone {
+        Some(v) {
+            w.sink.write(if v { " standalone=\"yes\"" } else { " standalone=\"no\"" })
+        }
+        None {}
+    }
+    w.sink.write("?>")
+    if w.opts.indent > 0 || w.opts.tab { w.sink.writeByte('\n') }
+}
+
+pub fn (w: mut &Writer[W]) open(tag: &str) {
+    w.openAttrs(tag, &[])
+}
+
+pub fn (w: mut &Writer[W]) openAttrs(tag: &str, attrs: &[AttrPair]) {
+    w.prepareChild(true)
+    w.sink.writeByte('<')
+    w.sink.write(tag)
+    for a in attrs {
+        w.sink.writeByte(' ')
+        w.sink.write(&a.name)
+        w.sink.write("=\"")
+        writeEscapedAttr(mut &w.sink, &a.value)
+        w.sink.writeByte('"')
+    }
+    w.sink.writeByte('>')
+    append(mut &w.stack, tag.clone())
+    append(mut &w.hasContent, false)
+    append(mut &w.hasChildElem, false)
+}
+
+pub fn (w: mut &Writer[W]) empty(tag: &str) {
+    w.emptyAttrs(tag, &[])
+}
+
+pub fn (w: mut &Writer[W]) emptyAttrs(tag: &str, attrs: &[AttrPair]) {
+    w.prepareChild(true)
+    w.sink.writeByte('<')
+    w.sink.write(tag)
+    for a in attrs {
+        w.sink.writeByte(' ')
+        w.sink.write(&a.name)
+        w.sink.write("=\"")
+        writeEscapedAttr(mut &w.sink, &a.value)
+        w.sink.writeByte('"')
+    }
+    if w.opts.selfClose {
+        w.sink.write("/>")
+    } else {
+        w.sink.write("></")
+        w.sink.write(tag)
+        w.sink.writeByte('>')
+    }
+}
+
+pub fn (w: mut &Writer[W]) elem(tag: &str, textVal: &str) {
+    w.elemAttrs(tag, &[], textVal)
+}
+
+pub fn (w: mut &Writer[W]) elemAttrs(tag: &str, attrs: &[AttrPair], textVal: &str) {
+    if len(textVal) == 0 && w.opts.selfClose {
+        w.emptyAttrs(tag, attrs)
+        return
+    }
+    w.prepareChild(true)
+    w.sink.writeByte('<')
+    w.sink.write(tag)
+    for a in attrs {
+        w.sink.writeByte(' ')
+        w.sink.write(&a.name)
+        w.sink.write("=\"")
+        writeEscapedAttr(mut &w.sink, &a.value)
+        w.sink.writeByte('"')
+    }
+    w.sink.writeByte('>')
+    writeEscapedText(mut &w.sink, textVal, w.opts.escapeGreater)
+    w.sink.write("</")
+    w.sink.write(tag)
+    w.sink.writeByte('>')
+}
+
+pub fn (w: mut &Writer[W]) text(s: &str) {
+    if len(s) == 0 { return }
+    w.prepareChild(false)
+    writeEscapedText(mut &w.sink, s, w.opts.escapeGreater)
+}
+
+pub fn (w: mut &Writer[W]) cdata(s: &str) {
+    w.prepareChild(false)
+    w.sink.write("<![CDATA[")
+    // Split any embedded "]]>" safely per XML CDATA convention
+    var i = 0
+    var seg = 0
+    while i + 2 < len(s) {
+        if strByte(s, i) == ']' && strByte(s, i + 1) == ']' && strByte(s, i + 2) == '>' {
+            if i > seg { w.sink.write(s[seg..i]) }
+            w.sink.write("]]]]><![CDATA[>")
+            i += 3
+            seg = i
+        } else {
+            i += 1
+        }
+    }
+    if seg < len(s) { w.sink.write(s[seg..len(s)]) }
+    w.sink.write("]]>")
+}
+
+pub fn (w: mut &Writer[W]) comment(s: &str) {
+    w.prepareChild(true)
+    w.sink.write("<!--")
+    // Sanitize "--" or trailing "-" so output is always valid XML
+    var prevDash = false
+    for i in 0..len(s) {
+        let b = strByte(s, i)
+        if b == '-' && prevDash { w.sink.writeByte(' ') }
+        w.sink.writeByte(b)
+        prevDash = b == '-'
+    }
+    if prevDash { w.sink.writeByte(' ') }
+    w.sink.write("-->")
+}
+
+pub fn (w: mut &Writer[W]) pi(target: &str, data: &str) {
+    w.prepareChild(true)
+    w.sink.write("<?")
+    w.sink.write(target)
+    if len(data) > 0 {
+        w.sink.writeByte(' ')
+        w.sink.write(data)
+    }
+    w.sink.write("?>")
+}
+
+pub fn (w: mut &Writer[W]) raw(s: &str) {
+    w.sink.write(s)
+}
+
+pub fn (w: mut &Writer[W]) close(): bool {
+    if len(w.stack) == 0 { return false }
+    let tag = pop(mut &w.stack)
+    let _hadContent = pop(mut &w.hasContent)
+    let hadElem = pop(mut &w.hasChildElem)
+    if hadElem && (w.opts.indent > 0 || w.opts.tab) {
+        w.sink.writeByte('\n')
+        w.writeIndent(len(w.stack))
+    }
+    w.sink.write("</")
+    w.sink.write(&tag)
+    w.sink.writeByte('>')
+    return true
+}
+
+pub fn (w: mut &Writer[W]) closeAll() {
+    while w.close() {}
+}
+
+pub fn (w: mut &Writer[W]) writeDoc(d: &Doc) {
+    writeDocTo(mut &w.sink, d, &w.opts)
+}
+
+pub fn (w: mut &Writer[W]) writeNode(n: Node) {
+    let d = len(w.stack)
+    if d > 0 { w.prepareChild(true) }
+    writeNodeAt(mut &w.sink, n, &w.opts, d)
+}
+
+pub fn (w: mut &Writer[W]) writeElement(el: &Element) {
+    let d = len(w.stack)
+    if d > 0 { w.prepareChild(true) }
+    writeElementAt(mut &w.sink, el, &w.opts, d)
+}
+
+// ---------------------------------------------------------------- Doc & Element writing
+
+pub fn writeDoc(d: &Doc, opts: &WriteOptions): str {
+    var b = newBuf()
+    writeDocTo(mut &b, d, opts)
+    return b.toStr()
+}
+
+pub fn writeDocTo[W: Sink](sink: mut &W, d: &Doc, opts: &WriteOptions) {
+    if opts.declaration {
+        let ver = if len(d.version) > 0 { &d.version } else { "1.0" }
+        let enc = if len(d.encoding) > 0 { &d.encoding } else { "UTF-8" }
+        sink.write("<?xml version=\"")
+        sink.write(ver)
+        sink.write("\" encoding=\"")
+        sink.write(enc)
+        sink.writeByte('"')
+        match d.standalone {
+            Some(v) { sink.write(if v { " standalone=\"yes\"" } else { " standalone=\"no\"" }) }
+            None {}
+        }
+        sink.write("?>")
+        if opts.indent > 0 || opts.tab { sink.writeByte('\n') }
+    }
+    var first = true
+    for c in d.document().children() {
+        if c.isText() && onlyXmlWhitespace(&d.nodes[c.id].text) { continue }
+        if !first && (opts.indent > 0 || opts.tab) { sink.writeByte('\n') }
+        first = false
+        writeNodeAt(sink, c, opts, 0)
+    }
+}
+
+pub fn writeNode(n: Node, opts: &WriteOptions): str {
+    var b = newBuf()
+    writeNodeTo(mut &b, n, opts)
+    return b.toStr()
+}
+
+pub fn writeNodeTo[W: Sink](sink: mut &W, n: Node, opts: &WriteOptions) {
+    writeNodeAt(sink, n, opts, 0)
+}
+
+fn writeIndentTo[W: Sink](sink: mut &W, opts: &WriteOptions, level: int) {
+    if opts.tab {
+        for _ in 0..level { sink.writeByte('\t') }
+    } else {
+        for _ in 0..(level * opts.indent) { sink.writeByte(' ') }
+    }
+}
+
+fn writeNodeAt[W: Sink](sink: mut &W, n: Node, opts: &WriteOptions, depth: int) {
+    let rn = &n.doc.nodes[n.id]
+    match rn.kind {
+        NodeKind.Root {
+            var first = true
+            for c in n.children() {
+                if c.isText() && onlyXmlWhitespace(&n.doc.nodes[c.id].text) { continue }
+                if !first && (opts.indent > 0 || opts.tab) { sink.writeByte('\n') }
+                first = false
+                writeNodeAt(sink, c, opts, depth)
+            }
+        }
+        NodeKind.Text {
+            writeEscapedText(sink, &rn.text, opts.escapeGreater)
+        }
+        NodeKind.Comment {
+            sink.write("<!--")
+            sink.write(&rn.text)
+            sink.write("-->")
+        }
+        NodeKind.PI {
+            sink.write("<?")
+            sink.write(&rn.name.local)
+            if len(rn.text) > 0 {
+                sink.writeByte(' ')
+                sink.write(&rn.text)
+            }
+            sink.write("?>")
+        }
+        NodeKind.Element {
+            sink.writeByte('<')
+            sink.write(&rn.name.raw)
+            // Emit namespace declarations first (if not already in attrs)
+            for ns in n.nsDecls() {
+                sink.writeByte(' ')
+                if len(ns.prefix) == 0 {
+                    sink.write("xmlns=\"")
+                } else {
+                    sink.write("xmlns:")
+                    sink.write(&ns.prefix)
+                    sink.write("=\"")
+                }
+                writeEscapedAttr(sink, &ns.uri)
+                sink.writeByte('"')
+            }
+            for a in n.attrs() {
+                if a.name.ns == XMLNS_NS { continue }
+                sink.writeByte(' ')
+                sink.write(&a.name.raw)
+                sink.write("=\"")
+                writeEscapedAttr(sink, &a.value)
+                sink.writeByte('"')
+            }
+            if rn.firstChild < 0 && opts.selfClose {
+                sink.write("/>")
+                return
+            }
+            sink.writeByte('>')
+            var prettyMode = false
+            if opts.indent > 0 || opts.tab {
+                var hasElem = false
+                var hasText = false
+                for c in n.children() {
+                    if c.isElement() { hasElem = true }
+                    if c.isText() && !onlyXmlWhitespace(&n.doc.nodes[c.id].text) { hasText = true }
+                }
+                prettyMode = hasElem && !hasText
+            }
+            for c in n.children() {
+                if prettyMode && c.isText() { continue }
+                if prettyMode {
+                    sink.writeByte('\n')
+                    writeIndentTo(sink, opts, depth + 1)
+                }
+                writeNodeAt(sink, c, opts, depth + 1)
+            }
+            if prettyMode {
+                sink.writeByte('\n')
+                writeIndentTo(sink, opts, depth)
+            }
+            sink.write("</")
+            sink.write(&rn.name.raw)
+            sink.writeByte('>')
+        }
+    }
+}
+
+pub fn writeElement(el: &Element, opts: &WriteOptions): str {
+    var b = newBuf()
+    writeElementTo(mut &b, el, opts)
+    return b.toStr()
+}
+
+pub fn writeElementTo[W: Sink](sink: mut &W, el: &Element, opts: &WriteOptions) {
+    if opts.declaration {
+        sink.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        if opts.indent > 0 || opts.tab { sink.writeByte('\n') }
+    }
+    writeElementAt(sink, el, opts, 0)
+}
+
+fn writeElementAt[W: Sink](sink: mut &W, el: &Element, opts: &WriteOptions, depth: int) {
+    sink.writeByte('<')
+    sink.write(el.tag())
+    for a in el.attrs() {
+        sink.writeByte(' ')
+        sink.write(&a.name)
+        sink.write("=\"")
+        writeEscapedAttr(sink, &a.value)
+        sink.writeByte('"')
+    }
+    let kids = el.children()
+    if len(kids) == 0 && opts.selfClose {
+        sink.write("/>")
+        return
+    }
+    sink.writeByte('>')
+    var hasElem = false
+    var hasText = false
+    for k in kids {
+        match k {
+            Child.Elem(_) { hasElem = true }
+            Child.Text(s) { if !onlyXmlWhitespace(&s) { hasText = true } }
+            Child.CData(_) { hasText = true }
+            else {}
+        }
+    }
+    let prettyMode = (opts.indent > 0 || opts.tab) && hasElem && !hasText
+    for k in kids {
+        match k {
+            Child.Elem(sub) {
+                if prettyMode {
+                    sink.writeByte('\n')
+                    writeIndentTo(sink, opts, depth + 1)
+                }
+                writeElementAt(sink, &sub, opts, depth + 1)
+            }
+            Child.Text(s) {
+                if !(prettyMode && onlyXmlWhitespace(&s)) {
+                    writeEscapedText(sink, &s, opts.escapeGreater)
+                }
+            }
+            Child.CData(s) {
+                sink.write("<![CDATA[")
+                var i = 0
+                var seg = 0
+                while i + 2 < len(s) {
+                    if strByte(s, i) == ']' && strByte(s, i + 1) == ']' && strByte(s, i + 2) == '>' {
+                        if i > seg { sink.write(s[seg..i]) }
+                        sink.write("]]]]><![CDATA[>")
+                        i += 3
+                        seg = i
+                    } else {
+                        i += 1
+                    }
+                }
+                if seg < len(s) { sink.write(s[seg..len(s)]) }
+                sink.write("]]>")
+            }
+            Child.Comment(s) {
+                if prettyMode {
+                    sink.writeByte('\n')
+                    writeIndentTo(sink, opts, depth + 1)
+                }
+                sink.write("<!--")
+                var prevDash = false
+                for i in 0..len(s) {
+                    let b = strByte(s, i)
+                    if b == '-' && prevDash { sink.writeByte(' ') }
+                    sink.writeByte(b)
+                    prevDash = b == '-'
+                }
+                if prevDash { sink.writeByte(' ') }
+                sink.write("-->")
+            }
+            Child.PI(t, d) {
+                if prettyMode {
+                    sink.writeByte('\n')
+                    writeIndentTo(sink, opts, depth + 1)
+                }
+                sink.write("<?")
+                sink.write(&t)
+                if len(d) > 0 {
+                    sink.writeByte(' ')
+                    sink.write(&d)
+                }
+                sink.write("?>")
+            }
+        }
+    }
+    if prettyMode {
+        sink.writeByte('\n')
+        writeIndentTo(sink, opts, depth)
+    }
+    sink.write("</")
+    sink.write(el.tag())
+    sink.writeByte('>')
+}

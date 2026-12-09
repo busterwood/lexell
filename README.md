@@ -43,7 +43,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 43 MB–2.2 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
 | HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 158.8k req/s HTTP/1.1, 296.2k req/s (`h2c`), 278.0k req/s HTTP/2 TLS, and 118.4k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.25–6.94× Go, 1.15–4.05× Node.js at 4.9–5.6 MB HTTP/2–3 RSS | [PERFORMANCE.md](PERFORMANCE.md) |
 | Pure-Lexell TLS 1.3 (PQ) | **1,350 full `X25519MLKEM768` handshakes/s (`510 µs` client CPU) — 1.07× faster than OpenSSL 4.1.1's 1,264 (`535 µs`)**; 79.2k–117.1k keep-alive HTTPS req/s (`5.78×` curl) | [PERFORMANCE.md](PERFORMANCE.md) |
-| CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (level with `rg` at 0.56× instructions), multi-threaded GNU `sort`, `cmark` on spec examples, and Python/Node JSON | [PERFORMANCE.md](PERFORMANCE.md) |
+| CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (level with `rg` at 0.56× instructions), multi-threaded GNU `sort`, `cmark` on spec examples, Python/Node JSON, and Go `encoding/xml` on XML serialization/attribute-heavy workloads | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation (up to 6.6×) and Java `BigDecimal` on 9 of 10 (up to 5.1×) | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | **2.63–2.83× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.10–2.95×** disk-cold), **43/43** ClickBench warm faster, **2.37×** JSONBench (1M) on one core warm (**6.62×** disk-cold), **1.96×** building JSON from tables (geomean; 9/10 level or ahead), **2.69–2.79×** durable updates (`pgbench`), **1.45×** 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
 | lxa coding agent | **25 MB** peak over a real DeepSeek session with 5 subagents at once; **94.5 MB** with 20 subagents each making 60 tool calls (OpenCode 2.4.4: about 410 MB idle) | [LXA.md](LXA.md) |
@@ -237,7 +237,7 @@ The current Lexell grew out of an Oberon dialect and an ownership fork called `o
 | Language | Modules, records with methods, generics, structural interfaces (`box I` / `&I`), slices, borrowed and escaping (`box fn`) closures, string interpolation, derived `Serialize`/`Deserialize`, `Option`, `Result`, `Error`, `try`, `match` and destructors. |
 | Ownership | Single ownership and checked borrows, for strings too: a `str` is owned and moves, `&str` borrows it, and `clone()` copies it. Reference counting is opt-in: `rc T` is a counted, immutable handle for values you want to share. |
 | Compiler | A self-hosted compiler that emits x86-64 ELF directly (plus experimental Windows x64 PE32+ cross-compilation with `--target win64`), with devirtualization for interface values and escaping closures. A C backend shares the same IR for bootstrapping and differential testing. |
-| Standard library | Collections (`FastMap`, `SecureMap`, `HashMap`, `Map` interface), composable `io.Read`/`io.Write` streams, time zones, regex, JSON, YAML 1.2, CSV/TSV, CommonMark, `zlib`/`zstd` compression, modern crypto, HTTP/1.1, HTTP/2 & HTTP/3 (QUIC v1 + QPACK) servers and clients, TLS, Redis, process spawning and tasks. |
+| Standard library | Collections (`FastMap`, `SecureMap`, `HashMap`, `Map` interface), composable `io.Read`/`io.Write` streams, time zones, regex, JSON, YAML 1.2, XML 1.0 + Namespaces, CSV/TSV, CommonMark, `zlib`/`zstd` compression, modern crypto, HTTP/1.1, HTTP/2 & HTTP/3 (QUIC v1 + QPACK) servers and clients, TLS, Redis, process spawning and tasks. |
 | Data stores | Clients for SQLite, PostgreSQL, SQL Server, Oracle and Redis. PostgreSQL, SQL Server and Oracle use their native wire protocols; Redis speaks RESP2 and RESP3. The SQL clients can decode rows into your own record types in bounded batches. |
 | Programs | A jq port, a CommonMark renderer, an HTTP/1.1, HTTP/2 & HTTP/3 (and HTTPS) server and load client, a Redis client and `redis-cli`, `lexdb` and `lexmigrate`, and ports of everyday tools including `grep`, `eza` and `zoxide`. |
 
@@ -248,7 +248,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | Start here | What it covers |
 |---|---|
 | [Language specification](lexell/SPEC.md) | Syntax, types, ownership and borrowing, concurrency and runtime behaviour. |
-| [Standard library reference](lexell/lib/README.md) | Modules and APIs. |
+| [Standard library reference](lexell/lib/README.md) | Modules and APIs (including the [XML guide](lexell/docs/lib/xml.md)). |
 | [Programs and examples](lexell/cmd/README.md) | How to build and run the programs, with supported behaviour and test instructions. |
 | [Database streaming](lexell/design/db-streaming.md) | How typed row mapping and bounded batches work. |
 | [Concurrency](lexell/design/concurrency.md) | Tasks, the event loop and worker processes. |

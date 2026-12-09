@@ -215,6 +215,12 @@ compares:
 - `cmd/jq.lxl` (native and through C) with jq 1.7.1, running the same
   filters.
 
+`xml/` is the XML library's benchmark (design/xml.md).
+`python3 lexell/bench/xml/bench.py` compares `lib/xml.lxl` (native `-O` and
+through C) against Go (`encoding/xml`) and Rust (`quick-xml` and `roxmltree`)
+across `stream`, `dom`, `query`, and compact `write` on generated catalogs
+or supplied XML files (`--data`).
+
 `simd/` measures the size of the explicit-SIMD prize (design/simd.md):
 `python3 lexell/bench/simd/run.py` builds scalar C, gcc auto-vectorised C and
 hand AVX2 versions of `array`, `loop`, `sieve`, `tokens`, `strings` and a

@@ -110,6 +110,7 @@ for leaks.
 | `json_scan.lxl` | 681 | internal helper for `json`: AVX2 `vpshufb` whitespace classification, 64-byte branchless backslash/prefix-XOR container skipping, forward/backward field lookup, and scalar extraction |
 | `yaml.lxl` | 5,293 | YAML 1.2 (Core Schema): comment- and style-preserving `Node` tree (shared, copy on write; insertion-ordered arbitrary keys), borrow-class `MapDecoder` with unknown-key rejection, pull `EventParser`, multi-document streams, anchors/aliases, merge keys (`<<`), round-trip writing and `json` bridge |
 | `csv.lxl` | 1,448 | RFC 4180 CSV, Excel CSV (UTF-8 BOM, `sep=` directive, semicolon, CRLF, Mac CR, formula guard), TSV (quoted & raw), PostgreSQL `COPY` (`FORMAT csv` with NULL vs `""` and custom `ESCAPE`, `FORMAT text` with backslash escapes, `\N`, `\.`), streaming `Reader`/`Writer` over `io.Read`/`io.Write`, and typed `Serialize`/`Deserialize` struct codecs |
+| `xml.lxl` | 3,602 | XML 1.0 (5th Edition) and XML Namespaces 1.0: pull `Parser` with lexical namespace resolution (`readText`, `skipElement`), flat arena `Doc` + borrow-class `Node` DOM, copy-on-write `Element` builder, streaming `Writer[W: Sink]`, and XXE/Billion-Laughs-safe defaults |
 
 ### std (prelude)
 
@@ -2079,6 +2080,16 @@ Streaming and one-shot CSV/TSV parser, writer, and typed struct codec covering f
 - **One-shot & typed codecs**: `parse`/`parseWith`, `parseTable`/`parseTableWith`, `stringify`/`stringifyWith`, `stringifyCells`/`stringifyCellsWith`, `decode[T]`/`decodeWith[T]`, `encode[T]`/`encodeWith[T]` (working with compiler-derived `Serialize`/`Deserialize` records, `Decimal`, `Option[T]` NULLs, Excel `TRUE`/`FALSE`, Postgres `t`/`f`, and leading-zero strings).
 - **Cells & Rows**: `Cell { value, isNull, quoted }`, `Row` typed getters (`intAt`, `floatAt`, `decimalAt`, `boolAt`, `optStrAt`, `optIntAt`, `optDecimalAt`, `optBoolAt`), `Table` (`col`, `get`, `isNull`), positioned `Error { line, col, msg }` satisfying prelude `Error`, and `maxFieldBytes`/`maxFields` DoS limits.
 - Tests: `csv_basic`, `csv_edge_cases`.
+
+### xml
+
+XML 1.0 (5th Edition) and XML Namespaces 1.0 parser, flat arena DOM, streaming pull `Parser`, copy-on-write `Element` builder, and streaming `Writer[W: Sink]` ([user guide](../docs/lib/xml.md), [design/xml.md](../design/xml.md)).
+
+- **Arena DOM (`Doc` & borrow-class `Node`)**: `parse` / `parseWith` populate contiguous `RawNode`, `Attr`, and `NsDecl` arrays; `Node` provides `children()`, `elementChildren()`, `descendants()`, `ancestors()`, `child()`, `childNs()`, `find()`, `findAll()`, `path()`, `attr()`, `attrNs()`, `lookupNs()`, `rawText()`, `ownText()`, and `text()`.
+- **Streaming pull `Parser`**: `parser` / `parserWith` yield `Event`s (`Decl`, `DocType`, `StartElement`, `EmptyElement`, `EndElement`, `Text`, `CData`, `Comment`, `PI`) with lexical namespace stack tracking, `readText()`, `skipElement()`, and `resolvePrefix()`.
+- **Builder & streaming `Writer[W: Sink]`**: copy-on-write `Element` (`element`, `withAttr`, `withNs`, `withChild`, `withText`, `doc.toElement`), `Writer[W: Sink]` over `io.Writer` or `xml.Buf` (`open`, `empty`, `elem`, `text`, `cdata`, `comment`, `pi`, `close`, `closeAll`), and `writeDoc`/`writeNode`/`writeElement` (`pretty`, `compact`, `writeWithDecl`).
+- **Security defaults**: external entities (XXE) disabled, `parseNoDtd()` to forbid `<!DOCTYPE>`, bounded internal entity expansions (Billion Laughs & cycles), and `maxDepth`/`maxAttrs`/`maxNodes` limits.
+- Tests: `xml_parse`, `xml_dom_ns`, `xml_stream_write`, `xml_security`, and `tests/xmlsuite.py` (W3C XMLTS: `1,488/1,488` passing).
 
 ### crypto
 
