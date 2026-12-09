@@ -11,6 +11,7 @@
 // only the lines of a tool's output it can show (head, tail, count).
 import "tui"
 import "tui_text"
+import "tui_gfx"
 import "tui_mermaid"
 import "markdown" as md
 import "json"
@@ -19,6 +20,7 @@ import "./lxa_core"
 import "./lxa_store"
 import "./lxa_diff"
 import "./lxa_grid"
+import "./lxa_image"
 
 pub const SUMMARY = 0
 pub const DETAILED = 1
@@ -34,10 +36,19 @@ const DB_VIEW_ROWS = 20
 // A prompt longer than this many lines shows its first PROMPT_HEAD in the summary view.
 const PROMPT_LINES = 12
 const PROMPT_HEAD = 8
+// Compact inline thumbnail size in terminal cells (maxCols x maxRows of "▀").
+const THUMB_MAX_COLS = 24
+const THUMB_MAX_ROWS = 6
 
 pub type Kind = value closed { Prompt; Text; Reasoning; Call; Message; Note; Divider; Mark }
 
-pub type ClickTarget = value closed { None; Grid(str); Diagram(str) }
+pub type ClickTarget = value closed { None; Grid(str); Diagram(str); Image(str) }
+
+type ThumbPreview = record {
+    w: int
+    h: int
+    img: tui_gfx.Image
+}
 
 // A Mermaid diagram block available for inspecting/zooming in the diagram viewer.
 pub type DiagramSource = record {
@@ -101,6 +112,11 @@ pub type Transcript = record {
     exBlock: int                     // the current exchange's block, or -1
     hasGridFlag: bool                // true once any tabular result or Markdown table is added
     hasDiagramFlag: bool             // true once any reply has a ```mermaid block
+    blobStore: Option[lxa_store.Store]
+    mediaRoot: str
+    images: []lxa_image.ImageSource
+    itemImages: FastMap[int, []lxa_image.ImageSource]
+    thumbs: FastMap[str, ThumbPreview]
 }
 
 // The work of one exchange: items first..last.
@@ -113,7 +129,25 @@ type Block = record {
 pub fn newTranscript(th: &tui.Theme, color: tui.Rgb, view: int): Transcript {
     return Transcript{theme: th.clone(), color: color, view: view, items: [], calls: newFastMap(), seen: newFastMap(),
         shown: [], msgNo: [], messages: 0, liveText: "", liveReasoning: "", liveVersion: 0, lastSeq: 0, liveOpen: false, lastReply: 0,
-        blocks: [], exShown: 0, exFirst: 0, exBlock: -1, hasGridFlag: false, hasDiagramFlag: false}
+        blocks: [], exShown: 0, exFirst: 0, exBlock: -1, hasGridFlag: false, hasDiagramFlag: false,
+        blobStore: None, mediaRoot: "", images: [], itemImages: newFastMap(), thumbs: newFastMap()}
+}
+
+// Attaches optional SQLite blob store and workspace root so transcripts can
+// decode prompt/tool blob images and resolve relative Markdown image paths.
+pub fn (t: mut &Transcript) setMedia(st: &Option[lxa_store.Store], root: &str) {
+    t.blobStore = match st {
+        Some(s) { Some(s.share()) }
+        None { None }
+    }
+    t.mediaRoot = root.clone()
+    var pending: []Item = []
+    for it in &t.items {
+        if it.kind == Kind.Text && !t.itemImages.has(&it.id) { append(mut &pending, it.clone()) }
+    }
+    for it in &pending { t.scanMarkdownImages(it) }
+    let existing = t.images.clone()
+    for src in &existing { t.cacheThumb(src) }
 }
 
 // ---- building from entries
@@ -151,16 +185,38 @@ pub fn (t: mut &Transcript) add(e: &lxa_core.Entry) {
         }
         else {}
     }
-    // A prompt's image is a line of its prompt's block; one the read tool
-    // showed the model needs none (the read's result says what it is).
+    // A prompt's image attaches to its prompt block; a tool's image (e.g. from
+    // `read` on an image file) attaches to the preceding call so thumbnails and
+    // click-to-expand work in both SUMMARY and DETAILED views.
     match &e.part {
-        lxa_core.Part.Image(_, _, name, note, _) {
+        lxa_core.Part.Image(blob, mime, name, note, _) {
+            let src = lxa_image.ImageSource{
+                id: "blob:" + e.id.toStr(), blob: blob.clone(), mime: mime.clone(),
+                name: name.clone(), note: note.clone(), path: ""
+            }
             let last = len(t.items) - 1
             if e.role == lxa_core.Role.User && last >= 0 && t.items[last].kind == Kind.Prompt {
                 t.items[last].text += "\n" + name + if len(note) > 0 { " · " + note } else { "" }
                 t.items[last].version += 1
-                // Seen, so the line is added once however often the entry comes.
+                t.registerImage(t.items[last].id, &src)
                 t.seen.put(e.id, last)
+            } else {
+                var targetIdx = -1
+                var k = last
+                while k >= 0 {
+                    if t.items[k].kind == Kind.Call {
+                        if t.items[k].tool == "read" || targetIdx < 0 {
+                            targetIdx = k
+                            if t.items[k].tool == "read" && strings.contains(&t.items[k].args, name) { break }
+                        }
+                    }
+                    k -= 1
+                }
+                if targetIdx >= 0 {
+                    t.items[targetIdx].version += 1
+                    t.registerImage(t.items[targetIdx].id, &src)
+                    t.seen.put(e.id, targetIdx)
+                }
             }
             return
         }
@@ -208,6 +264,7 @@ pub fn (t: mut &Transcript) add(e: &lxa_core.Entry) {
     }
     if it.kind == Kind.Text && lxa_grid.hasMarkdownTable(&it.text) { t.hasGridFlag = true }
     if hasDiagramItem(&it) { t.hasDiagramFlag = true }
+    if it.kind == Kind.Text { t.scanMarkdownImages(&it) }
     let idx = len(t.items)
     if it.kind == Kind.Call { t.calls.put(it.call.clone(), idx) }
     t.seen.put(e.id, idx)
@@ -602,6 +659,7 @@ pub fn (t: &Transcript) render(i: int, width: int, view: int): []tui_text.Line {
         Kind.Prompt { t.prompt(it, width, mut &out) }
         Kind.Text {
             t.reply(&it.text, width, mut &out)
+            t.appendItemImages(it.id, width, mut &out)
             if it.status == "interrupted" { append(mut &out, t.dimLine("  ⊘ interrupted")) }
         }
         Kind.Reasoning { t.reasoning(&it.text, width, mut &out) }
@@ -899,6 +957,7 @@ fn (t: &Transcript) work(b: &Block, width: int, out: mut &[]tui_text.Line) {
             None {}
         }
         t.appendBlockDiagrams(b, width, out)
+        t.appendBlockImages(b, width, out)
         return
     }
     for k in 0..len(stages) {
@@ -921,6 +980,7 @@ fn (t: &Transcript) work(b: &Block, width: int, out: mut &[]tui_text.Line) {
         }
     }
     t.appendBlockDiagrams(b, width, out)
+    t.appendBlockImages(b, width, out)
 }
 
 fn (t: &Transcript) dimLine(s: &str): tui_text.Line { return tui_text.plain(s, tui.Style.fg(t.theme.textMuted)) }
@@ -951,6 +1011,7 @@ fn (t: &Transcript) prompt(it: &Item, width: int, out: mut &[]tui_text.Line) {
         m.fill = bg
         for l in tui_text.wrapWith(&m, width, &rail, &rail) { append(out, l) }
     }
+    t.appendPromptImages(it.id, width, bg, &rail, out)
     append(out, pad)
 }
 
@@ -997,8 +1058,10 @@ fn (t: &Transcript) call(it: &Item, width: int, out: mut &[]tui_text.Line) {
     let tally = callTally(it)
     if len(tally) > 0 { l.add(&("  " + tally), tui.Style.fg(th.textMuted)) }
     if isGridCall(it) { l.add("  [grid]", tui.Style.fg(th.accent)) }
+    if t.itemImages.has(&it.id) { l.add("  [image]", tui.Style.fg(th.accent)) }
     append(out, tui_text.truncateLine(&l, width))
     if t.view != DETAILED { return }
+    if t.itemImages.has(&it.id) { t.appendCallThumbs(it.id, width, out) }
     if it.tool == "edit" {
         let d = editDiff(it)
         if len(d) > 0 {
@@ -1206,6 +1269,157 @@ fn (t: &Transcript) blockDiagramSources(b: &Block): []DiagramSource {
     return out
 }
 
+pub fn (t: &Transcript) hasImages(): bool { return len(t.images) > 0 }
+
+pub fn (t: &Transcript) imageSources(): []lxa_image.ImageSource { return t.images.clone() }
+
+fn thumbKey(src: &lxa_image.ImageSource): str {
+    return if len(src.blob) > 0 { "b:" + src.blob } else { "p:" + src.path }
+}
+
+fn (t: mut &Transcript) cacheThumb(src: &lxa_image.ImageSource) {
+    let ck = thumbKey(src)
+    if t.thumbs.has(&ck) { return }
+    let loaded = lxa_image.decodeSource(&t.blobStore, src)
+    if len(loaded.err) > 0 || loaded.img.w <= 0 || loaded.img.h <= 0 { return }
+    let fitted = tui_gfx.fitSize(loaded.img.w, loaded.img.h, 96, 96)
+    let small = tui_gfx.resize(&loaded.img, fitted.cols, fitted.rows)
+    t.thumbs.put(ck, ThumbPreview{w: loaded.img.w, h: loaded.img.h, img: small})
+}
+
+fn (t: mut &Transcript) registerImage(itemId: int, src: &lxa_image.ImageSource) {
+    var exists = false
+    for x in &t.images { if x.id == src.id { exists = true; break } }
+    if !exists { append(mut &t.images, src.clone()) }
+    var list = t.itemImages.getOr(&itemId, [])
+    var inItem = false
+    for x in &list { if x.id == src.id { inItem = true; break } }
+    if !inItem {
+        append(mut &list, src.clone())
+        t.itemImages.put(itemId, list)
+    }
+    t.cacheThumb(src)
+}
+
+fn mdNodeText(doc: &md.Doc, id: int): str {
+    let n = doc.at(id)
+    if len(n.text) > 0 { return n.text.clone() }
+    var out = ""
+    var c = doc.firstChild(id)
+    while c >= 0 {
+        out += mdNodeText(doc, c)
+        c = doc.next(c)
+    }
+    return out
+}
+
+fn collectMdImageNodes(doc: &md.Doc, parentId: int, urls: mut &[]str, alts: mut &[]str) {
+    var c = doc.firstChild(parentId)
+    while c >= 0 {
+        if doc.kind(c) == md.Kind.Image {
+            append(urls, doc.at(c).dest.clone())
+            append(alts, mdNodeText(doc, c))
+        } else {
+            collectMdImageNodes(doc, c, urls, alts)
+        }
+        c = doc.next(c)
+    }
+}
+
+fn (t: mut &Transcript) scanMarkdownImages(it: &Item) {
+    if strings.indexOf(&it.text, "![", 0) < 0 { return }
+    let doc = md.parse(&it.text, md.defaults())
+    var urls: []str = []
+    var alts: []str = []
+    collectMdImageNodes(&doc, 0, mut &urls, mut &alts)
+    for i in 0..len(urls) {
+        match lxa_image.resolveImagePath(&t.mediaRoot, &urls[i]) {
+            Some(resolved) {
+                var label = strings.trim(&alts[i])
+                if len(label) == 0 { label = lxa_image.fileBaseName(&resolved) }
+                let src = lxa_image.ImageSource{
+                    id: "md:" + it.id.toStr() + ":" + i.toStr(),
+                    blob: "", mime: "", name: label, note: urls[i].clone(), path: resolved
+                }
+                t.registerImage(it.id, &src)
+            }
+            None {}
+        }
+    }
+}
+
+fn (t: &Transcript) appendImageBlock(src: &lxa_image.ImageSource, width: int, indent: &tui_text.Line,
+        bg: tui.Rgb, showHeader: bool, out: mut &[]tui_text.Line) {
+    let th = &t.theme
+    let ck = thumbKey(src)
+    let hasThumb = t.thumbs.has(&ck)
+    if showHeader {
+        var hdr = indent.clone()
+        hdr.fill = bg
+        hdr.add("🖼 ", tui.Style.of(th.accent, bg))
+        hdr.add(&src.name, tui.Style.of(th.text, bg))
+        if hasThumb {
+            let p = t.thumbs.getOr(&ck, ThumbPreview{w: 0, h: 0, img: tui_gfx.Image{w: 0, h: 0, rgba: []}})
+            hdr.add(&$" · {p.w}×{p.h}", tui.Style.of(th.textMuted, bg))
+        } else if len(src.note) > 0 {
+            hdr.add(&(" · " + src.note), tui.Style.of(th.textMuted, bg))
+        }
+        hdr.add("  [image]", tui.Style.of(th.accent, bg))
+        append(out, tui_text.truncateLine(&hdr, width))
+    }
+    if !hasThumb { return }
+    let p = t.thumbs.getOr(&ck, ThumbPreview{w: 0, h: 0, img: tui_gfx.Image{w: 0, h: 0, rgba: []}})
+    let avail = width - indent.width()
+    var maxCols = THUMB_MAX_COLS
+    if avail < maxCols { maxCols = avail }
+    if maxCols < 2 { return }
+    for row in lxa_image.thumbLines(&p.img, maxCols, THUMB_MAX_ROWS, bg) {
+        var x = indent.clone()
+        x.fill = bg
+        x.addLine(&row)
+        append(out, tui_text.truncateLine(&x, width))
+    }
+}
+
+fn (t: &Transcript) appendPromptImages(itemId: int, width: int, bg: tui.Rgb, rail: &tui_text.Line, out: mut &[]tui_text.Line) {
+    let imgs = t.itemImages.getOr(&itemId, [])
+    if len(imgs) == 0 { return }
+    for src in &imgs { t.appendImageBlock(src, width, rail, bg, true, out) }
+}
+
+fn (t: &Transcript) appendCallThumbs(itemId: int, width: int, out: mut &[]tui_text.Line) {
+    let imgs = t.itemImages.getOr(&itemId, [])
+    if len(imgs) == 0 { return }
+    let bg = t.theme.solidBg(t.theme.background)
+    let ind = tui_text.plain("    ", tui.PLAIN)
+    for src in &imgs { t.appendImageBlock(src, width, &ind, bg, false, out) }
+}
+
+fn (t: &Transcript) appendItemImages(itemId: int, width: int, out: mut &[]tui_text.Line) {
+    let imgs = t.itemImages.getOr(&itemId, [])
+    if len(imgs) == 0 { return }
+    let bg = t.theme.solidBg(t.theme.background)
+    let ind = tui_text.plain("  ", tui.PLAIN)
+    for src in &imgs { t.appendImageBlock(src, width, &ind, bg, true, out) }
+}
+
+fn (t: &Transcript) appendBlockImages(b: &Block, width: int, out: mut &[]tui_text.Line) {
+    let bg = t.theme.solidBg(t.theme.background)
+    let ind = tui_text.plain("  ", tui.PLAIN)
+    for i in b.first..b.last + 1 {
+        let imgs = t.itemImages.getOr(&t.items[i].id, [])
+        for src in &imgs { t.appendImageBlock(src, width, &ind, bg, true, out) }
+    }
+}
+
+fn (t: &Transcript) blockImageSources(b: &Block): []lxa_image.ImageSource {
+    var out: []lxa_image.ImageSource = []
+    for i in b.first..b.last + 1 {
+        for src in t.itemImages.getOr(&t.items[i].id, []) { append(mut &out, src) }
+    }
+    return out
+}
+
 pub fn (t: &Transcript) diagramTargetAt(shownIdx: int): Option[str] {
     if shownIdx < 0 { return None }
     if shownIdx >= len(t.shown) {
@@ -1229,11 +1443,12 @@ pub fn (t: &Transcript) diagramTargetAt(shownIdx: int): Option[str] {
     return None
 }
 
-// Resolves a transcript click at (shownIdx, localRow) to the clicked diagram
-// or table target, handling messages containing multiple diagrams or both.
+// Resolves a transcript click at (shownIdx, localRow) to the clicked diagram,
+// image thumbnail/badge, or table target.
 pub fn (t: &Transcript) clickTargetAt(shownIdx: int, localRow: int, width: int): ClickTarget {
     if shownIdx < 0 { return ClickTarget.None }
     var diagIds: []DiagramSource = []
+    var imgIds: []lxa_image.ImageSource = []
     if shownIdx >= len(t.shown) {
         if len(t.liveText) > 0 && hasMermaidBlock(&t.liveText) {
             diagIds = extractMermaidBlocks(-2, &t.liveText)
@@ -1243,27 +1458,41 @@ pub fn (t: &Transcript) clickTargetAt(shownIdx: int, localRow: int, width: int):
         if s >= 0 {
             let it = &t.items[s]
             if hasDiagramItem(it) { diagIds = extractMermaidBlocks(it.id, &it.text) }
+            imgIds = t.itemImages.getOr(&it.id, [])
         } else {
-            diagIds = t.blockDiagramSources(&t.blocks[-s - 1])
+            let blk = &t.blocks[-s - 1]
+            diagIds = t.blockDiagramSources(blk)
+            imgIds = t.blockImageSources(blk)
         }
     }
     let gridOpt = t.gridTargetAt(shownIdx)
-    if len(diagIds) > 0 && width > 0 && localRow >= 0 {
+    if (len(diagIds) > 0 || len(imgIds) > 0) && width > 0 && localRow >= 0 {
         let rendered = t.render(shownIdx, width, t.view)
         if localRow < len(rendered) {
             var seenDiag = -1
             var inDiag = false
+            var seenImg = -1
+            var inImg = false
             for ri in 0..(localRow + 1) {
                 let txt = rendered[ri].text()
                 if strings.contains(&txt, "mermaid · ") && strings.contains(&txt, "[diagram]") {
                     seenDiag += 1
                     inDiag = true
-                } else if inDiag && rendered[ri].fill.isDefault() {
+                    inImg = false
+                } else if strings.contains(&txt, "[image]") {
+                    seenImg += 1
+                    inImg = true
                     inDiag = false
+                } else {
+                    if inDiag && rendered[ri].fill.isDefault() { inDiag = false }
+                    if inImg && !strings.contains(&txt, "▀") { inImg = false }
                 }
             }
             if inDiag && seenDiag >= 0 && seenDiag < len(diagIds) {
                 return ClickTarget.Diagram(diagIds[seenDiag].id.clone())
+            }
+            if inImg && seenImg >= 0 && seenImg < len(imgIds) {
+                return ClickTarget.Image(imgIds[seenImg].id.clone())
             }
             let clickTxt = rendered[localRow].text()
             if gridOpt.isSome() && (strings.contains(&clickTxt, "[grid]") || strings.contains(&clickTxt, "│") || strings.contains(&clickTxt, "┼")) {
@@ -1276,6 +1505,7 @@ pub fn (t: &Transcript) clickTargetAt(shownIdx: int, localRow: int, width: int):
         None {}
     }
     if len(diagIds) > 0 { return ClickTarget.Diagram(diagIds[0].id.clone()) }
+    if len(imgIds) > 0 { return ClickTarget.Image(imgIds[0].id.clone()) }
     return ClickTarget.None
 }
 

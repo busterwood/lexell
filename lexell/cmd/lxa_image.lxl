@@ -1,0 +1,390 @@
+// lxa_image: full-screen image/screenshot viewer modal and inline thumbnail
+// helper for lxa. Supports PNG natively in pure Lexell (tui_gfx.decodePng)
+// and optional JPEG/GIF/WebP conversion via magick/ffmpeg, displaying at full
+// screen with Kitty, Sixel, or TrueColor half-blocks.
+import "term"
+import "tui"
+import "tui_text"
+import "tui_tea" as tea
+import "tui_gfx"
+import "./lxa_core"
+import "./lxa_store"
+import "./lxa_attach"
+import "proc"
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "time"
+
+const KITTY_MEDIA_ID = 4243
+
+pub type ImageSource = record {
+    pub id: str
+    pub blob: str     // blob table hash ("" for local Markdown/file paths)
+    pub mime: str
+    pub name: str
+    pub note: str
+    pub path: str     // resolved filesystem path when from Markdown/file ("" when blob)
+}
+
+pub type LoadedImage = record {
+    pub id: str
+    pub pngStr: str
+    pub img: tui_gfx.Image
+    pub err: str
+}
+
+// Loads raw bytes for src from either SQLite blob storage or the filesystem.
+pub fn readRawBytes(st: &Option[lxa_store.Store], src: &ImageSource): Result[str, str] {
+    if len(src.blob) > 0 {
+        match st {
+            Some(s) {
+                match s.blob(&src.blob) {
+                    Ok(opt) {
+                        match opt {
+                            Some(b) { return Ok(b) }
+                            None { return Err("image blob not found") }
+                        }
+                    }
+                    Err(e) { return Err(e.toStr()) }
+                }
+            }
+            None { return Err("no blob store available") }
+        }
+    }
+    if len(src.path) > 0 {
+        return match io.read(&src.path) {
+            Ok(b) { Ok(b) }
+            Err(e) { Err(e.toStr()) }
+        }
+    }
+    return Err("no image source")
+}
+
+fn strToBytes(s: &str): []byte {
+    var out = array(len(s), byte(0))
+    for i in 0..len(s) { out[i] = s[i] }
+    return out
+}
+
+// Decodes PNG directly in pure Lexell; falls back to magick/ffmpeg for JPEG/GIF/WebP.
+pub fn decodeSource(st: &Option[lxa_store.Store], src: &ImageSource): LoadedImage {
+    let raw = match readRawBytes(st, src) {
+        Ok(b) { b }
+        Err(e) { return LoadedImage{id: src.id.clone(), pngStr: "", img: tui_gfx.Image{w: 0, h: 0, rgba: []}, err: e} }
+    }
+    if len(raw) >= 8 && raw[0..8] == "\x89PNG\r\n\x1a\n" {
+        let bytes = strToBytes(&raw)
+        match tui_gfx.decodePng(&bytes) {
+            Ok(im) { return LoadedImage{id: src.id.clone(), pngStr: raw, img: im, err: ""} }
+            Err(e) { return LoadedImage{id: src.id.clone(), pngStr: raw, img: tui_gfx.Image{w: 0, h: 0, rgba: []}, err: e} }
+        }
+    }
+    // Non-PNG (JPEG/GIF/WebP): try magick or ffmpeg to transcode cleanly to PNG.
+    let tmpBase = "/tmp/lxa-img-" + os.pid().toStr() + "-" + time.monotonicNs().toStr()
+    let inPath = tmpBase + ".img"
+    let outPath = tmpBase + ".png"
+    var pngOut = ""
+    if fs.writeAtomic(&inPath, &raw).isOk() {
+        let mCmd = proc.command("magick", [inPath.clone(), "png:" + outPath.clone()])
+        var ok = match &proc.output(&mCmd) {
+            Ok(o) { o.exit.ok() && fs.exists(&outPath) }
+            Err(_) { false }
+        }
+        if !ok {
+            let fCmd = proc.command("ffmpeg", ["-y", "-loglevel", "error", "-i", inPath.clone(), "-frames:v", "1", outPath.clone()])
+            ok = match &proc.output(&fCmd) {
+                Ok(o) { o.exit.ok() && fs.exists(&outPath) }
+                Err(_) { false }
+            }
+        }
+        if ok { pngOut = io.read(&outPath).unwrapOr("") }
+        let _r1 = fs.remove(&inPath)
+        let _r2 = fs.remove(&outPath)
+    }
+    if len(pngOut) > 8 {
+        let pBytes = strToBytes(&pngOut)
+        match tui_gfx.decodePng(&pBytes) {
+            Ok(im) { return LoadedImage{id: src.id.clone(), pngStr: pngOut, img: im, err: ""} }
+            Err(e) { return LoadedImage{id: src.id.clone(), pngStr: pngOut, img: tui_gfx.Image{w: 0, h: 0, rgba: []}, err: e} }
+        }
+    }
+    return LoadedImage{id: src.id.clone(), pngStr: "", img: tui_gfx.Image{w: 0, h: 0, rgba: []},
+        err: "non-PNG image requires magick or ffmpeg for inline preview (press o to open)"}
+}
+
+// Builds compact inline Unicode half-block thumbnail lines for img (up to maxCols x maxRows).
+pub fn thumbLines(img: &tui_gfx.Image, maxCols: int, maxRows: int, bg: tui.Rgb): []tui_text.Line {
+    let grid = tui_gfx.halfBlockGrid(img, maxCols, maxRows, bg, term.defaultCaps())
+    var out: []tui_text.Line = []
+    for row in &grid {
+        var ln = tui_text.newLine()
+        for sp in row { ln.add(&sp.text, sp.style) }
+        append(mut &out, ln)
+    }
+    return out
+}
+
+// Resolves a Markdown image path (relative to root or absolute) to an existing image file.
+pub fn resolveImagePath(root: &str, rawUrl: &str): Option[str] {
+    var u = strings.trim(rawUrl)
+    if len(u) == 0 { return None }
+    if strings.startsWith(&u, "<") && strings.endsWith(&u, ">") && len(u) > 2 { u = u[1..len(u) - 1].clone() }
+    if strings.startsWith(&u, "http://") || strings.startsWith(&u, "https://") || strings.startsWith(&u, "data:") {
+        return None
+    }
+    if strings.startsWith(&u, "file://") { u = u[7..].clone() }
+    let cand = if strings.startsWith(&u, "/") { u } else if len(root) > 0 { fs.join(root, &u) } else { u }
+    if !fs.exists(&cand) { return None }
+    if lxa_attach.load(&cand).isErr() { return None }
+    return Some(cand)
+}
+
+pub fn fileBaseName(p: &str): str {
+    let slash = strings.lastIndexOfByte(p, '/')
+    return if slash >= 0 { p[slash + 1..].clone() } else { p.clone() }
+}
+
+fn openImageExternally(st: &Option[lxa_store.Store], src: &ImageSource): str {
+    var openPath = src.path.clone()
+    if len(openPath) == 0 {
+        let raw = match readRawBytes(st, src) {
+            Ok(b) { b }
+            Err(e) { return "open failed: " + e }
+        }
+        let ext = if strings.contains(&src.mime, "jpeg") { ".jpg" }
+            else if strings.contains(&src.mime, "gif") { ".gif" }
+            else if strings.contains(&src.mime, "webp") { ".webp" }
+            else { ".png" }
+        openPath = "/tmp/lxa-open-" + os.pid().toStr() + "-" + time.monotonicNs().toStr() + ext
+        match fs.writeAtomic(&openPath, &raw) {
+            Ok(_) {}
+            Err(e) { return "failed to write temp image: " + e.toStr() }
+        }
+    }
+    let _res = proc.start(&proc.command("xdg-open", [openPath]))
+    return "opened image externally"
+}
+
+// ---------------------------------------------------------------- ImageModal
+
+pub type ImageModal[M] = record {
+    pub items: []ImageSource
+    pub curIdx: int
+    pub caps: term.Caps
+    pub showHalfBlock: bool
+    pub st: Option[lxa_store.Store]
+    pub closeBtn: tui.Rect
+    pub modeBtn: tui.Rect
+    pub openBtn: tui.Rect
+    pub prevBtn: tui.Rect
+    pub nextBtn: tui.Rect
+    pub kittyPlaced: bool
+    pub placedKey: str
+    pub cache: FastMap[str, LoadedImage]
+    pub onCopy: Option[box fn(&str): M]
+    pub onToast: Option[box fn(&str): M]
+}
+
+pub fn newImageModal[M](items: []ImageSource, startIdx: int, caps: term.Caps,
+        st: Option[lxa_store.Store], onCopy: Option[box fn(&str): M]): ImageModal[M] {
+    let idx = if startIdx >= 0 && startIdx < len(items) { startIdx } else if len(items) > 0 { len(items) - 1 } else { 0 }
+    return ImageModal{
+        items: items, curIdx: idx, caps: caps, showHalfBlock: false, st: st,
+        closeBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0}, modeBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0},
+        openBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0}, prevBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0},
+        nextBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0}, kittyPlaced: false, placedKey: "",
+        cache: newFastMap(), onCopy: onCopy, onToast: None
+    }
+}
+
+pub fn (m: mut &ImageModal[M]) seedLoaded(loaded: LoadedImage) {
+    let k = loaded.id.clone()
+    m.cache.put(k, loaded)
+    m.placedKey = ""
+}
+
+fn (m: mut &ImageModal[M]) ensureLoaded(idx: int): LoadedImage {
+    let src = &m.items[idx]
+    if m.cache.has(&src.id) {
+        return m.cache.getOr(&src.id, LoadedImage{id: "", pngStr: "", img: tui_gfx.Image{w: 0, h: 0, rgba: []}, err: ""})
+    }
+    let loaded = decodeSource(&m.st, src)
+    m.cache.put(src.id.clone(), loaded.clone())
+    return loaded
+}
+
+fn (m: mut &ImageModal[M]) switchImage(delta: int) {
+    if len(m.items) <= 1 { return }
+    var next = m.curIdx + delta
+    if next < 0 { next = len(m.items) - 1 }
+    if next >= len(m.items) { next = 0 }
+    m.curIdx = next
+    m.placedKey = ""
+}
+
+pub fn (m: mut &ImageModal[M]) onInput(input: &term.Input, _area: tui.Rect): tea.ModalAction[M] {
+    match input {
+        term.Input.Press(k) {
+            if k.code == term.Code.Escape || (k.code == term.Code.Char && k.mods == 0 && (k.ch == int('q') || k.ch == int('Q'))) {
+                return tea.ModalAction.Close
+            }
+            if k.code == term.Code.Tab || (k.code == term.Code.Char && k.mods == 0 && (k.ch == int('v') || k.ch == int('m'))) {
+                m.showHalfBlock = !m.showHalfBlock
+                m.placedKey = ""
+                return tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Left || (k.code == term.Code.Char && k.mods == 0 && (k.ch == int('[') || k.ch == int('h'))) {
+                m.switchImage(-1)
+                return tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Right || (k.code == term.Code.Char && k.mods == 0 && (k.ch == int(']') || k.ch == int('l'))) {
+                m.switchImage(1)
+                return tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('c') || k.ch == int('C')) && m.curIdx >= 0 && m.curIdx < len(m.items) {
+                let text = if len(m.items[m.curIdx].path) > 0 { m.items[m.curIdx].path.clone() } else { m.items[m.curIdx].name.clone() }
+                match &m.onCopy {
+                    Some(cb) { return tea.ModalAction.Emit(cb(&text)) }
+                    None {}
+                }
+                return tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('o') || k.ch == int('O')) && m.curIdx >= 0 && m.curIdx < len(m.items) {
+                let msg = openImageExternally(&m.st, &m.items[m.curIdx])
+                match &m.onToast {
+                    Some(cb) { return tea.ModalAction.Emit(cb(&msg)) }
+                    None {}
+                }
+                return tea.ModalAction.Keep
+            }
+        }
+        term.Input.Mouse(ms) {
+            if ms.kind == term.MouseKind.Press && ms.button == 0 {
+                if m.closeBtn.contains(ms.x, ms.y) { return tea.ModalAction.Close }
+                if m.modeBtn.contains(ms.x, ms.y) {
+                    m.showHalfBlock = !m.showHalfBlock
+                    m.placedKey = ""
+                    return tea.ModalAction.Keep
+                }
+                if m.prevBtn.contains(ms.x, ms.y) {
+                    m.switchImage(-1)
+                    return tea.ModalAction.Keep
+                }
+                if m.nextBtn.contains(ms.x, ms.y) {
+                    m.switchImage(1)
+                    return tea.ModalAction.Keep
+                }
+                if m.openBtn.contains(ms.x, ms.y) && m.curIdx >= 0 && m.curIdx < len(m.items) {
+                    let msg = openImageExternally(&m.st, &m.items[m.curIdx])
+                    match &m.onToast {
+                        Some(cb) { return tea.ModalAction.Emit(cb(&msg)) }
+                        None {}
+                    }
+                    return tea.ModalAction.Keep
+                }
+            }
+        }
+        else {}
+    }
+    return tea.ModalAction.Keep
+}
+
+pub fn (m: mut &ImageModal[M]) onMsg(_msg: &M): tea.ModalAction[M] { return tea.ModalAction.Keep }
+
+pub fn (m: mut &ImageModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: int) {
+    let area = scr.area()
+    let zero = tui.Rect{x: 0, y: 0, w: 0, h: 0}
+    m.closeBtn = zero
+    m.modeBtn = zero
+    m.openBtn = zero
+    m.prevBtn = zero
+    m.nextBtn = zero
+    if area.isEmpty() || area.w < 16 || area.h < 6 { return }
+
+    let bg = th.solidBg(th.backgroundPanel)
+    let elemBg = th.solidBg(th.backgroundElement)
+    let headerBg = th.solidBg(th.background)
+    scr.fill(area, tui.Style.of(th.text, bg))
+
+    scr.fill(tui.Rect{x: area.x, y: area.y, w: area.w, h: 1}, tui.Style.of(th.text, headerBg))
+    var tx = area.x + 1
+    let badgeSt = if th.accent.isDefault() { tui.Style.fg(th.text).bold().reverse() } else { tui.Style.of(th.selectedListItemText, th.solidBg(th.accent)).bold() }
+    tx = scr.put(tx, area.y, " IMAGE ", badgeSt) + 1
+
+    let closeLabel = " × close "
+    let closeW = tui.width(closeLabel)
+    let closeX = area.right() - closeW - 1
+    if closeX > tx + 4 {
+        let _cw = scr.put(closeX, area.y, closeLabel, tui.Style.of(th.text, elemBg))
+        m.closeBtn = tui.Rect{x: closeX, y: area.y, w: closeW, h: 1}
+    }
+    var rightBound = if m.closeBtn.w > 0 { m.closeBtn.x - 1 } else { area.right() - 1 }
+
+    let openLbl = " o open "
+    let openW = tui.width(openLbl)
+    if rightBound - openW > tx + 10 {
+        let ox = rightBound - openW
+        let _w = scr.put(ox, area.y, openLbl, tui.Style.of(th.text, elemBg))
+        m.openBtn = tui.Rect{x: ox, y: area.y, w: openW, h: 1}
+        rightBound = ox - 1
+    }
+
+    let protoLbl = if m.showHalfBlock { " half-block " } else { " " + m.caps.bestProto().label() + " " }
+    let protoW = tui.width(&protoLbl)
+    if rightBound - protoW > tx + 10 {
+        let mx = rightBound - protoW
+        let _w = scr.put(mx, area.y, &protoLbl, tui.Style.of(th.accent, elemBg).bold())
+        m.modeBtn = tui.Rect{x: mx, y: area.y, w: protoW, h: 1}
+        rightBound = mx - 1
+    }
+
+    if len(m.items) > 1 && rightBound > tx + 20 {
+        let navLbl = $" {m.curIdx + 1}/{len(m.items)} "
+        let nw = tui.width(&navLbl)
+        let nx = rightBound - 3
+        let px = nx - nw - 3
+        if px > tx + 8 {
+            let _a = scr.put(px, area.y, " ‹ ", tui.Style.of(th.text, elemBg))
+            m.prevBtn = tui.Rect{x: px, y: area.y, w: 3, h: 1}
+            let _b = scr.put(px + 3, area.y, &navLbl, tui.Style.of(th.textMuted, headerBg))
+            let _c = scr.put(nx, area.y, " › ", tui.Style.of(th.text, elemBg))
+            m.nextBtn = tui.Rect{x: nx, y: area.y, w: 3, h: 1}
+            rightBound = px - 1
+        }
+    }
+
+    let body = tui.Rect{x: area.x + 1, y: area.y + 2, w: area.w - 2, h: area.h - 4}
+    var rightStatus = ""
+    if m.curIdx >= 0 && m.curIdx < len(m.items) {
+        let ttlRaw = m.items[m.curIdx].name.clone()
+        let note = m.items[m.curIdx].note.clone()
+        let fullTitle = if len(note) > 0 { ttlRaw + " · " + note } else { ttlRaw }
+        if rightBound > tx + 4 {
+            let _tw = scr.put(tx, area.y, &tui_text.truncate(&fullTitle, rightBound - tx - 1, tui_text.Side.Right), tui.Style.of(th.text, headerBg).bold())
+        }
+        let curIdx = m.curIdx
+        let loaded = m.ensureLoaded(curIdx)
+        if len(loaded.err) == 0 && loaded.img.w > 0 && loaded.img.h > 0 {
+            var caps = m.caps
+            if m.showHalfBlock { caps = term.defaultCaps() }
+            rightStatus = tui_gfx.placeInRect(&loaded.img, &loaded.pngStr, KITTY_MEDIA_ID, &loaded.id, body, bg, caps, scr, mut &m.kittyPlaced, mut &m.placedKey)
+        } else {
+            tui_gfx.clearKittyPlacement(scr, KITTY_MEDIA_ID, mut &m.kittyPlaced, mut &m.placedKey)
+            let errTxt = if len(loaded.err) > 0 { loaded.err.clone() } else { "unable to decode image" }
+            let _ew = scr.put(body.x + 1, body.y + 1, &errTxt, tui.Style.of(th.textMuted, bg))
+            rightStatus = "unavailable"
+        }
+    }
+
+    scr.hline(area.x, area.bottom() - 2, area.w, tui.Border.Thin, tui.Style.of(th.border, bg))
+    let hintLine = "Tab protocol  [/]/←→ switch  c copy name  o open external  Esc close"
+    let availHint = area.w - tui.width(&rightStatus) - 4
+    if availHint > 6 {
+        let _hw = scr.put(area.x + 1, area.bottom() - 1, &tui_text.truncate(hintLine, availHint, tui_text.Side.Right), tui.Style.of(th.textMuted, bg))
+    }
+    if len(rightStatus) > 0 {
+        let _rw = scr.putRight(area.right() - 1, area.bottom() - 1, &rightStatus, tui.Style.of(th.textMuted, bg))
+    }
+}
