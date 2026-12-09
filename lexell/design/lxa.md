@@ -1139,9 +1139,10 @@ Mermaid code fences in replies, interim tool-turn replies, and subagent reports 
 directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
 `tui_ttf.lxl`, `tui_gfx.lxl`):
 
-- **Supported Mermaid types:** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
+- **Supported Mermaid types (13):** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
   `sequenceDiagram`, `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`,
-  `pie`, and `gantt`.
+  `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, and
+  `xychart` / `xychart-beta`.
 - **Chat transcript rendering:**
   - On terminals with **Kitty graphics** support (Kitty, Ghostty, Konsole), committed
     Mermaid diagrams render inline as crisp pixel graphics over reserved transcript cells,
@@ -1169,6 +1170,18 @@ directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
 ![Mermaid Pie donut chart rendered by lxa](images/mermaid-pie.png)
 
 ![Mermaid Gantt chart rendered by lxa](images/mermaid-gantt.png)
+
+![Mermaid Git graph rendered by lxa](images/mermaid-git.png)
+
+![Mermaid Mindmap rendered by lxa](images/mermaid-mindmap.png)
+
+![Mermaid Timeline rendered by lxa](images/mermaid-timeline.png)
+
+![Mermaid Quadrant chart rendered by lxa](images/mermaid-quadrant.png)
+
+![Mermaid User journey rendered by lxa](images/mermaid-journey.png)
+
+![Mermaid XY chart rendered by lxa](images/mermaid-xychart.png)
 
 ## 8. Agents, tools and messages
 
