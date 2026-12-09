@@ -320,7 +320,7 @@ Built with Lexell's TUI framework (`tui`, `tui_tea`, `tui_textarea`, `tui_widget
 ```
 
 * **Three-pane layout:** toggleable `Sources` catalog sidebar (`proc.*`, `fs.*`, `sys.*`, `sh.*`, `json.*`, and session `LET` vars), multi-line `SQL` editor with a floating `Tab` autocomplete popup, and a scrollable/clickable `Results` grid.
-* **Grid tools:** sort ascending/descending (`s` / `S` or click column header), live row filter (`f`), substring search (`/` with `n`/`N`), export visible rows to `.csv`/`.tsv`/`.json`/`.jsonl` (`e`), copy cell to clipboard (`c`), inspect cell / pretty-print JSON (`v` / `Enter`), and 2s auto-refresh (`A` / `Ctrl+T`) for live `/proc` views.
+* **Grid tools:** sort ascending/descending (`s` / `S` or click column header), resize columns by dragging any `│` divider (double-click divider or press `=` to auto-fit, `[`/`]` to adjust via keyboard; custom widths persist across refreshes), live row filter (`f`), substring search (`/` with `n`/`N`), export visible rows to `.csv`/`.tsv`/`.json`/`.jsonl` (`e`), copy cell to clipboard (`c`), inspect cell / pretty-print JSON (`v` / `Enter`), and 2s auto-refresh (`A` / `Ctrl+T`) for live `/proc` views.
 * **Key navigation:** `F2` / `Shift+Tab` cycles panes, `Ctrl+B` toggles the `Sources` drawer, `F1` shows all keybindings, `Ctrl+Q` quits (preserving `LET` vars when entered via `\tui` from the REPL).
 
 ---

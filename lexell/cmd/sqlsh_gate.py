@@ -692,6 +692,34 @@ fn main() {{
     check(strings.contains(&d0, "Alice"), "row 1 missing")
     check(strings.contains(&d0, "Bob"), "row 2 missing")
 
+    // Mouse-resize column 0 by dragging its '│' divider +6 columns, verify '┃' drag guide and persistence on re-run
+    let origW0 = app.colWidths[0]
+    let sepX = 30 + origW0
+    let _mp = app.update(tea.Event.Input(term.Input.Mouse(term.Mouse{{kind: term.MouseKind.Press, button: 0, x: sepX, y: 6, mods: 0}})))
+    let _md = app.update(tea.Event.Input(term.Input.Mouse(term.Mouse{{kind: term.MouseKind.Drag, button: 0, x: sepX + 6, y: 6, mods: 0}})))
+    check(app.colWidths[0] == origW0 + 6, "mouse drag did not resize col 0")
+    app.draw(mut &scr)
+    check(strings.contains(&scr.dumpText(), "┃"), "active resize guide missing while dragging")
+    let _mr = app.update(tea.Event.Input(term.Input.Mouse(term.Mouse{{kind: term.MouseKind.Release, button: 0, x: sepX + 6, y: 6, mods: 0}})))
+    app.draw(mut &scr)
+    check(!strings.contains(&scr.dumpText(), "┃"), "resize guide lingered after release")
+    // Re-run preserves user column width
+    sendDrop(mut &app, "r")
+    check(app.colWidths[0] == origW0 + 6, "custom col width was lost on re-run")
+    // Double-click column divider auto-fits back to natural width
+    app.draw(mut &scr)
+    let sepX2 = 30 + app.colWidths[0]
+    let _dc1 = app.update(tea.Event.Input(term.Input.Mouse(term.Mouse{{kind: term.MouseKind.Press, button: 0, x: sepX2, y: 6, mods: 0}})))
+    let _dr1 = app.update(tea.Event.Input(term.Input.Mouse(term.Mouse{{kind: term.MouseKind.Release, button: 0, x: sepX2, y: 6, mods: 0}})))
+    let _dc2 = app.update(tea.Event.Input(term.Input.Mouse(term.Mouse{{kind: term.MouseKind.Press, button: 0, x: sepX2, y: 6, mods: 0}})))
+    let _dr2 = app.update(tea.Event.Input(term.Input.Mouse(term.Mouse{{kind: term.MouseKind.Release, button: 0, x: sepX2, y: 6, mods: 0}})))
+    check(app.colWidths[0] == origW0, "double-click divider did not auto-fit col 0")
+    // Keyboard resize '[' / ']' / '='
+    sendDrop(mut &app, "]")
+    check(app.colWidths[0] == origW0 + 2, "']' did not widen col 0")
+    sendDrop(mut &app, "=")
+    check(app.colWidths[0] == origW0, "'=' did not auto-fit col 0")
+
     // Inspect cell (JSON pretty-print) via 'v', then close via Escape
     sendDrop(mut &app, "v")
     app.draw(mut &scr)
