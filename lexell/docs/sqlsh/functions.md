@@ -39,6 +39,9 @@ Every aggregate works in `GROUP BY`, inside `OVER (...)` window frames, and insi
 | `basename(path)` | Final path component | `basename('/var/log/syslog')` → `'syslog'` |
 | `dirname(path)` | Parent directory of path | `dirname('/var/log/syslog')` → `'/var/log'` |
 | `ext(path)` | File extension without dot | `ext('sqlsh.lxl')` → `'lxl'` |
+| `getenv(name)` / `env(name)` | Look up environment variable (`NULL` if unset) | `getenv('HOME')` → `'/home/chris'` |
+| `expand_env(s)` | Expand `$VAR`, `${VAR}`, `${VAR:-default}`, and `\$` | `expand_env('$HOME/Work')` |
+| `expand_path(s)` | Expand env vars plus leading `~` / `~/` | `expand_path('~/Work')` |
 | `now()` | Current Unix timestamp in seconds (`int`) | `now() - mtime` |
 | `strftime(epoch [, fmt])` | Format Unix epoch seconds (default `'%Y-%m-%d %H:%M:%S'`, UTC) | `strftime(mtime, '%Y-%m-%d')` |
 

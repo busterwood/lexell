@@ -590,6 +590,8 @@ fn main() {{
     // Path completion inside single-quoted string
     let r6 = sqlsh_complete.completeInput("FROM read_csv('{tmp}/peo", {len("FROM read_csv('") + len(tmp) + 4}, &vars)
     check(r6.insertText == "{tmp}/people.csv", "quoted path -> " + r6.insertText)
+    let r6env = sqlsh_complete.completeInput("FROM files('$SQLSH_TEST_DIR/peo", 32, &vars)
+    check(r6env.insertText == "$SQLSH_TEST_DIR/people.csv", "env quoted path -> " + r6env.insertText)
 
     // REPL backslash command and format completion
     let r7 = sqlsh_complete.completeInput("\\\\for", 4, &vars)
@@ -632,6 +634,7 @@ fn main() {{
                 raise RuntimeError(f"complete test compile failed:\n{bres.stdout}\n{bres.stderr}")
             env = os.environ.copy()
             env["LXL_CHECK"] = "1"
+            env["SQLSH_TEST_DIR"] = tmp
             rres = subprocess.run([comp_exe], capture_output=True, text=True, env=env)
             if rres.returncode != 0 or rres.stdout.strip() != "complete_ok":
                 raise AssertionError(f"complete test failed ({rres.returncode}):\n{rres.stdout}\n{rres.stderr}")
@@ -1544,6 +1547,72 @@ fn main() {{
             """,
         )
         assert r_fn_cols == [{"n": 1}, {"n": 2}, {"n": 2}, {"n": 3}], r_fn_cols
+
+        # ------------------------------------------------------------------
+        # 17. Environment variable & tilde expansion in paths and scalar fns
+        # ------------------------------------------------------------------
+        env17 = os.environ.copy()
+        env17["LXL_CHECK"] = "1"
+        env17["SQLSH_GATE_TMP"] = tmp
+        env17["HOME"] = tmp
+        res17 = subprocess.run(
+            [
+                exe, "-F", "json", "-c",
+                """
+                SELECT
+                    getenv('SQLSH_GATE_TMP') AS gv,
+                    getenv('SQLSH_NO_SUCH_VAR_999') AS gnull,
+                    expand_env('$SQLSH_GATE_TMP/${SQLSH_NO_SUCH_VAR_999:-def}/\\$lit') AS ee,
+                    expand_path('~/people.csv') AS ep
+                """,
+            ],
+            capture_output=True, text=True, env=env17,
+        )
+        assert res17.returncode == 0, res17.stderr
+        r17 = json.loads(res17.stdout)
+        assert r17 == [{
+            "gv": tmp,
+            "gnull": None,
+            "ee": f"{tmp}/def/$lit",
+            "ep": f"{tmp}/people.csv",
+        }], r17
+
+        # Test $VAR, ${VAR}, ~/ across fs.* sources
+        res17_fs = subprocess.run(
+            [
+                exe, "-F", "json", "-c",
+                """
+                SELECT
+                    (FROM fs.files('$SQLSH_GATE_TMP', 1) WHERE name = 'people.csv' SELECT count(*)) AS c_files,
+                    (FROM fs.ls('${SQLSH_GATE_TMP}') WHERE name = 'depts.json' SELECT count(*)) AS c_ls,
+                    (FROM read_csv('$SQLSH_GATE_TMP/people.csv') SELECT count(*)) AS c_csv,
+                    (FROM read_json('${SQLSH_GATE_TMP}/depts.json') SELECT count(*)) AS c_json,
+                    (FROM read_jsonl('~/events.jsonl') SELECT count(*)) AS c_jsonl,
+                    (FROM lines('$SQLSH_GATE_TMP/a.log') SELECT count(*)) AS c_lines,
+                    (FROM grep('$SQLSH_GATE_TMP/**/*.log', 'WARN|ERROR') SELECT count(*)) AS c_grep,
+                    (FROM read_text('~/a.log') SELECT size > 0) AS c_text
+                """,
+            ],
+            capture_output=True, text=True, env=env17,
+        )
+        assert res17_fs.returncode == 0, res17_fs.stderr
+        r17_fs = json.loads(res17_fs.stdout)
+        assert r17_fs == [{
+            "c_files": 1,
+            "c_ls": 1,
+            "c_csv": 3,
+            "c_json": 2,
+            "c_jsonl": 3,
+            "c_lines": 3,
+            "c_grep": 3,
+            "c_text": True,
+        }], r17_fs
+
+        # Unset env var stays literal so an invalid path fails cleanly instead of hitting /
+        _out_un, err_un = run_sqlsh(
+            exe, ["-c", "FROM fs.files('$SQLSH_MISSING_ROOT_999/sub')"], expect_rc=1,
+        )
+        assert "$SQLSH_MISSING_ROOT_999" in err_un, err_un
 
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0

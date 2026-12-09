@@ -144,6 +144,13 @@ See [Row pattern recognition (`MATCH_RECOGNIZE`)](match-recognize.md) for correl
 | `fs.read_json(path)` | `read_json` | *inferred keys* | JSON object (1 row) or array of objects (N rows) |
 | `fs.read_jsonl(path)` | `read_jsonl` | *inferred keys* | Newline-delimited JSON (one object per line) |
 
+> **Environment variable & tilde expansion:** All `fs.*` path arguments (as well as REPL `cd`, TUI export paths, and Tab path completion) automatically expand `$VAR`, `${VAR}`, `${VAR:-default}`, `\$` escapes, and leading `~/`:
+> ```sql
+> FROM fs.files('$HOME/Work', 2) WHERE ext = 'lxl' LIMIT 20;
+> FROM read_csv('${DATA_DIR:-.}/metrics.csv') SELECT *;
+> ```
+> Unset variables without `:-default` stay literal so typos fail cleanly instead of silently reading `/`.
+
 ### CSV and TSV (`read_csv`)
 
 ```sql
