@@ -1133,6 +1133,42 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
     sends them; `/agent reload` rebuilds them from the files and config as they are now
     (the provider's prompt cache starts again).
 
+### 7.12 Diagrams, inline graphics, and images
+
+Mermaid code fences in replies, interim tool-turn replies, and subagent reports render
+directly in Lexell without requiring external diagram tools (`tui_mermaid.lxl`,
+`tui_ttf.lxl`, `tui_gfx.lxl`):
+
+- **Supported Mermaid types:** `flowchart` / `graph` (`TD`, `TB`, `LR`, `RL`, `BT`),
+  `sequenceDiagram`, `stateDiagram` / `stateDiagram-v2`, `classDiagram`, `erDiagram`,
+  `pie`, and `gantt`.
+- **Chat transcript rendering:**
+  - On terminals with **Kitty graphics** support (Kitty, Ghostty, Konsole), committed
+    Mermaid diagrams render inline as crisp pixel graphics over reserved transcript cells,
+    automatically cropping cleanly as the user scrolls and hiding behind pop-ups or active
+    selections.
+  - While streaming, and on terminals without Kitty graphics (such as GNOME Terminal 43),
+    diagrams render with colored Unicode box-drawing characters.
+- **Pure-Lexell high-DPI rasterizer:** Graphics are rendered directly to PNG in Lexell
+  using anti-aliased vector shapes (`tui_gfx.lxl`) and a pure-Lexell TrueType font
+  rasterizer (`tui_ttf.lxl`, 4×4 supersampled glyph contours from system sans-serif TTFs).
+- **Full-screen viewers (`Alt+D`, `Alt+I`, or click):**
+  - Clicking an inline diagram or running `/diagram` (`Alt+D`) opens the full-screen
+    diagram viewer (`DiagramModal`: `Tab` cycles graphic / Unicode / source, `[/]` switches
+    diagrams, `c` copies source, `o` exports/opens SVG). On Kitty/Konsole/Ghostty, Sixel,
+    and TrueColor terminals, images display cleanly without stretching.
+  - Prompt screenshot attachments, `read`-tool images, and local Markdown `![alt](path)`
+    images show compact TrueColor `"▀"` inline thumbnails and `[image]` badges in both
+    summary and detailed views; clicking opens full-screen `ImageModal` (`/image`, `Alt+I`).
+
+![Mermaid Flowchart rendered by lxa](images/mermaid-flowchart.png)
+
+![Mermaid Sequence diagram rendered by lxa](images/mermaid-sequence.png)
+
+![Mermaid Pie donut chart rendered by lxa](images/mermaid-pie.png)
+
+![Mermaid Gantt chart rendered by lxa](images/mermaid-gantt.png)
+
 ## 8. Agents, tools and messages
 
 - **Loop:** stream a reply and commit it. For tool calls, check permissions, then mark

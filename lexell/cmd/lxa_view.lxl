@@ -9,6 +9,7 @@
 // at the end, changed by the bus's Text and Reasoning events and dropped
 // when the reply is committed. The store stays the truth: an item keeps at
 // only the lines of a tool's output it can show (head, tail, count).
+import "term"
 import "tui"
 import "tui_text"
 import "tui_gfx"
@@ -56,6 +57,18 @@ pub type DiagramSource = record {
     pub title: str
     pub source: str
     pub kindLabel: str
+}
+
+// Visible screen rectangle for an inline Kitty graphic diagram inside ScrollView.
+pub type InlineDiagramSlot = record {
+    pub sourceId: str
+    pub source: str
+    pub col: int
+    pub row: int
+    pub cols: int
+    pub visStart: int
+    pub visCount: int
+    pub totalRows: int
 }
 
 // A tabular result item available for full-screen grid browsing.
@@ -117,6 +130,7 @@ pub type Transcript = record {
     images: []lxa_image.ImageSource
     itemImages: FastMap[int, []lxa_image.ImageSource]
     thumbs: FastMap[str, ThumbPreview]
+    pub termCaps: term.Caps
 }
 
 // The work of one exchange: items first..last.
@@ -130,7 +144,18 @@ pub fn newTranscript(th: &tui.Theme, color: tui.Rgb, view: int): Transcript {
     return Transcript{theme: th.clone(), color: color, view: view, items: [], calls: newFastMap(), seen: newFastMap(),
         shown: [], msgNo: [], messages: 0, liveText: "", liveReasoning: "", liveVersion: 0, lastSeq: 0, liveOpen: false, lastReply: 0,
         blocks: [], exShown: 0, exFirst: 0, exBlock: -1, hasGridFlag: false, hasDiagramFlag: false,
-        blobStore: None, mediaRoot: "", images: [], itemImages: newFastMap(), thumbs: newFastMap()}
+        blobStore: None, mediaRoot: "", images: [], itemImages: newFastMap(), thumbs: newFastMap(),
+        termCaps: term.defaultCaps()}
+}
+
+pub fn (t: mut &Transcript) setCaps(caps: term.Caps) {
+    if t.termCaps.kitty == caps.kitty && t.termCaps.cellW == caps.cellW && t.termCaps.cellH == caps.cellH {
+        return
+    }
+    t.termCaps = caps
+    for i in 0..len(t.items) {
+        if hasDiagramItem(&t.items[i]) { t.items[i].version += 1 }
+    }
 }
 
 // Attaches optional SQLite blob store and workspace root so transcripts can
@@ -644,7 +669,7 @@ pub fn (t: &Transcript) render(i: int, width: int, view: int): []tui_text.Line {
         if reasoningFirst && k == 0 {
             t.reasoning(&t.liveReasoning, width, mut &out)
         } else {
-            t.reply(&t.liveText, width, mut &out)
+            t.replyWith(&t.liveText, width, true, mut &out)
         }
         append(mut &out, tui_text.newLine())
         return out
@@ -1015,10 +1040,19 @@ fn (t: &Transcript) prompt(it: &Item, width: int, out: mut &[]tui_text.Line) {
     append(out, pad)
 }
 
-// A reply: Markdown two columns in.
+// A reply: Markdown two columns in (committed replies use Kitty inline diagrams when supported).
 fn (t: &Transcript) reply(text: &str, width: int, out: mut &[]tui_text.Line) {
+    t.replyWith(text, width, false, out)
+}
+
+fn (t: &Transcript) replyWith(text: &str, width: int, live: bool, out: mut &[]tui_text.Line) {
     let ind = tui_text.plain("  ", tui.PLAIN)
-    for l in tui_text.markdown(text, width - 2, &t.theme) {
+    let opts = tui_text.MdOptions{
+        codeLabel: true,
+        mermaidDiagrams: true,
+        kittyCaps: if live { term.defaultCaps() } else { t.termCaps }
+    }
+    for l in tui_text.markdownWith(text, width - 2, &t.theme, opts) {
         var x = ind.clone()
         x.addLine(&l)
         x.fill = l.fill
@@ -1264,6 +1298,97 @@ fn (t: &Transcript) blockDiagramSources(b: &Block): []DiagramSource {
         let it = &t.items[i]
         if hasDiagramItem(it) {
             for d in extractMermaidBlocks(it.id, &it.text) { append(mut &out, d) }
+        }
+    }
+    return out
+}
+
+// Finds every Mermaid placeholder block currently visible inside linesArea so the UI
+// can place (and crop while scrolling) live Kitty graphics over those reserved cells.
+pub fn (t: &Transcript) visibleInlineDiagrams(keys: &[]int, keyShift: int, linesArea: tui.Rect,
+        skipTop: bool, skipBot: bool): []InlineDiagramSlot {
+    if !t.termCaps.kitty || len(keys) == 0 || linesArea.isEmpty() { return [] }
+    let textW = if linesArea.w > 1 { linesArea.w - 1 } else { linesArea.w }
+    let mask = (1 << keyShift) - 1
+    let nk = len(keys)
+    var out: []InlineDiagramSlot = []
+    var seenItems: []int = []
+    for y in 0..nk {
+        let k = keys[y]
+        if k < 0 { continue }
+        let sIdx = k >> keyShift
+        if sIdx < 0 || sIdx >= len(t.shown) { continue }
+        var already = false
+        for sv in &seenItems { if sv == sIdx { already = true; break } }
+        if already { continue }
+        append(mut &seenItems, sIdx)
+
+        let s = t.shown[sIdx]
+        var diags: []DiagramSource = []
+        if s >= 0 {
+            let it = &t.items[s]
+            if hasDiagramItem(it) { diags = extractMermaidBlocks(it.id, &it.text) }
+        } else {
+            diags = t.blockDiagramSources(&t.blocks[-s - 1])
+        }
+        if len(diags) == 0 { continue }
+
+        let rendered = t.render(sIdx, textW, t.view)
+        var ri = 0
+        var dIdx = -1
+        while ri < len(rendered) {
+            let htxt = rendered[ri].text()
+            if strings.contains(&htxt, "mermaid · ") && strings.contains(&htxt, "[diagram]") {
+                dIdx += 1
+                let bStart = ri + 1
+                var bEnd = bStart
+                while bEnd < len(rendered) && !rendered[bEnd].fill.isDefault() {
+                    let btxt = rendered[bEnd].text()
+                    if strings.contains(&btxt, "mermaid · ") && strings.contains(&btxt, "[diagram]") { break }
+                    bEnd += 1
+                }
+                let totalRows = bEnd - bStart
+                if totalRows > 0 && dIdx >= 0 && dIdx < len(diags) {
+                    let src = &diags[dIdx]
+                    let lead = rendered[bStart].lead
+                    let leftPad = lead + 1
+                    let inner = textW - 2 - (if lead >= 2 { lead - 2 } else { 0 }) - 2
+                    let maxCols = if inner < 20 { 20 } else { inner }
+                    let bg = t.theme.solidBg(t.theme.backgroundElement)
+                    let boxCols = match tui_mermaid.graphicBoxSize(&src.source, maxCols, 14, &t.theme, bg, t.termCaps) {
+                        Some(sz) { sz.cols }
+                        None { maxCols }
+                    }
+                    // Intersect [bStart .. bEnd) with viewport keys[0..nk), skipping pill rows.
+                    var firstSy = -1
+                    var lastSy = -1
+                    var firstLr = -1
+                    for vy in 0..nk {
+                        if vy == 0 && skipTop { continue }
+                        if vy == nk - 1 && skipBot { continue }
+                        let vk = keys[vy]
+                        if vk < 0 || (vk >> keyShift) != sIdx { continue }
+                        let lr = vk & mask
+                        if lr >= bStart && lr < bEnd {
+                            if firstSy < 0 {
+                                firstSy = vy
+                                firstLr = lr - bStart
+                            }
+                            lastSy = vy
+                        }
+                    }
+                    if firstSy >= 0 && lastSy >= firstSy {
+                        append(mut &out, InlineDiagramSlot{
+                            sourceId: src.id.clone(), source: src.source.clone(),
+                            col: linesArea.x + leftPad, row: linesArea.y + firstSy,
+                            cols: boxCols, visStart: firstLr, visCount: lastSy - firstSy + 1, totalRows: totalRows
+                        })
+                    }
+                }
+                ri = bEnd
+            } else {
+                ri += 1
+            }
         }
     }
     return out
