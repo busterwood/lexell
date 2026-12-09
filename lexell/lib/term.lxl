@@ -181,6 +181,17 @@ pub fn size(): Option[Size] {
     return Some(Size{cols: cols, rows: rows})
 }
 
+// Terminal pixel dimensions from TIOCGWINSZ (xpixel, ypixel as cols, rows),
+// or None when the terminal/pty leaves them zero.
+pub fn sizePixels(): Option[Size] {
+    var ws = array(8, byte(0))
+    if ioctlWinsize(i32(1), TIOCGWINSZ, mut &ws) != i32(0) { return None }
+    let xp = int(ws[4]) | (int(ws[5]) << 8)
+    let yp = int(ws[6]) | (int(ws[7]) << 8)
+    if xp == 0 || yp == 0 { return None }
+    return Some(Size{cols: xp, rows: yp})
+}
+
 // The signal a terminal sends when its window changes size.
 pub const SIGWINCH = 28
 
@@ -726,6 +737,7 @@ fn csi(seq: &str): Input {
         return press(code, 0, mods)
     }
     if fin == 'Z' { return press(Code.Tab, 0, SHIFT) }
+    if fin == 't' { return Input.Reply(seq.clone()) }
     return ss3(fin, mods, seq)
 }
 
@@ -940,17 +952,85 @@ pub type Colors = record {
 // Whether the terminal gave both its foreground and background.
 pub fn (c: &Colors) answered(): bool { return c.fg >= 0 && c.bg >= 0 }
 
-// The queries queryColors writes: foreground, background, the 16 palette
-// colours, then DA1, which every terminal answers, last: its reply means
-// the colour replies that will come have come.
-pub fn colorQuery(): str {
+// The best terminal graphics protocol detected.
+pub type GraphicsProto = value closed { HalfBlock; Sixel; Kitty }
+
+pub fn (p: GraphicsProto) label(): str {
+    return match p {
+        GraphicsProto.HalfBlock { "half-block" }
+        GraphicsProto.Sixel { "sixel" }
+        GraphicsProto.Kitty { "kitty" }
+    }
+}
+
+// Graphics capabilities and cell pixel geometry detected at startup.
+pub type Caps = value record {
+    pub kitty: bool
+    pub sixel: bool
+    pub cellW: int
+    pub cellH: int
+}
+
+pub fn defaultCaps(): Caps { return Caps{kitty: false, sixel: false, cellW: 0, cellH: 0} }
+
+pub fn (c: Caps) bestProto(): GraphicsProto {
+    if c.kitty { return GraphicsProto.Kitty }
+    if c.sixel { return GraphicsProto.Sixel }
+    return GraphicsProto.HalfBlock
+}
+
+pub type StartupInfo = record {
+    pub colors: Colors
+    pub caps: Caps
+}
+
+// Parses a Kitty graphics probe reply (`ESC _ G i=31;OK ESC \`).
+pub fn parseKittyReply(seq: &str): bool {
+    return strings.startsWith(seq, "\x1b_Gi=31;") && strings.indexOf(seq, "OK", 0) >= 0
+}
+
+// Parses a DA1 reply (`ESC [ ? ... c`) for the Sixel extension (`4`).
+pub fn parseDa1Sixel(seq: &str): bool {
+    if !strings.startsWith(seq, "\x1b[?") || !strings.endsWith(seq, "c") { return false }
+    let body = seq[3..len(seq) - 1]
+    for p in strings.split(body, ";") {
+        if strings.trim(p) == "4" { return true }
+    }
+    return false
+}
+
+// Parses CSI 6 ; cellH ; cellW t (pixel cell size reply).
+pub fn parseCellPxReply(seq: &str): Option[Size] {
+    if !strings.startsWith(seq, "\x1b[6;") || !strings.endsWith(seq, "t") { return None }
+    let ps = params(seq[2..len(seq) - 1])
+    if len(ps) >= 3 && ps[0] == 6 && ps[1] > 0 && ps[2] > 0 {
+        return Some(Size{cols: ps[2], rows: ps[1]})
+    }
+    return None
+}
+
+fn oscColorQueries(): str {
     var q = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
     for i in 0..16 {
         q += "\x1b]4;"
         q.addInt(i)
         q += ";?\x1b\\"
     }
-    return q + "\x1b[c"
+    return q
+}
+
+// Queries terminal colours plus Kitty graphics, pixel cell size, and DA1
+// (which reports Sixel support and ends collection).
+pub fn allQueries(): str {
+    // Kitty graphics query (id=31) + CSI 16t (cell px) + DA1 (last).
+    return oscColorQueries() + "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c"
+}
+
+// The queries queryColors writes: foreground, background, the 16 palette
+// colours, then DA1, which every terminal answers, last: its reply means
+// the colour replies that will come have come.
+pub fn colorQuery(): str {
+    return oscColorQueries() + "\x1b[c"
 }
 
 // Asks the terminal for its colours and waits for the answers, at most ms
@@ -962,9 +1042,86 @@ pub fn queryColors(r: mut &Reader, ms: int, w: Where): Colors {
     return r.collectColors(ms, w)
 }
 
+pub fn queryAll(r: mut &Reader, ms: int, w: Where): StartupInfo {
+    write(&allQueries())
+    return r.collectAll(ms, w)
+}
+
 // The waiting half of queryColors, for a caller that wrote the queries itself.
 pub fn (r: mut &Reader) collectColors(ms: int, w: Where): Colors {
+    return r.collectAll(ms, w).colors
+}
+
+// Applies one decoded startup input; returns 1 when DA1 ends collection,
+// 0 when handled, -1 when it was non-startup input (should be kept).
+fn applyStartupInput(i: &Input, c: mut &Colors, caps: mut &Caps): int {
+    match i {
+        Input.Color(slot, rgb) {
+            if slot == COLOR_FG {
+                c.fg = rgb
+            } else if slot == COLOR_BG {
+                c.bg = rgb
+            } else if slot >= 0 && slot < 16 {
+                c.palette[slot] = rgb
+            }
+            return 0
+        }
+        Input.Reply(s) {
+            if parseKittyReply(s) {
+                caps.kitty = true
+                return 0
+            }
+            match parseCellPxReply(s) {
+                Some(z) {
+                    caps.cellW = z.cols
+                    caps.cellH = z.rows
+                    return 0
+                }
+                None {}
+            }
+            if strings.startsWith(s, "\x1b[?") && strings.endsWith(s, "c") {
+                if parseDa1Sixel(s) { caps.sixel = true }
+                return 1
+            }
+            return 0
+        }
+        else { return -1 }
+    }
+}
+
+pub fn parseStartupReplies(raw: &str): StartupInfo {
+    var dec = newDecoder()
+    dec.push(raw)
     var c = Colors{fg: -1, bg: -1, palette: array(16, -1)}
+    var caps = defaultCaps()
+    while true {
+        match dec.next() {
+            Some(i) {
+                if applyStartupInput(&i, mut &c, mut &caps) == 1 { break }
+            }
+            None { break }
+        }
+    }
+    return StartupInfo{colors: c, caps: caps}
+}
+
+pub fn (r: mut &Reader) collectAll(ms: int, w: Where): StartupInfo {
+    var c = Colors{fg: -1, bg: -1, palette: array(16, -1)}
+    var caps = defaultCaps()
+    match sizePixels() {
+        Some(px) {
+            match size() {
+                Some(cells) {
+                    if cells.cols > 0 && cells.rows > 0 {
+                        caps.cellW = px.cols / cells.cols
+                        caps.cellH = px.rows / cells.rows
+                    }
+                }
+                None {}
+            }
+        }
+        None {}
+    }
     var kept: []Input = []
     let deadline = time.monotonicNs() + ms * 1000000
     while true {
@@ -972,21 +1129,9 @@ pub fn (r: mut &Reader) collectColors(ms: int, w: Where): Colors {
         if left <= 0 { break }
         match r.nextWithin(left, w) {
             Ok(i) {
-                match i {
-                    Input.Color(slot, rgb) {
-                        if slot == COLOR_FG {
-                            c.fg = rgb
-                        } else if slot == COLOR_BG {
-                            c.bg = rgb
-                        } else if slot >= 0 && slot < 16 {
-                            c.palette[slot] = rgb
-                        }
-                    }
-                    Input.Reply(s) {
-                        if strings.startsWith(&s, "\x1b[?") && strings.endsWith(&s, "c") { break }
-                    }
-                    else { append(mut &kept, i) }
-                }
+                let rc = applyStartupInput(&i, mut &c, mut &caps)
+                if rc == 1 { break }
+                if rc < 0 { append(mut &kept, i) }
             }
             Err(_) { break }
         }
@@ -995,5 +1140,5 @@ pub fn (r: mut &Reader) collectColors(ms: int, w: Where): Colors {
     for i in r.heldPos..len(r.held) { append(mut &kept, replace(mut &r.held[i], Input.Focus(false))) }
     r.held = kept
     r.heldPos = 0
-    return c
+    return StartupInfo{colors: c, caps: caps}
 }

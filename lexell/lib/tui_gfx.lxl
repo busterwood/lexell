@@ -1,0 +1,406 @@
+// tui_gfx: terminal pixel graphics and PNG/image rendering. Supports
+// Kitty Graphics Protocol (Ghostty, Kitty, WezTerm), Sixel (Foot, xterm,
+// WezTerm), and universal TrueColor Unicode half-blocks (GNOME Terminal, SSH).
+import "term"
+import "tui"
+import "zlib"
+import "base64"
+import "strings"
+
+pub type Image = record {
+    pub w: int
+    pub h: int
+    pub rgba: []byte
+}
+
+// ---------------------------------------------------------------- PNG decoder
+
+fn u32be(b: &[]byte, off: int): int {
+    return (int(b[off]) << 24) | (int(b[off + 1]) << 16) | (int(b[off + 2]) << 8) | int(b[off + 3])
+}
+
+fn paeth(a: int, b: int, c: int): int {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    return c
+}
+
+// Decodes a PNG byte buffer (8-bit or 16-bit, color types 0/2/3/4/6, non-interlaced) to RGBA8888.
+pub fn decodePng(data: &[]byte): Result[Image, str] {
+    if len(data) < 33 { return Err("png: file too small") }
+    let sig = [byte(137), byte(80), byte(78), byte(71), byte(13), byte(10), byte(26), byte(10)]
+    for i in 0..8 {
+        if data[i] != sig[i] { return Err("png: bad signature") }
+    }
+    var w = 0
+    var h = 0
+    var depth = 0
+    var ctype = -1
+    var interlace = 0
+    var haveIhdr = false
+    var plte: []byte = []
+    var trns: []byte = []
+    var idat = ""
+    var pos = 8
+    while pos + 12 <= len(data) {
+        let clen = u32be(data, pos)
+        if clen < 0 || pos + 12 + clen > len(data) { return Err("png: truncated chunk") }
+        let tag = strFromBytes(&data[pos + 4..pos + 8])
+        let cstart = pos + 8
+        let cend = cstart + clen
+        if tag == "IHDR" {
+            if clen < 13 { return Err("png: short IHDR") }
+            w = u32be(data, cstart)
+            h = u32be(data, cstart + 4)
+            depth = int(data[cstart + 8])
+            ctype = int(data[cstart + 9])
+            interlace = int(data[cstart + 12])
+            haveIhdr = true
+        } else if tag == "PLTE" {
+            plte = []
+            for bi in cstart..cend { append(mut &plte, data[bi]) }
+        } else if tag == "tRNS" {
+            trns = []
+            for bi in cstart..cend { append(mut &trns, data[bi]) }
+        } else if tag == "IDAT" {
+            idat += strFromBytes(&data[cstart..cend])
+        } else if tag == "IEND" {
+            break
+        }
+        pos = cend + 4
+    }
+    if !haveIhdr || w <= 0 || h <= 0 { return Err("png: missing or empty IHDR") }
+    if interlace != 0 { return Err("png: interlaced images unsupported") }
+    if depth != 8 && depth != 16 { return Err("png: unsupported bit depth " + depth.toStr()) }
+    let channels = match ctype {
+        0 { 1 }
+        2 { 3 }
+        3 { 1 }
+        4 { 2 }
+        6 { 4 }
+        else { -1 }
+    }
+    if channels < 0 { return Err("png: unsupported color type " + ctype.toStr()) }
+    if ctype == 3 && depth == 16 { return Err("png: invalid indexed depth") }
+
+    let bpc = if depth == 16 { 2 } else { 1 }
+    let bpp = channels * bpc
+    let stride = w * bpp
+    let expectLen = h * (1 + stride)
+    let rawStr = match zlib.zlibDecompressMax(&idat, expectLen + 65536) {
+        Ok(s) { s }
+        Err(e) { return Err("png: inflate failed: " + e.toStr()) }
+    }
+    if len(rawStr) < expectLen { return Err("png: short decompressed data") }
+
+    var prev = array(stride, 0)
+    var cur = array(stride, 0)
+    var rgba = array(w * h * 4, byte(0))
+
+    for y in 0..h {
+        let rowOff = y * (1 + stride)
+        let filt = int(rawStr[rowOff])
+        for x in 0..stride {
+            let xByte = int(rawStr[rowOff + 1 + x])
+            let a = if x >= bpp { cur[x - bpp] } else { 0 }
+            let b = prev[x]
+            let c = if x >= bpp { prev[x - bpp] } else { 0 }
+            let pred = if filt == 0 { 0 } else if filt == 1 { a } else if filt == 2 { b }
+                else if filt == 3 { (a + b) / 2 } else if filt == 4 { paeth(a, b, c) } else { return Err("png: bad filter") }
+            cur[x] = (xByte + pred) & 255
+        }
+        for x in 0..w {
+            let p = x * bpp
+            let dst = (y * w + x) * 4
+            if ctype == 6 {
+                rgba[dst] = byte(cur[p])
+                rgba[dst + 1] = byte(cur[p + bpc])
+                rgba[dst + 2] = byte(cur[p + bpc * 2])
+                rgba[dst + 3] = byte(cur[p + bpc * 3])
+            } else if ctype == 2 {
+                rgba[dst] = byte(cur[p])
+                rgba[dst + 1] = byte(cur[p + bpc])
+                rgba[dst + 2] = byte(cur[p + bpc * 2])
+                rgba[dst + 3] = byte(255)
+            } else if ctype == 0 {
+                let v = byte(cur[p])
+                rgba[dst] = v
+                rgba[dst + 1] = v
+                rgba[dst + 2] = v
+                rgba[dst + 3] = byte(255)
+            } else if ctype == 4 {
+                let v = byte(cur[p])
+                rgba[dst] = v
+                rgba[dst + 1] = v
+                rgba[dst + 2] = v
+                rgba[dst + 3] = byte(cur[p + bpc])
+            } else {
+                let idx = cur[p]
+                if idx * 3 + 2 < len(plte) {
+                    rgba[dst] = plte[idx * 3]
+                    rgba[dst + 1] = plte[idx * 3 + 1]
+                    rgba[dst + 2] = plte[idx * 3 + 2]
+                    rgba[dst + 3] = if idx < len(trns) { trns[idx] } else { byte(255) }
+                } else {
+                    rgba[dst + 3] = byte(255)
+                }
+            }
+        }
+        let tmp = replace(mut &prev, cur)
+        cur = tmp
+    }
+    return Ok(Image{w: w, h: h, rgba: rgba})
+}
+
+// ---------------------------------------------------------------- scaling & compositing
+
+// Computes pixel dimensions that fit inside maxW x maxH while preserving aspect ratio.
+pub fn fitSize(srcW: int, srcH: int, maxW: int, maxH: int): term.Size {
+    if srcW <= 0 || srcH <= 0 || maxW <= 0 || maxH <= 0 { return term.Size{cols: 1, rows: 1} }
+    if srcW * maxH >= maxW * srcH {
+        let outH = (srcH * maxW) / srcW
+        return term.Size{cols: maxW, rows: if outH < 1 { 1 } else { outH }}
+    }
+    let outW = (srcW * maxH) / srcH
+    return term.Size{cols: if outW < 1 { 1 } else { outW }, rows: maxH}
+}
+
+// Bilinear resize of an RGBA image to target dimensions.
+pub fn resize(img: &Image, dstW: int, dstH: int): Image {
+    let w = if dstW < 1 { 1 } else { dstW }
+    let h = if dstH < 1 { 1 } else { dstH }
+    if img.w == w && img.h == h { return Image{w: w, h: h, rgba: img.rgba.clone()} }
+    var out = array(w * h * 4, byte(0))
+    for dy in 0..h {
+        let syF = if h > 1 { (dy * (img.h - 1) * 256) / (h - 1) } else { 0 }
+        let sy0 = syF / 256
+        let sy1 = if sy0 + 1 < img.h { sy0 + 1 } else { sy0 }
+        let fy = syF & 255
+        let iy = 256 - fy
+        for dx in 0..w {
+            let sxF = if w > 1 { (dx * (img.w - 1) * 256) / (w - 1) } else { 0 }
+            let sx0 = sxF / 256
+            let sx1 = if sx0 + 1 < img.w { sx0 + 1 } else { sx0 }
+            let fx = sxF & 255
+            let ix = 256 - fx
+            let w00 = (ix * iy) >> 8
+            let w10 = (fx * iy) >> 8
+            let w01 = (ix * fy) >> 8
+            let w11 = (fx * fy) >> 8
+            let i00 = (sy0 * img.w + sx0) * 4
+            let i10 = (sy0 * img.w + sx1) * 4
+            let i01 = (sy1 * img.w + sx0) * 4
+            let i11 = (sy1 * img.w + sx1) * 4
+            let d = (dy * w + dx) * 4
+            for ch in 0..4 {
+                let v = (int(img.rgba[i00 + ch]) * w00 + int(img.rgba[i10 + ch]) * w10 +
+                    int(img.rgba[i01 + ch]) * w01 + int(img.rgba[i11 + ch]) * w11 + 128) >> 8
+                out[d + ch] = byte(if v > 255 { 255 } else { v })
+            }
+        }
+    }
+    return Image{w: w, h: h, rgba: out}
+}
+
+fn compositeOver(img: &Image, x: int, y: int, bg: tui.Rgb): tui.Rgb {
+    let bgR = if bg.isDefault() { 0 } else { bg.r() }
+    let bgG = if bg.isDefault() { 0 } else { bg.g() }
+    let bgB = if bg.isDefault() { 0 } else { bg.b() }
+    let p = (y * img.w + x) * 4
+    let a = int(img.rgba[p + 3])
+    if a == 255 { return tui.rgb(int(img.rgba[p]), int(img.rgba[p + 1]), int(img.rgba[p + 2])) }
+    if a == 0 { return tui.rgb(bgR, bgG, bgB) }
+    let ia = 255 - a
+    let r = (int(img.rgba[p]) * a + bgR * ia + 127) / 255
+    let g = (int(img.rgba[p + 1]) * a + bgG * ia + 127) / 255
+    let b = (int(img.rgba[p + 2]) * a + bgB * ia + 127) / 255
+    return tui.rgb(r, g, b)
+}
+
+// ---------------------------------------------------------------- Kitty Graphics Protocol
+
+// Emits a Kitty Graphics Protocol sequence placing raw PNG bytes inside cols x rows at (col, row).
+pub fn kittyPlacePng(id: int, png: &str, col: int, row: int, cols: int, rows: int): str {
+    if len(png) == 0 || cols <= 0 || rows <= 0 { return "" }
+    let b64 = base64.encode(png)
+    var out = ""
+    term.addMoveTo(mut &out, col, row)
+    let chunkSize = 4096
+    var off = 0
+    var first = true
+    while off < len(b64) {
+        let end = if off + chunkSize < len(b64) { off + chunkSize } else { len(b64) }
+        let more = if end < len(b64) { 1 } else { 0 }
+        out += "\x1b_G"
+        if first {
+            out += "a=T,f=100,i=" + id.toStr() + ",c=" + cols.toStr() + ",r=" + rows.toStr() + ",C=1,q=2,m=" + more.toStr()
+            first = false
+        } else {
+            out += "m=" + more.toStr()
+        }
+        out.addByte(';')
+        out += b64[off..end]
+        out += "\x1b\\"
+        off = end
+    }
+    return out
+}
+
+pub fn kittyDelete(id: int): str { return "\x1b_Ga=d,d=I,i=" + id.toStr() + ",q=2\x1b\\" }
+
+pub fn kittyDeleteAll(): str { return "\x1b_Ga=d,d=A,q=2\x1b\\" }
+
+// ---------------------------------------------------------------- Sixel encoder
+
+fn addSixelRun(out: mut &str, ch: byte, count: int) {
+    if count <= 0 { return }
+    if count >= 4 {
+        out.addByte('!')
+        out.addInt(count)
+        out.addByte(ch)
+    } else {
+        for _k in 0..count { out.addByte(ch) }
+    }
+}
+
+// Quantizes RGB to a 6x6x6 cube (216 colors) or preserves exact palette when <= maxPal colors appear.
+pub fn encodeSixel(img: &Image, col: int, row: int, bg: tui.Rgb): str {
+    if img.w <= 0 || img.h <= 0 { return "" }
+    let n = img.w * img.h
+    var palRgb: []int = []
+    var palMap: FastMap[int, int] = newFastMap()
+    var pixIdx = array(n, 0)
+    var quantize = false
+
+    for i in 0..n {
+        let x = i % img.w
+        let y = i / img.w
+        let c = compositeOver(img, x, y, bg)
+        if !palMap.has(&c.v) {
+            if len(palRgb) >= 128 {
+                quantize = true
+                break
+            }
+            let pid = len(palRgb)
+            append(mut &palRgb, c.v)
+            palMap.put(c.v, pid)
+        }
+        pixIdx[i] = palMap.getOr(&c.v, 0)
+    }
+
+    if quantize {
+        palRgb = []
+        palMap = newFastMap()
+        for i in 0..n {
+            let x = i % img.w
+            let y = i / img.w
+            let c = compositeOver(img, x, y, bg)
+            // Quantize to 5 levels per channel (5x5x5 = 125 max colors -> fits Sixel limits easily).
+            let qr = ((c.r() * 4 + 127) / 255) * 64
+            let qg = ((c.g() * 4 + 127) / 255) * 64
+            let qb = ((c.b() * 4 + 127) / 255) * 64
+            let qv = (qr << 16) | (qg << 8) | qb
+            var pid = palMap.getOr(&qv, -1)
+            if pid < 0 {
+                pid = len(palRgb)
+                let rr = (qr * 255) / 256
+                let gg = (qg * 255) / 256
+                let bb = (qb * 255) / 256
+                append(mut &palRgb, (rr << 16) | (gg << 8) | bb)
+                palMap.put(qv, pid)
+            }
+            pixIdx[i] = pid
+        }
+    }
+
+    var out = ""
+    term.addMoveTo(mut &out, col, row)
+    out += "\x1bP0;1;0q\"1;1;" + img.w.toStr() + ";" + img.h.toStr()
+    for pi in 0..len(palRgb) {
+        let rgb = palRgb[pi]
+        let rPct = (((rgb >> 16) & 255) * 100 + 127) / 255
+        let gPct = (((rgb >> 8) & 255) * 100 + 127) / 255
+        let bPct = ((rgb & 255) * 100 + 127) / 255
+        out += "#" + pi.toStr() + ";2;" + rPct.toStr() + ";" + gPct.toStr() + ";" + bPct.toStr()
+    }
+
+    var y = 0
+    while y < img.h {
+        let bandH = if y + 6 <= img.h { 6 } else { img.h - y }
+        var used = array(len(palRgb), false)
+        for by in 0..bandH {
+            let rowOff = (y + by) * img.w
+            for x in 0..img.w { used[pixIdx[rowOff + x]] = true }
+        }
+        var firstColor = true
+        for pi in 0..len(palRgb) {
+            if !used[pi] { continue }
+            if !firstColor { out.addByte('$') }
+            firstColor = false
+            out.addByte('#')
+            out.addInt(pi)
+            var runChar = byte(63)
+            var runLen = 0
+            for x in 0..img.w {
+                var bits = 0
+                for by in 0..bandH {
+                    if pixIdx[(y + by) * img.w + x] == pi { bits = bits | (1 << by) }
+                }
+                let ch = byte(63 + bits)
+                if runLen == 0 {
+                    runChar = ch
+                    runLen = 1
+                } else if ch == runChar {
+                    runLen += 1
+                } else {
+                    addSixelRun(mut &out, runChar, runLen)
+                    runChar = ch
+                    runLen = 1
+                }
+            }
+            addSixelRun(mut &out, runChar, runLen)
+        }
+        y += 6
+        if y < img.h { out.addByte('-') }
+    }
+    out += "\x1b\\"
+    return out
+}
+
+// ---------------------------------------------------------------- TrueColor Half-Block fallback
+
+// Draws img into r on scr using Unicode upper-half-block ("▀") with 2 vertical pixels per cell.
+pub fn drawHalfBlocks(scr: mut &tui.Screen, r: tui.Rect, img: &Image, bg: tui.Rgb, caps: term.Caps) {
+    if r.w <= 0 || r.h <= 0 || img.w <= 0 || img.h <= 0 { return }
+    let cw = if caps.cellW > 0 { caps.cellW } else { 9 }
+    let ch = if caps.cellH > 0 { caps.cellH } else { 18 }
+    // Convert available cells to equivalent pixels using cell aspect, then map to 1 x 2 subpixels.
+    let availPxW = r.w * cw
+    let availPxH = r.h * ch
+    let fittedPx = fitSize(img.w, img.h, availPxW, availPxH)
+    var cols = (fittedPx.cols + cw / 2) / cw
+    var rows = (fittedPx.rows + ch / 2) / ch
+    if cols < 1 { cols = 1 }
+    if cols > r.w { cols = r.w }
+    if rows < 1 { rows = 1 }
+    if rows > r.h { rows = r.h }
+
+    let scaled = resize(img, cols, rows * 2)
+    let ox = r.x + (r.w - cols) / 2
+    let oy = r.y + (r.h - rows) / 2
+    let oldClip = scr.getClip()
+    scr.setClip(oldClip.intersect(r))
+    for ry in 0..rows {
+        for rx in 0..cols {
+            let topCol = compositeOver(&scaled, rx, ry * 2, bg)
+            let botCol = compositeOver(&scaled, rx, ry * 2 + 1, bg)
+            let st = tui.Style.of(topCol, botCol)
+            let _x = scr.put(ox + rx, oy + ry, "▀", st)
+        }
+    }
+    scr.setClip(oldClip)
+}

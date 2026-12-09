@@ -1,0 +1,109 @@
+// tui_gfx: terminal graphics capabilities (Kitty, Sixel, Half-Block, cell px),
+// PNG decoding, Sixel encoding, Kitty chunked PNG placement, and Screen.overlay.
+import "term"
+import "tui"
+import "tui_gfx"
+import "zlib"
+import "strings"
+
+fn pushU32(out: mut &str, v: int) {
+    out.addByte(byte((v >> 24) & 255))
+    out.addByte(byte((v >> 16) & 255))
+    out.addByte(byte((v >> 8) & 255))
+    out.addByte(byte(v & 255))
+}
+
+fn pushChunk(out: mut &str, tag: &str, body: &str) {
+    pushU32(out, len(body))
+    out += tag
+    out += body
+    let tb = tag + body
+    let crc = zlib.crc32(&tb)
+    pushU32(out, int(crc))
+}
+
+// Builds a valid minimal 2x2 RGBA PNG in memory using stdlib zlib.
+fn makeTestPng2x2(): []byte {
+    var ihdr = ""
+    pushU32(mut &ihdr, 2)
+    pushU32(mut &ihdr, 2)
+    ihdr.addByte(byte(8))   // depth
+    ihdr.addByte(byte(6))   // RGBA
+    ihdr.addByte(byte(0))   // comp
+    ihdr.addByte(byte(0))   // filter
+    ihdr.addByte(byte(0))   // non-interlaced
+
+    // Row 0: filter=0, red(255,0,0,255), green(0,255,0,255)
+    // Row 1: filter=0, blue(0,0,255,255), white(255,255,255,255)
+    var raw = ""
+    let pix = [
+        0, 255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 0, 255, 255, 255, 255, 255, 255
+    ]
+    for b in pix { raw.addByte(byte(b)) }
+    let idat = zlib.zlibCompress(&raw).unwrap()
+
+    var file = "\x89PNG\r\n\x1a\n"
+    pushChunk(mut &file, "IHDR", &ihdr)
+    pushChunk(mut &file, "IDAT", &idat)
+    pushChunk(mut &file, "IEND", "")
+    var out = array(len(file), byte(0))
+    for i in 0..len(file) { out[i] = file[i] }
+    return out
+}
+
+fn checkContains(hay: &str, needle: &str, msg: &str) {
+    if strings.indexOf(hay, needle, 0) < 0 { panic(msg + ": missing `" + needle + "`") }
+}
+
+fn main() {
+    // 1. Capability parsing
+    if !term.parseKittyReply("\x1b_Gi=31;OK\x1b\\") { panic("expected kitty OK") }
+    if term.parseKittyReply("\x1b_Gi=31;EINVAL:unsupported\x1b\\") { panic("expected kitty reject") }
+    if !term.parseDa1Sixel("\x1b[?62;4;22c") { panic("expected sixel in DA1") }
+    if term.parseDa1Sixel("\x1b[?65;1;9c") { panic("GNOME VTE DA1 has no sixel") }
+    let cp = term.parseCellPxReply("\x1b[6;20;10t").unwrap()
+    if cp.cols != 10 || cp.rows != 20 { panic("bad cell px") }
+
+    // Startup replies parse cleanly via parseStartupReplies
+    let info = term.parseStartupReplies("\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[6;18;9t\x1b[?62;4c")
+    if !info.caps.kitty || !info.caps.sixel { panic("expected kitty + sixel caps") }
+    if info.caps.cellW != 9 || info.caps.cellH != 18 { panic("expected 9x18 cell px") }
+    if info.caps.bestProto() != term.GraphicsProto.Kitty { panic("expected Kitty priority") }
+
+    // 2. PNG decode -> Kitty + Sixel + Half-block
+    let png = makeTestPng2x2()
+    let img = tui_gfx.decodePng(&png).unwrap()
+    if img.w != 2 || img.h != 2 { panic("bad PNG dimensions") }
+    if int(img.rgba[0]) != 255 || int(img.rgba[1]) != 0 || int(img.rgba[8]) != 0 || int(img.rgba[10]) != 255 {
+        panic("bad decoded RGBA pixels")
+    }
+
+    let pngStr = strFromBytes(&png)
+    let kittySeq = tui_gfx.kittyPlacePng(42, &pngStr, 3, 2, 10, 5)
+    checkContains(&kittySeq, "\x1b[3;4H", "kitty cursor move")
+    checkContains(&kittySeq, "\x1b_Ga=T,f=100,i=42,c=10,r=5,C=1,q=2,m=0;", "kitty payload")
+    let delSeq = tui_gfx.kittyDelete(42)
+    checkContains(&delSeq, "\x1b_Ga=d,d=I,i=42,q=2\x1b\\", "kitty delete")
+
+    let sixelSeq = tui_gfx.encodeSixel(&img, 1, 1, tui.rgb(0, 0, 0))
+    checkContains(&sixelSeq, "\x1bP0;1;0q\"1;1;2;2", "sixel header")
+    checkContains(&sixelSeq, ";2;100;0;0", "sixel red palette")
+    checkContains(&sixelSeq, "\x1b\\", "sixel end")
+
+    // Half-block drawing + Screen.overlay atomic SYNC emission
+    var scr = tui.newScreen(12, 6)
+    let _f = scr.renderUnblanked() // sync initial front buffer
+    tui_gfx.drawHalfBlocks(mut &scr, tui.Rect{x: 1, y: 1, w: 4, h: 2}, &img, tui.rgb(0, 0, 0), term.defaultCaps())
+    let dump = scr.dumpText()
+    checkContains(&dump, "▀", "half-block char")
+    let _f2 = scr.renderUnblanked()
+    // Next frame: only overlay sequence -> still emits wrapped in SYNC_BEGIN..SYNC_END
+    scr.addOverlay(&delSeq)
+    let ov = scr.renderUnblanked()
+    checkContains(ov, delSeq, "overlay emitted")
+
+    println("ok")
+}
+
+// expect: ok

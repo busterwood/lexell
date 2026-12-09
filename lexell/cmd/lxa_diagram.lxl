@@ -1,0 +1,604 @@
+// lxa_diagram: full-screen Mermaid diagram viewer modal for lxa.
+// Renders diagrams using the best protocol supported by the user's terminal:
+// Kitty Graphics Protocol (Ghostty/Kitty/WezTerm), Sixel (Foot/xterm), or
+// TrueColor half-blocks (GNOME Terminal / SSH), with instant Unicode diagram
+// and source code modes plus browser SVG export.
+import "term"
+import "tui"
+import "tui_text"
+import "tui_tea"
+import "tui_mermaid"
+import "tui_gfx"
+import "proc"
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "time"
+
+const KITTY_IMG_ID = 4242
+
+pub type DiagramItem = record {
+    pub id: str
+    pub title: str
+    pub source: str
+    pub kindLabel: str
+}
+
+pub type ViewMode = value closed { Graphic; Unicode; Source }
+
+pub fn (m: ViewMode) label(): str {
+    return match m {
+        ViewMode.Graphic { "graphic" }
+        ViewMode.Unicode { "unicode" }
+        ViewMode.Source { "source" }
+    }
+}
+
+pub type RasterReq = record {
+    pub key: str
+    pub source: str
+    pub pxW: int
+    pub pxH: int
+}
+
+pub type RasterReply = record {
+    pub key: str
+    pub png: []byte
+    pub img: Option[tui_gfx.Image]
+    pub err: str
+}
+
+type CachedRaster = record {
+    pngStr: str
+    img: tui_gfx.Image
+    err: str
+}
+
+pub type DiagramModal[M] = record {
+    pub items: []DiagramItem
+    pub curIdx: int
+    pub mode: ViewMode
+    pub caps: term.Caps
+    pub scrollX: int
+    pub scrollY: int
+    pub srcScroll: int
+    pub lastArea: tui.Rect
+    pub closeBtn: tui.Rect
+    pub modeBtn: tui.Rect
+    pub copyBtn: tui.Rect
+    pub openBtn: tui.Rect
+    pub prevBtn: tui.Rect
+    pub nextBtn: tui.Rect
+    pub kittyPlaced: bool
+    pub placedKey: str
+    pub cache: FastMap[str, CachedRaster]
+    pub onCopy: Option[box fn(&str): M]
+    pub onRaster: Option[box fn(&RasterReq): M]
+    pub matchRaster: Option[box fn(&M): Option[RasterReply]]
+    pub onToast: Option[box fn(&str): M]
+}
+
+pub fn newDiagramModal[M](items: []DiagramItem, startIdx: int, caps: term.Caps,
+        onCopy: Option[box fn(&str): M]): DiagramModal[M] {
+    let idx = if startIdx >= 0 && startIdx < len(items) { startIdx } else if len(items) > 0 { len(items) - 1 } else { 0 }
+    return DiagramModal{
+        items: items, curIdx: idx, mode: ViewMode.Graphic, caps: caps,
+        scrollX: 0, scrollY: 0, srcScroll: 0, lastArea: tui.Rect{x: 0, y: 0, w: 80, h: 24},
+        closeBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0}, modeBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0},
+        copyBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0}, openBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0},
+        prevBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0}, nextBtn: tui.Rect{x: 0, y: 0, w: 0, h: 0},
+        kittyPlaced: false, placedKey: "", cache: newFastMap(),
+        onCopy: onCopy, onRaster: None, matchRaster: None, onToast: None
+    }
+}
+
+pub fn rasterKey(id: &str, th: &tui.Theme): str { return id + "@" + th.name }
+
+// Rasterizes a Mermaid diagram to PNG (and decoded RGBA) off the UI thread.
+// Uses mmdc if available on PATH, else renders themed SVG with tui_mermaid + rsvg-convert.
+pub fn rasterize(req: &RasterReq, th: &tui.Theme): RasterReply {
+    let pxW = if req.pxW < 320 { 640 } else if req.pxW > 1800 { 1800 } else { req.pxW }
+    let pxH = if req.pxH < 200 { 420 } else if req.pxH > 1200 { 1200 } else { req.pxH }
+    let bgHex = th.solidBg(th.backgroundPanel).toStr()
+    let bgTerm = if bgHex == "default" { "#1e1e2e".clone() } else { bgHex }
+
+    // 1. Try mmdc (mermaid-cli) when installed on PATH.
+    let tmpBase = "/tmp/lxa-diag-" + os.pid().toStr() + "-" + time.monotonicNs().toStr()
+    let mmdPath = tmpBase + ".mmd"
+    let pngPath = tmpBase + ".png"
+    var mmdcArgs = ["-i", mmdPath.clone(), "-o", pngPath.clone(), "-b", bgTerm.clone(), "-w", pxW.toStr(), "-H", pxH.toStr()]
+    if th.solidBg(th.background).luma() < 128000 {
+        append(mut &mmdcArgs, "-t")
+        append(mut &mmdcArgs, "dark")
+    }
+    if fs.writeAtomic(&mmdPath, &req.source).isOk() {
+        let cmd = proc.command("mmdc", mmdcArgs)
+        let res = proc.output(&cmd)
+        let gotMmdc = match &res {
+            Ok(out) { out.exit.ok() && fs.exists(&pngPath) }
+            Err(_) { false }
+        }
+        if gotMmdc {
+            let pngStr = io.read(&pngPath).unwrapOr("")
+            let _rm1 = fs.remove(&mmdPath)
+            let _rm2 = fs.remove(&pngPath)
+            if len(pngStr) > 8 {
+                var bytes = array(len(pngStr), byte(0))
+                for i in 0..len(pngStr) { bytes[i] = pngStr[i] }
+                match tui_gfx.decodePng(&bytes) {
+                    Ok(im) { return RasterReply{key: req.key.clone(), png: bytes, img: Some(im), err: ""} }
+                    Err(_) { return RasterReply{key: req.key.clone(), png: bytes, img: None, err: ""} }
+                }
+            }
+        }
+        let _rm1 = fs.remove(&mmdPath)
+        let _rm2 = fs.remove(&pngPath)
+    }
+
+    // 2. Built-in themed SVG + rsvg-convert (fast, zero-Node fallback).
+    let svg = match tui_mermaid.toSvg(&req.source, th) {
+        Some(s) { s }
+        None { return RasterReply{key: req.key.clone(), png: [], img: None, err: "diagram type requires mmdc for pixel graphics"} }
+    }
+    var svgBytes = array(len(svg), byte(0))
+    for i in 0..len(svg) { svgBytes[i] = svg[i] }
+    let rsvg = proc.command("rsvg-convert", ["--format=png", "-w", pxW.toStr(), "-h", pxH.toStr(), "--keep-aspect-ratio"])
+    match proc.communicate(&rsvg, &svgBytes) {
+        Ok(out) {
+            if !out.exit.ok() || len(out.stdout) < 8 {
+                let msg = strings.trim(&out.stderrStr())
+                return RasterReply{key: req.key.clone(), png: [], img: None,
+                    err: if len(msg) > 0 { msg } else { "rsvg-convert failed" }}
+            }
+            match tui_gfx.decodePng(&out.stdout) {
+                Ok(im) { return RasterReply{key: req.key.clone(), png: out.stdout, img: Some(im), err: ""} }
+                Err(e) { return RasterReply{key: req.key.clone(), png: out.stdout, img: None, err: e} }
+            }
+        }
+        Err(e) {
+            return RasterReply{key: req.key.clone(), png: [], img: None,
+                err: if e.isNotFound() { "no pixel renderer (install rsvg-convert or mmdc); showing Unicode" } else { e.toStr() }}
+        }
+    }
+}
+
+fn (m: &DiagramModal[M]) pixelBudget(area: tui.Rect): term.Size {
+    let cw = if m.caps.cellW > 0 { m.caps.cellW } else { 9 }
+    let ch = if m.caps.cellH > 0 { m.caps.cellH } else { 18 }
+    let bw = if area.w > 6 { area.w - 4 } else { 40 }
+    let bh = if area.h > 6 { area.h - 4 } else { 16 }
+    var pxW = bw * cw
+    var pxH = bh * ch
+    if pxW < 640 { pxW = 640 }
+    if pxH < 400 { pxH = 400 }
+    return term.Size{cols: pxW, rows: pxH}
+}
+
+pub fn (m: &DiagramModal[M]) currentReq(area: tui.Rect, th: &tui.Theme): Option[RasterReq] {
+    if m.curIdx < 0 || m.curIdx >= len(m.items) { return None }
+    let it = &m.items[m.curIdx]
+    let k = rasterKey(&it.id, th)
+    if m.cache.has(&k) { return None }
+    let bz = m.pixelBudget(area)
+    return Some(RasterReq{key: k, source: it.source.clone(), pxW: bz.cols, pxH: bz.rows})
+}
+
+fn (m: mut &DiagramModal[M]) requestCurrentIfNeeded(area: tui.Rect): tui_tea.ModalAction[M] {
+    if m.curIdx < 0 || m.curIdx >= len(m.items) { return tui_tea.ModalAction.Keep }
+    let bz = m.pixelBudget(area)
+    let it = &m.items[m.curIdx]
+    match &m.onRaster {
+        Some(cb) {
+            let req = RasterReq{key: it.id.clone(), source: it.source.clone(), pxW: bz.cols, pxH: bz.rows}
+            return tui_tea.ModalAction.Emit(cb(&req))
+        }
+        None { return tui_tea.ModalAction.Keep }
+    }
+}
+
+fn (m: mut &DiagramModal[M]) cycleMode() {
+    m.mode = match m.mode {
+        ViewMode.Graphic { ViewMode.Unicode }
+        ViewMode.Unicode { ViewMode.Source }
+        ViewMode.Source { ViewMode.Graphic }
+    }
+    m.scrollX = 0
+    m.scrollY = 0
+    m.srcScroll = 0
+    m.placedKey = ""
+}
+
+fn (m: mut &DiagramModal[M]) switchDiagram(delta: int, area: tui.Rect): tui_tea.ModalAction[M] {
+    if len(m.items) <= 1 { return tui_tea.ModalAction.Keep }
+    var next = m.curIdx + delta
+    if next < 0 { next = len(m.items) - 1 }
+    if next >= len(m.items) { next = 0 }
+    m.curIdx = next
+    m.scrollX = 0
+    m.scrollY = 0
+    m.srcScroll = 0
+    m.placedKey = ""
+    return m.requestCurrentIfNeeded(area)
+}
+
+fn (m: &DiagramModal[M]) copyText(): str {
+    if m.curIdx < 0 || m.curIdx >= len(m.items) { return "" }
+    return m.items[m.curIdx].source.clone()
+}
+
+fn openSvgInBrowser(src: &str, th: &tui.Theme): str {
+    match tui_mermaid.toSvg(src, th) {
+        Some(svg) {
+            let path = "/tmp/lxa-diagram-" + os.pid().toStr() + "-" + time.monotonicNs().toStr() + ".svg"
+            match fs.writeAtomic(&path, &svg) {
+                Ok(_) {
+                    let _res = proc.start(&proc.command("xdg-open", [path]))
+                    return "opened SVG in browser"
+                }
+                Err(e) { return "failed to write SVG: " + e.toStr() }
+            }
+        }
+        None { return "SVG export unavailable for this diagram type" }
+    }
+}
+
+pub fn (m: mut &DiagramModal[M]) onInput(input: &term.Input, area: tui.Rect): tui_tea.ModalAction[M] {
+    m.lastArea = area
+    match input {
+        term.Input.Press(k) {
+            if k.code == term.Code.Escape || (k.code == term.Code.Char && k.mods == 0 && (k.ch == int('q') || k.ch == int('Q'))) {
+                return tui_tea.ModalAction.Close
+            }
+            if k.code == term.Code.Tab || (k.code == term.Code.Char && k.mods == 0 && (k.ch == int('v') || k.ch == int('m'))) {
+                m.cycleMode()
+                if m.mode == ViewMode.Graphic { return m.requestCurrentIfNeeded(area) }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.mods == 0 && k.ch == int('[') { return m.switchDiagram(-1, area) }
+            if k.code == term.Code.Char && k.mods == 0 && k.ch == int(']') { return m.switchDiagram(1, area) }
+            if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('c') || k.ch == int('C')) {
+                match &m.onCopy {
+                    Some(cb) { return tui_tea.ModalAction.Emit(cb(&m.copyText())) }
+                    None {}
+                }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('o') || k.ch == int('O')) {
+                if m.curIdx >= 0 && m.curIdx < len(m.items) {
+                    let msg = openSvgInBrowser(&m.items[m.curIdx].source, &tui.defaultTheme(true))
+                    match &m.onToast {
+                        Some(cb) { return tui_tea.ModalAction.Emit(cb(&msg)) }
+                        None {}
+                    }
+                }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Up || (k.code == term.Code.Char && k.mods == 0 && k.ch == int('k')) {
+                if m.mode == ViewMode.Source {
+                    if m.srcScroll > 0 { m.srcScroll -= 1 }
+                } else if m.scrollY > 0 { m.scrollY -= 1 }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Down || (k.code == term.Code.Char && k.mods == 0 && k.ch == int('j')) {
+                if m.mode == ViewMode.Source { m.srcScroll += 1 } else { m.scrollY += 1 }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Left || (k.code == term.Code.Char && k.mods == 0 && k.ch == int('h')) {
+                if m.scrollX >= 4 { m.scrollX -= 4 } else { m.scrollX = 0 }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.Right || (k.code == term.Code.Char && k.mods == 0 && k.ch == int('l')) {
+                m.scrollX += 4
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.PageUp {
+                if m.mode == ViewMode.Source {
+                    m.srcScroll = if m.srcScroll >= 8 { m.srcScroll - 8 } else { 0 }
+                } else {
+                    m.scrollY = if m.scrollY >= 8 { m.scrollY - 8 } else { 0 }
+                }
+                return tui_tea.ModalAction.Keep
+            }
+            if k.code == term.Code.PageDown {
+                if m.mode == ViewMode.Source { m.srcScroll += 8 } else { m.scrollY += 8 }
+                return tui_tea.ModalAction.Keep
+            }
+        }
+        term.Input.Mouse(ms) {
+            if ms.kind == term.MouseKind.WheelUp {
+                if m.mode == ViewMode.Source {
+                    if m.srcScroll >= 3 { m.srcScroll -= 3 } else { m.srcScroll = 0 }
+                } else if m.scrollY >= 3 { m.scrollY -= 3 } else { m.scrollY = 0 }
+                return tui_tea.ModalAction.Keep
+            }
+            if ms.kind == term.MouseKind.WheelDown {
+                if m.mode == ViewMode.Source { m.srcScroll += 3 } else { m.scrollY += 3 }
+                return tui_tea.ModalAction.Keep
+            }
+            if ms.kind == term.MouseKind.Press && ms.button == 0 {
+                if m.closeBtn.contains(ms.x, ms.y) { return tui_tea.ModalAction.Close }
+                if m.modeBtn.contains(ms.x, ms.y) {
+                    m.cycleMode()
+                    if m.mode == ViewMode.Graphic { return m.requestCurrentIfNeeded(area) }
+                    return tui_tea.ModalAction.Keep
+                }
+                if m.prevBtn.contains(ms.x, ms.y) { return m.switchDiagram(-1, area) }
+                if m.nextBtn.contains(ms.x, ms.y) { return m.switchDiagram(1, area) }
+                if m.copyBtn.contains(ms.x, ms.y) {
+                    match &m.onCopy {
+                        Some(cb) { return tui_tea.ModalAction.Emit(cb(&m.copyText())) }
+                        None {}
+                    }
+                    return tui_tea.ModalAction.Keep
+                }
+                if m.openBtn.contains(ms.x, ms.y) && m.curIdx >= 0 && m.curIdx < len(m.items) {
+                    let msg = openSvgInBrowser(&m.items[m.curIdx].source, &tui.defaultTheme(true))
+                    match &m.onToast {
+                        Some(cb) { return tui_tea.ModalAction.Emit(cb(&msg)) }
+                        None {}
+                    }
+                    return tui_tea.ModalAction.Keep
+                }
+            }
+        }
+        else {}
+    }
+    return tui_tea.ModalAction.Keep
+}
+
+pub fn (m: mut &DiagramModal[M]) onMsg(msg: &M): tui_tea.ModalAction[M] {
+    match &m.matchRaster {
+        Some(matcher) {
+            match matcher(msg) {
+                Some(rep) {
+                    let RasterReply{key, png, img, err} = move(rep)
+                    var pngStr = ""
+                    if len(png) > 0 { pngStr = strFromBytes(&png) }
+                    let im = img.unwrapOr(tui_gfx.Image{w: 0, h: 0, rgba: []})
+                    m.cache.put(key, CachedRaster{pngStr: pngStr, img: im, err: err})
+                    m.placedKey = ""
+                    return tui_tea.ModalAction.Keep
+                }
+                None {}
+            }
+        }
+        None {}
+    }
+    return tui_tea.ModalAction.Keep
+}
+
+fn (m: mut &DiagramModal[M]) clearKitty(scr: mut &tui.Screen) {
+    if m.kittyPlaced {
+        scr.addOverlay(&tui_gfx.kittyDelete(KITTY_IMG_ID))
+        scr.redrawAll()
+        m.kittyPlaced = false
+        m.placedKey = ""
+    }
+}
+
+fn (m: mut &DiagramModal[M]) drawUnicodeFallback(scr: mut &tui.Screen, body: tui.Rect, src: &str, th: &tui.Theme, bg: tui.Rgb, errNote: &str): str {
+    let uni = tui_mermaid.render(src, 200, th, bg)
+    if uni.supported && len(uni.lines) > 0 {
+        drawUnicodeBody(scr, body, &uni, mut &m.scrollX, mut &m.scrollY, bg)
+        return if len(errNote) > 0 { errNote.clone() } else { $"unicode · {uni.width}×{uni.height}" }
+    }
+    let msg = if len(errNote) > 0 { errNote.clone() } else { "Diagram type not supported in Unicode view (press Tab for source)".clone() }
+    let _pw = scr.put(body.x + 1, body.y + 1, &msg, tui.Style.of(th.textMuted, bg))
+    return if len(errNote) > 0 { errNote.clone() } else { "unsupported" }
+}
+
+pub fn (m: mut &DiagramModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: int) {
+    let area = scr.area()
+    m.lastArea = area
+    let zero = tui.Rect{x: 0, y: 0, w: 0, h: 0}
+    m.closeBtn = zero
+    m.modeBtn = zero
+    m.copyBtn = zero
+    m.openBtn = zero
+    m.prevBtn = zero
+    m.nextBtn = zero
+    if area.isEmpty() || area.w < 16 || area.h < 6 { return }
+
+    let bg = th.solidBg(th.backgroundPanel)
+    let elemBg = th.solidBg(th.backgroundElement)
+    let headerBg = th.solidBg(th.background)
+    scr.fill(area, tui.Style.of(th.text, bg))
+
+    // Header bar
+    scr.fill(tui.Rect{x: area.x, y: area.y, w: area.w, h: 1}, tui.Style.of(th.text, headerBg))
+    var tx = area.x + 1
+    let badgeSt = if th.accent.isDefault() { tui.Style.fg(th.text).bold().reverse() } else { tui.Style.of(th.selectedListItemText, th.solidBg(th.accent)).bold() }
+    tx = scr.put(tx, area.y, " DIAGRAM ", badgeSt) + 1
+
+    let closeLabel = " × close "
+    let closeW = tui.width(closeLabel)
+    let closeX = area.right() - closeW - 1
+    if closeX > tx + 4 {
+        let _cw = scr.put(closeX, area.y, closeLabel, tui.Style.of(th.text, elemBg))
+        m.closeBtn = tui.Rect{x: closeX, y: area.y, w: closeW, h: 1}
+    }
+    var rightBound = if m.closeBtn.w > 0 { m.closeBtn.x - 1 } else { area.right() - 1 }
+
+    let copyLbl = " c copy "
+    let copyW = tui.width(copyLbl)
+    if rightBound - copyW > tx + 10 {
+        let cx = rightBound - copyW
+        let _w = scr.put(cx, area.y, copyLbl, tui.Style.of(th.text, elemBg))
+        m.copyBtn = tui.Rect{x: cx, y: area.y, w: copyW, h: 1}
+        rightBound = cx - 1
+    }
+
+    let openLbl = " o svg "
+    let openW = tui.width(openLbl)
+    if rightBound - openW > tx + 10 {
+        let ox = rightBound - openW
+        let _w = scr.put(ox, area.y, openLbl, tui.Style.of(th.text, elemBg))
+        m.openBtn = tui.Rect{x: ox, y: area.y, w: openW, h: 1}
+        rightBound = ox - 1
+    }
+
+    let modeTag = if m.mode == ViewMode.Graphic { " " + m.caps.bestProto().label() + " " } else { " " + m.mode.label() + " " }
+    let modeW = tui.width(&modeTag)
+    if rightBound - modeW > tx + 10 {
+        let mx = rightBound - modeW
+        let _w = scr.put(mx, area.y, &modeTag, tui.Style.of(th.accent, elemBg).bold())
+        m.modeBtn = tui.Rect{x: mx, y: area.y, w: modeW, h: 1}
+        rightBound = mx - 1
+    }
+
+    if len(m.items) > 1 && rightBound > tx + 20 {
+        let navLbl = $" {m.curIdx + 1}/{len(m.items)} "
+        let nw = tui.width(&navLbl)
+        let nx = rightBound - 3
+        let px = nx - nw - 3
+        if px > tx + 8 {
+            let _a = scr.put(px, area.y, " ‹ ", tui.Style.of(th.text, elemBg))
+            m.prevBtn = tui.Rect{x: px, y: area.y, w: 3, h: 1}
+            let _b = scr.put(px + 3, area.y, &navLbl, tui.Style.of(th.textMuted, headerBg))
+            let _c = scr.put(nx, area.y, " › ", tui.Style.of(th.text, elemBg))
+            m.nextBtn = tui.Rect{x: nx, y: area.y, w: 3, h: 1}
+            rightBound = px - 1
+        }
+    }
+
+    if m.curIdx >= 0 && m.curIdx < len(m.items) && rightBound > tx + 4 {
+        let ttl = tui_text.truncate(&m.items[m.curIdx].title, rightBound - tx - 1, tui_text.Side.Right)
+        let _tw = scr.put(tx, area.y, &ttl, tui.Style.of(th.text, headerBg).bold())
+    }
+
+    let body = tui.Rect{x: area.x + 1, y: area.y + 2, w: area.w - 2, h: area.h - 4}
+    let sepY = area.bottom() - 2
+    let hintY = area.bottom() - 1
+
+    var rightStatus = ""
+    if m.curIdx >= 0 && m.curIdx < len(m.items) {
+        let curId = m.items[m.curIdx].id.clone()
+        let curSrc = m.items[m.curIdx].source.clone()
+        if m.mode == ViewMode.Source {
+            m.clearKitty(scr)
+            let srcLines = tui_text.highlight(&curSrc, "mermaid", th, bg)
+            let total = len(srcLines)
+            var maxScroll = total - body.h
+            if maxScroll < 0 { maxScroll = 0 }
+            if m.srcScroll > maxScroll { m.srcScroll = maxScroll }
+            for row in 0..body.h {
+                let li = m.srcScroll + row
+                if li >= total { break }
+                let ln = strings.padLeft(&(li + 1).toStr(), 3, ' ') + " "
+                let nx = scr.put(body.x, body.y + row, &ln, tui.Style.of(th.textMuted, bg))
+                let _cx = tui_text.draw(scr, nx, body.y + row, body.w - 4, &srcLines[li])
+            }
+            rightStatus = $"source · {total} lines"
+        } else if m.mode == ViewMode.Graphic {
+            let ck = curId + "@" + th.name
+            var drewGraphic = false
+            if m.cache.has(&ck) {
+                let cached = m.cache.getOr(&ck, CachedRaster{pngStr: "", img: tui_gfx.Image{w: 0, h: 0, rgba: []}, err: ""})
+                if len(cached.err) == 0 && cached.img.w > 0 && cached.img.h > 0 {
+                    let cw = if m.caps.cellW > 0 { m.caps.cellW } else { 9 }
+                    let ch = if m.caps.cellH > 0 { m.caps.cellH } else { 18 }
+                    let fittedPx = tui_gfx.fitSize(cached.img.w, cached.img.h, body.w * cw, body.h * ch)
+                    var dCols = (fittedPx.cols + cw / 2) / cw
+                    var dRows = (fittedPx.rows + ch / 2) / ch
+                    if dCols < 1 { dCols = 1 } else if dCols > body.w { dCols = body.w }
+                    if dRows < 1 { dRows = 1 } else if dRows > body.h { dRows = body.h }
+                    let ox = body.x + (body.w - dCols) / 2
+                    let oy = body.y + (body.h - dRows) / 2
+                    let pKey = $"{ck}:{dCols}x{dRows}@{ox},{oy}"
+                    if m.caps.kitty && len(cached.pngStr) > 0 {
+                        if !m.kittyPlaced || m.placedKey != pKey {
+                            var seq = if m.kittyPlaced { tui_gfx.kittyDelete(KITTY_IMG_ID) } else { "" }
+                            seq += tui_gfx.kittyPlacePng(KITTY_IMG_ID, &cached.pngStr, ox, oy, dCols, dRows)
+                            scr.addOverlay(&seq)
+                            m.kittyPlaced = true
+                            m.placedKey = pKey
+                        }
+                        rightStatus = $"kitty · {cached.img.w}×{cached.img.h}px"
+                        drewGraphic = true
+                    } else if m.caps.sixel {
+                        if m.placedKey != pKey {
+                            let scaled = tui_gfx.resize(&cached.img, fittedPx.cols, fittedPx.rows)
+                            scr.addOverlay(&tui_gfx.encodeSixel(&scaled, ox, oy, bg))
+                            m.placedKey = pKey
+                        }
+                        rightStatus = $"sixel · {cached.img.w}×{cached.img.h}px"
+                        drewGraphic = true
+                    } else {
+                        m.clearKitty(scr)
+                        tui_gfx.drawHalfBlocks(scr, body, &cached.img, bg, m.caps)
+                        rightStatus = $"half-block · {cached.img.w}×{cached.img.h}px"
+                        drewGraphic = true
+                    }
+                } else if len(cached.err) > 0 {
+                    rightStatus = cached.err.clone()
+                }
+            } else {
+                rightStatus = "rendering graphic…"
+            }
+            if !drewGraphic {
+                m.clearKitty(scr)
+                let note = rightStatus.clone()
+                rightStatus = m.drawUnicodeFallback(scr, body, &curSrc, th, bg, &note)
+            }
+        } else {
+            m.clearKitty(scr)
+            rightStatus = m.drawUnicodeFallback(scr, body, &curSrc, th, bg, "")
+        }
+    }
+
+    scr.hline(area.x, sepY, area.w, tui.Border.Thin, tui.Style.of(th.border, bg))
+    let hintLine = "Tab mode  ↑↓←→ pan  [/] switch  c copy  o open svg  Esc close"
+    let availHint = area.w - tui.width(&rightStatus) - 4
+    if availHint > 6 {
+        let _hw = scr.put(area.x + 1, hintY, &tui_text.truncate(hintLine, availHint, tui_text.Side.Right), tui.Style.of(th.textMuted, bg))
+    }
+    if len(rightStatus) > 0 {
+        let _rw = scr.putRight(area.right() - 1, hintY, &rightStatus, tui.Style.of(th.textMuted, bg))
+    }
+}
+
+fn drawUnicodeBody(scr: mut &tui.Screen, body: tui.Rect, uni: &tui_mermaid.Rendered,
+        scrollX: mut &int, scrollY: mut &int, bg: tui.Rgb) {
+    var maxY = len(uni.lines) - body.h
+    if maxY < 0 { maxY = 0 }
+    if scrollY > maxY { scrollY = maxY }
+    var maxX = uni.width - body.w
+    if maxX < 0 { maxX = 0 }
+    if scrollX > maxX { scrollX = maxX }
+    let ox = if uni.width < body.w { body.x + (body.w - uni.width) / 2 } else { body.x }
+    let oy = if len(uni.lines) < body.h { body.y + (body.h - len(uni.lines)) / 2 } else { body.y }
+    for row in 0..body.h {
+        let li = scrollY + row
+        if li >= len(uni.lines) { break }
+        let line = &uni.lines[li]
+        var tl = tui_text.newLine()
+        for sp in &line.spans { tl.add(&sp.text, sp.style) }
+        if scrollX > 0 {
+            tl = sliceLineColumns(&tl, scrollX, body.w, bg)
+        }
+        tl.fill = bg
+        let _cx = tui_text.draw(scr, ox, oy + row, body.w, &tl)
+    }
+}
+
+fn sliceLineColumns(line: &tui_text.Line, skipCols: int, takeCols: int, bg: tui.Rgb): tui_text.Line {
+    var out = tui_text.newLine()
+    out.fill = bg
+    var col = 0
+    for sp in &line.spans {
+        var i = 0
+        while i < len(sp.text) {
+            let e = tui.nextGrapheme(&sp.text, i)
+            let g = sp.text[i..e]
+            let gw = tui.graphemeWidth(g)
+            let step = if gw > 0 { gw } else { 1 }
+            if col >= skipCols && col + step <= skipCols + takeCols {
+                out.add(g, sp.style)
+            }
+            col += step
+            i = e
+        }
+    }
+    return out
+}
