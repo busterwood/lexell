@@ -1,14 +1,13 @@
 # sqlsh
 
-**An in-process SQL shell for Linux — `/proc`, live volatile snapshot streams, `inotify`, filesystems, CSV/TSV, full SQL/JSON, `MATCH_RECOGNIZE`, window functions & analytical SQL, streaming execution, and an interactive TUI in one ~1.9 MB executable.**
+**An in-process, read-only SQL shell for Linux — query `/proc`, live `inotify` events, files, CSV/TSV, JSON, and commands from one ~1.9 MB binary written in [Lexell](README.md).**
 
-`sqlsh` is a single-binary, strictly read-only SQL shell written in [Lexell](README.md) for composing queries across Linux process state, directory trees, structured files, and live event streams without `cat | grep | awk | sort | sed` text pipelines or a client-server daemon.
+![Full-screen sqlsh TUI showing Sources catalog sidebar, SQL editor, and Results grid with inline Unicode bars](lexell/docs/sqlsh/sqlsh-tui-workbench.png)
 
-* **Three modes, one executable.** CLI batch & `--watch SEC` live dashboards, raw-mode interactive REPL with Tab autocomplete, and a full-screen Elm-architecture `--tui` workbench with mouse-resizable columns, live filtering, and a JSON inspector.
-* **`FROM`-first and flexible `SELECT`.** Put `SELECT` at the start (classic SQL), in the middle (`FROM ... SELECT ... WHERE ...`), at the end (`FROM ... WHERE ... ORDER BY ... LIMIT ... SELECT ...`), or omit `SELECT` completely for `SELECT *`.
-* **Built-in Linux, volatile `/proc`, and `inotify` sources.** Query `/proc` (`processes`, `threads`, `open_files`, `env`, `meminfo`, `cpu_stat`, `loadavg`, `mounts`, `sockets`), **periodic volatile `/proc` snapshot streams** (`watch`, `watch_processes`, `watch_meminfo`, `watch_cpu_stat`, `watch_loadavg`, `watch_sockets`), **live Linux `inotify` filesystem event streams** (`fs.watch` / `watch_fs` / `inotify`), `/etc` (`users`, `groups`), `generate_series`, directory walks (`ls`, `files`), file contents (`lines`, `grep`, `read_text`, `read_csv`, `read_json`, `read_jsonl`), `exec(cmd)`, and `stdin()`.
-* **Full analytical SQL & pattern matching.** Supports `WITH` / `WITH RECURSIVE` CTEs, `LET` session tables, `INNER` / `LEFT` / `CROSS` joins, correlated lateral functions (`JOIN open_files(p.pid) ON true`), **SQL:2016 `MATCH_RECOGNIZE`**, window functions (`OVER`, `WINDOW`, `QUALIFY`, `ROWS`/`RANGE`/`GROUPS`, `EXCLUDE`, `IGNORE NULLS`), `FILTER (WHERE ...)`, `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS` / `GROUPING()`, `DISTINCT ON`, `UNION` / `INTERSECT` / `EXCEPT [ALL]`, full SQL/JSON (`->`, `->>`, `@>`, `?`, `IS JSON`, `JSON_VALUE`/`QUERY`/`EXISTS`/`OBJECT`/`ARRAY`/`TABLE`), and Unicode visual/statistical helpers (`sparkline()`, `bar()`, `median()`, `percentile_cont()`, `stddev()`, `variance()`).
-* **LLM-friendly by design.** `--help-llm` (alias `--help-full`) emits a compact 127-line specification generated directly from the live catalog, `-F json` / `-F jsonl` produce structured output, and a ready-to-use agent skill is bundled at [.agents/skills/sqlsh/SKILL.md](.agents/skills/sqlsh/SKILL.md).
+* **Three modes:** CLI batch & `--watch` dashboards, raw-mode REPL with Tab autocomplete, and a full-screen `--tui` workbench with mouse-resizable columns, live filter/sort, and JSON cell inspector.
+* **`FROM`-first SQL:** Put `SELECT` at the start, middle, or end — or omit it for `SELECT *`. Includes `WITH [RECURSIVE]`, `LET`, lateral joins, window functions + `QUALIFY`, `ROLLUP`/`CUBE`, SQL/JSON, and SQL:2016 `MATCH_RECOGNIZE`.
+* **Live & streaming sources:** `/proc` tables, periodic `watch_*` `/proc` snapshot streams, Linux `inotify` (`fs.watch`), lazy `files`/`grep`/`lines`/`exec`/`stdin`/`generate_series` with early `LIMIT` stop, plus `sparkline()` and `bar()`.
+* **Built for humans and LLMs:** `-F json`/`jsonl`/`csv`, `--help-llm` live catalog reference, and a bundled agent skill at [.agents/skills/sqlsh/SKILL.md](.agents/skills/sqlsh/SKILL.md).
 
 ---
 
@@ -16,49 +15,34 @@
 
 | Page | What it covers |
 |---|---|
-| [Full `sqlsh` documentation index](lexell/docs/sqlsh/README.md) | Guide map and live self-documentation commands (`--help-llm`, `SHOW TABLES`, `DESCRIBE`). |
-| [SQL syntax, CTEs & joins](lexell/docs/sqlsh/syntax.md) | Formal grammar, `FROM`-first & flexible `SELECT`, alias visibility, `WITH` / `WITH RECURSIVE`, `LET`, lateral TVF joins, `DISTINCT ON`, set ops, subqueries, casts, and regex. |
-| [Data sources, `/proc`, watch & `inotify`](lexell/docs/sqlsh/sources.md) | Every built-in virtual table & TVF with exact columns, volatile `watch_*` snapshot streams, live Linux `inotify` (`fs.watch` / `watch_fs`), CSV/TSV/JSON/JSONL readers, and pushdown notes. |
-| [Windows, grouping & visual analytics](lexell/docs/sqlsh/analytics.md) | Window functions (`OVER`, `WINDOW`, `QUALIFY`, frames, `EXCLUDE`, `IGNORE NULLS`), `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `FILTER`, Unicode `sparkline()` / `bar()`, and `median`/`percentile_cont`/`stddev`/`variance`. |
-| [Row pattern recognition (`MATCH_RECOGNIZE`)](lexell/docs/sqlsh/match-recognize.md) | Complete SQL:2016 `MATCH_RECOGNIZE` syntax & semantics (`PARTITION BY`, `MEASURES`, `RUNNING`/`FINAL`, `ONE ROW`/`ALL ROWS PER MATCH`, `AFTER MATCH SKIP`, `PERMUTE`, `{- -}`, `SUBSET`, `DEFINE`) with examples over static data, `watch_processes`, and `inotify`. |
-| [SQL/JSON reference](lexell/docs/sqlsh/json.md) | `read_json` / `read_jsonl`, `->`/`->>`/`#>`/`#>>`/`@>`/`?`, `IS JSON`, `JSON_VALUE`/`QUERY`/`EXISTS`/`OBJECT`/`ARRAY`/`TABLE`, JSONPath, and JSON set-returning/aggregate helpers. |
-| [Scalar & aggregate functions](lexell/docs/sqlsh/functions.md) | Complete function reference across aggregates, visual/size/path/time helpers, strings, regex, math, null handling, and casts. |
-| [CLI, REPL, TUI & LLM usage](lexell/docs/sqlsh/cli-repl-tui.md) | Every CLI flag, output format, `--watch` / `\watch`, REPL meta-commands, full-screen `--tui` keybindings & mouse controls, streaming semantics, and LLM integration. |
+| [Documentation index](lexell/docs/sqlsh/README.md) | Guide map and live self-documentation (`--help-llm`, `SHOW TABLES`, `DESCRIBE`). |
+| [SQL syntax, CTEs & joins](lexell/docs/sqlsh/syntax.md) | Formal grammar, `FROM`-first `SELECT`, CTEs, `LET`, lateral joins, `DISTINCT ON`, set ops, regex, and casts. |
+| [Data sources, `/proc`, watch & `inotify`](lexell/docs/sqlsh/sources.md) | All virtual tables & TVFs, volatile `watch_*` streams, Linux `inotify`, CSV/TSV/JSON/JSONL, and pushdown. |
+| [Windows, grouping & visual analytics](lexell/docs/sqlsh/analytics.md) | Window functions (`OVER`, `WINDOW`, `QUALIFY`, frames), `ROLLUP`/`CUBE`/`FILTER`, `sparkline()`, `bar()`, and stats. |
+| [Row pattern recognition (`MATCH_RECOGNIZE`)](lexell/docs/sqlsh/match-recognize.md) | SQL:2016 `MATCH_RECOGNIZE` grammar, clauses, and examples over static data, `watch_processes`, and `inotify`. |
+| [SQL/JSON reference](lexell/docs/sqlsh/json.md) | `read_json`/`read_jsonl`, `->`/`->>`/`@>`/`?`, `IS JSON`, `JSON_VALUE`/`QUERY`/`EXISTS`/`OBJECT`/`ARRAY`/`TABLE`, and JSONPath. |
+| [Scalar & aggregate functions](lexell/docs/sqlsh/functions.md) | Complete reference of all built-in scalar, aggregate, visual, path, size, string, regex, and time functions. |
+| [CLI, REPL, TUI & LLM usage](lexell/docs/sqlsh/cli-repl-tui.md) | All CLI flags, output formats, `--watch`, REPL commands, TUI keybindings/mouse controls, streaming, and LLM usage. |
 
 ---
 
 ## Quick start
 
-From the repository root:
-
 ```sh
 lexell/compiler/out/lxlc lexell/cmd/sqlsh.lxl -O -o lexell/cmd/out/sqlsh
 
-# Full-screen interactive TUI workbench
-./lexell/cmd/out/sqlsh --tui
-
-# Interactive REPL (with Tab autocomplete)
-./lexell/cmd/out/sqlsh
-
-# One-shot query (add -F json / -F jsonl / -F csv for structured output)
-./lexell/cmd/out/sqlsh -c "FROM files('lexell/cmd', 1) WHERE ext = 'lxl' ORDER BY size DESC LIMIT 8 SELECT name, human_bytes(size) AS size, perm"
-
-# Live refreshing CLI dashboard (every 0.5s)
-./lexell/cmd/out/sqlsh --watch 0.5 -c "FROM processes ORDER BY rss_bytes DESC LIMIT 12 SELECT pid, comm, human_bytes(rss_bytes) AS rss, bar(rss_bytes, max(rss_bytes) OVER (), 16) AS mem"
-
-# Complete compact reference for humans & LLMs
-./lexell/cmd/out/sqlsh --help-llm
+./lexell/cmd/out/sqlsh --tui                         # Full-screen TUI workbench
+./lexell/cmd/out/sqlsh                               # Interactive REPL
+./lexell/cmd/out/sqlsh -F json -c "FROM processes ORDER BY rss_bytes DESC LIMIT 5 SELECT pid, comm, rss_bytes"
+./lexell/cmd/out/sqlsh --watch 0.5 -c "FROM loadavg" # Live refresh every 0.5s
+./lexell/cmd/out/sqlsh --help-llm                    # Compact reference for humans & LLMs
 ```
 
 ---
 
-## Full-screen TUI tour (`--tui` / `\tui`)
+## More TUI views (`--tui` / `\tui`)
 
-Built with Lexell's TUI framework (`tui`, `tui_tea`, `tui_textarea`, `tui_widgets`) in [sqlsh_tui.lxl](lexell/cmd/sqlsh_tui.lxl), the TUI lets you browse built-in sources and `LET` variables on the left, edit multi-line SQL with Tab completion at top right, and explore/sort/filter/resize/inspect results below. See [CLI, REPL & TUI guide](lexell/docs/sqlsh/cli-repl-tui.md) for every shortcut.
-
-### Three-pane workbench with inline Unicode bars
-
-![Full-screen sqlsh TUI showing Sources catalog sidebar, SQL editor, and Results grid with bar()](lexell/docs/sqlsh/sqlsh-tui-workbench.png)
+Built with Lexell's TUI framework in [sqlsh_tui.lxl](lexell/cmd/sqlsh_tui.lxl). See [CLI, REPL & TUI guide](lexell/docs/sqlsh/cli-repl-tui.md) for every shortcut.
 
 ### Floating Tab autocomplete in the SQL editor
 
