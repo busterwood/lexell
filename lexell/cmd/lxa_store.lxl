@@ -80,6 +80,7 @@ CREATE TABLE agent (
     replies INTEGER NOT NULL DEFAULT 0,
     definition TEXT NOT NULL DEFAULT '{}',
     tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_cached INTEGER NOT NULL DEFAULT 0,
     tokens_out INTEGER NOT NULL DEFAULT 0,
     cost TEXT NOT NULL DEFAULT '0',
     created INTEGER NOT NULL,
@@ -142,6 +143,12 @@ CREATE TABLE effect (
     path TEXT NOT NULL,
     before TEXT NOT NULL,
     after TEXT NOT NULL);
+CREATE TABLE constraint_item (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created INTEGER NOT NULL);
 CREATE VIRTUAL TABLE entry_fts USING fts5(search_text, content='entry', content_rowid='id',
     tokenize='porter unicode61 remove_diacritics 2');
 CREATE TRIGGER entry_index AFTER INSERT ON entry BEGIN
@@ -280,11 +287,18 @@ fn (s: &Store) migrate(): Result[Unit, Error] {
             if (try queryInt(db, "SELECT count(*) FROM pragma_table_info('inbox') WHERE name = 'attachments'", &[])) == 0 {
                 try db.exec("ALTER TABLE inbox ADD COLUMN attachments TEXT NOT NULL DEFAULT ''")
             }
+            // And tokens_cached (prompt cache hits per agent).
+            if (try queryInt(db, "SELECT count(*) FROM pragma_table_info('agent') WHERE name = 'tokens_cached'", &[])) == 0 {
+                try db.exec("ALTER TABLE agent ADD COLUMN tokens_cached INTEGER NOT NULL DEFAULT 0")
+            }
             // So did the job table (background commands).
             try db.exec("CREATE TABLE IF NOT EXISTS job (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, " +
                 "agent_id INTEGER NOT NULL, entry_id INTEGER NOT NULL, command TEXT NOT NULL, pgid INTEGER NOT NULL, " +
                 "start_time INTEGER NOT NULL, started INTEGER NOT NULL, ended INTEGER, status TEXT NOT NULL DEFAULT '', " +
                 "background INTEGER NOT NULL DEFAULT 0, log TEXT NOT NULL DEFAULT '')")
+            // And the persistent constraint ledger (survives repeated compactions).
+            try db.exec("CREATE TABLE IF NOT EXISTS constraint_item (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, " +
+                "text TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL)")
             return Ok(Unit{})
         }
         if v > SCHEMA_VERSION {
@@ -526,6 +540,7 @@ pub type Agent = record {
     pub baseSeq: int
     pub contextTokens: int
     pub tokensIn: int
+    pub tokensCached: int
     pub tokensOut: int
     pub cost: Decimal
     pub draft: str
@@ -564,11 +579,11 @@ pub fn (s: &Store) addAgent(a: &NewAgent): Result[int, Error] {
 }
 
 const AGENT_COLS = "id, session_id, parent_id, label, def_name, model, variant, color, state, segment, parent_call, " +
-    "background, base_agent, base_seq, context_tokens, tokens_in, tokens_out, cost, draft, prompt_tokens, prompt_seq, " +
+    "background, base_agent, base_seq, context_tokens, tokens_in, tokens_cached, tokens_out, cost, draft, prompt_tokens, prompt_seq, " +
     "replies, definition FROM agent"
 
 fn agentOf(st: &sqlite.Stmt): Result[Agent, Error] {
-    let cost = match Decimal.parse(&(try st.text(17))) {
+    let cost = match Decimal.parse(&(try st.text(18))) {
         Ok(d) { d }
         Err(_) { 0m }
     }
@@ -576,9 +591,9 @@ fn agentOf(st: &sqlite.Stmt): Result[Agent, Error] {
         def: try st.text(4), model: try st.text(5), variant: try st.text(6), color: try st.text(7),
         state: lxa_core.parseAgentState(&(try st.text(8))), segment: try st.int(9), parentCall: try st.text(10),
         background: (try st.int(11)) != 0, baseAgent: try intOr0(st, 12), baseSeq: try intOr0(st, 13),
-        contextTokens: try st.int(14), tokensIn: try st.int(15), tokensOut: try st.int(16), cost: cost,
-        draft: try st.text(18), promptTokens: try st.int(19), promptSeq: try st.int(20), replies: try st.int(21),
-        definition: try st.text(22)})
+        contextTokens: try st.int(14), tokensIn: try st.int(15), tokensCached: try st.int(16), tokensOut: try st.int(17), cost: cost,
+        draft: try st.text(19), promptTokens: try st.int(20), promptSeq: try st.int(21), replies: try st.int(22),
+        definition: try st.text(23)})
 }
 
 pub fn agentRow(db: &sqlite.Db, id: int): Result[Agent, Error] {
@@ -650,9 +665,9 @@ pub fn addUsage(db: &sqlite.Db, agent: int, u: lxa_core.Usage, cost: Decimal): R
         Ok(d) { d }
         Err(_) { 0m }
     }
-    try db.run("UPDATE agent SET context_tokens = ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?, " +
-        "cost = ?, draft = '' WHERE id = ?",
-        &[V.Int(u.input + u.output), V.Int(u.input), V.Int(u.output), txt(&(prev + cost).toStr()), V.Int(agent)])
+    try db.run("UPDATE agent SET context_tokens = ?, tokens_in = tokens_in + ?, tokens_cached = tokens_cached + ?, " +
+        "tokens_out = tokens_out + ?, cost = ?, draft = '' WHERE id = ?",
+        &[V.Int(u.input + u.output), V.Int(u.input), V.Int(u.cached), V.Int(u.output), txt(&(prev + cost).toStr()), V.Int(agent)])
     return Ok(Unit{})
 }
 
@@ -664,8 +679,9 @@ pub fn addSideUsage(db: &sqlite.Db, agent: int, u: lxa_core.Usage, cost: Decimal
         Ok(d) { d }
         Err(_) { 0m }
     }
-    try db.run("UPDATE agent SET tokens_in = tokens_in + ?, tokens_out = tokens_out + ?, cost = ? WHERE id = ?",
-        &[V.Int(u.input), V.Int(u.output), txt(&(prev + cost).toStr()), V.Int(agent)])
+    try db.run("UPDATE agent SET tokens_in = tokens_in + ?, tokens_cached = tokens_cached + ?, " +
+        "tokens_out = tokens_out + ?, cost = ? WHERE id = ?",
+        &[V.Int(u.input), V.Int(u.cached), V.Int(u.output), txt(&(prev + cost).toStr()), V.Int(agent)])
     return Ok(Unit{})
 }
 
@@ -875,7 +891,7 @@ pub fn callLine(name: &str, args: &str): str {
         let conn = field(&j, "connection")
         return if len(conn) > 0 { name + " " + conn } else { name.clone() }
     }
-    for k in ["command", "path", "pattern", "query", "description", "to", "agents", "entry"] {
+    for k in ["command", "path", "pattern", "query", "tool_name", "description", "to", "agents", "entry"] {
         match j.get(k) {
             Some(v) {
                 var s = match v.asStr() {
@@ -1459,11 +1475,15 @@ pub fn effectOf(db: &sqlite.Db, entry: int): Result[Option[[]str], Error] {
 
 // ---- settings (UI state: favourites, recent models, theme)
 
+pub fn settingDb(db: &sqlite.Db, scope: &str, key: &str): Result[Option[str], Error] {
+    var st = try db.query("SELECT value FROM setting WHERE scope = ? AND key = ?", &[txt(scope), txt(key)])
+    if !(try st.step()) { return Ok(None) }
+    return Ok(Some(try st.text(0)))
+}
+
 pub fn (s: &Store) setting(scope: &str, key: &str): Result[Option[str], Error] {
     return s.use(fn(db: &sqlite.Db): Result[Option[str], Error] {
-        var st = try db.query("SELECT value FROM setting WHERE scope = ? AND key = ?", &[txt(scope), txt(key)])
-        if !(try st.step()) { return Ok(None) }
-        return Ok(Some(try st.text(0)))
+        return settingDb(db, scope, key)
     })
 }
 
@@ -1586,9 +1606,9 @@ pub fn branchBefore(db: &sqlite.Db, agent: int, prompt: int): Result[int, Error]
     let state = if a.state == lxa_core.AgentState.Stopped { "stopped" } else { "idle" }
     try db.run("INSERT INTO agent(session_id, parent_id, label, base_agent, base_seq, superseded_by, first_id, def_name, model, " +
         "variant, color, state, segment, draft, parent_call, background, context_tokens, prompt_tokens, prompt_seq, replies, " +
-        "definition, tokens_in, tokens_out, cost, created, updated) " +
+        "definition, tokens_in, tokens_cached, tokens_out, cost, created, updated) " +
         "SELECT session_id, parent_id, label, id, ?, NULL, CASE WHEN first_id = 0 THEN id ELSE first_id END, def_name, model, " +
-        "variant, color, ?, ?, '', parent_call, background, 0, 0, 0, replies, definition, tokens_in, tokens_out, cost, created, ? " +
+        "variant, color, ?, ?, '', parent_call, background, 0, 0, 0, replies, definition, tokens_in, tokens_cached, tokens_out, cost, created, ? " +
         "FROM agent WHERE id = ?", &[V.Int(seq - 1), txt(state), V.Int(seg), V.Int(now()), V.Int(agent)])
     let b = db.lastInsertId()
     try db.run("UPDATE agent SET superseded_by = ? WHERE id = ?", &[V.Int(b), V.Int(agent)])
@@ -1619,4 +1639,66 @@ pub fn unbranch(db: &sqlite.Db, agent: int): Result[int, Error] {
     try db.run("UPDATE inbox SET to_agent = ? WHERE to_agent = ? AND delivered_entry IS NULL", &[V.Int(base), V.Int(agent)])
     try db.run("UPDATE job SET agent_id = ? WHERE agent_id = ?", &[V.Int(base), V.Int(agent)])
     return Ok(base)
+}
+
+// ---- persistent constraint ledger (survives repeated compactions)
+
+pub type ConstraintItem = record {
+    pub id: int
+    pub text: str
+    pub created: int
+}
+
+const MAX_CONSTRAINTS_BYTES = 2000
+
+pub fn (s: &Store) addConstraint(session: int, text: &str): Result[int, Error] {
+    let t = strings.trim(text)
+    if len(t) == 0 { return Ok(0) }
+    return s.use(fn(db: &sqlite.Db): Result[int, Error] {
+        try db.run("INSERT INTO constraint_item(session_id, text, active, created) VALUES (?, ?, 1, ?)",
+            &[V.Int(session), txt(&t), V.Int(now())])
+        return Ok(db.lastInsertId())
+    })
+}
+
+pub fn (s: &Store) deactivateConstraint(session: int, id: int): Result[bool, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[bool, Error] {
+        let n = try db.run("UPDATE constraint_item SET active = 0 WHERE session_id = ? AND id = ? AND active = 1",
+            &[V.Int(session), V.Int(id)])
+        return Ok(n > 0)
+    })
+}
+
+pub fn (s: &Store) clearConstraints(session: int): Result[int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[int, Error] {
+        return db.run("UPDATE constraint_item SET active = 0 WHERE session_id = ? AND active = 1", &[V.Int(session)])
+    })
+}
+
+pub fn activeConstraints(db: &sqlite.Db, session: int): Result[[]ConstraintItem, Error] {
+    var st = try db.query("SELECT id, text, created FROM constraint_item WHERE session_id = ? AND active = 1 ORDER BY id ASC",
+        &[V.Int(session)])
+    var out: []ConstraintItem = []
+    while try st.step() {
+        append(mut &out, ConstraintItem{id: try st.int(0), text: try st.text(1), created: try st.int(2)})
+    }
+    return Ok(out)
+}
+
+// Formats active pinned constraints (capped at ~500 tokens / 2 KB) for segment notes.
+pub fn constraintsNote(db: &sqlite.Db, session: int): Result[str, Error] {
+    let items = try activeConstraints(db, session)
+    if len(items) == 0 { return Ok("") }
+    var out = "Pinned constraints (persist across compactions):\n"
+    var omitted = 0
+    for it in &items {
+        let line = $"- [{it.id}] {it.text}\n"
+        if len(out) + len(line) > MAX_CONSTRAINTS_BYTES {
+            omitted += 1
+            continue
+        }
+        out += line
+    }
+    if omitted > 0 { out += $"- ({omitted} older pinned constraint(s) omitted for budget)\n" }
+    return Ok(strings.trim(&out))
 }

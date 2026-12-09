@@ -85,6 +85,7 @@ agents:                                 # settings for an agent (built-in or a f
 compaction:
   auto: true                            # compact when the context fills
   reserve: 15%                          # room kept free: a share or a token count
+  max_tokens: 200000                    # optional ceiling for auto-compaction on huge 1M windows
   model: deepseek/deepseek-flash        # the model that writes summaries
 
 title:
@@ -229,7 +230,7 @@ Rules for `mcp:`:
 - **Timeouts**: use `timeout_ms: N` or `timeout: N` (milliseconds for startup, catalog, and calls) or `timeout: { startup, catalog, execution }` (`call` is an alias for `execution`). Do not set both `timeout` and `timeout_ms`, or both `call` and `execution`.
 - **Merging user + project**: in `.lxa/config.yaml`, an entry under `mcp:` that declares `type`, `command`, or `url` replaces the user server of the same name; a partial entry (such as `enabled: false` or a `timeout` override) merges over it.
 - **Importing from OpenCode**: `lxa config import-opencode [PATH]` converts an `opencode.json` `mcp` block (both V1 entries and V2 `mcp.servers`) into `lxa` YAML.
-- **Current status**: `mcp:` parsing, merging, `lxa config import-opencode`, `lxa config check`, and the stdio/HTTP+SSE MCP client (`lxa_mcp`) are implemented; wiring MCP servers into live agent sessions and the UI is not yet active, so verify configs with `lxa config check` without expecting MCP tools in sessions yet.
+- **Current status**: `mcp:` parsing, merging, `lxa config import-opencode`, `lxa config check`, the stdio/HTTP+SSE MCP client (`lxa_mcp`), and live session wiring (`lxa_mcp_host`, `/mcp`) are implemented. Tools stay inline up to 32 tools and min(16k tokens, 15% of window) schema budget, or defer automatically behind `tool_search` (BM25 + regex + `select:`) and `mcp_invoke`, with Window Freeze keeping declarations and catalogs byte-identical per compaction segment and emitting cumulative `<tool-availability-update>` notices for mid-window changes.
 
 ## Databases
 

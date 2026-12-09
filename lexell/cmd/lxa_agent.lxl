@@ -42,6 +42,7 @@ import "./lxa_script"
 import "./lxa_jobs"
 import "./lxa_log"
 import "./lxa_db"
+import "./lxa_mcp_host"
 import "fs"
 
 // Limits (decision R12).
@@ -115,6 +116,7 @@ pub type Runtime = record {
     reg: task.Shared[Reg]
     jobs: lxa_jobs.Jobs
     pub dbs: lxa_db.DbManager
+    pub mcp: lxa_mcp_host.McpManager
 }
 
 pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts: Options): Runtime {
@@ -122,11 +124,12 @@ pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts
     return Runtime{store: st.share(), bus: bus.share(), reg: task.shared(Reg{opts: opts, cfg: cfg, active: [], waiting: [],
         deadlocked: [], stops: [], pokes: [], wake: [], waiters: [], asks: [], nextAsk: 1, stopping: false, paused: paused,
         keys: [], refreshing: false, hb: [], stopped: [], jobStarts: [], jobStops: [], jobDone: [], sizes: []}),
-        jobs: lxa_jobs.newJobs(), dbs: lxa_db.newManager()}
+        jobs: lxa_jobs.newJobs(), dbs: lxa_db.newManager(), mcp: lxa_mcp_host.newManager()}
 }
 
 pub fn (rt: &Runtime) share(): Runtime {
-    return Runtime{store: rt.store.share(), bus: rt.bus.share(), reg: rt.reg.share(), jobs: rt.jobs.share(), dbs: rt.dbs.share()}
+    return Runtime{store: rt.store.share(), bus: rt.bus.share(), reg: rt.reg.share(), jobs: rt.jobs.share(), dbs: rt.dbs.share(),
+        mcp: rt.mcp.share()}
 }
 
 // ---- the config: read at each request, swapped by a reload
@@ -149,6 +152,7 @@ pub fn (rt: &Runtime) setConfig(c: lxa_config.Config): bool {
             changed = true
         }
     })
+    if changed { rt.mcp.poke() }
     return changed
 }
 
@@ -260,6 +264,7 @@ pub fn (rt: &Runtime) shutdown() {
     })
     for x in p { x.complete(STOP_SHUTDOWN) }
     for x in w { x.complete(0) }
+    rt.mcp.stop()
 }
 
 // What will carry on next time: "2 agents will resume with lxa -c".
@@ -415,6 +420,7 @@ pub fn run(rt: Runtime): Result[str, str] {
     var first = true
     task.scope(fn(s: mut &task.Scope) {
         s.spawn(heartbeat, rt.share())
+        s.spawn(lxa_mcp_host.runSupervisor, rt.mcp.share())
         // The tasks of running jobs: dropping one's future cancels it, which
         // stops its command (SIGTERM, 2 s, SIGKILL).
         var jobFs: []JobF = []
@@ -488,6 +494,7 @@ pub fn run(rt: Runtime): Result[str, str] {
             }
         }
         rt.reg.with(fn(r: mut &Reg) { while len(r.hb) > 0 { pop(mut &r.hb).complete(0) } })
+        rt.mcp.stop()
         // Quitting, or lxa run with every agent idle: the jobs stop.
         jobFs = []
     })
@@ -741,7 +748,9 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
                 }
                 continue
             }
-            if lxa_core.isShellTool(&c.name) || c.name == "send" || c.name == "db_open" || c.name == "db_query" || c.name == "db_close" {
+            if lxa_core.isShellTool(&c.name) || c.name == "send" || c.name == "db_open" || c.name == "db_query" ||
+                    c.name == "db_close" || c.name == lxa_mcp_host.MCP_INVOKE_NAME ||
+                    lxa_mcp_host.windowHasInlineDb(db, agent, a.segment, &c.name) {
                 let _r9 = try commitOut(db, agent, &c, &lxa_tools.fail(STOPPED_RUNNING), "interrupted", ir)
                 append(mut &settled, c.entry)
                 continue
@@ -816,7 +825,20 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
     return Ok(step)
 }
 
-// A subagent's report: its last answer's text, or why it stopped.
+const REPORT_MAX_BYTES = 16000
+const REPORT_HEAD_BYTES = 3200
+const REPORT_TAIL_BYTES = 3200
+
+// The trailing at-most n bytes of s, starting on a UTF-8 character boundary.
+fn tailUtf8(s: &str, n: int): str {
+    if len(s) <= n { return s.clone() }
+    var k = len(s) - n
+    while k < len(s) && (s[k] & 0xC0) == 0x80 { k += 1 }
+    return s[k..len(s)].clone()
+}
+
+// A subagent's report: its last answer's text (bounded to ~4k tokens with a
+// history_read pointer when longer), or why it stopped.
 fn report(db: &sqlite.Db, agent: int): Result[str, lxa_store.Error] {
     let a = try lxa_store.agentRow(db, agent)
     // The last answer's text, if it came after the last prompt.
@@ -834,6 +856,14 @@ fn report(db: &sqlite.Db, agent: int): Result[str, lxa_store.Error] {
     if a.state == lxa_core.AgentState.Failed { return Ok(a.label + " failed" + if len(a.draft) > 0 { ": " + a.draft } else { "" }) }
     if a.state == lxa_core.AgentState.Stopped { return Ok(a.label + " was " + INTERRUPTED) }
     if len(text) == 0 { return Ok(a.label + " finished without a report") }
+    if id > 0 && len(text) > REPORT_MAX_BYTES {
+        let head = lxa_store.cutUtf8(&text, REPORT_HEAD_BYTES)
+        let tail = tailUtf8(&text, REPORT_TAIL_BYTES)
+        let omitted = len(text) - len(head) - len(tail)
+        if omitted > 0 {
+            text = head + $"\n\n[... {omitted} bytes omitted from subagent report; read full report with history_read e:{id} ...]\n\n" + tail
+        }
+    }
     return Ok(text)
 }
 
@@ -1435,7 +1465,19 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
     if maybeContextNote(&rt.store, agent, est, su.res.context) {
         if !rt.reload(agent, &su, mut &v) { return false }
     }
-    let tools = lxa_tools.specs(&toolNames)
+    var tools = lxa_tools.specs(&toolNames)
+    if taken < su.rec.steps && agentAllowsMcp(&su.rec) &&
+            (lxa_mcp_host.hasEnabled(&su.cfg.mcp) || lxa_mcp_host.windowActive(&rt.store, agent, su.a.segment)) {
+        rt.mcp.ensureSynced(&su.cfg.mcp, &rt.options().root)
+        let mp = lxa_mcp_host.planWindow(&rt.store, &rt.mcp, &su.cfg.mcp, agent, su.a.segment, su.res.context)
+        if mp.active {
+            if len(mp.notice) > 0 {
+                let _rm = rt.store.append(agent, &lxa_store.entryOf(lxa_core.Role.User, lxa_core.Part.Message{from: "lxa", text: mp.notice.clone()}))
+                if !rt.reload(agent, &su, mut &v) { return false }
+            }
+            for sp in &mp.specs { append(mut &tools, sp.clone()) }
+        }
+    }
     // Images get their bytes now, for this request only (or a note, when the
     // model takes none or the request would carry too many).
     if lxa_attach.count(&v.turns, 0) > 0 {
@@ -1974,6 +2016,51 @@ fn isDbTool(name: &str): bool {
     return name == "db_open" || name == "db_query" || name == "db_close" || name == "db_status"
 }
 
+fn agentAllowsMcp(rec: &lxa_defs.Record): bool {
+    for t in &rec.tools {
+        if t == "bash" || t == "write" || t == "edit" { return true }
+    }
+    return false
+}
+
+fn isMcpToolCall(st: &lxa_store.Store, agent: int, segment: int, name: &str): bool {
+    return name == lxa_mcp_host.TOOL_SEARCH_NAME || name == lxa_mcp_host.MCP_INVOKE_NAME ||
+        lxa_mcp_host.windowHasInline(st, agent, segment, name)
+}
+
+fn parseJsonObj(raw: &str): Result[json.Json, str] {
+    let text = strings.trim(raw)
+    let j = if len(text) == 0 { json.object() } else {
+        match json.parse(&text) {
+            Ok(j) { j }
+            Err(e) { return Err("the arguments are not JSON: " + e.toStr()) }
+        }
+    }
+    if !j.isObject() { return Err("the arguments must be a JSON object") }
+    return Ok(j)
+}
+
+fn mcpTask(b: BashJob): int {
+    let BashJob{rt: rt, agent: agent, call: c, args: args} = move(b)
+    let cfg = rt.config()
+    if lxa_mcp_host.hasEnabled(&cfg.mcp) { rt.mcp.ensureSynced(&cfg.mcp, &rt.options().root) }
+    var o = lxa_tools.ok("")
+    if c.name == lxa_mcp_host.TOOL_SEARCH_NAME {
+        o = lxa_mcp_host.searchTools(&rt.mcp.tools(), &args)
+    } else if c.name == lxa_mcp_host.MCP_INVOKE_NAME {
+        let target = lxa_tools.argStr(&args, "tool_name")
+        let inner = match args.get("arguments") {
+            Some(v) { if v.isObject() { v.clone() } else { json.object() } }
+            None { json.object() }
+        }
+        o = rt.mcp.call(&target, &inner, 0)
+    } else {
+        o = rt.mcp.call(&c.name, &args, 0)
+    }
+    if task.cancelled() { return 0 }
+    return commitTool(&rt.store, &rt.bus, agent, &c, &o)
+}
+
 fn (rt: &Runtime) runDbCall(c: &Call, args: &json.Json): lxa_tools.Out {
     let cfg = rt.config()
     let root = rt.options().root
@@ -2254,19 +2341,51 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
     for c in cs {
         var problem = lxa_provider.argsProblem(&c.args)
         var args = json.object()
+        let mcpCall = isMcpToolCall(&rt.store, agent, su.a.segment, &c.name)
         if len(problem) == 0 {
-            match lxa_tools.check(&c.name, &c.args) {
-                Ok(j) { args = j }
-                Err(e) { problem = e }
+            if mcpCall {
+                match parseJsonObj(&c.args) {
+                    Ok(j) {
+                        args = j
+                        if c.name == lxa_mcp_host.MCP_INVOKE_NAME {
+                            if len(strings.trim(&lxa_tools.argStr(&args, "tool_name"))) == 0 {
+                                problem = "missing argument tool_name"
+                            } else if args.has("arguments") && !args.field("arguments").isObject() && !args.field("arguments").isNull() {
+                                problem = "argument arguments must be an object"
+                            }
+                        }
+                    }
+                    Err(e) { problem = e }
+                }
+            } else {
+                match lxa_tools.check(&c.name, &c.args) {
+                    Ok(j) { args = j }
+                    Err(e) { problem = e }
+                }
             }
         }
         if len(problem) == 0 {
             var has = false
-            for t in &su.rec.tools { if t == c.name { has = true } }
+            if mcpCall {
+                has = agentAllowsMcp(&su.rec) && (lxa_mcp_host.hasEnabled(&su.cfg.mcp) || lxa_mcp_host.windowActive(&rt.store, agent, su.a.segment))
+            } else {
+                for t in &su.rec.tools { if t == c.name { has = true } }
+            }
             if !has { problem = $"this agent has no tool {c.name}" }
         }
         if len(problem) == 0 && c.status == "pending" {
-            match lxa_tools.decide(&su.rec.rules, &c.name, &args, &o.root) {
+            var eff = lxa_tools.decide(&su.rec.rules, &c.name, &args, &o.root)
+            if c.name == lxa_mcp_host.MCP_INVOKE_NAME {
+                let target = lxa_tools.argStr(&args, "tool_name")
+                let inner = match args.get("arguments") {
+                    Some(v) { if v.isObject() { v.clone() } else { json.object() } }
+                    None { json.object() }
+                }
+                let teff = lxa_tools.decide(&su.rec.rules, &target, &inner, &o.root)
+                if teff == lxa_config.Effect.Deny { eff = lxa_config.Effect.Deny }
+                else if teff == lxa_config.Effect.Ask && eff == lxa_config.Effect.Allow { eff = lxa_config.Effect.Ask }
+            }
+            match eff {
                 lxa_config.Effect.Allow {}
                 lxa_config.Effect.Deny { problem = "the permission rules deny this call" }
                 lxa_config.Effect.Ask {
@@ -2334,6 +2453,8 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
             let c = &workers[i]
             if c.name == "wait" {
                 append(mut &fs, s.start(waitTask, WaitJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}))
+            } else if isMcpToolCall(&rt.store, agent, su.a.segment, &c.name) {
+                append(mut &fs, s.start(mcpTask, BashJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}))
             } else if lxa_core.isShellTool(&c.name) || lxa_core.isShellOutputTool(&c.name) || lxa_core.isShellStopTool(&c.name) || c.name == "skill" {
                 append(mut &fs, s.start(bashTask, BashJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}))
             } else if isDbTool(&c.name) {
@@ -2379,7 +2500,9 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
                         if c.status != "running" { continue }
                         if lxa_core.isShellTool(&c.name) {
                             let _r26 = try commitOut(db, agent, &c, &lxa_tools.fail("lxa stopped this session while this ran: the command was stopped (SIGTERM, then SIGKILL); it may have partly run, so check before repeating it"), "interrupted", ir)
-                        } else if c.name == "db_open" || c.name == "db_query" || c.name == "db_close" {
+                        } else if c.name == "db_open" || c.name == "db_query" || c.name == "db_close" ||
+                                c.name == lxa_mcp_host.MCP_INVOKE_NAME ||
+                                lxa_mcp_host.windowHasInlineDb(db, agent, su.a.segment, &c.name) {
                             let _r26b = try commitOut(db, agent, &c, &lxa_tools.fail(STOPPED_RUNNING), "interrupted", ir)
                         } else if c.name == "write" || c.name == "edit" {
                             let out = match try lxa_store.effectOf(db, c.entry) {
@@ -3113,10 +3236,19 @@ fn (rt: &Runtime) compact(agent: int, req: &lxa_compact.Request, ctx: mut &Ctx):
         Ok(p) { p }
         Err(e) { return rt.compactFailed(agent, &e, lastSeq + 1, ctx) }
     }
-    let note = rt.runningNote(agent)
+    let ledger = rt.store.use(fn(db: &sqlite.Db): Result[str, lxa_store.Error] {
+        return lxa_store.constraintsNote(db, su.a.session)
+    }).unwrapOr("")
+    let running = rt.runningNote(agent)
+    var note = ledger
+    if len(running) > 0 {
+        if len(note) > 0 { note += "\n" }
+        note += running
+    }
+    let window = if req.reason == "overflow" { su.res.context } else { lxa_compact.effectiveWindow(su.res.context, &su.comp) }
     rt.bus.publish(lxa_core.Event.CompactStarted{agent: agent})
     rt.bus.publish(lxa_core.Event.Activity{agent: agent, text: "Compacting"})
-    let job = lxa_compact.Job{agent: agent, system: su.rec.system.clone(), preserve: su.res.preserve, window: su.res.context,
+    let job = lxa_compact.Job{agent: agent, system: su.rec.system.clone(), preserve: su.res.preserve, window: window,
         keep: comp.keep, prune: comp.prune && req.reason != "manual", note: note.clone(), req: req.clone(), model: res.model.clone(),
         params: res.params.clone(), tools: lxa_tools.specs(&su.rec.tools)}
     let cj = CompactJob{store: rt.store.share(), job: job, prov: prov, bus: rt.bus.share()}

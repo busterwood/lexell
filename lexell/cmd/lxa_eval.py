@@ -86,6 +86,7 @@ class ArmResult:
     loop_nudges: int
     verify_nudges: int
     tokens_in: int
+    tokens_cached: int
     tokens_out: int
     cost_usd: float
     peak_rss_mb: float
@@ -548,11 +549,20 @@ def _collect_db_metrics(db_path: Path) -> dict:
         return {}
     con = sqlite3.connect(str(db_path))
     try:
-        row = con.execute(
-            "SELECT coalesce(sum(replies), 0), coalesce(sum(tokens_in), 0), "
-            "coalesce(sum(tokens_out), 0) FROM agent"
-        ).fetchone()
-        turns, tin, tout = row if row else (0, 0, 0)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(agent)").fetchall()}
+        if "tokens_cached" in cols:
+            row = con.execute(
+                "SELECT coalesce(sum(replies), 0), coalesce(sum(tokens_in), 0), "
+                "coalesce(sum(tokens_cached), 0), coalesce(sum(tokens_out), 0) FROM agent"
+            ).fetchone()
+            turns, tin, tcached, tout = row if row else (0, 0, 0, 0)
+        else:
+            row = con.execute(
+                "SELECT coalesce(sum(replies), 0), coalesce(sum(tokens_in), 0), "
+                "coalesce(sum(tokens_out), 0) FROM agent"
+            ).fetchone()
+            turns, tin, tout = row if row else (0, 0, 0)
+            tcached = 0
         costs = [float(r[0] or 0) for r in con.execute("SELECT cost FROM agent").fetchall()]
         cost = sum(costs)
 
@@ -589,6 +599,7 @@ def _collect_db_metrics(db_path: Path) -> dict:
             "loop_nudges": loop_nudges,
             "verify_nudges": verify_nudges,
             "tokens_in": tin,
+            "tokens_cached": tcached,
             "tokens_out": tout,
             "cost_usd": round(cost, 6),
         }
@@ -671,6 +682,7 @@ def run_arm(
         loop_nudges=metrics.get("loop_nudges", 0),
         verify_nudges=metrics.get("verify_nudges", 0),
         tokens_in=metrics.get("tokens_in", 0),
+        tokens_cached=metrics.get("tokens_cached", 0),
         tokens_out=metrics.get("tokens_out", 0),
         cost_usd=metrics.get("cost_usd", 0.0),
         peak_rss_mb=peak_rss_mb,
@@ -684,12 +696,15 @@ def summarize_arm(results: list[ArmResult]) -> dict:
     passed = sum(1 for r in results if r.passed)
     edits = sum(r.edit_calls for r in results)
     edit_errs = sum(r.edit_errors for r in results)
+    tin = sum(r.tokens_in for r in results)
+    tcached = sum(r.tokens_cached for r in results)
     return {
         "n": n,
         "passed": passed,
         "pass_pct": round(100.0 * passed / n, 1),
         "avg_wall_s": round(statistics.mean(r.wall_s for r in results), 2),
         "avg_turns": round(statistics.mean(r.turns for r in results), 2),
+        "total_requests": sum(r.turns for r in results),
         "tool_calls": sum(r.tool_calls for r in results),
         "edit_calls": edits,
         "edit_errors": edit_errs,
@@ -697,7 +712,10 @@ def summarize_arm(results: list[ArmResult]) -> dict:
         "blob_read_calls": sum(r.blob_read_calls for r in results),
         "loop_nudges": sum(r.loop_nudges for r in results),
         "verify_nudges": sum(r.verify_nudges for r in results),
-        "tokens_in": sum(r.tokens_in for r in results),
+        "tokens_in": tin,
+        "tokens_cached": tcached,
+        "tokens_uncached": max(0, tin - tcached),
+        "cache_hit_pct": round(100.0 * tcached / tin, 1) if tin else 0.0,
         "tokens_out": sum(r.tokens_out for r in results),
         "cost_usd": round(sum(r.cost_usd for r in results), 5),
         "max_rss_mb": max((r.peak_rss_mb for r in results), default=0.0),
@@ -706,16 +724,17 @@ def summarize_arm(results: list[ArmResult]) -> dict:
 
 def print_report(results: list[ArmResult], arms: list[str]) -> None:
     print("\n=== Per-Task Results ===")
-    hdr = f"{'Task':<22} {'Arm':<10} {'Pass':<5} {'Sec':>6} {'Turn':>4} {'Edit(Err)':>9} {'Blob':>4} {'Nudge':>5} {'InTok':>8} {'Cost$':>7} {'RSS':>6}"
+    hdr = f"{'Task':<22} {'Arm':<10} {'Pass':<5} {'Sec':>6} {'Req':>4} {'Edit(Err)':>9} {'Blob':>4} {'Nudge':>5} {'InTok':>8} {'Cache%':>6} {'Cost$':>7} {'RSS':>6}"
     print(hdr)
     print("-" * len(hdr))
     for r in results:
         nudges = r.loop_nudges + r.verify_nudges
         ed = f"{r.edit_calls}({r.edit_errors})"
+        cpct = (100.0 * r.tokens_cached / r.tokens_in) if r.tokens_in else 0.0
         print(
             f"{r.task:<22} {r.arm:<10} {'PASS' if r.passed else 'FAIL':<5} "
             f"{r.wall_s:6.2f} {r.turns:4d} {ed:>9} {r.blob_read_calls:4d} {nudges:5d} "
-            f"{r.tokens_in:8d} {r.cost_usd:7.4f} {r.peak_rss_mb:6.1f}"
+            f"{r.tokens_in:8d} {cpct:5.1f}% {r.cost_usd:7.4f} {r.peak_rss_mb:6.1f}"
         )
 
     print("\n=== Aggregate Summary ===")
@@ -724,10 +743,10 @@ def print_report(results: list[ArmResult], arms: list[str]) -> None:
         s = sums[arm]
         print(
             f"{arm:<10}: pass={s['passed']}/{s['n']} ({s['pass_pct']:.1f}%) | "
-            f"avg_s={s['avg_wall_s']:.2f} | avg_turns={s['avg_turns']:.2f} | "
+            f"avg_s={s['avg_wall_s']:.2f} | reqs={s['total_requests']} (avg {s['avg_turns']:.2f}) | "
             f"edit_err={s['edit_errors']}/{s['edit_calls']} ({s['edit_err_pct']:.1f}%) | "
             f"nudges={s['loop_nudges']+s['verify_nudges']} | "
-            f"in={s['tokens_in']} out={s['tokens_out']} | "
+            f"in={s['tokens_in']} (cached={s['tokens_cached']}, {s['cache_hit_pct']:.1f}%) out={s['tokens_out']} | "
             f"cost=${s['cost_usd']:.5f} | max_rss={s['max_rss_mb']:.1f}MB"
         )
     if len(arms) == 2:
@@ -735,7 +754,9 @@ def print_report(results: list[ArmResult], arms: list[str]) -> None:
         print(
             f"delta ({arms[1]}-{arms[0]}): "
             f"pass={c['pass_pct'] - b['pass_pct']:+.1f}pp | "
-            f"turns={c['avg_turns'] - b['avg_turns']:+.2f} | "
+            f"reqs={c['total_requests'] - b['total_requests']:+d} | "
+            f"in={c['tokens_in'] - b['tokens_in']:+d} | "
+            f"cache={c['cache_hit_pct'] - b['cache_hit_pct']:+.1f}pp | "
             f"edit_err={c['edit_err_pct'] - b['edit_err_pct']:+.1f}pp | "
             f"cost=${c['cost_usd'] - b['cost_usd']:+.5f} | "
             f"max_rss={c['max_rss_mb'] - b['max_rss_mb']:+.1f}MB"

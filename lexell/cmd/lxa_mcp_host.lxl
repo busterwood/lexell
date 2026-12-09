@@ -1,0 +1,1005 @@
+// lxa_mcp_host: MCP server lifecycle, Window Freeze, BM25/FTS tool_search, and mcp_invoke.
+//
+// Implements MiniMax Code's prefix-cache-friendly MCP disclosure design:
+// - Connects configured enabled MCP servers (`lxa_mcp`) inside a supervisor task.
+// - Per `(agent, segment)` compaction window, plans once whether MCP tools stay
+//   inline (when count <= INLINE_MAX_TOOLS and schema bytes <= budget) or defer
+//   behind `tool_search` + `mcp_invoke` with a compact server-grouped catalog.
+// - Freezes the planned tool declarations and catalog in SQLite (`setting`
+//   scope `mcp_window`) for the entire segment so prompt caches never break.
+// - Emits cumulative `<tool-availability-update>` notices on mid-window changes.
+import "json"
+import "task"
+import "time"
+import "regex"
+import "sqlite"
+import "collections"
+import "strings"
+import "./lxa_core"
+import "./lxa_config"
+import "./lxa_store"
+import "./lxa_tools"
+import "./lxa_mcp"
+
+pub const INLINE_MAX_TOOLS = 32
+pub const INLINE_MAX_SCHEMA_BYTES = 64000
+pub const CATALOG_MAX_BYTES = 8000
+const DEFAULT_SEARCH_LIMIT = 8
+const MAX_SEARCH_LIMIT = 20
+const WINDOW_SCOPE = "mcp_window"
+
+// ---- live tool & server state
+
+pub type ToolEntry = record {
+    pub server: str
+    pub rawName: str
+    pub name: str
+    pub description: str
+    pub schema: str
+    pub readOnly: bool
+    pub sig: str
+}
+
+pub type ServerStatus = record {
+    pub name: str
+    pub enabled: bool
+    pub connected: bool
+    pub tools: int
+    pub err: str
+}
+
+type ConnectedServer = record {
+    name: str
+    digest: str
+    client: Option[lxa_mcp.Client]
+    tools: []ToolEntry
+    dirty: bool
+    err: str
+}
+
+type SyncWaiter = record {
+    gen: int
+    p: task.Promise[int]
+}
+
+type McpState = record {
+    desired: []lxa_config.McpServer
+    desiredRoot: str
+    desiredGen: int
+    syncedGen: int
+    dirty: bool
+    stopped: bool
+    servers: []ConnectedServer
+    wake: []task.Promise[int]
+    waiters: []SyncWaiter
+}
+
+pub type McpManager = value record {
+    sh: task.Shared[McpState]
+}
+
+pub fn newManager(): McpManager {
+    return McpManager{sh: task.shared(McpState{
+        desired: [],
+        desiredRoot: "",
+        desiredGen: 0,
+        syncedGen: 0,
+        dirty: false,
+        stopped: false,
+        servers: [],
+        wake: [],
+        waiters: [],
+    })}
+}
+
+pub fn (m: &McpManager) share(): McpManager {
+    return McpManager{sh: m.sh.share()}
+}
+
+fn serverDigest(s: &lxa_config.McpServer): str {
+    var parts: []str = [s.name.clone(), s.kind.toStr(), if s.enabled { "1" } else { "0" }, s.cwd.clone(), s.url.clone(),
+        s.proxy.clone(), s.caFile.clone(), if s.insecureSkipVerify { "1" } else { "0" },
+        s.timeout.startupMs.toStr(), s.timeout.catalogMs.toStr(), s.timeout.callMs.toStr()]
+    for c in &s.command { append(mut &parts, "cmd:" + c) }
+    for e in &s.env { append(mut &parts, "env:" + e.key) }
+    for h in &s.headers { append(mut &parts, "hdr:" + h.key) }
+    return strings.join(&viewsOf(&parts), "\n")
+}
+
+fn toEntry(server: &str, t: &lxa_mcp.Tool): ToolEntry {
+    let qn = lxa_mcp.toolName(server, &t.name)
+    let schema = json.write(&t.inputSchema, &json.compact())
+    let sig = qn + "\n" + t.description + "\n" + schema
+    return ToolEntry{
+        server: server.clone(),
+        rawName: t.name.clone(),
+        name: qn,
+        description: t.description.clone(),
+        schema: schema,
+        readOnly: t.readOnlyHint,
+        sig: sig,
+    }
+}
+
+pub fn hasEnabled(servers: &[]lxa_config.McpServer): bool {
+    for s in servers { if s.enabled { return true } }
+    return false
+}
+
+pub fn (m: &McpManager) poke() {
+    var wake: []task.Promise[int] = []
+    m.sh.with(fn(st: mut &McpState) {
+        while len(st.wake) > 0 { append(mut &wake, pop(mut &st.wake)) }
+    })
+    for p in wake { p.complete(0) }
+}
+
+pub fn (m: &McpManager) markDirty(serverName: &str) {
+    var wake: []task.Promise[int] = []
+    m.sh.with(fn(st: mut &McpState) {
+        st.dirty = true
+        for i in 0..len(st.servers) {
+            if st.servers[i].name == serverName { st.servers[i].dirty = true }
+        }
+        while len(st.wake) > 0 { append(mut &wake, pop(mut &st.wake)) }
+    })
+    for p in wake { p.complete(0) }
+}
+
+pub fn (m: &McpManager) stop() {
+    var wake: []task.Promise[int] = []
+    var waiters: []SyncWaiter = []
+    var clients: []lxa_mcp.Client = []
+    m.sh.with(fn(st: mut &McpState) {
+        st.stopped = true
+        while len(st.wake) > 0 { append(mut &wake, pop(mut &st.wake)) }
+        while len(st.waiters) > 0 { append(mut &waiters, pop(mut &st.waiters)) }
+        while len(st.servers) > 0 {
+            let cs = pop(mut &st.servers)
+            match cs.client {
+                Some(c) { append(mut &clients, c) }
+                None {}
+            }
+        }
+    })
+    for p in wake { p.complete(0) }
+    for w in waiters { w.p.complete(0) }
+    for c in clients { c.close() }
+}
+
+fn configsMatch(a: &[]lxa_config.McpServer, b: &[]lxa_config.McpServer): bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if serverDigest(&a[i]) != serverDigest(&b[i]) { return false }
+    }
+    return true
+}
+
+// Ensures connected servers and tool lists reflect `servers`. Blocks until the
+// sync pass for the current config/dirty state completes (or runtime stops).
+pub fn (m: &McpManager) ensureSynced(servers: &[]lxa_config.McpServer, root: &str) {
+    var fOpt: Option[task.Future[int]] = None
+    var wake: []task.Promise[int] = []
+    m.sh.with(fn(st: mut &McpState) {
+        if st.stopped { return }
+        if !configsMatch(&st.desired, servers) || st.desiredRoot != root {
+            st.desired = servers.clone()
+            st.desiredRoot = root.clone()
+            st.desiredGen += 1
+        } else if st.dirty {
+            st.desiredGen += 1
+        }
+        if st.syncedGen < st.desiredGen {
+            let task.Handoff{promise: p, future: f} = task.promise[int]()
+            append(mut &st.waiters, SyncWaiter{gen: st.desiredGen, p: p})
+            fOpt = Some(f)
+            while len(st.wake) > 0 { append(mut &wake, pop(mut &st.wake)) }
+        }
+    })
+    for p in wake { p.complete(0) }
+    match fOpt {
+        Some(f) { let _w = f.wait() }
+        None {}
+    }
+}
+
+// Long-lived supervisor task run inside Runtime's task.scope. Keeps MCP client
+// reader tasks scoped cleanly until stop() is called.
+pub fn runSupervisor(m: McpManager): int {
+    task.scope(fn(ms: mut &task.Scope) {
+        while true {
+            var stopped = false
+            var needSync = false
+            var desired: []lxa_config.McpServer = []
+            var root = ""
+            var targetGen = 0
+            var curServers: []ConnectedServer = []
+            var waitF: Option[task.Future[int]] = None
+            m.sh.with(fn(st: mut &McpState) {
+                stopped = st.stopped
+                if stopped { return }
+                if st.syncedGen < st.desiredGen || st.dirty {
+                    needSync = true
+                    desired = st.desired.clone()
+                    root = st.desiredRoot.clone()
+                    targetGen = st.desiredGen
+                    st.dirty = false
+                    curServers = replace(mut &st.servers, [])
+                } else {
+                    let task.Handoff{promise: p, future: f} = task.promise[int]()
+                    append(mut &st.wake, p)
+                    waitF = Some(f)
+                }
+            })
+            if stopped { break }
+            if !needSync {
+                match replace(mut &waitF, None) {
+                    Some(f) { let _w = f.wait() }
+                    None {}
+                }
+                continue
+            }
+            var nextServers: []ConnectedServer = []
+            var toClose: []lxa_mcp.Client = []
+            for cs in replace(mut &curServers, []) {
+                var keepIdx = -1
+                for i in 0..len(desired) {
+                    if desired[i].enabled && desired[i].name == cs.name && serverDigest(&desired[i]) == cs.digest {
+                        keepIdx = i
+                        break
+                    }
+                }
+                if keepIdx < 0 {
+                    match cs.client {
+                        Some(c) { append(mut &toClose, c.share()) }
+                        None {}
+                    }
+                    continue
+                }
+                if len(cs.err) == 0 && cs.dirty && cs.client.isSome() {
+                    var updated = cs
+                    updated.dirty = false
+                    var clOpt: Option[lxa_mcp.Client] = None
+                    match &updated.client {
+                        Some(cl) { clOpt = Some(cl.share()) }
+                        None {}
+                    }
+                    match clOpt {
+                        Some(cl) {
+                            match cl.listTools() {
+                                Ok(ts) {
+                                    var entries: []ToolEntry = []
+                                    for t in &ts { append(mut &entries, toEntry(&updated.name, t)) }
+                                    updated.tools = entries
+                                }
+                                Err(e) { updated.err = e.toStr() }
+                            }
+                        }
+                        None {}
+                    }
+                    append(mut &nextServers, updated)
+                } else {
+                    append(mut &nextServers, cs)
+                }
+            }
+            for c in toClose { c.close() }
+            for srv in &desired {
+                if !srv.enabled { continue }
+                var already = false
+                for cs in &nextServers { if cs.name == srv.name { already = true } }
+                if already { continue }
+                let dig = serverDigest(srv)
+                let mgr = m.share()
+                let sname = srv.name.clone()
+                match lxa_mcp.connect(ms, srv, &root) {
+                    Ok(client) {
+                        client.onNotification(box fn(n: &lxa_mcp.Notification) {
+                            match n {
+                                lxa_mcp.Notification.ToolsListChanged { mgr.markDirty(&sname) }
+                                else {}
+                            }
+                        })
+                        var entries: []ToolEntry = []
+                        var errMsg = ""
+                        match client.listTools() {
+                            Ok(ts) {
+                                for t in &ts { append(mut &entries, toEntry(&srv.name, t)) }
+                            }
+                            Err(e) { errMsg = e.toStr() }
+                        }
+                        append(mut &nextServers, ConnectedServer{
+                            name: srv.name.clone(),
+                            digest: dig,
+                            client: Some(client),
+                            tools: entries,
+                            dirty: false,
+                            err: errMsg,
+                        })
+                    }
+                    Err(e) {
+                        append(mut &nextServers, ConnectedServer{
+                            name: srv.name.clone(),
+                            digest: dig,
+                            client: None,
+                            tools: [],
+                            dirty: false,
+                            err: e.toStr(),
+                        })
+                    }
+                }
+            }
+            var notify: []task.Promise[int] = []
+            m.sh.with(fn(st: mut &McpState) {
+                if st.stopped {
+                    for cs in replace(mut &nextServers, []) {
+                        match cs.client {
+                            Some(c) { c.share().close() }
+                            None {}
+                        }
+                    }
+                    while len(st.waiters) > 0 { append(mut &notify, pop(mut &st.waiters).p) }
+                    return
+                }
+                st.servers = replace(mut &nextServers, [])
+                if targetGen > st.syncedGen { st.syncedGen = targetGen }
+                var keep: []SyncWaiter = []
+                while len(st.waiters) > 0 {
+                    let w = pop(mut &st.waiters)
+                    if w.gen <= st.syncedGen { append(mut &notify, w.p) }
+                    else { append(mut &keep, w) }
+                }
+                st.waiters = keep
+            })
+            for p in notify { p.complete(0) }
+        }
+        var leftovers: []lxa_mcp.Client = []
+        m.sh.with(fn(st: mut &McpState) {
+            while len(st.servers) > 0 {
+                let cs = pop(mut &st.servers)
+                match cs.client {
+                    Some(c) { append(mut &leftovers, c) }
+                    None {}
+                }
+            }
+        })
+        for c in leftovers { c.close() }
+    })
+    return 0
+}
+
+pub fn (m: &McpManager) tools(): []ToolEntry {
+    var out: []ToolEntry = []
+    m.sh.with(fn(st: mut &McpState) {
+        for cs in &st.servers {
+            if len(cs.err) > 0 { continue }
+            for t in &cs.tools { append(mut &out, t.clone()) }
+        }
+    })
+    collections.sortBy(mut &out, fn(a: &ToolEntry, b: &ToolEntry): int {
+        if a.name < b.name { return -1 }
+        if a.name > b.name { return 1 }
+        return 0
+    })
+    return out
+}
+
+pub fn (m: &McpManager) statuses(configured: &[]lxa_config.McpServer): []ServerStatus {
+    var out: []ServerStatus = []
+    m.sh.with(fn(st: mut &McpState) {
+        for srv in configured {
+            var found = false
+            for cs in &st.servers {
+                if cs.name == srv.name {
+                    found = true
+                    append(mut &out, ServerStatus{
+                        name: srv.name.clone(),
+                        enabled: srv.enabled,
+                        connected: len(cs.err) == 0,
+                        tools: len(cs.tools),
+                        err: cs.err.clone(),
+                    })
+                    break
+                }
+            }
+            if !found {
+                append(mut &out, ServerStatus{
+                    name: srv.name.clone(),
+                    enabled: srv.enabled,
+                    connected: false,
+                    tools: 0,
+                    err: if !srv.enabled { "disabled" } else { "not connected yet" },
+                })
+            }
+        }
+    })
+    return out
+}
+
+pub fn (m: &McpManager) hasTool(name: &str): bool {
+    var ok = false
+    m.sh.with(fn(st: mut &McpState) {
+        for cs in &st.servers {
+            if len(cs.err) > 0 { continue }
+            for t in &cs.tools { if t.name == name { ok = true } }
+        }
+    })
+    return ok
+}
+
+pub fn (m: &McpManager) call(name: &str, args: &json.Json, timeoutMs: int): lxa_tools.Out {
+    var clientOpt: Option[lxa_mcp.Client] = None
+    var raw = ""
+    m.sh.with(fn(st: mut &McpState) {
+        for cs in &st.servers {
+            if len(cs.err) > 0 || cs.client.isNone() { continue }
+            for t in &cs.tools {
+                if t.name == name {
+                    match &cs.client {
+                        Some(cl) { clientOpt = Some(cl.share()) }
+                        None {}
+                    }
+                    raw = t.rawName.clone()
+                    return
+                }
+            }
+        }
+    })
+    let client = match clientOpt {
+        Some(c) { c }
+        None { return lxa_tools.fail($"MCP tool {name} is not available right now") }
+    }
+    let res = if timeoutMs > 0 { client.callToolWithTimeout(&raw, args, timeoutMs) }
+        else { client.callTool(&raw, args) }
+    match res {
+        Ok(cr) {
+            var txt = cr.text()
+            if len(txt) == 0 {
+                match &cr.structured {
+                    Some(sj) { txt = json.write(sj, &json.compact()) }
+                    None {}
+                }
+            }
+            if len(txt) == 0 { txt = "(no output)" }
+            if cr.isError { return lxa_tools.fail(txt) }
+            var cap = lxa_tools.newCapture()
+            cap.add(&txt)
+            return cap.finish()
+        }
+        Err(e) { return lxa_tools.fail($"MCP error calling {name}: " + e.toStr()) }
+    }
+}
+
+// ---- gateway tool specs (tool_search + mcp_invoke)
+
+pub const TOOL_SEARCH_NAME = "tool_search"
+pub const MCP_INVOKE_NAME = "mcp_invoke"
+
+pub fn gatewaySpecs(): []lxa_core.ToolSpec {
+    var tsProps = json.object()
+    tsProps.set("query", json.object().with("type", json.string("string")).with("description",
+        json.string("BM25 keywords, \"mcp__<server>\" to list a server, or \"select:name1,name2\" for exact lookup.")))
+    tsProps.set("regex", json.object().with("type", json.string("string")).with("description",
+        json.string("Case-insensitive RE2 regex over tool name, server, description, and schema.")))
+    tsProps.set("server", json.object().with("type", json.string("string")).with("description",
+        json.string("Filter to tools from this MCP server name.")))
+    tsProps.set("limit", json.object().with("type", json.string("integer")).with("description",
+        json.string("Maximum results to return (default 8, max 20).")))
+    var tsObj = json.object()
+    tsObj.set("type", json.string("object"))
+    tsObj.set("properties", tsProps)
+    tsObj.set("additionalProperties", json.boolean(false))
+    let tsSchema = tsObj.toStr()
+
+    var miProps = json.object()
+    miProps.set("tool_name", json.object().with("type", json.string("string")).with("description",
+        json.string("Exact MCP tool name returned by tool_search or listed in the catalog.")))
+    miProps.set("arguments", json.object().with("type", json.string("object")).with("description",
+        json.string("JSON arguments object matching the tool's input_schema.")))
+    var miObj = json.object()
+    miObj.set("type", json.string("object"))
+    miObj.set("properties", miProps)
+    miObj.set("required", json.arrayOfStrings(&["tool_name"]))
+    miObj.set("additionalProperties", json.boolean(false))
+    let miSchema = miObj.toStr()
+
+    return [
+        lxa_core.ToolSpec{
+            name: TOOL_SEARCH_NAME,
+            description: "Discover deferred or newly added MCP tools by keyword (BM25), regex, server name, or select:<name>. Returns full tool schemas; call discovered tools via mcp_invoke.",
+            schema: tsSchema,
+        },
+        lxa_core.ToolSpec{
+            name: MCP_INVOKE_NAME,
+            description: "Invoke a deferred or newly added MCP tool by its exact tool_name with JSON arguments.",
+            schema: miSchema,
+        },
+    ]
+}
+
+// ---- BM25 + regex + select tool_search
+
+fn tokenize(s: &str): []str {
+    var out: []str = []
+    var cur = ""
+    let low = strings.toLowerAscii(s)
+    for i in 0..len(low) {
+        let b = low[i]
+        let alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if alnum {
+            cur.addByte(b)
+        } else if len(cur) > 0 {
+            append(mut &out, cur)
+            cur = ""
+        }
+    }
+    if len(cur) > 0 { append(mut &out, cur) }
+    return out
+}
+
+fn uniqTokens(xs: &[]str): []str {
+    var seen: FastMap[str, bool] = newFastMap()
+    var out: []str = []
+    for x in xs {
+        if !seen.has(x) {
+            seen.put(x.clone(), true)
+            append(mut &out, x.clone())
+        }
+    }
+    return out
+}
+
+fn toolResultJson(matches: &[]ToolEntry, total: int): str {
+    var arr: []json.Json = []
+    for e in matches {
+        let schemaJ = json.parse(&e.schema).unwrapOr(json.object())
+        var item = json.object()
+        item.set("name", json.string(&e.name))
+        item.set("server", json.string(&e.server))
+        item.set("description", json.string(&e.description))
+        item.set("input_schema", schemaJ)
+        append(mut &arr, item)
+    }
+    var root = json.object()
+    root.set("total", json.integer(total))
+    root.set("matches", json.arrayOf(arr))
+    return root.toStr()
+}
+
+pub fn searchTools(entries: &[]ToolEntry, args: &json.Json): lxa_tools.Out {
+    let query = strings.trim(&lxa_tools.argStr(args, "query"))
+    let pat = strings.trim(&lxa_tools.argStr(args, "regex"))
+    var server = strings.trim(&lxa_tools.argStr(args, "server"))
+    var limit = lxa_tools.argInt(args, "limit", DEFAULT_SEARCH_LIMIT)
+    if limit <= 0 { limit = DEFAULT_SEARCH_LIMIT }
+    if limit > MAX_SEARCH_LIMIT { limit = MAX_SEARCH_LIMIT }
+
+    if len(query) == 0 && len(pat) == 0 && len(server) == 0 {
+        return lxa_tools.fail("Provide at least one of query, regex, or server.")
+    }
+
+    // Exact select:<name1>,<name2>
+    if strings.startsWith(&query, "select:") {
+        let wantRaw = strings.split(query[7..], ",")
+        var hits: []ToolEntry = []
+        for w in wantRaw {
+            let wn = strings.trim(w)
+            if len(wn) == 0 { continue }
+            for e in entries {
+                if e.name == wn || e.rawName == wn {
+                    append(mut &hits, e.clone())
+                    break
+                }
+            }
+        }
+        return lxa_tools.ok(toolResultJson(&hits, len(hits)))
+    }
+
+    // Shorthand "mcp__<server>"
+    var qText = query.clone()
+    if strings.startsWith(&qText, "mcp__") && len(server) == 0 {
+        server = qText[5..].clone()
+        qText = ""
+    }
+
+    var rxOpt: Option[regex.Regex] = None
+    if len(pat) > 0 {
+        match regex.compile(&("(?i)" + pat)) {
+            Ok(rx) { rxOpt = Some(rx) }
+            Err(e) { return lxa_tools.fail("Invalid regex: " + e.toStr()) }
+        }
+    }
+
+    // Filter by server & regex first.
+    var pool: []ToolEntry = []
+    for e in entries {
+        if len(server) > 0 && e.server != server && lxa_mcp.sanitizeName(&e.server) != server { continue }
+        match &rxOpt {
+            Some(rx) {
+                let hay = e.name + "\n" + e.server + "\n" + e.description + "\n" + e.schema
+                if !rx.isMatch(&hay) { continue }
+            }
+            None {}
+        }
+        append(mut &pool, e.clone())
+    }
+
+    if len(qText) == 0 {
+        let total = len(pool)
+        var sliced: []ToolEntry = []
+        for i in 0..min(total, limit) { append(mut &sliced, pool[i].clone()) }
+        return lxa_tools.ok(toolResultJson(&sliced, total))
+    }
+
+    let qToks = uniqTokens(&tokenize(&qText))
+    if len(qToks) == 0 {
+        let total = len(pool)
+        var sliced: []ToolEntry = []
+        for i in 0..min(total, limit) { append(mut &sliced, pool[i].clone()) }
+        return lxa_tools.ok(toolResultJson(&sliced, total))
+    }
+
+    // BM25 over pool (weighted 3x for name/server tokens).
+    let nDocs = len(pool)
+    if nDocs == 0 { return lxa_tools.ok(toolResultJson(&[], 0)) }
+    var docTokens: [][]str = []
+    var docLens: []int = []
+    var totalLen = 0
+    for e in &pool {
+        let nameToks = tokenize(&(e.name + " " + e.rawName + " " + e.server))
+        let bodyToks = tokenize(&(e.description + " " + e.schema))
+        var all: []str = []
+        for _k in 0..3 { for t in &nameToks { append(mut &all, t.clone()) } }
+        for t in &bodyToks { append(mut &all, t.clone()) }
+        totalLen += len(all)
+        append(mut &docLens, len(all))
+        append(mut &docTokens, all)
+    }
+    let avgDl = if nDocs > 0 { float(totalLen) / float(nDocs) } else { 1.0f }
+
+    var df: FastMap[str, int] = newFastMap()
+    for d in &docTokens {
+        for ut in uniqTokens(d) {
+            df.put(ut.clone(), df.getOr(&ut, 0) + 1)
+        }
+    }
+
+    let k1 = 1.2f
+    let b = 0.75f
+    var scored: []ScoredEntry = []
+    for i in 0..nDocs {
+        var tf: FastMap[str, int] = newFastMap()
+        for t in &docTokens[i] { tf.put(t.clone(), tf.getOr(t, 0) + 1) }
+        var score = 0.0f
+        let dl = float(docLens[i])
+        for qt in &qToks {
+            let f = tf.getOr(qt, 0)
+            if f <= 0 { continue }
+            let dfq = float(df.getOr(qt, 0))
+            let idf = (((float(nDocs) - dfq + 0.5f) / (dfq + 0.5f)) + 1.0f).ln()
+            let num = float(f) * (k1 + 1.0f)
+            let den = float(f) + k1 * (1.0f - b + b * (dl / avgDl))
+            score += idf * (num / den)
+        }
+        if score > 0.0f {
+            append(mut &scored, ScoredEntry{idx: i, score: score})
+        }
+    }
+    collections.sortBy(mut &scored, fn(sa: &ScoredEntry, sb: &ScoredEntry): int {
+        if sa.score > sb.score { return -1 }
+        if sa.score < sb.score { return 1 }
+        if sa.idx < sb.idx { return -1 }
+        if sa.idx > sb.idx { return 1 }
+        return 0
+    })
+    var hits: []ToolEntry = []
+    for i in 0..min(len(scored), limit) {
+        append(mut &hits, pool[scored[i].idx].clone())
+    }
+    return lxa_tools.ok(toolResultJson(&hits, len(scored)))
+}
+
+type ScoredEntry = record {
+    idx: int
+    score: float
+}
+
+// ---- Window Freeze (per agent, per compaction segment)
+
+pub type WindowPlan = record {
+    pub active: bool
+    pub deferred: bool
+    pub specs: []lxa_core.ToolSpec      // frozen MCP specs (inline MCP + gateways when active)
+    pub frozenNames: []str              // inline MCP tool names frozen in this window
+    pub notice: str                     // one-time <mcp-catalog> or <tool-availability-update> to append
+}
+
+type FrozenEntry = record {
+    name: str
+    server: str
+    desc: str
+    schema: str
+    sig: str
+}
+
+type FrozenWindow = record {
+    deferred: bool
+    inline: []FrozenEntry
+    all: []FrozenEntry      // every MCP tool known at window start (name, server, sig)
+    catalog: str
+    toldAdded: []str
+    toldRemoved: []str
+    toldChanged: []str
+}
+
+fn schemaBudget(context: int): int {
+    if context <= 0 { return 32000 }
+    let share = (context * 4 * 15) / 100
+    return min(INLINE_MAX_SCHEMA_BYTES, share)
+}
+
+fn buildCatalog(entries: &[]ToolEntry): str {
+    if len(entries) == 0 { return "" }
+    var servers: []str = []
+    for e in entries {
+        var seen = false
+        for s in &servers { if s == e.server { seen = true } }
+        if !seen { append(mut &servers, e.server.clone()) }
+    }
+    var out = "<mcp-catalog>\nMCP tools are deferred for context efficiency. Use tool_search to load schemas and mcp_invoke to call them.\n"
+    for s in &servers {
+        var names: []str = []
+        for e in entries { if e.server == s { append(mut &names, e.name.clone()) } }
+        let full = $"- {s} ({len(names)} tools): " + strings.join(&viewsOf(&names), ", ") + "\n"
+        let compact = $"- {s} ({len(names)} tools)\n"
+        if len(out) + len(full) <= CATALOG_MAX_BYTES {
+            out += full
+        } else if len(out) + len(compact) <= CATALOG_MAX_BYTES {
+            out += compact
+        }
+    }
+    out += "</mcp-catalog>"
+    return out
+}
+
+fn encodeWindow(w: &FrozenWindow): str {
+    var inlineArr: []json.Json = []
+    for e in &w.inline {
+        var obj = json.object()
+        obj.set("name", json.string(&e.name))
+        obj.set("server", json.string(&e.server))
+        obj.set("desc", json.string(&e.desc))
+        obj.set("schema", json.string(&e.schema))
+        obj.set("sig", json.string(&e.sig))
+        append(mut &inlineArr, obj)
+    }
+    var allArr: []json.Json = []
+    for e in &w.all {
+        var obj = json.object()
+        obj.set("name", json.string(&e.name))
+        obj.set("server", json.string(&e.server))
+        obj.set("sig", json.string(&e.sig))
+        append(mut &allArr, obj)
+    }
+    var root = json.object()
+    root.set("deferred", json.boolean(w.deferred))
+    root.set("inline", json.arrayOf(inlineArr))
+    root.set("all", json.arrayOf(allArr))
+    root.set("catalog", json.string(&w.catalog))
+    root.set("told_added", json.arrayOfStrings(&w.toldAdded))
+    root.set("told_removed", json.arrayOfStrings(&w.toldRemoved))
+    root.set("told_changed", json.arrayOfStrings(&w.toldChanged))
+    return root.toStr()
+}
+
+fn decodeStrArr(j: &json.Json, key: &str): []str {
+    var out: []str = []
+    match j.get(key) {
+        Some(a) { for x in a.items() { append(mut &out, x.asStr().unwrapOr("")) } }
+        None {}
+    }
+    return out
+}
+
+fn decodeWindow(raw: &str): Option[FrozenWindow] {
+    let j = match json.parse(raw) {
+        Ok(j) { j }
+        Err(_) { return None }
+    }
+    if !j.isObject() { return None }
+    let deferred = lxa_tools.argBool(&j, "deferred")
+    var inline: []FrozenEntry = []
+    match j.get("inline") {
+        Some(arr) {
+            for x in arr.items() {
+                append(mut &inline, FrozenEntry{
+                    name: lxa_tools.argStr(&x, "name"),
+                    server: lxa_tools.argStr(&x, "server"),
+                    desc: lxa_tools.argStr(&x, "desc"),
+                    schema: lxa_tools.argStr(&x, "schema"),
+                    sig: lxa_tools.argStr(&x, "sig"),
+                })
+            }
+        }
+        None {}
+    }
+    var all: []FrozenEntry = []
+    match j.get("all") {
+        Some(arr) {
+            for x in arr.items() {
+                append(mut &all, FrozenEntry{
+                    name: lxa_tools.argStr(&x, "name"),
+                    server: lxa_tools.argStr(&x, "server"),
+                    desc: "",
+                    schema: "",
+                    sig: lxa_tools.argStr(&x, "sig"),
+                })
+            }
+        }
+        None {}
+    }
+    return Some(FrozenWindow{
+        deferred: deferred,
+        inline: inline,
+        all: all,
+        catalog: lxa_tools.argStr(&j, "catalog"),
+        toldAdded: decodeStrArr(&j, "told_added"),
+        toldRemoved: decodeStrArr(&j, "told_removed"),
+        toldChanged: decodeStrArr(&j, "told_changed"),
+    })
+}
+
+fn sameStrs(a: &[]str, b: &[]str): bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn specsOfWindow(w: &FrozenWindow): WindowPlan {
+    var specs: []lxa_core.ToolSpec = []
+    var names: []str = []
+    for e in &w.inline {
+        append(mut &specs, lxa_core.ToolSpec{name: e.name.clone(), description: e.desc.clone(), schema: e.schema.clone()})
+        append(mut &names, e.name.clone())
+    }
+    for g in gatewaySpecs() { append(mut &specs, g) }
+    return WindowPlan{active: true, deferred: w.deferred, specs: specs, frozenNames: names, notice: ""}
+}
+
+// Plans (or restores) the frozen MCP tool window for `(agent, segment)`.
+// Returns active: false when no MCP servers are configured and no window exists.
+pub fn planWindow(st: &lxa_store.Store, m: &McpManager, servers: &[]lxa_config.McpServer, agent: int, segment: int, context: int): WindowPlan {
+    let key = $"{agent}:{segment}"
+    let existing = st.setting(WINDOW_SCOPE, &key).unwrapOr(None)
+    let enabled = hasEnabled(servers)
+    if existing.isNone() && !enabled {
+        return WindowPlan{active: false, deferred: false, specs: [], frozenNames: [], notice: ""}
+    }
+    let live = m.tools()
+    match existing {
+        None {
+            var totalBytes = 0
+            for e in &live { totalBytes += len(e.description) + len(e.schema) + len(e.name) + 16 }
+            let defer = len(live) > INLINE_MAX_TOOLS || totalBytes > schemaBudget(context)
+            var inline: []FrozenEntry = []
+            if !defer {
+                for e in &live {
+                    append(mut &inline, FrozenEntry{
+                        name: e.name.clone(),
+                        server: e.server.clone(),
+                        desc: e.description.clone(),
+                        schema: e.schema.clone(),
+                        sig: e.sig.clone(),
+                    })
+                }
+            }
+            var all: []FrozenEntry = []
+            for e in &live {
+                append(mut &all, FrozenEntry{
+                    name: e.name.clone(),
+                    server: e.server.clone(),
+                    desc: "",
+                    schema: "",
+                    sig: e.sig.clone(),
+                })
+            }
+            let cat = if defer { buildCatalog(&live) } else { "" }
+            let fw = FrozenWindow{
+                deferred: defer,
+                inline: inline,
+                all: all,
+                catalog: cat.clone(),
+                toldAdded: [],
+                toldRemoved: [],
+                toldChanged: [],
+            }
+            let _ws = st.setSetting(WINDOW_SCOPE, &key, &encodeWindow(&fw))
+            var plan = specsOfWindow(&fw)
+            plan.notice = cat
+            return plan
+        }
+        Some(raw) {
+            var fw = match decodeWindow(&raw) {
+                Some(w) { w }
+                None { return WindowPlan{active: false, deferred: false, specs: [], frozenNames: [], notice: ""} }
+            }
+            // Compute diff between live tools and the frozen window's baseline.
+            var added: []str = []
+            var removed: []str = []
+            var changed: []str = []
+            for e in &live {
+                var found = false
+                var foundSig = ""
+                for fe in &fw.all {
+                    if fe.name == e.name {
+                        found = true
+                        foundSig = fe.sig.clone()
+                        break
+                    }
+                }
+                if !found { append(mut &added, e.name.clone()) }
+                else if foundSig != e.sig { append(mut &changed, e.name.clone()) }
+            }
+            for fe in &fw.all {
+                var still = false
+                for e in &live { if e.name == fe.name { still = true } }
+                if !still { append(mut &removed, fe.name.clone()) }
+            }
+            var plan = specsOfWindow(&fw)
+            if !sameStrs(&added, &fw.toldAdded) || !sameStrs(&removed, &fw.toldRemoved) || !sameStrs(&changed, &fw.toldChanged) {
+                var msg = "<tool-availability-update>\n"
+                if len(added) > 0 {
+                    msg += "Added MCP tools (searchable with tool_search, callable via mcp_invoke): " +
+                        strings.join(&viewsOf(&added), ", ") + "\n"
+                }
+                if len(removed) > 0 {
+                    msg += "Unavailable MCP tools: " + strings.join(&viewsOf(&removed), ", ") + "\n"
+                }
+                if len(changed) > 0 {
+                    msg += "Changed MCP tool schemas (reload with tool_search before calling via mcp_invoke): " +
+                        strings.join(&viewsOf(&changed), ", ") + "\n"
+                }
+                if len(added) == 0 && len(removed) == 0 && len(changed) == 0 {
+                    msg += "All MCP tools now match the window's original catalog.\n"
+                }
+                msg += "</tool-availability-update>"
+                fw.toldAdded = added
+                fw.toldRemoved = removed
+                fw.toldChanged = changed
+                let _ws = st.setSetting(WINDOW_SCOPE, &key, &encodeWindow(&fw))
+                plan.notice = msg
+            }
+            return plan
+        }
+    }
+}
+
+pub fn windowActive(st: &lxa_store.Store, agent: int, segment: int): bool {
+    let key = $"{agent}:{segment}"
+    return st.setting(WINDOW_SCOPE, &key).unwrapOr(None).isSome()
+}
+
+pub fn windowHasInlineDb(db: &sqlite.Db, agent: int, segment: int, name: &str): bool {
+    let key = $"{agent}:{segment}"
+    let raw = match lxa_store.settingDb(db, WINDOW_SCOPE, &key).unwrapOr(None) {
+        Some(s) { s }
+        None { return false }
+    }
+    let fw = match decodeWindow(&raw) {
+        Some(w) { w }
+        None { return false }
+    }
+    for e in &fw.inline { if e.name == name { return true } }
+    return false
+}
+
+pub fn windowHasInline(st: &lxa_store.Store, agent: int, segment: int, name: &str): bool {
+    return st.use(fn(db: &sqlite.Db): Result[bool, lxa_store.Error] {
+        return Ok(windowHasInlineDb(db, agent, segment, name))
+    }).unwrapOr(false)
+}
+
+fn viewsOf(xs: &[]str): []&str {
+    var out: []&str = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
