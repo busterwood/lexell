@@ -1217,6 +1217,113 @@ fn main() {{
         out_w, err_w = run_sqlsh(exe, ["--watch", "0.01", "--count", "3", "-F", "csv", "-c", "SELECT sample_no FROM watch_loadavg(0, 1)"])
         assert out_w.count("-- watch #") == 3, (out_w, err_w)
 
+        # 14. Linux inotify streaming TVF (fs.watch / watch_fs / inotify) + MATCH_RECOGNIZE
+        import threading
+
+        # 14a. Timeout with no events + custom event filter
+        empty_watch = os.path.join(tmp, "ino_empty")
+        os.makedirs(empty_watch)
+        r_ino_empty = run_json(exe, f"FROM fs.watch('{empty_watch}', 0.08, 0, 'create,delete') SELECT seq, event")
+        assert r_ino_empty == [], r_ino_empty
+
+        # 14b. Full lifecycle: CREATE, MODIFY, CLOSE_WRITE, MOVED_FROM/MOVED_TO (cookie), auto-watch subdir, DELETE
+        ino_dir = os.path.join(tmp, "ino_live")
+        os.makedirs(ino_dir)
+
+        def drive_fs_events():
+            pytime.sleep(0.12)
+            p_a = os.path.join(ino_dir, "a.txt")
+            p_b = os.path.join(ino_dir, "b.txt")
+            with open(p_a, "w") as fh:
+                fh.write("hello inotify\n")
+            os.rename(p_a, p_b)
+            sub = os.path.join(ino_dir, "sub")
+            os.makedirs(sub)
+            pytime.sleep(0.08)
+            with open(os.path.join(sub, "nested.txt"), "w") as fh:
+                fh.write("nested\n")
+            os.unlink(p_b)
+
+        th = threading.Thread(target=drive_fs_events, daemon=True)
+        th.start()
+        r_ino = run_json(
+            exe,
+            f"FROM inotify('{ino_dir}', 0.7, 3) SELECT seq, event, events, name, path, is_dir, cookie ORDER BY seq",
+        )
+        th.join(timeout=2.0)
+        ev_pairs = [(r["event"], r["name"]) for r in r_ino]
+        assert ("CREATE", "a.txt") in ev_pairs, ev_pairs
+        assert ("MODIFY", "a.txt") in ev_pairs, ev_pairs
+        assert ("CLOSE_WRITE", "a.txt") in ev_pairs, ev_pairs
+        assert ("DELETE", "b.txt") in ev_pairs, ev_pairs
+        mf = [r for r in r_ino if r["event"] == "MOVED_FROM" and r["name"] == "a.txt"]
+        mt = [r for r in r_ino if r["event"] == "MOVED_TO" and r["name"] == "b.txt"]
+        assert len(mf) == 1 and len(mt) == 1 and mf[0]["cookie"] > 0 and mf[0]["cookie"] == mt[0]["cookie"], (mf, mt)
+        sub_create = [r for r in r_ino if r["event"] == "CREATE" and r["name"] == "sub" and r["is_dir"] is True]
+        assert len(sub_create) == 1, r_ino
+        nested_create = [r for r in r_ino if r["event"] == "CREATE" and r["name"] == "nested.txt"]
+        assert len(nested_create) == 1 and nested_create[0]["path"].endswith("/sub/nested.txt"), r_ino
+
+        # 14c. Unbounded inotify stream stops immediately on LIMIT
+        ino_lim = os.path.join(tmp, "ino_lim")
+        os.makedirs(ino_lim)
+
+        def drive_lim_events():
+            pytime.sleep(0.10)
+            with open(os.path.join(ino_lim, "x1.txt"), "w") as fh:
+                fh.write("1")
+            with open(os.path.join(ino_lim, "x2.txt"), "w") as fh:
+                fh.write("2")
+
+        th2 = threading.Thread(target=drive_lim_events, daemon=True)
+        th2.start()
+        t_lim = pytime.monotonic()
+        r_ino_lim = run_json(
+            exe,
+            f"FROM watch_fs('{ino_lim}') WHERE event = 'CREATE' LIMIT 2 SELECT event, name",
+        )
+        dt_lim = pytime.monotonic() - t_lim
+        th2.join(timeout=2.0)
+        assert r_ino_lim == [{"event": "CREATE", "name": "x1.txt"}, {"event": "CREATE", "name": "x2.txt"}], r_ino_lim
+        assert dt_lim < 1.5, f"unbounded watch_fs with LIMIT 2 took too long: {dt_lim}"
+
+        # 14d. MATCH_RECOGNIZE directly over live inotify events (correlating atomic rename by cookie)
+        ino_mr = os.path.join(tmp, "ino_mr")
+        os.makedirs(ino_mr)
+
+        def drive_atomic_save():
+            pytime.sleep(0.12)
+            tmp_p = os.path.join(ino_mr, "config.tmp")
+            dst_p = os.path.join(ino_mr, "config.yaml")
+            with open(tmp_p, "w") as fh:
+                fh.write("mode: fast\n")
+            os.rename(tmp_p, dst_p)
+
+        th3 = threading.Thread(target=drive_atomic_save, daemon=True)
+        th3.start()
+        r_ino_mr = run_json(
+            exe,
+            f"""
+            SELECT * FROM inotify('{ino_mr}', 0.6) MATCH_RECOGNIZE (
+                ORDER BY seq
+                MEASURES
+                    FIRST(MF.name) AS src_name,
+                    LAST(MT.name) AS dst_name,
+                    FIRST(MF.cookie) AS rename_cookie,
+                    MATCH_NUMBER() AS mno
+                ONE ROW PER MATCH
+                PATTERN (MF MT)
+                DEFINE
+                    MF AS event = 'MOVED_FROM' AND cookie > 0,
+                    MT AS event = 'MOVED_TO' AND cookie = MF.cookie
+            )
+            """,
+        )
+        th3.join(timeout=2.0)
+        assert len(r_ino_mr) == 1, r_ino_mr
+        assert r_ino_mr[0]["src_name"] == "config.tmp" and r_ino_mr[0]["dst_name"] == "config.yaml", r_ino_mr
+        assert r_ino_mr[0]["rename_cookie"] > 0 and r_ino_mr[0]["mno"] == 1, r_ino_mr
+
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0
 

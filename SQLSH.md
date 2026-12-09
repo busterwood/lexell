@@ -6,7 +6,7 @@
 
 * **In-process, no daemon.** Runs directly in your terminal with `cd`, `pwd`, `!cmd`, and sub-10 ms startup; queries execute in memory over typed values (`int`, `float`, `bool`, `text`, `NULL`).
 * **`FROM`-first and flexible `SELECT`.** Put `SELECT` at the start (classic SQL), in the middle (`FROM ... SELECT ... WHERE ...`), at the end (`FROM ... WHERE ... ORDER BY ... LIMIT ... SELECT ...`), or omit `SELECT` completely for `SELECT *`.
-* **Built-in Linux & file sources.** Query `/proc` (`processes`, `threads`, `open_files`, `env`, `meminfo`, `cpu_stat`, `loadavg`, `mounts`, `sockets`), **volatile time-series `/proc` snapshot streams** (`watch(src, sec [, count])`, `watch_processes`, `watch_meminfo`, `watch_cpu_stat`, `watch_loadavg`, `watch_sockets`), `/etc` (`users`, `groups`), `generate_series`, directory walks (`ls`, `files`), file contents (`lines`, `grep`, `read_text`, `read_csv`, `read_json`, `read_jsonl`), `exec(cmd)`, and `stdin()`.
+* **Built-in Linux & file sources.** Query `/proc` (`processes`, `threads`, `open_files`, `env`, `meminfo`, `cpu_stat`, `loadavg`, `mounts`, `sockets`), **volatile time-series `/proc` snapshot streams** (`watch(src, sec [, count])`, `watch_processes`, `watch_meminfo`, `watch_cpu_stat`, `watch_loadavg`, `watch_sockets`), **live Linux `inotify` filesystem event streams** (`fs.watch` / `watch_fs` / `inotify`), `/etc` (`users`, `groups`), `generate_series`, directory walks (`ls`, `files`), file contents (`lines`, `grep`, `read_text`, `read_csv`, `read_json`, `read_jsonl`), `exec(cmd)`, and `stdin()`.
 * **Composable analytical SQL & pattern matching.** Supports `WITH` / `WITH RECURSIVE` CTEs, `LET` session tables, `INNER` / `LEFT` / `CROSS` joins, correlated lateral functions (`JOIN open_files(p.pid)`), **SQL:2016 `MATCH_RECOGNIZE` row pattern recognition** (`PARTITION BY`, `ORDER BY`, `MEASURES`, `ONE ROW`/`ALL ROWS PER MATCH`, `AFTER MATCH SKIP`, `PERMUTE`, `{- -}`, `SUBSET`, `PREV`/`NEXT`/`FIRST`/`LAST`/`CLASSIFIER()`/`MATCH_NUMBER()`/`RUNNING`/`FINAL`), window functions (`OVER`, `WINDOW`, `QUALIFY`), `FILTER (WHERE ...)`, `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS` / `GROUPING()`, `DISTINCT ON (...)`, `UNION` / `INTERSECT` / `EXCEPT [ALL]`, subqueries (`IN`, `EXISTS`, scalar), regex (`~`, `~*`), and Unicode visual/stat helpers (`sparkline()`, `bar()`, `median()`, `percentile_cont()`, `stddev()`, `variance()`).
 
 ---
@@ -143,6 +143,7 @@ Unqualified aliases (`processes`, `ls`, `files`, `grep`, `lines`, `sockets`, `me
 | `fs.read_csv(path [, delim])` (`read_csv`) | *header columns* | CSV / `.tsv` parsed via header row |
 | `fs.read_json(path)` (`read_json`) | *inferred keys* | JSON object or array of objects |
 | `fs.read_jsonl(path)` (`read_jsonl`) | *inferred keys* | Newline-delimited JSON |
+| `fs.watch([path [, duration_sec [, max_depth [, events]]]])` (`watch_fs`, `inotify`) | `seq, elapsed_ms, ts, event, events, path, dir, name, is_dir, cookie, wd, mask` | Live Linux `inotify` stream (recursive up to `max_depth`, auto-watches new subdirs, lazy on `LIMIT`) |
 | `sh.exec(cmd)` (`exec`) | `line_no, line` | Stdout lines from `/bin/sh -c cmd` |
 | `sh.stdin()` (`stdin`) | `line_no, line` | Lines from piped standard input |
 | `json_each(doc)` / `json_each_text(doc)` | `key, value` | Expand top-level JSON object (`jsonb_each*` aliases supported) |
@@ -199,9 +200,9 @@ SELECT f.name AS file,
        r.content::jsonb -> 'customer' ->> 'tier' AS tier;
 ```
 
-### `MATCH_RECOGNIZE` row pattern recognition & volatile `/proc` streams
+### `MATCH_RECOGNIZE` row pattern recognition, volatile `/proc` & `inotify` streams
 
-`sqlsh` includes an explicit-stack NFA `MATCH_RECOGNIZE` engine (`sqlsh_match`) that works over static tables, CSV/JSON files, AND periodic volatile `watch_*` `/proc` streams:
+`sqlsh` includes an explicit-stack NFA `MATCH_RECOGNIZE` engine (`sqlsh_match`) that works over static tables, CSV/JSON files, periodic volatile `watch_*` `/proc` streams, AND live Linux `inotify` (`fs.watch` / `watch_fs`) filesystem streams:
 
 * **Full pattern algebra:** concatenation, alternation (`|`), anchors (`^`, `$`), `PERMUTE(A, B, ...)`, `{- ... -}` exclusions, greedy and reluctant quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`, `{,m}`, `*?`, `+?`, `??`, `{...}?`).
 * **Clauses:** `PARTITION BY`, `ORDER BY`, `MEASURES` (with `RUNNING` / `FINAL`), `ONE ROW PER MATCH`, `ALL ROWS PER MATCH [SHOW EMPTY MATCHES | OMIT EMPTY MATCHES | WITH UNMATCHED ROWS]`, `AFTER MATCH SKIP (PAST LAST ROW | TO NEXT ROW | TO [FIRST | LAST] var)`, `SUBSET`, and `DEFINE`.
@@ -224,6 +225,20 @@ FROM watch_processes(0.5, 10) MATCH_RECOGNIZE (
     DEFINE GROW AS GROW.rss_bytes > PREV(GROW.rss_bytes)
 )
 WHERE end_rss > start_rss;
+
+-- Watch a directory via Linux inotify for 10s and detect atomic editor renames by cookie
+SELECT * FROM inotify('.', 10) MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES
+        FIRST(MF.path) AS from_path,
+        LAST(MT.path) AS to_path,
+        FIRST(MF.cookie) AS rename_cookie
+    ONE ROW PER MATCH
+    PATTERN (MF MT)
+    DEFINE
+        MF AS event = 'MOVED_FROM' AND cookie > 0,
+        MT AS event = 'MOVED_TO' AND cookie = MF.cookie
+);
 ```
 
 ### Window functions, `QUALIFY`, `ROLLUP`/`CUBE`, and set operations

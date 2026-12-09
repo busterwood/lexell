@@ -1,0 +1,409 @@
+// sqlsh_inotify: native Linux inotify streaming data source for sqlsh.
+//
+// Reads kernel `struct inotify_event` records lazily using non-blocking
+// inotify_init1 + io.poll, recursively watches subdirectories up to max_depth
+// (including newly created/moved-in directories), correlates MOVED_FROM/MOVED_TO
+// via cookie, and closes the kernel descriptor automatically on Drop.
+
+import "fs"
+import "io"
+import "paths"
+import "strings"
+import "time"
+import "./sqlsh_ast"
+
+type Val = sqlsh_ast.Val
+
+extern "c" fn inotifyInit(flags: i32): i32 as "inotify_init1"
+extern "c" fn inotifyAdd(fd: i32, path: &str, mask: u32): i32 as "inotify_add_watch"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cErrno(): int as "lxl_errno"
+extern "c" fn sysRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+
+const IN_NONBLOCK = 2048
+const IN_CLOEXEC = 524288
+
+pub const IN_ACCESS = 1
+pub const IN_MODIFY = 2
+pub const IN_ATTRIB = 4
+pub const IN_CLOSE_WRITE = 8
+pub const IN_CLOSE_NOWRITE = 16
+pub const IN_OPEN = 32
+pub const IN_MOVED_FROM = 64
+pub const IN_MOVED_TO = 128
+pub const IN_CREATE = 256
+pub const IN_DELETE = 512
+pub const IN_DELETE_SELF = 1024
+pub const IN_MOVE_SELF = 2048
+pub const IN_UNMOUNT = 8192
+pub const IN_Q_OVERFLOW = 16384
+pub const IN_IGNORED = 32768
+pub const IN_ISDIR = 1073741824
+
+// Default mask: create/delete/modify/attrib/close_write/move/self (excludes noisy open/access)
+const DEFAULT_MASK = 4046
+// All user-selectable events including open/access/close_nowrite
+const ALL_MASK = 4095
+const MAX_WATCHES = 4096
+
+type WatchMeta = record {
+    path: str
+    isFile: bool
+    depth: int
+}
+
+pub type InotifyStream = record {
+    fd: int
+    mask: int
+    includeIgnored: bool
+    maxDepth: int
+    watchCount: int
+    startNs: int
+    deadlineNs: int       // < 0 means no timeout (stream until LIMIT or Ctrl+C)
+    seq: int
+    wdMap: FastMap[int, WatchMeta]
+    rawBuf: []byte
+    pending: [][]Val
+    pendIdx: int
+    done: bool
+}
+
+pub fn (st: mut &InotifyStream) drop() {
+    if st.fd >= 0 {
+        let _r = cClose(i32(st.fd))
+        st.fd = -1
+    }
+}
+
+pub fn inotifyCols(): []str {
+    return ["seq", "elapsed_ms", "ts", "event", "events", "path", "dir", "name", "is_dir", "cookie", "wd", "mask"]
+}
+
+type MaskParse = value record {
+    mask: int
+    includeIgnored: bool
+}
+
+fn parseEventFilter(spec: &str): Result[MaskParse, str] {
+    let trimmed = strings.trim(spec)
+    if len(trimmed) == 0 {
+        return Ok(MaskParse{mask: DEFAULT_MASK, includeIgnored: false})
+    }
+    var mask = 0
+    var incIgn = false
+    for tok in strings.split(&trimmed, ",") {
+        let k = strings.toLowerAscii(&strings.trim(tok))
+        if len(k) == 0 { continue }
+        if k == "default" {
+            mask = mask | DEFAULT_MASK
+        } else if k == "all" {
+            mask = mask | ALL_MASK
+            incIgn = true
+        } else if k == "access" {
+            mask = mask | IN_ACCESS
+        } else if k == "modify" {
+            mask = mask | IN_MODIFY
+        } else if k == "attrib" {
+            mask = mask | IN_ATTRIB
+        } else if k == "close_write" {
+            mask = mask | IN_CLOSE_WRITE
+        } else if k == "close_nowrite" {
+            mask = mask | IN_CLOSE_NOWRITE
+        } else if k == "close" {
+            mask = mask | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE
+        } else if k == "open" {
+            mask = mask | IN_OPEN
+        } else if k == "moved_from" {
+            mask = mask | IN_MOVED_FROM
+        } else if k == "moved_to" {
+            mask = mask | IN_MOVED_TO
+        } else if k == "move" || k == "rename" {
+            mask = mask | IN_MOVED_FROM | IN_MOVED_TO
+        } else if k == "create" {
+            mask = mask | IN_CREATE
+        } else if k == "delete" {
+            mask = mask | IN_DELETE
+        } else if k == "delete_self" {
+            mask = mask | IN_DELETE_SELF
+        } else if k == "move_self" {
+            mask = mask | IN_MOVE_SELF
+        } else if k == "ignored" {
+            incIgn = true
+        } else {
+            return Err("unknown inotify event filter '" + tok + "'")
+        }
+    }
+    if mask == 0 { mask = DEFAULT_MASK }
+    return Ok(MaskParse{mask: mask, includeIgnored: incIgn})
+}
+
+fn primaryEventName(mask: int): str {
+    if (mask & IN_CREATE) != 0 { return "CREATE" }
+    if (mask & IN_DELETE) != 0 { return "DELETE" }
+    if (mask & IN_MODIFY) != 0 { return "MODIFY" }
+    if (mask & IN_CLOSE_WRITE) != 0 { return "CLOSE_WRITE" }
+    if (mask & IN_MOVED_FROM) != 0 { return "MOVED_FROM" }
+    if (mask & IN_MOVED_TO) != 0 { return "MOVED_TO" }
+    if (mask & IN_ATTRIB) != 0 { return "ATTRIB" }
+    if (mask & IN_OPEN) != 0 { return "OPEN" }
+    if (mask & IN_CLOSE_NOWRITE) != 0 { return "CLOSE_NOWRITE" }
+    if (mask & IN_ACCESS) != 0 { return "ACCESS" }
+    if (mask & IN_DELETE_SELF) != 0 { return "DELETE_SELF" }
+    if (mask & IN_MOVE_SELF) != 0 { return "MOVE_SELF" }
+    if (mask & IN_Q_OVERFLOW) != 0 { return "Q_OVERFLOW" }
+    if (mask & IN_UNMOUNT) != 0 { return "UNMOUNT" }
+    if (mask & IN_IGNORED) != 0 { return "IGNORED" }
+    return "UNKNOWN"
+}
+
+fn formatEventFlags(mask: int): str {
+    var parts: []str = []
+    if (mask & IN_ACCESS) != 0 { append(mut &parts, "ACCESS") }
+    if (mask & IN_MODIFY) != 0 { append(mut &parts, "MODIFY") }
+    if (mask & IN_ATTRIB) != 0 { append(mut &parts, "ATTRIB") }
+    if (mask & IN_CLOSE_WRITE) != 0 { append(mut &parts, "CLOSE_WRITE") }
+    if (mask & IN_CLOSE_NOWRITE) != 0 { append(mut &parts, "CLOSE_NOWRITE") }
+    if (mask & IN_OPEN) != 0 { append(mut &parts, "OPEN") }
+    if (mask & IN_MOVED_FROM) != 0 { append(mut &parts, "MOVED_FROM") }
+    if (mask & IN_MOVED_TO) != 0 { append(mut &parts, "MOVED_TO") }
+    if (mask & IN_CREATE) != 0 { append(mut &parts, "CREATE") }
+    if (mask & IN_DELETE) != 0 { append(mut &parts, "DELETE") }
+    if (mask & IN_DELETE_SELF) != 0 { append(mut &parts, "DELETE_SELF") }
+    if (mask & IN_MOVE_SELF) != 0 { append(mut &parts, "MOVE_SELF") }
+    if (mask & IN_UNMOUNT) != 0 { append(mut &parts, "UNMOUNT") }
+    if (mask & IN_Q_OVERFLOW) != 0 { append(mut &parts, "Q_OVERFLOW") }
+    if (mask & IN_IGNORED) != 0 { append(mut &parts, "IGNORED") }
+    if (mask & IN_ISDIR) != 0 { append(mut &parts, "ISDIR") }
+    return strings.join(&parts, ",")
+}
+
+fn joinWatchPath(dir: &str, name: &str): str {
+    if len(name) == 0 { return dir.clone() }
+    if dir == "." { return name.clone() }
+    if dir == "/" { return "/" + name }
+    if strings.endsWith(dir, "/") { return dir + name }
+    return dir + "/" + name
+}
+
+fn trimTrailingSlash(p: &str): str {
+    var s = p.clone()
+    while len(s) > 1 && s[len(s) - 1] == '/' {
+        s = s[0..len(s) - 1].clone()
+    }
+    return s
+}
+
+fn addWatchOne(st: mut &InotifyStream, path: &str, isFile: bool, depth: int): Result[Unit, str] {
+    if st.watchCount >= MAX_WATCHES { return Ok(Unit{}) }
+    let wd = int(inotifyAdd(i32(st.fd), path, u32(st.mask)))
+    if wd < 0 {
+        let e = cErrno()
+        if depth == 0 {
+            return Err("inotify_add_watch failed on '" + path + "' (errno " + e.toStr() + ")")
+        }
+        return Ok(Unit{})
+    }
+    if !st.wdMap.has(&wd) {
+        st.watchCount += 1
+    }
+    st.wdMap.put(wd, WatchMeta{path: path.clone(), isFile: isFile, depth: depth})
+    return Ok(Unit{})
+}
+
+fn addWatchesRecursive(st: mut &InotifyStream, dir: &str, depth: int): Result[Unit, str] {
+    try addWatchOne(mut &st, dir, false, depth)
+    if st.maxDepth >= 0 && depth >= st.maxDepth { return Ok(Unit{}) }
+    if st.watchCount >= MAX_WATCHES { return Ok(Unit{}) }
+    let entries = match fs.list(dir) {
+        Ok(es) { es }
+        Err(_) { return Ok(Unit{}) }
+    }
+    for e in entries {
+        if st.watchCount >= MAX_WATCHES { break }
+        if e.kind == fs.Kind.Dir {
+            let child = joinWatchPath(dir, &e.name)
+            try addWatchesRecursive(mut &st, &child, depth + 1)
+        }
+    }
+    return Ok(Unit{})
+}
+
+pub fn openInotify(rawPath: &str, durationMs: int, maxDepth: int, eventFilter: &str): Result[InotifyStream, str] {
+    let target = trimTrailingSlash(rawPath)
+    let statInfo = match fs.lstat(&target) {
+        Ok(s) { s }
+        Err(e) { return Err("fs.watch cannot stat '" + target + "': " + e.toStr()) }
+    }
+    let mp = try parseEventFilter(eventFilter)
+    let fd = int(inotifyInit(i32(IN_NONBLOCK + IN_CLOEXEC)))
+    if fd < 0 {
+        let e = cErrno()
+        return Err("inotify_init1 failed (errno " + e.toStr() + ")")
+    }
+    let nowNs = time.monotonicNs()
+    let deadline = if durationMs >= 0 { nowNs + durationMs * 1000000 } else { -1 }
+    var st = InotifyStream{
+        fd: fd,
+        mask: mp.mask,
+        includeIgnored: mp.includeIgnored,
+        maxDepth: maxDepth,
+        watchCount: 0,
+        startNs: nowNs,
+        deadlineNs: deadline,
+        seq: 0,
+        wdMap: newFastMap[int, WatchMeta](),
+        rawBuf: array(16384, byte(0)),
+        pending: [],
+        pendIdx: 0,
+        done: false
+    }
+    if statInfo.isDir() {
+        try addWatchesRecursive(mut &st, &target, 0)
+    } else {
+        try addWatchOne(mut &st, &target, true, 0)
+    }
+    return Ok(st)
+}
+
+fn readU32LE(buf: &[]byte, off: int): int {
+    return int(buf[off]) | (int(buf[off + 1]) << 8) | (int(buf[off + 2]) << 16) | (int(buf[off + 3]) << 24)
+}
+
+fn readI32LE(buf: &[]byte, off: int): int {
+    let u = readU32LE(buf, off)
+    if (u & 0x80000000) != 0 { return u - 0x100000000 }
+    return u
+}
+
+fn decodeEventsBatch(st: mut &InotifyStream, nbytes: int) {
+    let elapsedMs = (time.monotonicNs() - st.startNs) / 1000000
+    let tsSec = time.unixSeconds()
+    var off = 0
+    while off + 16 <= nbytes {
+        let wd = readI32LE(&st.rawBuf, off)
+        let mask = readU32LE(&st.rawBuf, off + 4)
+        let cookie = readU32LE(&st.rawBuf, off + 8)
+        let nameLen = readU32LE(&st.rawBuf, off + 12)
+        off += 16
+        if nameLen < 0 || off + nameLen > nbytes { break }
+        var nameEnd = off
+        let lim = off + nameLen
+        while nameEnd < lim && st.rawBuf[nameEnd] != byte(0) {
+            nameEnd += 1
+        }
+        let nameStr = if nameEnd > off { strFromBytes(&st.rawBuf[off..nameEnd]) } else { "" }
+        off = lim
+
+        // Remove stale watch metadata on kernel IN_IGNORED
+        if (mask & IN_IGNORED) != 0 {
+            let _rem = st.wdMap.remove(&wd)
+            if !st.includeIgnored { continue }
+        }
+
+        var dirStr = ""
+        var fullPath = nameStr.clone()
+        var curDepth = 0
+        var isFileWatch = false
+        match st.wdMap.get(&wd) {
+            Some(wm) {
+                curDepth = wm.depth
+                isFileWatch = wm.isFile
+                if wm.isFile {
+                    fullPath = wm.path.clone()
+                    dirStr = paths.parentOf(&wm.path)
+                } else {
+                    dirStr = wm.path.clone()
+                    fullPath = joinWatchPath(&wm.path, &nameStr)
+                }
+            }
+            None {}
+        }
+
+        let isDir = (mask & IN_ISDIR) != 0
+
+        // Auto-watch newly created or moved-in subdirectories within maxDepth
+        if !isFileWatch && isDir && len(nameStr) > 0 && ((mask & IN_CREATE) != 0 || (mask & IN_MOVED_TO) != 0) {
+            let nextDepth = curDepth + 1
+            if st.maxDepth < 0 || nextDepth <= st.maxDepth {
+                let _ignored = addWatchesRecursive(mut &st, &fullPath, nextDepth)
+            }
+        }
+
+        st.seq += 1
+        append(mut &st.pending, [
+            Val.Int(st.seq),
+            Val.Int(elapsedMs),
+            Val.Int(tsSec),
+            Val.Text(primaryEventName(mask)),
+            Val.Text(formatEventFlags(mask)),
+            Val.Text(fullPath),
+            Val.Text(dirStr),
+            Val.Text(nameStr),
+            Val.Bool(isDir),
+            Val.Int(cookie),
+            Val.Int(wd),
+            Val.Int(mask)
+        ])
+    }
+}
+
+pub fn (st: mut &InotifyStream) nextRow(): Result[Option[[]Val], str] {
+    if st.done || st.fd < 0 { return Ok(None) }
+    while st.pendIdx >= len(st.pending) {
+        st.pending = []
+        st.pendIdx = 0
+
+        // Try immediate non-blocking read first so buffered events return without polling
+        let nNow = sysRead(st.fd, mut &st.rawBuf, len(st.rawBuf))
+        if nNow > 0 {
+            decodeEventsBatch(mut &st, nNow)
+            continue
+        }
+
+        var waitMs = -1
+        if st.deadlineNs >= 0 {
+            let remNs = st.deadlineNs - time.monotonicNs()
+            if remNs <= 0 {
+                st.done = true
+                return Ok(None)
+            }
+            waitMs = (remNs + 999999) / 1000000
+            if waitMs <= 0 { waitMs = 1 }
+        }
+
+        var fds = [io.pollFd(st.fd, io.POLLIN)]
+        match io.poll(mut &fds, waitMs, u64(0)) {
+            Ok(polled) {
+                if polled.ready == 0 {
+                    // Timeout elapsed
+                    if st.deadlineNs >= 0 && time.monotonicNs() >= st.deadlineNs {
+                        st.done = true
+                        return Ok(None)
+                    }
+                    continue
+                }
+            }
+            Err(_) {
+                // Deadline expired or cancelled
+                st.done = true
+                return Ok(None)
+            }
+        }
+
+        let n = sysRead(st.fd, mut &st.rawBuf, len(st.rawBuf))
+        if n > 0 {
+            decodeEventsBatch(mut &st, n)
+        } else if n == 0 {
+            st.done = true
+            return Ok(None)
+        } else {
+            let e = cErrno()
+            // EAGAIN (11) or EINTR (4): loop back and re-check deadline
+            if e == 11 || e == 4 { continue }
+            return Err("inotify read failed (errno " + e.toStr() + ")")
+        }
+    }
+    let row = replace(mut &st.pending[st.pendIdx], [])
+    st.pendIdx += 1
+    return Ok(Some(row))
+}
