@@ -208,6 +208,11 @@ Working and verified on this machine:
 - Reflow: width changes rewrap the live grid and stored scrollback at line
   granularity, preserving wide cells and the cursor's view; height changes
   grow/shrink without truncating cells.
+- Rendering performance: redraws are damage-gated (dirty only), bidi row
+  scans are skipped until RTL text is seen, OSC 66/placeholder scans are
+  skipped when none exist, debug env lookups are no longer per glyph, ASCII
+  face selection and atlas hits are fast, and `window.vsync` defaults to
+  false so a compositor's FIFO cannot cap a terminal at 20 Hz.
 - Packaging: `install_lexterm.sh` installs the binary, desktop entry,
   `xterm-lexterm` terminfo and an example config; `lexterm --version` reports
   the release; `LEXTERM_TERM` selects the optional terminfo entry.

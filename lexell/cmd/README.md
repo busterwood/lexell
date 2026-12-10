@@ -719,6 +719,9 @@ Build and run it from the repository root:
     ./lexell/cmd/out/lexterm
     ./lexell/tools/lexterm_smoke.sh          # both SDL drivers
 
+Rendering is damage-gated; `window.vsync` defaults to `false` for low input
+latency. Set it to `true` if you prefer redraws capped to the display refresh.
+
 For a per-user install (`~/.local/bin/lexterm`, desktop entry, terminfo and
 an example config), run:
 
