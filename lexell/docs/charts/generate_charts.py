@@ -87,46 +87,46 @@ def draw_legend(items, x, y, t):
 
 def make_http_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 840, 410
+    w, h = 840, 446
     groups = [
-        ("HTTP/1.1 (10 clients)", [("Lexell", 145.1, t["lex"]), ("Node.js", 110.7, t["peer2"]), ("Go net/http", 91.6, t["peer1"])], "1.58× Go · 1.31× Node"),
-        ("HTTP/1.1 (100 clients)", [("Lexell", 140.5, t["lex"]), ("Node.js", 110.8, t["peer2"]), ("Go net/http", 90.2, t["peer1"])], "1.56× Go · 1.27× Node"),
-        ("HTTP/2 h2c (10×10)", [("Lexell", 249.7, t["lex"]), ("Node.js", 85.7, t["peer2"]), ("Go net/http", 39.8, t["peer1"])], "6.28× Go · 2.91× Node"),
-        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 230.0, t["lex"]), ("Node.js", 69.6, t["peer2"]), ("Go net/http", 38.2, t["peer1"])], "6.03× Go · 3.30× Node"),
-        ("HTTP/3 QUIC (1×100)", [("Lexell", 111.8, t["lex"]), ("Go quic-go", 89.9, t["peer1"])], "1.24× Go quic-go"),
-        ("HTTP/3 QUIC (10×10)", [("Lexell", 117.4, t["lex"]), ("Go quic-go", 74.3, t["peer1"])], "1.58× Go quic-go"),
+        ("HTTP/1.1 (10 clients)", [("Lexell", 145.3, t["lex"]), ("Rust hyper", 164.1, t["peer3"]), ("Node.js", 110.3, t["peer2"]), ("Go net/http", 91.3, t["peer1"])], "1.59× Go · 1.32× Node · 0.89× Rust"),
+        ("HTTP/1.1 (100 clients)", [("Lexell", 140.2, t["lex"]), ("Rust hyper", 165.0, t["peer3"]), ("Node.js", 110.4, t["peer2"]), ("Go net/http", 89.7, t["peer1"])], "1.56× Go · 1.27× Node · 0.85× Rust"),
+        ("HTTP/2 h2c (10×10)", [("Lexell", 246.6, t["lex"]), ("Rust hyper", 249.1, t["peer3"]), ("Node.js", 85.2, t["peer2"]), ("Go net/http", 39.7, t["peer1"])], "6.21× Go · 2.89× Node · 0.99× Rust"),
+        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 232.3, t["lex"]), ("Rust hyper", 236.9, t["peer3"]), ("Node.js", 69.5, t["peer2"]), ("Go net/http", 38.5, t["peer1"])], "6.03× Go · 3.34× Node · 0.98× Rust"),
+        ("HTTP/3 QUIC (1×100)", [("Lexell", 111.6, t["lex"]), ("Rust h3", 136.3, t["peer3"]), ("Go quic-go", 89.6, t["peer1"])], "1.25× Go · 0.82× Rust h3"),
+        ("HTTP/3 QUIC (10×10)", [("Lexell", 117.2, t["lex"]), ("Rust h3", 171.3, t["peer3"]), ("Go quic-go", 74.0, t["peer1"])], "1.58× Go · 0.68× Rust h3"),
     ]
-    max_val = 320.0
+    max_val = 270.0
     left = 172
-    right = 655
+    right = 590
     bar_span = right - left
     parts = [
-        text_el(22, 30, "Lexell HTTP/1.1, HTTP/2 & HTTP/3 Throughput vs Go and Node.js", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · HTTP/2–3 RSS: Lexell 5.1–5.7 MB vs Node.js 161–166 MB", size=11.5, fill=t["sub"]),
-        draw_legend([("Lexell (native -O)", t["lex"]), ("Node.js 26.13", t["peer2"]), ("Go 1.27 (net/http, quic-go)", t["peer1"])], 22, 70, t),
+        text_el(22, 30, "Lexell HTTP/1.1, HTTP/2 & HTTP/3 Throughput vs Rust, Go & Node.js", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · H2 TLS RSS: Lexell 5.7 MB vs Rust 7.4 MB vs Node 164 MB", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell (native -O)", t["lex"]), ("Rust (hyper / quinn-h3)", t["peer3"]), ("Node.js 26.13", t["peer2"]), ("Go 1.27", t["peer1"])], 22, 70, t),
     ]
     top = 86
-    bottom = 374
-    for tick in [0, 50, 100, 150, 200, 250, 300]:
+    bottom = 412
+    for tick in [0, 50, 100, 150, 200, 250]:
         tx = left + (tick / max_val) * bar_span
         parts.append(f'  <line x1="{tx:.1f}" y1="{top-4}" x2="{tx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
         parts.append(text_el(tx, bottom + 16, f"{tick}k", size=10.5, fill=t["sub"], anchor="middle"))
 
     y = top + 6
     for gname, bars, note in groups:
-        bh = 10.5
-        gap = 3.5
+        bh = 9.0
+        gap = 2.5
         gh = len(bars) * bh + (len(bars) - 1) * gap
         parts.append(text_el(left - 12, y + gh / 2 + 4, gname, size=12, fill=t["label"], weight="600", anchor="end"))
         for idx, (sname, val, col) in enumerate(bars):
             by = y + idx * (bh + gap)
             bw = max(2.0, (val / max_val) * bar_span)
-            parts.append(f'  <rect x="{left:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
-            parts.append(text_el(left + bw + 6, by + bh - 1.5, f"{val:.1f}k", size=10.5, fill=t["val"] if idx == 0 else t["val_muted"], weight="600" if idx == 0 else "400"))
-        parts.append(text_el(w - 20, y + gh / 2 + 4, note, size=10.5, fill=t["badge_fg"], weight="600", anchor="end"))
-        y += gh + 16
+            parts.append(f'  <rect x="{left:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="2.5" fill="{col}"/>')
+            parts.append(text_el(left + bw + 6, by + bh - 1.0, f"{val:.1f}k", size=10.0, fill=t["val"] if idx == 0 else t["val_muted"], weight="600" if idx == 0 else "400"))
+        parts.append(text_el(w - 20, y + gh / 2 + 4, note, size=10.0, fill=t["badge_fg"], weight="600", anchor="end"))
+        y += gh + 14
         if gname != groups[-1][0]:
-            parts.append(f'  <line x1="20" y1="{y-8:.1f}" x2="{w-20}" y2="{y-8:.1f}" stroke="{t["grid"]}" stroke-width="1" stroke-dasharray="3,3"/>')
+            parts.append(f'  <line x1="20" y1="{y-7:.1f}" x2="{w-20}" y2="{y-7:.1f}" stroke="{t["grid"]}" stroke-width="1" stroke-dasharray="3,3"/>')
 
     return svg_wrap(w, h, "\n".join(parts), t)
 

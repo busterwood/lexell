@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""HTTP/2 server benchmark: Lexell httpserver (native -O) vs Go net/http vs Node.js http2.
+"""HTTP/2 server benchmark: Lexell httpserver (native -O) vs Go net/http vs Node.js http2 vs Rust hyper.
 
-    python3 lexell/cmd/http2_bench.py [--servers lexell,go,node]
+    python3 lexell/cmd/http2_bench.py [--servers lexell,go,node,rust]
                                       [--modes h2c,tls]
                                       [--cases 1x1,1x10,1x100,10x10]
                                       [--seconds 5]
@@ -305,7 +305,7 @@ def run_one(srv_name, srv_cmd, srv_env, load_bin, mode, cases, secs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--servers', default='lexell,go,node')
+    ap.add_argument('--servers', default='lexell,go,node,rust')
     ap.add_argument('--modes', default='h2c,tls')
     ap.add_argument('--cases', default='1x1,1x10,1x100,10x10')
     ap.add_argument('--seconds', type=int, default=5)
@@ -347,6 +347,19 @@ def main():
             node_src = os.path.join(tmp, 'srv.js')
             open(node_src, 'w').write(NODE_SRV_SRC)
             cmds['node'] = ([shutil.which('node'), node_src], dict(os.environ))
+        cargo = shutil.which('cargo')
+        rust_dir = os.path.join(LEXELL, 'bench', 'http', 'rust')
+        if 'rust' in servers and cargo and os.path.isdir(rust_dir):
+            r = subprocess.run([cargo, 'build', '--release', '--offline'], cwd=rust_dir,
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                r = subprocess.run([cargo, 'build', '--release'], cwd=rust_dir,
+                                   capture_output=True, text=True)
+            rust_bin = os.path.join(rust_dir, 'target', 'release', 'http_bench')
+            if r.returncode == 0 and os.path.exists(rust_bin):
+                cmds['rust'] = ([rust_bin, '--mode', 'h2'], dict(os.environ))
+            else:
+                print('rust build failed; skipping\n' + r.stderr, flush=True)
 
         for mode in modes:
             print(f'\n=== HTTP/2 ({mode}) ===', flush=True)

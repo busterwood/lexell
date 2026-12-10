@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""HTTP/3 server benchmark: Lexell httpserver (native -O, pure-Lexell QUIC/H3) vs Go quic-go/http3.
+"""HTTP/3 server benchmark: Lexell httpserver (native -O, pure-Lexell QUIC/H3) vs Go quic-go/http3 vs Rust h3/quinn.
 
-    python3 lexell/cmd/http3_bench.py [--servers lexell,go]
+    python3 lexell/cmd/http3_bench.py [--servers lexell,go,rust]
                                       [--cases 1x1,1x10,1x100,10x10]
                                       [--seconds 5]
 
@@ -291,7 +291,7 @@ def build_go_tools(tmp, want_srv):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--servers', default='lexell,go')
+    ap.add_argument('--servers', default='lexell,go,rust')
     ap.add_argument('--cases', default='1x1,1x10,1x100,10x10')
     ap.add_argument('--seconds', type=int, default=5)
     ap.add_argument('--compiler', default=DEFAULT_LXLC)
@@ -324,6 +324,19 @@ def main():
             cmds['lexell'] = ([lxl_bin], dict(env_lxl))
         if 'go' in servers and go_srv_bin:
             cmds['go'] = ([go_srv_bin], dict(os.environ, GOMAXPROCS='1'))
+        cargo = shutil.which('cargo')
+        rust_dir = os.path.join(LEXELL, 'bench', 'http', 'rust')
+        if 'rust' in servers and cargo and os.path.isdir(rust_dir):
+            r = subprocess.run([cargo, 'build', '--release', '--offline'], cwd=rust_dir,
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                r = subprocess.run([cargo, 'build', '--release'], cwd=rust_dir,
+                                   capture_output=True, text=True)
+            rust_bin = os.path.join(rust_dir, 'target', 'release', 'http_bench')
+            if r.returncode == 0 and os.path.exists(rust_bin):
+                cmds['rust'] = ([rust_bin, '--mode', 'h3'], dict(os.environ))
+            else:
+                print('rust build failed; skipping\n' + r.stderr, flush=True)
 
         print('\n=== HTTP/3 (QUIC v1 + TLS 1.3) ===', flush=True)
         all_res = {}

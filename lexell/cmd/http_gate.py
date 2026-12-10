@@ -4,7 +4,7 @@ many idle keep-alive connections while it serves load, then shutting down
 gracefully with no leaks (LXL_CHECK=1).
 
     python3 cmd/http_gate.py [--idle N] [--conns 1,10,100] [--seconds S]
-                             [--servers native,c,go,node] [--compiler PATH] [--no-pin]
+                             [--servers native,c,go,node,rust] [--compiler PATH] [--no-pin]
                              [--db 4,16] [--db-server postgres|sqlserver] [--client]
     python3 cmd/http_gate.py --workers 1,2,4,8 [--servers native,c] [--db 4]
                              [--listen shared|reuseport|both] [--conns 256]
@@ -152,6 +152,19 @@ def build(args, tmp):
         with open(p, 'w') as f:
             f.write(NODE_SRC)
         exes['node'] = (node, p)
+    cargo = shutil.which('cargo')
+    rust_dir = os.path.join(LEXELL, 'bench', 'http', 'rust')
+    if 'rust' in args.servers and cargo and os.path.isdir(rust_dir):
+        r = subprocess.run([cargo, 'build', '--release', '--offline'], cwd=rust_dir,
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            r = subprocess.run([cargo, 'build', '--release'], cwd=rust_dir,
+                               capture_output=True, text=True)
+        rust_bin = os.path.join(rust_dir, 'target', 'release', 'http_bench')
+        if r.returncode == 0 and os.path.exists(rust_bin):
+            exes['rust'] = (rust_bin, '--mode', 'h1', '--addr')
+        else:
+            log('rust build failed; no rust reference\n' + r.stderr)
     return exes
 
 
@@ -592,7 +605,7 @@ def main(argv):
     ap.add_argument('--idle', type=int, default=10000)
     ap.add_argument('--conns', default=None, help='load clients: default 1,10,100 (with --workers: 256)')
     ap.add_argument('--seconds', type=int, default=5)
-    ap.add_argument('--servers', default='native,c,go,node')
+    ap.add_argument('--servers', default='native,c,go,node,rust')
     ap.add_argument('--compiler', default=os.environ.get('LXLC', DEFAULT_LXLC))
     ap.add_argument('--no-pin', action='store_true')
     ap.add_argument('--client', action='store_true', help='the load through lib/http (httpload --client)')

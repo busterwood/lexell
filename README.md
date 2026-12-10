@@ -32,7 +32,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-http-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-http-light.svg">
-  <img alt="Lexell HTTP/1.1, HTTP/2, and HTTP/3 throughput vs Go and Node.js at fixed 3.8 GHz" src="lexell/docs/charts/lexell-http-light.svg">
+  <img alt="Lexell HTTP/1.1, HTTP/2, and HTTP/3 throughput vs Rust, Go, and Node.js at fixed 3.8 GHz" src="lexell/docs/charts/lexell-http-light.svg">
 </picture>
 
 | Area | Headline result (fixed 3.8 GHz) | Details |
@@ -41,14 +41,14 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | Generated code (`-O`, scalar) | Ahead of Rust on **17 of 19** shared normal benchmarks (`alloc` 20×, `matmul` 2.8×, `interp` 1.7×, `bitpack` 1.7× faster; within 7–12% on the remaining 2); ahead of warmed-up Java on 15 of 20 (`bitpack`/`closures` 2.7×, `interp` 2.6×, `alloc` 1.7× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Explicit SIMD (`vector[T]`) | Up to 3.65× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on **2 of 5** (`sieve_vec`, `array_vec`) and within 0–2% on 2 more (`bitpack_vec`, `dot_vec`); ahead of Java Vector API on **3 of 5** (`bitpack_vec`, `sieve_vec`, `array_vec`, within 7% on `dot_vec`/`matmul_vec`) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 43 MB–2.3 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
-| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 145.1k req/s HTTP/1.1, 249.7k req/s (`h2c`), 230.0k req/s HTTP/2 TLS, and 117.4k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.24–6.28× Go, 1.20–3.30× Node.js on HTTP/1.1 and multiplexed HTTP/2 at 5.1–5.7 MB RSS | [PERFORMANCE.md](PERFORMANCE.md) |
+| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 145.3k req/s HTTP/1.1, 246.6k req/s (`h2c`), 232.3k req/s HTTP/2 TLS, and 117.2k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.25–6.21× Go, 1.19–3.34× Node.js on HTTP/1.1 and multiplexed HTTP/2; beats Rust `hyper`/`quinn` on single-client `1×1` across HTTP/1.1 (`1.18×`), HTTP/2 (`1.07×`), and HTTP/3 (`1.05×`), and matches Rust `hyper` at `10 × 10` (`246.6k` vs `249.1k` `h2c`, `232.3k` vs `236.9k` TLS at `5.7 MB` vs `7.4 MB` RSS) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Pure-Lexell TLS 1.3 (PQ) | **1,355 full `X25519MLKEM768` handshakes/s (`501 µs` client CPU) — 1.10× faster than OpenSSL 4.1.1's 1,234 (`550 µs`)**; **1,590 MB/s bulk 1 GiB GET (`1.15×` curl)**; 73.0k–118.8k keep-alive HTTPS req/s (`4.40×` curl) | [PERFORMANCE.md](PERFORMANCE.md) |
 | CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (within 7% of `rg` at 0.56× instructions), multi-threaded GNU `sort` (**3.07× faster**), `cmark` on repo Markdown & spec examples, Python/Node JSON, and Go `encoding/xml` on XML serialization/attribute-heavy workloads | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation (up to 6.6×) and Java `BigDecimal` on 9 of 10 (up to 5.3×) | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | **2.63–2.83× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.10–2.95×** disk-cold), **43/43** ClickBench warm faster, **2.37×** JSONBench (1M) on one core warm (**6.62×** disk-cold), **1.96×** building JSON from tables (geomean; 9/10 level or ahead), **2.69–2.79×** durable updates (`pgbench`), **1.45×** 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
 | lxa coding agent | **25 MB** peak over a real DeepSeek session with 5 subagents at once; **94.5 MB** with 20 subagents each making 60 tool calls (OpenCode 2.4.4: about 410 MB idle) | [LXA.md](LXA.md) |
 
-Where others are ahead: Rust leads on floating-point (`nbody`), byte tokenizing (`tokens`), and `matmul_vec` (plus `dot_vec` at +2%); Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `enum_eval`, and `matmul_vec`/`dot_vec` (+7%); Node.js leads on single-connection multi-stream HTTP/2 (`1×100`); PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
+Where others are ahead: Rust leads on floating-point (`nbody`), byte tokenizing (`tokens`), `matmul_vec` (plus `dot_vec` at +2%), multi-client HTTP/1.1, single-connection multiplexed HTTP/2, and batched-UDP HTTP/3 (`1×100`/`10×10`); Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `enum_eval`, and `matmul_vec`/`dot_vec` (+7%); Node.js leads on single-connection multi-stream HTTP/2 (`1×100`); PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
 
 ## Concurrency without threads or locks
 
