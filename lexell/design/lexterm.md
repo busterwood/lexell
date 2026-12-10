@@ -184,8 +184,9 @@ Working and verified on this machine:
   click reports and liveness queries are not done yet.
 - OSC 66 text sizing: the VT records scaled runs (`s`, `w`, `n`/`d`, alignment
   and part offsets) and the renderer draws them as overlays with an on-demand
-  font size per scale. Integer and fractional scales work; the runs are not
-  yet part of the cell grid, so they do not scroll, erase or participate in
+  font size per scale. Integer and fractional scales work; the runs are
+  anchored with the scroll total so they scroll with their text, but they are
+  not yet part of the cell grid, so they do not erase or participate in
   selection like real multicell characters.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
