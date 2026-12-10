@@ -168,7 +168,7 @@ Working and verified on this machine:
   modifiers, press/repeat/release, including keypad keys; legacy encoding is
   untouched when no flags are set. Push/pop/set/query work per screen.
 - Kitty graphics: direct, file, temporary-file and shared-memory
-  transmission, PNG/RGB/RGBA,
+  transmission, PNG/RGB/RGBA/indexed 8/16-bit,
   zlib, chunked uploads, image/placement ids, source/destination rectangles,
   pixel offsets, z order, cursor movement, delete/query; `kitten icat`
   displays through it. The renderer draws placements from `lexterm_gfx` in
@@ -192,19 +192,16 @@ Working and verified on this machine:
 Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
 ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
 regional-indicator graphemes are not segmented; the kitty keyboard's base
-layout key is approximated and `report_text` covers ASCII only; the graphics
-protocol still lacks animation (`a=f`), indexed colour (f=8/16), relative
-placements, and real placements (as opposed to Unicode placeholders) do not
-move with scrolling; OSC 99 has no
-actions/click reports/liveness and uses `notify-send` rather than a D-Bus
-client; no variable-font axes; erased cells use the
+layout key is approximated; the graphics protocol still lacks animation
+(`a=f`) and relative placements; OSC 99 has no actions/click reports or
+liveness and uses `notify-send` rather than a D-Bus client; no variable-font axes; erased cells use the
 default attribute; OSC 66 runs are overlays rather than true multicell
 characters.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
 Next, in order: true multicell text sizing in the grid (scroll/erase/
 selection); OSC 99 actions/reports through a real D-Bus client; graphics
-animation, indexed colour and relative placements; ASCII ligature shaping and bidi line layout; reflow and a
+animation and relative placements; ASCII ligature shaping and bidi line layout; reflow and a
 performance pass against Kitty's benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
