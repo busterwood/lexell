@@ -513,17 +513,112 @@ pub fn (s: &Store) setThinking(session: int, level: &str): Result[Unit, Error] {
 // live process that drives it. An owner whose process is gone, or whose
 // heartbeat is older than staleSecs, is replaced.
 pub fn (s: &Store) claim(session: int, pid: int, staleSecs: int): Result[int, Error] {
+    return s.claimOwned(session, pid, false, staleSecs)
+}
+
+pub fn (s: &Store) claimOwned(session: int, pid: int, force: bool, staleSecs: int): Result[int, Error] {
     return s.tx(fn(db: &sqlite.Db): Result[int, Error] {
         var st = try db.query("SELECT owner_pid, owner_heartbeat FROM session WHERE id = ?", &[V.Int(session)])
         if !(try st.step()) { return Err(sqlite.Error{code: 12, state: "", msg: $"no session {session}"}) }
         let owner = try st.int(0)
         let beat = try st.int(1)
         st.close()
-        if owner != 0 && owner != pid && processAlive(owner) && now() - beat <= staleSecs { return Ok(owner) }
+        if !force && owner != 0 && owner != pid && processAlive(owner) && now() - beat <= staleSecs { return Ok(owner) }
         try db.run("UPDATE session SET owner_pid = ?, owner_heartbeat = ? WHERE id = ?",
             &[V.Int(pid), V.Int(now()), V.Int(session)])
         return Ok(0)
     })
+}
+
+pub type SessionLock = record {
+    pub path: str
+    db: Option[sqlite.Db]
+}
+
+pub fn sessionLockPath(storePath: &str, session: int): str {
+    if session <= 0 || len(storePath) == 0 || storePath == ":memory:" { return "" }
+    let dir = fs.dirName(storePath)
+    let lockDir = if len(dir) > 0 { fs.join(&dir, "locks") } else { "locks".clone() }
+    return fs.join(&lockDir, $"session-{session}.lock")
+}
+
+// Acquires a kernel-backed exclusive file lock for session so any crash or
+// SIGKILL releases the lock immediately. Returns None if another live process
+// currently holds it.
+pub fn acquireSessionLock(storePath: &str, session: int): Option[SessionLock] {
+    let lp = sessionLockPath(storePath, session)
+    if len(lp) == 0 { return Some(SessionLock{path: "", db: None}) }
+    let dir = fs.dirName(&lp)
+    if len(dir) > 0 && !fs.isDir(&dir) { let _mk = fs.mkdirAll(&dir) }
+    match sqlite.open(&lp) {
+        Ok(db) {
+            let _b = db.exec("PRAGMA busy_timeout = 0")
+            let _j = db.exec("PRAGMA journal_mode = MEMORY")
+            let _l = db.exec("PRAGMA locking_mode = EXCLUSIVE")
+            match db.exec("BEGIN EXCLUSIVE") {
+                Ok(_) { return Some(SessionLock{path: lp, db: Some(db)}) }
+                Err(_) {
+                    let _cl = db.close()
+                    return None
+                }
+            }
+        }
+        Err(_) { return None }
+    }
+}
+
+pub fn releaseSessionLock(var lk: SessionLock) {
+    match replace(mut &lk.db, None) {
+        Some(db) {
+            let _rb = db.exec("ROLLBACK")
+            let _cl = db.close()
+        }
+        None {}
+    }
+    if len(lk.path) > 0 && fs.exists(&lk.path) { let _rm = fs.remove(&lk.path) }
+}
+
+// Live check whether session is currently open in another process. Skips
+// probing currentSession so POSIX fcntl locks held by this process stay intact,
+// and auto-cleans stale lockfiles left by killed processes.
+pub fn (s: &Store) isSessionLocked(session: int, currentSession: int, currentPid: int, ownerPidHint: int): bool {
+    if session <= 0 || session == currentSession { return false }
+    let lp = sessionLockPath(&s.path, session)
+    if len(lp) > 0 && fs.exists(&lp) {
+        match sqlite.open(&lp) {
+            Ok(db) {
+                let _b = db.exec("PRAGMA busy_timeout = 0")
+                let _j = db.exec("PRAGMA journal_mode = MEMORY")
+                match db.exec("BEGIN IMMEDIATE") {
+                    Ok(_) {
+                        let _rb = db.exec("ROLLBACK")
+                        let _cl = db.close()
+                        let _rm = fs.remove(&lp)
+                        if ownerPidHint != 0 {
+                            let _cu = s.use(fn(db2: &sqlite.Db): Result[Unit, Error] {
+                                try db2.run("UPDATE session SET owner_pid = 0 WHERE id = ? AND owner_pid = ?",
+                                    &[V.Int(session), V.Int(ownerPidHint)])
+                                return Ok(Unit{})
+                            })
+                        }
+                        return false
+                    }
+                    Err(_) {
+                        let _cl = db.close()
+                        return true
+                    }
+                }
+            }
+            Err(_) { return true }
+        }
+    }
+    var opid = ownerPidHint
+    if opid == 0 {
+        opid = s.use(fn(db: &sqlite.Db): Result[int, Error] {
+            return queryInt(db, "SELECT owner_pid FROM session WHERE id = ?", &[V.Int(session)])
+        }).unwrapOr(0)
+    }
+    return opid != 0 && opid != currentPid && processAlive(opid)
 }
 
 pub fn (s: &Store) heartbeat(session: int, pid: int): Result[Unit, Error] {

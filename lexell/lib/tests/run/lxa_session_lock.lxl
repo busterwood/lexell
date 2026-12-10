@@ -1,0 +1,128 @@
+// Kernel-backed per-session live lock (lxa_store.acquireSessionLock /
+// isSessionLocked), automatic unlock on SIGKILL, /resume greyed-out inactive
+// sessions, /resume <id> refusal, and non-hanging /quit when no runner owns
+// the session.
+// needs: sqlite3
+// expect: session_lock: ok
+import "../support/lxarun" as h
+import "../support/tuitest" as tt
+import "../../../cmd/lxa_ui"
+import "../../../cmd/lxa_agent"
+import "../../../cmd/lxa_core"
+import "../../../cmd/lxa_store"
+import "../../../cmd/lxa_bus"
+import "term"
+import "tui"
+import "tui_tea" as tea
+import "proc"
+import "fs"
+import "os"
+import "sqlite"
+import "strings"
+
+fn check(ok: bool, msg: &str) {
+    if !ok { panic("FAIL: " + msg) }
+}
+
+fn checkContains(haystack: &str, needle: &str, msg: &str) {
+    if strings.indexOf(haystack, needle, 0) < 0 {
+        panic("FAIL (" + msg + "): missing " + needle + " in:\n" + haystack)
+    }
+}
+
+fn hasQuitCmd(c: &tea.Cmd[lxa_ui.AppMsg]): bool {
+    match c {
+        tea.Cmd.Quit(_) { return true }
+        tea.Cmd.Batch(xs) {
+            for x in xs { if hasQuitCmd(x) { return true } }
+            return false
+        }
+        else { return false }
+    }
+}
+
+fn main() {
+    let e = h.setup(`{"agents": {}}`, h.CONFIG)
+    let st = e.st.share()
+    let dbPath = st.path.clone()
+    let cfg = e.cfg.clone()
+    let proj = e.project
+    let s1 = e.session
+    let s2 = st.newSession(proj, "Active Second").unwrap()
+    let _st1 = st.setTitle(s1, "Locked Work", "user")
+    let _m1 = lxa_agent.startMain(&st, &cfg, s1, &e.root, "build", "test/m", "").unwrap()
+    let m2 = lxa_agent.startMain(&st, &cfg, s2, &e.root, "build", "test/m", "").unwrap()
+    let bus = lxa_bus.newBus()
+    let o = lxa_agent.Options{root: e.root.clone(), session: s2, project: proj, yes: false,
+        interactive: true, script: "", thinking: "", paused: false, untilIdle: false}
+    let rt = lxa_agent.new(&st, &bus, cfg, o)
+    let th = tt.theme()
+    var a = lxa_ui.newApp(&rt, s2, m2, &th, 90, 26)
+    a.syncEffectiveCaps()
+
+    // Lock s1 in a separate OS process via sqlite EXCLUSIVE lock on session-1.lock
+    if !os.isWindows() {
+        let lp1 = lxa_store.sessionLockPath(&dbPath, s1)
+        let _mkL = fs.mkdirAll(&fs.dirName(&lp1))
+        var cmd = proc.command("python3", [
+            "-c",
+            "import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA journal_mode=MEMORY'); c.execute('PRAGMA locking_mode=EXCLUSIVE'); c.execute('BEGIN EXCLUSIVE'); sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(30)",
+            lp1.clone()
+        ])
+        cmd.stdout = proc.Stdio.Pipe
+        var child = proc.start(&cmd).unwrap()
+        var outPipe = child.takeStdout()
+        var buf: []byte = array(32, byte(0))
+        let n = outPipe.read(mut &buf).unwrapOr(0)
+        check(n > 0 && strings.contains(&strFromBytes(&buf[0..n]), "READY"), "child process acquired OS lock")
+
+        // While child holds lock: second process cannot acquire, isSessionLocked returns true
+        check(lxa_store.acquireSessionLock(&dbPath, s1).isNone(), "acquireSessionLock returns None while live process holds it")
+        check(st.isSessionLocked(s1, s2, os.pid(), 0), "isSessionLocked reports true for live other process")
+        check(!st.isSessionLocked(s2, s2, os.pid(), 0), "isSessionLocked skips currentSession")
+
+        // /resume modal shows s1 greyed out as 'in use · #1' and skips it on navigation/enter
+        for k in &tt.typing("/resume") { a.onInput(k) }
+        a.onInput(&tt.key("enter"))
+        check(!a.modals.isEmpty(), "/resume opens Sessions picker")
+        var scr = tui.newScreen(90, 26)
+        a.draw(mut &scr)
+        let dump = scr.dumpText()
+        checkContains(&dump, $"in use · #{s1}", "picker marks locked session as in use")
+
+        // Move down / press Enter -> cannot choose locked s1; stays cleanly in s2 or picks s2
+        a.onInput(&tt.key("down"))
+        a.onInput(&tt.key("enter"))
+        check(a.session == s2, "cannot select locked session from picker")
+        if !a.modals.isEmpty() { a.onInput(&tt.key("esc")) }
+
+        // Direct /resume <id> also refuses cleanly without hanging or switching
+        for k in &tt.typing($"/resume {s1}") { a.onInput(k) }
+        a.onInput(&tt.key("enter"))
+        check(a.session == s2, "/resume <id> refuses locked session")
+        var scr2 = tui.newScreen(90, 26)
+        a.draw(mut &scr2)
+        checkContains(&scr2.dumpText(), "already open in another terminal", "shows clear locked-session toast")
+
+        // SIGKILL the child process (simulating killed terminal) -> unlocks IMMEDIATELY
+        let _k = child.kill()
+        let _w = child.wait()
+        outPipe.close()
+
+        check(!st.isSessionLocked(s1, s2, os.pid(), 0), "isSessionLocked immediately clears after SIGKILL")
+        check(!fs.exists(&lp1), "stale lockfile auto-cleaned after SIGKILL probe")
+        let lk1 = lxa_store.acquireSessionLock(&dbPath, s1)
+        check(lk1.isSome(), "can immediately acquire session lock after previous holder killed")
+        match lk1 {
+            Some(lk) { lxa_store.releaseSessionLock(lk) }
+            None {}
+        }
+    }
+
+    // Without an active runner task, /quit quits immediately instead of hanging
+    for k in &tt.typing("/quit") { a.onInput(k) }
+    let quitCmd = a.stepInput(&tt.key("enter"))
+    check(hasQuitCmd(&quitCmd), "/quit quits immediately when runnerActive is false")
+
+    println("session_lock: ok")
+}
