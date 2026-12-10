@@ -1,0 +1,295 @@
+// lexterm_pty: one pseudoterminal for one tab of the terminal emulator
+// (design/lexterm.md, "Interface: lexterm_pty").
+//
+// The master is made with posix_openpt(O_RDWR|O_NOCTTY), grantpt and
+// unlockpt; the child is started with posix_spawnp and POSIX_SPAWN_SETSID,
+// with file actions that open the slave for fds 0, 1 and 2. glibc calls
+// setsid() in the child before those opens, so the slave becomes the child's
+// controlling terminal: `tty` there prints /dev/pts/N, job control works and
+// full-screen programs run.
+//
+// The master is non-blocking, so read() gives 0 bytes at end of file (or,
+// as Linux reports a master whose slave has gone, EIO, which is treated as
+// end of file) and -1 when nothing is there yet. The window size is set on
+// the master before the child starts, so a child that asks at once (stty
+// size) sees the right one.
+//
+// The parent environment is inherited, with TERM, COLORTERM and LEXTERM
+// overridden for this terminal.
+import "errors"
+import "ffi"
+import "os"
+
+extern "c" fn posixOpenpt(flags: i32): i32 as "posix_openpt"
+extern "c" fn grantpt(fd: i32): i32
+extern "c" fn unlockpt(fd: i32): i32
+extern "c" fn ptsnameR(fd: i32, buf: ptr, n: int): i32 as "ptsname_r"
+extern "c" fn closeFd(fd: i32): i32 as "close"
+extern "c" fn fcntlFd(fd: i32, cmd: i32, arg: int): i32 as "fcntl"
+extern "c" fn ioctlWinsize(fd: i32, request: int, arg: mut &[]byte): i32 as "ioctl"
+extern "c" fn errno(): int as "lxl_errno"
+extern "c" fn sysRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn sysWrite(fd: int, buf: &[byte], n: int): int as "lxllib_write"
+
+// The spawn side. The opaque glibc structures are oversized here on purpose:
+// posix_spawn_file_actions_t is 80 bytes and posix_spawnattr_t 336 bytes on
+// glibc x86-64, and their internals are private.
+extern "c" fn spawnp(pid: mut &[]i32, path: &str, fa: ptr, attr: ptr, argv: &[]ptr, envp: &[]ptr): i32 as "posix_spawnp"
+extern "c" fn faInit(fa: ptr): i32 as "posix_spawn_file_actions_init"
+extern "c" fn faDestroy(fa: ptr): i32 as "posix_spawn_file_actions_destroy"
+extern "c" fn faAddopen(fa: ptr, fd: i32, path: &str, openFlags: i32, mode: i32): i32 as "posix_spawn_file_actions_addopen"
+extern "c" fn attrInit(attr: ptr): i32 as "posix_spawnattr_init"
+extern "c" fn attrDestroy(attr: ptr): i32 as "posix_spawnattr_destroy"
+// posix_spawnattr_setflags takes a C short; an int argument passes in the
+// same register (x86-64), and the callee reads its low 16 bits.
+extern "c" fn attrSetflags(attr: ptr, flags: i32): i32 as "posix_spawnattr_setflags"
+
+extern "c" fn waitpidPid(pid: i32, status: mut &[]i32, options: i32): i32 as "waitpid"
+extern "c" fn killPid(pid: i32, signal: i32): i32 as "kill"
+
+const O_RDWR = 2
+const O_NOCTTY = 0x100
+const O_NONBLOCK = 0x800
+const F_GETFL = 3
+const F_SETFL = 4
+const TIOCSWINSZ = 0x5414
+const WNOHANG = 1
+const SIGHUP = 1
+const SPAWN_SETSID = 0x80
+const FA_BYTES = 128      // >= sizeof(posix_spawn_file_actions_t) = 80
+const ATTR_BYTES = 512    // >= sizeof(posix_spawnattr_t) = 336
+const SLAVE_NAME_BYTES = 128
+
+const EINTR = 4
+const EIO = 5
+const EAGAIN = 11
+const EWOULDBLOCK = 11    // the same value on Linux
+
+// The terminal's master and the child that reads and writes it.
+pub type Pty = record {
+    pub master: int   // the master fd, or -1 once closed
+    pub pid: int      // the child, which is the leader of its own session
+    pub status: int   // waitpid's status word, once exited
+    pub exited: bool
+}
+
+// Starts shell (or $SHELL, or /bin/sh when shell is empty) with args on a new
+// pseudo-terminal of cols by rows, and returns the master end. The child is a
+// session leader with the slave as its controlling terminal.
+pub fn spawn(shell: &str, args: []str, cols: int, rows: int): Result[Pty, str] {
+    let master = posixOpenpt(O_RDWR | O_NOCTTY)
+    if master < 0 { return Err("posix_openpt: " + errors.osError(errno())) }
+    let fd = int(master)
+    if grantpt(i32(fd)) != 0 {
+        let e = errno()
+        closeFd(i32(fd))
+        return Err("grantpt: " + errors.osError(e))
+    }
+    if unlockpt(i32(fd)) != 0 {
+        let e = errno()
+        closeFd(i32(fd))
+        return Err("unlockpt: " + errors.osError(e))
+    }
+    let nameMem = ffi.alloc(SLAVE_NAME_BYTES)
+    if ptsnameR(i32(fd), nameMem.ptr(), nameMem.size()) != 0 {
+        let e = errno()
+        closeFd(i32(fd))
+        return Err("ptsname_r: " + errors.osError(e))
+    }
+    let slave = strFromC(nameMem.ptr())
+
+    // Non-blocking first, so no read or write on the master can park.
+    let flags = fcntlFd(i32(fd), F_GETFL, 0)
+    if flags < 0 || fcntlFd(i32(fd), F_SETFL, int(flags) | O_NONBLOCK) < 0 {
+        let e = errno()
+        closeFd(i32(fd))
+        return Err("fcntl: " + errors.osError(e))
+    }
+
+    // Before the child starts, so that a child that asks at once sees it.
+    if setWinsize(fd, cols, rows) != 0 {
+        let e = errno()
+        closeFd(i32(fd))
+        return Err("TIOCSWINSZ: " + errors.osError(e))
+    }
+
+    // The program and its arguments, as C strings.
+    var parts: []str = []
+    if len(shell) > 0 {
+        append(mut &parts, shell.clone())
+    } else {
+        append(mut &parts, defaultShell())
+    }
+    for a in args { append(mut &parts, a.clone()) }
+    var argMem: []ffi.Mem = []
+    var argv: []ptr = []
+    for a in parts {
+        append(mut &argMem, ffi.cstr(a))
+        append(mut &argv, argMem[len(argMem) - 1].ptr())
+    }
+    append(mut &argv, nullPtr())
+
+    // The environment, likewise; the Mem values live until spawnp returns.
+    let env = childEnv()
+    var envMem: []ffi.Mem = []
+    var envp: []ptr = []
+    for e in env {
+        append(mut &envMem, ffi.cstr(e))
+        append(mut &envp, envMem[len(envMem) - 1].ptr())
+    }
+    append(mut &envp, nullPtr())
+
+    var fa = ffi.alloc(FA_BYTES)
+    var attr = ffi.alloc(ATTR_BYTES)
+    let faRc = faInit(fa.ptr())
+    if faRc != 0 {
+        closeFd(i32(fd))
+        return Err("posix_spawn_file_actions_init: " + errors.osError(int(faRc)))
+    }
+    let attrRc = attrInit(attr.ptr())
+    if attrRc != 0 {
+        faDestroy(fa.ptr())
+        closeFd(i32(fd))
+        return Err("posix_spawnattr_init: " + errors.osError(int(attrRc)))
+    }
+    var i = 0
+    while i < 3 {
+        let r = faAddopen(fa.ptr(), i32(i), slave, O_RDWR, 0)
+        if r != 0 {
+            attrDestroy(attr.ptr())
+            faDestroy(fa.ptr())
+            closeFd(i32(fd))
+            return Err("posix_spawn_file_actions_addopen: " + errors.osError(int(r)))
+        }
+        i += 1
+    }
+    let flagRc = attrSetflags(attr.ptr(), SPAWN_SETSID)
+    if flagRc != 0 {
+        attrDestroy(attr.ptr())
+        faDestroy(fa.ptr())
+        closeFd(i32(fd))
+        return Err("posix_spawnattr_setflags: " + errors.osError(int(flagRc)))
+    }
+
+    var pidOut: []i32 = [0]
+    let rc = spawnp(mut &pidOut, parts[0], fa.ptr(), attr.ptr(), &argv, &envp)
+    attrDestroy(attr.ptr())
+    faDestroy(fa.ptr())
+    if rc != 0 {
+        closeFd(i32(fd))
+        return Err("posix_spawnp " + parts[0] + ": " + errors.osError(int(rc)))
+    }
+    return Ok(Pty{master: fd, pid: int(pidOut[0]), status: 0, exited: false})
+}
+
+// Reads what is available on the master: the count, 0 at end of file, or -1
+// when nothing is there yet (EAGAIN). EINTR is retried; Linux's EIO on a
+// master whose slave has closed, and a closed master, are end of file.
+pub fn (p: &Pty) read(buf: mut &[byte]): int {
+    if p.master < 0 { return 0 }
+    while true {
+        let n = sysRead(p.master, buf, len(buf))
+        if n >= 0 { return n }
+        let e = -n
+        if e == EINTR { continue }
+        if e == EAGAIN || e == EWOULDBLOCK { return -1 }
+        if e == EIO { return 0 }
+        return -1
+    }
+}
+
+// Writes to the master, retrying EINTR and short writes: the bytes written,
+// or -1 when the master would block (or is closed) before anything was.
+pub fn (p: &Pty) write(data: &[byte]): int {
+    if p.master < 0 { return -1 }
+    var off = 0
+    while off < len(data) {
+        let n = sysWrite(p.master, &data[off..len(data)], len(data) - off)
+        if n > 0 {
+            off += n
+            continue
+        }
+        let e = -n
+        if e == EINTR { continue }
+        return if off > 0 { off } else { -1 }
+    }
+    return off
+}
+
+// Sets the terminal's window size. A closed master is ignored.
+pub fn (p: &Pty) resize(cols: int, rows: int) {
+    if p.master < 0 { return }
+    setWinsize(p.master, cols, rows)
+}
+
+// Whether the child has exited, without blocking; the exit status is left in
+// status. True once it has, including on later calls.
+pub fn (p: mut &Pty) pollExited(): bool {
+    if p.exited { return true }
+    if p.pid <= 0 { return false }
+    var st: []i32 = [0]
+    let r = waitpidPid(i32(p.pid), mut &st, WNOHANG)
+    if r == i32(p.pid) {
+        p.status = int(st[0])
+        p.exited = true
+        return true
+    }
+    return false
+}
+
+// Hangs up the child's session (SIGHUP to the process group) and closes the
+// master, so a child that trapped the signal still sees the hangup.
+pub fn (p: mut &Pty) terminate() {
+    if !p.exited && p.pid > 0 { killPid(i32(-p.pid), SIGHUP) }
+    p.close()
+    // Reap a child that has already gone; a child that ignores SIGHUP is
+    // left to the next pollExited (or to init when this process exits).
+    let _ = p.pollExited()
+}
+
+// Closes the master; safe to call more than once.
+pub fn (p: mut &Pty) close() {
+    if p.master >= 0 {
+        closeFd(i32(p.master))
+        p.master = -1
+    }
+}
+
+// The shell to run when the caller names none: $SHELL, else /bin/sh.
+fn defaultShell(): str {
+    return match os.env("SHELL") {
+        Some(s) { if len(s) > 0 { s } else { "/bin/sh" } }
+        None { "/bin/sh" }
+    }
+}
+
+// The parent environment with this terminal's values in place of TERM,
+// COLORTERM and LEXTERM.
+fn childEnv(): []str {
+    var out: []str = []
+    for e in os.environ() {
+        if e.name == "TERM" || e.name == "COLORTERM" || e.name == "LEXTERM" { continue }
+        append(mut &out, e.name + "=" + e.value)
+    }
+    append(mut &out, "TERM=xterm-256color")
+    append(mut &out, "COLORTERM=truecolor")
+    append(mut &out, "LEXTERM=1")
+    return out
+}
+
+// TIOCSWINSZ with struct winsize: 8 bytes, rows at 0, cols at 2, then the
+// pixel sizes (0). Returns ioctl's result.
+fn setWinsize(fd: int, cols: int, rows: int): int {
+    var ws: []byte = array(8, 0)
+    putU16(mut &ws, 0, rows)
+    putU16(mut &ws, 2, cols)
+    return int(ioctlWinsize(i32(fd), TIOCSWINSZ, mut &ws))
+}
+
+// A C u16 at byte offset at, little-endian, clamped to 1..65535 (a terminal
+// of no rows or columns would divide by zero in a full-screen program).
+fn putU16(m: mut &[]byte, at: int, v: int) {
+    let n = if v < 1 { 1 } else if v > 65535 { 65535 } else { v }
+    m[at] = byte(n & 0xFF)
+    m[at + 1] = byte((n >> 8) & 0xFF)
+}

@@ -1,0 +1,1564 @@
+// lexterm_vt: the terminal state machine and VT parser for lexterm.
+//
+//     var t = lexterm_vt.newTerm(80, 24)
+//     t.feed(data.bytes())
+//     for y in 0..t.rows {
+//         for x in 0..t.cols {
+//             let c = t.cell(x, y)        // width 0 means the cell after a wide rune
+//             ...
+//         }
+//     }
+//     let reply = t.takeReply()           // DSR/DA/window-size answers for the PTY
+//
+// The parser is a byte-driven state machine fed by `feed`, so a sequence or a
+// UTF-8 rune may be split across calls. The screen is a flat `[]Cell` grid
+// held in the terminal: an attribute is a `value record`, and a wide rune
+// (width 2) is followed by a continuation cell with cp 0 and width 0.
+//
+// Phase 0 coverage: UTF-8, C0, ESC 7/8/D/E/M/c, charset G0/G1 (DEC special
+// graphics), CSI cursor movement, erase, insert/delete, scroll region, SGR
+// (16/256/truecolour, flags, underline colour), save/restore, modes (?25,
+// ?1049/?1047/?47, ?7, ?6, ?1, 4, 20, ?2004, mouse modes accepted and
+// ignored), DSR/DA replies, OSC 0/2 title, OSC 7 cwd and OSC 9;4 progress.
+// Other OSC commands are accepted and ignored, and a payload over 64 KiB is
+// discarded; DCS, APC, PM and SOS payloads are ignored until ST.
+//
+// The scroll region limits scrolling and vertical cursor movement, and origin
+// mode makes row addressing relative to it; there are no left/right margins.
+// The alternate screen keeps its own grid: ?1049 saves the main cursor and
+// restores it on exit, ?1047 and ?47 do not. Clearing the alternate screen
+// does not move the cursor (as in xterm).
+//
+// Known phase 0 limitations, by design:
+// - Combining marks (width 0) are ignored: they neither advance the cursor
+//   nor attach to the previous cell. Shaping is phase 1.
+// - No reflow on resize; the overlap is copied top-left anchored.
+// - No scrollback: scrolled-off lines are dropped.
+// - No graphics: DCS and APC payloads (Kitty graphics, sixel) are discarded.
+// - Erased cells take the default attribute, not the current background.
+import "strings"
+import "unicode_width"
+
+pub const DEFAULT_FG: int = -1
+pub const DEFAULT_BG: int = -2
+
+// SGR attribute flags (Attr.flags).
+pub const FLAG_BOLD = 1
+pub const FLAG_DIM = 2
+pub const FLAG_ITALIC = 4
+pub const FLAG_UNDERLINE = 8
+pub const FLAG_BLINK = 16
+pub const FLAG_REVERSE = 32
+pub const FLAG_HIDDEN = 64
+pub const FLAG_STRIKE = 128
+
+// A cell's colours and flags. Colours are encoded as DEFAULT_FG (-1),
+// DEFAULT_BG (-2), a palette index 0..255, or a truecolour value
+// 0x1000000 | (r << 16) | (g << 8) | b. ul is the underline colour with the
+// same encoding, and -1 for "the foreground's".
+pub type Attr = value record { pub fg: int; pub bg: int; pub ul: int; pub flags: int }
+
+// One column of the grid. width is the display width of cp: 1, 2 for a wide
+// rune, or 0 for the continuation cell that follows a wide rune (cp is 0 in
+// that cell, and a renderer skips it).
+pub type Cell = value record { pub cp: int; pub attr: Attr; pub width: int }
+
+pub type Term = record {
+    pub cols: int
+    pub rows: int
+    pub cells: []Cell
+    pub cursorX: int
+    pub cursorY: int
+    pub cursorVisible: bool
+    pub cursorShape: int
+    pub title: str
+    pub cwd: str
+    pub progressState: int
+    pub progressPct: int
+    pub dirty: bool
+
+    // ---------------------------------------------------------- parser
+    state: int
+    params: []int
+    subs: []bool
+    curParam: int
+    atGroupStart: bool
+    csiPrivate: byte
+    escChar: byte
+
+    // ---------------------------------------------------------- UTF-8
+    u8Need: int
+    u8Rune: int
+    u8Lo: int
+    u8Hi: int
+
+    // ---------------------------------------------------------- OSC
+    osc: str
+    oscOverflow: bool
+
+    // ---------------------------------------------------------- charsets
+    g0Dec: bool
+    g1Dec: bool
+    usingG1: bool
+
+    // ---------------------------------------------------------- modes
+    autowrap: bool
+    origin: bool
+    insertMode: bool
+    lnm: bool
+    cursorKeysApp: bool
+    bracketedPaste: bool
+    mouseMode: int
+    mouseEncoding: int
+
+    // ---------------------------------------------------------- margins
+    topMargin: int
+    bottomMargin: int
+
+    // ---------------------------------------------------------- saved cursor
+    savedX: int
+    savedY: int
+    savedAttr: Attr
+    savedPending: bool
+    savedOrigin: bool
+    savedValid: bool
+
+    // ---------------------------------------------------------- alt screen
+    altCells: []Cell
+    inAlt: bool
+    altSaved: bool
+    mainX: int
+    mainY: int
+    mainAttr: Attr
+    mainPending: bool
+    mainOrigin: bool
+
+    // ---------------------------------------------------------- misc
+    pendingWrap: bool
+    attr: Attr
+    lastPrintable: int
+    bell: bool
+    reply: str
+    tabs: []bool
+}
+
+// ---------------------------------------------------------------- parser states
+
+const ST_GROUND = 0
+const ST_ESC = 1
+const ST_CSI = 2
+const ST_OSC = 3
+const ST_OSC_ESC = 4
+const ST_STR = 5
+const ST_STR_ESC = 6
+const ST_CHARSET = 7
+const ST_HASH = 8
+const ST_PERCENT = 9
+
+// An OSC or DCS payload longer than this is discarded.
+const PAYLOAD_MAX = 65536
+
+// A parameter digit stops growing past this, so a hostile sequence cannot
+// overflow the int.
+const PARAM_MAX = 1000000
+
+// DEC special graphics maps 0x60..0x7E; the rest of the range is itself.
+const DEC_MAP: []int = [
+    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1, 0x2424, 0x240B,
+    0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD,
+    0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3,
+    0x00B7,
+]
+
+// ---------------------------------------------------------------- construction
+
+fn blankAttr(): Attr {
+    return Attr{fg: DEFAULT_FG, bg: DEFAULT_BG, ul: -1, flags: 0}
+}
+
+fn blankCell(): Cell {
+    return Cell{cp: 32, attr: blankAttr(), width: 1}
+}
+
+fn blankGrid(cols: int, rows: int): []Cell {
+    return array(cols * rows, blankCell())
+}
+
+fn defaultTabs(cols: int): []bool {
+    var tabs: []bool = []
+    for x in 0..cols { append(mut &tabs, x % 8 == 0) }
+    return tabs
+}
+
+pub fn newTerm(cols: int, rows: int): Term {
+    let nc = if cols < 1 { 1 } else { cols }
+    let nr = if rows < 1 { 1 } else { rows }
+    return Term{
+        cols: nc,
+        rows: nr,
+        cells: blankGrid(nc, nr),
+        cursorX: 0,
+        cursorY: 0,
+        cursorVisible: true,
+        cursorShape: 0,
+        title: "",
+        cwd: "",
+        progressState: 0,
+        progressPct: 0,
+        dirty: true,
+        state: ST_GROUND,
+        params: [],
+        subs: [],
+        curParam: 0,
+        atGroupStart: true,
+        csiPrivate: byte(0),
+        escChar: byte(0),
+        u8Need: 0,
+        u8Rune: 0,
+        u8Lo: 0x80,
+        u8Hi: 0xBF,
+        osc: "",
+        oscOverflow: false,
+        g0Dec: false,
+        g1Dec: false,
+        usingG1: false,
+        autowrap: true,
+        origin: false,
+        insertMode: false,
+        lnm: false,
+        cursorKeysApp: false,
+        bracketedPaste: false,
+        mouseMode: 0,
+        mouseEncoding: 0,
+        topMargin: 0,
+        bottomMargin: nr - 1,
+        savedX: 0,
+        savedY: 0,
+        savedAttr: blankAttr(),
+        savedPending: false,
+        savedOrigin: false,
+        savedValid: false,
+        altCells: blankGrid(nc, nr),
+        inAlt: false,
+        altSaved: false,
+        mainX: 0,
+        mainY: 0,
+        mainAttr: blankAttr(),
+        mainPending: false,
+        mainOrigin: false,
+        pendingWrap: false,
+        attr: blankAttr(),
+        lastPrintable: 32,
+        bell: false,
+        reply: "",
+        tabs: defaultTabs(nc),
+    }
+}
+
+// ---------------------------------------------------------------- public queries
+
+// The cell at (x, y); a blank cell outside the grid.
+pub fn (t: &Term) cell(x: int, y: int): Cell {
+    if x < 0 || y < 0 || x >= t.cols || y >= t.rows { return blankCell() }
+    return t.cells[y * t.cols + x]
+}
+
+// The queued replies for the PTY (DSR, DA1, DA2, window size), emptying the queue.
+pub fn (t: mut &Term) takeReply(): str {
+    return replace(mut &t.reply, "")
+}
+
+pub fn (t: mut &Term) clearDirty() {
+    t.dirty = false
+}
+
+// ---------------------------------------------------------------- input
+
+pub fn (t: mut &Term) feed(bytes: &[byte]) {
+    for b in bytes { t.feedByte(b) }
+}
+
+fn (t: mut &Term) feedByte(b: byte) {
+    if t.state == ST_OSC {
+        if b == '\x07' {
+            t.finishOsc()
+        } else if b == '\x1b' {
+            t.state = ST_OSC_ESC
+        } else if t.oscOverflow {
+            // discard the rest of an over-long payload
+        } else if len(t.osc) >= PAYLOAD_MAX {
+            t.oscOverflow = true
+        } else {
+            t.osc.addByte(b)
+        }
+        return
+    }
+    if t.state == ST_OSC_ESC {
+        if b == '\\' {
+            t.finishOsc()
+        } else {
+            // an ESC that is not ST aborts the OSC and starts a new sequence
+            t.osc.clear()
+            t.oscOverflow = false
+            t.state = ST_ESC
+            t.feedByte(b)
+        }
+        return
+    }
+    if t.state == ST_STR {
+        // DCS, SOS, PM and APC payloads: discarded until ST
+        if b == '\x1b' { t.state = ST_STR_ESC }
+        return
+    }
+    if t.state == ST_STR_ESC {
+        if b == '\\' {
+            t.state = ST_GROUND
+        } else {
+            // an ESC that is not ST aborts the string and starts a new sequence
+            t.state = ST_ESC
+            t.feedByte(b)
+        }
+        return
+    }
+    if t.state == ST_ESC {
+        t.escByte(b)
+        return
+    }
+    if t.state == ST_CSI {
+        t.csiByte(b)
+        return
+    }
+    if t.state == ST_CHARSET {
+        t.designateCharset(b)
+        t.state = ST_GROUND
+        return
+    }
+    if t.state == ST_HASH {
+        if b == '8' { t.alignmentTest() }
+        t.state = ST_GROUND
+        return
+    }
+    if t.state == ST_PERCENT {
+        t.state = ST_GROUND
+        return
+    }
+    // ground: UTF-8 first, so a rune split across feeds resumes here
+    if t.u8Need > 0 || b >= byte(0x80) {
+        t.utf8Byte(b)
+    } else {
+        t.groundByte(b)
+    }
+}
+
+fn (t: mut &Term) groundByte(b: byte) {
+    let v = int(b)
+    if b == '\x1b' {
+        t.state = ST_ESC
+        return
+    }
+    if v < 0x20 {
+        if b == '\x07' {
+            t.bell = true
+        } else if b == '\x08' {
+            t.backspace()
+        } else if b == '\x09' {
+            t.tabForward()
+        } else if b == '\x0a' || b == '\x0b' || b == '\x0c' {
+            if t.lnm { t.cursorX = 0 }
+            t.linefeed()
+        } else if b == '\x0d' {
+            t.carriageReturn()
+        } else if b == '\x0e' {
+            t.usingG1 = true
+        } else if b == '\x0f' {
+            t.usingG1 = false
+        }
+        // NUL, ENQ, CAN, SUB and the rest are ignored
+        return
+    }
+    if b == '\x7f' { return }
+    t.printRune(v)
+}
+
+// One byte of an incremental UTF-8 decoder: a rune split across feed calls
+// stays pending, and an invalid part becomes U+FFFD (one per maximal invalid
+// subpart, as Unicode recommends). A byte that cannot continue the pending
+// sequence is decoded as its own start after the replacement.
+fn (t: mut &Term) utf8Byte(b: byte) {
+    let v = int(b)
+    if t.u8Need == 0 {
+        var n = 0
+        var r = 0
+        var lo = 0x80
+        var hi = 0xBF
+        if v >= 0xC2 && v <= 0xDF {
+            n = 2
+            r = v & 0x1F
+        } else if v >= 0xE0 && v <= 0xEF {
+            n = 3
+            r = v & 0x0F
+            if v == 0xE0 { lo = 0xA0 }
+            if v == 0xED { hi = 0x9F }
+        } else if v >= 0xF0 && v <= 0xF4 {
+            n = 4
+            r = v & 0x07
+            if v == 0xF0 { lo = 0x90 }
+            if v == 0xF4 { hi = 0x8F }
+        } else {
+            t.printRune(0xFFFD)
+            return
+        }
+        t.u8Need = n - 1
+        t.u8Rune = r
+        t.u8Lo = lo
+        t.u8Hi = hi
+        return
+    }
+    if v < t.u8Lo || v > t.u8Hi {
+        t.u8Need = 0
+        t.printRune(0xFFFD)
+        t.utf8Byte(b)
+        return
+    }
+    t.u8Rune = (t.u8Rune << 6) | (v & 0x3F)
+    t.u8Lo = 0x80
+    t.u8Hi = 0xBF
+    t.u8Need -= 1
+    if t.u8Need == 0 {
+        let r = t.u8Rune
+        t.u8Rune = 0
+        t.printRune(r)
+    }
+}
+
+fn (t: &Term) decActive(): bool {
+    return if t.usingG1 { t.g1Dec } else { t.g0Dec }
+}
+
+fn decMap(cp: int): int {
+    if cp < 0x60 || cp > 0x7E { return cp }
+    return DEC_MAP[cp - 0x60]
+}
+
+// ---------------------------------------------------------------- writing
+
+fn (t: mut &Term) printRune(r: int) {
+    let cp = if t.decActive() { decMap(r) } else { r }
+    let w = unicode_width.runeWidth(cp)
+    if w == 0 {
+        // combining marks and format characters: a phase 1 item, ignored
+        return
+    }
+    if t.pendingWrap {
+        t.pendingWrap = false
+        t.cursorX = 0
+        t.linefeed()
+    }
+    if w == 2 && t.cursorX + 1 >= t.cols {
+        if !t.autowrap { return }
+        t.cursorX = 0
+        t.linefeed()
+        if t.cols < 2 { return }
+    }
+    if t.cursorX >= t.cols { t.cursorX = t.cols - 1 }
+    if t.cursorY >= t.rows { t.cursorY = t.rows - 1 }
+    if t.insertMode { t.insertCells(w) }
+    // clear both halves of a wide rune the rune is about to overwrite
+    t.blankAt(t.cursorX, t.cursorY)
+    if w == 2 { t.blankAt(t.cursorX + 1, t.cursorY) }
+    t.putCell(t.cursorX, t.cursorY, Cell{cp: cp, attr: t.attr, width: w})
+    if w == 2 {
+        t.putCell(t.cursorX + 1, t.cursorY, Cell{cp: 0, attr: t.attr, width: 0})
+    }
+    t.lastPrintable = cp
+    t.dirty = true
+    t.cursorX += w
+    if t.cursorX >= t.cols {
+        if t.autowrap { t.pendingWrap = true }
+        t.cursorX = t.cols - 1
+    }
+}
+
+fn (t: mut &Term) putCell(x: int, y: int, c: Cell) {
+    if x < 0 || y < 0 || x >= t.cols || y >= t.rows { return }
+    t.cells[y * t.cols + x] = c
+}
+
+// Blank one cell, and the other half of a wide rune it belongs to.
+fn (t: mut &Term) blankAt(x: int, y: int) {
+    if x < 0 || y < 0 || x >= t.cols || y >= t.rows { return }
+    let i = y * t.cols + x
+    let c = t.cells[i]
+    t.cells[i] = blankCell()
+    if c.width == 0 && x > 0 {
+        let pi = i - 1
+        if t.cells[pi].width == 2 { t.cells[pi] = blankCell() }
+    }
+    if c.width == 2 && x + 1 < t.cols {
+        let ni = i + 1
+        if t.cells[ni].width == 0 { t.cells[ni] = blankCell() }
+    }
+}
+
+// Blank a row range, both ends inclusive.
+fn (t: mut &Term) eraseCells(y: int, x0: int, x1: int) {
+    if y < 0 || y >= t.rows { return }
+    var a = x0
+    var b = x1
+    if a < 0 { a = 0 }
+    if b > t.cols - 1 { b = t.cols - 1 }
+    var x = a
+    while x <= b {
+        t.blankAt(x, y)
+        x += 1
+    }
+    t.dirty = true
+}
+
+fn (t: mut &Term) eraseRows(y0: int, y1: int) {
+    var y = y0
+    while y <= y1 && y < t.rows {
+        t.eraseCells(y, 0, t.cols - 1)
+        y += 1
+    }
+}
+
+// A row after a shift: repair continuations left without their wide rune.
+fn (t: mut &Term) fixRow(y: int) {
+    var x = 0
+    while x < t.cols {
+        let i = y * t.cols + x
+        let c = t.cells[i]
+        if c.width == 0 {
+            if x == 0 || t.cells[i - 1].width != 2 { t.cells[i] = blankCell() }
+        } else if c.width == 2 {
+            if x + 1 >= t.cols || t.cells[i + 1].width != 0 { t.cells[i] = blankCell() }
+        }
+        x += 1
+    }
+}
+
+fn (t: mut &Term) carriageReturn() {
+    t.cursorX = 0
+    t.pendingWrap = false
+    t.dirty = true
+}
+
+fn (t: mut &Term) linefeed() {
+    t.pendingWrap = false
+    if t.cursorY == t.bottomMargin {
+        t.scrollUpRange(t.topMargin, t.bottomMargin, 1)
+    } else if t.cursorY < t.rows - 1 {
+        t.cursorY += 1
+    }
+    t.dirty = true
+}
+
+fn (t: mut &Term) backspace() {
+    t.pendingWrap = false
+    if t.cursorX > 0 { t.cursorX -= 1 }
+    t.dirty = true
+}
+
+fn (t: mut &Term) tabForward() {
+    t.pendingWrap = false
+    var x = t.cursorX + 1
+    while x < t.cols {
+        if x < len(t.tabs) && t.tabs[x] { break }
+        x += 1
+    }
+    if x >= t.cols { x = t.cols - 1 }
+    if x != t.cursorX { t.dirty = true }
+    t.cursorX = x
+}
+
+fn (t: mut &Term) index() {
+    t.pendingWrap = false
+    if t.cursorY == t.bottomMargin {
+        t.scrollUpRange(t.topMargin, t.bottomMargin, 1)
+    } else if t.cursorY < t.rows - 1 {
+        t.cursorY += 1
+    }
+    t.dirty = true
+}
+
+fn (t: mut &Term) nextLine() {
+    t.cursorX = 0
+    t.index()
+}
+
+fn (t: mut &Term) reverseIndex() {
+    t.pendingWrap = false
+    if t.cursorY == t.topMargin {
+        t.scrollDownRange(t.topMargin, t.bottomMargin, 1)
+    } else if t.cursorY > 0 {
+        t.cursorY -= 1
+    }
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- scrolling
+
+fn (t: mut &Term) scrollUpRange(y0: int, y1: int, n: int) {
+    let h = y1 - y0 + 1
+    var k = n
+    if k > h { k = h }
+    if k < 1 { return }
+    var y = y0
+    while y + k <= y1 {
+        let src = (y + k) * t.cols
+        let dst = y * t.cols
+        var x = 0
+        while x < t.cols {
+            let v = t.cells[src + x]
+            t.cells[dst + x] = v
+            x += 1
+        }
+        y += 1
+    }
+    while y <= y1 {
+        let dst = y * t.cols
+        var x = 0
+        while x < t.cols {
+            t.cells[dst + x] = blankCell()
+            x += 1
+        }
+        y += 1
+    }
+    t.dirty = true
+}
+
+fn (t: mut &Term) scrollDownRange(y0: int, y1: int, n: int) {
+    let h = y1 - y0 + 1
+    var k = n
+    if k > h { k = h }
+    if k < 1 { return }
+    var y = y1
+    while y - k >= y0 {
+        let src = (y - k) * t.cols
+        let dst = y * t.cols
+        var x = 0
+        while x < t.cols {
+            let v = t.cells[src + x]
+            t.cells[dst + x] = v
+            x += 1
+        }
+        y -= 1
+    }
+    while y >= y0 {
+        let dst = y * t.cols
+        var x = 0
+        while x < t.cols {
+            t.cells[dst + x] = blankCell()
+            x += 1
+        }
+        y -= 1
+    }
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- cursor
+
+fn (t: mut &Term) moveTo(x: int, y: int) {
+    var nx = x
+    var ny = y
+    if nx < 0 { nx = 0 }
+    if nx > t.cols - 1 { nx = t.cols - 1 }
+    if ny < 0 { ny = 0 }
+    if ny > t.rows - 1 { ny = t.rows - 1 }
+    if nx != t.cursorX || ny != t.cursorY { t.dirty = true }
+    t.cursorX = nx
+    t.cursorY = ny
+    t.pendingWrap = false
+}
+
+fn (t: &Term) param(i: int, def: int): int {
+    if i >= len(t.params) { return def }
+    if t.params[i] == 0 { return def }
+    return t.params[i]
+}
+
+fn clampInt(v: int, lo: int, hi: int): int {
+    var r = v
+    if r < lo { r = lo }
+    if r > hi { r = hi }
+    return r
+}
+
+// Vertical moves stop at the scroll region when the cursor is inside it, and
+// at the screen edges when it is outside (a margin may be set under the cursor).
+fn (t: &Term) rowLow(): int {
+    if t.cursorY < t.topMargin || t.cursorY > t.bottomMargin { return 0 }
+    return t.topMargin
+}
+
+fn (t: &Term) rowHigh(): int {
+    if t.cursorY < t.topMargin || t.cursorY > t.bottomMargin { return t.rows - 1 }
+    return t.bottomMargin
+}
+
+fn (t: mut &Term) cursorUp(n: int) {
+    let y = clampInt(t.cursorY - n, t.rowLow(), t.rowHigh())
+    t.moveTo(t.cursorX, y)
+}
+
+fn (t: mut &Term) cursorDown(n: int) {
+    let y = clampInt(t.cursorY + n, t.rowLow(), t.rowHigh())
+    t.moveTo(t.cursorX, y)
+}
+
+fn (t: mut &Term) cursorForward(n: int) {
+    t.moveTo(clampInt(t.cursorX + n, 0, t.cols - 1), t.cursorY)
+}
+
+fn (t: mut &Term) cursorBack(n: int) {
+    t.moveTo(clampInt(t.cursorX - n, 0, t.cols - 1), t.cursorY)
+}
+
+fn (t: mut &Term) cursorNextLine(n: int) {
+    let y = clampInt(t.cursorY + n, t.rowLow(), t.rowHigh())
+    t.moveTo(0, y)
+}
+
+fn (t: mut &Term) cursorPrevLine(n: int) {
+    let y = clampInt(t.cursorY - n, t.rowLow(), t.rowHigh())
+    t.moveTo(0, y)
+}
+
+fn (t: mut &Term) cursorColumn(n: int) {
+    t.moveTo(clampInt(n - 1, 0, t.cols - 1), t.cursorY)
+}
+
+// CUP/CHA use 1-based rows and columns; origin mode makes rows relative to
+// the scroll region.
+fn (t: mut &Term) cursorPosition(row: int, col: int) {
+    var y = row - 1
+    if t.origin {
+        y = t.topMargin + row - 1
+        y = clampInt(y, t.topMargin, t.bottomMargin)
+    } else {
+        y = clampInt(y, 0, t.rows - 1)
+    }
+    t.moveTo(clampInt(col - 1, 0, t.cols - 1), y)
+}
+
+fn (t: mut &Term) linePosition(row: int) {
+    var y = row - 1
+    if t.origin {
+        y = clampInt(t.topMargin + row - 1, t.topMargin, t.bottomMargin)
+    } else {
+        y = clampInt(y, 0, t.rows - 1)
+    }
+    t.moveTo(t.cursorX, y)
+}
+
+// ---------------------------------------------------------------- erase
+
+fn (t: mut &Term) eraseDisplay(mode: int) {
+    if mode == 0 {
+        t.eraseCells(t.cursorY, t.cursorX, t.cols - 1)
+        if t.cursorY + 1 < t.rows { t.eraseRows(t.cursorY + 1, t.rows - 1) }
+    } else if mode == 1 {
+        if t.cursorY > 0 { t.eraseRows(0, t.cursorY - 1) }
+        t.eraseCells(t.cursorY, 0, t.cursorX)
+    } else {
+        // 2, and 3 (no scrollback in phase 0)
+        t.eraseRows(0, t.rows - 1)
+    }
+    t.dirty = true
+}
+
+fn (t: mut &Term) eraseLine(mode: int) {
+    if mode == 0 {
+        t.eraseCells(t.cursorY, t.cursorX, t.cols - 1)
+    } else if mode == 1 {
+        t.eraseCells(t.cursorY, 0, t.cursorX)
+    } else {
+        t.eraseCells(t.cursorY, 0, t.cols - 1)
+    }
+    t.dirty = true
+}
+
+fn (t: mut &Term) eraseChars(n: int) {
+    t.eraseCells(t.cursorY, t.cursorX, clampInt(t.cursorX + n - 1, 0, t.cols - 1))
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- insert/delete
+
+fn (t: mut &Term) insertCells(n: int) {
+    let y = t.cursorY
+    let x = t.cursorX
+    var k = n
+    if k < 1 { k = 1 }
+    if k > t.cols - x { k = t.cols - x }
+    var i = t.cols - 1
+    while i >= x + k {
+        let v = t.cells[y * t.cols + i - k]
+        t.cells[y * t.cols + i] = v
+        i -= 1
+    }
+    while i >= x {
+        t.cells[y * t.cols + i] = blankCell()
+        i -= 1
+    }
+    t.fixRow(y)
+    t.dirty = true
+}
+
+fn (t: mut &Term) deleteCells(n: int) {
+    let y = t.cursorY
+    let x = t.cursorX
+    var k = n
+    if k < 1 { k = 1 }
+    if k > t.cols - x { k = t.cols - x }
+    var i = x
+    while i + k < t.cols {
+        let v = t.cells[y * t.cols + i + k]
+        t.cells[y * t.cols + i] = v
+        i += 1
+    }
+    while i < t.cols {
+        t.cells[y * t.cols + i] = blankCell()
+        i += 1
+    }
+    t.fixRow(y)
+    t.dirty = true
+}
+
+fn (t: mut &Term) insertLines(n: int) {
+    if t.cursorY < t.topMargin || t.cursorY > t.bottomMargin { return }
+    t.scrollDownRange(t.cursorY, t.bottomMargin, n)
+    t.pendingWrap = false
+}
+
+fn (t: mut &Term) deleteLines(n: int) {
+    if t.cursorY < t.topMargin || t.cursorY > t.bottomMargin { return }
+    t.scrollUpRange(t.cursorY, t.bottomMargin, n)
+    t.pendingWrap = false
+}
+
+// ---------------------------------------------------------------- SGR
+
+fn (t: mut &Term) setFlag(f: int, on: bool) {
+    if on {
+        t.attr.flags = t.attr.flags | f
+    } else {
+        t.attr.flags = t.attr.flags & ~f
+    }
+}
+
+fn clampByte(v: int): int {
+    return clampInt(v, 0, 255)
+}
+
+fn (t: mut &Term) applyColour(code: int, v: int) {
+    if code == 38 {
+        t.attr.fg = if v >= 0 && v <= 255 { v } else { DEFAULT_FG }
+    } else if code == 48 {
+        t.attr.bg = if v >= 0 && v <= 255 { v } else { DEFAULT_BG }
+    } else {
+        t.attr.ul = if v >= 0 && v <= 255 { v } else { -1 }
+    }
+}
+
+fn (t: mut &Term) applyRgb(code: int, r: int, g: int, b: int) {
+    let c = 0x1000000 | (clampByte(r) << 16) | (clampByte(g) << 8) | clampByte(b)
+    if code == 38 {
+        t.attr.fg = c
+    } else if code == 48 {
+        t.attr.bg = c
+    } else {
+        t.attr.ul = c
+    }
+}
+
+// A 38/48/58 colour spec starting at params[i]: "5;n", "2;r;g;b", or the
+// colon form "38:2::r:g:b" (the colour-space field is skipped). Returns the
+// index just past the spec.
+fn (t: mut &Term) sgrColour(i: int): int {
+    let n = len(t.params)
+    let code = t.params[i]
+    if i + 1 >= n { return i + 1 }
+    let mode = t.params[i + 1]
+    if t.subs[i + 1] {
+        var j = i + 1
+        while j < n && t.subs[j] { j += 1 }
+        if mode == 5 {
+            if j - i >= 3 { t.applyColour(code, t.params[i + 2]) }
+        } else if mode == 2 {
+            let extra = j - i - 2
+            let base = if extra >= 4 { i + 3 } else { i + 2 }
+            if base + 2 < n {
+                t.applyRgb(code, t.params[base], t.params[base + 1], t.params[base + 2])
+            }
+        }
+        return j
+    }
+    if mode == 5 && i + 2 < n {
+        t.applyColour(code, t.params[i + 2])
+        return i + 3
+    }
+    if mode == 2 && i + 4 < n {
+        t.applyRgb(code, t.params[i + 2], t.params[i + 3], t.params[i + 4])
+        return i + 5
+    }
+    return i + 2
+}
+
+fn (t: mut &Term) sgr() {
+    let n = len(t.params)
+    if n == 0 {
+        t.attr = blankAttr()
+        t.dirty = true
+        return
+    }
+    var i = 0
+    while i < n {
+        let code = t.params[i]
+        var next = i + 1
+        if code == 0 {
+            t.attr = blankAttr()
+        } else if code == 1 {
+            t.setFlag(FLAG_BOLD, true)
+        } else if code == 2 {
+            t.setFlag(FLAG_DIM, true)
+        } else if code == 3 {
+            t.setFlag(FLAG_ITALIC, true)
+        } else if code == 4 {
+            // "4:x" (underline style) sets an underline; the style is phase 1
+            t.setFlag(FLAG_UNDERLINE, true)
+        } else if code == 5 || code == 6 {
+            t.setFlag(FLAG_BLINK, true)
+        } else if code == 7 {
+            t.setFlag(FLAG_REVERSE, true)
+        } else if code == 8 {
+            t.setFlag(FLAG_HIDDEN, true)
+        } else if code == 9 {
+            t.setFlag(FLAG_STRIKE, true)
+        } else if code == 21 {
+            t.setFlag(FLAG_UNDERLINE, true)
+        } else if code == 22 {
+            t.setFlag(FLAG_BOLD, false)
+            t.setFlag(FLAG_DIM, false)
+        } else if code == 23 {
+            t.setFlag(FLAG_ITALIC, false)
+        } else if code == 24 {
+            t.setFlag(FLAG_UNDERLINE, false)
+        } else if code == 25 {
+            t.setFlag(FLAG_BLINK, false)
+        } else if code == 27 {
+            t.setFlag(FLAG_REVERSE, false)
+        } else if code == 28 {
+            t.setFlag(FLAG_HIDDEN, false)
+        } else if code == 29 {
+            t.setFlag(FLAG_STRIKE, false)
+        } else if code >= 30 && code <= 37 {
+            t.attr.fg = code - 30
+        } else if code == 39 {
+            t.attr.fg = DEFAULT_FG
+        } else if code >= 40 && code <= 47 {
+            t.attr.bg = code - 40
+        } else if code == 49 {
+            t.attr.bg = DEFAULT_BG
+        } else if code >= 90 && code <= 97 {
+            t.attr.fg = code - 90 + 8
+        } else if code >= 100 && code <= 107 {
+            t.attr.bg = code - 100 + 8
+        } else if code == 38 || code == 48 || code == 58 {
+            next = t.sgrColour(i)
+        }
+        // any remaining subparams of this code (e.g. "4:3") belong to it
+        while next < n && t.subs[next] { next += 1 }
+        i = next
+    }
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- modes
+
+fn (t: mut &Term) setModes(on: bool) {
+    var i = 0
+    while i < len(t.params) {
+        if !t.subs[i] { t.setMode(t.params[i], on) }
+        i += 1
+    }
+    t.dirty = true
+}
+
+fn (t: mut &Term) setMode(n: int, on: bool) {
+    if n == 4 {
+        t.insertMode = on
+    } else if n == 20 {
+        t.lnm = on
+    }
+    // other ANSI modes are accepted and ignored
+}
+
+fn (t: mut &Term) setPrivateMode(n: int, on: bool) {
+    if n == 25 {
+        t.cursorVisible = on
+    } else if n == 1 {
+        t.cursorKeysApp = on
+    } else if n == 6 {
+        t.origin = on
+        t.moveTo(0, if on { t.topMargin } else { 0 })
+    } else if n == 7 {
+        t.autowrap = on
+        if !on { t.pendingWrap = false }
+    } else if n == 47 || n == 1047 {
+        if on { t.enterAlt(false) } else { t.leaveAlt(false) }
+    } else if n == 1049 {
+        if on { t.enterAlt(true) } else { t.leaveAlt(true) }
+    } else if n == 2004 {
+        t.bracketedPaste = on
+    } else if n == 1000 || n == 1002 || n == 1003 {
+        t.mouseMode = if on { n } else { 0 }
+    } else if n == 1006 || n == 1015 {
+        t.mouseEncoding = if on { n } else { 0 }
+    }
+    // ?12, ?1004, ?1005, ?1010-?1016, ?2026, ... accepted and ignored
+}
+
+fn (t: mut &Term) setPrivateModes(on: bool) {
+    var i = 0
+    while i < len(t.params) {
+        if !t.subs[i] { t.setPrivateMode(t.params[i], on) }
+        i += 1
+    }
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- alt screen
+
+fn (t: mut &Term) enterAlt(saveCursor: bool) {
+    if t.inAlt { return }
+    if saveCursor {
+        t.mainX = t.cursorX
+        t.mainY = t.cursorY
+        t.mainAttr = t.attr
+        t.mainPending = t.pendingWrap
+        t.mainOrigin = t.origin
+        t.altSaved = true
+    }
+    let alt = replace(mut &t.altCells, [])
+    let main = replace(mut &t.cells, alt)
+    t.altCells = main
+    t.inAlt = true
+    // the alt screen starts cleared; clearing does not move the cursor
+    var i = 0
+    while i < len(t.cells) {
+        t.cells[i] = blankCell()
+        i += 1
+    }
+    t.pendingWrap = false
+    t.dirty = true
+}
+
+fn (t: mut &Term) leaveAlt(restoreCursor: bool) {
+    if !t.inAlt { return }
+    let alt = replace(mut &t.altCells, [])
+    let main = replace(mut &t.cells, alt)
+    t.altCells = main
+    t.inAlt = false
+    if restoreCursor && t.altSaved {
+        t.moveTo(t.mainX, t.mainY)
+        t.attr = t.mainAttr
+        t.pendingWrap = t.mainPending
+        t.origin = t.mainOrigin
+        t.altSaved = false
+    }
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- cursor save
+
+fn (t: mut &Term) saveCursor() {
+    t.savedX = t.cursorX
+    t.savedY = t.cursorY
+    t.savedAttr = t.attr
+    t.savedPending = t.pendingWrap
+    t.savedOrigin = t.origin
+    t.savedValid = true
+}
+
+fn (t: mut &Term) restoreCursor() {
+    if !t.savedValid { return }
+    t.moveTo(t.savedX, t.savedY)
+    t.attr = t.savedAttr
+    t.pendingWrap = t.savedPending
+    t.origin = t.savedOrigin
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- margins and reset
+
+fn (t: mut &Term) setMargins(top: int, bottom: int) {
+    var a = top - 1
+    var b = bottom - 1
+    if b < 0 || b > t.rows - 1 { b = t.rows - 1 }
+    if a < 0 { a = 0 }
+    if a >= b { return }
+    t.topMargin = a
+    t.bottomMargin = b
+    t.moveTo(0, if t.origin { t.topMargin } else { 0 })
+}
+
+fn (t: mut &Term) fullReset() {
+    if t.inAlt { t.leaveAlt(true) }
+    t.cells = blankGrid(t.cols, t.rows)
+    t.altCells = blankGrid(t.cols, t.rows)
+    t.cursorX = 0
+    t.cursorY = 0
+    t.cursorVisible = true
+    t.cursorShape = 0
+    t.progressState = 0
+    t.progressPct = 0
+    t.topMargin = 0
+    t.bottomMargin = t.rows - 1
+    t.attr = blankAttr()
+    t.savedValid = false
+    t.altSaved = false
+    t.pendingWrap = false
+    t.autowrap = true
+    t.origin = false
+    t.insertMode = false
+    t.lnm = false
+    t.cursorKeysApp = false
+    t.bracketedPaste = false
+    t.mouseMode = 0
+    t.mouseEncoding = 0
+    t.g0Dec = false
+    t.g1Dec = false
+    t.usingG1 = false
+    t.state = ST_GROUND
+    t.u8Need = 0
+    t.u8Rune = 0
+    t.osc = ""
+    t.oscOverflow = false
+    t.tabs = defaultTabs(t.cols)
+    t.dirty = true
+}
+
+fn (t: mut &Term) alignmentTest() {
+    var y = 0
+    while y < t.rows {
+        var x = 0
+        while x < t.cols {
+            t.cells[y * t.cols + x] = Cell{cp: 69, attr: t.attr, width: 1}
+            x += 1
+        }
+        y += 1
+    }
+    t.cursorX = 0
+    t.cursorY = 0
+    t.pendingWrap = false
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- resize
+
+fn resizedGrid(src: &[]Cell, oldCols: int, oldRows: int, cols: int, rows: int): []Cell {
+    var g: []Cell = blankGrid(cols, rows)
+    var y = 0
+    while y < oldRows && y < rows {
+        var x = 0
+        while x < oldCols && x < cols {
+            let v = src[y * oldCols + x]
+            g[y * cols + x] = v
+            x += 1
+        }
+        // a wide rune cut by the right edge loses both halves
+        let last = y * cols + cols - 1
+        if g[last].width == 2 { g[last] = blankCell() }
+        y += 1
+    }
+    return g
+}
+
+pub fn (t: mut &Term) resize(cols: int, rows: int) {
+    let nc = if cols < 1 { 1 } else { cols }
+    let nr = if rows < 1 { 1 } else { rows }
+    if nc == t.cols && nr == t.rows { return }
+    let main = resizedGrid(&t.cells, t.cols, t.rows, nc, nr)
+    let alt = resizedGrid(&t.altCells, t.cols, t.rows, nc, nr)
+    t.cells = main
+    t.altCells = alt
+    let oldTabs = replace(mut &t.tabs, [])
+    var tabs: []bool = []
+    for x in 0..nc {
+        let v = if x < len(oldTabs) { oldTabs[x] } else { x % 8 == 0 }
+        append(mut &tabs, v)
+    }
+    t.tabs = tabs
+    t.cols = nc
+    t.rows = nr
+    t.topMargin = clampInt(t.topMargin, 0, nr - 1)
+    t.bottomMargin = clampInt(t.bottomMargin, 0, nr - 1)
+    if t.topMargin >= t.bottomMargin {
+        t.topMargin = 0
+        t.bottomMargin = nr - 1
+    }
+    t.cursorX = clampInt(t.cursorX, 0, nc - 1)
+    t.cursorY = clampInt(t.cursorY, 0, nr - 1)
+    t.savedX = clampInt(t.savedX, 0, nc - 1)
+    t.savedY = clampInt(t.savedY, 0, nr - 1)
+    t.mainX = clampInt(t.mainX, 0, nc - 1)
+    t.mainY = clampInt(t.mainY, 0, nr - 1)
+    t.pendingWrap = false
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- ESC dispatch
+
+fn (t: mut &Term) escByte(b: byte) {
+    t.state = ST_GROUND
+    if b == '[' {
+        t.csiStart()
+        t.state = ST_CSI
+    } else if b == ']' {
+        t.osc.clear()
+        t.oscOverflow = false
+        t.state = ST_OSC
+    } else if b == 'P' || b == 'X' || b == '^' || b == '_' {
+        t.state = ST_STR
+    } else if b == '(' || b == ')' {
+        t.escChar = b
+        t.state = ST_CHARSET
+    } else if b == '#' {
+        t.state = ST_HASH
+    } else if b == '%' {
+        t.state = ST_PERCENT
+    } else if b == '7' {
+        t.saveCursor()
+    } else if b == '8' {
+        t.restoreCursor()
+    } else if b == 'D' {
+        t.index()
+    } else if b == 'E' {
+        t.nextLine()
+    } else if b == 'M' {
+        t.reverseIndex()
+    } else if b == 'c' {
+        t.fullReset()
+    }
+    // '=' and '>' (keypad), 'N' and 'O' (single shift), '\' (ST) and the
+    // other designators are accepted and ignored
+}
+
+fn (t: mut &Term) designateCharset(b: byte) {
+    if t.escChar == '(' {
+        t.g0Dec = b == '0'
+    } else if t.escChar == ')' {
+        t.g1Dec = b == '0'
+    }
+}
+
+// ---------------------------------------------------------------- CSI dispatch
+
+fn (t: mut &Term) csiStart() {
+    t.params = []
+    t.subs = []
+    t.curParam = 0
+    t.atGroupStart = true
+    t.csiPrivate = byte(0)
+}
+
+fn (t: mut &Term) csiByte(b: byte) {
+    let v = int(b)
+    if v >= 0x30 && v <= 0x39 {
+        if t.curParam < PARAM_MAX { t.curParam = t.curParam * 10 + (v - 0x30) }
+        return
+    }
+    if b == ';' {
+        append(mut &t.params, t.curParam)
+        append(mut &t.subs, false)
+        t.curParam = 0
+        t.atGroupStart = true
+        return
+    }
+    if b == ':' {
+        append(mut &t.params, t.curParam)
+        append(mut &t.subs, !t.atGroupStart)
+        t.curParam = 0
+        t.atGroupStart = false
+        return
+    }
+    if len(t.params) == 0 && t.atGroupStart && t.curParam == 0 && t.csiPrivate == byte(0) {
+        if b == '?' || b == '>' || b == '!' {
+            t.csiPrivate = b
+            return
+        }
+    }
+    if v >= 0x20 && v <= 0x2F { return }   // intermediates (e.g. the space in CSI ! p)
+    if v >= 0x40 && v <= 0x7E {
+        append(mut &t.params, t.curParam)
+        append(mut &t.subs, !t.atGroupStart)
+        t.state = ST_GROUND
+        t.csiFinal(b)
+    }
+}
+
+fn (t: mut &Term) csiFinal(f: byte) {
+    if t.csiPrivate == '?' {
+        t.csiPrivateFinal(f)
+        return
+    }
+    if t.csiPrivate == '>' {
+        // DA2 is the one ">" query with a reply
+        if f == 'c' { t.reply += "\x1b[>0;276;0c" }
+        return
+    }
+    if t.csiPrivate == '!' { return }
+    if f == 'A' {
+        t.cursorUp(t.param(0, 1))
+    } else if f == 'B' {
+        t.cursorDown(t.param(0, 1))
+    } else if f == 'C' {
+        t.cursorForward(t.param(0, 1))
+    } else if f == 'D' {
+        t.cursorBack(t.param(0, 1))
+    } else if f == 'E' {
+        t.cursorNextLine(t.param(0, 1))
+    } else if f == 'F' {
+        t.cursorPrevLine(t.param(0, 1))
+    } else if f == 'G' || f == '`' {
+        t.cursorColumn(t.param(0, 1))
+    } else if f == 'H' || f == 'f' {
+        t.cursorPosition(t.param(0, 1), t.param(1, 1))
+    } else if f == 'd' {
+        t.linePosition(t.param(0, 1))
+    } else if f == 'e' {
+        t.cursorDown(t.param(0, 1))
+    } else if f == 'a' {
+        t.cursorForward(t.param(0, 1))
+    } else if f == 'J' {
+        t.eraseDisplay(t.param(0, 0))
+    } else if f == 'K' {
+        t.eraseLine(t.param(0, 0))
+    } else if f == 'X' {
+        t.eraseChars(t.param(0, 1))
+    } else if f == '@' {
+        t.insertCells(t.param(0, 1))
+    } else if f == 'P' {
+        t.deleteCells(t.param(0, 1))
+    } else if f == 'L' {
+        t.insertLines(t.param(0, 1))
+    } else if f == 'M' {
+        t.deleteLines(t.param(0, 1))
+    } else if f == 'S' {
+        t.scrollUpRange(t.topMargin, t.bottomMargin, t.param(0, 1))
+    } else if f == 'T' {
+        t.scrollDownRange(t.topMargin, t.bottomMargin, t.param(0, 1))
+    } else if f == 'm' {
+        t.sgr()
+    } else if f == 'h' {
+        t.setModes(true)
+    } else if f == 'l' {
+        t.setModes(false)
+    } else if f == 'r' {
+        t.setMargins(t.param(0, 1), t.param(1, t.rows))
+    } else if f == 's' {
+        t.saveCursor()
+    } else if f == 'u' {
+        t.restoreCursor()
+    } else if f == 'n' {
+        t.dsr()
+    } else if f == 'c' {
+        t.reply += "\x1b[?1;2c"
+    } else if f == 'q' {
+        t.setCursorShape()
+    } else if f == 't' {
+        t.windowOps()
+    } else if f == 'b' {
+        t.repeatLast(t.param(0, 1))
+    } else if f == 'g' {
+        t.tabClear()
+    }
+    // every other final byte is accepted and ignored
+}
+
+fn (t: mut &Term) csiPrivateFinal(f: byte) {
+    if f == 'h' {
+        t.setPrivateModes(true)
+    } else if f == 'l' {
+        t.setPrivateModes(false)
+    } else if f == 'n' {
+        if t.param(0, 0) == 6 { t.cpr(true) }
+    } else if f == 'c' {
+        t.reply += "\x1b[?1;2c"
+    } else if f == 'J' {
+        t.eraseDisplay(t.param(0, 0))
+    } else if f == 'K' {
+        t.eraseLine(t.param(0, 0))
+    } else if f == 'q' {
+        t.setCursorShape()
+    }
+}
+
+fn (t: mut &Term) dsr() {
+    let mode = t.param(0, 0)
+    if mode == 5 {
+        t.reply += "\x1b[0n"
+    } else if mode == 6 {
+        t.cpr(false)
+    }
+}
+
+fn (t: &Term) reportRow(): int {
+    let row = if t.origin { t.cursorY - t.topMargin + 1 } else { t.cursorY + 1 }
+    return clampInt(row, 1, t.rows)
+}
+
+fn (t: mut &Term) cpr(question: bool) {
+    if question { t.reply += "\x1b[?" } else { t.reply += "\x1b[" }
+    t.reply.addInt(t.reportRow())
+    t.reply.addByte(';')
+    t.reply.addInt(t.cursorX + 1)
+    t.reply.addByte('R')
+}
+
+fn (t: mut &Term) windowOps() {
+    let op = t.param(0, 0)
+    if op == 18 {
+        t.reply += "\x1b[8;"
+        t.reply.addInt(t.rows)
+        t.reply.addByte(';')
+        t.reply.addInt(t.cols)
+        t.reply.addByte('t')
+    }
+    // 14 (pixels) and 16 (cell size) have no answer without pixel metrics
+}
+
+fn (t: mut &Term) setCursorShape() {
+    t.cursorShape = clampInt(t.param(0, 0), 0, 6)
+    t.dirty = true
+}
+
+fn (t: mut &Term) repeatLast(n: int) {
+    var k = n
+    if k < 1 { k = 1 }
+    if k > 65535 { k = 65535 }
+    var i = 0
+    while i < k {
+        t.printRune(t.lastPrintable)
+        i += 1
+    }
+}
+
+fn (t: mut &Term) tabClear() {
+    let mode = t.param(0, 0)
+    if mode == 0 {
+        if t.cursorX < len(t.tabs) { t.tabs[t.cursorX] = false }
+    } else if mode == 3 {
+        var i = 0
+        while i < len(t.tabs) {
+            t.tabs[i] = false
+            i += 1
+        }
+    }
+    t.dirty = true
+}
+
+// ---------------------------------------------------------------- OSC
+
+fn (t: mut &Term) finishOsc() {
+    let payload = replace(mut &t.osc, "")
+    let over = t.oscOverflow
+    t.oscOverflow = false
+    t.state = ST_GROUND
+    if over { return }
+    t.applyOsc(&payload)
+}
+
+// Decode raw bytes as UTF-8 and turn control bytes into spaces.
+fn sanitizeText(raw: &str): str {
+    var out = ""
+    var i = 0
+    while i < len(raw) {
+        let d = strings.decodeAt(raw, i)
+        i += d.size
+        let r = if d.ok { d.rune } else { 0xFFFD }
+        if r < 0x20 || (r >= 0x7F && r < 0xA0) {
+            out.addByte(' ')
+        } else {
+            strings.addRune(mut &out, r)
+        }
+    }
+    return out
+}
+
+fn hexVal(c: byte): int {
+    let v = int(c)
+    if v >= 0x30 && v <= 0x39 { return v - 0x30 }
+    if v >= 0x61 && v <= 0x66 { return v - 0x61 + 10 }
+    if v >= 0x41 && v <= 0x46 { return v - 0x41 + 10 }
+    return -1
+}
+
+fn percentDecode(raw: &str): str {
+    var out = ""
+    var i = 0
+    while i < len(raw) {
+        if raw[i] == '%' && i + 2 < len(raw) {
+            let hi = hexVal(raw[i + 1])
+            let lo = hexVal(raw[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.addByte(byte(hi * 16 + lo))
+                i += 3
+            } else {
+                out.addByte(raw[i])
+                i += 1
+            }
+        } else {
+            out.addByte(raw[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+fn (t: mut &Term) applyOsc(payload: &str) {
+    let semi = strings.indexOfByte(payload, ';', 0)
+    let cmd: &str = if semi < 0 { payload } else { payload[0..semi] }
+    let rest: &str = if semi < 0 { "" } else { payload[semi + 1..] }
+    if cmd == "0" || cmd == "2" {
+        t.title = sanitizeText(rest)
+        t.dirty = true
+    } else if cmd == "7" {
+        t.oscCwd(rest)
+    } else if cmd == "9" {
+        t.oscProgress(rest)
+    }
+    // 4/8/10/11/12/52/66/99/104/110/111/112/133 and unknown commands: accepted
+    // and ignored (palette, hyperlinks, clipboard, text sizing, notifications,
+    // shell integration)
+}
+
+fn (t: mut &Term) oscCwd(rest: &str) {
+    var path = rest
+    if strings.startsWith(rest, "file://") {
+        let after = rest[7..]
+        let slash = strings.indexOfByte(after, '/', 0)
+        if slash < 0 { return }
+        path = after[slash..]
+    }
+    if len(path) == 0 { return }
+    t.cwd = percentDecode(path)
+    t.dirty = true
+}
+
+fn (t: mut &Term) oscProgress(rest: &str) {
+    let parts = strings.split(rest, ";")
+    if len(parts) < 2 { return }
+    if parts[0] != "4" { return }
+    let st = strings.parseInt(parts[1]).unwrapOr(0)
+    var pct = 0
+    if len(parts) >= 3 { pct = strings.parseInt(parts[2]).unwrapOr(0) }
+    let state = clampInt(st, 0, 4)
+    var p = clampInt(pct, 0, 100)
+    if state == 0 { p = 0 }
+    t.progressState = state
+    t.progressPct = p
+    t.dirty = true
+}
