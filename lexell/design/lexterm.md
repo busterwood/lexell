@@ -13,17 +13,19 @@ Kitty's GPLv3 source.
 - **Rendering:** OpenGL 3.3 core. Lexil's `float` is C `double`, so OpenGL
   `GLfloat` arguments use `math.bitsOf32` and the `*fv` entry points.
   Interleaved vertex attributes use separate VBOs (no `ptr` arithmetic).
-- **Text, phase 0:** `tui_ttf` (pure Lexil). It already parses TrueType,
-  composites and cmap 4/12, and rasterizes at 4x4 supersampling. It is fast
-  enough for an atlas (95 ASCII glyphs cold at 11 px: ~0.6 ms; warm: ~40 us).
-- **Text, later:** a `FontEngine` interface with FreeType (and HarfBuzz for
-  shaping/fallback/emoji) as the production backend. `tui_ttf` stays as the
-  fallback and test oracle. Do not extend `tui_ttf` with hinting/CFF/colour.
+- **Text:** FreeType is now the default rasterizer (hinting, anti-aliasing,
+  CFF/OTF, `.ttc`), behind the unchanged `lexterm_font.Face` API; `tui_ttf`
+  remains the pure-Lexil fallback and test oracle
+  (`LEXTERM_FONT_ENGINE=lexil`). libfreetype is a runtime dependency. HarfBuzz
+  shaping/fallback and colour emoji are still to come.
 - **Scope:** one OS window, tabs, one terminal per tab. No splits, layouts,
   kittens, remote control or sessions in phase 0/1.
-- **Config:** YAML (`config.yaml`), not kitty.conf. Phase 1.
-- **TERM:** `xterm-lexterm` eventually; phase 0 uses `xterm-256color` so
-  existing applications work without a terminfo install.
+- **Config:** YAML (`~/.config/lexterm/config.yaml`), not kitty.conf. The
+  loader is in `lexterm_config`; the main program applies font, padding,
+  colours/palette, shell, scrollback, tab bar and progress.
+- **TERM:** the child gets `xterm-256color` by default so applications work
+  without an install. `lexell/tools/install_lexterm_terminfo.sh` installs an
+  `xterm-lexterm` entry; `LEXTERM_TERM=xterm-lexterm` selects it.
 
 ## Modules
 
@@ -31,9 +33,11 @@ Kitty's GPLv3 source.
 |---|---|
 | `lib/lexterm_pty.lxl` | `posix_openpt` + `posix_spawn` with a controlling tty, non-blocking I/O, winsize |
 | `lib/lexterm_vt.lxl` | terminal state: UTF-8, VT parser, screen, scroll region, alt screen, SGR, OSC |
-| `lib/lexterm_font.lxl` | monospace face loading, metrics, cached glyph bitmaps |
-| `lib/tui_ttf.lxl` | existing TrueType parser/rasterizer; add a public glyph API |
-| `cmd/lexterm.lxl` | SDL3/OpenGL platform, event loop, glyph atlas, renderer, input, tabs |
+| `lib/lexterm_font.lxl` | FreeType (default) and `tui_ttf` face loading, metrics, cached glyphs |
+| `lib/lexterm_config.lxl` | YAML config loader, defaults, warnings and errors |
+| `lib/tui_ttf.lxl` | existing TrueType parser/rasterizer; public glyph API and fallback |
+| `cmd/lexterm.lxl` | SDL3/OpenGL platform, event loop, glyph atlas, renderer, mouse/keys, tabs |
+| `tools/lexterm.terminfo` | `xterm-lexterm` source; install with the script beside it |
 
 ## Interface: `lexterm_pty`
 
@@ -125,24 +129,31 @@ Working and verified on this machine:
   tested through XWayland; a bare Xorg session is still to test).
 - A real PTY with a controlling tty, shell, typing, Enter/Backspace/arrows,
   Ctrl-C, `stty size`, and window-close cleanup.
-- The VT core: 134 checks, including SGR, wide runes, scroll regions, alt
-  screen, OSC title/progress, replies, resize and parser recovery. `htop` and
-  `nvim` render and run; a screenshot OCRs the htop/nvim text correctly.
+- The VT core: 202 checks, including SGR, wide runes, scroll regions, alt
+  screen, OSC title/progress, replies, resize, parser recovery and a bounded
+  scrollback ring with `viewCell`. `htop` and `nvim` render and run; a
+  screenshot OCRs the htop/nvim text correctly.
 - Tabs: Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab / Ctrl+Shift+Tab; the tab bar
   shows titles, the active tab and an OSC 9;4 progress bar.
-- `tui_ttf` glyphs at 11, 14 and 28 px; Ctrl+Plus/Minus/0 changes the font
-  size at runtime (the atlas is rebuilt and the PTY resized). UTF-8 and
-  width-2 runes do not crash.
-- `LXL_CHECK=1` clean on the terminal and on all three module tests.
+- Scrollback (10 000 lines by default), `viewCell`, selection, select-all,
+  copy/paste (Ctrl+Shift+A/C/V, bracketed paste when the app asks), SGR mouse
+  reporting and wheel scrolling, Shift+PageUp/PageDown/Home/End.
+- `config.yaml` with font file/family/size, line height, padding, colours and
+  palette, shell and args, scrollback, tab bar and progress; warnings and a
+  broken file fall back safely.
+- FreeType glyphs at 11, 14 and 28 px; Ctrl+Plus/Minus/0 changes the font size
+  at runtime (atlas rebuilt, PTY resized). UTF-8 and width-2 runes do not
+  crash. A CFF/OTF font loads through `font.file`.
+- `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
+- `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
-Known phase-0 limits: no scrollback/reflow, no mouse reporting or paste, no
-Kitty graphics/keyboard/text-sizing/notification protocols yet, no font
-fallback or colour emoji, no combining-mark attachment, `TERM=xterm-256color`
-(no `xterm-lexterm` terminfo yet), and erased cells use the default attribute.
+Known limits: no reflow, no combining-mark attachment, no colour emoji or
+HarfBuzz shaping/fallback, no Kitty graphics/keyboard/text-sizing/
+notification protocols yet, and erased cells use the default attribute.
+`TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: scrollback + selection + clipboard + mouse/paste; `config.yaml`
-and keybindings; the Kitty keyboard and graphics protocols; text sizing,
-notifications and progress in the tab bar; FreeType/HarfBuzz fallback; a
+Next, in order: the Kitty keyboard and graphics protocols; text sizing,
+notifications and progress badges; reflow/combining and HarfBuzz fallback; a
 performance pass against Kitty's benchmark and a bare-Xorg test.
 
 ## Phase 0 acceptance
@@ -163,5 +174,7 @@ cd /home/chris/Work/lexell-lexterm
 ./lexell/compiler/out/lxlc lexell/cmd/lexterm.lxl -O -o lexell/cmd/out/lexterm
 ./lexell/compiler/out/lxlc lexell/lib/tests/run/lexterm_vt.lxl -O -o /tmp/vt && /tmp/vt
 ./lexell/compiler/out/lxlc lexell/lib/tests/run/lexterm_pty.lxl -O -o /tmp/pty && /tmp/pty
+./lexell/compiler/out/lxlc lexell/lib/tests/run/lexterm_font.lxl -O -o /tmp/font && /tmp/font
+./lexell/compiler/out/lxlc lexell/lib/tests/run/lexterm_config.lxl -O -o /tmp/cfg && /tmp/cfg
 ./lexell/compiler/out/lxlc lexell/lib/tests/run/lexterm_font.lxl -O -o /tmp/font && /tmp/font
 ```

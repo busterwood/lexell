@@ -4,7 +4,7 @@
 //     t.feed(data.bytes())
 //     for y in 0..t.rows {
 //         for x in 0..t.cols {
-//             let c = t.cell(x, y)        // width 0 means the cell after a wide rune
+//             let c = t.viewCell(x, y)    // width 0 means the cell after a wide rune
 //             ...
 //         }
 //     }
@@ -29,11 +29,18 @@
 // restores it on exit, ?1047 and ?47 do not. Clearing the alternate screen
 // does not move the cursor (as in xterm).
 //
+// Scrollback holds the lines the main screen drops off its top when the whole
+// screen scrolls (a linefeed at the bottom margin with top 0 and bottom
+// rows - 1, and the other full-screen scrolls). The alternate screen never
+// adds to it, and a scroll region that is not the whole screen never does.
+// `cell(x, y)` is the live grid; `viewCell(x, y)` is the row the user sees
+// once `scrollUp`/`scrollDown` have moved `scrollOffset` lines back.
+//
 // Known phase 0 limitations, by design:
 // - Combining marks (width 0) are ignored: they neither advance the cursor
 //   nor attach to the previous cell. Shaping is phase 1.
-// - No reflow on resize; the overlap is copied top-left anchored.
-// - No scrollback: scrolled-off lines are dropped.
+// - No reflow on resize; the overlap is copied top-left anchored, and stored
+//   scrollback lines are padded or truncated to the new width.
 // - No graphics: DCS and APC payloads (Kitty graphics, sixel) are discarded.
 // - Erased cells take the default attribute, not the current background.
 import "strings"
@@ -133,6 +140,18 @@ pub type Term = record {
     mainPending: bool
     mainOrigin: bool
 
+    // ---------------------------------------------------------- scrollback
+    // A ring of stored lines: sb holds the slots, len(sb) >= sbLen, and line i
+    // (0 = oldest) sits at slot (sbHead + i) % len(sb). A line is one row's
+    // cells, owned by the slot; a slot past sbLen is empty. A full ring
+    // overwrites the oldest line. sbOff is how many lines back from the bottom
+    // the view is (0 = live).
+    sb: [][]Cell
+    sbHead: int
+    sbLen: int
+    sbOff: int
+    sbMax: int
+
     // ---------------------------------------------------------- misc
     pendingWrap: bool
     attr: Attr
@@ -161,6 +180,9 @@ const PAYLOAD_MAX = 65536
 // A parameter digit stops growing past this, so a hostile sequence cannot
 // overflow the int.
 const PARAM_MAX = 1000000
+
+// Lines of scrollback a term keeps unless setScrollbackMax says otherwise.
+const SB_MAX = 10000
 
 // DEC special graphics maps 0x60..0x7E; the rest of the range is itself.
 const DEC_MAP: []int = [
@@ -246,6 +268,11 @@ pub fn newTerm(cols: int, rows: int): Term {
         mainAttr: blankAttr(),
         mainPending: false,
         mainOrigin: false,
+        sb: [],
+        sbHead: 0,
+        sbLen: 0,
+        sbOff: 0,
+        sbMax: SB_MAX,
         pendingWrap: false,
         attr: blankAttr(),
         lastPrintable: 32,
@@ -270,6 +297,104 @@ pub fn (t: mut &Term) takeReply(): str {
 
 pub fn (t: mut &Term) clearDirty() {
     t.dirty = false
+}
+
+// ---------------------------------------------------------------- scrollback
+
+// Lines currently held in scrollback (0 when it is disabled or nothing has
+// scrolled off yet). A line is t.cols cells, so the store is at most sbMax of
+// them.
+pub fn (t: &Term) scrollbackLines(): int {
+    return t.sbLen
+}
+
+// How many lines back from the live screen the view is; 0 is the live bottom
+// and scrollbackLines() is the oldest stored line.
+pub fn (t: &Term) scrollOffset(): int {
+    return t.sbOff
+}
+
+// Scroll the view back n lines (older), clamped to scrollbackLines().
+pub fn (t: mut &Term) scrollUp(n: int) {
+    if n <= 0 { return }
+    let room = t.sbLen - t.sbOff
+    let off = if n >= room { t.sbLen } else { t.sbOff + n }
+    if off != t.sbOff {
+        t.sbOff = off
+        t.dirty = true
+    }
+}
+
+// Scroll the view forward n lines (newer), clamped at the live screen.
+pub fn (t: mut &Term) scrollDown(n: int) {
+    if n <= 0 { return }
+    let off = if n >= t.sbOff { 0 } else { t.sbOff - n }
+    if off != t.sbOff {
+        t.sbOff = off
+        t.dirty = true
+    }
+}
+
+pub fn (t: mut &Term) scrollToBottom() {
+    if t.sbOff != 0 {
+        t.sbOff = 0
+        t.dirty = true
+    }
+}
+
+// The cell the user sees at visible row y, with the scroll offset applied:
+// with offset o, row y is scrollback line sbLen - o + y when that is below
+// sbLen, and live row (sbLen - o + y) - sbLen otherwise. A blank cell outside
+// the view. With no offset this is exactly cell(x, y).
+pub fn (t: &Term) viewCell(x: int, y: int): Cell {
+    if x < 0 || x >= t.cols || y < 0 || y >= t.rows { return blankCell() }
+    if t.sbOff <= 0 { return t.cells[y * t.cols + x] }
+    let i = t.sbLen - t.sbOff + y
+    if i < t.sbLen { return t.sbLine(i, x) }
+    let ly = i - t.sbLen
+    if ly >= t.rows { return blankCell() }
+    return t.cells[ly * t.cols + x]
+}
+
+// Set the scrollback limit: 0 clears it and stops capturing. A smaller limit
+// drops the oldest lines now (and a larger one leaves them alone).
+pub fn (t: mut &Term) setScrollbackMax(n: int) {
+    let v = if n < 0 { 0 } else { n }
+    let had = t.sbLen
+    let off = t.sbOff
+    t.sbMax = v
+    if v == 0 {
+        t.sbClear()
+    } else {
+        // drop the oldest lines now, freeing their cells
+        var d = t.sbLen - v
+        while d > 0 {
+            t.sb[t.sbHead] = []
+            t.sbHead = (t.sbHead + 1) % len(t.sb)
+            t.sbLen -= 1
+            d -= 1
+        }
+    }
+    t.sbOff = clampInt(t.sbOff, 0, t.sbLen)
+    if t.sbLen != had || t.sbOff != off { t.dirty = true }
+}
+
+// The mouse reporting mode: 0 off, or ?1000/1002/1003.
+pub fn (t: &Term) mouseMode(): int {
+    return t.mouseMode
+}
+
+// The mouse coordinate encoding: 0 off, or ?1006 (SGR) / ?1015 (urxvt).
+pub fn (t: &Term) mouseEncoding(): int {
+    return t.mouseEncoding
+}
+
+pub fn (t: &Term) bracketedPaste(): bool {
+    return t.bracketedPaste
+}
+
+pub fn (t: &Term) cursorKeysApp(): bool {
+    return t.cursorKeysApp
 }
 
 // ---------------------------------------------------------------- input
@@ -599,11 +724,16 @@ fn (t: mut &Term) reverseIndex() {
 
 // ---------------------------------------------------------------- scrolling
 
+// Shift rows y0..y1 up by n, blanking the bottom n. A full-screen shift on the
+// main screen first captures the rows it drops into scrollback; a scroll region
+// that is not the whole screen drops nothing into it, and the alternate screen
+// never adds to it.
 fn (t: mut &Term) scrollUpRange(y0: int, y1: int, n: int) {
     let h = y1 - y0 + 1
     var k = n
     if k > h { k = h }
     if k < 1 { return }
+    if y0 == 0 && y1 == t.rows - 1 && !t.inAlt { t.sbPushRows(k) }
     var y = y0
     while y + k <= y1 {
         let src = (y + k) * t.cols
@@ -655,6 +785,106 @@ fn (t: mut &Term) scrollDownRange(y0: int, y1: int, n: int) {
         y -= 1
     }
     t.dirty = true
+}
+
+// ---------------------------------------------------------------- scrollback ring
+
+// Line i of the store (0 = oldest, sbLen - 1 = newest); an empty view outside
+// it. Only valid when the store has slots.
+fn (t: &Term) sbLine(i: int, x: int): Cell {
+    if i < 0 || i >= t.sbLen || x < 0 || x >= t.cols || len(t.sb) == 0 { return blankCell() }
+    let line = &t.sb[(t.sbHead + i) % len(t.sb)]
+    if x >= len(line) { return blankCell() }
+    return line[x]
+}
+
+fn (t: mut &Term) sbClear() {
+    t.sb = []
+    t.sbHead = 0
+    t.sbLen = 0
+    t.sbOff = 0
+}
+
+// A copy of row y of the live grid as one scrollback line.
+fn (t: &Term) sbGrabRow(y: int): []Cell {
+    var line: []Cell = array(t.cols, blankCell())
+    var x = 0
+    while x < t.cols {
+        line[x] = t.cells[y * t.cols + x]
+        x += 1
+    }
+    return line
+}
+
+// Move the stored lines into slots in order (head 0), so that slots can then
+// be appended at the end. Only the slot array is rewritten, not the lines.
+fn (t: mut &Term) sbCompact() {
+    var g: [][]Cell = withCapacity(t.sbLen)
+    var i = 0
+    while i < t.sbLen {
+        let at = (t.sbHead + i) % len(t.sb)
+        append(mut &g, replace(mut &t.sb[at], []))
+        i += 1
+    }
+    t.sb = g
+    t.sbHead = 0
+}
+
+// Capture row y of the live grid as the newest stored line, dropping the
+// oldest when the store is at its limit. A reader stays where it is, so sbOff
+// is kept and only clamped.
+fn (t: mut &Term) sbPushLine(y: int) {
+    if t.sbMax <= 0 { return }
+    if t.sbLen >= t.sbMax {
+        // at the limit: the oldest line's slot takes the new line
+        t.sb[t.sbHead] = t.sbGrabRow(y)
+        t.sbHead = (t.sbHead + 1) % len(t.sb)
+    } else if t.sbLen == len(t.sb) {
+        // no spare slot: put the ring in order and add one
+        if t.sbHead != 0 { t.sbCompact() }
+        append(mut &t.sb, t.sbGrabRow(y))
+        t.sbLen += 1
+    } else {
+        t.sb[(t.sbHead + t.sbLen) % len(t.sb)] = t.sbGrabRow(y)
+        t.sbLen += 1
+    }
+    t.sbOff = clampInt(t.sbOff, 0, t.sbLen)
+}
+
+// Capture the top n rows of the live grid, oldest first.
+fn (t: mut &Term) sbPushRows(n: int) {
+    var y = 0
+    while y < n {
+        t.sbPushLine(y)
+        y += 1
+    }
+}
+
+// One stored line padded or truncated to newCols, no reflow (as on the live
+// grid); a wide rune cut by the right edge loses both halves.
+fn sbResizedLine(src: &[]Cell, oldCols: int, newCols: int): []Cell {
+    var line: []Cell = array(newCols, blankCell())
+    var x = 0
+    while x < oldCols && x < newCols {
+        line[x] = src[x]
+        x += 1
+    }
+    if oldCols > newCols && line[newCols - 1].width == 2 {
+        line[newCols - 1] = blankCell()
+    }
+    return line
+}
+
+fn (t: mut &Term) sbRelayout(newCols: int) {
+    let oldCols = t.cols
+    var i = 0
+    while i < t.sbLen {
+        let at = (t.sbHead + i) % len(t.sb)
+        let line = sbResizedLine(&t.sb[at], oldCols, newCols)
+        t.sb[at] = line
+        i += 1
+    }
+    t.sbOff = clampInt(t.sbOff, 0, t.sbLen)
 }
 
 // ---------------------------------------------------------------- cursor
@@ -1052,6 +1282,9 @@ fn (t: mut &Term) enterAlt(saveCursor: bool) {
         i += 1
     }
     t.pendingWrap = false
+    // the alt screen has no scrollback of its own, and the main screen's view
+    // goes back to its live bottom while it is away
+    t.sbOff = 0
     t.dirty = true
 }
 
@@ -1061,6 +1294,7 @@ fn (t: mut &Term) leaveAlt(restoreCursor: bool) {
     let main = replace(mut &t.cells, alt)
     t.altCells = main
     t.inAlt = false
+    t.sbOff = 0
     if restoreCursor && t.altSaved {
         t.moveTo(t.mainX, t.mainY)
         t.attr = t.mainAttr
@@ -1128,6 +1362,8 @@ fn (t: mut &Term) fullReset() {
     t.bracketedPaste = false
     t.mouseMode = 0
     t.mouseEncoding = 0
+    // the stored scrollback lines survive a reset; the view returns to the bottom
+    t.sbOff = 0
     t.g0Dec = false
     t.g1Dec = false
     t.usingG1 = false
@@ -1184,6 +1420,9 @@ pub fn (t: mut &Term) resize(cols: int, rows: int) {
     let alt = resizedGrid(&t.altCells, t.cols, t.rows, nc, nr)
     t.cells = main
     t.altCells = alt
+    // stored scrollback lines keep their text, padded or truncated to the new
+    // width; no reflow, as on the live grid
+    if nc != t.cols && t.sbLen > 0 { t.sbRelayout(nc) }
     let oldTabs = replace(mut &t.tabs, [])
     var tabs: []bool = []
     for x in 0..nc {

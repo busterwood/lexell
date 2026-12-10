@@ -7,10 +7,12 @@
 import "ffi"
 import "math"
 import "os"
+import "proc"
 import "strings"
 import "lexterm_vt"
 import "lexterm_pty"
 import "lexterm_font"
+import "lexterm_config"
 
 // ---------------------------------------------------------------- SDL / GL
 
@@ -32,6 +34,10 @@ extern "SDL3" fn SDL_GetWindowSizeInPixels(win: ptr, w: mut &int, h: mut &int)
 extern "SDL3" fn SDL_SetWindowSize(win: ptr, w: i32, h: i32): bool
 extern "SDL3" fn SDL_AddEventWatch(filter: extern fn(ptr, ptr): bool, userdata: ptr)
 extern "SDL3" fn SDL_GetModState(): u32
+extern "SDL3" fn SDL_PushEvent(ev: ptr): bool
+extern "SDL3" fn SDL_SetClipboardText(text: &str): bool
+extern "SDL3" fn SDL_GetClipboardText(): ptr
+extern "SDL3" fn SDL_free(p: ptr)
 
 extern "GL" fn glViewport(x: i32, y: i32, w: i32, h: i32)
 extern "GL" fn glClearBufferfv(buf: u32, draw: i32, v: &[]i32)
@@ -89,6 +95,9 @@ const SDL_EVENT_QUIT = 0x100
 const SDL_EVENT_WINDOW_CLOSE = 0x210
 const SDL_EVENT_KEY_DOWN = 0x300
 const SDL_EVENT_TEXT_INPUT = 0x303
+const SDL_EVENT_MOUSE_MOTION = 0x400
+const SDL_EVENT_MOUSE_BUTTON_DOWN = 0x401
+const SDL_EVENT_MOUSE_BUTTON_UP = 0x402
 const SDL_EVENT_MOUSE_WHEEL = 0x403
 
 const GL_COLOR = 0x1800
@@ -114,13 +123,22 @@ const GL_UNPACK_ALIGNMENT = 0x0CF5
 const GL_COMPILE_STATUS = 0x8B81
 const GL_LINK_STATUS = 0x8B82
 
-const THEME_BG = 0x1e1e2e
-const THEME_FG = 0xcdd6f4
-const THEME_CURSOR = 0xf5e0dc
-const THEME_TABBAR = 0x181825
-const THEME_TAB_ACTIVE = 0x313244
-const THEME_TAB_INACTIVE = 0x181825
-const THEME_SELECTION = 0x45475a
+var themeBg: int = 0x1e1e2e
+var themeFg: int = 0xcdd6f4
+var themeCursor: int = 0xf5e0dc
+var themeTabbar: int = 0x181825
+var themeTabActive: int = 0x313244
+var themeTabInactive: int = 0x181825
+var themeSelection: int = 0x45475a
+var themePalette: []int = []
+var gScrollback: int = 10000
+var gTabBar: str = "auto"
+var gProgress: bool = true
+var gPad: int = 8
+
+fn tabsVisible(n: int): bool {
+    return gTabBar == "always" || (gTabBar == "auto" && n > 1)
+}
 
 // ---------------------------------------------------------------- wake pipe
 
@@ -176,6 +194,18 @@ type Tab = record {
     title: str
 }
 
+// A character-wise selection in visible-row coordinates. The anchor is where
+// the drag started, the focus is where it is now; the copy code normalises
+// them so either end may be the start.
+type Sel = record {
+    active: bool
+    dragging: bool
+    ax: int
+    ay: int
+    fx: int
+    fy: int
+}
+
 fn fbits(x: float): i32 { return math.bitsOf32(x) }
 
 fn packColor(r: int, g: int, b: int, a: int): i32 {
@@ -195,7 +225,10 @@ fn palette(i: int): int {
         0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
         0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff
     ]
-    if i < 16 { return base[i] }
+    if i < 16 {
+        if i < len(themePalette) { return themePalette[i] }
+        return base[i]
+    }
     if i < 232 {
         let n = i - 16
         let r = n / 36
@@ -208,7 +241,7 @@ fn palette(i: int): int {
         let g = 8 + (i - 232) * 10
         return (g << 16) | (g << 8) | g
     }
-    return THEME_FG
+    return themeFg
 }
 
 fn compileShader(kind: u32, src: &str): u32 {
@@ -390,6 +423,99 @@ fn pushText(pos: mut &[]i32, uv: mut &[]i32, col: mut &[]i32,
     }
 }
 
+fn appendRune(s: mut &str, cp: int) {
+    if cp < 0x80 {
+        s += strFromBytes(&[byte(cp)])
+    } else if cp < 0x800 {
+        s += strFromBytes(&[byte(0xC0 | (cp >> 6)), byte(0x80 | (cp & 0x3F))])
+    } else if cp < 0x10000 {
+        s += strFromBytes(&[byte(0xE0 | (cp >> 12)), byte(0x80 | ((cp >> 6) & 0x3F)), byte(0x80 | (cp & 0x3F))])
+    } else {
+        s += strFromBytes(&[byte(0xF0 | (cp >> 18)), byte(0x80 | ((cp >> 12) & 0x3F)),
+                             byte(0x80 | ((cp >> 6) & 0x3F)), byte(0x80 | (cp & 0x3F))])
+    }
+}
+
+fn selStart(s: mut &Sel, x: int, y: int) {
+    s.active = true
+    s.dragging = true
+    s.ax = x
+    s.ay = y
+    s.fx = x
+    s.fy = y
+}
+
+fn selClear(s: mut &Sel) {
+    s.active = false
+    s.dragging = false
+}
+
+fn selUpdate(s: mut &Sel, x: int, y: int) {
+    if s.dragging {
+        s.fx = x
+        s.fy = y
+    }
+}
+
+// [top row, left col, bottom row, right col], normalised row-major.
+fn selBounds(s: &Sel): []int {
+    if s.ay < s.fy || (s.ay == s.fy && s.ax <= s.fx) {
+        return [s.ay, s.ax, s.fy, s.fx]
+    }
+    return [s.fy, s.fx, s.ay, s.ax]
+}
+
+fn selContains(s: &Sel, x: int, y: int): bool {
+    if !s.active { return false }
+    let b = selBounds(s)
+    if y < b[0] || y > b[2] { return false }
+    if y == b[0] && x < b[1] { return false }
+    if y == b[2] && x > b[3] { return false }
+    return true
+}
+
+fn copySelection(s: &Sel, t: &lexterm_vt.Term): str {
+    if !s.active { return "" }
+    let b = selBounds(s)
+    var out = ""
+    for y in b[0]..(b[2] + 1) {
+        var line = ""
+        let x0 = if y == b[0] { b[1] } else { 0 }
+        let x1 = if y == b[2] { b[3] } else { t.cols - 1 }
+        for x in x0..(x1 + 1) {
+            let c = t.viewCell(x, y)
+            if c.width == 0 { continue }
+            if c.cp == 0 || c.cp == 32 { line += " " }
+            else { appendRune(mut &line, c.cp) }
+        }
+        out += strings.trimRight(&line)
+        if y < b[2] { out += "\n" }
+    }
+    return out
+}
+
+fn copyToClipboard(s: &Sel, t: &lexterm_vt.Term) {
+    let text = copySelection(s, t)
+    if len(text) > 0 {
+        let _ = SDL_SetClipboardText(&text)
+    }
+}
+
+fn pasteClipboard(p: &lexterm_pty.Pty, t: &lexterm_vt.Term) {
+    let raw = SDL_GetClipboardText()
+    if isNull(raw) { return }
+    let text = strFromC(raw)
+    SDL_free(raw)
+    if len(text) == 0 { return }
+    if termBracketedPaste(t) {
+        sendText(p, "\x1b[200~")
+        sendText(p, &text)
+        sendText(p, "\x1b[201~")
+    } else {
+        sendText(p, &text)
+    }
+}
+
 fn rgbParts(c: int): []int {
     return [(c >> 16) & 255, (c >> 8) & 255, c & 255]
 }
@@ -413,17 +539,17 @@ fn drawString(r: mut &Renderer, f: mut &lexterm_font.Face, pos: mut &[]i32, uv: 
     }
 }
 
-fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.Face, r: mut &Renderer) {
+fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.Face, r: mut &Renderer, sel: &Sel) {
     glViewport(0, 0, i32(winW), i32(winH))
-    let bgParts = rgbParts(THEME_BG)
+    let bgParts = rgbParts(themeBg)
     let bg = [fbits(float(bgParts[0]) / 255.0f), fbits(float(bgParts[1]) / 255.0f),
               fbits(float(bgParts[2]) / 255.0f), fbits(1.0f)]
     glClearBufferfv(GL_COLOR, 0, &bg)
 
     if len(tabs) == 0 { return }
     let t = &tabs[active].term
-    let pad = 8
-    let tabH = if len(tabs) > 1 { f.lineHeight + 8 } else { 0 }
+    let pad = gPad
+    let tabH = if tabsVisible(len(tabs)) { f.lineHeight + 8 } else { 0 }
     let originX = pad
     let originY = tabH + pad
     let cellW = f.cellW
@@ -436,19 +562,19 @@ fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.
     var tc: []i32 = []
 
     if tabH > 0 {
-        let bp = rgbParts(THEME_TABBAR)
+        let bp = rgbParts(themeTabbar)
         pushSolid(mut &sp, mut &sc, 0, 0, winW, tabH, bp[0], bp[1], bp[2], 255)
         var tx = 0
         for i in 0..len(tabs) {
             let tw = min(220, (winW - 8) / max(1, len(tabs)))
-            let base = if i == active { THEME_TAB_ACTIVE } else { THEME_TAB_INACTIVE }
+            let base = if i == active { themeTabActive } else { themeTabInactive }
             let cp = rgbParts(base)
             pushSolid(mut &sp, mut &sc, tx + 1, 1, tx + tw - 1, tabH - 1, cp[0], cp[1], cp[2], 255)
             let title = if len(tabs[i].term.title) > 0 { &tabs[i].term.title } else { "shell" }
             drawString(mut &r, mut &f, mut &tp, mut &tu, mut &tc, tx + 8, 4 + f.ascent, title,
-                       if i == active { THEME_FG } else { 0x7f849c })
+                       if i == active { themeFg } else { 0x7f849c })
             let ps = tabs[i].term.progressState
-            if ps != 0 {
+            if gProgress && ps != 0 {
                 let pct = if ps == 3 { 50 } else { tabs[i].term.progressPct }
                 let pw = (tw - 16) * pct / 100
                 let pc = if ps == 2 { 0xf38ba8 } else if ps == 4 { 0xf9e2af } else { 0xa6e3a1 }
@@ -465,36 +591,40 @@ fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.
     // must not be covered by the next cell's background.
     for cy in 0..rows {
         for cx in 0..cols {
-            let cell = t.cell(cx, cy)
+            let cell = t.viewCell(cx, cy)
             if cell.width == 0 { continue }
-            var fg = colorOf(cell.attr.fg, THEME_FG)
-            var bgl = colorOf(cell.attr.bg, THEME_BG)
+            var fg = colorOf(cell.attr.fg, themeFg)
+            var bgl = colorOf(cell.attr.bg, themeBg)
             if (cell.attr.flags & lexterm_vt.FLAG_REVERSE) != 0 {
                 let tmp = fg
                 fg = bgl
                 bgl = tmp
             }
-            if bgl != THEME_BG {
-                let px = originX + cx * cellW
-                let py = originY + cy * cellH
+            let px = originX + cx * cellW
+            let py = originY + cy * cellH
+            if bgl != themeBg {
                 let bp = rgbParts(bgl)
                 pushSolid(mut &sp, mut &sc, px, py, px + cellW, py + cellH, bp[0], bp[1], bp[2], 255)
+            }
+            if selContains(sel, cx, cy) {
+                let sp2 = rgbParts(themeSelection)
+                pushSolid(mut &sp, mut &sc, px, py, px + cellW, py + cellH, sp2[0], sp2[1], sp2[2], 180)
             }
         }
     }
     for cy in 0..rows {
         for cx in 0..cols {
-            let cell = t.cell(cx, cy)
+            let cell = t.viewCell(cx, cy)
             if cell.width == 0 || cell.cp == 0 { continue }
-            var fg = colorOf(cell.attr.fg, THEME_FG)
-            var bgl = colorOf(cell.attr.bg, THEME_BG)
+            var fg = colorOf(cell.attr.fg, themeFg)
+            var bgl = colorOf(cell.attr.bg, themeBg)
             if (cell.attr.flags & lexterm_vt.FLAG_REVERSE) != 0 {
                 let tmp = fg
                 fg = bgl
                 bgl = tmp
             }
             if (cell.attr.flags & lexterm_vt.FLAG_BOLD) != 0 && cell.attr.fg >= 0 && cell.attr.fg < 8 {
-                fg = colorOf(cell.attr.fg + 8, THEME_FG)
+                fg = colorOf(cell.attr.fg + 8, themeFg)
             }
             let px = originX + cx * cellW
             let py = originY + cy * cellH
@@ -522,10 +652,21 @@ fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.
         }
     }
 
-    if t.cursorVisible && t.cursorX >= 0 && t.cursorY >= 0 && t.cursorX < cols && t.cursorY < rows {
+    let sb = t.scrollbackLines()
+    if sb > 0 {
+        let trackH = rows * cellH
+        let thumb = max(16, trackH * rows / max(1, rows + sb))
+        let maxY = trackH - thumb
+        let pos = if rows + sb > rows { (rows - t.scrollOffset()) * maxY / (rows + sb - rows) } else { 0 }
+        let sy = originY + max(0, min(maxY, pos))
+        let sp2 = rgbParts(0x6c7086)
+        pushSolid(mut &sp, mut &sc, winW - 4, sy, winW - 1, sy + thumb, sp2[0], sp2[1], sp2[2], 180)
+    }
+
+    if t.cursorVisible && t.scrollOffset() == 0 && t.cursorX >= 0 && t.cursorY >= 0 && t.cursorX < cols && t.cursorY < rows {
         let cxp = originX + t.cursorX * cellW
         let cyp = originY + t.cursorY * cellH
-        let cp = rgbParts(THEME_CURSOR)
+        let cp = rgbParts(themeCursor)
         if t.cursorShape == 3 || t.cursorShape == 4 {
             pushSolid(mut &sp, mut &sc, cxp, cyp + cellH - 2, cxp + cellW, cyp + cellH, cp[0], cp[1], cp[2], 180)
         } else if t.cursorShape == 5 || t.cursorShape == 6 {
@@ -626,6 +767,51 @@ fn encodeKey(key: int, mods: int): str {
 }
 
 fn keyDown(ev: ptr): int { return int(ffi.peekI32(ev, 7)) }
+fn mouseX(ev: ptr): int { return int(math.fromBits32(ffi.peekI32(ev, 7))) }
+fn mouseY(ev: ptr): int { return int(math.fromBits32(ffi.peekI32(ev, 8))) }
+fn wheelX(ev: ptr): int { return int(ffi.peekI32(ev, 11)) }
+fn wheelY(ev: ptr): int { return int(ffi.peekI32(ev, 12)) }
+
+// The VT getters are added with scrollback; these keep the input side
+// compiling until they land.
+fn termMouseMode(t: &lexterm_vt.Term): int { return t.mouseMode() }
+fn termMouseEncoding(t: &lexterm_vt.Term): int { return t.mouseEncoding() }
+fn termBracketedPaste(t: &lexterm_vt.Term): bool { return t.bracketedPaste() }
+fn termScrollUp(t: mut &lexterm_vt.Term, n: int) { t.scrollUp(n) }
+fn termScrollDown(t: mut &lexterm_vt.Term, n: int) { t.scrollDown(n) }
+fn termScrollToBottom(t: mut &lexterm_vt.Term) { t.scrollToBottom() }
+
+fn tabWidth(winW: int, n: int): int { return min(220, (winW - 8) / max(1, n)) }
+
+fn cellCol(mx: int, pad: int, cellW: int, cols: int): int {
+    if mx < pad { return -1 }
+    let x = (mx - pad) / cellW
+    if x < 0 || x >= cols { return -1 }
+    return x
+}
+
+fn cellRow(my: int, pad: int, tabH: int, cellH: int, rows: int): int {
+    if my < tabH + pad { return -1 }
+    let y = (my - tabH - pad) / cellH
+    if y < 0 || y >= rows { return -1 }
+    return y
+}
+
+fn pushMouseEvent(ty: u32, x: int, y: int, button: int, down: bool) {
+    var ev = ffi.alloc(128)
+    ffi.pokeI32(ev.ptr(), 0, i32(ty))
+    ffi.poke(ev.ptr(), 24, byte(button))
+    ffi.poke(ev.ptr(), 25, byte(if down { 1 } else { 0 }))
+    ffi.pokeI32(ev.ptr(), 7, math.bitsOf32(float(x)))
+    ffi.pokeI32(ev.ptr(), 8, math.bitsOf32(float(y)))
+    let _ = SDL_PushEvent(ev.ptr())
+}
+
+fn sendMouse(p: &lexterm_pty.Pty, code: int, x: int, y: int, release: bool) {
+    let seq = "\x1b[<" + code.toStr() + ";" + (x + 1).toStr() + ";" + (y + 1).toStr() +
+              (if release { "m" } else { "M" })
+    sendText(p, &seq)
+}
 fn keyMods(ev: ptr): int { return int(ffi.peekI32(ev, 8)) & 0xFFFF }
 fn keyRepeat(ev: ptr): bool { return int(ffi.peek(ev, 37)) != 0 }
 
@@ -634,7 +820,9 @@ fn keyRepeat(ev: ptr): bool { return int(ffi.peek(ev, 37)) != 0 }
 fn spawnTab(cols: int, rows: int, shell: &str, args: []str): Option[Tab] {
     match lexterm_pty.spawn(shell, args, cols, rows) {
         Ok(p) {
-            return Some(Tab{term: lexterm_vt.newTerm(cols, rows), pty: p, title: "shell".clone()})
+            var term = lexterm_vt.newTerm(cols, rows)
+            term.setScrollbackMax(gScrollback)
+            return Some(Tab{term: term, pty: p, title: "shell".clone()})
         }
         Err(e) {
             eprintln("lexterm: pty: " + e)
@@ -690,16 +878,32 @@ fn die(msg: str): never {
     os.quit(1)
 }
 
+fn familyPath(family: &str): str {
+    var args: []str = ["-f", "%{file}", family.clone()]
+    let cmd = proc.command("fc-match", args)
+    match proc.output(&cmd) {
+        Ok(out) { return strings.trim(out.stdoutStr()) }
+        Err(_) { return "" }
+    }
+}
+
+fn configFallback(es: []str): lexterm_config.Config {
+    for e in &es { eprintln("lexterm: config: " + e) }
+    return lexterm_config.defaults()
+}
+
 fn main() {
     let argv = os.argv()
-    var fontPx = 14
-    var shell = os.envOr("SHELL", "/bin/bash")
+    var fontPx = 0
+    var shell = ""
     var runArgs: []str = []
     var smoke = 0
     var dump = false
     var testResizeW = 0
     var testResizeH = 0
     var initialTabs = 1
+    var testScroll = 0
+    var mouseTest = false
     var i = 1
     while i < len(argv) {
         let a = &argv[i]
@@ -723,6 +927,12 @@ fn main() {
         } else if a == "--dump" {
             dump = true
             i += 1
+        } else if a == "--mouse-test" {
+            mouseTest = true
+            i += 1
+        } else if a == "--scroll" && i + 1 < len(argv) {
+            testScroll = strings.parseInt(argv[i + 1]).unwrapOr(0)
+            i += 2
         } else if a == "--tabs" && i + 1 < len(argv) {
             initialTabs = strings.parseInt(argv[i + 1]).unwrapOr(1)
             if initialTabs < 1 { initialTabs = 1 }
@@ -742,12 +952,41 @@ fn main() {
             i += 1
         }
     }
+    var cfgWarn: []str = []
+    let cfgPath = lexterm_config.defaultPath()
+    var cfg = match lexterm_config.loadWith(&cfgPath, mut &cfgWarn) {
+        Ok(c) { c }
+        Err(es) { configFallback(es) }
+    }
+    for w in &cfgWarn { eprintln("lexterm: config: " + w) }
+    if fontPx <= 0 { fontPx = cfg.fontSize }
+    if len(shell) == 0 {
+        shell = if len(cfg.shell) > 0 { cfg.shell.clone() } else { os.envOr("SHELL", "/bin/bash") }
+    }
+    if len(runArgs) == 0 && len(cfg.shellArgs) > 0 { runArgs = cfg.shellArgs.clone() }
+    gPad = cfg.padding
+    gScrollback = cfg.scrollback
+    gTabBar = cfg.tabBar.clone()
+    gProgress = cfg.progress
+    themeBg = cfg.background
+    themeFg = cfg.foreground
+    themeCursor = cfg.cursor
+    themeSelection = cfg.selection
+    if len(cfg.palette) > 0 { themePalette = cfg.palette.clone() }
+
     if fontPx < 6 { fontPx = 6 }
     if fontPx > 72 { fontPx = 72 }
+    let fontPath = cfg.fontFile.clone()
 
-    var face = match lexterm_font.loadMono(fontPx) {
+    var faceOpt: Option[lexterm_font.Face] =
+        if len(fontPath) > 0 { lexterm_font.loadFile(fontPx, &fontPath) }
+        else { lexterm_font.loadMono(fontPx) }
+    var face = match faceOpt {
         Some(f) { f }
-        None { die("no monospace TrueType font found") }
+        None { die("no usable monospace font found") }
+    }
+    if cfg.lineHeight > 0 {
+        face.lineHeight = max(cfg.lineHeight, face.ascent - face.descent)
     }
 
     if !SDL_Init(SDL_INIT_VIDEO) { die("SDL_Init: " + SDL_GetError()) }
@@ -766,8 +1005,8 @@ fn main() {
     var winW = 960
     var winH = 640
     SDL_GetWindowSizeInPixels(win, mut &winW, mut &winH)
-    let pad = 8
-    let tabH0 = if initialTabs > 1 { face.lineHeight + 8 } else { 0 }
+    let pad = gPad
+    let tabH0 = if tabsVisible(initialTabs) { face.lineHeight + 8 } else { 0 }
     var cols = max(1, (winW - 2 * pad) / face.cellW)
     var rows = max(1, (winH - tabH0 - 2 * pad) / face.lineHeight)
     if os.envOr("LEXTERM_DEBUG_RESIZE", "") == "1" { eprintln($"initial {winW}x{winH} -> {cols}x{rows}") }
@@ -789,6 +1028,7 @@ fn main() {
     SDL_AddEventWatch(onSdlEvent, nullPtr())
 
     var r = newRenderer()
+    var sel = Sel{active: false, dragging: false, ax: 0, ay: 0, fx: 0, fy: 0}
     let bufSize = 65536
     var rbuf: []byte = array(bufSize, 0)
     var lastTitle = ""
@@ -803,6 +1043,27 @@ fn main() {
         if smoke > 0 && frames >= smoke { running = false; break }
         if testResizeW > 0 && frames == 60 {
             let _ = SDL_SetWindowSize(win, i32(testResizeW), i32(testResizeH))
+        }
+        if testScroll > 0 && frames == 60 {
+            let tm = mut &tabs[active].term
+            tm.scrollUp(testScroll)
+            dirty = true
+        }
+        if mouseTest && frames == 60 {
+            let tabH = if tabsVisible(len(tabs)) { face.lineHeight + 8 } else { 0 }
+            let ox = gPad
+            let oy = tabH + gPad
+            pushMouseEvent(u32(0x401), ox + 1, oy + 1, 1, true)
+            pushMouseEvent(u32(0x400), ox + 5 * face.cellW + 1, oy + 1, 1, true)
+            pushMouseEvent(u32(0x402), ox + 5 * face.cellW + 1, oy + 1, 1, false)
+            if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" { eprintln($"pushed mouse ox={ox} oy={oy}") }
+        }
+        if mouseTest && frames == 70 {
+            if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" {
+                eprintln($"copy active={sel.active} ax={sel.ax} ay={sel.ay} fx={sel.fx} fy={sel.fy}")
+                eprintln("seltext=[" + copySelection(&sel, &tabs[active].term) + "]")
+            }
+            copyToClipboard(&sel, &tabs[active].term)
         }
 
         // poll: wake pipe first, then each PTY master
@@ -864,10 +1125,86 @@ fn main() {
                     if !isNull(tp) {
                         let txt = strFromC(tp)
                         if len(txt) > 0 {
+                            let tm = mut &tabs[active].term
+                            if tm.scrollOffset() > 0 { tm.scrollToBottom(); dirty = true }
                             let b = strToBytes(&txt)
                             let _ = tabs[active].pty.write(&b)
                         }
                     }
+                }
+            } else if ty == SDL_EVENT_MOUSE_BUTTON_DOWN || ty == SDL_EVENT_MOUSE_BUTTON_UP {
+                let mx = mouseX(ev.ptr())
+                let my = mouseY(ev.ptr())
+                let button = int(ffi.peek(ev.ptr(), 24))
+                let down = int(ffi.peek(ev.ptr(), 25)) != 0
+                let clicks = int(ffi.peek(ev.ptr(), 26))
+                let tabH = if tabsVisible(len(tabs)) { face.lineHeight + 8 } else { 0 }
+                let tw = tabWidth(lastW, len(tabs))
+                if down && tabH > 0 && my < tabH {
+                    let want = mx / max(1, tw)
+                    if want >= 0 && want < len(tabs) { active = want }
+                    selClear(mut &sel)
+                    dirty = true
+                } else {
+                    let cx = cellCol(mx, pad, face.cellW, tabs[active].term.cols)
+                    let cy = cellRow(my, pad, tabH, face.lineHeight, tabs[active].term.rows)
+                    if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" { eprintln($"mouse ty={ty} mx={mx} my={my} cx={cx} cy={cy} tabH={tabH}") }
+                    if cx >= 0 && cy >= 0 {
+                        let shift = (SDL_GetModState() & 0x3) != 0
+                        let appMouse = termMouseMode(&tabs[active].term) != 0 && termMouseEncoding(&tabs[active].term) == 1006
+                        if button == 1 && down && (shift || !appMouse) {
+                            if clicks >= 2 {
+                                selStart(mut &sel, 0, cy)
+                                selUpdate(mut &sel, tabs[active].term.cols - 1, cy)
+                            } else {
+                                selStart(mut &sel, cx, cy)
+                            }
+                            dirty = true
+                        } else if button == 1 && !down && sel.dragging {
+                            sel.dragging = false
+                            dirty = true
+                        } else if appMouse {
+                            let b = if button == 1 { 0 } else if button == 2 { 1 } else if button == 3 { 2 } else { -1 }
+                            if b >= 0 { sendMouse(&tabs[active].pty, b, cx, cy, !down) }
+                        }
+                    }
+                }
+            } else if ty == SDL_EVENT_MOUSE_MOTION {
+                let mx = mouseX(ev.ptr())
+                let my = mouseY(ev.ptr())
+                let tabH = if tabsVisible(len(tabs)) { face.lineHeight + 8 } else { 0 }
+                if sel.dragging {
+                    let cx = cellCol(mx, pad, face.cellW, tabs[active].term.cols)
+                    let cy = cellRow(my, pad, tabH, face.lineHeight, tabs[active].term.rows)
+                    if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" { eprintln($"mouse ty={ty} mx={mx} my={my} cx={cx} cy={cy} tabH={tabH}") }
+                    if cx >= 0 && cy >= 0 { selUpdate(mut &sel, cx, cy); dirty = true }
+                } else if termMouseMode(&tabs[active].term) == 1003 && termMouseEncoding(&tabs[active].term) == 1006 {
+                    let cx = cellCol(mx, pad, face.cellW, tabs[active].term.cols)
+                    let cy = cellRow(my, pad, tabH, face.lineHeight, tabs[active].term.rows)
+                    if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" { eprintln($"mouse ty={ty} mx={mx} my={my} cx={cx} cy={cy} tabH={tabH}") }
+                    if cx >= 0 && cy >= 0 { sendMouse(&tabs[active].pty, 35, cx, cy, false) }
+                }
+            } else if ty == SDL_EVENT_MOUSE_WHEEL {
+                let mx = wheelX(ev.ptr())
+                let my = wheelY(ev.ptr())
+                let dy = int(ffi.peekI32(ev.ptr(), 12))
+                let tabH = if tabsVisible(len(tabs)) { face.lineHeight + 8 } else { 0 }
+                let cx = cellCol(mx, pad, face.cellW, tabs[active].term.cols)
+                let cy = cellRow(my, pad, tabH, face.lineHeight, tabs[active].term.rows)
+                let shift = (SDL_GetModState() & 0x3) != 0
+                if !shift && termMouseMode(&tabs[active].term) != 0 && termMouseEncoding(&tabs[active].term) == 1006 {
+                    if cx >= 0 && cy >= 0 {
+                        let code = if dy > 0 { 64 } else { 65 }
+                        sendMouse(&tabs[active].pty, code, cx, cy, false)
+                    }
+                } else if dy > 0 {
+                    let term = mut &tabs[active].term
+                    termScrollUp(term, 3)
+                    dirty = true
+                } else if dy < 0 {
+                    let term = mut &tabs[active].term
+                    termScrollDown(term, 3)
+                    dirty = true
                 }
             } else if ty == SDL_EVENT_KEY_DOWN {
                 let key = keyDown(ev.ptr())
@@ -878,10 +1215,26 @@ fn main() {
                 let ctrl = (mods & 0xC0) != 0
                 let shift = (mods & 3) != 0
                 let lk = lowerKey(key)
-                // tab shortcuts
-                if ctrl && shift && lk == 116 { // ctrl+shift+t
+                // scrollback shortcuts
+                if shift && key == 0x4000004B { // shift+page up
+                    let tm = mut &tabs[active].term
+                    tm.scrollUp(rows - 1)
+                    dirty = true
+                } else if shift && key == 0x4000004E { // shift+page down
+                    let tm = mut &tabs[active].term
+                    tm.scrollDown(rows - 1)
+                    dirty = true
+                } else if shift && key == 0x4000004A { // shift+home
+                    let tm = mut &tabs[active].term
+                    tm.scrollUp(1000000)
+                    dirty = true
+                } else if shift && key == 0x4000004D { // shift+end
+                    let tm = mut &tabs[active].term
+                    tm.scrollToBottom()
+                    dirty = true
+                } else if ctrl && shift && lk == 116 { // ctrl+shift+t
                     match spawnTab(cols, rows, &shell, runArgs.clone()) {
-                        Some(t) { append(mut &tabs, t); active = len(tabs) - 1; dirty = true; needResize = true }
+                        Some(t) { append(mut &tabs, t); active = len(tabs) - 1; dirty = true; needResize = true; selClear(mut &sel) }
                         None {}
                     }
                 } else if ctrl && shift && lk == 119 { // ctrl+shift+w
@@ -890,13 +1243,27 @@ fn main() {
                     else if active >= len(tabs) { active = len(tabs) - 1 }
                     dirty = true
                     needResize = true
+                    selClear(mut &sel)
                 } else if ctrl && shift && lk == 9 { // ctrl+shift+tab
                     active = (active - 1 + len(tabs)) % len(tabs)
                     dirty = true
+                    selClear(mut &sel)
                 } else if ctrl && lk == 9 { // ctrl+tab
                     if os.envOr("LEXTERM_DEBUG_KEYS", "") == "1" { eprintln($"ctrl+tab before={active} len={len(tabs)}") }
                     active = (active + 1) % len(tabs)
                     if os.envOr("LEXTERM_DEBUG_KEYS", "") == "1" { eprintln($"ctrl+tab after={active}") }
+                    dirty = true
+                    selClear(mut &sel)
+                } else if ctrl && shift && lk == 97 { // ctrl+shift+a
+                    selStart(mut &sel, 0, 0)
+                    selUpdate(mut &sel, tabs[active].term.cols - 1, tabs[active].term.rows - 1)
+                    dirty = true
+                } else if ctrl && shift && lk == 99 { // ctrl+shift+c
+                    copyToClipboard(&sel, &tabs[active].term)
+                } else if ctrl && shift && lk == 118 { // ctrl+shift+v
+                    let tm = mut &tabs[active].term
+                    if tm.scrollOffset() > 0 { tm.scrollToBottom() }
+                    pasteClipboard(&tabs[active].pty, &tabs[active].term)
                     dirty = true
                 } else if ctrl && (key == 43 || key == 61 || key == 45 || key == 48) {
                     var newPx = fontPx
@@ -906,10 +1273,16 @@ fn main() {
                     if newPx < 6 { newPx = 6 }
                     if newPx > 72 { newPx = 72 }
                     if newPx != fontPx {
-                        match lexterm_font.loadMono(newPx) {
+                        var nfOpt: Option[lexterm_font.Face] =
+                            if len(fontPath) > 0 { lexterm_font.loadFile(newPx, &fontPath) }
+                            else { lexterm_font.loadMono(newPx) }
+                        match nfOpt {
                             Some(nf) {
                                 face = nf
                                 fontPx = newPx
+                                if cfg.lineHeight > 0 {
+                                    face.lineHeight = max(cfg.lineHeight, face.ascent - face.descent)
+                                }
                                 resetAtlas(mut &r.atlas)
                                 dirty = true
                                 needResize = true
@@ -919,7 +1292,12 @@ fn main() {
                     }
                 } else {
                     let out = encodeKey(key, mods)
-                    if len(out) > 0 { sendText(&tabs[active].pty, &out) }
+                    if len(out) > 0 {
+                        let tm = mut &tabs[active].term
+                        if tm.scrollOffset() > 0 { tm.scrollToBottom(); dirty = true }
+                        sendText(&tabs[active].pty, &out)
+                        if sel.active { selClear(mut &sel); dirty = true }
+                    }
                 }
             }
         }
@@ -932,7 +1310,7 @@ fn main() {
             lastW = w
             lastH = h
             needResize = false
-            let tabH = if len(tabs) > 1 { face.lineHeight + 8 } else { 0 }
+            let tabH = if tabsVisible(len(tabs)) { face.lineHeight + 8 } else { 0 }
             let nc = max(1, (w - 2 * pad) / face.cellW)
             let nr = max(1, (h - tabH - 2 * pad) / face.lineHeight)
             if nc != cols || nr != rows {
@@ -957,7 +1335,7 @@ fn main() {
         }
 
         if dirty {
-            render(w, h, &tabs, active, mut &face, mut &r)
+            render(w, h, &tabs, active, mut &face, mut &r, &sel)
             SDL_GL_SwapWindow(win)
             for k in 0..len(tabs) {
                 let term = mut &tabs[k].term
@@ -971,10 +1349,11 @@ fn main() {
     if dump {
         if len(tabs) > 0 {
             let t = &tabs[active].term
+            if os.envOr("LEXTERM_DEBUG_SCROLL", "") == "1" { eprintln($"rows={t.rows} sb={t.scrollbackLines()} off={t.scrollOffset()}") }
             for y in 0..t.rows {
                 var line = ""
                 for x in 0..t.cols {
-                    let c = t.cell(x, y)
+                    let c = t.viewCell(x, y)
                     if c.cp >= 32 && c.cp < 127 { line += strFromBytes(&[byte(c.cp)]) }
                     else if c.width == 0 { }
                     else { line += " " }

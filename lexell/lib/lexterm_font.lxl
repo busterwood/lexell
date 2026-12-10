@@ -1,49 +1,175 @@
 // lexterm_font: one monospace face at one pixel size: its metrics and its
 // cached glyph bitmaps.
 //
-// A Face owns its tui_ttf.TtfFont, so cloning a Face clones the font's data;
-// glyph() caches rasterized bitmaps by codepoint in the Face, because a
-// terminal redraws the same few hundred codepoints every frame and a miss
-// costs a full rasterization.
+// Two rasterizers sit behind the same Face. The default is FreeType through
+// extern (libfreetype), which hints and anti-aliases and loads TrueType,
+// OpenType/CFF and collections alike; tui_ttf, the pure-Lexell parser and 4x4
+// supersampling rasterizer, stays as the fallback for a machine where
+// FreeType cannot open the chosen file, and as the reference the tests
+// compare against. LEXTERM_FONT_ENGINE=lexil forces tui_ttf and
+// LEXTERM_FONT_ENGINE=freetype forces FreeType (a failure is then reported on
+// stderr instead of silently falling back).
+//
+// A Face owns its tui_ttf.TtfFont or its FT_Library and FT_Face, and frees the
+// FreeType ones in drop. glyph() caches rasterized bitmaps by codepoint in the
+// Face, because a terminal redraws the same few hundred codepoints every
+// frame and a miss costs a full rasterization.
 //
 // The font is chosen the way a desktop does it: fontconfig's answer for
-// "monospace" first, then a list of known Linux paths. tui_ttf reads
-// TrueType outlines only, so a CFF (OpenType/CFF, .otf) face does not load:
-// that is why the known paths are all .ttf and why loadMono tries each in
-// turn rather than trusting the first name.
+// "monospace" first, then a list of known Linux paths. FreeType reads the
+// .otf candidates; tui_ttf reads TrueType only, so the fallback skips them.
+//
+// The FreeType field offsets below are the x86-64 glibc ABI of FT_FaceRec,
+// FT_GlyphSlotRec and FT_Bitmap as libfreetype 2.15.0 (soname 6.20.7) lays
+// them out; the C structs are read through ffi.peek at byte offsets, which is
+// why the constants are named after the C fields they address.
 
+import "ffi"
 import "fs"
+import "os"
 import "proc"
 import "strings"
 import "tui_ttf"
 
+// ---- the FreeType ABI (x86-64 glibc, libfreetype 2.x)
+
+extern "freetype" fn FT_Init_FreeType(lib: mut &ptr): i32
+extern "freetype" fn FT_New_Face(lib: ptr, path: &str, index: int, face: mut &ptr): i32
+extern "freetype" fn FT_Set_Pixel_Sizes(face: ptr, width: u32, height: u32): i32
+extern "freetype" fn FT_Load_Char(face: ptr, cp: u64, flags: i32): i32
+extern "freetype" fn FT_Get_Char_Index(face: ptr, cp: u64): u32
+extern "freetype" fn FT_Done_Face(face: ptr): i32
+extern "freetype" fn FT_Done_FreeType(lib: ptr): i32
+
+// The runtime's copy-out helper (the one ffi.copyOut wraps): n bytes from C
+// memory at src+at into dst. Used to lift a whole FT_Bitmap into alpha.
+extern "c" fn copyOutRaw(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+const FT_LOAD_RENDER = 4
+const FT_LOAD_FORCE_AUTOHINT = 32
+const FT_LOAD_TARGET_LIGHT = 1 << 16
+
+const PIXEL_MODE_MONO = 1
+const PIXEL_MODE_GRAY = 2
+
+// FT_FaceRec: units_per_EM is a u16 at 136, then ascender, descender and
+// height as s16 at 138, 140, 142, and the current FT_GlyphSlot pointer at 152.
+const FACE_UNITS_PER_EM = 136
+const FACE_ASCENDER = 138
+const FACE_DESCENDER = 140
+const FACE_SLOT = 19            // 152 / 8, for ffi.peekPtr
+
+// FT_GlyphSlotRec: advance (FT_Vector: FT_Pos x as a long) at 128, the inline
+// FT_Bitmap at 152, bitmap_left and bitmap_top at 192 and 196 (FT_Int).
+const SLOT_ADVANCE_X = 128
+const SLOT_BITMAP = 152
+const SLOT_BITMAP_LEFT = 192
+const SLOT_BITMAP_TOP = 196
+
+// FT_Bitmap, inline at SLOT_BITMAP: rows (u32), width (u32), pitch (i32),
+// buffer (ptr), num_grays (u16), pixel_mode (u8).
+const BMP_ROWS = 0
+const BMP_WIDTH = 4
+const BMP_PITCH = 8
+const BMP_BUFFER = 16
+const BMP_PIXEL_MODE = 26
+
+const ENGINE_LEXIL = 0
+const ENGINE_FREETYPE = 1
+
+const MODE_AUTO = 0
+const MODE_LEXIL = 1
+const MODE_FREETYPE = 2
+
 // A face at px pixels: the metrics in pixels, and negative descent (below the
 // baseline), as in the font's own hhea table.
 pub type Face = record {
-    pub font: tui_ttf.TtfFont
+    pub font: tui_ttf.TtfFont     // the fallback engine's font; empty under FreeType
     pub px: int
     pub ascent: int
-    pub descent: int       // negative
+    pub descent: int              // negative
     pub lineHeight: int
     pub cellW: int
     cache: FastMap[int, tui_ttf.BitmapGlyph]   // private, keyed by codepoint
+    engine: int                   // ENGINE_LEXIL or ENGINE_FREETYPE
+    ftLib: ptr                    // FT_Library, null under tui_ttf
+    ftFace: ptr                   // FT_Face, null under tui_ttf
+    source: str                   // the file loaded, for diagnostics
+}
+
+// Frees the FreeType library and face; tui_ttf owns only Lexell data, which
+// the fields drop themselves.
+fn (f: mut &Face) drop() {
+    if !isNull(f.ftFace) {
+        FT_Done_Face(f.ftFace)
+        f.ftFace = nullPtr()
+    }
+    if !isNull(f.ftLib) {
+        FT_Done_FreeType(f.ftLib)
+        f.ftLib = nullPtr()
+    }
 }
 
 // Loads the system's monospace face at px pixels (a px below 1 is taken as 1):
-// fc-match's answer, then known paths, taking the first that tui_ttf can
-// parse. The cell width is the widest of M, 0 and W, so a face that is not
-// perfectly monospaced does not clip, and a face that is gives the same width
-// for all three.
+// fc-match's answer, then known paths, through FreeType first and tui_ttf as
+// the fallback. A face must have a glyph for 'M' to be chosen. The cell width
+// is the widest of M, 0 and W, so a face that is not perfectly monospaced does
+// not clip, and a face that is gives the same width for all three.
 pub fn loadMono(px: int): Option[Face] {
     let size = if px < 1 { 1 } else { px }
+    let mode = engineMode()
     var paths = monoPaths()
+    if mode != MODE_LEXIL {
+        for p in &paths {
+            match loadFtFace(p, size) {
+                Some(f) { return Some(f) }
+                None {}
+            }
+        }
+        if mode == MODE_FREETYPE {
+            eprintln("lexterm_font: LEXTERM_FONT_ENGINE=freetype but no monospace face opened")
+            return None
+        }
+    }
     for p in &paths {
         match tui_ttf.loadFile(p) {
-            Some(font) { return Some(newFace(font, size)) }
+            Some(font) { return Some(newLexilFace(font, size, p)) }
             None {}
         }
     }
     return None
+}
+
+// Loads one specific file at px pixels, for tests and for a future config
+// file: FreeType first (which also reads .otf, .ttc and .otc), tui_ttf as the
+// fallback unless LEXTERM_FONT_ENGINE=lexil says otherwise.
+pub fn loadFile(px: int, path: &str): Option[Face] {
+    let size = if px < 1 { 1 } else { px }
+    let mode = engineMode()
+    if mode != MODE_LEXIL {
+        match loadFtFace(path, size) {
+            Some(f) { return Some(f) }
+            None {}
+        }
+        if mode == MODE_FREETYPE {
+            eprintln("lexterm_font: FreeType could not open " + path)
+            return None
+        }
+    }
+    match tui_ttf.loadFile(path) {
+        Some(font) { return Some(newLexilFace(font, size, path)) }
+        None { return None }
+    }
+}
+
+// "freetype" or "lexil": which rasterizer produced this face's glyphs.
+pub fn (f: &Face) engineName(): &str {
+    return if f.engine == ENGINE_FREETYPE { "freetype" } else { "lexil" }
+}
+
+// The file this face was loaded from.
+pub fn (f: &Face) sourcePath(): &str {
+    return &f.source
 }
 
 // The glyph for cp at this face's size, rasterized on the first call and
@@ -54,8 +180,13 @@ pub fn (f: mut &Face) glyph(cp: int): tui_ttf.BitmapGlyph {
         Some(b) { return b.clone() }
         None {}
     }
-    let px = f.px
-    let b = f.font.glyph(cp, px)
+    var b = tui_ttf.BitmapGlyph{w: 0, h: 0, ox: 0, oy: 0, adv: 0, alpha: []}
+    if f.engine == ENGINE_FREETYPE {
+        b = ftGlyph(f.ftFace, cp)
+    } else {
+        let px = f.px
+        b = f.font.glyph(cp, px)
+    }
     f.cache.put(cp, b.clone())
     return b
 }
@@ -63,12 +194,162 @@ pub fn (f: mut &Face) glyph(cp: int): tui_ttf.BitmapGlyph {
 // Whether the face's font has a glyph of its own for cp: false means the
 // renderer would draw the font's .notdef box.
 pub fn (f: &Face) has(cp: int): bool {
+    if f.engine == ENGINE_FREETYPE { return ftHas(f.ftFace, cp) }
     return f.font.hasGlyph(cp)
 }
 
 // The advance of cp in pixels, without rasterizing it.
 pub fn (f: &Face) advance(cp: int): int {
+    if f.engine == ENGINE_FREETYPE { return ftAdvance(f.ftFace, cp) }
     return f.font.advancePx(cp, f.px)
+}
+
+// ---- the FreeType engine
+
+fn engineMode(): int {
+    let want = os.envOr("LEXTERM_FONT_ENGINE", "")
+    if want == "lexil" { return MODE_LEXIL }
+    if want == "freetype" { return MODE_FREETYPE }
+    return MODE_AUTO
+}
+
+// byte at p+at, as the FreeType structs below are read field by field.
+fn peekU8(p: ptr, at: int): int { return int(ffi.peek(p, at)) }
+
+fn peekU16(p: ptr, at: int): int {
+    return peekU8(p, at) | (peekU8(p, at + 1) << 8)
+}
+
+fn peekU32(p: ptr, at: int): int {
+    return peekU8(p, at) | (peekU8(p, at + 1) << 8) | (peekU8(p, at + 2) << 16) |
+           (peekU8(p, at + 3) << 24)
+}
+
+fn peekS16(p: ptr, at: int): int {
+    let v = peekU16(p, at)
+    return if v >= 32768 { v - 65536 } else { v }
+}
+
+fn peekS32(p: ptr, at: int): int {
+    let v = peekU32(p, at)
+    return if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+// Opens path through FreeType at px pixels; None when the library, the face or
+// the pixel size is refused, or the face has no 'M'.
+fn loadFtFace(path: &str, px: int): Option[Face] {
+    var lib: ptr = nullPtr()
+    if int(FT_Init_FreeType(mut &lib)) != 0 { return None }
+    var face: ptr = nullPtr()
+    if int(FT_New_Face(lib, path, 0, mut &face)) != 0 {
+        FT_Done_FreeType(lib)
+        return None
+    }
+    if int(FT_Set_Pixel_Sizes(face, u32(0), u32(px))) != 0 || peekU16(face, FACE_UNITS_PER_EM) == 0 ||
+       !ftHas(face, int('M')) {
+        FT_Done_Face(face)
+        FT_Done_FreeType(lib)
+        return None
+    }
+    return Some(newFtFace(lib, face, px, path))
+}
+
+fn newFtFace(lib: ptr, face: ptr, px: int, path: &str): Face {
+    let upem = peekU16(face, FACE_UNITS_PER_EM)
+    let ascent = scaleRound(peekS16(face, FACE_ASCENDER), px, upem)
+    let descent = scaleRound(peekS16(face, FACE_DESCENDER), px, upem)
+    let line = ascent - descent
+    var cellW = ftAdvance(face, int('M'))
+    let zero = ftAdvance(face, int('0'))
+    let wide = ftAdvance(face, int('W'))
+    if zero > cellW { cellW = zero }
+    if wide > cellW { cellW = wide }
+    if cellW < 1 { cellW = 1 }
+    return Face{
+        font: tui_ttf.emptyFont(),
+        px: px,
+        ascent: ascent,
+        descent: descent,
+        lineHeight: if line > px { line } else { px },
+        cellW: cellW,
+        cache: newFastMap(),
+        engine: ENGINE_FREETYPE,
+        ftLib: lib,
+        ftFace: face,
+        source: path.clone()
+    }
+}
+
+// Whether FreeType has a glyph for cp (glyph 0 is .notdef).
+fn ftHas(face: ptr, cp: int): bool {
+    if cp < 0 { return false }
+    return int(FT_Get_Char_Index(face, u64(cp))) != 0
+}
+
+// The advance of cp in 26.6 pixels without rendering: FT_LOAD_DEFAULT leaves
+// the slot's advance valid, and no bitmap is made.
+fn ftAdvance(face: ptr, cp: int): int {
+    if cp < 0 { return 0 }
+    if int(FT_Load_Char(face, u64(cp), 0)) != 0 { return 0 }
+    let slot = ffi.peekPtr(face, FACE_SLOT)
+    if isNull(slot) { return 0 }
+    return peekS32(slot, SLOT_ADVANCE_X) >> 6
+}
+
+// One glyph through FreeType: FT_LOAD_RENDER with light hinting, and
+// FT_LOAD_FORCE_AUTOHINT as a second try for a CFF face without its own
+// bytecode. Gray (8-bit) and mono (1-bit) bitmaps are copied into a tight
+// alpha array with 255 = solid, the form tui_ttf.BitmapGlyph uses; a colour or
+// bitmap-only glyph (pixel mode 3 or more) gives an empty bitmap, not a crash.
+fn ftGlyph(face: ptr, cp: int): tui_ttf.BitmapGlyph {
+    var empty = tui_ttf.BitmapGlyph{w: 0, h: 0, ox: 0, oy: 0, adv: 0, alpha: []}
+    if cp < 0 || isNull(face) { return empty }
+    var flags = FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT
+    var rc = int(FT_Load_Char(face, u64(cp), i32(flags)))
+    if rc != 0 {
+        flags = flags | FT_LOAD_FORCE_AUTOHINT
+        rc = int(FT_Load_Char(face, u64(cp), i32(flags)))
+    }
+    let slot = ffi.peekPtr(face, FACE_SLOT)
+    if rc != 0 || isNull(slot) { return empty }
+    let adv = peekS32(slot, SLOT_ADVANCE_X) >> 6
+    let ox = peekS32(slot, SLOT_BITMAP_LEFT)
+    let oy = -peekS32(slot, SLOT_BITMAP_TOP)
+    let w = peekU32(slot, SLOT_BITMAP + BMP_WIDTH)
+    let h = peekU32(slot, SLOT_BITMAP + BMP_ROWS)
+    let pitch = peekS32(slot, SLOT_BITMAP + BMP_PITCH)
+    let mode = peekU8(slot, SLOT_BITMAP + BMP_PIXEL_MODE)
+    let buf = ffi.peekPtr(slot, (SLOT_BITMAP + BMP_BUFFER) / 8)
+    var g = tui_ttf.BitmapGlyph{w: 0, h: 0, ox: ox, oy: oy, adv: adv, alpha: []}
+    // A zero-width glyph (space), a colour/bitmap-only glyph, or an absurd
+    // bitmap is left empty but keeps its advance and offsets.
+    if mode != PIXEL_MODE_GRAY && mode != PIXEL_MODE_MONO { return g }
+    if w <= 0 || h <= 0 || pitch == 0 || isNull(buf) { return g }
+    let stride = if pitch < 0 { -pitch } else { pitch }
+    if w > 4096 || h > 4096 || stride > 65536 { return g }
+    var alpha = array(w * h, byte(0))
+    // FreeType's usual gray layout: rows are tight, so one copy fills alpha
+    // with no Lexil loop. Any other pitch is straightened row by row.
+    if mode == PIXEL_MODE_GRAY && pitch == w {
+        copyOutRaw(mut &alpha, buf, 0, w * h)
+        return tui_ttf.BitmapGlyph{w: w, h: h, ox: ox, oy: oy, adv: adv, alpha: alpha}
+    }
+    let raw = ffi.bytes(buf, stride * h)
+    if len(raw) != stride * h { return g }
+    for y in 0..h {
+        let src = if pitch < 0 { (h - 1 - y) * stride } else { y * stride }
+        let dst = y * w
+        if mode == PIXEL_MODE_GRAY {
+            for x in 0..w { alpha[dst + x] = raw[src + x] }
+        } else {
+            // Mono: one bit per pixel, most significant bit first.
+            for x in 0..w {
+                let bit = (int(raw[src + x / 8]) >> (7 - (x & 7))) & 1
+                alpha[dst + x] = byte(if bit != 0 { 255 } else { 0 })
+            }
+        }
+    }
+    return tui_ttf.BitmapGlyph{w: w, h: h, ox: ox, oy: oy, adv: adv, alpha: alpha}
 }
 
 // ---- choosing the file
@@ -114,7 +395,12 @@ fn fallbackPaths(): []str {
         "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-        "/usr/share/fonts/TTF/NotoSansMono-Regular.ttf"
+        "/usr/share/fonts/TTF/NotoSansMono-Regular.ttf",
+        // OpenType/CFF and collections: FreeType reads these, tui_ttf does not.
+        "/usr/share/fonts/opentype/jetbrains/JetBrainsMono-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansMono-Regular.otf",
+        "/usr/share/fonts/opentype/ibm-plex/IBMPlexMono-Regular.otf",
+        "/usr/share/fonts/noto-cjk/NotoSansMonoCJK-Regular.ttc"
     ]
 }
 
@@ -127,7 +413,7 @@ fn scaleRound(units: int, px: int, upem: int): int {
     return (units * px + upem / 2) / upem
 }
 
-fn newFace(font: tui_ttf.TtfFont, px: int): Face {
+fn newLexilFace(font: tui_ttf.TtfFont, px: int, path: &str): Face {
     let upem = font.unitsPerEm
     let ascent = scaleRound(font.ascent, px, upem)
     let descent = scaleRound(font.descent, px, upem)
@@ -145,6 +431,10 @@ fn newFace(font: tui_ttf.TtfFont, px: int): Face {
         descent: descent,
         lineHeight: if line > px { line } else { px },
         cellW: cellW,
-        cache: newFastMap()
+        cache: newFastMap(),
+        engine: ENGINE_LEXIL,
+        ftLib: nullPtr(),
+        ftFace: nullPtr(),
+        source: path.clone()
     }
 }
