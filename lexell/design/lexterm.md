@@ -169,7 +169,8 @@ Working and verified on this machine:
 - FreeType FontSet: real bold/italic/bold-italic faces, a fallback chain
   (config `font.fallback`) and colour emoji downscaled to two cells; the
   renderer has separate mono and premultiplied-colour passes over one RGBA
-  atlas. Ctrl+Plus/Minus/0 changes the font size at runtime (atlas rebuilt,
+  atlas. Ctrl+Plus/Minus/0, Ctrl+keypad plus/minus and
+  Ctrl+Shift+Backspace change/reset the font size at runtime (atlas rebuilt,
   PTY resized). A CFF/OTF font loads through `font.file`.
 - SGR dim, blink, strike and styled underlines (single/double/curly/dotted/
   dashed) render; UTF-8, combining marks and width-2 runes do not crash.

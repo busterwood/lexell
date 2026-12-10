@@ -731,7 +731,8 @@ It needs SDL3, OpenGL, libfreetype and libharfbuzz at runtime.
 `LEXTERM_TERM=xterm-lexterm`). `lexterm --version` prints the release.
 
 Ctrl+Shift+T new tab, Ctrl+Shift+Q close tab (Ctrl+Shift+W is an alias),
-Ctrl+Tab / Ctrl+Shift+Tab switch, Ctrl+Plus/
-Minus/0 font size, Ctrl+Shift+A/C/V select all/copy/paste, Shift+PageUp/
+Ctrl+Tab / Ctrl+Shift+Tab switch, Ctrl+Plus/Minus/0 or the keypad
+plus/minus change the font size, Ctrl+Shift+Backspace resets it to the
+configured size, Ctrl+Shift+A/C/V select all/copy/paste, Shift+PageUp/
 PageDown/Home/End scrollback, and the wheel scrolls (Shift+wheel when an
 application has mouse reporting on).
