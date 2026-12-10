@@ -23,7 +23,11 @@ from lxlc produce no C and are never cached.
 
 The compiler is $LXLC, else compiler/out/lxlc (built from the C seed by compiler/build.sh).
 """
-import functools, hashlib, json, os, random, shutil, subprocess, sys, tempfile
+import contextlib, functools, hashlib, json, os, random, shutil, subprocess, sys, tempfile
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT = os.path.normpath(os.path.join(HERE, '..', 'compiler', 'out', 'lxlc'))
@@ -97,6 +101,8 @@ def _trim(d):
             st = os.stat(p)
         except OSError:
             continue
+        if os.path.isdir(p):
+            continue
         files.append((st.st_mtime, st.st_size, p))
     total = sum(f[1] for f in files)
     for _, size, p in sorted(files):
@@ -107,6 +113,21 @@ def _trim(d):
             total -= size
         except OSError:
             pass
+
+
+@contextlib.contextmanager
+def _cache_lock(d, key):
+    if fcntl is None:
+        yield
+        return
+    ld = os.path.join(d, 'locks')
+    os.makedirs(ld, exist_ok=True)
+    with open(os.path.join(ld, key[:2]), 'w') as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
 
 
 def cc_build(csrc, cmd, out, timeout=None, private=False):
@@ -128,14 +149,19 @@ def cc_build(csrc, cmd, out, timeout=None, private=False):
         os.utime(hit)
         _place(hit, out, private)
         return 0, ''
-    with tempfile.TemporaryDirectory(prefix='tmp_', dir=d) as t:
-        c, exe = os.path.join(t, 'prog.c'), os.path.join(t, 'prog')
-        open(c, 'w').write(csrc)
-        r = run(c, exe)
-        if r.returncode:
-            return r.returncode, r.stderr
-        os.chmod(exe, 0o555)
-        os.rename(exe, hit)           # atomic; a racing runner stored the same bytes
+    with _cache_lock(d, key):
+        if os.path.exists(hit):
+            os.utime(hit)
+            _place(hit, out, private)
+            return 0, ''
+        with tempfile.TemporaryDirectory(prefix='tmp_', dir=d) as t:
+            c, exe = os.path.join(t, 'prog.c'), os.path.join(t, 'prog')
+            open(c, 'w').write(csrc)
+            r = run(c, exe)
+            if r.returncode:
+                return r.returncode, r.stderr
+            os.chmod(exe, 0o555)
+            os.rename(exe, hit)       # atomic; a racing runner stored the same bytes
     _place(hit, out, private)
     if random.random() < 0.05:
         _trim(d)

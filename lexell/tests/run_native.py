@@ -121,7 +121,7 @@ def one(path, lxlc):
         cexe = os.path.join(tmp, 'c.out')
         nexe = os.path.join(tmp, 'n.out')
         try:
-            rc, out, err = cbuild.build_lxl(path, cexe, lxlc=lxlc, timeout=60, cwd=tmp, backend='c')
+            rc, out, err = cbuild.build_lxl(path, cexe, lxlc=lxlc, timeout=90, cwd=tmp, backend='c')
         except subprocess.TimeoutExpired:
             return rel, 'differ', 'C build timeout'
         if rc != 0:

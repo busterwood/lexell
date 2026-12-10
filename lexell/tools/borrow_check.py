@@ -21,7 +21,10 @@ def programs():
             'lib/tests/run/*/main.lxl', 'tests/run/*.lxl', 'tests/lexdb/run/*.lxl']
     out = []
     for p in pats:
-        out += sorted(glob.glob(os.path.join(R, p)))
+        paths = sorted(glob.glob(os.path.join(R, p)))
+        if p == 'cmd/*.lxl':
+            paths = [x for x in paths if 'fn main(' in open(x, encoding='utf-8', errors='replace').read()]
+        out += paths
     return out
 
 

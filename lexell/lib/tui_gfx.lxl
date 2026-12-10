@@ -93,7 +93,12 @@ pub fn decodePng(data: &[]byte): Result[Image, str] {
     let expectLen = h * (1 + stride)
     let rawStr = match zlib.zlibDecompressMax(&idat, expectLen + 65536) {
         Ok(s) { s }
-        Err(e) { return Err("png: inflate failed: " + e.toStr()) }
+        Err(_) {
+            match pureZlibInflate(&idat, expectLen + 65536) {
+                Ok(s) { s }
+                Err(e) { return Err("png: inflate failed: " + e) }
+            }
+        }
     }
     if len(rawStr) < expectLen { return Err("png: short decompressed data") }
 
@@ -973,6 +978,244 @@ pub fn placeZoomed(img: &Image, pngStr: &str, kittyId: int, keyPrefix: &str, bod
 
 // ---------------------------------------------------------------- PNG encoder & 2D vector rasterizer
 
+fn pureCrc32(s: &str): int {
+    var c = 0xffffffff
+    for i in 0..len(s) {
+        c = c ^ int(s[i])
+        for _b in 0..8 {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xedb88320 } else { c = c >> 1 }
+        }
+    }
+    return (c ^ 0xffffffff) & 0xffffffff
+}
+
+fn pureAdler32(s: &str): int {
+    var s1 = 1
+    var s2 = 0
+    for i in 0..len(s) {
+        s1 = (s1 + int(s[i])) % 65521
+        s2 = (s2 + s1) % 65521
+    }
+    return ((s2 & 0xffff) << 16) | (s1 & 0xffff)
+}
+
+fn pushLe16(out: mut &str, v: int) {
+    out.addByte(byte(v & 255))
+    out.addByte(byte((v >> 8) & 255))
+}
+
+fn pureZlibStored(s: &str): str {
+    var out = "\x78\x01"
+    let n = len(s)
+    if n == 0 {
+        out.addByte(byte(1))
+        pushLe16(mut &out, 0)
+        pushLe16(mut &out, 0xffff)
+    } else {
+        var pos = 0
+        while pos < n {
+            var blen = n - pos
+            if blen > 65535 { blen = 65535 }
+            let last = if pos + blen >= n { 1 } else { 0 }
+            out.addByte(byte(last))
+            pushLe16(mut &out, blen)
+            pushLe16(mut &out, blen ^ 0xffff)
+            out += s[pos..pos + blen]
+            pos += blen
+        }
+    }
+    pushBe32(mut &out, pureAdler32(s))
+    return out
+}
+
+type BitStream = record {
+    src: str
+    pos: int
+    buf: int
+    cnt: int
+}
+
+fn (b: mut &BitStream) need(n: int): bool {
+    while b.cnt < n {
+        if b.pos >= len(b.src) { return false }
+        b.buf = b.buf | (int(b.src[b.pos]) << b.cnt)
+        b.pos += 1
+        b.cnt += 8
+    }
+    return true
+}
+
+fn (b: mut &BitStream) read(n: int): Result[int, str] {
+    if n == 0 { return Ok(0) }
+    if !b.need(n) { return Err("zlib: unexpected EOF") }
+    let v = b.buf & ((1 << n) - 1)
+    b.buf = b.buf >> n
+    b.cnt -= n
+    return Ok(v)
+}
+
+fn (b: mut &BitStream) align() {
+    b.buf = 0
+    b.cnt = 0
+}
+
+type HuffTab = record {
+    counts: []int
+    syms: []int
+}
+
+fn buildHuff(lengths: &[]int, start: int, n: int): Result[HuffTab, str] {
+    var counts = array(16, 0)
+    for i in 0..n {
+        let l = lengths[start + i]
+        if l < 0 || l > 15 { return Err("zlib: bad code length") }
+        counts[l] += 1
+    }
+    if counts[0] == n { return Ok(HuffTab{counts: counts, syms: []}) }
+    var left = 1
+    for bits in 1..16 {
+        left = (left << 1) - counts[bits]
+        if left < 0 { return Err("zlib: oversubscribed Huffman tree") }
+    }
+    var offs = array(16, 0)
+    for bits in 1..15 { offs[bits + 1] = offs[bits] + counts[bits] }
+    var syms = array(n, 0)
+    for sym in 0..n {
+        let l = lengths[start + sym]
+        if l != 0 {
+            syms[offs[l]] = sym
+            offs[l] += 1
+        }
+    }
+    return Ok(HuffTab{counts: counts, syms: syms})
+}
+
+fn decodeHuff(b: mut &BitStream, t: &HuffTab): Result[int, str] {
+    var code = 0
+    var first = 0
+    var index = 0
+    for bits in 1..16 {
+        let bit = try b.read(1)
+        code = code | bit
+        let count = t.counts[bits]
+        if code - count < first { return Ok(t.syms[index + (code - first)]) }
+        index += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    return Err("zlib: invalid Huffman code")
+}
+
+fn fixedLitTab(): HuffTab {
+    var lens = array(288, 8)
+    for i in 144..256 { lens[i] = 9 }
+    for i in 256..280 { lens[i] = 7 }
+    return buildHuff(&lens, 0, len(lens)).unwrap()
+}
+
+fn fixedDistTab(): HuffTab {
+    let lens = array(32, 5)
+    return buildHuff(&lens, 0, len(lens)).unwrap()
+}
+
+fn pureZlibInflate(src: &str, maxOut: int): Result[str, str] {
+    if len(src) < 6 { return Err("zlib: stream too short") }
+    let cmf = int(src[0])
+    let flg = int(src[1])
+    if (cmf & 15) != 8 || ((cmf << 8) | flg) % 31 != 0 { return Err("zlib: bad header") }
+    if (flg & 32) != 0 { return Err("zlib: preset dictionary unsupported") }
+
+    let clOrder = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let lenBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                   35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let lenExtra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+                    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let distBase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let distExtra = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+                     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+    var bs = BitStream{src: src.clone(), pos: 2, buf: 0, cnt: 0}
+    var out = ""
+    var bfinal = 0
+    while bfinal == 0 {
+        bfinal = try bs.read(1)
+        let btype = try bs.read(2)
+        if btype == 3 { return Err("zlib: reserved block type") }
+        if btype == 0 {
+            bs.align()
+            if bs.pos + 4 > len(bs.src) { return Err("zlib: truncated stored block") }
+            let blen = int(bs.src[bs.pos]) | (int(bs.src[bs.pos + 1]) << 8)
+            let bnlen = int(bs.src[bs.pos + 2]) | (int(bs.src[bs.pos + 3]) << 8)
+            bs.pos += 4
+            if (blen ^ bnlen) != 0xffff { return Err("zlib: stored length mismatch") }
+            if bs.pos + blen > len(bs.src) { return Err("zlib: truncated stored data") }
+            if len(out) + blen > maxOut { return Err("zlib: output limit exceeded") }
+            out += bs.src[bs.pos..bs.pos + blen]
+            bs.pos += blen
+            continue
+        }
+        var litTab = fixedLitTab()
+        var distTab = fixedDistTab()
+        if btype == 2 {
+            let hlit = try bs.read(5) + 257
+            let hdist = try bs.read(5) + 1
+            let hclen = try bs.read(4) + 4
+            var clLens = array(19, 0)
+            for i in 0..hclen { clLens[clOrder[i]] = try bs.read(3) }
+            let clTab = try buildHuff(&clLens, 0, 19)
+            var allLens = array(hlit + hdist, 0)
+            var idx = 0
+            while idx < hlit + hdist {
+                let sym = try decodeHuff(mut &bs, &clTab)
+                if sym < 16 {
+                    allLens[idx] = sym
+                    idx += 1
+                } else {
+                    var rep = 0
+                    var val = 0
+                    if sym == 16 {
+                        if idx == 0 { return Err("zlib: bad repeat") }
+                        val = allLens[idx - 1]
+                        rep = 3 + try bs.read(2)
+                    } else if sym == 17 {
+                        rep = 3 + try bs.read(3)
+                    } else {
+                        rep = 11 + try bs.read(7)
+                    }
+                    if idx + rep > hlit + hdist { return Err("zlib: length overflow") }
+                    for _k in 0..rep {
+                        allLens[idx] = val
+                        idx += 1
+                    }
+                }
+            }
+            litTab = try buildHuff(&allLens, 0, hlit)
+            distTab = try buildHuff(&allLens, hlit, hdist)
+        }
+        while true {
+            let sym = try decodeHuff(mut &bs, &litTab)
+            if sym < 256 {
+                if len(out) + 1 > maxOut { return Err("zlib: output limit exceeded") }
+                out.addByte(byte(sym))
+            } else if sym == 256 {
+                break
+            } else {
+                let li = sym - 257
+                if li >= len(lenBase) { return Err("zlib: bad length symbol") }
+                let length = lenBase[li] + try bs.read(lenExtra[li])
+                let di = try decodeHuff(mut &bs, &distTab)
+                if di >= len(distBase) { return Err("zlib: bad dist symbol") }
+                let dist = distBase[di] + try bs.read(distExtra[di])
+                if dist <= 0 || dist > len(out) { return Err("zlib: bad distance") }
+                if len(out) + length > maxOut { return Err("zlib: output limit exceeded") }
+                for _k in 0..length { out.addByte(out[len(out) - dist]) }
+            }
+        }
+    }
+    return Ok(out)
+}
+
 fn pushBe32(out: mut &str, v: int) {
     out.addByte(byte((v >> 24) & 255))
     out.addByte(byte((v >> 16) & 255))
@@ -980,12 +1223,13 @@ fn pushBe32(out: mut &str, v: int) {
     out.addByte(byte(v & 255))
 }
 
-fn pushPngChunk(out: mut &str, tag: &str, body: &str) {
+fn pushPngChunk(out: mut &str, tag: &str, body: &str, pureCrc: bool) {
     pushBe32(out, len(body))
     out += tag
     out += body
     let tb = tag + body
-    pushBe32(out, int(zlib.crc32(&tb)))
+    let crc = if pureCrc { pureCrc32(&tb) } else { int(zlib.crc32(&tb)) }
+    pushBe32(out, crc)
 }
 
 // Encodes an RGBA8888 Image to standard compressed PNG bytes cleanly in pure Lexell.
@@ -1007,14 +1251,19 @@ pub fn encodePng(img: &Image): []byte {
         let rowOff = y * stride
         raw += strFromBytes(&img.rgba[rowOff..rowOff + stride])
     }
-    let idat = match zlib.zlibCompressLevel(&raw, 1) {
-        Ok(s) { s }
-        Err(_) { return [] }
+    var pureCrc = false
+    var idat = ""
+    match zlib.zlibCompressLevel(&raw, 1) {
+        Ok(s) { idat = s }
+        Err(_) {
+            pureCrc = true
+            idat = pureZlibStored(&raw)
+        }
     }
     var file = "\x89PNG\r\n\x1a\n"
-    pushPngChunk(mut &file, "IHDR", &ihdr)
-    pushPngChunk(mut &file, "IDAT", &idat)
-    pushPngChunk(mut &file, "IEND", "")
+    pushPngChunk(mut &file, "IHDR", &ihdr, pureCrc)
+    pushPngChunk(mut &file, "IDAT", &idat, pureCrc)
+    pushPngChunk(mut &file, "IEND", "", pureCrc)
     var out = array(len(file), byte(0))
     for i in 0..len(file) { out[i] = file[i] }
     return out
