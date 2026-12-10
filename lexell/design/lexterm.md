@@ -167,7 +167,8 @@ Working and verified on this machine:
   keys), 8 (all keys as escape codes) and 16 (text) emit `CSI u` with
   modifiers, press/repeat/release, including keypad keys; legacy encoding is
   untouched when no flags are set. Push/pop/set/query work per screen.
-- Kitty graphics: direct, file and temporary-file transmission, PNG/RGB/RGBA,
+- Kitty graphics: direct, file, temporary-file and shared-memory
+  transmission, PNG/RGB/RGBA,
   zlib, chunked uploads, image/placement ids, source/destination rectangles,
   pixel offsets, z order, cursor movement, delete/query; `kitten icat`
   displays through it. The renderer draws placements from `lexterm_gfx` in
@@ -191,9 +192,9 @@ Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
 ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
 regional-indicator graphemes are not segmented; the kitty keyboard's base
 layout key is approximated and `report_text` covers ASCII only; the graphics
-protocol still lacks animation (`a=f`), indexed colour (f=8/16),
-shared-memory transmission, relative placements, and real placements (as
-opposed to Unicode placeholders) do not move with scrolling; OSC 99 has no
+protocol still lacks animation (`a=f`), indexed colour (f=8/16), relative
+placements, and real placements (as opposed to Unicode placeholders) do not
+move with scrolling; OSC 99 has no
 actions/click reports/liveness and uses `notify-send` rather than a D-Bus
 client; no variable-font axes; erased cells use the
 default attribute; OSC 66 runs are overlays rather than true multicell
@@ -202,8 +203,7 @@ characters.
 
 Next, in order: true multicell text sizing in the grid (scroll/erase/
 selection); OSC 99 actions/reports through a real D-Bus client; graphics
-animation, indexed colour, shared-memory transmission and scroll-aware real
-placements; ASCII ligature shaping and bidi line layout; reflow and a
+animation, indexed colour and scroll-aware real placements; ASCII ligature shaping and bidi line layout; reflow and a
 performance pass against Kitty's benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
