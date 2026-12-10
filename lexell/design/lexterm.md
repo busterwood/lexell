@@ -170,8 +170,8 @@ Working and verified on this machine:
 - Kitty graphics: direct, file, temporary-file and shared-memory
   transmission, PNG/RGB/RGBA/indexed 8/16-bit,
   zlib, chunked uploads, image/placement ids, source/destination rectangles,
-  pixel offsets, z order, cursor movement, relative placements and
-  delete/query; `kitten icat`
+  pixel offsets, z order, cursor movement, relative placements, basic
+  full-frame animation and delete/query; `kitten icat`
   displays through it. The renderer draws placements from `lexterm_gfx` in
   two z passes, and
   Unicode placeholders (`U=1`): a virtual placement plus U+10EEEE cells with
@@ -194,9 +194,10 @@ Working and verified on this machine:
 Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
 ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
 regional-indicator graphemes are not segmented; the kitty keyboard's base
-layout key is approximated; the graphics protocol still lacks animation
-(`a=f`), relative placements whose parent is virtual, and relative chains
-longer than 16; OSC 99 has no actions/click reports or
+layout key is approximated; graphics animation supports full frames, gaps,
+start/stop and current-frame selection but not frame composition, gapless
+frames or loop counts, and relative placements cannot have a virtual parent
+and are limited to chains of 16; OSC 99 has no actions/click reports or
 liveness and uses `notify-send` rather than a D-Bus client; no variable-font axes; erased cells use the
 default attribute; OSC 66 runs are overlays rather than true multicell
 characters.
@@ -204,8 +205,9 @@ characters.
 
 Next, in order: true multicell text sizing in the grid (scroll/erase/
 selection); OSC 99 actions/reports through a real D-Bus client; graphics
-animation; ASCII ligature shaping and bidi line layout; reflow and a
-performance pass against Kitty's benchmark; a bare-Xorg test.
+frame composition and loop counts; ASCII ligature shaping and bidi line
+layout; reflow and a performance pass against Kitty's benchmark; a bare-Xorg
+test.
 
 ## Phase 0 acceptance
 
