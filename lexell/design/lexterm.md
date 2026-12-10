@@ -13,17 +13,19 @@ Kitty's GPLv3 source.
 - **Rendering:** OpenGL 3.3 core. Lexil's `float` is C `double`, so OpenGL
   `GLfloat` arguments use `math.bitsOf32` and the `*fv` entry points.
   Interleaved vertex attributes use separate VBOs (no `ptr` arithmetic).
-- **Text:** FreeType is now the default rasterizer (hinting, anti-aliasing,
-  CFF/OTF, `.ttc`), behind the unchanged `lexterm_font.Face` API; `tui_ttf`
-  remains the pure-Lexil fallback and test oracle
-  (`LEXTERM_FONT_ENGINE=lexil`). libfreetype is a runtime dependency. HarfBuzz
-  shaping/fallback and colour emoji are still to come.
+- **Text:** FreeType is the default rasterizer (hinting, anti-aliasing,
+  CFF/OTF, `.ttc`), with `tui_ttf` as the pure-Lexil fallback
+  (`LEXTERM_FONT_ENGINE=lexil`). `lexterm_font.FontSet` adds real bold/italic/
+  bold-italic faces, a configurable fallback chain, colour emoji and monochrome
+  symbol/CJK fallback; the renderer keys its atlas by the face that supplied
+  each glyph. libfreetype is a runtime dependency. HarfBuzz shaping/ligatures
+  and combining-mark clusters are still to come.
 - **Scope:** one OS window, tabs, one terminal per tab. No splits, layouts,
   kittens, remote control or sessions in phase 0/1.
 - **Config:** YAML (`~/.config/lexterm/config.yaml`), not kitty.conf. The
   loader is in `lexterm_config`; the main program applies font file/family/
-  size/line height, padding, colours/palette, shell, scrollback, tab bar and
-  progress. See `tools/lexterm.example.yaml`.
+  fallback/size/line height, padding, colours/palette, shell, scrollback, tab
+  bar and progress. See `tools/lexterm.example.yaml`.
 - **TERM:** the child gets `xterm-256color` by default so applications work
   without an install. `lexell/tools/install_lexterm_terminfo.sh` installs an
   `xterm-lexterm` entry; `LEXTERM_TERM=xterm-lexterm` selects it.
@@ -34,7 +36,7 @@ Kitty's GPLv3 source.
 |---|---|
 | `lib/lexterm_pty.lxl` | `posix_openpt` + `posix_spawn` with a controlling tty, non-blocking I/O, winsize |
 | `lib/lexterm_vt.lxl` | terminal state: UTF-8, VT parser, screen, scroll region, alt screen, SGR, OSC |
-| `lib/lexterm_font.lxl` | FreeType (default) and `tui_ttf` face loading, metrics, cached glyphs |
+| `lib/lexterm_font.lxl` | FreeType (default) and `tui_ttf` fallback, FontSet styles/fallbacks/colour emoji, metrics, cached glyphs |
 | `lib/lexterm_config.lxl` | YAML config loader, defaults, warnings and errors |
 | `lib/tui_ttf.lxl` | existing TrueType parser/rasterizer; public glyph API and fallback |
 | `cmd/lexterm.lxl` | SDL3/OpenGL platform, event loop, glyph atlas, renderer, mouse/keys, tabs |
@@ -142,20 +144,26 @@ Working and verified on this machine:
 - `config.yaml` with font file/family/size, line height, padding, colours and
   palette, shell and args, scrollback, tab bar and progress; warnings and a
   broken file fall back safely.
-- FreeType glyphs at 11, 14 and 28 px; Ctrl+Plus/Minus/0 changes the font size
-  at runtime (atlas rebuilt, PTY resized). UTF-8 and width-2 runes do not
-  crash. A CFF/OTF font loads through `font.file`.
+- FreeType FontSet: real bold/italic/bold-italic faces, a fallback chain
+  (config `font.fallback`) and colour emoji downscaled to two cells; the
+  renderer has separate mono and premultiplied-colour passes over one RGBA
+  atlas. Ctrl+Plus/Minus/0 changes the font size at runtime (atlas rebuilt,
+  PTY resized). A CFF/OTF font loads through `font.file`.
+- SGR dim, blink, strike and styled underlines (single/double/curly/dotted/
+  dashed) render; UTF-8 and width-2 runes do not crash.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
-Known limits: no reflow, no combining-mark attachment, no colour emoji or
-HarfBuzz shaping/fallback, no Kitty graphics/keyboard/text-sizing/
-notification protocols yet, and erased cells use the default attribute.
+Known limits: no reflow, no combining-mark attachment, no HarfBuzz shaping or
+cross-cell ligatures, no variable-font axes, no Kitty graphics/keyboard/
+text-sizing/notification protocols yet, and erased cells use the default
+attribute.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: the Kitty keyboard and graphics protocols; text sizing,
-notifications and progress badges; reflow/combining and HarfBuzz fallback; a
-performance pass against Kitty's benchmark and a bare-Xorg test.
+Next, in order: grapheme clusters/combining marks, then HarfBuzz shaping and
+ligatures; the Kitty keyboard and graphics protocols; text sizing,
+notifications and progress badges; reflow and a performance pass against
+Kitty's benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
 

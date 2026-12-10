@@ -15,6 +15,20 @@
 // Face, because a terminal redraws the same few hundred codepoints every
 // frame and a miss costs a full rasterization.
 //
+// A FontSet is the face-level layer a renderer keys its atlas by: the regular
+// face, the bold/italic/bold-italic faces fontconfig names for the same
+// family, and an ordered chain of fallback faces for codepoints the regular
+// face does not have. glyph() returns a GlyphImage that says which face it
+// came from and whether it is coverage (alpha) or colour (rgba, premultiplied,
+// from a FreeType BGRA bitmap). Colour bitmaps arrive at the font's strike
+// size (Noto Color Emoji has one 136x128 strike), so they are box-averaged
+// down to about 2*cellW square here, once, and cached; nothing else about the
+// face's metrics changes because of a fallback.
+//
+// Faces are moved into a FontSet and never cloned: a Clone of a Face would
+// repeat the FreeType callbacks and double-free. Only the shapes of the public
+// API above it are kept for the existing Face users.
+//
 // The font is chosen the way a desktop does it: fontconfig's answer for
 // "monospace" first, then a list of known Linux paths. FreeType reads the
 // .otf candidates; tui_ttf reads TrueType only, so the fallback skips them.
@@ -38,6 +52,7 @@ extern "freetype" fn FT_New_Face(lib: ptr, path: &str, index: int, face: mut &pt
 extern "freetype" fn FT_Set_Pixel_Sizes(face: ptr, width: u32, height: u32): i32
 extern "freetype" fn FT_Load_Char(face: ptr, cp: u64, flags: i32): i32
 extern "freetype" fn FT_Get_Char_Index(face: ptr, cp: u64): u32
+extern "freetype" fn FT_Select_Size(face: ptr, index: i32): i32
 extern "freetype" fn FT_Done_Face(face: ptr): i32
 extern "freetype" fn FT_Done_FreeType(lib: ptr): i32
 
@@ -48,16 +63,26 @@ extern "c" fn copyOutRaw(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib
 const FT_LOAD_RENDER = 4
 const FT_LOAD_FORCE_AUTOHINT = 32
 const FT_LOAD_TARGET_LIGHT = 1 << 16
+const FT_LOAD_COLOR = 1 << 20
 
 const PIXEL_MODE_MONO = 1
 const PIXEL_MODE_GRAY = 2
+const PIXEL_MODE_BGRA = 7
 
 // FT_FaceRec: units_per_EM is a u16 at 136, then ascender, descender and
 // height as s16 at 138, 140, 142, and the current FT_GlyphSlot pointer at 152.
+// face_flags (a long) is at 16, num_fixed_sizes (an int) at 56 and
+// available_sizes (a pointer to FT_Bitmap_Size) at 64.
+const FACE_FLAGS = 16
+const FACE_NUM_FIXED_SIZES = 56
+const FACE_AVAILABLE_SIZES = 64
 const FACE_UNITS_PER_EM = 136
 const FACE_ASCENDER = 138
 const FACE_DESCENDER = 140
 const FACE_SLOT = 19            // 152 / 8, for ffi.peekPtr
+
+// FT_FACE_FLAG_SCALABLE: a face without it has bitmap strikes only.
+const FACE_FLAG_SCALABLE = 1
 
 // FT_GlyphSlotRec: advance (FT_Vector: FT_Pos x as a long) at 128, the inline
 // FT_Bitmap at 152, bitmap_left and bitmap_top at 192 and 196 (FT_Int).
@@ -95,6 +120,48 @@ pub type Face = record {
     ftLib: ptr                    // FT_Library, null under tui_ttf
     ftFace: ptr                   // FT_Face, null under tui_ttf
     source: str                   // the file loaded, for diagnostics
+    bitmapOnly: bool              // no scalable outlines: its strikes are the only sizes
+    strikeMax: int                // the largest bitmap strike's pixels (0 when scalable)
+}
+
+// Which style a cell asks for. The value is copy, so a renderer keys its cache
+// by it directly.
+pub type FontStyle = value closed { Regular; Bold; Italic; BoldItalic }
+
+// One rasterized glyph as a renderer needs it: coverage in alpha (w*h bytes,
+// 255 = solid) or colour in rgba (w*h*4 bytes, RGBA, premultiplied alpha as
+// FreeType's BGRA bitmaps are), never both. ox/oy is the offset from the pen
+// to the bitmap's top-left (oy = -bitmap_top), adv the advance in pixels, and
+// face the index of the FontSet face that produced it, for the atlas key.
+pub type GlyphImage = record {
+    pub w: int
+    pub h: int
+    pub ox: int
+    pub oy: int
+    pub adv: int
+    pub face: int
+    pub color: bool
+    pub alpha: []byte
+    pub rgba: []byte
+}
+
+// The faces one terminal needs at one pixel size: regular first, then the
+// bold/italic/bold-italic faces that could be loaded (a missing one maps to
+// the regular index), then the fallback chain. The metrics are the regular
+// face's; a fallback glyph never changes them.
+pub type FontSet = record {
+    pub px: int
+    pub ascent: int
+    pub descent: int
+    pub lineHeight: int
+    pub cellW: int
+    faces: []Face                               // [0] is regular; owned, never cloned
+    caches: []FastMap[int, GlyphImage]          // one per face, keyed by codepoint
+    fallbacks: []int                            // face indices, in lookup order
+    regular: int
+    bold: int
+    italic: int
+    boldItalic: int
 }
 
 // Frees the FreeType library and face; tui_ttf owns only Lexell data, which
@@ -121,7 +188,7 @@ pub fn loadMono(px: int): Option[Face] {
     var paths = monoPaths()
     if mode != MODE_LEXIL {
         for p in &paths {
-            match loadFtFace(p, size) {
+            match openFtFace(p, size, true) {
                 Some(f) { return Some(f) }
                 None {}
             }
@@ -147,7 +214,7 @@ pub fn loadFile(px: int, path: &str): Option[Face] {
     let size = if px < 1 { 1 } else { px }
     let mode = engineMode()
     if mode != MODE_LEXIL {
-        match loadFtFace(path, size) {
+        match openFtFace(path, size, true) {
             Some(f) { return Some(f) }
             None {}
         }
@@ -236,8 +303,11 @@ fn peekS32(p: ptr, at: int): int {
 }
 
 // Opens path through FreeType at px pixels; None when the library, the face or
-// the pixel size is refused, or the face has no 'M'.
-fn loadFtFace(path: &str, px: int): Option[Face] {
+// the pixel size is refused, or, when requireM is set, the face has no 'M' or
+// no scalable outlines. Without requireM a bitmap-only face (a colour emoji
+// font, a pure bitmap font) is opened at its first strike instead: FreeType
+// refuses FT_Set_Pixel_Sizes for it, and the strike is the only size it has.
+fn openFtFace(path: &str, px: int, requireM: bool): Option[Face] {
     var lib: ptr = nullPtr()
     if int(FT_Init_FreeType(mut &lib)) != 0 { return None }
     var face: ptr = nullPtr()
@@ -245,8 +315,12 @@ fn loadFtFace(path: &str, px: int): Option[Face] {
         FT_Done_FreeType(lib)
         return None
     }
-    if int(FT_Set_Pixel_Sizes(face, u32(0), u32(px))) != 0 || peekU16(face, FACE_UNITS_PER_EM) == 0 ||
-       !ftHas(face, int('M')) {
+    var sized = int(FT_Set_Pixel_Sizes(face, u32(0), u32(px))) == 0
+    if !sized && peekS32(face, FACE_NUM_FIXED_SIZES) > 0 {
+        sized = int(FT_Select_Size(face, i32(0))) == 0
+    }
+    let upem = peekU16(face, FACE_UNITS_PER_EM)
+    if !sized || (requireM && (upem == 0 || !ftHas(face, int('M')))) {
         FT_Done_Face(face)
         FT_Done_FreeType(lib)
         return None
@@ -254,8 +328,49 @@ fn loadFtFace(path: &str, px: int): Option[Face] {
     return Some(newFtFace(lib, face, px, path))
 }
 
+// The largest dimension of the face's first bitmap strike, or 0 when the face
+// has none. FT_Bitmap_Size starts with height and width as short.
+fn strikeMaxOf(face: ptr): int {
+    if peekS32(face, FACE_NUM_FIXED_SIZES) <= 0 { return 0 }
+    let sizes = ffi.peekPtr(face, FACE_AVAILABLE_SIZES / 8)
+    if isNull(sizes) { return 0 }
+    let h = peekU16(sizes, 0)
+    let w = peekU16(sizes, 2)
+    return if w > h { w } else { h }
+}
+
+// Whether this face has bitmap strikes and no scalable outlines: every glyph
+// comes from a fixed-size bitmap, and an empty one means "not at any size I
+// have", not "a blank glyph".
+fn isBitmapOnly(face: ptr): bool {
+    if peekS32(face, FACE_NUM_FIXED_SIZES) <= 0 { return false }
+    return (peekS32(face, FACE_FLAGS) & FACE_FLAG_SCALABLE) == 0
+}
+
 fn newFtFace(lib: ptr, face: ptr, px: int, path: &str): Face {
     let upem = peekU16(face, FACE_UNITS_PER_EM)
+    let strikeMax = strikeMaxOf(face)
+    if upem == 0 {
+        // A bitmap-only face: no units per em, so its strike height stands in
+        // for ascent and line height. Nothing reads these metrics for a
+        // fallback face; the FontSet's come from the regular face.
+        let h = if strikeMax > 0 { strikeMax } else { px }
+        return Face{
+            font: tui_ttf.emptyFont(),
+            px: px,
+            ascent: h,
+            descent: -(h / 8),
+            lineHeight: h,
+            cellW: if ftAdvance(face, int('M')) > 0 { ftAdvance(face, int('M')) } else { 1 },
+            cache: newFastMap(),
+            engine: ENGINE_FREETYPE,
+            ftLib: lib,
+            ftFace: face,
+            source: path.clone(),
+            bitmapOnly: true,
+            strikeMax: h
+        }
+    }
     let ascent = scaleRound(peekS16(face, FACE_ASCENDER), px, upem)
     let descent = scaleRound(peekS16(face, FACE_DESCENDER), px, upem)
     let line = ascent - descent
@@ -276,7 +391,9 @@ fn newFtFace(lib: ptr, face: ptr, px: int, path: &str): Face {
         engine: ENGINE_FREETYPE,
         ftLib: lib,
         ftFace: face,
-        source: path.clone()
+        source: path.clone(),
+        bitmapOnly: isBitmapOnly(face),
+        strikeMax: strikeMax
     }
 }
 
@@ -296,15 +413,15 @@ fn ftAdvance(face: ptr, cp: int): int {
     return peekS32(slot, SLOT_ADVANCE_X) >> 6
 }
 
-// One glyph through FreeType: FT_LOAD_RENDER with light hinting, and
-// FT_LOAD_FORCE_AUTOHINT as a second try for a CFF face without its own
-// bytecode. Gray (8-bit) and mono (1-bit) bitmaps are copied into a tight
-// alpha array with 255 = solid, the form tui_ttf.BitmapGlyph uses; a colour or
-// bitmap-only glyph (pixel mode 3 or more) gives an empty bitmap, not a crash.
-fn ftGlyph(face: ptr, cp: int): tui_ttf.BitmapGlyph {
-    var empty = tui_ttf.BitmapGlyph{w: 0, h: 0, ox: 0, oy: 0, adv: 0, alpha: []}
+// One glyph through FreeType: FT_LOAD_RENDER with light hinting and
+// FT_LOAD_COLOR, and FT_LOAD_FORCE_AUTOHINT as a second try for a CFF face
+// without its own bytecode. A colour glyph (pixel mode 7, BGRA) becomes rgba
+// as RGBA; gray (8-bit) and mono (1-bit) bitmaps become alpha with 255 =
+// solid, the form tui_ttf.BitmapGlyph uses.
+fn ftImage(face: ptr, cp: int, index: int): GlyphImage {
+    var empty = GlyphImage{w: 0, h: 0, ox: 0, oy: 0, adv: 0, face: index, color: false, alpha: [], rgba: []}
     if cp < 0 || isNull(face) { return empty }
-    var flags = FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT
+    var flags = FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT | FT_LOAD_COLOR
     var rc = int(FT_Load_Char(face, u64(cp), i32(flags)))
     if rc != 0 {
         flags = flags | FT_LOAD_FORCE_AUTOHINT
@@ -320,22 +437,60 @@ fn ftGlyph(face: ptr, cp: int): tui_ttf.BitmapGlyph {
     let pitch = peekS32(slot, SLOT_BITMAP + BMP_PITCH)
     let mode = peekU8(slot, SLOT_BITMAP + BMP_PIXEL_MODE)
     let buf = ffi.peekPtr(slot, (SLOT_BITMAP + BMP_BUFFER) / 8)
-    var g = tui_ttf.BitmapGlyph{w: 0, h: 0, ox: ox, oy: oy, adv: adv, alpha: []}
-    // A zero-width glyph (space), a colour/bitmap-only glyph, or an absurd
+    // A zero-width glyph (space), a pixel mode not handled here, or an absurd
     // bitmap is left empty but keeps its advance and offsets.
-    if mode != PIXEL_MODE_GRAY && mode != PIXEL_MODE_MONO { return g }
-    if w <= 0 || h <= 0 || pitch == 0 || isNull(buf) { return g }
+    var blank = GlyphImage{w: 0, h: 0, ox: ox, oy: oy, adv: adv, face: index,
+                           color: false, alpha: [], rgba: []}
+    if mode != PIXEL_MODE_GRAY && mode != PIXEL_MODE_MONO && mode != PIXEL_MODE_BGRA { return blank }
+    if w <= 0 || h <= 0 || pitch == 0 || isNull(buf) { return blank }
     let stride = if pitch < 0 { -pitch } else { pitch }
-    if w > 4096 || h > 4096 || stride > 65536 { return g }
+    if w > 4096 || h > 4096 || stride > 65536 { return blank }
+    if mode == PIXEL_MODE_BGRA {
+        // A colour bitmap is four bytes per pixel, rows run B, G, R, A, and
+        // the alpha is premultiplied. The renderer can blend it as is.
+        if stride < w * 4 { return blank }
+        var rgba = array(w * h * 4, byte(0))
+        // The usual case: rows are tight, so one copy lifts the bitmap and a
+        // single pass swaps B and R in place.
+        if pitch == w * 4 {
+            copyOutRaw(mut &rgba, buf, 0, w * h * 4)
+            var i = 0
+            while i < len(rgba) {
+                let b = rgba[i]
+                rgba[i] = rgba[i + 2]
+                rgba[i + 2] = b
+                i += 4
+            }
+            return GlyphImage{w: w, h: h, ox: ox, oy: oy, adv: adv, face: index,
+                              color: true, alpha: [], rgba: rgba}
+        }
+        let raw = ffi.bytes(buf, stride * h)
+        if len(raw) != stride * h { return blank }
+        for y in 0..h {
+            let src = if pitch < 0 { (h - 1 - y) * stride } else { y * stride }
+            let dst = y * w * 4
+            for x in 0..w {
+                let s = src + x * 4
+                let d = dst + x * 4
+                rgba[d] = raw[s + 2]
+                rgba[d + 1] = raw[s + 1]
+                rgba[d + 2] = raw[s]
+                rgba[d + 3] = raw[s + 3]
+            }
+        }
+        return GlyphImage{w: w, h: h, ox: ox, oy: oy, adv: adv, face: index,
+                          color: true, alpha: [], rgba: rgba}
+    }
     var alpha = array(w * h, byte(0))
     // FreeType's usual gray layout: rows are tight, so one copy fills alpha
     // with no Lexil loop. Any other pitch is straightened row by row.
     if mode == PIXEL_MODE_GRAY && pitch == w {
         copyOutRaw(mut &alpha, buf, 0, w * h)
-        return tui_ttf.BitmapGlyph{w: w, h: h, ox: ox, oy: oy, adv: adv, alpha: alpha}
+        return GlyphImage{w: w, h: h, ox: ox, oy: oy, adv: adv, face: index,
+                          color: false, alpha: alpha, rgba: []}
     }
     let raw = ffi.bytes(buf, stride * h)
-    if len(raw) != stride * h { return g }
+    if len(raw) != stride * h { return blank }
     for y in 0..h {
         let src = if pitch < 0 { (h - 1 - y) * stride } else { y * stride }
         let dst = y * w
@@ -349,14 +504,427 @@ fn ftGlyph(face: ptr, cp: int): tui_ttf.BitmapGlyph {
             }
         }
     }
-    return tui_ttf.BitmapGlyph{w: w, h: h, ox: ox, oy: oy, adv: adv, alpha: alpha}
+    return GlyphImage{w: w, h: h, ox: ox, oy: oy, adv: adv, face: index,
+                      color: false, alpha: alpha, rgba: []}
+}
+
+// A GlyphImage as the monochrome tui_ttf.BitmapGlyph the Face API returns. A
+// colour glyph has no coverage to give, so it comes back empty (keeping its
+// advance and offsets), as it always has.
+fn ftGlyph(face: ptr, cp: int): tui_ttf.BitmapGlyph {
+    let img = ftImage(face, cp, 0)
+    if img.color {
+        return tui_ttf.BitmapGlyph{w: 0, h: 0, ox: img.ox, oy: img.oy, adv: img.adv, alpha: []}
+    }
+    return tui_ttf.BitmapGlyph{w: img.w, h: img.h, ox: img.ox, oy: img.oy,
+                              adv: img.adv, alpha: move(img).alpha}
+}
+
+// ---- a set of faces: styles and fallbacks
+
+// Loads a FontSet at px pixels: the regular face from `file` when that is not
+// empty, else fontconfig's answer for `family` (monospace when family is
+// empty), then the bold, italic and bold-italic faces fontconfig names for
+// the same family, then the fallback chain. `fallbacks` is the caller's list
+// of families (the config's font.fallback); this module adds the common
+// emoji, symbol and CJK faces that are installed. A style face that cannot be
+// loaded, or that resolves to the regular file, maps to the regular index. A
+// fallback is kept only when it opens and its path is not already in the set.
+//
+// None means no regular face: no fontconfig answer and none of the known
+// paths opened. Every fallback is optional.
+pub fn loadSet(px: int, family: &str, file: &str, fallbacks: []str): Option[FontSet] {
+    let size = if px < 1 { 1 } else { px }
+    let regular = if len(file) > 0 {
+        match loadFile(size, file) {
+            Some(f) { f }
+            None { return None }
+        }
+    } else {
+        match loadFamilyFace(size, family) {
+            Some(f) { f }
+            None { return None }
+        }
+    }
+    let regPath = regular.sourcePath().clone()
+    var faces: []Face = []
+    var caches: []FastMap[int, GlyphImage] = []
+    append(mut &faces, regular)
+    append(mut &caches, newFastMap())
+
+    // The family the style patterns are built from: an explicit file may still
+    // belong to a family, and "monospace" is what fontconfig answers when the
+    // caller names none.
+    let fam: &str = if len(family) > 0 { family } else { "monospace" }
+    let specs: []str = [":weight=bold", ":slant=italic", ":weight=bold:slant=italic"]
+    var styleIdx: []int = [0, 0, 0]
+    var k = 0
+    for spec in &specs {
+        match fcStylePath(fam, spec) {
+            Some(p) {
+                // fontconfig may answer with a face that is already loaded (a
+                // family with one bold file serving bold-italic too); map the
+                // style to it rather than loading it twice.
+                let at = indexOfPath(&faces, &p)
+                if at >= 0 {
+                    styleIdx[k] = at
+                } else if p != regPath {
+                    match loadFile(size, &p) {
+                        Some(f) {
+                            append(mut &faces, f)
+                            append(mut &caches, newFastMap())
+                            styleIdx[k] = len(faces) - 1
+                        }
+                        None {}
+                    }
+                }
+            }
+            None {}
+        }
+        k += 1
+    }
+
+    var fb: []int = []
+    for f in &fallbacks {
+        match fcPathFor(f) {
+            Some(p) { addFallback(size, &p, &regPath, mut &faces, mut &caches, mut &fb) }
+            None {}
+        }
+    }
+    for f in &fallbackFamilies() {
+        match fcPathFor(f) {
+            Some(p) { addFallback(size, &p, &regPath, mut &faces, mut &caches, mut &fb) }
+            None {}
+        }
+    }
+    for p in &fallbackFiles() {
+        addFallback(size, p, &regPath, mut &faces, mut &caches, mut &fb)
+    }
+
+    return Some(FontSet{
+        px: size,
+        ascent: faces[0].ascent,
+        descent: faces[0].descent,
+        lineHeight: faces[0].lineHeight,
+        cellW: faces[0].cellW,
+        faces: faces,
+        caches: caches,
+        fallbacks: fb,
+        regular: 0,
+        bold: styleIdx[0],
+        italic: styleIdx[1],
+        boldItalic: styleIdx[2]
+    })
+}
+
+// How many distinct faces the set holds: regular, the styles that exist and
+// each fallback. GlyphImage.face is an index below this.
+pub fn (s: &FontSet) faceCount(): int {
+    return len(s.faces)
+}
+
+// The path (or tui_ttf source label) of face i, for diagnostics; "" when i is
+// out of range.
+pub fn (s: &FontSet) faceName(i: int): &str {
+    if i < 0 || i >= len(s.faces) { return "" }
+    return &s.faces[i].source
+}
+
+// The glyph for cp in the requested style: the style face, then the regular
+// face, then each fallback in order. The result names the face that supplied
+// it, so a renderer can key its atlas by (face, codepoint) and never mix a
+// fallback's bitmap into the regular face's slot. None means no face in the
+// set has the codepoint; the caller draws .notdef or a blank.
+//
+// Rasterizing is cached per face, so the warm call is a map lookup.
+pub fn (s: mut &FontSet) glyph(cp: int, style: FontStyle): Option[GlyphImage] {
+    var n = 0
+    while true {
+        let idx = s.candidateAt(style, n)
+        if idx < 0 { break }
+        n += 1
+        if !s.faceHas(idx, cp) { continue }
+        match s.caches[idx].find(&cp) {
+            Some(g) { return Some(g.clone()) }
+            None {}
+        }
+        let img = s.faces[idx].image(cp, idx)
+        // A bitmap-only face (a colour emoji font) gives an empty bitmap for a
+        // size it has no strike for; that is "not here", so try the next face.
+        if img.w <= 0 || img.h <= 0 {
+            if s.faces[idx].bitmapOnly { continue }
+            s.caches[idx].put(cp, img.clone())
+            return Some(img)
+        }
+        if img.color {
+            let c = scaleColor(&img, s.cellW, s.ascent, s.lineHeight, idx)
+            s.caches[idx].put(cp, c.clone())
+            return Some(c)
+        }
+        s.caches[idx].put(cp, img.clone())
+        return Some(img)
+    }
+    return None
+}
+
+// Whether some face in the lookup order has cp. Mirrors glyph(), so the
+// renderer can ask before paying for a rasterization. The answer comes from
+// each face's character map: a bitmap-only face can name a codepoint and still
+// have no strike bitmap for it, in which case glyph() moves on to the next
+// face and may return None.
+pub fn (s: &FontSet) has(cp: int, style: FontStyle): bool {
+    var n = 0
+    while true {
+        let idx = s.candidateAt(style, n)
+        if idx < 0 { return false }
+        if s.faceHas(idx, cp) { return true }
+        n += 1
+    }
+    return false
+}
+
+// The advance of cp in the face that would supply it, without rasterizing. For
+// a bitmap-only colour face whose strike is larger than the terminal's cell,
+// it is the downscaled advance glyph() reports, not the strike's.
+pub fn (s: &FontSet) advance(cp: int, style: FontStyle): int {
+    var n = 0
+    while true {
+        let idx = s.candidateAt(style, n)
+        if idx < 0 { return 0 }
+        if s.faceHas(idx, cp) {
+            if s.faces[idx].bitmapOnly && s.faces[idx].strikeMax > 2 * s.cellW {
+                return 2 * s.cellW
+            }
+            return s.faces[idx].advance(cp)
+        }
+        n += 1
+    }
+    return 0
+}
+
+// The face index that serves a style, before any fallback.
+fn (s: &FontSet) styleIndex(style: FontStyle): int {
+    return match style {
+        FontStyle.Regular { s.regular }
+        FontStyle.Bold { s.bold }
+        FontStyle.Italic { s.italic }
+        FontStyle.BoldItalic { s.boldItalic }
+    }
+}
+
+// The n-th face the lookup for a style tries, or -1 at the end: the style
+// face, then regular (when that is a different face), then the fallbacks.
+// Computed without allocating, because this runs for every glyph drawn.
+fn (s: &FontSet) candidateAt(style: FontStyle, n: int): int {
+    let si = s.styleIndex(style)
+    if n == 0 { return si }
+    var k = n - 1
+    if si != s.regular {
+        if k == 0 { return s.regular }
+        k -= 1
+    }
+    if k < len(s.fallbacks) { return s.fallbacks[k] }
+    return -1
+}
+
+fn (s: &FontSet) faceHas(i: int, cp: int): bool {
+    if i < 0 || i >= len(s.faces) { return false }
+    return s.faces[i].has(cp)
+}
+
+// One glyph from one face as a GlyphImage: FreeType's colour-aware rasterizer,
+// or tui_ttf's coverage-only one under LEXTERM_FONT_ENGINE=lexil. It does not
+// touch the Face's own cache (tui_ttf keeps one in the font, so the receiver
+// is mut); the FontSet keeps one image cache per face.
+fn (f: mut &Face) image(cp: int, index: int): GlyphImage {
+    if f.engine == ENGINE_FREETYPE { return ftImage(f.ftFace, cp, index) }
+    let px = f.px
+    let b = f.font.glyph(cp, px)
+    return GlyphImage{w: b.w, h: b.h, ox: b.ox, oy: b.oy, adv: b.adv, face: index,
+                      color: false, alpha: move(b).alpha, rgba: []}
+}
+
+// A colour bitmap scaled down to the terminal: box-average it to fit a
+// 2*cellW square, one average per output pixel, so a 136x128 emoji strike
+// costs a few hundred bytes of atlas instead of tens of thousands. The alpha
+// stays premultiplied because averaging premultiplied components is exact for
+// coverage. The advance becomes the square's side and the bitmap is centred
+// in it; vertically it is centred in the line box, measured from the baseline
+// (oy = -bitmap_top). A strike no larger than the target is kept as it is.
+fn scaleColor(img: &GlyphImage, cellW: int, ascent: int, lineHeight: int, index: int): GlyphImage {
+    let target = if cellW * 2 < 1 { 1 } else { cellW * 2 }
+    let w = img.w
+    let h = img.h
+    if w <= 0 || h <= 0 || len(img.rgba) != w * h * 4 { return img.clone() }
+    let m = if w > h { w } else { h }
+    if m <= target { return img.clone() }
+    let nw = if w >= h { target } else { (w * target + m / 2) / m }
+    let nh = if h >= w { target } else { (h * target + m / 2) / m }
+    var out = array(nw * nh * 4, byte(0))
+    for ty in 0..nh {
+        let y0 = ty * h / nh
+        var y1 = (ty + 1) * h / nh
+        if y1 <= y0 { y1 = y0 + 1 }
+        if y1 > h { y1 = h }
+        for tx in 0..nw {
+            let x0 = tx * w / nw
+            var x1 = (tx + 1) * w / nw
+            if x1 <= x0 { x1 = x0 + 1 }
+            if x1 > w { x1 = w }
+            var r = 0
+            var g = 0
+            var b = 0
+            var a = 0
+            var count = 0
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let p = (sy * w + sx) * 4
+                    r += int(img.rgba[p])
+                    g += int(img.rgba[p + 1])
+                    b += int(img.rgba[p + 2])
+                    a += int(img.rgba[p + 3])
+                    count += 1
+                }
+            }
+            let d = (ty * nw + tx) * 4
+            out[d] = byte(r / count)
+            out[d + 1] = byte(g / count)
+            out[d + 2] = byte(b / count)
+            out[d + 3] = byte(a / count)
+        }
+    }
+    let padTop = if lineHeight > nh { (lineHeight - nh) / 2 } else { 0 }
+    return GlyphImage{w: nw, h: nh, ox: (target - nw) / 2, oy: -(ascent - padTop),
+                      adv: target, face: index, color: true, alpha: [], rgba: out}
+}
+
+// ---- styles and fallbacks: which files fontconfig names
+
+// The face fontconfig names for a family, or the system monospace when the
+// family is empty or its answer does not open.
+fn loadFamilyFace(px: int, family: &str): Option[Face] {
+    let pat: &str = if len(family) > 0 { family } else { "monospace" }
+    match fcPathFor(pat) {
+        Some(p) {
+            match loadFile(px, &p) {
+                Some(f) { return Some(f) }
+                None {}
+            }
+        }
+        None {}
+    }
+    return loadMono(px)
+}
+
+// The bold/italic/bold-italic file for a family: fc-match's answer for the
+// family plus the style specifier, as in "JetBrains Mono:weight=bold".
+fn fcStylePath(family: &str, spec: &str): Option[str] {
+    let pat = escapeFc(family) + spec
+    return fcPathFor(&pat)
+}
+
+// Backslash-escaping for a fontconfig pattern: \ : and , end or split the
+// family, so a family name carrying one has to escape it. Spaces need no
+// escape in a pattern.
+fn escapeFc(name: &str): str {
+    var out: []byte = []
+    for i in 0..len(name) {
+        let c = name[i]
+        if int(c) == int('\\') || int(c) == int(':') || int(c) == int(',') {
+            append(mut &out, byte('\\'))
+        }
+        append(mut &out, c)
+    }
+    return strFromBytes(&out)
+}
+
+// The families the fallback chain adds after the caller's own: colour emoji
+// first (so an emoji codepoint gets its colour face), then monochrome
+// symbols, CJK and a general sans face.
+fn fallbackFamilies(): []str {
+    return [
+        "Noto Color Emoji",
+        "Noto Sans Symbols 2",
+        "Noto Sans CJK SC",
+        "DejaVu Sans",
+        "Symbols Nerd Font"
+    ]
+}
+
+// OpenType/CFF and collection files the fallback chain tries by path, the
+// same candidates the tests probe. They exist on a system that installed
+// them; FreeType reads them, tui_ttf skips them.
+fn fallbackFiles(): []str {
+    return [
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/jetbrains/JetBrainsMono-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansMono-Regular.otf",
+        "/usr/share/fonts/opentype/ibm-plex/IBMPlexMono-Regular.otf",
+        "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf"
+    ]
+}
+
+// The index of the face loaded from path, or -1.
+fn indexOfPath(faces: &[]Face, path: &str): int {
+    var i = 0
+    while i < len(faces) {
+        if faces[i].sourcePath() == path { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn hasPath(faces: &[]Face, path: &str): bool {
+    return indexOfPath(faces, path) >= 0
+}
+
+// Appends path to the fallback chain when it exists, opens, and is not the
+// regular face or a face already loaded.
+fn addFallback(px: int, path: &str, reg: &str, faces: mut &[]Face,
+               caches: mut &[]FastMap[int, GlyphImage], fallbacks: mut &[]int) {
+    if !fs.exists(path) || path == reg { return }
+    if hasPath(faces, path) { return }
+    match loadFallbackFace(px, path) {
+        Some(f) {
+            let idx = len(faces)
+            append(faces, f)
+            append(caches, newFastMap())
+            append(fallbacks, idx)
+        }
+        None {}
+    }
+}
+
+// A fallback face: any path that opens, with no 'M' and no scalable outlines
+// required (an emoji font has neither). FreeType first under the default and
+// forced engines; tui_ttf alone under lexil, where a face it cannot parse is
+// skipped.
+fn loadFallbackFace(px: int, path: &str): Option[Face] {
+    let mode = engineMode()
+    if mode != MODE_LEXIL {
+        match openFtFace(path, px, false) {
+            Some(f) { return Some(f) }
+            None {}
+        }
+        if mode == MODE_FREETYPE { return None }
+    }
+    match tui_ttf.loadFile(path) {
+        Some(font) { return Some(newLexilFace(font, px, path)) }
+        None { return None }
+    }
 }
 
 // ---- choosing the file
 
-// fc-match's idea of the monospace face, when it names a path that is there.
-fn fcMatchPath(): Option[str] {
-    let cmd = proc.command("fc-match", ["-f", "%{file}", "monospace"])
+// fc-match's answer for a fontconfig pattern, when it names a path that is
+// there: the regular face for "monospace" or a family, a style face for
+// "family:weight=bold" and so on.
+fn fcPathFor(pattern: &str): Option[str] {
+    let cmd = proc.command("fc-match", ["-f", "%{file}", pattern.clone()])
     match proc.output(&cmd) {
         Ok(out) {
             if !out.exit.ok() { return None }
@@ -367,6 +935,11 @@ fn fcMatchPath(): Option[str] {
         }
         Err(_) { return None }
     }
+}
+
+// fc-match's idea of the monospace face.
+fn fcMatchPath(): Option[str] {
+    return fcPathFor("monospace")
 }
 
 // The paths loadMono tries, in order: fontconfig's answer first, then the
@@ -435,6 +1008,8 @@ fn newLexilFace(font: tui_ttf.TtfFont, px: int, path: &str): Face {
         engine: ENGINE_LEXIL,
         ftLib: nullPtr(),
         ftFace: nullPtr(),
-        source: path.clone()
+        source: path.clone(),
+        bitmapOnly: false,
+        strikeMax: 0
     }
 }
