@@ -18,6 +18,7 @@ import "./lxa_log"
 const MAX_HEADER_BYTES = 65536
 const MAX_BODY_BYTES = 16777216
 const IO_TIMEOUT_MS = 30000
+const CALL_TIMEOUT_MS = 700000
 
 // Executes an allowed lxa tool call on behalf of an MCP caller. shareExec()
 // must return an independent handle safe to run in a spawned task (without
@@ -266,7 +267,21 @@ fn handleMessage(msg: &json.Json, sh: &task.Shared[SrvState], exec: &box Executo
             None { json.object() }
         }
         let out = exec.exec(&name, &args)
-        let content = json.arrayOf([json.object().with("type", json.string("text")).with("text", json.string(&out.output))])
+        var contentArr = [json.object().with("type", json.string("text")).with("text", json.string(&out.output))]
+        for p in &out.images {
+            match p {
+                lxa_core.Part.Image(_, mime, _, _, data) {
+                    if len(data) > 0 {
+                        append(mut &contentArr, json.object().
+                            with("type", json.string("image")).
+                            with("data", json.string(data)).
+                            with("mimeType", json.string(mime)))
+                    }
+                }
+                else {}
+            }
+        }
+        let content = json.arrayOf(contentArr)
         return Some(rpcResult(&id, json.object().with("content", content).with("isError", json.boolean(out.isError))))
     }
     return Some(rpcError(&id, -32601, &("method not found: " + method)))
@@ -321,5 +336,179 @@ fn handleConn(var j: ConnJob): int {
         Some(r) { writeHttp(&j.conn, 200, "OK", &sid, "application/json", "", &r.toStr()) }
         None { writeHttp(&j.conn, 202, "Accepted", &sid, "", "", "") }
     }
+    return 0
+}
+
+type HttpTarget = record {
+    addr: str
+    path: str
+}
+
+type HttpResp = record {
+    status: int
+    body: str
+}
+
+fn parseHttpTarget(url: &str): Result[HttpTarget, str] {
+    if !strings.startsWith(url, "http://") { return Err("expected http:// URL: " + url) }
+    let rest = url[7..]
+    let slash = strings.indexOfByte(&rest, '/', 0)
+    let addr = if slash >= 0 { rest[0..slash].clone() } else { rest.clone() }
+    let path = if slash >= 0 { rest[slash..].clone() } else { "/mcp".clone() }
+    if len(addr) == 0 { return Err("empty host:port in URL: " + url) }
+    return Ok(HttpTarget{addr: addr, path: path})
+}
+
+fn readHttpResponse(c: &net.Conn): Result[HttpResp, str] {
+    var raw = ""
+    var buf = array(8192, byte(0))
+    var headerEnd = -1
+    while len(raw) < MAX_HEADER_BYTES {
+        headerEnd = strings.indexOf(&raw, "\r\n\r\n", 0)
+        if headerEnd >= 0 { break }
+        match c.readFor(mut &buf, CALL_TIMEOUT_MS) {
+            Ok(n) {
+                if n == 0 { return Err("eof before HTTP headers") }
+                raw += strFromBytes(&buf[0..n])
+            }
+            Err(e) { return Err(e.toStr()) }
+        }
+    }
+    if headerEnd < 0 { return Err("HTTP response header too large") }
+    let head = raw[0..headerEnd]
+    var body = raw[headerEnd + 4..].clone()
+    let lines = strings.split(&head, "\r\n")
+    if len(lines) == 0 { return Err("empty HTTP status line") }
+    let parts = strings.fields(&lines[0])
+    if len(parts) < 2 { return Err("bad HTTP status line") }
+    let status = parseIntDec(&parts[1])
+    var contentLen = -1
+    for i in 1..len(lines) {
+        let col = strings.indexOfByte(&lines[i], ':', 0)
+        if col <= 0 { continue }
+        let name = strings.toLowerAscii(&strings.trim(&lines[i][0..col]))
+        if name == "content-length" {
+            contentLen = parseIntDec(&strings.trim(&lines[i][col + 1..]))
+            if contentLen < 0 || contentLen > MAX_BODY_BYTES { return Err("invalid HTTP content-length") }
+        }
+    }
+    if contentLen >= 0 {
+        while len(body) < contentLen {
+            match c.readFor(mut &buf, CALL_TIMEOUT_MS) {
+                Ok(n) {
+                    if n == 0 { break }
+                    body += strFromBytes(&buf[0..n])
+                }
+                Err(e) { return Err(e.toStr()) }
+            }
+        }
+        if len(body) > contentLen { body = body[0..contentLen].clone() }
+    } else {
+        while len(body) < MAX_BODY_BYTES {
+            match c.readFor(mut &buf, CALL_TIMEOUT_MS) {
+                Ok(n) {
+                    if n == 0 { break }
+                    body += strFromBytes(&buf[0..n])
+                }
+                Err(e) { return Err(e.toStr()) }
+            }
+        }
+    }
+    return Ok(HttpResp{status: status, body: body})
+}
+
+fn postHttpJson(t: &HttpTarget, body: &str): Result[HttpResp, str] {
+    let c = match net.connect(&t.addr) {
+        Ok(conn) { conn }
+        Err(e) { return Err("connect " + t.addr + ": " + e.toStr()) }
+    }
+    let req = $"POST {t.path} HTTP/1.1\r\nHost: {t.addr}\r\nContent-Type: application/json\r\n" +
+        $"Accept: application/json, text/event-stream\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}"
+    match c.writeFor(&(req.bytes()), IO_TIMEOUT_MS) {
+        Ok(_) {}
+        Err(e) { return Err("write " + t.addr + ": " + e.toStr()) }
+    }
+    return readHttpResponse(&c)
+}
+
+type RelayJob = record {
+    target: HttpTarget
+    line: str
+    outLock: task.Shared[int]
+}
+
+fn emitStdoutLine(outLock: &task.Shared[int], line: &str) {
+    let clean = strings.trim(line)
+    if len(clean) == 0 { return }
+    outLock.with(fn(_n: mut &int) {
+        println(clean)
+        let _f = io.flushStdout()
+    })
+}
+
+fn relayOne(var j: RelayJob): int {
+    match postHttpJson(&j.target, &j.line) {
+        Ok(resp) {
+            if resp.status == 200 {
+                let b = strings.trim(&resp.body)
+                if len(b) > 0 {
+                    // Compact single-line JSON so stdio framing stays valid newline-delimited JSON-RPC.
+                    let line = match json.parse(&b) {
+                        Ok(parsed) { json.write(&parsed, &json.compact()) }
+                        Err(_) { b }
+                    }
+                    emitStdoutLine(&j.outLock, &line)
+                }
+            } else if resp.status != 202 {
+                match json.parse(&j.line) {
+                    Ok(req) {
+                        if req.has("id") && !req.field("id").isNull() {
+                            let errLine = rpcError(&req.field("id"), -32603, &($"mcp bridge HTTP {resp.status}")).toStr()
+                            emitStdoutLine(&j.outLock, &errLine)
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(e) {
+            match json.parse(&j.line) {
+                Ok(req) {
+                    if req.has("id") && !req.field("id").isNull() {
+                        let errLine = rpcError(&req.field("id"), -32603, &e).toStr()
+                        emitStdoutLine(&j.outLock, &errLine)
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+    return 0
+}
+
+// Bridges newline-delimited stdio MCP JSON-RPC requests to a local HTTP MCP bridge URL.
+pub fn relayStdio(url: &str): int {
+    let targetRes = parseHttpTarget(url)
+    if targetRes.isErr() {
+        eprintln("lxa mcp-stdio: " + targetRes.unwrapErr())
+        return 2
+    }
+    let target = targetRes.unwrap()
+    var sin = io.stdin()
+    let outLock = task.shared(0)
+    task.scope(fn(ms: mut &task.Scope) {
+        while true {
+            let lineOpt = match sin.readLine() {
+                Ok(o) { o }
+                Err(_) { break }
+            }
+            let line = match lineOpt {
+                Some(l) { strings.trim(&l) }
+                None { break }
+            }
+            if len(line) == 0 { continue }
+            ms.spawn(relayOne, RelayJob{target: target.clone(), line: line, outLock: outLock.share()})
+        }
+    })
     return 0
 }

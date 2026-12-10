@@ -66,10 +66,11 @@ providers:
           coding: {}
           general: { temperature: 1.0, presence_penalty: 1.5 }
 
-  # claude:                             # ACP provider (Claude Code, OpenCode, etc.)
+  # claude:                             # ACP provider (Claude Code, OpenCode, Antigravity `agy acp`, etc.)
   #   name: Claude Code (ACP)
   #   api: acp
   #   command: [npx, -y, "@agentclientprotocol/claude-agent-acp"]
+  #   acp_tools: lxa                    # lxa (default, bridge all lxa tools) | native
   #   # cwd: ~/project                  # optional working directory override
   #   # env: { ANTHROPIC_API_KEY: { env: ANTHROPIC_API_KEY } }
   #   models:                           # optional for acp; also auto-discovered via /models
@@ -103,7 +104,7 @@ title:
   model: deepseek/deepseek-flash
 
 ui:
-  theme: system                         # system | dark | light | custom theme name
+  theme: system                         # system | dark | light | nightowl | custom theme name
   # mode: dark                          # dark | light
   # view: summary                       # summary | detailed
   # diagrams: some                      # off | some | lots (also /visuals or Ctrl+P)
@@ -379,7 +380,7 @@ Explain $ARGUMENTS: what it is for, its main parts, and how the rest of the code
   - `lots`: proactively illustrate responses with diagrams wherever helpful
   Change live mid-session with `/visuals [off|some|lots]` or from the `Ctrl+P` palette (**Diagrams in responses**).
 - **Inline terminal rendering**: lxa renders ```` ```mermaid ```` (all 17 supported types: `flowchart`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, `erDiagram`, `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `quadrantChart`, `journey`, `xychart-beta`, `architecture-beta`, `block`, `kanban`, `ishikawa-beta`), ```` ```dot ```` / ```` ```graphviz ````, ```` ```svg ````, `render_diagram` outputs, `read` on image files (PNG/JPEG/GIF/WebP), `Ctrl+V` pasted images, and Markdown local images inline in the chat pane using Kitty Graphics Protocol, Sixel, or TrueColor half-blocks.
-- **Full-screen viewers & export**: click any inline diagram or image (or press `Alt+D` / `/diagram` and `Alt+I` / `/image`) to open full-screen with `+`/`-`/`0`/mouse-wheel zoom, arrow-key/click-drag pan, and Tab mode switching (`Graphic` / `Unicode` / `Source`). Models with the `render_diagram` tool can save Mermaid, DOT, or SVG diagrams directly to `.png` or `.svg` documentation files.
+- **Full-screen viewers & export**: click any inline diagram or image (or press `Alt+D` / `/diagram` and `Alt+I` / `/image`) to open full-screen with `+`/`-`/`0`/mouse-wheel zoom, arrow-key/click-drag pan, `?`/`a` to ask a follow-up prompt directly from a diagram, and Tab mode switching (`Graphic` / `Unicode` / `Source`). Models with the `render_diagram` tool can save Mermaid, DOT, or SVG diagrams directly to `.png` or `.svg` documentation files.
 
 ## Checking
 

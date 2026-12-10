@@ -24,6 +24,7 @@
 import "task"
 import "json"
 import "os"
+import "base64"
 import "time"
 import "strings"
 import "sqlite"
@@ -3686,6 +3687,37 @@ type AcpPerm = record {
     rt: Runtime
     agent: int
     rules: []lxa_config.Rule
+    lxaToolsOnly: bool
+    extMcps: []str
+}
+
+fn sanitizeMcpName(raw: &str): str {
+    var out = ""
+    let low = strings.toLowerAscii(strings.trim(raw))
+    for i in 0..len(low) {
+        let c = low[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        out.addByte(if ok { c } else { '_' })
+    }
+    return out
+}
+
+fn isExtMcpTitle(title: &str, exts: &[]str): bool {
+    let t = strings.toLowerAscii(strings.trim(title))
+    if len(t) == 0 { return false }
+    for raw in exts {
+        let low = strings.toLowerAscii(strings.trim(raw))
+        let san = sanitizeMcpName(raw)
+        for nm in [low, san] {
+            if len(nm) == 0 { continue }
+            if strings.startsWith(&t, $"mcp__{nm}__") || strings.startsWith(&t, $"{nm}_") ||
+                    strings.startsWith(&t, $"{nm}/") || strings.startsWith(&t, $"{nm}:") ||
+                    strings.startsWith(&t, $"mcp({nm}/") {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 fn mapAcpToolKind(kind: &str, title: &str): str {
@@ -3709,6 +3741,16 @@ fn pickPermOption(opts: &[]lxa_acp.PermissionOption, allow: bool): Option[str] {
 }
 
 fn (p: &AcpPerm) decide(req: &lxa_acp.PermissionRequest): Option[str] {
+    // Tools routed through lxa's MCP bridge enforce lxa's permission rules inside
+    // AcpExec.exec, so allow the ACP transport call here to avoid double-prompting.
+    if len(lxa_acp.bridgeToolName(&req.title)) > 0 {
+        return pickPermOption(&req.options, true)
+    }
+    // In lxa-tools mode, reject the ACP agent's own built-in tools (while letting
+    // user-configured external MCP servers pass through lxa_tools.decide).
+    if p.lxaToolsOnly && !isExtMcpTitle(&req.title, &p.extMcps) {
+        return pickPermOption(&req.options, false)
+    }
     let o = p.rt.options()
     let tool = mapAcpToolKind(&req.kind, &req.title)
     let args = json.parse(&req.rawInput).unwrapOr(json.object())
@@ -3730,7 +3772,8 @@ fn (p: &AcpPerm) decide(req: &lxa_acp.PermissionRequest): Option[str] {
 }
 
 fn (p: &AcpPerm) sharePerm(): box lxa_acp.PermissionResponder {
-    return AcpPerm{rt: p.rt.share(), agent: p.agent, rules: cloneRules(&p.rules)}
+    return AcpPerm{rt: p.rt.share(), agent: p.agent, rules: cloneRules(&p.rules),
+        lxaToolsOnly: p.lxaToolsOnly, extMcps: strings.owned(&viewsOf(&p.extMcps))}
 }
 
 fn cloneRules(xs: &[]lxa_config.Rule): []lxa_config.Rule {
@@ -3820,29 +3863,109 @@ fn (sk: &AcpSink) shareSink(): box lxa_acp.TurnSink {
     return AcpSink{rt: sk.rt.share(), agent: sk.agent, partial: sk.partial.share(), state: sk.state.share()}
 }
 
+type WriteLockState = record {
+    busy: bool
+    waiters: []task.Promise[int]
+}
+
 type AcpExec = record {
     rt: Runtime
     agent: int
+    writeLock: task.Shared[WriteLockState]
+}
+
+fn newAcpExec(rt: Runtime, agent: int): AcpExec {
+    return AcpExec{rt: rt, agent: agent, writeLock: task.shared(WriteLockState{busy: false, waiters: []})}
 }
 
 fn (ex: &AcpExec) shareExec(): box lxa_mcp_srv.Executor {
-    return AcpExec{rt: ex.rt.share(), agent: ex.agent}
+    return AcpExec{rt: ex.rt.share(), agent: ex.agent, writeLock: ex.writeLock.share()}
 }
 
-fn (ex: &AcpExec) exec(name: &str, args: &json.Json): lxa_tools.Out {
+fn (ex: &AcpExec) lockWrite(): bool {
+    while true {
+        var got = false
+        var waitF: Option[task.Future[int]] = None
+        ex.writeLock.with(fn(st: mut &WriteLockState) {
+            if !st.busy {
+                st.busy = true
+                got = true
+            } else {
+                let task.Handoff{promise: p, future: f} = task.promise[int]()
+                append(mut &st.waiters, p)
+                waitF = Some(f)
+            }
+        })
+        if got { return true }
+        match replace(mut &waitF, None) {
+            Some(f) { if f.wait().isErr() { return false } }
+            None { return false }
+        }
+    }
+    return false
+}
+
+fn (ex: &AcpExec) unlockWrite() {
+    var wake: Option[task.Promise[int]] = None
+    ex.writeLock.with(fn(st: mut &WriteLockState) {
+        if len(st.waiters) > 0 {
+            var rest: []task.Promise[int] = []
+            var first = true
+            for w in replace(mut &st.waiters, []) {
+                if first { wake = Some(w); first = false } else { append(mut &rest, w) }
+            }
+            st.waiters = rest
+        } else {
+            st.busy = false
+        }
+    })
+    match replace(mut &wake, None) {
+        Some(p) { p.complete(0) }
+        None {}
+    }
+}
+
+fn hydrateBridgeImages(st: &lxa_store.Store, out: mut &lxa_tools.Out) {
+    for i in 0..len(out.images) {
+        match &out.images[i] {
+            lxa_core.Part.Image(blob, mime, name, note, data) {
+                if len(data) == 0 && len(blob) > 0 {
+                    match st.blob(blob) {
+                        Ok(opt) {
+                            match opt {
+                                Some(b) {
+                                    out.images[i] = lxa_core.Part.Image{blob: blob.clone(), mime: mime.clone(),
+                                        name: name.clone(), note: note.clone(), data: base64.encode(&b)}
+                                }
+                                None {}
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            else {}
+        }
+    }
+}
+
+fn (ex: &AcpExec) exec(rawName: &str, args: &json.Json): lxa_tools.Out {
+    let name = lxa_tools.canonicalToolName(rawName)
     let su = match ex.rt.setup(ex.agent) {
         Ok(s) { s }
         Err(e) { return lxa_tools.fail(e) }
     }
     let o = ex.rt.options()
-    match lxa_tools.check(name, &args.toStr()) {
+    match lxa_tools.check(&name, &args.toStr()) {
         Ok(_) {}
         Err(e) { return lxa_tools.fail(e) }
     }
     var has = false
-    for t in &su.rec.tools { if t == name { has = true; break } }
+    for t in &su.rec.tools {
+        if t == &name || lxa_tools.canonicalToolName(t) == &name { has = true; break }
+    }
     if !has { return lxa_tools.fail($"this agent has no tool {name}") }
-    let eff = lxa_tools.decide(&su.rec.rules, name, args, &o.root)
+    let eff = lxa_tools.decide(&su.rec.rules, &name, args, &o.root)
     match eff {
         lxa_config.Effect.Allow {}
         lxa_config.Effect.Deny { return lxa_tools.fail("the permission rules deny this call") }
@@ -3851,16 +3974,32 @@ fn (ex: &AcpExec) exec(name: &str, args: &json.Json): lxa_tools.Out {
                 if !o.interactive {
                     return lxa_tools.fail("this call needs the user's permission, and lxa run was not given --yes")
                 }
-                match ex.rt.askUserRaw(ex.agent, name, &lxa_store.callLine(name, &args.toStr())) {
+                match ex.rt.askUserRaw(ex.agent, &name, &lxa_store.callLine(&name, &args.toStr())) {
                     Some(yes) { if !yes { return lxa_tools.fail("the user denied this call") } }
                     None { return lxa_tools.fail(INTERRUPTED) }
                 }
             }
         }
     }
-    if name == "history_search" || name == "history_read" {
-        return lxa_tools.run(lxa_tools.Job{root: o.root.clone(), store: ex.rt.store.share(), session: o.session,
+    if name == "skill" { return ex.rt.skill(args) }
+    if lxa_core.isShellOutputTool(&name) { return ex.rt.jobOutput(args) }
+    if lxa_core.isShellStopTool(&name) { return ex.rt.jobStop(ex.agent, args) }
+    let dummyCall = Call{id: "", entry: 0, name: name.clone(), args: args.toStr(), status: "running"}
+    if lxa_core.isShellTool(&name) { return ex.rt.bash(ex.agent, &dummyCall, args) }
+    if isDbTool(&name) { return ex.rt.runDbCall(&dummyCall, args) }
+    if name == "write" || name == "edit" || name == "render_diagram" {
+        if !ex.lockWrite() { return lxa_tools.fail(INTERRUPTED) }
+        let out = lxa_tools.run(lxa_tools.Job{root: o.root.clone(), store: ex.rt.store.share(), session: o.session,
             project: o.project, entry: 0, agent: ex.agent, name: name.clone(), args: args.clone()})
+        ex.unlockWrite()
+        return out
+    }
+    if name == "read" || name == "glob" || name == "grep" || name == "list" || name == "blob_read" ||
+            name == "history_search" || name == "history_read" {
+        var out = lxa_tools.run(lxa_tools.Job{root: o.root.clone(), store: ex.rt.store.share(), session: o.session,
+            project: o.project, entry: 0, agent: ex.agent, name: name.clone(), args: args.clone()})
+        if len(out.images) > 0 { hydrateBridgeImages(&ex.rt.store, mut &out) }
+        return out
     }
     if name == "plan" {
         var n = 0
@@ -3955,23 +4094,43 @@ fn (ex: &AcpExec) exec(name: &str, args: &json.Json): lxa_tools.Out {
     }
 }
 
-fn acpBridgeTools(allowed: &[]str): []lxa_core.ToolSpec {
-    let want = ["task", "send", "wait", "agents", "stop", "history_search", "history_read", "plan"]
-    var names: []str = []
-    for w in &want {
-        for a in allowed {
-            if a == w {
-                append(mut &names, w.clone())
-                break
+fn acpBridgeTools(allowed: &[]str, acpTools: &str): []lxa_core.ToolSpec {
+    if acpTools == "native" {
+        let want = ["task", "send", "wait", "agents", "stop", "history_search", "history_read", "plan"]
+        var names: []str = []
+        for w in &want {
+            for a in allowed {
+                if a == w {
+                    append(mut &names, w.clone())
+                    break
+                }
             }
         }
+        return lxa_tools.specs(&names)
     }
-    return lxa_tools.specs(&names)
+    return lxa_tools.specs(allowed)
+}
+
+fn acpHasTool(tools: &[]str, name: &str): bool {
+    let want = lxa_tools.canonicalToolName(name)
+    for t in tools {
+        if t == &want || lxa_tools.canonicalToolName(t) == &want { return true }
+    }
+    return false
 }
 
 fn acpSessionContext(rt: &Runtime, su: &Setup, root: &str): str {
+    let lxaOnly = su.res.acpTools != "native"
     var out = "[lxa session context]\nWorking directory: " + root + "\nYou are running as the `" + su.a.def +
         "` agent inside lxa.\n"
+    if lxaOnly {
+        var tnames: []&str = []
+        for t in &su.rec.tools { append(mut &tnames, t) }
+        out += "\nTool policy:\n" +
+            "- Your built-in file, search, shell, and subagent tools are disabled by policy.\n" +
+            "- You MUST use the `lxa` MCP server tools (" + strings.join(&tnames, ", ") +
+            ") for all workspace, shell, diagram, database, history, plan, and subagent operations.\n"
+    }
     let cfg = rt.config()
     match cfg.agent(&su.a.def) {
         Some(ac) {
@@ -3980,9 +4139,18 @@ fn acpSessionContext(rt: &Runtime, su: &Setup, root: &str): str {
         }
         None {}
     }
-    var hasTask = false
-    for t in &su.rec.tools { if t == "task" { hasTask = true; break } }
-    if hasTask {
+    if lxaOnly && acpHasTool(&su.rec.tools, "db_query") {
+        let dbs = cfg.enabledDatabases()
+        if len(dbs) > 0 {
+            out += "\nDatabases (open with db_open, query with db_query, inspect with db_status, close with db_close):\n"
+            for db in dbs {
+                let mode = if db.readOnly { "read-only" } else { "read-write" }
+                let desc = if len(db.description) > 0 { db.description.clone() } else { "(no description)" }
+                out += $"- {db.name} ({db.syntax()}, {mode}): {desc}\n"
+            }
+        }
+    }
+    if acpHasTool(&su.rec.tools, "task") {
         let subs = lxa_defs.subagents(&cfg, "")
         if len(subs) > 0 {
             out += "\nSubagents & cheaper-model delegation:\n" +
@@ -4114,32 +4282,76 @@ fn acpPromptRunTask(var j: AcpPromptRunJob): Done {
     }
 }
 
+fn selfMcpBridgeCommand(): []str {
+    var exe = fs.realpath("/proc/self/exe").unwrapOr("")
+    if len(exe) == 0 {
+        let av = os.argv()
+        exe = if len(av) > 0 { av[0].clone() } else { "lxa".clone() }
+    }
+    return [exe, "mcp-stdio"]
+}
+
+fn isOpencodeCommand(cmd: &[]str): bool {
+    if len(cmd) == 0 { return false }
+    let base = strings.toLowerAscii(&fs.baseName(&cmd[0]))
+    return base == "opencode" || base == "opencode.exe"
+}
+
+fn acpProcessEnv(cmd: &[]str, baseEnv: &[]lxa_config.McpEntry, cfgMcps: &[]lxa_config.McpServer,
+        lxaToolsOnly: bool): []lxa_config.McpEntry {
+    var out = cloneAcpEntries(baseEnv)
+    if !lxaToolsOnly || !isOpencodeCommand(cmd) { return out }
+    var hasOc = false
+    for e in &out {
+        if e.key == "OPENCODE_CONFIG_CONTENT" { hasOc = true; break }
+    }
+    if hasOc { return out }
+    // Deny OpenCode's built-in tools while allowing lxa's MCP bridge tools (and enabled user MCP servers).
+    var perms = json.object().
+        with("*", json.string("deny")).
+        with("lxa_*", json.string("allow"))
+    for srv in cfgMcps {
+        if !srv.enabled || srv.name == "lxa" { continue }
+        let san = sanitizeMcpName(&srv.name)
+        if len(san) > 0 { perms.set(&(san + "_*"), json.string("allow")) }
+    }
+    let ocJson = json.object().with("permission", perms).toStr()
+    append(mut &out, lxa_config.McpEntry{key: "OPENCODE_CONFIG_CONTENT", value: lxa_config.McpValue.Text(ocJson)})
+    return out
+}
+
 fn (rt: &Runtime) requestAcp(agent: int, su: &Setup, ctx: mut &Ctx): bool {
     let o = rt.options()
     let cfg = rt.config()
     let cwd = lxa_config.resolveMcpCwd(&o.root, &su.res.acpCwd)
-    let bridgeSpecs = acpBridgeTools(&su.rec.tools)
+    let acpTools = if len(su.res.acpTools) > 0 { su.res.acpTools.clone() } else { "lxa".clone() }
+    let lxaToolsOnly = acpTools != "native"
+    let bridgeSpecs = acpBridgeTools(&su.rec.tools, &acpTools)
     var bnames: []str = []
     for sp in &bridgeSpecs { append(mut &bnames, sp.name.clone()) }
     var mcpNames: []str = []
-    for srv in &cfg.mcp { if srv.enabled { append(mut &mcpNames, srv.name.clone()) } }
-    let bridgeSig = strings.join(&bnames, ",") + "|" + strings.join(&mcpNames, ",")
+    for srv in &cfg.mcp { if srv.enabled && srv.name != "lxa" { append(mut &mcpNames, srv.name.clone()) } }
+    let bridgeSig = acpTools + "|" + strings.join(&bnames, ",") + "|" + strings.join(&mcpNames, ",")
     let key = lxa_acp_host.sessionKey(su.a.segment, &su.res.provider, &su.res.command, &cwd, &bridgeSig)
 
     var cursor = loadAcpCursor(&rt.store, agent, su.a.segment)
     let resumeSid = if cursor.provider == su.res.provider { cursor.sessionId.clone() } else { "" }
-    let perm: box lxa_acp.PermissionResponder = AcpPerm{rt: rt.share(), agent: agent, rules: cloneRules(&su.rec.rules)}
+    let perm: box lxa_acp.PermissionResponder = AcpPerm{rt: rt.share(), agent: agent,
+        rules: cloneRules(&su.rec.rules), lxaToolsOnly: lxaToolsOnly, extMcps: mcpNames}
     var execOpt: Option[box lxa_mcp_srv.Executor] = None
+    var bridgeCmd: []str = []
     if len(bridgeSpecs) > 0 {
-        let ex: box lxa_mcp_srv.Executor = AcpExec{rt: rt.share(), agent: agent}
+        let ex: box lxa_mcp_srv.Executor = newAcpExec(rt.share(), agent)
         execOpt = Some(ex)
+        bridgeCmd = selfMcpBridgeCommand()
     }
 
     let opts = lxa_acp.SessionOptions{
         command: strings.owned(&su.res.command),
-        env: cloneAcpEntries(&su.res.acpEnv),
+        env: acpProcessEnv(&su.res.command, &su.res.acpEnv, &cfg.mcp, lxaToolsOnly),
         cwd: cwd.clone(),
         mcpBridgeUrl: "",
+        mcpBridgeCommand: bridgeCmd,
         mcpServers: cfg.mcp.clone(),
         resumeSessionId: resumeSid,
         model: su.res.model.clone(),
@@ -4247,6 +4459,7 @@ fn (rt: &Runtime) completeAcp(agent: int, res: &lxa_config.Resolved, system: &st
             env: cloneAcpEntries(&env),
             cwd: cwd.clone(),
             mcpBridgeUrl: "",
+            mcpBridgeCommand: [],
             mcpServers: [],
             resumeSessionId: "",
             model: model.clone(),
