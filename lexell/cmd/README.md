@@ -709,8 +709,8 @@ bold/italic faces, a fallback chain and colour emoji, scrollback, selection,
 clipboard/paste, SGR mouse reporting and a YAML `config.yaml`. It speaks the
 Kitty keyboard and graphics protocols (direct/file images and Unicode
 placeholders), OSC 99 notifications, OSC 9;4 progress and OSC 66 scaled grid
-text; animation, notification actions and full graphics composition are
-the next block. The design and module contracts are in
+text, and notification actions/close reports over D-Bus; graphics frame
+composition is the next block. The design and module contracts are in
 [../design/lexterm.md](../design/lexterm.md).
 
 Build and run it from the repository root:

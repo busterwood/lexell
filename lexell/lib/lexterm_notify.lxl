@@ -1,31 +1,80 @@
 // lexterm_notify: the OSC 99 notification payloads from the terminal, sent to
-// the desktop with notify-send. Chunked title/body payloads are accumulated by
-// notification id; unknown metadata is ignored. Actions, click reports and
-// liveness queries are not implemented yet (they need a D-Bus client rather
-// than a one-shot notify-send child).
+// the desktop. The Linux backend is a small gdbus client: Notify carries the
+// title/body/urgency/actions, and a detached `gdbus monitor` receives
+// ActionInvoked and NotificationClosed so the terminal can send the reports
+// the protocol defines. A failed D-Bus call falls back to notify-send.
+//
+// Chunked title/body/buttons payloads are accumulated by notification id;
+// unknown metadata is ignored. Query, close and liveness requests are
+// answered through `reports`, which the caller writes to the originating PTY.
 import "base64"
+import "io"
+import "os"
 import "proc"
 import "strings"
 
 type Pending = record {
+    source: int
     title: str
     body: str
     urgency: int
     timeout: int
     icon: str
+    buttons: []str
+    report: bool
+    closeReport: bool
+    focus: bool
+}
+
+type Live = record {
+    source: int
+    appId: str
+    report: bool
+    closeReport: bool
+    focus: bool
+    buttons: int
+}
+
+// One OSC 99 reply for the application. `meta` is the metadata section (for
+// example "i=7:p=close") and `payload` follows the second semicolon.
+pub type Report = value record {
+    pub source: int
+    pub meta: str
+    pub payload: str
+    pub focus: bool
 }
 
 pub type Notifier = record {
     pending: FastMap[str, Pending]
+    live: FastMap[int, Live]
+    desktop: FastMap[str, int]
     enabled: bool
     pub emitted: int
     pub lastTitle: str
     pub lastBody: str
+    pub lastDesktop: int
+    pub lastButtons: []str
+    pub lastReport: bool
+    pub lastCloseReport: bool
+    monitorPath: str
+    monitorOffset: int
+    reports: []Report
 }
 
 pub fn newNotifier(enabled: bool): Notifier {
-    return Notifier{pending: newFastMap[str, Pending](), enabled: enabled,
-                    emitted: 0, lastTitle: "", lastBody: ""}
+    return Notifier{pending: newFastMap[str, Pending](),
+                    live: newFastMap[int, Live](),
+                    desktop: newFastMap[str, int](),
+                    enabled: enabled, emitted: 0, lastTitle: "", lastBody: "",
+                    lastDesktop: 0, lastButtons: [], lastReport: false,
+                    lastCloseReport: false, monitorPath: "", monitorOffset: 0,
+                    reports: []}
+}
+
+pub fn lineSep(): str {
+    var b: []byte = array(3, byte(0))
+    b[0] = byte(0xE2); b[1] = byte(0x80); b[2] = byte(0xA8)
+    return strFromBytes(&b)
 }
 
 fn decodeMaybe(s: &str, encoded: bool): str {
@@ -36,7 +85,24 @@ fn decodeMaybe(s: &str, encoded: bool): str {
     }
 }
 
+// The desktop notification id for a completed OSC 99 notification, or 0 when
+// the backend is disabled/failed.
+pub fn (n: &Notifier) lastDesktopId(): int { return n.lastDesktop }
+
+// Replies (action/close/liveness/query) collected since the last call.
+pub fn (n: mut &Notifier) takeReports(): []Report {
+    let out = n.reports.clone()
+    n.reports = []
+    return out
+}
+
 pub fn (n: mut &Notifier) feed(raw: &str) {
+    n.feedFrom(raw, 0)
+}
+
+// Parse one OSC 99 command. `source` identifies the tab whose PTY receives
+// any reply; the notification itself is global.
+pub fn (n: mut &Notifier) feedFrom(raw: &str, source: int) {
     let semi = strings.indexOf(raw, ";", 0)
     let meta: &str = if semi < 0 { raw } else { raw[0..semi] }
     let payload: &str = if semi < 0 { "" } else { raw[semi + 1..] }
@@ -47,6 +113,10 @@ pub fn (n: mut &Notifier) feed(raw: &str) {
     var urgency = 1
     var timeout = -1
     var icon = ""
+    var buttons: []str = []
+    var report = false
+    var closeReport = false
+    var focus = true
     for part in strings.split(meta, ":") {
         if len(part) < 1 { continue }
         let eq = strings.indexOf(part, "=", 0)
@@ -60,30 +130,152 @@ pub fn (n: mut &Notifier) feed(raw: &str) {
         else if key == "u" { urgency = strings.parseInt(val).unwrapOr(1) }
         else if key == "w" { timeout = strings.parseInt(val).unwrapOr(-1) }
         else if key == "n" { icon = decodeMaybe(val, true) }
+        else if key == "a" {
+            for a in strings.split(val, ",") {
+                if a == "report" { report = true }
+                else if a == "focus" { focus = true }
+                else if a == "-focus" { focus = false }
+            }
+        } else if key == "c" { closeReport = val == "1" }
     }
-    if ptype == "close" || ptype == "alive" || ptype == "?" { return }
-    var p = n.pending.getOr(&id, Pending{title: "", body: "", urgency: 1, timeout: -1, icon: ""})
+    // A local reply meta section uses i=0 when the application omitted i.
+    if len(id) == 0 && (ptype == "close" || ptype == "alive" || ptype == "?") { id = "0" }
+    if ptype == "alive" {
+        var alive = ""
+        for k in n.pending.keys() {
+            if len(alive) > 0 { alive += "," }
+            alive += k
+        }
+        for d in n.live.keys() {
+            let l = n.live.getOr(&d, Live{source: source, appId: "", report: false, closeReport: false, focus: false, buttons: 0})
+            if len(l.appId) > 0 {
+                if len(alive) > 0 { alive += "," }
+                alive += l.appId
+            }
+        }
+        append(mut &n.reports, Report{source: source, meta: "i=" + id + ":p=alive", payload: alive, focus: false})
+        return
+    }
+    if ptype == "?" {
+        append(mut &n.reports, Report{source: source, meta: "i=" + id + ":p=?",
+            payload: "p=title,body,close,icon,buttons,alive,?:a=report,focus:c=1:u=0,1,2:w=1",
+            focus: false})
+        return
+    }
+    if ptype == "close" {
+        if len(id) > 0 { n.closeById(id) }
+        return
+    }
+    if ptype != "title" && ptype != "body" && ptype != "icon" && ptype != "buttons" { return }
+    var p = n.pending.getOr(&id, Pending{source: source, title: "", body: "", urgency: 1,
+                                         timeout: -1, icon: "", buttons: [], report: false,
+                                         closeReport: false, focus: true})
     let text = decodeMaybe(payload, encoded)
     if ptype == "body" { p.body += &text }
     else if ptype == "title" { p.title += &text }
     else if ptype == "icon" { p.icon = text.clone() }
+    else if ptype == "buttons" {
+        p.buttons = []
+        for b in strings.split(text, lineSep()) { append(mut &p.buttons, b.clone()) }
+    }
+    p.source = source
     p.urgency = urgency
     p.timeout = timeout
+    p.report = report
+    p.closeReport = closeReport
+    p.focus = focus
     if len(icon) > 0 { p.icon = icon.clone() }
     if !done {
         n.pending.put(id, p)
         return
     }
     let _old = n.pending.remove(&id)
-    n.emit(p)
+    n.emit(id, p)
 }
 
-fn (n: mut &Notifier) emit(p: Pending) {
+fn (n: mut &Notifier) emit(id: &str, p: Pending) {
     let title = if len(p.title) > 0 { p.title.clone() } else { "lexterm" }
     n.lastTitle = title.clone()
     n.lastBody = p.body.clone()
+    n.lastButtons = p.buttons.clone()
+    n.lastReport = p.report
+    n.lastCloseReport = p.closeReport
     n.emitted += 1
-    if !n.enabled { return }
+    let reportId = if len(id) > 0 { id.clone() } else { "0" }
+    let desktop = if n.enabled { n.notifyDesktop(id, &p, &title) } else { 0 }
+    n.lastDesktop = desktop
+    if desktop > 0 {
+        n.desktop.put(id.clone(), desktop)
+        if p.report || p.closeReport {
+            n.live.put(desktop, Live{source: p.source, appId: reportId.clone(),
+                                     report: p.report, closeReport: p.closeReport,
+                                     focus: p.focus, buttons: len(p.buttons)})
+        }
+    } else if n.enabled {
+        n.notifySend(&p, &title)
+    }
+}
+
+fn quoteChar(): str {
+    var b: []byte = array(1, byte(0))
+    b[0] = byte(39)
+    return strFromBytes(&b)
+}
+
+fn gv(s: &str): str {
+    let q = quoteChar()
+    let e = strings.replaceAll(s, "\\", "\\\\")
+    let e2 = strings.replaceAll(&e, q, "\\" + q)
+    return q + e2 + q
+}
+
+fn (n: mut &Notifier) notifyDesktop(id: &str, p: &Pending, title: &str): int {
+    n.startMonitor()
+    var actions = "["
+    var first = true
+    if p.report {
+        actions += "'default', " + gv("Activate")
+        first = false
+    }
+    var bi = 0
+    while bi < len(p.buttons) {
+        if !first { actions += ", " }
+        actions += gv("btn" + (bi + 1).toStr()) + ", " + gv(&p.buttons[bi])
+        first = false
+        bi += 1
+    }
+    actions += "]"
+    if first { actions = "@as []" }
+    let urgency = clampUrgency(p.urgency)
+    let hints = "{'urgency': <byte " + urgency.toStr() + ">}"
+    let replaces = if n.desktop.has(id) { n.desktop.getOr(id, 0) } else { 0 }
+    var args: []str = ["call", "--session", "--dest", "org.freedesktop.Notifications",
+        "--object-path", "/org/freedesktop/Notifications",
+        "--method", "org.freedesktop.Notifications.Notify", "--",
+        "lexterm", "uint32 " + replaces.toStr(), gv(&p.icon), gv(title), gv(&p.body),
+        actions, hints, p.timeout.toStr()]
+    let cmd = proc.command("gdbus", args)
+    match proc.output(&cmd) {
+        Ok(o) {
+            let out = o.stdoutStr()
+            let k = strings.indexOf(out, "uint32", 0)
+            if k < 0 { return 0 }
+            var j = k + 6
+            var v = 0
+            var got = false
+            while j < len(out) {
+                let ch = out[j]
+                if ch >= '0' && ch <= '9' { v = v * 10 + (int(ch) - 48); got = true }
+                else if got { break }
+                j += 1
+            }
+            return v
+        }
+        Err(_) { return 0 }
+    }
+}
+
+fn (n: mut &Notifier) notifySend(p: &Pending, title: &str) {
     var args: []str = ["-a", "lexterm"]
     let u = if p.urgency >= 2 { "critical" } else if p.urgency <= 0 { "low" } else { "normal" }
     append(mut &args, "-u")
@@ -97,8 +289,119 @@ fn (n: mut &Notifier) emit(p: Pending) {
         append(mut &args, p.icon.clone())
     }
     append(mut &args, "--")
-    append(mut &args, title)
+    append(mut &args, title.clone())
     append(mut &args, p.body.clone())
     let cmd = proc.command("notify-send", args)
     let _ = proc.output(&cmd)
+}
+
+fn clampUrgency(u: int): int {
+    if u < 0 { return 0 }
+    if u > 2 { return 2 }
+    return u
+}
+
+fn (n: mut &Notifier) closeById(id: &str) {
+    let d = n.desktop.getOr(id, 0)
+    if d > 0 {
+        let cmd = proc.command("gdbus", ["call", "--session", "--dest",
+            "org.freedesktop.Notifications", "--object-path",
+            "/org/freedesktop/Notifications", "--method",
+            "org.freedesktop.Notifications.CloseNotification", d.toStr()])
+        let _ = proc.output(&cmd)
+        let _l = n.live.remove(&d)
+    }
+    let _p = n.pending.remove(id)
+}
+
+fn (n: mut &Notifier) startMonitor() {
+    if len(n.monitorPath) > 0 { return }
+    n.monitorPath = os.tempDir() + "/lexterm-dbus-" + os.pid().toStr() + ".log"
+    var c = proc.command("stdbuf", ["-oL", "gdbus", "monitor", "--session",
+        "--dest", "org.freedesktop.Notifications"])
+    c.stdout = proc.Stdio.File(n.monitorPath.clone())
+    c.stderr = proc.Stdio.Null
+    match proc.start(&c) {
+        Ok(v) {
+            var ch = v
+            let _pid = ch.pid()
+            n.monitorOffset = 0
+            ch.release()
+        }
+        Err(_) { n.monitorPath = "" }
+    }
+}
+
+// Read new monitor output and queue reports. Called from the event loop; it
+// never blocks and is a no-op when the monitor was not started.
+pub fn (n: mut &Notifier) pump() {
+    if len(n.monitorPath) == 0 { return }
+    var r = match io.open(n.monitorPath) {
+        Ok(v) { v }
+        Err(_) { return }
+    }
+    let _seek = r.seek(n.monitorOffset, io.Whence.Start)
+    var data: []byte = []
+    var buf: []byte = array(65536, byte(0))
+    while true {
+        let rr = r.read(mut &buf)
+        let got = match rr { Ok(v) { v } Err(_) { 0 } }
+        if got <= 0 { break }
+        for i in 0..got { append(mut &data, buf[i]) }
+    }
+    let _c = r.close()
+    if len(data) == 0 { return }
+    n.monitorOffset += len(data)
+    let text = strFromBytes(&data)
+    for line in strings.split(text, "\n") {
+        n.parseMonitorLine(&line)
+    }
+}
+
+fn uintAfter(s: &str, key: &str): int {
+    let k = strings.indexOf(s, key, 0)
+    if k < 0 { return 0 }
+    var j = k + len(key)
+    var v = 0
+    var got = false
+    while j < len(s) {
+        let ch = s[j]
+        if ch >= '0' && ch <= '9' { v = v * 10 + (int(ch) - 48); got = true }
+        else if got { break }
+        j += 1
+    }
+    return v
+}
+
+fn (n: mut &Notifier) parseMonitorLine(line: &str) {
+    let d = uintAfter(line, "uint32 ")
+    if d <= 0 { return }
+    if strings.indexOf(line, "ActionInvoked", 0) >= 0 {
+        let l = match n.live.get(&d) { Some(v) { v } None { return } }
+        if !l.report { return }
+        let q1 = strings.indexOf(line, "'", 0)
+        var action = ""
+        if q1 >= 0 {
+            let q2 = strings.indexOf(line, "'", q1 + 1)
+            if q2 > q1 { action = line[q1 + 1..q2].clone() }
+        }
+        var payload = ""
+        if strings.startsWith(action, "btn") {
+            payload = action[3..].clone()
+        }
+        append(mut &n.reports, Report{source: l.source, meta: "i=" + l.appId,
+                                     payload: payload, focus: l.focus})
+        return
+    }
+    if strings.indexOf(line, "NotificationClosed", 0) >= 0 {
+        let l = match n.live.get(&d) { Some(v) { v } None { return } }
+        if l.closeReport {
+            append(mut &n.reports, Report{source: l.source, meta: "i=" + l.appId + ":p=close",
+                                         payload: "", focus: false})
+        }
+        let _x = n.live.remove(&d)
+        for k in n.desktop.keys() {
+            if n.desktop.getOr(&k, 0) == d { let _y = n.desktop.remove(&k) }
+        }
+    }
 }

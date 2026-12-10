@@ -190,9 +190,12 @@ Working and verified on this machine:
   per-cell slices of the image, so they scroll with the text. Real placements
   store the scroll total when they were created and are drawn offset by it.
 - OSC 99 notifications: the VT queues raw commands; `lexterm_notify` parses
-  identifiers, chunked title/body, base64, icon, urgency and timeout and sends
-  them with `notify-send` (verified through the D-Bus Notify call). Actions,
-  click reports and liveness queries are not done yet.
+  identifiers, chunked title/body/buttons, base64, icon, urgency, timeout and
+  the `a`/`c` report flags. A small gdbus backend sends `Notify`, a detached
+  `gdbus monitor` receives `ActionInvoked`/`NotificationClosed`, and reports
+  (`i=<id>`, `button_number`, `p=close`), liveness and capability queries are
+  written back to the originating PTY. `a=focus` raises the window; failed
+  D-Bus calls fall back to `notify-send`.
 - OSC 66 text sizing: a run is now a real grid object. Its top-left cell
   carries a positive run id, its other cells carry the negation, and the
   renderer draws the text once at the head with an on-demand font size per
@@ -208,14 +211,15 @@ regional-indicator graphemes are not segmented; the kitty keyboard's base
 layout key is approximated; graphics animation supports full frames, gaps,
 start/stop and current-frame selection but not frame composition, gapless
 frames or loop counts, and relative placements cannot have a virtual parent
-and are limited to chains of 16; OSC 99 has no actions/click reports or
-liveness and uses `notify-send` rather than a D-Bus client; no variable-font axes; erased cells use the
-default attribute; an OSC 66 run whose head has scrolled off the visible grid
+and are limited to chains of 16; OSC 99 uses the `gdbus` command-line client
+rather than libdbus, and reports are best-effort if that tool or the desktop
+daemon is missing; no variable-font axes; erased cells use the default
+attribute; an OSC 66 run whose head has scrolled off the visible grid
 is clipped rather than partially drawn.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: use `raster` for SVG/diagram geometry; OSC 99 actions/reports
-through a real D-Bus client; graphics frame composition and loop counts; ASCII
+Next, in order: use `raster` for SVG/diagram geometry; graphics frame
+composition and loop counts; ASCII
 ligature shaping and bidi line layout; reflow and a performance pass against
 Kitty's benchmark.
 
