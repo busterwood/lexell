@@ -153,7 +153,8 @@ Working and verified on this machine:
   recovery and a bounded scrollback ring with `viewCell` only, plus
   `<Cell cluster>` / `clusterRunes` / `viewCellText` for combined characters. `htop` and `nvim` render and run; a
   screenshot OCRs the htop/nvim text correctly.
-- Tabs: Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab / Ctrl+Shift+Tab; the tab bar
+- Tabs: Ctrl+Shift+T, Ctrl+Shift+Q (Ctrl+Shift+W alias), Ctrl+Tab /
+  Ctrl+Shift+Tab; titles are ellipsized to the tab width; the tab bar
   shows titles, the active tab and an OSC 9;4 progress bar.
 - Scrollback (10 000 lines by default), `viewCell`, selection, select-all,
   copy/paste (Ctrl+Shift+A/C/V, bracketed paste when the app asks), SGR mouse
