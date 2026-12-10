@@ -42,6 +42,7 @@ Kitty's GPLv3 source.
 | `lib/lexterm_config.lxl` | YAML config loader, defaults, warnings and errors |
 | `lib/lexterm_shape.lxl` | HarfBuzz shaping of a UTF-8 run to glyph ids, clusters, advances and offsets |
 | `lib/lexterm_gfx.lxl` | Kitty graphics image store, transmissions, placements, delete/query |
+| `lib/lexterm_notify.lxl` | OSC 99 notification parsing/chunking and delivery |
 | `lib/tui_ttf.lxl` | existing TrueType parser/rasterizer; public glyph API and fallback |
 | `cmd/lexterm.lxl` | SDL3/OpenGL platform, event loop, glyph atlas, renderer, mouse/keys, tabs |
 | `tools/lexterm.terminfo` | `xterm-lexterm` source; install with the script beside it |
@@ -170,6 +171,10 @@ Working and verified on this machine:
   uploads, image/placement ids, source/destination rectangles, pixel offsets,
   z order, cursor movement, delete/query; `kitten icat` displays through it.
   The renderer draws placements from `lexterm_gfx` in two z passes.
+- OSC 99 notifications: the VT queues raw commands; `lexterm_notify` parses
+  identifiers, chunked title/body, base64, icon, urgency and timeout and sends
+  them with `notify-send` (verified through the D-Bus Notify call). Actions,
+  click reports and liveness queries are not done yet.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
@@ -179,14 +184,16 @@ regional-indicator graphemes are not segmented; the kitty keyboard's base
 layout key is approximated and `report_text` covers ASCII only; the graphics
 protocol still lacks Unicode placeholders (U=1), animation (`a=f`), indexed
 colour (f=8/16), shared-memory/temp-file transmission, relative placements and
-images in scrollback; images do not yet move with scrolling; no variable-font
-axes, text sizing or notifications; erased cells use the default attribute.
+images in scrollback; images do not yet move with scrolling; OSC 99 has no
+actions/click reports/liveness and uses `notify-send` rather than a D-Bus
+client; no text sizing (OSC 66); no variable-font axes; erased cells use the
+default attribute.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: graphics Unicode placeholders/animation and scroll-aware
-placements; text sizing (OSC 66) and OSC 99 notifications; ASCII ligature
-shaping and bidi line layout; reflow and a performance pass against Kitty's
-benchmark; a bare-Xorg test.
+Next, in order: OSC 99 actions/reports through a real D-Bus client; graphics
+Unicode placeholders/animation and scroll-aware placements; text sizing
+(OSC 66); ASCII ligature shaping and bidi line layout; reflow and a
+performance pass against Kitty's benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
 
