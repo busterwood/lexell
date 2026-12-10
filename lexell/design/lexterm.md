@@ -21,8 +21,9 @@ Kitty's GPLv3 source.
 - **Scope:** one OS window, tabs, one terminal per tab. No splits, layouts,
   kittens, remote control or sessions in phase 0/1.
 - **Config:** YAML (`~/.config/lexterm/config.yaml`), not kitty.conf. The
-  loader is in `lexterm_config`; the main program applies font, padding,
-  colours/palette, shell, scrollback, tab bar and progress.
+  loader is in `lexterm_config`; the main program applies font file/family/
+  size/line height, padding, colours/palette, shell, scrollback, tab bar and
+  progress. See `tools/lexterm.example.yaml`.
 - **TERM:** the child gets `xterm-256color` by default so applications work
   without an install. `lexell/tools/install_lexterm_terminfo.sh` installs an
   `xterm-lexterm` entry; `LEXTERM_TERM=xterm-lexterm` selects it.

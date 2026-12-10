@@ -700,3 +700,28 @@ an update needs.
 Tests: `lib/tests/run/lxa_*.lxl` (the library runner), `cmd/lxa_gate.py`
 (killing and resuming), `cmd/lxa_ui_gate.py` (the screen in tmux, with
 `--png DIR` for screenshots).
+
+## lexterm
+
+`lexterm.lxl` is a GPU terminal in the style of Kitty, built on SDL3 +
+OpenGL. It has tabs, FreeType text (with the pure-Lexil `tui_ttf` fallback),
+scrollback, selection, clipboard/paste, SGR mouse reporting and a YAML
+`config.yaml`; the Kitty graphics, keyboard, text-sizing and notification
+protocols are the next block. The design and module contracts are in
+[../design/lexterm.md](../design/lexterm.md).
+
+Build and run it from the repository root:
+
+    ./lexell/tools/build_lexterm.sh
+    ./lexell/cmd/out/lexterm
+    ./lexell/tools/lexterm_smoke.sh          # both SDL drivers
+
+It needs SDL3, OpenGL and libfreetype at runtime. `tools/lexterm.example.yaml`
+is a commented `~/.config/lexterm/config.yaml`; `tools/lexterm.terminfo` and
+its installer provide `xterm-lexterm` (select it with
+`LEXTERM_TERM=xterm-lexterm`).
+
+Ctrl+Shift+T/W new/close tab, Ctrl+Tab / Ctrl+Shift+Tab switch, Ctrl+Plus/
+Minus/0 font size, Ctrl+Shift+A/C/V select all/copy/paste, Shift+PageUp/
+PageDown/Home/End scrollback, and the wheel scrolls (Shift+wheel when an
+application has mouse reporting on).
