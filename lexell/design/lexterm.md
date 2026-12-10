@@ -41,6 +41,7 @@ Kitty's GPLv3 source.
 | `lib/lexterm_font.lxl` | FreeType (default) and `tui_ttf` fallback, FontSet styles/fallbacks/colour emoji, metrics, cached glyphs |
 | `lib/lexterm_config.lxl` | YAML config loader, defaults, warnings and errors |
 | `lib/lexterm_shape.lxl` | HarfBuzz shaping of a UTF-8 run to glyph ids, clusters, advances and offsets |
+| `lib/lexterm_gfx.lxl` | Kitty graphics image store, transmissions, placements, delete/query |
 | `lib/tui_ttf.lxl` | existing TrueType parser/rasterizer; public glyph API and fallback |
 | `cmd/lexterm.lxl` | SDL3/OpenGL platform, event loop, glyph atlas, renderer, mouse/keys, tabs |
 | `tools/lexterm.terminfo` | `xterm-lexterm` source; install with the script beside it |
@@ -165,20 +166,27 @@ Working and verified on this machine:
   keys), 8 (all keys as escape codes) and 16 (ASCII text) emit `CSI u` with
   modifiers, press/repeat/release; legacy encoding is untouched when no flags
   are set. Push/pop/set/query work per screen.
+- Kitty graphics: direct and file transmission, PNG/RGB/RGBA, zlib, chunked
+  uploads, image/placement ids, source/destination rectangles, pixel offsets,
+  z order, cursor movement, delete/query; `kitten icat` displays through it.
+  The renderer draws placements from `lexterm_gfx` in two z passes.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
 Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
 ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
 regional-indicator graphemes are not segmented; the kitty keyboard's base
-layout key is approximated and `report_text` covers ASCII only; no
-variable-font axes; no Kitty graphics, text sizing or notification protocols
-yet; erased cells use the default attribute.
+layout key is approximated and `report_text` covers ASCII only; the graphics
+protocol still lacks Unicode placeholders (U=1), animation (`a=f`), indexed
+colour (f=8/16), shared-memory/temp-file transmission, relative placements and
+images in scrollback; images do not yet move with scrolling; no variable-font
+axes, text sizing or notifications; erased cells use the default attribute.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: the Kitty graphics protocol; ASCII ligature shaping and bidi
-line layout; text sizing, notifications and progress badges; reflow and a
-performance pass against Kitty's benchmark; a bare-Xorg test.
+Next, in order: graphics Unicode placeholders/animation and scroll-aware
+placements; text sizing (OSC 66) and OSC 99 notifications; ASCII ligature
+shaping and bidi line layout; reflow and a performance pass against Kitty's
+benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
 

@@ -1,0 +1,396 @@
+// lexterm_gfx: the Kitty graphics protocol's image store and placements,
+// independent of the terminal grid. The VT collects APC payloads; the main
+// loop splits each into <control>;<base64 data> and calls command(). The
+// renderer reads placements()/image() and draws textures.
+//
+// Phase 1 supports direct/file/shared-memory transmission, PNG/RGB/RGBA,
+// zlib, chunked uploads, image and placement ids, source/destination
+// rectangles, pixel offsets, z order, cursor movement and delete/query.
+// Animation (a=f/a), Unicode placeholders (U=1) and indexed-colour images
+// (f=8/16) are rejected with EUNSUPPORTED until their renderer model exists.
+import "base64"
+import "fs"
+import "io"
+import "strings"
+import "tui_gfx"
+import "zlib"
+
+pub type GImage = record {
+    pub id: int
+    pub w: int
+    pub h: int
+    pub rgba: []byte
+}
+
+pub type Placement = record {
+    pub image: int
+    pub id: int
+    pub x: int
+    pub y: int
+    pub cols: int
+    pub rows: int
+    pub sx: int
+    pub sy: int
+    pub sw: int
+    pub sh: int
+    pub ox: int
+    pub oy: int
+    pub z: int
+}
+
+pub type Context = value record {
+    pub cols: int
+    pub rows: int
+    pub cursorX: int
+    pub cursorY: int
+    pub cellW: int
+    pub cellH: int
+}
+
+pub type Gfx = record {
+    images: FastMap[int, GImage]
+    places: []Placement
+    nextId: int
+    chunkCtl: str
+    chunkData: str
+    chunkActive: bool
+    movedCols: int
+    movedRows: int
+}
+
+const MAX_IMAGE_BYTES = 64 * 1024 * 1024
+const MAX_PLACEMENTS = 65536
+
+pub fn newGfx(): Gfx {
+    return Gfx{images: newFastMap[int, GImage](), places: [], nextId: 1,
+               chunkCtl: "", chunkData: "", chunkActive: false,
+               movedCols: 0, movedRows: 0}
+}
+
+pub fn (g: &Gfx) placements(): &[]Placement { return &g.places }
+pub fn (g: &Gfx) image(id: int): Option[GImage] { return g.images.get(&id) }
+pub fn (g: &Gfx) imageCount(): int { return g.images.size() }
+pub fn (g: &Gfx) cursorMoved(): bool { return g.movedCols != 0 || g.movedRows != 0 }
+pub fn (g: &Gfx) moveCols(): int { return g.movedCols }
+pub fn (g: &Gfx) moveRows(): int { return g.movedRows }
+pub fn (g: mut &Gfx) clear() {
+    g.images.clear()
+    g.places = []
+    g.chunkCtl = ""
+    g.chunkData = ""
+    g.chunkActive = false
+    g.movedCols = 0
+    g.movedRows = 0
+}
+pub fn (g: mut &Gfx) clearMove() { g.movedCols = 0; g.movedRows = 0 }
+
+fn field(m: &FastMap[str, str], k: &str): Option[str] {
+    return m.get(&k.clone())
+}
+
+fn num(m: &FastMap[str, str], k: &str, def: int): int {
+    return match field(m, k) {
+        Some(s) { strings.parseInt(&s).unwrapOr(def) }
+        None { def }
+    }
+}
+
+fn strField(m: &FastMap[str, str], k: &str, def: &str): str {
+    return match field(m, k) {
+        Some(s) { s }
+        None { def.clone() }
+    }
+}
+
+fn parseCtl(ctl: &str): FastMap[str, str] {
+    var m = newFastMap[str, str]()
+    for part in strings.split(ctl, ",") {
+        let eq = strings.indexOf(part, "=", 0)
+        if eq > 0 {
+            m.put(part[0..eq].clone(), part[eq + 1..].clone())
+        }
+    }
+    return m
+}
+
+fn reply(id: int, q: int, msg: &str): str {
+    if q == 1 && msg == "OK" { return "" }
+    if q == 2 && msg != "OK" { return "" }
+    return "\x1b_Gi=" + id.toStr() + ";" + msg + "\x1b\\"
+}
+
+fn fail(g: &Gfx, id: int, q: int, msg: &str): str {
+    return reply(id, q, "E" + msg)
+}
+
+fn decodeData(payload: &[]byte): Result[str, str] {
+    let txt = strFromBytes(payload)
+    return match base64.decodeLenient(&txt) {
+        Ok(s) { Ok(s) }
+        Err(e) { Err("EINVAL:base64 " + e) }
+    }
+}
+
+fn imageFromRaw(m: &FastMap[str, str], raw: &str): Result[GImage, str] {
+    let f = num(m, "f", 32)
+    if f == 100 {
+        return match tui_gfx.decodePng(&strToBytes(raw)) {
+            Ok(img) { Ok(GImage{id: 0, w: img.w, h: img.h, rgba: img.rgba.clone()}) }
+            Err(e) { Err("EINVAL:png " + e) }
+        }
+    }
+    if f == 8 || f == 16 { return Err("EUNSUPPORTED:indexed colour") }
+    let w = num(m, "s", 0)
+    let h = num(m, "v", 0)
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 { return Err("EINVAL:size") }
+    let need = w * h * (if f == 24 { 3 } else { 4 })
+    if len(raw) < need { return Err("EINVAL:short pixel data") }
+    if need > MAX_IMAGE_BYTES { return Err("E2BIG") }
+    let rb = strToBytes(raw)
+    if f == 24 {
+        var rgba = array(w * h * 4, byte(255))
+        for i in 0..(w * h) {
+            rgba[i * 4] = rb[i * 3]
+            rgba[i * 4 + 1] = rb[i * 3 + 1]
+            rgba[i * 4 + 2] = rb[i * 3 + 2]
+        }
+        return Ok(GImage{id: 0, w: w, h: h, rgba: rgba})
+    }
+    if f != 32 { return Err("EINVAL:format") }
+    var out = array(need, byte(0))
+    for i in 0..need { out[i] = rb[i] }
+    return Ok(GImage{id: 0, w: w, h: h, rgba: out})
+}
+
+fn transmit(g: mut &Gfx, m: &FastMap[str, str], payload: &[]byte, ctx: Context, q: int): Result[int, str] {
+    var raw = try decodeData(payload)
+    let medium = strField(m, "t", "d")
+    if medium == "f" {
+        raw = try readFile(&raw, num(m, "O", 0), num(m, "S", 0))
+    } else if medium != "d" {
+        return Err("EUNSUPPORTED:transmission " + medium)
+    }
+    if strField(m, "o", "") == "z" {
+        if len(raw) > MAX_IMAGE_BYTES { return Err("E2BIG") }
+        raw = match zlib.decompressMax(&raw, MAX_IMAGE_BYTES) {
+            Ok(s) { s }
+            Err(e) { return Err("EINVAL:zlib " + e.toStr()) }
+        }
+    }
+    var img = try imageFromRaw(m, &raw)
+    var id = num(m, "i", 0)
+    let number = num(m, "I", 0)
+    if number > 0 {
+        id = g.nextId
+        g.nextId += 1
+    } else if id == 0 {
+        id = g.nextId
+        g.nextId += 1
+    }
+    img.id = id
+    g.images.put(id, img)
+    return Ok(id)
+}
+
+fn placementWidth(p: &Placement): int { return if p.cols > 0 { p.cols } else { 1 } }
+fn placementHeight(p: &Placement): int { return if p.rows > 0 { p.rows } else { 1 } }
+
+fn place(g: mut &Gfx, m: &FastMap[str, str], img: &GImage, ctx: Context, q: int): Result[Placement, str] {
+    let c = num(m, "c", 0)
+    let r = num(m, "r", 0)
+    var cols = c
+    var rows = r
+    if cols <= 0 && rows <= 0 {
+        if ctx.cellW > 0 && ctx.cellH > 0 {
+            cols = (img.w + ctx.cellW - 1) / ctx.cellW
+            rows = (img.h + ctx.cellH - 1) / ctx.cellH
+        }
+        if cols <= 0 { cols = 1 }
+        if rows <= 0 { rows = 1 }
+    } else if cols <= 0 {
+        let ih = if rows > 0 { rows * ctx.cellH } else { img.h }
+        cols = (img.w * ih / (if img.h > 0 { img.h } else { 1 }) + ctx.cellW - 1) / ctx.cellW
+        if cols <= 0 { cols = 1 }
+    } else if rows <= 0 {
+        let iw = cols * ctx.cellW
+        rows = (img.h * iw / (if img.w > 0 { img.w } else { 1 }) + ctx.cellH - 1) / ctx.cellH
+        if rows <= 0 { rows = 1 }
+    }
+    if len(g.places) >= MAX_PLACEMENTS { return Err("E2BIG:placements") }
+    let p = Placement{
+        image: img.id, id: num(m, "p", 0),
+        x: ctx.cursorX, y: ctx.cursorY, cols: cols, rows: rows,
+        sx: num(m, "x", 0), sy: num(m, "y", 0),
+        sw: num(m, "w", img.w), sh: num(m, "h", img.h),
+        ox: num(m, "X", 0), oy: num(m, "Y", 0), z: num(m, "z", 0)
+    }
+    var replaced = false
+    if p.id > 0 {
+        for i in 0..len(g.places) {
+            if g.places[i].image == p.image && g.places[i].id == p.id {
+                g.places[i] = p.clone()
+                replaced = true
+                break
+            }
+        }
+    }
+    if !replaced { append(mut &g.places, p.clone()) }
+    if num(m, "C", 0) != 1 {
+        g.movedCols = cols
+        g.movedRows = rows
+    }
+    return Ok(p)
+}
+
+fn removeWhere(g: mut &Gfx, ok: &fn(&Placement): bool, freeImages: bool) {
+    var keep: []Placement = []
+    var touched: FastMap[int, bool] = newFastMap[int, bool]()
+    for p in &g.places {
+        if ok(p) {
+            touched.put(p.image, true)
+        } else {
+            append(mut &keep, p.clone())
+        }
+    }
+    g.places = keep
+    if freeImages {
+        for id in touched.keys() {
+            var keepIt = false
+            for p in &g.places { if p.image == id { keepIt = true } }
+            if !keepIt { let _old = g.images.remove(&id) }
+        }
+    }
+}
+
+fn del(g: mut &Gfx, m: &FastMap[str, str], ctx: Context) {
+    let what = strField(m, "d", "")
+    let capital = what == "A" || what == "I" || what == "P" || what == "C" ||
+                  what == "X" || what == "Y" || what == "Z" || what == "R" || what == "N"
+    if what == "" || what == "a" || what == "A" {
+        g.places = []
+        if capital { g.images.clear() }
+        return
+    }
+    if what == "i" || what == "I" {
+        let id = num(m, "i", 0)
+        let pid = num(m, "p", 0)
+        removeWhere(g, fn(p: &Placement): bool { return p.image == id && (pid == 0 || p.id == pid) }, capital)
+        if capital { let _old = g.images.remove(&id) }
+        return
+    }
+    if what == "p" || what == "P" {
+        let pid = num(m, "p", 0)
+        removeWhere(g, fn(p: &Placement): bool { return p.id == pid }, capital)
+        return
+    }
+    if what == "c" || what == "C" {
+        removeWhere(g, fn(p: &Placement): bool { return p.x == ctx.cursorX && p.y == ctx.cursorY }, capital)
+        return
+    }
+    if what == "x" || what == "X" {
+        let x = num(m, "x", 0)
+        removeWhere(g, fn(p: &Placement): bool { return p.x <= x && x < p.x + p.cols }, capital)
+        return
+    }
+    if what == "y" || what == "Y" {
+        let y = num(m, "y", 0)
+        removeWhere(g, fn(p: &Placement): bool { return p.y <= y && y < p.y + p.rows }, capital)
+        return
+    }
+    if what == "z" || what == "Z" {
+        let z = num(m, "z", 0)
+        removeWhere(g, fn(p: &Placement): bool { return p.z == z }, capital)
+        return
+    }
+    if what == "r" || what == "R" {
+        let lo = num(m, "x", 0)
+        let hi = num(m, "y", 0)
+        removeWhere(g, fn(p: &Placement): bool { return lo <= p.image && p.image <= hi }, capital)
+    }
+}
+
+fn readFile(path: &str, off: int, size: int): Result[str, str] {
+    if !fs.exists(path) { return Err("EBADF") }
+    let data = match io.read(path) {
+        Ok(s) { s }
+        Err(_) { return Err("EBADF") }
+    }
+    if off < 0 || off > len(data) { return Err("EINVAL") }
+    let end = if size > 0 && off + size < len(data) { off + size } else { len(data) }
+    return Ok(data[off..end].clone())
+}
+
+pub fn (g: mut &Gfx) command(ctl: &str, payload: &[]byte, ctx: Context): str {
+    var c: str = ctl.clone()
+    var data: []byte = payload.clone()
+    var assembled: str = ""
+    var wasChunk = false
+    if g.chunkActive {
+        wasChunk = true
+        g.chunkData += strFromBytes(payload)
+        if len(g.chunkData) > MAX_IMAGE_BYTES { g.chunkActive = false; g.chunkData = ""; return "" }
+        let m0 = parseCtl(ctl)
+        if num(&m0, "m", 0) != 0 { return "" }
+        c = g.chunkCtl.clone()
+        assembled = g.chunkData.clone()
+        data = strToBytes(&assembled)
+        g.chunkActive = false
+        g.chunkData = ""
+        g.chunkCtl = ""
+    }
+    var m = parseCtl(&c)
+    let q = num(&m, "q", 0)
+    if !wasChunk && num(&m, "m", 0) != 0 {
+        g.chunkCtl = c.clone()
+        g.chunkData = strFromBytes(&data)
+        g.chunkActive = true
+        return ""
+    }
+    let action = strField(&m, "a", "t")
+    if action == "q" {
+        let id = num(&m, "i", 0)
+        let medium = strField(&m, "t", "d")
+        if medium == "t" || medium == "s" { return fail(g, id, q, "UNSUPPORTED:transmission") }
+        let f = num(&m, "f", 32)
+        if f == 8 || f == 16 { return fail(g, id, q, "UNSUPPORTED:indexed") }
+        if num(&m, "U", 0) != 0 { return fail(g, id, q, "UNSUPPORTED:placeholders") }
+        if num(&m, "e", 0) == 0 { return reply(id, q, "OK") }
+        return "\x1b_Gi=" + id.toStr() + ",e=T;OK\x1b\\"
+    }
+    if action == "f" || action == "a" { return fail(g, num(&m, "i", 0), q, "UNSUPPORTED:animation") }
+    if action == "d" {
+        del(g, &m, ctx)
+        return reply(0, q, "OK")
+    }
+    if action == "p" {
+        let id = num(&m, "i", 0)
+        match g.images.get(&id) {
+            Some(img) {
+                match place(g, &m, img, ctx, q) {
+                    Ok(p) { return reply(id, q, "OK") }
+                    Err(e) { return fail(g, id, q, e) }
+                }
+            }
+            None { return fail(g, id, q, "ENOENT") }
+        }
+    }
+    if action == "T" || action == "t" {
+        let id = match transmit(g, &m, &data, ctx, q) {
+            Ok(v) { v }
+            Err(e) { return fail(g, num(&m, "i", 0), q, e) }
+        }
+        if action == "T" {
+            match g.images.get(&id) {
+                Some(img) {
+                    match place(g, &m, img, ctx, q) {
+                        Ok(_) { return reply(id, q, "OK") }
+                        Err(e) { return fail(g, id, q, e) }
+                    }
+                }
+                None { return fail(g, id, q, "ENOENT") }
+            }
+        }
+        return reply(id, q, "OK")
+    }
+    return fail(g, num(&m, "i", 0), q, "EINVAL:action")
+}
