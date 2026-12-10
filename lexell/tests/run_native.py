@@ -120,8 +120,9 @@ def one(path, lxlc):
     with tempfile.TemporaryDirectory(prefix='lxlnat_') as tmp:
         cexe = os.path.join(tmp, 'c.out')
         nexe = os.path.join(tmp, 'n.out')
+        cflags = ('-O0',) if os.path.basename(path).startswith('lxa_') else ()
         try:
-            rc, out, err = cbuild.build_lxl(path, cexe, lxlc=lxlc, timeout=90, cwd=tmp, backend='c')
+            rc, out, err = cbuild.build_lxl(path, cexe, cflags=cflags, lxlc=lxlc, timeout=180, cwd=tmp, backend='c')
         except subprocess.TimeoutExpired:
             return rel, 'differ', 'C build timeout'
         if rc != 0:

@@ -100,6 +100,8 @@ pub type AppMsg = closed {
     BtwDelta { gen: int; chunk: str }
     BtwDone { gen: int; text: str; err: str }
     BtwClosed { gen: int; question: str; answer: str }
+    CycleCap(str)
+    CapsOptions([]w.SelectOption)
 }
 
 type AcpModelCache = record {
@@ -205,6 +207,11 @@ pub type App = record {
     acpModels: []AcpModelCache
     inlineDiagCache: FastMap[str, InlineDiagGfx]
     inlineKittyPlaced: FastMap[int, str]
+    termFocused: bool
+    uiPrefs: lxa_config.UiConf
+    placedHeadings: []str
+    lastProgressSeq: str
+    pendingControl: str
 }
 
 const INLINE_KITTY_BASE = 4300
@@ -241,6 +248,8 @@ fn commands(): [][]str {
     ["redo", "", "put back what /undo took away"], ["timeline", "", "your prompts: go back to before any of them"],
     ["details", "", "switch the summary and detailed view"], ["theme", "[NAME]", "choose or switch the colour theme"],
     ["visuals", "[off|some|lots]", "set how often the assistant includes diagrams"],
+    ["caps", "", "inspect terminal capabilities and toggle modern terminal features"],
+    ["notify", "[off|unfocused|always]", "configure desktop notifications when turns finish"],
     ["grid", "", "browse query results in a full-screen cell grid"],
     ["diagram", "[graphic|unicode|source]", "view Mermaid diagrams in full screen (Alt+D)"],
     ["image", "", "view images and screenshots in full screen (Alt+I)"],
@@ -329,7 +338,10 @@ pub fn newApp(rt: &lxa_agent.Runtime, session: int, main: int, th: &tui.Theme, c
         btwGen: 0, btwOpen: false, btwPending: false, btwQuestion: "", btwAnswer: "", btwModel: "",
         savedTheme: th.name.clone(),
         mcpOpen: false, acpModels: [],
-        inlineDiagCache: newFastMap(), inlineKittyPlaced: newFastMap()}
+        inlineDiagCache: newFastMap(), inlineKittyPlaced: newFastMap(),
+        termFocused: true, uiPrefs: lxa_config.noUiConf(),
+        placedHeadings: [], lastProgressSeq: "", pendingControl: ""}
+    a.loadUiPrefs()
     let cfg = a.rt.config()
     if session == 0 && cfg.ui.view == "detailed" { a.tr.setView(lxa_view.DETAILED) }
     if (len(cfg.ui.theme) > 0 || len(cfg.ui.mode) > 0) && a.th.name != cfg.ui.theme && cfg.hasTheme(&cfg.ui.theme) {
@@ -337,7 +349,7 @@ pub fn newApp(rt: &lxa_agent.Runtime, session: int, main: int, th: &tui.Theme, c
         a.savedTheme = a.th.name.clone()
     }
     a.tr.setMedia(&Some(a.st.share()), &a.root)
-    a.tr.setCaps(a.termCaps)
+    a.syncEffectiveCaps()
     a.loadHistory()
     if session != 0 { let _c = a.load() }
     a.refreshModel()
@@ -362,7 +374,7 @@ pub fn (a: mut &App) load(): tea.Cmd[AppMsg] {
     let view = if saved == "detailed" || (len(saved) == 0 && defView == "detailed") { lxa_view.DETAILED } else { lxa_view.SUMMARY }
     a.tr = lxa_view.newTranscript(&a.th, a.agentColor(a.focus), view)
     a.tr.setMedia(&Some(a.st.share()), &a.root)
-    a.tr.setCaps(a.termCaps)
+    a.syncEffectiveCaps()
     let agent = a.focus
     let es = a.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
         return lxa_store.rangeEntries(db, agent, 0, 1 << 60)
@@ -416,7 +428,7 @@ pub fn (a: mut &App) openSession(id: int): tea.Cmd[AppMsg] {
     } else {
         a.tr = lxa_view.newTranscript(&a.th, a.th.primary, a.tr.view)
         a.tr.setMedia(&Some(a.st.share()), &a.root)
-    a.tr.setCaps(a.termCaps)
+        a.syncEffectiveCaps()
         a.view = ts.newScrollView()
         a.windowTitle = "lxa"
     }
@@ -606,6 +618,8 @@ pub fn (a: mut &App) stepEvents(es: &[]lxa_core.Event): tea.Cmd[AppMsg] {
     }
     if sync { a.sync() }
     a.showPendingAsk()
+    a.queueProgressUpdate()
+    if len(a.pendingControl) > 0 { append(mut &cmds, tea.Cmd.Control(replace(mut &a.pendingControl, ""))) }
     return tea.batch(cmds)
 }
 
@@ -646,6 +660,10 @@ fn (a: mut &App) onEvent(e: &lxa_core.Event): tea.Cmd[AppMsg] {
             a.states.put(agent, now)
             if (now == 1 || now == 2) && !(was == 1 || was == 2) { a.startedAt.put(agent, a.now) }
             if !(now == 1 || now == 2) && (was == 1 || was == 2) {
+                if (agent == a.focus || agent == a.main) && now != 5 {
+                    let started = if agent == a.focus && a.turnStart >= 0 { a.turnStart } else { a.startedAt.getOr(&agent, a.now) }
+                    a.maybeNotifyTurnDone(now == 4, a.now - started)
+                }
                 a.doneAt.put(agent, a.now)
                 a.resetAgentActivity(agent, "")
             }
@@ -710,6 +728,7 @@ fn (a: mut &App) onEvent(e: &lxa_core.Event): tea.Cmd[AppMsg] {
         lxa_core.Event.AskPermission(agent, ask, tool, detail) {
             append(mut &a.asks, Ask{id: ask, agent: agent, tool: tool.clone(), detail: detail.clone()})
             a.setAgentActivity(agent, "Waiting for your answer")
+            a.maybeNotifyAsk(&tool, &detail)
             if a.modals.isEmpty() { a.openAsk() }
         }
         lxa_core.Event.AgentStarted(agent, parent, label) {
@@ -905,7 +924,10 @@ fn (a: mut &App) onInput1(input: &term.Input): tea.Cmd[AppMsg] {
                 return tea.Cmd.None
             }
         }
-        term.Input.Focus(_) { return tea.Cmd.None }
+        term.Input.Focus(focused) {
+            a.termFocused = focused
+            return tea.Cmd.None
+        }
         term.Input.Mouse(m) {
             if !a.prompt.isSearching() {
                 match a.completionInput(input) {
@@ -1100,9 +1122,14 @@ fn (a: &App) startRunnerCmd(): tea.Cmd[AppMsg] {
 fn (a: mut &App) beginQuit(): tea.Cmd[AppMsg] {
     if a.stopping { return tea.Cmd.None }
     a.stopping = true
-    if a.session == 0 { return tea.Cmd.Quit(exitLine("", 0)) }
+    var clearProg = tea.Cmd[AppMsg].None
+    if len(a.lastProgressSeq) > 0 {
+        a.lastProgressSeq = ""
+        clearProg = tea.Cmd[AppMsg].Control(term.progressBar(0, 0))
+    }
+    if a.session == 0 { return tea.batch([clearProg, tea.Cmd[AppMsg].Quit(exitLine("", 0))]) }
     a.rt.shutdown()
-    return tea.Cmd.None
+    return clearProg
 }
 
 fn (a: mut &App) beginSwitch(id: int): tea.Cmd[AppMsg] {
@@ -1253,6 +1280,10 @@ fn (a: mut &App) runCommand(text: &str): CmdOutcome {
         if len(rest) == 0 { a.openThemes() } else { a.setThemeByName(&rest) }
     } else if name == "/visuals" {
         if len(rest) == 0 { a.openVisuals() } else { a.setVisualsMode(&rest) }
+    } else if name == "/caps" || name == "/terminal" {
+        a.openCaps()
+    } else if name == "/notify" {
+        if len(rest) == 0 { a.openCaps() } else { a.setNotifyMode(&rest) }
     } else if name == "/grid" {
         a.openGrid("")
     } else if name == "/diagram" || name == "/diagrams" {
@@ -1874,6 +1905,270 @@ fn (a: mut &App) openVisuals() {
         return tea.ModalAction.CloseEmit(AppMsg.RunCmd("/visuals " + v))
     })
     a.modals.push(m)
+}
+
+fn (a: mut &App) loadUiPrefs() {
+    a.uiPrefs.underlineStyles = a.st.setting("ui", "underline_styles").unwrapOr(None).unwrapOr("")
+    a.uiPrefs.headingScale = a.st.setting("ui", "heading_scale").unwrapOr(None).unwrapOr("")
+    a.uiPrefs.progressBar = a.st.setting("ui", "progress_bar").unwrapOr(None).unwrapOr("")
+    a.uiPrefs.hyperlinks = a.st.setting("ui", "hyperlinks").unwrapOr(None).unwrapOr("")
+    a.uiPrefs.notify = a.st.setting("ui", "notify").unwrapOr(None).unwrapOr("")
+    a.uiPrefs.notifyProto = a.st.setting("ui", "notify_protocol").unwrapOr(None).unwrapOr("")
+}
+
+pub fn (a: &App) effectiveUi(): lxa_config.UiConf {
+    var u = a.rt.config().ui.clone()
+    if len(u.underlineStyles) == 0 { u.underlineStyles = a.uiPrefs.underlineStyles.clone() }
+    if len(u.headingScale) == 0 { u.headingScale = a.uiPrefs.headingScale.clone() }
+    if len(u.progressBar) == 0 { u.progressBar = a.uiPrefs.progressBar.clone() }
+    if len(u.hyperlinks) == 0 { u.hyperlinks = a.uiPrefs.hyperlinks.clone() }
+    if len(u.notify) == 0 { u.notify = a.uiPrefs.notify.clone() }
+    if len(u.notifyProto) == 0 { u.notifyProto = a.uiPrefs.notifyProto.clone() }
+    if u.notifyMinSeconds < 0 { u.notifyMinSeconds = a.uiPrefs.notifyMinSeconds }
+    return u
+}
+
+pub fn (a: &App) effectiveCaps(): term.Caps { return a.effectiveUi().resolveCaps(a.termCaps) }
+
+pub fn (a: mut &App) syncEffectiveCaps() { a.tr.setCaps(a.effectiveCaps()) }
+
+pub fn (a: &App) shouldNotifyNow(): bool {
+    let u = a.effectiveUi()
+    let eff = u.resolveCaps(a.termCaps)
+    if eff.notify == term.NotifyProto.None { return false }
+    let mode = u.effectiveNotify()
+    return mode == "always" || (mode == "unfocused" && !a.termFocused)
+}
+
+fn (a: mut &App) maybeNotifyTurnDone(failed: bool, durMs: int) {
+    let minMs = a.effectiveUi().effectiveNotifyMinSeconds() * 1000
+    if durMs < minMs || !a.shouldNotifyNow() { return }
+    let title = if len(a.title) > 0 { "lxa · " + a.title } else { "lxa".clone() }
+    let secs = durMs / 1000
+    let body = if failed { "Turn failed" } else { $"Finished in {secs}s" }
+    a.pendingControl += term.notify(a.effectiveCaps().notify, &title, &body)
+}
+
+fn (a: mut &App) maybeNotifyAsk(tool: &str, detail: &str) {
+    if !a.shouldNotifyNow() { return }
+    let body = if len(detail) > 0 { tool + ": " + detail } else { tool.clone() }
+    a.pendingControl += term.notify(a.effectiveCaps().notify, "lxa · Approval needed", &body)
+}
+
+pub fn (a: mut &App) queueProgressUpdate() {
+    let eff = a.effectiveCaps()
+    if !eff.progressBar {
+        if len(a.lastProgressSeq) > 0 {
+            a.pendingControl += term.progressBar(0, 0)
+            a.lastProgressSeq = ""
+        }
+        return
+    }
+    var state = 0
+    var pct = 0
+    if a.focusBusy() && !a.stopping {
+        if len(a.asks) > 0 {
+            state = 4
+        } else {
+            let p = a.tr.planProgressPct()
+            if p >= 0 {
+                state = 1
+                pct = p
+            } else {
+                state = 3
+            }
+        }
+    }
+    let seq = term.progressBar(state, pct)
+    if state == 0 && len(a.lastProgressSeq) == 0 { return }
+    if seq == a.lastProgressSeq { return }
+    a.lastProgressSeq = if state == 0 { "" } else { seq.clone() }
+    a.pendingControl += seq
+}
+
+fn (a: mut &App) setNotifyMode(modeIn: &str) {
+    let m = strings.toLowerAscii(strings.trim(modeIn))
+    if m != "off" && m != "unfocused" && m != "always" {
+        a.toastMsg(&("unknown notify mode '" + m + "' (use off, unfocused, or always)"), w.ToastKind.Error)
+        return
+    }
+    a.uiPrefs.notify = m.clone()
+    let _s = a.st.setSetting("ui", "notify", &m)
+    a.syncEffectiveCaps()
+    let proto = a.effectiveCaps().notify.label()
+    a.toastMsg(&$"notifications: {m} ({proto})", w.ToastKind.Success)
+}
+
+fn nextTri(cur: &str): str {
+    if len(cur) == 0 || cur == "auto" { return "on".clone() }
+    if cur == "on" { return "off".clone() }
+    return "auto".clone()
+}
+
+fn nextNotifyMode(cur: &str): str {
+    if len(cur) == 0 || cur == "unfocused" { return "always".clone() }
+    if cur == "always" { return "off".clone() }
+    return "unfocused".clone()
+}
+
+fn nextNotifyProto(cur: &str): str {
+    if len(cur) == 0 || cur == "auto" { return "osc99".clone() }
+    if cur == "osc99" { return "osc777".clone() }
+    if cur == "osc777" { return "osc9".clone() }
+    return "auto".clone()
+}
+
+fn triLabel(setting: &str, detected: bool): str {
+    let eff = lxa_config.resolveFeature(setting, detected)
+    let mode = if len(setting) > 0 { setting.clone() } else { "auto".clone() }
+    return (if eff { "on" } else { "off" }) + " (" + mode + ")"
+}
+
+fn (a: &App) buildCapsOptions(): []w.SelectOption {
+    let u = a.effectiveUi()
+    let det = a.termCaps
+    let eff = u.resolveCaps(det)
+    let cellSz = if det.cellW > 0 && det.cellH > 0 { $"{det.cellW}x{det.cellH}px" } else { "unknown".clone() }
+    var opts: []w.SelectOption = []
+
+    var gOpt = w.option(&$"Graphics protocol: {det.bestProto().label()} ({cellSz})", "info:graphics")
+    gOpt.category = "Detected"
+    gOpt.footer = det.bestProto().label()
+    append(mut &opts, gOpt)
+
+    var o1 = w.option("Large headings (OSC 66 text sizing)", "heading_scale")
+    o1.category = "Toggle (Enter cycles auto / on / off)"
+    o1.description = if det.textSizing { "detected via CPR probe" } else { "not detected on this terminal" }
+    o1.footer = triLabel(&u.headingScale, det.textSizing)
+    append(mut &opts, o1)
+
+    var o2 = w.option("Underline styles & colors (SGR 4:x, 58)", "underline_styles")
+    o2.category = "Toggle (Enter cycles auto / on / off)"
+    o2.description = if det.underlineStyles { "detected (Smulx / profile)" } else { "fallback: standard underline" }
+    o2.footer = triLabel(&u.underlineStyles, det.underlineStyles)
+    append(mut &opts, o2)
+
+    var o3 = w.option("Tab / taskbar progress bar (OSC 9;4)", "progress_bar")
+    o3.category = "Toggle (Enter cycles auto / on / off)"
+    o3.description = if det.progressBar { "detected (profile)" } else { "disabled (unsupported or Kitty)" }
+    o3.footer = triLabel(&u.progressBar, det.progressBar)
+    append(mut &opts, o3)
+
+    var o4 = w.option("Clickable hyperlinks (OSC 8)", "hyperlinks")
+    o4.category = "Toggle (Enter cycles auto / on / off)"
+    o4.description = if det.hyperlinks { "detected (profile)" } else { "not detected" }
+    o4.footer = triLabel(&u.hyperlinks, det.hyperlinks)
+    append(mut &opts, o4)
+
+    var o5 = w.option("Desktop notifications", "notify")
+    o5.category = "Notifications"
+    o5.description = $"when turn >= {u.effectiveNotifyMinSeconds()}s or ask awaits ({eff.notify.label()})"
+    o5.footer = u.effectiveNotify()
+    append(mut &opts, o5)
+
+    var o6 = w.option("Notification protocol", "notify_protocol")
+    o6.category = "Notifications"
+    o6.description = $"detected: {det.notify.label()}"
+    o6.footer = if len(u.notifyProto) > 0 { u.notifyProto.clone() } else { "auto".clone() }
+    append(mut &opts, o6)
+
+    return opts
+}
+
+fn (a: mut &App) cycleCap(key: &str) {
+    if key == "info:graphics" { return }
+    let cfg = a.rt.config().ui
+    let cur = a.effectiveUi()
+    var nextVal = ""
+    if key == "heading_scale" {
+        if len(cfg.headingScale) > 0 { a.toastMsg("pinned in config.yaml (ui.heading_scale)", w.ToastKind.Info); return }
+        nextVal = nextTri(&cur.headingScale)
+        a.uiPrefs.headingScale = nextVal.clone()
+    } else if key == "underline_styles" {
+        if len(cfg.underlineStyles) > 0 { a.toastMsg("pinned in config.yaml (ui.underline_styles)", w.ToastKind.Info); return }
+        nextVal = nextTri(&cur.underlineStyles)
+        a.uiPrefs.underlineStyles = nextVal.clone()
+    } else if key == "progress_bar" {
+        if len(cfg.progressBar) > 0 { a.toastMsg("pinned in config.yaml (ui.progress_bar)", w.ToastKind.Info); return }
+        nextVal = nextTri(&cur.progressBar)
+        a.uiPrefs.progressBar = nextVal.clone()
+    } else if key == "hyperlinks" {
+        if len(cfg.hyperlinks) > 0 { a.toastMsg("pinned in config.yaml (ui.hyperlinks)", w.ToastKind.Info); return }
+        nextVal = nextTri(&cur.hyperlinks)
+        a.uiPrefs.hyperlinks = nextVal.clone()
+    } else if key == "notify" {
+        if len(cfg.notify) > 0 { a.toastMsg("pinned in config.yaml (ui.notify)", w.ToastKind.Info); return }
+        nextVal = nextNotifyMode(&cur.notify)
+        a.uiPrefs.notify = nextVal.clone()
+    } else if key == "notify_protocol" {
+        if len(cfg.notifyProto) > 0 { a.toastMsg("pinned in config.yaml (ui.notify_protocol)", w.ToastKind.Info); return }
+        nextVal = nextNotifyProto(&cur.notifyProto)
+        a.uiPrefs.notifyProto = nextVal.clone()
+    } else {
+        return
+    }
+    let _s = a.st.setSetting("ui", key, &nextVal)
+    a.syncEffectiveCaps()
+    a.queueProgressUpdate()
+    let cmsg = AppMsg.CapsOptions(a.buildCapsOptions())
+    let _em = a.modals.onMsg(&cmsg)
+}
+
+type CapsModal = record {
+    select: w.Select
+    dialog: w.Dialog
+    maxRows: int
+    closeOnBackdrop: bool
+}
+
+pub fn (m: mut &CapsModal) onInput(input: &term.Input, area: tui.Rect): tea.ModalAction[AppMsg] {
+    match input {
+        term.Input.Press(k) {
+            if k.code == term.Code.Char && k.ch == 32 && k.mods == 0 && len(m.select.filter.value()) == 0 {
+                let v = m.select.value()
+                if len(v) > 0 { return tea.ModalAction.Emit(AppMsg.CycleCap(v)) }
+            }
+        }
+        term.Input.Mouse(ms) {
+            if m.closeOnBackdrop && ms.kind == term.MouseKind.Press {
+                let hit = m.dialog.hit(area, m.select.height(m.maxRows), ms.x, ms.y)
+                if hit == w.Hit.Backdrop || hit == w.Hit.Close { return tea.ModalAction.Close }
+            }
+        }
+        else {}
+    }
+    return match m.select.update(input) {
+        w.SelectEvent.Closed { tea.ModalAction.Close }
+        w.SelectEvent.Chosen(v) { tea.ModalAction.Emit(AppMsg.CycleCap(v)) }
+        else { tea.ModalAction.Keep }
+    }
+}
+
+pub fn (m: mut &CapsModal) onMsg(msg: &AppMsg): tea.ModalAction[AppMsg] {
+    match msg {
+        AppMsg.CapsOptions(opts) {
+            let cur = m.select.value()
+            m.select.options = opts.clone()
+            m.select.refilter(false)
+            if len(cur) > 0 { m.select.selectValue(&cur) }
+        }
+        else {}
+    }
+    return tea.ModalAction.Keep
+}
+
+pub fn (m: mut &CapsModal) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: int) {
+    let bodyH = m.select.height(m.maxRows)
+    let body = m.dialog.draw(scr, th, bodyH)
+    m.select.draw(scr, body, th, th.solidBg(th.backgroundPanel))
+}
+
+fn (a: mut &App) openCaps() {
+    var sel = w.newSelect("Terminal features", a.buildCapsOptions())
+    sel.selectValue("heading_scale")
+    var dlg = w.newDialog("Terminal features", w.DialogSize.Medium)
+    dlg.hints = [w.hint("↑↓", "move"), w.hint("enter/space", "cycle"), w.hint("esc", "close")]
+    a.modals.push(CapsModal{select: sel, dialog: dlg, maxRows: 12, closeOnBackdrop: true})
 }
 
 type McpModal = record {
@@ -2503,6 +2798,7 @@ pub fn (a: mut &App) reloadConfig() {
             if a.rt.setConfig(c) {
                 let nextCfg = a.rt.config()
                 a.syncReloadedTheme(&old, &nextCfg)
+                a.syncEffectiveCaps()
                 a.refreshModel()
                 a.refreshMcpModal()
                 a.toastMsg("config reloaded", w.ToastKind.Success)
@@ -2882,6 +3178,7 @@ fn (a: mut &App) openPalette() {
         ["Switch the summary and detailed view", "View", "/details", "ctrl+o"],
         ["Choose the theme", "View", "/theme", ""],
         ["Diagrams in responses (off / some / lots)", "View", "/visuals", ""],
+        ["Terminal capabilities & notifications", "View", "/caps", ""],
         ["Browse query results grid", "View", "/grid", "alt+g"],
         ["View Mermaid diagrams", "View", "/diagram", "alt+d"],
         ["View images and screenshots", "View", "/image", "alt+i"],
@@ -3742,6 +4039,9 @@ pub fn (a: mut &App) draw(scr: mut &tui.Screen) {
         return
     }
     a.prompt.maxHeight = ta.maxRows(area.h)
+    let effCaps = a.effectiveCaps()
+    scr.underlineStyles = effCaps.underlineStyles
+    scr.hyperlinks = effCaps.hyperlinks
     scr.clear(tui.Style.of(th.text, th.background))
     let color = a.agentColor(a.focus)
 
@@ -3905,17 +4205,57 @@ fn (a: mut &App) fitAndCacheInline(cKey: &str, im: tui_gfx.Image, boxW: int, box
     a.inlineDiagCache.put(cKey.clone(), InlineDiagGfx{key: cKey.clone(), img: sized, pngStr: pngStr})
 }
 
+fn (a: mut &App) clearScaledHeadings(scr: mut &tui.Screen) {
+    if len(a.placedHeadings) == 0 { return }
+    a.placedHeadings = []
+    scr.redrawAll()
+}
+
+fn (a: mut &App) syncScaledHeadings(scr: mut &tui.Screen, th: &tui.Theme, keys: &[]int,
+        linesArea: tui.Rect, blocked: bool) {
+    let eff = a.effectiveCaps()
+    if blocked || !eff.textSizing {
+        a.clearScaledHeadings(scr)
+        return
+    }
+    let slots = a.tr.visibleScaledHeadings(keys, ts.KEY_SHIFT, linesArea, a.view.hasTopPill(), a.view.hasBottomPill())
+    if len(slots) == 0 {
+        a.clearScaledHeadings(scr)
+        return
+    }
+    var nextKeys: []str = []
+    for sl in &slots { append(mut &nextKeys, $"{sl.col}:{sl.row}:{sl.text}") }
+    var changed = len(nextKeys) != len(a.placedHeadings)
+    if !changed {
+        for i in 0..len(nextKeys) {
+            if nextKeys[i] != a.placedHeadings[i] { changed = true; break }
+        }
+    }
+    if changed {
+        a.placedHeadings = nextKeys
+        scr.redrawAll()
+    }
+    if scr.isFull() {
+        let fg = th.markdownHeading
+        var seq = ""
+        for sl in &slots { seq += term.osc66Heading(sl.col, sl.row, fg.r(), fg.g(), fg.b(), &sl.text) }
+        if len(seq) > 0 { scr.addOverlay(&seq) }
+    }
+}
+
 fn (a: mut &App) syncInlineDiagrams(scr: mut &tui.Screen, th: &tui.Theme) {
-    let useKitty = a.termCaps.kitty
-    let useSixel = !useKitty && a.termCaps.sixel
-    let blocked = (!useKitty && !useSixel) || !a.modals.isEmpty() || a.sel.shown || a.btwOpen ||
+    let effCaps = a.effectiveCaps()
+    let useKitty = effCaps.kitty
+    let useSixel = !useKitty && effCaps.sixel
+    let linesArea = a.view.linesArea()
+    let keys = a.view.shownKeys()
+    let modalOrOverlayBlocked = !a.modals.isEmpty() || a.sel.shown || a.btwOpen ||
         len(a.compMenu.items) > 0 || (a.session == 0 && a.tr.count() == 0)
-    if blocked {
+    a.syncScaledHeadings(scr, th, &keys, linesArea, modalOrOverlayBlocked)
+    if (!useKitty && !useSixel) || modalOrOverlayBlocked {
         a.clearInlineKitty(scr)
         return
     }
-    let linesArea = a.view.linesArea()
-    let keys = a.view.shownKeys()
     let diagSlots = a.tr.visibleInlineDiagrams(&keys, ts.KEY_SHIFT, linesArea, a.view.hasTopPill(), a.view.hasBottomPill())
     let imgSlots = a.tr.visibleInlineImages(&keys, ts.KEY_SHIFT, linesArea, a.view.hasTopPill(), a.view.hasBottomPill())
     if len(diagSlots) == 0 && len(imgSlots) == 0 {
@@ -4256,7 +4596,12 @@ fn (a: &App) drawStatus(scr: mut &tui.Screen, status: tui.Rect, color: tui.Rgb) 
     } else if a.prompt.exitArmed() {
         scr.put(x, status.y, &a.prompt.exitMessage(), tui.Style.fg(th.warning))
     } else if len(a.status) > 0 {
-        scr.put(x, status.y, &tui_text.truncate(&a.status, room, tui_text.Side.Right), tui.Style.fg(th.warning))
+        let stStyle = if strings.startsWith(&a.status, "failed: ") {
+            tui.Style.fg(th.error).curlyUnderline().withUl(th.error)
+        } else {
+            tui.Style.fg(th.warning)
+        }
+        scr.put(x, status.y, &tui_text.truncate(&a.status, room, tui_text.Side.Right), stStyle)
     } else {
         var hints = [w.hint("enter", "send"), w.hint("ctrl+o", if a.tr.view == lxa_view.SUMMARY { "details" } else { "summary" })]
         if a.tr.hasGrid() || len(a.adhocGrids) > 0 { append(mut &hints, w.hint("alt+g", "grid")) }
@@ -4620,6 +4965,8 @@ fn (a: mut &App) handleMsg(m: AppMsg): tea.Cmd[AppMsg] {
             a.btwOpen = false
             if g == a.btwGen && len(ans) > 0 && !a.btwPending { a.btwAnswer = ans }
         }
+        AppMsg.CycleCap(key) { a.cycleCap(&key) }
+        AppMsg.CapsOptions(_) {}
         AppMsg.Ended(sm) {
             if a.switching && !a.stopping {
                 a.switching = false
@@ -4634,13 +4981,21 @@ fn (a: mut &App) handleMsg(m: AppMsg): tea.Cmd[AppMsg] {
             } else if a.stopping {
                 a.rt.bus.close()
                 let line = if strings.startsWith(&sm, "error: ") { "lxa: " + sm } else { exitLine(&sm, a.session) }
-                return tea.Cmd.Quit(line)
+                var quitCmds: []tea.Cmd[AppMsg] = []
+                if len(a.lastProgressSeq) > 0 {
+                    a.lastProgressSeq = ""
+                    append(mut &quitCmds, tea.Cmd[AppMsg].Control(term.progressBar(0, 0)))
+                }
+                append(mut &quitCmds, tea.Cmd[AppMsg].Quit(line))
+                return tea.batch(quitCmds)
             } else if strings.startsWith(&sm, "error: ") {
                 a.toastMsg(&sm, w.ToastKind.Error)
             }
         }
     }
     a.showPendingAsk()
+    a.queueProgressUpdate()
+    if len(a.pendingControl) > 0 { append(mut &out, tea.Cmd.Control(replace(mut &a.pendingControl, ""))) }
     return tea.batch(out)
 }
 
@@ -4648,6 +5003,7 @@ pub fn (a: mut &App) update(ev: tea.Event[AppMsg]): tea.Cmd[AppMsg] {
     a.now = tea.nowMs()
     var cmds: []tea.Cmd[AppMsg] = []
     if len(a.pendingClip) > 0 { append(mut &cmds, tea.Cmd.Clipboard(replace(mut &a.pendingClip, ""))) }
+    if len(a.pendingControl) > 0 { append(mut &cmds, tea.Cmd.Control(replace(mut &a.pendingControl, ""))) }
     match ev {
         tea.Event.Init {
             let bus = a.rt.bus.share()
@@ -4692,6 +5048,7 @@ pub fn (a: mut &App) update(ev: tea.Event[AppMsg]): tea.Cmd[AppMsg] {
             a.cols = z.cols
             a.rows = z.rows
             a.termCaps.refreshPixels()
+            a.syncEffectiveCaps()
             a.sel.clear()
         }
         tea.Event.Tick(now) {
@@ -4706,6 +5063,7 @@ pub fn (a: mut &App) update(ev: tea.Event[AppMsg]): tea.Cmd[AppMsg] {
         tea.Event.Close { append(mut &cmds, a.beginQuit()) }
         tea.Event.Msg(m) { append(mut &cmds, a.handleMsg(m)) }
     }
+    if len(a.pendingControl) > 0 { append(mut &cmds, tea.Cmd.Control(replace(mut &a.pendingControl, ""))) }
     return tea.batch(cmds)
 }
 
@@ -4759,7 +5117,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
         app.termColors = env.colors.clone()
         app.hasColors = hasC
         app.termCaps = env.caps
-        app.tr.setCaps(app.termCaps)
+        app.syncEffectiveCaps()
         app.savedTheme = initTh.name.clone()
         app.now = tea.nowMs()
         // newApp read the session before the clock was set: a resumed agent's

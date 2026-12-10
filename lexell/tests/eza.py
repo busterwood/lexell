@@ -1639,6 +1639,7 @@ class Harness:
         self.notes = []
         self.passed = 0
         self.not_run = 0
+        self.manifest_euid = None
         self._goldens = {}
 
     # -- setup
@@ -1766,14 +1767,36 @@ class Harness:
                 return 'fixture capability unavailable: ' + key
         return None
 
+    def normalize_golden_euid(self, data):
+        """Map the host's numeric UID in `-n` long-view User columns to the
+        manifest's recorded euid so golden comparisons stay host-independent when
+        CI runs as a different UID (e.g. 1001 vs 1000)."""
+        cur = os.geteuid()
+        man = self.manifest_euid
+        if man is None or cur == man:
+            return data
+        cur_b = str(cur).encode('ascii')
+        man_b = str(man).encode('ascii')
+        if len(cur_b) != len(man_b):
+            return data
+        pat = re.compile(
+            rb'(?<=[ m])' + re.escape(cur_b)
+            + rb'(?=(?:\x1b\[0m)? +(?:\x1b\[[0-9;]*m)?'
+            + rb'(?:\d{1,2} [A-Z][a-z]{2}  \d{4}|\d{4}-\d{2}-\d{2}|- {2,}))'
+        )
+        return pat.sub(man_b, data)
+
     # -- one case
     def compare(self, result, expected, what):
         exp_stdout, exp_stderr, exp_rc = expected
+        got_stdout = result.stdout
+        if what != 'live reference':
+            got_stdout = self.normalize_golden_euid(got_stdout)
         problems = []
         if result.rc != exp_rc:
             problems.append('exit %s, %s %s' % (result.rc, what, exp_rc))
-        if result.stdout != exp_stdout:
-            problems.append(describe(result.stdout, exp_stdout,
+        if got_stdout != exp_stdout:
+            problems.append(describe(got_stdout, exp_stdout,
                                      'stdout vs ' + what))
         if result.stderr != exp_stderr:
             problems.append(describe(result.stderr, exp_stderr,
@@ -2042,6 +2065,7 @@ class Harness:
         host = data.get('host', {})
         if not isinstance(host, dict):
             raise SetupError('MANIFEST host entry is malformed')
+        self.manifest_euid = host.get('euid')
         if host.get('euid') is not None and host['euid'] != os.geteuid():
             self.notes.append('manifest euid differs from the current euid')
 
