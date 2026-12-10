@@ -89,12 +89,12 @@ def make_http_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 840, 446
     groups = [
-        ("HTTP/1.1 (10 clients)", [("Lexell", 145.3, t["lex"]), ("Rust hyper", 164.1, t["peer3"]), ("Node.js", 110.3, t["peer2"]), ("Go net/http", 91.3, t["peer1"])], "1.59× Go · 1.32× Node · 0.89× Rust"),
-        ("HTTP/1.1 (100 clients)", [("Lexell", 140.2, t["lex"]), ("Rust hyper", 165.0, t["peer3"]), ("Node.js", 110.4, t["peer2"]), ("Go net/http", 89.7, t["peer1"])], "1.56× Go · 1.27× Node · 0.85× Rust"),
-        ("HTTP/2 h2c (10×10)", [("Lexell", 246.6, t["lex"]), ("Rust hyper", 249.1, t["peer3"]), ("Node.js", 85.2, t["peer2"]), ("Go net/http", 39.7, t["peer1"])], "6.21× Go · 2.89× Node · 0.99× Rust"),
-        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 232.3, t["lex"]), ("Rust hyper", 236.9, t["peer3"]), ("Node.js", 69.5, t["peer2"]), ("Go net/http", 38.5, t["peer1"])], "6.03× Go · 3.34× Node · 0.98× Rust"),
-        ("HTTP/3 QUIC (1×100)", [("Lexell", 111.6, t["lex"]), ("Rust h3", 136.3, t["peer3"]), ("Go quic-go", 89.6, t["peer1"])], "1.25× Go · 0.82× Rust h3"),
-        ("HTTP/3 QUIC (10×10)", [("Lexell", 117.2, t["lex"]), ("Rust h3", 171.3, t["peer3"]), ("Go quic-go", 74.0, t["peer1"])], "1.58× Go · 0.68× Rust h3"),
+        ("HTTP/1.1 (10 clients)", [("Lexell", 169.0, t["lex"]), ("Rust hyper", 160.4, t["peer3"]), ("Node.js", 104.9, t["peer2"]), ("Go net/http", 89.1, t["peer1"])], "1.90× Go · 1.61× Node · 1.05× Rust"),
+        ("HTTP/1.1 (100 clients)", [("Lexell", 172.7, t["lex"]), ("Rust hyper", 160.7, t["peer3"]), ("Node.js", 105.7, t["peer2"]), ("Go net/http", 87.6, t["peer1"])], "1.97× Go · 1.63× Node · 1.07× Rust"),
+        ("HTTP/2 h2c (10×10)", [("Lexell", 245.0, t["lex"]), ("Rust hyper", 244.3, t["peer3"]), ("Node.js", 79.0, t["peer2"]), ("Go net/http", 37.7, t["peer1"])], "6.50× Go · 3.10× Node · 1.00× Rust"),
+        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 228.4, t["lex"]), ("Rust hyper", 228.0, t["peer3"]), ("Node.js", 67.7, t["peer2"]), ("Go net/http", 36.6, t["peer1"])], "6.23× Go · 3.38× Node · 1.00× Rust"),
+        ("HTTP/3 QUIC (1×100)", [("Lexell", 130.6, t["lex"]), ("Rust h3", 130.2, t["peer3"]), ("Go quic-go", 87.6, t["peer1"])], "1.49× Go · 1.00× Rust h3"),
+        ("HTTP/3 QUIC (10×10)", [("Lexell", 181.4, t["lex"]), ("Rust h3", 167.5, t["peer3"]), ("Go quic-go", 71.9, t["peer1"])], "2.52× Go · 1.08× Rust h3"),
     ]
     max_val = 270.0
     left = 172
@@ -102,7 +102,7 @@ def make_http_chart(theme_name: str) -> str:
     bar_span = right - left
     parts = [
         text_el(22, 30, "Lexell HTTP/1.1, HTTP/2 & HTTP/3 Throughput vs Rust, Go & Node.js", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · H2 TLS RSS: Lexell 5.7 MB vs Rust 7.4 MB vs Node 164 MB", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · H2 TLS RSS: Lexell 6.0 MB vs Rust 7.6 MB vs Node 164.5 MB", size=11.5, fill=t["sub"]),
         draw_legend([("Lexell (native -O)", t["lex"]), ("Rust (hyper / quinn-h3)", t["peer3"]), ("Node.js 26.13", t["peer2"]), ("Go 1.27", t["peer1"])], 22, 70, t),
     ]
     top = 86

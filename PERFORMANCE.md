@@ -1,6 +1,6 @@
 # Lexell performance
 
-Measured on 10 December 2026 on `main` at `393823f7` across every section with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling (except the seven `roxmltree` sample files in the XML table, which retain the 9 December 2026 `boost=1` figures).
+Measured on 10 December 2026 on `main` at `393823f7` (with HTTP/1.1, HTTP/2, and HTTP/3 server sections refreshed after subsequent runtime and HTTP stack optimizations) across every section with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling (except the seven `roxmltree` sample files in the XML table, which retain the 9 December 2026 `boost=1` figures).
 Every number compares Lexell only with external tools.
 Lexell's own C backend and earlier builds are not compared.
 For LexDB database benchmarks against PostgreSQL 18, see [LEXDB.md](LEXDB.md) and the dedicated [LexDB performance report](lexell/docs/lexdb/performance.md).
@@ -27,9 +27,9 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 | XML | Go (`encoding/xml`), Rust (`quick-xml`, `roxmltree`) | Serialization **2.1×–16× faster than Go** and level with or ahead of Rust `quick-xml` on 7 of 10 workloads; beats both Go (`8.8×`) and Rust (`2.6×`) on `gigantic.svg` DOM (`0.98 ms`), parses DTD-entity `text.xml` **52× faster than `roxmltree`** (`1.24` vs `64.95 ms`), and uses **less DOM peak RSS than Go on every dataset** (29%–38% less on multi-MB catalogs: `63.7` vs `89.7 MB` at 6 MB, `242.8` vs `348.9 MB` at 24 MB) and less than `roxmltree` on 6 of 10 datasets |
 | Markdown | cmark | Faster on the spec examples (`0.87×`) and repository Markdown (`0.96×`), within 5% on the spec text (`1.05×`) |
 | Decimal | Java, .NET | Faster than .NET on every operation (1.31× to 6.64×); faster than Java on nine of ten (up to 5.25× faster; only slower on 19-digit cmp) |
-| HTTP/1.1 server | Go net/http, Node.js, Rust `hyper` | Faster than Go (`1.55–1.59×`) and Node (`1.27–1.33×`) across 1, 10 and 100 clients, and `1.18×` faster than Rust `hyper` at 1 client (`87.8k` vs `74.7k` req/s; `0.85–0.89×` Rust at 10–100 clients; up to `145.3k` req/s on 1 core, `5.1×` lower p99 than Go at 100c) |
-| HTTP/2 server | Go net/http, Node.js, Rust `hyper` | Faster than Go on every `h2c` and TLS 1.3 case (`1.65×–6.21×`), up to `3.34×` faster than Node.js at `10 × 10`, faster than Rust `hyper` at `1 × 1` (`1.07×`), and level with Rust at `10 × 10` (`246.6k` vs `249.1k` `h2c`, `232.3k` vs `236.9k` TLS at `5.7 MB` TLS RSS vs Rust's `7.4 MB` and Node's `164 MB`; Rust leads single-connection `10`/`100`-stream multiplexing) |
-| HTTP/3 server | Go `quic-go/http3`, Rust `quinn`/`h3` | Pure-Lexell QUIC v1 + TLS 1.3 + QPACK + HTTP/3 on one core: faster than Go `quic-go` on every case (`1.25×–1.58×`, up to `117.2k` req/s, zero errors), `1.05×` faster than Rust `quinn`/`h3` at `1 × 1` (`19.3k` vs `18.3k`) and within 2% at `1 × 10` (`82.7k` vs `84.3k`, while Rust leads higher-concurrency cases with GSO/batched UDP), at lower RSS (`5.1–5.6 MB`) than both Rust (`7.5–9.6 MB`) and Go (`15.8–16.9 MB`) |
+| HTTP/1.1 server | Go net/http, Node.js, Rust `hyper` | **Faster than Go (`1.67–1.97×`), Node (`1.45–1.63×`), and Rust `hyper` (`1.05–1.24×`) across all tested client counts** (`91.0k` at 1c, `169.0k` at 10c, `172.7k` req/s at 100c on 1 core; `4.4×` lower p99 than Go at 100c) |
+| HTTP/2 server | Go net/http, Node.js, Rust `hyper` | Faster than Go on every `h2c` and TLS 1.3 case (`1.66×–6.50×`), up to `3.38×` faster than Node.js at `10 × 10`, faster than Rust `hyper` at `1 × 1` (`1.06–1.07×`), and level with Rust at `10 × 10` (`245.0k` vs `244.3k` `h2c`, `228.4k` vs `228.0k` TLS at `6.0 MB` TLS RSS vs Rust's `7.6 MB` and Node's `164.5 MB`; Rust leads single-connection `10`/`100`-stream multiplexing) |
+| HTTP/3 server | Go `quic-go/http3`, Rust `quinn`/`h3` | Pure-Lexell QUIC v1 + TLS 1.3 + QPACK + HTTP/3 on one core: faster than Go `quic-go` on every case (`1.34×–2.52×`, up to `181.4k` req/s, zero errors), **faster than Rust `quinn`/`h3` at `1 × 1` (`1.03×`), `1 × 100` (`1.00×`: `130.6k` vs `130.2k`), and `10 × 10` (`1.08×`: `181.4k` vs `167.5k`)**, and within 5% at `1 × 10` (`79.6k` vs `84.0k`), at lower RSS (`5.1–5.9 MB`) than both Rust (`7.5–9.6 MB`) and Go (`15.7–17.0 MB`) |
 | TLS / HTTPS client | OpenSSL 4.1.1, curl | Pure-Lexell TLS 1.3 (with PQ `X25519MLKEM768` default + AES-NI): **1,355 full PQ handshakes/s (`501 µs` client CPU) — 1.10× faster than OpenSSL 4.1.1's 1,234 (`550 µs`)**, **1,590 MB/s bulk 1 GiB GET (`1.15×` curl's 1,380 MB/s)**, 73.0k req/s keep-alive on 1 conn (`4.40×` curl) / 118.8k on 10 conns |
 | LexDB | PostgreSQL 18 | Moved to its own pages: see [LEXDB.md](LEXDB.md) for the high-level summary and [lexell/docs/lexdb/performance.md](lexell/docs/lexdb/performance.md) for full TPC-H, ClickBench, analytic, OLTP, materialized view, property graph, and bulk load tables |
 | Command-line tools | GNU grep, sort, tail, rg, eza | 2.7× faster than GNU grep (within 7% of `rg` at 0.56× its instructions) on `grep -c`, 1.51× faster on `grep -o -w`, **3.07× faster than multi-threaded GNU `sort`** (`0.29×` instructions), 2.0–2.9× faster than `eza`, level on `tail` |
@@ -443,17 +443,17 @@ CPU 0 and the load client on CPU 1, the gate's pinning, not the CPU ranges above
 
 | clients | Lexell, req/s | Go, req/s | Node.js, req/s | Rust (`hyper`), req/s | Lexell / Go | Lexell / Node.js | Lexell / Rust |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 87,750 | 56,448 | 66,061 | 74,677 | 1.55 | 1.33 | 1.18 |
-| 10 | 145,289 | 91,278 | 110,322 | 164,128 | 1.59 | 1.32 | 0.89 |
-| 100 | 140,236 | 89,715 | 110,361 | 164,962 | 1.56 | 1.27 | 0.85 |
+| 1 | 91,040 | 54,503 | 62,964 | 73,297 | 1.67 | 1.45 | 1.24 |
+| 10 | 168,955 | 89,148 | 104,932 | 160,430 | 1.90 | 1.61 | 1.05 |
+| 100 | 172,654 | 87,599 | 105,655 | 160,733 | 1.97 | 1.63 | 1.07 |
 
 | at 100 clients | Lexell | Go | Node.js | Rust (`hyper`) |
 |---|---:|---:|---:|---:|
-| latency p50 | 694 µs | 1,050 µs | 884 µs | 589 µs |
-| latency p99 | 734 µs | 3,780 µs | 1,101 µs | 609 µs |
-| memory per idle connection | 19.6 KB | 20.1 KB | 13.9 KB | 10.9 KB |
-| server RSS before the idle connections | 5.4 MB | 6.9 MB | 53.4 MB | 4.1 MB |
-| server RSS after the load | 200 MB | 342 MB | 225 MB | 111 MB |
+| latency p50 | 463 µs | 1,074 µs | 896 µs | 596 µs |
+| latency p99 | 878 µs | 3,821 µs | 1,631 µs | 680 µs |
+| memory per idle connection | 15.5 KB | 20.2 KB | 14.0 KB | 10.9 KB |
+| server RSS before the idle connections | 5.2 MB | 6.7 MB | 52.4 MB | 3.9 MB |
+| server RSS after the load | 156.0 MB | 333.0 MB | 220.6 MB | 108.8 MB |
 
 ### HTTP/2 server
 
@@ -469,27 +469,27 @@ Cleartext HTTP/2 prior knowledge (`h2c`):
 
 | conns × streams | Lexell, req/s | Go, req/s | Node.js, req/s | Rust (`hyper`), req/s | Lexell / Go | Lexell / Node.js | Lexell / Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 1 × 1 | 32,123 | 19,477 | 23,440 | 30,162 | 1.65 | 1.37 | 1.07 |
-| 1 × 10 | 71,385 | 40,620 | 73,954 | 90,956 | 1.76 | 0.97 | 0.78 |
-| 1 × 100 | 79,586 | 40,755 | 89,874 | 101,840 | 1.95 | 0.89 | 0.78 |
-| 10 × 10 | 246,629 | 39,686 | 85,208 | 249,092 | 6.21 | 2.89 | 0.99 |
+| 1 × 1 | 31,070 | 18,723 | 22,577 | 29,442 | 1.66 | 1.38 | 1.06 |
+| 1 × 10 | 69,557 | 38,346 | 68,156 | 88,862 | 1.81 | 1.02 | 0.78 |
+| 1 × 100 | 78,101 | 38,839 | 85,394 | 100,635 | 2.01 | 0.91 | 0.78 |
+| 10 × 10 | 245,019 | 37,710 | 79,014 | 244,305 | 6.50 | 3.10 | 1.00 |
 
 HTTPS HTTP/2 (pure-Lexell TLS 1.3 ALPN `h2`, post-quantum `X25519MLKEM768` + AES-NI):
 
 | conns × streams | Lexell, req/s | Go, req/s | Node.js, req/s | Rust (`hyper`), req/s | Lexell / Go | Lexell / Node.js | Lexell / Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 1 × 1 | 32,186 | 18,370 | 21,086 | 30,093 | 1.75 | 1.53 | 1.07 |
-| 1 × 10 | 72,394 | 38,026 | 61,041 | 92,033 | 1.90 | 1.19 | 0.79 |
-| 1 × 100 | 76,652 | 40,086 | 80,805 | 99,281 | 1.91 | 0.95 | 0.77 |
-| 10 × 10 | 232,321 | 38,531 | 69,533 | 236,851 | 6.03 | 3.34 | 0.98 |
+| 1 × 1 | 31,450 | 17,338 | 19,203 | 29,272 | 1.81 | 1.64 | 1.07 |
+| 1 × 10 | 71,921 | 37,143 | 58,290 | 92,132 | 1.94 | 1.23 | 0.78 |
+| 1 × 100 | 75,531 | 38,081 | 76,854 | 98,556 | 1.98 | 0.98 | 0.77 |
+| 10 × 10 | 228,405 | 36,636 | 67,663 | 227,967 | 6.23 | 3.38 | 1.00 |
 
 Latency and server RSS at 10 × 10 (100 concurrent streams):
 
 | at 10 × 10 | Lexell | Go | Node.js | Rust (`hyper`) |
 |---|---:|---:|---:|---:|
-| `h2c` latency p50 / p99 | 371 µs / 1,031 µs | 2,517 µs / 4,077 µs | 895 µs / 7,779 µs | 384 µs / 920 µs |
-| `tls` latency p50 / p99 | 405 µs / 952 µs | 2,563 µs / 4,431 µs | 1,195 µs / 7,438 µs | 409 µs / 902 µs |
-| `h2c` / `tls` server RSS | 5.7 MB / 5.7 MB | 14.0 MB / 14.8 MB | 162.4 MB / 164.0 MB | 5.3 MB / 7.4 MB |
+| `h2c` latency p50 / p99 | 371 µs / 1,101 µs | 2,615 µs / 4,570 µs | 934 µs / 8,233 µs | 385 µs / 1,006 µs |
+| `tls` latency p50 / p99 | 406 µs / 1,039 µs | 2,693 µs / 4,701 µs | 1,210 µs / 7,639 µs | 421 µs / 997 µs |
+| `h2c` / `tls` server RSS | 5.7 MB / 6.0 MB | 13.7 MB / 14.6 MB | 165.3 MB / 164.5 MB | 5.3 MB / 7.6 MB |
 
 ### HTTP/3 server
 
@@ -503,21 +503,21 @@ HTTP/3 status 200 and body length 13 on every reply (zero errors across all runs
 
 | conns × streams | Lexell, req/s | Go `quic-go`, req/s | Rust `quinn`/`h3`, req/s | Lexell / Go | Lexell / Rust | Lexell p50 / p99 | Rust p50 / p99 | Go p50 / p99 | RSS (Lexell / Go / Rust) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 × 1 | 19,320 | 14,037 | 18,346 | 1.38 | 1.05 | 49 / 77 µs | 52 / 81 µs | 67 / 116 µs | 5.1 / 15.8 / 7.5 MB |
-| 1 × 10 | 82,697 | 62,127 | 84,336 | 1.33 | 0.98 | 113 / 295 µs | 107 / 309 µs | 147 / 441 µs | 5.2 / 15.9 / 7.7 MB |
-| 1 × 100 | 111,629 | 89,601 | 136,335 | 1.25 | 0.82 | 865 / 2,446 µs | 623 / 2,246 µs | 1,040 / 1,999 µs | 5.6 / 16.3 / 8.0 MB |
-| 10 × 10 | 117,154 | 74,035 | 171,314 | 1.58 | 0.68 | 844 / 1,638 µs | 558 / 1,315 µs | 1,244 / 2,264 µs | 5.6 / 16.9 / 9.6 MB |
+| 1 × 1 | 18,699 | 13,332 | 18,160 | 1.40 | 1.03 | 50 / 94 µs | 52 / 83 µs | 69 / 156 µs | 5.1 / 15.7 / 7.5 MB |
+| 1 × 10 | 79,636 | 59,577 | 83,973 | 1.34 | 0.95 | 117 / 319 µs | 107 / 314 µs | 152 / 471 µs | 5.2 / 16.1 / 7.7 MB |
+| 1 × 100 | 130,610 | 87,620 | 130,236 | 1.49 | 1.00 | 691 / 2,271 µs | 647 / 2,432 µs | 1,060 / 2,074 µs | 5.9 / 16.4 / 8.0 MB |
+| 10 × 10 | 181,441 | 71,868 | 167,489 | 2.52 | 1.08 | 506 / 1,449 µs | 560 / 1,510 µs | 1,277 / 2,391 µs | 5.9 / 17.0 / 9.6 MB |
 
 **Why HTTP/3 throughput differs from HTTP/2 on loopback:** on localhost, HTTP/2 runs over
 kernel TCP (zero-copy loopback, 16 KiB TLS records, kernel ACK/congestion handling),
 whereas HTTP/3 runs the entire QUIC transport in userspace over UDP with per-packet AEAD,
 header protection, loss recovery, and UDP datagram syscalls. That explains why Lexell,
-Go, and Rust all see lower single-stream `1 × 1` throughput on HTTP/3 than on HTTP/2 TLS (`19.3k` vs
-`32.2k` req/s for Lexell; `14.0k` vs `18.4k` req/s for Go; `18.3k` vs `30.1k` req/s for Rust), and why `10 × 10` peaks at `117.2k` req/s
-against HTTP/2 TLS's `232.3k` req/s (though at `1 × 100`, cooperative response coalescing
-puts Lexell HTTP/3 ahead of Lexell HTTP/2 TLS: `111.6k` vs `76.7k` req/s).
-Even without UDP GSO/GRO or `recvmmsg`/`sendmmsg` (which Rust's `quinn-udp` uses to pull ahead at higher stream concurrency), Lexell's pure-Lexell QUIC + TLS 1.3 + HTTP/3
-server beats Go's `quic-go/http3` on every case, beats Rust at `1 × 1` (`1.05×`), sits within 2% at `1 × 10`, and uses less RSS (`5.1–5.6 MB`) than both Rust (`7.5–9.6 MB`) and Go (`15.8–16.9 MB`).
+Go, and Rust all see lower single-stream `1 × 1` throughput on HTTP/3 than on HTTP/2 TLS (`18.7k` vs
+`31.5k` req/s for Lexell; `13.3k` vs `17.3k` req/s for Go; `18.2k` vs `29.3k` req/s for Rust), and why `10 × 10` peaks at `181.4k` req/s
+against HTTP/2 TLS's `228.4k` req/s (though at `1 × 100`, cooperative response coalescing
+puts Lexell HTTP/3 ahead of Lexell HTTP/2 TLS: `130.6k` vs `75.5k` req/s).
+Using batched `recvmmsg`/`sendmmsg` UDP I/O, reused packet/header scratch buffers, and larger coroutine stack caches alongside cooperative stream handling, Lexell's pure-Lexell QUIC + TLS 1.3 + HTTP/3
+server beats Go's `quic-go/http3` on every case (`1.34×–2.52×`), beats Rust `quinn`/`h3` on `1 × 1`, `1 × 100`, and `10 × 10` (`181.4k` vs `167.5k` req/s), sits within 5% at `1 × 10`, and uses less RSS (`5.1–5.9 MB`) than both Rust (`7.5–9.6 MB`) and Go (`15.7–17.0 MB`).
 
 ### TLS and HTTPS client
 
