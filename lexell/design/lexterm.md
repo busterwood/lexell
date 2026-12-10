@@ -206,7 +206,9 @@ Working and verified on this machine:
 - Reflow: width changes rewrap the live grid and stored scrollback at line
   granularity, preserving wide cells and the cursor's view; height changes
   grow/shrink without truncating cells.
-- `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
+- Packaging: `install_lexterm.sh` installs the binary, desktop entry,
+  `xterm-lexterm` terminfo and an example config; `lexterm --version` reports
+  the release; `LEXTERM_TERM` selects the optional terminfo entry.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
 Known limits: reflow is line-granular (soft wraps are not remembered, so a

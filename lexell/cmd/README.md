@@ -719,10 +719,16 @@ Build and run it from the repository root:
     ./lexell/cmd/out/lexterm
     ./lexell/tools/lexterm_smoke.sh          # both SDL drivers
 
-It needs SDL3, OpenGL, libfreetype and libharfbuzz at runtime. `tools/lexterm.example.yaml`
-is a commented `~/.config/lexterm/config.yaml`; `tools/lexterm.terminfo` and
-its installer provide `xterm-lexterm` (select it with
-`LEXTERM_TERM=xterm-lexterm`).
+For a per-user install (`~/.local/bin/lexterm`, desktop entry, terminfo and
+an example config), run:
+
+    ./lexell/tools/install_lexterm.sh
+
+`PREFIX` overrides the install root and `TERMINFO` the terminfo directory.
+It needs SDL3, OpenGL, libfreetype and libharfbuzz at runtime.
+`tools/lexterm.example.yaml` is a commented `~/.config/lexterm/config.yaml`;
+`tools/lexterm.terminfo` provides `xterm-lexterm` (select it with
+`LEXTERM_TERM=xterm-lexterm`). `lexterm --version` prints the release.
 
 Ctrl+Shift+T/W new/close tab, Ctrl+Tab / Ctrl+Shift+Tab switch, Ctrl+Plus/
 Minus/0 font size, Ctrl+Shift+A/C/V select all/copy/paste, Shift+PageUp/
