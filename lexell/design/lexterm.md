@@ -170,7 +170,10 @@ Working and verified on this machine:
 - Kitty graphics: direct and file transmission, PNG/RGB/RGBA, zlib, chunked
   uploads, image/placement ids, source/destination rectangles, pixel offsets,
   z order, cursor movement, delete/query; `kitten icat` displays through it.
-  The renderer draws placements from `lexterm_gfx` in two z passes.
+  The renderer draws placements from `lexterm_gfx` in two z passes, and
+  Unicode placeholders (`U=1`): a virtual placement plus U+10EEEE cells with
+  row/column diacritics and the image id in the foreground colour are drawn as
+  per-cell slices of the image, so they scroll with the text.
 - OSC 99 notifications: the VT queues raw commands; `lexterm_notify` parses
   identifiers, chunked title/body, base64, icon, urgency and timeout and sends
   them with `notify-send` (verified through the D-Bus Notify call). Actions,
@@ -187,9 +190,9 @@ Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
 ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
 regional-indicator graphemes are not segmented; the kitty keyboard's base
 layout key is approximated and `report_text` covers ASCII only; the graphics
-protocol still lacks Unicode placeholders (U=1), animation (`a=f`), indexed
-colour (f=8/16), shared-memory/temp-file transmission, relative placements and
-images in scrollback; images do not yet move with scrolling; OSC 99 has no
+protocol still lacks animation (`a=f`), indexed colour (f=8/16),
+shared-memory/temp-file transmission, relative placements, and real
+placements (as opposed to Unicode placeholders) do not move with scrolling; OSC 99 has no
 actions/click reports/liveness and uses `notify-send` rather than a D-Bus
 client; no variable-font axes; erased cells use the
 default attribute; OSC 66 runs are overlays rather than true multicell
@@ -198,9 +201,9 @@ characters.
 
 Next, in order: true multicell text sizing in the grid (scroll/erase/
 selection); OSC 99 actions/reports through a real D-Bus client; graphics
-Unicode placeholders/animation and scroll-aware placements; ASCII ligature
-shaping and bidi line layout; reflow and a performance pass against Kitty's
-benchmark; a bare-Xorg test.
+animation, indexed colour, shared-memory/temp-file transmission and
+scroll-aware real placements; ASCII ligature shaping and bidi line layout;
+reflow and a performance pass against Kitty's benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
 
