@@ -59,6 +59,7 @@ const STALE_SECS = 30
 const HEARTBEAT_MS = 10000
 const STOP_INTERRUPT = 1
 const STOP_SHUTDOWN = 2
+const STOP_STEER = 3
 
 pub const STOPPED_RUNNING = "lxa stopped while this ran; it may have partly run, so check before repeating it"
 pub const INTERRUPTED = "interrupted by the user"
@@ -98,6 +99,7 @@ type Reg = record {
     refreshing: bool         // a sign-in's token is being read or refreshed (one at a time)
     hb: []task.Promise[int]
     stopped: []int           // agents an interrupt reached while they had no step
+    steered: []int           // agents a steer (Alt+Enter) reached while between steps
     jobStarts: []lxa_jobs.Run   // commands started, for the supervisor to run as jobs
     jobStops: []int             // jobs to stop: the supervisor cancels their tasks
     jobDone: []int              // jobs whose task has finished
@@ -128,7 +130,7 @@ pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts
     let paused = opts.paused
     return Runtime{store: st.share(), bus: bus.share(), reg: task.shared(Reg{opts: opts, cfg: cfg, active: [], waiting: [],
         deadlocked: [], stops: [], pokes: [], wake: [], waiters: [], asks: [], nextAsk: 1, stopping: false, paused: paused,
-        keys: [], refreshing: false, hb: [], stopped: [], jobStarts: [], jobStops: [], jobDone: [], sizes: []}),
+        keys: [], refreshing: false, hb: [], stopped: [], steered: [], jobStarts: [], jobStops: [], jobDone: [], sizes: []}),
         jobs: lxa_jobs.newJobs(), dbs: lxa_db.newManager(), mcp: lxa_mcp_host.newManager(),
         acp: lxa_acp_host.newManager()}
 }
@@ -245,6 +247,10 @@ fn (rt: &Runtime) wakeSupervisor() {
 // call gets "interrupted by the user"; the agent stops and its queued
 // prompts are held until the user sends something.
 pub fn (rt: &Runtime) interrupt(agent: int) {
+    rt.stopAgent(agent, STOP_INTERRUPT)
+}
+
+fn (rt: &Runtime) stopAgent(agent: int, code: int) {
     let kids = match rt.store.use(fn(db: &sqlite.Db): Result[[]int, lxa_store.Error] {
         var out: []int = []
         var st = try db.query("SELECT id FROM agent WHERE parent_id = ? AND background = 0 AND state IN ('running', 'waiting')",
@@ -255,8 +261,9 @@ pub fn (rt: &Runtime) interrupt(agent: int) {
         Ok(k) { k }
         Err(_) { [] }
     }
-    for k in kids { rt.interrupt(k) }
+    for k in kids { rt.stopAgent(k, STOP_INTERRUPT) }
     var hit = false
+    var inActive = false
     var p: []task.Promise[int] = []
     var askDeny: []task.Promise[int] = []
     rt.reg.with(fn(r: mut &Reg) {
@@ -273,26 +280,33 @@ pub fn (rt: &Runtime) interrupt(agent: int) {
         }
         r.asks = keepAsks
         hit = len(p) > 0
+        for x in &r.active { if x == agent { inActive = true } }
         // Between two steps: the next one stops at once.
-        if !hit { for x in &r.active { if x == agent { append(mut &r.stopped, agent) } } }
+        if !hit && inActive {
+            if code == STOP_STEER { append(mut &r.steered, agent) } else { append(mut &r.stopped, agent) }
+        }
     })
-    for x in p { x.complete(STOP_INTERRUPT) }
+    for x in p { x.complete(code) }
     for x in askDeny { x.complete(2) }
     rt.pokeWaiter(agent)
-    if !hit {
+    if !hit && (!inActive || code != STOP_STEER) {
         // No step running: settle it here.
-        let ir = rt.store.indexReasoning
-        let _r1 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
-            let a = try lxa_store.agentRow(db, agent)
-            if a.state != lxa_core.AgentState.Running && a.state != lxa_core.AgentState.Waiting { return Ok(Unit{}) }
-            for c in try outstanding(db, agent) {
-                try commitOut(db, agent, &c, &lxa_tools.fail(INTERRUPTED), "interrupted", ir)
-            }
-            try lxa_store.setState(db, agent, lxa_core.AgentState.Stopped)
-            return Ok(Unit{})
-        })
-        rt.bus.publish(lxa_core.Event.StateChanged{agent: agent, state: lxa_core.AgentState.Stopped})
-        rt.reportUp(agent)
+        if code == STOP_STEER {
+            rt.steeredDone(agent)
+        } else {
+            let ir = rt.store.indexReasoning
+            let _r1 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+                let a = try lxa_store.agentRow(db, agent)
+                if a.state != lxa_core.AgentState.Running && a.state != lxa_core.AgentState.Waiting { return Ok(Unit{}) }
+                for c in try outstanding(db, agent) {
+                    try commitOut(db, agent, &c, &lxa_tools.fail(INTERRUPTED), "interrupted", ir)
+                }
+                try lxa_store.setState(db, agent, lxa_core.AgentState.Stopped)
+                return Ok(Unit{})
+            })
+            rt.bus.publish(lxa_core.Event.StateChanged{agent: agent, state: lxa_core.AgentState.Stopped})
+            rt.reportUp(agent)
+        }
     }
 }
 
@@ -378,6 +392,45 @@ pub fn (rt: &Runtime) submitWith(agent: int, text: &str, delivery: &str, images:
     rt.bus.publish(lxa_core.Event.InboxChanged{agent: agent})
     rt.poke(agent)
     return Ok(id)
+}
+
+// Alt+Enter ("send now"): stores text with next_step priority, interrupts
+// any running step so the agent settles partials/tools and delivers it immediately.
+pub fn (rt: &Runtime) steerWith(agent: int, text: &str, images: &[]lxa_core.Part): Result[int, lxa_store.Error] {
+    var wasBusy = false
+    let id = try rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        let q = try lxa_store.queueWith(db, agent, "user", text, "next_step", images)
+        let a = try lxa_store.agentRow(db, agent)
+        wasBusy = a.state == lxa_core.AgentState.Running || a.state == lxa_core.AgentState.Waiting
+        if a.state == lxa_core.AgentState.Stopped || a.state == lxa_core.AgentState.Failed {
+            try lxa_store.setState(db, agent, lxa_core.AgentState.Idle)
+        }
+        return Ok(q)
+    })
+    rt.unpause()
+    rt.bus.publish(lxa_core.Event.InboxChanged{agent: agent})
+    if wasBusy { rt.stopAgent(agent, STOP_STEER) } else { rt.poke(agent) }
+    return Ok(id)
+}
+
+// Alt+Enter on an empty prompt with queued items: promotes waiting user
+// prompts to next_step and interrupts any running step to send them now.
+pub fn (rt: &Runtime) sendQueuedNow(agent: int): Result[int, lxa_store.Error] {
+    var wasBusy = false
+    let moved = try rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        let n = try db.run("UPDATE inbox SET delivery = 'next_step' WHERE to_agent = ? AND from_agent = 'user' AND delivered_entry IS NULL",
+            &[sqlite.Value.Int(agent)])
+        let a = try lxa_store.agentRow(db, agent)
+        wasBusy = a.state == lxa_core.AgentState.Running || a.state == lxa_core.AgentState.Waiting
+        if a.state == lxa_core.AgentState.Stopped || a.state == lxa_core.AgentState.Failed {
+            try lxa_store.setState(db, agent, lxa_core.AgentState.Idle)
+        }
+        return Ok(n)
+    })
+    rt.unpause()
+    rt.bus.publish(lxa_core.Event.InboxChanged{agent: agent})
+    if wasBusy { rt.stopAgent(agent, STOP_STEER) } else { rt.poke(agent) }
+    return Ok(moved)
 }
 
 // Enter on an empty editor, or /retry: a stopped or failed agent carries on
@@ -660,6 +713,21 @@ fn stopTask(f: task.Future[int]): Done {
     }
 }
 
+fn takeAgentFlag(xs: mut &[]int, agent: int): bool {
+    var hit = false
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == agent {
+            hit = true
+            xs[i] = xs[len(xs) - 1]
+            let _p = pop(xs)
+        } else {
+            i += 1
+        }
+    }
+    return hit
+}
+
 // Runs work against agent's stop promise.
 fn (rt: &Runtime) race(agent: int, s: mut &task.Scope, work: task.Future[Done]): Done {
     let task.Handoff{promise: p, future: f} = task.promise[int]()
@@ -667,16 +735,8 @@ fn (rt: &Runtime) race(agent: int, s: mut &task.Scope, work: task.Future[Done]):
     var pp: []task.Promise[int] = [p]
     rt.reg.with(fn(r: mut &Reg) {
         if r.stopping { now = STOP_SHUTDOWN }
-        var i = 0
-        while i < len(r.stopped) {
-            if r.stopped[i] == agent {
-                now = STOP_INTERRUPT
-                r.stopped[i] = r.stopped[len(r.stopped) - 1]
-                pop(mut &r.stopped)
-            } else {
-                i += 1
-            }
-        }
+        if takeAgentFlag(mut &r.stopped, agent) { now = STOP_INTERRUPT }
+        if takeAgentFlag(mut &r.steered, agent) && now == 0 { now = STOP_STEER }
         if now == 0 { append(mut &r.stops, Stop{agent: agent, p: pop(mut &pp)}) }
     })
     if now != 0 { for x in pp { x.complete(now) } }
@@ -769,7 +829,8 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
         let st = a.state
         if st == lxa_core.AgentState.Stopped || st == lxa_core.AgentState.Failed { return Ok(Step.Nothing) }
         if st == lxa_core.AgentState.Idle || st == lxa_core.AgentState.Done {
-            let got = try lxa_store.deliver(db, agent, false, ir)
+            var got = try lxa_store.deliver(db, agent, true, ir)
+            if len(got) == 0 { got = try lxa_store.deliver(db, agent, false, ir) }
             for g in &got { append(mut &delivered, g) }
             if len(got) == 0 { return Ok(Step.Nothing) }
             try lxa_store.setState(db, agent, lxa_core.AgentState.Running)
@@ -834,7 +895,8 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
         var last = -1
         for i in 0..len(es) { if !bookkeeping(&es[i]) { last = i } }
         if last < 0 {
-            let got = try lxa_store.deliver(db, agent, false, ir)
+            var got = try lxa_store.deliver(db, agent, true, ir)
+            if len(got) == 0 { got = try lxa_store.deliver(db, agent, false, ir) }
             for g in &got { append(mut &delivered, g) }
             if len(got) > 0 { return Ok(Step.Request) }
             try lxa_store.setState(db, agent, if a.parent == 0 { lxa_core.AgentState.Idle } else { lxa_core.AgentState.Done })
@@ -979,12 +1041,12 @@ fn agentTask(j: AgentJob): int {
         if !go { break }
     }
     rt.reg.with(fn(r: mut &Reg) {
-        var keep: []int = []
-        for x in &r.active { if x != agent { append(mut &keep, x) } }
-        r.active = keep
-        var st: []int = []
-        for x in &r.stopped { if x != agent { append(mut &st, x) } }
-        r.stopped = st
+        let _a = takeAgentFlag(mut &r.active, agent)
+        let _b = takeAgentFlag(mut &r.stopped, agent)
+        let _c = takeAgentFlag(mut &r.steered, agent)
+        // Re-check mail/children on next supervisor pass so untilIdle never
+        // races between candidates() and steeredDone() removing agent.
+        if !r.stopping { append(mut &r.pokes, agent) }
     })
     rt.wakeSupervisor()
     return 0
@@ -1796,9 +1858,9 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
                 }
             }
             Done.Stopped(code) {
-                if code == STOP_INTERRUPT {
+                if code == STOP_INTERRUPT || code == STOP_STEER {
                     rt.keepPartial(agent, &partial, "interrupted")
-                    rt.stopped(agent)
+                    if code == STOP_STEER { rt.steeredDone(agent) } else { rt.stopped(agent) }
                 }
                 // Quitting: the draft stays; resume sends the request again.
                 return false
@@ -1830,7 +1892,8 @@ fn (rt: &Runtime) pause(agent: int, ms: int): bool {
     })
     match d {
         Done.Stopped(code) {
-            if code == STOP_INTERRUPT { rt.stopped(agent) }
+            if code == STOP_STEER { rt.steeredDone(agent) }
+            else if code == STOP_INTERRUPT { rt.stopped(agent) }
             return false
         }
         else { return true }
@@ -1869,12 +1932,17 @@ fn (rt: &Runtime) keepPartial(agent: int, partial: &task.Shared[Partial], status
     })
 }
 
-// The agent stopped by an interrupt: unfinished calls answered, and it waits for the user.
-fn (rt: &Runtime) stopped(agent: int) {
+// Stops the agent after an interrupt (Stopped) or steer (Idle).
+fn (rt: &Runtime) finishStop(agent: int, targetState: lxa_core.AgentState) {
     let ir = rt.store.indexReasoning
     let _r21 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        let a = try lxa_store.agentRow(db, agent)
+        if targetState == lxa_core.AgentState.Idle &&
+                a.state != lxa_core.AgentState.Running && a.state != lxa_core.AgentState.Waiting {
+            return Ok(Unit{})
+        }
         for c in try outstanding(db, agent) {
-            if c.name == "write" || c.name == "edit" {
+            if c.name == "write" || c.name == "edit" || c.name == "render_diagram" {
                 match try lxa_store.effectOf(db, c.entry) {
                     Some(f) {
                         let o = lxa_tools.settleEffect(&f[0], &f[1], &f[2], &rt.options().root)
@@ -1888,11 +1956,21 @@ fn (rt: &Runtime) stopped(agent: int) {
             }
             let _r23 = try commitOut(db, agent, &c, &lxa_tools.fail(INTERRUPTED), "interrupted", ir)
         }
-        try lxa_store.setState(db, agent, lxa_core.AgentState.Stopped)
+        try lxa_store.setState(db, agent, targetState)
         return Ok(Unit{})
     })
-    rt.bus.publish(lxa_core.Event.StateChanged{agent: agent, state: lxa_core.AgentState.Stopped})
-    rt.reportUp(agent)
+    rt.bus.publish(lxa_core.Event.StateChanged{agent: agent, state: targetState})
+    if targetState == lxa_core.AgentState.Stopped { rt.reportUp(agent) }
+}
+
+// The agent stopped by an interrupt: unfinished calls answered, and it waits for the user.
+fn (rt: &Runtime) stopped(agent: int) {
+    rt.finishStop(agent, lxa_core.AgentState.Stopped)
+}
+
+// The agent paused cleanly to handle a steered prompt immediately.
+fn (rt: &Runtime) steeredDone(agent: int) {
+    rt.finishStop(agent, lxa_core.AgentState.Idle)
 }
 
 fn (rt: &Runtime) commitReply(agent: int, su: &Setup, reply: &lxa_core.Reply, lastSeq: int) {
@@ -2572,7 +2650,8 @@ fn (rt: &Runtime) askUser(agent: int, tool: &str, detail: &str): Option[bool] {
     match d {
         Done.Answered(v) { return Some(v == 1) }
         Done.Stopped(code) {
-            if code == STOP_INTERRUPT { rt.stopped(agent) }
+            if code == STOP_STEER { rt.steeredDone(agent) }
+            else if code == STOP_INTERRUPT { rt.stopped(agent) }
             return None
         }
         else { return Some(false) }
@@ -2748,7 +2827,9 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
     })
     match d {
         Done.Stopped(code) {
-            if code == STOP_INTERRUPT {
+            if code == STOP_STEER {
+                rt.steeredDone(agent)
+            } else if code == STOP_INTERRUPT {
                 rt.stopped(agent)
             } else {
                 // Quitting: side effects are settled now, read-only calls run again on resume.
@@ -3587,12 +3668,12 @@ fn (rt: &Runtime) compact(agent: int, req: &lxa_compact.Request, ctx: mut &Ctx):
             }
         }
         Done.Stopped(code) {
-            if code == STOP_INTERRUPT {
-                // Esc Esc: nothing changes, and this request is sent as it is (K12).
+            if code == STOP_INTERRUPT || code == STOP_STEER {
+                // Esc Esc / Alt+Enter: nothing changes, and this request is sent as it is (K12).
                 let _r37 = lxa_compact.cancel(&rt.store, agent, "cancelled by the user")
                 ctx.skipCompactSeq = lastSeq + 1
                 rt.bus.publish(lxa_core.Event.Notice{agent: agent, text: "compaction cancelled"})
-                rt.stopped(agent)
+                if code == STOP_STEER { rt.steeredDone(agent) } else { rt.stopped(agent) }
             }
             return false
         }
@@ -4414,9 +4495,9 @@ fn (rt: &Runtime) requestAcp(agent: int, su: &Setup, ctx: mut &Ctx): bool {
         }
         Done.Stopped(code) {
             let _tr = sess.cancelTurn()
-            if code == STOP_INTERRUPT {
+            if code == STOP_INTERRUPT || code == STOP_STEER {
                 rt.keepPartial(agent, &partial, "interrupted")
-                rt.stopped(agent)
+                if code == STOP_STEER { rt.steeredDone(agent) } else { rt.stopped(agent) }
             }
             return false
         }
