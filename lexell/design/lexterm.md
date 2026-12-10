@@ -181,8 +181,9 @@ Working and verified on this machine:
 - Kitty graphics: direct, file, temporary-file and shared-memory
   transmission, PNG/RGB/RGBA/indexed 8/16-bit,
   zlib, chunked uploads, image/placement ids, source/destination rectangles,
-  pixel offsets, z order, cursor movement, relative placements, basic
-  full-frame animation and delete/query; `kitten icat`
+  pixel offsets, z order, cursor movement, relative and virtual-parent
+  placements, frame loading/composition/animation control and delete/query;
+  `kitten icat`
   displays through it. The renderer draws placements from `lexterm_gfx` in
   two z passes, and
   Unicode placeholders (`U=1`): a virtual placement plus U+10EEEE cells with
@@ -208,19 +209,16 @@ Working and verified on this machine:
 Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
 ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
 regional-indicator graphemes are not segmented; the kitty keyboard's base
-layout key is approximated; graphics animation supports full frames, gaps,
-start/stop and current-frame selection but not frame composition, gapless
-frames or loop counts, and relative placements cannot have a virtual parent
-and are limited to chains of 16; OSC 99 uses the `gdbus` command-line client
+layout key is approximated; relative graphics placement chains are limited
+to 16; OSC 99 uses the `gdbus` command-line client
 rather than libdbus, and reports are best-effort if that tool or the desktop
 daemon is missing; no variable-font axes; erased cells use the default
 attribute; an OSC 66 run whose head has scrolled off the visible grid
 is clipped rather than partially drawn.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: use `raster` for SVG/diagram geometry; graphics frame
-composition and loop counts; ASCII
-ligature shaping and bidi line layout; reflow and a performance pass against
+Next, in order: use `raster` for SVG/diagram geometry; ASCII ligature
+shaping and bidi line layout; reflow and a performance pass against
 Kitty's benchmark.
 
 ## Phase 0 acceptance
