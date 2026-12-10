@@ -141,7 +141,7 @@ Working and verified on this machine:
   tested through XWayland; a bare Xorg session is still to test).
 - A real PTY with a controlling tty, shell, typing, Enter/Backspace/arrows,
   Ctrl-C, `stty size`, and window-close cleanup.
-- The VT core: 248 checks, including SGR, wide runes, combining-mark clusters,
+- The VT core: 249 checks, including SGR, wide runes, combining-mark clusters,
   scroll regions, alt screen, OSC title/progress, replies, resize, parser
   recovery and a bounded scrollback ring with `viewCell` only, plus
   `<Cell cluster>` / `clusterRunes` / `viewCellText` for combined characters. `htop` and `nvim` render and run; a
@@ -175,7 +175,8 @@ Working and verified on this machine:
   two z passes, and
   Unicode placeholders (`U=1`): a virtual placement plus U+10EEEE cells with
   row/column diacritics and the image id in the foreground colour are drawn as
-  per-cell slices of the image, so they scroll with the text.
+  per-cell slices of the image, so they scroll with the text. Real placements
+  store the scroll total when they were created and are drawn offset by it.
 - OSC 99 notifications: the VT queues raw commands; `lexterm_notify` parses
   identifiers, chunked title/body, base64, icon, urgency and timeout and sends
   them with `notify-send` (verified through the D-Bus Notify call). Actions,
@@ -203,7 +204,7 @@ characters.
 
 Next, in order: true multicell text sizing in the grid (scroll/erase/
 selection); OSC 99 actions/reports through a real D-Bus client; graphics
-animation, indexed colour and scroll-aware real placements; ASCII ligature shaping and bidi line layout; reflow and a
+animation, indexed colour and relative placements; ASCII ligature shaping and bidi line layout; reflow and a
 performance pass against Kitty's benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
