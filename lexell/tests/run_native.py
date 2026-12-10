@@ -37,6 +37,7 @@ NATIVE = os.path.join(HERE, 'native')
 LIBDIRS = ['/usr/lib/x86_64-linux-gnu', '/lib/x86_64-linux-gnu', '/usr/lib64', '/usr/lib', '/usr/local/lib', '/lib']
 TIMEOUT = 10
 OPT = False          # build the native side with -O (the optimising path)
+OPT_SIZE = False     # build the native side with -Os (optimize for size)
 os.environ.setdefault('LXL_LIB', os.path.normpath(os.path.join(HERE, '..', 'lib')))   # for compilers outside out/
 os.environ.setdefault('LXL_CC', '1')   # this runner needs the C backend; it may use the cache
 
@@ -130,7 +131,7 @@ def one(path, lxlc):
                 return rel, 'skip', ''
             return rel, 'differ', 'C build failed: ' + (out + err)[:300]
         try:
-            r = subprocess.run([lxlc, path, '--native'] + (['-O'] if OPT else []) + ['-o', nexe],
+            r = subprocess.run([lxlc, path, '--native'] + (['-Os'] if OPT_SIZE else ['-O'] if OPT else []) + ['-o', nexe],
                                capture_output=True, text=True, timeout=60, cwd=tmp)
         except subprocess.TimeoutExpired:
             return rel, 'differ', 'native build timeout'
@@ -199,7 +200,7 @@ def runtime_parts(lxlc):
             mp = os.path.join(t, 'p%d.map' % i)
             with open(p, 'w') as f:
                 f.write(src)
-            r = subprocess.run([lxlc, p, '--native'] + (['-O'] if OPT else []) + ['-o', exe], capture_output=True, text=True,
+            r = subprocess.run([lxlc, p, '--native'] + (['-Os'] if OPT_SIZE else ['-O'] if OPT else []) + ['-o', exe], capture_output=True, text=True,
                                env=dict(os.environ, LXL_NATIVE_MAP=mp))
             if r.returncode != 0:
                 bad.append('parts %d: the build failed: %s' % (i, r.stderr.strip()))
@@ -227,14 +228,16 @@ def main():
     ap.add_argument('--lib', action='store_true', help='also the library tests')
     ap.add_argument('--redteam', action='store_true', help='also the red-team programs')
     ap.add_argument('--opt', action='store_true', help='build the native side with -O')
+    ap.add_argument('--opt-size', action='store_true', help='build the native side with -Os')
     ap.add_argument('--live', action='store_true', help='also tests that need a live service')
     jdef = max(1, (os.cpu_count() or 4) // 4)     # four programs a test, four tests a core
     ap.add_argument('-j', type=int, default=jdef)
     ap.add_argument('-v', action='store_true')
     ap.add_argument('filters', nargs='*')
     a = ap.parse_args()
-    global OPT
+    global OPT, OPT_SIZE
     OPT = a.opt
+    OPT_SIZE = a.opt_size
     lxlc = os.path.abspath(a.compiler)
     tests = find(a.lib, a.redteam, a.live)
     if a.filters:

@@ -62,7 +62,7 @@ def cli():
     bad = []
     for flag in ('--help', '-h'):
         r = subprocess.run([cbuild.LXLC, flag], capture_output=True, text=True)
-        need = ['usage: lxlc', '--run', '--emit-c-json', '--borrow-report', '-L dir', 'LXL_LIB', 'TMPDIR', 'LXL_NOBORROW',
+        need = ['usage: lxlc', '-Os', '--run', '--emit-c-json', '--borrow-report', '-L dir', 'LXL_LIB', 'TMPDIR', 'LXL_NOBORROW',
                 'LXL_RCSTAT', 'LXL_NATIVE_IR', 'LXL_NATIVE_MAP', 'LXL_INLINE', 'LXL_CSE', 'LXL_LOOPS', 'LXL_STRS',
                 'LXL_PAR', 'LXL_URING', 'LXL_HELPERS', 'LXL_CHECK', 'LXL_HASH_SEED', 'LXL_SPIN_US', 'LXL_THP', 'LXL_NOCACHE']
         miss = [w for w in need if w not in r.stdout]
@@ -74,8 +74,67 @@ def cli():
     return bad
 
 
+def opt_size():
+    """Verify -Os compiles, matches -O output under LXL_CHECK=1, shrinks native binaries, and passes -Os to gcc."""
+    lines = [
+        'import "strings"',
+        'fn tiny(a: int, b: int): int { return a + b }',
+    ]
+    for k in range(30):
+        lines.append(
+            f'fn f{k}(a: int, b: int, s: mut &str): int {{\n'
+            f'    let v = tiny(a, {k}) + b\n'
+            f'    if v % 2 == 0 {{ s.addByte(byte(65 + (v % 26))) }}\n'
+            f'    return v * 3\n'
+            f'}}'
+        )
+    stmts = []
+    for k in range(30):
+        for j in range(4):
+            stmts.append(f'        let t_{k}_{j} = f{k}(i + {j}, i + {j + 1}, mut &s)')
+            stmts.append(f'        total += t_{k}_{j}')
+    lines.append(
+        'fn main() {\n'
+        '    var s = ""\n'
+        '    var total = 0\n'
+        '    for i in 0..10 {\n'
+        + '\n'.join(stmts) + '\n'
+        '    }\n'
+        '    println(intToStr(total) + ":" + intToStr(len(s)))\n'
+        '}'
+    )
+    src = '\n'.join(lines) + '\n'
+    with tempfile.TemporaryDirectory(prefix='lxlos_') as tmp:
+        p = os.path.join(tmp, 'p.lxl')
+        with open(p, 'w') as f:
+            f.write(src)
+        b_o = os.path.join(tmp, 'p_O')
+        b_os = os.path.join(tmp, 'p_Os')
+        b_oss = os.path.join(tmp, 'p_Os_strip')
+        for flag, out in (('-O', b_o), ('-Os', b_os), ('-Os', b_oss)):
+            extra = ['--strip'] if out == b_oss else []
+            r = subprocess.run([cbuild.LXLC, p, flag] + extra + ['-o', out], capture_output=True, text=True)
+            if r.returncode != 0:
+                return [f"build {flag} {extra} failed: {r.stderr.strip()[:200]}"]
+        ro = subprocess.run([b_o], capture_output=True, text=True, env=dict(os.environ, LXL_CHECK='1'))
+        ros = subprocess.run([b_os], capture_output=True, text=True, env=dict(os.environ, LXL_CHECK='1'))
+        if ro.returncode != 0 or ros.returncode != 0 or ro.stdout != ros.stdout:
+            return [f"run mismatch: -O ({ro.returncode}, {ro.stdout!r}) vs -Os ({ros.returncode}, {ros.stdout!r})"]
+        so, sos, soss = os.path.getsize(b_o), os.path.getsize(b_os), os.path.getsize(b_oss)
+        if not (soss < sos < so):
+            return [f"expected stripped -Os < -Os < -O, got {soss} / {sos} / {so}"]
+        rj = subprocess.run([cbuild.LXLC, p, '-Os', '--emit-c-json'], capture_output=True, text=True)
+        if rj.returncode != 0 or '"-Os"' not in rj.stdout:
+            return [f"--emit-c-json -Os missing -Os in cmd: {rj.returncode} {rj.stdout[:200]!r}"]
+    return []
+
+
 bad_cli = cli()
 for m in bad_cli:
     print(f"FAIL cli {m}")
 print(f"== tests/compiler/cli: {3 - len(bad_cli)} passed, {len(bad_cli)} failed")
-sys.exit(status or (1 if bad or bad_cli else 0))
+bad_os = opt_size()
+for m in bad_os:
+    print(f"FAIL opt_size {m}")
+print(f"== tests/compiler/opt_size: {1 - len(bad_os)} passed, {len(bad_os)} failed")
+sys.exit(status or (1 if bad or bad_cli or bad_os else 0))

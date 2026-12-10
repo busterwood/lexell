@@ -682,8 +682,8 @@ replicas.
 in this directory, `lxa -c` continues the latest one, and `lxa run PROMPT`
 drives a session without the screen (for scripts and tests).
 
-Build it with `lexell/compiler/out/lxlc lexell/cmd/lxa.lxl -O -o lexell/cmd/out/lxa`
-(`cmd/out/` is not in git); `~/.local/bin/lxa` links to that file, so a rebuild is all
+Build it with `lexell/compiler/out/lxlc lexell/cmd/lxa.lxl -Os -o lexell/cmd/out/lxa`
+(`-O` for speed, `--strip` to omit `.symtab`; `cmd/out/` is not in git); `~/.local/bin/lxa` links to that file, so a rebuild is all
 an update needs.
 
 | Module | Does |

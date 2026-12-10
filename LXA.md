@@ -384,10 +384,10 @@ request needs.
 Build it with the Lexell compiler, from the repository's root:
 
 ```sh
-lexell/compiler/out/lxlc lexell/cmd/lxa.lxl -O -o lexell/cmd/out/lxa
+lexell/compiler/out/lxlc lexell/cmd/lxa.lxl -Os -o lexell/cmd/out/lxa
 ```
 
-Pass `--strip` to omit the symbol table (3.7 MB). Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
+Use `-O` instead of `-Os` to optimize for peak speed rather than binary size, and pass `--strip` to omit the symbol table. Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
 `~/.config/lxa/config.yaml` and set your providers and models, or start lxa and use
 `/connect`. A project's `.lxa/config.yaml` is merged over the user's. API keys are never
 stored in the config. Each one is read from an environment variable, or from a command
