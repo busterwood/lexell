@@ -705,9 +705,12 @@ Tests: `lib/tests/run/lxa_*.lxl` (the library runner), `cmd/lxa_gate.py`
 
 `lexterm.lxl` is a GPU terminal in the style of Kitty, built on SDL3 +
 OpenGL. It has tabs, FreeType text (with the pure-Lexil `tui_ttf` fallback),
-scrollback, selection, clipboard/paste, SGR mouse reporting and a YAML
-`config.yaml`; the Kitty graphics, keyboard, text-sizing and notification
-protocols are the next block. The design and module contracts are in
+bold/italic faces, a fallback chain and colour emoji, scrollback, selection,
+clipboard/paste, SGR mouse reporting and a YAML `config.yaml`. It speaks the
+Kitty keyboard and graphics protocols (direct/file images), OSC 99
+notifications, OSC 9;4 progress and OSC 66 scaled text overlays; graphics
+placeholders/animation, notification actions and true multicell text sizing
+are the next block. The design and module contracts are in
 [../design/lexterm.md](../design/lexterm.md).
 
 Build and run it from the repository root:
@@ -716,7 +719,7 @@ Build and run it from the repository root:
     ./lexell/cmd/out/lexterm
     ./lexell/tools/lexterm_smoke.sh          # both SDL drivers
 
-It needs SDL3, OpenGL and libfreetype at runtime. `tools/lexterm.example.yaml`
+It needs SDL3, OpenGL, libfreetype and libharfbuzz at runtime. `tools/lexterm.example.yaml`
 is a commented `~/.config/lexterm/config.yaml`; `tools/lexterm.terminfo` and
 its installer provide `xterm-lexterm` (select it with
 `LEXTERM_TERM=xterm-lexterm`).
