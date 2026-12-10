@@ -54,7 +54,8 @@ CREATE TABLE session (
     owner_heartbeat INTEGER NOT NULL DEFAULT 0,
     thinking TEXT NOT NULL DEFAULT '',
     forked_session INTEGER,
-    forked_entry INTEGER);
+    forked_entry INTEGER,
+    active_ms INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX session_project ON session(project_id, updated);
 CREATE TABLE agent (
     id INTEGER PRIMARY KEY,
@@ -149,6 +150,23 @@ CREATE TABLE constraint_item (
     text TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
     created INTEGER NOT NULL);
+CREATE TABLE usage_log (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL,
+    agent_id INTEGER NOT NULL,
+    agent_label TEXT NOT NULL,
+    agent_def TEXT NOT NULL,
+    is_subagent INTEGER NOT NULL DEFAULT 0,
+    model TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'reply',
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    tokens_cached INTEGER NOT NULL DEFAULT 0,
+    tokens_reasoning INTEGER NOT NULL DEFAULT 0,
+    cost TEXT NOT NULL DEFAULT '0',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created INTEGER NOT NULL);
+CREATE INDEX usage_log_session ON usage_log(session_id, id);
 CREATE VIRTUAL TABLE entry_fts USING fts5(search_text, content='entry', content_rowid='id',
     tokenize='porter unicode61 remove_diacritics 2');
 CREATE TRIGGER entry_index AFTER INSERT ON entry BEGIN
@@ -296,9 +314,21 @@ fn (s: &Store) migrate(): Result[Unit, Error] {
                 "agent_id INTEGER NOT NULL, entry_id INTEGER NOT NULL, command TEXT NOT NULL, pgid INTEGER NOT NULL, " +
                 "start_time INTEGER NOT NULL, started INTEGER NOT NULL, ended INTEGER, status TEXT NOT NULL DEFAULT '', " +
                 "background INTEGER NOT NULL DEFAULT 0, log TEXT NOT NULL DEFAULT '')")
+            // And active_ms on session (elapsed active run duration across turns/resumes).
+            if (try queryInt(db, "SELECT count(*) FROM pragma_table_info('session') WHERE name = 'active_ms'", &[])) == 0 {
+                try db.exec("ALTER TABLE session ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0")
+            }
             // And the persistent constraint ledger (survives repeated compactions).
             try db.exec("CREATE TABLE IF NOT EXISTS constraint_item (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, " +
                 "text TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL)")
+            // And per-request usage_log (tokens/cost attributed to each model and agent).
+            try db.exec("CREATE TABLE IF NOT EXISTS usage_log (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, " +
+                "agent_id INTEGER NOT NULL, agent_label TEXT NOT NULL, agent_def TEXT NOT NULL, " +
+                "is_subagent INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'reply', " +
+                "tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, " +
+                "tokens_cached INTEGER NOT NULL DEFAULT 0, tokens_reasoning INTEGER NOT NULL DEFAULT 0, " +
+                "cost TEXT NOT NULL DEFAULT '0', duration_ms INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL)")
+            try db.exec("CREATE INDEX IF NOT EXISTS usage_log_session ON usage_log(session_id, id)")
             return Ok(Unit{})
         }
         if v > SCHEMA_VERSION {
@@ -1701,4 +1731,178 @@ pub fn constraintsNote(db: &sqlite.Db, session: int): Result[str, Error] {
     }
     if omitted > 0 { out += $"- ({omitted} older pinned constraint(s) omitted for budget)\n" }
     return Ok(strings.trim(&out))
+}
+
+// ---- per-session usage & model breakdown ledger
+
+pub fn addSessionActiveMs(db: &sqlite.Db, session: int, ms: int): Result[Unit, Error] {
+    if session <= 0 || ms <= 0 { return Ok(Unit{}) }
+    try db.run("UPDATE session SET active_ms = active_ms + ? WHERE id = ?", &[V.Int(ms), V.Int(session)])
+    return Ok(Unit{})
+}
+
+pub fn recordUsageLog(db: &sqlite.Db, session: int, agentId: int, agentLabel: &str, agentDef: &str,
+        isSubagent: bool, model: &str, kind: &str, u: lxa_core.Usage, cost: Decimal, durationMs: int): Result[Unit, Error] {
+    if session <= 0 { return Ok(Unit{}) }
+    if u.input == 0 && u.output == 0 && u.cached == 0 && u.reasoning == 0 && cost.isZero() { return Ok(Unit{}) }
+    let dur = if durationMs > 0 { durationMs } else { 0 }
+    try db.run("INSERT INTO usage_log(session_id, agent_id, agent_label, agent_def, is_subagent, model, kind, " +
+        "tokens_in, tokens_out, tokens_cached, tokens_reasoning, cost, duration_ms, created) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        &[V.Int(session), V.Int(agentId), txt(agentLabel), txt(agentDef),
+          V.Int(if isSubagent { 1 } else { 0 }), txt(model), txt(kind),
+          V.Int(u.input), V.Int(u.output), V.Int(u.cached), V.Int(u.reasoning),
+          txt(&cost.toStr()), V.Int(dur), V.Int(now())])
+    return Ok(Unit{})
+}
+
+pub type UsageBreakdownRow = record {
+    pub model: str
+    pub agentLabel: str
+    pub agentDef: str
+    pub isSubagent: bool
+    pub tokensFreshIn: int
+    pub tokensOut: int
+    pub tokensCached: int
+    pub totalTokens: int
+    pub cost: Decimal
+    pub requests: int
+}
+
+pub type SessionUsage = record {
+    pub sessionId: int
+    pub title: str
+    pub created: int
+    pub updated: int
+    pub activeMs: int
+    pub totalFreshIn: int
+    pub totalOut: int
+    pub totalCached: int
+    pub totalTokens: int
+    pub totalCost: Decimal
+    pub compactions: int
+    pub parentAgents: int
+    pub subagents: int
+    pub rows: []UsageBreakdownRow
+    pub agents: []Agent
+}
+
+pub fn sessionUsage(db: &sqlite.Db, session: int): Result[SessionUsage, Error] {
+    var title = ""
+    var created = 0
+    var updated = 0
+    var activeMs = 0
+    var ss = try db.query("SELECT title, created, updated, active_ms FROM session WHERE id = ?", &[V.Int(session)])
+    if try ss.step() {
+        title = try ss.text(0)
+        created = try ss.int(1)
+        updated = try ss.int(2)
+        activeMs = try ss.int(3)
+    }
+    let agents = try sessionAgents(db, session)
+    var parentAgents = 0
+    var subagents = 0
+    for ag in &agents {
+        if ag.parent == 0 { parentAgents += 1 } else { subagents += 1 }
+    }
+    var rows: []UsageBreakdownRow = []
+    var byKey: FastMap[str, int] = newFastMap()
+    var totalFreshIn = 0
+    var totalOut = 0
+    var totalCached = 0
+    var totalCost = 0m
+    var compactions = 0
+    var sumReqMs = 0
+    var logCount = 0
+
+    var st = try db.query("SELECT model, agent_label, agent_def, is_subagent, tokens_in, tokens_out, tokens_cached, " +
+        "cost, kind, duration_ms FROM usage_log WHERE session_id = ? ORDER BY id ASC", &[V.Int(session)])
+    while try st.step() {
+        logCount += 1
+        let model = try st.text(0)
+        let label = try st.text(1)
+        let defName = try st.text(2)
+        let isSub = (try st.int(3)) != 0
+        let inTok = try st.int(4)
+        let outTok = try st.int(5)
+        let cachedTok = try st.int(6)
+        let rCost = Decimal.parse(&(try st.text(7))).unwrapOr(0m)
+        let kind = try st.text(8)
+        let durMs = try st.int(9)
+        if kind == "compact" { compactions += 1 }
+        if durMs > 0 { sumReqMs += durMs }
+
+        let freshIn = if inTok > cachedTok { inTok - cachedTok } else { 0 }
+        let rowTot = freshIn + outTok + cachedTok
+        totalFreshIn += freshIn
+        totalOut += outTok
+        totalCached += cachedTok
+        totalCost = totalCost.add(rCost)
+
+        let k = $"{model}\x01{label}\x01{if isSub { 1 } else { 0 }}"
+        if byKey.has(&k) {
+            let idx = byKey.getOr(&k, 0)
+            rows[idx].tokensFreshIn += freshIn
+            rows[idx].tokensOut += outTok
+            rows[idx].tokensCached += cachedTok
+            rows[idx].totalTokens += rowTot
+            rows[idx].cost = rows[idx].cost.add(rCost)
+            rows[idx].requests += 1
+        } else {
+            byKey.put(k, len(rows))
+            append(mut &rows, UsageBreakdownRow{
+                model: model, agentLabel: label, agentDef: defName, isSubagent: isSub,
+                tokensFreshIn: freshIn, tokensOut: outTok, tokensCached: cachedTok,
+                totalTokens: rowTot, cost: rCost, requests: 1
+            })
+        }
+    }
+
+    // Backfill view for pre-existing sessions recorded before usage_log existed.
+    if logCount == 0 {
+        for ag in &agents {
+            if ag.tokensIn == 0 && ag.tokensOut == 0 && ag.tokensCached == 0 && ag.cost.isZero() { continue }
+            let freshIn = if ag.tokensIn > ag.tokensCached { ag.tokensIn - ag.tokensCached } else { 0 }
+            let rowTot = freshIn + ag.tokensOut + ag.tokensCached
+            totalFreshIn += freshIn
+            totalOut += ag.tokensOut
+            totalCached += ag.tokensCached
+            totalCost = totalCost.add(ag.cost)
+            append(mut &rows, UsageBreakdownRow{
+                model: ag.model.clone(), agentLabel: ag.label.clone(), agentDef: ag.def.clone(),
+                isSubagent: ag.parent != 0,
+                tokensFreshIn: freshIn, tokensOut: ag.tokensOut, tokensCached: ag.tokensCached,
+                totalTokens: rowTot, cost: ag.cost, requests: if ag.replies > 0 { ag.replies } else { 1 }
+            })
+        }
+        compactions = try queryInt(db, "SELECT count(*) FROM entry e JOIN agent a ON e.agent_id = a.id " +
+            "WHERE a.session_id = ? AND e.kind IN ('summary', 'pruned')", &[V.Int(session)])
+    }
+
+    // Sort descending by totalTokens, then model/agent.
+    for i in 1..len(rows) {
+        var j = i
+        while j > 0 && (rows[j].totalTokens > rows[j - 1].totalTokens ||
+                (rows[j].totalTokens == rows[j - 1].totalTokens && rows[j].model < rows[j - 1].model)) {
+            let tmp = rows[j].clone()
+            rows[j] = rows[j - 1].clone()
+            rows[j - 1] = tmp
+            j -= 1
+        }
+    }
+
+    let totalTokens = totalFreshIn + totalOut + totalCached
+    var effMs = activeMs
+    if effMs <= 0 && sumReqMs > 0 { effMs = sumReqMs }
+    if effMs <= 0 && updated > created && totalTokens > 0 { effMs = (updated - created) * 1000 }
+    return Ok(SessionUsage{
+        sessionId: session, title: title, created: created, updated: updated, activeMs: effMs,
+        totalFreshIn: totalFreshIn, totalOut: totalOut, totalCached: totalCached,
+        totalTokens: totalTokens, totalCost: totalCost, compactions: compactions,
+        parentAgents: parentAgents, subagents: subagents, rows: rows, agents: agents
+    })
+}
+
+pub fn (s: &Store) usageOf(session: int): Result[SessionUsage, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[SessionUsage, Error] { return sessionUsage(db, session) })
 }
