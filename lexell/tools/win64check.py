@@ -60,12 +60,16 @@ def run_test(path, compiler, runner):
         if c.returncode != 0:
             return rel, 'compile failed: %s' % ((c.stdout or '') + (c.stderr or '')).strip()[:300]
         stdin = ''.join(l + '\n' for l in d['stdin'])
-        try:
-            r = subprocess.run(runner.split() + [exe], input=stdin, capture_output=True,
-                               text=True, errors='replace', timeout=d['timeout'] or RUN_TIMEOUT,
-                               env=env_for_wine(), cwd=tmp)
-        except subprocess.TimeoutExpired:
-            return rel, 'run timeout'
+        for attempt in range(2):
+            try:
+                r = subprocess.run(runner.split() + [exe], input=stdin, capture_output=True,
+                                   text=True, errors='replace', timeout=d['timeout'] or RUN_TIMEOUT,
+                                   env=env_for_wine(), cwd=tmp)
+            except subprocess.TimeoutExpired:
+                return rel, 'run timeout'
+            if attempt == 0 and 'recvmsg: Connection reset by peer' in (r.stderr or ''):
+                continue
+            break
     # a Windows console writes CRLF; the directives are one line each
     out = r.stdout.replace('\r\n', '\n')
     # Wine's own lines ("wine: created the configuration directory ...") are not the program's
