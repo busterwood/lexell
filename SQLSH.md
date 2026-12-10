@@ -1,6 +1,6 @@
 # sqlsh
 
-**An in-process, read-only SQL shell for Linux — query `/proc`, `/sys`, network interfaces, live `inotify` & `tail` streams, files, `.gz`/`.zst`/`.tar` archives, CSV/TSV, JSON/YAML, and commands from one ~2.3 MiB binary written in [Lexell](README.md).**
+**An in-process, read-only SQL shell for Linux — query `/proc`, `/sys`, network interfaces, live `inotify` & `tail` streams, files, `.gz`/`.zst`/`.tar` archives, CSV/TSV, JSON/YAML, and commands from one ~1.8 MiB binary (`1.65 MiB` stripped with `-Os`) written in [Lexell](README.md).**
 
 ![Full-screen sqlsh TUI showing Sources catalog sidebar, SQL editor, and Results grid with inline Unicode bars](lexell/docs/sqlsh/sqlsh-tui-workbench.png)
 

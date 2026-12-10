@@ -1,6 +1,6 @@
 # lxa
 
-**OpenCode's way of working, in a 3.8 MB executable that runs in about 23 MB.**
+**OpenCode's way of working, in a 5.3 MB executable (`4.9 MB` stripped with `-Os`) that runs in about 23 MB.**
 
 lxa is a terminal coding agent written in [Lexell](README.md). If you have used
 [OpenCode](https://opencode.ai), you already know how to use it: a full-screen session,
@@ -21,12 +21,12 @@ running at once. The [measurements](#memory-measured) show it stays within both.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lxa-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lxa-summary-light.svg">
-  <img alt="lxa against OpenCode 2.4.4: a 3.8 MB executable against 266.8 MB (532.4 MB installed); 9.8 MB at start, 23.4 MB over a real DeepSeek session and 95.6 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
+  <img alt="lxa against OpenCode 2.4.4: a 5.3 MB executable against 266.8 MB (532.4 MB installed); 9.8 MB at start, 23.4 MB over a real DeepSeek session and 95.6 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
 </picture>
 
 | | lxa | OpenCode 2.4.4 |
 |---|---|---|
-| On disk | 3.8 MB, one executable (3.7 MB with `--strip`) | 266.8 MB executable, 532.4 MB installed |
+| On disk | 5.3 MB (`-Os`), one executable (4.9 MB with `--strip`; 6.4 MB `-O`) | 266.8 MB executable, 532.4 MB installed |
 | At start | 9.8 MB | about 410 MB, idle, before any prompt |
 | A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 23.4 MB peak | |
 | 200 scripted turns, with compaction | levels off at 28–30 MB | |
