@@ -203,10 +203,14 @@ Working and verified on this machine:
   scale. Integer and fractional scales work. Runs scroll with their cells,
   are invalidated by overwriting or erasing any covered cell, and copy as one
   string from the head cell. Head cells outside the visible grid are clipped.
+- Reflow: width changes rewrap the live grid and stored scrollback at line
+  granularity, preserving wide cells and the cursor's view; height changes
+  grow/shrink without truncating cells.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
-Known limits: no reflow; bidi is a compact one-line run reversal for Hebrew/
+Known limits: reflow is line-granular (soft wraps are not remembered, so a
+resized soft-wrapped line is treated as a hard line); bidi is a compact one-line run reversal for Hebrew/
 Arabic (no numbers, embeddings or mirroring); ASCII ligatures are shaped when
 HarfBuzz is present; ZWJ emoji, skin tones and regional-indicator pairs form
 single clusters, but other multi-base graphemes and full UBA shaping are not

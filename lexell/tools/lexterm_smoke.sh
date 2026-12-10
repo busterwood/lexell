@@ -12,7 +12,7 @@ for driver in wayland x11; do
     # A short smoke run reaches its dump before the child exits; 120 frames is
     # too long on some X11 servers, where swap blocks and the child is gone.
     out=$(SDL_VIDEODRIVER=$driver timeout 20 "$root/lexell/cmd/out/lexterm" \
-        --smoke 30 --dump -e /bin/sh -c "printf 'lexterm %s\n' $driver; sleep 10" 2>&1)
+        --smoke 80 --dump -e /bin/sh -c "sleep 1; printf 'lexterm %s\n' $driver; sleep 30" 2>&1)
     rc=$?
     printf '%s\n' "$out"
     if [ "$rc" -ne 0 ]; then
