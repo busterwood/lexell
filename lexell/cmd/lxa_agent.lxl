@@ -60,6 +60,12 @@ const HEARTBEAT_MS = 10000
 const STOP_INTERRUPT = 1
 const STOP_SHUTDOWN = 2
 const STOP_STEER = 3
+// Answers to an AskPermission: allow this call, deny it, or allow every
+// (non-sensitive) file in the directory the prompt names, or in its parent.
+pub const ANSWER_ALLOW = 1
+pub const ANSWER_DENY = 2
+pub const ANSWER_DIR = 3
+pub const ANSWER_PARENT = 4
 
 pub const STOPPED_RUNNING = "lxa stopped while this ran; it may have partly run, so check before repeating it"
 pub const INTERRUPTED = "interrupted by the user"
@@ -78,7 +84,7 @@ pub type Options = record {
 
 type Stop = record { agent: int; p: task.Promise[int] }
 type Waiter = record { agent: int; p: task.Promise[int] }
-type Ask = record { id: int; agent: int; p: task.Promise[int] }
+type Ask = record { id: int; agent: int; p: task.Promise[int]; dir: str; parent: str }
 type Key = record { provider: str; key: str }
 
 type Reg = record {
@@ -93,6 +99,7 @@ type Reg = record {
     waiters: []Waiter
     asks: []Ask
     nextAsk: int
+    grants: []str            // directories the user approved for external files this run
     stopping: bool
     paused: bool
     keys: []Key
@@ -129,7 +136,7 @@ pub type Runtime = record {
 pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts: Options): Runtime {
     let paused = opts.paused
     return Runtime{store: st.share(), bus: bus.share(), reg: task.shared(Reg{opts: opts, cfg: cfg, active: [], waiting: [],
-        deadlocked: [], stops: [], pokes: [], wake: [], waiters: [], asks: [], nextAsk: 1, stopping: false, paused: paused,
+        deadlocked: [], stops: [], pokes: [], wake: [], waiters: [], asks: [], nextAsk: 1, grants: [], stopping: false, paused: paused,
         keys: [], refreshing: false, hb: [], stopped: [], steered: [], jobStarts: [], jobStops: [], jobDone: [], sizes: []}),
         jobs: lxa_jobs.newJobs(), dbs: lxa_db.newManager(), mcp: lxa_mcp_host.newManager(),
         acp: lxa_acp_host.newManager()}
@@ -471,18 +478,50 @@ pub fn (rt: &Runtime) switchDefinition(agent: int, name: &str): Result[Unit, lxa
 
 // ---- permissions asked of the user
 
-// Answers an AskPermission event.
-pub fn (rt: &Runtime) answer(ask: int, allow: bool) {
+// Answers an AskPermission event. ANSWER_DIR and ANSWER_PARENT add the
+// directory (or its parent) to this run's grants, and answer asks already
+// waiting for a file inside it without showing them.
+pub fn (rt: &Runtime) answer(ask: int, choice: int) {
     var p: []task.Promise[int] = []
+    var auto: []task.Promise[int] = []
     rt.reg.with(fn(r: mut &Reg) {
+        var grant = ""
+        if choice == ANSWER_DIR || choice == ANSWER_PARENT {
+            for a in &r.asks {
+                if a.id != ask { continue }
+                grant = if choice == ANSWER_DIR { a.dir.clone() } else { a.parent.clone() }
+            }
+            if len(grant) > 0 {
+                var kept: []str = []
+                for g in &r.grants {
+                    if !lxa_tools.underDir(&g, &grant) { append(mut &kept, g.clone()) }
+                }
+                append(mut &kept, grant.clone())
+                r.grants = kept
+            }
+        }
         var keep: []Ask = []
         while len(r.asks) > 0 {
             let a = pop(mut &r.asks)
-            if a.id == ask { append(mut &p, a.p) } else { append(mut &keep, a) }
+            if a.id == ask {
+                append(mut &p, a.p)
+            } else if len(grant) > 0 && lxa_tools.underDir(&a.dir, &grant) {
+                append(mut &auto, a.p)
+            } else {
+                append(mut &keep, a)
+            }
         }
         r.asks = keep
     })
-    for x in p { x.complete(if allow { 1 } else { 2 }) }
+    for x in p { x.complete(choice) }
+    for x in auto { x.complete(ANSWER_ALLOW) }
+}
+
+// The directories the user approved this run, for decide().
+fn (rt: &Runtime) grants(): []str {
+    var out: []str = []
+    rt.reg.with(fn(r: mut &Reg) { for g in &r.grants { append(mut &out, g.clone()) } })
+    return out
 }
 
 // ---- sessions
@@ -2669,7 +2708,7 @@ fn answerTask(f: task.Future[int]): Done {
 // Asks the user without registering an extra r.stops waiter (for tasks nested
 // under an outer rt.race such as ACP callbacks). interrupt() and shutdown()
 // both complete r.asks for this agent.
-fn (rt: &Runtime) askUserRaw(agent: int, tool: &str, detail: &str): Option[bool] {
+fn (rt: &Runtime) askUserRaw(agent: int, tool: &str, detail: &str, dir: &str, parent: &str): Option[int] {
     let task.Handoff{promise: p, future: f} = task.promise[int]()
     var id = 0
     var stopped = false
@@ -2679,40 +2718,44 @@ fn (rt: &Runtime) askUserRaw(agent: int, tool: &str, detail: &str): Option[bool]
         for s in &r.stopped { if s == agent { stopped = true; return } }
         id = r.nextAsk
         r.nextAsk += 1
-        append(mut &r.asks, Ask{id: id, agent: agent, p: pop(mut &pp)})
+        append(mut &r.asks, Ask{id: id, agent: agent, p: pop(mut &pp), dir: dir.clone(), parent: parent.clone()})
     })
     if stopped { return None }
-    rt.bus.publish(lxa_core.Event.AskPermission{agent: agent, ask: id, tool: tool.clone(), detail: detail.clone()})
+    rt.bus.publish(lxa_core.Event.AskPermission{agent: agent, ask: id, tool: tool.clone(), detail: detail.clone(),
+        dir: dir.clone(), parent: parent.clone()})
     return match f.wait() {
-        Ok(v) { if rt.stopping() { None } else { Some(v == 1) } }
+        Ok(v) { if rt.stopping() { None } else { Some(v) } }
         Err(_) { None }
     }
 }
 
-// Asks the user whether agent may run a call; true to allow.
-fn (rt: &Runtime) askUser(agent: int, tool: &str, detail: &str): Option[bool] {
+// Asks the user whether agent may run a call: ANSWER_ALLOW, ANSWER_DENY,
+// ANSWER_DIR or ANSWER_PARENT. dir and parent are the directories the
+// prompt may offer ("" when it may not).
+fn (rt: &Runtime) askUser(agent: int, tool: &str, detail: &str, dir: &str, parent: &str): Option[int] {
     let task.Handoff{promise: p, future: f} = task.promise[int]()
     var id = 0
     var pp = [p]
     rt.reg.with(fn(r: mut &Reg) {
         id = r.nextAsk
         r.nextAsk += 1
-        append(mut &r.asks, Ask{id: id, agent: agent, p: pop(mut &pp)})
+        append(mut &r.asks, Ask{id: id, agent: agent, p: pop(mut &pp), dir: dir.clone(), parent: parent.clone()})
     })
-    rt.bus.publish(lxa_core.Event.AskPermission{agent: agent, ask: id, tool: tool.clone(), detail: detail.clone()})
+    rt.bus.publish(lxa_core.Event.AskPermission{agent: agent, ask: id, tool: tool.clone(), detail: detail.clone(),
+        dir: dir.clone(), parent: parent.clone()})
     var ff = [f]
     let d = task.scoped(fn(s: mut &task.Scope): Done {
         let w = s.start(answerTask, pop(mut &ff))
         return rt.race(agent, s, w)
     })
     match d {
-        Done.Answered(v) { return Some(v == 1) }
+        Done.Answered(v) { return Some(v) }
         Done.Stopped(code) {
             if code == STOP_STEER { rt.steeredDone(agent) }
             else if code == STOP_INTERRUPT { rt.stopped(agent) }
             return None
         }
-        else { return Some(false) }
+        else { return Some(ANSWER_DENY) }
     }
 }
 
@@ -2768,14 +2811,15 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
             if !has { problem = $"this agent has no tool {c.name}" }
         }
         if len(problem) == 0 && c.status == "pending" {
-            var eff = lxa_tools.decide(&su.rec.rules, &c.name, &args, &o.root)
+            let grants = rt.grants()
+            var eff = lxa_tools.decide(&su.rec.rules, &c.name, &args, &o.root, &grants)
             if c.name == lxa_mcp_host.MCP_INVOKE_NAME {
                 let target = lxa_tools.argStr(&args, "tool_name")
                 let inner = match args.get("arguments") {
                     Some(v) { if v.isObject() { v.clone() } else { json.object() } }
                     None { json.object() }
                 }
-                let teff = lxa_tools.decide(&su.rec.rules, &target, &inner, &o.root)
+                let teff = lxa_tools.decide(&su.rec.rules, &target, &inner, &o.root, &grants)
                 if teff == lxa_config.Effect.Deny { eff = lxa_config.Effect.Deny }
                 else if teff == lxa_config.Effect.Ask && eff == lxa_config.Effect.Allow { eff = lxa_config.Effect.Ask }
             }
@@ -2785,8 +2829,14 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
                 lxa_config.Effect.Ask {
                     if o.yes {
                     } else if o.interactive {
-                        match rt.askUser(agent, &c.name, &lxa_store.callLine(&c.name, &c.args)) {
-                            Some(yes) { if !yes { problem = "the user denied this call" } }
+                        var dir = ""
+                        var parent = ""
+                        match lxa_tools.scopeOf(&c.name, &args, &o.root) {
+                            Some(s) { dir = s.dir.clone(); parent = s.parent.clone() }
+                            None {}
+                        }
+                        match rt.askUser(agent, &c.name, &lxa_store.callLine(&c.name, &c.args), &dir, &parent) {
+                            Some(choice) { if choice == ANSWER_DENY { problem = "the user denied this call" } }
                             None { return false }
                         }
                     } else {
@@ -3903,7 +3953,8 @@ fn (p: &AcpPerm) decide(req: &lxa_acp.PermissionRequest): Option[str] {
     let o = p.rt.options()
     let tool = mapAcpToolKind(&req.kind, &req.title)
     let args = json.parse(&req.rawInput).unwrapOr(json.object())
-    let eff = lxa_tools.decide(&p.rules, &tool, &args, &o.root)
+    let grants = p.rt.grants()
+    let eff = lxa_tools.decide(&p.rules, &tool, &args, &o.root, &grants)
     match eff {
         lxa_config.Effect.Allow { return pickPermOption(&req.options, true) }
         lxa_config.Effect.Deny { return pickPermOption(&req.options, false) }
@@ -3912,8 +3963,14 @@ fn (p: &AcpPerm) decide(req: &lxa_acp.PermissionRequest): Option[str] {
             if !o.interactive { return pickPermOption(&req.options, false) }
             let label = if len(req.title) > 0 { req.title.clone() } else { tool.clone() }
             let detail = if len(req.rawInput) > 0 { req.rawInput.clone() } else { label.clone() }
-            return match p.rt.askUserRaw(p.agent, &label, &detail) {
-                Some(yes) { pickPermOption(&req.options, yes) }
+            var dir = ""
+            var parent = ""
+            match lxa_tools.scopeOf(&tool, &args, &o.root) {
+                Some(s) { dir = s.dir.clone(); parent = s.parent.clone() }
+                None {}
+            }
+            return match p.rt.askUserRaw(p.agent, &label, &detail, &dir, &parent) {
+                Some(choice) { pickPermOption(&req.options, choice != ANSWER_DENY) }
                 None { None }
             }
         }
@@ -4114,7 +4171,8 @@ fn (ex: &AcpExec) exec(rawName: &str, args: &json.Json): lxa_tools.Out {
         if t == &name || lxa_tools.canonicalToolName(t) == &name { has = true; break }
     }
     if !has { return lxa_tools.fail($"this agent has no tool {name}") }
-    let eff = lxa_tools.decide(&su.rec.rules, &name, args, &o.root)
+    let grants = ex.rt.grants()
+    let eff = lxa_tools.decide(&su.rec.rules, &name, args, &o.root, &grants)
     match eff {
         lxa_config.Effect.Allow {}
         lxa_config.Effect.Deny { return lxa_tools.fail("the permission rules deny this call") }
@@ -4123,8 +4181,14 @@ fn (ex: &AcpExec) exec(rawName: &str, args: &json.Json): lxa_tools.Out {
                 if !o.interactive {
                     return lxa_tools.fail("this call needs the user's permission, and lxa run was not given --yes")
                 }
-                match ex.rt.askUserRaw(ex.agent, &name, &lxa_store.callLine(&name, &args.toStr())) {
-                    Some(yes) { if !yes { return lxa_tools.fail("the user denied this call") } }
+                var dir = ""
+                var parent = ""
+                match lxa_tools.scopeOf(&name, args, &o.root) {
+                    Some(s) { dir = s.dir.clone(); parent = s.parent.clone() }
+                    None {}
+                }
+                match ex.rt.askUserRaw(ex.agent, &name, &lxa_store.callLine(&name, &args.toStr()), &dir, &parent) {
+                    Some(choice) { if choice == ANSWER_DENY { return lxa_tools.fail("the user denied this call") } }
                     None { return lxa_tools.fail(INTERRUPTED) }
                 }
             }

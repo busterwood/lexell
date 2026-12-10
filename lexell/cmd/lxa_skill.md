@@ -82,7 +82,9 @@ permissions:                            # per tool: allow, ask or deny; or by pa
     "git push*": ask
     "rm -rf *": deny
   edit: allow
-  external_directory: ask               # paths outside the project
+  external_directory: ask               # paths outside the project; the prompt can
+                                        # approve the directory or its parent, but
+                                        # dotfiles and system files still ask
 
 agents:                                 # settings for an agent (built-in or a file)
   build:
