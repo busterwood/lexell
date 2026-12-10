@@ -1,16 +1,43 @@
-// tui_ttf: pure-Lexell TrueType (.ttf) parser and 4x4 supersampled anti-aliased
-// glyph rasterizer for high-DPI diagram typography without external renderers.
+// tui_ttf: pure-Lexell TrueType (.ttf) parser and analytic-coverage
+// anti-aliased glyph rasterizer for high-DPI diagram typography and as the
+// terminal's fallback engine, without external renderers.
+//
+// Glyph outlines are scaled to device pixels and flattened into a raster.Path
+// (module raster), whose filler integrates exact per-pixel area coverage: the
+// old 4x4 supersampler had 17 possible edge values, this has the exact one.
+// Coverage bytes stay linear area, the convention BitmapGlyph.alpha and
+// FreeType already use, so the terminal's atlas and lexterm_font are
+// unaffected; blending is done in linear light through module srgb.
+//
+// Sizes up to 16px get light hinting: outline points that join a near-vertical
+// segment are snapped in x to the pixel grid (and near-horizontal ones in y)
+// when they lie within 0.22px of it, and contours are dilated by up to 0.05px
+// to keep small text from thinning out. It is not a bytecode interpreter: the
+// font's `fpgm`/`prep`/`glyf` instructions, blue zones and CVT are not run, so
+// a face that depends on its own hinting (or the twilight zone) gets the
+// geometric outlines, lightly grid-fitted. Hinting applies only at whole-pixel
+// positions (fx = fy = 0) so fractional variants stay distinct.
+//
+// Subpixel positioning: glyphAt(cp, px, fx, fy) rasterizes with the pen at
+// (fx/4, fy/4) of a pixel, and the cache keys on (glyph, px, fx, fy), so the
+// four x offsets a line needs are rasterized once each. glyph() is
+// glyphAt(cp, px, 0, 0), and drawText advances the pen fractionally through
+// the variants.
 import "tui"
 import "tui_gfx"
 import "fs"
 import "io"
 import "os"
 import "proc"
+import "raster"
+import "srgb"
 import "strings"
 import "task"
 
-const SUB = 4
-const PIXEL_FP = 256
+// Light hinting and its snapping tolerance (pixels) and shortest segment.
+const HINT_MAX_PX = 16
+const SNAP_TOL = 0.22f
+const MIN_HINT_SEG = 0.35f
 
 // The internal name for a rasterized glyph: the same record the public API
 // returns, so glyph() hands its bitmap over without copying the alpha array.
@@ -34,12 +61,12 @@ type Contour = record {
     on: []bool
 }
 
-type Edge = record {
-    x0: int
-    y0: int
-    x1: int
-    y1: int
-    dir: int
+// A contour scaled to device pixels (y down), with fractional positioning
+// already applied; hinting edits these floats before they become a Path.
+type DevContour = record {
+    xs: []float
+    ys: []float
+    on: []bool
 }
 
 pub type TtfFont = record {
@@ -54,6 +81,7 @@ pub type TtfFont = record {
     locaOff: int
     hmtxOff: int
     glyfOff: int
+    hint: bool
     cache: FastMap[int, GlyphBmp]
 }
 
@@ -120,6 +148,7 @@ pub fn parseFont(raw: &str): Option[TtfFont] {
         locaOff: locaOff,
         hmtxOff: hmtxOff,
         glyfOff: glyfOff,
+        hint: true,
         cache: newFastMap()
     })
 }
@@ -127,7 +156,7 @@ pub fn parseFont(raw: &str): Option[TtfFont] {
 pub fn emptyFont(): TtfFont {
     return TtfFont{
         data: [], unitsPerEm: 0, ascent: 0, descent: 0, locaFormat: 0, numGlyphs: 0,
-        numHMetrics: 0, cmapOff: 0, locaOff: 0, hmtxOff: 0, glyfOff: 0, cache: newFastMap()
+        numHMetrics: 0, cmapOff: 0, locaOff: 0, hmtxOff: 0, glyfOff: 0, hint: true, cache: newFastMap()
     }
 }
 
@@ -473,197 +502,299 @@ fn (f: &TtfFont) readContours(gid: int, depth: int): []Contour {
     return []
 }
 
-fn addSegment(edges: mut &[]Edge, x0: int, y0: int, x1: int, y1: int) {
-    if y0 == y1 { return }
-    if y0 < y1 {
-        append(edges, Edge{x0: x0, y0: y0, x1: x1, y1: y1, dir: 1})
-    } else {
-        append(edges, Edge{x0: x1, y0: y1, x1: x0, y1: y0, dir: -1})
-    }
+// ---------------------------------------------------------------- hinting
+
+fn absf(x: float): float {
+    return if x < 0.0f { -x } else { x }
 }
 
-fn flattenQuad(edges: mut &[]Edge, x0: int, y0: int, x1: int, y1: int, x2: int, y2: int, depth: int) {
-    let dx = x0 - 2 * x1 + x2
-    let dy = y0 - 2 * y1 + y2
-    let adx = if dx < 0 { -dx } else { dx }
-    let ady = if dy < 0 { -dy } else { dy }
-    if (adx + ady <= 48) || depth >= 6 {
-        addSegment(edges, x0, y0, x2, y2)
-        return
-    }
-    let q0x = (x0 + x1) / 2
-    let q0y = (y0 + y1) / 2
-    let q1x = (x1 + x2) / 2
-    let q1y = (y1 + y2) / 2
-    let mx = (q0x + q1x) / 2
-    let my = (q0y + q1y) / 2
-    flattenQuad(edges, x0, y0, q0x, q0y, mx, my, depth + 1)
-    flattenQuad(edges, mx, my, q1x, q1y, x2, y2, depth + 1)
+fn isNearVertical(x0: float, y0: float, x1: float, y1: float): bool {
+    let dx = absf(x1 - x0)
+    let dy = absf(y1 - y0)
+    return dy >= MIN_HINT_SEG && dx <= dy * 0.35f
 }
 
-fn buildGlyphEdges(contours: &[]Contour, pxSize: int, upem: int): []Edge {
-    var edges: []Edge = []
-    for ct in contours {
-        let n = len(ct.xs)
-        if n < 2 { continue }
-        var sx: []int = []
-        var sy: []int = []
+fn isNearHorizontal(x0: float, y0: float, x1: float, y1: float): bool {
+    let dx = absf(x1 - x0)
+    let dy = absf(y1 - y0)
+    return dx >= MIN_HINT_SEG && dy <= dx * 0.35f
+}
+
+// Grid-fits a point: when it is within SNAP_TOL of a whole pixel, move it
+// there. The caller decides which axis by which neighbour segment is
+// near-vertical or near-horizontal.
+fn snapNear(v: float): float {
+    let r = (v + 0.5f).floor()
+    if absf(v - r) <= SNAP_TOL { return r }
+    return v
+}
+
+// Light automatic hinting: stem edges (near-vertical segments) have their x
+// snapped to the pixel grid, and horizontal features (near-horizontal
+// segments: baselines, crossbars, the top of x) their y. Only the points that
+// join such a segment move, so connectivity and the advance are untouched.
+// Unlike a TrueType hinter this does not know stems, zones or the CVT; it is
+// deliberately branch-free and only does anything at small sizes.
+fn hintContours(cs: mut &[]DevContour, pxSize: int) {
+    if pxSize > HINT_MAX_PX { return }
+    for ci in 0..len(cs) {
+        let n = len(cs[ci].xs)
+        if n < 3 { continue }
         for i in 0..n {
-            append(mut &sx, (ct.xs[i] * pxSize * PIXEL_FP) / upem)
-            append(mut &sy, (-ct.ys[i] * pxSize * PIXEL_FP) / upem)
+            let p = (i + n - 1) % n
+            let q = (i + 1) % n
+            let vSide = isNearVertical(cs[ci].xs[p], cs[ci].ys[p], cs[ci].xs[i], cs[ci].ys[i]) ||
+                isNearVertical(cs[ci].xs[i], cs[ci].ys[i], cs[ci].xs[q], cs[ci].ys[q])
+            let hSide = isNearHorizontal(cs[ci].xs[p], cs[ci].ys[p], cs[ci].xs[i], cs[ci].ys[i]) ||
+                isNearHorizontal(cs[ci].xs[i], cs[ci].ys[i], cs[ci].xs[q], cs[ci].ys[q])
+            if vSide { cs[ci].xs[i] = snapNear(cs[ci].xs[i]) }
+            if hSide { cs[ci].ys[i] = snapNear(cs[ci].ys[i]) }
         }
-        // Start from an on-curve point (explicit or implied midpoint of 0 and n-1).
-        var startX = 0
-        var startY = 0
-        var idx = 0
-        if ct.on[0] {
-            startX = sx[0]
-            startY = sy[0]
-            idx = 1
-        } else if ct.on[n - 1] {
-            startX = sx[n - 1]
-            startY = sy[n - 1]
-            idx = 0
-        } else {
-            startX = (sx[n - 1] + sx[0]) / 2
-            startY = (sy[n - 1] + sy[0]) / 2
-            idx = 0
+    }
+}
+
+// The stem-darkening amount per side, in pixels: roughly half a 1/16 px at
+// 9px, fading to nothing by 16px. Small text without it looks washed out on a
+// dark background once the coverage is gamma-correct.
+fn stemDarken(pxSize: int): float {
+    if pxSize >= HINT_MAX_PX { return 0.0f }
+    return 0.05f * float(HINT_MAX_PX - pxSize + 1) / 8.0f
+}
+
+// Dilates every contour outwards by d pixels along its normal, which widens
+// stems by 2*d. The outward side comes from the contour's signed area, so a
+// counter (a hole) shrinks by the same amount as the outline grows.
+fn darkenContours(cs: mut &[]DevContour, d: float) {
+    if d <= 0.0f { return }
+    for ci in 0..len(cs) {
+        let n = len(cs[ci].xs)
+        if n < 3 { continue }
+        var area = 0.0f
+        for i in 0..n {
+            let j = (i + 1) % n
+            area += cs[ci].xs[i] * cs[ci].ys[j] - cs[ci].xs[j] * cs[ci].ys[i]
         }
-        var curX = startX
-        var curY = startY
-        var steps = 0
-        while steps < n {
-            let pIdx = (idx + steps) % n
-            if ct.on[pIdx] {
-                addSegment(mut &edges, curX, curY, sx[pIdx], sy[pIdx])
-                curX = sx[pIdx]
-                curY = sy[pIdx]
-                steps += 1
-            } else {
-                let cx = sx[pIdx]
-                let cy = sy[pIdx]
-                let nextIdx = (idx + steps + 1) % n
-                if ct.on[nextIdx] {
-                    flattenQuad(mut &edges, curX, curY, cx, cy, sx[nextIdx], sy[nextIdx], 0)
-                    curX = sx[nextIdx]
-                    curY = sy[nextIdx]
-                    steps += 2
-                } else {
-                    let mx = (cx + sx[nextIdx]) / 2
-                    let my = (cy + sy[nextIdx]) / 2
-                    flattenQuad(mut &edges, curX, curY, cx, cy, mx, my, 0)
-                    curX = mx
-                    curY = my
-                    steps += 1
-                }
+        let side = if area >= 0.0f { 1.0f } else { -1.0f }
+        var nx: []float = array(n, 0.0f)
+        var ny: []float = array(n, 0.0f)
+        for i in 0..n {
+            let p = (i + n - 1) % n
+            let q = (i + 1) % n
+            let ax = cs[ci].xs[i] - cs[ci].xs[p]
+            let ay = cs[ci].ys[i] - cs[ci].ys[p]
+            let bx = cs[ci].xs[q] - cs[ci].xs[i]
+            let by = cs[ci].ys[q] - cs[ci].ys[i]
+            let al = (ax * ax + ay * ay).sqrt()
+            let bl = (bx * bx + by * by).sqrt()
+            var mx = 0.0f
+            var my = 0.0f
+            if al > 0.0001f {
+                mx += ay / al
+                my += -ax / al
+            }
+            if bl > 0.0001f {
+                mx += by / bl
+                my += -bx / bl
+            }
+            let ml = (mx * mx + my * my).sqrt()
+            if ml > 0.0001f {
+                nx[i] = side * d * mx / ml
+                ny[i] = side * d * my / ml
             }
         }
-        if curX != startX || curY != startY {
-            addSegment(mut &edges, curX, curY, startX, startY)
+        for i in 0..n {
+            cs[ci].xs[i] += nx[i]
+            cs[ci].ys[i] += ny[i]
         }
     }
-    return edges
 }
 
-fn (f: mut &TtfFont) rasterizeGlyph(gid: int, pxSize: int): GlyphBmp {
-    let key = (gid << 10) | pxSize
+// ---------------------------------------------------------------- outlines
+
+// Scales the font-unit contours to device pixels (y down), applying the
+// fractional pen offset (fx, fy in quarter pixels).
+fn scaleContours(contours: &[]Contour, pxSize: int, upem: int, fx: int, fy: int): []DevContour {
+    let s = float(pxSize) / float(upem)
+    let dx = float(fx) * 0.25f
+    let dy = float(fy) * 0.25f
+    var out: []DevContour = []
+    for ct in contours {
+        let n = len(ct.xs)
+        var xs: []float = array(n, 0.0f)
+        var ys: []float = array(n, 0.0f)
+        for i in 0..n {
+            xs[i] = float(ct.xs[i]) * s + dx
+            ys[i] = -float(ct.ys[i]) * s + dy
+        }
+        append(mut &out, DevContour{xs: xs, ys: ys, on: ct.on.clone()})
+    }
+    return out
+}
+
+// Adds one (already scaled and shifted) contour to a path, turning TrueType's
+// on/off-curve points into line and quadratic segments; two consecutive
+// off-curve points imply an on-curve midpoint between them.
+fn addContourToPath(path: mut &raster.Path, xs: &[]float, ys: &[]float, on: &[]bool) {
+    let n = len(xs)
+    if n < 2 { return }
+    var start = 0
+    var hasStart = false
+    if on[0] {
+        start = 0
+        hasStart = true
+    } else if on[n - 1] {
+        start = n - 1
+        hasStart = true
+    }
+    if hasStart {
+        path.moveTo(xs[start], ys[start])
+    } else {
+        path.moveTo((xs[n - 1] + xs[0]) * 0.5f, (ys[n - 1] + ys[0]) * 0.5f)
+    }
+    var steps = 0
+    while steps < n {
+        let p = (start + steps) % n
+        if on[p] {
+            path.lineTo(xs[p], ys[p])
+            steps += 1
+        } else {
+            let q = (start + steps + 1) % n
+            if on[q] {
+                path.quadTo(xs[p], ys[p], xs[q], ys[q])
+                steps += 2
+            } else {
+                path.quadTo(xs[p], ys[p], (xs[p] + xs[q]) * 0.5f, (ys[p] + ys[q]) * 0.5f)
+                steps += 1
+            }
+        }
+    }
+}
+
+// The cache key: glyph id, pixel size and the two quarter-pixel offsets. px
+// up to 4095 and gid up to 65535 fit an int with room to spare.
+fn glyphKey(gid: int, pxSize: int, fx: int, fy: int): int {
+    return (((gid * 4096 + pxSize) * 4 + fx) * 4 + fy)
+}
+
+fn emptyBmp(adv: int): GlyphBmp {
+    return GlyphBmp{w: 0, h: 0, ox: 0, oy: 0, adv: adv, alpha: []}
+}
+
+// Drops fully transparent border rows and columns (snapping can put a point
+// exactly on the box edge with no area under it) and moves ox/oy by the
+// amount trimmed, so the ink keeps its place. A blank bitmap stays blank.
+fn trimBitmap(b: GlyphBmp): GlyphBmp {
+    if b.w <= 0 || b.h <= 0 { return b }
+    var x0 = b.w
+    var x1 = -1
+    var y0 = b.h
+    var y1 = -1
+    for y in 0..b.h {
+        let off = y * b.w
+        for x in 0..b.w {
+            if b.alpha[off + x] != 0 {
+                if x < x0 { x0 = x }
+                if x > x1 { x1 = x }
+                if y < y0 { y0 = y }
+                if y > y1 { y1 = y }
+            }
+        }
+    }
+    if x1 < x0 { return emptyBmp(b.adv) }
+    if x0 == 0 && y0 == 0 && x1 == b.w - 1 && y1 == b.h - 1 { return b }
+    let nw = x1 - x0 + 1
+    let nh = y1 - y0 + 1
+    var a: []byte = array(nw * nh, byte(0))
+    for y in 0..nh {
+        let src = (y0 + y) * b.w + x0
+        let dst = y * nw
+        for x in 0..nw { a[dst + x] = b.alpha[src + x] }
+    }
+    return GlyphBmp{w: nw, h: nh, ox: b.ox + x0, oy: b.oy + y0, adv: b.adv, alpha: a}
+}
+
+// Rasterizes one glyph id at pxSize with the pen at (fx/4, fy/4) of a pixel.
+// The bitmap's ox/oy are the offsets from the integer pen (and the baseline)
+// to its top-left; its alpha is w*h linear coverage bytes.
+fn (f: mut &TtfFont) rasterizeGlyph(gid: int, pxSize: int, fx: int, fy: int): GlyphBmp {
+    let key = glyphKey(gid, pxSize, fx, fy)
     if f.cache.has(&key) {
-        return f.cache.getOr(&key, GlyphBmp{w: 0, h: 0, ox: 0, oy: 0, adv: 0, alpha: []})
+        return f.cache.getOr(&key, emptyBmp(0))
     }
     let adv = (f.advanceUnits(gid) * pxSize + f.unitsPerEm / 2) / f.unitsPerEm
     let contours = f.readContours(gid, 0)
     if len(contours) == 0 {
-        let emp = GlyphBmp{w: 0, h: 0, ox: 0, oy: 0, adv: adv, alpha: []}
+        let emp = emptyBmp(adv)
         f.cache.put(key, emp.clone())
         return emp
     }
-    let edges = buildGlyphEdges(&contours, pxSize, f.unitsPerEm)
-    if len(edges) == 0 {
-        let emp = GlyphBmp{w: 0, h: 0, ox: 0, oy: 0, adv: adv, alpha: []}
-        f.cache.put(key, emp.clone())
-        return emp
+    var dev = scaleContours(&contours, pxSize, f.unitsPerEm, fx, fy)
+    // Hinting only at a whole-pixel origin: snapping a fractional outline
+    // would erase the subpixel differences the variants exist for.
+    if f.hint && fx == 0 && fy == 0 && pxSize <= HINT_MAX_PX {
+        hintContours(mut &dev, pxSize)
+        darkenContours(mut &dev, stemDarken(pxSize))
     }
-    var minX = 1 << 30
-    var maxX = -(1 << 30)
-    var minY = 1 << 30
-    var maxY = -(1 << 30)
-    for e in &edges {
-        if e.x0 < minX { minX = e.x0 }
-        if e.x1 < minX { minX = e.x1 }
-        if e.x0 > maxX { maxX = e.x0 }
-        if e.x1 > maxX { maxX = e.x1 }
-        if e.y0 < minY { minY = e.y0 }
-        if e.y0 > maxY { maxY = e.y0 }
-        if e.y1 < minY { minY = e.y1 }
-        if e.y1 > maxY { maxY = e.y1 }
+    var minX = dev[0].xs[0]
+    var maxX = minX
+    var minY = dev[0].ys[0]
+    var maxY = minY
+    for dc in &dev {
+        for i in 0..len(dc.xs) {
+            if dc.xs[i] < minX { minX = dc.xs[i] }
+            if dc.xs[i] > maxX { maxX = dc.xs[i] }
+            if dc.ys[i] < minY { minY = dc.ys[i] }
+            if dc.ys[i] > maxY { maxY = dc.ys[i] }
+        }
     }
-    let px0 = (minX >> 8) - 1
-    let py0 = (minY >> 8) - 1
-    let px1 = ((maxX + 255) >> 8) + 1
-    let py1 = ((maxY + 255) >> 8) + 1
+    // A hair of slack keeps a pixel that is covered by a sliver inside the
+    // bitmap; the coverage rounder drops slivers below 1/510 of a pixel.
+    let px0 = int((minX + 0.0001f).floor())
+    let py0 = int((minY + 0.0001f).floor())
+    let px1 = int((maxX - 0.0001f).ceil())
+    let py1 = int((maxY - 0.0001f).ceil())
     let w = px1 - px0
     let h = py1 - py0
-    if w <= 0 || h <= 0 || w > 256 || h > 256 {
-        let emp = GlyphBmp{w: 0, h: 0, ox: 0, oy: 0, adv: adv, alpha: []}
+    if w <= 0 || h <= 0 || w > 512 || h > 512 {
+        let emp = emptyBmp(adv)
         f.cache.put(key, emp.clone())
         return emp
     }
-    var alpha = array(w * h, byte(0))
-    var crossX: []int = []
-    var crossW: []int = []
-    for py in 0..h {
-        var rowCov = array(w, 0)
-        for subY in 0..SUB {
-            let sy = (py0 + py) * PIXEL_FP + subY * (PIXEL_FP / SUB) + (PIXEL_FP / (SUB * 2))
-            crossX = []
-            crossW = []
-            for e in &edges {
-                if sy >= e.y0 && sy < e.y1 {
-                    let ix = e.x0 + ((e.x1 - e.x0) * (sy - e.y0)) / (e.y1 - e.y0)
-                    append(mut &crossX, ix)
-                    append(mut &crossW, e.dir)
-                }
-            }
-            let nc = len(crossX)
-            for i in 1..nc {
-                let kx = crossX[i]
-                let kw = crossW[i]
-                var j = i - 1
-                while j >= 0 && crossX[j] > kx {
-                    crossX[j + 1] = crossX[j]
-                    crossW[j + 1] = crossW[j]
-                    j -= 1
-                }
-                crossX[j + 1] = kx
-                crossW[j + 1] = kw
-            }
-            if nc == 0 { continue }
-            var ci = 0
-            var wind = 0
-            for px in 0..w {
-                let cellX0 = (px0 + px) * PIXEL_FP
-                for subX in 0..SUB {
-                    let sx = cellX0 + subX * (PIXEL_FP / SUB) + (PIXEL_FP / (SUB * 2))
-                    while ci < nc && crossX[ci] <= sx {
-                        wind += crossW[ci]
-                        ci += 1
-                    }
-                    if wind != 0 { rowCov[px] += 1 }
-                }
-            }
+    let ox = float(px0)
+    let oy = float(py0)
+    var path = raster.newPath()
+    for dc in &dev {
+        var sx: []float = array(len(dc.xs), 0.0f)
+        var sy: []float = array(len(dc.xs), 0.0f)
+        for i in 0..len(dc.xs) {
+            sx[i] = dc.xs[i] - ox
+            sy[i] = dc.ys[i] - oy
         }
-        let off = py * w
-        for px in 0..w {
-            let c = rowCov[px]
-            if c > 0 {
-                let a = (c * 255 + 8) / (SUB * SUB)
-                alpha[off + px] = byte(if a > 255 { 255 } else { a })
-            }
-        }
+        addContourToPath(mut &path, &sx, &sy, &dc.on)
     }
-    let res = GlyphBmp{w: w, h: h, ox: px0, oy: py0, adv: adv, alpha: alpha}
+    let alpha = raster.fill(&path, w, h)
+    let res = trimBitmap(GlyphBmp{w: w, h: h, ox: px0, oy: py0, adv: adv, alpha: alpha})
     f.cache.put(key, res.clone())
     return res
+}
+
+// Turns automatic hinting on or off and drops the cached bitmaps (they depend
+// on it). Hinting is on by default and only affects sizes up to 16px.
+pub fn (f: mut &TtfFont) setHinting(on: bool) {
+    if f.hint == on { return }
+    f.hint = on
+    replace(mut &f.cache, newFastMap())
+}
+
+// Whether automatic hinting is on.
+pub fn (f: &TtfFont) hinting(): bool {
+    return f.hint
+}
+
+// How many bitmaps the glyph cache holds, for tests and diagnostics: one per
+// distinct (glyph, size, fx, fy) rasterized so far.
+pub fn (f: &TtfFont) cachedGlyphs(): int {
+    return f.cache.size()
 }
 
 // The glyph for codepoint cp rasterized at pxSize pixels: the glyph id comes
@@ -673,7 +804,25 @@ fn (f: mut &TtfFont) rasterizeGlyph(gid: int, pxSize: int): GlyphBmp {
 // missing codepoint should show a fallback instead.
 pub fn (f: mut &TtfFont) glyph(cp: int, pxSize: int): BitmapGlyph {
     let gid = f.glyphId(cp)
-    return f.rasterizeGlyph(gid, pxSize)
+    return f.rasterizeGlyph(gid, pxSize, 0, 0)
+}
+
+// The glyph for cp with the pen at a fractional position: fx and fy are
+// quarter-pixel steps (0..3, clamped), so fx=1 shifts the outline 0.25px
+// right. Each (glyph, size, fx, fy) is rasterized once and cached; ox/oy
+// still measure from the integer pen, so a caller draws at
+// (floor(pen) + ox, baseline + oy). glyph(cp, px) is glyphAt(cp, px, 0, 0).
+// Hinting is applied only at fx = fy = 0, so the fractional variants keep
+// their distinct subpixel coverage.
+pub fn (f: mut &TtfFont) glyphAt(cp: int, pxSize: int, fx: int, fy: int): BitmapGlyph {
+    let gid = f.glyphId(cp)
+    var ax = fx
+    var ay = fy
+    if ax < 0 { ax = 0 }
+    if ax > 3 { ax = 3 }
+    if ay < 0 { ay = 0 }
+    if ay > 3 { ay = 3 }
+    return f.rasterizeGlyph(gid, pxSize, ax, ay)
 }
 
 // Whether the font's cmap maps cp to a glyph of its own (glyph 0 is .notdef).
@@ -730,40 +879,59 @@ fn (f: &TtfFont) normalizeText(s: &str): str {
     return out
 }
 
+// The width of text in pixels at pxSize: the exact sum of the per-glyph
+// advances, rounded once at the end. That is the pen position drawText reaches
+// (it advances fractionally and rasterizes subpixel variants), so a centred
+// run really is centred; per-glyph rounding could drift a pixel per glyph.
 pub fn (f: &TtfFont) measureWidth(text: &str, pxSize: int): int {
     let sz = if pxSize < 8 { 8 } else { pxSize }
     let norm = f.normalizeText(text)
-    var w = 0
+    var units = 0
     var i = 0
     while i < len(&norm) {
         let d = strings.decodeAt(&norm, i)
         if !d.ok || d.size <= 0 { i += 1; continue }
-        let gid = f.resolveCodepoint(d.rune)
-        w += (f.advanceUnits(gid) * sz + f.unitsPerEm / 2) / f.unitsPerEm
+        units += f.advanceUnits(f.resolveCodepoint(d.rune))
         i += d.size
     }
-    return w
+    return (units * sz + f.unitsPerEm / 2) / f.unitsPerEm
 }
 
+// Draws text with its baseline at baselineY and its pen starting at x, in
+// linear-light gamma-correct blending (module srgb): a half-covered pixel of
+// light text on dark gets half the *light*, not half the byte. The pen
+// advances by the exact fractional glyph advance, so each glyph is rasterized
+// at its quarter-pixel position from the cache; the integer cache entry
+// (glyph) is what a cell grid uses.
 pub fn (f: mut &TtfFont) drawText(img: mut &tui_gfx.Image, x: int, baselineY: int, text: &str, pxSize: int, col: tui.Rgb) {
     let sz = if pxSize < 8 { 8 } else { pxSize }
+    let unitsPerEm = f.unitsPerEm
     let norm = f.normalizeText(text)
-    var cx = x
+    let advScale = float(sz) / float(unitsPerEm)
+    var penX = float(x)
     var i = 0
     while i < len(&norm) {
         let d = strings.decodeAt(&norm, i)
         if !d.ok || d.size <= 0 { i += 1; continue }
         let gid = f.resolveCodepoint(d.rune)
-        let bmp = f.rasterizeGlyph(gid, sz)
+        let unitAdv = f.advanceUnits(gid)
+        if unitAdv <= 0 {
+            i += d.size
+            continue
+        }
+        let base = int(penX.floor())
+        var fx = int((penX - float(base)) * 4.0f + 0.5f)
+        if fx > 3 { fx = 3 }
+        let bmp = f.rasterizeGlyph(gid, sz, fx, 0)
         for ry in 0..bmp.h {
             let py = baselineY + bmp.oy + ry
             let rowOff = ry * bmp.w
             for rx in 0..bmp.w {
                 let a = int(bmp.alpha[rowOff + rx])
-                if a > 0 { img.blendPx(cx + bmp.ox + rx, py, col, a) }
+                if a > 0 { srgb.blendPx(mut &img, base + bmp.ox + rx, py, col, a) }
             }
         }
-        cx += bmp.adv
+        penX += float(unitAdv) * advScale
         i += d.size
     }
 }

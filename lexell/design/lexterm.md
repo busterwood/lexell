@@ -15,7 +15,10 @@ Kitty's GPLv3 source.
   Interleaved vertex attributes use separate VBOs (no `ptr` arithmetic).
 - **Text:** FreeType is the default rasterizer (hinting, anti-aliasing,
   CFF/OTF, `.ttc`), with `tui_ttf` as the pure-Lexil fallback
-  (`LEXTERM_FONT_ENGINE=lexil`). `lexterm_font.FontSet` adds real bold/italic/
+  (`LEXTERM_FONT_ENGINE=lexil`). `tui_ttf` now has an analytic-coverage
+  vector rasteriser, sRGB linear-light blending, quarter-pixel glyph
+  positioning with per-offset caches and light geometric hinting at small
+  sizes; it shares `raster` and `srgb` with future geometry drawing. `lexterm_font.FontSet` adds real bold/italic/
   bold-italic faces, a configurable fallback chain, colour emoji and monochrome
   symbol/CJK fallback; the renderer keys its atlas by the face that supplied
   each glyph. Combining marks are stored as per-cell rune clusters in the VT,
@@ -43,7 +46,9 @@ Kitty's GPLv3 source.
 | `lib/lexterm_shape.lxl` | HarfBuzz shaping of a UTF-8 run to glyph ids, clusters, advances and offsets |
 | `lib/lexterm_gfx.lxl` | Kitty graphics image store, transmissions, placements, delete/query |
 | `lib/lexterm_notify.lxl` | OSC 99 notification parsing/chunking and delivery |
-| `lib/tui_ttf.lxl` | existing TrueType parser/rasterizer; public glyph API and fallback |
+| `lib/tui_ttf.lxl` | TrueType parser and hinted analytic rasterizer; public glyph API and fallback |
+| `lib/raster.lxl` | general antialiased non-zero-winding path rasteriser (exact area coverage) |
+| `lib/srgb.lxl` | sRGB/linear tables and gamma-correct blending |
 | `cmd/lexterm.lxl` | SDL3/OpenGL platform, event loop, glyph atlas, renderer, mouse/keys, tabs |
 | `tools/lexterm.terminfo` | `xterm-lexterm` source; install with the script beside it |
 
@@ -131,7 +136,8 @@ loadMono(px: int) -> Option[Face]        // fc-match monospace, then known paths
 ```
 
 `tui_ttf` gains `BitmapGlyph { w,h,ox,oy,adv,alpha }`, `glyph(cp,px)`,
-`hasGlyph(cp)` and `advancePx(cp,px)`. The existing tests must keep passing.
+`glyphAt(cp,px,fx,fy)` (quarter-pixel offsets), `hasGlyph(cp)`,
+`advancePx(cp,px)` and `setHinting`. The existing tests must keep passing.
 
 ## Phase 0 status (this worktree)
 
@@ -154,6 +160,10 @@ Working and verified on this machine:
 - `config.yaml` with font file/family/size, line height, padding, colours and
   palette, shell and args, scrollback, tab bar and progress; warnings and a
   broken file fall back safely.
+- `tui_ttf`: analytic coverage instead of 4x4 supersampling, gamma-correct
+  blending, quarter-pixel glyphs, light stem fitting at <=16px, and a shared
+  `raster`/`srgb` foundation. At 28px cold rasterisation is ~47% faster; at
+  11-14px it is within 1-13% while quality improves.
 - FreeType FontSet: real bold/italic/bold-italic faces, a fallback chain
   (config `font.fallback`) and colour emoji downscaled to two cells; the
   renderer has separate mono and premultiplied-colour passes over one RGBA
@@ -203,8 +213,8 @@ default attribute; OSC 66 runs are overlays rather than true multicell
 characters.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: true multicell text sizing in the grid (scroll/erase/
-selection); OSC 99 actions/reports through a real D-Bus client; graphics
+Next, in order: use `raster` for SVG/diagram geometry; true multicell text
+sizing in the grid (scroll/erase/selection); OSC 99 actions/reports through a real D-Bus client; graphics
 frame composition and loop counts; ASCII ligature shaping and bidi line
 layout; reflow and a performance pass against Kitty's benchmark; a bare-Xorg
 test.

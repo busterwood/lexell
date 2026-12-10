@@ -1,0 +1,399 @@
+// raster: a compact, dependency-free antialiased path rasteriser.
+//
+// A Path is one or more closed contours of straight segments in device pixels
+// (x right, y down). moveTo/lineTo build polygons; quadTo/cubicTo add curves,
+// flattened adaptively to a flatness tolerance, so glyph outlines and diagram
+// geometry can be fed to the same filler. bounds() covers the control points,
+// so it is the box a bitmap must have.
+//
+// fill() computes exact per-pixel area coverage under the non-zero winding
+// rule. Every edge adds a signed, analytically integrated "area difference" to
+// the pixel columns it sweeps (accumulateEdge); a prefix sum across the row
+// turns those differences into each pixel's area. So a 37%-covered pixel gets
+// 94 whatever its edge's angle, where a 4x4 supersampler can only say 4/16 or
+// 5/16, and no sorting, supersampling or per-pixel edge list is needed:
+// O(edges) plus the columns an edge sweeps, per scanline. Coverage is linear
+// (geometric area), the same convention as FreeType's smooth rasteriser and
+// tui_ttf.BitmapGlyph.alpha, so callers blend it directly in linear light (see
+// module srgb). Nothing here is font-specific: diagram geometry fills through
+// the same Path and filler.
+//
+// The output is a w*h byte array (255 = solid) for the rectangle (0,0)-(w,h);
+// shift the path to put its bounding box there (see bounds()). Scratch is
+// allocated once per fill, never per pixel. Overlapping contours sum their
+// winding and saturate at 255, which is the usual approximation for the rare
+// case of a shape that overlaps itself.
+
+// Maximum distance of a curve's control point from its chord, in pixels,
+// before the curve is subdivided.
+const FLATTEN_TOL = 0.2f
+const MAX_DEPTH = 12
+
+// A closed path: contours are the runs of points delimited by starts (moved
+// to by moveTo), and each contour closes back to its first point.
+pub type Path = record {
+    xs: []float
+    ys: []float
+    starts: []int
+    // Bounds of every point added, control points included, so a curve's
+    // bulge is inside bounds() without keeping the curve.
+    bx0: float
+    by0: float
+    bx1: float
+    by1: float
+    has: bool
+}
+
+// The integer pixel rectangle a path covers, rounded outwards: the bitmap
+// size and origin to give fill() for a path with this bounding box.
+pub type Bounds = value record {
+    pub x0: int
+    pub y0: int
+    pub x1: int
+    pub y1: int
+}
+
+pub fn newPath(): Path {
+    return Path{xs: [], ys: [], starts: [], bx0: 0.0f, by0: 0.0f, bx1: 0.0f, by1: 0.0f, has: false}
+}
+
+fn (p: mut &Path) touch(x: float, y: float) {
+    if !p.has {
+        p.bx0 = x
+        p.bx1 = x
+        p.by0 = y
+        p.by1 = y
+        p.has = true
+        return
+    }
+    if x < p.bx0 { p.bx0 = x }
+    if x > p.bx1 { p.bx1 = x }
+    if y < p.by0 { p.by0 = y }
+    if y > p.by1 { p.by1 = y }
+}
+
+// Starts a contour at (x, y): the next point is its first vertex.
+pub fn (p: mut &Path) moveTo(x: float, y: float) {
+    p.touch(x, y)
+    append(mut &p.starts, len(p.xs))
+    append(mut &p.xs, x)
+    append(mut &p.ys, y)
+}
+
+// Adds a straight segment from the current point to (x, y).
+pub fn (p: mut &Path) lineTo(x: float, y: float) {
+    if len(p.xs) == 0 { p.moveTo(x, y); return }
+    p.touch(x, y)
+    append(mut &p.xs, x)
+    append(mut &p.ys, y)
+}
+
+// Adds a quadratic Bézier from the current point to (x, y) with control
+// point (cx, cy), flattened adaptively.
+pub fn (p: mut &Path) quadTo(cx: float, cy: float, x: float, y: float) {
+    let n = len(p.xs)
+    if n == 0 { return }
+    p.touch(cx, cy)
+    p.touch(x, y)
+    flattenQuad(p, p.xs[n - 1], p.ys[n - 1], cx, cy, x, y, 0)
+}
+
+// Adds a cubic Bézier from the current point to (x, y) with controls
+// (c1x, c1y) and (c2x, c2y), flattened adaptively.
+pub fn (p: mut &Path) cubicTo(c1x: float, c1y: float, c2x: float, c2y: float, x: float, y: float) {
+    let n = len(p.xs)
+    if n == 0 { return }
+    p.touch(c1x, c1y)
+    p.touch(c2x, c2y)
+    p.touch(x, y)
+    flattenCubic(p, p.xs[n - 1], p.ys[n - 1], c1x, c1y, c2x, c2y, x, y, 0)
+}
+
+// The current point (the last point added), (0,0) for an empty path.
+pub fn (p: &Path) current(): []float {
+    if len(p.xs) == 0 { return [0.0f, 0.0f] }
+    let n = len(p.xs)
+    return [p.xs[n - 1], p.ys[n - 1]]
+}
+
+// The number of vertices in the flattened path.
+pub fn (p: &Path) pointCount(): int {
+    return len(p.xs)
+}
+
+// Vertex i as [x, y] (bounds-checked).
+pub fn (p: &Path) point(i: int): []float {
+    return [p.xs[i], p.ys[i]]
+}
+
+// The number of contours.
+pub fn (p: &Path) contours(): int {
+    return len(p.starts)
+}
+
+// The integer pixel box that contains every point of the path, rounded
+// outwards. The difference between the curve and its control points is never
+// outside their convex hull, so the control points bound the curves too.
+pub fn bounds(p: &Path): Bounds {
+    if !p.has { return Bounds{x0: 0, y0: 0, x1: 0, y1: 0} }
+    return Bounds{x0: floorInt(p.bx0), y0: floorInt(p.by0), x1: ceilInt(p.bx1), y1: ceilInt(p.by1)}
+}
+
+// Rasterises the path's non-zero winding fill into a w*h coverage bitmap. The
+// rectangle is (0,0)-(w,h) in path coordinates; pixels outside the path stay 0.
+//
+// Each edge adds, per pixel column it sweeps, the *difference* of the
+// one-boundary area function g (see accumulateEdge) to a row of deltas, signed
+// by the edge's direction; a prefix sum over the row then gives each pixel's
+// winding-weighted area, clamped to 1. That is exact area coverage with no
+// supersampling, no per-pixel edge list and no sorting: O(edges) plus the
+// columns each edge sweeps, per scanline.
+pub fn fill(p: &Path, w: int, h: int): []byte {
+    var out: []byte = array(w * h, byte(0))
+    if w <= 0 || h <= 0 || len(p.xs) < 2 { return out }
+    let edges = buildEdges(p)
+    let ne = len(edges)
+    if ne == 0 { return out }
+
+    // Rows the path can touch, so a small glyph does not scan the whole box.
+    var minY = edges[0].y0
+    var maxY = edges[0].y1
+    for e in &edges {
+        if e.y0 < minY { minY = e.y0 }
+        if e.y1 > maxY { maxY = e.y1 }
+    }
+    var ry0 = floorInt(minY)
+    var ry1 = ceilInt(maxY)
+    if ry0 < 0 { ry0 = 0 }
+    if ry1 > h { ry1 = h }
+    if ry1 <= ry0 { return out }
+
+    // An active edge table: edges bucketed by the first scanline they touch
+    // (counting sort, no comparisons) and a compacted list of the edges that
+    // still span the current row, so a row costs O(active edges + w).
+    let nrows = ry1 - ry0
+    var bucketStart: []int = array(nrows + 1, 0)
+    for ei in 0..ne {
+        var r = floorInt(edges[ei].y0) - ry0
+        if r < 0 { r = 0 }
+        if r >= nrows { r = nrows - 1 }
+        bucketStart[r + 1] += 1
+    }
+    for r in 1..(nrows + 1) { bucketStart[r] += bucketStart[r - 1] }
+    var bucketEdge: []int = array(ne, 0)
+    var fillPos: []int = bucketStart.clone()
+    for ei in 0..ne {
+        var r = floorInt(edges[ei].y0) - ry0
+        if r < 0 { r = 0 }
+        if r >= nrows { r = nrows - 1 }
+        bucketEdge[fillPos[r]] = ei
+        fillPos[r] += 1
+    }
+    var act: []int = array(ne, 0)
+    var nact = 0
+    var delta: []float = array(w, 0.0f)
+
+    for py in ry0..ry1 {
+        let top = float(py)
+        let bot = float(py + 1)
+        for c in 0..w { delta[c] = 0.0f }
+
+        // Grow the active list with the edges that start on this row, then
+        // drop the ones that ended above it.
+        let r = py - ry0
+        for bi in bucketStart[r]..bucketStart[r + 1] {
+            act[nact] = bucketEdge[bi]
+            nact += 1
+        }
+        var keep = 0
+        for ai in 0..nact {
+            let ei = act[ai]
+            if edges[ei].y1 > top {
+                act[keep] = ei
+                keep += 1
+            }
+        }
+        nact = keep
+
+        for ai in 0..nact {
+            let e = edges[act[ai]]
+            let yA = if e.y0 > top { e.y0 } else { top }
+            let yB = if e.y1 < bot { e.y1 } else { bot }
+            if yB <= yA { continue }
+            let slope = (e.x1 - e.x0) / (e.y1 - e.y0)
+            let xA = e.x0 + slope * (yA - e.y0)
+            let xB = e.x0 + slope * (yB - e.y0)
+            accumulateEdge(mut &delta, xA, xB, yB - yA, e.dir)
+        }
+
+        var sum = 0.0f
+        let off = py * w
+        for c in 0..w {
+            sum += delta[c]
+            // The non-zero rule fills wherever the winding is not zero; taking
+            // the magnitude makes the result independent of whether the
+            // caller wound its contours clockwise or counter-clockwise.
+            var a = if sum < 0.0f { -sum } else { sum }
+            if a <= 0.0f { continue }
+            if a > 1.0f { a = 1.0f }
+            let v = int(a * 255.0f + 0.5f)
+            out[off + c] = byte(if v > 255 { 255 } else { v })
+        }
+    }
+    return out
+}
+
+// Adds one edge's area difference to the row's delta buffer. With
+//     g(c) = integral over the edge's y range of clamp(c + 1 - X(y), 0, 1)
+// (the part of pixel column c that lies left of the boundary X), the covered
+// area of the row is the prefix sum of d(c) = g(c) - g(c-1) times the edge's
+// winding direction. For a straight X, d is
+//     (w(c - xA) - w(c - xB)) * dy / (xB - xA)
+// with w(u) = integral from u to u+1 of clamp(v, 0, 1): a piecewise quadratic
+// that is zero for u <= -1, one for u >= 1. Only the ~|dx|+4 columns the edge
+// sweeps are touched. A vertical edge (xB == xA) is the limit of that: a unit
+// step of size dy spread over the two columns at its x.
+fn accumulateEdge(delta: mut &[]float, xA: float, xB: float, dy: float, dir: int) {
+    let w = len(delta)
+    let sgn = float(dir)
+    if xA == xB {
+        let k0 = floorInt(xA) - 1
+        let k1 = floorInt(xA) + 2
+        for k in k0..k1 {
+            if k < 0 || k >= w { continue }
+            let fk = float(k)
+            let d = clamp1(fk + 1.0f - xA) - clamp1(fk - xA)
+            if d != 0.0f { delta[k] += sgn * dy * d }
+        }
+        return
+    }
+    let invs = dy / (xB - xA)
+    let lo = if xA < xB { xA } else { xB }
+    let hi = if xA < xB { xB } else { xA }
+    var k0 = floorInt(lo) - 1
+    var k1 = ceilInt(hi) + 2
+    if k0 < 0 { k0 = 0 }
+    if k1 > w { k1 = w }
+    let sc = sgn * invs
+    for k in k0..k1 {
+        let fk = float(k)
+        let d = wintegral(fk - xA) - wintegral(fk - xB)
+        if d != 0.0f { delta[k] += sc * d }
+    }
+}
+
+// Integral from u to u+1 of clamp(v, 0, 1) dv.
+fn wintegral(u: float): float {
+    if u <= -1.0f { return 0.0f }
+    if u >= 1.0f { return 1.0f }
+    if u < 0.0f {
+        let t = u + 1.0f
+        return 0.5f * t * t
+    }
+    return 0.5f * (1.0f + 2.0f * u - u * u)
+}
+
+fn clamp1(v: float): float {
+    if v <= 0.0f { return 0.0f }
+    if v >= 1.0f { return 1.0f }
+    return v
+}
+
+// An edge with y0 < y1 and dir +1 when the original segment ran downwards
+// (y increasing) and -1 otherwise: the winding contribution of a crossing.
+type Edge = value record {
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    dir: int
+}
+
+// The path's contours as edges, closing each contour back to its first point.
+fn buildEdges(p: &Path): []Edge {
+    var edges: []Edge = []
+    let n = len(p.xs)
+    let nc = len(p.starts)
+    for ci in 0..nc {
+        let s = p.starts[ci]
+        let e = if ci + 1 < nc { p.starts[ci + 1] } else { n }
+        let m = e - s
+        if m < 2 { continue }
+        for k in 0..m {
+            let i0 = s + k
+            let i1 = s + (if k + 1 == m { 0 } else { k + 1 })
+            addEdge(mut &edges, p.xs[i0], p.ys[i0], p.xs[i1], p.ys[i1])
+        }
+    }
+    return edges
+}
+
+fn addEdge(edges: mut &[]Edge, x0: float, y0: float, x1: float, y1: float) {
+    if y0 == y1 { return }
+    if y0 < y1 {
+        append(edges, Edge{x0: x0, y0: y0, x1: x1, y1: y1, dir: 1})
+    } else {
+        append(edges, Edge{x0: x1, y0: y1, x1: x0, y1: y0, dir: -1})
+    }
+}
+
+// Subdivides a quadratic Bézier until its control point is within
+// FLATTEN_TOL of the chord, appending the curve's points to the path.
+fn flattenQuad(p: mut &Path, x0: float, y0: float, cx: float, cy: float, x1: float, y1: float, depth: int) {
+    let dx = x0 - 2.0f * cx + x1
+    let dy = y0 - 2.0f * cy + y1
+    let flat = (if dx < 0.0f { -dx } else { dx }) + (if dy < 0.0f { -dy } else { dy })
+    if flat <= FLATTEN_TOL || depth >= MAX_DEPTH {
+        append(mut &p.xs, x1)
+        append(mut &p.ys, y1)
+        return
+    }
+    let ax = (x0 + cx) * 0.5f
+    let ay = (y0 + cy) * 0.5f
+    let bx = (cx + x1) * 0.5f
+    let by = (cy + y1) * 0.5f
+    let mx = (ax + bx) * 0.5f
+    let my = (ay + by) * 0.5f
+    flattenQuad(p, x0, y0, ax, ay, mx, my, depth + 1)
+    flattenQuad(p, mx, my, bx, by, x1, y1, depth + 1)
+}
+
+// The same for a cubic, using both control points' flatness.
+fn flattenCubic(p: mut &Path, x0: float, y0: float, c1x: float, c1y: float,
+        c2x: float, c2y: float, x1: float, y1: float, depth: int) {
+    let d1 = absf(x0 - 2.0f * c1x + c2x) + absf(y0 - 2.0f * c1y + c2y)
+    let d2 = absf(c1x - 2.0f * c2x + x1) + absf(c1y - 2.0f * c2y + y1)
+    let flat = if d1 > d2 { d1 } else { d2 }
+    if flat <= FLATTEN_TOL || depth >= MAX_DEPTH {
+        append(mut &p.xs, x1)
+        append(mut &p.ys, y1)
+        return
+    }
+    // de Casteljau split at t = 1/2.
+    let ax = (x0 + c1x) * 0.5f
+    let ay = (y0 + c1y) * 0.5f
+    let bx = (c1x + c2x) * 0.5f
+    let by = (c1y + c2y) * 0.5f
+    let cx = (c2x + x1) * 0.5f
+    let cy = (c2y + y1) * 0.5f
+    let dx = (ax + bx) * 0.5f
+    let dy = (ay + by) * 0.5f
+    let ex = (bx + cx) * 0.5f
+    let ey = (by + cy) * 0.5f
+    let mx = (dx + ex) * 0.5f
+    let my = (dy + ey) * 0.5f
+    flattenCubic(p, x0, y0, ax, ay, dx, dy, mx, my, depth + 1)
+    flattenCubic(p, mx, my, ex, ey, cx, cy, x1, y1, depth + 1)
+}
+
+fn absf(x: float): float {
+    return if x < 0.0f { -x } else { x }
+}
+
+fn floorInt(x: float): int {
+    return int(x.floor())
+}
+
+fn ceilInt(x: float): int {
+    return int(x.ceil())
+}
