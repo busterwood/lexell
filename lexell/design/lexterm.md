@@ -9,7 +9,8 @@ Kitty's GPLv3 source.
 ## Decisions
 
 - **Windowing:** SDL3 for Wayland and X11. Measured working on both (X11 via
-  XWayland; a bare Xorg session is still a test item).
+  XWayland; bare Xorg needs a console session and cannot be started from this
+  Wayland login, so `lexterm_smoke.sh` is the manual bare-Xorg check).
 - **Rendering:** OpenGL 3.3 core. Lexil's `float` is C `double`, so OpenGL
   `GLfloat` arguments use `math.bitsOf32` and the `*fv` entry points.
   Interleaved vertex attributes use separate VBOs (no `ptr` arithmetic).
@@ -144,7 +145,7 @@ loadMono(px: int) -> Option[Face]        // fc-match monospace, then known paths
 Working and verified on this machine:
 
 - SDL3 + OpenGL window on Wayland/Hyprland and on the SDL X11 driver (X11 was
-  tested through XWayland; a bare Xorg session is still to test).
+  tested through XWayland; a bare session needs a console login).
 - A real PTY with a controlling tty, shell, typing, Enter/Backspace/arrows,
   Ctrl-C, `stty size`, and window-close cleanup.
 - The VT core: 249 checks, including SGR, wide runes, combining-mark clusters,
@@ -216,7 +217,7 @@ is clipped rather than partially drawn.
 Next, in order: use `raster` for SVG/diagram geometry; OSC 99 actions/reports
 through a real D-Bus client; graphics frame composition and loop counts; ASCII
 ligature shaping and bidi line layout; reflow and a performance pass against
-Kitty's benchmark; a bare-Xorg test.
+Kitty's benchmark.
 
 ## Phase 0 acceptance
 

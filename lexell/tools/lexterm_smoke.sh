@@ -9,9 +9,17 @@ cd "$root"
 status=0
 for driver in wayland x11; do
     echo "== $driver"
-    if ! SDL_VIDEODRIVER=$driver timeout 15 ./lexell/cmd/out/lexterm \
-        --smoke 120 --dump -e /bin/sh -c "printf 'lexterm %s\n' $driver; sleep 10"; then
-        echo "$driver: failed"
+    # A short smoke run reaches its dump before the child exits; 120 frames is
+    # too long on some X11 servers, where swap blocks and the child is gone.
+    out=$(SDL_VIDEODRIVER=$driver timeout 20 "$root/lexell/cmd/out/lexterm" \
+        --smoke 30 --dump -e /bin/sh -c "printf 'lexterm %s\n' $driver; sleep 10" 2>&1)
+    rc=$?
+    printf '%s\n' "$out"
+    if [ "$rc" -ne 0 ]; then
+        echo "$driver: failed (exit $rc)"
+        status=1
+    elif ! printf '%s' "$out" | grep -q "lexterm $driver"; then
+        echo "$driver: dump did not contain the shell marker"
         status=1
     fi
 done
