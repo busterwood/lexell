@@ -130,7 +130,9 @@ Working and verified on this machine:
   `nvim` render and run; a screenshot OCRs the htop/nvim text correctly.
 - Tabs: Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab / Ctrl+Shift+Tab; the tab bar
   shows titles, the active tab and an OSC 9;4 progress bar.
-- `tui_ttf` glyphs at 11, 14 and 28 px; UTF-8 and width-2 runes do not crash.
+- `tui_ttf` glyphs at 11, 14 and 28 px; Ctrl+Plus/Minus/0 changes the font
+  size at runtime (the atlas is rebuilt and the PTY resized). UTF-8 and
+  width-2 runes do not crash.
 - `LXL_CHECK=1` clean on the terminal and on all three module tests.
 
 Known phase-0 limits: no scrollback/reflow, no mouse reporting or paste, no
