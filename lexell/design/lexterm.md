@@ -141,7 +141,7 @@ Working and verified on this machine:
   tested through XWayland; a bare Xorg session is still to test).
 - A real PTY with a controlling tty, shell, typing, Enter/Backspace/arrows,
   Ctrl-C, `stty size`, and window-close cleanup.
-- The VT core: 238 checks, including SGR, wide runes, combining-mark clusters,
+- The VT core: 248 checks, including SGR, wide runes, combining-mark clusters,
   scroll regions, alt screen, OSC title/progress, replies, resize, parser
   recovery and a bounded scrollback ring with `viewCell` only, plus
   `<Cell cluster>` / `clusterRunes` / `viewCellText` for combined characters. `htop` and `nvim` render and run; a
@@ -175,6 +175,11 @@ Working and verified on this machine:
   identifiers, chunked title/body, base64, icon, urgency and timeout and sends
   them with `notify-send` (verified through the D-Bus Notify call). Actions,
   click reports and liveness queries are not done yet.
+- OSC 66 text sizing: the VT records scaled runs (`s`, `w`, `n`/`d`, alignment
+  and part offsets) and the renderer draws them as overlays with an on-demand
+  font size per scale. Integer and fractional scales work; the runs are not
+  yet part of the cell grid, so they do not scroll, erase or participate in
+  selection like real multicell characters.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
@@ -186,14 +191,16 @@ protocol still lacks Unicode placeholders (U=1), animation (`a=f`), indexed
 colour (f=8/16), shared-memory/temp-file transmission, relative placements and
 images in scrollback; images do not yet move with scrolling; OSC 99 has no
 actions/click reports/liveness and uses `notify-send` rather than a D-Bus
-client; no text sizing (OSC 66); no variable-font axes; erased cells use the
-default attribute.
+client; no variable-font axes; erased cells use the
+default attribute; OSC 66 runs are overlays rather than true multicell
+characters.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: OSC 99 actions/reports through a real D-Bus client; graphics
-Unicode placeholders/animation and scroll-aware placements; text sizing
-(OSC 66); ASCII ligature shaping and bidi line layout; reflow and a
-performance pass against Kitty's benchmark; a bare-Xorg test.
+Next, in order: true multicell text sizing in the grid (scroll/erase/
+selection); OSC 99 actions/reports through a real D-Bus client; graphics
+Unicode placeholders/animation and scroll-aware placements; ASCII ligature
+shaping and bidi line layout; reflow and a performance pass against Kitty's
+benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
 
