@@ -102,7 +102,9 @@ erase, insert/delete, scroll region, SGR (16/256/truecolor, flags, underline
 colour), save/restore, modes (?25, ?1049/47/1047, ?7, ?6, ?1, ?2004, mouse
 modes accepted and ignored), DSR/DA replies, OSC 0/2 title, OSC 7 cwd,
 OSC 9;4 progress, unknown OSC/DCS/APC discarded with a size cap. Wide
-characters are stored with a continuation cell. Width-0 code points attach to
+characters are stored with a continuation cell. The kitty keyboard protocol's
+`CSI > flags u`, `CSI < n u`, `CSI = flags;mode u` and `CSI ? u` are parsed
+with independent main/alternate-screen stacks and query replies. Width-0 code points attach to
 the preceding base cell as a rune cluster (`cluster` 1-based into a per-Term
 pool; `clusterRunes`/`cellText`/`viewCellText` read it). Full ZWJ/regional-
 indicator segmentation is not done.
@@ -137,7 +139,7 @@ Working and verified on this machine:
   tested through XWayland; a bare Xorg session is still to test).
 - A real PTY with a controlling tty, shell, typing, Enter/Backspace/arrows,
   Ctrl-C, `stty size`, and window-close cleanup.
-- The VT core: 230 checks, including SGR, wide runes, combining-mark clusters,
+- The VT core: 238 checks, including SGR, wide runes, combining-mark clusters,
   scroll regions, alt screen, OSC title/progress, replies, resize, parser
   recovery and a bounded scrollback ring with `viewCell` only, plus
   `<Cell cluster>` / `clusterRunes` / `viewCellText` for combined characters. `htop` and `nvim` render and run; a
@@ -159,20 +161,24 @@ Working and verified on this machine:
   dashed) render; UTF-8, combining marks and width-2 runes do not crash.
 - Non-ASCII runs are shaped with HarfBuzz: Arabic/Devanagari reordering and
   marks are exercised, and the shaped glyphs use the atlas' glyph-id cache.
+- Kitty keyboard input: flags 1 (disambiguate), 2 (event types), 4 (alternate
+  keys), 8 (all keys as escape codes) and 16 (ASCII text) emit `CSI u` with
+  modifiers, press/repeat/release; legacy encoding is untouched when no flags
+  are set. Push/pop/set/query work per screen.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
 Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
 ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
-regional-indicator graphemes are not segmented; no variable-font axes; no
-Kitty graphics/keyboard/text-sizing/notification protocols yet; erased cells
-use the default attribute.
+regional-indicator graphemes are not segmented; the kitty keyboard's base
+layout key is approximated and `report_text` covers ASCII only; no
+variable-font axes; no Kitty graphics, text sizing or notification protocols
+yet; erased cells use the default attribute.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: enable ASCII ligature shaping and bidi line layout; the Kitty
-keyboard and graphics protocols; text sizing, notifications and progress
-badges; reflow and a performance pass against Kitty's benchmark; a bare-Xorg
-test.
+Next, in order: the Kitty graphics protocol; ASCII ligature shaping and bidi
+line layout; text sizing, notifications and progress badges; reflow and a
+performance pass against Kitty's benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
 
