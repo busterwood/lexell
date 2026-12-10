@@ -15,6 +15,7 @@
 // also goes through a zstd compressor into a blob.
 import "json"
 import "fs"
+import "paths"
 import "io"
 import "os"
 import "glob"
@@ -393,23 +394,154 @@ pub fn wildcard(pat: &str, text: &str): bool {
     return p == len(pat)
 }
 
+// Whether name is one of the tools that takes a path (or a path-like
+// pattern, for glob and grep).
+pub fn isPathTool(name: &str): bool {
+    return name == "read" || name == "write" || name == "edit" || name == "glob" || name == "grep" ||
+        name == "list" || name == "render_diagram"
+}
+
+// The path a permission rule and prompt look at: the path argument, or for
+// glob and grep without one the directory its pattern starts in. A pattern
+// that starts with a wildcard has no directory, so it is inside root.
+pub fn subjectPath(name: &str, args: &json.Json): str {
+    let p = argStr(args, "path")
+    if len(p) > 0 { return p }
+    if name != "glob" && name != "grep" { return "" }
+    let pat = argStr(args, "pattern")
+    var cut = len(pat)
+    for i in 0..len(pat) {
+        let c = pat[i]
+        if c == '*' || c == '?' || c == '[' { cut = i; break }
+    }
+    var last = -1
+    for i in 0..cut { if pat[i] == '/' { last = i } }
+    if last < 0 { return "" }
+    if last == 0 { return "/" }
+    return pat[0..last].clone()
+}
+
+// The directory a call outside the project asks about: the path itself when
+// it is a directory, else its parent. parent is the directory above it, when
+// offering that is not the whole filesystem or a home directory; sensitive
+// is true for dotfiles, credentials and system configuration, which keep
+// their own prompt whatever directory was approved.
+pub type Scope = value record {
+    pub path: str
+    pub dir: str
+    pub parent: str
+    pub sensitive: bool
+}
+
+pub fn scopeOf(name: &str, args: &json.Json, root: &str): Option[Scope] {
+    if !isPathTool(name) { return None }
+    let p = subjectPath(name, args)
+    if len(p) == 0 { return None }
+    let full = resolve(root, &p)
+    if !outside(&full, root) { return None }
+    if inTmp(&full) { return None }
+    var dir = full.clone()
+    var isDir = name == "list" || name == "glob" || name == "grep"
+    match fs.stat(&full) {
+        Ok(st) { isDir = st.isDir() }
+        Err(_) {}
+    }
+    if !isDir { dir = parentDir(&full) }
+    if len(dir) == 0 { return None }
+    if sensitive(&full) || sensitive(&dir) {
+        return Some(Scope{path: full, dir: "", parent: "", sensitive: true})
+    }
+    let par = parentDir(&dir)
+    let offer = if canOfferParent(&par) && par != root { par.clone() } else { "".clone() }
+    return Some(Scope{path: full, dir: dir, parent: offer, sensitive: false})
+}
+
+fn parentDir(p: &str): str {
+    return paths.parentOf(&fs.toSlash(&fs.clean(p))).clone()
+}
+
+// A parent above / or a home directory would approve every user's files at
+// once, so those are not offered (the directory itself still is).
+fn canOfferParent(p: &str): bool {
+    if len(p) == 0 { return false }
+    let low = strings.toLowerAscii(&fs.toSlash(&p))
+    for d in ["/", "/home", "/users", "/root", "c:", "c:/users"] {
+        if low == d { return false }
+    }
+    return true
+}
+
+// Dotfiles, credential stores, and system configuration or binaries: a
+// directory approval does not cover these; each asks for itself.
+pub fn sensitive(path: &str): bool {
+    let s = fs.toSlash(&fs.clean(path))
+    let base = paths.lastComponent(&s)
+    if len(base) > 1 && strings.startsWith(&base, ".") { return true }
+    for comp in strings.split(&s, "/") {
+        for d in [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", ".mozilla", ".thunderbird", ".git"] {
+            if comp == d { return true }
+        }
+    }
+    let low = strings.toLowerAscii(&s)
+    for d in systemDirs() {
+        if low == d || strings.startsWith(&low, &(d + "/")) { return true }
+    }
+    for n in ["authorized_keys", "id_rsa", "id_ed25519", "id_ecdsa", "known_hosts", "shadow", "sudoers"] {
+        if base == n { return true }
+    }
+    return false
+}
+
+fn systemDirs(): []str {
+    if os.isWindows() {
+        return ["c:/windows", "c:/program files", "c:/program files (x86)", "c:/programdata"]
+    }
+    // /usr/share holds documentation and data, which directory approval may
+    // cover; binaries, libraries and configuration do not.
+    return ["/etc", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/root",
+        "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/local",
+        "/var/lib", "/var/log", "/var/spool", "/var/mail"]
+}
+
+// Whether path is dir or below it.
+pub fn underDir(path: &str, dir: &str): bool {
+    if len(dir) == 0 { return false }
+    return under(path, dir).isSome()
+}
+
+// Whether one of the directories the user approved covers path. Sensitive
+// paths never are.
+pub fn granted(grants: &[]str, path: &str): bool {
+    if sensitive(path) { return false }
+    for g in grants { if underDir(path, g) { return true } }
+    return false
+}
+
 // The effect of the rules on a call: the last rule that matches the tool
 // (or "*") and the subject wins; with none, allow. A file tool's path
 // outside root is checked against the rules of external_directory first
-// (ask by default, except /tmp which is allowed by default).
-pub fn decide(rules: &[]lxa_config.Rule, name: &str, args: &json.Json, root: &str): lxa_config.Effect {
+// (ask by default, except /tmp which is allowed by default), then against
+// the directories the user approved this run.
+pub fn decide(rules: &[]lxa_config.Rule, name: &str, args: &json.Json, root: &str, grants: &[]str): lxa_config.Effect {
     var eff = lxa_config.Effect.Allow
     let subj = subject(name, args)
-    if name == "read" || name == "write" || name == "edit" || name == "glob" || name == "grep" || name == "list" || name == "render_diagram" {
-        let p = argStr(args, "path")
+    var approved = false
+    if isPathTool(name) {
+        let p = subjectPath(name, args)
         let full = if len(p) > 0 { resolve(root, &p) } else { "" }
         if len(p) > 0 && outside(&full, root) {
             eff = if inTmp(&full) { lxa_config.Effect.Allow } else { lxa_config.Effect.Ask }
-            for r in rules { if r.tool == "external_directory" && wildcard(&r.pattern, &p) { eff = r.effect } }
+            let raw = argStr(args, "path")
+            let ruleSubject = if len(raw) > 0 { raw } else { argStr(args, "pattern") }
+            for r in rules { if r.tool == "external_directory" && wildcard(&r.pattern, &ruleSubject) { eff = r.effect } }
             if eff == lxa_config.Effect.Deny { return eff }
+            if eff == lxa_config.Effect.Ask && granted(grants, &full) {
+                approved = true
+                eff = lxa_config.Effect.Allow
+            }
         }
     }
-    let outsideEff = eff
+    let outsideEff = if approved { lxa_config.Effect.Allow } else { eff }
     var matched = false
     for r in rules {
         if (r.tool == name || r.tool == "*" || (lxa_core.isShellTool(&r.tool) && lxa_core.isShellTool(name))) && wildcard(&r.pattern, &subj) {
