@@ -106,6 +106,7 @@ ui:
   theme: system                         # system | dark | light | custom theme name
   # mode: dark                          # dark | light
   # view: summary                       # summary | detailed
+  # diagrams: some                      # off | some | lots (also /visuals or Ctrl+P)
 
 themes:                                 # inline OpenCode themes (defs + theme tokens)
   night-owl:
