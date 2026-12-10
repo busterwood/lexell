@@ -24,7 +24,7 @@ Kitty's GPLv3 source.
   symbol/CJK fallback; the renderer keys its atlas by the face that supplied
   each glyph. Combining marks are stored as per-cell rune clusters in the VT,
   and `lexterm_shape` shapes non-ASCII runs with HarfBuzz (Arabic and
-  Devanagari are verified; mixed-direction bidi is not done). libfreetype and
+  Devanagari are verified; a compact RTL run layout is in `lexterm_bidi`). libfreetype and
   libharfbuzz are runtime dependencies.
 - **Scope:** one OS window, tabs, one terminal per tab. No splits, layouts,
   kittens, remote control or sessions in phase 0/1.
@@ -206,10 +206,12 @@ Working and verified on this machine:
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
-Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
-ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
-regional-indicator graphemes are not segmented; the kitty keyboard's base
-layout key is approximated; relative graphics placement chains are limited
+Known limits: no reflow; bidi is a compact one-line run reversal for Hebrew/
+Arabic (no numbers, embeddings or mirroring); ASCII ligatures are shaped when
+HarfBuzz is present; ZWJ emoji, skin tones and regional-indicator pairs form
+single clusters, but other multi-base graphemes and full UBA shaping are not
+done; OpenType variation axes are applied through `font.variation` on the
+FreeType engine only; the kitty keyboard's base layout key is approximated; relative graphics placement chains are limited
 to 16; OSC 99 uses the `gdbus` command-line client
 rather than libdbus, and reports are best-effort if that tool or the desktop
 daemon is missing; no variable-font axes; erased cells use the default
@@ -217,9 +219,8 @@ attribute; an OSC 66 run whose head has scrolled off the visible grid
 is clipped rather than partially drawn.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: use `raster` for SVG/diagram geometry; ASCII ligature
-shaping and bidi line layout; reflow and a performance pass against
-Kitty's benchmark.
+Next, in order: use `raster` for SVG/diagram geometry; reflow and a
+performance pass against Kitty's benchmark.
 
 ## Phase 0 acceptance
 
