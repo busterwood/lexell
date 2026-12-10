@@ -192,12 +192,12 @@ Working and verified on this machine:
   identifiers, chunked title/body, base64, icon, urgency and timeout and sends
   them with `notify-send` (verified through the D-Bus Notify call). Actions,
   click reports and liveness queries are not done yet.
-- OSC 66 text sizing: the VT records scaled runs (`s`, `w`, `n`/`d`, alignment
-  and part offsets) and the renderer draws them as overlays with an on-demand
-  font size per scale. Integer and fractional scales work; the runs are
-  anchored with the scroll total so they scroll with their text, but they are
-  not yet part of the cell grid, so they do not erase or participate in
-  selection like real multicell characters.
+- OSC 66 text sizing: a run is now a real grid object. Its top-left cell
+  carries a positive run id, its other cells carry the negation, and the
+  renderer draws the text once at the head with an on-demand font size per
+  scale. Integer and fractional scales work. Runs scroll with their cells,
+  are invalidated by overwriting or erasing any covered cell, and copy as one
+  string from the head cell. Head cells outside the visible grid are clipped.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
@@ -209,15 +209,14 @@ start/stop and current-frame selection but not frame composition, gapless
 frames or loop counts, and relative placements cannot have a virtual parent
 and are limited to chains of 16; OSC 99 has no actions/click reports or
 liveness and uses `notify-send` rather than a D-Bus client; no variable-font axes; erased cells use the
-default attribute; OSC 66 runs are overlays rather than true multicell
-characters.
+default attribute; an OSC 66 run whose head has scrolled off the visible grid
+is clipped rather than partially drawn.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: use `raster` for SVG/diagram geometry; true multicell text
-sizing in the grid (scroll/erase/selection); OSC 99 actions/reports through a real D-Bus client; graphics
-frame composition and loop counts; ASCII ligature shaping and bidi line
-layout; reflow and a performance pass against Kitty's benchmark; a bare-Xorg
-test.
+Next, in order: use `raster` for SVG/diagram geometry; OSC 99 actions/reports
+through a real D-Bus client; graphics frame composition and loop counts; ASCII
+ligature shaping and bidi line layout; reflow and a performance pass against
+Kitty's benchmark; a bare-Xorg test.
 
 ## Phase 0 acceptance
 

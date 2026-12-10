@@ -708,8 +708,8 @@ OpenGL. It has tabs, FreeType text (with the pure-Lexil `tui_ttf` fallback),
 bold/italic faces, a fallback chain and colour emoji, scrollback, selection,
 clipboard/paste, SGR mouse reporting and a YAML `config.yaml`. It speaks the
 Kitty keyboard and graphics protocols (direct/file images and Unicode
-placeholders), OSC 99 notifications, OSC 9;4 progress and OSC 66 scaled text
-overlays; animation, notification actions and true multicell text sizing are
+placeholders), OSC 99 notifications, OSC 9;4 progress and OSC 66 scaled grid
+text; animation, notification actions and full graphics composition are
 the next block. The design and module contracts are in
 [../design/lexterm.md](../design/lexterm.md).
 
