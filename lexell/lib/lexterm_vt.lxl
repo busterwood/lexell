@@ -15,6 +15,26 @@
 // held in the terminal: an attribute is a `value record`, and a wide rune
 // (width 2) is followed by a continuation cell with cp 0 and width 0.
 //
+// Grapheme clusters: a width-0 code point that arrives after a base rune
+// (a combining mark, a variation selector, a zero-width format character)
+// attaches to the cell to the left of the cursor instead of becoming a cell of
+// its own. The cell keeps the base rune in cp and a 1-based index in cluster
+// into a pool of rune arrays owned by the term; 0 means "no marks, cp is the
+// whole character". `clusterRunes` gives the rune array (no allocation) for a
+// renderer, and `cellText`/`viewCellText` give the UTF-8 text for copy and
+// selection. This is mark attachment, not full Unicode grapheme segmentation:
+// ZWJ emoji sequences, regional indicators and other multi-base clusters are
+// not grouped (each base still gets its own cell), and HarfBuzz shaping is
+// still phase 1.
+//
+// The pool is per term and shared with the stored scrollback lines and the
+// alternate screen, so a cell keeps working when it scrolls off or the screen
+// switches. Entries are never freed while the term lives: marks are rare, and
+// a stored line may reference an entry long after the live cell is gone.
+// Overwriting or erasing a cell with a cluster orphans its entry (the entry
+// stays, nothing points at it); a full reset leaves the pool alone because
+// the stored scrollback survives it.
+//
 // Phase 0 coverage: UTF-8, C0, ESC 7/8/D/E/M/c, charset G0/G1 (DEC special
 // graphics), CSI cursor movement, erase, insert/delete, scroll region, SGR
 // (16/256/truecolour, flags, underline colour), save/restore, modes (?25,
@@ -37,8 +57,9 @@
 // once `scrollUp`/`scrollDown` have moved `scrollOffset` lines back.
 //
 // Known phase 0 limitations, by design:
-// - Combining marks (width 0) are ignored: they neither advance the cursor
-//   nor attach to the previous cell. Shaping is phase 1.
+// - Only mark attachment, not full grapheme segmentation: a ZWJ emoji
+//   sequence or regional-indicator pair is several cells, and no shaping or
+//   reordering of marks happens (they render in arrival order).
 // - No reflow on resize; the overlap is copied top-left anchored, and stored
 //   scrollback lines are padded or truncated to the new width.
 // - No graphics: DCS and APC payloads (Kitty graphics, sixel) are discarded.
@@ -67,8 +88,11 @@ pub type Attr = value record { pub fg: int; pub bg: int; pub ul: int; pub flags:
 
 // One column of the grid. width is the display width of cp: 1, 2 for a wide
 // rune, or 0 for the continuation cell that follows a wide rune (cp is 0 in
-// that cell, and a renderer skips it).
-pub type Cell = value record { pub cp: int; pub attr: Attr; pub width: int }
+// that cell, and a renderer skips it). cluster is 0 when cp is the whole
+// character, or a 1-based index into the term's private rune-array pool when
+// the cell carries combining marks: the base rune and its marks in order. A
+// continuation cell always has cluster 0.
+pub type Cell = value record { pub cp: int; pub attr: Attr; pub width: int; pub cluster: int }
 
 pub type Term = record {
     pub cols: int
@@ -159,6 +183,15 @@ pub type Term = record {
     bell: bool
     reply: str
     tabs: []bool
+
+    // ---------------------------------------------------------- clusters
+    // Grapheme clusters, shared by the main screen, the alternate screen and
+    // the stored scrollback lines: a Cell.cluster of i (i >= 1) names
+    // clusters[i]. Entry 0 is always an empty array, so clusterRunes can
+    // return a borrow for 0 and an out-of-range index; entry i holds the base
+    // rune followed by its marks in arrival order. Entries are never freed
+    // while the term lives (see the header).
+    clusters: [][]int
 }
 
 // ---------------------------------------------------------------- parser states
@@ -199,7 +232,15 @@ fn blankAttr(): Attr {
 }
 
 fn blankCell(): Cell {
-    return Cell{cp: 32, attr: blankAttr(), width: 1}
+    return Cell{cp: 32, attr: blankAttr(), width: 1, cluster: 0}
+}
+
+// The pool with only its empty entry, for a term that has no clusters yet.
+fn blankClusters(): [][]int {
+    var empty: []int = []
+    var pool: [][]int = []
+    append(mut &pool, empty)
+    return pool
 }
 
 fn blankGrid(cols: int, rows: int): []Cell {
@@ -279,6 +320,7 @@ pub fn newTerm(cols: int, rows: int): Term {
         bell: false,
         reply: "",
         tabs: defaultTabs(nc),
+        clusters: blankClusters(),
     }
 }
 
@@ -288,6 +330,53 @@ pub fn newTerm(cols: int, rows: int): Term {
 pub fn (t: &Term) cell(x: int, y: int): Cell {
     if x < 0 || y < 0 || x >= t.cols || y >= t.rows { return blankCell() }
     return t.cells[y * t.cols + x]
+}
+
+// The runes of a grapheme cluster: the base rune followed by its marks in the
+// order they arrived. idx is a Cell.cluster (1-based); 0 (a cell with no
+// marks) and an index out of range give an empty array. The borrow points into
+// the term's pool, so a renderer can walk it without allocating; it stays
+// valid while the term lives.
+pub fn (t: &Term) clusterRunes(idx: int): &[]int {
+    if idx < 1 || idx >= len(t.clusters) { return &t.clusters[0] }
+    return &t.clusters[idx]
+}
+
+// The cluster index of the visible cell at (x, y): 0 when it has no marks, or
+// a Cell.cluster for `clusterRunes`. 0 outside the grid.
+pub fn (t: &Term) cellCluster(x: int, y: int): int {
+    if x < 0 || y < 0 || x >= t.cols || y >= t.rows { return 0 }
+    return t.cells[y * t.cols + x].cluster
+}
+
+// The UTF-8 text of one cell: every rune of its cluster when it has one, cp
+// otherwise, and a space for a continuation cell or a blank. This is for copy
+// and selection; a renderer walks `clusterRunes` instead.
+pub fn (t: &Term) cellText(x: int, y: int): str {
+    return t.encodeCell(t.cell(x, y))
+}
+
+// cellText for the row the user sees, so it follows the scroll offset like
+// viewCell.
+pub fn (t: &Term) viewCellText(x: int, y: int): str {
+    return t.encodeCell(t.viewCell(x, y))
+}
+
+fn (t: &Term) encodeCell(c: Cell): str {
+    var s = ""
+    let runes = t.clusterRunes(c.cluster)
+    if len(runes) > 0 {
+        var i = 0
+        while i < len(runes) {
+            strings.addRune(mut &s, runes[i])
+            i += 1
+        }
+    } else if c.width == 0 {
+        s.addByte(' ')
+    } else {
+        strings.addRune(mut &s, c.cp)
+    }
+    return s
 }
 
 // The queued replies for the PTY (DSR, DA1, DA2, window size), emptying the queue.
@@ -571,7 +660,9 @@ fn (t: mut &Term) printRune(r: int) {
     let cp = if t.decActive() { decMap(r) } else { r }
     let w = unicode_width.runeWidth(cp)
     if w == 0 {
-        // combining marks and format characters: a phase 1 item, ignored
+        // a combining mark or a zero-width format character: attach it to the
+        // cell to the left instead of taking a column of its own
+        t.attachMark(cp)
         return
     }
     if t.pendingWrap {
@@ -591,9 +682,9 @@ fn (t: mut &Term) printRune(r: int) {
     // clear both halves of a wide rune the rune is about to overwrite
     t.blankAt(t.cursorX, t.cursorY)
     if w == 2 { t.blankAt(t.cursorX + 1, t.cursorY) }
-    t.putCell(t.cursorX, t.cursorY, Cell{cp: cp, attr: t.attr, width: w})
+    t.putCell(t.cursorX, t.cursorY, Cell{cp: cp, attr: t.attr, width: w, cluster: 0})
     if w == 2 {
-        t.putCell(t.cursorX + 1, t.cursorY, Cell{cp: 0, attr: t.attr, width: 0})
+        t.putCell(t.cursorX + 1, t.cursorY, Cell{cp: 0, attr: t.attr, width: 0, cluster: 0})
     }
     t.lastPrintable = cp
     t.dirty = true
@@ -607,6 +698,43 @@ fn (t: mut &Term) printRune(r: int) {
 fn (t: mut &Term) putCell(x: int, y: int, c: Cell) {
     if x < 0 || y < 0 || x >= t.cols || y >= t.rows { return }
     t.cells[y * t.cols + x] = c
+}
+
+// Attach a width-0 code point (a combining mark, a variation selector) to the
+// base cell it follows: the cell to the left of the cursor, or past the
+// continuation half of a wide rune the wide cell itself. A cluster starts as
+// [base, mark] in the pool; further marks append in arrival order. The cursor
+// does not move, the cell's cp and width keep their base rune, and a mark with
+// no base cell in the row (column 0, or an empty row) is ignored.
+//
+// Two cursor states put the base at the cursor itself rather than to its left:
+// the pending-wrap state, where the last print went into the last column and
+// the next one wraps, and autowrap off (?7l), where printing at the last column
+// leaves the cursor clamped onto that cell instead of moving past it.
+//
+// Erasing or overwriting the cell later orphans the pool entry; the pool is
+// never shrunk (see the header).
+fn (t: mut &Term) attachMark(mark: int) {
+    let atEdge = t.cursorX == t.cols - 1
+    var x = if t.pendingWrap || (!t.autowrap && atEdge) { t.cursorX } else { t.cursorX - 1 }
+    if x < 0 || x >= t.cols { return }
+    var i = t.cursorY * t.cols + x
+    if t.cells[i].width == 0 {
+        // the continuation half of a wide rune: its base is one cell left
+        x -= 1
+        if x < 0 { return }
+        i -= 1
+    }
+    if t.cells[i].cluster == 0 {
+        var runes: []int = []
+        append(mut &runes, t.cells[i].cp)
+        append(mut &runes, mark)
+        append(mut &t.clusters, runes)
+        t.cells[i].cluster = len(t.clusters) - 1
+    } else {
+        append(mut &t.clusters[t.cells[i].cluster], mark)
+    }
+    t.dirty = true
 }
 
 // Blank one cell, and the other half of a wide rune it belongs to.
@@ -1391,7 +1519,7 @@ fn (t: mut &Term) alignmentTest() {
     while y < t.rows {
         var x = 0
         while x < t.cols {
-            t.cells[y * t.cols + x] = Cell{cp: 69, attr: t.attr, width: 1}
+            t.cells[y * t.cols + x] = Cell{cp: 69, attr: t.attr, width: 1, cluster: 0}
             x += 1
         }
         y += 1
@@ -1404,6 +1532,9 @@ fn (t: mut &Term) alignmentTest() {
 
 // ---------------------------------------------------------------- resize
 
+// Copy the overlap top-left anchored. A cell keeps its cluster index: the pool
+// is shared and not remapped, so a cluster moves with its cell. A wide rune cut
+// by the right edge loses both halves (and with them its cluster).
 fn resizedGrid(src: &[]Cell, oldCols: int, oldRows: int, cols: int, rows: int): []Cell {
     var g: []Cell = blankGrid(cols, rows)
     var y = 0

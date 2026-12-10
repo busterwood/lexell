@@ -10,7 +10,7 @@ status=0
 for driver in wayland x11; do
     echo "== $driver"
     if ! SDL_VIDEODRIVER=$driver timeout 15 ./lexell/cmd/out/lexterm \
-        --smoke 120 --dump -e /bin/sh -c "printf 'lexterm %s\n' $driver; sleep 3"; then
+        --smoke 120 --dump -e /bin/sh -c "printf 'lexterm %s\n' $driver; sleep 10"; then
         echo "$driver: failed"
         status=1
     fi

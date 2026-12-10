@@ -1,0 +1,261 @@
+// lexterm_shape: HarfBuzz shaping for one face at one pixel size.
+//
+// A terminal stores a cell per column, but a font does not: "fi" can be one
+// ligature glyph, an Arabic letter takes its initial, medial or final form
+// depending on its neighbours, and a combining mark sits at an offset from
+// the pen instead of advancing it. This module answers the question a
+// renderer asks before it draws a run of text: which glyphs, in which order,
+// starting at which byte of the input, each with its own advance and offset
+// in pixels.
+//
+// The API is deliberately small: load() opens a font file; shape() and
+// shapeWith() turn a UTF-8 run into []Glyph. There is no cache and no glyph
+// atlas here; a renderer draws the glyph ids HarfBuzz returns and caches its
+// own bitmaps.
+//
+// HarfBuzz is reached through extern ("harfbuzz", libharfbuzz.so.0) and the
+// structs it hands back are read field by field through ffi.peekI32 at the
+// offsets of their C definitions (five 32-bit words each, 20 bytes):
+//
+//   hb_glyph_info_t     glyph_index u32 at 0, mask u32 at 4, cluster u32 at 8
+//   hb_glyph_position_t x_advance i32 at 0, y_advance at 4, x_offset at 8,
+//                       y_offset at 12
+//
+// A Face owns an hb_blob, an hb_face and an hb_font, and frees them, in that
+// reverse order, in drop. The loaded file's bytes are kept in the Face too:
+// hb_blob_create is called with HB_MEMORY_MODE_DUPLICATE (0, verified in
+// hb-blob.h), which makes HarfBuzz copy immediately, so the bytes are not
+// strictly needed, but holding them documents and guarantees the lifetime if
+// the mode ever becomes HB_MEMORY_MODE_READONLY. A Face is a record and is
+// never cloned: a copy would double-free the blob, face and font.
+//
+// Advances and offsets are 26.6 fixed point because hb_font_set_scale was
+// given px*64. fp() converts one to whole pixels, rounding halves away from
+// zero so a negative offset mirrors a positive one.
+//
+// Not here, on purpose: bidi reordering (the caller passes a run in logical
+// order; hb_buffer_guess_segment_properties alone decides RTL for Arabic,
+// Hebrew and friends and returns those runs in visual order with descending
+// clusters), font fallback (one Face is one font file; a renderer picks the
+// face per run), and combining-mark attachment to a cell (Glyph.xOffset and
+// cluster are the raw material for that).
+//
+// A run containing a NUL byte stops the program (exit 12): hb_buffer_add_utf8
+// takes a &str, which the runtime passes NUL-terminated. A terminal never
+// shapes a NUL; a caller that might should split the run first.
+import "ffi"
+import "io"
+import "strings"
+
+// ---- the HarfBuzz ABI
+
+extern "harfbuzz" fn hb_blob_create(data: &[byte], length: u32, mode: i32,
+                                    userData: ptr, destroy: ptr): ptr
+extern "harfbuzz" fn hb_blob_destroy(blob: ptr)
+extern "harfbuzz" fn hb_face_create(blob: ptr, index: u32): ptr
+extern "harfbuzz" fn hb_face_destroy(face: ptr)
+extern "harfbuzz" fn hb_face_get_upem(face: ptr): u32
+extern "harfbuzz" fn hb_face_get_glyph_count(face: ptr): u32
+extern "harfbuzz" fn hb_font_create(face: ptr): ptr
+extern "harfbuzz" fn hb_font_destroy(font: ptr)
+extern "harfbuzz" fn hb_font_set_scale(font: ptr, xScale: i32, yScale: i32)
+extern "harfbuzz" fn hb_buffer_create(): ptr
+extern "harfbuzz" fn hb_buffer_destroy(buffer: ptr)
+extern "harfbuzz" fn hb_buffer_add_utf8(buffer: ptr, text: &str, textLength: i32,
+                                        itemOffset: u32, itemLength: i32)
+extern "harfbuzz" fn hb_buffer_guess_segment_properties(buffer: ptr)
+extern "harfbuzz" fn hb_shape(font: ptr, buffer: ptr, features: &[]i32, numFeatures: u32)
+extern "harfbuzz" fn hb_buffer_get_glyph_infos(buffer: ptr, length: ptr): ptr
+extern "harfbuzz" fn hb_buffer_get_glyph_positions(buffer: ptr, length: ptr): ptr
+extern "harfbuzz" fn hb_buffer_get_length(buffer: ptr): u32
+extern "harfbuzz" fn hb_feature_from_string(s: &str, len: i32, feature: mut &[]i32): i32
+
+// HB_MEMORY_MODE_DUPLICATE (hb-blob.h): HarfBuzz copies the data now, and the
+// caller's buffer need not outlive the blob.
+const HB_MEMORY_MODE_DUPLICATE = 0
+
+// hb_feature_t is 16 bytes: tag u32, value u32, start u32, end u32.
+const FEATURE_WORDS = 4
+
+// One shaped glyph. cluster is the byte offset into the input text of the
+// character (or, for a ligature, the first character) this glyph came from;
+// with RTL text HarfBuzz numbers clusters from the end and returns them in
+// visual order. xAdvance/yAdvance move the pen after the glyph, xOffset/
+// yOffset place it relative to the pen; all are whole pixels.
+pub type Glyph = value record {
+    pub gid: int
+    pub cluster: int
+    pub xAdvance: int
+    pub yAdvance: int
+    pub xOffset: int
+    pub yOffset: int
+}
+
+// A font file at a pixel size, ready to shape. upem is the font's units per
+// em, for diagnostics (the advances are already in pixels). The blob, face
+// and font pointers are HarfBuzz's; drop frees them in reverse creation
+// order, after which the Face must not be shaped with again.
+pub type Face = record {
+    pub path: str
+    pub upem: int
+    pub px: int
+    data: str        // the font file's bytes, owned by the Face
+    blob: ptr        // hb_blob_t
+    face: ptr        // hb_face_t
+    font: ptr        // hb_font_t
+}
+
+// Frees the hb_font, the hb_face and the hb_blob, in that order (the face
+// holds a reference to the blob, the font to the face). The data field drops
+// afterwards with the record, so the bytes outlive every HarfBuzz object that
+// could point into them.
+pub fn (f: mut &Face) drop() {
+    if !isNull(f.font) {
+        hb_font_destroy(f.font)
+        f.font = nullPtr()
+    }
+    if !isNull(f.face) {
+        hb_face_destroy(f.face)
+        f.face = nullPtr()
+    }
+    if !isNull(f.blob) {
+        hb_blob_destroy(f.blob)
+        f.blob = nullPtr()
+    }
+}
+
+// Loads the font file at path and sizes it at px pixels (a px below 1 is
+// taken as 1). None means the file could not be read, or HarfBuzz did not
+// recognise it: hb_face_create never fails and an unrecognised blob becomes an
+// empty face (no glyphs, and hb_face_get_upem falls back to 1000), so a face
+// without glyphs or without units per em is treated as invalid and every
+// handle is released.
+//
+// The file is read once and copied by HarfBuzz into its blob; shaping never
+// touches the disk again.
+pub fn load(path: &str, px: int): Option[Face] {
+    let size = if px < 1 { 1 } else { px }
+    let data = match io.read(path) {
+        Ok(s) { s }
+        Err(_) { return None }
+    }
+    if len(data) == 0 { return None }
+    let blob = hb_blob_create(data.bytes(), u32(len(data)), i32(HB_MEMORY_MODE_DUPLICATE),
+                              nullPtr(), nullPtr())
+    if isNull(blob) { return None }
+    let face = hb_face_create(blob, u32(0))
+    if isNull(face) {
+        hb_blob_destroy(blob)
+        return None
+    }
+    let upem = int(hb_face_get_upem(face))
+    if upem <= 0 || int(hb_face_get_glyph_count(face)) <= 0 {
+        hb_face_destroy(face)
+        hb_blob_destroy(blob)
+        return None
+    }
+    let font = hb_font_create(face)
+    if isNull(font) {
+        hb_face_destroy(face)
+        hb_blob_destroy(blob)
+        return None
+    }
+    hb_font_set_scale(font, i32(size * 64), i32(size * 64))
+    return Some(Face{
+        path: path.clone(),
+        upem: upem,
+        px: size,
+        data: data,
+        blob: blob,
+        face: face,
+        font: font
+    })
+}
+
+// Shapes text with the font's default features: kerning, ligatures and the
+// script-specific substitutions HarfBuzz turns on for the guessed script.
+//
+// The glyphs come back in the order the renderer places them, each with its
+// cluster (byte offset into text) and its advance and offset in pixels. An
+// empty string gives [] and allocates no buffer.
+pub fn (f: &Face) shape(text: &str): []Glyph {
+    return f.shapeWith(text, "")
+}
+
+// Shapes text with an OpenType feature list, a space-separated string as
+// hb_feature_from_string reads it: "liga=0 calt=0" disables those features,
+// "kern=1" turns kerning on, "pnum" is a shorthand. "" asks for the defaults,
+// exactly as shape() does.
+//
+// Each token is parsed into an hb_feature_t (16 bytes: tag, value, start, end)
+// by hb_feature_from_string; a token it refuses is skipped rather than
+// failing the call, so an unknown feature name is harmless. The parsed
+// features are passed as one []i32 to hb_shape, four i32 words per feature:
+// tag, value, start and end.
+//
+// Direction, script and language are whatever hb_buffer_guess_segment_properties
+// infers from the text (Arabic and Hebrew become RTL; Devanagari becomes its
+// script), so a single run of one script shapes correctly. There is no bidi
+// here: a line mixing RTL and LTR must be split into runs and reordered by
+// the caller.
+pub fn (f: &Face) shapeWith(text: &str, features: &str): []Glyph {
+    var out: []Glyph = []
+    if len(text) == 0 { return out }
+    let buf = hb_buffer_create()
+    if isNull(buf) { return out }
+    hb_buffer_add_utf8(buf, text, i32(len(text)), u32(0), i32(len(text)))
+    hb_buffer_guess_segment_properties(buf)
+    let feats = parseFeatures(features)
+    hb_shape(f.font, buf, feats, u32(len(feats) / FEATURE_WORDS))
+    let n = int(hb_buffer_get_length(buf))
+    if n > 0 {
+        // The pointers stay valid until the buffer is destroyed; the count is
+        // the buffer's length, so the length out-parameters are not needed.
+        let infos = hb_buffer_get_glyph_infos(buf, nullPtr())
+        let positions = hb_buffer_get_glyph_positions(buf, nullPtr())
+        if !isNull(infos) && !isNull(positions) {
+            var i = 0
+            while i < n {
+                let at = i * 5
+                append(mut &out, Glyph{
+                    gid: int(ffi.peekI32(infos, at)),
+                    cluster: int(ffi.peekI32(infos, at + 2)),
+                    xAdvance: fp(ffi.peekI32(positions, at)),
+                    yAdvance: fp(ffi.peekI32(positions, at + 1)),
+                    xOffset: fp(ffi.peekI32(positions, at + 2)),
+                    yOffset: fp(ffi.peekI32(positions, at + 3))
+                })
+                i += 1
+            }
+        }
+    }
+    hb_buffer_destroy(buf)
+    return out
+}
+
+// The feature string as an array of hb_feature_t words (4 per feature), in
+// the order given. Tokens hb_feature_from_string rejects are dropped, except
+// that an empty token is skipped without calling it.
+fn parseFeatures(spec: &str): []i32 {
+    var words: []i32 = []
+    if len(spec) == 0 { return words }
+    for tok in strings.split(spec, " ") {
+        if len(tok) == 0 { continue }
+        var f: []i32 = [0, 0, 0, 0]
+        if int(hb_feature_from_string(tok, i32(len(tok)), mut &f)) == 0 { continue }
+        var k = 0
+        while k < FEATURE_WORDS {
+            append(mut &words, f[k])
+            k += 1
+        }
+    }
+    return words
+}
+
+// One 26.6 fixed-point value (as hb_font_set_scale made it) in whole pixels,
+// half away from zero. Offsets can be negative; an advance rarely is.
+fn fp(v: i32): int {
+    let n = int(v)
+    if n >= 0 { return (n + 32) / 64 }
+    return -((-n + 32) / 64)
+}

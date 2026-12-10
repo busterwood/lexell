@@ -13,6 +13,7 @@ import "strings"
 import "lexterm_vt"
 import "lexterm_pty"
 import "lexterm_font"
+import "lexterm_shape"
 import "lexterm_config"
 
 // ---------------------------------------------------------------- SDL / GL
@@ -196,6 +197,12 @@ type Renderer = record {
     textUv: u32
     textCol: u32
     atlas: Atlas
+}
+
+type Shaper = record {
+    path: str
+    px: int
+    face: lexterm_shape.Face
 }
 
 type Tab = record {
@@ -393,6 +400,82 @@ fn styleIndex(style: lexterm_font.FontStyle): int {
     }
 }
 
+fn shaperFor(shapers: mut &[]Shaper, path: &str, px: int): int {
+    for i in 0..len(shapers) {
+        if shapers[i].px == px && shapers[i].path == path { return i }
+    }
+    match lexterm_shape.load(path, px) {
+        Some(f) {
+            append(shapers, Shaper{path: path.clone(), px: px, face: f})
+            return len(shapers) - 1
+        }
+        None { return -1 }
+    }
+}
+
+fn cellFg(cell: lexterm_vt.Cell): int {
+    var fg = colorOf(cell.attr.fg, themeFg)
+    var bgl = colorOf(cell.attr.bg, themeBg)
+    if (cell.attr.flags & lexterm_vt.FLAG_REVERSE) != 0 {
+        let tmp = fg
+        fg = bgl
+        bgl = tmp
+    }
+    if (cell.attr.flags & lexterm_vt.FLAG_BOLD) != 0 && cell.attr.fg >= 0 && cell.attr.fg < 8 {
+        fg = colorOf(cell.attr.fg + 8, themeFg)
+    }
+    if (cell.attr.flags & lexterm_vt.FLAG_DIM) != 0 { fg = mixColor(fg, bgl, 45) }
+    return fg
+}
+
+fn ensureGlyphGid(a: mut &Atlas, fs: mut &lexterm_font.FontSet, face: int, gid: int): AtlasEntry {
+    let key = 0x40000000 | (face << 24) | (gid & 0xFFFFFF)
+    if a.cache.has(&key) { return a.cache.getOr(&key, AtlasEntry{u0: 0.0f, v0: 0.0f, u1: 0.0f, v1: 0.0f, w: 0, h: 0, ox: 0, oy: 0, adv: 0, color: false}) }
+    let zero = AtlasEntry{u0: 0.0f, v0: 0.0f, u1: 0.0f, v1: 0.0f, w: 0, h: 0, ox: 0, oy: 0, adv: 0, color: false}
+    let go = fs.glyphIndex(face, gid)
+    match go {
+        None {
+            a.cache.put(key, zero)
+            return zero
+        }
+        Some(g) {
+            if g.w <= 0 || g.h <= 0 {
+                let e = AtlasEntry{u0: 0.0f, v0: 0.0f, u1: 0.0f, v1: 0.0f, w: 0, h: 0, ox: g.ox, oy: g.oy, adv: g.adv, color: g.color}
+                a.cache.put(key, e)
+                return e
+            }
+            var rgba: []byte = []
+            if g.color {
+                rgba = g.rgba.clone()
+            } else {
+                rgba = array(g.w * g.h * 4, 255)
+                for i in 0..(g.w * g.h) { rgba[i * 4 + 3] = g.alpha[i] }
+            }
+            if a.x + g.w + 1 > a.size {
+                a.x = 1
+                a.y += a.rowH + 1
+                a.rowH = 0
+            }
+            if a.y + g.h + 1 > a.size {
+                a.cache.put(key, zero)
+                return zero
+            }
+            glBindTexture(GL_TEXTURE_2D, a.tex)
+            glTexSubImage2D(GL_TEXTURE_2D, 0, i32(a.x), i32(a.y), i32(g.w), i32(g.h),
+                            GL_RGBA, GL_UNSIGNED_BYTE, &rgba)
+            let e = AtlasEntry{
+                u0: float(a.x) / float(a.size), v0: float(a.y) / float(a.size),
+                u1: float(a.x + g.w) / float(a.size), v1: float(a.y + g.h) / float(a.size),
+                w: g.w, h: g.h, ox: g.ox, oy: g.oy, adv: g.adv, color: g.color
+            }
+            a.cache.put(key, e)
+            a.x += g.w + 1
+            if g.h > a.rowH { a.rowH = g.h }
+            return e
+        }
+    }
+}
+
 fn ensureGlyph(a: mut &Atlas, fs: mut &lexterm_font.FontSet, cp: int, style: lexterm_font.FontStyle): AtlasEntry {
     let key = (styleIndex(style) << 21) | (cp & 0x1FFFFF)
     if a.cache.has(&key) { return a.cache.getOr(&key, AtlasEntry{u0: 0.0f, v0: 0.0f, u1: 0.0f, v1: 0.0f, w: 0, h: 0, ox: 0, oy: 0, adv: 0, color: false}) }
@@ -529,8 +612,7 @@ fn copySelection(s: &Sel, t: &lexterm_vt.Term): str {
         for x in x0..(x1 + 1) {
             let c = t.viewCell(x, y)
             if c.width == 0 { continue }
-            if c.cp == 0 || c.cp == 32 { line += " " }
-            else { appendRune(mut &line, c.cp) }
+            line += t.viewCellText(x, y)
         }
         out += strings.trimRight(&line)
         if y < b[2] { out += "\n" }
@@ -621,7 +703,104 @@ fn drawString(r: mut &Renderer, f: mut &lexterm_font.FontSet, pos: mut &[]i32, u
     }
 }
 
-fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.FontSet, r: mut &Renderer, sel: &Sel) {
+fn drawRune(tp: mut &[]i32, tu: mut &[]i32, tc: mut &[]i32,
+             cp: mut &[]i32, cu: mut &[]i32, cc: mut &[]i32,
+             r: mut &Renderer, f: mut &lexterm_font.FontSet, cpv: int,
+             style: lexterm_font.FontStyle, px: int, baseline: int, fg: int): int {
+    let g = ensureGlyph(mut &r.atlas, mut &f, cpv, style)
+    if g.w <= 0 || g.h <= 0 { return g.adv }
+    let gp = rgbParts(fg)
+    if g.color {
+        pushText(cp, cu, cc, px + g.ox, baseline + g.oy,
+                 px + g.ox + g.w, baseline + g.oy + g.h,
+                 g.u0, g.v0, g.u1, g.v1, 255, 255, 255, 255)
+    } else {
+        pushText(tp, tu, tc, px + g.ox, baseline + g.oy,
+                 px + g.ox + g.w, baseline + g.oy + g.h,
+                 g.u0, g.v0, g.u1, g.v1, gp[0], gp[1], gp[2], 255)
+    }
+    return g.adv
+}
+
+fn cellStyle(cell: lexterm_vt.Cell): lexterm_font.FontStyle {
+    let bold = (cell.attr.flags & lexterm_vt.FLAG_BOLD) != 0
+    let italic = (cell.attr.flags & lexterm_vt.FLAG_ITALIC) != 0
+    return if bold && italic { lexterm_font.FontStyle.BoldItalic }
+           else if bold { lexterm_font.FontStyle.Bold }
+           else if italic { lexterm_font.FontStyle.Italic }
+           else { lexterm_font.FontStyle.Regular }
+}
+
+fn shapeRow(t: &lexterm_vt.Term, y: int, f: mut &lexterm_font.FontSet, r: mut &Renderer,
+             shapers: mut &[]Shaper, cellW: int, originX: int, baseline: int,
+             tp: mut &[]i32, tu: mut &[]i32, tc: mut &[]i32,
+             qp: mut &[]i32, qu: mut &[]i32, qc: mut &[]i32): []bool {
+    var skip: []bool = array(t.cols, false)
+    var x = 0
+    while x < t.cols {
+        let cell = t.viewCell(x, y)
+        if cell.width != 1 || cell.cluster != 0 { x += 1; continue }
+        let style = cellStyle(cell)
+        let face = f.faceFor(cell.cp, style)
+        if face < 0 { x += 1; continue }
+        var text = ""
+        var colAt: []int = []
+        var rx = x
+        var hasNonAscii = false
+        while rx < t.cols {
+            let c = t.viewCell(rx, y)
+            if c.width != 1 || c.cluster != 0 { break }
+            if cellStyle(c) != style { break }
+            if f.faceFor(c.cp, style) != face { break }
+            let before = len(text)
+            appendRune(mut &text, c.cp)
+            for _b in before..len(text) { append(mut &colAt, rx) }
+            if c.cp >= 128 { hasNonAscii = true }
+            rx += 1
+        }
+        if hasNonAscii {
+            if os.envOr("LEXTERM_DEBUG_SHAPE", "") == "1" { eprintln($"before tp={len(tp)} qp={len(qp)}") }
+            let si = shaperFor(shapers, f.faceName(face), f.px)
+            if os.envOr("LEXTERM_DEBUG_SHAPE", "") == "1" { eprintln($"shape x={x} face={face} path={f.faceName(face)} textlen={len(text)} si={si}") }
+            if si >= 0 {
+                let glyphs = shapers[si].face.shape(&text)
+                if os.envOr("LEXTERM_DEBUG_SHAPE", "") == "1" { eprintln($"  glyphs={len(glyphs)}") }
+                if len(glyphs) > 0 {
+                    var drew = false
+                    for gi in 0..len(glyphs) {
+                        let gl = glyphs[gi]
+                        if gl.cluster < 0 || gl.cluster >= len(colAt) { continue }
+                        let col = colAt[gl.cluster]
+                        let g = ensureGlyphGid(mut &r.atlas, mut &f, face, gl.gid)
+                        if os.envOr("LEXTERM_DEBUG_SHAPE", "") == "1" { eprintln($"  gid={gl.gid} cluster={gl.cluster} col={col} img={g.w}x{g.h} off={gl.xOffset},{gl.yOffset} at={originX + col * cellW + gl.xOffset + g.ox},{baseline + gl.yOffset + g.oy}") }
+                        if g.w > 0 && g.h > 0 {
+                            let fg = cellFg(t.viewCell(col, y))
+                            let gx = originX + col * cellW + gl.xOffset
+                            let gy = baseline + gl.yOffset
+                            if g.color {
+                                pushText(qp, qu, qc, gx + g.ox, gy + g.oy,
+                                         gx + g.ox + g.w, gy + g.oy + g.h,
+                                         g.u0, g.v0, g.u1, g.v1, 255, 255, 255, 255)
+                            } else {
+                                let gp = rgbParts(fg)
+                                pushText(tp, tu, tc, gx + g.ox, gy + g.oy,
+                                         gx + g.ox + g.w, gy + g.oy + g.h,
+                                         g.u0, g.v0, g.u1, g.v1, gp[0], gp[1], gp[2], 255)
+                            }
+                            drew = true
+                        }
+                    }
+                    if os.envOr("LEXTERM_DEBUG_SHAPE", "") == "1" { eprintln($"after tp={len(tp)} qp={len(qp)} drew={drew}") }
+                    if drew { for cx in x..rx { skip[cx] = true } }
+                }
+            }
+        }
+        x = rx
+    }
+    return skip
+}
+
+fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.FontSet, r: mut &Renderer, sel: &Sel, shapers: mut &[]Shaper) {
     glViewport(0, 0, i32(winW), i32(winH))
     let bgParts = rgbParts(themeBg)
     let bg = [fbits(float(bgParts[0]) / 255.0f), fbits(float(bgParts[1]) / 255.0f),
@@ -698,6 +877,10 @@ fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.
         }
     }
     for cy in 0..rows {
+        let skip = shapeRow(t, cy, mut &f, mut &r, mut &shapers, cellW, originX,
+                            originY + cy * cellH + f.ascent,
+                            mut &tp, mut &tu, mut &tc, mut &qp, mut &qu, mut &qc)
+        if os.envOr("LEXTERM_DEBUG_SHAPE", "") == "1" && cy == 0 { eprintln($"row0 after shape tp={len(tp)}") }
         for cx in 0..cols {
             let cell = t.viewCell(cx, cy)
             if cell.width == 0 || cell.cp == 0 { continue }
@@ -724,19 +907,19 @@ fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.
                              else if bold { lexterm_font.FontStyle.Bold }
                              else if italic { lexterm_font.FontStyle.Italic }
                              else { lexterm_font.FontStyle.Regular }
-                let g = ensureGlyph(mut &r.atlas, mut &f, cell.cp, fstyle)
-                if g.w > 0 && g.h > 0 {
-                    let gp = rgbParts(fg)
-                    let baseline = py + f.ascent
-                    if g.color {
-                        pushText(mut &qp, mut &qu, mut &qc, px + g.ox, baseline + g.oy,
-                                 px + g.ox + g.w, baseline + g.oy + g.h,
-                                 g.u0, g.v0, g.u1, g.v1, 255, 255, 255, 255)
-                    } else {
-                        pushText(mut &tp, mut &tu, mut &tc, px + g.ox, baseline + g.oy,
-                                 px + g.ox + g.w, baseline + g.oy + g.h,
-                                 g.u0, g.v0, g.u1, g.v1, gp[0], gp[1], gp[2], 255)
+                let baseline = py + f.ascent
+                if skip[cx] {
+                    // shaped glyphs were already emitted for this run
+                } else if cell.cluster != 0 {
+                    let runes = t.clusterRunes(cell.cluster)
+                    var pen = px
+                    for ri in 0..len(runes) {
+                        pen += drawRune(mut &tp, mut &tu, mut &tc, mut &qp, mut &qu, mut &qc,
+                                        mut &r, mut &f, runes[ri], fstyle, pen, baseline, fg)
                     }
+                } else if cell.cp != 0 {
+                    let _adv = drawRune(mut &tp, mut &tu, mut &tc, mut &qp, mut &qu, mut &qc,
+                                        mut &r, mut &f, cell.cp, fstyle, px, baseline, fg)
                 }
                 if (cell.attr.flags & lexterm_vt.FLAG_UNDERLINE) != 0 {
                     let ulc = if cell.attr.ul >= 0 { colorOf(cell.attr.ul, fg) } else { fg }
@@ -817,6 +1000,7 @@ fn render(winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.
         glDrawArrays(GL_TRIANGLES, 0, i32(len(sp) / 2))
     }
 
+    if os.envOr("LEXTERM_DEBUG_SHAPE", "") == "1" { eprintln($"pass tp={len(tp)} tu={len(tu)} tc={len(tc)} qp={len(qp)}") }
     // text pass (coverage in alpha, tinted)
     if len(tp) > 0 {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
@@ -1196,6 +1380,7 @@ fn main() {
 
     var r = newRenderer()
     var sel = Sel{active: false, dragging: false, ax: 0, ay: 0, fx: 0, fy: 0}
+    var shapers: []Shaper = []
     let bufSize = 65536
     var rbuf: []byte = array(bufSize, 0)
     var lastTitle = ""
@@ -1456,6 +1641,7 @@ fn main() {
                                 if cfg.lineHeight > 0 {
                                     fs.lineHeight = max(cfg.lineHeight, fs.ascent - fs.descent)
                                 }
+                                shapers = []
                                 resetAtlas(mut &r.atlas)
                                 dirty = true
                                 needResize = true
@@ -1508,7 +1694,7 @@ fn main() {
         }
 
         if dirty {
-            render(w, h, &tabs, active, mut &fs, mut &r, &sel)
+            render(w, h, &tabs, active, mut &fs, mut &r, &sel, mut &shapers)
             SDL_GL_SwapWindow(win)
             for k in 0..len(tabs) {
                 let term = mut &tabs[k].term
@@ -1527,9 +1713,7 @@ fn main() {
                 var line = ""
                 for x in 0..t.cols {
                     let c = t.viewCell(x, y)
-                    if c.cp >= 32 && c.cp < 127 { line += strFromBytes(&[byte(c.cp)]) }
-                    else if c.width == 0 { }
-                    else { line += " " }
+                    if c.width != 0 { line += t.viewCellText(x, y) }
                 }
                 println(strings.trimRight(&line))
             }

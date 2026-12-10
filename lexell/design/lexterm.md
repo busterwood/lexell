@@ -18,8 +18,10 @@ Kitty's GPLv3 source.
   (`LEXTERM_FONT_ENGINE=lexil`). `lexterm_font.FontSet` adds real bold/italic/
   bold-italic faces, a configurable fallback chain, colour emoji and monochrome
   symbol/CJK fallback; the renderer keys its atlas by the face that supplied
-  each glyph. libfreetype is a runtime dependency. HarfBuzz shaping/ligatures
-  and combining-mark clusters are still to come.
+  each glyph. Combining marks are stored as per-cell rune clusters in the VT,
+  and `lexterm_shape` shapes non-ASCII runs with HarfBuzz (Arabic and
+  Devanagari are verified; mixed-direction bidi is not done). libfreetype and
+  libharfbuzz are runtime dependencies.
 - **Scope:** one OS window, tabs, one terminal per tab. No splits, layouts,
   kittens, remote control or sessions in phase 0/1.
 - **Config:** YAML (`~/.config/lexterm/config.yaml`), not kitty.conf. The
@@ -38,6 +40,7 @@ Kitty's GPLv3 source.
 | `lib/lexterm_vt.lxl` | terminal state: UTF-8, VT parser, screen, scroll region, alt screen, SGR, OSC |
 | `lib/lexterm_font.lxl` | FreeType (default) and `tui_ttf` fallback, FontSet styles/fallbacks/colour emoji, metrics, cached glyphs |
 | `lib/lexterm_config.lxl` | YAML config loader, defaults, warnings and errors |
+| `lib/lexterm_shape.lxl` | HarfBuzz shaping of a UTF-8 run to glyph ids, clusters, advances and offsets |
 | `lib/tui_ttf.lxl` | existing TrueType parser/rasterizer; public glyph API and fallback |
 | `cmd/lexterm.lxl` | SDL3/OpenGL platform, event loop, glyph atlas, renderer, mouse/keys, tabs |
 | `tools/lexterm.terminfo` | `xterm-lexterm` source; install with the script beside it |
@@ -68,7 +71,7 @@ const DEFAULT_BG = -2
 const FLAG_BOLD=1, DIM=2, ITALIC=4, UNDERLINE=8, BLINK=16, REVERSE=32, HIDDEN=64, STRIKE=128
 
 type Attr = value record { pub fg: int; pub bg: int; pub ul: int; pub flags: int }
-type Cell = value record { pub cp: int; pub attr: Attr; pub width: int } // width 0 = continuation
+type Cell = value record { pub cp: int; pub attr: Attr; pub width: int; pub cluster: int } // width 0 = continuation; cluster 0 = none
 
 type Term = record {
     pub cols: int
@@ -99,8 +102,10 @@ erase, insert/delete, scroll region, SGR (16/256/truecolor, flags, underline
 colour), save/restore, modes (?25, ?1049/47/1047, ?7, ?6, ?1, ?2004, mouse
 modes accepted and ignored), DSR/DA replies, OSC 0/2 title, OSC 7 cwd,
 OSC 9;4 progress, unknown OSC/DCS/APC discarded with a size cap. Wide
-characters are stored with a continuation cell; combining marks are a phase 1
-item (documented limitation).
+characters are stored with a continuation cell. Width-0 code points attach to
+the preceding base cell as a rune cluster (`cluster` 1-based into a per-Term
+pool; `clusterRunes`/`cellText`/`viewCellText` read it). Full ZWJ/regional-
+indicator segmentation is not done.
 
 ## Interface: `lexterm_font`
 
@@ -132,9 +137,10 @@ Working and verified on this machine:
   tested through XWayland; a bare Xorg session is still to test).
 - A real PTY with a controlling tty, shell, typing, Enter/Backspace/arrows,
   Ctrl-C, `stty size`, and window-close cleanup.
-- The VT core: 202 checks, including SGR, wide runes, scroll regions, alt
-  screen, OSC title/progress, replies, resize, parser recovery and a bounded
-  scrollback ring with `viewCell`. `htop` and `nvim` render and run; a
+- The VT core: 230 checks, including SGR, wide runes, combining-mark clusters,
+  scroll regions, alt screen, OSC title/progress, replies, resize, parser
+  recovery and a bounded scrollback ring with `viewCell` only, plus
+  `<Cell cluster>` / `clusterRunes` / `viewCellText` for combined characters. `htop` and `nvim` render and run; a
   screenshot OCRs the htop/nvim text correctly.
 - Tabs: Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab / Ctrl+Shift+Tab; the tab bar
   shows titles, the active tab and an OSC 9;4 progress bar.
@@ -150,20 +156,23 @@ Working and verified on this machine:
   atlas. Ctrl+Plus/Minus/0 changes the font size at runtime (atlas rebuilt,
   PTY resized). A CFF/OTF font loads through `font.file`.
 - SGR dim, blink, strike and styled underlines (single/double/curly/dotted/
-  dashed) render; UTF-8 and width-2 runes do not crash.
+  dashed) render; UTF-8, combining marks and width-2 runes do not crash.
+- Non-ASCII runs are shaped with HarfBuzz: Arabic/Devanagari reordering and
+  marks are exercised, and the shaped glyphs use the atlas' glyph-id cache.
 - `xterm-lexterm` terminfo source and installer; `LEXTERM_TERM` selects it.
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
-Known limits: no reflow, no combining-mark attachment, no HarfBuzz shaping or
-cross-cell ligatures, no variable-font axes, no Kitty graphics/keyboard/
-text-sizing/notification protocols yet, and erased cells use the default
-attribute.
+Known limits: no reflow; bidi/mixed-direction line layout is not done; ASCII
+ligatures are not enabled in the renderer (non-ASCII runs are shaped); ZWJ/
+regional-indicator graphemes are not segmented; no variable-font axes; no
+Kitty graphics/keyboard/text-sizing/notification protocols yet; erased cells
+use the default attribute.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: grapheme clusters/combining marks, then HarfBuzz shaping and
-ligatures; the Kitty keyboard and graphics protocols; text sizing,
-notifications and progress badges; reflow and a performance pass against
-Kitty's benchmark; a bare-Xorg test.
+Next, in order: enable ASCII ligature shaping and bidi line layout; the Kitty
+keyboard and graphics protocols; text sizing, notifications and progress
+badges; reflow and a performance pass against Kitty's benchmark; a bare-Xorg
+test.
 
 ## Phase 0 acceptance
 
