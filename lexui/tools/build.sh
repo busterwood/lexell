@@ -23,4 +23,5 @@ mkdir -p lexui/out
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/apps/lexui_workbench.lxl -O -o lexui/out/lexui_workbench
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/apps/lexui_workbench.lxl --target win64 -O -o lexui/out/lexui_workbench.exe
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/phase6_workbench_headless.lxl -O -o lexui/out/phase6_workbench_headless
+./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec04_grid_headless.lxl -O -o lexui/out/spec04_grid_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/tests/phase3_win64_smoke.lxl --target win64 -O -o lexui/out/phase3_win64_smoke.exe
