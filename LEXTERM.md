@@ -37,15 +37,16 @@ emoji, CJK, Arabic, Devanagari, and Kitty OSC 66 H1/H2 text sizing.
   D-Bus, OSC 9;4 progress in the tab bar, and OSC 8 hyperlinks.
 - **Mouse.** SGR press, drag, motion and wheel reporting; Shift overrides an
   application's mouse mode for local selection.
-- **Text rendering.** FreeType is the default, with real bold/italic faces, a
-  configurable fallback chain, colour emoji and HarfBuzz shaping for
-  non-ASCII runs. The pure-Lexil `tui_ttf` engine is the fallback
-  (`LEXTERM_FONT_ENGINE=lexil`): analytic coverage, sRGB-correct blending,
-  fractional glyph caches and light hinting, with no external rasterizer.
+- **Text rendering.** Pure-Lexell `tui_ttf` font engine (`tui_ttf` +
+  `tui_ttf_cff` + `tui_ttf_cbdt`): analytic coverage, sRGB-correct blending,
+  quarter-pixel glyph caches, light geometric hinting, TrueType, OpenType/CFF,
+  `.ttc`/`.otc` collections, real bold/italic faces, a configurable fallback
+  chain, `CBDT`/`CBLC` colour emoji and HarfBuzz shaping for non-ASCII runs,
+  with no external rasterizer.
 
 ## Build and run
 
-LexTerm needs SDL3, OpenGL, libfreetype and libharfbuzz at runtime. From the
+LexTerm needs SDL3, OpenGL, zlib and libharfbuzz at runtime. From the
 repository root:
 
 ```sh
@@ -77,20 +78,20 @@ The binary is dynamically linked. Its direct shared-library dependencies are:
 ```text
 libSDL3.so.0        window, Wayland/X11 and input
 libGL.so.1          OpenGL
-libfreetype.so.6    FreeType text engine
+libz.so.1           zlib decompression (Kitty graphics and PNG emoji strikes)
 libharfbuzz.so.0    shaping for non-ASCII runs
 libc.so.6, libm.so.6
 ```
 
 The loader also pulls in SDL3's and HarfBuzz's own dependencies (X11/xcb,
-libpng, zlib, glib, graphite2, brotli, and so on). Check the exact set with:
+libpng, glib, graphite2, freetype via harfbuzz, brotli, and so on). Check the exact set with:
 
 ```sh
 ldd ./lexell/cmd/out/lexterm
 ```
 
 Building needs the development packages (the unversioned `.so` linker names)
-for SDL3, OpenGL, FreeType and HarfBuzz, plus the Lexell compiler. No C headers
+for SDL3, OpenGL, zlib and HarfBuzz, plus the Lexell compiler. No C headers
 are used by LexTerm's FFI, but the linker still needs those libraries.
 
 No exact versions are pinned. The runtime contract is the shared-library
@@ -99,26 +100,24 @@ soname plus the APIs LexTerm calls:
 | Library | Tested here | Practical requirement |
 |---|---|---|
 | SDL3 | 3.4.22 | SDL 3.2 or newer (`SDL_GetWindowSizeInPixels`, the SDL3 event structs) |
-| FreeType | libfreetype 2.x, soname 6 (2.15.0 used for the struct offsets) | A libfreetype 2.x with the documented ABI; LexTerm reads `FT_FaceRec`/`FT_GlyphSlotRec` fields by fixed byte offsets rather than through headers |
+| zlib | 1.3.x | `libz.so.1` (`inflate*`, `deflate*`, `crc32`) |
 | HarfBuzz | 15.2.0 | The stable `hb_*` shaping API, soname 0 |
 | OpenGL | driver-provided | OpenGL 3.3 core; the shaders are `#version 330 core` |
 
 There is no runtime version check beyond the loader's soname match. A library
 with an incompatible ABI can load but produce wrong glyph metrics or crash;
-a missing API fails at load or first call. FreeType is the one to watch: its
-struct layout is the least abstracted part of the interface, although the
-soname-6 ABI has been stable across FreeType 2.x.
+a missing API fails at load or first call.
 
 ### Debian 12 (bookworm)
 
-Bookworm has FreeType 2.12.1 (soname 6), HarfBuzz 6.0 and Mesa, but **no SDL3
+Bookworm has zlib, HarfBuzz 6.0 and Mesa, but **no SDL3
 package**: SDL3 first appears in Debian 13 (trixie). Do not copy an
 Arch-built LexTerm binary to Debian; build it there against bookworm's glibc.
 SDL3 is the one component to build yourself:
 
 ```sh
 sudo apt install build-essential cmake ninja-build pkg-config \
-  libfreetype-dev libharfbuzz-dev libgl1-mesa-dev libegl1-mesa-dev \
+  zlib1g-dev libharfbuzz-dev libgl1-mesa-dev libegl1-mesa-dev \
   libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
   libwayland-dev libxkbcommon-dev libdecor-0-dev wayland-protocols
 
@@ -141,16 +140,10 @@ Then build LexTerm normally:
 ./lexell/cmd/out/lexterm
 ```
 
-`libfreetype-dev` and `libharfbuzz-dev` are needed for linking; the runtime
-packages are `libfreetype6` and `libharfbuzz0b`. If the linker cannot find
+`zlib1g-dev` and `libharfbuzz-dev` are needed for linking; the runtime
+packages are `zlib1g` and `libharfbuzz0b`. If the linker cannot find
 the locally installed SDL3, add `-L/usr/local/lib` through your linker
 environment or install SDL3 with `-DCMAKE_INSTALL_PREFIX=/usr`.
-
-FreeType 2.12.1 is older than the 2.15.0 used to derive the fixed struct
-offsets above, but the fields LexTerm reads have been stable in the
-soname-6 ABI. Verify glyph metrics after building; if the FreeType path is
-wrong, `LEXTERM_FONT_ENGINE=lexil` uses the pure engine (SDL, FreeType and
-HarfBuzz must still be installed).
 
 If a required shared library is absent, the process never reaches `main`:
 the dynamic loader prints, for example,
@@ -160,9 +153,8 @@ error while loading shared libraries: libSDL3.so.0: cannot open shared object
 file: No such file or directory
 ```
 
-and exits with status 127. The same applies to `libGL`, `libfreetype` and
-`libharfbuzz`; the pure-Lexil `tui_ttf` fallback cannot avoid the missing
-FreeType or HarfBuzz library because both are linked at load time. A missing
+and exits with status 127. The same applies to `libGL`, `libz` and
+`libharfbuzz`. A missing
 SDL video driver or display fails later in `SDL_Init`/`SDL_CreateWindow` with
 a `lexterm: ...` diagnostic and exit status 1. A missing configured font is
 not fatal: LexTerm warns and falls back to the default monospace font; if no
@@ -207,8 +199,8 @@ bell: true
 
 Colours must be quoted: in YAML an unquoted `#` starts a comment. A shorter
 palette leaves the remaining ANSI slots at their defaults. `font.file`
-overrides `font.family`; `font.variation` applies OpenType design axes on the
-FreeType engine. `window.vsync` defaults to `false` because compositor FIFO
+overrides `font.family`; `font.variation` is parsed and reserved (variation axes
+are not yet applied by the pure-Lexell rasterizer). `window.vsync` defaults to `false` because compositor FIFO
 can otherwise cap a terminal's redraws.
 
 The child gets `TERM=xterm-256color` by default, so applications work
@@ -243,12 +235,12 @@ LexTerm is deliberately small in its module boundaries:
 | [`lexell/cmd/lexterm.lxl`](lexell/cmd/lexterm.lxl) | SDL3/OpenGL platform, event loop, glyph atlas, renderer, tabs and input |
 | [`lexell/lib/lexterm_pty.lxl`](lexell/lib/lexterm_pty.lxl) | `posix_openpt` + `posix_spawn` with a controlling tty |
 | [`lexell/lib/lexterm_vt.lxl`](lexell/lib/lexterm_vt.lxl) | UTF-8, VT/CSI/OSC parser, screen, alt screen, scrollback and OSC 66 runs |
-| [`lexell/lib/lexterm_font.lxl`](lexell/lib/lexterm_font.lxl) | FreeType/default and `tui_ttf` fallback, styles, fallbacks and metrics |
+| [`lexell/lib/lexterm_font.lxl`](lexell/lib/lexterm_font.lxl) | Pure-Lexell `tui_ttf` face/FontSet loader, styles, fallbacks and metrics |
 | [`lexell/lib/lexterm_shape.lxl`](lexell/lib/lexterm_shape.lxl) | HarfBuzz shaping of non-ASCII runs |
 | [`lexell/lib/lexterm_gfx.lxl`](lexell/lib/lexterm_gfx.lxl) | Kitty graphics store, transmissions and placements |
 | [`lexell/lib/lexterm_notify.lxl`](lexell/lib/lexterm_notify.lxl) | OSC 99 parsing, chunking and D-Bus delivery |
 | [`lexell/lib/lexterm_config.lxl`](lexell/lib/lexterm_config.lxl) | YAML config loader, defaults, warnings and errors |
-| [`lexell/lib/tui_ttf.lxl`](lexell/lib/tui_ttf.lxl) | TrueType parser and pure-Lexil analytic rasterizer |
+| [`lexell/lib/tui_ttf.lxl`](lexell/lib/tui_ttf.lxl), [`tui_ttf_cff.lxl`](lexell/lib/tui_ttf_cff.lxl), [`tui_ttf_cbdt.lxl`](lexell/lib/tui_ttf_cbdt.lxl) | Pure-Lexell TrueType, CFF/OTF, TTC and CBDT/CBLC parser and analytic rasterizer |
 | [`lexell/lib/raster.lxl`](lexell/lib/raster.lxl), [`lexell/lib/srgb.lxl`](lexell/lib/srgb.lxl) | Shared path rasterizer and sRGB blending |
 | [`lexell/design/lexterm.md`](lexell/design/lexterm.md) | Decisions, module interfaces and the full status/limits |
 
@@ -268,13 +260,13 @@ Version 0.2.0 is a working terminal. Verified on this machine:
 - Tabs, resize → `stty size`, scrollback, selection/copy/paste and mouse.
 - Kitty keyboard flags, graphics and Unicode placeholders, OSC 66, OSC 99,
   OSC 9;4, OSC 8 and styled underlines.
-- FreeType and the pure-Lexil `tui_ttf` renderer.
+- Pure-Lexell `tui_ttf` renderer (TrueType, CFF/OTF, `.ttc`, and `CBDT`/`CBLC` colour emoji).
 - The terminal, PTY, font, config, graphics, notification, shaping and bidi
   test suites; `lexterm_smoke.sh` passes both SDL drivers.
 
 Known limits: bare Xorg still needs a console session; reflow is line-granular
 (soft wraps are not remembered); bidi is a compact RTL-run reversal, not full
-UBA; OpenType variation axes are FreeType-only; relative graphics placement
+UBA; OpenType `font.variation` axes are not yet applied without FreeType; relative graphics placement
 chains are limited to 16; OSC 99 uses the `gdbus` command-line client; SVG
 still uses its own even-odd filler rather than `raster`; SIMD is not used.
 Full-screen redraw cost is the next performance target, after an even-odd

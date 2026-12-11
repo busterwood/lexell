@@ -1,0 +1,874 @@
+// tui_ttf_cff: pure-Lexell OpenType CFF (Compact Font Format / Type 2 CharString)
+// outline reader.
+//
+// Parses CFF 1.0 headers, Name/TopDICT/String/Subr/CharStrings INDEX tables,
+// non-CID Private DICTs, and CID-keyed FDArray/FDSelect tables (formats 0 and 3).
+// Executes Type 2 CharStrings (including local/global subroutines, stem hints,
+// hintmask/cntrmask byte skipping, and flex operators) into Move/Line/Cubic
+// path segments ready for raster.Path.
+import "raster"
+
+pub type CffSeg = value record {
+    pub kind: int     // 0 = moveTo, 1 = lineTo, 2 = cubicTo
+    pub x1: float
+    pub y1: float
+    pub x2: float
+    pub y2: float
+    pub x3: float
+    pub y3: float
+}
+
+type CffIndex = record {
+    count: int
+    offs: []int       // count + 1 absolute offsets into font data
+}
+
+pub type CffTable = record {
+    cffOff: int
+    numGlyphs: int
+    charStrings: CffIndex
+    gsubrs: CffIndex
+    gsubrBias: int
+    isCid: bool
+    fdSelectOff: int
+    fdSelectFmt: int
+    lsubrs: []CffIndex
+    lsubrBiases: []int
+    matrixScale: float   // 0.001 normally, or TopDICT FontMatrix[0]; 0 means use 1/upem
+}
+
+fn readU8(b: &[]byte, off: int): int {
+    if off < 0 || off >= len(b) { return 0 }
+    return int(b[off])
+}
+
+fn readU16(b: &[]byte, off: int): int {
+    if off < 0 || off + 1 >= len(b) { return 0 }
+    return (int(b[off]) << 8) | int(b[off + 1])
+}
+
+fn readS16(b: &[]byte, off: int): int {
+    let v = readU16(b, off)
+    return if v >= 32768 { v - 65536 } else { v }
+}
+
+fn readS32(b: &[]byte, off: int): int {
+    if off < 0 || off + 3 >= len(b) { return 0 }
+    let v = (int(b[off]) << 24) | (int(b[off + 1]) << 16) | (int(b[off + 2]) << 8) | int(b[off + 3])
+    return if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+fn readOff(b: &[]byte, off: int, sz: int): int {
+    var v = 0
+    for i in 0..sz {
+        v = (v << 8) | readU8(b, off + i)
+    }
+    return v
+}
+
+fn subrBias(count: int): int {
+    if count < 1240 { return 107 }
+    if count < 33900 { return 1131 }
+    return 32768
+}
+
+fn emptyIndex(): CffIndex {
+    return CffIndex{count: 0, offs: []}
+}
+
+pub fn emptyCff(): CffTable {
+    return CffTable{
+        cffOff: -1, numGlyphs: 0, charStrings: emptyIndex(), gsubrs: emptyIndex(),
+        gsubrBias: 107, isCid: false, fdSelectOff: -1, fdSelectFmt: -1,
+        lsubrs: [], lsubrBiases: [], matrixScale: 0.0f
+    }
+}
+
+type IndexResult = record {
+    idx: CffIndex
+    nextPos: int
+}
+
+type FloatResult = record {
+    val: float
+    nextPos: int
+}
+
+// Parses a CFF INDEX starting at pos, returning the index and next byte offset.
+fn readIndex(b: &[]byte, pos: int): IndexResult {
+    if pos < 0 || pos + 2 > len(b) { return IndexResult{idx: emptyIndex(), nextPos: -1} }
+    let count = readU16(b, pos)
+    if count == 0 { return IndexResult{idx: emptyIndex(), nextPos: pos + 2} }
+    if pos + 3 > len(b) { return IndexResult{idx: emptyIndex(), nextPos: -1} }
+    let offSz = readU8(b, pos + 2)
+    if offSz < 1 || offSz > 4 { return IndexResult{idx: emptyIndex(), nextPos: -1} }
+    let offTbl = pos + 3
+    let base = offTbl + (count + 1) * offSz - 1
+    if base > len(b) { return IndexResult{idx: emptyIndex(), nextPos: -1} }
+    var offs: []int = array(count + 1, 0)
+    for i in 0..(count + 1) {
+        let rel = readOff(b, offTbl + i * offSz, offSz)
+        let abs = base + rel
+        if abs < 0 || abs > len(b) { return IndexResult{idx: emptyIndex(), nextPos: -1} }
+        offs[i] = abs
+    }
+    let endOff = offs[count]
+    return IndexResult{idx: CffIndex{count: count, offs: offs}, nextPos: endOff}
+}
+
+// Decodes a CFF DICT BCD float operand starting after byte 30.
+fn readDictFloat(b: &[]byte, pos: int, end: int): FloatResult {
+    var p = pos
+    var neg = false
+    var intPart = 0.0f
+    var fracPart = 0.0f
+    var fracDiv = 1.0f
+    var inFrac = false
+    var inExp = false
+    var expNeg = false
+    var expVal = 0
+    while p < end {
+        let v = readU8(b, p)
+        p += 1
+        var k = 0
+        while k < 2 {
+            let nib = if k == 0 { (v >> 4) & 0xF } else { v & 0xF }
+            k += 1
+            if nib == 0xF {
+                var val = intPart + fracPart / fracDiv
+                if neg { val = -val }
+                if inExp && expVal > 0 {
+                    var e = 0
+                    while e < expVal {
+                        val = if expNeg { val * 0.1f } else { val * 10.0f }
+                        e += 1
+                    }
+                }
+                return FloatResult{val: val, nextPos: p}
+            }
+            if nib <= 9 {
+                if inExp {
+                    expVal = expVal * 10 + nib
+                } else if inFrac {
+                    fracPart = fracPart * 10.0f + float(nib)
+                    fracDiv = fracDiv * 10.0f
+                } else {
+                    intPart = intPart * 10.0f + float(nib)
+                }
+            } else if nib == 0xA {
+                inFrac = true
+            } else if nib == 0xB {
+                inExp = true
+                expNeg = false
+            } else if nib == 0xC {
+                inExp = true
+                expNeg = true
+            } else if nib == 0xE {
+                if !inExp { neg = true }
+            }
+        }
+    }
+    return FloatResult{val: 0.0f, nextPos: p}
+}
+
+type DictVals = record {
+    charStringsOff: int
+    privSize: int
+    privOff: int
+    subrsOff: int
+    fdArrayOff: int
+    fdSelectOff: int
+    isCid: bool
+    matrix0: float
+}
+
+fn parseDict(b: &[]byte, start: int, end: int): DictVals {
+    var out = DictVals{
+        charStringsOff: -1, privSize: 0, privOff: -1, subrsOff: -1,
+        fdArrayOff: -1, fdSelectOff: -1, isCid: false, matrix0: 0.0f
+    }
+    var stk: []float = []
+    var istk: []int = []
+    var p = start
+    while p < end {
+        let b0 = readU8(b, p)
+        if b0 == 28 {
+            let v = readS16(b, p + 1)
+            append(mut &stk, float(v))
+            append(mut &istk, v)
+            p += 3
+        } else if b0 == 29 {
+            let v = readS32(b, p + 1)
+            append(mut &stk, float(v))
+            append(mut &istk, v)
+            p += 5
+        } else if b0 == 30 {
+            let fr = readDictFloat(b, p + 1, end)
+            append(mut &stk, fr.val)
+            append(mut &istk, int(fr.val))
+            p = fr.nextPos
+        } else if b0 >= 32 && b0 <= 246 {
+            let v = b0 - 139
+            append(mut &stk, float(v))
+            append(mut &istk, v)
+            p += 1
+        } else if b0 >= 247 && b0 <= 250 {
+            let b1 = readU8(b, p + 1)
+            let v = (b0 - 247) * 256 + b1 + 108
+            append(mut &stk, float(v))
+            append(mut &istk, v)
+            p += 2
+        } else if b0 >= 251 && b0 <= 254 {
+            let b1 = readU8(b, p + 1)
+            let v = -(b0 - 251) * 256 - b1 - 108
+            append(mut &stk, float(v))
+            append(mut &istk, v)
+            p += 2
+        } else if b0 == 12 {
+            let op2 = readU8(b, p + 1)
+            p += 2
+            if op2 == 7 && len(stk) >= 1 {
+                out.matrix0 = stk[0]
+            } else if op2 == 30 {
+                out.isCid = true
+            } else if op2 == 36 && len(istk) >= 1 {
+                out.fdArrayOff = istk[len(istk) - 1]
+            } else if op2 == 37 && len(istk) >= 1 {
+                out.fdSelectOff = istk[len(istk) - 1]
+            }
+            stk = []
+            istk = []
+        } else {
+            p += 1
+            if b0 == 17 && len(istk) >= 1 {
+                out.charStringsOff = istk[len(istk) - 1]
+            } else if b0 == 18 && len(istk) >= 2 {
+                out.privSize = istk[len(istk) - 2]
+                out.privOff = istk[len(istk) - 1]
+            } else if b0 == 19 && len(istk) >= 1 {
+                out.subrsOff = istk[len(istk) - 1]
+            }
+            stk = []
+            istk = []
+        }
+    }
+    return out
+}
+
+fn loadPrivateSubrs(b: &[]byte, cffOff: int, privOffRel: int, privSize: int): CffIndex {
+    if privOffRel < 0 || privSize <= 0 { return emptyIndex() }
+    let privAbs = cffOff + privOffRel
+    if privAbs + privSize > len(b) { return emptyIndex() }
+    let pv = parseDict(b, privAbs, privAbs + privSize)
+    if pv.subrsOff <= 0 { return emptyIndex() }
+    let subRes = readIndex(b, privAbs + pv.subrsOff)
+    return subRes.idx
+}
+
+pub fn parse(data: &[]byte, cffOff: int): Option[CffTable] {
+    if cffOff < 0 || cffOff + 4 > len(data) { return None }
+    let hdrSz = readU8(data, cffOff + 2)
+    if hdrSz < 4 || cffOff + hdrSz > len(data) { return None }
+
+    let r1 = readIndex(data, cffOff + hdrSz)
+    if r1.nextPos < 0 || r1.idx.count < 1 { return None }
+    let r2 = readIndex(data, r1.nextPos)
+    if r2.nextPos < 0 || r2.idx.count < 1 { return None }
+    let r3 = readIndex(data, r2.nextPos) // String INDEX
+    if r3.nextPos < 0 { return None }
+    let r4 = readIndex(data, r3.nextPos)
+    if r4.nextPos < 0 { return None }
+    let tops = r2.idx
+    let gsubrs = r4.idx
+
+    let top = parseDict(data, tops.offs[0], tops.offs[1])
+    if top.charStringsOff <= 0 { return None }
+    let csRes = readIndex(data, cffOff + top.charStringsOff)
+    let cs = csRes.idx
+    if cs.count <= 0 { return None }
+
+    var lsubrs: []CffIndex = []
+    var lbiases: []int = []
+    var fdSelAbs = -1
+    var fdSelFmt = -1
+    if top.isCid && top.fdArrayOff > 0 && top.fdSelectOff > 0 {
+        let fdsRes = readIndex(data, cffOff + top.fdArrayOff)
+        let fds = fdsRes.idx
+        for i in 0..fds.count {
+            let fdDict = parseDict(data, fds.offs[i], fds.offs[i + 1])
+            let sub = loadPrivateSubrs(data, cffOff, fdDict.privOff, fdDict.privSize)
+            append(mut &lbiases, subrBias(sub.count))
+            append(mut &lsubrs, sub)
+        }
+        fdSelAbs = cffOff + top.fdSelectOff
+        if fdSelAbs < len(data) { fdSelFmt = readU8(data, fdSelAbs) }
+    } else {
+        let sub = loadPrivateSubrs(data, cffOff, top.privOff, top.privSize)
+        append(mut &lbiases, subrBias(sub.count))
+        append(mut &lsubrs, sub)
+    }
+
+    return Some(CffTable{
+        cffOff: cffOff,
+        numGlyphs: cs.count,
+        charStrings: cs,
+        gsubrs: gsubrs,
+        gsubrBias: subrBias(gsubrs.count),
+        isCid: top.isCid,
+        fdSelectOff: fdSelAbs,
+        fdSelectFmt: fdSelFmt,
+        lsubrs: lsubrs,
+        lsubrBiases: lbiases,
+        matrixScale: top.matrix0
+    })
+}
+
+pub fn (c: &CffTable) isValid(): bool {
+    return c.cffOff >= 0 && c.charStrings.count > 0
+}
+
+fn (c: &CffTable) fdForGlyph(data: &[]byte, gid: int): int {
+    if !c.isCid || c.fdSelectOff < 0 { return 0 }
+    if c.fdSelectFmt == 0 {
+        let p = c.fdSelectOff + 1 + gid
+        if p >= len(data) { return 0 }
+        return readU8(data, p)
+    }
+    if c.fdSelectFmt == 3 {
+        if c.fdSelectOff + 3 > len(data) { return 0 }
+        let nRanges = readU16(data, c.fdSelectOff + 1)
+        var lo = 0
+        var hi = nRanges - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let rec = c.fdSelectOff + 3 + mid * 3
+            if rec + 5 > len(data) { break }
+            let first = readU16(data, rec)
+            let nextFirst = readU16(data, rec + 3)
+            if gid < first { hi = mid - 1 }
+            else if gid >= nextFirst { lo = mid + 1 }
+            else { return readU8(data, rec + 2) }
+        }
+    }
+    return 0
+}
+
+type T2State = record {
+    x: float
+    y: float
+    haveWidth: bool
+    nStems: int
+    done: bool
+    stk: []float
+    transient: []float
+    segs: []CffSeg
+}
+
+fn (st: mut &T2State) move(nx: float, ny: float) {
+    st.x = nx
+    st.y = ny
+    append(mut &st.segs, CffSeg{kind: 0, x1: nx, y1: ny, x2: 0.0f, y2: 0.0f, x3: 0.0f, y3: 0.0f})
+}
+
+fn (st: mut &T2State) line(nx: float, ny: float) {
+    st.x = nx
+    st.y = ny
+    append(mut &st.segs, CffSeg{kind: 1, x1: nx, y1: ny, x2: 0.0f, y2: 0.0f, x3: 0.0f, y3: 0.0f})
+}
+
+fn (st: mut &T2State) cubic(cx1: float, cy1: float, cx2: float, cy2: float, nx: float, ny: float) {
+    st.x = nx
+    st.y = ny
+    append(mut &st.segs, CffSeg{kind: 2, x1: cx1, y1: cy1, x2: cx2, y2: cy2, x3: nx, y3: ny})
+}
+
+fn shiftFirst(stk: mut &[]float) {
+    if len(stk) == 0 { return }
+    var out: []float = []
+    for i in 1..len(stk) { append(mut &out, stk[i]) }
+    stk = out
+}
+
+fn consumeWidth(st: mut &T2State, oddIsWidth: bool, minArgs: int) {
+    if st.haveWidth { return }
+    st.haveWidth = true
+    if oddIsWidth {
+        if len(st.stk) % 2 == 1 { shiftFirst(mut &st.stk) }
+    } else {
+        if len(st.stk) > minArgs { shiftFirst(mut &st.stk) }
+    }
+}
+
+fn popF(stk: mut &[]float): float {
+    let n = len(stk)
+    if n == 0 { return 0.0f }
+    let v = stk[n - 1]
+    // Shrink by copying? Use resize via slice; Lexell slices copy cleanly or pop.
+    var out: []float = []
+    for i in 0..(n - 1) { append(mut &out, stk[i]) }
+    stk = out
+    return v
+}
+
+fn emitCurves(st: mut &T2State, start: int, count: int) {
+    var i = start
+    while i + 5 < start + count {
+        let x1 = st.x + st.stk[i]
+        let y1 = st.y + st.stk[i + 1]
+        let x2 = x1 + st.stk[i + 2]
+        let y2 = y1 + st.stk[i + 3]
+        let x3 = x2 + st.stk[i + 4]
+        let y3 = y2 + st.stk[i + 5]
+        st.cubic(x1, y1, x2, y2, x3, y3)
+        i += 6
+    }
+}
+
+fn emitLines(st: mut &T2State, start: int, count: int) {
+    var i = start
+    while i + 1 < start + count {
+        st.line(st.x + st.stk[i], st.y + st.stk[i + 1])
+        i += 2
+    }
+}
+
+fn emitHvVh(st: mut &T2State, startHoriz: bool) {
+    let n = len(st.stk)
+    var i = 0
+    var horiz = startHoriz
+    while i + 4 <= n {
+        if horiz {
+            let dx1 = st.stk[i]
+            let dx2 = st.stk[i + 1]
+            let dy2 = st.stk[i + 2]
+            let dy3 = st.stk[i + 3]
+            i += 4
+            var dx3 = 0.0f
+            if i == n - 1 {
+                dx3 = st.stk[i]
+                i += 1
+            }
+            let x1 = st.x + dx1
+            let y1 = st.y
+            let x2 = x1 + dx2
+            let y2 = y1 + dy2
+            st.cubic(x1, y1, x2, y2, x2 + dx3, y2 + dy3)
+        } else {
+            let dy1 = st.stk[i]
+            let dx2 = st.stk[i + 1]
+            let dy2 = st.stk[i + 2]
+            let dx3 = st.stk[i + 3]
+            i += 4
+            var dy3 = 0.0f
+            if i == n - 1 {
+                dy3 = st.stk[i]
+                i += 1
+            }
+            let x1 = st.x
+            let y1 = st.y + dy1
+            let x2 = x1 + dx2
+            let y2 = y1 + dy2
+            st.cubic(x1, y1, x2, y2, x2 + dx3, y2 + dy3)
+        }
+        horiz = !horiz
+    }
+}
+
+fn absf(v: float): float { return if v < 0.0f { -v } else { v } }
+
+fn execT2(c: &CffTable, data: &[]byte, start: int, end: int, fdIdx: int, st: mut &T2State, depth: int) {
+    if depth > 12 || start < 0 || end > len(data) { return }
+    var p = start
+    while p < end && !st.done {
+        let b0 = readU8(data, p)
+        if b0 == 28 {
+            let v = readS16(data, p + 1)
+            append(mut &st.stk, float(v))
+            p += 3
+        } else if b0 == 255 {
+            let v = readS32(data, p + 1)
+            append(mut &st.stk, float(v) / 65536.0f)
+            p += 5
+        } else if b0 >= 32 && b0 <= 246 {
+            append(mut &st.stk, float(b0 - 139))
+            p += 1
+        } else if b0 >= 247 && b0 <= 250 {
+            let b1 = readU8(data, p + 1)
+            append(mut &st.stk, float((b0 - 247) * 256 + b1 + 108))
+            p += 2
+        } else if b0 >= 251 && b0 <= 254 {
+            let b1 = readU8(data, p + 1)
+            append(mut &st.stk, float(-(b0 - 251) * 256 - b1 - 108))
+            p += 2
+        } else if b0 == 10 {
+            // callsubr
+            p += 1
+            let idx = int(popF(mut &st.stk))
+            if fdIdx >= 0 && fdIdx < len(c.lsubrs) {
+                let real = idx + c.lsubrBiases[fdIdx]
+                let sub = &c.lsubrs[fdIdx]
+                if real >= 0 && real < sub.count {
+                    execT2(c, data, sub.offs[real], sub.offs[real + 1], fdIdx, mut &st, depth + 1)
+                }
+            }
+        } else if b0 == 29 {
+            // callgsubr
+            p += 1
+            let idx = int(popF(mut &st.stk))
+            let real = idx + c.gsubrBias
+            if real >= 0 && real < c.gsubrs.count {
+                execT2(c, data, c.gsubrs.offs[real], c.gsubrs.offs[real + 1], fdIdx, mut &st, depth + 1)
+            }
+        } else if b0 == 11 {
+            // return
+            return
+        } else if b0 == 14 {
+            // endchar
+            consumeWidth(mut &st, false, 0)
+            st.stk = []
+            st.done = true
+            return
+        } else if b0 == 1 || b0 == 3 || b0 == 18 || b0 == 23 {
+            // hstem, vstem, hstemhm, vstemhm
+            p += 1
+            consumeWidth(mut &st, true, 0)
+            st.nStems += len(st.stk) / 2
+            st.stk = []
+        } else if b0 == 19 || b0 == 20 {
+            // hintmask, cntrmask
+            p += 1
+            if len(st.stk) > 0 {
+                consumeWidth(mut &st, true, 0)
+                st.nStems += len(st.stk) / 2
+                st.stk = []
+            } else {
+                st.haveWidth = true
+            }
+            let maskBytes = (st.nStems + 7) / 8
+            p += maskBytes
+        } else if b0 == 21 {
+            // rmoveto
+            p += 1
+            consumeWidth(mut &st, false, 2)
+            if len(st.stk) >= 2 {
+                let n = len(st.stk)
+                st.move(st.x + st.stk[n - 2], st.y + st.stk[n - 1])
+            }
+            st.stk = []
+        } else if b0 == 22 {
+            // hmoveto
+            p += 1
+            consumeWidth(mut &st, false, 1)
+            if len(st.stk) >= 1 {
+                st.move(st.x + st.stk[len(st.stk) - 1], st.y)
+            }
+            st.stk = []
+        } else if b0 == 4 {
+            // vmoveto
+            p += 1
+            consumeWidth(mut &st, false, 1)
+            if len(st.stk) >= 1 {
+                st.move(st.x, st.y + st.stk[len(st.stk) - 1])
+            }
+            st.stk = []
+        } else if b0 == 5 {
+            // rlineto
+            p += 1
+            emitLines(mut &st, 0, len(st.stk))
+            st.stk = []
+        } else if b0 == 6 {
+            // hlineto
+            p += 1
+            var horiz = true
+            for i in 0..len(st.stk) {
+                if horiz { st.line(st.x + st.stk[i], st.y) }
+                else { st.line(st.x, st.y + st.stk[i]) }
+                horiz = !horiz
+            }
+            st.stk = []
+        } else if b0 == 7 {
+            // vlineto
+            p += 1
+            var horiz = false
+            for i in 0..len(st.stk) {
+                if horiz { st.line(st.x + st.stk[i], st.y) }
+                else { st.line(st.x, st.y + st.stk[i]) }
+                horiz = !horiz
+            }
+            st.stk = []
+        } else if b0 == 8 {
+            // rrcurveto
+            p += 1
+            emitCurves(mut &st, 0, len(st.stk))
+            st.stk = []
+        } else if b0 == 24 {
+            // rcurveline
+            p += 1
+            let n = len(st.stk)
+            if n >= 8 {
+                emitCurves(mut &st, 0, n - 2)
+                st.line(st.x + st.stk[n - 2], st.y + st.stk[n - 1])
+            }
+            st.stk = []
+        } else if b0 == 25 {
+            // rlinecurve
+            p += 1
+            let n = len(st.stk)
+            if n >= 8 {
+                emitLines(mut &st, 0, n - 6)
+                emitCurves(mut &st, n - 6, 6)
+            }
+            st.stk = []
+        } else if b0 == 27 {
+            // hhcurveto
+            p += 1
+            let n = len(st.stk)
+            var i = 0
+            var dy1 = 0.0f
+            if n % 4 == 1 {
+                dy1 = st.stk[0]
+                i = 1
+            }
+            while i + 4 <= n {
+                let x1 = st.x + st.stk[i]
+                let y1 = st.y + dy1
+                let x2 = x1 + st.stk[i + 1]
+                let y2 = y1 + st.stk[i + 2]
+                let x3 = x2 + st.stk[i + 3]
+                st.cubic(x1, y1, x2, y2, x3, y2)
+                dy1 = 0.0f
+                i += 4
+            }
+            st.stk = []
+        } else if b0 == 26 {
+            // vvcurveto
+            p += 1
+            let n = len(st.stk)
+            var i = 0
+            var dx1 = 0.0f
+            if n % 4 == 1 {
+                dx1 = st.stk[0]
+                i = 1
+            }
+            while i + 4 <= n {
+                let x1 = st.x + dx1
+                let y1 = st.y + st.stk[i]
+                let x2 = x1 + st.stk[i + 1]
+                let y2 = y1 + st.stk[i + 2]
+                let y3 = y2 + st.stk[i + 3]
+                st.cubic(x1, y1, x2, y2, x2, y3)
+                dx1 = 0.0f
+                i += 4
+            }
+            st.stk = []
+        } else if b0 == 31 {
+            // hvcurveto
+            p += 1
+            emitHvVh(mut &st, true)
+            st.stk = []
+        } else if b0 == 30 {
+            // vhcurveto
+            p += 1
+            emitHvVh(mut &st, false)
+            st.stk = []
+        } else if b0 == 12 {
+            let op2 = readU8(data, p + 1)
+            p += 2
+            execEscape(op2, mut &st)
+        } else {
+            p += 1
+            st.stk = []
+        }
+    }
+}
+
+fn execEscape(op2: int, st: mut &T2State) {
+    let n = len(st.stk)
+    if op2 == 34 && n >= 7 {
+        // hflex
+        let y0 = st.y
+        let x1 = st.x + st.stk[0]
+        let x2 = x1 + st.stk[1]
+        let y2 = y0 + st.stk[2]
+        let x3 = x2 + st.stk[3]
+        st.cubic(x1, y0, x2, y2, x3, y2)
+        let x4 = x3 + st.stk[4]
+        let x5 = x4 + st.stk[5]
+        let x6 = x5 + st.stk[6]
+        st.cubic(x4, y2, x5, y0, x6, y0)
+        st.stk = []
+    } else if op2 == 35 && n >= 13 {
+        // flex
+        emitCurves(mut &st, 0, 12)
+        st.stk = []
+    } else if op2 == 36 && n >= 9 {
+        // hflex1
+        let y0 = st.y
+        let x1 = st.x + st.stk[0]
+        let y1 = y0 + st.stk[1]
+        let x2 = x1 + st.stk[2]
+        let y2 = y1 + st.stk[3]
+        let x3 = x2 + st.stk[4]
+        st.cubic(x1, y1, x2, y2, x3, y2)
+        let x4 = x3 + st.stk[5]
+        let x5 = x4 + st.stk[6]
+        let y5 = y2 + st.stk[7]
+        let x6 = x5 + st.stk[8]
+        st.cubic(x4, y2, x5, y5, x6, y0)
+        st.stk = []
+    } else if op2 == 37 && n >= 11 {
+        // flex1
+        let x0 = st.x
+        let y0 = st.y
+        let sx = st.stk[0] + st.stk[2] + st.stk[4] + st.stk[6] + st.stk[8]
+        let sy = st.stk[1] + st.stk[3] + st.stk[5] + st.stk[7] + st.stk[9]
+        let d6 = st.stk[10]
+        let ex = if absf(sx) > absf(sy) { x0 + sx + d6 } else { x0 + sx }
+        let ey = if absf(sx) > absf(sy) { y0 + sy } else { y0 + sy + d6 }
+        let x1 = x0 + st.stk[0]
+        let y1 = y0 + st.stk[1]
+        let x2 = x1 + st.stk[2]
+        let y2 = y1 + st.stk[3]
+        let x3 = x2 + st.stk[4]
+        let y3 = y2 + st.stk[5]
+        st.cubic(x1, y1, x2, y2, x3, y3)
+        let x4 = x3 + st.stk[6]
+        let y4 = y3 + st.stk[7]
+        let x5 = x4 + st.stk[8]
+        let y5 = y4 + st.stk[9]
+        st.cubic(x4, y4, x5, y5, ex, ey)
+        st.stk = []
+    } else if op2 == 3 {
+        // and
+        let b = popF(mut &st.stk) != 0.0f
+        let a = popF(mut &st.stk) != 0.0f
+        append(mut &st.stk, if a && b { 1.0f } else { 0.0f })
+    } else if op2 == 4 {
+        // or
+        let b = popF(mut &st.stk) != 0.0f
+        let a = popF(mut &st.stk) != 0.0f
+        append(mut &st.stk, if a || b { 1.0f } else { 0.0f })
+    } else if op2 == 5 {
+        // not
+        let a = popF(mut &st.stk) == 0.0f
+        append(mut &st.stk, if a { 1.0f } else { 0.0f })
+    } else if op2 == 9 {
+        // abs
+        append(mut &st.stk, absf(popF(mut &st.stk)))
+    } else if op2 == 10 {
+        // add
+        let b = popF(mut &st.stk)
+        let a = popF(mut &st.stk)
+        append(mut &st.stk, a + b)
+    } else if op2 == 11 {
+        // sub
+        let b = popF(mut &st.stk)
+        let a = popF(mut &st.stk)
+        append(mut &st.stk, a - b)
+    } else if op2 == 12 {
+        // div
+        let b = popF(mut &st.stk)
+        let a = popF(mut &st.stk)
+        append(mut &st.stk, if b != 0.0f { a / b } else { 0.0f })
+    } else if op2 == 14 {
+        // neg
+        append(mut &st.stk, -popF(mut &st.stk))
+    } else if op2 == 15 {
+        // eq
+        let b = popF(mut &st.stk)
+        let a = popF(mut &st.stk)
+        append(mut &st.stk, if a == b { 1.0f } else { 0.0f })
+    } else if op2 == 18 {
+        // drop
+        let _ = popF(mut &st.stk)
+    } else if op2 == 20 {
+        // put
+        let idx = int(popF(mut &st.stk))
+        let val = popF(mut &st.stk)
+        if idx >= 0 && idx < len(st.transient) { st.transient[idx] = val }
+    } else if op2 == 21 {
+        // get
+        let idx = int(popF(mut &st.stk))
+        let val = if idx >= 0 && idx < len(st.transient) { st.transient[idx] } else { 0.0f }
+        append(mut &st.stk, val)
+    } else if op2 == 22 && n >= 4 {
+        // ifelse
+        let v2 = popF(mut &st.stk)
+        let v1 = popF(mut &st.stk)
+        let s2 = popF(mut &st.stk)
+        let s1 = popF(mut &st.stk)
+        append(mut &st.stk, if v1 <= v2 { s1 } else { s2 })
+    } else if op2 == 24 {
+        // mul
+        let b = popF(mut &st.stk)
+        let a = popF(mut &st.stk)
+        append(mut &st.stk, a * b)
+    } else if op2 == 26 {
+        // sqrt
+        let a = popF(mut &st.stk)
+        append(mut &st.stk, if a > 0.0f { a.sqrt() } else { 0.0f })
+    } else if op2 == 27 && n >= 1 {
+        // dup
+        append(mut &st.stk, st.stk[n - 1])
+    } else if op2 == 28 && n >= 2 {
+        // exch
+        let t = st.stk[n - 1]
+        st.stk[n - 1] = st.stk[n - 2]
+        st.stk[n - 2] = t
+    } else if op2 == 29 && n >= 1 {
+        // index
+        let i = int(popF(mut &st.stk))
+        let m = len(st.stk)
+        let at = if i >= 0 && i < m { m - 1 - i } else { m - 1 }
+        append(mut &st.stk, if at >= 0 && at < m { st.stk[at] } else { 0.0f })
+    } else {
+        st.stk = []
+    }
+}
+
+// Evaluates glyph gid in CFF font space and scales to device pixels (y down).
+pub fn (c: &CffTable) glyphSegments(data: &[]byte, gid: int, pxSize: int, upem: int,
+                                      fx: int, fy: int): []CffSeg {
+    if !c.isValid() || gid < 0 || gid >= c.charStrings.count { return [] }
+    let fd = c.fdForGlyph(data, gid)
+    var st = T2State{
+        x: 0.0f, y: 0.0f, haveWidth: false, nStems: 0, done: false,
+        stk: [], transient: array(32, 0.0f), segs: []
+    }
+    execT2(c, data, c.charStrings.offs[gid], c.charStrings.offs[gid + 1], fd, mut &st, 0)
+    if len(st.segs) == 0 { return [] }
+    let s = if c.matrixScale > 0.0f { float(pxSize) * c.matrixScale }
+            else { float(pxSize) / float(upem) }
+    let dx = float(fx) * 0.25f
+    let dy = float(fy) * 0.25f
+    var out: []CffSeg = []
+    for seg in &st.segs {
+        append(mut &out, CffSeg{
+            kind: seg.kind,
+            x1: seg.x1 * s + dx,
+            y1: -seg.y1 * s + dy,
+            x2: seg.x2 * s + dx,
+            y2: -seg.y2 * s + dy,
+            x3: seg.x3 * s + dx,
+            y3: -seg.y3 * s + dy
+        })
+    }
+    return out
+}
+
+// Fills CffSeg list into a w*h coverage bitmap via raster.Path.
+pub fn fillSegments(segs: &[]CffSeg, ox: float, oy: float, w: int, h: int): []byte {
+    var path = raster.newPath()
+    for seg in segs {
+        if seg.kind == 0 {
+            path.moveTo(seg.x1 - ox, seg.y1 - oy)
+        } else if seg.kind == 1 {
+            path.lineTo(seg.x1 - ox, seg.y1 - oy)
+        } else {
+            path.cubicTo(seg.x1 - ox, seg.y1 - oy,
+                         seg.x2 - ox, seg.y2 - oy,
+                         seg.x3 - ox, seg.y3 - oy)
+        }
+    }
+    return raster.fill(&path, w, h)
+}

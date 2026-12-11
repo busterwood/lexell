@@ -14,18 +14,19 @@ Kitty's GPLv3 source.
 - **Rendering:** OpenGL 3.3 core. Lexil's `float` is C `double`, so OpenGL
   `GLfloat` arguments use `math.bitsOf32` and the `*fv` entry points.
   Interleaved vertex attributes use separate VBOs (no `ptr` arithmetic).
-- **Text:** FreeType is the default rasterizer (hinting, anti-aliasing,
-  CFF/OTF, `.ttc`), with `tui_ttf` as the pure-Lexil fallback
-  (`LEXTERM_FONT_ENGINE=lexil`). `tui_ttf` now has an analytic-coverage
-  vector rasteriser, sRGB linear-light blending, quarter-pixel glyph
-  positioning with per-offset caches and light geometric hinting at small
-  sizes; it shares `raster` and `srgb` with future geometry drawing. `lexterm_font.FontSet` adds real bold/italic/
-  bold-italic faces, a configurable fallback chain, colour emoji and monochrome
-  symbol/CJK fallback; the renderer keys its atlas by the face that supplied
-  each glyph. Combining marks are stored as per-cell rune clusters in the VT,
-  and `lexterm_shape` shapes non-ASCII runs with HarfBuzz (Arabic and
-  Devanagari are verified; a compact RTL run layout is in `lexterm_bidi`). libfreetype and
-  libharfbuzz are runtime dependencies.
+- **Text:** Pure-Lexell `tui_ttf` (`tui_ttf` + `tui_ttf_cff` + `tui_ttf_cbdt`) is the
+  only font rasterizer; `libfreetype` is no longer linked or used. `tui_ttf`
+  handles TrueType (`.ttf`), OpenType/CFF (`.otf`), `.ttc`/`.otc` collections,
+  and `CBDT`/`CBLC` colour emoji PNG strikes with an analytic-coverage vector
+  rasteriser, sRGB linear-light blending, quarter-pixel glyph positioning with
+  per-offset caches and light geometric hinting at small sizes; it shares
+  `raster` and `srgb` with future geometry drawing. `lexterm_font.FontSet` adds
+  real bold/italic/bold-italic faces, a configurable fallback chain, colour emoji
+  and monochrome symbol/CJK fallback; the renderer keys its atlas by the face
+  that supplied each glyph. Combining marks are stored as per-cell rune clusters
+  in the VT, and `lexterm_shape` shapes non-ASCII runs with HarfBuzz (Arabic and
+  Devanagari are verified; a compact RTL run layout is in `lexterm_bidi`).
+  `libharfbuzz` remains a runtime dependency for shaping.
 - **Scope:** one OS window, tabs, one terminal per tab. No splits, layouts,
   kittens, remote control or sessions.
 - **Config:** YAML (`~/.config/lexterm/config.yaml`), not kitty.conf. The
@@ -42,12 +43,14 @@ Kitty's GPLv3 source.
 |---|---|
 | `lib/lexterm_pty.lxl` | `posix_openpt` + `posix_spawn` with a controlling tty, non-blocking I/O, winsize |
 | `lib/lexterm_vt.lxl` | terminal state: UTF-8, VT parser, screen, scroll region, alt screen, SGR, OSC |
-| `lib/lexterm_font.lxl` | FreeType (default) and `tui_ttf` fallback, FontSet styles/fallbacks/colour emoji, metrics, cached glyphs |
+| `lib/lexterm_font.lxl` | Pure-Lexell `tui_ttf` FontSet styles/fallbacks/colour emoji, metrics, cached glyphs |
 | `lib/lexterm_config.lxl` | YAML config loader, defaults, warnings and errors |
 | `lib/lexterm_shape.lxl` | HarfBuzz shaping of a UTF-8 run to glyph ids, clusters, advances and offsets |
 | `lib/lexterm_gfx.lxl` | Kitty graphics image store, transmissions, placements, delete/query |
 | `lib/lexterm_notify.lxl` | OSC 99 notification parsing/chunking and delivery |
-| `lib/tui_ttf.lxl` | TrueType parser and hinted analytic rasterizer; public glyph API and fallback |
+| `lib/tui_ttf.lxl` | TrueType/CFF/TTC/CBDT parser and hinted analytic rasterizer; public glyph API |
+| `lib/tui_ttf_cff.lxl` | OpenType CFF / Type 2 CharString outline reader |
+| `lib/tui_ttf_cbdt.lxl` | OpenType CBLC/CBDT colour emoji PNG strike loader |
 | `lib/raster.lxl` | general antialiased non-zero-winding path rasteriser (exact area coverage) |
 | `lib/srgb.lxl` | sRGB/linear tables and gamma-correct blending |
 | `cmd/lexterm.lxl` | SDL3/OpenGL platform, event loop, glyph atlas, renderer, mouse/keys, tabs |
@@ -166,12 +169,12 @@ Working and verified on this machine:
   blending, quarter-pixel glyphs, light stem fitting at <=16px, and a shared
   `raster`/`srgb` foundation. At 28px cold rasterisation is ~47% faster; at
   11-14px it is within 1-13% while quality improves.
-- FreeType FontSet: real bold/italic/bold-italic faces, a fallback chain
-  (config `font.fallback`) and colour emoji downscaled to two cells; the
-  renderer has separate mono and premultiplied-colour passes over one RGBA
-  atlas. Ctrl+Plus/Minus/0, Ctrl+keypad plus/minus and
-  Ctrl+Shift+Backspace change/reset the font size at runtime (atlas rebuilt,
-  PTY resized). A CFF/OTF font loads through `font.file`.
+- Pure-Lexell FontSet: real bold/italic/bold-italic faces, a fallback chain
+  (config `font.fallback`), CFF/OTF/`.ttc` outlines, and `CBDT`/`CBLC` colour
+  emoji downscaled to two cells; the renderer has separate mono and
+  premultiplied-colour passes over one RGBA atlas. Ctrl+Plus/Minus/0,
+  Ctrl+keypad plus/minus and Ctrl+Shift+Backspace change/reset the font size at
+  runtime (atlas rebuilt, PTY resized). A CFF/OTF font loads through `font.file`.
 - SGR dim, blink, strike and styled underlines (single/double/curly/dotted/
   dashed) render; UTF-8, combining marks and width-2 runes do not crash.
 - Non-ASCII runs are shaped with HarfBuzz: Arabic/Devanagari reordering and
@@ -224,8 +227,7 @@ one-line RTL run reversal for Hebrew/Arabic (no numbers, embeddings or
 mirroring); ASCII ligatures are shaped when HarfBuzz is present and a
 ligature-pair is detected; ZWJ emoji, skin tones and regional-indicator pairs
 form single clusters, but other multi-base graphemes and full UBA shaping are
-not done; OpenType variation axes are applied through `font.variation` on the
-FreeType engine only; the kitty keyboard's base layout key is approximated;
+not done; OpenType `font.variation` axes are not yet applied in the pure-Lexell rasterizer; the kitty keyboard's base layout key is approximated;
 relative graphics placement chains are limited to 16; OSC 99 uses the `gdbus`
 command-line client rather than libdbus, and reports are best-effort if that
 tool or the desktop daemon is missing; an OSC 66 run whose head has scrolled
