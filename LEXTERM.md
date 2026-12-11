@@ -109,6 +109,49 @@ a missing API fails at load or first call. FreeType is the one to watch: its
 struct layout is the least abstracted part of the interface, although the
 soname-6 ABI has been stable across FreeType 2.x.
 
+### Debian 12 (bookworm)
+
+Bookworm has FreeType 2.12.1 (soname 6), HarfBuzz 6.0 and Mesa, but **no SDL3
+package**: SDL3 first appears in Debian 13 (trixie). Do not copy an
+Arch-built LexTerm binary to Debian; build it there against bookworm's glibc.
+SDL3 is the one component to build yourself:
+
+```sh
+sudo apt install build-essential cmake ninja-build pkg-config \
+  libfreetype-dev libharfbuzz-dev libgl1-mesa-dev libegl1-mesa-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+  libwayland-dev libxkbcommon-dev libdecor-0-dev wayland-protocols
+
+git clone --depth 1 --branch release-3.4.22 \
+  https://github.com/libsdl-org/SDL.git
+cmake -S SDL -B SDL/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+  -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_ALSA=OFF -DSDL_PULSEAUDIO=OFF \
+  -DSDL_KMSDRM=OFF
+cmake --build SDL/build
+sudo cmake --install SDL/build
+sudo ldconfig
+```
+
+Then build LexTerm normally:
+
+```sh
+./lexell/compiler/build.sh          # if the compiler is not already built
+./lexell/tools/build_lexterm.sh
+./lexell/cmd/out/lexterm
+```
+
+`libfreetype-dev` and `libharfbuzz-dev` are needed for linking; the runtime
+packages are `libfreetype6` and `libharfbuzz0b`. If the linker cannot find
+the locally installed SDL3, add `-L/usr/local/lib` through your linker
+environment or install SDL3 with `-DCMAKE_INSTALL_PREFIX=/usr`.
+
+FreeType 2.12.1 is older than the 2.15.0 used to derive the fixed struct
+offsets above, but the fields LexTerm reads have been stable in the
+soname-6 ABI. Verify glyph metrics after building; if the FreeType path is
+wrong, `LEXTERM_FONT_ENGINE=lexil` uses the pure engine (SDL, FreeType and
+HarfBuzz must still be installed).
+
 If a required shared library is absent, the process never reaches `main`:
 the dynamic loader prints, for example,
 
