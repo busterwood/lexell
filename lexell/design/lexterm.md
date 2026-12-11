@@ -1,7 +1,7 @@
 # lexterm: a Kitty-protocol terminal for Lexil
 
-Status: Phase 0 walking skeleton. The target is a tabbed, GPU-rendered terminal
-for Linux (Hyprland/Wayland and X11) that speaks the Kitty graphics, keyboard,
+Status: v0.2 working terminal. It is a tabbed, GPU-rendered terminal for Linux
+(Hyprland/Wayland and X11) that speaks the Kitty graphics, keyboard,
 text-sizing, notification and progress protocols. It is a clean-room
 implementation from the published protocol specifications, not a port of
 Kitty's GPLv3 source.
@@ -27,7 +27,7 @@ Kitty's GPLv3 source.
   Devanagari are verified; a compact RTL run layout is in `lexterm_bidi`). libfreetype and
   libharfbuzz are runtime dependencies.
 - **Scope:** one OS window, tabs, one terminal per tab. No splits, layouts,
-  kittens, remote control or sessions in phase 0/1.
+  kittens, remote control or sessions.
 - **Config:** YAML (`~/.config/lexterm/config.yaml`), not kitty.conf. The
   loader is in `lexterm_config`; the main program applies font file/family/
   fallback/size/line height, padding, colours/palette, shell, scrollback, tab
@@ -105,17 +105,17 @@ newTerm(cols: int, rows: int) -> Term
 (t: mut &Term) clearDirty()
 ```
 
-Phase 0 parser coverage: UTF-8; C0; ESC 7/8/D/E/M/c; CSI cursor movement,
-erase, insert/delete, scroll region, SGR (16/256/truecolor, flags, underline
-colour), save/restore, modes (?25, ?1049/47/1047, ?7, ?6, ?1, ?2004, mouse
-modes accepted and ignored), DSR/DA replies, OSC 0/2 title, OSC 7 cwd,
-OSC 9;4 progress, unknown OSC/DCS/APC discarded with a size cap. Wide
+Parser coverage: UTF-8; C0; ESC 7/8/D/E/M/c; CSI cursor movement, erase,
+insert/delete, scroll region, SGR (16/256/truecolor, flags, underline colour),
+save/restore, modes (?25, ?1049/47/1047, ?7, ?6, ?1, ?2004, SGR mouse modes),
+DSR/DA replies, OSC 0/2 title, OSC 7 cwd, OSC 9;4 progress, OSC 66 sizing,
+OSC 99 notifications, APC graphics, and DCS/PM/SOS discard with a size cap. Wide
 characters are stored with a continuation cell. The kitty keyboard protocol's
 `CSI > flags u`, `CSI < n u`, `CSI = flags;mode u` and `CSI ? u` are parsed
 with independent main/alternate-screen stacks and query replies. Width-0 code points attach to
 the preceding base cell as a rune cluster (`cluster` 1-based into a per-Term
 pool; `clusterRunes`/`cellText`/`viewCellText` read it). Full ZWJ/regional-
-indicator segmentation is not done.
+indicator segmentation is implemented for ZWJ/skin-tone/regional pairs.
 
 ## Interface: `lexterm_font`
 
@@ -140,7 +140,7 @@ loadMono(px: int) -> Option[Face]        // fc-match monospace, then known paths
 `glyphAt(cp,px,fx,fy)` (quarter-pixel offsets), `hasGlyph(cp)`,
 `advancePx(cp,px)` and `setHinting`. The existing tests must keep passing.
 
-## Phase 0 status (this worktree)
+## Status (this worktree)
 
 Working and verified on this machine:
 
@@ -148,7 +148,7 @@ Working and verified on this machine:
   tested through XWayland; a bare session needs a console login).
 - A real PTY with a controlling tty, shell, typing, Enter/Backspace/arrows,
   Ctrl-C, `stty size`, and window-close cleanup.
-- The VT core: 249 checks, including SGR, wide runes, combining-mark clusters,
+- The VT core suite: including SGR, wide runes, combining-mark clusters,
   scroll regions, alt screen, OSC title/progress, replies, resize, parser
   recovery and a bounded scrollback ring with `viewCell` only, plus
   `<Cell cluster>` / `clusterRunes` / `viewCellText` for combined characters. `htop` and `nvim` render and run; a
@@ -219,23 +219,25 @@ Working and verified on this machine:
 - `LXL_CHECK=1` clean on the terminal and on the four module tests.
 
 Known limits: reflow is line-granular (soft wraps are not remembered, so a
-resized soft-wrapped line is treated as a hard line); bidi is a compact one-line run reversal for Hebrew/
-Arabic (no numbers, embeddings or mirroring); ASCII ligatures are shaped when
-HarfBuzz is present; ZWJ emoji, skin tones and regional-indicator pairs form
-single clusters, but other multi-base graphemes and full UBA shaping are not
-done; OpenType variation axes are applied through `font.variation` on the
-FreeType engine only; the kitty keyboard's base layout key is approximated; relative graphics placement chains are limited
-to 16; OSC 99 uses the `gdbus` command-line client
-rather than libdbus, and reports are best-effort if that tool or the desktop
-daemon is missing; no variable-font axes; erased cells use the default
-attribute; an OSC 66 run whose head has scrolled off the visible grid
-is clipped rather than partially drawn.
+resized soft-wrapped line is treated as a hard line); bidi is a compact
+one-line RTL run reversal for Hebrew/Arabic (no numbers, embeddings or
+mirroring); ASCII ligatures are shaped when HarfBuzz is present and a
+ligature-pair is detected; ZWJ emoji, skin tones and regional-indicator pairs
+form single clusters, but other multi-base graphemes and full UBA shaping are
+not done; OpenType variation axes are applied through `font.variation` on the
+FreeType engine only; the kitty keyboard's base layout key is approximated;
+relative graphics placement chains are limited to 16; OSC 99 uses the `gdbus`
+command-line client rather than libdbus, and reports are best-effort if that
+tool or the desktop daemon is missing; an OSC 66 run whose head has scrolled
+off the visible grid is clipped rather than partially drawn; SVG still uses
+its own even-odd filler rather than `raster`.
 `TERM=xterm-256color` unless the terminfo entry is installed.
 
-Next, in order: use `raster` for SVG/diagram geometry; reflow and a
-performance pass against Kitty's benchmark.
+Next, in order: add an even-odd mode to `raster` and move SVG geometry onto
+it; validate on a bare Xorg login; then keep reducing full-screen redraw
+cost with damage rectangles and a bounded glyph cache.
 
-## Phase 0 acceptance
+## Acceptance
 
 - Builds with `lxlc -O`.
 - Opens on Hyprland; `SDL_VIDEODRIVER=x11` opens too.
