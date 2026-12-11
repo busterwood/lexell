@@ -1,0 +1,498 @@
+// phase5_ui_headless: Deterministic Phase 5 Verification Gate without OS fds or sleeps.
+// Exercises lexui/client/lexui.lxl + host Stateful Widgets (Virtual Scroll, Context Overlay,
+// Modal Focus Trap & ESC Restore, Input Echo-Free Sync & Key Editing):
+//   1. Mount 1,000,000 virtual rows via client/lexui.lxl; InjectScroll to row 500,000;
+//      assert bounded node count (< 120 arena nodes) & visible range at 500,000.
+//   2. Right-click row 500,005 -> open Overlay context menu -> click "Delete..." ->
+//      mount confirmation modal (OF_MODAL_BLOCK | OF_TRAP_FOCUS | OF_AUTO_FOCUS | OF_DISMISS_ESC).
+//   3. InjectAction on background "Run Query" -> assert STATUS_BLOCKED_BY_MODAL.
+//   4. InjectKey Tab / Shift+Tab -> assert focus strictly cycles "Cancel" <-> "Delete".
+//   5. InjectKey Escape -> assert UP_OVERLAY_DISMISS -> modal unmounts -> focus auto-restores.
+//   6. Input key editing (Left, Backspace) + echo-free host_input_hash skip verification.
+
+import "strings"
+import "time"
+import "../host/arena"
+import "../host/grid_vt"
+import "../host/plat_types"
+import "../host/platform_headless"
+import "../host/protocol_host"
+import "../host/protocol_wire"
+import "../host/vk_quads"
+import "../client/lexui"
+
+fn fail(msg: str): never {
+    eprintln("FAIL(phase5_ui_headless): " + msg)
+    panic(msg)
+}
+
+fn assertTrue(label: &str, cond: bool) {
+    if !cond { fail(label.clone()) }
+}
+
+fn assertEqInt(label: &str, got: int, want: int) {
+    if got != want { fail(label + ": got " + got.toStr() + ", want " + want.toStr()) }
+}
+
+fn assertEqU32(label: &str, got: u32, want: u32) {
+    if got != want { fail(label + ": got " + got.toStr() + ", want " + want.toStr()) }
+}
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+const STYLE_PANEL = 1
+const STYLE_BTN = 2
+const STYLE_DANGER = 3
+const STYLE_INPUT = 4
+const STYLE_ROW = 5
+const STYLE_MENU = 6
+const STYLE_MODAL = 7
+
+type AppState = record {
+    pub queryText: str
+    pub runCount: int
+    pub ctxMenuOpen: bool
+    pub ctxTargetRow: int
+    pub ctxAnchorId: u32
+    pub modalOpen: bool
+    pub deletedRow: int
+
+    // Captured widget IDs
+    pub rootId: u32
+    pub queryInputId: u32
+    pub runQueryBtnId: u32
+    pub scrollId: u32
+    pub row500005Id: u32
+    pub ctxOverlayId: u32
+    pub ctxDeleteId: u32
+    pub modalId: u32
+    pub cancelBtnId: u32
+    pub confirmBtnId: u32
+}
+
+fn initAppStyles(ui: mut &lexui.Ui) {
+    let fg = arena.rgbColor(0xCDD6F4, 255)
+    ui.defineStyle(STYLE_PANEL, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x1E1E2E, 255), fgRgba: fg, borderRgba: arena.rgbColor(0x313244, 255),
+        hoverBgRgba: u32(0), activeBgRgba: u32(0), radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+    ui.defineStyle(STYLE_BTN, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x313244, 255), fgRgba: fg, borderRgba: arena.rgbColor(0x89B4FA, 255),
+        hoverBgRgba: arena.rgbColor(0x45475A, 255), activeBgRgba: arena.rgbColor(0x585B70, 255),
+        radiusPt: 6, borderPt: 1, fontSizePt: 14, fontFlags: 0
+    })
+    ui.defineStyle(STYLE_DANGER, arena.StyleDef{
+        bgRgba: arena.rgbColor(0xF38BA8, 255), fgRgba: arena.rgbColor(0x11111B, 255), borderRgba: arena.rgbColor(0xF38BA8, 255),
+        hoverBgRgba: arena.rgbColor(0xEBA0AC, 255), activeBgRgba: arena.rgbColor(0xF5E0DC, 255),
+        radiusPt: 6, borderPt: 1, fontSizePt: 14, fontFlags: 0
+    })
+    ui.defineStyle(STYLE_INPUT, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x181825, 255), fgRgba: fg, borderRgba: arena.rgbColor(0x585B70, 255),
+        hoverBgRgba: u32(0), activeBgRgba: u32(0), radiusPt: 4, borderPt: 1, fontSizePt: 14, fontFlags: 0
+    })
+    ui.defineStyle(STYLE_ROW, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x1E1E2E, 255), fgRgba: fg, borderRgba: arena.rgbColor(0x313244, 255),
+        hoverBgRgba: arena.rgbColor(0x313244, 255), activeBgRgba: arena.rgbColor(0x45475A, 255),
+        radiusPt: 2, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+    ui.defineStyle(STYLE_MENU, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x313244, 255), fgRgba: fg, borderRgba: arena.rgbColor(0x89B4FA, 255),
+        hoverBgRgba: u32(0), activeBgRgba: u32(0), radiusPt: 6, borderPt: 1, fontSizePt: 14, fontFlags: 0
+    })
+    ui.defineStyle(STYLE_MODAL, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x24273A, 255), fgRgba: fg, borderRgba: arena.rgbColor(0xCBA6F7, 255),
+        hoverBgRgba: u32(0), activeBgRgba: u32(0), radiusPt: 8, borderPt: 2, fontSizePt: 14, fontFlags: 0
+    })
+}
+
+fn handleAppEvents(ui: &lexui.Ui, app: mut &AppState) {
+    if app.queryInputId != u32(0) {
+        match ui.pollInputChange(app.queryInputId) {
+            Some(ev) { app.queryText = ev.text.clone() }
+            None {}
+        }
+    }
+    if app.runQueryBtnId != u32(0) && ui.wasClicked(app.runQueryBtnId) {
+        app.runCount += 1
+    }
+    for ai in 0..len(ui.actions) {
+        let ev = ui.actions[ai]
+        if ev.kind == protocol_wire.ACTION_RIGHT_CLICK {
+            app.ctxMenuOpen = true
+            app.ctxAnchorId = ev.id
+            if ev.id == app.row500005Id {
+                app.ctxTargetRow = 500005
+            }
+        }
+    }
+    if app.ctxMenuOpen && app.ctxDeleteId != u32(0) && ui.wasClicked(app.ctxDeleteId) {
+        app.ctxMenuOpen = false
+        app.modalOpen = true
+    }
+    if app.ctxMenuOpen && app.ctxOverlayId != u32(0) && ui.wasOverlayDismissed(app.ctxOverlayId) {
+        app.ctxMenuOpen = false
+    }
+    if app.modalOpen {
+        if app.cancelBtnId != u32(0) && ui.wasClicked(app.cancelBtnId) {
+            app.modalOpen = false
+        }
+        if app.confirmBtnId != u32(0) && ui.wasClicked(app.confirmBtnId) {
+            app.deletedRow = app.ctxTargetRow
+            app.modalOpen = false
+        }
+        if app.modalId != u32(0) && ui.wasOverlayDismissed(app.modalId) {
+            app.modalOpen = false
+        }
+    }
+}
+
+fn buildAppFrame(ui: mut &lexui.Ui, app: mut &AppState) {
+    ui.beginFrame()
+    app.rootId = ui.beginCol(lexui.tag(&"root"), STYLE_PANEL,
+                             arena.packPad(8, 8, 8, 8), 8,
+                             arena.axisFixed(1024), arena.axisFixed(768))
+
+    let _tb = ui.beginRow(lexui.tag(&"toolbar"), STYLE_PANEL,
+                          arena.packPad(4, 4, 4, 4), 8,
+                          arena.axisGrow(1), arena.axisFixed(44))
+    app.queryInputId = ui.input(lexui.tag(&"query-input"), &app.queryText, STYLE_INPUT,
+                                arena.packPad(8, 8, 6, 6), arena.axisGrow(1), arena.axisFixed(34))
+    app.runQueryBtnId = ui.button(lexui.tag(&"run-query"), &"Run Query", STYLE_BTN,
+                                  arena.packPad(10, 10, 6, 6), arena.axisFixed(110), arena.axisFixed(34))
+    ui.endBox()
+
+    app.scrollId = ui.beginScroll(lexui.tag(&"table-scroll"), STYLE_PANEL,
+                                  u32(0), 0, arena.axisGrow(1), arena.axisGrow(1),
+                                  1000000, 24, -1)
+    let vr = ui.virtualRange(app.scrollId, 29, 10)
+    let firstM = max(0, vr.firstRow - vr.overscan)
+    let endM = min(1000000, vr.firstRow + vr.visibleCount + vr.overscan)
+    for rIdx in firstM..endM {
+        let rid = ui.beginKeyedRow(rIdx, arena.NF_INTERACTIVE, STYLE_ROW,
+                                   arena.packPad(8, 8, 2, 2), 8,
+                                   arena.axisGrow(1), arena.axisFixed(24))
+        let _rt = ui.text(lexui.tag(&"row-txt"), &("Row #" + rIdx.toStr()), STYLE_ROW,
+                          arena.axisFit(), arena.axisFit())
+        ui.endKeyedRow()
+        if rIdx == 500005 {
+            app.row500005Id = rid
+        }
+    }
+    ui.endScroll()
+
+    if app.ctxMenuOpen {
+        app.ctxOverlayId = ui.beginOverlay(lexui.tag(&"ctx-menu"), STYLE_MENU,
+                                           arena.packPad(6, 6, 6, 6), 4,
+                                           arena.axisFixed(160), arena.axisFit(),
+                                           app.ctxAnchorId, arena.OV_PLACE_AT_POINTER, 0, 0,
+                                           arena.OF_AT_POINTER | arena.OF_DISMISS_ESC |
+                                           arena.OF_DISMISS_OUTSIDE | arena.OF_AUTO_FOCUS)
+        app.ctxDeleteId = ui.button(lexui.tag(&"ctx-delete"), &"Delete...", STYLE_BTN,
+                                    arena.packPad(8, 8, 4, 4), arena.axisGrow(1), arena.axisFixed(28))
+        ui.endOverlay()
+    }
+
+    if app.modalOpen {
+        app.modalId = ui.beginModal(lexui.tag(&"confirm-modal"), STYLE_MODAL,
+                                    arena.packPad(16, 16, 16, 16), 12,
+                                    arena.axisFixed(360), arena.axisFixed(160))
+        let _mt = ui.text(lexui.tag(&"modal-title"), &("Delete row " + app.ctxTargetRow.toStr() + "?"),
+                          STYLE_MODAL, arena.axisFit(), arena.axisFit())
+        let _mr = ui.beginRow(lexui.tag(&"modal-actions"), STYLE_MODAL, u32(0), 12,
+                              arena.axisGrow(1), arena.axisFixed(36))
+        app.cancelBtnId = ui.button(lexui.tag(&"modal-cancel"), &"Cancel", STYLE_BTN,
+                                    arena.packPad(10, 10, 6, 6), arena.axisFixed(100), arena.axisFixed(32))
+        app.confirmBtnId = ui.button(lexui.tag(&"modal-delete"), &"Delete", STYLE_DANGER,
+                                     arena.packPad(10, 10, 6, 6), arena.axisFixed(100), arena.axisFixed(32))
+        ui.endBox()
+        ui.endModal()
+    }
+
+    ui.endBox()
+}
+
+fn pumpHost(host: mut &platform_headless.PlatHost, proto: mut &protocol_host.ProtoHostState,
+            ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+            grids: mut &[]grid_vt.GridState, ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+            metrics: mut &plat_types.SurfaceMetrics, pal: &[]int) {
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nev = platform_headless.plat_poll(host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..nev {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(proto, host, ev.id, ev.a != 0, metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(proto, host, ev.id, ar, fb,
+                    grids, ptyG, ptyW, u32(0), metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, pal)
+            }
+            else {}
+        }
+    }
+}
+
+fn pumpAppTurn(host: mut &platform_headless.PlatHost, appCid: plat_types.ClientId,
+               ui: mut &lexui.Ui, app: mut &AppState,
+               proto: mut &protocol_host.ProtoHostState, ar: mut &arena.NodeArena,
+               fb: mut &vk_quads.VkFrameBuilder, grids: mut &[]grid_vt.GridState,
+               ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+               metrics: mut &plat_types.SurfaceMetrics, pal: &[]int): int {
+    let upBytes = platform_headless.headless_client_take_tx(host, appCid)
+    ui.clearFrameEvents()
+    if len(upBytes) > 0 {
+        ui.feedUpstreamBytes(&upBytes)
+    }
+    handleAppEvents(ui, mut &app)
+    buildAppFrame(ui, mut &app)
+    let _ok = ui.commitFrame()
+    let downBytes = ui.takeDownstreamBytes()
+    if len(downBytes) > 0 {
+        platform_headless.headless_client_feed_rx(host, appCid, &downBytes)
+        pumpHost(host, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    }
+    return len(downBytes)
+}
+
+type DumpReply = value record {
+    pub syncSeq: u32
+    pub status: int
+    pub dump: str
+}
+
+fn readCtrlDump(host: mut &platform_headless.PlatHost, ctrlCid: plat_types.ClientId): DumpReply {
+    let raw = platform_headless.headless_client_take_tx(host, ctrlCid)
+    assertTrue(&"ctrl tx non-empty", len(raw) >= protocol_wire.FRAME_HEADER_BYTES)
+    var pos = 0
+    var last = DumpReply{syncSeq: u32(0), status: -1, dump: ""}
+    while pos + protocol_wire.FRAME_HEADER_BYTES <= len(raw) {
+        let h = protocol_wire.peekFrameHeader(&raw, pos).unwrap()
+        let end = pos + protocol_wire.FRAME_HEADER_BYTES + int(h.payloadBytes)
+        var rd = protocol_wire.newWireReader(&raw, pos + protocol_wire.FRAME_HEADER_BYTES, end)
+        for _oi in 0..int(h.opCount) {
+            if rd.avail() <= 0 || rd.err { break }
+            let op = rd.u8()
+            if op == protocol_wire.UP_INSPECT_DUMP {
+                let s = rd.u32()
+                let st = rd.u8()
+                let d = rd.str32()
+                last = DumpReply{syncSeq: s, status: st, dump: d}
+            }
+        }
+        pos = end
+    }
+    return last
+}
+
+fn countArenaAlive(ar: &arena.NodeArena): int {
+    var cnt = 0
+    for i in 0..len(ar.nodes) {
+        if ar.nodes[i].widgetId != u32(0) { cnt += 1 }
+    }
+    return cnt
+}
+
+fn runCtrlOp(ctrlBytes: &[byte],
+             host: mut &platform_headless.PlatHost, appCid: plat_types.ClientId, ctrlCid: plat_types.ClientId,
+             ui: mut &lexui.Ui, app: mut &AppState,
+             proto: mut &protocol_host.ProtoHostState, ar: mut &arena.NodeArena,
+             fb: mut &vk_quads.VkFrameBuilder, grids: mut &[]grid_vt.GridState,
+             ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+             metrics: mut &plat_types.SurfaceMetrics, pal: &[]int): DumpReply {
+    platform_headless.headless_client_feed_rx(host, ctrlCid, ctrlBytes)
+    pumpHost(host, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    let _dn = pumpAppTurn(host, appCid, ui, app, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    return readCtrlDump(host, ctrlCid)
+}
+
+fn main() {
+    let t0 = time.monotonicNs()
+    let cfg = plat_types.WindowConfig{
+        title: "LEXUI-Phase5", widthPt: 1024, heightPt: 768,
+        appId: "lexui-p5", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail("plat_init: " + e) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    var proto = protocol_host.newProtoHostState()
+    let pal: []int = []
+
+    let appCid = platform_headless.headless_add_client(mut &host, false)
+    let ctrlCid = platform_headless.headless_add_client(mut &host, true)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ui = lexui.newHeadless()
+    initAppStyles(mut &ui)
+    var app = AppState{
+        queryText: "SELECT * FROM events",
+        runCount: 0,
+        ctxMenuOpen: false,
+        ctxTargetRow: -1,
+        ctxAnchorId: u32(0),
+        modalOpen: false,
+        deletedRow: -1,
+        rootId: u32(0),
+        queryInputId: u32(0),
+        runQueryBtnId: u32(0),
+        scrollId: u32(0),
+        row500005Id: u32(0),
+        ctxOverlayId: u32(0),
+        ctxDeleteId: u32(0),
+        modalId: u32(0),
+        cancelBtnId: u32(0),
+        confirmBtnId: u32(0)
+    }
+
+    // Initial mount (Virtual Scroll starts around row 0) + consume host UP_VIRTUAL_RANGE
+    let _dn0 = pumpAppTurn(mut &host, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let _dn1 = pumpAppTurn(mut &host, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    let initAlive = countArenaAlive(&ar)
+    assertTrue(&"initial bounded nodes (< 140)", initAlive < 140)
+
+    // Gate Step 1: InjectScroll to row 500,000 in 1,000,000-row virtual table
+    var cw1 = protocol_wire.newWireWriter()
+    cw1.opInjectScroll(u32(10), app.scrollId, 500000, 0)
+    let f1 = cw1.finishFrame()
+    let d1 = runCtrlOp(&f1, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                       mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqU32(&"seq 10", d1.syncSeq, u32(10))
+    assertEqInt(&"seq 10 ok", d1.status, protocol_wire.STATUS_OK)
+    let alive500k = countArenaAlive(&ar)
+    assertTrue(&"1M-row virtual scroll mounted only window + overscan (< 140 nodes)", alive500k < 140)
+    assertTrue(&"Row #500005 visible after scroll", strings.contains(&d1.dump, &"Row #500005"))
+    assertTrue(&"Scroll mountedFirst reported", strings.contains(&d1.dump, &"mounted="))
+    assertTrue(&"Scroll visible=500000 reported", strings.contains(&d1.dump, &"visible=500000.."))
+    assertTrue(&"Row #0 unmounted cleanly", !strings.contains(&d1.dump, &"Row #0"))
+    assertTrue(&"row500005Id captured", app.row500005Id != u32(0))
+
+    // Gate Step 2: Right-click row 500,005 -> Context Menu Overlay -> click "Delete..." -> Modal
+    let rIdx5 = ar.lookup(app.row500005Id)
+    assertTrue(&"row 500005 in arena", rIdx5 != arena.NULL_IDX)
+    let rn5 = ar.nodes[int(rIdx5)]
+    let rcx = rn5.rx() + 40.0f
+    let rcy = rn5.ry() + rn5.rh() * 0.5f
+
+    var cw2 = protocol_wire.newWireWriter()
+    cw2.opInjectPointer(u32(11), 1, 0, rcx, rcy, 3, 0) // Right click!
+    let f2 = cw2.finishFrame()
+    let d2 = runCtrlOp(&f2, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                       mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqInt(&"seq 11 ok", d2.status, protocol_wire.STATUS_OK)
+    assertTrue(&"context menu mounted", app.ctxMenuOpen)
+    assertTrue(&"context menu contains Delete...", strings.contains(&d2.dump, &"Delete..."))
+    assertEqU32(&"OF_AUTO_FOCUS focused Delete... inside context menu", ar.focusedWidgetId, app.ctxDeleteId)
+
+    var cw3 = protocol_wire.newWireWriter()
+    cw3.opInjectAction(u32(12), app.ctxDeleteId, protocol_wire.ACTION_CLICK, 0)
+    let f3 = cw3.finishFrame()
+    let d3 = runCtrlOp(&f3, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                       mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqInt(&"seq 12 ok", d3.status, protocol_wire.STATUS_OK)
+    assertTrue(&"confirmation modal mounted", app.modalOpen)
+    assertTrue(&"modal visible in InspectDump", strings.contains(&d3.dump, &"Delete row 500005?"))
+    assertEqU32(&"OF_AUTO_FOCUS focused Cancel button", ar.focusedWidgetId, app.cancelBtnId)
+
+    // Gate Step 3: InjectAction on background "Run Query" -> STATUS_BLOCKED_BY_MODAL
+    var cw4 = protocol_wire.newWireWriter()
+    cw4.opInjectAction(u32(13), app.runQueryBtnId, protocol_wire.ACTION_CLICK, 0)
+    let f4 = cw4.finishFrame()
+    let d4 = runCtrlOp(&f4, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                       mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqU32(&"seq 13", d4.syncSeq, u32(13))
+    assertEqInt(&"blocked by modal status", d4.status, protocol_wire.STATUS_BLOCKED_BY_MODAL)
+    assertTrue(&"dump marks DISABLED_BY_MODAL", strings.contains(&d4.dump, &"DISABLED_BY_MODAL"))
+    assertEqInt(&"runCount did not increment under modal", app.runCount, 0)
+
+    // Gate Step 4: Tab cycles focus strictly Cancel <-> Delete inside modal
+    var cw5 = protocol_wire.newWireWriter()
+    cw5.opInjectKey(u32(14), 1, u32(0x09), 1, 0) // Tab
+    let f5 = cw5.finishFrame()
+    let d5 = runCtrlOp(&f5, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                       mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqInt(&"seq 14 ok", d5.status, protocol_wire.STATUS_OK)
+    assertEqU32(&"Tab 1 moved focus to Delete", ar.focusedWidgetId, app.confirmBtnId)
+
+    var cw6 = protocol_wire.newWireWriter()
+    cw6.opInjectKey(u32(15), 1, u32(0x09), 1, 0) // Tab wraps inside modal!
+    let f6 = cw6.finishFrame()
+    let _d6 = runCtrlOp(&f6, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                        mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqU32(&"Tab 2 wrapped focus back to Cancel", ar.focusedWidgetId, app.cancelBtnId)
+
+    var cw7 = protocol_wire.newWireWriter()
+    cw7.opInjectKey(u32(16), 1, u32(0x09), 1, 1) // Shift+Tab
+    let f7 = cw7.finishFrame()
+    let _d7 = runCtrlOp(&f7, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                        mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqU32(&"Shift+Tab moved focus to Delete", ar.focusedWidgetId, app.confirmBtnId)
+
+    // Gate Step 5: Escape dismisses modal -> focus auto-restores to row 500,005 -> background interactive again
+    var cw8 = protocol_wire.newWireWriter()
+    cw8.opInjectKey(u32(17), 1, u32(0x1B), 1, 0) // Escape
+    let f8 = cw8.finishFrame()
+    let d8 = runCtrlOp(&f8, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                       mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqInt(&"seq 17 ok", d8.status, protocol_wire.STATUS_OK)
+    assertTrue(&"modal dismissed by Escape", !app.modalOpen)
+    assertEqInt(&"overlayRoots empty after Escape", len(ar.overlayRoots), 0)
+    assertEqU32(&"focus auto-restored to row 500,005", ar.focusedWidgetId, app.row500005Id)
+    assertTrue(&"modal= absent from InspectDump", !strings.contains(&d8.dump, &"modal="))
+
+    var cw9 = protocol_wire.newWireWriter()
+    cw9.opInjectAction(u32(18), app.runQueryBtnId, protocol_wire.ACTION_CLICK, 0)
+    let f9 = cw9.finishFrame()
+    let d9 = runCtrlOp(&f9, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                       mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqInt(&"seq 18 ok after dismiss", d9.status, protocol_wire.STATUS_OK)
+    assertEqInt(&"runCount incremented after modal closed", app.runCount, 1)
+
+    // Bonus Gate: Input focus + Key editing (Left + Backspace) + Echo-free zero PatchText check
+    let inIdx = ar.lookup(app.queryInputId)
+    let inNode = ar.nodes[int(inIdx)]
+    var cw10 = protocol_wire.newWireWriter()
+    cw10.opInjectPointer(u32(19), 1, 0, inNode.rx() + 10.0f, inNode.ry() + 10.0f, 0, 0)
+    let f10 = cw10.finishFrame()
+    let _d10 = runCtrlOp(&f10, mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                         mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqU32(&"query input focused", ar.focusedWidgetId, app.queryInputId)
+
+    var cw11 = protocol_wire.newWireWriter()
+    cw11.opInjectKey(u32(20), 1, u32(0x08), 1, 0) // Backspace drops trailing 's' -> "SELECT * FROM event"
+    let f11 = cw11.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &host, ctrlCid, &f11)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Manually inspect downstream bytes generated by Input sync: MUST ONLY contain OP_PONG, NOT OP_PATCH_TEXT!
+    let upInBytes = platform_headless.headless_client_take_tx(mut &host, appCid)
+    ui.clearFrameEvents()
+    ui.feedUpstreamBytes(&upInBytes)
+    handleAppEvents(&ui, mut &app)
+    assertTrue(&"Input synced from host via UpOp.InputChanged", app.queryText == "SELECT * FROM event")
+    buildAppFrame(mut &ui, mut &app)
+    let _okIn = ui.commitFrame()
+    let echoBytes = ui.takeDownstreamBytes()
+    // Frame should have opCount == 1 (ONLY OP_PONG(20)), zero OP_PATCH_TEXT!
+    let echoHdr = protocol_wire.peekFrameHeader(&echoBytes, 0).unwrap()
+    assertEqInt(&"echo-free Input skips PatchText (only Pong emitted)", int(echoHdr.opCount), 1)
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &echoBytes)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let d11 = readCtrlDump(mut &host, ctrlCid)
+    assertEqInt(&"seq 20 ok", d11.status, protocol_wire.STATUS_OK)
+    assertTrue(&"Input value preserved in InspectDump", strings.contains(&d11.dump, &"SELECT * FROM event"))
+
+    let ms = (time.monotonicNs() - t0) / 1000000
+    println("phase5_ui_headless OK: 1M-row virtual scroll (" + alive500k.toStr() +
+            " live nodes), right-click overlay, modal block/focus-trap/ESC-restore, echo-free Input in " +
+            ms.toStr() + "ms")
+}

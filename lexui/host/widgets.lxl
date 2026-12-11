@@ -1,0 +1,460 @@
+// widgets: Host stateful widget logic for NodeKind.Input (UTF-8 cursor/selection/clipboard/IME),
+// NodeKind.Scroll (clamped/kinetic scroll & VirtualRange), and NodeKind.Overlay (focus trap & dismiss).
+
+import "strings"
+import "platform"
+import "./arena"
+import "./plat_types"
+
+pub type InputKeyResult = value record {
+    pub handled: bool
+    pub changed: bool
+    pub committed: bool
+}
+
+pub type ScrollRangeEvent = value record {
+    pub scrollId: u32
+    pub firstRow: int
+    pub visibleCount: int
+    pub overscan: int
+}
+
+// ── UTF-8 Codepoint & Word Helpers ──────────────────────────────────────────────
+
+fn isContByte(b: byte): bool {
+    let v = int(b)
+    return (v & 0xC0) == 0x80
+}
+
+fn prevCpBoundary(s: &str, pos: int): int {
+    if pos <= 0 { return 0 }
+    var p = min(pos, len(s)) - 1
+    while p > 0 && isContByte(s[p]) { p -= 1 }
+    return p
+}
+
+fn nextCpBoundary(s: &str, pos: int): int {
+    let n = len(s)
+    if pos >= n { return n }
+    var p = max(0, pos) + 1
+    while p < n && isContByte(s[p]) { p += 1 }
+    return p
+}
+
+fn isWordByte(b: byte): bool {
+    let v = int(b)
+    return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 95 || v >= 128
+}
+
+fn wordLeft(s: &str, pos: int): int {
+    var p = pos
+    while p > 0 && !isWordByte(s[p - 1]) { p = prevCpBoundary(s, p) }
+    while p > 0 && isWordByte(s[p - 1]) { p = prevCpBoundary(s, p) }
+    return p
+}
+
+fn wordRight(s: &str, pos: int): int {
+    let n = len(s)
+    var p = pos
+    while p < n && !isWordByte(s[p]) { p = nextCpBoundary(s, p) }
+    while p < n && isWordByte(s[p]) { p = nextCpBoundary(s, p) }
+    return p
+}
+
+fn getInputPidx(ar: &arena.NodeArena, wid: u32): int {
+    let idx = ar.lookup(wid)
+    if idx == arena.NULL_IDX || ar.nodes[int(idx)].kind() != arena.KIND_INPUT { return -1 }
+    let pidx = ar.nodes[int(idx)].payloadIdx()
+    if pidx < 0 || pidx >= len(ar.texts) { return -1 }
+    return pidx
+}
+
+fn selBounds(cur: int, anchor: int): []int {
+    return if cur < anchor { [cur, anchor] } else { [anchor, cur] }
+}
+
+fn replaceRange(ar: mut &arena.NodeArena, idx: u32, pidx: int, startB: int, endB: int, ins: &str) {
+    let old = &ar.texts[pidx].text
+    let s0 = max(0, min(startB, len(old)))
+    let s1 = max(s0, min(endB, len(old)))
+    let next = old[0..s0] + ins + old[s1..len(old)]
+    let newCur = s0 + len(ins)
+    ar.texts[pidx].text = next
+    ar.texts[pidx].cursorByte = newCur
+    ar.texts[pidx].selAnchorByte = newCur
+    ar.texts[pidx].wrappedW = -1.0f
+    ar.markDirty(idx)
+}
+
+pub fn updateImeRectForFocused(ar: &arena.NodeArena, host: mut &platform.PlatHost, scale: float) {
+    if ar.focusedWidgetId == u32(0) { return }
+    let idx = ar.lookup(ar.focusedWidgetId)
+    if idx == arena.NULL_IDX || ar.nodes[int(idx)].kind() != arena.KIND_INPUT { return }
+    let n = ar.nodes[int(idx)]
+    let xPx = int((n.rx() + float(n.padL())) * scale)
+    let yPx = int((n.ry() + float(n.padT())) * scale)
+    let wPx = max(8, int(n.rw() * scale))
+    let hPx = max(16, int(n.rh() * scale))
+    platform.plat_set_ime_rect(host, u32(0), xPx, yPx, wPx, hPx)
+}
+
+pub fn handleInputText(ar: mut &arena.NodeArena, wid: u32, utf8: &str): bool {
+    let pidx = getInputPidx(ar, wid)
+    if pidx < 0 || len(utf8) == 0 { return false }
+    let idx = ar.lookup(wid)
+    let sb = selBounds(ar.texts[pidx].cursorByte, ar.texts[pidx].selAnchorByte)
+    ar.texts[pidx].preedit = ""
+    ar.texts[pidx].preeditCursor = 0
+    replaceRange(ar, idx, pidx, sb[0], sb[1], utf8)
+    return true
+}
+
+pub fn handleInputPreedit(ar: mut &arena.NodeArena, wid: u32, preedit: &str, cursor: int) {
+    let pidx = getInputPidx(ar, wid)
+    if pidx < 0 { return }
+    ar.texts[pidx].preedit = preedit.clone()
+    ar.texts[pidx].preeditCursor = cursor
+}
+
+pub fn handleInputKey(ar: mut &arena.NodeArena, host: mut &platform.PlatHost, wid: u32,
+                      key: int, mods: int): InputKeyResult {
+    let pidx = getInputPidx(ar, wid)
+    if pidx < 0 { return InputKeyResult{handled: false, changed: false, committed: false} }
+    let idx = ar.lookup(wid)
+    let shift = (mods & 3) != 0
+    let ctrl = (mods & 0xC0) != 0
+    let cur = max(0, min(ar.texts[pidx].cursorByte, len(ar.texts[pidx].text)))
+    let anc = max(0, min(ar.texts[pidx].selAnchorByte, len(ar.texts[pidx].text)))
+
+    if key == 0x0D { // Return -> commit
+        return InputKeyResult{handled: true, changed: false, committed: true}
+    }
+    if ctrl && (key == 97 || key == 65) { // Ctrl+A
+        ar.texts[pidx].selAnchorByte = 0
+        ar.texts[pidx].cursorByte = len(ar.texts[pidx].text)
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if ctrl && (key == 99 || key == 67) { // Ctrl+C
+        let sb = selBounds(cur, anc)
+        if sb[1] > sb[0] {
+            let sub = ar.texts[pidx].text[sb[0]..sb[1]]
+            platform.plat_clipboard_set(host, &sub, false)
+        }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if ctrl && (key == 120 || key == 88) { // Ctrl+X
+        let sb = selBounds(cur, anc)
+        if sb[1] > sb[0] {
+            let sub = ar.texts[pidx].text[sb[0]..sb[1]]
+            platform.plat_clipboard_set(host, &sub, false)
+            replaceRange(ar, idx, pidx, sb[0], sb[1], &"")
+            return InputKeyResult{handled: true, changed: true, committed: false}
+        }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if ctrl && (key == 118 || key == 86) { // Ctrl+V
+        let clip = platform.plat_clipboard_get(host, false)
+        if len(clip) > 0 {
+            let sb = selBounds(cur, anc)
+            replaceRange(ar, idx, pidx, sb[0], sb[1], &clip)
+            return InputKeyResult{handled: true, changed: true, committed: false}
+        }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if key == 0x40000050 { // Left
+        let nextC = if ctrl { wordLeft(&ar.texts[pidx].text, cur) }
+                    else if !shift && cur != anc { selBounds(cur, anc)[0] }
+                    else { prevCpBoundary(&ar.texts[pidx].text, cur) }
+        ar.texts[pidx].cursorByte = nextC
+        if !shift { ar.texts[pidx].selAnchorByte = nextC }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if key == 0x4000004F { // Right
+        let nextC = if ctrl { wordRight(&ar.texts[pidx].text, cur) }
+                    else if !shift && cur != anc { selBounds(cur, anc)[1] }
+                    else { nextCpBoundary(&ar.texts[pidx].text, cur) }
+        ar.texts[pidx].cursorByte = nextC
+        if !shift { ar.texts[pidx].selAnchorByte = nextC }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if key == 0x4000004A { // Home
+        ar.texts[pidx].cursorByte = 0
+        if !shift { ar.texts[pidx].selAnchorByte = 0 }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if key == 0x4000004D { // End
+        let e = len(ar.texts[pidx].text)
+        ar.texts[pidx].cursorByte = e
+        if !shift { ar.texts[pidx].selAnchorByte = e }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if key == 0x08 { // Backspace
+        if cur != anc {
+            let sb = selBounds(cur, anc)
+            replaceRange(ar, idx, pidx, sb[0], sb[1], &"")
+            return InputKeyResult{handled: true, changed: true, committed: false}
+        }
+        if cur > 0 {
+            let prev = if ctrl { wordLeft(&ar.texts[pidx].text, cur) }
+                       else { prevCpBoundary(&ar.texts[pidx].text, cur) }
+            replaceRange(ar, idx, pidx, prev, cur, &"")
+            return InputKeyResult{handled: true, changed: true, committed: false}
+        }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    if key == 0x7F || key == 0x4000004C { // Delete
+        if cur != anc {
+            let sb = selBounds(cur, anc)
+            replaceRange(ar, idx, pidx, sb[0], sb[1], &"")
+            return InputKeyResult{handled: true, changed: true, committed: false}
+        }
+        if cur < len(ar.texts[pidx].text) {
+            let nxt = if ctrl { wordRight(&ar.texts[pidx].text, cur) }
+                      else { nextCpBoundary(&ar.texts[pidx].text, cur) }
+            replaceRange(ar, idx, pidx, cur, nxt, &"")
+            return InputKeyResult{handled: true, changed: true, committed: false}
+        }
+        return InputKeyResult{handled: true, changed: false, committed: false}
+    }
+    return InputKeyResult{handled: false, changed: false, committed: false}
+}
+
+pub fn getInputText(ar: &arena.NodeArena, wid: u32): str {
+    let pidx = getInputPidx(ar, wid)
+    if pidx < 0 { return "" }
+    return ar.texts[pidx].text.clone()
+}
+
+// ── Scroll Engine & VirtualRange ────────────────────────────────────────────────
+
+fn clampScrollY(ar: mut &arena.NodeArena, idx: u32, pidx: int, nextY: float) {
+    let sc = ar.scrolls[pidx]
+    let viewH = max(1.0f, ar.nodes[int(idx)].rh())
+    let rh = max(1, sc.rowHPt)
+    var maxY = 0.0f
+    if sc.totalItems > 0 {
+        maxY = max(0.0f, float(sc.totalItems * rh) - viewH)
+    } else {
+        var contentH = 0.0f
+        var c = ar.nodes[int(idx)].firstChild
+        while c != arena.NULL_IDX {
+            contentH += ar.nodes[int(c)].rh()
+            c = ar.nodes[int(c)].nextSibling
+        }
+        maxY = max(0.0f, contentH - viewH)
+    }
+    ar.scrolls[pidx].scrollY = max(0.0f, min(maxY, nextY))
+}
+
+pub fn findScrollAtPoint(ar: &arena.NodeArena, idx: u32, xPt: float, yPt: float): u32 {
+    if idx == arena.NULL_IDX || int(idx) >= len(ar.nodes) { return u32(0) }
+    let n = ar.nodes[int(idx)]
+    if n.widgetId == u32(0) { return u32(0) }
+    if xPt < n.rx() || xPt >= n.rx() + n.rw() || yPt < n.ry() || yPt >= n.ry() + n.rh() {
+        return u32(0)
+    }
+    var c = n.firstChild
+    while c != arena.NULL_IDX {
+        if ar.nodes[int(c)].kind() != arena.KIND_OVERLAY {
+            let sub = findScrollAtPoint(ar, c, xPt, yPt)
+            if sub != u32(0) { return sub }
+        }
+        c = ar.nodes[int(c)].nextSibling
+    }
+    if n.kind() == arena.KIND_SCROLL { return n.widgetId }
+    return u32(0)
+}
+
+pub fn scrollByPt(ar: mut &arena.NodeArena, scrollId: u32, dyPt: float): Option[ScrollRangeEvent] {
+    let idx = ar.lookup(scrollId)
+    if idx == arena.NULL_IDX || ar.nodes[int(idx)].kind() != arena.KIND_SCROLL { return None }
+    let pidx = ar.nodes[int(idx)].payloadIdx()
+    if pidx < 0 || pidx >= len(ar.scrolls) { return None }
+    clampScrollY(ar, idx, pidx, ar.scrolls[pidx].scrollY + dyPt)
+    ar.markDirty(idx)
+    return checkScrollRangeChanged(ar, idx)
+}
+
+pub fn applyInjectScroll(ar: mut &arena.NodeArena, scrollId: u32, targetRow: int, dyPt: int): Option[ScrollRangeEvent] {
+    let idx = ar.lookup(scrollId)
+    if idx == arena.NULL_IDX || ar.nodes[int(idx)].kind() != arena.KIND_SCROLL { return None }
+    let pidx = ar.nodes[int(idx)].payloadIdx()
+    if pidx < 0 || pidx >= len(ar.scrolls) { return None }
+    let rh = max(1, ar.scrolls[pidx].rowHPt)
+    let wantY = if targetRow >= 0 { float(targetRow * rh) } else { ar.scrolls[pidx].scrollY + float(dyPt) }
+    clampScrollY(ar, idx, pidx, wantY)
+    ar.markDirty(idx)
+    return checkScrollRangeChanged(ar, idx)
+}
+
+pub fn checkScrollRangeChanged(ar: mut &arena.NodeArena, idx: u32): Option[ScrollRangeEvent] {
+    if idx == arena.NULL_IDX { return None }
+    let n = ar.nodes[int(idx)]
+    if n.kind() != arena.KIND_SCROLL { return None }
+    let pidx = n.payloadIdx()
+    if pidx < 0 || pidx >= len(ar.scrolls) { return None }
+    let sc = ar.scrolls[pidx]
+    if sc.totalItems <= 0 { return None }
+    let rh = max(1, sc.rowHPt)
+    let ov = max(0, sc.overscan)
+    let viewH = max(float(rh), n.rh() - float(n.padT() + n.padB()))
+    let visCount = max(1, (int(viewH) + rh - 1) / rh)
+    let firstRow = max(0, min(max(0, sc.totalItems - visCount), int(sc.scrollY) / rh))
+    if firstRow != sc.lastRangeFirst || visCount != sc.lastRangeCount {
+        ar.scrolls[pidx].lastRangeFirst = firstRow
+        ar.scrolls[pidx].lastRangeCount = visCount
+        ar.scrolls[pidx].pendingMountedFirst = max(0, firstRow - ov)
+        return Some(ScrollRangeEvent{
+            scrollId: n.widgetId, firstRow: firstRow, visibleCount: visCount, overscan: ov
+        })
+    }
+    return None
+}
+
+fn collectScrollRangesRec(ar: mut &arena.NodeArena, idx: u32, out: mut &[]ScrollRangeEvent) {
+    if idx == arena.NULL_IDX || int(idx) >= len(ar.nodes) { return }
+    let n = ar.nodes[int(idx)]
+    if n.widgetId == u32(0) { return }
+    if n.kind() == arena.KIND_SCROLL {
+        match checkScrollRangeChanged(ar, idx) {
+            Some(ev) { append(out, ev) }
+            None {}
+        }
+    }
+    var c = n.firstChild
+    while c != arena.NULL_IDX {
+        if ar.nodes[int(c)].kind() != arena.KIND_OVERLAY {
+            collectScrollRangesRec(ar, c, out)
+        }
+        c = ar.nodes[int(c)].nextSibling
+    }
+}
+
+pub fn collectVirtualRangeUpdates(ar: mut &arena.NodeArena, rootIdx: u32): []ScrollRangeEvent {
+    var out: []ScrollRangeEvent = []
+    collectScrollRangesRec(ar, rootIdx, mut &out)
+    return out
+}
+
+pub fn commitPendingMountedFirst(ar: mut &arena.NodeArena, idx: u32) {
+    if idx == arena.NULL_IDX || int(idx) >= len(ar.nodes) { return }
+    let n = ar.nodes[int(idx)]
+    if n.widgetId == u32(0) { return }
+    if n.kind() == arena.KIND_SCROLL {
+        let pidx = n.payloadIdx()
+        if pidx >= 0 && pidx < len(ar.scrolls) {
+            if ar.scrolls[pidx].mountedFirst != ar.scrolls[pidx].pendingMountedFirst {
+                ar.scrolls[pidx].mountedFirst = ar.scrolls[pidx].pendingMountedFirst
+                ar.markDirty(idx)
+            }
+        }
+    }
+    var c = n.firstChild
+    while c != arena.NULL_IDX {
+        if ar.nodes[int(c)].kind() != arena.KIND_OVERLAY {
+            commitPendingMountedFirst(ar, c)
+        }
+        c = ar.nodes[int(c)].nextSibling
+    }
+}
+
+// ── Overlay Dismiss & Focus Trap Stack ─────────────────────────────────────────
+
+pub fn activeFocusTrapOverlay(ar: &arena.NodeArena): u32 {
+    var i = len(ar.overlayRoots) - 1
+    while i >= 0 {
+        let oIdx = ar.overlayRoots[i]
+        if oIdx != arena.NULL_IDX && int(oIdx) < len(ar.nodes) {
+            let pidx = ar.nodes[int(oIdx)].payloadIdx()
+            if pidx >= 0 && pidx < len(ar.overlays) {
+                if (ar.overlays[pidx].ovFlags & arena.OF_TRAP_FOCUS) != 0 {
+                    return oIdx
+                }
+            }
+        }
+        i -= 1
+    }
+    return arena.NULL_IDX
+}
+
+fn collectFocusableRec(ar: &arena.NodeArena, idx: u32, skipOverlays: bool, out: mut &[]u32) {
+    if idx == arena.NULL_IDX || int(idx) >= len(ar.nodes) { return }
+    let n = ar.nodes[int(idx)]
+    if n.widgetId == u32(0) { return }
+    if skipOverlays && n.kind() == arena.KIND_OVERLAY { return }
+    if (n.flags() & arena.NF_INTERACTIVE) != 0 && (n.stateBits() & arena.STATE_DISABLED) == 0 {
+        append(out, n.widgetId)
+    }
+    var c = n.firstChild
+    while c != arena.NULL_IDX {
+        collectFocusableRec(ar, c, true, out)
+        c = ar.nodes[int(c)].nextSibling
+    }
+}
+
+pub fn stepFocusTab(ar: mut &arena.NodeArena, rootIdx: u32, backwards: bool): u32 {
+    let trapIdx = activeFocusTrapOverlay(ar)
+    let searchRoot = if trapIdx != arena.NULL_IDX { trapIdx } else { rootIdx }
+    var ring: []u32 = []
+    collectFocusableRec(ar, searchRoot, trapIdx == arena.NULL_IDX, mut &ring)
+    if len(ring) == 0 { return u32(0) }
+    var curPos = -1
+    for i in 0..len(ring) {
+        if ring[i] == ar.focusedWidgetId { curPos = i; break }
+    }
+    var nextPos = 0
+    if curPos < 0 {
+        nextPos = if backwards { len(ring) - 1 } else { 0 }
+    } else if backwards {
+        nextPos = (curPos - 1 + len(ring)) % len(ring)
+    } else {
+        nextPos = (curPos + 1) % len(ring)
+    }
+    let nextId = ring[nextPos]
+    ar.setFocus(nextId)
+    return nextId
+}
+
+pub fn checkOverlayEscape(ar: &arena.NodeArena): u32 {
+    var i = len(ar.overlayRoots) - 1
+    while i >= 0 {
+        let oIdx = ar.overlayRoots[i]
+        if oIdx != arena.NULL_IDX && int(oIdx) < len(ar.nodes) {
+            let pidx = ar.nodes[int(oIdx)].payloadIdx()
+            if pidx >= 0 && pidx < len(ar.overlays) {
+                if (ar.overlays[pidx].ovFlags & arena.OF_DISMISS_ESC) != 0 {
+                    return ar.nodes[int(oIdx)].widgetId
+                }
+                if (ar.overlays[pidx].ovFlags & arena.OF_MODAL_BLOCK) != 0 {
+                    return u32(0)
+                }
+            }
+        }
+        i -= 1
+    }
+    return u32(0)
+}
+
+pub fn checkOverlayOutsideClick(ar: &arena.NodeArena, xPt: float, yPt: float): u32 {
+    var i = len(ar.overlayRoots) - 1
+    while i >= 0 {
+        let oIdx = ar.overlayRoots[i]
+        if oIdx != arena.NULL_IDX && int(oIdx) < len(ar.nodes) {
+            let on = ar.nodes[int(oIdx)]
+            let inside = xPt >= on.rx() && xPt < on.rx() + on.rw() &&
+                         yPt >= on.ry() && yPt < on.ry() + on.rh()
+            let pidx = on.payloadIdx()
+            if !inside && pidx >= 0 && pidx < len(ar.overlays) {
+                if (ar.overlays[pidx].ovFlags & arena.OF_DISMISS_OUTSIDE) != 0 {
+                    return on.widgetId
+                }
+                if (ar.overlays[pidx].ovFlags & arena.OF_MODAL_BLOCK) != 0 {
+                    return u32(0)
+                }
+            }
+            if inside { return u32(0) }
+        }
+        i -= 1
+    }
+    return u32(0)
+}

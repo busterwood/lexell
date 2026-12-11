@@ -1,0 +1,917 @@
+// lexui: Portable Immediate-Mode Retained Client SDK for LEXUI (Phase 5).
+// Maintains a hierarchical FNV-1a WidgetId stack, double-buffered linear ClientNode
+// arrays, echo-free Input text tracking, Virtual Scroll windowing, Overlays,
+// and automatic Ping->Pong synchronization barriers.
+//
+// Zero OS / socket / display imports directly: uses ../host/arena, ../host/protocol_wire,
+// and ipc_client selector (plat_headless, plat_linux, plat_win64).
+
+import "strings"
+import "ipc_client"
+import "../host/arena"
+import "../host/protocol_wire"
+
+pub const FNV_OFFSET_32: u32 = 0x811C9DC5
+const FNV_PRIME_32: int = 16777619
+
+pub type SurfaceInfo = value record {
+    pub winId: int
+    pub widthPt: int
+    pub heightPt: int
+    pub scaleQ16: u32
+    pub darkMode: bool
+}
+
+pub type VirtualRange = value record {
+    pub firstRow: int
+    pub visibleCount: int
+    pub overscan: int
+}
+
+pub type ActionEvent = value record {
+    pub id: u32
+    pub kind: int
+    pub mods: int
+}
+
+pub type InputEvent = value record {
+    pub id: u32
+    pub committed: bool
+    pub text: str
+}
+
+pub type DismissEvent = value record {
+    pub overlayId: u32
+    pub reason: int
+}
+
+pub type GridEvent = value record {
+    pub gridId: u32
+    pub kind: int
+    pub a: int
+    pub b: u32
+}
+
+pub type ClientNode = record {
+    pub id: u32
+    pub parentId: u32
+    pub prevSibId: u32
+    pub kind: int
+    pub flags: int
+    pub styleId: int
+    pub pad: u32
+    pub gap: int
+    pub sizeX: arena.AxisSpec
+    pub sizeY: arena.AxisSpec
+    pub text: str
+    pub textHash: u32
+    pub totalItems: int
+    pub rowHPt: int
+    pub scrollToRow: int
+    pub hasScrollToRow: bool
+    pub ovAnchorId: u32
+    pub ovPlacement: int
+    pub ovOffX: int
+    pub ovOffY: int
+    pub ovFlags: int
+    pub imgShmSlot: int
+    pub imgOffset: int
+    pub imgWPx: int
+    pub imgHPx: int
+    pub imgFmt: int
+}
+
+type IdScope = value record {
+    pub nodeId: u32       // Wire parent_id (0 at top level)
+    pub seed: u32         // FNV-1a seed at this lexical scope
+    pub siblingOrd: int
+    pub lastChildId: u32
+}
+
+type StyleEntry = record {
+    pub id: int
+    pub def: arena.StyleDef
+}
+
+type ShmBindReq = record {
+    pub slot: int
+    pub byteLen: int
+    pub token: str
+}
+
+type PtySpawnReq = record {
+    pub gridId: u32
+    pub cols: int
+    pub rows: int
+    pub cwd: str
+    pub argv: []str
+}
+
+type PtyWriteReq = record {
+    pub gridId: u32
+    pub bytes: []byte
+}
+
+// ── FNV-1a ID Hashing Helpers ────────────────────────────────────────────────
+
+fn fnv1aU32(seed: u32, salt: int): u32 {
+    var h = int(seed)
+    var x = salt & 0xFFFFFFFF
+    for _i in 0..4 {
+        let b = x & 255
+        h = ((h ^ b) * FNV_PRIME_32) & 0xFFFFFFFF
+        x = x >> 8
+    }
+    if u32(h) == u32(0) { return u32(1) }
+    return u32(h)
+}
+
+fn fnv1aU64(seed: u32, domainKey: int): u32 {
+    var h = int(seed)
+    var x = domainKey
+    for _i in 0..8 {
+        let b = x & 255
+        h = ((h ^ b) * FNV_PRIME_32) & 0xFFFFFFFF
+        x = (x >> 8) & 0x00FFFFFFFFFFFFFF
+    }
+    if u32(h) == u32(0) { return u32(1) }
+    return u32(h)
+}
+
+pub fn hashStr32(s: &str): u32 {
+    var h = int(FNV_OFFSET_32)
+    for i in 0..len(s) {
+        h = ((h ^ int(s[i])) * FNV_PRIME_32) & 0xFFFFFFFF
+    }
+    return u32(h)
+}
+
+pub fn tag(label: &str): int {
+    return int(hashStr32(label))
+}
+
+fn axisEq(a: arena.AxisSpec, b: arena.AxisSpec): bool {
+    return a.mode() == b.mode() &&
+           a.valPt() == b.valPt() &&
+           a.minPt() == b.minPt() &&
+           a.maxPt() == b.maxPt() &&
+           a.weight() == b.weight()
+}
+
+// ── Ui Client Context ────────────────────────────────────────────────────────
+
+pub type Ui = record {
+    pub hasConn: bool
+    pub conns: []ipc_client.IpcConn
+    pub isClosed: bool
+
+    // Stream buffers
+    pub rxBuf: []byte
+    pub rxPos: int
+    pub tmpRx: []byte
+    pub txOutbox: [][]byte
+
+    // Deferred command queues (sent on commitFrame)
+    pub pendingStyles: []StyleEntry
+    pub pendingShmBinds: []ShmBindReq
+    pub pendingShmReleases: []int
+    pub pendingPtySpawns: []PtySpawnReq
+    pub pendingPtyWrites: []PtyWriteReq
+    pub pendingTitleSet: bool
+    pub pendingTitle: str
+
+    // Double-buffered retained node arrays
+    pub prevNodes: []ClientNode
+    pub currNodes: []ClientNode
+    pub prevIdxById: FastMap[u32, int]
+    pub currIdxById: FastMap[u32, int]
+
+    // Frame lexical ID stack
+    pub idStack: []IdScope
+    pub lastId: u32
+
+    // Stateful widget feedback & barriers
+    pub hostInputHash: FastMap[u32, u32]
+    pub virtualRanges: FastMap[u32, VirtualRange]
+    pub actions: []ActionEvent
+    pub inputChanges: []InputEvent
+    pub dismissedOverlays: []DismissEvent
+    pub gridEvents: []GridEvent
+    pub pendingPings: []u32
+    pub closeRequested: bool
+    pub surface: SurfaceInfo
+}
+
+fn emptyUi(): Ui {
+    return Ui{
+        hasConn: false,
+        conns: [],
+        isClosed: false,
+        rxBuf: [],
+        rxPos: 0,
+        tmpRx: array(65536, 0),
+        txOutbox: [],
+        pendingStyles: [],
+        pendingShmBinds: [],
+        pendingShmReleases: [],
+        pendingPtySpawns: [],
+        pendingPtyWrites: [],
+        pendingTitleSet: false,
+        pendingTitle: "",
+        prevNodes: [],
+        currNodes: [],
+        prevIdxById: newFastMap[u32, int](),
+        currIdxById: newFastMap[u32, int](),
+        idStack: [],
+        lastId: u32(0),
+        hostInputHash: newFastMap[u32, u32](),
+        virtualRanges: newFastMap[u32, VirtualRange](),
+        actions: [],
+        inputChanges: [],
+        dismissedOverlays: [],
+        gridEvents: [],
+        pendingPings: [],
+        closeRequested: false,
+        surface: SurfaceInfo{
+            winId: 1, widthPt: 1280, heightPt: 720, scaleQ16: u32(65536), darkMode: true
+        }
+    }
+}
+
+pub fn newHeadless(): Ui {
+    return emptyUi()
+}
+
+pub fn connect(sockPath: &str): Result[Ui, str] {
+    let conn = match ipc_client.ipcConnect(sockPath) {
+        Ok(c) { c }
+        Err(e) { return Err(e) }
+    }
+    var ui = emptyUi()
+    ui.hasConn = true
+    append(mut &ui.conns, conn)
+    return Ok(ui)
+}
+
+pub fn (ui: mut &Ui) close() {
+    if ui.hasConn && !ui.isClosed && len(ui.conns) > 0 {
+        ipc_client.ipcClose(mut &ui.conns[0])
+    }
+    ui.isClosed = true
+}
+
+// ── Upstream Event Decoding (Host -> Client) ─────────────────────────────────
+
+pub fn (ui: mut &Ui) clearFrameEvents() {
+    ui.actions = []
+    ui.inputChanges = []
+    ui.dismissedOverlays = []
+    ui.gridEvents = []
+}
+
+fn decodeUpstreamFrame(ui: mut &Ui, rd: mut &protocol_wire.WireReader, opCount: int) {
+    for _oi in 0..opCount {
+        if rd.avail() <= 0 || rd.err { break }
+        let op = rd.u8()
+        if op == protocol_wire.UP_SURFACE_INFO {
+            let wid = rd.u16()
+            let wpt = rd.u16()
+            let hpt = rd.u16()
+            let sq16 = rd.u32()
+            let dm = rd.u8() != 0
+            ui.surface = SurfaceInfo{
+                winId: wid, widthPt: wpt, heightPt: hpt, scaleQ16: sq16, darkMode: dm
+            }
+        } else if op == protocol_wire.UP_ACTION {
+            let id = rd.u32()
+            let kind = rd.u8()
+            let mods = rd.u16()
+            append(mut &ui.actions, ActionEvent{id: id, kind: kind, mods: mods})
+        } else if op == protocol_wire.UP_INPUT_CHANGED {
+            let id = rd.u32()
+            let comm = rd.u8() != 0
+            let txt = rd.str32()
+            let h = hashStr32(&txt)
+            ui.hostInputHash.put(id, h)
+            append(mut &ui.inputChanges, InputEvent{id: id, committed: comm, text: txt})
+        } else if op == protocol_wire.UP_SELECTION {
+            let _id = rd.u32()
+            let _idx = rd.u32()
+        } else if op == protocol_wire.UP_VIRTUAL_RANGE {
+            let scId = rd.u32()
+            let frow = int(rd.u32())
+            let vis = rd.u16()
+            let ov = rd.u16()
+            ui.virtualRanges.put(scId, VirtualRange{firstRow: frow, visibleCount: vis, overscan: ov})
+        } else if op == protocol_wire.UP_SPLIT_RESIZED {
+            let _id = rd.u32()
+            let _sz = rd.u16()
+        } else if op == protocol_wire.UP_GRID_EVENT {
+            let gid = rd.u32()
+            let kind = rd.u8()
+            let a = rd.i32()
+            let b = rd.u32()
+            append(mut &ui.gridEvents, GridEvent{gridId: gid, kind: kind, a: a, b: b})
+        } else if op == protocol_wire.UP_WINDOW_CLOSE_REQ {
+            let _wid = rd.u16()
+            ui.closeRequested = true
+        } else if op == protocol_wire.UP_OVERLAY_DISMISS {
+            let ovId = rd.u32()
+            let rsn = rd.u8()
+            append(mut &ui.dismissedOverlays, DismissEvent{overlayId: ovId, reason: rsn})
+        } else if op == protocol_wire.UP_PING {
+            let seq = rd.u32()
+            append(mut &ui.pendingPings, seq)
+        } else if op == protocol_wire.UP_INSPECT_DUMP {
+            let _seq = rd.u32()
+            let _st = rd.u8()
+            let _dmp = rd.str32()
+        } else {
+            break
+        }
+    }
+}
+
+fn drainRxFrames(ui: mut &Ui) {
+    while true {
+        let hdrOpt = protocol_wire.peekFrameHeader(&ui.rxBuf, ui.rxPos)
+        let hdr = match hdrOpt {
+            Some(h) { h }
+            None { break }
+        }
+        if hdr.magicVer != protocol_wire.FRAME_MAGIC_VER {
+            ui.isClosed = true
+            break
+        }
+        let needEnd = ui.rxPos + protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
+        if needEnd > len(ui.rxBuf) { break }
+        var rd = protocol_wire.newWireReader(&ui.rxBuf,
+                                             ui.rxPos + protocol_wire.FRAME_HEADER_BYTES, needEnd)
+        ui.rxPos = needEnd
+        decodeUpstreamFrame(ui, mut &rd, int(hdr.opCount))
+    }
+    if ui.rxPos >= len(ui.rxBuf) {
+        ui.rxBuf = []
+        ui.rxPos = 0
+    } else if ui.rxPos > 4096 {
+        var rem: []byte = []
+        for i in ui.rxPos..len(ui.rxBuf) { append(mut &rem, ui.rxBuf[i]) }
+        ui.rxBuf = rem
+        ui.rxPos = 0
+    }
+}
+
+pub fn (ui: mut &Ui) feedUpstreamBytes(bytes: &[byte]) {
+    for i in 0..len(bytes) {
+        append(mut &ui.rxBuf, bytes[i])
+    }
+    drainRxFrames(ui)
+}
+
+pub fn (ui: mut &Ui) pumpUpstream(timeoutMs: int): bool {
+    if !ui.hasConn || ui.isClosed || len(ui.conns) == 0 { return false }
+    var gotAny = false
+    var tmo = timeoutMs
+    while true {
+        let rr = ipc_client.ipcRead(mut &ui.conns[0], mut &ui.tmpRx, tmo)
+        tmo = 0
+        if rr.isOk() {
+            let n = rr.unwrapOr(0)
+            if n <= 0 { break }
+            gotAny = true
+            for i in 0..n {
+                append(mut &ui.rxBuf, ui.tmpRx[i])
+            }
+            drainRxFrames(ui)
+        } else {
+            let errMsg = rr.unwrapErr()
+            if !strings.contains(&errMsg, &"EAGAIN") && !strings.contains(&errMsg, &"timeout") {
+                ui.isClosed = true
+            }
+            break
+        }
+    }
+    return gotAny
+}
+
+pub fn (ui: mut &Ui) takeDownstreamBytes(): []byte {
+    var out: []byte = []
+    for fi in 0..len(ui.txOutbox) {
+        let fr = &ui.txOutbox[fi]
+        for bi in 0..len(fr) { append(mut &out, fr[bi]) }
+    }
+    ui.txOutbox = []
+    return out
+}
+
+// ── Event Queries ────────────────────────────────────────────────────────────
+
+pub fn (ui: &Ui) wasClicked(id: u32): bool {
+    for i in 0..len(ui.actions) {
+        if ui.actions[i].id == id && ui.actions[i].kind == protocol_wire.ACTION_CLICK {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (ui: &Ui) wasDblClicked(id: u32): bool {
+    for i in 0..len(ui.actions) {
+        if ui.actions[i].id == id && ui.actions[i].kind == protocol_wire.ACTION_DBLCLICK {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (ui: &Ui) wasRightClicked(id: u32): bool {
+    for i in 0..len(ui.actions) {
+        if ui.actions[i].id == id && ui.actions[i].kind == protocol_wire.ACTION_RIGHT_CLICK {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (ui: &Ui) wasSubmitted(id: u32): bool {
+    for i in 0..len(ui.actions) {
+        if ui.actions[i].id == id && ui.actions[i].kind == protocol_wire.ACTION_SUBMIT {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (ui: &Ui) wasOverlayDismissed(overlayId: u32): bool {
+    for i in 0..len(ui.dismissedOverlays) {
+        if ui.dismissedOverlays[i].overlayId == overlayId {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (ui: &Ui) pollInputChange(id: u32): Option[InputEvent] {
+    for i in 0..len(ui.inputChanges) {
+        if ui.inputChanges[i].id == id {
+            return Some(ui.inputChanges[i].clone())
+        }
+    }
+    return None
+}
+
+pub fn (ui: &Ui) virtualRange(scrollId: u32, defaultVisible: int, defaultOverscan: int): VirtualRange {
+    return match ui.virtualRanges.find(&scrollId) {
+        Some(vr) { vr }
+        None { VirtualRange{firstRow: 0, visibleCount: defaultVisible, overscan: defaultOverscan} }
+    }
+}
+
+pub fn (ui: &Ui) lastWidgetId(): u32 { return ui.lastId }
+
+// ── Retained Commands & Styles ───────────────────────────────────────────────
+
+pub fn (ui: mut &Ui) defineStyle(styleId: int, def: arena.StyleDef) {
+    append(mut &ui.pendingStyles, StyleEntry{id: styleId, def: def})
+}
+
+pub fn (ui: mut &Ui) setWindowTitle(title: &str) {
+    ui.pendingTitleSet = true
+    ui.pendingTitle = title.clone()
+}
+
+pub fn (ui: mut &Ui) bindShm(slot: int, byteLen: int, token: &str) {
+    append(mut &ui.pendingShmBinds, ShmBindReq{slot: slot, byteLen: byteLen, token: token.clone()})
+}
+
+pub fn (ui: mut &Ui) releaseShm(slot: int) {
+    append(mut &ui.pendingShmReleases, slot)
+}
+
+pub fn (ui: mut &Ui) gridSpawnPty(gridId: u32, cols: int, rows: int, cwd: &str, argv: &[]str) {
+    var cp: []str = []
+    for i in 0..len(argv) { append(mut &cp, argv[i].clone()) }
+    append(mut &ui.pendingPtySpawns, PtySpawnReq{
+        gridId: gridId, cols: cols, rows: rows, cwd: cwd.clone(), argv: cp
+    })
+}
+
+pub fn (ui: mut &Ui) gridWriteVt(gridId: u32, bytes: &[byte]) {
+    var cp: []byte = []
+    for i in 0..len(bytes) { append(mut &cp, bytes[i]) }
+    append(mut &ui.pendingPtyWrites, PtyWriteReq{gridId: gridId, bytes: cp})
+}
+
+// ── ID Scope Management & Node Recording ─────────────────────────────────────
+
+pub fn (ui: mut &Ui) beginFrame() {
+    ui.currNodes = []
+    ui.currIdxById = newFastMap[u32, int]()
+    ui.idStack = [IdScope{
+        nodeId: u32(0), seed: FNV_OFFSET_32, siblingOrd: 0, lastChildId: u32(0)
+    }]
+    ui.lastId = u32(0)
+}
+
+pub fn (ui: mut &Ui) pushId(salt: int) {
+    let top = ui.idStack[len(ui.idStack) - 1]
+    let nextSeed = fnv1aU32(top.seed, salt ^ top.siblingOrd)
+    ui.idStack[len(ui.idStack) - 1].siblingOrd += 1
+    append(mut &ui.idStack, IdScope{
+        nodeId: top.nodeId,
+        seed: nextSeed,
+        siblingOrd: 0,
+        lastChildId: top.lastChildId
+    })
+}
+
+pub fn (ui: mut &Ui) popId() {
+    if len(ui.idStack) > 1 {
+        let popped = ui.idStack[len(ui.idStack) - 1]
+        let _d = pop(mut &ui.idStack)
+        ui.idStack[len(ui.idStack) - 1].lastChildId = popped.lastChildId
+    }
+}
+
+fn allocWidgetId(ui: mut &Ui, callSiteTag: int, explicitKey: Option[int]): u32 {
+    let topIdx = len(ui.idStack) - 1
+    let top = ui.idStack[topIdx]
+    match explicitKey {
+        Some(k) { return fnv1aU64(top.seed, k) }
+        None {}
+    }
+    ui.idStack[topIdx].siblingOrd += 1
+    return fnv1aU32(top.seed, callSiteTag ^ ui.idStack[topIdx].siblingOrd)
+}
+
+fn appendNode(ui: mut &Ui, id: u32, kind: int, flags: int, styleId: int,
+              pad: u32, gap: int, sx: arena.AxisSpec, sy: arena.AxisSpec): int {
+    let topIdx = len(ui.idStack) - 1
+    let parId = ui.idStack[topIdx].nodeId
+    let prevId = ui.idStack[topIdx].lastChildId
+    ui.idStack[topIdx].lastChildId = id
+    ui.lastId = id
+
+    let idx = len(ui.currNodes)
+    append(mut &ui.currNodes, ClientNode{
+        id: id,
+        parentId: parId,
+        prevSibId: prevId,
+        kind: kind,
+        flags: flags,
+        styleId: styleId,
+        pad: pad,
+        gap: gap,
+        sizeX: sx,
+        sizeY: sy,
+        text: "",
+        textHash: u32(0),
+        totalItems: 0,
+        rowHPt: 20,
+        scrollToRow: -1,
+        hasScrollToRow: false,
+        ovAnchorId: u32(0),
+        ovPlacement: arena.OV_PLACE_AT_POINTER,
+        ovOffX: 0,
+        ovOffY: 0,
+        ovFlags: 0,
+        imgShmSlot: -1,
+        imgOffset: 0,
+        imgWPx: 0,
+        imgHPx: 0,
+        imgFmt: protocol_wire.IMG_FMT_RGBA8
+    })
+    ui.currIdxById.put(id, idx)
+    return idx
+}
+
+fn pushContainerScope(ui: mut &Ui, id: u32) {
+    append(mut &ui.idStack, IdScope{
+        nodeId: id,
+        seed: id,
+        siblingOrd: 0,
+        lastChildId: u32(0)
+    })
+}
+
+pub fn (ui: mut &Ui) endScope() {
+    if len(ui.idStack) > 1 {
+        let _d = pop(mut &ui.idStack)
+    }
+}
+
+// ── Immediate-Mode Widget Builders ───────────────────────────────────────────
+
+pub fn (ui: mut &Ui) beginBox(callTag: int, flags: int, styleId: int,
+                              pad: u32, gap: int, sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let _idx = appendNode(ui, id, arena.KIND_BOX, flags, styleId, pad, gap, sx, sy)
+    pushContainerScope(ui, id)
+    return id
+}
+
+pub fn (ui: mut &Ui) endBox() {
+    ui.endScope()
+}
+
+pub fn (ui: mut &Ui) beginRow(callTag: int, styleId: int, pad: u32, gap: int,
+                              sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    return ui.beginBox(callTag, 0, styleId, pad, gap, sx, sy)
+}
+
+pub fn (ui: mut &Ui) beginCol(callTag: int, styleId: int, pad: u32, gap: int,
+                              sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    return ui.beginBox(callTag, arena.NF_DIR_COL, styleId, pad, gap, sx, sy)
+}
+
+pub fn (ui: mut &Ui) spacer(callTag: int, sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let _idx = appendNode(ui, id, arena.KIND_BOX, 0, 0, u32(0), 0, sx, sy)
+    return id
+}
+
+pub fn (ui: mut &Ui) text(callTag: int, s: &str, styleId: int,
+                          sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let idx = appendNode(ui, id, arena.KIND_TEXT, 0, styleId, u32(0), 0, sx, sy)
+    ui.currNodes[idx].text = s.clone()
+    ui.currNodes[idx].textHash = hashStr32(s)
+    return id
+}
+
+pub fn (ui: mut &Ui) button(callTag: int, label: &str, styleId: int,
+                            pad: u32, sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = ui.beginBox(callTag, arena.NF_INTERACTIVE, styleId, pad, 0, sx, sy)
+    let _t = ui.text(1, label, styleId, arena.axisFit(), arena.axisFit())
+    ui.endBox()
+    ui.lastId = id
+    return id
+}
+
+pub fn (ui: mut &Ui) buttonClicked(callTag: int, label: &str, styleId: int,
+                                   pad: u32, sx: arena.AxisSpec, sy: arena.AxisSpec): bool {
+    let id = ui.button(callTag, label, styleId, pad, sx, sy)
+    return ui.wasClicked(id)
+}
+
+pub fn (ui: mut &Ui) input(callTag: int, val: &str, styleId: int,
+                           pad: u32, sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let idx = appendNode(ui, id, arena.KIND_INPUT, arena.NF_INTERACTIVE, styleId, pad, 0, sx, sy)
+    ui.currNodes[idx].text = val.clone()
+    ui.currNodes[idx].textHash = hashStr32(val)
+    return id
+}
+
+pub fn (ui: mut &Ui) beginScroll(callTag: int, styleId: int, pad: u32, gap: int,
+                                 sx: arena.AxisSpec, sy: arena.AxisSpec,
+                                 totalItems: int, rowHPt: int, scrollToRow: int): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let idx = appendNode(ui, id, arena.KIND_SCROLL, arena.NF_DIR_COL | arena.NF_CLIP_CHILDREN,
+                          styleId, pad, gap, sx, sy)
+    ui.currNodes[idx].totalItems = totalItems
+    ui.currNodes[idx].rowHPt = rowHPt
+    if scrollToRow >= 0 {
+        ui.currNodes[idx].scrollToRow = scrollToRow
+        ui.currNodes[idx].hasScrollToRow = true
+    }
+    pushContainerScope(ui, id)
+    return id
+}
+
+pub fn (ui: mut &Ui) endScroll() {
+    ui.endScope()
+}
+
+pub fn (ui: mut &Ui) beginKeyedRow(domainKey: int, flags: int, styleId: int,
+                                   pad: u32, gap: int, sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = allocWidgetId(ui, 0, Some(domainKey))
+    let _idx = appendNode(ui, id, arena.KIND_BOX, flags, styleId, pad, gap, sx, sy)
+    pushContainerScope(ui, id)
+    return id
+}
+
+pub fn (ui: mut &Ui) endKeyedRow() {
+    ui.endScope()
+}
+
+pub fn (ui: mut &Ui) beginOverlay(callTag: int, styleId: int, pad: u32, gap: int,
+                                  sx: arena.AxisSpec, sy: arena.AxisSpec,
+                                  anchorId: u32, placement: int, offX: int, offY: int, ovFlags: int): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let idx = appendNode(ui, id, arena.KIND_OVERLAY, arena.NF_DIR_COL, styleId, pad, gap, sx, sy)
+    ui.currNodes[idx].ovAnchorId = anchorId
+    ui.currNodes[idx].ovPlacement = placement
+    ui.currNodes[idx].ovOffX = offX
+    ui.currNodes[idx].ovOffY = offY
+    ui.currNodes[idx].ovFlags = ovFlags
+    pushContainerScope(ui, id)
+    return id
+}
+
+pub fn (ui: mut &Ui) endOverlay() {
+    ui.endScope()
+}
+
+pub fn (ui: mut &Ui) beginModal(callTag: int, styleId: int, pad: u32, gap: int,
+                                sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let modalFlags = arena.OF_MODAL_BLOCK | arena.OF_TRAP_FOCUS | arena.OF_AUTO_FOCUS | arena.OF_DISMISS_ESC
+    return ui.beginOverlay(callTag, styleId, pad, gap, sx, sy,
+                           u32(0), arena.OV_PLACE_CENTER, 0, 0, modalFlags)
+}
+
+pub fn (ui: mut &Ui) endModal() {
+    ui.endOverlay()
+}
+
+pub fn (ui: mut &Ui) image(callTag: int, shmSlot: int, byteOff: int, wPx: int, hPx: int, fmt: int,
+                           styleId: int, sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let idx = appendNode(ui, id, arena.KIND_IMAGE, 0, styleId, u32(0), 0, sx, sy)
+    ui.currNodes[idx].imgShmSlot = shmSlot
+    ui.currNodes[idx].imgOffset = byteOff
+    ui.currNodes[idx].imgWPx = wPx
+    ui.currNodes[idx].imgHPx = hPx
+    ui.currNodes[idx].imgFmt = fmt
+    return id
+}
+
+pub fn (ui: mut &Ui) grid(callTag: int, styleId: int, sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let _idx = appendNode(ui, id, arena.KIND_GRID, arena.NF_INTERACTIVE, styleId, u32(0), 0, sx, sy)
+    return id
+}
+
+// ── Double-Buffered Linear Diff & Commit ─────────────────────────────────────
+
+fn emitNodePayloadsOnMount(ww: mut &protocol_wire.WireWriter, n: &ClientNode) {
+    if n.kind == arena.KIND_TEXT || n.kind == arena.KIND_INPUT {
+        if len(n.text) > 0 || n.kind == arena.KIND_TEXT {
+            ww.opPatchText(n.id, &n.text)
+        }
+    } else if n.kind == arena.KIND_SCROLL {
+        let srow = if n.hasScrollToRow { n.scrollToRow } else { -1 }
+        ww.opPatchScroll(n.id, n.totalItems, n.rowHPt, srow)
+    } else if n.kind == arena.KIND_OVERLAY {
+        ww.opPatchOverlay(n.id, n.ovAnchorId, n.ovPlacement, n.ovOffX, n.ovOffY, n.ovFlags)
+    } else if n.kind == arena.KIND_IMAGE {
+        if n.imgShmSlot >= 0 {
+            ww.opPatchImage(n.id, n.imgShmSlot, n.imgOffset, n.imgWPx, n.imgHPx, n.imgFmt)
+        }
+    }
+}
+
+pub fn (ui: mut &Ui) commitFrame(): bool {
+    var ww = protocol_wire.newWireWriter()
+
+    for si in 0..len(ui.pendingStyles) {
+        let st = &ui.pendingStyles[si]
+        ww.opDefineStyle(st.id, st.def)
+    }
+    ui.pendingStyles = []
+
+    for bi in 0..len(ui.pendingShmBinds) {
+        let sb = &ui.pendingShmBinds[bi]
+        ww.opBindShm(sb.slot, sb.byteLen, &sb.token)
+    }
+    ui.pendingShmBinds = []
+
+    if ui.pendingTitleSet {
+        ww.opCount += 1
+        ww.u8(protocol_wire.OP_PATCH_WINDOW)
+        ww.u16(1)
+        ww.u8(1)
+        ww.str16(&ui.pendingTitle)
+        ui.pendingTitleSet = false
+    }
+
+    // 1) Unmounts: emit for prev nodes whose ID is absent in curr,
+    //    skipping children whose parent is also absent (subtree pruned by parent unmount).
+    for pi in 0..len(ui.prevNodes) {
+        let old = &ui.prevNodes[pi]
+        if ui.currIdxById.find(&old.id).isNone() {
+            let parAlive = old.parentId == u32(0) || ui.currIdxById.find(&old.parentId).isSome()
+            if parAlive {
+                ww.opUnmount(old.id)
+                let _rm = ui.hostInputHash.remove(&old.id)
+            }
+        }
+    }
+
+    // 2) Mounts, Moves & Masked Patches in pre-order (parents precede children).
+    for ci in 0..len(ui.currNodes) {
+        let n = &ui.currNodes[ci]
+        match ui.prevIdxById.find(&n.id) {
+            None {
+                ww.opMount(n.id, n.parentId, n.prevSibId, n.kind, n.flags, n.styleId,
+                           n.pad, n.gap, n.sizeX, n.sizeY)
+                emitNodePayloadsOnMount(mut &ww, n)
+            }
+            Some(oldIdx) {
+                let old = &ui.prevNodes[oldIdx]
+                if old.kind != n.kind {
+                    ww.opUnmount(n.id)
+                    ww.opMount(n.id, n.parentId, n.prevSibId, n.kind, n.flags, n.styleId,
+                               n.pad, n.gap, n.sizeX, n.sizeY)
+                    emitNodePayloadsOnMount(mut &ww, n)
+                } else {
+                    if old.parentId != n.parentId || old.prevSibId != n.prevSibId {
+                        ww.opMove(n.id, n.parentId, n.prevSibId)
+                    }
+                    var mask = 0
+                    if n.styleId != old.styleId { mask = mask | arena.PB_STYLE }
+                    if n.flags != old.flags { mask = mask | arena.PB_FLAGS }
+                    if n.pad != old.pad { mask = mask | arena.PB_PAD }
+                    if n.gap != old.gap { mask = mask | arena.PB_GAP }
+                    if !axisEq(n.sizeX, old.sizeX) { mask = mask | arena.PB_SIZEX }
+                    if !axisEq(n.sizeY, old.sizeY) { mask = mask | arena.PB_SIZEY }
+                    if mask != 0 {
+                        ww.opPatchBox(n.id, mask, n.styleId, n.flags, n.pad, n.gap, n.sizeX, n.sizeY)
+                    }
+
+                    if n.kind == arena.KIND_TEXT {
+                        if n.textHash != old.textHash || n.text != old.text {
+                            ww.opPatchText(n.id, &n.text)
+                        }
+                    } else if n.kind == arena.KIND_INPUT {
+                        if n.textHash != old.textHash || n.text != old.text {
+                            let echoedByHost = match ui.hostInputHash.find(&n.id) {
+                                Some(hh) { hh == n.textHash }
+                                None { false }
+                            }
+                            if !echoedByHost {
+                                let _rm = ui.hostInputHash.remove(&n.id)
+                                ww.opPatchText(n.id, &n.text)
+                            }
+                        }
+                    } else if n.kind == arena.KIND_SCROLL {
+                        if n.hasScrollToRow || n.totalItems != old.totalItems || n.rowHPt != old.rowHPt {
+                            let srow = if n.hasScrollToRow { n.scrollToRow } else { -1 }
+                            ww.opPatchScroll(n.id, n.totalItems, n.rowHPt, srow)
+                        }
+                    } else if n.kind == arena.KIND_OVERLAY {
+                        if n.ovAnchorId != old.ovAnchorId || n.ovPlacement != old.ovPlacement ||
+                           n.ovOffX != old.ovOffX || n.ovOffY != old.ovOffY || n.ovFlags != old.ovFlags {
+                            ww.opPatchOverlay(n.id, n.ovAnchorId, n.ovPlacement, n.ovOffX, n.ovOffY, n.ovFlags)
+                        }
+                    } else if n.kind == arena.KIND_IMAGE {
+                        if n.imgShmSlot >= 0 && (n.imgShmSlot != old.imgShmSlot ||
+                                                  n.imgOffset != old.imgOffset ||
+                                                  n.imgWPx != old.imgWPx ||
+                                                  n.imgHPx != old.imgHPx ||
+                                                  n.imgFmt != old.imgFmt) {
+                            ww.opPatchImage(n.id, n.imgShmSlot, n.imgOffset, n.imgWPx, n.imgHPx, n.imgFmt)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ri in 0..len(ui.pendingShmReleases) {
+        ww.opReleaseShm(ui.pendingShmReleases[ri])
+    }
+    ui.pendingShmReleases = []
+
+    for gi in 0..len(ui.pendingPtySpawns) {
+        let ps = &ui.pendingPtySpawns[gi]
+        ww.opGridSpawnPty(ps.gridId, ps.cols, ps.rows, &ps.cwd, &ps.argv)
+    }
+    ui.pendingPtySpawns = []
+
+    for wi in 0..len(ui.pendingPtyWrites) {
+        let pw = &ui.pendingPtyWrites[wi]
+        ww.opGridWriteVt(pw.gridId, &pw.bytes)
+    }
+    ui.pendingPtyWrites = []
+
+    for pi in 0..len(ui.pendingPings) {
+        ww.opPong(ui.pendingPings[pi])
+    }
+    ui.pendingPings = []
+
+    ui.prevNodes = []
+    ui.prevIdxById = newFastMap[u32, int]()
+    for i in 0..len(ui.currNodes) {
+        let cn = ui.currNodes[i].clone()
+        let id = cn.id
+        append(mut &ui.prevNodes, cn)
+        ui.prevIdxById.put(id, i)
+    }
+    ui.currNodes = []
+    ui.currIdxById = newFastMap[u32, int]()
+
+    if ww.opCount == 0 { return true }
+    let frame = ww.finishFrame()
+    if ui.hasConn {
+        if ui.isClosed || len(ui.conns) == 0 { return false }
+        let wr = ipc_client.ipcWriteAll(mut &ui.conns[0], &frame)
+        if wr.isErr() {
+            ui.isClosed = true
+            return false
+        }
+    } else {
+        append(mut &ui.txOutbox, frame)
+    }
+    return true
+}
