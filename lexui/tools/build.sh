@@ -21,7 +21,9 @@ mkdir -p lexui/out
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tests/phase5_live_app.lxl -O -o lexui/out/phase5_live_app
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/tests/phase5_live_app.lxl --target win64 -O -o lexui/out/phase5_live_app.exe
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/apps/lexui_workbench.lxl -O -o lexui/out/lexui_workbench
+./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/apps/lexui_htop.lxl -O -o lexui/out/lexui_htop
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/apps/lexui_workbench.lxl --target win64 -O -o lexui/out/lexui_workbench.exe
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/phase6_workbench_headless.lxl -O -o lexui/out/phase6_workbench_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec04_grid_headless.lxl -O -o lexui/out/spec04_grid_headless
+./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/htop_ui_headless.lxl -O -o lexui/out/htop_ui_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/tests/phase3_win64_smoke.lxl --target win64 -O -o lexui/out/phase3_win64_smoke.exe
