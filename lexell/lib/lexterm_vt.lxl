@@ -63,6 +63,7 @@
 //   scrollback lines are padded or truncated to the new width.
 // - No graphics: DCS and APC payloads (Kitty graphics, sixel) are discarded.
 // - Erased cells take the default attribute, not the current background.
+import "base64"
 import "strings"
 import "unicode_width"
 
@@ -113,6 +114,30 @@ pub type Sizing = value record {
     pub alive: bool
 }
 
+// An OSC 8 hyperlink target stored in the terminal's link pool.
+pub type Link = value record {
+    pub id: str
+    pub uri: str
+}
+
+// A clipboard operation queued by OSC 52. When query is true, the caller
+// should reply on the PTY with the current clipboard contents encoded as
+// "\x1b]52;<selection>;<base64><st>".
+pub type ClipReq = value record {
+    pub selection: str
+    pub data: str
+    pub query: bool
+    pub st: str
+}
+
+// An OSC 133 shell-integration mark recorded by the terminal.
+pub type PromptMark = value record {
+    pub kind: byte
+    pub line: int
+    pub col: int
+    pub code: int
+}
+
 pub type Attr = value record { pub fg: int; pub bg: int; pub ul: int; pub flags: int; pub ulStyle: int }
 
 // One column of the grid. width is the display width of cp: 1, 2 for a wide
@@ -125,7 +150,9 @@ pub type Attr = value record { pub fg: int; pub bg: int; pub ul: int; pub flags:
 // cell, and the negated id on the other cells the block occupies. This makes
 // a scaled OSC 66 run a real grid object: it scrolls, is overwritten/erased
 // by normal cell operations, and copies as one string from its head cell.
-pub type Cell = value record { pub cp: int; pub attr: Attr; pub width: int; pub cluster: int; pub run: int }
+// link is 0 for normal text, or a 1-based index into the term's link pool for
+// OSC 8 hyperlinks.
+pub type Cell = value record { pub cp: int; pub attr: Attr; pub width: int; pub cluster: int; pub run: int; pub link: int }
 
 pub type Term = record {
     pub cols: int
@@ -150,6 +177,7 @@ pub type Term = record {
     curParam: int
     atGroupStart: bool
     csiPrivate: byte
+    csiInter: byte
     escChar: byte
 
     // ---------------------------------------------------------- UTF-8
@@ -161,11 +189,19 @@ pub type Term = record {
     // ---------------------------------------------------------- OSC
     osc: str
     oscOverflow: bool
+    oscTerm: str
     apc: str
     apcOverflow: bool
     apcs: []Apc
     notifs: []str
     sizings: []Sizing
+    clips: []ClipReq
+    links: []Link
+    curLink: int
+    pointer: str
+    pointerStack: []str
+    prompts: []PromptMark
+    lastExitCode: int
     // Every OSC 66 run ever placed, indexed by Cell.run - 1. Entries are
     // never removed while the term lives, so scrollback cells keep resolving;
     // alive is false once a cell of the run is overwritten or erased.
@@ -184,12 +220,27 @@ pub type Term = record {
     lnm: bool
     cursorKeysApp: bool
     bracketedPaste: bool
+    focusEvents: bool
+    syncOutput: bool
+    attBlink: bool
     mouseMode: int
     mouseEncoding: int
     keyFlags: int
     keyStack: []int
     altKeyFlags: int
     altKeyStack: []int
+
+    // ---------------------------------------------------------- colors & metrics
+    baseFg: int
+    baseBg: int
+    baseCursor: int
+    basePalette: []int
+    dynFg: int
+    dynBg: int
+    dynCursor: int
+    dynPalette: []int
+    cellW: int
+    cellH: int
 
     // ---------------------------------------------------------- margins
     topMargin: int
@@ -282,8 +333,13 @@ fn blankAttr(): Attr {
     return Attr{fg: DEFAULT_FG, bg: DEFAULT_BG, ul: -1, flags: 0, ulStyle: 0}
 }
 
+const ANSI_BASE16: []int = [
+    0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
+    0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+]
+
 fn blankCell(): Cell {
-    return Cell{cp: 32, attr: blankAttr(), width: 1, cluster: 0, run: 0}
+    return Cell{cp: 32, attr: blankAttr(), width: 1, cluster: 0, run: 0, link: 0}
 }
 
 // The pool with only its empty entry, for a term that has no clusters yet.
@@ -328,6 +384,7 @@ pub fn newTerm(cols: int, rows: int): Term {
         curParam: 0,
         atGroupStart: true,
         csiPrivate: byte(0),
+        csiInter: byte(0),
         escChar: byte(0),
         u8Need: 0,
         u8Rune: 0,
@@ -335,11 +392,19 @@ pub fn newTerm(cols: int, rows: int): Term {
         u8Hi: 0xBF,
         osc: "",
         oscOverflow: false,
+        oscTerm: "\x1b\\",
         apc: "",
         apcOverflow: false,
         apcs: [],
         notifs: [],
         sizings: [],
+        clips: [],
+        links: [],
+        curLink: 0,
+        pointer: "",
+        pointerStack: [],
+        prompts: [],
+        lastExitCode: 0,
         runs: [],
         scrollTotal: 0,
         g0Dec: false,
@@ -351,12 +416,28 @@ pub fn newTerm(cols: int, rows: int): Term {
         lnm: false,
         cursorKeysApp: false,
         bracketedPaste: false,
+        focusEvents: false,
+        syncOutput: false,
+        attBlink: false,
         mouseMode: 0,
         mouseEncoding: 0,
         keyFlags: 0,
         keyStack: [],
         altKeyFlags: 0,
         altKeyStack: [],
+        baseFg: 0xcdd6f4,
+        baseBg: 0x1e1e2e,
+        baseCursor: 0xf5e0dc,
+        basePalette: [
+            0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
+            0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+        ],
+        dynFg: -1,
+        dynBg: -1,
+        dynCursor: -1,
+        dynPalette: array(256, -1),
+        cellW: 0,
+        cellH: 0,
         topMargin: 0,
         bottomMargin: nr - 1,
         savedX: 0,
@@ -506,6 +587,21 @@ pub fn (t: mut &Term) takeSizings(): []Sizing {
     return out
 }
 
+// Drain queued OSC 52 clipboard requests since the last call.
+pub fn (t: mut &Term) takeClipboard(): []ClipReq {
+    let out = t.clips.clone()
+    t.clips = []
+    return out
+}
+
+// True once if BEL (0x07) was received since the last call.
+pub fn (t: mut &Term) takeBell(): bool {
+    let v = t.bell
+    t.bell = false
+    return v
+}
+
+// Drain queued OSC 99 notifications.
 pub fn (t: mut &Term) takeNotifications(): []str {
     let out = t.notifs.clone()
     t.notifs = []
@@ -631,9 +727,97 @@ pub fn (t: &Term) mouseMode(): int {
     return t.mouseMode
 }
 
-// The mouse coordinate encoding: 0 off, or ?1006 (SGR) / ?1015 (urxvt).
+// The mouse coordinate encoding: 0 off, or ?1006 (SGR), ?1015 (urxvt), ?1016 (SGR pixels).
 pub fn (t: &Term) mouseEncoding(): int {
     return t.mouseEncoding
+}
+
+// True when DEC ?1004 focus in/out reporting is enabled.
+pub fn (t: &Term) focusReporting(): bool {
+    return t.focusEvents
+}
+
+// True when DEC ?2026 synchronized output buffering is active.
+pub fn (t: &Term) syncActive(): bool {
+    return t.syncOutput
+}
+
+// True when the active cursor should blink (?12 or odd DECSCUSR shape 1/3/5).
+pub fn (t: &Term) cursorBlinking(): bool {
+    if t.cursorShape == 1 || t.cursorShape == 3 || t.cursorShape == 5 { return true }
+    if t.cursorShape == 2 || t.cursorShape == 4 || t.cursorShape == 6 { return false }
+    return t.attBlink
+}
+
+// Current OSC 22 mouse pointer shape name ("" for default).
+pub fn (t: &Term) pointerShape(): &str {
+    return &t.pointer
+}
+
+// Record the window's pixel cell metrics for CSI 14 t / CSI 16 t queries.
+pub fn (t: mut &Term) setCellSize(w: int, h: int) {
+    t.cellW = if w > 0 { w } else { 0 }
+    t.cellH = if h > 0 { h } else { 0 }
+}
+
+// Update the configured base theme colors and ANSI-16 palette (0xRRGGBB).
+pub fn (t: mut &Term) setThemeColors(fg: int, bg: int, cursor: int, pal16: &[]int) {
+    t.baseFg = fg & 0xFFFFFF
+    t.baseBg = bg & 0xFFFFFF
+    t.baseCursor = cursor & 0xFFFFFF
+    var i = 0
+    while i < 16 {
+        t.basePalette[i] = if i < len(pal16) { pal16[i] & 0xFFFFFF } else { ANSI_BASE16[i] }
+        i += 1
+    }
+}
+
+// Effective default foreground color (0xRRGGBB), including OSC 10 overrides.
+pub fn (t: &Term) fgColor(): int {
+    return if t.dynFg >= 0 { t.dynFg } else { t.baseFg }
+}
+
+// Effective default background color (0xRRGGBB), including OSC 11 overrides.
+pub fn (t: &Term) bgColor(): int {
+    return if t.dynBg >= 0 { t.dynBg } else { t.baseBg }
+}
+
+// Effective cursor color (0xRRGGBB), including OSC 12 overrides.
+pub fn (t: &Term) cursorColor(): int {
+    return if t.dynCursor >= 0 { t.dynCursor } else { t.baseCursor }
+}
+
+// Effective color (0xRRGGBB) for palette index 0..255, including OSC 4 overrides.
+pub fn (t: &Term) paletteColor(i: int): int {
+    if i < 0 || i >= 256 { return t.fgColor() }
+    if t.dynPalette[i] >= 0 { return t.dynPalette[i] }
+    return defaultPaletteColor(i, &t.basePalette)
+}
+
+// The OSC 8 link URI for a 1-based link pool id ("" if 0 or out of range).
+pub fn (t: &Term) linkUri(id: int): &str {
+    if id < 1 || id > len(t.links) { return "" }
+    return &t.links[id - 1].uri
+}
+
+// The OSC 8 link URI at grid coordinates (x, y) on the live screen.
+pub fn (t: &Term) cellLinkUri(x: int, y: int): &str {
+    return t.linkUri(t.cell(x, y).link)
+}
+
+// The OSC 8 link URI at visible coordinates (x, y), following scrollback.
+pub fn (t: &Term) viewCellLinkUri(x: int, y: int): &str {
+    return t.linkUri(t.viewCell(x, y).link)
+}
+
+// Recorded OSC 133 prompt marks (command line anchors and exit codes).
+pub fn (t: &Term) promptMarks(): &[]PromptMark {
+    return &t.prompts
+}
+
+// Last exit code reported by OSC 133;D;<code>.
+pub fn (t: &Term) lastCommandExit(): int {
+    return t.lastExitCode
 }
 
 pub fn (t: &Term) bracketedPaste(): bool {
@@ -653,6 +837,7 @@ pub fn (t: mut &Term) feed(bytes: &[byte]) {
 fn (t: mut &Term) feedByte(b: byte) {
     if t.state == ST_OSC {
         if b == '\x07' {
+            t.oscTerm = "\x07"
             t.finishOsc()
         } else if b == '\x1b' {
             t.state = ST_OSC_ESC
@@ -667,6 +852,7 @@ fn (t: mut &Term) feedByte(b: byte) {
     }
     if t.state == ST_OSC_ESC {
         if b == '\\' {
+            t.oscTerm = "\x1b\\"
             t.finishOsc()
         } else {
             // an ESC that is not ST aborts the OSC and starts a new sequence
@@ -868,9 +1054,9 @@ fn (t: mut &Term) printRune(r: int) {
     // clear both halves of a wide rune the rune is about to overwrite
     t.blankAt(t.cursorX, t.cursorY)
     if w == 2 { t.blankAt(t.cursorX + 1, t.cursorY) }
-    t.putCell(t.cursorX, t.cursorY, Cell{cp: cp, attr: t.attr, width: w, cluster: 0, run: 0})
+    t.putCell(t.cursorX, t.cursorY, Cell{cp: cp, attr: t.attr, width: w, cluster: 0, run: 0, link: t.curLink})
     if w == 2 {
-        t.putCell(t.cursorX + 1, t.cursorY, Cell{cp: 0, attr: t.attr, width: 0, cluster: 0, run: 0})
+        t.putCell(t.cursorX + 1, t.cursorY, Cell{cp: 0, attr: t.attr, width: 0, cluster: 0, run: 0, link: t.curLink})
     }
     t.lastPrintable = cp
     t.dirty = true
@@ -962,6 +1148,7 @@ fn (t: mut &Term) attachJoin(cp: int, w: int): bool {
             t.cells[ni] = blankCell()
             t.cells[ni].width = 0
             t.cells[ni].cp = 0
+            t.cells[ni].link = c.link
         }
     }
     t.cursorX = x + nw
@@ -1033,14 +1220,14 @@ fn (t: mut &Term) eraseCellAt(x: int, y: int) {
     let i = y * t.cols + x
     let c = t.cells[i]
     if c.run != 0 { t.invalidateRun(runId(c)) }
-    t.cells[i] = Cell{cp: 32, attr: t.eraseAttr(), width: 1, cluster: 0, run: 0}
+    t.cells[i] = Cell{cp: 32, attr: t.eraseAttr(), width: 1, cluster: 0, run: 0, link: 0}
     if c.width == 0 && x > 0 {
         let pi = i - 1
-        if t.cells[pi].width == 2 { t.cells[pi] = Cell{cp: 32, attr: t.eraseAttr(), width: 1, cluster: 0, run: 0} }
+        if t.cells[pi].width == 2 { t.cells[pi] = Cell{cp: 32, attr: t.eraseAttr(), width: 1, cluster: 0, run: 0, link: 0} }
     }
     if c.width == 2 && x + 1 < t.cols {
         let ni = i + 1
-        if t.cells[ni].width == 0 { t.cells[ni] = Cell{cp: 32, attr: t.eraseAttr(), width: 1, cluster: 0, run: 0} }
+        if t.cells[ni].width == 0 { t.cells[ni] = Cell{cp: 32, attr: t.eraseAttr(), width: 1, cluster: 0, run: 0, link: 0} }
     }
 }
 
@@ -1715,18 +1902,25 @@ fn (t: mut &Term) setPrivateMode(n: int, on: bool) {
     } else if n == 7 {
         t.autowrap = on
         if !on { t.pendingWrap = false }
+    } else if n == 12 {
+        t.attBlink = on
     } else if n == 47 || n == 1047 {
         if on { t.enterAlt(false) } else { t.leaveAlt(false) }
     } else if n == 1049 {
         if on { t.enterAlt(true) } else { t.leaveAlt(true) }
     } else if n == 2004 {
         t.bracketedPaste = on
+    } else if n == 1004 {
+        t.focusEvents = on
+    } else if n == 2026 {
+        t.syncOutput = on
+        if !on { t.dirty = true }
     } else if n == 1000 || n == 1002 || n == 1003 {
         t.mouseMode = if on { n } else { 0 }
-    } else if n == 1006 || n == 1015 {
+    } else if n == 1006 || n == 1015 || n == 1016 {
         t.mouseEncoding = if on { n } else { 0 }
     }
-    // ?12, ?1004, ?1005, ?1010-?1016, ?2026, ... accepted and ignored
+    // ?1005, ?1010-?1014, ... accepted and ignored
 }
 
 fn (t: mut &Term) setPrivateModes(on: bool) {
@@ -1841,12 +2035,23 @@ fn (t: mut &Term) fullReset() {
     t.lnm = false
     t.cursorKeysApp = false
     t.bracketedPaste = false
+    t.focusEvents = false
+    t.syncOutput = false
+    t.attBlink = false
     t.mouseMode = 0
     t.mouseEncoding = 0
     t.keyFlags = 0
     t.keyStack = []
     t.altKeyFlags = 0
     t.altKeyStack = []
+    t.curLink = 0
+    t.pointer = ""
+    t.pointerStack = []
+    t.clips = []
+    t.dynFg = -1
+    t.dynBg = -1
+    t.dynCursor = -1
+    for di in 0..len(t.dynPalette) { t.dynPalette[di] = -1 }
     // the stored scrollback lines survive a reset; the view returns to the bottom
     t.sbOff = 0
     t.g0Dec = false
@@ -1874,7 +2079,7 @@ fn (t: mut &Term) alignmentTest() {
     while y < t.rows {
         var x = 0
         while x < t.cols {
-            t.cells[y * t.cols + x] = Cell{cp: 69, attr: t.attr, width: 1, cluster: 0, run: 0}
+            t.cells[y * t.cols + x] = Cell{cp: 69, attr: t.attr, width: 1, cluster: 0, run: 0, link: 0}
             x += 1
         }
         y += 1
@@ -2094,6 +2299,7 @@ fn (t: mut &Term) csiStart() {
     t.curParam = 0
     t.atGroupStart = true
     t.csiPrivate = byte(0)
+    t.csiInter = byte(0)
 }
 
 fn (t: mut &Term) csiByte(b: byte) {
@@ -2122,7 +2328,10 @@ fn (t: mut &Term) csiByte(b: byte) {
             return
         }
     }
-    if v >= 0x20 && v <= 0x2F { return }   // intermediates (e.g. the space in CSI ! p)
+    if v >= 0x20 && v <= 0x2F {
+        if t.csiInter == byte(0) { t.csiInter = b }
+        return
+    }
     if v >= 0x40 && v <= 0x7E {
         append(mut &t.params, t.curParam)
         append(mut &t.subs, !t.atGroupStart)
@@ -2138,8 +2347,9 @@ fn (t: mut &Term) csiFinal(f: byte) {
     }
     if t.csiPrivate == '>' {
         if f == 'u' { t.pushKeyFlags() }
-        // DA2 is the one ">" query with a reply
+        // DA2 and XTVERSION are the ">" queries with replies
         else if f == 'c' { t.reply += "\x1b[>0;276;0c" }
+        else if f == 'q' && t.param(0, 0) == 0 { t.reply += "\x1bP>|lexterm 0.2.0\x1b\\" }
         return
     }
     if t.csiPrivate == '<' {
@@ -2151,6 +2361,10 @@ fn (t: mut &Term) csiFinal(f: byte) {
         return
     }
     if t.csiPrivate == '!' { return }
+    if t.csiInter == '$' && f == 'p' {
+        t.reportAnsiMode(t.param(0, 0))
+        return
+    }
     if f == 'A' {
         t.cursorUp(t.param(0, 1))
     } else if f == 'B' {
@@ -2207,7 +2421,7 @@ fn (t: mut &Term) csiFinal(f: byte) {
         t.dsr()
     } else if f == 'c' {
         t.reply += "\x1b[?1;2c"
-    } else if f == 'q' {
+    } else if f == 'q' && (t.csiInter == ' ' || t.csiInter == byte(0)) {
         t.setCursorShape()
     } else if f == 't' {
         t.windowOps()
@@ -2220,6 +2434,10 @@ fn (t: mut &Term) csiFinal(f: byte) {
 }
 
 fn (t: mut &Term) csiPrivateFinal(f: byte) {
+    if t.csiInter == '$' && f == 'p' {
+        t.reportDecMode(t.param(0, 0))
+        return
+    }
     if f == 'h' {
         t.setPrivateModes(true)
     } else if f == 'l' {
@@ -2237,6 +2455,29 @@ fn (t: mut &Term) csiPrivateFinal(f: byte) {
     } else if f == 'q' {
         t.setCursorShape()
     }
+}
+
+fn (t: mut &Term) reportAnsiMode(m: int) {
+    var ps = 0
+    if m == 4 { ps = if t.insertMode { 1 } else { 2 } }
+    else if m == 20 { ps = if t.lnm { 1 } else { 2 } }
+    t.reply += "\x1b[" + m.toStr() + ";" + ps.toStr() + "$y"
+}
+
+fn (t: mut &Term) reportDecMode(m: int) {
+    var ps = 0
+    if m == 1 { ps = if t.cursorKeysApp { 1 } else { 2 } }
+    else if m == 6 { ps = if t.origin { 1 } else { 2 } }
+    else if m == 7 { ps = if t.autowrap { 1 } else { 2 } }
+    else if m == 12 { ps = if t.attBlink { 1 } else { 2 } }
+    else if m == 25 { ps = if t.cursorVisible { 1 } else { 2 } }
+    else if m == 47 || m == 1047 || m == 1049 { ps = if t.inAlt { 1 } else { 2 } }
+    else if m == 1000 || m == 1002 || m == 1003 { ps = if t.mouseMode == m { 1 } else { 2 } }
+    else if m == 1004 { ps = if t.focusEvents { 1 } else { 2 } }
+    else if m == 1006 || m == 1015 || m == 1016 { ps = if t.mouseEncoding == m { 1 } else { 2 } }
+    else if m == 2004 { ps = if t.bracketedPaste { 1 } else { 2 } }
+    else if m == 2026 { ps = if t.syncOutput { 1 } else { 2 } }
+    t.reply += "\x1b[?" + m.toStr() + ";" + ps.toStr() + "$y"
 }
 
 fn (t: mut &Term) dsr() {
@@ -2263,14 +2504,17 @@ fn (t: mut &Term) cpr(question: bool) {
 
 fn (t: mut &Term) windowOps() {
     let op = t.param(0, 0)
-    if op == 18 {
+    if op == 14 && t.cellW > 0 && t.cellH > 0 {
+        t.reply += "\x1b[4;" + (t.rows * t.cellH).toStr() + ";" + (t.cols * t.cellW).toStr() + "t"
+    } else if op == 16 && t.cellW > 0 && t.cellH > 0 {
+        t.reply += "\x1b[6;" + t.cellH.toStr() + ";" + t.cellW.toStr() + "t"
+    } else if op == 18 {
         t.reply += "\x1b[8;"
         t.reply.addInt(t.rows)
         t.reply.addByte(';')
         t.reply.addInt(t.cols)
         t.reply.addByte('t')
     }
-    // 14 (pixels) and 16 (cell size) have no answer without pixel metrics
 }
 
 fn (t: mut &Term) setCursorShape() {
@@ -2361,6 +2605,114 @@ fn percentDecode(raw: &str): str {
     return out
 }
 
+fn defaultPaletteColor(i: int, base16: &[]int): int {
+    if i < 16 {
+        if i < len(base16) { return base16[i] }
+        return ANSI_BASE16[i]
+    }
+    if i < 232 {
+        let n = i - 16
+        let r = n / 36
+        let g = (n / 6) % 6
+        let b = n % 6
+        let lv = [0, 95, 135, 175, 215, 255]
+        return (lv[r] << 16) | (lv[g] << 8) | lv[b]
+    }
+    if i < 256 {
+        let g = 8 + (i - 232) * 10
+        return (g << 16) | (g << 8) | g
+    }
+    return 0xcdd6f4
+}
+
+fn hexDigitLower(v: int): byte {
+    return byte(if v < 10 { 0x30 + v } else { 0x61 + (v - 10) })
+}
+
+fn formatHex4Byte(out: mut &str, v: int) {
+    let b = v & 255
+    let hi = hexDigitLower((b >> 4) & 15)
+    let lo = hexDigitLower(b & 15)
+    out.addByte(hi)
+    out.addByte(lo)
+    out.addByte(hi)
+    out.addByte(lo)
+}
+
+fn formatXColor(rgb: int): str {
+    var out = "rgb:"
+    formatHex4Byte(mut &out, rgb >> 16)
+    out.addByte('/')
+    formatHex4Byte(mut &out, rgb >> 8)
+    out.addByte('/')
+    formatHex4Byte(mut &out, rgb)
+    return out
+}
+
+fn trimAscii(s: &str): &str {
+    var a = 0
+    var b = len(s)
+    while a < b && (s[a] == ' ' || s[a] == '\t') { a += 1 }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1 }
+    return s[a..b]
+}
+
+fn parseHexCompVal(s: &str): int {
+    let n = len(s)
+    if n < 1 || n > 4 { return -1 }
+    var v = 0
+    for i in 0..n {
+        let d = hexVal(s[i])
+        if d < 0 { return -1 }
+        v = (v << 4) | d
+    }
+    if n == 1 { return v * 17 }
+    if n == 2 { return v }
+    if n == 3 { return v >> 4 }
+    return v >> 8
+}
+
+fn rgbFromHexStrings(rs: &str, gs: &str, bs: &str): Option[int] {
+    let r = parseHexCompVal(rs)
+    let g = parseHexCompVal(gs)
+    let b = parseHexCompVal(bs)
+    if r < 0 || g < 0 || b < 0 { return None }
+    return Some((r << 16) | (g << 8) | b)
+}
+
+fn parseColorSpec(raw: &str): Option[int] {
+    let s = trimAscii(raw)
+    if len(s) == 0 { return None }
+    if s[0] == '#' {
+        let h = s[1..]
+        let n = len(h)
+        if n == 3 || n == 6 || n == 9 || n == 12 {
+            let k = n / 3
+            return rgbFromHexStrings(h[0..k], h[k..(2 * k)], h[(2 * k)..n])
+        }
+        return None
+    }
+    if len(s) >= 4 &&
+       (s[0] == 'r' || s[0] == 'R') &&
+       (s[1] == 'g' || s[1] == 'G') &&
+       (s[2] == 'b' || s[2] == 'B') &&
+       s[3] == ':' {
+        let parts = strings.split(s[4..], "/")
+        if len(parts) != 3 { return None }
+        return rgbFromHexStrings(parts[0], parts[1], parts[2])
+    }
+    return None
+}
+
+fn stripWhitespace(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { out.addByte(c) }
+    }
+    return out
+}
+
 fn (t: mut &Term) applyOsc(payload: &str) {
     let semi = strings.indexOfByte(payload, ';', 0)
     let cmd: &str = if semi < 0 { payload } else { payload[0..semi] }
@@ -2368,18 +2720,230 @@ fn (t: mut &Term) applyOsc(payload: &str) {
     if cmd == "0" || cmd == "2" {
         t.title = sanitizeText(rest)
         t.dirty = true
+    } else if cmd == "4" {
+        t.oscPalette(rest)
     } else if cmd == "7" {
         t.oscCwd(rest)
+    } else if cmd == "8" {
+        t.oscLink(rest)
     } else if cmd == "9" {
         t.oscProgress(rest)
-    } else if cmd == "99" {
-        if len(t.notifs) < 64 { append(mut &t.notifs, rest.clone()) }
+    } else if cmd == "10" {
+        t.oscDynColors(10, rest)
+    } else if cmd == "11" {
+        t.oscDynColors(11, rest)
+    } else if cmd == "12" {
+        t.oscDynColors(12, rest)
+    } else if cmd == "22" {
+        t.oscPointer(rest)
+    } else if cmd == "52" {
+        t.oscClipboard(rest)
     } else if cmd == "66" {
         t.oscSizing(rest)
+    } else if cmd == "99" {
+        if len(t.notifs) < 64 { append(mut &t.notifs, rest.clone()) }
+    } else if cmd == "104" {
+        t.oscResetPalette(rest)
+    } else if cmd == "110" {
+        t.dynFg = -1
+        t.dirty = true
+    } else if cmd == "111" {
+        t.dynBg = -1
+        t.dirty = true
+    } else if cmd == "112" {
+        t.dynCursor = -1
+        t.dirty = true
+    } else if cmd == "133" {
+        t.oscPrompt(rest)
     }
-    // 4/8/10/11/12/52/66/99/104/110/111/112/133 and unknown commands: accepted
-    // and ignored (palette, hyperlinks, clipboard, text sizing, notifications,
-    // shell integration)
+}
+
+fn (t: mut &Term) oscPalette(rest: &str) {
+    let parts = strings.split(rest, ";")
+    var i = 0
+    while i + 1 < len(parts) {
+        match strings.parseInt(trimAscii(parts[i])) {
+            Ok(idx) {
+                if idx >= 0 && idx < 256 {
+                    let spec = trimAscii(parts[i + 1])
+                    if spec == "?" {
+                        t.reply += "\x1b]4;" + idx.toStr() + ";" + formatXColor(t.paletteColor(idx)) + t.oscTerm
+                    } else {
+                        match parseColorSpec(spec) {
+                            Some(rgb) {
+                                t.dynPalette[idx] = rgb
+                                t.dirty = true
+                            }
+                            None {}
+                        }
+                    }
+                }
+            }
+            Err(_) {}
+        }
+        i += 2
+    }
+}
+
+fn (t: mut &Term) oscResetPalette(rest: &str) {
+    if len(trimAscii(rest)) == 0 {
+        for i in 0..len(t.dynPalette) { t.dynPalette[i] = -1 }
+        t.dirty = true
+        return
+    }
+    for part in strings.split(rest, ";") {
+        match strings.parseInt(trimAscii(part)) {
+            Ok(idx) {
+                if idx >= 0 && idx < 256 {
+                    t.dynPalette[idx] = -1
+                    t.dirty = true
+                }
+            }
+            Err(_) {}
+        }
+    }
+}
+
+fn (t: mut &Term) oscDynColors(startSlot: int, rest: &str) {
+    let parts = strings.split(rest, ";")
+    for k in 0..len(parts) {
+        let slot = startSlot + k
+        if slot > 12 { break }
+        let spec = trimAscii(parts[k])
+        if len(spec) == 0 { continue }
+        if spec == "?" {
+            let rgb = if slot == 10 { t.fgColor() } else if slot == 11 { t.bgColor() } else { t.cursorColor() }
+            t.reply += "\x1b]" + slot.toStr() + ";" + formatXColor(rgb) + t.oscTerm
+        } else {
+            match parseColorSpec(spec) {
+                Some(rgb) {
+                    if slot == 10 { t.dynFg = rgb }
+                    else if slot == 11 { t.dynBg = rgb }
+                    else { t.dynCursor = rgb }
+                    t.dirty = true
+                }
+                None {}
+            }
+        }
+    }
+}
+
+fn (t: mut &Term) oscLink(rest: &str) {
+    let semi = strings.indexOfByte(rest, ';', 0)
+    if semi < 0 { return }
+    let params = rest[0..semi]
+    let rawUri = sanitizeText(rest[semi + 1..])
+    let uri = trimAscii(&rawUri)
+    if len(uri) == 0 {
+        t.curLink = 0
+        return
+    }
+    if len(uri) > 2048 { return }
+    var id = ""
+    for part in strings.split(params, ":") {
+        if strings.startsWith(part, "id=") {
+            id = sanitizeText(part[3..])
+            if len(id) > 256 { id = id[0..256].clone() }
+            break
+        }
+    }
+    if t.curLink > 0 && t.curLink <= len(t.links) {
+        let cur = &t.links[t.curLink - 1]
+        if &cur.uri == uri && cur.id == id { return }
+    }
+    if len(id) > 0 {
+        var j = len(t.links) - 1
+        let stop = max(0, len(t.links) - 64)
+        while j >= stop {
+            if t.links[j].id == id && &t.links[j].uri == uri {
+                t.curLink = j + 1
+                return
+            }
+            j -= 1
+        }
+    }
+    if len(t.links) >= 2048 { return }
+    append(mut &t.links, Link{id: id, uri: uri.clone()})
+    t.curLink = len(t.links)
+}
+
+fn (t: mut &Term) oscClipboard(rest: &str) {
+    let semi = strings.indexOfByte(rest, ';', 0)
+    if semi < 0 { return }
+    let selRaw = trimAscii(rest[0..semi])
+    let sel = if len(selRaw) > 0 { selRaw.clone() } else { "c" }
+    let payload = rest[semi + 1..]
+    if len(t.clips) >= 16 { return }
+    if trimAscii(payload) == "?" {
+        append(mut &t.clips, ClipReq{selection: sel, data: "", query: true, st: t.oscTerm.clone()})
+        return
+    }
+    let clean = stripWhitespace(payload)
+    match base64.decodeLenient(&clean) {
+        Ok(decoded) {
+            append(mut &t.clips, ClipReq{selection: sel, data: decoded, query: false, st: t.oscTerm.clone()})
+        }
+        Err(_) {}
+    }
+}
+
+fn normalizePointerSpec(raw: &str): str {
+    for tok in strings.split(raw, ",") {
+        let s = trimAscii(tok)
+        if len(s) == 0 { continue }
+        var low = ""
+        for i in 0..len(s) {
+            let c = s[i]
+            if c >= 'A' && c <= 'Z' { low.addByte(byte(int(c) + 32)) }
+            else { low.addByte(c) }
+        }
+        return low
+    }
+    return ""
+}
+
+fn (t: mut &Term) oscPointer(rest: &str) {
+    let s = trimAscii(rest)
+    if len(s) == 0 {
+        t.pointer = ""
+        return
+    }
+    if s[0] == '>' {
+        if len(t.pointerStack) >= 16 {
+            for i in 0..(len(t.pointerStack) - 1) { t.pointerStack[i] = t.pointerStack[i + 1].clone() }
+            let _drop = pop(mut &t.pointerStack)
+        }
+        append(mut &t.pointerStack, t.pointer.clone())
+        t.pointer = normalizePointerSpec(s[1..])
+        return
+    }
+    if s == "<" {
+        if len(t.pointerStack) > 0 {
+            t.pointer = pop(mut &t.pointerStack)
+        } else {
+            t.pointer = ""
+        }
+        return
+    }
+    t.pointer = normalizePointerSpec(s)
+}
+
+fn (t: mut &Term) oscPrompt(rest: &str) {
+    if len(rest) == 0 { return }
+    let kind = rest[0]
+    var code = 0
+    if kind == 'D' {
+        let parts = strings.split(rest, ";")
+        if len(parts) >= 2 {
+            code = strings.parseInt(trimAscii(parts[1])).unwrapOr(0)
+        }
+        t.lastExitCode = code
+    }
+    if len(t.prompts) >= 1024 {
+        for i in 0..(len(t.prompts) - 1) { t.prompts[i] = t.prompts[i + 1] }
+        let _drop = pop(mut &t.prompts)
+    }
+    append(mut &t.prompts, PromptMark{kind: kind, line: t.scrollTotal + t.cursorY, col: t.cursorX, code: code})
 }
 
 fn (t: mut &Term) oscCwd(rest: &str) {
@@ -2416,7 +2980,7 @@ fn (t: mut &Term) placeRun(sz: Sizing): int {
                 let old = t.cells[i]
                 if old.run != 0 && runId(old) != id { t.invalidateRun(runId(old)) }
                 t.cells[i] = Cell{cp: 32, attr: t.attr, width: 1, cluster: 0,
-                                  run: if dx == 0 && dy == 0 { id } else { -id }}
+                                  run: if dx == 0 && dy == 0 { id } else { -id }, link: t.curLink}
             }
             dx += 1
         }

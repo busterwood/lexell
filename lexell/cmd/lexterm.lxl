@@ -4,6 +4,7 @@
 // The terminal core is in lexterm_vt, the PTY in lexterm_pty and the font in
 // lexterm_font. This file owns the window, the event loop, the glyph atlas and
 // the renderer.
+import "base64"
 import "ffi"
 import "math"
 import "os"
@@ -43,6 +44,12 @@ extern "SDL3" fn SDL_GetModState(): u32
 extern "SDL3" fn SDL_PushEvent(ev: ptr): bool
 extern "SDL3" fn SDL_SetClipboardText(text: &str): bool
 extern "SDL3" fn SDL_GetClipboardText(): ptr
+extern "SDL3" fn SDL_SetPrimarySelectionText(text: &str): bool
+extern "SDL3" fn SDL_GetPrimarySelectionText(): ptr
+extern "SDL3" fn SDL_OpenURL(url: &str): bool
+extern "SDL3" fn SDL_CreateSystemCursor(id: i32): ptr
+extern "SDL3" fn SDL_SetCursor(cursor: ptr): bool
+extern "SDL3" fn SDL_DestroyCursor(cursor: ptr)
 extern "SDL3" fn SDL_free(p: ptr)
 
 extern "SDL3" fn SDL_CreateRenderer(win: ptr, name: ptr): ptr
@@ -72,6 +79,8 @@ const SDL_WINDOW_RESIZABLE = 0x20
 const SDL_WINDOW_HIGH_PIXEL_DENSITY = 0x2000
 
 const SDL_EVENT_QUIT = 0x100
+const SDL_EVENT_WINDOW_FOCUS_GAINED = 0x20e
+const SDL_EVENT_WINDOW_FOCUS_LOST = 0x20f
 const SDL_EVENT_WINDOW_CLOSE = 0x210
 const SDL_EVENT_KEY_DOWN = 0x300
 const SDL_EVENT_KEY_UP = 0x301
@@ -104,8 +113,11 @@ var themePalette: []int = []
 var gScrollback: int = 10000
 var gTabBar: str = "auto"
 var gProgress: bool = true
+var gBell: bool = true
 var gPad: int = 8
 var blinkOn: bool = true
+var gLastMouseX: int = 0
+var gLastMouseY: int = 0
 
 fn tabsVisible(n: int): bool {
     return gTabBar == "always" || (gTabBar == "auto" && n > 1)
@@ -248,35 +260,59 @@ fn packColor(r: int, g: int, b: int, a: int): i32 {
     return i32(if v >= 2147483648 { v - 4294967296 } else { v })
 }
 
-fn colorOf(v: int, def: int): int {
+fn termColorOf(t: &lexterm_vt.Term, v: int, def: int): int {
     if v == lexterm_vt.DEFAULT_FG || v == lexterm_vt.DEFAULT_BG { return def }
     if v < 0 { return def }
     if (v & 0x1000000) != 0 { return v & 0xFFFFFF }
-    return palette(v)
+    return t.paletteColor(v)
 }
 
-fn palette(i: int): int {
-    let base = [
-        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
-        0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff
-    ]
-    if i < 16 {
-        if i < len(themePalette) { return themePalette[i] }
-        return base[i]
+type CursorCache = record {
+    cursors: []ptr
+    lastId: int
+}
+
+fn newCursorCache(): CursorCache {
+    return CursorCache{cursors: array(12, nullPtr()), lastId: -1}
+}
+
+fn pointerCursorId(name: &str): int {
+    if len(name) == 0 || name == "default" || name == "arrow" || name == "left_ptr" { return 0 }
+    if name == "text" || name == "xterm" || name == "ibeam" { return 1 }
+    if name == "wait" || name == "watch" { return 2 }
+    if name == "crosshair" || name == "cross" { return 3 }
+    if name == "progress" || name == "left_ptr_watch" { return 4 }
+    if name == "nwse-resize" { return 5 }
+    if name == "nesw-resize" { return 6 }
+    if name == "ew-resize" || name == "col-resize" { return 7 }
+    if name == "ns-resize" || name == "row-resize" { return 8 }
+    if name == "move" || name == "grab" || name == "grabbing" || name == "fleur" { return 9 }
+    if name == "not-allowed" || name == "no-drop" { return 10 }
+    if name == "pointer" || name == "hand" || name == "hand1" || name == "hand2" { return 11 }
+    return 0
+}
+
+fn (c: mut &CursorCache) apply(name: &str) {
+    let id = pointerCursorId(name)
+    if id == c.lastId { return }
+    c.lastId = id
+    if isNull(c.cursors[id]) {
+        c.cursors[id] = SDL_CreateSystemCursor(i32(id))
     }
-    if i < 232 {
-        let n = i - 16
-        let r = n / 36
-        let g = (n / 6) % 6
-        let b = n % 6
-        let lv = [0, 95, 135, 175, 215, 255]
-        return (lv[r] << 16) | (lv[g] << 8) | lv[b]
+    if !isNull(c.cursors[id]) {
+        let _ = SDL_SetCursor(c.cursors[id])
     }
-    if i < 256 {
-        let g = 8 + (i - 232) * 10
-        return (g << 16) | (g << 8) | g
+}
+
+fn (c: mut &CursorCache) close() {
+    let _ = SDL_SetCursor(nullPtr())
+    for i in 0..len(c.cursors) {
+        if !isNull(c.cursors[i]) {
+            SDL_DestroyCursor(c.cursors[i])
+            c.cursors[i] = nullPtr()
+        }
     }
-    return themeFg
+    c.lastId = -1
 }
 
 fn gpuMust[T](r: Result[T, str]): T {
@@ -463,16 +499,18 @@ fn shaperFor(shapers: mut &[]Shaper, path: &str, px: int): int {
     }
 }
 
-fn cellFg(cell: lexterm_vt.Cell): int {
-    var fg = colorOf(cell.attr.fg, themeFg)
-    var bgl = colorOf(cell.attr.bg, themeBg)
+fn cellFg(t: &lexterm_vt.Term, cell: lexterm_vt.Cell): int {
+    let dfg = t.fgColor()
+    let dbg = t.bgColor()
+    var fg = termColorOf(t, cell.attr.fg, dfg)
+    var bgl = termColorOf(t, cell.attr.bg, dbg)
     if (cell.attr.flags & lexterm_vt.FLAG_REVERSE) != 0 {
         let tmp = fg
         fg = bgl
         bgl = tmp
     }
     if (cell.attr.flags & lexterm_vt.FLAG_BOLD) != 0 && cell.attr.fg >= 0 && cell.attr.fg < 8 {
-        fg = colorOf(cell.attr.fg + 8, themeFg)
+        fg = termColorOf(t, cell.attr.fg + 8, dfg)
     }
     if (cell.attr.flags & lexterm_vt.FLAG_DIM) != 0 { fg = mixColor(fg, bgl, 45) }
     return fg
@@ -867,7 +905,7 @@ fn shapeRow(t: &lexterm_vt.Term, y: int, f: mut &lexterm_font.FontSet, r: mut &R
                         let g = ensureGlyphGid(mut &r.atlas, mut &f, face, gl.gid)
                         if gDebugShape { eprintln($"  gid={gl.gid} cluster={gl.cluster} col={col} img={g.w}x{g.h} off={gl.xOffset},{gl.yOffset} at={originX + col * cellW + gl.xOffset + g.ox},{baseline + gl.yOffset + g.oy}") }
                         if g.w > 0 && g.h > 0 {
-                            let fg = cellFg(t.viewCell(col, y))
+                            let fg = cellFg(t, t.viewCell(col, y))
                             let gx = originX + col * cellW + gl.xOffset
                             let gy = baseline + gl.yOffset
                             if g.color {
@@ -1347,9 +1385,12 @@ fn renderSw(s: mut &SwState, a: mut &Atlas, pendingImgs: mut &[]PendingImage,
     let _pr = SDL_RenderPresent(s.ren)
 }
 
-fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.FontSet, r: mut &Renderer, bk: mut &Backend, sel: &Sel, shapers: mut &[]Shaper, gfx: &lexterm_gfx.Gfx, fonts: mut &[]SizingFont, family: &str, fontPath: &str, fallbacks: &[]str, capturePath: &str) {
+fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lexterm_font.FontSet, r: mut &Renderer, bk: mut &Backend, sel: &Sel, shapers: mut &[]Shaper, gfx: &lexterm_gfx.Gfx, fonts: mut &[]SizingFont, family: &str, fontPath: &str, fallbacks: &[]str, hoverUri: &str, bellFlash: bool, capturePath: &str) {
     let now = time.monotonicNs()
-    let bgParts = rgbParts(themeBg)
+    let actBg = if len(tabs) > 0 { tabs[active].term.bgColor() } else { themeBg }
+    let actFg = if len(tabs) > 0 { tabs[active].term.fgColor() } else { themeFg }
+    let actCur = if len(tabs) > 0 { tabs[active].term.cursorColor() } else { themeCursor }
+    let bgParts = rgbParts(actBg)
 
     var sv: []i32 = []
     var tv: []i32 = []
@@ -1403,8 +1444,8 @@ fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lex
                 let lx = if bidiRow { bord[cx] } else { cx }
                 let cell = t.viewCell(lx, cy)
                 if cell.width == 0 { continue }
-                var fg = colorOf(cell.attr.fg, themeFg)
-                var bgl = colorOf(cell.attr.bg, themeBg)
+                var fg = termColorOf(t, cell.attr.fg, actFg)
+                var bgl = termColorOf(t, cell.attr.bg, actBg)
                 if (cell.attr.flags & lexterm_vt.FLAG_REVERSE) != 0 {
                     let tmp = fg
                     fg = bgl
@@ -1412,7 +1453,7 @@ fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lex
                 }
                 let px = originX + cx * cellW
                 let py = originY + cy * cellH
-                if bgl != themeBg {
+                if bgl != actBg {
                     let bp = rgbParts(bgl)
                     pushSolid(mut &sv, px, py, px + cellW, py + cellH, bp[0], bp[1], bp[2], 255)
                 }
@@ -1433,15 +1474,15 @@ fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lex
                 let lx = if bidiRow { bord[cx] } else { cx }
                 let cell = t.viewCell(lx, cy)
                 if cell.run != 0 || cell.width == 0 || cell.cp == 0 { continue }
-                var fg = colorOf(cell.attr.fg, themeFg)
-                var bgl = colorOf(cell.attr.bg, themeBg)
+                var fg = termColorOf(t, cell.attr.fg, actFg)
+                var bgl = termColorOf(t, cell.attr.bg, actBg)
                 if (cell.attr.flags & lexterm_vt.FLAG_REVERSE) != 0 {
                     let tmp = fg
                     fg = bgl
                     bgl = tmp
                 }
                 if (cell.attr.flags & lexterm_vt.FLAG_BOLD) != 0 && cell.attr.fg >= 0 && cell.attr.fg < 8 {
-                    fg = colorOf(cell.attr.fg + 8, themeFg)
+                    fg = termColorOf(t, cell.attr.fg + 8, actFg)
                 }
                 if (cell.attr.flags & lexterm_vt.FLAG_DIM) != 0 {
                     fg = mixColor(fg, bgl, 45)
@@ -1469,7 +1510,7 @@ fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lex
                         let _adv = drawRune(mut &tv, mut &qv, mut &r, mut &f, cell.cp, fstyle, px, baseline, fg)
                     }
                     if (cell.attr.flags & lexterm_vt.FLAG_UNDERLINE) != 0 {
-                        let ulc = if cell.attr.ul >= 0 { colorOf(cell.attr.ul, fg) } else { fg }
+                        let ulc = if cell.attr.ul >= 0 { termColorOf(t, cell.attr.ul, fg) } else { fg }
                         let up = rgbParts(ulc)
                         let uy = py + f.ascent + 2
                         let style = cell.attr.ulStyle
@@ -1500,6 +1541,20 @@ fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lex
                         } else {
                             pushSolid(mut &sv, px, uy, px + cellW, uy + 1, up[0], up[1], up[2], 255)
                         }
+                    } else if cell.link > 0 {
+                        let uy = py + f.ascent + 2
+                        let hovered = len(hoverUri) > 0 && t.linkUri(cell.link) == hoverUri
+                        if hovered {
+                            let up = rgbParts(fg)
+                            pushSolid(mut &sv, px, uy, px + cellW, uy + 1, up[0], up[1], up[2], 255)
+                        } else {
+                            let up = rgbParts(mixColor(fg, bgl, 35))
+                            var sx = 0
+                            while sx < cellW {
+                                pushSolid(mut &sv, px + sx, uy, px + sx + 1, uy + 1, up[0], up[1], up[2], 255)
+                                sx += 3
+                            }
+                        }
                     }
                     if (cell.attr.flags & lexterm_vt.FLAG_STRIKE) != 0 {
                         let stp = rgbParts(fg)
@@ -1521,7 +1576,8 @@ fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lex
             pushSolid(mut &sv, winW - 4, sy, winW - 1, sy + thumb, sp2[0], sp2[1], sp2[2], 180)
         }
 
-        if t.cursorVisible && t.scrollOffset() == 0 && t.cursorX >= 0 && t.cursorY >= 0 && t.cursorX < cols && t.cursorY < rows {
+        let showCursor = !t.cursorBlinking() || blinkOn
+        if t.cursorVisible && showCursor && t.scrollOffset() == 0 && t.cursorX >= 0 && t.cursorY >= 0 && t.cursorX < cols && t.cursorY < rows {
             var cvx = t.cursorX
             if lexterm_bidi.rowHasRtl(t, t.cursorY) {
                 let corder = lexterm_bidi.rowOrder(t, t.cursorY)
@@ -1529,7 +1585,7 @@ fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lex
             }
             let cxp = originX + cvx * cellW
             let cyp = originY + t.cursorY * cellH
-            let cp = rgbParts(themeCursor)
+            let cp = rgbParts(actCur)
             if t.cursorShape == 3 || t.cursorShape == 4 {
                 pushSolid(mut &sv, cxp, cyp + cellH - 2, cxp + cellW, cyp + cellH, cp[0], cp[1], cp[2], 180)
             } else if t.cursorShape == 5 || t.cursorShape == 6 {
@@ -1558,11 +1614,18 @@ fn render(win: ptr, winW: int, winH: int, tabs: &[]Tab, active: int, f: mut &lex
                     let sx = originX + cx * cellW + t.runOffsetX(rid)
                     let sy = originY + cy * cellH + fonts[fi].fs.ascent + t.runOffsetY(rid)
                     drawString(mut &r, mut &fonts[fi].fs, mut &tv, sx, sy,
-                               t.runText(rid), themeFg, lexterm_font.FontStyle.Regular)
+                               t.runText(rid), actFg, lexterm_font.FontStyle.Regular)
                 }
             }
         }
         collectImages(mut &r, t, gfx, active, originX, originY, cellW, cellH, rows, now, true, mut &iv, mut &aboveDraws)
+        if bellFlash {
+            let bp = rgbParts(actFg)
+            pushSolid(mut &sv, originX, originY, winW - pad, originY + 2, bp[0], bp[1], bp[2], 140)
+            pushSolid(mut &sv, originX, winH - pad - 2, winW - pad, winH - pad, bp[0], bp[1], bp[2], 140)
+            pushSolid(mut &sv, originX, originY, originX + 2, winH - pad, bp[0], bp[1], bp[2], 140)
+            pushSolid(mut &sv, winW - pad - 2, originY, winW - pad, winH - pad, bp[0], bp[1], bp[2], 140)
+        }
     }
 
     if len(bk.gpu) > 0 {
@@ -1852,6 +1915,19 @@ fn sendMouse(p: &lexterm_pty.Pty, code: int, x: int, y: int, release: bool) {
 fn keyMods(ev: ptr): int { return int(ffi.peekI32(ev, 8)) & 0xFFFF }
 fn keyRepeat(ev: ptr): bool { return int(ffi.peek(ev, 39)) != 0 }
 
+fn mouseCoordPair(enc: int, mx: int, my: int, pad: int, tabH: int, cellW: int, cellH: int, cols: int, rows: int): []int {
+    if enc == 1016 {
+        let px = mx - pad
+        let py = my - (pad + tabH)
+        if px < 0 || py < 0 || px >= cols * cellW || py >= rows * cellH { return [] }
+        return [px, py]
+    }
+    let cx = cellCol(mx, pad, cellW, cols)
+    let cy = cellRow(my, pad, tabH, cellH, rows)
+    if cx < 0 || cy < 0 { return [] }
+    return [cx, cy]
+}
+
 // ---------------------------------------------------------------- tabs
 
 fn spawnTab(cols: int, rows: int, cellW: int, cellH: int, shell: &str, args: []str): Option[Tab] {
@@ -1860,6 +1936,9 @@ fn spawnTab(cols: int, rows: int, cellW: int, cellH: int, shell: &str, args: []s
             p.resizePixels(cols, rows, cols * cellW, rows * cellH)
             var term = lexterm_vt.newTerm(cols, rows)
             term.setScrollbackMax(gScrollback)
+            let pal = themePalette.clone()
+            term.setThemeColors(themeFg, themeBg, themeCursor, &pal)
+            term.setCellSize(cellW, cellH)
             return Some(Tab{term: term, pty: p, gfx: lexterm_gfx.newGfx(),
                             title: "shell".clone()})
         }
@@ -1873,6 +1952,7 @@ fn spawnTab(cols: int, rows: int, cellW: int, cellH: int, shell: &str, args: []s
 fn resizeAll(tabs: mut &[]Tab, cols: int, rows: int, cellW: int, cellH: int) {
     for i in 0..len(tabs) {
         let term = mut &tabs[i].term
+        term.setCellSize(cellW, cellH)
         term.resize(cols, rows)
         let p = mut &tabs[i].pty
         p.resize(cols, rows)
@@ -1932,11 +2012,13 @@ fn drainApcs(t: mut &Tab, cellW: int, cellH: int) {
         let semi = strings.indexOf(text, ";", 1)
         let ctl = if semi > 0 { text[1..semi].clone() } else { text[1..].clone() }
         let payload = if semi > 0 { strToBytes(&text[semi + 1..]) } else { strToBytes("") }
+        var pal16: []int = []
+        for pi in 0..16 { append(mut &pal16, t.term.paletteColor(pi)) }
         let ctx = lexterm_gfx.Context{
             cols: t.term.cols, rows: t.term.rows,
             cursorX: apc.x, cursorY: apc.y,
             cellW: cellW, cellH: cellH, scrollSeq: apc.scrollSeq,
-            palette: themePalette.clone(), fgColor: themeFg, bgColor: themeBg,
+            palette: pal16, fgColor: t.term.fgColor(), bgColor: t.term.bgColor(),
             nowSeq: time.monotonicNs()
         }
         let rep = t.gfx.command(&ctl, &payload, ctx)
@@ -1947,6 +2029,35 @@ fn drainApcs(t: mut &Tab, cellW: int, cellH: int) {
                 t.term.moveCursorBy(t.gfx.moveCols(), t.gfx.moveRows())
             }
             t.gfx.clearMove()
+        }
+    }
+}
+
+fn safeUrlScheme(u: &str): bool {
+    return strings.startsWith(u, "http://") || strings.startsWith(u, "https://") ||
+           strings.startsWith(u, "file://") || strings.startsWith(u, "mailto:")
+}
+
+fn drainClipboard(t: mut &Tab) {
+    let reqs = t.term.takeClipboard()
+    for req in &reqs {
+        let hasP = strings.indexOfByte(&req.selection, 'p', 0) >= 0
+        let hasC = strings.indexOfByte(&req.selection, 'c', 0) >= 0 ||
+                   strings.indexOfByte(&req.selection, 's', 0) >= 0 ||
+                   !hasP
+        if req.query {
+            if os.envOr("LEXTERM_CLIPBOARD_READ", "1") == "0" { continue }
+            let raw = if hasP && !hasC { SDL_GetPrimarySelectionText() } else { SDL_GetClipboardText() }
+            var txt = ""
+            if !isNull(raw) {
+                txt = strFromC(raw)
+                SDL_free(raw)
+            }
+            let out = "\x1b]52;" + req.selection + ";" + base64.encode(&txt) + req.st
+            sendHidden(&t.pty, &out)
+        } else {
+            if hasC { let _ = SDL_SetClipboardText(&req.data) }
+            if hasP { let _ = SDL_SetPrimarySelectionText(&req.data) }
         }
     }
 }
@@ -2114,6 +2225,7 @@ fn main() {
     gScrollback = cfg.scrollback
     gTabBar = cfg.tabBar.clone()
     gProgress = cfg.progress
+    gBell = cfg.bell
     themeBg = cfg.background
     themeFg = cfg.foreground
     themeCursor = cfg.cursor
@@ -2175,12 +2287,16 @@ fn main() {
     {
     var bk = newBackend(win, cfg.vsync)
     var r = newRenderer()
+    var cursors = newCursorCache()
     var sel = Sel{active: false, dragging: false, ax: 0, ay: 0, fx: 0, fy: 0}
     var shapers: []Shaper = []
     var sizingFonts: []SizingFont = []
     let bufSize = 65536
     var rbuf: []byte = array(bufSize, 0)
     var lastTitle = ""
+    var hoverUri = ""
+    var syncSinceNs = 0
+    var bellUntilNs = 0
     var dirty = true
     var needResize = false
     var frames = 0
@@ -2189,8 +2305,10 @@ fn main() {
     var lastH = winH
 
     while running {
-        let phase = (time.monotonicNs() / 500000000) % 2 == 0
+        let loopNs = time.monotonicNs()
+        let phase = (loopNs / 500000000) % 2 == 0
         if phase != blinkOn { blinkOn = phase; dirty = true }
+        if bellUntilNs > 0 && loopNs >= bellUntilNs { bellUntilNs = 0; dirty = true }
         if smoke > 0 && frames >= smoke { running = false; break }
         if testResizeW > 0 && frames == 60 {
             let _ = SDL_SetWindowSize(win, i32(testResizeW), i32(testResizeH))
@@ -2278,7 +2396,18 @@ fn main() {
                     drainGfxClear(mut &tabs[k])
                     drainSizings(mut &tabs[k])
                     drainNotifications(mut &tabs[k], mut &notifier, k)
+                    drainClipboard(mut &tabs[k])
+                    if tabs[k].term.takeBell() && k == active && gBell {
+                        bellUntilNs = time.monotonicNs() + 120000000
+                    }
                     writeReply(mut &tabs[k])
+                    if k == active {
+                        if tabs[k].term.syncActive() {
+                            if syncSinceNs == 0 { syncSinceNs = time.monotonicNs() }
+                        } else {
+                            syncSinceNs = 0
+                        }
+                    }
                     dirty = true
                 } else if n == 0 {
                     deadTab = k
@@ -2308,6 +2437,10 @@ fn main() {
             let ty = ev.getI32(0)
             if ty == SDL_EVENT_QUIT || ty == SDL_EVENT_WINDOW_CLOSE {
                 running = false
+            } else if ty == SDL_EVENT_WINDOW_FOCUS_GAINED {
+                if tabs[active].term.focusReporting() { sendHidden(&tabs[active].pty, "\x1b[I") }
+            } else if ty == SDL_EVENT_WINDOW_FOCUS_LOST {
+                if tabs[active].term.focusReporting() { sendHidden(&tabs[active].pty, "\x1b[O") }
             } else if ty == SDL_EVENT_TEXT_INPUT {
                 let mods = SDL_GetModState()
                 if (tabs[active].term.keyFlags() & 8) == 0 && (mods & 0x300) == 0 {
@@ -2326,6 +2459,8 @@ fn main() {
             } else if ty == SDL_EVENT_MOUSE_BUTTON_DOWN || ty == SDL_EVENT_MOUSE_BUTTON_UP {
                 let mx = scaledMouseX(mouseX(ev.ptr()))
                 let my = scaledMouseY(mouseY(ev.ptr()))
+                gLastMouseX = mx
+                gLastMouseY = my
                 let button = int(ffi.peek(ev.ptr(), 24))
                 let down = int(ffi.peek(ev.ptr(), 25)) != 0
                 let clicks = int(ffi.peek(ev.ptr(), 26))
@@ -2341,8 +2476,18 @@ fn main() {
                     let cy = cellRow(my, pad, tabH, fs.lineHeight, tabs[active].term.rows)
                     if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" { eprintln($"mouse ty={ty} mx={mx} my={my} cx={cx} cy={cy} tabH={tabH}") }
                     if cx >= 0 && cy >= 0 {
-                        let shift = (SDL_GetModState() & 0x3) != 0
-                        let appMouse = termMouseMode(&tabs[active].term) != 0 && termMouseEncoding(&tabs[active].term) == 1006
+                        let mstat = SDL_GetModState()
+                        let shift = (mstat & 0x3) != 0
+                        let ctrl = (mstat & 0xC0) != 0
+                        let enc = termMouseEncoding(&tabs[active].term)
+                        let appMouse = termMouseMode(&tabs[active].term) != 0 && (enc == 1006 || enc == 1016)
+                        if button == 1 && down && ctrl && (shift || !appMouse) {
+                            let uri = tabs[active].term.viewCellLinkUri(cx, cy)
+                            if len(uri) > 0 && safeUrlScheme(uri) {
+                                let _ = SDL_OpenURL(uri)
+                                continue
+                            }
+                        }
                         if button == 1 && down && (shift || !appMouse) {
                             if clicks >= 2 {
                                 selStart(mut &sel, 0, cy)
@@ -2356,9 +2501,10 @@ fn main() {
                             dirty = true
                         } else if appMouse {
                             let b = if button == 1 { 0 } else if button == 2 { 1 } else if button == 3 { 2 } else { -1 }
-                            if b >= 0 {
+                            let pos = mouseCoordPair(enc, mx, my, pad, tabH, fs.cellW, fs.lineHeight, tabs[active].term.cols, tabs[active].term.rows)
+                            if b >= 0 && len(pos) == 2 {
                                 if down { gMouseButton = b } else { gMouseButton = -1 }
-                                sendMouse(&tabs[active].pty, b + mouseMods(), cx, cy, !down)
+                                sendMouse(&tabs[active].pty, b + mouseMods(), pos[0], pos[1], !down)
                             }
                         }
                     }
@@ -2366,40 +2512,51 @@ fn main() {
             } else if ty == SDL_EVENT_MOUSE_MOTION {
                 let mx = scaledMouseX(motionX(ev.ptr()))
                 let my = scaledMouseY(motionY(ev.ptr()))
+                gLastMouseX = mx
+                gLastMouseY = my
                 let tabH = if tabsVisible(len(tabs)) { fs.lineHeight + 8 } else { 0 }
+                let hcx = cellCol(mx, pad, fs.cellW, tabs[active].term.cols)
+                let hcy = cellRow(my, pad, tabH, fs.lineHeight, tabs[active].term.rows)
+                let newHover: &str = if hcx >= 0 && hcy >= 0 && (tabH == 0 || my >= tabH) {
+                    tabs[active].term.viewCellLinkUri(hcx, hcy)
+                } else { "" }
+                if newHover != &hoverUri {
+                    hoverUri = newHover.clone()
+                    dirty = true
+                }
+                let enc = termMouseEncoding(&tabs[active].term)
                 if sel.dragging {
-                    let cx = cellCol(mx, pad, fs.cellW, tabs[active].term.cols)
-                    let cy = cellRow(my, pad, tabH, fs.lineHeight, tabs[active].term.rows)
+                    let cx = hcx
+                    let cy = hcy
                     if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" { eprintln($"mouse ty={ty} mx={mx} my={my} cx={cx} cy={cy} tabH={tabH}") }
                     if cx >= 0 && cy >= 0 { selUpdate(mut &sel, cx, cy); dirty = true }
-                } else if termMouseEncoding(&tabs[active].term) == 1006 {
+                } else if enc == 1006 || enc == 1016 {
                     let mmode = termMouseMode(&tabs[active].term)
                     if mmode == 1003 || (mmode == 1002 && gMouseButton >= 0) {
-                        let cx = cellCol(mx, pad, fs.cellW, tabs[active].term.cols)
-                        let cy = cellRow(my, pad, tabH, fs.lineHeight, tabs[active].term.rows)
-                        if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" { eprintln($"mouse ty={ty} mx={mx} my={my} cx={cx} cy={cy} tabH={tabH}") }
-                        if cx >= 0 && cy >= 0 {
+                        let pos = mouseCoordPair(enc, mx, my, pad, tabH, fs.cellW, fs.lineHeight, tabs[active].term.cols, tabs[active].term.rows)
+                        if os.envOr("LEXTERM_DEBUG_MOUSE", "") == "1" { eprintln($"mouse ty={ty} mx={mx} my={my} cx={hcx} cy={hcy} tabH={tabH}") }
+                        if len(pos) == 2 {
                             let code = if mmode == 1003 && gMouseButton < 0 { 35 } else { 32 + gMouseButton }
-                            sendMouse(&tabs[active].pty, code + mouseMods(), cx, cy, false)
+                            sendMouse(&tabs[active].pty, code + mouseMods(), pos[0], pos[1], false)
                         }
                     }
                 }
             } else if ty == SDL_EVENT_MOUSE_WHEEL {
-                let mx = scaledMouseX(wheelX(ev.ptr()))
-                let my = scaledMouseY(wheelY(ev.ptr()))
+                let mx = gLastMouseX
+                let my = gLastMouseY
                 var dy = int(ffi.peekI32(ev.ptr(), 12))
                 if dy == 0 {
                     let fy = math.fromBits32(ffi.peekI32(ev.ptr(), 7))
                     if fy > 0.0f { dy = 1 } else if fy < 0.0f { dy = -1 }
                 }
                 let tabH = if tabsVisible(len(tabs)) { fs.lineHeight + 8 } else { 0 }
-                let cx = cellCol(mx, pad, fs.cellW, tabs[active].term.cols)
-                let cy = cellRow(my, pad, tabH, fs.lineHeight, tabs[active].term.rows)
+                let enc = termMouseEncoding(&tabs[active].term)
                 let shift = (SDL_GetModState() & 0x3) != 0
-                if !shift && termMouseMode(&tabs[active].term) != 0 && termMouseEncoding(&tabs[active].term) == 1006 {
-                    if cx >= 0 && cy >= 0 {
+                if !shift && termMouseMode(&tabs[active].term) != 0 && (enc == 1006 || enc == 1016) {
+                    let pos = mouseCoordPair(enc, mx, my, pad, tabH, fs.cellW, fs.lineHeight, tabs[active].term.cols, tabs[active].term.rows)
+                    if len(pos) == 2 {
                         let code = if dy > 0 { 64 } else { 65 }
-                        sendMouse(&tabs[active].pty, code + mouseMods(), cx, cy, false)
+                        sendMouse(&tabs[active].pty, code + mouseMods(), pos[0], pos[1], false)
                     }
                 } else if dy > 0 {
                     let term = mut &tabs[active].term
@@ -2533,6 +2690,10 @@ fn main() {
             lastW = w
             lastH = h
             needResize = false
+            for k in 0..len(tabs) {
+                let tm = mut &tabs[k].term
+                tm.setCellSize(fs.cellW, fs.lineHeight)
+            }
             let tabH = if tabsVisible(len(tabs)) { fs.lineHeight + 8 } else { 0 }
             let nc = max(1, (w - 2 * pad) / fs.cellW)
             let nr = max(1, (h - tabH - 2 * pad) / fs.lineHeight)
@@ -2557,9 +2718,21 @@ fn main() {
             SDL_SetWindowTitle(win, title)
         }
 
-        if dirty {
+        if len(tabs) > 0 {
+            let pName: &str = tabs[active].term.pointerShape()
+            if len(pName) > 0 { cursors.apply(pName) }
+            else if len(hoverUri) > 0 { cursors.apply("pointer") }
+            else { cursors.apply("") }
+        }
+
+        let nowRender = time.monotonicNs()
+        let synced = len(tabs) > 0 && tabs[active].term.syncActive() &&
+                     (syncSinceNs == 0 || (nowRender - syncSinceNs) < 500000000)
+        if dirty && (!synced || len(wantCap) > 0) {
+            let bellFlash = bellUntilNs > nowRender
             render(win, w, h, &tabs, active, mut &fs, mut &r, mut &bk, &sel, mut &shapers,
-                   &tabs[active].gfx, mut &sizingFonts, &cfg.fontFamily, &fontPath, &cfg.fontFallback, &wantCap)
+                   &tabs[active].gfx, mut &sizingFonts, &cfg.fontFamily, &fontPath, &cfg.fontFallback,
+                   &hoverUri, bellFlash, &wantCap)
             for k in 0..len(tabs) {
                 let term = mut &tabs[k].term
                 term.clearDirty()
@@ -2568,6 +2741,7 @@ fn main() {
         }
         frames += 1
     }
+    cursors.close()
     bk.close(win)
     }
 

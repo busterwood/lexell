@@ -110,9 +110,13 @@ newTerm(cols: int, rows: int) -> Term
 
 Parser coverage: UTF-8; C0; ESC 7/8/D/E/M/c; CSI cursor movement, erase,
 insert/delete, scroll region, SGR (16/256/truecolor, flags, underline colour),
-save/restore, modes (?25, ?1049/47/1047, ?7, ?6, ?1, ?2004, SGR mouse modes),
-DSR/DA replies, OSC 0/2 title, OSC 7 cwd, OSC 9;4 progress, OSC 66 sizing,
-OSC 99 notifications, APC graphics, and DCS/PM/SOS discard with a size cap. Wide
+save/restore, modes (?12, ?25, ?1004, ?1049/47/1047, ?7, ?6, ?1, ?2004, ?2026,
+SGR/urxvt/SGR-pixel ?1006/?1015/?1016 mouse modes), DECRPM (`CSI ? Pm $ p` /
+`CSI Pm $ p`), DSR/DA/`XTVERSION`/`CSI 14/16/18 t` replies, OSC 0/2 title,
+OSC 4/10/11/12/104/110/111/112 dynamic colors, OSC 7 cwd, OSC 8 hyperlinks,
+OSC 9;4 progress, OSC 22 pointer shapes, OSC 52 clipboard, OSC 66 sizing,
+OSC 99 notifications, OSC 133 prompt marks, APC graphics, and DCS/PM/SOS discard
+with a size cap. Wide
 characters are stored with a continuation cell. The kitty keyboard protocol's
 `CSI > flags u`, `CSI < n u`, `CSI = flags;mode u` and `CSI ? u` are parsed
 with independent main/alternate-screen stacks and query replies. Width-0 code points attach to

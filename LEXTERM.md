@@ -35,10 +35,16 @@ emoji, CJK, Arabic, Devanagari, and Kitty OSC 66 H1/H2 text sizing.
 - **Kitty text sizing (OSC 66).** H1/H2-style scaled runs are real grid
   objects: they scroll, are erased and selected with their cells, and render
   through on-demand font sizes.
-- **Notifications and progress.** OSC 99 title/body/buttons with reports over
-  D-Bus, OSC 9;4 progress in the tab bar, and OSC 8 hyperlinks.
-- **Mouse.** SGR press, drag, motion and wheel reporting; Shift overrides an
-  application's mouse mode for local selection.
+- **Notifications, progress and links.** OSC 99 title/body/buttons with reports over
+  D-Bus, OSC 9;4 progress in the tab bar, OSC 8 hyperlinks (`Ctrl+Click` opens
+  with `SDL_OpenURL`), OSC 52 clipboard read/write (`LEXTERM_CLIPBOARD_READ=0`
+  disables queries), OSC 4/10/11/12 dynamic colors (`104`/`110`/`111`/`112`
+  resets), OSC 22 mouse pointer shapes, and OSC 133 prompt marks.
+- **Mouse and terminal modes.** SGR (`?1006`) and SGR-pixel (`?1016`) press,
+  drag, motion and wheel reporting; Shift overrides an application's mouse mode
+  for local selection; DEC `?2026` synchronized output, `?1004` focus reporting,
+  `?12`/`DECSCUSR` cursor blinking, `DECRPM` mode queries, `XTVERSION`,
+  `CSI 14/16/18 t` size queries, and visual bell flash.
 - **Text rendering.** Pure-Lexell `tui_ttf` font engine (`tui_ttf` +
   `tui_ttf_cff` + `tui_ttf_cbdt`): analytic coverage, sRGB-correct blending,
   quarter-pixel glyph caches, light geometric hinting, TrueType, OpenType/CFF,
@@ -228,6 +234,7 @@ without an install. `lexell/tools/install_lexterm_terminfo.sh` installs an
 | `Ctrl+Shift+V` | paste |
 | `Shift+PageUp/PageDown/Home/End` | scrollback |
 | drag, double-click, triple-click | select text, a word or a line |
+| `Ctrl+Click` | open an `OSC 8` hyperlink (`http://`, `https://`, `file://`, `mailto:`) |
 | wheel | scroll; `Shift+wheel` when the application has mouse reporting on |
 
 Mouse selection is local unless the application has enabled mouse reporting;
