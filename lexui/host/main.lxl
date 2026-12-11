@@ -1,5 +1,6 @@
-// lexui/host/main: Event-driven display host & multiplexed terminal loop.
-// Drives GridState panes exclusively through `platform.plat_poll` events.
+// lexui/host/main: Event-driven display host & multiplexed terminal workbench.
+// Drives LayoutNode arena, Clay 4-pass layout, VkFrameBuilder SDF pass, and
+// GridState panes exclusively through `platform.plat_poll` events.
 // Contains zero OS calls, FFI, PTY syscalls, or window-backend code.
 
 import "base64"
@@ -11,16 +12,14 @@ import "lexterm_font"
 import "lexterm_notify"
 import "lexterm_vt"
 import "platform"
-import "./plat_types"
+import "./arena"
 import "./grid_vt"
-import "./legacy_render"
+import "./layout_clay"
+import "./mux"
+import "./plat_types"
+import "./vk_render"
 
-const LEXUI_VERSION = "0.1.0-phase1"
-
-type Tab = record {
-    grid: grid_vt.GridState
-    pty: plat_types.PtyId
-}
+const LEXUI_VERSION = "0.2.0-phase2"
 
 fn die(msg: str): never {
     eprintln("lexui-host: " + msg)
@@ -38,34 +37,30 @@ fn tabsVisible(tabBar: &str, n: int): bool {
     return tabBar == "always" || (tabBar == "auto" && n > 1)
 }
 
-fn tabWidth(winW: int, n: int): int {
-    return min(220, (winW - 8) / max(1, n))
-}
-
-fn cellCol(mx: int, pad: int, cellW: int, cols: int): int {
-    if mx < pad { return -1 }
-    let x = (mx - pad) / max(1, cellW)
+fn cellCol(mx: int, originX: int, cellW: int, cols: int): int {
+    if mx < originX { return -1 }
+    let x = (mx - originX) / max(1, cellW)
     if x < 0 || x >= cols { return -1 }
     return x
 }
 
-fn cellRow(my: int, pad: int, tabH: int, cellH: int, rows: int): int {
-    if my < tabH + pad { return -1 }
-    let y = (my - tabH - pad) / max(1, cellH)
+fn cellRow(my: int, originY: int, cellH: int, rows: int): int {
+    if my < originY { return -1 }
+    let y = (my - originY) / max(1, cellH)
     if y < 0 || y >= rows { return -1 }
     return y
 }
 
-fn mouseCoordPair(enc: int, mx: int, my: int, pad: int, tabH: int,
+fn mouseCoordPair(enc: int, mx: int, my: int, originX: int, originY: int,
                   cellW: int, cellH: int, cols: int, rows: int): []int {
     if enc == 1016 {
-        let px = mx - pad
-        let py = my - (pad + tabH)
+        let px = mx - originX
+        let py = my - originY
         if px < 0 || py < 0 || px >= cols * cellW || py >= rows * cellH { return [] }
         return [px, py]
     }
-    let cx = cellCol(mx, pad, cellW, cols)
-    let cy = cellRow(my, pad, tabH, cellH, rows)
+    let cx = cellCol(mx, originX, cellW, cols)
+    let cy = cellRow(my, originY, cellH, rows)
     if cx < 0 || cy < 0 { return [] }
     return [cx, cy]
 }
@@ -115,9 +110,15 @@ fn sendPtyStr(host: mut &platform.PlatHost, pty: plat_types.PtyId, s: &str, hidd
     }
 }
 
-fn spawnTab(host: mut &platform.PlatHost, cols: int, rows: int, cellW: int, cellH: int,
-            shell: &str, args: []str, scrollback: int, fg: int, bg: int, cursor: int,
-            palette: &[]int): Option[Tab] {
+type SpawnedPane = value record {
+    pty: plat_types.PtyId
+    gridIdx: int
+}
+
+fn spawnPaneGrid(host: mut &platform.PlatHost, grids: mut &[]grid_vt.GridState,
+                 cols: int, rows: int, cellW: int, cellH: int,
+                 shell: &str, args: []str, scrollback: int, fg: int, bg: int, cursor: int,
+                 palette: &[]int): Option[SpawnedPane] {
     let spec = plat_types.PtySpec{
         shell: shell.clone(),
         argv: args.clone(),
@@ -129,8 +130,10 @@ fn spawnTab(host: mut &platform.PlatHost, cols: int, rows: int, cellW: int, cell
     }
     match platform.plat_pty_spawn(host, spec) {
         Ok(pty) {
+            let gidx = len(grids)
             let g = grid_vt.newGridState(cols, rows, cellW, cellH, scrollback, fg, bg, cursor, palette)
-            return Some(Tab{grid: g, pty: pty})
+            append(grids, g)
+            return Some(SpawnedPane{pty: pty, gridIdx: gidx})
         }
         Err(e) {
             eprintln("lexui-host: pty: " + e)
@@ -139,43 +142,18 @@ fn spawnTab(host: mut &platform.PlatHost, cols: int, rows: int, cellW: int, cell
     }
 }
 
-fn removeTab(host: mut &platform.PlatHost, tabs: mut &[]Tab, idx: int) {
-    if idx < 0 || idx >= len(tabs) { return }
-    platform.plat_pty_kill(host, tabs[idx].pty)
-    for i in idx..(len(tabs) - 1) {
-        swap(mut &tabs, i, i + 1)
-    }
-    let _dead = pop(mut &tabs)
-}
-
-fn findTabByPty(tabs: &[]Tab, pty: plat_types.PtyId): int {
-    for i in 0..len(tabs) {
-        if tabs[i].pty == pty { return i }
-    }
-    return -1
-}
-
-fn resizeAllTabs(host: mut &platform.PlatHost, tabs: mut &[]Tab,
-                 cols: int, rows: int, cellW: int, cellH: int) {
-    for i in 0..len(tabs) {
-        let g = mut &tabs[i].grid
-        g.resize(cols, rows, cellW, cellH)
-        platform.plat_pty_resize(host, tabs[i].pty, cols, rows, cols * cellW, rows * cellH)
-    }
-}
-
-fn flushGridOutputs(host: mut &platform.PlatHost, tab: mut &Tab, tabIdx: int,
-                    notifier: mut &lexterm_notify.Notifier, gBell: bool,
+fn flushGridOutputs(host: mut &platform.PlatHost, pty: plat_types.PtyId, grid: mut &grid_vt.GridState,
+                    paneIdx: int, notifier: mut &lexterm_notify.Notifier, gBell: bool,
                     bellUntilNs: mut &int, nowNs: int) {
-    let rep = tab.grid.takeReply()
+    let rep = grid.takeReply()
     if len(rep) > 0 {
-        sendPtyStr(host, tab.pty, &rep, true)
+        sendPtyStr(host, pty, &rep, true)
     }
-    let notifs = tab.grid.takeNotifications()
+    let notifs = grid.takeNotifications()
     for raw in &notifs {
-        notifier.feedFrom(raw, tabIdx)
+        notifier.feedFrom(raw, paneIdx)
     }
-    let clips = tab.grid.takeClipboard()
+    let clips = grid.takeClipboard()
     for req in &clips {
         let hasP = strings.indexOfByte(&req.selection, 'p', 0) >= 0
         let hasC = strings.indexOfByte(&req.selection, 'c', 0) >= 0 ||
@@ -185,25 +163,89 @@ fn flushGridOutputs(host: mut &platform.PlatHost, tab: mut &Tab, tabIdx: int,
             if os.envOr("LEXTERM_CLIPBOARD_READ", "1") == "0" { continue }
             let txt = platform.plat_clipboard_get(host, hasP && !hasC)
             let out = "\x1b]52;" + req.selection + ";" + base64.encode(&txt) + req.st
-            sendPtyStr(host, tab.pty, &out, true)
+            sendPtyStr(host, pty, &out, true)
         } else {
             if hasC { platform.plat_clipboard_set(host, &req.data, false) }
             if hasP { platform.plat_clipboard_set(host, &req.data, true) }
         }
     }
-    if tab.grid.takeBell() && gBell {
+    if grid.takeBell() && gBell {
         bellUntilNs = nowNs + 120000000
     }
 }
 
-fn writeNotificationReports(host: mut &platform.PlatHost, n: mut &lexterm_notify.Notifier, tabs: mut &[]Tab) {
+fn writeNotificationReports(host: mut &platform.PlatHost, n: mut &lexterm_notify.Notifier,
+                            mx: &mux.MuxState) {
     let reps = n.takeReports()
     for rep in &reps {
         if rep.focus { platform.plat_raise_window(host, u32(0)) }
-        if rep.source < 0 || rep.source >= len(tabs) { continue }
+        if rep.source < 0 || rep.source >= len(mx.panes) { continue }
+        if !mx.panes[rep.source].alive { continue }
         let out = "\x1b]99;" + rep.meta + ";" + rep.payload + "\x1b\\"
-        sendPtyStr(host, tabs[rep.source].pty, &out, false)
+        sendPtyStr(host, mx.panes[rep.source].pty, &out, false)
     }
+}
+
+fn collectTabTitles(mx: &mux.MuxState, grids: &[]grid_vt.GridState): []str {
+    var out: []str = []
+    for i in 0..len(mx.tabs) {
+        let ap = mx.tabs[i].activePane
+        var title = "shell"
+        if ap >= 0 && ap < len(mx.panes) {
+            let gi = mx.panes[ap].gridIdx
+            if gi >= 0 && gi < len(grids) && len(grids[gi].term.title) > 0 {
+                title = grids[gi].term.title.clone()
+            }
+        }
+        append(mut &out, title)
+    }
+    return out
+}
+
+fn paneOriginPx(ar: &arena.NodeArena, p: mux.Pane, scale: float, padPx: int): []int {
+    let idx = ar.lookup(p.widgetId)
+    if idx == arena.NULL_IDX { return [padPx, padPx] }
+    let n = ar.nodes[int(idx)]
+    let ox = int(vk_render.snapPx(n.rx(), scale)) + padPx
+    let oy = int(vk_render.snapPx(n.ry(), scale)) + padPx
+    return [ox, oy]
+}
+
+fn syncPaneGridSizes(host: mut &platform.PlatHost, ar: &arena.NodeArena, mx: &mux.MuxState,
+                     grids: mut &[]grid_vt.GridState, scale: float, padPx: int,
+                     cellW: int, cellH: int) {
+    let ps = mx.activeTabPanes()
+    for i in 0..len(ps) {
+        let pi = ps[i]
+        let p = mx.panes[pi]
+        let idx = ar.lookup(p.widgetId)
+        if idx == arena.NULL_IDX { continue }
+        let n = ar.nodes[int(idx)]
+        let x0 = int(vk_render.snapPx(n.rx(), scale))
+        let y0 = int(vk_render.snapPx(n.ry(), scale))
+        let x1 = int(vk_render.snapPx(n.rx() + n.rw(), scale))
+        let y1 = int(vk_render.snapPx(n.ry() + n.rh(), scale))
+        let wPx = max(1, x1 - x0)
+        let hPx = max(1, y1 - y0)
+        let nc = max(1, (wPx - 2 * padPx) / max(1, cellW))
+        let nr = max(1, (hPx - 2 * padPx) / max(1, cellH))
+        let gi = p.gridIdx
+        if gi >= 0 && gi < len(grids) {
+            if nc != grids[gi].term.cols || nr != grids[gi].term.rows ||
+               cellW != grids[gi].cellW || cellH != grids[gi].cellH {
+                grids[gi].resize(nc, nr, cellW, cellH)
+                platform.plat_pty_resize(host, p.pty, nc, nr, nc * cellW, nr * cellH)
+            }
+        }
+    }
+}
+
+fn closeActiveOrSpecificPane(host: mut &platform.PlatHost, mx: mut &mux.MuxState, paneIdx: int): bool {
+    if paneIdx < 0 || paneIdx >= len(mx.panes) { return len(mx.tabs) == 0 }
+    if mx.panes[paneIdx].alive {
+        platform.plat_pty_kill(host, mx.panes[paneIdx].pty)
+    }
+    return mx.closePane(paneIdx)
 }
 
 fn main() {
@@ -333,34 +375,48 @@ fn main() {
         }
     }
 
-    let pad = cfg.padding
-    let tabH0 = if tabsVisible(&cfg.tabBar, initialTabs) { lineH + 8 } else { 0 }
-    var cols = max(1, (metrics.widthPx - 2 * pad) / max(1, cellW))
-    var rows = max(1, (metrics.heightPx - tabH0 - 2 * pad) / max(1, cellH))
+    var scale = if metrics.scaleQ16 > u32(0) { float(metrics.scaleQ16) / 65536.0f } else { 1.0f }
+    var winWPt = if metrics.widthPt > 0 { metrics.widthPt } else { max(1, int(float(metrics.widthPx) / scale)) }
+    var winHPt = if metrics.heightPt > 0 { metrics.heightPt } else { max(1, int(float(metrics.heightPx) / scale)) }
+    let padPt = cfg.padding
+    var padPx = int(vk_render.snapPx(float(padPt), scale))
+    let tabHPt = max(22, int(float(lineH + 8) / scale))
+    let tabH0 = if tabsVisible(&cfg.tabBar, initialTabs) { tabHPt } else { 0 }
+    var initCols = max(1, (metrics.widthPx - 2 * padPx) / max(1, cellW))
+    var initRows = max(1, (metrics.heightPx - int(float(tabH0) * scale) - 2 * padPx) / max(1, cellH))
 
     var notifier = lexterm_notify.newNotifier(cfg.notifications)
-    var tabs: []Tab = []
+    var grids: []grid_vt.GridState = []
+    var mx = mux.newMuxState()
+    var ar = arena.newArena()
+    mux.initStyles(mut &ar, cfg.foreground, cfg.background)
+
     var k0 = 0
     while k0 < initialTabs {
-        match spawnTab(mut &host, cols, rows, cellW, cellH, &shell, runArgs.clone(),
-                       cfg.scrollback, cfg.foreground, cfg.background, cfg.cursor, &cfg.palette) {
-            Some(t) { append(mut &tabs, t) }
+        match spawnPaneGrid(mut &host, mut &grids, initCols, initRows, cellW, cellH,
+                            &shell, runArgs.clone(), cfg.scrollback,
+                            cfg.foreground, cfg.background, cfg.cursor, &cfg.palette) {
+            Some(sp) { let _ti = mx.addTab(sp.pty, sp.gridIdx) }
             None { die("failed to start shell") }
         }
         k0 += 1
     }
-    var active = 0
+    mx.activeTab = 0
 
-    legacy_render.initFbits()
-    var bk: []legacy_render.Backend = []
+    let tm = layout_clay.TextMetrics{charW: float(cellW) / scale, lineH: float(lineH) / scale}
+    let initTitles = collectTabTitles(&mx, &grids)
+    mx.rebuildArena(mut &ar, winWPt, winHPt, &cfg.tabBar, tabHPt, &initTitles)
+    let _st0 = layout_clay.runLayout(mut &ar, float(winWPt), float(winHPt), tm)
+    syncPaneGridSizes(mut &host, &ar, &mx, mut &grids, scale, padPx, cellW, cellH)
+
+    vk_render.initFbits()
+    var bk: []vk_render.VkBackend = []
     if !isHeadless {
-        append(mut &bk, legacy_render.newBackend(winPtr, cfg.vsync))
+        append(mut &bk, vk_render.newVkBackend(winPtr, cfg.vsync))
     }
-    var ren = legacy_render.newRenderer()
-    var rc = legacy_render.newRowCache()
-    var fv = legacy_render.newFrameVerts()
-    var shapers: []legacy_render.Shaper = []
-    var sizingFonts: []legacy_render.SizingFont = []
+    var fb = vk_render.newFrameBuilder()
+    var shapers: []vk_render.Shaper = []
+    var sizingFonts: []vk_render.SizingFont = []
 
     let bufSize = 65536
     var rbuf: []byte = array(bufSize, 0)
@@ -368,6 +424,7 @@ fn main() {
     var textScratch: []byte = []
 
     var lastTitle = ""
+    var lastTitlesKey = ""
     var hoverUri = ""
     var lastMouseX = 0
     var lastMouseY = 0
@@ -376,7 +433,8 @@ fn main() {
     var lastRenderNs = 0
     var dirty = true
     var needImmediate = true
-    var needResize = false
+    var needRebuild = false
+    var needLayout = false
     var blinkOn = true
     var frames = 0
     var running = true
@@ -386,7 +444,8 @@ fn main() {
         let phase = (loopNs / 500000000) % 2 == 0
         if phase != blinkOn {
             blinkOn = phase
-            if (len(tabs) > 0 && tabs[active].grid.term.cursorBlinking()) || rc.anyBlink() {
+            let gi = mx.activeGridIdx()
+            if gi >= 0 && gi < len(grids) && grids[gi].term.cursorBlinking() {
                 dirty = true
             }
         }
@@ -414,18 +473,27 @@ fn main() {
                 plat_types.PlatformEventKind.Quit { running = false }
                 plat_types.PlatformEventKind.WindowCloseReq { running = false }
                 plat_types.PlatformEventKind.WindowFocus {
-                    if len(tabs) > 0 && tabs[active].grid.term.focusReporting() {
+                    let gi = mx.activeGridIdx()
+                    if gi >= 0 && gi < len(grids) && grids[gi].term.focusReporting() {
+                        let pi = mx.activePaneIdx()
                         let seq = if ev.a != 0 { "\x1b[I" } else { "\x1b[O" }
-                        sendPtyStr(mut &host, tabs[active].pty, &seq, true)
+                        sendPtyStr(mut &host, mx.panes[pi].pty, &seq, true)
                     }
                 }
                 plat_types.PlatformEventKind.WindowResized {
                     metrics = platform.plat_window_metrics(&host, u32(ev.id))
-                    needResize = true
+                    scale = if metrics.scaleQ16 > u32(0) { float(metrics.scaleQ16) / 65536.0f } else { 1.0f }
+                    winWPt = if metrics.widthPt > 0 { metrics.widthPt } else { max(1, int(float(metrics.widthPx) / scale)) }
+                    winHPt = if metrics.heightPt > 0 { metrics.heightPt } else { max(1, int(float(metrics.heightPx) / scale)) }
+                    padPx = int(vk_render.snapPx(float(padPt), scale))
+                    ar.patchSizes(mx.rootWidgetId, arena.axisFixed(winWPt), arena.axisFixed(winHPt))
+                    needLayout = true
+                    dirty = true
                 }
                 plat_types.PlatformEventKind.PtyReadable {
-                    let ti = findTabByPty(&tabs, ev.id)
-                    if ti >= 0 {
+                    let pi = mx.findPaneByPty(ev.id)
+                    if pi >= 0 {
+                        let gi = mx.panes[pi].gridIdx
                         var reads = 0
                         var totalRead = 0
                         while reads < 8 && totalRead < 262144 {
@@ -433,23 +501,21 @@ fn main() {
                             let n = res.n
                             let st = res.status
                             if n > 0 {
-                                tabs[ti].grid.feed(&rbuf[0..n], time.monotonicNs())
-                                flushGridOutputs(mut &host, mut &tabs[ti], ti, mut &notifier,
-                                                 cfg.bell, mut &bellUntilNs, loopNs)
+                                grids[gi].feed(&rbuf[0..n], time.monotonicNs())
+                                flushGridOutputs(mut &host, ev.id, mut &grids[gi], pi,
+                                                 mut &notifier, cfg.bell, mut &bellUntilNs, loopNs)
                                 dirty = true
                                 reads += 1
                                 totalRead += n
                             } else {
                                 match st {
                                     plat_types.IoStatus.Closed {
-                                        removeTab(mut &host, mut &tabs, ti)
-                                        if len(tabs) == 0 { running = false; active = 0 }
-                                        else {
-                                            if ti < active { active -= 1 }
-                                            else if active >= len(tabs) { active = len(tabs) - 1 }
+                                        if closeActiveOrSpecificPane(mut &host, mut &mx, pi) {
+                                            running = false
+                                        } else {
+                                            needRebuild = true
                                             dirty = true
                                             needImmediate = true
-                                            needResize = true
                                         }
                                         break
                                     }
@@ -462,99 +528,159 @@ fn main() {
                     }
                 }
                 plat_types.PlatformEventKind.PtyExited {
-                    let ti = findTabByPty(&tabs, ev.id)
-                    if ti >= 0 {
-                        removeTab(mut &host, mut &tabs, ti)
-                        if len(tabs) == 0 { running = false; active = 0 }
-                        else {
-                            if ti < active { active -= 1 }
-                            else if active >= len(tabs) { active = len(tabs) - 1 }
+                    let pi = mx.findPaneByPty(ev.id)
+                    if pi >= 0 {
+                        if closeActiveOrSpecificPane(mut &host, mut &mx, pi) {
+                            running = false
+                        } else {
+                            needRebuild = true
                             dirty = true
                             needImmediate = true
-                            needResize = true
                         }
                     }
                 }
                 plat_types.PlatformEventKind.ImeCommit {
-                    if len(tabs) == 0 { continue }
+                    let gi = mx.activeGridIdx()
+                    let pi = mx.activePaneIdx()
+                    if gi < 0 || pi < 0 { continue }
                     let mods = int(ev.a)
-                    if (tabs[active].grid.term.keyFlags() & 8) == 0 && (mods & 0x300) == 0 {
+                    if (grids[gi].term.keyFlags() & 8) == 0 && (mods & 0x300) == 0 {
                         let off = int(ev.c >> 12)
                         let n = int(ev.c & u32(0xFFF))
                         if off >= 0 && off + n <= len(textScratch) && n > 0 {
-                            let tm = mut &tabs[active].grid.term
-                            if tm.scrollOffset() > 0 { tm.scrollToBottom(); dirty = true }
-                            if tabs[active].grid.sel.active {
-                                tabs[active].grid.sel.clear()
+                            let tmRef = mut &grids[gi].term
+                            if tmRef.scrollOffset() > 0 { tmRef.scrollToBottom(); dirty = true }
+                            if grids[gi].sel.active {
+                                grids[gi].sel.clear()
                                 dirty = true
                             }
                             let slice = &textScratch[off..(off + n)]
-                            let _wr = platform.plat_pty_write(mut &host, tabs[active].pty, slice)
+                            let _wr = platform.plat_pty_write(mut &host, mx.panes[pi].pty, slice)
                         }
                     }
                     needImmediate = true
                 }
                 plat_types.PlatformEventKind.PointerMove {
-                    if len(tabs) == 0 { continue }
-                    let mx = int(ev.a)
-                    let my = int(ev.b)
-                    lastMouseX = mx
-                    lastMouseY = my
-                    let tabH = if tabsVisible(&cfg.tabBar, len(tabs)) { lineH + 8 } else { 0 }
-                    let hcx = cellCol(mx, pad, cellW, tabs[active].grid.term.cols)
-                    let hcy = cellRow(my, pad, tabH, cellH, tabs[active].grid.term.rows)
-                    let newHover: &str = if hcx >= 0 && hcy >= 0 && (tabH == 0 || my >= tabH) {
-                        tabs[active].grid.term.viewCellLinkUri(hcx, hcy)
-                    } else { "" }
-                    if newHover != &hoverUri {
-                        hoverUri = newHover.clone()
-                        dirty = true
-                    }
-                    let enc = tabs[active].grid.term.mouseEncoding()
-                    if tabs[active].grid.sel.dragging {
-                        if hcx >= 0 && hcy >= 0 {
-                            tabs[active].grid.sel.update(hcx, hcy)
+                    let pmx = int(ev.a)
+                    let pmy = int(ev.b)
+                    lastMouseX = pmx
+                    lastMouseY = pmy
+                    let xPt = float(pmx) / scale
+                    let yPt = float(pmy) / scale
+
+                    if mx.draggingSplitIdx >= 0 {
+                        if mx.dragDividerTo(mut &ar, mx.draggingSplitIdx, xPt, yPt) {
+                            needLayout = true
                             dirty = true
                         }
-                    } else if enc == 1006 || enc == 1016 {
-                        let mmode = tabs[active].grid.term.mouseMode()
-                        if mmode == 1003 || (mmode == 1002 && gMouseButton >= 0) {
-                            let pos = mouseCoordPair(enc, mx, my, pad, tabH, cellW, cellH,
-                                                     tabs[active].grid.term.cols, tabs[active].grid.term.rows)
-                            if len(pos) == 2 {
-                                let code = if mmode == 1003 && gMouseButton < 0 { 35 } else { 32 + gMouseButton }
-                                let rep = grid_vt.formatMouseSgr(code + mouseMods(int(ev.c)), pos[0], pos[1], false)
-                                sendPtyStr(mut &host, tabs[active].pty, &rep, false)
+                        needImmediate = true
+                        continue
+                    }
+
+                    let hitWid = mx.hitTestInteractive(&ar, xPt, yPt)
+                    if hitWid != mx.hoveredWidgetId {
+                        if mx.hoveredWidgetId != u32(0) {
+                            ar.setStateBit(mx.hoveredWidgetId, arena.STATE_HOVERED, false)
+                        }
+                        mx.hoveredWidgetId = hitWid
+                        if hitWid != u32(0) {
+                            ar.setStateBit(hitWid, arena.STATE_HOVERED, true)
+                        }
+                        dirty = true
+                    }
+
+                    let pi = mx.activePaneIdx()
+                    let gi = mx.activeGridIdx()
+                    if pi >= 0 && gi >= 0 {
+                        let orig = paneOriginPx(&ar, mx.panes[pi], scale, padPx)
+                        let hcx = cellCol(pmx, orig[0], cellW, grids[gi].term.cols)
+                        let hcy = cellRow(pmy, orig[1], cellH, grids[gi].term.rows)
+                        let newHover: &str = if hcx >= 0 && hcy >= 0 {
+                            grids[gi].term.viewCellLinkUri(hcx, hcy)
+                        } else { "" }
+                        if newHover != &hoverUri {
+                            hoverUri = newHover.clone()
+                            dirty = true
+                        }
+                        let enc = grids[gi].term.mouseEncoding()
+                        if grids[gi].sel.dragging {
+                            if hcx >= 0 && hcy >= 0 {
+                                grids[gi].sel.update(hcx, hcy)
+                                dirty = true
+                            }
+                        } else if enc == 1006 || enc == 1016 {
+                            let mmode = grids[gi].term.mouseMode()
+                            if mmode == 1003 || (mmode == 1002 && gMouseButton >= 0) {
+                                let pos = mouseCoordPair(enc, pmx, pmy, orig[0], orig[1], cellW, cellH,
+                                                         grids[gi].term.cols, grids[gi].term.rows)
+                                if len(pos) == 2 {
+                                    let code = if mmode == 1003 && gMouseButton < 0 { 35 } else { 32 + gMouseButton }
+                                    let rep = grid_vt.formatMouseSgr(code + mouseMods(int(ev.c)), pos[0], pos[1], false)
+                                    sendPtyStr(mut &host, mx.panes[pi].pty, &rep, false)
+                                }
                             }
                         }
                     }
                     needImmediate = true
                 }
                 plat_types.PlatformEventKind.PointerButton {
-                    if len(tabs) == 0 { continue }
                     let button = int(ev.a)
                     let down = ev.b != 0
                     let clicks = int((ev.c >> 16) & u32(0xFF))
                     let mstat = int(ev.c & u32(0xFFFF))
-                    let mx = lastMouseX
-                    let my = lastMouseY
-                    let tabH = if tabsVisible(&cfg.tabBar, len(tabs)) { lineH + 8 } else { 0 }
-                    let tw = tabWidth(metrics.widthPx, len(tabs))
-                    if down && tabH > 0 && my < tabH {
-                        let want = mx / max(1, tw)
-                        if want >= 0 && want < len(tabs) { active = want }
-                        tabs[active].grid.sel.clear()
+                    let pmx = lastMouseX
+                    let pmy = lastMouseY
+                    let xPt = float(pmx) / scale
+                    let yPt = float(pmy) / scale
+
+                    if !down && mx.draggingSplitIdx >= 0 {
+                        let divWid = mx.splits[mx.draggingSplitIdx].divWidgetId
+                        ar.setStateBit(divWid, arena.STATE_ACTIVE, false)
+                        mx.draggingSplitIdx = -1
                         dirty = true
-                    } else {
-                        let cx = cellCol(mx, pad, cellW, tabs[active].grid.term.cols)
-                        let cy = cellRow(my, pad, tabH, cellH, tabs[active].grid.term.rows)
+                        needImmediate = true
+                        continue
+                    }
+
+                    if down && button == 1 {
+                        let hitWid = mx.hitTestInteractive(&ar, xPt, yPt)
+                        let sidx = mx.findSplitByDivider(hitWid)
+                        if sidx >= 0 {
+                            mx.draggingSplitIdx = sidx
+                            ar.setStateBit(hitWid, arena.STATE_ACTIVE, true)
+                            dirty = true
+                            needImmediate = true
+                            continue
+                        }
+                        let hitTab = mx.hitTestTab(&ar, xPt, yPt)
+                        if hitTab >= 0 {
+                            mx.activeTab = hitTab
+                            needRebuild = true
+                            dirty = true
+                            needImmediate = true
+                            continue
+                        }
+                        let hitPane = mx.hitTestPane(&ar, xPt, yPt)
+                        if hitPane >= 0 && hitPane != mx.activePaneIdx() {
+                            mx.tabs[mx.activeTab].activePane = hitPane
+                            needRebuild = true
+                            dirty = true
+                        }
+                    }
+
+                    let pi = mx.activePaneIdx()
+                    let gi = mx.activeGridIdx()
+                    if pi >= 0 && gi >= 0 {
+                        let orig = paneOriginPx(&ar, mx.panes[pi], scale, padPx)
+                        let cx = cellCol(pmx, orig[0], cellW, grids[gi].term.cols)
+                        let cy = cellRow(pmy, orig[1], cellH, grids[gi].term.rows)
                         if cx >= 0 && cy >= 0 {
                             let shift = (mstat & 0x3) != 0
                             let ctrl = (mstat & 0xC0) != 0
-                            let enc = tabs[active].grid.term.mouseEncoding()
-                            let appMouse = tabs[active].grid.term.mouseMode() != 0 && (enc == 1006 || enc == 1016)
+                            let enc = grids[gi].term.mouseEncoding()
+                            let appMouse = grids[gi].term.mouseMode() != 0 && (enc == 1006 || enc == 1016)
                             if button == 1 && down && ctrl && (shift || !appMouse) {
-                                let uri = tabs[active].grid.term.viewCellLinkUri(cx, cy)
+                                let uri = grids[gi].term.viewCellLinkUri(cx, cy)
                                 if len(uri) > 0 && safeUrlScheme(uri) {
                                     let _ok = platform.plat_open_url(&host, uri)
                                     continue
@@ -562,23 +688,23 @@ fn main() {
                             }
                             if button == 1 && down && (shift || !appMouse) {
                                 if clicks >= 2 {
-                                    tabs[active].grid.sel.start(0, cy)
-                                    tabs[active].grid.sel.update(tabs[active].grid.term.cols - 1, cy)
+                                    grids[gi].sel.start(0, cy)
+                                    grids[gi].sel.update(grids[gi].term.cols - 1, cy)
                                 } else {
-                                    tabs[active].grid.sel.start(cx, cy)
+                                    grids[gi].sel.start(cx, cy)
                                 }
                                 dirty = true
-                            } else if button == 1 && !down && tabs[active].grid.sel.dragging {
-                                tabs[active].grid.sel.dragging = false
+                            } else if button == 1 && !down && grids[gi].sel.dragging {
+                                grids[gi].sel.dragging = false
                                 dirty = true
                             } else if appMouse {
                                 let b = if button == 1 { 0 } else if button == 2 { 1 } else if button == 3 { 2 } else { -1 }
-                                let pos = mouseCoordPair(enc, mx, my, pad, tabH, cellW, cellH,
-                                                         tabs[active].grid.term.cols, tabs[active].grid.term.rows)
+                                let pos = mouseCoordPair(enc, pmx, pmy, orig[0], orig[1], cellW, cellH,
+                                                         grids[gi].term.cols, grids[gi].term.rows)
                                 if b >= 0 && len(pos) == 2 {
                                     if down { gMouseButton = b } else { gMouseButton = -1 }
                                     let rep = grid_vt.formatMouseSgr(b + mouseMods(mstat), pos[0], pos[1], !down)
-                                    sendPtyStr(mut &host, tabs[active].pty, &rep, false)
+                                    sendPtyStr(mut &host, mx.panes[pi].pty, &rep, false)
                                 }
                             }
                         }
@@ -586,39 +712,43 @@ fn main() {
                     needImmediate = true
                 }
                 plat_types.PlatformEventKind.PointerScroll {
-                    if len(tabs) == 0 { continue }
+                    let pi = mx.activePaneIdx()
+                    let gi = mx.activeGridIdx()
+                    if pi < 0 || gi < 0 { continue }
                     let dy = int(ev.b) / 65536
                     let mods = int(ev.c)
                     let shift = (mods & 0x3) != 0
-                    let tabH = if tabsVisible(&cfg.tabBar, len(tabs)) { lineH + 8 } else { 0 }
-                    let enc = tabs[active].grid.term.mouseEncoding()
-                    if !shift && tabs[active].grid.term.mouseMode() != 0 && (enc == 1006 || enc == 1016) {
-                        let pos = mouseCoordPair(enc, lastMouseX, lastMouseY, pad, tabH, cellW, cellH,
-                                                 tabs[active].grid.term.cols, tabs[active].grid.term.rows)
+                    let enc = grids[gi].term.mouseEncoding()
+                    if !shift && grids[gi].term.mouseMode() != 0 && (enc == 1006 || enc == 1016) {
+                        let orig = paneOriginPx(&ar, mx.panes[pi], scale, padPx)
+                        let pos = mouseCoordPair(enc, lastMouseX, lastMouseY, orig[0], orig[1], cellW, cellH,
+                                                 grids[gi].term.cols, grids[gi].term.rows)
                         if len(pos) == 2 && dy != 0 {
                             let code = if dy > 0 { 64 } else { 65 }
                             let rep = grid_vt.formatMouseSgr(code + mouseMods(mods), pos[0], pos[1], false)
-                            sendPtyStr(mut &host, tabs[active].pty, &rep, false)
+                            sendPtyStr(mut &host, mx.panes[pi].pty, &rep, false)
                         }
                     } else if dy > 0 {
-                        tabs[active].grid.term.scrollUp(3)
+                        grids[gi].term.scrollUp(3)
                         dirty = true
                     } else if dy < 0 {
-                        tabs[active].grid.term.scrollDown(3)
+                        grids[gi].term.scrollDown(3)
                         dirty = true
                     }
                     needImmediate = true
                 }
                 plat_types.PlatformEventKind.Key {
-                    if len(tabs) == 0 { continue }
+                    let pi = mx.activePaneIdx()
+                    let gi = mx.activeGridIdx()
+                    if pi < 0 || gi < 0 { continue }
                     let key = int(ev.a)
                     let action = int(ev.c >> 16)
                     let mods = int(ev.c & u32(0xFFFF))
-                    let kflags = tabs[active].grid.term.keyFlags()
+                    let kflags = grids[gi].term.keyFlags()
                     if action == 3 {
                         if (kflags & 2) != 0 && ((kflags & 8) != 0 || ((kflags & 1) != 0 && grid_vt.disambiguated(key, mods))) {
                             let out = grid_vt.encodeKitty(key, mods, 3, kflags)
-                            sendPtyStr(mut &host, tabs[active].pty, &out, false)
+                            sendPtyStr(mut &host, mx.panes[pi].pty, &out, false)
                         }
                         continue
                     }
@@ -627,64 +757,100 @@ fn main() {
                     let shift = (mods & 3) != 0
                     let lk = grid_vt.lowerKey(key)
                     if shift && key == 0x4000004B {
-                        tabs[active].grid.term.scrollUp(rows - 1)
+                        grids[gi].term.scrollUp(max(1, grids[gi].term.rows - 1))
                         dirty = true
                     } else if shift && key == 0x4000004E {
-                        tabs[active].grid.term.scrollDown(rows - 1)
+                        grids[gi].term.scrollDown(max(1, grids[gi].term.rows - 1))
                         dirty = true
                     } else if shift && key == 0x4000004A {
-                        tabs[active].grid.term.scrollUp(1000000)
+                        grids[gi].term.scrollUp(1000000)
                         dirty = true
                     } else if shift && key == 0x4000004D {
-                        tabs[active].grid.term.scrollToBottom()
+                        grids[gi].term.scrollToBottom()
                         dirty = true
-                    } else if ctrl && shift && lk == 116 {
-                        match spawnTab(mut &host, cols, rows, cellW, cellH, &shell, runArgs.clone(),
-                                       cfg.scrollback, cfg.foreground, cfg.background, cfg.cursor, &cfg.palette) {
-                            Some(t) {
-                                append(mut &tabs, t)
-                                active = len(tabs) - 1
-                                dirty = true
-                                needResize = true
-                                tabs[active].grid.sel.clear()
+                    } else if ctrl && shift && lk == 104 { // Ctrl+Shift+H: horizontal split
+                        match spawnPaneGrid(mut &host, mut &grids, max(1, grids[gi].term.cols / 2), grids[gi].term.rows,
+                                            cellW, cellH, &shell, runArgs.clone(), cfg.scrollback,
+                                            cfg.foreground, cfg.background, cfg.cursor, &cfg.palette) {
+                            Some(sp) {
+                                if mx.splitActivePane(false, sp.pty, sp.gridIdx) {
+                                    needRebuild = true
+                                    dirty = true
+                                }
                             }
                             None {}
                         }
-                    } else if ctrl && shift && (lk == 113 || lk == 119) {
-                        removeTab(mut &host, mut &tabs, active)
-                        if len(tabs) == 0 { running = false; active = 0 }
-                        else if active >= len(tabs) { active = len(tabs) - 1 }
+                    } else if ctrl && shift && (lk == 106 || key == 0x0D) { // Ctrl+Shift+J / Enter: vertical split
+                        match spawnPaneGrid(mut &host, mut &grids, grids[gi].term.cols, max(1, grids[gi].term.rows / 2),
+                                            cellW, cellH, &shell, runArgs.clone(), cfg.scrollback,
+                                            cfg.foreground, cfg.background, cfg.cursor, &cfg.palette) {
+                            Some(sp) {
+                                if mx.splitActivePane(true, sp.pty, sp.gridIdx) {
+                                    needRebuild = true
+                                    dirty = true
+                                }
+                            }
+                            None {}
+                        }
+                    } else if ctrl && shift && (lk == 110 || key == 93 || key == 125) { // next split pane
+                        mx.cycleFocus(1)
+                        needRebuild = true
                         dirty = true
-                        needResize = true
-                    } else if ctrl && shift && lk == 9 {
-                        active = (active - 1 + len(tabs)) % len(tabs)
+                    } else if ctrl && shift && (key == 91 || key == 123) { // prev split pane
+                        mx.cycleFocus(-1)
+                        needRebuild = true
                         dirty = true
-                        tabs[active].grid.sel.clear()
-                    } else if ctrl && lk == 9 {
-                        active = (active + 1) % len(tabs)
-                        dirty = true
-                        tabs[active].grid.sel.clear()
+                    } else if ctrl && shift && lk == 116 { // Ctrl+Shift+T: new tab
+                        match spawnPaneGrid(mut &host, mut &grids, initCols, initRows, cellW, cellH,
+                                            &shell, runArgs.clone(), cfg.scrollback,
+                                            cfg.foreground, cfg.background, cfg.cursor, &cfg.palette) {
+                            Some(sp) {
+                                let _ti = mx.addTab(sp.pty, sp.gridIdx)
+                                needRebuild = true
+                                dirty = true
+                            }
+                            None {}
+                        }
+                    } else if ctrl && shift && (lk == 113 || lk == 119) { // Ctrl+Shift+Q / W: close pane/tab
+                        if closeActiveOrSpecificPane(mut &host, mut &mx, pi) {
+                            running = false
+                        } else {
+                            needRebuild = true
+                            dirty = true
+                        }
+                    } else if ctrl && shift && lk == 9 { // Ctrl+Shift+Tab
+                        if len(mx.tabs) > 1 {
+                            mx.activeTab = (mx.activeTab - 1 + len(mx.tabs)) % len(mx.tabs)
+                            needRebuild = true
+                            dirty = true
+                        }
+                    } else if ctrl && lk == 9 { // Ctrl+Tab
+                        if len(mx.tabs) > 1 {
+                            mx.activeTab = (mx.activeTab + 1) % len(mx.tabs)
+                            needRebuild = true
+                            dirty = true
+                        }
                     } else if ctrl && shift && lk == 97 {
-                        tabs[active].grid.sel.start(0, 0)
-                        tabs[active].grid.sel.update(tabs[active].grid.term.cols - 1, tabs[active].grid.term.rows - 1)
+                        grids[gi].sel.start(0, 0)
+                        grids[gi].sel.update(grids[gi].term.cols - 1, grids[gi].term.rows - 1)
                         dirty = true
                     } else if ctrl && shift && lk == 99 {
-                        let txt = tabs[active].grid.copySelection()
+                        let txt = grids[gi].copySelection()
                         if len(txt) > 0 { platform.plat_clipboard_set(mut &host, &txt, false) }
                     } else if ctrl && shift && lk == 118 {
-                        let tm = mut &tabs[active].grid.term
-                        if tm.scrollOffset() > 0 { tm.scrollToBottom() }
+                        let tmRef = mut &grids[gi].term
+                        if tmRef.scrollOffset() > 0 { tmRef.scrollToBottom() }
                         let txt = platform.plat_clipboard_get(&host, false)
                         if len(txt) > 0 {
-                            if tm.bracketedPaste() {
-                                sendPtyStr(mut &host, tabs[active].pty, "\x1b[200~", false)
-                                sendPtyStr(mut &host, tabs[active].pty, &txt, false)
-                                sendPtyStr(mut &host, tabs[active].pty, "\x1b[201~", false)
+                            if tmRef.bracketedPaste() {
+                                sendPtyStr(mut &host, mx.panes[pi].pty, "\x1b[200~", false)
+                                sendPtyStr(mut &host, mx.panes[pi].pty, &txt, false)
+                                sendPtyStr(mut &host, mx.panes[pi].pty, "\x1b[201~", false)
                             } else {
-                                sendPtyStr(mut &host, tabs[active].pty, &txt, false)
+                                sendPtyStr(mut &host, mx.panes[pi].pty, &txt, false)
                             }
                         }
-                        if tabs[active].grid.sel.active { tabs[active].grid.sel.clear() }
+                        if grids[gi].sel.active { grids[gi].sel.clear() }
                         dirty = true
                     } else if !isHeadless && ctrl && (key == 43 || key == 61 || key == 45 || key == 48 ||
                                        key == 0x40000057 || key == 0x40000058 ||
@@ -707,9 +873,9 @@ fn main() {
                                     fsArr[0] = nfs
                                     fontPx = newPx
                                     shapers = []
-                                    legacy_render.resetAtlas(mut &ren.atlas)
+                                    vk_render.resetAtlas(mut &fb.atlas)
+                                    needRebuild = true
                                     dirty = true
-                                    needResize = true
                                 }
                                 None {}
                             }
@@ -719,14 +885,14 @@ fn main() {
                         if (kflags & 8) != 0 || ((kflags & 1) != 0 && grid_vt.disambiguated(key, mods)) {
                             out = grid_vt.encodeKitty(key, mods, kev, kflags)
                         } else {
-                            out = grid_vt.encodeKey(key, mods, tabs[active].grid.term.cursorKeysApp())
+                            out = grid_vt.encodeKey(key, mods, grids[gi].term.cursorKeysApp())
                         }
                         if len(out) > 0 {
-                            let tm = mut &tabs[active].grid.term
-                            if tm.scrollOffset() > 0 { tm.scrollToBottom(); dirty = true }
-                            sendPtyStr(mut &host, tabs[active].pty, &out, false)
-                            if tabs[active].grid.sel.active {
-                                tabs[active].grid.sel.clear()
+                            let tmRef = mut &grids[gi].term
+                            if tmRef.scrollOffset() > 0 { tmRef.scrollToBottom(); dirty = true }
+                            sendPtyStr(mut &host, mx.panes[pi].pty, &out, false)
+                            if grids[gi].sel.active {
+                                grids[gi].sel.clear()
                                 dirty = true
                             }
                         }
@@ -741,66 +907,93 @@ fn main() {
         }
 
         notifier.pump()
-        writeNotificationReports(mut &host, mut &notifier, mut &tabs)
+        writeNotificationReports(mut &host, mut &notifier, &mx)
         if !running { break }
 
-        if needResize {
-            needResize = false
-            let tabH = if tabsVisible(&cfg.tabBar, len(tabs)) { lineH + 8 } else { 0 }
-            let nc = max(1, (metrics.widthPx - 2 * pad) / max(1, cellW))
-            let nr = max(1, (metrics.heightPx - tabH - 2 * pad) / max(1, cellH))
-            if nc != cols || nr != rows {
-                cols = nc
-                rows = nr
-                resizeAllTabs(mut &host, mut &tabs, cols, rows, cellW, cellH)
-                dirty = true
+        // Refresh tab titles in arena if any changed
+        let titles = collectTabTitles(&mx, &grids)
+        var tkey = ""
+        for ti in 0..len(titles) { tkey += titles[ti] + "\n" }
+        if tkey != &lastTitlesKey {
+            lastTitlesKey = tkey
+            if tabsVisible(&cfg.tabBar, len(mx.tabs)) {
+                for ti in 0..len(mx.tabs) {
+                    ar.patchText(mx.tabs[ti].tabTextId, &titles[ti])
+                }
+                needLayout = true
             }
         }
 
-        if len(tabs) > 0 {
-            let title = if len(tabs[active].grid.term.title) > 0 { &tabs[active].grid.term.title } else { "lexterm" }
+        if needRebuild {
+            needRebuild = false
+            mx.rebuildArena(mut &ar, winWPt, winHPt, &cfg.tabBar, tabHPt, &titles)
+            needLayout = true
+        }
+
+        if needLayout || len(ar.dirtyRoots) > 0 {
+            needLayout = false
+            let curTm = layout_clay.TextMetrics{charW: float(cellW) / scale, lineH: float(lineH) / scale}
+            let _ls = layout_clay.runLayout(mut &ar, float(winWPt), float(winHPt), curTm)
+            syncPaneGridSizes(mut &host, &ar, &mx, mut &grids, scale, padPx, cellW, cellH)
+        }
+
+        // Window title & cursor shape
+        let actGi = mx.activeGridIdx()
+        if actGi >= 0 && actGi < len(grids) {
+            let title = if len(grids[actGi].term.title) > 0 { &grids[actGi].term.title } else { "lexterm" }
             if title != &lastTitle {
                 lastTitle = title.clone()
                 platform.plat_set_window_title(mut &host, u32(0), title)
             }
-            let pName: &str = tabs[active].grid.term.pointerShape()
-            if len(pName) > 0 {
-                platform.plat_set_cursor(mut &host, u32(0), plat_types.cursorShapeFromName(pName))
-            } else if len(hoverUri) > 0 {
-                platform.plat_set_cursor(mut &host, u32(0), plat_types.CursorShape.Pointer)
+            if mx.draggingSplitIdx >= 0 {
+                let s = mx.splits[mx.draggingSplitIdx]
+                platform.plat_set_cursor(mut &host, u32(0),
+                    if s.dirCol { plat_types.CursorShape.ResizeNS } else { plat_types.CursorShape.ResizeEW })
             } else {
-                platform.plat_set_cursor(mut &host, u32(0), plat_types.CursorShape.Default)
+                let divIdx = mx.findSplitByDivider(mx.hoveredWidgetId)
+                if divIdx >= 0 {
+                    let s = mx.splits[divIdx]
+                    platform.plat_set_cursor(mut &host, u32(0),
+                        if s.dirCol { plat_types.CursorShape.ResizeNS } else { plat_types.CursorShape.ResizeEW })
+                } else if mx.hoveredWidgetId != u32(0) {
+                    platform.plat_set_cursor(mut &host, u32(0), plat_types.CursorShape.Pointer)
+                } else {
+                    let pName: &str = grids[actGi].term.pointerShape()
+                    if len(pName) > 0 {
+                        platform.plat_set_cursor(mut &host, u32(0), plat_types.cursorShapeFromName(pName))
+                    } else if len(hoverUri) > 0 {
+                        platform.plat_set_cursor(mut &host, u32(0), plat_types.CursorShape.Pointer)
+                    } else {
+                        platform.plat_set_cursor(mut &host, u32(0), plat_types.CursorShape.Default)
+                    }
+                }
             }
         }
 
         let nowRender = time.monotonicNs()
-        let synced = len(tabs) > 0 && tabs[active].grid.term.syncActive() &&
-                     (tabs[active].grid.syncSinceNs == 0 || (nowRender - tabs[active].grid.syncSinceNs) < 500000000)
+        let synced = actGi >= 0 && actGi < len(grids) && grids[actGi].term.syncActive() &&
+                     (grids[actGi].syncSinceNs == 0 || (nowRender - grids[actGi].syncSinceNs) < 500000000)
         let paced = needImmediate || len(wantCap) > 0 || lastRenderNs == 0 ||
                     (nowRender - lastRenderNs) >= 8000000
         if dirty && paced && (!synced || len(wantCap) > 0) {
-            if !isHeadless && len(bk) > 0 {
-                var grids: []grid_vt.GridState = []
-                for ti in 0..len(tabs) { append(mut &grids, tabs[ti].grid.clone()) }
-                let tabH = if tabsVisible(&cfg.tabBar, len(tabs)) { lineH + 8 } else { 0 }
-                let th = legacy_render.RenderTheme{
+            if !isHeadless && len(bk) > 0 && len(fsArr) > 0 {
+                let rootIdx = ar.lookup(mx.rootWidgetId)
+                let th = vk_render.VkTheme{
                     bg: cfg.background, fg: cfg.foreground, cursor: cfg.cursor,
-                    tabbar: 0x181825, tabActive: 0x313244, tabInactive: 0x181825,
-                    selection: cfg.selection, pad: pad, progress: cfg.progress,
-                    blinkOn: blinkOn, tabH: tabH,
+                    selection: cfg.selection, progress: cfg.progress,
+                    blinkOn: blinkOn,
                     debugShape: os.envOr("LEXTERM_DEBUG_SHAPE", "") == "1"
                 }
-                if len(fsArr) > 0 {
-                    let bellFlash = bellUntilNs > nowRender
-                    legacy_render.render(winPtr, metrics.widthPx, metrics.heightPx, &grids, active,
-                                         mut &fsArr[0], mut &ren, mut &rc, mut &fv, mut &bk[0],
-                                         mut &shapers, mut &sizingFonts, &cfg.fontFamily,
-                                         &fontPath, &cfg.fontFallback, &hoverUri, bellFlash,
-                                         &wantCap, th)
-                }
+                let bellFlash = bellUntilNs > nowRender
+                vk_render.renderArena(winPtr, metrics.widthPx, metrics.heightPx, scale,
+                                      &ar, rootIdx, &grids, actGi, padPt,
+                                      mut &fsArr[0], mut &fb, mut &bk[0],
+                                      mut &shapers, mut &sizingFonts,
+                                      &cfg.fontFamily, &fontPath, &cfg.fontFallback,
+                                      &hoverUri, bellFlash, &wantCap, th)
             }
-            for k in 0..len(tabs) {
-                tabs[k].grid.clearDirty()
+            for k in 0..len(grids) {
+                grids[k].clearDirty()
             }
             lastRenderNs = nowRender
             dirty = false
@@ -814,12 +1007,17 @@ fn main() {
         bk = []
     }
 
-    if dump && len(tabs) > 0 {
-        println(tabs[active].grid.dumpText())
+    if dump {
+        let gi = mx.activeGridIdx()
+        if gi >= 0 && gi < len(grids) {
+            println(grids[gi].dumpText())
+        }
     }
 
-    for k in 0..len(tabs) {
-        platform.plat_pty_kill(mut &host, tabs[k].pty)
+    for k in 0..len(mx.panes) {
+        if mx.panes[k].alive {
+            platform.plat_pty_kill(mut &host, mx.panes[k].pty)
+        }
     }
     platform.plat_shutdown(mut &host)
 }

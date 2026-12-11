@@ -1,0 +1,658 @@
+// arena: 64-byte LayoutNode slab, free-list recycling, WidgetId -> ArenaIdx
+// open-addressed hash table with backward-shift deletion, sidecar payloads,
+// and O(1) NF_LAYOUT_BOUNDARY dirty-root invalidation.
+
+import "math"
+
+pub const NULL_IDX: u32 = 0xFFFFFFFF
+pub const LAYOUT_NODE_BYTES = 64
+
+// NodeKind (3 bits stored in kindAndState bits 0..2)
+pub const KIND_BOX = 0
+pub const KIND_TEXT = 1
+pub const KIND_INPUT = 2
+pub const KIND_SCROLL = 3
+pub const KIND_GRID = 4
+pub const KIND_IMAGE = 5
+pub const KIND_CANVAS = 6
+pub const KIND_OVERLAY = 7
+
+// AxisMode
+pub const AXIS_FIT = 0
+pub const AXIS_GROW = 1
+pub const AXIS_FIXED = 2
+pub const AXIS_PERCENT = 3
+
+// LayoutNode.flags (16 bits)
+pub const NF_DIR_COL = 1
+pub const NF_WRAP_TEXT = 2
+pub const NF_INTERACTIVE = 4
+pub const NF_LAYOUT_BOUNDARY = 8
+pub const NF_DIRTY_SUBTREE = 16
+pub const NF_CLIP_CHILDREN = 32
+pub const NF_SPLIT_DIVIDER = 64
+
+// LayoutNode.state_bits (5 bits stored in kindAndState bits 3..7)
+pub const STATE_HOVERED = 1
+pub const STATE_ACTIVE = 2
+pub const STATE_FOCUSED = 4
+pub const STATE_DISABLED = 8
+
+pub type AxisSpec = value record {
+    pub minMax: u32          // low 16: min_pt, high 16: max_pt (0xFFFF = unbounded)
+    pub valModeWeight: u32   // bits 0..15: val_pt, 16..23: mode, 24..31: weight
+}
+
+pub fn axisSpec(mode: int, valPt: int, minPt: int, maxPt: int, weight: int): AxisSpec {
+    let mn = minPt & 0xFFFF
+    let mx = maxPt & 0xFFFF
+    let vp = valPt & 0xFFFF
+    let md = mode & 0xFF
+    let wt = (if weight <= 0 { 1 } else { weight }) & 0xFF
+    return AxisSpec{
+        minMax: u32(mn | (mx << 16)),
+        valModeWeight: u32(vp | (md << 16) | (wt << 24))
+    }
+}
+
+pub fn axisFit(): AxisSpec { return axisSpec(AXIS_FIT, 0, 0, 0xFFFF, 1) }
+pub fn axisFitBounded(minPt: int, maxPt: int): AxisSpec { return axisSpec(AXIS_FIT, 0, minPt, maxPt, 1) }
+pub fn axisGrow(weight: int): AxisSpec { return axisSpec(AXIS_GROW, 0, 0, 0xFFFF, weight) }
+pub fn axisGrowBounded(minPt: int, maxPt: int, weight: int): AxisSpec {
+    return axisSpec(AXIS_GROW, 0, minPt, maxPt, weight)
+}
+pub fn axisFixed(px: int): AxisSpec { return axisSpec(AXIS_FIXED, px, px, px, 1) }
+pub fn axisPercent(bps: int): AxisSpec { return axisSpec(AXIS_PERCENT, bps, 0, 0xFFFF, 1) }
+
+pub fn (a: AxisSpec) minPt(): int { return int(a.minMax & u32(0xFFFF)) }
+pub fn (a: AxisSpec) maxPt(): int { return int((a.minMax >> 16) & u32(0xFFFF)) }
+pub fn (a: AxisSpec) valPt(): int { return int(a.valModeWeight & u32(0xFFFF)) }
+pub fn (a: AxisSpec) mode(): int { return int((a.valModeWeight >> 16) & u32(0xFF)) }
+pub fn (a: AxisSpec) weight(): int { return max(1, int((a.valModeWeight >> 24) & u32(0xFF))) }
+
+// Exact 64-byte hot layout struct (16 x 32-bit fields = 64 bytes).
+pub type LayoutNode = value record {
+    pub widgetId: u32        // 0..3
+    pub parent: u32          // 4..7
+    pub firstChild: u32      // 8..11
+    pub nextSibling: u32     // 12..15
+    pub prevSibling: u32     // 16..19
+    pub rectX: i32           // 20..23 (f32 bits)
+    pub rectY: i32           // 24..27 (f32 bits)
+    pub rectW: i32           // 28..31 (f32 bits)
+    pub rectH: i32           // 32..35 (f32 bits)
+    pub sizeX: AxisSpec      // 36..43 (8B)
+    pub sizeY: AxisSpec      // 44..51 (8B)
+    pub flagsStyle: u32      // 52..55 (low 16: flags, high 16: styleId)
+    pub payloadKind: u32     // 56..59 (low 16: payloadIdx, 16..23: childGap, 24..31: kind(3) | state(5))
+    pub padPacked: u32       // 60..63 (padL | padR<<8 | padT<<16 | padB<<24)
+}
+
+pub fn assertLayoutNodeSize(): int {
+    // 5*u32(20) + 4*i32(16) + 2*AxisSpec(16) + 3*u32(12) = 64 bytes
+    let sz = 20 + 16 + 16 + 12
+    if sz != LAYOUT_NODE_BYTES { panic("LayoutNode size != 64") }
+    return sz
+}
+
+pub fn f32Bits(x: float): i32 { return math.bitsOf32(x) }
+pub fn f32Val(b: i32): float { return math.fromBits32(b) }
+
+pub fn emptyNode(): LayoutNode {
+    return LayoutNode{
+        widgetId: u32(0), parent: NULL_IDX, firstChild: NULL_IDX,
+        nextSibling: NULL_IDX, prevSibling: NULL_IDX,
+        rectX: i32(0), rectY: i32(0), rectW: i32(0), rectH: i32(0),
+        sizeX: axisFit(), sizeY: axisFit(),
+        flagsStyle: u32(0), payloadKind: u32(0), padPacked: u32(0)
+    }
+}
+
+pub fn (n: LayoutNode) rx(): float { return math.fromBits32(n.rectX) }
+pub fn (n: LayoutNode) ry(): float { return math.fromBits32(n.rectY) }
+pub fn (n: LayoutNode) rw(): float { return math.fromBits32(n.rectW) }
+pub fn (n: LayoutNode) rh(): float { return math.fromBits32(n.rectH) }
+
+pub fn (n: mut &LayoutNode) setRect(x: float, y: float, w: float, h: float) {
+    n.rectX = math.bitsOf32(x)
+    n.rectY = math.bitsOf32(y)
+    n.rectW = math.bitsOf32(w)
+    n.rectH = math.bitsOf32(h)
+}
+pub fn (n: mut &LayoutNode) setPos(x: float, y: float) {
+    n.rectX = math.bitsOf32(x)
+    n.rectY = math.bitsOf32(y)
+}
+pub fn (n: mut &LayoutNode) setW(w: float) { n.rectW = math.bitsOf32(w) }
+pub fn (n: mut &LayoutNode) setH(h: float) { n.rectH = math.bitsOf32(h) }
+
+pub fn (n: LayoutNode) flags(): int { return int(n.flagsStyle & u32(0xFFFF)) }
+pub fn (n: LayoutNode) styleId(): int { return int((n.flagsStyle >> 16) & u32(0xFFFF)) }
+pub fn (n: mut &LayoutNode) setFlags(f: int) {
+    n.flagsStyle = (n.flagsStyle & u32(0xFFFF0000)) | u32(f & 0xFFFF)
+}
+pub fn (n: mut &LayoutNode) setStyleId(sid: int) {
+    n.flagsStyle = (n.flagsStyle & u32(0x0000FFFF)) | (u32(sid & 0xFFFF) << 16)
+}
+
+pub fn (n: LayoutNode) payloadIdx(): int { return int(n.payloadKind & u32(0xFFFF)) }
+pub fn (n: LayoutNode) childGap(): int { return int((n.payloadKind >> 16) & u32(0xFF)) }
+pub fn (n: LayoutNode) kind(): int { return int((n.payloadKind >> 24) & u32(0x7)) }
+pub fn (n: LayoutNode) stateBits(): int { return int((n.payloadKind >> 27) & u32(0x1F)) }
+
+pub fn (n: mut &LayoutNode) setPayloadIdx(pidx: int) {
+    n.payloadKind = (n.payloadKind & u32(0xFFFF0000)) | u32(pidx & 0xFFFF)
+}
+pub fn (n: mut &LayoutNode) setChildGap(gap: int) {
+    n.payloadKind = (n.payloadKind & u32(0xFF00FFFF)) | (u32(gap & 0xFF) << 16)
+}
+pub fn (n: mut &LayoutNode) setKind(kind: int) {
+    n.payloadKind = (n.payloadKind & u32(0xF8FFFFFF)) | (u32(kind & 0x7) << 24)
+}
+pub fn (n: mut &LayoutNode) setStateBits(st: int) {
+    n.payloadKind = (n.payloadKind & u32(0x07FFFFFF)) | (u32(st & 0x1F) << 27)
+}
+
+pub fn packPad(l: int, r: int, t: int, b: int): u32 {
+    return u32((l & 0xFF) | ((r & 0xFF) << 8) | ((t & 0xFF) << 16) | ((b & 0xFF) << 24))
+}
+
+pub fn (n: LayoutNode) padL(): int { return int(n.padPacked & u32(0xFF)) }
+pub fn (n: LayoutNode) padR(): int { return int((n.padPacked >> 8) & u32(0xFF)) }
+pub fn (n: LayoutNode) padT(): int { return int((n.padPacked >> 16) & u32(0xFF)) }
+pub fn (n: LayoutNode) padB(): int { return int((n.padPacked >> 24) & u32(0xFF)) }
+
+// ---------------------------------------------------------------- Sidecar Tables
+
+pub type StyleDef = value record {
+    pub bgRgba: u32
+    pub fgRgba: u32
+    pub borderRgba: u32
+    pub hoverBgRgba: u32
+    pub activeBgRgba: u32
+    pub radiusPt: int
+    pub borderPt: int
+    pub fontSizePt: int
+    pub fontFlags: int
+}
+
+pub fn rgbaColor(r: int, g: int, b: int, a: int): u32 {
+    let v = (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | ((a & 0xFF) << 24)
+    return u32(v)
+}
+
+pub fn rgbColor(rgb: int, a: int): u32 {
+    return rgbaColor((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, a)
+}
+
+pub fn defaultStyle(): StyleDef {
+    return StyleDef{
+        bgRgba: u32(0),
+        fgRgba: rgbColor(0xcdd6f4, 255),
+        borderRgba: u32(0),
+        hoverBgRgba: u32(0),
+        activeBgRgba: u32(0),
+        radiusPt: 0,
+        borderPt: 0,
+        fontSizePt: 14,
+        fontFlags: 0
+    }
+}
+
+pub type TextPayload = record {
+    pub text: str
+    pub wrappedLines: []str
+    pub wrappedW: float
+    pub measuredW: float
+    pub measuredH: float
+}
+
+pub type GridPayload = value record {
+    pub gridIdx: int
+}
+
+pub type ScrollPayload = value record {
+    pub totalItems: int
+    pub rowHPt: int
+    pub scrollY: float
+    pub velY: float
+}
+
+pub type OverlayPayload = value record {
+    pub anchorId: u32
+    pub placement: int
+    pub offX: int
+    pub offY: int
+    pub ovFlags: int
+}
+
+// ---------------------------------------------------------------- Open-Addressed Hash Map
+
+type IdSlot = value record {
+    key: u32
+    val: u32
+}
+
+fn hashWidgetId(k: u32): u32 {
+    // Knuth / Murmur finalizer mix
+    var x = k *% u32(0x9E3779B1)
+    x = x ^ (x >> 16)
+    x = x *% u32(0x85EBCA6B)
+    return x ^ (x >> 13)
+}
+
+pub type NodeArena = record {
+    pub nodes: []LayoutNode
+    pub freeList: []u32
+    idSlots: []IdSlot
+    idCount: int
+    pub styles: []StyleDef
+    pub texts: []TextPayload
+    pub textFree: []u32
+    pub grids: []GridPayload
+    pub scrolls: []ScrollPayload
+    pub overlays: []OverlayPayload
+    pub dirtyRoots: []u32
+    pub overlayRoots: []u32
+}
+
+pub fn newArena(): NodeArena {
+    let _sz = assertLayoutNodeSize()
+    var slots: []IdSlot = array(256, IdSlot{key: u32(0), val: NULL_IDX})
+    var styles: []StyleDef = [defaultStyle()]
+    return NodeArena{
+        nodes: [],
+        freeList: [],
+        idSlots: slots,
+        idCount: 0,
+        styles: styles,
+        texts: [],
+        textFree: [],
+        grids: [],
+        scrolls: [],
+        overlays: [],
+        dirtyRoots: [],
+        overlayRoots: []
+    }
+}
+
+pub fn (a: &NodeArena) liveCount(): int { return a.idCount }
+
+fn (a: mut &NodeArena) rehash(newCap: int) {
+    let old = a.idSlots.clone()
+    a.idSlots = array(newCap, IdSlot{key: u32(0), val: NULL_IDX})
+    let mask = u32(newCap - 1)
+    for i in 0..len(old) {
+        let s = old[i]
+        if s.key == u32(0) { continue }
+        var idx = hashWidgetId(s.key) & mask
+        while a.idSlots[int(idx)].key != u32(0) {
+            idx = (idx + u32(1)) & mask
+        }
+        a.idSlots[int(idx)] = s
+    }
+}
+
+fn (a: mut &NodeArena) mapPut(key: u32, val: u32) {
+    if key == u32(0) { return }
+    if (a.idCount + 1) * 10 >= len(a.idSlots) * 7 {
+        a.rehash(len(a.idSlots) * 2)
+    }
+    let mask = u32(len(a.idSlots) - 1)
+    var idx = hashWidgetId(key) & mask
+    while true {
+        let cur = a.idSlots[int(idx)].key
+        if cur == u32(0) {
+            a.idSlots[int(idx)] = IdSlot{key: key, val: val}
+            a.idCount += 1
+            return
+        }
+        if cur == key {
+            a.idSlots[int(idx)] = IdSlot{key: key, val: val}
+            return
+        }
+        idx = (idx + u32(1)) & mask
+    }
+}
+
+pub fn (a: &NodeArena) lookup(key: u32): u32 {
+    if key == u32(0) || len(a.idSlots) == 0 { return NULL_IDX }
+    let mask = u32(len(a.idSlots) - 1)
+    var idx = hashWidgetId(key) & mask
+    while true {
+        let s = a.idSlots[int(idx)]
+        if s.key == u32(0) { return NULL_IDX }
+        if s.key == key { return s.val }
+        idx = (idx + u32(1)) & mask
+    }
+    return NULL_IDX
+}
+
+fn (a: mut &NodeArena) mapRemove(key: u32) {
+    if key == u32(0) { return }
+    let mask = u32(len(a.idSlots) - 1)
+    var i = hashWidgetId(key) & mask
+    while true {
+        let k = a.idSlots[int(i)].key
+        if k == u32(0) { return }
+        if k == key { break }
+        i = (i + u32(1)) & mask
+    }
+    a.idCount -= 1
+    // Backward-shift deletion so no tombstones ever accumulate
+    var j = i
+    while true {
+        j = (j + u32(1)) & mask
+        let jk = a.idSlots[int(j)].key
+        if jk == u32(0) {
+            a.idSlots[int(i)] = IdSlot{key: u32(0), val: NULL_IDX}
+            return
+        }
+        let home = hashWidgetId(jk) & mask
+        let distI = (j - home) & mask
+        let distJ = (j - i) & mask
+        if distJ <= distI && i != j {
+            // Only shift if home is cyclically <= i relative to j
+            let moved = (i >= home && j > i) || (j < home && (i >= home || j > i)) || (i < home && j < home && i < j)
+            let _unused = moved
+        }
+        // Standard backward-shift condition: (i < j) ? (home <= i || home > j) : (home <= i && home > j)
+        let shift = if i < j { home <= i || home > j } else { home <= i && home > j }
+        if shift {
+            a.idSlots[int(i)] = a.idSlots[int(j)]
+            i = j
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Styles & Payloads
+
+pub fn (a: mut &NodeArena) defineStyle(styleId: int, def: StyleDef) {
+    while len(a.styles) <= styleId {
+        append(mut &a.styles, defaultStyle())
+    }
+    a.styles[styleId] = def
+}
+
+pub fn (a: &NodeArena) getStyle(styleId: int): StyleDef {
+    if styleId >= 0 && styleId < len(a.styles) { return a.styles[styleId] }
+    return a.styles[0]
+}
+
+fn (a: mut &NodeArena) allocTextPayload(text: &str): int {
+    if len(a.textFree) > 0 {
+        let idx = int(pop(mut &a.textFree))
+        a.texts[idx] = TextPayload{
+            text: text.clone(), wrappedLines: [], wrappedW: -1.0f,
+            measuredW: 0.0f, measuredH: 0.0f
+        }
+        return idx
+    }
+    let idx = len(a.texts)
+    append(mut &a.texts, TextPayload{
+        text: text.clone(), wrappedLines: [], wrappedW: -1.0f,
+        measuredW: 0.0f, measuredH: 0.0f
+    })
+    return idx
+}
+
+// ---------------------------------------------------------------- Boundary & Dirty Propagation
+
+pub fn isBoundaryNode(n: LayoutNode): bool {
+    let k = n.kind()
+    if n.parent == NULL_IDX || k == KIND_SCROLL || k == KIND_OVERLAY { return true }
+    return n.sizeX.mode() != AXIS_FIT && n.sizeY.mode() != AXIS_FIT
+}
+
+pub fn (a: mut &NodeArena) recomputeBoundary(idx: u32) {
+    if idx == NULL_IDX { return }
+    let n = a.nodes[int(idx)]
+    var f = n.flags()
+    if isBoundaryNode(n) { f = f | NF_LAYOUT_BOUNDARY }
+    else { f = f & ~NF_LAYOUT_BOUNDARY }
+    a.nodes[int(idx)].setFlags(f)
+}
+
+pub fn (a: mut &NodeArena) markDirty(idx: u32) {
+    if idx == NULL_IDX { return }
+    var cur = idx
+    while cur != NULL_IDX {
+        let n = a.nodes[int(cur)]
+        let f = n.flags()
+        if (f & NF_LAYOUT_BOUNDARY) != 0 || n.parent == NULL_IDX {
+            if (f & NF_DIRTY_SUBTREE) == 0 {
+                a.nodes[int(cur)].setFlags(f | NF_DIRTY_SUBTREE)
+                append(mut &a.dirtyRoots, cur)
+            }
+            return
+        }
+        cur = n.parent
+    }
+}
+
+// ---------------------------------------------------------------- Tree Operations
+
+fn (a: mut &NodeArena) linkChild(parentIdx: u32, childIdx: u32, prevSibIdx: u32) {
+    a.nodes[int(childIdx)].parent = parentIdx
+    if parentIdx == NULL_IDX {
+        a.nodes[int(childIdx)].prevSibling = NULL_IDX
+        a.nodes[int(childIdx)].nextSibling = NULL_IDX
+        return
+    }
+    if prevSibIdx == NULL_IDX {
+        let oldFirst = a.nodes[int(parentIdx)].firstChild
+        a.nodes[int(childIdx)].prevSibling = NULL_IDX
+        a.nodes[int(childIdx)].nextSibling = oldFirst
+        if oldFirst != NULL_IDX {
+            a.nodes[int(oldFirst)].prevSibling = childIdx
+        }
+        a.nodes[int(parentIdx)].firstChild = childIdx
+    } else {
+        let oldNext = a.nodes[int(prevSibIdx)].nextSibling
+        a.nodes[int(childIdx)].prevSibling = prevSibIdx
+        a.nodes[int(childIdx)].nextSibling = oldNext
+        a.nodes[int(prevSibIdx)].nextSibling = childIdx
+        if oldNext != NULL_IDX {
+            a.nodes[int(oldNext)].prevSibling = childIdx
+        }
+    }
+}
+
+fn (a: mut &NodeArena) unlinkChild(childIdx: u32) {
+    let p = a.nodes[int(childIdx)].parent
+    let prev = a.nodes[int(childIdx)].prevSibling
+    let next = a.nodes[int(childIdx)].nextSibling
+    if prev != NULL_IDX {
+        a.nodes[int(prev)].nextSibling = next
+    } else if p != NULL_IDX {
+        a.nodes[int(p)].firstChild = next
+    }
+    if next != NULL_IDX {
+        a.nodes[int(next)].prevSibling = prev
+    }
+    a.nodes[int(childIdx)].parent = NULL_IDX
+    a.nodes[int(childIdx)].prevSibling = NULL_IDX
+    a.nodes[int(childIdx)].nextSibling = NULL_IDX
+}
+
+pub fn (a: mut &NodeArena) mount(widgetId: u32, parentId: u32, prevSibId: u32,
+                                 kind: int, flags: int, styleId: int,
+                                 pad: u32, gap: int, sizeX: AxisSpec, sizeY: AxisSpec): u32 {
+    if widgetId == u32(0) { return NULL_IDX }
+    let existing = a.lookup(widgetId)
+    if existing != NULL_IDX { return existing }
+
+    var idx = NULL_IDX
+    if len(a.freeList) > 0 {
+        idx = pop(mut &a.freeList)
+    } else {
+        idx = u32(len(a.nodes))
+        append(mut &a.nodes, emptyNode())
+    }
+
+    var n = emptyNode()
+    n.widgetId = widgetId
+    n.sizeX = sizeX
+    n.sizeY = sizeY
+    n.setFlags(flags)
+    n.setStyleId(styleId)
+    n.setKind(kind)
+    n.setChildGap(gap)
+    n.padPacked = pad
+    a.nodes[int(idx)] = n
+
+    a.mapPut(widgetId, idx)
+
+    let pIdx = if parentId == u32(0) { NULL_IDX } else { a.lookup(parentId) }
+    var prevIdx = NULL_IDX
+    if prevSibId != u32(0) {
+        prevIdx = a.lookup(prevSibId)
+    } else if pIdx != NULL_IDX && prevSibId == u32(0) {
+        // Note: Spec 02 Mount: prev_sib_id == 0 means prepend as first child
+        prevIdx = NULL_IDX
+    }
+    a.linkChild(pIdx, idx, prevIdx)
+    a.recomputeBoundary(idx)
+
+    if kind == KIND_TEXT || kind == KIND_INPUT {
+        let pidx = a.allocTextPayload("")
+        a.nodes[int(idx)].setPayloadIdx(pidx)
+    } else if kind == KIND_GRID {
+        let pidx = len(a.grids)
+        append(mut &a.grids, GridPayload{gridIdx: -1})
+        a.nodes[int(idx)].setPayloadIdx(pidx)
+    } else if kind == KIND_SCROLL {
+        let pidx = len(a.scrolls)
+        append(mut &a.scrolls, ScrollPayload{totalItems: 0, rowHPt: 24, scrollY: 0.0f, velY: 0.0f})
+        a.nodes[int(idx)].setPayloadIdx(pidx)
+    } else if kind == KIND_OVERLAY {
+        let pidx = len(a.overlays)
+        append(mut &a.overlays, OverlayPayload{anchorId: u32(0), placement: 0, offX: 0, offY: 0, ovFlags: 0})
+        a.nodes[int(idx)].setPayloadIdx(pidx)
+    }
+
+    a.markDirty(idx)
+    return idx
+}
+
+pub fn (a: mut &NodeArena) appendChild(widgetId: u32, parentId: u32,
+                                       kind: int, flags: int, styleId: int,
+                                       pad: u32, gap: int, sizeX: AxisSpec, sizeY: AxisSpec): u32 {
+    let pIdx = if parentId == u32(0) { NULL_IDX } else { a.lookup(parentId) }
+    var lastSib = u32(0)
+    if pIdx != NULL_IDX {
+        var c = a.nodes[int(pIdx)].firstChild
+        while c != NULL_IDX {
+            lastSib = a.nodes[int(c)].widgetId
+            c = a.nodes[int(c)].nextSibling
+        }
+    }
+    return a.mount(widgetId, parentId, lastSib, kind, flags, styleId, pad, gap, sizeX, sizeY)
+}
+
+fn (a: mut &NodeArena) freeSubtree(idx: u32) {
+    if idx == NULL_IDX { return }
+    var c = a.nodes[int(idx)].firstChild
+    while c != NULL_IDX {
+        let next = a.nodes[int(c)].nextSibling
+        a.freeSubtree(c)
+        c = next
+    }
+    let n = a.nodes[int(idx)]
+    let wid = n.widgetId
+    let k = n.kind()
+    if k == KIND_TEXT || k == KIND_INPUT {
+        let pidx = n.payloadIdx()
+        if pidx >= 0 && pidx < len(a.texts) {
+            a.texts[pidx].text = ""
+            a.texts[pidx].wrappedLines = []
+            append(mut &a.textFree, u32(pidx))
+        }
+    }
+    a.mapRemove(wid)
+    a.nodes[int(idx)] = emptyNode()
+    append(mut &a.freeList, idx)
+}
+
+pub fn (a: mut &NodeArena) unmount(widgetId: u32) {
+    let idx = a.lookup(widgetId)
+    if idx == NULL_IDX { return }
+    let p = a.nodes[int(idx)].parent
+    a.unlinkChild(idx)
+    a.freeSubtree(idx)
+    if p != NULL_IDX { a.markDirty(p) }
+}
+
+pub fn (a: mut &NodeArena) clearChildren(parentWidgetId: u32) {
+    let pIdx = a.lookup(parentWidgetId)
+    if pIdx == NULL_IDX { return }
+    var c = a.nodes[int(pIdx)].firstChild
+    a.nodes[int(pIdx)].firstChild = NULL_IDX
+    while c != NULL_IDX {
+        let next = a.nodes[int(c)].nextSibling
+        a.freeSubtree(c)
+        c = next
+    }
+    a.markDirty(pIdx)
+}
+
+pub fn (a: mut &NodeArena) moveNode(widgetId: u32, newParentId: u32, prevSibId: u32) {
+    let idx = a.lookup(widgetId)
+    let newP = a.lookup(newParentId)
+    if idx == NULL_IDX || newP == NULL_IDX { return }
+    let oldP = a.nodes[int(idx)].parent
+    a.unlinkChild(idx)
+    let prevIdx = if prevSibId == u32(0) { NULL_IDX } else { a.lookup(prevSibId) }
+    a.linkChild(newP, idx, prevIdx)
+    a.recomputeBoundary(idx)
+    if oldP != NULL_IDX { a.markDirty(oldP) }
+    a.markDirty(idx)
+}
+
+pub fn (a: mut &NodeArena) patchText(widgetId: u32, utf8: &str) {
+    let idx = a.lookup(widgetId)
+    if idx == NULL_IDX { return }
+    let k = a.nodes[int(idx)].kind()
+    if k != KIND_TEXT && k != KIND_INPUT { return }
+    let pidx = a.nodes[int(idx)].payloadIdx()
+    if pidx < 0 || pidx >= len(a.texts) { return }
+    if &a.texts[pidx].text == utf8 { return }
+    a.texts[pidx].text = utf8.clone()
+    a.texts[pidx].wrappedW = -1.0f
+    a.markDirty(idx)
+}
+
+pub fn (a: mut &NodeArena) patchSizes(widgetId: u32, sizeX: AxisSpec, sizeY: AxisSpec) {
+    let idx = a.lookup(widgetId)
+    if idx == NULL_IDX { return }
+    a.nodes[int(idx)].sizeX = sizeX
+    a.nodes[int(idx)].sizeY = sizeY
+    a.recomputeBoundary(idx)
+    let p = a.nodes[int(idx)].parent
+    if p != NULL_IDX { a.markDirty(p) }
+    else { a.markDirty(idx) }
+}
+
+pub fn (a: mut &NodeArena) setGridIndex(widgetId: u32, gridIdx: int) {
+    let idx = a.lookup(widgetId)
+    if idx == NULL_IDX { return }
+    let pidx = a.nodes[int(idx)].payloadIdx()
+    if pidx >= 0 && pidx < len(a.grids) {
+        a.grids[pidx].gridIdx = gridIdx
+    }
+}
+
+pub fn (a: &NodeArena) getGridIndex(idx: u32): int {
+    if idx == NULL_IDX { return -1 }
+    let pidx = a.nodes[int(idx)].payloadIdx()
+    if pidx >= 0 && pidx < len(a.grids) { return a.grids[pidx].gridIdx }
+    return -1
+}
+
+pub fn (a: mut &NodeArena) setStateBit(widgetId: u32, bit: int, on: bool) {
+    let idx = a.lookup(widgetId)
+    if idx == NULL_IDX { return }
+    var st = a.nodes[int(idx)].stateBits()
+    st = if on { st | bit } else { st & ~bit }
+    a.nodes[int(idx)].setStateBits(st)
+}

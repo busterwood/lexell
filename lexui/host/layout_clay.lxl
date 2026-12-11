@@ -1,0 +1,520 @@
+// layout_clay: 4-pass Clay layout engine over the 64-byte LayoutNode arena
+// with O(1) NF_LAYOUT_BOUNDARY dirty-root invalidation.
+//
+// Pass 1 (Reverse): Fit width accumulation + single-line text measurement
+// Pass 2 (Forward): Grow / Shrink / Percent width distribution
+// Pass 3 (Forward): NF_WRAP_TEXT multi-line breaking using finalized rect_w
+// Pass 4 (Reverse + Forward): Fit/Grow/Percent height & absolute (rect_x, rect_y)
+
+import "strings"
+import "./arena"
+
+pub type TextMetrics = value record {
+    pub charW: float
+    pub lineH: float
+}
+
+pub fn headlessTextMetrics(): TextMetrics {
+    return TextMetrics{charW: 8.0f, lineH: 16.0f}
+}
+
+pub type LayoutStats = value record {
+    pub dirtyRootsRun: int
+    pub traversedNodes: int
+}
+
+fn clampFloat(v: float, minPt: int, maxPt: int): float {
+    var out = v
+    if minPt > 0 && out < float(minPt) { out = float(minPt) }
+    if maxPt != 0xFFFF && out > float(maxPt) { out = float(maxPt) }
+    if out < 0.0f { out = 0.0f }
+    return out
+}
+
+fn countRunes(s: &str): int {
+    var n = 0
+    var i = 0
+    while i < len(s) {
+        let d = strings.decodeAt(s, i)
+        i += d.size
+        n += 1
+    }
+    return n
+}
+
+fn sliceRunes(s: &str, maxChars: int): []str {
+    if len(s) == 0 { return [""] }
+    let limit = max(1, maxChars)
+    var lines: []str = []
+    var cur = ""
+    var curChars = 0
+    var i = 0
+    while i < len(s) {
+        let d = strings.decodeAt(s, i)
+        i += d.size
+        let cp = if d.ok { d.rune } else { 0xFFFD }
+        if cp == 10 {
+            append(mut &lines, cur)
+            cur = ""
+            curChars = 0
+            continue
+        }
+        if curChars >= limit {
+            append(mut &lines, cur)
+            cur = ""
+            curChars = 0
+        }
+        strings.addRune(mut &cur, cp)
+        curChars += 1
+    }
+    append(mut &lines, cur)
+    return lines
+}
+
+fn buildDfsOrder(a: &arena.NodeArena, rootIdx: u32, overlayQueue: mut &[]u32): []u32 {
+    var order: []u32 = []
+    var stack: []u32 = [rootIdx]
+    while len(stack) > 0 {
+        let idx = pop(mut &stack)
+        if idx == arena.NULL_IDX { continue }
+        let n = a.nodes[int(idx)]
+        if n.widgetId == u32(0) { continue }
+        if idx != rootIdx && n.kind() == arena.KIND_OVERLAY {
+            append(overlayQueue, idx)
+            continue
+        }
+        append(mut &order, idx)
+        var rev: []u32 = []
+        var c = n.firstChild
+        while c != arena.NULL_IDX {
+            append(mut &rev, c)
+            c = a.nodes[int(c)].nextSibling
+        }
+        var ri = len(rev) - 1
+        while ri >= 0 {
+            append(mut &stack, rev[ri])
+            ri -= 1
+        }
+    }
+    return order
+}
+
+fn layoutSubtree(a: mut &arena.NodeArena, rootIdx: u32, winW: float, winH: float,
+                 tm: TextMetrics, overlayQueue: mut &[]u32): int {
+    let rootNode = a.nodes[int(rootIdx)]
+    if rootNode.widgetId == u32(0) { return 0 }
+
+    // Clear dirty bit on root
+    let rf = rootNode.flags()
+    a.nodes[int(rootIdx)].setFlags(rf & ~arena.NF_DIRTY_SUBTREE)
+
+    // Initialize top-level window root dimensions
+    if rootNode.parent == arena.NULL_IDX && rootNode.kind() != arena.KIND_OVERLAY {
+        var rw = winW
+        var rh = winH
+        let xm = rootNode.sizeX.mode()
+        let ym = rootNode.sizeY.mode()
+        if xm == arena.AXIS_FIXED { rw = float(rootNode.sizeX.valPt()) }
+        else if xm == arena.AXIS_PERCENT { rw = winW * float(rootNode.sizeX.valPt()) / 10000.0f }
+        if ym == arena.AXIS_FIXED { rh = float(rootNode.sizeY.valPt()) }
+        else if ym == arena.AXIS_PERCENT { rh = winH * float(rootNode.sizeY.valPt()) / 10000.0f }
+        rw = clampFloat(rw, rootNode.sizeX.minPt(), rootNode.sizeX.maxPt())
+        rh = clampFloat(rh, rootNode.sizeY.minPt(), rootNode.sizeY.maxPt())
+        a.nodes[int(rootIdx)].setRect(0.0f, 0.0f, rw, rh)
+    }
+
+    let order = buildDfsOrder(a, rootIdx, overlayQueue)
+    let count = len(order)
+    if count == 0 { return 0 }
+    for oi in 0..count {
+        let nidx = order[oi]
+        let nf = a.nodes[int(nidx)].flags()
+        if (nf & arena.NF_DIRTY_SUBTREE) != 0 {
+            a.nodes[int(nidx)].setFlags(nf & ~arena.NF_DIRTY_SUBTREE)
+        }
+    }
+
+    // -------------------------------- Pass 1: Bottom-up Fit Width (Reverse)
+    var di = count - 1
+    while di >= 0 {
+        let idx = order[di]
+        let n = a.nodes[int(idx)]
+        let k = n.kind()
+        let xm = n.sizeX.mode()
+        let isExternalBoundary = idx == rootIdx && (n.parent == arena.NULL_IDX || xm != arena.AXIS_FIT)
+
+        if !isExternalBoundary {
+            if k == arena.KIND_TEXT || k == arena.KIND_INPUT {
+                let pidx = n.payloadIdx()
+                var tw = 0.0f
+                if pidx >= 0 && pidx < len(a.texts) {
+                    tw = float(countRunes(&a.texts[pidx].text)) * tm.charW
+                    a.texts[pidx].measuredW = tw
+                    a.texts[pidx].measuredH = tm.lineH
+                }
+                let padX = float(n.padL() + n.padR())
+                var w = if xm == arena.AXIS_FIXED { float(n.sizeX.valPt()) }
+                        else if xm == arena.AXIS_FIT { tw + padX }
+                        else { float(n.sizeX.minPt()) }
+                w = clampFloat(w, n.sizeX.minPt(), n.sizeX.maxPt())
+                a.nodes[int(idx)].setW(w)
+            } else {
+                let isCol = (n.flags() & arena.NF_DIR_COL) != 0
+                let gap = float(n.childGap())
+                var contentW = 0.0f
+                var cCount = 0
+                var c = n.firstChild
+                while c != arena.NULL_IDX {
+                    let cn = a.nodes[int(c)]
+                    if cn.kind() != arena.KIND_OVERLAY {
+                        let cw = cn.rw()
+                        if isCol {
+                            if cw > contentW { contentW = cw }
+                        } else {
+                            contentW += cw
+                        }
+                        cCount += 1
+                    }
+                    c = cn.nextSibling
+                }
+                if !isCol && cCount > 1 {
+                    contentW += float(cCount - 1) * gap
+                }
+                let padX = float(n.padL() + n.padR())
+                var w = if xm == arena.AXIS_FIXED { float(n.sizeX.valPt()) }
+                        else if xm == arena.AXIS_FIT { contentW + padX }
+                        else { float(n.sizeX.minPt()) }
+                w = clampFloat(w, n.sizeX.minPt(), n.sizeX.maxPt())
+                a.nodes[int(idx)].setW(w)
+            }
+        }
+        di -= 1
+    }
+
+    // -------------------------------- Pass 2: Top-down Grow / Shrink / Percent Width (Forward)
+    for fi in 0..count {
+        let pIdx = order[fi]
+        let p = a.nodes[int(pIdx)]
+        let availW = max(0.0f, p.rw() - float(p.padL() + p.padR()))
+        let isCol = (p.flags() & arena.NF_DIR_COL) != 0
+        let gap = float(p.childGap())
+
+        // Resolve Percent children first
+        var c = p.firstChild
+        var cCount = 0
+        var usedW = 0.0f
+        var growWeightSum = 0
+        var growChildren: []u32 = []
+        var shrinkChildren: []u32 = []
+        while c != arena.NULL_IDX {
+            let cn = a.nodes[int(c)]
+            if cn.kind() != arena.KIND_OVERLAY {
+                cCount += 1
+                let cxm = cn.sizeX.mode()
+                if cxm == arena.AXIS_PERCENT {
+                    let pw = clampFloat(availW * float(cn.sizeX.valPt()) / 10000.0f,
+                                        cn.sizeX.minPt(), cn.sizeX.maxPt())
+                    a.nodes[int(c)].setW(pw)
+                    usedW += pw
+                } else if cxm == arena.AXIS_GROW {
+                    if isCol {
+                        let gw = clampFloat(availW, cn.sizeX.minPt(), cn.sizeX.maxPt())
+                        a.nodes[int(c)].setW(gw)
+                    } else {
+                        usedW += a.nodes[int(c)].rw()
+                        growWeightSum += cn.sizeX.weight()
+                        append(mut &growChildren, c)
+                    }
+                } else {
+                    let cw = a.nodes[int(c)].rw()
+                    if isCol {
+                        if cw > availW && cxm == arena.AXIS_FIT {
+                            a.nodes[int(c)].setW(clampFloat(availW, cn.sizeX.minPt(), cn.sizeX.maxPt()))
+                        }
+                    } else {
+                        usedW += cw
+                        if cxm == arena.AXIS_FIT { append(mut &shrinkChildren, c) }
+                    }
+                }
+            }
+            c = cn.nextSibling
+        }
+
+        if !isCol {
+            if cCount > 1 { usedW += float(cCount - 1) * gap }
+            var rem = availW - usedW
+            if rem > 0.001f && len(growChildren) > 0 {
+                // Water-filling distribution respecting maxPt
+                var active = growChildren.clone()
+                while rem > 0.001f && len(active) > 0 {
+                    var wSum = 0
+                    for gi in 0..len(active) {
+                        wSum += a.nodes[int(active[gi])].sizeX.weight()
+                    }
+                    if wSum <= 0 { break }
+                    var nextActive: []u32 = []
+                    var usedDelta = 0.0f
+                    for gi in 0..len(active) {
+                        let ci = active[gi]
+                        let cn = a.nodes[int(ci)]
+                        let share = rem * float(cn.sizeX.weight()) / float(wSum)
+                        let curW = cn.rw()
+                        let target = clampFloat(curW + share, cn.sizeX.minPt(), cn.sizeX.maxPt())
+                        let delta = target - curW
+                        a.nodes[int(ci)].setW(target)
+                        usedDelta += delta
+                        let maxP = cn.sizeX.maxPt()
+                        if maxP == 0xFFFF || target < float(maxP) - 0.001f {
+                            append(mut &nextActive, ci)
+                        }
+                    }
+                    if usedDelta <= 0.001f { break }
+                    rem -= usedDelta
+                    active = nextActive
+                }
+            } else if rem < -0.001f && len(shrinkChildren) > 0 {
+                var excess = -rem
+                var shrinkable = 0.0f
+                for si in 0..len(shrinkChildren) {
+                    let ci = shrinkChildren[si]
+                    let cn = a.nodes[int(ci)]
+                    shrinkable += max(0.0f, cn.rw() - float(cn.sizeX.minPt()))
+                }
+                if shrinkable > 0.001f {
+                    let ratio = min(1.0f, excess / shrinkable)
+                    for si in 0..len(shrinkChildren) {
+                        let ci = shrinkChildren[si]
+                        let cn = a.nodes[int(ci)]
+                        let canShrink = max(0.0f, cn.rw() - float(cn.sizeX.minPt()))
+                        a.nodes[int(ci)].setW(cn.rw() - canShrink * ratio)
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------- Pass 3: Text Wrapping using finalized rect_w (Forward)
+    for fi in 0..count {
+        let idx = order[fi]
+        let n = a.nodes[int(idx)]
+        let k = n.kind()
+        if (k == arena.KIND_TEXT || k == arena.KIND_INPUT) && (n.flags() & arena.NF_WRAP_TEXT) != 0 {
+            let pidx = n.payloadIdx()
+            if pidx >= 0 && pidx < len(a.texts) {
+                let innerW = max(tm.charW, n.rw() - float(n.padL() + n.padR()))
+                if a.texts[pidx].wrappedW != innerW {
+                    let maxChars = max(1, int(innerW / tm.charW))
+                    let lines = sliceRunes(&a.texts[pidx].text, maxChars)
+                    a.texts[pidx].wrappedLines = lines
+                    a.texts[pidx].wrappedW = innerW
+                    a.texts[pidx].measuredH = float(max(1, len(a.texts[pidx].wrappedLines))) * tm.lineH
+                }
+            }
+        }
+    }
+
+    // -------------------------------- Pass 4a: Bottom-up Fit Height (Reverse)
+    di = count - 1
+    while di >= 0 {
+        let idx = order[di]
+        let n = a.nodes[int(idx)]
+        let k = n.kind()
+        let ym = n.sizeY.mode()
+        let isExternalBoundary = idx == rootIdx && (n.parent == arena.NULL_IDX || ym != arena.AXIS_FIT)
+
+        if !isExternalBoundary {
+            if k == arena.KIND_TEXT || k == arena.KIND_INPUT {
+                let pidx = n.payloadIdx()
+                var th = tm.lineH
+                if pidx >= 0 && pidx < len(a.texts) {
+                    th = a.texts[pidx].measuredH
+                    if th <= 0.0f { th = tm.lineH }
+                }
+                let padY = float(n.padT() + n.padB())
+                var h = if ym == arena.AXIS_FIXED { float(n.sizeY.valPt()) }
+                        else if ym == arena.AXIS_FIT { th + padY }
+                        else { float(n.sizeY.minPt()) }
+                h = clampFloat(h, n.sizeY.minPt(), n.sizeY.maxPt())
+                a.nodes[int(idx)].setH(h)
+            } else {
+                let isCol = (n.flags() & arena.NF_DIR_COL) != 0
+                let gap = float(n.childGap())
+                var contentH = 0.0f
+                var cCount = 0
+                var c = n.firstChild
+                while c != arena.NULL_IDX {
+                    let cn = a.nodes[int(c)]
+                    if cn.kind() != arena.KIND_OVERLAY {
+                        let ch = cn.rh()
+                        if isCol {
+                            contentH += ch
+                        } else {
+                            if ch > contentH { contentH = ch }
+                        }
+                        cCount += 1
+                    }
+                    c = cn.nextSibling
+                }
+                if isCol && cCount > 1 {
+                    contentH += float(cCount - 1) * gap
+                }
+                let padY = float(n.padT() + n.padB())
+                var h = if ym == arena.AXIS_FIXED { float(n.sizeY.valPt()) }
+                        else if ym == arena.AXIS_FIT { contentH + padY }
+                        else { float(n.sizeY.minPt()) }
+                h = clampFloat(h, n.sizeY.minPt(), n.sizeY.maxPt())
+                a.nodes[int(idx)].setH(h)
+            }
+        }
+        di -= 1
+    }
+
+    // -------------------------------- Pass 4b: Top-down Grow / Percent Height & Positioning (Forward)
+    for fi in 0..count {
+        let pIdx = order[fi]
+        let p = a.nodes[int(pIdx)]
+        let availH = max(0.0f, p.rh() - float(p.padT() + p.padB()))
+        let isCol = (p.flags() & arena.NF_DIR_COL) != 0
+        let gap = float(p.childGap())
+
+        var c = p.firstChild
+        var cCount = 0
+        var usedH = 0.0f
+        var growChildren: []u32 = []
+        while c != arena.NULL_IDX {
+            let cn = a.nodes[int(c)]
+            if cn.kind() != arena.KIND_OVERLAY {
+                cCount += 1
+                let cym = cn.sizeY.mode()
+                if cym == arena.AXIS_PERCENT {
+                    let ph = clampFloat(availH * float(cn.sizeY.valPt()) / 10000.0f,
+                                        cn.sizeY.minPt(), cn.sizeY.maxPt())
+                    a.nodes[int(c)].setH(ph)
+                    usedH += ph
+                } else if cym == arena.AXIS_GROW {
+                    if !isCol {
+                        let gh = clampFloat(availH, cn.sizeY.minPt(), cn.sizeY.maxPt())
+                        a.nodes[int(c)].setH(gh)
+                    } else {
+                        usedH += a.nodes[int(c)].rh()
+                        append(mut &growChildren, c)
+                    }
+                } else {
+                    usedH += a.nodes[int(c)].rh()
+                }
+            }
+            c = cn.nextSibling
+        }
+
+        if isCol {
+            if cCount > 1 { usedH += float(cCount - 1) * gap }
+            var rem = availH - usedH
+            if rem > 0.001f && len(growChildren) > 0 {
+                var active = growChildren.clone()
+                while rem > 0.001f && len(active) > 0 {
+                    var wSum = 0
+                    for gi in 0..len(active) {
+                        wSum += a.nodes[int(active[gi])].sizeY.weight()
+                    }
+                    if wSum <= 0 { break }
+                    var nextActive: []u32 = []
+                    var usedDelta = 0.0f
+                    for gi in 0..len(active) {
+                        let ci = active[gi]
+                        let cn = a.nodes[int(ci)]
+                        let share = rem * float(cn.sizeY.weight()) / float(wSum)
+                        let curH = cn.rh()
+                        let target = clampFloat(curH + share, cn.sizeY.minPt(), cn.sizeY.maxPt())
+                        let delta = target - curH
+                        a.nodes[int(ci)].setH(target)
+                        usedDelta += delta
+                        let maxP = cn.sizeY.maxPt()
+                        if maxP == 0xFFFF || target < float(maxP) - 0.001f {
+                            append(mut &nextActive, ci)
+                        }
+                    }
+                    if usedDelta <= 0.001f { break }
+                    rem -= usedDelta
+                    active = nextActive
+                }
+            }
+        }
+
+        // Assign absolute (rect_x, rect_y) to children
+        var curX = p.rx() + float(p.padL())
+        var curY = p.ry() + float(p.padT())
+        if p.kind() == arena.KIND_SCROLL {
+            let pidx = p.payloadIdx()
+            if pidx >= 0 && pidx < len(a.scrolls) {
+                curY -= a.scrolls[pidx].scrollY
+            }
+        }
+        c = p.firstChild
+        while c != arena.NULL_IDX {
+            let cn = a.nodes[int(c)]
+            if cn.kind() != arena.KIND_OVERLAY {
+                a.nodes[int(c)].setPos(curX, curY)
+                if isCol {
+                    curY += cn.rh() + gap
+                } else {
+                    curX += cn.rw() + gap
+                }
+            }
+            c = cn.nextSibling
+        }
+    }
+
+    return count
+}
+
+fn hasDirtyAncestor(a: &arena.NodeArena, idx: u32): bool {
+    var cur = a.nodes[int(idx)].parent
+    while cur != arena.NULL_IDX {
+        if (a.nodes[int(cur)].flags() & arena.NF_DIRTY_SUBTREE) != 0 { return true }
+        cur = a.nodes[int(cur)].parent
+    }
+    return false
+}
+
+pub fn runLayout(a: mut &arena.NodeArena, winW: float, winH: float, tm: TextMetrics): LayoutStats {
+    var stats = LayoutStats{dirtyRootsRun: 0, traversedNodes: 0}
+    if len(a.dirtyRoots) == 0 { return stats }
+
+    let roots = a.dirtyRoots.clone()
+    a.dirtyRoots = []
+    var overlayQueue: []u32 = []
+
+    // Filter out roots whose ancestor is also dirty (ancestor sweep covers them)
+    var topRoots: []u32 = []
+    for i in 0..len(roots) {
+        let rIdx = roots[i]
+        if rIdx == arena.NULL_IDX { continue }
+        let rn = a.nodes[int(rIdx)]
+        if rn.widgetId == u32(0) || (rn.flags() & arena.NF_DIRTY_SUBTREE) == 0 { continue }
+        if hasDirtyAncestor(a, rIdx) {
+            a.nodes[int(rIdx)].setFlags(rn.flags() & ~arena.NF_DIRTY_SUBTREE)
+            continue
+        }
+        append(mut &topRoots, rIdx)
+    }
+
+    for i in 0..len(topRoots) {
+        let rIdx = topRoots[i]
+        let rn = a.nodes[int(rIdx)]
+        if (rn.flags() & arena.NF_DIRTY_SUBTREE) == 0 { continue }
+        stats.dirtyRootsRun += 1
+        stats.traversedNodes += layoutSubtree(a, rIdx, winW, winH, tm, mut &overlayQueue)
+    }
+
+    // Queue any encountered overlays into overlayRoots if not present
+    for oi in 0..len(overlayQueue) {
+        let oIdx = overlayQueue[oi]
+        var found = false
+        for ei in 0..len(a.overlayRoots) {
+            if a.overlayRoots[ei] == oIdx { found = true; break }
+        }
+        if !found { append(mut &a.overlayRoots, oIdx) }
+    }
+
+    return stats
+}
