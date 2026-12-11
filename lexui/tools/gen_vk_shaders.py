@@ -25,6 +25,7 @@ layout(location = 4) out vec4 v_border;
 layout(location = 5) out vec2 v_rad_bw;
 layout(location = 6) flat out uint v_clip_tex;
 layout(location = 7) flat out uint v_flags;
+layout(location = 8) flat out vec4 v_box;
 
 layout(set = 1, binding = 0) uniform UBO {
     vec2 res;
@@ -37,15 +38,27 @@ const vec2 CORNERS[6] = vec2[6](
 
 void main() {
     vec2 c = CORNERS[gl_VertexIndex];
-    vec2 p = in_pos + c * in_size;
-    v_local = c * in_size;
+    uint texSlot = (in_clip_tex_flags.x >> 16) & 0xFFFFu;
+    uint flags = in_clip_tex_flags.y;
+    bool isShadow = (texSlot == 0u) && ((flags & 4u) != 0u);
+    bool isRoundedImg = (texSlot >= 2u) && (((flags & 8u) != 0u) || (in_rad_bw.x > 0.0));
+    float aaPad = ((texSlot == 0u && !isShadow) || isRoundedImg) ? 1.0 : 0.0;
+
+    vec2 p0 = in_pos - vec2(aaPad);
+    vec2 sz = in_size + vec2(aaPad * 2.0);
+    vec2 p = p0 + c * sz;
+
+    v_local = p - in_pos;
     v_size = in_size;
-    v_uv = mix(in_uv.xy, in_uv.zw, c);
+    vec2 uvT = (p - in_pos) / max(in_size, vec2(1e-4));
+    v_uv = mix(in_uv.xy, in_uv.zw, uvT);
     v_bg = in_bg;
     v_border = in_border;
     v_rad_bw = in_rad_bw;
     v_clip_tex = in_clip_tex_flags.x;
-    v_flags = in_clip_tex_flags.y;
+    v_flags = flags;
+    v_box = in_uv;
+
     vec2 ndc = vec2(p.x / res.x * 2.0 - 1.0, 1.0 - p.y / res.y * 2.0);
     gl_Position = vec4(ndc, 0.0, 1.0);
 }
@@ -60,6 +73,7 @@ layout(location = 4) in vec4 v_border;
 layout(location = 5) in vec2 v_rad_bw;
 layout(location = 6) flat in uint v_clip_tex;
 layout(location = 7) flat in uint v_flags;
+layout(location = 8) flat in vec4 v_box;
 
 layout(location = 0) out vec4 out_col;
 
@@ -82,6 +96,28 @@ float toSrgb(float x) {
     return (x <= 0.0031308) ? (x * 12.92) : (1.055 * pow(max(x, 0.0), 1.0 / 2.4) - 0.055);
 }
 
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+vec2 erfApprox(vec2 x) {
+    vec2 s = sign(x);
+    vec2 a = abs(x);
+    vec2 t = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    t *= t;
+    return s - s / (t * t);
+}
+
+float boxShadowAlpha(vec2 pPx, vec2 boxPos, vec2 boxSize, float radius, float sigma) {
+    float s = max(sigma, 0.5);
+    vec2 b0 = boxPos + vec2(radius * 0.25);
+    vec2 b1 = boxPos + boxSize - vec2(radius * 0.25);
+    vec4 q = vec4(pPx - b0, b1 - pPx) / (s * 1.41421356);
+    vec2 integral = 0.5 + 0.5 * erfApprox(q.xy) - (0.5 - 0.5 * erfApprox(q.zw));
+    return clamp(integral.x * integral.y, 0.0, 1.0);
+}
+
 vec4 sampleImg(uint slot, vec2 uv) {
     switch (slot) {
         case 2u: return texture(u_tex2, uv);
@@ -99,34 +135,43 @@ void main() {
     uint texSlot = (v_clip_tex >> 16) & 0xFFFFu;
 
     vec4 cr = clips[clipIdx];
-    if (gl_FragCoord.x < cr.x || gl_FragCoord.y < cr.y || gl_FragCoord.x >= cr.z || gl_FragCoord.y >= cr.w) {
+    vec2 clipD = min(gl_FragCoord.xy - cr.xy, cr.zw - gl_FragCoord.xy);
+    float clipCov = clamp(min(clipD.x, clipD.y) + 0.5, 0.0, 1.0);
+    if (clipCov <= 0.0) {
         discard;
     }
 
     if (texSlot == 0u) {
-        vec2 halfSize = v_size * 0.5;
-        vec2 p = v_local - halfSize;
-        float r = clamp(v_rad_bw.x, 0.0, min(halfSize.x, halfSize.y));
-        float bw = v_rad_bw.y;
-        vec2 q = abs(p) - halfSize + vec2(r);
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-        float outerA = (r <= 0.0) ? 1.0 : (1.0 - smoothstep(-0.5, 0.5, d));
-        if (outerA <= 0.0) { discard; }
-        vec4 col = v_bg;
-        if (bw > 0.0) {
-            float borderF = (r <= 0.0)
-                ? ((d > -bw - 0.001) ? 1.0 : 0.0)
-                : smoothstep(-bw - 0.5, -bw + 0.5, d);
-            col = mix(v_bg, v_border, borderF);
+        if ((v_flags & 4u) != 0u) {
+            float sa = boxShadowAlpha(gl_FragCoord.xy, v_box.xy, v_box.zw, v_rad_bw.x, v_rad_bw.y);
+            float a = v_bg.a * sa * clipCov;
+            if (a <= 0.001) { discard; }
+            out_col = vec4(v_bg.rgb * a, a);
+        } else {
+            vec2 halfSize = v_size * 0.5;
+            vec2 p = v_local - halfSize;
+            float r = clamp(v_rad_bw.x, 0.0, min(halfSize.x, halfSize.y));
+            float bw = v_rad_bw.y;
+            float dOuter = sdRoundedBox(p, halfSize, r);
+            float outerA = clamp(0.5 - dOuter, 0.0, 1.0);
+            if (outerA <= 0.0) { discard; }
+            vec4 col = v_bg;
+            if (bw > 0.0) {
+                vec2 innerHalf = max(halfSize - vec2(bw), vec2(0.0));
+                float rInner = max(r - bw, 0.0);
+                float dInner = sdRoundedBox(p, innerHalf, rInner);
+                float innerCov = clamp(0.5 - dInner, 0.0, 1.0);
+                col = mix(v_border, v_bg, innerCov);
+            }
+            float a = col.a * outerA * clipCov;
+            if (a <= 0.0) { discard; }
+            out_col = vec4(col.rgb * a, a);
         }
-        float a = col.a * outerA;
-        if (a <= 0.0) { discard; }
-        out_col = vec4(col.rgb * a, a);
     } else if (texSlot == 1u) {
         vec4 smp = texture(u_tex1, v_uv);
         if ((v_flags & 1u) != 0u) {
             if (smp.a <= 0.0) { discard; }
-            out_col = smp;
+            out_col = smp * clipCov;
         } else {
             float a = smp.a;
             if (a <= 0.0) { discard; }
@@ -144,17 +189,26 @@ void main() {
                     effA = clamp((sMix - sBg) / denom, 0.0, 1.0);
                 }
             }
-            float outA = v_bg.a * effA;
+            float outA = v_bg.a * effA * clipCov;
             out_col = vec4(v_bg.rgb * outA, outA);
         }
     } else {
         vec4 smp = sampleImg(texSlot, v_uv);
         if (smp.a <= 0.0) { discard; }
-        if ((v_flags & 2u) != 0u) {
-            out_col = smp;
-        } else {
-            out_col = vec4(smp.rgb * smp.a, smp.a);
+        if ((v_flags & 2u) == 0u) {
+            smp.rgb *= smp.a;
         }
+        float outerCov = 1.0;
+        if ((v_flags & 8u) != 0u || v_rad_bw.x > 0.0) {
+            vec2 halfSize = v_size * 0.5;
+            vec2 p = v_local - halfSize;
+            float r = clamp(v_rad_bw.x, 0.0, min(halfSize.x, halfSize.y));
+            float dOuter = sdRoundedBox(p, halfSize, r);
+            outerCov = clamp(0.5 - dOuter, 0.0, 1.0);
+            if (outerCov <= 0.0) { discard; }
+        }
+        vec4 tint = vec4(v_bg.rgb * v_bg.a, v_bg.a);
+        out_col = (smp * tint) * (outerCov * clipCov);
     }
 }
 """
