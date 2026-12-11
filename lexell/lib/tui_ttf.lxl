@@ -36,10 +36,9 @@ import "task"
 import "tui_ttf_cff"
 import "tui_ttf_cbdt"
 
-// Light hinting and its snapping tolerance (pixels) and shortest segment.
+// Light hinting parameters.
 const HINT_MAX_PX = 16
-const SNAP_TOL = 0.22f
-const MIN_HINT_SEG = 0.35f
+const ZONE_SNAP_TOL = 0.28f
 
 // The internal name for a rasterized glyph: the same record the public API
 // returns, so glyph() hands its bitmap over without copying the alpha array.
@@ -87,6 +86,9 @@ pub type TtfFont = record {
     cff: tui_ttf_cff.CffTable
     hasCbdt: bool
     cbdt: tui_ttf_cbdt.CbdtTable
+    xHeight: int
+    capHeight: int
+    isItalic: bool
     hint: bool
     cache: FastMap[int, GlyphBmp]
     colorCache: FastMap[int, tui_ttf_cbdt.ColorGlyph]
@@ -185,10 +187,28 @@ pub fn parseFontIndex(raw: &str, faceIndex: int): Option[TtfFont] {
     let upem = readU16(&b, headOff + 18)
     if upem <= 0 && !hasCbdt { return None }
 
+    let macStyle = readU16(&b, headOff + 44)
+    let postOff = findTableAt(&b, sfntOff, "post")
+    let postItalic = postOff >= 0 && (readU16(&b, postOff + 4) != 0 || readU16(&b, postOff + 6) != 0)
+    let isItalic = (macStyle & 2) != 0 || postItalic
+    let os2Off = findTableAt(&b, sfntOff, "OS/2")
+    var xHeight = 0
+    var capHeight = 0
+    if os2Off >= 0 && readU16(&b, os2Off) >= 2 {
+        xHeight = readS16(&b, os2Off + 86)
+        capHeight = readS16(&b, os2Off + 88)
+    }
+    let asc = readS16(&b, hheaOff + 4)
+    if xHeight <= 0 && upem > 0 { xHeight = upem * 55 / 100 }
+    if capHeight <= xHeight && upem > 0 {
+        let fallbackCap = upem * 73 / 100
+        capHeight = if fallbackCap > xHeight { fallbackCap } else { xHeight + 1 }
+    }
+
     return Some(TtfFont{
         data: b,
         unitsPerEm: upem,
-        ascent: readS16(&b, hheaOff + 4),
+        ascent: asc,
         descent: readS16(&b, hheaOff + 6),
         locaFormat: readS16(&b, headOff + 50),
         numGlyphs: readU16(&b, maxpOff + 4),
@@ -201,6 +221,9 @@ pub fn parseFontIndex(raw: &str, faceIndex: int): Option[TtfFont] {
         cff: cff,
         hasCbdt: hasCbdt,
         cbdt: cbdt,
+        xHeight: xHeight,
+        capHeight: capHeight,
+        isItalic: isItalic,
         hint: true,
         cache: newFastMap(),
         colorCache: newFastMap()
@@ -212,6 +235,7 @@ pub fn emptyFont(): TtfFont {
         data: [], unitsPerEm: 0, ascent: 0, descent: 0, locaFormat: 0, numGlyphs: 0,
         numHMetrics: 0, cmapOff: 0, locaOff: 0, hmtxOff: 0, glyfOff: 0,
         isCff: false, cff: tui_ttf_cff.emptyCff(), hasCbdt: false, cbdt: tui_ttf_cbdt.emptyCbdt(),
+        xHeight: 0, capHeight: 0, isItalic: false,
         hint: true, cache: newFastMap(), colorCache: newFastMap()
     }
 }
@@ -560,68 +584,190 @@ fn (f: &TtfFont) readContours(gid: int, depth: int): []Contour {
 
 // ---------------------------------------------------------------- hinting
 
+type YZone = value record {
+    active: bool
+    s: float
+    xHeightF: float
+    capHeightF: float
+    xTarget: float
+    capTarget: float
+}
+
+fn (f: &TtfFont) makeYZone(pxSize: int, fx: int, fy: int): YZone {
+    let s = if f.unitsPerEm > 0 { float(pxSize) / float(f.unitsPerEm) } else { 1.0f }
+    if !f.hint || fx != 0 || fy != 0 || pxSize > HINT_MAX_PX || f.unitsPerEm <= 0 || f.xHeight <= 0 || f.capHeight <= f.xHeight {
+        return YZone{active: false, s: s, xHeightF: 1.0f, capHeightF: 2.0f, xTarget: 1.0f, capTarget: 2.0f}
+    }
+    let xT = (float(f.xHeight) * s + 0.5f).floor()
+    if xT < 2.0f {
+        return YZone{active: false, s: s, xHeightF: 1.0f, capHeightF: 2.0f, xTarget: 1.0f, capTarget: 2.0f}
+    }
+    // Derive capTarget proportionally from xTarget so the [xHeight, capHeight]
+    // band never compresses drastically at small sizes (e.g. 10px E/F/B).
+    var cT = (xT * float(f.capHeight) / float(f.xHeight) + 0.5f).floor()
+    if cT < xT + 2.0f && pxSize >= 9 { cT = xT + 2.0f }
+    else if cT < xT + 1.0f { cT = xT + 1.0f }
+    return YZone{
+        active: true, s: s,
+        xHeightF: float(f.xHeight), capHeightF: float(f.capHeight),
+        xTarget: xT, capTarget: cT
+    }
+}
+
+fn (z: YZone) mapY(yFont: float): float {
+    if !z.active { return -yFont * z.s }
+    if yFont <= 0.0f { return -yFont * z.s }
+    if yFont <= z.xHeightF { return -yFont * (z.xTarget / z.xHeightF) }
+    if yFont <= z.capHeightF {
+        return -z.xTarget - (yFont - z.xHeightF) * ((z.capTarget - z.xTarget) / (z.capHeightF - z.xHeightF))
+    }
+    return -z.capTarget - (yFont - z.capHeightF) * z.s
+}
+
 fn absf(x: float): float {
     return if x < 0.0f { -x } else { x }
 }
 
-fn isNearVertical(x0: float, y0: float, x1: float, y1: float): bool {
-    let dx = absf(x1 - x0)
-    let dy = absf(y1 - y0)
-    return dy >= MIN_HINT_SEG && dx <= dy * 0.35f
+type HSeg = value record {
+    ci: int
+    a: int
+    b: int
+    xLo: float
+    xHi: float
+    yMid: float
+    dir: int
+    inZone: bool
+    snapped: bool
 }
 
-fn isNearHorizontal(x0: float, y0: float, x1: float, y1: float): bool {
-    let dx = absf(x1 - x0)
-    let dy = absf(y1 - y0)
-    return dx >= MIN_HINT_SEG && dy <= dx * 0.35f
+fn snapZoneY(y: float, z: YZone): float {
+    if absf(y) <= ZONE_SNAP_TOL { return 0.0f }
+    if z.active {
+        if absf(y + z.xTarget) <= ZONE_SNAP_TOL { return -z.xTarget }
+        if absf(y + z.capTarget) <= ZONE_SNAP_TOL { return -z.capTarget }
+    }
+    return y
 }
 
-// Grid-fits a point: when it is within SNAP_TOL of a whole pixel, move it
-// there. The caller decides which axis by which neighbour segment is
-// near-vertical or near-horizontal.
-fn snapNear(v: float): float {
-    let r = (v + 0.5f).floor()
-    if absf(v - r) <= SNAP_TOL { return r }
-    return v
+fn isZoneY(y: float, z: YZone): bool {
+    if absf(y) < 0.05f { return true }
+    if z.active && (absf(y + z.xTarget) < 0.05f || absf(y + z.capTarget) < 0.05f) { return true }
+    return false
 }
 
-// Light automatic hinting: stem edges (near-vertical segments) have their x
-// snapped to the pixel grid, and horizontal features (near-horizontal
-// segments: baselines, crossbars, the top of x) their y. Only the points that
-// join such a segment move, so connectivity and the advance are untouched.
-// Unlike a TrueType hinter this does not know stems, zones or the CVT; it is
-// deliberately branch-free and only does anything at small sizes.
-fn hintContours(cs: mut &[]DevContour, pxSize: int) {
+// FreeType-Light-style vertical hinting: aligns baseline, x-height and
+// cap-height zones and grid-fits horizontal stem pairs without distorting
+// upright stem widths along X or introducing kinks on italic strokes.
+fn hintContours(cs: mut &[]DevContour, pxSize: int, z: YZone) {
     if pxSize > HINT_MAX_PX { return }
+    var hsegs: []HSeg = []
     for ci in 0..len(cs) {
         let n = len(cs[ci].xs)
         if n < 3 { continue }
+        // First clamp horizontal features and curve extrema in the blue zones.
         for i in 0..n {
             let p = (i + n - 1) % n
             let q = (i + 1) % n
-            let vSide = isNearVertical(cs[ci].xs[p], cs[ci].ys[p], cs[ci].xs[i], cs[ci].ys[i]) ||
-                isNearVertical(cs[ci].xs[i], cs[ci].ys[i], cs[ci].xs[q], cs[ci].ys[q])
-            let hSide = isNearHorizontal(cs[ci].xs[p], cs[ci].ys[p], cs[ci].xs[i], cs[ci].ys[i]) ||
-                isNearHorizontal(cs[ci].xs[i], cs[ci].ys[i], cs[ci].xs[q], cs[ci].ys[q])
-            if vSide { cs[ci].xs[i] = snapNear(cs[ci].xs[i]) }
-            if hSide { cs[ci].ys[i] = snapNear(cs[ci].ys[i]) }
+            let dyP = absf(cs[ci].ys[i] - cs[ci].ys[p])
+            let dxP = absf(cs[ci].xs[i] - cs[ci].xs[p])
+            let dyQ = absf(cs[ci].ys[q] - cs[ci].ys[i])
+            let dxQ = absf(cs[ci].xs[q] - cs[ci].xs[i])
+            let nearH = (dxP >= 0.25f && dyP <= dxP * 0.22f) || (dxQ >= 0.25f && dyQ <= dxQ * 0.22f)
+            if nearH {
+                cs[ci].ys[i] = snapZoneY(cs[ci].ys[i], z)
+            }
+        }
+        // Collect all horizontal on-curve segments (including zone edges so
+        // bars anchored at baseline/x-height/cap-height preserve >=1px height).
+        for i in 0..n {
+            let q = (i + 1) % n
+            if !cs[ci].on[i] || !cs[ci].on[q] { continue }
+            let dx = cs[ci].xs[q] - cs[ci].xs[i]
+            let adx = absf(dx)
+            let ady = absf(cs[ci].ys[q] - cs[ci].ys[i])
+            if adx < 0.45f || ady > adx * 0.08f { continue }
+            let yMid = (cs[ci].ys[i] + cs[ci].ys[q]) * 0.5f
+            let xLo = if cs[ci].xs[i] < cs[ci].xs[q] { cs[ci].xs[i] } else { cs[ci].xs[q] }
+            let xHi = if cs[ci].xs[i] > cs[ci].xs[q] { cs[ci].xs[i] } else { cs[ci].xs[q] }
+            append(mut &hsegs, HSeg{
+                ci: ci, a: i, b: q, xLo: xLo, xHi: xHi, yMid: yMid,
+                dir: if dx > 0.0f { 1 } else { -1 },
+                inZone: isZoneY(yMid, z),
+                snapped: false
+            })
+        }
+    }
+
+    // Pair opposite-direction horizontal edges forming a stroke (bars, E/F/H/=/-).
+    // When one edge is anchored on a blue zone, hold it fixed and keep the
+    // opposing edge at least 1px away so bars never collapse.
+    let m = len(hsegs)
+    for i in 0..m {
+        if hsegs[i].snapped { continue }
+        var best = -1
+        var bestH = 999.0f
+        for j in (i + 1)..m {
+            if hsegs[j].snapped || hsegs[j].dir == hsegs[i].dir { continue }
+            if hsegs[i].inZone && hsegs[j].inZone { continue }
+            let ov = (if hsegs[i].xHi < hsegs[j].xHi { hsegs[i].xHi } else { hsegs[j].xHi }) -
+                     (if hsegs[i].xLo > hsegs[j].xLo { hsegs[i].xLo } else { hsegs[j].xLo })
+            if ov < 0.25f { continue }
+            let h = absf(hsegs[j].yMid - hsegs[i].yMid)
+            if h >= 0.35f && h <= 2.4f && h < bestH {
+                bestH = h
+                best = j
+            }
+        }
+        if best >= 0 {
+            let topIdx = if hsegs[i].yMid < hsegs[best].yMid { i } else { best }
+            let botIdx = if hsegs[i].yMid < hsegs[best].yMid { best } else { i }
+            let tSeg = hsegs[topIdx]
+            let bSeg = hsegs[botIdx]
+            let yTop = tSeg.yMid
+            let yBot = bSeg.yMid
+            let h = yBot - yTop
+            var hT = (h + 0.35f).floor()
+            if hT < 1.0f { hT = 1.0f }
+            var newTop = ((yTop + yBot - hT) * 0.5f + 0.5f).floor()
+            var newBot = newTop + hT
+            if tSeg.inZone {
+                newTop = yTop
+                newBot = yTop + hT
+            } else if bSeg.inZone {
+                newBot = yBot
+                newTop = yBot - hT
+            }
+            cs[tSeg.ci].ys[tSeg.a] = newTop
+            cs[tSeg.ci].ys[tSeg.b] = newTop
+            cs[bSeg.ci].ys[bSeg.a] = newBot
+            cs[bSeg.ci].ys[bSeg.b] = newBot
+            hsegs[i].snapped = true
+            hsegs[best].snapped = true
+        }
+    }
+    for i in 0..m {
+        if hsegs[i].snapped || hsegs[i].inZone { continue }
+        let seg = hsegs[i]
+        let r = (seg.yMid + 0.5f).floor()
+        if !isZoneY(r, z) && absf(seg.yMid - r) <= 0.30f {
+            cs[seg.ci].ys[seg.a] = r
+            cs[seg.ci].ys[seg.b] = r
         }
     }
 }
 
-// The stem-darkening amount per side, in pixels: roughly half a 1/16 px at
-// 9px, fading to nothing by 16px. Small text without it looks washed out on a
-// dark background once the coverage is gamma-correct.
+// Light stem darkening in pixels per side: compensates for linear-light
+// optical thinning at small sizes without closing narrow counters in 'm'/'w'.
 fn stemDarken(pxSize: int): float {
-    if pxSize >= HINT_MAX_PX { return 0.0f }
-    return 0.05f * float(HINT_MAX_PX - pxSize + 1) / 8.0f
+    if pxSize > HINT_MAX_PX { return 0.0f }
+    return 0.025f + 0.025f * float(HINT_MAX_PX - pxSize) / float(HINT_MAX_PX)
 }
 
-// Dilates every contour outwards by d pixels along its normal, which widens
-// stems by 2*d. The outward side comes from the contour's signed area, so a
-// counter (a hole) shrinks by the same amount as the outline grows.
-fn darkenContours(cs: mut &[]DevContour, d: float) {
-    if d <= 0.0f { return }
+// Dilates contours outwards along normals (full d horizontally, gentler d*0.45
+// vertically before Y zone hinting) so stems keep contrast at small sizes
+// without plugging horizontal counters.
+fn darkenContours(cs: mut &[]DevContour, dxAmt: float, dyAmt: float) {
+    if dxAmt <= 0.0f && dyAmt <= 0.0f { return }
     for ci in 0..len(cs) {
         let n = len(cs[ci].xs)
         if n < 3 { continue }
@@ -654,8 +800,8 @@ fn darkenContours(cs: mut &[]DevContour, d: float) {
             }
             let ml = (mx * mx + my * my).sqrt()
             if ml > 0.0001f {
-                nx[i] = side * d * mx / ml
-                ny[i] = side * d * my / ml
+                nx[i] = side * dxAmt * mx / ml
+                ny[i] = side * dyAmt * my / ml
             }
         }
         for i in 0..n {
@@ -667,10 +813,9 @@ fn darkenContours(cs: mut &[]DevContour, d: float) {
 
 // ---------------------------------------------------------------- outlines
 
-// Scales the font-unit contours to device pixels (y down), applying the
-// fractional pen offset (fx, fy in quarter pixels).
-fn scaleContours(contours: &[]Contour, pxSize: int, upem: int, fx: int, fy: int): []DevContour {
-    let s = float(pxSize) / float(upem)
+// Scales the font-unit contours to device pixels (y down), applying Y zone
+// alignment when active and fractional pen offset (fx, fy in quarter pixels).
+fn scaleContours(contours: &[]Contour, z: YZone, fx: int, fy: int): []DevContour {
     let dx = float(fx) * 0.25f
     let dy = float(fy) * 0.25f
     var out: []DevContour = []
@@ -679,8 +824,8 @@ fn scaleContours(contours: &[]Contour, pxSize: int, upem: int, fx: int, fy: int)
         var xs: []float = array(n, 0.0f)
         var ys: []float = array(n, 0.0f)
         for i in 0..n {
-            xs[i] = float(ct.xs[i]) * s + dx
-            ys[i] = -float(ct.ys[i]) * s + dy
+            xs[i] = float(ct.xs[i]) * z.s + dx
+            ys[i] = z.mapY(float(ct.ys[i])) + dy
         }
         append(mut &out, DevContour{xs: xs, ys: ys, on: ct.on.clone()})
     }
@@ -770,11 +915,21 @@ fn trimBitmap(b: GlyphBmp): GlyphBmp {
 }
 
 fn (f: mut &TtfFont) rasterizeCffGlyph(gid: int, pxSize: int, fx: int, fy: int, key: int, adv: int): GlyphBmp {
-    let segs = f.cff.glyphSegments(&f.data, gid, pxSize, f.unitsPerEm, fx, fy)
+    var segs = f.cff.glyphSegments(&f.data, gid, pxSize, f.unitsPerEm, fx, fy)
     if len(segs) == 0 {
         let emp = emptyBmp(adv)
         f.cache.put(key, emp.clone())
         return emp
+    }
+    let z = f.makeYZone(pxSize, fx, fy)
+    if z.active && z.s > 0.0f {
+        for si in 0..len(segs) {
+            segs[si].y1 = snapZoneY(z.mapY(-segs[si].y1 / z.s), z)
+            if segs[si].kind == 2 {
+                segs[si].y2 = z.mapY(-segs[si].y2 / z.s)
+                segs[si].y3 = snapZoneY(z.mapY(-segs[si].y3 / z.s), z)
+            }
+        }
     }
     var minX = segs[0].x1
     var maxX = minX
@@ -832,12 +987,14 @@ fn (f: mut &TtfFont) rasterizeGlyph(gid: int, pxSize: int, fx: int, fy: int): Gl
         f.cache.put(key, emp.clone())
         return emp
     }
-    var dev = scaleContours(&contours, pxSize, f.unitsPerEm, fx, fy)
-    // Hinting only at a whole-pixel origin: snapping a fractional outline
-    // would erase the subpixel differences the variants exist for.
+    let z = f.makeYZone(pxSize, fx, fy)
+    var dev = scaleContours(&contours, z, fx, fy)
+    // Light vertical hinting & stem darkening only at whole-pixel origins so
+    // fractional variants keep subpixel coverage distinct.
     if f.hint && fx == 0 && fy == 0 && pxSize <= HINT_MAX_PX {
-        hintContours(mut &dev, pxSize)
-        darkenContours(mut &dev, stemDarken(pxSize))
+        let sd = stemDarken(pxSize)
+        darkenContours(mut &dev, sd, sd * 0.45f)
+        hintContours(mut &dev, pxSize, z)
     }
     var minX = dev[0].xs[0]
     var maxX = minX

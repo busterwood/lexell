@@ -44,14 +44,17 @@ void main() {
 layout(location = 0) in vec2 p;
 layout(location = 1) in vec2 t;
 layout(location = 2) in vec4 c;
+layout(location = 3) in vec4 b;
 layout(location = 0) out vec2 uv;
 layout(location = 1) out vec4 vc;
+layout(location = 2) out vec4 vbg;
 layout(set = 1, binding = 0) uniform UBO {
     vec2 res;
 };
 void main() {
     uv = t;
     vc = c;
+    vbg = b;
     vec2 q = vec2(p.x / res.x * 2.0 - 1.0, 1.0 - p.y / res.y * 2.0);
     gl_Position = vec4(q, 0.0, 1.0);
 }
@@ -63,11 +66,36 @@ void main() {
         """#version 450
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 vc;
+layout(location = 2) in vec4 vbg;
 layout(location = 0) out vec4 o;
 layout(set = 2, binding = 0) uniform sampler2D tex;
+
+float toLin(float x) {
+    return (x <= 0.04045) ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4);
+}
+
+float toSrgb(float x) {
+    return (x <= 0.0031308) ? (x * 12.92) : (1.055 * pow(max(x, 0.0), 1.0 / 2.4) - 0.055);
+}
+
 void main() {
     float a = texture(tex, uv).a;
-    o = vec4(vc.rgb, vc.a * a);
+    if (a <= 0.0) { discard; }
+    float effA = a;
+    if (vbg.a > 0.5) {
+        vec3 fgLin = vec3(toLin(vc.r), toLin(vc.g), toLin(vc.b));
+        vec3 bgLin = vec3(toLin(vbg.r), toLin(vbg.g), toLin(vbg.b));
+        float yFg = dot(fgLin, vec3(0.2126, 0.7152, 0.0722));
+        float yBg = dot(bgLin, vec3(0.2126, 0.7152, 0.0722));
+        float sFg = toSrgb(yFg);
+        float sBg = toSrgb(yBg);
+        float denom = sFg - sBg;
+        if (abs(denom) > 0.02) {
+            float sMix = toSrgb(mix(yBg, yFg, a));
+            effA = clamp((sMix - sBg) / denom, 0.0, 1.0);
+        }
+    }
+    o = vec4(vc.rgb, vc.a * effA);
 }
 """,
     ),
@@ -77,6 +105,7 @@ void main() {
         """#version 450
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 vc;
+layout(location = 2) in vec4 vbg;
 layout(location = 0) out vec4 o;
 layout(set = 2, binding = 0) uniform sampler2D tex;
 void main() {
