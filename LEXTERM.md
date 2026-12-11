@@ -66,7 +66,50 @@ an example config):
 ```
 
 `PREFIX` overrides the install root and `TERMINFO` the terminfo directory.
-`lexterm --version` reports the release.
+The installer copies LexTerm, its desktop entry, terminfo and example config;
+it does not install the system libraries above. `lexterm --version` reports
+the release.
+
+### Runtime dependencies
+
+The binary is dynamically linked. Its direct shared-library dependencies are:
+
+```text
+libSDL3.so.0        window, Wayland/X11 and input
+libGL.so.1          OpenGL
+libfreetype.so.6    FreeType text engine
+libharfbuzz.so.0    shaping for non-ASCII runs
+libc.so.6, libm.so.6
+```
+
+The loader also pulls in SDL3's and HarfBuzz's own dependencies (X11/xcb,
+libpng, zlib, glib, graphite2, brotli, and so on). Check the exact set with:
+
+```sh
+ldd ./lexell/cmd/out/lexterm
+```
+
+Building needs the development packages (the unversioned `.so` linker names)
+for SDL3, OpenGL, FreeType and HarfBuzz, plus the Lexell compiler. No C headers
+are used by LexTerm's FFI, but the linker still needs those libraries.
+
+If a required shared library is absent, the process never reaches `main`:
+the dynamic loader prints, for example,
+
+```text
+error while loading shared libraries: libSDL3.so.0: cannot open shared object
+file: No such file or directory
+```
+
+and exits with status 127. The same applies to `libGL`, `libfreetype` and
+`libharfbuzz`; the pure-Lexil `tui_ttf` fallback cannot avoid the missing
+FreeType or HarfBuzz library because both are linked at load time. A missing
+SDL video driver or display fails later in `SDL_Init`/`SDL_CreateWindow` with
+a `lexterm: ...` diagnostic and exit status 1. A missing configured font is
+not fatal: LexTerm warns and falls back to the default monospace font; if no
+usable monospace font exists it exits with `lexterm: no usable monospace font
+found`. OpenGL 3.3 is required by the renderer; a context below that version
+is not currently rejected with a clear diagnostic, which is a known gap.
 
 ## Configure it
 
