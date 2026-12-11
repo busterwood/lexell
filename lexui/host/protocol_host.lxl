@@ -42,12 +42,26 @@ pub type PendingBarrier = value record {
     pub status: int
 }
 
+pub type HostWindow = record {
+    pub winId: int
+    pub rootId: u32
+    pub kind: int
+    pub title: str
+    pub metrics: plat_types.SurfaceMetrics
+    pub active: bool
+    pub lastMouseX: int
+    pub lastMouseY: int
+}
+
 pub type ProtoHostState = record {
     pub clients: []ClientConn
     pub shmSlots: []ShmSlot
     pub barriers: []PendingBarrier
     pub appRootId: u32
     pub activeAppClientId: u32
+    pub windows: []HostWindow
+    pub openedWindowIds: []int
+    pub closedWindowIds: []int
     pub needLayout: bool
     pub needRender: bool
     pub viewportChanged: bool
@@ -63,6 +77,9 @@ pub fn newProtoHostState(): ProtoHostState {
         barriers: [],
         appRootId: u32(0),
         activeAppClientId: plat_types.NULL_ID,
+        windows: [],
+        openedWindowIds: [],
+        closedWindowIds: [],
         needLayout: false,
         needRender: false,
         viewportChanged: false,
@@ -73,6 +90,25 @@ pub fn newProtoHostState(): ProtoHostState {
         windowTitle: "lexui-host",
         tmpRx: array(65536, 0)
     }
+}
+
+pub fn findWindowIdx(st: &ProtoHostState, winId: int): int {
+    for i in 0..len(st.windows) {
+        if st.windows[i].active && st.windows[i].winId == winId { return i }
+    }
+    return -1
+}
+
+pub fn findWindowIdForRoot(st: &ProtoHostState, rootId: u32): int {
+    if rootId == u32(0) { return 0 }
+    for i in 0..len(st.windows) {
+        if st.windows[i].active && st.windows[i].rootId == rootId { return st.windows[i].winId }
+    }
+    return 0
+}
+
+pub fn isSecondaryWindowRoot(st: &ProtoHostState, rootId: u32): bool {
+    return findWindowIdForRoot(st, rootId) > 0
 }
 
 fn findClientIdx(st: &ProtoHostState, cid: plat_types.ClientId): int {
@@ -216,6 +252,15 @@ pub fn sendVirtualRangeUpOps(st: mut &ProtoHostState, host: mut &platform.PlatHo
     flushClientTx(st, host, st.activeAppClientId)
 }
 
+pub fn sendWindowCloseReqUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost, winId: int) {
+    if st.activeAppClientId == plat_types.NULL_ID { return }
+    var ww = protocol_wire.newWireWriter()
+    ww.upWindowCloseReq(winId)
+    let frame = ww.finishFrame()
+    queueClientBytes(st, st.activeAppClientId, &frame)
+    flushClientTx(st, host, st.activeAppClientId)
+}
+
 pub fn onClientConnected(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                          cid: plat_types.ClientId, isControl: bool, m: plat_types.SurfaceMetrics) {
     append(mut &st.clients, ClientConn{
@@ -244,17 +289,26 @@ pub fn onClientClosed(st: mut &ProtoHostState, host: mut &platform.PlatHost, cid
                 break
             }
         }
+        if st.activeAppClientId == plat_types.NULL_ID {
+            for wi in 0..len(st.windows) {
+                if st.windows[wi].active {
+                    st.windows[wi].active = false
+                    append(mut &st.closedWindowIds, st.windows[wi].winId)
+                }
+            }
+        }
     }
     platform.plat_client_close(host, cid)
 }
 
 // ---------------------------------------------------------------- Modal Block & Hit-Test Helpers
 
-fn activeBlockingOverlayIdx(a: &arena.NodeArena): u32 {
+fn activeBlockingOverlayIdxForRoot(a: &arena.NodeArena, rootIdx: u32): u32 {
     var i = len(a.overlayRoots) - 1
     while i >= 0 {
         let idx = a.overlayRoots[i]
-        if idx != arena.NULL_IDX && int(idx) < len(a.nodes) {
+        if idx != arena.NULL_IDX && int(idx) < len(a.nodes) &&
+           (rootIdx == arena.NULL_IDX || arena.rootAncestorIdx(a, idx) == rootIdx) {
             let pidx = a.nodes[int(idx)].payloadIdx()
             if pidx >= 0 && pidx < len(a.overlays) {
                 if (a.overlays[pidx].ovFlags & arena.OF_MODAL_BLOCK) != 0 {
@@ -265,6 +319,10 @@ fn activeBlockingOverlayIdx(a: &arena.NodeArena): u32 {
         i -= 1
     }
     return arena.NULL_IDX
+}
+
+fn activeBlockingOverlayIdx(a: &arena.NodeArena): u32 {
+    return activeBlockingOverlayIdxForRoot(a, arena.NULL_IDX)
 }
 
 fn isDescendantOrSelf(a: &arena.NodeArena, nodeIdx: u32, ancIdx: u32): bool {
@@ -279,23 +337,27 @@ fn isDescendantOrSelf(a: &arena.NodeArena, nodeIdx: u32, ancIdx: u32): bool {
 }
 
 pub fn isOccludedByModal(a: &arena.NodeArena, wid: u32): bool {
-    let modalIdx = activeBlockingOverlayIdx(a)
-    if modalIdx == arena.NULL_IDX { return false }
     let idx = a.lookup(wid)
     if idx == arena.NULL_IDX { return false }
+    let rootIdx = arena.rootAncestorIdx(a, idx)
+    let modalIdx = activeBlockingOverlayIdxForRoot(a, rootIdx)
+    if modalIdx == arena.NULL_IDX { return false }
     return !isDescendantOrSelf(a, idx, modalIdx)
 }
 
 pub fn hitTestInteractiveTree(a: &arena.NodeArena, rootIdx: u32, xPt: float, yPt: float): u32 {
-    // Reverse check overlays first; stop if modal blocks
+    // Reverse check overlays belonging to rootIdx first; stop if modal blocks
     var oi = len(a.overlayRoots) - 1
     while oi >= 0 {
         let ovIdx = a.overlayRoots[oi]
-        let hit = hitTestSubtree(a, ovIdx, xPt, yPt)
-        if hit != u32(0) { return hit }
-        let pidx = a.nodes[int(ovIdx)].payloadIdx()
-        if pidx >= 0 && pidx < len(a.overlays) && (a.overlays[pidx].ovFlags & arena.OF_MODAL_BLOCK) != 0 {
-            return u32(0)
+        if ovIdx != arena.NULL_IDX && int(ovIdx) < len(a.nodes) &&
+           (rootIdx == arena.NULL_IDX || arena.rootAncestorIdx(a, ovIdx) == rootIdx) {
+            let hit = hitTestSubtree(a, ovIdx, xPt, yPt)
+            if hit != u32(0) { return hit }
+            let pidx = a.nodes[int(ovIdx)].payloadIdx()
+            if pidx >= 0 && pidx < len(a.overlays) && (a.overlays[pidx].ovFlags & arena.OF_MODAL_BLOCK) != 0 {
+                return u32(0)
+            }
         }
         oi -= 1
     }
@@ -503,7 +565,7 @@ fn dumpSubtreeLines(a: &arena.NodeArena, idx: u32, depth: int, maxDepth: int,
 
 pub fn serializeInspectDumpWithFlags(a: &arena.NodeArena, rootIdx: u32, title: &str,
                                      m: plat_types.SurfaceMetrics, maxDepth: int, flags: int): str {
-    let modalIdx = activeBlockingOverlayIdx(a)
+    let modalIdx = activeBlockingOverlayIdxForRoot(a, rootIdx)
     let modalId = if modalIdx != arena.NULL_IDX { a.nodes[int(modalIdx)].widgetId } else { u32(0) }
     var hdr = "WINDOW " + int(m.winId).toStr() + " " + escapeQuoted(title) + " " +
               m.widthPt.toStr() + "x" + m.heightPt.toStr() + "pt scale=" + formatScale(m.scaleQ16) +
@@ -516,10 +578,18 @@ pub fn serializeInspectDumpWithFlags(a: &arena.NodeArena, rootIdx: u32, title: &
     if rootIdx != arena.NULL_IDX {
         dumpSubtreeLines(a, rootIdx, 0, maxDepth, modalIdx, false, incOv, mut &lines)
     }
-    if len(a.overlayRoots) > 0 {
-        append(mut &lines, "  OVERLAY_STACK (" + len(a.overlayRoots).toStr() + " active):")
-        for i in 0..len(a.overlayRoots) {
-            dumpSubtreeLines(a, a.overlayRoots[i], 0, maxDepth, modalIdx, true, incOv, mut &lines)
+    var winOvs: []u32 = []
+    for i in 0..len(a.overlayRoots) {
+        let oIdx = a.overlayRoots[i]
+        if oIdx != arena.NULL_IDX && int(oIdx) < len(a.nodes) &&
+           (rootIdx == arena.NULL_IDX || arena.rootAncestorIdx(a, oIdx) == rootIdx) {
+            append(mut &winOvs, oIdx)
+        }
+    }
+    if len(winOvs) > 0 {
+        append(mut &lines, "  OVERLAY_STACK (" + len(winOvs).toStr() + " active):")
+        for i in 0..len(winOvs) {
+            dumpSubtreeLines(a, winOvs[i], 0, maxDepth, modalIdx, true, incOv, mut &lines)
         }
     }
     var joined = ""
@@ -538,12 +608,37 @@ pub fn serializeInspectDump(a: &arena.NodeArena, rootIdx: u32, title: &str,
 // ---------------------------------------------------------------- Sync Barrier Flush
 
 fn ensureLayoutUpdated(ar: mut &arena.NodeArena, metrics: plat_types.SurfaceMetrics,
-                       cellW: int, lineH: int) {
-    if len(ar.dirtyRoots) > 0 {
+                       rootIdx: u32, cellW: int, lineH: int) {
+    if len(ar.dirtyRoots) > 0 || len(ar.overlayRoots) > 0 {
         let scale = if metrics.scaleQ16 > u32(0) { float(metrics.scaleQ16) / 65536.0f } else { 1.0f }
         let tm = layout_clay.TextMetrics{charW: float(cellW) / scale, lineH: float(lineH) / scale}
-        let _s = layout_clay.runLayout(ar, float(metrics.widthPt), float(metrics.heightPt), tm)
+        let _s = layout_clay.runLayoutForRoot(ar, rootIdx, float(metrics.widthPt), float(metrics.heightPt), tm)
     }
+}
+
+fn resolveWinContextRoot(st: &ProtoHostState, winId: int, explicitRootId: u32, fallbackRootId: u32): u32 {
+    if explicitRootId != u32(0) { return explicitRootId }
+    if winId > 0 {
+        let wi = findWindowIdx(st, winId)
+        if wi >= 0 { return st.windows[wi].rootId }
+    }
+    return if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+}
+
+fn resolveWinContextMetrics(st: &ProtoHostState, winId: int, primaryMetrics: plat_types.SurfaceMetrics): plat_types.SurfaceMetrics {
+    if winId > 0 {
+        let wi = findWindowIdx(st, winId)
+        if wi >= 0 { return st.windows[wi].metrics }
+    }
+    return primaryMetrics
+}
+
+fn resolveWinContextTitle(st: &ProtoHostState, winId: int): str {
+    if winId > 0 {
+        let wi = findWindowIdx(st, winId)
+        if wi >= 0 { return st.windows[wi].title.clone() }
+    }
+    return st.windowTitle.clone()
 }
 
 pub fn resolvePendingBarriersForSeq(st: mut &ProtoHostState, host: mut &platform.PlatHost,
@@ -552,16 +647,21 @@ pub fn resolvePendingBarriersForSeq(st: mut &ProtoHostState, host: mut &platform
                                    syncSeq: u32) {
     let curRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
     widgets.commitPendingMountedFirst(ar, ar.lookup(curRoot))
-    ensureLayoutUpdated(ar, metrics, cellW, lineH)
+    for wi in 0..len(st.windows) {
+        if st.windows[wi].active && st.windows[wi].rootId != u32(0) {
+            widgets.commitPendingMountedFirst(ar, ar.lookup(st.windows[wi].rootId))
+        }
+    }
     var rem: []PendingBarrier = []
     for i in 0..len(st.barriers) {
         let b = st.barriers[i]
         if b.syncSeq == syncSeq {
-            let effRootId = if b.rootId != u32(0) { b.rootId }
-                            else if st.appRootId != u32(0) { st.appRootId }
-                            else { fallbackRootId }
+            let effRootId = resolveWinContextRoot(st, b.winId, b.rootId, fallbackRootId)
+            let effM = resolveWinContextMetrics(st, b.winId, metrics)
+            let effTitle = resolveWinContextTitle(st, b.winId)
             let rIdx = ar.lookup(effRootId)
-            let dump = serializeInspectDumpWithFlags(ar, rIdx, &st.windowTitle, metrics, b.maxDepth, b.flags)
+            ensureLayoutUpdated(ar, effM, rIdx, cellW, lineH)
+            let dump = serializeInspectDumpWithFlags(ar, rIdx, &effTitle, effM, b.maxDepth, b.flags)
             var ww = protocol_wire.newWireWriter()
             ww.upInspectDump(b.syncSeq, b.status, &dump)
             let frame = ww.finishFrame()
@@ -654,10 +754,21 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
 
         if !isCtrl && st.activeAppClientId != plat_types.NULL_ID {
             let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
-            ensureLayoutUpdated(ar, metrics, cellW, lineH)
-            let vrUpdates = widgets.collectVirtualRangeUpdates(ar, ar.lookup(effRoot))
+            let effIdx = ar.lookup(effRoot)
+            ensureLayoutUpdated(ar, metrics, effIdx, cellW, lineH)
+            let vrUpdates = widgets.collectVirtualRangeUpdates(ar, effIdx)
             if len(vrUpdates) > 0 {
                 sendVirtualRangeUpOps(st, host, &vrUpdates)
+            }
+            for wi in 0..len(st.windows) {
+                if st.windows[wi].active && st.windows[wi].rootId != u32(0) {
+                    let wIdx = ar.lookup(st.windows[wi].rootId)
+                    ensureLayoutUpdated(ar, st.windows[wi].metrics, wIdx, cellW, lineH)
+                    let wVrs = widgets.collectVirtualRangeUpdates(ar, wIdx)
+                    if len(wVrs) > 0 {
+                        sendVirtualRangeUpOps(st, host, &wVrs)
+                    }
+                }
             }
         }
 
@@ -709,7 +820,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             let sx = rd.axisSpec()
             let sy = rd.axisSpec()
             let _idx = ar.mount(id, parentId, prevSibId, kind, flags, styleId, pad, gap, sx, sy)
-            if parentId == u32(0) && kind != arena.KIND_OVERLAY {
+            if parentId == u32(0) && kind != arena.KIND_OVERLAY && !isSecondaryWindowRoot(st, id) {
                 st.appRootId = id
             }
             st.needLayout = true
@@ -733,24 +844,74 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_OPEN_WINDOW {
-            let _wid = rd.u16()
-            let _rid = rd.u32()
-            let _kd = rd.u8()
-            let _w = rd.u16()
-            let _h = rd.u16()
-            let _ttl = rd.str16()
+            let wid = rd.u16()
+            let rid = rd.u32()
+            let kd = rd.u8()
+            let wPt = max(64, rd.u16())
+            let hPt = max(64, rd.u16())
+            let ttl = rd.str16()
+            if wid > 0 {
+                if st.appRootId == rid { st.appRootId = u32(0) }
+                let existingIdx = findWindowIdx(st, wid)
+                if existingIdx >= 0 {
+                    append(mut &st.closedWindowIds, wid)
+                    st.windows[existingIdx].active = false
+                }
+                match platform.plat_open_window(host, u32(wid), &ttl, wPt, hPt) {
+                    Ok(wm) {
+                        var storedIdx = -1
+                        for wi in 0..len(st.windows) {
+                            if !st.windows[wi].active { storedIdx = wi; break }
+                        }
+                        let hw = HostWindow{
+                            winId: wid, rootId: rid, kind: kd, title: ttl.clone(),
+                            metrics: wm, active: true, lastMouseX: 0, lastMouseY: 0
+                        }
+                        if storedIdx >= 0 {
+                            st.windows[storedIdx] = hw
+                        } else {
+                            append(mut &st.windows, hw)
+                        }
+                        ar.patchSizes(rid, arena.axisFixed(wm.widthPt), arena.axisFixed(wm.heightPt))
+                        append(mut &st.openedWindowIds, wid)
+                        broadcastSurfaceInfo(st, host, wm)
+                        st.needLayout = true
+                        st.needRender = true
+                    }
+                    Err(_) {}
+                }
+            }
         } else if op == protocol_wire.OP_PATCH_WINDOW {
-            let _wid = rd.u16()
+            let wid = rd.u16()
             let mask = rd.u8()
             if (mask & 1) != 0 {
                 let ttl = rd.str16()
-                st.windowTitle = ttl
-                platform.plat_set_window_title(host, u32(0), &st.windowTitle)
+                if wid == 0 {
+                    st.windowTitle = ttl
+                    platform.plat_set_window_title(host, u32(0), &st.windowTitle)
+                } else {
+                    let wi = findWindowIdx(st, wid)
+                    if wi >= 0 {
+                        st.windows[wi].title = ttl.clone()
+                        platform.plat_set_window_title(host, u32(wid), &st.windows[wi].title)
+                    }
+                }
             }
-            if (mask & 2) != 0 { let _c = rd.u8() }
+            if (mask & 2) != 0 {
+                let c = rd.u8()
+                platform.plat_set_cursor(host, u32(max(0, wid)), plat_types.cursorShapeFromInt(c))
+            }
             if (mask & 4) != 0 { let _mw = rd.u16(); let _mh = rd.u16() }
         } else if op == protocol_wire.OP_CLOSE_WINDOW {
-            let _wid = rd.u16()
+            let wid = rd.u16()
+            if wid > 0 {
+                let wi = findWindowIdx(st, wid)
+                if wi >= 0 {
+                    st.windows[wi].active = false
+                    append(mut &st.closedWindowIds, wid)
+                    st.needRender = true
+                }
+            }
         } else if op == protocol_wire.OP_PATCH_BOX {
             let id = rd.u32()
             let mask = rd.u16()
@@ -905,11 +1066,12 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             let rootId = rd.u32()
             let flags = rd.u16()
             let maxDepth = rd.u8()
-            let effRoot = if rootId != u32(0) { rootId }
-                          else if st.appRootId != u32(0) { st.appRootId }
-                          else { fallbackRootId }
-            ensureLayoutUpdated(ar, metrics, cellW, lineH)
-            let vrUpdates = widgets.collectVirtualRangeUpdates(ar, ar.lookup(effRoot))
+            let effRoot = resolveWinContextRoot(st, winId, rootId, fallbackRootId)
+            let effM = resolveWinContextMetrics(st, winId, metrics)
+            let effTitle = resolveWinContextTitle(st, winId)
+            let rIdx = ar.lookup(effRoot)
+            ensureLayoutUpdated(ar, effM, rIdx, cellW, lineH)
+            let vrUpdates = widgets.collectVirtualRangeUpdates(ar, rIdx)
             if len(vrUpdates) > 0 { sendVirtualRangeUpOps(st, host, &vrUpdates) }
             if st.activeAppClientId != plat_types.NULL_ID && (flags & 0x80) == 0 {
                 append(mut &st.barriers, PendingBarrier{
@@ -922,7 +1084,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 queueClientBytes(st, st.activeAppClientId, &frame)
                 flushClientTx(st, host, st.activeAppClientId)
             } else {
-                let dump = serializeInspectDumpWithFlags(ar, ar.lookup(effRoot), &st.windowTitle, metrics, maxDepth, flags)
+                let dump = serializeInspectDumpWithFlags(ar, rIdx, &effTitle, effM, maxDepth, flags)
                 var ww = protocol_wire.newWireWriter()
                 ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
                 let frame = ww.finishFrame()
@@ -942,10 +1104,16 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 heightPx: max(1, int(float(hPt) * scale + 0.5f)),
                 widthPt: wPt, heightPt: hPt, scaleQ16: scaleQ16, darkMode: metrics.darkMode
             }
-            metrics = newM
-            st.viewportMetrics = newM
-            st.viewportChanged = true
-            let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+            let effRoot = resolveWinContextRoot(st, winId, u32(0), fallbackRootId)
+            let effTitle = resolveWinContextTitle(st, winId)
+            if winId == 0 {
+                metrics = newM
+                st.viewportMetrics = newM
+                st.viewportChanged = true
+            } else {
+                let wi = findWindowIdx(st, winId)
+                if wi >= 0 { st.windows[wi].metrics = newM }
+            }
             ar.patchSizes(effRoot, arena.axisFixed(wPt), arena.axisFixed(hPt))
             st.needLayout = true
             st.needRender = true
@@ -961,8 +1129,9 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 queueClientBytes(st, st.activeAppClientId, &frame)
                 flushClientTx(st, host, st.activeAppClientId)
             } else {
-                ensureLayoutUpdated(ar, metrics, cellW, lineH)
-                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                let rIdx = ar.lookup(effRoot)
+                ensureLayoutUpdated(ar, newM, rIdx, cellW, lineH)
+                let dump = serializeInspectDump(ar, rIdx, &effTitle, newM, 0)
                 var ww = protocol_wire.newWireWriter()
                 ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
                 let frame = ww.finishFrame()
@@ -977,42 +1146,57 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             let nIdx = ar.lookup(targetId)
             if nIdx == arena.NULL_IDX {
                 let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
-                ensureLayoutUpdated(ar, metrics, cellW, lineH)
-                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                let rIdx = ar.lookup(effRoot)
+                ensureLayoutUpdated(ar, metrics, rIdx, cellW, lineH)
+                let dump = serializeInspectDump(ar, rIdx, &st.windowTitle, metrics, 0)
                 var ww = protocol_wire.newWireWriter()
                 ww.upInspectDump(syncSeq, protocol_wire.STATUS_NOT_FOUND, &dump)
                 let frame = ww.finishFrame()
                 queueClientBytes(st, cid, &frame)
                 flushClientTx(st, host, cid)
             } else if isOccludedByModal(ar, targetId) {
-                let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
-                ensureLayoutUpdated(ar, metrics, cellW, lineH)
-                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                let rootIdxN = arena.rootAncestorIdx(ar, nIdx)
+                let rootIdN = if rootIdxN != arena.NULL_IDX { ar.nodes[int(rootIdxN)].widgetId } else { u32(0) }
+                let winIdN = findWindowIdForRoot(st, rootIdN)
+                let effRoot = resolveWinContextRoot(st, winIdN, u32(0), fallbackRootId)
+                let effM = resolveWinContextMetrics(st, winIdN, metrics)
+                let effTitle = resolveWinContextTitle(st, winIdN)
+                let rIdx = ar.lookup(effRoot)
+                ensureLayoutUpdated(ar, effM, rIdx, cellW, lineH)
+                let dump = serializeInspectDump(ar, rIdx, &effTitle, effM, 0)
                 var ww = protocol_wire.newWireWriter()
                 ww.upInspectDump(syncSeq, protocol_wire.STATUS_BLOCKED_BY_MODAL, &dump)
                 let frame = ww.finishFrame()
                 queueClientBytes(st, cid, &frame)
                 flushClientTx(st, host, cid)
-            } else if st.activeAppClientId != plat_types.NULL_ID {
-                append(mut &st.barriers, PendingBarrier{
-                    ctrlClientId: cid, syncSeq: syncSeq, winId: 0, rootId: u32(0),
-                    flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
-                })
-                var ww = protocol_wire.newWireWriter()
-                ww.upAction(targetId, aKind, mods)
-                ww.upPing(syncSeq)
-                let frame = ww.finishFrame()
-                queueClientBytes(st, st.activeAppClientId, &frame)
-                flushClientTx(st, host, st.activeAppClientId)
             } else {
-                let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
-                ensureLayoutUpdated(ar, metrics, cellW, lineH)
-                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
-                var ww = protocol_wire.newWireWriter()
-                ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
-                let frame = ww.finishFrame()
-                queueClientBytes(st, cid, &frame)
-                flushClientTx(st, host, cid)
+                let rootIdxN = arena.rootAncestorIdx(ar, nIdx)
+                let rootIdN = if rootIdxN != arena.NULL_IDX { ar.nodes[int(rootIdxN)].widgetId } else { u32(0) }
+                let winIdN = findWindowIdForRoot(st, rootIdN)
+                if st.activeAppClientId != plat_types.NULL_ID {
+                    append(mut &st.barriers, PendingBarrier{
+                        ctrlClientId: cid, syncSeq: syncSeq, winId: winIdN, rootId: rootIdN,
+                        flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
+                    })
+                    var ww = protocol_wire.newWireWriter()
+                    ww.upAction(targetId, aKind, mods)
+                    ww.upPing(syncSeq)
+                    let frame = ww.finishFrame()
+                    queueClientBytes(st, st.activeAppClientId, &frame)
+                    flushClientTx(st, host, st.activeAppClientId)
+                } else {
+                    let effRoot = resolveWinContextRoot(st, winIdN, u32(0), fallbackRootId)
+                    let effM = resolveWinContextMetrics(st, winIdN, metrics)
+                    let effTitle = resolveWinContextTitle(st, winIdN)
+                    let rIdx = ar.lookup(effRoot)
+                    ensureLayoutUpdated(ar, effM, rIdx, cellW, lineH)
+                    let dump = serializeInspectDump(ar, rIdx, &effTitle, effM, 0)
+                    var ww = protocol_wire.newWireWriter()
+                    ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
+                    let frame = ww.finishFrame()
+                    queueClientBytes(st, cid, &frame)
+                    flushClientTx(st, host, cid)
+                }
             }
         } else if isCtrl && op == protocol_wire.OP_INJECT_INPUT {
             let syncSeq = rd.u32()
@@ -1022,8 +1206,9 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             let txt = rd.str32()
             if isOccludedByModal(ar, targetId) {
                 let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
-                ensureLayoutUpdated(ar, metrics, cellW, lineH)
-                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                let rIdx = ar.lookup(effRoot)
+                ensureLayoutUpdated(ar, metrics, rIdx, cellW, lineH)
+                let dump = serializeInspectDump(ar, rIdx, &st.windowTitle, metrics, 0)
                 var ww = protocol_wire.newWireWriter()
                 ww.upInspectDump(syncSeq, protocol_wire.STATUS_BLOCKED_BY_MODAL, &dump)
                 let frame = ww.finishFrame()
@@ -1046,8 +1231,9 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                     flushClientTx(st, host, st.activeAppClientId)
                 } else {
                     let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
-                    ensureLayoutUpdated(ar, metrics, cellW, lineH)
-                    let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                    let rIdx = ar.lookup(effRoot)
+                    ensureLayoutUpdated(ar, metrics, rIdx, cellW, lineH)
+                    let dump = serializeInspectDump(ar, rIdx, &st.windowTitle, metrics, 0)
                     var ww = protocol_wire.newWireWriter()
                     ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
                     let frame = ww.finishFrame()
@@ -1061,7 +1247,8 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             let trow = rd.i32()
             let dy = rd.i32()
             let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
-            ensureLayoutUpdated(ar, metrics, cellW, lineH)
+            let rIdx = ar.lookup(effRoot)
+            ensureLayoutUpdated(ar, metrics, rIdx, cellW, lineH)
             let rangeOpt = widgets.applyInjectScroll(ar, scId, trow, dy)
             st.needLayout = true
             st.needRender = true
@@ -1090,8 +1277,8 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 None {}
             }
             if !sentWait {
-                ensureLayoutUpdated(ar, metrics, cellW, lineH)
-                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                ensureLayoutUpdated(ar, metrics, rIdx, cellW, lineH)
+                let dump = serializeInspectDump(ar, rIdx, &st.windowTitle, metrics, 0)
                 var ww = protocol_wire.newWireWriter()
                 ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
                 let frame = ww.finishFrame()
@@ -1100,20 +1287,25 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             }
         } else if isCtrl && op == protocol_wire.OP_INJECT_POINTER {
             let syncSeq = rd.u32()
-            let _wid = rd.u16()
+            let wid = rd.u16()
             let pKind = rd.u8()
             let xPt = rd.f32()
             let yPt = rd.f32()
             let btn = rd.u8()
             let mods = rd.u16()
-            let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+            let effRoot = resolveWinContextRoot(st, wid, u32(0), fallbackRootId)
+            let effM = resolveWinContextMetrics(st, wid, metrics)
+            let effTitle = resolveWinContextTitle(st, wid)
+            let rIdx = ar.lookup(effRoot)
             ar.lastPtrX = xPt
             ar.lastPtrY = yPt
-            ensureLayoutUpdated(ar, metrics, cellW, lineH)
-            let dismissOv = if (pKind == 1 || pKind == 0) { widgets.checkOverlayOutsideClick(ar, xPt, yPt) } else { u32(0) }
+            ensureLayoutUpdated(ar, effM, rIdx, cellW, lineH)
+            let dismissOv = if (pKind == 1 || pKind == 0) {
+                widgets.checkOverlayOutsideClickForRoot(ar, rIdx, xPt, yPt)
+            } else { u32(0) }
             if dismissOv != u32(0) && st.activeAppClientId != plat_types.NULL_ID {
                 append(mut &st.barriers, PendingBarrier{
-                    ctrlClientId: cid, syncSeq: syncSeq, winId: 0, rootId: u32(0),
+                    ctrlClientId: cid, syncSeq: syncSeq, winId: wid, rootId: effRoot,
                     flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
                 })
                 var ww = protocol_wire.newWireWriter()
@@ -1123,12 +1315,12 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 queueClientBytes(st, st.activeAppClientId, &frame)
                 flushClientTx(st, host, st.activeAppClientId)
             } else {
-                let hitWid = hitTestInteractiveTree(ar, ar.lookup(effRoot), xPt, yPt)
+                let hitWid = hitTestInteractiveTree(ar, rIdx, xPt, yPt)
                 if hitWid != u32(0) && (pKind == 1 || pKind == 0) && st.activeAppClientId != plat_types.NULL_ID {
                     ar.setFocus(hitWid)
                     let actKind = if btn == 3 { protocol_wire.ACTION_RIGHT_CLICK } else { protocol_wire.ACTION_CLICK }
                     append(mut &st.barriers, PendingBarrier{
-                        ctrlClientId: cid, syncSeq: syncSeq, winId: 0, rootId: u32(0),
+                        ctrlClientId: cid, syncSeq: syncSeq, winId: wid, rootId: effRoot,
                         flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
                     })
                     var ww = protocol_wire.newWireWriter()
@@ -1138,7 +1330,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                     queueClientBytes(st, st.activeAppClientId, &frame)
                     flushClientTx(st, host, st.activeAppClientId)
                 } else {
-                    let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                    let dump = serializeInspectDump(ar, rIdx, &effTitle, effM, 0)
                     var ww = protocol_wire.newWireWriter()
                     ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
                     let frame = ww.finishFrame()
@@ -1148,13 +1340,15 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             }
         } else if isCtrl && op == protocol_wire.OP_INJECT_KEY {
             let syncSeq = rd.u32()
-            let _wid = rd.u16()
+            let wid = rd.u16()
             let kc = rd.u32()
             let act = rd.u8()
             let mods = rd.u16()
-            let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
-            ensureLayoutUpdated(ar, metrics, cellW, lineH)
+            let effRoot = resolveWinContextRoot(st, wid, u32(0), fallbackRootId)
+            let effM = resolveWinContextMetrics(st, wid, metrics)
+            let effTitle = resolveWinContextTitle(st, wid)
             let effIdx = ar.lookup(effRoot)
+            ensureLayoutUpdated(ar, effM, effIdx, cellW, lineH)
             var sentBarrier = false
             if act != 3 {
                 let k = int(kc)
@@ -1162,10 +1356,10 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                     let _nf = widgets.stepFocusTab(ar, effIdx, (mods & 3) != 0)
                     st.needRender = true
                 } else if k == 0x1B { // Escape
-                    let ovId = widgets.checkOverlayEscape(ar)
+                    let ovId = widgets.checkOverlayEscapeForRoot(ar, effIdx)
                     if ovId != u32(0) && st.activeAppClientId != plat_types.NULL_ID {
                         append(mut &st.barriers, PendingBarrier{
-                            ctrlClientId: cid, syncSeq: syncSeq, winId: 0, rootId: u32(0),
+                            ctrlClientId: cid, syncSeq: syncSeq, winId: wid, rootId: effRoot,
                             flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
                         })
                         var ww = protocol_wire.newWireWriter()
@@ -1183,7 +1377,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                         if (kres.changed || kres.committed) && st.activeAppClientId != plat_types.NULL_ID {
                             let val = widgets.getInputText(ar, ar.focusedWidgetId)
                             append(mut &st.barriers, PendingBarrier{
-                                ctrlClientId: cid, syncSeq: syncSeq, winId: 0, rootId: u32(0),
+                                ctrlClientId: cid, syncSeq: syncSeq, winId: wid, rootId: effRoot,
                                 flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
                             })
                             var ww = protocol_wire.newWireWriter()
@@ -1198,8 +1392,8 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 }
             }
             if !sentBarrier {
-                ensureLayoutUpdated(ar, metrics, cellW, lineH)
-                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                ensureLayoutUpdated(ar, effM, effIdx, cellW, lineH)
+                let dump = serializeInspectDump(ar, effIdx, &effTitle, effM, 0)
                 var ww = protocol_wire.newWireWriter()
                 ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
                 let frame = ww.finishFrame()
