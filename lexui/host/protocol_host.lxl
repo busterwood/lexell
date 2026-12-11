@@ -1,0 +1,1052 @@
+// protocol_host: Binary frame streaming parser, atomic DownOp applier, SHM image transfer,
+// SyncSeq quiescence barrier tracker, and S-line InspectDump serializer.
+// Uses only OS-agnostic arena, layout_clay, grid_vt, vk_quads, plat_types, platform, and protocol_wire.
+
+import "ffi"
+import "strings"
+import "time"
+import "platform"
+import "./arena"
+import "./grid_vt"
+import "./layout_clay"
+import "./plat_types"
+import "./protocol_wire"
+import "./vk_quads"
+
+pub type ShmSlot = record {
+    pub active: bool
+    pub shmId: plat_types.ShmId
+    pub ptr: ptr
+    pub byteLen: int
+    pub token: str
+}
+
+pub type ClientConn = record {
+    pub id: plat_types.ClientId
+    pub isControl: bool
+    pub open: bool
+    pub rxBuf: []byte
+    pub rxPos: int
+    pub txBuf: []byte
+    pub ownedPtyIds: []plat_types.PtyId
+}
+
+pub type PendingBarrier = value record {
+    pub ctrlClientId: plat_types.ClientId
+    pub syncSeq: u32
+    pub winId: int
+    pub rootId: u32
+    pub flags: int
+    pub maxDepth: int
+    pub status: int
+}
+
+pub type ProtoHostState = record {
+    pub clients: []ClientConn
+    pub shmSlots: []ShmSlot
+    pub barriers: []PendingBarrier
+    pub appRootId: u32
+    pub activeAppClientId: u32
+    pub needLayout: bool
+    pub needRender: bool
+    pub viewportChanged: bool
+    pub viewportMetrics: plat_types.SurfaceMetrics
+    pub windowTitle: str
+    pub tmpRx: []byte
+}
+
+pub fn newProtoHostState(): ProtoHostState {
+    return ProtoHostState{
+        clients: [],
+        shmSlots: [],
+        barriers: [],
+        appRootId: u32(0),
+        activeAppClientId: plat_types.NULL_ID,
+        needLayout: false,
+        needRender: false,
+        viewportChanged: false,
+        viewportMetrics: plat_types.SurfaceMetrics{
+            winId: u32(0), widthPx: 960, heightPx: 640, widthPt: 960, heightPt: 640,
+            scaleQ16: u32(65536), darkMode: true
+        },
+        windowTitle: "lexui-host",
+        tmpRx: array(65536, 0)
+    }
+}
+
+fn findClientIdx(st: &ProtoHostState, cid: plat_types.ClientId): int {
+    for i in 0..len(st.clients) {
+        if st.clients[i].id == cid && st.clients[i].open { return i }
+    }
+    return -1
+}
+
+const HEX_CHARS = "0123456789abcdef"
+
+pub fn hexU32(v: u32): str {
+    var out = "#"
+    var shift = 28
+    while shift >= 0 {
+        let nib = int((v >> shift) & u32(0xF))
+        out += HEX_CHARS[nib..(nib + 1)]
+        shift -= 4
+    }
+    return out
+}
+
+fn formatScale(scaleQ16: u32): str {
+    let tenths = (int(scaleQ16) * 10 + 32768) / 65536
+    let whole = tenths / 10
+    let frac = tenths % 10
+    return whole.toStr() + "." + frac.toStr()
+}
+
+pub fn queueClientBytes(st: mut &ProtoHostState, cid: plat_types.ClientId, bytes: &[byte]) {
+    let ci = findClientIdx(st, cid)
+    if ci < 0 { return }
+    for i in 0..len(bytes) {
+        append(mut &st.clients[ci].txBuf, bytes[i])
+    }
+}
+
+pub fn flushClientTx(st: mut &ProtoHostState, host: mut &platform.PlatHost, cid: plat_types.ClientId) {
+    let ci = findClientIdx(st, cid)
+    if ci < 0 { return }
+    let n = len(st.clients[ci].txBuf)
+    if n == 0 { return }
+    let res = platform.plat_client_write(host, cid, &st.clients[ci].txBuf)
+    if res.n > 0 {
+        if res.n >= n {
+            st.clients[ci].txBuf = []
+        } else {
+            var rem: []byte = []
+            for i in res.n..n { append(mut &rem, st.clients[ci].txBuf[i]) }
+            st.clients[ci].txBuf = rem
+        }
+    }
+}
+
+pub fn flushAllTx(st: mut &ProtoHostState, host: mut &platform.PlatHost) {
+    for i in 0..len(st.clients) {
+        if st.clients[i].open && len(st.clients[i].txBuf) > 0 {
+            flushClientTx(st, host, st.clients[i].id)
+        }
+    }
+}
+
+pub fn sendSurfaceInfo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                       cid: plat_types.ClientId, m: plat_types.SurfaceMetrics) {
+    var ww = protocol_wire.newWireWriter()
+    ww.upSurfaceInfo(int(m.winId), m.widthPt, m.heightPt, m.scaleQ16, m.darkMode)
+    let frame = ww.finishFrame()
+    queueClientBytes(st, cid, &frame)
+    flushClientTx(st, host, cid)
+}
+
+pub fn broadcastSurfaceInfo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                            m: plat_types.SurfaceMetrics) {
+    for i in 0..len(st.clients) {
+        if st.clients[i].open && !st.clients[i].isControl {
+            var ww = protocol_wire.newWireWriter()
+            ww.upSurfaceInfo(int(m.winId), m.widthPt, m.heightPt, m.scaleQ16, m.darkMode)
+            let frame = ww.finishFrame()
+            let cid = st.clients[i].id
+            for j in 0..len(frame) { append(mut &st.clients[i].txBuf, frame[j]) }
+            flushClientTx(st, host, cid)
+        }
+    }
+}
+
+pub fn sendActionUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                      id: u32, kind: int, mods: int) {
+    if st.activeAppClientId == plat_types.NULL_ID { return }
+    var ww = protocol_wire.newWireWriter()
+    ww.upAction(id, kind, mods)
+    let frame = ww.finishFrame()
+    queueClientBytes(st, st.activeAppClientId, &frame)
+    flushClientTx(st, host, st.activeAppClientId)
+}
+
+pub fn sendGridExitedUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                          gridId: u32, exitCode: int) {
+    if st.activeAppClientId == plat_types.NULL_ID { return }
+    var ww = protocol_wire.newWireWriter()
+    ww.upGridEvent(gridId, 1, exitCode, u32(0))
+    let frame = ww.finishFrame()
+    queueClientBytes(st, st.activeAppClientId, &frame)
+    flushClientTx(st, host, st.activeAppClientId)
+}
+
+pub fn onClientConnected(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                         cid: plat_types.ClientId, isControl: bool, m: plat_types.SurfaceMetrics) {
+    append(mut &st.clients, ClientConn{
+        id: cid, isControl: isControl, open: true, rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: []
+    })
+    if !isControl {
+        st.activeAppClientId = cid
+        sendSurfaceInfo(st, host, cid, m)
+    }
+}
+
+pub fn onClientClosed(st: mut &ProtoHostState, host: mut &platform.PlatHost, cid: plat_types.ClientId) {
+    let ci = findClientIdx(st, cid)
+    if ci >= 0 {
+        st.clients[ci].open = false
+        for pi in 0..len(st.clients[ci].ownedPtyIds) {
+            platform.plat_pty_kill(host, st.clients[ci].ownedPtyIds[pi])
+        }
+        st.clients[ci].ownedPtyIds = []
+    }
+    if st.activeAppClientId == cid {
+        st.activeAppClientId = plat_types.NULL_ID
+        for i in 0..len(st.clients) {
+            if st.clients[i].open && !st.clients[i].isControl {
+                st.activeAppClientId = st.clients[i].id
+                break
+            }
+        }
+    }
+    platform.plat_client_close(host, cid)
+}
+
+// ---------------------------------------------------------------- Modal Block & Hit-Test Helpers
+
+fn activeBlockingOverlayIdx(a: &arena.NodeArena): u32 {
+    var i = len(a.overlayRoots) - 1
+    while i >= 0 {
+        let idx = a.overlayRoots[i]
+        if idx != arena.NULL_IDX && int(idx) < len(a.nodes) {
+            let pidx = a.nodes[int(idx)].payloadIdx()
+            if pidx >= 0 && pidx < len(a.overlays) {
+                if (a.overlays[pidx].ovFlags & arena.OF_MODAL_BLOCK) != 0 {
+                    return idx
+                }
+            }
+        }
+        i -= 1
+    }
+    return arena.NULL_IDX
+}
+
+fn isDescendantOrSelf(a: &arena.NodeArena, nodeIdx: u32, ancIdx: u32): bool {
+    var cur = nodeIdx
+    var guard = 0
+    while cur != arena.NULL_IDX && guard < 4096 {
+        if cur == ancIdx { return true }
+        cur = a.nodes[int(cur)].parent
+        guard += 1
+    }
+    return false
+}
+
+pub fn isOccludedByModal(a: &arena.NodeArena, wid: u32): bool {
+    let modalIdx = activeBlockingOverlayIdx(a)
+    if modalIdx == arena.NULL_IDX { return false }
+    let idx = a.lookup(wid)
+    if idx == arena.NULL_IDX { return false }
+    return !isDescendantOrSelf(a, idx, modalIdx)
+}
+
+pub fn hitTestInteractiveTree(a: &arena.NodeArena, rootIdx: u32, xPt: float, yPt: float): u32 {
+    // Reverse check overlays first; stop if modal blocks
+    var oi = len(a.overlayRoots) - 1
+    while oi >= 0 {
+        let ovIdx = a.overlayRoots[oi]
+        let hit = hitTestSubtree(a, ovIdx, xPt, yPt)
+        if hit != u32(0) { return hit }
+        let pidx = a.nodes[int(ovIdx)].payloadIdx()
+        if pidx >= 0 && pidx < len(a.overlays) && (a.overlays[pidx].ovFlags & arena.OF_MODAL_BLOCK) != 0 {
+            return u32(0)
+        }
+        oi -= 1
+    }
+    return hitTestSubtree(a, rootIdx, xPt, yPt)
+}
+
+fn hitTestSubtree(a: &arena.NodeArena, idx: u32, xPt: float, yPt: float): u32 {
+    if idx == arena.NULL_IDX || int(idx) >= len(a.nodes) { return u32(0) }
+    let n = a.nodes[int(idx)]
+    if n.widgetId == u32(0) { return u32(0) }
+    let x = n.rx(); let y = n.ry()
+    let w = n.rw(); let h = n.rh()
+    let inside = xPt >= x && xPt < x + w && yPt >= y && yPt < y + h
+    let clipped = (n.flags() & arena.NF_CLIP_CHILDREN) != 0 || n.kind() == arena.KIND_SCROLL
+    if clipped && !inside { return u32(0) }
+
+    // Reverse child order so top-painted sibling wins
+    var children: []u32 = []
+    var c = n.firstChild
+    while c != arena.NULL_IDX {
+        if a.nodes[int(c)].kind() != arena.KIND_OVERLAY {
+            append(mut &children, c)
+        }
+        c = a.nodes[int(c)].nextSibling
+    }
+    var i = len(children) - 1
+    while i >= 0 {
+        let chit = hitTestSubtree(a, children[i], xPt, yPt)
+        if chit != u32(0) { return chit }
+        i -= 1
+    }
+    if inside && (n.flags() & arena.NF_INTERACTIVE) != 0 {
+        return n.widgetId
+    }
+    return u32(0)
+}
+
+// ---------------------------------------------------------------- InspectDump S-Line Serializer
+
+fn kindName(k: int): str {
+    if k == arena.KIND_BOX { return "Box" }
+    if k == arena.KIND_TEXT { return "Text" }
+    if k == arena.KIND_INPUT { return "Input" }
+    if k == arena.KIND_SCROLL { return "Scroll" }
+    if k == arena.KIND_GRID { return "Grid" }
+    if k == arena.KIND_IMAGE { return "Image" }
+    if k == arena.KIND_CANVAS { return "Canvas" }
+    if k == arena.KIND_OVERLAY { return "Overlay" }
+    return "Node"
+}
+
+fn roundPt(v: float): int {
+    return if v >= 0.0f { int(v + 0.5f) } else { int(v - 0.5f) }
+}
+
+fn formatTags(n: arena.LayoutNode, occluded: bool): str {
+    var tags: []str = []
+    if (n.flags() & arena.NF_INTERACTIVE) != 0 { append(mut &tags, "INTERACTIVE") }
+    if (n.stateBits() & arena.STATE_FOCUSED) != 0 { append(mut &tags, "FOCUSED") }
+    if (n.stateBits() & arena.STATE_HOVERED) != 0 { append(mut &tags, "HOVERED") }
+    if (n.stateBits() & arena.STATE_ACTIVE) != 0 { append(mut &tags, "ACTIVE") }
+    if occluded { append(mut &tags, "DISABLED_BY_MODAL") }
+    if len(tags) == 0 { return "" }
+    var out = " [" + tags[0]
+    for i in 1..len(tags) { out += " " + tags[i] }
+    return out + "]"
+}
+
+fn formatOverlayTags(ovFlags: int): str {
+    var tags: []str = []
+    if (ovFlags & arena.OF_MODAL_BLOCK) != 0 { append(mut &tags, "MODAL_BLOCK") }
+    if (ovFlags & arena.OF_TRAP_FOCUS) != 0 { append(mut &tags, "TRAP_FOCUS") }
+    if (ovFlags & arena.OF_DISMISS_ESC) != 0 { append(mut &tags, "DISMISS_ESC") }
+    if (ovFlags & arena.OF_DISMISS_OUTSIDE) != 0 { append(mut &tags, "DISMISS_OUTSIDE") }
+    if len(tags) == 0 { return "" }
+    var out = " [" + tags[0]
+    for i in 1..len(tags) { out += " " + tags[i] }
+    return out + "]"
+}
+
+fn escapeQuoted(s: &str): str {
+    var out = "\""
+    var start = 0
+    for i in 0..len(s) {
+        let ch = int(s[i])
+        if ch == 34 || ch == 92 || ch == 10 || ch == 13 {
+            if i > start { out += s[start..i] }
+            if ch == 34 { out += "\\\"" }
+            else if ch == 92 { out += "\\\\" }
+            else if ch == 10 { out += "\\n" }
+            else if ch == 13 { out += "\\r" }
+            start = i + 1
+        }
+    }
+    if start < len(s) { out += s[start..len(s)] }
+    return out + "\""
+}
+
+fn dumpSubtreeLines(a: &arena.NodeArena, idx: u32, depth: int, maxDepth: int,
+                    modalIdx: u32, inOverlay: bool, out: mut &[]str) {
+    if idx == arena.NULL_IDX || int(idx) >= len(a.nodes) { return }
+    if maxDepth > 0 && depth > maxDepth { return }
+    let n = a.nodes[int(idx)]
+    if n.widgetId == u32(0) { return }
+    let k = n.kind()
+    if !inOverlay && k == arena.KIND_OVERLAY { return }
+
+    var indent = "  "
+    for _i in 0..depth { indent += "  " }
+
+    let coords = "(" + roundPt(n.rx()).toStr() + "," + roundPt(n.ry()).toStr() + " " +
+                 roundPt(n.rw()).toStr() + "x" + roundPt(n.rh()).toStr() + ")"
+    let occluded = modalIdx != arena.NULL_IDX && !isDescendantOrSelf(a, idx, modalIdx)
+    var line = indent + "[" + depth.toStr() + "] " + kindName(k) + " " + hexU32(n.widgetId) + " " + coords
+
+    // Check single-child Text folding on interactive Box
+    var foldedChild = false
+    if k == arena.KIND_BOX && (n.flags() & arena.NF_INTERACTIVE) != 0 {
+        let fc = n.firstChild
+        if fc != arena.NULL_IDX && a.nodes[int(fc)].nextSibling == arena.NULL_IDX &&
+           a.nodes[int(fc)].kind() == arena.KIND_TEXT && a.nodes[int(fc)].firstChild == arena.NULL_IDX {
+            foldedChild = true
+        }
+    }
+
+    if k == arena.KIND_BOX {
+        if !foldedChild {
+            line += if (n.flags() & arena.NF_DIR_COL) != 0 { " col" } else { " row" }
+        }
+        line += formatTags(n, occluded)
+        if foldedChild {
+            let pidx = a.nodes[int(n.firstChild)].payloadIdx()
+            if pidx >= 0 && pidx < len(a.texts) {
+                line += " " + escapeQuoted(&a.texts[pidx].text)
+            }
+        }
+    } else if k == arena.KIND_TEXT {
+        line += formatTags(n, occluded)
+        let pidx = n.payloadIdx()
+        if pidx >= 0 && pidx < len(a.texts) {
+            line += " " + escapeQuoted(&a.texts[pidx].text)
+        }
+    } else if k == arena.KIND_INPUT {
+        line += formatTags(n, occluded)
+        let pidx = n.payloadIdx()
+        if pidx >= 0 && pidx < len(a.texts) {
+            line += " val=" + escapeQuoted(&a.texts[pidx].text)
+        }
+    } else if k == arena.KIND_SCROLL {
+        let pidx = n.payloadIdx()
+        if pidx >= 0 && pidx < len(a.scrolls) {
+            let sc = a.scrolls[pidx]
+            line += " rows=0.." + sc.totalItems.toStr() + " row_h=" + sc.rowHPt.toStr()
+        }
+        line += formatTags(n, occluded)
+    } else if k == arena.KIND_IMAGE {
+        let pidx = n.payloadIdx()
+        if pidx >= 0 && pidx < len(a.images) {
+            let im = a.images[pidx]
+            line += " " + im.wPx.toStr() + "x" + im.hPx.toStr() + "px slot=" + im.texSlot.toStr()
+        }
+        line += formatTags(n, occluded)
+    } else if k == arena.KIND_OVERLAY {
+        let pidx = n.payloadIdx()
+        if pidx >= 0 && pidx < len(a.overlays) {
+            line += formatOverlayTags(a.overlays[pidx].ovFlags)
+        }
+    } else {
+        line += formatTags(n, occluded)
+    }
+
+    append(out, line)
+    if foldedChild { return }
+
+    var c = n.firstChild
+    while c != arena.NULL_IDX {
+        dumpSubtreeLines(a, c, depth + 1, maxDepth, modalIdx, false, out)
+        c = a.nodes[int(c)].nextSibling
+    }
+}
+
+pub fn serializeInspectDump(a: &arena.NodeArena, rootIdx: u32, title: &str,
+                            m: plat_types.SurfaceMetrics, maxDepth: int): str {
+    let modalIdx = activeBlockingOverlayIdx(a)
+    let modalId = if modalIdx != arena.NULL_IDX { a.nodes[int(modalIdx)].widgetId } else { u32(0) }
+    var hdr = "WINDOW " + int(m.winId).toStr() + " " + escapeQuoted(title) + " " +
+              m.widthPt.toStr() + "x" + m.heightPt.toStr() + "pt scale=" + formatScale(m.scaleQ16) +
+              " focus=" + hexU32(a.focusedWidgetId)
+    if modalId != u32(0) {
+        hdr += " modal=" + hexU32(modalId)
+    }
+    var lines: []str = [hdr]
+    if rootIdx != arena.NULL_IDX {
+        dumpSubtreeLines(a, rootIdx, 0, maxDepth, modalIdx, false, mut &lines)
+    }
+    if len(a.overlayRoots) > 0 {
+        append(mut &lines, "  OVERLAY_STACK (" + len(a.overlayRoots).toStr() + " active):")
+        for i in 0..len(a.overlayRoots) {
+            dumpSubtreeLines(a, a.overlayRoots[i], 0, maxDepth, modalIdx, true, mut &lines)
+        }
+    }
+    var joined = ""
+    for i in 0..len(lines) {
+        if i > 0 { joined += "\n" }
+        joined += lines[i]
+    }
+    return joined
+}
+
+// ---------------------------------------------------------------- Sync Barrier Flush
+
+fn ensureLayoutUpdated(ar: mut &arena.NodeArena, metrics: plat_types.SurfaceMetrics,
+                       cellW: int, lineH: int) {
+    if len(ar.dirtyRoots) > 0 {
+        let scale = if metrics.scaleQ16 > u32(0) { float(metrics.scaleQ16) / 65536.0f } else { 1.0f }
+        let tm = layout_clay.TextMetrics{charW: float(cellW) / scale, lineH: float(lineH) / scale}
+        let _s = layout_clay.runLayout(ar, float(metrics.widthPt), float(metrics.heightPt), tm)
+    }
+}
+
+pub fn resolvePendingBarriersForSeq(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                                   ar: mut &arena.NodeArena, fallbackRootId: u32,
+                                   metrics: plat_types.SurfaceMetrics, cellW: int, lineH: int,
+                                   syncSeq: u32) {
+    ensureLayoutUpdated(ar, metrics, cellW, lineH)
+    var rem: []PendingBarrier = []
+    for i in 0..len(st.barriers) {
+        let b = st.barriers[i]
+        if b.syncSeq == syncSeq {
+            let effRootId = if b.rootId != u32(0) { b.rootId }
+                            else if st.appRootId != u32(0) { st.appRootId }
+                            else { fallbackRootId }
+            let rIdx = ar.lookup(effRootId)
+            let dump = serializeInspectDump(ar, rIdx, &st.windowTitle, metrics, b.maxDepth)
+            var ww = protocol_wire.newWireWriter()
+            ww.upInspectDump(b.syncSeq, b.status, &dump)
+            let frame = ww.finishFrame()
+            queueClientBytes(st, b.ctrlClientId, &frame)
+            flushClientTx(st, host, b.ctrlClientId)
+        } else {
+            append(mut &rem, b)
+        }
+    }
+    st.barriers = rem
+}
+
+// ---------------------------------------------------------------- SHM Helper
+
+fn copyShmImageRgba(basePtr: ptr, byteOff: int, wPx: int, hPx: int, fmt: int): []byte {
+    let nBytes = wPx * hPx * 4
+    var out: []byte = array(nBytes, 0)
+    if fmt == protocol_wire.IMG_FMT_BGRA8 {
+        var i = 0
+        while i + 3 < nBytes {
+            let p = byteOff + i
+            out[i] = byte(ffi.peek(basePtr, p + 2))
+            out[i + 1] = byte(ffi.peek(basePtr, p + 1))
+            out[i + 2] = byte(ffi.peek(basePtr, p))
+            out[i + 3] = byte(ffi.peek(basePtr, p + 3))
+            i += 4
+        }
+    } else {
+        for i in 0..nBytes {
+            out[i] = byte(ffi.peek(basePtr, byteOff + i))
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- Frame Decoder & Applier
+
+pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHost, cid: plat_types.ClientId,
+                                 ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+                                 grids: mut &[]grid_vt.GridState, ptyOutIdx: mut &FastMap[int, int],
+                                 ptyWidgets: mut &FastMap[int, u32],
+                                 fallbackRootId: u32, metrics: mut &plat_types.SurfaceMetrics,
+                                 cellW: int, cellH: int, lineH: int, scrollback: int,
+                                 fgColor: int, bgColor: int, cursorColor: int, palette: &[]int) {
+    let ci = findClientIdx(st, cid)
+    if ci < 0 { return }
+    while true {
+        let res = platform.plat_client_read(host, cid, mut &st.tmpRx)
+        if res.n > 0 {
+            let curCi = findClientIdx(st, cid)
+            if curCi < 0 { break }
+            for k in 0..res.n {
+                append(mut &st.clients[curCi].rxBuf, st.tmpRx[k])
+            }
+        } else {
+            match res.status {
+                plat_types.IoStatus.Closed {
+                    onClientClosed(st, host, cid)
+                    return
+                }
+                else { break }
+            }
+        }
+    }
+
+    while true {
+        let curCi = findClientIdx(st, cid)
+        if curCi < 0 { return }
+        let rxPos = st.clients[curCi].rxPos
+        let hdrOpt = protocol_wire.peekFrameHeader(&st.clients[curCi].rxBuf, rxPos)
+        let hdr = match hdrOpt {
+            Some(h) { h }
+            None { break }
+        }
+        if hdr.magicVer != protocol_wire.FRAME_MAGIC_VER {
+            onClientClosed(st, host, cid)
+            return
+        }
+        let needEnd = rxPos + protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
+        if needEnd > len(st.clients[curCi].rxBuf) { break }
+
+        let isCtrl = st.clients[curCi].isControl
+        var rd = protocol_wire.newWireReader(&st.clients[curCi].rxBuf,
+                                             rxPos + protocol_wire.FRAME_HEADER_BYTES, needEnd)
+        st.clients[curCi].rxPos = needEnd
+
+        applyFrameOps(st, host, cid, isCtrl, mut &rd, int(hdr.opCount), ar, fb, grids,
+                      ptyOutIdx, ptyWidgets, fallbackRootId, metrics, cellW, cellH, lineH,
+                      scrollback, fgColor, bgColor, cursorColor, palette)
+
+        let postCi = findClientIdx(st, cid)
+        if postCi >= 0 {
+            let posAfter = st.clients[postCi].rxPos
+            let totalLen = len(st.clients[postCi].rxBuf)
+            if posAfter >= totalLen {
+                st.clients[postCi].rxBuf = []
+                st.clients[postCi].rxPos = 0
+            } else if posAfter > 4096 {
+                var rem: []byte = []
+                for ri in posAfter..totalLen { append(mut &rem, st.clients[postCi].rxBuf[ri]) }
+                st.clients[postCi].rxBuf = rem
+                st.clients[postCi].rxPos = 0
+            }
+        }
+    }
+}
+
+fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                 cid: plat_types.ClientId, isCtrl: bool,
+                 rd: mut &protocol_wire.WireReader, opCount: int,
+                 ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+                 grids: mut &[]grid_vt.GridState, ptyOutIdx: mut &FastMap[int, int],
+                 ptyWidgets: mut &FastMap[int, u32],
+                 fallbackRootId: u32, metrics: mut &plat_types.SurfaceMetrics,
+                 cellW: int, cellH: int, lineH: int, scrollback: int,
+                 fgColor: int, bgColor: int, cursorColor: int, palette: &[]int) {
+    var pongSeqs: []u32 = []
+    for _oi in 0..opCount {
+        if rd.err || rd.avail() <= 0 { break }
+        let op = rd.u8()
+
+        if op == protocol_wire.OP_DEFINE_STYLE {
+            let sid = rd.u16()
+            let sdef = rd.styleDef()
+            ar.defineStyle(sid, sdef)
+            st.needRender = true
+        } else if op == protocol_wire.OP_MOUNT {
+            let id = rd.u32()
+            let parentId = rd.u32()
+            let prevSibId = rd.u32()
+            let kind = rd.u8()
+            let flags = rd.u16()
+            let styleId = rd.u16()
+            let pad = rd.pad4()
+            let gap = rd.u8()
+            let sx = rd.axisSpec()
+            let sy = rd.axisSpec()
+            let _idx = ar.mount(id, parentId, prevSibId, kind, flags, styleId, pad, gap, sx, sy)
+            if parentId == u32(0) && kind != arena.KIND_OVERLAY {
+                st.appRootId = id
+            }
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_UNMOUNT {
+            let id = rd.u32()
+            ar.unmount(id)
+            if st.appRootId == id { st.appRootId = u32(0) }
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_MOVE {
+            let id = rd.u32()
+            let newParentId = rd.u32()
+            let prevSibId = rd.u32()
+            ar.moveNode(id, newParentId, prevSibId)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_CLEAR_CHILDREN {
+            let parentId = rd.u32()
+            ar.clearChildren(parentId)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_OPEN_WINDOW {
+            let _wid = rd.u16()
+            let _rid = rd.u32()
+            let _kd = rd.u8()
+            let _w = rd.u16()
+            let _h = rd.u16()
+            let _ttl = rd.str16()
+        } else if op == protocol_wire.OP_PATCH_WINDOW {
+            let _wid = rd.u16()
+            let mask = rd.u8()
+            if (mask & 1) != 0 {
+                let ttl = rd.str16()
+                st.windowTitle = ttl
+                platform.plat_set_window_title(host, u32(0), &st.windowTitle)
+            }
+            if (mask & 2) != 0 { let _c = rd.u8() }
+            if (mask & 4) != 0 { let _mw = rd.u16(); let _mh = rd.u16() }
+        } else if op == protocol_wire.OP_CLOSE_WINDOW {
+            let _wid = rd.u16()
+        } else if op == protocol_wire.OP_PATCH_BOX {
+            let id = rd.u32()
+            let mask = rd.u16()
+            var sid = 0; var fl = 0; var pd = u32(0); var gp = 0
+            var sx = arena.axisFit(); var sy = arena.axisFit()
+            if (mask & arena.PB_STYLE) != 0 { sid = rd.u16() }
+            if (mask & arena.PB_FLAGS) != 0 { fl = rd.u16() }
+            if (mask & arena.PB_PAD) != 0 { pd = rd.pad4() }
+            if (mask & arena.PB_GAP) != 0 { gp = rd.u8() }
+            if (mask & arena.PB_SIZEX) != 0 { sx = rd.axisSpec() }
+            if (mask & arena.PB_SIZEY) != 0 { sy = rd.axisSpec() }
+            ar.patchBox(id, mask, sid, fl, pd, gp, sx, sy)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_PATCH_TEXT {
+            let id = rd.u32()
+            let txt = rd.str32()
+            ar.patchText(id, &txt)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_PATCH_SPANS {
+            let id = rd.u32()
+            let sc = rd.u16()
+            for _si in 0..sc {
+                let _a = rd.u32()
+                let _b = rd.u32()
+            }
+            let txt = rd.str32()
+            ar.patchText(id, &txt)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_PATCH_SCROLL {
+            let id = rd.u32()
+            let tot = int(rd.u32())
+            let rh = rd.u16()
+            let srow = rd.i32()
+            ar.patchScroll(id, tot, rh, srow)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_PATCH_OVERLAY {
+            let id = rd.u32()
+            let anc = rd.u32()
+            let pl = rd.u8()
+            let ox = rd.i16()
+            let oy = rd.i16()
+            let ofl = rd.u16()
+            ar.patchOverlay(id, anc, pl, ox, oy, ofl)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_BIND_SHM {
+            let slotIdx = rd.u16()
+            let byteLen = int(rd.u32())
+            let tok = rd.str8()
+            while len(st.shmSlots) <= slotIdx {
+                append(mut &st.shmSlots, ShmSlot{
+                    active: false, shmId: u32(0), ptr: nullPtr(), byteLen: 0, token: ""
+                })
+            }
+            if st.shmSlots[slotIdx].active {
+                platform.plat_shm_unmap(host, st.shmSlots[slotIdx].shmId)
+                st.shmSlots[slotIdx].active = false
+            }
+            match platform.plat_shm_map_readonly(host, &tok, byteLen) {
+                Ok(mp) {
+                    st.shmSlots[slotIdx] = ShmSlot{
+                        active: true, shmId: mp.id, ptr: mp.ptr, byteLen: mp.len, token: tok
+                    }
+                }
+                Err(e) {
+                    eprintln("lexui-host: BindShm failed: " + e)
+                }
+            }
+        } else if op == protocol_wire.OP_RELEASE_SHM {
+            let slotIdx = rd.u16()
+            if slotIdx >= 0 && slotIdx < len(st.shmSlots) && st.shmSlots[slotIdx].active {
+                platform.plat_shm_unmap(host, st.shmSlots[slotIdx].shmId)
+                st.shmSlots[slotIdx].active = false
+                st.shmSlots[slotIdx].ptr = nullPtr()
+            }
+        } else if op == protocol_wire.OP_PATCH_IMAGE {
+            let id = rd.u32()
+            let slotIdx = rd.u16()
+            let off = int(rd.u32())
+            let wPx = rd.u16()
+            let hPx = rd.u16()
+            let fmt = rd.u8()
+            if slotIdx >= 0 && slotIdx < len(st.shmSlots) && st.shmSlots[slotIdx].active &&
+               wPx > 0 && hPx > 0 && off >= 0 {
+                let needBytes = wPx * hPx * 4
+                if off + needBytes <= st.shmSlots[slotIdx].byteLen {
+                    let rgba = copyShmImageRgba(st.shmSlots[slotIdx].ptr, off, wPx, hPx, fmt)
+                    var prevSlot = 0
+                    let nIdx = ar.lookup(id)
+                    if nIdx != arena.NULL_IDX && ar.nodes[int(nIdx)].kind() == arena.KIND_IMAGE {
+                        let pidx = ar.nodes[int(nIdx)].payloadIdx()
+                        if pidx >= 0 && pidx < len(ar.images) { prevSlot = ar.images[pidx].texSlot }
+                    }
+                    let assignedSlot = fb.uploadClientImage(prevSlot, wPx, hPx, rgba)
+                    ar.setImagePayload(id, assignedSlot, wPx, hPx, fmt)
+                    st.needRender = true
+                }
+            }
+        } else if op == protocol_wire.OP_GRID_SPAWN_PTY {
+            let gridId = rd.u32()
+            let cols = max(1, rd.u16())
+            let rows = max(1, rd.u16())
+            let argc = rd.u8()
+            let cwd = rd.str16()
+            var argv: []str = []
+            for _ai in 0..argc {
+                append(mut &argv, rd.str16())
+            }
+            var sh = if len(argv) > 0 { argv[0].clone() } else { "/bin/sh" }
+            var tail: []str = []
+            for ai in 1..len(argv) { append(mut &tail, argv[ai].clone()) }
+            let spec = plat_types.PtySpec{
+                shell: sh, argv: tail, cwd: cwd, cols: cols, rows: rows,
+                pxW: cols * cellW, pxH: rows * cellH
+            }
+            match platform.plat_pty_spawn(host, spec) {
+                Ok(ptyId) {
+                    let gidx = len(grids)
+                    append(grids, grid_vt.newGridState(cols, rows, cellW, cellH, scrollback,
+                                                        fgColor, bgColor, cursorColor, palette))
+                    ar.setGridIndex(gridId, gidx)
+                    ptyOutIdx.put(int(ptyId), gidx)
+                    ptyWidgets.put(int(ptyId), gridId)
+                    let ci = findClientIdx(st, cid)
+                    if ci >= 0 { append(mut &st.clients[ci].ownedPtyIds, ptyId) }
+                    st.needLayout = true
+                    st.needRender = true
+                }
+                Err(e) { eprintln("lexui-host: GridSpawnPty failed: " + e) }
+            }
+        } else if op == protocol_wire.OP_GRID_WRITE_VT {
+            let gridId = rd.u32()
+            let bytes = rd.bytes32()
+            let nIdx = ar.lookup(gridId)
+            if nIdx != arena.NULL_IDX && ar.nodes[int(nIdx)].kind() == arena.KIND_GRID {
+                let gidx = ar.getGridIndex(nIdx)
+                if gidx >= 0 && gidx < len(grids) && len(bytes) > 0 {
+                    grids[gidx].feed(&bytes, time.monotonicNs())
+                    st.needRender = true
+                }
+            }
+        } else if op == protocol_wire.OP_PONG {
+            let syncSeq = rd.u32()
+            append(mut &pongSeqs, syncSeq)
+        } else if isCtrl && op == protocol_wire.OP_INSPECT_REQ {
+            let syncSeq = rd.u32()
+            let winId = rd.u16()
+            let rootId = rd.u32()
+            let flags = rd.u16()
+            let maxDepth = rd.u8()
+            if st.activeAppClientId != plat_types.NULL_ID && (flags & 0x80) == 0 {
+                append(mut &st.barriers, PendingBarrier{
+                    ctrlClientId: cid, syncSeq: syncSeq, winId: winId, rootId: rootId,
+                    flags: flags, maxDepth: maxDepth, status: protocol_wire.STATUS_OK
+                })
+                var ww = protocol_wire.newWireWriter()
+                ww.upPing(syncSeq)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, st.activeAppClientId, &frame)
+                flushClientTx(st, host, st.activeAppClientId)
+            } else {
+                ensureLayoutUpdated(ar, metrics, cellW, lineH)
+                let effRoot = if rootId != u32(0) { rootId }
+                              else if st.appRootId != u32(0) { st.appRootId }
+                              else { fallbackRootId }
+                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, maxDepth)
+                var ww = protocol_wire.newWireWriter()
+                ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, cid, &frame)
+                flushClientTx(st, host, cid)
+            }
+        } else if isCtrl && op == protocol_wire.OP_SET_VIEWPORT {
+            let syncSeq = rd.u32()
+            let winId = rd.u16()
+            let wPt = max(1, rd.u16())
+            let hPt = max(1, rd.u16())
+            let scaleQ16 = max(u32(16384), rd.u32())
+            let scale = float(scaleQ16) / 65536.0f
+            let newM = plat_types.SurfaceMetrics{
+                winId: u32(winId),
+                widthPx: max(1, int(float(wPt) * scale + 0.5f)),
+                heightPx: max(1, int(float(hPt) * scale + 0.5f)),
+                widthPt: wPt, heightPt: hPt, scaleQ16: scaleQ16, darkMode: metrics.darkMode
+            }
+            metrics = newM
+            st.viewportMetrics = newM
+            st.viewportChanged = true
+            let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+            ar.patchSizes(effRoot, arena.axisFixed(wPt), arena.axisFixed(hPt))
+            st.needLayout = true
+            st.needRender = true
+            broadcastSurfaceInfo(st, host, newM)
+            if st.activeAppClientId != plat_types.NULL_ID {
+                append(mut &st.barriers, PendingBarrier{
+                    ctrlClientId: cid, syncSeq: syncSeq, winId: winId, rootId: effRoot,
+                    flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
+                })
+                var ww = protocol_wire.newWireWriter()
+                ww.upPing(syncSeq)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, st.activeAppClientId, &frame)
+                flushClientTx(st, host, st.activeAppClientId)
+            } else {
+                ensureLayoutUpdated(ar, metrics, cellW, lineH)
+                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                var ww = protocol_wire.newWireWriter()
+                ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, cid, &frame)
+                flushClientTx(st, host, cid)
+            }
+        } else if isCtrl && op == protocol_wire.OP_INJECT_ACTION {
+            let syncSeq = rd.u32()
+            let targetId = rd.u32()
+            let aKind = rd.u8()
+            let mods = rd.u16()
+            let nIdx = ar.lookup(targetId)
+            if nIdx == arena.NULL_IDX {
+                let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+                ensureLayoutUpdated(ar, metrics, cellW, lineH)
+                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                var ww = protocol_wire.newWireWriter()
+                ww.upInspectDump(syncSeq, protocol_wire.STATUS_NOT_FOUND, &dump)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, cid, &frame)
+                flushClientTx(st, host, cid)
+            } else if isOccludedByModal(ar, targetId) {
+                let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+                ensureLayoutUpdated(ar, metrics, cellW, lineH)
+                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                var ww = protocol_wire.newWireWriter()
+                ww.upInspectDump(syncSeq, protocol_wire.STATUS_BLOCKED_BY_MODAL, &dump)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, cid, &frame)
+                flushClientTx(st, host, cid)
+            } else if st.activeAppClientId != plat_types.NULL_ID {
+                append(mut &st.barriers, PendingBarrier{
+                    ctrlClientId: cid, syncSeq: syncSeq, winId: 0, rootId: u32(0),
+                    flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
+                })
+                var ww = protocol_wire.newWireWriter()
+                ww.upAction(targetId, aKind, mods)
+                ww.upPing(syncSeq)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, st.activeAppClientId, &frame)
+                flushClientTx(st, host, st.activeAppClientId)
+            } else {
+                let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+                ensureLayoutUpdated(ar, metrics, cellW, lineH)
+                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                var ww = protocol_wire.newWireWriter()
+                ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, cid, &frame)
+                flushClientTx(st, host, cid)
+            }
+        } else if isCtrl && op == protocol_wire.OP_INJECT_INPUT {
+            let syncSeq = rd.u32()
+            let targetId = rd.u32()
+            let _rep = rd.u8()
+            let commit = rd.u8()
+            let txt = rd.str32()
+            if isOccludedByModal(ar, targetId) {
+                let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+                ensureLayoutUpdated(ar, metrics, cellW, lineH)
+                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                var ww = protocol_wire.newWireWriter()
+                ww.upInspectDump(syncSeq, protocol_wire.STATUS_BLOCKED_BY_MODAL, &dump)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, cid, &frame)
+                flushClientTx(st, host, cid)
+            } else {
+                ar.patchText(targetId, &txt)
+                st.needLayout = true
+                st.needRender = true
+                if st.activeAppClientId != plat_types.NULL_ID {
+                    append(mut &st.barriers, PendingBarrier{
+                        ctrlClientId: cid, syncSeq: syncSeq, winId: 0, rootId: u32(0),
+                        flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
+                    })
+                    var ww = protocol_wire.newWireWriter()
+                    ww.upInputChanged(targetId, commit != 0, &txt)
+                    ww.upPing(syncSeq)
+                    let frame = ww.finishFrame()
+                    queueClientBytes(st, st.activeAppClientId, &frame)
+                    flushClientTx(st, host, st.activeAppClientId)
+                } else {
+                    let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+                    ensureLayoutUpdated(ar, metrics, cellW, lineH)
+                    let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                    var ww = protocol_wire.newWireWriter()
+                    ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
+                    let frame = ww.finishFrame()
+                    queueClientBytes(st, cid, &frame)
+                    flushClientTx(st, host, cid)
+                }
+            }
+        } else if isCtrl && op == protocol_wire.OP_INJECT_SCROLL {
+            let syncSeq = rd.u32()
+            let scId = rd.u32()
+            let trow = rd.i32()
+            let _dy = rd.i32()
+            let nIdx = ar.lookup(scId)
+            if nIdx != arena.NULL_IDX && ar.nodes[int(nIdx)].kind() == arena.KIND_SCROLL {
+                let pidx = ar.nodes[int(nIdx)].payloadIdx()
+                if pidx >= 0 && pidx < len(ar.scrolls) {
+                    ar.patchScroll(scId, ar.scrolls[pidx].totalItems, ar.scrolls[pidx].rowHPt, trow)
+                    st.needLayout = true
+                    st.needRender = true
+                }
+            }
+            let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+            ensureLayoutUpdated(ar, metrics, cellW, lineH)
+            let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+            var ww = protocol_wire.newWireWriter()
+            ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
+            let frame = ww.finishFrame()
+            queueClientBytes(st, cid, &frame)
+            flushClientTx(st, host, cid)
+        } else if isCtrl && op == protocol_wire.OP_INJECT_POINTER {
+            let syncSeq = rd.u32()
+            let _wid = rd.u16()
+            let pKind = rd.u8()
+            let xPt = rd.f32()
+            let yPt = rd.f32()
+            let btn = rd.u8()
+            let mods = rd.u16()
+            let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+            ensureLayoutUpdated(ar, metrics, cellW, lineH)
+            let hitWid = hitTestInteractiveTree(ar, ar.lookup(effRoot), xPt, yPt)
+            if hitWid != u32(0) && (pKind == 1 || pKind == 0) && st.activeAppClientId != plat_types.NULL_ID {
+                let actKind = if btn == 3 { protocol_wire.ACTION_RIGHT_CLICK } else { protocol_wire.ACTION_CLICK }
+                append(mut &st.barriers, PendingBarrier{
+                    ctrlClientId: cid, syncSeq: syncSeq, winId: 0, rootId: u32(0),
+                    flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
+                })
+                var ww = protocol_wire.newWireWriter()
+                ww.upAction(hitWid, actKind, mods)
+                ww.upPing(syncSeq)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, st.activeAppClientId, &frame)
+                flushClientTx(st, host, st.activeAppClientId)
+            } else {
+                let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+                var ww = protocol_wire.newWireWriter()
+                ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
+                let frame = ww.finishFrame()
+                queueClientBytes(st, cid, &frame)
+                flushClientTx(st, host, cid)
+            }
+        } else if isCtrl && op == protocol_wire.OP_INJECT_KEY {
+            let syncSeq = rd.u32()
+            let _wid = rd.u16()
+            let _kc = rd.u32()
+            let _act = rd.u8()
+            let _mods = rd.u16()
+            let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
+            ensureLayoutUpdated(ar, metrics, cellW, lineH)
+            let dump = serializeInspectDump(ar, ar.lookup(effRoot), &st.windowTitle, metrics, 0)
+            var ww = protocol_wire.newWireWriter()
+            ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)
+            let frame = ww.finishFrame()
+            queueClientBytes(st, cid, &frame)
+            flushClientTx(st, host, cid)
+        } else {
+            // Unknown opcode stops frame decode cleanly
+            break
+        }
+    }
+
+    for pi in 0..len(pongSeqs) {
+        resolvePendingBarriersForSeq(st, host, ar, fallbackRootId, metrics, cellW, lineH, pongSeqs[pi])
+    }
+}

@@ -44,6 +44,8 @@ extern "kernel32" fn CreateProcessW(lpApplicationName: ptr, lpCommandLine: ptr, 
 extern "kernel32" fn GetExitCodeProcess(hProcess: ptr, lpExitCode: ptr): i32
 extern "kernel32" fn TerminateProcess(hProcess: ptr, uExitCode: u32): i32
 extern "kernel32" fn OpenFileMappingW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: ptr): ptr
+extern "kernel32" fn CreateFileMappingW(hFile: ptr, lpAttr: ptr, flProtect: u32,
+                                       dwMaxHigh: u32, dwMaxLow: u32, lpName: ptr): ptr
 extern "kernel32" fn MapViewOfFile(hFileMappingObject: ptr, dwDesiredAccess: u32,
                                  dwFileOffsetHigh: u32, dwFileOffsetLow: u32, dwNumberOfBytesToMap: u64): ptr
 extern "kernel32" fn UnmapViewOfFile(lpBaseAddress: ptr): i32
@@ -101,6 +103,7 @@ extern "ws2_32" fn socket(af: i32, kind: i32, protocol: i32): u64
 extern "ws2_32" fn bind(s: u64, name: ptr, namelen: i32): i32
 extern "ws2_32" fn listen(s: u64, backlog: i32): i32
 extern "ws2_32" fn accept(s: u64, addr: ptr, addrlen: ptr): u64
+extern "ws2_32" fn connect(s: u64, name: ptr, namelen: i32): i32
 extern "ws2_32" fn recv(s: u64, buf: ptr, len: i32, flags: i32): i32
 extern "ws2_32" fn send(s: u64, buf: ptr, len: i32, flags: i32): i32
 extern "ws2_32" fn closesocket(s: u64): i32
@@ -1812,4 +1815,125 @@ pub fn plat_open_url(host: &PlatHost, url: &str): bool {
     let owner = if len(host.windows) > 0 && host.windows[0].open { host.windows[0].hwnd } else { nullPtr() }
     let rc = ShellExecuteW(owner, opW.ptr(), urlW.ptr(), nullPtr(), nullPtr(), SW_SHOW)
     return u64FromPtr(rc) > u64(32)
+}
+
+// ── Client IPC & SHM Writers ─────────────────────────────────────────────────────
+
+pub type IpcConn = record {
+    pub sock: u64
+    pub hEvent: ptr
+    pub open: bool
+}
+
+pub type ShmWriter = record {
+    pub hMap: ptr
+    pub active: bool
+}
+
+pub fn plat_ipc_connect(sockPath: &str): Result[IpcConn, str] {
+    if len(sockPath) == 0 || len(sockPath) >= 107 { return Err("invalid socket path") }
+    var wsa = ffi.alloc(408)
+    let _ws = WSAStartup(u32(0x0202), wsa.ptr())
+    let s = socket(i32(AF_UNIX_VAL), i32(SOCK_STREAM_VAL), i32(0))
+    if s == u64Max() { return Err("socket failed: " + WSAGetLastError().toStr()) }
+    var sa = ffi.alloc(110)
+    pokeU16(sa.ptr(), 0, int(AF_UNIX_VAL))
+    for i in 0..len(sockPath) { ffi.poke(sa.ptr(), 2 + i, sockPath[i]) }
+    ffi.poke(sa.ptr(), 2 + len(sockPath), byte(0))
+    if connect(s, sa.ptr(), i32(2 + len(sockPath) + 1)) != 0 {
+        let e = WSAGetLastError()
+        let _c = closesocket(s)
+        return Err("connect(" + sockPath + ") err=" + e.toStr())
+    }
+    var nb = ffi.alloc(4)
+    pokeI32B(nb.ptr(), 0, 1)
+    let _io = ioctlsocket(s, FIONBIO_CMD, nb.ptr())
+    let ev = WSACreateEvent()
+    if !isNull(ev) {
+        let _es = WSAEventSelect(s, ev, i32(FD_READ | FD_CLOSE))
+    }
+    return Ok(IpcConn{sock: s, hEvent: ev, open: true})
+}
+
+pub fn plat_ipc_read(c: mut &IpcConn, dst: mut &[byte], timeoutMs: int): Result[int, str] {
+    if !c.open || c.sock == u64Max() { return Ok(0) }
+    var tmp = ffi.alloc(len(dst))
+    let r0 = recv(c.sock, tmp.ptr(), i32(len(dst)), i32(0))
+    if r0 > 0 {
+        for i in 0..int(r0) { dst[i] = tmp.get(i) }
+        return Ok(int(r0))
+    }
+    if r0 == 0 {
+        c.open = false
+        return Ok(0)
+    }
+    if WSAGetLastError() != WSAEWOULDBLOCK {
+        return Err("recv err=" + WSAGetLastError().toStr())
+    }
+    let dur = if timeoutMs < 0 { INFINITE_MS } else { u32(timeoutMs) }
+    let wr = WaitForSingleObject(c.hEvent, dur)
+    if wr == WAIT_TIMEOUT { return Err("timeout") }
+    let _rst = ResetEvent(c.hEvent)
+    let r1 = recv(c.sock, tmp.ptr(), i32(len(dst)), i32(0))
+    if r1 > 0 {
+        for i in 0..int(r1) { dst[i] = tmp.get(i) }
+        return Ok(int(r1))
+    }
+    if r1 == 0 {
+        c.open = false
+        return Ok(0)
+    }
+    if WSAGetLastError() == WSAEWOULDBLOCK { return Err("timeout") }
+    return Err("recv err=" + WSAGetLastError().toStr())
+}
+
+pub fn plat_ipc_write_all(c: mut &IpcConn, src: &[byte]): Result[int, str] {
+    if !c.open || c.sock == u64Max() { return Err("ipc closed") }
+    var off = 0
+    while off < len(src) {
+        let rem = len(src) - off
+        var tmp = ffi.alloc(rem)
+        for i in 0..rem { tmp.set(i, src[off + i]) }
+        let w = send(c.sock, tmp.ptr(), i32(rem), i32(0))
+        if w > 0 {
+            off += int(w)
+        } else {
+            let e = WSAGetLastError()
+            if e == WSAEWOULDBLOCK { continue }
+            return Err("send err=" + e.toStr())
+        }
+    }
+    return Ok(off)
+}
+
+pub fn plat_ipc_close(c: mut &IpcConn) {
+    if c.open {
+        if c.sock != u64Max() { let _cs = closesocket(c.sock); c.sock = u64Max() }
+        if !isNull(c.hEvent) { let _ce = WSACloseEvent(c.hEvent); c.hEvent = nullPtr() }
+        c.open = false
+    }
+}
+
+pub fn plat_shm_create_write(tokenName: &str, data: &[byte]): Result[ShmWriter, str] {
+    if len(data) <= 0 { return Err("shm length <= 0") }
+    let nameW = utf8ToWideMem(tokenName)
+    let hMap = CreateFileMappingW(invalidHandle(), nullPtr(), u32(4), u32(0), u32(len(data)), nameW.ptr())
+    if isNull(hMap) { return Err("CreateFileMappingW failed: err=" + GetLastError().toStr()) }
+    let view = MapViewOfFile(hMap, u32(0x000F001F), u32(0), u32(0), u64(len(data)))
+    if isNull(view) {
+        let err = GetLastError()
+        let _ch = CloseHandle(hMap)
+        return Err("MapViewOfFile RW failed: err=" + err.toStr())
+    }
+    for i in 0..len(data) { ffi.poke(view, i, data[i]) }
+    let _um = UnmapViewOfFile(view)
+    return Ok(ShmWriter{hMap: hMap, active: true})
+}
+
+pub fn plat_shm_close_writer(w: mut &ShmWriter) {
+    if w.active && !isNull(w.hMap) {
+        let _ch = CloseHandle(w.hMap)
+        w.hMap = nullPtr()
+        w.active = false
+    }
 }

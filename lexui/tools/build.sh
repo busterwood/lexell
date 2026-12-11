@@ -9,7 +9,12 @@ mkdir -p lexui/out
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/host/main.lxl -O -o lexui/out/lexui-host
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/host/main.lxl -O -o lexui/out/lexui-host-headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/host/main.lxl --target win64 -O -o lexui/out/lexui-host.exe
+./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tools/lexui_ctl.lxl -O -o lexui/out/lexui-ctl
+./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/tools/lexui_ctl.lxl --target win64 -O -o lexui/out/lexui-ctl.exe
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/phase1_grid_headless.lxl -O -o lexui/out/phase1_grid_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/phase2_layout_headless.lxl -O -o lexui/out/phase2_layout_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/phase2_mux_headless.lxl -O -o lexui/out/phase2_mux_headless
+./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/phase4_protocol_headless.lxl -O -o lexui/out/phase4_protocol_headless
+./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tests/phase4_live_client.lxl -O -o lexui/out/phase4_live_client
+./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/tests/phase4_live_client.lxl --target win64 -O -o lexui/out/phase4_live_client.exe
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/tests/phase3_win64_smoke.lxl --target win64 -O -o lexui/out/phase3_win64_smoke.exe

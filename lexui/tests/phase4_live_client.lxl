@@ -1,0 +1,153 @@
+// phase4_live_client: Live IPC client used by Phase 4 end-to-end tests.
+// Connects to LEXUI_SOCKET (--socket), mounts a toolbar + counter button + 1080p SHM image,
+// handles UpOp.Action / UpOp.Ping with Ping-Pong barrier, and releases SHM cleanly.
+
+import "os"
+import "strings"
+import "ipc_client"
+import "../host/arena"
+import "../host/protocol_wire"
+
+fn die(msg: str): never {
+    eprintln("phase4_live_client: " + msg)
+    os.quit(1)
+}
+
+const ID_ROOT: u32 = 0x1001
+const ID_BAR: u32 = 0x1002
+const ID_BTN: u32 = 0x1003
+const ID_BTN_TXT: u32 = 0x1004
+const ID_IMG: u32 = 0x1005
+
+fn main() {
+    let argv = os.argv()
+    var sockPath = os.envOr("LEXUI_SOCKET", "")
+    var maxClicks = 100
+    var i = 1
+    while i < len(argv) {
+        if argv[i] == "--socket" && i + 1 < len(argv) {
+            sockPath = argv[i + 1].clone()
+            i += 2
+        } else if argv[i] == "--stop-after" && i + 1 < len(argv) {
+            maxClicks = strings.parseInt(&argv[i + 1]).unwrapOr(100)
+            i += 2
+        } else {
+            sockPath = argv[i].clone()
+            i += 1
+        }
+    }
+    if len(sockPath) == 0 { die("missing socket path") }
+
+    var conn = match ipc_client.ipcConnect(&sockPath) {
+        Ok(c) { c }
+        Err(e) { die(e) }
+    }
+
+    // Create 1080p RGBA frame in OS shared memory (uniform RGB=(64, 180, 240), A=255)
+    let wPx = 1920
+    let hPx = 1080
+    var rgba: []byte = array(wPx * hPx * 4, 255)
+    var pi = 0
+    let nBytes = wPx * hPx * 4
+    while pi < nBytes {
+        rgba[pi] = byte(64)
+        rgba[pi + 1] = byte(180)
+        rgba[pi + 2] = byte(240)
+        pi += 4
+    }
+    let shmTok = "/lexui_shm_p4_live_" + os.pid().toStr()
+    var shmW = match ipc_client.shmCreateWrite(&shmTok, &rgba) {
+        Ok(sw) { sw }
+        Err(e) { die("shmCreateWrite: " + e) }
+    }
+
+    // Emit initial UI tree + BindShm + PatchImage
+    var ww = protocol_wire.newWireWriter()
+    let stBox = arena.StyleDef{
+        bgRgba: arena.rgbColor(0x1E1E2E, 255), fgRgba: arena.rgbColor(0xCDD6F4, 255),
+        borderRgba: arena.rgbColor(0x89B4FA, 255), hoverBgRgba: arena.rgbColor(0x313244, 255),
+        activeBgRgba: arena.rgbColor(0x45475A, 255),
+        radiusPt: 6, borderPt: 1, fontSizePt: 14, fontFlags: 0
+    }
+    ww.opDefineStyle(1, stBox)
+    ww.opMount(ID_ROOT, u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 1,
+               arena.packPad(8, 8, 8, 8), 8, arena.axisFixed(960), arena.axisFixed(640))
+    ww.opMount(ID_BAR, ID_ROOT, u32(0), arena.KIND_BOX, 0, 1,
+               arena.packPad(4, 4, 4, 4), 8, arena.axisGrow(1), arena.axisFit())
+    ww.opMount(ID_BTN, ID_BAR, u32(0), arena.KIND_BOX, arena.NF_INTERACTIVE, 1,
+               arena.packPad(12, 12, 6, 6), 0, arena.axisFit(), arena.axisFixed(32))
+    ww.opMount(ID_BTN_TXT, ID_BTN, u32(0), arena.KIND_TEXT, 0, 1, u32(0), 0, arena.axisFit(), arena.axisFit())
+    ww.opPatchText(ID_BTN_TXT, &"Count: 0")
+    ww.opMount(ID_IMG, ID_ROOT, ID_BAR, arena.KIND_IMAGE, 0, 0, u32(0), 0,
+               arena.axisFixed(320), arena.axisFixed(180))
+    ww.opBindShm(0, len(rgba), &shmTok)
+    ww.opPatchImage(ID_IMG, 0, 0, wPx, hPx, protocol_wire.IMG_FMT_RGBA8)
+    let _w0 = ipc_client.ipcWriteAll(mut &conn, &ww.finishFrame())
+
+    var rxBuf: []byte = []
+    var tmp: []byte = array(8192, 0)
+    var clicks = 0
+
+    while true {
+        let n = match ipc_client.ipcRead(mut &conn, mut &tmp, 5000) {
+            Ok(v) { v }
+            Err(e) { die("ipcRead: " + e) }
+        }
+        if n <= 0 { break }
+        for i2 in 0..n { append(mut &rxBuf, tmp[i2]) }
+
+        while protocol_wire.FRAME_HEADER_BYTES <= len(rxBuf) {
+            let hdr = match protocol_wire.peekFrameHeader(&rxBuf, 0) {
+                Some(h) { h }
+                None { break }
+            }
+            let endP = protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
+            if endP > len(rxBuf) { break }
+
+            var rd = protocol_wire.newWireReader(&rxBuf, protocol_wire.FRAME_HEADER_BYTES, endP)
+            var out = protocol_wire.newWireWriter()
+            var needFlush = false
+            var shouldStop = false
+            for _oi in 0..int(hdr.opCount) {
+                if rd.err || rd.avail() <= 0 { break }
+                let uop = rd.u8()
+                if uop == protocol_wire.UP_SURFACE_INFO {
+                    let _wid = rd.u16(); let wp = rd.u16(); let hp = rd.u16(); let _sc = rd.u32(); let _dm = rd.u8()
+                    out.opPatchBox(ID_ROOT, arena.PB_SIZEX | arena.PB_SIZEY, 0, 0, u32(0), 0,
+                                   arena.axisFixed(wp), arena.axisFixed(hp))
+                    needFlush = true
+                } else if uop == protocol_wire.UP_ACTION {
+                    let id = rd.u32(); let _ak = rd.u8(); let _md = rd.u16()
+                    if id == ID_BTN {
+                        clicks += 1
+                        out.opPatchText(ID_BTN_TXT, &"Count: " + clicks.toStr())
+                        needFlush = true
+                    }
+                } else if uop == protocol_wire.UP_PING {
+                    let sseq = rd.u32()
+                    out.opPong(sseq)
+                    needFlush = true
+                    if clicks >= maxClicks { shouldStop = true }
+                } else if uop == protocol_wire.UP_WINDOW_CLOSE_REQ {
+                    shouldStop = true
+                } else {
+                    break
+                }
+            }
+            if needFlush {
+                let _wr = ipc_client.ipcWriteAll(mut &conn, &out.finishFrame())
+            }
+            var rem: []byte = []
+            for ri in endP..len(rxBuf) { append(mut &rem, rxBuf[ri]) }
+            rxBuf = rem
+            if shouldStop {
+                ipc_client.shmCloseWriter(mut &shmW)
+                ipc_client.ipcClose(mut &conn)
+                return
+            }
+        }
+    }
+
+    ipc_client.shmCloseWriter(mut &shmW)
+    ipc_client.ipcClose(mut &conn)
+}

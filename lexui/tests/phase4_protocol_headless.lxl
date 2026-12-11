@@ -1,0 +1,262 @@
+// phase4_protocol_headless: Deterministic Phase 4 verification without OS fds or sleeps.
+// Verifies FrameHeader == 8, chunked stream parsing, Mount/PatchBox/PatchText/Unmount,
+// 100 sequential InjectAction -> Action -> Ping -> PatchText+Pong -> InspectDump round-trips,
+// modal occlusion (STATUS_BLOCKED_BY_MODAL), and 1080p (1920x1080) BindShm + PatchImage.
+
+import "strings"
+import "time"
+import "../host/arena"
+import "../host/grid_vt"
+import "../host/plat_types"
+import "../host/platform_headless"
+import "../host/protocol_host"
+import "../host/protocol_wire"
+import "../host/vk_quads"
+
+fn fail(msg: str): never {
+    eprintln("FAIL(phase4_protocol_headless): " + msg)
+    panic(msg)
+}
+
+fn assertTrue(label: &str, cond: bool) {
+    if !cond { fail(label.clone()) }
+}
+
+fn assertEqInt(label: &str, got: int, want: int) {
+    if got != want { fail(label + ": got " + got.toStr() + ", want " + want.toStr()) }
+}
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+const ID_ROOT: u32 = 0x1001
+const ID_TOOLBAR: u32 = 0x1002
+const ID_BTN: u32 = 0x1003
+const ID_BTN_TXT: u32 = 0x1004
+const ID_IMG: u32 = 0x1005
+const ID_MODAL: u32 = 0x2001
+const ID_MODAL_BTN: u32 = 0x2002
+const ID_MODAL_TXT: u32 = 0x2003
+
+fn main() {
+    let t0 = time.monotonicNs()
+    assertEqInt("sizeof(FrameHeader)", protocol_wire.assertFrameHeaderSize(), 8)
+    assertEqInt("sizeof(LayoutNode)", arena.assertLayoutNodeSize(), 64)
+    assertEqInt("sizeof(GpuQuadInstance)", vk_quads.assertGpuQuadInstanceSize(), 64)
+
+    let cfg = plat_types.WindowConfig{
+        title: "phase4-headless", widthPt: 1024, heightPt: 768,
+        appId: "lexui-p4", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail("plat_init: " + e) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var proto = protocol_host.newProtoHostState()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    let pal: []int = []
+
+    let appCid = platform_headless.headless_add_client(mut &host, false)
+    let ctrlCid = platform_headless.headless_add_client(mut &host, true)
+
+    // Register 1080p RGBA shared memory frame (1920 * 1080 * 4 = 8,294,400 bytes)
+    let w1080 = 1920
+    let h1080 = 1080
+    var rgba1080: []byte = array(w1080 * h1080 * 4, 255)
+    rgba1080[0] = byte(17); rgba1080[1] = byte(34); rgba1080[2] = byte(51); rgba1080[3] = byte(255)
+    platform_headless.headless_shm_register(mut &host, "/lexui_shm_p4_1080p", &rgba1080)
+
+    // App client frame: DefineStyle + Mount tree + BindShm + PatchImage (1080p)
+    var aw = protocol_wire.newWireWriter()
+    let btnStyle = arena.StyleDef{
+        bgRgba: arena.rgbColor(0x313244, 255), fgRgba: arena.rgbColor(0xCDD6F4, 255),
+        borderRgba: arena.rgbColor(0x89B4FA, 255), hoverBgRgba: arena.rgbColor(0x45475A, 255),
+        activeBgRgba: arena.rgbColor(0x585B70, 255),
+        radiusPt: 6, borderPt: 1, fontSizePt: 14, fontFlags: 0
+    }
+    aw.opDefineStyle(1, btnStyle)
+    aw.opMount(ID_ROOT, u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 1,
+               arena.packPad(8, 8, 8, 8), 8, arena.axisFixed(1024), arena.axisFixed(768))
+    aw.opMount(ID_TOOLBAR, ID_ROOT, u32(0), arena.KIND_BOX, 0, 1,
+               arena.packPad(4, 4, 4, 4), 8, arena.axisGrow(1), arena.axisFit())
+    aw.opMount(ID_BTN, ID_TOOLBAR, u32(0), arena.KIND_BOX, arena.NF_INTERACTIVE, 1,
+               arena.packPad(10, 10, 6, 6), 0, arena.axisFit(), arena.axisFixed(32))
+    aw.opMount(ID_BTN_TXT, ID_BTN, u32(0), arena.KIND_TEXT, 0, 1, u32(0), 0, arena.axisFit(), arena.axisFit())
+    aw.opPatchText(ID_BTN_TXT, &"Clicks: 0")
+    aw.opMount(ID_IMG, ID_ROOT, ID_TOOLBAR, arena.KIND_IMAGE, 0, 0, u32(0), 0,
+               arena.axisFixed(320), arena.axisFixed(180))
+    aw.opBindShm(0, len(rgba1080), &"/lexui_shm_p4_1080p")
+    aw.opPatchImage(ID_IMG, 0, 0, w1080, h1080, protocol_wire.IMG_FMT_RGBA8)
+    let appInitFrame = aw.finishFrame()
+
+    // Test chunked TCP/UNIX stream split (deliver first 5 bytes, poll, then remaining bytes)
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &appInitFrame[0..5])
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &appInitFrame[5..len(appInitFrame)])
+
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nev0 = platform_headless.plat_poll(mut &host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..nev0 {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(mut &proto, mut &host, ev.id, ev.a != 0, metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(mut &proto, mut &host, ev.id, mut &ar, mut &fb,
+                    mut &grids, mut &ptyG, mut &ptyW, u32(0), mut &metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, &pal)
+            }
+            else {}
+        }
+    }
+
+    // Verify SurfaceInfo arrived on app client
+    let appGreeting = platform_headless.headless_client_take_tx(mut &host, appCid)
+    assertTrue("app received SurfaceInfo", len(appGreeting) >= 8)
+
+    // Verify 1080p image payload mounted
+    let imgIdx = ar.lookup(ID_IMG)
+    assertTrue("img mounted", imgIdx != arena.NULL_IDX)
+    let imgPidx = ar.nodes[int(imgIdx)].payloadIdx()
+    assertEqInt("1080p wPx", ar.images[imgPidx].wPx, 1920)
+    assertEqInt("1080p hPx", ar.images[imgPidx].hPx, 1080)
+    assertTrue("img texSlot >= 2", ar.images[imgPidx].texSlot >= 2)
+    assertEqInt("pendingImages len", len(fb.pendingImages), 1)
+    assertEqInt("pendingImage bytes", len(fb.pendingImages[0].rgba), w1080 * h1080 * 4)
+
+    // Drive 100 deterministic InjectAction -> UpOp.Action + Ping -> PatchText + Pong -> InspectDump clicks
+    var count = 0
+    for seqN in 1..101 {
+        let sseq = u32(seqN)
+        var cw = protocol_wire.newWireWriter()
+        cw.opInjectAction(sseq, ID_BTN, protocol_wire.ACTION_CLICK, 0)
+        platform_headless.headless_client_feed_rx(mut &host, ctrlCid, &cw.finishFrame())
+
+        // Host polls ctrlCid -> sends Action + Ping to appCid
+        let n1 = platform_headless.plat_poll(mut &host, 0, mut &events, mut &scratch, noopModal)
+        for ei in 0..n1 {
+            match events[ei].kind {
+                plat_types.PlatformEventKind.ClientReadable {
+                    protocol_host.pollAndProcessClients(mut &proto, mut &host, events[ei].id, mut &ar, mut &fb,
+                        mut &grids, mut &ptyG, mut &ptyW, u32(0), mut &metrics,
+                        8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, &pal)
+                }
+                else {}
+            }
+        }
+
+        // Mock app processes UpOp.Action + UpOp.Ping cleanly
+        let appTx = platform_headless.headless_client_take_tx(mut &host, appCid)
+        let hdr = match protocol_wire.peekFrameHeader(&appTx, 0) {
+            Some(h) { h }
+            None { fail("missing UpOp frame at iter " + seqN.toStr()) }
+        }
+        var urd = protocol_wire.newWireReader(&appTx, 8, 8 + int(hdr.payloadBytes))
+        var sawPing = u32(0)
+        for _op in 0..int(hdr.opCount) {
+            let uop = urd.u8()
+            if uop == protocol_wire.UP_ACTION {
+                let tid = urd.u32(); let _kd = urd.u8(); let _md = urd.u16()
+                if tid == ID_BTN { count += 1 }
+            } else if uop == protocol_wire.UP_PING {
+                sawPing = urd.u32()
+            }
+        }
+        assertEqInt("sawPing", int(sawPing), seqN)
+
+        var reply = protocol_wire.newWireWriter()
+        reply.opPatchText(ID_BTN_TXT, &"Clicks: " + count.toStr())
+        reply.opPong(sawPing)
+        platform_headless.headless_client_feed_rx(mut &host, appCid, &reply.finishFrame())
+
+        // Host processes Pong -> resolves InspectDump back to ctrlCid
+        let n2 = platform_headless.plat_poll(mut &host, 0, mut &events, mut &scratch, noopModal)
+        for ei in 0..n2 {
+            match events[ei].kind {
+                plat_types.PlatformEventKind.ClientReadable {
+                    protocol_host.pollAndProcessClients(mut &proto, mut &host, events[ei].id, mut &ar, mut &fb,
+                        mut &grids, mut &ptyG, mut &ptyW, u32(0), mut &metrics,
+                        8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, &pal)
+                }
+                else {}
+            }
+        }
+        let ctrlOut = platform_headless.headless_client_take_tx(mut &host, ctrlCid)
+        let chdr = match protocol_wire.peekFrameHeader(&ctrlOut, 0) {
+            Some(h) { h }
+            None { fail("missing InspectDump frame at iter " + seqN.toStr()) }
+        }
+        var crd = protocol_wire.newWireReader(&ctrlOut, 8, 8 + int(chdr.payloadBytes))
+        let dop = crd.u8()
+        assertEqInt("op == UP_INSPECT_DUMP", dop, protocol_wire.UP_INSPECT_DUMP)
+        let rseq = crd.u32()
+        let rst = crd.u8()
+        let dumpTxt = crd.str32()
+        assertEqInt("reply seq", int(rseq), seqN)
+        assertEqInt("reply status", rst, protocol_wire.STATUS_OK)
+        if seqN == 100 {
+            assertTrue("Clicks: 100 in dump", strings.contains(&dumpTxt, &"\"Clicks: 100\""))
+            assertTrue("1920x1080px in dump", strings.contains(&dumpTxt, &"1920x1080px"))
+        }
+    }
+    assertEqInt("final click count", count, 100)
+
+    // Verify ReleaseShm + Modal Block
+    var mw = protocol_wire.newWireWriter()
+    mw.opReleaseShm(0)
+    mw.opMount(ID_MODAL, ID_ROOT, ID_IMG, arena.KIND_OVERLAY, arena.NF_DIR_COL, 1,
+               arena.packPad(12, 12, 12, 12), 8, arena.axisFixed(300), arena.axisFixed(160))
+    mw.opPatchOverlay(ID_MODAL, u32(0), 0, 0, 0, arena.OF_MODAL_BLOCK | arena.OF_TRAP_FOCUS)
+    mw.opMount(ID_MODAL_BTN, ID_MODAL, u32(0), arena.KIND_BOX, arena.NF_INTERACTIVE, 1,
+               arena.packPad(8, 8, 4, 4), 0, arena.axisFit(), arena.axisFixed(32))
+    mw.opMount(ID_MODAL_TXT, ID_MODAL_BTN, u32(0), arena.KIND_TEXT, 0, 1, u32(0), 0, arena.axisFit(), arena.axisFit())
+    mw.opPatchText(ID_MODAL_TXT, &"Cancel")
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &mw.finishFrame())
+    let n3 = platform_headless.plat_poll(mut &host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..n3 {
+        match events[ei].kind {
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(mut &proto, mut &host, events[ei].id, mut &ar, mut &fb,
+                    mut &grids, mut &ptyG, mut &ptyW, u32(0), mut &metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, &pal)
+            }
+            else {}
+        }
+    }
+    // Feed active blocking overlay into overlayRoots to verify modal occlusion status
+    append(mut &ar.overlayRoots, ar.lookup(ID_MODAL))
+
+    var blocked = protocol_wire.newWireWriter()
+    blocked.opInjectAction(u32(200), ID_BTN, protocol_wire.ACTION_CLICK, 0)
+    platform_headless.headless_client_feed_rx(mut &host, ctrlCid, &blocked.finishFrame())
+    let n4 = platform_headless.plat_poll(mut &host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..n4 {
+        match events[ei].kind {
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(mut &proto, mut &host, events[ei].id, mut &ar, mut &fb,
+                    mut &grids, mut &ptyG, mut &ptyW, u32(0), mut &metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, &pal)
+            }
+            else {}
+        }
+    }
+    let blkOut = platform_headless.headless_client_take_tx(mut &host, ctrlCid)
+    let bhdr = match protocol_wire.peekFrameHeader(&blkOut, 0) {
+        Some(h) { h }
+        None { fail("missing blocked InspectDump") }
+    }
+    var brd = protocol_wire.newWireReader(&blkOut, 8, 8 + int(bhdr.payloadBytes))
+    let _bop = brd.u8(); let _bseq = brd.u32(); let bst = brd.u8(); let bdump = brd.str32()
+    assertEqInt("BlockedByModal status", bst, protocol_wire.STATUS_BLOCKED_BY_MODAL)
+    assertTrue("DISABLED_BY_MODAL tag in dump", strings.contains(&bdump, &"DISABLED_BY_MODAL"))
+
+    platform_headless.plat_shutdown(mut &host)
+    let us = (time.monotonicNs() - t0) / 1000
+    println("phase4_protocol_headless ok (100 clicks + 1080p shm + modal block, " + us.toStr() + " us)")
+}

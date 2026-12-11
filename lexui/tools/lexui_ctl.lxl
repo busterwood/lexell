@@ -1,0 +1,302 @@
+// lexui_ctl: CLI tree inspector & deterministic synthetic event driver for LEXUI.
+// Connects to --control-socket, executes InspectReq / Inject* with SyncSeq
+// quiescence barriers (zero sleep()), and prints S-line InspectDump.
+
+import "os"
+import "strings"
+import "ipc_client"
+import "../host/protocol_wire"
+
+fn die(msg: str): never {
+    eprintln("lexui-ctl: " + msg)
+    os.quit(1)
+}
+
+fn usage() {
+    println("usage: lexui-ctl [--socket PATH] [--repeat N] [--dump] <cmd>")
+    println("  inspect")
+    println("  click (--label TEXT | ID)")
+    println("  dblclick (--label TEXT | ID)")
+    println("  rightclick (--label TEXT | ID)")
+    println("  input (--label TEXT | ID) TEXT")
+    println("  scroll ID ROW")
+    println("  viewport W_PT H_PT [SCALE_FLOAT]")
+}
+
+type DumpReply = record {
+    pub syncSeq: u32
+    pub status: int
+    pub text: str
+}
+
+fn readOneInspectDump(conn: mut &ipc_client.IpcConn, rxBuf: mut &[]byte, timeoutMs: int): DumpReply {
+    var tmp: []byte = array(16384, 0)
+    while true {
+        var pos = 0
+        while pos + protocol_wire.FRAME_HEADER_BYTES <= len(rxBuf) {
+            let hdrOpt = protocol_wire.peekFrameHeader(rxBuf, pos)
+            let hdr = match hdrOpt {
+                Some(h) { h }
+                None { break }
+            }
+            if hdr.magicVer != protocol_wire.FRAME_MAGIC_VER {
+                die("invalid frame magic from host")
+            }
+            let endPos = pos + protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
+            if endPos > len(rxBuf) { break }
+
+            var rd = protocol_wire.newWireReader(rxBuf, pos + protocol_wire.FRAME_HEADER_BYTES, endPos)
+            var foundDump = false
+            var reply = DumpReply{syncSeq: u32(0), status: 0, text: ""}
+            for _oi in 0..int(hdr.opCount) {
+                if rd.err || rd.avail() <= 0 { break }
+                let op = rd.u8()
+                if op == protocol_wire.UP_INSPECT_DUMP {
+                    let sq = rd.u32()
+                    let st = rd.u8()
+                    let txt = rd.str32()
+                    foundDump = true
+                    reply = DumpReply{syncSeq: sq, status: st, text: txt}
+                } else if op == protocol_wire.UP_SURFACE_INFO {
+                    let _w = rd.u16(); let _wp = rd.u16(); let _hp = rd.u16(); let _sc = rd.u32(); let _dm = rd.u8()
+                } else {
+                    break
+                }
+            }
+            var rem: []byte = []
+            for ri in endPos..len(rxBuf) { append(mut &rem, rxBuf[ri]) }
+            rxBuf = rem
+            if foundDump { return reply }
+            pos = 0
+        }
+
+        let n = match ipc_client.ipcRead(conn, mut &tmp, timeoutMs) {
+            Ok(v) { v }
+            Err(e) { die("ipc read: " + e) }
+        }
+        if n <= 0 { die("host closed control socket before reply") }
+        for i in 0..n { append(mut &rxBuf, tmp[i]) }
+    }
+    return DumpReply{syncSeq: u32(0), status: 3, text: ""}
+}
+
+fn parseHexOrDecId(s: &str): Option[u32] {
+    if len(s) == 0 { return None }
+    var start = 0
+    var hex = false
+    if strings.startsWith(s, "#") {
+        start = 1
+        hex = true
+    } else if strings.startsWith(s, "0x") || strings.startsWith(s, "0X") {
+        start = 2
+        hex = true
+    }
+    if !hex {
+        match strings.parseInt(s) {
+            Ok(v) { return Some(u32(v)) }
+            Err(_) { return None }
+        }
+    }
+    var acc = u32(0)
+    for i in start..len(s) {
+        let ch = int(s[i])
+        var d = -1
+        if ch >= 48 && ch <= 57 { d = ch - 48 }
+        else if ch >= 97 && ch <= 102 { d = ch - 87 }
+        else if ch >= 65 && ch <= 70 { d = ch - 55 }
+        else { return None }
+        acc = (acc << 4) | u32(d)
+    }
+    return Some(acc)
+}
+
+fn findIdByLabel(dump: &str, label: &str): Option[u32] {
+    let lines = strings.split(dump, "\n")
+    let quoted = "\"" + label + "\""
+    for li in 0..len(lines) {
+        let ln = &lines[li]
+        if !strings.contains(ln, &quoted) { continue }
+        let hashPos = strings.indexOf(ln, "#", 0)
+        if hashPos < 0 { continue }
+        var endP = hashPos + 1
+        while endP < len(ln) {
+            let c = int(ln[endP])
+            if (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) {
+                endP += 1
+            } else { break }
+        }
+        let hexTok = ln[hashPos..endP]
+        match parseHexOrDecId(&hexTok) {
+            Some(wid) { return Some(wid) }
+            None {}
+        }
+    }
+    return None
+}
+
+fn sendAndAwaitDump(conn: mut &ipc_client.IpcConn, rxBuf: mut &[]byte,
+                    frame: &[byte], timeoutMs: int): DumpReply {
+    let _w = match ipc_client.ipcWriteAll(conn, frame) {
+        Ok(n) { n }
+        Err(e) { die("ipc write: " + e) }
+    }
+    return readOneInspectDump(conn, rxBuf, timeoutMs)
+}
+
+fn main() {
+    let _fhs = protocol_wire.assertFrameHeaderSize()
+    let argv = os.argv()
+    var sockPath = os.envOr("LEXUI_CONTROL_SOCKET", "")
+    var repeat = 1
+    var doDump = false
+    var timeoutMs = 5000
+    var posArgs: []str = []
+
+    var i = 1
+    while i < len(argv) {
+        let a = &argv[i]
+        if a == "--socket" && i + 1 < len(argv) {
+            sockPath = argv[i + 1].clone()
+            i += 2
+        } else if a == "--repeat" && i + 1 < len(argv) {
+            repeat = max(1, strings.parseInt(argv[i + 1]).unwrapOr(1))
+            i += 2
+        } else if a == "--timeout-ms" && i + 1 < len(argv) {
+            timeoutMs = max(50, strings.parseInt(argv[i + 1]).unwrapOr(5000))
+            i += 2
+        } else if a == "--dump" {
+            doDump = true
+            i += 1
+        } else if a == "--help" || a == "-h" {
+            usage()
+            return
+        } else {
+            append(mut &posArgs, a.clone())
+            i += 1
+        }
+    }
+
+    if len(sockPath) == 0 { die("missing --socket PATH (or LEXUI_CONTROL_SOCKET)") }
+    var conn = match ipc_client.ipcConnect(&sockPath) {
+        Ok(c) { c }
+        Err(e) { die(e) }
+    }
+    var rxBuf: []byte = []
+    var seq = u32(1)
+    var lastReply = DumpReply{syncSeq: u32(0), status: 0, text: ""}
+
+    let cmd = if len(posArgs) > 0 { posArgs[0].clone() } else { "inspect" }
+    if cmd == "inspect" {
+        var ww = protocol_wire.newWireWriter()
+        ww.opInspectReq(seq, 0, u32(0), protocol_wire.IF_FORMAT_TEXT, 0)
+        lastReply = sendAndAwaitDump(mut &conn, mut &rxBuf, &ww.finishFrame(), timeoutMs)
+        doDump = true
+    } else if cmd == "click" || cmd == "dblclick" || cmd == "rightclick" {
+        let aKind = if cmd == "dblclick" { protocol_wire.ACTION_DBLCLICK }
+                    else if cmd == "rightclick" { protocol_wire.ACTION_RIGHT_CLICK }
+                    else { protocol_wire.ACTION_CLICK }
+        var targetId = u32(0)
+        if len(posArgs) >= 3 && posArgs[1] == "--label" {
+            var iw = protocol_wire.newWireWriter()
+            iw.opInspectReq(seq, 0, u32(0), protocol_wire.IF_FORMAT_TEXT, 0)
+            seq += u32(1)
+            let d0 = sendAndAwaitDump(mut &conn, mut &rxBuf, &iw.finishFrame(), timeoutMs)
+            targetId = match findIdByLabel(&d0.text, &posArgs[2]) {
+                Some(id) { id }
+                None { die("label not found in InspectDump: " + posArgs[2]) }
+            }
+        } else if len(posArgs) >= 2 {
+            targetId = match parseHexOrDecId(&posArgs[1]) {
+                Some(id) { id }
+                None { die("invalid widget id: " + posArgs[1]) }
+            }
+        } else {
+            die("click requires --label TEXT or widget ID")
+        }
+
+        for _r in 0..repeat {
+            var ww = protocol_wire.newWireWriter()
+            ww.opInjectAction(seq, targetId, aKind, 0)
+            seq += u32(1)
+            lastReply = sendAndAwaitDump(mut &conn, mut &rxBuf, &ww.finishFrame(), timeoutMs)
+            if lastReply.status != protocol_wire.STATUS_OK { break }
+        }
+    } else if cmd == "input" {
+        var targetId = u32(0)
+        var textVal = ""
+        if len(posArgs) >= 4 && posArgs[1] == "--label" {
+            var iw = protocol_wire.newWireWriter()
+            iw.opInspectReq(seq, 0, u32(0), protocol_wire.IF_FORMAT_TEXT, 0)
+            seq += u32(1)
+            let d0 = sendAndAwaitDump(mut &conn, mut &rxBuf, &iw.finishFrame(), timeoutMs)
+            targetId = match findIdByLabel(&d0.text, &posArgs[2]) {
+                Some(id) { id }
+                None { die("label not found: " + posArgs[2]) }
+            }
+            textVal = posArgs[3].clone()
+        } else if len(posArgs) >= 3 {
+            targetId = match parseHexOrDecId(&posArgs[1]) {
+                Some(id) { id }
+                None { die("invalid widget id: " + posArgs[1]) }
+            }
+            textVal = posArgs[2].clone()
+        } else {
+            die("input requires (--label TEXT | ID) TEXT")
+        }
+        var ww = protocol_wire.newWireWriter()
+        ww.opInjectInput(seq, targetId, 1, 1, &textVal)
+        lastReply = sendAndAwaitDump(mut &conn, mut &rxBuf, &ww.finishFrame(), timeoutMs)
+    } else if cmd == "scroll" && len(posArgs) >= 3 {
+        let targetId = match parseHexOrDecId(&posArgs[1]) {
+            Some(id) { id }
+            None { die("invalid scroll id") }
+        }
+        let row = strings.parseInt(&posArgs[2]).unwrapOr(0)
+        var ww = protocol_wire.newWireWriter()
+        ww.opInjectScroll(seq, targetId, row, 0)
+        lastReply = sendAndAwaitDump(mut &conn, mut &rxBuf, &ww.finishFrame(), timeoutMs)
+    } else if cmd == "viewport" && len(posArgs) >= 3 {
+        let wPt = strings.parseInt(&posArgs[1]).unwrapOr(960)
+        let hPt = strings.parseInt(&posArgs[2]).unwrapOr(640)
+        var scaleQ16 = u32(65536)
+        if len(posArgs) >= 4 {
+            let dot = strings.indexOf(&posArgs[3], ".", 0)
+            if dot < 0 {
+                scaleQ16 = u32(max(16384, strings.parseInt(&posArgs[3]).unwrapOr(1) * 65536))
+            } else {
+                let whole = strings.parseInt(&posArgs[3][0..dot]).unwrapOr(1)
+                let fracStr = &posArgs[3][(dot + 1)..len(posArgs[3])]
+                var denom = 1
+                var frac = 0
+                for fi in 0..min(4, len(fracStr)) {
+                    let dc = int(fracStr[fi]) - 48
+                    if dc >= 0 && dc <= 9 {
+                        frac = frac * 10 + dc
+                        denom *= 10
+                    }
+                }
+                scaleQ16 = u32(max(16384, whole * 65536 + (frac * 65536 + denom / 2) / denom))
+            }
+        }
+        var ww = protocol_wire.newWireWriter()
+        ww.opSetViewport(seq, 0, wPt, hPt, scaleQ16)
+        lastReply = sendAndAwaitDump(mut &conn, mut &rxBuf, &ww.finishFrame(), timeoutMs)
+    } else {
+        die("unknown command: " + cmd)
+    }
+
+    ipc_client.ipcClose(mut &conn)
+    if lastReply.status == protocol_wire.STATUS_BLOCKED_BY_MODAL {
+        println("STATUS=BLOCKED_BY_MODAL")
+        if doDump { println(lastReply.text) }
+        os.quit(2)
+    }
+    if lastReply.status == protocol_wire.STATUS_NOT_FOUND {
+        println("STATUS=NOT_FOUND")
+        if doDump { println(lastReply.text) }
+        os.quit(3)
+    }
+    if doDump {
+        println(lastReply.text)
+    }
+}

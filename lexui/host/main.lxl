@@ -18,9 +18,11 @@ import "./grid_vt"
 import "./layout_clay"
 import "./mux"
 import "./plat_types"
+import "./protocol_host"
+import "./protocol_wire"
 import "./vk_quads"
 
-const LEXUI_VERSION = "0.3.0-phase3"
+const LEXUI_VERSION = "0.4.0-phase4"
 
 fn die(msg: str): never {
     eprintln("lexui-host: " + msg)
@@ -295,6 +297,10 @@ type HostState = record {
     blinkOn: bool
     frames: int
     running: bool
+    proto: protocol_host.ProtoHostState
+    ptyGridMap: FastMap[int, int]
+    ptyWidgetMap: FastMap[int, u32]
+    waitSockets: bool
 }
 
 var gHostStates: []HostState = []
@@ -312,7 +318,8 @@ fn applyResizeMetrics(st: mut &HostState, m: plat_types.SurfaceMetrics) {
 
 fn renderHostFrame(st: mut &HostState, wantCap: &str, nowRender: int) {
     if !st.isHeadless && len(st.bk) > 0 && len(st.fsArr) > 0 {
-        let rootIdx = st.ar.lookup(st.mx.rootWidgetId)
+        let activeRootId = if st.proto.appRootId != u32(0) { st.proto.appRootId } else { st.mx.rootWidgetId }
+        let rootIdx = st.ar.lookup(activeRootId)
         let actGi = st.mx.activeGridIdx()
         let th = vk_quads.VkTheme{
             bg: st.cfg.background, fg: st.cfg.foreground, cursor: st.cfg.cursor,
@@ -361,6 +368,7 @@ fn main() {
     var runArgs: []str = []
     var smoke = 0
     var dump = false
+    var noPty = false
     var initialTabs = 1
     var capturePath = ""
     var headlessFlag = false
@@ -399,6 +407,9 @@ fn main() {
         } else if a == "--headless" {
             headlessFlag = true
             i += 1
+        } else if a == "--no-pty" {
+            noPty = true
+            i += 1
         } else if a == "--socket" && i + 1 < len(argv) {
             socketPath = argv[i + 1].clone()
             i += 2
@@ -436,6 +447,7 @@ fn main() {
     }
     if len(runArgs) == 0 && len(cfg.shellArgs) > 0 { runArgs = cfg.shellArgs.clone() }
 
+    let waitSockets = len(socketPath) > 0 || len(controlSocket) > 0
     let wcfg = plat_types.WindowConfig{
         title: "lexterm",
         widthPt: 960,
@@ -496,6 +508,8 @@ fn main() {
     var ar = arena.newArena()
     mux.initStyles(mut &ar, cfg.foreground, cfg.background)
 
+    let _fhs = protocol_wire.assertFrameHeaderSize()
+    if noPty { initialTabs = 0 }
     var k0 = 0
     while k0 < initialTabs {
         match spawnPaneGrid(mut &host, mut &grids, initCols, initRows, cellW, cellH,
@@ -539,7 +553,11 @@ fn main() {
         lastMouseX: 0, lastMouseY: 0, gMouseButton: -1,
         bellUntilNs: 0, lastRenderNs: 0,
         dirty: true, needImmediate: true, needRebuild: false, needLayout: false,
-        modalDirtyGridResize: false, blinkOn: true, frames: 0, running: true
+        modalDirtyGridResize: false, blinkOn: true, frames: 0, running: true,
+        proto: protocol_host.newProtoHostState(),
+        ptyGridMap: newFastMap[int, int](),
+        ptyWidgetMap: newFastMap[int, u32](),
+        waitSockets: waitSockets
     }]
 
     while true {
@@ -572,7 +590,8 @@ fn main() {
                     if st.dirty && !st.needImmediate && sinceRenderMs < 8 {
                         pollMs = max(1, 8 - sinceRenderMs)
                     }
-                    if st.isHeadless { pollMs = 0 }
+                    if st.isHeadless && !st.waitSockets { pollMs = 0 }
+                    else if st.isHeadless && st.waitSockets && !st.dirty { pollMs = 500 }
                 }
             } else {
                 keepGoing = false
@@ -638,6 +657,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
             plat_types.PlatformEventKind.WindowResized {
                 let m = platform.plat_window_metrics(host, u32(ev.id))
                 applyResizeMetrics(st, m)
+                protocol_host.broadcastSurfaceInfo(mut &st.proto, host, m)
             }
             plat_types.PlatformEventKind.PtyReadable {
                 let pi = st.mx.findPaneByPty(ev.id)
@@ -660,7 +680,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                             match status {
                                 plat_types.IoStatus.Closed {
                                     if closeActiveOrSpecificPane(host, mut &st.mx, pi) {
-                                        st.running = false
+                                        if st.proto.appRootId == u32(0) { st.running = false }
                                     } else {
                                         st.needRebuild = true
                                         st.dirty = true
@@ -674,17 +694,41 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                             }
                         }
                     }
+                } else {
+                    var cGridIdx = -1
+                    match st.ptyGridMap.find(&int(ev.id)) {
+                        Some(gi) { cGridIdx = gi }
+                        None {}
+                    }
+                    if cGridIdx >= 0 && cGridIdx < len(st.grids) {
+                        while true {
+                            let res = platform.plat_pty_read(host, ev.id, rbuf)
+                            if res.n > 0 {
+                                st.grids[cGridIdx].feed(&rbuf[0..res.n], time.monotonicNs())
+                                st.dirty = true
+                            } else { break }
+                        }
+                    }
                 }
             }
             plat_types.PlatformEventKind.PtyExited {
                 let pi = st.mx.findPaneByPty(ev.id)
                 if pi >= 0 {
                     if closeActiveOrSpecificPane(host, mut &st.mx, pi) {
-                        st.running = false
+                        if st.proto.appRootId == u32(0) { st.running = false }
                     } else {
                         st.needRebuild = true
                         st.dirty = true
                         st.needImmediate = true
+                    }
+                } else {
+                    var cGridWid = u32(0)
+                    match st.ptyWidgetMap.find(&int(ev.id)) {
+                        Some(gwid) { cGridWid = gwid }
+                        None {}
+                    }
+                    if cGridWid != u32(0) {
+                        protocol_host.sendGridExitedUpOp(mut &st.proto, host, cGridWid, int(ev.a))
                     }
                 }
             }
@@ -789,6 +833,27 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                     st.dirty = true
                     st.needImmediate = true
                     continue
+                }
+
+                if down && button == 1 && st.proto.appRootId != u32(0) {
+                    let hitApp = protocol_host.hitTestInteractiveTree(&st.ar, st.ar.lookup(st.proto.appRootId), xPt, yPt)
+                    if hitApp != u32(0) {
+                        st.ar.setFocus(hitApp)
+                        let ak = if clicks >= 2 { protocol_wire.ACTION_DBLCLICK } else { protocol_wire.ACTION_CLICK }
+                        protocol_host.sendActionUpOp(mut &st.proto, host, hitApp, ak, mstat)
+                        st.dirty = true
+                        st.needImmediate = true
+                        continue
+                    }
+                }
+                if down && button == 3 && st.proto.appRootId != u32(0) {
+                    let hitAppR = protocol_host.hitTestInteractiveTree(&st.ar, st.ar.lookup(st.proto.appRootId), xPt, yPt)
+                    if hitAppR != u32(0) {
+                        protocol_host.sendActionUpOp(mut &st.proto, host, hitAppR, protocol_wire.ACTION_RIGHT_CLICK, mstat)
+                        st.dirty = true
+                        st.needImmediate = true
+                        continue
+                    }
                 }
 
                 if down && button == 1 {
@@ -1049,33 +1114,58 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                 st.needImmediate = true
             }
             plat_types.PlatformEventKind.ImePreedit {}
-            plat_types.PlatformEventKind.ClientConnected {}
-            plat_types.PlatformEventKind.ClientReadable {}
-            plat_types.PlatformEventKind.ClientClosed {}
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(mut &st.proto, host, ev.id, ev.a != 0, st.metrics)
+                st.needImmediate = true
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(
+                    mut &st.proto, host, ev.id, mut &st.ar, mut &st.fb,
+                    mut &st.grids, mut &st.ptyGridMap, mut &st.ptyWidgetMap,
+                    st.mx.rootWidgetId, mut &st.metrics,
+                    st.cellW, st.cellH, st.lineH, st.cfg.scrollback,
+                    st.cfg.foreground, st.cfg.background, st.cfg.cursor, &st.cfg.palette
+                )
+                if st.proto.viewportChanged {
+                    st.proto.viewportChanged = false
+                    applyResizeMetrics(st, st.proto.viewportMetrics)
+                }
+                if st.proto.needLayout { st.needLayout = true; st.proto.needLayout = false }
+                if st.proto.needRender { st.dirty = true; st.proto.needRender = false }
+                st.needImmediate = true
+            }
+            plat_types.PlatformEventKind.ClientClosed {
+                protocol_host.onClientClosed(mut &st.proto, host, ev.id)
+            }
         }
     }
 
     st.notifier.pump()
     writeNotificationReports(host, mut &st.notifier, &st.mx)
+    protocol_host.flushAllTx(mut &st.proto, host)
     if !st.running { return }
 
-    let titles = collectTabTitles(&st.mx, &st.grids)
-    var tkey = ""
-    for ti in 0..len(titles) { tkey += titles[ti] + "\n" }
-    if tkey != &st.lastTitlesKey {
-        st.lastTitlesKey = tkey
-        if tabsVisible(&st.cfg.tabBar, len(st.mx.tabs)) {
-            for ti in 0..len(st.mx.tabs) {
-                st.ar.patchText(st.mx.tabs[ti].tabTextId, &titles[ti])
+    if st.proto.appRootId == u32(0) {
+        let titles = collectTabTitles(&st.mx, &st.grids)
+        var tkey = ""
+        for ti in 0..len(titles) { tkey += titles[ti] + "\n" }
+        if tkey != &st.lastTitlesKey {
+            st.lastTitlesKey = tkey
+            if tabsVisible(&st.cfg.tabBar, len(st.mx.tabs)) {
+                for ti in 0..len(st.mx.tabs) {
+                    st.ar.patchText(st.mx.tabs[ti].tabTextId, &titles[ti])
+                }
+                st.needLayout = true
             }
+        }
+
+        if st.needRebuild {
+            st.needRebuild = false
+            st.mx.rebuildArena(mut &st.ar, st.winWPt, st.winHPt, &st.cfg.tabBar, st.tabHPt, &titles)
             st.needLayout = true
         }
-    }
-
-    if st.needRebuild {
+    } else {
         st.needRebuild = false
-        st.mx.rebuildArena(mut &st.ar, st.winWPt, st.winHPt, &st.cfg.tabBar, st.tabHPt, &titles)
-        st.needLayout = true
     }
 
     if st.needLayout || len(st.ar.dirtyRoots) > 0 || st.modalDirtyGridResize {
@@ -1083,7 +1173,9 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
         st.modalDirtyGridResize = false
         let curTm = layout_clay.TextMetrics{charW: float(st.cellW) / st.scale, lineH: float(st.lineH) / st.scale}
         let _ls = layout_clay.runLayout(mut &st.ar, float(st.winWPt), float(st.winHPt), curTm)
-        syncPaneGridSizes(host, &st.ar, &st.mx, mut &st.grids, st.scale, st.padPx, st.cellW, st.cellH)
+        if st.proto.appRootId == u32(0) {
+            syncPaneGridSizes(host, &st.ar, &st.mx, mut &st.grids, st.scale, st.padPx, st.cellW, st.cellH)
+        }
     }
 
     let actGi = st.mx.activeGridIdx()

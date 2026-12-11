@@ -24,6 +24,8 @@ extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
 extern "c" fn cBind(fd: i32, addr: ptr, addrlen: i32): i32 as "bind"
 extern "c" fn cListen(fd: i32, backlog: i32): i32 as "listen"
 extern "c" fn cAccept4(fd: i32, addr: ptr, addrlen: ptr, flags: i32): i32 as "accept4"
+extern "c" fn cConnect(fd: i32, addr: ptr, addrlen: i32): i32 as "connect"
+extern "c" fn cPoll(fds: ptr, nfds: u64, timeout: i32): i32 as "poll"
 extern "c" fn cUnlink(path: &str): i32 as "unlink"
 extern "c" fn cClose(fd: i32): i32 as "close"
 extern "c" fn cErrno(): int as "lxl_errno"
@@ -32,6 +34,7 @@ extern "c" fn sysWrite(fd: int, buf: &[byte], n: int): int as "lxllib_write"
 
 extern "c" fn shmOpen(name: &str, oflag: i32, mode: i32): i32 as "shm_open"
 extern "c" fn shmUnlink(name: &str): i32 as "shm_unlink"
+extern "c" fn cFtruncate(fd: i32, length: int): i32 as "ftruncate"
 extern "c" fn cFstat(fd: i32, buf: ptr): i32 as "fstat"
 extern "c" fn cMmap(addr: ptr, length: int, prot: i32, flags: i32, fd: i32, offset: int): ptr as "mmap"
 extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
@@ -958,4 +961,120 @@ pub fn plat_clipboard_set(host: mut &PlatHost, utf8: &str, primary: bool) {
 
 pub fn plat_open_url(host: &PlatHost, url: &str): bool {
     return SDL_OpenURL(url)
+}
+
+// ---------------------------------------------------------------- Client IPC & SHM Writers
+
+pub type IpcConn = record {
+    pub fd: i32
+    pub open: bool
+    pollMem: ffi.Mem
+}
+
+pub type ShmWriter = record {
+    pub token: str
+    pub active: bool
+}
+
+pub fn plat_ipc_connect(sockPath: &str): Result[IpcConn, str] {
+    if len(sockPath) == 0 || len(sockPath) >= 107 {
+        return Err("invalid unix socket path")
+    }
+    let fd = cSocket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    if fd < 0 { return Err("socket: " + errors.osError(cErrno())) }
+    var sa = ffi.alloc(110)
+    sa.set(0, byte(1))
+    sa.set(1, byte(0))
+    for i in 0..len(sockPath) { sa.set(2 + i, sockPath[i]) }
+    sa.set(2 + len(sockPath), byte(0))
+    if cConnect(fd, sa.ptr(), i32(2 + len(sockPath) + 1)) != 0 {
+        let e = cErrno()
+        let _c = cClose(fd)
+        return Err("connect(" + sockPath + "): " + errors.osError(e))
+    }
+    return Ok(IpcConn{fd: fd, open: true, pollMem: ffi.alloc(16)})
+}
+
+pub fn plat_ipc_read(c: mut &IpcConn, dst: mut &[byte], timeoutMs: int): Result[int, str] {
+    if !c.open || c.fd < 0 { return Ok(0) }
+    ffi.pokeI32(c.pollMem.ptr(), 0, c.fd)
+    ffi.poke(c.pollMem.ptr(), 4, byte(1)) // POLLIN
+    ffi.poke(c.pollMem.ptr(), 5, byte(0))
+    ffi.poke(c.pollMem.ptr(), 6, byte(0))
+    ffi.poke(c.pollMem.ptr(), 7, byte(0))
+    var pr = cPoll(c.pollMem.ptr(), u64(1), i32(timeoutMs))
+    while pr < 0 && cErrno() == EINTR {
+        pr = cPoll(c.pollMem.ptr(), u64(1), i32(timeoutMs))
+    }
+    if pr == 0 { return Err("timeout") }
+    if pr < 0 { return Err("poll: " + errors.osError(cErrno())) }
+    var n = sysRead(int(c.fd), dst, len(dst))
+    while n < 0 && -n == EINTR {
+        n = sysRead(int(c.fd), dst, len(dst))
+    }
+    if n < 0 { return Err("read: " + errors.osError(-n)) }
+    if n == 0 { c.open = false }
+    return Ok(n)
+}
+
+pub fn plat_ipc_write_all(c: mut &IpcConn, src: &[byte]): Result[int, str] {
+    if !c.open || c.fd < 0 { return Err("ipc closed") }
+    var off = 0
+    while off < len(src) {
+        let rem = len(src) - off
+        let n = sysWrite(int(c.fd), &src[off..len(src)], rem)
+        if n > 0 {
+            off += n
+        } else if n < 0 && -n == EINTR {
+            continue
+        } else {
+            let e = if n < 0 { -n } else { 32 }
+            return Err("write: " + errors.osError(e))
+        }
+    }
+    return Ok(off)
+}
+
+pub fn plat_ipc_close(c: mut &IpcConn) {
+    if c.open && c.fd >= 0 {
+        let _c = cClose(c.fd)
+        c.fd = -1
+        c.open = false
+    }
+}
+
+pub fn plat_shm_create_write(tokenName: &str, data: &[byte]): Result[ShmWriter, str] {
+    if len(data) <= 0 { return Err("shm length <= 0") }
+    let name = if strings.startsWith(tokenName, "/") { tokenName.clone() } else { "/" + tokenName }
+    let _ul = shmUnlink(&name)
+    let fd = shmOpen(&name, 0x42, 0x180) // O_CREAT|O_RDWR, 0600
+    if fd < 0 { return Err("shm_open: " + errors.osError(cErrno())) }
+    if cFtruncate(fd, len(data)) != 0 {
+        let e = cErrno()
+        let _c1 = cClose(fd)
+        let _u1 = shmUnlink(&name)
+        return Err("ftruncate: " + errors.osError(e))
+    }
+    let addr = cMmap(nullPtr(), len(data), 3, MAP_SHARED, fd, 0) // PROT_READ|PROT_WRITE
+    let me = cErrno()
+    let _c2 = cClose(fd)
+    var pCheck = ffi.alloc(8)
+    ffi.pokePtr(pCheck.ptr(), 0, addr)
+    let isMapFailed = ffi.peekI32(pCheck.ptr(), 0) == -1 && ffi.peekI32(pCheck.ptr(), 1) == -1
+    if isNull(addr) || isMapFailed {
+        let _u2 = shmUnlink(&name)
+        return Err("mmap(rw): " + errors.osError(me))
+    }
+    for i in 0..len(data) {
+        ffi.poke(addr, i, data[i])
+    }
+    let _um = cMunmap(addr, len(data))
+    return Ok(ShmWriter{token: name, active: true})
+}
+
+pub fn plat_shm_close_writer(w: mut &ShmWriter) {
+    if w.active {
+        let _u = shmUnlink(&w.token)
+        w.active = false
+    }
 }
