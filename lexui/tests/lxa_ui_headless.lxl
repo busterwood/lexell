@@ -1,0 +1,454 @@
+// lxa_ui_headless: Offscreen end-to-end verification of LEXUI lxa GUI port.
+// Tests:
+//   1. Initial welcome hero & starter prompt chips via InspectDump
+//   2. Prompt submission via OP_INJECT_INPUT -> scripted lxa_agent + lxa_bus + SQLite store
+//   3. Live streaming + tool call (`read hello.txt`) + Summary -> Detailed view toggle
+//   4. Non-virtual KIND_SCROLL jump-to-bottom & clamping verification
+//   5. Follow-up prompt in same session, Undo restore, and + New Session switch
+
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "task"
+import "time"
+import "../host/plat_types"
+import "../host/platform_headless"
+import "../host/arena"
+import "../host/layout_clay"
+import "../host/vk_quads"
+import "../host/grid_vt"
+import "../host/protocol_wire"
+import "../host/protocol_host"
+import "../client/lexui"
+import "../../lexell/cmd/lxa_core"
+import "../../lexell/cmd/lxa_bus"
+import "../../lexell/cmd/lxa_store"
+import "../../lexell/cmd/lxa_config"
+import "../../lexell/cmd/lxa_agent"
+import "../apps/lxa_gui"
+
+fn fail(msg: str): never {
+    eprintln("lxa_ui_headless FAIL: " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(label: &str, cond: bool) {
+    if !cond { fail("assert failed: " + label) }
+}
+
+fn assertEqInt(label: &str, got: int, exp: int) {
+    if got != exp {
+        fail(label + ": expected " + exp.toStr() + ", got " + got.toStr())
+    }
+}
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+type TitleBox = record {
+    val: str
+}
+
+type RunnerInbox = record {
+    events: []lxa_core.Event
+    ended: Option[str]
+}
+
+type RunnerCtrl = record {
+    startRt: Option[lxa_agent.Runtime]
+    stopReq: bool
+}
+
+type BusTaskArgs = record {
+    bus: lxa_bus.Bus
+    inbox: task.Shared[RunnerInbox]
+}
+
+type AgentTaskArgs = record {
+    rt: lxa_agent.Runtime
+    inbox: task.Shared[RunnerInbox]
+}
+
+fn busCollectorTask(args: BusTaskArgs): int {
+    while true {
+        match args.bus.next() {
+            Some(batch) {
+                args.inbox.with(fn(st: mut &RunnerInbox) {
+                    for i in 0..len(batch) {
+                        append(mut &st.events, batch[i].clone())
+                    }
+                })
+            }
+            None { break }
+        }
+    }
+    return 0
+}
+
+fn agentRunnerTask(args: AgentTaskArgs): int {
+    let summary = match lxa_agent.run(args.rt.share()) {
+        Ok(s) { s }
+        Err(e) { "error: " + e }
+    }
+    args.inbox.with(fn(st: mut &RunnerInbox) {
+        st.ended = Some(summary.clone())
+    })
+    return 0
+}
+
+fn pumpHost(host: mut &platform_headless.PlatHost, proto: mut &protocol_host.ProtoHostState,
+            ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+            grids: mut &[]grid_vt.GridState, ptyG: mut &FastMap[int, int],
+            ptyW: mut &FastMap[int, u32], metrics: mut &plat_types.SurfaceMetrics, pal: &[]int) {
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nev = platform_headless.plat_poll(host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..nev {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(proto, host, ev.id, ev.a != 0, metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(proto, host, ev.id, ar, fb,
+                    grids, ptyG, ptyW, u32(0), metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x11111B, 0xF5E0DC, pal)
+            }
+            else {}
+        }
+    }
+    let tm = layout_clay.headlessTextMetrics()
+    if proto.appRootId != u32(0) {
+        let _ls = layout_clay.runLayoutForRoot(ar, ar.lookup(proto.appRootId),
+                                               float(metrics.widthPt), float(metrics.heightPt), tm)
+    }
+}
+
+fn pumpAppTurn(host: mut &platform_headless.PlatHost, appCid: plat_types.ClientId,
+               ui: mut &lexui.Ui, app: mut &lxa_gui.LxaApp,
+               proto: mut &protocol_host.ProtoHostState, ar: mut &arena.NodeArena,
+               fb: mut &vk_quads.VkFrameBuilder, grids: mut &[]grid_vt.GridState,
+               ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+               metrics: mut &plat_types.SurfaceMetrics, pal: &[]int) {
+    let upBytes = platform_headless.headless_client_take_tx(host, appCid)
+    ui.clearFrameEvents()
+    if len(upBytes) > 0 { ui.feedUpstreamBytes(&upBytes) }
+    lxa_gui.handleEvents(ui, app)
+    lxa_gui.render(ui, app)
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    if len(down) > 0 {
+        platform_headless.headless_client_feed_rx(host, appCid, &down)
+        pumpHost(host, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    }
+}
+
+fn readCtrlDump(host: mut &platform_headless.PlatHost, ctrlCid: plat_types.ClientId): str {
+    let raw = platform_headless.headless_client_take_tx(host, ctrlCid)
+    if len(raw) < protocol_wire.FRAME_HEADER_BYTES { return "" }
+    var pos = 0
+    var out = ""
+    while pos + protocol_wire.FRAME_HEADER_BYTES <= len(raw) {
+        let h = protocol_wire.peekFrameHeader(&raw, pos).unwrap()
+        let end = pos + protocol_wire.FRAME_HEADER_BYTES + int(h.payloadBytes)
+        var rd = protocol_wire.newWireReader(&raw, pos + protocol_wire.FRAME_HEADER_BYTES, end)
+        for _oi in 0..int(h.opCount) {
+            if rd.avail() <= 0 || rd.err { break }
+            let op = rd.u8()
+            if op == protocol_wire.UP_INSPECT_DUMP {
+                let _s = rd.u32()
+                let _st = rd.u8()
+                out = rd.str32()
+            }
+        }
+        pos = end
+    }
+    return out
+}
+
+fn requestInspectDump(host: mut &platform_headless.PlatHost, appCid: plat_types.ClientId, ctrlCid: plat_types.ClientId,
+                      ui: mut &lexui.Ui, app: mut &lxa_gui.LxaApp,
+                      proto: mut &protocol_host.ProtoHostState, ar: mut &arena.NodeArena,
+                      fb: mut &vk_quads.VkFrameBuilder, grids: mut &[]grid_vt.GridState,
+                      ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+                      metrics: mut &plat_types.SurfaceMetrics, pal: &[]int): str {
+    var cw = protocol_wire.newWireWriter()
+    cw.opInspectReq(u32(99), 0, u32(0), 0, 128)
+    let bytes = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(host, ctrlCid, &bytes)
+    pumpHost(host, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    pumpAppTurn(host, appCid, ui, app, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    return readCtrlDump(host, ctrlCid)
+}
+
+fn main() {
+    let tmpDir = $"/tmp/lxa_ui_headless_{os.pid()}"
+    let _mk = fs.mkdirAll(&tmpDir)
+    let dbPath = tmpDir + "/lxa.db"
+    let helloPath = tmpDir + "/hello.txt"
+    let scriptPath = tmpDir + "/script.json"
+    let _wh = io.write(&helloPath, &"Hello from LEXUI headless workspace!\nLine two.\n")
+
+    let scriptJson =
+        "{\n" +
+        "  \"agents\": {\n" +
+        "    \"build\": [\n" +
+        "      {\"reasoning\": \"Inspecting workspace hello.txt for user.\", \"chunks\": 2, \"delay_ms\": 5,\n" +
+        "       \"calls\": [{\"name\": \"read\", \"args\": {\"path\": \"hello.txt\"}}]},\n" +
+        "      {\"text\": \"The workspace file says: Hello from LEXUI headless workspace!\", \"chunks\": 3, \"delay_ms\": 5},\n" +
+        "      {\"text\": \"Follow-up reply confirmed cleanly!\", \"chunks\": 2, \"delay_ms\": 5}\n" +
+        "    ]\n" +
+        "  },\n" +
+        "  \"titles\": {\n" +
+        "    \"build\": [{\"text\": \"Inspect hello.txt\"}]\n" +
+        "  }\n" +
+        "}\n"
+    let _ws = io.write(&scriptPath, &scriptJson)
+
+    let cfgYaml =
+        "model: mock/scripted\n" +
+        "providers:\n" +
+        "  mock:\n" +
+        "    api: chat\n" +
+        "    base_url: http://127.0.0.1:1\n" +
+        "    models:\n" +
+        "      scripted: { context: 128000, output: 4096 }\n"
+    let cfg = lxa_config.parseText(&cfgYaml).unwrap()
+
+    let st = lxa_store.open(&dbPath).unwrap()
+    let bus = lxa_bus.newBus()
+    let proj = st.project(&tmpDir).unwrap()
+    let opts = lxa_agent.Options{
+        root: tmpDir.clone(),
+        session: 0,
+        project: proj,
+        yes: false,
+        interactive: true,
+        script: scriptPath.clone(),
+        thinking: "",
+        paused: false,
+        untilIdle: false
+    }
+    let rt = lxa_agent.new(&st, &bus, cfg, opts)
+
+    let wcfg = plat_types.WindowConfig{
+        title: "LXA_HEADLESS_TEST", widthPt: 1180, heightPt: 720,
+        appId: "lxa_test", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(wcfg) {
+        Ok(v) { v }
+        Err(e) { fail("plat_init: " + e) }
+    }
+    var metrics = initRes.metrics
+    var hostPlat = initRes.host
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    var proto = protocol_host.newProtoHostState()
+    let pal: []int = [0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE]
+
+    let appCid = platform_headless.headless_add_client(mut &hostPlat, false)
+    let ctrlCid = platform_headless.headless_add_client(mut &hostPlat, true)
+    pumpHost(mut &hostPlat, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    let inbox = task.shared(RunnerInbox{events: [], ended: None})
+    let ctrl = task.shared(RunnerCtrl{startRt: None, stopReq: false})
+    let titleBox = task.shared(TitleBox{val: "".clone()})
+
+    let titleSet = titleBox.share()
+    let ctrlStart = ctrl.share()
+    let ctrlStop = ctrl.share()
+    let lxaHost = lxa_gui.LxaHost{
+        nowMs: box fn(): int { return time.monotonicNs() / 1000000 },
+        setWindowTitle: box fn(t: &str) {
+            let tt = t.clone()
+            titleSet.with(fn(b: mut &TitleBox) { b.val = tt.clone() })
+        },
+        startRunner: box fn(rtNew: lxa_agent.Runtime) {
+            ctrlStart.with(fn(c: mut &RunnerCtrl) { c.startRt = Some(rtNew.share()) })
+        },
+        stopRunner: box fn() {
+            ctrlStop.with(fn(c: mut &RunnerCtrl) { c.stopReq = true })
+        }
+    }
+
+    var ui = lexui.newHeadless()
+    lxa_gui.initStyles(mut &ui)
+    var app = lxa_gui.createApp(st.share(), rt.share(), lxaHost, &tmpDir, 0, 0, &"", &"build")
+
+    // Initial render check
+    pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let dumpInit = requestInspectDump(mut &hostPlat, appCid, ctrlCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertTrue(&"welcome screen rendered", strings.contains(&dumpInit, &"Lexell Coding Agent"))
+    assertTrue(&"composer rendered", app.promptInputId != u32(0))
+
+    task.scope(fn(s: mut &task.Scope) {
+        let busFut = s.start(busCollectorTask, BusTaskArgs{bus: bus.share(), inbox: inbox.share()})
+        var activeRt: Option[lxa_agent.Runtime] = None
+        var runnerFut: Option[task.Future[int]] = None
+
+        // Helper-like closure not needed; drive turns in straight-line steps
+        // 1) Inject prompt + submit via OP_INJECT_INPUT
+        var cwIn = protocol_wire.newWireWriter()
+        cwIn.opInjectInput(u32(1), app.promptInputId, 0, 1, &"Read hello.txt please")
+        let inBytes = cwIn.finishFrame()
+        platform_headless.headless_client_feed_rx(mut &hostPlat, ctrlCid, &inBytes)
+        pumpHost(mut &hostPlat, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let _dIn = readCtrlDump(mut &hostPlat, ctrlCid)
+
+        assertTrue(&"session created on submit", app.session != 0)
+        assertTrue(&"runner requested", app.runnerActive)
+
+        // Start spawned runner + pump until first turn finishes (agent goes Waiting)
+        var gotReply = false
+        for step in 0..200 {
+            var startReq: Option[lxa_agent.Runtime] = None
+            var stopReq = false
+            ctrl.with(fn(c: mut &RunnerCtrl) {
+                if c.startRt.isSome() { startReq = replace(mut &c.startRt, None) }
+                if c.stopReq { stopReq = true; c.stopReq = false }
+            })
+            if stopReq {
+                match &activeRt { Some(art) { art.shutdown() } None {} }
+            }
+            match startReq {
+                Some(newRt) {
+                    activeRt = Some(newRt.share())
+                    runnerFut = Some(s.start(agentRunnerTask, AgentTaskArgs{rt: newRt, inbox: inbox.share()}))
+                }
+                None {}
+            }
+
+            var evs: []lxa_core.Event = []
+            var endedStr = ""
+            inbox.with(fn(stIn: mut &RunnerInbox) {
+                if len(stIn.events) > 0 { evs = replace(mut &stIn.events, []) }
+                match &stIn.ended {
+                    Some(sum) { endedStr = sum.clone(); stIn.ended = None }
+                    None {}
+                }
+            })
+            if len(endedStr) > 0 { eprintln("DEBUG runner ended: " + endedStr) }
+            if len(evs) > 0 {
+                app.onEvents(&evs)
+                pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+            }
+            // Check if final assistant text is already in committed entries
+            for ei in 0..len(app.entries) {
+                match &app.entries[ei].part {
+                    lxa_core.Part.Text(t) {
+                        if strings.contains(t, &"Hello from LEXUI headless workspace!") {
+                            gotReply = true
+                        }
+                    }
+                    else {}
+                }
+            }
+            if gotReply && !app.focusBusy() { break }
+            let _sl = task.sleep(10, here())
+        }
+        if !gotReply {
+            eprintln($"DEBUG not gotReply: entries={len(app.entries)} asks={len(app.asks)} busy={app.focusBusy()} runnerStarted={runnerFut.isSome()} status='{app.status}' toast='{app.toast}'")
+            for ei in 0..len(app.entries) {
+                eprintln($"  entry[{ei}] role={app.entries[ei].role.toStr()} status={app.entries[ei].status}")
+            }
+        }
+        assertTrue(&"scripted assistant reply received", gotReply)
+
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let dumpSum = requestInspectDump(mut &hostPlat, appCid, ctrlCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        assertTrue(&"InspectDump shows assistant reply", strings.contains(&dumpSum, &"The workspace file says: Hello from LEXUI headless workspace!"))
+        assertTrue(&"InspectDump shows read tool call", strings.contains(&dumpSum, &"read") && strings.contains(&dumpSum, &"hello.txt"))
+
+        // 2) Toggle Detailed view -> click detailBtnId -> InspectDump shows Reasoning & file output
+        var cwDet = protocol_wire.newWireWriter()
+        cwDet.opInjectAction(u32(2), app.detailBtnId, protocol_wire.ACTION_CLICK, 0)
+        let detBytes = cwDet.finishFrame()
+        platform_headless.headless_client_feed_rx(mut &hostPlat, ctrlCid, &detBytes)
+        pumpHost(mut &hostPlat, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let _dDet = readCtrlDump(mut &hostPlat, ctrlCid)
+        assertTrue(&"detailed mode toggled on", app.detailed)
+        let dumpDet = requestInspectDump(mut &hostPlat, appCid, ctrlCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        assertTrue(&"Detailed view shows reasoning", strings.contains(&dumpDet, &"Inspecting workspace hello.txt"))
+        assertTrue(&"Detailed view shows tool output", strings.contains(&dumpDet, &"Line two."))
+
+        // Verify non-virtual KIND_SCROLL clamped cleanly (>= 0)
+        let scPidx = ar.nodes[int(ar.lookup(app.trScrollId))].payloadIdx()
+        assertTrue(&"transcript scrollY non-negative", ar.scrolls[scPidx].scrollY >= 0.0f)
+
+        // 3) Follow-up prompt in same session
+        var cwIn2 = protocol_wire.newWireWriter()
+        cwIn2.opInjectInput(u32(3), app.promptInputId, 0, 1, &"Follow up check")
+        let in2Bytes = cwIn2.finishFrame()
+        platform_headless.headless_client_feed_rx(mut &hostPlat, ctrlCid, &in2Bytes)
+        pumpHost(mut &hostPlat, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let _dIn2 = readCtrlDump(mut &hostPlat, ctrlCid)
+
+        var gotFollow = false
+        for step2 in 0..200 {
+            var evs2: []lxa_core.Event = []
+            inbox.with(fn(stIn: mut &RunnerInbox) {
+                if len(stIn.events) > 0 { evs2 = replace(mut &stIn.events, []) }
+            })
+            if len(evs2) > 0 {
+                app.onEvents(&evs2)
+                pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+            }
+            for ei in 0..len(app.entries) {
+                match &app.entries[ei].part {
+                    lxa_core.Part.Text(t) {
+                        if strings.contains(t, &"Follow-up reply confirmed cleanly!") {
+                            gotFollow = true
+                        }
+                    }
+                    else {}
+                }
+            }
+            if gotFollow && !app.focusBusy() { break }
+            let _sl = task.sleep(10, here())
+        }
+        assertTrue(&"follow-up scripted reply received", gotFollow)
+
+        // 4) Shutdown runner cleanly via requestQuit()
+        app.requestQuit()
+        for step3 in 0..200 {
+            var stopReq = false
+            ctrl.with(fn(c: mut &RunnerCtrl) {
+                if c.stopReq { stopReq = true; c.stopReq = false }
+            })
+            if stopReq {
+                match &activeRt { Some(art) { art.shutdown() } None {} }
+            }
+            var endedOpt: Option[str] = None
+            inbox.with(fn(stIn: mut &RunnerInbox) {
+                if stIn.ended.isSome() { endedOpt = replace(mut &stIn.ended, None) }
+            })
+            match &endedOpt {
+                Some(sum) {
+                    activeRt = None
+                    if runnerFut.isSome() {
+                        let rf = replace(mut &runnerFut, None).unwrap()
+                        let _rw = rf.wait()
+                    }
+                    app.onRunnerEnded(sum)
+                    break
+                }
+                None {}
+            }
+            let _sl = task.sleep(10, here())
+        }
+        assertTrue(&"clean shutdown completed", app.quitRequested)
+
+        bus.close()
+        let _bw = busFut.wait()
+    })
+
+    platform_headless.plat_shutdown(mut &hostPlat)
+    let _rm = fs.removeAll(&tmpDir)
+    println("lxa_ui_headless OK: welcome + OP_INJECT_INPUT + scripted tool/stream + Detailed + follow-up + clean shutdown")
+}

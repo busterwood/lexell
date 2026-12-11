@@ -1,0 +1,350 @@
+// lexui_lxa: Native LEXUI GUI client for Lexell Coding Agent (lxa).
+import "fs"
+import "os"
+import "sqlite"
+import "strings"
+import "task"
+import "time"
+import "../client/lexui"
+import "../../lexell/cmd/lxa_core"
+import "../../lexell/cmd/lxa_bus"
+import "../../lexell/cmd/lxa_store"
+import "../../lexell/cmd/lxa_config"
+import "../../lexell/cmd/lxa_agent"
+import "./lxa_gui"
+
+fn die(msg: &str): never {
+    eprintln("lexui_lxa: " + msg)
+    os.quit(1)
+}
+
+type TitleBox = record {
+    val: str
+}
+
+type RunnerInbox = record {
+    events: []lxa_core.Event
+    ended: Option[str]
+}
+
+type RunnerCtrl = record {
+    startRt: Option[lxa_agent.Runtime]
+    stopReq: bool
+}
+
+type BusTaskArgs = record {
+    bus: lxa_bus.Bus
+    inbox: task.Shared[RunnerInbox]
+}
+
+type AgentTaskArgs = record {
+    rt: lxa_agent.Runtime
+    inbox: task.Shared[RunnerInbox]
+}
+
+fn busCollectorTask(args: BusTaskArgs): int {
+    while true {
+        match args.bus.next() {
+            Some(batch) {
+                args.inbox.with(fn(st: mut &RunnerInbox) {
+                    for i in 0..len(batch) {
+                        append(mut &st.events, batch[i].clone())
+                    }
+                })
+            }
+            None { break }
+        }
+    }
+    return 0
+}
+
+fn agentRunnerTask(args: AgentTaskArgs): int {
+    let summary = match lxa_agent.run(args.rt.share()) {
+        Ok(s) { s }
+        Err(e) { "error: " + e }
+    }
+    args.inbox.with(fn(st: mut &RunnerInbox) {
+        st.ended = Some(summary.clone())
+    })
+    return 0
+}
+
+fn loadEffectiveConfig(root: &str, scriptPath: &str): lxa_config.Config {
+    let cfg = match lxa_config.load(root) {
+        Ok(c) { c }
+        Err(e) { die(&("config: " + e)) }
+    }
+    if len(scriptPath) > 0 && len(cfg.providers) == 0 {
+        let fallbackYaml =
+            "model: mock/scripted\n" +
+            "providers:\n" +
+            "  mock:\n" +
+            "    api: chat\n" +
+            "    base_url: http://127.0.0.1:1\n" +
+            "    models:\n" +
+            "      scripted: { context: 128000, output: 4096 }\n"
+        match lxa_config.parseText(&fallbackYaml) {
+            Ok(fc) { return fc }
+            Err(_) {}
+        }
+    }
+    return cfg
+}
+
+fn main() {
+    let argv = os.argv()
+    var sockPath = os.envOr("LEXUI_SOCKET", "")
+    var cont = false
+    var paused = false
+    var sessId = 0
+    var model = ""
+    var agentDef = "build"
+    var dbPath = os.envOr("LXA_DB", "")
+    var scriptPath = os.envOr("LXA_SCRIPT", "")
+
+    var i = 1
+    while i < len(argv) {
+        let a = &argv[i]
+        if a == "--socket" && i + 1 < len(argv) {
+            sockPath = argv[i + 1].clone()
+            i += 2
+        } else if a == "-c" || a == "--continue" {
+            cont = true
+            i += 1
+        } else if a == "--paused" {
+            paused = true
+            i += 1
+        } else if (a == "-s" || a == "--session") && i + 1 < len(argv) {
+            sessId = strings.parseInt(&argv[i + 1]).unwrapOr(0)
+            i += 2
+        } else if (a == "-m" || a == "--model") && i + 1 < len(argv) {
+            model = argv[i + 1].clone()
+            i += 2
+        } else if a == "--agent" && i + 1 < len(argv) {
+            agentDef = argv[i + 1].clone()
+            i += 2
+        } else if a == "--db" && i + 1 < len(argv) {
+            dbPath = argv[i + 1].clone()
+            i += 2
+        } else if a == "--script" && i + 1 < len(argv) {
+            scriptPath = argv[i + 1].clone()
+            i += 2
+        } else {
+            sockPath = a.clone()
+            i += 1
+        }
+    }
+    if len(sockPath) == 0 { die(&"missing --socket PATH or LEXUI_SOCKET") }
+
+    let storePath = if len(dbPath) > 0 { dbPath } else { lxa_store.defaultPath() }
+    let st = match lxa_store.open(&storePath) {
+        Ok(s) { s }
+        Err(e) { die(&("cannot open database: " + e.toStr())) }
+    }
+
+    let rawCwd = os.cwd()
+    var root = fs.realpath(&rawCwd).unwrapOr(rawCwd)
+    var session = 0
+    if sessId > 0 {
+        let info = match st.session(sessId) {
+            Ok(x) { x }
+            Err(e) { die(&e.toStr()) }
+        }
+        match info {
+            Some(si) {
+                session = si.id
+                root = si.project.clone()
+            }
+            None { die(&$"no session {sessId}") }
+        }
+    } else if cont {
+        let proj = st.project(&root).unwrapOr(0)
+        if proj != 0 {
+            session = st.latestSession(proj).unwrapOr(0)
+        }
+    }
+
+    var mainAg = 0
+    if session != 0 {
+        for ag in st.agentsOf(session).unwrapOr([]) {
+            if ag.parent == 0 && mainAg == 0 { mainAg = ag.id }
+        }
+        if mainAg == 0 { session = 0 }
+    }
+
+    let cfg = loadEffectiveConfig(&root, &scriptPath)
+    if len(model) > 0 {
+        match cfg.resolve(&model, &[], "") {
+            Ok(_) {}
+            Err(e) { die(&e) }
+        }
+    }
+
+    let project = if session != 0 { st.projectOf(session).unwrapOr(0) } else { st.project(&root).unwrapOr(0) }
+    let opts = lxa_agent.Options{
+        root: root.clone(),
+        session: session,
+        project: project,
+        yes: false,
+        interactive: true,
+        script: scriptPath.clone(),
+        thinking: "",
+        paused: paused,
+        untilIdle: false
+    }
+    let bus = lxa_bus.newBus()
+    let rt = lxa_agent.new(&st, &bus, cfg, opts)
+    if session != 0 && len(model) > 0 {
+        let mRef = model.clone()
+        let _mr = st.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+            return lxa_store.setModel(db, mainAg, &mRef)
+        })
+    }
+
+    var ui = match lexui.connect(&sockPath) {
+        Ok(u) { u }
+        Err(e) { die(&e) }
+    }
+    lxa_gui.initStyles(mut &ui)
+
+    let inbox = task.shared(RunnerInbox{events: [], ended: None})
+    let ctrl = task.shared(RunnerCtrl{startRt: None, stopReq: false})
+    let titleBox = task.shared(TitleBox{val: "lxa — New session".clone()})
+
+    let titleSet = titleBox.share()
+    let ctrlStart = ctrl.share()
+    let ctrlStop = ctrl.share()
+    let host = lxa_gui.LxaHost{
+        nowMs: box fn(): int { return time.monotonicNs() / 1000000 },
+        setWindowTitle: box fn(t: &str) {
+            let tt = t.clone()
+            titleSet.with(fn(b: mut &TitleBox) { b.val = tt.clone() })
+        },
+        startRunner: box fn(rtNew: lxa_agent.Runtime) {
+            ctrlStart.with(fn(c: mut &RunnerCtrl) { c.startRt = Some(rtNew.share()) })
+        },
+        stopRunner: box fn() {
+            ctrlStop.with(fn(c: mut &RunnerCtrl) { c.stopReq = true })
+        }
+    }
+
+    var app = lxa_gui.createApp(st, rt.share(), host, &root, session, mainAg, &model, &agentDef)
+    if session != 0 {
+        app.runnerActive = true
+        (app.host.startRunner)(app.rt.share())
+    }
+
+    var lastTitle = ""
+    titleBox.with(fn(b: mut &TitleBox) { lastTitle = b.val.clone() })
+    ui.setWindowTitle(&lastTitle)
+
+    lxa_gui.render(mut &ui, mut &app)
+    app.dirty = false
+    if !ui.commitFrame() { die(&"initial commitFrame failed") }
+
+    task.scope(fn(s: mut &task.Scope) {
+        let busFut = s.start(busCollectorTask, BusTaskArgs{bus: bus.share(), inbox: inbox.share()})
+        var activeRt: Option[lxa_agent.Runtime] = None
+        var runnerFut: Option[task.Future[int]] = None
+
+        while !ui.isClosed && !ui.closeRequested && !app.quitRequested {
+            // 1) Process any pending start/stop runner requests from UI actions
+            var startReq: Option[lxa_agent.Runtime] = None
+            var stopReq = false
+            ctrl.with(fn(c: mut &RunnerCtrl) {
+                if c.startRt.isSome() {
+                    startReq = replace(mut &c.startRt, None)
+                }
+                if c.stopReq {
+                    stopReq = true
+                    c.stopReq = false
+                }
+            })
+            if stopReq {
+                match &activeRt {
+                    Some(art) { art.shutdown() }
+                    None {}
+                }
+            }
+            match startReq {
+                Some(newRt) {
+                    if runnerFut.isSome() {
+                        let oldFut = replace(mut &runnerFut, None).unwrap()
+                        let _ow = oldFut.wait()
+                    }
+                    activeRt = Some(newRt.share())
+                    runnerFut = Some(s.start(agentRunnerTask, AgentTaskArgs{rt: newRt, inbox: inbox.share()}))
+                }
+                None {}
+            }
+
+            // 2) Pump LEXUI upstream events non-blockingly so cooperative tasks always run
+            let gotUi = ui.pumpUpstream(0)
+            if ui.isClosed || ui.closeRequested {
+                app.requestQuit()
+            }
+
+            // 3) Drain runner bus events and completion notifications
+            var evs: []lxa_core.Event = []
+            var endedOpt: Option[str] = None
+            inbox.with(fn(stIn: mut &RunnerInbox) {
+                if len(stIn.events) > 0 {
+                    evs = replace(mut &stIn.events, [])
+                }
+                if stIn.ended.isSome() {
+                    endedOpt = replace(mut &stIn.ended, None)
+                }
+            })
+            if len(evs) > 0 {
+                app.onEvents(&evs)
+            }
+            match &endedOpt {
+                Some(sum) {
+                    activeRt = None
+                    if runnerFut.isSome() {
+                        let rf = replace(mut &runnerFut, None).unwrap()
+                        let _rw = rf.wait()
+                    }
+                    app.onRunnerEnded(sum)
+                }
+                None {}
+            }
+
+            // 4) Sync window title if updated
+            var nextTitle = ""
+            titleBox.with(fn(b: mut &TitleBox) { nextTitle = b.val.clone() })
+            if nextTitle != lastTitle {
+                lastTitle = nextTitle.clone()
+                ui.setWindowTitle(&lastTitle)
+            }
+
+            // 5) Handle UI inputs & redraw when active
+            if gotUi {
+                lxa_gui.handleEvents(mut &ui, mut &app)
+                app.dirty = true
+            }
+            if app.quitRequested { break }
+
+            if app.dirty || len(app.toast) > 0 {
+                lxa_gui.render(mut &ui, mut &app)
+                app.dirty = false
+                if !ui.commitFrame() { break }
+                ui.clearFrameEvents()
+            } else if !gotUi && len(evs) == 0 && endedOpt.isNone() {
+                let _sl = task.sleep(16, here())
+            }
+        }
+
+        // Shutdown cleanup: stop active runner, close bus so busCollectorTask exits cleanly
+        match &activeRt {
+            Some(art) { art.shutdown() }
+            None {}
+        }
+        if runnerFut.isSome() {
+            let rf2 = replace(mut &runnerFut, None).unwrap()
+            let _rw2 = rf2.wait()
+        }
+        bus.close()
+        let _bw = busFut.wait()
+    })
+}

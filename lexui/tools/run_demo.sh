@@ -1,6 +1,6 @@
 #!/bin/sh
 # Launch lexui-host paired with a LEXUI demo app over an isolated Unix socket.
-# Usage: lexui/tools/run_demo.sh [workbench|htop|phase5|phase4] [--inspector] [--x11] [--ctrl] [-- app-args...]
+# Usage: lexui/tools/run_demo.sh [workbench|htop|lxa|phase5|phase4] [--inspector] [--x11] [--ctrl] [-- app-args...]
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -13,6 +13,7 @@ Usage: lexui/tools/run_demo.sh [DEMO] [OPTIONS] [-- APP_ARGS...]
 Demos:
   workbench   Flagship LEXUI Workbench (default)
   htop        Native GUI Linux process & CPU/Mem monitor (lexui_htop)
+  lxa         Native GUI Lexell Coding Agent (lexui_lxa)
   phase5      Phase 5 1M-row virtual table + overlays demo
   phase4      Phase 4 interactive IPC + 1080p SHM demo
 
@@ -33,7 +34,7 @@ use_ctrl=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        workbench|htop|phase5|phase4)
+        workbench|htop|lxa|phase5|phase4)
             demo="$1"
             shift
             ;;
@@ -75,6 +76,7 @@ done
 case "$demo" in
     workbench) app_bin="$root/lexui/out/lexui_workbench" ;;
     htop)      app_bin="$root/lexui/out/lexui_htop" ;;
+    lxa)       app_bin="$root/lexui/out/lexui_lxa" ;;
     phase5)    app_bin="$root/lexui/out/phase5_live_app" ;;
     phase4)    app_bin="$root/lexui/out/phase4_live_client" ;;
 esac
