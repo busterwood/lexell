@@ -1,0 +1,961 @@
+// platform_linux: Linux display host platform implementing the package-private
+// `platform` contract via epoll, eventfd, AF_UNIX, shm_open/mmap, posix_openpt,
+// and SDL3 windowing + Vulkan WSI surface bridge.
+
+import "errors"
+import "ffi"
+import "lexterm_pty"
+import "math"
+import "os"
+import "strings"
+import "./plat_types"
+
+// ---------------------------------------------------------------- libc / kernel externs
+
+extern "c" fn epollCreate1(flags: i32): i32 as "epoll_create1"
+extern "c" fn epollCtl(epfd: i32, op: i32, fd: i32, ev: ptr): i32 as "epoll_ctl"
+extern "c" fn epollWait(epfd: i32, evs: ptr, maxevents: i32, timeout: i32): i32 as "epoll_wait"
+
+extern "c" fn eventfd(initval: u32, flags: i32): i32
+extern "c" fn eventfdWrite(fd: i32, value: u64): i32 as "eventfd_write"
+extern "c" fn eventfdRead(fd: i32, value: ptr): i32 as "eventfd_read"
+
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cBind(fd: i32, addr: ptr, addrlen: i32): i32 as "bind"
+extern "c" fn cListen(fd: i32, backlog: i32): i32 as "listen"
+extern "c" fn cAccept4(fd: i32, addr: ptr, addrlen: ptr, flags: i32): i32 as "accept4"
+extern "c" fn cUnlink(path: &str): i32 as "unlink"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cErrno(): int as "lxl_errno"
+extern "c" fn sysRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn sysWrite(fd: int, buf: &[byte], n: int): int as "lxllib_write"
+
+extern "c" fn shmOpen(name: &str, oflag: i32, mode: i32): i32 as "shm_open"
+extern "c" fn shmUnlink(name: &str): i32 as "shm_unlink"
+extern "c" fn cFstat(fd: i32, buf: ptr): i32 as "fstat"
+extern "c" fn cMmap(addr: ptr, length: int, prot: i32, flags: i32, fd: i32, offset: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
+
+// ---------------------------------------------------------------- SDL3 externs
+
+extern "SDL3" fn SDL_Init(flags: u32): bool
+extern "SDL3" fn SDL_Quit()
+extern "SDL3" fn SDL_GetError(): str
+extern "SDL3" fn SDL_CreateWindow(title: &str, w: i32, h: i32, flags: u64): ptr
+extern "SDL3" fn SDL_DestroyWindow(win: ptr)
+extern "SDL3" fn SDL_ShowWindow(win: ptr)
+extern "SDL3" fn SDL_RaiseWindow(win: ptr)
+extern "SDL3" fn SDL_SetWindowTitle(win: ptr, title: &str)
+extern "SDL3" fn SDL_GetWindowID(win: ptr): u32
+extern "SDL3" fn SDL_StartTextInput(win: ptr)
+extern "SDL3" fn SDL_SetTextInputArea(win: ptr, rect: ptr, cursor: i32): bool
+extern "SDL3" fn SDL_PollEvent(ev: ptr): bool
+extern "SDL3" fn SDL_PumpEvents()
+extern "SDL3" fn SDL_GetWindowSizeInPixels(win: ptr, w: mut &[]i32, h: mut &[]i32)
+extern "SDL3" fn SDL_GetWindowSize(win: ptr, w: mut &[]i32, h: mut &[]i32)
+extern "SDL3" fn SDL_AddEventWatch(filter: extern fn(ptr, ptr): bool, userdata: ptr)
+extern "SDL3" fn SDL_GetModState(): u32
+extern "SDL3" fn SDL_SetClipboardText(text: &str): bool
+extern "SDL3" fn SDL_GetClipboardText(): ptr
+extern "SDL3" fn SDL_SetPrimarySelectionText(text: &str): bool
+extern "SDL3" fn SDL_GetPrimarySelectionText(): ptr
+extern "SDL3" fn SDL_OpenURL(url: &str): bool
+extern "SDL3" fn SDL_CreateSystemCursor(id: i32): ptr
+extern "SDL3" fn SDL_SetCursor(cursor: ptr): bool
+extern "SDL3" fn SDL_DestroyCursor(cursor: ptr)
+extern "SDL3" fn SDL_free(p: ptr)
+extern "SDL3" fn SDL_Vulkan_GetInstanceExtensions(count: mut &[]u32): ptr
+extern "SDL3" fn SDL_Vulkan_CreateSurface(win: ptr, instance: ptr, alloc: ptr, surface: mut &[]ptr): bool
+
+// ---------------------------------------------------------------- constants
+
+const EPOLL_CLOEXEC: i32 = 0x80000
+const EPOLL_CTL_ADD: i32 = 1
+const EPOLL_CTL_DEL: i32 = 2
+const EPOLLIN: i32 = 1
+const EPOLLERR: i32 = 8
+const EPOLLHUP: i32 = 16
+
+const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+const SOCK_NONBLOCK: i32 = 0x800
+const SOCK_CLOEXEC: i32 = 0x80000
+
+const O_RDONLY: i32 = 0
+const PROT_READ: i32 = 1
+const MAP_SHARED: i32 = 1
+
+const EINTR = 4
+const EAGAIN = 11
+
+const TAG_WAKE = 1
+const TAG_LISTEN = 2
+const TAG_CTRL_LISTEN = 3
+const TAG_CLIENT = 4
+const TAG_PTY = 5
+
+const SDL_INIT_VIDEO: u32 = 0x20
+const SDL_WINDOW_RESIZABLE: u64 = 0x20
+const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000
+
+const SDL_EVENT_QUIT = 0x100
+const SDL_EVENT_WINDOW_RESIZED = 0x206
+const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED = 0x207
+const SDL_EVENT_WINDOW_FOCUS_GAINED = 0x20e
+const SDL_EVENT_WINDOW_FOCUS_LOST = 0x20f
+const SDL_EVENT_WINDOW_CLOSE_REQUESTED = 0x210
+const SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED = 0x214
+const SDL_EVENT_KEY_DOWN = 0x300
+const SDL_EVENT_KEY_UP = 0x301
+const SDL_EVENT_TEXT_EDITING = 0x302
+const SDL_EVENT_TEXT_INPUT = 0x303
+const SDL_EVENT_MOUSE_MOTION = 0x400
+const SDL_EVENT_MOUSE_BUTTON_DOWN = 0x401
+const SDL_EVENT_MOUSE_BUTTON_UP = 0x402
+const SDL_EVENT_MOUSE_WHEEL = 0x403
+
+// ---------------------------------------------------------------- wake callback
+
+var gWakeFd: i32 = -1
+
+fn onSdlEvent(user: ptr, ev: ptr): bool {
+    if gWakeFd >= 0 { let _ = eventfdWrite(gWakeFd, u64(1)) }
+    return true
+}
+
+// ---------------------------------------------------------------- host state
+
+type LinuxWindow = record {
+    id: plat_types.WindowId
+    sdlWin: ptr
+    sdlId: u32
+    metrics: plat_types.SurfaceMetrics
+    open: bool
+}
+
+type LinuxPty = record {
+    id: plat_types.PtyId
+    pty: lexterm_pty.Pty
+    alive: bool
+    exitReported: bool
+}
+
+type LinuxClient = record {
+    id: plat_types.ClientId
+    fd: i32
+    isControl: bool
+    open: bool
+}
+
+type LinuxShm = record {
+    id: plat_types.ShmId
+    addr: ptr
+    len: int
+    mapped: bool
+}
+
+pub type PlatHost = record {
+    epfd: i32
+    wakeFd: i32
+    listenFd: i32
+    ctrlListenFd: i32
+    socketPath: str
+    controlSocket: str
+    windows: []LinuxWindow
+    ptys: []LinuxPty
+    clients: []LinuxClient
+    shms: []LinuxShm
+    cursors: []ptr
+    lastCursorId: int
+    evMem: ffi.Mem
+    epollBuf: ffi.Mem
+    epEvMem: ffi.Mem
+    drainMem: ffi.Mem
+    rectMem: ffi.Mem
+    ptrCheckMem: ffi.Mem
+    sdlReady: bool
+}
+
+pub type PlatInit = record {
+    pub host: PlatHost
+    pub metrics: plat_types.SurfaceMetrics
+}
+
+fn epollAdd(epfd: i32, evMem: &ffi.Mem, fd: i32, tag: int, idx: int) {
+    let p = evMem.ptr()
+    ffi.pokeI32(p, 0, EPOLLIN)
+    ffi.pokeI32(p, 1, i32(idx))
+    ffi.pokeI32(p, 2, i32(tag))
+    let _ = epollCtl(epfd, EPOLL_CTL_ADD, fd, p)
+}
+
+fn epollDel(epfd: i32, fd: i32) {
+    let _ = epollCtl(epfd, EPOLL_CTL_DEL, fd, nullPtr())
+}
+
+fn bindUnixListener(path: &str): Result[i32, str] {
+    if len(path) == 0 { return Ok(i32(-1)) }
+    if len(path) >= 107 { return Err("socket path too long: " + path) }
+    let fd = cSocket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+    if fd < 0 { return Err("socket: " + errors.osError(cErrno())) }
+    let _u0 = cUnlink(path)
+    var addr = ffi.alloc(110)
+    let p = addr.ptr()
+    ffi.poke(p, 0, byte(AF_UNIX & 0xFF))
+    ffi.poke(p, 1, byte((AF_UNIX >> 8) & 0xFF))
+    let pb = strToBytes(path)
+    for i in 0..len(pb) {
+        ffi.poke(p, 2 + i, pb[i])
+    }
+    ffi.poke(p, 2 + len(pb), byte(0))
+    let addrlen = i32(2 + len(pb) + 1)
+    if cBind(fd, p, addrlen) != 0 {
+        let e = cErrno()
+        let _c1 = cClose(fd)
+        return Err("bind(" + path + "): " + errors.osError(e))
+    }
+    if cListen(fd, 64) != 0 {
+        let e = cErrno()
+        let _c2 = cClose(fd)
+        return Err("listen(" + path + "): " + errors.osError(e))
+    }
+    return Ok(fd)
+}
+
+fn queryMetrics(win: ptr, winId: plat_types.WindowId): plat_types.SurfaceMetrics {
+    var pxW: []i32 = [0]
+    var pxH: []i32 = [0]
+    var ptW: []i32 = [0]
+    var ptH: []i32 = [0]
+    SDL_GetWindowSizeInPixels(win, mut &pxW, mut &pxH)
+    SDL_GetWindowSize(win, mut &ptW, mut &ptH)
+    let wp = max(1, int(pxW[0]))
+    let hp = max(1, int(pxH[0]))
+    let wt = max(1, int(ptW[0]))
+    let ht = max(1, int(ptH[0]))
+    let sq = u32(int(float(wp) * 65536.0f / float(wt)))
+    return plat_types.SurfaceMetrics{
+        winId: winId,
+        widthPx: int(pxW[0]),
+        heightPx: int(pxH[0]),
+        widthPt: int(ptW[0]),
+        heightPt: int(ptH[0]),
+        scaleQ16: sq,
+        darkMode: true
+    }
+}
+
+pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
+    if !SDL_Init(SDL_INIT_VIDEO) {
+        return Err("SDL_Init: " + SDL_GetError())
+    }
+    let wPt = if cfg.widthPt > 0 { cfg.widthPt } else { 960 }
+    let hPt = if cfg.heightPt > 0 { cfg.heightPt } else { 640 }
+    let flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+    let win = SDL_CreateWindow(&cfg.title, i32(wPt), i32(hPt), flags)
+    if isNull(win) {
+        let e = SDL_GetError()
+        SDL_Quit()
+        return Err("SDL_CreateWindow: " + e)
+    }
+    SDL_ShowWindow(win)
+    SDL_StartTextInput(win)
+
+    let epfd = epollCreate1(EPOLL_CLOEXEC)
+    if epfd < 0 {
+        let e = cErrno()
+        SDL_DestroyWindow(win)
+        SDL_Quit()
+        return Err("epoll_create1: " + errors.osError(e))
+    }
+    let wakeFd = eventfd(0, 0x800 | 0x80000)
+    if wakeFd < 0 {
+        let e = cErrno()
+        let _c0 = cClose(epfd)
+        SDL_DestroyWindow(win)
+        SDL_Quit()
+        return Err("eventfd: " + errors.osError(e))
+    }
+
+    var listenFd: i32 = -1
+    match bindUnixListener(&cfg.socketPath) {
+        Ok(fd) { listenFd = fd }
+        Err(msg) {
+            let _c1 = cClose(wakeFd)
+            let _c2 = cClose(epfd)
+            SDL_DestroyWindow(win)
+            SDL_Quit()
+            return Err(msg)
+        }
+    }
+    var ctrlFd: i32 = -1
+    match bindUnixListener(&cfg.controlSocket) {
+        Ok(fd) { ctrlFd = fd }
+        Err(msg) {
+            if listenFd >= 0 { let _c3 = cClose(listenFd) }
+            let _c4 = cClose(wakeFd)
+            let _c5 = cClose(epfd)
+            SDL_DestroyWindow(win)
+            SDL_Quit()
+            return Err(msg)
+        }
+    }
+
+    let epEvMem = ffi.alloc(12)
+    epollAdd(epfd, &epEvMem, wakeFd, TAG_WAKE, 0)
+    if listenFd >= 0 { epollAdd(epfd, &epEvMem, listenFd, TAG_LISTEN, 0) }
+    if ctrlFd >= 0 { epollAdd(epfd, &epEvMem, ctrlFd, TAG_CTRL_LISTEN, 0) }
+
+    gWakeFd = wakeFd
+    SDL_AddEventWatch(onSdlEvent, nullPtr())
+
+    let m = queryMetrics(win, u32(0))
+    let sdlId = SDL_GetWindowID(win)
+    var wins: []LinuxWindow = []
+    append(mut &wins, LinuxWindow{
+        id: u32(0), sdlWin: win, sdlId: sdlId, metrics: m, open: true
+    })
+
+    let host = PlatHost{
+        epfd: epfd,
+        wakeFd: wakeFd,
+        listenFd: listenFd,
+        ctrlListenFd: ctrlFd,
+        socketPath: cfg.socketPath.clone(),
+        controlSocket: cfg.controlSocket.clone(),
+        windows: wins,
+        ptys: [],
+        clients: [],
+        shms: [],
+        cursors: array(12, nullPtr()),
+        lastCursorId: -1,
+        evMem: ffi.alloc(128),
+        epollBuf: ffi.alloc(12 * 64),
+        epEvMem: epEvMem,
+        drainMem: ffi.alloc(8),
+        rectMem: ffi.alloc(16),
+        ptrCheckMem: ffi.alloc(8),
+        sdlReady: true
+    }
+    return Ok(PlatInit{host: host, metrics: m})
+}
+
+pub fn plat_shutdown(host: mut &PlatHost) {
+    gWakeFd = -1
+    for i in 0..len(host.ptys) {
+        if host.ptys[i].alive {
+            let p = mut &host.ptys[i].pty
+            p.terminate()
+            host.ptys[i].alive = false
+        }
+    }
+    for i in 0..len(host.clients) {
+        if host.clients[i].open && host.clients[i].fd >= 0 {
+            let _ = cClose(host.clients[i].fd)
+            host.clients[i].open = false
+        }
+    }
+    for i in 0..len(host.shms) {
+        if host.shms[i].mapped {
+            let _ = cMunmap(host.shms[i].addr, host.shms[i].len)
+            host.shms[i].mapped = false
+        }
+    }
+    for i in 0..len(host.cursors) {
+        if !isNull(host.cursors[i]) {
+            SDL_DestroyCursor(host.cursors[i])
+            host.cursors[i] = nullPtr()
+        }
+    }
+    if host.listenFd >= 0 {
+        let _c1 = cClose(host.listenFd)
+        if len(host.socketPath) > 0 { let _u1 = cUnlink(&host.socketPath) }
+        host.listenFd = -1
+    }
+    if host.ctrlListenFd >= 0 {
+        let _c2 = cClose(host.ctrlListenFd)
+        if len(host.controlSocket) > 0 { let _u2 = cUnlink(&host.controlSocket) }
+        host.ctrlListenFd = -1
+    }
+    if host.wakeFd >= 0 { let _c3 = cClose(host.wakeFd); host.wakeFd = -1 }
+    if host.epfd >= 0 { let _c4 = cClose(host.epfd); host.epfd = -1 }
+    for i in 0..len(host.windows) {
+        if host.windows[i].open && !isNull(host.windows[i].sdlWin) {
+            SDL_DestroyWindow(host.windows[i].sdlWin)
+            host.windows[i].open = false
+        }
+    }
+    if host.sdlReady {
+        SDL_Quit()
+        host.sdlReady = false
+    }
+}
+
+pub fn plat_open_window(host: mut &PlatHost, winId: plat_types.WindowId, title: &str,
+                        wPt: int, hPt: int): Result[plat_types.SurfaceMetrics, str] {
+    let flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+    let win = SDL_CreateWindow(title, i32(max(1, wPt)), i32(max(1, hPt)), flags)
+    if isNull(win) { return Err("SDL_CreateWindow: " + SDL_GetError()) }
+    SDL_ShowWindow(win)
+    SDL_StartTextInput(win)
+    let m = queryMetrics(win, winId)
+    let sdlId = SDL_GetWindowID(win)
+    while len(host.windows) <= int(winId) {
+        append(mut &host.windows, LinuxWindow{
+            id: u32(len(host.windows)), sdlWin: nullPtr(), sdlId: u32(0),
+            metrics: m, open: false
+        })
+    }
+    host.windows[int(winId)] = LinuxWindow{
+        id: winId, sdlWin: win, sdlId: sdlId, metrics: m, open: true
+    }
+    return Ok(m)
+}
+
+pub fn plat_close_window(host: mut &PlatHost, winId: plat_types.WindowId) {
+    let idx = int(winId)
+    if idx >= 0 && idx < len(host.windows) && host.windows[idx].open {
+        if !isNull(host.windows[idx].sdlWin) {
+            SDL_DestroyWindow(host.windows[idx].sdlWin)
+        }
+        host.windows[idx].sdlWin = nullPtr()
+        host.windows[idx].open = false
+    }
+}
+
+pub fn plat_window_handle(host: &PlatHost, winId: plat_types.WindowId): ptr {
+    let idx = int(winId)
+    if idx >= 0 && idx < len(host.windows) && host.windows[idx].open {
+        return host.windows[idx].sdlWin
+    }
+    return nullPtr()
+}
+
+pub fn plat_set_window_title(host: mut &PlatHost, winId: plat_types.WindowId, title: &str) {
+    let idx = int(winId)
+    if idx >= 0 && idx < len(host.windows) && host.windows[idx].open {
+        SDL_SetWindowTitle(host.windows[idx].sdlWin, title)
+    }
+}
+
+pub fn plat_raise_window(host: &PlatHost, winId: plat_types.WindowId) {
+    let idx = int(winId)
+    if idx >= 0 && idx < len(host.windows) && host.windows[idx].open {
+        SDL_RaiseWindow(host.windows[idx].sdlWin)
+    }
+}
+
+pub fn plat_window_metrics(host: &PlatHost, winId: plat_types.WindowId): plat_types.SurfaceMetrics {
+    let idx = int(winId)
+    if idx >= 0 && idx < len(host.windows) && host.windows[idx].open {
+        return host.windows[idx].metrics
+    }
+    return plat_types.SurfaceMetrics{
+        winId: winId, widthPx: 0, heightPx: 0, widthPt: 0, heightPt: 0,
+        scaleQ16: u32(65536), darkMode: true
+    }
+}
+
+pub fn plat_cell_metrics_hint(host: &PlatHost): []int { return [] }
+
+fn findWinBySdlId(host: &PlatHost, sdlId: u32): int {
+    for i in 0..len(host.windows) {
+        if host.windows[i].open && host.windows[i].sdlId == sdlId { return i }
+    }
+    return 0
+}
+
+fn pushScratchText(textScratch: mut &[]byte, s: &str): u32 {
+    let off = len(textScratch)
+    let bs = strToBytes(s)
+    let n = min(4095, len(bs))
+    for i in 0..n { append(textScratch, bs[i]) }
+    return u32((off << 12) | n)
+}
+
+fn drainSdlEvents(host: mut &PlatHost, outEvents: mut &[]plat_types.PlatformEvent,
+                  textScratch: mut &[]byte) {
+    let evp = host.evMem.ptr()
+    while SDL_PollEvent(evp) {
+        let ty = int(ffi.peekI32(evp, 0))
+        if ty == SDL_EVENT_QUIT {
+            append(outEvents, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.Quit, id: u32(0), a: 0, b: 0, c: u32(0)
+            })
+        } else if ty == SDL_EVENT_WINDOW_CLOSE_REQUESTED {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            append(outEvents, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.WindowCloseReq, id: u32(wid), a: 0, b: 0, c: u32(0)
+            })
+        } else if ty == SDL_EVENT_WINDOW_FOCUS_GAINED || ty == SDL_EVENT_WINDOW_FOCUS_LOST {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            let gained = if ty == SDL_EVENT_WINDOW_FOCUS_GAINED { 1 } else { 0 }
+            append(outEvents, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.WindowFocus, id: u32(wid), a: i32(gained), b: 0, c: u32(0)
+            })
+        } else if ty == SDL_EVENT_WINDOW_RESIZED || ty == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                  ty == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            if wid >= 0 && wid < len(host.windows) && host.windows[wid].open {
+                let m = queryMetrics(host.windows[wid].sdlWin, u32(wid))
+                host.windows[wid].metrics = m
+                append(outEvents, plat_types.PlatformEvent{
+                    kind: plat_types.PlatformEventKind.WindowResized, id: u32(wid),
+                    a: i32(m.widthPx), b: i32(m.heightPx), c: m.scaleQ16
+                })
+            }
+        } else if ty == SDL_EVENT_TEXT_INPUT {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            let tp = ffi.peekPtr(evp, 3)
+            if !isNull(tp) {
+                let txt = strFromC(tp)
+                if len(txt) > 0 {
+                    let packed = pushScratchText(textScratch, &txt)
+                    let mods = SDL_GetModState() & 0xFFFF
+                    append(outEvents, plat_types.PlatformEvent{
+                        kind: plat_types.PlatformEventKind.ImeCommit, id: u32(wid),
+                        a: i32(mods), b: 0, c: packed
+                    })
+                }
+            }
+        } else if ty == SDL_EVENT_TEXT_EDITING {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            let tp = ffi.peekPtr(evp, 3)
+            let start = ffi.peekI32(evp, 8)
+            if !isNull(tp) {
+                let txt = strFromC(tp)
+                let packed = pushScratchText(textScratch, &txt)
+                append(outEvents, plat_types.PlatformEvent{
+                    kind: plat_types.PlatformEventKind.ImePreedit, id: u32(wid),
+                    a: start, b: 0, c: packed
+                })
+            }
+        } else if ty == SDL_EVENT_KEY_DOWN || ty == SDL_EVENT_KEY_UP {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            let scancode = ffi.peekI32(evp, 6)
+            let key = ffi.peekI32(evp, 7)
+            let mods = int(ffi.peekI32(evp, 8)) & 0xFFFF
+            let down = ty == SDL_EVENT_KEY_DOWN
+            let rep = int(ffi.peek(evp, 37)) != 0
+            let action = if !down { 3 } else if rep { 2 } else { 1 }
+            append(outEvents, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.Key, id: u32(wid),
+                a: key, b: scancode, c: u32((action << 16) | mods)
+            })
+        } else if ty == SDL_EVENT_MOUSE_MOTION {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            let mx = int(math.fromBits32(ffi.peekI32(evp, 7)))
+            let my = int(math.fromBits32(ffi.peekI32(evp, 8)))
+            var sx = 1.0f
+            var sy = 1.0f
+            if wid >= 0 && wid < len(host.windows) {
+                let m = host.windows[wid].metrics
+                if m.widthPt > 0 && m.heightPt > 0 {
+                    sx = float(m.widthPx) / float(m.widthPt)
+                    sy = float(m.heightPx) / float(m.heightPt)
+                }
+            }
+            append(outEvents, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.PointerMove, id: u32(wid),
+                a: i32(float(mx) * sx), b: i32(float(my) * sy), c: SDL_GetModState() & 0xFFFF
+            })
+        } else if ty == SDL_EVENT_MOUSE_BUTTON_DOWN || ty == SDL_EVENT_MOUSE_BUTTON_UP {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            let btn = int(ffi.peek(evp, 24))
+            let down = int(ffi.peek(evp, 25)) != 0
+            let clicks = int(ffi.peek(evp, 26))
+            let mx = int(math.fromBits32(ffi.peekI32(evp, 7)))
+            let my = int(math.fromBits32(ffi.peekI32(evp, 8)))
+            var sx = 1.0f
+            var sy = 1.0f
+            if wid >= 0 && wid < len(host.windows) {
+                let m = host.windows[wid].metrics
+                if m.widthPt > 0 && m.heightPt > 0 {
+                    sx = float(m.widthPx) / float(m.widthPt)
+                    sy = float(m.heightPx) / float(m.heightPt)
+                }
+            }
+            let pxx = int(float(mx) * sx)
+            let pxy = int(float(my) * sy)
+            append(outEvents, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.PointerMove, id: u32(wid),
+                a: i32(pxx), b: i32(pxy), c: SDL_GetModState() & 0xFFFF
+            })
+            let mods = int(SDL_GetModState()) & 0xFFFF
+            let cval = u32(((clicks & 0xFF) << 16) | mods)
+            append(outEvents, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.PointerButton, id: u32(wid),
+                a: i32(btn), b: i32(if down { 1 } else { 0 }), c: cval
+            })
+        } else if ty == SDL_EVENT_MOUSE_WHEEL {
+            let wid = findWinBySdlId(host, u32(ffi.peekI32(evp, 4)))
+            var dx = int(ffi.peekI32(evp, 11))
+            var dy = int(ffi.peekI32(evp, 12))
+            if dx == 0 {
+                let fx = math.fromBits32(ffi.peekI32(evp, 6))
+                if fx > 0.0f { dx = 1 } else if fx < 0.0f { dx = -1 }
+            }
+            if dy == 0 {
+                let fy = math.fromBits32(ffi.peekI32(evp, 7))
+                if fy > 0.0f { dy = 1 } else if fy < 0.0f { dy = -1 }
+            }
+            append(outEvents, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.PointerScroll, id: u32(wid),
+                a: i32(dx * 65536), b: i32(dy * 65536), c: SDL_GetModState() & 0xFFFF
+            })
+        }
+    }
+}
+
+fn acceptClients(host: mut &PlatHost, listenFd: i32, isCtrl: bool,
+                 outEvents: mut &[]plat_types.PlatformEvent) {
+    while true {
+        let cfd = cAccept4(listenFd, nullPtr(), nullPtr(), SOCK_NONBLOCK | SOCK_CLOEXEC)
+        if cfd < 0 { break }
+        let cid = u32(len(host.clients))
+        append(mut &host.clients, LinuxClient{id: cid, fd: cfd, isControl: isCtrl, open: true})
+        epollAdd(host.epfd, &host.epEvMem, cfd, TAG_CLIENT, int(cid))
+        append(outEvents, plat_types.PlatformEvent{
+            kind: plat_types.PlatformEventKind.ClientConnected,
+            id: cid, a: i32(if isCtrl { 1 } else { 0 }), b: 0, c: u32(0)
+        })
+    }
+}
+
+pub fn plat_poll(host: mut &PlatHost, timeoutMs: int, outEvents: mut &[]plat_types.PlatformEvent,
+                 textScratch: mut &[]byte): int {
+    outEvents = []
+    textScratch = []
+    SDL_PumpEvents()
+    drainSdlEvents(host, outEvents, textScratch)
+
+    // Check window pixel resize (e.g. compositor-driven without event)
+    for i in 0..len(host.windows) {
+        if host.windows[i].open {
+            let cur = queryMetrics(host.windows[i].sdlWin, host.windows[i].id)
+            let prev = host.windows[i].metrics
+            if cur.widthPx != prev.widthPx || cur.heightPx != prev.heightPx || cur.scaleQ16 != prev.scaleQ16 {
+                host.windows[i].metrics = cur
+                append(outEvents, plat_types.PlatformEvent{
+                    kind: plat_types.PlatformEventKind.WindowResized, id: u32(host.windows[i].id),
+                    a: i32(cur.widthPx), b: i32(cur.heightPx), c: cur.scaleQ16
+                })
+            }
+        }
+    }
+
+    let waitMs = if len(outEvents) > 0 { 0 } else { timeoutMs }
+    let epBuf = host.epollBuf.ptr()
+    let nReady = int(epollWait(host.epfd, epBuf, 64, i32(waitMs)))
+    for i in 0..max(0, nReady) {
+        let evMask = int(ffi.peekI32(epBuf, i * 3))
+        let idx = int(ffi.peekI32(epBuf, i * 3 + 1))
+        let tag = int(ffi.peekI32(epBuf, i * 3 + 2))
+        if tag == TAG_WAKE {
+            while eventfdRead(host.wakeFd, host.drainMem.ptr()) > 0 { }
+            SDL_PumpEvents()
+            drainSdlEvents(host, outEvents, textScratch)
+        } else if tag == TAG_LISTEN {
+            acceptClients(host, host.listenFd, false, outEvents)
+        } else if tag == TAG_CTRL_LISTEN {
+            acceptClients(host, host.ctrlListenFd, true, outEvents)
+        } else if tag == TAG_CLIENT {
+            if idx >= 0 && idx < len(host.clients) && host.clients[idx].open {
+                if (evMask & int(EPOLLIN)) != 0 {
+                    append(outEvents, plat_types.PlatformEvent{
+                        kind: plat_types.PlatformEventKind.ClientReadable, id: u32(idx),
+                        a: 0, b: 0, c: u32(0)
+                    })
+                } else if (evMask & (int(EPOLLERR) | int(EPOLLHUP))) != 0 {
+                    append(outEvents, plat_types.PlatformEvent{
+                        kind: plat_types.PlatformEventKind.ClientClosed, id: u32(idx),
+                        a: 0, b: 0, c: u32(0)
+                    })
+                }
+            }
+        } else if tag == TAG_PTY {
+            if idx >= 0 && idx < len(host.ptys) && host.ptys[idx].alive {
+                if (evMask & int(EPOLLIN)) != 0 {
+                    append(outEvents, plat_types.PlatformEvent{
+                        kind: plat_types.PlatformEventKind.PtyReadable, id: u32(idx),
+                        a: 0, b: 0, c: u32(0)
+                    })
+                }
+                if (evMask & (int(EPOLLERR) | int(EPOLLHUP))) != 0 {
+                    let exited = host.ptys[idx].pty.pollExited()
+                    if exited && !host.ptys[idx].exitReported {
+                        host.ptys[idx].exitReported = true
+                        host.ptys[idx].alive = false
+                        epollDel(host.epfd, i32(host.ptys[idx].pty.master))
+                        append(outEvents, plat_types.PlatformEvent{
+                            kind: plat_types.PlatformEventKind.PtyExited, id: u32(idx),
+                            a: i32(host.ptys[idx].pty.status), b: 0, c: u32(0)
+                        })
+                    } else if (evMask & int(EPOLLIN)) == 0 {
+                        // Slave closed; trigger read so host drains EOF cleanly
+                        append(outEvents, plat_types.PlatformEvent{
+                            kind: plat_types.PlatformEventKind.PtyReadable, id: u32(idx),
+                            a: 0, b: 0, c: u32(0)
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Reap any PTY child that exited silently
+    for i in 0..len(host.ptys) {
+        if host.ptys[i].alive && !host.ptys[i].exitReported {
+            if host.ptys[i].pty.pollExited() {
+                host.ptys[i].exitReported = true
+                host.ptys[i].alive = false
+                if host.ptys[i].pty.master >= 0 {
+                    epollDel(host.epfd, i32(host.ptys[i].pty.master))
+                }
+                append(outEvents, plat_types.PlatformEvent{
+                    kind: plat_types.PlatformEventKind.PtyExited, id: u32(i),
+                    a: i32(host.ptys[i].pty.status), b: 0, c: u32(0)
+                })
+            }
+        }
+    }
+
+    return len(outEvents)
+}
+
+pub fn plat_wake(host: mut &PlatHost) {
+    if host.wakeFd >= 0 { let _ = eventfdWrite(host.wakeFd, u64(1)) }
+}
+
+pub fn plat_vk_instance_extensions(host: &PlatHost): []str {
+    var cnt: []u32 = [u32(0)]
+    let p = SDL_Vulkan_GetInstanceExtensions(mut &cnt)
+    if isNull(p) { return [] }
+    var out: []str = []
+    for i in 0..int(cnt[0]) {
+        let sp = ffi.peekPtr(p, i)
+        if !isNull(sp) { append(mut &out, strFromC(sp)) }
+    }
+    return out
+}
+
+pub fn plat_vk_create_surface(host: &PlatHost, winId: plat_types.WindowId, instance: ptr): Result[ptr, str] {
+    let idx = int(winId)
+    if idx < 0 || idx >= len(host.windows) || !host.windows[idx].open {
+        return Err("invalid window id")
+    }
+    var surf: []ptr = [nullPtr()]
+    if !SDL_Vulkan_CreateSurface(host.windows[idx].sdlWin, instance, nullPtr(), mut &surf) {
+        return Err("SDL_Vulkan_CreateSurface: " + SDL_GetError())
+    }
+    return Ok(surf[0])
+}
+
+pub fn plat_client_read(host: mut &PlatHost, id: plat_types.ClientId,
+                        dst: mut &[byte]): plat_types.IoResult {
+    let idx = int(id)
+    if idx < 0 || idx >= len(host.clients) || !host.clients[idx].open {
+        return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Closed}
+    }
+    let n = sysRead(int(host.clients[idx].fd), dst, len(dst))
+    if n > 0 { return plat_types.IoResult{n: n, status: plat_types.IoStatus.Ok} }
+    if n == 0 { return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Closed} }
+    let e = -n
+    if e == EAGAIN || e == EINTR { return plat_types.IoResult{n: 0, status: plat_types.IoStatus.WouldBlock} }
+    return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Error}
+}
+
+pub fn plat_client_write(host: mut &PlatHost, id: plat_types.ClientId,
+                         src: &[byte]): plat_types.IoResult {
+    let idx = int(id)
+    if idx < 0 || idx >= len(host.clients) || !host.clients[idx].open {
+        return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Closed}
+    }
+    let n = sysWrite(int(host.clients[idx].fd), src, len(src))
+    if n >= 0 { return plat_types.IoResult{n: n, status: plat_types.IoStatus.Ok} }
+    let e = -n
+    if e == EAGAIN || e == EINTR { return plat_types.IoResult{n: 0, status: plat_types.IoStatus.WouldBlock} }
+    return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Error}
+}
+
+pub fn plat_client_close(host: mut &PlatHost, id: plat_types.ClientId) {
+    let idx = int(id)
+    if idx >= 0 && idx < len(host.clients) && host.clients[idx].open {
+        epollDel(host.epfd, host.clients[idx].fd)
+        let _ = cClose(host.clients[idx].fd)
+        host.clients[idx].fd = -1
+        host.clients[idx].open = false
+    }
+}
+
+pub fn plat_shm_map_readonly(host: mut &PlatHost, tokenName: &str,
+                             expectedLen: int): Result[plat_types.ShmMapping, str] {
+    if expectedLen <= 0 { return Err("invalid shm length") }
+    let name = if strings.startsWith(tokenName, "/") { tokenName.clone() } else { "/" + tokenName }
+    let fd = shmOpen(&name, O_RDONLY, 0)
+    if fd < 0 { return Err("shm_open: " + errors.osError(cErrno())) }
+    var st = ffi.alloc(144)
+    if cFstat(fd, st.ptr()) != 0 {
+        let e = cErrno()
+        let _c1 = cClose(fd)
+        return Err("fstat: " + errors.osError(e))
+    }
+    let lo = int(ffi.peekI32(st.ptr(), 12)) & 0xFFFFFFFF
+    let hi = int(ffi.peekI32(st.ptr(), 13))
+    let fsize = (hi << 32) | lo
+    if fsize < expectedLen {
+        let _c2 = cClose(fd)
+        return Err("shm size smaller than expected")
+    }
+    let addr = cMmap(nullPtr(), expectedLen, PROT_READ, MAP_SHARED, fd, 0)
+    let me = cErrno()
+    let _c3 = cClose(fd)
+    let _u1 = shmUnlink(&name)
+    ffi.pokePtr(host.ptrCheckMem.ptr(), 0, addr)
+    let isMapFailed = ffi.peekI32(host.ptrCheckMem.ptr(), 0) == -1 &&
+                      ffi.peekI32(host.ptrCheckMem.ptr(), 1) == -1
+    if isNull(addr) || isMapFailed {
+        return Err("mmap: " + errors.osError(me))
+    }
+    let id = u32(len(host.shms))
+    append(mut &host.shms, LinuxShm{id: id, addr: addr, len: expectedLen, mapped: true})
+    return Ok(plat_types.ShmMapping{id: id, ptr: addr, len: expectedLen})
+}
+
+pub fn plat_shm_unmap(host: mut &PlatHost, id: plat_types.ShmId) {
+    let idx = int(id)
+    if idx >= 0 && idx < len(host.shms) && host.shms[idx].mapped {
+        let _ = cMunmap(host.shms[idx].addr, host.shms[idx].len)
+        host.shms[idx].addr = nullPtr()
+        host.shms[idx].mapped = false
+    }
+}
+
+pub fn plat_pty_spawn(host: mut &PlatHost, spec: plat_types.PtySpec): Result[plat_types.PtyId, str] {
+    var p = match lexterm_pty.spawn(&spec.shell, spec.argv.clone(), spec.cols, spec.rows) {
+        Ok(v) { v }
+        Err(e) { return Err(e) }
+    }
+    p.resizePixels(spec.cols, spec.rows, spec.pxW, spec.pxH)
+    let masterFd = i32(p.master)
+    let id = u32(len(host.ptys))
+    append(mut &host.ptys, LinuxPty{id: id, pty: p, alive: true, exitReported: false})
+    epollAdd(host.epfd, &host.epEvMem, masterFd, TAG_PTY, int(id))
+    return Ok(id)
+}
+
+pub fn plat_pty_read(host: mut &PlatHost, id: plat_types.PtyId,
+                     dst: mut &[byte]): plat_types.IoResult {
+    let idx = int(id)
+    if idx < 0 || idx >= len(host.ptys) || !host.ptys[idx].alive {
+        return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Closed}
+    }
+    let n = host.ptys[idx].pty.read(dst)
+    if n > 0 { return plat_types.IoResult{n: n, status: plat_types.IoStatus.Ok} }
+    if n == 0 { return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Closed} }
+    return plat_types.IoResult{n: 0, status: plat_types.IoStatus.WouldBlock}
+}
+
+pub fn plat_pty_write(host: mut &PlatHost, id: plat_types.PtyId,
+                      src: &[byte]): plat_types.IoResult {
+    let idx = int(id)
+    if idx < 0 || idx >= len(host.ptys) || !host.ptys[idx].alive {
+        return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Closed}
+    }
+    let n = host.ptys[idx].pty.write(src)
+    if n >= 0 { return plat_types.IoResult{n: n, status: plat_types.IoStatus.Ok} }
+    return plat_types.IoResult{n: 0, status: plat_types.IoStatus.WouldBlock}
+}
+
+pub fn plat_pty_write_hidden(host: mut &PlatHost, id: plat_types.PtyId,
+                             src: &[byte]): plat_types.IoResult {
+    let idx = int(id)
+    if idx < 0 || idx >= len(host.ptys) || !host.ptys[idx].alive {
+        return plat_types.IoResult{n: 0, status: plat_types.IoStatus.Closed}
+    }
+    let n = host.ptys[idx].pty.writeHidden(src)
+    if n >= 0 { return plat_types.IoResult{n: n, status: plat_types.IoStatus.Ok} }
+    return plat_types.IoResult{n: 0, status: plat_types.IoStatus.WouldBlock}
+}
+
+pub fn plat_pty_resize(host: mut &PlatHost, id: plat_types.PtyId,
+                       cols: int, rows: int, pxW: int, pxH: int) {
+    let idx = int(id)
+    if idx >= 0 && idx < len(host.ptys) && host.ptys[idx].alive {
+        host.ptys[idx].pty.resizePixels(cols, rows, pxW, pxH)
+    }
+}
+
+pub fn plat_pty_kill(host: mut &PlatHost, id: plat_types.PtyId) {
+    let idx = int(id)
+    if idx >= 0 && idx < len(host.ptys) {
+        if host.ptys[idx].pty.master >= 0 {
+            epollDel(host.epfd, i32(host.ptys[idx].pty.master))
+        }
+        host.ptys[idx].pty.terminate()
+        host.ptys[idx].alive = false
+    }
+}
+
+fn cursorShapeId(s: plat_types.CursorShape): int {
+    return match s {
+        plat_types.CursorShape.Default { 0 }
+        plat_types.CursorShape.Text { 1 }
+        plat_types.CursorShape.Wait { 2 }
+        plat_types.CursorShape.Crosshair { 3 }
+        plat_types.CursorShape.Progress { 4 }
+        plat_types.CursorShape.ResizeNWSE { 5 }
+        plat_types.CursorShape.ResizeNESW { 6 }
+        plat_types.CursorShape.ResizeEW { 7 }
+        plat_types.CursorShape.ResizeNS { 8 }
+        plat_types.CursorShape.Grabbing { 9 }
+        plat_types.CursorShape.NotAllowed { 10 }
+        plat_types.CursorShape.Pointer { 11 }
+    }
+}
+
+pub fn plat_set_cursor(host: mut &PlatHost, winId: plat_types.WindowId, shape: plat_types.CursorShape) {
+    let id = cursorShapeId(shape)
+    if id == host.lastCursorId { return }
+    host.lastCursorId = id
+    if isNull(host.cursors[id]) {
+        host.cursors[id] = SDL_CreateSystemCursor(i32(id))
+    }
+    if !isNull(host.cursors[id]) {
+        let _ = SDL_SetCursor(host.cursors[id])
+    }
+}
+
+pub fn plat_set_ime_rect(host: mut &PlatHost, winId: plat_types.WindowId,
+                         xPx: int, yPx: int, wPx: int, hPx: int) {
+    let idx = int(winId)
+    if idx < 0 || idx >= len(host.windows) || !host.windows[idx].open { return }
+    let m = host.windows[idx].metrics
+    var sx = 1.0f
+    var sy = 1.0f
+    if m.widthPx > 0 && m.widthPt > 0 { sx = float(m.widthPt) / float(m.widthPx) }
+    if m.heightPx > 0 && m.heightPt > 0 { sy = float(m.heightPt) / float(m.heightPx) }
+    let rp = host.rectMem.ptr()
+    ffi.pokeI32(rp, 0, i32(float(xPx) * sx))
+    ffi.pokeI32(rp, 1, i32(float(yPx) * sy))
+    ffi.pokeI32(rp, 2, i32(max(1, int(float(wPx) * sx))))
+    ffi.pokeI32(rp, 3, i32(max(1, int(float(hPx) * sy))))
+    let _ = SDL_SetTextInputArea(host.windows[idx].sdlWin, rp, 0)
+}
+
+pub fn plat_clipboard_get(host: &PlatHost, primary: bool): str {
+    let raw = if primary { SDL_GetPrimarySelectionText() } else { SDL_GetClipboardText() }
+    if isNull(raw) { return "" }
+    let s = strFromC(raw)
+    SDL_free(raw)
+    return s
+}
+
+pub fn plat_clipboard_set(host: mut &PlatHost, utf8: &str, primary: bool) {
+    if primary { let _ = SDL_SetPrimarySelectionText(utf8) }
+    else { let _ = SDL_SetClipboardText(utf8) }
+}
+
+pub fn plat_open_url(host: &PlatHost, url: &str): bool {
+    return SDL_OpenURL(url)
+}

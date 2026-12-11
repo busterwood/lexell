@@ -1,0 +1,162 @@
+// phase1_grid_headless: Headless Phase-1 verification test.
+// Boots GridState via platform_headless.lxl (zero display connection, zero SDL/X11/Wayland),
+// feeds ANSI SGR colors + cursor jumps + Kitty graphics APC escape sequences through
+// plat_poll / plat_pty_read, and asserts exact cell/image state in < 1 ms.
+
+import "base64"
+import "strings"
+import "time"
+import "../host/plat_types"
+import "../host/platform_headless"
+import "../host/grid_vt"
+
+fn fail(msg: str): never {
+    eprintln("FAIL: " + msg)
+    panic(msg)
+}
+
+fn assertEqInt(label: &str, got: int, want: int) {
+    if got != want {
+        fail(label + ": got " + got.toStr() + ", want " + want.toStr())
+    }
+}
+
+fn assertEqStr(label: &str, got: &str, want: &str) {
+    if got != want {
+        fail(label + ": got [" + got + "], want [" + want + "]")
+    }
+}
+
+fn main() {
+    let cfg = plat_types.WindowConfig{
+        title: "headless-test",
+        widthPt: 640,
+        heightPt: 384,
+        appId: "lexui-headless-test",
+        socketPath: "",
+        controlSocket: "",
+        headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail("plat_init: " + e) }
+    }
+    let metrics = initRes.metrics
+    var host = initRes.host
+    let hint = platform_headless.plat_cell_metrics_hint(&host)
+    assertEqInt("hint len", len(hint), 2)
+    assertEqInt("cellW", hint[0], 8)
+    assertEqInt("cellH", hint[1], 16)
+
+    let cols = metrics.widthPx / hint[0]
+    let rows = metrics.heightPx / hint[1]
+    assertEqInt("cols", cols, 80)
+    assertEqInt("rows", rows, 24)
+
+    let spec = plat_types.PtySpec{
+        shell: "/bin/sh", argv: [], cwd: "",
+        cols: cols, rows: rows, pxW: cols * hint[0], pxH: rows * hint[1]
+    }
+    let pty = match platform_headless.plat_pty_spawn(mut &host, spec) {
+        Ok(id) { id }
+        Err(e) { fail("plat_pty_spawn: " + e) }
+    }
+
+    let emptyPal: []int = []
+    var gs = grid_vt.newGridState(cols, rows, hint[0], hint[1], 1000,
+                                  0xcdd6f4, 0x1e1e2e, 0xf5e0dc, &emptyPal)
+
+    // 2x2 RGBA test image (16 bytes -> base64)
+    let px: []byte = [
+        255, 0, 0, 255,   0, 255, 0, 255,
+        0, 0, 255, 255,   255, 255, 0, 255
+    ]
+    let pxStr = strFromBytes(&px)
+    let b64 = base64.encode(&pxStr)
+
+    // Stream:
+    // 1. ANSI SGR 31;42 'R', reset, SGR 38;2;12;34;56 'T'
+    // 2. Cursor jump CSI 5;10H (1-based -> 0-based x=9, y=4) + 'X'
+    // 3. Kitty graphics APC (image id=42, 2x2 RGBA, 3x2 cells, reply expected)
+    let stream = "\x1b[31;42mR\x1b[0m\x1b[38;2;12;34;56mT\x1b[5;10HX\x1b_Ga=T,f=32,s=2,v=2,i=42,c=3,r=2;" + b64 + "\x1b\\"
+    let streamBytes = strToBytes(&stream)
+
+    let t0 = time.monotonicNs()
+    platform_headless.headless_pty_feed_output(mut &host, pty, &streamBytes)
+
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nEv = platform_headless.plat_poll(mut &host, -1, mut &events, mut &scratch)
+    assertEqInt("nEv", nEv, 1)
+
+    var rbuf: []byte = array(4096, 0)
+    for ei in 0..nEv {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.PtyReadable {
+                while true {
+                    let rd = platform_headless.plat_pty_read(mut &host, ev.id, mut &rbuf)
+                    if rd.n > 0 {
+                        gs.feed(&rbuf[0..rd.n], time.monotonicNs())
+                        let rep = gs.takeReply()
+                        if len(rep) > 0 {
+                            let rb = strToBytes(&rep)
+                            let _wr = platform_headless.plat_pty_write_hidden(mut &host, ev.id, &rb)
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            else { fail("unexpected platform event") }
+        }
+    }
+    let elapsedNs = time.monotonicNs() - t0
+
+    // Verify SGR cells
+    let c0 = gs.cell(0, 0)
+    assertEqInt("c0.cp", c0.cp, int('R'))
+    assertEqInt("c0.fg", c0.attr.fg, 1)
+    assertEqInt("c0.bg", c0.attr.bg, 2)
+
+    let c1 = gs.cell(1, 0)
+    assertEqInt("c1.cp", c1.cp, int('T'))
+    assertEqInt("c1.fg truecolor", c1.attr.fg, 0x1000000 | (12 << 16) | (34 << 8) | 56)
+
+    // Verify cursor jump CSI 5;10H -> cell(9, 4) == 'X', plus Kitty placement (c=3, r=2) advances cursor by (+3, +2)
+    let cx = gs.cell(9, 4)
+    assertEqInt("cx.cp", cx.cp, int('X'))
+    assertEqInt("cursorX after Kitty a=T c=3,r=2", gs.term.cursorX, 13)
+    assertEqInt("cursorY after Kitty a=T c=3,r=2", gs.term.cursorY, 6)
+
+    // Verify Kitty graphics image & placement + reply
+    match gs.image(42) {
+        Some(img) {
+            assertEqInt("img.w", img.w, 2)
+            assertEqInt("img.h", img.h, 2)
+            assertEqInt("img.rgba len", len(img.rgba), 16)
+            assertEqInt("img pixel0 R", int(img.rgba[0]), 255)
+        }
+        None { fail("missing kitty image 42") }
+    }
+    let ps = gs.placements()
+    assertEqInt("placements len", len(ps), 1)
+    assertEqInt("placement image", ps[0].image, 42)
+    assertEqInt("placement cols", ps[0].cols, 3)
+    assertEqInt("placement rows", ps[0].rows, 2)
+    assertEqInt("placement x", ps[0].x, 10)
+    assertEqInt("placement y", ps[0].y, 4)
+
+    let replyBytes = platform_headless.headless_pty_take_input(mut &host, pty)
+    let replyStr = strFromBytes(&replyBytes)
+    if !strings.contains(&replyStr, "OK") {
+        fail("expected Kitty OK reply, got: " + replyStr)
+    }
+
+    if elapsedNs >= 1000000 {
+        fail("headless execution took >= 1ms: " + elapsedNs.toStr() + " ns")
+    }
+
+    platform_headless.plat_shutdown(mut &host)
+    println($"phase1_grid_headless ok ({elapsedNs / 1000} us)")
+}

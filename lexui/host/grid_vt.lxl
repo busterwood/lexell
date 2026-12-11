@@ -1,0 +1,415 @@
+// grid_vt: Pure-state terminal grid, VT/ANSI/APC Kitty parser, scrollback,
+// Kitty graphics placement state, selection, and key/mouse input encoders.
+//
+// Zero OS, display, Vulkan, or PTY dependencies.
+
+import "base64"
+import "os"
+import "strings"
+import "lexterm_vt"
+import "lexterm_gfx"
+
+// A character-wise selection in visible-row coordinates.
+pub type Sel = value record {
+    pub active: bool
+    pub dragging: bool
+    pub ax: int
+    pub ay: int
+    pub fx: int
+    pub fy: int
+}
+
+pub fn newSel(): Sel {
+    return Sel{active: false, dragging: false, ax: 0, ay: 0, fx: 0, fy: 0}
+}
+
+pub fn (s: mut &Sel) start(x: int, y: int) {
+    s.active = true
+    s.dragging = true
+    s.ax = x
+    s.ay = y
+    s.fx = x
+    s.fy = y
+}
+
+pub fn (s: mut &Sel) clear() {
+    s.active = false
+    s.dragging = false
+}
+
+pub fn (s: mut &Sel) update(x: int, y: int) {
+    if s.dragging {
+        s.fx = x
+        s.fy = y
+    }
+}
+
+// [top row, left col, bottom row, right col], normalised row-major.
+pub fn (s: &Sel) bounds(): []int {
+    if s.ay < s.fy || (s.ay == s.fy && s.ax <= s.fx) {
+        return [s.ay, s.ax, s.fy, s.fx]
+    }
+    return [s.fy, s.fx, s.ay, s.ax]
+}
+
+pub fn (s: &Sel) contains(x: int, y: int): bool {
+    if !s.active { return false }
+    let b = s.bounds()
+    if y < b[0] || y > b[2] { return false }
+    if y == b[0] && x < b[1] { return false }
+    if y == b[2] && x > b[3] { return false }
+    return true
+}
+
+pub type GridState = record {
+    pub term: lexterm_vt.Term
+    pub gfx: lexterm_gfx.Gfx
+    pub sel: Sel
+    pub cellW: int
+    pub cellH: int
+    pub title: str
+    pendingReply: str
+    pendingClips: []lexterm_vt.ClipReq
+    pendingNotifs: []str
+    pendingBell: bool
+    pub syncSinceNs: int
+}
+
+pub fn newGridState(cols: int, rows: int, cellW: int, cellH: int, scrollback: int,
+                    fg: int, bg: int, cursor: int, palette: &[]int): GridState {
+    var term = lexterm_vt.newTerm(cols, rows)
+    term.setScrollbackMax(scrollback)
+    let pal = palette.clone()
+    term.setThemeColors(fg, bg, cursor, &pal)
+    term.setCellSize(cellW, cellH)
+    return GridState{
+        term: term,
+        gfx: lexterm_gfx.newGfx(),
+        sel: newSel(),
+        cellW: cellW,
+        cellH: cellH,
+        title: "shell",
+        pendingReply: "",
+        pendingClips: [],
+        pendingNotifs: [],
+        pendingBell: false,
+        syncSinceNs: 0
+    }
+}
+
+pub fn (g: mut &GridState) feed(bytes: &[byte], nowNs: int) {
+    g.term.feed(bytes)
+    g.drainApcs(nowNs)
+    if g.term.takeGfxClear() { g.gfx.clear() }
+    let _ss = g.term.takeSizings()
+    let ns = g.term.takeNotifications()
+    for raw in &ns {
+        append(mut &g.pendingNotifs, raw.clone())
+    }
+    let cs = g.term.takeClipboard()
+    for req in &cs {
+        append(mut &g.pendingClips, req.clone())
+    }
+    if g.term.takeBell() {
+        g.pendingBell = true
+    }
+    let r = g.term.takeReply()
+    if len(r) > 0 {
+        g.pendingReply += r
+    }
+    if g.term.syncActive() {
+        if g.syncSinceNs == 0 { g.syncSinceNs = nowNs }
+    } else {
+        g.syncSinceNs = 0
+    }
+}
+
+fn (g: mut &GridState) drainApcs(nowNs: int) {
+    let apcs = g.term.takeApcs()
+    let debugGfx = os.envOr("LEXTERM_DEBUG_GFX", "") == "1"
+    for apc in &apcs {
+        let text = &apc.payload
+        if len(text) == 0 || text[0] != 'G' { continue }
+        if debugGfx {
+            eprintln("apc len=" + len(text).toStr() + " head=" + text[0..min(80, len(text))].clone())
+        }
+        let semi = strings.indexOf(text, ";", 1)
+        let ctl = if semi > 0 { text[1..semi].clone() } else { text[1..].clone() }
+        let payload = if semi > 0 { strToBytes(&text[semi + 1..]) } else { strToBytes("") }
+        var pal16: []int = []
+        for pi in 0..16 { append(mut &pal16, g.term.paletteColor(pi)) }
+        let ctx = lexterm_gfx.Context{
+            cols: g.term.cols, rows: g.term.rows,
+            cursorX: apc.x, cursorY: apc.y,
+            cellW: g.cellW, cellH: g.cellH, scrollSeq: apc.scrollSeq,
+            palette: pal16, fgColor: g.term.fgColor(), bgColor: g.term.bgColor(),
+            nowSeq: nowNs
+        }
+        let rep = g.gfx.command(&ctl, &payload, ctx)
+        if debugGfx {
+            eprintln($"gfx images={g.gfx.imageCount()} places={len(g.gfx.placements())} rep={rep}")
+        }
+        if len(rep) > 0 { g.pendingReply += rep }
+        if g.gfx.cursorMoved() {
+            if g.term.cursorX == apc.x && g.term.cursorY == apc.y {
+                g.term.moveCursorBy(g.gfx.moveCols(), g.gfx.moveRows())
+            }
+            g.gfx.clearMove()
+        }
+    }
+}
+
+pub fn (g: mut &GridState) resize(cols: int, rows: int, cellW: int, cellH: int) {
+    g.cellW = cellW
+    g.cellH = cellH
+    g.term.setCellSize(cellW, cellH)
+    g.term.resize(cols, rows)
+}
+
+pub fn (g: mut &GridState) takeReply(): str {
+    let out = g.pendingReply.clone()
+    g.pendingReply = ""
+    return out
+}
+
+pub fn (g: mut &GridState) takeClipboard(): []lexterm_vt.ClipReq {
+    let out = g.pendingClips.clone()
+    g.pendingClips = []
+    return out
+}
+
+pub fn (g: mut &GridState) takeNotifications(): []str {
+    let out = g.pendingNotifs.clone()
+    g.pendingNotifs = []
+    return out
+}
+
+pub fn (g: mut &GridState) takeBell(): bool {
+    let b = g.pendingBell
+    g.pendingBell = false
+    return b
+}
+
+pub fn (g: mut &GridState) clearDirty() {
+    g.term.clearDirty()
+}
+
+pub fn (g: &GridState) cell(x: int, y: int): lexterm_vt.Cell {
+    return g.term.cell(x, y)
+}
+
+pub fn (g: &GridState) viewCell(x: int, y: int): lexterm_vt.Cell {
+    return g.term.viewCell(x, y)
+}
+
+pub fn (g: &GridState) placements(): &[]lexterm_gfx.Placement {
+    return g.gfx.placements()
+}
+
+pub fn (g: &GridState) image(id: int): Option[lexterm_gfx.GImage] {
+    return g.gfx.image(id)
+}
+
+pub fn (g: &GridState) copySelection(): str {
+    if !g.sel.active { return "" }
+    let b = g.sel.bounds()
+    var out = ""
+    for y in b[0]..(b[2] + 1) {
+        var line = ""
+        let x0 = if y == b[0] { b[1] } else { 0 }
+        let x1 = if y == b[2] { b[3] } else { g.term.cols - 1 }
+        for x in x0..(x1 + 1) {
+            let c = g.term.viewCell(x, y)
+            if c.width == 0 { continue }
+            line += g.term.viewCellText(x, y)
+        }
+        out += strings.trimRight(&line)
+        if y < b[2] { out += "\n" }
+    }
+    return out
+}
+
+pub fn (g: &GridState) dumpText(): str {
+    var out = ""
+    for y in 0..g.term.rows {
+        var line = ""
+        for x in 0..g.term.cols {
+            let c = g.term.viewCell(x, y)
+            if c.width != 0 { line += g.term.viewCellText(x, y) }
+        }
+        out += strings.trimRight(&line)
+        if y + 1 < g.term.rows { out += "\n" }
+    }
+    return out
+}
+
+pub fn lowerKey(k: int): int {
+    if k >= 65 && k <= 90 { return k + 32 }
+    return k
+}
+
+pub fn encodeKey(key: int, mods: int, app: bool): str {
+    let ctrl = (mods & 0xC0) != 0
+    let alt = (mods & 0x300) != 0
+    let shift = (mods & 3) != 0
+    var out = ""
+    if key == 0x0D { out = "\r" }
+    else if key == 0x09 { out = if shift { "\x1b[Z" } else { "\t" } }
+    else if key == 0x08 || key == 0x7F { out = "\x7f" }
+    else if key == 0x1B { out = "\x1b" }
+    else if key == 0x40000052 { out = if app { "\x1bOA" } else { "\x1b[A" } }
+    else if key == 0x40000051 { out = if app { "\x1bOB" } else { "\x1b[B" } }
+    else if key == 0x4000004F { out = if app { "\x1bOC" } else { "\x1b[C" } }
+    else if key == 0x40000050 { out = if app { "\x1bOD" } else { "\x1b[D" } }
+    else if key == 0x4000004A { out = if app { "\x1bOH" } else { "\x1b[H" } }
+    else if key == 0x4000004D { out = if app { "\x1bOF" } else { "\x1b[F" } }
+    else if key == 0x4000004B { out = "\x1b[5~" }
+    else if key == 0x4000004E { out = "\x1b[6~" }
+    else if key == 0x40000049 { out = "\x1b[2~" }
+    else if key == 0x4000004C { out = "\x1b[3~" }
+    else if key >= 0x4000003A && key <= 0x40000045 {
+        let n = key - 0x4000003A + 1
+        if n == 1 { out = "\x1bOP" }
+        else if n == 2 { out = "\x1bOQ" }
+        else if n == 3 { out = "\x1bOR" }
+        else if n == 4 { out = "\x1bOS" }
+        else if n == 5 { out = "\x1b[15~" }
+        else if n == 6 { out = "\x1b[17~" }
+        else if n == 7 { out = "\x1b[18~" }
+        else if n == 8 { out = "\x1b[19~" }
+        else if n == 9 { out = "\x1b[20~" }
+        else if n == 10 { out = "\x1b[21~" }
+        else if n == 11 { out = "\x1b[23~" }
+        else { out = "\x1b[24~" }
+    }
+    else if alt && !ctrl && key >= 32 && key < 127 {
+        out = strFromBytes(&[byte(key)])
+    }
+    else if ctrl {
+        let k = lowerKey(key)
+        if k >= 97 && k <= 122 { out = strFromBytes(&[byte(k - 96)]) }
+        else if key == 0x20 { out = "\x00" }
+        else if key == 0x5B { out = "\x1b" }
+        else if key == 0x5C { out = "\x1c" }
+        else if key == 0x5D { out = "\x1d" }
+        else if key == 0x5E { out = "\x1e" }
+        else if key == 0x5F { out = "\x1f" }
+    }
+    if alt && len(out) > 0 {
+        out = "\x1b" + out
+    }
+    return out
+}
+
+pub fn kittyMods(mods: int): int {
+    var m = 0
+    if (mods & 0x3) != 0 { m += 1 }
+    if (mods & 0x300) != 0 { m += 2 }
+    if (mods & 0xC0) != 0 { m += 4 }
+    if (mods & 0xC00) != 0 { m += 8 }
+    if (mods & 0x2000) != 0 { m += 64 }
+    if (mods & 0x1000) != 0 { m += 128 }
+    return m
+}
+
+pub fn kittyFunctional(key: int): int {
+    if key == 0x1B { return 27 }
+    if key == 0x0D { return 13 }
+    if key == 0x09 { return 9 }
+    if key == 0x08 || key == 0x7F { return 127 }
+    if key == 0x40000049 { return 57348 }
+    if key == 0x4000004C { return 57349 }
+    if key == 0x40000050 { return 57350 }
+    if key == 0x4000004F { return 57351 }
+    if key == 0x40000052 { return 57352 }
+    if key == 0x40000051 { return 57353 }
+    if key == 0x4000004B { return 57354 }
+    if key == 0x4000004E { return 57355 }
+    if key == 0x4000004A { return 57356 }
+    if key == 0x4000004D { return 57357 }
+    if key >= 0x4000003A && key <= 0x40000045 { return 57364 + (key - 0x4000003A) }
+    if key == 0x40000062 { return 57399 }
+    if key >= 0x40000059 && key <= 0x40000061 { return 57400 + (key - 0x40000059) }
+    if key == 0x40000063 { return 57409 }
+    if key == 0x40000054 { return 57410 }
+    if key == 0x40000055 { return 57411 }
+    if key == 0x40000056 { return 57412 }
+    if key == 0x40000057 { return 57413 }
+    if key == 0x40000058 { return 57414 }
+    if key == 0x40000067 { return 57415 }
+    return -1
+}
+
+fn shiftedAscii(key: int): int {
+    if key >= 97 && key <= 122 { return key - 32 }
+    if key == 49 { return 33 }
+    if key == 50 { return 64 }
+    if key == 51 { return 35 }
+    if key == 52 { return 36 }
+    if key == 53 { return 37 }
+    if key == 54 { return 94 }
+    if key == 55 { return 38 }
+    if key == 56 { return 42 }
+    if key == 57 { return 40 }
+    if key == 48 { return 41 }
+    if key == 45 { return 95 }
+    if key == 61 { return 43 }
+    if key == 91 { return 123 }
+    if key == 93 { return 125 }
+    if key == 92 { return 124 }
+    if key == 59 { return 58 }
+    if key == 39 { return 34 }
+    if key == 44 { return 60 }
+    if key == 46 { return 62 }
+    if key == 47 { return 63 }
+    if key == 96 { return 126 }
+    return 0
+}
+
+pub fn kittyCode(key: int): int {
+    let f = kittyFunctional(key)
+    if f >= 0 { return f }
+    if key >= 65 && key <= 90 { return key + 32 }
+    return key
+}
+
+pub fn encodeKitty(key: int, mods: int, event: int, flags: int): str {
+    let code = kittyCode(key)
+    if code <= 0 { return "" }
+    var out = "\x1b[" + code.toStr()
+    if (flags & 4) != 0 {
+        let base = kittyCode(key)
+        let shifted = if (mods & 0x3) != 0 { shiftedAscii(base) } else { 0 }
+        if shifted > 0 {
+            out += ":" + shifted.toStr() + ":" + base.toStr()
+        }
+    }
+    let m = kittyMods(mods)
+    if m > 0 || (flags & 2) != 0 {
+        out += ";" + (m + 1).toStr()
+        if (flags & 2) != 0 { out += ":" + event.toStr() }
+    }
+    if (flags & 16) != 0 && event != 3 && kittyFunctional(key) < 0 {
+        var textCp = key
+        if key >= 65 && key <= 90 { textCp = key + 32 }
+        if (mods & 0x3) != 0 {
+            let shifted = shiftedAscii(textCp)
+            if shifted > 0 { textCp = shifted }
+        }
+        if textCp >= 32 && textCp < 0x110000 { out += ";" + textCp.toStr() }
+    }
+    out += "u"
+    return out
+}
+
+pub fn disambiguated(key: int, mods: int): bool {
+    if key == 0x1B { return true }
+    if key == 0x0D || key == 0x09 || key == 0x08 || key == 0x7F { return false }
+    if kittyFunctional(key) >= 0 { return true }
+    return (mods & 0x3C0) != 0
+}
+
+pub fn formatMouseSgr(code: int, x: int, y: int, release: bool): str {
+    return "\x1b[<" + code.toStr() + ";" + (x + 1).toStr() + ";" + (y + 1).toStr() +
+           (if release { "m" } else { "M" })
+}
