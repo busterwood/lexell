@@ -50,7 +50,10 @@ emoji, CJK, Arabic, Devanagari, and Kitty OSC 66 H1/H2 text sizing.
   quarter-pixel glyph caches, light geometric hinting, TrueType, OpenType/CFF,
   `.ttc`/`.otc` collections, real bold/italic faces, a configurable fallback
   chain, `CBDT`/`CBLC` colour emoji and HarfBuzz shaping for non-ASCII runs,
-  with no external rasterizer.
+  with no external rasterizer. Box Drawing (`U+2500..U+257F`), Block Elements
+  (`U+2580..U+259F`), and Braille Patterns (`U+2800..U+28FF`) render
+  procedurally at cell boundaries via [`lexterm_box.lxl`](lexell/cmd/lexterm_box.lxl)
+  so lines join cleanly without font-fallback or overshoot seams.
 
 ## Build and run
 
