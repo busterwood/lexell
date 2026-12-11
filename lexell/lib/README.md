@@ -51,6 +51,7 @@ for leaks.
 | `tz.lxl` | 447 | time zones from TZif files (version 2+, 64-bit transitions) and their POSIX footer rules, as glibc applies them: utc, local (TZ or /etc/localtime), fromSpec, load, at, localTime; instantOf (local time to an instant: the earlier of an overlap, the offset before a gap, as PostgreSQL), offsetDateTime; tested against zoneinfo by `tests/gen_tz.py` and `tests/gen_tz_local.py` |
 | `sqldialect.lxl` | 260 | Value, DbError and its codes, SQL fragments with placeholders per dialect, exact decimal text and (p, s) checks |
 | `ffi.lxl` | 129 | C memory for modules that call C: owned `Mem` (alloc, cstr, copyBytes), unchecked peek/poke/bytes |
+| `sdlgpu.lxl` | 1,070 | SDL3 GPU API (`SDL_GPU*`) wrapper over `libSDL3`: RAII `Device`/`Shader`/`GraphicsPipeline`/`ComputePipeline`/`Buffer`/`TransferBuffer`/`Texture`/`Sampler`/`Fence`, copy/render/compute passes, swapchain presentation, and `UploadBuf` |
 | `sqlite.lxl` | 433 | SQLite 3 through libsqlite3: Db, Stmt |
 | `pgwire.lxl` | 2,872 | PostgreSQL's wire protocol, native: connection strings and `.pgpass`, TLS, SCRAM and MD5 login, the Session (simple and extended queries, named statements, portals, cancel requests), raw rows and the text codecs |
 | `postgres.lxl` | 560 | PostgreSQL on `pgwire`, no C library: Conn, Rows, Prepared (`prepare`, `queryPrepared`, `closePrepared`), Pool, Lease (on `pool`), Stream (portal batches) |

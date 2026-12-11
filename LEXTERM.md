@@ -2,12 +2,14 @@
 
 **A Kitty-protocol terminal written in Lexell, rendered by the GPU.**
 
-LexTerm is a tabbed terminal for Linux, built on SDL3 and OpenGL 3.3. It is a
-clean-room implementation from the published protocols, not a port of Kitty's
-GPLv3 source. It runs on Hyprland/Wayland and on X11, keeps its own YAML
-configuration, and implements the parts of Kitty's protocol that full-screen
-applications actually use: keyboard flags, mouse reporting, graphics, text
-sizing, notifications, progress and hyperlinks.
+LexTerm is a tabbed terminal for Linux, built on SDL3 and its GPU API (Vulkan
+with precompiled SPIR-V shaders, falling back automatically to SDL3's 2D/software
+renderer when no Vulkan swapchain is available). It is a clean-room implementation from the
+published protocols, not a port of Kitty's GPLv3 source. It runs on
+Hyprland/Wayland and on X11, keeps its own YAML configuration, and implements
+the parts of Kitty's protocol that full-screen applications actually use:
+keyboard flags, mouse reporting, graphics, text sizing, notifications, progress
+and hyperlinks.
 
 ![LexTerm's text rendering options: faces, every underline style, colours, Unicode fallback, ligatures and 3x/2x headings](lexell/docs/lexterm/lexterm-text-options.png)
 
@@ -46,7 +48,9 @@ emoji, CJK, Arabic, Devanagari, and Kitty OSC 66 H1/H2 text sizing.
 
 ## Build and run
 
-LexTerm needs SDL3, OpenGL, zlib and libharfbuzz at runtime. From the
+LexTerm needs SDL3, zlib and libharfbuzz at runtime (a Vulkan-capable GPU driver
+is used automatically via `SDL_GPU` when available, with an automatic
+`SDL_Renderer`/software fallback for VMs and headless X11/VNC). From the
 repository root:
 
 ```sh
@@ -76,8 +80,7 @@ the release.
 The binary is dynamically linked. Its direct shared-library dependencies are:
 
 ```text
-libSDL3.so.0        window, Wayland/X11 and input
-libGL.so.1          OpenGL
+libSDL3.so.0        window, Wayland/X11, input, and SDL_GPU (Vulkan)
 libz.so.1           zlib decompression (Kitty graphics and PNG emoji strikes)
 libharfbuzz.so.0    shaping for non-ASCII runs
 libc.so.6, libm.so.6
@@ -91,7 +94,8 @@ ldd ./lexell/cmd/out/lexterm
 ```
 
 Building needs the development packages (the unversioned `.so` linker names)
-for SDL3, OpenGL, zlib and HarfBuzz, plus the Lexell compiler. No C headers
+for SDL3, zlib and HarfBuzz, plus the Lexell compiler (and `glslc` + `spirv-val`
+only when regenerating `lexell/cmd/lexterm_shaders.lxl`). No C headers
 are used by LexTerm's FFI, but the linker still needs those libraries.
 
 No exact versions are pinned. The runtime contract is the shared-library
@@ -99,10 +103,10 @@ soname plus the APIs LexTerm calls:
 
 | Library | Tested here | Practical requirement |
 |---|---|---|
-| SDL3 | 3.4.22 | SDL 3.2 or newer (`SDL_GetWindowSizeInPixels`, the SDL3 event structs) |
+| SDL3 | 3.4.22 | SDL 3.2 or newer (`SDL_GetWindowSizeInPixels`, `SDL_GPU*`, SDL3 event structs) |
 | zlib | 1.3.x | `libz.so.1` (`inflate*`, `deflate*`, `crc32`) |
 | HarfBuzz | 15.2.0 | The stable `hb_*` shaping API, soname 0 |
-| OpenGL | driver-provided | OpenGL 3.3 core; the shaders are `#version 330 core` |
+| Vulkan | driver-provided | Optional: Vulkan 1.0+ for `SDL_GPU` SPIR-V hardware rendering; falls back to `SDL_Renderer`/software when absent |
 
 There is no runtime version check beyond the loader's soname match. A library
 with an incompatible ABI can load but produce wrong glyph metrics or crash;
@@ -153,14 +157,17 @@ error while loading shared libraries: libSDL3.so.0: cannot open shared object
 file: No such file or directory
 ```
 
-and exits with status 127. The same applies to `libGL`, `libz` and
+and exits with status 127. The same applies to `libz` and
 `libharfbuzz`. A missing
-SDL video driver or display fails later in `SDL_Init`/`SDL_CreateWindow` with
-a `lexterm: ...` diagnostic and exit status 1. A missing configured font is
+SDL video driver or display fails later in
+`SDL_Init`/`SDL_CreateWindow` with
+a `lexterm: ...` diagnostic and exit status 1. If `SDL_GPU` cannot initialize
+(for example in a VM without Vulkan), LexTerm falls back to `SDL_Renderer` and
+then SDL's `"software"` renderer (`LEXTERM_RENDERER=sdl|software` forces the
+fallback). A missing configured font is
 not fatal: LexTerm warns and falls back to the default monospace font; if no
 usable monospace font exists it exits with `lexterm: no usable monospace font
-found`. OpenGL 3.3 is required by the renderer; a context below that version
-is not currently rejected with a clear diagnostic, which is a known gap.
+found`.
 
 ## Configure it
 
@@ -232,7 +239,9 @@ LexTerm is deliberately small in its module boundaries:
 
 | File | Purpose |
 |---|---|
-| [`lexell/cmd/lexterm.lxl`](lexell/cmd/lexterm.lxl) | SDL3/OpenGL platform, event loop, glyph atlas, renderer, tabs and input |
+| [`lexell/cmd/lexterm.lxl`](lexell/cmd/lexterm.lxl) | SDL3 platform, event loop, glyph atlas, `sdlgpu` renderer, tabs and input |
+| [`lexell/cmd/lexterm_shaders.lxl`](lexell/cmd/lexterm_shaders.lxl) | Precompiled, validated SPIR-V shaders (generated by `lexell/tools/gen_lexterm_shaders.py`) |
+| [`lexell/lib/sdlgpu.lxl`](lexell/lib/sdlgpu.lxl) | Pure-Lexell SDL3 GPU API (`SDL_GPU*`) RAII wrapper |
 | [`lexell/lib/lexterm_pty.lxl`](lexell/lib/lexterm_pty.lxl) | `posix_openpt` + `posix_spawn` with a controlling tty |
 | [`lexell/lib/lexterm_vt.lxl`](lexell/lib/lexterm_vt.lxl) | UTF-8, VT/CSI/OSC parser, screen, alt screen, scrollback and OSC 66 runs |
 | [`lexell/lib/lexterm_font.lxl`](lexell/lib/lexterm_font.lxl) | Pure-Lexell `tui_ttf` face/FontSet loader, styles, fallbacks and metrics |
