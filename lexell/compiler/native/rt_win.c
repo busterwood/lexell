@@ -1698,6 +1698,10 @@ int64_t rt_bytes_grow(lxl_arr* a, int64_t n, const char* w) {
     a->len = m;
     return at;
 }
+void rt_bytes_trunc(lxl_arr* a, int64_t n, const char* w) {
+    if (n < 0 || n > a->len) rt_trap(3, "bytesTrunc: length out of bounds", w);
+    a->len = n;
+}
 lxl_str rt_str_view_bytes(lxl_arr* a) {
     if (a->len > (int64_t)RT_STR_MAX) rt_trap(2, "string too long (4 GiB or more)", "runtime");
     if (a->len + 1 > a->cap) {
@@ -2996,7 +3000,7 @@ static char* rt_stack_get(void) {
     return p;
 }
 static void rt_stack_put(char* s) {
-    if (rt_nstk_free >= 64) { VirtualFree(s, 0, MEM_RELEASE); return; }
+    if (rt_nstk_free >= 256) { VirtualFree(s, 0, MEM_RELEASE); return; }
     *(char**)(s + RT_GUARD) = rt_stk_free;
     rt_stk_free = s;
     rt_nstk_free++;
@@ -4262,6 +4266,7 @@ int64_t lxl_clock_ns(int64_t which) {
     GetSystemTimeAsFileTime(&ft);
     return (int64_t)(ft - 116444736000000000ULL) * 100;
 }
+int64_t lxllib_clock_coarse_sec(void) { return lxl_clock_ns(0) / 1000000000; }
 
 /* ------------------------------------------------------------ sockets (lib/net.lxl)
    Winsock with non-blocking sockets, as Linux's are: a task that would have waited parks
@@ -6003,6 +6008,74 @@ int64_t recvfrom(int fd, void* b, int64_t n, int flags, void* from, int* fromlen
     }
     if (have && (uint32_t)r == (uint32_t)n && avail > (uint32_t)n) return (int64_t)avail;
     return r;
+}
+
+static void rt_udp_unpack_sa_win(const uint8_t* sa, int32_t* out) {
+    uint16_t fam = *(const uint16_t*)sa;
+    const int32_t* w = (const int32_t*)sa;
+    if (fam == 2) {
+        out[0] = w[0]; out[1] = w[1];
+        out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0; out[6] = 0;
+    } else if (fam == 23 || fam == 10) {
+        if (w[2] == 0 && w[3] == 0 && w[4] == -65536) {
+            out[0] = (w[0] & -65536) | 2;
+            out[1] = w[5];
+            out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0; out[6] = 0;
+        } else {
+            out[0] = (w[0] & -65536) | 10; out[1] = 0;
+            out[2] = w[2]; out[3] = w[3]; out[4] = w[4]; out[5] = w[5]; out[6] = w[6];
+        }
+    } else {
+        out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0; out[6] = 0;
+    }
+}
+static int rt_udp_pack_sa_win(const int32_t* a, int64_t fam, int32_t* sa) {
+    int af = a[0] & 0xffff;
+    if (af == 2) {
+        if (fam == 6) {
+            sa[0] = (a[0] & -65536) | 23;
+            sa[1] = 0; sa[2] = 0; sa[3] = 0;
+            sa[4] = -65536; sa[5] = a[1]; sa[6] = 0;
+            return 28;
+        }
+        sa[0] = a[0]; sa[1] = a[1]; sa[2] = 0; sa[3] = 0;
+        return 16;
+    }
+    sa[0] = (a[0] & -65536) | 23; sa[1] = a[1]; sa[2] = a[2]; sa[3] = a[3];
+    sa[4] = a[4]; sa[5] = a[5]; sa[6] = a[6];
+    return 28;
+}
+int64_t lxllib_udp_recvmmsg(int64_t fd, uint8_t* bufs, int64_t stride, int64_t count, int64_t* sizes, int32_t* addrs) {
+    int64_t n = 0;
+    for (; n < count; n++) {
+        uint8_t sa[32];
+        int alen = 28;
+        int64_t r = recvfrom((int)fd, bufs + n * stride, stride, 0x20, sa, &alen);
+        if (r < 0) {
+            int e = rt_errno;
+            if (e == 11) break;
+            if (e == 4) { n--; continue; }
+            return n > 0 ? n : -e;
+        }
+        sizes[n] = r;
+        rt_udp_unpack_sa_win(sa, addrs + n * 7);
+    }
+    return n;
+}
+int64_t lxllib_udp_sendmmsg(int64_t fd, const uint8_t* buf, const int64_t* offs, const int64_t* lens, const int32_t* addrs, int64_t fam, int64_t count) {
+    int64_t n = 0;
+    for (; n < count; n++) {
+        int32_t sa[8];
+        int salen = rt_udp_pack_sa_win(addrs + n * 7, fam, sa);
+        int64_t r = sendto((int)fd, buf + offs[n], lens[n], 0x4000, sa, salen);
+        if (r < 0) {
+            int e = rt_errno;
+            if (e == 11 || e == 105) break;
+            if (e == 4) { n--; continue; }
+            return n > 0 ? n : -e;
+        }
+    }
+    return n;
 }
 
 /* mempcpy: memcpy that returns the end of the copy */

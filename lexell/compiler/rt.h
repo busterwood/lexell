@@ -164,6 +164,7 @@ struct rt_task {
     int64_t deadline;               /* task.within's deadline (monotonic ns), or RT_NEVER */
     int64_t wake_at, hidx;          /* while parked with a timer: when, and its heap index + 1 */
     uint64_t tseq;                  /* the order of timers with one wake_at */
+    int64_t hup_chk_fd;             /* 1-based fd awaiting lazy POLLRDHUP check before park/yield */
     int shdrop;                     /* inside a Shared value's drop: more go onto the worklist */
     rt_dact* ds;                    /* its drop-action stack and C string copies while switched out */
     int64_t dn, dcap;
@@ -1077,6 +1078,10 @@ static int64_t rt_bytes_grow(lxl_arr* a, int64_t n, const char* w) {
     a->len = m;
     return at;
 }
+static void rt_bytes_trunc(lxl_arr* a, int64_t n, const char* w) {
+    if (n < 0 || n > a->len) rt_trap(3, "bytesTrunc: length out of bounds", w);
+    a->len = n;
+}
 /* strView(mut &bytes): the bytes as a &str, without copying (StrBuf.text, design/consistency.md).
    A NUL is written past the end, within the array's capacity (grown if need be): a string's
    p[len] is always readable. The view's cap is not 0, so a copy of it copies the bytes. */
@@ -1917,6 +1922,20 @@ int64_t lxl_clock_ns(int64_t which) {
     clock_gettime(which ? CLOCK_MONOTONIC : CLOCK_REALTIME, &t);
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+static int64_t rt_now_cached;
+static uint32_t rt_exp_skips, rt_after_skips;
+static int64_t rt_wall_sec_cached, rt_wall_sec_mono;
+int64_t lxllib_clock_coarse_sec(void) {
+    int64_t now = rt_now_cached;
+    if (!rt_wall_sec_cached || !now || (uint64_t)(now - rt_wall_sec_mono) > 20000000ULL) {
+        struct timespec m, w;
+        clock_gettime(CLOCK_MONOTONIC, &m);
+        clock_gettime(CLOCK_REALTIME, &w);
+        rt_now_cached = rt_wall_sec_mono = (int64_t)m.tv_sec * 1000000000 + m.tv_nsec;
+        rt_wall_sec_cached = (int64_t)w.tv_sec;
+    }
+    return rt_wall_sec_cached;
+}
 void* lxl_getcwd(void) {
     static char buf[4096];
     return getcwd(buf, sizeof buf);
@@ -1978,7 +1997,7 @@ static void rt_stack_put(char* s) {
 #if defined(__SANITIZE_ADDRESS__)
     __lsan_unregister_root_region(s + RT_GUARD, RT_STACK);
 #endif
-    if (rt_nstk_free >= 64) { munmap(s, RT_STACK + RT_GUARD); return; }
+    if (rt_nstk_free >= 256) { munmap(s, RT_STACK + RT_GUARD); return; }
     *(char**)(s + RT_GUARD) = rt_stk_free;
     rt_stk_free = s;
     rt_nstk_free++;
@@ -2072,15 +2091,24 @@ static unsigned rt_ticks;
 static int64_t rt_mono(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+    int64_t ns = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+    rt_now_cached = ns;
+    rt_exp_skips = 0;
+    rt_after_skips = 0;
+    return ns;
 }
 /* The monotonic time ms milliseconds from now, short of RT_NEVER. */
 static int64_t rt_after(int64_t ms) {
-    int64_t now = rt_mono();
+    int64_t now = (ms >= 1000 && rt_now_cached && ++rt_after_skips < 32) ? rt_now_cached : rt_mono();
     if (ms <= 0) return now;
     return ms >= (RT_NEVER - 1 - now) / 1000000 ? RT_NEVER - 1 : now + ms * 1000000;
 }
-static bool rt_expired(void) { return rt_cur->deadline != RT_NEVER && rt_mono() >= rt_cur->deadline; }
+static inline bool rt_expired(void) {
+    int64_t dl = rt_cur->deadline;
+    if (dl == RT_NEVER) return false;
+    if (rt_now_cached && dl - rt_now_cached > 50000000LL && ++rt_exp_skips < 32) return false;
+    return rt_mono() >= dl;
+}
 static bool rt_tless(rt_task* a, rt_task* b) {
     return a->wake_at < b->wake_at || (a->wake_at == b->wake_at && a->tseq < b->tseq);
 }
@@ -2170,8 +2198,10 @@ static rt_task* rt_next(const char* w) {
 }
 /* Suspends the running task until rt_wake, its timer at `at` (RT_NEVER: none) or, when
    cancellable, rt_cancel: RT_WOK, RT_WTIMEOUT or RT_WCANCEL. */
+static void rt_hup_flush(rt_task* t);
 static int rt_park_until(bool cancellable, int64_t at, const char* w) {
     rt_task* me = rt_cur;
+    if (me->hup_chk_fd) rt_hup_flush(me);
     me->pw = w;
     me->state = RT_PARKED;
     me->cancellable = cancellable;
@@ -2335,6 +2365,7 @@ void* lxllib_task_take(void* p) {
    them (a long computation yielding now and then lets a waiting client in at once). */
 int64_t lxllib_task_yield(const char* w) {
     rt_nopark(w);
+    if (rt_cur->hup_chk_fd) rt_hup_flush(rt_cur);
     if (rt_nio | rt_nsig | rt_nheap | rt_njobs) rt_poll(false, w);
     if (rt_rq_head) {
         rt_enqueue(rt_cur);
@@ -3638,20 +3669,29 @@ static int rt_poll1(void* p) {
     struct pollfd* q = (struct pollfd*)p;
     return poll(q, 1, 0);
 }
+static void rt_hup_flush(rt_task* t) {
+    int64_t fd = t->hup_chk_fd - 1;
+    t->hup_chk_fd = 0;
+    if (fd < 0 || fd >= rt_nfds || rt_fds[fd].hup != t || !(rt_fds[fd].hupmode & 1)) return;
+    struct { int fd; short events, revents; } p = { (int)fd, 0x2000 /* POLLRDHUP */, 0 };
+    if (rt_poll1(&p) == 1 && (p.revents & 0x2000)) {
+        rt_fds[fd].gone |= 1;
+        rt_fds[fd].hupmode &= ~(uint8_t)1;
+        if (rt_fds[fd].hupmode == 0) rt_fds[fd].hup = 0;
+    }
+}
 int64_t lxllib_net_hangup(int64_t fd, int64_t mode) {
     if (fd < 0 || fd >= rt_nfds) return 0;
     if (mode & 4) return rt_fds[fd].gone;
-    if (mode == 0) { rt_fds[fd].hup = 0; rt_fds[fd].hupmode = 0; return 0; }
-    if (mode & 1) {
-        /* a half-close that is pending but not yet seen by the event loop (it came with the
-           request) happened before the handler began: it does not count */
-        struct { int fd; short events, revents; } p = { (int)fd, 0x2000 /* POLLRDHUP */, 0 };
-        if (rt_poll1(&p) == 1 && (p.revents & 0x2000)) { rt_fds[fd].gone |= 1; mode &= ~(int64_t)1; }
+    if (mode == 0) { rt_fds[fd].hup = 0; rt_fds[fd].hupmode = 0; rt_cur->hup_chk_fd = 0; return 0; }
+    if (rt_fds[fd].gone & 1) {
+        mode &= ~(int64_t)1;
         if (mode == 0) return 0;
     }
-    if (rt_fds[fd].gone & (uint8_t)mode) { rt_cancel(rt_cur); return 1; }
+    if (rt_fds[fd].gone & (uint8_t)(mode & 2)) { rt_cancel(rt_cur); return 1; }
     rt_fds[fd].hup = rt_cur;
     rt_fds[fd].hupmode = (uint8_t)mode;
+    if (mode & 1) rt_cur->hup_chk_fd = fd + 1;
     return 0;
 }
 /* The socket's two halves are owned apart from now on. */
@@ -3704,6 +3744,133 @@ int64_t lxllib_nofile(int64_t want) {
         if (setrlimit(RLIMIT_NOFILE, &rl) != 0) rl.rlim_cur = old;
     }
     return rl.rlim_cur == RLIM_INFINITY ? INT64_MAX : (int64_t)rl.rlim_cur;
+}
+
+#ifndef SYS_recvmmsg
+#define SYS_recvmmsg 299
+#endif
+#ifndef SYS_sendmmsg
+#define SYS_sendmmsg 307
+#endif
+struct k_mmsghdr {
+    struct msghdr msg_hdr;
+    unsigned int msg_len;
+    unsigned int _pad;
+};
+static void rt_udp_unpack_sa(const uint8_t* sa, int32_t* out) {
+    uint16_t fam = *(const uint16_t*)sa;
+    const int32_t* w = (const int32_t*)sa;
+    if (fam == 2) {
+        out[0] = w[0]; out[1] = w[1];
+        out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0; out[6] = 0;
+    } else if (fam == 10) {
+        if (w[2] == 0 && w[3] == 0 && w[4] == -65536) {
+            out[0] = (w[0] & -65536) | 2;
+            out[1] = w[5];
+            out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0; out[6] = 0;
+        } else {
+            out[0] = w[0]; out[1] = 0;
+            out[2] = w[2]; out[3] = w[3]; out[4] = w[4]; out[5] = w[5]; out[6] = w[6];
+        }
+    } else {
+        out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0; out[6] = 0;
+    }
+}
+static int rt_udp_pack_sa(const int32_t* a, int64_t fam, int32_t* sa) {
+    int af = a[0] & 0xffff;
+    if (af == 2) {
+        if (fam == 6) {
+            sa[0] = (a[0] & -65536) | 10;
+            sa[1] = 0; sa[2] = 0; sa[3] = 0;
+            sa[4] = -65536; sa[5] = a[1]; sa[6] = 0;
+            return 28;
+        }
+        sa[0] = a[0]; sa[1] = a[1]; sa[2] = 0; sa[3] = 0;
+        return 16;
+    }
+    sa[0] = a[0]; sa[1] = a[1]; sa[2] = a[2]; sa[3] = a[3];
+    sa[4] = a[4]; sa[5] = a[5]; sa[6] = a[6];
+    return 28;
+}
+int64_t lxllib_udp_recvmmsg(int64_t fd, uint8_t* bufs, int64_t stride, int64_t count, int64_t* sizes, int32_t* addrs) {
+    if (count <= 0) return 0;
+    if (count > 64) count = 64;
+    uint8_t sas[64][32];
+    struct iovec iovs[64];
+    struct k_mmsghdr msgs[64];
+    for (int64_t i = 0; i < count; i++) {
+        iovs[i].iov_base = bufs + i * stride;
+        iovs[i].iov_len = (size_t)stride;
+        msgs[i].msg_hdr.msg_name = sas[i];
+        msgs[i].msg_hdr.msg_namelen = 28;
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+        msgs[i].msg_hdr.msg_control = 0;
+        msgs[i].msg_hdr.msg_controllen = 0;
+        msgs[i].msg_hdr.msg_flags = 0;
+        msgs[i].msg_len = 0;
+        msgs[i]._pad = 0;
+    }
+    int64_t r;
+    for (;;) {
+        r = (int64_t)syscall(SYS_recvmmsg, (int)fd, msgs, (unsigned int)count, MSG_TRUNC | MSG_DONTWAIT, (void*)0);
+        if (r >= 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN) return 0;
+        return -errno;
+    }
+    for (int64_t i = 0; i < r; i++) {
+        sizes[i] = (int64_t)msgs[i].msg_len;
+        rt_udp_unpack_sa(sas[i], addrs + i * 7);
+    }
+    return r;
+}
+int64_t lxllib_udp_sendmmsg(int64_t fd, const uint8_t* buf, const int64_t* offs, const int64_t* lens, const int32_t* addrs, int64_t fam, int64_t count) {
+    if (count <= 0) return 0;
+    if (count == 1) {
+        int32_t sa[8];
+        int salen = rt_udp_pack_sa(addrs, fam, sa);
+        for (;;) {
+            ssize_t r = sendto((int)fd, buf + offs[0], (size_t)lens[0], MSG_NOSIGNAL, (const struct sockaddr*)sa, (socklen_t)salen);
+            if (r >= 0) return 1;
+            if (errno == EAGAIN || errno == ENOBUFS) return 0;
+            if (errno != EINTR) return -errno;
+        }
+    }
+    int64_t done = 0;
+    while (done < count) {
+        int64_t n = count - done;
+        if (n > 64) n = 64;
+        int32_t sas[64][8];
+        struct iovec iovs[64];
+        struct k_mmsghdr msgs[64];
+        for (int64_t i = 0; i < n; i++) {
+            int64_t idx = done + i;
+            int salen = rt_udp_pack_sa(addrs + idx * 7, fam, sas[i]);
+            iovs[i].iov_base = (void*)(buf + offs[idx]);
+            iovs[i].iov_len = (size_t)lens[idx];
+            msgs[i].msg_hdr.msg_name = sas[i];
+            msgs[i].msg_hdr.msg_namelen = (socklen_t)salen;
+            msgs[i].msg_hdr.msg_iov = &iovs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+            msgs[i].msg_hdr.msg_control = 0;
+            msgs[i].msg_hdr.msg_controllen = 0;
+            msgs[i].msg_hdr.msg_flags = 0;
+            msgs[i].msg_len = 0;
+            msgs[i]._pad = 0;
+        }
+        int64_t r;
+        for (;;) {
+            r = (int64_t)syscall(SYS_sendmmsg, (int)fd, msgs, (unsigned int)n, MSG_NOSIGNAL);
+            if (r >= 0) break;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == ENOBUFS) return done;
+            return done > 0 ? done : -errno;
+        }
+        done += r;
+        if (r < n) break;
+    }
+    return done;
 }
 
 /* task.onCancelCall: a C function (fn, arg) to call on the program's thread when the task that

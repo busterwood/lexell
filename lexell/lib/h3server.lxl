@@ -184,6 +184,10 @@ type EpState = record {
     stopped: bool
     outBuf: []byte
     readBuf: []byte
+    cidBuf: []byte
+    sendOffs: []int
+    sendLens: []int
+    sendAddrs: []i32
 }
 
 pub type Endpoint = value record {
@@ -226,8 +230,12 @@ pub fn newEndpoint(tlsCtx: tls.Context, sock: &udp.Socket, lim: Limits): Endpoin
         flushWaiter: None,
         stopping: false,
         stopped: false,
-        outBuf: withCapacity(MAX_DGRAM_BUF),
+        outBuf: withCapacity(MAX_DGRAM_BUF * 8),
         readBuf: array(16384, byte(0)),
+        cidBuf: withCapacity(32),
+        sendOffs: withCapacity(32),
+        sendLens: withCapacity(32),
+        sendAddrs: withCapacity(32 * 7),
     }
     return Endpoint{sh: task.shared(st)}
 }
@@ -256,6 +264,16 @@ fn scheduleFlush(s: mut &EpState, idx: int) {
     wakeOpt(mut &s.flushWaiter)
 }
 
+fn truncBytes(b: mut &[]byte, n: int) {
+    bytesTrunc(b, n)
+}
+fn truncInts(b: mut &[]int) {
+    while len(b) > 0 { let _p = pop(b) }
+}
+fn truncI32s(b: mut &[]i32) {
+    while len(b) > 0 { let _p = pop(b) }
+}
+
 fn trimBuf(b: mut &[]byte, off: mut &int) {
     if off == 0 { return }
     if off >= len(b) {
@@ -266,23 +284,22 @@ fn trimBuf(b: mut &[]byte, off: mut &int) {
     if off >= 4096 || off * 2 >= len(b) {
         let rem = len(b) - off
         h2.shiftLeftSimd(mut &b, off, rem)
-        while len(b) > rem { let _p = pop(b) }
+        truncBytes(b, rem)
         off = 0
     }
 }
 
-fn flushConnSlot(s: mut &EpState, idx: int, now: int) {
+fn collectConnSend(s: mut &EpState, idx: int, now: int) {
     if !s.conns[idx].alive { return }
     var loops = 0
     while loops < MAX_SEND_BURST {
         loops += 1
-        while len(s.outBuf) > 0 { let _p = pop(mut &s.outBuf) }
+        let off = len(s.outBuf)
         let n = s.conns[idx].quic.send(mut &s.outBuf, now)
         if n <= 0 { break }
-        match s.sender.trySend(&s.outBuf[0..n], &s.conns[idx].peer) {
-            Ok(sent) { if !sent { break } }
-            Err(_) { break }
-        }
+        append(mut &s.sendOffs, off)
+        append(mut &s.sendLens, n)
+        s.conns[idx].peer.packWords(mut &s.sendAddrs)
     }
     // Wake any write waiters on streams whose send buffer now has headroom.
     if s.conns[idx].writeWaiters > 0 {
@@ -296,6 +313,21 @@ fn flushConnSlot(s: mut &EpState, idx: int, now: int) {
             }
         }
     }
+}
+
+fn flushSendBatch(s: mut &EpState) {
+    let n = len(s.sendLens)
+    if n <= 0 { return }
+    let _sent = s.sender.trySendBatch(&s.outBuf, &s.sendOffs, &s.sendLens, &s.sendAddrs, n)
+    truncBytes(mut &s.outBuf, 0)
+    truncInts(mut &s.sendOffs)
+    truncInts(mut &s.sendLens)
+    truncI32s(mut &s.sendAddrs)
+}
+
+fn flushConnSlot(s: mut &EpState, idx: int, now: int) {
+    collectConnSend(s, idx, now)
+    flushSendBatch(s)
 }
 
 fn closeConnSlot(s: mut &EpState, idx: int, app: bool, code: int, msg: &str, now: int) {
@@ -794,9 +826,13 @@ pub fn (e: &Endpoint) ioJob(sock: udp.Socket): IoJob {
     return IoJob{ep: e.share(), sock: sock}
 }
 
+const RX_BATCH = 32
+
 pub fn ioTask(j: IoJob): int {
     let IoJob{ep: ep, sock: sock} = move(j)
-    var buf = array(MAX_DGRAM_BUF, byte(0))
+    var buf = array(RX_BATCH * MAX_DGRAM_BUF, byte(0))
+    var sizes = array(RX_BATCH, 0)
+    var addrs = array(RX_BATCH * 7, i32(0))
 
     while true {
         var waitMs = 25
@@ -815,27 +851,24 @@ pub fn ioTask(j: IoJob): int {
         })
         if done || task.cancelled() { break }
 
-        match sock.recvFromFor(mut &buf, waitMs) {
-            Ok(d) {
-                if !d.truncated && d.n > 0 {
-                    handleDatagram(&ep, &buf[0..d.n], d.from)
-                }
-                // Drain any additional queued datagrams without blocking.
-                var burst = 0
-                while burst < 64 {
-                    burst += 1
-                    match sock.tryRecv(mut &buf) {
-                        Ok(opt) {
-                            match opt {
-                                Some(d2) {
-                                    if !d2.truncated && d2.n > 0 {
-                                        handleDatagram(&ep, &buf[0..d2.n], d2.from)
-                                    }
+        match sock.recvBatchFor(mut &buf, MAX_DGRAM_BUF, RX_BATCH, waitMs, mut &sizes, mut &addrs) {
+            Ok(k0) {
+                if k0 > 0 {
+                    handleDatagramBatch(&ep, &buf, MAX_DGRAM_BUF, &sizes, &addrs, k0)
+                    // Drain more queued datagrams only when a full batch arrived.
+                    var k = k0
+                    var batches = 1
+                    while k == RX_BATCH && batches < 3 {
+                        batches += 1
+                        match sock.tryRecvBatch(mut &buf, MAX_DGRAM_BUF, RX_BATCH, mut &sizes, mut &addrs) {
+                            Ok(k2) {
+                                if k2 > 0 {
+                                    handleDatagramBatch(&ep, &buf, MAX_DGRAM_BUF, &sizes, &addrs, k2)
                                 }
-                                None { break }
+                                k = k2
                             }
+                            Err(_) { break }
                         }
-                        Err(_) { break }
                     }
                 }
             }
@@ -844,7 +877,7 @@ pub fn ioTask(j: IoJob): int {
             }
         }
 
-        // Process connection timers and flush pending sends.
+        // Process connection timers and flush pending sends in one batch.
         let now = time.monotonicNs()
         ep.sh.with(fn(s: mut &EpState) {
             for i in 0..len(s.conns) {
@@ -855,9 +888,10 @@ pub fn ioTask(j: IoJob): int {
                     continue
                 }
                 if s.conns[i].quic.hasPendingSend() {
-                    flushConnSlot(s, i, now)
+                    collectConnSend(s, i, now)
                 }
             }
+            flushSendBatch(s)
         })
     }
 
@@ -871,81 +905,93 @@ pub fn ioTask(j: IoJob): int {
     return 0
 }
 
-fn handleDatagram(ep: &Endpoint, dgram: &[byte], from: udp.Addr) {
-    let hdr = match quic.parseHeader(dgram, 8) {
-        Ok(h) { h }
-        Err(_) { return }
-    }
+fn handleDatagramBatch(ep: &Endpoint, buf: &[byte], stride: int, sizes: &[int], addrs: &[i32], count: int) {
     let now = time.monotonicNs()
-    let cidKey = strFromBytes(&hdr.dcid)
     let epSh = ep.sh.share()
 
     ep.sh.with(fn(s: mut &EpState) {
-        match s.byCid.get(&cidKey) {
-            Some(idx) {
-                if s.conns[idx].alive {
-                    let _r = s.conns[idx].quic.recv(dgram, now)
-                    driveConn(s, idx, &epSh, now)
+        var cidBuf = replace(mut &s.cidBuf, [])
+        for i in 0..count {
+            let n = sizes[i]
+            if n <= 0 || n > stride { continue }
+            let start = i * stride
+            let dgram = &buf[start..start + n]
+            let hdr = match quic.parseHeader(dgram, 8) {
+                Ok(h) { h }
+                Err(_) { continue }
+            }
+            let from = udp.addrFromWords(addrs, i)
+            truncBytes(mut &cidBuf, 0)
+            for b in &hdr.dcid { append(mut &cidBuf, b) }
+            var found = false
+            match s.byCid.get(&strView(mut &cidBuf)) {
+                Some(idx) {
+                    found = true
+                    if s.conns[idx].alive {
+                        let _r = s.conns[idx].quic.recv(dgram, now)
+                        driveConn(s, idx, &epSh, now)
+                    }
                 }
-                return
+                None {}
             }
-            None {}
-        }
+            if found { continue }
 
-        // Unknown DCID: must be a supported Initial packet (else Version Negotiation or ignore).
-        if s.stopping || s.stopped { return }
-        if !quic.isSupported(hdr.version) {
-            if len(dgram) >= 1200 {
-                let vn = quic.versionNegotiation(&hdr)
-                let _st = s.sender.trySend(&vn, &from)
+            // Unknown DCID: must be a supported Initial packet (else Version Negotiation or ignore).
+            if s.stopping || s.stopped { continue }
+            if !quic.isSupported(hdr.version) {
+                if len(dgram) >= 1200 {
+                    let vn = quic.versionNegotiation(&hdr)
+                    let _st = s.sender.trySend(&vn, &from)
+                }
+                continue
             }
-            return
-        }
-        match hdr.ty {
-            quic_wire.PacketType.Initial {}
-            else { return }
-        }
-        if len(dgram) < 1200 { return }
-        if s.lim.maxConns > 0 && s.activeConns >= s.lim.maxConns { return }
+            match hdr.ty {
+                quic_wire.PacketType.Initial {}
+                else { continue }
+            }
+            if len(dgram) < 1200 { continue }
+            if s.lim.maxConns > 0 && s.activeConns >= s.lim.maxConns { continue }
 
-        let randRes = crypto.randomBytes(8)
-        if randRes.isErr() { return }
-        let lcid = strToBytes(&randRes.unwrap())
-        let lcidKey = strFromBytes(&lcid)
-        let connRes = quic.accept(&s.cfg, &hdr, lcid, now)
-        if connRes.isErr() { return }
-        var conn = connRes.unwrap()
-        let _r = conn.recv(dgram, now)
+            let randRes = crypto.randomBytes(8)
+            if randRes.isErr() { continue }
+            let lcid = strToBytes(&randRes.unwrap())
+            let lcidKey = strFromBytes(&lcid)
+            let connRes = quic.accept(&s.cfg, &hdr, lcid, now)
+            if connRes.isErr() { continue }
+            var conn = connRes.unwrap()
+            let _r = conn.recv(dgram, now)
 
-        let cid = s.nextConnId
-        s.nextConnId += 1
-        let idx = len(s.conns)
-        append(mut &s.conns, ConnSlot{
-            id: cid,
-            cidKey: lcidKey.clone(),
-            quic: conn,
-            peer: from,
-            peerStr: from.toStr(),
-            alive: true,
-            controlSent: false,
-            peerControlId: -1,
-            peerQpackEncId: -1,
-            peerQpackDecId: -1,
-            peerSettings: h3.defaultSettings(),
-            uniStreams: [],
-            uniIdx: newSecureMap[int, int](),
-            reqStreams: [],
-            reqIdx: newSecureMap[int, int](),
-            reqFree: [],
-            writeWaiters: 0,
-            inFlushQ: false,
-            goawaySent: false,
-            maxPeerBidiSeen: -4,
-        })
-        s.byCid.put(lcidKey, idx)
-        s.byId.put(cid, idx)
-        s.activeConns += 1
-        driveConn(s, idx, &epSh, now)
+            let cid = s.nextConnId
+            s.nextConnId += 1
+            let idx = len(s.conns)
+            append(mut &s.conns, ConnSlot{
+                id: cid,
+                cidKey: lcidKey.clone(),
+                quic: conn,
+                peer: from,
+                peerStr: from.toStr(),
+                alive: true,
+                controlSent: false,
+                peerControlId: -1,
+                peerQpackEncId: -1,
+                peerQpackDecId: -1,
+                peerSettings: h3.defaultSettings(),
+                uniStreams: [],
+                uniIdx: newSecureMap[int, int](),
+                reqStreams: [],
+                reqIdx: newSecureMap[int, int](),
+                reqFree: [],
+                writeWaiters: 0,
+                inFlushQ: false,
+                goawaySent: false,
+                maxPeerBidiSeen: -4,
+            })
+            s.byCid.put(lcidKey, idx)
+            s.byId.put(cid, idx)
+            s.activeConns += 1
+            driveConn(s, idx, &epSh, now)
+        }
+        s.cidBuf = cidBuf
     })
 }
 
@@ -1012,9 +1058,10 @@ pub fn flushTask(ep: Endpoint): int {
                 for idx in &q {
                     s.conns[idx].inFlushQ = false
                     if s.conns[idx].alive && s.conns[idx].quic.hasPendingSend() {
-                        flushConnSlot(s, idx, now)
+                        collectConnSend(s, idx, now)
                     }
                 }
+                flushSendBatch(s)
             }
             if s.stopped {
                 stopped = true
