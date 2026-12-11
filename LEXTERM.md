@@ -93,6 +93,22 @@ Building needs the development packages (the unversioned `.so` linker names)
 for SDL3, OpenGL, FreeType and HarfBuzz, plus the Lexell compiler. No C headers
 are used by LexTerm's FFI, but the linker still needs those libraries.
 
+No exact versions are pinned. The runtime contract is the shared-library
+soname plus the APIs LexTerm calls:
+
+| Library | Tested here | Practical requirement |
+|---|---|---|
+| SDL3 | 3.4.22 | SDL 3.2 or newer (`SDL_GetWindowSizeInPixels`, the SDL3 event structs) |
+| FreeType | libfreetype 2.x, soname 6 (2.15.0 used for the struct offsets) | A libfreetype 2.x with the documented ABI; LexTerm reads `FT_FaceRec`/`FT_GlyphSlotRec` fields by fixed byte offsets rather than through headers |
+| HarfBuzz | 15.2.0 | The stable `hb_*` shaping API, soname 0 |
+| OpenGL | driver-provided | OpenGL 3.3 core; the shaders are `#version 330 core` |
+
+There is no runtime version check beyond the loader's soname match. A library
+with an incompatible ABI can load but produce wrong glyph metrics or crash;
+a missing API fails at load or first call. FreeType is the one to watch: its
+struct layout is the least abstracted part of the interface, although the
+soname-6 ABI has been stable across FreeType 2.x.
+
 If a required shared library is absent, the process never reaches `main`:
 the dynamic loader prints, for example,
 
