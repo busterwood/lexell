@@ -16,6 +16,7 @@ layout(location = 3) in vec4 in_bg;
 layout(location = 4) in vec4 in_border;
 layout(location = 5) in vec2 in_rad_bw;
 layout(location = 6) in uvec2 in_clip_tex_flags;
+layout(location = 7) in vec4 in_bg2;
 
 layout(location = 0) out vec2 v_local;
 layout(location = 1) out vec2 v_size;
@@ -26,6 +27,7 @@ layout(location = 5) out vec2 v_rad_bw;
 layout(location = 6) flat out uint v_clip_tex;
 layout(location = 7) flat out uint v_flags;
 layout(location = 8) flat out vec4 v_box;
+layout(location = 9) out vec4 v_bg2;
 
 layout(set = 1, binding = 0) uniform UBO {
     vec2 res;
@@ -58,6 +60,7 @@ void main() {
     v_clip_tex = in_clip_tex_flags.x;
     v_flags = flags;
     v_box = in_uv;
+    v_bg2 = in_bg2;
 
     vec2 ndc = vec2(p.x / res.x * 2.0 - 1.0, 1.0 - p.y / res.y * 2.0);
     gl_Position = vec4(ndc, 0.0, 1.0);
@@ -74,6 +77,7 @@ layout(location = 5) in vec2 v_rad_bw;
 layout(location = 6) flat in uint v_clip_tex;
 layout(location = 7) flat in uint v_flags;
 layout(location = 8) flat in vec4 v_box;
+layout(location = 9) in vec4 v_bg2;
 
 layout(location = 0) out vec4 out_col;
 
@@ -156,6 +160,14 @@ void main() {
             float outerA = clamp(0.5 - dOuter, 0.0, 1.0);
             if (outerA <= 0.0) { discard; }
             vec4 col = v_bg;
+            if ((v_flags & 16u) != 0u) {
+                float gt = clamp(v_local.y / max(v_size.y, 1.0), 0.0, 1.0);
+                col = mix(v_bg, v_bg2, gt);
+            }
+            if ((v_flags & 32u) != 0u) {
+                float rim = 1.0 - smoothstep(0.0, 1.4, max(v_local.y, 0.0));
+                col.rgb = mix(col.rgb, vec3(1.0), 0.075 * rim);
+            }
             if (bw > 0.0) {
                 vec2 innerHalf = max(halfSize - vec2(bw), vec2(0.0));
                 float rInner = max(r - bw, 0.0);

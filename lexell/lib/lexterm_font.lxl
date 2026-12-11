@@ -78,6 +78,10 @@ pub type FontSet = record {
     faces: []Face                               // [0] is regular; owned, never cloned
     caches: []FastMap[int, GlyphImage]          // one per face, keyed by codepoint
     fallbacks: []int                            // face indices, in lookup order
+    regPath: str                                // regular face source path for deduplication
+    pendingFbNames: []str                       // lazy fallback family names or file paths
+    pendingFbIsFile: []bool                     // true = file path, false = fontconfig family
+    pendingFbNext: int                          // next pending index to probe on demand
     regular: int
     bold: int
     italic: int
@@ -238,21 +242,23 @@ pub fn loadSet(px: int, family: &str, file: &str, fallbacks: []str): Option[Font
         k += 1
     }
 
-    var fb: []int = []
+    // Defer probing and parsing fallback fonts until a glyph actually misses the
+    // regular and style faces; many sessions only ever render from the primary face.
+    var pendNames: []str = []
+    var pendIsFile: []bool = []
     for f in &fallbacks {
-        match fcPathFor(f) {
-            Some(p) { addFallback(size, &p, &regPath, mut &faces, mut &caches, mut &fb) }
-            None {}
+        if len(f) > 0 {
+            append(mut &pendNames, f.clone())
+            append(mut &pendIsFile, false)
         }
     }
     for f in &fallbackFamilies() {
-        match fcPathFor(f) {
-            Some(p) { addFallback(size, &p, &regPath, mut &faces, mut &caches, mut &fb) }
-            None {}
-        }
+        append(mut &pendNames, f.clone())
+        append(mut &pendIsFile, false)
     }
     for p in &fallbackFiles() {
-        addFallback(size, p, &regPath, mut &faces, mut &caches, mut &fb)
+        append(mut &pendNames, p.clone())
+        append(mut &pendIsFile, true)
     }
 
     return Some(FontSet{
@@ -264,12 +270,63 @@ pub fn loadSet(px: int, family: &str, file: &str, fallbacks: []str): Option[Font
         ligatures: true,
         faces: faces,
         caches: caches,
-        fallbacks: fb,
+        fallbacks: [],
+        regPath: regPath,
+        pendingFbNames: pendNames,
+        pendingFbIsFile: pendIsFile,
+        pendingFbNext: 0,
         regular: 0,
         bold: styleIdx[0],
         italic: styleIdx[1],
         boldItalic: styleIdx[2]
     })
+}
+
+// Returns [ascent, lineHeight, cellW] at pixel size px using the primary face.
+pub fn (s: &FontSet) metricsAtPx(px: int): []int {
+    let size = if px < 1 { 1 } else { px }
+    if size == s.px || len(s.faces) == 0 {
+        return [s.ascent, s.lineHeight, s.cellW]
+    }
+    let upem = s.faces[0].font.unitsPerEm
+    if upem <= 0 {
+        return [s.ascent, s.lineHeight, s.cellW]
+    }
+    let asc = scaleRound(s.faces[0].font.ascent, size, upem)
+    let desc = scaleRound(s.faces[0].font.descent, size, upem)
+    let lh = if asc - desc > size { asc - desc } else { size }
+    var cw = s.faces[0].font.advancePx(int('M'), size)
+    if cw < 1 { cw = max(1, (s.cellW * size + s.px / 2) / max(1, s.px)) }
+    return [asc, lh, cw]
+}
+
+// Rasterizes cp in style at arbitrary pixel size px without duplicating FontSet tables.
+pub fn (s: mut &FontSet) glyphAtPx(px: int, cp: int, style: FontStyle): Option[GlyphImage] {
+    let size = if px < 1 { 1 } else { px }
+    if size == s.px {
+        return s.glyph(cp, style)
+    }
+    let m = s.metricsAtPx(size)
+    let asc = m[0]
+    let lh = m[1]
+    let cw = m[2]
+    var n = 0
+    while true {
+        let idx = s.candidateAt(style, n)
+        if idx < 0 { break }
+        n += 1
+        if !s.faceHas(idx, cp) { continue }
+        let img = s.faces[idx].imageAtPx(cp, idx, size)
+        if img.w <= 0 || img.h <= 0 {
+            if s.faces[idx].bitmapOnly { continue }
+            return Some(img)
+        }
+        if img.color {
+            return Some(scaleColor(&img, cw, asc, lh, idx))
+        }
+        return Some(img)
+    }
+    return None
 }
 
 // Design-space variation axes (e.g. ["wght=450"]) are not yet applied by the
@@ -342,7 +399,7 @@ pub fn (s: mut &FontSet) glyph(cp: int, style: FontStyle): Option[GlyphImage] {
 
 // The face index that will supply cp in the requested style, without
 // rasterizing: the same search order as glyph(). -1 when no face has it.
-pub fn (s: &FontSet) faceFor(cp: int, style: FontStyle): int {
+pub fn (s: mut &FontSet) faceFor(cp: int, style: FontStyle): int {
     var n = 0
     while true {
         let idx = s.candidateAt(style, n)
@@ -353,7 +410,7 @@ pub fn (s: &FontSet) faceFor(cp: int, style: FontStyle): int {
     return -1
 }
 
-pub fn (s: &FontSet) has(cp: int, style: FontStyle): bool {
+pub fn (s: mut &FontSet) has(cp: int, style: FontStyle): bool {
     var n = 0
     while true {
         let idx = s.candidateAt(style, n)
@@ -367,7 +424,7 @@ pub fn (s: &FontSet) has(cp: int, style: FontStyle): bool {
 // The advance of cp in the face that would supply it, without rasterizing. For
 // a bitmap-only colour face whose strike is larger than the terminal's cell,
 // it is the downscaled advance glyph() reports, not the strike's.
-pub fn (s: &FontSet) advance(cp: int, style: FontStyle): int {
+pub fn (s: mut &FontSet) advance(cp: int, style: FontStyle): int {
     var n = 0
     while true {
         let idx = s.candidateAt(style, n)
@@ -394,9 +451,10 @@ fn (s: &FontSet) styleIndex(style: FontStyle): int {
 }
 
 // The n-th face the lookup for a style tries, or -1 at the end: the style
-// face, then regular (when that is a different face), then the fallbacks.
-// Computed without allocating, because this runs for every glyph drawn.
-fn (s: &FontSet) candidateAt(style: FontStyle, n: int): int {
+// face, then regular (when that is a different face), then the fallbacks
+// (loading pending fallbacks lazily one at a time as n advances past those
+// already opened).
+fn (s: mut &FontSet) candidateAt(style: FontStyle, n: int): int {
     let si = s.styleIndex(style)
     if n == 0 { return si }
     var k = n - 1
@@ -404,8 +462,10 @@ fn (s: &FontSet) candidateAt(style: FontStyle, n: int): int {
         if k == 0 { return s.regular }
         k -= 1
     }
-    if k < len(s.fallbacks) { return s.fallbacks[k] }
-    return -1
+    while k >= len(s.fallbacks) {
+        if !s.loadNextFallback() { return -1 }
+    }
+    return s.fallbacks[k]
 }
 
 fn (s: &FontSet) faceHas(i: int, cp: int): bool {
@@ -436,12 +496,11 @@ fn (f: mut &Face) imageGid(gid: int, index: int): GlyphImage {
                       color: false, alpha: move(b).alpha, rgba: []}
 }
 
-fn (f: mut &Face) image(cp: int, index: int): GlyphImage {
+fn (f: mut &Face) imageAtPx(cp: int, index: int, px: int): GlyphImage {
     if cp < 0 {
         return GlyphImage{w: 0, h: 0, ox: 0, oy: 0, adv: 0, face: index,
                           color: false, alpha: [], rgba: []}
     }
-    let px = f.px
     if f.font.hasColorBitmaps() {
         match f.font.colorGlyph(cp, px) {
             Some(cg) {
@@ -459,6 +518,10 @@ fn (f: mut &Face) image(cp: int, index: int): GlyphImage {
     let b = f.font.glyph(cp, px)
     return GlyphImage{w: b.w, h: b.h, ox: b.ox, oy: b.oy, adv: b.adv, face: index,
                       color: false, alpha: move(b).alpha, rgba: []}
+}
+
+fn (f: mut &Face) image(cp: int, index: int): GlyphImage {
+    return f.imageAtPx(cp, index, f.px)
 }
 
 // A colour bitmap scaled down to the terminal: box-average it to fit a
@@ -603,19 +666,41 @@ fn hasPath(faces: &[]Face, path: &str): bool {
 
 // Appends path to the fallback chain when it exists, opens, and is not the
 // regular face or a face already loaded.
-fn addFallback(px: int, path: &str, reg: &str, faces: mut &[]Face,
-               caches: mut &[]FastMap[int, GlyphImage], fallbacks: mut &[]int) {
-    if !fs.exists(path) || path == reg { return }
-    if hasPath(faces, path) { return }
-    match loadFallbackFace(px, path) {
+fn (s: mut &FontSet) tryAddFallback(path: &str): bool {
+    if !fs.exists(path) || path == s.regPath { return false }
+    if hasPath(&s.faces, path) { return false }
+    match loadFallbackFace(s.px, path) {
         Some(f) {
-            let idx = len(faces)
-            append(faces, f)
-            append(caches, newFastMap())
-            append(fallbacks, idx)
+            let idx = len(s.faces)
+            append(mut &s.faces, f)
+            append(mut &s.caches, newFastMap())
+            append(mut &s.fallbacks, idx)
+            return true
         }
         None {}
     }
+    return false
+}
+
+// Resolves and opens the next pending fallback candidate, stopping as soon as
+// one face is added or the candidate list is exhausted.
+fn (s: mut &FontSet) loadNextFallback(): bool {
+    while s.pendingFbNext < len(s.pendingFbNames) {
+        let i = s.pendingFbNext
+        s.pendingFbNext += 1
+        let resolved = if s.pendingFbIsFile[i] {
+            Some(s.pendingFbNames[i].clone())
+        } else {
+            fcPathFor(&s.pendingFbNames[i])
+        }
+        match resolved {
+            Some(p) {
+                if s.tryAddFallback(&p) { return true }
+            }
+            None {}
+        }
+    }
+    return false
 }
 
 // A fallback face: any path that opens, with no 'M' and no scalable outlines

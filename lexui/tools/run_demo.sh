@@ -20,8 +20,9 @@ Demos:
 Options:
   --inspector Start workbench with the secondary OS Inspector window open
   --x11       Force X11/XWayland video driver on Linux
-  --light     Start host in Light theme
-  --dark      Start host in Dark theme
+  --light     Start host in Nordic Paper Light theme
+  --dark      Start host in Obsidian Dark theme
+  --theme T   Start host with named theme (cupertino, weissach, gaydon, ingolstadt, atelier, wetzlar, ...)
   --ctrl      Also expose a control socket and print the lexui-ctl inspect command
   --rebuild   Rebuild binaries via lexui/tools/build.sh before launching
   -h, --help  Show this help
@@ -55,6 +56,14 @@ while [ $# -gt 0 ]; do
         --dark)
             host_flags="$host_flags --theme dark"
             shift
+            ;;
+        --theme)
+            if [ $# -lt 2 ]; then
+                echo "--theme requires a value" >&2
+                exit 2
+            fi
+            host_flags="$host_flags --theme $2"
+            shift 2
             ;;
         --ctrl)
             use_ctrl=1
