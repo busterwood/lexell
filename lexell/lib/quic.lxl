@@ -1,4 +1,4 @@
-// quic: sans-IO QUIC v1 (RFC 9000, 9001, 9002) server transport.
+// quic: sans-IO QUIC v1 (RFC 9000, 9001, 9002) client and server transport.
 //
 // Shape follows quiche's sans-IO Conn: the caller owns the UDP socket, routes
 // datagrams by Destination Connection ID (parseHeader), feeds them to recv(),
@@ -54,6 +54,36 @@ pub fn serverConfig(tlsCtx: tls.Context): ServerConfig {
         initialMaxStreamDataUni: 65536,
         initialMaxStreamsBidi: 100,
         initialMaxStreamsUni: 3,
+        maxUdpPayloadSize: 1350,
+        cidLen: 8,
+    }
+}
+
+pub type ClientConfig = record {
+    pub tls: tls.Context
+    pub alpn: str
+    pub maxIdleTimeoutMs: int
+    pub initialMaxData: int
+    pub initialMaxStreamDataBidiLocal: int
+    pub initialMaxStreamDataBidiRemote: int
+    pub initialMaxStreamDataUni: int
+    pub initialMaxStreamsBidi: int
+    pub initialMaxStreamsUni: int
+    pub maxUdpPayloadSize: int
+    pub cidLen: int
+}
+
+pub fn clientConfig(tlsCtx: tls.Context): ClientConfig {
+    return ClientConfig{
+        tls: tlsCtx,
+        alpn: "h3",
+        maxIdleTimeoutMs: 30000,
+        initialMaxData: 1048576,
+        initialMaxStreamDataBidiLocal: 262144,
+        initialMaxStreamDataBidiRemote: 262144,
+        initialMaxStreamDataUni: 65536,
+        initialMaxStreamsBidi: 100,
+        initialMaxStreamsUni: 32,
         maxUdpPayloadSize: 1350,
         cidLen: 8,
     }
@@ -174,6 +204,7 @@ type StreamState = record {
 }
 
 pub type Conn = record {
+    isServer: bool
     tls: quic_tls.Session
     spaces: []Space
     recovery: quic_recovery.Recovery
@@ -184,6 +215,10 @@ pub type Conn = record {
     localCid: []byte
     peerCid: []byte
     origDcid: []byte
+    peerCidSet: bool
+    retryToken: []byte
+    gotRetry: bool
+    retryScid: Option[[]byte]
 
     // State flags
     gotInitial: bool
@@ -225,6 +260,7 @@ pub type Conn = record {
     nextPeerUni: int
     peerMaxStreamsBidi: int
     peerMaxStreamsUni: int
+    nextLocalBidi: int
     nextLocalUni: int
 
     streams: []StreamState
@@ -310,6 +346,7 @@ pub fn accept(cfg: &ServerConfig, hdr: &quic_wire.Header, localCid: []byte, now:
     let idleNs = if cfg.maxIdleTimeoutMs > 0 { cfg.maxIdleTimeoutMs * 1000000 } else { 0 }
 
     return Ok(Conn{
+        isServer: true,
         tls: sess,
         spaces: spaces,
         recovery: quic_recovery.newRecovery(MAX_DGRAM_HANDSHAKE),
@@ -320,6 +357,10 @@ pub fn accept(cfg: &ServerConfig, hdr: &quic_wire.Header, localCid: []byte, now:
         localCid: localCid,
         peerCid: hdr.scid.clone(),
         origDcid: hdr.dcid.clone(),
+        peerCidSet: true,
+        retryToken: [],
+        gotRetry: false,
+        retryScid: None,
         gotInitial: false,
         addrValidated: false,
         established: false,
@@ -353,6 +394,7 @@ pub fn accept(cfg: &ServerConfig, hdr: &quic_wire.Header, localCid: []byte, now:
         nextPeerUni: 0,
         peerMaxStreamsBidi: 0,
         peerMaxStreamsUni: 0,
+        nextLocalBidi: 0,
         nextLocalUni: 0,
         streams: [],
         streamIdx: newSecureMap[int, int](),
@@ -369,6 +411,118 @@ pub fn accept(cfg: &ServerConfig, hdr: &quic_wire.Header, localCid: []byte, now:
         sealHdr: [],
         sealPlain: [],
     })
+}
+
+// Creates a new client connection to serverName (SNI and certificate name),
+// queuing the initial TLS ClientHello ready for the first send().
+pub fn connect(cfg: &ClientConfig, serverName: &str, localCid: []byte, initDcid: []byte, now: int): Result[Conn, Error] {
+    if len(initDcid) < 8 || len(initDcid) > 20 {
+        return Err(Error{code: quic_wire.INTERNAL_ERROR, msg: "initial DCID must be 8..20 bytes"})
+    }
+    let ikRes = quic_crypto.initialKeys(&initDcid)
+    if ikRes.isErr() { return Err(Error{code: quic_wire.INTERNAL_ERROR, msg: ikRes.unwrapErr().toStr()}) }
+    let quic_crypto.InitialKeys{client: ikClient, server: ikServer} = ikRes.unwrap()
+
+    var localTp = quic_wire.defaultParams()
+    localTp.initialScid = Some(localCid.clone())
+    localTp.maxIdleTimeout = cfg.maxIdleTimeoutMs
+    localTp.maxUdpPayloadSize = 1472
+    localTp.initialMaxData = cfg.initialMaxData
+    localTp.initialMaxStreamDataBidiLocal = cfg.initialMaxStreamDataBidiLocal
+    localTp.initialMaxStreamDataBidiRemote = cfg.initialMaxStreamDataBidiRemote
+    localTp.initialMaxStreamDataUni = cfg.initialMaxStreamDataUni
+    localTp.initialMaxStreamsBidi = cfg.initialMaxStreamsBidi
+    localTp.initialMaxStreamsUni = cfg.initialMaxStreamsUni
+    localTp.ackDelayExponent = 3
+    localTp.maxAckDelay = 25
+    localTp.disableActiveMigration = true
+    localTp.activeConnectionIdLimit = 2
+
+    let tpBytes = quic_wire.encodeParams(&localTp)
+    let sess = match quic_tls.client(&cfg.tls, serverName, &cfg.alpn, &tpBytes) {
+        Ok(s) { s }
+        Err(e) { return Err(Error{code: e.quicCode(), msg: e.toStr()}) }
+    }
+
+    var sp0 = newSpace()
+    append(mut &sp0.sendKeys, ikClient)
+    append(mut &sp0.recvKeys, ikServer)
+    let spaces: []Space = [sp0, newSpace(), newSpace()]
+
+    var maxDgram = cfg.maxUdpPayloadSize
+    if maxDgram < 1200 { maxDgram = 1200 }
+    if maxDgram > MAX_DGRAM_APP { maxDgram = MAX_DGRAM_APP }
+
+    let idleNs = if cfg.maxIdleTimeoutMs > 0 { cfg.maxIdleTimeoutMs * 1000000 } else { 0 }
+
+    var c = Conn{
+        isServer: false,
+        tls: sess,
+        spaces: spaces,
+        recovery: quic_recovery.newRecovery(MAX_DGRAM_HANDSHAKE),
+        localTp: localTp,
+        peerTp: quic_wire.defaultParams(),
+        gotPeerTp: false,
+        cidLen: len(localCid),
+        localCid: localCid,
+        peerCid: initDcid.clone(),
+        origDcid: initDcid,
+        peerCidSet: false,
+        retryToken: [],
+        gotRetry: false,
+        retryScid: None,
+        gotInitial: false,
+        addrValidated: true,
+        established: false,
+        handshakeConfirmed: false,
+        sendHandshakeDone: false,
+        handshakeDoneAcked: false,
+        closing: false,
+        draining: false,
+        finished: false,
+        closeToSend: false,
+        closeInfo: None,
+        peerClose: None,
+        drainUntil: -1,
+        lastActivity: now,
+        idleTimeoutNs: idleNs,
+        bytesRecv: 0,
+        bytesSent: 0,
+        maxDgramSize: maxDgram,
+        localMaxData: cfg.initialMaxData,
+        localMaxDataWindow: cfg.initialMaxData,
+        rxData: 0,
+        rxConsumed: 0,
+        sendMaxData: false,
+        peerMaxData: 0,
+        txData: 0,
+        localMaxStreamsBidi: cfg.initialMaxStreamsBidi,
+        localMaxStreamsUni: cfg.initialMaxStreamsUni,
+        sendMaxStreamsBidi: false,
+        sendMaxStreamsUni: false,
+        nextPeerBidi: 0,
+        nextPeerUni: 0,
+        peerMaxStreamsBidi: 0,
+        peerMaxStreamsUni: 0,
+        nextLocalBidi: 0,
+        nextLocalUni: 0,
+        streams: [],
+        streamIdx: newSecureMap[int, int](),
+        liveStreams: [],
+        freeStreams: [],
+        readableQ: [],
+        sendQ: [],
+        ctrlQ: [],
+        streamCursor: 0,
+        pathResponses: [],
+        keyPhase: false,
+        prevAppRecv: [],
+        prevAppMaxPn: -1,
+        sealHdr: [],
+        sealPlain: [],
+    }
+    c.advanceTls(now)
+    return Ok(c)
 }
 
 fn truncBytes(b: mut &[]byte, n: int) {
@@ -461,6 +615,48 @@ pub fn (c: mut &Conn) recv(dgram: &[byte], now: int): Result[Unit, Error] {
         }
         if hdr.size <= 0 || off + hdr.size > len(dgram) { break }
 
+        // Client Retry packet handling (RFC 9000 17.2.5 / RFC 9001 5.8).
+        match hdr.ty {
+            quic_wire.PacketType.Retry {
+                if !c.isServer && !c.gotRetry && !c.gotInitial && len(hdr.token) > 0 &&
+                   !bytesEq(&hdr.scid, &c.origDcid) && hdr.size > 16 {
+                    let pktSlice = &dgram[off..off + hdr.size]
+                    let withoutTag = &pktSlice[0..hdr.size - 16]
+                    let recvTag = &pktSlice[hdr.size - 16..hdr.size]
+                    match quic_crypto.retryIntegrityTag(&c.origDcid, withoutTag) {
+                        Ok(expTag) {
+                            if bytesEq(&expTag, recvTag) {
+                                let ikRes = quic_crypto.initialKeys(&hdr.scid)
+                                if ikRes.isOk() {
+                                    let quic_crypto.InitialKeys{client: ikClient, server: ikServer} = ikRes.unwrap()
+                                    c.gotRetry = true
+                                    c.retryToken = hdr.token.clone()
+                                    c.retryScid = Some(hdr.scid.clone())
+                                    c.peerCid = hdr.scid.clone()
+                                    c.peerCidSet = true
+                                    c.spaces[INITIAL].sendKeys = [ikClient]
+                                    c.spaces[INITIAL].recvKeys = [ikServer]
+                                    c.spaces[INITIAL].sent = newSecureMap[int, SentPkt]()
+                                    c.spaces[INITIAL].ackNeeded = false
+                                    c.spaces[INITIAL].probes = 0
+                                    let sentCh = c.spaces[INITIAL].cryptoSend.sentOffset()
+                                    if sentCh > 0 {
+                                        c.spaces[INITIAL].cryptoSend.onLost(0, sentCh, false)
+                                    }
+                                    c.recovery = quic_recovery.newRecovery(MAX_DGRAM_HANDSHAKE)
+                                    c.lastActivity = now
+                                }
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+                off += hdr.size
+                continue
+            }
+            else {}
+        }
+
         let space = match hdr.ty {
             quic_wire.PacketType.Initial { INITIAL }
             quic_wire.PacketType.Handshake { HANDSHAKE }
@@ -473,7 +669,7 @@ pub fn (c: mut &Conn) recv(dgram: &[byte], now: int): Result[Unit, Error] {
         }
 
         // RFC 9000 section 14.1: client Initial datagram must be at least 1200 bytes.
-        if space == INITIAL && !c.gotInitial && len(dgram) < 1200 {
+        if c.isServer && space == INITIAL && !c.gotInitial && len(dgram) < 1200 {
             return Ok(Unit{})
         }
 
@@ -565,14 +761,26 @@ pub fn (c: mut &Conn) recv(dgram: &[byte], now: int): Result[Unit, Error] {
             return Ok(Unit{})
         }
 
-        if space == INITIAL { c.gotInitial = true }
-        if space == HANDSHAKE {
-            if !c.addrValidated {
-                c.addrValidated = true
-                c.recovery.setAmplificationBlocked(false)
+        if space == INITIAL {
+            c.gotInitial = true
+            if !c.isServer && !c.peerCidSet {
+                c.peerCid = hdr.scid.clone()
+                c.peerCidSet = true
             }
-            if !c.spaces[INITIAL].discarded {
-                c.discardSpace(INITIAL, now)
+        }
+        if space == HANDSHAKE {
+            if !c.isServer && !c.peerCidSet {
+                c.peerCid = hdr.scid.clone()
+                c.peerCidSet = true
+            }
+            if c.isServer {
+                if !c.addrValidated {
+                    c.addrValidated = true
+                    c.recovery.setAmplificationBlocked(false)
+                }
+                if !c.spaces[INITIAL].discarded {
+                    c.discardSpace(INITIAL, now)
+                }
             }
         }
 
@@ -755,9 +963,9 @@ fn (c: mut &Conn) handleFrame(space: int, f: quic_wire.Frame, plain: &[byte], no
         }
         quic_wire.Frame.MaxStreamData(id, max) {
             // Peer raises our send window on stream id.
-            let ty = id & 3
-            if ty == 2 {
-                // Client-initiated uni stream: server never sends on it.
+            let peerUniTy = if c.isServer { 2 } else { 3 }
+            if (id & 3) == peerUniTy {
+                // Peer-initiated uni stream: we never send on it.
                 c.failTransport(quic_wire.STREAM_STATE_ERROR, "MAX_STREAM_DATA on peer uni stream", now)
                 return false
             }
@@ -785,9 +993,12 @@ fn (c: mut &Conn) handleFrame(space: int, f: quic_wire.Frame, plain: &[byte], no
         quic_wire.Frame.NewConnectionId(_, _, _, _) { return true }
         quic_wire.Frame.RetireConnectionId(_) { return true }
         quic_wire.Frame.NewToken(_) {
-            // RFC 9000 19.7: a server MUST treat receipt of NEW_TOKEN as PROTOCOL_VIOLATION.
-            c.failTransport(quic_wire.PROTOCOL_VIOLATION, "server received NEW_TOKEN", now)
-            return false
+            if c.isServer {
+                // RFC 9000 19.7: a server MUST treat receipt of NEW_TOKEN as PROTOCOL_VIOLATION.
+                c.failTransport(quic_wire.PROTOCOL_VIOLATION, "server received NEW_TOKEN", now)
+                return false
+            }
+            return true
         }
         quic_wire.Frame.PathChallenge(data) {
             if len(c.pathResponses) < 4 {
@@ -801,9 +1012,18 @@ fn (c: mut &Conn) handleFrame(space: int, f: quic_wire.Frame, plain: &[byte], no
             return false
         }
         quic_wire.Frame.HandshakeDone {
-            // RFC 9000 19.20: server receiving HANDSHAKE_DONE is PROTOCOL_VIOLATION.
-            c.failTransport(quic_wire.PROTOCOL_VIOLATION, "server received HANDSHAKE_DONE", now)
-            return false
+            if c.isServer {
+                // RFC 9000 19.20: server receiving HANDSHAKE_DONE is PROTOCOL_VIOLATION.
+                c.failTransport(quic_wire.PROTOCOL_VIOLATION, "server received HANDSHAKE_DONE", now)
+                return false
+            }
+            if !c.handshakeConfirmed {
+                c.handshakeConfirmed = true
+                c.recovery.setHandshakeConfirmed()
+                // RFC 9001 4.9.2: client discards Handshake keys upon handshake confirmation.
+                c.discardSpace(HANDSHAKE, now)
+            }
+            return true
         }
     }
     return true
@@ -906,14 +1126,14 @@ fn (c: mut &Conn) advanceTls(now: int) {
     for ev in evs {
         match ev {
             quic_tls.Event.PeerParams(raw) {
-                let tpRes = quic_wire.decodeParams(&raw, false)
+                let tpRes = quic_wire.decodeParams(&raw, !c.isServer)
                 if tpRes.isErr() {
                     let e = tpRes.unwrapErr()
                     c.failTransport(e.code, &e.msg, now)
                     return
                 }
                 let tp = tpRes.unwrap()
-                // RFC 9000 7.3: peer's initial_source_connection_id must match the client's SCID.
+                // RFC 9000 7.3: peer's initial_source_connection_id must match peer's SCID.
                 match &tp.initialScid {
                     Some(sc) {
                         if !bytesEq(sc, &c.peerCid) {
@@ -924,6 +1144,40 @@ fn (c: mut &Conn) advanceTls(now: int) {
                     None {
                         c.failTransport(quic_wire.TRANSPORT_PARAMETER_ERROR, "missing initial_source_connection_id", now)
                         return
+                    }
+                }
+                if !c.isServer {
+                    // RFC 9000 7.3: server's original_destination_connection_id must match our initial DCID.
+                    match &tp.originalDcid {
+                        Some(od) {
+                            if !bytesEq(od, &c.origDcid) {
+                                c.failTransport(quic_wire.TRANSPORT_PARAMETER_ERROR, "original_destination_connection_id mismatch", now)
+                                return
+                            }
+                        }
+                        None {
+                            c.failTransport(quic_wire.TRANSPORT_PARAMETER_ERROR, "missing original_destination_connection_id", now)
+                            return
+                        }
+                    }
+                    if c.gotRetry {
+                        match &c.retryScid {
+                            Some(want) {
+                                match &tp.retryScid {
+                                    Some(got) {
+                                        if !bytesEq(got, want) {
+                                            c.failTransport(quic_wire.TRANSPORT_PARAMETER_ERROR, "retry_source_connection_id mismatch", now)
+                                            return
+                                        }
+                                    }
+                                    None {
+                                        c.failTransport(quic_wire.TRANSPORT_PARAMETER_ERROR, "missing retry_source_connection_id", now)
+                                        return
+                                    }
+                                }
+                            }
+                            None {}
+                        }
                     }
                 }
                 c.peerTp = tp
@@ -991,30 +1245,36 @@ fn (c: mut &Conn) advanceTls(now: int) {
             return
         }
         c.established = true
-        c.handshakeConfirmed = true
-        c.sendHandshakeDone = true
-        c.recovery.setHandshakeConfirmed()
-        // RFC 9001 4.9.2: server discards Handshake keys once the handshake is confirmed.
-        c.discardSpace(HANDSHAKE, now)
+        if c.isServer {
+            c.handshakeConfirmed = true
+            c.sendHandshakeDone = true
+            c.recovery.setHandshakeConfirmed()
+            // RFC 9001 4.9.2: server discards Handshake keys once the handshake is confirmed.
+            c.discardSpace(HANDSHAKE, now)
+        }
     }
 }
 
 // ---------------------------------------------------------------- stream management
 
+fn (c: &Conn) isLocalStream(id: int): bool {
+    return if c.isServer { (id & 1) == 1 } else { (id & 1) == 0 }
+}
+
 fn (c: mut &Conn) createStream(id: int): int {
-    let ty = id & 3
-    let recvWin = if ty == 0 { c.localTp.initialMaxStreamDataBidiRemote }
-                  else if ty == 1 { c.localTp.initialMaxStreamDataBidiLocal }
-                  else if ty == 2 { c.localTp.initialMaxStreamDataUni }
-                  else { 0 }
-    // Peer's flow control limit on what WE can send on stream id (RFC 9000 18.2):
-    // Client-initiated bidi (ty == 0): peer's initial_max_stream_data_bidi_local.
-    // Server-initiated bidi (ty == 1): peer's initial_max_stream_data_bidi_remote.
-    // Server-initiated uni (ty == 3): peer's initial_max_stream_data_uni.
-    let sendLim = if ty == 0 { c.peerTp.initialMaxStreamDataBidiLocal }
-                  else if ty == 1 { c.peerTp.initialMaxStreamDataBidiRemote }
-                  else if ty == 3 { c.peerTp.initialMaxStreamDataUni }
-                  else { 0 }
+    let localInit = c.isLocalStream(id)
+    let isUni = (id & 2) != 0
+    // Receive window (our localTp) and send limit (peer's peerTp), RFC 9000 18.2.
+    let recvWin = if isUni {
+        if localInit { 0 } else { c.localTp.initialMaxStreamDataUni }
+    } else {
+        if localInit { c.localTp.initialMaxStreamDataBidiLocal } else { c.localTp.initialMaxStreamDataBidiRemote }
+    }
+    let sendLim = if isUni {
+        if localInit { c.peerTp.initialMaxStreamDataUni } else { 0 }
+    } else {
+        if localInit { c.peerTp.initialMaxStreamDataBidiRemote } else { c.peerTp.initialMaxStreamDataBidiLocal }
+    }
     let st = StreamState{
         id: id,
         alive: true,
@@ -1055,35 +1315,35 @@ fn (c: mut &Conn) getOrCreateRecvStream(id: int, now: int): Option[int] {
         Some(idx) { return Some(idx) }
         None {}
     }
-    let ty = id & 3
-    if ty == 3 {
-        // Server-initiated uni stream: peer cannot send on it.
-        c.failTransport(quic_wire.STREAM_STATE_ERROR, "received data on local uni stream", now)
-        return None
-    }
-    if ty == 1 {
-        // Server-initiated bidi stream not opened by server.
-        c.failTransport(quic_wire.STREAM_STATE_ERROR, "received data on unopened local bidi stream", now)
+    let localInit = c.isLocalStream(id)
+    let isUni = (id & 2) != 0
+    if localInit {
+        if isUni {
+            c.failTransport(quic_wire.STREAM_STATE_ERROR, "received data on local uni stream", now)
+        } else {
+            c.failTransport(quic_wire.STREAM_STATE_ERROR, "received data on unopened local bidi stream", now)
+        }
         return None
     }
     let seq = id >> 2
-    if ty == 0 {
+    if !isUni {
         if seq >= c.localMaxStreamsBidi {
             c.failTransport(quic_wire.STREAM_LIMIT_ERROR, "peer exceeded max bidi streams", now)
             return None
         }
+        let bidiBit = if c.isServer { 0 } else { 1 }
         while c.nextPeerBidi <= seq {
-            let _i = c.createStream(c.nextPeerBidi * 4)
+            let _i = c.createStream(c.nextPeerBidi * 4 + bidiBit)
             c.nextPeerBidi += 1
         }
     } else {
-        // ty == 2: client-initiated uni
         if seq >= c.localMaxStreamsUni {
             c.failTransport(quic_wire.STREAM_LIMIT_ERROR, "peer exceeded max uni streams", now)
             return None
         }
+        let uniBits = if c.isServer { 2 } else { 3 }
         while c.nextPeerUni <= seq {
-            let _i = c.createStream(c.nextPeerUni * 4 + 2)
+            let _i = c.createStream(c.nextPeerUni * 4 + uniBits)
             c.nextPeerUni += 1
         }
     }
@@ -1095,8 +1355,7 @@ fn (c: mut &Conn) getOrCreateSendStreamForPeerFrame(id: int, now: int): Option[i
         Some(idx) { return Some(idx) }
         None {}
     }
-    let ty = id & 3
-    if ty == 0 {
+    if !c.isLocalStream(id) && (id & 2) == 0 {
         return c.getOrCreateRecvStream(id, now)
     }
     c.failTransport(quic_wire.STREAM_STATE_ERROR, "control frame for unopened stream", now)
@@ -1143,14 +1402,23 @@ fn (c: mut &Conn) retireStream(idx: int) {
 
 fn (c: mut &Conn) maybeGrantStreamCredit(idx: int) {
     if !c.streams[idx].alive { return }
-    let ty = c.streams[idx].id & 3
-    if ty != 0 || c.streams[idx].bidiCountedDone { return }
-    let recvDone = (c.streams[idx].recv.isFinished() && c.streams[idx].finNotified) || c.streams[idx].peerReset.isSome()
-    let sendDone = c.streams[idx].send.isDone() || c.streams[idx].resetSent
+    let sid = c.streams[idx].id
+    let localInit = c.isLocalStream(sid)
+    let isUni = (sid & 2) != 0
+    if c.streams[idx].bidiCountedDone { return }
+    let recvDone = (isUni && localInit) || (c.streams[idx].recv.isFinished() && c.streams[idx].finNotified) || c.streams[idx].peerReset.isSome()
+    let sendDone = (isUni && !localInit) || c.streams[idx].send.isDone() || c.streams[idx].resetSent
     if recvDone && sendDone {
         c.streams[idx].bidiCountedDone = true
-        c.localMaxStreamsBidi += 1
-        c.sendMaxStreamsBidi = true
+        if !localInit {
+            if isUni {
+                c.localMaxStreamsUni += 1
+                c.sendMaxStreamsUni = true
+            } else {
+                c.localMaxStreamsBidi += 1
+                c.sendMaxStreamsBidi = true
+            }
+        }
         if !c.streams[idx].sendMaxStreamData && !c.streams[idx].resetToSend && !c.streams[idx].stopToSend {
             c.retireStream(idx)
         }
@@ -1159,10 +1427,19 @@ fn (c: mut &Conn) maybeGrantStreamCredit(idx: int) {
 
 // ---------------------------------------------------------------- public stream API
 
+pub fn (c: mut &Conn) openBidi(): Result[int, StreamError] {
+    if c.closing || c.draining || c.finished { return Err(StreamError.Closed) }
+    if c.nextLocalBidi >= c.peerMaxStreamsBidi { return Err(StreamError.StreamLimit) }
+    let id = c.nextLocalBidi * 4 + (if c.isServer { 1 } else { 0 })
+    c.nextLocalBidi += 1
+    let _idx = c.createStream(id)
+    return Ok(id)
+}
+
 pub fn (c: mut &Conn) openUni(): Result[int, StreamError] {
     if c.closing || c.draining || c.finished { return Err(StreamError.Closed) }
     if c.nextLocalUni >= c.peerMaxStreamsUni { return Err(StreamError.StreamLimit) }
-    let id = c.nextLocalUni * 4 + 3
+    let id = c.nextLocalUni * 4 + (if c.isServer { 3 } else { 2 })
     c.nextLocalUni += 1
     let _idx = c.createStream(id)
     return Ok(id)
@@ -1216,7 +1493,7 @@ pub fn (c: mut &Conn) streamSend(id: int, data: &[byte], fin: bool): Result[int,
         Some(code) { return Err(StreamError.Stopped(code)) }
         None {}
     }
-    if (id & 3) == 2 { return Err(StreamError.InvalidState) }
+    if !c.isLocalStream(id) && (id & 2) != 0 { return Err(StreamError.InvalidState) }
     if c.streams[idx].resetSent || c.streams[idx].resetToSend {
         return Err(StreamError.InvalidState)
     }
@@ -1362,7 +1639,8 @@ pub fn (c: mut &Conn) send(out: mut &[]byte, now: int): int {
         } else {
             let pty = if sp == INITIAL { quic_wire.PacketType.Initial } else { quic_wire.PacketType.Handshake }
             let emptyTok: []byte = []
-            lenOff = quic_wire.putLongHeader(out, pty, quic_wire.VERSION_1, &c.peerCid, &c.localCid, &emptyTok, pnLen)
+            let tok: &[]byte = if sp == INITIAL && !c.isServer { &c.retryToken } else { &emptyTok }
+            lenOff = quic_wire.putLongHeader(out, pty, quic_wire.VERSION_1, &c.peerCid, &c.localCid, tok, pnLen)
         }
         let pnOffset = len(out)
         quic_wire.putPacketNumber(out, pn, pnLen)
@@ -1443,7 +1721,8 @@ fn (c: mut &Conn) buildPacket(sp: int, out: mut &[]byte, maxBytes: int, isProbe:
     } else {
         let pty = if sp == INITIAL { quic_wire.PacketType.Initial } else { quic_wire.PacketType.Handshake }
         let emptyTok: []byte = []
-        lenOff = quic_wire.putLongHeader(out, pty, quic_wire.VERSION_1, &c.peerCid, &c.localCid, &emptyTok, pnLen)
+        let tok: &[]byte = if sp == INITIAL && !c.isServer { &c.retryToken } else { &emptyTok }
+        lenOff = quic_wire.putLongHeader(out, pty, quic_wire.VERSION_1, &c.peerCid, &c.localCid, tok, pnLen)
     }
     let pnOffset = len(out)
     quic_wire.putPacketNumber(out, pn, pnLen)
@@ -1633,6 +1912,15 @@ fn (c: mut &Conn) buildPacket(sp: int, out: mut &[]byte, maxBytes: int, isProbe:
         append(mut &out, byte(0))
     }
 
+    // RFC 9000 section 14.1: client Initial datagrams must be padded to at least 1200 bytes.
+    if !c.isServer && sp == INITIAL {
+        let wantEnd = pktStart + MAX_DGRAM_HANDSHAKE - quic_crypto.TAG_LEN
+        let padTo = if wantEnd < maxEnd { wantEnd } else { maxEnd }
+        while len(out) < padTo {
+            append(mut &out, byte(0))
+        }
+    }
+
     if lenOff >= 0 {
         quic_wire.setVarint2(out, lenOff, (len(out) - pnOffset) + quic_crypto.TAG_LEN)
     }
@@ -1669,6 +1957,10 @@ fn (c: mut &Conn) buildPacket(sp: int, out: mut &[]byte, maxBytes: int, isProbe:
         ackEliciting: ackEliciting,
         inFlight: ackEliciting,
     }, now)
+    // RFC 9001 section 4.9.1: client discards Initial keys when it first sends a Handshake packet.
+    if !c.isServer && sp == HANDSHAKE && !c.spaces[INITIAL].discarded {
+        c.discardSpace(INITIAL, now)
+    }
     return pktSize
 }
 
@@ -1717,13 +2009,27 @@ pub fn (c: mut &Conn) onTimeout(now: int) {
 
 // ---------------------------------------------------------------- inspection
 
+pub fn (c: &Conn) isServerRole(): bool { return c.isServer }
 pub fn (c: &Conn) isEstablished(): bool { return c.established }
+pub fn (c: &Conn) isHandshakeConfirmed(): bool { return c.handshakeConfirmed }
 pub fn (c: &Conn) isClosed(): bool { return c.finished }
 pub fn (c: &Conn) isDraining(): bool { return c.draining }
 pub fn (c: &Conn) isClosing(): bool { return c.closing }
 pub fn (c: &Conn) localCid(): &[]byte { return &c.localCid }
 pub fn (c: &Conn) peerCid(): &[]byte { return &c.peerCid }
 pub fn (c: &Conn) alpn(): str { return c.tls.alpn() }
+pub fn (c: &Conn) srttMs(): int { return c.recovery.smoothedRtt() / 1000000 }
+pub fn (c: &Conn) peerMaxStreamsBidi(): int { return c.peerMaxStreamsBidi }
+pub fn (c: &Conn) peerMaxStreamsUni(): int { return c.peerMaxStreamsUni }
+pub fn (c: &Conn) canOpenBidi(): bool {
+    return !c.closing && !c.draining && !c.finished && c.nextLocalBidi < c.peerMaxStreamsBidi
+}
+pub fn (c: &Conn) localError(): Option[CloseInfo] {
+    match &c.closeInfo {
+        Some(i) { return Some(CloseInfo{app: i.app, code: i.code, reason: i.reason.clone()}) }
+        None { return None }
+    }
+}
 pub fn (c: &Conn) peerError(): Option[CloseInfo] {
     match &c.peerClose {
         Some(i) { return Some(CloseInfo{app: i.app, code: i.code, reason: i.reason.clone()}) }

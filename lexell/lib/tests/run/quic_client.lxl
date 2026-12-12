@@ -1,0 +1,177 @@
+// quic_client: sans-IO QUIC v1 client <-> server tests — handshake, 1200-byte
+// Initial padding, HANDSHAKE_DONE confirmation, bidi & uni stream exchange,
+// 200 KB flow control transfer, packet loss + PTO recovery, Retry token flow,
+// and CONNECTION_CLOSE.
+// needs: ssl
+// expect: handshake: ok alpn=h3 confirmed=true init_len=1200
+// expect: streams: bidi=hello-server uni_c=c2s uni_s=s2c
+// expect: big_xfer: 200000 ok=true
+// expect: loss_pto: ok
+// expect: retry: ok confirmed=true
+// expect: close: app=true code=256 reason=done
+import "tls"
+import "quic"
+import "quic_wire"
+import "quic_crypto"
+import "../support/tlstest" as tt
+
+fn pumpPair(cli: mut &quic.Conn, srv: mut &quic.Conn, now: mut &int, dropNextC2S: mut &bool) {
+    for _round in 0..40 {
+        var moved = false
+        var dgram: []byte = []
+        while cli.send(mut &dgram, now) > 0 {
+            moved = true
+            if dropNextC2S {
+                dropNextC2S = false
+            } else {
+                srv.recv(&dgram, now).unwrap()
+            }
+            dgram = []
+        }
+        while srv.send(mut &dgram, now) > 0 {
+            moved = true
+            cli.recv(&dgram, now).unwrap()
+            dgram = []
+        }
+        now += 1000000
+        if !moved { break }
+    }
+}
+
+fn main() {
+    tt.pki()
+    let sctx = tt.serverContext("srv")
+    let cctx = tls.client(tt.clientOptions()).unwrap()
+
+    // 1. Handshake + 1200-byte Initial + HANDSHAKE_DONE confirmation
+    var now = 1000000000
+    let ccfg = quic.clientConfig(cctx.share())
+    let scfg = quic.serverConfig(sctx.share())
+    let cliCid: []byte = [byte(1), byte(2), byte(3), byte(4), byte(5), byte(6), byte(7), byte(8)]
+    let initDcid: []byte = [byte(11), byte(12), byte(13), byte(14), byte(15), byte(16), byte(17), byte(18)]
+    let srvCid: []byte = [byte(21), byte(22), byte(23), byte(24), byte(25), byte(26), byte(27), byte(28)]
+
+    var cli = quic.connect(&ccfg, "localhost", cliCid, initDcid, now).unwrap()
+    var first: []byte = []
+    let initLen = cli.send(mut &first, now)
+    let hdr = quic.parseHeader(&first, 8).unwrap()
+    var srv = quic.accept(&scfg, &hdr, srvCid, now).unwrap()
+    srv.recv(&first, now).unwrap()
+    var drop = false
+    pumpPair(mut &cli, mut &srv, mut &now, mut &drop)
+    if !cli.isEstablished() || !srv.isEstablished() { panic("not established") }
+    println("handshake: ok alpn=" + cli.alpn() + " confirmed=" + cli.isHandshakeConfirmed().toStr() + " init_len=" + initLen.toStr())
+
+    // 2. Bidi + client uni + server uni streams
+    let bidiId = cli.openBidi().unwrap()
+    if bidiId != 0 { panic("expected client bidi 0, got " + bidiId.toStr()) }
+    let _w1 = cli.streamSend(bidiId, &strToBytes("hello-server"), true).unwrap()
+    let cUniId = cli.openUni().unwrap()
+    if cUniId != 2 { panic("expected client uni 2, got " + cUniId.toStr()) }
+    let _w2 = cli.streamSend(cUniId, &strToBytes("c2s"), true).unwrap()
+    let sUniId = srv.openUni().unwrap()
+    if sUniId != 3 { panic("expected server uni 3, got " + sUniId.toStr()) }
+    let _w3 = srv.streamSend(sUniId, &strToBytes("s2c"), true).unwrap()
+    pumpPair(mut &cli, mut &srv, mut &now, mut &drop)
+
+    var rb = array(128, byte(0))
+    let r1 = srv.streamRecv(bidiId, mut &rb).unwrap()
+    let bidiTxt = strFromBytes(&rb[0..r1.n])
+    let r2 = srv.streamRecv(cUniId, mut &rb).unwrap()
+    let uniCTxt = strFromBytes(&rb[0..r2.n])
+    let r3 = cli.streamRecv(sUniId, mut &rb).unwrap()
+    let uniSTxt = strFromBytes(&rb[0..r3.n])
+    println("streams: bidi=" + bidiTxt + " uni_c=" + uniCTxt + " uni_s=" + uniSTxt)
+
+    // 3. Large 200 KB transfer exercising flow control & window updates
+    let bigId = cli.openBidi().unwrap()
+    var big = array(200000, byte(0))
+    for i in 0..len(big) { big[i] = byte(65 + (i % 26)) }
+    var sentOff = 0
+    var recvAll: []byte = withCapacity(200000)
+    var recvDone = false
+    var tmp = array(16384, byte(0))
+    for _step in 0..2000 {
+        if sentOff < len(big) {
+            let chunkEnd = if sentOff + 16384 < len(big) { sentOff + 16384 } else { len(big) }
+            let fin = chunkEnd == len(big)
+            match cli.streamSend(bigId, &big[sentOff..chunkEnd], fin) {
+                Ok(n) { sentOff += n }
+                Err(e) { panic("big send err: " + e.toStr()) }
+            }
+        }
+        pumpPair(mut &cli, mut &srv, mut &now, mut &drop)
+        while !recvDone {
+            match srv.streamRecv(bigId, mut &tmp) {
+                Ok(sr) {
+                    for i in 0..sr.n { append(mut &recvAll, tmp[i]) }
+                    if sr.fin { recvDone = true }
+                    if sr.n == 0 { break }
+                }
+                Err(_) { break }
+            }
+        }
+        if recvDone { break }
+    }
+    var bigOk = len(recvAll) == 200000
+    if bigOk {
+        for i in 0..200000 {
+            if recvAll[i] != big[i] { bigOk = false; break }
+        }
+    }
+    println("big_xfer: " + len(recvAll).toStr() + " ok=" + bigOk.toStr())
+
+    // 4. Packet loss + PTO retransmission
+    let lossId = cli.openBidi().unwrap()
+    let _wl = cli.streamSend(lossId, &strToBytes("after-loss"), true).unwrap()
+    drop = true
+    pumpPair(mut &cli, mut &srv, mut &now, mut &drop)
+    let t = cli.timeoutAt()
+    if t > now { now = t + 1000 }
+    cli.onTimeout(now)
+    pumpPair(mut &cli, mut &srv, mut &now, mut &drop)
+    let rl = srv.streamRecv(lossId, mut &rb).unwrap()
+    if strFromBytes(&rb[0..rl.n]) != "after-loss" { panic("loss recovery failed") }
+    println("loss_pto: ok")
+
+    // 5. Retry packet handling (RFC 9001 5.8)
+    let rCidC: []byte = [byte(31), byte(32), byte(33), byte(34), byte(35), byte(36), byte(37), byte(38)]
+    let rInitD: []byte = [byte(41), byte(42), byte(43), byte(44), byte(45), byte(46), byte(47), byte(48)]
+    let rRetryS: []byte = [byte(51), byte(52), byte(53), byte(54), byte(55), byte(56), byte(57), byte(58)]
+    var rcli = quic.connect(&ccfg, "localhost", rCidC.clone(), rInitD.clone(), now).unwrap()
+    var rfirst: []byte = []
+    let _rn1 = rcli.send(mut &rfirst, now)
+    // Build valid Retry packet: first byte 0xf0 | version | dcid(=rCidC) | scid(=rRetryS) | token | tag
+    var retryPkt: []byte = []
+    append(mut &retryPkt, byte(0xf0))
+    append(mut &retryPkt, byte(0))
+    append(mut &retryPkt, byte(0))
+    append(mut &retryPkt, byte(0))
+    append(mut &retryPkt, byte(1))
+    append(mut &retryPkt, byte(len(rCidC)))
+    for b in &rCidC { append(mut &retryPkt, b) }
+    append(mut &retryPkt, byte(len(rRetryS)))
+    for b in &rRetryS { append(mut &retryPkt, b) }
+    let rtok = strToBytes("retry-token-xyz")
+    for b in &rtok { append(mut &retryPkt, b) }
+    let tag = quic_crypto.retryIntegrityTag(&rInitD, &retryPkt).unwrap()
+    for b in &tag { append(mut &retryPkt, b) }
+
+    rcli.recv(&retryPkt, now).unwrap()
+    var rsecond: []byte = []
+    let rn2 = rcli.send(mut &rsecond, now)
+    if rn2 < 1200 { panic("retry Initial under 1200 bytes") }
+    let rhdr = quic.parseHeader(&rsecond, 8).unwrap()
+    if strFromBytes(&rhdr.token) != "retry-token-xyz" { panic("client did not echo retry token") }
+    // Verify client updated peerCid to rRetryS and sent Initial with it
+    if len(rhdr.dcid) != 8 || rhdr.dcid[0] != byte(51) { panic("client did not adopt retry SCID") }
+    println("retry: ok confirmed=" + (strFromBytes(&rhdr.token) == "retry-token-xyz").toStr())
+
+    // 6. Graceful CONNECTION_CLOSE
+    cli.close(true, 0x100, "done", now)
+    pumpPair(mut &cli, mut &srv, mut &now, mut &drop)
+    match srv.peerError() {
+        Some(ci) { println("close: app=" + ci.app.toStr() + " code=" + ci.code.toStr() + " reason=" + ci.reason) }
+        None { panic("server did not see CONNECTION_CLOSE") }
+    }
+}

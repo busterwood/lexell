@@ -155,6 +155,7 @@ pub type Config = record {
     pub h2: bool                 // allow HTTP/2 over TLS (ALPN "h2"); true by default
     pub h2c: bool                // allow prior-knowledge cleartext HTTP/2 on serve(); false by default
     pub h3: bool                 // also serve HTTP/3 over UDP/QUIC on serveTls() (same port) and advertise Alt-Svc
+    pub h3ExtendedConnect: bool  // advertise RFC 9220 SETTINGS_ENABLE_CONNECT_PROTOCOL over HTTP/3
     pub maxConcurrentStreams: int // HTTP/2 & HTTP/3 max concurrent streams
     pub maxFrameSize: int        // HTTP/2 SETTINGS_MAX_FRAME_SIZE (16384..16777215)
     pub streamRecvWindow: int    // HTTP/2 & HTTP/3 stream receive window
@@ -174,7 +175,7 @@ pub fn defaults(): Config {
         memBudget: 536870912, fdMargin: 64, acceptBatch: 16,
         deferAccept: true, cancelOnHalfClose: true, signals: true,
         hosts: [], redirectHosts: [], trustedProxies: [], logFd: 1,
-        h2: true, h2c: false, h3: false, maxConcurrentStreams: 100, maxFrameSize: 16384,
+        h2: true, h2c: false, h3: false, h3ExtendedConnect: false, maxConcurrentStreams: 100, maxFrameSize: 16384,
         streamRecvWindow: 262144, connRecvWindow: 1048576, maxHeaderTableSize: 4096}
 }
 
@@ -216,6 +217,7 @@ type Limits = value record {
     h2: bool
     h2c: bool
     h3: bool
+    h3ExtendedConnect: bool
     h3Port: int
     maxConcurrentStreams: int
     maxFrameSize: int
@@ -231,7 +233,7 @@ fn limitsOf(c: &Config): Limits {
         maxLineBytes: c.maxLineBytes, maxTargetBytes: c.maxTargetBytes, maxBody: c.maxBody, maxDrain: c.maxDrain,
         maxParams: c.maxParams, maxParts: c.maxParts, maxPartHeaders: c.maxPartHeaders,
         maxPartHeadBytes: c.maxPartHeadBytes, maxTrailerBytes: c.maxTrailerBytes, maxTrailers: c.maxTrailers,
-        cancelOnHalfClose: c.cancelOnHalfClose, h2: c.h2, h2c: c.h2c, h3: c.h3, h3Port: 0,
+        cancelOnHalfClose: c.cancelOnHalfClose, h2: c.h2, h2c: c.h2c, h3: c.h3, h3ExtendedConnect: c.h3ExtendedConnect, h3Port: 0,
         maxConcurrentStreams: c.maxConcurrentStreams, maxFrameSize: c.maxFrameSize,
         streamRecvWindow: c.streamRecvWindow, connRecvWindow: c.connRecvWindow,
         maxHeaderTableSize: c.maxHeaderTableSize}
@@ -246,6 +248,7 @@ fn h3LimitsOf(l: Limits, maxConns: int): h3server.Limits {
         connRecvWindow: if l.connRecvWindow > 0 { l.connRecvWindow } else { 1048576 },
         idleTimeoutMs: if l.idleTimeoutMs > 0 { l.idleTimeoutMs } else { 30000 },
         maxConns: maxConns,
+        enableConnectProtocol: l.h3ExtendedConnect,
     }
 }
 
@@ -1121,7 +1124,8 @@ pub type Request = record {
     pub method: str        // as sent, a token
     pub path: str          // decoded once (section 3.2); rawTarget() gives it as sent
     pub host: str          // from Host (or an absolute target), validated, lowercase, with the port if sent
-    pub proto: str         // "HTTP/1.1" or "HTTP/1.0": for logs
+    pub proto: str         // "HTTP/1.1", "HTTP/1.0", "HTTP/2.0", or "HTTP/3.0": for logs
+    pub protocol: str      // ":protocol" pseudo-header for Extended CONNECT (RFC 9220), else ""
     pub headers: http.Headers
     pub peer: str          // the TCP peer ("10.0.0.7:51234")
     pub id: str            // the request id (requestId), or ""
@@ -2847,6 +2851,22 @@ pub fn (w: mut &Response) keepAlive(at: Where): Result[Unit, Error] {
 // Sends what is buffered now: the head, if it is not out yet (chunked,
 // unless a Content-Length was set; until the close for HTTP/1.0), and the
 // body bytes so far.
+// Opens a server-initiated unidirectional HTTP/3 stream on the same QUIC
+// connection (streamType varint prefix + payload + FIN), without head-of-line
+// blocking the request stream. Returns ErrorKind.BadRequest if not HTTP/3.
+pub fn (w: mut &Response) sendH3Uni(streamType: int, payload: &[byte], at: Where): Result[Unit, Error] {
+    if w.failed { return Err(errOf(499, ErrorKind.Gone, "the connection is gone")) }
+    match &w.conn {
+        WriteConn.H3(st) {
+            return match st.sendUniStream(streamType, payload, w.stallMs, at) {
+                Ok(_) { Ok(Unit{}) }
+                Err(e) { Err(h2WriteErr(&h3ToH2Err(e))) }
+            }
+        }
+        else { return Err(error(500, "sendH3Uni requires an HTTP/3 request")) }
+    }
+}
+
 pub fn (w: mut &Response) flush(at: Where): Result[Unit, Error] {
     if w.failed { return Err(errOf(499, ErrorKind.Gone, "the connection is gone")) }
     if w.conn.isH2() { return w.flushH2(at) }
@@ -3930,7 +3950,7 @@ fn connTask[A](j: ConnJob[A]): int {
             })
             var buf = array(max(BUF, len(preBytes)), byte(0))
             for i in 0..len(preBytes) { buf[i] = preBytes[i] }
-            var rq = Request{method: "", path: "", host: "", proto: "", headers: http.newHeaders(), peer: peer, id: "", pattern: "",
+            var rq = Request{method: "", path: "", host: "", proto: "", protocol: "", headers: http.newHeaders(), peer: peer, id: "", pattern: "",
                 target: "", rawPath: "", query: "", hostName: "", minor: 1, params: [], chain: [], notes: [], trailers: http.newHeaders(),
                 allow: "", conn: rh, buf: buf, r: 0, n: len(preBytes), framing: F_NONE, left: 0, cstate: C_DONE, got: 0, maxBody: lim.maxBody,
                 extBytes: 0, expect: false, keep: true, broken: false, bodyStarted: false, bodyDeadline: -1, sinceYield: 0, lim: lim, st: st.share(),
@@ -4157,7 +4177,7 @@ fn h2StreamTask[A](j: H2StreamJob[A]): int {
         let hpack.Field{name: fk, value: fv} = move(f)
         headers.addOwned(fk, fv)
     }
-    var rq = Request{method: method, path: "", host: "", proto: "HTTP/2.0", headers: headers, peer: peer, id: "", pattern: "",
+    var rq = Request{method: method, path: "", host: "", proto: "HTTP/2.0", protocol: "", headers: headers, peer: peer, id: "", pattern: "",
         target: target.clone(), rawPath: "", query: "", hostName: "", minor: 0, params: [], chain: [], notes: [],
         trailers: http.newHeaders(), allow: "", conn: ReadConn.H2(stream.share()), buf: [], r: 0, n: 0,
         framing: if endStream { F_NONE } else if cl >= 0 { F_LENGTH } else { F_CHUNKED },
@@ -4400,14 +4420,14 @@ fn h3ServerTask[A](j: H3ServerJob[A]): int {
 
 fn h3StreamTask[A](j: H3StreamJob[A]): int {
     let H3StreamJob{req: req, stream: stream, app: app, site: site, st: st, peer: peer, trusted: trusted, lim: lim} = move(j)
-    let h3server.StreamReq{id: _, method: method, scheme: _, authority: auth, path: target, headers: rawHdrs,
+    let h3server.StreamReq{id: _, method: method, scheme: _, authority: auth, path: target, protocol: protocol, headers: rawHdrs,
                            contentLength: cl, expectContinue: expectCont, badExpect: badExpect, endStream: endStream} = move(req)
     var headers = http.newHeaders()
     for f in move(rawHdrs) {
         let hpack.Field{name: fk, value: fv} = move(f)
         headers.addOwned(fk, fv)
     }
-    var rq = Request{method: method, path: "", host: "", proto: "HTTP/3.0", headers: headers, peer: peer, id: "", pattern: "",
+    var rq = Request{method: method, path: "", host: "", proto: "HTTP/3.0", protocol: protocol, headers: headers, peer: peer, id: "", pattern: "",
         target: target.clone(), rawPath: "", query: "", hostName: "", minor: 0, params: [], chain: [], notes: [],
         trailers: http.newHeaders(), allow: "", conn: ReadConn.H3(stream.share()), buf: [], r: 0, n: 0,
         framing: if endStream { F_NONE } else if cl >= 0 { F_LENGTH } else { F_CHUNKED },
@@ -4551,7 +4571,7 @@ fn h3StreamTask[A](j: H3StreamJob[A]): int {
 fn validateH2Request(rq: mut &Request, auth: &str, target: &str): int {
     if rq.method != "GET" && rq.method != "POST" {
         if !http.isToken(&rq.method) { return 400 }
-        if rq.method == "CONNECT" { return 405 }
+        if rq.method == "CONNECT" && len(rq.protocol) == 0 { return 405 }
     }
     let isRoot = len(target) == 1 && target[0] == '/'
     if !isRoot {

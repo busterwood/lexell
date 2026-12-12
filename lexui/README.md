@@ -40,11 +40,14 @@ Spec 06 adds the remote/enterprise surface:
 - **WAN behaviour** — QOI/PNG image blobs, `edit_seq`/`ack_edit_seq` cursor
   guard, RTT-adaptive virtual-range overscan (`host/remote.lxl`), and
   `server/session.lxl` capability-by-render validation with 15-minute resume.
-- **Federation** — `DefineLink` span ids, entity URNs with default handlers,
-  and `MountPortal` sandboxing with a native failure card. The HTTP/3 client
-  and child-stream transport are not linked yet; see spec 06 section 8.
+- **Federation & HTTP/3 transport** — `DefineLink` span ids, entity URNs with
+  default handlers, `MountPortal` sandboxing with a native failure card, and
+  real HTTP/3 Extended CONNECT (`:protocol = lexui/v1`) + unidirectional bulk
+  asset streams (`host/h3_transport.lxl`, `server/h3_server.lxl`) over the
+  stdlib QUIC/HTTP/3 client.
 
-`./lexui/out/spec06_features_headless` covers the new primitives end to end.
+`./lexui/out/spec06_features_headless` and `./lexui/out/spec06_h3_e2e_headless`
+cover the primitives and live HTTP/3 protocol end to end.
 
 On Linux, install `lexui-host` alongside the app executables or somewhere on `PATH`. Then run `lexui_htop` or `lexui_lxa` directly. From a source build:
 

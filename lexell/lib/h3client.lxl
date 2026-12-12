@@ -1,0 +1,1564 @@
+// h3client: RFC 9114 HTTP/3 multiplexed client connection engine for lib/http
+// and RFC 9220 Extended CONNECT / unidirectional application streams.
+//
+// Uses a leader/follower (turn-taking) I/O model matching lib/h2client.lxl so
+// multiple concurrent tasks share one QUIC UDP connection without needing a
+// detached background task outside a task.Scope. Writers transmit QUIC
+// datagrams immediately through udp.Sender while the active reader leader
+// drives udp.Socket.recvFromFor and QUIC recovery timers.
+import "udp"
+import "tls"
+import "quic"
+import "quic_wire"
+import "qpack"
+import "hpack"
+import "h2"
+import "h3"
+import "crypto"
+import "task"
+import "time"
+import "strings"
+
+const CLIENT_MAX_HEAD = 65536
+const CLIENT_MAX_HEADERS = 100
+const CLIENT_MAX_INTERIM = 8
+const MAX_CTRL_BUF = 16384
+const MAX_UNI_PAYLOAD = 16777216      // 16 MiB cap per server-initiated app uni stream
+const MAX_QUEUED_UNIS = 64
+const MAX_DGRAM_BUF = 2048
+const MAX_SEND_BURST = 32
+const LEADER_POLL_CAP_MS = 50         // wake leader periodically to pick up newly armed PTOs
+
+pub type ErrKind = value closed {
+    Io
+    Tls
+    Timeout
+    Cancelled
+    Protocol
+    TooLarge
+    Refused         // H3_REQUEST_REJECTED or GOAWAY before processing (safe to retry)
+    Unavailable     // connection full/draining/closed; caller should dial a fresh one
+    VersionFallback // H3_VERSION_FALLBACK: retry over HTTP/2 or HTTP/1.1
+}
+
+pub fn (k: ErrKind) toStr(): str {
+    return match k {
+        ErrKind.Io { "io" }
+        ErrKind.Tls { "tls" }
+        ErrKind.Timeout { "timeout" }
+        ErrKind.Cancelled { "cancelled" }
+        ErrKind.Protocol { "protocol" }
+        ErrKind.TooLarge { "too large" }
+        ErrKind.Refused { "refused" }
+        ErrKind.Unavailable { "unavailable" }
+        ErrKind.VersionFallback { "version fallback" }
+    }
+}
+
+pub type ClientError = value record {
+    pub kind: ErrKind
+    pub msg: str
+}
+
+pub fn (e: &ClientError) toStr(): str {
+    return "h3client: " + e.kind.toStr() + ": " + e.msg
+}
+
+fn cErr(k: ErrKind, msg: &str): ClientError {
+    return ClientError{kind: k, msg: msg.clone()}
+}
+
+pub type RespHead = record {
+    pub status: int
+    pub headers: []hpack.Field
+    pub contentLength: int          // >= 0 if Content-Length present, else -1
+    pub endStream: bool
+}
+
+pub type UniMessage = record {
+    pub streamId: int
+    pub streamType: int
+    pub data: []byte
+}
+
+const ST_HEAD = 0
+const ST_BODY = 1
+const ST_DONE = 2
+
+type StreamState = record {
+    id: int
+    state: int
+    gotHead: bool
+    isConnect: bool
+    status: int
+    headers: []hpack.Field
+    trailers: []hpack.Field
+    contentLength: int
+    interimCount: int
+    raw: []byte
+    rawOff: int
+    dataLeft: int
+    skipLeft: int
+    inBuf: []byte
+    inOff: int
+    inReceived: int
+    finRecv: bool
+    inDone: bool
+    localEnd: bool
+    err: Option[ClientError]
+    waiter: Option[task.Promise[int]]
+    inReadQueue: bool
+}
+
+fn newClientStream(id: int, endStream: bool, isConnect: bool): StreamState {
+    return StreamState{
+        id: id,
+        state: ST_HEAD,
+        gotHead: false,
+        isConnect: isConnect,
+        status: 0,
+        headers: [],
+        trailers: [],
+        contentLength: -1,
+        interimCount: 0,
+        raw: [],
+        rawOff: 0,
+        dataLeft: 0,
+        skipLeft: 0,
+        inBuf: [],
+        inOff: 0,
+        inReceived: 0,
+        finRecv: false,
+        inDone: false,
+        localEnd: endStream,
+        err: None,
+        waiter: None,
+        inReadQueue: false,
+    }
+}
+
+type UniRecvState = record {
+    id: int
+    ty: int               // -1 until type varint decoded
+    raw: []byte
+    rawOff: int
+    skipLeft: int
+    gotSettings: bool
+    finRecv: bool
+    done: bool
+}
+
+fn newUniRecv(id: int): UniRecvState {
+    return UniRecvState{id: id, ty: -1, raw: [], rawOff: 0, skipLeft: 0, gotSettings: false, finRecv: false, done: false}
+}
+
+type ConnState = record {
+    sock: Option[udp.Socket]
+    sender: udp.Sender
+    peer: udp.Addr
+    quic: quic.Conn
+    controlSent: bool
+    peerControlId: int
+    peerQpackEncId: int
+    peerQpackDecId: int
+    peerSettings: h3.Settings
+    gotPeerSettings: bool
+    uniStreams: []UniRecvState
+    uniIdx: SecureMap[int, int]
+    completedUnis: []UniMessage
+    uniWaiter: Option[task.Promise[int]]
+    streams: SecureMap[int, StreamState]
+    activeCount: int
+    readerActive: bool
+    readWaiters: []int
+    readWaitHead: int
+    goaway: bool
+    goawayId: int
+    shut: bool
+    connErrKind: ErrKind
+    connErr: str
+    lastUsedNs: int
+    idleUntilNs: int
+}
+
+pub type Conn = value record {
+    sh: task.Shared[ConnState]
+}
+
+pub type Stream = value record {
+    sh: task.Shared[ConnState]
+    pub id: int
+    finished: bool
+}
+
+pub type StartRes = record {
+    pub stream: Stream
+    pub head: RespHead
+}
+
+pub fn (c: &Conn) share(): Conn {
+    return Conn{sh: c.sh.share()}
+}
+
+fn trimBuf(b: mut &[]byte, off: mut &int) {
+    if off == 0 { return }
+    if off >= len(b) {
+        bytesTrunc(b, 0)
+        off = 0
+        return
+    }
+    if off >= 4096 || off * 2 >= len(b) {
+        let rem = len(b) - off
+        h2.shiftLeftSimd(b, off, rem)
+        bytesTrunc(b, rem)
+        off = 0
+    }
+}
+
+fn wakeOpt(w: mut &Option[task.Promise[int]]) {
+    match replace(w, None) {
+        Some(p) { p.complete(0) }
+        None {}
+    }
+}
+
+fn closeReasonOf(q: &quic.Conn): ClientError {
+    match q.peerError() {
+        Some(ci) {
+            if ci.app && ci.code == h3.ERR_VERSION_FALLBACK {
+                return cErr(ErrKind.VersionFallback, if len(ci.reason) > 0 { &ci.reason } else { "H3_VERSION_FALLBACK" })
+            }
+            if !ci.app && ci.code >= 0x100 && ci.code < 0x200 {
+                let m = if len(ci.reason) > 0 { ci.reason.clone() } else { "TLS alert " + (ci.code - 0x100).toStr() }
+                return cErr(ErrKind.Tls, &m)
+            }
+            let m = if len(ci.reason) > 0 { ci.reason.clone() } else { "peer closed QUIC connection (" + ci.code.toStr() + ")" }
+            return cErr(if ci.app && ci.code == h3.ERR_NO_ERROR { ErrKind.Io } else { ErrKind.Protocol }, &m)
+        }
+        None {}
+    }
+    match q.localError() {
+        Some(ci) {
+            if !ci.app && ci.code >= 0x100 && ci.code < 0x200 {
+                let m = if len(ci.reason) > 0 { ci.reason.clone() } else { "TLS handshake failed" }
+                return cErr(ErrKind.Tls, &m)
+            }
+            let m = if len(ci.reason) > 0 { ci.reason.clone() } else { "QUIC connection closed (" + ci.code.toStr() + ")" }
+            return cErr(ErrKind.Protocol, &m)
+        }
+        None {}
+    }
+    return cErr(ErrKind.Io, "QUIC connection closed")
+}
+
+// ---------------------------------------------------------------- dial & handshake
+
+// Establishes a QUIC + HTTP/3 connection to peer, verifying TLS for serverName
+// with ALPN "h3", and sends the client HTTP/3 control stream + SETTINGS.
+pub fn dial(tlsCtx: &tls.Context, serverName: &str, peer: &udp.Addr, idleMs: int, w: Where): Result[Conn, ClientError] {
+    let sock = match udp.connectAddr(peer) {
+        Ok(s) { s }
+        Err(e) { return Err(cErr(ErrKind.Io, &e.toStr())) }
+    }
+    let sender = sock.sender()
+    let localCid = match crypto.randomBytes(8) {
+        Ok(b) { strToBytes(&b) }
+        Err(e) { return Err(cErr(ErrKind.Io, &e.toStr())) }
+    }
+    let initDcid = match crypto.randomBytes(8) {
+        Ok(b) { strToBytes(&b) }
+        Err(e) { return Err(cErr(ErrKind.Io, &e.toStr())) }
+    }
+    var qcfg = quic.clientConfig(tlsCtx.share())
+    if idleMs > 0 { qcfg.maxIdleTimeoutMs = idleMs }
+    let now0 = time.monotonicNs()
+    let qRes = quic.connect(&qcfg, serverName, localCid, initDcid, now0)
+    if qRes.isErr() {
+        let e = qRes.unwrapErr()
+        let k = if e.code >= 0x100 && e.code < 0x200 { ErrKind.Tls } else { ErrKind.Protocol }
+        return Err(cErr(k, &e.msg))
+    }
+    var q = qRes.unwrap()
+
+    var rbuf = array(MAX_DGRAM_BUF, byte(0))
+    var dgram: []byte = withCapacity(1500)
+    while !q.isEstablished() {
+        let now = time.monotonicNs()
+        // Flush outgoing handshake packets
+        var burst = 0
+        while burst < MAX_SEND_BURST {
+            bytesTrunc(mut &dgram, 0)
+            let n = q.send(mut &dgram, now)
+            if n <= 0 { break }
+            match sock.send(&dgram, w) {
+                Ok(_) {}
+                Err(e) {
+                    if e.isTimeout() { return Err(cErr(ErrKind.Timeout, &e.toStr())) }
+                    if e.isCancelled() { return Err(cErr(ErrKind.Cancelled, &e.toStr())) }
+                    return Err(cErr(ErrKind.Io, &e.toStr()))
+                }
+            }
+            burst += 1
+        }
+        if q.isClosed() || q.isClosing() || q.isDraining() {
+            return Err(closeReasonOf(&q))
+        }
+        let tAt = q.timeoutAt()
+        var waitMs = 100
+        if tAt >= 0 {
+            let diff = (tAt - time.monotonicNs() + 999999) / 1000000
+            waitMs = if diff <= 1 { 1 } else if diff > 250 { 250 } else { diff }
+        }
+        match sock.recvFromFor(mut &rbuf, waitMs, w) {
+            Ok(dg) {
+                let rNow = time.monotonicNs()
+                let _r = q.recv(&rbuf[0..dg.n], rNow)
+                // Drain any immediately queued coalesced responses
+                for _i in 0..16 {
+                    var gotMore = false
+                    match sock.tryRecv(mut &rbuf) {
+                        Ok(opt) {
+                            match opt {
+                                Some(dg2) {
+                                    let _r2 = q.recv(&rbuf[0..dg2.n], rNow)
+                                    gotMore = true
+                                }
+                                None {}
+                            }
+                        }
+                        Err(_) {}
+                    }
+                    if !gotMore { break }
+                }
+            }
+            Err(e) {
+                if e.isCancelled() { return Err(cErr(ErrKind.Cancelled, &e.toStr())) }
+                if e.isTimeout() {
+                    let tNow = time.monotonicNs()
+                    let tCheck = q.timeoutAt()
+                    if tCheck >= 0 && tNow >= tCheck {
+                        q.onTimeout(tNow)
+                    } else {
+                        // Outer task.within deadline may have expired
+                        match task.sleep(0, w) {
+                            Ok(_) {}
+                            Err(ck) {
+                                let ek = if ck == task.Cancelled.Timeout { ErrKind.Timeout } else { ErrKind.Cancelled }
+                                return Err(cErr(ek, &(ck.toStr() + " during QUIC handshake")))
+                            }
+                        }
+                    }
+                } else {
+                    // ECONNREFUSED etc.: fail immediately so http.Client can fall back
+                    return Err(cErr(ErrKind.Io, &e.toStr()))
+                }
+            }
+        }
+        if q.isClosed() || q.isClosing() || q.isDraining() {
+            // Best-effort send CONNECTION_CLOSE if we generated a TLS alert
+            let fNow = time.monotonicNs()
+            bytesTrunc(mut &dgram, 0)
+            if q.send(mut &dgram, fNow) > 0 { let _s = sock.trySendConnected(&dgram) }
+            return Err(closeReasonOf(&q))
+        }
+    }
+
+    // Queue HTTP/3 client control stream (id 2) + SETTINGS immediately.
+    var controlSent = false
+    match q.openUni() {
+        Ok(ctrlId) {
+            var cbuf: []byte = withCapacity(32)
+            quic_wire.putVarint(mut &cbuf, h3.STREAM_CONTROL)
+            let set = h3.Settings{
+                qpackMaxTableCapacity: 0,
+                maxFieldSectionSize: CLIENT_MAX_HEAD,
+                qpackBlockedStreams: 0,
+                enableConnectProtocol: true,
+            }
+            h3.putSettings(mut &cbuf, set)
+            let _ws = q.streamSend(ctrlId, &cbuf, false)
+            controlSent = true
+        }
+        Err(_) {}
+    }
+
+    // Flush handshake Finished + client SETTINGS right away.
+    let fNow = time.monotonicNs()
+    for _b in 0..8 {
+        bytesTrunc(mut &dgram, 0)
+        if q.send(mut &dgram, fNow) <= 0 { break }
+        let _s = sock.trySendConnected(&dgram)
+    }
+
+    let now = time.monotonicNs()
+    let st = ConnState{
+        sock: Some(sock),
+        sender: sender,
+        peer: peer.clone(),
+        quic: q,
+        controlSent: controlSent,
+        peerControlId: -1,
+        peerQpackEncId: -1,
+        peerQpackDecId: -1,
+        peerSettings: h3.defaultSettings(),
+        gotPeerSettings: false,
+        uniStreams: [],
+        uniIdx: newSecureMap[int, int](),
+        completedUnis: [],
+        uniWaiter: None,
+        streams: newSecureMap[int, StreamState](),
+        activeCount: 0,
+        readerActive: false,
+        readWaiters: [],
+        readWaitHead: 0,
+        goaway: false,
+        goawayId: -1,
+        shut: false,
+        connErrKind: ErrKind.Io,
+        connErr: "",
+        lastUsedNs: now,
+        idleUntilNs: now + (if idleMs > 0 { idleMs } else { 30000 }) * 1000000,
+    }
+    return Ok(Conn{sh: task.shared(st)})
+}
+
+// ---------------------------------------------------------------- inspection / lifecycle
+
+pub fn (c: &Conn) isDead(): bool {
+    var dead = false
+    let now = time.monotonicNs()
+    c.sh.with(fn(st: mut &ConnState) {
+        dead = st.shut || st.goaway || st.quic.isClosed() || st.quic.isClosing() || st.quic.isDraining() ||
+               (st.activeCount == 0 && now >= st.idleUntilNs)
+    })
+    return dead
+}
+
+pub fn (c: &Conn) isIdle(): bool {
+    var idle = false
+    c.sh.with(fn(st: mut &ConnState) {
+        idle = !st.shut && st.activeCount == 0
+    })
+    return idle
+}
+
+pub fn (c: &Conn) knownMaxStreams(): int {
+    var m = 0
+    c.sh.with(fn(st: mut &ConnState) {
+        m = st.quic.peerMaxStreamsBidi()
+    })
+    return m
+}
+
+pub fn (c: &Conn) srttMs(): int {
+    var r = 0
+    c.sh.with(fn(st: mut &ConnState) { r = st.quic.srttMs() })
+    return r
+}
+
+pub fn (c: &Conn) peerSupportsExtendedConnect(): bool {
+    var ok = false
+    c.sh.with(fn(st: mut &ConnState) { ok = st.peerSettings.enableConnectProtocol })
+    return ok
+}
+
+pub fn (c: &Conn) canTakeStream(nowNs: int): bool {
+    var ok = false
+    c.sh.with(fn(st: mut &ConnState) {
+        if st.shut || st.goaway || st.quic.isClosed() || st.quic.isClosing() || st.quic.isDraining() {
+            return
+        }
+        if st.activeCount == 0 && nowNs >= st.idleUntilNs {
+            return
+        }
+        ok = st.quic.canOpenBidi()
+    })
+    return ok
+}
+
+pub fn (c: &Conn) close() {
+    var wakeList: []task.Promise[int] = []
+    let now = time.monotonicNs()
+    c.sh.with(fn(st: mut &ConnState) {
+        if !st.quic.isClosed() && !st.quic.isClosing() && !st.quic.isDraining() {
+            st.quic.close(true, h3.ERR_NO_ERROR, "client close", now)
+        }
+        flushSendsLocked(st, now)
+        failAllLocked(st, ErrKind.Io, "connection closed", mut &wakeList)
+    })
+    while len(wakeList) > 0 {
+        let pr = pop(mut &wakeList)
+        pr.complete(0)
+    }
+}
+
+fn failAllLocked(st: mut &ConnState, kind: ErrKind, msg: &str, wakeList: mut &[]task.Promise[int]) {
+    if !st.shut {
+        st.shut = true
+        st.connErrKind = kind
+        st.connErr = msg.clone()
+    }
+    for i in 0..st.streams.size() {
+        let ss = st.streams.valAtMut(i)
+        if !ss.inDone && ss.err.isNone() { ss.err = Some(cErr(kind, msg)) }
+        match replace(mut &ss.waiter, None) {
+            Some(p) { append(mut &wakeList, p) }
+            None {}
+        }
+    }
+    match replace(mut &st.uniWaiter, None) {
+        Some(p) { append(mut &wakeList, p) }
+        None {}
+    }
+}
+
+fn flushSendsLocked(st: mut &ConnState, now: int) {
+    if !st.quic.hasPendingSend() { return }
+    var dg: []byte = withCapacity(1500)
+    let peer = st.peer
+    for _i in 0..MAX_SEND_BURST {
+        bytesTrunc(mut &dg, 0)
+        let n = st.quic.send(mut &dg, now)
+        if n <= 0 { break }
+        match st.sender.trySend(&dg, &peer) {
+            Ok(sent) { if !sent { break } }
+            Err(_) { break }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP/3 stream pumping (under lock)
+
+fn closeH3ConnLocked(st: mut &ConnState, code: int, msg: &str, now: int, wakeList: mut &[]task.Promise[int]) {
+    let k = if code == h3.ERR_VERSION_FALLBACK { ErrKind.VersionFallback } else { ErrKind.Protocol }
+    st.quic.close(true, code, msg, now)
+    flushSendsLocked(st, now)
+    failAllLocked(st, k, msg, wakeList)
+}
+
+fn driveUniRecvLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: int, wakeList: mut &[]task.Promise[int]) {
+    var uidx = -1
+    match st.uniIdx.get(sid) {
+        Some(i) { uidx = i }
+        None {
+            uidx = len(st.uniStreams)
+            append(mut &st.uniStreams, newUniRecv(sid))
+            st.uniIdx.put(sid, uidx)
+        }
+    }
+    if st.uniStreams[uidx].done { return }
+
+    while true {
+        match st.quic.streamRecv(sid, rbuf) {
+            Ok(sr) {
+                if sr.n > 0 {
+                    let lim = if st.uniStreams[uidx].ty >= 0 && st.uniStreams[uidx].ty > 3 && !h3.isGrease(st.uniStreams[uidx].ty) {
+                        MAX_UNI_PAYLOAD
+                    } else {
+                        MAX_CTRL_BUF
+                    }
+                    if len(st.uniStreams[uidx].raw) - st.uniStreams[uidx].rawOff + sr.n > lim {
+                        if st.uniStreams[uidx].ty <= 3 {
+                            closeH3ConnLocked(st, h3.ERR_EXCESSIVE_LOAD, "server control stream exceeded limit", now, wakeList)
+                            return
+                        }
+                        st.quic.shutdownRead(sid, h3.ERR_EXCESSIVE_LOAD)
+                        st.uniStreams[uidx].done = true
+                        return
+                    }
+                    h2.appendBytesSimd(mut &st.uniStreams[uidx].raw, rbuf, 0, sr.n)
+                }
+                if sr.fin {
+                    st.uniStreams[uidx].finRecv = true
+                    break
+                }
+                if sr.n == 0 { break }
+            }
+            Err(e) {
+                match e {
+                    quic.StreamError.Reset(_) { st.uniStreams[uidx].finRecv = true }
+                    else {}
+                }
+                break
+            }
+        }
+    }
+
+    if st.uniStreams[uidx].ty < 0 {
+        var at = st.uniStreams[uidx].rawOff
+        match quic_wire.readVarint(&st.uniStreams[uidx].raw, mut &at) {
+            Some(ty) {
+                st.uniStreams[uidx].rawOff = at
+                st.uniStreams[uidx].ty = ty
+                if ty == h3.STREAM_CONTROL {
+                    if st.peerControlId >= 0 {
+                        closeH3ConnLocked(st, h3.ERR_STREAM_CREATION_ERROR, "duplicate server control stream", now, wakeList)
+                        return
+                    }
+                    st.peerControlId = sid
+                } else if ty == h3.STREAM_QPACK_ENCODER {
+                    if st.peerQpackEncId >= 0 {
+                        closeH3ConnLocked(st, h3.ERR_STREAM_CREATION_ERROR, "duplicate server QPACK encoder stream", now, wakeList)
+                        return
+                    }
+                    st.peerQpackEncId = sid
+                } else if ty == h3.STREAM_QPACK_DECODER {
+                    if st.peerQpackDecId >= 0 {
+                        closeH3ConnLocked(st, h3.ERR_STREAM_CREATION_ERROR, "duplicate server QPACK decoder stream", now, wakeList)
+                        return
+                    }
+                    st.peerQpackDecId = sid
+                } else if ty == h3.STREAM_PUSH {
+                    closeH3ConnLocked(st, h3.ERR_ID_ERROR, "unexpected server push stream", now, wakeList)
+                    return
+                } else if h3.isGrease(ty) {
+                    st.quic.shutdownRead(sid, h3.ERR_NO_ERROR)
+                    st.uniStreams[uidx].done = true
+                    return
+                }
+            }
+            None { return }
+        }
+    }
+
+    let ty = st.uniStreams[uidx].ty
+    if ty == h3.STREAM_CONTROL {
+        if st.uniStreams[uidx].finRecv {
+            closeH3ConnLocked(st, h3.ERR_CLOSED_CRITICAL_STREAM, "server control stream closed", now, wakeList)
+            return
+        }
+        while true {
+            let off = st.uniStreams[uidx].rawOff
+            let avail = len(st.uniStreams[uidx].raw) - off
+            if st.uniStreams[uidx].skipLeft > 0 {
+                let take = if avail < st.uniStreams[uidx].skipLeft { avail } else { st.uniStreams[uidx].skipLeft }
+                st.uniStreams[uidx].rawOff += take
+                st.uniStreams[uidx].skipLeft -= take
+                if st.uniStreams[uidx].skipLeft > 0 { break }
+                continue
+            }
+            if avail == 0 { break }
+            let fh = match h3.parseFrameHeader(&st.uniStreams[uidx].raw, off) {
+                Some(h) { h }
+                None { break }
+            }
+            if h3.isReservedFrameType(fh.ty) || fh.ty == h3.FRAME_DATA || fh.ty == h3.FRAME_HEADERS || fh.ty == h3.FRAME_PUSH_PROMISE {
+                closeH3ConnLocked(st, h3.ERR_FRAME_UNEXPECTED, "unexpected frame on server control stream", now, wakeList)
+                return
+            }
+            if !st.uniStreams[uidx].gotSettings && fh.ty != h3.FRAME_SETTINGS {
+                closeH3ConnLocked(st, h3.ERR_MISSING_SETTINGS, "first control frame must be SETTINGS", now, wakeList)
+                return
+            }
+            if fh.ty != h3.FRAME_SETTINGS && fh.ty != h3.FRAME_GOAWAY {
+                st.uniStreams[uidx].rawOff = off + fh.hdrLen
+                st.uniStreams[uidx].skipLeft = fh.length
+                continue
+            }
+            if fh.length > MAX_CTRL_BUF {
+                closeH3ConnLocked(st, h3.ERR_EXCESSIVE_LOAD, "server control frame too large", now, wakeList)
+                return
+            }
+            if avail < fh.hdrLen + fh.length { break }
+            let pStart = off + fh.hdrLen
+            let pEnd = pStart + fh.length
+            st.uniStreams[uidx].rawOff = pEnd
+            if fh.ty == h3.FRAME_SETTINGS {
+                if st.uniStreams[uidx].gotSettings {
+                    closeH3ConnLocked(st, h3.ERR_FRAME_UNEXPECTED, "duplicate server SETTINGS", now, wakeList)
+                    return
+                }
+                match h3.parseSettings(&st.uniStreams[uidx].raw[pStart..pEnd], 64) {
+                    Ok(pset) {
+                        st.peerSettings = pset
+                        st.gotPeerSettings = true
+                        st.uniStreams[uidx].gotSettings = true
+                    }
+                    Err(e) {
+                        closeH3ConnLocked(st, e.code, &e.msg, now, wakeList)
+                        return
+                    }
+                }
+            } else if fh.ty == h3.FRAME_GOAWAY {
+                match h3.parseGoaway(&st.uniStreams[uidx].raw[pStart..pEnd]) {
+                    Ok(gid) {
+                        st.goaway = true
+                        if st.goawayId < 0 || gid < st.goawayId { st.goawayId = gid }
+                        // Streams with id >= gid were not processed: mark Refused so http.Client retries.
+                        for i in 0..st.streams.size() {
+                            let ss = st.streams.valAtMut(i)
+                            if ss.id >= gid && !ss.gotHead && ss.err.isNone() {
+                                ss.err = Some(cErr(ErrKind.Refused, "server sent GOAWAY before processing stream"))
+                                match replace(mut &ss.waiter, None) {
+                                    Some(p) { append(mut &wakeList, p) }
+                                    None {}
+                                }
+                            }
+                        }
+                    }
+                    Err(e) {
+                        closeH3ConnLocked(st, e.code, &e.msg, now, wakeList)
+                        return
+                    }
+                }
+            }
+        }
+        trimBuf(mut &st.uniStreams[uidx].raw, mut &st.uniStreams[uidx].rawOff)
+    } else if ty == h3.STREAM_QPACK_ENCODER {
+        if st.uniStreams[uidx].finRecv {
+            closeH3ConnLocked(st, h3.ERR_CLOSED_CRITICAL_STREAM, "server QPACK encoder stream closed", now, wakeList)
+            return
+        }
+        let off = st.uniStreams[uidx].rawOff
+        if off < len(st.uniStreams[uidx].raw) {
+            match qpack.checkEncoderStream(&st.uniStreams[uidx].raw[off..]) {
+                Ok(n) {
+                    st.uniStreams[uidx].rawOff += n
+                    trimBuf(mut &st.uniStreams[uidx].raw, mut &st.uniStreams[uidx].rawOff)
+                }
+                Err(e) {
+                    closeH3ConnLocked(st, e.code(), &e.toStr(), now, wakeList)
+                    return
+                }
+            }
+        }
+    } else if ty == h3.STREAM_QPACK_DECODER {
+        if st.uniStreams[uidx].finRecv {
+            closeH3ConnLocked(st, h3.ERR_CLOSED_CRITICAL_STREAM, "server QPACK decoder stream closed", now, wakeList)
+            return
+        }
+        let off = st.uniStreams[uidx].rawOff
+        if off < len(st.uniStreams[uidx].raw) {
+            match qpack.checkDecoderStream(&st.uniStreams[uidx].raw[off..]) {
+                Ok(n) {
+                    st.uniStreams[uidx].rawOff += n
+                    trimBuf(mut &st.uniStreams[uidx].raw, mut &st.uniStreams[uidx].rawOff)
+                }
+                Err(e) {
+                    closeH3ConnLocked(st, e.code(), &e.toStr(), now, wakeList)
+                    return
+                }
+            }
+        }
+    } else {
+        // Application unidirectional stream (e.g. LexUI bulk asset delivery).
+        if st.uniStreams[uidx].finRecv {
+            let off = st.uniStreams[uidx].rawOff
+            let dataLen = len(st.uniStreams[uidx].raw) - off
+            var payload: []byte = withCapacity(dataLen)
+            if dataLen > 0 {
+                h2.appendBytesSimd(mut &payload, &st.uniStreams[uidx].raw, off, dataLen)
+            }
+            st.uniStreams[uidx].raw = []
+            st.uniStreams[uidx].rawOff = 0
+            st.uniStreams[uidx].done = true
+            if len(st.completedUnis) < MAX_QUEUED_UNIS {
+                append(mut &st.completedUnis, UniMessage{streamId: sid, streamType: ty, data: payload})
+                match replace(mut &st.uniWaiter, None) {
+                    Some(p) { append(mut &wakeList, p) }
+                    None {}
+                }
+            }
+        }
+    }
+}
+
+fn driveRespStreamLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: int, wakeList: mut &[]task.Promise[int]) {
+    if !st.streams.has(&sid) {
+        st.quic.shutdownRead(sid, h3.ERR_REQUEST_CANCELLED)
+        return
+    }
+    var skip = false
+    {
+        let ss = st.streams.at(sid)
+        skip = ss.err.isSome() || ss.inDone
+    }
+    if skip { return }
+
+    var chunk: []byte = []
+    var got = false
+    var resetCode = -1
+    var finNow = false
+    while true {
+        match st.quic.streamRecv(sid, rbuf) {
+            Ok(sr) {
+                if sr.n > 0 {
+                    h2.appendBytesSimd(mut &chunk, rbuf, 0, sr.n)
+                    got = true
+                }
+                if sr.fin {
+                    finNow = true
+                    got = true
+                    break
+                }
+                if sr.n == 0 { break }
+            }
+            Err(e) {
+                match e {
+                    quic.StreamError.Reset(code) { resetCode = code }
+                    else {}
+                }
+                break
+            }
+        }
+    }
+
+    if resetCode >= 0 {
+        let ss = st.streams.atMut(sid)
+        let ek = if resetCode == h3.ERR_REQUEST_REJECTED { ErrKind.Refused }
+                 else if resetCode == h3.ERR_VERSION_FALLBACK { ErrKind.VersionFallback }
+                 else { ErrKind.Io }
+        ss.err = Some(cErr(ek, &("stream reset by peer (" + h3.errorName(resetCode) + ")")))
+        match replace(mut &ss.waiter, None) {
+            Some(p) { append(mut &wakeList, p) }
+            None {}
+        }
+        return
+    }
+    if !got { return }
+
+    var connErrCode = 0
+    var connErrMsg = ""
+    var shutReadCode = -1
+    var shutWriteCode = -1
+    {
+        let ss = st.streams.atMut(sid)
+        if len(chunk) > 0 { h2.appendBytesSimd(mut &ss.raw, &chunk, 0, len(chunk)) }
+        if finNow { ss.finRecv = true }
+        var wake = false
+        while true {
+            let off = ss.rawOff
+            let avail = len(ss.raw) - off
+            if ss.skipLeft > 0 {
+                let take = if avail < ss.skipLeft { avail } else { ss.skipLeft }
+                ss.rawOff += take
+                ss.skipLeft -= take
+                if ss.skipLeft > 0 { break }
+                continue
+            }
+            if ss.dataLeft > 0 {
+                if avail == 0 { break }
+                let take = if avail < ss.dataLeft { avail } else { ss.dataLeft }
+                h2.appendBytesSimd(mut &ss.inBuf, &ss.raw, off, take)
+                ss.rawOff += take
+                ss.dataLeft -= take
+                ss.inReceived += take
+                if ss.contentLength >= 0 && ss.inReceived > ss.contentLength {
+                    ss.err = Some(cErr(ErrKind.Protocol, "response body exceeds content-length"))
+                    shutReadCode = h3.ERR_MESSAGE_ERROR
+                    shutWriteCode = h3.ERR_MESSAGE_ERROR
+                    wake = true
+                    break
+                }
+                wake = true
+                continue
+            }
+            if avail == 0 { break }
+            let fh = match h3.parseFrameHeader(&ss.raw, off) {
+                Some(h) { h }
+                None { break }
+            }
+            if h3.isReservedFrameType(fh.ty) || fh.ty == h3.FRAME_SETTINGS || fh.ty == h3.FRAME_GOAWAY ||
+               fh.ty == h3.FRAME_CANCEL_PUSH || fh.ty == h3.FRAME_MAX_PUSH_ID || fh.ty == h3.FRAME_PUSH_PROMISE {
+                connErrCode = h3.ERR_FRAME_UNEXPECTED
+                connErrMsg = "unexpected frame on HTTP/3 response stream"
+                break
+            }
+            if fh.ty == h3.FRAME_DATA {
+                if ss.state != ST_BODY {
+                    connErrCode = h3.ERR_FRAME_UNEXPECTED
+                    connErrMsg = "DATA frame before HEADERS on response stream"
+                    break
+                }
+                ss.rawOff = off + fh.hdrLen
+                ss.dataLeft = fh.length
+                continue
+            }
+            if fh.ty == h3.FRAME_HEADERS {
+                if fh.length > CLIENT_MAX_HEAD * 2 {
+                    ss.err = Some(cErr(ErrKind.TooLarge, "response HEADERS frame exceeds limit"))
+                    shutReadCode = h3.ERR_EXCESSIVE_LOAD
+                    shutWriteCode = h3.ERR_EXCESSIVE_LOAD
+                    wake = true
+                    break
+                }
+                if avail < fh.hdrLen + fh.length { break }
+                let pStart = off + fh.hdrLen
+                let pEnd = pStart + fh.length
+                ss.rawOff = pEnd
+                let fRes = qpack.decode(&ss.raw[pStart..pEnd], CLIENT_MAX_HEAD, CLIENT_MAX_HEADERS)
+                if fRes.isErr() {
+                    let e = fRes.unwrapErr()
+                    connErrCode = e.code()
+                    connErrMsg = e.toStr()
+                    break
+                }
+                let fields = fRes.unwrap()
+                if ss.state == ST_HEAD {
+                    let vrRes = h3.validateResponseHeaders(&fields)
+                    if vrRes.isErr() {
+                        let e = vrRes.unwrapErr()
+                        ss.err = Some(cErr(ErrKind.Protocol, &e.msg))
+                        shutReadCode = e.code
+                        shutWriteCode = e.code
+                        wake = true
+                        break
+                    }
+                    let h3.ValidResponse{status: status, headers: rHdrs, contentLength: rCl} = vrRes.unwrap()
+                    if status >= 100 && status < 200 {
+                        ss.interimCount += 1
+                        if ss.interimCount > CLIENT_MAX_INTERIM {
+                            ss.err = Some(cErr(ErrKind.Protocol, "too many 1xx interim responses"))
+                            shutReadCode = h3.ERR_MESSAGE_ERROR
+                            wake = true
+                            break
+                        }
+                        continue
+                    }
+                    ss.status = status
+                    ss.headers = rHdrs
+                    ss.contentLength = rCl
+                    ss.gotHead = true
+                    ss.state = ST_BODY
+                    wake = true
+                    continue
+                } else if ss.state == ST_BODY {
+                    if !h2.validateTrailers(&fields) {
+                        ss.err = Some(cErr(ErrKind.Protocol, "invalid response trailers"))
+                        shutReadCode = h3.ERR_MESSAGE_ERROR
+                        wake = true
+                        break
+                    }
+                    ss.trailers = fields
+                    ss.state = ST_DONE
+                    wake = true
+                    continue
+                } else {
+                    connErrCode = h3.ERR_FRAME_UNEXPECTED
+                    connErrMsg = "HEADERS after trailers on response stream"
+                    break
+                }
+            }
+            // Unknown/GREASE frame: skip
+            ss.rawOff = off + fh.hdrLen
+            ss.skipLeft = fh.length
+        }
+
+        trimBuf(mut &ss.raw, mut &ss.rawOff)
+
+        if connErrCode == 0 && ss.finRecv && ss.err.isNone() {
+            if ss.rawOff < len(ss.raw) || ss.dataLeft > 0 || ss.skipLeft > 0 {
+                ss.err = Some(cErr(ErrKind.Protocol, "truncated HTTP/3 frame at end of stream"))
+                wake = true
+            } else if !ss.gotHead {
+                ss.err = Some(cErr(ErrKind.Protocol, "stream ended before response HEADERS"))
+                wake = true
+            } else if ss.contentLength >= 0 && ss.inReceived != ss.contentLength && !ss.isConnect && ss.status != 204 && ss.status != 304 {
+                ss.err = Some(cErr(ErrKind.Protocol, "response body shorter than content-length"))
+                wake = true
+            } else {
+                ss.state = ST_DONE
+                ss.inDone = true
+                wake = true
+            }
+        }
+
+        if wake {
+            match replace(mut &ss.waiter, None) {
+                Some(p) { append(mut &wakeList, p) }
+                None {}
+            }
+        }
+    }
+
+    if shutReadCode >= 0 { st.quic.shutdownRead(sid, shutReadCode) }
+    if shutWriteCode >= 0 { st.quic.shutdownWrite(sid, shutWriteCode) }
+    if connErrCode != 0 {
+        closeH3ConnLocked(st, connErrCode, &connErrMsg, now, wakeList)
+    }
+}
+
+fn driveReadableLocked(st: mut &ConnState, rbuf: mut &[byte], now: int, wakeList: mut &[]task.Promise[int]) {
+    let readable = st.quic.takeReadable()
+    for sid in &readable {
+        if st.shut { break }
+        let sty = sid & 3
+        if sty == 3 {
+            driveUniRecvLocked(st, sid, rbuf, now, wakeList)
+        } else if sty == 0 {
+            driveRespStreamLocked(st, sid, rbuf, now, wakeList)
+        }
+    }
+    if st.quic.isClosed() || st.quic.isClosing() || st.quic.isDraining() {
+        let ce = closeReasonOf(&st.quic)
+        failAllLocked(st, ce.kind, &ce.msg, wakeList)
+    }
+}
+
+fn wakeNextWaiterLocked(st: mut &ConnState, wakeList: mut &[]task.Promise[int]) {
+    while st.readWaitHead < len(st.readWaiters) {
+        let wid = st.readWaiters[st.readWaitHead]
+        st.readWaitHead += 1
+        if st.streams.has(&wid) {
+            let ss = st.streams.atMut(wid)
+            ss.inReadQueue = false
+            match replace(mut &ss.waiter, None) {
+                Some(p) {
+                    append(mut &wakeList, p)
+                    break
+                }
+                None {}
+            }
+        }
+    }
+    if st.readWaitHead >= len(st.readWaiters) {
+        st.readWaiters = []
+        st.readWaitHead = 0
+    } else if st.readWaitHead >= 32 {
+        var rem: []int = []
+        for i in st.readWaitHead..len(st.readWaiters) { append(mut &rem, st.readWaiters[i]) }
+        st.readWaiters = rem
+        st.readWaitHead = 0
+    }
+    if len(wakeList) == 0 {
+        match replace(mut &st.uniWaiter, None) {
+            Some(p) { append(mut &wakeList, p) }
+            None {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- leader/follower I/O driver
+
+// Drives one I/O step for stream `mySid` (or `-1` when waiting for server uni streams).
+fn (c: &Conn) driveIo(mySid: int, w: Where): Result[Unit, ClientError] {
+    var sockOpt: Option[udp.Socket] = None
+    var fut: Option[task.Future[int]] = None
+    var waitMs = LEADER_POLL_CAP_MS
+    let now0 = time.monotonicNs()
+
+    c.sh.with(fn(st: mut &ConnState) {
+        if st.shut { return }
+        flushSendsLocked(st, now0)
+        if !st.readerActive && st.sock.isSome() {
+            st.readerActive = true
+            sockOpt = replace(mut &st.sock, None)
+            let tAt = st.quic.timeoutAt()
+            if tAt >= 0 {
+                let diff = (tAt - now0 + 999999) / 1000000
+                if diff <= 1 { waitMs = 1 } else if diff < waitMs { waitMs = diff }
+            }
+        } else if mySid >= 0 && st.streams.has(&mySid) {
+            let task.Handoff{promise: pr, future: f} = task.promise[int]()
+            var needPush = false
+            {
+                let ss = st.streams.atMut(mySid)
+                ss.waiter = Some(pr)
+                if !ss.inReadQueue {
+                    ss.inReadQueue = true
+                    needPush = true
+                }
+            }
+            if needPush { append(mut &st.readWaiters, mySid) }
+            fut = Some(f)
+        } else if mySid < 0 {
+            let task.Handoff{promise: pr, future: f} = task.promise[int]()
+            st.uniWaiter = Some(pr)
+            fut = Some(f)
+        }
+    })
+
+    // Follower path
+    match move(fut) {
+        Some(f) {
+            match f.wait(w) {
+                Ok(_) { return Ok(Unit{}) }
+                Err(k) {
+                    c.sh.with(fn(st: mut &ConnState) {
+                        if mySid >= 0 && st.streams.has(&mySid) {
+                            let ss = st.streams.atMut(mySid)
+                            ss.waiter = None
+                        } else if mySid < 0 {
+                            st.uniWaiter = None
+                        }
+                    })
+                    let ek = if k == task.Cancelled.Timeout { ErrKind.Timeout } else { ErrKind.Cancelled }
+                    return Err(cErr(ek, &(k.toStr() + " while waiting on HTTP/3 stream")))
+                }
+            }
+        }
+        None {}
+    }
+
+    if sockOpt.isNone() { return Ok(Unit{}) }
+    let sock = replace(mut &sockOpt, None).unwrap()
+
+    // Leader path: wait for one UDP datagram or QUIC timer expiry
+    var rbuf = array(MAX_DGRAM_BUF, byte(0))
+    var gotPkts: [][]byte = []
+    var ioErrOpt: Option[ClientError] = None
+    var fatalIo = false
+
+    match sock.recvFromFor(mut &rbuf, waitMs, w) {
+        Ok(dg) {
+            var p = array(dg.n, byte(0))
+            h2.copyBytesSimd(mut &p, 0, &rbuf, 0, dg.n)
+            append(mut &gotPkts, p)
+            // Drain any other immediately ready datagrams in one turn
+            for _i in 0..31 {
+                var gotMore = false
+                match sock.tryRecv(mut &rbuf) {
+                    Ok(opt) {
+                        match opt {
+                            Some(dg2) {
+                                var p2 = array(dg2.n, byte(0))
+                                h2.copyBytesSimd(mut &p2, 0, &rbuf, 0, dg2.n)
+                                append(mut &gotPkts, p2)
+                                gotMore = true
+                            }
+                            None {}
+                        }
+                    }
+                    Err(_) {}
+                }
+                if !gotMore { break }
+            }
+        }
+        Err(e) {
+            if e.isCancelled() {
+                ioErrOpt = Some(cErr(ErrKind.Cancelled, &e.toStr()))
+            } else if e.isTimeout() {
+                // Distinguish local waitMs poll timeout from caller's task.within deadline
+                match task.sleep(0, w) {
+                    Ok(_) {}
+                    Err(ck) {
+                        let ek = if ck == task.Cancelled.Timeout { ErrKind.Timeout } else { ErrKind.Cancelled }
+                        ioErrOpt = Some(cErr(ek, &(ck.toStr() + " while reading HTTP/3")))
+                    }
+                }
+            } else {
+                fatalIo = true
+                ioErrOpt = Some(cErr(ErrKind.Io, &e.toStr()))
+            }
+        }
+    }
+
+    // Feed received datagrams, fire timers, pump HTTP/3 frames, flush sends, and hand off leadership.
+    var sockBack: Option[udp.Socket] = Some(sock)
+    var wakeList: []task.Promise[int] = []
+    let now = time.monotonicNs()
+    c.sh.with(fn(st: mut &ConnState) {
+        if fatalIo {
+            let em = match &ioErrOpt { Some(e) { e.msg.clone() } None { "UDP receive error" } }
+            failAllLocked(st, ErrKind.Io, &em, mut &wakeList)
+        } else {
+            for pkt in &gotPkts {
+                let _r = st.quic.recv(pkt, now)
+            }
+            let tAt = st.quic.timeoutAt()
+            if tAt >= 0 && now >= tAt {
+                st.quic.onTimeout(now)
+            }
+            driveReadableLocked(st, mut &rbuf, now, mut &wakeList)
+            flushSendsLocked(st, now)
+        }
+        st.sock = replace(mut &sockBack, None)
+        st.readerActive = false
+        wakeNextWaiterLocked(st, mut &wakeList)
+    })
+
+    while len(wakeList) > 0 {
+        let pr = pop(mut &wakeList)
+        pr.complete(0)
+    }
+
+    match move(ioErrOpt) {
+        Some(e) { return Err(e) }
+        None { return Ok(Unit{}) }
+    }
+}
+
+// ---------------------------------------------------------------- request / Extended CONNECT
+
+fn buildReqFields(method: &str, protocol: &str, scheme: &str, authority: &str, path: &str, headers: &[]hpack.Field): []hpack.Field {
+    var fs: []hpack.Field = withCapacity(len(headers) + 5)
+    append(mut &fs, hpack.Field{name: ":method", value: method.clone()})
+    if len(protocol) > 0 {
+        append(mut &fs, hpack.Field{name: ":protocol", value: protocol.clone()})
+    }
+    append(mut &fs, hpack.Field{name: ":scheme", value: scheme.clone()})
+    append(mut &fs, hpack.Field{name: ":authority", value: authority.clone()})
+    append(mut &fs, hpack.Field{name: ":path", value: path.clone()})
+    for f in headers {
+        let nm = strings.toLowerAscii(&f.name)
+        if nm == "host" || h2.isForbiddenHeader(&nm) { continue }
+        append(mut &fs, hpack.Field{name: nm, value: h2.trimOws(&f.value)})
+    }
+    return fs
+}
+
+fn (c: &Conn) sendStreamWire(sid: int, wire: &[byte], fin: bool, w: Where): Result[Unit, ClientError] {
+    var off = 0
+    while off < len(wire) || (off == len(wire) && fin) {
+        var sent = 0
+        var doneNow = false
+        var errOpt: Option[ClientError] = None
+        let now = time.monotonicNs()
+        c.sh.with(fn(st: mut &ConnState) {
+            if st.shut {
+                errOpt = Some(cErr(st.connErrKind, if len(st.connErr) > 0 { &st.connErr } else { "connection closed" }))
+                return
+            }
+            if !st.streams.has(&sid) {
+                errOpt = Some(cErr(ErrKind.Io, "stream closed"))
+                return
+            }
+            {
+                let ss = st.streams.at(sid)
+                if ss.err.isSome() {
+                    errOpt = ss.err.clone()
+                    return
+                }
+            }
+            match st.quic.streamSend(sid, &wire[off..], fin) {
+                Ok(n) {
+                    sent = n
+                    off += n
+                    if off >= len(wire) {
+                        doneNow = true
+                        if fin { st.streams.atMut(sid).localEnd = true }
+                    }
+                    flushSendsLocked(st, now)
+                }
+                Err(e) {
+                    errOpt = Some(cErr(ErrKind.Io, &e.toStr()))
+                }
+            }
+        })
+        match move(errOpt) {
+            Some(e) { return Err(e) }
+            None {}
+        }
+        if doneNow { return Ok(Unit{}) }
+        if sent == 0 {
+            // Stream send buffer full: drive I/O to receive MAX_STREAM_DATA / ACKs.
+            try c.driveIo(sid, w)
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn (c: &Conn) waitHead(sid: int, w: Where): Result[RespHead, ClientError] {
+    while true {
+        var got: Option[RespHead] = None
+        var errOpt: Option[ClientError] = None
+        c.sh.with(fn(st: mut &ConnState) {
+            if !st.streams.has(&sid) {
+                errOpt = Some(cErr(ErrKind.Io, "stream closed"))
+                return
+            }
+            let ss = st.streams.atMut(sid)
+            if ss.gotHead {
+                let hs = replace(mut &ss.headers, [])
+                got = Some(RespHead{
+                    status: ss.status,
+                    headers: hs,
+                    contentLength: ss.contentLength,
+                    endStream: ss.inDone && len(ss.inBuf) == ss.inOff && ss.err.isNone(),
+                })
+            } else if ss.err.isSome() {
+                errOpt = ss.err.clone()
+            } else if st.shut {
+                errOpt = Some(cErr(st.connErrKind, if len(st.connErr) > 0 { &st.connErr } else { "connection closed" }))
+            }
+        })
+        match move(got) {
+            Some(h) { return Ok(h) }
+            None {}
+        }
+        match move(errOpt) {
+            Some(e) { return Err(e) }
+            None {}
+        }
+        try c.driveIo(sid, w)
+    }
+    return Err(cErr(ErrKind.Protocol, "unreachable"))
+}
+
+// Sends an HTTP/3 request (HEADERS + optional DATA frames, with FIN) and waits
+// for the final response HEADERS (skipping 1xx interim responses).
+pub fn (c: &Conn) roundTrip(method: &str, scheme: &str, authority: &str, path: &str,
+                            headers: &[]hpack.Field, body: &str, idleMs: int, w: Where): Result[StartRes, ClientError] {
+    let hasBody = len(body) > 0
+    let fs = buildReqFields(method, "", scheme, authority, path, headers)
+    var headWire: []byte = withCapacity(len(fs) * 24 + 16)
+    h3.putHeaders(mut &headWire, &fs)
+
+    var sid = -1
+    var availErr: Option[ClientError] = None
+    let now = time.monotonicNs()
+    c.sh.with(fn(st: mut &ConnState) {
+        if st.shut || st.goaway || st.quic.isClosed() || st.quic.isClosing() || st.quic.isDraining() {
+            availErr = Some(cErr(ErrKind.Unavailable, "H3 connection cannot accept more streams"))
+            return
+        }
+        match st.quic.openBidi() {
+            Ok(id) {
+                sid = id
+                st.streams.put(sid, newClientStream(sid, !hasBody, false))
+                st.activeCount += 1
+                st.lastUsedNs = now
+                st.idleUntilNs = now + (if idleMs > 0 { idleMs } else { 30000 }) * 1000000
+            }
+            Err(_) {
+                availErr = Some(cErr(ErrKind.Unavailable, "H3 peer stream limit reached"))
+            }
+        }
+    })
+    match move(availErr) {
+        Some(e) { return Err(e) }
+        None {}
+    }
+
+    var stHandle = Stream{sh: c.sh.share(), id: sid, finished: false}
+    if !hasBody {
+        match c.sendStreamWire(sid, &headWire, true, w) {
+            Ok(_) {}
+            Err(e) {
+                stHandle.finish()
+                return Err(e)
+            }
+        }
+    } else {
+        match c.sendStreamWire(sid, &headWire, false, w) {
+            Ok(_) {}
+            Err(e) {
+                stHandle.finish()
+                return Err(e)
+            }
+        }
+        var dataWire: []byte = withCapacity(len(body) + 16)
+        h3.putDataStr(mut &dataWire, body)
+        match c.sendStreamWire(sid, &dataWire, true, w) {
+            Ok(_) {}
+            Err(e) {
+                stHandle.finish()
+                return Err(e)
+            }
+        }
+    }
+
+    var headOpt: Option[RespHead] = None
+    match c.waitHead(sid, w) {
+        Ok(h) { headOpt = Some(h) }
+        Err(e) {
+            stHandle.finish()
+            return Err(e)
+        }
+    }
+    return Ok(StartRes{stream: stHandle, head: replace(mut &headOpt, None).unwrap()})
+}
+
+// Opens an RFC 9220 Extended CONNECT full-duplex stream (:method=CONNECT,
+// :protocol=protocol, :scheme, :authority, :path) without closing the write side.
+// Once the server replies :status=200, both stream.read() and stream.write()
+// exchange HTTP/3 DATA frames concurrently over the same QUIC stream.
+pub fn (c: &Conn) openConnect(protocol: &str, scheme: &str, authority: &str, path: &str,
+                              headers: &[]hpack.Field, idleMs: int, w: Where): Result[StartRes, ClientError] {
+    let fs = buildReqFields("CONNECT", protocol, scheme, authority, path, headers)
+    var headWire: []byte = withCapacity(len(fs) * 24 + 16)
+    h3.putHeaders(mut &headWire, &fs)
+
+    var sid = -1
+    var availErr: Option[ClientError] = None
+    let now = time.monotonicNs()
+    c.sh.with(fn(st: mut &ConnState) {
+        if st.shut || st.goaway || st.quic.isClosed() || st.quic.isClosing() || st.quic.isDraining() {
+            availErr = Some(cErr(ErrKind.Unavailable, "H3 connection cannot accept more streams"))
+            return
+        }
+        match st.quic.openBidi() {
+            Ok(id) {
+                sid = id
+                st.streams.put(sid, newClientStream(sid, false, true))
+                st.activeCount += 1
+                st.lastUsedNs = now
+                st.idleUntilNs = now + (if idleMs > 0 { idleMs } else { 30000 }) * 1000000
+            }
+            Err(_) {
+                availErr = Some(cErr(ErrKind.Unavailable, "H3 peer stream limit reached"))
+            }
+        }
+    })
+    match move(availErr) {
+        Some(e) { return Err(e) }
+        None {}
+    }
+
+    var stHandle = Stream{sh: c.sh.share(), id: sid, finished: false}
+    match c.sendStreamWire(sid, &headWire, false, w) {
+        Ok(_) {}
+        Err(e) {
+            stHandle.finish()
+            return Err(e)
+        }
+    }
+
+    var headOpt: Option[RespHead] = None
+    match c.waitHead(sid, w) {
+        Ok(h) { headOpt = Some(h) }
+        Err(e) {
+            stHandle.finish()
+            return Err(e)
+        }
+    }
+    return Ok(StartRes{stream: stHandle, head: replace(mut &headOpt, None).unwrap()})
+}
+
+// Non-blocking poll for a completed server-initiated application uni stream.
+pub fn (c: &Conn) tryAcceptUni(): Option[UniMessage] {
+    var got: Option[UniMessage] = None
+    c.sh.with(fn(st: mut &ConnState) {
+        if len(st.completedUnis) > 0 {
+            let m = replace(mut &st.completedUnis[0], UniMessage{streamId: -1, streamType: 0, data: []})
+            var rest: []UniMessage = withCapacity(len(st.completedUnis) - 1)
+            for i in 1..len(st.completedUnis) {
+                append(mut &rest, replace(mut &st.completedUnis[i], UniMessage{streamId: -1, streamType: 0, data: []}))
+            }
+            st.completedUnis = rest
+            got = Some(m)
+        }
+    })
+    return got
+}
+
+// Parks until a server-initiated application unidirectional stream completes.
+pub fn (c: &Conn) acceptUni(w: Where): Result[UniMessage, ClientError] {
+    while true {
+        match c.tryAcceptUni() {
+            Some(m) { return Ok(m) }
+            None {}
+        }
+        var errOpt: Option[ClientError] = None
+        c.sh.with(fn(st: mut &ConnState) {
+            if st.shut {
+                errOpt = Some(cErr(st.connErrKind, if len(st.connErr) > 0 { &st.connErr } else { "connection closed" }))
+            }
+        })
+        match move(errOpt) {
+            Some(e) { return Err(e) }
+            None {}
+        }
+        try c.driveIo(-1, w)
+    }
+    return Err(cErr(ErrKind.Protocol, "unreachable"))
+}
+
+// ---------------------------------------------------------------- Stream read / write / finish
+
+pub fn (s: &Stream) conn(): Conn {
+    return Conn{sh: s.sh.share()}
+}
+
+pub fn (s: &Stream) share(): Stream {
+    return Stream{sh: s.sh.share(), id: s.id, finished: s.finished}
+}
+
+pub fn (s: mut &Stream) read(buf: mut &[byte], w: Where): Result[int, ClientError] {
+    if s.finished || len(buf) == 0 { return Ok(0) }
+    return s.readData(buf, w)
+}
+
+// Concurrent-safe read on an active bidi stream (e.g. Extended CONNECT tunnel).
+pub fn (s: &Stream) readData(buf: mut &[byte], w: Where): Result[int, ClientError] {
+    if len(buf) == 0 { return Ok(0) }
+    let sid = s.id
+    let conn = Conn{sh: s.sh.share()}
+    while true {
+        var got = 0
+        var eof = false
+        var errOpt: Option[ClientError] = None
+        s.sh.with(fn(st: mut &ConnState) {
+            if !st.streams.has(&sid) {
+                eof = true
+                return
+            }
+            let ss = st.streams.atMut(sid)
+            let avail = len(ss.inBuf) - ss.inOff
+            if avail > 0 {
+                let take = if avail < len(buf) { avail } else { len(buf) }
+                h2.copyBytesSimd(buf, 0, &ss.inBuf, ss.inOff, take)
+                ss.inOff += take
+                trimBuf(mut &ss.inBuf, mut &ss.inOff)
+                got = take
+                st.lastUsedNs = time.monotonicNs()
+            } else if ss.err.isSome() {
+                errOpt = ss.err.clone()
+            } else if ss.inDone {
+                eof = true
+            } else if st.shut {
+                errOpt = Some(cErr(st.connErrKind, if len(st.connErr) > 0 { &st.connErr } else { "connection closed" }))
+            }
+        })
+        if got > 0 { return Ok(got) }
+        if eof { return Ok(0) }
+        match move(errOpt) {
+            Some(e) { return Err(e) }
+            None {}
+        }
+        try conn.driveIo(sid, w)
+    }
+    return Ok(0)
+}
+
+// Writes one HTTP/3 DATA frame onto an open full-duplex stream (e.g. Extended CONNECT).
+pub fn (s: &Stream) writeData(data: &[byte], fin: bool, w: Where): Result[Unit, ClientError] {
+    let conn = Conn{sh: s.sh.share()}
+    if len(data) == 0 {
+        if !fin { return Ok(Unit{}) }
+        let empty: []byte = []
+        return conn.sendStreamWire(s.id, &empty, true, w)
+    }
+    var wire: []byte = withCapacity(len(data) + 16)
+    h3.putData(mut &wire, data)
+    return conn.sendStreamWire(s.id, &wire, fin, w)
+}
+
+pub fn (s: &Stream) trailers(): []hpack.Field {
+    var out: []hpack.Field = []
+    let sid = s.id
+    s.sh.with(fn(st: mut &ConnState) {
+        if st.streams.has(&sid) {
+            let ss = st.streams.at(sid)
+            for f in &ss.trailers {
+                append(mut &out, hpack.Field{name: f.name.clone(), value: f.value.clone()})
+            }
+        }
+    })
+    return out
+}
+
+// Releases the stream slot (safe to call from drop — never parks). If the server
+// had not finished sending the response, sends STOP_SENDING + RESET_STREAM(CANCEL).
+pub fn (s: mut &Stream) finish() {
+    if s.finished { return }
+    s.finished = true
+    let sid = s.id
+    let now = time.monotonicNs()
+    s.sh.with(fn(st: mut &ConnState) {
+        if !st.streams.has(&sid) { return }
+        var cancelRead = false
+        var cancelWrite = false
+        {
+            let ss = st.streams.at(sid)
+            if !ss.inDone && !st.shut { cancelRead = true }
+            if !ss.localEnd && !st.shut { cancelWrite = true }
+        }
+        let _old = st.streams.remove(&sid)
+        if st.activeCount > 0 { st.activeCount -= 1 }
+        st.lastUsedNs = now
+        if cancelRead { st.quic.shutdownRead(sid, h3.ERR_REQUEST_CANCELLED) }
+        if cancelWrite { st.quic.shutdownWrite(sid, h3.ERR_REQUEST_CANCELLED) }
+        if cancelRead || cancelWrite { flushSendsLocked(st, now) }
+    })
+}

@@ -46,11 +46,13 @@ import "task"
 
 extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
 extern "c" fn cBind(fd: i32, sa: ptr, n: i32): i32 as "bind"
+extern "c" fn cConnect(fd: i32, sa: ptr, n: i32): i32 as "connect"
 extern "c" fn cSetsockopt(fd: i32, level: i32, name: i32, v: mut &int, n: i32): i32 as "setsockopt"
 extern "c" fn cGetsockopt(fd: i32, level: i32, name: i32, v: mut &int, n: mut &int): i32 as "getsockopt"
 extern "c" fn cGetsockname(fd: i32, sa: ptr, n: mut &int): i32 as "getsockname"
 extern "c" fn cRecvfrom(fd: i32, b: mut &[byte], n: int, flags: i32, sa: ptr, salen: mut &int): int as "recvfrom"
 extern "c" fn cSendto(fd: i32, b: &[byte], n: int, flags: i32, sa: ptr, salen: i32): int as "sendto"
+extern "c" fn cSend(fd: i32, b: &[byte], n: int, flags: i32): int as "send"
 extern "c" fn rtErrno(): int as "lxl_errno"
 extern "c" fn rtClose(fd: int) as "lxllib_net_close"
 extern "c" fn rtFdWait(fd: int, dir: int, ms: int, cancellable: bool, w: ptr): int as "lxllib_fd_wait"
@@ -265,11 +267,13 @@ fn (f: mut &Fd) drop() {
     if f.fd >= 0 { rtClose(f.fd) }
 }
 
-// A bound UDP socket.
+// A bound or connected UDP socket.
 pub type Socket = record {
     fd: int
     fam: int                  // 4 or 6
-    name: str                 // the address given to bind, for errors
+    connected: bool
+    peer: Addr                // peer address when connected, else noAddr()
+    name: str                 // the address given to bind/connect, for errors
     rsa: ffi.Mem              // the sender's sockaddr, written by recvfrom
     ssa: ffi.Mem              // the destination's sockaddr, for sendto
     keep: task.Shared[Fd]
@@ -279,6 +283,8 @@ pub type Socket = record {
 pub type Sender = record {
     fd: int
     fam: int
+    connected: bool
+    peer: Addr
     ssa: ffi.Mem
     keep: task.Shared[Fd]
 }
@@ -335,8 +341,67 @@ pub fn bind(addr: &str): Result[Socket, io.IoError] {
     let a = fromPacked(&b)                      // as given: not normalised
     let n = a.store(ssa.ptr(), fam)
     if cBind(i32(fd), ssa.ptr(), i32(n)) != i32(0) { return Err(io.ioError(rtErrno(), "bind", addr)) }
-    return Ok(Socket{fd: fd, fam: fam, name: addr.clone(), rsa: ffi.alloc(SA_SIZE), ssa: ssa, keep: keep})
+    return Ok(Socket{fd: fd, fam: fam, connected: false, peer: noAddr(), name: addr.clone(), rsa: ffi.alloc(SA_SIZE), ssa: ssa, keep: keep})
 }
+
+// A UDP socket connected to peer (kernel filters incoming datagrams to this
+// 4-tuple and surfaces ICMP port-unreachable errors as ECONNREFUSED).
+pub fn connectAddr(peer: &Addr): Result[Socket, io.IoError] {
+    let fam = peer.family()
+    let label = peer.toStr()
+    if fam != 4 && fam != 6 { return Err(io.ioError(EINVAL, "connect", &label)) }
+    let fd = int(cSocket(i32(if fam == 4 { AF_INET } else { AF_INET6 }), i32(SOCK_DGRAM + SOCK_NONBLOCK + SOCK_CLOEXEC), i32(0)))
+    if fd < 0 { return Err(io.ioError(rtErrno(), "socket", &label)) }
+    let keep = task.shared(Fd{fd: fd})
+    let ssa = ffi.alloc(SA_SIZE)
+    let n = peer.store(ssa.ptr(), fam)
+    if cConnect(i32(fd), ssa.ptr(), i32(n)) != i32(0) { return Err(io.ioError(rtErrno(), "connect", &label)) }
+    return Ok(Socket{fd: fd, fam: fam, connected: true, peer: peer.clone(), name: label, rsa: ffi.alloc(SA_SIZE), ssa: ssa, keep: keep})
+}
+
+// A UDP socket connected to addr ("127.0.0.1:4433", "[::1]:4433", "localhost:4433").
+pub fn connect(addr: &str): Result[Socket, io.IoError] {
+    let peer = match parseAddr(addr) {
+        Some(a) { a }
+        None { return Err(io.ioError(EINVAL, "connect", addr)) }
+    }
+    return connectAddr(&peer)
+}
+
+// Resolves host and port to UDP target addresses (IPv6 and IPv4 interleaved, RFC 8305).
+pub fn resolve(host: &str, port: int, w: Where): Result[[]Addr, io.IoError] {
+    let addrs = try net.resolve(host, port, w)
+    var six: []Addr = []
+    var four: []Addr = []
+    for a in &addrs {
+        match parseAddr(a) {
+            Some(pa) {
+                if pa.family() == 6 { append(mut &six, pa) } else { append(mut &four, pa) }
+            }
+            None {}
+        }
+    }
+    let sixFirst = len(addrs) > 0 && len(addrs[0]) > 0 && addrs[0][0] == '['
+    var out: []Addr = withCapacity(len(six) + len(four))
+    var i = 0
+    while i < len(six) || i < len(four) {
+        if sixFirst {
+            if i < len(six) { append(mut &out, six[i]) }
+            if i < len(four) { append(mut &out, four[i]) }
+        } else {
+            if i < len(four) { append(mut &out, four[i]) }
+            if i < len(six) { append(mut &out, six[i]) }
+        }
+        i += 1
+    }
+    return Ok(out)
+}
+
+// The peer address of a connected UDP socket (family 0 if unconnected).
+pub fn (s: &Socket) peerAddr(): Addr { return s.peer }
+
+// Whether this socket is connected to a single peer.
+pub fn (s: &Socket) isConnected(): bool { return s.connected }
 
 // The address the socket is bound to, with the port the system picked for
 // port 0 (no address, family 0, if the system cannot tell).
@@ -447,9 +512,45 @@ fn sendOnce(fd: int, data: &[byte], sa: &ffi.Mem, salen: int): int {
     return -EINVAL
 }
 
+// send on a connected UDP socket: 1 sent, 0 full, or -errno.
+fn sendConnectedOnce(fd: int, data: &[byte]): int {
+    while true {
+        let n = cSend(i32(fd), data, len(data), i32(MSG_NOSIGNAL))
+        if n >= 0 { return 1 }
+        let e = rtErrno()
+        if e == EAGAIN || e == ENOBUFS { return 0 }
+        if e != EINTR { return -e }
+    }
+    return -EINVAL
+}
+
+// Sends data on a connected UDP socket, parking if the send buffer is full.
+pub fn (s: &Socket) send(data: &[byte], w: Where): Result[Unit, io.IoError] {
+    if !s.connected { return Err(io.ioError(EINVAL, "send", &s.name)) }
+    let k = rtCheck(w.cstr())
+    if k != 0 { return Err(stopped(k, "send", &s.name)) }
+    while true {
+        let r = sendConnectedOnce(s.fd, data)
+        if r > 0 { return Ok(Unit{}) }
+        if r < 0 { return Err(io.ioError(-r, "send", &s.name)) }
+        let q = rtFdWait(s.fd, 1, -1, true, w.cstr())
+        if q != 0 { return Err(stopped(q, "send", &s.name)) }
+    }
+    return Err(io.ioError(EINVAL, "send", &s.name))
+}
+
+// Sends data on a connected UDP socket without parking: false when full.
+pub fn (s: &Socket) trySendConnected(data: &[byte]): Result[bool, io.IoError] {
+    if !s.connected { return Err(io.ioError(EINVAL, "send", &s.name)) }
+    let r = sendConnectedOnce(s.fd, data)
+    if r < 0 { return Err(io.ioError(-r, "send", &s.name)) }
+    return Ok(r > 0)
+}
+
 // Sends data as one datagram to the address. When the socket's buffer is
 // full it parks until the socket can send again.
 pub fn (s: &Socket) sendTo(data: &[byte], to: &Addr, w: Where): Result[Unit, io.IoError] {
+    if s.connected && to.clone() == s.peer { return s.send(data, w) }
     let k = rtCheck(w.cstr())
     if k != 0 { return Err(stopped(k, "send", &to.toStr())) }
     let salen = to.store(s.ssa.ptr(), s.fam)
@@ -466,6 +567,7 @@ pub fn (s: &Socket) sendTo(data: &[byte], to: &Addr, w: Where): Result[Unit, io.
 // Sends data as one datagram to the address, without parking: false when
 // the socket's buffer is full and nothing was sent.
 pub fn (s: &Socket) trySend(data: &[byte], to: &Addr): Result[bool, io.IoError] {
+    if s.connected && to.clone() == s.peer { return s.trySendConnected(data) }
     let salen = to.store(s.ssa.ptr(), s.fam)
     let r = sendOnce(s.fd, data, &s.ssa, salen)
     if r < 0 { return Err(io.ioError(-r, "send", &to.toStr())) }
@@ -510,7 +612,7 @@ pub fn (s: &Socket) sendBuffer(): int { return getOpt(s.fd, SO_SNDBUF) }
 // reader task keeps the Socket, its writers each a Sender). The descriptor
 // is closed when the socket and every sender have been dropped.
 pub fn (s: &Socket) sender(): Sender {
-    return Sender{fd: s.fd, fam: s.fam, ssa: ffi.alloc(SA_SIZE), keep: s.keep.share()}
+    return Sender{fd: s.fd, fam: s.fam, connected: s.connected, peer: s.peer, ssa: ffi.alloc(SA_SIZE), keep: s.keep.share()}
 }
 
 // Closes the socket (as dropping it does).
@@ -522,10 +624,11 @@ pub fn (var s: Socket) close() {}
 pub fn (s: &Sender) sendTo(data: &[byte], to: &Addr, w: Where): Result[Unit, io.IoError] {
     let k = rtCheck(w.cstr())
     if k != 0 { return Err(stopped(k, "send", &to.toStr())) }
-    let salen = to.store(s.ssa.ptr(), s.fam)
+    let useConn = s.connected && to.clone() == s.peer
+    let salen = if useConn { 0 } else { to.store(s.ssa.ptr(), s.fam) }
     var nap = 1
     while true {
-        let r = sendOnce(s.fd, data, &s.ssa, salen)
+        let r = if useConn { sendConnectedOnce(s.fd, data) } else { sendOnce(s.fd, data, &s.ssa, salen) }
         if r > 0 { return Ok(Unit{}) }
         if r < 0 { return Err(io.ioError(-r, "send", &to.toStr())) }
         let q = rtSleep(nap, w.cstr())
@@ -537,8 +640,13 @@ pub fn (s: &Sender) sendTo(data: &[byte], to: &Addr, w: Where): Result[Unit, io.
 
 // Socket.trySend from the sender.
 pub fn (s: &Sender) trySend(data: &[byte], to: &Addr): Result[bool, io.IoError] {
-    let salen = to.store(s.ssa.ptr(), s.fam)
-    let r = sendOnce(s.fd, data, &s.ssa, salen)
+    var r = 0
+    if s.connected && to.clone() == s.peer {
+        r = sendConnectedOnce(s.fd, data)
+    } else {
+        let salen = to.store(s.ssa.ptr(), s.fam)
+        r = sendOnce(s.fd, data, &s.ssa, salen)
+    }
     if r < 0 { return Err(io.ioError(-r, "send", &to.toStr())) }
     return Ok(r > 0)
 }

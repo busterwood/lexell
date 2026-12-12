@@ -1,0 +1,255 @@
+// http_h3_client: end-to-end HTTP/3 client <-> httpserver (pure Lexell, no
+// curl required) — full H1/H2/H3 API compatibility: http3Only GET/POST/HEAD,
+// 150 KB upload + 250 KB download over QUIC flow control, redirects, unread
+// response drop, 12x multiplexed requests over 1 QUIC connection, Alt-Svc
+// automatic H2 -> H3 upgrade, unreachable-UDP Alt-Svc fallback to H2, and TLS
+// verification errors.
+// needs: ssl
+// expect: h3_get: 200 HTTP/3.0 server=HTTP/3.0
+// expect: h3_param: 200 hello alice q=42 hdr=yes
+// expect: h3_head: 200 body=''
+// expect: h3_post: 200 POST /echo 150000 ok=true
+// expect: h3_big: 200 len=250000 ok=true
+// expect: h3_redir: 200 hello redir q= hdr=
+// expect: h3_drop_unread: next=200
+// expect: h3_mux: ok=12 dials=1
+// expect: altsvc_upgrade: first=HTTP/2.0 second=HTTP/3.0
+// expect: altsvc_fallback: first=HTTP/2.0 second=HTTP/2.0
+// expect: h3_bad_tls: tls
+// expect: stop: 200 bye
+import "task"
+import "net"
+import "strings"
+import "http"
+import "tls"
+import "httpserver"
+import "../support/tlstest" as tt
+
+type App = value record { name: str }
+
+fn proto(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    return w.text(&("server=" + rq.proto))
+}
+
+fn hello(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    let name = rq.param("name")
+    let q = rq.query("q").unwrapOr("")
+    let hdr = rq.header("X-Test").unwrapOr("")
+    return w.text(&("hello " + name + " q=" + q + " hdr=" + hdr))
+}
+
+fn echoBig(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    let b = try rq.bytes(300000)
+    var ok = true
+    for i in 0..len(b) {
+        if b[i] != byte(97 + (i % 26)) { ok = false; break }
+    }
+    return w.text(&(rq.method + " " + rq.path + " " + intToStr(len(b)) + " ok=" + (if ok { "true" } else { "false" })))
+}
+
+fn bigResp(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    var chunk = array(25000, byte('z'))
+    for _i in 0..10 {
+        try w.write(&chunk)
+    }
+    return Ok(Unit{})
+}
+
+fn redir(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    return w.redirect(303, "/hello/redir")
+}
+
+fn slow(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    let id = rq.param("id")
+    let _s = task.sleep(15)
+    return w.text(&("h3-" + id))
+}
+
+fn badAltSvc(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    // Advertise an unused UDP port (1) to verify transparent fallback to H2.
+    w.header("Alt-Svc", "h3=\":1\"; ma=60")
+    return w.text(&rq.proto)
+}
+
+fn stop(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    rq.stopServer()
+    return w.text("bye")
+}
+
+fn routes(): httpserver.Router[App] {
+    var r = httpserver.router[App]()
+    r.handle("GET /proto", proto)
+    r.handle("GET /hello/{name}", hello)
+    r.handleWith("POST /echo", echoBig, httpserver.RouteOpts{deadlineMs: -1, maxBody: 300000})
+    r.handle("GET /big", bigResp)
+    r.handle("GET /redirect", redir)
+    r.handle("GET /slow/{id}", slow)
+    r.handle("GET /bad-altsvc", badAltSvc)
+    r.handle("GET /stop", stop)
+    return r
+}
+
+type Job = record { ln: net.Listener; ctx: tls.Context; cfg: httpserver.Config }
+
+fn serveJob(j: Job): str {
+    let Job{ln: ln, ctx: ctx, cfg: cfg} = move(j)
+    match httpserver.serveTls(ln, ctx, App{name: "h3cli"}, routes(), cfg) {
+        Ok(s) { return s.toStr() }
+        Err(e) { return e.kind.toStr() }
+    }
+}
+
+fn serverCtx(): tls.Context {
+    var o = tls.defaults()
+    o.certFile = tt.path("srv.pem")
+    o.keyFile = tt.path("srv.key")
+    o.alpn = "h2,http/1.1"
+    return tls.server(o).unwrap()
+}
+
+type MuxJob = record { c: http.Client; url: str; id: int }
+
+fn runMux(j: MuxJob): bool {
+    let MuxJob{c: c, url: u, id: id} = move(j)
+    match c.get(&u) {
+        Ok(r) {
+            if r.status != 200 || r.major != 3 { return false }
+            return match r.text() {
+                Ok(t) { t == "h3-" + intToStr(id) }
+                Err(_) { false }
+            }
+        }
+        Err(_) { return false }
+    }
+}
+
+fn main() {
+    tt.pki()
+    task.scope(fn(s: mut &task.Scope) {
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let port = strings.cut(&(ln.localAddr()), ":").unwrap().after.clone()
+        var cfg = httpserver.defaults()
+        cfg.signals = false
+        cfg.logFd = -1
+        cfg.h2 = true
+        cfg.h3 = true
+        let srv = s.start(serveJob, Job{ln: ln, ctx: serverCtx(), cfg: cfg})
+        let base = "https://localhost:" + port
+
+        // 1. Direct HTTP/3 client (http3Only = true)
+        var o3 = http.defaults()
+        o3.tls = tt.clientOptions()
+        o3.http3Only = true
+        let c3 = http.newClient(o3)
+
+        let r1 = c3.get(&(base + "/proto")).unwrap()
+        let r1St = r1.status
+        let r1Proto = r1.proto.clone()
+        println("h3_get: " + intToStr(r1St) + " " + r1Proto + " " + r1.text().unwrap())
+
+        var rq = http.request("GET", &(base + "/hello/alice?q=42"))
+        rq.header("X-Test", "yes")
+        let r2 = c3.send(&rq).unwrap()
+        let r2St = r2.status
+        println("h3_param: " + intToStr(r2St) + " " + r2.text().unwrap())
+
+        let rHead = c3.head(&(base + "/proto")).unwrap()
+        let rHeadSt = rHead.status
+        println("h3_head: " + intToStr(rHeadSt) + " body='" + rHead.text().unwrap() + "'")
+
+        // 2. Large 150 KiB POST over QUIC
+        var big = ""
+        for i in 0..150000 { big.addByte(byte(97 + (i % 26))) }
+        let rPost = c3.post(&(base + "/echo"), "application/octet-stream", &big).unwrap()
+        let rPostSt = rPost.status
+        println("h3_post: " + intToStr(rPostSt) + " " + rPost.text().unwrap())
+
+        // 3. Large 250 KiB download over QUIC
+        let rBig = c3.get(&(base + "/big")).unwrap()
+        let bigStatus = rBig.status
+        let bigBody = rBig.text().unwrap()
+        var zOk = len(bigBody) == 250000
+        if zOk {
+            for i in 0..len(bigBody) {
+                if bigBody[i] != 'z' { zOk = false; break }
+            }
+        }
+        println("h3_big: " + intToStr(bigStatus) + " len=" + intToStr(len(bigBody)) + " ok=" + zOk.toStr())
+
+        // 4. Redirect over HTTP/3
+        let rRedir = c3.get(&(base + "/redirect")).unwrap()
+        let rRedirSt = rRedir.status
+        println("h3_redir: " + intToStr(rRedirSt) + " " + rRedir.text().unwrap())
+
+        // 5. Drop unread response and verify connection stays healthy
+        {
+            let _dropped = c3.get(&(base + "/big")).unwrap()
+        }
+        let rAfter = c3.get(&(base + "/proto")).unwrap()
+        let afterStatus = rAfter.status
+        let _tAfter = rAfter.text().unwrap()
+        println("h3_drop_unread: next=" + intToStr(afterStatus))
+
+        // 6. 12 concurrent multiplexed HTTP/3 requests on one QUIC connection
+        var om = http.defaults()
+        om.tls = tt.clientOptions()
+        om.http3Only = true
+        let cm = http.newClient(om)
+        let okN = task.scoped(fn(ms: mut &task.Scope): int {
+            var futs: []task.Future[bool] = []
+            for i in 0..12 {
+                append(mut &futs, ms.start(runMux, MuxJob{c: cm.share(), url: base + "/slow/" + intToStr(i), id: i}))
+            }
+            var n = 0
+            for f in futs {
+                if f.wait().unwrap() { n += 1 }
+            }
+            return n
+        })
+        println("h3_mux: ok=" + intToStr(okN) + " dials=" + intToStr(cm.stats().dials))
+
+        // 7. Alt-Svc automatic H2 -> H3 upgrade on default http.Client
+        var oa = http.defaults()
+        var toa = tt.clientOptions()
+        toa.alpn = "h2,http/1.1"
+        oa.tls = toa
+        let ca = http.newClient(oa)
+        let ra1 = ca.get(&(base + "/proto")).unwrap()
+        let p1 = ra1.proto.clone()
+        let _ta1 = ra1.text().unwrap()
+        let ra2 = ca.get(&(base + "/proto")).unwrap()
+        let p2 = ra2.proto.clone()
+        let _ta2 = ra2.text().unwrap()
+        println("altsvc_upgrade: first=" + p1 + " second=" + p2)
+
+        // 8. Alt-Svc pointing to unreachable UDP port falls back transparently to H2
+        var ofb = http.defaults()
+        var tofb = tt.clientOptions()
+        tofb.alpn = "h2,http/1.1"
+        ofb.tls = tofb
+        let cfb = http.newClient(ofb)
+        let rf1 = cfb.get(&(base + "/bad-altsvc")).unwrap()
+        let fp1 = rf1.proto.clone()
+        let _tf1 = rf1.text().unwrap()
+        let rf2 = cfb.get(&(base + "/bad-altsvc")).unwrap()
+        let fp2 = rf2.proto.clone()
+        let _tf2 = rf2.text().unwrap()
+        println("altsvc_fallback: first=" + fp1 + " second=" + fp2)
+
+        // 9. TLS verification failure on HTTP/3 returns Kind.Tls
+        var obad = http.defaults()
+        obad.http3Only = true
+        // Default system store does not trust test CA
+        let cbad = http.newClient(obad)
+        match cbad.get(&(base + "/proto")) {
+            Ok(_) { panic("untrusted cert should fail") }
+            Err(e) { println("h3_bad_tls: " + e.kind.toStr()) }
+        }
+
+        // Stop server
+        let rs = c3.get(&(base + "/stop")).unwrap()
+        let rsSt = rs.status
+        println("stop: " + intToStr(rsSt) + " " + rs.text().unwrap())
+        let _done = srv.wait().unwrap()
+    })
+}

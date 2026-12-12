@@ -31,6 +31,7 @@ pub type Limits = value record {
     pub connRecvWindow: int
     pub idleTimeoutMs: int
     pub maxConns: int
+    pub enableConnectProtocol: bool
 }
 
 pub fn defaultLimits(): Limits {
@@ -42,6 +43,7 @@ pub fn defaultLimits(): Limits {
         connRecvWindow: 1048576,
         idleTimeoutMs: 30000,
         maxConns: MAX_CONNS_DEFAULT,
+        enableConnectProtocol: false,
     }
 }
 
@@ -63,6 +65,7 @@ pub type StreamReq = record {
     pub scheme: str
     pub authority: str
     pub path: str
+    pub protocol: str
     pub headers: []hpack.Field
     pub contentLength: int
     pub expectContinue: bool
@@ -380,6 +383,7 @@ fn driveConn(s: mut &EpState, idx: int, sh: &task.Shared[EpState], now: int) {
                     qpackMaxTableCapacity: 0,
                     maxFieldSectionSize: s.lim.maxHeadBytes,
                     qpackBlockedStreams: 0,
+                    enableConnectProtocol: s.lim.enableConnectProtocol,
                 }
                 h3.putSettings(mut &buf, set)
                 let _sent = s.conns[idx].quic.streamSend(ctrlId, &buf, false)
@@ -742,7 +746,7 @@ fn driveReqStream(s: mut &EpState, idx: int, sid: int, sh: &task.Shared[EpState]
                     return
                 }
                 let h3.ValidRequest{method: method, scheme: scheme, authority: authority, path: path,
-                                    headers: vrHdrs, contentLength: vrCl} = vrRes.unwrap()
+                                    protocol: protocol, headers: vrHdrs, contentLength: vrCl} = vrRes.unwrap()
                 var expectCont = false
                 var badExpect = false
                 for f in &vrHdrs {
@@ -760,6 +764,7 @@ fn driveReqStream(s: mut &EpState, idx: int, sid: int, sh: &task.Shared[EpState]
                     scheme: scheme,
                     authority: authority,
                     path: path,
+                    protocol: protocol,
                     headers: vrHdrs,
                     contentLength: vrCl,
                     expectContinue: expectCont,
@@ -1328,4 +1333,80 @@ pub fn (st: &Stream) reset(code: int) {
             None {}
         }
     })
+}
+
+// Opens a server-initiated unidirectional QUIC stream on the same connection
+// with streamType varint prefix + payload (FIN), without head-of-line blocking
+// the request stream. Used e.g. for LexUI bulk asset delivery.
+pub fn (st: &Stream) sendUniStream(streamType: int, payload: &[byte], stallMs: int, at: Where): Result[Unit, StreamError] {
+    if streamType <= 3 || h3.isGrease(streamType) {
+        return Err(StreamError{timeout: false, proto: true, msg: "reserved HTTP/3 unidirectional stream type"})
+    }
+    let cid = st.connId
+    var wire: []byte = withCapacity(quic_wire.varintLen(streamType) + len(payload))
+    quic_wire.putVarint(mut &wire, streamType)
+    h2.appendBytesSimd(mut &wire, payload, 0, len(payload))
+
+    var uniId = -1
+    var errOpt: Option[StreamError] = None
+    st.sh.with(fn(s: mut &EpState) {
+        match s.byId.get(cid) {
+            None { errOpt = Some(StreamError{timeout: false, proto: false, msg: "connection closed"}) }
+            Some(idx) {
+                if !s.conns[idx].alive || s.conns[idx].quic.isClosed() || s.conns[idx].quic.isDraining() {
+                    errOpt = Some(StreamError{timeout: false, proto: false, msg: "connection closed"})
+                    return
+                }
+                match s.conns[idx].quic.openUni() {
+                    Ok(id) { uniId = id }
+                    Err(e) { errOpt = Some(StreamError{timeout: false, proto: false, msg: e.toStr()}) }
+                }
+            }
+        }
+    })
+    match replace(mut &errOpt, None) {
+        Some(e) { return Err(e) }
+        None {}
+    }
+
+    var off = 0
+    while off < len(wire) || (off == 0 && len(wire) == 0) {
+        var doneNow = false
+        var waitMore = false
+        errOpt = None
+        st.sh.with(fn(s: mut &EpState) {
+            match s.byId.get(cid) {
+                None { errOpt = Some(StreamError{timeout: false, proto: false, msg: "connection closed"}) }
+                Some(idx) {
+                    if !s.conns[idx].alive || s.conns[idx].quic.isClosed() || s.conns[idx].quic.isDraining() {
+                        errOpt = Some(StreamError{timeout: false, proto: false, msg: "connection closed"})
+                        return
+                    }
+                    match s.conns[idx].quic.streamSend(uniId, &wire[off..], true) {
+                        Ok(n) {
+                            off += n
+                            scheduleFlush(s, idx)
+                            if off >= len(wire) { doneNow = true } else { waitMore = true }
+                        }
+                        Err(e) { errOpt = Some(StreamError{timeout: false, proto: false, msg: e.toStr()}) }
+                    }
+                }
+            }
+        })
+        if doneNow { return Ok(Unit{}) }
+        match replace(mut &errOpt, None) {
+            Some(e) { return Err(e) }
+            None {}
+        }
+        if waitMore {
+            match task.sleep(5, at) {
+                Ok(_) {}
+                Err(c) {
+                    let isTo = match c { task.Cancelled.Timeout { true } else { false } }
+                    return Err(StreamError{timeout: isTo, proto: false, msg: c.toStr()})
+                }
+            }
+        }
+    }
+    return Ok(Unit{})
 }

@@ -1,0 +1,277 @@
+// h3_transport: HTTP/3 Extended CONNECT (RFC 9220) + unidirectional bulk-asset
+// stream transport for LexUI Specification 06 (§2.2).
+//
+// Carries the exact same 8-byte FrameHeader (0x4C58) batches as local AF_UNIX
+// over a pooled QUIC connection shared across every tab and MountPortal for
+// one host:port origin.
+
+import "http"
+import "h3client"
+import "tls"
+import "./arena"
+import "./protocol_wire"
+import "./uri"
+import "./remote"
+
+pub const LEXUI_PROTOCOL = "lexui/v1"
+pub const UNI_BLOB_STREAM_TYPE = 0x4C58
+
+pub type ConnectOpts = record {
+    pub token: str
+    pub dpiQ16: int
+    pub viewportW: int
+    pub viewportH: int
+    pub resumeSessionId: str
+}
+
+pub fn defaultConnectOpts(): ConnectOpts {
+    return ConnectOpts{
+        token: "",
+        dpiQ16: 65536,
+        viewportW: 1280,
+        viewportH: 720,
+        resumeSessionId: "",
+    }
+}
+
+pub fn newH3Client(caFile: &str, insecureSkipVerify: bool, timeoutMs: int): http.Client {
+    var o = http.defaults()
+    o.http3Only = true
+    o.timeoutMs = timeoutMs
+    if len(caFile) > 0 { o.tls.caFile = caFile.clone() }
+    if insecureSkipVerify { o.tls.insecureSkipVerify = true }
+    return http.newClient(o)
+}
+
+pub type UniBlob = record {
+    pub sessionId: str
+    pub blobId: u32
+    pub fmt: int
+    pub wPx: int
+    pub hPx: int
+    pub data: []byte
+}
+
+fn pushU16(out: mut &[]byte, v: int) {
+    append(out, byte(v & 0xFF))
+    append(out, byte((v >> 8) & 0xFF))
+}
+
+fn pushU32(out: mut &[]byte, v: u32) {
+    append(out, byte(int(v) & 0xFF))
+    append(out, byte((int(v) >> 8) & 0xFF))
+    append(out, byte((int(v) >> 16) & 0xFF))
+    append(out, byte((int(v) >> 24) & 0xFF))
+}
+
+fn readU16(b: &[byte], p: mut &int): int {
+    if p + 2 > len(b) { return -1 }
+    let v = int(b[p]) | (int(b[p + 1]) << 8)
+    p += 2
+    return v
+}
+
+fn readU32(b: &[byte], p: mut &int): u32 {
+    if p + 4 > len(b) { return u32(0) }
+    let v = u32(b[p]) | (u32(b[p + 1]) << 8) | (u32(b[p + 2]) << 16) | (u32(b[p + 3]) << 24)
+    p += 4
+    return v
+}
+
+// Wire layout for server-initiated unidirectional bulk asset streams (type 0x4C58):
+//   session_id:str16 | blob_id:u32 | fmt:u8 | w_px:u16 | h_px:u16 | data_len:u32 | data
+pub fn encodeUniBlob(b: &UniBlob): []byte {
+    var out: []byte = withCapacity(15 + len(b.sessionId) + len(b.data))
+    pushU16(mut &out, len(b.sessionId))
+    for i in 0..len(b.sessionId) { append(mut &out, b.sessionId[i]) }
+    pushU32(mut &out, b.blobId)
+    append(mut &out, byte(b.fmt & 0xFF))
+    pushU16(mut &out, b.wPx)
+    pushU16(mut &out, b.hPx)
+    pushU32(mut &out, u32(len(b.data)))
+    for i in 0..len(b.data) { append(mut &out, b.data[i]) }
+    return out
+}
+
+pub fn decodeUniBlob(raw: &[byte]): Option[UniBlob] {
+    var p = 0
+    let slen = readU16(raw, mut &p)
+    if slen < 0 || p + slen + 13 > len(raw) { return None }
+    var sb: []byte = withCapacity(slen)
+    for i in 0..slen { append(mut &sb, raw[p + i]) }
+    let sid = strFromBytes(&sb)
+    p += slen
+    let blobId = readU32(raw, mut &p)
+    let fmt = int(raw[p])
+    p += 1
+    let wPx = readU16(raw, mut &p)
+    let hPx = readU16(raw, mut &p)
+    let dlen = int(readU32(raw, mut &p))
+    if dlen < 0 || p + dlen > len(raw) { return None }
+    var data: []byte = withCapacity(dlen)
+    for i in 0..dlen { append(mut &data, raw[p + i]) }
+    return Some(UniBlob{sessionId: sid, blobId: blobId, fmt: fmt, wPx: wPx, hPx: hPx, data: data})
+}
+
+// Converts a decoded unidirectional asset blob into a standard 0x4C58
+// OP_PATCH_IMAGE_BLOB frame so lexui-host applies it through its single texture path.
+pub fn uniBlobToPatchFrame(b: &UniBlob): []byte {
+    var ww = protocol_wire.newWireWriter()
+    ww.opPatchImageBlob(b.blobId, b.fmt, b.wPx, b.hPx, &b.data)
+    return ww.finishFrame()
+}
+
+pub type RemoteSession = record {
+    pub origin: str
+    pub route: str
+    pub sessionId: str
+    pub policyMask: u32
+    pub status: int
+    pub tunnel: http.Tunnel
+    rxBuf: []byte
+    rxPos: int
+}
+
+// Opens an HTTP/3 Extended CONNECT session (`:protocol = lexui/v1`) for a
+// `lexui://` (or `https://`) URI on client's pooled QUIC connection.
+pub fn connect(client: &http.Client, targetUri: &str, opts: &ConnectOpts): Result[RemoteSession, str] {
+    let parsed = match uri.parse(targetUri) {
+        Some(u) { u }
+        None { return Err("bad lexui URI: " + targetUri) }
+    }
+    if !parsed.isRemote() && parsed.kind != uri.KIND_HTTPS {
+        return Err("URI is not a remote lexui:// or https:// endpoint")
+    }
+    let origin = parsed.originKey()
+    let route = parsed.route()
+    let httpsUrl = "https://" + origin + route
+
+    var hdrs = http.newHeaders()
+    if len(opts.token) > 0 {
+        hdrs.add("authorization", &("Bearer " + opts.token))
+    }
+    if opts.dpiQ16 > 0 {
+        hdrs.add("x-lexui-dpi-q16", &opts.dpiQ16.toStr())
+    }
+    if opts.viewportW > 0 && opts.viewportH > 0 {
+        hdrs.add("x-lexui-viewport", &(opts.viewportW.toStr() + "x" + opts.viewportH.toStr()))
+    }
+    if len(opts.resumeSessionId) > 0 {
+        hdrs.add("x-lexui-resume-session", &opts.resumeSessionId)
+    }
+
+    let tunRes = client.connect(LEXUI_PROTOCOL, &httpsUrl, &hdrs)
+    if tunRes.isErr() {
+        return Err(tunRes.unwrapErr().toStr())
+    }
+    let tun = tunRes.unwrap()
+    let sid = tun.header("x-lexui-session-id").unwrapOr("").clone()
+    let polHdr = tun.header("x-lexui-policy").unwrapOr("").clone()
+    let polMask = if len(polHdr) > 0 { remote.policyFromHeader(&polHdr) } else { u32(0) }
+    let status = tun.status
+    return Ok(RemoteSession{
+        origin: origin,
+        route: route,
+        sessionId: sid,
+        policyMask: polMask,
+        status: status,
+        tunnel: tun,
+        rxBuf: [],
+        rxPos: 0,
+    })
+}
+
+pub fn (s: &RemoteSession) ok(): bool { return s.status >= 200 && s.status < 300 }
+
+pub fn (s: &RemoteSession) srttMs(): int { return s.tunnel.srttMs() }
+
+pub fn (s: &RemoteSession) writeFrame(frame: &[byte]): Result[Unit, str] {
+    match s.tunnel.write(frame) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err(e.toStr()) }
+    }
+}
+
+pub fn (s: &RemoteSession) closeWrite(): Result[Unit, str] {
+    match s.tunnel.closeWrite() {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err(e.toStr()) }
+    }
+}
+
+// Reads the next complete 0x4C58 FrameHeader + payload batch from the tunnel.
+// Returns Ok(None) on clean EOF.
+pub fn (s: mut &RemoteSession) readFrame(): Result[Option[[]byte], str] {
+    var tmp = array(16384, byte(0))
+    while true {
+        match protocol_wire.peekFrameHeader(&s.rxBuf, s.rxPos) {
+            Some(hdr) {
+                if hdr.magicVer != protocol_wire.FRAME_MAGIC_VER {
+                    return Err("invalid LexUI frame magic over HTTP/3")
+                }
+                let needEnd = s.rxPos + protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
+                if needEnd <= len(s.rxBuf) {
+                    var frame: []byte = withCapacity(needEnd - s.rxPos)
+                    for i in s.rxPos..needEnd { append(mut &frame, s.rxBuf[i]) }
+                    s.rxPos = needEnd
+                    if s.rxPos >= len(s.rxBuf) {
+                        s.rxBuf = []
+                        s.rxPos = 0
+                    } else if s.rxPos >= 4096 {
+                        var rem: []byte = withCapacity(len(s.rxBuf) - s.rxPos)
+                        for i in s.rxPos..len(s.rxBuf) { append(mut &rem, s.rxBuf[i]) }
+                        s.rxBuf = rem
+                        s.rxPos = 0
+                    }
+                    return Ok(Some(frame))
+                }
+            }
+            None {}
+        }
+        let nRes = s.tunnel.read(mut &tmp)
+        if nRes.isErr() { return Err(nRes.unwrapErr().toStr()) }
+        let n = nRes.unwrap()
+        if n == 0 {
+            if s.rxPos < len(s.rxBuf) { return Err("truncated LexUI frame at stream EOF") }
+            return Ok(None)
+        }
+        for i in 0..n { append(mut &s.rxBuf, tmp[i]) }
+    }
+    return Ok(None)
+}
+
+pub fn (s: &RemoteSession) tryAcceptUniBlob(): Option[UniBlob] {
+    match s.tunnel.tryAcceptUni() {
+        Some(m) {
+            if m.streamType != UNI_BLOB_STREAM_TYPE { return None }
+            return decodeUniBlob(&m.data)
+        }
+        None { return None }
+    }
+}
+
+pub fn (s: &RemoteSession) acceptUniBlob(): Result[UniBlob, str] {
+    while true {
+        let mRes = s.tunnel.acceptUni()
+        if mRes.isErr() { return Err(mRes.unwrapErr().toStr()) }
+        let m = mRes.unwrap()
+        if m.streamType != UNI_BLOB_STREAM_TYPE { continue }
+        match decodeUniBlob(&m.data) {
+            Some(b) { return Ok(b) }
+            None { return Err("malformed LexUI uni blob payload") }
+        }
+    }
+    return Err("unreachable")
+}
+
+// Applies the negotiated HTTP/3 origin, session id, DLP policy, and live QUIC
+// smoothed RTT to the host's NodeArena.
+pub fn applySessionToArena(ar: mut &arena.NodeArena, s: &RemoteSession) {
+    ar.setOrigin(&s.origin, true, &s.sessionId)
+    ar.noteSrtt(max(1, s.srttMs()))
+    ar.setPolicy(u32(arena.POLICY_CLIPBOARD_OUT), (s.policyMask & u32(arena.POLICY_CLIPBOARD_OUT)) != u32(0))
+    ar.setPolicy(u32(arena.POLICY_CLIPBOARD_IN), (s.policyMask & u32(arena.POLICY_CLIPBOARD_IN)) != u32(0))
+    ar.setPolicy(u32(arena.POLICY_SCREEN_CAPTURE_PROTECT), (s.policyMask & u32(arena.POLICY_SCREEN_CAPTURE_PROTECT)) != u32(0))
+    ar.setPolicy(u32(arena.POLICY_FILE_IMPORT), (s.policyMask & u32(arena.POLICY_FILE_IMPORT)) != u32(0))
+    ar.pushRoute(&s.route)
+}

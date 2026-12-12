@@ -1,0 +1,139 @@
+// h3_server: Server-side HTTP/3 Extended CONNECT framing, unidirectional bulk-
+// asset delivery, and capability-by-render enforcement for LexUI Spec 06.
+//
+// Sits directly on stdlib lib/httpserver (Config.h3 = true,
+// Config.h3ExtendedConnect = true) and lexui/server/session.
+
+import "httpserver"
+import "../host/protocol_wire"
+import "../host/h3_transport"
+import "./session" as sess
+
+// Reads the next complete 0x4C58 FrameHeader + payload batch from an Extended
+// CONNECT httpserver.Request. Returns Ok(None) on clean EOF.
+pub fn readFrame(rq: mut &httpserver.Request, rxBuf: mut &[]byte, rxPos: mut &int): Result[Option[[]byte], httpserver.Error] {
+    var tmp = array(16384, byte(0))
+    while true {
+        match protocol_wire.peekFrameHeader(rxBuf, rxPos) {
+            Some(hdr) {
+                if hdr.magicVer != protocol_wire.FRAME_MAGIC_VER {
+                    return Err(httpserver.error(400, "invalid LexUI frame magic"))
+                }
+                let needEnd = rxPos + protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
+                if needEnd <= len(rxBuf) {
+                    var frame: []byte = withCapacity(needEnd - rxPos)
+                    for i in rxPos..needEnd { append(mut &frame, rxBuf[i]) }
+                    rxPos = needEnd
+                    if rxPos >= len(rxBuf) {
+                        rxBuf = []
+                        rxPos = 0
+                    } else if rxPos >= 4096 {
+                        var rem: []byte = withCapacity(len(rxBuf) - rxPos)
+                        for i in rxPos..len(rxBuf) { append(mut &rem, rxBuf[i]) }
+                        rxBuf = rem
+                        rxPos = 0
+                    }
+                    return Ok(Some(frame))
+                }
+            }
+            None {}
+        }
+        let n = try rq.read(mut &tmp)
+        if n == 0 {
+            if rxPos < len(rxBuf) { return Err(httpserver.error(400, "truncated LexUI frame")) }
+            return Ok(None)
+        }
+        for i in 0..n { append(rxBuf, tmp[i]) }
+    }
+    return Ok(None)
+}
+
+// Writes one 0x4C58 downstream frame and flushes immediately over HTTP/3 DATA.
+pub fn writeFrame(resp: mut &httpserver.Response, frame: &[byte]): Result[Unit, httpserver.Error] {
+    if len(frame) == 0 { return Ok(Unit{}) }
+    try resp.write(frame)
+    try resp.flush()
+    return Ok(Unit{})
+}
+
+// Pushes a bulk image/asset blob on a server-initiated unidirectional QUIC
+// stream (type 0x4C58) without head-of-line blocking the primary UI stream.
+pub fn sendUniBlob(resp: mut &httpserver.Response, blob: &h3_transport.UniBlob): Result[Unit, httpserver.Error] {
+    let encoded = h3_transport.encodeUniBlob(blob)
+    return resp.sendH3Uni(h3_transport.UNI_BLOB_STREAM_TYPE, &encoded)
+}
+
+// Spec 06 §1 capability-by-render filter: validates every widget-targeted
+// upstream op (UP_ACTION, UP_INPUT_CHANGED, UP_SELECTION) against the session's
+// mounted WidgetId set in SessionStore. Unrendered widget IDs are dropped;
+// valid and session-level ops (UP_SURFACE_INFO, UP_NAVIGATE, UP_AUTH_REFRESH,
+// UP_VIRTUAL_RANGE, etc.) pass through intact.
+pub fn filterCapabilities(store: &sess.SessionStore, sessionId: &str, upstreamFrame: &[byte], droppedCount: mut &int): []byte {
+    let hdrOpt = protocol_wire.peekFrameHeader(upstreamFrame, 0)
+    let hdr = match hdrOpt {
+        Some(h) { h }
+        None { return [] }
+    }
+    if hdr.magicVer != protocol_wire.FRAME_MAGIC_VER { return [] }
+    let end = protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
+    if end > len(upstreamFrame) { return [] }
+
+    var rd = protocol_wire.newWireReader(upstreamFrame, protocol_wire.FRAME_HEADER_BYTES, end)
+    var ww = protocol_wire.newWireWriter()
+    var kept = 0
+    for _oi in 0..int(hdr.opCount) {
+        if rd.avail() <= 0 || rd.err { break }
+        let op = rd.u8()
+        if op == protocol_wire.UP_SURFACE_INFO {
+            let winId = rd.u16()
+            let wPt = rd.u16()
+            let hPt = rd.u16()
+            let dpi = rd.u32()
+            let rawTheme = rd.u8()
+            ww.upSurfaceInfo(winId, wPt, hPt, dpi, (rawTheme & 1) != 0)
+            kept += 1
+        } else if op == protocol_wire.UP_ACTION {
+            let wid = rd.u32()
+            let kind = rd.u8()
+            let mods = rd.u16()
+            if store.canDispatch(sessionId, wid) {
+                ww.upAction(wid, kind, mods)
+                kept += 1
+            } else {
+                droppedCount += 1
+            }
+        } else if op == protocol_wire.UP_INPUT_CHANGED {
+            let wid = rd.u32()
+            let committed = rd.u8() != 0
+            let text = rd.str32()
+            let seq = rd.u16()
+            if store.canDispatch(sessionId, wid) {
+                ww.upInputChangedSeq(wid, committed, &text, seq)
+                kept += 1
+            } else {
+                droppedCount += 1
+            }
+        } else if op == protocol_wire.UP_NAVIGATE {
+            let navKind = rd.u8()
+            let route = rd.str16()
+            ww.upNavigate(navKind, &route)
+            kept += 1
+        } else if op == protocol_wire.UP_AUTH_REFRESH {
+            let reqId = rd.u32()
+            let tok = rd.str16()
+            ww.upAuthRefresh(reqId, &tok)
+            kept += 1
+        } else if op == protocol_wire.UP_SHORTCUT {
+            let winId = rd.u16()
+            let aid = rd.u16()
+            let fid = rd.u32()
+            ww.upShortcut(winId, aid, fid)
+            kept += 1
+        } else {
+            // Unknown/unhandled op stops frame scan safely
+            break
+        }
+    }
+    if kept == 0 { return [] }
+    return ww.finishFrame()
+}

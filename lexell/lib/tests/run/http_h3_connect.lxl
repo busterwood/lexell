@@ -1,0 +1,151 @@
+// http_h3_connect: RFC 9220 Extended CONNECT full-duplex tunnels + server-
+// initiated unidirectional QUIC streams over one shared HTTP/3 connection.
+// Models the exact transport shape required by LexUI Specification 06 (§2.2).
+// needs: ssl
+// expect: tunnel_a: status=200 session=sess-alpha reply1=ACK:ping-1 reply2=ACK:ping-2
+// expect: tunnel_b: status=200 session=sess-beta reply=ACK:portal-hi
+// expect: uni_blob: type=19544 len=65536 ok=true
+// expect: shared_quic: dials=1 srtt_ok=true
+// expect: stop: 200 bye
+import "task"
+import "net"
+import "strings"
+import "http"
+import "tls"
+import "httpserver"
+import "../support/tlstest" as tt
+
+const LEXUI_UNI_BLOB_TYPE = 0x4C58
+
+type App = value record { name: str }
+
+fn connectSession(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    let name = rq.param("name")
+    if rq.protocol != "lexui/v1" {
+        return Err(httpserver.error(400, "unexpected protocol"))
+    }
+    w.status(200)
+    w.header("x-lexui-session-id", &("sess-" + name))
+    w.header("x-lexui-policy", "clip-in,clip-out")
+    try w.flush()
+
+    // On session "alpha", also push a 64 KiB bulk asset over a server-initiated uni stream!
+    if name == "alpha" {
+        var blob = array(65536, byte(0))
+        for i in 0..len(blob) { blob[i] = byte((i * 7 + 13) & 255) }
+        try w.sendH3Uni(LEXUI_UNI_BLOB_TYPE, &blob)
+    }
+
+    var buf = array(4096, byte(0))
+    while true {
+        let n = try rq.read(mut &buf)
+        if n == 0 { break }
+        let msg = "ACK:" + strFromBytes(&buf[0..n])
+        try w.writeStr(&msg)
+        try w.flush()
+    }
+    return Ok(Unit{})
+}
+
+fn stop(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    rq.stopServer()
+    return w.text("bye")
+}
+
+fn routes(): httpserver.Router[App] {
+    var r = httpserver.router[App]()
+    r.handleWith("CONNECT /session/{name}", connectSession, httpserver.RouteOpts{deadlineMs: 0, maxBody: 16777216})
+    r.handle("GET /stop", stop)
+    return r
+}
+
+type Job = record { ln: net.Listener; ctx: tls.Context; cfg: httpserver.Config }
+
+fn serveJob(j: Job): str {
+    let Job{ln: ln, ctx: ctx, cfg: cfg} = move(j)
+    match httpserver.serveTls(ln, ctx, App{name: "h3conn"}, routes(), cfg) {
+        Ok(s) { return s.toStr() }
+        Err(e) { return e.kind.toStr() }
+    }
+}
+
+fn serverCtx(): tls.Context {
+    var o = tls.defaults()
+    o.certFile = tt.path("srv.pem")
+    o.keyFile = tt.path("srv.key")
+    o.alpn = "h2,http/1.1"
+    return tls.server(o).unwrap()
+}
+
+fn main() {
+    tt.pki()
+    task.scope(fn(s: mut &task.Scope) {
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let port = strings.cut(&(ln.localAddr()), ":").unwrap().after.clone()
+        var cfg = httpserver.defaults()
+        cfg.signals = false
+        cfg.logFd = -1
+        cfg.h2 = true
+        cfg.h3 = true
+        cfg.h3ExtendedConnect = true
+        let srv = s.start(serveJob, Job{ln: ln, ctx: serverCtx(), cfg: cfg})
+        let base = "https://localhost:" + port
+
+        var opts = http.defaults()
+        opts.tls = tt.clientOptions()
+        opts.http3Only = true
+        let c = http.newClient(opts)
+
+        var hdrs = http.newHeaders()
+        hdrs.add("authorization", "Bearer test-token")
+
+        // Open primary tunnel (alpha) and portal tunnel (beta) on ONE shared QUIC connection!
+        let ta = c.connect("lexui/v1", &(base + "/session/alpha"), &hdrs).unwrap()
+        let tb = c.connect("lexui/v1", &(base + "/session/beta"), &hdrs).unwrap()
+
+        // Full-duplex exchange on tunnel A
+        ta.write(&strToBytes("ping-1")).unwrap()
+        var rb = array(1024, byte(0))
+        let n1 = ta.read(mut &rb).unwrap()
+        let rep1 = strFromBytes(&rb[0..n1])
+
+        ta.write(&strToBytes("ping-2")).unwrap()
+        let n2 = ta.read(mut &rb).unwrap()
+        let rep2 = strFromBytes(&rb[0..n2])
+        println("tunnel_a: status=" + intToStr(ta.status) + " session=" + ta.header("x-lexui-session-id").unwrapOr("") +
+                " reply1=" + rep1 + " reply2=" + rep2)
+
+        // Full-duplex exchange on tunnel B over the exact same QUIC connection
+        tb.write(&strToBytes("portal-hi")).unwrap()
+        let nb = tb.read(mut &rb).unwrap()
+        let repb = strFromBytes(&rb[0..nb])
+        println("tunnel_b: status=" + intToStr(tb.status) + " session=" + tb.header("x-lexui-session-id").unwrapOr("") +
+                " reply=" + repb)
+
+        // Receive the 64 KiB server-initiated unidirectional blob stream
+        let uni = ta.acceptUni().unwrap()
+        var blobOk = len(uni.data) == 65536
+        if blobOk {
+            for i in 0..65536 {
+                if uni.data[i] != byte((i * 7 + 13) & 255) { blobOk = false; break }
+            }
+        }
+        println("uni_blob: type=" + intToStr(uni.streamType) + " len=" + intToStr(len(uni.data)) + " ok=" + blobOk.toStr())
+
+        println("shared_quic: dials=" + intToStr(c.stats().dials) + " srtt_ok=" + (ta.srttMs() >= 0).toStr())
+
+        // Clean half-close & close
+        ta.closeWrite().unwrap()
+        tb.closeWrite().unwrap()
+        ta.close()
+        tb.close()
+
+        let rs = match c.get(&(base + "/stop")) {
+            Ok(r) { r }
+            Err(e) { panic("stop err: " + e.toStr()) }
+        }
+        let rsSt = rs.status
+        println("stop: " + intToStr(rsSt) + " " + rs.text().unwrap())
+        let _done = srv.wait().unwrap()
+    })
+}

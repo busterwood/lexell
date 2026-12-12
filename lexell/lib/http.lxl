@@ -58,9 +58,11 @@ import "os"
 import "time"
 import "url"
 import "tls"
+import "udp"
 import "hpack"
 import "h2"
 import "h2client"
+import "h3client"
 
 pub const MAX_HEAD = 65536         // bytes of a reply head (status line and headers), or of trailers
 pub const MAX_HEADERS = 100        // header lines of a head, or trailer lines
@@ -818,6 +820,8 @@ pub type Options = value record {
                                    // store) with ALPN h2,http/1.1; caFile, insecureSkipVerify, pins, ...
     pub http2: bool                // negotiate HTTP/2 over TLS (ALPN "h2"); true by default
     pub h2c: bool                  // use prior-knowledge cleartext HTTP/2 for http:// URLs; false by default
+    pub http3: bool                // upgrade https:// to HTTP/3 via Alt-Svc (QUIC/UDP); true by default
+    pub http3Only: bool            // dial https:// directly over HTTP/3 without TCP/Alt-Svc fallback; false by default
     pub proxy: str                 // HTTP proxy URL ("" reads HTTPS_PROXY/HTTP_PROXY/NO_PROXY; "direct" disables)
     pub trace: Option[Tracer]      // optional diagnostic callback for connection/TLS/HTTP trace
     codecs: Option[task.Shared[CodecList]]
@@ -825,13 +829,13 @@ pub type Options = value record {
 
 // maxPerHost 16, timeoutMs 30,000, maxBody 16 MiB, redirects on, at most
 // 10, not from https to http, idle connections kept 90 s, User-Agent lxl,
-// TLS as tls.defaults() offering h2,http/1.1.
+// TLS as tls.defaults() offering h2,http/1.1, Alt-Svc HTTP/3 upgrade enabled.
 pub fn defaults(): Options {
     var t = tls.defaults()
     t.alpn = "h2,http/1.1"
     return Options{maxPerHost: 16, timeoutMs: 30000, maxBody: 16777216, redirects: true, maxRedirects: 10,
                    allowHttpsToHttp: false, idleTimeoutMs: 90000, userAgent: "lxl", tls: t, http2: true, h2c: false,
-                   proxy: "", trace: None, codecs: None}
+                   http3: true, http3Only: false, proxy: "", trace: None, codecs: None}
 }
 
 // Registers a diagnostic trace callback on o.
@@ -872,6 +876,7 @@ pub fn (o: &Options) clone(): Options {
         redirects: o.redirects, maxRedirects: o.maxRedirects,
         allowHttpsToHttp: o.allowHttpsToHttp, idleTimeoutMs: o.idleTimeoutMs,
         userAgent: o.userAgent.clone(), tls: o.tls.clone(), http2: o.http2, h2c: o.h2c,
+        http3: o.http3, http3Only: o.http3Only,
         proxy: o.proxy.clone(), trace: cloneTrace(&o.trace), codecs: cloneCodecs(&o.codecs)
     }
 }
@@ -907,6 +912,7 @@ type PoolState = record {
     reuses: int
     retries: int
     tlsCtx: Option[tls.Context]    // made at the first https request, shared by its connections
+    h3TlsCtx: Option[tls.Context]  // TLS 1.3 ALPN "h3" context for QUIC/HTTP/3
 }
 
 type Host = record {
@@ -918,10 +924,17 @@ type Host = record {
     h2Known: int           // 0 unknown, 1 negotiated H2, -1 server spoke H1
     h2MaxStreams: int      // cached peer SETTINGS_MAX_CONCURRENT_STREAMS (0 = unknown)
     h2DialWaiters: []task.Promise[int]
+    h3: []h3client.Conn    // multiplexed HTTP/3 (QUIC) connections
+    h3Dialing: bool        // single-flight guard while dialing an H3 connection
+    h3DialWaiters: []task.Promise[int]
+    h3Port: int            // >0 when Alt-Svc advertised h3 on this UDP port
+    h3UntilNs: int         // monotonic ns until Alt-Svc expires
+    h3FailedUntilNs: int   // cooldown after a failed Alt-Svc UDP dial
 }
 
 fn newHost(): Host {
-    return Host{open: 0, idle: [], waiters: [], h2: [], h2Dialing: false, h2Known: 0, h2MaxStreams: 0, h2DialWaiters: []}
+    return Host{open: 0, idle: [], waiters: [], h2: [], h2Dialing: false, h2Known: 0, h2MaxStreams: 0, h2DialWaiters: [],
+                h3: [], h3Dialing: false, h3DialWaiters: [], h3Port: 0, h3UntilNs: 0, h3FailedUntilNs: 0}
 }
 
 // A request parked for a connection: its promise brings an idle one, or
@@ -934,7 +947,7 @@ pub fn newClient(o: Options): Client {
     if opts.maxRedirects < 0 { opts.maxRedirects = 0 }
     if opts.maxBody < 0 { opts.maxBody = 0 }
     let none = url.Url{scheme: "", host: "", port: 0, path: "", query: "", hasQuery: false, fragment: "", hasFragment: false}
-    let st = PoolState{opts: opts, lastText: "", last: none, hosts: newSecureMap(), nextId: 0, dials: 0, reuses: 0, retries: 0, tlsCtx: None}
+    let st = PoolState{opts: opts, lastText: "", last: none, hosts: newSecureMap(), nextId: 0, dials: 0, reuses: 0, retries: 0, tlsCtx: None, h3TlsCtx: None}
     return Client{sh: task.shared(st), pid: os.pid()}
 }
 
@@ -951,6 +964,7 @@ pub fn (c: &Client) options(): Options {
 pub fn (c: &Client) stats(): Stats {
     var s = Stats{open: 0, idle: 0, waiting: 0, dials: 0, reuses: 0, retries: 0}
     var h2List: []h2client.Conn = []
+    var h3List: []h3client.Conn = []
     c.sh.with(fn(st: mut &PoolState) {
         s.dials = st.dials
         s.reuses = st.reuses
@@ -961,12 +975,19 @@ pub fn (c: &Client) stats(): Stats {
             s.idle += len(h.idle)
             s.waiting += len(h.waiters)
             for hc in h.h2 { append(mut &h2List, hc.share()) }
+            for qc in h.h3 { append(mut &h3List, qc.share()) }
         }
     })
     for hc in h2List {
         if !hc.isDead() {
             s.open += 1
             if hc.isIdle() { s.idle += 1 }
+        }
+    }
+    for qc in h3List {
+        if !qc.isDead() {
+            s.open += 1
+            if qc.isIdle() { s.idle += 1 }
         }
     }
     return s
@@ -976,18 +997,68 @@ pub fn (c: &Client) stats(): Stats {
 // does too).
 pub fn (c: &Client) closeIdle() {
     var h2List: []h2client.Conn = []
+    var h3List: []h3client.Conn = []
     c.sh.with(fn(st: mut &PoolState) {
         for i in 0..st.hosts.size() {
             let h = st.hosts.valAtMut(i)
             h.open -= len(h.idle)
             h.idle = []
             for hc in h.h2 { append(mut &h2List, hc.share()) }
+            for qc in h.h3 { append(mut &h3List, qc.share()) }
         }
     })
     for hc in h2List {
         if hc.isIdle() { hc.close() }
     }
+    for qc in h3List {
+        if qc.isIdle() { qc.close() }
+    }
     pruneDeadH2(&c.sh)
+    pruneDeadH3(&c.sh)
+}
+
+fn pruneDeadH3(sh: &task.Shared[PoolState]) {
+    var keys: []str = []
+    var conns: []h3client.Conn = []
+    sh.with(fn(st: mut &PoolState) {
+        for i in 0..st.hosts.size() {
+            let k = st.hosts.keyAt(i)
+            let h = st.hosts.valAt(i)
+            if len(h.h3) > 0 {
+                append(mut &keys, k.clone())
+                for qc in h.h3 { append(mut &conns, qc.share()) }
+            }
+        }
+    })
+    if len(conns) == 0 { return }
+    var anyDead = false
+    for qc in conns {
+        if qc.isDead() { anyDead = true; break }
+    }
+    if !anyDead { return }
+    for k in keys {
+        var cur: []h3client.Conn = []
+        sh.with(fn(st: mut &PoolState) {
+            if st.hosts.has(&k) {
+                let h = st.hosts.at(k.clone())
+                for qc in h.h3 { append(mut &cur, qc.share()) }
+            }
+        })
+        var keep: []h3client.Conn = []
+        for qc in cur {
+            if !qc.isDead() { append(mut &keep, qc.share()) }
+        }
+        sh.with(fn(st: mut &PoolState) {
+            if st.hosts.has(&k) {
+                let h = st.hosts.atMut(k.clone())
+                h.h3 = replace(mut &keep, [])
+                if h.open == 0 && len(h.waiters) == 0 && len(h.h2) == 0 && !h.h2Dialing && len(h.h2DialWaiters) == 0 &&
+                   len(h.h3) == 0 && !h.h3Dialing && len(h.h3DialWaiters) == 0 && h.h3Port == 0 {
+                    let _gone = st.hosts.remove(&k)
+                }
+            }
+        })
+    }
 }
 
 fn pruneDeadH2(sh: &task.Shared[PoolState]) {
@@ -1059,6 +1130,34 @@ fn tlsContext(sh: &task.Shared[PoolState], us: &str): Result[tls.Context, Error]
     var keep = Some(ctx.share())
     sh.with(fn(st: mut &PoolState) {
         if st.tlsCtx.isNone() { st.tlsCtx = replace(mut &keep, None) }
+    })
+    return Ok(ctx)
+}
+
+// The client's HTTP/3 (QUIC) TLS context: TLS 1.3 with ALPN "h3".
+fn h3TlsContext(sh: &task.Shared[PoolState], us: &str): Result[tls.Context, Error] {
+    var got: Option[tls.Context] = None
+    var o = tls.defaults()
+    sh.with(fn(st: mut &PoolState) {
+        match st.h3TlsCtx {
+            Some(x) { got = Some(x.share()) }
+            None { o = st.opts.tls.clone() }
+        }
+    })
+    match replace(mut &got, None) {
+        Some(x) { return Ok(x) }
+        None {}
+    }
+    o.alpn = "h3"
+    o.minVersion = tls.Version.Tls13
+    o.maxVersion = tls.Version.Tls13
+    let ctx = match tls.client(o) {
+        Ok(x) { x }
+        Err(e) { return Err(err(Kind.Tls, &(e.kind.toStr() + ": " + e.msg), us)) }
+    }
+    var keep = Some(ctx.share())
+    sh.with(fn(st: mut &PoolState) {
+        if st.h3TlsCtx.isNone() { st.h3TlsCtx = replace(mut &keep, None) }
     })
     return Ok(ctx)
 }
@@ -1772,14 +1871,15 @@ const C_CRLF = 2        // the CRLF after a chunk's data next
 pub type Response = record {
     pub status: int
     pub reason: str
-    pub major: int                // 1 for HTTP/1.x, 2 for HTTP/2.0
-    pub minor: int                // 1 for HTTP/1.1, 0 for HTTP/1.0 and HTTP/2.0
-    pub proto: str                // "HTTP/1.1", "HTTP/1.0", or "HTTP/2.0"
+    pub major: int                // 1 for HTTP/1.x, 2 for HTTP/2.0, 3 for HTTP/3.0
+    pub minor: int                // 1 for HTTP/1.1, 0 for HTTP/1.0, HTTP/2.0, and HTTP/3.0
+    pub proto: str                // "HTTP/1.1", "HTTP/1.0", "HTTP/2.0", or "HTTP/3.0"
     pub headers: Headers
     pub url: url.Url              // the URL that answered (after redirects)
     us: str                       // url as text, for errors
     conn: Conn
     h2: Option[h2client.Stream]
+    h3: Option[h3client.Stream]
     sh: task.Shared[PoolState]
     key: str                      // the pool's key for the connection's server
     framing: int
@@ -1813,6 +1913,14 @@ pub fn (r: &Response) contentLength(): int { return r.length }
 
 fn (r: mut &Response) drop() {
     match replace(mut &r.h2, None) {
+        Some(st) {
+            var s = st
+            s.finish()
+            return
+        }
+        None {}
+    }
+    match replace(mut &r.h3, None) {
         Some(st) {
             var s = st
             s.finish()
@@ -1921,6 +2029,18 @@ fn h2Err(e: &h2client.ClientError, u: &str): Error {
     return err(k, &e.msg, u)
 }
 
+fn h3Err(e: &h3client.ClientError, u: &str): Error {
+    let k = match e.kind {
+        h3client.ErrKind.Tls { Kind.Tls }
+        h3client.ErrKind.Timeout { Kind.Timeout }
+        h3client.ErrKind.Cancelled { Kind.Cancelled }
+        h3client.ErrKind.Protocol { Kind.Protocol }
+        h3client.ErrKind.TooLarge { Kind.TooLarge }
+        else { Kind.Io }
+    }
+    return err(k, &e.msg, u)
+}
+
 fn (r: mut &Response) readBody(buf: mut &[byte], w: Where): Result[int, Error] {
     let u = r.us.clone()
     if r.h2.isSome() {
@@ -1935,7 +2055,19 @@ fn (r: mut &Response) readBody(buf: mut &[byte], w: Where): Result[int, Error] {
             Err(e) { return Err(h2Err(&e, &u)) }
         }
     }
-    if r.framing == F_LENGTH && r.h2.isNone() {
+    if r.h3.isSome() {
+        var st = replace(mut &r.h3, None).unwrap()
+        let res = st.read(buf, w)
+        r.h3 = Some(st)
+        match res {
+            Ok(n) {
+                if n == 0 { r.done = true }
+                return Ok(n)
+            }
+            Err(e) { return Err(h3Err(&e, &u)) }
+        }
+    }
+    if r.framing == F_LENGTH && r.h2.isNone() && r.h3.isNone() {
         let want = min(len(buf), r.left)
         let n = match r.conn.take(mut &buf[0..want], w) {
             Ok(k) { k }
@@ -2156,7 +2288,7 @@ fn (r: mut &Response) readAll(w: Where): Result[str, Error] {
 fn (r: mut &Response) readAllRaw(w: Where): Result[str, Error] {
     let u = r.us.clone()
     if r.done { return Ok("") }
-    if r.framing == F_LENGTH && r.h2.isNone() {
+    if r.framing == F_LENGTH && r.h2.isNone() && r.h3.isNone() {
         if r.left > r.maxBody { return Err(err(Kind.TooLarge, &("a body of " + intToStr(r.left) + " bytes, over maxBody"), &u)) }
         if r.conn.w - r.conn.r >= r.left {       // all here already
             let s = strFromBytes(&r.conn.buf[r.conn.r..r.conn.r + r.left])
@@ -2407,15 +2539,388 @@ fn h2Exchange(c: &Client, hc: &h2client.Conn, opts: &Options, u: &url.Url, us: &
     let h2client.RespHead{status: status, headers: rfields, contentLength: cl, endStream: es} = move(head)
     var hs = newHeaders()
     for f in move(rfields) { hs.add(&f.name, &f.value) }
+    if opts.http3 && u.scheme == "https" {
+        observeAltSvc(&c.sh, key, &hs, u.port)
+    }
     let done = es || method == "HEAD" || status == 204 || status == 304
     return Ok(Response{
         status: status, reason: "", major: 2, minor: 0, proto: "HTTP/2.0", headers: hs,
-        url: u.clone(), us: us.clone(), conn: gone(), h2: Some(stream), sh: c.sh.share(),
+        url: u.clone(), us: us.clone(), conn: gone(), h2: Some(stream), h3: None, sh: c.sh.share(),
         key: key.clone(), framing: if done { F_EMPTY } else if cl >= 0 { F_LENGTH } else { F_CHUNKED },
         length: cl, left: if cl >= 0 { cl } else { 0 }, chunk: C_SIZE, extBytes: 0, done: done,
         keep: true, keepMs: -1, maxBody: opts.maxBody, idleMs: opts.idleTimeoutMs, deadline: deadline,
         codecs: cloneCodecs(&opts.codecs), trace: cloneTrace(&opts.trace), autoDecompress: autoDecomp,
     })
+}
+
+// ---------------------------------------------------------------- HTTP/3 pool, Alt-Svc & Tunnel
+
+// Parses Alt-Svc header values for `h3=":PORT"` (and optional `ma=N`, default 86400s).
+// Updates the host's Alt-Svc cache; `Alt-Svc: clear` clears it.
+fn observeAltSvc(sh: &task.Shared[PoolState], key: &str, hdrs: &Headers, defaultPort: int) {
+    let vals = hdrs.values("Alt-Svc")
+    if len(vals) == 0 { return }
+    var clear = false
+    var foundPort = 0
+    var maxAgeSec = 86400
+    for v in &vals {
+        let tv = trimOws(v)
+        if equalFold(&tv, "clear") {
+            clear = true
+            break
+        }
+        for entry in strings.splitByte(&tv, ',') {
+            let parts = strings.splitByte(&entry, ';')
+            if len(parts) == 0 { continue }
+            let first = trimOws(&parts[0])
+            if len(first) >= 4 && (first[0] == 'h' || first[0] == 'H') && first[1] == '3' && first[2] == '=' {
+                var raw = trimOws(first[3..])
+                if len(raw) >= 2 && raw[0] == '"' && raw[len(raw) - 1] == '"' {
+                    raw = raw[1..len(raw) - 1].clone()
+                }
+                // Same-origin ":PORT" (do not redirect across hosts via Alt-Svc)
+                if len(raw) >= 2 && raw[0] == ':' {
+                    match strings.parseIntOpt(raw[1..]) {
+                        Some(p) {
+                            if p > 0 && p <= 65535 {
+                                foundPort = p
+                                for k in 1..len(parts) {
+                                    let kv = trimOws(&parts[k])
+                                    if len(kv) > 3 && equalFold(kv[..3], "ma=") {
+                                        match strings.parseIntOpt(&(trimOws(kv[3..]))) {
+                                            Some(ma) { if ma >= 0 { maxAgeSec = ma } }
+                                            None {}
+                                        }
+                                    }
+                                }
+                                break
+                            }
+                        }
+                        None {}
+                    }
+                }
+            }
+        }
+        if foundPort > 0 { break }
+    }
+    if !clear && foundPort <= 0 { return }
+    let now = time.monotonicNs()
+    sh.with(fn(st: mut &PoolState) {
+        if !st.hosts.has(key) {
+            if clear { return }
+            st.hosts.put(key.clone(), newHost())
+        }
+        let h = st.hosts.atMut(key.clone())
+        if clear || maxAgeSec == 0 {
+            h.h3Port = 0
+            h.h3UntilNs = 0
+        } else if now >= h.h3FailedUntilNs {
+            h.h3Port = if foundPort > 0 { foundPort } else { defaultPort }
+            let capped = if maxAgeSec > 604800 { 604800 } else { maxAgeSec }
+            h.h3UntilNs = now + capped * 1000000000
+        }
+    })
+}
+
+fn pickH3(sh: &task.Shared[PoolState], key: &str): Option[h3client.Conn] {
+    var cands: []h3client.Conn = []
+    sh.with(fn(st: mut &PoolState) {
+        if st.hosts.has(key) {
+            let h = st.hosts.at(key.clone())
+            for qc in h.h3 { append(mut &cands, qc.share()) }
+        }
+    })
+    if len(cands) == 0 { return None }
+    let now = time.monotonicNs()
+    for qc in cands {
+        if qc.canTakeStream(now) {
+            sh.with(fn(st: mut &PoolState) { st.reuses += 1 })
+            return Some(qc.share())
+        }
+    }
+    pruneDeadH3(sh)
+    return None
+}
+
+fn registerH3(sh: &task.Shared[PoolState], key: &str, qc: &h3client.Conn) {
+    sh.with(fn(st: mut &PoolState) {
+        if !st.hosts.has(key) { st.hosts.put(key.clone(), newHost()) }
+        let h = st.hosts.atMut(key.clone())
+        append(mut &h.h3, qc.share())
+    })
+}
+
+fn finishH3Dial(sh: &task.Shared[PoolState], key: &str, markFailed: bool) {
+    var wake: []task.Promise[int] = []
+    let now = time.monotonicNs()
+    sh.with(fn(st: mut &PoolState) {
+        if !st.hosts.has(key) { return }
+        let h = st.hosts.atMut(key.clone())
+        h.h3Dialing = false
+        if markFailed {
+            h.h3Port = 0
+            h.h3UntilNs = 0
+            h.h3FailedUntilNs = now + 60000000000
+        }
+        wake = replace(mut &h.h3DialWaiters, [])
+    })
+    while len(wake) > 0 {
+        let pr = pop(mut &wake)
+        pr.complete(0)
+    }
+}
+
+fn dialH3(sh: &task.Shared[PoolState], opts: &Options, u: &url.Url, port: int, us: &str, w: Where): Result[h3client.Conn, Error] {
+    let ctx = try h3TlsContext(sh, us)
+    let resAddrs = udp.resolve(&u.host, port, w)
+    if resAddrs.isErr() {
+        let e = resAddrs.unwrapErr()
+        if e.isTimeout() { return Err(err(Kind.Timeout, &e.toStr(), us)) }
+        if e.isCancelled() { return Err(err(Kind.Cancelled, &e.toStr(), us)) }
+        return Err(err(Kind.Dns, &e.toStr(), us))
+    }
+    let addrs = resAddrs.unwrap()
+    if len(addrs) == 0 {
+        return Err(err(Kind.Dns, "no UDP addresses resolved", us))
+    }
+    var lastErr = err(Kind.Connect, "no UDP addresses tried", us)
+    for addr in &addrs {
+        if opts.trace.isSome() {
+            emitTrace(&opts.trace, &("dial h3 quic target=" + addr.toStr() + " sni=" + u.host))
+        }
+        match h3client.dial(&ctx, &u.host, addr, opts.idleTimeoutMs, w) {
+            Ok(qc) {
+                if opts.trace.isSome() { emitTrace(&opts.trace, "connected h3 (quic)") }
+                return Ok(qc)
+            }
+            Err(e) {
+                if opts.trace.isSome() { emitTrace(&opts.trace, &("dial h3 err " + e.toStr())) }
+                if e.kind == h3client.ErrKind.Tls || e.kind == h3client.ErrKind.Cancelled {
+                    return Err(h3Err(&e, us))
+                }
+                lastErr = if e.kind == h3client.ErrKind.Io { err(Kind.Connect, &e.msg, us) } else { h3Err(&e, us) }
+            }
+        }
+    }
+    return Err(lastErr)
+}
+
+fn h3Exchange(c: &Client, qc: &h3client.Conn, opts: &Options, u: &url.Url, us: &str, key: &str,
+              method: &str, auth: &str, reqHdrs: &Headers, body: &str, acceptEnc: &str, autoDecomp: bool,
+              deadline: int, w: Where): Result[Response, h3client.ClientError] {
+    let fields = h2ReqFields(method, reqHdrs, body, &opts.userAgent, acceptEnc)
+    let path = h2PathOf(u)
+    let sr = try qc.roundTrip(method, &u.scheme, auth, &path, &fields, body, opts.idleTimeoutMs, w)
+    let h3client.StartRes{stream: stream, head: head} = move(sr)
+    let h3client.RespHead{status: status, headers: rfields, contentLength: cl, endStream: es} = move(head)
+    var hs = newHeaders()
+    for f in move(rfields) { hs.add(&f.name, &f.value) }
+    let done = es || method == "HEAD" || status == 204 || status == 304
+    return Ok(Response{
+        status: status, reason: "", major: 3, minor: 0, proto: "HTTP/3.0", headers: hs,
+        url: u.clone(), us: us.clone(), conn: gone(), h2: None, h3: Some(stream), sh: c.sh.share(),
+        key: key.clone(), framing: if done { F_EMPTY } else if cl >= 0 { F_LENGTH } else { F_CHUNKED },
+        length: cl, left: if cl >= 0 { cl } else { 0 }, chunk: C_SIZE, extBytes: 0, done: done,
+        keep: true, keepMs: -1, maxBody: opts.maxBody, idleMs: opts.idleTimeoutMs, deadline: deadline,
+        codecs: cloneCodecs(&opts.codecs), trace: cloneTrace(&opts.trace), autoDecompress: autoDecomp,
+    })
+}
+
+// Acquires or dials a pooled HTTP/3 connection for (key, u, port).
+fn acquireH3Conn(c: &Client, opts: &Options, u: &url.Url, port: int, key: &str, us: &str,
+                 fallbackOnDialErr: bool, w: Where): Result[Option[h3client.Conn], Error] {
+    while true {
+        match pickH3(&c.sh, key) {
+            Some(qc) { return Ok(Some(qc)) }
+            None {}
+        }
+        var action = 0      // 0 = give up (fallback), 1 = wait on h3DialWaiters, 2 = dial now, 3 = wait for stream slot
+        var waitFut: Option[task.Future[int]] = None
+        c.sh.with(fn(st: mut &PoolState) {
+            let maxH = st.opts.maxPerHost
+            if !st.hosts.has(key) { st.hosts.put(key.clone(), newHost()) }
+            let h = st.hosts.atMut(key.clone())
+            if h.h3Dialing {
+                let task.Handoff{promise: pr, future: f} = task.promise[int]()
+                append(mut &h.h3DialWaiters, pr)
+                waitFut = Some(f)
+                action = 1
+            } else if len(h.h3) >= maxH {
+                action = 3
+            } else {
+                h.h3Dialing = true
+                action = 2
+            }
+        })
+        if action == 0 {
+            return Ok(None)
+        } else if action == 1 {
+            let f = replace(mut &waitFut, None).unwrap()
+            match f.wait(w) {
+                Ok(_) { continue }
+                Err(k) {
+                    let ek = if k == task.Cancelled.Timeout { Kind.Timeout } else { Kind.Cancelled }
+                    return Err(err(ek, &(k.toStr() + " while waiting for HTTP/3 connection"), us))
+                }
+            }
+        } else if action == 3 {
+            pruneDeadH3(&c.sh)
+            match task.sleep(10, w) {
+                Ok(_) { continue }
+                Err(k) {
+                    let ek = if k == task.Cancelled.Timeout { Kind.Timeout } else { Kind.Cancelled }
+                    return Err(err(ek, &(k.toStr() + " while waiting for HTTP/3 stream slot"), us))
+                }
+            }
+        } else {
+            match dialH3(&c.sh, opts, u, port, us, w) {
+                Ok(qc) {
+                    count(&c.sh, true)
+                    registerH3(&c.sh, key, &qc)
+                    finishH3Dial(&c.sh, key, false)
+                    return Ok(Some(qc))
+                }
+                Err(e) {
+                    finishH3Dial(&c.sh, key, fallbackOnDialErr)
+                    if fallbackOnDialErr && e.kind != Kind.Tls && e.kind != Kind.Cancelled {
+                        return Ok(None)
+                    }
+                    return Err(e)
+                }
+            }
+        }
+    }
+    return Ok(None)
+}
+
+// A full-duplex HTTP/3 Extended CONNECT stream (RFC 9220) sharing the client's
+// pooled QUIC connection. Used e.g. for LexUI remote sessions (`lexui/v1`).
+pub type Tunnel = record {
+    pub status: int
+    pub proto: str
+    pub headers: Headers
+    pub url: url.Url
+    us: str
+    h3: Option[h3client.Stream]
+}
+
+pub fn (t: &Tunnel) ok(): bool { return t.status >= 200 && t.status < 300 }
+
+pub fn (t: &Tunnel) header(name: &str): Option[&str] { return t.headers.get(name) }
+
+pub fn (t: &Tunnel) read(buf: mut &[byte], w: Where): Result[int, Error] {
+    match &t.h3 {
+        Some(st) {
+            return match st.readData(buf, w) {
+                Ok(n) { Ok(n) }
+                Err(e) { Err(h3Err(&e, &t.us)) }
+            }
+        }
+        None { return Ok(0) }
+    }
+}
+
+pub fn (t: &Tunnel) write(data: &[byte], w: Where): Result[Unit, Error] {
+    match &t.h3 {
+        Some(st) {
+            return match st.writeData(data, false, w) {
+                Ok(_) { Ok(Unit{}) }
+                Err(e) { Err(h3Err(&e, &t.us)) }
+            }
+        }
+        None { return Err(err(Kind.Io, "tunnel closed", &t.us)) }
+    }
+}
+
+pub fn (t: &Tunnel) closeWrite(w: Where): Result[Unit, Error] {
+    match &t.h3 {
+        Some(st) {
+            let empty: []byte = []
+            return match st.writeData(&empty, true, w) {
+                Ok(_) { Ok(Unit{}) }
+                Err(e) { Err(h3Err(&e, &t.us)) }
+            }
+        }
+        None { return Ok(Unit{}) }
+    }
+}
+
+pub fn (t: &Tunnel) srttMs(): int {
+    match &t.h3 {
+        Some(st) { return st.conn().srttMs() }
+        None { return 0 }
+    }
+}
+
+pub fn (t: &Tunnel) tryAcceptUni(): Option[h3client.UniMessage] {
+    match &t.h3 {
+        Some(st) { return st.conn().tryAcceptUni() }
+        None { return None }
+    }
+}
+
+pub fn (t: &Tunnel) acceptUni(w: Where): Result[h3client.UniMessage, Error] {
+    match &t.h3 {
+        Some(st) {
+            return match st.conn().acceptUni(w) {
+                Ok(m) { Ok(m) }
+                Err(e) { Err(h3Err(&e, &t.us)) }
+            }
+        }
+        None { return Err(err(Kind.Io, "tunnel closed", &t.us)) }
+    }
+}
+
+// Returns a shared handle to the underlying HTTP/3 stream for concurrent reader/writer tasks.
+pub fn (t: &Tunnel) h3Stream(): Option[h3client.Stream] {
+    match &t.h3 {
+        Some(st) { return Some(st.share()) }
+        None { return None }
+    }
+}
+
+fn (t: mut &Tunnel) drop() {
+    match replace(mut &t.h3, None) {
+        Some(st) {
+            var s = st
+            s.finish()
+        }
+        None {}
+    }
+}
+
+pub fn (t: Tunnel) close() {}
+
+// Opens a full-duplex RFC 9220 Extended CONNECT stream over HTTP/3 on a pooled
+// QUIC connection for u's authority (shared across tabs/portals to the same host:port).
+pub fn (c: &Client) connect(protocol: &str, uStr: &str, reqHdrs: &Headers, w: Where): Result[Tunnel, Error] {
+    if os.pid() != c.pid {
+        return Err(err(Kind.Process, "a client used in another process than the one that made it (make one per worker)", uStr))
+    }
+    var opts = defaults()
+    c.sh.with(fn(st: mut &PoolState) { opts = st.opts.clone() })
+    let u = try c.parseUrl(uStr.clone())
+    if u.scheme != "https" {
+        return Err(err(Kind.Url, "HTTP/3 Extended CONNECT requires an https:// URL", uStr))
+    }
+    let auth = u.authority()
+    let key = u.scheme + "://" + auth
+    let qcOpt = try acquireH3Conn(c, &opts, &u, u.port, &key, uStr, false, w)
+    let qc = match move(qcOpt) {
+        Some(x) { x }
+        None { return Err(err(Kind.Connect, "failed to establish HTTP/3 connection", uStr)) }
+    }
+    let fields = h2ReqFields("CONNECT", reqHdrs, "", &opts.userAgent, "")
+    let path = h2PathOf(&u)
+    let sr = match qc.openConnect(protocol, &u.scheme, &auth, &path, &fields, opts.idleTimeoutMs, w) {
+        Ok(x) { x }
+        Err(e) { return Err(h3Err(&e, uStr)) }
+    }
+    let h3client.StartRes{stream: stream, head: head} = move(sr)
+    let h3client.RespHead{status: status, headers: rfields, contentLength: _, endStream: _} = move(head)
+    var hs = newHeaders()
+    for f in move(rfields) { hs.add(&f.name, &f.value) }
+    return Ok(Tunnel{status: status, proto: "HTTP/3.0", headers: hs, url: u, us: uStr.clone(), h3: Some(stream)})
 }
 
 // A new connection for a place held in the pool; on an error the place is
@@ -2439,6 +2944,65 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
     var conn = gone()
     var reused = false
     var haveH1Conn = false
+
+    // 0. HTTP/3 over QUIC/UDP when http3Only is set, or when Alt-Svc previously advertised h3 for this host.
+    //    Disabled when an HTTP proxy is active (proxies tunnel TCP, not UDP).
+    if !proxy.active && u.scheme == "https" && (opts.http3Only || opts.http3) {
+        var h3TargetPort = 0
+        let nowH3 = time.monotonicNs()
+        if opts.http3Only {
+            h3TargetPort = u.port
+        } else {
+            c.sh.with(fn(st: mut &PoolState) {
+                if st.hosts.has(key) {
+                    let h = st.hosts.at(key.clone())
+                    if h.h3Port > 0 && nowH3 < h.h3UntilNs && nowH3 >= h.h3FailedUntilNs {
+                        h3TargetPort = h.h3Port
+                    } else if len(h.h3) > 0 {
+                        h3TargetPort = u.port
+                    }
+                }
+            })
+        }
+        if h3TargetPort > 0 {
+            let allowFallback = !opts.http3Only
+            var h3Retries = 0
+            while true {
+                let qcOpt = try acquireH3Conn(c, opts, u, h3TargetPort, key, us, allowFallback, w)
+                match move(qcOpt) {
+                    None { break }      // Alt-Svc UDP dial failed: transparently fall back to H2/H1
+                    Some(qc) {
+                        match h3Exchange(c, &qc, opts, u, us, key, method, auth, reqHdrs, body, acceptEnc, autoDecomp, deadline, w) {
+                            Ok(resp) { return Ok(resp) }
+                            Err(e) {
+                                if opts.trace.isSome() {
+                                    emitTrace(&opts.trace, &("h3 err kind=" + e.kind.toStr() + " msg=" + e.msg))
+                                }
+                                if e.kind == h3client.ErrKind.VersionFallback && allowFallback {
+                                    finishH3Dial(&c.sh, key, true)
+                                    break
+                                }
+                                if (e.kind == h3client.ErrKind.Refused || e.kind == h3client.ErrKind.Unavailable) && h3Retries < 8 {
+                                    h3Retries += 1
+                                    count(&c.sh, false)
+                                    pruneDeadH3(&c.sh)
+                                    let _y = task.yield(w)
+                                    continue
+                                }
+                                if e.kind == h3client.ErrKind.Io && idempotent(method) && h3Retries < 1 {
+                                    h3Retries += 1
+                                    count(&c.sh, false)
+                                    pruneDeadH3(&c.sh)
+                                    continue
+                                }
+                                return Err(h3Err(&e, us))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Single-flight HTTP/2 pool lookup & dial (prevents cold-start thundering herd
     //    and caps live H2 connections per host at opts.maxPerHost).
@@ -2650,9 +3214,12 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
     let fr = framed.unwrap()
     let done = fr.framing == F_EMPTY || (fr.framing == F_LENGTH && fr.length == 0)
     let Head{status: status, reason: reason, minor: minor, headers: headers} = move(head)
+    if opts.http3 && !proxy.active && u.scheme == "https" {
+        observeAltSvc(&c.sh, key, &headers, u.port)
+    }
     let proto = if minor == 0 { "HTTP/1.0" } else { "HTTP/1.1" }
     return Ok(Response{status: status, reason: reason, major: 1, minor: minor, proto: proto, headers: headers,
-                       url: u.clone(), us: us.clone(), conn: conn, h2: None, sh: c.sh.share(),
+                       url: u.clone(), us: us.clone(), conn: conn, h2: None, h3: None, sh: c.sh.share(),
                        key: key.clone(), framing: fr.framing, length: fr.length, left: if fr.framing == F_LENGTH { fr.length } else { 0 },
                        chunk: C_SIZE, extBytes: 0, done: done, keep: fr.keep, keepMs: fr.keepMs, maxBody: opts.maxBody,
                        idleMs: opts.idleTimeoutMs, deadline: deadline,

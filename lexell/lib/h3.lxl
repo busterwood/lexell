@@ -44,10 +44,11 @@ pub const FRAME_PUSH_PROMISE = 0x05
 pub const FRAME_GOAWAY = 0x07
 pub const FRAME_MAX_PUSH_ID = 0x0d
 
-// Settings identifiers (RFC 9114 section 7.2.4.1, RFC 9204 section 5).
+// Settings identifiers (RFC 9114 section 7.2.4.1, RFC 9204 section 5, RFC 9220 section 3).
 pub const SET_QPACK_MAX_TABLE_CAPACITY = 0x01
 pub const SET_MAX_FIELD_SECTION_SIZE = 0x06
 pub const SET_QPACK_BLOCKED_STREAMS = 0x07
+pub const SET_ENABLE_CONNECT_PROTOCOL = 0x08
 
 // HTTP/2 frame types reserved in HTTP/3 (must be rejected with H3_FRAME_UNEXPECTED).
 pub fn isReservedFrameType(ty: int): bool {
@@ -149,16 +150,17 @@ pub type Settings = value record {
     pub qpackMaxTableCapacity: int
     pub maxFieldSectionSize: int       // -1: unlimited (RFC 9114 default)
     pub qpackBlockedStreams: int
+    pub enableConnectProtocol: bool    // RFC 9220 SETTINGS_ENABLE_CONNECT_PROTOCOL
 }
 
 pub fn defaultSettings(): Settings {
-    return Settings{qpackMaxTableCapacity: 0, maxFieldSectionSize: -1, qpackBlockedStreams: 0}
+    return Settings{qpackMaxTableCapacity: 0, maxFieldSectionSize: -1, qpackBlockedStreams: 0, enableConnectProtocol: false}
 }
 
 // Encodes a SETTINGS frame (including its frame header) into out.
 // Emits only non-default values, or an empty SETTINGS frame if all are default.
 pub fn putSettings(out: mut &[]byte, s: Settings) {
-    var body: []byte = withCapacity(24)
+    var body: []byte = withCapacity(28)
     if s.qpackMaxTableCapacity > 0 {
         quic_wire.putVarint(mut &body, SET_QPACK_MAX_TABLE_CAPACITY)
         quic_wire.putVarint(mut &body, s.qpackMaxTableCapacity)
@@ -170,6 +172,10 @@ pub fn putSettings(out: mut &[]byte, s: Settings) {
     if s.qpackBlockedStreams > 0 {
         quic_wire.putVarint(mut &body, SET_QPACK_BLOCKED_STREAMS)
         quic_wire.putVarint(mut &body, s.qpackBlockedStreams)
+    }
+    if s.enableConnectProtocol {
+        quic_wire.putVarint(mut &body, SET_ENABLE_CONNECT_PROTOCOL)
+        quic_wire.putVarint(mut &body, 1)
     }
     putFrameHeader(out, FRAME_SETTINGS, len(body))
     for b in &body { append(mut &out, b) }
@@ -209,6 +215,11 @@ pub fn parseSettings(payload: &[byte], maxEntries: int): Result[Settings, Error]
             out.maxFieldSectionSize = val
         } else if id == SET_QPACK_BLOCKED_STREAMS {
             out.qpackBlockedStreams = val
+        } else if id == SET_ENABLE_CONNECT_PROTOCOL {
+            if val != 0 && val != 1 {
+                return Err(Error{code: ERR_SETTINGS_ERROR, msg: "invalid SETTINGS_ENABLE_CONNECT_PROTOCOL value"})
+            }
+            out.enableConnectProtocol = val == 1
         }
     }
     return Ok(out)
@@ -262,23 +273,32 @@ pub type ValidRequest = record {
     pub scheme: str
     pub authority: str
     pub path: str
+    pub protocol: str          // non-empty for Extended CONNECT (RFC 9220)
+    pub headers: []hpack.Field
+    pub contentLength: int     // -1 if absent
+}
+
+pub type ValidResponse = record {
+    pub status: int
     pub headers: []hpack.Field
     pub contentLength: int     // -1 if absent
 }
 
 // Validates a decoded HTTP/3 request header list (RFC 9114 section 4.3.1,
-// RFC 9110 section 8): pseudo-headers first, required :method/:scheme/:path,
-// lowercase token header names, valid values, no connection-specific headers,
-// consistent Host / :authority and Content-Length.
+// RFC 9220, RFC 9110 section 8): pseudo-headers first, required :method/:scheme/:path
+// (or :method=CONNECT + :protocol for Extended CONNECT), lowercase token header names,
+// valid values, no connection-specific headers, consistent Host / :authority and Content-Length.
 pub fn validateRequestHeaders(fields: &[]hpack.Field): Result[ValidRequest, Error] {
     var method = ""
     var scheme = ""
     var authority = ""
     var path = ""
+    var protocol = ""
     var seenMethod = false
     var seenScheme = false
     var seenAuth = false
     var seenPath = false
+    var seenProtocol = false
     var seenRegular = false
     var hostVal = ""
     var seenHost = false
@@ -320,6 +340,12 @@ pub fn validateRequestHeaders(fields: &[]hpack.Field): Result[ValidRequest, Erro
                 }
                 seenPath = true
                 path = f.value.clone()
+            } else if f.name == ":protocol" {
+                if seenProtocol || len(f.value) == 0 {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid or duplicate :protocol"})
+                }
+                seenProtocol = true
+                protocol = f.value.clone()
             } else {
                 return Err(Error{code: ERR_MESSAGE_ERROR, msg: "unknown pseudo-header " + f.name})
             }
@@ -360,10 +386,22 @@ pub fn validateRequestHeaders(fields: &[]hpack.Field): Result[ValidRequest, Erro
 
     if !seenMethod { return Err(Error{code: ERR_MESSAGE_ERROR, msg: "missing :method"}) }
     if method == "CONNECT" {
-        if !seenAuth || seenScheme || seenPath {
-            return Err(Error{code: ERR_MESSAGE_ERROR, msg: "malformed CONNECT pseudo-headers"})
+        if seenProtocol {
+            if !seenAuth || !seenScheme || !seenPath {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "malformed extended CONNECT pseudo-headers"})
+            }
+            if path[0] != '/' {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid extended CONNECT :path"})
+            }
+        } else {
+            if !seenAuth || seenScheme || seenPath {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "malformed CONNECT pseudo-headers"})
+            }
         }
     } else {
+        if seenProtocol {
+            return Err(Error{code: ERR_MESSAGE_ERROR, msg: ":protocol only valid for CONNECT"})
+        }
         if !seenScheme || !seenPath {
             return Err(Error{code: ERR_MESSAGE_ERROR, msg: "missing :scheme or :path"})
         }
@@ -381,7 +419,67 @@ pub fn validateRequestHeaders(fields: &[]hpack.Field): Result[ValidRequest, Erro
         authority = hostVal
     }
     return Ok(ValidRequest{method: method, scheme: scheme, authority: authority, path: path,
-                           headers: hdrs, contentLength: cl})
+                           protocol: protocol, headers: hdrs, contentLength: cl})
+}
+
+// Validates a decoded HTTP/3 response header list (RFC 9114 section 4.3.2):
+// single :status 3-digit pseudo-header first, valid lowercase header names/values,
+// no connection-specific headers, consistent Content-Length.
+pub fn validateResponseHeaders(fields: &[]hpack.Field): Result[ValidResponse, Error] {
+    var status = -1
+    var seenStatus = false
+    var seenRegular = false
+    var cl = -1
+    var hdrs: []hpack.Field = withCapacity(len(fields))
+
+    for f in fields {
+        if len(f.name) == 0 {
+            return Err(Error{code: ERR_MESSAGE_ERROR, msg: "empty header name"})
+        }
+        if f.name[0] == ':' {
+            if seenRegular {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "pseudo-header after regular header"})
+            }
+            if f.name != ":status" {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid response pseudo-header " + f.name})
+            }
+            if seenStatus || len(f.value) != 3 {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid or duplicate :status"})
+            }
+            let st = parseNonNegInt(&f.value)
+            if st < 100 || st > 599 {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "out-of-range :status"})
+            }
+            seenStatus = true
+            status = st
+        } else {
+            seenRegular = true
+            if !h2.isValidHeaderName(&f.name) {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid header name"})
+            }
+            if !h2.isValidHeaderValue(&f.value) {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid header value"})
+            }
+            if h2.isForbiddenHeader(&f.name) || f.name == "te" {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "forbidden response header " + f.name})
+            }
+            if f.name == "content-length" {
+                let parsed = parseNonNegInt(&f.value)
+                if parsed < 0 {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid content-length"})
+                }
+                if cl >= 0 && cl != parsed {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "conflicting content-length"})
+                }
+                cl = parsed
+            }
+            append(mut &hdrs, hpack.Field{name: f.name.clone(), value: f.value.clone()})
+        }
+    }
+    if !seenStatus {
+        return Err(Error{code: ERR_MESSAGE_ERROR, msg: "missing :status"})
+    }
+    return Ok(ValidResponse{status: status, headers: hdrs, contentLength: cl})
 }
 
 fn parseNonNegInt(s: &str): int {

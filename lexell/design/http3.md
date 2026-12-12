@@ -206,5 +206,53 @@ RFC 9000, 9001, 9002, 9114, 9204; RFC 9221 is not used. quiche (`quiche/src/`): 
 | `lib/quic.lxl` | 1,575 | built; live curl/ngtcp2 handshake & stream test (`quic_handshake_live`) |
 | `lib/qpack.lxl` | 488 | built; RFC 9204 B.1 + error/fuzz tests (`qpack_codec`, `qpack_errors`) |
 | `lib/h3.lxl` | 396 | built; codec + validation + fuzz tests (`h3_codec`, `h3_fuzz`) |
-| `lib/h3server.lxl` | 1,201 | built; multiplexed UDP endpoint + `Stream` API |
-| `httpserver.lxl` + `cmd/httpd.lxl` | — | built; `Config.h3`, `Alt-Svc`, `--tls-cert`/`--tls-key`/`--h3`; live curl tests (`http_h3_live`, `http_h3_multiplex_live`) |
+| `h3server.lxl` | 1,390 | built; multiplexed UDP endpoint + `Stream` API + RFC 9220 Extended CONNECT + server uni streams |
+| `h3client.lxl` | 1,564 | built; leader/follower multiplexed HTTP/3 client + Extended CONNECT + uni stream receiver |
+| `http.lxl` | — | built; `Options.http3` (`Alt-Svc` upgrade + fallback), `Options.http3Only`, `Client.connect` (`http.Tunnel`) |
+| `httpserver.lxl` + `cmd/httpd.lxl` | — | built; `Config.h3`, `Config.h3ExtendedConnect`, `Alt-Svc`, `Response.sendH3Uni`, `--tls-cert`/`--tls-key`/`--h3`; live curl tests (`http_h3_live`, `http_h3_multiplex_live`) |
+
+## 10. HTTP/3 client and Extended CONNECT (2026-12-12)
+
+The stdlib now ships a full HTTP/3 client keeping full API parity with HTTP/1.1
+and HTTP/2 in `lib/http.lxl`, plus RFC 9220 Extended CONNECT tunnels and
+unidirectional application streams for LexUI remote mode.
+
+### Decisions
+
+1. **Negotiation (`Alt-Svc` + explicit `http3Only`).** `http.Options.http3`
+   defaults to `true`: an `https://` request dials TCP (H2/H1) first, caches
+   same-origin `Alt-Svc: h3=":PORT"; ma=N`, and upgrades subsequent requests on
+   that host to HTTP/3 (falling back to H2/H1 with a 60 s cooldown if UDP is
+   blocked or the server returns `H3_VERSION_FALLBACK`). Setting
+   `http.Options.http3Only = true` dials QUIC/UDP directly without a TCP round
+   trip. HTTP proxies disable H3 and route through H2/H1.
+2. **Leader/follower I/O matching `h2client`.** `lib/h3client.lxl` spawns no
+   background task, so `http.get()` and `http.Client` work outside `task.Scope`
+   with no `Client.close()`. Writers flush QUIC datagrams immediately via
+   `udp.Sender`, while one turn-taking reader leader drives `udp.Socket.recvFromFor`
+   and QUIC recovery timers. Cancelling one stream restores the socket and hands
+   leadership to the next waiter without harming peer streams.
+3. **Connected UDP socket per `h3client.Conn`.** `udp.connectAddr` / `udp.resolve`
+   (RFC 8305 IPv6/IPv4 interleaving) connect each client QUIC socket to its peer
+   4-tuple so ICMP port-unreachable surfaces immediately as `ECONNREFUSED`.
+4. **QUIC client transport (`lib/quic.lxl`).** Adds `ClientConfig`, `quic.connect`
+   over pure-Lexell `quic_tls.client`, 1200-byte client Initial padding
+   (RFC 9000 §14.1), symmetric stream-ID parity (`openBidi`/`openUni`),
+   `HANDSHAKE_DONE`, `NEW_TOKEN`, and RFC 9001 §5.8 `Retry` verification. 0-RTT
+   and active connection migration remain deferred.
+5. **RFC 9220 Extended CONNECT and uni streams.** `h3.lxl` adds
+   `SET_ENABLE_CONNECT_PROTOCOL (0x08)`, `:protocol` validation, and
+   `validateResponseHeaders`. `http.Client.connect(protocol, url, headers)` opens
+   a full-duplex `http.Tunnel` (`read`, `write`, `closeWrite`, `srttMs`,
+   `acceptUni`) sharing the pooled QUIC connection; `httpserver.Config.h3ExtendedConnect`
+   and `Response.sendH3Uni` provide the server counterpart.
+
+### Tests
+
+- `quic_client.lxl`: sans-IO QUIC client ↔ server handshake, 1200-byte Initial,
+  bidi/uni streams, 200 KB flow control, packet loss + PTO, Retry token, close.
+- `http_h3_client.lxl`: `http.Client` H3 parity (GET/POST/HEAD, 150 KB upload,
+  250 KB download, redirects, unread drop, 12× mux on 1 QUIC conn, `Alt-Svc`
+  H2→H3 upgrade, unreachable-UDP fallback, TLS verify error).
+- `http_h3_connect.lxl`: two concurrent RFC 9220 Extended CONNECT tunnels + 64 KB
+  server-initiated uni blob on one shared QUIC connection (`dials == 1`).

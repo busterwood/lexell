@@ -45,10 +45,14 @@ and sits on the HTTP/3 server work in [http3.md](http3.md).
    `NF_LAYOUT_BOUNDARY | NF_CLIP_CHILDREN` and, until a child stream exists,
    records a failure state rendered as a native status line in place. The
    parent layout never blanks or shifts.
-10. **No QUIC client in this slice.** `lexui-host` has no client-side QUIC
-    state machine and the stdlib ships only the h3 server endpoint (see
-    http3.md §0.4: server first). The URI/auth/policy/session layers are
-    transport-agnostic so the connector can be added without wire changes.
+10. **HTTP/3 Extended CONNECT over stdlib QUIC client.** `lib/quic.lxl`,
+    `lib/h3client.lxl`, and `lib/http.lxl` (`http.Client.connect` ->
+    `http.Tunnel`, see [http3.md](http3.md) §10) carry the 8-byte `0x4C58`
+    framing over RFC 9220 Extended CONNECT (`:protocol = lexui/v1`) plus
+    server-initiated unidirectional QUIC asset streams (`0x4C58`), sharing one
+    pooled QUIC connection per `host:port` origin across primary sessions and
+    portals. 0-RTT and active QUIC connection migration remain deferred (1-RTT
+    `x-lexui-resume-session` handles reconnect).
 
 ## 1. Layers
 
@@ -59,9 +63,11 @@ lexui/host/remote.lxl     overscan, srtt smoothing, edit guard, session ids, res
 lexui/host/auth.lxl       PKCE verifier/challenge, auth URL, callback, refresh window, vault seam
 lexui/host/images.lxl     QOI + PNG (zlib) -> RGBA, size-capped
 lexui/host/arena.lxl      per-origin state, links, portals, edit sequence
+lexui/host/h3_transport.lxl HTTP/3 Extended CONNECT client + uni asset stream codec
 lexui/host/protocol_*.lxl wire encoders/decoders and host-side enforcement
 lexui/client/lexui.lxl    setRoute/defineLink/mountPortal/imageBlob/remote span links
 lexui/server/session.lxl  SessionInfo/SessionStore, capability checks, resume/expiry
+lexui/server/h3_server.lxl HTTP/3 server framing, capability filter, uni blob sender
 ```
 
 `specs/06.md` is the normative description; this table is the code map.
@@ -121,15 +127,22 @@ state, not a rendered image.
 history, entity links, per-origin policy isolation and the clipboard ring, edit
 sequence staleness, overscan/srtt/backoff/session ids, QOI and PNG decoding,
 PKCE/callback/vault, portal sandbox flags, and session capability/resume/expiry.
+`lexui/tests/spec06_h3_e2e_headless.lxl` runs a full LexUI host arena against a
+live `httpserver` HTTP/3 Extended CONNECT server over UDP/QUIC/TLS 1.3:
+`0x4C58` Mount/diff frames, capability-by-render rejection of forged WidgetIds,
+`edit_seq` input updates, in-band `Navigate`/`SetRoute`/`StepUpAuth`/`AuthRefresh`,
+server-initiated unidirectional QOI asset stream delivery, shared-QUIC
+`MountPortal` streams (200 + 403 card on 1 QUIC dial), and 1-RTT session resume.
 A live demo capture verified the link-coloured span and the in-place portal
 card. All headless suites and `LXL_CHECK=1` pass.
 
 ## 7. Deferred
 
-- HTTP/3 client connector (QUIC client state machine, extended CONNECT,
-  unidirectional asset streams).
-- MountPortal child-stream transport, auth and composition.
-- OS vaults, Kerberos/SPNEGO, mTLS client keys, WebAuthn prompt.
+- In-window child-arena DOM compositing for mounted portals (shared-QUIC
+  Extended CONNECT tunnels, sandbox flags, and 403/failure cards are in place).
+- OS vaults (DPAPI/keyctl/Secret Service), Kerberos/SPNEGO, mTLS hardware keys,
+  WebAuthn prompt.
+- QUIC 0-RTT and active connection migration.
 - Right-click entity handler menu, Windows registry scheme registration.
 - Skeleton shimmer pills for jumps larger than one RTT (overscan/srtt are in
   place; the placeholder renderer is not).
