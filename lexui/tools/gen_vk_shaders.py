@@ -105,6 +105,15 @@ float sdRoundedBox(vec2 p, vec2 b, float r) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
+vec2 sdRoundedBoxNormal(vec2 p, vec2 b, float r) {
+    vec2 s = vec2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
+    vec2 q = abs(p) - b + vec2(r);
+    vec2 w = max(q, vec2(0.0));
+    float wl = length(w);
+    vec2 g = (wl > 1e-5) ? (w / wl) : ((q.x > q.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+    return s * g;
+}
+
 vec2 erfApprox(vec2 x) {
     vec2 s = sign(x);
     vec2 a = abs(x);
@@ -164,16 +173,23 @@ void main() {
                 float gt = clamp(v_local.y / max(v_size.y, 1.0), 0.0, 1.0);
                 col = mix(v_bg, v_bg2, gt);
             }
-            if ((v_flags & 32u) != 0u) {
-                float rim = 1.0 - smoothstep(0.0, 1.4, max(v_local.y, 0.0));
-                col.rgb = mix(col.rgb, vec3(1.0), 0.075 * rim);
+            vec2 innerHalf = halfSize;
+            float rInner = r;
+            float dInner = dOuter;
+            if (bw > 0.0) {
+                innerHalf = max(halfSize - vec2(bw), vec2(0.0));
+                rInner = max(r - bw, 0.0);
+                dInner = sdRoundedBox(p, innerHalf, rInner);
+            }
+            if ((v_flags & 32u) != 0u && innerHalf.x > 0.0 && innerHalf.y > 0.0) {
+                float rimProx = 1.0 - smoothstep(0.0, 1.4, max(-dInner, 0.0));
+                vec2 nInner = sdRoundedBoxNormal(p, innerHalf, rInner);
+                float rimUp = smoothstep(0.0, 1.0, -nInner.y);
+                col.rgb = mix(col.rgb, vec3(1.0), 0.075 * rimProx * rimUp);
             }
             if (bw > 0.0) {
-                vec2 innerHalf = max(halfSize - vec2(bw), vec2(0.0));
-                float rInner = max(r - bw, 0.0);
-                float dInner = sdRoundedBox(p, innerHalf, rInner);
                 float innerCov = clamp(0.5 - dInner, 0.0, 1.0);
-                col = mix(v_border, v_bg, innerCov);
+                col = mix(v_border, col, innerCov);
             }
             float a = col.a * outerA * clipCov;
             if (a <= 0.0) { discard; }
