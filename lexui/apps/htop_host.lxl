@@ -1,0 +1,262 @@
+// htop_host: Static host identification for the htop system monitor.
+//
+// Collects the CPU model, GPU model(s), OS distribution and kernel version from
+// the Linux interfaces they are normally published on, with layered fallbacks so
+// a missing file or an unreadable device never breaks the monitor:
+//
+//   CPU    /proc/cpuinfo ("model name", then "Hardware"/"Model"/... )
+//   GPU    /sys/class/drm/cardN/device/uevent + /usr/share/hwdata/pci.ids,
+//          then the framebuffer driver name
+//   OS     /etc/os-release (PRETTY_NAME, then NAME), then /usr/lib/os-release
+//   kernel /proc/sys/kernel/osrelease
+//
+// Every reader is a best effort; an unknown value is an empty string at the
+// parser layer and an explicit "unknown ..." label only in readHostInfo, so the
+// pure parsers stay deterministic and testable.
+
+import "io"
+import "strings"
+
+pub type HostInfo = record {
+    pub cpu: str
+    pub gpu: str
+    pub os: str
+    pub kernel: str
+}
+
+// ---------------------------------------------------------------- small readers
+
+fn readText(path: &str): str {
+    match io.read(path) {
+        Ok(t) { return t }
+        Err(_) { return "" }
+    }
+}
+
+fn readTrim(path: &str): str {
+    match io.read(path) {
+        Ok(t) { return strings.trim(&t) }
+        Err(_) { return "" }
+    }
+}
+
+// A lower-case hex id without an optional "0x" prefix, for matching pci.ids.
+fn lowerHex(s: &str): str {
+    var v = strings.toLowerAscii(s)
+    if strings.startsWith(&v, "0x") { v = v[2..].clone() }
+    return v
+}
+
+// ---------------------------------------------------------------- CPU
+
+// One colon-terminated value from /proc/cpuinfo whose key starts with key.
+fn cpuinfoValue(text: &str, key: &str): str {
+    for line in strings.lines(text) {
+        if strings.startsWith(line, key) {
+            let colon = strings.indexOfByte(line, ':', 0)
+            if colon >= 0 {
+                let v = strings.trim(line[colon + 1..])
+                if len(v) > 0 { return v }
+            }
+        }
+    }
+    return ""
+}
+
+// The CPU model described by /proc/cpuinfo text, or "" when none is recognised.
+// Keys are tried in preference order across the common architectures.
+pub fn parseCpuinfoModel(text: &str): str {
+    let keys = ["model name", "Hardware", "Model", "Processor", "uarch", "machine"]
+    for key in keys {
+        let v = cpuinfoValue(text, &key)
+        if len(v) > 0 { return v }
+    }
+    return ""
+}
+
+fn readCpuModel(): str {
+    let text = readText("/proc/cpuinfo")
+    if len(text) == 0 { return "unknown CPU" }
+    let model = parseCpuinfoModel(&text)
+    if len(model) == 0 { return "unknown CPU" }
+    return model
+}
+
+// ---------------------------------------------------------------- OS
+
+// One KEY=... value, with the quotes stripped when present.
+fn keyValue(text: &str, key: &str): str {
+    for line in strings.lines(text) {
+        match strings.cut(line, "=") {
+            Some(kv) {
+                if kv.before == key {
+                    let raw = kv.after
+                    let v = if len(raw) >= 2 && raw[0] == '"' && raw[len(raw) - 1] == '"' {
+                        raw[1..len(raw) - 1].toStr()
+                    } else {
+                        raw.toStr()
+                    }
+                    if len(v) > 0 { return v }
+                }
+            }
+            None {}
+        }
+    }
+    return ""
+}
+
+// The distribution name from os-release text (PRETTY_NAME, then NAME), or "".
+pub fn parseOsRelease(text: &str): str {
+    let pretty = keyValue(text, "PRETTY_NAME")
+    if len(pretty) > 0 { return pretty }
+    return keyValue(text, "NAME")
+}
+
+fn readOs(): str {
+    for path in ["/etc/os-release", "/usr/lib/os-release"] {
+        let text = readText(path)
+        if len(text) == 0 { continue }
+        let name = parseOsRelease(&text)
+        if len(name) > 0 { return name }
+    }
+    return "unknown OS"
+}
+
+// ---------------------------------------------------------------- GPU
+
+// One sysfs DRM GPU card: its PCI vendor/device ids and kernel driver.
+type GpuCard = record {
+    pub vendor: str
+    pub device: str
+    pub driver: str
+}
+
+// PCI vendor:device pairs from /sys/class/drm/cardN/device/uevent. The first
+// card that carries a PCI_ID wins; later cards are joined by readGpu, so a
+// machine with an integrated and a discrete GPU reports both.
+fn readGpuCards(): []GpuCard {
+    var cards: []GpuCard = []
+    for n in 0..32 {
+        let base = "/sys/class/drm/card" + n.toStr()
+        let uevent = readText(&(base + "/device/uevent"))
+        if len(uevent) == 0 { continue }
+        var vendor = ""
+        var device = ""
+        var driver = ""
+        for line in strings.lines(&uevent) {
+            match strings.cut(line, "=") {
+                Some(kv) {
+                    if kv.before == "PCI_ID" {
+                        match strings.cut(kv.after, ":") {
+                            Some(ids) {
+                                vendor = ids.before.clone()
+                                device = ids.after.clone()
+                            }
+                            None {}
+                        }
+                    } else if kv.before == "DRIVER" {
+                        driver = kv.after.clone()
+                    }
+                }
+                None {}
+            }
+        }
+        if len(vendor) == 0 || len(device) == 0 { continue }
+        var seen = false
+        for i in 0..len(cards) {
+            if cards[i].vendor == vendor && cards[i].device == device { seen = true }
+        }
+        if !seen {
+            append(mut &cards, GpuCard{vendor: vendor, device: device, driver: driver})
+        }
+    }
+    return cards
+}
+
+// pci.ids lookup: the device name under a vendor section, or "" when the pair
+// is not present. vendor and device may carry an "0x" prefix and either case.
+pub fn parsePciIdsDevice(ids: &str, vendor: &str, device: &str): str {
+    if len(ids) == 0 || len(vendor) == 0 || len(device) == 0 { return "" }
+    let v = lowerHex(vendor)
+    let d = lowerHex(device)
+    var inVendor = false
+    for line in strings.lines(ids) {
+        if len(line) == 0 { continue }
+        if line[0] == '#' { continue }   // a comment between devices must not clear the vendor
+        if line[0] != '\t' {
+            // Top-level vendor line ("1002  Advanced Micro Devices...").
+            inVendor = len(line) > len(v) && line[len(v)] == ' ' && strings.startsWith(line, &v)
+        } else if inVendor && len(line) >= 2 && line[1] != '\t' {
+            // Device line ("\t1900  HawkPoint1"); subsystem lines have two tabs.
+            let body = line[1..]
+            if len(body) > len(d) && body[len(d)] == ' ' && strings.startsWith(body, &d) {
+                let name = strings.trim(body[len(d) + 1..])
+                if len(name) > 0 { return name }
+            }
+        }
+    }
+    return ""
+}
+
+// A short vendor label for the common PCI GPU vendors, "" when unknown.
+pub fn pciVendorShortName(vendor: &str): str {
+    let v = lowerHex(vendor)
+    if v == "1002" { return "AMD" }
+    if v == "10de" { return "NVIDIA" }
+    if v == "8086" { return "Intel" }
+    if v == "13b5" { return "ARM" }
+    if v == "1010" { return "Imagination" }
+    if v == "5143" { return "Qualcomm" }
+    return ""
+}
+
+fn readPciIds(): str {
+    for path in ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"] {
+        let text = readText(path)
+        if len(text) > 0 { return text }
+    }
+    return ""
+}
+
+fn readGpu(): str {
+    let cards = readGpuCards()
+    if len(cards) > 0 {
+        let ids = readPciIds()
+        var names: []str = []
+        for i in 0..len(cards) {
+            let product = parsePciIdsDevice(&ids, &cards[i].vendor, &cards[i].device)
+            let vendor = pciVendorShortName(&cards[i].vendor)
+            if len(product) > 0 {
+                if len(vendor) > 0 { append(mut &names, vendor + " " + product) }
+                else { append(mut &names, product) }
+            } else if len(cards[i].driver) > 0 {
+                append(mut &names, cards[i].driver + " " + cards[i].vendor + ":" + cards[i].device)
+            } else {
+                append(mut &names, cards[i].vendor + ":" + cards[i].device)
+            }
+        }
+        if len(names) > 0 { return strings.join(&names, ", ") }
+    }
+    let fb = readTrim("/sys/class/graphics/fb0/name")
+    if len(fb) > 0 { return fb }
+    return "unknown GPU"
+}
+
+// ---------------------------------------------------------------- kernel
+
+fn readKernel(): str {
+    let v = readTrim("/proc/sys/kernel/osrelease")
+    if len(v) == 0 { return "unknown kernel" }
+    return v
+}
+
+// ---------------------------------------------------------------- entry point
+
+pub fn readHostInfo(): HostInfo {
+    return HostInfo{
+        cpu: readCpuModel(),
+        gpu: readGpu(),
+        os: readOs(),
+        kernel: readKernel(),
+    }
+}
