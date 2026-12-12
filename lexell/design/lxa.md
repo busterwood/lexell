@@ -343,6 +343,10 @@ ChatGPT plan can stand in for an OpenAI API key: `lxa login chatgpt` (`cmd/lxa_s
   says its id. PKCE (S256), state and nonce as usual; the scope includes
   `chatgpt.tokens.use.direct` ("token sharing"), which the user must allow. Signing in
   again reuses the account's client, with its email as the hint.
+- **The browser** is `xdg-open` (`cmd /c start` on Windows), whose child is released at
+  once: dropping a child SIGKILLs it, which killed the browser before xdg-open had handed
+  the address over (fixed 2026-12-12; the image and SVG viewers had the same bug). The
+  address stays on screen in the wait step, where `c` copies it and `o` opens it again.
 - **The tokens** (access, refresh, expiry) are one keyring item, `service lxa signin
   chatgpt`. Each request reads it; one with under 5 minutes left is refreshed first, and
   a 401 refreshes it at once. One task refreshes at a time (a refresh token may be good
@@ -922,10 +926,11 @@ does, and have a screen for adding a model. There are two routes, and both are b
      up, and the model picker shows the new models.
 
   As built:
-  - Providers: ChatGPT plan (the sign-in of 3.2a, run from the dialog; Esc cancels the
-    wait), Google Gemini, OpenAI (`api: responses`), DeepSeek, OpenRouter, and an
-    OpenAI-compatible server (its address asked first; a key is optional). Anthropic is
-    left out until lxa has an Anthropic client.
+  - Providers: ChatGPT plan (the sign-in of 3.2a, run from the dialog: lxa opens the
+    address in the browser and the wait step shows it too, c copies it and o tries the
+    browser again; Esc cancels the wait), Google Gemini, OpenAI (`api: responses`),
+    DeepSeek, OpenRouter, and an OpenAI-compatible server (its address asked first; a
+    key is optional). Anthropic is left out until lxa has an Anthropic client.
   - Model lists are live. Gemini's own list (`/v1beta/models`, beside the OpenAI-compatible
     endpoint) gives context, output and thinking; OpenRouter's gives context, output and
     prices, and only models that take tools are offered; OpenAI-style lists give ids (and
