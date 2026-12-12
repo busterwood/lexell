@@ -7,6 +7,7 @@
 // datagrams immediately through udp.Sender while the active reader leader
 // drives udp.Socket.recvFromFor and QUIC recovery timers.
 import "udp"
+import "collections"
 import "tls"
 import "quic"
 import "quic_wire"
@@ -22,6 +23,7 @@ import "strings"
 const CLIENT_MAX_HEAD = 65536
 const CLIENT_MAX_HEADERS = 100
 const CLIENT_MAX_INTERIM = 8
+const RESPONSE_HIGH_WATER = 262144
 const MAX_CTRL_BUF = 16384
 const MAX_UNI_PAYLOAD = 16777216      // 16 MiB cap per server-initiated app uni stream
 const MAX_QUEUED_UNIS = 64
@@ -106,11 +108,12 @@ type StreamState = record {
     inDone: bool
     localEnd: bool
     err: Option[ClientError]
-    waiter: Option[task.Promise[int]]
-    inReadQueue: bool
+    headOnly: bool
+    paused: bool
+    handles: int
 }
 
-fn newClientStream(id: int, endStream: bool, isConnect: bool): StreamState {
+fn newClientStream(id: int, endStream: bool, isConnect: bool, headOnly: bool): StreamState {
     return StreamState{
         id: id,
         state: ST_HEAD,
@@ -132,8 +135,9 @@ fn newClientStream(id: int, endStream: bool, isConnect: bool): StreamState {
         inDone: false,
         localEnd: endStream,
         err: None,
-        waiter: None,
-        inReadQueue: false,
+        headOnly: headOnly,
+        paused: false,
+        handles: 1,
     }
 }
 
@@ -152,12 +156,15 @@ fn newUniRecv(id: int): UniRecvState {
     return UniRecvState{id: id, ty: -1, raw: [], rawOff: 0, skipLeft: 0, gotSettings: false, finRecv: false, done: false}
 }
 
+// One ticket per parked operation, not per stream: a reader and a blocked
+// writer can both be followers on the same CONNECT stream.
+type IoWaiter = record { sid: int; ticket: int; promise: task.Promise[int] }
+
 type ConnState = record {
     sock: Option[udp.Socket]
     sender: udp.Sender
     peer: udp.Addr
     quic: quic.Conn
-    controlSent: bool
     peerControlId: int
     peerQpackEncId: int
     peerQpackDecId: int
@@ -166,18 +173,19 @@ type ConnState = record {
     uniStreams: []UniRecvState
     uniIdx: SecureMap[int, int]
     completedUnis: []UniMessage
-    uniWaiter: Option[task.Promise[int]]
     streams: SecureMap[int, StreamState]
     activeCount: int
     readerActive: bool
-    readWaiters: []int
-    readWaitHead: int
+    waiters: []IoWaiter
+    nextTicket: int
     goaway: bool
     goawayId: int
     shut: bool
     connErrKind: ErrKind
     connErr: str
+    pendingDgram: Option[[]byte]
     lastUsedNs: int
+    idleTimeoutNs: int
     idleUntilNs: int
 }
 
@@ -364,7 +372,6 @@ pub fn dial(tlsCtx: &tls.Context, serverName: &str, peer: &udp.Addr, idleMs: int
     }
 
     // Queue HTTP/3 client control stream (id 2) + SETTINGS immediately.
-    var controlSent = false
     match q.openUni() {
         Ok(ctrlId) {
             var cbuf: []byte = withCapacity(32)
@@ -376,10 +383,12 @@ pub fn dial(tlsCtx: &tls.Context, serverName: &str, peer: &udp.Addr, idleMs: int
                 enableConnectProtocol: true,
             }
             h3.putSettings(mut &cbuf, set)
-            let _ws = q.streamSend(ctrlId, &cbuf, false)
-            controlSent = true
+            match q.streamSend(ctrlId, &cbuf, false) {
+                Ok(n) { if n != len(cbuf) { return Err(cErr(ErrKind.Protocol, "incomplete client SETTINGS")) } }
+                Err(e) { return Err(cErr(ErrKind.Io, &e.toStr())) }
+            }
         }
-        Err(_) {}
+        Err(e) { return Err(cErr(ErrKind.Protocol, &e.toStr())) }
     }
 
     // Flush handshake Finished + client SETTINGS right away.
@@ -387,7 +396,14 @@ pub fn dial(tlsCtx: &tls.Context, serverName: &str, peer: &udp.Addr, idleMs: int
     for _b in 0..8 {
         bytesTrunc(mut &dgram, 0)
         if q.send(mut &dgram, fNow) <= 0 { break }
-        let _s = sock.trySendConnected(&dgram)
+        match sock.send(&dgram, w) {
+            Ok(_) {}
+            Err(e) {
+                if e.isTimeout() { return Err(cErr(ErrKind.Timeout, &e.toStr())) }
+                if e.isCancelled() { return Err(cErr(ErrKind.Cancelled, &e.toStr())) }
+                return Err(cErr(ErrKind.Io, &e.toStr()))
+            }
+        }
     }
 
     let now = time.monotonicNs()
@@ -396,7 +412,6 @@ pub fn dial(tlsCtx: &tls.Context, serverName: &str, peer: &udp.Addr, idleMs: int
         sender: sender,
         peer: peer.clone(),
         quic: q,
-        controlSent: controlSent,
         peerControlId: -1,
         peerQpackEncId: -1,
         peerQpackDecId: -1,
@@ -405,18 +420,19 @@ pub fn dial(tlsCtx: &tls.Context, serverName: &str, peer: &udp.Addr, idleMs: int
         uniStreams: [],
         uniIdx: newSecureMap[int, int](),
         completedUnis: [],
-        uniWaiter: None,
         streams: newSecureMap[int, StreamState](),
         activeCount: 0,
         readerActive: false,
-        readWaiters: [],
-        readWaitHead: 0,
+        waiters: [],
+        nextTicket: 0,
         goaway: false,
         goawayId: -1,
         shut: false,
         connErrKind: ErrKind.Io,
         connErr: "",
+        pendingDgram: None,
         lastUsedNs: now,
+        idleTimeoutNs: (if idleMs > 0 { idleMs } else { 30000 }) * 1000000,
         idleUntilNs: now + (if idleMs > 0 { idleMs } else { 30000 }) * 1000000,
     }
     return Ok(Conn{sh: task.shared(st)})
@@ -501,28 +517,35 @@ fn failAllLocked(st: mut &ConnState, kind: ErrKind, msg: &str, wakeList: mut &[]
     for i in 0..st.streams.size() {
         let ss = st.streams.valAtMut(i)
         if !ss.inDone && ss.err.isNone() { ss.err = Some(cErr(kind, msg)) }
-        match replace(mut &ss.waiter, None) {
-            Some(p) { append(mut &wakeList, p) }
-            None {}
-        }
     }
-    match replace(mut &st.uniWaiter, None) {
-        Some(p) { append(mut &wakeList, p) }
-        None {}
-    }
+    while len(st.waiters) > 0 { append(wakeList, pop(mut &st.waiters).promise) }
 }
 
+// quic.send commits the packet to loss recovery. On EAGAIN retain that exact
+// ciphertext and retry it before asking QUIC for another packet.
 fn flushSendsLocked(st: mut &ConnState, now: int) {
-    if !st.quic.hasPendingSend() { return }
-    var dg: []byte = withCapacity(1500)
-    let peer = st.peer
+    if st.shut || (st.pendingDgram.isNone() && !st.quic.hasPendingSend()) { return }
+    var dg: []byte = match replace(mut &st.pendingDgram, None) {
+        Some(p) { p }
+        None { withCapacity(1500) }
+    }
     for _i in 0..MAX_SEND_BURST {
-        bytesTrunc(mut &dg, 0)
-        let n = st.quic.send(mut &dg, now)
-        if n <= 0 { break }
-        match st.sender.trySend(&dg, &peer) {
-            Ok(sent) { if !sent { break } }
-            Err(_) { break }
+        if len(dg) == 0 && st.quic.send(mut &dg, now) <= 0 { break }
+        match st.sender.trySend(&dg, &st.peer) {
+            Ok(sent) {
+                if !sent {
+                    st.pendingDgram = Some(dg)
+                    return
+                }
+                bytesTrunc(mut &dg, 0)
+            }
+            Err(e) {
+                var wakeList: []task.Promise[int] = []
+                failAllLocked(st, ErrKind.Io, &e.toStr(), mut &wakeList)
+                // Promise completion schedules the follower but never parks.
+                while len(wakeList) > 0 { pop(mut &wakeList).complete(0) }
+                return
+            }
         }
     }
 }
@@ -552,7 +575,7 @@ fn driveUniRecvLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: int,
         match st.quic.streamRecv(sid, rbuf) {
             Ok(sr) {
                 if sr.n > 0 {
-                    let lim = if st.uniStreams[uidx].ty >= 0 && st.uniStreams[uidx].ty > 3 && !h3.isGrease(st.uniStreams[uidx].ty) {
+                    let lim = if st.uniStreams[uidx].ty < 0 || st.uniStreams[uidx].ty > 3 {
                         MAX_UNI_PAYLOAD
                     } else {
                         MAX_CTRL_BUF
@@ -617,7 +640,10 @@ fn driveUniRecvLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: int,
                     return
                 }
             }
-            None { return }
+            None {
+                if st.uniStreams[uidx].finRecv { st.uniStreams[uidx].done = true }
+                return
+            }
         }
     }
 
@@ -689,10 +715,8 @@ fn driveUniRecvLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: int,
                             let ss = st.streams.valAtMut(i)
                             if ss.id >= gid && !ss.gotHead && ss.err.isNone() {
                                 ss.err = Some(cErr(ErrKind.Refused, "server sent GOAWAY before processing stream"))
-                                match replace(mut &ss.waiter, None) {
-                                    Some(p) { append(mut &wakeList, p) }
-                                    None {}
-                                }
+                                let refusedId = ss.id
+                                wakeStreamLocked(st, refusedId, wakeList)
                             }
                         }
                     }
@@ -754,10 +778,9 @@ fn driveUniRecvLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: int,
             st.uniStreams[uidx].done = true
             if len(st.completedUnis) < MAX_QUEUED_UNIS {
                 append(mut &st.completedUnis, UniMessage{streamId: sid, streamType: ty, data: payload})
-                match replace(mut &st.uniWaiter, None) {
-                    Some(p) { append(mut &wakeList, p) }
-                    None {}
-                }
+                wakeStreamLocked(st, -1, wakeList)
+            } else {
+                closeH3ConnLocked(st, h3.ERR_EXCESSIVE_LOAD, "application uni queue full", now, wakeList)
             }
         }
     }
@@ -768,19 +791,25 @@ fn driveRespStreamLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: i
         st.quic.shutdownRead(sid, h3.ERR_REQUEST_CANCELLED)
         return
     }
-    var skip = false
+    // Consuming QUIC bytes grants more credit. Stop here, not after draining
+    // the entire stream, and resume directly from readData (edge triggered).
+    var budget = RESPONSE_HIGH_WATER
     {
-        let ss = st.streams.at(sid)
-        skip = ss.err.isSome() || ss.inDone
+        let ss = st.streams.atMut(sid)
+        if ss.err.isSome() || ss.inDone { return }
+        budget -= len(ss.inBuf) - ss.inOff
+        ss.paused = budget <= 0
     }
-    if skip { return }
+    if budget <= 0 { return }
 
     var chunk: []byte = []
     var got = false
     var resetCode = -1
     var finNow = false
-    while true {
-        match st.quic.streamRecv(sid, rbuf) {
+    while len(chunk) < budget {
+        let room = budget - len(chunk)
+        let limit = if room < len(rbuf) { room } else { len(rbuf) }
+        match st.quic.streamRecv(sid, mut &rbuf[0..limit]) {
             Ok(sr) {
                 if sr.n > 0 {
                     h2.appendBytesSimd(mut &chunk, rbuf, 0, sr.n)
@@ -809,10 +838,7 @@ fn driveRespStreamLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: i
                  else if resetCode == h3.ERR_VERSION_FALLBACK { ErrKind.VersionFallback }
                  else { ErrKind.Io }
         ss.err = Some(cErr(ek, &("stream reset by peer (" + h3.errorName(resetCode) + ")")))
-        match replace(mut &ss.waiter, None) {
-            Some(p) { append(mut &wakeList, p) }
-            None {}
-        }
+        wakeStreamLocked(st, sid, wakeList)
         return
     }
     if !got { return }
@@ -824,6 +850,7 @@ fn driveRespStreamLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: i
     {
         let ss = st.streams.atMut(sid)
         if len(chunk) > 0 { h2.appendBytesSimd(mut &ss.raw, &chunk, 0, len(chunk)) }
+        ss.paused = !finNow && len(chunk) >= budget
         if finNow { ss.finRecv = true }
         var wake = false
         while true {
@@ -953,7 +980,7 @@ fn driveRespStreamLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: i
             } else if !ss.gotHead {
                 ss.err = Some(cErr(ErrKind.Protocol, "stream ended before response HEADERS"))
                 wake = true
-            } else if ss.contentLength >= 0 && ss.inReceived != ss.contentLength && !ss.isConnect && ss.status != 204 && ss.status != 304 {
+            } else if ss.contentLength >= 0 && ss.inReceived != ss.contentLength && !ss.headOnly && !ss.isConnect && ss.status != 204 && ss.status != 304 {
                 ss.err = Some(cErr(ErrKind.Protocol, "response body shorter than content-length"))
                 wake = true
             } else {
@@ -964,10 +991,7 @@ fn driveRespStreamLocked(st: mut &ConnState, sid: int, rbuf: mut &[byte], now: i
         }
 
         if wake {
-            match replace(mut &ss.waiter, None) {
-                Some(p) { append(mut &wakeList, p) }
-                None {}
-            }
+            wakeStreamLocked(st, sid, wakeList)
         }
     }
 
@@ -985,6 +1009,16 @@ fn driveReadableLocked(st: mut &ConnState, rbuf: mut &[byte], now: int, wakeList
         let sty = sid & 3
         if sty == 3 {
             driveUniRecvLocked(st, sid, rbuf, now, wakeList)
+            match st.uniIdx.get(sid) {
+                Some(idx) {
+                    if st.uniStreams[idx].done {
+                        let _old = collections.swapRemove(mut &st.uniStreams, idx)
+                        let _gone = st.uniIdx.remove(&sid)
+                        if idx < len(st.uniStreams) { st.uniIdx.put(st.uniStreams[idx].id, idx) }
+                    }
+                }
+                None {}
+            }
         } else if sty == 0 {
             driveRespStreamLocked(st, sid, rbuf, now, wakeList)
         }
@@ -995,36 +1029,19 @@ fn driveReadableLocked(st: mut &ConnState, rbuf: mut &[byte], now: int, wakeList
     }
 }
 
+fn wakeStreamLocked(st: mut &ConnState, sid: int, wakeList: mut &[]task.Promise[int]) {
+    var i = len(st.waiters)
+    while i > 0 {
+        i -= 1
+        if st.waiters[i].sid == sid {
+            append(wakeList, collections.removeAt(mut &st.waiters, i).promise)
+        }
+    }
+}
+
 fn wakeNextWaiterLocked(st: mut &ConnState, wakeList: mut &[]task.Promise[int]) {
-    while st.readWaitHead < len(st.readWaiters) {
-        let wid = st.readWaiters[st.readWaitHead]
-        st.readWaitHead += 1
-        if st.streams.has(&wid) {
-            let ss = st.streams.atMut(wid)
-            ss.inReadQueue = false
-            match replace(mut &ss.waiter, None) {
-                Some(p) {
-                    append(mut &wakeList, p)
-                    break
-                }
-                None {}
-            }
-        }
-    }
-    if st.readWaitHead >= len(st.readWaiters) {
-        st.readWaiters = []
-        st.readWaitHead = 0
-    } else if st.readWaitHead >= 32 {
-        var rem: []int = []
-        for i in st.readWaitHead..len(st.readWaiters) { append(mut &rem, st.readWaiters[i]) }
-        st.readWaiters = rem
-        st.readWaitHead = 0
-    }
-    if len(wakeList) == 0 {
-        match replace(mut &st.uniWaiter, None) {
-            Some(p) { append(mut &wakeList, p) }
-            None {}
-        }
+    if len(st.waiters) > 0 {
+        append(wakeList, collections.removeAt(mut &st.waiters, 0).promise)
     }
 }
 
@@ -1034,12 +1051,15 @@ fn wakeNextWaiterLocked(st: mut &ConnState, wakeList: mut &[]task.Promise[int]) 
 fn (c: &Conn) driveIo(mySid: int, w: Where): Result[Unit, ClientError] {
     var sockOpt: Option[udp.Socket] = None
     var fut: Option[task.Future[int]] = None
+    var ticket = -1
     var waitMs = LEADER_POLL_CAP_MS
     let now0 = time.monotonicNs()
 
     c.sh.with(fn(st: mut &ConnState) {
         if st.shut { return }
         flushSendsLocked(st, now0)
+        if st.shut { return }
+        if st.pendingDgram.isSome() { waitMs = 1 }
         if !st.readerActive && st.sock.isSome() {
             st.readerActive = true
             sockOpt = replace(mut &st.sock, None)
@@ -1048,22 +1068,11 @@ fn (c: &Conn) driveIo(mySid: int, w: Where): Result[Unit, ClientError] {
                 let diff = (tAt - now0 + 999999) / 1000000
                 if diff <= 1 { waitMs = 1 } else if diff < waitMs { waitMs = diff }
             }
-        } else if mySid >= 0 && st.streams.has(&mySid) {
+        } else if mySid < 0 || st.streams.has(&mySid) {
             let task.Handoff{promise: pr, future: f} = task.promise[int]()
-            var needPush = false
-            {
-                let ss = st.streams.atMut(mySid)
-                ss.waiter = Some(pr)
-                if !ss.inReadQueue {
-                    ss.inReadQueue = true
-                    needPush = true
-                }
-            }
-            if needPush { append(mut &st.readWaiters, mySid) }
-            fut = Some(f)
-        } else if mySid < 0 {
-            let task.Handoff{promise: pr, future: f} = task.promise[int]()
-            st.uniWaiter = Some(pr)
+            ticket = st.nextTicket
+            st.nextTicket += 1
+            append(mut &st.waiters, IoWaiter{sid: mySid, ticket: ticket, promise: pr})
             fut = Some(f)
         }
     })
@@ -1075,11 +1084,11 @@ fn (c: &Conn) driveIo(mySid: int, w: Where): Result[Unit, ClientError] {
                 Ok(_) { return Ok(Unit{}) }
                 Err(k) {
                     c.sh.with(fn(st: mut &ConnState) {
-                        if mySid >= 0 && st.streams.has(&mySid) {
-                            let ss = st.streams.atMut(mySid)
-                            ss.waiter = None
-                        } else if mySid < 0 {
-                            st.uniWaiter = None
+                        for i in 0..len(st.waiters) {
+                            if st.waiters[i].ticket == ticket {
+                                let _removed = collections.removeAt(mut &st.waiters, i)
+                                break
+                            }
                         }
                     })
                     let ek = if k == task.Cancelled.Timeout { ErrKind.Timeout } else { ErrKind.Cancelled }
@@ -1229,6 +1238,7 @@ fn (c: &Conn) sendStreamWire(sid: int, wire: &[byte], fin: bool, w: Where): Resu
                         if fin { st.streams.atMut(sid).localEnd = true }
                     }
                     flushSendsLocked(st, now)
+                    if st.shut { errOpt = Some(cErr(st.connErrKind, &st.connErr)) }
                 }
                 Err(e) {
                     errOpt = Some(cErr(ErrKind.Io, &e.toStr()))
@@ -1305,10 +1315,10 @@ pub fn (c: &Conn) roundTrip(method: &str, scheme: &str, authority: &str, path: &
         match st.quic.openBidi() {
             Ok(id) {
                 sid = id
-                st.streams.put(sid, newClientStream(sid, !hasBody, false))
+                st.streams.put(sid, newClientStream(sid, !hasBody, false, method == "HEAD"))
                 st.activeCount += 1
                 st.lastUsedNs = now
-                st.idleUntilNs = now + (if idleMs > 0 { idleMs } else { 30000 }) * 1000000
+                st.idleTimeoutNs = (if idleMs > 0 { idleMs } else { 30000 }) * 1000000
             }
             Err(_) {
                 availErr = Some(cErr(ErrKind.Unavailable, "H3 peer stream limit reached"))
@@ -1380,10 +1390,10 @@ pub fn (c: &Conn) openConnect(protocol: &str, scheme: &str, authority: &str, pat
         match st.quic.openBidi() {
             Ok(id) {
                 sid = id
-                st.streams.put(sid, newClientStream(sid, false, true))
+                st.streams.put(sid, newClientStream(sid, false, true, false))
                 st.activeCount += 1
                 st.lastUsedNs = now
-                st.idleUntilNs = now + (if idleMs > 0 { idleMs } else { 30000 }) * 1000000
+                st.idleTimeoutNs = (if idleMs > 0 { idleMs } else { 30000 }) * 1000000
             }
             Err(_) {
                 availErr = Some(cErr(ErrKind.Unavailable, "H3 peer stream limit reached"))
@@ -1417,16 +1427,19 @@ pub fn (c: &Conn) openConnect(protocol: &str, scheme: &str, authority: &str, pat
 
 // Non-blocking poll for a completed server-initiated application uni stream.
 pub fn (c: &Conn) tryAcceptUni(): Option[UniMessage] {
+    return c.tryAcceptUniMatching(fn(m: &UniMessage): bool { return true })
+}
+
+// Select without consuming messages for other sessions on this connection.
+// The predicate runs under the connection lock; it must not park or re-enter.
+pub fn (c: &Conn) tryAcceptUniMatching(matches: &fn(&UniMessage): bool): Option[UniMessage] {
     var got: Option[UniMessage] = None
     c.sh.with(fn(st: mut &ConnState) {
-        if len(st.completedUnis) > 0 {
-            let m = replace(mut &st.completedUnis[0], UniMessage{streamId: -1, streamType: 0, data: []})
-            var rest: []UniMessage = withCapacity(len(st.completedUnis) - 1)
-            for i in 1..len(st.completedUnis) {
-                append(mut &rest, replace(mut &st.completedUnis[i], UniMessage{streamId: -1, streamType: 0, data: []}))
+        for i in 0..len(st.completedUnis) {
+            if matches(&st.completedUnis[i]) {
+                got = Some(collections.removeAt(mut &st.completedUnis, i))
+                break
             }
-            st.completedUnis = rest
-            got = Some(m)
         }
     })
     return got
@@ -1434,8 +1447,12 @@ pub fn (c: &Conn) tryAcceptUni(): Option[UniMessage] {
 
 // Parks until a server-initiated application unidirectional stream completes.
 pub fn (c: &Conn) acceptUni(w: Where): Result[UniMessage, ClientError] {
+    return c.acceptUniMatching(fn(m: &UniMessage): bool { return true }, w)
+}
+
+pub fn (c: &Conn) acceptUniMatching(matches: &fn(&UniMessage): bool, w: Where): Result[UniMessage, ClientError] {
     while true {
-        match c.tryAcceptUni() {
+        match c.tryAcceptUniMatching(matches) {
             Some(m) { return Ok(m) }
             None {}
         }
@@ -1461,7 +1478,15 @@ pub fn (s: &Stream) conn(): Conn {
 }
 
 pub fn (s: &Stream) share(): Stream {
-    return Stream{sh: s.sh.share(), id: s.id, finished: s.finished}
+    let sid = s.id
+    var isFinished = true
+    s.sh.with(fn(st: mut &ConnState) {
+        if st.streams.has(&sid) {
+            st.streams.atMut(sid).handles += 1
+            isFinished = false
+        }
+    })
+    return Stream{sh: s.sh.share(), id: sid, finished: isFinished}
 }
 
 pub fn (s: mut &Stream) read(buf: mut &[byte], w: Where): Result[int, ClientError] {
@@ -1477,11 +1502,18 @@ pub fn (s: &Stream) readData(buf: mut &[byte], w: Where): Result[int, ClientErro
     while true {
         var got = 0
         var eof = false
+        var wakeList: []task.Promise[int] = []
         var errOpt: Option[ClientError] = None
         s.sh.with(fn(st: mut &ConnState) {
             if !st.streams.has(&sid) {
                 eof = true
                 return
+            }
+            if st.streams.at(sid).paused && len(st.streams.at(sid).inBuf) == st.streams.at(sid).inOff && !st.shut {
+                var tmp = array(MAX_DGRAM_BUF, byte(0))
+                let now = time.monotonicNs()
+                driveRespStreamLocked(st, sid, mut &tmp, now, mut &wakeList)
+                flushSendsLocked(st, now)
             }
             let ss = st.streams.atMut(sid)
             let avail = len(ss.inBuf) - ss.inOff
@@ -1500,6 +1532,7 @@ pub fn (s: &Stream) readData(buf: mut &[byte], w: Where): Result[int, ClientErro
                 errOpt = Some(cErr(st.connErrKind, if len(st.connErr) > 0 { &st.connErr } else { "connection closed" }))
             }
         })
+        while len(wakeList) > 0 { pop(mut &wakeList).complete(0) }
         if got > 0 { return Ok(got) }
         if eof { return Ok(0) }
         match move(errOpt) {
@@ -1540,25 +1573,38 @@ pub fn (s: &Stream) trailers(): []hpack.Field {
 
 // Releases the stream slot (safe to call from drop — never parks). If the server
 // had not finished sending the response, sends STOP_SENDING + RESET_STREAM(CANCEL).
-pub fn (s: mut &Stream) finish() {
+pub fn (s: mut &Stream) finish() { s.release(true) }
+
+// An explicit finish closes all handles. A dropped temporary must not close
+// another task's shared stream, but the last handle owns cleanup.
+fn (s: mut &Stream) drop() { s.release(false) }
+
+fn (s: mut &Stream) release(force: bool) {
     if s.finished { return }
     s.finished = true
+    var wakeList: []task.Promise[int] = []
     let sid = s.id
     let now = time.monotonicNs()
     s.sh.with(fn(st: mut &ConnState) {
         if !st.streams.has(&sid) { return }
         var cancelRead = false
         var cancelWrite = false
+        let shut = st.shut
         {
-            let ss = st.streams.at(sid)
-            if !ss.inDone && !st.shut { cancelRead = true }
-            if !ss.localEnd && !st.shut { cancelWrite = true }
+            let ss = st.streams.atMut(sid)
+            ss.handles -= 1
+            if !force && ss.handles > 0 { return }
+            if !ss.inDone && !shut { cancelRead = true }
+            if !ss.localEnd && !shut { cancelWrite = true }
         }
+        wakeStreamLocked(st, sid, mut &wakeList)
         let _old = st.streams.remove(&sid)
         if st.activeCount > 0 { st.activeCount -= 1 }
         st.lastUsedNs = now
+        if st.activeCount == 0 { st.idleUntilNs = now + st.idleTimeoutNs }
         if cancelRead { st.quic.shutdownRead(sid, h3.ERR_REQUEST_CANCELLED) }
         if cancelWrite { st.quic.shutdownWrite(sid, h3.ERR_REQUEST_CANCELLED) }
         if cancelRead || cancelWrite { flushSendsLocked(st, now) }
     })
+    while len(wakeList) > 0 { pop(mut &wakeList).complete(0) }
 }

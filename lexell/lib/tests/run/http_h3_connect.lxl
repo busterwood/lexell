@@ -11,6 +11,7 @@ import "task"
 import "net"
 import "strings"
 import "http"
+import "h3client"
 import "tls"
 import "httpserver"
 import "../support/tlstest" as tt
@@ -36,6 +37,16 @@ fn connectSession(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Res
         try w.sendH3Uni(LEXUI_UNI_BLOB_TYPE, &blob)
     }
 
+    if name == "duplex" {
+        var data = array(32768, byte(0))
+        while true {
+            let count = try rq.read(mut &data)
+            if count == 0 { break }
+            try w.write(&data[0..count])
+            try w.flush()
+        }
+        return Ok(Unit{})
+    }
     var buf = array(4096, byte(0))
     while true {
         let n = try rq.read(mut &buf)
@@ -75,6 +86,29 @@ fn serverCtx(): tls.Context {
     o.keyFile = tt.path("srv.key")
     o.alpn = "h2,http/1.1"
     return tls.server(o).unwrap()
+}
+
+// All three tasks wait on one connection with no uni messages pending. Losing
+// a promise to another follower would report Cancelled rather than Timeout.
+fn waitForUni(qc: h3client.Conn): bool {
+    return task.within(80, fn(): bool {
+        return match qc.acceptUni() {
+            Ok(_) { false }
+            Err(e) { e.kind == h3client.ErrKind.Timeout }
+        }
+    })
+}
+
+fn readEcho(st: h3client.Stream): int {
+    var data = array(8192, byte(0))
+    var total = 0
+    while true {
+        let n = st.readData(mut &data).unwrap()
+        if n == 0 { return total }
+        for i in 0..n { if data[i] != byte(97) { panic("corrupt echo") } }
+        total += n
+    }
+    return total
 }
 
 fn main() {
@@ -134,11 +168,37 @@ fn main() {
 
         println("shared_quic: dials=" + intToStr(c.stats().dials) + " srtt_ok=" + (ta.srttMs() >= 0).toStr())
 
+        // The echo exceeds both the QUIC send buffer and the response high
+        // water mark. A reader and a blocked writer share the same stream.
+        let duplex = c.connect("lexui/v1", &(base + "/session/duplex"), &hdrs).unwrap()
+        let qc = duplex.h3Stream().unwrap().conn()
+        let u1 = s.start(waitForUni, qc.share())
+        let u2 = s.start(waitForUni, qc.share())
+        let u3 = s.start(waitForUni, qc.share())
+        let timedOut1 = u1.wait().unwrap()
+        let timedOut2 = u2.wait().unwrap()
+        let timedOut3 = u3.wait().unwrap()
+        if !timedOut1 || !timedOut2 || !timedOut3 {
+            panic("uni waiter overwritten")
+        }
+        let reader = s.start(readEcho, duplex.h3Stream().unwrap())
+        let payload = array(900000, byte(97))
+        duplex.write(&payload).unwrap()
+        duplex.closeWrite().unwrap()
+        if reader.waitFor(5000).unwrap() != len(payload) { panic("short echo") }
+        duplex.close()
+
         // Clean half-close & close
         ta.closeWrite().unwrap()
         tb.closeWrite().unwrap()
         ta.close()
         tb.close()
+        if !qc.isIdle() { panic("stream not released") }
+        {
+            let raw = qc.openConnect("lexui/v1", "https", &("localhost:" + port), "/session/beta", &[], 30000).unwrap()
+            let _other = raw.stream.share()
+        }
+        if !qc.isIdle() { panic("last stream drop did not release slot") }
 
         let rs = match c.get(&(base + "/stop")) {
             Ok(r) { r }

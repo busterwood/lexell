@@ -225,13 +225,21 @@ unidirectional application streams for LexUI remote mode.
    that host to HTTP/3 (falling back to H2/H1 with a 60 s cooldown if UDP is
    blocked or the server returns `H3_VERSION_FALLBACK`). Setting
    `http.Options.http3Only = true` dials QUIC/UDP directly without a TCP round
-   trip. HTTP proxies disable H3 and route through H2/H1.
+   trip. HTTP proxies disable automatic H3 upgrades. Explicit `http3Only` and
+   Extended CONNECT reject an active proxy rather than bypassing it or using
+   TCP. `timeoutMs` covers CONNECT establishment, not the tunnel lifetime.
+   Pool entries are scoped to origin and UDP port. An expired, cleared or
+   cooling-down advertisement cannot select an existing pooled connection.
 2. **Leader/follower I/O matching `h2client`.** `lib/h3client.lxl` spawns no
    background task, so `http.get()` and `http.Client` work outside `task.Scope`
    with no `Client.close()`. Writers flush QUIC datagrams immediately via
    `udp.Sender`, while one turn-taking reader leader drives `udp.Socket.recvFromFor`
    and QUIC recovery timers. Cancelling one stream restores the socket and hands
-   leadership to the next waiter without harming peer streams.
+   leadership to the next waiter without harming peer streams. Each parked
+   operation owns a separate ticket. An unread response stops draining QUIC
+   at 256 KiB of buffered DATA; reading it resumes flow control. Dropping the
+   final stream handle releases the slot and starts the idle timer. A full
+   64-message uni queue fails the connection rather than silently losing data.
 3. **Connected UDP socket per `h3client.Conn`.** `udp.connectAddr` / `udp.resolve`
    (RFC 8305 IPv6/IPv4 interleaving) connect each client QUIC socket to its peer
    4-tuple so ICMP port-unreachable surfaces immediately as `ECONNREFUSED`.
@@ -252,7 +260,8 @@ unidirectional application streams for LexUI remote mode.
 - `quic_client.lxl`: sans-IO QUIC client ↔ server handshake, 1200-byte Initial,
   bidi/uni streams, 200 KB flow control, packet loss + PTO, Retry token, close.
 - `http_h3_client.lxl`: `http.Client` H3 parity (GET/POST/HEAD, 150 KB upload,
-  250 KB download, redirects, unread drop, 12× mux on 1 QUIC conn, `Alt-Svc`
-  H2→H3 upgrade, unreachable-UDP fallback, TLS verify error).
-- `http_h3_connect.lxl`: two concurrent RFC 9220 Extended CONNECT tunnels + 64 KB
-  server-initiated uni blob on one shared QUIC connection (`dials == 1`).
+  750 KB download with a concurrent request, redirects, unread drop, 12× mux
+  on 1 QUIC conn, `Alt-Svc` H2→H3 upgrade, expiry and clear, unreachable-UDP
+  fallback, proxy policy, CONNECT timeout and TLS verification errors).
+- `http_h3_connect.lxl`: concurrent RFC 9220 Extended CONNECT tunnels, 64 KB
+  server-initiated uni blob, 900 KB full-duplex echo and last-handle cleanup.

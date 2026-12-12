@@ -2611,9 +2611,17 @@ fn observeAltSvc(sh: &task.Shared[PoolState], key: &str, hdrs: &Headers, default
             st.hosts.put(key.clone(), newHost())
         }
         let h = st.hosts.atMut(key.clone())
+        // An expired advertisement is no longer a failed-dial cooldown.  In
+        // particular, a later Alt-Svc must be allowed to install a new port.
+        if h.h3UntilNs > 0 && now >= h.h3UntilNs {
+            h.h3Port = 0
+            h.h3UntilNs = 0
+            h.h3FailedUntilNs = 0
+        }
         if clear || maxAgeSec == 0 {
             h.h3Port = 0
             h.h3UntilNs = 0
+            h.h3FailedUntilNs = 0
         } else if now >= h.h3FailedUntilNs {
             h.h3Port = if foundPort > 0 { foundPort } else { defaultPort }
             let capped = if maxAgeSec > 604800 { 604800 } else { maxAgeSec }
@@ -2658,8 +2666,6 @@ fn finishH3Dial(sh: &task.Shared[PoolState], key: &str, markFailed: bool) {
         let h = st.hosts.atMut(key.clone())
         h.h3Dialing = false
         if markFailed {
-            h.h3Port = 0
-            h.h3UntilNs = 0
             h.h3FailedUntilNs = now + 60000000000
         }
         wake = replace(mut &h.h3DialWaiters, [])
@@ -2715,6 +2721,9 @@ fn h3Exchange(c: &Client, qc: &h3client.Conn, opts: &Options, u: &url.Url, us: &
     let h3client.RespHead{status: status, headers: rfields, contentLength: cl, endStream: es} = move(head)
     var hs = newHeaders()
     for f in move(rfields) { hs.add(&f.name, &f.value) }
+    if opts.http3 && u.scheme == "https" {
+        observeAltSvc(&c.sh, key, &hs, u.port)
+    }
     let done = es || method == "HEAD" || status == 204 || status == 304
     return Ok(Response{
         status: status, reason: "", major: 3, minor: 0, proto: "HTTP/3.0", headers: hs,
@@ -2728,8 +2737,19 @@ fn h3Exchange(c: &Client, qc: &h3client.Conn, opts: &Options, u: &url.Url, us: &
 
 // Acquires or dials a pooled HTTP/3 connection for (key, u, port).
 fn acquireH3Conn(c: &Client, opts: &Options, u: &url.Url, port: int, key: &str, us: &str,
-                 fallbackOnDialErr: bool, w: Where): Result[Option[h3client.Conn], Error] {
+                 fallbackOnDialErr: bool, cacheKey: &str, w: Where): Result[Option[h3client.Conn], Error] {
     while true {
+        if fallbackOnDialErr {
+            var valid = false
+            let now = time.monotonicNs()
+            c.sh.with(fn(st: mut &PoolState) {
+                if st.hosts.has(cacheKey) {
+                    let h = st.hosts.at(cacheKey.clone())
+                    valid = h.h3Port == port && now < h.h3UntilNs && now >= h.h3FailedUntilNs
+                }
+            })
+            if !valid { return Ok(None) }
+        }
         match pickH3(&c.sh, key) {
             Some(qc) { return Ok(Some(qc)) }
             None {}
@@ -2781,7 +2801,8 @@ fn acquireH3Conn(c: &Client, opts: &Options, u: &url.Url, port: int, key: &str, 
                     return Ok(Some(qc))
                 }
                 Err(e) {
-                    finishH3Dial(&c.sh, key, fallbackOnDialErr)
+                    if fallbackOnDialErr { finishH3Dial(&c.sh, cacheKey, true) }
+                    finishH3Dial(&c.sh, key, false)
                     if fallbackOnDialErr && e.kind != Kind.Tls && e.kind != Kind.Cancelled {
                         return Ok(None)
                     }
@@ -2903,15 +2924,24 @@ pub fn (c: &Client) connect(protocol: &str, uStr: &str, reqHdrs: &Headers, w: Wh
     if u.scheme != "https" {
         return Err(err(Kind.Url, "HTTP/3 Extended CONNECT requires an https:// URL", uStr))
     }
+    let proxy = try resolveProxy(&opts, &u, uStr)
+    if proxy.active { return Err(err(Kind.Connect, "HTTP/3 Extended CONNECT does not support a proxy", uStr)) }
+    if opts.timeoutMs <= 0 { return c.connectDirect(&opts, protocol, &u, uStr, reqHdrs, w) }
+    return task.within(opts.timeoutMs, fn(): Result[Tunnel, Error] {
+        return c.connectDirect(&opts, protocol, &u, uStr, reqHdrs, w)
+    })
+}
+
+fn (c: &Client) connectDirect(opts: &Options, protocol: &str, u: &url.Url, uStr: &str, reqHdrs: &Headers, w: Where): Result[Tunnel, Error] {
     let auth = u.authority()
-    let key = u.scheme + "://" + auth
-    let qcOpt = try acquireH3Conn(c, &opts, &u, u.port, &key, uStr, false, w)
+    let key = u.scheme + "://" + auth + "|h3:" + intToStr(u.port)
+    let qcOpt = try acquireH3Conn(c, opts, u, u.port, &key, uStr, false, &key, w)
     let qc = match move(qcOpt) {
         Some(x) { x }
         None { return Err(err(Kind.Connect, "failed to establish HTTP/3 connection", uStr)) }
     }
     let fields = h2ReqFields("CONNECT", reqHdrs, "", &opts.userAgent, "")
-    let path = h2PathOf(&u)
+    let path = h2PathOf(u)
     let sr = match qc.openConnect(protocol, &u.scheme, &auth, &path, &fields, opts.idleTimeoutMs, w) {
         Ok(x) { x }
         Err(e) { return Err(h3Err(&e, uStr)) }
@@ -2920,7 +2950,7 @@ pub fn (c: &Client) connect(protocol: &str, uStr: &str, reqHdrs: &Headers, w: Wh
     let h3client.RespHead{status: status, headers: rfields, contentLength: _, endStream: _} = move(head)
     var hs = newHeaders()
     for f in move(rfields) { hs.add(&f.name, &f.value) }
-    return Ok(Tunnel{status: status, proto: "HTTP/3.0", headers: hs, url: u, us: uStr.clone(), h3: Some(stream)})
+    return Ok(Tunnel{status: status, proto: "HTTP/3.0", headers: hs, url: u.clone(), us: uStr.clone(), h3: Some(stream)})
 }
 
 // A new connection for a place held in the pool; on an error the place is
@@ -2947,6 +2977,9 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
 
     // 0. HTTP/3 over QUIC/UDP when http3Only is set, or when Alt-Svc previously advertised h3 for this host.
     //    Disabled when an HTTP proxy is active (proxies tunnel TCP, not UDP).
+    if opts.http3Only && (proxy.active || u.scheme != "https") {
+        return Err(err(Kind.Connect, "HTTP/3 requires direct https without a proxy", us))
+    }
     if !proxy.active && u.scheme == "https" && (opts.http3Only || opts.http3) {
         var h3TargetPort = 0
         let nowH3 = time.monotonicNs()
@@ -2958,8 +2991,6 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
                     let h = st.hosts.at(key.clone())
                     if h.h3Port > 0 && nowH3 < h.h3UntilNs && nowH3 >= h.h3FailedUntilNs {
                         h3TargetPort = h.h3Port
-                    } else if len(h.h3) > 0 {
-                        h3TargetPort = u.port
                     }
                 }
             })
@@ -2968,7 +2999,8 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, ke
             let allowFallback = !opts.http3Only
             var h3Retries = 0
             while true {
-                let qcOpt = try acquireH3Conn(c, opts, u, h3TargetPort, key, us, allowFallback, w)
+                let h3Key = key.clone() + "|h3:" + intToStr(h3TargetPort)
+                let qcOpt = try acquireH3Conn(c, opts, u, h3TargetPort, &h3Key, us, allowFallback, key, w)
                 match move(qcOpt) {
                     None { break }      // Alt-Svc UDP dial failed: transparently fall back to H2/H1
                     Some(qc) {
