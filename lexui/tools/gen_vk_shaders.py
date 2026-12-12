@@ -43,11 +43,32 @@ void main() {
     uint texSlot = (in_clip_tex_flags.x >> 16) & 0xFFFFu;
     uint flags = in_clip_tex_flags.y;
     bool isShadow = (texSlot == 0u) && ((flags & 4u) != 0u);
+    bool isSeg = (texSlot == 0u) && ((flags & 256u) != 0u);
+    bool isTri = (texSlot == 0u) && ((flags & 1024u) != 0u);
     bool isRoundedImg = (texSlot >= 2u) && (((flags & 8u) != 0u) || (in_rad_bw.x > 0.0));
-    float aaPad = ((texSlot == 0u && !isShadow) || isRoundedImg) ? 1.0 : 0.0;
+    float aaPad = ((texSlot == 0u && !isShadow && !isSeg && !isTri) || isRoundedImg) ? 1.0 : 0.0;
 
-    vec2 p0 = in_pos - vec2(aaPad);
-    vec2 sz = in_size + vec2(aaPad * 2.0);
+    vec2 p0;
+    vec2 sz;
+    if (isSeg) {
+        // One capsule-bounding quad per segment. A and B arrive in uv_rect.xy/zw,
+        // the stroke width in rad_bw.x; one pixel of AA margin on each side.
+        vec2 A = in_uv.xy;
+        vec2 B = in_uv.zw;
+        float w = max(in_rad_bw.x, 1.0);
+        p0 = min(A, B) - vec2(w * 0.5 + 1.0);
+        sz = abs(B - A) + vec2(w + 2.0);
+    } else if (isTri) {
+        // A filled triangle: A and B in uv_rect.xy/zw, C in rad_bw.xy.
+        vec2 A = in_uv.xy;
+        vec2 B = in_uv.zw;
+        vec2 C = in_rad_bw;
+        p0 = min(A, min(B, C)) - vec2(1.0);
+        sz = max(A, max(B, C)) - p0 + vec2(1.0);
+    } else {
+        p0 = in_pos - vec2(aaPad);
+        sz = in_size + vec2(aaPad * 2.0);
+    }
     vec2 p = p0 + c * sz;
 
     v_local = p - in_pos;
@@ -155,7 +176,41 @@ void main() {
     }
 
     if (texSlot == 0u) {
-        if ((v_flags & 4u) != 0u) {
+        if ((v_flags & 1024u) != 0u) {
+            // Filled triangle: signed distance to the three edges, one-pixel AA.
+            vec2 A = v_box.xy;
+            vec2 B = v_box.zw;
+            vec2 C = v_rad_bw;
+            vec2 P = gl_FragCoord.xy;
+            float area = (B.x - A.x) * (C.y - A.y) - (B.y - A.y) * (C.x - A.x);
+            float sgn = area >= 0.0 ? 1.0 : -1.0;
+            float d0 = sgn * ((B.x - A.x) * (P.y - A.y) - (B.y - A.y) * (P.x - A.x)) / max(length(B - A), 1e-5);
+            float d1 = sgn * ((C.x - B.x) * (P.y - B.y) - (C.y - B.y) * (P.x - B.x)) / max(length(C - B), 1e-5);
+            float d2 = sgn * ((A.x - C.x) * (P.y - C.y) - (A.y - C.y) * (P.x - C.x)) / max(length(A - C), 1e-5);
+            float dt = min(d0, min(d1, d2));
+            float covT = clamp(0.5 + dt, 0.0, 1.0);
+            float aT = v_bg.a * covT * clipCov;
+            if (aT <= 0.001) { discard; }
+            out_col = vec4(v_bg.rgb * aT, aT);
+        } else if ((v_flags & 256u) != 0u) {
+            // Oriented capsule: distance to segment A-B minus half the width.
+            vec2 A = v_box.xy;
+            vec2 B = v_box.zw;
+            vec2 P = gl_FragCoord.xy;
+            float w = max(v_rad_bw.x, 1.0);
+            vec2 v = B - A;
+            float d;
+            if (dot(v, v) < 1e-8) {
+                d = length(P - A) - w * 0.5;
+            } else {
+                float t = clamp(dot(P - A, v) / dot(v, v), 0.0, 1.0);
+                d = length(P - A - v * t) - w * 0.5;
+            }
+            float covS = clamp(0.5 - d, 0.0, 1.0);
+            float aS = v_bg.a * covS * clipCov;
+            if (aS <= 0.001) { discard; }
+            out_col = vec4(v_bg.rgb * aS, aS);
+        } else if ((v_flags & 4u) != 0u) {
             float sa = boxShadowAlpha(gl_FragCoord.xy, v_box.xy, v_box.zw, v_rad_bw.x, v_rad_bw.y);
             float a = v_bg.a * sa * clipCov;
             if (a <= 0.001) { discard; }
@@ -186,6 +241,42 @@ void main() {
                 vec2 nInner = sdRoundedBoxNormal(p, innerHalf, rInner);
                 float rimUp = smoothstep(0.0, 1.0, -nInner.y);
                 col.rgb = mix(col.rgb, vec3(1.0), 0.075 * rimProx * rimUp);
+            }
+            if ((v_flags & 64u) != 0u && innerHalf.x > 0.0 && innerHalf.y > 0.0) {
+                float ty = clamp(v_local.y / max(v_size.y, 1.0), 0.0, 1.0);
+                float inDist = max(-dInner, 0.0);
+                vec2 nInner = sdRoundedBoxNormal(p, innerHalf, rInner);
+                float luma = dot(col.rgb, vec3(0.2126, 0.7152, 0.0722));
+                float lightMix = smoothstep(0.15, 0.80, luma);
+                float depth = clamp(v_size.y * 0.30, 1.6, 5.0);
+                float topShadow = smoothstep(-0.15, 0.95, -nInner.y) * (1.0 - smoothstep(0.0, depth, inDist));
+                float sideShadow = (1.0 - abs(nInner.y)) * (1.0 - smoothstep(0.0, depth * 0.55, inDist));
+                float cavityShade = (1.0 - ty) * 0.16;
+                float darkFactor = clamp(topShadow + 0.35 * sideShadow + cavityShade, 0.0, 1.0);
+                col.rgb = mix(col.rgb, vec3(0.0), darkFactor * mix(0.48, 0.20, lightMix));
+                float botRim = smoothstep(0.15, 1.0, nInner.y) * (1.0 - smoothstep(0.0, max(1.2, v_size.y * 0.14), inDist));
+                col.rgb = mix(col.rgb, vec3(1.0), botRim * mix(0.12, 0.55, lightMix));
+            }
+            if ((v_flags & 128u) != 0u && innerHalf.x > 0.0 && innerHalf.y > 0.0) {
+                float ty = clamp(v_local.y / max(v_size.y, 1.0), 0.0, 1.0);
+                float inDist = max(-dInner, 0.0);
+                vec2 nInner = sdRoundedBoxNormal(p, innerHalf, rInner);
+                float luma = dot(col.rgb, vec3(0.2126, 0.7152, 0.0722));
+                float hiScale = mix(1.0, 0.65, smoothstep(0.35, 0.85, luma));
+                float sy = ty * 2.0 - 1.0;
+                float nz = sqrt(max(0.0, 1.0 - sy * sy));
+                float ndotl = clamp(sy * (-0.55) + nz * 0.835, 0.0, 1.0);
+                float nd2 = ndotl * ndotl;
+                float crown = nd2 * nd2;
+                float botShade = smoothstep(0.35, 1.0, ty) * (1.0 - ndotl);
+                col.rgb = mix(col.rgb, col.rgb * 0.64, botShade);
+                col.rgb = mix(col.rgb, vec3(1.0), crown * 0.22 * hiScale);
+                float topRim = smoothstep(0.10, 1.0, -nInner.y) * (1.0 - smoothstep(0.0, max(1.2, v_size.y * 0.22), inDist));
+                col.rgb = mix(col.rgb, vec3(1.0), topRim * 0.24 * hiScale);
+                float botRim = smoothstep(0.20, 1.0, nInner.y) * (1.0 - smoothstep(0.0, max(1.0, v_size.y * 0.18), inDist));
+                col.rgb = mix(col.rgb, vec3(0.0), botRim * 0.20);
+                float endCurve = (1.0 - abs(nInner.y)) * (1.0 - smoothstep(0.0, max(1.2, v_size.y * 0.20), inDist));
+                col.rgb = mix(col.rgb, col.rgb * 0.85, endCurve * 0.55);
             }
             if (bw > 0.0) {
                 float innerCov = clamp(0.5 - dInner, 0.0, 1.0);

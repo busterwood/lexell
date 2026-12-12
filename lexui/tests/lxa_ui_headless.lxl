@@ -17,6 +17,7 @@ import "time"
 import "../host/plat_types"
 import "../host/platform_headless"
 import "../host/arena"
+import "../host/input_geom"
 import "../host/layout_clay"
 import "../host/vk_quads"
 import "../host/grid_vt"
@@ -180,6 +181,10 @@ type TitleBox = record {
     val: str
 }
 
+type ClockBox = record {
+    ms: int
+}
+
 type RunnerInbox = record {
     events: []lxa_core.Event
     ended: Option[str]
@@ -313,6 +318,10 @@ fn requestInspectDump(host: mut &platform_headless.PlatHost, appCid: plat_types.
 }
 
 fn main() {
+    assertEqInt(&"idle activity has no clock phase", lxa_gui.activityPhase(false, 1800), -1)
+    assertEqInt(&"busy activity holds between updates", lxa_gui.activityPhase(true, 299), 0)
+    assertEqInt(&"busy activity advances", lxa_gui.activityPhase(true, 300), 1)
+    assertEqInt(&"busy activity repeats", lxa_gui.activityPhase(true, 1800), 0)
     let tmpDir = $"/tmp/lxa_ui_headless_{os.pid()}"
     let _mk = fs.mkdirAll(&tmpDir)
     let dbPath = tmpDir + "/lxa.db"
@@ -387,12 +396,18 @@ fn main() {
     let inbox = task.shared(RunnerInbox{events: [], ended: None})
     let ctrl = task.shared(RunnerCtrl{startRt: None, stopReq: false})
     let titleBox = task.shared(TitleBox{val: "".clone()})
+    let clockBox = task.shared(ClockBox{ms: 0})
 
     let titleSet = titleBox.share()
+    let clockGet = clockBox.share()
     let ctrlStart = ctrl.share()
     let ctrlStop = ctrl.share()
     let lxaHost = lxa_gui.LxaHost{
-        nowMs: box fn(): int { return time.monotonicNs() / 1000000 },
+        nowMs: box fn(): int {
+            var ms = 0
+            clockGet.with(fn(c: mut &ClockBox) { ms = c.ms })
+            return ms
+        },
         setWindowTitle: box fn(t: &str) {
             let tt = t.clone()
             titleSet.with(fn(b: mut &TitleBox) { b.val = tt.clone() })
@@ -850,6 +865,292 @@ fn main() {
         assertTrue(&"prompt cleared after multiline commit", app.promptText == "")
         assertNearPt(&"prompt shrunk back to 30pt after commit", ar.nodes[int(ar.lookup(app.promptInputId))].rh(), 30.0f)
         assertEqInt(&"scrollLine reset to 0 after commit", ar.texts[ar.nodes[int(ar.lookup(app.promptInputId))].payloadIdx()].scrollLine, 0)
+
+        // 8) Soft wrap + visual-line nav + click-to-caret + common geometry (wrap/render/picking)
+        let swIdx = ar.lookup(app.promptInputId)
+        assertTrue(&"promptInput has NF_WRAP_TEXT flag",
+                   (ar.nodes[int(swIdx)].flags() & arena.NF_WRAP_TEXT) != 0)
+
+        // 8a) Long single-paragraph text (no '\n') soft-wraps, grows height, and preserves every byte
+        let longPara = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega café résumé supercalifragilisticexpialidocious1234567890 endword"
+        var cwSw = protocol_wire.newWireWriter()
+        cwSw.opInjectInput(u32(81), app.promptInputId, 0, 0, &longPara)
+        let swBytes = cwSw.finishFrame()
+        platform_headless.headless_client_feed_rx(mut &hostPlat, ctrlCid, &swBytes)
+        pumpHost(mut &hostPlat, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let _dSw = readCtrlDump(mut &hostPlat, ctrlCid)
+
+        let swNode = ar.nodes[int(ar.lookup(app.promptInputId))]
+        let swPidx = swNode.payloadIdx()
+        let swLinesCount = len(ar.texts[swPidx].wrapLines)
+        assertTrue(&"long single paragraph soft-wraps into >= 3 visual lines", swLinesCount >= 3)
+        assertEqInt(&"wrap line 0 starts at 0", ar.texts[swPidx].wrapLines[0].startByte, 0)
+        assertEqInt(&"last wrap line ends at len(text)",
+                    ar.texts[swPidx].wrapLines[swLinesCount - 1].endByte, len(longPara))
+        for wl in 0..(swLinesCount - 1) {
+            let curWl = ar.texts[swPidx].wrapLines[wl]
+            let nxtWl = ar.texts[swPidx].wrapLines[wl + 1]
+            assertTrue(&"soft-wrapped line has hardBreak=false", !curWl.hardBreak)
+            assertEqInt(&"no bytes dropped across soft wrap", nxtWl.startByte, curWl.endByte)
+        }
+        let wantSwH = min(102.0f, float(swLinesCount) * 16.0f + 12.0f)
+        assertNearPt(&"soft-wrapped composer height matches visual lines", swNode.rh(), wantSwH)
+
+        // 8b) Resize reflow: narrower window wraps into more visual lines; restoring width reflows back
+        let rootIdxSw = ar.lookup(proto.appRootId)
+        ar.patchSizes(proto.appRootId, arena.axisFixed(640), arena.axisFixed(metrics.heightPt))
+        let _lsNarrow = layout_clay.runLayoutForRoot(mut &ar, rootIdxSw, 640.0f, float(metrics.heightPt),
+                                                     layout_clay.headlessTextMetrics())
+        let narrowLines = len(ar.texts[swPidx].wrapLines)
+        assertTrue(&"narrower window increases wrapped visual line count", narrowLines > swLinesCount)
+        ar.patchSizes(proto.appRootId, arena.axisFixed(metrics.widthPt), arena.axisFixed(metrics.heightPt))
+        let _lsWide = layout_clay.runLayoutForRoot(mut &ar, rootIdxSw, float(metrics.widthPt), float(metrics.heightPt),
+                                                   layout_clay.headlessTextMetrics())
+        assertEqInt(&"restoring width restores wrapped line count", len(ar.texts[swPidx].wrapLines), swLinesCount)
+
+        // 8c) Visual-line Home / End / Up / Down / Left across soft wraps
+        ar.setFocus(app.promptInputId)
+        let wl0 = ar.texts[swPidx].wrapLines[0]
+        let wl1 = ar.texts[swPidx].wrapLines[1]
+        let wl2 = ar.texts[swPidx].wrapLines[2]
+        // Cursor starts at end of buffer (last visual line); Home goes to start of last visual line, not 0
+        let kSwHome = widgets.handleInputKey(mut &ar, mut &hostPlat, app.promptInputId, 0x4000004A, 0)
+        assertTrue(&"soft-wrap Home handled", kSwHome.handled)
+        assertEqInt(&"Home on last wrapped line lands at its startByte",
+                    ar.texts[swPidx].cursorByte, ar.texts[swPidx].wrapLines[swLinesCount - 1].startByte)
+        assertTrue(&"Home on last wrapped line does not jump to 0", ar.texts[swPidx].cursorByte > 0)
+
+        // Move up to line 1, press End -> lands at wl1.endByte with caretAtWrapEnd=true (visually still line 1)
+        for _upI in 0..(swLinesCount - 2) {
+            let _ku = widgets.handleInputKey(mut &ar, mut &hostPlat, app.promptInputId, 0x40000052, 0)
+        }
+        assertEqInt(&"Up reached visual line 1",
+                    input_geom.caretVisualLine(&ar.texts[swPidx].wrapLines, ar.texts[swPidx].cursorByte,
+                                               ar.texts[swPidx].caretAtWrapEnd), 1)
+        let kSwEnd = widgets.handleInputKey(mut &ar, mut &hostPlat, app.promptInputId, 0x4000004D, 0)
+        assertTrue(&"soft-wrap End handled", kSwEnd.handled)
+        assertEqInt(&"End on soft-wrapped line 1 reaches wl1.endByte", ar.texts[swPidx].cursorByte, wl1.endByte)
+        assertTrue(&"End on soft-wrapped line 1 sets caretAtWrapEnd", ar.texts[swPidx].caretAtWrapEnd)
+        assertEqInt(&"caretVisualLine stays on line 1 with caretAtWrapEnd",
+                    input_geom.caretVisualLine(&ar.texts[swPidx].wrapLines, ar.texts[swPidx].cursorByte,
+                                               ar.texts[swPidx].caretAtWrapEnd), 1)
+        let kSwHome1 = widgets.handleInputKey(mut &ar, mut &hostPlat, app.promptInputId, 0x4000004A, 0)
+        assertTrue(&"Home on line 1 handled", kSwHome1.handled)
+        assertEqInt(&"Home on line 1 moves to wl1.startByte", ar.texts[swPidx].cursorByte, wl1.startByte)
+        assertTrue(&"Home clears caretAtWrapEnd", !ar.texts[swPidx].caretAtWrapEnd)
+
+        // Left from wl1.startByte steps back onto line 0 cleanly
+        let kSwLeft = widgets.handleInputKey(mut &ar, mut &hostPlat, app.promptInputId, 0x40000050, 0)
+        assertTrue(&"Left across soft-wrap boundary handled", kSwLeft.handled)
+        assertEqInt(&"Left from wl1.startByte enters line 0",
+                    input_geom.caretVisualLine(&ar.texts[swPidx].wrapLines, ar.texts[swPidx].cursorByte,
+                                               ar.texts[swPidx].caretAtWrapEnd), 0)
+
+        // 8d) Click-to-caret via wire OP_INJECT_POINTER + half-char rounding + soft-wrap boundary affinity + Shift+click
+        let swRect = ar.nodes[int(ar.lookup(app.promptInputId))]
+        let baseX = swRect.rx() + float(swRect.padL())
+        let baseY = swRect.ry() + float(swRect.padT())
+        let cwPt = input_geom.effCharW(&ar.texts[swPidx])
+        let lhPt = input_geom.effLineH(&ar.texts[swPidx])
+
+        // Click left half of char 3 on line 0 -> byte 3
+        var cwClk0 = protocol_wire.newWireWriter()
+        cwClk0.opInjectPointer(u32(82), 0, 0, baseX + 3.0f * cwPt + 1.0f, baseY + 4.0f, 1, 0)
+        let clk0Bytes = cwClk0.finishFrame()
+        platform_headless.headless_client_feed_rx(mut &hostPlat, ctrlCid, &clk0Bytes)
+        pumpHost(mut &hostPlat, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let _dClk0 = readCtrlDump(mut &hostPlat, ctrlCid)
+        assertEqInt(&"click left half of char 3 on line 0 -> byte 3", ar.texts[swPidx].cursorByte, 3)
+        assertEqInt(&"single click collapses selection anchor", ar.texts[swPidx].selAnchorByte, 3)
+
+        // Click right half of char 3 on line 0 -> byte 4
+        assertTrue(&"click right half of char 3 handled",
+                   widgets.handleInputPointerDown(mut &ar, app.promptInputId,
+                                                  baseX + 3.0f * cwPt + cwPt * 0.75f, baseY + 4.0f, false, 1, true))
+        assertEqInt(&"click right half of char 3 -> byte 4", ar.texts[swPidx].cursorByte, 4)
+
+        // Click past right edge of soft-wrapped line 0 -> wl0.endByte with caretAtWrapEnd=true (line 0)
+        assertTrue(&"click right of line 0 handled",
+                   widgets.handleInputPointerDown(mut &ar, app.promptInputId,
+                                                  swRect.rx() + swRect.rw() - 2.0f, baseY + 4.0f, false, 1, true))
+        assertEqInt(&"click past line 0 end -> wl0.endByte", ar.texts[swPidx].cursorByte, wl0.endByte)
+        assertTrue(&"click past soft-wrapped line 0 sets caretAtWrapEnd", ar.texts[swPidx].caretAtWrapEnd)
+        assertEqInt(&"caretVisualLine after right-edge click is 0",
+                    input_geom.caretVisualLine(&ar.texts[swPidx].wrapLines, ar.texts[swPidx].cursorByte,
+                                               ar.texts[swPidx].caretAtWrapEnd), 0)
+
+        // Click left edge of visual line 1 -> wl1.startByte (== wl0.endByte) with caretAtWrapEnd=false (line 1)
+        assertTrue(&"click left of line 1 handled",
+                   widgets.handleInputPointerDown(mut &ar, app.promptInputId,
+                                                  baseX + 0.5f, baseY + lhPt + 4.0f, false, 1, true))
+        assertEqInt(&"click left edge of line 1 -> wl1.startByte", ar.texts[swPidx].cursorByte, wl1.startByte)
+        assertTrue(&"click left edge of line 1 clears caretAtWrapEnd", !ar.texts[swPidx].caretAtWrapEnd)
+        assertEqInt(&"caretVisualLine after line 1 start click is 1",
+                    input_geom.caretVisualLine(&ar.texts[swPidx].wrapLines, ar.texts[swPidx].cursorByte,
+                                               ar.texts[swPidx].caretAtWrapEnd), 1)
+
+        // Shift+click on visual line 2 char 3 -> extends selection from wl1.startByte to wl2.startByte + 3
+        assertTrue(&"Shift+click on line 2 handled",
+                   widgets.handleInputPointerDown(mut &ar, app.promptInputId,
+                                                  baseX + 3.0f * cwPt + 1.0f, baseY + 2.0f * lhPt + 4.0f, true, 1, true))
+        assertEqInt(&"Shift+click preserves anchor at wl1.startByte", ar.texts[swPidx].selAnchorByte, wl1.startByte)
+        assertEqInt(&"Shift+click moves cursor to line 2 col 3", ar.texts[swPidx].cursorByte, wl2.startByte + 3)
+
+        // Double-click on "beta" (bytes 6..10 on line 0) selects the full word
+        assertTrue(&"double-click on beta handled",
+                   widgets.handleInputPointerDown(mut &ar, app.promptInputId,
+                                                  baseX + 7.5f * cwPt, baseY + 4.0f, false, 2, true))
+        assertTrue(&"double-click selected word 'beta'",
+                   ar.texts[swPidx].text[ar.texts[swPidx].selAnchorByte..ar.texts[swPidx].cursorByte] == "beta")
+
+        // 8e) Real-FontSet common geometry: synced wrap, render quads, and click-to-caret agree pixel-for-pixel
+        assertTrue(&"syncMultilineInputAdvances populated real font advances",
+                   vk_quads.syncMultilineInputAdvances(mut &ar, mut &rfb, mut &rfs, 1.0f, app.promptInputId))
+        ar.markDirty(rootIdxSw)
+        let _lsFont = layout_clay.runLayoutForRoot(mut &ar, rootIdxSw, float(metrics.widthPt), float(metrics.heightPt),
+                                                   layout_clay.headlessTextMetrics())
+        let fNode = ar.nodes[int(ar.lookup(app.promptInputId))]
+        let fLines = ar.texts[swPidx].wrapLines.clone()
+        assertTrue(&"font-synced paragraph wraps into >= 2 visual lines", len(fLines) >= 2)
+        // Pick char 4 on visual line 1 using the synced advances
+        var fTargetB = fLines[1].startByte
+        for _step in 0..4 {
+            if fTargetB < fLines[1].endByte {
+                let fd = strings.decodeAt(&ar.texts[swPidx].text, fTargetB)
+                fTargetB += max(1, fd.size)
+            }
+        }
+        let fTargetX = fNode.rx() + float(fNode.padL()) +
+                       input_geom.measureSpanPt(&ar.texts[swPidx].text, fLines[1].startByte, fTargetB,
+                                                input_geom.effCharW(&ar.texts[swPidx]), &ar.texts[swPidx].glyphAdvs)
+        let fTargetY = fNode.ry() + float(fNode.padT()) + input_geom.effLineH(&ar.texts[swPidx]) + 4.0f
+        assertTrue(&"click at font-measured target handled",
+                   widgets.handleInputPointerDown(mut &ar, app.promptInputId, fTargetX + 0.25f, fTargetY, false, 1, true))
+        assertEqInt(&"click at font-measured X/Y lands on exact target byte", ar.texts[swPidx].cursorByte, fTargetB)
+
+        // Also select from line 0 col 2 to fTargetB and render to verify both selection quads and caret quad
+        ar.texts[swPidx].selAnchorByte = 2
+        rfb.beginFrame(metrics.widthPx, metrics.heightPx)
+        vk_quads.emitArenaSubtree(mut &rfb, &ar, ar.lookup(app.promptInputId), 1.0f, &grids, -1, 0,
+                                  mut &rfs, mut &rShapers, mut &rFonts, &"", &"", &rFallbacks, &"", false, rTh, 0)
+        let selColor = vk_quads.packRgb(0x45475A, 180)
+        var selQuads = 0
+        var caretQX = -1.0f
+        var caretQY = -1.0f
+        for qi in 0..len(rfb.instances) {
+            let q = rfb.instances[qi]
+            let qx = math.fromBits32(q.posX)
+            let qy = math.fromBits32(q.posY)
+            let qw = math.fromBits32(q.sizeW)
+            let qh = math.fromBits32(q.sizeH)
+            if q.bgRgba == selColor {
+                selQuads += 1
+                assertTrue(&"wrapped selection quad inside input X bounds",
+                           qx >= fNode.rx() - 0.5f && qx + qw <= fNode.rx() + fNode.rw() + 1.5f)
+                assertTrue(&"wrapped selection quad inside input Y bounds",
+                           qy >= fNode.ry() - 0.5f && qy + qh <= fNode.ry() + fNode.rh() + 0.5f)
+            }
+            if q.bgRgba == caretFg && qw <= 2.5f && qh >= 8.0f {
+                caretQX = qx
+                caretQY = qy
+                assertTrue(&"font-synced caret quad inside input rect",
+                           qx >= fNode.rx() - 0.5f && qx + qw <= fNode.rx() + fNode.rw() + 0.5f &&
+                           qy >= fNode.ry() - 0.5f && qy + qh <= fNode.ry() + fNode.rh() + 0.5f)
+            }
+        }
+        assertEqInt(&"cross-soft-wrap selection emits 2 quads (line 0 + line 1)", selQuads, 2)
+        assertNearPt(&"rendered caret X matches input_geom target X", caretQX, fTargetX)
+        assertNearPt(&"rendered caret Y matches visual line 1 top Y",
+                     caretQY, fNode.ry() + float(fNode.padT()) + input_geom.effLineH(&ar.texts[swPidx]))
+
+        // Round-trip: clicking at the exact rendered caret quad position picks the exact same byte!
+        assertTrue(&"round-trip click at rendered caret quad handled",
+                   widgets.handleInputPointerDown(mut &ar, app.promptInputId, caretQX + 0.25f, caretQY + 3.0f, false, 1, true))
+        assertEqInt(&"round-trip click at rendered caret quad returns exact same byte",
+                    ar.texts[swPidx].cursorByte, fTargetB)
+
+        // 8f) Scrolled soft-wrap overflow (>5 wrapped lines capped at 102pt) + click in scrolled viewport
+        let hugePara = longPara + " " + longPara + " " + longPara + " " + longPara
+        var cwHuge = protocol_wire.newWireWriter()
+        cwHuge.opInjectInput(u32(83), app.promptInputId, 0, 0, &hugePara)
+        let hugeBytes = cwHuge.finishFrame()
+        platform_headless.headless_client_feed_rx(mut &hostPlat, ctrlCid, &hugeBytes)
+        pumpHost(mut &hostPlat, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let _dHuge = readCtrlDump(mut &hostPlat, ctrlCid)
+        let hNode = ar.nodes[int(ar.lookup(app.promptInputId))]
+        let hPidx = hNode.payloadIdx()
+        assertNearPt(&"overflow soft-wrap height capped at 102pt", hNode.rh(), 102.0f)
+        assertTrue(&"overflow soft-wrap scrolls viewport (scrollLine > 0)", ar.texts[hPidx].scrollLine > 0)
+        let savedSl = ar.texts[hPidx].scrollLine
+        let wantScrolledStart = ar.texts[hPidx].wrapLines[savedSl].startByte
+        assertTrue(&"click top visible row of scrolled soft-wrap handled",
+                   widgets.handleInputPointerDown(mut &ar, app.promptInputId,
+                                                  hNode.rx() + float(hNode.padL()) + 0.5f,
+                                                  hNode.ry() + float(hNode.padT()) + 4.0f, false, 1, true))
+        assertEqInt(&"click row 0 in scrolled viewport lands on wrapLines[scrollLine].startByte",
+                    ar.texts[hPidx].cursorByte, wantScrolledStart)
+        assertTrue(&"scrolled viewport click did not jump to byte 0", ar.texts[hPidx].cursorByte > 0)
+
+        // Commit huge soft-wrapped prompt -> full text preserved with no synthetic newlines inserted
+        var cwCommitHuge = protocol_wire.newWireWriter()
+        cwCommitHuge.opInjectKey(u32(84), 0, u32(0x0D), 1, 0)
+        let cmHugeBytes = cwCommitHuge.finishFrame()
+        platform_headless.headless_client_feed_rx(mut &hostPlat, ctrlCid, &cmHugeBytes)
+        pumpHost(mut &hostPlat, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let _dCmHuge = readCtrlDump(mut &hostPlat, ctrlCid)
+        assertTrue(&"committed soft-wrapped body has zero synthetic newlines",
+                   app.queued[len(app.queued) - 1].body == hugePara)
+        assertNearPt(&"composer shrunk back to 30pt after soft-wrap commit",
+                     ar.nodes[int(ar.lookup(app.promptInputId))].rh(), 30.0f)
+
+        // 9) Restrained busy-only composer activity cue: deterministic pulse, stable width, idle no-op
+        app.states.put(app.focus, 1)
+        clockBox.with(fn(c: mut &ClockBox) { c.ms = 0 })
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let cueRowIdx = ar.nodes[int(ar.lookup(app.promptInputId))].parent
+        let cueDockIdx = ar.nodes[int(cueRowIdx)].parent
+        let cueStLIdx = ar.nodes[int(ar.nodes[int(cueDockIdx)].firstChild)].firstChild
+        let cuePidx0 = ar.nodes[int(cueStLIdx)].payloadIdx()
+        let cueBaseW = ar.nodes[int(cueStLIdx)].rw()
+        let cueBaseText = ar.texts[cuePidx0].text.clone()
+        assertTrue(&"busy cue dot span present", len(ar.texts[cuePidx0].spans) >= 3)
+        let cueDotRgb = ar.texts[cuePidx0].spans[0].fgRgba & u32(0x00FFFFFF)
+        assertEqInt(&"busy cue phase 0 alpha", int(ar.texts[cuePidx0].spans[0].fgRgba >> 24), 159)
+
+        let cueTimes = [300, 900, 1800]
+        let cueAlphas = [191, 255, 159]
+        for ci in 0..len(cueTimes) {
+            let tMs = cueTimes[ci]
+            clockBox.with(fn(c: mut &ClockBox) { c.ms = tMs })
+            pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+            let pIdx = ar.nodes[int(cueStLIdx)].payloadIdx()
+            assertEqInt(&"busy cue dot RGB preserved", int(ar.texts[pIdx].spans[0].fgRgba & u32(0x00FFFFFF)), int(cueDotRgb))
+            assertEqInt(&"busy cue dot alpha steps deterministically", int(ar.texts[pIdx].spans[0].fgRgba >> 24), cueAlphas[ci])
+            assertTrue(&"busy cue text unchanged across phases", ar.texts[pIdx].text == cueBaseText)
+            assertNearPt(&"busy cue status width stable across phases", ar.nodes[int(cueStLIdx)].rw(), cueBaseW)
+        }
+        assertComposerGeometry(&ar, &app, &"busy-cue-stable", true, 0.0f)
+
+        // Idle restores full-alpha dot and produces zero wire diff when clock advances
+        app.states.put(app.focus, 0)
+        clockBox.with(fn(c: mut &ClockBox) { c.ms = 1800 })
+        pumpAppTurn(mut &hostPlat, appCid, mut &ui, mut &app, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        let idlePidx = ar.nodes[int(cueStLIdx)].payloadIdx()
+        let idleDotColor = ar.texts[idlePidx].spans[0].fgRgba
+        let idleW = ar.nodes[int(cueStLIdx)].rw()
+        assertEqInt(&"idle cue dot full alpha", int(idleDotColor >> 24), 255)
+        clockBox.with(fn(c: mut &ClockBox) { c.ms = 2700 })
+        assertEqInt(&"idle activityPhase stays -1 across clock advance", lxa_gui.activityPhase(app.focusBusy(), 2700), -1)
+        lxa_gui.render(mut &ui, mut &app)
+        let _idleCommit = ui.commitFrame()
+        assertEqInt(&"idle clock advance emits zero wire bytes", len(ui.takeDownstreamBytes()), 0)
+        assertEqInt(&"idle cue dot color unchanged", int(ar.texts[idlePidx].spans[0].fgRgba), int(idleDotColor))
+        assertNearPt(&"idle cue status width unchanged", ar.nodes[int(cueStLIdx)].rw(), idleW)
+        assertComposerGeometry(&ar, &app, &"idle-after-cue", false, 0.0f)
 
         bus.close()
         let _bw = busFut.wait()
