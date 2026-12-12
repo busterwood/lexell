@@ -1,0 +1,278 @@
+// remote: WAN session state that sits above the transport.
+//
+// Pure data code shared by lexui-host, the client SDK and the remote server
+// session layer: resume tokens, edit-sequence guards, RTT-adaptive overscan,
+// reconnect backoff and the x-lexui-policy header parser.
+
+import "math"
+import "collections"
+
+// A disconnected session is retained server-side for this long.
+pub const RESUME_GRACE_MS = 900000
+
+// Local AF_UNIX tables over-fetch this many rows; WAN tables scale with RTT.
+pub const OVERSCAN_LOCAL = 20
+pub const OVERSCAN_MIN = 40
+pub const OVERSCAN_MAX = 250
+
+// Refuse to resume a session older than the grace window.
+pub fn resumeExpired(savedAtMs: int, nowMs: int): bool {
+    return nowMs - savedAtMs > RESUME_GRACE_MS
+}
+
+// clamp(srtt_ms * 1.2, 40, 250) rows for WAN, 20 rows for a local socket.
+pub fn overscanRows(isRemote: bool, srttMs: int): int {
+    if !isRemote { return OVERSCAN_LOCAL }
+    let scaled = int(float(max(0, srttMs)) * 1.2f)
+    return max(OVERSCAN_MIN, min(OVERSCAN_MAX, scaled))
+}
+
+// Smooth a new RTT sample into the existing srtt (7/8 old, 1/8 new).
+pub fn smoothRtt(prevMs: int, sampleMs: int): int {
+    if prevMs <= 0 { return max(1, sampleMs) }
+    return max(1, (prevMs * 7 + max(1, sampleMs)) / 8)
+}
+
+pub fn backoffMs(attempt: int): int {
+    var delay = 250
+    var i = 0
+    while i < attempt && delay < 30000 {
+        delay = min(30000, delay * 2)
+        i += 1
+    }
+    return delay
+}
+
+// Monotonic 16-bit edit sequence and the server ack it expects.
+pub type EditGuard = value record {
+    pub localSeq: int
+    pub ackSeq: int
+}
+
+pub fn newEditGuard(): EditGuard { return EditGuard{localSeq: 0, ackSeq: 0} }
+
+pub fn (g: mut &EditGuard) next(): int {
+    g.localSeq = (g.localSeq + 1) & 0xFFFF
+    return g.localSeq
+}
+
+pub fn (g: mut &EditGuard) noteAck(ack: int) {
+    g.ackSeq = ack & 0xFFFF
+}
+
+// A server PatchText echo is stale when it acks an edit older than the one the
+// user has already typed locally.
+pub fn staleAck(localSeq: int, ackSeq: int): bool {
+    return localSeq != 0 && ackSeq < localSeq
+}
+
+pub fn cloneEntry(e: &ResumeEntry): ResumeEntry {
+    var snap: []byte = []
+    for b in e.snapshot { append(mut &snap, b) }
+    return ResumeEntry{
+        sessionId: e.sessionId.clone(), origin: e.origin.clone(),
+        principal: e.principal.clone(), savedAtMs: e.savedAtMs, snapshot: snap
+    }
+}
+
+fn hex32(x: u64): str {
+    var digits = "0123456789abcdef"
+    var out = ""
+    var shift = 60
+    while shift >= 0 {
+        let nib = int((x >> shift) & u64(15))
+        out += strFromBytes(&[digits[nib]])
+        shift -= 4
+    }
+    return out
+}
+
+fn mix64(x0: u64): u64 {
+    let c1 = (u64(0x9E3779B9) << 32) | u64(0x7F4A7C15)
+    let c2 = (u64(0xBF58476D) << 32) | u64(0x1CE4E5B9)
+    let c3 = (u64(0x94D049BB) << 32) | u64(0x133111EB)
+    var x = x0 +% c1
+    x = (x ^ (x >> 30)) *% c2
+    x = (x ^ (x >> 27)) *% c3
+    return x ^ (x >> 31)
+}
+
+// A 128-bit session identifier as 32 lowercase hex characters.
+pub fn newSessionId(nowNs: u64, pid: int, salt: u64): str {
+    let a = mix64(nowNs ^ (u64(pid) << 32))
+    let b = mix64(a ^ salt)
+    return hex32(a) + hex32(b)
+}
+
+pub fn validSessionId(id: &str): bool {
+    if len(id) != 32 { return false }
+    for i in 0..len(id) {
+        let c = id[i]
+        let hex = (c >= byte('0') && c <= byte('9')) || (c >= byte('a') && c <= byte('f'))
+        if !hex { return false }
+    }
+    return true
+}
+
+// One retained session snapshot: enough to rebuild a clean full Mount in 1 RTT.
+pub type ResumeEntry = record {
+    pub sessionId: str
+    pub origin: str
+    pub principal: str
+    pub savedAtMs: int
+    pub snapshot: []byte
+}
+
+pub type ResumeStore = record {
+    pub entries: []ResumeEntry
+}
+
+pub fn newResumeStore(): ResumeStore {
+    var es: []ResumeEntry = []
+    return ResumeStore{entries: es}
+}
+
+pub fn (s: mut &ResumeStore) put(sessionId: &str, origin: &str, principal: &str,
+                               savedAtMs: int, snapshot: &[byte]) {
+    var found = -1
+    for i in 0..len(s.entries) {
+        if s.entries[i].sessionId == sessionId { found = i; break }
+    }
+    var snap: []byte = []
+    for b in snapshot { append(mut &snap, b) }
+    let e = ResumeEntry{
+        sessionId: sessionId.clone(), origin: origin.clone(), principal: principal.clone(),
+        savedAtMs: savedAtMs, snapshot: snap
+    }
+    if found >= 0 {
+        s.entries[found] = e
+    } else {
+        append(mut &s.entries, e)
+    }
+}
+
+// Take a snapshot if the id, origin and principal all match and it is fresh.
+pub fn (s: mut &ResumeStore) take(sessionId: &str, origin: &str, principal: &str,
+                                 nowMs: int): Option[ResumeEntry] {
+    var i = 0
+    while i < len(s.entries) {
+        if s.entries[i].sessionId == sessionId && s.entries[i].origin == origin &&
+           s.entries[i].principal == principal {
+            if resumeExpired(s.entries[i].savedAtMs, nowMs) {
+                let _old = collections.swapRemove(mut &s.entries, i)
+                return None
+            }
+            var snap: []byte = []
+            for j in 0..len(s.entries[i].snapshot) {
+                append(mut &snap, s.entries[i].snapshot[j])
+            }
+            let out = ResumeEntry{
+                sessionId: s.entries[i].sessionId.clone(), origin: s.entries[i].origin.clone(),
+                principal: s.entries[i].principal.clone(), savedAtMs: s.entries[i].savedAtMs,
+                snapshot: snap
+            }
+            let _old = collections.swapRemove(mut &s.entries, i)
+            return Some(out)
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn (s: mut &ResumeStore) prune(nowMs: int) {
+    var keep: []ResumeEntry = []
+    for i in 0..len(s.entries) {
+        if !resumeExpired(s.entries[i].savedAtMs, nowMs) {
+            let copy = cloneEntry(&s.entries[i])
+            append(mut &keep, copy)
+        }
+    }
+    s.entries = keep
+}
+
+pub fn (s: &ResumeStore) len(): int { return len(s.entries) }
+
+// x-lexui-policy: "clip-in,clip-out,file-export"
+pub const HDR_POLICY_CLIP_IN = 1
+pub const HDR_POLICY_CLIP_OUT = 2
+pub const HDR_POLICY_FILE_EXPORT = 4
+
+pub fn policyFromHeader(value: &str): u32 {
+    var bits = u32(0)
+    for raw in stringsSplitComma(value) {
+        let item = trimAscii(raw)
+        if item == "clip-in" { bits = bits | u32(HDR_POLICY_CLIP_IN) }
+        else if item == "clip-out" { bits = bits | u32(HDR_POLICY_CLIP_OUT) }
+        else if item == "file-export" { bits = bits | u32(HDR_POLICY_FILE_EXPORT) }
+    }
+    return bits
+}
+
+fn trimAscii(s: &str): str {
+    var a = 0
+    var b = len(s)
+    while a < b && (s[a] == byte(' ') || s[a] == byte('\t')) { a += 1 }
+    while b > a && (s[b - 1] == byte(' ') || s[b - 1] == byte('\t')) { b -= 1 }
+    return stringsSlice(s, a, b)
+}
+
+fn stringsSlice(s: &str, a: int, b: int): str {
+    if a >= b { return "" }
+    var out = ""
+    for i in a..b { out += strFromBytes(&[s[i]]) }
+    return out
+}
+
+fn stringsSplitComma(s: &str): []str {
+    var out: []str = []
+    var start = 0
+    for i in 0..len(s) {
+        if s[i] == byte(',') {
+            append(mut &out, stringsSlice(s, start, i))
+            start = i + 1
+        }
+    }
+    append(mut &out, stringsSlice(s, start, len(s)))
+    return out
+}
+
+// Client-side route history: back/forward stacks of route strings.
+pub type RouteHistory = record {
+    pub entries: []str
+    pub index: int
+}
+
+pub fn newRouteHistory(): RouteHistory { return RouteHistory{entries: [], index: -1} }
+
+pub fn (h: &RouteHistory) current(): str {
+    if h.index < 0 || h.index >= len(h.entries) { return "" }
+    return h.entries[h.index].clone()
+}
+
+pub fn (h: mut &RouteHistory) push(route: &str) {
+    if h.index >= 0 && h.index < len(h.entries) && h.entries[h.index] == route { return }
+    var keep: []str = []
+    var i = 0
+    while i <= h.index && i < len(h.entries) {
+        append(mut &keep, h.entries[i].clone())
+        i += 1
+    }
+    append(mut &keep, route.clone())
+    h.entries = keep
+    h.index = len(h.entries) - 1
+}
+
+pub fn (h: &RouteHistory) canBack(): bool { return h.index > 0 }
+pub fn (h: &RouteHistory) canForward(): bool { return h.index + 1 < len(h.entries) }
+
+pub fn (h: mut &RouteHistory) back(): Option[str] {
+    if h.index <= 0 { return None }
+    h.index -= 1
+    return Some(h.entries[h.index].clone())
+}
+
+pub fn (h: mut &RouteHistory) forward(): Option[str] {
+    if h.index + 1 >= len(h.entries) { return None }
+    h.index += 1
+    return Some(h.entries[h.index].clone())
+}

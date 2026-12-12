@@ -1,0 +1,188 @@
+// auth: OIDC PKCE, token freshness and the credential-vault seam.
+//
+// The wire side of enterprise auth is Up.AuthRefresh (0x8A) and Down.StepUpAuth
+// (0x43).  This module builds the browser authorization request, validates the
+// loopback callback and decides when a token is due for proactive renewal.
+
+import "base64"
+import "crypto_hash"
+
+// Refresh two minutes before exp, as on a live QUIC UI stream.
+pub const REFRESH_LEAD_MS = 120000
+
+pub fn needsRefresh(expMs: int, nowMs: int): bool {
+    return expMs > 0 && nowMs >= expMs - REFRESH_LEAD_MS
+}
+
+pub fn expired(expMs: int, nowMs: int): bool {
+    return expMs > 0 && nowMs >= expMs
+}
+
+fn b64url(data: &str): str {
+    let enc = base64.encode(data)
+    var out = ""
+    for i in 0..len(enc) {
+        let c = enc[i]
+        if c == byte('+') { out += "-" }
+        else if c == byte('/') { out += "_" }
+        else if c == byte('=') {}
+        else { out += strFromBytes(&[c]) }
+    }
+    return out
+}
+
+fn b64urlBytes(data: &[byte]): str {
+    return b64url(strFromBytes(data))
+}
+
+// 43-character PKCE verifier derived from a high-entropy seed.
+pub fn pkceVerifier(seed: &[byte]): str {
+    let h = crypto_hash.sha256(seed)
+    return b64urlBytes(&h)
+}
+
+pub fn pkceChallenge(verifier: &str): str {
+    var b: []byte = []
+    for i in 0..len(verifier) { append(mut &b, verifier[i]) }
+    let h = crypto_hash.sha256(&b)
+    return b64urlBytes(&h)
+}
+
+fn formEncode(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if (c >= byte(65) && c <= byte(90)) || (c >= byte(97) && c <= byte(122)) ||
+           (c >= byte(48) && c <= byte(57)) || c == byte('-') || c == byte('.') ||
+           c == byte('_') || c == byte('~') {
+            out += strFromBytes(&[c])
+        } else {
+            let v = int(c)
+            out += "%" + hex(v >> 4) + hex(v & 15)
+        }
+    }
+    return out
+}
+
+fn hex(v: int): str {
+    let digits = "0123456789ABCDEF"
+    return strFromBytes(&[digits[v & 15]])
+}
+
+pub fn authUrl(authUri: &str, clientId: &str, redirectUri: &str, challenge: &str, state: &str): str {
+    var sep = "?"
+    if len(authUri) > 0 && stringsHas(authUri, "?") { sep = "&" }
+    return authUri.clone() + sep + "response_type=code&client_id=" + formEncode(clientId) +
+           "&redirect_uri=" + formEncode(redirectUri) + "&scope=openid%20profile&state=" +
+           formEncode(state) + "&code_challenge=" + formEncode(challenge) +
+           "&code_challenge_method=S256"
+}
+
+fn stringsHas(s: &str, sub: &str): bool {
+    if len(sub) == 0 { return true }
+    if len(sub) > len(s) { return false }
+    var i = 0
+    while i + len(sub) <= len(s) {
+        var j = 0
+        var hit = true
+        while j < len(sub) {
+            if s[i + j] != sub[j] { hit = false; break }
+            j += 1
+        }
+        if hit { return true }
+        i += 1
+    }
+    return false
+}
+
+pub type Callback = value record {
+    pub code: str
+    pub state: str
+    pub errorText: str
+}
+
+fn queryValue(query: &str, key: &str): str {
+    var start = 0
+    while start <= len(query) {
+        var end = len(query)
+        var eq = -1
+        var i = start
+        while i < len(query) {
+            if query[i] == byte('&') { end = i; break }
+            if query[i] == byte('=') && eq < 0 { eq = i }
+            i += 1
+        }
+        if eq > start && eq < end {
+            let name = query[start..eq]
+            if name == key { return percentDecode(&query[eq + 1..end]) }
+        }
+        start = end + 1
+    }
+    return ""
+}
+
+fn percentDecode(s: &str): str {
+    var out: []byte = []
+    var i = 0
+    while i < len(s) {
+        if s[i] == byte('%') && i + 2 < len(s) {
+            let hi = hexVal(s[i + 1])
+            let lo = hexVal(s[i + 2])
+            if hi >= 0 && lo >= 0 {
+                append(mut &out, byte(hi * 16 + lo))
+                i += 3
+                continue
+            }
+        }
+        append(mut &out, s[i])
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
+fn hexVal(c: byte): int {
+    if c >= byte(48) && c <= byte(57) { return int(c) - 48 }
+    if c >= byte(65) && c <= byte(70) { return int(c) - 55 }
+    if c >= byte(97) && c <= byte(102) { return int(c) - 87 }
+    return -1
+}
+
+// "?code=...&state=..." from the loopback redirect.
+pub fn parseCallback(target: &str): Callback {
+    var q = target.clone()
+    let qi = indexOfByte(q, '?')
+    if qi >= 0 { q = q[qi + 1..len(q)].clone() }
+    let code = queryValue(&q, "code")
+    let state = queryValue(&q, "state")
+    let err = queryValue(&q, "error")
+    return Callback{code: code, state: state, errorText: err}
+}
+
+fn indexOfByte(s: &str, c: byte): int {
+    for i in 0..len(s) { if s[i] == c { return i } }
+    return -1
+}
+
+// Credential vault seam.  The in-memory backend keeps the same shape as the
+// Win32 CredRead/DPAPI and Secret Service backends must have; those OS
+// backends are not linked in this tree (no plaintext files are written).
+pub type Vault = record {
+    pub mem: FastMap[str, str]
+}
+
+pub fn newVault(): Vault { return Vault{mem: newFastMap[str, str]()} }
+
+pub fn (v: mut &Vault) put(authority: &str, secret: &str) {
+    v.mem.put(authority.clone(), secret.clone())
+}
+
+pub fn (v: &Vault) get(authority: &str): Option[str] {
+    match v.mem.find(&authority) {
+        Some(s) { return Some(s.clone()) }
+        None { return None }
+    }
+}
+
+pub fn (v: mut &Vault) del(authority: &str) {
+    let _old = v.mem.remove(&authority)
+}

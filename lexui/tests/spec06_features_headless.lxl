@@ -1,0 +1,250 @@
+// spec06_features_headless: LexUI specification 06 primitives: lexui:// URI
+// grammar and origins, route history, entity links, per-origin DLP policies,
+// edit-sequence guards, RTT-adaptive overscan, image blobs, PKCE auth, portal
+// sandboxing and remote session rehydration.
+
+import "os"
+import "zlib"
+import "../host/plat_types"
+import "../host/arena"
+import "../host/uri"
+import "../host/links"
+import "../host/remote"
+import "../host/images"
+import "../host/auth"
+import "../client/lexui"
+import "../server/session" as sess
+
+fn fail(msg: str): never {
+    eprintln("spec06_features_headless FAIL: " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(label: &str, cond: bool) {
+    if !cond { fail("assert failed: " + label) }
+}
+
+fn assertEqStr(label: &str, got: &str, exp: &str) {
+    if got != exp { fail(label + ": expected '" + exp + "', got '" + got + "'") }
+}
+
+fn assertEqInt(label: &str, got: int, exp: int) {
+    if got != exp { fail(label + ": expected " + exp.toStr() + ", got " + got.toStr()) }
+}
+
+fn be32(out: mut &[]byte, v: int) {
+    append(out, byte((v >> 24) & 255))
+    append(out, byte((v >> 16) & 255))
+    append(out, byte((v >> 8) & 255))
+    append(out, byte(v & 255))
+}
+
+fn pngChunk(out: mut &[]byte, typ: &str, data: &[byte]) {
+    be32(out, len(data))
+    var payload: []byte = []
+    for i in 0..len(typ) { append(mut &payload, typ[i]) }
+    for i in 0..len(data) { append(mut &payload, data[i]) }
+    for i in 0..len(payload) { append(out, payload[i]) }
+    let crc = zlib.crc32(&strFromBytes(&payload))
+    be32(out, int(crc))
+}
+
+fn tinyPng(): []byte {
+    var out: []byte = [byte(137), byte(80), byte(78), byte(71), byte(13), byte(10), byte(26), byte(10)]
+    var ihdr: []byte = []
+    be32(mut &ihdr, 2); be32(mut &ihdr, 1)
+    append(mut &ihdr, byte(8)); append(mut &ihdr, byte(6))
+    append(mut &ihdr, byte(0)); append(mut &ihdr, byte(0)); append(mut &ihdr, byte(0))
+    pngChunk(mut &out, &"IHDR", &ihdr)
+    // One scanline: filter 0, then red and green RGBA pixels.
+    var raw: []byte = [byte(0), byte(255), byte(0), byte(0), byte(255), byte(0), byte(255), byte(0), byte(255)]
+    let comp = zlib.zlibCompress(&strFromBytes(&raw)).unwrap()
+    pngChunk(mut &out, &"IDAT", &strToBytes(&comp))
+    var none: []byte = []
+    pngChunk(mut &out, &"IEND", &none)
+    return out
+}
+
+fn qoi2x2(): []byte {
+    var q: []byte = [byte('q'), byte('o'), byte('i'), byte('f'),
+                     byte(0), byte(0), byte(0), byte(2), byte(0), byte(0), byte(0), byte(2),
+                     byte(4), byte(0)]
+    append(mut &q, byte(0xFF)); append(mut &q, byte(255)); append(mut &q, byte(0)); append(mut &q, byte(0)); append(mut &q, byte(255))
+    append(mut &q, byte(0xFF)); append(mut &q, byte(0)); append(mut &q, byte(255)); append(mut &q, byte(0)); append(mut &q, byte(255))
+    append(mut &q, byte(0xC0))
+    append(mut &q, byte(0xFF)); append(mut &q, byte(0)); append(mut &q, byte(0)); append(mut &q, byte(255)); append(mut &q, byte(255))
+    return q
+}
+
+fn main() {
+    // ── URI grammar and origins ─────────────────────────────────────────────
+    let remoteUri = uri.parse("lexui://clearing.corp.internal/corporate-actions/CA-2026-8841?tab=entitlements").unwrap()
+    assertTrue(&"remote kind", remoteUri.isRemote())
+    assertEqStr(&"authority", &remoteUri.originKey(), "clearing.corp.internal:443")
+    assertEqStr(&"route", &remoteUri.route(), "/corporate-actions/CA-2026-8841?tab=entitlements")
+    assertEqStr(&"query param", &uri.queryParam(&remoteUri, "tab").unwrap(), "entitlements")
+    assertEqStr(&"round trip", &remoteUri.toStr(),
+                "lexui://clearing.corp.internal/corporate-actions/CA-2026-8841?tab=entitlements")
+
+    let localUri = uri.parse("lexui:///run/user/1000/lexdb.sock/query?table=trades").unwrap()
+    assertTrue(&"local kind", localUri.isLocal())
+    assertEqStr(&"local socket", &localUri.socketPath, "/run/user/1000/lexdb.sock")
+    assertEqStr(&"local origin", &localUri.originKey(), "unix:/run/user/1000/lexdb.sock")
+    assertEqStr(&"local route", &localUri.route(), "/query?table=trades")
+    assertEqStr(&"local round trip", &localUri.toStr(),
+                "lexui:///run/user/1000/lexdb.sock/query?table=trades")
+    let unixPlus = uri.parse("lexui+unix://localhost:8443/ignored").isSome()
+    assertTrue(&"local requires .sock", !unixPlus)
+
+    let httpsUri = uri.parse("https://example.com/external?x=1").unwrap()
+    assertEqInt(&"https kind", httpsUri.kind, uri.KIND_HTTPS)
+    assertEqStr(&"https origin", &httpsUri.originKey(), "example.com:443")
+
+    let entity = uri.parse("entity:isin:US0378331005").unwrap()
+    assertTrue(&"entity kind", entity.isEntity())
+    assertEqStr(&"entity type", &entity.entityType, "isin")
+
+    assertEqStr(&"full link", &uri.fullUri("clearing.corp.internal:443", "/a?b=1"),
+                "lexui://clearing.corp.internal:443/a?b=1")
+    let same = uri.resolveRoute(&remoteUri, "/other?p=2")
+    assertEqStr(&"resolve same origin", &same.originKey(), "clearing.corp.internal:443")
+    assertEqStr(&"resolve route", &same.route(), "/other?p=2")
+
+    // ── Entity plumbing ─────────────────────────────────────────────────────
+    assertEqInt(&"isin handlers", len(links.entityHandlers("isin")), 2)
+    assertEqStr(&"default isin handler", &links.defaultEntityUri("isin", "US0378331005").unwrap(),
+                "lexui://secmaster.internal/isin/US0378331005")
+    assertTrue(&"unknown entity", links.defaultEntityUri("nope", "x").isNone())
+
+    // ── Per-origin policies and DLP isolation ───────────────────────────────
+    var a = arena.newArena()
+    assertTrue(&"local origin", !a.originRemote())
+    assertTrue(&"clipboard out default", a.policyEnabled(u32(arena.POLICY_CLIPBOARD_OUT)))
+    assertTrue(&"clipboard in default", a.policyEnabled(u32(arena.POLICY_CLIPBOARD_IN)))
+    assertTrue(&"capture protect off", !a.policyEnabled(u32(arena.POLICY_SCREEN_CAPTURE_PROTECT)))
+    assertTrue(&"file import off", !a.policyEnabled(u32(arena.POLICY_FILE_IMPORT)))
+
+    a.setOrigin("clearing.corp.internal:443", true, "7f9c2b10e4a8")
+    a.setPolicy(u32(arena.POLICY_CLIPBOARD_OUT), false)
+    a.setPolicy(u32(arena.POLICY_SCREEN_CAPTURE_PROTECT), true)
+    assertTrue(&"out disabled on A", !a.policyEnabled(u32(arena.POLICY_CLIPBOARD_OUT)))
+    a.setOrigin("settlements.corp.internal:443", true, "")
+    assertTrue(&"B out independent", a.policyEnabled(u32(arena.POLICY_CLIPBOARD_OUT)))
+    assertTrue(&"B capture independent", !a.policyEnabled(u32(arena.POLICY_SCREEN_CAPTURE_PROTECT)))
+    a.setOrigin("clearing.corp.internal:443", true, "")
+    assertTrue(&"A retains policy", !a.policyEnabled(u32(arena.POLICY_CLIPBOARD_OUT)))
+
+    // Origin-private clipboard still serves paste inside the same origin.
+    a.setOriginClip("wire instructions")
+    a.setOrigin("other:443", true, "")
+    assertEqStr(&"clip is per origin", &a.originClip(), "")
+    a.setOrigin("clearing.corp.internal:443", true, "")
+    assertEqStr(&"clip survives switch", &a.originClip(), "wire instructions")
+    assertEqStr(&"session id retained", &a.origins[a.activeOrigin].sessionId, "7f9c2b10e4a8")
+
+    // ── Routes and navigation ───────────────────────────────────────────────
+    a.pushRoute("/corporate-actions")
+    a.pushRoute("/corporate-actions/CA-2026-8841?tab=entitlements")
+    assertEqStr(&"current route", &a.currentRoute(), "/corporate-actions/CA-2026-8841?tab=entitlements")
+    assertEqStr(&"back", &a.navigateBack().unwrap(), "/corporate-actions")
+    assertEqStr(&"forward", &a.navigateForward().unwrap(), "/corporate-actions/CA-2026-8841?tab=entitlements")
+
+    // ── Edit sequence guard ─────────────────────────────────────────────────
+    let s0 = a.bumpEditSeq()
+    let s1 = a.bumpEditSeq()
+    assertEqInt(&"edit seq monotonic", s1, s0 + 1)
+    assertTrue(&"stale server echo", remote.staleAck(a.localEditSeq(), s0))
+    assertTrue(&"fresh server echo", !remote.staleAck(a.localEditSeq(), s1))
+    assertTrue(&"local ack zero", !remote.staleAck(0, 0))
+
+    // ── RTT-adaptive overscan ───────────────────────────────────────────────
+    assertEqInt(&"local overscan", remote.overscanRows(false, 0), 20)
+    assertEqInt(&"wan floor", remote.overscanRows(true, 0), 40)
+    assertEqInt(&"wan scaled", remote.overscanRows(true, 200), 240)
+    assertEqInt(&"wan cap", remote.overscanRows(true, 5000), 250)
+    a.noteSrtt(100)
+    a.noteSrtt(200)
+    assertEqInt(&"srtt smoothed", a.originSrtt(), 112)
+    assertTrue(&"backoff grows", remote.backoffMs(3) > remote.backoffMs(1))
+    assertTrue(&"session id shape", remote.validSessionId(&remote.newSessionId(u64(1234), 9, u64(5))))
+
+    // ── Image blobs ─────────────────────────────────────────────────────────
+    let qim = images.decodeQoi(&qoi2x2()).unwrap()
+    assertEqInt(&"qoi w", qim.w, 2)
+    assertEqInt(&"qoi h", qim.h, 2)
+    assertEqInt(&"qoi pixels", len(qim.px), 16)
+    assertEqInt(&"qoi red", int(qim.px[0]), 255)
+    let pngBytes = tinyPng()
+    let pngOpt = images.decodePng(&pngBytes)
+    assertTrue(&"png decodes", pngOpt.isSome())
+    let pim = pngOpt.unwrap()
+    assertEqInt(&"png w", pim.w, 2)
+    assertEqInt(&"png green", int(pim.px[5]), 255)
+    assertTrue(&"bad png rejected", images.decodePng(&[1, 2, 3]).isNone())
+    assertTrue(&"lz4 rejected", images.decode(images.FMT_LZ4_RGBA, &qoi2x2()).isNone())
+
+    // ── Links, spans and portal sandboxing ──────────────────────────────────
+    var root = a.mount(u32(1), u32(0), u32(0), arena.KIND_BOX, 0, 0, u32(0), 0,
+                       arena.axisGrow(1), arena.axisGrow(1))
+    let pane = a.mount(u32(2), u32(1), u32(0), arena.KIND_BOX, 0, 0, u32(0), 0,
+                       arena.axisGrow(1), arena.axisGrow(1))
+    a.defineLink(1, arena.LINK_ROUTE, "/corporate-actions", "", "")
+    a.defineLink(2, arena.LINK_EXTERNAL, "https://example.com", "", "")
+    a.defineLink(3, arena.LINK_ENTITY, "entity:isin:US0378331005", "isin", "US0378331005")
+    assertEqStr(&"route link target", &links.clickTarget(&a, 1).unwrap(), "/corporate-actions")
+    assertEqStr(&"entity link target", &links.clickTarget(&a, 3).unwrap(),
+                "lexui://secmaster.internal/isin/US0378331005")
+    assertTrue(&"unknown link", links.clickTarget(&a, 9).isNone())
+    let span = arena.makeLinkSpan(9, 0, u32(0), 3)
+    assertEqInt(&"span link id", span.spanLinkId(), 3)
+    assertEqInt(&"client span link bits", lexui.spanLink(3), 3 << 8)
+
+    a.mountPortal(pane, "lexui://settlements.corp.internal/trade?id=1", "settlements.corp.internal:443")
+    a.markSandbox(pane)
+    a.portalStatus(pane, arena.PORTAL_FORBIDDEN, "403 Forbidden")
+    let pf = a.portalFor(pane).unwrap()
+    assertEqInt(&"portal status", pf.status, arena.PORTAL_FORBIDDEN)
+    assertEqStr(&"portal origin", &pf.origin, "settlements.corp.internal:443")
+    let paneIdx = a.lookup(pane)
+    assertTrue(&"portal clip sandbox",
+               (a.nodes[int(paneIdx)].flags() & arena.NF_CLIP_CHILDREN) != 0)
+    assertTrue(&"portal layout boundary",
+               (a.nodes[int(paneIdx)].flags() & arena.NF_LAYOUT_BOUNDARY) != 0)
+
+    // ── OIDC PKCE, callbacks and the vault seam ─────────────────────────────
+    let verifier = auth.pkceVerifier(&[9, 8, 7, 6])
+    assertEqInt(&"pkce verifier length", len(verifier), 43)
+    assertEqStr(&"pkce challenge stable", &auth.pkceChallenge(&verifier),
+                &auth.pkceChallenge(&verifier))
+    let cb = auth.parseCallback("/callback?code=abc%2Fdef&state=st-1")
+    assertEqStr(&"callback code", &cb.code, "abc/def")
+    assertEqStr(&"callback state", &cb.state, "st-1")
+    assertTrue(&"refresh window", auth.needsRefresh(100000, 100000 - 60000))
+    assertTrue(&"not expired", !auth.expired(100000, 90000))
+    var vault = auth.newVault()
+    vault.put("clearing.corp.internal:443", "refresh-token")
+    assertEqStr(&"vault get", &vault.get("clearing.corp.internal:443").unwrap(), "refresh-token")
+    vault.del("clearing.corp.internal:443")
+    assertTrue(&"vault del", vault.get("clearing.corp.internal:443").isNone())
+
+    // ── Server-side sessions: capability by render and rehydration ──────────
+    var ss = sess.newSessionStore()
+    let sid = ss.create("clearing.corp.internal:443", "alice", u32(arena.POLICY_CLIPBOARD_OUT), 1000, u64(77))
+    ss.noteRendered(&sid, &a)
+    assertTrue(&"mounted widget dispatch", ss.canDispatch(&sid, u32(2)))
+    assertTrue(&"unmounted widget rejected", !ss.canDispatch(&sid, u32(99)))
+    assertTrue(&"unknown session rejected", !ss.canDispatch("deadbeef", u32(2)))
+    ss.setSnapshot(&sid, &[byte(1), byte(2), byte(3)])
+    let resumed = ss.resume(&sid, "clearing.corp.internal:443", "alice", 2000).unwrap()
+    assertEqInt(&"resume snapshot", len(resumed.snapshot), 3)
+    assertTrue(&"resume wrong principal",
+               ss.resume(&sid, "clearing.corp.internal:443", "mallory", 2000).isNone())
+    assertTrue(&"resume within grace",
+               ss.resume(&sid, "clearing.corp.internal:443", "alice", 800000).isSome())
+    assertEqInt(&"expire stale", ss.expire(2000000), 1)
+    assertEqInt(&"store empty", ss.count(), 0)
+
+    // Rehydration clears the retained frame so the next commit is a full
+    // Mount batch; covered by lexui.Ui.resetRetained in the client.
+    println("spec06_features_headless OK: URI + origins + links + DLP + edit_seq + overscan + images + session")
+}

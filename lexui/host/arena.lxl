@@ -3,6 +3,7 @@
 // and O(1) NF_LAYOUT_BOUNDARY dirty-root invalidation.
 
 import "math"
+import "./remote"
 import "./themes"
 
 pub const NULL_IDX: u32 = 0xFFFFFFFF
@@ -45,8 +46,19 @@ pub const NF_EXT_DROP_TARGET = 4
 pub const NF_EXT_SELECTABLE = 8
 
 // Policy flags (SetPolicy)
-pub const POLICY_FILE_IMPORT = 1
-pub const POLICY_CLIPBOARD_OUT = 2
+pub const POLICY_CLIPBOARD_OUT = 1
+pub const POLICY_CLIPBOARD_IN = 2
+pub const POLICY_SCREEN_CAPTURE_PROTECT = 4
+pub const POLICY_FILE_IMPORT = 8
+
+pub const LINK_ROUTE = 0
+pub const LINK_EXTERNAL = 1
+pub const LINK_ENTITY = 2
+
+pub const PORTAL_CONNECTING = 0
+pub const PORTAL_READY = 1
+pub const PORTAL_FORBIDDEN = 2
+pub const PORTAL_FAILED = 3
 
 // Canvas flags & command opcodes
 pub const CF_SCALE_TO_BOX = 1
@@ -322,7 +334,27 @@ pub fn (s: TextSpan) spanLen(): int {
 }
 
 pub fn (s: TextSpan) spanFontFlags(): int {
-    return int((s.word0 >> 24) & u32(0xFF))
+    return int((s.word0 >> 24) & u32(0xFF)) & 3
+}
+
+// Bits 2..7 of the span font flags carry a DefineLink link id (1..63), so the
+// 8-byte TextSpan wire record is unchanged.
+pub fn (s: TextSpan) spanLinkId(): int {
+    return int((s.word0 >> 26) & u32(0x3F))
+}
+
+pub fn makeLinkSpan(byteLen: int, fontFlags: int, fgRgba: u32, linkId: int): TextSpan {
+    let w0 = u32((max(0, byteLen) & 0xFFFFFF) | ((fontFlags & 3) << 24) | ((linkId & 0x3F) << 26))
+    return TextSpan{word0: w0, fgRgba: fgRgba}
+}
+
+pub type LinkHit = value record {
+    pub linkId: int
+    pub nodeId: u32
+    pub x: int
+    pub y: int
+    pub w: int
+    pub h: int
 }
 
 pub type WrapLine = value record {
@@ -405,6 +437,45 @@ pub type CanvasPayload = record {
     pub lastHoverReportNs: int
 }
 
+pub type OriginState = record {
+    pub authority: str
+    pub sessionId: str
+    pub policy: u32
+    pub remote: bool
+    pub srttMs: int
+    pub editLocal: int
+    pub editAck: int
+    pub route: str
+    pub routeHistory: []str
+    pub routeIndex: int
+    pub clip: str
+}
+
+pub type LinkDef = record {
+    pub linkId: int
+    pub kind: int
+    pub target: str
+    pub entityType: str
+    pub entityValue: str
+}
+
+pub type PortalDef = record {
+    pub containerId: u32
+    pub uri: str
+    pub origin: str
+    pub status: int
+    pub detail: str
+}
+
+pub fn newOrigin(authority: &str, remote: bool): OriginState {
+    var hist: []str = []
+    return OriginState{
+        authority: authority.clone(), sessionId: "", policy: u32(POLICY_CLIPBOARD_OUT | POLICY_CLIPBOARD_IN),
+        remote: remote, srttMs: 0, editLocal: 0, editAck: 0, route: "/",
+        routeHistory: hist, routeIndex: -1, clip: ""
+    }
+}
+
 pub type VectorIconDef = record {
     pub codepoint: int
     pub viewBoxSize: int
@@ -480,7 +551,10 @@ pub type NodeArena = record {
     pub extFlags: []u32
     pub vectorIcons: FastMap[int, VectorIconDef]
     pub keyBindings: FastMap[int, []KeyBindingEntry]
-    pub policyFlags: u32
+    pub origins: []OriginState
+    pub activeOrigin: int
+    pub links: []LinkDef
+    pub portals: []PortalDef
     pub drag: DragState
     pub textSel: TextSelState
     pub animCacheDirty: bool
@@ -581,7 +655,10 @@ pub fn newArena(): NodeArena {
         extFlags: [],
         vectorIcons: newFastMap[int, VectorIconDef](),
         keyBindings: newFastMap[int, []KeyBindingEntry](),
-        policyFlags: u32(POLICY_CLIPBOARD_OUT),
+        origins: [newOrigin("local", false)],
+        activeOrigin: 0,
+        links: [],
+        portals: [],
         drag: DragState{
             active: false, pendingId: u32(0), srcId: u32(0), winId: 0,
             startXPt: 0.0f, startYPt: 0.0f, curXPt: 0.0f, curYPt: 0.0f,
@@ -1431,13 +1508,194 @@ pub fn (a: mut &NodeArena) patchExtFlags(widgetId: u32, andMask: u32, orMask: u3
     a.animCacheDirty = true
 }
 
+// Policies and credentials are per origin, never global.
 pub fn (a: &NodeArena) policyEnabled(policy: u32): bool {
-    return (a.policyFlags & policy) != u32(0)
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return false }
+    return (a.origins[a.activeOrigin].policy & policy) != u32(0)
 }
 
 pub fn (a: mut &NodeArena) setPolicy(policy: u32, on: bool) {
-    if on { a.policyFlags = a.policyFlags | policy }
-    else { a.policyFlags = a.policyFlags & ~policy }
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return }
+    let cur = a.origins[a.activeOrigin].policy
+    if on { a.origins[a.activeOrigin].policy = cur | policy }
+    else { a.origins[a.activeOrigin].policy = cur & ~policy }
+}
+
+pub fn (a: &NodeArena) originKey(): str {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return "" }
+    return a.origins[a.activeOrigin].authority.clone()
+}
+
+pub fn (a: &NodeArena) originRemote(): bool {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return false }
+    return a.origins[a.activeOrigin].remote
+}
+
+pub fn (a: &NodeArena) originSrtt(): int {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return 0 }
+    return a.origins[a.activeOrigin].srttMs
+}
+
+pub fn (a: mut &NodeArena) setOrigin(authority: &str, remote: bool, sessionId: &str) {
+    var found = -1
+    for i in 0..len(a.origins) {
+        if a.origins[i].authority == authority { found = i; break }
+    }
+    if found < 0 {
+        append(mut &a.origins, newOrigin(authority, remote))
+    }
+    a.activeOrigin = if found < 0 { len(a.origins) - 1 } else { found }
+    a.origins[a.activeOrigin].remote = remote
+    if len(sessionId) > 0 { a.origins[a.activeOrigin].sessionId = sessionId.clone() }
+}
+
+pub fn (a: &NodeArena) localEditSeq(): int {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return 0 }
+    return a.origins[a.activeOrigin].editLocal
+}
+
+pub fn (a: mut &NodeArena) bumpEditSeq(): int {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return 0 }
+    let s = (a.origins[a.activeOrigin].editLocal + 1) & 0xFFFF
+    a.origins[a.activeOrigin].editLocal = s
+    return s
+}
+
+pub fn (a: mut &NodeArena) noteSrtt(sampleMs: int) {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return }
+    a.origins[a.activeOrigin].srttMs = remote.smoothRtt(a.origins[a.activeOrigin].srttMs, sampleMs)
+}
+
+pub fn (a: mut &NodeArena) noteEditAck(ack: int) {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return }
+    a.origins[a.activeOrigin].editAck = ack & 0xFFFF
+}
+
+// Origin-private clipboard: when CLIPBOARD_OUT is restricted, copies stay
+// here and paste from the same origin still works.
+pub fn (a: mut &NodeArena) setOriginClip(text: &str) {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return }
+    a.origins[a.activeOrigin].clip = text.clone()
+}
+
+pub fn (a: &NodeArena) originClip(): str {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return "" }
+    return a.origins[a.activeOrigin].clip.clone()
+}
+
+pub fn (a: &NodeArena) currentRoute(): str {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return "/" }
+    return a.origins[a.activeOrigin].route.clone()
+}
+
+pub fn (a: mut &NodeArena) pushRoute(route: &str) {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return }
+    let ai = a.activeOrigin
+    let cur = a.origins[ai].routeIndex
+    if cur >= 0 && cur < len(a.origins[ai].routeHistory) && a.origins[ai].routeHistory[cur] == route {
+        return
+    }
+    var keep: []str = []
+    var i = 0
+    while i <= cur && i < len(a.origins[ai].routeHistory) {
+        append(mut &keep, a.origins[ai].routeHistory[i].clone())
+        i += 1
+    }
+    append(mut &keep, route.clone())
+    let newIndex = len(keep) - 1
+    a.origins[a.activeOrigin].routeHistory = keep
+    a.origins[a.activeOrigin].routeIndex = newIndex
+    a.origins[a.activeOrigin].route = route.clone()
+}
+
+pub fn (a: mut &NodeArena) navigateBack(): Option[str] {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return None }
+    let ai = a.activeOrigin
+    if a.origins[ai].routeIndex <= 0 { return None }
+    let idx = a.origins[ai].routeIndex - 1
+    let target = a.origins[ai].routeHistory[idx].clone()
+    a.origins[a.activeOrigin].routeIndex = idx
+    a.origins[a.activeOrigin].route = target.clone()
+    return Some(target)
+}
+
+pub fn (a: mut &NodeArena) navigateForward(): Option[str] {
+    if a.activeOrigin < 0 || a.activeOrigin >= len(a.origins) { return None }
+    let ai = a.activeOrigin
+    if a.origins[ai].routeIndex + 1 >= len(a.origins[ai].routeHistory) { return None }
+    let idx = a.origins[ai].routeIndex + 1
+    let target = a.origins[ai].routeHistory[idx].clone()
+    a.origins[a.activeOrigin].routeIndex = idx
+    a.origins[a.activeOrigin].route = target.clone()
+    return Some(target)
+}
+
+pub fn (a: mut &NodeArena) defineLink(linkId: int, kind: int, target: &str,
+                                     entityType: &str, entityValue: &str) {
+    if linkId <= 0 || linkId > 63 { return }
+    for i in 0..len(a.links) {
+        if a.links[i].linkId == linkId {
+            a.links[i] = LinkDef{linkId: linkId, kind: kind, target: target.clone(),
+                                 entityType: entityType.clone(), entityValue: entityValue.clone()}
+            return
+        }
+    }
+    append(mut &a.links, LinkDef{linkId: linkId, kind: kind, target: target.clone(),
+                                 entityType: entityType.clone(), entityValue: entityValue.clone()})
+}
+
+pub fn (a: &NodeArena) linkById(linkId: int): Option[LinkDef] {
+    for i in 0..len(a.links) {
+        if a.links[i].linkId == linkId {
+            return Some(LinkDef{linkId: a.links[i].linkId, kind: a.links[i].kind,
+                                target: a.links[i].target.clone(), entityType: a.links[i].entityType.clone(),
+                                entityValue: a.links[i].entityValue.clone()})
+        }
+    }
+    return None
+}
+
+pub fn (a: mut &NodeArena) mountPortal(containerId: u32, uri: &str, origin: &str) {
+    for i in 0..len(a.portals) {
+        if a.portals[i].containerId == containerId {
+            a.portals[i].uri = uri.clone()
+            a.portals[i].origin = origin.clone()
+            a.portals[i].status = PORTAL_CONNECTING
+            a.portals[i].detail = "authenticating"
+            return
+        }
+    }
+    append(mut &a.portals, PortalDef{containerId: containerId, uri: uri.clone(), origin: origin.clone(),
+                                     status: PORTAL_CONNECTING, detail: "authenticating"})
+}
+
+pub fn (a: mut &NodeArena) portalStatus(containerId: u32, status: int, detail: &str) {
+    for i in 0..len(a.portals) {
+        if a.portals[i].containerId == containerId {
+            a.portals[i].status = status
+            a.portals[i].detail = detail.clone()
+            return
+        }
+    }
+}
+
+// A mounted portal container is an enforced layout and clip sandbox.
+pub fn (a: mut &NodeArena) markSandbox(widgetId: u32) {
+    let idx = a.lookup(widgetId)
+    if idx == NULL_IDX { return }
+    let f = a.nodes[int(idx)].flags()
+    a.nodes[int(idx)].setFlags(f | NF_LAYOUT_BOUNDARY | NF_CLIP_CHILDREN)
+}
+
+pub fn (a: &NodeArena) portalFor(containerId: u32): Option[PortalDef] {
+    for i in 0..len(a.portals) {
+        if a.portals[i].containerId == containerId {
+            return Some(PortalDef{containerId: containerId, uri: a.portals[i].uri.clone(),
+                                  origin: a.portals[i].origin.clone(), status: a.portals[i].status,
+                                  detail: a.portals[i].detail.clone()})
+        }
+    }
+    return None
 }
 
 pub fn (a: mut &NodeArena) defineVectorIcon(codepoint: int, viewBoxSize: int, cmds: &[byte]) {

@@ -29,4 +29,5 @@ mkdir -p lexui/out
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/htop_ui_headless.lxl -O -o lexui/out/htop_ui_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/lxa_ui_headless.lxl -O -o lexui/out/lxa_ui_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec07_features_headless.lxl -O -o lexui/out/spec07_features_headless
+./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec06_features_headless.lxl -O -o lexui/out/spec06_features_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/tests/phase3_win64_smoke.lxl --target win64 -O -o lexui/out/phase3_win64_smoke.exe

@@ -12,6 +12,9 @@ import "lexterm_config"
 import "lexterm_font"
 import "lexterm_notify"
 import "lexterm_vt"
+import "net"
+import "fs"
+import "proc"
 import "platform"
 import "vk_backend"
 import "./arena"
@@ -22,6 +25,9 @@ import "./plat_types"
 import "./protocol_host"
 import "./protocol_wire"
 import "./themes"
+import "./uri"
+import "./links"
+import "./remote"
 import "./vk_quads"
 import "./widgets"
 
@@ -499,6 +505,38 @@ fn winRootIdForEvent(st: &HostState, evWinId: int): u32 {
     return st.proto.appRootId
 }
 
+// A clicked DefineLink: same-origin routes steer in place, external URLs go to
+// the OS browser, and entity URNs expand through the plumber's default handler.
+fn handleLinkClick(st: mut &HostState, host: mut &platform.PlatHost, linkId: int) {
+    match st.ar.linkById(linkId) {
+        Some(l) {
+            if l.kind == arena.LINK_EXTERNAL {
+                let _ok = platform.plat_open_url(host, &l.target)
+                return
+            }
+            var target = l.target.clone()
+            if l.kind == arena.LINK_ENTITY {
+                match links.defaultEntityUri(&l.entityType, &l.entityValue) {
+                    Some(u) { target = u }
+                    None { return }
+                }
+            }
+            if len(target) == 0 { return }
+            match uri.parse(&target) {
+                Some(u) {
+                    if !u.isEntity() && u.originKey() == st.ar.originKey() {
+                        st.ar.pushRoute(&u.route())
+                    }
+                }
+                None {}
+            }
+            protocol_host.sendNavigateUpOp(mut &st.proto, host, 0, &target)
+            st.hoverUri = target.clone()
+        }
+        None {}
+    }
+}
+
 fn winScaleForEvent(st: &HostState, evWinId: int): float {
     if evWinId > 0 {
         let wi = protocol_host.findWindowIdx(&st.proto, evWinId)
@@ -562,6 +600,50 @@ fn onModalResize(m: plat_types.SurfaceMetrics) {
     })
 }
 
+fn defaultControlSocket(): str {
+    let env = os.envOr("LEXUI_CONTROL_SOCKET", "")
+    if len(env) > 0 { return env }
+    var base = os.envOr("XDG_RUNTIME_DIR", "")
+    if len(base) == 0 { base = "/tmp" }
+    return base + "/lexui-host.ctl"
+}
+
+// A lexui:// click (email, Teams, OSC 8, browser) is forwarded to the local
+// single-instance control socket, which steers the matching live session.
+fn forwardOpenUri(target: &str): bool {
+    match net.connectUnixFor(&defaultControlSocket(), 300) {
+        Ok(c) {
+            var ww = protocol_wire.newWireWriter()
+            ww.opOpenUri(target)
+            let frame = ww.finishFrame()
+            let _w = c.write(&frame)
+            return true
+        }
+        Err(_) { return false }
+    }
+}
+
+fn registerLexuiScheme(): bool {
+    let home = os.envOr("HOME", "")
+    var base = os.envOr("XDG_DATA_HOME", "")
+    if len(base) == 0 { base = home + "/.local/share" }
+    let dir = base + "/applications"
+    let _mk = fs.mkdirAll(&dir)
+    var exe = "lexui-host"
+    match fs.readlink(&"/proc/self/exe") {
+        Ok(p) { exe = p }
+        Err(_) {}
+    }
+    let line = "[Desktop Entry]\nType=Application\nName=LexUI\nExec=" + exe +
+               " --open-uri %u\nMimeType=x-scheme-handler/lexui;\nNoDisplay=true\n"
+    let _wr = fs.writeAtomic(&(dir + "/lexui-uri.desktop"), &line)
+    var c = proc.command("xdg-mime", ["default", "lexui-uri.desktop", "x-scheme-handler/lexui"])
+    match proc.output(&c) {
+        Ok(_) { return true }
+        Err(_) { return false }
+    }
+}
+
 fn main() {
     let argv = os.argv()
     var fontPx = 0
@@ -577,6 +659,11 @@ fn main() {
     var headlessFlag = false
     var socketPath = os.envOr("LEXUI_SOCKET", "")
     var controlSocket = ""
+    var originArg = ""
+    var sessionArg = ""
+    var srttMs = 0
+    var openUri = ""
+    var registerScheme = false
     let envTheme = os.envOr("LEXUI_THEME", "")
     var themeOverride = if len(envTheme) > 0 && envTheme != "auto" { themes.parseThemeArg(&envTheme) } else { -1 }
 
@@ -624,6 +711,21 @@ fn main() {
         } else if a == "--control-socket" && i + 1 < len(argv) {
             controlSocket = argv[i + 1].clone()
             i += 2
+        } else if a == "--origin" && i + 1 < len(argv) {
+            originArg = argv[i + 1].clone()
+            i += 2
+        } else if a == "--session-id" && i + 1 < len(argv) {
+            sessionArg = argv[i + 1].clone()
+            i += 2
+        } else if a == "--srtt-ms" && i + 1 < len(argv) {
+            srttMs = strings.parseInt(argv[i + 1]).unwrapOr(0)
+            i += 2
+        } else if a == "--open-uri" && i + 1 < len(argv) {
+            openUri = argv[i + 1].clone()
+            i += 2
+        } else if a == "--register-scheme" {
+            registerScheme = true
+            i += 1
         } else if a == "--x11" {
             let _env = os.setEnv("SDL_VIDEODRIVER", "x11")
             i += 1
@@ -666,14 +768,28 @@ fn main() {
     }
     if len(runArgs) == 0 && len(cfg.shellArgs) > 0 { runArgs = cfg.shellArgs.clone() }
 
+    if registerScheme {
+        if registerLexuiScheme() {
+            println("lexui:// registered with the desktop (x-scheme-handler/lexui)")
+            os.quit(0)
+        }
+        eprintln("lexui-host: could not register lexui://")
+        os.quit(1)
+    }
+    if len(openUri) > 0 {
+        if forwardOpenUri(&openUri) { os.quit(0) }
+        eprintln("lexui-host: no running lexui-host control socket for " + openUri)
+        os.quit(1)
+    }
+
     let waitSockets = len(socketPath) > 0 || len(controlSocket) > 0
     let wcfg = plat_types.WindowConfig{
         title: "lexterm",
         widthPt: 960,
         heightPt: 640,
         appId: "lexui-host",
-        socketPath: socketPath,
-        controlSocket: controlSocket,
+        socketPath: socketPath.clone(),
+        controlSocket: controlSocket.clone(),
         headless: headlessFlag
     }
     var initRes = match platform.plat_init(wcfg) {
@@ -802,6 +918,15 @@ fn main() {
         themeOverride: themeOverride,
         themeUserLocked: false
     }]
+
+    gHostStates.with(fn(arr0: mut &[]HostState) {
+        if len(arr0) > 0 {
+            let st0 = mut &arr0[0]
+            st0.proto.localSocket = socketPath.clone()
+            if len(originArg) > 0 { st0.ar.setOrigin(&originArg, true, &sessionArg) }
+            if srttMs > 0 { st0.ar.noteSrtt(srttMs) }
+        }
+    })
 
     while true {
         var keepGoing = true
@@ -1286,7 +1411,9 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                     let txt = ffi.bytes(tmpm.ptr(), n)
                     if widgets.handleInputText(mut &st.ar, st.ar.focusedWidgetId, &txt) {
                         let fullTxt = widgets.getInputText(&st.ar, st.ar.focusedWidgetId)
-                        protocol_host.sendInputChangedUpOp(mut &st.proto, host, st.ar.focusedWidgetId, false, &fullTxt)
+                        let iseq = if st.ar.originRemote() { st.ar.bumpEditSeq() } else { 0 }
+                        protocol_host.sendInputChangedSeqUpOp(mut &st.proto, host, st.ar.focusedWidgetId,
+                                                              false, &fullTxt, iseq)
                         st.needLayout = true
                         st.dirty = true
                         st.needImmediate = true
@@ -1339,6 +1466,23 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                     continue
                 }
                 let hoverRoot = winRootIdForEvent(st, evWid)
+                if hoverRoot != u32(0) && len(st.fsArr) > 0 {
+                    match vk_quads.linkSpanAt(&st.ar, mut &st.fb, mut &st.fsArr[0], evScale, xPt, yPt) {
+                        Some(lh) {
+                            match st.ar.linkById(lh.linkId) {
+                                Some(l) {
+                                    if st.hoverUri != l.target {
+                                        st.hoverUri = l.target.clone()
+                                        st.dirty = true
+                                    }
+                                    platform.plat_set_cursor(host, u32(evWid), plat_types.CursorShape.Pointer)
+                                }
+                                None {}
+                            }
+                        }
+                        None {}
+                    }
+                }
                 if hoverRoot != u32(0) {
                     let hoverRootIdx = st.ar.lookup(hoverRoot)
                     let cvWid = widgets.canvasAt(&st.ar, hoverRootIdx, xPt, yPt)
@@ -1360,7 +1504,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                     match widgets.dragScrollThumbTo(mut &st.ar, st.draggingScrollId, yPt, st.draggingScrollGrabOffY) {
                         Some(rng) {
                             let arr: []widgets.ScrollRangeEvent = [rng]
-                            protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &arr)
+                            protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &st.ar, &arr)
                         }
                         None {}
                     }
@@ -1509,7 +1653,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                                     match widgets.dragScrollThumbTo(mut &st.ar, sbHit.scrollId, yPt, sbHit.grabOffY) {
                                         Some(rng) {
                                             let arr: []widgets.ScrollRangeEvent = [rng]
-                                            protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &arr)
+                                            protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &st.ar, &arr)
                                         }
                                         None {}
                                     }
@@ -1533,6 +1677,17 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                             }
                             None {}
                         }
+                    }
+                }
+                if down && button == 1 && evRootId != u32(0) && len(st.fsArr) > 0 {
+                    match vk_quads.linkSpanAt(&st.ar, mut &st.fb, mut &st.fsArr[0], evScale, xPt, yPt) {
+                        Some(lh) {
+                            handleLinkClick(mut &st, host, lh.linkId)
+                            st.dirty = true
+                            st.needImmediate = true
+                            continue
+                        }
+                        None {}
                     }
                 }
                 if down && button == 1 && evRootId != u32(0) {
@@ -1667,7 +1822,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                         match widgets.scrollByPt(mut &st.ar, scId, dyPt) {
                             Some(rng) {
                                 let arr: []widgets.ScrollRangeEvent = [rng]
-                                protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &arr)
+                                protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &st.ar, &arr)
                             }
                             None {}
                         }
@@ -1739,6 +1894,17 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                             continue
                         }
                     }
+                    // Ctrl+L copies the address-bar link for this origin/route.
+                    if action != 3 && (mods & 0xC0) != 0 && key == 108 && st.proto.appRootId != u32(0) {
+                        let share = uri.fullUri(&st.ar.originKey(), &st.ar.currentRoute())
+                        st.ar.setOriginClip(&share)
+                        if st.ar.policyEnabled(u32(arena.POLICY_CLIPBOARD_OUT)) {
+                            platform.plat_clipboard_set(host, &share, false)
+                        }
+                        st.dirty = true
+                        st.needImmediate = true
+                        continue
+                    }
                     // Window-local shortcuts: modal trap scopes, focused ancestor
                     // scopes, then globals. Never a remote decision.
                     if action != 3 {
@@ -1784,7 +1950,9 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                                 if ik.changed { st.needLayout = true }
                                 if ik.changed || ik.committed {
                                     let txt = widgets.getInputText(&st.ar, st.ar.focusedWidgetId)
-                                    protocol_host.sendInputChangedUpOp(mut &st.proto, host, st.ar.focusedWidgetId, ik.committed, &txt)
+                                    let iseq = if st.ar.originRemote() { st.ar.bumpEditSeq() } else { 0 }
+                                    protocol_host.sendInputChangedSeqUpOp(mut &st.proto, host, st.ar.focusedWidgetId,
+                                                                          ik.committed, &txt, iseq)
                                 }
                                 widgets.updateImeRectForFocused(&st.ar, host, evScale)
                                 st.dirty = true
@@ -1798,7 +1966,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                             match sk.range {
                                 Some(rng) {
                                     let arr: []widgets.ScrollRangeEvent = [rng]
-                                    protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &arr)
+                                    protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &st.ar, &arr)
                                 }
                                 None {}
                             }
@@ -1989,7 +2157,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
             let _wls = layout_clay.runLayoutForRoot(mut &st.ar, st.ar.lookup(wRootId),
                                                     float(wm.widthPt), float(wm.heightPt), wTm)
             let wvrs = widgets.collectVirtualRangeUpdates(mut &st.ar, st.ar.lookup(wRootId))
-            if len(wvrs) > 0 { protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &wvrs) }
+            if len(wvrs) > 0 { protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &st.ar, &wvrs) }
         }
         if len(st.ar.dirtyRoots) > 0 {
             let _lsRem = layout_clay.runLayout(mut &st.ar, float(st.winWPt), float(st.winHPt), curTm)
@@ -2000,7 +2168,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
             syncEmbeddedTermGridsRec(host, &st.ar, st.ar.lookup(st.proto.appRootId),
                                      mut &st.grids, st.scale, st.padPx, st.cellW, st.cellH)
             let vrs = widgets.collectVirtualRangeUpdates(mut &st.ar, st.ar.lookup(st.proto.appRootId))
-            if len(vrs) > 0 { protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &vrs) }
+            if len(vrs) > 0 { protocol_host.sendVirtualRangeUpOps(mut &st.proto, host, &st.ar, &vrs) }
         }
     }
 

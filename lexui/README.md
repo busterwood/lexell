@@ -24,6 +24,28 @@ Spec 07 surface in this tree:
 
 `./lexui/out/spec07_features_headless` covers the whole surface end to end.
 
+Spec 06 adds the remote/enterprise surface:
+
+- **`lexui://` deep links and routing** — `host/uri.lxl` parses remote, local
+  (`lexui:///path.sock/route`), `https://` and `entity:` URIs; `SetRoute` /
+  `Navigate`, route history, Ctrl+L link copy, and an `OpenUri` control op.
+  `lexui-host --register-scheme` installs the Linux `x-scheme-handler/lexui`
+  handler; `--open-uri URI` forwards to the single-instance control socket.
+- **Origin isolation and DLP** — policies, credentials and clipboard rings are
+  keyed by origin (`host:port` or `unix:path`). Clipboard-out can be blocked
+  without breaking same-origin paste; clipboard-in gates endpoint paste;
+  Win64 adds capture protection.
+- **In-band auth** — `host/auth.lxl` builds OIDC PKCE requests and validates the
+  loopback callback; `Up.AuthRefresh` and `Down.StepUpAuth` complete in-band.
+- **WAN behaviour** — QOI/PNG image blobs, `edit_seq`/`ack_edit_seq` cursor
+  guard, RTT-adaptive virtual-range overscan (`host/remote.lxl`), and
+  `server/session.lxl` capability-by-render validation with 15-minute resume.
+- **Federation** — `DefineLink` span ids, entity URNs with default handlers,
+  and `MountPortal` sandboxing with a native failure card. The HTTP/3 client
+  and child-stream transport are not linked yet; see spec 06 section 8.
+
+`./lexui/out/spec06_features_headless` covers the new primitives end to end.
+
 On Linux, install `lexui-host` alongside the app executables or somewhere on `PATH`. Then run `lexui_htop` or `lexui_lxa` directly. From a source build:
 
 ```sh

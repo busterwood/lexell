@@ -40,6 +40,36 @@ pub type InputEvent = value record {
     pub id: u32
     pub committed: bool
     pub text: str
+    pub editSeq: int
+}
+
+pub type AuthEvent = value record {
+    pub reqId: u32
+    pub token: str
+}
+
+pub type NavEvent = value record {
+    pub navKind: int
+    pub target: str
+}
+
+pub type LinkReq = value record {
+    pub linkId: int
+    pub target: str
+}
+
+pub type PortalReq = value record {
+    pub containerId: u32
+    pub flags: int
+    pub uri: str
+}
+
+pub type ImageBlobReq = value record {
+    pub id: u32
+    pub fmt: int
+    pub wPx: int
+    pub hPx: int
+    pub data: []byte
 }
 
 pub type DismissEvent = value record {
@@ -117,6 +147,10 @@ pub type ClientSpan = record {
     pub fgRgba: u32
     pub fontFlags: int
 }
+
+// Encode a DefineLink id in the span's font flags (bits 8..13); the text wire
+// record stays 8 bytes because the builder packs it into the span word.
+pub fn spanLink(linkId: int): int { return (linkId & 0x3F) << 8 }
 
 pub type ClientNode = record {
     pub id: u32
@@ -271,6 +305,15 @@ pub type Ui = record {
     pub pendingPolicies: []PolicyReq
     pub pendingClipboard: []ClipReq
     pub pendingKeyBinds: []KeyBindReq
+    pub pendingRoutes: []str
+    pub pendingLinks: []LinkReq
+    pub pendingPortals: []PortalReq
+    pub pendingImageBlobs: []ImageBlobReq
+    pub isRemote: bool
+    pub origin: str
+    pub ackEditSeq: int
+    pub authEvents: []AuthEvent
+    pub navigateEvents: []NavEvent
     pub pendingTitleSet: bool
     pub pendingTitle: str
 
@@ -330,6 +373,15 @@ fn emptyUi(): Ui {
         pendingPolicies: [],
         pendingClipboard: [],
         pendingKeyBinds: [],
+        pendingRoutes: [],
+        pendingLinks: [],
+        pendingPortals: [],
+        pendingImageBlobs: [],
+        isRemote: false,
+        origin: "",
+        ackEditSeq: 0,
+        authEvents: [],
+        navigateEvents: [],
         pendingTitleSet: false,
         pendingTitle: "",
         prevNodes: [],
@@ -383,6 +435,15 @@ pub fn connect(sockPath: &str): Result[Ui, str] {
     return Ok(ui)
 }
 
+// Drop the retained frame after a transport reconnect.  The next commit emits
+// a full Mount batch, which is what a rehydrated session needs in one RTT.
+pub fn (ui: mut &Ui) resetRetained() {
+    ui.prevNodes = []
+    ui.prevIdxById = newFastMap[u32, int]()
+    ui.prevWindows = []
+    ui.hostInputHash = newFastMap[u32, u32]()
+}
+
 pub fn (ui: mut &Ui) close() {
     if ui.hasConn && !ui.isClosed && len(ui.conns) > 0 {
         ipc_client.ipcClose(mut &ui.conns[0])
@@ -403,6 +464,8 @@ pub fn (ui: mut &Ui) clearFrameEvents() {
     ui.dropEvents = []
     ui.canvasHoverEvents = []
     ui.fileDropOffers = []
+    ui.authEvents = []
+    ui.navigateEvents = []
     ui.windowCloseRequests = []
 }
 
@@ -443,9 +506,19 @@ fn decodeUpstreamFrame(ui: mut &Ui, rd: mut &protocol_wire.WireReader, opCount: 
             let id = rd.u32()
             let comm = rd.u8() != 0
             let txt = rd.str32()
+            let seq = rd.u16()
             let h = hashStr32(&txt)
             ui.hostInputHash.put(id, h)
-            append(mut &ui.inputChanges, InputEvent{id: id, committed: comm, text: txt})
+            ui.ackEditSeq = seq
+            append(mut &ui.inputChanges, InputEvent{id: id, committed: comm, text: txt, editSeq: seq})
+        } else if op == protocol_wire.UP_AUTH_REFRESH {
+            let reqId = rd.u32()
+            let token = rd.str16()
+            append(mut &ui.authEvents, AuthEvent{reqId: reqId, token: token})
+        } else if op == protocol_wire.UP_NAVIGATE {
+            let navKind = rd.u8()
+            let target = rd.str16()
+            append(mut &ui.navigateEvents, NavEvent{navKind: navKind, target: target})
         } else if op == protocol_wire.UP_SELECTION {
             let _id = rd.u32()
             let _idx = rd.u32()
@@ -972,7 +1045,9 @@ fn addTextSpansNode(ui: mut &Ui, callTag: int, flags: int, spans: &[]ClientSpan,
     for i in 0..len(spans) {
         let sp = &spans[i]
         fullText += sp.text
-        let ts = arena.makeTextSpan(len(sp.text), sp.fontFlags, sp.fgRgba)
+        var ts = arena.makeTextSpan(len(sp.text), sp.fontFlags & 3, sp.fgRgba)
+        let linkId = (sp.fontFlags >> 8) & 0x3F
+        if linkId > 0 { ts = arena.makeLinkSpan(len(sp.text), sp.fontFlags & 3, sp.fgRgba, linkId) }
         append(mut &ui.spanScratch, ts)
         sh = fnv1aU32(sh, int(ts.word0))
         sh = fnv1aU32(sh, int(ts.fgRgba))
@@ -1269,6 +1344,14 @@ pub fn (ui: mut &Ui) setExtFlags(id: u32, flags: u32) {
     if at >= 0 { ui.currNodes[at].extFlags = flags }
 }
 
+fn writePatchText(ui: &Ui, ww: mut &protocol_wire.WireWriter, id: u32, text: &str) {
+    if ui.isRemote {
+        ww.opPatchTextSeq(id, text, ui.ackEditSeq)
+    } else {
+        ww.opPatchText(id, text)
+    }
+}
+
 fn findCurrNodeIdx(ui: &Ui, id: u32): int {
     for i in 0..len(ui.currNodes) {
         if ui.currNodes[i].id == id { return i }
@@ -1298,6 +1381,32 @@ pub fn (ui: mut &Ui) bindKeys(winId: int, bindings: &[]arena.KeyBindingEntry) {
 pub fn (ui: mut &Ui) setPolicy(policy: u32, on: bool) {
     append(mut &ui.pendingPolicies, PolicyReq{policy: policy, on: on})
 }
+
+// Mark the session as remote: PatchText then carries the edit-sequence ack,
+// and the host uses RTT-adaptive virtual-range overscan.
+pub fn (ui: mut &Ui) setRemote(origin: &str) {
+    ui.isRemote = true
+    ui.origin = origin.clone()
+}
+
+pub fn (ui: mut &Ui) setRoute(route: &str) {
+    append(mut &ui.pendingRoutes, route.clone())
+}
+
+pub fn (ui: mut &Ui) defineLink(linkId: int, target: &str) {
+    append(mut &ui.pendingLinks, LinkReq{linkId: linkId, target: target.clone()})
+}
+
+pub fn (ui: mut &Ui) mountPortal(containerId: u32, uri: &str, flags: int) {
+    append(mut &ui.pendingPortals, PortalReq{containerId: containerId, flags: flags, uri: uri.clone()})
+}
+
+pub fn (ui: mut &Ui) imageBlob(id: u32, fmt: int, wPx: int, hPx: int, data: &[byte]) {
+    var copy: []byte = []
+    for i in 0..len(data) { append(mut &copy, data[i]) }
+    append(mut &ui.pendingImageBlobs, ImageBlobReq{id: id, fmt: fmt, wPx: wPx, hPx: hPx, data: copy})
+}
+
 
 // Copies client-formatted text (UTF-8 or TSV) to the system clipboard.
 pub fn (ui: mut &Ui) setClipboard(format: int, data: &[byte]) {
@@ -1340,7 +1449,7 @@ fn emitNodePayloadsOnMount(ui: &Ui, ww: mut &protocol_wire.WireWriter, n: &Clien
         if n.kind == arena.KIND_TEXT && n.spanCount > 0 {
             emitSpansFromUi(ui, ww, n)
         } else if len(n.text) > 0 || n.kind == arena.KIND_TEXT {
-            ww.opPatchText(n.id, &n.text)
+            writePatchText(ui, mut &ww, n.id, &n.text)
         }
     } else if n.kind == arena.KIND_SCROLL {
         let srow = if n.hasScrollToRow { n.scrollToRow } else { -1 }
@@ -1475,7 +1584,7 @@ pub fn (ui: mut &Ui) commitFrame(): bool {
                             if n.spanCount > 0 {
                                 emitSpansFromUi(ui, mut &ww, n)
                             } else {
-                                ww.opPatchText(n.id, &n.text)
+                                writePatchText(ui, mut &ww, n.id, &n.text)
                             }
                         }
                     } else if n.kind == arena.KIND_INPUT {
@@ -1486,7 +1595,7 @@ pub fn (ui: mut &Ui) commitFrame(): bool {
                             }
                             if !echoedByHost {
                                 let _rm = ui.hostInputHash.remove(&n.id)
-                                ww.opPatchText(n.id, &n.text)
+                                writePatchText(ui, mut &ww, n.id, &n.text)
                             }
                         }
                     } else if n.kind == arena.KIND_SCROLL {
@@ -1565,6 +1674,28 @@ pub fn (ui: mut &Ui) commitFrame(): bool {
         ww.opBindKeys(kr.winId, &kr.bindings)
     }
     ui.pendingKeyBinds = []
+
+    for ri in 0..len(ui.pendingRoutes) {
+        ww.opSetRoute(&ui.pendingRoutes[ri])
+    }
+    ui.pendingRoutes = []
+
+    for li in 0..len(ui.pendingLinks) {
+        ww.opDefineLink(ui.pendingLinks[li].linkId, &ui.pendingLinks[li].target)
+    }
+    ui.pendingLinks = []
+
+    for pi in 0..len(ui.pendingPortals) {
+        let pr = &ui.pendingPortals[pi]
+        ww.opMountPortal(pr.containerId, pr.flags, &pr.uri)
+    }
+    ui.pendingPortals = []
+
+    for bi in 0..len(ui.pendingImageBlobs) {
+        let bl = &ui.pendingImageBlobs[bi]
+        ww.opPatchImageBlob(bl.id, bl.fmt, bl.wPx, bl.hPx, &bl.data)
+    }
+    ui.pendingImageBlobs = []
 
     ui.prevNodes = []
     ui.prevIdxById = newFastMap[u32, int]()
