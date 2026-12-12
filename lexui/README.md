@@ -57,6 +57,10 @@ On Linux, install `lexui-host` alongside the app executables or somewhere on `PA
 ./lexui/out/lexui_lxa --session 51  # replace 51 with your session ID, or omit the option
 ```
 
+`lexui_htop --help` lists the console-compatible options, including `-p PID[,PID...]`, `-u USER`, `-s COLUMN`, `-t`, `-d TENTHS`, `-C` and `--once`. The last prints a snapshot without starting a window.
+
+In the process list, use arrows, Page Up/Down, Home and End to select, Enter to inspect, Space to tag and advance, and U to clear tags. F1 opens the full reference; F2 chooses a theme. F3 searches without filtering, F4 filters, F5 toggles the tree and F6 picks a sort column. F7/F8 adjust nice, F9 opens the signal picker, and F10 or q/Q quits. In a picker use arrows and Enter, or Esc to cancel. While typing, letters remain text. Search and filter support `|` alternatives; F3/Shift+F3 step through matches. Enter keeps the query and returns to the list.
+
 Each app instance starts its own host process and connects over a private Unix socket. The host exits when the app disconnects. No wrapper or background service is required.
 
 To use an already-running host instead, pass `--socket PATH` or set `LEXUI_SOCKET`. The command-line path takes precedence. The app does not start or stop a host it connects to this way. `lexui/tools/run_demo.sh` is still available for developer launches with a control socket or other host options.
