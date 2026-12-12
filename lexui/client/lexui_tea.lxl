@@ -1,0 +1,745 @@
+// lexui_tea: Elm-architecture (Model / Event / Cmd / ModalStack) runtime
+// for LexUI clients over lexui.Ui.
+//
+// Mirrors lib/tui_tea's Program[M] / Cmd[M] / ModalStack[M] concepts so both
+// terminal (lxa_ui) and graphical (lxa_gui) apps share the same deterministic
+// state-machine pattern, async command execution, and modal stack.
+import "task"
+import "time"
+import "strings"
+import "../host/arena"
+import "../host/protocol_wire"
+import "./lexui"
+
+// ---------------------------------------------------------------- events & commands
+
+pub type Event[M] = closed {
+    Init
+    Ui
+    Tick(int)
+    Close
+    Msg(M)
+}
+
+pub type Sender[M] = record {
+    sh: task.Shared[Inbox[M]]
+}
+
+pub type Cmd[M] = closed {
+    None
+    Quit(str)
+    Redraw
+    WindowTitle(str)
+    Clipboard(str)
+    Run(box fn(): M)
+    RunKeyed { key: str; job: box fn(): M }
+    Cancel(str)
+    Stream { key: str; run: box fn(Sender[M]) }
+    Batch([]Cmd[M])
+}
+
+fn appendCmd[M](out: mut &[]Cmd[M], c: Cmd[M]) {
+    let flat = match &c {
+        Cmd.None { true }
+        Cmd.Batch(_) { true }
+        else { false }
+    }
+    if !flat {
+        append(out, c)
+        return
+    }
+    match c {
+        Cmd.None {}
+        Cmd.Batch(xs) { for x in move(xs) { appendCmd(out, x) } }
+        else {}
+    }
+}
+
+pub fn batch[M](cmds: []Cmd[M]): Cmd[M] {
+    var out: []Cmd[M] = []
+    for c in move(cmds) { appendCmd(mut &out, c) }
+    if len(out) == 0 { return Cmd.None }
+    if len(out) == 1 { return pop(mut &out) }
+    return Cmd.Batch(out)
+}
+
+pub fn (c: Cmd[M]) then(other: Cmd[M]): Cmd[M] {
+    return batch([c, other])
+}
+
+// ---------------------------------------------------------------- Program & Runtime
+
+pub type Program[M] = interface {
+    fn (mut &Self) update(ev: Event[M], ui: mut &lexui.Ui): Cmd[M]
+    fn (mut &Self) view(ui: mut &lexui.Ui)
+    fn (&Self) nextWake(now: int): int
+}
+
+type Envelope[M] = closed {
+    App { msg: M; urgent: bool }
+    Keyed { key: str; gen: int; msg: M }
+}
+
+type Inbox[M] = record {
+    events: []Envelope[M]
+}
+
+fn post[M](sh: &task.Shared[Inbox[M]], e: Envelope[M]) {
+    var slot = Some(e)
+    sh.with(fn(b: mut &Inbox[M]) {
+        match replace(mut &slot, None) {
+            Some(x) { append(mut &b.events, x) }
+            None {}
+        }
+    })
+}
+
+pub fn (s: &Sender[M]) share(): Sender[M] { return Sender{sh: s.sh.share()} }
+
+pub fn (s: &Sender[M]) send(m: M) { post(&s.sh, Envelope.App{msg: m, urgent: false}) }
+
+pub fn (s: &Sender[M]) sendUrgent(m: M) { post(&s.sh, Envelope.App{msg: m, urgent: true}) }
+
+fn (s: &Sender[M]) sendKeyed(key: &str, gen: int, m: M) {
+    post(&s.sh, Envelope.Keyed{key: key.clone(), gen: gen, msg: m})
+}
+
+type RunJob[M] = record { job: box fn(): M; tx: Sender[M] }
+
+fn runJobLoop[M](arg: RunJob[M]): int {
+    let RunJob{job, tx} = move(arg)
+    let m = job()
+    tx.sendUrgent(m)
+    return 0
+}
+
+type KeyedJob[M] = record { key: str; gen: int; job: box fn(): M; tx: Sender[M] }
+
+fn keyedJobLoop[M](arg: KeyedJob[M]): int {
+    let KeyedJob{key, gen, job, tx} = move(arg)
+    let m = job()
+    tx.sendKeyed(&key, gen, m)
+    return 0
+}
+
+type StreamJob[M] = record { run: box fn(Sender[M]); tx: Sender[M] }
+
+fn streamJobLoop[M](arg: StreamJob[M]): int {
+    let StreamJob{run, tx} = move(arg)
+    run(tx)
+    return 0
+}
+
+pub fn nowMs(): int { return time.monotonicNs() / 1000000 }
+
+pub type Effects[M] = record {
+    pub quit: bool
+    pub exitText: str
+    pub redraw: bool
+    pub shownTitle: str
+    pub sh: task.Shared[Inbox[M]]
+    pub tx: Sender[M]
+    keyed: FastMap[str, task.Future[int]]
+    keyGen: FastMap[str, int]
+    streams: FastMap[str, task.Future[int]]
+}
+
+pub fn newEffects[M](): Effects[M] {
+    let sh = task.shared(Inbox[M]{events: []})
+    let tx = Sender[M]{sh: sh.share()}
+    return Effects[M]{
+        quit: false, exitText: "", redraw: false, shownTitle: "",
+        sh: sh, tx: tx,
+        keyed: newFastMap(), keyGen: newFastMap(), streams: newFastMap()
+    }
+}
+
+pub fn (fx: mut &Effects[M]) apply(cmd: Cmd[M], ui: mut &lexui.Ui, s: mut &task.Scope) {
+    match cmd {
+        Cmd.None {}
+        Cmd.Quit(text) {
+            fx.quit = true
+            fx.exitText = text
+        }
+        Cmd.Redraw { fx.redraw = true }
+        Cmd.WindowTitle(t) {
+            if t != fx.shownTitle {
+                fx.shownTitle = t.clone()
+                ui.setWindowTitle(&fx.shownTitle)
+            }
+        }
+        Cmd.Clipboard(text) {
+            if len(text) > 0 {
+                var bytes: []byte = []
+                for i in 0..len(text) { append(mut &bytes, text[i]) }
+                ui.setClipboard(protocol_wire.CLIP_FMT_UTF8, &bytes)
+            }
+        }
+        Cmd.Run(job) {
+            s.spawn(runJobLoop[M], RunJob{job: job, tx: fx.tx.share()})
+        }
+        Cmd.RunKeyed(key, job) {
+            let gen = fx.keyGen.getOr(&key, 0) + 1
+            fx.keyGen.put(key.clone(), gen)
+            let f = s.start(keyedJobLoop[M], KeyedJob{key: key.clone(), gen: gen, job: job, tx: fx.tx.share()})
+            fx.keyed.put(key, f)
+        }
+        Cmd.Cancel(key) {
+            let gen = fx.keyGen.getOr(&key, 0) + 1
+            fx.keyGen.put(key.clone(), gen)
+            let _old = fx.keyed.remove(&key)
+        }
+        Cmd.Stream(key, run) {
+            let f = s.start(streamJobLoop[M], StreamJob{run: run, tx: fx.tx.share()})
+            fx.streams.put(key, f)
+        }
+        Cmd.Batch(xs) {
+            for c in move(xs) { fx.apply(c, ui, s) }
+        }
+    }
+}
+
+pub fn (fx: mut &Effects[M]) drain[P: Program[M]](prog: mut &P, ui: mut &lexui.Ui, s: mut &task.Scope): bool {
+    var evs: []Envelope[M] = []
+    fx.sh.with(fn(b: mut &Inbox[M]) {
+        if len(b.events) > 0 { evs = replace(mut &b.events, []) }
+    })
+    if len(evs) == 0 { return false }
+    for e in move(evs) {
+        if fx.quit { break }
+        match e {
+            Envelope.App(msg, urgent) {
+                if urgent { fx.redraw = true }
+                let c = prog.update(Event.Msg(msg), ui)
+                fx.apply(c, ui, s)
+                fx.redraw = true
+            }
+            Envelope.Keyed(key, gen, msg) {
+                if fx.keyGen.getOr(&key, 0) == gen {
+                    let _old = fx.keyed.remove(&key)
+                    let c = prog.update(Event.Msg(msg), ui)
+                    fx.apply(c, ui, s)
+                    fx.redraw = true
+                }
+            }
+        }
+    }
+    return true
+}
+
+pub fn (fx: mut &Effects[M]) stopAll() {
+    fx.streams = newFastMap()
+    fx.keyed = newFastMap()
+}
+
+// Runs a LexUI Program[M] until Cmd.Quit or window close.
+pub fn run[M, P: Program[M]](ui: mut &lexui.Ui, prog: mut &P): str {
+    var fx = newEffects[M]()
+    prog.view(ui)
+    if !ui.commitFrame() { return "initial commitFrame failed" }
+
+    task.scope(fn(s: mut &task.Scope) {
+        let initCmd = prog.update(Event.Init, ui)
+        fx.apply(initCmd, ui, mut &s)
+
+        var dirty = true
+        while !fx.quit && !ui.isClosed && !ui.closeRequested {
+            let gotUi = ui.pumpUpstream(0)
+            if ui.isClosed || ui.closeRequested {
+                let closeCmd = prog.update(Event.Close, ui)
+                fx.apply(closeCmd, ui, mut &s)
+            }
+            if gotUi {
+                let uiCmd = prog.update(Event.Ui, ui)
+                fx.apply(uiCmd, ui, mut &s)
+                dirty = true
+            }
+
+            if fx.drain(prog, ui, mut &s) {
+                dirty = true
+            }
+
+            let now = nowMs()
+            let wake = prog.nextWake(now)
+            if wake == 0 {
+                let tCmd = prog.update(Event.Tick(now), ui)
+                fx.apply(tCmd, ui, mut &s)
+                dirty = true
+            }
+
+            if fx.redraw {
+                fx.redraw = false
+                dirty = true
+            }
+            if fx.quit { break }
+
+            if dirty {
+                prog.view(ui)
+                dirty = false
+                if !ui.commitFrame() { break }
+                ui.clearFrameEvents()
+            } else {
+                let w = prog.nextWake(nowMs())
+                let slMs = if w > 0 && w < 16 { w } else { 16 }
+                let _sl = task.sleep(slMs, here())
+            }
+        }
+        fx.stopAll()
+    })
+    return fx.exitText
+}
+
+// ---------------------------------------------------------------- Modal stack
+
+pub type ModalAction[M] = closed {
+    Keep
+    Close
+    Emit(M)
+    CloseEmit(M)
+    Replace(box Modal[M])
+    ReplaceEmit { modal: box Modal[M]; msg: M }
+    Push(box Modal[M])
+}
+
+pub type Modal[M] = interface {
+    fn (mut &Self) onUi(ui: &lexui.Ui): ModalAction[M]
+    fn (mut &Self) onMsg(msg: &M): ModalAction[M]
+    fn (mut &Self) view(ui: mut &lexui.Ui)
+}
+
+pub type ModalStack[M] = record {
+    stack: []box Modal[M]
+}
+
+pub fn newModalStack[M](): ModalStack[M] { return ModalStack{stack: []} }
+
+pub fn (s: &ModalStack[M]) isEmpty(): bool { return len(s.stack) == 0 }
+
+pub fn (s: &ModalStack[M]) count(): int { return len(s.stack) }
+
+pub fn (s: mut &ModalStack[M]) push(m: box Modal[M]) { append(mut &s.stack, m) }
+
+pub fn (s: mut &ModalStack[M]) pop() {
+    if len(s.stack) > 0 { let _d = pop(mut &s.stack) }
+}
+
+pub fn (s: mut &ModalStack[M]) replace(m: box Modal[M]) {
+    if len(s.stack) > 0 { let _d = pop(mut &s.stack) }
+    append(mut &s.stack, m)
+}
+
+pub fn (s: mut &ModalStack[M]) clear() { s.stack = [] }
+
+fn (s: mut &ModalStack[M]) apply(act: ModalAction[M]): []M {
+    var out: []M = []
+    match act {
+        ModalAction.Keep {}
+        ModalAction.Close { s.pop() }
+        ModalAction.Emit(m) { append(mut &out, m) }
+        ModalAction.CloseEmit(m) {
+            s.pop()
+            append(mut &out, m)
+        }
+        ModalAction.Replace(m) { s.replace(m) }
+        ModalAction.ReplaceEmit(modal, msg) {
+            s.replace(modal)
+            append(mut &out, msg)
+        }
+        ModalAction.Push(m) { s.push(m) }
+    }
+    return out
+}
+
+pub fn (s: mut &ModalStack[M]) onUi(ui: &lexui.Ui): []M {
+    let n = len(s.stack)
+    if n == 0 { return [] }
+    let act = s.stack[n - 1].onUi(ui)
+    return s.apply(act)
+}
+
+pub fn (s: mut &ModalStack[M]) onMsg(msg: &M): []M {
+    let n = len(s.stack)
+    if n == 0 { return [] }
+    let act = s.stack[n - 1].onMsg(msg)
+    return s.apply(act)
+}
+
+pub fn (s: mut &ModalStack[M]) view(ui: mut &lexui.Ui) {
+    let n = len(s.stack)
+    if n == 0 { return }
+    s.stack[n - 1].view(ui)
+}
+
+// ---------------------------------------------------------------- built-in SelectModal & TextViewModal
+
+pub type ModalStyles = value record {
+    pub modalStyle: int
+    pub flatStyle: int
+    pub inputStyle: int
+    pub rowStyle: int
+    pub rowSelStyle: int
+    pub btnStyle: int
+    pub btnOnStyle: int
+    pub fgRgba: u32
+    pub dimFgRgba: u32
+    pub accentRgba: u32
+    pub boldFgRgba: u32
+}
+
+pub type SelectOption = record {
+    pub title: str
+    pub value: str
+    pub category: str
+    pub description: str
+    pub footer: str
+    pub current: bool
+    pub inactive: bool
+}
+
+pub fn option(title: &str, value: &str): SelectOption {
+    return SelectOption{
+        title: title.clone(), value: value.clone(), category: "",
+        description: "", footer: "", current: false, inactive: false
+    }
+}
+
+fn containsFold(hay: &str, needle: &str): bool {
+    if len(needle) == 0 { return true }
+    if len(needle) > len(hay) { return false }
+    var i = 0
+    while i + len(needle) <= len(hay) {
+        var k = 0
+        var ok = true
+        while k < len(needle) {
+            var a = int(hay[i + k])
+            var b = int(needle[k])
+            if a >= 65 && a <= 90 { a += 32 }
+            if b >= 65 && b <= 90 { b += 32 }
+            if a != b { ok = false; break }
+            k += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+pub type SelectModal[M] = record {
+    pub title: str
+    pub options: []SelectOption
+    pub filtered: []int
+    pub query: str
+    pub active: int
+    pub maxRows: int
+    pub widthPt: int
+    pub noFilter: bool
+    pub hintsText: str
+    pub styles: ModalStyles
+    pub onChoose: box fn(&str): ModalAction[M]
+    pub onMove: Option[box fn(&str): M]
+    pub onAction: Option[box fn(&str): ModalAction[M]]
+    pub onCancel: Option[box fn(): M]
+    pub onMsgHook: Option[box fn(mut &SelectModal[M], &M): ModalAction[M]]
+
+    // Last rendered widget IDs
+    pub overlayId: u32
+    pub inputId: u32
+    pub closeBtnId: u32
+    pub rowBtnIds: []u32
+    pub rowOptIdxs: []int
+}
+
+pub fn newSelectModal[M](title: &str, options: []SelectOption, styles: ModalStyles,
+                         onChoose: box fn(&str): ModalAction[M]): SelectModal[M] {
+    var m = SelectModal[M]{
+        title: title.clone(), options: options, filtered: [], query: "", active: 0,
+        maxRows: 12, widthPt: 560, noFilter: false,
+        hintsText: "↑↓ move  ·  Enter choose  ·  Esc close",
+        styles: styles, onChoose: onChoose, onMove: None, onAction: None, onCancel: None,
+        onMsgHook: None,
+        overlayId: u32(0), inputId: u32(0), closeBtnId: u32(0),
+        rowBtnIds: [], rowOptIdxs: []
+    }
+    m.refilter(true)
+    return m
+}
+
+pub fn (m: mut &SelectModal[M]) refilter(selectCur: bool) {
+    m.filtered = []
+    let q = strings.trim(&m.query)
+    for i in 0..len(m.options) {
+        let o = &m.options[i]
+        if len(q) == 0 || containsFold(&o.title, q) || containsFold(&o.category, q) ||
+           containsFold(&o.description, q) || containsFold(&o.value, q) {
+            append(mut &m.filtered, i)
+        }
+    }
+    if selectCur {
+        m.active = 0
+        for fi in 0..len(m.filtered) {
+            if m.options[m.filtered[fi]].current {
+                m.active = fi
+                break
+            }
+        }
+    } else if m.active >= len(m.filtered) {
+        m.active = max(0, len(m.filtered) - 1)
+    }
+}
+
+pub fn (m: &SelectModal[M]) activeValue(): str {
+    if m.active >= 0 && m.active < len(m.filtered) {
+        return m.options[m.filtered[m.active]].value.clone()
+    }
+    return ""
+}
+
+pub fn (m: mut &SelectModal[M]) selectValue(v: &str) {
+    for fi in 0..len(m.filtered) {
+        if &m.options[m.filtered[fi]].value == v {
+            m.active = fi
+            return
+        }
+    }
+}
+
+fn (m: mut &SelectModal[M]) moveBy(delta: int): Option[M] {
+    if len(m.filtered) == 0 { return None }
+    let prev = m.active
+    var next = m.active + delta
+    if next < 0 { next = 0 }
+    if next >= len(m.filtered) { next = len(m.filtered) - 1 }
+    m.active = next
+    if m.active != prev {
+        match &m.onMove {
+            Some(f) { return Some(f(&m.options[m.filtered[m.active]].value)) }
+            None {}
+        }
+    }
+    return None
+}
+
+pub fn (m: mut &SelectModal[M]) onUi(ui: &lexui.Ui): ModalAction[M] {
+    if (m.overlayId != u32(0) && ui.wasOverlayDismissed(m.overlayId)) ||
+       (m.closeBtnId != u32(0) && ui.wasClicked(m.closeBtnId)) {
+        return match &m.onCancel {
+            Some(f) { ModalAction.CloseEmit(f()) }
+            None { ModalAction.Close }
+        }
+    }
+    if m.inputId != u32(0) {
+        match ui.pollInputChange(m.inputId) {
+            Some(ev) {
+                m.query = ev.text.clone()
+                m.refilter(false)
+                if ev.committed && len(m.filtered) > 0 {
+                    let opt = &m.options[m.filtered[m.active]]
+                    if !opt.inactive && len(opt.value) > 0 {
+                        return m.onChoose(&opt.value)
+                    }
+                }
+            }
+            None {}
+        }
+        match ui.pollInputNav(m.inputId) {
+            Some(nav) {
+                if nav.key == protocol_wire.INAV_DOWN {
+                    match m.moveBy(1) {
+                        Some(msg) { return ModalAction.Emit(msg) }
+                        None {}
+                    }
+                } else if nav.key == protocol_wire.INAV_UP {
+                    match m.moveBy(-1) {
+                        Some(msg) { return ModalAction.Emit(msg) }
+                        None {}
+                    }
+                } else if nav.key == protocol_wire.INAV_PAGE_DOWN {
+                    match m.moveBy(8) {
+                        Some(msg) { return ModalAction.Emit(msg) }
+                        None {}
+                    }
+                } else if nav.key == protocol_wire.INAV_PAGE_UP {
+                    match m.moveBy(-8) {
+                        Some(msg) { return ModalAction.Emit(msg) }
+                        None {}
+                    }
+                } else if nav.key == protocol_wire.INAV_ENTER {
+                    if m.active >= 0 && m.active < len(m.filtered) {
+                        let opt = &m.options[m.filtered[m.active]]
+                        if !opt.inactive && len(opt.value) > 0 {
+                            return m.onChoose(&opt.value)
+                        }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    for ri in 0..len(m.rowBtnIds) {
+        if ui.wasClicked(m.rowBtnIds[ri]) {
+            let idx = m.rowOptIdxs[ri]
+            let opt = &m.options[idx]
+            if !opt.inactive && len(opt.value) > 0 {
+                match &m.onAction {
+                    Some(actFn) { return actFn(&opt.value) }
+                    None { return m.onChoose(&opt.value) }
+                }
+            }
+        }
+    }
+    return ModalAction.Keep
+}
+
+pub fn (m: mut &SelectModal[M]) onMsg(msg: &M): ModalAction[M] {
+    match replace(mut &m.onMsgHook, None) {
+        Some(f) {
+            let act = f(m, msg)
+            if m.onMsgHook.isNone() { m.onMsgHook = Some(f) }
+            return act
+        }
+        None { return ModalAction.Keep }
+    }
+}
+
+pub fn (m: mut &SelectModal[M]) view(ui: mut &lexui.Ui) {
+    let st = m.styles
+    let ovFlags = arena.OF_MODAL_BLOCK | arena.OF_TRAP_FOCUS | arena.OF_AUTO_FOCUS | arena.OF_DISMISS_ESC | arena.OF_DISMISS_OUTSIDE
+    m.overlayId = ui.beginOverlay(lexui.tag(&"tea-select-modal"), st.modalStyle,
+                                  arena.packPad(14, 14, 12, 12), 8,
+                                  arena.axisFixed(m.widthPt), arena.axisFit(),
+                                  u32(0), arena.OV_PLACE_CENTER, 0, 0, ovFlags)
+    let _hdr = ui.beginRow(1, st.flatStyle, u32(0), 8, arena.axisGrow(1), arena.axisFixed(26))
+    let tSp = [lexui.ClientSpan{text: m.title.clone(), fgRgba: st.boldFgRgba, fontFlags: 1}]
+    let _tt = ui.textSpans(1, &tSp, st.flatStyle, arena.axisFit(), arena.axisFit())
+    let _sp = ui.spacer(2, arena.axisGrow(1), arena.axisFixed(1))
+    m.closeBtnId = ui.button(3, &"Close", st.btnStyle, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+    ui.endBox()
+
+    if !m.noFilter {
+        m.inputId = ui.input(2, &m.query, st.inputStyle, arena.packPad(8, 8, 6, 6), arena.axisGrow(1), arena.axisFixed(30))
+        ui.setExtFlags(m.inputId, u32(arena.NF_EXT_FORWARD_NAV_KEYS))
+    } else {
+        m.inputId = u32(0)
+    }
+
+    m.rowBtnIds = []
+    m.rowOptIdxs = []
+    let n = len(m.filtered)
+    let vis = min(m.maxRows, max(1, n))
+    let first = max(0, min(max(0, n - vis), m.active - vis / 2))
+    let end = min(n, first + vis)
+    var lastCat = ""
+    let _list = ui.beginCol(3, st.flatStyle, u32(0), 2, arena.axisGrow(1), arena.axisFit())
+    for fi in first..end {
+        let oi = m.filtered[fi]
+        let o = &m.options[oi]
+        if len(o.category) > 0 && o.category != lastCat {
+            lastCat = o.category.clone()
+            let cSp = [lexui.ClientSpan{text: o.category.clone(), fgRgba: st.dimFgRgba, fontFlags: 1}]
+            let _ct = ui.textSpans(500 + fi, &cSp, st.flatStyle, arena.axisFit(), arena.axisFit())
+        }
+        let isAct = fi == m.active
+        let rowSt = if isAct || o.current { st.rowSelStyle } else { st.rowStyle }
+        let mark = if o.current { "● " } else { "  " }
+        let rowId = ui.beginKeyedRow(oi + 1, arena.NF_INTERACTIVE, rowSt,
+                                     arena.packPad(8, 8, 4, 4), 8,
+                                     arena.axisGrow(1), arena.axisFixed(28))
+        let titleFg = if o.inactive { st.dimFgRgba } else if o.current { st.accentRgba } else { st.fgRgba }
+        let rSp = [lexui.ClientSpan{text: mark + o.title, fgRgba: titleFg, fontFlags: if o.current { 1 } else { 0 }}]
+        let _rt = ui.textSpans(1, &rSp, rowSt, arena.axisFit(), arena.axisFit())
+        if len(o.description) > 0 {
+            let dSp = [lexui.ClientSpan{text: o.description.clone(), fgRgba: st.dimFgRgba, fontFlags: 0}]
+            let _dt = ui.textSpans(2, &dSp, rowSt, arena.axisFit(), arena.axisFit())
+        }
+        let _rsp = ui.spacer(3, arena.axisGrow(1), arena.axisFixed(1))
+        if len(o.footer) > 0 {
+            let fSp = [lexui.ClientSpan{text: o.footer.clone(), fgRgba: st.dimFgRgba, fontFlags: 0}]
+            let _ft = ui.textSpans(4, &fSp, rowSt, arena.axisFit(), arena.axisFit())
+        }
+        ui.endKeyedRow()
+        append(mut &m.rowBtnIds, rowId)
+        append(mut &m.rowOptIdxs, oi)
+    }
+    if n == 0 {
+        let eSp = [lexui.ClientSpan{text: "No matching items".clone(), fgRgba: st.dimFgRgba, fontFlags: 2}]
+        let _et = ui.textSpans(999, &eSp, st.flatStyle, arena.axisFit(), arena.axisFit())
+    }
+    ui.endBox()
+
+    if len(m.hintsText) > 0 {
+        let hSp = [lexui.ClientSpan{text: m.hintsText.clone(), fgRgba: st.dimFgRgba, fontFlags: 0}]
+        let _ht = ui.textSpans(4, &hSp, st.flatStyle, arena.axisFit(), arena.axisFit())
+    }
+    ui.endOverlay()
+}
+
+pub type TextViewModal[M] = record {
+    pub title: str
+    pub body: str
+    pub query: str
+    pub widthPt: int
+    pub heightPt: int
+    pub styles: ModalStyles
+    pub overlayId: u32
+    pub inputId: u32
+    pub closeBtnId: u32
+}
+
+pub fn newTextViewModal[M](title: &str, body: &str, styles: ModalStyles): TextViewModal[M] {
+    return TextViewModal[M]{
+        title: title.clone(), body: body.clone(), query: "",
+        widthPt: 740, heightPt: 480, styles: styles,
+        overlayId: u32(0), inputId: u32(0), closeBtnId: u32(0)
+    }
+}
+
+pub fn (m: mut &TextViewModal[M]) onUi(ui: &lexui.Ui): ModalAction[M] {
+    if (m.overlayId != u32(0) && ui.wasOverlayDismissed(m.overlayId)) ||
+       (m.closeBtnId != u32(0) && ui.wasClicked(m.closeBtnId)) {
+        return ModalAction.Close
+    }
+    if m.inputId != u32(0) {
+        match ui.pollInputChange(m.inputId) {
+            Some(ev) { m.query = ev.text.clone() }
+            None {}
+        }
+    }
+    return ModalAction.Keep
+}
+
+pub fn (m: mut &TextViewModal[M]) onMsg(_msg: &M): ModalAction[M] { return ModalAction.Keep }
+
+pub fn (m: mut &TextViewModal[M]) view(ui: mut &lexui.Ui) {
+    let st = m.styles
+    let ovFlags = arena.OF_MODAL_BLOCK | arena.OF_TRAP_FOCUS | arena.OF_AUTO_FOCUS | arena.OF_DISMISS_ESC | arena.OF_DISMISS_OUTSIDE
+    m.overlayId = ui.beginOverlay(lexui.tag(&"tea-text-modal"), st.modalStyle,
+                                  arena.packPad(14, 14, 12, 12), 8,
+                                  arena.axisFixed(m.widthPt), arena.axisFixed(m.heightPt),
+                                  u32(0), arena.OV_PLACE_CENTER, 0, 0, ovFlags)
+    let _hdr = ui.beginRow(1, st.flatStyle, u32(0), 8, arena.axisGrow(1), arena.axisFixed(26))
+    let tSp = [lexui.ClientSpan{text: m.title.clone(), fgRgba: st.boldFgRgba, fontFlags: 1}]
+    let _tt = ui.textSpans(1, &tSp, st.flatStyle, arena.axisFit(), arena.axisFit())
+    let _sp = ui.spacer(2, arena.axisGrow(1), arena.axisFixed(1))
+    m.closeBtnId = ui.button(3, &"Close", st.btnStyle, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+    ui.endBox()
+
+    m.inputId = ui.input(2, &m.query, st.inputStyle, arena.packPad(8, 8, 5, 5), arena.axisGrow(1), arena.axisFixed(28))
+    let _sc = ui.beginScroll(3, st.rowStyle, arena.packPad(8, 8, 8, 8), 2, arena.axisGrow(1), arena.axisGrow(1), 0, 18, -1)
+    let q = strings.trim(&m.query)
+    let lines = strings.split(&m.body, "\n")
+    var shown = 0
+    for li in 0..len(lines) {
+        let ln = &lines[li]
+        if len(q) > 0 && !containsFold(ln, q) { continue }
+        let disp = if len(ln) == 0 { " ".clone() } else { ln.clone() }
+        let _lt = ui.textWrapped(10 + li, &disp, st.flatStyle, arena.axisGrow(1), arena.axisFit())
+        shown += 1
+        if shown >= 400 { break }
+    }
+    if shown == 0 {
+        let eSp = [lexui.ClientSpan{text: "No matching lines".clone(), fgRgba: st.dimFgRgba, fontFlags: 2}]
+        let _et = ui.textSpans(999, &eSp, st.flatStyle, arena.axisFit(), arena.axisFit())
+    }
+    ui.endScroll()
+    ui.endOverlay()
+}
