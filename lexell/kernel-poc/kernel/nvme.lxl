@@ -1,7 +1,8 @@
-// kernel/nvme.lxl -- Lock-free polled PCIe NVMe driver (Admin SQ/CQ + I/O SQ/CQ, 0 locks)
+// kernel/nvme.lxl -- Lock-free multi-queue MSI-X PCIe NVMe driver (Admin + up to 2 per-core I/O SQ/CQ, 0 locks)
 import "arch"
 import "./pmm"
 import "./vm"
+import "./acpi"
 
 const NVME_REG_CAP_LO: u64 = 0x00
 const NVME_REG_CAP_HI: u64 = 0x04
@@ -16,38 +17,67 @@ const NVME_REG_ACQ_HI: u64 = 0x34
 const NVME_ADMIN_CREATE_IOSQ: byte = 0x01
 const NVME_ADMIN_CREATE_IOCQ: byte = 0x05
 const NVME_ADMIN_IDENTIFY: byte    = 0x06
+const NVME_ADMIN_SET_FEATURES: byte = 0x09
+
+const NVME_FEAT_NUM_QUEUES: u32    = 0x07
 
 const NVME_CMD_WRITE: byte = 0x01
 const NVME_CMD_READ: byte  = 0x02
+
+const PCI_CAP_ID_MSIX: byte      = 0x11
+pub const MSIX_NVME_VECTOR: byte = 0x34
 
 const NVME_Q_DEPTH: u32 = 64
 const NVME_Q_MASK: u16  = 63
 
 pub type CoreNvme = value record {
     pub ready: bool
+    pub msixEnabled: bool
+    pub ioQueues: u16
+    pub pad0: u32
     pub mmioBase: u64
     pub doorbellStride: u32
+    pub sectorSize: u32
     pub asqPhys: u64
     pub acqPhys: u64
     pub iosqPhys: u64
     pub iocqPhys: u64
+    pub iosq2Phys: u64
+    pub iocq2Phys: u64
     pub adminSqTail: u16
     pub adminCqHead: u16
     pub adminPhase: byte
     pub ioSqTail: u16
     pub ioCqHead: u16
     pub ioPhase: byte
+    pub io2SqTail: u16
+    pub io2CqHead: u16
+    pub io2Phase: byte
     pub nextCid: u16
-    pub sectorSize: u32
+    pub pad1: u16
     pub numBlocks4k: u64
     pub ioOps: u64
 }
 
 fn freeNvmeQueues(nv: mut &CoreNvme, pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
-    if nv.asqPhys != 0  { pool.freeFrame(pm, nv.asqPhys);  nv.asqPhys = 0 }
-    if nv.acqPhys != 0  { pool.freeFrame(pm, nv.acqPhys);  nv.acqPhys = 0 }
-    if nv.iosqPhys != 0 { pool.freeFrame(pm, nv.iosqPhys); nv.iosqPhys = 0 }
-    if nv.iocqPhys != 0 { pool.freeFrame(pm, nv.iocqPhys); nv.iocqPhys = 0 }
+    if nv.asqPhys != 0   { pool.freeFrame(pm, nv.asqPhys);   nv.asqPhys = 0 }
+    if nv.acqPhys != 0   { pool.freeFrame(pm, nv.acqPhys);   nv.acqPhys = 0 }
+    if nv.iosqPhys != 0  { pool.freeFrame(pm, nv.iosqPhys);  nv.iosqPhys = 0 }
+    if nv.iocqPhys != 0  { pool.freeFrame(pm, nv.iocqPhys);  nv.iocqPhys = 0 }
+    if nv.iosq2Phys != 0 { pool.freeFrame(pm, nv.iosq2Phys); nv.iosq2Phys = 0 }
+    if nv.iocq2Phys != 0 { pool.freeFrame(pm, nv.iocq2Phys); nv.iocq2Phys = 0 }
+}
+
+fn readNvmeBar64(ac: mut &acpi.AcpiInfo, hhdmBase: u64, dev: byte, barIdx: byte): u64 {
+    let off    = u16(0x10 + int(barIdx) * 4)
+    let lo     = acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, off)
+    let is64   = (lo & 0x06) == 0x04
+    let addrLo = u64(lo & 0xffff_fff0)
+    if is64 {
+        let hi = u64(acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, off + 4))
+        return addrLo | (hi << 32)
+    }
+    return addrLo
 }
 
 fn submitAdminCmd(
@@ -105,16 +135,22 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     kernelCr3: u64,
-    hhdmBase: u64
+    hhdmBase: u64,
+    ac: mut &acpi.AcpiInfo,
+    cpuCount: byte,
+    bspApicId: byte,
+    ap1ApicId: byte
 ): bool {
-    nv.ready = false
+    nv.ready       = false
+    nv.msixEnabled = false
+    nv.ioQueues    = 0
     var foundSlot: int = -1
     for slot in 0..32 {
-        let id = arch.pciRead32(0, byte(slot), 0, 0x00)
+        let id = acpi.pciCfgRead32(ac, hhdmBase, 0, byte(slot), 0, 0x00)
         if (id & 0xffff) == 0xffff {
             continue
         }
-        let classRev = arch.pciRead32(0, byte(slot), 0, 0x08)
+        let classRev = acpi.pciCfgRead32(ac, hhdmBase, 0, byte(slot), 0, 0x08)
         if (classRev >> 8) == 0x010802 {
             foundSlot = slot
             break
@@ -125,15 +161,10 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
     }
 
     let dev = byte(foundSlot)
-    let cmd = arch.pciRead32(0, dev, 0, 0x04)
-    arch.pciWrite32(0, dev, 0, 0x04, (cmd | 0x0006) | 0x0400)
+    let cmd = acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, 0x04)
+    acpi.pciCfgWrite32(ac, hhdmBase, 0, dev, 0, 0x04, (cmd | 0x0006) | 0x0400)
 
-    let bar0Lo = arch.pciRead32(0, dev, 0, 0x10)
-    var barPhys = u64(bar0Lo & 0xffff_fff0)
-    if (bar0Lo & 0x06) == 0x04 {
-        let bar0Hi = arch.pciRead32(0, dev, 0, 0x14)
-        barPhys = barPhys | (u64(bar0Hi) << 32)
-    }
+    let barPhys = readNvmeBar64(ac, hhdmBase, dev, 0)
     if barPhys == 0 {
         return false
     }
@@ -141,6 +172,31 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
     match vm.mapKernelMmioRange(pool, pm, kernelCr3, barPhys, 16384) {
         Ok(_)  {}
         Err(_) { return false }
+    }
+
+    var msixCapOff: byte   = 0
+    var msixTablePhys: u64 = 0
+    var msixCtrl: u32      = 0
+    var msixTableSize: u32 = 0
+    let pciStatus = acpi.pciCfgRead16(ac, hhdmBase, 0, dev, 0, 0x06)
+    if (pciStatus & 0x0010) != 0 {
+        var capPtr = acpi.pciCfgRead8(ac, hhdmBase, 0, dev, 0, 0x34) & 0xfc
+        var capGuard = 0
+        while capPtr != 0 && capGuard < 64 {
+            capGuard += 1
+            let capId = acpi.pciCfgRead8(ac, hhdmBase, 0, dev, 0, u16(capPtr))
+            if capId == PCI_CAP_ID_MSIX {
+                msixCapOff    = capPtr
+                msixCtrl      = acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, u16(capPtr))
+                msixTableSize = ((msixCtrl >> 16) & 0x07ff) + 1
+                let tableInfo = acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, u16(capPtr + 4))
+                let barIdx    = byte(tableInfo & 0x07)
+                let tableOff  = u64(tableInfo & ~u32(0x07))
+                msixTablePhys = readNvmeBar64(ac, hhdmBase, dev, barIdx) + tableOff
+                break
+            }
+            capPtr = acpi.pciCfgRead8(ac, hhdmBase, 0, dev, 0, u16(capPtr + 1)) & 0xfc
+        }
     }
 
     nv.mmioBase = hhdmBase + barPhys
@@ -162,12 +218,28 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
         return false
     }
 
-    nv.asqPhys  = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
-    nv.acqPhys  = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
-    nv.iosqPhys = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
-    nv.iocqPhys = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
-    let idPhys  = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
-    if nv.asqPhys == 0 || nv.acqPhys == 0 || nv.iosqPhys == 0 || nv.iocqPhys == 0 || idPhys == 0 {
+    let useMultiQueue = ac.ecamMapped && cpuCount >= 2 && msixCapOff != 0 && msixTablePhys != 0 && msixTableSize >= 2
+    if useMultiQueue {
+        match vm.mapKernelMmioRange(pool, pm, kernelCr3, msixTablePhys, 4096) {
+            Ok(_) {}
+            Err(_) { return false }
+        }
+        acpi.pciCfgWrite32(ac, hhdmBase, 0, dev, 0, u16(msixCapOff), msixCtrl | 0xc000_0000)
+        arch.programMsixVector(hhdmBase, msixTablePhys, 0, bspApicId, MSIX_NVME_VECTOR)
+        arch.programMsixVector(hhdmBase, msixTablePhys, 1, ap1ApicId, MSIX_NVME_VECTOR)
+        acpi.pciCfgWrite32(ac, hhdmBase, 0, dev, 0, u16(msixCapOff), (msixCtrl | 0x8000_0000) & ~u32(0x4000_0000))
+        nv.msixEnabled = true
+    }
+
+    nv.asqPhys   = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    nv.acqPhys   = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    nv.iosqPhys  = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    nv.iocqPhys  = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    nv.iosq2Phys = if useMultiQueue { match pool.allocZeroed(pm) { Some(p) { p } None { 0 } } } else { 0 }
+    nv.iocq2Phys = if useMultiQueue { match pool.allocZeroed(pm) { Some(p) { p } None { 0 } } } else { 0 }
+    let idPhys   = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    if nv.asqPhys == 0 || nv.acqPhys == 0 || nv.iosqPhys == 0 || nv.iocqPhys == 0 || idPhys == 0 ||
+       (useMultiQueue && (nv.iosq2Phys == 0 || nv.iocq2Phys == 0)) {
         if idPhys != 0 {
             pool.freeFrame(pm, idPhys)
         }
@@ -181,6 +253,9 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
     nv.ioSqTail    = 0
     nv.ioCqHead    = 0
     nv.ioPhase     = 1
+    nv.io2SqTail   = 0
+    nv.io2CqHead   = 0
+    nv.io2Phase    = 1
     nv.nextCid     = 1
     nv.ioOps       = 0
 
@@ -233,18 +308,49 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
     nv.sectorSize = secSize
     nv.numBlocks4k = if secSize == 4096 { nsze } else { nsze / 8 }
 
-    // 3. Create I/O Completion Queue (QID=1, QSIZE=63, PC=1)
-    if !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOCQ, 0, nv.iocqPhys, (qMax << 16) | u32(1), 1) {
-        pool.freeFrame(pm, idPhys)
-        freeNvmeQueues(nv, pool, pm)
-        return false
-    }
-
-    // 4. Create I/O Submission Queue (QID=1, QSIZE=63, CQID=1, PC=1)
-    if !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOSQ, 0, nv.iosqPhys, (qMax << 16) | u32(1), (u32(1) << 16) | u32(1)) {
-        pool.freeFrame(pm, idPhys)
-        freeNvmeQueues(nv, pool, pm)
-        return false
+    if useMultiQueue {
+        // 3a. Set Features (FID=0x07 Number of Queues): request 2 SQs + 2 CQs (0-based 1, 1)
+        if !submitAdminCmd(nv, pm, NVME_ADMIN_SET_FEATURES, 0, 0, NVME_FEAT_NUM_QUEUES, 0x0001_0001) {
+            pool.freeFrame(pm, idPhys)
+            freeNvmeQueues(nv, pool, pm)
+            return false
+        }
+        // 3b. Create I/O CQ 1 (IV=0 -> Core 0, IEN=1, PC=1) + SQ 1 (CQID=1, PC=1)
+        if !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOCQ, 0, nv.iocqPhys, (qMax << 16) | u32(1), 0x0000_0003) {
+            pool.freeFrame(pm, idPhys)
+            freeNvmeQueues(nv, pool, pm)
+            return false
+        }
+        if !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOSQ, 0, nv.iosqPhys, (qMax << 16) | u32(1), (u32(1) << 16) | u32(1)) {
+            pool.freeFrame(pm, idPhys)
+            freeNvmeQueues(nv, pool, pm)
+            return false
+        }
+        // 3c. Create I/O CQ 2 (IV=1 -> Core 1, IEN=1, PC=1) + SQ 2 (CQID=2, PC=1)
+        if !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOCQ, 0, nv.iocq2Phys, (qMax << 16) | u32(2), 0x0001_0003) {
+            pool.freeFrame(pm, idPhys)
+            freeNvmeQueues(nv, pool, pm)
+            return false
+        }
+        if !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOSQ, 0, nv.iosq2Phys, (qMax << 16) | u32(2), (u32(2) << 16) | u32(1)) {
+            pool.freeFrame(pm, idPhys)
+            freeNvmeQueues(nv, pool, pm)
+            return false
+        }
+        nv.ioQueues = 2
+    } else {
+        // 3. Create single polled I/O CQ 1 + SQ 1 (preserves Gate 25B 4-page accounting on `pc`)
+        if !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOCQ, 0, nv.iocqPhys, (qMax << 16) | u32(1), 1) {
+            pool.freeFrame(pm, idPhys)
+            freeNvmeQueues(nv, pool, pm)
+            return false
+        }
+        if !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOSQ, 0, nv.iosqPhys, (qMax << 16) | u32(1), (u32(1) << 16) | u32(1)) {
+            pool.freeFrame(pm, idPhys)
+            freeNvmeQueues(nv, pool, pm)
+            return false
+        }
+        nv.ioQueues = 1
     }
 
     pool.freeFrame(pm, idPhys)
@@ -252,18 +358,33 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
     return nv.ready
 }
 
-pub fn (nv: mut &CoreNvme) io4k(pm: arch.PhysMapper, isWrite: bool, block4k: u64, physBuf: u64): bool {
+pub fn (nv: mut &CoreNvme) io4kOnQueue(
+    pm: arch.PhysMapper,
+    qIdx: int,
+    isWrite: bool,
+    block4k: u64,
+    physBuf: u64
+): bool {
     if !nv.ready || block4k >= nv.numBlocks4k {
         return false
     }
+    let useQ2    = (qIdx == 1) && (nv.ioQueues >= 2)
+    let sqPhys   = if useQ2 { nv.iosq2Phys } else { nv.iosqPhys }
+    let cqPhys   = if useQ2 { nv.iocq2Phys } else { nv.iocqPhys }
+    let sqTail   = if useQ2 { nv.io2SqTail } else { nv.ioSqTail }
+    var cqHead   = if useQ2 { nv.io2CqHead } else { nv.ioCqHead }
+    var phase    = if useQ2 { nv.io2Phase  } else { nv.ioPhase  }
+    let sqDbMult = if useQ2 { u64(4) } else { u64(2) }
+    let cqDbMult = if useQ2 { u64(5) } else { u64(3) }
+
     let cid = nv.nextCid
     nv.nextCid = nv.nextCid +% 1
     let opc: byte = if isWrite { NVME_CMD_WRITE } else { NVME_CMD_READ }
     let slba: u64 = if nv.sectorSize == 4096 { block4k } else { block4k * 8 }
     let nlb: u32  = if nv.sectorSize == 4096 { 0 } else { 7 }
 
-    let sqDwords = pm.sliceMut[u32](nv.iosqPhys, 1024)
-    let base = int(nv.ioSqTail) * 16
+    let sqDwords = pm.sliceMut[u32](sqPhys, 1024)
+    let base = int(sqTail) * 16
     for w in 0..16 {
         sqDwords[base + w] = 0
     }
@@ -275,30 +396,42 @@ pub fn (nv: mut &CoreNvme) io4k(pm: arch.PhysMapper, isWrite: bool, block4k: u64
     sqDwords[base + 12] = nlb
     arch.storeReleaseU32(mut &sqDwords[base + 0], u32(opc) | (u32(cid) << 16))
 
-    nv.ioSqTail = (nv.ioSqTail + 1) & NVME_Q_MASK
-    arch.mmioWrite32(nv.mmioBase + 0x1000 + u64(2 * nv.doorbellStride), u32(nv.ioSqTail))
+    let nextTail = (sqTail + 1) & NVME_Q_MASK
+    if useQ2 { nv.io2SqTail = nextTail } else { nv.ioSqTail = nextTail }
+    arch.mmioWrite32(nv.mmioBase + 0x1000 + sqDbMult * u64(nv.doorbellStride), u32(nextTail))
 
-    let cqEntryVa = pm.hhdmBase + nv.iocqPhys + u64(nv.ioCqHead) * 16 + 12
+    let cqEntryVa = pm.hhdmBase + cqPhys + u64(cqHead) * 16 + 12
     var dw3: u32 = 0
     var tries = 0
     while tries < 10_000_000 {
         dw3 = arch.mmioRead32(cqEntryVa)
-        if ((dw3 >> 16) & 1) == u32(nv.ioPhase) {
+        if ((dw3 >> 16) & 1) == u32(phase) {
             break
         }
         arch.spinHint()
         tries += 1
     }
-    if ((dw3 >> 16) & 1) != u32(nv.ioPhase) {
+    if ((dw3 >> 16) & 1) != u32(phase) {
         return false
     }
     let ok = (dw3 >> 17) == 0
 
-    nv.ioCqHead = (nv.ioCqHead + 1) & NVME_Q_MASK
-    if nv.ioCqHead == 0 {
-        nv.ioPhase = nv.ioPhase ^ 1
+    cqHead = (cqHead + 1) & NVME_Q_MASK
+    if cqHead == 0 {
+        phase = phase ^ 1
     }
-    arch.mmioWrite32(nv.mmioBase + 0x1000 + u64(3 * nv.doorbellStride), u32(nv.ioCqHead))
+    if useQ2 {
+        nv.io2CqHead = cqHead
+        nv.io2Phase  = phase
+    } else {
+        nv.ioCqHead = cqHead
+        nv.ioPhase  = phase
+    }
+    arch.mmioWrite32(nv.mmioBase + 0x1000 + cqDbMult * u64(nv.doorbellStride), u32(cqHead))
     nv.ioOps += 1
     return ok
+}
+
+pub fn (nv: mut &CoreNvme) io4k(pm: arch.PhysMapper, isWrite: bool, block4k: u64, physBuf: u64): bool {
+    return nv.io4kOnQueue(pm, 0, isWrite, block4k, physBuf)
 }

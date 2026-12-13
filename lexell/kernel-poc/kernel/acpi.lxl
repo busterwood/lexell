@@ -1,0 +1,460 @@
+// kernel/acpi.lxl -- Static ACPI table parser (MADT/MCFG/DMAR/FADT) & lock-free PCIe ECAM MMIO
+import "arch"
+import "./pmm"
+import "./vm"
+import "./ring"
+
+pub type AcpiInfo = value record {
+    pub rsdpPhys: u64
+    pub madtFound: bool
+    pub mcfgFound: bool
+    pub dmarFound: bool
+    pub fadtFound: bool
+    pub ecamMapped: bool
+    pub ecamStartBus: byte
+    pub ecamEndBus: byte
+    pub dmarHostAddrWidth: byte
+    pub madtCpuCount: u16
+    pub drhdCount: byte
+    pub pad0: [5]byte
+    pub lapicPhys: u64
+    pub ioapicPhys: u64
+    pub ecamPhysBase: u64
+    pub ecamReads: u64
+    pub drhdPhys: [4]u64
+    pub pmTimerPort: u32
+    pub pm1aCntPort: u32
+}
+
+pub fn (AcpiInfo) empty(): AcpiInfo {
+    return AcpiInfo{
+        rsdpPhys: 0,
+        madtFound: false,
+        mcfgFound: false,
+        dmarFound: false,
+        fadtFound: false,
+        ecamMapped: false,
+        ecamStartBus: 0,
+        ecamEndBus: 0,
+        dmarHostAddrWidth: 0,
+        madtCpuCount: 0,
+        drhdCount: 0,
+        pad0: [0; 5],
+        lapicPhys: 0,
+        ioapicPhys: 0,
+        ecamPhysBase: 0,
+        ecamReads: 0,
+        drhdPhys: [0; 4],
+        pmTimerPort: 0,
+        pm1aCntPort: 0,
+    }
+}
+
+fn ensurePhysMapped(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    physAddr: u64,
+    byteLen: u64
+): bool {
+    if physAddr == 0 || byteLen == 0 {
+        return false
+    }
+    let startPage = physAddr & pmm.PAGE_MASK
+    let endPage   = (physAddr + byteLen + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    var pagePhys  = startPage
+    while pagePhys < endPage {
+        if !vm.isKernelPhysMapped(pm, kernelCr3, pagePhys) {
+            match vm.mapKernelMmioRange(pool, pm, kernelCr3, pagePhys, pmm.PAGE_SIZE) {
+                Ok(_)  {}
+                Err(_) { return false }
+            }
+        }
+        pagePhys += pmm.PAGE_SIZE
+    }
+    return true
+}
+
+fn sumBytes(bytes: &[byte], start: int, count: int): byte {
+    var acc: u32 = 0
+    for i in 0..count {
+        acc = acc +% u32(bytes[start + i])
+    }
+    return byte(acc & 0xff)
+}
+
+fn sigEq4(bytes: &[byte], off: int, s: &str): bool {
+    let target = s.bytes()
+    if len(target) < 4 || off + 4 > len(bytes) {
+        return false
+    }
+    return bytes[off] == target[0] &&
+           bytes[off + 1] == target[1] &&
+           bytes[off + 2] == target[2] &&
+           bytes[off + 3] == target[3]
+}
+
+fn parseMadt(ac: mut &AcpiInfo, tbl: &[byte]) {
+    if len(tbl) < 44 {
+        return
+    }
+    ac.madtFound = true
+    ac.lapicPhys = u64(ring.getU32LE(tbl, 36))
+    var off = 44
+    while off + 2 <= len(tbl) {
+        let recType = tbl[off]
+        let recLen  = int(tbl[off + 1])
+        if recLen < 2 || off + recLen > len(tbl) {
+            break
+        }
+        if recType == 0 && recLen >= 8 {
+            let flags = ring.getU32LE(tbl, off + 4)
+            if (flags & 3) != 0 {
+                ac.madtCpuCount += 1
+            }
+        } else if recType == 1 && recLen >= 12 {
+            let ioAddr = u64(ring.getU32LE(tbl, off + 4))
+            if ac.ioapicPhys == 0 && ioAddr != 0 {
+                ac.ioapicPhys = ioAddr
+            }
+        } else if recType == 5 && recLen >= 12 {
+            let lapic64 = ring.getU64LE(tbl, off + 4)
+            if lapic64 != 0 {
+                ac.lapicPhys = lapic64
+            }
+        } else if recType == 9 && recLen >= 16 {
+            let flags = ring.getU32LE(tbl, off + 8)
+            if (flags & 3) != 0 {
+                ac.madtCpuCount += 1
+            }
+        }
+        off += recLen
+    }
+}
+
+fn parseMcfg(
+    ac: mut &AcpiInfo,
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    tbl: &[byte]
+) {
+    if len(tbl) < 44 {
+        return
+    }
+    ac.mcfgFound = true
+    var off = 44
+    while off + 16 <= len(tbl) {
+        let base = ring.getU64LE(tbl, off + 0)
+        let seg  = ring.getU16LE(tbl, off + 8)
+        let sbus = tbl[off + 10]
+        let ebus = tbl[off + 11]
+        if seg == 0 && base != 0 && sbus == 0 {
+            ac.ecamPhysBase = base
+            ac.ecamStartBus = sbus
+            ac.ecamEndBus   = ebus
+            match vm.mapKernelMmioRange(pool, pm, kernelCr3, base, 0x10_0000) {
+                Ok(_)  { ac.ecamMapped = true }
+                Err(_) { ac.ecamMapped = false }
+            }
+            break
+        }
+        off += 16
+    }
+}
+
+fn parseDmar(ac: mut &AcpiInfo, tbl: &[byte]) {
+    if len(tbl) < 48 {
+        return
+    }
+    ac.dmarFound         = true
+    ac.dmarHostAddrWidth = tbl[36] +% 1
+    var off = 48
+    while off + 4 <= len(tbl) {
+        let stype = ring.getU16LE(tbl, off + 0)
+        let slen  = int(ring.getU16LE(tbl, off + 2))
+        if slen < 4 || off + slen > len(tbl) {
+            break
+        }
+        if stype == 0 && slen >= 16 {
+            let regBase = ring.getU64LE(tbl, off + 8)
+            if regBase != 0 && int(ac.drhdCount) < 4 {
+                ac.drhdPhys[int(ac.drhdCount)] = regBase
+                ac.drhdCount += 1
+            }
+        }
+        off += slen
+    }
+}
+
+fn parseFadt(ac: mut &AcpiInfo, tbl: &[byte]) {
+    if len(tbl) < 68 {
+        return
+    }
+    ac.fadtFound   = true
+    ac.pm1aCntPort = ring.getU32LE(tbl, 64)
+    if len(tbl) >= 80 {
+        ac.pmTimerPort = ring.getU32LE(tbl, 76)
+    }
+    if ac.pm1aCntPort == 0 && len(tbl) >= 184 && tbl[172] == 1 {
+        ac.pm1aCntPort = u32(ring.getU64LE(tbl, 176) & 0xffff_ffff)
+    }
+    if ac.pmTimerPort == 0 && len(tbl) >= 220 && tbl[208] == 1 {
+        ac.pmTimerPort = u32(ring.getU64LE(tbl, 212) & 0xffff_ffff)
+    }
+}
+
+fn parseAcpiSubtable(
+    ac: mut &AcpiInfo,
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    tablePhys: u64
+) {
+    if !ensurePhysMapped(pool, pm, kernelCr3, tablePhys, 36) {
+        return
+    }
+    let hdr = pm.sliceMut[byte](tablePhys, 36)
+    let totalLen = ring.getU32LE(hdr, 4)
+    if totalLen < 36 || totalLen > 65536 {
+        return
+    }
+    if !ensurePhysMapped(pool, pm, kernelCr3, tablePhys, u64(totalLen)) {
+        return
+    }
+    let tbl = pm.sliceMut[byte](tablePhys, int(totalLen))
+    if sumBytes(tbl, 0, int(totalLen)) != 0 {
+        return
+    }
+
+    if sigEq4(tbl, 0, "APIC") {
+        parseMadt(ac, tbl)
+    } else if sigEq4(tbl, 0, "MCFG") {
+        parseMcfg(ac, pool, pm, kernelCr3, tbl)
+    } else if sigEq4(tbl, 0, "DMAR") {
+        parseDmar(ac, tbl)
+    } else if sigEq4(tbl, 0, "FACP") {
+        parseFadt(ac, tbl)
+    }
+}
+
+pub fn (ac: mut &AcpiInfo) initOnBsp(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    rsdpPhys: u64
+) {
+    ac = AcpiInfo.empty()
+    ac.rsdpPhys = rsdpPhys
+    if rsdpPhys == 0 || !ensurePhysMapped(pool, pm, kernelCr3, rsdpPhys, 36) {
+        return
+    }
+
+    let rsdp = pm.sliceMut[byte](rsdpPhys, 36)
+    let sigStr: &str = "RSD PTR "
+    let sig = sigStr.bytes()
+    for i in 0..8 {
+        if rsdp[i] != sig[i] {
+            return
+        }
+    }
+    if sumBytes(rsdp, 0, 20) != 0 {
+        return
+    }
+
+    let rev      = rsdp[15]
+    let rsdtPhys = u64(ring.getU32LE(rsdp, 16))
+    var xsdtPhys: u64 = 0
+    if rev >= 2 {
+        let extLen = ring.getU32LE(rsdp, 20)
+        if extLen >= 36 && extLen <= 256 && ensurePhysMapped(pool, pm, kernelCr3, rsdpPhys, u64(extLen)) {
+            let extBytes = pm.sliceMut[byte](rsdpPhys, int(extLen))
+            if sumBytes(extBytes, 0, int(extLen)) == 0 {
+                xsdtPhys = ring.getU64LE(extBytes, 24)
+            }
+        }
+    }
+
+    let useXsdt = (rev >= 2) && (xsdtPhys != 0)
+    let rootPhys = if useXsdt { xsdtPhys } else { rsdtPhys }
+    let stride   = if useXsdt { 8 } else { 4 }
+    if rootPhys == 0 || !ensurePhysMapped(pool, pm, kernelCr3, rootPhys, 36) {
+        return
+    }
+
+    let rootHdr = pm.sliceMut[byte](rootPhys, 36)
+    let rootLen = ring.getU32LE(rootHdr, 4)
+    if rootLen < 36 || rootLen > 65536 || !ensurePhysMapped(pool, pm, kernelCr3, rootPhys, u64(rootLen)) {
+        return
+    }
+    let rootTbl = pm.sliceMut[byte](rootPhys, int(rootLen))
+    if sumBytes(rootTbl, 0, int(rootLen)) != 0 {
+        return
+    }
+
+    var off = 36
+    while off + stride <= int(rootLen) {
+        let entryPhys = if useXsdt {
+            ring.getU64LE(rootTbl, off)
+        } else {
+            u64(ring.getU32LE(rootTbl, off))
+        }
+        if entryPhys != 0 {
+            parseAcpiSubtable(ac, pool, pm, kernelCr3, entryPhys)
+        }
+        off += stride
+    }
+}
+
+pub fn pciCfgRead32(ac: mut &AcpiInfo, hhdmBase: u64, bus: byte, slot: byte, func: byte, reg: u16): u32 {
+    if ac.ecamMapped && bus == 0 {
+        ac.ecamReads += 1
+        let off = (u64(slot & 0x1f) << 15) | (u64(func & 0x07) << 12) | u64(reg & 0x0ffc)
+        return arch.mmioRead32(hhdmBase + ac.ecamPhysBase + off)
+    }
+    return arch.pciRead32(bus, slot, func, byte(reg & 0xfc))
+}
+
+pub fn pciCfgWrite32(ac: &AcpiInfo, hhdmBase: u64, bus: byte, slot: byte, func: byte, reg: u16, val: u32) {
+    if ac.ecamMapped && bus == 0 {
+        let off = (u64(slot & 0x1f) << 15) | (u64(func & 0x07) << 12) | u64(reg & 0x0ffc)
+        arch.mmioWrite32(hhdmBase + ac.ecamPhysBase + off, val)
+        return
+    }
+    arch.pciWrite32(bus, slot, func, byte(reg & 0xfc), val)
+}
+
+pub fn pciCfgRead16(ac: mut &AcpiInfo, hhdmBase: u64, bus: byte, slot: byte, func: byte, reg: u16): u16 {
+    let word  = pciCfgRead32(ac, hhdmBase, bus, slot, func, reg & 0x0ffc)
+    let shift = int(reg & 2) * 8
+    return u16((word >> shift) & 0xffff)
+}
+
+pub fn pciCfgRead8(ac: mut &AcpiInfo, hhdmBase: u64, bus: byte, slot: byte, func: byte, reg: u16): byte {
+    let word  = pciCfgRead32(ac, hhdmBase, bus, slot, func, reg & 0x0ffc)
+    let shift = int(reg & 3) * 8
+    return byte((word >> shift) & 0xff)
+}
+
+fn appendStr(buf: mut &[byte], pos: int, s: &str): int {
+    let bs = s.bytes()
+    var p = pos
+    for i in 0..len(bs) {
+        if p >= len(buf) { break }
+        buf[p] = bs[i]
+        p += 1
+    }
+    return p
+}
+
+fn appendU64Dec(buf: mut &[byte], pos: int, v: u64): int {
+    var tmp: [24]byte = [0; 24]
+    var n = 0
+    var x = v
+    if x == 0 {
+        tmp[0] = byte('0')
+        n = 1
+    } else {
+        while x > 0 {
+            tmp[n] = byte('0') + byte(x % 10)
+            x /= 10
+            n += 1
+        }
+    }
+    var p = pos
+    var i = n - 1
+    while i >= 0 {
+        if p >= len(buf) { break }
+        buf[p] = tmp[i]
+        p += 1
+        i -= 1
+    }
+    return p
+}
+
+fn hexChar(nib: byte): byte {
+    let n = nib & 0x0f
+    return if n < 10 { byte('0') + n } else { byte('a') + (n - 10) }
+}
+
+fn appendU64Hex(buf: mut &[byte], pos: int, v: u64, fixed16: bool): int {
+    var p = appendStr(buf, pos, "0x")
+    if fixed16 {
+        var shift = 60
+        while shift >= 0 {
+            if p >= len(buf) { break }
+            buf[p] = hexChar(byte((v >> shift) & 0x0f))
+            p += 1
+            shift -= 4
+        }
+        return p
+    }
+    if v == 0 {
+        if p < len(buf) { buf[p] = byte('0'); p += 1 }
+        return p
+    }
+    var tmp: [16]byte = [0; 16]
+    var n = 0
+    var x = v
+    while x > 0 {
+        tmp[n] = hexChar(byte(x & 0x0f))
+        x = x >> 4
+        n += 1
+    }
+    var i = n - 1
+    while i >= 0 {
+        if p >= len(buf) { break }
+        buf[p] = tmp[i]
+        p += 1
+        i -= 1
+    }
+    return p
+}
+
+pub fn (ac: &AcpiInfo) formatProcAcpi(
+    nvmeQueues: u16,
+    nvmeIrqs: u64,
+    nvmeC0Irqs: u64,
+    nvmeC1Irqs: u64,
+    patVal: u64,
+    out: mut &[byte]
+): int {
+    var p = 0
+    p = appendStr(out, p, "madt=")
+    p = appendU64Dec(out, p, if ac.madtFound { 1 } else { 0 })
+    p = appendStr(out, p, " cpus=")
+    p = appendU64Dec(out, p, u64(ac.madtCpuCount))
+    p = appendStr(out, p, " lapic=")
+    p = appendU64Hex(out, p, ac.lapicPhys, false)
+    p = appendStr(out, p, " mcfg=")
+    p = appendU64Dec(out, p, if ac.mcfgFound { 1 } else { 0 })
+    p = appendStr(out, p, " ecam=")
+    p = appendU64Hex(out, p, ac.ecamPhysBase, false)
+    p = appendStr(out, p, " ecam_reads=")
+    p = appendU64Dec(out, p, ac.ecamReads)
+    p = appendStr(out, p, " dmar=")
+    p = appendU64Dec(out, p, if ac.dmarFound { 1 } else { 0 })
+    p = appendStr(out, p, " haw=")
+    p = appendU64Dec(out, p, u64(ac.dmarHostAddrWidth))
+    p = appendStr(out, p, " drhd0=")
+    p = appendU64Hex(out, p, ac.drhdPhys[0], false)
+    p = appendStr(out, p, " fadt=")
+    p = appendU64Dec(out, p, if ac.fadtFound { 1 } else { 0 })
+    p = appendStr(out, p, " pm_tmr=")
+    p = appendU64Hex(out, p, u64(ac.pmTimerPort), false)
+    p = appendStr(out, p, " pat=")
+    p = appendU64Hex(out, p, patVal, true)
+    p = appendStr(out, p, " nvme_queues=")
+    p = appendU64Dec(out, p, u64(nvmeQueues))
+    p = appendStr(out, p, " nvme_irqs=")
+    p = appendU64Dec(out, p, nvmeIrqs)
+    p = appendStr(out, p, " nvme_c0=")
+    p = appendU64Dec(out, p, nvmeC0Irqs)
+    p = appendStr(out, p, " nvme_c1=")
+    p = appendU64Dec(out, p, nvmeC1Irqs)
+    if p < len(out) {
+        out[p] = byte('\n')
+        p += 1
+    }
+    return p
+}

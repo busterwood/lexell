@@ -5,6 +5,7 @@
 .extern ap1Main
 .extern isr_apic_timer
 .extern isr_virtio_blk
+.extern isr_nvme_irq
 .extern onUserFault
 
 /* CoreLocal & SavedRegs/Tcb offsets for Ring-3 exception isolation (must match trap.S & tcb.lxl) */
@@ -105,6 +106,15 @@ limine_fb_req:
     .quad 0x9d5827dcd881dd75, 0xa3148604f6fab11b
     .quad 0
 limine_fb_resp:
+    .quad 0
+
+    /* RSDP Request */
+    .align 8
+limine_rsdp_req:
+    .quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
+    .quad 0xc5e77b6b397e7b43, 0x27637845accdcf3c
+    .quad 0
+limine_rsdp_resp:
     .quad 0
 
 .section .limine_requests_end, "a", @progbits
@@ -260,6 +270,12 @@ load_cpu_features_and_gs:
     mov ecx, 0xc0000080
     rdmsr
     or  eax, ((1 << 11) | 1)
+    wrmsr
+
+    /* Program IA32_PAT (MSR 0x277): PA0=WB(06), PA1=WC(01), PA2=UC-(07), PA3=UC(00), PA4..7 same */
+    mov ecx, 0x00000277
+    mov eax, 0x00070106
+    mov edx, 0x00070106
     wrmsr
 
     /* Point MSR_GS_BASE to &CoreNLocal */
@@ -465,7 +481,11 @@ _start_bsp:
     lea rsi, [rip + isr_virtio_blk]
     call set_idt_gate
 
-    /* Extract Limine responses into KernelBootInfo (+0..+151) */
+    mov rdi, 0x34
+    lea rsi, [rip + isr_nvme_irq]
+    call set_idt_gate
+
+    /* Extract Limine responses into KernelBootInfo (+0..+159) */
     lea rbx, [rip + KernelBootInfo]
 
     mov rax, qword ptr [rip + limine_hhdm_resp]
@@ -603,6 +623,20 @@ _start_bsp:
     mov ax, word ptr [rdi + 32]         /* fb->bpp */
     mov word ptr [rbx + 132], ax
 .Ldone_fb:
+
+    /* Extract Limine RSDP physical address into KernelBootInfo + 152 */
+    mov qword ptr [rbx + 152], 0
+    mov rax, qword ptr [rip + limine_rsdp_resp]
+    test rax, rax
+    jz .Ldone_rsdp
+    mov rax, qword ptr [rax + 8]        /* rsdp_resp->address */
+    mov rcx, qword ptr [rbx + 0]        /* hhdmBase */
+    cmp rax, rcx
+    jb .Lsave_rsdp
+    sub rax, rcx
+.Lsave_rsdp:
+    mov qword ptr [rbx + 152], rax
+.Ldone_rsdp:
 
     /* Pass 1: Count CPUs (clamped 1..16) and record LAPIC IDs */
     mov dword ptr [rbx + 88], 1

@@ -112,6 +112,7 @@ REQ_SYMS=(
     syscall_entry
     isr_apic_timer
     isr_virtio_blk
+    isr_nvme_irq
     lxl_resume_tcb
     rt_kernel_panic
 )

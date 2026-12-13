@@ -43,6 +43,7 @@ REQUIRED_KERNEL_SYMBOLS = [
     "syscall_entry",
     "isr_apic_timer",
     "isr_virtio_blk",
+    "isr_nvme_irq",
     "lxl_resume_tcb",
     "lxl_recover_to_scheduler",
     "lxl_do_hotswap",
@@ -3210,6 +3211,100 @@ def test_gate25_phase20(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate26_driver_m1(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 26] Testing Driver M1 (q35 + intel-iommu + ACPI/ECAM + PAT WC /dev/fb0 mmap + 2-queue MSI-X NVMe)...")
+    g26_dir = tmpdir / "gate26_driver_m1"
+    iso_root = g26_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "driver_m1_test.c"),
+        "-o", str(boot_dir / "driver_m1_test.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/driver_m1_test.elf\n"
+        "    module_cmdline: driver_m1_test\n"
+    )
+
+    disk_img = g26_dir / "disk.raw"
+    disk_img.write_bytes(b"\0" * (1024 * 1024))
+    nvme_img = g26_dir / "nvme.img"
+    nvme_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+    iso_path = g26_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        disk_img,
+        timeout=60,
+        smp=2,
+        extra_args=[
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "intel-iommu,intremap=on",
+            "-drive", f"file={nvme_img},if=none,id=nv0,format=raw",
+            "-device", "nvme,drive=nv0,serial=LEXELLNVME01",
+            "-vga", "std",
+        ],
+    )
+    elapsed = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 26 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] acpi: madt=1 ",
+        " mcfg=1 ecam_mapped=1 dmar=1",
+        "[core 0] nvme-pci online (",
+        ", queues=2, msix=1)",
+        "[driver_m1 @ core 0] /proc/acpi:",
+        "pat=0x0007010600070106",
+        "nvme_queues=2",
+        "DRIVER_M1_GATE26_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 26 log:\n{log}")
+
+    expected_nvme_bytes = bytes(
+        (((b * 97) + (i * 29) + 0x3c) & 0xff)
+        for b in range(8)
+        for i in range(4096)
+    )
+    actual_nvme_bytes = nvme_img.read_bytes()[: 8 * 4096]
+    if actual_nvme_bytes != expected_nvme_bytes:
+        raise RuntimeError("Gate 26 nvme.img bytes [0..32768) on disk do not match guest-written pattern!")
+
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate 26 log:\n{log}")
+    ticks, syscalls, preempts, virqs, live_pages = (int(x) for x in tel.groups())
+    # 22 baseline + 4 NVMe Q0/Admin pages + 2 NVMe Q2 pages + any ECAM/ACPI/BAR PT frames (0 under 2M hugepages, or <= 4)
+    if live_pages < 28 or live_pages > 34:
+        raise RuntimeError(
+            f"Gate 26 unexpected live_pages={live_pages} (expected 28..34 with 0 user frame leaks)\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 26 (Driver M1 q35 + intel-iommu): nvme.img 32768 B verified on disk, "
+        f"/dev/fb0 WC mmap verified, live_pages={live_pages}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -3237,11 +3332,12 @@ def main() -> int:
         test_gate23_curl_and_self_hotswap(tmpdir, kbuild)
         test_gate24_phase19(tmpdir, kbuild)
         test_gate25_phase20(tmpdir, kbuild)
+        test_gate26_driver_m1(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-25) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-26) PASSED!")
     return 0
 
 

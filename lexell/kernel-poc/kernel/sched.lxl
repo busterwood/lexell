@@ -1280,7 +1280,9 @@ pub fn onSyscallTrap(
                 match vm.lookupUserPte(pm, cr3, pageVa) {
                     Some(e1) {
                         var flags = pteFlags
-                        if (e1 & vm.PTE_COW) != 0 {
+                        if (e1 & vm.PTE_MMIO) != 0 {
+                            flags |= vm.PTE_MMIO | (e1 & (vm.PTE_PWT | vm.PTE_PCD))
+                        } else if (e1 & vm.PTE_COW) != 0 {
                             if (a3 & PROT_WRITE) != 0 {
                                 let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa)
                             } else {
@@ -1321,15 +1323,17 @@ pub fn onSyscallTrap(
                 while pageVa < endVa {
                     match vm.detachUserPage(pm, cr3, pageVa) {
                         Some(entry) {
-                            detached[detCount] = entry & vm.PTE_ADDR_MASK
-                            detCount += 1
-                            if detCount == 64 {
-                                arch.writeCr3(cr3)
-                                performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
-                                for k in 0..detCount {
-                                    core.pool.freeFrame(pm, detached[k])
+                            if (entry & vm.PTE_MMIO) == 0 {
+                                detached[detCount] = entry & vm.PTE_ADDR_MASK
+                                detCount += 1
+                                if detCount == 64 {
+                                    arch.writeCr3(cr3)
+                                    performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
+                                    for k in 0..detCount {
+                                        core.pool.freeFrame(pm, detached[k])
+                                    }
+                                    detCount = 0
                                 }
-                                detCount = 0
                             }
                         }
                         None {}
@@ -1853,7 +1857,7 @@ fn handleMmap(
             resumeActiveSlot(core, idx)
         }
         fe = core.tcbs[idx].fds[int(rawFd)]
-        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_EXT2_FILE {
+        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_EXT2_FILE && fe.kind != tcb.FD_DEV_FB0 {
             core.tcbs[idx].regs.rax = ~u64(8) // -EBADF
             resumeActiveSlot(core, idx)
         }
@@ -1861,6 +1865,50 @@ fn handleMmap(
             core.tcbs[idx].regs.rax = ~u64(12) // -EACCES
             resumeActiveSlot(core, idx)
         }
+    }
+
+    if !isAnon && fe.kind == tcb.FD_DEV_FB0 {
+        if !core.fb.ready {
+            core.tcbs[idx].regs.rax = ~u64(18) // -ENODEV
+            resumeActiveSlot(core, idx)
+        }
+        let fbSize = u64(core.fb.pitch) * u64(core.fb.height)
+        let fbPhys = if core.fb.addr >= core.hhdmBase { core.fb.addr - core.hhdmBase } else { core.fb.addr }
+        if a6 >= fbSize || (fbPhys & 0xfff) != 0 {
+            core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            resumeActiveSlot(core, idx)
+        }
+        let availAligned = ((fbSize - a6) + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let reqAligned   = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let mapLen       = if reqAligned < availAligned { reqAligned } else { availAligned }
+        var fbBaseVa: u64 = 0
+        if isFixed {
+            if (a1 & 0xfff) != 0 || a1 >= 0x0000_7fff_0000_0000 || mapLen > (0x0000_7fff_0000_0000 - a1) {
+                core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+                resumeActiveSlot(core, idx)
+            }
+            fbBaseVa = a1
+        } else {
+            fbBaseVa = core.tcbs[idx].mmapNext
+            if fbBaseVa == 0 { fbBaseVa = uaccess.USER_MMAP_BASE }
+            if fbBaseVa >= 0x0000_7fff_0000_0000 || mapLen >= (0x0000_7fff_0000_0000 - fbBaseVa) {
+                core.tcbs[idx].regs.rax = ~u64(11) // -ENOMEM
+                resumeActiveSlot(core, idx)
+            }
+            core.tcbs[idx].mmapNext = fbBaseVa + mapLen
+        }
+        let cr3 = core.tcbs[idx].regs.cr3
+        match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, fbBaseVa, fbPhys + a6, mapLen, true) {
+            Ok(_) {
+                if isFixed { arch.writeCr3(cr3) }
+                core.tcbs[idx].regs.rax = fbBaseVa
+            }
+            Err(e) {
+                if !isFixed { core.tcbs[idx].mmapNext = fbBaseVa }
+                core.tcbs[idx].regs.rax = 0 -% u64(-e)
+            }
+        }
+        resumeActiveSlot(core, idx)
     }
 
     let alignedLen = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
@@ -1891,14 +1939,17 @@ fn handleMmap(
     var ok     = true
     while pageVa < endVa {
         var frame: u64 = 0
-        match vm.lookupUserPage(pm, cr3, pageVa) {
-            Some(existingPhys) {
-                if core.pool.getRef(pm, existingPhys) > 1 {
+        match vm.lookupUserPte(pm, cr3, pageVa) {
+            Some(existingPte) {
+                let existingPhys = existingPte & vm.PTE_ADDR_MASK
+                if (existingPte & vm.PTE_MMIO) != 0 || core.pool.getRef(pm, existingPhys) > 1 {
                     match core.pool.allocZeroed(pm) {
                         Some(newFrame) {
                             match vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, newFrame, pteFlags) {
                                 Ok(_) {
-                                    core.pool.freeFrame(pm, existingPhys)
+                                    if (existingPte & vm.PTE_MMIO) == 0 {
+                                        core.pool.freeFrame(pm, existingPhys)
+                                    }
                                     frame = newFrame
                                 }
                                 Err(_) {
@@ -2033,7 +2084,7 @@ fn handleMremap(
         match vm.detachUserPage(pm, cr3, srcVa) {
             Some(entry) {
                 let phys   = entry & vm.PTE_ADDR_MASK
-                let pflags = entry & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_COW)
+                let pflags = entry & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_COW | vm.PTE_MMIO | vm.PTE_PWT | vm.PTE_PCD)
                 match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, phys, pflags) {
                     Ok(_)  { movedPages += 1 }
                     Err(_) {
@@ -2225,6 +2276,9 @@ fn readFromFd(
     }
     if fe.kind == tcb.FD_PROC_FB {
         return fdops.readProcFb(core, pm, idx, int(fd), userVa, count)
+    }
+    if fe.kind == tcb.FD_PROC_ACPI {
+        return fdops.readProcAcpi(core, pm, idx, int(fd), userVa, count)
     }
     if fe.kind == tcb.FD_NVME_DEV {
         if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {

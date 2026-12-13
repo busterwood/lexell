@@ -31,6 +31,7 @@
 .equ CL_HOTSWAP_TIMER_RIP,   208
 .equ CL_HOTSWAP_BLK_RIP,     216
 .equ CL_HOTSWAP_UPDATE_IDT,  224
+.equ CL_NVME_IRQS,           240
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -234,6 +235,44 @@ isr_virtio_blk:
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
     and rsp, -16
     call onVirtioBlkIrq
+
+/* =========================================================================
+ * 3B. VECTOR 0x34: PER-CORE NVME MSI-X COMPLETION
+ * ========================================================================= */
+.global isr_nvme_irq
+.align 16
+isr_nvme_irq:
+    test byte ptr [rsp + 8], 3
+    jnz .Lnvme_from_user
+
+    push rax
+    push rcx
+    push rdx
+    inc qword ptr gs:[CL_NVME_IRQS]
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+.Lnvme_from_user:
+    swapgs
+    push rax
+    push rcx
+    push rdx
+    inc qword ptr gs:[CL_NVME_IRQS]
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    swapgs
+    iretq
 
 /* =========================================================================
  * 4. RESUME TCB: lxl_resume_tcb(rdi = &CoreLocal, rsi = &Tcb): never
