@@ -156,8 +156,30 @@ def test_gate0_and_gate1() -> None:
     ))
 
 
+def verify_kernel_elf_invariants(kernel_elf: Path, disasm_path: Path, label: str) -> None:
+    disasm = disasm_path.read_text()
+
+    if re.search(r"\t(.*[ \t])?lock\b", disasm, re.IGNORECASE):
+        raise RuntimeError(f"Unexpected LOCK instruction found in {label}")
+    if re.search(r"\b[xyz]mm[0-9]+\b", disasm, re.IGNORECASE):
+        raise RuntimeError(f"Unexpected XMM/YMM/ZMM instruction found in {label}")
+
+    syms = run_checked([NM, "-P", "-g", "--defined-only", str(kernel_elf)]).stdout
+    for sym in REQUIRED_KERNEL_SYMBOLS:
+        if not re.search(rf"^{re.escape(sym)}\s+T\s", syms, re.MULTILINE):
+            raise RuntimeError(f"Missing required text symbol in {label}: {sym}")
+
+    resume_disasm = extract_function_disasm(disasm, "lxl_resume_tcb")
+    if not re.search(r"\bsar\s+rax,\s*(?:0x2f|47)\b", resume_disasm, re.IGNORECASE):
+        raise RuntimeError(
+            f"lxl_resume_tcb missing CVE-2012-0217 non-canonical RCX check (`sar rax, 0x2f` / `47`) in {label}:\n"
+            + resume_disasm
+        )
+    print(f"  VERIFIED ({label}): 0 LOCK, 0 XMM/YMM/ZMM, all {len(REQUIRED_KERNEL_SYMBOLS)} symbols + CVE-2012-0217")
+
+
 def test_kernel_invariants(tmpdir: Path) -> Path:
-    print("[Invariants] Building full kernel.elf via build_and_run_qemu.sh --link-only...")
+    print("[Invariants] Building full kernel.elf via build_and_run_qemu.sh --link-only (default --emit-obj)...")
     kbuild = tmpdir / "kernel_build"
     res = run_checked(
         [str(KERNEL_POC / "scripts" / "build_and_run_qemu.sh"), "--link-only"],
@@ -167,27 +189,27 @@ def test_kernel_invariants(tmpdir: Path) -> Path:
         if line.startswith("VERIFIED:") or line.startswith("PASS:"):
             print(f"  {line}")
 
-    kernel_elf = kbuild / "iso_root" / "boot" / "kernel.elf"
-    disasm_path = kbuild / "kernel.disasm.txt"
-    disasm = disasm_path.read_text()
+    verify_kernel_elf_invariants(
+        kbuild / "iso_root" / "boot" / "kernel.elf",
+        kbuild / "kernel.disasm.txt",
+        "default --emit-obj",
+    )
 
-    if re.search(r"\t(.*[ \t])?lock\b", disasm, re.IGNORECASE):
-        raise RuntimeError("Unexpected LOCK instruction found in kernel.elf")
-    if re.search(r"\b[xyz]mm[0-9]+\b", disasm, re.IGNORECASE):
-        raise RuntimeError("Unexpected XMM/YMM/ZMM instruction found in kernel.elf")
+    print("[Invariants] Cross-checking full kernel.elf via build_and_run_qemu.sh --link-only --emit-c...")
+    kbuild_c = tmpdir / "kernel_build_emitc"
+    res_c = run_checked(
+        [str(KERNEL_POC / "scripts" / "build_and_run_qemu.sh"), "--link-only", "--emit-c"],
+        env={"BUILD_DIR": str(kbuild_c)},
+    )
+    for line in res_c.stdout.splitlines():
+        if line.startswith("VERIFIED:") or line.startswith("PASS:"):
+            print(f"  {line}")
 
-    syms = run_checked([NM, "-P", "-g", "--defined-only", str(kernel_elf)]).stdout
-    for sym in REQUIRED_KERNEL_SYMBOLS:
-        if not re.search(rf"^{re.escape(sym)}\s+T\s", syms, re.MULTILINE):
-            raise RuntimeError(f"Missing required text symbol in kernel.elf: {sym}")
-
-    resume_disasm = extract_function_disasm(disasm, "lxl_resume_tcb")
-    if not re.search(r"\bsar\s+rax,\s*(?:0x2f|47)\b", resume_disasm, re.IGNORECASE):
-        raise RuntimeError(
-            "lxl_resume_tcb missing CVE-2012-0217 non-canonical RCX check (`sar rax, 0x2f` / `47`):\n"
-            + resume_disasm
-        )
-    print("  VERIFIED: CVE-2012-0217 non-canonical RCX check (`sar rax, 0x2f`) present in lxl_resume_tcb")
+    verify_kernel_elf_invariants(
+        kbuild_c / "iso_root" / "boot" / "kernel.elf",
+        kbuild_c / "kernel.disasm.txt",
+        "--emit-c cross-check",
+    )
     return kbuild
 
 
@@ -2249,6 +2271,35 @@ def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
         f"  PASS Gate 21B (kernel_native.elf + lexell_native_app): QEMU exit=33, ticks={ticks_b}, "
         f"syscalls={syscalls_b}, preempts={preempts_b}, virtio_irqs={virqs_b}, live_pages={live_b} (== 24), "
         f"e2fsck=0, elapsed={elapsed_b:.2f}s"
+    )
+
+    # 21C: Cross-check boot of --emit-c kernel.elf (from tmpdir / kernel_build_emitc)
+    emitc_elf = tmpdir / "kernel_build_emitc" / "iso_root" / "boot" / "kernel.elf"
+    shutil.copy2(emitc_elf, boot_dir_a / "kernel.elf")
+    iso_c = g21_dir / "kernel_emitc.iso"
+    build_limine_iso(iso_root_a, iso_c)
+    t_start_c = time.monotonic()
+    rc_c, log_c = run_qemu_iso(iso_c, disk_a, timeout=90)
+    elapsed_c = time.monotonic() - t_start_c
+    if rc_c != 33:
+        raise RuntimeError(f"Gate 21C (--emit-c cross-check) QEMU exited with status {rc_c} (expected 33)\n{log_c}")
+    for marker in (
+        "[core 0] virtio-blk-pci dual MSI-X queues online",
+        "[musl user @ core 0] uname: LexellKernel 0.1.0-shared-nothing (x86_64)",
+        "stream complete: 67108864 bytes, 1048576 lines counted via zero-lock cross-core pipe in",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_c:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 21C log:\n{log_c}")
+    tel_c = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_c,
+        re.MULTILINE,
+    )
+    if not tel_c or int(tel_c.group(5)) != 22:
+        raise RuntimeError(f"Gate 21C telemetry mismatch (expected live_pages == 22):\n{log_c}")
+    print(
+        f"  PASS Gate 21C (--emit-c cross-check 64 MiB streaming): QEMU exit=33, live_pages=22, elapsed={elapsed_c:.2f}s"
     )
 
 

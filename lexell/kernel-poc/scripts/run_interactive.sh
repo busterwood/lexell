@@ -2,14 +2,17 @@
 set -euo pipefail
 
 # Build & boot LexellKernel in interactive COM1 TTY mode (no mod1, fd 0 -> FD_SERIAL)
-# Usage: run_interactive.sh [--smoke]
+# Usage: run_interactive.sh [--smoke] [--emit-c|--emit-obj]
 
 SMOKE=0
+BUILD_MODE_FLAG="--emit-obj"
 for arg in "$@"; do
     case "$arg" in
-        --smoke) SMOKE=1 ;;
+        --smoke)    SMOKE=1 ;;
+        --emit-c)   BUILD_MODE_FLAG="--emit-c" ;;
+        --emit-obj) BUILD_MODE_FLAG="--emit-obj" ;;
         -h|--help)
-            echo "Usage: $0 [--smoke]"
+            echo "Usage: $0 [--smoke] [--emit-c|--emit-obj]"
             exit 0
             ;;
         *)
@@ -41,8 +44,8 @@ ISO_ROOT="${WORK_DIR}/iso_root"
 BIN_DIR="${WORK_DIR}/initrd_bins"
 mkdir -p "${ISO_ROOT}/boot" "${BIN_DIR}"
 
-echo "[1/5] Building kernel.elf..."
-BUILD_DIR="$KBUILD" bash "${SCRIPT_DIR}/build_and_run_qemu.sh" --link-only >/dev/null
+echo "[1/5] Building kernel.elf (${BUILD_MODE_FLAG})..."
+BUILD_DIR="$KBUILD" bash "${SCRIPT_DIR}/build_and_run_qemu.sh" --link-only "${BUILD_MODE_FLAG}" >/dev/null
 cp "${KBUILD}/iso_root/boot/kernel.elf" "${ISO_ROOT}/boot/kernel.elf"
 
 echo "[2/5] Building mini_sh.elf & initrd binaries..."

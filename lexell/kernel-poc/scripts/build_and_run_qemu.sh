@@ -2,14 +2,17 @@
 set -euo pipefail
 
 # Build & QEMU test harness for LexellKernel 2-Core PoC
-# Usage: build_and_run_qemu.sh [--link-only]
+# Usage: build_and_run_qemu.sh [--link-only] [--emit-c|--emit-obj]
 
 LINK_ONLY=0
+EMIT_C=0
 for arg in "$@"; do
     case "$arg" in
         --link-only) LINK_ONLY=1 ;;
+        --emit-c)    EMIT_C=1 ;;
+        --emit-obj)  EMIT_C=0 ;;
         -h|--help)
-            echo "Usage: $0 [--link-only]"
+            echo "Usage: $0 [--link-only] [--emit-c|--emit-obj]"
             exit 0
             ;;
         *)
@@ -26,6 +29,7 @@ cd "$KERNEL_POC"
 
 export LXL_LIB="${LXL_LIB:-${REPO_ROOT}/lexell/lib}"
 LEXELLC="${LEXELLC:-${REPO_ROOT}/lexell/compiler/out/lxlc}"
+AS="${AS:-as}"
 CC="${CC:-cc}"
 LD="${LD:-ld}"
 NM="${NM:-nm}"
@@ -60,14 +64,19 @@ else
 fi
 
 echo "[3/6] Assembling x86_64 Limine bootstrap & single-stack trap stubs..."
-"${CC}" -m64 -c boot/boot.S -o "${BUILD_DIR}/boot.o"
-"${CC}" -m64 -c boot/trap.S -o "${BUILD_DIR}/trap.o"
+"${AS}" --64 boot/boot.S -o "${BUILD_DIR}/boot.o"
+"${AS}" --64 boot/trap.S -o "${BUILD_DIR}/trap.o"
 
-echo "[4/6] Compiling Lexell kernel modules (--kernel GPR-only mode)..."
-"${LEXELLC}" kernel/boot.lxl --kernel --emit-c -L lib > "${BUILD_DIR}/lexell_kernel.c"
-"${CC}" -m64 -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
-    -fcf-protection=none -mno-red-zone -mgeneral-regs-only -mcmodel=kernel \
-    -c "${BUILD_DIR}/lexell_kernel.c" -o "${BUILD_DIR}/lexell_kernel.o"
+if [ "${EMIT_C}" -eq 0 ]; then
+    echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-obj, zero-GCC)..."
+    "${LEXELLC}" kernel/boot.lxl --kernel --emit-obj -L lib -o "${BUILD_DIR}/lexell_kernel.o"
+else
+    echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-c GPR-only mode)..."
+    "${LEXELLC}" kernel/boot.lxl --kernel --emit-c -L lib > "${BUILD_DIR}/lexell_kernel.c"
+    "${CC}" -m64 -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+        -fcf-protection=none -mno-red-zone -mgeneral-regs-only -mcmodel=kernel \
+        -c "${BUILD_DIR}/lexell_kernel.c" -o "${BUILD_DIR}/lexell_kernel.o"
+fi
 
 echo "[5/6] Linking higher-half kernel.elf & verifying ABI/0-LOCK/0-XMM/symbols..."
 "${LD}" -m elf_x86_64 -nostdlib -static --no-undefined -z max-page-size=0x1000 \

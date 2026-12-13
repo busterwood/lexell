@@ -1,0 +1,535 @@
+// kernel/signals.lxl -- Signal queue, alarm timers, and Ring-3 rt_sigframe delivery/restore
+import "arch"
+import "./pmm"
+import "./tcb"
+import "./ring"
+import "./pipe"
+import "./uaccess"
+
+const SIG_BLOCK: u64           = 0
+const SIG_UNBLOCK: u64         = 1
+const SIG_SETMASK: u64         = 2
+const SIG_FRAME_MAGIC: u64     = 0x53494752_45543031
+
+pub fn resetTcbSignals(core: mut &tcb.CoreLocal, idx: int, keepMask: bool, keepIgn: bool) {
+    for s in 0..32 {
+        if !keepIgn || core.tcbs[idx].sigHandlers[s] > 1 {
+            core.tcbs[idx].sigHandlers[s] = 0
+        }
+        core.tcbs[idx].sigRestorers[s] = 0
+        core.tcbs[idx].sigFlags[s]     = 0
+    }
+    if !keepMask {
+        core.tcbs[idx].sigMask = 0
+    }
+    core.tcbs[idx].sigPending         = 0
+    core.tcbs[idx].alarmTick          = 0
+    core.tcbs[idx].alarmIntervalTicks = 0
+}
+
+pub fn copyTcbSignals(core: mut &tcb.CoreLocal, dstIdx: int, srcIdx: int) {
+    for s in 0..32 {
+        core.tcbs[dstIdx].sigHandlers[s]  = core.tcbs[srcIdx].sigHandlers[s]
+        core.tcbs[dstIdx].sigRestorers[s] = core.tcbs[srcIdx].sigRestorers[s]
+        core.tcbs[dstIdx].sigFlags[s]     = core.tcbs[srcIdx].sigFlags[s]
+    }
+    core.tcbs[dstIdx].sigMask            = core.tcbs[srcIdx].sigMask
+    core.tcbs[dstIdx].sigPending         = 0
+    core.tcbs[dstIdx].alarmTick          = 0
+    core.tcbs[dstIdx].alarmIntervalTicks = 0
+}
+
+fn cancelTaskWaitForSignal(core: mut &tcb.CoreLocal, targetIdx: int) {
+    var shouldWake = false
+    var wakeRax: u64 = ~u64(3) // -EINTR (-4)
+    match core.tcbs[targetIdx].cont {
+        tcb.SyscallCont.WaitVirtioBlk(_, _) {
+            return
+        }
+        tcb.SyscallCont.WaitPipeWrite(_, _, _, written) {
+            wakeRax = if written > 0 { u64(written) } else { ~u64(3) }
+            shouldWake = true
+        }
+        tcb.SyscallCont.WaitFutex(_) {
+            for w in 0..tcb.MAX_TCBS {
+                if core.futexWaiters[w].used &&
+                   core.futexWaiters[w].coreId == core.coreId &&
+                   core.futexWaiters[w].tcbIdx == byte(targetIdx) {
+                    core.futexWaiters[w].used = false
+                }
+            }
+            shouldWake = true
+        }
+        tcb.SyscallCont.None {
+            for p in 0..pipe.MAX_PIPES {
+                match core.pipes[p].reader {
+                    pipe.PipeReader.ParkedPosix(rIdx, _, _) {
+                        if rIdx == byte(targetIdx) {
+                            core.pipes[p].reader = pipe.PipeReader.None
+                            shouldWake = true
+                        }
+                    }
+                    pipe.PipeReader.None {}
+                }
+            }
+        }
+        else {
+            shouldWake = true
+        }
+    }
+    if shouldWake {
+        core.tcbs[targetIdx].cont     = tcb.SyscallCont.None
+        core.tcbs[targetIdx].regs.rax = wakeRax
+        core.enqueueReady(byte(targetIdx))
+    }
+}
+
+pub fn queueSignal(core: mut &tcb.CoreLocal, targetIdx: int, sig: int) {
+    if sig < 1 || sig > 31 {
+        return
+    }
+    match core.tcbs[targetIdx].state {
+        tcb.TaskState.Free   { return }
+        tcb.TaskState.Zombie { return }
+        else {}
+    }
+    let h = core.tcbs[targetIdx].sigHandlers[sig]
+    let defIgn = (h == 0 && (sig == 17 || sig == 23 || sig == 28))
+    if sig != 9 && (h == 1 || defIgn) {
+        return
+    }
+    let bit = u64(1) << (sig - 1)
+    core.tcbs[targetIdx].sigPending |= bit
+    let deliverableNow = (sig == 9) || ((core.tcbs[targetIdx].sigMask & bit) == 0)
+    if deliverableNow {
+        match core.tcbs[targetIdx].state {
+            tcb.TaskState.Waiting {
+                cancelTaskWaitForSignal(core, targetIdx)
+            }
+            else {}
+        }
+    }
+}
+
+pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
+    let pm  = arch.PhysMapper.new(core.hhdmBase)
+    let cr3 = core.tcbs[idx].regs.cr3
+    if cr3 == 0 {
+        return 0
+    }
+    while true {
+        let pend = core.tcbs[idx].sigPending
+        let eff  = pend & (~core.tcbs[idx].sigMask | (u64(1) << 8))
+        if eff == 0 {
+            return 0
+        }
+        var sig: int = 0
+        for s in 1..32 {
+            if (eff & (u64(1) << (s - 1))) != 0 {
+                sig = s
+                break
+            }
+        }
+        if sig == 0 {
+            return 0
+        }
+        let bit = u64(1) << (sig - 1)
+        core.tcbs[idx].sigPending &= ~bit
+
+        if sig == 9 {
+            return 9
+        }
+        let handler = core.tcbs[idx].sigHandlers[sig]
+        if handler == 1 {
+            continue
+        }
+        if handler == 0 {
+            if sig == 17 || sig == 23 || sig == 28 {
+                continue
+            }
+            return u64(sig)
+        }
+        let restorer = core.tcbs[idx].sigRestorers[sig]
+        if restorer == 0 {
+            return u64(sig)
+        }
+
+        let r         = core.tcbs[idx].regs
+        let frameBase = (r.rsp -% 128 -% 1088) & ~u64(15)
+        let newRsp    = frameBase -% 8
+        if frameBase + 1072 > uaccess.USER_STACK_TOP {
+            return 11
+        }
+        if !uaccess.ensureUserStackPages(mut &core.pool, pm, cr3, newRsp, frameBase + 1072) {
+            return 11
+        }
+
+        var restBuf: [8]byte = [0; 8]
+        ring.putU64LE(mut &restBuf, 0, restorer)
+        if !uaccess.copyToUser(pm, cr3, newRsp, &restBuf) {
+            return 11
+        }
+
+        var ucBuf: [344]byte = [0; 344]
+        ring.putU64LE(mut &ucBuf, 40 + 0 * 8,  r.r8)
+        ring.putU64LE(mut &ucBuf, 40 + 1 * 8,  r.r9)
+        ring.putU64LE(mut &ucBuf, 40 + 2 * 8,  r.r10)
+        ring.putU64LE(mut &ucBuf, 40 + 3 * 8,  r.r11)
+        ring.putU64LE(mut &ucBuf, 40 + 4 * 8,  r.r12)
+        ring.putU64LE(mut &ucBuf, 40 + 5 * 8,  r.r13)
+        ring.putU64LE(mut &ucBuf, 40 + 6 * 8,  r.r14)
+        ring.putU64LE(mut &ucBuf, 40 + 7 * 8,  r.r15)
+        ring.putU64LE(mut &ucBuf, 40 + 8 * 8,  r.rdi)
+        ring.putU64LE(mut &ucBuf, 40 + 9 * 8,  r.rsi)
+        ring.putU64LE(mut &ucBuf, 40 + 10 * 8, r.rbp)
+        ring.putU64LE(mut &ucBuf, 40 + 11 * 8, r.rbx)
+        ring.putU64LE(mut &ucBuf, 40 + 12 * 8, r.rdx)
+        ring.putU64LE(mut &ucBuf, 40 + 13 * 8, r.rax)
+        ring.putU64LE(mut &ucBuf, 40 + 14 * 8, r.rcx)
+        ring.putU64LE(mut &ucBuf, 40 + 15 * 8, r.rsp)
+        ring.putU64LE(mut &ucBuf, 40 + 16 * 8, r.rip)
+        ring.putU64LE(mut &ucBuf, 40 + 17 * 8, r.rflags)
+        ring.putU64LE(mut &ucBuf, 296, core.tcbs[idx].sigMask)
+        ring.putU64LE(mut &ucBuf, 320, SIG_FRAME_MAGIC)
+        ring.putU64LE(mut &ucBuf, 328, r.fsBase)
+        if !uaccess.copyToUser(pm, cr3, frameBase, &ucBuf) {
+            return 11
+        }
+
+        var siBuf: [128]byte = [0; 128]
+        ring.putI32LE(mut &siBuf, 0, i32(sig))
+        ring.putI32LE(mut &siBuf, 8, 0)
+        if !uaccess.copyToUser(pm, cr3, frameBase + 944, &siBuf) {
+            return 11
+        }
+
+        if (core.tcbs[idx].sigFlags[sig] & tcb.SA_FLAG_NODEFER) == 0 {
+            core.tcbs[idx].sigMask |= bit
+        }
+        if (core.tcbs[idx].sigFlags[sig] & tcb.SA_FLAG_RESETHAND) != 0 {
+            core.tcbs[idx].sigHandlers[sig] = 0
+        }
+
+        core.tcbs[idx].regs.rdi    = u64(sig)
+        core.tcbs[idx].regs.rsi    = frameBase + 944
+        core.tcbs[idx].regs.rdx    = frameBase
+        core.tcbs[idx].regs.rip    = handler
+        core.tcbs[idx].regs.rsp    = newRsp
+        core.tcbs[idx].regs.rflags = (r.rflags & ~u64(0x400)) | 0x0202
+        core.tcbs[idx].entryMode   = tcb.MODE_IRET
+        return 0
+    }
+}
+
+pub fn checkAlarmTimers(core: mut &tcb.CoreLocal) {
+    let now = arch.loadAcquireU64(&core.ticks)
+    for i in 0..tcb.MAX_TCBS {
+        var active = false
+        match core.tcbs[i].state {
+            tcb.TaskState.Free {}
+            tcb.TaskState.Zombie {}
+            else { active = true }
+        }
+        if active {
+            let at = core.tcbs[i].alarmTick
+            if at != 0 && now >= at {
+                if core.tcbs[i].alarmIntervalTicks != 0 {
+                    core.tcbs[i].alarmTick = now +% core.tcbs[i].alarmIntervalTicks
+                } else {
+                    core.tcbs[i].alarmTick = 0
+                }
+                queueSignal(core, i, 14) // SIGALRM
+            }
+        }
+    }
+}
+
+pub fn rtSigaction(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    sigU64: u64,
+    actVa: u64,
+    oldActVa: u64,
+    sigsetSize: u64
+): u64 {
+    if sigsetSize != 8 || sigU64 == 0 || sigU64 > 64 {
+        return ~u64(21) // -EINVAL
+    }
+    if (sigU64 == 9 || sigU64 == 19) && actVa != 0 {
+        return ~u64(21) // -EINVAL
+    }
+    let cr3 = core.tcbs[idx].regs.cr3
+    if sigU64 >= 32 {
+        if oldActVa != 0 {
+            var z32: [32]byte = [0; 32]
+            if !uaccess.copyToUser(pm, cr3, oldActVa, &z32) {
+                return ~u64(13) // -EFAULT
+            }
+        }
+        return 0
+    }
+    let sig = int(sigU64)
+    if oldActVa != 0 {
+        var oldBuf: [32]byte = [0; 32]
+        let oldHandler = core.tcbs[idx].sigHandlers[sig]
+        let oldRest    = core.tcbs[idx].sigRestorers[sig]
+        let cf         = core.tcbs[idx].sigFlags[sig]
+        var oldFlags: u64 = 0
+        if (cf & tcb.SA_FLAG_SIGINFO) != 0   { oldFlags |= 0x0000_0004 }
+        if (cf & tcb.SA_FLAG_RESETHAND) != 0 { oldFlags |= 0x8000_0000 }
+        if (cf & tcb.SA_FLAG_NODEFER) != 0   { oldFlags |= 0x4000_0000 }
+        if (cf & tcb.SA_FLAG_RESTART) != 0   { oldFlags |= 0x1000_0000 }
+        if oldRest != 0                      { oldFlags |= 0x0400_0000 }
+        ring.putU64LE(mut &oldBuf, 0, oldHandler)
+        ring.putU64LE(mut &oldBuf, 8, oldFlags)
+        ring.putU64LE(mut &oldBuf, 16, oldRest)
+        if !uaccess.copyToUser(pm, cr3, oldActVa, &oldBuf) {
+            return ~u64(13) // -EFAULT
+        }
+    }
+    if actVa != 0 {
+        var actBuf: [32]byte = [0; 32]
+        if !uaccess.copyFromUser(pm, cr3, actVa, mut &actBuf) {
+            return ~u64(13) // -EFAULT
+        }
+        let handler  = ring.getU64LE(&actBuf, 0)
+        let flags    = ring.getU64LE(&actBuf, 8)
+        let restorer = ring.getU64LE(&actBuf, 16)
+        var cf: byte = 0
+        if (flags & 0x0000_0004) != 0 { cf |= tcb.SA_FLAG_SIGINFO }
+        if (flags & 0x8000_0000) != 0 { cf |= tcb.SA_FLAG_RESETHAND }
+        if (flags & 0x4000_0000) != 0 { cf |= tcb.SA_FLAG_NODEFER }
+        if (flags & 0x1000_0000) != 0 { cf |= tcb.SA_FLAG_RESTART }
+        core.tcbs[idx].sigHandlers[sig]  = handler
+        core.tcbs[idx].sigRestorers[sig] = restorer
+        core.tcbs[idx].sigFlags[sig]     = cf
+    }
+    return 0
+}
+
+pub fn rtSigprocmask(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    how: u64,
+    setVa: u64,
+    oldSetVa: u64,
+    sigsetSize: u64
+): u64 {
+    if sigsetSize != 8 {
+        return ~u64(21) // -EINVAL
+    }
+    let cr3 = core.tcbs[idx].regs.cr3
+    if oldSetVa != 0 {
+        var oldBuf: [8]byte = [0; 8]
+        ring.putU64LE(mut &oldBuf, 0, core.tcbs[idx].sigMask)
+        if !uaccess.copyToUser(pm, cr3, oldSetVa, &oldBuf) {
+            return ~u64(13) // -EFAULT
+        }
+    }
+    if setVa != 0 {
+        var setBuf: [8]byte = [0; 8]
+        if !uaccess.copyFromUser(pm, cr3, setVa, mut &setBuf) {
+            return ~u64(13) // -EFAULT
+        }
+        let unmaskable: u64 = (u64(1) << 8) | (u64(1) << 18)
+        let newSet = ring.getU64LE(&setBuf, 0) & ~unmaskable
+        if how == SIG_BLOCK {
+            core.tcbs[idx].sigMask |= newSet
+        } else if how == SIG_UNBLOCK {
+            core.tcbs[idx].sigMask &= ~newSet
+        } else if how == SIG_SETMASK {
+            core.tcbs[idx].sigMask = newSet
+        } else {
+            return ~u64(21) // -EINVAL
+        }
+    }
+    return 0
+}
+
+pub fn rtSigreturn(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
+    let cr3       = core.tcbs[idx].regs.cr3
+    let frameBase = core.tcbs[idx].regs.rsp
+    var frameBuf: [336]byte = [0; 336]
+    if !uaccess.copyFromUser(pm, cr3, frameBase, mut &frameBuf) {
+        return false
+    }
+    if ring.getU64LE(&frameBuf, 320) != SIG_FRAME_MAGIC {
+        return false
+    }
+
+    core.tcbs[idx].regs.r8     = ring.getU64LE(&frameBuf, 40 + 0 * 8)
+    core.tcbs[idx].regs.r9     = ring.getU64LE(&frameBuf, 40 + 1 * 8)
+    core.tcbs[idx].regs.r10    = ring.getU64LE(&frameBuf, 40 + 2 * 8)
+    core.tcbs[idx].regs.r11    = ring.getU64LE(&frameBuf, 40 + 3 * 8)
+    core.tcbs[idx].regs.r12    = ring.getU64LE(&frameBuf, 40 + 4 * 8)
+    core.tcbs[idx].regs.r13    = ring.getU64LE(&frameBuf, 40 + 5 * 8)
+    core.tcbs[idx].regs.r14    = ring.getU64LE(&frameBuf, 40 + 6 * 8)
+    core.tcbs[idx].regs.r15    = ring.getU64LE(&frameBuf, 40 + 7 * 8)
+    core.tcbs[idx].regs.rdi    = ring.getU64LE(&frameBuf, 40 + 8 * 8)
+    core.tcbs[idx].regs.rsi    = ring.getU64LE(&frameBuf, 40 + 9 * 8)
+    core.tcbs[idx].regs.rbp    = ring.getU64LE(&frameBuf, 40 + 10 * 8)
+    core.tcbs[idx].regs.rbx    = ring.getU64LE(&frameBuf, 40 + 11 * 8)
+    core.tcbs[idx].regs.rdx    = ring.getU64LE(&frameBuf, 40 + 12 * 8)
+    core.tcbs[idx].regs.rax    = ring.getU64LE(&frameBuf, 40 + 13 * 8)
+    core.tcbs[idx].regs.rcx    = ring.getU64LE(&frameBuf, 40 + 14 * 8)
+    core.tcbs[idx].regs.rsp    = ring.getU64LE(&frameBuf, 40 + 15 * 8)
+    core.tcbs[idx].regs.rip    = ring.getU64LE(&frameBuf, 40 + 16 * 8)
+    let efl                    = ring.getU64LE(&frameBuf, 40 + 17 * 8)
+    core.tcbs[idx].regs.rflags = (efl & 0x3fffff) | 0x0202
+    core.tcbs[idx].regs.fsBase = ring.getU64LE(&frameBuf, 328)
+    let unmaskable: u64        = (u64(1) << 8) | (u64(1) << 18)
+    core.tcbs[idx].sigMask     = ring.getU64LE(&frameBuf, 296) & ~unmaskable
+    core.tcbs[idx].entryMode   = tcb.MODE_IRET
+    return true
+}
+
+pub fn sysAlarm(core: mut &tcb.CoreLocal, idx: int, secsU64: u64): u64 {
+    let now = arch.loadAcquireU64(&core.ticks)
+    var oldRemSec: u64 = 0
+    if core.tcbs[idx].alarmTick > now {
+        oldRemSec = (core.tcbs[idx].alarmTick - now + 999) / 1000
+        if oldRemSec == 0 {
+            oldRemSec = 1
+        }
+    }
+    let secs = u64(u32(secsU64 & 0xffff_ffff))
+    core.tcbs[idx].alarmIntervalTicks = 0
+    if secs == 0 {
+        core.tcbs[idx].alarmTick = 0
+    } else {
+        let clamped = if secs > 1_000_000 { u64(1_000_000) } else { secs }
+        core.tcbs[idx].alarmTick = now +% (clamped * 1000)
+    }
+    return oldRemSec
+}
+
+pub fn sysSetitimer(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    which: u64,
+    newVa: u64,
+    oldVa: u64
+): u64 {
+    if which != 0 {
+        return ~u64(21) // -EINVAL
+    }
+    let cr3 = core.tcbs[idx].regs.cr3
+    let now = arch.loadAcquireU64(&core.ticks)
+    if oldVa != 0 {
+        let remMs = if core.tcbs[idx].alarmTick > now { core.tcbs[idx].alarmTick - now } else { 0 }
+        let intMs = core.tcbs[idx].alarmIntervalTicks
+        var oldBuf: [32]byte = [0; 32]
+        ring.putU64LE(mut &oldBuf, 0, intMs / 1000)
+        ring.putU64LE(mut &oldBuf, 8, (intMs % 1000) * 1000)
+        ring.putU64LE(mut &oldBuf, 16, remMs / 1000)
+        ring.putU64LE(mut &oldBuf, 24, (remMs % 1000) * 1000)
+        if !uaccess.copyToUser(pm, cr3, oldVa, &oldBuf) {
+            return ~u64(13) // -EFAULT
+        }
+    }
+    if newVa != 0 {
+        var newBuf: [32]byte = [0; 32]
+        if !uaccess.copyFromUser(pm, cr3, newVa, mut &newBuf) {
+            return ~u64(13) // -EFAULT
+        }
+        let intSec  = ring.getU64LE(&newBuf, 0)
+        let intUsec = ring.getU64LE(&newBuf, 8)
+        let valSec  = ring.getU64LE(&newBuf, 16)
+        let valUsec = ring.getU64LE(&newBuf, 24)
+        if (intSec >> 63) != 0 || (intUsec >> 63) != 0 || intUsec >= 1_000_000 ||
+           (valSec >> 63) != 0 || (valUsec >> 63) != 0 || valUsec >= 1_000_000 {
+            return ~u64(21) // -EINVAL
+        }
+        let intSecC = if intSec > 1_000_000 { u64(1_000_000) } else { intSec }
+        let valSecC = if valSec > 1_000_000 { u64(1_000_000) } else { valSec }
+        var intMs = intSecC * 1000 + (intUsec + 999) / 1000
+        if (intSec != 0 || intUsec != 0) && intMs == 0 {
+            intMs = 1
+        }
+        var valMs = valSecC * 1000 + (valUsec + 999) / 1000
+        if (valSec != 0 || valUsec != 0) && valMs == 0 {
+            valMs = 1
+        }
+        core.tcbs[idx].alarmIntervalTicks = intMs
+        core.tcbs[idx].alarmTick = if valMs == 0 { 0 } else { now +% valMs }
+    }
+    return 0
+}
+
+pub fn sysTkill(
+    core: mut &tcb.CoreLocal,
+    tidU64: u64,
+    sigU64: u64,
+    checkTgid: bool,
+    tgidU64: u64
+): u64 {
+    if sigU64 > 64 {
+        return ~u64(21) // -EINVAL
+    }
+    if tidU64 == 0 || tidU64 > 0xffff {
+        return ~u64(2) // -ESRCH
+    }
+    let wantTid  = u16(tidU64)
+    let wantTgid = u16(tgidU64)
+    var targetIdx: int = -1
+    for i in 0..tcb.MAX_TCBS {
+        var active = false
+        match core.tcbs[i].state {
+            tcb.TaskState.Free {}
+            tcb.TaskState.Zombie {}
+            else { active = true }
+        }
+        if active && core.tcbs[i].id == wantTid {
+            if !checkTgid || core.tcbs[i].tgid == wantTgid || core.tcbs[i].id == wantTgid {
+                targetIdx = i
+                break
+            }
+        }
+    }
+    if targetIdx < 0 {
+        return ~u64(2) // -ESRCH
+    }
+    if sigU64 > 0 && sigU64 <= 31 {
+        queueSignal(core, targetIdx, int(sigU64))
+    }
+    return 0
+}
+
+pub fn sysKill(core: mut &tcb.CoreLocal, pidU64: u64, sigU64: u64): u64 {
+    if pidU64 == 0 || pidU64 > 0xffff {
+        return ~u64(2) // -ESRCH (-3)
+    }
+    if sigU64 > 64 {
+        return ~u64(21) // -EINVAL
+    }
+    let wantPid = u16(pidU64)
+    var targetIdx: int = -1
+    for i in 0..tcb.MAX_TCBS {
+        match core.tcbs[i].state {
+            tcb.TaskState.Free {}
+            tcb.TaskState.Zombie {}
+            else {
+                if core.tcbs[i].id == wantPid && !core.tcbs[i].isThread {
+                    targetIdx = i
+                    break
+                }
+                if targetIdx < 0 && core.tcbs[i].tgid == wantPid {
+                    targetIdx = i
+                }
+            }
+        }
+    }
+    if targetIdx < 0 {
+        return ~u64(2) // -ESRCH (-3)
+    }
+    if sigU64 == 0 {
+        return 0
+    }
+    if sigU64 <= 31 {
+        queueSignal(core, targetIdx, int(sigU64))
+    }
+    return 0
+}
