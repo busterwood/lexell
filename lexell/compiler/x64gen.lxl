@@ -106,6 +106,8 @@ const SK_TRAP = 6        // idx: a shared trap trampoline (Gen.trapTramps)
 const SK_TLOC = 7        // idx: packed (file_id << 18) | line immediate for rt_trap_fl
 const SK_TFILES = 8      // address of the trap filename pointer table in rodata
 const SK_GROW = 9        // idx: a shared grow trampoline (0..3)
+const SK_BARE_STUB = 10  // idx: kernel bare stub in .text (Gen.bareStubs)
+const SK_EXT = 11        // idx: external SHN_UNDEF symbol (Gen.bareExts)
 
 type Sym = value record {
     kind: int
@@ -330,6 +332,12 @@ type Gen = record {
     tailCnt: FastMap[str, int]  // return-drop suffix occurrence counts in current function
     tailLbl: FastMap[str, int]  // emitted label per shared return-drop suffix
     optSize: bool               // -Os: optimize for output binary size
+    bare: bool                  // --kernel --emit-obj: GPR-only freestanding ELF64 .o
+    bareStubs: []str
+    bareStubMap: FastMap[str, int]
+    bareStubPos: []int
+    bareExts: []str
+    bareExtMap: FastMap[str, int]
 }
 
 // A statement whose code a local in one of QUIET_REGS may run with in its slot: stored before
@@ -369,7 +377,11 @@ type Stub = value record {
 
 fn newGen(u: ir.Ir): Gen { return newGenTarget(u, false) }
 
-fn newGenTarget(u: ir.Ir, win: bool): Gen {
+fn newGenTarget(u: ir.Ir, win: bool): Gen { return newGenMode(u, win, false) }
+
+fn newGenBare(u: ir.Ir): Gen { return newGenMode(u, false, true) }
+
+fn newGenMode(u: ir.Ir, win: bool, bare: bool): Gen {
     var g = Gen{u: u, a: x64.newAsm(), syms: [], rtSym: newFastMap(), rtLive: [], rtAt: [], rtCodeEnd: 0, rtDataEnd: 0, rtBssEnd: 0, codeBase: 0, unit: false, lsyms: [], lFunc: newFastMap(), lStr: newFastMap(), lFlt: newFastMap(), lImp: newFastMap(), funcSym: [], globalSym: [], strSym: newFastMap(),
         strs: [], flts: [], fltSym: newFastMap(), funcPos: [], pend: [], pendLo: 0, pendN: 0, order: [], gLive: [], gQueue: [], relocSeen: 0, slots: [], frame: 0, maxFrame: 0, outArgs: 0, declMark: 0, breakL: [], contL: [],
         caseL: newFastMap(), retPtr: 0, retReg: -1, hasVec: false, vTmp: 0, wideAt: -1, initVia: 0, viaLoaded: false, retTy: 0, epiL: -1, epiJmps: [], loopTops: [], funcAlign: padFromEnv("LXL_FALIGN", FUNC_ALIGN), funcAlignEnv: os.envOr("LXL_FALIGN", "") != "", strip: os.envOr("LXL_STRIP", "") == "1", padBefore: padFromEnv("LXL_PADB", 0), shortJ: padFromEnv("LXL_SHORTJ", 1) != 0, loopLines: padFromEnv("LXL_LOOPLINES", LOOP_LINES), loopEnds: [], entrySym: -1, dyn: false, libs: [], imports: [], importSym: newFastMap(), stubs: [], grows: [],
@@ -380,11 +392,13 @@ fn newGenTarget(u: ir.Ir, win: bool): Gen {
         inlPos: -1, held: [], nLocalRegs: 0, bareRet: false, hotFunc: false, rm: newFastMap(), noCopy: -1, stmtAssign: -1, sites: [],
         siteIdx: [], siteStamp: [], noSites: 0, rotBody: 0, ifDepth: 0, loopDepth: 0, posW: [], spill: [], spillSlot: [], nGuards: 0, guardLabels: [], shrink: false,
         rotTop: -1, rotEnd: -1, rotCond: -1, rotWhen: false, atTail: false, spillActive: 0, selfTop: -1, win: win,
-        retElide: -1, retWritten: -1, tailCnt: newFastMap(), tailLbl: newFastMap(), optSize: false}
+        retElide: -1, retWritten: -1, tailCnt: newFastMap(), tailLbl: newFastMap(), optSize: false,
+        bare: bare, bareStubs: [], bareStubMap: newFastMap(), bareStubPos: [], bareExts: [], bareExtMap: newFastMap()}
     g.a.peep = true
     g.siteIdx = array(2 * len(g.u.nodes), -1)
     g.siteStamp = array(2 * len(g.u.nodes), 0)
-    if win {
+    if bare {
+    } else if win {
         for i in 0..len(rtx_win.SYM_NAMES) { g.rtSym.put(rtx_win.SYM_NAMES[i].clone(), i) }
         for n in rtx_win.FP_KEEP { g.fpKeep.put(n.clone(), true) }
     } else {
@@ -499,6 +513,12 @@ pub fn buildMapTargetMode(p: ir.Ir, libs: []elf.Lib, win: bool, symMap: mut &str
     }
     symMap = b
     return img
+}
+
+pub fn buildKernelObj(p: ir.Ir): []byte {
+    var g = newGenBare(p)
+    g.genAllBare()
+    return g.linkKernelObj()
 }
 
 fn (g: &Gen) rtSecCount(): int { return if g.win { len(rtx_win.SEC_KIND) } else { len(rtx.SEC_KIND) } }
@@ -620,6 +640,20 @@ fn (g: mut &Gen) genAll() {
     g.genTramps()
 }
 
+fn (g: mut &Gen) genAllBare() {
+    for f in g.u.nRtFuncs..len(g.u.funcs) {
+        let fun = &g.u.funcs[f]
+        if !fun.isExtern && fun.body >= 0 && fun.asmName != "" && fun.asmName != fun.name {
+            let _ = g.symFunc(f, -1)
+        }
+    }
+    g.genLive()
+    g.a.fixLabels()
+    g.codeEnd = g.a.pos()
+    g.genBareStubs()
+    g.a.fixLabels()
+}
+
 // Generates the functions reachable from the entry, and marks the globals they reach: what a
 // linker's --gc-sections keeps, with a function or a global as the section, found before any
 // code is generated for the rest. A function is reachable when generated code names it (a call
@@ -679,7 +713,8 @@ fn (g: mut &Gen) genLive() {
         g.a.fixLabels()
         let done = replace(mut &g.a, main)
         let m = g.mapUnit()
-        if !g.tryFoldFunc(f, al, org, prePad, &done, &m) {
+        let isExportedBare = g.bare && g.u.funcs[f].asmName != g.u.funcs[f].name
+        if isExportedBare || !g.tryFoldFunc(f, al, org, prePad, &done, &m) {
             append(mut &g.order, f)
             g.icfRelStart[f] = len(g.a.relocs)
             g.a.appendUnit(&done, org, &m, LOCAL_SYM)
@@ -839,6 +874,11 @@ fn (g: mut &Gen) symFunc(f: int, e: int): int {
         g.pend[f] = true
         g.pendN += 1
         if f < g.pendLo { g.pendLo = f }
+    } else if g.bare {
+        let name = g.u.funcs[f].asmName.clone()
+        let sname = if strings.startsWith(&name, "intrinsic:") { name[10..len(name)].clone() } else { name }
+        g.funcSym[f] = g.symBareStub(&sname)
+        return g.funcSym[f]
     } else if g.dyn && g.u.funcs[f].isExtern && !rtHelper(&g.u.funcs[f].asmName) {
         g.funcSym[f] = g.symImport(g.u.funcs[f].asmName.clone())
         return g.funcSym[f]
@@ -877,6 +917,12 @@ fn (g: mut &Gen) lsymFunc(f: int, e: int): int {
     var name = ""
     var idx = f
     if g.u.funcs[f].body >= 0 {
+    } else if g.bare {
+        let nm = g.u.funcs[f].asmName.clone()
+        let sname = if strings.startsWith(&nm, "intrinsic:") { nm[10..len(nm)].clone() } else { nm }
+        let n = g.lsymNew(SK_BARE_STUB, 0, sname, f)
+        g.lFunc.put(f, n)
+        return n
     } else if g.dyn && g.u.funcs[f].isExtern && !rtHelper(&g.u.funcs[f].asmName) {
         kind = SK_DYN
         name = g.u.funcs[f].asmName.clone()
@@ -951,6 +997,10 @@ fn (g: mut &Gen) mapUnit(): []int {
             append(mut &m, g.symTrapLoc(&l.s, l.idx))
         } else if l.kind == SK_GROW {
             append(mut &m, if l.idx < 8 { g.symGrowTramp(l.idx) } else { g.symGrowSized(l.idx & 7, (l.idx >> 3) - 1) })
+        } else if l.kind == SK_BARE_STUB {
+            append(mut &m, g.symBareStub(&l.s))
+        } else if l.kind == SK_EXT {
+            append(mut &m, g.symBareExt(&l.s))
         } else {
             append(mut &m, g.symFlt(l.idx))
         }
@@ -974,11 +1024,48 @@ fn (g: mut &Gen) symImport(name: &str): int {
 }
 
 fn (g: mut &Gen) symRt(name: &str): int {
+    if g.bare {
+        if g.unit { return g.lsymNew(SK_BARE_STUB, 0, name.clone(), -1) }
+        return g.symBareStub(name)
+    }
     let rs = g.rtSym.getOr(&name, -1)
     if rs < 0 { panic("native: the runtime has no " + name) }
     if g.unit { return g.lsymNew(SK_RT, rs, "", -1) }
     append(mut &g.syms, Sym{kind: SK_RT, idx: rs})
     return len(g.syms) - 1
+}
+
+fn (g: mut &Gen) symBareStub(name: &str): int {
+    if g.unit { return g.lsymNew(SK_BARE_STUB, 0, name.clone(), -1) }
+    let have = g.bareStubMap.getOr(name, -1)
+    if have >= 0 { return have }
+    let idx = len(g.bareStubs)
+    append(mut &g.bareStubs, name.clone())
+    append(mut &g.bareStubPos, -1)
+    append(mut &g.syms, Sym{kind: SK_BARE_STUB, idx: idx})
+    let s = len(g.syms) - 1
+    g.bareStubMap.put(name.clone(), s)
+    return s
+}
+
+fn (g: mut &Gen) symBareExt(name: &str): int {
+    if g.unit { return g.lsymNew(SK_EXT, 0, name.clone(), -1) }
+    let have = g.bareExtMap.getOr(name, -1)
+    if have >= 0 { return have }
+    let idx = len(g.bareExts)
+    append(mut &g.bareExts, name.clone())
+    append(mut &g.syms, Sym{kind: SK_EXT, idx: idx})
+    let s = len(g.syms) - 1
+    g.bareExtMap.put(name.clone(), s)
+    return s
+}
+
+fn (g: mut &Gen) loadSym(r: int, sym: int, addend: int) {
+    if g.bare {
+        g.a.leaRipSym(r, sym, addend)
+    } else {
+        g.a.movRSym(r, sym, addend)
+    }
 }
 
 fn (g: mut &Gen) symStr(s: &str): int {
@@ -1272,7 +1359,7 @@ fn (g: mut &Gen) genFunc(f: int) {
     g.outArgs = 0
     let ft = g.u.funcs[f].ty
     g.retTy = g.u.tys[ft].base
-    g.hasVec = g.u.funcHasVec(f)
+    g.hasVec = !g.bare && g.u.funcHasVec(f)
     g.vTmp = 0
     g.epiL = -1
     g.epiJmps = []
@@ -1526,7 +1613,7 @@ fn (g: mut &Gen) genFunc(f: int) {
         pushed += 1
     }
     if frame > 8 * pushed { p.aluI(x64.SUB, 8, RSP, frame - 8 * pushed) }
-    if frame > PROBE_FREE {
+    if !g.bare && frame > PROBE_FREE {
         // touch the frame a page at a time from the top, so that a stack overflow faults at
         // the guard page (rt_segv reports it) and never skips past it
         let probe = p.newLabel()
@@ -6261,6 +6348,7 @@ fn (g: &Gen) parseChain(cond: int, then: int, els: int): Chain {
 // (shorter chains predict better than one indirect jump: json.writeValue, six arms, missed more),
 // as a jump table: true when generated so.
 fn (g: mut &Gen) genChain(cond: int, then: int, els: int): bool {
+    if g.bare { return false }
     let c = g.parseChain(cond, then, els)
     if !c.ok { return false }
     var lbs: []int = []
@@ -6340,7 +6428,7 @@ fn (g: mut &Gen) emitDispatch(pre: &[]int, c: &Chain, dl: int, rTbl: int) {
 // indirect branch predictor entry).
 fn (g: mut &Gen) genDispatchLoop(s: int): bool {
     let n = g.u.nodes[s]
-    if g.spillActive != 0 || g.u.nk(n.a) != ir.E_INT || g.u.nodes[n.a].v == 0 { return false }
+    if g.bare || g.spillActive != 0 || g.u.nk(n.a) != ir.E_INT || g.u.nodes[n.a].v == 0 { return false }
     let body = n.b
     if g.u.nk(body) != ir.S_BLOCK || g.u.nodes[body].v == 1 { return false }
     let lst = g.u.nodes[body].a
@@ -6442,7 +6530,7 @@ fn (g: mut &Gen) genSwitch(s: int) {
     }
     var dispatched = false
     let nc = len(vals)
-    if nc >= 8 {
+    if !g.bare && nc >= 8 {
         var lo = vals[0]
         var hi = vals[0]
         for v in vals {
@@ -6544,7 +6632,7 @@ fn (g: mut &Gen) copyMem(dst: x64.Mem, src: x64.Mem, n: int) {
     }
     var o = 0
     // 16 bytes at a time through xmm15 (xmm5 on Win64) from an element of an array
-    let wide = src.base == RAX && g.a.pos() == g.wideAt
+    let wide = !g.bare && src.base == RAX && g.a.pos() == g.wideAt
     let xtmp = if g.win { 5 } else { 15 }
     while wide && n >= 32 && n - o >= 16 {
         g.a.movdquLoad(xtmp, at(src, o))
@@ -6994,7 +7082,8 @@ fn (g: mut &Gen) fillEntries(s: int, n: int, ents: int) {
             let str = g.u.strs[g.u.nodes[x].v].clone()
             var cnt = len(str) + 1
             if cnt > g.size(t) { cnt = g.size(t) }
-            g.a.movRSym(RAX, g.symStr(str), 0)
+            let ssym = g.symStr(str)
+            g.loadSym(RAX, ssym, 0)
             g.copyMem(g.initAt(s + en.v), x64.mem(RAX, 0), cnt)
         } else if g.isAggr(t) && g.u.nk(x) == ir.E_CLIT && g.u.nodes[x].ty == t {
             // a literal inside: built in its place
@@ -7005,7 +7094,7 @@ fn (g: mut &Gen) fillEntries(s: int, n: int, ents: int) {
             if g.localChain(x) >= 0 {
                 g.copyMem(g.initAt(s + en.v), g.staticMem(x), g.size(t))
             } else if !g.tryEmitConstGlobal(g.initAt(s + en.v), g.u.nodes[x].a, g.size(t)) {
-                g.a.movRSym(RAX, g.globalSym[g.u.nodes[x].a], 0)
+                g.loadSym(RAX, g.globalSym[g.u.nodes[x].a], 0)
                 g.copyMem(g.initAt(s + en.v), x64.mem(RAX, 0), g.size(t))
             }
         } else if len(alone) > 0 && alone[j] && g.directOk(x, t) {
@@ -7103,12 +7192,13 @@ fn (g: mut &Gen) genAddrTo(e: int, dst: int) {
         if g.reg[n.a] >= 0 || g.freg[n.a] >= 0 || g.preg[n.a] >= 0 { g.fail(e, "the address of a local in a register") }
         g.a.lea(dst, rbp(g.slots[n.a]))
     } else if k == ir.E_GLOBAL {
-        g.a.movRSym(dst, g.globalSym[n.a], 0)
+        g.loadSym(dst, g.globalSym[n.a], 0)
     } else if k == ir.E_FUNC {
         let s = g.symFunc(n.a, e)
-        if g.symKind(s) == SK_DYN { g.a.loadAt(dst, s) } else { g.a.movRSym(dst, s, 0) }
+        if g.symKind(s) == SK_DYN { g.a.loadAt(dst, s) } else { g.loadSym(dst, s, 0) }
     } else if k == ir.E_STR {
-        g.a.movRSym(dst, g.symStr(g.u.strs[n.v].clone()), 0)
+        let ssym = g.symStr(g.u.strs[n.v].clone())
+        g.loadSym(dst, ssym, 0)
     } else if k == ir.E_DEREF {
         g.genTo(n.a, dst)
         if dst == RAX && (g.inElement(e) || g.viaPtr(e)) { g.wideAt = g.a.pos() }
@@ -7167,7 +7257,8 @@ fn (g: mut &Gen) genIntoKeepFlags(e: int, r: int) {
     } else if g.regOf(e) >= 0 {
         g.a.movRR(8, r, g.regOf(e))
     } else if g.isConstAddr(e) {
-        g.a.movRSym(r, g.constAddrSym(e), 0)
+        let csym = g.constAddrSym(e)
+        g.loadSym(r, csym, 0)
     } else if g.noopCast(e) {
         g.genIntoKeepFlags(n.a, r)
     } else {
@@ -7182,7 +7273,8 @@ fn (g: mut &Gen) genInto(e: int, r: int) {
     } else if g.regOf(e) >= 0 {
         g.a.movRR(8, r, g.regOf(e))
     } else if g.isConstAddr(e) {
-        g.a.movRSym(r, g.constAddrSym(e), 0)
+        let csym = g.constAddrSym(e)
+        g.loadSym(r, csym, 0)
     } else if g.noopCast(e) {
         g.genInto(n.a, r)
     } else {
@@ -9311,14 +9403,14 @@ fn (g: mut &Gen) genAssign(e: int) {
     }
     if g.u.nk(lhs) == ir.E_GLOBAL {
         g.gen(n.b)
-        g.a.movRSym(R11, g.globalSym[g.u.nodes[lhs].a], 0)
+        g.loadSym(R11, g.globalSym[g.u.nodes[lhs].a], 0)
     } else if g.isAggr(t) && g.u.nk(n.b) == ir.E_LOCAL && g.u.nodes[n.b].ty == t && g.slots[g.u.nodes[n.b].a] != 0 {
         let srcL = g.u.nodes[n.b].a
         let srcM = rbp(g.slots[srcL])
         let sz = g.size(t)
         let vm = g.viaReg(lhs)
         if vm.base != -9 && (sz <= g.copyCap() || (vm.base != RSI && vm.base != RDI && vm.index != RSI && vm.index != RDI)) {
-            if sz >= 32 && g.declDepth[srcL] < g.loops {
+            if !g.bare && sz >= 32 && g.declDepth[srcL] < g.loops {
                 var o = 0
                 let xtmp = if g.win { 5 } else { 15 }
                 while sz - o >= 16 {
@@ -9334,7 +9426,7 @@ fn (g: mut &Gen) genAssign(e: int) {
             return
         }
         g.genAddrTo(lhs, R11)
-        if sz >= 32 && g.declDepth[srcL] < g.loops {
+        if !g.bare && sz >= 32 && g.declDepth[srcL] < g.loops {
             var o = 0
             let xtmp = if g.win { 5 } else { 15 }
             while sz - o >= 16 {
@@ -9353,7 +9445,7 @@ fn (g: mut &Gen) genAssign(e: int) {
         let sz = g.size(t)
         if vm.base != -9 && (sz <= g.copyCap() || (vm.base != RSI && vm.base != RDI && vm.index != RSI && vm.index != RDI)) {
             if !g.tryEmitConstGlobal(vm, g.u.nodes[n.b].a, sz) {
-                g.a.movRSym(RAX, g.globalSym[g.u.nodes[n.b].a], 0)
+                g.loadSym(RAX, g.globalSym[g.u.nodes[n.b].a], 0)
                 g.copyMem(vm, x64.mem(RAX, 0), sz)
             }
             if !unused { g.a.lea(RAX, vm) }
@@ -9361,7 +9453,7 @@ fn (g: mut &Gen) genAssign(e: int) {
         }
         g.genAddrTo(lhs, R11)
         if !g.tryEmitConstGlobal(x64.mem(R11, 0), g.u.nodes[n.b].a, sz) {
-            g.a.movRSym(RAX, g.globalSym[g.u.nodes[n.b].a], 0)
+            g.loadSym(RAX, g.globalSym[g.u.nodes[n.b].a], 0)
             g.copyMem(x64.mem(R11, 0), x64.mem(RAX, 0), sz)
         }
         if !unused { g.a.movRR(8, RAX, R11) }
@@ -11774,7 +11866,7 @@ fn (g: mut &Gen) genCall(e: int) {
             } else {
                 let sm = g.staticMem(x)
                 let sz = ir.alignUp(g.size(t), 8)
-                if sm.base == RBP && sm.disp >= 16 && sz == 16 {
+                if !g.bare && sm.base == RBP && sm.disp >= 16 && sz == 16 {
                     g.a.movdquLoad(15, sm)
                     g.a.movdquStore(x64.mem(RSP, place[j]), 15)
                 } else if sm.base != -9 {
@@ -11924,7 +12016,13 @@ fn (g: mut &Gen) genCall(e: int) {
                         g.a.store(8, dst, R10)
                     }
                 } else {
-                    g.a.storeSym(dst, g.constAddrSym(x), 0)
+                    let csym = g.constAddrSym(x)
+                    if g.bare {
+                        g.a.leaRipSym(R10, csym, 0)
+                        g.a.store(8, dst, R10)
+                    } else {
+                        g.a.storeSym(dst, csym, 0)
+                    }
                 }
             } else {
                 let t = pts[j]
@@ -12020,7 +12118,7 @@ fn (g: mut &Gen) genCall(e: int) {
                         }
                     }
                 }
-                g.a.movRSym(R11, g.globalSym[g.u.nodes[x].a], 0)
+                g.loadSym(R11, g.globalSym[g.u.nodes[x].a], 0)
                 m = x64.mem(R11, 0)
             } else {
                 m = if slots[j] == 0 { g.staticMem(x) } else if slots[j] == -1 { g.staticMem(dups[j]) } else {
@@ -12598,14 +12696,17 @@ fn (g: mut &Gen) genStubs() {
             let ws = g.u.strs[g.u.nodes[g.u.nodes[st.where].a].v].clone()
             var ln = 0
             let col = splitTrapLoc(&ws, mut &ln)
-            if col > 0 {
+            if col > 0 && !g.bare {
                 let file = ws[0..col]
-                g.a.movRSym(RDX, g.symTrapLoc(&file, ln), 0)
+                let lsym = g.symTrapLoc(&file, ln)
+                g.loadSym(RDX, lsym, 0)
                 g.a.jmpSym(g.symTrapTramp(st.code, &st.msg))
             } else {
                 g.a.movRI(RDI, st.code)
-                g.a.movRSym(RSI, g.symStr(&st.msg), 0)
-                g.a.movRSym(RDX, g.symStr(&ws), 0)
+                let msym = g.symStr(&st.msg)
+                g.loadSym(RSI, msym, 0)
+                let wsym = g.symStr(&ws)
+                g.loadSym(RDX, wsym, 0)
                 g.callRt("rt_trap")
             }
         }
@@ -13480,7 +13581,7 @@ fn (g: mut &Gen) strAddr(x: int, r: int) {
     if m.base != -9 {
         g.a.lea(r, m)
     } else {
-        g.a.movRSym(r, g.globalSym[g.u.nodes[x].a], 0)
+        g.loadSym(r, g.globalSym[g.u.nodes[x].a], 0)
     }
 }
 
@@ -13926,6 +14027,31 @@ fn (g: mut &Gen) evalConstWords(gi: int, sz: int): ConstWords {
 
 // Materializes a <=24B constant aggregate global straight into dst via immediates/relocs; preserves r11.
 fn (g: mut &Gen) emitConstWords(dst: x64.Mem, cw: ConstWords, zr: int) {
+    if g.bare {
+        var hasSym = false
+        for i in 0..cw.n {
+            if cwSym(cw, i) >= 0 { hasSym = true }
+        }
+        if hasSym {
+            let tmp = g.zeroRegFor(dst)
+            for i in 0..cw.n {
+                let s = cwSym(cw, i)
+                if s >= 0 {
+                    g.a.leaRipSym(tmp, s, cwVal(cw, i))
+                    g.a.store(8, at(dst, 8 * i), tmp)
+                }
+            }
+            if zr >= 0 { g.a.alu(x64.XOR, 4, zr, zr) }
+            for i in 0..cw.n {
+                if cwSym(cw, i) < 0 {
+                    let v = cwVal(cw, i)
+                    let m = at(dst, 8 * i)
+                    if v == 0 && zr >= 0 { g.a.store(8, m, zr) } else { g.a.storeI(8, m, v) }
+                }
+            }
+            return
+        }
+    }
     if zr >= 0 { g.a.alu(x64.XOR, 4, zr, zr) }
     for i in 0..cw.n {
         let s = cwSym(cw, i)
@@ -13977,7 +14103,7 @@ fn (g: mut &Gen) loadConstWordsRegs(cw: ConstWords, r0: int, r1: int) {
         let s = cwSym(cw, i)
         let v = cwVal(cw, i)
         if s >= 0 {
-            g.a.movRSym(r, s, v)
+            g.loadSym(r, s, v)
         } else if v == 0 {
             g.a.alu(x64.XOR, 4, r, r)
         } else {
@@ -14347,6 +14473,383 @@ fn (g: mut &Gen) link(): []byte {
     }
     let noSyms: []elf.Sym = []
     return elf.image(codeBase, &segs, dynAt, dynLen, if g.strip { &noSyms } else { &elfSyms })
+}
+
+fn (g: mut &Gen) genBareStubs() {
+    g.hotFunc = false
+    // Pre-allocate positions; note g.bareStubs only grows before genBareStubs()
+    let n = len(g.bareStubs)
+    for i in 0..n {
+        while g.a.pos() % 16 != 0 { g.a.b(0xCC) }
+        g.bareStubPos[i] = g.a.pos()
+        let name = g.bareStubs[i].clone()
+        if name == "lxl_inb" {
+            g.a.movRR(4, RDX, RDI)
+            g.a.inb()
+            g.a.zx(1, RAX, RAX)
+            g.a.ret()
+        } else if name == "lxl_outb" {
+            g.a.movRR(4, RDX, RDI)
+            g.a.movRR(4, RAX, RSI)
+            g.a.outb()
+            g.a.ret()
+        } else if name == "lxl_inl" {
+            g.a.movRR(4, RDX, RDI)
+            g.a.inl()
+            g.a.ret()
+        } else if name == "lxl_outl" {
+            g.a.movRR(4, RDX, RDI)
+            g.a.movRR(4, RAX, RSI)
+            g.a.outl()
+            g.a.ret()
+        } else if name == "lxl_rdmsr" {
+            g.a.movRR(4, RCX, RDI)
+            g.a.rdmsr()
+            g.a.shiftI(x64.SHL, 8, RDX, 32)
+            g.a.alu(x64.OR, 8, RAX, RDX)
+            g.a.ret()
+        } else if name == "lxl_wrmsr" {
+            g.a.movRR(4, RCX, RDI)
+            g.a.movRR(4, RAX, RSI)
+            g.a.movRR(8, RDX, RSI)
+            g.a.shiftI(x64.SHR, 8, RDX, 32)
+            g.a.wrmsr()
+            g.a.ret()
+        } else if name == "lxl_mmio_read8" {
+            g.a.loadZX(1, RAX, x64.mem(RDI, 0))
+            g.a.ret()
+        } else if name == "lxl_mmio_write8" {
+            g.a.store(1, x64.mem(RDI, 0), RSI)
+            g.a.ret()
+        } else if name == "lxl_mmio_read16" {
+            g.a.loadZX(2, RAX, x64.mem(RDI, 0))
+            g.a.ret()
+        } else if name == "lxl_mmio_write16" {
+            g.a.store(2, x64.mem(RDI, 0), RSI)
+            g.a.ret()
+        } else if name == "lxl_mmio_read32" || name == "lxl_load_acquire_u32" {
+            g.a.loadZX(4, RAX, x64.mem(RDI, 0))
+            g.a.ret()
+        } else if name == "lxl_mmio_write32" || name == "lxl_store_release_u32" {
+            g.a.store(4, x64.mem(RDI, 0), RSI)
+            g.a.ret()
+        } else if name == "lxl_load_acquire_u64" {
+            g.a.load(8, RAX, x64.mem(RDI, 0))
+            g.a.ret()
+        } else if name == "lxl_mmio_write64" || name == "lxl_store_release_u64" {
+            g.a.store(8, x64.mem(RDI, 0), RSI)
+            g.a.ret()
+        } else if name == "lxl_sti_hlt" {
+            g.a.sti()
+            g.a.hlt()
+            g.a.cli()
+            g.a.ret()
+        } else if name == "lxl_cli_hlt" {
+            let l = g.a.newLabel()
+            g.a.bind(l)
+            g.a.cli()
+            g.a.hlt()
+            g.a.jmp(l)
+        } else if name == "lxl_pause" {
+            g.a.pause()
+            g.a.ret()
+        } else if name == "lxl_read_cr3" {
+            g.a.movFromCr3(RAX)
+            g.a.ret()
+        } else if name == "lxl_write_cr3" {
+            g.a.movToCr3(RDI)
+            g.a.ret()
+        } else if name == "lxl_phys_slice_mut" {
+            g.a.lea(RAX, x64.memx(RDI, RSI, 1, 0))
+            g.a.ret()
+        } else if name == "lxl_virt_slice" {
+            g.a.movRR(8, RAX, RDI)
+            g.a.movRR(8, RDX, RSI)
+            g.a.ret()
+        } else if name == "lxl_addr_of" {
+            g.a.movRR(8, RAX, RDI)
+            g.a.ret()
+        } else if name == "lxl_syscall_entry_addr" {
+            let esym = g.symBareExt("syscall_entry")
+            g.a.leaRipSym(RAX, esym, 0)
+            g.a.ret()
+        } else if name == "lxl_resume_tcb_raw" {
+            let esym = g.symBareExt("lxl_resume_tcb")
+            g.a.jmpSym(esym)
+        } else if name == "rt_kernel_panic" {
+            let esym = g.symBareExt("rt_kernel_panic")
+            g.a.jmpSym(esym)
+        } else if name == "rt_panic" {
+            g.a.zx(4, RSI, RSI)
+            let esym = g.symBareExt("rt_kernel_panic")
+            g.a.jmpSym(esym)
+        } else if name == "rt_trap" {
+            // (code: RDI, msg_cstr: RSI, where_cstr: RDX) -> rt_kernel_panic(msg_cstr, strlen(msg_cstr), where_cstr)
+            g.a.movRR(8, RDI, RSI)
+            g.a.alu(x64.XOR, 4, RAX, RAX)
+            let lp = g.a.newLabel()
+            let dn = g.a.newLabel()
+            g.a.bind(lp)
+            g.a.aluMI(x64.CMP, 1, x64.memx(RDI, RAX, 1, 0), 0)
+            g.a.jcc(x64.CC_E, dn)
+            g.a.aluI(x64.ADD, 8, RAX, 1)
+            g.a.jmp(lp)
+            g.a.bind(dn)
+            g.a.movRR(8, RSI, RAX)
+            let esym = g.symBareExt("rt_kernel_panic")
+            g.a.jmpSym(esym)
+        } else if name == "rt_str_bytes" {
+            g.a.movRR(8, RAX, RDI)
+            g.a.zx(4, RDX, RSI)
+            g.a.ret()
+        } else if name == "rt_str_byte" {
+            // (s.p: RDI, s.len|cap: RSI, i: RDX, w: RCX)
+            let ok = g.a.newLabel()
+            g.a.zx(4, RSI, RSI)
+            g.a.alu(x64.CMP, 8, RDX, RSI)
+            g.a.jcc(x64.CC_B, ok)
+            let msym = g.symStr("string index out of range")
+            g.a.leaRipSym(RDI, msym, 0)
+            g.a.movRI(RSI, 25)
+            g.a.movRR(8, RDX, RCX)
+            let esym = g.symBareExt("rt_kernel_panic")
+            g.a.jmpSym(esym)
+            g.a.bind(ok)
+            g.a.loadZX(1, RAX, x64.memx(RDI, RDX, 1, 0))
+            g.a.ret()
+        } else if name == "rt_str_eq" {
+            // (a.p: RDI, a.len|...: RSI, b.p: RDX, b.len|...: RCX)
+            let eq = g.a.newLabel()
+            let ne = g.a.newLabel()
+            let lp = g.a.newLabel()
+            g.a.zx(4, RSI, RSI)
+            g.a.zx(4, RCX, RCX)
+            g.a.alu(x64.CMP, 4, RSI, RCX)
+            g.a.jcc(x64.CC_NE, ne)
+            g.a.test(4, RSI, RSI)
+            g.a.jcc(x64.CC_E, eq)
+            g.a.alu(x64.CMP, 8, RDI, RDX)
+            g.a.jcc(x64.CC_E, eq)
+            g.a.alu(x64.XOR, 4, R8, R8)
+            g.a.bind(lp)
+            g.a.loadZX(1, RAX, x64.memx(RDI, R8, 1, 0))
+            g.a.loadZX(1, R9, x64.memx(RDX, R8, 1, 0))
+            g.a.alu(x64.CMP, 4, RAX, R9)
+            g.a.jcc(x64.CC_NE, ne)
+            g.a.aluI(x64.ADD, 8, R8, 1)
+            g.a.alu(x64.CMP, 8, R8, RCX)
+            g.a.jcc(x64.CC_B, lp)
+            g.a.bind(eq)
+            g.a.movRI(RAX, 1)
+            g.a.ret()
+            g.a.bind(ne)
+            g.a.alu(x64.XOR, 4, RAX, RAX)
+            g.a.ret()
+        } else if name == "rt_sub" {
+            // (s.data: RDI, s.len: RSI, lo: RDX, hi: RCX, size: R8, w: R9)
+            let bad = g.a.newLabel()
+            g.a.test(8, RDX, RDX)
+            g.a.jcc(x64.CC_S, bad)
+            g.a.alu(x64.CMP, 8, RCX, RDX)
+            g.a.jcc(x64.CC_L, bad)
+            g.a.alu(x64.CMP, 8, RCX, RSI)
+            g.a.jcc(x64.CC_G, bad)
+            g.a.movRR(8, R10, RCX)
+            g.a.alu(x64.SUB, 8, R10, RDX)
+            g.a.imul(8, RDX, R8)
+            g.a.lea(RAX, x64.memx(RDI, RDX, 1, 0))
+            g.a.movRR(8, RDX, R10)
+            g.a.ret()
+            g.a.bind(bad)
+            let msym = g.symStr("slice range out of bounds")
+            g.a.leaRipSym(RDI, msym, 0)
+            g.a.movRI(RSI, 25)
+            g.a.movRR(8, RDX, R9)
+            let esym = g.symBareExt("rt_kernel_panic")
+            g.a.jmpSym(esym)
+        } else if name == "rt_idx" || name == "rt_sidx" {
+            // (i: RDI, len: RSI, w: RDX)
+            let ok = g.a.newLabel()
+            g.a.alu(x64.CMP, 8, RDI, RSI)
+            g.a.jcc(x64.CC_B, ok)
+            let msg = if name == "rt_sidx" { "string index out of range" } else { "index out of range" }
+            let msym = g.symStr(msg)
+            g.a.leaRipSym(RDI, msym, 0)
+            g.a.movRI(RSI, len(msg))
+            let esym = g.symBareExt("rt_kernel_panic")
+            g.a.jmpSym(esym)
+            g.a.bind(ok)
+            g.a.movRR(8, RAX, RDI)
+            g.a.ret()
+        } else if (strings.startsWith(&name, "rt_cvs_") || strings.startsWith(&name, "rt_cvu_")) && suffixKind(name[7..len(name)]) >= 0 {
+            let isSignedSrc = strings.startsWith(&name, "rt_cvs_")
+            let tk = suffixKind(name[7..len(name)])
+            let signedDst = ir.isSignedK(tk)
+            let ovf = g.a.newLabel()
+            let ok = g.a.newLabel()
+            if !isSignedSrc || !signedDst {
+                g.a.test(8, RSI, RSI)
+                g.a.jcc(x64.CC_NE, ovf)
+                if tk == ir.TY_I64 {
+                    g.a.test(8, RDI, RDI)
+                    g.a.jcc(x64.CC_S, ovf)
+                } else if tk == ir.TY_U32 {
+                    g.a.movRR(8, RCX, RDI)
+                    g.a.shiftI(x64.SHR, 8, RCX, 32)
+                    g.a.jcc(x64.CC_NE, ovf)
+                } else if tk != ir.TY_U64 {
+                    g.a.aluI(x64.CMP, 8, RDI, kindMax(tk))
+                    g.a.jcc(x64.CC_A, ovf)
+                }
+                g.a.movRR(8, RAX, RDI)
+                g.a.ret()
+                g.a.bind(ovf)
+                let msym = g.symStr("conversion overflow")
+                g.a.leaRipSym(RDI, msym, 0)
+                g.a.movRI(RSI, 19)
+                let esym = g.symBareExt("rt_kernel_panic")
+                g.a.jmpSym(esym)
+            } else {
+                g.a.movRR(8, RCX, RDX)
+                g.a.movRR(8, RAX, RDI)
+                g.a.cqo()
+                g.a.alu(x64.CMP, 8, RSI, RDX)
+                g.a.jcc(x64.CC_NE, ovf)
+                if tk == ir.TY_I32 {
+                    g.a.sx(4, R8, RAX)
+                    g.a.alu(x64.CMP, 8, RAX, R8)
+                    g.a.jcc(x64.CC_NE, ovf)
+                }
+                g.a.jmp(ok)
+                g.a.bind(ovf)
+                let msym = g.symStr("conversion overflow")
+                g.a.leaRipSym(RDI, msym, 0)
+                g.a.movRI(RSI, 19)
+                g.a.movRR(8, RDX, RCX)
+                let esym = g.symBareExt("rt_kernel_panic")
+                g.a.jmpSym(esym)
+                g.a.bind(ok)
+                g.a.ret()
+            }
+        } else {
+            panic("bare: unsupported kernel runtime helper " + name)
+        }
+    }
+}
+
+fn (g: mut &Gen) linkKernelObj(): []byte {
+    var ro: []byte = []
+    var data: []byte = []
+    var bssSize = 0
+    var dataRelocs: []DataReloc = []
+    var gSec: []int = array(len(g.u.globals), 0)
+    var gOff: []int = array(len(g.u.globals), 0)
+    for i in 0..len(g.u.globals) {
+        if !g.gLive[i] { continue }
+        let t = g.u.globals[i].ty
+        let init = g.u.globals[i].init
+        let isConst = g.u.globals[i].isConst
+        let al = g.u.alignOf(t)
+        if init < 0 && !isConst {
+            bssSize = ir.alignUp(bssSize, al)
+            gSec[i] = 4
+            gOff[i] = bssSize
+            bssSize += g.size(t)
+        } else if isConst {
+            let off = ir.alignUp(len(ro), al)
+            growTo(mut &ro, off + g.size(t))
+            gSec[i] = 2
+            gOff[i] = off
+            if init >= 0 { g.initData(mut &ro, true, off, init, mut &dataRelocs) }
+        } else {
+            let off = ir.alignUp(len(data), al)
+            growTo(mut &data, off + g.size(t))
+            gSec[i] = 3
+            gOff[i] = off
+            g.initData(mut &data, false, off, init, mut &dataRelocs)
+        }
+    }
+    var sOff: []int = []
+    for i in 0..len(g.strs) {
+        let s = &g.strs[i]
+        append(mut &sOff, len(ro))
+        for j in 0..len(s) { append(mut &ro, strByte(s, j)) }
+        append(mut &ro, 0)
+    }
+
+    var elfSyms: []elf.ObjSym = []
+    let fs = &g.order
+    for i in 0..len(fs) {
+        let f = fs[i]
+        let end = if i + 1 < len(fs) { g.funcPos[fs[i + 1]] } else { g.codeEnd }
+        let fun = &g.u.funcs[f]
+        let isExp = fun.asmName != "" && fun.asmName != fun.name
+        let nm = if isExp { fun.asmName.clone() } else { fun.name.clone() }
+        append(mut &elfSyms, elf.ObjSym{name: nm, sec: 1, off: g.funcPos[f], size: end - g.funcPos[f], global: isExp, isFunc: true})
+    }
+    for i in 0..len(g.bareStubs) {
+        let start = g.bareStubPos[i]
+        let end = if i + 1 < len(g.bareStubs) { g.bareStubPos[i + 1] } else { len(g.a.code) }
+        append(mut &elfSyms, elf.ObjSym{name: "__lxl_stub_" + g.bareStubs[i], sec: 1, off: start, size: end - start, global: false, isFunc: true})
+    }
+    var extElfSym: []int = []
+    for i in 0..len(g.bareExts) {
+        append(mut &extElfSym, len(elfSyms))
+        append(mut &elfSyms, elf.ObjSym{name: g.bareExts[i].clone(), sec: 0, off: 0, size: 0, global: true, isFunc: false})
+    }
+
+    var textRels: []elf.ObjRel = []
+    for i in 0..len(g.a.relocs) {
+        let r = g.a.relocs[i]
+        if r.kind != x64.R_REL32 { panic("bare: non-RIP relocation in kernel code") }
+        let s = g.syms[r.sym]
+        let isCallOrJmp = r.at >= 1 && (g.a.code[r.at - 1] == byte(0xE8) || g.a.code[r.at - 1] == byte(0xE9))
+        if s.kind == SK_FUNC {
+            let tgt = g.funcPos[s.idx] + r.addend
+            g.a.put32(r.at, tgt - (r.at + 4))
+        } else if s.kind == SK_BARE_STUB {
+            let tgt = g.bareStubPos[s.idx] + r.addend
+            g.a.put32(r.at, tgt - (r.at + 4))
+        } else if s.kind == SK_GLOBAL {
+            append(mut &textRels, elf.ObjRel{off: r.at, symIdx: -gSec[s.idx], kind: elf.R_X86_64_PC32, addend: gOff[s.idx] + r.addend - 4})
+        } else if s.kind == SK_STR {
+            append(mut &textRels, elf.ObjRel{off: r.at, symIdx: -2, kind: elf.R_X86_64_PC32, addend: sOff[s.idx] + r.addend - 4})
+        } else if s.kind == SK_EXT {
+            let rkind = if isCallOrJmp { elf.R_X86_64_PLT32 } else { elf.R_X86_64_PC32 }
+            append(mut &textRels, elf.ObjRel{off: r.at, symIdx: extElfSym[s.idx], kind: rkind, addend: r.addend - 4})
+        } else {
+            panic("bare: unsupported symbol kind in kernel code relocation")
+        }
+    }
+
+    var roRels: []elf.ObjRel = []
+    var dataRels: []elf.ObjRel = []
+    for dr in dataRelocs {
+        let s = g.syms[dr.sym]
+        var symIdx = 0
+        var add = dr.addend
+        if s.kind == SK_FUNC {
+            symIdx = -1
+            add += g.funcPos[s.idx]
+        } else if s.kind == SK_BARE_STUB {
+            symIdx = -1
+            add += g.bareStubPos[s.idx]
+        } else if s.kind == SK_GLOBAL {
+            symIdx = -gSec[s.idx]
+            add += gOff[s.idx]
+        } else if s.kind == SK_STR {
+            symIdx = -2
+            add += sOff[s.idx]
+        } else if s.kind == SK_EXT {
+            symIdx = extElfSym[s.idx]
+        } else {
+            panic("bare: unsupported symbol kind in kernel data relocation")
+        }
+        let rel = elf.ObjRel{off: dr.off, symIdx: symIdx, kind: elf.R_X86_64_64, addend: add}
+        if dr.ro { append(mut &roRels, rel) } else { append(mut &dataRels, rel) }
+    }
+
+    return elf.relocObject(&g.a.code, &ro, &data, bssSize, &elfSyms, &textRels, &roRels, &dataRels)
 }
 
 fn (g: mut &Gen) rtBytesWin(text: mut &[]byte, data: mut &[]byte, dataBaseAddr: int, iatSlot: &[]int) {

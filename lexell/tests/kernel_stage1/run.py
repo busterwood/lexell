@@ -109,7 +109,7 @@ def smoke(compiler, cc, cwd):
         reject(compiler, cwd, "ktest/intrinsic_nonlib.lxl", KERNEL,
                rb'extern "intrinsic" is only allowed in library-root modules')
 
-        for name in ("uart.lxl", "ring.lxl"):
+        for name in ("uart.lxl", "ring.lxl", "wlm.lxl"):
             shutil.copyfile(kernel_poc / "kernel" / name, kdir / name)
         (kdir / "boot_test.lxl").write_text(
             'import "arch"\n'
@@ -139,7 +139,7 @@ def smoke(compiler, cc, cwd):
             '    let pushed = tx.tryPush(msg)\n'
             '    if !pushed { return -1 }\n'
             '    let st = match rx.tryPop() {\n'
-            '        Some(m) { Step.Ready(m.tick) }\n'
+            '        Some(m) { Step.Ready(u64(m.tick)) }\n'
             '        None { Step.Idle }\n'
             '    }\n'
             '    match st {\n'
@@ -196,6 +196,193 @@ def smoke(compiler, cc, cwd):
             raise ValueError("kernel_multi.o must contain zero LOCK instructions")
         if re.search(rb"%[xyz]mm\d+", disasm, re.IGNORECASE):
             raise ValueError("kernel_multi.o must contain zero XMM/YMM/ZMM instructions")
+
+    # Phase 11A static call-graph cycle & < 12 KiB stack-depth verifier tests
+    vdir = cwd / "verifier_tests"
+    vdir.mkdir()
+    (vdir / "direct_rec.lxl").write_text(
+        'fn rec(n: int): int {\n'
+        '    if n <= 0 { return 0 }\n'
+        '    return rec(n - 1) + 1\n'
+        '}\n'
+        'fn kernelEntry(a: int): int { return rec(a) }\n'
+    )
+    reject(compiler, cwd, "verifier_tests/direct_rec.lxl", KERNEL, rb"--kernel prohibits recursion")
+
+    (vdir / "mutual_rec.lxl").write_text(
+        'fn ping(n: int): int {\n'
+        '    if n <= 0 { return 0 }\n'
+        '    return pong(n - 1)\n'
+        '}\n'
+        'fn pong(n: int): int {\n'
+        '    if n <= 0 { return 1 }\n'
+        '    return ping(n - 1)\n'
+        '}\n'
+        'fn kernelEntry(a: int): int { return ping(a) }\n'
+    )
+    reject(compiler, cwd, "verifier_tests/mutual_rec.lxl", KERNEL, rb"--kernel prohibits recursion")
+
+    (vdir / "stack_overflow.lxl").write_text(
+        'fn leaf(x: int): int {\n'
+        '    var b: [2500]byte = [byte(x); 2500]\n'
+        '    return int(b[0]) + int(b[2499])\n'
+        '}\n'
+        'fn mid(x: int): int {\n'
+        '    var b: [2500]byte = [byte(x); 2500]\n'
+        '    return int(b[0]) + leaf(x + 1)\n'
+        '}\n'
+        'fn kernelEntry(a: int): int {\n'
+        '    var b: [2500]byte = [byte(a); 2500]\n'
+        '    return int(b[0]) + mid(a + 1)\n'
+        '}\n'
+    )
+    reject(compiler, cwd, "verifier_tests/stack_overflow.lxl", KERNEL,
+           rb"--kernel stack depth exceeds 12288 bytes")
+
+    (vdir / "if_else_budget.lxl").write_text(
+        'fn touch(s: &[byte]): int { return int(s[0]) + int(s[len(s) - 1]) }\n'
+        'fn kernelEntry(cond: int): int {\n'
+        '    if cond != 0 {\n'
+        '        var a: [4000]byte = [1; 4000]\n'
+        '        return touch(&a)\n'
+        '    } else {\n'
+        '        var b: [4000]byte = [2; 4000]\n'
+        '        return touch(&b)\n'
+        '    }\n'
+        '}\n'
+    )
+    ok_c = expect(run([compiler, "verifier_tests/if_else_budget.lxl", *KERNEL], cwd),
+                  0, "if/else mutually-exclusive < 12 KiB branches must pass")
+    if not ok_c.strip():
+        raise ValueError("if_else_budget.lxl produced empty C output")
+
+    emit_obj_tests(compiler, cc, cwd, kernel_poc)
+
+
+def emit_obj_tests(compiler, cc, cwd, kernel_poc):
+    obj_dir = cwd / "emit_obj"
+    obj_dir.mkdir()
+    shutil.copyfile(HERE / "smoke.lxl", obj_dir / "smoke.lxl")
+
+    reject(compiler, obj_dir, "smoke.lxl", ["--emit-obj"], rb"--emit-obj.*--kernel")
+    reject(compiler, obj_dir, "smoke.lxl", ["--kernel", "--emit-c", "--emit-obj"], rb"--kernel.*--emit-c")
+    reject(compiler, obj_dir, "smoke.lxl", ["--kernel", "--emit-obj", "--run"], rb"--kernel.*--emit-c")
+
+    expect(run([compiler, "smoke.lxl", "--kernel", "--emit-obj", "-o", "smoke_obj.o"], obj_dir),
+           0, "emit smoke.lxl native .o")
+    expect(run(["readelf", "-a", "smoke_obj.o"], obj_dir), 0, "readelf smoke_obj.o")
+
+    undefined = expect(run(["nm", "-P", "-u", "smoke_obj.o"], obj_dir), 0, "smoke_obj.o undef")
+    if [line.split()[:2] for line in undefined.splitlines()] != [[b"rt_kernel_panic", b"U"]]:
+        raise ValueError(f"smoke_obj.o must leave only rt_kernel_panic undefined, got {undefined!r}")
+    defined = expect(run(["nm", "-P", "-g", "--defined-only", "smoke_obj.o"], obj_dir), 0, "smoke_obj.o def")
+    if [b"kernel_entry", b"T"] not in [line.split()[:2] for line in defined.splitlines()]:
+        raise ValueError(f"smoke_obj.o must export kernel_entry, got {defined!r}")
+
+    disasm = expect(run(["objdump", "-d", "smoke_obj.o"], obj_dir), 0, "disassemble smoke_obj.o")
+    if re.search(rb"\block\b", disasm, re.IGNORECASE):
+        raise ValueError("smoke_obj.o must contain zero LOCK instructions")
+    if re.search(rb"%[xyz]mm\d+", disasm, re.IGNORECASE):
+        raise ValueError("smoke_obj.o must contain zero XMM/YMM/ZMM instructions")
+
+    expect(run([*cc, *CFLAGS, "-static", "-no-pie", "-nostdlib", "-Wl,-e,_start",
+                HERE / "start.S", HERE / "host.c", "smoke_obj.o", "-o", "smoke_obj"], obj_dir),
+           0, "link smoke_obj without libc")
+    expect(run(["./smoke_obj"], obj_dir), 0, "smoke_obj normal")
+    ovf = run(["./smoke_obj", "overflow"], obj_dir)
+    expect(ovf, 91, "smoke_obj overflow")
+    lines = ovf.stderr.splitlines()
+    if ovf.stdout or len(lines) != 2 or b"overflow" not in lines[0] or not re.search(rb"(?:^|/)smoke\.lxl:\d+$", lines[1]):
+        raise ValueError(f"bad smoke_obj overflow payload: stdout={ovf.stdout!r}, stderr={ovf.stderr!r}")
+
+    if (kernel_poc / "lib" / "arch.lxl").is_file():
+        lib_root = str(kernel_poc / "lib")
+        expect(run([compiler, "../ktest/boot_test.lxl", "--kernel", "--emit-obj", "-L", lib_root,
+                    "-o", "boot_test_obj.o"], obj_dir), 0, "emit boot_test.lxl native .o")
+        expect(run(["readelf", "-a", "boot_test_obj.o"], obj_dir), 0, "readelf boot_test_obj.o")
+        k_def = expect(run(["nm", "-P", "-g", "--defined-only", "boot_test_obj.o"], obj_dir), 0, "boot_test_obj.o def")
+        k_syms = {(cols[0], cols[1]) for cols in (line.split()[:2] for line in k_def.splitlines())}
+        for sym in (b"bspMain", b"ap1Main", b"onSyscallTrap", b"onTimerPreempt", b"onVirtioBlkIrq"):
+            if (sym, b"T") not in k_syms:
+                raise ValueError(f"boot_test_obj.o must export {sym.decode()}, got {k_def!r}")
+        k_disasm = expect(run(["objdump", "-d", "boot_test_obj.o"], obj_dir), 0, "disassemble boot_test_obj.o")
+        if re.search(rb"\block\b", k_disasm, re.IGNORECASE):
+            raise ValueError("boot_test_obj.o must contain zero LOCK instructions")
+        if re.search(rb"%[xyz]mm\d+", k_disasm, re.IGNORECASE):
+            raise ValueError("boot_test_obj.o must contain zero XMM/YMM/ZMM instructions")
+
+        # Boot Stage 0 smoke and Stage 1 SPSC logger directly via lxlc --kernel --emit-obj -> ld (0 gcc!)
+        limine_dir = Path(os.environ.get("LIMINE_DIR") or "/usr/share/limine")
+        if (shutil.which("qemu-system-x86_64") and shutil.which("xorriso")
+                and (limine_dir / "limine-bios.sys").is_file()
+                and (limine_dir / "limine-bios-cd.bin").is_file()):
+            # Stage 0 smoke (--emit-obj -> ld)
+            s0_src = kernel_poc / "smoke"
+            expect(run([compiler, str(s0_src / "kernel.lxl"), "--kernel", "--emit-obj", "-o", "s0_kernel.o"], obj_dir),
+                   0, "Stage 0 --emit-obj")
+            s0_dis = expect(run(["objdump", "-d", "s0_kernel.o"], obj_dir), 0, "disasm s0_kernel.o")
+            if re.search(rb"\block\b", s0_dis, re.IGNORECASE) or re.search(rb"%[xyz]mm\d+", s0_dis, re.IGNORECASE):
+                raise ValueError("s0_kernel.o must contain zero LOCK and zero XMM/YMM/ZMM")
+
+            for variant, cpp_flags, vcpus, expected_status, expected_line in (
+                ("normal", [], "1", 33, b"Stage 0 PASS"),
+                ("overflow", ["-DSMOKE_OVERFLOW"], "1", 37, b"Stage 0 PANIC: integer overflow"),
+                ("smp", ["-DSMOKE_SMP"], "2", 33, b"Stage 0 SMP PASS: BSP 0x100000000 -> 0x100000001; AP 0x200000000 -> 0x200000001"),
+            ):
+                vdir = obj_dir / f"s0_{variant}"
+                (vdir / "iso" / "boot").mkdir(parents=True)
+                expect(run([*cc, "-E", *cpp_flags, str(s0_src / "boot.S"), "-o", "boot.s"], vdir), 0, f"cpp s0 {variant}")
+                expect(run(["as", "--64", "boot.s", "-o", "boot.o"], vdir), 0, f"as s0 {variant}")
+                expect(run(["ld", "-m", "elf_x86_64", "-nostdlib", "-static", "--no-undefined",
+                            "-z", "max-page-size=0x1000", "-T", str(s0_src / "kernel.ld"),
+                            "boot.o", str(obj_dir / "s0_kernel.o"), "-o", "iso/boot/kernel.elf"], vdir),
+                       0, f"ld s0 {variant}")
+                shutil.copyfile(s0_src / "limine.conf", vdir / "iso/boot/limine.conf")
+                shutil.copyfile(limine_dir / "limine-bios.sys", vdir / "iso/boot/limine-bios.sys")
+                shutil.copyfile(limine_dir / "limine-bios-cd.bin", vdir / "iso/boot/limine-bios-cd.bin")
+                expect(run(["xorriso", "-as", "mkisofs", "-R", "-b", "boot/limine-bios-cd.bin",
+                            "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
+                            "iso", "-o", "smoke.iso"], vdir), 0, f"xorriso s0 {variant}")
+                qres = subprocess.run(
+                    ["qemu-system-x86_64", "-accel", "tcg", "-smp", vcpus, "-m", "128M",
+                     "-boot", "d", "-cdrom", "smoke.iso", "-display", "none", "-monitor", "none",
+                     "-serial", "stdio", "-no-reboot", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"],
+                    cwd=vdir, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                )
+                if qres.returncode != expected_status or expected_line not in qres.stdout.replace(b"\r", b"").splitlines():
+                    raise ValueError(f"Stage 0 {variant} QEMU failed: rc={qres.returncode}, stdout={qres.stdout!r}")
+
+            # Stage 1 SPSC logger (--emit-obj -> ld, zero gcc)
+            s1_src = kernel_poc / "stage1"
+            s1_dir = obj_dir / "s1"
+            (s1_dir / "iso" / "boot").mkdir(parents=True)
+            expect(run([compiler, str(s1_src / "logger.lxl"), "--kernel", "--emit-obj",
+                        "-L", lib_root, "-o", "kernel.o"], s1_dir), 0, "Stage 1 --emit-obj")
+            s1_dis = expect(run(["objdump", "-d", "kernel.o"], s1_dir), 0, "disasm s1 kernel.o")
+            if re.search(rb"\block\b", s1_dis, re.IGNORECASE) or re.search(rb"%[xyz]mm\d+", s1_dis, re.IGNORECASE):
+                raise ValueError("Stage 1 kernel.o must contain zero LOCK and zero XMM/YMM/ZMM")
+            expect(run(["as", "--64", str(s1_src / "boot.S"), "-o", "boot.o"], s1_dir), 0, "as s1 boot.S")
+            expect(run(["ld", "-m", "elf_x86_64", "-nostdlib", "-static", "--no-undefined",
+                        "-z", "max-page-size=0x1000", "-T", str(s1_src / "kernel.ld"),
+                        "boot.o", "kernel.o", "-o", "iso/boot/kernel.elf"], s1_dir),
+                   0, "ld s1 kernel.elf")
+            shutil.copyfile(s1_src / "limine.conf", s1_dir / "iso/boot/limine.conf")
+            shutil.copyfile(limine_dir / "limine-bios.sys", s1_dir / "iso/boot/limine-bios.sys")
+            shutil.copyfile(limine_dir / "limine-bios-cd.bin", s1_dir / "iso/boot/limine-bios-cd.bin")
+            expect(run(["xorriso", "-as", "mkisofs", "-R", "-b", "boot/limine-bios-cd.bin",
+                        "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
+                        "iso", "-o", "stage1.iso"], s1_dir), 0, "xorriso s1")
+            qres = subprocess.run(
+                ["qemu-system-x86_64", "-accel", "tcg", "-smp", "2", "-m", "128M",
+                 "-boot", "d", "-cdrom", "stage1.iso", "-display", "none", "-monitor", "none",
+                 "-serial", "stdio", "-no-reboot", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"],
+                cwd=s1_dir, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            )
+            clean_s1 = qres.stdout.replace(b"\r", b"").splitlines()
+            if (qres.returncode != 33
+                    or b"[core 1] AP online on independent 16 KiB stack" not in clean_s1
+                    or b"[core 0] Stage 1 SPSC PASS" not in clean_s1):
+                raise ValueError(f"Stage 1 QEMU failed: rc={qres.returncode}, stdout={qres.stdout!r}")
 
 
 def main():

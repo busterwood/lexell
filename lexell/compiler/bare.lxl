@@ -4,6 +4,8 @@ import "./ir"
 import "./syntax" as sx
 import "strings"
 
+const MAX_KERNEL_STACK_BYTES = 12288
+
 const INT_NAMES: []str = ["int", "i32", "u32", "u64", "byte", "u16", "i128", "u128"]
 const OPS: []str = ["add", "sub", "mul", "wadd", "wsub", "wmul", "div", "rem", "neg", "shl", "shr"]
 const EXTRA_RT: []str = ["rt_idx", "rt_sidx", "rt_sub", "rt_str_bytes", "rt_str_byte", "rt_str_eq", "rt_panic", "rt_trap"]
@@ -316,6 +318,283 @@ pub fn check(p: &ir.Ir, path: &str) {
         for t in p.fnParams(fun.ty) { checkTy(p, path, t, mut &seenStructs) }
         visit(p, path, fun.body, mut &seenStructs, mut &seenGlobals)
     }
+    checkCallGraphAndStack(p, path)
+}
+
+fn maxInt(a: int, b: int): int { return if a > b { a } else { b } }
+
+fn tySizeAlign(p: &ir.Ir, t: int, outAlign: mut &int, structSizes: mut &[]int, structAligns: mut &[]int): int {
+    if t < 0 {
+        outAlign = 1
+        return 0
+    }
+    let k = p.tk(t)
+    if k == ir.TY_VOID {
+        outAlign = 1
+        return 0
+    }
+    if k == ir.TY_BOOL || k == ir.TY_I8 || k == ir.TY_U8 {
+        outAlign = 1
+        return 1
+    }
+    if k == ir.TY_I16 || k == ir.TY_U16 {
+        outAlign = 2
+        return 2
+    }
+    if k == ir.TY_I32 || k == ir.TY_U32 {
+        outAlign = 4
+        return 4
+    }
+    if k == ir.TY_I64 || k == ir.TY_U64 || k == ir.TY_PTR || k == ir.TY_FN || k == ir.TY_F64 {
+        outAlign = 8
+        return 8
+    }
+    if k == ir.TY_I128 || k == ir.TY_U128 {
+        outAlign = 16
+        return 16
+    }
+    if k == ir.TY_ARR {
+        var eAl = 1
+        let eSz = tySizeAlign(p, p.tys[t].base, mut &eAl, structSizes, structAligns)
+        outAlign = eAl
+        return p.tys[t].n * eSz
+    }
+    if k == ir.TY_STRUCT {
+        let sid = p.tys[t].sid
+        if structSizes[sid] >= 0 {
+            outAlign = structAligns[sid]
+            return structSizes[sid]
+        }
+        structSizes[sid] = 0
+        structAligns[sid] = 1
+        let st = &p.structs[sid]
+        var maxAl = 1
+        var off = 0
+        var size = 0
+        for fl in st.fields {
+            var fAl = 1
+            let fSz = tySizeAlign(p, fl.ty, mut &fAl, structSizes, structAligns)
+            if fAl > maxAl { maxAl = fAl }
+            if st.isUnion {
+                if fSz > size { size = fSz }
+            } else {
+                off = ir.alignUp(off, fAl)
+                off += fSz
+                size = off
+            }
+        }
+        size = ir.alignUp(size, maxAl)
+        structSizes[sid] = size
+        structAligns[sid] = maxAl
+        outAlign = maxAl
+        return size
+    }
+    outAlign = 8
+    return 8
+}
+
+fn exprFrameBytes(p: &ir.Ir, x: int, structSizes: mut &[]int, structAligns: mut &[]int): int {
+    if x < 0 { return 0 }
+    let n = p.nodes[x]
+    let k = n.k
+    if k == ir.S_DECL {
+        var al = 1
+        let sz = tySizeAlign(p, p.locals[n.a].ty, mut &al, structSizes, structAligns)
+        var initMax = exprFrameBytes(p, n.b, structSizes, structAligns)
+        if n.c >= 0 {
+            for i in 0..p.listLen(n.c) {
+                initMax = maxInt(initMax, exprFrameBytes(p, p.listAt(n.c, i), structSizes, structAligns))
+            }
+        }
+        return ir.alignUp(sz, 8) + initMax
+    }
+    if k == ir.S_BLOCK {
+        var direct = 0
+        var subMax = 0
+        for i in 0..p.listLen(n.a) {
+            let st = p.listAt(n.a, i)
+            let sk = p.nodes[st].k
+            if sk == ir.S_DECL {
+                direct += exprFrameBytes(p, st, structSizes, structAligns)
+            } else {
+                subMax = maxInt(subMax, exprFrameBytes(p, st, structSizes, structAligns))
+            }
+        }
+        return direct + subMax
+    }
+    if k == ir.S_IF {
+        let cb = exprFrameBytes(p, n.a, structSizes, structAligns)
+        let tb = exprFrameBytes(p, n.b, structSizes, structAligns)
+        let eb = exprFrameBytes(p, n.c, structSizes, structAligns)
+        return maxInt(cb, maxInt(tb, eb))
+    }
+    if k == ir.S_SWITCH {
+        let cb = exprFrameBytes(p, n.a, structSizes, structAligns)
+        var maxArm = 0
+        if n.b >= 0 && p.nodes[n.b].k == ir.S_BLOCK {
+            var armDirect = 0
+            var armSubMax = 0
+            let lst = p.nodes[n.b].a
+            for i in 0..p.listLen(lst) {
+                let st = p.listAt(lst, i)
+                let sk = p.nodes[st].k
+                if sk == ir.S_CASE || sk == ir.S_DEFAULT {
+                    maxArm = maxInt(maxArm, armDirect + armSubMax)
+                    armDirect = 0
+                    armSubMax = 0
+                } else if sk == ir.S_DECL {
+                    armDirect += exprFrameBytes(p, st, structSizes, structAligns)
+                } else {
+                    armSubMax = maxInt(armSubMax, exprFrameBytes(p, st, structSizes, structAligns))
+                }
+            }
+            maxArm = maxInt(maxArm, armDirect + armSubMax)
+        } else {
+            maxArm = exprFrameBytes(p, n.b, structSizes, structAligns)
+        }
+        return maxInt(cb, maxArm)
+    }
+    if k == ir.S_WHILE {
+        return maxInt(exprFrameBytes(p, n.a, structSizes, structAligns), exprFrameBytes(p, n.b, structSizes, structAligns))
+    }
+    if k == ir.S_FOR {
+        let ib = exprFrameBytes(p, n.a, structSizes, structAligns)
+        let cb = exprFrameBytes(p, n.b, structSizes, structAligns)
+        let sb = exprFrameBytes(p, n.c, structSizes, structAligns)
+        let bb = exprFrameBytes(p, n.d, structSizes, structAligns)
+        return ib + maxInt(cb, maxInt(sb, bb))
+    }
+    let kd = ir.KIDS[k]
+    var sub = 0
+    if kd == ir.K_A || kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_CALL {
+        sub = maxInt(sub, exprFrameBytes(p, n.a, structSizes, structAligns))
+    }
+    if kd == ir.K_AB || kd == ir.K_ABC {
+        sub = maxInt(sub, exprFrameBytes(p, n.b, structSizes, structAligns))
+    }
+    if kd == ir.K_ABC {
+        sub = maxInt(sub, exprFrameBytes(p, n.c, structSizes, structAligns))
+    }
+    if kd == ir.K_CALL || kd == ir.K_CLIT {
+        for i in 0..p.listLen(n.b) {
+            sub = maxInt(sub, exprFrameBytes(p, p.listAt(n.b, i), structSizes, structAligns))
+        }
+    }
+    return sub
+}
+
+fn addCallee(out: mut &[]int, g: int) {
+    for x in out {
+        if x == g { return }
+    }
+    append(out, g)
+}
+
+fn collectCallees(p: &ir.Ir, x: int, out: mut &[]int) {
+    if x < 0 { return }
+    let n = p.nodes[x]
+    let k = n.k
+    if k == ir.E_CALL {
+        let callee = p.nodes[n.a]
+        if callee.k == ir.E_DECAY && p.nk(callee.a) == ir.E_FUNC {
+            let g = p.nodes[callee.a].a
+            if g >= p.nRtFuncs && !p.funcs[g].isExtern && p.funcs[g].body >= 0 {
+                addCallee(out, g)
+            }
+        }
+        for i in 0..p.listLen(n.b) { collectCallees(p, p.listAt(n.b, i), out) }
+        return
+    }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A || kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_FOR { collectCallees(p, n.a, out) }
+    if kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_FOR { collectCallees(p, n.b, out) }
+    if kd == ir.K_ABC || kd == ir.K_FOR { collectCallees(p, n.c, out) }
+    if kd == ir.K_FOR { collectCallees(p, n.d, out) }
+    if kd == ir.K_BLOCK {
+        for i in 0..p.listLen(n.a) { collectCallees(p, p.listAt(n.a, i), out) }
+    }
+    if kd == ir.K_DECL {
+        collectCallees(p, n.b, out)
+        if n.c >= 0 {
+            for i in 0..p.listLen(n.c) { collectCallees(p, p.listAt(n.c, i), out) }
+        }
+    }
+    if kd == ir.K_CLIT {
+        for i in 0..p.listLen(n.b) { collectCallees(p, p.listAt(n.b, i), out) }
+    }
+}
+
+fn dfsCallGraph(
+    p: &ir.Ir,
+    path: &str,
+    f: int,
+    callees: &[][]int,
+    frameBytes: &[]int,
+    color: mut &[]int,
+    maxDepth: mut &[]int,
+    bestCallee: mut &[]int
+) {
+    color[f] = 1
+    var bestSub = 0
+    var bestG = -1
+    for g in callees[f] {
+        if color[g] == 1 {
+            sx.fail(path, 1, "--kernel prohibits recursion: cycle involving " + p.funcs[f].name + " -> " + p.funcs[g].name)
+        }
+        if color[g] == 0 {
+            dfsCallGraph(p, path, g, callees, frameBytes, color, maxDepth, bestCallee)
+        }
+        if maxDepth[g] > bestSub {
+            bestSub = maxDepth[g]
+            bestG = g
+        }
+    }
+    color[f] = 2
+    maxDepth[f] = frameBytes[f] + bestSub
+    bestCallee[f] = bestG
+}
+
+fn checkCallGraphAndStack(p: &ir.Ir, path: &str) {
+    let nf = len(p.funcs)
+    var structSizes: []int = array(len(p.structs), -1)
+    var structAligns: []int = array(len(p.structs), 1)
+    var callees: [][]int = []
+    for i in 0..nf { append(mut &callees, []) }
+    var frameBytes: []int = array(nf, 0)
+
+    for f in p.nRtFuncs..nf {
+        let fun = &p.funcs[f]
+        if fun.body < 0 { continue }
+        var cs: []int = []
+        collectCallees(p, fun.body, mut &cs)
+        callees[f] = cs
+        var retAl = 1
+        let retSz = tySizeAlign(p, p.tys[fun.ty].base, mut &retAl, mut &structSizes, mut &structAligns)
+        var fb = 64 + exprFrameBytes(p, fun.body, mut &structSizes, mut &structAligns)
+        if retSz > 16 { fb += ir.alignUp(retSz, 16) }
+        frameBytes[f] = fb
+    }
+
+    var color: []int = array(nf, 0)
+    var maxDepth: []int = array(nf, 0)
+    var bestCallee: []int = array(nf, -1)
+    for f in p.nRtFuncs..nf {
+        if p.funcs[f].body >= 0 && color[f] == 0 {
+            dfsCallGraph(p, path, f, &callees, &frameBytes, mut &color, mut &maxDepth, mut &bestCallee)
+        }
+    }
+    for f in p.nRtFuncs..nf {
+        if p.funcs[f].body < 0 { continue }
+        if maxDepth[f] > MAX_KERNEL_STACK_BYTES {
+            var chain = p.funcs[f].name.clone() + "(" + intToStr(frameBytes[f]) + "B)"
+            var cur = bestCallee[f]
+            while cur >= 0 {
+                chain += " -> " + p.funcs[cur].name + "(" + intToStr(frameBytes[cur]) + "B)"
+                cur = bestCallee[cur]
+            }
+            sx.fail(path, 1, "--kernel stack depth exceeds 12288 bytes (" + intToStr(maxDepth[f]) + " B): " + chain)
+        }
+    }
 }
 
 fn visit(p: &ir.Ir, path: &str, x: int, seenStructs: mut &[]bool, seenGlobals: mut &[]bool) {
@@ -344,7 +623,7 @@ fn visit(p: &ir.Ir, path: &str, x: int, seenStructs: mut &[]bool, seenGlobals: m
                 unsupported(path, "hosted/external call " + fun.name)
             }
         } else {
-            visit(p, path, n.a, seenStructs, seenGlobals)
+            unsupported(path, "indirect function calls")
         }
         for i in 0..p.listLen(n.b) { visit(p, path, p.listAt(n.b, i), seenStructs, seenGlobals) }
         return
