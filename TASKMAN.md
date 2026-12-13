@@ -1,0 +1,105 @@
+# Taskman
+
+**A native Linux Task Manager written in Lexell and rendered by LexUI — built to answer *"What's using all my X?"* across CPU, Memory, Disk, Wi-Fi/Network, GPU, and system pressure.**
+
+Taskman takes the familiar visual clarity of Windows 11 Task Manager and rethinks it for modern Linux: a single unified left rail with live hardware mini-sparklines, an **Overview** default landing tab backed by a **30-second rolling window** for every process, per-monitor **"What's Using X?"** consumer tables paired directly with 60-second GPU vector graphs, and a **universal 5-graph 30-second drawer** docked across every view (including systemd services and startup apps).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/taskman/taskman-overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/taskman/taskman-overview-light.png">
+  <img alt="Taskman Overview default tab showing 6 live sparkline cards, Top 10 rolling 30s consumers, and the universal 5-graph 30s drawer" src="lexell/docs/taskman/taskman-overview-dark.png">
+</picture>
+
+## Why it's different
+
+- **Answers *"What's using all my X?"* in one click.** Every hardware monitor (`CPU`, `Memory`, `Disk`, `Wi-Fi / Net`, `GPU`, `PSI / Temp`) lives directly in the bottom half of the left rail with a live mini-sparkline — no nested double sidebar. Clicking any monitor (or any Overview card) opens its 60-second vector graph paired directly above a live 30-second consumer table for that exact resource.
+- **30-second rolling window for every process (including recently exited ones).** Instead of jittery 1-second snapshots, Taskman maintains a 30-second circular ring per `(pid, starttime)` across CPU, Memory RSS, Disk R/W, Network Rx/Tx, GPU VRAM/Engine, and context switches. Short-lived compilers and build jobs stay visible for up to 30 seconds after exiting (toggleable with **Exited `<30s`**).
+- **Dual CPU scale + `1c MAX` single-core bottleneck detection.** Every CPU table shows both **whole-machine %** (`0–100%`, matching the system CPU graph) and **Core Load** (`1.00c (100%)` + 30s CPU-seconds). Single-threaded workloads pegging one core get an unmistakable **`1c MAX`** badge and a dashed red `1.0c` ceiling line in the drawer.
+- **Universal 5-graph 30-second drawer.** Select any row on Overview, Processes, Details, Services, Startup Apps, Users, or any Monitor page to inspect its synchronized 30-second `CPU`, `Memory`, `Disk R/W`, `Network`, and `GPU / Ctx Sw` mini-graphs along with one-click `Inspect`, `Efficiency`, and `End Task` actions.
+- **Unprivileged Linux telemetry that actually works:**
+  - **Per-process Wi-Fi / Network**: uses Linux `NETLINK_SOCK_DIAG` (`INET_DIAG_INFO` → `struct tcp_info` `bytes_sent`/`bytes_received`/`rtt`) mapped via `/proc/[pid]/fd` socket inodes with loopback excluded — no root, eBPF, or packet capture required — plus an explicit unattributed remainder row highlighting active UDP/QUIC processes.
+  - **Per-process GPU & VRAM**: reads cached `/proc/[pid]/fdinfo/*` (`drm-resident-vram`, `drm-resident-gtt`, `drm-engine-*`) unprivileged on `amdgpu` / `i915` / `xe` / `nouveau`.
+  - **Root systemd service Disk I/O**: reads world-readable cgroup v2 `cpu.stat`, `memory.current`, and `io.stat` under `/sys/fs/cgroup/system.slice/*.service/`.
+  - **Linux-native vitals**: `/proc/pressure/{cpu,memory,io}` (PSI stall %), ZRAM compression ratio, and `hwmon` temperature/power/fan sensors.
+- **14 LexUI themes & GPU vector graphs.** All charts are rendered natively through LexUI Spec 07 retained vector canvases (`Canvas` / `PatchCanvas`) with host-side 120 Hz hover crosshairs, supporting dark and light themes including Obsidian Glass, Nordic Paper, Cupertino, Weissach, Ingolstadt, and more.
+
+## Screenshots
+
+### Overview (Nordic Paper Light Theme)
+
+![Taskman Overview in Nordic Paper light theme](lexell/docs/taskman/taskman-overview-light.png)
+
+### CPU Monitor — Overall & 16-Core Logical Grid
+
+Each Monitor pairs a 60-second interactive vector graph (with live pointer hover crosshair and dual-series legends) directly above its 30-second consumer table. Toggle **View: Overall ↔ Logical Cores** to spot single-core saturation across every thread:
+
+![Taskman CPU Monitor showing 60s overall graph, stats strip, and What's Using CPU table](lexell/docs/taskman/taskman-cpu-monitor.png)
+
+![Taskman CPU Monitor switched to 16 Logical Cores grid](lexell/docs/taskman/taskman-cpu-cores.png)
+
+### Processes (cgroup v2 App Grouping)
+
+Groups running software into collapsible `Apps`, `Background`, and `System` categories using systemd cgroup v2 scopes, rolling up 30-second CPU, Memory (with 30s delta), Disk, Network, and GPU VRAM per multi-process app:
+
+![Taskman Processes view with cgroup v2 app grouping](lexell/docs/taskman/taskman-processes.png)
+
+### Services (`systemd` + cgroup v2)
+
+Lists system and user systemd units with live status, memory, and cgroup v2 `io.stat` disk throughput, `journalctl` log inspection, and Start/Stop/Restart controls:
+
+![Taskman Services view showing systemd units and live cgroup disk throughput](lexell/docs/taskman/taskman-services.png)
+
+## Build and run
+
+From the repository root:
+
+```sh
+./lexui/tools/build.sh
+./lexui/out/taskman          # Launch GUI (starts private lexui-host automatically)
+./lexui/out/taskman --once   # Print a one-shot CLI summary and exit
+```
+
+### CLI options
+
+```text
+Usage: taskman [options]
+  --socket PATH   Connect to an existing lexui-host socket
+  --delay MS      Sampling interval in milliseconds (default: 1000)
+  --once          Take two samples 200ms apart, print summary, and exit
+  --theme SLUG    Initial theme (auto, obsidian, nordic-paper, cupertino, ...)
+  -h, --help      Show this help message
+```
+
+## Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| `1` – `6` | Switch Views (`1` Overview, `2` Processes, `3` Details, `4` Services, `5` Startup Apps, `6` Users) |
+| `Alt+1` – `Alt+6` | Jump directly to Monitor (`1` CPU, `2` Memory, `3` Disk, `4` Wi-Fi/Net, `5` GPU, `6` PSI/Temp) |
+| `/` or `Ctrl+F` | Focus live search / filter input |
+| `Space` | Pause / resume live sampling |
+| `F2` | Cycle through all 14 LexUI themes |
+| `Esc` | Close active modal → clear & unfocus search filter → hide 30s drawer |
+
+## Architecture & tests
+
+Taskman separates pure zero-OS UI/state logic from Linux collectors so all rendering, interaction, layout sanity (`1280×820` and `1024×700`, dark and light themes), and ring-buffer math are verified deterministically offscreen:
+
+- [`lexui/apps/taskman_types.lxl`](lexui/apps/taskman_types.lxl) — Pure snapshot, 30s ring, service history, and `TaskmanOps` interfaces.
+- [`lexui/apps/taskman_state.lxl`](lexui/apps/taskman_state.lxl) — 30s per-process & service rolling-window engine, 60s system history rings, consumer ranking, and Disk/Net unattributed remainder math.
+- [`lexui/apps/taskman_views.lxl`](lexui/apps/taskman_views.lxl) — Pure cgroup v2 app grouping, flat/tree Details builder, and column sorting.
+- [`lexui/apps/taskman_graphs.lxl`](lexui/apps/taskman_graphs.lxl) — LexUI Spec 07 binary vector canvas encoders (sparklines, 60s big graphs, 30s mini-graphs with `1.0c` ceiling, Memory Composition Bar) and unit formatters.
+- [`lexui/apps/taskman_gui.lxl`](lexui/apps/taskman_gui.lxl) — Pure LexUI state machine and layout/event builder (zero OS imports).
+- [`lexui/apps/taskman_linux.lxl`](lexui/apps/taskman_linux.lxl), [`lexui/apps/taskman_net.lxl`](lexui/apps/taskman_net.lxl), [`lexui/apps/taskman_systemd.lxl`](lexui/apps/taskman_systemd.lxl) — Direct-syscall `/proc`/`sysfs`/`hwmon`/DRM `fdinfo`, `NETLINK_SOCK_DIAG` (`tcp_info`), and systemd/XDG/`logind` collectors.
+- [`lexui/apps/lexui_taskman.lxl`](lexui/apps/lexui_taskman.lxl) — Thin Linux executable entrypoint.
+
+Run the full test suite under `LXL_CHECK=1`:
+
+```sh
+./lexui/tools/build.sh
+LXL_CHECK=1 ./lexui/out/taskman_state_test
+LXL_CHECK=1 ./lexui/out/taskman_linux_test
+LXL_CHECK=1 ./lexui/out/taskman_net_test
+LXL_CHECK=1 ./lexui/out/taskman_systemd_test
+LXL_CHECK=1 ./lexui/out/taskman_ui_headless
+```

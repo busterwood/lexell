@@ -258,6 +258,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
 | [LexTerm](LEXTERM.md) and its [design](lexell/design/lexterm.md) | The GPU terminal: Kitty protocols, text rendering, configuration, keys and module layout. |
+| [Taskman](TASKMAN.md) | Native LexUI Linux Task Manager: 30-second rolling process telemetry, GPU vector graphs, unprivileged `NETLINK_SOCK_DIAG` network attribution, and systemd cgroup v2 monitoring. |
 | [sqlsh](SQLSH.md) | The in-process SQL shell for Linux (`/proc`, filesystem, files, and commands). |
 | [Lexell performance](PERFORMANCE.md) and [native versus C](lexell/design/native-vs-c.md) | Language, library, HTTP server, and CLI measurements, caveats, and the two backends. |
 | [Windows x64 (experimental)](lexell/design/win64.md) | Experimental `--target win64` PE32+ cross-compilation from Linux, Wine suite status, and known gaps. |
