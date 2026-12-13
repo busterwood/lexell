@@ -1,4 +1,4 @@
-/* boot/boot.S -- Freestanding x86_64 Limine 2-core bootstrap for LexellKernel */
+/* boot/boot.S -- Freestanding x86_64 Limine up-to-4-core bootstrap for LexellKernel */
 .intel_syntax noprefix
 
 .extern bspMain
@@ -12,6 +12,8 @@
 .equ CL_ACTIVE_TCB,    16
 .equ CL_TX_RING_PTR,   48
 .equ CL_RX_RING_PTR,   56
+.equ CL_FPU_POOL_PTR,  72
+.equ CL_BOOT_CORE_ID,  143
 
 .equ REG_RAX,          0
 .equ REG_RBX,          8
@@ -118,12 +120,38 @@ gdtr_core1:
     .quad gdt_core1
 
 .align 16
+gdt_core2:
+    .quad 0x0000000000000000
+    .quad 0x00af9a000000ffff
+    .quad 0x00cf92000000ffff
+    .quad 0x00cff2000000ffff
+    .quad 0x00affa000000ffff
+gdt_core2_tss:
+    .quad 0, 0
+gdtr_core2:
+    .word (gdtr_core2 - gdt_core2 - 1)
+    .quad gdt_core2
+
+.align 16
+gdt_core3:
+    .quad 0x0000000000000000
+    .quad 0x00af9a000000ffff
+    .quad 0x00cf92000000ffff
+    .quad 0x00cff2000000ffff
+    .quad 0x00affa000000ffff
+gdt_core3_tss:
+    .quad 0, 0
+gdtr_core3:
+    .word (gdtr_core3 - gdt_core3 - 1)
+    .quad gdt_core3
+
+.align 16
 idtr_shared:
     .word (256 * 16 - 1)
     .quad idt_table
 
 /* =========================================================================
- * 3. BSS: TWO 16 KiB STACKS, CoreLocal ARENAS, SPSC RINGS, BootInfo, TSS/IDT
+ * 3. BSS: FOUR 16 KiB STACKS, CoreLocal ARENAS, 6 SPSC RINGS, BootInfo, TSS/IDT
  * ========================================================================= */
 .section .bss
 .align 4096
@@ -138,6 +166,18 @@ core1_stack_bottom:
 .global core1_stack_top
 core1_stack_top:
 
+.align 4096
+core2_stack_bottom:
+    .skip 16384
+.global core2_stack_top
+core2_stack_top:
+
+.align 4096
+core3_stack_bottom:
+    .skip 16384
+.global core3_stack_top
+core3_stack_top:
+
 /* CoreLocal size: reserve 64 KiB per core (holds 64 TCBs + FDs + CoreVfs + VirtIO state + Pipes) */
 .align 4096
 .global Core0Local
@@ -147,6 +187,16 @@ Core0Local:
 .align 4096
 .global Core1Local
 Core1Local:
+    .skip 65536
+
+.align 4096
+.global Core2Local
+Core2Local:
+    .skip 65536
+
+.align 4096
+.global Core3Local
+Core3Local:
     .skip 65536
 
 /* Per-core 64 x 512-byte 16-byte-aligned FPU/SSE fxsave64 pools (32 KiB each) */
@@ -160,7 +210,17 @@ Core0FpuPool:
 Core1FpuPool:
     .skip 32768
 
-/* Two lock-free SPSC rings: 128 B header + 256 * 64 B slots = 16,512 B each */
+.align 16
+.global Core2FpuPool
+Core2FpuPool:
+    .skip 32768
+
+.align 16
+.global Core3FpuPool
+Core3FpuPool:
+    .skip 32768
+
+/* Six lock-free SPSC rings: 128 B header + 256 * 64 B slots = 16,512 B each */
 .align 64
 .global Ring0To1
 Ring0To1:
@@ -169,6 +229,26 @@ Ring0To1:
 .align 64
 .global Ring1To0
 Ring1To0:
+    .skip 16512
+
+.align 64
+.global Ring0To2
+Ring0To2:
+    .skip 16512
+
+.align 64
+.global Ring2To0
+Ring2To0:
+    .skip 16512
+
+.align 64
+.global Ring0To3
+Ring0To3:
+    .skip 16512
+
+.align 64
+.global Ring3To0
+Ring3To0:
     .skip 16512
 
 /* BootInfo handoff struct populated from Limine pointers before calling bspMain */
@@ -182,6 +262,12 @@ tss_core0:
     .skip 104
 .align 16
 tss_core1:
+    .skip 104
+.align 16
+tss_core2:
+    .skip 104
+.align 16
+tss_core3:
     .skip 104
 
 .align 4096
@@ -639,7 +725,18 @@ _start_bsp:
     mov byte ptr [rbx + 66], 2          /* mod2NoSpawn = 2 ("initrd") */
 .Ldone_mods:
 
-    /* Wake Core 1 via Limine SMP/MP response & record both APIC IDs */
+    /* Populate Ring0To2/Ring2To0/Ring0To3/Ring3To0 pointers & default cpuCount=1 */
+    lea rax, [rip + Ring0To2]
+    mov qword ptr [rbx + 96], rax
+    lea rax, [rip + Ring2To0]
+    mov qword ptr [rbx + 104], rax
+    lea rax, [rip + Ring0To3]
+    mov qword ptr [rbx + 112], rax
+    lea rax, [rip + Ring3To0]
+    mov qword ptr [rbx + 120], rax
+    mov dword ptr [rbx + 88], 1
+
+    /* Wake Cores 1..3 via Limine SMP/MP response & record APIC IDs + cpuCount (1..4) */
     mov rax, qword ptr [rip + limine_smp_resp]
     test rax, rax
     jz .Lcall_bsp
@@ -650,25 +747,50 @@ _start_bsp:
     jl .Lcall_bsp
     mov r8,  qword ptr [rax + 24]       /* cpus** */
     xor r9d, r9d
+    mov r12d, 1                         /* discovered cpuCount (BSP = 1) */
 .Lfind_ap:
     mov r10, qword ptr [r8 + r9 * 8]
     mov eax, dword ptr [r10 + 4]        /* lapic_id */
     cmp eax, edx
     je .Lnext_ap
+    cmp r12d, 1
+    je .Lwake_ap1
+    cmp r12d, 2
+    je .Lwake_ap2
+    cmp r12d, 3
+    je .Lwake_ap3
+    jmp .Ldone_smp
+.Lwake_ap1:
     mov byte ptr [rbx + 65], al         /* ap1ApicId */
     lea r11, [rip + _start_ap1]
-    mov qword ptr [r10 + 16], r11       /* Release write to goto_address wakes Core 1 */
-    jmp .Lcall_bsp
+    mov qword ptr [r10 + 16], r11
+    inc r12d
+    jmp .Lnext_ap
+.Lwake_ap2:
+    mov byte ptr [rbx + 92], al         /* ap2ApicId */
+    lea r11, [rip + _start_ap2]
+    mov qword ptr [r10 + 16], r11
+    inc r12d
+    jmp .Lnext_ap
+.Lwake_ap3:
+    mov byte ptr [rbx + 93], al         /* ap3ApicId */
+    lea r11, [rip + _start_ap3]
+    mov qword ptr [r10 + 16], r11
+    inc r12d
+    jmp .Ldone_smp
 .Lnext_ap:
     inc r9
     cmp r9, rcx
     jl .Lfind_ap
+.Ldone_smp:
+    mov dword ptr [rbx + 88], r12d
 
 .Lcall_bsp:
     /* bspMain(mut &Core0Local, mut &Ring0To1, mut &Ring1To0, &KernelBootInfo) */
     lea rdi, [rip + Core0Local]
     lea rax, [rip + Core0FpuPool]
-    mov qword ptr [rdi + 72], rax       /* CoreLocal.fpuPoolPtr */
+    mov qword ptr [rdi + CL_FPU_POOL_PTR], rax
+    mov byte ptr [rdi + CL_BOOT_CORE_ID], 0
     lea rsi, [rip + Ring0To1]
     lea rdx, [rip + Ring1To0]
     lea rcx, [rip + KernelBootInfo]
@@ -676,7 +798,7 @@ _start_bsp:
     call bspMain
 
 /* -------------------------------------------------------------------------
- * CORE 1 ENTRY (_start_ap1)
+ * CORE 1..3 ENTRIES (_start_ap1, _start_ap2, _start_ap3)
  * ------------------------------------------------------------------------- */
 _start_ap1:
     cli
@@ -696,9 +818,62 @@ _start_ap1:
     /* ap1Main(mut &Core1Local, mut &Ring1To0, mut &Ring0To1, &KernelBootInfo) */
     lea rdi, [rip + Core1Local]
     lea rax, [rip + Core1FpuPool]
-    mov qword ptr [rdi + 72], rax       /* CoreLocal.fpuPoolPtr */
+    mov qword ptr [rdi + CL_FPU_POOL_PTR], rax
+    mov byte ptr [rdi + CL_BOOT_CORE_ID], 1
     lea rsi, [rip + Ring1To0]
     lea rdx, [rip + Ring0To1]
+    lea rcx, [rip + KernelBootInfo]
+    and rsp, -16
+    call ap1Main
+
+_start_ap2:
+    cli
+    cld
+    lea rsp, [rip + core2_stack_top]
+
+    lea rdi, [rip + tss_core2]
+    lea rsi, [rip + gdt_core2_tss]
+    lea rdx, [rip + core2_stack_top]
+    call install_tss
+
+    lea rdi, [rip + gdtr_core2]
+    lea rsi, [rip + Core2Local]
+    lea rdx, [rip + core2_stack_top]
+    call load_cpu_features_and_gs
+
+    /* ap1Main(mut &Core2Local, mut &Ring2To0, mut &Ring0To2, &KernelBootInfo) */
+    lea rdi, [rip + Core2Local]
+    lea rax, [rip + Core2FpuPool]
+    mov qword ptr [rdi + CL_FPU_POOL_PTR], rax
+    mov byte ptr [rdi + CL_BOOT_CORE_ID], 2
+    lea rsi, [rip + Ring2To0]
+    lea rdx, [rip + Ring0To2]
+    lea rcx, [rip + KernelBootInfo]
+    and rsp, -16
+    call ap1Main
+
+_start_ap3:
+    cli
+    cld
+    lea rsp, [rip + core3_stack_top]
+
+    lea rdi, [rip + tss_core3]
+    lea rsi, [rip + gdt_core3_tss]
+    lea rdx, [rip + core3_stack_top]
+    call install_tss
+
+    lea rdi, [rip + gdtr_core3]
+    lea rsi, [rip + Core3Local]
+    lea rdx, [rip + core3_stack_top]
+    call load_cpu_features_and_gs
+
+    /* ap1Main(mut &Core3Local, mut &Ring3To0, mut &Ring0To3, &KernelBootInfo) */
+    lea rdi, [rip + Core3Local]
+    lea rax, [rip + Core3FpuPool]
+    mov qword ptr [rdi + CL_FPU_POOL_PTR], rax
+    mov byte ptr [rdi + CL_BOOT_CORE_ID], 3
+    lea rsi, [rip + Ring3To0]
+    lea rdx, [rip + Ring0To3]
     lea rcx, [rip + KernelBootInfo]
     and rsp, -16
     call ap1Main
@@ -763,11 +938,25 @@ _start_ap1:
 .type rt_kernel_panic, @function
 rt_kernel_panic:
     cli
-    /* If called from Core 1 stack, never touch COM1; just halt. */
+    /* If called from any AP stack (Cores 1..3), never touch COM1; just halt. */
     lea rax, [rip + core1_stack_bottom]
     cmp rsp, rax
-    jb .Lbsp_panic
+    jb .Lcheck_ap2_panic
     lea rax, [rip + core1_stack_top]
+    cmp rsp, rax
+    jbe .Lap_panic_halt
+.Lcheck_ap2_panic:
+    lea rax, [rip + core2_stack_bottom]
+    cmp rsp, rax
+    jb .Lcheck_ap3_panic
+    lea rax, [rip + core2_stack_top]
+    cmp rsp, rax
+    jbe .Lap_panic_halt
+.Lcheck_ap3_panic:
+    lea rax, [rip + core3_stack_bottom]
+    cmp rsp, rax
+    jb .Lbsp_panic
+    lea rax, [rip + core3_stack_top]
     cmp rsp, rax
     ja .Lbsp_panic
 .Lap_panic_halt:

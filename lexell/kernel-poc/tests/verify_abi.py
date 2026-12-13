@@ -81,6 +81,14 @@ ABI_SPECS = [
         "f_ap1ApicId": 65,
         "f_mod2Vaddr": 72,
         "f_mod2Size": 80,
+        "f_cpuCount": 88,
+        "f_ap2ApicId": 92,
+        "f_ap3ApicId": 93,
+        "f_padCpu": 94,
+        "f_ring0To2Ptr": 96,
+        "f_ring2To0Ptr": 104,
+        "f_ring0To3Ptr": 112,
+        "f_ring3To0Ptr": 120,
     }),
     ("SavedRegs", "tcb_SavedRegs", 160, None, {
         "f_rax": 0,
@@ -125,6 +133,7 @@ ABI_SPECS = [
         "f_rxRingPtr": 56,
         "f_lastFpuTcbPtr": 64,
         "f_fpuPoolPtr": 72,
+        "f_bootCoreId": 143,
     }),
     ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
         "f_sqTail": 0,
@@ -193,9 +202,18 @@ def verify_assembly_constants() -> None:
     for sym, expected_skip in [
         ("Core0Local", 65536),
         ("Core1Local", 65536),
+        ("Core2Local", 65536),
+        ("Core3Local", 65536),
         ("Core0FpuPool", 32768),
         ("Core1FpuPool", 32768),
+        ("Core2FpuPool", 32768),
+        ("Core3FpuPool", 32768),
         ("Ring0To1", 16512),
+        ("Ring1To0", 16512),
+        ("Ring0To2", 16512),
+        ("Ring2To0", 16512),
+        ("Ring0To3", 16512),
+        ("Ring3To0", 16512),
         ("KernelBootInfo", 128),
     ]:
         m = re.search(rf"{sym}:\s*\n\s*\.skip\s+([0-9]+)", boot_s)

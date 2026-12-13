@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-10)."""
+"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-11)."""
 
 from __future__ import annotations
 
@@ -69,12 +69,12 @@ def run_checked(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] 
     return res
 
 
-def run_qemu_iso(iso_path: Path, disk_path: Path, *, timeout: int = 60) -> tuple[int, str]:
+def run_qemu_iso(iso_path: Path, disk_path: Path, *, timeout: int = 60, smp: int = 2) -> tuple[int, str]:
     cmd = [
         QEMU,
         "-enable-kvm",
         "-cpu", "host",
-        "-smp", "2",
+        "-smp", str(smp),
         "-m", "512M",
         "-serial", "stdio",
         "-no-reboot",
@@ -287,7 +287,7 @@ def test_gates_2_4_compat_preempt(tmpdir: Path, kbuild: Path) -> None:
             raise RuntimeError(f"Missing marker {marker!r} in compat/preempt log:\n{log}")
 
     tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
         log,
         re.MULTILINE,
     )
@@ -367,7 +367,7 @@ def test_gate7_process_lifecycle(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Missing Core 1 worker completion marker in Gate 7 log:\n{log}")
 
     tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
         log,
         re.MULTILINE,
     )
@@ -487,7 +487,7 @@ def test_gate8_shell_vfs_and_native_lexell(tmpdir: Path, kbuild: Path) -> None:
             raise RuntimeError(f"Missing marker {marker!r} in Gate 8 log:\n{log}")
 
     tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
         log,
         re.MULTILINE,
     )
@@ -628,7 +628,7 @@ def test_gate9_lxlc_on_lexellkernel(tmpdir: Path, kbuild: Path) -> None:
             raise RuntimeError(f"Missing marker {marker!r} in Gate 9 log:\n{log}")
 
     tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
         log,
         re.MULTILINE,
     )
@@ -710,7 +710,7 @@ def test_gate10_persistent_ext2(tmpdir: Path, kbuild: Path) -> None:
             raise RuntimeError(f"Missing marker {marker!r} in Gate 10 log:\n{log}")
 
     tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
         log,
         re.MULTILINE,
     )
@@ -772,6 +772,85 @@ def test_gate10_persistent_ext2(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate11_4core_pthreads_futex(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 11] Running 4-core SMP (-smp 4) musl pthreads + lock-free futex + targeted TLB shootdowns...")
+    g11_dir = tmpdir / "gate11_pthreads"
+    iso_root = g11_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "pthread_test.c"),
+        "-o", str(boot_dir / "pthread_test.elf"),
+    ])
+
+    # Boot pthread_test.elf as mod0 with NO mod1 so all 4 cores (0, 1, 2, 3) run user threads
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/pthread_test.elf\n"
+        "    module_cmdline: pthread_test\n"
+    )
+
+    disk_path = g11_dir / "disk.raw"
+    disk_path.write_bytes(b"\0" * (1024 * 1024))
+
+    iso_path = g11_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=90, smp=4)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 11 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[core 0] LexellKernel booting (shared-nothing, 4 x 16 KiB stacks, 0 kworkers)",
+        "[core 1] AP online on independent 16 KiB stack",
+        "[core 2] AP online on independent 16 KiB stack",
+        "[core 3] AP online on independent 16 KiB stack",
+        "[pthread test @ 4-core] ALL GATE 11 PTHREAD CHECKS PASSED (6 threads, counter=12000, SSE ok)!",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 11 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\s+futex=(\d+)\s+tlb_shootdowns=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line with futex/tlb_shootdowns in Gate 11 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages, futex_ops, tlb_shootdowns = (
+        int(x) for x in tel_m.groups()
+    )
+    if futex_ops <= 0:
+        raise RuntimeError(f"Expected futex > 0 in Gate 11, got futex={futex_ops}\n{log}")
+    if tlb_shootdowns <= 0:
+        raise RuntimeError(f"Expected tlb_shootdowns > 0 in Gate 11, got tlb_shootdowns={tlb_shootdowns}\n{log}")
+    if live_pages > 24:
+        raise RuntimeError(
+            f"Gate 11 leaked physical frames! Expected live_pages <= 24, got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 11: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (<= 24), futex={futex_ops}, "
+        f"tlb_shootdowns={tlb_shootdowns}, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -784,11 +863,12 @@ def main() -> int:
         test_gate8_shell_vfs_and_native_lexell(tmpdir, kbuild)
         test_gate9_lxlc_on_lexellkernel(tmpdir, kbuild)
         test_gate10_persistent_ext2(tmpdir, kbuild)
+        test_gate11_4core_pthreads_futex(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-10) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-11) PASSED!")
     return 0
 
 
