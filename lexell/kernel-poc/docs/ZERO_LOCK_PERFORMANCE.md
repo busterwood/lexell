@@ -88,7 +88,7 @@ Moving 64 KiB–2 MiB buffers between processes on Linux typically copies bytes 
 - **`GRANT_MODE_SHARE_RO`:** Core 1 flips the sender's arena PTEs to read-only, sends the physical frame descriptor across `Ring1To0`, and Core 0 maps those **exact same physical RAM pages** read-only into the receiver's address space (`0x6100_0000_0000`). Writing from the receiver triggers hardware `#PF` (`SIGSEGV`); zero bytes are copied.
 - **`GRANT_MODE_MOVE`:** Core 1 detaches the pages from the sender and grants exclusive read-write ownership to the receiver, returning frames cleanly to the originating core's pool on release.
 
-Verified live on KVM (**Gate 18**): 64 KiB `SHARE_RO` (including hardware `SIGSEGV` write-protection verification) + 32 KiB `MOVE` completed in 5 ms with `0` byte copies and `0` leaked frames.
+Verified live on KVM (**Gate 18**): 64 KiB `SHARE_RO` (including a `fork()` + hardware `SIGSEGV` write-protection probe) + 32 KiB `MOVE` completed with **`0` byte copies**, **`0` I/O syscalls**, and **`0` leaked frames** (the entire end-to-end boot-to-shutdown test — including 24 VirtIO disk reads, both grants, software CRC32C scans, and process teardown — finished in **5 timer ticks / 5 ms total VM uptime**; the page-grant handoff itself is a 64-byte SPSC ring message plus PTE remap, not 5 ms).
 
 ---
 

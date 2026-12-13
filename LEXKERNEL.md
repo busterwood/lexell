@@ -97,6 +97,12 @@ flowchart LR
 ### 5. Sub-millisecond Shadow Process Pairs for mission-critical services
 Inspired by Tandem NonStop, a native service can opt into `ENCLAVE_F_SHADOW_PAIR`. Every completion posted to the primary on Core 1 is deterministically teed across a lock-free ring to a hot standby on Core 0. If the primary faults, the standby promotes immediately — live-verified on KVM with **0 ms tick failover delta**.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-shadow-pairs-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-shadow-pairs-light.svg">
+  <img alt="Tandem-style shadow process pairs diagram showing Core 1 primary teeing OP_SHADOW_CQE checkpoints over lock-free Ring1To0 to Core 0 hot standby and promoting with 0 ms tick failover on crash" src="lexell/docs/charts/lexkernel-shadow-pairs-light.svg">
+</picture>
+
 ### 6. Keep your existing Linux software — upgrade only what matters
 You do not have to throw away your existing tools to adopt LexKernel. LexKernel runs **unmodified Linux x86-64 ELF binaries** — both static `musl` and dynamically linked `glibc` programs — right alongside native zero-syscall Lexell services.
 - **Already running live on KVM today:** unmodified Arch Linux `/usr/bin/lua`, unmodified Arch Linux `/usr/bin/sqlite3` on persistent `ext2`, static & dynamic `musl` `.so` (`dlopen`), 4-core `pthreads`, `epoll` TCP/HTTP servers, outbound TCP/UDP/`AF_UNIX`, and self-hosted `/bin/lxlc` compiling native binaries inside the guest in **27 ms**.
@@ -132,7 +138,7 @@ Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel
 | **Zero-drop live HTTP hot-swap under load** | **50/50 HTTP 200 OK** across a live `v1 → v2` kernel swap mid-stream (**0 dropped requests**, **0 dropped tasks**) |
 | **WLM SLA latency under 100% batch saturation** | Unloaded `QOS_LATENCY_SLA`: **25 µs P50 / 38 µs P99**; under 2 saturating `QOS_BATCH_BG` CPU+disk workers (274 ops): **40 µs P50 / 59 µs P99** (0 tail-latency collapse, 0 batch starvation) |
 | **Chained Disk → CRC32C → Net channel** | `BLK_READ_4K → VERIFY_CRC32C → NET_SEND` + `NET_RECV`: **0 I/O syscalls**, 4,096 verified bytes delivered to host TCP client, corrupt CRC aborted with `-74` (`-EBADMSG`) and **0 corrupt bytes sent** |
-| **Zero-copy page-grant IPC & Shadow Pairs** | 64 KiB `SHARE_RO` (hardware `SIGSEGV` RO verified) + 32 KiB `MOVE` in **5 ms** (0 byte copies); Tandem shadow failover in **0 ms tick delta** |
+| **Zero-copy page-grant IPC & Shadow Pairs** | 64 KiB `SHARE_RO` (hardware `SIGSEGV` RO verified) + 32 KiB `MOVE` with **0 byte copies** & **0 leaked frames** (entire boot-to-shutdown Gate 18 test incl. 24 disk reads, `fork`/`SIGSEGV` probe & CRC32C: 5 timer ticks); Tandem shadow failover in **0 ms tick delta** |
 | **Dynamic N-core SMP & bare-metal hardware** | **8-core `-smp 8`** dynamic boot arenas (12 `musl` pthreads, O(1)-bucketed lock-free futex, TLB shootdowns, `live_pages=22`); **PCIe NVMe** `/dev/nvme0n1` 4 KiB read/write; **Limine 1280×800×32 framebuffer console** (`/proc/fb`) + **PS/2 keyboard** |
 | **Unmodified Linux userland** | Arch Linux **`/usr/bin/bash`**, **`/usr/bin/python3` (3.14.10)**, **`/usr/bin/curl`** (27 `.so` libs, 8 KiB HTTP in 23 ms), **`/usr/bin/lua`**, **`/usr/bin/sqlite3`**, COW `fork()`, 4-group 5 MiB double-indirect `ext2` (`e2fsck=0`), `epoll`, Ring-3 signals |
 

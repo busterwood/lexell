@@ -53,6 +53,12 @@ seq=1 core=0 tick=5 trap=12 qos=2 pid=3 gen=2 sys=459 rip=0x0000000000401e9d whe
 
 Even when the OS survives a task crash, a mission-critical stateful service still wants instant failover. LexKernel builds Tandem NonStop-style process pairs directly into the kernel's completion ring:
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-shadow-pairs-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-shadow-pairs-light.svg">
+  <img alt="Tandem-style shadow process pairs diagram showing Core 1 primary teeing OP_SHADOW_CQE checkpoints over lock-free Ring1To0 to Core 0 hot standby and promoting with 0 ms tick failover on crash" src="../../docs/charts/lexkernel-shadow-pairs-light.svg">
+</picture>
+
 1. A primary service on Core 1 sets the `ENCLAVE_F_SHADOW_PAIR` flag via `SYS_LEXELL_SET_ENCLAVE (452)`.
 2. Every completion posted to the primary's ring is **deterministically teed** (`OP_SHADOW_CQE`) across a lock-free SPSC ring to a hot standby replica on Core 0 waiting in `SYS_LEXELL_SHADOW_RECV (455)`.
 3. If the primary suffers a fatal Ring-3 fault (`#PF`, `#GP`, `#UD`) or a Ring-0 FRR soft-trap, Core 1 immediately pushes `OP_SHADOW_PROMOTE` before tearing down the primary.
