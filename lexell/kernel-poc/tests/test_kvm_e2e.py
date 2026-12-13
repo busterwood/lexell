@@ -3570,6 +3570,108 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate29_driver_m4_xhci(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 29] Testing Driver M4 (Ring-3 IOMMU-fenced xHCI USB 3.x + HID Keyboard + BOT Mass Storage over LexVFIO)...")
+    g29_dir = tmpdir / "gate29_driver_m4"
+    iso_root = g29_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "driver_m4_xhci.c"),
+        "-o", str(boot_dir / "driver_m4_xhci.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/driver_m4_xhci.elf\n"
+        "    module_cmdline: driver_m4_xhci\n"
+    )
+
+    disk_img = g29_dir / "disk.raw"
+    disk_img.write_bytes(b"\0" * (1024 * 1024))
+
+    usb_img = g29_dir / "usb.img"
+    magic0 = b"LEXELL_USB_XHCI_M4_MAGIC_SECTOR_0"
+    lba0 = magic0 + bytes(((i * 37 + 13) & 0xff) for i in range(len(magic0), 512))
+    assert len(lba0) == 512
+    usb_img.write_bytes(lba0 + b"\0" * (64 * 1024 - 512))
+
+    iso_path = g29_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        disk_img,
+        timeout=60,
+        smp=2,
+        extra_args=[
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "intel-iommu,intremap=on",
+            "-device", "qemu-xhci,id=xhci",
+            "-device", "usb-kbd,bus=xhci.0",
+            "-drive", f"file={usb_img},format=raw,if=none,id=usbdisk",
+            "-device", "usb-storage,bus=xhci.0,drive=usbdisk",
+        ],
+    )
+    elapsed = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 29 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] iommu: vt-d enabled (",
+        "[core 0] virtio-blk-pci dual MSI-X queues online",
+        "class=0x0c0330",
+        "owner=free",
+        "No-Op Command TRB completed via MSI-X LXL_CQE_F_IRQ",
+        "HID Keyboard verified",
+        "SCSI INQUIRY verified vendor='QEMU",
+        "SCSI READ(10) LBA 0 verified 512 bytes ('LEXELL_USB_XHCI_M4_MAGIC_SECTOR_0')",
+        "SCSI WRITE(10)+READ(10) LBA 1 verified 512 bytes ('LEXELL_R3_XHCI_WRITTEN_SECTOR_1')",
+        "DRIVER_M4_GATE29_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 29 log:\n{log}")
+
+    usb_data = usb_img.read_bytes()
+    magic1 = b"LEXELL_R3_XHCI_WRITTEN_SECTOR_1"
+    expected_lba1 = magic1 + bytes(((i * 53 + 7) & 0xff) for i in range(len(magic1), 512))
+    actual_lba1 = usb_data[512:1024]
+    if actual_lba1 != expected_lba1:
+        raise RuntimeError(
+            f"Gate 29 host usb.img LBA 1 mismatch!\n"
+            f"expected={expected_lba1[:64]!r}\nactual={actual_lba1[:64]!r}"
+        )
+
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate 29 log:\n{log}")
+    ticks, syscalls, preempts, virqs, live_pages = (int(x) for x in tel.groups())
+    if live_pages < 24 or live_pages > 32:
+        raise RuntimeError(
+            f"Gate 29 unexpected live_pages={live_pages} (expected 24..32 with 0 leaked frames)\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 29 (Driver M4 Ring-3 xHCI + HID + BOT Mass Storage over LexVFIO): "
+        f"host LBA 1 verified, live_pages={live_pages}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -3600,11 +3702,12 @@ def main() -> int:
         test_gate26_driver_m1(tmpdir, kbuild)
         test_gate27_driver_m2(tmpdir, kbuild)
         test_gate28_driver_m3_e1000e(tmpdir, kbuild)
+        test_gate29_driver_m4_xhci(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-28) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-29) PASSED!")
     return 0
 
 
