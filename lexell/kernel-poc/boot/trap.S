@@ -33,6 +33,7 @@
 .equ CL_HOTSWAP_UPDATE_IDT,  224
 .equ CL_NVME_IRQS,           240
 .equ CL_VFIO_IRQ_PENDING,      254
+.equ CL_VFIO_IRQS,           264
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -288,6 +289,7 @@ isr_vfio_irq:
     push rax
     push rcx
     push rdx
+    inc qword ptr gs:[CL_VFIO_IRQS]
     mov byte ptr gs:[CL_VFIO_IRQ_PENDING], 1
     mov ecx, 0x0000080b
     xor eax, eax
@@ -300,6 +302,7 @@ isr_vfio_irq:
 
 .Lvfio_from_user:
     swapgs
+    inc qword ptr gs:[CL_VFIO_IRQS]
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]
 

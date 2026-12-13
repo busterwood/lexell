@@ -36,6 +36,7 @@ import "./fb"
 import "./uaccess"
 import "./iommu"
 import "./vfio"
+import "./acpi"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1519,6 +1520,63 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 16 {
+        // Gate 31 (P2): AMD-Vi IVRS discovery (parseIvrs + valid checksum + formatProcAcpi) & VFIO bindIrq affinity check
+        var ivrs: [72]byte = [0; 72]
+        copyLit(mut &ivrs, 0, "IVRS")
+        ring.putU32LE(mut &ivrs, 4, 72)
+        ivrs[8] = 2 // Revision
+        // IVHD block at +48: type=0x10, flags=0, length=24, mmioBase at +8 = 0xfeb80000
+        ivrs[48] = 0x10
+        ring.putU16LE(mut &ivrs, 50, 24)
+        ring.putU64LE(mut &ivrs, 56, 0xfeb8_0000)
+        // Compute valid ACPI checksum at byte +9
+        var sum: u32 = 0
+        for i in 0..72 {
+            sum = sum +% u32(ivrs[i])
+        }
+        ivrs[9] = byte((256 - (sum & 0xff)) & 0xff)
+        var verSum: u32 = 0
+        for i in 0..72 {
+            verSum = verSum +% u32(ivrs[i])
+        }
+        if (verSum & 0xff) != 0 { return 1601 }
+
+        var ac = acpi.AcpiInfo.empty()
+        acpi.parseIvrs(mut &ac, &ivrs)
+        if !ac.ivrsFound || ac.ivhdCount != 1 || ac.ivhdPhys[0] != 0xfeb8_0000 {
+            return 1602
+        }
+
+        var procBuf: [384]byte = [0; 384]
+        let plen = ac.formatProcAcpi(0, 0, 0, 0, 5, 2, 3, 0x0007_0406_0007_0406, mut &procBuf)
+        if plen <= 0 { return 1603 }
+        var hasIvrs = false
+        var hasVfio = false
+        for i in 0..(plen - 20) {
+            if uaccess.bytesEqStr(&procBuf[i..(i + 21)], "ivrs=1 ivrs0=0xfeb800") {
+                hasIvrs = true
+            }
+            if uaccess.bytesEqStr(&procBuf[i..(i + 31)], "vfio_irqs=5 vfio_c0=2 vfio_c1=3") {
+                hasVfio = true
+            }
+        }
+        if !hasIvrs || !hasVfio { return 1604 }
+
+        // Check bindIrq rejects targetCore >= cpuCount with -EINVAL (-22)
+        core0.vfio.initEmpty()
+        core0.vfio.cpuCount = 2
+        core0.vfio.devs[0].inUse = true
+        core0.vfio.devs[0].ownerTcbIdx = 0
+        core0.vfio.devs[0].generation = 1
+        core0.vfio.devs[0].hasMsix = true
+        core0.vfio.devs[0].msixCapOff = 0x50
+        let badRes = core0.vfio.bindIrq(mut &core0.pool, pm, mut &ac, KERNEL_CR3_PHYS, pm.hhdmBase, 0, 0x0001_0000, (u64(2) << 16), 0x1234)
+        core0.vfio.initEmpty()
+        if badRes != -22 { return 1605 }
+        return 0
+    }
+
     return 999
 }
 """
@@ -1839,6 +1897,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 15 failed rc=%d\\n", rc); return 1; }
     printf("PASS Driver M2 IOMMU+VFIO: 3/4-level SLPT map/unmap/free zero-leak + revokeDmaFrameIfOwned\\n");
+
+    /* ---- Step 16: Gate 31 (P2) AMD-Vi IVRS discovery & /proc/acpi + VFIO targetCore validation ---- */
+    rc = bspMain(16, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 16 failed rc=%d\\n", rc); return 1; }
+    printf("PASS P2 Gate 31 Host: IVRS parseIvrs (ivrs=1 ivrs0=0xfeb80000) + vfio_irqs/c0/c1 + bindIrq targetCore validation\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
