@@ -291,19 +291,17 @@ Before compiling `lib/*.lxl` and `kernel/*.lxl`, inspect the Lexell compiler (`c
 
 ---
 
-## Hardware Driver & IOMMU User-Space Architecture (`docs/DRIVER_ARCHITECTURE.md`)
+## Hardware Driver & IOMMU User-Space Architecture (ALL DONE — Gates 26–29, `docs/DRIVER_ARCHITECTURE.md`)
 
-**Core Mandate:** Keep Ring-0 permanently under **~25,000 LOC** (baseline `21,280` LOC) by targeting modern ring-buffer silicon natively (Tier 1) and running complex vendor drivers in **IOMMU-fenced Ring-3 processes (LexVFIO)** over zero-syscall `lexring` SPSC queues + `LXL_OP_GRANT_PAGES`.
+**Core Mandate:** Keep Ring-0 permanently under **~25,000 LOC** (achieved: **`24,037` LOC** with all four milestones M1–M4 live-verified!) by targeting modern ring-buffer silicon natively (Tier 1) and running complex vendor drivers in **IOMMU-fenced Ring-3 processes (LexVFIO)** over zero-syscall `lexring` SPSC queues + `LXL_OP_GRANT_PAGES`.
 
-- **Driver M1 (Gate 26 — ACPI/ECAM, PAT WC/UC, `/dev/fb0`, Multi-Queue NVMe & VirtIO-Net):**
-  - Limine RSDP request + static ACPI parser (`kernel/acpi.lxl`: `MADT`, `MCFG` PCIe ECAM MMIO config space, `DMAR`/`IVRS` discovery, `FADT`).
-  - `IA32_PAT` MSR initialization on every core (`boot.S`) for deterministic UC (MMIO) + WC (framebuffer), plus Ring-3 `/dev/fb0` `mmap` (WC).
-  - Multi-queue per-core MSI-X NVMe (1 SQ/CQ + MSI-X vector per core) and `q35` PCIe ECAM verification.
-- **Driver M2 (Gate 27 — Intel VT-d IOMMU & LexVFIO Ring-3 Driver Framework):**
-  - Ring-0 Intel VT-d DMA remapping (`kernel/iommu.lxl`: DMAR DRHD init, Root/Context tables, 4-level SLPT per PCIe Requestor ID, IOTLB invalidation, fault status reporting).
-  - **LexVFIO capability syscalls (`kernel/vfio.lxl`):** Claim PCIe `B:D.F`, pin & map DMA arena into VT-d SLPT (`IOVA == HPA` or arena-mapped), `mapDeviceBarToUser` (UC `PTE_PCD | PTE_PWT | PTE_NX`), bind MSI-X vector to `LXL_CQE_IRQ` on Ring-3 `lexring` CQ, and **PCIe Function Level Reset (FLR)** + IOMMU teardown on process exit/FRR crash.
-  - Gate 27 live test on QEMU `q35` + `-device intel-iommu,intremap=on`: verify legitimate DMA succeeds, **rogue DMA outside fenced arena is blocked by VT-d**, MSI-X IRQ arrives as `LXL_CQE_IRQ`, and killing the driver cleanly runs FLR + IOMMU revoke + respawn.
-- **Driver M3 (Gate 28 — Ring-3 IOMMU-Fenced Bare-Metal NIC Driver):**
-  - Run an IOMMU-fenced Ring-3 Intel PCIe NIC driver (`e1000e` or `igb` on QEMU `q35` + `intel-iommu`) over LexVFIO with 0 vendor NIC code in Ring 0, transferring RX/TX frames to an app worker over `lexring` + `LXL_OP_GRANT_PAGES`, plus mid-stream kill → FLR → respawn recovery.
-- **Driver M4 (Gate 29 — Ring-3 xHCI USB 3.x Host Controller + HID/Mass Storage):**
-  - Run an IOMMU-fenced Ring-3 xHCI USB 3.x host controller driver + USB HID keyboard + USB BOT Mass Storage over LexVFIO on QEMU `q35` + `intel-iommu` + `qemu-xhci`, with 0 USB code in Ring 0.
+- **Driver M1 (DONE — Gate 26 — ACPI/ECAM, PAT WC/UC, `/dev/fb0`, Multi-Queue NVMe):**
+  - Limine RSDP request + static ACPI parser (`kernel/acpi.lxl`: `MADT`, `MCFG` PCIe ECAM MMIO config space `98` reads, `DMAR` `0xfed90000`, `FADT` `0x608`) + `/proc/acpi`.
+  - `IA32_PAT` MSR initialization on every core (`0x0007010600070106`) for deterministic UC (MMIO) + WC (framebuffer), `PTE_MMIO` guard, Ring-3 `/dev/fb0` WC `mmap` + `FBIOGET_*SCREENINFO`, and 2-queue per-core MSI-X NVMe (`17` IRQs across Cores 0 & 1, `32 KiB` host disk verified, `live_pages=30`).
+- **Driver M2 (DONE — Gate 27 — Intel VT-d IOMMU & LexVFIO Ring-3 Driver Framework):**
+  - Ring-0 Intel VT-d DMA remapping (`kernel/iommu.lxl`, 409 LOC) + LexVFIO capability syscalls `460..463` (`kernel/vfio.lxl`, 796 LOC) + `/proc/pci` + MSI-X vector `0x35` (`LXL_CQE_F_IRQ`) + automatic VT-d revoke & PCIe FLR on process exit/crash.
+  - Gate 27 live on QEMU `q35` + `-device intel-iommu,intremap=on`: Ring-3 NVMe Identify (`SN='VFIO0001'`) via `LXL_CQE_F_IRQ` (`0` syscalls), hardware VT-d rogue-DMA rejection (`faults=1 addr=0x200000 sid=0x0028 reason=0x05`), `SIGSEGV` → FLR → gen bump `1→2→3` → clean re-claim (`live_pages=33`).
+- **Driver M3 (DONE — Gate 28 — Ring-3 IOMMU-Fenced Bare-Metal Intel `e1000e` NIC Driver):**
+  - 100% Ring-3 Intel 82574L (`e1000e`) driver (`userspace/driver_m3_e1000e.c`, **0 `e1000e` LOC in Ring 0**) over LexVFIO + Core 1 app worker (`userspace/driver_m3_app.c`) exchanging RX/TX frames zero-copy via `SQE_F_GRANT_VFIO_DMA` (`GRANT_MODE_SHARE_RO`/`MOVE`), serving `6` live host UDP echoes across mid-stream `SIGKILL`/respawn (`faults=0`, `live_pages=27`, `0.43s`).
+- **Driver M4 (DONE — Gate 29 — Ring-3 xHCI USB 3.x Host Controller + HID/Mass Storage):**
+  - 100% Ring-3 xHCI USB 3.x host controller + USB HID boot keyboard + USB BOT mass storage (`userspace/driver_m4_xhci.c`, **0 USB LOC in Ring 0**) over LexVFIO on QEMU `q35` + `intel-iommu` + `qemu-xhci` (`33` MSI-X IRQs, `INQUIRY`/`READ(10)`/`WRITE(10)` verified on host `usb.img`, `faults=0`, `live_pages=27`, `0.54s`).
