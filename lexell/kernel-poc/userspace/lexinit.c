@@ -60,7 +60,118 @@ static int read_exact_line(int fd, char *out, size_t max_len) {
     return (pos > 0) ? 0 : -1;
 }
 
-int main(void) {
+static int verify_proc_acpi(void) {
+    int afd = open("/proc/acpi", O_RDONLY);
+    if (afd < 0) {
+        printf("[lexinit] FAIL: open(/proc/acpi) errno=%d\n", errno);
+        return -1;
+    }
+    char abuf[512];
+    ssize_t an = read(afd, abuf, sizeof(abuf) - 1);
+    close(afd);
+    if (an <= 0) return -1;
+    abuf[an] = '\0';
+    printf("[lexinit] /proc/acpi: %s", abuf);
+
+    const char *vc1_p = strstr(abuf, "vfio_c1=");
+    const char *ivrs_p = strstr(abuf, "ivrs=");
+    unsigned long long vfio_c1 = vc1_p ? strtoull(vc1_p + 8, NULL, 10) : 0ULL;
+    if (!ivrs_p || vfio_c1 == 0ULL) {
+        printf("[lexinit] FAIL: missing ivrs= or vfio_c1==0 (%llu)\n", vfio_c1);
+        return -1;
+    }
+    return 0;
+}
+
+static int run_uefi_appliance(const char *e1k_bdf) {
+    int hfd = open("/mnt/etc/hostname", O_RDONLY);
+    if (hfd < 0) {
+        printf("[lexinit] FAIL: open(/mnt/etc/hostname) errno=%d\n", errno);
+        return 1;
+    }
+    char hostname[64];
+    ssize_t hn = read(hfd, hostname, sizeof(hostname) - 1);
+    close(hfd);
+    if (hn <= 0) {
+        printf("[lexinit] FAIL: empty /mnt/etc/hostname\n");
+        return 1;
+    }
+    hostname[hn] = '\0';
+    while (hn > 0 && (hostname[hn - 1] == '\n' || hostname[hn - 1] == '\r' || hostname[hn - 1] == ' ')) {
+        hostname[--hn] = '\0';
+    }
+    printf("[lexinit] hostname=%s\n", hostname);
+
+    char *const empty_env[] = { NULL };
+    int xhci_ready[2], xhci_stop[2];
+    if (pipe(xhci_ready) != 0 || pipe(xhci_stop) != 0) return 1;
+
+    pid_t xhci_pid = fork();
+    if (xhci_pid < 0) return 1;
+    if (xhci_pid == 0) {
+        close(xhci_ready[0]);
+        close(xhci_stop[1]);
+        char rfd[16], sfd[16];
+        snprintf(rfd, sizeof(rfd), "%d", xhci_ready[1]);
+        snprintf(sfd, sizeof(sfd), "%d", xhci_stop[0]);
+        char *const argv[] = { "/mnt/bin/xhci_drv", rfd, sfd, NULL };
+        execve("/mnt/bin/xhci_drv", argv, empty_env);
+        _exit(127);
+    }
+    close(xhci_ready[1]);
+    close(xhci_stop[0]);
+
+    char msg[64];
+    if (read_exact_line(xhci_ready[0], msg, sizeof(msg)) != 0 || strncmp(msg, "READY", 5) != 0) {
+        printf("[lexinit] FAIL: /mnt/bin/xhci_drv did not report READY (got '%s')\n", msg);
+        return 1;
+    }
+    close(xhci_ready[0]);
+
+    pid_t nic_pid = fork();
+    if (nic_pid < 0) return 1;
+    if (nic_pid == 0) {
+        close(xhci_stop[1]);
+        char *const argv[] = { "/mnt/bin/e1000e_drv", (char *)e1k_bdf, "1", "7799", "2", NULL };
+        execve("/mnt/bin/e1000e_drv", argv, empty_env);
+        _exit(127);
+    }
+
+    int st_nic = 0;
+    if (waitpid(nic_pid, &st_nic, 0) != nic_pid || !WIFEXITED(st_nic) || WEXITSTATUS(st_nic) != 0) {
+        printf("[lexinit] FAIL: /mnt/bin/e1000e_drv exited abnormally st=0x%x\n", st_nic);
+        return 1;
+    }
+
+    close(xhci_stop[1]);
+    int st_xhci = 0;
+    if (waitpid(xhci_pid, &st_xhci, 0) != xhci_pid || !WIFEXITED(st_xhci) || WEXITSTATUS(st_xhci) != 0) {
+        printf("[lexinit] FAIL: /mnt/bin/xhci_drv exited abnormally st=0x%x\n", st_xhci);
+        return 1;
+    }
+
+    if (verify_proc_acpi() != 0) return 1;
+
+    char proof[128];
+    int plen = snprintf(proof, sizeof(proof),
+                        "UEFI_GPT_EXT2_PERSIST_OK hostname=%s ip=10.0.2.15\n", hostname);
+    int pfd = open("/mnt/uefi_boot_ok.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (pfd < 0) {
+        printf("[lexinit] FAIL: open(/mnt/uefi_boot_ok.txt) errno=%d\n", errno);
+        return 1;
+    }
+    if (write(pfd, proof, (size_t)plen) != plen || fsync(pfd) != 0) {
+        printf("[lexinit] FAIL: write/fsync(/mnt/uefi_boot_ok.txt) errno=%d\n", errno);
+        close(pfd);
+        return 1;
+    }
+    close(pfd);
+
+    printf("APPLIANCE_P3_GATE32_UEFI_PASS\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
     char e1k_bdf[16] = { 0 };
@@ -69,6 +180,10 @@ int main(void) {
         return 1;
     }
     printf("[lexinit] discovered e1000e=%s and qemu-xhci\n", e1k_bdf);
+
+    if ((argc > 1 && strcmp(argv[1], "--uefi") == 0) || access("/mnt/bin/e1000e_drv", X_OK) == 0) {
+        return run_uefi_appliance(e1k_bdf);
+    }
 
     char *const empty_env[] = { NULL };
 
@@ -152,25 +267,7 @@ int main(void) {
         return 1;
     }
 
-    int afd = open("/proc/acpi", O_RDONLY);
-    if (afd < 0) {
-        printf("[lexinit] FAIL: open(/proc/acpi) errno=%d\n", errno);
-        return 1;
-    }
-    char abuf[512];
-    ssize_t an = read(afd, abuf, sizeof(abuf) - 1);
-    close(afd);
-    if (an <= 0) return 1;
-    abuf[an] = '\0';
-    printf("[lexinit] /proc/acpi: %s", abuf);
-
-    const char *vc1_p = strstr(abuf, "vfio_c1=");
-    const char *ivrs_p = strstr(abuf, "ivrs=");
-    unsigned long long vfio_c1 = vc1_p ? strtoull(vc1_p + 8, NULL, 10) : 0ULL;
-    if (!ivrs_p || vfio_c1 == 0ULL) {
-        printf("[lexinit] FAIL: missing ivrs= or vfio_c1==0 (%llu)\n", vfio_c1);
-        return 1;
-    }
+    if (verify_proc_acpi() != 0) return 1;
 
     printf("APPLIANCE_P2_GATE31_PASS\n");
     return 0;

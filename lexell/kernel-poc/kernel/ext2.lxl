@@ -30,6 +30,7 @@ type IndCache = value record {
 
 pub type CoreExt2 = value record {
     pub mounted: bool
+    pub partStartSector: u64
     pub scratchPhys: u64
     pub scratch2Phys: u64
     pub inodesCount: u32
@@ -42,6 +43,33 @@ pub type CoreExt2 = value record {
     pub inodeBitmapBlk: u32
     pub inodeTableBlk: u32
     pub groupCount: u32
+}
+
+fn (e: &CoreExt2) readBlock4k(vq: mut &virtio_blk.CoreBlkQueue, pm: arch.PhysMapper, blk: u64, phys: u64): bool {
+    return vq.syncIo4kSector(pm, false, e.partStartSector + blk * 8, phys)
+}
+
+fn (e: &CoreExt2) writeBlock4k(vq: mut &virtio_blk.CoreBlkQueue, pm: arch.PhysMapper, blk: u64, phys: u64): bool {
+    return vq.syncIo4kSector(pm, true, e.partStartSector + blk * 8, phys)
+}
+
+fn isGptHeader(buf: &[byte]): bool {
+    return buf[512] == 0x45 && buf[513] == 0x46 && buf[514] == 0x49 && buf[515] == 0x20 &&
+           buf[516] == 0x50 && buf[517] == 0x41 && buf[518] == 0x52 && buf[519] == 0x54
+}
+
+fn isLinuxFsGuid(buf: &[byte], off: int): bool {
+    return buf[off + 0] == 0xaf && buf[off + 1] == 0x3d && buf[off + 2] == 0xc6 && buf[off + 3] == 0x0f &&
+           buf[off + 4] == 0x83 && buf[off + 5] == 0x84 && buf[off + 6] == 0x72 && buf[off + 7] == 0x47 &&
+           buf[off + 8] == 0x8e && buf[off + 9] == 0x79 && buf[off + 10] == 0x3d && buf[off + 11] == 0x69 &&
+           buf[off + 12] == 0xd8 && buf[off + 13] == 0x47 && buf[off + 14] == 0x7d && buf[off + 15] == 0xe4
+}
+
+fn hasNonZeroGuid(buf: &[byte], off: int): bool {
+    for k in 0..16 {
+        if buf[off + k] != 0 { return true }
+    }
+    return false
 }
 
 fn getU16LE(buf: &[byte], off: int): u16 {
@@ -92,6 +120,7 @@ pub fn (e: mut &CoreExt2) tryMount(
     pm: arch.PhysMapper
 ): bool {
     e.mounted = false
+    e.partStartSector = 0
     if !vq.ready {
         return false
     }
@@ -99,35 +128,10 @@ pub fn (e: mut &CoreExt2) tryMount(
         Some(p) { p }
         None    { return false }
     }
-    if !vq.syncIo4k(pm, false, 0, probePhys) {
+    if !e.readBlock4k(vq, pm, 0, probePhys) {
         pool.freeFrame(pm, probePhys)
         return false
     }
-
-    let blk0 = pm.sliceMut[byte](probePhys, 4096)
-    let magic = getU16LE(blk0, 1024 + 56)
-    let logBlkSz = ring.getU32LE(blk0, 1024 + 24)
-    if magic != EXT2_SUPER_MAGIC || logBlkSz != 2 {
-        pool.freeFrame(pm, probePhys)
-        return false
-    }
-
-    let inodesCount    = ring.getU32LE(blk0, 1024 + 0)
-    let blocksCount    = ring.getU32LE(blk0, 1024 + 4)
-    let blocksPerGroup = ring.getU32LE(blk0, 1024 + 32)
-    let inodesPerGroup = ring.getU32LE(blk0, 1024 + 40)
-    if inodesCount == 0 || blocksCount == 0 || blocksPerGroup == 0 || inodesPerGroup == 0 {
-        pool.freeFrame(pm, probePhys)
-        return false
-    }
-
-    let revLevel = ring.getU32LE(blk0, 1024 + 76)
-    let firstIno = if revLevel >= 1 { ring.getU32LE(blk0, 1024 + 84) } else { u32(11) }
-    var inodeSize = if revLevel >= 1 { getU16LE(blk0, 1024 + 88) } else { u16(128) }
-    if inodeSize < 128 {
-        inodeSize = 128
-    }
-
     var s2Phys: u64 = 0
     match pool.allocZeroed(pm) {
         Some(p) { s2Phys = p }
@@ -137,13 +141,68 @@ pub fn (e: mut &CoreExt2) tryMount(
         }
     }
 
-    if !vq.syncIo4k(pm, false, 1, probePhys) {
+    var sbPhys = probePhys
+    let blk0 = pm.sliceMut[byte](probePhys, 4096)
+    if getU16LE(blk0, 1024 + 56) != EXT2_SUPER_MAGIC && isGptHeader(blk0) {
+        let partEntryLba = ring.getU64LE(blk0, 512 + 72)
+        let numEntries   = ring.getU32LE(blk0, 512 + 80)
+        let entrySize    = ring.getU32LE(blk0, 512 + 84)
+        if partEntryLba >= 2 && partEntryLba < 8 && entrySize >= 128 && entrySize <= 512 {
+            let baseOff = int(partEntryLba) * 512
+            let maxFit  = (4096 - baseOff) / int(entrySize)
+            let lim0    = if numEntries > 16 { 16 } else { int(numEntries) }
+            let lim     = if lim0 < maxFit { lim0 } else { maxFit }
+            let probe2  = pm.sliceMut[byte](s2Phys, 4096)
+            for idx in 0..lim {
+                let eOff = baseOff + idx * int(entrySize)
+                let firstLba = ring.getU64LE(blk0, eOff + 32)
+                if firstLba != 0 && (firstLba & 7) == 0 && (isLinuxFsGuid(blk0, eOff) || hasNonZeroGuid(blk0, eOff)) {
+                    if vq.syncIo4kSector(pm, false, firstLba, s2Phys) &&
+                       getU16LE(probe2, 1024 + 56) == EXT2_SUPER_MAGIC &&
+                       ring.getU32LE(probe2, 1024 + 24) == 2 {
+                        e.partStartSector = firstLba
+                        sbPhys = s2Phys
+                        s2Phys = probePhys
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let sb = pm.sliceMut[byte](sbPhys, 4096)
+    let magic = getU16LE(sb, 1024 + 56)
+    let logBlkSz = ring.getU32LE(sb, 1024 + 24)
+    if magic != EXT2_SUPER_MAGIC || logBlkSz != 2 {
         pool.freeFrame(pm, s2Phys)
-        pool.freeFrame(pm, probePhys)
+        pool.freeFrame(pm, sbPhys)
         return false
     }
 
-    let bg0 = pm.sliceMut[byte](probePhys, 4096)
+    let inodesCount    = ring.getU32LE(sb, 1024 + 0)
+    let blocksCount    = ring.getU32LE(sb, 1024 + 4)
+    let blocksPerGroup = ring.getU32LE(sb, 1024 + 32)
+    let inodesPerGroup = ring.getU32LE(sb, 1024 + 40)
+    if inodesCount == 0 || blocksCount == 0 || blocksPerGroup == 0 || inodesPerGroup == 0 {
+        pool.freeFrame(pm, s2Phys)
+        pool.freeFrame(pm, sbPhys)
+        return false
+    }
+
+    let revLevel = ring.getU32LE(sb, 1024 + 76)
+    let firstIno = if revLevel >= 1 { ring.getU32LE(sb, 1024 + 84) } else { u32(11) }
+    var inodeSize = if revLevel >= 1 { getU16LE(sb, 1024 + 88) } else { u16(128) }
+    if inodeSize < 128 {
+        inodeSize = 128
+    }
+
+    if !e.readBlock4k(vq, pm, 1, sbPhys) {
+        pool.freeFrame(pm, s2Phys)
+        pool.freeFrame(pm, sbPhys)
+        return false
+    }
+
+    let bg0 = pm.sliceMut[byte](sbPhys, 4096)
     e.blockBitmapBlk = ring.getU32LE(bg0, 0)
     e.inodeBitmapBlk = ring.getU32LE(bg0, 4)
     e.inodeTableBlk  = ring.getU32LE(bg0, 8)
@@ -154,7 +213,7 @@ pub fn (e: mut &CoreExt2) tryMount(
     e.inodeSize      = inodeSize
     e.firstIno       = if firstIno < 2 { u32(11) } else { firstIno }
     e.groupCount     = (blocksCount + blocksPerGroup - 1) / blocksPerGroup
-    e.scratchPhys    = probePhys
+    e.scratchPhys    = sbPhys
     e.scratch2Phys   = s2Phys
     e.mounted        = true
     return true
@@ -181,7 +240,7 @@ fn (e: &CoreExt2) getGroupDesc(
     let descByte = u64(grp) * 32
     let bgdtBlk  = 1 + descByte / 4096
     let off      = int(descByte % 4096)
-    if !vq.syncIo4k(pm, false, bgdtBlk, e.scratchPhys) {
+    if !e.readBlock4k(vq, pm, bgdtBlk, e.scratchPhys) {
         return false
     }
     let buf = pm.sliceMut[byte](e.scratchPhys, 4096)
@@ -232,7 +291,7 @@ fn (e: &CoreExt2) readInodeFull(
     if !e.locateInode(vq, pm, ino, mut &blk, mut &off) {
         return false
     }
-    if !vq.syncIo4k(pm, false, blk, e.scratchPhys) {
+    if !e.readBlock4k(vq, pm, blk, e.scratchPhys) {
         return false
     }
     let buf = pm.sliceMut[byte](e.scratchPhys, 4096)
@@ -276,7 +335,7 @@ fn (e: &CoreExt2) getDataBlockNum(
             return 0
         }
         if cache.blkInBuf != ind1 {
-            if !vq.syncIo4k(pm, false, u64(ind1), e.scratch2Phys) {
+            if !e.readBlock4k(vq, pm, u64(ind1), e.scratch2Phys) {
                 return 0
             }
             cache.blkInBuf = ind1
@@ -297,7 +356,7 @@ fn (e: &CoreExt2) getDataBlockNum(
             l2Blk = cache.l2Blk
         } else {
             if cache.blkInBuf != ind2 {
-                if !vq.syncIo4k(pm, false, u64(ind2), e.scratch2Phys) {
+                if !e.readBlock4k(vq, pm, u64(ind2), e.scratch2Phys) {
                     return 0
                 }
                 cache.blkInBuf = ind2
@@ -311,7 +370,7 @@ fn (e: &CoreExt2) getDataBlockNum(
             return 0
         }
         if cache.blkInBuf != l2Blk {
-            if !vq.syncIo4k(pm, false, u64(l2Blk), e.scratch2Phys) {
+            if !e.readBlock4k(vq, pm, u64(l2Blk), e.scratch2Phys) {
                 return 0
             }
             cache.blkInBuf = l2Blk
@@ -348,7 +407,7 @@ fn (e: &CoreExt2) lookupInDir(
     var bIdx: u32 = 0
     while bIdx < numBlks {
         let diskBlk = e.getDataBlockNum(vq, pm, &ptrs, bIdx, mut &indCache)
-        if diskBlk != 0 && vq.syncIo4k(pm, false, u64(diskBlk), e.scratchPhys) {
+        if diskBlk != 0 && e.readBlock4k(vq, pm, u64(diskBlk), e.scratchPhys) {
             let buf = pm.sliceMut[byte](e.scratchPhys, 4096)
             var pos = 0
             while pos + 8 <= 4096 {
@@ -446,7 +505,7 @@ pub fn (e: mut &CoreExt2) readFile(
                 dst[int(done) + k] = 0
             }
         } else {
-            if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratchPhys) {
+            if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratchPhys) {
                 return done
             }
             let buf = pm.sliceMut[byte](e.scratchPhys, 4096)
@@ -495,7 +554,7 @@ pub fn (e: mut &CoreExt2) listDir(
                 cursor = (blkIdx + 1) * 4096
                 continue
             }
-            if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratchPhys) {
+            if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratchPhys) {
                 return if written > 0 { i32(written) } else { -5 }
             }
             loadedBlk = blkIdx
@@ -560,7 +619,7 @@ fn (e: &CoreExt2) updateSuperAndBgCounts(
     deltaBlocks: i32,
     deltaInodes: i32
 ): bool {
-    if !vq.syncIo4k(pm, false, 0, e.scratchPhys) {
+    if !e.readBlock4k(vq, pm, 0, e.scratchPhys) {
         return false
     }
     let sb = pm.sliceMut[byte](e.scratchPhys, 4096)
@@ -574,14 +633,14 @@ fn (e: &CoreExt2) updateSuperAndBgCounts(
         let newFi = u32(int(oldFi) + int(deltaInodes))
         ring.putU32LE(sb, 1024 + 16, newFi)
     }
-    if !vq.syncIo4k(pm, true, 0, e.scratchPhys) {
+    if !e.writeBlock4k(vq, pm, 0, e.scratchPhys) {
         return false
     }
 
     let descByte = u64(grp) * 32
     let bgdtBlk  = 1 + descByte / 4096
     let off      = int(descByte % 4096)
-    if !vq.syncIo4k(pm, false, bgdtBlk, e.scratchPhys) {
+    if !e.readBlock4k(vq, pm, bgdtBlk, e.scratchPhys) {
         return false
     }
     let bg = pm.sliceMut[byte](e.scratchPhys, 4096)
@@ -595,7 +654,7 @@ fn (e: &CoreExt2) updateSuperAndBgCounts(
         let newBgFi = u16(int(oldBgFi) + int(deltaInodes))
         putU16LE(bg, off + 14, newBgFi)
     }
-    return vq.syncIo4k(pm, true, bgdtBlk, e.scratchPhys)
+    return e.writeBlock4k(vq, pm, bgdtBlk, e.scratchPhys)
 }
 
 // Allocates 1 data block using `scratchPhys` ONLY (leaves `scratch2Phys` untouched).
@@ -611,7 +670,7 @@ fn (e: &CoreExt2) allocBlock(
         if !e.getGroupDesc(vq, pm, grp, mut &bbBlk, mut &ibBlk, mut &itBlk) {
             return 0
         }
-        if !vq.syncIo4k(pm, false, u64(bbBlk), e.scratchPhys) {
+        if !e.readBlock4k(vq, pm, u64(bbBlk), e.scratchPhys) {
             return 0
         }
         let remBlks  = e.blocksCount - grp * e.blocksPerGroup
@@ -629,7 +688,7 @@ fn (e: &CoreExt2) allocBlock(
             let bitMask = byte(1 << int(idx & 7))
             if (bval & bitMask) == 0 {
                 bm[byteIdx] = bval | bitMask
-                if !vq.syncIo4k(pm, true, u64(bbBlk), e.scratchPhys) {
+                if !e.writeBlock4k(vq, pm, u64(bbBlk), e.scratchPhys) {
                     return 0
                 }
                 let _ = e.updateSuperAndBgCounts(vq, pm, grp, -1, 0)
@@ -659,7 +718,7 @@ fn (e: &CoreExt2) freeBlock(
     if !e.getGroupDesc(vq, pm, grp, mut &bbBlk, mut &ibBlk, mut &itBlk) {
         return
     }
-    if !vq.syncIo4k(pm, false, u64(bbBlk), e.scratchPhys) {
+    if !e.readBlock4k(vq, pm, u64(bbBlk), e.scratchPhys) {
         return
     }
     let bm      = pm.sliceMut[byte](e.scratchPhys, 4096)
@@ -667,7 +726,7 @@ fn (e: &CoreExt2) freeBlock(
     let bitMask = byte(1 << int(local & 7))
     if (bm[byteIdx] & bitMask) != 0 {
         bm[byteIdx] = bm[byteIdx] & ~bitMask
-        if vq.syncIo4k(pm, true, u64(bbBlk), e.scratchPhys) {
+        if e.writeBlock4k(vq, pm, u64(bbBlk), e.scratchPhys) {
             let _ = e.updateSuperAndBgCounts(vq, pm, grp, 1, 0)
         }
     }
@@ -686,7 +745,7 @@ fn (e: &CoreExt2) allocInode(
         if !e.getGroupDesc(vq, pm, grp, mut &bbBlk, mut &ibBlk, mut &itBlk) {
             return 0
         }
-        if !vq.syncIo4k(pm, false, u64(ibBlk), e.scratchPhys) {
+        if !e.readBlock4k(vq, pm, u64(ibBlk), e.scratchPhys) {
             return 0
         }
         let remInos  = e.inodesCount - grp * e.inodesPerGroup
@@ -701,7 +760,7 @@ fn (e: &CoreExt2) allocInode(
             let bitMask = byte(1 << int(idx & 7))
             if (bval & bitMask) == 0 {
                 bm[byteIdx] = bval | bitMask
-                if !vq.syncIo4k(pm, true, u64(ibBlk), e.scratchPhys) {
+                if !e.writeBlock4k(vq, pm, u64(ibBlk), e.scratchPhys) {
                     return 0
                 }
                 let _ = e.updateSuperAndBgCounts(vq, pm, grp, 0, -1)
@@ -731,7 +790,7 @@ fn (e: &CoreExt2) freeInode(
     if !e.getGroupDesc(vq, pm, grp, mut &bbBlk, mut &ibBlk, mut &itBlk) {
         return
     }
-    if !vq.syncIo4k(pm, false, u64(ibBlk), e.scratchPhys) {
+    if !e.readBlock4k(vq, pm, u64(ibBlk), e.scratchPhys) {
         return
     }
     let bm      = pm.sliceMut[byte](e.scratchPhys, 4096)
@@ -739,7 +798,7 @@ fn (e: &CoreExt2) freeInode(
     let bitMask = byte(1 << int(local & 7))
     if (bm[byteIdx] & bitMask) != 0 {
         bm[byteIdx] = bm[byteIdx] & ~bitMask
-        if vq.syncIo4k(pm, true, u64(ibBlk), e.scratchPhys) {
+        if e.writeBlock4k(vq, pm, u64(ibBlk), e.scratchPhys) {
             let _ = e.updateSuperAndBgCounts(vq, pm, grp, 0, 1)
         }
     }
@@ -754,14 +813,14 @@ fn (e: &CoreExt2) updateBgUsedDirs(
     let descByte = u64(grp) * 32
     let bgdtBlk  = 1 + descByte / 4096
     let off      = int(descByte % 4096)
-    if !vq.syncIo4k(pm, false, bgdtBlk, e.scratchPhys) {
+    if !e.readBlock4k(vq, pm, bgdtBlk, e.scratchPhys) {
         return false
     }
     let bg      = pm.sliceMut[byte](e.scratchPhys, 4096)
     let oldDirs = getU16LE(bg, off + 16)
     let newDirs = u16(int(oldDirs) + int(deltaDirs))
     putU16LE(bg, off + 16, newDirs)
-    return vq.syncIo4k(pm, true, bgdtBlk, e.scratchPhys)
+    return e.writeBlock4k(vq, pm, bgdtBlk, e.scratchPhys)
 }
 
 fn (e: &CoreExt2) resolveParent(
@@ -884,7 +943,7 @@ fn (e: &CoreExt2) appendDirEntry(
         if diskBlk == 0 {
             continue
         }
-        if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratch2Phys) {
+        if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratch2Phys) {
             return false
         }
         var pos = 0
@@ -902,7 +961,7 @@ fn (e: &CoreExt2) appendDirEntry(
                 for c in 0..nameLen {
                     dirBuf[pos + 8 + c] = childName[c]
                 }
-                return vq.syncIo4k(pm, true, u64(diskBlk), e.scratch2Phys)
+                return e.writeBlock4k(vq, pm, u64(diskBlk), e.scratch2Phys)
             }
             if eIno != 0 {
                 let actual = align4(8 + eNameLen)
@@ -917,7 +976,7 @@ fn (e: &CoreExt2) appendDirEntry(
                     for c in 0..nameLen {
                         dirBuf[nPos + 8 + c] = childName[c]
                     }
-                    return vq.syncIo4k(pm, true, u64(diskBlk), e.scratch2Phys)
+                    return e.writeBlock4k(vq, pm, u64(diskBlk), e.scratch2Phys)
                 }
             }
             pos += eRecLen
@@ -938,7 +997,7 @@ fn (e: &CoreExt2) appendDirEntry(
         for c in 0..nameLen {
             dirBuf[8 + c] = childName[c]
         }
-        if !vq.syncIo4k(pm, true, u64(newBlk), e.scratch2Phys) {
+        if !e.writeBlock4k(vq, pm, u64(newBlk), e.scratch2Phys) {
             e.freeBlock(vq, pm, newBlk)
             return false
         }
@@ -948,14 +1007,14 @@ fn (e: &CoreExt2) appendDirEntry(
         if !e.locateInode(vq, pm, dirIno, mut &inoBlk, mut &inoOff) {
             return false
         }
-        if !vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+        if !e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
             return false
         }
         let inoBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
         ring.putU32LE(inoBuf, inoOff + 4, dSize + 4096)
         ring.putU32LE(inoBuf, inoOff + 28, dBlocks + 8)
         ring.putU32LE(inoBuf, inoOff + 40 + numBlks * 4, newBlk)
-        return vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
+        return e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys)
     }
 
     return false
@@ -992,7 +1051,7 @@ pub fn (e: mut &CoreExt2) createFile(
         e.freeInode(vq, pm, newIno)
         return 0
     }
-    if !vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+    if !e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
         e.freeInode(vq, pm, newIno)
         return 0
     }
@@ -1003,16 +1062,16 @@ pub fn (e: mut &CoreExt2) createFile(
     }
     putU16LE(inoBuf, inoOff + 0, EXT2_S_IFREG | (mode & 0x0fff))
     putU16LE(inoBuf, inoOff + 26, 1) // i_links_count = 1
-    if !vq.syncIo4k(pm, true, inoBlk, e.scratchPhys) {
+    if !e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys) {
         e.freeInode(vq, pm, newIno)
         return 0
     }
 
     if !e.appendDirEntry(vq, pm, parentIno, newIno, baseName, EXT2_FT_REG_FILE) {
-        if vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+        if e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
             putU16LE(inoBuf, inoOff + 26, 0)
             ring.putU32LE(inoBuf, inoOff + 20, EXT2_DELETED_DTIME)
-            let _ = vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
+            let _ = e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys)
         }
         e.freeInode(vq, pm, newIno)
         return 0
@@ -1028,7 +1087,7 @@ fn (e: &CoreExt2) flushScratch2IfDirty(
     dirty: mut &bool
 ): bool {
     if dirty && cachedBlk != 0 {
-        if !vq.syncIo4k(pm, true, u64(cachedBlk), e.scratch2Phys) {
+        if !e.writeBlock4k(vq, pm, u64(cachedBlk), e.scratch2Phys) {
             return false
         }
         dirty = false
@@ -1049,7 +1108,7 @@ fn (e: &CoreExt2) loadScratch2Block(
     if !e.flushScratch2IfDirty(vq, pm, cachedBlk, dirty) {
         return false
     }
-    if !vq.syncIo4k(pm, false, u64(targetBlk), e.scratch2Phys) {
+    if !e.readBlock4k(vq, pm, u64(targetBlk), e.scratch2Phys) {
         return false
     }
     cachedBlk = targetBlk
@@ -1116,7 +1175,7 @@ pub fn (e: mut &CoreExt2) writeFile(
                 dirtyInode = true
                 zeroPage(pm, e.scratchPhys)
             } else if offInBlk != 0 || chunk != 4096 {
-                if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratchPhys) {
+                if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratchPhys) {
                     break
                 }
             }
@@ -1152,7 +1211,7 @@ pub fn (e: mut &CoreExt2) writeFile(
                 dirtyInode  = true
                 zeroPage(pm, e.scratchPhys)
             } else if offInBlk != 0 || chunk != 4096 {
-                if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratchPhys) {
+                if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratchPhys) {
                     break
                 }
             }
@@ -1212,7 +1271,7 @@ pub fn (e: mut &CoreExt2) writeFile(
                 dirtyInode  = true
                 zeroPage(pm, e.scratchPhys)
             } else if offInBlk != 0 || chunk != 4096 {
-                if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratchPhys) {
+                if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratchPhys) {
                     break
                 }
             }
@@ -1223,7 +1282,7 @@ pub fn (e: mut &CoreExt2) writeFile(
         for k in 0..chunk {
             dataBuf[offInBlk + k] = src[done + k]
         }
-        if !vq.syncIo4k(pm, true, u64(diskBlk), e.scratchPhys) {
+        if !e.writeBlock4k(vq, pm, u64(diskBlk), e.scratchPhys) {
             break
         }
         done += chunk
@@ -1243,14 +1302,14 @@ pub fn (e: mut &CoreExt2) writeFile(
         var inoBlk: u64 = 0
         var inoOff: int = 0
         if e.locateInode(vq, pm, ino, mut &inoBlk, mut &inoOff) &&
-           vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+           e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
             let inoBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
             ring.putU32LE(inoBuf, inoOff + 4, fsize)
             ring.putU32LE(inoBuf, inoOff + 28, blocks)
             for k in 0..15 {
                 ring.putU32LE(inoBuf, inoOff + 40 + k * 4, ptrs[k])
             }
-            let _ = vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
+            let _ = e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys)
         }
     }
 
@@ -1286,7 +1345,7 @@ pub fn (e: mut &CoreExt2) truncateFile(
         }
     }
     if ptrs[12] != 0 {
-        if vq.syncIo4k(pm, false, u64(ptrs[12]), e.scratch2Phys) {
+        if e.readBlock4k(vq, pm, u64(ptrs[12]), e.scratch2Phys) {
             let indBuf = pm.sliceMut[byte](e.scratch2Phys, 4096)
             for j in 0..1024 {
                 let b = ring.getU32LE(indBuf, j * 4)
@@ -1299,7 +1358,7 @@ pub fn (e: mut &CoreExt2) truncateFile(
     }
     if ptrs[13] != 0 {
         for chunk in 0..16 {
-            if !vq.syncIo4k(pm, false, u64(ptrs[13]), e.scratch2Phys) {
+            if !e.readBlock4k(vq, pm, u64(ptrs[13]), e.scratch2Phys) {
                 break
             }
             let l1Buf = pm.sliceMut[byte](e.scratch2Phys, 4096)
@@ -1316,7 +1375,7 @@ pub fn (e: mut &CoreExt2) truncateFile(
                 for k in 0..64 {
                     let l2Blk = l2Chunk[k]
                     if l2Blk != 0 {
-                        if vq.syncIo4k(pm, false, u64(l2Blk), e.scratch2Phys) {
+                        if e.readBlock4k(vq, pm, u64(l2Blk), e.scratch2Phys) {
                             let l2Buf = pm.sliceMut[byte](e.scratch2Phys, 4096)
                             for j in 0..1024 {
                                 let b = ring.getU32LE(l2Buf, j * 4)
@@ -1336,14 +1395,14 @@ pub fn (e: mut &CoreExt2) truncateFile(
     var inoBlk: u64 = 0
     var inoOff: int = 0
     if e.locateInode(vq, pm, ino, mut &inoBlk, mut &inoOff) &&
-       vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+       e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
         let inoBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
         ring.putU32LE(inoBuf, inoOff + 4, 0)
         ring.putU32LE(inoBuf, inoOff + 28, 0)
         for k in 0..15 {
             ring.putU32LE(inoBuf, inoOff + 40 + k * 4, 0)
         }
-        let _ = vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
+        let _ = e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys)
     }
 }
 
@@ -1386,7 +1445,7 @@ pub fn (e: mut &CoreExt2) unlinkFile(
         if diskBlk == 0 {
             continue
         }
-        if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratch2Phys) {
+        if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratch2Phys) {
             return -5 // -EIO
         }
         var prevPos = -1
@@ -1419,7 +1478,7 @@ pub fn (e: mut &CoreExt2) unlinkFile(
                         dirBuf[pos + 6] = 0
                         dirBuf[pos + 7] = 0
                     }
-                    if !vq.syncIo4k(pm, true, u64(diskBlk), e.scratch2Phys) {
+                    if !e.writeBlock4k(vq, pm, u64(diskBlk), e.scratch2Phys) {
                         return -5 // -EIO
                     }
 
@@ -1428,21 +1487,21 @@ pub fn (e: mut &CoreExt2) unlinkFile(
                         var inoBlk: u64 = 0
                         var inoOff: int = 0
                         if e.locateInode(vq, pm, dIno, mut &inoBlk, mut &inoOff) &&
-                           vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+                           e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
                             let inoBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
                             putU16LE(inoBuf, inoOff + 26, 0)
                             ring.putU32LE(inoBuf, inoOff + 20, EXT2_DELETED_DTIME)
-                            let _ = vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
+                            let _ = e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys)
                         }
                         e.freeInode(vq, pm, dIno)
                     } else {
                         var inoBlk: u64 = 0
                         var inoOff: int = 0
                         if e.locateInode(vq, pm, dIno, mut &inoBlk, mut &inoOff) &&
-                           vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+                           e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
                             let inoBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
                             putU16LE(inoBuf, inoOff + 26, tLinks - 1)
-                            let _ = vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
+                            let _ = e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys)
                         }
                     }
                     return 0
@@ -1478,7 +1537,7 @@ fn (e: &CoreExt2) findNameInDir(
     var bIdx: u32 = 0
     while bIdx < numBlks {
         let diskBlk = e.getDataBlockNum(vq, pm, &ptrs, bIdx, mut &indCache)
-        if diskBlk != 0 && vq.syncIo4k(pm, false, u64(diskBlk), e.scratchPhys) {
+        if diskBlk != 0 && e.readBlock4k(vq, pm, u64(diskBlk), e.scratchPhys) {
             let buf = pm.sliceMut[byte](e.scratchPhys, 4096)
             var pos = 0
             while pos + 8 <= 4096 {
@@ -1613,7 +1672,7 @@ pub fn (e: mut &CoreExt2) createDir(
     dirBlkBuf[19] = EXT2_FT_DIR
     dirBlkBuf[20] = byte('.')
     dirBlkBuf[21] = byte('.')
-    if !vq.syncIo4k(pm, true, u64(newBlk), e.scratchPhys) {
+    if !e.writeBlock4k(vq, pm, u64(newBlk), e.scratchPhys) {
         e.freeBlock(vq, pm, newBlk)
         e.freeInode(vq, pm, newIno)
         return -5 // -EIO
@@ -1623,7 +1682,7 @@ pub fn (e: mut &CoreExt2) createDir(
     var inoBlk: u64 = 0
     var inoOff: int = 0
     if !e.locateInode(vq, pm, newIno, mut &inoBlk, mut &inoOff) ||
-       !vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+       !e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
         e.freeBlock(vq, pm, newBlk)
         e.freeInode(vq, pm, newIno)
         return -5 // -EIO
@@ -1640,7 +1699,7 @@ pub fn (e: mut &CoreExt2) createDir(
     putU16LE(inoBuf, inoOff + 26, 2)         // i_links_count = 2
     ring.putU32LE(inoBuf, inoOff + 28, 8)    // i_blocks = 8 (512-byte sectors)
     ring.putU32LE(inoBuf, inoOff + 40, newBlk)
-    if !vq.syncIo4k(pm, true, inoBlk, e.scratchPhys) {
+    if !e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys) {
         e.freeBlock(vq, pm, newBlk)
         e.freeInode(vq, pm, newIno)
         return -5 // -EIO
@@ -1648,10 +1707,10 @@ pub fn (e: mut &CoreExt2) createDir(
 
     // Add entry to parent directory
     if !e.appendDirEntry(vq, pm, parentIno, newIno, baseName, EXT2_FT_DIR) {
-        if vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+        if e.readBlock4k(vq, pm, inoBlk, e.scratchPhys) {
             putU16LE(inoBuf, inoOff + 26, 0)
             ring.putU32LE(inoBuf, inoOff + 20, EXT2_DELETED_DTIME)
-            let _ = vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
+            let _ = e.writeBlock4k(vq, pm, inoBlk, e.scratchPhys)
         }
         e.freeBlock(vq, pm, newBlk)
         e.freeInode(vq, pm, newIno)
@@ -1662,11 +1721,11 @@ pub fn (e: mut &CoreExt2) createDir(
     var pInoBlk: u64 = 0
     var pInoOff: int = 0
     if e.locateInode(vq, pm, parentIno, mut &pInoBlk, mut &pInoOff) &&
-       vq.syncIo4k(pm, false, pInoBlk, e.scratchPhys) {
+       e.readBlock4k(vq, pm, pInoBlk, e.scratchPhys) {
         let pBuf     = pm.sliceMut[byte](e.scratchPhys, 4096)
         let oldLinks = getU16LE(pBuf, pInoOff + 26)
         putU16LE(pBuf, pInoOff + 26, oldLinks + 1)
-        let _ = vq.syncIo4k(pm, true, pInoBlk, e.scratchPhys)
+        let _ = e.writeBlock4k(vq, pm, pInoBlk, e.scratchPhys)
     }
 
     let grp = (newIno - 1) / e.inodesPerGroup
@@ -1721,7 +1780,7 @@ pub fn (e: mut &CoreExt2) removeDir(
         if diskBlk == 0 {
             continue
         }
-        if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratch2Phys) {
+        if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratch2Phys) {
             return -5 // -EIO
         }
         var prevPos = -1
@@ -1757,7 +1816,7 @@ pub fn (e: mut &CoreExt2) removeDir(
                     while tb < tNumBlks {
                         let tBlk = e.getDataBlockNum(vq, pm, &tPtrs, tb, mut &tIndCache)
                         if tBlk != 0 {
-                            if !vq.syncIo4k(pm, false, u64(tBlk), e.scratchPhys) {
+                            if !e.readBlock4k(vq, pm, u64(tBlk), e.scratchPhys) {
                                 return -5 // -EIO
                             }
                             let tBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
@@ -1783,7 +1842,7 @@ pub fn (e: mut &CoreExt2) removeDir(
                     }
 
                     // Re-read parent dir block into scratch2Phys (in case indirect block touched it) and unlink entry
-                    if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratch2Phys) {
+                    if !e.readBlock4k(vq, pm, u64(diskBlk), e.scratch2Phys) {
                         return -5 // -EIO
                     }
                     if prevPos >= 0 {
@@ -1794,7 +1853,7 @@ pub fn (e: mut &CoreExt2) removeDir(
                         dirBuf[pos + 6] = 0
                         dirBuf[pos + 7] = 0
                     }
-                    if !vq.syncIo4k(pm, true, u64(diskBlk), e.scratch2Phys) {
+                    if !e.writeBlock4k(vq, pm, u64(diskBlk), e.scratch2Phys) {
                         return -5 // -EIO
                     }
 
@@ -1802,12 +1861,12 @@ pub fn (e: mut &CoreExt2) removeDir(
                     var pInoBlk: u64 = 0
                     var pInoOff: int = 0
                     if e.locateInode(vq, pm, parentIno, mut &pInoBlk, mut &pInoOff) &&
-                       vq.syncIo4k(pm, false, pInoBlk, e.scratchPhys) {
+                       e.readBlock4k(vq, pm, pInoBlk, e.scratchPhys) {
                         let pBuf     = pm.sliceMut[byte](e.scratchPhys, 4096)
                         let oldLinks = getU16LE(pBuf, pInoOff + 26)
                         if oldLinks > 2 {
                             putU16LE(pBuf, pInoOff + 26, oldLinks - 1)
-                            let _ = vq.syncIo4k(pm, true, pInoBlk, e.scratchPhys)
+                            let _ = e.writeBlock4k(vq, pm, pInoBlk, e.scratchPhys)
                         }
                     }
 
@@ -1818,7 +1877,7 @@ pub fn (e: mut &CoreExt2) removeDir(
                         }
                     }
                     if tPtrs[12] != 0 {
-                        if vq.syncIo4k(pm, false, u64(tPtrs[12]), e.scratch2Phys) {
+                        if e.readBlock4k(vq, pm, u64(tPtrs[12]), e.scratch2Phys) {
                             let indBuf = pm.sliceMut[byte](e.scratch2Phys, 4096)
                             for j in 0..1024 {
                                 let ib = ring.getU32LE(indBuf, j * 4)
@@ -1833,7 +1892,7 @@ pub fn (e: mut &CoreExt2) removeDir(
                     var tInoBlk: u64 = 0
                     var tInoOff: int = 0
                     if e.locateInode(vq, pm, dIno, mut &tInoBlk, mut &tInoOff) &&
-                       vq.syncIo4k(pm, false, tInoBlk, e.scratchPhys) {
+                       e.readBlock4k(vq, pm, tInoBlk, e.scratchPhys) {
                         let tInoBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
                         ring.putU32LE(tInoBuf, tInoOff + 4, 0)
                         ring.putU32LE(tInoBuf, tInoOff + 20, EXT2_DELETED_DTIME)
@@ -1842,7 +1901,7 @@ pub fn (e: mut &CoreExt2) removeDir(
                         for k in 0..15 {
                             ring.putU32LE(tInoBuf, tInoOff + 40 + k * 4, 0)
                         }
-                        let _ = vq.syncIo4k(pm, true, tInoBlk, e.scratchPhys)
+                        let _ = e.writeBlock4k(vq, pm, tInoBlk, e.scratchPhys)
                     }
                     e.freeInode(vq, pm, dIno)
                     let grp = (dIno - 1) / e.inodesPerGroup
