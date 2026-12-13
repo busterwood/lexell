@@ -1,0 +1,222 @@
+// lexui_taskman: Native GUI Linux Task Manager built on LEXUI + taskman_linux.
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "../client/launch_linux"
+import "../host/themes"
+import "./taskman_types" as tt
+import "./taskman_state" as ts
+import "./taskman_graphs" as tg
+import "./taskman_linux" as tl
+import "./taskman_gui" as tg_ui
+
+type TaskmanCli = value record {
+    pub sockPath: str
+    pub delayMs: int
+    pub batchOnce: bool
+    pub themeId: int
+    pub help: bool
+}
+
+fn die(msg: &str): never {
+    eprintln("lexui_taskman: " + msg)
+    os.quit(1)
+}
+
+fn printHelp() {
+    println("Usage: taskman [options]")
+    println("  --socket PATH   Connect to an existing lexui-host socket")
+    println("  --delay MS      Sampling interval in milliseconds (default: 1000)")
+    println("  --once          Take two samples 200ms apart, print summary, and exit")
+    println("  --theme SLUG    Initial theme (" + themes.themeSlugsHelp() + ")")
+    println("  -h, --help      Show this help message")
+}
+
+fn parseCli(args: &[]str): Result[TaskmanCli, str] {
+    var cfg = TaskmanCli{
+        sockPath: os.envOr("LEXUI_SOCKET", ""),
+        delayMs: 1000,
+        batchOnce: false,
+        themeId: -1,
+        help: false,
+    }
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if a == "-h" || a == "--help" {
+            cfg.help = true
+            return Ok(cfg)
+        } else if a == "--once" {
+            cfg.batchOnce = true
+        } else if a == "--socket" {
+            if i + 1 >= len(args) { return Err("--socket requires a PATH") }
+            i += 1
+            cfg.sockPath = args[i].clone()
+        } else if strings.startsWith(a, &"--socket=") {
+            cfg.sockPath = a[9..len(a)].clone()
+        } else if a == "--delay" {
+            if i + 1 >= len(args) { return Err("--delay requires milliseconds") }
+            i += 1
+            match strings.parseInt(&args[i]) {
+                Ok(v) { cfg.delayMs = if v >= 100 { v } else { 100 } }
+                Err(_) { return Err("invalid --delay value: " + args[i]) }
+            }
+        } else if strings.startsWith(a, &"--delay=") {
+            let vStr = a[8..len(a)]
+            match strings.parseInt(&vStr) {
+                Ok(v) { cfg.delayMs = if v >= 100 { v } else { 100 } }
+                Err(_) { return Err("invalid --delay value: " + vStr) }
+            }
+        } else if a == "--theme" {
+            if i + 1 >= len(args) { return Err("--theme requires a slug") }
+            i += 1
+            let tid = themes.parseThemeArg(&args[i])
+            if tid < 0 && args[i] != "auto" {
+                return Err("unknown theme: " + args[i])
+            }
+            cfg.themeId = tid
+        } else if strings.startsWith(a, &"--theme=") {
+            let slug = a[8..len(a)]
+            let tid = themes.parseThemeArg(&slug)
+            if tid < 0 && slug != "auto" {
+                return Err("unknown theme: " + slug)
+            }
+            cfg.themeId = tid
+        } else {
+            return Err("unknown argument: " + a)
+        }
+        i += 1
+    }
+    return Ok(cfg)
+}
+
+fn printTopSection(eng: &ts.TaskmanEngine, kind: tt.ResourceKind, label: &str) {
+    let res = ts.topConsumers(eng, kind, true, &"", 10)
+    println($"Top 10 {label}:")
+    for i in 0..len(res.rows) {
+        let p = &eng.procs[res.rows[i]]
+        let peg = if p.singleCorePegged { " [1c MAX]" } else { "" }
+        let metric = match kind {
+            tt.ResourceKind.Cpu {
+                $"{p.avgCores30:.2f}c ({p.machPct30:.1f}%){peg}"
+            }
+            tt.ResourceKind.Mem {
+                $"{tg.fmtKb(p.rssKbNow)} (swap {tg.fmtKb(p.swapKbNow)})"
+            }
+            tt.ResourceKind.Disk {
+                $"{tg.fmtBytesRate(p.diskReadAvg30 + p.diskWriteAvg30)}"
+            }
+            tt.ResourceKind.Net {
+                $"{tg.fmtNetBitsRate(p.netRxAvg30 + p.netTxAvg30)} ({p.tcpConns}t/{p.udpConns}u)"
+            }
+            else {
+                $"{p.gpuPctAvg30:.1f}% VRAM={tg.fmtKb(p.vramKbNow)}"
+            }
+        }
+        println($"  {i + 1}. {p.comm} (pid {p.pid}): {metric}")
+    }
+    if res.unattributedRate > 0.0f {
+        let rateStr = if kind == tt.ResourceKind.Net {
+            tg.fmtNetBitsRate(res.unattributedRate)
+        } else {
+            tg.fmtBytesRate(res.unattributedRate)
+        }
+        println($"  -- Unattributed: {rateStr} ({res.unattributedHint})")
+    }
+}
+
+fn runOnce() {
+    var col = tl.newCollector()
+    let s1 = col.sample()
+    time.sleepMs(200)
+    let s2 = col.sample()
+    var eng = ts.newEngine()
+    ts.ingest(mut &eng, s1)
+    ts.ingest(mut &eng, s2)
+
+    let snap = &eng.latest
+    var diskR = 0.0f
+    var diskW = 0.0f
+    for d in &snap.disks {
+        diskR += d.readBps
+        diskW += d.writeBps
+    }
+    var netRx = 0.0f
+    var netTx = 0.0f
+    for n in &snap.nets {
+        if !n.isLoopback {
+            netRx += n.rxBps
+            netTx += n.txBps
+        }
+    }
+    var gpuBusy = 0.0f
+    for g in &snap.gpus {
+        if g.busyPct > gpuBusy { gpuBusy = g.busyPct }
+    }
+
+    println($"taskman --once ({snap.hostname}, {snap.osName}, kernel {snap.kernelVer})")
+    println($"Overview: CPU={snap.cpuTotal.totalPct:.1f}% ({eng.numCores}c @ {snap.avgFreqMhz} MHz) | Mem={tg.fmtKb(snap.mem.usedKb)}/{tg.fmtKb(snap.mem.totalKb)} | Disk R={tg.fmtBytesRate(diskR)} W={tg.fmtBytesRate(diskW)} | Net Rx={tg.fmtNetBitsRate(netRx)} Tx={tg.fmtNetBitsRate(netTx)} | GPU={gpuBusy:.1f}% | PSI cpu={snap.psi.cpuSome10:.1f}% io={snap.psi.ioSome10:.1f}%")
+    printTopSection(&eng, tt.ResourceKind.Cpu, &"CPU")
+    printTopSection(&eng, tt.ResourceKind.Mem, &"Memory")
+    printTopSection(&eng, tt.ResourceKind.Disk, &"Disk")
+    printTopSection(&eng, tt.ResourceKind.Net, &"Net")
+    printTopSection(&eng, tt.ResourceKind.Gpu, &"GPU")
+}
+
+fn main() {
+    let args = os.arguments()
+    let cfg = match parseCli(&args) {
+        Ok(c) { c }
+        Err(e) { die(&e) }
+    }
+    if cfg.help {
+        printHelp()
+        return
+    }
+    if cfg.batchOnce {
+        runOnce()
+        return
+    }
+
+    var ownedHost: Option[proc.Child] = None
+    var ui = match launch_linux.connect(&cfg.sockPath, mut &ownedHost) {
+        Ok(u) { u }
+        Err(e) { die(&e) }
+    }
+    tg_ui.initStyles(mut &ui)
+    ui.setWindowTitle(&"taskman — LEXUI Task Manager")
+
+    var col = tl.newCollector()
+    let initSnap = col.sample()
+    let ops = tl.makeLiveOps(col)
+    var app = tg_ui.newTaskmanApp(cfg.delayMs, ops, initSnap, time.monotonicNs())
+    if cfg.themeId >= 0 {
+        app.pendingThemeId = cfg.themeId
+    }
+
+    tg_ui.renderFrame(mut &ui, mut &app, time.monotonicNs())
+    if !ui.commitFrame() {
+        launch_linux.close(mut &ui, mut &ownedHost)
+        die(&"initial commitFrame failed")
+    }
+
+    while !ui.isClosed && !ui.closeRequested {
+        let got = ui.pumpUpstream(150)
+        if ui.isClosed || ui.closeRequested { break }
+        let nowNs = time.monotonicNs()
+        var dirty = got
+        if !app.paused && nowNs >= app.nextSampleNs {
+            app.refresh(nowNs)
+            dirty = true
+        }
+        if dirty {
+            tg_ui.handleEvents(&ui, mut &app, nowNs)
+            if app.quitRequested { break }
+            tg_ui.renderFrame(mut &ui, mut &app, nowNs)
+            if !ui.commitFrame() { break }
+            ui.clearFrameEvents()
+        }
+    }
+    launch_linux.close(mut &ui, mut &ownedHost)
+}

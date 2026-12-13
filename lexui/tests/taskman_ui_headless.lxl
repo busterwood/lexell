@@ -1,0 +1,478 @@
+// taskman_ui_headless: Deterministic offscreen UI test for Taskman Step 4.
+// Exercises:
+//   1. Multi-tick 16-core synthetic fixture (lxlc [1c MAX], lexdb-server, exited lxlc-pass, chrome Net+GPU)
+//   2. 6 overview sparkline canvases + 6 left-rail monitor canvases + 5 selected-process 30s drawer canvases (>= 17)
+//   3. Switching Top-10 resource tabs (Net (30s) -> chrome + unattributed UDP hint)
+//   4. Exited (<30s) toggle filtering out lxlc-pass
+//   5. Selecting a different process row updates selectedPid and 30s drawer header
+//   6. Clicking left-rail monitor switches activeView/activeMonitor
+//   7. Clicking Pause and Theme buttons updates state & re-renders cleanly with zero overlaps
+
+import "os"
+import "strings"
+import "../host/plat_types"
+import "../host/platform_headless"
+import "../host/arena"
+import "../host/layout_clay"
+import "../host/vk_quads"
+import "../host/grid_vt"
+import "../host/protocol_wire"
+import "../host/protocol_host"
+import "../host/themes"
+import "../client/lexui"
+import "../apps/taskman_types" as tt
+import "../apps/taskman_state" as ts
+import "../apps/taskman_gui" as tg_ui
+
+fn fail(msg: str): never {
+    eprintln("taskman_ui_headless FAIL: " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(label: &str, cond: bool) {
+    if !cond { fail("assert failed: " + label) }
+}
+
+fn assertEqInt(label: &str, got: int, exp: int) {
+    if got != exp {
+        fail(label + ": expected " + exp.toStr() + ", got " + got.toStr())
+    }
+}
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+var gTick: int = 0
+
+fn makeSynthProc(pid: int, startTime: int, comm: &str, cmdline: &str, cgroup: &str,
+                 threads: int, lastCore: int, cpuTicks: int, rssKb: int,
+                 hasIo: bool, ioR: int, ioW: int, netRx: float, netTx: float,
+                 tcp: int, udp: int, topPeer: &str,
+                 gpuNs: int, hasGpu: bool, vramKb: int, ctxt: int): tt.ProcTickSample {
+    return tt.ProcTickSample{
+        pid: pid,
+        ppid: 1,
+        startTime: startTime,
+        uid: 1000,
+        user: "chris",
+        comm: comm.clone(),
+        cmdline: cmdline.clone(),
+        cgroup: cgroup.clone(),
+        category: tt.ProcCategory.App,
+        state: byte('R'),
+        nice: 0,
+        priority: 20,
+        numThreads: threads,
+        lastCore: lastCore,
+        isKernelThread: false,
+        cpuTicks: cpuTicks,
+        rssKb: rssKb,
+        pssKb: rssKb,
+        swapKb: 0,
+        virtKb: rssKb * 2,
+        shrKb: rssKb / 4,
+        hasIo: hasIo,
+        ioReadBytes: ioR,
+        ioWriteBytes: ioW,
+        ioFromCgroup: false,
+        netRxBps: netRx,
+        netTxBps: netTx,
+        tcpConns: tcp,
+        udpConns: udp,
+        topPeer: topPeer.clone(),
+        gpuEngineNs: gpuNs,
+        hasGpuEngine: hasGpu,
+        vramKb: vramKb,
+        gttKb: vramKb / 2,
+        ctxtSwitches: ctxt,
+    }
+}
+
+fn buildSynthSnapshot(tick: int): tt.SysSnapshot {
+    var cores: []tt.CpuCoreTick = []
+    for ci in 0..16 {
+        let busy = if ci == 3 { 99.0f } else if ci == 7 || ci == 8 { 62.0f } else { 14.0f + float(ci % 5) * 3.0f }
+        append(mut &cores, tt.CpuCoreTick{
+            id: ci,
+            userPct: busy * 0.85f,
+            sysPct: busy * 0.15f,
+            ioWaitPct: 1.5f,
+            totalPct: busy,
+            freqMhz: 4200 + (tick % 4) * 50,
+        })
+    }
+
+    var procs: []tt.ProcTickSample = []
+    // 1. lxlc (PID 41820, 1 thread, 1.0c -> singleCorePegged = true -> [1c MAX])
+    append(mut &procs, makeSynthProc(
+        41820, 1000, &"lxlc", &"lxlc -O main.lxl", &"/user.slice/app-lxlc",
+        1, 3, tick * 100, 184320 + tick * 512,
+        true, tick * 204800, tick * 40960, 0.0f, 0.0f, 0, 0, &"",
+        0, false, 0, tick * 420
+    ))
+
+    // 2. lexdb-server (PID 41992, 16 threads, 2.0c, high RSS + Disk)
+    append(mut &procs, makeSynthProc(
+        41992, 1010, &"lexdb-server", &"lexdb-server --workers=16", &"/system.slice/lexdb.service",
+        16, 7, tick * 200, 2400000 + tick * 1024,
+        true, tick * 2097152, tick * 4194304, 12000.0f, 8000.0f, 4, 0, &"127.0.0.1:5432",
+        0, false, 0, tick * 1800
+    ))
+
+    // 3. lxlc-pass (PID 42018, alive ticks 0..24 burning 1.0c, then exited for 5 ticks 25..29)
+    if tick < 25 {
+        append(mut &procs, makeSynthProc(
+            42018, 1020, &"lxlc-pass", &"lxlc-pass --opt", &"/user.slice/app-lxlc",
+            1, 11, tick * 100, 96000,
+            true, tick * 65536, tick * 32768, 0.0f, 0.0f, 0, 0, &"",
+            0, false, 0, tick * 210
+        ))
+    }
+
+    // 4. chrome (PID 3879, active TCP Net + UDP conns + GPU VRAM)
+    append(mut &procs, makeSynthProc(
+        3879, 900, &"chrome", &"chrome --enable-gpu", &"/user.slice/app-chrome",
+        24, 5, tick * 45, 980000 + tick * 256,
+        true, tick * 131072, tick * 262144, 1500000.0f, 320000.0f, 12, 8, &"142.250.72.14:443",
+        tick * 180000000, true, 524288, tick * 950
+    ))
+
+    var snap = ts.emptySnapshot()
+    snap.timestampNs = (tick + 1) * 1000000000
+    snap.uptimeSecs = 7200 + tick
+    snap.clkTck = 100
+    snap.numCores = 16
+    snap.cpuModel = "AMD Ryzen 9 7950X3D"
+    snap.osName = "Omarchy Linux"
+    snap.kernelVer = "6.12.4-arch1-1"
+    snap.hostname = "devbox"
+    snap.cpuTotal = tt.CpuCoreTick{
+        id: -1, userPct: 24.5f, sysPct: 4.2f, ioWaitPct: 1.1f, totalPct: 28.7f, freqMhz: 4250
+    }
+    snap.cores = cores
+    snap.avgFreqMhz = 4250
+    snap.cpuTempMilliC = 64000
+    snap.ctxtPerSec = 14200
+    snap.intrPerSec = 6800
+    snap.openFiles = 4820
+    snap.load1 = "2.14"
+    snap.load5 = "1.85"
+    snap.load15 = "1.42"
+    snap.mem = tt.MemSample{
+        totalKb: 33554432, availableKb: 18000000, freeKb: 6000000, usedKb: 15554432,
+        buffersKb: 512000, cachedKb: 8200000, dirtyKb: 4096,
+        slabReclaimKb: 420000, slabUnreclaimKb: 210000,
+        committedKb: 22000000, commitLimitKb: 40000000,
+        swapTotalKb: 8388608, swapUsedKb: 128000, zramOrigKb: 0, zramComprKb: 0,
+    }
+    snap.disks = [
+        tt.DiskSample{
+            name: "nvme0n1", model: "WD_BLACK SN850X", mountPoint: "/", rotational: false,
+            capacityBytes: 2000000000000, freeBytes: 900000000000,
+            activePct: 22.0f, readBps: 4500000.0f, writeBps: 6200000.0f,
+            avgLatencyMs: 0.35f, queueDepth: 2, tempMilliC: 42000,
+        }
+    ]
+    snap.nets = [
+        tt.NetIfSample{
+            name: "wlan0", isWifi: true, isLoopback: false, operUp: true,
+            ipv4: "192.168.1.42", ipv6: "", mac: "aa:bb:cc:dd:ee:ff",
+            speedMbps: 1200, wifiSignalDbm: -52, wifiQuality: 84,
+            rxBps: 2400000.0f, txBps: 520000.0f, rxDrops: 0, txDrops: 0,
+        }
+    ]
+    snap.gpus = [
+        tt.GpuSample{
+            cardName: "card0", model: "Radeon RX 7900 XTX", driver: "amdgpu",
+            busyPct: 18.0f, vramUsedKb: 1048576, vramTotalKb: 25165824,
+            gttUsedKb: 262144, gttTotalKb: 16777216,
+            sclkMhz: 1420, tempMilliC: 54000, powerMicroW: 48000000,
+        }
+    ]
+    snap.psi = tt.PsiSample{
+        cpuSome10: 1.4f, cpuFull10: 0.2f, memSome10: 0.0f, memFull10: 0.0f, ioSome10: 0.8f, ioFull10: 0.1f
+    }
+    snap.procs = procs
+    return snap
+}
+
+fn pumpHost(host: mut &platform_headless.PlatHost, proto: mut &protocol_host.ProtoHostState,
+            ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+            grids: mut &[]grid_vt.GridState, ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+            metrics: mut &plat_types.SurfaceMetrics, pal: &[]int) {
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nev = platform_headless.plat_poll(host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..nev {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(proto, host, ev.id, ev.a != 0, metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(proto, host, ev.id, ar, fb,
+                    grids, ptyG, ptyW, u32(0), metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x11111B, 0xF5E0DC, pal)
+            }
+            else {}
+        }
+    }
+    let tm = layout_clay.headlessTextMetrics()
+    if proto.appRootId != u32(0) {
+        let _ls = layout_clay.runLayoutForRoot(ar, ar.lookup(proto.appRootId),
+                                               float(metrics.widthPt), float(metrics.heightPt), tm)
+    }
+}
+
+fn pumpAppTurn(host: mut &platform_headless.PlatHost, appCid: plat_types.ClientId,
+               ui: mut &lexui.Ui, app: mut &tg_ui.TaskmanApp, nowNs: int,
+               proto: mut &protocol_host.ProtoHostState, ar: mut &arena.NodeArena,
+               fb: mut &vk_quads.VkFrameBuilder, grids: mut &[]grid_vt.GridState,
+               ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+               metrics: mut &plat_types.SurfaceMetrics, pal: &[]int) {
+    let upBytes = platform_headless.headless_client_take_tx(host, appCid)
+    ui.clearFrameEvents()
+    if len(upBytes) > 0 { ui.feedUpstreamBytes(&upBytes) }
+    tg_ui.handleEvents(ui, app, nowNs)
+    tg_ui.renderFrame(ui, app, nowNs)
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    if len(down) > 0 {
+        platform_headless.headless_client_feed_rx(host, appCid, &down)
+        pumpHost(host, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    }
+}
+
+fn readCtrlDump(host: mut &platform_headless.PlatHost, ctrlCid: plat_types.ClientId): str {
+    let raw = platform_headless.headless_client_take_tx(host, ctrlCid)
+    assertTrue(&"ctrl reply non-empty", len(raw) >= protocol_wire.FRAME_HEADER_BYTES)
+    var pos = 0
+    var out = ""
+    while pos + protocol_wire.FRAME_HEADER_BYTES <= len(raw) {
+        let h = protocol_wire.peekFrameHeader(&raw, pos).unwrap()
+        let end = pos + protocol_wire.FRAME_HEADER_BYTES + int(h.payloadBytes)
+        var rd = protocol_wire.newWireReader(&raw, pos + protocol_wire.FRAME_HEADER_BYTES, end)
+        for _oi in 0..int(h.opCount) {
+            if rd.avail() <= 0 || rd.err { break }
+            let op = rd.u8()
+            if op == protocol_wire.UP_INSPECT_DUMP {
+                let _s = rd.u32()
+                let _st = rd.u8()
+                out = rd.str32()
+            }
+        }
+        pos = end
+    }
+    return out
+}
+
+fn runCtrlOp(ctrlBytes: &[byte],
+             host: mut &platform_headless.PlatHost, appCid: plat_types.ClientId, ctrlCid: plat_types.ClientId,
+             ui: mut &lexui.Ui, app: mut &tg_ui.TaskmanApp, nowNs: int,
+             proto: mut &protocol_host.ProtoHostState, ar: mut &arena.NodeArena,
+             fb: mut &vk_quads.VkFrameBuilder, grids: mut &[]grid_vt.GridState,
+             ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+             metrics: mut &plat_types.SurfaceMetrics, pal: &[]int): str {
+    platform_headless.headless_client_feed_rx(host, ctrlCid, ctrlBytes)
+    pumpHost(host, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    pumpAppTurn(host, appCid, ui, app, nowNs, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+    return readCtrlDump(host, ctrlCid)
+}
+
+fn dumpCurrentTree(host: mut &platform_headless.PlatHost, appCid: plat_types.ClientId, ctrlCid: plat_types.ClientId,
+                   ui: mut &lexui.Ui, app: mut &tg_ui.TaskmanApp, nowNs: int,
+                   proto: mut &protocol_host.ProtoHostState, ar: mut &arena.NodeArena,
+                   fb: mut &vk_quads.VkFrameBuilder, grids: mut &[]grid_vt.GridState,
+                   ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+                   metrics: mut &plat_types.SurfaceMetrics, pal: &[]int, seq: int): str {
+    var cw = protocol_wire.newWireWriter()
+    cw.opInspectReq(u32(seq), 0, u32(0), 0, 64)
+    return runCtrlOp(&cw.finishFrame(), host, appCid, ctrlCid, ui, app, nowNs,
+                     proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+}
+
+fn countNonEmptyCanvases(ar: &arena.NodeArena): int {
+    var cnt = 0
+    for ni in 0..len(ar.nodes) {
+        let n = ar.nodes[ni]
+        if n.widgetId == u32(0) || n.kind() != arena.KIND_CANVAS { continue }
+        let pidx = n.payloadIdx()
+        if pidx < 0 || pidx >= len(ar.canvases) {
+            fail("canvas node missing payload")
+        }
+        if len(ar.canvases[pidx].cmds) == 0 {
+            fail("canvas node has empty draw list")
+        }
+        if n.rw() <= 0.0f || n.rh() <= 0.0f {
+            fail("canvas node has zero laid-out size")
+        }
+        cnt += 1
+    }
+    return cnt
+}
+
+fn checkLayoutSanity(ar: &arena.NodeArena, rootId: u32, winW: float, winH: float, ctx: &str) {
+    let rIdx = ar.lookup(rootId)
+    assertTrue(&(ctx + ": root exists"), rIdx != arena.NULL_IDX)
+    let root = ar.nodes[int(rIdx)]
+    assertTrue(&(ctx + ": root size positive"), root.rw() > 100.0f && root.rh() > 100.0f)
+
+    // Verify no direct sibling overlap inside non-overlay containers and positive sizes
+    for ni in 0..len(ar.nodes) {
+        let p = ar.nodes[ni]
+        if p.widgetId == u32(0) || p.kind() != arena.KIND_BOX { continue }
+        if (p.flags() & arena.NF_LAYOUT_GRID) != 0 { continue }
+        var prevX = 0.0f
+        var prevY = 0.0f
+        var prevW = 0.0f
+        var prevH = 0.0f
+        var hasPrev = false
+        let isCol = (p.flags() & arena.NF_DIR_COL) != 0
+        var c = p.firstChild
+        while c != arena.NULL_IDX {
+            let cn = ar.nodes[int(c)]
+            if cn.kind() != arena.KIND_OVERLAY {
+                assertTrue(&(ctx + ": child stays within window"),
+                           cn.rx() >= -1.0f && cn.ry() >= -1.0f &&
+                           cn.rx() + cn.rw() <= winW + 2.0f &&
+                           cn.ry() + cn.rh() <= winH + 2.0f)
+                if hasPrev && cn.rw() > 0.0f && cn.rh() > 0.0f && prevW > 0.0f && prevH > 0.0f {
+                    if isCol {
+                        assertTrue(&(ctx + ": col sibling no overlap"), cn.ry() + 0.5f >= prevY + prevH)
+                    } else {
+                        assertTrue(&(ctx + ": row sibling no overlap"), cn.rx() + 0.5f >= prevX + prevW)
+                    }
+                }
+                prevX = cn.rx()
+                prevY = cn.ry()
+                prevW = cn.rw()
+                prevH = cn.rh()
+                hasPrev = true
+            }
+            c = cn.nextSibling
+        }
+    }
+}
+
+fn main() {
+    let cfg = plat_types.WindowConfig{
+        title: "TASKMAN_TEST", widthPt: 1280, heightPt: 820,
+        appId: "taskman_test", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail("plat_init: " + e) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    var proto = protocol_host.newProtoHostState()
+    let pal: []int = [0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE]
+
+    let appCid = platform_headless.headless_add_client(mut &host, false)
+    let ctrlCid = platform_headless.headless_add_client(mut &host, true)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    gTick = 0
+    let ops = tt.TaskmanOps{
+        sample: box fn(): tt.SysSnapshot {
+            gTick += 1
+            return buildSynthSnapshot(gTick)
+        },
+        sendSignal: box fn(_pid: int, _sig: int): Result[Unit, str] { return Ok(Unit{}) },
+        setEfficiency: box fn(_pid: int, _on: bool): Result[Unit, str] { return Ok(Unit{}) },
+        inspectProc: box fn(pid: int): str { return $"Inspect PID {pid}" },
+        serviceAction: box fn(_s: &str, _u: &str, _a: &str): Result[Unit, str] { return Ok(Unit{}) },
+        serviceLogs: box fn(_s: &str, _u: &str): str { return "" },
+        setStartupEnabled: box fn(_e: &tt.StartupEntry, _on: bool): Result[Unit, str] { return Ok(Unit{}) },
+    }
+
+    var ui = lexui.newHeadless()
+    tg_ui.initStyles(mut &ui)
+    let now0 = 1000000000
+    var app = tg_ui.newTaskmanApp(1000, ops, buildSynthSnapshot(0), now0)
+    // Ingest ticks 1..29 (30 ticks total: lxlc-pass exits at tick 25 -> exitedAgeTicks == 5)
+    for t in 1..30 {
+        gTick = t
+        ts.ingest(mut &app.engine, buildSynthSnapshot(t))
+    }
+
+    // Re-run initial render so Overview selects top consumer cleanly
+    app.selectedKey = 0
+    app.refresh(now0 + 100000000)
+
+    pumpAppTurn(mut &host, appCid, mut &ui, mut &app, now0 + 200000000,
+                mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // 1. Assert >= 17 KIND_CANVAS nodes with non-empty draw lists (6 cards + 6 rail + 5 drawer)
+    let canvasCount = countNonEmptyCanvases(&ar)
+    assertTrue(&"at least 17 non-empty canvases rendered", canvasCount >= 17)
+    checkLayoutSanity(&ar, proto.appRootId, float(metrics.widthPt), float(metrics.heightPt), &"initial-overview")
+
+    // 2. Assert Overview shows lxlc, 1c MAX, lexdb-server, lxlc-pass
+    let dInit = dumpCurrentTree(mut &host, appCid, ctrlCid, mut &ui, mut &app, now0 + 300000000,
+                                mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal, 1)
+    assertTrue(&"Overview shows lxlc", strings.contains(&dInit, &"lxlc"))
+    assertTrue(&"Overview shows 1c MAX", strings.contains(&dInit, &"1c MAX"))
+    assertTrue(&"Overview shows lexdb-server", strings.contains(&dInit, &"lexdb-server"))
+    assertTrue(&"Overview shows lxlc-pass", strings.contains(&dInit, &"lxlc-pass"))
+
+    // 3. Inject click on xNetId ("Net (30s)") -> verify ResourceKind.Net, chrome top consumer, UDP hint
+    var cwNet = protocol_wire.newWireWriter()
+    cwNet.opInjectAction(u32(2), app.xNetId, protocol_wire.ACTION_CLICK, 0)
+    let dNet = runCtrlOp(&cwNet.finishFrame(), mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                         now0 + 400000000, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertTrue(&"overviewResource switched to Net", app.overviewResource == tt.ResourceKind.Net)
+    assertTrue(&"Net view shows chrome", strings.contains(&dNet, &"chrome"))
+    assertTrue(&"Net view shows unattributed UDP hint", strings.contains(&dNet, &"Active UDP: chrome"))
+    assertEqInt(&"chrome is top Net consumer row 0", app.rowPids[0], 3879)
+
+    // 4. Inject click on exitedBtnId -> verify includeExited toggles to false and lxlc-pass is filtered out
+    var cwEx = protocol_wire.newWireWriter()
+    cwEx.opInjectAction(u32(3), app.exitedBtnId, protocol_wire.ACTION_CLICK, 0)
+    let dEx = runCtrlOp(&cwEx.finishFrame(), mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                        now0 + 500000000, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertTrue(&"includeExited toggled to false", !app.includeExited)
+    assertTrue(&"lxlc-pass filtered out when exited hidden", !strings.contains(&dEx, &"lxlc-pass"))
+
+    // 5. Inject click on chrome row -> verify selectedPid updates to 3879 and drawer header shows PID 3879
+    let chromeRowId = app.rowWidgetIds[0]
+    assertEqInt(&"row 0 is chrome PID 3879", app.rowPids[0], 3879)
+    var cwRow = protocol_wire.newWireWriter()
+    cwRow.opInjectAction(u32(4), chromeRowId, protocol_wire.ACTION_CLICK, 0)
+    let dRow = runCtrlOp(&cwRow.finishFrame(), mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                         now0 + 600000000, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertEqInt(&"selectedPid updated to chrome 3879", app.selectedPid, 3879)
+    assertTrue(&"drawer header shows PID 3879", strings.contains(&dRow, &"PID 3879"))
+    assertTrue(&"drawer shows GPU (30s) for chrome", strings.contains(&dRow, &"GPU (30s)"))
+
+    // 6. Inject click on left-rail monCpuId -> verify activeView == Monitor and activeMonitor == Cpu
+    var cwMon = protocol_wire.newWireWriter()
+    cwMon.opInjectAction(u32(5), app.monCpuId, protocol_wire.ACTION_CLICK, 0)
+    let dMon = runCtrlOp(&cwMon.finishFrame(), mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                         now0 + 700000000, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertTrue(&"activeView switched to Monitor", app.activeView == tt.ViewKind.Monitor)
+    assertTrue(&"activeMonitor switched to Cpu", app.activeMonitor == tt.ResourceKind.Cpu)
+    assertTrue(&"Monitor pane shows CPU Monitor (60s)", strings.contains(&dMon, &"CPU Monitor (60s)"))
+
+    // 7. Inject click on pauseBtnId and themeBtnId -> verify state updates and clean re-render
+    let prevTheme = app.themeId
+    var cwPause = protocol_wire.newWireWriter()
+    cwPause.opInjectAction(u32(6), app.pauseBtnId, protocol_wire.ACTION_CLICK, 0)
+    let _dPause = runCtrlOp(&cwPause.finishFrame(), mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                            now0 + 800000000, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertTrue(&"paused toggled to true", app.paused)
+
+    var cwTheme = protocol_wire.newWireWriter()
+    cwTheme.opInjectAction(u32(7), app.themeBtnId, protocol_wire.ACTION_CLICK, 0)
+    let _dTheme = runCtrlOp(&cwTheme.finishFrame(), mut &host, appCid, ctrlCid, mut &ui, mut &app,
+                            now0 + 900000000, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    assertTrue(&"themeId cycled", app.themeId != prevTheme)
+    checkLayoutSanity(&ar, proto.appRootId, float(metrics.widthPt), float(metrics.heightPt), &"post-theme-switch")
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: taskman_ui_headless")
+}
