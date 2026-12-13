@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -3672,6 +3673,446 @@ def test_gate29_driver_m4_xhci(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate30_grant_microbench(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 30] Running Dedicated Per-Grant Microsecond Microbenchmark (SHARE_RO 64 KiB x 100 + MOVE 32 KiB x 32)...")
+    g30_dir = tmpdir / "gate30_grant_microbench"
+    iso_root = g30_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "bench_grant_consumer.c"),
+        "-o", str(boot_dir / "bench_grant_consumer.elf"),
+    ])
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "bench_grant_producer.c"),
+        "-o", str(boot_dir / "bench_grant_producer.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/bench_grant_consumer.elf\n"
+        "    module_cmdline: bench_grant_consumer\n"
+        "    module_path: boot():/boot/bench_grant_producer.elf\n"
+        "    module_cmdline: bench_grant_producer\n"
+    )
+
+    disk = g30_dir / "disk.raw"
+    disk.write_bytes(bytes(1024 * 1024))
+    iso_path = g30_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk, timeout=60)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 30 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 1] native worker exited cleanly",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 30 log:\n{log}")
+
+    bench_m = re.search(
+        r"^GRANT_BENCH_PASS\s+"
+        r"share_ro_64k_p50_us=(\d+)\s+share_ro_64k_p99_us=(\d+)\s+"
+        r"share_ro_64k_min_us=(\d+)\s+share_ro_64k_avg_ns=(\d+)\s+"
+        r"move_32k_p50_us=(\d+)\s+move_32k_p99_us=(\d+)\s+"
+        r"move_32k_min_us=(\d+)\s+move_32k_avg_ns=(\d+)\s+copies=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not bench_m:
+        raise RuntimeError(f"Gate 30 missing GRANT_BENCH_PASS line:\n{log}")
+    (
+        s_p50, s_p99, s_min, s_avg_ns,
+        m_p50, m_p99, m_min, m_avg_ns, copies,
+    ) = (int(x) for x in bench_m.groups())
+
+    if copies != 0:
+        raise RuntimeError(f"Gate 30 expected copies=0, got {copies}\n{log}")
+    if not (0 < s_p50 < 500) or not (0 < m_p50 < 500):
+        raise RuntimeError(
+            f"Gate 30 grant p50 out of bounds (<500us): share_ro={s_p50}us, move={m_p50}us\n{log}"
+        )
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 30 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 30 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 30 (Grant Microbench): share_ro_64k=({s_p50}/{s_p99}us, min={s_min}us, avg={s_avg_ns}ns), "
+        f"move_32k=({m_p50}/{m_p99}us, min={m_min}us, avg={m_avg_ns}ns), copies={copies}, "
+        f"live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
+    )
+
+
+def test_gate31_appliance_supervisor_dhcp(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 31] Testing Milestone P2 (Multi-Core VFIO MSI-X Affinity + lexinit Supervisor + RFC 2131 DHCP + xHCI + e1000e)...")
+    g31_dir = tmpdir / "gate31_p2_appliance"
+    iso_root = g31_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    bin_dir = g31_dir / "initrd_bins"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "lexinit.c"),
+        "-o", str(boot_dir / "lexinit.elf"),
+    ])
+    for name, src in (("e1000e_drv", "e1000e_drv.c"), ("xhci_drv", "xhci_drv.c")):
+        run_checked([
+            MUSL_GCC, "-static", "-O2",
+            str(KERNEL_POC / "userspace" / src),
+            "-o", str(bin_dir / name),
+        ])
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        for name in ("e1000e_drv", "xhci_drv"):
+            add_tar_bytes(tf, f"bin/{name}", (bin_dir / name).read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexinit.elf\n"
+        "    module_cmdline: lexinit\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_img = g31_dir / "disk.raw"
+    disk_img.write_bytes(b"\0" * (1024 * 1024))
+
+    usb_img = g31_dir / "usb.img"
+    magic0 = b"LEXELL_USB_XHCI_M4_MAGIC_SECTOR_0"
+    lba0 = magic0 + bytes(((i * 37 + 13) & 0xff) for i in range(len(magic0), 512))
+    assert len(lba0) == 512
+    usb_img.write_bytes(lba0 + b"\0" * (64 * 1024 - 512))
+
+    iso_path = g31_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        host_port = probe.getsockname()[1]
+
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-machine", "q35,kernel-irqchip=split",
+        "-device", "intel-iommu,intremap=on",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={disk_img},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-netdev", f"user,id=e1knet,hostfwd=udp:127.0.0.1:{host_port}-:7788",
+        "-device", "e1000e,netdev=e1knet",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-drive", f"file={usb_img},format=raw,if=none,id=usbdisk",
+        "-device", "usb-storage,bus=xhci.0,drive=usbdisk",
+        "-cdrom", str(iso_path),
+    ]
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines: list[str] = []
+    ready1_ev = threading.Event()
+    ready2_ev = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.replace("\r", "")
+            log_lines.append(clean)
+            if "[e1000e_drv] READY " in clean and "gen=1" in clean:
+                ready1_ev.set()
+            if "[e1000e_drv] READY " in clean and "gen=2" in clean:
+                ready2_ev.set()
+
+    reader_thr = threading.Thread(target=reader, daemon=True)
+    reader_thr.start()
+
+    def udp_echo_exchange(sock: socket.socket, payload: bytes, allow_arp_retry: bool) -> bytes:
+        attempts = 3 if allow_arp_retry else 1
+        for attempt in range(attempts):
+            sock.sendto(payload, ("127.0.0.1", host_port))
+            try:
+                data, _ = sock.recvfrom(4096)
+                return data
+            except TimeoutError:
+                if attempt + 1 >= attempts:
+                    raise
+        raise RuntimeError("unreachable")
+
+    try:
+        if not ready1_ev.wait(timeout=30.0):
+            raise RuntimeError("Timed out waiting for [e1000e_drv] READY gen=1!\n" + "".join(log_lines))
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(3.0)
+            for idx, msg in enumerate((b"GATE31_DHCP_BATCH1_A", b"GATE31_DHCP_BATCH1_B")):
+                reply = udp_echo_exchange(udp, msg, allow_arp_retry=(idx == 0))
+                if reply != msg:
+                    raise RuntimeError(f"Gate 31 Batch 1 mismatch: got {reply!r}, expected {msg!r}")
+
+            if not ready2_ev.wait(timeout=30.0):
+                raise RuntimeError("Timed out waiting for [e1000e_drv] READY gen=2!\n" + "".join(log_lines))
+
+            for idx, msg in enumerate((b"GATE31_DHCP_BATCH2_A", b"GATE31_DHCP_BATCH2_B")):
+                reply = udp_echo_exchange(udp, msg, allow_arp_retry=(idx == 0))
+                if reply != msg:
+                    raise RuntimeError(f"Gate 31 Batch 2 mismatch: got {reply!r}, expected {msg!r}")
+
+        rc = proc.wait(timeout=30)
+        reader_thr.join(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            reader_thr.join(timeout=2.0)
+
+    elapsed = time.monotonic() - t_start
+    log = "".join(log_lines)
+    if rc != 33:
+        raise RuntimeError(f"Gate 31 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] iommu: vt-d enabled (",
+        "[core 0] mounted ustar initramfs",
+        "[xhci_drv] READY hid=1 storage=1",
+        "[e1000e_drv] DHCP_LEASE ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3 gen=1 target_core=1",
+        "[lexinit] e1000e_drv crashed (sig=9), auto-respawning...",
+        "[e1000e_drv] DHCP_LEASE ip=10.0.2.15 gw=10.0.2.2 dns=10.0.2.3 gen=2 target_core=1",
+        "ivrs=0 ",
+        "APPLIANCE_P2_GATE31_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 31 log:\n{log}")
+
+    vc1_m = re.search(r"\bvfio_c1=(\d+)\b", log)
+    if not vc1_m or int(vc1_m.group(1)) <= 0:
+        raise RuntimeError(f"Gate 31 expected vfio_c1 > 0 in /proc/acpi!\n{log}")
+    vfio_c1 = int(vc1_m.group(1))
+
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate 31 log:\n{log}")
+    ticks, syscalls, preempts, virqs, live_pages = (int(x) for x in tel.groups())
+    if live_pages < 20 or live_pages > 32:
+        raise RuntimeError(f"Gate 31 unexpected live_pages={live_pages} (expected 20..32 with 0 leaked frames)\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 31 (Milestone P2): DHCP x2 (10.0.2.15) + 4 UDP echoes + SIGKILL respawn + "
+        f"xHCI + MSI-X Core 1 (vfio_c1={vfio_c1}), live_pages={live_pages}, elapsed={elapsed:.2f}s"
+    )
+
+
+def test_gate32_uefi_gpt_appliance(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 32] Testing Milestone P3 (Pure-64-bit OVMF UEFI Boot + GPT Partition 2 ext2 + Live Appliance)...")
+    ovmf_code = Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd")
+    ovmf_vars_src = Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
+    if not ovmf_code.exists() or not ovmf_vars_src.exists():
+        raise RuntimeError(f"Missing OVMF firmware files: {ovmf_code} / {ovmf_vars_src}")
+
+    g32_dir = tmpdir / "gate32_uefi_appliance"
+    g32_dir.mkdir(parents=True, exist_ok=True)
+    os_img = g32_dir / "lexell-os.img"
+    kernel_elf = kbuild / "iso_root" / "boot" / "kernel.elf"
+
+    build_env = os.environ.copy()
+    build_env["KERNEL_ELF"] = str(kernel_elf)
+    run_checked(["bash", str(KERNEL_POC / "scripts" / "build_uefi_disk.sh"), str(os_img)], env=build_env)
+
+    ovmf_vars = g32_dir / "OVMF_VARS.4m.fd"
+    shutil.copy2(ovmf_vars_src, ovmf_vars)
+
+    usb_img = g32_dir / "usb.img"
+    magic0 = b"LEXELL_USB_XHCI_M4_MAGIC_SECTOR_0"
+    lba0 = magic0 + bytes(((i * 37 + 13) & 0xff) for i in range(len(magic0), 512))
+    usb_img.write_bytes(lba0 + b"\0" * (64 * 1024 - 512))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        host_port = probe.getsockname()[1]
+
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-machine", "q35,kernel-irqchip=split",
+        "-device", "intel-iommu,intremap=on",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
+        "-drive", f"file={os_img},format=raw,if=none,id=osdisk",
+        "-device", "virtio-blk-pci,drive=osdisk,num-queues=2,vectors=3,disable-legacy=on,bootindex=1",
+        "-netdev", f"user,id=u0,hostfwd=udp:127.0.0.1:{host_port}-:7799",
+        "-device", "e1000e,netdev=u0",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-drive", f"file={usb_img},format=raw,if=none,id=usbdisk",
+        "-device", "usb-storage,bus=xhci.0,drive=usbdisk",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-serial", "stdio",
+        "-display", "none",
+        "-no-reboot",
+    ]
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines: list[str] = []
+    ready_ev = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.replace("\r", "")
+            log_lines.append(clean)
+            if "[e1000e_drv] READY " in clean:
+                ready_ev.set()
+
+    reader_thr = threading.Thread(target=reader, daemon=True)
+    reader_thr.start()
+
+    try:
+        if not ready_ev.wait(timeout=30.0):
+            raise RuntimeError("Timed out waiting for [e1000e_drv] READY in Gate 32!\n" + "".join(log_lines))
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(3.0)
+            for idx, msg in enumerate((b"GATE32_UEFI_ECHO_1", b"GATE32_UEFI_ECHO_2")):
+                attempts = 3 if idx == 0 else 1
+                reply = b""
+                for attempt in range(attempts):
+                    udp.sendto(msg, ("127.0.0.1", host_port))
+                    try:
+                        reply, _ = udp.recvfrom(4096)
+                        break
+                    except TimeoutError:
+                        if attempt + 1 >= attempts:
+                            raise
+                if reply != msg:
+                    raise RuntimeError(f"Gate 32 echo mismatch: got {reply!r}, expected {msg!r}")
+
+        rc = proc.wait(timeout=30)
+        reader_thr.join(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            reader_thr.join(timeout=2.0)
+
+    elapsed = time.monotonic() - t_start
+    log = "".join(log_lines)
+    if rc != 33:
+        raise RuntimeError(f"Gate 32 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "ext2: mounted GPT partition",
+        "hostname=lexell-uefi-appliance",
+        "[xhci_drv] READY hid=1 storage=1",
+        "[e1000e_drv] DHCP_LEASE ip=10.0.2.15",
+        "APPLIANCE_P3_GATE32_UEFI_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 32 log:\n{log}")
+
+    vc1_m = re.search(r"\bvfio_c1=(\d+)\b", log)
+    if not vc1_m or int(vc1_m.group(1)) <= 0:
+        raise RuntimeError(f"Gate 32 expected vfio_c1 > 0 in /proc/acpi!\n{log}")
+    vfio_c1 = int(vc1_m.group(1))
+
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate 32 log:\n{log}")
+    live_pages = int(tel.group(5))
+    if live_pages < 20 or live_pages > 36:
+        raise RuntimeError(f"Gate 32 unexpected live_pages={live_pages} (expected 20..36 with 0 leaked frames)\n{log}")
+
+    # Extract GPT Partition 2 and run e2fsck -fn + debugfs proof check
+    img_bytes = os_img.read_bytes()
+    p2_entry_off = 2 * 512 + 128
+    p2_first_lba, p2_last_lba = struct.unpack_from("<QQ", img_bytes, p2_entry_off + 32)
+    part2_path = g32_dir / "part2_check.ext2"
+    part2_path.write_bytes(img_bytes[p2_first_lba * 512 : (p2_last_lba + 1) * 512])
+
+    fsck = subprocess.run(["e2fsck", "-fn", str(part2_path)], capture_output=True, text=True, check=False)
+    if fsck.returncode != 0:
+        raise RuntimeError(f"e2fsck -fn failed on GPT Partition 2 (rc={fsck.returncode}):\n{fsck.stdout}\n{fsck.stderr}")
+
+    dbg = subprocess.run(["debugfs", "-R", "cat /uefi_boot_ok.txt", str(part2_path)], capture_output=True, text=True, check=False)
+    expected_proof = "UEFI_GPT_EXT2_PERSIST_OK hostname=lexell-uefi-appliance ip=10.0.2.15\n"
+    if dbg.returncode != 0 or expected_proof not in dbg.stdout:
+        raise RuntimeError(f"Missing persistent proof in GPT Partition 2 /uefi_boot_ok.txt (rc={dbg.returncode}):\n{dbg.stdout}\n{dbg.stderr}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 32 (Milestone P3): Pure-64-bit OVMF UEFI + GPT Part 2 ext2 (LBA {p2_first_lba}) + "
+        f"e2fsck -fn clean + DHCP + 2 UDP echoes + xHCI + MSI-X Core 1 (vfio_c1={vfio_c1}), live_pages={live_pages}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -3703,11 +4144,14 @@ def main() -> int:
         test_gate27_driver_m2(tmpdir, kbuild)
         test_gate28_driver_m3_e1000e(tmpdir, kbuild)
         test_gate29_driver_m4_xhci(tmpdir, kbuild)
+        test_gate30_grant_microbench(tmpdir, kbuild)
+        test_gate31_appliance_supervisor_dhcp(tmpdir, kbuild)
+        test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-29) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-32) PASSED!")
     return 0
 
 

@@ -194,6 +194,7 @@ ABI_SPECS = [
         "f_hotswapMappedPages": 236,
         "f_nvmeIrqs": 240,
         "f_vfioIrqPending": 254,
+        "f_vfioIrqs": 264,
     }),
     ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
         "f_sqTail": 0,
@@ -283,7 +284,7 @@ def verify_assembly_constants() -> None:
         "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192,
         "CL_HOTSWAP_SYSCALL_RIP": 200, "CL_HOTSWAP_TIMER_RIP": 208,
         "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
-        "CL_NVME_IRQS": 240, "CL_VFIO_IRQ_PENDING": 254,
+        "CL_NVME_IRQS": 240, "CL_VFIO_IRQ_PENDING": 254, "CL_VFIO_IRQS": 264,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,

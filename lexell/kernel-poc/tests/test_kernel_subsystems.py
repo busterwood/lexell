@@ -36,6 +36,8 @@ import "./fb"
 import "./uaccess"
 import "./iommu"
 import "./vfio"
+import "./acpi"
+import "./ext2"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1519,6 +1521,100 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 16 {
+        // Gate 31 (P2): AMD-Vi IVRS discovery (parseIvrs + valid checksum + formatProcAcpi) & VFIO bindIrq affinity check
+        var ivrs: [72]byte = [0; 72]
+        copyLit(mut &ivrs, 0, "IVRS")
+        ring.putU32LE(mut &ivrs, 4, 72)
+        ivrs[8] = 2 // Revision
+        // IVHD block at +48: type=0x10, flags=0, length=24, mmioBase at +8 = 0xfeb80000
+        ivrs[48] = 0x10
+        ring.putU16LE(mut &ivrs, 50, 24)
+        ring.putU64LE(mut &ivrs, 56, 0xfeb8_0000)
+        // Compute valid ACPI checksum at byte +9
+        var sum: u32 = 0
+        for i in 0..72 {
+            sum = sum +% u32(ivrs[i])
+        }
+        ivrs[9] = byte((256 - (sum & 0xff)) & 0xff)
+        var verSum: u32 = 0
+        for i in 0..72 {
+            verSum = verSum +% u32(ivrs[i])
+        }
+        if (verSum & 0xff) != 0 { return 1601 }
+
+        var ac = acpi.AcpiInfo.empty()
+        acpi.parseIvrs(mut &ac, &ivrs)
+        if !ac.ivrsFound || ac.ivhdCount != 1 || ac.ivhdPhys[0] != 0xfeb8_0000 {
+            return 1602
+        }
+
+        var procBuf: [384]byte = [0; 384]
+        let plen = ac.formatProcAcpi(0, 0, 0, 0, 5, 2, 3, 0x0007_0406_0007_0406, mut &procBuf)
+        if plen <= 0 { return 1603 }
+        var hasIvrs = false
+        var hasVfio = false
+        for i in 0..(plen - 20) {
+            if uaccess.bytesEqStr(&procBuf[i..(i + 21)], "ivrs=1 ivrs0=0xfeb800") {
+                hasIvrs = true
+            }
+            if uaccess.bytesEqStr(&procBuf[i..(i + 31)], "vfio_irqs=5 vfio_c0=2 vfio_c1=3") {
+                hasVfio = true
+            }
+        }
+        if !hasIvrs || !hasVfio { return 1604 }
+
+        // Check bindIrq rejects targetCore >= cpuCount with -EINVAL (-22)
+        core0.vfio.initEmpty()
+        core0.vfio.cpuCount = 2
+        core0.vfio.devs[0].inUse = true
+        core0.vfio.devs[0].ownerTcbIdx = 0
+        core0.vfio.devs[0].generation = 1
+        core0.vfio.devs[0].hasMsix = true
+        core0.vfio.devs[0].msixCapOff = 0x50
+        let badRes = core0.vfio.bindIrq(mut &core0.pool, pm, mut &ac, KERNEL_CR3_PHYS, pm.hhdmBase, 0, 0x0001_0000, (u64(2) << 16), 0x1234)
+        core0.vfio.initEmpty()
+        if badRes != -22 { return 1605 }
+        return 0
+    }
+
+    if step == 17 {
+        let p0 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1701 } }
+        let p1 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1702 } }
+        initQueueDescriptors(pm, p0)
+        core0.blkQueue.initFromHandoff(p0, p1, db0Va, 0)
+        rep[REPORT_VQ0_P0] = p0
+        rep[REPORT_VQ0_P1] = p1
+        return 0
+    }
+
+    if step == 18 {
+        if !core0.ext2.tryMount(mut &core0.pool, mut &core0.blkQueue, pm) { return 1801 }
+        if !core0.ext2.mounted || core0.ext2.partStartSector != 16 { return 1802 }
+        let ino = core0.ext2.lookupPath(mut &core0.blkQueue, pm, "gpt_ok.txt".bytes())
+        if ino != 11 { return 1803 }
+        var rbuf: [32]byte = [0; 32]
+        let rlen = core0.ext2.readFile(mut &core0.blkQueue, pm, ino, 0, mut &rbuf[0..14])
+        if rlen != 14 || !uaccess.bytesEqStr(&rbuf[0..14], "GPT_PART2_OK!\\n") { return 1804 }
+
+        let nIno = core0.ext2.createFile(mut &core0.blkQueue, pm, "p3.txt".bytes(), 0x1a4)
+        if nIno == 0 { return 1805 }
+        var wbuf: [12]byte = [0; 12]
+        copyLit(mut &wbuf, 0, "WRITE_PART2\\n")
+        if core0.ext2.writeFile(mut &core0.blkQueue, pm, nIno, 0, &wbuf) != 12 { return 1806 }
+        var rbuf2: [16]byte = [0; 16]
+        if core0.ext2.readFile(mut &core0.blkQueue, pm, nIno, 0, mut &rbuf2[0..12]) != 12 { return 1807 }
+        if !uaccess.bytesEqStr(&rbuf2[0..12], "WRITE_PART2\\n") { return 1808 }
+
+        core0.pool.freeFrame(pm, core0.ext2.scratchPhys)
+        core0.pool.freeFrame(pm, core0.ext2.scratch2Phys)
+        core0.ext2.mounted = false
+        core0.pool.freeFrame(pm, core0.blkQueue.page0Phys)
+        core0.pool.freeFrame(pm, core0.blkQueue.page1Phys)
+        core0.blkQueue.ready = false
+        return 0
+    }
+
     return 999
 }
 """
@@ -1526,6 +1622,7 @@ pub fn bspMain(
 HOST_C_DRIVER = """\
 #include <assert.h>
 #include <elf.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1592,6 +1689,56 @@ static struct __CORE_TYPE__ g_core0;
 static struct __CORE_TYPE__ g_core1;
 static struct __RING_TYPE__ g_ring0to1;
 static struct __RING_TYPE__ g_ring1to0;
+
+struct GptBlkWorkerArg {
+    uint8_t *ram;
+    uint64_t p0;
+    uint64_t p1;
+    uint8_t *disk;
+    size_t disk_bytes;
+    volatile int stop;
+};
+
+static void *gpt_blk_worker(void *arg_p) {
+    struct GptBlkWorkerArg *w = (struct GptBlkWorkerArg *)arg_p;
+    uint16_t last_avail = 0;
+    const volatile uint16_t *avail_hdr = (const volatile uint16_t *)(w->ram + w->p0 + 2048);
+    const uint16_t *avail_ring = (const uint16_t *)(w->ram + w->p0 + 2052);
+    const struct { uint64_t addr; uint32_t len; uint16_t flags; uint16_t next; } *descs =
+        (const void *)(w->ram + w->p0);
+    const struct { uint32_t type; uint32_t res; uint64_t sector; } *hdrs =
+        (const void *)(w->ram + w->p0 + 2560);
+    uint8_t *status = w->ram + w->p0 + 3072;
+    volatile uint16_t *used_hdr = (volatile uint16_t *)(w->ram + w->p1);
+    uint32_t *used_ring = (uint32_t *)(w->ram + w->p1 + 4);
+
+    while (!__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) {
+        uint16_t aidx = __atomic_load_n(&avail_hdr[1], __ATOMIC_ACQUIRE);
+        if (last_avail == aidx) {
+            usleep(50);
+            continue;
+        }
+        uint16_t head = avail_ring[last_avail & 255u];
+        uint16_t slot = head / 3u;
+        uint64_t byte_off = hdrs[slot].sector * 512ULL;
+        uint8_t *dma_ptr = w->ram + descs[head + 1].addr;
+        if (byte_off + 4096ULL <= w->disk_bytes) {
+            if (hdrs[slot].type == 1u) {
+                memcpy(w->disk + byte_off, dma_ptr, 4096);
+            } else {
+                memcpy(dma_ptr, w->disk + byte_off, 4096);
+            }
+            status[slot] = 0;
+        } else {
+            status[slot] = 1;
+        }
+        used_ring[(last_avail & 255u) * 2u + 0u] = head;
+        used_ring[(last_avail & 255u) * 2u + 1u] = 4096u;
+        last_avail++;
+        __atomic_store_n(&used_hdr[1], last_avail, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
 
 static uint64_t host_walk_user_page(const uint8_t *ram, uint64_t cr3, uint64_t va, uint64_t *out_pte) {
     uint64_t pml4_idx = (va >> 39) & 511u;
@@ -1840,6 +1987,104 @@ int main(int argc, char **argv) {
     if (rc != 0) { fprintf(stderr, "Step 15 failed rc=%d\\n", rc); return 1; }
     printf("PASS Driver M2 IOMMU+VFIO: 3/4-level SLPT map/unmap/free zero-leak + revokeDmaFrameIfOwned\\n");
 
+    /* ---- Step 16: Gate 31 (P2) AMD-Vi IVRS discovery & /proc/acpi + VFIO targetCore validation ---- */
+    rc = bspMain(16, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 16 failed rc=%d\\n", rc); return 1; }
+    printf("PASS P2 Gate 31 Host: IVRS parseIvrs (ivrs=1 ivrs0=0xfeb80000) + vfio_irqs/c0/c1 + bindIrq targetCore validation\\n");
+
+    /* ---- Step 17 & 18: Gate 32 (P3) CoreExt2 GPT Partition 2 discovery + read/write ---- */
+    rc = bspMain(17, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 17 failed rc=%d\\n", rc); return 1; }
+    {
+        size_t disk_sz = 128u * 1024u;
+        uint8_t *gpt_disk = (uint8_t *)calloc(1, disk_sz);
+        assert(gpt_disk != NULL);
+        /* GPT header at LBA 1 (offset 512) */
+        memcpy(gpt_disk + 512, "EFI PART", 8);
+        *(uint64_t *)(gpt_disk + 512 + 72) = 2ULL;   /* partEntryLba */
+        *(uint32_t *)(gpt_disk + 512 + 80) = 4U;     /* numEntries */
+        *(uint32_t *)(gpt_disk + 512 + 84) = 128U;   /* entrySize */
+        /* Entry 0 (ESP at LBA 8) */
+        const uint8_t esp_guid[16] = { 0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b };
+        memcpy(gpt_disk + 1024, esp_guid, 16);
+        *(uint64_t *)(gpt_disk + 1024 + 32) = 8ULL;
+        *(uint64_t *)(gpt_disk + 1024 + 40) = 15ULL;
+        /* Entry 1 (Linux Filesystem GUID at LBA 16 -> byte 8192) */
+        const uint8_t lnx_guid[16] = { 0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4 };
+        memcpy(gpt_disk + 1024 + 128, lnx_guid, 16);
+        *(uint64_t *)(gpt_disk + 1024 + 128 + 32) = 16ULL;
+        *(uint64_t *)(gpt_disk + 1024 + 128 + 40) = 127ULL;
+
+        size_t p2 = 16u * 512u;
+        /* Ext2 superblock at p2 + 1024 */
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 0)  = 16U;
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 4)  = 16U;
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 12) = 9U;
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 16) = 5U;
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 24) = 2U; /* 4 KiB blocks */
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 32) = 16U;
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 40) = 16U;
+        *(uint16_t *)(gpt_disk + p2 + 1024 + 56) = 0xef53U;
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 76) = 1U;
+        *(uint32_t *)(gpt_disk + p2 + 1024 + 84) = 11U;
+        *(uint16_t *)(gpt_disk + p2 + 1024 + 88) = 128U;
+        /* BG0 descriptor at p2 + 4096 */
+        *(uint32_t *)(gpt_disk + p2 + 4096 + 0)  = 2U;
+        *(uint32_t *)(gpt_disk + p2 + 4096 + 4)  = 3U;
+        *(uint32_t *)(gpt_disk + p2 + 4096 + 8)  = 4U;
+        *(uint16_t *)(gpt_disk + p2 + 4096 + 12) = 9U;
+        *(uint16_t *)(gpt_disk + p2 + 4096 + 14) = 5U;
+        *(uint16_t *)(gpt_disk + p2 + 4096 + 16) = 1U;
+        /* Block & inode bitmaps */
+        gpt_disk[p2 + 2u * 4096u] = 0x7fU;
+        gpt_disk[p2 + 3u * 4096u] = 0xffU;
+        gpt_disk[p2 + 3u * 4096u + 1u] = 0x07U;
+        /* Inode 2 (root dir) & Inode 11 (gpt_ok.txt) in block 4 */
+        size_t itbl = p2 + 4u * 4096u;
+        *(uint16_t *)(gpt_disk + itbl + 128 + 0)  = 0x41edU;
+        *(uint32_t *)(gpt_disk + itbl + 128 + 4)  = 4096U;
+        *(uint16_t *)(gpt_disk + itbl + 128 + 26) = 2U;
+        *(uint32_t *)(gpt_disk + itbl + 128 + 28) = 8U;
+        *(uint32_t *)(gpt_disk + itbl + 128 + 40) = 5U;
+        *(uint16_t *)(gpt_disk + itbl + 10u * 128u + 0)  = 0x81a4U;
+        *(uint32_t *)(gpt_disk + itbl + 10u * 128u + 4)  = 14U;
+        *(uint16_t *)(gpt_disk + itbl + 10u * 128u + 26) = 1U;
+        *(uint32_t *)(gpt_disk + itbl + 10u * 128u + 28) = 8U;
+        *(uint32_t *)(gpt_disk + itbl + 10u * 128u + 40) = 6U;
+        /* Root dir block 5 */
+        size_t rdir = p2 + 5u * 4096u;
+        *(uint32_t *)(gpt_disk + rdir + 0) = 2U; *(uint16_t *)(gpt_disk + rdir + 4) = 12U;
+        gpt_disk[rdir + 6] = 1; gpt_disk[rdir + 7] = 2; gpt_disk[rdir + 8] = '.';
+        *(uint32_t *)(gpt_disk + rdir + 12) = 2U; *(uint16_t *)(gpt_disk + rdir + 16) = 12U;
+        gpt_disk[rdir + 18] = 2; gpt_disk[rdir + 19] = 2; gpt_disk[rdir + 20] = '.'; gpt_disk[rdir + 21] = '.';
+        *(uint32_t *)(gpt_disk + rdir + 24) = 11U; *(uint16_t *)(gpt_disk + rdir + 28) = 4072U;
+        gpt_disk[rdir + 30] = 10; gpt_disk[rdir + 31] = 1; memcpy(gpt_disk + rdir + 32, "gpt_ok.txt", 10);
+        memcpy(gpt_disk + p2 + 6u * 4096u, "GPT_PART2_OK!\\n", 14);
+
+        struct GptBlkWorkerArg w = { ram, rep[5], rep[6], gpt_disk, disk_sz, 0 };
+        pthread_t thr;
+        assert(pthread_create(&thr, NULL, gpt_blk_worker, &w) == 0);
+        rc = bspMain(18, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                     hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                     (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+        __atomic_store_n(&w.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(thr, NULL);
+        if (rc != 0) { fprintf(stderr, "Step 18 failed rc=%d\\n", rc); return 1; }
+        /* Verify partition 1 (LBA 8..15) untouched and write landed inside partition 2 */
+        for (size_t z = 0; z < 8u * 512u; z++) { assert(gpt_disk[8u * 512u + z] == 0); }
+        int found_write = 0;
+        for (size_t off = p2; off + 12 <= disk_sz; off++) {
+            if (memcmp(gpt_disk + off, "WRITE_PART2\\n", 12) == 0) { found_write = 1; break; }
+        }
+        assert(found_write == 1);
+        free(gpt_disk);
+    }
+    printf("PASS P3 Gate 32 Host: CoreExt2 GPT Partition 2 discovery (LBA 16) + read/write isolation\\n");
+
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
     fflush(stderr);
@@ -1961,7 +2206,7 @@ def main() -> int:
         host_bin = tmpdir / "subsys_host"
         cc_res = subprocess.run(
             [CC, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Wno-unused-function",
-             str(combined_c), "-o", str(host_bin)],
+             str(combined_c), "-lpthread", "-o", str(host_bin)],
             capture_output=True, text=True, check=False,
         )
         if cc_res.returncode != 0:
