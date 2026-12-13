@@ -39,18 +39,26 @@ Every item below is tested automatically on live QEMU/KVM on every build:
 
 | Workload | Binary Type | What It Exercises |
 |---|---|---|
+| **Arch Linux `/usr/bin/bash`** | Unmodified dynamic `glibc` ELF | Loops, arithmetic, subshells, COW `fork()` + `execve` pipelines with `/bin/wc -l` |
+| **Arch Linux `/usr/bin/python3`** | Unmodified dynamic `glibc` ELF (`Python 3.14.10` + `libpython3.14.so.1.0`) | `import json, math, os`, reading/writing persistent `ext2` `/mnt/py_out.json` |
+| **Arch Linux `/usr/bin/curl`** | Unmodified dynamic `glibc` ELF (**27 `.so` libs**, `libcurl` + `OpenSSL`) | Multi-segment 8 KiB HTTP download over `virtio-net-pci` MSI-X RX IRQs & dynamic TCP windowing (**23 ms**) |
 | **Arch Linux `/usr/bin/lua`** | Unmodified dynamic `glibc` ELF (`ld-linux-x86-64.so.2`, `libc.so.6`, `libm.so.6`) | `PT_INTERP`, file-backed `mmap`, `MAP_FIXED` `.bss`, SSE/AVX math |
 | **Arch Linux `/usr/bin/sqlite3`** | Unmodified dynamic `glibc` ELF (6 `.so` dependencies) | Real SQLite DB creation, `INSERT`/`SELECT`/`SUM` on `e2fsck`-clean persistent `ext2` |
 | **Dynamic `musl` + `dlopen`** | Dynamically linked `musl` + custom `.so` (`ld-musl-x86_64.so.1`) | Runtime shared library loading, `statx`, `sched_getaffinity`, `sysinfo` |
-| **Self-hosted `/bin/lxlc`** | Static `musl` Lexell compiler | Compiles `.lxl` + stdlib into a 27 KiB native ELF64 binary in **27 ms inside LexellKernel**, then executes it |
-| **Multi-core `pthreads`** | Unmodified static `musl` C | 6 threads across 4 vCPUs, `pthread_mutex`/`pthread_cond` (`futex`), targeted TLB shootdowns |
-| **Live TCP / HTTP & `epoll`** | Unmodified static `musl` C | Inbound HTTP server, outbound `connect()` to host, `epoll_wait`, `eventfd2`, loopback TCP/UDP, `AF_UNIX` `socketpair` |
-| **Interactive POSIX shell** | Static `musl` `mini_sh` + `ls`/`cat`/`wc` | COM1 TTY line discipline, `fork`/`execve`/`wait4`, pipes, `/proc/ffdc` |
-| **Native Lexell apps** | `lxlc --native` ELF64 | Recursive quicksort, SHA-256, `/tmp`, persistent `ext2`, `/proc/ffdc` |
+| **Self-hosted `/bin/lxlc` + GNU `as`/`ld`** | Static `musl` + unmodified dynamic `glibc` | Compiles, assembles, links, and **live hot-swaps LexellKernel inside itself** in **225 ms total** |
+| **8-core `pthreads` & PCIe NVMe** | Unmodified static `musl` C | 12 threads across 8 dynamic vCPUs (O(1) futex, TLB shootdowns), `/dev/nvme0n1` 4 KiB I/O, 1280×800×32 framebuffer |
+| **Live TCP / HTTP & `epoll`** | Unmodified static `musl` C | 50/50 zero-drop HTTP hot-swap, outbound `connect()`, `epoll_wait`, `eventfd2`, loopback TCP/UDP, `AF_UNIX` |
+| **Native Lexell apps** | `lxlc --native` ELF64 | Recursive quicksort, SHA-256, `/tmp`, persistent `ext2`, `/proc/ffdc`, zero-syscall LexRing |
 
 ---
 
-## Built without `gcc` — and mathematically stack-checked
+## Built without `gcc` — and self-compiling inside itself
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-selfhost-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-selfhost-light.svg">
+  <img alt="In-guest self-compiling and live self-hot-swapping pipeline: /bin/lxlc 198 ms, GNU as 14 ms, GNU ld 12 ms, SYS_LEXELL_KEXEC_CORE 1 ms for 225 ms total with zero GCC and zero reboot" src="../../docs/charts/lexkernel-selfhost-light.svg">
+</picture>
 
 Unlike C kernels where stack overflow and recursion bugs are caught only when a production server crashes, LexKernel's `--kernel` compiler target ([COMPILER_KERNEL_SPEC.md](COMPILER_KERNEL_SPEC.md)) enforces safety at compile time:
 

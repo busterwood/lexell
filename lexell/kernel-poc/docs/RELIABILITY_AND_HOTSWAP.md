@@ -4,6 +4,12 @@
 
 Most modern server stacks treat operating system crashes and kernel upgrades as unavoidable facts of life — compensating with load balancers, redundant clusters, and rolling reboots. LexKernel borrows three battle-tested ideas from IBM z/OS and Tandem NonStop so individual servers stay up through both **software faults** and **kernel upgrades**.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-frr-hotswap-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-frr-hotswap-light.svg">
+  <img alt="Visual diagram showing how LexKernel's single empty 16 KiB stack per core unlocks both FRR stack-unwind fault recovery and zero-reboot top-of-loop live kernel hot-swap" src="../../docs/charts/lexkernel-frr-hotswap-light.svg">
+</picture>
+
 ---
 
 ## 1. Functional Recovery (FRR) & First-Failure Data Capture (FFDC)
