@@ -38,6 +38,7 @@ pub const GRANT_MODE_MOVE: u32      = 1
 
 pub const SQE_F_IO_LINK: u32       = 1 << 0
 pub const SQE_F_PASS_LEN: u32      = 1 << 1
+pub const SQE_F_GRANT_VFIO_DMA: u32 = 1 << 2
 pub const LXL_CQE_F_IRQ: u32       = 1 << 0
 pub const EBADMSG_ERR: i32         = -74
 
@@ -98,6 +99,7 @@ pub type AttachedNativeRing = value record {
     pub pendingMoveEnclave: wlm.EnclaveTag
     pub pendingMovePhys: u64
     pub pendingMoveCoro: u64
+    pub pendingVfioGrant: bool
 }
 
 pub fn (nr: mut &AttachedNativeRing) reset() {
@@ -114,6 +116,7 @@ pub fn (nr: mut &AttachedNativeRing) reset() {
     nr.netRecvCoroPtr = 0
     nr.deferGrantMove = false
     nr.pendingMoveActive = false
+    nr.pendingVfioGrant = false
 }
 
 pub fn crc32cBytes(data: &[byte]): u32 {
@@ -201,7 +204,8 @@ pub fn setupRingsForTask(
         pendingMoveSeq: 0,
         pendingMoveEnclave: wlm.EnclaveTag.defaultInteractive(),
         pendingMovePhys: 0,
-        pendingMoveCoro: 0
+        pendingMoveCoro: 0,
+        pendingVfioGrant: false
     })
 }
 
@@ -413,13 +417,19 @@ fn drainNativeSqInner(
         } else if e.opcode == LXL_OP_GRANT_PAGES {
             let mode = u32((e.sectorOrArg >> 32) & 0xffff_ffff)
             let grantSeq = u32(e.sectorOrArg & 0xffff_ffff)
+            let isVfioDma = (e.flags & SQE_F_GRANT_VFIO_DMA) != 0
             let pageCount = e.byteLen >> 12
-            let validGrant = (e.arenaOffset & 0xfff) == 0 &&
+            let validGrant = if isVfioDma {
+                (e.arenaOffset & 0xfff) == 0 && e.byteLen == 4096 &&
+                mode <= GRANT_MODE_MOVE && nr.ownerCr3 != 0 && nr.deferGrantMove
+            } else {
+                (e.arenaOffset & 0xfff) == 0 &&
                 (e.byteLen & 0xfff) == 0 &&
                 pageCount >= 1 && pageCount <= MAX_GRANT_PAGES &&
                 (u64(e.arenaOffset) + u64(e.byteLen)) <= u64(ARENA_BYTES) &&
                 mode <= GRANT_MODE_MOVE &&
                 nr.ownerCr3 != 0
+            }
             if !validGrant {
                 if postNativeCq(nr, pm, e.coroPtr, -22) {
                     wakeOwner = true
@@ -431,6 +441,16 @@ fn drainNativeSqInner(
                     nr.lastChainLen = 0
                 }
             } else if !txPeer.canPush() {
+                break
+            } else if isVfioDma {
+                nr.pendingVfioGrant   = true
+                nr.pendingMovePages   = mode
+                nr.pendingMoveOffset  = e.arenaOffset
+                nr.pendingMoveSeq     = grantSeq
+                nr.pendingMoveEnclave = effEnclave
+                nr.pendingMoveCoro    = e.coroPtr
+                head = head +% 1
+                nr.lastChainLen = 0
                 break
             } else {
                 let physBase = nr.arenaPhysBase + u64(e.arenaOffset)
@@ -630,9 +650,43 @@ pub fn drainNativeSqWithIommu(
     var wake = false
     nr.deferGrantMove    = true
     nr.pendingMoveActive = false
+    nr.pendingVfioGrant  = false
     while true {
         if drainNativeSqInner(nr, vq, txPeer, pm, ownerEnclave, coreNet, fdSockMap) {
             wake = true
+        }
+        if nr.pendingVfioGrant {
+            nr.pendingVfioGrant = false
+            var vVa: u64 = 0
+            let phys = vfio.resolveDmaPagePhys(vf, nr.ownerTcbIdx, nr.pendingMoveOffset, mut &vVa)
+            if phys == 0 {
+                if postNativeCq(nr, pm, nr.pendingMoveCoro, -22) {
+                    wake = true
+                }
+            } else {
+                let mode = nr.pendingMovePages
+                if mode == GRANT_MODE_SHARE_RO {
+                    let _ = vm.setUserPageFlags(pm, nr.ownerCr3, vVa, phys, vm.PTE_NX)
+                } else {
+                    let _ = vm.detachUserPage(pm, nr.ownerCr3, vVa)
+                    vfio.revokeDmaFrameIfOwned(vf, iom, pm, nr.ownerTcbIdx, phys)
+                }
+                if arch.readCr3() == nr.ownerCr3 {
+                    arch.writeCr3(nr.ownerCr3)
+                }
+                let cmd = ring.GrantPagesCmd{
+                    physBase: phys,
+                    pageCount: 1,
+                    mode: mode,
+                    grantSeq: nr.pendingMoveSeq,
+                    arenaOffset: nr.pendingMoveOffset,
+                    coroPtr: nr.pendingMoveCoro,
+                    senderCore: 0,
+                    ownerTcbIdx: nr.ownerTcbIdx
+                }
+                let _ = txPeer.tryPush(ring.KernelMsg.grantPages(0, cmd, nr.pendingMoveEnclave))
+            }
+            continue
         }
         if !nr.pendingMoveActive {
             break
