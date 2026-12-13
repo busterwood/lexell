@@ -1,0 +1,1932 @@
+// taskman_linux: Live Linux telemetry collector and pure /proc + /sys parsers
+// for Taskman. Uses direct syscalls with reusable scratch buffers and caches
+// DRM fdinfo paths per (pid, startTime) so per-tick overhead stays low.
+
+import "collections"
+import "ffi"
+import "io"
+import "math"
+import "os"
+import "strings"
+import "time"
+import "../../lexell/cmd/htop_proc" as hp
+import "./htop_host"
+import "./taskman_types" as tt
+import "./taskman_state" as ts
+
+// ---------------------------------------------------------------- syscalls
+
+extern "c" fn sysOpen(path: &str, how: int): int as "lxl_open"
+extern "c" fn sysRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn sysClose(fd: i32): i32 as "close"
+extern "c" fn sysDirOpen(path: &str): int as "lxllib_dir_open"
+extern "c" fn sysDirRead(fd: int, buf: mut &[byte], n: int): int as "lxllib_dir_read"
+extern "c" fn sysStatInto(path: &str, follow: int, out: mut &[int]): int as "lxllib_stat_into"
+extern "c" fn sysReadlinkInto(path: &str, buf: mut &[byte], n: int): int as "lxllib_readlink_into"
+extern "c" fn sysConf(name: i32): int as "sysconf"
+extern "c" fn sysKill(pid: i32, sig: i32): i32 as "kill"
+extern "c" fn sysSetPriority(which: i32, who: i32, prio: i32): i32 as "setpriority"
+extern "c" fn sysStatvfs(path: &str, buf: mut &[byte]): i32 as "statvfs"
+extern "c" fn sysGetifaddrs(ifap: mut &ptr): i32 as "getifaddrs"
+extern "c" fn sysFreeifaddrs(ifa: ptr) as "freeifaddrs"
+extern "c" fn sysErrno(): int as "lxl_errno"
+
+const SC_CLK_TCK = 2
+const SC_PAGESIZE = 30
+const PRIO_PROCESS = 0
+
+// ---------------------------------------------------------------- pure parser output types
+
+pub type ParsedProcStat = record {
+    pub pid: int
+    pub comm: str
+    pub state: byte
+    pub ppid: int
+    pub flags: int
+    pub utime: int
+    pub stime: int
+    pub priority: int
+    pub nice: int
+    pub numThreads: int
+    pub startTime: int
+    pub virtKb: int
+    pub rssKb: int
+    pub lastCore: int
+    pub isKernelThread: bool
+}
+
+pub type PsiPair = value record {
+    pub someAvg10: float
+    pub fullAvg10: float
+}
+
+pub type IoPair = value record {
+    pub readBytes: int
+    pub writeBytes: int
+    pub hasIo: bool
+}
+
+pub type StatusExtra = value record {
+    pub vmSwapKb: int
+    pub ctxtSwitches: int
+    pub uid: int
+}
+
+pub type DrmFdinfo = value record {
+    pub isDrm: bool
+    pub clientId: int
+    pub vramKb: int
+    pub gttKb: int
+    pub engineNsSum: int
+}
+
+pub type RawDiskStat = record {
+    pub major: int
+    pub minor: int
+    pub name: str
+    pub reads: int
+    pub sectorsRead: int
+    pub readMs: int
+    pub writes: int
+    pub sectorsWritten: int
+    pub writeMs: int
+    pub inFlight: int
+    pub ioMs: int
+}
+
+pub type RawNetDev = record {
+    pub name: str
+    pub rxBytes: int
+    pub rxDrops: int
+    pub txBytes: int
+    pub txDrops: int
+}
+
+pub type RawNetWireless = record {
+    pub name: str
+    pub linkQuality: int
+    pub signalDbm: int
+}
+
+// ---------------------------------------------------------------- byte-level helpers
+
+fn isSpaceByte(b: byte): bool {
+    return b == byte(' ') || b == byte('\t') || b == byte('\n') || b == byte('\r')
+}
+
+fn skipWsBytes(b: &[byte], n: int, start: int): int {
+    var i = start
+    while i < n && isSpaceByte(b[i]) { i += 1 }
+    return i
+}
+
+fn tokenEndBytes(b: &[byte], n: int, start: int): int {
+    var i = start
+    while i < n && !isSpaceByte(b[i]) { i += 1 }
+    return i
+}
+
+fn parseIntSpan(b: &[byte], start: int, end: int, fallback: int): int {
+    if start >= end { return fallback }
+    var i = start
+    var neg = false
+    if b[i] == byte('-') {
+        neg = true
+        i += 1
+        if i >= end { return fallback }
+    } else if b[i] == byte('+') {
+        i += 1
+        if i >= end { return fallback }
+    }
+    var acc = 0
+    while i < end {
+        let ch = b[i]
+        if ch < byte('0') || ch > byte('9') { return fallback }
+        acc = acc * 10 + int(ch - byte('0'))
+        i += 1
+    }
+    return if neg { -acc } else { acc }
+}
+
+fn parseCmdlineBytes(raw: &[byte]): str {
+    var out = ""
+    var inArg = false
+    for i in 0..len(raw) {
+        let b = raw[i]
+        if b == 0 {
+            if inArg {
+                out.addByte(' ')
+                inArg = false
+            }
+        } else if b == '\n' || b == '\r' || b == '\t' {
+            out.addByte(' ')
+            inArg = true
+        } else {
+            out.addByte(b)
+            inArg = true
+        }
+    }
+    return strings.trimRight(&out)
+}
+
+fn isDigits(s: &str): bool {
+    if len(s) == 0 { return false }
+    for i in 0..len(s) {
+        if s[i] < '0' || s[i] > '9' { return false }
+    }
+    return true
+}
+
+fn parseFloatLoose(s: &str): float {
+    let t = strings.trimSuffix(&strings.trim(s), ".")
+    return math.parse(&t).unwrapOr(0.0f)
+}
+
+fn clampPct(v: float): float {
+    if v < 0.0f { return 0.0f }
+    if v > 100.0f { return 100.0f }
+    return v
+}
+
+// ---------------------------------------------------------------- pure pub parsers
+
+// Parses one /proc/[pid]/stat line, locating the LAST ')' to handle spaces/parens in comm.
+fn parseProcStatBytes(b: &[byte], pageSizeKb: int): Option[ParsedProcStat] {
+    let n = len(b)
+    var lp = -1
+    for i in 0..n {
+        if b[i] == byte('(') { lp = i; break }
+    }
+    if lp <= 0 { return None }
+    var rp = -1
+    var k = n - 1
+    while k > lp {
+        if b[k] == byte(')') { rp = k; break }
+        k -= 1
+    }
+    if rp <= lp || rp + 2 > n { return None }
+
+    let ps = skipWsBytes(b, lp, 0)
+    var pe = lp
+    while pe > ps && isSpaceByte(b[pe - 1]) { pe -= 1 }
+    let pid = parseIntSpan(b, ps, pe, -1)
+    if pid < 0 { return None }
+    let comm = strFromBytes(&b[lp + 1..rp])
+
+    var pos = rp + 1
+    var state = byte('?')
+    var ppid = 0
+    var flags = 0
+    var utime = 0
+    var stime = 0
+    var priority = 0
+    var nice = 0
+    var numThreads = 1
+    var startTime = 0
+    var vsizeBytes = 0
+    var rssPages = 0
+    var lastCore = 0
+
+    // Fields after ')': idx 0 is field 3 (state), idx 19 is field 22 (starttime), idx 36 is field 39 (processor).
+    for idx in 0..37 {
+        pos = skipWsBytes(b, n, pos)
+        if pos >= n {
+            if idx <= 19 { return None }
+            break
+        }
+        let end = tokenEndBytes(b, n, pos)
+        if idx == 0 { state = b[pos] }
+        else if idx == 1 { ppid = parseIntSpan(b, pos, end, 0) }
+        else if idx == 6 { flags = parseIntSpan(b, pos, end, 0) }
+        else if idx == 11 { utime = parseIntSpan(b, pos, end, 0) }
+        else if idx == 12 { stime = parseIntSpan(b, pos, end, 0) }
+        else if idx == 15 { priority = parseIntSpan(b, pos, end, 0) }
+        else if idx == 16 { nice = parseIntSpan(b, pos, end, 0) }
+        else if idx == 17 { numThreads = parseIntSpan(b, pos, end, 1) }
+        else if idx == 19 { startTime = parseIntSpan(b, pos, end, 0) }
+        else if idx == 20 { vsizeBytes = parseIntSpan(b, pos, end, 0) }
+        else if idx == 21 { rssPages = parseIntSpan(b, pos, end, 0) }
+        else if idx == 36 { lastCore = parseIntSpan(b, pos, end, 0) }
+        pos = end
+    }
+
+    let isKthread = (flags & hp.PF_KTHREAD) != 0 || pid == 2 || ppid == 2
+    return Some(ParsedProcStat{
+        pid: pid,
+        comm: comm,
+        state: state,
+        ppid: ppid,
+        flags: flags,
+        utime: utime,
+        stime: stime,
+        priority: priority,
+        nice: nice,
+        numThreads: numThreads,
+        startTime: startTime,
+        virtKb: vsizeBytes / 1024,
+        rssKb: rssPages * pageSizeKb,
+        lastCore: lastCore,
+        isKernelThread: isKthread,
+    })
+}
+
+pub fn parseProcStatLine(line: &str): Option[ParsedProcStat] {
+    let bs = strToBytes(line)
+    return parseProcStatBytes(&bs, 4)
+}
+
+pub fn parseMemInfo(text: &str, zramStatText: &str): tt.MemSample {
+    var m = tt.MemSample{
+        totalKb: 0,
+        availableKb: 0,
+        freeKb: 0,
+        usedKb: 0,
+        buffersKb: 0,
+        cachedKb: 0,
+        dirtyKb: 0,
+        slabReclaimKb: 0,
+        slabUnreclaimKb: 0,
+        committedKb: 0,
+        commitLimitKb: 0,
+        swapTotalKb: 0,
+        swapUsedKb: 0,
+        zramOrigKb: 0,
+        zramComprKb: 0,
+    }
+    var swapFreeKb = 0
+
+    for line in strings.lines(text) {
+        let colon = strings.indexOfByte(line, ':', 0)
+        if colon <= 0 { continue }
+        let key = line[0..colon]
+        let rest = strings.trimLeft(line[colon + 1..])
+        var it = strings.fieldsIter(rest)
+        let val = match it.next() {
+            Some(s) { strings.parseIntOpt(s).unwrapOr(0) }
+            None { 0 }
+        }
+        match key {
+            "MemTotal" { m.totalKb = val }
+            "MemFree" { m.freeKb = val }
+            "MemAvailable" { m.availableKb = val }
+            "Buffers" { m.buffersKb = val }
+            "Cached" { m.cachedKb = val }
+            "Dirty" { m.dirtyKb = val }
+            "SReclaimable" { m.slabReclaimKb = val }
+            "SUnreclaim" { m.slabUnreclaimKb = val }
+            "Committed_AS" { m.committedKb = val }
+            "CommitLimit" { m.commitLimitKb = val }
+            "SwapTotal" { m.swapTotalKb = val }
+            "SwapFree" { swapFreeKb = val }
+            else {}
+        }
+    }
+
+    m.usedKb = if m.totalKb > m.availableKb { m.totalKb - m.availableKb } else { 0 }
+    m.swapUsedKb = if m.swapTotalKb > swapFreeKb { m.swapTotalKb - swapFreeKb } else { 0 }
+
+    if len(zramStatText) > 0 {
+        let fs = strings.fields(zramStatText)
+        if len(fs) >= 2 {
+            m.zramOrigKb = strings.parseIntOpt(fs[0]).unwrapOr(0) / 1024
+            m.zramComprKb = strings.parseIntOpt(fs[1]).unwrapOr(0) / 1024
+        }
+    }
+    return m
+}
+
+pub fn parsePsiText(text: &str): PsiPair {
+    var some10 = 0.0f
+    var full10 = 0.0f
+    for line in strings.lines(text) {
+        let fs = strings.fields(line)
+        if len(fs) < 2 { continue }
+        let kind = fs[0]
+        if kind != "some" && kind != "full" { continue }
+        for i in 1..len(fs) {
+            if strings.startsWith(fs[i], "avg10=") {
+                let v = math.parse(fs[i][6..]).unwrapOr(0.0f)
+                if kind == "some" { some10 = v }
+                else { full10 = v }
+                break
+            }
+        }
+    }
+    return PsiPair{someAvg10: some10, fullAvg10: full10}
+}
+
+pub fn parseProcIo(text: &str): IoPair {
+    var readB = 0
+    var writeB = 0
+    var sawRead = false
+    var sawWrite = false
+    for line in strings.lines(text) {
+        match strings.cut(line, ":") {
+            Some(kv) {
+                let key = strings.trim(kv.before)
+                let valStr = strings.trim(kv.after)
+                if key == "read_bytes" {
+                    readB = strings.parseIntOpt(&valStr).unwrapOr(0)
+                    sawRead = true
+                } else if key == "write_bytes" {
+                    writeB = strings.parseIntOpt(&valStr).unwrapOr(0)
+                    sawWrite = true
+                }
+            }
+            None {}
+        }
+    }
+    return IoPair{readBytes: readB, writeBytes: writeB, hasIo: sawRead || sawWrite}
+}
+
+pub fn parseProcStatusExtra(text: &str): StatusExtra {
+    var swapKb = 0
+    var vol = 0
+    var nonvol = 0
+    var uid = -1
+    for line in strings.lines(text) {
+        match strings.cut(line, ":") {
+            Some(kv) {
+                let key = kv.before
+                if key == "VmSwap" || key == "voluntary_ctxt_switches" || key == "nonvoluntary_ctxt_switches" || key == "Uid" {
+                    var it = strings.fieldsIter(kv.after)
+                    let val = match it.next() {
+                        Some(tok) { strings.parseIntOpt(tok).unwrapOr(0) }
+                        None { -1 }
+                    }
+                    if key == "VmSwap" && val >= 0 { swapKb = val }
+                    else if key == "voluntary_ctxt_switches" && val >= 0 { vol = val }
+                    else if key == "nonvoluntary_ctxt_switches" && val >= 0 { nonvol = val }
+                    else if key == "Uid" && val >= 0 { uid = val }
+                }
+            }
+            None {}
+        }
+    }
+    return StatusExtra{vmSwapKb: swapKb, ctxtSwitches: vol + nonvol, uid: uid}
+}
+
+fn parseDrmSizeKb(raw: &str): int {
+    let fs = strings.fields(raw)
+    if len(fs) == 0 { return 0 }
+    let n = strings.parseIntOpt(fs[0]).unwrapOr(0)
+    if n <= 0 { return 0 }
+    if len(fs) >= 2 {
+        let u = strings.toLowerAscii(fs[1])
+        if u == "kib" || u == "kb" { return n }
+        if u == "mib" || u == "mb" { return n * 1024 }
+        if u == "gib" || u == "gb" { return n * 1024 * 1024 }
+        if u == "b" || u == "bytes" { return n / 1024 }
+    }
+    return n / 1024
+}
+
+fn parseDrmTimeNs(raw: &str): int {
+    let fs = strings.fields(raw)
+    if len(fs) == 0 { return 0 }
+    let n = strings.parseIntOpt(fs[0]).unwrapOr(0)
+    if n <= 0 { return 0 }
+    if len(fs) >= 2 {
+        let u = strings.toLowerAscii(fs[1])
+        if u == "ns" { return n }
+        if u == "us" { return n * 1000 }
+        if u == "ms" { return n * 1000000 }
+        if u == "s" { return n * 1000000000 }
+    }
+    return n
+}
+
+pub fn parseDrmFdinfo(text: &str): DrmFdinfo {
+    var isDrm = false
+    var clientId = -1
+    var residentVramKb = -1
+    var legacyVramKb = -1
+    var residentGttKb = -1
+    var legacyGttKb = -1
+    var engineNsSum = 0
+
+    for line in strings.lines(text) {
+        match strings.cut(line, ":") {
+            Some(kv) {
+                let key = strings.trim(kv.before)
+                let val = kv.after
+                if key == "drm-driver" {
+                    if len(strings.trim(val)) > 0 { isDrm = true }
+                } else if key == "drm-client-id" {
+                    clientId = strings.parseIntOpt(&strings.trim(val)).unwrapOr(-1)
+                } else if key == "drm-resident-vram" {
+                    residentVramKb = parseDrmSizeKb(val)
+                } else if key == "drm-memory-vram" {
+                    legacyVramKb = parseDrmSizeKb(val)
+                } else if key == "drm-resident-gtt" {
+                    residentGttKb = parseDrmSizeKb(val)
+                } else if key == "drm-memory-gtt" {
+                    legacyGttKb = parseDrmSizeKb(val)
+                } else if strings.startsWith(key, "drm-engine-") {
+                    engineNsSum += parseDrmTimeNs(val)
+                }
+            }
+            None {}
+        }
+    }
+
+    let vramKb = if residentVramKb >= 0 { residentVramKb } else if legacyVramKb >= 0 { legacyVramKb } else { 0 }
+    let gttKb = if residentGttKb >= 0 { residentGttKb } else if legacyGttKb >= 0 { legacyGttKb } else { 0 }
+    return DrmFdinfo{
+        isDrm: isDrm,
+        clientId: clientId,
+        vramKb: vramKb,
+        gttKb: gttKb,
+        engineNsSum: engineNsSum,
+    }
+}
+
+pub fn parseCgroupIoStat(text: &str): IoPair {
+    var physR = 0
+    var physW = 0
+    var hasPhys = false
+    var dmR = 0
+    var dmW = 0
+    var hasDm = false
+
+    for line in strings.lines(text) {
+        let fs = strings.fields(line)
+        if len(fs) < 2 { continue }
+        var isDm = false
+        match strings.cut(fs[0], ":") {
+            Some(majMin) {
+                let maj = strings.parseIntOpt(majMin.before).unwrapOr(-1)
+                if maj < 0 { continue }
+                if maj == 253 { isDm = true }
+            }
+            None { continue }
+        }
+        var lineR = 0
+        var lineW = 0
+        var gotField = false
+        for i in 1..len(fs) {
+            if strings.startsWith(fs[i], "rbytes=") {
+                lineR = strings.parseIntOpt(fs[i][7..]).unwrapOr(0)
+                gotField = true
+            } else if strings.startsWith(fs[i], "wbytes=") {
+                lineW = strings.parseIntOpt(fs[i][7..]).unwrapOr(0)
+                gotField = true
+            }
+        }
+        if !gotField { continue }
+        if isDm {
+            dmR += lineR
+            dmW += lineW
+            hasDm = true
+        } else {
+            physR += lineR
+            physW += lineW
+            hasPhys = true
+        }
+    }
+
+    if hasPhys { return IoPair{readBytes: physR, writeBytes: physW, hasIo: true} }
+    if hasDm { return IoPair{readBytes: dmR, writeBytes: dmW, hasIo: true} }
+    return IoPair{readBytes: 0, writeBytes: 0, hasIo: false}
+}
+
+pub fn classifyCategory(cgroup: &str, uid: int, isKernelThread: bool): tt.ProcCategory {
+    if isKernelThread || uid == 0 || strings.contains(cgroup, "system.slice") {
+        return tt.ProcCategory.System
+    }
+    if strings.contains(cgroup, "app.slice") || strings.contains(cgroup, "app-") {
+        return tt.ProcCategory.App
+    }
+    return tt.ProcCategory.Background
+}
+
+pub fn parseDiskStats(text: &str): []RawDiskStat {
+    var out: []RawDiskStat = []
+    for line in strings.lines(text) {
+        let fs = strings.fields(line)
+        if len(fs) < 13 { continue }
+        append(mut &out, RawDiskStat{
+            major: strings.parseIntOpt(fs[0]).unwrapOr(0),
+            minor: strings.parseIntOpt(fs[1]).unwrapOr(0),
+            name: fs[2].clone(),
+            reads: strings.parseIntOpt(fs[3]).unwrapOr(0),
+            sectorsRead: strings.parseIntOpt(fs[5]).unwrapOr(0),
+            readMs: strings.parseIntOpt(fs[6]).unwrapOr(0),
+            writes: strings.parseIntOpt(fs[7]).unwrapOr(0),
+            sectorsWritten: strings.parseIntOpt(fs[9]).unwrapOr(0),
+            writeMs: strings.parseIntOpt(fs[10]).unwrapOr(0),
+            inFlight: strings.parseIntOpt(fs[11]).unwrapOr(0),
+            ioMs: strings.parseIntOpt(fs[12]).unwrapOr(0),
+        })
+    }
+    return out
+}
+
+pub fn parseNetDev(text: &str): []RawNetDev {
+    var out: []RawNetDev = []
+    for line in strings.lines(text) {
+        match strings.cut(line, ":") {
+            Some(kv) {
+                let name = strings.trim(kv.before)
+                if len(name) == 0 { continue }
+                let fs = strings.fields(kv.after)
+                if len(fs) < 12 { continue }
+                append(mut &out, RawNetDev{
+                    name: name,
+                    rxBytes: strings.parseIntOpt(fs[0]).unwrapOr(0),
+                    rxDrops: strings.parseIntOpt(fs[3]).unwrapOr(0),
+                    txBytes: strings.parseIntOpt(fs[8]).unwrapOr(0),
+                    txDrops: strings.parseIntOpt(fs[11]).unwrapOr(0),
+                })
+            }
+            None {}
+        }
+    }
+    return out
+}
+
+pub fn parseNetWireless(text: &str): []RawNetWireless {
+    var out: []RawNetWireless = []
+    for line in strings.lines(text) {
+        match strings.cut(line, ":") {
+            Some(kv) {
+                let name = strings.trim(kv.before)
+                if len(name) == 0 { continue }
+                let fs = strings.fields(kv.after)
+                if len(fs) < 3 { continue }
+                let q = int(parseFloatLoose(fs[1]))
+                let sig = int(parseFloatLoose(fs[2]))
+                append(mut &out, RawNetWireless{name: name, linkQuality: q, signalDbm: sig})
+            }
+            None {}
+        }
+    }
+    return out
+}
+
+fn parseCgroupV2Path(text: &str): str {
+    var fallback = ""
+    for line in strings.lines(text) {
+        if strings.startsWith(line, "0::") {
+            return strings.trim(line[3..])
+        }
+        if len(fallback) == 0 {
+            let c1 = strings.indexOfByte(line, ':', 0)
+            if c1 >= 0 {
+                let c2 = strings.indexOfByte(line, ':', c1 + 1)
+                if c2 >= 0 {
+                    fallback = strings.trim(line[c2 + 1..])
+                }
+            }
+        }
+    }
+    return fallback
+}
+
+// ---------------------------------------------------------------- low-level file & dir readers
+
+fn readSmall(path: &str, buf: mut &[byte]): int {
+    var fd = sysOpen(path, 0)
+    while fd == -4 { fd = sysOpen(path, 0) }
+    if fd < 0 { return -1 }
+    let cap = len(buf)
+    var total = 0
+    while total < cap {
+        let rem = cap - total
+        let n = sysRead(fd, mut &buf[total..cap], rem)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        total += n
+        if n < rem { break }
+    }
+    sysClose(i32(fd))
+    return total
+}
+
+fn readSmallTrimmed(path: &str, buf: mut &[byte]): str {
+    let n = readSmall(path, buf)
+    if n <= 0 { return "" }
+    let s = strFromBytes(&buf[0..n])
+    return strings.trim(&s)
+}
+
+fn readSmallInt(path: &str, buf: mut &[byte], fallback: int): int {
+    let s = readSmallTrimmed(path, buf)
+    if len(s) == 0 { return fallback }
+    return strings.parseIntOpt(&s).unwrapOr(fallback)
+}
+
+fn readFullBuf(path: &str, sysBuf: mut &[]byte): str {
+    var fd = sysOpen(path, 0)
+    while fd == -4 { fd = sysOpen(path, 0) }
+    if fd < 0 { return "" }
+    var total = 0
+    while true {
+        if total == len(sysBuf) {
+            var grown = array(len(sysBuf) * 2, byte(0))
+            for i in 0..total { grown[i] = sysBuf[i] }
+            sysBuf = grown
+        }
+        let n = sysRead(fd, mut &sysBuf[total..len(sysBuf)], len(sysBuf) - total)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        total += n
+    }
+    sysClose(i32(fd))
+    return strFromBytes(&sysBuf[0..total])
+}
+
+fn readNumericDirs(path: &str, dirBuf: mut &[byte]): []int {
+    var ids: []int = []
+    var fd = sysDirOpen(path)
+    while fd == -4 { fd = sysDirOpen(path) }
+    if fd < 0 { return ids }
+    let cap = len(dirBuf)
+    while true {
+        let n = sysDirRead(fd, dirBuf, cap)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        var at = 0
+        while at + 19 <= n {
+            let reclen = int(dirBuf[at + 16]) + int(dirBuf[at + 17]) * 256
+            if reclen <= 0 || at + reclen > n { break }
+            let kind = int(dirBuf[at + 18])
+            if kind == 4 || kind == 0 {
+                var i = at + 19
+                let end = at + reclen
+                var id = 0
+                var ok = i < end && dirBuf[i] >= byte('1') && dirBuf[i] <= byte('9')
+                if ok {
+                    while i < end && dirBuf[i] != 0 {
+                        let b = dirBuf[i]
+                        if b < byte('0') || b > byte('9') {
+                            ok = false
+                            break
+                        }
+                        id = id * 10 + int(b - byte('0'))
+                        i += 1
+                    }
+                }
+                if ok && id > 0 { append(mut &ids, id) }
+            }
+            at += reclen
+        }
+    }
+    sysClose(i32(fd))
+    return ids
+}
+
+fn readDirNames(path: &str, dirBuf: mut &[byte]): []str {
+    var names: []str = []
+    var fd = sysDirOpen(path)
+    while fd == -4 { fd = sysDirOpen(path) }
+    if fd < 0 { return names }
+    let cap = len(dirBuf)
+    while true {
+        let n = sysDirRead(fd, dirBuf, cap)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        var at = 0
+        while at + 19 <= n {
+            let reclen = int(dirBuf[at + 16]) + int(dirBuf[at + 17]) * 256
+            if reclen <= 0 || at + reclen > n { break }
+            var end = at + 19
+            while end < at + reclen && dirBuf[end] != 0 { end += 1 }
+            let name = strFromBytes(&dirBuf[at + 19..end])
+            if name != "." && name != ".." {
+                append(mut &names, name)
+            }
+            at += reclen
+        }
+    }
+    sysClose(i32(fd))
+    return names
+}
+
+fn pathIsDir(path: &str, statBuf: mut &[int]): bool {
+    if sysStatInto(path, 1, statBuf) != 0 { return false }
+    return (statBuf[1] & 0xF000) == 0x4000
+}
+
+fn pathExists(path: &str, statBuf: mut &[int]): bool {
+    return sysStatInto(path, 1, statBuf) == 0
+}
+
+fn readlinkStr(path: &str, linkBuf: mut &[byte]): str {
+    let n = sysReadlinkInto(path, linkBuf, len(linkBuf))
+    if n <= 0 { return "" }
+    return strFromBytes(&linkBuf[0..n])
+}
+
+fn leU64(b: &[byte], off: int): int {
+    var v = 0
+    for i in 0..8 {
+        v = v | (int(b[off + i]) << (i * 8))
+    }
+    return v
+}
+
+// ---------------------------------------------------------------- LinuxCollector
+
+type PrevDisk = value record {
+    reads: int
+    sectorsRead: int
+    readMs: int
+    writes: int
+    sectorsWritten: int
+    writeMs: int
+    ioMs: int
+}
+
+type PrevNet = value record {
+    rxBytes: int
+    txBytes: int
+}
+
+type DiskMeta = record {
+    name: str
+    model: str
+    mountPoint: str
+    rotational: bool
+    capacityBytes: int
+    freeBytes: int
+    hwmonDir: str
+}
+
+type GpuMeta = record {
+    cardName: str
+    model: str
+    driver: str
+    sysBase: str
+    hwmonDir: str
+}
+
+type CachedDrmFds = record {
+    lastScanTick: int
+    fds: []int
+}
+
+type CachedProcMeta = record {
+    lastTick: int
+    comm: str
+    cmdline: str
+    cgroup: str
+}
+
+pub type LinuxCollector = record {
+    pub clkTck: int
+    pub pageSizeKb: int
+    pub hostInfo: htop_host.HostInfo
+    pub hostname: str
+    pub users: FastMap[int, str]
+    pub numCores: int
+
+    tick: int
+    prevNs: int
+    hasPrevSys: bool
+    prevCpuTotal: hp.CpuTimes
+    prevCpuCores: []hp.CpuTimes
+    prevCtxt: int
+    prevIntr: int
+
+    prevDisks: FastMap[str, PrevDisk]
+    prevNets: FastMap[str, PrevNet]
+    diskMetas: []DiskMeta
+    gpuMetas: []GpuMeta
+    drmFdCache: FastMap[int, CachedDrmFds]
+    procMetaCache: FastMap[int, CachedProcMeta]
+    cpuTempPath: str
+    cachedSensors: []tt.SensorSample
+    cachedDiskTemps: FastMap[str, int]
+
+    pidDirBuf: []byte
+    fdDirBuf: []byte
+    fileBuf: []byte
+    sysBuf: []byte
+    linkBuf: []byte
+    statBuf: []int
+    statvfsBuf: []byte
+}
+
+fn findHwmonSubdir(devDir: &str, dirBuf: mut &[byte], statBuf: mut &[int]): str {
+    // Check both <devDir>/hwmon* (NVMe) and <devDir>/hwmon/hwmon* (DRM/PCI).
+    let entries = readDirNames(devDir, dirBuf)
+    for e in &entries {
+        if strings.startsWith(e, "hwmon") {
+            let candidate = devDir + "/" + e
+            if e == "hwmon" {
+                let subs = readDirNames(&candidate, dirBuf)
+                for sub in &subs {
+                    if strings.startsWith(sub, "hwmon") {
+                        let p = candidate + "/" + sub
+                        if pathIsDir(&p, statBuf) { return p }
+                    }
+                }
+            } else if pathIsDir(&candidate, statBuf) {
+                return candidate
+            }
+        }
+    }
+    return ""
+}
+
+fn discoverDiskMetas(dirBuf: mut &[byte], fileBuf: mut &[byte], sysBuf: mut &[]byte,
+        linkBuf: mut &[byte], statBuf: mut &[int], statvfsBuf: mut &[byte]): []DiskMeta {
+    var out: []DiskMeta = []
+    let blocks = readDirNames("/sys/block", dirBuf)
+
+    // Build block-device -> mountpoint map from /proc/self/mounts (first match wins).
+    var mountByDev = newFastMap[str, str]()
+    var dmSlaves = newFastMap[str, []str]()
+    let mountsText = readFullBuf("/proc/self/mounts", sysBuf)
+    for line in strings.lines(&mountsText) {
+        let fs = strings.fields(line)
+        if len(fs) < 2 { continue }
+        let dev = fs[0]
+        let mp = fs[1]
+        if !strings.startsWith(dev, "/dev/") { continue }
+        var blkName = dev[5..].clone()
+        if strings.startsWith(&blkName, "mapper/") {
+            let target = readlinkStr(dev, linkBuf)
+            if len(target) > 0 {
+                let slash = strings.lastIndexOfByte(&target, '/')
+                blkName = if slash >= 0 { target[slash + 1..].clone() } else { target }
+            }
+        }
+        if strings.startsWith(&blkName, "dm-") {
+            if !dmSlaves.has(&blkName) {
+                let slavesDir = "/sys/block/" + blkName + "/slaves"
+                dmSlaves.put(blkName.clone(), readDirNames(&slavesDir, dirBuf))
+            }
+            match dmSlaves.find(&blkName) {
+                Some(slaves) {
+                    for sl in slaves {
+                        if !mountByDev.has(sl) { mountByDev.put(sl.clone(), mp.clone()) }
+                    }
+                }
+                None {}
+            }
+        } else {
+            if !mountByDev.has(&blkName) { mountByDev.put(blkName, mp.clone()) }
+        }
+    }
+
+    for name in &blocks {
+        if strings.startsWith(name, "loop") || strings.startsWith(name, "ram") ||
+           strings.startsWith(name, "zram") || strings.startsWith(name, "dm-") ||
+           strings.startsWith(name, "sr") || strings.startsWith(name, "md") {
+            continue
+        }
+        let base = "/sys/block/" + name
+        let devDir = base + "/device"
+        if !pathIsDir(&devDir, statBuf) { continue }
+        let sectors = readSmallInt(&(base + "/size"), fileBuf, 0)
+        if sectors <= 0 { continue }
+
+        let model = readSmallTrimmed(&(devDir + "/model"), fileBuf)
+        let rot = readSmallInt(&(base + "/queue/rotational"), fileBuf, 0) != 0
+        let hwmonDir = findHwmonSubdir(&devDir, dirBuf, statBuf)
+
+        // Match mount point either directly on <name> or on a partition prefix <name>p1 / <name>1.
+        var mountPoint = ""
+        match mountByDev.find(name) {
+            Some(mp) { mountPoint = mp.clone() }
+            None {
+                let parts = readDirNames(&base, dirBuf)
+                for p in &parts {
+                    if strings.startsWith(p, name) {
+                        match mountByDev.find(p) {
+                            Some(mp) {
+                                if len(mountPoint) == 0 || mp == "/" {
+                                    mountPoint = mp.clone()
+                                    if mp == "/" { break }
+                                }
+                            }
+                            None {}
+                        }
+                    }
+                }
+            }
+        }
+
+        var freeBytes = 0
+        if len(mountPoint) > 0 {
+            if sysStatvfs(&mountPoint, statvfsBuf) == 0 {
+                var frsize = leU64(statvfsBuf, 8)
+                if frsize == 0 { frsize = leU64(statvfsBuf, 0) }
+                let bavail = leU64(statvfsBuf, 32)
+                freeBytes = bavail * frsize
+            }
+        }
+
+        append(mut &out, DiskMeta{
+            name: name.clone(),
+            model: model,
+            mountPoint: mountPoint,
+            rotational: rot,
+            capacityBytes: sectors * 512,
+            freeBytes: freeBytes,
+            hwmonDir: hwmonDir,
+        })
+    }
+    return out
+}
+
+fn readPciIdsText(sysBuf: mut &[]byte): str {
+    for path in ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"] {
+        let t = readFullBuf(path, sysBuf)
+        if len(t) > 0 { return t }
+    }
+    return ""
+}
+
+fn discoverGpuMetas(dirBuf: mut &[byte], fileBuf: mut &[byte], sysBuf: mut &[]byte, statBuf: mut &[int]): []GpuMeta {
+    var out: []GpuMeta = []
+    let drmEntries = readDirNames("/sys/class/drm", dirBuf)
+    var pciIdsLoaded = false
+    var pciIds = ""
+
+    for entry in &drmEntries {
+        if !strings.startsWith(entry, "card") { continue }
+        let suffix = entry[4..]
+        if !isDigits(&suffix) { continue }
+        let base = "/sys/class/drm/" + entry
+        let devDir = base + "/device"
+        let hasBusy = pathExists(&(devDir + "/gpu_busy_percent"), statBuf)
+        let hasVram = pathExists(&(devDir + "/mem_info_vram_total"), statBuf)
+        if !hasBusy && !hasVram { continue }
+
+        let uevent = readSmallTrimmed(&(devDir + "/uevent"), fileBuf)
+        var vendor = ""
+        var device = ""
+        var driver = ""
+        for line in strings.lines(&uevent) {
+            match strings.cut(line, "=") {
+                Some(kv) {
+                    if kv.before == "DRIVER" {
+                        driver = kv.after.clone()
+                    } else if kv.before == "PCI_ID" {
+                        match strings.cut(kv.after, ":") {
+                            Some(ids) {
+                                vendor = ids.before.clone()
+                                device = ids.after.clone()
+                            }
+                            None {}
+                        }
+                    }
+                }
+                None {}
+            }
+        }
+
+        var model = ""
+        if len(vendor) > 0 && len(device) > 0 {
+            if !pciIdsLoaded {
+                pciIds = readPciIdsText(sysBuf)
+                pciIdsLoaded = true
+            }
+            let prod = htop_host.parsePciIdsDevice(&pciIds, &vendor, &device)
+            let vend = htop_host.pciVendorShortName(&vendor)
+            if len(prod) > 0 {
+                model = if len(vend) > 0 { vend + " " + prod } else { prod }
+            }
+        }
+        if len(model) == 0 {
+            model = if len(driver) > 0 { driver.clone() } else { entry.clone() }
+        }
+
+        let hwmonDir = findHwmonSubdir(&devDir, dirBuf, statBuf)
+        append(mut &out, GpuMeta{
+            cardName: entry.clone(),
+            model: model,
+            driver: driver,
+            sysBase: devDir,
+            hwmonDir: hwmonDir,
+        })
+    }
+    return out
+}
+
+pub fn newCollector(): LinuxCollector {
+    let rawClk = sysConf(i32(SC_CLK_TCK))
+    let clkTck = if rawClk > 0 { rawClk } else { 100 }
+    let rawPage = sysConf(i32(SC_PAGESIZE))
+    let pageSizeKb = if rawPage >= 1024 { rawPage / 1024 } else { 4 }
+
+    var pidDirBuf = array(32768, byte(0))
+    var fdDirBuf = array(16384, byte(0))
+    var fileBuf = array(16384, byte(0))
+    var sysBuf = array(65536, byte(0))
+    var linkBuf = array(512, byte(0))
+    var statBuf = array(12, 0)
+    var statvfsBuf = array(112, byte(0))
+
+    var hostname = readSmallTrimmed("/proc/sys/kernel/hostname", mut &fileBuf)
+    if len(hostname) == 0 { hostname = "localhost" }
+
+    let hostInfo = htop_host.readHostInfo()
+    let users = hp.loadPasswdCache()
+    let diskMetas = discoverDiskMetas(mut &fdDirBuf, mut &fileBuf, mut &sysBuf, mut &linkBuf, mut &statBuf, mut &statvfsBuf)
+    let gpuMetas = discoverGpuMetas(mut &fdDirBuf, mut &fileBuf, mut &sysBuf, mut &statBuf)
+
+    let statText = readFullBuf("/proc/stat", mut &sysBuf)
+    let stCpu = hp.parseProcStat(&statText)
+    let numCores = if len(stCpu.cpus) > 0 { len(stCpu.cpus) } else { 1 }
+
+    return LinuxCollector{
+        clkTck: clkTck,
+        pageSizeKb: pageSizeKb,
+        hostInfo: hostInfo,
+        hostname: hostname,
+        users: users,
+        numCores: numCores,
+        tick: 0,
+        prevNs: 0,
+        hasPrevSys: false,
+        prevCpuTotal: hp.CpuTimes{id: -1, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guestNice: 0},
+        prevCpuCores: [],
+        prevCtxt: 0,
+        prevIntr: 0,
+        prevDisks: newFastMap[str, PrevDisk](),
+        prevNets: newFastMap[str, PrevNet](),
+        diskMetas: diskMetas,
+        gpuMetas: gpuMetas,
+        drmFdCache: newFastMap[int, CachedDrmFds](),
+        procMetaCache: newFastMap[int, CachedProcMeta](),
+        cpuTempPath: "",
+        cachedSensors: [],
+        cachedDiskTemps: newFastMap[str, int](),
+        pidDirBuf: pidDirBuf,
+        fdDirBuf: fdDirBuf,
+        fileBuf: fileBuf,
+        sysBuf: sysBuf,
+        linkBuf: linkBuf,
+        statBuf: statBuf,
+        statvfsBuf: statvfsBuf,
+    }
+}
+
+// ---------------------------------------------------------------- live sampling helpers
+
+fn readIfAddrs(): FastMap[str, []str] {
+    // Maps interface name -> [ipv4, ipv6]
+    var out = newFastMap[str, []str]()
+    var head = nullPtr()
+    if sysGetifaddrs(mut &head) != 0 || isNull(head) { return out }
+
+    var cur = head
+    while !isNull(cur) {
+        let nameP = ffi.peekPtr(cur, 1)
+        let sa = ffi.peekPtr(cur, 3)
+        if !isNull(nameP) && !isNull(sa) {
+            var ifName = ""
+            var i = 0
+            while i < 64 {
+                let b = ffi.peek(nameP, i)
+                if b == byte(0) { break }
+                ifName.addByte(b)
+                i += 1
+            }
+            if len(ifName) > 0 {
+                let lo = int(ffi.peek(sa, 0)) & 0xFF
+                let hi = int(ffi.peek(sa, 1)) & 0xFF
+                let fam = lo | (hi << 8)
+                if fam == 2 || fam == 10 {
+                    var pair = match out.remove(&ifName) {
+                        Some(p) { p }
+                        None { ["", ""] }
+                    }
+                    if fam == 2 && len(pair[0]) == 0 {
+                        let a0 = int(ffi.peek(sa, 4)) & 0xFF
+                        let a1 = int(ffi.peek(sa, 5)) & 0xFF
+                        let a2 = int(ffi.peek(sa, 6)) & 0xFF
+                        let a3 = int(ffi.peek(sa, 7)) & 0xFF
+                        pair[0] = $"{a0}.{a1}.{a2}.{a3}"
+                    } else if fam == 10 && len(pair[1]) == 0 {
+                        var groups: []int = []
+                        for g in 0..8 {
+                            let ghi = int(ffi.peek(sa, 8 + g * 2)) & 0xFF
+                            let glo = int(ffi.peek(sa, 8 + g * 2 + 1)) & 0xFF
+                            append(mut &groups, (ghi << 8) | glo)
+                        }
+                        var bestStart = -1
+                        var bestLen = 0
+                        var curStart = -1
+                        var curLen = 0
+                        for g in 0..8 {
+                            if groups[g] == 0 {
+                                if curStart < 0 { curStart = g; curLen = 1 }
+                                else { curLen += 1 }
+                                if curLen >= 2 && curLen > bestLen { bestStart = curStart; bestLen = curLen }
+                            } else {
+                                curStart = -1
+                                curLen = 0
+                            }
+                        }
+                        var v6 = ""
+                        var gi = 0
+                        while gi < 8 {
+                            if bestStart >= 0 && gi == bestStart {
+                                v6 += "::"
+                                gi += bestLen
+                                continue
+                            }
+                            if gi > 0 && !(bestStart >= 0 && gi == bestStart + bestLen) { v6 += ":" }
+                            v6 += &strings.hex(groups[gi])
+                            gi += 1
+                        }
+                        pair[1] = v6
+                    }
+                    out.put(ifName, pair)
+                }
+            }
+        }
+        cur = ffi.peekPtr(cur, 0)
+    }
+    sysFreeifaddrs(head)
+    return out
+}
+
+fn parseStatCtxtIntr(text: &str, ctxtOut: mut &int, intrOut: mut &int) {
+    for line in strings.lines(text) {
+        if strings.startsWith(line, "ctxt ") {
+            ctxtOut = strings.parseIntOpt(strings.trim(line[5..])).unwrapOr(0)
+        } else if strings.startsWith(line, "intr ") {
+            var it = strings.fieldsIter(line[5..])
+            match it.next() {
+                Some(tok) { intrOut = strings.parseIntOpt(tok).unwrapOr(0) }
+                None {}
+            }
+        }
+    }
+}
+
+fn parseFileNrOpen(text: &str): int {
+    var it = strings.fieldsIter(text)
+    return match it.next() {
+        Some(tok) { strings.parseIntOpt(tok).unwrapOr(0) }
+        None { 0 }
+    }
+}
+
+fn toCoreTick(u: hp.CpuUsage, freqMhz: int): tt.CpuCoreTick {
+    return tt.CpuCoreTick{
+        id: u.id,
+        userPct: clampPct(u.userPct + u.nicePct),
+        sysPct: clampPct(u.sysPct + u.irqPct + u.stealPct),
+        ioWaitPct: clampPct(u.ioWaitPct),
+        totalPct: clampPct(u.totalPct),
+        freqMhz: freqMhz,
+    }
+}
+
+fn findDiskStat(stats: &[]RawDiskStat, name: &str): Option[&RawDiskStat] {
+    for i in 0..len(stats) {
+        if stats[i].name == name { return Some(&stats[i]) }
+    }
+    return None
+}
+
+fn findWireless(ws: &[]RawNetWireless, name: &str): Option[&RawNetWireless] {
+    for i in 0..len(ws) {
+        if ws[i].name == name { return Some(&ws[i]) }
+    }
+    return None
+}
+
+fn cloneSensors(xs: &[]tt.SensorSample): []tt.SensorSample {
+    var out: []tt.SensorSample = []
+    for s in xs {
+        append(mut &out, tt.SensorSample{
+            chip: s.chip.clone(),
+            label: s.label.clone(),
+            tempMilliC: s.tempMilliC,
+            powerMicroW: s.powerMicroW,
+            fanRpm: s.fanRpm,
+        })
+    }
+    return out
+}
+
+fn readSensorsAndCpuTemp(dirBuf: mut &[byte], fileBuf: mut &[byte], cpuTempOut: mut &int, cpuTempPathOut: mut &str): []tt.SensorSample {
+    var out: []tt.SensorSample = []
+    let hwDirs = readDirNames("/sys/class/hwmon", dirBuf)
+    var cpuPrimary = 0
+    var cpuPrimaryPath = ""
+    var cpuAcpi = 0
+    var cpuAcpiPath = ""
+
+    for hdir in &hwDirs {
+        let base = "/sys/class/hwmon/" + hdir
+        let chip = readSmallTrimmed(&(base + "/name"), fileBuf)
+        if len(chip) == 0 { continue }
+
+        let files = readDirNames(&base, dirBuf)
+        var isCpuChip = (chip == "k10temp" || chip == "coretemp" || chip == "zenpower")
+        var isAcpi = (chip == "acpitz")
+
+        for f in &files {
+            if strings.startsWith(f, "temp") && strings.endsWith(f, "_input") {
+                let prefix = f[0..len(f) - 6].clone()
+                let fullPath = base + "/" + f
+                let tempVal = readSmallInt(&fullPath, fileBuf, -999999)
+                if tempVal == -999999 { continue }
+                var lbl = readSmallTrimmed(&(base + "/" + prefix + "_label"), fileBuf)
+                if len(lbl) == 0 { lbl = prefix }
+                if isCpuChip {
+                    if cpuPrimary == 0 || lbl == "Tctl" || lbl == "Tdie" || lbl == "Package id 0" {
+                        cpuPrimary = tempVal
+                        cpuPrimaryPath = fullPath
+                    }
+                } else if isAcpi && cpuAcpi == 0 {
+                    cpuAcpi = tempVal
+                    cpuAcpiPath = fullPath
+                }
+                append(mut &out, tt.SensorSample{
+                    chip: chip.clone(),
+                    label: lbl,
+                    tempMilliC: tempVal,
+                    powerMicroW: 0,
+                    fanRpm: 0,
+                })
+            } else if strings.startsWith(f, "power") && strings.endsWith(f, "_average") {
+                let prefix = f[0..len(f) - 8].clone()
+                let pwVal = readSmallInt(&(base + "/" + f), fileBuf, -1)
+                if pwVal < 0 { continue }
+                var lbl = readSmallTrimmed(&(base + "/" + prefix + "_label"), fileBuf)
+                if len(lbl) == 0 { lbl = prefix }
+                append(mut &out, tt.SensorSample{
+                    chip: chip.clone(),
+                    label: lbl,
+                    tempMilliC: 0,
+                    powerMicroW: pwVal,
+                    fanRpm: 0,
+                })
+            } else if strings.startsWith(f, "fan") && strings.endsWith(f, "_input") {
+                let prefix = f[0..len(f) - 6].clone()
+                let fanVal = readSmallInt(&(base + "/" + f), fileBuf, -1)
+                if fanVal < 0 { continue }
+                var lbl = readSmallTrimmed(&(base + "/" + prefix + "_label"), fileBuf)
+                if len(lbl) == 0 { lbl = prefix }
+                append(mut &out, tt.SensorSample{
+                    chip: chip.clone(),
+                    label: lbl,
+                    tempMilliC: 0,
+                    powerMicroW: 0,
+                    fanRpm: fanVal,
+                })
+            }
+        }
+    }
+
+    if cpuPrimary > 0 {
+        cpuTempOut = cpuPrimary
+        cpuTempPathOut = cpuPrimaryPath
+    } else {
+        cpuTempOut = cpuAcpi
+        cpuTempPathOut = cpuAcpiPath
+    }
+    return out
+}
+
+fn scanProcessDrmFds(base: &str, fdDirBuf: mut &[byte], linkBuf: mut &[byte]): []int {
+    var out: []int = []
+    let names = readDirNames(&(base + "/fd"), fdDirBuf)
+    for nm in &names {
+        match strings.parseIntOpt(nm) {
+            Some(fdNum) {
+                let target = readlinkStr(&(base + "/fd/" + nm), linkBuf)
+                if strings.startsWith(&target, "/dev/dri/") {
+                    append(mut &out, fdNum)
+                }
+            }
+            None {}
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- LinuxCollector.sample()
+
+pub fn (c: mut &LinuxCollector) sample(): tt.SysSnapshot {
+    c.tick += 1
+    let nowNs = time.monotonicNs()
+    var dtSecs = 0.0f
+    if c.hasPrevSys && nowNs > c.prevNs {
+        dtSecs = float(nowNs - c.prevNs) / 1000000000.0f
+    }
+
+    // Refresh disk mount free space & discovery periodically (every 10 ticks).
+    if c.tick > 1 && (c.tick % 10) == 0 {
+        c.diskMetas = discoverDiskMetas(mut &c.fdDirBuf, mut &c.fileBuf, mut &c.sysBuf, mut &c.linkBuf, mut &c.statBuf, mut &c.statvfsBuf)
+    }
+
+    // 1. CPU stats, ctxt, intr, per-core frequencies
+    let statText = readFullBuf("/proc/stat", mut &c.sysBuf)
+    let stCpu = hp.parseProcStat(&statText)
+    var currCtxt = 0
+    var currIntr = 0
+    parseStatCtxtIntr(&statText, mut &currCtxt, mut &currIntr)
+
+    let cpuTotalUsage = if c.hasPrevSys {
+        hp.cpuDelta(Some(c.prevCpuTotal), stCpu.total)
+    } else {
+        hp.cpuDelta(None, stCpu.total)
+    }
+
+    var coreTicks: []tt.CpuCoreTick = []
+    var freqSum = 0
+    var freqCount = 0
+    for i in 0..len(stCpu.cpus) {
+        let cu = stCpu.cpus[i]
+        let prevCore = if c.hasPrevSys && i < len(c.prevCpuCores) {
+            Some(c.prevCpuCores[i])
+        } else {
+            None
+        }
+        let u = hp.cpuDelta(prevCore, cu)
+        let freqKhz = readSmallInt($"/sys/devices/system/cpu/cpu{cu.id}/cpufreq/scaling_cur_freq", mut &c.fileBuf, 0)
+        let freqMhz = if freqKhz > 0 { freqKhz / 1000 } else { 0 }
+        if freqMhz > 0 {
+            freqSum += freqMhz
+            freqCount += 1
+        }
+        append(mut &coreTicks, toCoreTick(u, freqMhz))
+    }
+    let avgFreqMhz = if freqCount > 0 { freqSum / freqCount } else { 0 }
+    if len(stCpu.cpus) > 0 { c.numCores = len(stCpu.cpus) }
+
+    var ctxtPerSec = 0
+    var intrPerSec = 0
+    if c.hasPrevSys && dtSecs > 0.0f {
+        let dc = currCtxt - c.prevCtxt
+        let di = currIntr - c.prevIntr
+        if dc > 0 { ctxtPerSec = int(float(dc) / dtSecs) }
+        if di > 0 { intrPerSec = int(float(di) / dtSecs) }
+    }
+
+    c.prevCpuTotal = stCpu.total
+    c.prevCpuCores = stCpu.cpus
+    c.prevCtxt = currCtxt
+    c.prevIntr = currIntr
+
+    // 2. Uptime, loadavg, open files
+    let upText = readSmallTrimmed("/proc/uptime", mut &c.fileBuf)
+    let uptimeSecs = hp.parseUptimeSecs(&upText)
+    let loadText = readSmallTrimmed("/proc/loadavg", mut &c.fileBuf)
+    let load = hp.parseLoadAvg(&loadText)
+    let fileNrText = readSmallTrimmed("/proc/sys/fs/file-nr", mut &c.fileBuf)
+    let openFiles = parseFileNrOpen(&fileNrText)
+
+    // 3. Memory & zram
+    let memText = readFullBuf("/proc/meminfo", mut &c.sysBuf)
+    let zramText = readSmallTrimmed("/sys/block/zram0/mm_stat", mut &c.fileBuf)
+    let mem = parseMemInfo(&memText, &zramText)
+
+    // 4. PSI
+    let psiCpu = parsePsiText(&readSmallTrimmed("/proc/pressure/cpu", mut &c.fileBuf))
+    let psiMem = parsePsiText(&readSmallTrimmed("/proc/pressure/memory", mut &c.fileBuf))
+    let psiIo = parsePsiText(&readSmallTrimmed("/proc/pressure/io", mut &c.fileBuf))
+    let psi = tt.PsiSample{
+        cpuSome10: psiCpu.someAvg10,
+        cpuFull10: psiCpu.fullAvg10,
+        memSome10: psiMem.someAvg10,
+        memFull10: psiMem.fullAvg10,
+        ioSome10: psiIo.someAvg10,
+        ioFull10: psiIo.fullAvg10,
+    }
+
+    // 5. Sensors + CPU temperature (full hwmon sweep every 5 ticks; fast CPU temp read every tick)
+    var cpuTempMilliC = 0
+    let refreshSlowHwmon = (c.tick == 1) || ((c.tick % 5) == 0)
+    if refreshSlowHwmon {
+        var foundPath = ""
+        c.cachedSensors = readSensorsAndCpuTemp(mut &c.fdDirBuf, mut &c.fileBuf, mut &cpuTempMilliC, mut &foundPath)
+        c.cpuTempPath = foundPath
+    } else if len(c.cpuTempPath) > 0 {
+        cpuTempMilliC = readSmallInt(&c.cpuTempPath, mut &c.fileBuf, 0)
+    }
+    let sensors = cloneSensors(&c.cachedSensors)
+
+    // 6. Disks
+    let diskText = readFullBuf("/proc/diskstats", mut &c.sysBuf)
+    let diskRaw = parseDiskStats(&diskText)
+    var disks: []tt.DiskSample = []
+    var nextPrevDisks = newFastMap[str, PrevDisk]()
+
+    for dm in &c.diskMetas {
+        var activePct = 0.0f
+        var readBps = 0.0f
+        var writeBps = 0.0f
+        var avgLatencyMs = 0.0f
+        var queueDepth = 0
+
+        match findDiskStat(&diskRaw, &dm.name) {
+            Some(ds) {
+                queueDepth = ds.inFlight
+                if c.hasPrevSys && dtSecs > 0.0f {
+                    match c.prevDisks.find(&dm.name) {
+                        Some(pd) {
+                            let dReads = if ds.reads > pd.reads { ds.reads - pd.reads } else { 0 }
+                            let dWrites = if ds.writes > pd.writes { ds.writes - pd.writes } else { 0 }
+                            let dSecR = if ds.sectorsRead > pd.sectorsRead { ds.sectorsRead - pd.sectorsRead } else { 0 }
+                            let dSecW = if ds.sectorsWritten > pd.sectorsWritten { ds.sectorsWritten - pd.sectorsWritten } else { 0 }
+                            let dReadMs = if ds.readMs > pd.readMs { ds.readMs - pd.readMs } else { 0 }
+                            let dWriteMs = if ds.writeMs > pd.writeMs { ds.writeMs - pd.writeMs } else { 0 }
+                            let dIoMs = if ds.ioMs > pd.ioMs { ds.ioMs - pd.ioMs } else { 0 }
+
+                            activePct = clampPct(float(dIoMs) / (dtSecs * 10.0f))
+                            readBps = float(dSecR * 512) / dtSecs
+                            writeBps = float(dSecW * 512) / dtSecs
+                            let totalOps = dReads + dWrites
+                            if totalOps > 0 {
+                                avgLatencyMs = float(dReadMs + dWriteMs) / float(totalOps)
+                            }
+                        }
+                        None {}
+                    }
+                }
+                nextPrevDisks.put(dm.name.clone(), PrevDisk{
+                    reads: ds.reads,
+                    sectorsRead: ds.sectorsRead,
+                    readMs: ds.readMs,
+                    writes: ds.writes,
+                    sectorsWritten: ds.sectorsWritten,
+                    writeMs: ds.writeMs,
+                    ioMs: ds.ioMs,
+                })
+            }
+            None {}
+        }
+
+        var tempMilliC = 0
+        if len(dm.hwmonDir) > 0 {
+            if refreshSlowHwmon {
+                tempMilliC = readSmallInt(&(dm.hwmonDir + "/temp1_input"), mut &c.fileBuf, 0)
+                c.cachedDiskTemps.put(dm.name.clone(), tempMilliC)
+            } else {
+                tempMilliC = match c.cachedDiskTemps.find(&dm.name) {
+                    Some(t) { t }
+                    None { 0 }
+                }
+            }
+        }
+
+        append(mut &disks, tt.DiskSample{
+            name: dm.name.clone(),
+            model: dm.model.clone(),
+            mountPoint: dm.mountPoint.clone(),
+            rotational: dm.rotational,
+            capacityBytes: dm.capacityBytes,
+            freeBytes: dm.freeBytes,
+            activePct: activePct,
+            readBps: readBps,
+            writeBps: writeBps,
+            avgLatencyMs: avgLatencyMs,
+            queueDepth: queueDepth,
+            tempMilliC: tempMilliC,
+        })
+    }
+    c.prevDisks = nextPrevDisks
+
+    // 7. Network interfaces
+    let netText = readFullBuf("/proc/net/dev", mut &c.sysBuf)
+    let netRaw = parseNetDev(&netText)
+    let wifiText = readFullBuf("/proc/net/wireless", mut &c.sysBuf)
+    let wifiRaw = parseNetWireless(&wifiText)
+    let ifAddrs = readIfAddrs()
+    var nets: []tt.NetIfSample = []
+    var nextPrevNets = newFastMap[str, PrevNet]()
+
+    for nr in &netRaw {
+        let sysIf = "/sys/class/net/" + nr.name
+        let isLoopback = nr.name == "lo"
+        let isWifi = pathIsDir(&(sysIf + "/wireless"), mut &c.statBuf)
+        let opState = readSmallTrimmed(&(sysIf + "/operstate"), mut &c.fileBuf)
+        let operUp = opState == "up" || (isLoopback && opState == "unknown")
+        let mac = readSmallTrimmed(&(sysIf + "/address"), mut &c.fileBuf)
+        let rawSpeed = readSmallInt(&(sysIf + "/speed"), mut &c.fileBuf, 0)
+        let speedMbps = if rawSpeed > 0 { rawSpeed } else { 0 }
+
+        var ipv4 = ""
+        var ipv6 = ""
+        match ifAddrs.find(&nr.name) {
+            Some(pair) {
+                ipv4 = pair[0].clone()
+                ipv6 = pair[1].clone()
+            }
+            None {}
+        }
+
+        var wifiQuality = 0
+        var wifiSignalDbm = 0
+        match findWireless(&wifiRaw, &nr.name) {
+            Some(wr) {
+                wifiQuality = wr.linkQuality
+                wifiSignalDbm = wr.signalDbm
+            }
+            None {}
+        }
+
+        var rxBps = 0.0f
+        var txBps = 0.0f
+        if c.hasPrevSys && dtSecs > 0.0f {
+            match c.prevNets.find(&nr.name) {
+                Some(pn) {
+                    let dr = if nr.rxBytes > pn.rxBytes { nr.rxBytes - pn.rxBytes } else { 0 }
+                    let dt = if nr.txBytes > pn.txBytes { nr.txBytes - pn.txBytes } else { 0 }
+                    rxBps = float(dr) / dtSecs
+                    txBps = float(dt) / dtSecs
+                }
+                None {}
+            }
+        }
+        nextPrevNets.put(nr.name.clone(), PrevNet{rxBytes: nr.rxBytes, txBytes: nr.txBytes})
+
+        append(mut &nets, tt.NetIfSample{
+            name: nr.name.clone(),
+            isWifi: isWifi,
+            isLoopback: isLoopback,
+            operUp: operUp,
+            ipv4: ipv4,
+            ipv6: ipv6,
+            mac: mac,
+            speedMbps: speedMbps,
+            wifiSignalDbm: wifiSignalDbm,
+            wifiQuality: wifiQuality,
+            rxBps: rxBps,
+            txBps: txBps,
+            rxDrops: nr.rxDrops,
+            txDrops: nr.txDrops,
+        })
+    }
+    c.prevNets = nextPrevNets
+
+    // 8. GPUs
+    var gpus: []tt.GpuSample = []
+    for gm in &c.gpuMetas {
+        let busyPct = float(readSmallInt(&(gm.sysBase + "/gpu_busy_percent"), mut &c.fileBuf, 0))
+        let vramTotalKb = readSmallInt(&(gm.sysBase + "/mem_info_vram_total"), mut &c.fileBuf, 0) / 1024
+        let vramUsedKb = readSmallInt(&(gm.sysBase + "/mem_info_vram_used"), mut &c.fileBuf, 0) / 1024
+        let gttTotalKb = readSmallInt(&(gm.sysBase + "/mem_info_gtt_total"), mut &c.fileBuf, 0) / 1024
+        let gttUsedKb = readSmallInt(&(gm.sysBase + "/mem_info_gtt_used"), mut &c.fileBuf, 0) / 1024
+
+        var sclkMhz = 0
+        var tempMilliC = 0
+        var powerMicroW = 0
+        if len(gm.hwmonDir) > 0 {
+            tempMilliC = readSmallInt(&(gm.hwmonDir + "/temp1_input"), mut &c.fileBuf, 0)
+            powerMicroW = readSmallInt(&(gm.hwmonDir + "/power1_average"), mut &c.fileBuf, -1)
+            if powerMicroW < 0 {
+                powerMicroW = readSmallInt(&(gm.hwmonDir + "/power1_input"), mut &c.fileBuf, 0)
+            }
+            let freqHz = readSmallInt(&(gm.hwmonDir + "/freq1_input"), mut &c.fileBuf, 0)
+            if freqHz > 0 { sclkMhz = freqHz / 1000000 }
+        }
+
+        append(mut &gpus, tt.GpuSample{
+            cardName: gm.cardName.clone(),
+            model: gm.model.clone(),
+            driver: gm.driver.clone(),
+            busyPct: clampPct(busyPct),
+            vramUsedKb: vramUsedKb,
+            vramTotalKb: vramTotalKb,
+            gttUsedKb: gttUsedKb,
+            gttTotalKb: gttTotalKb,
+            sclkMhz: sclkMhz,
+            tempMilliC: tempMilliC,
+            powerMicroW: powerMicroW,
+        })
+    }
+
+    // 9. Per-process scan over /proc/[0-9]*
+    let pids = readNumericDirs("/proc", mut &c.pidDirBuf)
+    var procs: []tt.ProcTickSample = []
+    var nextDrmCache = newFastMap[int, CachedDrmFds]()
+    var nextMetaCache = newFastMap[int, CachedProcMeta]()
+
+    for pid in pids {
+        let base = "/proc/" + pid.toStr()
+        let sn = readSmall(&(base + "/stat"), mut &c.fileBuf)
+        if sn <= 0 { continue }
+        let ps = match parseProcStatBytes(&c.fileBuf[0..sn], c.pageSizeKb) {
+            Some(v) { v }
+            None { continue }
+        }
+
+        var virtKb = ps.virtKb
+        var rssKb = ps.rssKb
+        var shrKb = 0
+        if !ps.isKernelThread {
+            let mn = readSmall(&(base + "/statm"), mut &c.fileBuf)
+            if mn > 0 {
+                let stMem = hp.parseStatm(&strFromBytes(&c.fileBuf[0..mn]), c.pageSizeKb)
+                if stMem.virtKb > 0 { virtKb = stMem.virtKb }
+                if stMem.resKb >= 0 { rssKb = stMem.resKb }
+                shrKb = stMem.shrKb
+            }
+        }
+
+        let stText = readSmallTrimmed(&(base + "/status"), mut &c.fileBuf)
+        let stExtra = parseProcStatusExtra(&stText)
+        var uid = stExtra.uid
+        if uid < 0 {
+            if sysStatInto(&base, 1, mut &c.statBuf) == 0 {
+                uid = c.statBuf[5]
+            } else {
+                uid = 0
+            }
+        }
+        let user = match c.users.find(&uid) {
+            Some(name) { name.clone() }
+            None { uid.toStr() }
+        }
+
+        let pk = ts.procKey(pid, ps.startTime)
+        var cmdline = ""
+        var cgroup = ""
+        var needMeta = true
+        var metaTick = c.tick
+        match c.procMetaCache.remove(&pk) {
+            Some(mc) {
+                if mc.comm == ps.comm && (c.tick - mc.lastTick) < 10 {
+                    needMeta = false
+                    metaTick = mc.lastTick
+                    cmdline = mc.cmdline.clone()
+                    cgroup = mc.cgroup.clone()
+                }
+            }
+            None {}
+        }
+        if needMeta {
+            if !ps.isKernelThread {
+                let cn = readSmall(&(base + "/cmdline"), mut &c.fileBuf)
+                if cn > 0 { cmdline = parseCmdlineBytes(&c.fileBuf[0..cn]) }
+            }
+            let cgRaw = readSmallTrimmed(&(base + "/cgroup"), mut &c.fileBuf)
+            cgroup = parseCgroupV2Path(&cgRaw)
+        }
+        nextMetaCache.put(pk, CachedProcMeta{
+            lastTick: metaTick,
+            comm: ps.comm.clone(),
+            cmdline: cmdline.clone(),
+            cgroup: cgroup.clone(),
+        })
+        let category = classifyCategory(&cgroup, uid, ps.isKernelThread)
+
+        var hasIo = false
+        var ioReadBytes = 0
+        var ioWriteBytes = 0
+        if !ps.isKernelThread {
+            let ioN = readSmall(&(base + "/io"), mut &c.fileBuf)
+            if ioN > 0 {
+                let ioParsed = parseProcIo(&strFromBytes(&c.fileBuf[0..ioN]))
+                hasIo = ioParsed.hasIo
+                ioReadBytes = ioParsed.readBytes
+                ioWriteBytes = ioParsed.writeBytes
+            }
+        }
+
+        var gpuEngineNs = 0
+        var hasGpuEngine = false
+        var vramKb = 0
+        var gttKb = 0
+
+        if !ps.isKernelThread {
+            var scanTick = 0
+            var drmFds: []int = []
+            var needScan = false
+
+            match c.drmFdCache.remove(&pk) {
+                Some(entry) {
+                    if (c.tick - entry.lastScanTick) >= 5 {
+                        needScan = true
+                    } else {
+                        scanTick = entry.lastScanTick
+                        drmFds = entry.fds
+                    }
+                }
+                None { needScan = true }
+            }
+
+            if needScan {
+                scanTick = c.tick
+                drmFds = scanProcessDrmFds(&base, mut &c.fdDirBuf, mut &c.linkBuf)
+            }
+
+            if len(drmFds) > 0 {
+                var seenClients: []int = []
+                for fdNum in drmFds {
+                    let fdn = readSmall(&(base + "/fdinfo/" + fdNum.toStr()), mut &c.fileBuf)
+                    if fdn <= 0 { continue }
+                    let dInfo = parseDrmFdinfo(&strFromBytes(&c.fileBuf[0..fdn]))
+                    if !dInfo.isDrm { continue }
+                    if dInfo.clientId >= 0 {
+                        var dup = false
+                        for cid in seenClients {
+                            if cid == dInfo.clientId { dup = true; break }
+                        }
+                        if dup { continue }
+                        append(mut &seenClients, dInfo.clientId)
+                    }
+                    hasGpuEngine = true
+                    vramKb += dInfo.vramKb
+                    gttKb += dInfo.gttKb
+                    gpuEngineNs += dInfo.engineNsSum
+                }
+            }
+            nextDrmCache.put(pk, CachedDrmFds{lastScanTick: scanTick, fds: drmFds})
+        }
+
+        let totalCpuTicks = ps.utime + ps.stime
+        append(mut &procs, tt.ProcTickSample{
+            pid: ps.pid,
+            ppid: ps.ppid,
+            startTime: ps.startTime,
+            uid: uid,
+            user: user,
+            comm: ps.comm.clone(),
+            cmdline: cmdline,
+            cgroup: cgroup,
+            category: category,
+            state: ps.state,
+            nice: ps.nice,
+            priority: ps.priority,
+            numThreads: ps.numThreads,
+            lastCore: ps.lastCore,
+            isKernelThread: ps.isKernelThread,
+            cpuTicks: totalCpuTicks,
+            rssKb: rssKb,
+            pssKb: -1,
+            swapKb: stExtra.vmSwapKb,
+            virtKb: virtKb,
+            shrKb: shrKb,
+            hasIo: hasIo,
+            ioReadBytes: ioReadBytes,
+            ioWriteBytes: ioWriteBytes,
+            ioFromCgroup: false,
+            netRxBps: 0.0f,
+            netTxBps: 0.0f,
+            tcpConns: 0,
+            udpConns: 0,
+            topPeer: "",
+            gpuEngineNs: gpuEngineNs,
+            hasGpuEngine: hasGpuEngine,
+            vramKb: vramKb,
+            gttKb: gttKb,
+            ctxtSwitches: stExtra.ctxtSwitches,
+        })
+    }
+
+    c.drmFdCache = nextDrmCache
+    c.procMetaCache = nextMetaCache
+    c.prevNs = nowNs
+    c.hasPrevSys = true
+
+    return tt.SysSnapshot{
+        timestampNs: nowNs,
+        uptimeSecs: uptimeSecs,
+        clkTck: c.clkTck,
+        numCores: c.numCores,
+        cpuModel: c.hostInfo.cpu.clone(),
+        osName: c.hostInfo.os.clone(),
+        kernelVer: c.hostInfo.kernel.clone(),
+        hostname: c.hostname.clone(),
+        cpuTotal: toCoreTick(cpuTotalUsage, avgFreqMhz),
+        cores: coreTicks,
+        avgFreqMhz: avgFreqMhz,
+        cpuTempMilliC: cpuTempMilliC,
+        ctxtPerSec: ctxtPerSec,
+        intrPerSec: intrPerSec,
+        openFiles: openFiles,
+        load1: load.one.clone(),
+        load5: load.five.clone(),
+        load15: load.fifteen.clone(),
+        mem: mem,
+        disks: disks,
+        nets: nets,
+        gpus: gpus,
+        psi: psi,
+        sensors: sensors,
+        procs: procs,
+        services: [],
+        startups: [],
+        users: [],
+    }
+}
+
+// ---------------------------------------------------------------- live process actions
+
+pub fn liveKill(pid: int, sig: int): Result[Unit, str] {
+    if sysKill(i32(pid), i32(sig)) != i32(0) {
+        let e = sysErrno()
+        return Err($"kill {pid}: {io.errorText(e)}")
+    }
+    return Ok(Unit{})
+}
+
+pub fn liveSetEfficiency(pid: int, on: bool): Result[Unit, str] {
+    let prio = if on { 15 } else { 0 }
+    if sysSetPriority(i32(PRIO_PROCESS), i32(pid), i32(prio)) != i32(0) {
+        let e = sysErrno()
+        return Err($"setpriority {pid}: {io.errorText(e)}")
+    }
+    return Ok(Unit{})
+}
+
+pub fn liveInspectProc(pid: int): str {
+    let base = "/proc/" + pid.toStr()
+    var buf = array(16384, byte(0))
+    var dirBuf = array(16384, byte(0))
+    var linkBuf = array(512, byte(0))
+
+    let cn = readSmall(&(base + "/cmdline"), mut &buf)
+    let cmdline = if cn > 0 { parseCmdlineBytes(&buf[0..cn]) } else { "(none)" }
+    let cwdRaw = readlinkStr(&(base + "/cwd"), mut &linkBuf)
+    let cwd = if len(cwdRaw) > 0 { cwdRaw } else { "(unreadable)" }
+    let cgRaw = readSmallTrimmed(&(base + "/cgroup"), mut &buf)
+    let cgroup = parseCgroupV2Path(&cgRaw)
+
+    let smaps = readSmallTrimmed(&(base + "/smaps_rollup"), mut &buf)
+    var rss = "-"
+    var pss = "-"
+    var privDirty = "-"
+    var sharedClean = "-"
+    for line in strings.lines(&smaps) {
+        match strings.cut(line, ":") {
+            Some(kv) {
+                let k = strings.trim(kv.before)
+                let v = strings.trim(kv.after)
+                if k == "Rss" { rss = v }
+                else if k == "Pss" { pss = v }
+                else if k == "Private_Dirty" { privDirty = v }
+                else if k == "Shared_Clean" { sharedClean = v }
+            }
+            None {}
+        }
+    }
+
+    let fdNames = readDirNames(&(base + "/fd"), mut &dirBuf)
+    let fdStr = if len(fdNames) > 0 { len(fdNames).toStr() } else { "0 (or unreadable)" }
+
+    return $"PID: {pid}\nCommand: {cmdline}\nCWD: {cwd}\nCgroup: {cgroup}\nMemory: Rss={rss}, Pss={pss}, Private_Dirty={privDirty}, Shared_Clean={sharedClean}\nOpen FDs: {fdStr}"
+}
+
+pub fn makeLiveOps(c: LinuxCollector): tt.TaskmanOps {
+    var col = c
+    return tt.TaskmanOps{
+        sample: box fn(): tt.SysSnapshot { return col.sample() },
+        sendSignal: box fn(pid: int, sig: int): Result[Unit, str] { return liveKill(pid, sig) },
+        setEfficiency: box fn(pid: int, on: bool): Result[Unit, str] { return liveSetEfficiency(pid, on) },
+        inspectProc: box fn(pid: int): str { return liveInspectProc(pid) },
+        serviceAction: box fn(_scope: &str, _unit: &str, _act: &str): Result[Unit, str] {
+            return Err("systemd integration not yet enabled")
+        },
+        serviceLogs: box fn(_scope: &str, _unit: &str): str {
+            return ""
+        },
+        setStartupEnabled: box fn(_ent: &tt.StartupEntry, _en: bool): Result[Unit, str] {
+            return Err("startup management not yet enabled")
+        },
+    }
+}
