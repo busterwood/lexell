@@ -139,21 +139,34 @@ Instead of recreating Linux's 30-million-line Ring-0 `drivers/` monolith, LexKer
 
 ---
 
-## What is verified live today (30 automated KVM gates, Gates 0–29)
+## Head-to-Head KVM Benchmarks: LexKernel vs. Linux 7.3.6
+
+Measured on identical QEMU 11.1.3 KVM guests (`-enable-kvm -cpu host -smp 2 -m 512M`, identical `virtio-blk-pci`, median of 3 runs via [`run_vs_linux.py`](lexell/kernel-poc/benchmarks/run_vs_linux.py)):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
+  <img alt="Head-to-head KVM benchmark chart comparing LexKernel vs Linux 7.3.6 on 64 KiB and 32 KiB cross-core IPC latency (20 us vs 129 us P99), verified disk-to-CRC32C-to-TCP serving (65 us with 0 syscalls vs 61 us with 3 syscalls), and WLM disk read latency under load" src="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
+</picture>
+
+---
+
+## What is verified live today (33 automated KVM gates, Gates 0–32)
 
 Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel with **zero `gcc`** (`lxlc --kernel --emit-obj` + `as` + `ld`, plus `--emit-c` cross-check) and proves the following live on QEMU/KVM:
 
-| Capability | Live KVM Measurement (Gates 0–29) |
+| Capability | Live KVM Measurement (Gates 0–32) |
 |---|---|
-| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `177` `_Static_assert`s, static acyclic `< 12 KiB` stack proof, **`24,037` Ring-0 LOC (< 25K ceiling)**, `0` leaked frames across all 30 gates |
+| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `178` `_Static_assert`s, static acyclic `< 12 KiB` stack proof, **`24,210` Ring-0 LOC (< 25K ceiling)**, `0` leaked frames across all 33 gates |
 | **Zero-GCC native kernel build** | Full kernel compiled directly to x86-64 ELF64 in **0.15 s** (542 KiB) |
 | **In-guest self-compile & live self-hot-swap** | Inside LexellKernel: `lxlc` (**198 ms**) + `as` (**14 ms**) + `ld` (**12 ms**) + live `SYS_LEXELL_KEXEC_CORE` (**1 ms**) upgrades `0.1.0-shared-nothing` → `0.3.0-self-compiled-in-guest` with **0 reboot** |
 | **Zero-drop live HTTP hot-swap under load** | **50/50 HTTP 200 OK** across a live `v1 → v2` kernel swap mid-stream (**0 dropped requests**, **0 dropped tasks**) |
 | **WLM SLA latency under 100% batch saturation** | Unloaded `QOS_LATENCY_SLA`: **25 µs P50 / 38 µs P99**; under 2 saturating `QOS_BATCH_BG` CPU+disk workers (274 ops): **40 µs P50 / 59 µs P99** (0 tail-latency collapse, 0 batch starvation) |
 | **Chained Disk → CRC32C → Net channel** | `BLK_READ_4K → VERIFY_CRC32C → NET_SEND` + `NET_RECV`: **0 I/O syscalls**, 4,096 verified bytes delivered to host TCP client, corrupt CRC aborted with `-74` (`-EBADMSG`) and **0 corrupt bytes sent** |
-| **Zero-copy page-grant IPC & Shadow Pairs** | 64 KiB `SHARE_RO` (hardware `SIGSEGV` RO verified) + 32 KiB `MOVE` with **0 byte copies** & **0 leaked frames** (entire boot-to-shutdown Gate 18 test incl. 24 disk reads, `fork`/`SIGSEGV` probe & CRC32C: 5 timer ticks); Tandem shadow failover in **0 ms tick delta** |
-| **Dynamic N-core SMP & bare-metal hardware** | **8-core `-smp 8`** dynamic boot arenas (12 `musl` pthreads, O(1)-bucketed lock-free futex, TLB shootdowns, `live_pages=22`); **ACPI (`MADT`/`MCFG` ECAM/`DMAR`/`FADT`)**, `IA32_PAT` WC+UC, **`/dev/fb0` WC `mmap`**, **2-queue MSI-X NVMe** (`17` IRQs across Cores 0 & 1) |
-| **Intel VT-d IOMMU & LexVFIO Ring-3 drivers** | **Gate 27:** Hardware VT-d blocked rogue DMA (`fault=0x200000 sid=0x0028 reason=0x05`) + Ring-3 NVMe via `LXL_CQE_F_IRQ` + crash/FLR/respawn (`gen 1→2→3`). **Gate 28:** Ring-3 Intel `e1000e` NIC (**0 NIC LOC in Ring 0**) with zero-copy `SQE_F_GRANT_VFIO_DMA` + mid-stream `SIGKILL`/respawn (`6` live host UDP echoes, `faults=0`). **Gate 29:** Ring-3 xHCI USB 3.x (**0 USB LOC in Ring 0**) HID keyboard + BOT mass storage (`33` MSI-X IRQs, `faults=0`, disk verified) |
+| **Zero-copy page-grant IPC & Shadow Pairs** | **Gate 30 microbench:** 64 KiB `SHARE_RO` = **`13 µs` P50 / `20 µs` P99** (`0` B copied, **6.45× tighter P99** than Linux 7.3.6 `pipe()` at `129 µs`); 32 KiB `MOVE` = **`13 µs` P50 / `18 µs` P99** (**3.7× tighter P99** than Linux `67 µs`); hardware `SIGSEGV` RO verified; Tandem shadow failover in **0 ms tick delta** |
+| **Dynamic N-core SMP & bare-metal hardware** | **8-core `-smp 8`** dynamic boot arenas (12 `musl` pthreads, O(1)-bucketed lock-free futex, TLB shootdowns, `live_pages=22`); **ACPI (`MADT`/`MCFG` ECAM/`DMAR`/`IVRS`/`FADT`)**, `IA32_PAT` WC+UC, **`/dev/fb0` WC `mmap`**, **2-queue MSI-X NVMe** (`17` IRQs across Cores 0 & 1) |
+| **Intel VT-d IOMMU & LexVFIO Ring-3 drivers** | **Gate 27:** VT-d blocked rogue DMA (`fault=0x200000 sid=0x0028 reason=0x05`) + Ring-3 NVMe via `LXL_CQE_F_IRQ` + crash/FLR/respawn (`gen 1→2→3`). **Gate 28:** Ring-3 Intel `e1000e` NIC (**0 NIC LOC in Ring 0**) with zero-copy `SQE_F_GRANT_VFIO_DMA` + `SIGKILL`/respawn (`6` live UDP echoes, `faults=0`). **Gate 29:** Ring-3 xHCI USB 3.x (**0 USB LOC in Ring 0**) HID + BOT mass storage (`33` IRQs, `faults=0`) |
+| **Pure-64-bit UEFI Appliance & Self-Healing Init** | **Gate 31:** PID 1 `lexinit` auto-respawns `SIGKILL`'d `e1000e_drv` (MSI-X steered to Core 1: `vfio_c1=11`) with real RFC 2131 DHCP (`10.0.2.15`) + concurrent `xhci_drv`. **Gate 32:** Real 82 MiB GPT UEFI disk (`lexell-os.img`) booted under **pure 64-bit OVMF UEFI** (zero BIOS, zero ISO), mounts GPT Partition 2 `ext2`, runs DHCP + UDP + xHCI, persists `/mnt/uefi_boot_ok.txt` (`e2fsck=0`) |
 | **Unmodified Linux userland** | Arch Linux **`/usr/bin/bash`**, **`/usr/bin/python3` (3.14.10)**, **`/usr/bin/curl`** (27 `.so` libs, 8 KiB HTTP in 23 ms), **`/usr/bin/lua`**, **`/usr/bin/sqlite3`**, COW `fork()`, 4-group 5 MiB double-indirect `ext2` (`e2fsck=0`), `epoll`, Ring-3 signals |
 
 ---
@@ -161,8 +174,14 @@ Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel
 ## Try it yourself
 
 ```bash
-# Run all 30 automated live QEMU/KVM gates (0–29)
+# Run all 33 automated live QEMU/KVM gates (0–32)
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+
+# Run head-to-head LexKernel vs. Linux KVM benchmarks
+python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
+
+# Build a bootable 64-bit UEFI GPT disk image (lexell-os.img)
+bash lexell/kernel-poc/scripts/build_uefi_disk.sh /tmp/lexell-os.img
 
 # Boot an interactive LexellKernel serial console
 bash lexell/kernel-poc/scripts/run_interactive.sh

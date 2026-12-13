@@ -305,3 +305,16 @@ Before compiling `lib/*.lxl` and `kernel/*.lxl`, inspect the Lexell compiler (`c
   - 100% Ring-3 Intel 82574L (`e1000e`) driver (`userspace/driver_m3_e1000e.c`, **0 `e1000e` LOC in Ring 0**) over LexVFIO + Core 1 app worker (`userspace/driver_m3_app.c`) exchanging RX/TX frames zero-copy via `SQE_F_GRANT_VFIO_DMA` (`GRANT_MODE_SHARE_RO`/`MOVE`), serving `6` live host UDP echoes across mid-stream `SIGKILL`/respawn (`faults=0`, `live_pages=27`, `0.43s`).
 - **Driver M4 (DONE — Gate 29 — Ring-3 xHCI USB 3.x Host Controller + HID/Mass Storage):**
   - 100% Ring-3 xHCI USB 3.x host controller + USB HID boot keyboard + USB BOT mass storage (`userspace/driver_m4_xhci.c`, **0 USB LOC in Ring 0**) over LexVFIO on QEMU `q35` + `intel-iommu` + `qemu-xhci` (`33` MSI-X IRQs, `INQUIRY`/`READ(10)`/`WRITE(10)` verified on host `usb.img`, `faults=0`, `live_pages=27`, `0.54s`).
+
+---
+
+## Head-to-Head Benchmarks & Bootable Pure-UEFI Appliance (ALL DONE — Gates 30–32)
+
+- **Milestone P1 (DONE — Gate 30 + `benchmarks/run_vs_linux.py`):**
+  - Calibrated `RDTSC` microbenchmark for `LXL_OP_GRANT_PAGES`: 64 KiB `SHARE_RO` = **`13 µs` P50 / `20 µs` P99** (**6.45× tighter P99** than Linux 7.3.6 `pipe()` `129 µs`, `0` B copied), 32 KiB `MOVE` = **`13 µs` P50 / `18 µs` P99** (**3.7× tighter P99** than Linux `67 µs`), `live_pages=22`.
+  - Identical KVM head-to-head suite (`Linux 7.3.6` vs `LexKernel`, median of 3 runs, saved in `benchmarks/results_latest.json`): Verified 100 × 4 KiB Disk → CRC32C → TCP = `65 µs` P50 (`0` I/O syscalls/req) vs Linux `61 µs` (`3` syscalls/req); WLM saturation = `30→33 µs` P50 (`80 µs` P99). Fixed `net.lxl` unsigned ACK wraparound (`0` net Ring-0 LOC).
+- **Milestone P2 (DONE — Gate 31 — AMD-Vi `IVRS`, Multi-Core LexVFIO, Self-Healing `lexinit` & RFC 2131 DHCP):**
+  - Added AMD-Vi `IVRS` ACPI parser (`kernel/acpi.lxl`, unit-verified), multi-core LexVFIO MSI-X affinity (`OP_VFIO_IRQ` lock-free SPSC forwarding, `vfio_c0=25 vfio_c1=11`), PID 1 self-healing driver supervisor (`userspace/lexinit.c`), and standalone Ring-3 `e1000e_drv` (real RFC 2131 DHCP acquiring `10.0.2.15` twice across `SIGKILL` auto-respawn) + `xhci_drv` (`live_pages=27`).
+- **Milestone P3 (DONE — Gate 32 — Native GPT Partition 2 `ext2` & Pure-64-bit OVMF UEFI Appliance Disk):**
+  - Added GPT `"EFI PART"` Partition 2 detection in `kernel/ext2.lxl` (Ring-0 total: **`24,210` LOC**, strictly `< 25,000`), rootless FAT32 ESP generator (`scripts/make_fat32_esp.py`, EDK2 `>= 65,525` clusters compliant), and `scripts/build_uefi_disk.sh` producing an 82 MiB GPT UEFI disk (`lexell-os.img`).
+  - Gate 32 verified live under **real 64-bit OVMF UEFI (`OVMF_CODE.4m.fd`, zero BIOS, zero ISO)**: Limine `BOOTX64.EFI` → `LexellKernel` → GPT Partition 2 `ext2` at LBA `71680` → `lexinit` launches `/mnt/bin/{xhci_drv,e1000e_drv}` → Core 1 MSI-X (`vfio_c1=6`) + DHCP + live UDP echoes + persistent `/mnt/uefi_boot_ok.txt` (`e2fsck -fn` rc=0, `live_pages=31`).
