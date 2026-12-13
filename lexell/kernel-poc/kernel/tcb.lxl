@@ -1,0 +1,442 @@
+// kernel/tcb.lxl -- Flat TCB layout, BootInfo, and per-core shared-nothing CoreLocal
+import "arch"
+import "./pmm"
+import "./uart"
+import "./virtio_blk"
+import "./lexring"
+import "./pipe"
+import "./vfs"
+import "./ext2"
+import "./net"
+import "./wlm"
+import "./ffdc"
+import "./nvme"
+import "./fb"
+import "./kbd"
+
+pub const CORE_SCHEMA_V1: u32 = 1
+
+pub const MAX_CORES = 16
+pub const MAX_TCBS = 64
+pub const TCB_MASK = 63
+pub const MAX_FUTEX_WAITERS = 256
+
+pub const MAX_FDS           = 32
+pub const FD_NONE: byte       = 0
+pub const FD_SERIAL: byte     = 1
+pub const FD_PIPE_READ: byte  = 2
+pub const FD_PIPE_WRITE: byte = 3
+pub const FD_BLKDEV: byte     = 4
+pub const FD_VFS_FILE: byte   = 5
+pub const FD_VFS_DIR: byte    = 6
+pub const FD_DEV_NULL: byte   = 7
+pub const FD_DEV_ZERO: byte   = 8
+pub const FD_EXT2_FILE: byte  = 9
+pub const FD_EXT2_DIR: byte   = 10
+pub const FD_SOCKET: byte     = 11
+pub const FD_DEV_URANDOM: byte = 12
+pub const FD_EPOLL: byte      = 13
+pub const FD_EVENTFD: byte    = 14
+pub const FD_PROC_FFDC: byte  = 15
+pub const FD_NVME_DEV: byte   = 16
+pub const FD_PROC_FB: byte    = 17
+
+pub const FD_FLAG_ACCMODE_MASK: byte = 0x03
+pub const FD_FLAG_CLOEXEC: byte      = 0x04
+pub const FD_FLAG_APPEND: byte       = 0x08
+pub const FD_FLAG_NONBLOCK: byte     = 0x10
+
+pub const SA_FLAG_SIGINFO: byte   = 0x01
+pub const SA_FLAG_RESETHAND: byte = 0x02
+pub const SA_FLAG_NODEFER: byte   = 0x04
+pub const SA_FLAG_RESTART: byte   = 0x08
+
+pub const MAX_EPOLLS        = 8
+pub const EPOLL_MASK        = 7
+pub const MAX_EPOLL_WATCHES = 16
+pub const MAX_EVENTFDS      = 16
+pub const EVENTFD_MASK      = 15
+
+pub const MODE_IRET: byte   = 0
+pub const MODE_SYSRET: byte = 1
+
+// Populated by boot/boot.S from Limine responses
+pub type BootInfo = extern value record {
+    pub hhdmBase: u64          // +0
+    pub kernelCr3: u64         // +8
+    pub usablePhysBase: u64    // +16
+    pub usablePhysLen: u64     // +24
+    pub mod0Vaddr: u64         // +32 (hello_wc_musl.elf)
+    pub mod0Size: u64          // +40
+    pub mod1Vaddr: u64         // +48 (lexell_ring_worker.elf)
+    pub mod1Size: u64          // +56
+    pub bspApicId: byte        // +64
+    pub ap1ApicId: byte        // +65
+    pub mod2NoSpawn: byte      // +66 (1 if mod2 cmdline starts with "exec")
+    pub pad: [5]byte           // +67..71
+    pub mod2Vaddr: u64         // +72 (optional 3rd boot module)
+    pub mod2Size: u64          // +80
+    pub cpuCount: u32          // +88 (clamped 1..16)
+    pub ap2ApicId: byte        // +92
+    pub ap3ApicId: byte        // +93
+    pub padCpu: u16            // +94
+    pub dynArenaBase: u64      // +96
+    pub dynRingBase: u64       // +104
+    pub fbAddr: u64            // +112
+    pub fbWidth: u32           // +120
+    pub fbHeight: u32          // +124
+    pub fbPitch: u32           // +128
+    pub fbBpp: u16             // +132
+    pub fbPad: u16             // +134
+    pub apicIds: [16]byte      // +136..151
+}
+
+// Prefix offsets +0..+159 MUST match trap.S `.equ REG_*` constants!
+pub type SavedRegs = extern value record {
+    pub rax: u64               // +0
+    pub rbx: u64               // +8
+    pub rcx: u64               // +16
+    pub rdx: u64               // +24
+    pub rsi: u64               // +32
+    pub rdi: u64               // +40
+    pub rbp: u64               // +48
+    pub r8:  u64               // +56
+    pub r9:  u64               // +64
+    pub r10: u64               // +72
+    pub r11: u64               // +80
+    pub r12: u64               // +88
+    pub r13: u64               // +96
+    pub r14: u64               // +104
+    pub r15: u64               // +112
+    pub rip: u64               // +120
+    pub rsp: u64               // +128
+    pub rflags: u64            // +136
+    pub fsBase: u64            // +144
+    pub cr3: u64               // +152
+}
+
+pub type TaskState = value closed {
+    Free
+    Ready
+    Running
+    Waiting
+    Zombie
+}
+
+pub type SyscallCont = value closed {
+    None
+    SleepUntil { wakeTick: u64 }
+    WaitVirtioBlk { physDst: u64; len: u32 }
+    WaitChild { targetPid: i32; statusUserVa: u64 }
+    WaitPipeWrite { pipeIdx: u16; bufVa: u64; totalLen: u32; written: u32 }
+    WaitSerialRead { userBufVa: u64; maxLen: u32 }
+    WaitFutex { physAddr: u64 }
+    WaitNetAccept { sockIdx: u16; addrUserVa: u64; addrLenUserVa: u64 }
+    WaitNetConnect { sockIdx: u16 }
+    WaitNetRecv { sockIdx: u16; userBufVa: u64; maxLen: u32 }
+    WaitNetRecvFrom { sockIdx: u16; userBufVa: u64; maxLen: u32; addrUserVa: u64; addrLenUserVa: u64 }
+    WaitNetRecvMsg { sockIdx: u16; msgUserVa: u64; flags: u32 }
+    WaitPoll { fdsUserVa: u64; nfds: u32; deadlineTick: u64 }
+    WaitSelect { nfds: u32; readFdsVa: u64; writeFdsVa: u64; exceptFdsVa: u64; deadlineTick: u64 }
+    WaitEpoll { epollIdx: u16; eventsUserVa: u64; maxEvents: u32; deadlineTick: u64 }
+    WaitEventFd { efdIdx: u16; userBufVa: u64 }
+    WaitGrant { outInfoVa: u64; deadlineTick: u64 }
+    WaitShadow { outEventVa: u64; deadlineTick: u64 }
+}
+
+pub type EpollWatch = value record {
+    pub used: bool
+    pub fd: i32
+    pub events: u32
+    pub data: u64
+}
+
+pub type EpollInst = value record {
+    pub used: bool
+    pub refCount: byte
+    pub watches: [16]EpollWatch
+}
+
+pub type EventFdSlot = value record {
+    pub used: bool
+    pub refCount: byte
+    pub flags: byte
+    pub counter: u64
+}
+
+pub type FutexWaiter = value record {
+    pub used: bool
+    pub coreId: byte
+    pub tcbIdx: byte
+    pub pad: byte
+    pub physAddr: u64
+}
+
+pub type PendingThreadSpawn = value record {
+    pub hasA: bool
+    pub hasB: bool
+    pub rip: u64
+    pub rsp: u64
+    pub fsBase: u64
+    pub cr3: u64
+    pub clearChildTid: u64
+    pub tid: u16
+    pub tgid: u16
+    pub rflags: u32
+    pub rbx: u64
+    pub rbp: u64
+    pub r12: u64
+    pub r13: u64
+    pub r14: u64
+    pub r15: u64
+    pub enclave: wlm.EnclaveTag
+}
+
+pub const SHADOW_EVENT_CQE: u32     = 1
+pub const SHADOW_EVENT_PROMOTE: u32 = 2
+
+pub type ShadowEvent = value record {
+    pub kind: u32
+    pub seq: u32
+    pub result: i32
+    pub trapCode: u32
+    pub coroPtr: u64
+    pub failTick: u64
+}
+
+pub type PendingGrant = value record {
+    pub valid: bool
+    pub mode: byte
+    pub senderCore: byte
+    pub ownerTcbIdx: byte
+    pub pageCount: u32
+    pub grantSeq: u32
+    pub arenaOffset: u32
+    pub physBase: u64
+    pub coroPtr: u64
+    pub enclave: wlm.EnclaveTag
+}
+
+pub type FdEntry = value record {
+    pub kind: byte
+    pub flags: byte
+    pub targetIdx: u16
+    pub offset: u32
+}
+
+pub type Tcb = extern value record {
+    pub regs: SavedRegs        // +0..159
+    pub entryMode: byte        // +160 (MODE_IRET=0, MODE_SYSRET=1)
+    pub fpuUsed: byte          // +161 (0=needs fninit+ldmxcsr, 1=fxsave64 valid)
+    pub generation: u16        // +162
+    pub id: u16                // +164
+    pub pad1: u16              // +166
+    pub brkBase: u64           // +168
+    pub brkCurrent: u64        // +176
+    pub mmapNext: u64          // +184
+    pub fpuStatePtr: u64       // +192 (16-byte aligned 512-byte fxsave64 buffer)
+    pub parentIdx: byte        // +200 (0xff = no parent / top-level boot task)
+    pub waitStatus: u32        // +204 (Linux wstatus)
+    pub enclave: wlm.EnclaveTag
+    pub umask: u32
+    pub fds: [32]FdEntry
+    pub cwdLen: u16
+    pub cwd: [64]byte
+    pub execPathLen: u16
+    pub execPath: [64]byte
+    pub clearChildTid: u64
+    pub isThread: bool
+    pub tgid: u16
+    pub state: TaskState
+    pub cont: SyscallCont
+    pub sigHandlers: [32]u64
+    pub sigRestorers: [32]u64
+    pub sigFlags: [32]byte
+    pub sigMask: u64
+    pub sigPending: u64
+    pub alarmTick: u64
+    pub alarmIntervalTicks: u64
+    pub grantPageCount: u16
+    pub grantMode: byte
+    pub grantSenderCore: byte
+    pub grantOwnerTcbIdx: byte
+    pub grantPad: [3]byte
+    pub grantPhysBase: u64
+    pub grantArenaOffset: u32
+    pub grantSeq: u32
+}
+
+// Prefix offsets +0..+79 MUST match trap.S `.equ CL_*` constants!
+pub type CoreLocal = extern value record {
+    pub ticks: u64             // +0  : CL_TICKS
+    pub kernelRsp: u64         // +8  : CL_KERNEL_RSP
+    pub activeTcbPtr: u64      // +16 : CL_ACTIVE_TCB
+    pub scratchUserRsp: u64    // +24 : CL_SCRATCH_RSP
+    pub activeCr3: u64         // +32 : CL_ACTIVE_CR3
+    pub activeFsBase: u64      // +40 : CL_ACTIVE_FS
+    pub txRingPtr: u64         // +48 : CL_TX_RING_PTR (passed in RSI by trap.S!)
+    pub rxRingPtr: u64         // +56 : CL_RX_RING_PTR (passed in RDX by trap.S!)
+    pub lastFpuTcbPtr: u64     // +64 : CL_LAST_FPU_TCB
+    pub fpuPoolPtr: u64        // +72 : CL_FPU_POOL_PTR
+
+    pub syscallsHandled: u64   // +80
+    pub timerPreempts: u64     // +88
+    pub virtioIrqs: u64        // +96
+    pub activeTaskCount: u32   // +104
+    pub lastExitStatus: u32    // +108
+
+    pub hhdmBase: u64
+    pub kernelCr3: u64
+    pub userFaults: u64
+    pub defaultPipeHandle: u32
+    pub coreId: byte
+    pub hasSerial: bool
+    pub activeIdx: byte
+    pub bootCoreId: byte       // +143 (populated by boot.S before ap1Main)
+    pub schemaVersion: u32     // +144 (CORE_SCHEMA_V1)
+    pub inRecovery: byte       // +148
+    pub padRec: [3]byte        // +149..151
+    pub lastSyscallNo: u64     // +152
+    pub softTrapMsgPtr: u64    // +160
+    pub softTrapMsgLen: u64    // +168
+    pub softTrapWherePtr: u64  // +176
+    pub idtVaddr: u64          // +184
+    pub hotswapEnterRip: u64   // +192
+    pub hotswapSyscallRip: u64 // +200
+    pub hotswapTimerRip: u64   // +208
+    pub hotswapBlkRip: u64     // +216
+    pub hotswapUpdateIdt: byte // +224
+    pub hotswapAckedCores: byte // +225
+    pub hotswapAckedMask: u16  // +226
+    pub kernelVersion: u32     // +228
+    pub hotswapCount: u32      // +232
+    pub hotswapMappedPages: u32 // +236
+    pub nextPid: u16
+    pub cpuCount: byte
+    pub nextThreadCore: byte
+    pub sharedCr3Mask: u16
+    pub remoteLiveThreads: u32
+    pub tlbAckCount: u32
+    pub mod0Vaddr: u64
+    pub mod0Size: u64
+    pub mod1Vaddr: u64
+    pub mod1Size: u64
+    pub mod2Vaddr: u64
+    pub mod2Size: u64
+    pub peerTxPtrs: [16]u64
+    pub peerRxPtrs: [16]u64
+    pub tlbEpoch: u64
+    pub tlbShootdowns: u64
+    pub futexOps: u64
+    pub futexWaiters: [256]FutexWaiter
+    pub futexBucketCounts: [64]u16
+    pub pendingSpawn: PendingThreadSpawn
+    pub pendingGrant: PendingGrant
+    pub shadowHead: u32
+    pub shadowTail: u32
+    pub shadowSeq: u32
+    pub shadowRing: [16]ShadowEvent
+
+    pub critHead: u32
+    pub critTail: u32
+    pub critRing: [64]byte
+
+    pub interHead: u32
+    pub interTail: u32
+    pub interRing: [64]byte
+
+    pub batchHead: u32
+    pub batchTail: u32
+    pub batchRing: [64]byte
+
+    pub lastBatchRunTick: u64
+
+    pub ttyRxHead: u32
+    pub ttyRxTail: u32
+    pub ttyLineCount: u32
+    pub interactiveMode: bool
+    pub ttyRxBuf: [256]byte
+
+    pub serial: uart.Uart16550
+    pub pool: pmm.FramePool
+    pub blkQueue: virtio_blk.CoreBlkQueue
+    pub nativeRing: lexring.AttachedNativeRing
+    pub pipes: [8]pipe.CorePipe
+    pub vfs: vfs.CoreVfs
+    pub ext2: ext2.CoreExt2
+    pub net: net.CoreNet
+    pub epolls: [8]EpollInst
+    pub eventfds: [16]EventFdSlot
+    pub ffdc: ffdc.FfdcRing
+    pub nvme: nvme.CoreNvme
+    pub fb: fb.CoreFb
+    pub kbd: kbd.CoreKbd
+    pub tcbs: [64]Tcb
+}
+
+pub fn futexBucket(physAddr: u64): int {
+    return int(((physAddr >> 12) ^ (physAddr >> 2)) & 63)
+}
+
+pub fn (c: mut &CoreLocal) clearFutexWaiterForTcb(coreId: byte, tcbIdx: byte) {
+    for w in 0..MAX_FUTEX_WAITERS {
+        if c.futexWaiters[w].used &&
+           c.futexWaiters[w].coreId == coreId &&
+           c.futexWaiters[w].tcbIdx == tcbIdx {
+            let b = futexBucket(c.futexWaiters[w].physAddr)
+            c.futexWaiters[w].used = false
+            if c.futexBucketCounts[b] > 0 {
+                c.futexBucketCounts[b] -= 1
+            }
+        }
+    }
+}
+
+pub fn (c: mut &CoreLocal) enqueueReady(idx: byte) {
+    let slot = int(idx) & TCB_MASK
+    c.tcbs[slot].state = TaskState.Ready
+    let qos = c.tcbs[slot].enclave.qosClass
+    if qos <= wlm.QOS_LATENCY_SLA {
+        let t = c.critTail
+        c.critRing[int(t) & TCB_MASK] = idx
+        c.critTail = t +% 1
+    } else if qos == wlm.QOS_INTERACTIVE {
+        let t = c.interTail
+        c.interRing[int(t) & TCB_MASK] = idx
+        c.interTail = t +% 1
+    } else {
+        let t = c.batchTail
+        c.batchRing[int(t) & TCB_MASK] = idx
+        c.batchTail = t +% 1
+    }
+}
+
+pub fn (c: mut &CoreLocal) popReady(): Option[byte] {
+    let critAvail  = (c.critHead != c.critTail)
+    let interAvail = (c.interHead != c.interTail)
+    let batchAvail = (c.batchHead != c.batchTail)
+
+    if !critAvail && batchAvail && (c.ticks -% c.lastBatchRunTick) >= 32 {
+        let idx = c.batchRing[int(c.batchHead) & TCB_MASK]
+        c.batchHead = c.batchHead +% 1
+        c.lastBatchRunTick = c.ticks
+        return Some(idx)
+    }
+    if critAvail {
+        let idx = c.critRing[int(c.critHead) & TCB_MASK]
+        c.critHead = c.critHead +% 1
+        return Some(idx)
+    }
+    if interAvail {
+        let idx = c.interRing[int(c.interHead) & TCB_MASK]
+        c.interHead = c.interHead +% 1
+        return Some(idx)
+    }
+    if batchAvail {
+        let idx = c.batchRing[int(c.batchHead) & TCB_MASK]
+        c.batchHead = c.batchHead +% 1
+        c.lastBatchRunTick = c.ticks
+        return Some(idx)
+    }
+    return None
+}

@@ -1,0 +1,673 @@
+// The freestanding kernel C target (--kernel --emit-c). Validate only emitted
+// definitions and their IR, not unused declarations in the hosted prelude.
+import "./ir"
+import "./syntax" as sx
+import "strings"
+
+const MAX_KERNEL_STACK_BYTES = 12288
+
+const INT_NAMES: []str = ["int", "i32", "u32", "u64", "byte", "u16", "i128", "u128"]
+const OPS: []str = ["add", "sub", "mul", "wadd", "wsub", "wmul", "div", "rem", "neg", "shl", "shr"]
+const EXTRA_RT: []str = ["rt_idx", "rt_sidx", "rt_sub", "rt_str_bytes", "rt_str_byte", "rt_str_eq", "rt_panic", "rt_trap"]
+const INTRINSICS: []str = [
+    "lxl_inb", "lxl_outb", "lxl_inl", "lxl_outl",
+    "lxl_rdmsr", "lxl_wrmsr",
+    "lxl_mmio_read8", "lxl_mmio_write8",
+    "lxl_mmio_read16", "lxl_mmio_write16",
+    "lxl_mmio_read32", "lxl_mmio_write32",
+    "lxl_mmio_write64",
+    "lxl_load_acquire_u32", "lxl_load_acquire_u64",
+    "lxl_store_release_u32", "lxl_store_release_u64",
+    "lxl_sti_hlt", "lxl_cli_hlt", "lxl_pause",
+    "lxl_read_cr3", "lxl_write_cr3",
+    "lxl_phys_slice_mut", "lxl_virt_slice", "lxl_addr_of",
+    "lxl_syscall_entry_addr", "lxl_resume_tcb_raw"
+]
+
+fn nodeUsesFunc(p: &ir.Ir, x: int, target: &str): bool {
+    if x < 0 { return false }
+    let n = &p.nodes[x]
+    if n.k == ir.E_FUNC && p.funcs[n.a].asmName == target { return true }
+    let kd = ir.KIDS[n.k]
+    if (kd == ir.K_A || kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_FOR || kd == ir.K_CALL) && nodeUsesFunc(p, n.a, target) {
+        return true
+    }
+    if (kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_FOR) && nodeUsesFunc(p, n.b, target) { return true }
+    if (kd == ir.K_ABC || kd == ir.K_FOR) && nodeUsesFunc(p, n.c, target) { return true }
+    if kd == ir.K_FOR && nodeUsesFunc(p, n.d, target) { return true }
+    if kd == ir.K_CALL || kd == ir.K_CLIT {
+        for i in 0..p.listLen(n.b) {
+            if nodeUsesFunc(p, p.listAt(n.b, i), target) { return true }
+        }
+    }
+    if kd == ir.K_BLOCK {
+        for i in 0..p.listLen(n.a) {
+            if nodeUsesFunc(p, p.listAt(n.a, i), target) { return true }
+        }
+    }
+    if kd == ir.K_DECL {
+        if nodeUsesFunc(p, n.b, target) { return true }
+        if n.c >= 0 {
+            for i in 0..p.listLen(n.c) {
+                if nodeUsesFunc(p, p.listAt(n.c, i), target) { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn usesIntrinsic(p: &ir.Ir, name: &str): bool {
+    let target = "intrinsic:" + name
+    for f in p.nRtFuncs..len(p.funcs) {
+        if p.funcs[f].body >= 0 && nodeUsesFunc(p, p.funcs[f].body, &target) { return true }
+    }
+    return false
+}
+
+pub fn preamble(p: &ir.Ir): str {
+    var out = `#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+extern _Noreturn void rt_kernel_panic(const uint8_t *, size_t, const char *);
+#define STOP(msg, w) rt_kernel_panic((const uint8_t *)(msg), sizeof(msg) - 1, (w))
+typedef struct { const char* p; uint32_t len, cap; } lxl_str;
+typedef struct { void* data; int64_t len; } lxl_slice;
+typedef struct { void* fn; void* env; } lxl_clo;
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+#define I128_MIN ((i128)((u128)1 << 127))
+#define U128_MAX (~(u128)0)
+#define I128_MAX ((i128)(U128_MAX >> 1))
+#define INT_OPS(N, T, MIN, BITS, SIGNED) \
+static inline T rt_add_##N(T a, T b, const char *w) { \
+    T r; if (__builtin_add_overflow(a, b, &r)) STOP("integer overflow", w); return r; } \
+static inline T rt_sub_##N(T a, T b, const char *w) { \
+    T r; if (__builtin_sub_overflow(a, b, &r)) STOP("integer overflow", w); return r; } \
+static inline T rt_mul_##N(T a, T b, const char *w) { \
+    T r; if (__builtin_mul_overflow(a, b, &r)) STOP("integer overflow", w); return r; } \
+static inline T rt_wadd_##N(T a, T b) { T r; __builtin_add_overflow(a, b, &r); return r; } \
+static inline T rt_wsub_##N(T a, T b) { T r; __builtin_sub_overflow(a, b, &r); return r; } \
+static inline T rt_wmul_##N(T a, T b) { T r; __builtin_mul_overflow(a, b, &r); return r; } \
+static inline T rt_neg_##N(T a, const char *w) { return rt_sub_##N((T)0, a, w); } \
+static inline T rt_div_##N(T a, T b, const char *w) { \
+    if (b == 0) STOP("division by zero", w); \
+    if (SIGNED && a == MIN && b == (T)-1) STOP("integer overflow", w); \
+    return a / b; } \
+static inline T rt_rem_##N(T a, T b, const char *w) { \
+    if (b == 0) STOP("division by zero", w); \
+    if (SIGNED && a == MIN && b == (T)-1) STOP("integer overflow", w); \
+    return a % b; } \
+static inline T rt_shl_##N(T a, int64_t n, const char *w) { \
+    if (n < 0 || n >= BITS) STOP("shift count out of range", w); \
+    return (T)((u128)a << n); } \
+static inline T rt_shr_##N(T a, int64_t n, const char *w) { \
+    if (n < 0 || n >= BITS) STOP("shift count out of range", w); \
+    return a >> n; }
+INT_OPS(int, int64_t, INT64_MIN, 64, 1)
+INT_OPS(i32, int32_t, INT32_MIN, 32, 1)
+INT_OPS(u32, uint32_t, 0, 32, 0)
+INT_OPS(u64, uint64_t, 0, 64, 0)
+INT_OPS(byte, uint8_t, 0, 8, 0)
+INT_OPS(u16, uint16_t, 0, 16, 0)
+INT_OPS(i128, i128, I128_MIN, 128, 1)
+INT_OPS(u128, u128, 0, 128, 0)
+#define RT_CV(N, T, LO, HI) \
+static inline T rt_cvs_##N(i128 v, const char *w) { \
+    if (v < (i128)(LO) || ((HI) >= 0 && (u128)v > (u128)(HI) && v >= 0)) \
+        STOP("conversion overflow", w); \
+    return (T)v; } \
+static inline T rt_cvu_##N(u128 v, const char *w) { \
+    if (v > (u128)(HI)) STOP("conversion overflow", w); \
+    return (T)v; }
+RT_CV(int, int64_t, INT64_MIN, INT64_MAX)
+RT_CV(i32, int32_t, INT32_MIN, INT32_MAX)
+RT_CV(u32, uint32_t, 0, UINT32_MAX)
+RT_CV(u64, uint64_t, 0, UINT64_MAX)
+RT_CV(byte, uint8_t, 0, 255)
+RT_CV(u16, uint16_t, 0, UINT16_MAX)
+RT_CV(i128, i128, I128_MIN, I128_MAX)
+RT_CV(u128, u128, 0, U128_MAX)
+static inline int64_t rt_idx(int64_t i, int64_t len, const char *w) {
+    if (i < 0 || i >= len) STOP("index out of range", w);
+    return i;
+}
+static inline int64_t rt_sidx(int64_t i, int64_t len, const char *w) {
+    if (i < 0 || i >= len) STOP("string index out of range", w);
+    return i;
+}
+static inline lxl_slice rt_sub(lxl_slice s, int64_t lo, int64_t hi, size_t size, const char *w) {
+    if (lo < 0 || hi < lo || hi > s.len) STOP("slice range out of bounds", w);
+    return (lxl_slice){(char *)s.data + (size_t)lo * size, hi - lo};
+}
+static inline lxl_slice rt_str_bytes(lxl_str s) { return (lxl_slice){(void *)(uintptr_t)s.p, (int64_t)s.len}; }
+static inline uint8_t rt_str_byte(lxl_str s, int64_t i, const char *w) {
+    if (i < 0 || i >= (int64_t)s.len) STOP("string index out of range", w);
+    return (uint8_t)s.p[i];
+}
+static inline bool rt_str_eq(lxl_str a, lxl_str b) {
+    if (a.len != b.len) return false;
+    if (a.p == b.p) return true;
+    for (uint32_t i = 0; i < a.len; i++) {
+        if ((uint8_t)a.p[i] != (uint8_t)b.p[i]) return false;
+    }
+    return true;
+}
+static inline _Noreturn void rt_panic(lxl_str msg, const char *w) {
+    rt_kernel_panic((const uint8_t *)msg.p, (size_t)msg.len, w);
+}
+static inline _Noreturn void rt_trap(int code, const char *msg, const char *w) {
+    (void)code;
+    size_t len = 0;
+    while (msg[len] != '\0') len++;
+    rt_kernel_panic((const uint8_t *)msg, len, w);
+}
+static inline int64_t lxl_bit_ctz64(uint64_t x) { return x ? (int64_t)__builtin_ctzll(x) : 64LL; }
+static inline int64_t lxl_bit_clz64(uint64_t x) { return x ? (int64_t)__builtin_clzll(x) : 64LL; }
+static inline int64_t lxl_bit_popcnt64(uint64_t x) { return (int64_t)__builtin_popcountll(x); }
+static inline int64_t lxl_bit_ctz32(uint32_t x) { return x ? (int64_t)__builtin_ctz(x) : 32LL; }
+static inline int64_t lxl_bit_clz32(uint32_t x) { return x ? (int64_t)__builtin_clz(x) : 32LL; }
+static inline int64_t lxl_bit_popcnt32(uint32_t x) { return (int64_t)__builtin_popcount(x); }
+static inline uint8_t lxl_inb(uint16_t port) {
+    uint8_t v;
+    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+static inline void lxl_outb(uint16_t port, uint8_t val) {
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
+}
+static inline uint32_t lxl_inl(uint16_t port) {
+    uint32_t v;
+    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+static inline void lxl_outl(uint16_t port, uint32_t val) {
+    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
+}
+static inline uint64_t lxl_rdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+static inline void lxl_wrmsr(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)val, hi = (uint32_t)(val >> 32);
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
+}
+static inline uint8_t lxl_mmio_read8(uint64_t va) { return *(volatile uint8_t *)(uintptr_t)va; }
+static inline void lxl_mmio_write8(uint64_t va, uint8_t v) { *(volatile uint8_t *)(uintptr_t)va = v; }
+static inline uint16_t lxl_mmio_read16(uint64_t va) { return *(volatile uint16_t *)(uintptr_t)va; }
+static inline void lxl_mmio_write16(uint64_t va, uint16_t v) { *(volatile uint16_t *)(uintptr_t)va = v; }
+static inline uint32_t lxl_mmio_read32(uint64_t va) { return *(volatile uint32_t *)(uintptr_t)va; }
+static inline void lxl_mmio_write32(uint64_t va, uint32_t v) { *(volatile uint32_t *)(uintptr_t)va = v; }
+static inline void lxl_mmio_write64(uint64_t va, uint64_t v) { *(volatile uint64_t *)(uintptr_t)va = v; }
+static inline uint32_t lxl_load_acquire_u32(const uint32_t *slot) {
+    uint32_t v = *(const volatile uint32_t *)slot;
+    __asm__ volatile("" : : : "memory");
+    return v;
+}
+static inline uint64_t lxl_load_acquire_u64(const uint64_t *slot) {
+    uint64_t v = *(const volatile uint64_t *)slot;
+    __asm__ volatile("" : : : "memory");
+    return v;
+}
+static inline void lxl_store_release_u32(uint32_t *slot, uint32_t val) {
+    __asm__ volatile("" : : : "memory");
+    *(volatile uint32_t *)slot = val;
+}
+static inline void lxl_store_release_u64(uint64_t *slot, uint64_t val) {
+    __asm__ volatile("" : : : "memory");
+    *(volatile uint64_t *)slot = val;
+}
+static inline void lxl_sti_hlt(void) { __asm__ volatile("sti; hlt; cli" : : : "memory"); }
+static inline _Noreturn void lxl_cli_hlt(void) { for (;;) __asm__ volatile("cli; hlt"); }
+static inline void lxl_pause(void) { __asm__ volatile("pause"); }
+static inline uint64_t lxl_read_cr3(void) {
+    uint64_t v;
+    __asm__ volatile("movq %%cr3, %0" : "=r"(v));
+    return v;
+}
+static inline void lxl_write_cr3(uint64_t phys) {
+    __asm__ volatile("movq %0, %%cr3" : : "r"(phys) : "memory");
+}
+static inline lxl_slice lxl_phys_slice_mut(uint64_t hhdm, uint64_t phys, int64_t n) {
+    return (lxl_slice){(void *)(uintptr_t)(hhdm + phys), n};
+}
+static inline lxl_slice lxl_virt_slice(uint64_t vaddr, int64_t n) {
+    return (lxl_slice){(void *)(uintptr_t)vaddr, n};
+}
+static inline uint64_t lxl_addr_of(const void *p) { return (uint64_t)(uintptr_t)p; }
+#undef STOP
+#undef INT_OPS
+#undef RT_CV
+`
+    if usesIntrinsic(p, "lxl_syscall_entry_addr") {
+        out += `extern void syscall_entry(void);
+static inline uint64_t lxl_syscall_entry_addr(void) { return (uint64_t)(uintptr_t)&syscall_entry; }
+`
+    }
+    if usesIntrinsic(p, "lxl_resume_tcb_raw") {
+        out += `extern _Noreturn void lxl_resume_tcb(uint64_t, uint64_t);
+static inline _Noreturn void lxl_resume_tcb_raw(uint64_t core, uint64_t tcb) { lxl_resume_tcb(core, tcb); }
+`
+    }
+    return out
+}
+
+fn unsupported(path: &str, detail: &str): never {
+    sx.fail(path, 1, "--kernel does not support " + detail)
+}
+
+fn checkTy(p: &ir.Ir, path: &str, t: int, seenStructs: mut &[]bool) {
+    if t < 0 { return }
+    let k = p.tk(t)
+    if k <= ir.TY_U128 { return }
+    if k == ir.TY_F64 { unsupported(path, "float") }
+    if k == ir.TY_VEC { unsupported(path, "vector/SIMD") }
+    if k == ir.TY_PTR || k == ir.TY_ARR {
+        checkTy(p, path, p.tys[t].base, seenStructs)
+        return
+    }
+    if k == ir.TY_FN {
+        checkTy(p, path, p.tys[t].base, seenStructs)
+        for pt in p.fnParams(t) { checkTy(p, path, pt, seenStructs) }
+        return
+    }
+    if k == ir.TY_STRUCT {
+        let sid = p.tys[t].sid
+        if p.structs[sid].name == "lxl_arr" { unsupported(path, "heap growable arrays") }
+        if !seenStructs[sid] {
+            seenStructs[sid] = true
+            for fl in p.structs[sid].fields { checkTy(p, path, fl.ty, seenStructs) }
+        }
+    }
+}
+
+fn runtimeOp(name: &str): bool {
+    for op in OPS {
+        for ty in INT_NAMES { if name == "rt_" + op + "_" + ty { return true } }
+    }
+    for ty in INT_NAMES {
+        if name == "rt_cvs_" + ty || name == "rt_cvu_" + ty { return true }
+    }
+    for ex in EXTRA_RT {
+        if name == ex { return true }
+    }
+    return false
+}
+
+fn isHeapRt(name: &str): bool {
+    return strings.startsWith(name, "rt_alloc") || strings.startsWith(name, "rt_arr_") ||
+        strings.startsWith(name, "rt_str_") || name == "rt_free" || name == "rt_free_act" ||
+        strings.startsWith(name, "rt_d") || strings.startsWith(name, "rt_sh_") ||
+        name == "rt_blocking" || strings.startsWith(name, "rt_c")
+}
+
+fn knownIntrinsic(name: &str): bool {
+    for x in INTRINSICS {
+        if name == x { return true }
+    }
+    return false
+}
+
+pub fn check(p: &ir.Ir, path: &str) {
+    var seenStructs: []bool = array(len(p.structs), false)
+    var seenGlobals: []bool = array(len(p.globals), false)
+    for f in p.nRtFuncs..len(p.funcs) {
+        let fun = &p.funcs[f]
+        if fun.body < 0 { continue }
+        checkTy(p, path, p.tys[fun.ty].base, mut &seenStructs)
+        for t in p.fnParams(fun.ty) { checkTy(p, path, t, mut &seenStructs) }
+        visit(p, path, fun.body, mut &seenStructs, mut &seenGlobals)
+    }
+    checkCallGraphAndStack(p, path)
+}
+
+fn maxInt(a: int, b: int): int { return if a > b { a } else { b } }
+
+fn tySizeAlign(p: &ir.Ir, t: int, outAlign: mut &int, structSizes: mut &[]int, structAligns: mut &[]int): int {
+    if t < 0 {
+        outAlign = 1
+        return 0
+    }
+    let k = p.tk(t)
+    if k == ir.TY_VOID {
+        outAlign = 1
+        return 0
+    }
+    if k == ir.TY_BOOL || k == ir.TY_I8 || k == ir.TY_U8 {
+        outAlign = 1
+        return 1
+    }
+    if k == ir.TY_I16 || k == ir.TY_U16 {
+        outAlign = 2
+        return 2
+    }
+    if k == ir.TY_I32 || k == ir.TY_U32 {
+        outAlign = 4
+        return 4
+    }
+    if k == ir.TY_I64 || k == ir.TY_U64 || k == ir.TY_PTR || k == ir.TY_FN || k == ir.TY_F64 {
+        outAlign = 8
+        return 8
+    }
+    if k == ir.TY_I128 || k == ir.TY_U128 {
+        outAlign = 16
+        return 16
+    }
+    if k == ir.TY_ARR {
+        var eAl = 1
+        let eSz = tySizeAlign(p, p.tys[t].base, mut &eAl, structSizes, structAligns)
+        outAlign = eAl
+        return p.tys[t].n * eSz
+    }
+    if k == ir.TY_STRUCT {
+        let sid = p.tys[t].sid
+        if structSizes[sid] >= 0 {
+            outAlign = structAligns[sid]
+            return structSizes[sid]
+        }
+        structSizes[sid] = 0
+        structAligns[sid] = 1
+        let st = &p.structs[sid]
+        var maxAl = 1
+        var off = 0
+        var size = 0
+        for fl in st.fields {
+            var fAl = 1
+            let fSz = tySizeAlign(p, fl.ty, mut &fAl, structSizes, structAligns)
+            if fAl > maxAl { maxAl = fAl }
+            if st.isUnion {
+                if fSz > size { size = fSz }
+            } else {
+                off = ir.alignUp(off, fAl)
+                off += fSz
+                size = off
+            }
+        }
+        size = ir.alignUp(size, maxAl)
+        structSizes[sid] = size
+        structAligns[sid] = maxAl
+        outAlign = maxAl
+        return size
+    }
+    outAlign = 8
+    return 8
+}
+
+fn exprFrameBytes(p: &ir.Ir, x: int, structSizes: mut &[]int, structAligns: mut &[]int): int {
+    if x < 0 { return 0 }
+    let n = p.nodes[x]
+    let k = n.k
+    if k == ir.S_DECL {
+        var al = 1
+        let sz = tySizeAlign(p, p.locals[n.a].ty, mut &al, structSizes, structAligns)
+        var initMax = exprFrameBytes(p, n.b, structSizes, structAligns)
+        if n.c >= 0 {
+            for i in 0..p.listLen(n.c) {
+                initMax = maxInt(initMax, exprFrameBytes(p, p.listAt(n.c, i), structSizes, structAligns))
+            }
+        }
+        return ir.alignUp(sz, 8) + initMax
+    }
+    if k == ir.S_BLOCK {
+        var direct = 0
+        var subMax = 0
+        for i in 0..p.listLen(n.a) {
+            let st = p.listAt(n.a, i)
+            let sk = p.nodes[st].k
+            if sk == ir.S_DECL {
+                direct += exprFrameBytes(p, st, structSizes, structAligns)
+            } else {
+                subMax = maxInt(subMax, exprFrameBytes(p, st, structSizes, structAligns))
+            }
+        }
+        return direct + subMax
+    }
+    if k == ir.S_IF {
+        let cb = exprFrameBytes(p, n.a, structSizes, structAligns)
+        let tb = exprFrameBytes(p, n.b, structSizes, structAligns)
+        let eb = exprFrameBytes(p, n.c, structSizes, structAligns)
+        return maxInt(cb, maxInt(tb, eb))
+    }
+    if k == ir.S_SWITCH {
+        let cb = exprFrameBytes(p, n.a, structSizes, structAligns)
+        var maxArm = 0
+        if n.b >= 0 && p.nodes[n.b].k == ir.S_BLOCK {
+            var armDirect = 0
+            var armSubMax = 0
+            let lst = p.nodes[n.b].a
+            for i in 0..p.listLen(lst) {
+                let st = p.listAt(lst, i)
+                let sk = p.nodes[st].k
+                if sk == ir.S_CASE || sk == ir.S_DEFAULT {
+                    maxArm = maxInt(maxArm, armDirect + armSubMax)
+                    armDirect = 0
+                    armSubMax = 0
+                } else if sk == ir.S_DECL {
+                    armDirect += exprFrameBytes(p, st, structSizes, structAligns)
+                } else {
+                    armSubMax = maxInt(armSubMax, exprFrameBytes(p, st, structSizes, structAligns))
+                }
+            }
+            maxArm = maxInt(maxArm, armDirect + armSubMax)
+        } else {
+            maxArm = exprFrameBytes(p, n.b, structSizes, structAligns)
+        }
+        return maxInt(cb, maxArm)
+    }
+    if k == ir.S_WHILE {
+        return maxInt(exprFrameBytes(p, n.a, structSizes, structAligns), exprFrameBytes(p, n.b, structSizes, structAligns))
+    }
+    if k == ir.S_FOR {
+        let ib = exprFrameBytes(p, n.a, structSizes, structAligns)
+        let cb = exprFrameBytes(p, n.b, structSizes, structAligns)
+        let sb = exprFrameBytes(p, n.c, structSizes, structAligns)
+        let bb = exprFrameBytes(p, n.d, structSizes, structAligns)
+        return ib + maxInt(cb, maxInt(sb, bb))
+    }
+    let kd = ir.KIDS[k]
+    var sub = 0
+    if kd == ir.K_A || kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_CALL {
+        sub = maxInt(sub, exprFrameBytes(p, n.a, structSizes, structAligns))
+    }
+    if kd == ir.K_AB || kd == ir.K_ABC {
+        sub = maxInt(sub, exprFrameBytes(p, n.b, structSizes, structAligns))
+    }
+    if kd == ir.K_ABC {
+        sub = maxInt(sub, exprFrameBytes(p, n.c, structSizes, structAligns))
+    }
+    if kd == ir.K_CALL || kd == ir.K_CLIT {
+        for i in 0..p.listLen(n.b) {
+            sub = maxInt(sub, exprFrameBytes(p, p.listAt(n.b, i), structSizes, structAligns))
+        }
+    }
+    return sub
+}
+
+fn addCallee(out: mut &[]int, g: int) {
+    for x in out {
+        if x == g { return }
+    }
+    append(out, g)
+}
+
+fn collectCallees(p: &ir.Ir, x: int, out: mut &[]int) {
+    if x < 0 { return }
+    let n = p.nodes[x]
+    let k = n.k
+    if k == ir.E_CALL {
+        let callee = p.nodes[n.a]
+        if callee.k == ir.E_DECAY && p.nk(callee.a) == ir.E_FUNC {
+            let g = p.nodes[callee.a].a
+            if g >= p.nRtFuncs && !p.funcs[g].isExtern && p.funcs[g].body >= 0 {
+                addCallee(out, g)
+            }
+        }
+        for i in 0..p.listLen(n.b) { collectCallees(p, p.listAt(n.b, i), out) }
+        return
+    }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A || kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_FOR { collectCallees(p, n.a, out) }
+    if kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_FOR { collectCallees(p, n.b, out) }
+    if kd == ir.K_ABC || kd == ir.K_FOR { collectCallees(p, n.c, out) }
+    if kd == ir.K_FOR { collectCallees(p, n.d, out) }
+    if kd == ir.K_BLOCK {
+        for i in 0..p.listLen(n.a) { collectCallees(p, p.listAt(n.a, i), out) }
+    }
+    if kd == ir.K_DECL {
+        collectCallees(p, n.b, out)
+        if n.c >= 0 {
+            for i in 0..p.listLen(n.c) { collectCallees(p, p.listAt(n.c, i), out) }
+        }
+    }
+    if kd == ir.K_CLIT {
+        for i in 0..p.listLen(n.b) { collectCallees(p, p.listAt(n.b, i), out) }
+    }
+}
+
+fn dfsCallGraph(
+    p: &ir.Ir,
+    path: &str,
+    f: int,
+    callees: &[][]int,
+    frameBytes: &[]int,
+    color: mut &[]int,
+    maxDepth: mut &[]int,
+    bestCallee: mut &[]int
+) {
+    color[f] = 1
+    var bestSub = 0
+    var bestG = -1
+    for g in callees[f] {
+        if color[g] == 1 {
+            sx.fail(path, 1, "--kernel prohibits recursion: cycle involving " + p.funcs[f].name + " -> " + p.funcs[g].name)
+        }
+        if color[g] == 0 {
+            dfsCallGraph(p, path, g, callees, frameBytes, color, maxDepth, bestCallee)
+        }
+        if maxDepth[g] > bestSub {
+            bestSub = maxDepth[g]
+            bestG = g
+        }
+    }
+    color[f] = 2
+    maxDepth[f] = frameBytes[f] + bestSub
+    bestCallee[f] = bestG
+}
+
+fn checkCallGraphAndStack(p: &ir.Ir, path: &str) {
+    let nf = len(p.funcs)
+    var structSizes: []int = array(len(p.structs), -1)
+    var structAligns: []int = array(len(p.structs), 1)
+    var callees: [][]int = []
+    for i in 0..nf { append(mut &callees, []) }
+    var frameBytes: []int = array(nf, 0)
+
+    for f in p.nRtFuncs..nf {
+        let fun = &p.funcs[f]
+        if fun.body < 0 { continue }
+        var cs: []int = []
+        collectCallees(p, fun.body, mut &cs)
+        callees[f] = cs
+        var retAl = 1
+        let retSz = tySizeAlign(p, p.tys[fun.ty].base, mut &retAl, mut &structSizes, mut &structAligns)
+        var fb = 64 + exprFrameBytes(p, fun.body, mut &structSizes, mut &structAligns)
+        if retSz > 16 { fb += ir.alignUp(retSz, 16) }
+        frameBytes[f] = fb
+    }
+
+    var color: []int = array(nf, 0)
+    var maxDepth: []int = array(nf, 0)
+    var bestCallee: []int = array(nf, -1)
+    for f in p.nRtFuncs..nf {
+        if p.funcs[f].body >= 0 && color[f] == 0 {
+            dfsCallGraph(p, path, f, &callees, &frameBytes, mut &color, mut &maxDepth, mut &bestCallee)
+        }
+    }
+    for f in p.nRtFuncs..nf {
+        if p.funcs[f].body < 0 { continue }
+        if maxDepth[f] > MAX_KERNEL_STACK_BYTES {
+            var chain = p.funcs[f].name.clone() + "(" + intToStr(frameBytes[f]) + "B)"
+            var cur = bestCallee[f]
+            while cur >= 0 {
+                chain += " -> " + p.funcs[cur].name + "(" + intToStr(frameBytes[cur]) + "B)"
+                cur = bestCallee[cur]
+            }
+            sx.fail(path, 1, "--kernel stack depth exceeds 12288 bytes (" + intToStr(maxDepth[f]) + " B): " + chain)
+        }
+    }
+}
+
+fn visit(p: &ir.Ir, path: &str, x: int, seenStructs: mut &[]bool, seenGlobals: mut &[]bool) {
+    if x < 0 { return }
+    let n = p.nodes[x]
+    let k = n.k
+    if k == ir.E_FLT { unsupported(path, "float") }
+    if n.ty >= 0 { checkTy(p, path, n.ty, seenStructs) }
+    if k == ir.E_CALL {
+        let callee = p.nodes[n.a]
+        if callee.k == ir.E_DECAY && p.nk(callee.a) == ir.E_FUNC {
+            let f = p.nodes[callee.a].a
+            let fun = &p.funcs[f]
+            if f < p.nRtFuncs {
+                if !runtimeOp(&fun.name) {
+                    if isHeapRt(&fun.name) {
+                        unsupported(path, "boxed/heap runtime call " + fun.name)
+                    }
+                    unsupported(path, "hosted/runtime call " + fun.name)
+                }
+            } else if fun.isExtern {
+                let isIntr = strings.startsWith(&fun.asmName, "intrinsic:") &&
+                    knownIntrinsic(fun.asmName[10..len(fun.asmName)])
+                if !isIntr { unsupported(path, "hosted/external call " + fun.name) }
+            } else if fun.body < 0 {
+                unsupported(path, "hosted/external call " + fun.name)
+            }
+        } else {
+            unsupported(path, "indirect function calls")
+        }
+        for i in 0..p.listLen(n.b) { visit(p, path, p.listAt(n.b, i), seenStructs, seenGlobals) }
+        return
+    }
+    if k == ir.E_GLOBAL {
+        let g = &p.globals[n.a]
+        if !g.isConst && !p.kglobals.has(&g.name) { unsupported(path, "mutable globals") }
+        checkTy(p, path, g.ty, seenStructs)
+        if !seenGlobals[n.a] {
+            seenGlobals[n.a] = true
+            if g.init >= 0 {
+                for i in 0..p.listLen(g.init) {
+                    let ient = p.listAt(g.init, i)
+                    visit(p, path, p.nodes[ient].a, seenStructs, seenGlobals)
+                }
+            }
+        }
+        return
+    }
+    if k == ir.E_FUNC {
+        let fun = &p.funcs[n.a]
+        if n.a < p.nRtFuncs { unsupported(path, "runtime function pointer " + fun.name) }
+        if fun.isExtern { unsupported(path, "external function pointer " + fun.name) }
+        return
+    }
+    if k == ir.E_VECOP && n.v != ir.V_CTZ && n.v != ir.V_CLZ && n.v != ir.V_POPCNT {
+        unsupported(path, "SIMD vector operations")
+    }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A || kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_FOR { visit(p, path, n.a, seenStructs, seenGlobals) }
+    if kd == ir.K_AB || kd == ir.K_ABC || kd == ir.K_FOR { visit(p, path, n.b, seenStructs, seenGlobals) }
+    if kd == ir.K_ABC || kd == ir.K_FOR { visit(p, path, n.c, seenStructs, seenGlobals) }
+    if kd == ir.K_FOR { visit(p, path, n.d, seenStructs, seenGlobals) }
+    if kd == ir.K_BLOCK {
+        for i in 0..p.listLen(n.a) { visit(p, path, p.listAt(n.a, i), seenStructs, seenGlobals) }
+    }
+    if kd == ir.K_DECL {
+        checkTy(p, path, p.locals[n.a].ty, seenStructs)
+        visit(p, path, n.b, seenStructs, seenGlobals)
+        if n.c >= 0 {
+            for i in 0..p.listLen(n.c) { visit(p, path, p.listAt(n.c, i), seenStructs, seenGlobals) }
+        }
+    }
+    if kd == ir.K_CLIT {
+        for i in 0..p.listLen(n.b) { visit(p, path, p.listAt(n.b, i), seenStructs, seenGlobals) }
+    }
+}

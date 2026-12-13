@@ -1,0 +1,382 @@
+// kernel/pipe.lxl -- Core-owned lock-free cross-core POSIX pipe with backpressure
+import "arch"
+import "./pmm"
+import "./ring"
+
+pub const MAX_PIPES = 8
+pub const PIPE_MASK = 7
+
+pub const PIPE_BUF_PAGES     = 16
+pub const PIPE_BUF_SIZE      = 65536
+pub const PIPE_BUF_MASK      = 65535
+pub const PIPE_BUF_WORDS     = 8192
+pub const PIPE_BUF_WORD_MASK = 8191
+
+pub const MAX_PARKED_WRITERS = 32
+pub const WRITER_QUEUE_MASK  = 31
+
+pub type PipeReader = value closed {
+    None
+    ParkedPosix { tcbIdx: byte; physDst: u64; maxLen: u32 }
+}
+
+pub type ParkedRemoteWriter = value record {
+    pub active: bool
+    pub senderCore: byte
+    pub physSrc: u64
+    pub totalLen: u32
+    pub writtenSoFar: u32
+    pub coroPtr: u64
+}
+
+pub type CorePipe = value record {
+    pub allocated: bool
+    pub writeEndClosed: bool
+    pub readEndClosed: bool
+    pub isLocal: bool
+    pub generation: u16
+    pub readers: u16
+    pub writers: u16
+    pub bufPhysBase: u64
+    pub readPos: u32
+    pub writePos: u32
+    pub reader: PipeReader
+    pub wqHead: u32
+    pub wqTail: u32
+    pub writerQueue: [32]ParkedRemoteWriter
+}
+
+pub type PipeReadResult = value closed {
+    ImmediateBytes(u32)
+    ParkCaller
+}
+
+pub fn (CorePipe) empty(): CorePipe {
+    let emptyW = ParkedRemoteWriter{
+        active: false, senderCore: 0, physSrc: 0, totalLen: 0, writtenSoFar: 0, coroPtr: 0
+    }
+    return CorePipe{
+        allocated: false,
+        writeEndClosed: false,
+        readEndClosed: false,
+        isLocal: false,
+        generation: 0,
+        readers: 0,
+        writers: 0,
+        bufPhysBase: 0,
+        readPos: 0,
+        writePos: 0,
+        reader: PipeReader.None,
+        wqHead: 0,
+        wqTail: 0,
+        writerQueue: [emptyW; 32]
+    }
+}
+
+pub fn (p: mut &CorePipe) resetEmpty() {
+    p.allocated = false
+    p.writeEndClosed = false
+    p.readEndClosed = false
+    p.isLocal = false
+    p.generation = 0
+    p.readers = 0
+    p.writers = 0
+    p.bufPhysBase = 0
+    p.readPos = 0
+    p.writePos = 0
+    p.reader = PipeReader.None
+    p.wqHead = 0
+    p.wqTail = 0
+    for i in 0..MAX_PARKED_WRITERS {
+        p.writerQueue[i].active = false
+    }
+}
+
+pub fn (CorePipe) initInPlace(p: mut &CorePipe, pool0: mut &pmm.FramePool, pm: arch.PhysMapper, gen: u16): Result[u64, &str] {
+    let basePhys = match pool0.allocContiguousZeroed(pm, PIPE_BUF_PAGES) {
+        Some(phys) { phys }
+        None       { return Err("OOM allocating contiguous 64 KiB pipe ring") }
+    }
+    p.resetEmpty()
+    p.allocated   = true
+    p.generation  = gen
+    p.bufPhysBase = basePhys
+    return Ok(basePhys)
+}
+
+pub fn (CorePipe) create(pool0: mut &pmm.FramePool, pm: arch.PhysMapper, gen: u16): Result[CorePipe, &str] {
+    let basePhys = match pool0.allocContiguousZeroed(pm, PIPE_BUF_PAGES) {
+        Some(p) { p }
+        None    { return Err("OOM allocating contiguous 64 KiB pipe ring") }
+    }
+    var p = CorePipe.empty()
+    p.allocated   = true
+    p.generation  = gen
+    p.bufPhysBase = basePhys
+    return Ok(p)
+}
+
+pub fn (p: &CorePipe) bufferedBytes(): u32 {
+    return p.writePos -% p.readPos
+}
+
+pub fn (p: &CorePipe) freeSpace(): u32 {
+    return u32(PIPE_BUF_SIZE) - (p.writePos -% p.readPos)
+}
+
+fn copyPhysToPhys(pm: arch.PhysMapper, dstPhys: u64, srcPhys: u64, count: u32) {
+    if count == 0 {
+        return
+    }
+    let total  = int(count)
+    var copied = 0
+    if ((srcPhys | dstPhys) & 7) == 0 && total >= 8 {
+        let nWords   = total >> 3
+        let srcWords = pm.sliceMut[u64](srcPhys, nWords)
+        let dstWords = pm.sliceMut[u64](dstPhys, nWords)
+        for i in 0..nWords {
+            dstWords[i] = srcWords[i]
+        }
+        copied = nWords << 3
+    }
+    if copied < total {
+        let srcSlice = pm.sliceMut[byte](srcPhys, total)
+        let dstSlice = pm.sliceMut[byte](dstPhys, total)
+        for i in copied..total {
+            dstSlice[i] = srcSlice[i]
+        }
+    }
+}
+
+fn (p: mut &CorePipe) ringWriteFromPhys(pm: arch.PhysMapper, srcPhys: u64, count: u32) {
+    if count == 0 {
+        return
+    }
+    var wp     = p.writePos
+    var copied = 0
+    let total  = int(count)
+    if ((srcPhys | p.bufPhysBase | u64(wp)) & 7) == 0 && total >= 8 {
+        let nWords    = total >> 3
+        let srcWords  = pm.sliceMut[u64](srcPhys, nWords)
+        let pipeWords = pm.sliceMut[u64](p.bufPhysBase, PIPE_BUF_WORDS)
+        var wpWord    = (int(wp) & PIPE_BUF_MASK) >> 3
+        for i in 0..nWords {
+            pipeWords[wpWord & PIPE_BUF_WORD_MASK] = srcWords[i]
+            wpWord += 1
+        }
+        wp     = wp +% u32(nWords << 3)
+        copied = nWords << 3
+    }
+    if copied < total {
+        let src     = pm.sliceMut[byte](srcPhys, total)
+        let pipeMem = pm.sliceMut[byte](p.bufPhysBase, PIPE_BUF_SIZE)
+        for i in copied..total {
+            pipeMem[int(wp) & PIPE_BUF_MASK] = src[i]
+            wp = wp +% 1
+        }
+    }
+    p.writePos = wp
+}
+
+fn (p: mut &CorePipe) ringReadToPhys(pm: arch.PhysMapper, dstPhys: u64, maxCount: u32): u32 {
+    let avail = p.bufferedBytes()
+    let take  = if avail < maxCount { avail } else { maxCount }
+    if take == 0 {
+        return 0
+    }
+    var rp     = p.readPos
+    var copied = 0
+    let total  = int(take)
+    if ((dstPhys | p.bufPhysBase | u64(rp)) & 7) == 0 && total >= 8 {
+        let nWords    = total >> 3
+        let pipeWords = pm.sliceMut[u64](p.bufPhysBase, PIPE_BUF_WORDS)
+        let dstWords  = pm.sliceMut[u64](dstPhys, nWords)
+        var rpWord    = (int(rp) & PIPE_BUF_MASK) >> 3
+        for i in 0..nWords {
+            dstWords[i] = pipeWords[rpWord & PIPE_BUF_WORD_MASK]
+            rpWord += 1
+        }
+        rp     = rp +% u32(nWords << 3)
+        copied = nWords << 3
+    }
+    if copied < total {
+        let pipeMem = pm.sliceMut[byte](p.bufPhysBase, PIPE_BUF_SIZE)
+        let dst     = pm.sliceMut[byte](dstPhys, total)
+        for i in copied..total {
+            dst[i] = pipeMem[int(rp) & PIPE_BUF_MASK]
+            rp = rp +% 1
+        }
+    }
+    p.readPos = rp
+    return take
+}
+
+pub fn (p: mut &CorePipe) posixRead(
+    pm: arch.PhysMapper,
+    txToCore1: mut &ring.SpscRing,
+    callerTcbIdx: byte,
+    dstPhys: u64,
+    maxLen: u32
+): PipeReadResult {
+    if p.bufferedBytes() > 0 {
+        let got = p.ringReadToPhys(pm, dstPhys, maxLen)
+        p.drainParkedWriters(pm, txToCore1)
+        return PipeReadResult.ImmediateBytes(got)
+    }
+    if p.writeEndClosed {
+        return PipeReadResult.ImmediateBytes(0)
+    }
+    p.reader = PipeReader.ParkedPosix{
+        tcbIdx: callerTcbIdx,
+        physDst: dstPhys,
+        maxLen: maxLen
+    }
+    return PipeReadResult.ParkCaller
+}
+
+pub fn (p: mut &CorePipe) onRemoteWrite(
+    pm: arch.PhysMapper,
+    txToCore1: mut &ring.SpscRing,
+    senderCore: byte,
+    cmd: ring.PipeWriteCmd,
+    wokenReaderBytes: mut &u32
+): Option[byte] {
+    if !p.allocated || p.generation != cmd.generation || p.readEndClosed {
+        let _ = txToCore1.tryPush(ring.KernelMsg.pipeAck(0, cmd.coroPtr, -32))
+        return None
+    }
+
+    var srcPhys   = cmd.physSrc
+    var remaining = cmd.byteLen
+    var wokenTcb: Option[byte] = None
+
+    match p.reader {
+        PipeReader.ParkedPosix(tcbIdx, physDst, maxLen) {
+            let direct = if remaining < maxLen { remaining } else { maxLen }
+            copyPhysToPhys(pm, physDst, srcPhys, direct)
+            p.reader         = PipeReader.None
+            wokenReaderBytes = direct
+            wokenTcb         = Some(tcbIdx)
+            srcPhys         += u64(direct)
+            remaining       -= direct
+        }
+        PipeReader.None {}
+    }
+
+    if remaining == 0 {
+        let _ = txToCore1.tryPush(ring.KernelMsg.pipeAck(0, cmd.coroPtr, i32(cmd.byteLen)))
+        return wokenTcb
+    }
+
+    if p.wqHead == p.wqTail {
+        let space = p.freeSpace()
+        let chunk = if remaining < space { remaining } else { space }
+        if chunk > 0 {
+            p.ringWriteFromPhys(pm, srcPhys, chunk)
+            srcPhys   += u64(chunk)
+            remaining -= chunk
+        }
+    }
+
+    if remaining == 0 {
+        let _ = txToCore1.tryPush(ring.KernelMsg.pipeAck(0, cmd.coroPtr, i32(cmd.byteLen)))
+        return wokenTcb
+    }
+
+    if (p.wqTail -% p.wqHead) >= u32(MAX_PARKED_WRITERS) {
+        let _ = txToCore1.tryPush(ring.KernelMsg.pipeAck(0, cmd.coroPtr, -11))
+        return wokenTcb
+    }
+    let slot = int(p.wqTail) & WRITER_QUEUE_MASK
+    p.writerQueue[slot] = ParkedRemoteWriter{
+        active: true,
+        senderCore: senderCore,
+        physSrc: srcPhys,
+        totalLen: cmd.byteLen,
+        writtenSoFar: cmd.byteLen - remaining,
+        coroPtr: cmd.coroPtr
+    }
+    p.wqTail = p.wqTail +% 1
+    return wokenTcb
+}
+
+fn (p: mut &CorePipe) drainParkedWriters(pm: arch.PhysMapper, txToCore1: mut &ring.SpscRing) {
+    while p.wqHead != p.wqTail && p.freeSpace() > 0 {
+        let slot  = int(p.wqHead) & WRITER_QUEUE_MASK
+        let rem   = p.writerQueue[slot].totalLen - p.writerQueue[slot].writtenSoFar
+        let space = p.freeSpace()
+        let chunk = if rem < space { rem } else { space }
+
+        p.ringWriteFromPhys(pm, p.writerQueue[slot].physSrc, chunk)
+        p.writerQueue[slot].physSrc      += u64(chunk)
+        p.writerQueue[slot].writtenSoFar += chunk
+
+        if p.writerQueue[slot].writtenSoFar == p.writerQueue[slot].totalLen {
+            let coro = p.writerQueue[slot].coroPtr
+            let done = i32(p.writerQueue[slot].totalLen)
+            p.writerQueue[slot].active = false
+            p.wqHead = p.wqHead +% 1
+            let _ = txToCore1.tryPush(ring.KernelMsg.pipeAck(0, coro, done))
+        }
+    }
+}
+
+pub fn (p: mut &CorePipe) localWrite(
+    pm: arch.PhysMapper,
+    srcPhys: u64,
+    count: u32,
+    wokenReaderBytes: mut &u32
+): Option[byte] {
+    wokenReaderBytes = 0
+    if !p.allocated || p.readEndClosed || count == 0 {
+        return None
+    }
+
+    var src = srcPhys
+    var rem = count
+    var wokenTcb: Option[byte] = None
+
+    match p.reader {
+        PipeReader.ParkedPosix(tcbIdx, physDst, maxLen) {
+            let direct = if rem < maxLen { rem } else { maxLen }
+            copyPhysToPhys(pm, physDst, src, direct)
+            p.reader         = PipeReader.None
+            wokenReaderBytes = direct
+            wokenTcb         = Some(tcbIdx)
+            src             += u64(direct)
+            rem             -= direct
+        }
+        PipeReader.None {}
+    }
+
+    if rem > 0 {
+        let space = p.freeSpace()
+        let chunk = if rem < space { rem } else { space }
+        if chunk > 0 {
+            p.ringWriteFromPhys(pm, src, chunk)
+        }
+    }
+    return wokenTcb
+}
+
+pub fn (p: mut &CorePipe) destroy(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if p.allocated && p.bufPhysBase != 0 {
+        for i in 0..PIPE_BUF_PAGES {
+            pool.freeFrame(pm, p.bufPhysBase + u64(i) * pmm.PAGE_SIZE)
+        }
+    }
+    p.resetEmpty()
+}
+
+pub fn (p: mut &CorePipe) onRemoteCloseWrite(): Option[byte] {
+    p.writeEndClosed = true
+    match p.reader {
+        PipeReader.ParkedPosix(tcbIdx, _, _) {
+            p.reader = PipeReader.None
+            return Some(tcbIdx)
+        }
+        PipeReader.None {
+            return None
+        }
+    }
+}

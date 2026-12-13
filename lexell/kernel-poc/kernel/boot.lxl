@@ -1,0 +1,363 @@
+// kernel/boot.lxl -- Stage 1..6 root entry points for Core 0 (bspMain) & Core 1 (ap1Main)
+import "arch"
+import "./uart"
+import "./ring"
+import "./pmm"
+import "./tcb"
+import "./elf"
+import "./virtio_blk"
+import "./pipe"
+import "./vfs"
+import "./ffdc"
+import "./sched"
+
+const TIMER_VECTOR: byte  = 0x20
+const APIC_1MS_COUNT: u32 = 62_500
+
+fn loadBootElf(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    modBytes: &[byte],
+    argv0: &str
+): Result[elf.LoadedElf, &str] {
+    var interpBuf: [64]byte = [0; 64]
+    let ilen = elf.extractInterpPath(modBytes, mut &interpBuf)
+    if ilen < 0 {
+        return Err("invalid ELF header or PT_INTERP")
+    }
+    if ilen == 0 {
+        return elf.loadStaticElf(mut &core.pool, pm, kernelCr3, modBytes, argv0)
+    }
+
+    var normInterp: [64]byte = [0; 64]
+    let rootStr: &str = "/"
+    let nlen = vfs.CoreVfs.normalizePath(rootStr.bytes(), &interpBuf[0..ilen], mut &normInterp)
+    if nlen <= 0 {
+        return Err("invalid PT_INTERP path")
+    }
+    let iIdx = core.vfs.find(&normInterp[0..nlen])
+    if iIdx < 0 || core.vfs.nodes[iIdx].isDir || core.vfs.nodes[iIdx].size == 0 || core.vfs.nodes[iIdx].dataAddr == 0 {
+        return Err("PT_INTERP interpreter not found in VFS")
+    }
+    var argvBuf: [512]byte = [0; 512]
+    var argvLens: [16]u16 = [0; 16]
+    let raw = argv0.bytes()
+    let n = if len(raw) > 511 { 511 } else { len(raw) }
+    for i in 0..n {
+        argvBuf[i] = raw[i]
+    }
+    argvLens[0] = u16(n)
+    var envpBuf: [1]byte = [0; 1]
+    var envpLens: [1]u16 = [0; 1]
+
+    if core.vfs.nodes[iIdx].isInitrd {
+        let interpBytes = arch.bootModuleSlice(core.vfs.nodes[iIdx].dataAddr, u64(core.vfs.nodes[iIdx].size))
+        match elf.loadDynamicElfArgvEnvp(
+            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0
+        ) {
+            Ok(l)  { return Ok(l) }
+            Err(_) { return Err("dynamic ELF load failed") }
+        }
+    } else {
+        let interpBytes = pm.sliceMut[byte](core.vfs.nodes[iIdx].dataAddr, int(core.vfs.nodes[iIdx].size))
+        match elf.loadDynamicElfArgvEnvp(
+            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0
+        ) {
+            Ok(l)  { return Ok(l) }
+            Err(_) { return Err("dynamic ELF load failed") }
+        }
+    }
+}
+
+fn bootWriteStr(core: mut &tcb.CoreLocal, s: &str) {
+    core.serial.writeStr(s)
+    if core.fb.ready {
+        core.fb.writeStr(s)
+    }
+}
+
+fn bootWriteU64(core: mut &tcb.CoreLocal, v: u64) {
+    core.serial.writeU64(v)
+    if core.fb.ready {
+        var tmp: [24]byte = [0; 24]
+        var n = 0
+        var x = v
+        if x == 0 {
+            tmp[0] = byte('0')
+            n = 1
+        } else {
+            while x > 0 {
+                tmp[n] = byte('0') + byte(x % 10)
+                x /= 10
+                n += 1
+            }
+        }
+        var i = n - 1
+        while i >= 0 {
+            core.fb.writeByte(tmp[i])
+            i -= 1
+        }
+    }
+}
+
+// Core 0 (BSP): Initializes COM1 + optional FB, splits physical RAM across N cores, sets up VirtIO/NVMe/Net,
+// creates Pipe 0, loads unmodified musl binary `hello_wc_musl` onto Core 0, and enters scheduleNext.
+pub fn bspMain(
+    core: mut &tcb.CoreLocal,
+    txToCore1: mut &ring.SpscRing,
+    rxFromCore1: mut &ring.SpscRing,
+    info: &tcb.BootInfo
+): never {
+    core.coreId       = 0
+    core.hasSerial    = true
+    core.activeIdx    = 0xff
+    core.schemaVersion = tcb.CORE_SCHEMA_V1
+    core.inRecovery   = 0
+    core.kernelVersion = 1
+    core.hotswapCount = 0
+    core.hotswapMappedPages = 0
+    core.ffdc.reset()
+    core.nextPid      = 1
+    let nCpus = if info.cpuCount == 0 { 1 } else if info.cpuCount > u32(tcb.MAX_CORES) { tcb.MAX_CORES } else { int(info.cpuCount) }
+    core.cpuCount     = byte(nCpus)
+    core.nextThreadCore = 0
+    core.sharedCr3Mask = 0
+    core.hhdmBase     = info.hhdmBase
+    core.kernelCr3    = info.kernelCr3
+    core.mod0Vaddr    = info.mod0Vaddr
+    core.mod0Size     = info.mod0Size
+    core.mod1Vaddr    = info.mod1Vaddr
+    core.mod1Size     = info.mod1Size
+    core.mod2Vaddr    = info.mod2Vaddr
+    core.mod2Size     = info.mod2Size
+    core.interactiveMode = (info.mod1Size == 0)
+    core.txRingPtr    = arch.addrOf[ring.SpscRing](txToCore1)
+    core.rxRingPtr    = arch.addrOf[ring.SpscRing](rxFromCore1)
+    core.peerTxPtrs[0] = 0
+    core.peerRxPtrs[0] = 0
+    for c in 1..tcb.MAX_CORES {
+        if c < nCpus && info.dynRingBase != 0 {
+            let ringBase = info.dynRingBase + u64(c - 1) * 33024
+            core.peerTxPtrs[c] = ringBase
+            core.peerRxPtrs[c] = ringBase + 16512
+        } else {
+            core.peerTxPtrs[c] = 0
+            core.peerRxPtrs[c] = 0
+        }
+    }
+    if nCpus > 1 {
+        core.peerTxPtrs[1] = arch.addrOf[ring.SpscRing](txToCore1)
+        core.peerRxPtrs[1] = arch.addrOf[ring.SpscRing](rxFromCore1)
+    }
+    core.serial       = uart.Uart16550.initCom1()
+    core.fb.initRaw(info.fbAddr, info.fbWidth, info.fbHeight, info.fbPitch, info.fbBpp)
+    core.vfs.init()
+
+    bootWriteStr(core, "[core 0] LexellKernel booting (shared-nothing, ")
+    bootWriteU64(core, u64(nCpus))
+    bootWriteStr(core, " x 16 KiB stacks, 0 kworkers)\n")
+    if core.fb.ready {
+        bootWriteStr(core, "[core 0] limine framebuffer console online (")
+        bootWriteU64(core, u64(core.fb.width))
+        bootWriteStr(core, "x")
+        bootWriteU64(core, u64(core.fb.height))
+        bootWriteStr(core, "x")
+        bootWriteU64(core, u64(core.fb.bpp))
+        bootWriteStr(core, ")\n")
+    }
+
+    // Partition largest usable physical RAM region equally across `nCpus` cores
+    let sliceLen = (info.usablePhysLen / u64(nCpus)) & pmm.PAGE_MASK
+    core.pool    = pmm.FramePool.init(info.usablePhysBase, info.usablePhysBase + sliceLen)
+    let pm       = arch.PhysMapper.new(info.hhdmBase)
+    core.pool.enableCow(pm)
+
+    arch.initSyscallMsrs()
+    arch.initX2ApicPeriodicTimer(TIMER_VECTOR, APIC_1MS_COUNT)
+
+    // Create cross-core POSIX pipe 0 (generation 1) owned by Core 0 for musl stdin
+    let packedPipe0: u32 = (u32(1) << 16) | 0
+    match pipe.CorePipe.initInPlace(mut &core.pipes[0], mut &core.pool, pm, 1) {
+        Ok(_) {
+            core.defaultPipeHandle = packedPipe0
+        }
+        Err(e) {
+            core.serial.writeStr("[core 0] fatal pipe alloc: ")
+            core.serial.writeStr(e)
+            core.serial.writeByte('\n')
+            arch.haltForever()
+        }
+    }
+
+    // Initialize multi-queue PCIe VirtIO-Blk (vq[0] -> Core 0, vq[1] -> Core 1)
+    var q1Info = virtio_blk.QueueHandoffInfo{page0Phys: 0, page1Phys: 0, doorbellVaddr: 0, queueIndex: 1}
+    match virtio_blk.initDualQueuesInPlace(
+        mut &core.pool, pm, info.kernelCr3, info.hhdmBase, info.bspApicId, info.ap1ApicId,
+        mut &core.blkQueue, mut &q1Info
+    ) {
+        Ok(_) {
+            let handoff = ring.VqHandoffCmd{
+                page0Phys: q1Info.page0Phys,
+                page1Phys: q1Info.page1Phys,
+                doorbellVaddr: q1Info.doorbellVaddr,
+                queueIndex: q1Info.queueIndex,
+                packedPipeHandle: packedPipe0
+            }
+            let _ = txToCore1.tryPush(ring.KernelMsg.vqHandoff(handoff))
+            core.serial.writeStr("[core 0] virtio-blk-pci dual MSI-X queues online (vq0->core0, vq1->core1)\n")
+            if core.ext2.tryMount(mut &core.pool, mut &core.blkQueue, pm) {
+                core.serial.writeStr("[core 0] mounted persistent ext2 filesystem at /mnt\n")
+            }
+        }
+        Err(e) {
+            core.serial.writeStr("[core 0] virtio-blk note: ")
+            core.serial.writeStr(e)
+            core.serial.writeByte('\n')
+        }
+    }
+
+    if core.net.initOnBsp(mut &core.pool, pm, info.hhdmBase, info.kernelCr3, info.bspApicId) {
+        bootWriteStr(core, "[core 0] virtio-net-pci online (ip=10.0.2.15)\n")
+    }
+
+    if core.nvme.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.hhdmBase) {
+        bootWriteStr(core, "[core 0] nvme-pci online (4k_blocks=")
+        bootWriteU64(core, core.nvme.numBlocks4k)
+        bootWriteStr(core, ", sector=")
+        bootWriteU64(core, u64(core.nvme.sectorSize))
+        bootWriteStr(core, ")\n")
+    }
+
+    // Mount ustar initramfs first so PT_INTERP lookups work even for mod0
+    if info.mod2Vaddr != 0 && info.mod2Size > 0 && info.mod2NoSpawn == 2 {
+        core.vfs.loadTarArchive(arch.bootModuleSlice(info.mod2Vaddr, info.mod2Size), info.mod2Vaddr)
+        core.serial.writeStr("[core 0] mounted ustar initramfs\n")
+    }
+
+    // Load boot module 0 (`hello_wc_musl.elf`) onto Core 0 TCB slot 0
+    if info.mod0Vaddr == 0 || info.mod0Size == 0 {
+        core.serial.writeStr("[core 0] WARN boot module 0 missing: mod0Size=")
+        core.serial.writeU64(info.mod0Size)
+        core.serial.writeStr(" mod1Size=")
+        core.serial.writeU64(info.mod1Size)
+        core.serial.writeByte('\n')
+    } else if core.interactiveMode {
+        core.serial.writeStr("[core 0] interactive serial console mode (fd 0 -> COM1 TTY)\n")
+    }
+    if info.mod0Vaddr != 0 && info.mod0Size > 0 {
+        let modBytes = arch.bootModuleSlice(info.mod0Vaddr, info.mod0Size)
+        match loadBootElf(core, pm, info.kernelCr3, modBytes, "hello_wc_musl") {
+            Ok(loaded) {
+                sched.spawnLoadedElf(core, 0, loaded)
+                bootWriteStr(core, "[core 0] spawned unmodified static musl ELF64 on TCB 0\n")
+            }
+            Err(e) {
+                core.serial.writeStr("[core 0] ELF load failed: ")
+                core.serial.writeStr(e)
+                core.serial.writeByte('\n')
+            }
+        }
+    }
+
+    if info.mod2Vaddr != 0 && info.mod2Size > 0 && info.mod2NoSpawn == 0 {
+        let mod2Bytes = arch.bootModuleSlice(info.mod2Vaddr, info.mod2Size)
+        match loadBootElf(core, pm, info.kernelCr3, mod2Bytes, "mod2") {
+            Ok(loaded2) {
+                sched.spawnLoadedElf(core, 1, loaded2)
+                core.serial.writeStr("[core 0] spawned optional mod2 ELF64 on TCB 1\n")
+            }
+            Err(e) {
+                core.serial.writeStr("[core 0] mod2 ELF load failed: ")
+                core.serial.writeStr(e)
+                core.serial.writeByte('\n')
+            }
+        }
+    }
+
+    sched.scheduleNext(core, txToCore1, rxFromCore1)
+}
+
+// Cores 1..15 (APs): Own equal slice of physical RAM; Core 1 handles optional `mod1` ring worker
+// when present, otherwise all APs go directly into scheduleNext ready for cross-core threads & shootdowns.
+pub fn ap1Main(
+    core: mut &tcb.CoreLocal,
+    txToCore0: mut &ring.SpscRing,
+    rxFromCore0: mut &ring.SpscRing,
+    info: &tcb.BootInfo
+): never {
+    let myCoreId = if core.bootCoreId == 0 { byte(1) } else { core.bootCoreId }
+    let nCpus    = if info.cpuCount == 0 { 2 } else if info.cpuCount > u32(tcb.MAX_CORES) { tcb.MAX_CORES } else { int(info.cpuCount) }
+    core.coreId    = myCoreId
+    core.cpuCount  = byte(nCpus)
+    core.hasSerial = false
+    core.activeIdx = 0xff
+    core.schemaVersion = tcb.CORE_SCHEMA_V1
+    core.inRecovery = 0
+    core.kernelVersion = 1
+    core.hotswapCount = 0
+    core.hotswapMappedPages = 0
+    core.ffdc.reset()
+    core.nextPid   = 1
+    core.hhdmBase  = info.hhdmBase
+    core.kernelCr3 = info.kernelCr3
+    core.mod0Vaddr = info.mod0Vaddr
+    core.mod0Size  = info.mod0Size
+    core.mod1Vaddr = info.mod1Vaddr
+    core.mod1Size  = info.mod1Size
+    core.mod2Vaddr = info.mod2Vaddr
+    core.mod2Size  = info.mod2Size
+    core.txRingPtr = arch.addrOf[ring.SpscRing](txToCore0)
+    core.rxRingPtr = arch.addrOf[ring.SpscRing](rxFromCore0)
+    core.vfs.init()
+
+    let sliceLen  = (info.usablePhysLen / u64(nCpus)) & pmm.PAGE_MASK
+    let startPhys = info.usablePhysBase + u64(myCoreId) * sliceLen
+    let endPhys   = if int(myCoreId) + 1 == nCpus {
+        info.usablePhysBase + info.usablePhysLen
+    } else {
+        startPhys + sliceLen
+    }
+    core.pool = pmm.FramePool.init(startPhys, endPhys)
+    let pm    = arch.PhysMapper.new(info.hhdmBase)
+    core.pool.enableCow(pm)
+
+    arch.initSyscallMsrs()
+    arch.initX2ApicPeriodicTimer(TIMER_VECTOR, APIC_1MS_COUNT)
+
+    let _bootLog = txToCore0.tryPush(ring.KernelMsg.log(myCoreId, 0, "AP online on independent 16 KiB stack"))
+
+    if myCoreId == 1 && info.mod1Vaddr != 0 && info.mod1Size > 0 {
+        // Wait briefly for Core 0's `OP_VQ_HANDOFF` message before spawning `lexell_ring_worker`
+        while !core.blkQueue.ready {
+            match rxFromCore0.tryPop() {
+                Some(msg) {
+                    if msg.opcode == ring.OP_VQ_HANDOFF {
+                        let h = msg.decodeVqHandoff()
+                        core.blkQueue.initFromHandoff(
+                            h.page0Phys, h.page1Phys, h.doorbellVaddr, h.queueIndex
+                        )
+                        core.defaultPipeHandle = h.packedPipeHandle
+                        arch.writeCr3(info.kernelCr3)
+                    }
+                }
+                None {
+                    arch.spinHint()
+                }
+            }
+        }
+
+        let modBytes = arch.bootModuleSlice(info.mod1Vaddr, info.mod1Size)
+        match elf.loadStaticElf(mut &core.pool, pm, info.kernelCr3, modBytes, "lexell_ring_worker") {
+            Ok(loaded) {
+                sched.spawnLoadedElf(core, 0, loaded)
+                let _ = txToCore0.tryPush(ring.KernelMsg.log(1, 0, "spawned zero-syscall ring worker on Core 1"))
+            }
+            Err(e) {
+                let _ = txToCore0.tryPush(ring.KernelMsg.log(1, 0, e))
+            }
+        }
+    }
+
+    sched.scheduleNext(core, txToCore0, rxFromCore0)
+}

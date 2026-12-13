@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Phase 0 Gate 0: Verify Lexell-emitted kernel C struct layouts against boot/trap/userspace ABI."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+KERNEL_POC = Path(__file__).resolve().parent.parent
+REPO_ROOT = KERNEL_POC.parent.parent
+LXLC = Path(os.environ.get("LXLC") or (REPO_ROOT / "lexell" / "compiler" / "out" / "lxlc"))
+CC = os.environ.get("CC") or "cc"
+OBJCOPY = os.environ.get("OBJCOPY") or "objcopy"
+
+CFLAGS = [
+    "-m64", "-std=gnu11", "-O2", "-ffreestanding", "-fno-stack-protector",
+    "-fno-pic", "-fno-pie", "-mno-red-zone", "-mgeneral-regs-only", "-mcmodel=kernel",
+]
+
+PROBE_LXL = """\
+import "./ring"
+import "./pmm"
+import "./tcb"
+import "./lexring"
+import "./virtio_blk"
+import "./wlm"
+import "./ffdc"
+
+pub fn bspMain(
+    a: &ring.KernelMsg,
+    b: mut &ring.SpscRing,
+    c: &tcb.BootInfo,
+    d: &tcb.SavedRegs,
+    e: &tcb.Tcb,
+    f: &tcb.CoreLocal,
+    g: &lexring.RingCtrlPage,
+    h: &lexring.SqEntry,
+    i: &lexring.CqEntry,
+    j: &virtio_blk.VirtqDesc,
+    k: &virtio_blk.VirtqUsedElem,
+    l: &virtio_blk.VirtioBlkReqHdr,
+    m: &pmm.FramePool,
+    n: &wlm.EnclaveTag,
+    o: &ffdc.FfdcRecord,
+    p: &ffdc.FfdcRing
+): u64 {
+    let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
+    return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
+        u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
+        u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
+        u64(n.qosClass) + o.tick + u64(p.writeSeq)
+}
+"""
+
+ABI_SPECS = [
+    ("EnclaveTag", "wlm_EnclaveTag", 4, None, {
+        "f_qosClass": 0,
+        "f_flags": 1,
+        "f_deadlineTicks": 2,
+    }),
+    ("FfdcRecord", "ffdc_FfdcRecord", 200, None, {
+        "f_tick": 0,
+        "f_coreId": 8,
+        "f_activeTcbIdx": 9,
+        "f_trapCode": 10,
+        "f_qosClass": 11,
+        "f_tcbId": 12,
+        "f_tcbGeneration": 14,
+        "f_lastSyscallNo": 16,
+        "f_userRip": 24,
+        "f_userRsp": 32,
+        "f_faultArg0": 40,
+        "f_faultArg1": 48,
+        "f_whereText": 56,
+        "f_msgText": 120,
+    }),
+    ("FfdcRing", "ffdc_FfdcRing", 3208, None, {
+        "f_writeSeq": 0,
+        "f_entries": 8,
+    }),
+    ("KernelMsg", "ring_KernelMsg", 64, None, {
+        "f_opcode": 0,
+        "f_senderCore": 4,
+        "f_payloadLen": 5,
+        "f_reserved": 6,
+        "f_tick": 8,
+        "f_enclave": 12,
+        "f_payload": 16,
+    }),
+    ("SpscRing", "ring_SpscRing", 16512, None, {
+        "f_head": 0,
+        "f_cachedTail": 4,
+        "f_tail": 64,
+        "f_cachedHead": 68,
+        "f_slots": 128,
+    }),
+    ("BootInfo", "tcb_BootInfo", None, 256, {
+        "f_hhdmBase": 0,
+        "f_kernelCr3": 8,
+        "f_usablePhysBase": 16,
+        "f_usablePhysLen": 24,
+        "f_mod0Vaddr": 32,
+        "f_mod0Size": 40,
+        "f_mod1Vaddr": 48,
+        "f_mod1Size": 56,
+        "f_bspApicId": 64,
+        "f_ap1ApicId": 65,
+        "f_mod2Vaddr": 72,
+        "f_mod2Size": 80,
+        "f_cpuCount": 88,
+        "f_ap2ApicId": 92,
+        "f_ap3ApicId": 93,
+        "f_padCpu": 94,
+        "f_dynArenaBase": 96,
+        "f_dynRingBase": 104,
+        "f_fbAddr": 112,
+        "f_fbWidth": 120,
+        "f_fbHeight": 124,
+        "f_fbPitch": 128,
+        "f_fbBpp": 132,
+        "f_apicIds": 136,
+    }),
+    ("SavedRegs", "tcb_SavedRegs", 160, None, {
+        "f_rax": 0,
+        "f_rbx": 8,
+        "f_rcx": 16,
+        "f_rdx": 24,
+        "f_rsi": 32,
+        "f_rdi": 40,
+        "f_rbp": 48,
+        "f_r8": 56,
+        "f_r9": 64,
+        "f_r10": 72,
+        "f_r11": 80,
+        "f_r12": 88,
+        "f_r13": 96,
+        "f_r14": 104,
+        "f_r15": 112,
+        "f_rip": 120,
+        "f_rsp": 128,
+        "f_rflags": 136,
+        "f_fsBase": 144,
+        "f_cr3": 152,
+    }),
+    ("Tcb", "tcb_Tcb", None, None, {
+        "f_regs": 0,
+        "f_entryMode": 160,
+        "f_fpuUsed": 161,
+        "f_generation": 162,
+        "f_id": 164,
+        "f_brkBase": 168,
+        "f_brkCurrent": 176,
+        "f_fpuStatePtr": 192,
+    }),
+    ("CoreLocal", "tcb_CoreLocal", None, 196608, {
+        "f_ticks": 0,
+        "f_kernelRsp": 8,
+        "f_activeTcbPtr": 16,
+        "f_scratchUserRsp": 24,
+        "f_activeCr3": 32,
+        "f_activeFsBase": 40,
+        "f_txRingPtr": 48,
+        "f_rxRingPtr": 56,
+        "f_lastFpuTcbPtr": 64,
+        "f_fpuPoolPtr": 72,
+        "f_activeIdx": 142,
+        "f_bootCoreId": 143,
+        "f_schemaVersion": 144,
+        "f_inRecovery": 148,
+        "f_lastSyscallNo": 152,
+        "f_softTrapMsgPtr": 160,
+        "f_softTrapMsgLen": 168,
+        "f_softTrapWherePtr": 176,
+        "f_idtVaddr": 184,
+        "f_hotswapEnterRip": 192,
+        "f_hotswapSyscallRip": 200,
+        "f_hotswapTimerRip": 208,
+        "f_hotswapBlkRip": 216,
+        "f_hotswapUpdateIdt": 224,
+        "f_hotswapAckedCores": 225,
+        "f_kernelVersion": 228,
+        "f_hotswapCount": 232,
+        "f_hotswapMappedPages": 236,
+    }),
+    ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
+        "f_sqTail": 0,
+        "f_needWakeup": 4,
+        "f_defaultPipeHandle": 8,
+        "f_sqHead": 64,
+        "f_cqTail": 68,
+        "f_cqHead": 128,
+    }),
+    ("SqEntry", "lexring_SqEntry", 64, None, {
+        "f_opcode": 0,
+        "f_handleIdx": 4,
+        "f_arenaOffset": 8,
+        "f_byteLen": 12,
+        "f_sectorOrArg": 16,
+        "f_coroPtr": 24,
+        "f_enclave": 32,
+        "f_flags": 36,
+    }),
+    ("CqEntry", "lexring_CqEntry", 16, None, {
+        "f_coroPtr": 0,
+        "f_result": 8,
+        "f_flags": 12,
+    }),
+    ("FramePool", "pmm_FramePool", 64, None, {
+        "f_bumpNext": 0,
+        "f_bumpEnd": 8,
+        "f_freeHead": 16,
+        "f_freeCount": 24,
+        "f_allocPages": 32,
+        "f_freedPages": 40,
+        "f_refBase": 48,
+        "f_dataBase": 56,
+    }),
+    ("VirtqDesc", "virtio_blk_VirtqDesc", 16, None, {}),
+    ("VirtqUsedElem", "virtio_blk_VirtqUsedElem", 8, None, {}),
+    ("VirtioBlkReqHdr", "virtio_blk_VirtioBlkReqHdr", 16, None, {}),
+]
+
+
+def find_struct_name(c_src: str, suffix: str) -> str:
+    matches = sorted(set(re.findall(rf"\bstruct\s+(S\d+_{re.escape(suffix)})\b", c_src)))
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected 1 emitted C struct for *_{suffix}, found: {matches}")
+    return matches[0]
+
+
+def verify_assembly_constants() -> None:
+    trap_s = (KERNEL_POC / "boot" / "trap.S").read_text()
+    trap_equs = {
+        name: int(val, 0)
+        for name, val in re.findall(r"\.equ\s+([A-Z0-9_]+)\s*,\s*([0-9]+|0x[0-9a-fA-F]+)", trap_s)
+    }
+    expected_trap = {
+        "CL_TICKS": 0, "CL_KERNEL_RSP": 8, "CL_ACTIVE_TCB": 16, "CL_SCRATCH_RSP": 24,
+        "CL_ACTIVE_CR3": 32, "CL_ACTIVE_FS": 40, "CL_TX_RING_PTR": 48, "CL_RX_RING_PTR": 56,
+        "CL_LAST_FPU_TCB": 64, "CL_FPU_POOL_PTR": 72,
+        "CL_ACTIVE_IDX": 142, "CL_BOOT_CORE_ID": 143, "CL_SCHEMA_VERSION": 144,
+        "CL_IN_RECOVERY": 148, "CL_LAST_SYSCALL_NO": 152, "CL_SOFT_TRAP_MSG_PTR": 160,
+        "CL_SOFT_TRAP_MSG_LEN": 168, "CL_SOFT_TRAP_WHERE_PTR": 176,
+        "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192,
+        "CL_HOTSWAP_SYSCALL_RIP": 200, "CL_HOTSWAP_TIMER_RIP": 208,
+        "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
+        "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
+        "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
+        "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,
+        "REG_R13": 96, "REG_R14": 104, "REG_R15": 112, "REG_RIP": 120,
+        "REG_RSP": 128, "REG_RFLAGS": 136, "REG_FSBASE": 144, "REG_CR3": 152,
+        "TCB_ENTRY_MODE": 160, "TCB_FPU_USED": 161, "TCB_FPU_PTR": 192,
+    }
+    for k, v in expected_trap.items():
+        if trap_equs.get(k) != v:
+            raise RuntimeError(f"boot/trap.S {k}={trap_equs.get(k)} != expected {v}")
+
+    boot_s = (KERNEL_POC / "boot" / "boot.S").read_text()
+    boot_equs = {
+        name: int(val, 0)
+        for name, val in re.findall(r"\.equ\s+([A-Z0-9_]+)\s*,\s*([0-9]+|0x[0-9a-fA-F]+)", boot_s)
+    }
+    expected_boot_cl = {
+        "CL_KERNEL_RSP": 8, "CL_ACTIVE_TCB": 16, "CL_TX_RING_PTR": 48, "CL_RX_RING_PTR": 56,
+        "CL_FPU_POOL_PTR": 72, "CL_ACTIVE_IDX": 142, "CL_BOOT_CORE_ID": 143,
+        "CL_SCHEMA_VERSION": 144, "CL_IN_RECOVERY": 148, "CL_LAST_SYSCALL_NO": 152,
+        "CL_SOFT_TRAP_MSG_PTR": 160, "CL_SOFT_TRAP_MSG_LEN": 168, "CL_SOFT_TRAP_WHERE_PTR": 176,
+        "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192, "CL_HOTSWAP_SYSCALL_RIP": 200,
+        "CL_HOTSWAP_TIMER_RIP": 208, "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
+    }
+    for k, v in expected_boot_cl.items():
+        if boot_equs.get(k) != v:
+            raise RuntimeError(f"boot/boot.S {k}={boot_equs.get(k)} != expected {v}")
+    for sym, expected_skip in [
+        ("boot_stack_bottom", 4096),
+        ("KernelBootInfo", 256),
+    ]:
+        m = re.search(rf"{sym}:\s*\n\s*\.skip\s+([0-9]+)", boot_s)
+        if not m or int(m.group(1)) != expected_skip:
+            raise RuntimeError(f"boot/boot.S {sym} .skip mismatch: {m.group(1) if m else None} != {expected_skip}")
+    for req_label in ("limine_fb_req:", "_start_ap:"):
+        if req_label not in boot_s:
+            raise RuntimeError(f"boot/boot.S missing {req_label}")
+
+
+def main() -> int:
+    verify_assembly_constants()
+    lib_dir = KERNEL_POC / "lib"
+
+    with tempfile.TemporaryDirectory(prefix="lxl-abi-verify-") as tmp:
+        tmpdir = Path(tmp)
+        for src in (KERNEL_POC / "kernel").glob("*.lxl"):
+            shutil.copy2(src, tmpdir / src.name)
+        probe_path = tmpdir / "abi_probe.lxl"
+        probe_path.write_text(PROBE_LXL)
+
+        emit = subprocess.run(
+            [str(LXLC), str(probe_path), "--kernel", "--emit-c", "-L", str(lib_dir)],
+            capture_output=True, text=True, check=False,
+        )
+        if emit.returncode != 0:
+            print(f"FAIL: lxlc failed:\n{emit.stderr}", file=sys.stderr)
+            return 1
+        c_src = emit.stdout
+
+        assertions = [
+            "#include <stddef.h>",
+            "#include <stdint.h>",
+            "",
+        ]
+        resolved = []
+        for label, suffix, exact_size, max_size, fields in ABI_SPECS:
+            cname = find_struct_name(c_src, suffix)
+            resolved.append((label, cname, exact_size, max_size, fields))
+            if exact_size is not None:
+                assertions.append(
+                    f'_Static_assert(sizeof(struct {cname}) == {exact_size}, '
+                    f'"{label} sizeof mismatch");'
+                )
+            if max_size is not None:
+                assertions.append(
+                    f'_Static_assert(sizeof(struct {cname}) <= {max_size}, '
+                    f'"{label} exceeds reserved size {max_size}");'
+                )
+            for field, off in fields.items():
+                assertions.append(
+                    f'_Static_assert(offsetof(struct {cname}, {field}) == {off}, '
+                    f'"{label}.{field} offset mismatch");'
+                )
+
+        # Task A3: verify zero raw function pointers or closures inside CoreLocal or VFS/FD state structs
+        for suffix in ("tcb_CoreLocal", "tcb_Tcb", "tcb_FdEntry", "vfs_CoreVfs", "vfs_VfsNode"):
+            m_struct = re.search(
+                rf"\bstruct\s+S\d+_{re.escape(suffix)}\s*\{{(.*?)\}};",
+                c_src,
+                re.DOTALL,
+            )
+            if m_struct:
+                body = m_struct.group(1)
+                if "(*" in body or "lxl_clo" in body:
+                    raise RuntimeError(f"Task A3 violation: raw fn ptr/closure in {suffix}:\n{body}")
+
+        assertions.append(
+            '__attribute__((section(".abi_sizes"), used)) '
+            'const uint64_t abi_sizes[] = {'
+        )
+        for _, cname, _, _, _ in resolved:
+            assertions.append(f"    sizeof(struct {cname}),")
+        assertions.append("};")
+
+        check_c = tmpdir / "abi_check.c"
+        check_o = tmpdir / "abi_check.o"
+        sizes_bin = tmpdir / "abi_sizes.bin"
+        check_c.write_text(c_src + "\n/* --- Phase 0 Gate 0 ABI assertions --- */\n" + "\n".join(assertions) + "\n")
+
+        cc_res = subprocess.run(
+            [CC, *CFLAGS, "-c", str(check_c), "-o", str(check_o)],
+            capture_output=True, text=True, check=False,
+        )
+        if cc_res.returncode != 0:
+            print(f"FAIL: C _Static_assert compilation failed:\n{cc_res.stderr}", file=sys.stderr)
+            return 1
+
+        # Cross-check userspace/lexell_ring_worker.c against the same RingCtrlPage/SqEntry/CqEntry offsets.
+        worker_c = (KERNEL_POC / "userspace" / "lexell_ring_worker.c").read_text()
+        ring_check_c = tmpdir / "ring_worker_check.c"
+        ring_check_o = tmpdir / "ring_worker_check.o"
+        ring_defs = {}
+        for sname in ("RingCtrlPage", "SqEntry", "CqEntry"):
+            m = re.search(rf"(struct {sname}\s*\{{.*?\}};)", worker_c, re.DOTALL)
+            if not m:
+                raise RuntimeError(f"Could not find struct {sname} in userspace/lexell_ring_worker.c")
+            ring_defs[sname] = m.group(1)
+        ring_check_c.write_text(
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            + "\n".join(ring_defs.values())
+            + "\n_Static_assert(offsetof(struct RingCtrlPage, sqTail) == 0, \"worker sqTail\");\n"
+            + "_Static_assert(offsetof(struct RingCtrlPage, needWakeup) == 4, \"worker needWakeup\");\n"
+            + "_Static_assert(offsetof(struct RingCtrlPage, defaultPipeHandle) == 8, \"worker defaultPipeHandle\");\n"
+            + "_Static_assert(offsetof(struct RingCtrlPage, sqHead) == 64, \"worker sqHead\");\n"
+            + "_Static_assert(offsetof(struct RingCtrlPage, cqTail) == 68, \"worker cqTail\");\n"
+            + "_Static_assert(offsetof(struct RingCtrlPage, cqHead) == 128, \"worker cqHead\");\n"
+            + "_Static_assert(sizeof(struct SqEntry) == 64, \"worker SqEntry sizeof\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, opcode) == 0, \"worker SqEntry.opcode\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, handleIdx) == 4, \"worker SqEntry.handleIdx\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, arenaOffset) == 8, \"worker SqEntry.arenaOffset\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, byteLen) == 12, \"worker SqEntry.byteLen\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, sectorOrArg) == 16, \"worker SqEntry.sectorOrArg\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, coroPtr) == 24, \"worker SqEntry.coroPtr\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, qosClass) == 32, \"worker SqEntry.qosClass\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, flags) == 36, \"worker SqEntry.flags\");\n"
+            + "_Static_assert(sizeof(struct CqEntry) == 16, \"worker CqEntry sizeof\");\n"
+            + "_Static_assert(offsetof(struct CqEntry, coroPtr) == 0, \"worker CqEntry.coroPtr\");\n"
+            + "_Static_assert(offsetof(struct CqEntry, result) == 8, \"worker CqEntry.result\");\n"
+            + "_Static_assert(offsetof(struct CqEntry, flags) == 12, \"worker CqEntry.flags\");\n"
+        )
+        rw_res = subprocess.run(
+            [CC, *CFLAGS, "-c", str(ring_check_c), "-o", str(ring_check_o)],
+            capture_output=True, text=True, check=False,
+        )
+        if rw_res.returncode != 0:
+            print(f"FAIL: lexell_ring_worker.c ABI check failed:\n{rw_res.stderr}", file=sys.stderr)
+            return 1
+
+        subprocess.run(
+            [OBJCOPY, "-O", "binary", "--only-section=.abi_sizes", str(check_o), str(sizes_bin)],
+            check=True,
+        )
+        raw = sizes_bin.read_bytes()
+        sizes = struct.unpack(f"<{len(resolved)}Q", raw)
+
+        total_asserts = 0
+        for (label, cname, exact_size, max_size, fields), sz in zip(resolved, sizes):
+            cnt = len(fields) + (1 if exact_size is not None else 0) + (1 if max_size is not None else 0)
+            total_asserts += cnt
+            extra = ""
+            if exact_size is not None:
+                extra = f" == {exact_size}"
+            elif max_size is not None:
+                extra = f" <= {max_size}"
+            print(f"PASS {label:16s} (struct {cname}): sizeof={sz}{extra}, {len(fields)} field offsets verified")
+
+        print(f"PASS: Phase 0 Gate 0 ABI verification ({total_asserts} kernel _Static_asserts + boot.S/trap.S/worker checks)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # usage: lexell/tools/gate.sh quick|full|live
 # quick: the C seed's fixed point (it also builds compiler/out/lxlc from the seed, the compiler
-#        every later step uses), the conformance suite, the compiler tests, the library tests, the
-#        documentation examples (tools/doc_check.py), the
-#        borrow check (no library str parameter that every program only reads: tools/borrow_check.py),
+#        every later step uses), the conformance suite, the compiler tests, the Stage 1 kernel
+#        smoke (Linux x86_64 only), the library tests, the documentation examples (tools/doc_check.py),
+#        the borrow check (no library str parameter that every program only reads: tools/borrow_check.py),
 #        the native backend against the C backend (run + lib tests; with io_uring where the kernel
 #        has it, and again with epoll and the helper pool, LXL_URING=0) and the native self-build.
 #        The seed step runs first and alone (it builds compiler/out/lxlc, which every other step
@@ -63,6 +63,11 @@ else
     "native lib epoll|LXL_URING=0 LXL_CACHE=1 python3 lexell/tests/run_native.py --lib -j 2"
     "native selfbuild|bash lexell/tools/native_selfbuild.sh"
   )
+  if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    steps+=("kernel stage 1|python3 lexell/tests/kernel_stage1/run.py --compiler lexell/compiler/out/lxlc")
+  else
+    echo "SKIP: Stage 1 kernel smoke requires Linux x86_64"
+  fi
   if [ "$win64" = 1 ]; then
     steps+=(
       "win64 conformance|python3 lexell/tools/win64check.py -j $J8"

@@ -1,0 +1,394 @@
+// kernel/virtio_net.lxl -- Lock-free polled PCIe VirtIO-Net driver (VirtIO 1.0 Modern)
+import "arch"
+import "./pmm"
+import "./vm"
+
+const PCI_VENDOR_VIRTIO: u16          = 0x1af4
+const PCI_DEVICE_NET_MODERN: u16      = 0x1041
+const PCI_DEVICE_NET_TRANS: u16       = 0x1000
+const PCI_CAP_ID_VNDR: byte           = 0x09
+const PCI_CAP_ID_MSIX: byte           = 0x11
+const VIRTIO_PCI_CAP_COMMON_CFG: byte = 1
+const VIRTIO_PCI_CAP_NOTIFY_CFG: byte = 2
+const VIRTIO_PCI_CAP_DEVICE_CFG: byte = 4
+
+pub const MSIX_NET_VECTOR: byte       = 0x30
+
+const STATUS_ACKNOWLEDGE: byte = 1
+const STATUS_DRIVER: byte      = 2
+const STATUS_DRIVER_OK: byte   = 4
+const STATUS_FEATURES_OK: byte = 8
+
+const VRING_DESC_F_WRITE: u16 = 2
+
+const VIRTIO_NET_F_MAC_BIT: u32 = 1 << 5
+const VIRTIO_NET_HDR_SIZE: int  = 12
+const RX_SLOT_BYTES: int        = 2048
+const TX_SLOT_BYTES: int        = 2048
+const TX_SLOT_COUNT: int        = 16
+const TX_SLOT_MASK: int         = 15
+
+pub const RX_QUEUE_SIZE: int  = 32
+pub const RX_QUEUE_MASK: int  = 31
+pub const TX_QUEUE_SIZE: int  = 32
+pub const TX_QUEUE_MASK: int  = 31
+
+const OFF_DESC: u64  = 0
+const OFF_AVAIL: u64 = 2048
+
+pub type VirtqDesc = extern value record {
+    pub addr: u64
+    pub len: u32
+    pub flags: u16
+    pub next: u16
+}
+
+pub type VirtqUsedElem = extern value record {
+    pub id: u32
+    pub len: u32
+}
+
+pub type CoreNetDev = value record {
+    pub ready: bool
+    pub mac: [6]byte
+    pub rxPage0Phys: u64
+    pub rxPage1Phys: u64
+    pub rxBufsPhys: u64
+    pub rxDoorbellVa: u64
+    pub rxAvailIdx: u16
+    pub rxLastUsedIdx: u16
+    pub txPage0Phys: u64
+    pub txPage1Phys: u64
+    pub txBufsPhys: u64
+    pub txDoorbellVa: u64
+    pub txAvailIdx: u16
+    pub txLastUsedIdx: u16
+    pub txIdx: u16
+}
+
+pub fn (CoreNetDev) empty(): CoreNetDev {
+    return CoreNetDev{
+        ready: false,
+        mac: [0; 6],
+        rxPage0Phys: 0,
+        rxPage1Phys: 0,
+        rxBufsPhys: 0,
+        rxDoorbellVa: 0,
+        rxAvailIdx: 0,
+        rxLastUsedIdx: 0,
+        txPage0Phys: 0,
+        txPage1Phys: 0,
+        txBufsPhys: 0,
+        txDoorbellVa: 0,
+        txAvailIdx: 0,
+        txLastUsedIdx: 0,
+        txIdx: 0
+    }
+}
+
+fn readPciBar64(dev: byte, barIdx: byte): u64 {
+    let off    = byte(0x10 + int(barIdx) * 4)
+    let lo     = arch.pciRead32(0, dev, 0, off)
+    let is64   = (lo & 0x06) == 0x04
+    let addrLo = u64(lo & 0xffff_fff0)
+    if is64 {
+        let hi = u64(arch.pciRead32(0, dev, 0, off + 4))
+        return addrLo | (hi << 32)
+    }
+    return addrLo
+}
+
+pub fn initOnBsp(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    hhdmBase: u64,
+    bspApicId: byte
+): Result[CoreNetDev, &str] {
+    var foundSlot: int = -1
+    for slot in 0..32 {
+        let id     = arch.pciRead32(0, byte(slot), 0, 0x00)
+        let vendor = u16(id & 0xffff)
+        let device = u16((id >> 16) & 0xffff)
+        if vendor == PCI_VENDOR_VIRTIO && (device == PCI_DEVICE_NET_MODERN || device == PCI_DEVICE_NET_TRANS) {
+            foundSlot = slot
+            break
+        }
+    }
+    if foundSlot < 0 {
+        return Ok(CoreNetDev.empty())
+    }
+
+    let dev = byte(foundSlot)
+    let cmd = arch.pciRead32(0, dev, 0, 0x04)
+    arch.pciWrite32(0, dev, 0, 0x04, (cmd | 0x0006) | 0x0400)
+
+    var commonPhys: u64    = 0
+    var notifyPhys: u64    = 0
+    var notifyMult: u32    = 0
+    var devCfgPhys: u64    = 0
+    var msixTablePhys: u64 = 0
+    var msixCapOff: byte   = 0
+
+    var capPtr = arch.pciRead8(0, dev, 0, 0x34) & 0xfc
+    var capGuard = 0
+    while capPtr != 0 && capGuard < 64 {
+        capGuard += 1
+        let capId = arch.pciRead8(0, dev, 0, capPtr)
+        if capId == PCI_CAP_ID_VNDR {
+            let cfgType = arch.pciRead8(0, dev, 0, capPtr + 3)
+            let barIdx  = arch.pciRead8(0, dev, 0, capPtr + 4)
+            let barOff  = u64(arch.pciRead32(0, dev, 0, capPtr + 8))
+            let barPhys = readPciBar64(dev, barIdx)
+            if cfgType == VIRTIO_PCI_CAP_COMMON_CFG {
+                commonPhys = barPhys + barOff
+            } else if cfgType == VIRTIO_PCI_CAP_NOTIFY_CFG {
+                notifyPhys = barPhys + barOff
+                notifyMult = arch.pciRead32(0, dev, 0, capPtr + 16)
+            } else if cfgType == VIRTIO_PCI_CAP_DEVICE_CFG {
+                devCfgPhys = barPhys + barOff
+            }
+        } else if capId == PCI_CAP_ID_MSIX {
+            msixCapOff = capPtr
+            let tableInfo = arch.pciRead32(0, dev, 0, capPtr + 4)
+            let barIdx    = byte(tableInfo & 0x07)
+            let tableOff  = u64(tableInfo & ~u32(0x07))
+            msixTablePhys = readPciBar64(dev, barIdx) + tableOff
+        }
+        capPtr = arch.pciRead8(0, dev, 0, capPtr + 1) & 0xfc
+    }
+
+    if commonPhys == 0 || notifyPhys == 0 {
+        return Err("virtio-net-pci missing modern MMIO capabilities")
+    }
+
+    let _m1 = try vm.mapKernelMmioRange(pool, pm, kernelCr3, commonPhys, 4096)
+    let _m2 = try vm.mapKernelMmioRange(pool, pm, kernelCr3, notifyPhys, 16384)
+    if devCfgPhys != 0 {
+        let _m3 = try vm.mapKernelMmioRange(pool, pm, kernelCr3, devCfgPhys, 4096)
+    }
+
+    var rxMsixVec: u16 = 0xffff
+    if msixTablePhys != 0 {
+        let _mMsix = try vm.mapKernelMmioRange(pool, pm, kernelCr3, msixTablePhys, 4096)
+        let msixCtrl = arch.pciRead32(0, dev, 0, msixCapOff)
+        arch.pciWrite32(0, dev, 0, msixCapOff, (msixCtrl | 0x8000_0000) & ~u32(0x4000_0000))
+        let maxEntry = (msixCtrl >> 16) & 0x07ff
+        let entryIdx: u16 = if maxEntry >= 1 { 1 } else { 0 }
+        arch.programMsixVector(hhdmBase, msixTablePhys, entryIdx, bspApicId, MSIX_NET_VECTOR)
+        rxMsixVec = entryIdx
+    }
+
+    let commonVa = hhdmBase + commonPhys
+    arch.mmioWrite8(commonVa + 20, 0)
+    arch.mmioWrite8(commonVa + 20, STATUS_ACKNOWLEDGE | STATUS_DRIVER)
+
+    arch.mmioWrite32(commonVa + 0, 0)
+    let devFeat0 = arch.mmioRead32(commonVa + 4)
+    let drvFeat0 = devFeat0 & VIRTIO_NET_F_MAC_BIT
+    arch.mmioWrite32(commonVa + 8, 0)
+    arch.mmioWrite32(commonVa + 12, drvFeat0)
+
+    arch.mmioWrite32(commonVa + 0, 1)
+    let devFeat1 = arch.mmioRead32(commonVa + 4)
+    let drvFeat1 = devFeat1 & 1
+    arch.mmioWrite32(commonVa + 8, 1)
+    arch.mmioWrite32(commonVa + 12, drvFeat1)
+
+    let statusFeat = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK
+    arch.mmioWrite8(commonVa + 20, statusFeat)
+    if (arch.mmioRead8(commonVa + 20) & STATUS_FEATURES_OK) == 0 {
+        return Err("virtio-net-pci feature negotiation rejected")
+    }
+
+    var mac: [6]byte = [0; 6]
+    mac[0] = 0x52
+    mac[1] = 0x54
+    mac[2] = 0x00
+    mac[3] = 0x12
+    mac[4] = 0x34
+    mac[5] = 0x56
+    if (drvFeat0 & VIRTIO_NET_F_MAC_BIT) != 0 && devCfgPhys != 0 {
+        let devCfgVa = hhdmBase + devCfgPhys
+        for i in 0..6 {
+            mac[i] = arch.mmioRead8(devCfgVa + u64(i))
+        }
+    }
+
+    let rxPage0Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net rxPage0") } }
+    let rxPage1Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net rxPage1") } }
+    let rxBufsPhys  = match pool.allocContiguousZeroed(pm, 16) { Some(p) { p } None { return Err("OOM net rxBufs") } }
+
+    let txPage0Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net txPage0") } }
+    let txPage1Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net txPage1") } }
+    let txBufsPhys  = match pool.allocContiguousZeroed(pm, 8) { Some(p) { p } None { return Err("OOM net txBufs") } }
+
+    // Queue 0: RX (size 32, MSI-X vector 0x30 via rxMsixVec or polled 0xffff fallback)
+    arch.mmioWrite16(commonVa + 16, 0xffff)
+    arch.mmioWrite16(commonVa + 22, 0)
+    arch.mmioWrite16(commonVa + 24, u16(RX_QUEUE_SIZE))
+    arch.mmioWrite16(commonVa + 26, rxMsixVec)
+    let rxNotifyOff = arch.mmioRead16(commonVa + 30)
+    arch.mmioWrite64(commonVa + 32, rxPage0Phys + OFF_DESC)
+    arch.mmioWrite64(commonVa + 40, rxPage0Phys + OFF_AVAIL)
+    arch.mmioWrite64(commonVa + 48, rxPage1Phys)
+    arch.mmioWrite16(commonVa + 28, 1)
+    let rxDoorbellVa = hhdmBase + notifyPhys + u64(rxNotifyOff) * u64(notifyMult)
+
+    // Queue 1: TX (size 32, polled: msix_vector = 0xffff)
+    arch.mmioWrite16(commonVa + 22, 1)
+    arch.mmioWrite16(commonVa + 24, u16(TX_QUEUE_SIZE))
+    arch.mmioWrite16(commonVa + 26, 0xffff)
+    let txNotifyOff = arch.mmioRead16(commonVa + 30)
+    arch.mmioWrite64(commonVa + 32, txPage0Phys + OFF_DESC)
+    arch.mmioWrite64(commonVa + 40, txPage0Phys + OFF_AVAIL)
+    arch.mmioWrite64(commonVa + 48, txPage1Phys)
+    arch.mmioWrite16(commonVa + 28, 1)
+    let txDoorbellVa = hhdmBase + notifyPhys + u64(txNotifyOff) * u64(notifyMult)
+
+    // Pre-post all 32 RX descriptors
+    let rxDescs = pm.sliceMut[VirtqDesc](rxPage0Phys + OFF_DESC, RX_QUEUE_SIZE)
+    let rxAvail = pm.sliceMut[u16](rxPage0Phys + OFF_AVAIL + 4, RX_QUEUE_SIZE)
+    for i in 0..RX_QUEUE_SIZE {
+        rxDescs[i] = VirtqDesc{
+            addr: rxBufsPhys + u64(i * RX_SLOT_BYTES),
+            len: u32(RX_SLOT_BYTES),
+            flags: VRING_DESC_F_WRITE,
+            next: 0
+        }
+        rxAvail[i] = u16(i)
+    }
+    let rxAvailHdr32 = pm.sliceMut[u32](rxPage0Phys + OFF_AVAIL, 1)
+    arch.storeReleaseU32(mut &rxAvailHdr32[0], u32(RX_QUEUE_SIZE) << 16)
+
+    arch.mmioWrite8(commonVa + 20, statusFeat | STATUS_DRIVER_OK)
+    arch.mmioWrite16(rxDoorbellVa, 0)
+
+    return Ok(CoreNetDev{
+        ready: true,
+        mac: mac,
+        rxPage0Phys: rxPage0Phys,
+        rxPage1Phys: rxPage1Phys,
+        rxBufsPhys: rxBufsPhys,
+        rxDoorbellVa: rxDoorbellVa,
+        rxAvailIdx: u16(RX_QUEUE_SIZE),
+        rxLastUsedIdx: 0,
+        txPage0Phys: txPage0Phys,
+        txPage1Phys: txPage1Phys,
+        txBufsPhys: txBufsPhys,
+        txDoorbellVa: txDoorbellVa,
+        txAvailIdx: 0,
+        txLastUsedIdx: 0,
+        txIdx: 0
+    })
+}
+
+pub fn pollRx(net: mut &CoreNetDev, pm: arch.PhysMapper, outSlot: mut &int, outLen: mut &int): bool {
+    if !net.ready {
+        return false
+    }
+    let usedHdr32 = pm.sliceMut[u32](net.rxPage1Phys, 1)
+    let hdrWord   = arch.loadAcquireU32(&usedHdr32[0])
+    let devUsed   = u16(hdrWord >> 16)
+    if net.rxLastUsedIdx == devUsed {
+        return false
+    }
+    let usedRing = pm.sliceMut[VirtqUsedElem](net.rxPage1Phys + 4, RX_QUEUE_SIZE)
+    let elem     = usedRing[int(net.rxLastUsedIdx) & RX_QUEUE_MASK]
+    net.rxLastUsedIdx = net.rxLastUsedIdx +% 1
+
+    let slot     = int(elem.id) & RX_QUEUE_MASK
+    let rawLen   = int(elem.len)
+    let frameLen = if rawLen > VIRTIO_NET_HDR_SIZE { rawLen - VIRTIO_NET_HDR_SIZE } else { 0 }
+    outSlot = slot
+    outLen  = frameLen
+    return true
+}
+
+pub fn rxFrameSlicePhys(rxBufsPhys: u64, pm: arch.PhysMapper, slot: int, frameLen: int): &[byte] {
+    let s = slot & RX_QUEUE_MASK
+    return pm.sliceMut[byte](rxBufsPhys + u64(s * RX_SLOT_BYTES + VIRTIO_NET_HDR_SIZE), frameLen)
+}
+
+pub fn repostRx(net: mut &CoreNetDev, pm: arch.PhysMapper, slot: int) {
+    if !net.ready {
+        return
+    }
+    let s = slot & RX_QUEUE_MASK
+    let rxDescs = pm.sliceMut[VirtqDesc](net.rxPage0Phys + OFF_DESC, RX_QUEUE_SIZE)
+    rxDescs[s] = VirtqDesc{
+        addr: net.rxBufsPhys + u64(s * RX_SLOT_BYTES),
+        len: u32(RX_SLOT_BYTES),
+        flags: VRING_DESC_F_WRITE,
+        next: 0
+    }
+    let rxAvail = pm.sliceMut[u16](net.rxPage0Phys + OFF_AVAIL + 4, RX_QUEUE_SIZE)
+    rxAvail[int(net.rxAvailIdx) & RX_QUEUE_MASK] = u16(s)
+    net.rxAvailIdx = net.rxAvailIdx +% 1
+
+    let rxAvailHdr32 = pm.sliceMut[u32](net.rxPage0Phys + OFF_AVAIL, 1)
+    arch.storeReleaseU32(mut &rxAvailHdr32[0], u32(net.rxAvailIdx) << 16)
+    arch.mmioWrite16(net.rxDoorbellVa, 0)
+}
+
+pub fn allocTxBuf(net: mut &CoreNetDev, pm: arch.PhysMapper, flen: int): u64 {
+    if !net.ready || flen <= 0 || VIRTIO_NET_HDR_SIZE + flen > TX_SLOT_BYTES {
+        return 0
+    }
+    // Drain TX used ring and ensure TX slot is free before reusing it
+    let txUsedHdr32 = pm.sliceMut[u32](net.txPage1Phys, 1)
+    while (net.txIdx -% net.txLastUsedIdx) >= u16(TX_SLOT_COUNT) {
+        let devUsed = u16(arch.loadAcquireU32(&txUsedHdr32[0]) >> 16)
+        if devUsed != net.txLastUsedIdx {
+            net.txLastUsedIdx = devUsed
+        } else {
+            arch.spinHint()
+        }
+    }
+    net.txLastUsedIdx = u16(arch.loadAcquireU32(&txUsedHdr32[0]) >> 16)
+
+    let slot    = int(net.txIdx) & TX_SLOT_MASK
+    let bufPhys = net.txBufsPhys + u64(slot * TX_SLOT_BYTES)
+    let hdr     = pm.sliceMut[byte](bufPhys, VIRTIO_NET_HDR_SIZE)
+    for i in 0..VIRTIO_NET_HDR_SIZE {
+        hdr[i] = 0
+    }
+    return bufPhys
+}
+
+pub fn submitTxBuf(net: mut &CoreNetDev, pm: arch.PhysMapper, bufPhys: u64, flen: int): bool {
+    if !net.ready || bufPhys == 0 {
+        return false
+    }
+    let slot    = int(net.txIdx) & TX_SLOT_MASK
+    let txDescs = pm.sliceMut[VirtqDesc](net.txPage0Phys + OFF_DESC, TX_QUEUE_SIZE)
+    txDescs[slot] = VirtqDesc{
+        addr: bufPhys,
+        len: u32(VIRTIO_NET_HDR_SIZE + flen),
+        flags: 0,
+        next: 0
+    }
+
+    let txAvail = pm.sliceMut[u16](net.txPage0Phys + OFF_AVAIL + 4, TX_QUEUE_SIZE)
+    txAvail[int(net.txAvailIdx) & TX_QUEUE_MASK] = u16(slot)
+    net.txAvailIdx = net.txAvailIdx +% 1
+    net.txIdx      = net.txIdx +% 1
+
+    let txAvailHdr32 = pm.sliceMut[u32](net.txPage0Phys + OFF_AVAIL, 1)
+    arch.storeReleaseU32(mut &txAvailHdr32[0], u32(net.txAvailIdx) << 16)
+    arch.mmioWrite16(net.txDoorbellVa, 1)
+    return true
+}
+
+pub fn sendFrame(net: mut &CoreNetDev, pm: arch.PhysMapper, frame: &[byte]): bool {
+    let flen    = len(frame)
+    let bufPhys = allocTxBuf(net, pm, flen)
+    if bufPhys == 0 {
+        return false
+    }
+    let buf = pm.sliceMut[byte](bufPhys + u64(VIRTIO_NET_HDR_SIZE), flen)
+    for i in 0..flen {
+        buf[i] = frame[i]
+    }
+    return submitTxBuf(net, pm, bufPhys, flen)
+}

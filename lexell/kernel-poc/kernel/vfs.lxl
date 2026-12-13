@@ -1,0 +1,849 @@
+// kernel/vfs.lxl -- Shared-nothing core-owned VFS (writable tmpfs + zero-copy ustar initramfs)
+import "arch"
+import "./pmm"
+
+pub const VFS_MAX_NODES   = 160
+pub const VFS_PATH_MAX    = 64
+pub const TMPFS_MAX_BYTES: u32 = 16 * 1024 * 1024
+
+pub const S_IFMT: u32  = 0xf000
+pub const S_IFDIR: u32 = 0x4000
+pub const S_IFREG: u32 = 0x8000
+pub const DEFAULT_DIR_MODE: u32  = 0x41ed // 0o040755
+pub const DEFAULT_FILE_MODE: u32 = 0x81a4 // 0o100644
+
+pub type VfsNode = value record {
+    pub used: bool
+    pub isDir: bool
+    pub isInitrd: bool
+    pub pad: byte
+    pub pathLen: u16
+    pub pad2: u16
+    pub dataAddr: u64
+    pub size: u32
+    pub capBytes: u32
+    pub mode: u32
+    pub path: [64]byte
+}
+
+pub type CoreVfs = value record {
+    pub nodes: [160]VfsNode
+}
+
+fn emptyNode(): VfsNode {
+    return VfsNode{
+        used: false,
+        isDir: false,
+        isInitrd: false,
+        pad: 0,
+        pathLen: 0,
+        pad2: 0,
+        dataAddr: 0,
+        size: 0,
+        capBytes: 0,
+        mode: 0,
+        path: [0; 64]
+    }
+}
+
+fn copyBytes(dst: mut &[byte], dstOff: int, src: &[byte], n: int) {
+    for i in 0..n {
+        dst[dstOff + i] = src[i]
+    }
+}
+
+fn bytesEqual(a: &[byte], b: &[byte]): bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in 0..len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn bytesEqualStr(a: &[byte], s: &str): bool {
+    let sb = s.bytes()
+    return bytesEqual(a, sb)
+}
+
+fn findLastSlash(path: &[byte]): int {
+    var last = -1
+    for i in 0..len(path) {
+        if path[i] == byte('/') {
+            last = i
+        }
+    }
+    return last
+}
+
+fn parseOctal(buf: &[byte]): u64 {
+    var i = 0
+    let n = len(buf)
+    while i < n && (buf[i] == byte(' ') || buf[i] == 0) {
+        i += 1
+    }
+    var val: u64 = 0
+    while i < n {
+        let c = buf[i]
+        if c < byte('0') || c > byte('7') {
+            break
+        }
+        val = (val << 3) | u64(c - byte('0'))
+        i += 1
+    }
+    return val
+}
+
+pub fn (v: mut &CoreVfs) init() {
+    for i in 0..VFS_MAX_NODES {
+        v.nodes[i] = emptyNode()
+    }
+    // Create "/" directly at slot 0
+    v.nodes[0].used     = true
+    v.nodes[0].isDir    = true
+    v.nodes[0].isInitrd = false
+    v.nodes[0].pathLen  = 1
+    v.nodes[0].mode     = DEFAULT_DIR_MODE
+    v.nodes[0].path[0]  = byte('/')
+
+    let _b   = v.createDir("/bin".bytes(), DEFAULT_DIR_MODE)
+    let _d   = v.createDir("/dev".bytes(), DEFAULT_DIR_MODE)
+    let _e   = v.createDir("/etc".bytes(), DEFAULT_DIR_MODE)
+    let _l   = v.createDir("/lib".bytes(), DEFAULT_DIR_MODE)
+    let _l64 = v.createDir("/lib64".bytes(), DEFAULT_DIR_MODE)
+    let _m   = v.createDir("/mnt".bytes(), DEFAULT_DIR_MODE)
+    let _p   = v.createDir("/proc".bytes(), DEFAULT_DIR_MODE)
+    let _t   = v.createDir("/tmp".bytes(), DEFAULT_DIR_MODE)
+    let _u   = v.createDir("/usr".bytes(), DEFAULT_DIR_MODE)
+}
+
+pub fn (CoreVfs) normalizePath(cwd: &[byte], rawPath: &[byte], out: mut &[byte]): int {
+    let rawLen = len(rawPath)
+    let maxOut = len(out)
+    if rawLen == 0 || maxOut == 0 {
+        return -1
+    }
+
+    var outLen = 0
+    if rawPath[0] == byte('/') {
+        out[0] = byte('/')
+        outLen = 1
+    } else if len(cwd) == 0 || (len(cwd) == 1 && cwd[0] == byte('/')) {
+        out[0] = byte('/')
+        outLen = 1
+    } else {
+        let clen = len(cwd)
+        if clen > maxOut {
+            return -1
+        }
+        copyBytes(out, 0, cwd, clen)
+        outLen = clen
+    }
+
+    var i = 0
+    while i < rawLen {
+        while i < rawLen && rawPath[i] == byte('/') {
+            i += 1
+        }
+        if i >= rawLen {
+            break
+        }
+        var segEnd = i
+        while segEnd < rawLen && rawPath[segEnd] != byte('/') {
+            segEnd += 1
+        }
+        let segLen = segEnd - i
+
+        if segLen == 1 && rawPath[i] == byte('.') {
+            // Skip "."
+        } else if segLen == 2 && rawPath[i] == byte('.') && rawPath[i + 1] == byte('.') {
+            if outLen > 1 {
+                while outLen > 1 && out[outLen - 1] != byte('/') {
+                    outLen -= 1
+                }
+                if outLen > 1 && out[outLen - 1] == byte('/') {
+                    outLen -= 1
+                }
+            }
+        } else {
+            if outLen > 1 {
+                if outLen + 1 + segLen > maxOut {
+                    return -1
+                }
+                out[outLen] = byte('/')
+                outLen += 1
+            } else {
+                if outLen + segLen > maxOut {
+                    return -1
+                }
+            }
+            for k in 0..segLen {
+                out[outLen + k] = rawPath[i + k]
+            }
+            outLen += segLen
+        }
+
+        i = segEnd
+    }
+
+    if outLen < maxOut {
+        out[outLen] = 0
+    }
+    return outLen
+}
+
+pub fn (v: &CoreVfs) find(path: &[byte]): int {
+    let plen = len(path)
+    if plen == 0 || plen > VFS_PATH_MAX {
+        return -1
+    }
+    for i in 0..VFS_MAX_NODES {
+        if v.nodes[i].used && int(v.nodes[i].pathLen) == plen {
+            if bytesEqual(&v.nodes[i].path[0..plen], path) {
+                return i
+            }
+        }
+    }
+    return -1
+}
+
+fn (v: mut &CoreVfs) allocFreeSlot(): int {
+    for i in 0..VFS_MAX_NODES {
+        if !v.nodes[i].used {
+            return i
+        }
+    }
+    return -1
+}
+
+fn (v: mut &CoreVfs) ensureParentDirs(path: &[byte]) {
+    let plen = len(path)
+    var i = 1
+    while i < plen {
+        if path[i] == byte('/') {
+            let sub = &path[0..i]
+            if v.find(sub) < 0 {
+                let _ = v.createDir(sub, DEFAULT_DIR_MODE)
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn (v: mut &CoreVfs) createDir(path: &[byte], mode: u32): int {
+    let plen = len(path)
+    if plen == 0 || path[0] != byte('/') {
+        return -22 // -EINVAL
+    }
+    if plen > VFS_PATH_MAX {
+        return -36 // -ENAMETOOLONG
+    }
+    if v.find(path) >= 0 {
+        return -17 // -EEXIST
+    }
+
+    let slash = findLastSlash(path)
+    if slash > 0 {
+        let pIdx = v.find(&path[0..slash])
+        if pIdx < 0 {
+            return -2 // -ENOENT
+        }
+        if !v.nodes[pIdx].isDir {
+            return -20 // -ENOTDIR
+        }
+    }
+
+    let slot = v.allocFreeSlot()
+    if slot < 0 {
+        return -28 // -ENOSPC
+    }
+
+    let perm = mode & 0x0fff
+    let dirMode: u32 = if perm == 0 { DEFAULT_DIR_MODE } else { perm | S_IFDIR }
+
+    v.nodes[slot] = emptyNode()
+    v.nodes[slot].used     = true
+    v.nodes[slot].isDir    = true
+    v.nodes[slot].isInitrd = false
+    v.nodes[slot].pathLen  = u16(plen)
+    v.nodes[slot].mode     = dirMode
+    copyBytes(mut &v.nodes[slot].path, 0, path, plen)
+    return slot
+}
+
+pub fn (v: mut &CoreVfs) createFile(path: &[byte], mode: u32): int {
+    let plen = len(path)
+    if plen == 0 || path[0] != byte('/') {
+        return -22 // -EINVAL
+    }
+    if plen > VFS_PATH_MAX {
+        return -36 // -ENAMETOOLONG
+    }
+    if v.find(path) >= 0 {
+        return -17 // -EEXIST
+    }
+
+    let slash = findLastSlash(path)
+    if slash > 0 {
+        let pIdx = v.find(&path[0..slash])
+        if pIdx < 0 {
+            return -2 // -ENOENT
+        }
+        if !v.nodes[pIdx].isDir {
+            return -20 // -ENOTDIR
+        }
+    }
+
+    let slot = v.allocFreeSlot()
+    if slot < 0 {
+        return -28 // -ENOSPC
+    }
+
+    let perm = mode & 0x0fff
+    let fileMode: u32 = if perm == 0 { DEFAULT_FILE_MODE } else { perm | S_IFREG }
+
+    v.nodes[slot] = emptyNode()
+    v.nodes[slot].used     = true
+    v.nodes[slot].isDir    = false
+    v.nodes[slot].isInitrd = false
+    v.nodes[slot].pathLen  = u16(plen)
+    v.nodes[slot].mode     = fileMode
+    copyBytes(mut &v.nodes[slot].path, 0, path, plen)
+    return slot
+}
+
+pub fn (v: mut &CoreVfs) truncateFile(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    nodeIdx: int
+) {
+    if nodeIdx < 0 || nodeIdx >= VFS_MAX_NODES {
+        return
+    }
+    if !v.nodes[nodeIdx].used || v.nodes[nodeIdx].isDir {
+        return
+    }
+    if v.nodes[nodeIdx].isInitrd {
+        v.nodes[nodeIdx].isInitrd = false
+        v.nodes[nodeIdx].dataAddr = 0
+        v.nodes[nodeIdx].size     = 0
+        v.nodes[nodeIdx].capBytes = 0
+        return
+    }
+    v.nodes[nodeIdx].size = 0
+    if v.nodes[nodeIdx].dataAddr != 0 && v.nodes[nodeIdx].capBytes > 0 {
+        let pages = int(v.nodes[nodeIdx].capBytes / u32(pmm.PAGE_SIZE))
+        for p in 0..pages {
+            pool.freeFrame(pm, v.nodes[nodeIdx].dataAddr + u64(p) * pmm.PAGE_SIZE)
+        }
+        v.nodes[nodeIdx].dataAddr = 0
+        v.nodes[nodeIdx].capBytes = 0
+    }
+}
+
+pub fn (v: mut &CoreVfs) unlink(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    path: &[byte],
+    expectDir: bool
+): i32 {
+    let idx = v.find(path)
+    if idx < 0 {
+        return -2 // -ENOENT
+    }
+    if v.nodes[idx].pathLen == 1 && v.nodes[idx].path[0] == byte('/') {
+        return -16 // -EBUSY
+    }
+    if expectDir && !v.nodes[idx].isDir {
+        return -20 // -ENOTDIR
+    }
+    if !expectDir && v.nodes[idx].isDir {
+        return -21 // -EISDIR
+    }
+
+    if v.nodes[idx].isDir {
+        let dirLen = int(v.nodes[idx].pathLen)
+        for i in 0..VFS_MAX_NODES {
+            if i != idx && v.nodes[i].used && int(v.nodes[i].pathLen) > dirLen + 1 {
+                if v.nodes[i].path[dirLen] == byte('/') &&
+                   bytesEqual(&v.nodes[i].path[0..dirLen], &v.nodes[idx].path[0..dirLen]) {
+                    return -39 // -ENOTEMPTY
+                }
+            }
+        }
+    } else if !v.nodes[idx].isInitrd && v.nodes[idx].dataAddr != 0 && v.nodes[idx].capBytes > 0 {
+        let pages = int(v.nodes[idx].capBytes / u32(pmm.PAGE_SIZE))
+        for p in 0..pages {
+            pool.freeFrame(pm, v.nodes[idx].dataAddr + u64(p) * pmm.PAGE_SIZE)
+        }
+    }
+
+    v.nodes[idx] = emptyNode()
+    return 0
+}
+
+pub fn (v: &CoreVfs) readFile(
+    pm: arch.PhysMapper,
+    nodeIdx: int,
+    offset: u32,
+    dst: mut &[byte]
+): u32 {
+    if nodeIdx < 0 || nodeIdx >= VFS_MAX_NODES {
+        return 0
+    }
+    if !v.nodes[nodeIdx].used || v.nodes[nodeIdx].isDir {
+        return 0
+    }
+    let fsize = v.nodes[nodeIdx].size
+    if offset >= fsize || len(dst) == 0 {
+        return 0
+    }
+    let avail = fsize - offset
+    let want  = if u32(len(dst)) < avail { u32(len(dst)) } else { avail }
+    let n     = int(want)
+
+    if v.nodes[nodeIdx].isInitrd {
+        let src = arch.bootModuleSlice(v.nodes[nodeIdx].dataAddr + u64(offset), u64(n))
+        for i in 0..n {
+            dst[i] = src[i]
+        }
+    } else {
+        if v.nodes[nodeIdx].dataAddr == 0 {
+            return 0
+        }
+        let src = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, int(offset) + n)
+        for i in 0..n {
+            dst[i] = src[int(offset) + i]
+        }
+    }
+    return want
+}
+
+fn (v: mut &CoreVfs) ensureCapacity(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    nodeIdx: int,
+    needed: u32
+): i32 {
+    if needed == 0 || needed <= v.nodes[nodeIdx].capBytes {
+        return 0
+    }
+    if needed > TMPFS_MAX_BYTES {
+        return -28 // -ENOSPC
+    }
+
+    var targetCap: u32 = if v.nodes[nodeIdx].capBytes == 0 {
+        4096
+    } else {
+        v.nodes[nodeIdx].capBytes
+    }
+    while targetCap < needed {
+        if targetCap >= TMPFS_MAX_BYTES / 2 {
+            targetCap = TMPFS_MAX_BYTES
+            break
+        }
+        targetCap = targetCap * 2
+    }
+    if targetCap > TMPFS_MAX_BYTES {
+        targetCap = TMPFS_MAX_BYTES
+    }
+
+    let newPages = int((targetCap + 4095) / 4096)
+    let newBase = match pool.allocContiguousZeroed(pm, newPages) {
+        Some(p) { p }
+        None    { return -28 } // -ENOSPC
+    }
+
+    let oldSize = int(v.nodes[nodeIdx].size)
+    if v.nodes[nodeIdx].dataAddr != 0 && oldSize > 0 {
+        let words = oldSize / 8
+        if words > 0 {
+            let oldW = pm.sliceMut[u64](v.nodes[nodeIdx].dataAddr, words)
+            let newW = pm.sliceMut[u64](newBase, words)
+            for w in 0..words {
+                newW[w] = oldW[w]
+            }
+        }
+        let remStart = words * 8
+        if remStart < oldSize {
+            let oldB = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, oldSize)
+            let newB = pm.sliceMut[byte](newBase, oldSize)
+            for i in remStart..oldSize {
+                newB[i] = oldB[i]
+            }
+        }
+    }
+
+    if v.nodes[nodeIdx].dataAddr != 0 && v.nodes[nodeIdx].capBytes > 0 {
+        let oldPages = int(v.nodes[nodeIdx].capBytes / u32(pmm.PAGE_SIZE))
+        for p in 0..oldPages {
+            pool.freeFrame(pm, v.nodes[nodeIdx].dataAddr + u64(p) * pmm.PAGE_SIZE)
+        }
+    }
+    v.nodes[nodeIdx].dataAddr = newBase
+    v.nodes[nodeIdx].capBytes = u32(newPages) * u32(pmm.PAGE_SIZE)
+    return 0
+}
+
+pub fn (v: mut &CoreVfs) chmodNode(nodeIdx: int, mode: u32): i32 {
+    if nodeIdx < 0 || nodeIdx >= VFS_MAX_NODES || !v.nodes[nodeIdx].used {
+        return -9 // -EBADF
+    }
+    let ftype = v.nodes[nodeIdx].mode & S_IFMT
+    v.nodes[nodeIdx].mode = ftype | (mode & 0x0fff)
+    return 0
+}
+
+pub fn (v: mut &CoreVfs) chmod(path: &[byte], mode: u32): i32 {
+    let idx = v.find(path)
+    if idx < 0 {
+        return -2 // -ENOENT
+    }
+    return v.chmodNode(idx, mode)
+}
+
+pub fn (v: mut &CoreVfs) truncateTo(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    nodeIdx: int,
+    newSize: u32
+): i32 {
+    if nodeIdx < 0 || nodeIdx >= VFS_MAX_NODES || !v.nodes[nodeIdx].used {
+        return -9 // -EBADF
+    }
+    if v.nodes[nodeIdx].isDir {
+        return -21 // -EISDIR
+    }
+    if v.nodes[nodeIdx].isInitrd {
+        return -30 // -EROFS
+    }
+    if newSize > TMPFS_MAX_BYTES {
+        return -22 // -EINVAL
+    }
+    if newSize == 0 {
+        v.truncateFile(pool, pm, nodeIdx)
+        return 0
+    }
+    let oldSize = v.nodes[nodeIdx].size
+    if newSize <= oldSize {
+        if v.nodes[nodeIdx].dataAddr != 0 && newSize < oldSize {
+            let buf = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, int(oldSize))
+            for i in int(newSize)..int(oldSize) {
+                buf[i] = 0
+            }
+        }
+        v.nodes[nodeIdx].size = newSize
+        return 0
+    }
+
+    let cres = v.ensureCapacity(pool, pm, nodeIdx, newSize)
+    if cres < 0 {
+        return cres
+    }
+    if v.nodes[nodeIdx].dataAddr != 0 && oldSize < newSize {
+        let buf = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, int(newSize))
+        for i in int(oldSize)..int(newSize) {
+            buf[i] = 0
+        }
+    }
+    v.nodes[nodeIdx].size = newSize
+    return 0
+}
+
+pub fn (v: mut &CoreVfs) rename(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    oldPath: &[byte],
+    newPath: &[byte]
+): i32 {
+    let oldLen = len(oldPath)
+    let newLen = len(newPath)
+    if oldLen == 0 || oldPath[0] != byte('/') || newLen == 0 || newPath[0] != byte('/') {
+        return -22 // -EINVAL
+    }
+    if oldLen > VFS_PATH_MAX || newLen > VFS_PATH_MAX {
+        return -36 // -ENAMETOOLONG
+    }
+    let oldIdx = v.find(oldPath)
+    if oldIdx < 0 {
+        return -2 // -ENOENT
+    }
+    if v.nodes[oldIdx].pathLen == 1 && v.nodes[oldIdx].path[0] == byte('/') {
+        return -16 // -EBUSY
+    }
+    if bytesEqual(oldPath, newPath) {
+        return 0
+    }
+
+    let slash = findLastSlash(newPath)
+    if slash > 0 {
+        let pIdx = v.find(&newPath[0..slash])
+        if pIdx < 0 {
+            return -2 // -ENOENT
+        }
+        if !v.nodes[pIdx].isDir {
+            return -20 // -ENOTDIR
+        }
+    }
+
+    if v.nodes[oldIdx].isDir {
+        if newLen > oldLen && newPath[oldLen] == byte('/') && bytesEqual(&newPath[0..oldLen], oldPath) {
+            return -22 // -EINVAL (cannot move directory into itself)
+        }
+        for k in 0..VFS_MAX_NODES {
+            if k != oldIdx && v.nodes[k].used && int(v.nodes[k].pathLen) > oldLen {
+                if v.nodes[k].path[oldLen] == byte('/') && bytesEqual(&v.nodes[k].path[0..oldLen], oldPath) {
+                    let suffixLen = int(v.nodes[k].pathLen) - oldLen
+                    if newLen + suffixLen > VFS_PATH_MAX {
+                        return -36 // -ENAMETOOLONG
+                    }
+                }
+            }
+        }
+    }
+
+    let dstIdx = v.find(newPath)
+    if dstIdx >= 0 {
+        if v.nodes[oldIdx].isDir && !v.nodes[dstIdx].isDir {
+            return -20 // -ENOTDIR
+        }
+        if !v.nodes[oldIdx].isDir && v.nodes[dstIdx].isDir {
+            return -21 // -EISDIR
+        }
+        let ures = v.unlink(pool, pm, newPath, v.nodes[dstIdx].isDir)
+        if ures < 0 {
+            return ures
+        }
+    }
+
+    if v.nodes[oldIdx].isDir {
+        for k in 0..VFS_MAX_NODES {
+            if k != oldIdx && v.nodes[k].used && int(v.nodes[k].pathLen) > oldLen {
+                if v.nodes[k].path[oldLen] == byte('/') && bytesEqual(&v.nodes[k].path[0..oldLen], oldPath) {
+                    let kLen = int(v.nodes[k].pathLen)
+                    let suffixLen = kLen - oldLen
+                    var np: [64]byte = [0; 64]
+                    copyBytes(mut &np, 0, newPath, newLen)
+                    for s in 0..suffixLen {
+                        np[newLen + s] = v.nodes[k].path[oldLen + s]
+                    }
+                    v.nodes[k].path = np
+                    v.nodes[k].pathLen = u16(newLen + suffixLen)
+                }
+            }
+        }
+    }
+
+    v.nodes[oldIdx].path = [0; 64]
+    copyBytes(mut &v.nodes[oldIdx].path, 0, newPath, newLen)
+    v.nodes[oldIdx].pathLen = u16(newLen)
+    return 0
+}
+
+pub fn (v: mut &CoreVfs) writeFile(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    nodeIdx: int,
+    offset: u32,
+    src: &[byte]
+): i32 {
+    if nodeIdx < 0 || nodeIdx >= VFS_MAX_NODES || !v.nodes[nodeIdx].used {
+        return -9 // -EBADF
+    }
+    if v.nodes[nodeIdx].isDir {
+        return -21 // -EISDIR
+    }
+    if v.nodes[nodeIdx].isInitrd {
+        return -30 // -EROFS
+    }
+
+    let n = len(src)
+    if n == 0 {
+        return 0
+    }
+    let endPos = u64(offset) + u64(n)
+    if endPos > u64(TMPFS_MAX_BYTES) {
+        return -28 // -ENOSPC
+    }
+    let needed = u32(endPos)
+
+    let cres = v.ensureCapacity(pool, pm, nodeIdx, needed)
+    if cres < 0 {
+        return cres
+    }
+
+    let dst = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, int(needed))
+    let oldSize = int(v.nodes[nodeIdx].size)
+    if int(offset) > oldSize {
+        for z in oldSize..int(offset) {
+            dst[z] = 0
+        }
+    }
+    for i in 0..n {
+        dst[int(offset) + i] = src[i]
+    }
+    if needed > v.nodes[nodeIdx].size {
+        v.nodes[nodeIdx].size = needed
+    }
+    return i32(n)
+}
+
+fn extractTarEntryPath(archive: &[byte], off: int, outPath: mut &[byte]): int {
+    var rawName: [256]byte = [0; 256]
+    var rawLen = 0
+
+    // Check POSIX ustar prefix at +345..+500 if ustar magic at +257
+    if bytesEqualStr(&archive[(off + 257)..(off + 262)], "ustar") && archive[off + 345] != 0 {
+        var p = 0
+        while p < 155 && archive[off + 345 + p] != 0 {
+            rawName[rawLen] = archive[off + 345 + p]
+            rawLen += 1
+            p += 1
+        }
+        if rawLen > 0 && rawLen < 255 {
+            rawName[rawLen] = byte('/')
+            rawLen += 1
+        }
+    }
+
+    var k = 0
+    while k < 100 && archive[off + k] != 0 && rawLen < 255 {
+        rawName[rawLen] = archive[off + k]
+        rawLen += 1
+        k += 1
+    }
+
+    return CoreVfs.normalizePath(&rawName[0..0], &rawName[0..rawLen], outPath)
+}
+
+pub fn (v: mut &CoreVfs) loadTarArchive(
+    archive: &[byte],
+    archiveVaddr: u64
+) {
+    let total = len(archive)
+    var off = 0
+
+    while off + 512 <= total {
+        if archive[off] == 0 {
+            break
+        }
+
+        let mode     = parseOctal(&archive[(off + 100)..(off + 108)])
+        let fsize    = parseOctal(&archive[(off + 124)..(off + 136)])
+        let typeflag = archive[off + 156]
+
+        let remBytes = u64(total - off - 512)
+        if fsize > remBytes {
+            break
+        }
+        let padded = (int(fsize) + 511) & ~511
+
+        var normPath: [64]byte = [0; 64]
+        let normLen = extractTarEntryPath(archive, off, mut &normPath)
+        if normLen > 0 {
+            let normSlice = &normPath[0..normLen]
+            if typeflag == byte('5') {
+                if normLen > 1 {
+                    v.ensureParentDirs(normSlice)
+                    if v.find(normSlice) < 0 {
+                        let perm = u32(mode) & 0x0fff
+                        let dmode: u32 = if perm == 0 { DEFAULT_DIR_MODE } else { perm | S_IFDIR }
+                        let _ = v.createDir(normSlice, dmode)
+                    }
+                }
+            } else if typeflag == byte('0') || typeflag == 0 {
+                v.ensureParentDirs(normSlice)
+                let perm = u32(mode) & 0x0fff
+                let fmode: u32 = if perm == 0 { DEFAULT_FILE_MODE } else { perm | S_IFREG }
+                var slot = v.find(normSlice)
+                if slot < 0 {
+                    slot = v.allocFreeSlot()
+                    if slot >= 0 {
+                        v.nodes[slot] = emptyNode()
+                    }
+                }
+                if slot >= 0 && !v.nodes[slot].isDir {
+                    v.nodes[slot].used     = true
+                    v.nodes[slot].isDir    = false
+                    v.nodes[slot].isInitrd = true
+                    v.nodes[slot].pathLen  = u16(normLen)
+                    v.nodes[slot].dataAddr = archiveVaddr + u64(off + 512)
+                    v.nodes[slot].size     = u32(fsize)
+                    v.nodes[slot].capBytes = 0
+                    v.nodes[slot].mode     = fmode
+                    copyBytes(mut &v.nodes[slot].path, 0, normSlice, normLen)
+                }
+            }
+        }
+
+        off += 512 + padded
+    }
+
+    // Resolve ustar symlinks (typeflag '2') in up to 2 passes (handles chained symlinks)
+    for pass in 0..2 {
+        let _pass = pass
+        off = 0
+        while off + 512 <= total {
+            if archive[off] == 0 {
+                break
+            }
+            let fsize    = parseOctal(&archive[(off + 124)..(off + 136)])
+            let typeflag = archive[off + 156]
+            let remBytes = u64(total - off - 512)
+            if fsize > remBytes {
+                break
+            }
+            let padded = (int(fsize) + 511) & ~511
+
+            if typeflag == byte('2') {
+                var normPath: [64]byte = [0; 64]
+                let normLen = extractTarEntryPath(archive, off, mut &normPath)
+                if normLen > 0 {
+                    let normSlice = &normPath[0..normLen]
+                    var linkBuf: [100]byte = [0; 100]
+                    var linkLen = 0
+                    while linkLen < 100 && archive[off + 157 + linkLen] != 0 {
+                        linkBuf[linkLen] = archive[off + 157 + linkLen]
+                        linkLen += 1
+                    }
+                    if linkLen > 0 {
+                        let slash = findLastSlash(normSlice)
+                        let rootStr: &str = "/"
+                        let parentSlice = if slash <= 0 { rootStr.bytes() } else { &normSlice[0..slash] }
+                        var targetPath: [64]byte = [0; 64]
+                        let tLen = CoreVfs.normalizePath(parentSlice, &linkBuf[0..linkLen], mut &targetPath)
+                        if tLen > 0 {
+                            let tIdx = v.find(&targetPath[0..tLen])
+                            if tIdx >= 0 && v.nodes[tIdx].used && !v.nodes[tIdx].isDir && v.nodes[tIdx].isInitrd {
+                                v.ensureParentDirs(normSlice)
+                                var slot = v.find(normSlice)
+                                if slot < 0 {
+                                    slot = v.allocFreeSlot()
+                                    if slot >= 0 {
+                                        v.nodes[slot] = emptyNode()
+                                    }
+                                }
+                                if slot >= 0 && !v.nodes[slot].isDir {
+                                    v.nodes[slot].used     = true
+                                    v.nodes[slot].isDir    = false
+                                    v.nodes[slot].isInitrd = true
+                                    v.nodes[slot].pathLen  = u16(normLen)
+                                    v.nodes[slot].dataAddr = v.nodes[tIdx].dataAddr
+                                    v.nodes[slot].size     = v.nodes[tIdx].size
+                                    v.nodes[slot].capBytes = 0
+                                    v.nodes[slot].mode     = v.nodes[tIdx].mode
+                                    copyBytes(mut &v.nodes[slot].path, 0, normSlice, normLen)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            off += 512 + padded
+        }
+    }
+}

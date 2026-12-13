@@ -1,0 +1,790 @@
+// kernel/ring.lxl -- Lock-free cache-aligned 64-byte SPSC inter-core ring
+import "arch"
+import "./wlm"
+
+const RING_SIZE = 256
+const RING_MASK = 255
+
+pub const OP_LOG_LINE: u32    = 1
+pub const OP_PING: u32        = 2
+pub const OP_PONG: u32        = 3
+pub const OP_VQ_HANDOFF: u32  = 4
+pub const OP_PIPE_WRITE: u32     = 10
+pub const OP_PIPE_ACK: u32       = 11
+pub const OP_PIPE_EOF: u32       = 12
+pub const OP_SPAWN_THREAD_A: u32 = 20
+pub const OP_SPAWN_THREAD_B: u32 = 21
+pub const OP_FUTEX_WAIT: u32     = 22
+pub const OP_FUTEX_WAKE: u32     = 23
+pub const OP_FUTEX_REQUEUE: u32  = 24
+pub const OP_FUTEX_WAKE_TCB: u32 = 25
+pub const OP_THREAD_EXITED: u32  = 26
+pub const OP_TLB_SHOOTDOWN: u32  = 27
+pub const OP_TLB_ACK: u32        = 28
+pub const OP_SPAWN_THREAD_C: u32 = 29
+pub const OP_GRANT_PAGES: u32    = 30
+pub const OP_GRANT_ACK: u32      = 31
+pub const OP_GRANT_RELEASE: u32  = 32
+pub const OP_SHADOW_CQE: u32     = 33
+pub const OP_SHADOW_PROMOTE: u32 = 34
+pub const OP_HOTSWAP_CORE: u32   = 35
+pub const OP_HOTSWAP_ACK: u32    = 36
+
+pub type KernelMsg = extern value record {
+    pub opcode: u32
+    pub senderCore: byte
+    pub payloadLen: byte
+    pub reserved: u16
+    pub tick: u32
+    pub enclave: wlm.EnclaveTag
+    pub payload: [48]byte
+}
+
+pub type PipeWriteCmd = value record {
+    pub pipeIdx: u16
+    pub generation: u16
+    pub physSrc: u64
+    pub byteLen: u32
+    pub coroPtr: u64
+}
+
+pub type VqHandoffCmd = value record {
+    pub page0Phys: u64
+    pub page1Phys: u64
+    pub doorbellVaddr: u64
+    pub queueIndex: u16
+    pub packedPipeHandle: u32
+}
+
+pub type SpawnThreadACmd = value record {
+    pub rip: u64
+    pub rsp: u64
+    pub fsBase: u64
+    pub cr3: u64
+    pub clearChildTid: u64
+    pub tid: u16
+    pub tgid: u16
+    pub rflags: u32
+}
+
+pub type SpawnThreadBCmd = value record {
+    pub rbx: u64
+    pub rbp: u64
+    pub r12: u64
+    pub r13: u64
+    pub r14: u64
+    pub r15: u64
+}
+
+pub type SpawnThreadCCmd = value record {
+    pub rdi: u64
+    pub rsi: u64
+    pub rdx: u64
+    pub r8: u64
+    pub r9: u64
+    pub r10: u64
+}
+
+pub type FutexWaitCmd = value record {
+    pub physAddr: u64
+    pub expected: u32
+    pub tcbIdx: u32
+}
+
+pub type FutexWakeCmd = value record {
+    pub physAddr: u64
+    pub maxWake: u32
+}
+
+pub type FutexRequeueCmd = value record {
+    pub physAddr1: u64
+    pub physAddr2: u64
+    pub maxWake: u32
+    pub maxRequeue: u32
+}
+
+pub type FutexWakeTcbCmd = value record {
+    pub tcbIdx: u32
+    pub result: i32
+}
+
+pub type ThreadExitedCmd = value record {
+    pub cr3: u64
+    pub tid: u32
+}
+
+pub type TlbShootdownCmd = value record {
+    pub cr3: u64
+    pub epoch: u64
+}
+
+pub type GrantPagesCmd = value record {
+    pub physBase: u64
+    pub pageCount: u32
+    pub mode: u32
+    pub grantSeq: u32
+    pub arenaOffset: u32
+    pub coroPtr: u64
+    pub senderCore: byte
+    pub ownerTcbIdx: byte
+}
+
+pub type GrantAckCmd = value record {
+    pub coroPtr: u64
+    pub result: i32
+    pub pad: u32
+}
+
+pub type GrantReleaseCmd = value record {
+    pub physBase: u64
+    pub arenaOffset: u32
+    pub pageCount: u32
+    pub mode: u32
+    pub ownerTcbIdx: byte
+}
+
+pub type ShadowCqeCmd = value record {
+    pub coroPtr: u64
+    pub result: i32
+    pub seq: u32
+}
+
+pub type ShadowPromoteCmd = value record {
+    pub lastSeq: u32
+    pub trapCode: u32
+    pub failTick: u64
+}
+
+pub type HotswapCoreCmd = value record {
+    pub enterRip: u64
+    pub syscallRip: u64
+    pub timerRip: u64
+    pub blkRip: u64
+    pub versionTag: u32
+    pub expectedSchema: u32
+}
+
+pub type HotswapAckCmd = value record {
+    pub coreId: u32
+    pub versionTag: u32
+}
+
+pub fn putU16LE(buf: mut &[byte], off: int, v: u16) {
+    buf[off + 0] = byte(v & 0xff)
+    buf[off + 1] = byte((v >> 8) & 0xff)
+}
+
+pub fn getU16LE(buf: &[byte], off: int): u16 {
+    return u16(buf[off]) | (u16(buf[off + 1]) << 8)
+}
+
+pub fn putU32LE(buf: mut &[byte], off: int, v: u32) {
+    buf[off + 0] = byte(v & 0xff)
+    buf[off + 1] = byte((v >> 8) & 0xff)
+    buf[off + 2] = byte((v >> 16) & 0xff)
+    buf[off + 3] = byte((v >> 24) & 0xff)
+}
+
+pub fn putU64LE(buf: mut &[byte], off: int, v: u64) {
+    putU32LE(buf, off, u32(v & 0xffff_ffff))
+    putU32LE(buf, off + 4, u32(v >> 32))
+}
+
+pub fn putI32LE(buf: mut &[byte], off: int, v: i32) {
+    let u: u32 = if v < 0 { u32(int(v) + 0x1_0000_0000) } else { u32(v) }
+    putU32LE(buf, off, u)
+}
+
+pub fn getU32LE(buf: &[byte], off: int): u32 {
+    return u32(buf[off]) |
+        (u32(buf[off + 1]) << 8) |
+        (u32(buf[off + 2]) << 16) |
+        (u32(buf[off + 3]) << 24)
+}
+
+pub fn getI32LE(buf: &[byte], off: int): i32 {
+    let u = getU32LE(buf, off)
+    return if u >= 0x8000_0000 { i32(int(u) - 0x1_0000_0000) } else { i32(u) }
+}
+
+pub fn getU64LE(buf: &[byte], off: int): u64 {
+    return u64(getU32LE(buf, off)) | (u64(getU32LE(buf, off + 4)) << 32)
+}
+
+pub fn (KernelMsg) log(coreId: byte, tick: u64, text: &str): KernelMsg {
+    var buf: [48]byte = [0; 48]
+    let raw = text.bytes()
+    let n = if len(raw) > 48 { 48 } else { len(raw) }
+    for i in 0..n {
+        buf[i] = raw[i]
+    }
+    return KernelMsg{
+        opcode: OP_LOG_LINE,
+        senderCore: coreId,
+        payloadLen: byte(n),
+        reserved: 0,
+        tick: u32(tick & 0xffff_ffff),
+        enclave: wlm.EnclaveTag.criticalSys(),
+        payload: buf
+    }
+}
+
+pub fn (KernelMsg) pipeWrite(senderCore: byte, cmd: PipeWriteCmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    let packed = u32(cmd.pipeIdx) | (u32(cmd.generation) << 16)
+    putU32LE(mut &p, 0,  packed)
+    putU32LE(mut &p, 4,  cmd.byteLen)
+    putU64LE(mut &p, 8,  cmd.physSrc)
+    putU64LE(mut &p, 16, cmd.coroPtr)
+    return KernelMsg{
+        opcode: OP_PIPE_WRITE,
+        senderCore: senderCore,
+        payloadLen: 24,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodePipeWrite(): PipeWriteCmd {
+    let packed = getU32LE(&m.payload, 0)
+    return PipeWriteCmd{
+        pipeIdx: u16(packed & 0xffff),
+        generation: u16(packed >> 16),
+        byteLen: getU32LE(&m.payload, 4),
+        physSrc: getU64LE(&m.payload, 8),
+        coroPtr: getU64LE(&m.payload, 16)
+    }
+}
+
+pub fn (KernelMsg) pipeAck(senderCore: byte, coroPtr: u64, res: i32): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, coroPtr)
+    putI32LE(mut &p, 8, res)
+    return KernelMsg{
+        opcode: OP_PIPE_ACK,
+        senderCore: senderCore,
+        payloadLen: 12,
+        reserved: 0,
+        tick: 0,
+        enclave: wlm.EnclaveTag.criticalSys(),
+        payload: p
+    }
+}
+
+pub fn (KernelMsg) vqHandoff(h: VqHandoffCmd): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0,  h.page0Phys)
+    putU64LE(mut &p, 8,  h.page1Phys)
+    putU64LE(mut &p, 16, h.doorbellVaddr)
+    putU32LE(mut &p, 24, u32(h.queueIndex))
+    putU32LE(mut &p, 28, h.packedPipeHandle)
+    return KernelMsg{
+        opcode: OP_VQ_HANDOFF,
+        senderCore: 0,
+        payloadLen: 32,
+        reserved: 0,
+        tick: 0,
+        enclave: wlm.EnclaveTag.criticalSys(),
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeVqHandoff(): VqHandoffCmd {
+    return VqHandoffCmd{
+        page0Phys: getU64LE(&m.payload, 0),
+        page1Phys: getU64LE(&m.payload, 8),
+        doorbellVaddr: getU64LE(&m.payload, 16),
+        queueIndex: u16(getU32LE(&m.payload, 24)),
+        packedPipeHandle: getU32LE(&m.payload, 28)
+    }
+}
+
+pub fn (KernelMsg) spawnThreadA(cmd: SpawnThreadACmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0,  cmd.rip)
+    putU64LE(mut &p, 8,  cmd.rsp)
+    putU64LE(mut &p, 16, cmd.fsBase)
+    putU64LE(mut &p, 24, cmd.cr3)
+    putU64LE(mut &p, 32, cmd.clearChildTid)
+    putU16LE(mut &p, 40, cmd.tid)
+    putU16LE(mut &p, 42, cmd.tgid)
+    putU32LE(mut &p, 44, cmd.rflags)
+    return KernelMsg{
+        opcode: OP_SPAWN_THREAD_A,
+        senderCore: 0,
+        payloadLen: 48,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeSpawnThreadA(): SpawnThreadACmd {
+    return SpawnThreadACmd{
+        rip: getU64LE(&m.payload, 0),
+        rsp: getU64LE(&m.payload, 8),
+        fsBase: getU64LE(&m.payload, 16),
+        cr3: getU64LE(&m.payload, 24),
+        clearChildTid: getU64LE(&m.payload, 32),
+        tid: getU16LE(&m.payload, 40),
+        tgid: getU16LE(&m.payload, 42),
+        rflags: getU32LE(&m.payload, 44)
+    }
+}
+
+pub fn (KernelMsg) spawnThreadB(cmd: SpawnThreadBCmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0,  cmd.rbx)
+    putU64LE(mut &p, 8,  cmd.rbp)
+    putU64LE(mut &p, 16, cmd.r12)
+    putU64LE(mut &p, 24, cmd.r13)
+    putU64LE(mut &p, 32, cmd.r14)
+    putU64LE(mut &p, 40, cmd.r15)
+    return KernelMsg{
+        opcode: OP_SPAWN_THREAD_B,
+        senderCore: 0,
+        payloadLen: 48,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeSpawnThreadB(): SpawnThreadBCmd {
+    return SpawnThreadBCmd{
+        rbx: getU64LE(&m.payload, 0),
+        rbp: getU64LE(&m.payload, 8),
+        r12: getU64LE(&m.payload, 16),
+        r13: getU64LE(&m.payload, 24),
+        r14: getU64LE(&m.payload, 32),
+        r15: getU64LE(&m.payload, 40)
+    }
+}
+
+pub fn (KernelMsg) spawnThreadC(cmd: SpawnThreadCCmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0,  cmd.rdi)
+    putU64LE(mut &p, 8,  cmd.rsi)
+    putU64LE(mut &p, 16, cmd.rdx)
+    putU64LE(mut &p, 24, cmd.r8)
+    putU64LE(mut &p, 32, cmd.r9)
+    putU64LE(mut &p, 40, cmd.r10)
+    return KernelMsg{
+        opcode: OP_SPAWN_THREAD_C,
+        senderCore: 0,
+        payloadLen: 48,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeSpawnThreadC(): SpawnThreadCCmd {
+    return SpawnThreadCCmd{
+        rdi: getU64LE(&m.payload, 0),
+        rsi: getU64LE(&m.payload, 8),
+        rdx: getU64LE(&m.payload, 16),
+        r8:  getU64LE(&m.payload, 24),
+        r9:  getU64LE(&m.payload, 32),
+        r10: getU64LE(&m.payload, 40)
+    }
+}
+
+pub fn (KernelMsg) futexWait(senderCore: byte, physAddr: u64, expected: u32, tcbIdx: u32, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, physAddr)
+    putU32LE(mut &p, 8, expected)
+    putU32LE(mut &p, 12, tcbIdx)
+    return KernelMsg{
+        opcode: OP_FUTEX_WAIT,
+        senderCore: senderCore,
+        payloadLen: 16,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeFutexWait(): FutexWaitCmd {
+    return FutexWaitCmd{
+        physAddr: getU64LE(&m.payload, 0),
+        expected: getU32LE(&m.payload, 8),
+        tcbIdx: getU32LE(&m.payload, 12)
+    }
+}
+
+pub fn (KernelMsg) futexWake(senderCore: byte, physAddr: u64, maxWake: u32, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, physAddr)
+    putU32LE(mut &p, 8, maxWake)
+    return KernelMsg{
+        opcode: OP_FUTEX_WAKE,
+        senderCore: senderCore,
+        payloadLen: 12,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeFutexWake(): FutexWakeCmd {
+    return FutexWakeCmd{
+        physAddr: getU64LE(&m.payload, 0),
+        maxWake: getU32LE(&m.payload, 8)
+    }
+}
+
+pub fn (KernelMsg) futexRequeue(
+    senderCore: byte,
+    physAddr1: u64,
+    physAddr2: u64,
+    maxWake: u32,
+    maxRequeue: u32,
+    enclave: wlm.EnclaveTag
+): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, physAddr1)
+    putU64LE(mut &p, 8, physAddr2)
+    putU32LE(mut &p, 16, maxWake)
+    putU32LE(mut &p, 20, maxRequeue)
+    return KernelMsg{
+        opcode: OP_FUTEX_REQUEUE,
+        senderCore: senderCore,
+        payloadLen: 24,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeFutexRequeue(): FutexRequeueCmd {
+    return FutexRequeueCmd{
+        physAddr1: getU64LE(&m.payload, 0),
+        physAddr2: getU64LE(&m.payload, 8),
+        maxWake: getU32LE(&m.payload, 16),
+        maxRequeue: getU32LE(&m.payload, 20)
+    }
+}
+
+pub fn (KernelMsg) futexWakeTcb(tcbIdx: u32, result: i32): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU32LE(mut &p, 0, tcbIdx)
+    putI32LE(mut &p, 4, result)
+    return KernelMsg{
+        opcode: OP_FUTEX_WAKE_TCB,
+        senderCore: 0,
+        payloadLen: 8,
+        reserved: 0,
+        tick: 0,
+        enclave: wlm.EnclaveTag.criticalSys(),
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeFutexWakeTcb(): FutexWakeTcbCmd {
+    return FutexWakeTcbCmd{
+        tcbIdx: getU32LE(&m.payload, 0),
+        result: getI32LE(&m.payload, 4)
+    }
+}
+
+pub fn (KernelMsg) threadExited(senderCore: byte, cr3: u64, tid: u32, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, cr3)
+    putU32LE(mut &p, 8, tid)
+    return KernelMsg{
+        opcode: OP_THREAD_EXITED,
+        senderCore: senderCore,
+        payloadLen: 12,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeThreadExited(): ThreadExitedCmd {
+    return ThreadExitedCmd{
+        cr3: getU64LE(&m.payload, 0),
+        tid: getU32LE(&m.payload, 8)
+    }
+}
+
+pub fn (KernelMsg) tlbShootdown(cr3: u64, epoch: u64, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, cr3)
+    putU64LE(mut &p, 8, epoch)
+    return KernelMsg{
+        opcode: OP_TLB_SHOOTDOWN,
+        senderCore: 0,
+        payloadLen: 16,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeTlbShootdown(): TlbShootdownCmd {
+    return TlbShootdownCmd{
+        cr3: getU64LE(&m.payload, 0),
+        epoch: getU64LE(&m.payload, 8)
+    }
+}
+
+pub fn (KernelMsg) tlbAck(senderCore: byte, epoch: u64): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, epoch)
+    return KernelMsg{
+        opcode: OP_TLB_ACK,
+        senderCore: senderCore,
+        payloadLen: 8,
+        reserved: 0,
+        tick: 0,
+        enclave: wlm.EnclaveTag.criticalSys(),
+        payload: p
+    }
+}
+
+pub fn (KernelMsg) grantPages(senderCore: byte, cmd: GrantPagesCmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0,  cmd.physBase)
+    putU64LE(mut &p, 8,  cmd.coroPtr)
+    putU32LE(mut &p, 16, cmd.pageCount)
+    putU32LE(mut &p, 20, cmd.mode)
+    putU32LE(mut &p, 24, cmd.grantSeq)
+    putU32LE(mut &p, 28, cmd.arenaOffset)
+    p[32] = cmd.senderCore
+    p[33] = cmd.ownerTcbIdx
+    return KernelMsg{
+        opcode: OP_GRANT_PAGES,
+        senderCore: senderCore,
+        payloadLen: 34,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeGrantPages(): GrantPagesCmd {
+    return GrantPagesCmd{
+        physBase: getU64LE(&m.payload, 0),
+        coroPtr: getU64LE(&m.payload, 8),
+        pageCount: getU32LE(&m.payload, 16),
+        mode: getU32LE(&m.payload, 20),
+        grantSeq: getU32LE(&m.payload, 24),
+        arenaOffset: getU32LE(&m.payload, 28),
+        senderCore: m.payload[32],
+        ownerTcbIdx: m.payload[33]
+    }
+}
+
+pub fn (KernelMsg) grantAck(senderCore: byte, cmd: GrantAckCmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, cmd.coroPtr)
+    putI32LE(mut &p, 8, cmd.result)
+    putU32LE(mut &p, 12, cmd.pad)
+    return KernelMsg{
+        opcode: OP_GRANT_ACK,
+        senderCore: senderCore,
+        payloadLen: 16,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeGrantAck(): GrantAckCmd {
+    return GrantAckCmd{
+        coroPtr: getU64LE(&m.payload, 0),
+        result: getI32LE(&m.payload, 8),
+        pad: getU32LE(&m.payload, 12)
+    }
+}
+
+pub fn (KernelMsg) grantRelease(senderCore: byte, cmd: GrantReleaseCmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0,  cmd.physBase)
+    putU32LE(mut &p, 8,  cmd.arenaOffset)
+    putU32LE(mut &p, 12, cmd.pageCount)
+    putU32LE(mut &p, 16, cmd.mode)
+    p[20] = cmd.ownerTcbIdx
+    return KernelMsg{
+        opcode: OP_GRANT_RELEASE,
+        senderCore: senderCore,
+        payloadLen: 21,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeGrantRelease(): GrantReleaseCmd {
+    return GrantReleaseCmd{
+        physBase: getU64LE(&m.payload, 0),
+        arenaOffset: getU32LE(&m.payload, 8),
+        pageCount: getU32LE(&m.payload, 12),
+        mode: getU32LE(&m.payload, 16),
+        ownerTcbIdx: m.payload[20]
+    }
+}
+
+pub fn (KernelMsg) shadowCqe(senderCore: byte, cmd: ShadowCqeCmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, cmd.coroPtr)
+    putI32LE(mut &p, 8, cmd.result)
+    putU32LE(mut &p, 12, cmd.seq)
+    return KernelMsg{
+        opcode: OP_SHADOW_CQE,
+        senderCore: senderCore,
+        payloadLen: 16,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeShadowCqe(): ShadowCqeCmd {
+    return ShadowCqeCmd{
+        coroPtr: getU64LE(&m.payload, 0),
+        result: getI32LE(&m.payload, 8),
+        seq: getU32LE(&m.payload, 12)
+    }
+}
+
+pub fn (KernelMsg) shadowPromote(senderCore: byte, cmd: ShadowPromoteCmd, enclave: wlm.EnclaveTag): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU32LE(mut &p, 0, cmd.lastSeq)
+    putU32LE(mut &p, 4, cmd.trapCode)
+    putU64LE(mut &p, 8, cmd.failTick)
+    return KernelMsg{
+        opcode: OP_SHADOW_PROMOTE,
+        senderCore: senderCore,
+        payloadLen: 16,
+        reserved: 0,
+        tick: 0,
+        enclave: enclave,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeShadowPromote(): ShadowPromoteCmd {
+    return ShadowPromoteCmd{
+        lastSeq: getU32LE(&m.payload, 0),
+        trapCode: getU32LE(&m.payload, 4),
+        failTick: getU64LE(&m.payload, 8)
+    }
+}
+
+pub fn (KernelMsg) hotswapCore(senderCore: byte, cmd: HotswapCoreCmd): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0,  cmd.enterRip)
+    putU64LE(mut &p, 8,  cmd.syscallRip)
+    putU64LE(mut &p, 16, cmd.timerRip)
+    putU64LE(mut &p, 24, cmd.blkRip)
+    putU32LE(mut &p, 32, cmd.versionTag)
+    putU32LE(mut &p, 36, cmd.expectedSchema)
+    return KernelMsg{
+        opcode: OP_HOTSWAP_CORE,
+        senderCore: senderCore,
+        payloadLen: 40,
+        reserved: 0,
+        tick: 0,
+        enclave: wlm.EnclaveTag.criticalSys(),
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeHotswapCore(): HotswapCoreCmd {
+    return HotswapCoreCmd{
+        enterRip: getU64LE(&m.payload, 0),
+        syscallRip: getU64LE(&m.payload, 8),
+        timerRip: getU64LE(&m.payload, 16),
+        blkRip: getU64LE(&m.payload, 24),
+        versionTag: getU32LE(&m.payload, 32),
+        expectedSchema: getU32LE(&m.payload, 36)
+    }
+}
+
+pub fn (KernelMsg) hotswapAck(senderCore: byte, versionTag: u32): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU32LE(mut &p, 0, u32(senderCore))
+    putU32LE(mut &p, 4, versionTag)
+    return KernelMsg{
+        opcode: OP_HOTSWAP_ACK,
+        senderCore: senderCore,
+        payloadLen: 8,
+        reserved: 0,
+        tick: 0,
+        enclave: wlm.EnclaveTag.criticalSys(),
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeHotswapAck(): HotswapAckCmd {
+    return HotswapAckCmd{
+        coreId: getU32LE(&m.payload, 0),
+        versionTag: getU32LE(&m.payload, 4)
+    }
+}
+
+pub type SpscRing = extern value record {
+    head: u32
+    cachedTail: u32
+    pad0: [56]byte
+
+    tail: u32
+    cachedHead: u32
+    pad1: [56]byte
+
+    slots: [256]KernelMsg
+}
+
+pub fn (r: mut &SpscRing) canPush(): bool {
+    let h = r.head
+    if h -% r.cachedTail == u32(RING_SIZE) {
+        r.cachedTail = arch.loadAcquireU32(&r.tail)
+        if h -% r.cachedTail == u32(RING_SIZE) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn (r: mut &SpscRing) tryPush(msg: KernelMsg): bool {
+    let h = r.head
+    if h -% r.cachedTail == u32(RING_SIZE) {
+        r.cachedTail = arch.loadAcquireU32(&r.tail)
+        if h -% r.cachedTail == u32(RING_SIZE) {
+            return false
+        }
+    }
+    r.slots[int(h) & RING_MASK] = msg
+    arch.storeReleaseU32(mut &r.head, h +% 1)
+    return true
+}
+
+pub fn (r: mut &SpscRing) tryPop(): Option[KernelMsg] {
+    let t = r.tail
+    if r.cachedHead == t {
+        r.cachedHead = arch.loadAcquireU32(&r.head)
+        if r.cachedHead == t {
+            return None
+        }
+    }
+    let msg = r.slots[int(t) & RING_MASK]
+    arch.storeReleaseU32(mut &r.tail, t +% 1)
+    return Some(msg)
+}

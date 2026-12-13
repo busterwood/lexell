@@ -1,0 +1,590 @@
+// kernel/lexring.lxl -- Zero-syscall shared-memory SQ/CQ ring & 2 MiB DMA arena ABI
+import "arch"
+import "./pmm"
+import "./vm"
+import "./ring"
+import "./virtio_blk"
+import "./wlm"
+import "./net"
+
+pub const SYS_LEXELL_SETUP_RINGS: u64 = 450
+pub const SYS_LEXELL_PARK: u64        = 451
+
+pub const USER_RING_VADDR: u64     = 0x0000_6000_0000_0000
+pub const USER_ARENA_VADDR: u64    = 0x0000_6000_0020_0000
+pub const USER_GRANT_RX_VADDR: u64 = 0x0000_6100_0000_0000
+pub const ARENA_PAGES: int         = 512
+pub const ARENA_BYTES: u32         = 2 * 1024 * 1024
+pub const MAX_GRANT_PAGES: u32     = 64
+
+pub const SQ_RING_SIZE = 64
+pub const SQ_RING_MASK = 63
+pub const CQ_RING_SIZE = 256
+pub const CQ_RING_MASK = 255
+
+pub const LXL_OP_BLK_READ_4K: u32   = 1
+pub const LXL_OP_BLK_WRITE_4K: u32  = 2
+pub const LXL_OP_PIPE_WRITE: u32    = 3
+pub const LXL_OP_PIPE_CLOSE: u32    = 4
+pub const LXL_OP_VERIFY_CRC32C: u32 = 5
+pub const LXL_OP_GRANT_PAGES: u32   = 6
+pub const LXL_OP_NET_RECV: u32      = 7
+pub const LXL_OP_NET_SEND: u32      = 8
+
+pub const GRANT_MODE_SHARE_RO: u32  = 0
+pub const GRANT_MODE_MOVE: u32      = 1
+
+pub const SQE_F_IO_LINK: u32       = 1 << 0
+pub const SQE_F_PASS_LEN: u32      = 1 << 1
+pub const EBADMSG_ERR: i32         = -74
+
+pub type RingCtrlPage = extern value record {
+    pub sqTail: u32
+    pub needWakeup: u32
+    pub defaultPipeHandle: u32
+    pub pad0: [52]byte
+
+    pub sqHead: u32
+    pub cqTail: u32
+    pub pad1: [56]byte
+
+    pub cqHead: u32
+    pub pad2: [60]byte
+}
+
+pub type SqEntry = extern value record {
+    pub opcode: u32
+    pub handleIdx: u32
+    pub arenaOffset: u32
+    pub byteLen: u32
+    pub sectorOrArg: u64
+    pub coroPtr: u64
+    pub enclave: wlm.EnclaveTag  // +32..35
+    pub flags: u32               // +36..39
+    pub pad: [24]byte            // +40..63
+}
+
+pub type CqEntry = extern value record {
+    pub coroPtr: u64
+    pub result: i32
+    pub flags: u32
+}
+
+pub type AttachedNativeRing = value record {
+    pub active: bool
+    pub ownerTcbIdx: byte
+    pub chainStalled: bool
+    pub abortChain: bool
+    pub netRecvWaiting: bool
+    pub netRecvLinked: bool
+    pub netRecvSockIdx: u16
+    pub lastChainLen: u32
+    pub netRecvOffset: u32
+    pub netRecvMaxLen: u32
+    pub netRecvCoroPtr: u64
+    pub ctrlPhys: u64
+    pub sqPhys: u64
+    pub cqPhys: u64
+    pub arenaPhysBase: u64
+    pub ownerCr3: u64
+}
+
+pub fn (nr: mut &AttachedNativeRing) reset() {
+    nr.active = false
+    nr.ownerCr3 = 0
+    nr.chainStalled = false
+    nr.abortChain = false
+    nr.lastChainLen = 0
+    nr.netRecvWaiting = false
+    nr.netRecvLinked = false
+    nr.netRecvSockIdx = 0
+    nr.netRecvOffset = 0
+    nr.netRecvMaxLen = 0
+    nr.netRecvCoroPtr = 0
+}
+
+pub fn crc32cBytes(data: &[byte]): u32 {
+    var tbl: [16]u32 = [0; 16]
+    tbl[1]  = 0x105e_c76f
+    tbl[2]  = 0x20bd_8ede
+    tbl[3]  = 0x30e3_49b1
+    tbl[4]  = 0x417b_1dbc
+    tbl[5]  = 0x5125_dad3
+    tbl[6]  = 0x61c6_9362
+    tbl[7]  = 0x7198_540d
+    tbl[8]  = 0x82f6_3b78
+    tbl[9]  = 0x92a8_fc17
+    tbl[10] = 0xa24b_b5a6
+    tbl[11] = 0xb215_72c9
+    tbl[12] = 0xc38d_26c4
+    tbl[13] = 0xd3d3_e1ab
+    tbl[14] = 0xe330_a81a
+    tbl[15] = 0xf36e_6f75
+    var crc: u32 = 0xffff_ffff
+    let n = len(data)
+    for i in 0..n {
+        crc ^= u32(data[i])
+        crc = (crc >> 4) ^ tbl[int(crc & 0x0f)]
+        crc = (crc >> 4) ^ tbl[int(crc & 0x0f)]
+    }
+    return crc ^ 0xffff_ffff
+}
+
+pub fn setupRingsForTask(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    userCr3: u64,
+    tcbIdx: byte,
+    defaultPipeHandle: u32
+): Result[AttachedNativeRing, &str] {
+    let ctrlPhys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM ring ctrl") } }
+    let sqPhys   = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM ring sq") } }
+    let cqPhys   = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM ring cq") } }
+
+    let arenaBase = match pool.allocContiguousZeroed(pm, ARENA_PAGES) {
+        Some(p) { p }
+        None    { return Err("OOM 2 MiB contiguous DMA arena") }
+    }
+
+    let ctrl = pm.sliceMut[RingCtrlPage](ctrlPhys, 1)
+    ctrl[0].defaultPipeHandle = defaultPipeHandle
+
+    let rwNx = vm.PTE_WRITABLE | vm.PTE_NX
+    let _m0 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x0000, ctrlPhys, rwNx)
+    let _m1 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x1000, sqPhys,   rwNx)
+    let _m2 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x2000, cqPhys,   rwNx)
+
+    for p in 0..ARENA_PAGES {
+        let va   = USER_ARENA_VADDR + u64(p) * pmm.PAGE_SIZE
+        let phys = arenaBase + u64(p) * pmm.PAGE_SIZE
+        let _m3 = try vm.mapUserPage(pool, pm, userCr3, va, phys, rwNx)
+    }
+
+    return Ok(AttachedNativeRing{
+        active: true,
+        ownerTcbIdx: tcbIdx,
+        chainStalled: false,
+        abortChain: false,
+        netRecvWaiting: false,
+        netRecvLinked: false,
+        netRecvSockIdx: 0,
+        lastChainLen: 0,
+        netRecvOffset: 0,
+        netRecvMaxLen: 0,
+        netRecvCoroPtr: 0,
+        ctrlPhys: ctrlPhys,
+        sqPhys: sqPhys,
+        cqPhys: cqPhys,
+        arenaPhysBase: arenaBase,
+        ownerCr3: userCr3
+    })
+}
+
+fn resolveFdSockIdx(fdSockMap: &[byte], handleIdx: u32): int {
+    if handleIdx >= u32(len(fdSockMap)) {
+        return -1
+    }
+    let s = fdSockMap[int(handleIdx)]
+    if s == 0xff {
+        return -1
+    }
+    return int(s)
+}
+
+pub fn pollPendingNetRecv(
+    nr: mut &AttachedNativeRing,
+    coreNet: mut &net.CoreNet,
+    pm: arch.PhysMapper
+): bool {
+    if !nr.active || !nr.netRecvWaiting {
+        return false
+    }
+    let _ = coreNet.poll(pm)
+    let sockIdx = int(nr.netRecvSockIdx)
+    if !coreNet.hasRxOrEof(sockIdx) {
+        return false
+    }
+    let dst = pm.sliceMut[byte](nr.arenaPhysBase + u64(nr.netRecvOffset), int(nr.netRecvMaxLen))
+    let got = coreNet.tcpRead(pm, sockIdx, dst)
+    let linked = nr.netRecvLinked
+    let coroPtr = nr.netRecvCoroPtr
+    nr.netRecvWaiting = false
+    nr.netRecvLinked  = false
+    nr.chainStalled   = false
+    if linked {
+        if got < 0 {
+            nr.abortChain = true
+            return postNativeCq(nr, pm, coroPtr, got)
+        }
+        nr.lastChainLen = u32(got)
+        return false
+    }
+    nr.lastChainLen = 0
+    return postNativeCq(nr, pm, coroPtr, got)
+}
+
+pub fn drainNativeSq(
+    nr: mut &AttachedNativeRing,
+    vq: mut &virtio_blk.CoreBlkQueue,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    ownerEnclave: wlm.EnclaveTag,
+    coreNet: mut &net.CoreNet,
+    fdSockMap: &[byte]
+): bool {
+    if !nr.active {
+        return false
+    }
+    let ctrl = pm.sliceMut[RingCtrlPage](nr.ctrlPhys, 1)
+    let sq   = pm.sliceMut[SqEntry](nr.sqPhys, SQ_RING_SIZE)
+
+    var head = ctrl[0].sqHead
+    let tail = arch.loadAcquireU32(&ctrl[0].sqTail)
+    var wakeOwner = false
+
+    while head != tail {
+        if nr.chainStalled {
+            break
+        }
+        let e = sq[int(head) & SQ_RING_MASK]
+        let isLinked = (e.flags & SQE_F_IO_LINK) != 0
+
+        if nr.abortChain {
+            head = head +% 1
+            if !isLinked {
+                nr.abortChain = false
+                nr.lastChainLen = 0
+            }
+            continue
+        }
+
+        let effEnclave = wlm.EnclaveTag.clampFromUser(e.enclave, ownerEnclave)
+        let effLen: u32 = if (e.flags & SQE_F_PASS_LEN) != 0 && nr.lastChainLen > 0 {
+            nr.lastChainLen
+        } else {
+            e.byteLen
+        }
+
+        if e.opcode == LXL_OP_BLK_READ_4K || e.opcode == LXL_OP_BLK_WRITE_4K {
+            if (e.arenaOffset & 0xfff) != 0 || e.arenaOffset > (ARENA_BYTES - 4096) {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else {
+                let dmaPhys = nr.arenaPhysBase + u64(e.arenaOffset)
+                let isWrite = (e.opcode == LXL_OP_BLK_WRITE_4K)
+                let waiter  = virtio_blk.IoWaiter.NativeRing{
+                    coroPtr: e.coroPtr,
+                    byteLen: 4096,
+                    enclave: effEnclave,
+                    linked: isLinked
+                }
+                if vq.trySubmit4k(pm, isWrite, e.sectorOrArg, dmaPhys, waiter, effEnclave) {
+                    head = head +% 1
+                    if isLinked {
+                        nr.chainStalled = true
+                        break
+                    } else {
+                        nr.lastChainLen = 0
+                    }
+                } else {
+                    break
+                }
+            }
+        } else if e.opcode == LXL_OP_VERIFY_CRC32C {
+            if effLen == 0 || (u64(e.arenaOffset) + u64(effLen)) > u64(ARENA_BYTES) {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else {
+                let dataSlice = pm.sliceMut[byte](nr.arenaPhysBase + u64(e.arenaOffset), int(effLen))
+                let got = crc32cBytes(dataSlice)
+                if u64(got) == e.sectorOrArg {
+                    head = head +% 1
+                    if isLinked {
+                        nr.lastChainLen = effLen
+                    } else {
+                        nr.lastChainLen = 0
+                        if postNativeCq(nr, pm, e.coroPtr, i32(effLen)) {
+                            wakeOwner = true
+                        }
+                    }
+                } else {
+                    if postNativeCq(nr, pm, e.coroPtr, EBADMSG_ERR) {
+                        wakeOwner = true
+                    }
+                    head = head +% 1
+                    if isLinked {
+                        nr.abortChain = true
+                    } else {
+                        nr.lastChainLen = 0
+                    }
+                }
+            }
+        } else if e.opcode == LXL_OP_PIPE_WRITE {
+            if effLen == 0 || (u64(e.arenaOffset) + u64(effLen)) > u64(ARENA_BYTES) {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else {
+                let cmd = ring.PipeWriteCmd{
+                    pipeIdx: u16(e.handleIdx & 0xffff),
+                    generation: u16(e.handleIdx >> 16),
+                    physSrc: nr.arenaPhysBase + u64(e.arenaOffset),
+                    byteLen: effLen,
+                    coroPtr: e.coroPtr
+                }
+                if txPeer.tryPush(ring.KernelMsg.pipeWrite(1, cmd, effEnclave)) {
+                    head = head +% 1
+                    if isLinked {
+                        nr.lastChainLen = effLen
+                    } else {
+                        nr.lastChainLen = 0
+                    }
+                } else {
+                    break
+                }
+            }
+        } else if e.opcode == LXL_OP_PIPE_CLOSE {
+            var eofMsg = ring.KernelMsg{
+                opcode: ring.OP_PIPE_EOF,
+                senderCore: 1,
+                payloadLen: 4,
+                reserved: 0,
+                tick: 0,
+                enclave: effEnclave,
+                payload: [0; 48]
+            }
+            ring.putU32LE(mut &eofMsg.payload, 0, e.handleIdx)
+            if txPeer.tryPush(eofMsg) {
+                if !isLinked {
+                    if postNativeCq(nr, pm, e.coroPtr, 0) {
+                        wakeOwner = true
+                    }
+                    nr.lastChainLen = 0
+                }
+                head = head +% 1
+            } else {
+                break
+            }
+        } else if e.opcode == LXL_OP_GRANT_PAGES {
+            let mode = u32((e.sectorOrArg >> 32) & 0xffff_ffff)
+            let grantSeq = u32(e.sectorOrArg & 0xffff_ffff)
+            let pageCount = e.byteLen >> 12
+            let validGrant = (e.arenaOffset & 0xfff) == 0 &&
+                (e.byteLen & 0xfff) == 0 &&
+                pageCount >= 1 && pageCount <= MAX_GRANT_PAGES &&
+                (u64(e.arenaOffset) + u64(e.byteLen)) <= u64(ARENA_BYTES) &&
+                mode <= GRANT_MODE_MOVE &&
+                nr.ownerCr3 != 0
+            if !validGrant {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else if !txPeer.canPush() {
+                break
+            } else {
+                let physBase = nr.arenaPhysBase + u64(e.arenaOffset)
+                for p in 0..int(pageCount) {
+                    let va = USER_ARENA_VADDR + u64(e.arenaOffset) + u64(p) * pmm.PAGE_SIZE
+                    let phys = physBase + u64(p) * pmm.PAGE_SIZE
+                    if mode == GRANT_MODE_SHARE_RO {
+                        let _ = vm.setUserPageFlags(pm, nr.ownerCr3, va, phys, vm.PTE_NX)
+                    } else {
+                        let _ = vm.detachUserPage(pm, nr.ownerCr3, va)
+                    }
+                }
+                if arch.readCr3() == nr.ownerCr3 {
+                    arch.writeCr3(nr.ownerCr3)
+                }
+                let cmd = ring.GrantPagesCmd{
+                    physBase: physBase,
+                    pageCount: pageCount,
+                    mode: mode,
+                    grantSeq: grantSeq,
+                    arenaOffset: e.arenaOffset,
+                    coroPtr: e.coroPtr,
+                    senderCore: 1,
+                    ownerTcbIdx: nr.ownerTcbIdx
+                }
+                let _ = txPeer.tryPush(ring.KernelMsg.grantPages(1, cmd, effEnclave))
+                head = head +% 1
+                if isLinked {
+                    nr.lastChainLen = e.byteLen
+                } else {
+                    nr.lastChainLen = 0
+                }
+            }
+        } else if e.opcode == LXL_OP_NET_RECV {
+            if nr.netRecvWaiting {
+                break
+            }
+            let sockIdx = resolveFdSockIdx(fdSockMap, e.handleIdx)
+            if sockIdx < 0 {
+                if postNativeCq(nr, pm, e.coroPtr, -9) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else if effLen == 0 || (u64(e.arenaOffset) + u64(effLen)) > u64(ARENA_BYTES) {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else {
+                let _ = coreNet.poll(pm)
+                if coreNet.hasRxOrEof(sockIdx) {
+                    let dst = pm.sliceMut[byte](nr.arenaPhysBase + u64(e.arenaOffset), int(effLen))
+                    let got = coreNet.tcpRead(pm, sockIdx, dst)
+                    head = head +% 1
+                    if got < 0 {
+                        if postNativeCq(nr, pm, e.coroPtr, got) {
+                            wakeOwner = true
+                        }
+                        if isLinked {
+                            nr.abortChain = true
+                        } else {
+                            nr.lastChainLen = 0
+                        }
+                    } else if isLinked {
+                        nr.lastChainLen = u32(got)
+                    } else {
+                        nr.lastChainLen = 0
+                        if postNativeCq(nr, pm, e.coroPtr, got) {
+                            wakeOwner = true
+                        }
+                    }
+                } else {
+                    nr.netRecvWaiting = true
+                    nr.netRecvLinked  = isLinked
+                    nr.netRecvSockIdx = u16(sockIdx)
+                    nr.netRecvOffset  = e.arenaOffset
+                    nr.netRecvMaxLen  = effLen
+                    nr.netRecvCoroPtr = e.coroPtr
+                    nr.chainStalled   = isLinked
+                    head = head +% 1
+                    break
+                }
+            }
+        } else if e.opcode == LXL_OP_NET_SEND {
+            let sockIdx = resolveFdSockIdx(fdSockMap, e.handleIdx)
+            if sockIdx < 0 {
+                if postNativeCq(nr, pm, e.coroPtr, -9) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else if effLen == 0 || (u64(e.arenaOffset) + u64(effLen)) > u64(ARENA_BYTES) {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else {
+                let dataSlice = pm.sliceMut[byte](nr.arenaPhysBase + u64(e.arenaOffset), int(effLen))
+                let sent = coreNet.tcpSendData(pm, sockIdx, dataSlice)
+                head = head +% 1
+                if sent < 0 {
+                    if postNativeCq(nr, pm, e.coroPtr, sent) {
+                        wakeOwner = true
+                    }
+                    if isLinked {
+                        nr.abortChain = true
+                    } else {
+                        nr.lastChainLen = 0
+                    }
+                } else if isLinked {
+                    nr.lastChainLen = u32(sent)
+                } else {
+                    nr.lastChainLen = 0
+                    if postNativeCq(nr, pm, e.coroPtr, sent) {
+                        wakeOwner = true
+                    }
+                }
+            }
+        } else {
+            if postNativeCq(nr, pm, e.coroPtr, -38) {
+                wakeOwner = true
+            }
+            head = head +% 1
+            if isLinked {
+                nr.abortChain = true
+            } else {
+                nr.lastChainLen = 0
+            }
+        }
+    }
+
+    arch.storeReleaseU32(mut &ctrl[0].sqHead, head)
+    vq.flushDoorbellIfNeeded()
+    return wakeOwner
+}
+
+pub fn postNativeCq(
+    nr: &AttachedNativeRing,
+    pm: arch.PhysMapper,
+    coroPtr: u64,
+    res: i32
+): bool {
+    if !nr.active {
+        return false
+    }
+    let ctrl = pm.sliceMut[RingCtrlPage](nr.ctrlPhys, 1)
+    let cq   = pm.sliceMut[CqEntry](nr.cqPhys, CQ_RING_SIZE)
+
+    let tail = ctrl[0].cqTail
+    cq[int(tail) & CQ_RING_MASK] = CqEntry{
+        coroPtr: coroPtr,
+        result: res,
+        flags: 0
+    }
+    arch.storeReleaseU32(mut &ctrl[0].cqTail, tail +% 1)
+
+    let wakeNeeded = arch.loadAcquireU32(&ctrl[0].needWakeup)
+    if wakeNeeded != 0 {
+        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 0)
+        return true
+    }
+    return false
+}

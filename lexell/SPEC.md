@@ -62,8 +62,9 @@ separate decision from the user; they are the ones to revisit first.
 - Interpolated strings `$"..."` (and raw multiline `` $`...` ``) embed
   expressions in `{expr}` or `{expr:spec}`: `{{` and `}}` produce literal
   braces, and an unmatched `}` or empty `{}` is a compile error. Without a
-  `:spec`, a `str`/`&str`/`rc str` is appended directly and any other value
-  calls its `toStr()` method (`Show`, declared or derived). With `:spec`, the
+  `:spec`, a `str`/`&str`/`rc str` is appended directly, a `u16` is formatted
+  in decimal, and any other value calls its `toStr()` method (`Show`, declared
+  or derived). With `:spec`, the
   specifier `[[fill]align][sign][#][0][width][,][.precision][type]` is parsed
   and type-checked at compile time (`d x X b o` for integers, `f e E g G` for
   `float`, `f c` for `Decimal`, `s q` for text/Show; `,` adds thousands
@@ -92,7 +93,7 @@ import      = "import" STRING [ "as" IDENT ] ;
 topdecl     = typedecl | fndecl | constdecl | globaldecl | externdecl ;
 
 typedecl    = "type" IDENT [ tparams ] "=" typedef ;
-typedef     = [ "value" ] "record" "{" { field } "}"
+typedef     = ( [ "value" ] | "extern" "value" ) "record" "{" { field } "}"
             | [ "value" ] "closed" "{" { variant } "}"
             | "interface" "{" { member } "}"
             | type ;                               (* alias *)
@@ -187,7 +188,7 @@ block or one expression.
 | Type | Meaning |
 |---|---|
 | `int` | 64-bit signed integer |
-| `i32`, `u32`, `u64`, `byte` | 32-bit signed, 32- and 64-bit unsigned, 8-bit unsigned |
+| `i32`, `u32`, `u64`, `u16`, `byte` | 32-bit signed, 32-, 64-, 16-, and 8-bit unsigned |
 | `i128`, `u128` | 128-bit signed and unsigned integers (what the library decimal is built from) |
 | `float` | 64-bit IEEE 754 |
 | `bool` | `true` or `false` |
@@ -281,6 +282,27 @@ class rules; its root is the root of the array it views. It differs from
 - A range is a `mut &[T]` only where one is expected (a parameter, a typed
   `let`, `swap`) or when written `mut &xs[a..b]`.
 
+### 4.2b Fixed arrays (hosted locals)
+
+`[N]T` is an inline, by-value array, distinct from a growable `[]T` or a
+slice. In the current hosted implementation it is only a local `let` or `var`
+type. `T` must be an integer type, `bool`, or `float`; `N` is a compile-time
+`int` constant from 0 to 4096. The element type and length together identify
+the type.
+
+Use `[e; N]` as a local initializer or as the right side of assignment to a
+fixed-array local. The expression `e` is evaluated once, even when `N` is zero.
+Its value is copied into every slot. The element type is inferred from `e`
+when there is no annotation. Comma-list literals still construct growable
+arrays, not fixed arrays. A fixed-array local can be copied to another local
+of the same type; subsequent writes do not affect the copy. `len(a)` is `N`,
+and `a[i]` is checked (exit 3 on an out-of-range index). The elements of a
+`var` can be assigned individually.
+
+Whole fixed-array borrows, slices, iteration over a fixed array, closure
+captures, and use of whole fixed arrays in calls, returns, fields, or globals
+are not supported yet. The freestanding target does not support fixed arrays.
+
 ### 4.3 Records
 
 ```lxl
@@ -293,6 +315,12 @@ type Node = record { name: str; kids: []Node }   // boxed, owned
 - A `value record` is stored inline in variables, fields and elements. It is a
   copy type when every field is a copy type, and otherwise an owned type that
   is moved like a record. A value record may not contain itself.
+- An `extern value record` has the same Lexell semantics as a `value record`,
+  but guarantees declaration-order fields, natural field alignment, and
+  trailing padding as in a System V AMD64 C struct on Linux x86-64. Use fields
+  with matching C representations when sharing data with C or assembly.
+  An empty record has one byte of storage. This modifier does not change
+  the rules for passing values to `extern` functions.
 
 Fields are private to the module unless marked `pub`. A record literal
 names every field: `Point{x: 1, y: 2}`. The field values are evaluated in the
@@ -763,6 +791,9 @@ generic function that instantiates itself with a larger type (`f[T]` calling
 
 ### 7.1 Integer arithmetic
 
+`u16` is an unsigned copy type with two bytes of storage, alignment two,
+and values from 0 to 65535. Its C ABI type is `uint16_t`.
+
 - `+ - *` on integer types stop the program on overflow. `+% -% *%` wrap.
 - `/` and `%` stop the program when the divisor is zero, and on `MIN / -1`.
   Division truncates towards zero; `%` has the sign of the dividend.
@@ -782,7 +813,7 @@ generic function that instantiates itself with a larger type (`f[T]` calling
 ### 7.2 Conversions
 
 A primitive type name called like a function converts: `byte(n)`, `int(b)`,
-`float(n)`, `i128(n)`. An integer conversion stops the program when the value
+`float(n)`, `i128(n)`, `u16(n)`. An integer conversion stops the program when the value
 does not fit. `int(f)` truncates a float and stops the program on NaN or out
 of range. There are no other conversions.
 

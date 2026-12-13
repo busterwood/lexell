@@ -1,0 +1,270 @@
+// kernel/uaccess.lxl -- User-memory copy, C-string, stack-page, PRNG, and byte helpers
+import "arch"
+import "./pmm"
+import "./vm"
+import "./ring"
+
+pub const USER_MMAP_BASE: u64      = 0x0000_2000_0000_0000
+pub const USER_STACK_TOP: u64      = 0x0000_7fff_ffff_0000
+pub const USER_STACK_GROW_MIN: u64 = 0x0000_7fff_ffbf_0000
+
+pub fn copyToUser(pool: mut &pmm.FramePool, pm: arch.PhysMapper, cr3: u64, userVa: u64, src: &[byte]): bool {
+    let total = len(src)
+    var done = 0
+    while done < total {
+        let va       = userVa + u64(done)
+        let pageOff  = int(va & 0xfff)
+        let maxChunk = 4096 - pageOff
+        let rem      = total - done
+        let chunk    = if rem < maxChunk { rem } else { maxChunk }
+        let pageVa   = va & pmm.PAGE_MASK
+        match vm.lookupUserPte(pm, cr3, pageVa) {
+            Some(e1) {
+                if (e1 & vm.PTE_COW) != 0 {
+                    if !vm.resolveCowPage(pool, pm, cr3, pageVa) {
+                        return false
+                    }
+                    if arch.readCr3() == cr3 {
+                        arch.writeCr3(cr3)
+                    }
+                }
+            }
+            None {
+                return false
+            }
+        }
+        match vm.lookupUserPage(pm, cr3, pageVa) {
+            Some(phys) {
+                let dst = pm.sliceMut[byte](phys, 4096)
+                for i in 0..chunk {
+                    dst[pageOff + i] = src[done + i]
+                }
+                done += chunk
+            }
+            None {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+pub fn copyFromUser(pm: arch.PhysMapper, cr3: u64, userVa: u64, dst: mut &[byte]): bool {
+    let total = len(dst)
+    var done = 0
+    while done < total {
+        let va       = userVa + u64(done)
+        let pageOff  = int(va & 0xfff)
+        let maxChunk = 4096 - pageOff
+        let rem      = total - done
+        let chunk    = if rem < maxChunk { rem } else { maxChunk }
+        match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+            Some(phys) {
+                let src = pm.sliceMut[byte](phys, 4096)
+                for i in 0..chunk {
+                    dst[done + i] = src[pageOff + i]
+                }
+                done += chunk
+            }
+            None {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+pub fn copyCStringFromUser(pm: arch.PhysMapper, cr3: u64, userVa: u64, dst: mut &[byte]): int {
+    let maxLen = len(dst)
+    var i = 0
+    while i < maxLen {
+        let va = userVa + u64(i)
+        match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+            Some(phys) {
+                let page = pm.sliceMut[byte](phys, 4096)
+                let b = page[int(va & 0xfff)]
+                if b == 0 {
+                    return i
+                }
+                dst[i] = b
+                i += 1
+            }
+            None {
+                return -1
+            }
+        }
+    }
+    return -1
+}
+
+pub fn copyUserStrArray(
+    pm: arch.PhysMapper,
+    cr3: u64,
+    arrVa: u64,
+    outBuf: mut &[byte],
+    outLens: mut &[u16]
+): i32 {
+    if arrVa == 0 {
+        return 0
+    }
+    var cnt: i32 = 0
+    var bufPos: int = 0
+    var ptrBuf: [8]byte = [0; 8]
+    var tmpStr: [512]byte = [0; 512]
+    let cap = len(outBuf)
+    let maxElems = len(outLens)
+    for i in 0..maxElems {
+        if !copyFromUser(pm, cr3, arrVa + u64(i * 8), mut &ptrBuf) {
+            return -14 // -EFAULT
+        }
+        let strPtr = ring.getU64LE(&ptrBuf, 0)
+        if strPtr == 0 {
+            break
+        }
+        let slen = copyCStringFromUser(pm, cr3, strPtr, mut &tmpStr)
+        if slen < 0 {
+            return -14 // -EFAULT
+        }
+        let remSpace = cap - bufPos
+        let take = if slen > remSpace { remSpace } else { slen }
+        for k in 0..take {
+            outBuf[bufPos + k] = tmpStr[k]
+        }
+        outLens[int(cnt)] = u16(take)
+        bufPos += take
+        cnt += 1
+    }
+    return cnt
+}
+
+pub fn ensureUserStackPages(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    startVa: u64,
+    endVa: u64
+): bool {
+    var pVa = startVa & pmm.PAGE_MASK
+    let limitVa = (endVa + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    while pVa < limitVa {
+        match vm.lookupUserPage(pm, cr3, pVa) {
+            Some(_) {}
+            None {
+                if pVa >= USER_STACK_GROW_MIN && pVa < USER_STACK_TOP {
+                    match pool.allocZeroed(pm) {
+                        Some(frame) {
+                            match vm.mapUserPage(pool, pm, cr3, pVa, frame, vm.PTE_WRITABLE | vm.PTE_NX) {
+                                Ok(_) {}
+                                Err(_) {
+                                    pool.freeFrame(pm, frame)
+                                    return false
+                                }
+                            }
+                        }
+                        None { return false }
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+        pVa += pmm.PAGE_SIZE
+    }
+    return true
+}
+
+pub fn fillRandomBytes(
+    pool: mut &pmm.FramePool,
+    ticks: u64,
+    coreId: byte,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    userVa: u64,
+    total: int
+): u64 {
+    if total <= 0 {
+        return 0
+    }
+    var state = (ticks ^ (u64(coreId) << 32) ^ (userVa & 0xffff) ^ 1) | 1
+    var chunkBuf: [64]byte = [0; 64]
+    var done = 0
+    while done < total {
+        let rem  = total - done
+        let step = if rem > 64 { 64 } else { rem }
+        var pos = 0
+        while pos < step {
+            state = state +% 0x9e37_79b9_7f4a_7c15
+            var z = state
+            z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9
+            z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb
+            z = z ^ (z >> 31)
+            var b = 0
+            while b < 8 && (pos + b) < step {
+                chunkBuf[pos + b] = byte(z & 0xff)
+                z = z >> 8
+                b += 1
+            }
+            pos += 8
+        }
+        if !copyToUser(pool, pm, cr3, userVa + u64(done), &chunkBuf[0..step]) {
+            if done > 0 { return u64(done) }
+            return ~u64(13) // -EFAULT
+        }
+        done += step
+    }
+    return u64(done)
+}
+
+pub fn writeStrField(buf: mut &[byte], offset: int, s: &str) {
+    let raw = s.bytes()
+    let n = if len(raw) > 64 { 64 } else { len(raw) }
+    for i in 0..n {
+        buf[offset + i] = raw[i]
+    }
+}
+
+pub fn bytesEqStr(buf: &[byte], s: &str): bool {
+    let sb = s.bytes()
+    if len(buf) != len(sb) {
+        return false
+    }
+    for i in 0..len(sb) {
+        if buf[i] != sb[i] {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn bytesContains(haystack: &[byte], needle: &str): bool {
+    let nb = needle.bytes()
+    let hlen = len(haystack)
+    let nlen = len(nb)
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    for i in 0..(hlen - nlen + 1) {
+        var matchOk = true
+        for j in 0..nlen {
+            if haystack[i + j] != nb[j] {
+                matchOk = false
+                break
+            }
+        }
+        if matchOk {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn u64ToSignedInt(v: u64): int {
+    if (v >> 63) != 0 {
+        let mag = (~v) +% 1
+        return if mag > 0x7fff_ffff_ffff_ffff { -0x7fff_ffff_ffff_ffff - 1 } else { -int(mag) }
+    }
+    return int(v)
+}
