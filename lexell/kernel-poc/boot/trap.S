@@ -1,0 +1,343 @@
+/* boot/trap.S -- Single-stack x86_64 syscall, timer preemption, VirtIO IRQ & TCB resume */
+.intel_syntax noprefix
+
+.extern onSyscallTrap
+.extern onTimerPreempt
+.extern onVirtioBlkIrq
+
+/* CoreLocal prefix offsets (must match kernel/tcb.lxl CoreLocal) */
+.equ CL_TICKS,         0
+.equ CL_KERNEL_RSP,    8
+.equ CL_ACTIVE_TCB,    16
+.equ CL_SCRATCH_RSP,   24
+.equ CL_ACTIVE_CR3,    32
+.equ CL_ACTIVE_FS,     40
+.equ CL_TX_RING_PTR,   48
+.equ CL_RX_RING_PTR,   56
+.equ CL_LAST_FPU_TCB,  64
+.equ CL_FPU_POOL_PTR,  72
+
+/* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
+.equ REG_RAX,          0
+.equ REG_RBX,          8
+.equ REG_RCX,          16
+.equ REG_RDX,          24
+.equ REG_RSI,          32
+.equ REG_RDI,          40
+.equ REG_RBP,          48
+.equ REG_R8,           56
+.equ REG_R9,           64
+.equ REG_R10,          72
+.equ REG_R11,          80
+.equ REG_R12,          88
+.equ REG_R13,          96
+.equ REG_R14,          104
+.equ REG_R15,          112
+.equ REG_RIP,          120
+.equ REG_RSP,          128
+.equ REG_RFLAGS,       136
+.equ REG_FSBASE,       144
+.equ REG_CR3,          152
+.equ TCB_ENTRY_MODE,   160
+.equ TCB_FPU_USED,     161
+.equ TCB_FPU_PTR,      192
+
+.section .text
+
+/* =========================================================================
+ * 1. FAST SYSCALL ENTRY (Ring 3 `syscall` -> MSR_LSTAR)
+ * ========================================================================= */
+.global syscall_entry
+.align 16
+syscall_entry:
+    swapgs
+    mov qword ptr gs:[CL_SCRATCH_RSP], rsp
+    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+
+    push r15
+    mov r15, qword ptr gs:[CL_ACTIVE_TCB]
+
+    mov qword ptr [r15 + REG_RAX],    rax
+    mov qword ptr [r15 + REG_RBX],    rbx
+    mov qword ptr [r15 + REG_RCX],    rcx
+    mov qword ptr [r15 + REG_RDX],    rdx
+    mov qword ptr [r15 + REG_RSI],    rsi
+    mov qword ptr [r15 + REG_RDI],    rdi
+    mov qword ptr [r15 + REG_RBP],    rbp
+    mov qword ptr [r15 + REG_R8],     r8
+    mov qword ptr [r15 + REG_R9],     r9
+    mov qword ptr [r15 + REG_R10],    r10
+    mov qword ptr [r15 + REG_R11],    r11
+    mov qword ptr [r15 + REG_R12],    r12
+    mov qword ptr [r15 + REG_R13],    r13
+    mov qword ptr [r15 + REG_R14],    r14
+    mov qword ptr [r15 + REG_RIP],    rcx
+    mov qword ptr [r15 + REG_RFLAGS], r11
+
+    mov rax, qword ptr gs:[CL_SCRATCH_RSP]
+    mov qword ptr [r15 + REG_RSP],    rax
+    pop rax
+    mov qword ptr [r15 + REG_R15],    rax
+
+    mov byte ptr  [r15 + TCB_ENTRY_MODE], 1 /* MODE_SYSRET = 1 */
+
+    rdgsbase rdi
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    and rsp, -16
+    call onSyscallTrap
+
+/* =========================================================================
+ * 2. VECTOR 0x20: x2APIC 1 ms PERIODIC TIMER
+ * ========================================================================= */
+.global isr_apic_timer
+.align 16
+isr_apic_timer:
+    test byte ptr [rsp + 8], 3
+    jnz .Ltimer_from_user
+
+    /* Interrupted Ring 0 `sti; hlt; cli` idle wait */
+    push rax
+    push rcx
+    push rdx
+    inc qword ptr gs:[CL_TICKS]
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+.Ltimer_from_user:
+    swapgs
+    push r15
+    mov r15, qword ptr gs:[CL_ACTIVE_TCB]
+
+    mov qword ptr [r15 + REG_RAX], rax
+    mov qword ptr [r15 + REG_RBX], rbx
+    mov qword ptr [r15 + REG_RCX], rcx
+    mov qword ptr [r15 + REG_RDX], rdx
+    mov qword ptr [r15 + REG_RSI], rsi
+    mov qword ptr [r15 + REG_RDI], rdi
+    mov qword ptr [r15 + REG_RBP], rbp
+    mov qword ptr [r15 + REG_R8],  r8
+    mov qword ptr [r15 + REG_R9],  r9
+    mov qword ptr [r15 + REG_R10], r10
+    mov qword ptr [r15 + REG_R11], r11
+    mov qword ptr [r15 + REG_R12], r12
+    mov qword ptr [r15 + REG_R13], r13
+    mov qword ptr [r15 + REG_R14], r14
+    pop rax
+    mov qword ptr [r15 + REG_R15], rax
+
+    mov rax, qword ptr [rsp + 0]
+    mov qword ptr [r15 + REG_RIP], rax
+    mov rax, qword ptr [rsp + 16]
+    mov qword ptr [r15 + REG_RFLAGS], rax
+    mov rax, qword ptr [rsp + 24]
+    mov qword ptr [r15 + REG_RSP], rax
+    mov byte ptr  [r15 + TCB_ENTRY_MODE], 0 /* MODE_IRET = 0 */
+
+    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+
+    inc qword ptr gs:[CL_TICKS]
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+
+    rdgsbase rdi
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    and rsp, -16
+    call onTimerPreempt
+
+/* =========================================================================
+ * 3. VECTOR 0x30: PER-CORE VIRTIO-BLK MSI-X COMPLETION
+ * ========================================================================= */
+.global isr_virtio_blk
+.align 16
+isr_virtio_blk:
+    test byte ptr [rsp + 8], 3
+    jnz .Lvirtio_from_user
+
+    /* Fired during Ring 0 `sti; hlt; cli` idle wait: send EOI and return to scheduleNext loop! */
+    push rax
+    push rcx
+    push rdx
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+.Lvirtio_from_user:
+    swapgs
+    push r15
+    mov r15, qword ptr gs:[CL_ACTIVE_TCB]
+
+    mov qword ptr [r15 + REG_RAX], rax
+    mov qword ptr [r15 + REG_RBX], rbx
+    mov qword ptr [r15 + REG_RCX], rcx
+    mov qword ptr [r15 + REG_RDX], rdx
+    mov qword ptr [r15 + REG_RSI], rsi
+    mov qword ptr [r15 + REG_RDI], rdi
+    mov qword ptr [r15 + REG_RBP], rbp
+    mov qword ptr [r15 + REG_R8],  r8
+    mov qword ptr [r15 + REG_R9],  r9
+    mov qword ptr [r15 + REG_R10], r10
+    mov qword ptr [r15 + REG_R11], r11
+    mov qword ptr [r15 + REG_R12], r12
+    mov qword ptr [r15 + REG_R13], r13
+    mov qword ptr [r15 + REG_R14], r14
+    pop rax
+    mov qword ptr [r15 + REG_R15], rax
+
+    mov rax, qword ptr [rsp + 0]
+    mov qword ptr [r15 + REG_RIP], rax
+    mov rax, qword ptr [rsp + 16]
+    mov qword ptr [r15 + REG_RFLAGS], rax
+    mov rax, qword ptr [rsp + 24]
+    mov qword ptr [r15 + REG_RSP], rax
+    mov byte ptr  [r15 + TCB_ENTRY_MODE], 0
+
+    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+
+    rdgsbase rdi
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    and rsp, -16
+    call onVirtioBlkIrq
+
+/* =========================================================================
+ * 4. RESUME TCB: lxl_resume_tcb(rdi = &CoreLocal, rsi = &Tcb): never
+ * ========================================================================= */
+.global lxl_resume_tcb
+.align 16
+lxl_resume_tcb:
+    cli
+    mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
+
+    mov rax, qword ptr [rsi + REG_CR3]
+    cmp rax, qword ptr [rdi + CL_ACTIVE_CR3]
+    je .Lsame_cr3
+    mov qword ptr [rdi + CL_ACTIVE_CR3], rax
+    mov cr3, rax
+.Lsame_cr3:
+
+    mov rax, qword ptr [rsi + REG_FSBASE]
+    cmp rax, qword ptr [rdi + CL_ACTIVE_FS]
+    je .Lsame_fs
+    mov qword ptr [rdi + CL_ACTIVE_FS], rax
+    wrfsbase rax
+.Lsame_fs:
+
+    /* Lazy per-TCB FPU/SSE context save/restore (0 XMM registers touched) */
+    cmp rsi, qword ptr [rdi + CL_LAST_FPU_TCB]
+    je .Lsame_fpu
+
+    mov rax, qword ptr [rdi + CL_LAST_FPU_TCB]
+    test rax, rax
+    jz .Lload_new_fpu
+    mov rdx, qword ptr [rax + TCB_FPU_PTR]
+    test rdx, rdx
+    jz .Lload_new_fpu
+    fxsave64 [rdx]
+    mov byte ptr [rax + TCB_FPU_USED], 1
+
+.Lload_new_fpu:
+    mov rdx, qword ptr [rsi + TCB_FPU_PTR]
+    test rdx, rdx
+    jz .Ldone_fpu
+    cmp byte ptr [rsi + TCB_FPU_USED], 0
+    je .Linit_new_fpu
+    fxrstor64 [rdx]
+    jmp .Ldone_fpu
+
+.Linit_new_fpu:
+    fninit
+    ldmxcsr dword ptr [rip + default_mxcsr]
+
+.Ldone_fpu:
+    mov qword ptr [rdi + CL_LAST_FPU_TCB], rsi
+.Lsame_fpu:
+
+    mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
+
+    cmp byte ptr [rsi + TCB_ENTRY_MODE], 1
+    je .Lexit_via_sysret
+
+    /* Full iretq exit */
+    push 0x1b
+    push qword ptr [rsi + REG_RSP]
+    mov rax, qword ptr [rsi + REG_RFLAGS]
+    or  rax, 0x200
+    push rax
+    push 0x23
+    push qword ptr [rsi + REG_RIP]
+
+    mov rax, qword ptr [rsi + REG_RAX]
+    mov rbx, qword ptr [rsi + REG_RBX]
+    mov rcx, qword ptr [rsi + REG_RCX]
+    mov rdx, qword ptr [rsi + REG_RDX]
+    mov rdi, qword ptr [rsi + REG_RDI]
+    mov rbp, qword ptr [rsi + REG_RBP]
+    mov r8,  qword ptr [rsi + REG_R8]
+    mov r9,  qword ptr [rsi + REG_R9]
+    mov r10, qword ptr [rsi + REG_R10]
+    mov r11, qword ptr [rsi + REG_R11]
+    mov r12, qword ptr [rsi + REG_R12]
+    mov r13, qword ptr [rsi + REG_R13]
+    mov r14, qword ptr [rsi + REG_R14]
+    mov r15, qword ptr [rsi + REG_R15]
+    mov rsi, qword ptr [rsi + REG_RSI]
+
+    swapgs
+    iretq
+
+.Lexit_via_sysret:
+    /* Defuse Intel CVE-2012-0217 non-canonical RCX privilege-escalation trap */
+    mov rcx, qword ptr [rsi + REG_RIP]
+    mov rax, rcx
+    sar rax, 47
+    jnz .Lforce_iret_fallback
+
+    mov r11, qword ptr [rsi + REG_RFLAGS]
+    or  r11, 0x200
+
+    mov rax, qword ptr [rsi + REG_RAX]
+    mov rbx, qword ptr [rsi + REG_RBX]
+    mov rdx, qword ptr [rsi + REG_RDX]
+    mov rdi, qword ptr [rsi + REG_RDI]
+    mov rbp, qword ptr [rsi + REG_RBP]
+    mov r8,  qword ptr [rsi + REG_R8]
+    mov r9,  qword ptr [rsi + REG_R9]
+    mov r10, qword ptr [rsi + REG_R10]
+    mov r12, qword ptr [rsi + REG_R12]
+    mov r13, qword ptr [rsi + REG_R13]
+    mov r14, qword ptr [rsi + REG_R14]
+    mov r15, qword ptr [rsi + REG_R15]
+    mov rsp, qword ptr [rsi + REG_RSP]
+    mov rsi, qword ptr [rsi + REG_RSI]
+
+    swapgs
+    sysretq
+
+.Lforce_iret_fallback:
+    mov byte ptr [rsi + TCB_ENTRY_MODE], 0
+    jmp lxl_resume_tcb
+
+.section .rodata
+.align 4
+default_mxcsr:
+    .long 0x1f80

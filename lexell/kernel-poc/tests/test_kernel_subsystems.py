@@ -1,0 +1,990 @@
+#!/usr/bin/env python3
+"""Host functional integration tests for LexellKernel Stages 3-6."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+KERNEL_POC = Path(__file__).resolve().parent.parent
+REPO_ROOT = KERNEL_POC.parent.parent
+LXLC = Path(os.environ.get("LXLC") or (REPO_ROOT / "lexell" / "compiler" / "out" / "lxlc"))
+CC = os.environ.get("CC") or "cc"
+
+SUBSYS_TESTS_LXL = """\
+import "arch"
+import "./pmm"
+import "./vm"
+import "./elf"
+import "./virtio_blk"
+import "./lexring"
+import "./pipe"
+import "./ring"
+import "./tcb"
+import "./uart"
+import "./sched"
+
+const REPORT_CR3: int          = 0
+const REPORT_ENTRY_RIP: int    = 1
+const REPORT_INITIAL_RSP: int  = 2
+const REPORT_INITIAL_BRK: int  = 3
+const REPORT_ENTRY_PHYS: int   = 4
+const REPORT_VQ0_P0: int       = 5
+const REPORT_VQ0_P1: int       = 6
+const REPORT_VQ1_P0: int       = 7
+const REPORT_VQ1_P1: int       = 8
+const REPORT_CTRL_PHYS: int    = 9
+const REPORT_SQ_PHYS: int      = 10
+const REPORT_CQ_PHYS: int      = 11
+const REPORT_ARENA_PHYS: int   = 12
+const REPORT_STAGE_DONE: int   = 13
+
+const KERNEL_CR3_PHYS: u64     = 0x0000_2000
+const POSIX_READER_PHYS: u64   = 0x0000_3000
+const STAGE4_DATA_PHYS: u64    = 0x0000_4000
+const USABLE_BASE: u64         = 0x0001_0000
+const USABLE_LEN: u64          = 0x00ff_0000
+
+fn initQueueDescriptors(pm: arch.PhysMapper, p0: u64) {
+    let descs = pm.sliceMut[virtio_blk.VirtqDesc](p0 + virtio_blk.OFF_DESC, virtio_blk.QUEUE_SIZE)
+    for s in 0..virtio_blk.MAX_SLOTS {
+        let d0 = s * 3
+        let d1 = d0 + 1
+        let d2 = d0 + 2
+        descs[d0] = virtio_blk.VirtqDesc{
+            addr: p0 + virtio_blk.OFF_HDRS + u64(s * 16),
+            len: 16,
+            flags: 1,
+            next: u16(d1)
+        }
+        descs[d1] = virtio_blk.VirtqDesc{
+            addr: 0,
+            len: 4096,
+            flags: 3,
+            next: u16(d2)
+        }
+        descs[d2] = virtio_blk.VirtqDesc{
+            addr: p0 + virtio_blk.OFF_STATUS + u64(s),
+            len: 1,
+            flags: 2,
+            next: 0
+        }
+    }
+}
+
+fn checkI32RoundTrip(buf: mut &[byte], v: i32): bool {
+    ring.putI32LE(buf, 0, v)
+    return ring.getI32LE(buf, 0) == v
+}
+
+pub fn bspMain(
+    step: u32,
+    core0: mut &tcb.CoreLocal,
+    core1: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    hhdmBase: u64,
+    elfVaddr: u64,
+    elfSize: u64,
+    db0Va: u64,
+    db1Va: u64,
+    reportPhys: u64
+): i32 {
+    let pm  = arch.PhysMapper.new(hhdmBase)
+    let rep = pm.sliceMut[u64](reportPhys, 512)
+
+    if step == 1 {
+        // Stage 3: PMM + 4-level VM + real static ELF64 loader
+        core0.coreId    = 0
+        core0.hasSerial = true
+        core0.activeIdx = 0xff
+        core0.hhdmBase  = hhdmBase
+        core0.serial    = uart.Uart16550.initCom1()
+        core0.serial.writeStr("[host-test] Stage 3 starting\\n")
+
+        core1.coreId    = 1
+        core1.hasSerial = false
+        core1.activeIdx = 0xff
+        core1.hhdmBase  = hhdmBase
+
+        let halfLen = (USABLE_LEN / 2) & pmm.PAGE_MASK
+        core0.pool = pmm.FramePool.init(USABLE_BASE, USABLE_BASE + halfLen)
+        core1.pool = pmm.FramePool.init(USABLE_BASE + halfLen, USABLE_BASE + USABLE_LEN)
+
+        // Populate higher-half kernel PML4 entries 256..511 with sentinels
+        let kPml4 = pm.sliceMut[u64](KERNEL_CR3_PHYS, 512)
+        for i in 256..512 {
+            kPml4[i] = 0x0000_cafe_0000_0003 + u64(i) * pmm.PAGE_SIZE
+        }
+
+        // PMM allocZeroed / freeFrame / freelist reuse + re-zeroing
+        let f1 = match core0.pool.allocZeroed(pm) {
+            Some(f) { f }
+            None { return 101 }
+        }
+        let f1Words = pm.sliceMut[u64](f1, 512)
+        for i in 0..512 {
+            f1Words[i] = 0xdead_beef_0000_0000 + u64(i)
+        }
+        core0.pool.freeFrame(pm, f1)
+        if core0.pool.freeCount != 1 { return 102 }
+
+        let f2 = match core0.pool.allocZeroed(pm) {
+            Some(f) { f }
+            None { return 103 }
+        }
+        if f2 != f1 || core0.pool.freeCount != 0 { return 104 }
+        let f2Words = pm.sliceMut[u64](f2, 512)
+        for i in 0..512 {
+            if f2Words[i] != 0 { return 105 }
+        }
+        core0.pool.freeFrame(pm, f2)
+
+        // PMM allocContiguousZeroed
+        let c0 = match core0.pool.allocContiguousZeroed(pm, 4) {
+            Some(f) { f }
+            None { return 106 }
+        }
+        for p in 0..4 {
+            let cw = pm.sliceMut[u64](c0 + u64(p) * pmm.PAGE_SIZE, 512)
+            for i in 0..512 {
+                if cw[i] != 0 { return 107 }
+            }
+        }
+
+        // VM higher-half safety check
+        match vm.mapUserPage(mut &core0.pool, pm, KERNEL_CR3_PHYS, 0xffff_8000_0000_0000, c0, vm.PTE_WRITABLE) {
+            Ok(_)  { return 108 }
+            Err(_) {}
+        }
+
+        // Load real compiled lexell_ring_worker.elf
+        let modBytes = arch.bootModuleSlice(elfVaddr, elfSize)
+        let loaded = match elf.loadStaticElf(mut &core0.pool, pm, KERNEL_CR3_PHYS, modBytes, "lexell_ring_worker") {
+            Ok(l)  { l }
+            Err(_) { return 109 }
+        }
+
+        if (loaded.initialRsp & 0xf) != 0 { return 110 }
+
+        // Verify higher-half entries copied into user PML4, and no PTE_USER on higher half
+        let uPml4 = pm.sliceMut[u64](loaded.cr3, 512)
+        for i in 256..512 {
+            if uPml4[i] != kPml4[i] { return 111 }
+        }
+        match vm.lookupUserPage(pm, loaded.cr3, 0xffff_8000_0000_0000) {
+            Some(_) { return 112 }
+            None {}
+        }
+
+        let entryPhys = match vm.lookupUserPage(pm, loaded.cr3, loaded.entryRip & pmm.PAGE_MASK) {
+            Some(p) { p }
+            None    { return 113 }
+        }
+
+        rep[REPORT_CR3]         = loaded.cr3
+        rep[REPORT_ENTRY_RIP]   = loaded.entryRip
+        rep[REPORT_INITIAL_RSP] = loaded.initialRsp
+        rep[REPORT_INITIAL_BRK] = loaded.initialBrk
+        rep[REPORT_ENTRY_PHYS]  = entryPhys
+
+        // Verify spawnLoadedElf initializes TCB slot 0 properly
+        sched.spawnLoadedElf(core0, 0, loaded)
+        if core0.tcbs[0].regs.rip != loaded.entryRip { return 114 }
+        if core0.tcbs[0].regs.rsp != loaded.initialRsp { return 115 }
+        if core0.tcbs[0].regs.cr3 != loaded.cr3 { return 116 }
+        if core0.tcbs[0].regs.rflags != 0x0202 { return 117 }
+        match core0.popReady() {
+            Some(slot) { if slot != 0 { return 118 } }
+            None       { return 119 }
+        }
+
+        rep[REPORT_STAGE_DONE] = 3
+        return 0
+    }
+
+    if step == 2 {
+        // Stage 4a: VirtIO-Blk queue setup & 4 KiB read submission
+        let p0 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 201 } }
+        let p1 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 202 } }
+        initQueueDescriptors(pm, p0)
+
+        core0.blkQueue = virtio_blk.CoreBlkQueue.fromHandoff(p0, p1, db0Va, 0)
+        core0.tcbs[3].state = tcb.TaskState.Waiting
+        core0.tcbs[3].cont  = tcb.SyscallCont.WaitVirtioBlk{physDst: STAGE4_DATA_PHYS, len: 4096}
+
+        let waiter = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 3, byteLen: 4096}
+        if !core0.blkQueue.trySubmit4k(pm, false, 17, STAGE4_DATA_PHYS, waiter) {
+            return 203
+        }
+        if !core0.blkQueue.pendingDoorbell { return 204 }
+        if core0.blkQueue.availIdx != 1 { return 205 }
+        if core0.blkQueue.freeSlotMask != 0xffff_fffe { return 206 }
+
+        core0.blkQueue.flushDoorbellIfNeeded()
+        if core0.blkQueue.pendingDoorbell { return 207 }
+
+        rep[REPORT_VQ0_P0] = p0
+        rep[REPORT_VQ0_P1] = p1
+        return 0
+    }
+
+    if step == 3 {
+        // Stage 4b: VirtIO-Blk completion wakes TCB 3 onto readyRing with rax == 4096
+        sched.completeVirtioUsedRing(core0, r01, pm)
+
+        if core0.blkQueue.lastUsedIdx != 1 { return 301 }
+        if core0.blkQueue.freeSlotMask != 0xffff_ffff { return 302 }
+        if core0.tcbs[3].regs.rax != 4096 { return 303 }
+        match core0.tcbs[3].cont {
+            tcb.SyscallCont.None {}
+            else { return 304 }
+        }
+        match core0.popReady() {
+            Some(s) { if s != 3 { return 305 } }
+            None    { return 306 }
+        }
+        rep[REPORT_STAGE_DONE] = 4
+        return 0
+    }
+
+    if step == 4 {
+        // Stage 5a: LexRing SQ/CQ + 2 MiB DMA arena setup & SQ LXL_OP_BLK_READ_4K submission
+        let packedPipe0: u32 = (u32(1) << 16) | 0
+        match pipe.CorePipe.create(mut &core0.pool, pm, 1) {
+            Ok(p0) {
+                core0.pipes[0] = p0
+                core0.defaultPipeHandle = packedPipe0
+            }
+            Err(_) { return 401 }
+        }
+
+        let q1P0 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 402 } }
+        let q1P1 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 403 } }
+        initQueueDescriptors(pm, q1P0)
+        core1.blkQueue = virtio_blk.CoreBlkQueue.fromHandoff(q1P0, q1P1, db1Va, 1)
+        core1.defaultPipeHandle = packedPipe0
+
+        let workerCr3 = match vm.newUserPml4(mut &core1.pool, pm, KERNEL_CR3_PHYS) {
+            Ok(c)  { c }
+            Err(_) { return 404 }
+        }
+        let attached = match lexring.setupRingsForTask(mut &core1.pool, pm, workerCr3, 0, packedPipe0) {
+            Ok(a)  { a }
+            Err(_) { return 405 }
+        }
+        core1.nativeRing = attached
+
+        // Verify page mappings for ring pages & end of 2 MiB arena
+        match vm.lookupUserPage(pm, workerCr3, lexring.USER_RING_VADDR + 0x0000) {
+            Some(p) { if p != attached.ctrlPhys { return 406 } }
+            None    { return 407 }
+        }
+        match vm.lookupUserPage(pm, workerCr3, lexring.USER_RING_VADDR + 0x1000) {
+            Some(p) { if p != attached.sqPhys { return 408 } }
+            None    { return 409 }
+        }
+        match vm.lookupUserPage(pm, workerCr3, lexring.USER_RING_VADDR + 0x2000) {
+            Some(p) { if p != attached.cqPhys { return 410 } }
+            None    { return 411 }
+        }
+        match vm.lookupUserPage(pm, workerCr3, lexring.USER_ARENA_VADDR + 511 * pmm.PAGE_SIZE) {
+            Some(p) { if p != attached.arenaPhysBase + 511 * pmm.PAGE_SIZE { return 412 } }
+            None    { return 413 }
+        }
+
+        let ctrl = pm.sliceMut[lexring.RingCtrlPage](attached.ctrlPhys, 1)
+        if ctrl[0].defaultPipeHandle != packedPipe0 { return 414 }
+
+        // Push LXL_OP_BLK_READ_4K into SqEntry[0]
+        let sq = pm.sliceMut[lexring.SqEntry](attached.sqPhys, lexring.SQ_RING_SIZE)
+        sq[0] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_BLK_READ_4K,
+            handleIdx: 0,
+            arenaOffset: 4096,
+            byteLen: 4096,
+            sectorOrArg: 42,
+            coroPtr: 0x1234_5678_9abc_def0,
+            pad: [0; 32]
+        }
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
+
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+        if ctrl[0].sqHead != 1 { return 415 }
+        if core1.blkQueue.availIdx != 1 { return 416 }
+
+        rep[REPORT_VQ1_P0]     = q1P0
+        rep[REPORT_VQ1_P1]     = q1P1
+        rep[REPORT_CTRL_PHYS]  = attached.ctrlPhys
+        rep[REPORT_SQ_PHYS]    = attached.sqPhys
+        rep[REPORT_CQ_PHYS]    = attached.cqPhys
+        rep[REPORT_ARENA_PHYS] = attached.arenaPhysBase
+        return 0
+    }
+
+    if step == 5 {
+        // Stage 5b: VirtIO completion on Core 1 posts CqEntry[0] and wakes parked native worker
+        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core1.nativeRing.ctrlPhys, 1)
+        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
+
+        sched.completeVirtioUsedRing(core1, r10, pm)
+
+        if ctrl[0].cqTail != 1 { return 501 }
+        if ctrl[0].needWakeup != 0 { return 502 }
+
+        let cq = pm.sliceMut[lexring.CqEntry](core1.nativeRing.cqPhys, lexring.CQ_RING_SIZE)
+        if cq[0].coroPtr != 0x1234_5678_9abc_def0 { return 503 }
+        if cq[0].result != 4096 { return 504 }
+
+        match core1.popReady() {
+            Some(s) { if s != 0 { return 505 } }
+            None    { return 506 }
+        }
+        rep[REPORT_STAGE_DONE] = 5
+        return 0
+    }
+
+    if step == 6 {
+        // Stage 6: Cross-core pipe direct rendezvous + buffered drain + backpressure + -EPIPE + EOF
+        let packedPipe0 = core1.defaultPipeHandle
+        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core1.nativeRing.ctrlPhys, 1)
+        let sq   = pm.sliceMut[lexring.SqEntry](core1.nativeRing.sqPhys, lexring.SQ_RING_SIZE)
+        let cq   = pm.sliceMut[lexring.CqEntry](core1.nativeRing.cqPhys, lexring.CQ_RING_SIZE)
+
+        // Test putI32LE / getI32LE boundary values first
+        var tmpBuf: [8]byte = [0; 8]
+        if !checkI32RoundTrip(mut &tmpBuf, -1) { return 600 }
+        if !checkI32RoundTrip(mut &tmpBuf, -11) { return 601 }
+        if !checkI32RoundTrip(mut &tmpBuf, -32) { return 602 }
+        if !checkI32RoundTrip(mut &tmpBuf, -2147483648) { return 603 }
+        if !checkI32RoundTrip(mut &tmpBuf, 0) { return 604 }
+        if !checkI32RoundTrip(mut &tmpBuf, 2147483647) { return 605 }
+
+        // 6a. Direct rendezvous: park Core 0 POSIX reader on Pipe 0
+        match core0.pipes[0].posixRead(pm, r01, 2, POSIX_READER_PHYS, 4096) {
+            pipe.PipeReadResult.ParkCaller {}
+            pipe.PipeReadResult.ImmediateBytes(_) { return 606 }
+        }
+
+        // Core 1 writes 4096 bytes of patterned data into its DMA arena at offset 8192
+        let srcBuf = pm.sliceMut[byte](core1.nativeRing.arenaPhysBase + 8192, 4096)
+        for i in 0..4096 {
+            srcBuf[i] = byte((i * 13 + 7) & 0xff)
+        }
+
+        var sqT = ctrl[0].sqTail
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_PIPE_WRITE,
+            handleIdx: packedPipe0,
+            arenaOffset: 8192,
+            byteLen: 4096,
+            sectorOrArg: 0,
+            coroPtr: 0xfeed_0001,
+            pad: [0; 32]
+        }
+        sqT = sqT +% 1
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+
+        // Core 0 pops OP_PIPE_WRITE from r10 -> direct rendezvous into POSIX_READER_PHYS
+        let wMsg = match r10.tryPop() { Some(m) { m } None { return 607 } }
+        if wMsg.opcode != ring.OP_PIPE_WRITE { return 608 }
+        let wCmd = wMsg.decodePipeWrite()
+        var wokenBytes: u32 = 0
+        match core0.pipes[0].onRemoteWrite(pm, r01, wMsg.senderCore, wCmd, mut &wokenBytes) {
+            Some(tid) { if tid != 2 || wokenBytes != 4096 { return 609 } }
+            None      { return 610 }
+        }
+
+        // Verify direct-copied bytes in Core 0's POSIX_READER_PHYS
+        let dstBuf = pm.sliceMut[byte](POSIX_READER_PHYS, 4096)
+        for i in 0..4096 {
+            if dstBuf[i] != byte((i * 13 + 7) & 0xff) { return 611 }
+        }
+
+        // Core 1 pops OP_PIPE_ACK(0xfeed_0001, 4096) from r01
+        let ack1 = match r01.tryPop() { Some(m) { m } None { return 612 } }
+        if ack1.opcode != ring.OP_PIPE_ACK { return 613 }
+        if ring.getU64LE(&ack1.payload, 0) != 0xfeed_0001 { return 614 }
+        if ring.getI32LE(&ack1.payload, 8) != 4096 { return 615 }
+        let _cq1 = lexring.postNativeCq(&core1.nativeRing, pm, 0xfeed_0001, 4096)
+
+        // 6b. Buffered write + posixRead drain
+        let srcBuf2 = pm.sliceMut[byte](core1.nativeRing.arenaPhysBase + 12288, 4096)
+        for i in 0..4096 {
+            srcBuf2[i] = byte((i * 29 + 3) & 0xff)
+        }
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_PIPE_WRITE,
+            handleIdx: packedPipe0,
+            arenaOffset: 12288,
+            byteLen: 4096,
+            sectorOrArg: 0,
+            coroPtr: 0xfeed_0002,
+            pad: [0; 32]
+        }
+        sqT = sqT +% 1
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+
+        let wMsg2 = match r10.tryPop() { Some(m) { m } None { return 616 } }
+        var woken2: u32 = 0
+        match core0.pipes[0].onRemoteWrite(pm, r01, wMsg2.senderCore, wMsg2.decodePipeWrite(), mut &woken2) {
+            Some(_) { return 617 }
+            None    {}
+        }
+        let ack2 = match r01.tryPop() { Some(m) { m } None { return 618 } }
+        if ring.getI32LE(&ack2.payload, 8) != 4096 { return 619 }
+
+        match core0.pipes[0].posixRead(pm, r01, 2, POSIX_READER_PHYS, 4096) {
+            pipe.PipeReadResult.ImmediateBytes(got) { if got != 4096 { return 620 } }
+            pipe.PipeReadResult.ParkCaller          { return 621 }
+        }
+        for i in 0..4096 {
+            if dstBuf[i] != byte((i * 29 + 3) & 0xff) { return 622 }
+        }
+
+        // 6c. Backpressure: fill 64 KiB pipe buffer (16 * 4096), then send 17th write (parks!)
+        for k in 0..16 {
+            let off = u32((k + 4) * 4096)
+            let fillSlice = pm.sliceMut[byte](core1.nativeRing.arenaPhysBase + u64(off), 4096)
+            fillSlice[0] = byte(k + 1)
+            sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+                opcode: lexring.LXL_OP_PIPE_WRITE,
+                handleIdx: packedPipe0,
+                arenaOffset: off,
+                byteLen: 4096,
+                sectorOrArg: 0,
+                coroPtr: 0xbeef_0000 + u64(k),
+                pad: [0; 32]
+            }
+            sqT = sqT +% 1
+            arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
+            lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+
+            let wm = match r10.tryPop() { Some(m) { m } None { return 623 } }
+            var wb: u32 = 0
+            let _wake = core0.pipes[0].onRemoteWrite(pm, r01, wm.senderCore, wm.decodePipeWrite(), mut &wb)
+            let ak = match r01.tryPop() { Some(m) { m } None { return 624 } }
+            if ring.getI32LE(&ak.payload, 8) != 4096 { return 625 }
+        }
+        if core0.pipes[0].freeSpace() != 0 { return 626 }
+
+        // 17th write -> must park without ack
+        let parkSlice = pm.sliceMut[byte](core1.nativeRing.arenaPhysBase + 20 * 4096, 4096)
+        parkSlice[0] = 0x77
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_PIPE_WRITE,
+            handleIdx: packedPipe0,
+            arenaOffset: 20 * 4096,
+            byteLen: 4096,
+            sectorOrArg: 0,
+            coroPtr: 0xbeef_0010,
+            pad: [0; 32]
+        }
+        sqT = sqT +% 1
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+
+        let wm17 = match r10.tryPop() { Some(m) { m } None { return 627 } }
+        var wb17: u32 = 0
+        let _wake17 = core0.pipes[0].onRemoteWrite(pm, r01, wm17.senderCore, wm17.decodePipeWrite(), mut &wb17)
+        match r01.tryPop() {
+            Some(_) { return 628 }
+            None    {}
+        }
+
+        // Core 0 reads 4096 -> frees space -> drainParkedWriters finishes 17th write & sends ack!
+        match core0.pipes[0].posixRead(pm, r01, 2, POSIX_READER_PHYS, 4096) {
+            pipe.PipeReadResult.ImmediateBytes(g) { if g != 4096 || dstBuf[0] != 1 { return 629 } }
+            pipe.PipeReadResult.ParkCaller        { return 630 }
+        }
+        let ak17 = match r01.tryPop() { Some(m) { m } None { return 631 } }
+        if ring.getU64LE(&ak17.payload, 0) != 0xbeef_0010 { return 632 }
+        if ring.getI32LE(&ak17.payload, 8) != 4096 { return 633 }
+
+        // Drain remaining 16 * 4096 bytes from pipe
+        for k in 1..17 {
+            match core0.pipes[0].posixRead(pm, r01, 2, POSIX_READER_PHYS, 4096) {
+                pipe.PipeReadResult.ImmediateBytes(g) {
+                    if g != 4096 { return 634 }
+                    let expectedByte: byte = if k == 16 { 0x77 } else { byte(k + 1) }
+                    if dstBuf[0] != expectedByte { return 635 }
+                }
+                pipe.PipeReadResult.ParkCaller { return 636 }
+            }
+        }
+        if core0.pipes[0].bufferedBytes() != 0 { return 637 }
+
+        // 6d. Invalid generation -> negative -32 (-EPIPE) round-trip through putI32LE/getI32LE
+        let badHandle: u32 = (u32(99) << 16) | 0
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_PIPE_WRITE,
+            handleIdx: badHandle,
+            arenaOffset: 8192,
+            byteLen: 64,
+            sectorOrArg: 0,
+            coroPtr: 0xbad_0001,
+            pad: [0; 32]
+        }
+        sqT = sqT +% 1
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+
+        let badMsg = match r10.tryPop() { Some(m) { m } None { return 638 } }
+        var wbBad: u32 = 0
+        let _wakeBad = core0.pipes[0].onRemoteWrite(pm, r01, badMsg.senderCore, badMsg.decodePipeWrite(), mut &wbBad)
+        let badAck = match r01.tryPop() { Some(m) { m } None { return 639 } }
+        if badAck.opcode != ring.OP_PIPE_ACK { return 640 }
+        let badRes = ring.getI32LE(&badAck.payload, 8)
+        if badRes != -32 { return 641 }
+
+        let _cqBad = lexring.postNativeCq(&core1.nativeRing, pm, ring.getU64LE(&badAck.payload, 0), badRes)
+        let badCqIdx = int(ctrl[0].cqTail -% 1) & lexring.CQ_RING_MASK
+        if cq[badCqIdx].coroPtr != 0xbad_0001 || cq[badCqIdx].result != -32 { return 642 }
+
+        // 6e. EOF via LXL_OP_PIPE_CLOSE -> OP_PIPE_EOF -> onRemoteCloseWrite wakes parked reader
+        match core0.pipes[0].posixRead(pm, r01, 4, POSIX_READER_PHYS, 4096) {
+            pipe.PipeReadResult.ParkCaller {}
+            pipe.PipeReadResult.ImmediateBytes(_) { return 643 }
+        }
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_PIPE_CLOSE,
+            handleIdx: packedPipe0,
+            arenaOffset: 0,
+            byteLen: 0,
+            sectorOrArg: 0,
+            coroPtr: 0xfeed_0099,
+            pad: [0; 32]
+        }
+        sqT = sqT +% 1
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+
+        let eofMsg = match r10.tryPop() { Some(m) { m } None { return 644 } }
+        if eofMsg.opcode != ring.OP_PIPE_EOF { return 645 }
+        match core0.pipes[0].onRemoteCloseWrite() {
+            Some(tid) { if tid != 4 { return 646 } }
+            None      { return 647 }
+        }
+        match core0.pipes[0].posixRead(pm, r01, 4, POSIX_READER_PHYS, 4096) {
+            pipe.PipeReadResult.ImmediateBytes(g) { if g != 0 { return 648 } }
+            pipe.PipeReadResult.ParkCaller        { return 649 }
+        }
+
+        rep[REPORT_STAGE_DONE] = 6
+        return 0
+    }
+
+    if step == 7 {
+        // Trigger a checked bounds trap to verify rt_kernel_panic fires cleanly
+        var tiny: [4]byte = [0; 4]
+        return i32(tiny[99])
+    }
+
+    return 999
+}
+"""
+
+HOST_C_DRIVER = """\
+#include <assert.h>
+#include <elf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define RAM_BYTES        (16u * 1024u * 1024u)
+#define REPORT_PHYS      0x00001000ULL
+#define STAGE4_DATA_PHYS 0x00004000ULL
+
+static uint8_t g_com1_lcr = 0;
+static char g_com1_buf[65536];
+static size_t g_com1_len = 0;
+
+static uint8_t host_com1_inb(uint16_t port) {
+    if (port == 0x3fd) return 0x60;
+    return 0;
+}
+
+static void host_com1_outb(uint16_t port, uint8_t val) {
+    if (port == 0x3fb) {
+        g_com1_lcr = val;
+        return;
+    }
+    if (port == 0x3f8 && (g_com1_lcr & 0x80) == 0) {
+        if (g_com1_len + 1 < sizeof(g_com1_buf)) {
+            g_com1_buf[g_com1_len++] = (char)val;
+            g_com1_buf[g_com1_len] = '\\0';
+        }
+    }
+}
+
+void syscall_entry(void) {}
+
+_Noreturn void lxl_resume_tcb(uint64_t core, uint64_t tcb) {
+    (void)core;
+    (void)tcb;
+    fprintf(stderr, "unexpected lxl_resume_tcb call in host subsystem test\\n");
+    exit(99);
+}
+
+_Noreturn void rt_kernel_panic(const uint8_t *msg, size_t len, const char *where) {
+    fprintf(stderr, "HOST KERNEL PANIC: %.*s at %s\\n", (int)len, (const char *)msg, where ? where : "?");
+    exit(98);
+}
+
+extern int32_t bspMain(
+    uint32_t step,
+    struct __CORE_TYPE__ *core0,
+    struct __CORE_TYPE__ *core1,
+    struct __RING_TYPE__ *r01,
+    struct __RING_TYPE__ *r10,
+    uint64_t hhdmBase,
+    uint64_t elfVaddr,
+    uint64_t elfSize,
+    uint64_t db0Va,
+    uint64_t db1Va,
+    uint64_t reportPhys
+);
+
+static struct __CORE_TYPE__ g_core0;
+static struct __CORE_TYPE__ g_core1;
+static struct __RING_TYPE__ g_ring0to1;
+static struct __RING_TYPE__ g_ring1to0;
+
+static uint64_t host_walk_user_page(const uint8_t *ram, uint64_t cr3, uint64_t va, uint64_t *out_pte) {
+    uint64_t pml4_idx = (va >> 39) & 511u;
+    uint64_t pdpt_idx = (va >> 30) & 511u;
+    uint64_t pd_idx   = (va >> 21) & 511u;
+    uint64_t pt_idx   = (va >> 12) & 511u;
+    assert(pml4_idx < 256u);
+
+    const uint64_t *pml4 = (const uint64_t *)(ram + cr3);
+    uint64_t e4 = pml4[pml4_idx];
+    assert((e4 & 1u) && (e4 & 4u));
+
+    const uint64_t *pdpt = (const uint64_t *)(ram + (e4 & 0x000ffffffffff000ULL));
+    uint64_t e3 = pdpt[pdpt_idx];
+    assert((e3 & 1u) && (e3 & 4u));
+
+    const uint64_t *pd = (const uint64_t *)(ram + (e3 & 0x000ffffffffff000ULL));
+    uint64_t e2 = pd[pd_idx];
+    assert((e2 & 1u) && (e2 & 4u));
+
+    const uint64_t *pt = (const uint64_t *)(ram + (e2 & 0x000ffffffffff000ULL));
+    uint64_t e1 = pt[pt_idx];
+    assert((e1 & 1u) && (e1 & 4u));
+    if (out_pte) *out_pte = e1;
+    return e1 & 0x000ffffffffff000ULL;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    FILE *fp = fopen(argv[1], "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long elf_len_l = ftell(fp);
+    assert(elf_len_l > 64);
+    rewind(fp);
+    size_t elf_len = (size_t)elf_len_l;
+    uint8_t *elf_bytes = (uint8_t *)malloc(elf_len);
+    assert(elf_bytes != NULL);
+    assert(fread(elf_bytes, 1, elf_len, fp) == elf_len);
+    fclose(fp);
+
+    uint8_t *ram = (uint8_t *)mmap(NULL, RAM_BYTES, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(ram != MAP_FAILED);
+    uint64_t hhdm = (uint64_t)(uintptr_t)ram;
+
+    volatile uint16_t db0 = 0xffffu;
+    volatile uint16_t db1 = 0xffffu;
+    uint64_t *rep = (uint64_t *)(ram + REPORT_PHYS);
+
+    memset(&g_core0, 0, sizeof(g_core0));
+    memset(&g_core1, 0, sizeof(g_core1));
+    memset(&g_ring0to1, 0, sizeof(g_ring0to1));
+    memset(&g_ring1to0, 0, sizeof(g_ring1to0));
+
+    /* ---- Step 1: Stage 3 (PMM + 4-level VM + real ELF64 loader) ---- */
+    int32_t rc = bspMain(1, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                         hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                         (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 1 failed rc=%d\\n", rc); return 1; }
+    assert(rep[13] == 3);
+    assert(strstr(g_com1_buf, "[host-test] Stage 3 starting") != NULL);
+
+    uint64_t user_cr3   = rep[0];
+    uint64_t entry_rip  = rep[1];
+    uint64_t init_rsp   = rep[2];
+    uint64_t init_brk   = rep[3];
+    uint64_t entry_phys = rep[4];
+
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf_bytes;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf_bytes + eh->e_phoff);
+    uint64_t base_bias = (eh->e_type == ET_DYN && eh->e_entry < 0x400000ULL) ? 0x400000ULL : 0ULL;
+    assert(entry_rip == eh->e_entry + base_bias);
+    assert((init_rsp & 0xfULL) == 0);
+    assert((init_brk & 0xfffULL) == 0 && init_brk > entry_rip);
+
+    /* Independently walk page table for entryRip & verify code bytes match ELF file */
+    uint64_t entry_pte = 0;
+    uint64_t walked_entry_phys = host_walk_user_page(ram, user_cr3, entry_rip & ~0xfffULL, &entry_pte);
+    assert(walked_entry_phys == entry_phys);
+    assert((entry_pte & (1ULL << 63)) == 0); /* Executable page: NX == 0 */
+
+    int found_entry_seg = 0;
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        uint64_t seg_va = ph[i].p_vaddr + base_bias;
+        if (entry_rip >= seg_va && entry_rip + 16 <= seg_va + ph[i].p_filesz) {
+            uint64_t foff = ph[i].p_offset + (entry_rip - seg_va);
+            assert(memcmp(ram + walked_entry_phys + (entry_rip & 0xfffULL),
+                          elf_bytes + foff, 16) == 0);
+            found_entry_seg = 1;
+        }
+    }
+    assert(found_entry_seg == 1);
+
+    /* Independently inspect mapped stack top page for argc/argv/auxv */
+    uint64_t stack_pte = 0;
+    uint64_t stack_top_phys = host_walk_user_page(ram, user_cr3, init_rsp & ~0xfffULL, &stack_pte);
+    assert((stack_pte & 2ULL) != 0 && (stack_pte & (1ULL << 63)) != 0); /* RW + NX */
+
+    const uint64_t *sp = (const uint64_t *)(ram + stack_top_phys + (init_rsp & 0xfffULL));
+    assert(sp[0] == 1); /* argc == 1 */
+    uint64_t argv0_va = sp[1];
+    uint64_t argv0_phys = host_walk_user_page(ram, user_cr3, argv0_va & ~0xfffULL, NULL);
+    assert(strcmp((const char *)(ram + argv0_phys + (argv0_va & 0xfffULL)), "lexell_ring_worker") == 0);
+    assert(sp[2] == 0); /* argv[1] == NULL */
+    assert(sp[3] == 0); /* envp[0] == NULL */
+
+    assert(sp[4] == AT_PAGESZ && sp[5] == 4096);
+    assert(sp[6] == AT_PHDR   && sp[7] != 0);
+    assert(sp[8] == AT_PHENT  && sp[9] == eh->e_phentsize);
+    assert(sp[10] == AT_PHNUM && sp[11] == eh->e_phnum);
+    assert(sp[12] == AT_ENTRY && sp[13] == entry_rip);
+    assert(sp[14] == AT_RANDOM && sp[15] >= (init_rsp & ~0xfffULL) && sp[15] < ((init_rsp & ~0xfffULL) + 4096));
+    assert(sp[16] == AT_NULL  && sp[17] == 0);
+    printf("PASS Stage 3: PMM + 4-level VM + real ELF64 loader (entry=0x%llx, rsp=0x%llx, phnum=%u)\\n",
+           (unsigned long long)entry_rip, (unsigned long long)init_rsp, eh->e_phnum);
+
+    /* ---- Step 2 & 3: Stage 4 (VirtIO-Blk submit + device completion + TCB wake) ---- */
+    rc = bspMain(2, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 2 failed rc=%d\\n", rc); return 1; }
+    assert(db0 == 0);
+
+    uint64_t vq0_p0 = rep[5];
+    uint64_t vq0_p1 = rep[6];
+    const uint16_t *avail_hdr0  = (const uint16_t *)(ram + vq0_p0 + 2048);
+    const uint16_t *avail_ring0 = (const uint16_t *)(ram + vq0_p0 + 2052);
+    assert(avail_hdr0[1] == 1);
+    assert(avail_ring0[0] == 0);
+    assert(*(const uint8_t *)(ram + vq0_p0 + 3072) == 0xff);
+
+    /* Simulate device DMA + used ring completion */
+    uint8_t *s4_buf = ram + STAGE4_DATA_PHYS;
+    for (size_t i = 0; i < 4096; i++) s4_buf[i] = (uint8_t)(0x5a ^ (i & 0xff));
+    *(uint8_t *)(ram + vq0_p0 + 3072) = 0; /* VIRTIO_BLK_S_OK */
+    uint32_t *used_ring0 = (uint32_t *)(ram + vq0_p1 + 4);
+    used_ring0[0] = 0;    /* id = slot 0 * 3 */
+    used_ring0[1] = 4096; /* len */
+    *(volatile uint16_t *)(ram + vq0_p1 + 2) = 1; /* used->idx = 1 */
+
+    rc = bspMain(3, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 3 failed rc=%d\\n", rc); return 1; }
+    assert(rep[13] == 4);
+    printf("PASS Stage 4: VirtIO-Blk queue submission, doorbell, used-ring completion & TCB wake\\n");
+
+    /* ---- Step 4 & 5: Stage 5 (LexRing SQ/CQ + 2 MiB DMA arena) ---- */
+    rc = bspMain(4, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 4 failed rc=%d\\n", rc); return 1; }
+    assert(db1 == 1);
+
+    uint64_t vq1_p0     = rep[7];
+    uint64_t vq1_p1     = rep[8];
+    uint64_t cq_phys    = rep[11];
+    uint64_t arena_phys = rep[12];
+    const struct { uint64_t addr; uint32_t len; uint16_t flags; uint16_t next; } *d1 =
+        (const void *)(ram + vq1_p0);
+    assert(d1[1].addr == arena_phys + 4096ULL);
+    assert(d1[1].len == 4096U);
+
+    /* Simulate VirtIO completion for Core 1's LexRing read */
+    *(uint8_t *)(ram + vq1_p0 + 3072) = 0;
+    uint32_t *used_ring1 = (uint32_t *)(ram + vq1_p1 + 4);
+    used_ring1[0] = 0;
+    used_ring1[1] = 4096;
+    *(volatile uint16_t *)(ram + vq1_p1 + 2) = 1;
+
+    rc = bspMain(5, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 5 failed rc=%d\\n", rc); return 1; }
+    assert(rep[13] == 5);
+
+    const struct { uint64_t coroPtr; int32_t result; uint32_t flags; } *cqe =
+        (const void *)(ram + cq_phys);
+    assert(cqe[0].coroPtr == 0x123456789abcdef0ULL);
+    assert(cqe[0].result == 4096);
+    printf("PASS Stage 5: LexRing SQ/CQ + 2 MiB DMA arena + VirtIO->CQ completion & worker wake\\n");
+
+    /* ---- Step 6: Stage 6 (Cross-core POSIX pipe + rendezvous + backpressure + -EPIPE + EOF) ---- */
+    rc = bspMain(6, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 6 failed rc=%d\\n", rc); return 1; }
+    assert(rep[13] == 6);
+    printf("PASS Stage 6: Cross-core pipe rendezvous, 64 KiB ring, backpressure, -EPIPE(-32) & EOF\\n");
+
+    /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
+    fflush(stdout);
+    fflush(stderr);
+    int pipefd[2];
+    assert(pipe(pipefd) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        bspMain(7, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+        _exit(0);
+    }
+    close(pipefd[1]);
+    char pbuf[512];
+    ssize_t pn = read(pipefd[0], pbuf, sizeof(pbuf) - 1);
+    close(pipefd[0]);
+    pbuf[pn > 0 ? pn : 0] = '\\0';
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 98);
+    assert(strstr(pbuf, "HOST KERNEL PANIC: index out of range") != NULL);
+    printf("PASS Panic trap: rt_kernel_panic caught bounds trap cleanly (exit=98)\\n");
+
+    munmap(ram, RAM_BYTES);
+    free(elf_bytes);
+    return 0;
+}
+"""
+
+
+def find_one(pattern: str, text: str, label: str) -> str:
+    matches = sorted(set(re.findall(pattern, text)))
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected 1 match for {label} ({pattern}), got {matches}")
+    return matches[0]
+
+
+def patch_port_io(c_src: str) -> str:
+    inb_pat = re.compile(
+        r"static inline uint8_t lxl_inb\(uint16_t port\)\s*\{[^}]*\}",
+        re.MULTILINE,
+    )
+    outb_pat = re.compile(
+        r"static inline void lxl_outb\(uint16_t port, uint8_t val\)\s*\{[^}]*\}",
+        re.MULTILINE,
+    )
+    c_src, n_in = inb_pat.subn(
+        "static uint8_t host_com1_inb(uint16_t port);\n"
+        "static inline uint8_t lxl_inb(uint16_t port) { return host_com1_inb(port); }",
+        c_src,
+    )
+    c_src, n_out = outb_pat.subn(
+        "static void host_com1_outb(uint16_t port, uint8_t val);\n"
+        "static inline void lxl_outb(uint16_t port, uint8_t val) { host_com1_outb(port, val); }",
+        c_src,
+    )
+    if n_in != 1 or n_out != 1:
+        raise RuntimeError(f"Expected 1 lxl_inb and 1 lxl_outb replacement, got {n_in}, {n_out}")
+    return c_src
+
+
+def main() -> int:
+    if not LXLC.exists():
+        print(f"FAIL: compiler not found at {LXLC}", file=sys.stderr)
+        return 1
+
+    lib_dir = KERNEL_POC / "lib"
+    env = os.environ.copy()
+    env.setdefault("LXL_LIB", str(REPO_ROOT / "lexell" / "lib"))
+
+    with tempfile.TemporaryDirectory(prefix="lxl-subsys-test-") as tmp:
+        tmpdir = Path(tmp)
+
+        # 1. Compile userspace/lexell_ring_worker.c to freestanding static ELF64
+        worker_elf = tmpdir / "lexell_ring_worker.elf"
+        w_res = subprocess.run(
+            [
+                CC, "-nostdlib", "-static", "-O2", "-fno-pie", "-no-pie",
+                str(KERNEL_POC / "userspace" / "lexell_ring_worker.c"),
+                "-o", str(worker_elf),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if w_res.returncode != 0:
+            print(f"FAIL: compiling lexell_ring_worker.c:\n{w_res.stderr}", file=sys.stderr)
+            return 1
+
+        # 2. Copy kernel/*.lxl + write subsys_tests.lxl and emit freestanding C
+        for src in (KERNEL_POC / "kernel").glob("*.lxl"):
+            shutil.copy2(src, tmpdir / src.name)
+        test_lxl = tmpdir / "subsys_tests.lxl"
+        test_lxl.write_text(SUBSYS_TESTS_LXL)
+
+        emit = subprocess.run(
+            [str(LXLC), str(test_lxl), "--kernel", "--emit-c", "-L", str(lib_dir)],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        if emit.returncode != 0:
+            print(f"FAIL: lxlc failed:\n{emit.stderr}", file=sys.stderr)
+            return 1
+
+        c_src = patch_port_io(emit.stdout)
+        core_type = find_one(r"\bstruct\s+(S\d+_tcb_CoreLocal)\b", c_src, "CoreLocal")
+        ring_type = find_one(r"\bstruct\s+(S\d+_ring_SpscRing)\b", c_src, "SpscRing")
+
+        driver = (
+            HOST_C_DRIVER
+            .replace("__CORE_TYPE__", core_type)
+            .replace("__RING_TYPE__", ring_type)
+        )
+
+        combined_c = tmpdir / "subsys_host.c"
+        combined_c.write_text(c_src + "\n" + driver)
+
+        host_bin = tmpdir / "subsys_host"
+        cc_res = subprocess.run(
+            [CC, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Wno-unused-function",
+             str(combined_c), "-o", str(host_bin)],
+            capture_output=True, text=True, check=False,
+        )
+        if cc_res.returncode != 0:
+            print(f"FAIL: host C compilation failed:\n{cc_res.stderr}", file=sys.stderr)
+            return 1
+
+        # 3. Execute host integration test binary
+        run_res = subprocess.run([str(host_bin), str(worker_elf)], check=False)
+        return run_res.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

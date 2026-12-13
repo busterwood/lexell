@@ -1,0 +1,238 @@
+// kernel/elf.lxl -- Static musl-libc ELF64 loader + System V AMD64 auxv stack builder
+import "arch"
+import "./pmm"
+import "./vm"
+
+const ELF_MAGIC: u32    = 0x464c_457f
+const ELFCLASS64: byte  = 2
+const ELFDATA2LSB: byte = 1
+const ET_EXEC: u16      = 2
+const ET_DYN: u16       = 3
+const EM_X86_64: u16    = 62
+const PT_LOAD: u32      = 1
+
+const PF_X: u32 = 1
+const PF_W: u32 = 2
+
+const PIE_BASE: u64         = 0x0000_0000_0040_0000
+const USER_STACK_TOP: u64   = 0x0000_7fff_ffff_0000
+const USER_STACK_PAGES: int = 8
+
+const AT_NULL: u64   = 0
+const AT_PHDR: u64   = 3
+const AT_PHENT: u64  = 4
+const AT_PHNUM: u64  = 5
+const AT_PAGESZ: u64 = 6
+const AT_ENTRY: u64  = 9
+const AT_RANDOM: u64 = 25
+
+pub type LoadedElf = value record {
+    pub cr3: u64
+    pub entryRip: u64
+    pub initialRsp: u64
+    pub initialBrk: u64
+}
+
+fn readU16LE(b: &[byte], off: int): u16 {
+    return u16(b[off]) | (u16(b[off + 1]) << 8)
+}
+
+fn readU32LE(b: &[byte], off: int): u32 {
+    return u32(b[off]) | (u32(b[off + 1]) << 8) | (u32(b[off + 2]) << 16) | (u32(b[off + 3]) << 24)
+}
+
+fn readU64LE(b: &[byte], off: int): u64 {
+    let lo = u64(readU32LE(b, off))
+    let hi = u64(readU32LE(b, off + 4))
+    return lo | (hi << 32)
+}
+
+pub fn loadStaticElf(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    image: &[byte],
+    argv0: &str
+): Result[LoadedElf, &str] {
+    if len(image) < 64 {
+        return Err("ELF image shorter than 64-byte Elf64_Ehdr")
+    }
+    if readU32LE(image, 0) != ELF_MAGIC || image[4] != ELFCLASS64 || image[5] != ELFDATA2LSB {
+        return Err("invalid ELF64 little-endian magic")
+    }
+
+    let eType      = readU16LE(image, 16)
+    let eMachine   = readU16LE(image, 18)
+    let eEntry     = readU64LE(image, 24)
+    let ePhoff     = readU64LE(image, 32)
+    let ePhentsize = readU16LE(image, 54)
+    let ePhnum     = readU16LE(image, 56)
+
+    if (eType != ET_EXEC && eType != ET_DYN) || eMachine != EM_X86_64 {
+        return Err("unsupported ELF type or architecture")
+    }
+    if ePhentsize < 56 {
+        return Err("unexpected Elf64_Phdr entry size")
+    }
+
+    let baseBias: u64 = if eType == ET_DYN && eEntry < PIE_BASE { PIE_BASE } else { 0 }
+    let userCr3 = try vm.newUserPml4(pool, pm, kernelCr3)
+
+    var highestBrk: u64    = 0
+    var phdrUserVaddr: u64 = 0
+
+    for i in 0..int(ePhnum) {
+        let phOff = int(ePhoff) + i * int(ePhentsize)
+        if phOff + 56 > len(image) {
+            return Err("ELF program header table truncated")
+        }
+
+        let pType = readU32LE(image, phOff + 0)
+        if pType == PT_LOAD {
+            let pFlags  = readU32LE(image, phOff + 4)
+            let pOffset = readU64LE(image, phOff + 8)
+            let pVaddr  = readU64LE(image, phOff + 16) + baseBias
+            let pFilesz = readU64LE(image, phOff + 32)
+            let pMemsz  = readU64LE(image, phOff + 40)
+
+            if pFilesz > pMemsz || int(pOffset + pFilesz) > len(image) {
+                return Err("corrupt PT_LOAD segment bounds")
+            }
+
+            if ePhoff >= pOffset && (ePhoff + u64(ePhnum) * u64(ePhentsize)) <= (pOffset + pFilesz) {
+                phdrUserVaddr = pVaddr + (ePhoff - pOffset)
+            }
+
+            var pteFlags: u64 = 0
+            if (pFlags & PF_W) != 0 { pteFlags |= vm.PTE_WRITABLE }
+            if (pFlags & PF_X) == 0 { pteFlags |= vm.PTE_NX }
+
+            let segStartPage = pVaddr & pmm.PAGE_MASK
+            let segEndPage   = (pVaddr + pMemsz + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+
+            var pageVa = segStartPage
+            while pageVa < segEndPage {
+                match vm.lookupUserPage(pm, userCr3, pageVa) {
+                    Some(existingPhys) {
+                        let _ = try vm.mapUserPage(pool, pm, userCr3, pageVa, existingPhys, pteFlags | vm.PTE_WRITABLE)
+                    }
+                    None {
+                        let frame = match pool.allocZeroed(pm) {
+                            Some(f) { f }
+                            None    { return Err("OOM mapping ELF PT_LOAD segment") }
+                        }
+                        let _ = try vm.mapUserPage(pool, pm, userCr3, pageVa, frame, pteFlags)
+                    }
+                }
+                pageVa += pmm.PAGE_SIZE
+            }
+
+            var copied: u64 = 0
+            while copied < pFilesz {
+                let dstVa    = pVaddr + copied
+                let pageOff  = int(dstVa & 0xfff)
+                let chunkMax = int(pmm.PAGE_SIZE) - pageOff
+                let rem      = int(pFilesz - copied)
+                let chunk    = if rem < chunkMax { rem } else { chunkMax }
+
+                let physPage = match vm.lookupUserPage(pm, userCr3, dstVa & pmm.PAGE_MASK) {
+                    Some(p) { p }
+                    None    { return Err("internal page lookup failure") }
+                }
+                let dstBytes = pm.sliceMut[byte](physPage, 4096)
+                let srcStart = int(pOffset + copied)
+                for b in 0..chunk {
+                    dstBytes[pageOff + b] = image[srcStart + b]
+                }
+                copied += u64(chunk)
+            }
+
+            if segEndPage > highestBrk {
+                highestBrk = segEndPage
+            }
+        }
+    }
+
+    var topPagePhys: u64 = 0
+    let stackBottom = USER_STACK_TOP - u64(USER_STACK_PAGES) * pmm.PAGE_SIZE
+    for p in 0..USER_STACK_PAGES {
+        let frame = match pool.allocZeroed(pm) {
+            Some(f) { f }
+            None    { return Err("OOM allocating user stack") }
+        }
+        let va = stackBottom + u64(p) * pmm.PAGE_SIZE
+        let _ = try vm.mapUserPage(pool, pm, userCr3, va, frame, vm.PTE_WRITABLE | vm.PTE_NX)
+        if p == USER_STACK_PAGES - 1 {
+            topPagePhys = frame
+        }
+    }
+
+    let initialRsp = buildMuslStackTopPage(
+        pm,
+        topPagePhys,
+        USER_STACK_TOP,
+        argv0,
+        phdrUserVaddr,
+        u64(ePhentsize),
+        u64(ePhnum),
+        eEntry + baseBias
+    )
+
+    return Ok(LoadedElf{
+        cr3: userCr3,
+        entryRip: eEntry + baseBias,
+        initialRsp: initialRsp,
+        initialBrk: highestBrk
+    })
+}
+
+fn buildMuslStackTopPage(
+    pm: arch.PhysMapper,
+    topPagePhys: u64,
+    stackTopVa: u64,
+    argv0: &str,
+    phdrVa: u64,
+    phent: u64,
+    phnum: u64,
+    entryVa: u64
+): u64 {
+    let pageBaseVa = stackTopVa - pmm.PAGE_SIZE
+    let pageBytes  = pm.sliceMut[byte](topPagePhys, 4096)
+    var cursor     = 4096
+
+    cursor -= 16
+    for i in 0..16 {
+        pageBytes[cursor + i] = byte(0xa5 ^ (i * 17))
+    }
+    let randomVa = pageBaseVa + u64(cursor)
+
+    let rawArg = argv0.bytes()
+    let argLen = if len(rawArg) > 128 { 128 } else { len(rawArg) }
+    cursor -= (argLen + 1)
+    for i in 0..argLen {
+        pageBytes[cursor + i] = rawArg[i]
+    }
+    pageBytes[cursor + argLen] = 0
+    let argv0Va = pageBaseVa + u64(cursor)
+
+    cursor = cursor & ~15
+
+    let pageWords = pm.sliceMut[u64](topPagePhys, 512)
+    let wIdx      = (cursor >> 3) - 18
+    let finalRsp  = pageBaseVa + u64(wIdx << 3)
+
+    pageWords[wIdx + 0]  = 1
+    pageWords[wIdx + 1]  = argv0Va
+    pageWords[wIdx + 2]  = 0
+    pageWords[wIdx + 3]  = 0
+
+    pageWords[wIdx + 4]  = AT_PAGESZ;  pageWords[wIdx + 5]  = 4096
+    pageWords[wIdx + 6]  = AT_PHDR;    pageWords[wIdx + 7]  = phdrVa
+    pageWords[wIdx + 8]  = AT_PHENT;   pageWords[wIdx + 9]  = phent
+    pageWords[wIdx + 10] = AT_PHNUM;   pageWords[wIdx + 11] = phnum
+    pageWords[wIdx + 12] = AT_ENTRY;   pageWords[wIdx + 13] = entryVa
+    pageWords[wIdx + 14] = AT_RANDOM;  pageWords[wIdx + 15] = randomVa
+    pageWords[wIdx + 16] = AT_NULL;    pageWords[wIdx + 17] = 0
+
+    return finalRsp
+}

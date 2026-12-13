@@ -1,0 +1,179 @@
+// kernel/boot.lxl -- Stage 1..6 root entry points for Core 0 (bspMain) & Core 1 (ap1Main)
+import "arch"
+import "./uart"
+import "./ring"
+import "./pmm"
+import "./tcb"
+import "./elf"
+import "./virtio_blk"
+import "./pipe"
+import "./sched"
+
+const TIMER_VECTOR: byte  = 0x20
+const APIC_1MS_COUNT: u32 = 62_500
+
+// Core 0 (BSP): Initializes COM1, splits physical RAM 50/50, sets up VirtIO-Blk vq[0] & vq[1],
+// creates Pipe 0, loads unmodified musl binary `hello_wc_musl` onto Core 0, and enters scheduleNext.
+pub fn bspMain(
+    core: mut &tcb.CoreLocal,
+    txToCore1: mut &ring.SpscRing,
+    rxFromCore1: mut &ring.SpscRing,
+    info: &tcb.BootInfo
+): never {
+    core.coreId       = 0
+    core.hasSerial    = true
+    core.activeIdx    = 0xff
+    core.hhdmBase     = info.hhdmBase
+    core.txRingPtr    = arch.addrOf[ring.SpscRing](txToCore1)
+    core.rxRingPtr    = arch.addrOf[ring.SpscRing](rxFromCore1)
+    core.serial       = uart.Uart16550.initCom1()
+
+    core.serial.writeStr("[core 0] LexellKernel booting (shared-nothing, 2 x 16 KiB stacks, 0 kworkers)\n")
+
+    // Partition largest usable physical RAM region 50/50 between Core 0 and Core 1
+    let halfLen = (info.usablePhysLen / 2) & pmm.PAGE_MASK
+    core.pool   = pmm.FramePool.init(info.usablePhysBase, info.usablePhysBase + halfLen)
+    let pm      = arch.PhysMapper.new(info.hhdmBase)
+
+    arch.initSyscallMsrs()
+    arch.initX2ApicPeriodicTimer(TIMER_VECTOR, APIC_1MS_COUNT)
+
+    // Create cross-core POSIX pipe 0 (generation 1) owned by Core 0 for musl stdin
+    let packedPipe0: u32 = (u32(1) << 16) | 0
+    match pipe.CorePipe.create(mut &core.pool, pm, 1) {
+        Ok(p0) {
+            core.pipes[0] = p0
+            core.defaultPipeHandle = packedPipe0
+        }
+        Err(e) {
+            core.serial.writeStr("[core 0] fatal pipe alloc: ")
+            core.serial.writeStr(e)
+            core.serial.writeByte('\n')
+            arch.haltForever()
+        }
+    }
+
+    // Initialize multi-queue PCIe VirtIO-Blk (vq[0] -> Core 0, vq[1] -> Core 1)
+    match virtio_blk.initDualQueuesOnBsp(
+        mut &core.pool, pm, info.kernelCr3, info.hhdmBase, info.bspApicId, info.ap1ApicId
+    ) {
+        Ok(dual) {
+            core.blkQueue = dual.core0Queue
+            let handoff = ring.VqHandoffCmd{
+                page0Phys: dual.core1Queue.page0Phys,
+                page1Phys: dual.core1Queue.page1Phys,
+                doorbellVaddr: dual.core1Queue.doorbellVaddr,
+                queueIndex: dual.core1Queue.queueIndex,
+                packedPipeHandle: packedPipe0
+            }
+            let _ = txToCore1.tryPush(ring.KernelMsg.vqHandoff(handoff))
+            core.serial.writeStr("[core 0] virtio-blk-pci dual MSI-X queues online (vq0->core0, vq1->core1)\n")
+        }
+        Err(e) {
+            core.serial.writeStr("[core 0] virtio-blk note: ")
+            core.serial.writeStr(e)
+            core.serial.writeByte('\n')
+        }
+    }
+
+    // Load boot module 0 (`hello_wc_musl.elf`) onto Core 0 TCB slot 0
+    if info.mod0Vaddr == 0 || info.mod0Size == 0 || info.mod1Vaddr == 0 || info.mod1Size == 0 {
+        core.serial.writeStr("[core 0] WARN boot modules missing: mod0Size=")
+        core.serial.writeU64(info.mod0Size)
+        core.serial.writeStr(" mod1Size=")
+        core.serial.writeU64(info.mod1Size)
+        core.serial.writeByte('\n')
+    }
+    if info.mod0Vaddr != 0 && info.mod0Size > 0 {
+        let modBytes = arch.bootModuleSlice(info.mod0Vaddr, info.mod0Size)
+        match elf.loadStaticElf(mut &core.pool, pm, info.kernelCr3, modBytes, "hello_wc_musl") {
+            Ok(loaded) {
+                sched.spawnLoadedElf(core, 0, loaded)
+                core.serial.writeStr("[core 0] spawned unmodified static musl ELF64 on TCB 0\n")
+            }
+            Err(e) {
+                core.serial.writeStr("[core 0] ELF load failed: ")
+                core.serial.writeStr(e)
+                core.serial.writeByte('\n')
+            }
+        }
+    }
+
+    if info.mod2Vaddr != 0 && info.mod2Size > 0 {
+        let mod2Bytes = arch.bootModuleSlice(info.mod2Vaddr, info.mod2Size)
+        match elf.loadStaticElf(mut &core.pool, pm, info.kernelCr3, mod2Bytes, "mod2") {
+            Ok(loaded2) {
+                sched.spawnLoadedElf(core, 1, loaded2)
+                core.serial.writeStr("[core 0] spawned optional mod2 ELF64 on TCB 1\n")
+            }
+            Err(e) {
+                core.serial.writeStr("[core 0] mod2 ELF load failed: ")
+                core.serial.writeStr(e)
+                core.serial.writeByte('\n')
+            }
+        }
+    }
+
+    sched.scheduleNext(core, txToCore1, rxFromCore1)
+}
+
+// Core 1 (AP): Owns upper 50% of physical RAM, receives vq[1] + pipe capability over Ring0To1,
+// spawns native zero-syscall ring worker (`mod1`), and runs independent single-stack scheduleNext.
+pub fn ap1Main(
+    core: mut &tcb.CoreLocal,
+    txToCore0: mut &ring.SpscRing,
+    rxFromCore0: mut &ring.SpscRing,
+    info: &tcb.BootInfo
+): never {
+    core.coreId    = 1
+    core.hasSerial = false
+    core.activeIdx = 0xff
+    core.hhdmBase  = info.hhdmBase
+    core.txRingPtr = arch.addrOf[ring.SpscRing](txToCore0)
+    core.rxRingPtr = arch.addrOf[ring.SpscRing](rxFromCore0)
+
+    let halfLen = (info.usablePhysLen / 2) & pmm.PAGE_MASK
+    let start1  = info.usablePhysBase + halfLen
+    let end1    = info.usablePhysBase + info.usablePhysLen
+    core.pool   = pmm.FramePool.init(start1, end1)
+    let pm      = arch.PhysMapper.new(info.hhdmBase)
+
+    arch.initSyscallMsrs()
+    arch.initX2ApicPeriodicTimer(TIMER_VECTOR, APIC_1MS_COUNT)
+
+    let _bootLog = txToCore0.tryPush(ring.KernelMsg.log(1, 0, "AP online on independent 16 KiB stack"))
+
+    // Wait briefly for Core 0's `OP_VQ_HANDOFF` message before spawning `lexell_ring_worker`
+    while !core.blkQueue.ready {
+        match rxFromCore0.tryPop() {
+            Some(msg) {
+                if msg.opcode == ring.OP_VQ_HANDOFF {
+                    let h = msg.decodeVqHandoff()
+                    core.blkQueue = virtio_blk.CoreBlkQueue.fromHandoff(
+                        h.page0Phys, h.page1Phys, h.doorbellVaddr, h.queueIndex
+                    )
+                    core.defaultPipeHandle = h.packedPipeHandle
+                    arch.writeCr3(info.kernelCr3)
+                }
+            }
+            None {
+                arch.spinHint()
+            }
+        }
+    }
+
+    if info.mod1Vaddr != 0 && info.mod1Size > 0 {
+        let modBytes = arch.bootModuleSlice(info.mod1Vaddr, info.mod1Size)
+        match elf.loadStaticElf(mut &core.pool, pm, info.kernelCr3, modBytes, "lexell_ring_worker") {
+            Ok(loaded) {
+                sched.spawnLoadedElf(core, 0, loaded)
+                let _ = txToCore0.tryPush(ring.KernelMsg.log(1, 0, "spawned zero-syscall ring worker on Core 1"))
+            }
+            Err(e) {
+                let _ = txToCore0.tryPush(ring.KernelMsg.log(1, 0, e))
+            }
+        }
+    }
+
+    sched.scheduleNext(core, txToCore0, rxFromCore0)
+}

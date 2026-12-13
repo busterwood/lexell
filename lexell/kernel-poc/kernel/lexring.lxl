@@ -1,0 +1,204 @@
+// kernel/lexring.lxl -- Zero-syscall shared-memory SQ/CQ ring & 2 MiB DMA arena ABI
+import "arch"
+import "./pmm"
+import "./vm"
+import "./ring"
+import "./virtio_blk"
+
+pub const SYS_LEXELL_SETUP_RINGS: u64 = 450
+pub const SYS_LEXELL_PARK: u64        = 451
+
+pub const USER_RING_VADDR: u64  = 0x0000_6000_0000_0000
+pub const USER_ARENA_VADDR: u64 = 0x0000_6000_0020_0000
+pub const ARENA_PAGES: int      = 512
+pub const ARENA_BYTES: u32      = 2 * 1024 * 1024
+
+pub const SQ_RING_SIZE = 64
+pub const SQ_RING_MASK = 63
+pub const CQ_RING_SIZE = 256
+pub const CQ_RING_MASK = 255
+
+pub const LXL_OP_BLK_READ_4K: u32  = 1
+pub const LXL_OP_BLK_WRITE_4K: u32 = 2
+pub const LXL_OP_PIPE_WRITE: u32   = 3
+pub const LXL_OP_PIPE_CLOSE: u32   = 4
+
+pub type RingCtrlPage = extern value record {
+    pub sqTail: u32
+    pub needWakeup: u32
+    pub defaultPipeHandle: u32
+    pub pad0: [52]byte
+
+    pub sqHead: u32
+    pub cqTail: u32
+    pub pad1: [56]byte
+
+    pub cqHead: u32
+    pub pad2: [60]byte
+}
+
+pub type SqEntry = extern value record {
+    pub opcode: u32
+    pub handleIdx: u32
+    pub arenaOffset: u32
+    pub byteLen: u32
+    pub sectorOrArg: u64
+    pub coroPtr: u64
+    pub pad: [32]byte
+}
+
+pub type CqEntry = extern value record {
+    pub coroPtr: u64
+    pub result: i32
+    pub flags: u32
+}
+
+pub type AttachedNativeRing = value record {
+    pub active: bool
+    pub ownerTcbIdx: byte
+    pub ctrlPhys: u64
+    pub sqPhys: u64
+    pub cqPhys: u64
+    pub arenaPhysBase: u64
+}
+
+pub fn setupRingsForTask(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    userCr3: u64,
+    tcbIdx: byte,
+    defaultPipeHandle: u32
+): Result[AttachedNativeRing, &str] {
+    let ctrlPhys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM ring ctrl") } }
+    let sqPhys   = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM ring sq") } }
+    let cqPhys   = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM ring cq") } }
+
+    let arenaBase = match pool.allocContiguousZeroed(pm, ARENA_PAGES) {
+        Some(p) { p }
+        None    { return Err("OOM 2 MiB contiguous DMA arena") }
+    }
+
+    let ctrl = pm.sliceMut[RingCtrlPage](ctrlPhys, 1)
+    ctrl[0].defaultPipeHandle = defaultPipeHandle
+
+    let rwNx = vm.PTE_WRITABLE | vm.PTE_NX
+    let _m0 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x0000, ctrlPhys, rwNx)
+    let _m1 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x1000, sqPhys,   rwNx)
+    let _m2 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x2000, cqPhys,   rwNx)
+
+    for p in 0..ARENA_PAGES {
+        let va   = USER_ARENA_VADDR + u64(p) * pmm.PAGE_SIZE
+        let phys = arenaBase + u64(p) * pmm.PAGE_SIZE
+        let _m3 = try vm.mapUserPage(pool, pm, userCr3, va, phys, rwNx)
+    }
+
+    return Ok(AttachedNativeRing{
+        active: true,
+        ownerTcbIdx: tcbIdx,
+        ctrlPhys: ctrlPhys,
+        sqPhys: sqPhys,
+        cqPhys: cqPhys,
+        arenaPhysBase: arenaBase
+    })
+}
+
+pub fn drainNativeSq(
+    nr: &AttachedNativeRing,
+    vq: mut &virtio_blk.CoreBlkQueue,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+) {
+    if !nr.active {
+        return
+    }
+    let ctrl = pm.sliceMut[RingCtrlPage](nr.ctrlPhys, 1)
+    let sq   = pm.sliceMut[SqEntry](nr.sqPhys, SQ_RING_SIZE)
+
+    var head = ctrl[0].sqHead
+    let tail = arch.loadAcquireU32(&ctrl[0].sqTail)
+
+    while head != tail {
+        let e = sq[int(head) & SQ_RING_MASK]
+
+        if e.opcode == LXL_OP_BLK_READ_4K || e.opcode == LXL_OP_BLK_WRITE_4K {
+            if (e.arenaOffset & 0xfff) != 0 || e.arenaOffset > (ARENA_BYTES - 4096) {
+                let _ = postNativeCq(nr, pm, e.coroPtr, -22)
+                head = head +% 1
+            } else {
+                let dmaPhys = nr.arenaPhysBase + u64(e.arenaOffset)
+                let isWrite = (e.opcode == LXL_OP_BLK_WRITE_4K)
+                let waiter  = virtio_blk.IoWaiter.NativeRing{coroPtr: e.coroPtr, byteLen: 4096}
+                if vq.trySubmit4k(pm, isWrite, e.sectorOrArg, dmaPhys, waiter) {
+                    head = head +% 1
+                } else {
+                    break
+                }
+            }
+        } else if e.opcode == LXL_OP_PIPE_WRITE {
+            if e.byteLen == 0 || (u64(e.arenaOffset) + u64(e.byteLen)) > u64(ARENA_BYTES) {
+                let _ = postNativeCq(nr, pm, e.coroPtr, -22)
+                head = head +% 1
+            } else {
+                let cmd = ring.PipeWriteCmd{
+                    pipeIdx: u16(e.handleIdx & 0xffff),
+                    generation: u16(e.handleIdx >> 16),
+                    physSrc: nr.arenaPhysBase + u64(e.arenaOffset),
+                    byteLen: e.byteLen,
+                    coroPtr: e.coroPtr
+                }
+                if txPeer.tryPush(ring.KernelMsg.pipeWrite(1, cmd)) {
+                    head = head +% 1
+                } else {
+                    break
+                }
+            }
+        } else if e.opcode == LXL_OP_PIPE_CLOSE {
+            var eofMsg = ring.KernelMsg{
+                opcode: ring.OP_PIPE_EOF,
+                senderCore: 1,
+                payloadLen: 4,
+                reserved: 0,
+                tick: 0,
+                payload: [0; 48]
+            }
+            ring.putU32LE(mut &eofMsg.payload, 0, e.handleIdx)
+            if txPeer.tryPush(eofMsg) {
+                let _ = postNativeCq(nr, pm, e.coroPtr, 0)
+                head = head +% 1
+            } else {
+                break
+            }
+        } else {
+            let _ = postNativeCq(nr, pm, e.coroPtr, -38)
+            head = head +% 1
+        }
+    }
+
+    arch.storeReleaseU32(mut &ctrl[0].sqHead, head)
+    vq.flushDoorbellIfNeeded()
+}
+
+pub fn postNativeCq(
+    nr: &AttachedNativeRing,
+    pm: arch.PhysMapper,
+    coroPtr: u64,
+    res: i32
+): bool {
+    let ctrl = pm.sliceMut[RingCtrlPage](nr.ctrlPhys, 1)
+    let cq   = pm.sliceMut[CqEntry](nr.cqPhys, CQ_RING_SIZE)
+
+    let tail = ctrl[0].cqTail
+    cq[int(tail) & CQ_RING_MASK] = CqEntry{
+        coroPtr: coroPtr,
+        result: res,
+        flags: 0
+    }
+    arch.storeReleaseU32(mut &ctrl[0].cqTail, tail +% 1)
+
+    let wakeNeeded = arch.loadAcquireU32(&ctrl[0].needWakeup)
+    if wakeNeeded != 0 {
+        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 0)
+        return true
+    }
+    return false
+}

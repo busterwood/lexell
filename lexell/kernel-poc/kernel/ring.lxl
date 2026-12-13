@@ -1,0 +1,195 @@
+// kernel/ring.lxl -- Lock-free cache-aligned 64-byte SPSC inter-core ring
+import "arch"
+
+const RING_SIZE = 256
+const RING_MASK = 255
+
+pub const OP_LOG_LINE: u32    = 1
+pub const OP_PING: u32        = 2
+pub const OP_PONG: u32        = 3
+pub const OP_VQ_HANDOFF: u32  = 4
+pub const OP_PIPE_WRITE: u32  = 10
+pub const OP_PIPE_ACK: u32    = 11
+pub const OP_PIPE_EOF: u32    = 12
+
+pub type KernelMsg = extern value record {
+    pub opcode: u32
+    pub senderCore: byte
+    pub payloadLen: byte
+    pub reserved: u16
+    pub tick: u64
+    pub payload: [48]byte
+}
+
+pub type PipeWriteCmd = value record {
+    pub pipeIdx: u16
+    pub generation: u16
+    pub physSrc: u64
+    pub byteLen: u32
+    pub coroPtr: u64
+}
+
+pub type VqHandoffCmd = value record {
+    pub page0Phys: u64
+    pub page1Phys: u64
+    pub doorbellVaddr: u64
+    pub queueIndex: u16
+    pub packedPipeHandle: u32
+}
+
+pub fn putU32LE(buf: mut &[byte], off: int, v: u32) {
+    buf[off + 0] = byte(v & 0xff)
+    buf[off + 1] = byte((v >> 8) & 0xff)
+    buf[off + 2] = byte((v >> 16) & 0xff)
+    buf[off + 3] = byte((v >> 24) & 0xff)
+}
+
+pub fn putU64LE(buf: mut &[byte], off: int, v: u64) {
+    putU32LE(buf, off, u32(v & 0xffff_ffff))
+    putU32LE(buf, off + 4, u32(v >> 32))
+}
+
+pub fn putI32LE(buf: mut &[byte], off: int, v: i32) {
+    let u: u32 = if v < 0 { u32(int(v) + 0x1_0000_0000) } else { u32(v) }
+    putU32LE(buf, off, u)
+}
+
+pub fn getU32LE(buf: &[byte], off: int): u32 {
+    return u32(buf[off]) |
+        (u32(buf[off + 1]) << 8) |
+        (u32(buf[off + 2]) << 16) |
+        (u32(buf[off + 3]) << 24)
+}
+
+pub fn getI32LE(buf: &[byte], off: int): i32 {
+    let u = getU32LE(buf, off)
+    return if u >= 0x8000_0000 { i32(int(u) - 0x1_0000_0000) } else { i32(u) }
+}
+
+pub fn getU64LE(buf: &[byte], off: int): u64 {
+    return u64(getU32LE(buf, off)) | (u64(getU32LE(buf, off + 4)) << 32)
+}
+
+pub fn (KernelMsg) log(coreId: byte, tick: u64, text: &str): KernelMsg {
+    var buf: [48]byte = [0; 48]
+    let raw = text.bytes()
+    let n = if len(raw) > 48 { 48 } else { len(raw) }
+    for i in 0..n {
+        buf[i] = raw[i]
+    }
+    return KernelMsg{
+        opcode: OP_LOG_LINE,
+        senderCore: coreId,
+        payloadLen: byte(n),
+        reserved: 0,
+        tick: tick,
+        payload: buf
+    }
+}
+
+pub fn (KernelMsg) pipeWrite(senderCore: byte, cmd: PipeWriteCmd): KernelMsg {
+    var p: [48]byte = [0; 48]
+    let packed = u32(cmd.pipeIdx) | (u32(cmd.generation) << 16)
+    putU32LE(mut &p, 0,  packed)
+    putU32LE(mut &p, 4,  cmd.byteLen)
+    putU64LE(mut &p, 8,  cmd.physSrc)
+    putU64LE(mut &p, 16, cmd.coroPtr)
+    return KernelMsg{
+        opcode: OP_PIPE_WRITE,
+        senderCore: senderCore,
+        payloadLen: 24,
+        reserved: 0,
+        tick: 0,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodePipeWrite(): PipeWriteCmd {
+    let packed = getU32LE(&m.payload, 0)
+    return PipeWriteCmd{
+        pipeIdx: u16(packed & 0xffff),
+        generation: u16(packed >> 16),
+        byteLen: getU32LE(&m.payload, 4),
+        physSrc: getU64LE(&m.payload, 8),
+        coroPtr: getU64LE(&m.payload, 16)
+    }
+}
+
+pub fn (KernelMsg) pipeAck(senderCore: byte, coroPtr: u64, res: i32): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0, coroPtr)
+    putI32LE(mut &p, 8, res)
+    return KernelMsg{
+        opcode: OP_PIPE_ACK,
+        senderCore: senderCore,
+        payloadLen: 12,
+        reserved: 0,
+        tick: 0,
+        payload: p
+    }
+}
+
+pub fn (KernelMsg) vqHandoff(h: VqHandoffCmd): KernelMsg {
+    var p: [48]byte = [0; 48]
+    putU64LE(mut &p, 0,  h.page0Phys)
+    putU64LE(mut &p, 8,  h.page1Phys)
+    putU64LE(mut &p, 16, h.doorbellVaddr)
+    putU32LE(mut &p, 24, u32(h.queueIndex))
+    putU32LE(mut &p, 28, h.packedPipeHandle)
+    return KernelMsg{
+        opcode: OP_VQ_HANDOFF,
+        senderCore: 0,
+        payloadLen: 32,
+        reserved: 0,
+        tick: 0,
+        payload: p
+    }
+}
+
+pub fn (m: &KernelMsg) decodeVqHandoff(): VqHandoffCmd {
+    return VqHandoffCmd{
+        page0Phys: getU64LE(&m.payload, 0),
+        page1Phys: getU64LE(&m.payload, 8),
+        doorbellVaddr: getU64LE(&m.payload, 16),
+        queueIndex: u16(getU32LE(&m.payload, 24)),
+        packedPipeHandle: getU32LE(&m.payload, 28)
+    }
+}
+
+pub type SpscRing = extern value record {
+    head: u32
+    cachedTail: u32
+    pad0: [56]byte
+
+    tail: u32
+    cachedHead: u32
+    pad1: [56]byte
+
+    slots: [256]KernelMsg
+}
+
+pub fn (r: mut &SpscRing) tryPush(msg: KernelMsg): bool {
+    let h = r.head
+    if h -% r.cachedTail == u32(RING_SIZE) {
+        r.cachedTail = arch.loadAcquireU32(&r.tail)
+        if h -% r.cachedTail == u32(RING_SIZE) {
+            return false
+        }
+    }
+    r.slots[int(h) & RING_MASK] = msg
+    arch.storeReleaseU32(mut &r.head, h +% 1)
+    return true
+}
+
+pub fn (r: mut &SpscRing) tryPop(): Option[KernelMsg] {
+    let t = r.tail
+    if r.cachedHead == t {
+        r.cachedHead = arch.loadAcquireU32(&r.head)
+        if r.cachedHead == t {
+            return None
+        }
+    }
+    let msg = r.slots[int(t) & RING_MASK]
+    arch.storeReleaseU32(mut &r.tail, t +% 1)
+    return Some(msg)
+}
