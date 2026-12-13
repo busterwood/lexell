@@ -148,6 +148,7 @@ const SYS_RENAMEAT2: u64       = 316
 const SYS_GETRANDOM: u64       = 318
 const SYS_STATX: u64           = 332
 const SYS_RSEQ: u64            = 334
+const SYS_LEXELL_SET_ENCLAVE: u64 = 452
 const SYS_LEXELL_TEST_SOFT_TRAP: u64 = 459
 
 const O_ACCMODE: u64           = 3
@@ -1341,10 +1342,27 @@ pub fn onSyscallTrap(
         }
         lexring.SYS_LEXELL_PARK {
             // Drain any pending SQ submissions first before parking the native ring worker
-            lexring.drainNativeSq(&core.nativeRing, mut &core.blkQueue, txPeer, pm, core.tcbs[idx].enclave)
+            let wakeNow = lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, core.tcbs[idx].enclave)
             core.tcbs[idx].regs.rax = 0
-            core.tcbs[idx].state    = tcb.TaskState.Waiting
-            scheduleNext(core, txPeer, rxPeer)
+            if wakeNow {
+                resumeActiveSlot(core, idx)
+            } else {
+                core.tcbs[idx].state = tcb.TaskState.Waiting
+                scheduleNext(core, txPeer, rxPeer)
+            }
+        }
+        SYS_LEXELL_SET_ENCLAVE {
+            if a1 == 0 || a1 > 3 {
+                core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            } else {
+                core.tcbs[idx].enclave = wlm.EnclaveTag{
+                    qosClass: byte(a1),
+                    flags: byte(a3 & 0xff),
+                    deadlineTicks: u16(a2 & 0xffff)
+                }
+                core.tcbs[idx].regs.rax = 0
+            }
+            resumeActiveSlot(core, idx)
         }
         SYS_LEXELL_TEST_SOFT_TRAP {
             if a1 == 1 {
@@ -5908,6 +5926,22 @@ pub fn onVirtioBlkIrq(
     scheduleNext(core, txPeer, rxPeer)
 }
 
+fn wakeNativeRingOwnerIfParked(core: mut &tcb.CoreLocal) {
+    if !core.nativeRing.active {
+        return
+    }
+    let oIdx = int(core.nativeRing.ownerTcbIdx) & tcb.TCB_MASK
+    match core.tcbs[oIdx].state {
+        tcb.TaskState.Waiting {
+            core.enqueueReady(core.nativeRing.ownerTcbIdx)
+        }
+        tcb.TaskState.Free {
+            core.enqueueReady(core.nativeRing.ownerTcbIdx)
+        }
+        else {}
+    }
+}
+
 pub fn completeVirtioUsedRing(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -5939,10 +5973,30 @@ pub fn completeVirtioUsedRing(
                 core.tcbs[idx].regs.rax = if okStatus { u64(byteLen) } else { ~u64(4) }
                 core.enqueueReady(tcbIdx)
             }
-            virtio_blk.IoWaiter.NativeRing(coroPtr, byteLen, _) {
+            virtio_blk.IoWaiter.NativeRing(coroPtr, byteLen, _, linked) {
                 let res: i32 = if okStatus { i32(byteLen) } else { -5 }
-                if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
-                    core.enqueueReady(core.nativeRing.ownerTcbIdx)
+                if linked {
+                    core.nativeRing.chainStalled = false
+                    if res < 0 {
+                        core.nativeRing.abortChain = true
+                        if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
+                            wakeNativeRingOwnerIfParked(core)
+                        }
+                    } else {
+                        core.nativeRing.lastChainLen = byteLen
+                        let nrOwnerEnc = if core.nativeRing.active {
+                            core.tcbs[int(core.nativeRing.ownerTcbIdx) & tcb.TCB_MASK].enclave
+                        } else {
+                            wlm.EnclaveTag.defaultInteractive()
+                        }
+                        if lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, nrOwnerEnc) {
+                            wakeNativeRingOwnerIfParked(core)
+                        }
+                    }
+                } else {
+                    if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
+                        wakeNativeRingOwnerIfParked(core)
+                    }
                 }
             }
             virtio_blk.IoWaiter.Empty {}
@@ -5955,7 +6009,9 @@ pub fn completeVirtioUsedRing(
     } else {
         wlm.EnclaveTag.defaultInteractive()
     }
-    lexring.drainNativeSq(&core.nativeRing, mut &core.blkQueue, txPeer, pm, nrOwnerEnc)
+    if lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, nrOwnerEnc) {
+        wakeNativeRingOwnerIfParked(core)
+    }
 }
 
 fn handleInboundMsg(
@@ -5982,7 +6038,7 @@ fn handleInboundMsg(
         }
         ring.OP_VQ_HANDOFF {
             let h = msg.decodeVqHandoff()
-            core.blkQueue = virtio_blk.CoreBlkQueue.fromHandoff(
+            core.blkQueue.initFromHandoff(
                 h.page0Phys, h.page1Phys, h.doorbellVaddr, h.queueIndex
             )
             core.defaultPipeHandle = h.packedPipeHandle
@@ -6016,7 +6072,7 @@ fn handleInboundMsg(
             let coroPtr = ring.getU64LE(&msg.payload, 0)
             let res     = ring.getI32LE(&msg.payload, 8)
             if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
-                core.enqueueReady(core.nativeRing.ownerTcbIdx)
+                wakeNativeRingOwnerIfParked(core)
             }
         }
         ring.OP_SPAWN_THREAD_A {
@@ -7483,7 +7539,9 @@ pub fn scheduleNext(
         } else {
             wlm.EnclaveTag.defaultInteractive()
         }
-        lexring.drainNativeSq(&core.nativeRing, mut &core.blkQueue, txPeer, pm, nrOwnerEnc)
+        if lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, nrOwnerEnc) {
+            wakeNativeRingOwnerIfParked(core)
+        }
         wakeExpiredTimers(core)
         checkAlarmTimers(core)
         serviceEventWaiters(core, pm)

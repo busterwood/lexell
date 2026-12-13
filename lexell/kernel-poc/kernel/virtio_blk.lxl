@@ -55,7 +55,7 @@ pub type VirtioBlkReqHdr = extern value record {
 pub type IoWaiter = value closed {
     Empty
     PosixTcb { tcbIdx: byte; byteLen: u32; enclave: wlm.EnclaveTag }
-    NativeRing { coroPtr: u64; byteLen: u32; enclave: wlm.EnclaveTag }
+    NativeRing { coroPtr: u64; byteLen: u32; enclave: wlm.EnclaveTag; linked: bool }
     SyncKernel
 }
 
@@ -69,12 +69,29 @@ pub type CoreBlkQueue = value record {
     pub lastUsedIdx: u16
     pub pendingDoorbell: bool
     pub freeSlotMask: u32
+    pub batchDeferredCount: u64
     pub waiters: [32]IoWaiter
 }
 
 pub type DualQueueSetup = value record {
     pub core0Queue: CoreBlkQueue
     pub core1Queue: CoreBlkQueue
+}
+
+pub fn (vq: mut &CoreBlkQueue) initFromHandoff(p0: u64, p1: u64, doorbellVa: u64, qIdx: u16) {
+    vq.ready = true
+    vq.page0Phys = p0
+    vq.page1Phys = p1
+    vq.doorbellVaddr = doorbellVa
+    vq.queueIndex = qIdx
+    vq.availIdx = 0
+    vq.lastUsedIdx = 0
+    vq.pendingDoorbell = false
+    vq.freeSlotMask = 0xffff_ffff
+    vq.batchDeferredCount = 0
+    for s in 0..MAX_SLOTS {
+        vq.waiters[s] = IoWaiter.Empty
+    }
 }
 
 pub fn (CoreBlkQueue) fromHandoff(p0: u64, p1: u64, doorbellVa: u64, qIdx: u16): CoreBlkQueue {
@@ -88,8 +105,177 @@ pub fn (CoreBlkQueue) fromHandoff(p0: u64, p1: u64, doorbellVa: u64, qIdx: u16):
         lastUsedIdx: 0,
         pendingDoorbell: false,
         freeSlotMask: 0xffff_ffff,
+        batchDeferredCount: 0,
         waiters: [IoWaiter.Empty; 32]
     }
+}
+
+pub type QueueHandoffInfo = value record {
+    pub page0Phys: u64
+    pub page1Phys: u64
+    pub doorbellVaddr: u64
+    pub queueIndex: u16
+}
+
+pub fn initDualQueuesInPlace(
+    pool0: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    hhdmBase: u64,
+    core0ApicId: byte,
+    core1ApicId: byte,
+    core0Q: mut &CoreBlkQueue,
+    core1Info: mut &QueueHandoffInfo
+): Result[u64, &str] {
+    var foundSlot: int = -1
+    for slot in 0..32 {
+        let id = arch.pciRead32(0, byte(slot), 0, 0x00)
+        let vendor = u16(id & 0xffff)
+        let device = u16((id >> 16) & 0xffff)
+        if vendor == PCI_VENDOR_VIRTIO && (device == PCI_DEVICE_BLK_MODERN || device == PCI_DEVICE_BLK_TRANS) {
+            foundSlot = slot
+            break
+        }
+    }
+    if foundSlot < 0 {
+        return Err("virtio-blk-pci device not found on PCI bus 0")
+    }
+    let dev = byte(foundSlot)
+
+    let cmd = arch.pciRead32(0, dev, 0, 0x04)
+    arch.pciWrite32(0, dev, 0, 0x04, (cmd | 0x0006) | 0x0400)
+
+    var commonPhys: u64    = 0
+    var notifyPhys: u64    = 0
+    var notifyMult: u32    = 0
+    var msixTablePhys: u64 = 0
+    var msixCapOff: byte   = 0
+
+    var capPtr = arch.pciRead8(0, dev, 0, 0x34) & 0xfc
+    while capPtr != 0 {
+        let capId = arch.pciRead8(0, dev, 0, capPtr)
+        if capId == PCI_CAP_ID_VNDR {
+            let cfgType = arch.pciRead8(0, dev, 0, capPtr + 3)
+            let barIdx  = arch.pciRead8(0, dev, 0, capPtr + 4)
+            let barOff  = u64(arch.pciRead32(0, dev, 0, capPtr + 8))
+            let barPhys = readPciBar64(dev, barIdx)
+            if cfgType == VIRTIO_PCI_CAP_COMMON_CFG {
+                commonPhys = barPhys + barOff
+            } else if cfgType == VIRTIO_PCI_CAP_NOTIFY_CFG {
+                notifyPhys = barPhys + barOff
+                notifyMult = arch.pciRead32(0, dev, 0, capPtr + 16)
+            }
+        } else if capId == PCI_CAP_ID_MSIX {
+            msixCapOff = capPtr
+            let tableInfo = arch.pciRead32(0, dev, 0, capPtr + 4)
+            let barIdx    = byte(tableInfo & 0x07)
+            let tableOff  = u64(tableInfo & ~u32(0x07))
+            msixTablePhys = readPciBar64(dev, barIdx) + tableOff
+        }
+        capPtr = arch.pciRead8(0, dev, 0, capPtr + 1) & 0xfc
+    }
+
+    if commonPhys == 0 || notifyPhys == 0 || msixTablePhys == 0 {
+        return Err("virtio-blk-pci missing modern MMIO or MSI-X capabilities")
+    }
+
+    let _m1 = try vm.mapKernelMmioRange(pool0, pm, kernelCr3, msixTablePhys, 4096)
+    let _m2 = try vm.mapKernelMmioRange(pool0, pm, kernelCr3, commonPhys, 4096)
+    let _m3 = try vm.mapKernelMmioRange(pool0, pm, kernelCr3, notifyPhys, 16384)
+
+    let msixCtrl = arch.pciRead32(0, dev, 0, msixCapOff)
+    arch.pciWrite32(0, dev, 0, msixCapOff, (msixCtrl | 0x8000_0000) & ~u32(0x4000_0000))
+
+    arch.programMsixVector(hhdmBase, msixTablePhys, 1, core0ApicId, MSIX_BLK_VECTOR)
+    arch.programMsixVector(hhdmBase, msixTablePhys, 2, core1ApicId, MSIX_BLK_VECTOR)
+
+    let commonVa = hhdmBase + commonPhys
+    arch.mmioWrite8(commonVa + 20, 0)
+    arch.mmioWrite8(commonVa + 20, STATUS_ACKNOWLEDGE | STATUS_DRIVER)
+
+    arch.mmioWrite32(commonVa + 0, 0)
+    let devFeat0 = arch.mmioRead32(commonVa + 4)
+    arch.mmioWrite32(commonVa + 8, 0)
+    arch.mmioWrite32(commonVa + 12, devFeat0 & (1 << 12))
+
+    arch.mmioWrite32(commonVa + 0, 1)
+    let devFeat1 = arch.mmioRead32(commonVa + 4)
+    arch.mmioWrite32(commonVa + 8, 1)
+    arch.mmioWrite32(commonVa + 12, devFeat1 & 1)
+
+    let statusFeat = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK
+    arch.mmioWrite8(commonVa + 20, statusFeat)
+    if (arch.mmioRead8(commonVa + 20) & STATUS_FEATURES_OK) == 0 {
+        return Err("virtio-blk feature negotiation rejected")
+    }
+
+    let info0 = try setupOneQueueInfo(pool0, pm, hhdmBase, commonVa, notifyPhys, notifyMult, 0, 1)
+    let info1 = try setupOneQueueInfo(pool0, pm, hhdmBase, commonVa, notifyPhys, notifyMult, 1, 2)
+    core0Q.initFromHandoff(info0.page0Phys, info0.page1Phys, info0.doorbellVaddr, info0.queueIndex)
+    core1Info.page0Phys = info1.page0Phys
+    core1Info.page1Phys = info1.page1Phys
+    core1Info.doorbellVaddr = info1.doorbellVaddr
+    core1Info.queueIndex = info1.queueIndex
+
+    arch.mmioWrite8(commonVa + 20, statusFeat | STATUS_DRIVER_OK)
+    return Ok(0)
+}
+
+fn setupOneQueueInfo(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    hhdmBase: u64,
+    commonVa: u64,
+    notifyPhys: u64,
+    notifyMult: u32,
+    qIdx: u16,
+    msixEntry: u16
+): Result[QueueHandoffInfo, &str] {
+    let p0 = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM vq page0") } }
+    let p1 = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM vq page1") } }
+
+    let descs = pm.sliceMut[VirtqDesc](p0 + OFF_DESC, QUEUE_SIZE)
+    for s in 0..MAX_SLOTS {
+        let d0 = s * 3
+        let d1 = d0 + 1
+        let d2 = d0 + 2
+        descs[d0] = VirtqDesc{
+            addr: p0 + OFF_HDRS + u64(s * 16),
+            len: 16,
+            flags: VRING_DESC_F_NEXT,
+            next: u16(d1)
+        }
+        descs[d1] = VirtqDesc{
+            addr: 0,
+            len: 4096,
+            flags: VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
+            next: u16(d2)
+        }
+        descs[d2] = VirtqDesc{
+            addr: p0 + OFF_STATUS + u64(s),
+            len: 1,
+            flags: VRING_DESC_F_WRITE,
+            next: 0
+        }
+    }
+
+    arch.mmioWrite16(commonVa + 22, qIdx)
+    arch.mmioWrite16(commonVa + 24, u16(QUEUE_SIZE))
+    arch.mmioWrite16(commonVa + 26, msixEntry)
+    let qNotifyOff = arch.mmioRead16(commonVa + 30)
+
+    arch.mmioWrite64(commonVa + 32, p0 + OFF_DESC)
+    arch.mmioWrite64(commonVa + 40, p0 + OFF_AVAIL)
+    arch.mmioWrite64(commonVa + 48, p1)
+    arch.mmioWrite16(commonVa + 28, 1)
+
+    let doorbellVa = hhdmBase + notifyPhys + u64(qNotifyOff) * u64(notifyMult)
+    return Ok(QueueHandoffInfo{
+        page0Phys: p0,
+        page1Phys: p1,
+        doorbellVaddr: doorbellVa,
+        queueIndex: qIdx
+    })
 }
 
 pub fn initDualQueuesOnBsp(
@@ -253,6 +439,16 @@ fn setupOneQueue(
     return Ok(CoreBlkQueue.fromHandoff(p0, p1, doorbellVa, qIdx))
 }
 
+fn countFreeSlots(mask: u32): int {
+    var m = mask
+    var cnt = 0
+    while m != 0 {
+        m &= (m -% u32(1))
+        cnt += 1
+    }
+    return cnt
+}
+
 pub fn (vq: mut &CoreBlkQueue) trySubmit4k(
     pm: arch.PhysMapper,
     isWrite: bool,
@@ -261,8 +457,12 @@ pub fn (vq: mut &CoreBlkQueue) trySubmit4k(
     waiter: IoWaiter,
     enclave: wlm.EnclaveTag
 ): bool {
-    let _ = enclave
     if !vq.ready || vq.freeSlotMask == 0 {
+        return false
+    }
+    let inFlight = MAX_SLOTS - countFreeSlots(vq.freeSlotMask)
+    if enclave.qosClass >= wlm.QOS_BATCH_BG && inFlight >= 24 {
+        vq.batchDeferredCount += 1
         return false
     }
     let slot = vq.freeSlotMask.trailingZeros() & SLOT_MASK

@@ -321,11 +321,12 @@ pub fn bspMain(
             sectorOrArg: 42,
             coroPtr: 0x1234_5678_9abc_def0,
             enclave: wlm.EnclaveTag.defaultInteractive(),
-            pad: [0; 28]
+            flags: 0,
+            pad: [0; 24]
         }
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
 
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
         if ctrl[0].sqHead != 1 { return 415 }
         if core1.blkQueue.availIdx != 1 { return 416 }
 
@@ -397,11 +398,12 @@ pub fn bspMain(
             sectorOrArg: 0,
             coroPtr: 0xfeed_0001,
             enclave: wlm.EnclaveTag.defaultInteractive(),
-            pad: [0; 28]
+            flags: 0,
+            pad: [0; 24]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         // Core 0 pops OP_PIPE_WRITE from r10 -> direct rendezvous into POSIX_READER_PHYS
         let wMsg = match r10.tryPop() { Some(m) { m } None { return 607 } }
@@ -439,11 +441,12 @@ pub fn bspMain(
             sectorOrArg: 0,
             coroPtr: 0xfeed_0002,
             enclave: wlm.EnclaveTag.defaultInteractive(),
-            pad: [0; 28]
+            flags: 0,
+            pad: [0; 24]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let wMsg2 = match r10.tryPop() { Some(m) { m } None { return 616 } }
         var woken2: u32 = 0
@@ -475,11 +478,12 @@ pub fn bspMain(
                 sectorOrArg: 0,
                 coroPtr: 0xbeef_0000 + u64(k),
                 enclave: wlm.EnclaveTag.defaultInteractive(),
-                pad: [0; 28]
+                flags: 0,
+                pad: [0; 24]
             }
             sqT = sqT +% 1
             arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-            lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
             let wm = match r10.tryPop() { Some(m) { m } None { return 623 } }
             var wb: u32 = 0
@@ -500,11 +504,12 @@ pub fn bspMain(
             sectorOrArg: 0,
             coroPtr: 0xbeef_0010,
             enclave: wlm.EnclaveTag.defaultInteractive(),
-            pad: [0; 28]
+            flags: 0,
+            pad: [0; 24]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let wm17 = match r10.tryPop() { Some(m) { m } None { return 627 } }
         var wb17: u32 = 0
@@ -546,11 +551,12 @@ pub fn bspMain(
             sectorOrArg: 0,
             coroPtr: 0xbad_0001,
             enclave: wlm.EnclaveTag.defaultInteractive(),
-            pad: [0; 28]
+            flags: 0,
+            pad: [0; 24]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let badMsg = match r10.tryPop() { Some(m) { m } None { return 638 } }
         var wbBad: u32 = 0
@@ -577,11 +583,12 @@ pub fn bspMain(
             sectorOrArg: 0,
             coroPtr: 0xfeed_0099,
             enclave: wlm.EnclaveTag.defaultInteractive(),
-            pad: [0; 28]
+            flags: 0,
+            pad: [0; 24]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let eofMsg = match r10.tryPop() { Some(m) { m } None { return 644 } }
         if eofMsg.opcode != ring.OP_PIPE_EOF { return 645 }
@@ -958,6 +965,247 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 11 {
+        // Phase B (B1 + B2): CRC32C test vector, VirtIO 8-slot headroom, Tiered WLM rings + 32ms floor, and SQE_F_IO_LINK chain
+        // 1. Castagnoli CRC32C test vector: "123456789" -> 0xe3069283
+        let tv: &str = "123456789"
+        if lexring.crc32cBytes(tv.bytes()) != 0xe306_9283 {
+            return 1101
+        }
+
+        // 2. VirtIO-Blk 8-slot DMA headroom reservation
+        let hqP0 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1102 } }
+        let hqP1 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1103 } }
+        initQueueDescriptors(pm, hqP0)
+        var hq = virtio_blk.CoreBlkQueue.fromHandoff(hqP0, hqP1, db1Va, 1)
+        let batchEnc = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+        let slaEnc   = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 5}
+
+        for k in 0..24 {
+            let w = virtio_blk.IoWaiter.PosixTcb{tcbIdx: byte(k), byteLen: 4096, enclave: batchEnc}
+            if !hq.trySubmit4k(pm, true, u64(k * 8), STAGE4_DATA_PHYS, w, batchEnc) {
+                return 1104
+            }
+        }
+        if hq.batchDeferredCount != 0 { return 1105 }
+        // 25th QOS_BATCH_BG request must be deferred to preserve 8 headroom slots
+        let w25 = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 24, byteLen: 4096, enclave: batchEnc}
+        if hq.trySubmit4k(pm, true, 192, STAGE4_DATA_PHYS, w25, batchEnc) {
+            return 1106
+        }
+        if hq.batchDeferredCount != 1 { return 1107 }
+
+        // 8 QOS_LATENCY_SLA requests must succeed into the 8 reserved slots (24..31)
+        for k in 0..8 {
+            let ws = virtio_blk.IoWaiter.PosixTcb{tcbIdx: byte(24 + k), byteLen: 4096, enclave: slaEnc}
+            if !hq.trySubmit4k(pm, false, u64((24 + k) * 8), STAGE4_DATA_PHYS, ws, slaEnc) {
+                return 1108
+            }
+        }
+        if hq.freeSlotMask != 0 { return 1109 }
+        // 9th QOS_LATENCY_SLA fails because all 32 slots are genuinely full
+        let ws9 = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 32, byteLen: 4096, enclave: slaEnc}
+        if hq.trySubmit4k(pm, false, 256, STAGE4_DATA_PHYS, ws9, slaEnc) {
+            return 1110
+        }
+
+        // 3. Tiered CoreLocal run rings + 32 ms starvation floor
+        while true {
+            match core0.popReady() { Some(_) {} None { break } }
+        }
+        core0.ticks = 10
+        core0.lastBatchRunTick = 10
+        core0.tcbs[10].enclave = batchEnc
+        core0.tcbs[11].enclave = wlm.EnclaveTag.defaultInteractive()
+        core0.tcbs[12].enclave = slaEnc
+        core0.tcbs[13].enclave = wlm.EnclaveTag.criticalSys()
+
+        core0.enqueueReady(10)
+        core0.enqueueReady(11)
+        core0.enqueueReady(12)
+        core0.enqueueReady(13)
+
+        match core0.popReady() { Some(s) { if s != 12 { return 1111 } } None { return 1112 } }
+        match core0.popReady() { Some(s) { if s != 13 { return 1113 } } None { return 1114 } }
+        match core0.popReady() { Some(s) { if s != 11 { return 1115 } } None { return 1116 } }
+        match core0.popReady() { Some(s) { if s != 10 { return 1117 } } None { return 1118 } }
+        match core0.popReady() { Some(_) { return 1119 } None {} }
+
+        // Starvation floor check: < 32 ms favors interRing; >= 32 ms promotes batchRing (unless critRing non-empty)
+        core0.enqueueReady(10)
+        core0.enqueueReady(11)
+        core0.ticks = 41
+        match core0.popReady() { Some(s) { if s != 11 { return 1120 } } None { return 1121 } }
+        core0.enqueueReady(11)
+        core0.ticks = 42
+        match core0.popReady() { Some(s) { if s != 10 { return 1122 } } None { return 1123 } }
+        if core0.lastBatchRunTick != 42 { return 1124 }
+        match core0.popReady() { Some(s) { if s != 11 { return 1125 } } None { return 1126 } }
+
+        // Even after >= 32 ms, critRing always beats batchRing!
+        core0.enqueueReady(10)
+        core0.enqueueReady(12)
+        core0.ticks = 100
+        match core0.popReady() { Some(s) { if s != 12 { return 1127 } } None { return 1128 } }
+        match core0.popReady() { Some(s) { if s != 10 { return 1129 } } None { return 1130 } }
+
+        // 4. Chained SQ channel program: BLK_READ_4K -> VERIFY_CRC32C -> PIPE_WRITE & -EBADMSG abort
+        let p0 = match pipe.CorePipe.create(mut &core0.pool, pm, 2) {
+            Ok(p)  { p }
+            Err(_) { return 1131 }
+        }
+        core0.pipes[1] = p0
+        let chainPipeHandle: u32 = (u32(2) << 16) | 1
+
+        // Reset core1.blkQueue to clean queue for chain test
+        let cqP0 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1132 } }
+        let cqP1 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1133 } }
+        initQueueDescriptors(pm, cqP0)
+        core1.blkQueue = virtio_blk.CoreBlkQueue.fromHandoff(cqP0, cqP1, db1Va, 1)
+
+        // Drain any leftover messages on r10/r01
+        while true { match r10.tryPop() { Some(_) {} None { break } } }
+        while true { match r01.tryPop() { Some(_) {} None { break } } }
+
+        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core1.nativeRing.ctrlPhys, 1)
+        let sq   = pm.sliceMut[lexring.SqEntry](core1.nativeRing.sqPhys, lexring.SQ_RING_SIZE)
+        let cq   = pm.sliceMut[lexring.CqEntry](core1.nativeRing.cqPhys, lexring.CQ_RING_SIZE)
+
+        let arenaOff: u32 = 30 * 4096
+        let blkData = pm.sliceMut[byte](core1.nativeRing.arenaPhysBase + u64(arenaOff), 4096)
+        for i in 0..4096 { blkData[i] = byte((i * 17 + 5) & 0xff) }
+        let goodCrc = lexring.crc32cBytes(blkData)
+
+        var sqT = ctrl[0].sqTail
+        let cqBefore = ctrl[0].cqTail
+        // Chain 1: valid 3-SQE chain
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_BLK_READ_4K,
+            handleIdx: 0,
+            arenaOffset: arenaOff,
+            byteLen: 4096,
+            sectorOrArg: 8,
+            coroPtr: 0xc001_0001,
+            enclave: slaEnc,
+            flags: lexring.SQE_F_IO_LINK,
+            pad: [0; 24]
+        }
+        sqT = sqT +% 1
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_VERIFY_CRC32C,
+            handleIdx: 0,
+            arenaOffset: arenaOff,
+            byteLen: 4096,
+            sectorOrArg: u64(goodCrc),
+            coroPtr: 0xc001_0001,
+            enclave: slaEnc,
+            flags: lexring.SQE_F_IO_LINK,
+            pad: [0; 24]
+        }
+        sqT = sqT +% 1
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_PIPE_WRITE,
+            handleIdx: chainPipeHandle,
+            arenaOffset: arenaOff,
+            byteLen: 4096,
+            sectorOrArg: 0,
+            coroPtr: 0xc001_0001,
+            enclave: slaEnc,
+            flags: 0,
+            pad: [0; 24]
+        }
+        sqT = sqT +% 1
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
+
+        // Drain submits SQE[0] only and stalls chain until VirtIO IRQ completes
+        let _wc0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, slaEnc)
+        if !core1.nativeRing.chainStalled { return 1134 }
+        if ctrl[0].sqHead != (sqT -% 2) { return 1135 }
+
+        // Simulate VirtIO completion of slot 0
+        let statusArr = pm.sliceMut[byte](cqP0 + virtio_blk.OFF_STATUS, virtio_blk.MAX_SLOTS)
+        let usedHdr   = pm.sliceMut[u16](cqP1, 2)
+        let usedRing  = pm.sliceMut[virtio_blk.VirtqUsedElem](cqP1 + 4, virtio_blk.QUEUE_SIZE)
+        statusArr[0] = 0
+        usedRing[0] = virtio_blk.VirtqUsedElem{id: 0, len: 4096}
+        usedHdr[1] = 1
+
+        sched.completeVirtioUsedRing(core1, r10, pm)
+        if core1.nativeRing.chainStalled { return 1136 }
+        if ctrl[0].sqHead != sqT { return 1137 }
+        if ctrl[0].cqTail != cqBefore { return 1138 } // No intermediate CQE emitted!
+
+        // Core 0 must have received OP_PIPE_WRITE
+        let pipeMsg = match r10.tryPop() { Some(m) { m } None { return 1139 } }
+        if pipeMsg.opcode != ring.OP_PIPE_WRITE { return 1140 }
+        var wbChain: u32 = 0
+        let _wk = core0.pipes[1].onRemoteWrite(pm, r01, pipeMsg.senderCore, pipeMsg.decodePipeWrite(), mut &wbChain)
+        if core0.pipes[1].bufferedBytes() != 4096 { return 1141 }
+        let ackChain = match r01.tryPop() { Some(m) { m } None { return 1142 } }
+        if ackChain.opcode != ring.OP_PIPE_ACK { return 1143 }
+        let _pcq = lexring.postNativeCq(&core1.nativeRing, pm, ring.getU64LE(&ackChain.payload, 0), ring.getI32LE(&ackChain.payload, 8))
+        if ctrl[0].cqTail != (cqBefore +% 1) { return 1144 }
+        if cq[int(cqBefore) & lexring.CQ_RING_MASK].result != 4096 { return 1145 }
+
+        // Chain 2: corrupt CRC32C -> aborts at SQE[1] with -74 (-EBADMSG) and skips SQE[2] PIPE_WRITE!
+        let cqBeforeBad = ctrl[0].cqTail
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_BLK_READ_4K,
+            handleIdx: 0,
+            arenaOffset: arenaOff,
+            byteLen: 4096,
+            sectorOrArg: 8,
+            coroPtr: 0xc001_bad1,
+            enclave: slaEnc,
+            flags: lexring.SQE_F_IO_LINK,
+            pad: [0; 24]
+        }
+        sqT = sqT +% 1
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_VERIFY_CRC32C,
+            handleIdx: 0,
+            arenaOffset: arenaOff,
+            byteLen: 4096,
+            sectorOrArg: u64(goodCrc ^ 0xffff_ffff),
+            coroPtr: 0xc001_bad1,
+            enclave: slaEnc,
+            flags: lexring.SQE_F_IO_LINK,
+            pad: [0; 24]
+        }
+        sqT = sqT +% 1
+        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_PIPE_WRITE,
+            handleIdx: chainPipeHandle,
+            arenaOffset: arenaOff,
+            byteLen: 4096,
+            sectorOrArg: 0,
+            coroPtr: 0xc001_bad1,
+            enclave: slaEnc,
+            flags: 0,
+            pad: [0; 24]
+        }
+        sqT = sqT +% 1
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
+
+        let _wc1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, slaEnc)
+        statusArr[0] = 0
+        usedRing[1] = virtio_blk.VirtqUsedElem{id: 0, len: 4096}
+        usedHdr[1] = 2
+
+        sched.completeVirtioUsedRing(core1, r10, pm)
+        if ctrl[0].sqHead != sqT { return 1146 }
+        if core1.nativeRing.abortChain { return 1147 }
+        if ctrl[0].cqTail != (cqBeforeBad +% 1) { return 1148 }
+        let badCqe = cq[int(cqBeforeBad) & lexring.CQ_RING_MASK]
+        if badCqe.coroPtr != 0xc001_bad1 || badCqe.result != -74 { return 1149 }
+        match r10.tryPop() {
+            Some(_) { return 1150 } // SQE[2] PIPE_WRITE must NOT have executed!
+            None    {}
+        }
+
+        return 0
+    }
+
     return 999
 }
 """
@@ -1243,6 +1491,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 10 failed rc=%d\\n", rc); return 1; }
     printf("PASS Rung 1A VFS (rename/chmod/truncateTo/128KiB zero-leak) + vm.detachUserPage + envp ELF\\n");
+
+    /* ---- Step 11: Phase B (B1 + B2): CRC32C, VirtIO 8-slot headroom, Tiered WLM rings, SQE_F_IO_LINK ---- */
+    rc = bspMain(11, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 11 failed rc=%d\\n", rc); return 1; }
+    printf("PASS Phase B B1+B2: crc32c(\\"123456789\\")==0xe3069283, 8-slot DMA headroom, tiered WLM + 32ms floor, SQE_F_IO_LINK & -EBADMSG\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

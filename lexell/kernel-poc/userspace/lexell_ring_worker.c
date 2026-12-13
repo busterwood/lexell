@@ -52,7 +52,8 @@ struct SqEntry {
     uint8_t  qosClass;
     uint8_t  enclaveFlags;
     uint16_t deadlineTicks;
-    uint8_t  pad[28];
+    uint32_t flags;
+    uint8_t  pad[24];
 };
 
 struct CqEntry {

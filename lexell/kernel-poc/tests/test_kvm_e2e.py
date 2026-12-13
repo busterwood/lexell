@@ -1537,6 +1537,140 @@ def test_gate16_outbound_net_and_ext2_subdirs(tmpdir: Path, kbuild: Path) -> Non
     )
 
 
+def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 17] Running Phase B Milestones B1 (WLM Tiered Scheduler) & B2 (Chained SQ Channel Programs)...")
+
+    # --- 17A: WLM Tiered Scheduler + SYS_LEXELL_SET_ENCLAVE (452) ---
+    g17a_dir = tmpdir / "gate17a_wlm"
+    iso_root_a = g17a_dir / "iso_root"
+    boot_dir_a = iso_root_a / "boot"
+    boot_dir_a.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_a / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase15_wlm_test.c"),
+        "-o", str(boot_dir_a / "phase15_wlm_test.elf"),
+    ])
+
+    (boot_dir_a / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase15_wlm_test.elf\n"
+        "    module_cmdline: phase15_wlm_test\n"
+    )
+
+    disk_a = g17a_dir / "disk.raw"
+    disk_a.write_bytes(b"LexellWLM_012345" * (64 * 1024))
+    iso_a = g17a_dir / "kernel.iso"
+    build_limine_iso(iso_root_a, iso_a)
+
+    t_start_a = time.monotonic()
+    rc_a, log_a = run_qemu_iso(iso_a, disk_a, timeout=60)
+    elapsed_a = time.monotonic() - t_start_a
+    if rc_a != 33:
+        raise RuntimeError(f"Gate 17A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
+
+    for marker in ("WLM_SLA_PASS", "[core 0] process exited cleanly with status 0"):
+        if marker not in log_a:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 17A log:\n{log_a}")
+
+    tel_a = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_a,
+        re.MULTILINE,
+    )
+    if not tel_a:
+        raise RuntimeError(f"Missing telemetry line in Gate 17A log:\n{log_a}")
+    ticks_a, syscalls_a, preempts_a, virqs_a, live_a = (int(x) for x in tel_a.groups())
+    if live_a != 22:
+        raise RuntimeError(f"Gate 17A leaked physical frames! Expected live_pages == 22, got {live_a}\n{log_a}")
+
+    for line in log_a.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 17A (WLM): QEMU exit=33, ticks={ticks_a}, syscalls={syscalls_a}, "
+        f"preempts={preempts_a}, virtio_irqs={virqs_a}, live_pages={live_a} (== 22), elapsed={elapsed_a:.2f}s"
+    )
+
+    # --- 17B: Chained SQ Channel Programs (BLK_READ_4K -> VERIFY_CRC32C -> PIPE_WRITE) ---
+    g17b_dir = tmpdir / "gate17b_channel"
+    iso_root_b = g17b_dir / "iso_root"
+    boot_dir_b = iso_root_b / "boot"
+    boot_dir_b.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_b / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "channel_sink.c"),
+        "-o", str(boot_dir_b / "channel_sink.elf"),
+    ])
+    run_checked([
+        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
+        str(KERNEL_POC / "userspace" / "channel_worker.c"),
+        "-o", str(boot_dir_b / "channel_worker.elf"),
+    ])
+
+    (boot_dir_b / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/channel_sink.elf\n"
+        "    module_cmdline: channel_sink\n"
+        "    module_path: boot():/boot/channel_worker.elf\n"
+        "    module_cmdline: channel_worker\n"
+    )
+
+    disk_b = g17b_dir / "disk.raw"
+    blocks = bytearray(1024 * 1024)
+    for b in range(16):
+        base = b * 4096
+        for i in range(4096):
+            blocks[base + i] = (b * 37 + i * 13 + 7) & 0xff
+    disk_b.write_bytes(bytes(blocks))
+
+    iso_b = g17b_dir / "kernel.iso"
+    build_limine_iso(iso_root_b, iso_b)
+
+    t_start_b = time.monotonic()
+    rc_b, log_b = run_qemu_iso(iso_b, disk_b, timeout=60)
+    elapsed_b = time.monotonic() - t_start_b
+    if rc_b != 33:
+        raise RuntimeError(f"Gate 17B QEMU exited with status {rc_b} (expected 33)\n{log_b}")
+
+    for marker in (
+        "CHANNEL_CHAIN_PASS",
+        "corrupt_aborted=-74",
+        "io_syscalls=0",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_b:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 17B log:\n{log_b}")
+
+    tel_b = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_b,
+        re.MULTILINE,
+    )
+    if not tel_b:
+        raise RuntimeError(f"Missing telemetry line in Gate 17B log:\n{log_b}")
+    ticks_b, syscalls_b, preempts_b, virqs_b, live_b = (int(x) for x in tel_b.groups())
+    if live_b != 22:
+        raise RuntimeError(f"Gate 17B leaked physical frames! Expected live_pages == 22, got {live_b}\n{log_b}")
+
+    for line in log_b.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 17B (Channel): QEMU exit=33, ticks={ticks_b}, syscalls={syscalls_b}, "
+        f"preempts={preempts_b}, virtio_irqs={virqs_b}, live_pages={live_b} (== 22), elapsed={elapsed_b:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -1555,11 +1689,12 @@ def main() -> int:
         test_gate14_epoll_nonblock_signals(tmpdir, kbuild)
         test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
         test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
+        test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-16) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-17) PASSED!")
     return 0
 
 

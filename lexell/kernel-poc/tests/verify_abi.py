@@ -190,6 +190,7 @@ ABI_SPECS = [
         "f_sectorOrArg": 16,
         "f_coroPtr": 24,
         "f_enclave": 32,
+        "f_flags": 36,
     }),
     ("CqEntry", "lexring_CqEntry", 16, None, {
         "f_coroPtr": 0,
@@ -382,6 +383,7 @@ def main() -> int:
             + "_Static_assert(offsetof(struct SqEntry, sectorOrArg) == 16, \"worker SqEntry.sectorOrArg\");\n"
             + "_Static_assert(offsetof(struct SqEntry, coroPtr) == 24, \"worker SqEntry.coroPtr\");\n"
             + "_Static_assert(offsetof(struct SqEntry, qosClass) == 32, \"worker SqEntry.qosClass\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, flags) == 36, \"worker SqEntry.flags\");\n"
             + "_Static_assert(sizeof(struct CqEntry) == 16, \"worker CqEntry sizeof\");\n"
             + "_Static_assert(offsetof(struct CqEntry, coroPtr) == 0, \"worker CqEntry.coroPtr\");\n"
             + "_Static_assert(offsetof(struct CqEntry, result) == 8, \"worker CqEntry.result\");\n"
