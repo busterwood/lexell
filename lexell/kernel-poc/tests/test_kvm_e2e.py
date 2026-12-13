@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-8)."""
+"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-9)."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -508,6 +509,147 @@ def test_gate8_shell_vfs_and_native_lexell(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def get_cached_musl_lxlc() -> Path:
+    seed_c = REPO_ROOT / "lexell" / "compiler" / "seed" / "lxlc.c"
+    h = hashlib.sha256()
+    with seed_c.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()[:12]
+    cache_dir = Path(os.environ.get("TMPDIR") or "/tmp")
+    cached_elf = cache_dir / f"lexell-lxlc-musl-{digest}.elf"
+    if cached_elf.exists():
+        print(f"  [Gate 9] Using cached static musl lxlc: {cached_elf}")
+        return cached_elf
+
+    print(f"  [Gate 9] Compiling {seed_c.name} with {MUSL_GCC} -static -O2 -w -std=gnu11 -lm -> {cached_elf}...")
+    tmp_elf = cache_dir / f".lexell-lxlc-musl-{digest}.{os.getpid()}.tmp"
+    try:
+        run_checked([
+            MUSL_GCC, "-static", "-O2", "-w", "-std=gnu11",
+            str(seed_c), "-lm", "-o", str(tmp_elf),
+        ], timeout=300)
+        os.replace(tmp_elf, cached_elf)
+    finally:
+        if tmp_elf.exists():
+            tmp_elf.unlink()
+    return cached_elf
+
+
+def collect_std_lib_closure() -> list[Path]:
+    seen: set[str] = set()
+    queue = ["std"]
+    files: list[Path] = []
+    import_re = re.compile(r'^\s*import\s+"([^"]+)"', re.MULTILINE)
+    while queue:
+        mod = queue.pop(0)
+        if mod in seen:
+            continue
+        seen.add(mod)
+        mod_path = LXL_LIB / f"{mod}.lxl"
+        if not mod_path.is_file():
+            raise RuntimeError(f"Missing Lexell stdlib module required by std.lxl closure: {mod_path}")
+        files.append(mod_path)
+        for imp in import_re.findall(mod_path.read_text()):
+            dep = imp.lstrip("./")
+            if dep not in seen:
+                queue.append(dep)
+    return sorted(files, key=lambda p: p.name)
+
+
+def test_gate9_lxlc_on_lexellkernel(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 9] Running lxlc inside LexellKernel on live 2-core KVM (compile .lxl -> native ELF64 + execute)...")
+    g9_dir = tmpdir / "gate9_selfhost"
+    iso_root = g9_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "selfhost_test.c"),
+        "-o", str(boot_dir / "selfhost_test.elf"),
+    ])
+    run_checked([
+        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
+        "-DTOTAL_BLOCKS_TO_STREAM=2",
+        str(KERNEL_POC / "userspace" / "lexell_ring_worker.c"),
+        "-o", str(boot_dir / "lexell_ring_worker_2blk.elf"),
+    ])
+
+    lxlc_elf = get_cached_musl_lxlc()
+    lib_files = collect_std_lib_closure()
+    print(f"  [Gate 9] Packaging /bin/lxlc ({lxlc_elf.stat().st_size} bytes) + {len(lib_files)} stdlib files: {[p.name for p in lib_files]}")
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "bin/lxlc", lxlc_elf.read_bytes(), 0o755)
+        for lib_path in lib_files:
+            add_tar_bytes(tf, f"lib/{lib_path.name}", lib_path.read_bytes(), 0o644)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/selfhost_test.elf\n"
+        "    module_cmdline: selfhost_test\n"
+        "    module_path: boot():/boot/lexell_ring_worker_2blk.elf\n"
+        "    module_cmdline: lexell_ring_worker_2blk\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_path = g9_dir / "disk.raw"
+    disk_path.write_bytes(DISK_LINE * 16384)  # 1 MiB
+
+    iso_path = g9_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=120)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 9 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[core 0] mounted ustar initramfs",
+        "[compiled on LexellKernel!] factorial(10)=3628800 sumSq=385",
+        "[selfhost @ core 0] ALL GATE 9 SELF-HOSTING CHECKS PASSED!",
+        "[lexell worker @ core 1] ring complete: blocks=2 bytes=8192 io_syscalls=0 setup_syscalls=1",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 9 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 9 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages > 24:
+        raise RuntimeError(
+            f"Gate 9 leaked physical frames! Expected live_pages <= 24 (kernel baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 9: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (<= 24 baseline), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -518,11 +660,12 @@ def main() -> int:
         test_gates_2_4_compat_preempt(tmpdir, kbuild)
         test_gate7_process_lifecycle(tmpdir, kbuild)
         test_gate8_shell_vfs_and_native_lexell(tmpdir, kbuild)
+        test_gate9_lxlc_on_lexellkernel(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-8) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-9) PASSED!")
     return 0
 
 

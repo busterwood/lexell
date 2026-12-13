@@ -805,6 +805,151 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 10 {
+        // Rung 1A: CoreVfs.rename/chmod/truncateTo + 128 KiB tmpfs growth zero-leak + vm.detachUserPage + envp ELF
+        let baseline = core0.pool.livePages()
+        core0.vfs.init()
+
+        // 1. 128 KiB tmpfs growth zero-leak + truncateTo (extend, shrink, zero)
+        let bigIdx = core0.vfs.createFile("/tmp/big.bin".bytes(), 0x81a4)
+        if bigIdx < 0 { return 1001 }
+        var chunk: [4096]byte = [0; 4096]
+        for i in 0..4096 { chunk[i] = byte((i * 7 + 3) & 0xff) }
+        // Write 128 KiB (32 pages) in 4 KiB increments
+        for blk in 0..32 {
+            chunk[0] = byte(blk)
+            let wres = core0.vfs.writeFile(mut &core0.pool, pm, bigIdx, u32(blk * 4096), &chunk)
+            if wres != 4096 { return 1002 }
+        }
+        if core0.vfs.nodes[bigIdx].size != 131072 { return 1003 }
+        if core0.vfs.nodes[bigIdx].capBytes != 131072 { return 1004 }
+        if core0.pool.livePages() != baseline + 32 { return 1005 }
+
+        // Verify contents across the 128 KiB file
+        var rblk: [64]byte = [0; 64]
+        for blk in 0..32 {
+            if core0.vfs.readFile(pm, bigIdx, u32(blk * 4096), mut &rblk) != 64 { return 1006 }
+            if rblk[0] != byte(blk) || rblk[1] != byte(10) { return 1007 }
+        }
+
+        // chmod check
+        if core0.vfs.chmod("/tmp/big.bin".bytes(), 0x1ed) != 0 { return 1008 }
+        if (core0.vfs.nodes[bigIdx].mode & 0x0fff) != 0x1ed { return 1009 }
+        if core0.vfs.chmod("/tmp/missing".bytes(), 0x1a4) != -2 { return 1010 }
+
+        // truncateTo shrink + re-extend zero check + truncate to 0 frees pages
+        if core0.vfs.truncateTo(mut &core0.pool, pm, bigIdx, 100) != 0 { return 1011 }
+        if core0.vfs.nodes[bigIdx].size != 100 { return 1012 }
+        if core0.vfs.truncateTo(mut &core0.pool, pm, bigIdx, 200) != 0 { return 1013 }
+        if core0.vfs.readFile(pm, bigIdx, 100, mut &rblk) != 64 { return 1014 }
+        for k in 0..64 {
+            if rblk[k] != 0 { return 1015 }
+        }
+        if core0.vfs.truncateTo(mut &core0.pool, pm, bigIdx, 0) != 0 { return 1016 }
+        if core0.pool.livePages() != baseline { return 1017 }
+
+        // 2. rename checks (file rename, overwrite, dir rename updating children, error cases)
+        if core0.vfs.createDir("/tmp/d1".bytes(), 0x41ed) < 0 { return 1018 }
+        let f1 = core0.vfs.createFile("/tmp/d1/a.txt".bytes(), 0x81a4)
+        if f1 < 0 { return 1019 }
+        var msg: [4]byte = [0; 4]
+        copyLit(mut &msg, 0, "test")
+        if core0.vfs.writeFile(mut &core0.pool, pm, f1, 0, &msg) != 4 { return 1020 }
+
+        if core0.vfs.rename(mut &core0.pool, pm, "/tmp/d1/a.txt".bytes(), "/tmp/d1/b.txt".bytes()) != 0 { return 1021 }
+        if core0.vfs.find("/tmp/d1/a.txt".bytes()) >= 0 { return 1022 }
+        if core0.vfs.find("/tmp/d1/b.txt".bytes()) < 0 { return 1023 }
+
+        // Overwrite existing file (/tmp/big.bin -> /tmp/d1/b.txt frees old f1 page!)
+        if core0.vfs.rename(mut &core0.pool, pm, "/tmp/big.bin".bytes(), "/tmp/d1/b.txt".bytes()) != 0 { return 1024 }
+        if core0.vfs.find("/tmp/big.bin".bytes()) >= 0 { return 1025 }
+        if core0.pool.livePages() != baseline { return 1026 }
+
+        // Rename directory /tmp/d1 -> /tmp/d2 (must update child /tmp/d1/b.txt -> /tmp/d2/b.txt)
+        if core0.vfs.rename(mut &core0.pool, pm, "/tmp/d1".bytes(), "/tmp/d2".bytes()) != 0 { return 1027 }
+        if core0.vfs.find("/tmp/d2".bytes()) < 0 { return 1028 }
+        if core0.vfs.find("/tmp/d2/b.txt".bytes()) < 0 { return 1029 }
+        if core0.vfs.rename(mut &core0.pool, pm, "/tmp/nope".bytes(), "/tmp/x".bytes()) != -2 { return 1030 }
+        if core0.vfs.unlink(mut &core0.pool, pm, "/tmp/d2/b.txt".bytes(), false) != 0 { return 1031 }
+        if core0.vfs.unlink(mut &core0.pool, pm, "/tmp/d2".bytes(), true) != 0 { return 1032 }
+        if core0.pool.livePages() != baseline { return 1033 }
+
+        // 3. vm.detachUserPage (zero-copy remap + zero-leak free)
+        let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
+            Ok(c)  { c }
+            Err(_) { return 1034 }
+        }
+        let pg = match core0.pool.allocZeroed(pm) { Some(f) { f } None { return 1035 } }
+        let pgWords = pm.sliceMut[u64](pg, 512)
+        pgWords[0] = 0xcafe_babe_1122_3344
+        let _m1 = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0000_2000_0000_0000, pg, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_)  { true }
+            Err(_) { return 1036 }
+        }
+        let liveBeforeDetach = core0.pool.livePages()
+        let detached = match vm.detachUserPage(pm, uCr3, 0x0000_2000_0000_0000) {
+            Some(e) { e }
+            None    { return 1037 }
+        }
+        if core0.pool.livePages() != liveBeforeDetach { return 1038 }
+        if (detached & vm.PTE_ADDR_MASK) != pg { return 1039 }
+        match vm.lookupUserPage(pm, uCr3, 0x0000_2000_0000_0000) {
+            Some(_) { return 1040 }
+            None    {}
+        }
+        let _m2 = match vm.mapUserPage(
+            mut &core0.pool, pm, uCr3, 0x0000_2000_0001_0000,
+            detached & vm.PTE_ADDR_MASK, detached & (vm.PTE_WRITABLE | vm.PTE_NX)
+        ) {
+            Ok(_)  { true }
+            Err(_) { return 1041 }
+        }
+        let lookedUp = match vm.lookupUserPage(pm, uCr3, 0x0000_2000_0001_0000) {
+            Some(p) { p }
+            None    { return 1042 }
+        }
+        if lookedUp != pg { return 1043 }
+        let _f4 = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
+        if core0.pool.livePages() != baseline { return 1044 }
+
+        // 4. elf.loadStaticElfArgvEnvp stack layout + zero-leak
+        var aBuf: [512]byte = [0; 512]
+        var aLens: [8]u16   = [0; 8]
+        copyLit(mut &aBuf, 0, "/bin/app")
+        aLens[0] = 8
+        copyLit(mut &aBuf, 8, "--flag")
+        aLens[1] = 6
+
+        var eBuf: [512]byte = [0; 512]
+        var eLens: [8]u16   = [0; 8]
+        copyLit(mut &eBuf, 0, "PATH=/bin")
+        eLens[0] = 9
+        copyLit(mut &eBuf, 9, "HOME=/")
+        eLens[1] = 6
+
+        let modBytes = arch.bootModuleSlice(elfVaddr, elfSize)
+        let loaded4 = match elf.loadStaticElfArgvEnvp(
+            mut &core0.pool, pm, KERNEL_CR3_PHYS, modBytes, &aBuf, &aLens, 2, &eBuf, &eLens, 2
+        ) {
+            Ok(l)  { l }
+            Err(_) { return 1045 }
+        }
+        if (loaded4.initialRsp & 0xf) != 0 { return 1046 }
+        let spPhys4 = match vm.lookupUserPage(pm, loaded4.cr3, loaded4.initialRsp & pmm.PAGE_MASK) {
+            Some(p) { p }
+            None    { return 1047 }
+        }
+        let spW = pm.sliceMut[u64](spPhys4 + (loaded4.initialRsp & 0xfff), 16)
+        // [0]=argc(2), [1]=argv0, [2]=argv1, [3]=0, [4]=envp0, [5]=envp1, [6]=0, [7]=AT_PAGESZ(6)
+        if spW[0] != 2 || spW[3] != 0 || spW[4] == 0 || spW[5] == 0 || spW[6] != 0 || spW[7] != 6 {
+            return 1048
+        }
+        let _f5 = vm.freeUserAddressSpace(mut &core0.pool, pm, loaded4.cr3)
+        if core0.pool.livePages() != baseline { return 1049 }
+
+        return 0
+    }
+
     return 999
 }
 """
@@ -1083,6 +1228,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 9 failed rc=%d\\n", rc); return 1; }
     printf("PASS Phase 8A VFS (ustar initrd + tmpfs grow/read/unlink) + multi-arg ELF + local pipe destroy zero-leak\\n");
+
+    /* ---- Step 10: Rung 1A CoreVfs.rename/chmod/truncateTo + 128 KiB tmpfs + detachUserPage + envp ELF ---- */
+    rc = bspMain(10, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 10 failed rc=%d\\n", rc); return 1; }
+    printf("PASS Rung 1A VFS (rename/chmod/truncateTo/128KiB zero-leak) + vm.detachUserPage + envp ELF\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

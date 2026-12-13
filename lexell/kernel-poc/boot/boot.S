@@ -577,6 +577,28 @@ _start_bsp:
     cmp rcx, 2
     jl .Ldone_mods
     mov rdi, qword ptr [rsi + 8]
+    mov rax, qword ptr [rdi + 32]       /* limine_file.string (module_cmdline) */
+    test rax, rax
+    jz .Lmod1_regular
+    cmp byte ptr [rax + 0], 'i'
+    jne .Lmod1_regular
+    cmp byte ptr [rax + 1], 'n'
+    jne .Lmod1_regular
+    cmp byte ptr [rax + 2], 'i'
+    jne .Lmod1_regular
+    cmp byte ptr [rax + 3], 't'
+    jne .Lmod1_regular
+    cmp byte ptr [rax + 4], 'r'
+    jne .Lmod1_regular
+    cmp byte ptr [rax + 5], 'd'
+    jne .Lmod1_regular
+    mov rax, qword ptr [rdi + 8]
+    mov qword ptr [rbx + 72], rax
+    mov rax, qword ptr [rdi + 16]
+    mov qword ptr [rbx + 80], rax
+    mov byte ptr [rbx + 66], 2          /* mod2NoSpawn = 2 ("initrd") */
+    jmp .Ldone_mods
+.Lmod1_regular:
     mov rax, qword ptr [rdi + 8]
     mov qword ptr [rbx + 48], rax
     mov rax, qword ptr [rdi + 16]

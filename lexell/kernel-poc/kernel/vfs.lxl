@@ -2,9 +2,9 @@
 import "arch"
 import "./pmm"
 
-pub const VFS_MAX_NODES   = 64
+pub const VFS_MAX_NODES   = 96
 pub const VFS_PATH_MAX    = 64
-pub const TMPFS_MAX_BYTES: u32 = 65536
+pub const TMPFS_MAX_BYTES: u32 = 16 * 1024 * 1024
 
 pub const S_IFMT: u32  = 0xf000
 pub const S_IFDIR: u32 = 0x4000
@@ -27,7 +27,7 @@ pub type VfsNode = value record {
 }
 
 pub type CoreVfs = value record {
-    pub nodes: [64]VfsNode
+    pub nodes: [96]VfsNode
 }
 
 fn emptyNode(): VfsNode {
@@ -417,6 +417,227 @@ pub fn (v: &CoreVfs) readFile(
     return want
 }
 
+fn (v: mut &CoreVfs) ensureCapacity(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    nodeIdx: int,
+    needed: u32
+): i32 {
+    if needed == 0 || needed <= v.nodes[nodeIdx].capBytes {
+        return 0
+    }
+    if needed > TMPFS_MAX_BYTES {
+        return -28 // -ENOSPC
+    }
+
+    var targetCap: u32 = if v.nodes[nodeIdx].capBytes == 0 {
+        4096
+    } else {
+        v.nodes[nodeIdx].capBytes
+    }
+    while targetCap < needed {
+        if targetCap >= TMPFS_MAX_BYTES / 2 {
+            targetCap = TMPFS_MAX_BYTES
+            break
+        }
+        targetCap = targetCap * 2
+    }
+    if targetCap > TMPFS_MAX_BYTES {
+        targetCap = TMPFS_MAX_BYTES
+    }
+
+    let newPages = int((targetCap + 4095) / 4096)
+    let newBase = match pool.allocContiguousZeroed(pm, newPages) {
+        Some(p) { p }
+        None    { return -28 } // -ENOSPC
+    }
+
+    let oldSize = int(v.nodes[nodeIdx].size)
+    if v.nodes[nodeIdx].dataAddr != 0 && oldSize > 0 {
+        let words = oldSize / 8
+        if words > 0 {
+            let oldW = pm.sliceMut[u64](v.nodes[nodeIdx].dataAddr, words)
+            let newW = pm.sliceMut[u64](newBase, words)
+            for w in 0..words {
+                newW[w] = oldW[w]
+            }
+        }
+        let remStart = words * 8
+        if remStart < oldSize {
+            let oldB = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, oldSize)
+            let newB = pm.sliceMut[byte](newBase, oldSize)
+            for i in remStart..oldSize {
+                newB[i] = oldB[i]
+            }
+        }
+    }
+
+    if v.nodes[nodeIdx].dataAddr != 0 && v.nodes[nodeIdx].capBytes > 0 {
+        let oldPages = int(v.nodes[nodeIdx].capBytes / u32(pmm.PAGE_SIZE))
+        for p in 0..oldPages {
+            pool.freeFrame(pm, v.nodes[nodeIdx].dataAddr + u64(p) * pmm.PAGE_SIZE)
+        }
+    }
+    v.nodes[nodeIdx].dataAddr = newBase
+    v.nodes[nodeIdx].capBytes = u32(newPages) * u32(pmm.PAGE_SIZE)
+    return 0
+}
+
+pub fn (v: mut &CoreVfs) chmodNode(nodeIdx: int, mode: u32): i32 {
+    if nodeIdx < 0 || nodeIdx >= VFS_MAX_NODES || !v.nodes[nodeIdx].used {
+        return -9 // -EBADF
+    }
+    let ftype = v.nodes[nodeIdx].mode & S_IFMT
+    v.nodes[nodeIdx].mode = ftype | (mode & 0x0fff)
+    return 0
+}
+
+pub fn (v: mut &CoreVfs) chmod(path: &[byte], mode: u32): i32 {
+    let idx = v.find(path)
+    if idx < 0 {
+        return -2 // -ENOENT
+    }
+    return v.chmodNode(idx, mode)
+}
+
+pub fn (v: mut &CoreVfs) truncateTo(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    nodeIdx: int,
+    newSize: u32
+): i32 {
+    if nodeIdx < 0 || nodeIdx >= VFS_MAX_NODES || !v.nodes[nodeIdx].used {
+        return -9 // -EBADF
+    }
+    if v.nodes[nodeIdx].isDir {
+        return -21 // -EISDIR
+    }
+    if v.nodes[nodeIdx].isInitrd {
+        return -30 // -EROFS
+    }
+    if newSize > TMPFS_MAX_BYTES {
+        return -22 // -EINVAL
+    }
+    if newSize == 0 {
+        v.truncateFile(pool, pm, nodeIdx)
+        return 0
+    }
+    let oldSize = v.nodes[nodeIdx].size
+    if newSize <= oldSize {
+        if v.nodes[nodeIdx].dataAddr != 0 && newSize < oldSize {
+            let buf = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, int(oldSize))
+            for i in int(newSize)..int(oldSize) {
+                buf[i] = 0
+            }
+        }
+        v.nodes[nodeIdx].size = newSize
+        return 0
+    }
+
+    let cres = v.ensureCapacity(pool, pm, nodeIdx, newSize)
+    if cres < 0 {
+        return cres
+    }
+    if v.nodes[nodeIdx].dataAddr != 0 && oldSize < newSize {
+        let buf = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, int(newSize))
+        for i in int(oldSize)..int(newSize) {
+            buf[i] = 0
+        }
+    }
+    v.nodes[nodeIdx].size = newSize
+    return 0
+}
+
+pub fn (v: mut &CoreVfs) rename(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    oldPath: &[byte],
+    newPath: &[byte]
+): i32 {
+    let oldLen = len(oldPath)
+    let newLen = len(newPath)
+    if oldLen == 0 || oldPath[0] != byte('/') || newLen == 0 || newPath[0] != byte('/') {
+        return -22 // -EINVAL
+    }
+    if oldLen > VFS_PATH_MAX || newLen > VFS_PATH_MAX {
+        return -36 // -ENAMETOOLONG
+    }
+    let oldIdx = v.find(oldPath)
+    if oldIdx < 0 {
+        return -2 // -ENOENT
+    }
+    if v.nodes[oldIdx].pathLen == 1 && v.nodes[oldIdx].path[0] == byte('/') {
+        return -16 // -EBUSY
+    }
+    if bytesEqual(oldPath, newPath) {
+        return 0
+    }
+
+    let slash = findLastSlash(newPath)
+    if slash > 0 {
+        let pIdx = v.find(&newPath[0..slash])
+        if pIdx < 0 {
+            return -2 // -ENOENT
+        }
+        if !v.nodes[pIdx].isDir {
+            return -20 // -ENOTDIR
+        }
+    }
+
+    if v.nodes[oldIdx].isDir {
+        if newLen > oldLen && newPath[oldLen] == byte('/') && bytesEqual(&newPath[0..oldLen], oldPath) {
+            return -22 // -EINVAL (cannot move directory into itself)
+        }
+        for k in 0..VFS_MAX_NODES {
+            if k != oldIdx && v.nodes[k].used && int(v.nodes[k].pathLen) > oldLen {
+                if v.nodes[k].path[oldLen] == byte('/') && bytesEqual(&v.nodes[k].path[0..oldLen], oldPath) {
+                    let suffixLen = int(v.nodes[k].pathLen) - oldLen
+                    if newLen + suffixLen > VFS_PATH_MAX {
+                        return -36 // -ENAMETOOLONG
+                    }
+                }
+            }
+        }
+    }
+
+    let dstIdx = v.find(newPath)
+    if dstIdx >= 0 {
+        if v.nodes[oldIdx].isDir && !v.nodes[dstIdx].isDir {
+            return -20 // -ENOTDIR
+        }
+        if !v.nodes[oldIdx].isDir && v.nodes[dstIdx].isDir {
+            return -21 // -EISDIR
+        }
+        let ures = v.unlink(pool, pm, newPath, v.nodes[dstIdx].isDir)
+        if ures < 0 {
+            return ures
+        }
+    }
+
+    if v.nodes[oldIdx].isDir {
+        for k in 0..VFS_MAX_NODES {
+            if k != oldIdx && v.nodes[k].used && int(v.nodes[k].pathLen) > oldLen {
+                if v.nodes[k].path[oldLen] == byte('/') && bytesEqual(&v.nodes[k].path[0..oldLen], oldPath) {
+                    let kLen = int(v.nodes[k].pathLen)
+                    let suffixLen = kLen - oldLen
+                    var np: [64]byte = [0; 64]
+                    copyBytes(mut &np, 0, newPath, newLen)
+                    for s in 0..suffixLen {
+                        np[newLen + s] = v.nodes[k].path[oldLen + s]
+                    }
+                    v.nodes[k].path = np
+                    v.nodes[k].pathLen = u16(newLen + suffixLen)
+                }
+            }
+        }
+    }
+
+    v.nodes[oldIdx].path = [0; 64]
+    copyBytes(mut &v.nodes[oldIdx].path, 0, newPath, newLen)
+    v.nodes[oldIdx].pathLen = u16(newLen)
+    return 0
+}
+
 pub fn (v: mut &CoreVfs) writeFile(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
@@ -444,28 +665,9 @@ pub fn (v: mut &CoreVfs) writeFile(
     }
     let needed = u32(endPos)
 
-    if needed > v.nodes[nodeIdx].capBytes {
-        let newPages = int((needed + 4095) / 4096)
-        let newBase = match pool.allocContiguousZeroed(pm, newPages) {
-            Some(p) { p }
-            None    { return -28 } // -ENOSPC
-        }
-        let oldSize = int(v.nodes[nodeIdx].size)
-        if v.nodes[nodeIdx].dataAddr != 0 && oldSize > 0 {
-            let oldData = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, oldSize)
-            let newData = pm.sliceMut[byte](newBase, oldSize)
-            for i in 0..oldSize {
-                newData[i] = oldData[i]
-            }
-        }
-        if v.nodes[nodeIdx].dataAddr != 0 && v.nodes[nodeIdx].capBytes > 0 {
-            let oldPages = int(v.nodes[nodeIdx].capBytes / u32(pmm.PAGE_SIZE))
-            for p in 0..oldPages {
-                pool.freeFrame(pm, v.nodes[nodeIdx].dataAddr + u64(p) * pmm.PAGE_SIZE)
-            }
-        }
-        v.nodes[nodeIdx].dataAddr = newBase
-        v.nodes[nodeIdx].capBytes = u32(newPages) * u32(pmm.PAGE_SIZE)
+    let cres = v.ensureCapacity(pool, pm, nodeIdx, needed)
+    if cres < 0 {
+        return cres
     }
 
     let dst = pm.sliceMut[byte](v.nodes[nodeIdx].dataAddr, int(needed))

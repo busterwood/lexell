@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -91,11 +92,14 @@ static int parse_cmd(char *text, struct cmd_spec *out) {
 static int is_builtin(const char *cmd) {
     return strcmp(cmd, "cd") == 0 ||
            strcmp(cmd, "pwd") == 0 ||
+           strcmp(cmd, "ls") == 0 ||
            strcmp(cmd, "mkdir") == 0 ||
            strcmp(cmd, "rm") == 0 ||
            strcmp(cmd, "rmdir") == 0 ||
            strcmp(cmd, "echo") == 0 ||
-           strcmp(cmd, "uname") == 0;
+           strcmp(cmd, "uname") == 0 ||
+           strcmp(cmd, "help") == 0 ||
+           strcmp(cmd, "exit") == 0;
 }
 
 static int write_all(int fd, const char *buf, size_t len) {
@@ -141,6 +145,40 @@ static int run_builtin(const struct cmd_spec *cmd, int out_fd) {
         size_t len = strlen(cwd);
         cwd[len] = '\n';
         return (write_all(out_fd, cwd, len + 1) < 0) ? 1 : 0;
+    }
+
+    if (strcmp(name, "ls") == 0) {
+        const char *path = (cmd->argc > 1) ? cmd->argv[1] : ".";
+        DIR *dir = opendir(path);
+        if (!dir) {
+            perror("ls");
+            return 1;
+        }
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+                continue;
+            }
+            size_t nlen = strlen(ent->d_name);
+            if (write_all(out_fd, ent->d_name, nlen) < 0 ||
+                write_all(out_fd, "\n", 1) < 0) {
+                closedir(dir);
+                return 1;
+            }
+        }
+        closedir(dir);
+        return 0;
+    }
+
+    if (strcmp(name, "help") == 0) {
+        const char *msg =
+            "Builtins: cd pwd ls mkdir rm rmdir echo uname help exit\n"
+            "Supports: /bin commands, pipelines (a | b), redirects (> and >>)\n";
+        return (write_all(out_fd, msg, strlen(msg)) < 0) ? 1 : 0;
+    }
+
+    if (strcmp(name, "exit") == 0) {
+        return 0;
     }
 
     if (strcmp(name, "mkdir") == 0) {
@@ -249,11 +287,21 @@ static void exec_cmd_in_child(struct cmd_spec *cmd) {
         _exit(run_builtin(cmd, STDOUT_FILENO));
     }
     execve(cmd->argv[0], cmd->argv, envp);
+    if (!strchr(cmd->argv[0], '/')) {
+        char bin_path[256];
+        snprintf(bin_path, sizeof(bin_path), "/bin/%s", cmd->argv[0]);
+        execve(bin_path, cmd->argv, envp);
+    }
     perror("mini_sh: execve");
     _exit(127);
 }
 
 static int run_single(struct cmd_spec *cmd, char *cap, size_t cap_sz) {
+    if (strcmp(cmd->argv[0], "exit") == 0 && !cap) {
+        int code = (cmd->argc > 1) ? atoi(cmd->argv[1]) : 0;
+        fflush(stdout);
+        exit(code);
+    }
     if (is_builtin(cmd->argv[0]) && !cap) {
         int out_fd = STDOUT_FILENO;
         if (cmd->has_redir) {
@@ -536,9 +584,33 @@ static int run_gate8_verification(void) {
     return 0;
 }
 
+static int run_interactive_repl(void) {
+    char line[MAX_CMD_LEN];
+    printf("LexellKernel interactive shell (type 'help' for commands, 'exit' to quit)\n");
+    fflush(stdout);
+    for (;;) {
+        if (write_all(STDOUT_FILENO, "lexell# ", 8) < 0) {
+            break;
+        }
+        if (!fgets(line, sizeof(line), stdin)) {
+            printf("\n");
+            break;
+        }
+        char *trimmed = trim_ws(line);
+        if (*trimmed == '\0' || *trimmed == '#') {
+            continue;
+        }
+        run_c_script(trimmed);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
         return run_c_script(argv[2]);
+    }
+    if (isatty(STDIN_FILENO)) {
+        return run_interactive_repl();
     }
     return run_gate8_verification();
 }
