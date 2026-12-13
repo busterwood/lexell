@@ -72,7 +72,14 @@ def run_checked(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] 
     return res
 
 
-def run_qemu_iso(iso_path: Path, disk_path: Path, *, timeout: int = 60, smp: int = 2) -> tuple[int, str]:
+def run_qemu_iso(
+    iso_path: Path,
+    disk_path: Path,
+    *,
+    timeout: int = 60,
+    smp: int = 2,
+    extra_args: tuple[str, ...] | list[str] = (),
+) -> tuple[int, str]:
     cmd = [
         QEMU,
         "-enable-kvm",
@@ -86,6 +93,7 @@ def run_qemu_iso(iso_path: Path, disk_path: Path, *, timeout: int = 60, smp: int
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         "-drive", f"file={disk_path},if=none,id=nvm,format=raw",
         "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        *extra_args,
         "-cdrom", str(iso_path),
     ]
     res = subprocess.run(
@@ -1395,6 +1403,140 @@ def test_gate15_mainframe_frr_ffdc(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate16_outbound_net_and_ext2_subdirs(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 16] Running outbound TCP connect + loopback + UDP + AF_UNIX + ext2 subdirs E2E...")
+    g16_dir = tmpdir / "gate16_net_ext2"
+    iso_root = g16_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase14_net_ext2_test.c"),
+        "-o", str(boot_dir / "phase14_net_ext2_test.elf"),
+    ])
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(45.0)
+    host_port = srv.getsockname()[1]
+
+    host_seen: list[bytes] = []
+    srv_errors: list[str] = []
+
+    def echo_server() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(10.0)
+                chunks: list[bytes] = []
+                while sum(len(c) for c in chunks) < 14:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+                host_seen.append(data)
+                conn.sendall(b"ECHO:" + data)
+        except Exception as exc:
+            srv_errors.append(repr(exc))
+        finally:
+            srv.close()
+
+    srv_thr = threading.Thread(target=echo_server, daemon=True)
+    srv_thr.start()
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "etc/host_port", f"{host_port}\n".encode("ascii"), 0o644)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase14_net_ext2_test.elf\n"
+        "    module_cmdline: phase14_net_ext2_test\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext2_img = g16_dir / "ext2.img"
+    ext2_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext2", "-b", "4096", "-F", "-L", "lexell", str(ext2_img)])
+
+    iso_path = g16_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        ext2_img,
+        timeout=60,
+        extra_args=["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"],
+    )
+    elapsed_s = time.monotonic() - t_start
+    srv_thr.join(timeout=2.0)
+
+    if rc != 33:
+        raise RuntimeError(f"Gate 16 QEMU exited with status {rc} (expected 33)\n{log}")
+    if srv_errors:
+        raise RuntimeError(f"Gate 16 host echo server error: {srv_errors}\n{log}")
+    if host_seen != [b"HELLO_HOST_TCP"]:
+        raise RuntimeError(f"Gate 16 host echo server saw {host_seen!r}, expected [b'HELLO_HOST_TCP']\n{log}")
+
+    required_markers = [
+        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[core 0] virtio-net-pci online (ip=10.0.2.15)",
+        f"[phase14_net_ext2 @ core 0] PASS: outbound TCP connect(10.0.2.2:{host_port}) + getsockname/getpeername + sendmsg/recvmsg",
+        "[phase14_net_ext2 @ core 0] PASS: 127.0.0.1:9090 loopback TCP client <-> server",
+        "[phase14_net_ext2 @ core 0] PASS: UDP SOCK_DGRAM loopback sendto/recvfrom",
+        "[phase14_net_ext2 @ core 0] PASS: AF_UNIX socketpair + epoll_wait bidirectional IPC",
+        "[phase14_net_ext2 @ core 0] PASS: persistent ext2 subdirs (mkdir/rmdir/ENOTEMPTY/nested file/readdir)",
+        "PHASE14_GATE16_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 16 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 16 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 60:
+        raise RuntimeError(
+            f"Gate 16 leaked physical frames! Expected live_pages == 60 (58 net + 2 ext2), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext2_img)])
+    print("  [host e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    cat_res = run_checked(["debugfs", "-R", "cat /work/sub/hello.txt", str(ext2_img)])
+    if cat_res.stdout != "nested ext2 persistence ok\n":
+        raise RuntimeError(
+            f"Host debugfs cat /work/sub/hello.txt mismatch: got {cat_res.stdout!r}"
+        )
+    print("  [host debugfs] cat /work/sub/hello.txt OK (27 bytes)")
+
+    print(
+        f"  PASS Gate 16: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 60 net+ext2 zero-leak), "
+        f"e2fsck=0, host_tcp_echo={host_seen[0]!r}, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -1412,11 +1554,12 @@ def main() -> int:
         test_gate13_dynamic_elf_and_host_apps(tmpdir, kbuild)
         test_gate14_epoll_nonblock_signals(tmpdir, kbuild)
         test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
+        test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-15) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-16) PASSED!")
     return 0
 
 

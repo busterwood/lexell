@@ -700,6 +700,101 @@ fn (e: &CoreExt2) freeInode(
     }
 }
 
+fn (e: &CoreExt2) updateBgUsedDirs(
+    vq: mut &virtio_blk.CoreBlkQueue,
+    pm: arch.PhysMapper,
+    grp: u32,
+    deltaDirs: i32
+): bool {
+    let descByte = u64(grp) * 32
+    let bgdtBlk  = 1 + descByte / 4096
+    let off      = int(descByte % 4096)
+    if !vq.syncIo4k(pm, false, bgdtBlk, e.scratchPhys) {
+        return false
+    }
+    let bg      = pm.sliceMut[byte](e.scratchPhys, 4096)
+    let oldDirs = getU16LE(bg, off + 16)
+    let newDirs = u16(int(oldDirs) + int(deltaDirs))
+    putU16LE(bg, off + 16, newDirs)
+    return vq.syncIo4k(pm, true, bgdtBlk, e.scratchPhys)
+}
+
+fn (e: &CoreExt2) resolveParent(
+    vq: mut &virtio_blk.CoreBlkQueue,
+    pm: arch.PhysMapper,
+    relPath: &[byte],
+    parentOut: mut &u32,
+    baseStartOut: mut &int,
+    baseEndOut: mut &int
+): i32 {
+    let n = len(relPath)
+    if n == 0 {
+        return -22 // -EINVAL
+    }
+    let slash = findLastSlash(relPath)
+    if slash < 0 {
+        if n > 255 {
+            return -36 // -ENAMETOOLONG
+        }
+        parentOut    = EXT2_ROOT_INO
+        baseStartOut = 0
+        baseEndOut   = n
+        return 0
+    }
+    if slash + 1 >= n {
+        return -22 // -EINVAL
+    }
+    var cur = EXT2_ROOT_INO
+    var i = 0
+    while i < slash {
+        while i < slash && relPath[i] == byte('/') {
+            i += 1
+        }
+        if i >= slash {
+            break
+        }
+        var end = i
+        while end < slash && relPath[end] != byte('/') {
+            end += 1
+        }
+        var cMode: u16  = 0
+        var cSize: u32  = 0
+        var cLinks: u16 = 0
+        var cBlocks: u32 = 0
+        var cPtrs: [15]u32 = [0; 15]
+        if !e.readInodeFull(vq, pm, cur, mut &cMode, mut &cSize, mut &cLinks, mut &cBlocks, mut &cPtrs) {
+            return -2 // -ENOENT
+        }
+        if (cMode & EXT2_S_IFMT) != EXT2_S_IFDIR {
+            return -20 // -ENOTDIR
+        }
+        cur = e.lookupInDir(vq, pm, cur, &relPath[i..end])
+        if cur == 0 {
+            return -2 // -ENOENT
+        }
+        i = end
+    }
+    var pMode: u16  = 0
+    var pSize: u32  = 0
+    var pLinks: u16 = 0
+    var pBlocks: u32 = 0
+    var pPtrs: [15]u32 = [0; 15]
+    if !e.readInodeFull(vq, pm, cur, mut &pMode, mut &pSize, mut &pLinks, mut &pBlocks, mut &pPtrs) {
+        return -2 // -ENOENT
+    }
+    if (pMode & EXT2_S_IFMT) != EXT2_S_IFDIR {
+        return -20 // -ENOTDIR
+    }
+    let baseLen = n - (slash + 1)
+    if baseLen <= 0 || baseLen > 255 {
+        return -36 // -ENAMETOOLONG
+    }
+    parentOut    = cur
+    baseStartOut = slash + 1
+    baseEndOut   = n
+    return 0
+}
+
 fn (e: &CoreExt2) splitParentAndBase(
     vq: mut &virtio_blk.CoreBlkQueue,
     pm: arch.PhysMapper,
@@ -708,51 +803,7 @@ fn (e: &CoreExt2) splitParentAndBase(
     baseStartOut: mut &int,
     baseEndOut: mut &int
 ): bool {
-    let n = len(relPath)
-    if n == 0 {
-        return false
-    }
-    let slash = findLastSlash(relPath)
-    if slash < 0 {
-        parentOut    = EXT2_ROOT_INO
-        baseStartOut = 0
-        baseEndOut   = n
-        return n <= 255
-    }
-    if slash + 1 >= n {
-        return false
-    }
-    var pIno = EXT2_ROOT_INO
-    if slash > 0 {
-        var cur = EXT2_ROOT_INO
-        var i = 0
-        while i < slash {
-            while i < slash && relPath[i] == byte('/') {
-                i += 1
-            }
-            if i >= slash {
-                break
-            }
-            var end = i
-            while end < slash && relPath[end] != byte('/') {
-                end += 1
-            }
-            cur = e.lookupInDir(vq, pm, cur, &relPath[i..end])
-            if cur == 0 {
-                return false
-            }
-            i = end
-        }
-        pIno = cur
-    }
-    let baseLen = n - (slash + 1)
-    if baseLen <= 0 || baseLen > 255 {
-        return false
-    }
-    parentOut    = pIno
-    baseStartOut = slash + 1
-    baseEndOut   = n
-    return true
+    return e.resolveParent(vq, pm, relPath, parentOut, baseStartOut, baseEndOut) == 0
 }
 
 fn (e: &CoreExt2) appendDirEntry(
@@ -1217,6 +1268,408 @@ pub fn (e: mut &CoreExt2) unlinkFile(
                             let _ = vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
                         }
                     }
+                    return 0
+                }
+            }
+            prevPos = pos
+            pos += dRecLen
+        }
+    }
+    return -2 // -ENOENT
+}
+
+fn (e: &CoreExt2) findNameInDir(
+    vq: mut &virtio_blk.CoreBlkQueue,
+    pm: arch.PhysMapper,
+    dirIno: u32,
+    targetIno: u32,
+    nameOut: mut &[byte]
+): int {
+    var mode: u16  = 0
+    var dirSize: u32 = 0
+    var links: u16 = 0
+    var blocks: u32 = 0
+    var ptrs: [15]u32 = [0; 15]
+    if !e.readInodeFull(vq, pm, dirIno, mut &mode, mut &dirSize, mut &links, mut &blocks, mut &ptrs) {
+        return -1
+    }
+    if (mode & EXT2_S_IFMT) != EXT2_S_IFDIR {
+        return -1
+    }
+    var indLoaded = false
+    let numBlks   = (dirSize + 4095) / 4096
+    var bIdx: u32 = 0
+    while bIdx < numBlks {
+        let diskBlk = e.getDataBlockNum(vq, pm, &ptrs, bIdx, mut &indLoaded)
+        if diskBlk != 0 && vq.syncIo4k(pm, false, u64(diskBlk), e.scratchPhys) {
+            let buf = pm.sliceMut[byte](e.scratchPhys, 4096)
+            var pos = 0
+            while pos + 8 <= 4096 {
+                let dIno     = ring.getU32LE(buf, pos + 0)
+                let dRecLen  = int(getU16LE(buf, pos + 4))
+                let dNameLen = int(buf[pos + 6])
+                if dRecLen < 8 || pos + dRecLen > 4096 {
+                    break
+                }
+                if dIno == targetIno && dNameLen > 0 && pos + 8 + dNameLen <= 4096 {
+                    let isDot  = dNameLen == 1 && buf[pos + 8] == byte('.')
+                    let isDot2 = dNameLen == 2 && buf[pos + 8] == byte('.') && buf[pos + 9] == byte('.')
+                    if !isDot && !isDot2 && dNameLen <= len(nameOut) {
+                        for c in 0..dNameLen {
+                            nameOut[c] = buf[pos + 8 + c]
+                        }
+                        return dNameLen
+                    }
+                }
+                pos += dRecLen
+            }
+        }
+        bIdx += 1
+    }
+    return -1
+}
+
+pub fn (e: mut &CoreExt2) buildDirPath(
+    vq: mut &virtio_blk.CoreBlkQueue,
+    pm: arch.PhysMapper,
+    dirIno: u32,
+    out: mut &[byte]
+): int {
+    if !e.mounted || len(out) < 4 {
+        return -1
+    }
+    out[0] = byte('/')
+    out[1] = byte('m')
+    out[2] = byte('n')
+    out[3] = byte('t')
+    if dirIno == EXT2_ROOT_INO {
+        return 4
+    }
+    var segNames: [8][64]byte = [[0; 64]; 8]
+    var segLens: [8]int       = [0; 8]
+    var depth = 0
+    var cur   = dirIno
+    let dotdot: &str = ".."
+    while cur != EXT2_ROOT_INO && depth < 8 {
+        let pIno = e.lookupInDir(vq, pm, cur, dotdot.bytes())
+        if pIno == 0 || pIno == cur {
+            return -1
+        }
+        let nlen = e.findNameInDir(vq, pm, pIno, cur, mut &segNames[depth])
+        if nlen <= 0 {
+            return -1
+        }
+        segLens[depth] = nlen
+        depth += 1
+        cur = pIno
+    }
+    if cur != EXT2_ROOT_INO {
+        return -1
+    }
+    var pos = 4
+    var d   = depth - 1
+    while d >= 0 {
+        if pos + 1 + segLens[d] > len(out) {
+            return -1
+        }
+        out[pos] = byte('/')
+        pos += 1
+        for k in 0..segLens[d] {
+            out[pos + k] = segNames[d][k]
+        }
+        pos += segLens[d]
+        d -= 1
+    }
+    return pos
+}
+
+pub fn (e: mut &CoreExt2) createDir(
+    vq: mut &virtio_blk.CoreBlkQueue,
+    pm: arch.PhysMapper,
+    relPath: &[byte],
+    mode: u16
+): i32 {
+    if !e.mounted {
+        return -5 // -EIO
+    }
+    if len(relPath) == 0 {
+        return -17 // -EEXIST
+    }
+    var parentIno: u32 = 0
+    var baseStart = 0
+    var baseEnd   = 0
+    let rc = e.resolveParent(vq, pm, relPath, mut &parentIno, mut &baseStart, mut &baseEnd)
+    if rc != 0 {
+        return rc
+    }
+    let baseName = &relPath[baseStart..baseEnd]
+    if (len(baseName) == 1 && baseName[0] == byte('.')) ||
+       (len(baseName) == 2 && baseName[0] == byte('.') && baseName[1] == byte('.')) {
+        return -17 // -EEXIST
+    }
+    if e.lookupInDir(vq, pm, parentIno, baseName) != 0 {
+        return -17 // -EEXIST
+    }
+
+    let newIno = e.allocInode(vq, pm)
+    if newIno == 0 {
+        return -28 // -ENOSPC
+    }
+    let newBlk = e.allocBlock(vq, pm)
+    if newBlk == 0 {
+        e.freeInode(vq, pm, newIno)
+        return -28 // -ENOSPC
+    }
+
+    // Initialize directory block with "." and ".."
+    zeroPage(pm, e.scratchPhys)
+    let dirBlkBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
+    ring.putU32LE(dirBlkBuf, 0, newIno)
+    putU16LE(dirBlkBuf, 4, 12)
+    dirBlkBuf[6] = 1
+    dirBlkBuf[7] = EXT2_FT_DIR
+    dirBlkBuf[8] = byte('.')
+
+    ring.putU32LE(dirBlkBuf, 12, parentIno)
+    putU16LE(dirBlkBuf, 16, 4084)
+    dirBlkBuf[18] = 2
+    dirBlkBuf[19] = EXT2_FT_DIR
+    dirBlkBuf[20] = byte('.')
+    dirBlkBuf[21] = byte('.')
+    if !vq.syncIo4k(pm, true, u64(newBlk), e.scratchPhys) {
+        e.freeBlock(vq, pm, newBlk)
+        e.freeInode(vq, pm, newIno)
+        return -5 // -EIO
+    }
+
+    // Write new directory inode
+    var inoBlk: u64 = 0
+    var inoOff: int = 0
+    if !e.locateInode(vq, pm, newIno, mut &inoBlk, mut &inoOff) ||
+       !vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+        e.freeBlock(vq, pm, newBlk)
+        e.freeInode(vq, pm, newIno)
+        return -5 // -EIO
+    }
+    let inoBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
+    let isz    = int(e.inodeSize)
+    for z in 0..isz {
+        inoBuf[inoOff + z] = 0
+    }
+    let perms: u16 = if (mode & 0x0fff) != 0 { mode & 0x0fff } else { u16(0x1ed) }
+    putU16LE(inoBuf, inoOff + 0, EXT2_S_IFDIR | perms)
+    ring.putU32LE(inoBuf, inoOff + 4, 4096)  // i_size
+    ring.putU32LE(inoBuf, inoOff + 20, 0)    // i_dtime = 0
+    putU16LE(inoBuf, inoOff + 26, 2)         // i_links_count = 2
+    ring.putU32LE(inoBuf, inoOff + 28, 8)    // i_blocks = 8 (512-byte sectors)
+    ring.putU32LE(inoBuf, inoOff + 40, newBlk)
+    if !vq.syncIo4k(pm, true, inoBlk, e.scratchPhys) {
+        e.freeBlock(vq, pm, newBlk)
+        e.freeInode(vq, pm, newIno)
+        return -5 // -EIO
+    }
+
+    // Add entry to parent directory
+    if !e.appendDirEntry(vq, pm, parentIno, newIno, baseName, EXT2_FT_DIR) {
+        if vq.syncIo4k(pm, false, inoBlk, e.scratchPhys) {
+            putU16LE(inoBuf, inoOff + 26, 0)
+            ring.putU32LE(inoBuf, inoOff + 20, EXT2_DELETED_DTIME)
+            let _ = vq.syncIo4k(pm, true, inoBlk, e.scratchPhys)
+        }
+        e.freeBlock(vq, pm, newBlk)
+        e.freeInode(vq, pm, newIno)
+        return -28 // -ENOSPC
+    }
+
+    // Increment parent i_links_count += 1
+    var pInoBlk: u64 = 0
+    var pInoOff: int = 0
+    if e.locateInode(vq, pm, parentIno, mut &pInoBlk, mut &pInoOff) &&
+       vq.syncIo4k(pm, false, pInoBlk, e.scratchPhys) {
+        let pBuf     = pm.sliceMut[byte](e.scratchPhys, 4096)
+        let oldLinks = getU16LE(pBuf, pInoOff + 26)
+        putU16LE(pBuf, pInoOff + 26, oldLinks + 1)
+        let _ = vq.syncIo4k(pm, true, pInoBlk, e.scratchPhys)
+    }
+
+    let grp = (newIno - 1) / e.inodesPerGroup
+    let _ = e.updateBgUsedDirs(vq, pm, grp, 1)
+    return 0
+}
+
+pub fn (e: mut &CoreExt2) removeDir(
+    vq: mut &virtio_blk.CoreBlkQueue,
+    pm: arch.PhysMapper,
+    relPath: &[byte]
+): i32 {
+    if !e.mounted {
+        return -5 // -EIO
+    }
+    if len(relPath) == 0 {
+        return -16 // -EBUSY
+    }
+    var parentIno: u32 = 0
+    var baseStart = 0
+    var baseEnd   = 0
+    let rc = e.resolveParent(vq, pm, relPath, mut &parentIno, mut &baseStart, mut &baseEnd)
+    if rc != 0 {
+        return rc
+    }
+    let baseName = &relPath[baseStart..baseEnd]
+    if (len(baseName) == 1 && baseName[0] == byte('.')) ||
+       (len(baseName) == 2 && baseName[0] == byte('.') && baseName[1] == byte('.')) {
+        return -22 // -EINVAL
+    }
+
+    var pMode: u16  = 0
+    var pSize: u32  = 0
+    var pLinks: u16 = 0
+    var pBlocks: u32 = 0
+    var pPtrs: [15]u32 = [0; 15]
+    if !e.readInodeFull(vq, pm, parentIno, mut &pMode, mut &pSize, mut &pLinks, mut &pBlocks, mut &pPtrs) {
+        return -2 // -ENOENT
+    }
+    if (pMode & EXT2_S_IFMT) != EXT2_S_IFDIR {
+        return -20 // -ENOTDIR
+    }
+
+    let numBlks = int((pSize + 4095) / 4096)
+    let dirBuf  = pm.sliceMut[byte](e.scratch2Phys, 4096)
+
+    for b in 0..numBlks {
+        if b >= 12 {
+            break
+        }
+        let diskBlk = pPtrs[b]
+        if diskBlk == 0 {
+            continue
+        }
+        if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratch2Phys) {
+            return -5 // -EIO
+        }
+        var prevPos = -1
+        var pos     = 0
+        while pos + 8 <= 4096 {
+            let dIno     = ring.getU32LE(dirBuf, pos + 0)
+            let dRecLen  = int(getU16LE(dirBuf, pos + 4))
+            let dNameLen = int(dirBuf[pos + 6])
+            if dRecLen < 8 || pos + dRecLen > 4096 {
+                break
+            }
+            if dIno != 0 && dNameLen == len(baseName) && pos + 8 + dNameLen <= 4096 {
+                if bytesEq(&dirBuf[(pos + 8)..(pos + 8 + dNameLen)], baseName) {
+                    if dIno == EXT2_ROOT_INO {
+                        return -22 // -EINVAL
+                    }
+                    var tMode: u16  = 0
+                    var tSize: u32  = 0
+                    var tLinks: u16 = 0
+                    var tBlocks: u32 = 0
+                    var tPtrs: [15]u32 = [0; 15]
+                    if !e.readInodeFull(vq, pm, dIno, mut &tMode, mut &tSize, mut &tLinks, mut &tBlocks, mut &tPtrs) {
+                        return -5 // -EIO
+                    }
+                    if (tMode & EXT2_S_IFMT) != EXT2_S_IFDIR {
+                        return -20 // -ENOTDIR
+                    }
+
+                    // Verify target directory is empty (only "." and ".." allowed)
+                    let tNumBlks   = (tSize + 4095) / 4096
+                    var tIndLoaded = false
+                    var tb: u32    = 0
+                    while tb < tNumBlks {
+                        let tBlk = e.getDataBlockNum(vq, pm, &tPtrs, tb, mut &tIndLoaded)
+                        if tBlk != 0 {
+                            if !vq.syncIo4k(pm, false, u64(tBlk), e.scratchPhys) {
+                                return -5 // -EIO
+                            }
+                            let tBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
+                            var tp   = 0
+                            while tp + 8 <= 4096 {
+                                let eIno     = ring.getU32LE(tBuf, tp + 0)
+                                let eRecLen  = int(getU16LE(tBuf, tp + 4))
+                                let eNameLen = int(tBuf[tp + 6])
+                                if eRecLen < 8 || tp + eRecLen > 4096 {
+                                    break
+                                }
+                                if eIno != 0 {
+                                    let isDot  = eNameLen == 1 && tp + 9 <= 4096 && tBuf[tp + 8] == byte('.')
+                                    let isDot2 = eNameLen == 2 && tp + 10 <= 4096 && tBuf[tp + 8] == byte('.') && tBuf[tp + 9] == byte('.')
+                                    if !isDot && !isDot2 {
+                                        return -39 // -ENOTEMPTY
+                                    }
+                                }
+                                tp += eRecLen
+                            }
+                        }
+                        tb += 1
+                    }
+
+                    // Re-read parent dir block into scratch2Phys (in case indirect block touched it) and unlink entry
+                    if !vq.syncIo4k(pm, false, u64(diskBlk), e.scratch2Phys) {
+                        return -5 // -EIO
+                    }
+                    if prevPos >= 0 {
+                        let prevRecLen = int(getU16LE(dirBuf, prevPos + 4))
+                        putU16LE(dirBuf, prevPos + 4, u16(prevRecLen + dRecLen))
+                    } else {
+                        ring.putU32LE(dirBuf, pos + 0, 0)
+                        dirBuf[pos + 6] = 0
+                        dirBuf[pos + 7] = 0
+                    }
+                    if !vq.syncIo4k(pm, true, u64(diskBlk), e.scratch2Phys) {
+                        return -5 // -EIO
+                    }
+
+                    // Decrement parent i_links_count
+                    var pInoBlk: u64 = 0
+                    var pInoOff: int = 0
+                    if e.locateInode(vq, pm, parentIno, mut &pInoBlk, mut &pInoOff) &&
+                       vq.syncIo4k(pm, false, pInoBlk, e.scratchPhys) {
+                        let pBuf     = pm.sliceMut[byte](e.scratchPhys, 4096)
+                        let oldLinks = getU16LE(pBuf, pInoOff + 26)
+                        if oldLinks > 2 {
+                            putU16LE(pBuf, pInoOff + 26, oldLinks - 1)
+                            let _ = vq.syncIo4k(pm, true, pInoBlk, e.scratchPhys)
+                        }
+                    }
+
+                    // Free target directory data blocks and inode
+                    for k in 0..12 {
+                        if tPtrs[k] != 0 {
+                            e.freeBlock(vq, pm, tPtrs[k])
+                        }
+                    }
+                    if tPtrs[12] != 0 {
+                        if vq.syncIo4k(pm, false, u64(tPtrs[12]), e.scratch2Phys) {
+                            let indBuf = pm.sliceMut[byte](e.scratch2Phys, 4096)
+                            for j in 0..1024 {
+                                let ib = ring.getU32LE(indBuf, j * 4)
+                                if ib != 0 {
+                                    e.freeBlock(vq, pm, ib)
+                                }
+                            }
+                        }
+                        e.freeBlock(vq, pm, tPtrs[12])
+                    }
+
+                    var tInoBlk: u64 = 0
+                    var tInoOff: int = 0
+                    if e.locateInode(vq, pm, dIno, mut &tInoBlk, mut &tInoOff) &&
+                       vq.syncIo4k(pm, false, tInoBlk, e.scratchPhys) {
+                        let tInoBuf = pm.sliceMut[byte](e.scratchPhys, 4096)
+                        ring.putU32LE(tInoBuf, tInoOff + 4, 0)
+                        ring.putU32LE(tInoBuf, tInoOff + 20, EXT2_DELETED_DTIME)
+                        putU16LE(tInoBuf, tInoOff + 26, 0)
+                        ring.putU32LE(tInoBuf, tInoOff + 28, 0)
+                        for k in 0..15 {
+                            ring.putU32LE(tInoBuf, tInoOff + 40 + k * 4, 0)
+                        }
+                        let _ = vq.syncIo4k(pm, true, tInoBlk, e.scratchPhys)
+                    }
+                    e.freeInode(vq, pm, dIno)
+                    let grp = (dIno - 1) / e.inodesPerGroup
+                    let _   = e.updateBgUsedDirs(vq, pm, grp, -1)
                     return 0
                 }
             }

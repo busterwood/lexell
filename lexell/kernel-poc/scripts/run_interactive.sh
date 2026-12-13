@@ -121,7 +121,7 @@ if [ "${SMOKE}" -eq 1 ]; then
     set +e
     (
         sleep 1
-        printf 'uname\nls /bin\ncat /etc/motd\n/bin/hello_lexell\nexit\n'
+        printf 'uname\nls /bin\nls /proc\ncat /etc/motd\n/bin/hello_lexell\nexit\n'
         sleep 1
     ) | timeout 30 qemu-system-x86_64 "${QEMU_ARGS[@]}" > "${SMOKE_LOG}" 2>&1
     RC=$?
@@ -136,6 +136,7 @@ if [ "${SMOKE}" -eq 1 ]; then
         "lexell# " \
         "LexellKernel lexell-2core 0.1.0-shared-nothing" \
         "hello_lexell" \
+        "ffdc" \
         "Welcome to LexellKernel 0.1.0" \
         "[hello_lexell @ core 0] native Lexell ELF64 running in Ring 3 on LexellKernel! fib(20)=6765 sum=4950" \
         "[core 0] process exited cleanly with status 0"
