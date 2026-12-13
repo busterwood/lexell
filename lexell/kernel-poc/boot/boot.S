@@ -178,26 +178,26 @@ core3_stack_bottom:
 .global core3_stack_top
 core3_stack_top:
 
-/* CoreLocal size: reserve 64 KiB per core (holds 64 TCBs + FDs + CoreVfs + VirtIO state + Pipes) */
+/* CoreLocal size: reserve 128 KiB per core (holds 64 TCBs + 32 FDs + 160-node CoreVfs + VirtIO state + Pipes) */
 .align 4096
 .global Core0Local
 Core0Local:
-    .skip 65536
+    .skip 131072
 
 .align 4096
 .global Core1Local
 Core1Local:
-    .skip 65536
+    .skip 131072
 
 .align 4096
 .global Core2Local
 Core2Local:
-    .skip 65536
+    .skip 131072
 
 .align 4096
 .global Core3Local
 Core3Local:
-    .skip 65536
+    .skip 131072
 
 /* Per-core 64 x 512-byte 16-byte-aligned FPU/SSE fxsave64 pools (32 KiB each) */
 .align 16

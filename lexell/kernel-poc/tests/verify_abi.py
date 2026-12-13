@@ -122,7 +122,7 @@ ABI_SPECS = [
         "f_brkCurrent": 176,
         "f_fpuStatePtr": 192,
     }),
-    ("CoreLocal", "tcb_CoreLocal", None, 65536, {
+    ("CoreLocal", "tcb_CoreLocal", None, 131072, {
         "f_ticks": 0,
         "f_kernelRsp": 8,
         "f_activeTcbPtr": 16,
@@ -200,10 +200,10 @@ def verify_assembly_constants() -> None:
 
     boot_s = (KERNEL_POC / "boot" / "boot.S").read_text()
     for sym, expected_skip in [
-        ("Core0Local", 65536),
-        ("Core1Local", 65536),
-        ("Core2Local", 65536),
-        ("Core3Local", 65536),
+        ("Core0Local", 131072),
+        ("Core1Local", 131072),
+        ("Core2Local", 131072),
+        ("Core3Local", 131072),
         ("Core0FpuPool", 32768),
         ("Core1FpuPool", 32768),
         ("Core2FpuPool", 32768),

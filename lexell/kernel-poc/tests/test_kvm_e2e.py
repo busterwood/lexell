@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-12)."""
+"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-13)."""
 
 from __future__ import annotations
 
@@ -403,6 +403,20 @@ def add_tar_bytes(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) -> 
     ti.gname = "root"
     ti.mtime = 0
     tf.addfile(ti, io.BytesIO(data))
+
+
+def add_tar_symlink(tf: tarfile.TarFile, arcname: str, target: str) -> None:
+    ti = tarfile.TarInfo(name=arcname)
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = target
+    ti.size = 0
+    ti.mode = 0o777
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.mtime = 0
+    tf.addfile(ti)
 
 
 def test_gate8_shell_vfs_and_native_lexell(tmpdir: Path, kbuild: Path) -> None:
@@ -1003,6 +1017,168 @@ def test_gate12_virtio_net_http(tmpdir: Path, kbuild: Path) -> None:
     print(f"  PASS Gate 12: QEMU exit=33, live virtio-net HTTP server verified, elapsed={elapsed_s:.2f}s")
 
 
+def collect_host_ldd_libs(bins: list[Path]) -> dict[str, Path]:
+    libs: dict[str, Path] = {}
+    for b in bins:
+        res = run_checked(["ldd", str(b)])
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if "linux-vdso" in line or not line:
+                continue
+            if " => " in line:
+                _, rhs = line.split(" => ", 1)
+                path_str = rhs.split(" (", 1)[0].strip()
+                if path_str.startswith("/"):
+                    libs[path_str.lstrip("/")] = Path(path_str).resolve()
+            elif line.startswith("/"):
+                path_str = line.split(" (", 1)[0].strip()
+                libs[path_str.lstrip("/")] = Path(path_str).resolve()
+    return libs
+
+
+def test_gate13_dynamic_elf_and_host_apps(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 13] Running dynamic musl ELF (.so + dlopen) + unmodified host /usr/bin/lua & /usr/bin/sqlite3 (ext2)...")
+    g13_dir = tmpdir / "gate13_dyn_elf"
+    iso_root = g13_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    dyn_dir = g13_dir / "dyn_build"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    dyn_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    # 1. Build static musl init runner + dynamic musl shared library & executable
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase12_runner.c"),
+        "-o", str(boot_dir / "phase12_runner.elf"),
+    ])
+    run_checked([
+        MUSL_GCC, "-shared", "-fPIC", "-O2",
+        str(KERNEL_POC / "userspace" / "dyn_lib.c"),
+        "-o", str(dyn_dir / "libdynmath.so"),
+    ])
+    run_checked([
+        MUSL_GCC, "-O2", "-Wl,-rpath,/lib",
+        str(KERNEL_POC / "userspace" / "dyn_musl_test.c"),
+        "-L", str(dyn_dir), "-ldynmath",
+        "-o", str(dyn_dir / "dyn_musl_test"),
+    ])
+
+    # 2. Gather unmodified host binaries (/usr/bin/lua, /usr/bin/sqlite3) + ldd .so closure + musl ld.so
+    host_lua = Path("/usr/bin/lua")
+    host_sqlite3 = Path("/usr/bin/sqlite3")
+    musl_ld = Path("/usr/lib/musl/lib/libc.so")
+    for req in (host_lua, host_sqlite3, musl_ld):
+        if not req.exists():
+            raise RuntimeError(f"Missing required host binary/library for Gate 13: {req}")
+
+    host_libs = collect_host_ldd_libs([host_lua, host_sqlite3])
+    print(f"  [Gate 13] Packaging host ELF deps: {sorted(host_libs.keys())}")
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "bin/dyn_musl_test", (dyn_dir / "dyn_musl_test").read_bytes(), 0o755)
+        add_tar_bytes(tf, "lib/libdynmath.so", (dyn_dir / "libdynmath.so").read_bytes(), 0o755)
+        add_tar_bytes(tf, "usr/lib/musl-libc.so", musl_ld.read_bytes(), 0o755)
+        add_tar_symlink(tf, "lib/ld-musl-x86_64.so.1", "../usr/lib/musl-libc.so")
+        add_tar_bytes(tf, "usr/bin/lua", host_lua.read_bytes(), 0o755)
+        add_tar_bytes(tf, "usr/bin/sqlite3", host_sqlite3.read_bytes(), 0o755)
+        for arcname, real_path in sorted(host_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase12_runner.elf\n"
+        "    module_cmdline: phase12_runner\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext2_img = g13_dir / "ext2.img"
+    ext2_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext2", "-b", "4096", "-F", "-L", "lexell", str(ext2_img)])
+
+    iso_path = g13_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext2_img, timeout=120)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 13 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[core 0] mounted ustar initramfs",
+        "[dyn_musl @ core 0] PASS: fib(15)=610 dlopen_fib(20)=6765",
+        "[lua @ core 0] fib(15)=610 sorted=1,3,5,7,9 sin=1000",
+        "alpha:10",
+        "beta:25",
+        "gamma:17",
+        "SUM=52",
+        "3|52",
+        "PHASE12_GATE13_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 13 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 13 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 24:
+        raise RuntimeError(
+            f"Gate 13 leaked physical frames! Expected live_pages == 24 (ext2 baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+
+    # Host post-boot verification of persistent ext2 /gate13.db
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext2_img)])
+    print("  [host e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    stat_db = run_checked(["debugfs", "-R", "stat /gate13.db", str(ext2_img)])
+    m_sz = re.search(r"\bSize:\s*(\d+)\b", stat_db.stdout)
+    if not m_sz or int(m_sz.group(1)) == 0:
+        raise RuntimeError(f"Expected non-empty /gate13.db on ext2.img:\n{stat_db.stdout}")
+
+    extracted_db = g13_dir / "extracted_gate13.db"
+    db_bytes = subprocess.run(
+        ["debugfs", "-R", "cat /gate13.db", str(ext2_img)],
+        stdin=subprocess.DEVNULL, capture_output=True, check=True,
+    ).stdout
+    extracted_db.write_bytes(db_bytes)
+    host_sql = run_checked([
+        str(host_sqlite3), str(extracted_db),
+        "SELECT id || ':' || name || '=' || qty FROM items ORDER BY id;",
+    ])
+    if "1:alpha=10" not in host_sql.stdout or "2:beta=25" not in host_sql.stdout or "3:gamma=17" not in host_sql.stdout:
+        raise RuntimeError(f"Host sqlite3 verification failed on extracted /gate13.db:\n{host_sql.stdout}")
+    print(f"  [host sqlite3] verified /gate13.db ({len(db_bytes)} bytes): {host_sql.stdout.strip().replace(chr(10), ', ')}")
+
+    print(
+        f"  PASS Gate 13: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 24 baseline), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -1017,11 +1193,12 @@ def main() -> int:
         test_gate10_persistent_ext2(tmpdir, kbuild)
         test_gate11_4core_pthreads_futex(tmpdir, kbuild)
         test_gate12_virtio_net_http(tmpdir, kbuild)
+        test_gate13_dynamic_elf_and_host_apps(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-12) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-13) PASSED!")
     return 0
 
 
