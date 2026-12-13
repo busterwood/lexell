@@ -1,4 +1,4 @@
-/* boot/boot.S -- Freestanding x86_64 Limine up-to-4-core bootstrap for LexellKernel */
+/* boot/boot.S -- Freestanding x86_64 Limine dynamic N-core (up to 16) bootstrap for LexellKernel */
 .intel_syntax noprefix
 
 .extern bspMain
@@ -98,65 +98,31 @@ limine_smp_resp:
     .quad 0
     .quad 1
 
+    /* Framebuffer Request */
+    .align 8
+limine_fb_req:
+    .quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
+    .quad 0x9d5827dcd881dd75, 0xa3148604f6fab11b
+    .quad 0
+limine_fb_resp:
+    .quad 0
+
 .section .limine_requests_end, "a", @progbits
     .quad 0xadc0e0531bb10d03, 0x9572709f31764c62
 
 /* =========================================================================
- * 2. PER-CORE GDT TEMPLATES (Matches MSR_STAR sysretq selector order!)
+ * 2. GDT TEMPLATE & SHARED IDTR (Copied per-core into dynamic 256 KiB arenas)
  *    0x08 = Kernel Code, 0x10 = Kernel Data, 0x18 = User Data, 0x20 = User Code
  * ========================================================================= */
 .section .data
 .align 16
-gdt_core0:
+gdt_template:
     .quad 0x0000000000000000 /* 0x00: Null */
     .quad 0x00af9a000000ffff /* 0x08: Kernel 64-bit Code */
     .quad 0x00cf92000000ffff /* 0x10: Kernel Data */
     .quad 0x00cff2000000ffff /* 0x18: User Data   (RPL 3 -> 0x1b) */
     .quad 0x00affa000000ffff /* 0x20: User 64-bit Code (RPL 3 -> 0x23) */
-gdt_core0_tss:
     .quad 0, 0               /* 0x28: 16-byte TSS descriptor */
-gdtr_core0:
-    .word (gdtr_core0 - gdt_core0 - 1)
-    .quad gdt_core0
-
-.align 16
-gdt_core1:
-    .quad 0x0000000000000000
-    .quad 0x00af9a000000ffff
-    .quad 0x00cf92000000ffff
-    .quad 0x00cff2000000ffff
-    .quad 0x00affa000000ffff
-gdt_core1_tss:
-    .quad 0, 0
-gdtr_core1:
-    .word (gdtr_core1 - gdt_core1 - 1)
-    .quad gdt_core1
-
-.align 16
-gdt_core2:
-    .quad 0x0000000000000000
-    .quad 0x00af9a000000ffff
-    .quad 0x00cf92000000ffff
-    .quad 0x00cff2000000ffff
-    .quad 0x00affa000000ffff
-gdt_core2_tss:
-    .quad 0, 0
-gdtr_core2:
-    .word (gdtr_core2 - gdt_core2 - 1)
-    .quad gdt_core2
-
-.align 16
-gdt_core3:
-    .quad 0x0000000000000000
-    .quad 0x00af9a000000ffff
-    .quad 0x00cf92000000ffff
-    .quad 0x00cff2000000ffff
-    .quad 0x00affa000000ffff
-gdt_core3_tss:
-    .quad 0, 0
-gdtr_core3:
-    .word (gdtr_core3 - gdt_core3 - 1)
-    .quad gdt_core3
 
 .align 16
 idtr_shared:
@@ -164,124 +130,19 @@ idtr_shared:
     .quad idt_table
 
 /* =========================================================================
- * 3. BSS: FOUR 16 KiB STACKS, CoreLocal ARENAS, 6 SPSC RINGS, BootInfo, TSS/IDT
+ * 3. BSS: TINY 4 KiB PRE-CARVE BOOT STACK, BootInfo (256 B), SHARED IDT
  * ========================================================================= */
 .section .bss
 .align 4096
-core0_stack_bottom:
-    .skip 16384
-.global core0_stack_top
-core0_stack_top:
-
-.align 4096
-core1_stack_bottom:
-    .skip 16384
-.global core1_stack_top
-core1_stack_top:
-
-.align 4096
-core2_stack_bottom:
-    .skip 16384
-.global core2_stack_top
-core2_stack_top:
-
-.align 4096
-core3_stack_bottom:
-    .skip 16384
-.global core3_stack_top
-core3_stack_top:
-
-/* CoreLocal size: reserve 128 KiB per core (holds 64 TCBs + 32 FDs + 160-node CoreVfs + VirtIO state + Pipes) */
-.align 4096
-.global Core0Local
-Core0Local:
-    .skip 131072
-
-.align 4096
-.global Core1Local
-Core1Local:
-    .skip 131072
-
-.align 4096
-.global Core2Local
-Core2Local:
-    .skip 131072
-
-.align 4096
-.global Core3Local
-Core3Local:
-    .skip 131072
-
-/* Per-core 64 x 512-byte 16-byte-aligned FPU/SSE fxsave64 pools (32 KiB each) */
-.align 16
-.global Core0FpuPool
-Core0FpuPool:
-    .skip 32768
-
-.align 16
-.global Core1FpuPool
-Core1FpuPool:
-    .skip 32768
-
-.align 16
-.global Core2FpuPool
-Core2FpuPool:
-    .skip 32768
-
-.align 16
-.global Core3FpuPool
-Core3FpuPool:
-    .skip 32768
-
-/* Six lock-free SPSC rings: 128 B header + 256 * 64 B slots = 16,512 B each */
-.align 64
-.global Ring0To1
-Ring0To1:
-    .skip 16512
-
-.align 64
-.global Ring1To0
-Ring1To0:
-    .skip 16512
-
-.align 64
-.global Ring0To2
-Ring0To2:
-    .skip 16512
-
-.align 64
-.global Ring2To0
-Ring2To0:
-    .skip 16512
-
-.align 64
-.global Ring0To3
-Ring0To3:
-    .skip 16512
-
-.align 64
-.global Ring3To0
-Ring3To0:
-    .skip 16512
+boot_stack_bottom:
+    .skip 4096
+boot_stack_top:
 
 /* BootInfo handoff struct populated from Limine pointers before calling bspMain */
 .align 64
 .global KernelBootInfo
 KernelBootInfo:
-    .skip 128
-
-.align 16
-tss_core0:
-    .skip 104
-.align 16
-tss_core1:
-    .skip 104
-.align 16
-tss_core2:
-    .skip 104
-.align 16
-tss_core3:
-    .skip 104
+    .skip 256
 
 .align 4096
 idt_table:
@@ -563,7 +424,7 @@ isr_exception_common:
 _start_bsp:
     cli
     cld
-    lea rsp, [rip + core0_stack_top]
+    lea rsp, [rip + boot_stack_top]
 
     /* Early COM1 init (8N1, 115200, FIFO enabled) for exception diagnostics */
     mov dx, 0x3f9
@@ -604,27 +465,7 @@ _start_bsp:
     lea rsi, [rip + isr_virtio_blk]
     call set_idt_gate
 
-    /* Install Core 0 TSS & GDT */
-    lea rdi, [rip + tss_core0]
-    lea rsi, [rip + gdt_core0_tss]
-    lea rdx, [rip + core0_stack_top]
-    call install_tss
-
-    lea rdi, [rip + gdtr_core0]
-    lea rsi, [rip + Core0Local]
-    lea rdx, [rip + core0_stack_top]
-    call load_cpu_features_and_gs
-
-    /* Extract Limine responses into KernelBootInfo:
-     * +0  : hhdmBase (u64)
-     * +8  : kernelCr3 (u64)
-     * +16 : usablePhysBase (u64) -- largest usable RAM region base
-     * +24 : usablePhysLen  (u64) -- largest usable RAM region length
-     * +32 : mod0Vaddr (u64), +40 : mod0Size (u64)  [hello_wc_musl.elf]
-     * +48 : mod1Vaddr (u64), +56 : mod1Size (u64)  [lexell_ring_worker.elf]
-     * +64 : bspApicId (byte), +65 : ap1ApicId (byte)
-     * +72 : mod2Vaddr (u64), +80 : mod2Size (u64)  [optional 3rd boot module]
-     */
+    /* Extract Limine responses into KernelBootInfo (+0..+151) */
     lea rbx, [rip + KernelBootInfo]
 
     mov rax, qword ptr [rip + limine_hhdm_resp]
@@ -741,156 +582,220 @@ _start_bsp:
     mov byte ptr [rbx + 66], 2          /* mod2NoSpawn = 2 ("initrd") */
 .Ldone_mods:
 
-    /* Populate Ring0To2/Ring2To0/Ring0To3/Ring3To0 pointers & default cpuCount=1 */
-    lea rax, [rip + Ring0To2]
-    mov qword ptr [rbx + 96], rax
-    lea rax, [rip + Ring2To0]
-    mov qword ptr [rbx + 104], rax
-    lea rax, [rip + Ring0To3]
+    /* Extract Limine linear framebuffer (first available framebuffer) */
+    mov rax, qword ptr [rip + limine_fb_resp]
+    test rax, rax
+    jz .Ldone_fb
+    cmp qword ptr [rax + 8], 0          /* framebuffer_count */
+    je .Ldone_fb
+    mov rsi, qword ptr [rax + 16]       /* framebuffers** */
+    mov rdi, qword ptr [rsi + 0]        /* fb = framebuffers[0] */
+    test rdi, rdi
+    jz .Ldone_fb
+    mov rax, qword ptr [rdi + 0]        /* fb->address */
     mov qword ptr [rbx + 112], rax
-    lea rax, [rip + Ring3To0]
-    mov qword ptr [rbx + 120], rax
-    mov dword ptr [rbx + 88], 1
+    mov eax, dword ptr [rdi + 8]        /* fb->width */
+    mov dword ptr [rbx + 120], eax
+    mov eax, dword ptr [rdi + 16]       /* fb->height */
+    mov dword ptr [rbx + 124], eax
+    mov eax, dword ptr [rdi + 24]       /* fb->pitch */
+    mov dword ptr [rbx + 128], eax
+    mov ax, word ptr [rdi + 32]         /* fb->bpp */
+    mov word ptr [rbx + 132], ax
+.Ldone_fb:
 
-    /* Wake Cores 1..3 via Limine SMP/MP response & record APIC IDs + cpuCount (1..4) */
+    /* Pass 1: Count CPUs (clamped 1..16) and record LAPIC IDs */
+    mov dword ptr [rbx + 88], 1
+    mov rax, qword ptr [rip + limine_smp_resp]
+    test rax, rax
+    jz .Ldone_smp_count
+    mov edx, dword ptr [rax + 12]       /* bsp_lapic_id */
+    mov byte ptr [rbx + 64], dl
+    mov byte ptr [rbx + 136], dl        /* apicIds[0] */
+    mov rcx, qword ptr [rax + 16]       /* cpu_count */
+    cmp rcx, 2
+    jl .Ldone_smp_count
+    mov r8, qword ptr [rax + 24]        /* cpus** */
+    xor r9d, r9d
+    mov r12d, 1                         /* discovered cpuCount (BSP = 1) */
+.Lcount_ap:
+    cmp r12d, 16
+    jge .Lsave_smp_count
+    mov r10, qword ptr [r8 + r9 * 8]
+    mov eax, dword ptr [r10 + 4]        /* lapic_id */
+    cmp eax, edx
+    je .Lnext_count_ap
+    mov byte ptr [rbx + r12 + 136], al  /* apicIds[k] */
+    cmp r12d, 1
+    jne .Lchk_ap2_id
+    mov byte ptr [rbx + 65], al         /* ap1ApicId */
+.Lchk_ap2_id:
+    cmp r12d, 2
+    jne .Lchk_ap3_id
+    mov byte ptr [rbx + 92], al         /* ap2ApicId */
+.Lchk_ap3_id:
+    cmp r12d, 3
+    jne .Linc_k_count
+    mov byte ptr [rbx + 93], al         /* ap3ApicId */
+.Linc_k_count:
+    inc r12d
+.Lnext_count_ap:
+    inc r9
+    cmp r9, rcx
+    jl .Lcount_ap
+.Lsave_smp_count:
+    mov dword ptr [rbx + 88], r12d
+.Ldone_smp_count:
+
+    /* Dynamic N-core arena & SPSC ring carving from start of usablePhysBase */
+    mov eax, dword ptr [rbx + 88]       /* cpuCount (1..16) */
+    mov r12, rax
+    mov r13, rax
+    shl r13, 18                         /* coreBytes = cpuCount * 262144 */
+    mov rcx, r12
+    dec rcx
+    test rcx, rcx
+    jnz .Lhave_ring_cnt
+    mov ecx, 1                          /* ensure >= 1 ring pair even on 1-CPU boot */
+.Lhave_ring_cnt:
+    imul rcx, rcx, 33024                /* ringBytes = max(cpuCount - 1, 1) * 33024 */
+    lea r14, [r13 + rcx + 4095]
+    and r14, -4096                      /* totalCarved rounded up to 4096 */
+
+    mov r15, qword ptr [rbx + 16]       /* dynPhys = usablePhysBase */
+    add qword ptr [rbx + 16], r14       /* usablePhysBase += totalCarved */
+    sub qword ptr [rbx + 24], r14       /* usablePhysLen -= totalCarved */
+
+    mov r8, qword ptr [rbx + 0]         /* hhdmBase */
+    add r8, r15                         /* r8 = dynArenaBase */
+    mov qword ptr [rbx + 96], r8        /* info.dynArenaBase */
+    lea r9, [r8 + r13]                  /* r9 = dynRingBase */
+    mov qword ptr [rbx + 104], r9       /* info.dynRingBase */
+
+    /* Zero entire carved arena + SPSC rings */
+    mov rdi, r8
+    mov rcx, r14
+    shr rcx, 3
+    xor eax, eax
+    rep stosq
+
+    /* Initialize per-core GDT, GDTR, TSS, fpuPoolPtr, bootCoreId, activeIdx, tx/rx ring ptrs */
+    xor r13d, r13d                      /* k = 0 */
+.Linit_core_loop:
+    mov r14, r13
+    shl r14, 18
+    add r14, r8                         /* r14 = coreArena(k) */
+
+    lea rsi, [rip + gdt_template]
+    lea rdi, [r14 + 245760]
+    mov ecx, 7
+    rep movsq
+
+    lea rax, [r14 + 245760]
+    mov word ptr  [r14 + 245936], 55
+    mov qword ptr [r14 + 245938], rax
+
+    lea rdi, [r14 + 245824]             /* tss_k */
+    lea rsi, [r14 + 245800]             /* gdt_k + 0x28 */
+    lea rdx, [r14 + 245760]             /* stack_top_k */
+    push r8
+    push r9
+    call install_tss
+    pop r9
+    pop r8
+
+    lea rax, [r14 + 196608]
+    mov qword ptr [r14 + CL_FPU_POOL_PTR], rax
+    mov byte ptr  [r14 + CL_BOOT_CORE_ID], r13b
+    mov byte ptr  [r14 + CL_ACTIVE_IDX], 0xff
+
+    test r13, r13
+    jz .Linit_core0_rings
+    mov rax, r13
+    dec rax
+    imul rax, rax, 33024
+    add rax, r9                         /* Ring0ToK */
+    lea rcx, [rax + 16512]              /* RingKTo0 */
+    mov qword ptr [r14 + CL_TX_RING_PTR], rcx
+    mov qword ptr [r14 + CL_RX_RING_PTR], rax
+    jmp .Lnext_init_core
+.Linit_core0_rings:
+    mov qword ptr [r14 + CL_TX_RING_PTR], r9
+    lea rcx, [r9 + 16512]
+    mov qword ptr [r14 + CL_RX_RING_PTR], rcx
+.Lnext_init_core:
+    inc r13
+    cmp r13, r12
+    jl .Linit_core_loop
+
+    /* Switch BSP stack to coreArena(0) + 245760 and load GDT/IDT/GS */
+    mov r14, qword ptr [rbx + 96]
+    lea rsp, [r14 + 245760]
+    lea rdi, [r14 + 245936]
+    mov rsi, r14
+    lea rdx, [r14 + 245760]
+    call load_cpu_features_and_gs
+
+    /* Pass 2: Wake every AP k = 1..cpuCount-1 via unified _start_ap */
     mov rax, qword ptr [rip + limine_smp_resp]
     test rax, rax
     jz .Lcall_bsp
     mov edx, dword ptr [rax + 12]       /* bsp_lapic_id */
-    mov byte ptr [rbx + 64], dl
     mov rcx, qword ptr [rax + 16]       /* cpu_count */
     cmp rcx, 2
     jl .Lcall_bsp
-    mov r8,  qword ptr [rax + 24]       /* cpus** */
+    mov r8, qword ptr [rax + 24]        /* cpus** */
     xor r9d, r9d
-    mov r12d, 1                         /* discovered cpuCount (BSP = 1) */
-.Lfind_ap:
+    mov r12d, 1                         /* k = 1..cpuCount-1 */
+    mov r13d, dword ptr [rbx + 88]
+.Lwake_ap_loop:
+    cmp r12d, r13d
+    jge .Lcall_bsp
     mov r10, qword ptr [r8 + r9 * 8]
     mov eax, dword ptr [r10 + 4]        /* lapic_id */
     cmp eax, edx
-    je .Lnext_ap
-    cmp r12d, 1
-    je .Lwake_ap1
-    cmp r12d, 2
-    je .Lwake_ap2
-    cmp r12d, 3
-    je .Lwake_ap3
-    jmp .Ldone_smp
-.Lwake_ap1:
-    mov byte ptr [rbx + 65], al         /* ap1ApicId */
-    lea r11, [rip + _start_ap1]
-    mov qword ptr [r10 + 16], r11
+    je .Lnext_wake_ap
+    mov qword ptr [r10 + 24], r12       /* extra_argument = k */
+    lea r11, [rip + _start_ap]
+    mov qword ptr [r10 + 16], r11       /* goto_address = _start_ap */
     inc r12d
-    jmp .Lnext_ap
-.Lwake_ap2:
-    mov byte ptr [rbx + 92], al         /* ap2ApicId */
-    lea r11, [rip + _start_ap2]
-    mov qword ptr [r10 + 16], r11
-    inc r12d
-    jmp .Lnext_ap
-.Lwake_ap3:
-    mov byte ptr [rbx + 93], al         /* ap3ApicId */
-    lea r11, [rip + _start_ap3]
-    mov qword ptr [r10 + 16], r11
-    inc r12d
-    jmp .Ldone_smp
-.Lnext_ap:
+.Lnext_wake_ap:
     inc r9
     cmp r9, rcx
-    jl .Lfind_ap
-.Ldone_smp:
-    mov dword ptr [rbx + 88], r12d
+    jl .Lwake_ap_loop
 
 .Lcall_bsp:
-    /* bspMain(mut &Core0Local, mut &Ring0To1, mut &Ring1To0, &KernelBootInfo) */
-    lea rdi, [rip + Core0Local]
-    lea rax, [rip + Core0FpuPool]
-    mov qword ptr [rdi + CL_FPU_POOL_PTR], rax
-    mov byte ptr [rdi + CL_BOOT_CORE_ID], 0
-    lea rsi, [rip + Ring0To1]
-    lea rdx, [rip + Ring1To0]
-    lea rcx, [rip + KernelBootInfo]
+    /* bspMain(mut &CoreLocal(0), mut &Ring0To1, mut &Ring1To0, &KernelBootInfo) */
+    mov rdi, qword ptr [rbx + 96]
+    mov rsi, qword ptr [rbx + 104]
+    lea rdx, [rsi + 16512]
+    mov rcx, rbx
     and rsp, -16
     call bspMain
 
 /* -------------------------------------------------------------------------
- * CORE 1..3 ENTRIES (_start_ap1, _start_ap2, _start_ap3)
+ * UNIFIED AP ENTRY (_start_ap, rdi = struct limine_smp_info *)
  * ------------------------------------------------------------------------- */
-_start_ap1:
+.global _start_ap
+_start_ap:
     cli
     cld
-    lea rsp, [rip + core1_stack_top]
+    mov r12, qword ptr [rdi + 24]       /* k = extra_argument */
+    shl r12, 18                         /* k * 262144 */
+    lea rbx, [rip + KernelBootInfo]
+    add r12, qword ptr [rbx + 96]       /* r12 = coreArena(k) */
+    lea rsp, [r12 + 245760]
 
-    lea rdi, [rip + tss_core1]
-    lea rsi, [rip + gdt_core1_tss]
-    lea rdx, [rip + core1_stack_top]
-    call install_tss
-
-    lea rdi, [rip + gdtr_core1]
-    lea rsi, [rip + Core1Local]
-    lea rdx, [rip + core1_stack_top]
+    lea rdi, [r12 + 245936]
+    mov rsi, r12
+    lea rdx, [r12 + 245760]
     call load_cpu_features_and_gs
 
-    /* ap1Main(mut &Core1Local, mut &Ring1To0, mut &Ring0To1, &KernelBootInfo) */
-    lea rdi, [rip + Core1Local]
-    lea rax, [rip + Core1FpuPool]
-    mov qword ptr [rdi + CL_FPU_POOL_PTR], rax
-    mov byte ptr [rdi + CL_BOOT_CORE_ID], 1
-    lea rsi, [rip + Ring1To0]
-    lea rdx, [rip + Ring0To1]
-    lea rcx, [rip + KernelBootInfo]
-    and rsp, -16
-    call ap1Main
-
-_start_ap2:
-    cli
-    cld
-    lea rsp, [rip + core2_stack_top]
-
-    lea rdi, [rip + tss_core2]
-    lea rsi, [rip + gdt_core2_tss]
-    lea rdx, [rip + core2_stack_top]
-    call install_tss
-
-    lea rdi, [rip + gdtr_core2]
-    lea rsi, [rip + Core2Local]
-    lea rdx, [rip + core2_stack_top]
-    call load_cpu_features_and_gs
-
-    /* ap1Main(mut &Core2Local, mut &Ring2To0, mut &Ring0To2, &KernelBootInfo) */
-    lea rdi, [rip + Core2Local]
-    lea rax, [rip + Core2FpuPool]
-    mov qword ptr [rdi + CL_FPU_POOL_PTR], rax
-    mov byte ptr [rdi + CL_BOOT_CORE_ID], 2
-    lea rsi, [rip + Ring2To0]
-    lea rdx, [rip + Ring0To2]
-    lea rcx, [rip + KernelBootInfo]
-    and rsp, -16
-    call ap1Main
-
-_start_ap3:
-    cli
-    cld
-    lea rsp, [rip + core3_stack_top]
-
-    lea rdi, [rip + tss_core3]
-    lea rsi, [rip + gdt_core3_tss]
-    lea rdx, [rip + core3_stack_top]
-    call install_tss
-
-    lea rdi, [rip + gdtr_core3]
-    lea rsi, [rip + Core3Local]
-    lea rdx, [rip + core3_stack_top]
-    call load_cpu_features_and_gs
-
-    /* ap1Main(mut &Core3Local, mut &Ring3To0, mut &Ring0To3, &KernelBootInfo) */
-    lea rdi, [rip + Core3Local]
-    lea rax, [rip + Core3FpuPool]
-    mov qword ptr [rdi + CL_FPU_POOL_PTR], rax
-    mov byte ptr [rdi + CL_BOOT_CORE_ID], 3
-    lea rsi, [rip + Ring3To0]
-    lea rdx, [rip + Ring0To3]
-    lea rcx, [rip + KernelBootInfo]
+    /* ap1Main(mut &CoreLocal(k), mut &RingKTo0, mut &Ring0ToK, &KernelBootInfo) */
+    mov rdi, r12
+    mov rsi, qword ptr [r12 + CL_TX_RING_PTR]
+    mov rdx, qword ptr [r12 + CL_RX_RING_PTR]
+    mov rcx, rbx
     and rsp, -16
     call ap1Main
 
@@ -989,27 +894,11 @@ rt_kernel_panic:
     call onUserFault
 
 .Lhard_panic:
-    /* If called from any AP stack (Cores 1..3), never touch COM1; just halt. */
-    lea rax, [rip + core1_stack_bottom]
-    cmp rsp, rax
-    jb .Lcheck_ap2_panic
-    lea rax, [rip + core1_stack_top]
-    cmp rsp, rax
-    jbe .Lap_panic_halt
-.Lcheck_ap2_panic:
-    lea rax, [rip + core2_stack_bottom]
-    cmp rsp, rax
-    jb .Lcheck_ap3_panic
-    lea rax, [rip + core2_stack_top]
-    cmp rsp, rax
-    jbe .Lap_panic_halt
-.Lcheck_ap3_panic:
-    lea rax, [rip + core3_stack_bottom]
-    cmp rsp, rax
-    jb .Lbsp_panic
-    lea rax, [rip + core3_stack_top]
-    cmp rsp, rax
-    ja .Lbsp_panic
+    /* If called from any AP (CL_BOOT_CORE_ID != 0), never touch COM1; just halt. */
+    test rax, rax
+    jz .Lbsp_panic
+    cmp byte ptr [rax + CL_BOOT_CORE_ID], 0
+    je .Lbsp_panic
 .Lap_panic_halt:
     hlt
     jmp .Lap_panic_halt

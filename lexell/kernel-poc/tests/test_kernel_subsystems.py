@@ -31,6 +31,9 @@ import "./uart"
 import "./wlm"
 import "./sched"
 import "./vfs"
+import "./kbd"
+import "./fb"
+import "./uaccess"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1410,6 +1413,63 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 14 {
+        // Phase 20: CoreKbd.translateScancode (Shift, Ctrl-C, Enter, Backspace, symbols) & CoreFb.glyphRow
+        var k = kbd.CoreKbd{shiftHeld: false, ctrlHeld: false, e0Prefix: false, pad: [0; 5], keysRead: 0}
+        if k.translateScancode(0x1e) != byte('a') { return 1401 }
+        if k.translateScancode(0x9e) != 0 { return 1402 } // break ignored
+        if k.translateScancode(0x2a) != 0 { return 1403 } // LShift make
+        if k.translateScancode(0x1e) != byte('A') { return 1404 }
+        if k.translateScancode(0x02) != byte('!') { return 1405 } // Shift+1
+        if k.translateScancode(0x35) != byte('?') { return 1406 } // Shift+/
+        if k.translateScancode(0xaa) != 0 { return 1407 } // LShift break
+        if k.translateScancode(0x02) != byte('1') { return 1408 }
+        if k.translateScancode(0x1d) != 0 { return 1409 } // LCtrl make
+        if k.translateScancode(0x2e) != 0x03 { return 1410 } // Ctrl-C
+        if k.translateScancode(0x9d) != 0 { return 1411 } // LCtrl break
+        if k.translateScancode(0x1c) != byte('\\n') { return 1412 } // Enter
+        if k.translateScancode(0x0e) != 0x08 { return 1413 } // Backspace
+        if k.keysRead != 8 { return 1414 }
+
+        var fbInst = core0.fb
+        if fb.CoreFb.glyphRow(byte(' '), 0) != 0x00 { return 1420 }
+        if fb.CoreFb.glyphRow(byte('A'), 0) != 0x18 { return 1421 }
+        if fb.CoreFb.glyphRow(byte('A'), 4) != 0x7e { return 1422 }
+        if fb.CoreFb.glyphRow(byte('0'), 0) != 0x3c { return 1423 }
+        if fb.CoreFb.glyphRow(byte('#'), 2) != 0x7f { return 1424 }
+
+        // Render a string into a 32x20x32 synthetic framebuffer (2560 B <= 1 page) and verify pixels + /proc/fb
+        var fbPhys: u64 = 0
+        match core0.pool.allocZeroed(pm) {
+            Some(p) { fbPhys = p }
+            None { return 1424 }
+        }
+        let fbVa = pm.hhdmBase + fbPhys
+        fbInst.initRaw(fbVa, 32, 20, 32 * 4, 32)
+        if !fbInst.ready || fbInst.cols != 4 || fbInst.rows != 2 {
+            core0.pool.freeFrame(pm, fbPhys)
+            return 1425
+        }
+        fbInst.writeStr("A\\n")
+        if fbInst.charsDrawn != 1 || fbInst.curX != 0 || fbInst.curY != 1 {
+            core0.pool.freeFrame(pm, fbPhys)
+            return 1426
+        }
+        let px = pm.sliceMut[u32](fbPhys, 32 * 20)
+        // Row 0 col 3,4 of 'A' (0x18 = 00011000) should be FG=0x00e6edf3, col 0 should be BG=0x000d1117
+        if px[0] != 0x000d_1117 || px[3] != 0x00e6_edf3 || px[4] != 0x00e6_edf3 {
+            core0.pool.freeFrame(pm, fbPhys)
+            return 1427
+        }
+        var sbuf: [128]byte = [0; 128]
+        let slen = fbInst.formatStatus(mut &sbuf)
+        core0.pool.freeFrame(pm, fbPhys)
+        if !uaccess.bytesEqStr(&sbuf[0..slen], "width=32 height=20 bpp=32 pitch=128 chars=1\\n") {
+            return 1428
+        }
+        return 0
+    }
+
     return 999
 }
 """
@@ -1716,6 +1776,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 13 failed rc=%d\\n", rc); return 1; }
     printf("PASS Phase 19 NetRing: LXL_OP_NET_RECV + pollPendingNetRecv + LXL_OP_NET_SEND + -EBADF\\n");
+
+    /* ---- Step 14: Phase 20 CoreKbd.translateScancode & CoreFb.glyphRow/initRaw/writeStr/formatStatus ---- */
+    rc = bspMain(14, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 14 failed rc=%d\\n", rc); return 1; }
+    printf("PASS Phase 20 Kbd+Fb: Set-1 scancodes (Shift/Ctrl-C/Enter/BS) + 8x8 glyphRow + pixel render + /proc/fb\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

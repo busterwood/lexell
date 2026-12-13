@@ -3055,6 +3055,161 @@ def test_gate24_phase19(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate25_phase20(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 25] Running Phase 20: 8-core Dynamic SMP + PCIe NVMe + Limine Framebuffer...")
+
+    # --- 25A: 8-Core Dynamic SMP (-smp 8) ---
+    g25a_dir = tmpdir / "gate25a_smp8"
+    iso_root_a = g25a_dir / "iso_root"
+    boot_dir_a = iso_root_a / "boot"
+    boot_dir_a.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_a / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase20_smp8_test.c"),
+        "-o", str(boot_dir_a / "phase20_smp8_test.elf"),
+    ])
+
+    (boot_dir_a / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase20_smp8_test.elf\n"
+        "    module_cmdline: phase20_smp8_test\n"
+    )
+
+    disk_a = g25a_dir / "disk.raw"
+    disk_a.write_bytes(b"\0" * (1024 * 1024))
+    iso_a = g25a_dir / "kernel.iso"
+    build_limine_iso(iso_root_a, iso_a)
+
+    t_start_a = time.monotonic()
+    rc_a, log_a = run_qemu_iso(iso_a, disk_a, timeout=90, smp=8)
+    elapsed_a = time.monotonic() - t_start_a
+    if rc_a != 33:
+        raise RuntimeError(f"Gate 25A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
+
+    required_a = [
+        "[core 0] LexellKernel booting (shared-nothing, 8 x 16 KiB stacks, 0 kworkers)",
+        *[f"[core {c}] AP online on independent 16 KiB stack" for c in range(1, 8)],
+        "[phase20_smp8 @ 8-core] cpus=8 threads=12 counter=24000 SSE=ok",
+        "PHASE20_SMP8_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_a:
+        if marker not in log_a:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 25A log:\n{log_a}")
+
+    tel_a = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\s+futex=(\d+)\s+tlb_shootdowns=(\d+)$",
+        log_a,
+        re.MULTILINE,
+    )
+    if not tel_a:
+        raise RuntimeError(f"Missing telemetry line in Gate 25A log:\n{log_a}")
+    ticks_a, syscalls_a, preempts_a, virqs_a, live_a, futex_a, tlb_a = (int(x) for x in tel_a.groups())
+    if futex_a <= 0 or tlb_a <= 0:
+        raise RuntimeError(f"Expected futex > 0 and tlb_shootdowns > 0 in Gate 25A, got futex={futex_a}, tlb={tlb_a}\n{log_a}")
+    if live_a != 22:
+        raise RuntimeError(f"Gate 25A leaked physical frames! Expected live_pages == 22, got {live_a}\n{log_a}")
+
+    for line in log_a.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 25A (8-Core Dynamic SMP): 8 cores, 12 pthreads, counter=24000, futex={futex_a}, "
+        f"tlb_shootdowns={tlb_a}, live_pages={live_a} (== 22), elapsed={elapsed_a:.2f}s"
+    )
+
+    # --- 25B: PCIe NVMe + Limine Framebuffer (/dev/nvme0n1 + /proc/fb) ---
+    g25b_dir = tmpdir / "gate25b_hw"
+    iso_root_b = g25b_dir / "iso_root"
+    boot_dir_b = iso_root_b / "boot"
+    boot_dir_b.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_b / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase20_hw_test.c"),
+        "-o", str(boot_dir_b / "phase20_hw_test.elf"),
+    ])
+
+    (boot_dir_b / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase20_hw_test.elf\n"
+        "    module_cmdline: phase20_hw_test\n"
+    )
+
+    disk_b = g25b_dir / "disk.raw"
+    disk_b.write_bytes(b"\0" * (1024 * 1024))
+    nvme_img = g25b_dir / "nvme.img"
+    nvme_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+    iso_b = g25b_dir / "kernel.iso"
+    build_limine_iso(iso_root_b, iso_b)
+
+    t_start_b = time.monotonic()
+    rc_b, log_b = run_qemu_iso(
+        iso_b,
+        disk_b,
+        timeout=60,
+        smp=2,
+        extra_args=[
+            "-drive", f"file={nvme_img},if=none,id=nv0,format=raw",
+            "-device", "nvme,drive=nv0,serial=LEXELLNVME01",
+            "-vga", "std",
+        ],
+    )
+    elapsed_b = time.monotonic() - t_start_b
+    if rc_b != 33:
+        raise RuntimeError(f"Gate 25B QEMU exited with status {rc_b} (expected 33)\n{log_b}")
+
+    for marker in (
+        "[core 0] limine framebuffer console online (",
+        "[core 0] nvme-pci online (",
+        "[phase20_hw @ core 0] nvme_4k_blocks=4 nvme_bytes=16384 fb=",
+        "PHASE20_HW_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_b:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 25B log:\n{log_b}")
+
+    expected_nvme_bytes = bytes(
+        (((b * 131) + (i * 17) + 0x5a) & 0xff)
+        for b in range(4)
+        for i in range(4096)
+    )
+    actual_nvme_bytes = nvme_img.read_bytes()[:16384]
+    if actual_nvme_bytes != expected_nvme_bytes:
+        raise RuntimeError("Gate 25B nvme.img bytes [0..16384) on disk do not match guest-written pattern!")
+
+    tel_b = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_b,
+        re.MULTILINE,
+    )
+    if not tel_b:
+        raise RuntimeError(f"Missing telemetry line in Gate 25B log:\n{log_b}")
+    ticks_b, syscalls_b, preempts_b, virqs_b, live_b = (int(x) for x in tel_b.groups())
+    # 22 baseline + 4 NVMe persistent queue pages (ASQ, ACQ, IOSQ, IOCQ)
+    if live_b != 26:
+        raise RuntimeError(
+            f"Gate 25B leaked physical frames! Expected live_pages == 26 (22 + 4 NVMe queue pages), got {live_b}\n{log_b}"
+        )
+
+    for line in log_b.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 25B (PCIe NVMe + Limine FB): nvme.img 16384 B verified on disk, "
+        f"live_pages={live_b} (22 + {live_b - 22} nvme/mmio), elapsed={elapsed_b:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -3081,11 +3236,12 @@ def main() -> int:
         test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
         test_gate23_curl_and_self_hotswap(tmpdir, kbuild)
         test_gate24_phase19(tmpdir, kbuild)
+        test_gate25_phase20(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-24) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-25) PASSED!")
     return 0
 
 

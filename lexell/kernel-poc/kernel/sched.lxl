@@ -176,7 +176,6 @@ const FUTEX_WAIT: u64          = 0
 const FUTEX_WAKE: u64          = 1
 const FUTEX_REQUEUE: u64       = 3
 const FUTEX_WAIT_BITSET: u64   = 9
-const MAX_FUTEX_WAITERS        = 64
 
 const ARCH_SET_FS: u64           = 0x1002
 const PROT_WRITE: u64          = 2
@@ -627,6 +626,7 @@ fn handleKexecCore(
 
     if core.cpuCount > 1 {
         core.hotswapAckedCores = 0
+        core.hotswapAckedMask  = 0
         let cmd = ring.HotswapCoreCmd{
             enterRip: enterRip,
             syscallRip: syscallRip,
@@ -637,18 +637,18 @@ fn handleKexecCore(
         }
         let msg = ring.KernelMsg.hotswapCore(0, cmd)
         pushRingSpin(txPeer, msg)
-        for c in 2..4 {
+        for c in 2..tcb.MAX_CORES {
             if c < int(core.cpuCount) {
                 sendToCore(core, txPeer, byte(c), msg)
             }
         }
-        var expectedMask: byte = 0
-        for c in 1..4 {
+        var expectedMask: u16 = 0
+        for c in 1..tcb.MAX_CORES {
             if c < int(core.cpuCount) {
-                expectedMask = expectedMask | byte(1 << c)
+                expectedMask = expectedMask | (u16(1) << c)
             }
         }
-        while (core.hotswapAckedCores & expectedMask) != expectedMask {
+        while (core.hotswapAckedMask & expectedMask) != expectedMask {
             drainInboundSpsc(core, txPeer, rxPeer, pm)
             arch.spinHint()
         }
@@ -1761,8 +1761,8 @@ fn handleSchedGetAffinity(
     }
     let nCpus: int = if core.cpuCount == 0 {
         1
-    } else if core.cpuCount > 4 {
-        4
+    } else if int(core.cpuCount) > tcb.MAX_CORES {
+        tcb.MAX_CORES
     } else {
         int(core.cpuCount)
     }
@@ -2223,6 +2223,19 @@ fn readFromFd(
     if fe.kind == tcb.FD_PROC_FFDC {
         return fdops.readProcFfdc(core, pm, idx, int(fd), userVa, count)
     }
+    if fe.kind == tcb.FD_PROC_FB {
+        return fdops.readProcFb(core, pm, idx, int(fd), userVa, count)
+    }
+    if fe.kind == tcb.FD_NVME_DEV {
+        if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
+            return ~u64(8) // -EBADF
+        }
+        let got = fdops.nvmeRwFromUser(core, pm, cr3, false, u64(fe.offset), userVa, count)
+        if got < 0xffff_ffff_ffff_f000 {
+            core.tcbs[idx].fds[int(fd)].offset = u32(u64(fe.offset) + got)
+        }
+        return got
+    }
 
     if fe.kind == tcb.FD_VFS_FILE {
         var newOff: u32 = fe.offset
@@ -2365,6 +2378,14 @@ fn writeToFd(
 
     if fe.kind == tcb.FD_DEV_NULL || fe.kind == tcb.FD_DEV_ZERO {
         return count
+    }
+
+    if fe.kind == tcb.FD_NVME_DEV {
+        let wrote = fdops.nvmeRwFromUser(core, pm, cr3, true, u64(fe.offset), userVa, count)
+        if wrote < 0xffff_ffff_ffff_f000 {
+            core.tcbs[idx].fds[int(fd)].offset = u32(u64(fe.offset) + wrote)
+        }
+        return wrote
     }
 
     if fe.kind == tcb.FD_VFS_FILE {
@@ -2549,6 +2570,19 @@ fn submitPosixBlkIo(
         }
         resumeActiveSlot(core, idx)
     }
+    if fe.kind == tcb.FD_NVME_DEV {
+        let cr3 = core.tcbs[idx].regs.cr3
+        if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+            core.tcbs[idx].regs.rax = ~u64(8) // -EBADF
+            resumeActiveSlot(core, idx)
+        }
+        if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
+            core.tcbs[idx].regs.rax = ~u64(8) // -EBADF
+            resumeActiveSlot(core, idx)
+        }
+        core.tcbs[idx].regs.rax = fdops.nvmeRwFromUser(core, pm, cr3, isWrite, offset, bufVa, count)
+        resumeActiveSlot(core, idx)
+    }
     if fe.kind != tcb.FD_BLKDEV ||
        count != 4096 || (bufVa & 0xfff) != 0 || (offset % 512) != 0 {
         core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
@@ -2672,7 +2706,7 @@ fn handleForkOrClone(
             core.activeTaskCount += 1
             core.enqueueReady(byte(childIdx))
         } else {
-            core.sharedCr3Mask |= (byte(1) << int(targetCore))
+            core.sharedCr3Mask |= (u16(1) << int(targetCore))
             core.remoteLiveThreads += 1
             let r = core.tcbs[idx].regs
             let enc = core.tcbs[idx].enclave
@@ -3282,7 +3316,7 @@ fn sendToCore(
         pushRingSpin(txPeer, msg)
         return
     }
-    if targetCore < 4 {
+    if int(targetCore) < tcb.MAX_CORES {
         let txPtr = core.peerTxPtrs[int(targetCore)]
         if txPtr != 0 {
             let txC = arch.virtSliceMut[ring.SpscRing](txPtr, 1)
@@ -3292,7 +3326,10 @@ fn sendToCore(
 }
 
 fn addFutexWaiter(core: mut &tcb.CoreLocal, coreId: byte, tcbIdx: byte, physAddr: u64): bool {
-    for i in 0..MAX_FUTEX_WAITERS {
+    let b = tcb.futexBucket(physAddr)
+    let start = b * 4
+    for k in 0..tcb.MAX_FUTEX_WAITERS {
+        let i = (start + k) & 255
         if !core.futexWaiters[i].used {
             core.futexWaiters[i] = tcb.FutexWaiter{
                 used: true,
@@ -3301,6 +3338,7 @@ fn addFutexWaiter(core: mut &tcb.CoreLocal, coreId: byte, tcbIdx: byte, physAddr
                 pad: 0,
                 physAddr: physAddr
             }
+            core.futexBucketCounts[b] += 1
             return true
         }
     }
@@ -3316,15 +3354,22 @@ fn futexWake(
     if maxWake == 0 {
         return 0
     }
+    let b = tcb.futexBucket(physAddr)
+    if core.futexBucketCounts[b] == 0 {
+        return 0
+    }
+    let start = b * 4
     var woken: u32 = 0
-    for i in 0..MAX_FUTEX_WAITERS {
-        if woken >= maxWake {
+    for k in 0..tcb.MAX_FUTEX_WAITERS {
+        if woken >= maxWake || core.futexBucketCounts[b] == 0 {
             break
         }
+        let i = (start + k) & 255
         if core.futexWaiters[i].used && core.futexWaiters[i].physAddr == physAddr {
             let wCore = core.futexWaiters[i].coreId
             let wIdx  = core.futexWaiters[i].tcbIdx
             core.futexWaiters[i].used = false
+            core.futexBucketCounts[b] -= 1
             if wCore == 0 {
                 let slot = int(wIdx) & tcb.TCB_MASK
                 core.tcbs[slot].cont = tcb.SyscallCont.None
@@ -3347,14 +3392,25 @@ fn futexRequeue(
     maxWake: u32,
     maxRequeue: u32
 ): u32 {
+    let b1 = tcb.futexBucket(phys1)
+    if core.futexBucketCounts[b1] == 0 {
+        return 0
+    }
+    let b2 = tcb.futexBucket(phys2)
+    let start1 = b1 * 4
     var woken: u32 = 0
     var requeued: u32 = 0
-    for i in 0..MAX_FUTEX_WAITERS {
+    for k in 0..tcb.MAX_FUTEX_WAITERS {
+        if core.futexBucketCounts[b1] == 0 {
+            break
+        }
+        let i = (start1 + k) & 255
         if core.futexWaiters[i].used && core.futexWaiters[i].physAddr == phys1 {
             if woken < maxWake {
                 let wCore = core.futexWaiters[i].coreId
                 let wIdx  = core.futexWaiters[i].tcbIdx
                 core.futexWaiters[i].used = false
+                core.futexBucketCounts[b1] -= 1
                 if wCore == 0 {
                     let slot = int(wIdx) & tcb.TCB_MASK
                     core.tcbs[slot].cont = tcb.SyscallCont.None
@@ -3365,9 +3421,17 @@ fn futexRequeue(
                 }
                 woken += 1
             } else if requeued < maxRequeue {
-                core.futexWaiters[i].physAddr = phys2
-                if core.futexWaiters[i].coreId == 0 {
-                    let slot = int(core.futexWaiters[i].tcbIdx) & tcb.TCB_MASK
+                let wCore = core.futexWaiters[i].coreId
+                let wIdx  = core.futexWaiters[i].tcbIdx
+                if b1 != b2 {
+                    core.futexWaiters[i].used = false
+                    core.futexBucketCounts[b1] -= 1
+                    let _ = addFutexWaiter(core, wCore, wIdx, phys2)
+                } else {
+                    core.futexWaiters[i].physAddr = phys2
+                }
+                if wCore == 0 {
+                    let slot = int(wIdx) & tcb.TCB_MASK
                     core.tcbs[slot].cont = tcb.SyscallCont.WaitFutex{physAddr: phys2}
                 }
                 requeued += 1
@@ -3399,8 +3463,8 @@ fn performTlbShootdown(
     } else {
         wlm.EnclaveTag.criticalSys()
     }
-    for c in 1..4 {
-        if (mask & (byte(1) << c)) != 0 {
+    for c in 1..tcb.MAX_CORES {
+        if (mask & (u16(1) << c)) != 0 {
             expected += 1
             sendToCore(core, txPeer, byte(c), ring.KernelMsg.tlbShootdown(cr3, epoch, enc))
         }
@@ -3596,11 +3660,7 @@ fn exitGroupOnly(
         }
         for t in 0..tcb.MAX_TCBS {
             if t != idx && core.tcbs[t].isThread && core.tcbs[t].regs.cr3 == sharedCr3 {
-                for w in 0..MAX_FUTEX_WAITERS {
-                    if core.futexWaiters[w].used && core.futexWaiters[w].coreId == 0 && core.futexWaiters[w].tcbIdx == byte(t) {
-                        core.futexWaiters[w].used = false
-                    }
-                }
+                core.clearFutexWaiterForTcb(0, byte(t))
                 for f in 0..tcb.MAX_FDS {
                     core.tcbs[t].fds[f] = fdops.emptyFd()
                 }
@@ -3684,13 +3744,7 @@ fn killAndCleanupFaultedTcb(
             pipe.PipeReader.None {}
         }
     }
-    for w in 0..MAX_FUTEX_WAITERS {
-        if core.futexWaiters[w].used &&
-           core.futexWaiters[w].coreId == core.coreId &&
-           core.futexWaiters[w].tcbIdx == byte(idx) {
-            core.futexWaiters[w].used = false
-        }
-    }
+    core.clearFutexWaiterForTcb(core.coreId, byte(idx))
 
     // 3. Close all open FDs (posts EOF on pipe write-ends so readers don't hang)
     fdops.closeAllFds(core, pm, idx)
@@ -3710,11 +3764,7 @@ fn killAndCleanupFaultedTcb(
         }
         for t in 0..tcb.MAX_TCBS {
             if t != idx && core.tcbs[t].isThread && core.tcbs[t].regs.cr3 == taskCr3 {
-                for w in 0..MAX_FUTEX_WAITERS {
-                    if core.futexWaiters[w].used && core.futexWaiters[w].coreId == 0 && core.futexWaiters[w].tcbIdx == byte(t) {
-                        core.futexWaiters[w].used = false
-                    }
-                }
+                core.clearFutexWaiterForTcb(0, byte(t))
                 for f in 0..tcb.MAX_FDS {
                     core.tcbs[t].fds[f] = fdops.emptyFd()
                 }
@@ -4075,6 +4125,9 @@ fn writeUserBufToConsole(
                 let slice = pm.sliceMut[byte](phys, 4096)
                 if core.hasSerial {
                     core.serial.writeBytes(&slice[pageOff..(pageOff + chunk)])
+                    if core.fb.ready {
+                        core.fb.writeBytes(&slice[pageOff..(pageOff + chunk)])
+                    }
                 } else {
                     // Forward up to 48-byte chunks over SPSC log channel to Core 0
                     var sub = 0
@@ -4248,8 +4301,14 @@ fn handleInboundMsg(
                     core.serial.writeStr("] ")
                 }
                 core.serial.writeBytes(&msg.payload[0..safeLen])
+                if core.fb.ready {
+                    core.fb.writeBytes(&msg.payload[0..safeLen])
+                }
                 if msg.reserved == 0 {
                     core.serial.writeByte('\n')
+                    if core.fb.ready {
+                        core.fb.writeByte('\n')
+                    }
                 }
             }
         }
@@ -4560,8 +4619,11 @@ fn handleInboundMsg(
         }
         ring.OP_HOTSWAP_ACK {
             let cmd = msg.decodeHotswapAck()
-            if cmd.coreId > 0 && cmd.coreId < 4 {
-                core.hotswapAckedCores = core.hotswapAckedCores | byte(1 << int(cmd.coreId))
+            if cmd.coreId > 0 && int(cmd.coreId) < tcb.MAX_CORES {
+                core.hotswapAckedMask = core.hotswapAckedMask | (u16(1) << int(cmd.coreId))
+                if cmd.coreId < 8 {
+                    core.hotswapAckedCores = core.hotswapAckedCores | byte(1 << int(cmd.coreId))
+                }
             }
         }
         else {}
@@ -4585,7 +4647,7 @@ fn drainInboundSpsc(
         }
     }
     if core.coreId == 0 {
-        for c in 2..4 {
+        for c in 2..tcb.MAX_CORES {
             if c < int(core.cpuCount) {
                 let rxPtr = core.peerRxPtrs[c]
                 if rxPtr != 0 {
@@ -4622,16 +4684,33 @@ fn wakeExpiredTimers(core: mut &tcb.CoreLocal) {
     }
 }
 
-fn pollSerialRx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
-    if !core.hasSerial {
-        return
-    }
-    while core.serial.hasRxByte() && (core.ttyRxTail -% core.ttyRxHead) < 255 {
-        var ch = core.serial.readByte()
-        if ch == 0x03 && core.interactiveMode {
-            core.serial.writeStr("^C\r\n")
-            var targetIdx: int = -1
-            var k = tcb.MAX_TCBS - 1
+fn processTtyInputByte(core: mut &tcb.CoreLocal, chIn: byte) {
+    var ch = chIn
+    if ch == 0x03 && core.interactiveMode {
+        core.serial.writeStr("^C\r\n")
+        if core.fb.ready {
+            core.fb.writeStr("^C\n")
+        }
+        var targetIdx: int = -1
+        var k = tcb.MAX_TCBS - 1
+        while k >= 0 {
+            var active = false
+            match core.tcbs[k].state {
+                tcb.TaskState.Free {}
+                tcb.TaskState.Zombie {}
+                else { active = true }
+            }
+            if active && core.tcbs[k].parentIdx != 0xff {
+                targetIdx = k
+                break
+            }
+            k -= 1
+        }
+        if targetIdx < 0 && core.activeIdx != 0xff {
+            targetIdx = int(core.activeIdx) & tcb.TCB_MASK
+        }
+        if targetIdx < 0 {
+            k = tcb.MAX_TCBS - 1
             while k >= 0 {
                 var active = false
                 match core.tcbs[k].state {
@@ -4639,59 +4718,65 @@ fn pollSerialRx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
                     tcb.TaskState.Zombie {}
                     else { active = true }
                 }
-                if active && core.tcbs[k].parentIdx != 0xff {
+                if active {
                     targetIdx = k
                     break
                 }
                 k -= 1
             }
-            if targetIdx < 0 && core.activeIdx != 0xff {
-                targetIdx = int(core.activeIdx) & tcb.TCB_MASK
-            }
-            if targetIdx < 0 {
-                k = tcb.MAX_TCBS - 1
-                while k >= 0 {
-                    var active = false
-                    match core.tcbs[k].state {
-                        tcb.TaskState.Free {}
-                        tcb.TaskState.Zombie {}
-                        else { active = true }
-                    }
-                    if active {
-                        targetIdx = k
-                        break
-                    }
-                    k -= 1
+        }
+        if targetIdx >= 0 {
+            signals.queueSignal(core, targetIdx, 2) // SIGINT
+        }
+        return
+    }
+    if ch == byte('\r') {
+        ch = byte('\n')
+    }
+    if ch == 0x7f || ch == 0x08 {
+        if core.ttyRxTail != core.ttyRxHead {
+            let prevIdx = int(core.ttyRxTail -% 1) & 255
+            if core.ttyRxBuf[prevIdx] != byte('\n') {
+                core.ttyRxTail = core.ttyRxTail -% 1
+                core.serial.writeByte(0x08)
+                core.serial.writeByte(byte(' '))
+                core.serial.writeByte(0x08)
+                if core.fb.ready {
+                    core.fb.writeByte(0x08)
                 }
             }
-            if targetIdx >= 0 {
-                signals.queueSignal(core, targetIdx, 2) // SIGINT
-            }
-            continue
         }
-        if ch == byte('\r') {
-            ch = byte('\n')
+        return
+    }
+    core.ttyRxBuf[int(core.ttyRxTail) & 255] = ch
+    core.ttyRxTail = core.ttyRxTail +% 1
+    if ch == byte('\n') {
+        core.serial.writeStr("\r\n")
+        if core.fb.ready {
+            core.fb.writeByte(byte('\n'))
         }
-        if ch == 0x7f || ch == 0x08 {
-            if core.ttyRxTail != core.ttyRxHead {
-                let prevIdx = int(core.ttyRxTail -% 1) & 255
-                if core.ttyRxBuf[prevIdx] != byte('\n') {
-                    core.ttyRxTail = core.ttyRxTail -% 1
-                    core.serial.writeByte(0x08)
-                    core.serial.writeByte(byte(' '))
-                    core.serial.writeByte(0x08)
-                }
-            }
-            continue
+        core.ttyLineCount += 1
+    } else {
+        core.serial.writeByte(ch)
+        if core.fb.ready {
+            core.fb.writeByte(ch)
         }
-        core.ttyRxBuf[int(core.ttyRxTail) & 255] = ch
-        core.ttyRxTail = core.ttyRxTail +% 1
-        if ch == byte('\n') {
-            core.serial.writeStr("\r\n")
-            core.ttyLineCount += 1
-        } else {
-            core.serial.writeByte(ch)
+    }
+}
+
+fn pollSerialRx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if !core.hasSerial {
+        return
+    }
+    while core.serial.hasRxByte() && (core.ttyRxTail -% core.ttyRxHead) < 255 {
+        processTtyInputByte(core, core.serial.readByte())
+    }
+    while (core.ttyRxTail -% core.ttyRxHead) < 255 {
+        let kch = core.kbd.pollAscii()
+        if kch == 0 {
+            break
         }
+        processTtyInputByte(core, kch)
     }
 
     if core.ttyLineCount > 0 {

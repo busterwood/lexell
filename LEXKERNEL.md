@@ -120,22 +120,21 @@ You do not have to throw away your existing tools to adopt LexKernel. LexKernel 
 
 ---
 
-## What is verified live today (25 automated KVM gates, Gates 0–24)
+## What is verified live today (26 automated KVM gates, Gates 0–25)
 
 Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel with **zero `gcc`** (`lxlc --kernel --emit-obj` + `as` + `ld`, plus `--emit-c` cross-check) and proves the following live on QEMU/KVM:
 
-| Capability | Live KVM Measurement (Gates 0–24) |
+| Capability | Live KVM Measurement (Gates 0–25) |
 |---|---|
-| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `146` `_Static_assert`s, static acyclic `< 12 KiB` stack proof, `0` leaked frames across all 25 gates |
+| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `150` `_Static_assert`s, static acyclic `< 12 KiB` stack proof, `0` leaked frames across all 26 gates |
 | **Zero-GCC native kernel build** | Full kernel compiled directly to x86-64 ELF64 in **0.15 s** (542 KiB) |
-| **In-guest self-compile & live self-hot-swap** | Inside LexellKernel: `lxlc` (**203 ms**) + `as` (**15 ms**) + `ld` (**11 ms**) + live `SYS_LEXELL_KEXEC_CORE` (**1 ms**) upgrades `0.1.0-shared-nothing` → `0.3.0-self-compiled-in-guest` with **0 reboot** |
+| **In-guest self-compile & live self-hot-swap** | Inside LexellKernel: `lxlc` (**198 ms**) + `as` (**14 ms**) + `ld` (**12 ms**) + live `SYS_LEXELL_KEXEC_CORE` (**1 ms**) upgrades `0.1.0-shared-nothing` → `0.3.0-self-compiled-in-guest` with **0 reboot** |
 | **Zero-drop live HTTP hot-swap under load** | **50/50 HTTP 200 OK** across a live `v1 → v2` kernel swap mid-stream (**0 dropped requests**, **0 dropped tasks**) |
-| **WLM SLA latency under 100% batch saturation** | Unloaded `QOS_LATENCY_SLA`: **25 µs P50 / 55 µs P99**; under 2 saturating `QOS_BATCH_BG` CPU+disk workers (261 ops): **36 µs P50 / 52 µs P99** (0 tail-latency collapse, 0 batch starvation) |
+| **WLM SLA latency under 100% batch saturation** | Unloaded `QOS_LATENCY_SLA`: **25 µs P50 / 38 µs P99**; under 2 saturating `QOS_BATCH_BG` CPU+disk workers (274 ops): **40 µs P50 / 59 µs P99** (0 tail-latency collapse, 0 batch starvation) |
 | **Chained Disk → CRC32C → Net channel** | `BLK_READ_4K → VERIFY_CRC32C → NET_SEND` + `NET_RECV`: **0 I/O syscalls**, 4,096 verified bytes delivered to host TCP client, corrupt CRC aborted with `-74` (`-EBADMSG`) and **0 corrupt bytes sent** |
 | **Zero-copy page-grant IPC & Shadow Pairs** | 64 KiB `SHARE_RO` (hardware `SIGSEGV` RO verified) + 32 KiB `MOVE` in **5 ms** (0 byte copies); Tandem shadow failover in **0 ms tick delta** |
-| **Unmodified Linux userland** | Arch Linux **`/usr/bin/bash`**, **`/usr/bin/python3` (3.14.10)**, **`/usr/bin/curl`** (27 `.so` libs, 8 KiB HTTP in 23 ms), **`/usr/bin/lua`**, **`/usr/bin/sqlite3`**, COW `fork()`, 4-group 5 MiB double-indirect `ext2` (`e2fsck=0`), 4-core `pthreads`, `epoll`, Ring-3 signals |
-
-> **Next in progress:** Dynamic 8+ core SMP scaling with sharded futexes, PCIe NVMe driver, Limine framebuffer console + PS/2 keyboard, and head-to-head Linux comparison charts.
+| **Dynamic N-core SMP & bare-metal hardware** | **8-core `-smp 8`** dynamic boot arenas (12 `musl` pthreads, O(1)-bucketed lock-free futex, TLB shootdowns, `live_pages=22`); **PCIe NVMe** `/dev/nvme0n1` 4 KiB read/write; **Limine 1280×800×32 framebuffer console** (`/proc/fb`) + **PS/2 keyboard** |
+| **Unmodified Linux userland** | Arch Linux **`/usr/bin/bash`**, **`/usr/bin/python3` (3.14.10)**, **`/usr/bin/curl`** (27 `.so` libs, 8 KiB HTTP in 23 ms), **`/usr/bin/lua`**, **`/usr/bin/sqlite3`**, COW `fork()`, 4-group 5 MiB double-indirect `ext2` (`e2fsck=0`), `epoll`, Ring-3 signals |
 
 ---
 

@@ -100,7 +100,7 @@ ABI_SPECS = [
         "f_cachedHead": 68,
         "f_slots": 128,
     }),
-    ("BootInfo", "tcb_BootInfo", None, 128, {
+    ("BootInfo", "tcb_BootInfo", None, 256, {
         "f_hhdmBase": 0,
         "f_kernelCr3": 8,
         "f_usablePhysBase": 16,
@@ -117,10 +117,14 @@ ABI_SPECS = [
         "f_ap2ApicId": 92,
         "f_ap3ApicId": 93,
         "f_padCpu": 94,
-        "f_ring0To2Ptr": 96,
-        "f_ring2To0Ptr": 104,
-        "f_ring0To3Ptr": 112,
-        "f_ring3To0Ptr": 120,
+        "f_dynArenaBase": 96,
+        "f_dynRingBase": 104,
+        "f_fbAddr": 112,
+        "f_fbWidth": 120,
+        "f_fbHeight": 124,
+        "f_fbPitch": 128,
+        "f_fbBpp": 132,
+        "f_apicIds": 136,
     }),
     ("SavedRegs", "tcb_SavedRegs", 160, None, {
         "f_rax": 0,
@@ -154,7 +158,7 @@ ABI_SPECS = [
         "f_brkCurrent": 176,
         "f_fpuStatePtr": 192,
     }),
-    ("CoreLocal", "tcb_CoreLocal", None, 131072, {
+    ("CoreLocal", "tcb_CoreLocal", None, 196608, {
         "f_ticks": 0,
         "f_kernelRsp": 8,
         "f_activeTcbPtr": 16,
@@ -274,25 +278,15 @@ def verify_assembly_constants() -> None:
         if boot_equs.get(k) != v:
             raise RuntimeError(f"boot/boot.S {k}={boot_equs.get(k)} != expected {v}")
     for sym, expected_skip in [
-        ("Core0Local", 131072),
-        ("Core1Local", 131072),
-        ("Core2Local", 131072),
-        ("Core3Local", 131072),
-        ("Core0FpuPool", 32768),
-        ("Core1FpuPool", 32768),
-        ("Core2FpuPool", 32768),
-        ("Core3FpuPool", 32768),
-        ("Ring0To1", 16512),
-        ("Ring1To0", 16512),
-        ("Ring0To2", 16512),
-        ("Ring2To0", 16512),
-        ("Ring0To3", 16512),
-        ("Ring3To0", 16512),
-        ("KernelBootInfo", 128),
+        ("boot_stack_bottom", 4096),
+        ("KernelBootInfo", 256),
     ]:
         m = re.search(rf"{sym}:\s*\n\s*\.skip\s+([0-9]+)", boot_s)
         if not m or int(m.group(1)) != expected_skip:
             raise RuntimeError(f"boot/boot.S {sym} .skip mismatch: {m.group(1) if m else None} != {expected_skip}")
+    for req_label in ("limine_fb_req:", "_start_ap:"):
+        if req_label not in boot_s:
+            raise RuntimeError(f"boot/boot.S missing {req_label}")
 
 
 def main() -> int:
