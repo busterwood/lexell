@@ -3672,6 +3672,98 @@ def test_gate29_driver_m4_xhci(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate30_grant_microbench(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 30] Running Dedicated Per-Grant Microsecond Microbenchmark (SHARE_RO 64 KiB x 100 + MOVE 32 KiB x 32)...")
+    g30_dir = tmpdir / "gate30_grant_microbench"
+    iso_root = g30_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "bench_grant_consumer.c"),
+        "-o", str(boot_dir / "bench_grant_consumer.elf"),
+    ])
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "bench_grant_producer.c"),
+        "-o", str(boot_dir / "bench_grant_producer.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/bench_grant_consumer.elf\n"
+        "    module_cmdline: bench_grant_consumer\n"
+        "    module_path: boot():/boot/bench_grant_producer.elf\n"
+        "    module_cmdline: bench_grant_producer\n"
+    )
+
+    disk = g30_dir / "disk.raw"
+    disk.write_bytes(bytes(1024 * 1024))
+    iso_path = g30_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk, timeout=60)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 30 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 1] native worker exited cleanly",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 30 log:\n{log}")
+
+    bench_m = re.search(
+        r"^GRANT_BENCH_PASS\s+"
+        r"share_ro_64k_p50_us=(\d+)\s+share_ro_64k_p99_us=(\d+)\s+"
+        r"share_ro_64k_min_us=(\d+)\s+share_ro_64k_avg_ns=(\d+)\s+"
+        r"move_32k_p50_us=(\d+)\s+move_32k_p99_us=(\d+)\s+"
+        r"move_32k_min_us=(\d+)\s+move_32k_avg_ns=(\d+)\s+copies=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not bench_m:
+        raise RuntimeError(f"Gate 30 missing GRANT_BENCH_PASS line:\n{log}")
+    (
+        s_p50, s_p99, s_min, s_avg_ns,
+        m_p50, m_p99, m_min, m_avg_ns, copies,
+    ) = (int(x) for x in bench_m.groups())
+
+    if copies != 0:
+        raise RuntimeError(f"Gate 30 expected copies=0, got {copies}\n{log}")
+    if not (0 < s_p50 < 500) or not (0 < m_p50 < 500):
+        raise RuntimeError(
+            f"Gate 30 grant p50 out of bounds (<500us): share_ro={s_p50}us, move={m_p50}us\n{log}"
+        )
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 30 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 30 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 30 (Grant Microbench): share_ro_64k=({s_p50}/{s_p99}us, min={s_min}us, avg={s_avg_ns}ns), "
+        f"move_32k=({m_p50}/{m_p99}us, min={m_min}us, avg={m_avg_ns}ns), copies={copies}, "
+        f"live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -3703,11 +3795,12 @@ def main() -> int:
         test_gate27_driver_m2(tmpdir, kbuild)
         test_gate28_driver_m3_e1000e(tmpdir, kbuild)
         test_gate29_driver_m4_xhci(tmpdir, kbuild)
+        test_gate30_grant_microbench(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-29) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-30) PASSED!")
     return 0
 
 
