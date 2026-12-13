@@ -129,6 +129,169 @@ def opt_size():
     return []
 
 
+def fixed_array_ast():
+    """Keep the existing bracket forms distinct from fixed-array syntax."""
+    path = os.path.join(HERE, 'ast', 'fixed_array.lxl')
+    r = subprocess.run([cbuild.LXLC, '--dump-ast', path], capture_output=True, text=True)
+    if r.returncode or r.stderr:
+        return r.stderr.strip()[:300] or f'exit {r.returncode}'
+    snippets = [
+        'name=grow var=false\n          ty: arr -\n',
+        'name=borrowed var=false\n          ty: ref - mut=false\n            t: arr -\n',
+        'name=slice var=false\n          ty: slice - mut=false\n',
+        'name=fixed var=false\n          ty: fixed 1\n',
+        'name=ref var=false\n          ty: ref - mut=false\n            t: fixed 1\n',
+        'count: int 1 v=2 neg=false',
+        'e: arrlit 2\n              items: [2]',
+        'e: repeat 3\n              e: bin 4 op=+',
+        'count: int 5 v=3 neg=false',
+    ]
+    for snippet in snippets:
+        if snippet not in r.stdout:
+            return f'missing AST shape {snippet!r}'
+
+
+def extern_record_layout():
+    """Check an ABI record against the offsets and size used by an external caller."""
+    path = os.path.join(HERE, '..', 'run', 's04_extern_value_record.lxl')
+    r = subprocess.run([cbuild.LXLC, path, '--emit-c'], capture_output=True, text=True)
+    if r.returncode:
+        return r.stderr.strip()[:300]
+    abi = 'struct S0_s04_extern_value_record_KernelAbiExample'
+    asserts = '\n#include <stddef.h>\n'
+    for field, off in [('marker', 0), ('counter', 8), ('flags', 16)]:
+        asserts += f'_Static_assert(offsetof({abi}, f_{field}) == {off}, "{field} offset");\n'
+    asserts += f'_Static_assert(sizeof({abi}) == 24 && _Alignof({abi}) == 8, "record layout");\n'
+    r = subprocess.run(['gcc', '-std=gnu11', '-fsyntax-only', '-x', 'c', '-'],
+                       input=r.stdout + asserts, capture_output=True, text=True)
+    if r.returncode:
+        return r.stderr.strip()[:300] or f'gcc exited {r.returncode}'
+
+
+def extern_fixed_array_layout():
+    """Verify C ABI sizeof/offsetof/alignof for extern value records containing [N]T fields."""
+    import re
+    src = """
+pub type KernelMsg = extern value record {
+    pub op: u32
+    pub tag: byte
+    pub payload: [48]byte
+    pub cookie: u64
+}
+pub type SpscRing = extern value record {
+    pub head: u32
+    pub tail: u32
+    pub pad: [56]byte
+    pub slots: [256]KernelMsg
+}
+fn main() {
+    let m = KernelMsg{op: 0, tag: byte(0), payload: [byte(0); 48], cookie: 0}
+    let r = SpscRing{head: 0, tail: 0, pad: [byte(0); 56], slots: [m; 256]}
+    let _ = r.slots[0].cookie
+}
+"""
+    with tempfile.TemporaryDirectory(prefix='lxlextfixed_') as tmp:
+        p = os.path.join(tmp, 'abi.lxl')
+        with open(p, 'w') as f:
+            f.write(src)
+        r = subprocess.run([cbuild.LXLC, p, '--emit-c'], capture_output=True, text=True)
+        if r.returncode:
+            return r.stderr.strip()[:300]
+    m_msg = re.search(r'struct (S\d+_\w+_KernelMsg)\s*\{', r.stdout)
+    m_ring = re.search(r'struct (S\d+_\w+_SpscRing)\s*\{', r.stdout)
+    if not m_msg or not m_ring:
+        return "missing generated KernelMsg or SpscRing struct in emitted C"
+    km = f"struct {m_msg.group(1)}"
+    sr = f"struct {m_ring.group(1)}"
+    # KernelMsg: op(0..4), tag(4..5), payload(5..53), pad(53..56), cookie(56..64) => sizeof 64, align 8
+    # SpscRing: head(0..4), tail(4..8), pad(8..64), slots(64..64+256*64) => sizeof 16448, align 8
+    asserts = (
+        "\n#include <stddef.h>\n"
+        f'_Static_assert(offsetof({km}, f_op) == 0, "km op");\n'
+        f'_Static_assert(offsetof({km}, f_tag) == 4, "km tag");\n'
+        f'_Static_assert(offsetof({km}, f_payload) == 5, "km payload");\n'
+        f'_Static_assert(offsetof({km}, f_cookie) == 56, "km cookie");\n'
+        f'_Static_assert(sizeof({km}) == 64 && _Alignof({km}) == 8, "km size/align");\n'
+        f'_Static_assert(offsetof({sr}, f_head) == 0, "sr head");\n'
+        f'_Static_assert(offsetof({sr}, f_tail) == 4, "sr tail");\n'
+        f'_Static_assert(offsetof({sr}, f_pad) == 8, "sr pad");\n'
+        f'_Static_assert(offsetof({sr}, f_slots) == 64, "sr slots");\n'
+        f'_Static_assert(sizeof({sr}) == 64 + 256 * 64 && _Alignof({sr}) == 8, "sr size/align");\n'
+    )
+    res = subprocess.run(['gcc', '-std=gnu11', '-fsyntax-only', '-x', 'c', '-'],
+                         input=r.stdout + asserts, capture_output=True, text=True)
+    if res.returncode:
+        return res.stderr.strip()[:300] or f'gcc exited {res.returncode}'
+
+
+def bitmask_bounds_elision():
+    """Verify via --emit-c that rt_idx is elided iff 0 <= MASK < N."""
+    import re
+    src = """
+const MASK = 15
+fn elided_lit(a: &[16]int, i: int): int { return a[i & 15] }
+fn elided_rev(a: &[16]int, i: int): int { return a[15 & i] }
+fn elided_const(a: &[16]int, i: int): int { return a[i & MASK] }
+fn elided_expr(a: &[16]int, i: int): int { return a[i & ((1 << 4) - 1)] }
+fn checked_ge(a: &[16]int, i: int): int { return a[i & 16] }
+fn checked_neg(a: &[16]int, i: int): int { return a[i & -1] }
+fn checked_shadow(a: &[16]int, i: int): int {
+    var MASK = 3
+    return a[i & MASK]
+}
+fn checked_zero(a: &[0]int, i: int): int { return a[i & 0] }
+fn main() {
+    let a = [0; 16]
+    let z = [0; 0]
+    let a0 = elided_lit(&a, 0) + elided_rev(&a, 0) + elided_const(&a, 0) + elided_expr(&a, 0)
+    if false {
+        let b0 = checked_ge(&a, 0) + checked_neg(&a, 0) + checked_shadow(&a, 0) + checked_zero(&z, 0)
+        println(intToStr(a0 + b0))
+    }
+}
+"""
+    with tempfile.TemporaryDirectory(prefix='lxlmask_') as tmp:
+        p = os.path.join(tmp, 'mask.lxl')
+        with open(p, 'w') as f:
+            f.write(src)
+        r = subprocess.run([cbuild.LXLC, p, '--emit-c'], capture_output=True, text=True)
+        if r.returncode:
+            return r.stderr.strip()[:300]
+    csrc = r.stdout
+    for fn, want_elided in [
+        ('elided_lit', True), ('elided_rev', True), ('elided_const', True), ('elided_expr', True),
+        ('checked_ge', False), ('checked_neg', False), ('checked_shadow', False), ('checked_zero', False),
+    ]:
+        m = re.search(rf'static int64_t f\d+_\w+_{fn}\([^)]*\)\s*\{{(.*?)\n\}}', csrc, re.DOTALL)
+        if not m:
+            return f"missing emitted C function {fn}"
+        has_rt_idx = 'rt_idx(' in m.group(1)
+        if want_elided and has_rt_idx:
+            return f"{fn}: expected rt_idx to be elided, got:\n{m.group(1)}"
+        if not want_elided and not has_rt_idx:
+            return f"{fn}: expected rt_idx to be emitted, got:\n{m.group(1)}"
+
+
+bad_ast = fixed_array_ast()
+if bad_ast:
+    print(f"FAIL fixed_array_ast: {bad_ast}")
+else:
+    print("== tests/compiler/fixed_array_ast: passed")
+bad_abi = extern_record_layout()
+if bad_abi:
+    print(f"FAIL extern_record_layout: {bad_abi}")
+else:
+    print("== tests/compiler/extern_record_layout: passed")
+bad_fixed_abi = extern_fixed_array_layout()
+if bad_fixed_abi:
+    print(f"FAIL extern_fixed_array_layout: {bad_fixed_abi}")
+else:
+    print("== tests/compiler/extern_fixed_array_layout: passed")
+bad_mask = bitmask_bounds_elision()
+if bad_mask:
+    print(f"FAIL bitmask_bounds_elision: {bad_mask}")
+else:
+    print("== tests/compiler/bitmask_bounds_elision: passed")
 bad_cli = cli()
 for m in bad_cli:
     print(f"FAIL cli {m}")
@@ -137,4 +300,4 @@ bad_os = opt_size()
 for m in bad_os:
     print(f"FAIL opt_size {m}")
 print(f"== tests/compiler/opt_size: {1 - len(bad_os)} passed, {len(bad_os)} failed")
-sys.exit(status or (1 if bad or bad_cli or bad_os else 0))
+sys.exit(status or (1 if bad or bad_cli or bad_os or bad_abi or bad_fixed_abi or bad_mask or bad_ast else 0))

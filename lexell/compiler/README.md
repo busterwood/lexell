@@ -29,6 +29,17 @@ the library at `../../lib` (lexell/lib); set `LXL_LIB` to use another.
 `lxlc --help` lists the options and the environment variables (the compiler's, and
 the ones a built program reads at run time).
 
+## Experimental freestanding C output
+
+`lxlc file.lxl --kernel --emit-c > kernel.c` omits the hosted runtime and
+exports `fn kernelEntry(a: int): int` as the System V AMD64 symbol
+`kernel_entry`. This first slice supports scalar locals, control flow, direct
+calls to Lexell helpers and checked `int` operations. There is no hosted
+entry point, libc, heap, or general external-call support. Link with a caller
+and a non-returning `rt_kernel_panic(const uint8_t *, size_t, const char *)`
+hook, which receives the message bytes, message length, and source location.
+The host smoke test is `python3 lexell/tests/kernel_stage1/run.py`.
+
 ## Layout
 
 | File | Lines | Contents |
