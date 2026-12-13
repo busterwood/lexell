@@ -79,6 +79,7 @@ const STYLE_BAR_GREEN = 60
 const STYLE_BAR_CYAN = 61
 const STYLE_BAR_YELLOW = 62
 const STYLE_INPUT_INNER = 63
+const STYLE_SCRUB_BAR = 64
 
 // Window-global shortcut action IDs
 const ACT_VIEW_1 = 1
@@ -97,6 +98,10 @@ const ACT_FOCUS_SEARCH = 20
 const ACT_PAUSE = 21
 const ACT_THEME = 22
 const ACT_ESC = 23
+const ACT_SCRUB_BACK_1 = 24
+const ACT_SCRUB_FWD_1 = 25
+const ACT_SCRUB_BACK_5 = 26
+const ACT_SCRUB_FWD_5 = 27
 
 fn iconStr(cp: int): str {
     var s = ""
@@ -476,6 +481,12 @@ pub fn initStylesForTheme(ui: mut &lexui.Ui, themeId: int) {
         hoverBgRgba: u32(0), activeBgRgba: u32(0), radiusPt: 2, borderPt: 0,
         fontSizePt: 11, fontFlags: arena.STYLE_CONVEX
     })
+    let scrubBg = blendRgb(t.surfaceAltBg, t.yellow, if t.dark { 14 } else { 18 })
+    ui.defineStyle(STYLE_SCRUB_BAR, arena.StyleDef{
+        bgRgba: scrubBg, fgRgba: t.fgStrong, borderRgba: t.yellow,
+        hoverBgRgba: u32(0), activeBgRgba: u32(0), radiusPt: t.radiusSm, borderPt: 3,
+        fontSizePt: 12, fontFlags: arena.STYLE_LEFT_ACCENT
+    })
 }
 
 pub fn initStyles(ui: mut &lexui.Ui) {
@@ -642,6 +653,17 @@ pub type TaskmanApp = record {
     pub userRowIds: []u32
     pub userRowKeys: []int
     pub userRowPids: []int
+
+    // Time-travel / graph scrubbing state
+    pub scrubAgo: int
+    pub scrubGraphIds: []u32
+    pub scrubGraphLens: []int
+    pub canvasLastNormX: FastMap[u32, float]
+    pub scrubBack5BtnId: u32
+    pub scrubBack1BtnId: u32
+    pub scrubFwd1BtnId: u32
+    pub scrubFwd5BtnId: u32
+    pub scrubResumeBtnId: u32
 }
 
 pub fn findProcIdxByKey(eng: &ts.TaskmanEngine, key: int): int {
@@ -818,6 +840,15 @@ pub fn newTaskmanApp(delayMs: int, ops: tt.TaskmanOps, initSnap: tt.SysSnapshot,
         userRowIds: [],
         userRowKeys: [],
         userRowPids: [],
+        scrubAgo: -1,
+        scrubGraphIds: [],
+        scrubGraphLens: [],
+        canvasLastNormX: newFastMap[u32, float](),
+        scrubBack5BtnId: u32(0),
+        scrubBack1BtnId: u32(0),
+        scrubFwd1BtnId: u32(0),
+        scrubFwd5BtnId: u32(0),
+        scrubResumeBtnId: u32(0),
     }
     autoSelectTop(mut &app)
     return app
@@ -902,6 +933,153 @@ fn maxSeries2(a: &[]float, b: &[]float, minFloor: float): float {
         if v > mx { mx = v }
     }
     return mx
+}
+
+// ---------------------------------------------------------------- time-travel & frame helpers
+
+fn registerScrubGraph(app: mut &TaskmanApp, cvId: u32, seriesLen: int) {
+    if cvId != u32(0) {
+        append(mut &app.scrubGraphIds, cvId)
+        append(mut &app.scrubGraphLens, seriesLen)
+    }
+}
+
+fn scrubAgoLabel(scrubAgo: int): str {
+    if scrubAgo < 0 { return "" }
+    if scrubAgo == 0 { return "now" }
+    return $"-{scrubAgo}s"
+}
+
+fn drawerScrubLabel(scrubAgo: int, scrubIdx: int): str {
+    if scrubAgo < 0 { return "" }
+    if scrubIdx == -2 { return $"<-{scrubAgo}s" }
+    return scrubAgoLabel(scrubAgo)
+}
+
+fn scrubIndexForSeries(scrubAgo: int, seriesLen: int, isProcWindow: bool): int {
+    if scrubAgo < 0 || seriesLen < 2 { return -1 }
+    if (isProcWindow && scrubAgo >= tt.PROC_WIN) || (seriesLen - 1 - scrubAgo) < 0 {
+        return -2
+    }
+    return (seriesLen - 1) - scrubAgo
+}
+
+fn scrubMarkerColor(pal: &TaskmanPalette, lineCol: u32): u32 {
+    if lineCol == pal.yellow { return pal.red }
+    return pal.yellow
+}
+
+fn stepScrub(app: mut &TaskmanApp, deltaAgo: int) {
+    let maxAgo = max(0, app.engine.sysCount - 1)
+    if app.scrubAgo < 0 {
+        if deltaAgo > 0 {
+            app.paused = true
+            app.scrubAgo = min(maxAgo, deltaAgo)
+        } else if deltaAgo < 0 && app.paused {
+            app.scrubAgo = 0
+        }
+    } else {
+        app.scrubAgo = max(0, min(maxAgo, app.scrubAgo + deltaAgo))
+        app.paused = true
+    }
+}
+
+fn resumeLive(app: mut &TaskmanApp, nowNs: int) {
+    app.paused = false
+    app.scrubAgo = -1
+    app.nextSampleNs = nowNs + app.delayMs * 1000000
+}
+
+fn activeFrameIdx(eng: &ts.TaskmanEngine, scrubAgo: int): int {
+    if scrubAgo < 0 { return -1 }
+    let idx = ts.sysFrameIdxAtAgo(eng, scrubAgo)
+    if idx >= 0 && idx < len(eng.sysFrames) { return idx }
+    return -1
+}
+
+fn frameCpuTotal(eng: &ts.TaskmanEngine, fIdx: int): tt.CpuCoreTick {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].cpuTotal }
+    return eng.latest.cpuTotal
+}
+
+fn frameCores(eng: &ts.TaskmanEngine, fIdx: int): &[]tt.CpuCoreTick {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return &eng.sysFrames[fIdx].cores }
+    return &eng.latest.cores
+}
+
+fn frameAvgFreqMhz(eng: &ts.TaskmanEngine, fIdx: int): int {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].avgFreqMhz }
+    return eng.latest.avgFreqMhz
+}
+
+fn frameCpuTempMilliC(eng: &ts.TaskmanEngine, fIdx: int): int {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].cpuTempMilliC }
+    return eng.latest.cpuTempMilliC
+}
+
+fn frameCtxtPerSec(eng: &ts.TaskmanEngine, fIdx: int): int {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].ctxtPerSec }
+    return eng.latest.ctxtPerSec
+}
+
+fn frameIntrPerSec(eng: &ts.TaskmanEngine, fIdx: int): int {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].intrPerSec }
+    return eng.latest.intrPerSec
+}
+
+fn frameOpenFiles(eng: &ts.TaskmanEngine, fIdx: int): int {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].openFiles }
+    return eng.latest.openFiles
+}
+
+fn frameUptimeSecs(eng: &ts.TaskmanEngine, fIdx: int): int {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].uptimeSecs }
+    return eng.latest.uptimeSecs
+}
+
+fn frameLoad1(eng: &ts.TaskmanEngine, fIdx: int): &str {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return &eng.sysFrames[fIdx].load1 }
+    return &eng.latest.load1
+}
+
+fn frameLoad5(eng: &ts.TaskmanEngine, fIdx: int): &str {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return &eng.sysFrames[fIdx].load5 }
+    return &eng.latest.load5
+}
+
+fn frameLoad15(eng: &ts.TaskmanEngine, fIdx: int): &str {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return &eng.sysFrames[fIdx].load15 }
+    return &eng.latest.load15
+}
+
+fn frameMem(eng: &ts.TaskmanEngine, fIdx: int): tt.MemSample {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].mem }
+    return eng.latest.mem
+}
+
+fn frameDisks(eng: &ts.TaskmanEngine, fIdx: int): &[]tt.DiskSample {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return &eng.sysFrames[fIdx].disks }
+    return &eng.latest.disks
+}
+
+fn frameNets(eng: &ts.TaskmanEngine, fIdx: int): &[]tt.NetIfSample {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return &eng.sysFrames[fIdx].nets }
+    return &eng.latest.nets
+}
+
+fn frameGpus(eng: &ts.TaskmanEngine, fIdx: int): &[]tt.GpuSample {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return &eng.sysFrames[fIdx].gpus }
+    return &eng.latest.gpus
+}
+
+fn framePsi(eng: &ts.TaskmanEngine, fIdx: int): tt.PsiSample {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return eng.sysFrames[fIdx].psi }
+    return eng.latest.psi
+}
+
+fn frameSensors(eng: &ts.TaskmanEngine, fIdx: int): &[]tt.SensorSample {
+    if fIdx >= 0 && fIdx < len(eng.sysFrames) { return &eng.sysFrames[fIdx].sensors }
+    return &eng.latest.sensors
 }
 
 // ---------------------------------------------------------------- event handling
@@ -1069,6 +1247,23 @@ fn toggleSelectedStartup(app: mut &TaskmanApp, nowNs: int) {
 }
 
 pub fn handleEvents(ui: &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
+    // Record all canvas hover events first so same-frame clicks see exact normX.
+    for i in 0..len(ui.canvasHoverEvents) {
+        let ev = ui.canvasHoverEvents[i]
+        app.canvasLastNormX.put(ev.id, ev.normX)
+        if app.activeView == tt.ViewKind.Monitor && app.bigGraphCanvasId != u32(0) && ev.id == app.bigGraphCanvasId {
+            let n = app.engine.sysCount
+            if n >= 2 && ev.normX >= 0.0f && ev.normX <= 1.0f {
+                var idx = int(ev.normX * float(n - 1) + 0.5f)
+                if idx < 0 { idx = 0 }
+                if idx >= n { idx = n - 1 }
+                app.bigGraphHoverIdx = idx
+            } else {
+                app.bigGraphHoverIdx = -1
+            }
+        }
+    }
+
     if app.searchInputId != u32(0) {
         match ui.pollInputChange(app.searchInputId) {
             Some(ev) { app.filterText = ev.text.clone() }
@@ -1095,8 +1290,15 @@ pub fn handleEvents(ui: &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
         else if aid == ACT_MON_6 { switchMonitor(app, tt.ResourceKind.Psi) }
         else if aid == ACT_FOCUS_SEARCH { app.focusSearchReq = true }
         else if aid == ACT_PAUSE {
-            app.paused = !app.paused
-            if !app.paused { app.nextSampleNs = nowNs + app.delayMs * 1000000 }
+            if app.paused { resumeLive(app, nowNs) } else { app.paused = true }
+        } else if aid == ACT_SCRUB_BACK_1 {
+            stepScrub(app, 1)
+        } else if aid == ACT_SCRUB_FWD_1 {
+            stepScrub(app, -1)
+        } else if aid == ACT_SCRUB_BACK_5 {
+            stepScrub(app, 5)
+        } else if aid == ACT_SCRUB_FWD_5 {
+            stepScrub(app, -5)
         } else if aid == ACT_THEME {
             app.themeCycleReq = true
         } else if aid == ACT_ESC {
@@ -1111,6 +1313,8 @@ pub fn handleEvents(ui: &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
                 app.logsModalOpen = false
             } else if len(app.filterText) > 0 {
                 app.filterText = ""
+            } else if app.scrubAgo >= 0 {
+                resumeLive(app, nowNs)
             } else if app.drawerOpen {
                 app.drawerOpen = false
             }
@@ -1118,9 +1322,41 @@ pub fn handleEvents(ui: &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
     }
 
     if app.pauseBtnId != u32(0) && ui.wasClicked(app.pauseBtnId) {
-        app.paused = !app.paused
-        if !app.paused {
-            app.nextSampleNs = nowNs + app.delayMs * 1000000
+        if app.paused { resumeLive(app, nowNs) } else { app.paused = true }
+    }
+    if app.scrubBack5BtnId != u32(0) && ui.wasClicked(app.scrubBack5BtnId) {
+        stepScrub(app, 5)
+    }
+    if app.scrubBack1BtnId != u32(0) && ui.wasClicked(app.scrubBack1BtnId) {
+        stepScrub(app, 1)
+    }
+    if app.scrubFwd1BtnId != u32(0) && ui.wasClicked(app.scrubFwd1BtnId) {
+        stepScrub(app, -1)
+    }
+    if app.scrubFwd5BtnId != u32(0) && ui.wasClicked(app.scrubFwd5BtnId) {
+        stepScrub(app, -5)
+    }
+    if app.scrubResumeBtnId != u32(0) && ui.wasClicked(app.scrubResumeBtnId) {
+        resumeLive(app, nowNs)
+    }
+
+    for i in 0..len(app.scrubGraphIds) {
+        let cvId = app.scrubGraphIds[i]
+        if cvId != u32(0) && ui.wasClicked(cvId) {
+            let n = app.scrubGraphLens[i]
+            let normX = match app.canvasLastNormX.find(&cvId) {
+                Some(v) { v }
+                None { 1.0f }
+            }
+            var idx = if n >= 2 { int(normX * float(n - 1) + 0.5f) } else { 0 }
+            if idx < 0 { idx = 0 }
+            if idx >= n { idx = max(0, n - 1) }
+            let maxAgo = max(0, app.engine.sysCount - 1)
+            var ago = (max(1, n) - 1) - idx
+            if ago < 0 { ago = 0 }
+            if ago > maxAgo { ago = maxAgo }
+            app.scrubAgo = ago
+            app.paused = true
         }
     }
 
@@ -1230,23 +1466,6 @@ pub fn handleEvents(ui: &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
     for i in 0..len(app.gpuSelBtnIds) {
         if ui.wasClicked(app.gpuSelBtnIds[i]) {
             app.selectedGpuIdx = app.gpuSelIndices[i]
-        }
-    }
-
-    if app.activeView == tt.ViewKind.Monitor && app.bigGraphCanvasId != u32(0) {
-        for i in 0..len(ui.canvasHoverEvents) {
-            let ev = ui.canvasHoverEvents[i]
-            if ev.id == app.bigGraphCanvasId {
-                let n = app.engine.sysCount
-                if n >= 2 && ev.normX >= 0.0f && ev.normX <= 1.0f {
-                    var idx = int(ev.normX * float(n - 1) + 0.5f)
-                    if idx < 0 { idx = 0 }
-                    if idx >= n { idx = n - 1 }
-                    app.bigGraphHoverIdx = idx
-                } else {
-                    app.bigGraphHoverIdx = -1
-                }
-            }
         }
     }
 
@@ -1475,19 +1694,22 @@ type MonitorSummary = record {
     pub col2: u32
 }
 
-fn buildMonitorSummary(eng: &ts.TaskmanEngine, pal: &TaskmanPalette, kind: tt.ResourceKind): MonitorSummary {
-    let snap = &eng.latest
+fn buildMonitorSummary(eng: &ts.TaskmanEngine, pal: &TaskmanPalette, kind: tt.ResourceKind, scrubAgo: int): MonitorSummary {
+    let fIdx = activeFrameIdx(eng, scrubAgo)
     match kind {
         tt.ResourceKind.Cpu {
             let s1 = ts.chronologicalRing(&eng.cpuTotalHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
             let s2 = ts.chronologicalRing(&eng.cpuSysHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
-            let ghz = float(snap.avgFreqMhz) / 1000.0f
-            let tempC = if snap.cpuTempMilliC > 0 { $"{snap.cpuTempMilliC / 1000}C" } else { "-" }
+            let cpuTot = frameCpuTotal(eng, fIdx)
+            let avgFreq = frameAvgFreqMhz(eng, fIdx)
+            let tempMc = frameCpuTempMilliC(eng, fIdx)
+            let ghz = float(avgFreq) / 1000.0f
+            let tempC = if tempMc > 0 { $"{tempMc / 1000}C" } else { "-" }
             return MonitorSummary{
                 title: "CPU",
-                value: $"{snap.cpuTotal.totalPct:.1f}%",
+                value: $"{cpuTot.totalPct:.1f}%",
                 subLeft: $"{eng.numCores}c · {ghz:.2f} GHz",
-                subRight: $"sys {snap.cpuTotal.sysPct:.1f}% · {tempC}",
+                subRight: $"sys {cpuTot.sysPct:.1f}% · {tempC}",
                 series1: s1,
                 series2: s2,
                 maxVal: 100.0f,
@@ -1498,12 +1720,13 @@ fn buildMonitorSummary(eng: &ts.TaskmanEngine, pal: &TaskmanPalette, kind: tt.Re
         tt.ResourceKind.Mem {
             let s1 = ts.chronologicalRing(&eng.memPctHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
             let s2: []float = []
-            let pct = if snap.mem.totalKb > 0 { float(snap.mem.usedKb) * 100.0f / float(snap.mem.totalKb) } else { 0.0f }
+            let mem = frameMem(eng, fIdx)
+            let pct = if mem.totalKb > 0 { float(mem.usedKb) * 100.0f / float(mem.totalKb) } else { 0.0f }
             return MonitorSummary{
                 title: "Memory",
-                value: tg.fmtKb(snap.mem.usedKb),
-                subLeft: $"{pct:.0f}% of {tg.fmtKb(snap.mem.totalKb)}",
-                subRight: $"swap {tg.fmtKb(snap.mem.swapUsedKb)}",
+                value: tg.fmtKb(mem.usedKb),
+                subLeft: $"{pct:.0f}% of {tg.fmtKb(mem.totalKb)}",
+                subRight: $"swap {tg.fmtKb(mem.swapUsedKb)}",
                 series1: s1,
                 series2: s2,
                 maxVal: 100.0f,
@@ -1514,10 +1737,11 @@ fn buildMonitorSummary(eng: &ts.TaskmanEngine, pal: &TaskmanPalette, kind: tt.Re
         tt.ResourceKind.Disk {
             let s1 = ts.chronologicalRing(&eng.diskReadBpsHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
             let s2 = ts.chronologicalRing(&eng.diskWriteBpsHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
+            let disks = frameDisks(eng, fIdx)
             var dr = 0.0f
             var dw = 0.0f
             var act = 0.0f
-            for d in &snap.disks {
+            for d in disks {
                 dr += d.readBps
                 dw += d.writeBps
                 if d.activePct > act { act = d.activePct }
@@ -1537,11 +1761,12 @@ fn buildMonitorSummary(eng: &ts.TaskmanEngine, pal: &TaskmanPalette, kind: tt.Re
         tt.ResourceKind.Net {
             let s1 = ts.chronologicalRing(&eng.netRxBpsHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
             let s2 = ts.chronologicalRing(&eng.netTxBpsHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
+            let nets = frameNets(eng, fIdx)
             var rx = 0.0f
             var tx = 0.0f
             var title = "Network"
             var linkSub = "Ethernet"
-            for n in &snap.nets {
+            for n in nets {
                 if n.isLoopback { continue }
                 rx += n.rxBps
                 tx += n.txBps
@@ -1567,11 +1792,12 @@ fn buildMonitorSummary(eng: &ts.TaskmanEngine, pal: &TaskmanPalette, kind: tt.Re
         tt.ResourceKind.Gpu {
             let s1 = ts.chronologicalRing(&eng.gpuBusyHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
             let s2: []float = []
+            let gpus = frameGpus(eng, fIdx)
             var busy = 0.0f
             var vramUsed = 0
             var vramTotal = 0
             var gName = "No GPU"
-            for g in &snap.gpus {
+            for g in gpus {
                 if g.busyPct > busy { busy = g.busyPct }
                 vramUsed += g.vramUsedKb
                 vramTotal += g.vramTotalKb
@@ -1592,12 +1818,14 @@ fn buildMonitorSummary(eng: &ts.TaskmanEngine, pal: &TaskmanPalette, kind: tt.Re
         tt.ResourceKind.Psi {
             let s1 = ts.chronologicalRing(&eng.psiIoHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
             let s2 = ts.chronologicalRing(&eng.psiCpuHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
-            let tempC = if snap.cpuTempMilliC > 0 { $"{snap.cpuTempMilliC / 1000}C" } else { "-" }
+            let psi = framePsi(eng, fIdx)
+            let tempMc = frameCpuTempMilliC(eng, fIdx)
+            let tempC = if tempMc > 0 { $"{tempMc / 1000}C" } else { "-" }
             return MonitorSummary{
                 title: "PSI & Temp",
-                value: $"{snap.psi.ioSome10:.1f}%",
-                subLeft: $"CPU {snap.psi.cpuSome10:.1f}% · {tempC}",
-                subRight: $"mem {snap.psi.memSome10:.1f}%",
+                value: $"{psi.ioSome10:.1f}%",
+                subLeft: $"CPU {psi.cpuSome10:.1f}% · {tempC}",
+                subRight: $"mem {psi.memSome10:.1f}%",
                 series1: s1,
                 series2: s2,
                 maxVal: max(10.0f, maxSeries2(&s1, &s2, 10.0f)),
@@ -1630,11 +1858,44 @@ fn renderInlineBar(ui: mut &lexui.Ui, callTag: int, frac: float, fillStyle: int)
     ui.endBox()
 }
 
-fn topCulpritHint(eng: &ts.TaskmanEngine, kind: tt.ResourceKind, fallback: &str): str {
-    let res = ts.topConsumers(eng, kind, true, &"", 1)
+fn topCulpritHint(eng: &ts.TaskmanEngine, kind: tt.ResourceKind, fallback: &str, scrubAgo: int): str {
+    if scrubAgo >= tt.PROC_WIN { return fallback.clone() }
+    let res = ts.topConsumersAt(eng, kind, true, &"", 1, scrubAgo)
     if len(res.rows) == 0 { return fallback.clone() }
     let p = &eng.procs[res.rows[0]]
     let comm = if len(p.comm) > 12 { p.comm[0..12].clone() } else { p.comm.clone() }
+    if scrubAgo >= 0 {
+        let ps = ts.procSampleAtAgo(p, eng.numCores, scrubAgo)
+        if !ps.valid { return fallback.clone() }
+        match kind {
+            tt.ResourceKind.Cpu {
+                if ps.cpuCores <= 0.005f { return fallback.clone() }
+                return $"Top: {comm} {ps.cpuCores:.2f}c"
+            }
+            tt.ResourceKind.Mem {
+                return $"Top: {comm} {tg.fmtKb(ps.rssKb)}"
+            }
+            tt.ResourceKind.Disk {
+                let r = ps.diskReadBps + ps.diskWriteBps
+                if r < 1.0f { return fallback.clone() }
+                return $"Top: {comm} {tg.fmtBytesRate(r)}"
+            }
+            tt.ResourceKind.Net {
+                let r = ps.netRxBps + ps.netTxBps
+                if r < 1.0f { return fallback.clone() }
+                return $"Top: {comm} {tg.fmtNetBitsRate(r)}"
+            }
+            tt.ResourceKind.Gpu {
+                if ps.gpuPct > 0.1f { return $"Top: {comm} {ps.gpuPct:.0f}%" }
+                if ps.vramKb > 0 { return $"Top: {comm} {tg.fmtKb(ps.vramKb)}" }
+                return fallback.clone()
+            }
+            tt.ResourceKind.Psi {
+                if ps.cpuCores <= 0.005f { return fallback.clone() }
+                return $"Top: {comm} {ps.cpuCores:.2f}c"
+            }
+        }
+    }
     match kind {
         tt.ResourceKind.Cpu {
             if p.avgCores30 <= 0.005f { return fallback.clone() }
@@ -1671,14 +1932,16 @@ fn renderNavButton(ui: mut &lexui.Ui, callTag: int, label: &str, active: bool): 
 }
 
 fn renderRailMonitor(ui: mut &lexui.Ui, callTag: int, eng: &ts.TaskmanEngine, pal: &TaskmanPalette,
-                     kind: tt.ResourceKind, active: bool): u32 {
-    let ms = buildMonitorSummary(eng, pal, kind)
+                     kind: tt.ResourceKind, active: bool, scrubAgo: int): u32 {
+    let ms = buildMonitorSummary(eng, pal, kind, scrubAgo)
     let railTitle = if kind == tt.ResourceKind.Psi { "PSI / Temp".clone() } else { ms.title.clone() }
     let sty = if active { STYLE_NAV_ACTIVE } else { STYLE_NAV }
     let bid = ui.beginBox(callTag, arena.NF_INTERACTIVE, sty, arena.packPad(6, 6, 4, 4), 6,
                           arena.axisGrow(1), arena.axisFixed(40))
-    let cmds = tg.buildSparklineCmds(46.0f, 24.0f, &ms.series1, ms.maxVal, ms.col1, 48,
-                                     pal.gridCol, false, &ms.series2, ms.col2, 0.0f, u32(0))
+    let scrubIdx = scrubIndexForSeries(scrubAgo, len(ms.series1), false)
+    let cmds = tg.buildSparklineCmdsScrub(46.0f, 24.0f, &ms.series1, ms.maxVal, ms.col1, 48,
+                                          pal.gridCol, false, &ms.series2, ms.col2, 0.0f, u32(0),
+                                          scrubIdx, scrubMarkerColor(pal, ms.col1))
     let _cv = ui.canvas(1, STYLE_CANVAS, arena.axisFixed(46), arena.axisFixed(24),
                         arena.CF_SCALE_TO_BOX, 46.0f, 24.0f, &cmds)
     let _col = ui.beginCol(2, STYLE_TEXT, u32(0), 1, arena.axisGrow(1), arena.axisFit())
@@ -1697,38 +1960,51 @@ fn renderRailMonitor(ui: mut &lexui.Ui, callTag: int, eng: &ts.TaskmanEngine, pa
     return bid
 }
 
-fn renderOverviewCard(ui: mut &lexui.Ui, callTag: int, eng: &ts.TaskmanEngine, pal: &TaskmanPalette,
+fn renderOverviewCard(ui: mut &lexui.Ui, callTag: int, app: mut &TaskmanApp,
                       kind: tt.ResourceKind, active: bool): u32 {
-    let ms = buildMonitorSummary(eng, pal, kind)
-    let cardSty = if active { STYLE_CARD_ACTIVE } else { STYLE_CARD }
-    let cid = ui.beginBox(callTag, arena.NF_INTERACTIVE | arena.NF_DIR_COL, cardSty,
+    var cvId = u32(0)
+    var seriesLen = 0
+    var cid = u32(0)
+    {
+        let eng = &app.engine
+        let pal = &app.pal
+        let scrubAgo = app.scrubAgo
+        let ms = buildMonitorSummary(eng, pal, kind, scrubAgo)
+        seriesLen = len(ms.series1)
+        let cardSty = if active { STYLE_CARD_ACTIVE } else { STYLE_CARD }
+        cid = ui.beginBox(callTag, arena.NF_INTERACTIVE | arena.NF_DIR_COL, cardSty,
                           arena.packPad(8, 8, 6, 6), 4, arena.axisGrow(1), arena.axisFixed(102))
-    let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFit())
-    let tSpans: []lexui.ClientSpan = [
-        lexui.ClientSpan{text: "● ", fgRgba: ms.col1, fontFlags: 1},
-        lexui.ClientSpan{text: ms.title.clone(), fgRgba: if active { pal.fgStrong } else { pal.fgDim }, fontFlags: 1},
-    ]
-    let _ttl = ui.textSpans(1, &tSpans, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
-    let _sp = ui.spacer(2, arena.axisGrow(1), arena.axisFixed(1))
-    let _val = ui.text(3, &ms.value, STYLE_KPI_VAL, arena.axisFit(), arena.axisFit())
-    ui.endBox()
+        let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFit())
+        let tSpans: []lexui.ClientSpan = [
+            lexui.ClientSpan{text: "● ", fgRgba: ms.col1, fontFlags: 1},
+            lexui.ClientSpan{text: ms.title.clone(), fgRgba: if active { pal.fgStrong } else { pal.fgDim }, fontFlags: 1},
+        ]
+        let _ttl = ui.textSpans(1, &tSpans, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
+        let _sp = ui.spacer(2, arena.axisGrow(1), arena.axisFixed(1))
+        let _val = ui.text(3, &ms.value, STYLE_KPI_VAL, arena.axisFit(), arena.axisFit())
+        ui.endBox()
 
-    let cmds = tg.buildSparklineCmds(220.0f, 44.0f, &ms.series1, ms.maxVal, ms.col1, 48,
-                                     pal.gridCol, true, &ms.series2, ms.col2, 0.0f, u32(0))
-    let _cv = ui.canvas(2, STYLE_CANVAS, arena.axisGrow(1), arena.axisFixed(44),
-                        arena.CF_SCALE_TO_BOX, 220.0f, 44.0f, &cmds)
+        let scrubIdx = scrubIndexForSeries(scrubAgo, seriesLen, false)
+        let cmds = tg.buildSparklineCmdsScrub(220.0f, 44.0f, &ms.series1, ms.maxVal, ms.col1, 48,
+                                              pal.gridCol, true, &ms.series2, ms.col2, 0.0f, u32(0),
+                                              scrubIdx, scrubMarkerColor(pal, ms.col1))
+        let cvFlags = arena.CF_SCALE_TO_BOX | arena.CF_CROSSHAIR_X | arena.CF_REPORT_HOVER
+        cvId = ui.canvas(2, STYLE_CANVAS, arena.axisGrow(1), arena.axisFixed(44),
+                         cvFlags, 220.0f, 44.0f, &cmds)
 
-    let _sub = ui.beginRow(3, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFit())
-    let _sl = ui.text(1, &ms.subLeft, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
-    let _sp2 = ui.spacer(2, arena.axisGrow(1), arena.axisFixed(1))
-    let culprit = topCulpritHint(eng, kind, &ms.subRight)
-    let cSpans: []lexui.ClientSpan = [
-        lexui.ClientSpan{text: culprit, fgRgba: ms.col1, fontFlags: 0},
-    ]
-    let _sr = ui.textSpans(3, &cSpans, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
-    ui.endBox()
+        let _sub = ui.beginRow(3, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFit())
+        let _sl = ui.text(1, &ms.subLeft, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
+        let _sp2 = ui.spacer(2, arena.axisGrow(1), arena.axisFixed(1))
+        let culprit = topCulpritHint(eng, kind, &ms.subRight, scrubAgo)
+        let cSpans: []lexui.ClientSpan = [
+            lexui.ClientSpan{text: culprit, fgRgba: ms.col1, fontFlags: 0},
+        ]
+        let _sr = ui.textSpans(3, &cSpans, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
+        ui.endBox()
 
-    ui.endBox()
+        ui.endBox()
+    }
+    registerScrubGraph(app, cvId, seriesLen)
     return cid
 }
 
@@ -1743,7 +2019,12 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
                         kind: tt.ResourceKind, limit: int, showMemSummary: bool, showBars: bool) {
     let eng = &app.engine
     let pal = &app.pal
-    let res = ts.topConsumers(eng, kind, app.includeExited, &app.filterText, limit)
+    let isScrub = app.scrubAgo >= 0
+    let isProcWin = isScrub && app.scrubAgo < tt.PROC_WIN
+    let tooOld = app.scrubAgo >= tt.PROC_WIN
+    let agoLbl = scrubAgoLabel(app.scrubAgo)
+    let fIdx = activeFrameIdx(eng, app.scrubAgo)
+    let res = ts.topConsumersAt(eng, kind, app.includeExited, &app.filterText, limit, app.scrubAgo)
 
     app.rowWidgetIds = []
     app.rowPids = []
@@ -1833,9 +2114,9 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
             let _h0 = ui.text(1, &"#", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h1 = ui.text(2, &"Process", STYLE_HDR, arena.axisFit(), arena.axisFit())
             let _h2 = ui.text(3, &"PID", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-            let _h3 = ui.text(4, &"30s Mach%", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-            let _h4 = ui.text(5, &"30s Core Load", STYLE_HDR, arena.axisFit(), arena.axisFit())
-            let _h5 = ui.text(6, &"30s CPU-s", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+            let _h3 = ui.text(4, &(if isScrub { $"@{agoLbl}%" } else { "30s Mach%".clone() }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+            let _h4 = ui.text(5, &(if isScrub { "Core Load" } else { "30s Core Load" }), STYLE_HDR, arena.axisFit(), arena.axisFit())
+            let _h5 = ui.text(6, &(if isScrub { "CPU/s" } else { "30s CPU-s" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h6 = ui.text(7, &"Core", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h7 = ui.text(8, &"Memory", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h8 = ui.text(9, &"Status", STYLE_HDR, arena.axisFit(), arena.axisFit())
@@ -1845,7 +2126,7 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
             let _h1 = ui.text(2, &"Process", STYLE_HDR, arena.axisFit(), arena.axisFit())
             let _h2 = ui.text(3, &"PID", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h3 = ui.text(4, &"RSS", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-            let _h4 = ui.text(5, &"30s Delta", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+            let _h4 = ui.text(5, &(if isScrub { "Delta" } else { "30s Delta" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h5 = ui.text(6, &"Swap", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h6 = ui.text(7, &"VRAM", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h7 = ui.text(8, &"Group", STYLE_HDR, arena.axisFit(), arena.axisFit())
@@ -1854,20 +2135,20 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
             let _h0 = ui.text(1, &"#", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h1 = ui.text(2, &"Process", STYLE_HDR, arena.axisFit(), arena.axisFit())
             let _h2 = ui.text(3, &"PID", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-            let _h3 = ui.text(4, &"30s Total", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+            let _h3 = ui.text(4, &(if isScrub { "Rate" } else { "30s Total" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h4 = ui.text(5, &"Read", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h5 = ui.text(6, &"Write", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-            let _h6 = ui.text(7, &"30s Vol", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+            let _h6 = ui.text(7, &(if isScrub { "Window" } else { "30s Vol" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h7 = ui.text(8, &"Source", STYLE_HDR, arena.axisFit(), arena.axisFit())
         }
         tt.ResourceKind.Net {
             let _h0 = ui.text(1, &"#", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h1 = ui.text(2, &"Process", STYLE_HDR, arena.axisFit(), arena.axisFit())
             let _h2 = ui.text(3, &"PID", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-            let _h3 = ui.text(4, &"30s Total", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+            let _h3 = ui.text(4, &(if isScrub { "Rate" } else { "30s Total" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h4 = ui.text(5, &"Rx", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h5 = ui.text(6, &"Tx", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-            let _h6 = ui.text(7, &"30s Vol", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+            let _h6 = ui.text(7, &(if isScrub { "Window" } else { "30s Vol" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h7 = ui.text(8, &"Conns", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h8 = ui.text(9, &"Top Peer", STYLE_HDR, arena.axisFit(), arena.axisFit())
         }
@@ -1876,14 +2157,14 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
             let _h1 = ui.text(2, &"Process", STYLE_HDR, arena.axisFit(), arena.axisFit())
             let _h2 = ui.text(3, &"PID", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h3 = ui.text(4, &"State", STYLE_HDR, arena.axisFit(), arena.axisFit())
-            let _h4 = ui.text(5, &"30s Load", STYLE_HDR, arena.axisFit(), arena.axisFit())
+            let _h4 = ui.text(5, &(if isScrub { "Core Load" } else { "30s Load" }), STYLE_HDR, arena.axisFit(), arena.axisFit())
             let _h5 = ui.text(6, &"Disk R+W", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
         }
         else {
             let _h0 = ui.text(1, &"#", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h1 = ui.text(2, &"Process", STYLE_HDR, arena.axisFit(), arena.axisFit())
             let _h2 = ui.text(3, &"PID", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-            let _h3 = ui.text(4, &"GPU % (30s)", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+            let _h3 = ui.text(4, &(if isScrub { $"GPU @{agoLbl}" } else { "GPU % (30s)".clone() }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h4 = ui.text(5, &"VRAM", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h5 = ui.text(6, &"GTT", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
             let _h6 = ui.text(7, &"Status", STYLE_HDR, arena.axisFit(), arena.axisFit())
@@ -1892,10 +2173,12 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
     ui.endTableHeader()
 
     let hasMemRow = kind == tt.ResourceKind.Mem && showMemSummary
-    let showRem = (res.unattributedRate > 0.0f || res.unattributedTotal30 > 0.0f) &&
+    let showRem = !tooOld && (res.unattributedRate > 0.0f || res.unattributedTotal30 > 0.0f) &&
                   (kind == tt.ResourceKind.Disk || kind == tt.ResourceKind.Net)
     let nProcs = len(res.rows)
-    let totalRows = nProcs + (if hasMemRow { 1 } else { 0 }) + (if showRem { 1 } else { 0 })
+    let tooOldCount = if tooOld { 1 } else { 0 }
+    let memRowIdx = nProcs + tooOldCount
+    let totalRows = nProcs + tooOldCount + (if hasMemRow { 1 } else { 0 }) + (if showRem { 1 } else { 0 })
 
     var topCpu = 0.1f
     var topMem = 1.0f
@@ -1905,12 +2188,22 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
     var topVram = 1.0f
     if nProcs > 0 {
         let tp = &eng.procs[res.rows[0]]
-        if tp.machPct30 > topCpu { topCpu = tp.machPct30 }
-        if float(tp.rssKbNow) > topMem { topMem = float(tp.rssKbNow) }
-        if tp.diskReadAvg30 + tp.diskWriteAvg30 > topDisk { topDisk = tp.diskReadAvg30 + tp.diskWriteAvg30 }
-        if tp.netRxAvg30 + tp.netTxAvg30 > topNet { topNet = tp.netRxAvg30 + tp.netTxAvg30 }
-        if tp.gpuPctAvg30 > topGpu { topGpu = tp.gpuPctAvg30 }
-        if float(tp.vramKbNow) > topVram { topVram = float(tp.vramKbNow) }
+        if isProcWin {
+            let tps = ts.procSampleAtAgo(tp, eng.numCores, app.scrubAgo)
+            if tps.machPct > topCpu { topCpu = tps.machPct }
+            if float(tps.rssKb) > topMem { topMem = float(tps.rssKb) }
+            if tps.diskReadBps + tps.diskWriteBps > topDisk { topDisk = tps.diskReadBps + tps.diskWriteBps }
+            if tps.netRxBps + tps.netTxBps > topNet { topNet = tps.netRxBps + tps.netTxBps }
+            if tps.gpuPct > topGpu { topGpu = tps.gpuPct }
+            if float(tps.vramKb) > topVram { topVram = float(tps.vramKb) }
+        } else {
+            if tp.machPct30 > topCpu { topCpu = tp.machPct30 }
+            if float(tp.rssKbNow) > topMem { topMem = float(tp.rssKbNow) }
+            if tp.diskReadAvg30 + tp.diskWriteAvg30 > topDisk { topDisk = tp.diskReadAvg30 + tp.diskWriteAvg30 }
+            if tp.netRxAvg30 + tp.netTxAvg30 > topNet { topNet = tp.netRxAvg30 + tp.netTxAvg30 }
+            if tp.gpuPctAvg30 > topGpu { topGpu = tp.gpuPctAvg30 }
+            if float(tp.vramKbNow) > topVram { topVram = float(tp.vramKbNow) }
+        }
     }
 
     let scId = ui.beginTableScroll(2, STYLE_BG, totalRows, 22, -1)
@@ -1923,8 +2216,23 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
         if ri < nProcs {
             let pIdx = res.rows[ri]
             let p = &eng.procs[pIdx]
+            let ps = if isProcWin { ts.procSampleAtAgo(p, eng.numCores, app.scrubAgo) }
+                     else { ts.procSampleAtAgo(p, eng.numCores, -1) }
+            let rowAlive = if isProcWin { ps.aliveAt } else { p.alive }
+            let rowMach = if isProcWin { ps.machPct } else { p.machPct30 }
+            let rowCores = if isProcWin { ps.cpuCores } else { p.avgCores30 }
+            let rowPeg = if isProcWin { ps.singleCorePegged } else { p.singleCorePegged }
+            let rowRss = if isProcWin { ps.rssKb } else { p.rssKbNow }
+            let rowDr = if isProcWin { ps.diskReadBps } else { p.diskReadAvg30 }
+            let rowDw = if isProcWin { ps.diskWriteBps } else { p.diskWriteAvg30 }
+            let rowNr = if isProcWin { ps.netRxBps } else { p.netRxAvg30 }
+            let rowNt = if isProcWin { ps.netTxBps } else { p.netTxAvg30 }
+            let rowGpu = if isProcWin { ps.gpuPct } else { p.gpuPctAvg30 }
+            let rowVram = if isProcWin { ps.vramKb } else { p.vramKbNow }
+            let isLiveTick = !isProcWin || app.scrubAgo == 0
+
             let isSel = p.key == app.selectedKey
-            let stys = rowStylePair(isSel, p.alive, ri)
+            let stys = rowStylePair(isSel, rowAlive, ri)
             let rSty = stys[0]
             let rStyR = stys[1]
             let rid = ui.beginTableRow(ri + 1, arena.NF_INTERACTIVE, rSty, arena.packPad(6, 6, 2, 2), 22)
@@ -1933,7 +2241,7 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
             let _cRank = ui.text(1, &rankStr, rStyR, arena.axisFit(), arena.axisFit())
             let commSpans: []lexui.ClientSpan = [lexui.ClientSpan{
                 text: p.comm.clone(),
-                fgRgba: if !p.alive { pal.fgMuted } else if isSel { pal.fgStrong } else { pal.fg },
+                fgRgba: if !rowAlive { pal.fgMuted } else if isSel { pal.fgStrong } else { pal.fg },
                 fontFlags: if isSel { 1 } else { 0 },
             }]
             let _cName = ui.textSpans(2, &commSpans, rSty, arena.axisFit(), arena.axisFit())
@@ -1941,61 +2249,65 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
 
             match kind {
                 tt.ResourceKind.Cpu {
-                    let machStr = $"{p.machPct30:.1f}%"
+                    let machStr = $"{rowMach:.1f}%"
                     if showBars {
                         let _mc = ui.beginRow(4, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFit())
-                        renderInlineBar(ui, 1, p.machPct30 / topCpu, STYLE_BAR_ACCENT)
+                        renderInlineBar(ui, 1, rowMach / topCpu, STYLE_BAR_ACCENT)
                         let _cMach = ui.text(2, &machStr, rStyR, arena.axisGrow(1), arena.axisFit())
                         ui.endBox()
                     } else {
                         let _cMach = ui.text(4, &machStr, rStyR, arena.axisFit(), arena.axisFit())
                     }
                     var loadSpans: []lexui.ClientSpan = [lexui.ClientSpan{
-                        text: $"{p.avgCores30:.2f}c ({int(p.avgCores30 * 100.0f)}%)",
-                        fgRgba: if p.singleCorePegged { pal.red } else if !p.alive { pal.fgMuted } else { pal.fg },
-                        fontFlags: if p.singleCorePegged { 1 } else { 0 },
+                        text: $"{rowCores:.2f}c ({int(rowCores * 100.0f)}%)",
+                        fgRgba: if rowPeg { pal.red } else if !rowAlive { pal.fgMuted } else { pal.fg },
+                        fontFlags: if rowPeg { 1 } else { 0 },
                     }]
-                    if p.singleCorePegged {
+                    if rowPeg {
                         append(mut &loadSpans, lexui.ClientSpan{
                             text: " [1c MAX]", fgRgba: pal.red, fontFlags: 1,
                         })
                     }
                     let _cLoad = ui.textSpans(5, &loadSpans, rSty, arena.axisFit(), arena.axisFit())
-                    let csStr = $"{p.cpuSecs30:.1f}s"
+                    let csStr = if isProcWin { "-" } else { $"{p.cpuSecs30:.1f}s" }
                     let _cSecs = ui.text(6, &csStr, rStyR, arena.axisFit(), arena.axisFit())
-                    let coreStr = if p.alive { p.lastCore.toStr() } else { "-" }
+                    let coreStr = if rowAlive && isLiveTick { p.lastCore.toStr() } else { "-" }
                     let _cCore = ui.text(7, &coreStr, rStyR, arena.axisFit(), arena.axisFit())
-                    let memStr = if p.alive { tg.fmtKb(p.rssKbNow) } else { tg.fmtKb(p.rssPeakKb30) }
+                    let memStr = if isProcWin { tg.fmtKb(rowRss) }
+                                 else if p.alive { tg.fmtKb(p.rssKbNow) }
+                                 else { tg.fmtKb(p.rssPeakKb30) }
                     let _cMem = ui.text(8, &memStr, rStyR, arena.axisFit(), arena.axisFit())
-                    let stTxt = if !p.alive { "exited" } else { stateChar(p.state) }
-                    let stCol = if !p.alive { pal.yellow } else if p.state == byte('R') { pal.green } else { pal.fgDim }
+                    let stTxt = if !rowAlive { "exited" } else if isLiveTick { stateChar(p.state) } else { "alive" }
+                    let stCol = if !rowAlive { pal.yellow } else if isLiveTick && p.state == byte('R') { pal.green } else { pal.fgDim }
                     let stSpans: []lexui.ClientSpan = [lexui.ClientSpan{
-                        text: stTxt, fgRgba: stCol, fontFlags: if !p.alive { 1 } else { 0 }
+                        text: stTxt, fgRgba: stCol, fontFlags: if !rowAlive { 1 } else { 0 }
                     }]
                     let _cSt = ui.textSpans(9, &stSpans, rSty, arena.axisFit(), arena.axisFit())
                 }
                 tt.ResourceKind.Mem {
-                    let rssStr = tg.fmtKb(p.rssKbNow)
+                    let rssStr = tg.fmtKb(rowRss)
                     if showBars {
                         let _rc = ui.beginRow(4, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFit())
-                        renderInlineBar(ui, 1, float(p.rssKbNow) / topMem, STYLE_BAR_MAUVE)
+                        renderInlineBar(ui, 1, float(rowRss) / topMem, STYLE_BAR_MAUVE)
                         let _cRss = ui.text(2, &rssStr, rStyR, arena.axisGrow(1), arena.axisFit())
                         ui.endBox()
                     } else {
                         let _cRss = ui.text(4, &rssStr, rStyR, arena.axisFit(), arena.axisFit())
                     }
-                    let dCol = if p.rssDeltaKb30 > 1024 { pal.yellow } else { pal.fgDim }
+                    let dTxt = if isProcWin { "-" } else { fmtSignedKb(p.rssDeltaKb30) }
+                    let dCol = if !isProcWin && p.rssDeltaKb30 > 1024 { pal.yellow } else { pal.fgDim }
                     let dSpans: []lexui.ClientSpan = [lexui.ClientSpan{
-                        text: fmtSignedKb(p.rssDeltaKb30), fgRgba: dCol, fontFlags: 0
+                        text: dTxt, fgRgba: dCol, fontFlags: 0
                     }]
                     let _cDelta = ui.textSpans(5, &dSpans, rStyR, arena.axisFit(), arena.axisFit())
-                    let _cSwap = ui.text(6, &tg.fmtKb(p.swapKbNow), rStyR, arena.axisFit(), arena.axisFit())
-                    let _cVram = ui.text(7, &tg.fmtKb(p.vramKbNow), rStyR, arena.axisFit(), arena.axisFit())
+                    let swapStr = if isLiveTick { tg.fmtKb(p.swapKbNow) } else { "-" }
+                    let _cSwap = ui.text(6, &swapStr, rStyR, arena.axisFit(), arena.axisFit())
+                    let _cVram = ui.text(7, &tg.fmtKb(rowVram), rStyR, arena.axisFit(), arena.axisFit())
                     let grp = if len(p.cgroup) > 0 { p.cgroup.clone() } else { "-" }
                     let _cGrp = ui.text(8, &grp, rSty, arena.axisFit(), arena.axisFit())
                 }
                 tt.ResourceKind.Disk {
-                    let totRate = p.diskReadAvg30 + p.diskWriteAvg30
+                    let totRate = rowDr + rowDw
                     let totStr = tg.fmtBytesRate(totRate)
                     if showBars {
                         let _dc = ui.beginRow(4, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFit())
@@ -2005,14 +2317,15 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
                     } else {
                         let _cTot = ui.text(4, &totStr, rStyR, arena.axisFit(), arena.axisFit())
                     }
-                    let _cRd = ui.text(5, &tg.fmtBytesRate(p.diskReadAvg30), rStyR, arena.axisFit(), arena.axisFit())
-                    let _cWr = ui.text(6, &tg.fmtBytesRate(p.diskWriteAvg30), rStyR, arena.axisFit(), arena.axisFit())
-                    let _cVol = ui.text(7, &tg.fmtBytes(p.diskTotalBytes30), rStyR, arena.axisFit(), arena.axisFit())
+                    let _cRd = ui.text(5, &tg.fmtBytesRate(rowDr), rStyR, arena.axisFit(), arena.axisFit())
+                    let _cWr = ui.text(6, &tg.fmtBytesRate(rowDw), rStyR, arena.axisFit(), arena.axisFit())
+                    let volStr = if isProcWin { "-" } else { tg.fmtBytes(p.diskTotalBytes30) }
+                    let _cVol = ui.text(7, &volStr, rStyR, arena.axisFit(), arena.axisFit())
                     let srcStr = if !p.hasIo { "Other UID (0400)" } else if p.ioFromCgroup { "cgroup" } else { "/proc/io" }
                     let _cSrc = ui.text(8, &srcStr, rSty, arena.axisFit(), arena.axisFit())
                 }
                 tt.ResourceKind.Net {
-                    let totRate = p.netRxAvg30 + p.netTxAvg30
+                    let totRate = rowNr + rowNt
                     let totStr = tg.fmtNetBitsRate(totRate)
                     if showBars {
                         let _nc = ui.beginRow(4, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFit())
@@ -2022,39 +2335,40 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
                     } else {
                         let _cTot = ui.text(4, &totStr, rStyR, arena.axisFit(), arena.axisFit())
                     }
-                    let _cRx = ui.text(5, &tg.fmtNetBitsRate(p.netRxAvg30), rStyR, arena.axisFit(), arena.axisFit())
-                    let _cTx = ui.text(6, &tg.fmtNetBitsRate(p.netTxAvg30), rStyR, arena.axisFit(), arena.axisFit())
-                    let _cVol = ui.text(7, &tg.fmtBytes(p.netTotalBytes30), rStyR, arena.axisFit(), arena.axisFit())
-                    let conStr = $"{p.tcpConns}t/{p.udpConns}u"
+                    let _cRx = ui.text(5, &tg.fmtNetBitsRate(rowNr), rStyR, arena.axisFit(), arena.axisFit())
+                    let _cTx = ui.text(6, &tg.fmtNetBitsRate(rowNt), rStyR, arena.axisFit(), arena.axisFit())
+                    let volStr = if isProcWin { "-" } else { tg.fmtBytes(p.netTotalBytes30) }
+                    let _cVol = ui.text(7, &volStr, rStyR, arena.axisFit(), arena.axisFit())
+                    let conStr = if isLiveTick { $"{p.tcpConns}t/{p.udpConns}u" } else { "-" }
                     let _cCon = ui.text(8, &conStr, rStyR, arena.axisFit(), arena.axisFit())
                     let peerStr = if len(p.topPeer) > 0 { p.topPeer.clone() } else { "-" }
                     let _cPeer = ui.text(9, &peerStr, rSty, arena.axisFit(), arena.axisFit())
                 }
                 tt.ResourceKind.Psi {
-                    let isD = p.state == byte('D')
-                    let stTxt = if !p.alive { "ex" } else if isD { "D" } else { stateChar(p.state) }
-                    let stCol = if isD { pal.red } else if !p.alive { pal.yellow } else if p.state == byte('R') { pal.green } else { pal.fgDim }
+                    let isD = isLiveTick && p.state == byte('D')
+                    let stTxt = if !rowAlive { "ex" } else if isD { "D" } else if isLiveTick { stateChar(p.state) } else { "alive" }
+                    let stCol = if isD { pal.red } else if !rowAlive { pal.yellow } else if isLiveTick && p.state == byte('R') { pal.green } else { pal.fgDim }
                     let stSpans: []lexui.ClientSpan = [lexui.ClientSpan{
                         text: stTxt, fgRgba: stCol, fontFlags: if isD { 1 } else { 0 }
                     }]
                     let _cSt = ui.textSpans(4, &stSpans, rSty, arena.axisFit(), arena.axisFit())
                     var loadSpans: []lexui.ClientSpan = [lexui.ClientSpan{
-                        text: $"{p.avgCores30:.2f}c",
-                        fgRgba: if p.singleCorePegged { pal.red } else if !p.alive { pal.fgMuted } else { pal.fg },
-                        fontFlags: if p.singleCorePegged { 1 } else { 0 },
+                        text: $"{rowCores:.2f}c",
+                        fgRgba: if rowPeg { pal.red } else if !rowAlive { pal.fgMuted } else { pal.fg },
+                        fontFlags: if rowPeg { 1 } else { 0 },
                     }]
-                    if p.singleCorePegged {
+                    if rowPeg {
                         append(mut &loadSpans, lexui.ClientSpan{
                             text: " [1c MAX]", fgRgba: pal.red, fontFlags: 1,
                         })
                     }
                     let _cLoad = ui.textSpans(5, &loadSpans, rSty, arena.axisFit(), arena.axisFit())
-                    let _cIo = ui.text(6, &tg.fmtBytesRate(p.diskReadAvg30 + p.diskWriteAvg30), rStyR, arena.axisFit(), arena.axisFit())
+                    let _cIo = ui.text(6, &tg.fmtBytesRate(rowDr + rowDw), rStyR, arena.axisFit(), arena.axisFit())
                 }
                 else {
-                    let gpStr = $"{p.gpuPctAvg30:.1f}%"
+                    let gpStr = $"{rowGpu:.1f}%"
                     if showBars {
-                        let gFrac = if topGpu > 0.1f { p.gpuPctAvg30 / topGpu } else { float(p.vramKbNow) / topVram }
+                        let gFrac = if topGpu > 0.1f { rowGpu / topGpu } else { float(rowVram) / topVram }
                         let _gc = ui.beginRow(4, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFit())
                         renderInlineBar(ui, 1, gFrac, STYLE_BAR_YELLOW)
                         let _cGp = ui.text(2, &gpStr, rStyR, arena.axisGrow(1), arena.axisFit())
@@ -2062,9 +2376,10 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
                     } else {
                         let _cGp = ui.text(4, &gpStr, rStyR, arena.axisFit(), arena.axisFit())
                     }
-                    let _cVr = ui.text(5, &tg.fmtKb(p.vramKbNow), rStyR, arena.axisFit(), arena.axisFit())
-                    let _cGt = ui.text(6, &tg.fmtKb(p.gttKbNow), rStyR, arena.axisFit(), arena.axisFit())
-                    let stTxt = if !p.alive { "exited" } else { stateChar(p.state) }
+                    let _cVr = ui.text(5, &tg.fmtKb(rowVram), rStyR, arena.axisFit(), arena.axisFit())
+                    let gttStr = if isLiveTick { tg.fmtKb(p.gttKbNow) } else { "-" }
+                    let _cGt = ui.text(6, &gttStr, rStyR, arena.axisFit(), arena.axisFit())
+                    let stTxt = if !rowAlive { "exited" } else if isLiveTick { stateChar(p.state) } else { "alive" }
                     let _cSt = ui.text(7, &stTxt, rSty, arena.axisFit(), arena.axisFit())
                 }
             }
@@ -2072,8 +2387,17 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
             append(mut &app.rowWidgetIds, rid)
             append(mut &app.rowPids, p.pid)
             append(mut &app.rowKeys, p.key)
-        } else if hasMemRow && ri == nProcs {
-            let m = &eng.latest.mem
+        } else if tooOld && ri == nProcs {
+            let _oldId = ui.beginTableRow(-999997, 0, STYLE_ROW_REM, arena.packPad(6, 6, 2, 2), 22)
+            let _o0 = ui.text(1, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
+            let _o1 = ui.text(2, &"Per-process history covers last 30s (-29s..now)", STYLE_ROW_REM, arena.axisFit(), arena.axisFit())
+            let nCols = len(cols)
+            for ci in 2..nCols {
+                let _oc = ui.text(ci + 1, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
+            }
+            ui.endTableRow()
+        } else if hasMemRow && ri == memRowIdx {
+            let m = frameMem(eng, fIdx)
             let cacheKb = m.cachedKb + m.buffersKb
             let slabKb = m.slabReclaimKb + m.slabUnreclaimKb
             let _kId = ui.beginTableRow(-999998, 0, STYLE_ROW_ALT, arena.packPad(6, 6, 2, 2), 22)
@@ -2092,17 +2416,18 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
             let hint = if len(res.unattributedHint) > 0 { res.unattributedHint.clone() } else { "Unattributed" }
             let _r1 = ui.text(2, &hint, STYLE_ROW_REM, arena.axisFit(), arena.axisFit())
             let _r2 = ui.text(3, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
+            let volStr = if isProcWin { "-" } else { tg.fmtBytes(res.unattributedTotal30) }
             if kind == tt.ResourceKind.Disk {
                 let _r3 = ui.text(4, &tg.fmtBytesRate(res.unattributedRate), STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
                 let _r4 = ui.text(5, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
                 let _r5 = ui.text(6, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
-                let _r6 = ui.text(7, &tg.fmtBytes(res.unattributedTotal30), STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
+                let _r6 = ui.text(7, &volStr, STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
                 let _r7 = ui.text(8, &"unattributed", STYLE_ROW_REM, arena.axisFit(), arena.axisFit())
             } else {
                 let _r3 = ui.text(4, &tg.fmtNetBitsRate(res.unattributedRate), STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
                 let _r4 = ui.text(5, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
                 let _r5 = ui.text(6, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
-                let _r6 = ui.text(7, &tg.fmtBytes(res.unattributedTotal30), STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
+                let _r6 = ui.text(7, &volStr, STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
                 let _r7 = ui.text(8, &"UDP/raw", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
                 let _r8 = ui.text(9, &"unattributed", STYLE_ROW_REM, arena.axisFit(), arena.axisFit())
             }
@@ -2116,40 +2441,39 @@ fn renderConsumersTable(ui: mut &lexui.Ui, app: mut &TaskmanApp,
 }
 
 fn renderOverviewPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
-    let eng = &app.engine
-    let pal = &app.pal
-
     // 6 live sparkline cards: 2 rows of 3 equal-width cards
     let _g1 = ui.beginRow(lexui.tag(&"tm-cards-r1"), STYLE_BG, u32(0), 8,
                           arena.axisGrow(1), arena.axisFit())
-    app.cardCpuId = renderOverviewCard(ui, 1, eng, pal, tt.ResourceKind.Cpu, app.overviewResource == tt.ResourceKind.Cpu)
-    app.cardMemId = renderOverviewCard(ui, 2, eng, pal, tt.ResourceKind.Mem, app.overviewResource == tt.ResourceKind.Mem)
-    app.cardDiskId = renderOverviewCard(ui, 3, eng, pal, tt.ResourceKind.Disk, app.overviewResource == tt.ResourceKind.Disk)
+    app.cardCpuId = renderOverviewCard(ui, 1, app, tt.ResourceKind.Cpu, app.overviewResource == tt.ResourceKind.Cpu)
+    app.cardMemId = renderOverviewCard(ui, 2, app, tt.ResourceKind.Mem, app.overviewResource == tt.ResourceKind.Mem)
+    app.cardDiskId = renderOverviewCard(ui, 3, app, tt.ResourceKind.Disk, app.overviewResource == tt.ResourceKind.Disk)
     ui.endBox()
 
     let _g2 = ui.beginRow(lexui.tag(&"tm-cards-r2"), STYLE_BG, u32(0), 8,
                           arena.axisGrow(1), arena.axisFit())
-    app.cardNetId = renderOverviewCard(ui, 4, eng, pal, tt.ResourceKind.Net, app.overviewResource == tt.ResourceKind.Net)
-    app.cardGpuId = renderOverviewCard(ui, 5, eng, pal, tt.ResourceKind.Gpu, app.overviewResource == tt.ResourceKind.Gpu)
-    app.cardPsiId = renderOverviewCard(ui, 6, eng, pal, tt.ResourceKind.Psi, app.overviewResource == tt.ResourceKind.Psi)
+    app.cardNetId = renderOverviewCard(ui, 4, app, tt.ResourceKind.Net, app.overviewResource == tt.ResourceKind.Net)
+    app.cardGpuId = renderOverviewCard(ui, 5, app, tt.ResourceKind.Gpu, app.overviewResource == tt.ResourceKind.Gpu)
+    app.cardPsiId = renderOverviewCard(ui, 6, app, tt.ResourceKind.Psi, app.overviewResource == tt.ResourceKind.Psi)
     ui.endBox()
 
     // Top 20 "What's using my:" card
+    let isScrub = app.scrubAgo >= 0
+    let topLbl = if isScrub { $"Top 20 @ {scrubAgoLabel(app.scrubAgo)}:" } else { "Top 20:".clone() }
     let _topCard = ui.beginCol(lexui.tag(&"tm-top-card"), STYLE_CARD, arena.packPad(8, 8, 6, 6), 6,
                                arena.axisGrow(1), arena.axisGrow(1))
     let _tb = ui.beginRow(lexui.tag(&"tm-top-tb"), STYLE_TEXT, u32(0), 5,
                           arena.axisGrow(1), arena.axisFixed(26))
-    let _lbl = ui.text(1, &"Top 20:", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
-    app.xCpuId = ui.button(2, &"CPU (30s)",
+    let _lbl = ui.text(1, &topLbl, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    app.xCpuId = ui.button(2, &(if isScrub { "CPU" } else { "CPU (30s)" }),
                            if app.overviewResource == tt.ResourceKind.Cpu { STYLE_BTN_ON } else { STYLE_BTN },
                            arena.packPad(8, 8, 3, 3), arena.axisFit(), arena.axisFixed(24))
     app.xMemId = ui.button(3, &"Memory",
                            if app.overviewResource == tt.ResourceKind.Mem { STYLE_BTN_ON } else { STYLE_BTN },
                            arena.packPad(8, 8, 3, 3), arena.axisFit(), arena.axisFixed(24))
-    app.xDiskId = ui.button(4, &"Disk (30s)",
+    app.xDiskId = ui.button(4, &(if isScrub { "Disk" } else { "Disk (30s)" }),
                             if app.overviewResource == tt.ResourceKind.Disk { STYLE_BTN_ON } else { STYLE_BTN },
                             arena.packPad(8, 8, 3, 3), arena.axisFit(), arena.axisFixed(24))
-    app.xNetId = ui.button(5, &"Net (30s)",
+    app.xNetId = ui.button(5, &(if isScrub { "Net" } else { "Net (30s)" }),
                            if app.overviewResource == tt.ResourceKind.Net { STYLE_BTN_ON } else { STYLE_BTN },
                            arena.packPad(8, 8, 3, 3), arena.axisFit(), arena.axisFixed(24))
     app.xGpuId = ui.button(6, &"GPU",
@@ -2184,13 +2508,17 @@ fn renderStatCard(ui: mut &lexui.Ui, callTag: int, label: &str, value: &str, sub
 }
 
 fn renderBigMonitorGraph(ui: mut &lexui.Ui, pal: &TaskmanPalette, hoverIdx: int,
+                         scrubAgo: int,
                          callTag: int, heightPt: int,
                          series1: &[]float, series2: &[]float, maxVal: float,
                          col1: u32, col2: u32, topLabel: &str, midLabel: &str): u32 {
     let ringCol = if pal.dark { themes.rgb(0xFFFFFF, 240) } else { pal.fgStrong }
-    let cmds = tg.buildBigGraphCmds(820.0f, float(heightPt), series1, series2, maxVal,
-                                     col1, col2, pal.gridCol, pal.fgDim, ringCol,
-                                     topLabel, midLabel, &"-60s", &"now", hoverIdx)
+    let scrubIdx = scrubIndexForSeries(scrubAgo, len(series1), false)
+    let scrubLbl = scrubAgoLabel(scrubAgo)
+    let cmds = tg.buildBigGraphCmdsScrub(820.0f, float(heightPt), series1, series2, maxVal,
+                                          col1, col2, pal.gridCol, pal.fgDim, ringCol,
+                                          topLabel, midLabel, &"-60s", &"now", hoverIdx,
+                                          scrubIdx, scrubMarkerColor(pal, col1), &scrubLbl)
     let flags = arena.CF_SCALE_TO_BOX | arena.CF_CROSSHAIR_X | arena.CF_REPORT_HOVER
     return ui.canvas(callTag, STYLE_CANVAS, arena.axisGrow(1), arena.axisFixed(heightPt),
                      flags, 820.0f, float(heightPt), &cmds)
@@ -2210,7 +2538,7 @@ fn renderDualLegend(ui: mut &lexui.Ui, callTag: int, pal: &TaskmanPalette,
 }
 
 fn renderCpuCoreCard(ui: mut &lexui.Ui, callTag: int, coreId: int, pct: float,
-                     hist: &[]float, pal: &TaskmanPalette) {
+                     hist: &[]float, pal: &TaskmanPalette, scrubAgo: int): u32 {
     let hot = pct >= 90.0f
     let col = if hot { pal.red } else { pal.accent }
     let cardSty = if hot { STYLE_STAT_CARD_HOT } else { STYLE_STAT_CARD }
@@ -2227,11 +2555,15 @@ fn renderCpuCoreCard(ui: mut &lexui.Ui, callTag: int, coreId: int, pct: float,
     let _cpct = ui.textSpans(3, &pctSpans, STYLE_TEXT, arena.axisFit(), arena.axisFit())
     ui.endBox()
     let emptyS2: []float = []
-    let cmds = tg.buildSparklineCmds(140.0f, 20.0f, hist, 100.0f, col, 48,
-                                     pal.gridCol, false, &emptyS2, u32(0), 0.0f, u32(0))
-    let _cv = ui.canvas(2, STYLE_CANVAS, arena.axisGrow(1), arena.axisFixed(20),
-                        arena.CF_SCALE_TO_BOX, 140.0f, 20.0f, &cmds)
+    let scrubIdx = scrubIndexForSeries(scrubAgo, len(hist), false)
+    let cmds = tg.buildSparklineCmdsScrub(140.0f, 20.0f, hist, 100.0f, col, 48,
+                                          pal.gridCol, false, &emptyS2, u32(0), 0.0f, u32(0),
+                                          scrubIdx, scrubMarkerColor(pal, col))
+    let cvFlags = arena.CF_SCALE_TO_BOX | arena.CF_CROSSHAIR_X | arena.CF_REPORT_HOVER
+    let cvId = ui.canvas(2, STYLE_CANVAS, arena.axisGrow(1), arena.axisFixed(20),
+                         cvFlags, 140.0f, 20.0f, &cmds)
     ui.endBox()
+    return cvId
 }
 
 fn renderCpuMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
@@ -2239,15 +2571,30 @@ fn renderCpuMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let gridMode = app.cpuCoreGridMode
     let showKern = app.showKernelTimes
     let hi = app.bigGraphHoverIdx
+    let scrubAgo = app.scrubAgo
+    let agoLbl = scrubAgoLabel(scrubAgo)
     var viewBtnId = u32(0)
     var kernBtnId = u32(0)
     var graphCvId = u32(0)
+    var graphSeriesLen = 0
+    var coreCvIds: []u32 = []
+    var coreLens: []int = []
 
     {
         let eng = &app.engine
         let snap = &eng.latest
+        let fIdx = activeFrameIdx(eng, scrubAgo)
+        let cpuTot = frameCpuTotal(eng, fIdx)
+        let cores = frameCores(eng, fIdx)
+        let avgFreq = frameAvgFreqMhz(eng, fIdx)
+        let tempMc = frameCpuTempMilliC(eng, fIdx)
+        let openF = frameOpenFiles(eng, fIdx)
+        let load1Str = frameLoad1(eng, fIdx)
+        let ctxtPs = frameCtxtPerSec(eng, fIdx)
+        let intrPs = frameIntrPerSec(eng, fIdx)
         let s1 = ts.chronologicalRing(&eng.cpuTotalHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
         let s2 = ts.chronologicalRing(&eng.cpuSysHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
+        graphSeriesLen = len(s1)
         let emptyS2: []float = []
 
         // Header
@@ -2264,7 +2611,13 @@ fn renderCpuMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             let hBadge = $"{ago}: {s1[hi]:.1f}% (sys {sysV:.1f}%)"
             renderPillBadge(ui, 3, &hBadge, STYLE_BADGE_ACCENT)
         }
-        let nCores = if len(snap.cores) > 0 { len(snap.cores) } else { eng.numCores }
+        let scrubIdx = scrubIndexForSeries(scrubAgo, len(s1), false)
+        if scrubAgo >= 0 && scrubIdx >= 0 {
+            let sysV = if scrubIdx < len(s2) { s2[scrubIdx] } else { 0.0f }
+            let sBadge = $"@ {agoLbl}: {s1[scrubIdx]:.1f}% (sys {sysV:.1f}%)"
+            renderPillBadge(ui, 4, &sBadge, STYLE_BADGE_YELLOW)
+        }
+        let nCores = if len(cores) > 0 { len(cores) } else { eng.numCores }
         let viewLbl = if gridMode { $"View: {nCores} Logical Cores" } else { "View: Overall" }
         viewBtnId = ui.button(5, &viewLbl,
                               if gridMode { STYLE_BTN_ON } else { STYLE_BTN },
@@ -2280,25 +2633,27 @@ fn renderCpuMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
         if !gridMode {
             let s2Ptr = if showKern { &s2 } else { &emptyS2 }
             let c2 = if showKern { pal.mauve } else { u32(0) }
-            graphCvId = renderBigMonitorGraph(ui, &pal, hi, 1, 162, &s1, s2Ptr, 100.0f, pal.accent, c2, &"100%", &"50%")
-            renderDualLegend(ui, 2, &pal, pal.accent, &$"Total {snap.cpuTotal.totalPct:.1f}%",
-                             c2, &(if showKern { $"Kernel {snap.cpuTotal.sysPct:.1f}%" } else { "".clone() }))
+            graphCvId = renderBigMonitorGraph(ui, &pal, hi, scrubAgo, 1, 162, &s1, s2Ptr, 100.0f, pal.accent, c2, &"100%", &"50%")
+            renderDualLegend(ui, 2, &pal, pal.accent, &$"Total {cpuTot.totalPct:.1f}%",
+                             c2, &(if showKern { $"Kernel {cpuTot.sysPct:.1f}%" } else { "".clone() }))
         } else {
             let gridCols = [arena.axisGrow(1), arena.axisGrow(1), arena.axisGrow(1), arena.axisGrow(1)]
-            let needScroll = len(snap.cores) > 16
+            let needScroll = len(cores) > 16
             if needScroll {
                 let _sc = ui.beginScroll(1, STYLE_BG, u32(0), 0, arena.axisGrow(1), arena.axisFixed(204),
-                                         (len(snap.cores) + 3) / 4, 48, -1)
+                                         (len(cores) + 3) / 4, 48, -1)
             }
             let _cg = ui.beginGrid(2, STYLE_BG, u32(0), 6, 4, arena.axisGrow(1), arena.axisFit(), &gridCols, false)
-            for ci in 0..len(snap.cores) {
-                let ct = snap.cores[ci]
+            for ci in 0..len(cores) {
+                let ct = cores[ci]
                 let cHist = if ci < len(eng.cpuCoreHists) {
                     ts.chronologicalRing(&eng.cpuCoreHists[ci], eng.sysHead, eng.sysCount, tt.SYS_HIST)
                 } else {
                     []
                 }
-                renderCpuCoreCard(ui, ci + 1, ct.id, ct.totalPct, &cHist, &pal)
+                let cvId = renderCpuCoreCard(ui, ci + 1, ct.id, ct.totalPct, &cHist, &pal, scrubAgo)
+                append(mut &coreCvIds, cvId)
+                append(mut &coreLens, len(cHist))
             }
             ui.endGrid()
             if needScroll {
@@ -2310,48 +2665,60 @@ fn renderCpuMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
         // 4-column Stats Strip
         var hotCoreId = 0
         var hotCorePct = -1.0f
-        for ct in &snap.cores {
+        for ct in cores {
             if ct.totalPct > hotCorePct {
                 hotCorePct = ct.totalPct
                 hotCoreId = ct.id
             }
         }
-        let activeEquiv = snap.cpuTotal.totalPct * float(eng.numCores) / 100.0f
-        let ghz = float(snap.avgFreqMhz) / 1000.0f
-        let tempStr = if snap.cpuTempMilliC > 0 { $"{float(snap.cpuTempMilliC) / 1000.0f:.1f} C" } else { "—" }
+        let activeEquiv = cpuTot.totalPct * float(eng.numCores) / 100.0f
+        let ghz = float(avgFreq) / 1000.0f
+        let tempStr = if tempMc > 0 { $"{float(tempMc) / 1000.0f:.1f} C" } else { "—" }
         let hotVal = if hotCorePct >= 0.0f { $"CPU {hotCoreId}: {hotCorePct:.0f}%" } else { "—" }
 
         let _stats = ui.beginRow(3, STYLE_BG, u32(0), 8, arena.axisGrow(1), arena.axisFit())
-        renderStatCard(ui, 1, &"TOTAL MACHINE", &$"{snap.cpuTotal.totalPct:.1f}%",
+        renderStatCard(ui, 1, &"TOTAL MACHINE", &$"{cpuTot.totalPct:.1f}%",
                        &$"active {activeEquiv:.2f} / {eng.numCores}c", STYLE_STAT_VAL)
         renderStatCard(ui, 2, &"HOTTEST CORE", &hotVal,
-                       &$"user {snap.cpuTotal.userPct:.1f}% · sys {snap.cpuTotal.sysPct:.1f}%",
+                       &$"user {cpuTot.userPct:.1f}% · sys {cpuTot.sysPct:.1f}%",
                        if hotCorePct >= 90.0f { STYLE_STAT_VAL_RED } else { STYLE_STAT_VAL })
         renderStatCard(ui, 3, &"SPEED & TEMP", &$"{ghz:.2f} GHz · {tempStr}",
-                       &$"iowait {snap.cpuTotal.ioWaitPct:.1f}%", STYLE_STAT_VAL)
-        renderStatCard(ui, 4, &"OPEN FILES / LOAD", &$"{snap.openFiles} · {snap.load1}",
-                       &$"{snap.ctxtPerSec} ctxt/s · {snap.intrPerSec} intr/s", STYLE_STAT_VAL)
+                       &$"iowait {cpuTot.ioWaitPct:.1f}%", STYLE_STAT_VAL)
+        renderStatCard(ui, 4, &"OPEN FILES / LOAD", &$"{openF} · {load1Str}",
+                       &$"{ctxtPs} ctxt/s · {intrPs} intr/s", STYLE_STAT_VAL)
         ui.endBox()
     }
 
     app.cpuViewToggleBtnId = viewBtnId
     app.cpuKernelToggleBtnId = kernBtnId
     app.bigGraphCanvasId = graphCvId
+    if !gridMode {
+        registerScrubGraph(app, graphCvId, graphSeriesLen)
+    } else {
+        for i in 0..len(coreCvIds) {
+            registerScrubGraph(app, coreCvIds[i], coreLens[i])
+        }
+    }
 
-    let _tblHdr = ui.text(4, &"What's Using CPU (Rolling 30s)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    let tblTitle = if scrubAgo >= 0 { $"What's Using CPU (@ {agoLbl})" } else { "What's Using CPU (Rolling 30s)".clone() }
+    let _tblHdr = ui.text(4, &tblTitle, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
     renderConsumersTable(ui, app, tt.ResourceKind.Cpu, 20, false, false)
 }
 
 fn renderMemMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let pal = app.pal
     let hi = app.bigGraphHoverIdx
+    let scrubAgo = app.scrubAgo
+    let agoLbl = scrubAgoLabel(scrubAgo)
     var graphCvId = u32(0)
+    var graphSeriesLen = 0
 
     {
         let eng = &app.engine
-        let snap = &eng.latest
-        let m = &snap.mem
+        let fIdx = activeFrameIdx(eng, scrubAgo)
+        let m = frameMem(eng, fIdx)
         let s1 = ts.chronologicalRing(&eng.memPctHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
+        graphSeriesLen = len(s1)
         let emptyS2: []float = []
         let memPct = if m.totalKb > 0 { float(m.usedKb) * 100.0f / float(m.totalKb) } else { 0.0f }
 
@@ -2363,10 +2730,15 @@ fn renderMemMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             let hBadge = $"{ago}: {s1[hi]:.1f}%"
             renderPillBadge(ui, 3, &hBadge, STYLE_BADGE_ACCENT)
         }
+        let scrubIdx = scrubIndexForSeries(scrubAgo, len(s1), false)
+        if scrubAgo >= 0 && scrubIdx >= 0 {
+            let sBadge = $"@ {agoLbl}: {s1[scrubIdx]:.1f}%"
+            renderPillBadge(ui, 4, &sBadge, STYLE_BADGE_YELLOW)
+        }
         let _val = ui.text(5, &$"{memPct:.1f}%", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
         ui.endBox()
 
-        graphCvId = renderBigMonitorGraph(ui, &pal, hi, 2, 146, &s1, &emptyS2, 100.0f, pal.mauve, u32(0), &"100%", &"50%")
+        graphCvId = renderBigMonitorGraph(ui, &pal, hi, scrubAgo, 2, 146, &s1, &emptyS2, 100.0f, pal.mauve, u32(0), &"100%", &"50%")
 
         // Memory Composition Bar + Legend
         let totF = if m.totalKb > 0 { float(m.totalKb) } else { 1.0f }
@@ -2417,32 +2789,40 @@ fn renderMemMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     }
 
     app.bigGraphCanvasId = graphCvId
-    let _tblHdr = ui.text(6, &"What's Using Memory (RSS & 30s Growth)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    registerScrubGraph(app, graphCvId, graphSeriesLen)
+    let tblTitle = if scrubAgo >= 0 { $"What's Using Memory (@ {agoLbl})" } else { "What's Using Memory (RSS & 30s Growth)".clone() }
+    let _tblHdr = ui.text(6, &tblTitle, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
     renderConsumersTable(ui, app, tt.ResourceKind.Mem, 20, true, false)
 }
 
 fn renderDiskMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let pal = app.pal
     let hi = app.bigGraphHoverIdx
+    let scrubAgo = app.scrubAgo
+    let agoLbl = scrubAgoLabel(scrubAgo)
+    let fIdxInit = activeFrameIdx(&app.engine, scrubAgo)
     var selIdx = app.selectedDiskIdx
-    if selIdx < 0 || selIdx >= len(app.engine.latest.disks) { selIdx = 0 }
+    if selIdx < 0 || selIdx >= len(frameDisks(&app.engine, fIdxInit)) { selIdx = 0 }
     app.selectedDiskIdx = selIdx
 
     var graphCvId = u32(0)
+    var graphSeriesLen = 0
     var pillBtns: []u32 = []
     var pillIdxs: []int = []
 
     {
         let eng = &app.engine
-        let snap = &eng.latest
+        let fIdx = activeFrameIdx(eng, scrubAgo)
+        let disks = frameDisks(eng, fIdx)
         let s1 = ts.chronologicalRing(&eng.diskReadBpsHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
         let s2 = ts.chronologicalRing(&eng.diskWriteBpsHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
+        graphSeriesLen = len(s1)
         let maxV = maxSeries2(&s1, &s2, 1024.0f * 1024.0f) * 1.15f
 
         let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 8, arena.axisGrow(1), arena.axisFixed(26))
         let _ttl = ui.text(1, &"Disk Monitor (60s)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
-        if len(snap.disks) > 0 {
-            let d = &snap.disks[selIdx]
+        if len(disks) > 0 {
+            let d = &disks[selIdx]
             let dSub = if len(d.mountPoint) > 0 { $"{d.name} · {d.model} · {d.mountPoint}" } else { $"{d.name} · {d.model}" }
             let _dTxt = ui.text(2, &dSub, STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
         } else {
@@ -2454,14 +2834,20 @@ fn renderDiskMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             let hBadge = $"{ago}: R {tg.fmtBytesRate(s1[hi])} · W {tg.fmtBytesRate(wv)}"
             renderPillBadge(ui, 3, &hBadge, STYLE_BADGE_ACCENT)
         }
-        let actVal = if len(snap.disks) > 0 { $"{snap.disks[selIdx].activePct:.0f}% active" } else { "0%" }
+        let scrubIdx = scrubIndexForSeries(scrubAgo, len(s1), false)
+        if scrubAgo >= 0 && scrubIdx >= 0 {
+            let wv = if scrubIdx < len(s2) { s2[scrubIdx] } else { 0.0f }
+            let sBadge = $"@ {agoLbl}: R {tg.fmtBytesRate(s1[scrubIdx])} · W {tg.fmtBytesRate(wv)}"
+            renderPillBadge(ui, 4, &sBadge, STYLE_BADGE_YELLOW)
+        }
+        let actVal = if len(disks) > 0 { $"{disks[selIdx].activePct:.0f}% active" } else { "0%" }
         let _val = ui.text(5, &actVal, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
         ui.endBox()
 
-        if len(snap.disks) > 1 {
+        if len(disks) > 1 {
             let _pills = ui.beginRow(2, STYLE_BG, u32(0), 6, arena.axisGrow(1), arena.axisFixed(24))
-            for di in 0..len(snap.disks) {
-                let d = &snap.disks[di]
+            for di in 0..len(disks) {
+                let d = &disks[di]
                 let pLbl = if len(d.mountPoint) > 0 { $"{d.name} ({d.model}) {d.mountPoint}" } else { $"{d.name} ({d.model})" }
                 let bid = ui.button(di + 1, &pLbl,
                                     if di == selIdx { STYLE_BTN_ON } else { STYLE_BTN },
@@ -2472,17 +2858,17 @@ fn renderDiskMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             ui.endBox()
         }
 
-        graphCvId = renderBigMonitorGraph(ui, &pal, hi, 3, 152, &s1, &s2, maxV, pal.green, pal.yellow,
+        graphCvId = renderBigMonitorGraph(ui, &pal, hi, scrubAgo, 3, 152, &s1, &s2, maxV, pal.green, pal.yellow,
                                           &tg.fmtBytesRate(maxV), &tg.fmtBytesRate(maxV * 0.5f))
         var dr = 0.0f
         var dw = 0.0f
-        for d in &snap.disks { dr += d.readBps; dw += d.writeBps }
+        for d in disks { dr += d.readBps; dw += d.writeBps }
         renderDualLegend(ui, 6, &pal, pal.green, &$"Read {tg.fmtBytesRate(dr)}",
                          pal.yellow, &$"Write {tg.fmtBytesRate(dw)}")
 
         let _stats = ui.beginRow(4, STYLE_BG, u32(0), 8, arena.axisGrow(1), arena.axisFit())
-        if len(snap.disks) > 0 {
-            let d = &snap.disks[selIdx]
+        if len(disks) > 0 {
+            let d = &disks[selIdx]
             let kindStr = if d.rotational { "HDD (rotational)" } else { "NVMe / SSD" }
             let tempStr = if d.tempMilliC > 0 { $"{float(d.tempMilliC) / 1000.0f:.0f} C" } else { "—" }
             renderStatCard(ui, 1, &"ACTIVE TIME", &$"{d.activePct:.1f}%", &kindStr, STYLE_STAT_VAL)
@@ -2502,10 +2888,12 @@ fn renderDiskMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     }
 
     app.bigGraphCanvasId = graphCvId
+    registerScrubGraph(app, graphCvId, graphSeriesLen)
     app.diskSelBtnIds = pillBtns
     app.diskSelIndices = pillIdxs
 
-    let _tblHdr = ui.text(5, &"What's Using Disk I/O (Rolling 30s)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    let tblTitle = if scrubAgo >= 0 { $"What's Using Disk I/O (@ {agoLbl})" } else { "What's Using Disk I/O (Rolling 30s)".clone() }
+    let _tblHdr = ui.text(5, &tblTitle, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
     renderConsumersTable(ui, app, tt.ResourceKind.Disk, 20, false, false)
 }
 
@@ -2525,29 +2913,35 @@ fn resolveSelectedNetIdx(nets: &[]tt.NetIfSample, cur: int): int {
 fn renderNetMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let pal = app.pal
     let hi = app.bigGraphHoverIdx
-    let nicIdx = resolveSelectedNetIdx(&app.engine.latest.nets, app.selectedNetIdx)
+    let scrubAgo = app.scrubAgo
+    let agoLbl = scrubAgoLabel(scrubAgo)
+    let fIdxInit = activeFrameIdx(&app.engine, scrubAgo)
+    let nicIdx = resolveSelectedNetIdx(frameNets(&app.engine, fIdxInit), app.selectedNetIdx)
     app.selectedNetIdx = nicIdx
 
     var graphCvId = u32(0)
+    var graphSeriesLen = 0
     var pillBtns: []u32 = []
     var pillIdxs: []int = []
 
     {
         let eng = &app.engine
-        let snap = &eng.latest
+        let fIdx = activeFrameIdx(eng, scrubAgo)
+        let nets = frameNets(eng, fIdx)
         let s1 = ts.chronologicalRing(&eng.netRxBpsHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
         let s2 = ts.chronologicalRing(&eng.netTxBpsHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
+        graphSeriesLen = len(s1)
         let maxV = maxSeries2(&s1, &s2, 64.0f * 1024.0f) * 1.15f
 
         var nonLoCount = 0
-        for n in &snap.nets {
+        for n in nets {
             if !n.isLoopback { nonLoCount += 1 }
         }
 
         let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 8, arena.axisGrow(1), arena.axisFixed(26))
         let _ttl = ui.text(1, &"Wi-Fi / Net Monitor (60s)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
-        if nicIdx >= 0 {
-            let nic = &snap.nets[nicIdx]
+        if nicIdx >= 0 && nicIdx < len(nets) {
+            let nic = &nets[nicIdx]
             let kindLbl = if nic.isWifi { "Wi-Fi" } else { "Ethernet" }
             let upLbl = if nic.operUp { "UP" } else { "DOWN" }
             let _nSub = ui.text(2, &$"{nic.name} · {kindLbl} ({upLbl})", STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
@@ -2560,8 +2954,14 @@ fn renderNetMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             let hBadge = $"{ago}: Rx {tg.fmtNetBitsRate(s1[hi])} · Tx {tg.fmtNetBitsRate(tv)}"
             renderPillBadge(ui, 3, &hBadge, STYLE_BADGE_ACCENT)
         }
-        let curRate = if nicIdx >= 0 {
-            tg.fmtNetBitsRate(snap.nets[nicIdx].rxBps + snap.nets[nicIdx].txBps)
+        let scrubIdx = scrubIndexForSeries(scrubAgo, len(s1), false)
+        if scrubAgo >= 0 && scrubIdx >= 0 {
+            let tv = if scrubIdx < len(s2) { s2[scrubIdx] } else { 0.0f }
+            let sBadge = $"@ {agoLbl}: Rx {tg.fmtNetBitsRate(s1[scrubIdx])} · Tx {tg.fmtNetBitsRate(tv)}"
+            renderPillBadge(ui, 4, &sBadge, STYLE_BADGE_YELLOW)
+        }
+        let curRate = if nicIdx >= 0 && nicIdx < len(nets) {
+            tg.fmtNetBitsRate(nets[nicIdx].rxBps + nets[nicIdx].txBps)
         } else {
             "0 bps"
         }
@@ -2570,8 +2970,8 @@ fn renderNetMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
 
         if nonLoCount > 1 {
             let _pills = ui.beginRow(2, STYLE_BG, u32(0), 6, arena.axisGrow(1), arena.axisFixed(24))
-            for ni in 0..len(snap.nets) {
-                let n = &snap.nets[ni]
+            for ni in 0..len(nets) {
+                let n = &nets[ni]
                 if n.isLoopback { continue }
                 let kindTag = if n.isWifi { "Wi-Fi" } else { "Eth" }
                 let pLbl = $"{n.name} ({kindTag})"
@@ -2584,19 +2984,19 @@ fn renderNetMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             ui.endBox()
         }
 
-        graphCvId = renderBigMonitorGraph(ui, &pal, hi, 3, 152, &s1, &s2, maxV, pal.cyan, pal.mauve,
+        graphCvId = renderBigMonitorGraph(ui, &pal, hi, scrubAgo, 3, 152, &s1, &s2, maxV, pal.cyan, pal.mauve,
                                           &tg.fmtNetBitsRate(maxV), &tg.fmtNetBitsRate(maxV * 0.5f))
         var rxAll = 0.0f
         var txAll = 0.0f
-        for n in &snap.nets {
+        for n in nets {
             if !n.isLoopback { rxAll += n.rxBps; txAll += n.txBps }
         }
         renderDualLegend(ui, 6, &pal, pal.cyan, &$"Receive {tg.fmtNetBitsRate(rxAll)}",
                          pal.mauve, &$"Send {tg.fmtNetBitsRate(txAll)}")
 
         let _stats = ui.beginRow(4, STYLE_BG, u32(0), 8, arena.axisGrow(1), arena.axisFit())
-        if nicIdx >= 0 {
-            let nic = &snap.nets[nicIdx]
+        if nicIdx >= 0 && nicIdx < len(nets) {
+            let nic = &nets[nicIdx]
             let ip4 = if len(nic.ipv4) > 0 { nic.ipv4.clone() } else { "—" }
             let ip6 = if len(nic.ipv6) > 0 { nic.ipv6.clone() } else { "no IPv6" }
             let sigLbl = if nic.isWifi { "WI-FI SIGNAL" } else { "LINK SPEED" }
@@ -2631,51 +3031,64 @@ fn renderNetMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     }
 
     app.bigGraphCanvasId = graphCvId
+    registerScrubGraph(app, graphCvId, graphSeriesLen)
     app.netSelBtnIds = pillBtns
     app.netSelIndices = pillIdxs
 
-    let _tblHdr = ui.text(5, &"What's Using Network / Wi-Fi (Rolling 30s)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    let tblTitle = if scrubAgo >= 0 { $"What's Using Network / Wi-Fi (@ {agoLbl})" } else { "What's Using Network / Wi-Fi (Rolling 30s)".clone() }
+    let _tblHdr = ui.text(5, &tblTitle, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
     renderConsumersTable(ui, app, tt.ResourceKind.Net, 20, false, false)
 }
 
 fn renderGpuMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let pal = app.pal
     let hi = app.bigGraphHoverIdx
+    let scrubAgo = app.scrubAgo
+    let agoLbl = scrubAgoLabel(scrubAgo)
+    let fIdxInit = activeFrameIdx(&app.engine, scrubAgo)
     var selIdx = app.selectedGpuIdx
-    if selIdx < 0 || selIdx >= len(app.engine.latest.gpus) { selIdx = 0 }
+    if selIdx < 0 || selIdx >= len(frameGpus(&app.engine, fIdxInit)) { selIdx = 0 }
     app.selectedGpuIdx = selIdx
 
     var graphCvId = u32(0)
+    var graphSeriesLen = 0
     var pillBtns: []u32 = []
     var pillIdxs: []int = []
 
     {
         let eng = &app.engine
-        let snap = &eng.latest
+        let fIdx = activeFrameIdx(eng, scrubAgo)
+        let gpus = frameGpus(eng, fIdx)
         let s1 = ts.chronologicalRing(&eng.gpuBusyHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
+        graphSeriesLen = len(s1)
         let emptyS2: []float = []
 
         let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 8, arena.axisGrow(1), arena.axisFixed(26))
         let _ttl = ui.text(1, &"GPU Monitor (60s)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
-        if len(snap.gpus) > 0 {
-            let g = &snap.gpus[selIdx]
+        if len(gpus) > 0 {
+            let g = &gpus[selIdx]
             let _gSub = ui.text(2, &$"{g.cardName} · {g.model} ({g.driver})", STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
         } else {
             let _sp = ui.spacer(2, arena.axisGrow(1), arena.axisFixed(1))
         }
-        if len(snap.gpus) > 0 && hi >= 0 && hi < len(s1) {
+        if len(gpus) > 0 && hi >= 0 && hi < len(s1) {
             let ago = hoverTimeAgo(len(s1), hi)
             let hBadge = $"{ago}: {s1[hi]:.1f}%"
             renderPillBadge(ui, 3, &hBadge, STYLE_BADGE_ACCENT)
         }
-        let busyStr = if len(snap.gpus) > 0 { $"{snap.gpus[selIdx].busyPct:.0f}%" } else { "—" }
+        let scrubIdx = scrubIndexForSeries(scrubAgo, len(s1), false)
+        if len(gpus) > 0 && scrubAgo >= 0 && scrubIdx >= 0 {
+            let sBadge = $"@ {agoLbl}: {s1[scrubIdx]:.1f}%"
+            renderPillBadge(ui, 4, &sBadge, STYLE_BADGE_YELLOW)
+        }
+        let busyStr = if len(gpus) > 0 { $"{gpus[selIdx].busyPct:.0f}%" } else { "—" }
         let _val = ui.text(5, &busyStr, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
         ui.endBox()
 
-        if len(snap.gpus) > 1 {
+        if len(gpus) > 1 {
             let _pills = ui.beginRow(2, STYLE_BG, u32(0), 6, arena.axisGrow(1), arena.axisFixed(24))
-            for gi in 0..len(snap.gpus) {
-                let g = &snap.gpus[gi]
+            for gi in 0..len(gpus) {
+                let g = &gpus[gi]
                 let pLbl = $"{g.cardName}: {g.model}"
                 let bid = ui.button(gi + 1, &pLbl,
                                     if gi == selIdx { STYLE_BTN_ON } else { STYLE_BTN },
@@ -2686,19 +3099,19 @@ fn renderGpuMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             ui.endBox()
         }
 
-        if len(snap.gpus) == 0 {
+        if len(gpus) == 0 {
             let _noGpu = ui.beginCol(3, STYLE_STAT_CARD, arena.packPad(16, 16, 20, 20), 6,
                                      arena.axisGrow(1), arena.axisFixed(156))
             let _ng1 = ui.text(1, &"No DRM GPU detected", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
             let _ng2 = ui.text(2, &"No /sys/class/drm/card* GPU metrics available on this host.", STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
             ui.endBox()
         } else {
-            graphCvId = renderBigMonitorGraph(ui, &pal, hi, 3, 156, &s1, &emptyS2, 100.0f, pal.yellow, u32(0), &"100%", &"50%")
+            graphCvId = renderBigMonitorGraph(ui, &pal, hi, scrubAgo, 3, 156, &s1, &emptyS2, 100.0f, pal.yellow, u32(0), &"100%", &"50%")
         }
 
         let _stats = ui.beginRow(4, STYLE_BG, u32(0), 8, arena.axisGrow(1), arena.axisFit())
-        if len(snap.gpus) > 0 {
-            let g = &snap.gpus[selIdx]
+        if len(gpus) > 0 {
+            let g = &gpus[selIdx]
             let clkStr = if g.sclkMhz > 0 { $"{g.sclkMhz} MHz" } else { "—" }
             let tempStr = if g.tempMilliC > 0 { $"{float(g.tempMilliC) / 1000.0f:.0f} C" } else { "—" }
             let pwrStr = if g.powerMicroW > 0 { $"{float(g.powerMicroW) / 1000000.0f:.1f} W" } else { "—" }
@@ -2719,10 +3132,12 @@ fn renderGpuMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     }
 
     app.bigGraphCanvasId = graphCvId
+    registerScrubGraph(app, graphCvId, graphSeriesLen)
     app.gpuSelBtnIds = pillBtns
     app.gpuSelIndices = pillIdxs
 
-    let _tblHdr = ui.text(5, &"What's Using GPU & VRAM (Rolling 30s)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    let tblTitle = if scrubAgo >= 0 { $"What's Using GPU & VRAM (@ {agoLbl})" } else { "What's Using GPU & VRAM (Rolling 30s)".clone() }
+    let _tblHdr = ui.text(5, &tblTitle, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
     renderConsumersTable(ui, app, tt.ResourceKind.Gpu, 20, false, false)
 }
 
@@ -2824,13 +3239,20 @@ fn renderSensorsTable(ui: mut &lexui.Ui, sensors: &[]tt.SensorSample, pal: &Task
 fn renderPsiMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let pal = app.pal
     let hi = app.bigGraphHoverIdx
+    let scrubAgo = app.scrubAgo
+    let agoLbl = scrubAgoLabel(scrubAgo)
     var graphCvId = u32(0)
+    var graphSeriesLen = 0
 
     {
         let eng = &app.engine
-        let snap = &eng.latest
+        let fIdx = activeFrameIdx(eng, scrubAgo)
+        let psi = framePsi(eng, fIdx)
+        let cpuTempMc = frameCpuTempMilliC(eng, fIdx)
+        let sensors = frameSensors(eng, fIdx)
         let s1 = ts.chronologicalRing(&eng.psiIoHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
         let s2 = ts.chronologicalRing(&eng.psiCpuHist, eng.sysHead, eng.sysCount, tt.SYS_HIST)
+        graphSeriesLen = len(s1)
         let maxV = max(10.0f, maxSeries2(&s1, &s2, 10.0f) * 1.15f)
 
         let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 8, arena.axisGrow(1), arena.axisFixed(26))
@@ -2842,18 +3264,24 @@ fn renderPsiMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             let hBadge = $"{ago}: IO {s1[hi]:.1f}% · CPU {cv:.1f}%"
             renderPillBadge(ui, 3, &hBadge, STYLE_BADGE_ACCENT)
         }
-        let _val = ui.text(5, &$"IO {snap.psi.ioSome10:.1f}% · CPU {snap.psi.cpuSome10:.1f}%",
+        let scrubIdx = scrubIndexForSeries(scrubAgo, len(s1), false)
+        if scrubAgo >= 0 && scrubIdx >= 0 {
+            let cv = if scrubIdx < len(s2) { s2[scrubIdx] } else { 0.0f }
+            let sBadge = $"@ {agoLbl}: IO {s1[scrubIdx]:.1f}% · CPU {cv:.1f}%"
+            renderPillBadge(ui, 4, &sBadge, STYLE_BADGE_YELLOW)
+        }
+        let _val = ui.text(5, &$"IO {psi.ioSome10:.1f}% · CPU {psi.cpuSome10:.1f}%",
                            STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
         ui.endBox()
 
-        graphCvId = renderBigMonitorGraph(ui, &pal, hi, 2, 144, &s1, &s2, maxV, pal.red, pal.yellow,
+        graphCvId = renderBigMonitorGraph(ui, &pal, hi, scrubAgo, 2, 144, &s1, &s2, maxV, pal.red, pal.yellow,
                                           &$"{maxV:.0f}%", &$"{maxV * 0.5f:.0f}%")
-        renderDualLegend(ui, 6, &pal, pal.red, &$"IO Stall {snap.psi.ioSome10:.1f}%",
-                         pal.yellow, &$"CPU Stall {snap.psi.cpuSome10:.1f}%")
+        renderDualLegend(ui, 6, &pal, pal.red, &$"IO Stall {psi.ioSome10:.1f}%",
+                         pal.yellow, &$"CPU Stall {psi.cpuSome10:.1f}%")
 
-        var hottestMilliC = snap.cpuTempMilliC
-        var hottestName = if snap.cpuTempMilliC > 0 { "CPU package" } else { "No hwmon sensors" }
-        for s in &snap.sensors {
+        var hottestMilliC = cpuTempMc
+        var hottestName = if cpuTempMc > 0 { "CPU package" } else { "No hwmon sensors" }
+        for s in sensors {
             if s.tempMilliC > hottestMilliC {
                 hottestMilliC = s.tempMilliC
                 hottestName = $"{s.chip}/{s.label}"
@@ -2863,13 +3291,13 @@ fn renderPsiMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
 
         let _stats = ui.beginRow(3, STYLE_BG, u32(0), 8, arena.axisGrow(1), arena.axisFit())
         renderStatCard(ui, 1, &"I/O STALL (SOME / FULL)",
-                       &$"{snap.psi.ioSome10:.1f}% / {snap.psi.ioFull10:.1f}%",
+                       &$"{psi.ioSome10:.1f}% / {psi.ioFull10:.1f}%",
                        &"10s avg io pressure", STYLE_STAT_VAL)
         renderStatCard(ui, 2, &"CPU STALL (SOME / FULL)",
-                       &$"{snap.psi.cpuSome10:.1f}% / {snap.psi.cpuFull10:.1f}%",
+                       &$"{psi.cpuSome10:.1f}% / {psi.cpuFull10:.1f}%",
                        &"10s avg cpu pressure", STYLE_STAT_VAL)
         renderStatCard(ui, 3, &"MEMORY STALL (SOME / FULL)",
-                       &$"{snap.psi.memSome10:.1f}% / {snap.psi.memFull10:.1f}%",
+                       &$"{psi.memSome10:.1f}% / {psi.memFull10:.1f}%",
                        &"10s avg mem pressure", STYLE_STAT_VAL)
         renderStatCard(ui, 4, &"HOTTEST SENSOR", &hotTempStr, &hottestName,
                        if hottestMilliC >= 85000 { STYLE_STAT_VAL_RED } else { STYLE_STAT_VAL })
@@ -2877,17 +3305,21 @@ fn renderPsiMonitor(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     }
 
     app.bigGraphCanvasId = graphCvId
+    registerScrubGraph(app, graphCvId, graphSeriesLen)
 
     // Bottom split: Processes Causing Stalls (left) + Hardware Sensors (right)
     let _split = ui.beginRow(4, STYLE_BG, u32(0), 8, arena.axisGrow(1), arena.axisGrow(1))
     let _left = ui.beginCol(1, STYLE_BG, u32(0), 4, arena.axisGrow(1), arena.axisGrow(1))
-    let _lt = ui.text(1, &"Processes Causing Stalls", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    let stallTitle = if scrubAgo >= 0 { $"Processes Causing Stalls (@ {agoLbl})" } else { "Processes Causing Stalls".clone() }
+    let _lt = ui.text(1, &stallTitle, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
     renderConsumersTable(ui, app, tt.ResourceKind.Psi, 20, false, false)
     ui.endBox()
 
     let _right = ui.beginCol(2, STYLE_BG, u32(0), 4, arena.axisGrow(1), arena.axisGrow(1))
-    let _rt = ui.text(1, &"Hardware Sensors (hwmon)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
-    renderSensorsTable(ui, &app.engine.latest.sensors, &pal)
+    let sensTitle = if scrubAgo >= 0 { $"Hardware Sensors (@ {agoLbl})" } else { "Hardware Sensors (hwmon)".clone() }
+    let _rt = ui.text(1, &sensTitle, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    let fIdxSens = activeFrameIdx(&app.engine, scrubAgo)
+    renderSensorsTable(ui, frameSensors(&app.engine, fIdxSens), &pal)
     ui.endBox()
     ui.endBox()
 }
@@ -2972,6 +3404,9 @@ fn renderToolbarDivider(ui: mut &lexui.Ui, callTag: int) {
 
 fn renderProcessesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     resetProcDetailWidgetIds(app)
+    let isScrub = app.scrubAgo >= 0
+    let tooOld = app.scrubAgo >= tt.PROC_WIN
+    let agoLbl = scrubAgoLabel(app.scrubAgo)
 
     let _card = ui.beginCol(lexui.tag(&"tm-procs-pane"), STYLE_CARD, arena.packPad(8, 8, 6, 6), 6,
                             arena.axisGrow(1), arena.axisGrow(1))
@@ -2980,6 +3415,9 @@ fn renderProcessesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let _tb = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFixed(26))
     let _ttl = ui.text(1, &"Processes", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
     renderPillBadge(ui, 2, &"cgroup v2 App Grouping", STYLE_BADGE_ACCENT)
+    if isScrub {
+        renderPillBadge(ui, 10, &$"@ {agoLbl}", STYLE_BADGE_YELLOW)
+    }
     app.exitedBtnId = ui.button(3, &"Exited <30s", if app.includeExited { STYLE_BTN_ON } else { STYLE_BTN },
                                 arena.packPad(8, 8, 3, 3), arena.axisFit(), arena.axisFixed(24))
     let _sp = ui.spacer(4, arena.axisGrow(1), arena.axisFixed(1))
@@ -3013,17 +3451,17 @@ fn renderProcessesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
                              arena.axisGrow(1), arena.axisGrow(1), &cols, false)
     let _thdr = ui.beginTableHeader(1, STYLE_HDR, arena.packPad(6, 6, 3, 3), 24)
     renderDetailHdrBtn(ui, app, 1, &"Name", tv.DetailSortCol.Name, false)
-    renderDetailHdrBtn(ui, app, 2, &"30s Mach%", tv.DetailSortCol.Cpu30, true)
-    renderDetailHdrBtn(ui, app, 3, &"30s Core Load", tv.DetailSortCol.Core30, false)
-    renderDetailHdrBtn(ui, app, 4, &"Memory (30s Δ)", tv.DetailSortCol.Mem, true)
-    renderDetailHdrBtn(ui, app, 5, &"Disk 30s", tv.DetailSortCol.Disk30, true)
-    renderDetailHdrBtn(ui, app, 6, &"Net 30s", tv.DetailSortCol.Net30, true)
+    renderDetailHdrBtn(ui, app, 2, &(if isScrub { $"@{agoLbl}%" } else { "30s Mach%".clone() }), tv.DetailSortCol.Cpu30, true)
+    renderDetailHdrBtn(ui, app, 3, &(if isScrub { "Core Load" } else { "30s Core Load" }), tv.DetailSortCol.Core30, false)
+    renderDetailHdrBtn(ui, app, 4, &(if isScrub { "Memory" } else { "Memory (30s Δ)" }), tv.DetailSortCol.Mem, true)
+    renderDetailHdrBtn(ui, app, 5, &(if isScrub { "Disk" } else { "Disk 30s" }), tv.DetailSortCol.Disk30, true)
+    renderDetailHdrBtn(ui, app, 6, &(if isScrub { "Net" } else { "Net 30s" }), tv.DetailSortCol.Net30, true)
     let _h6 = ui.text(7, &"VRAM", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
     ui.endTableHeader()
 
-    let rows = tv.buildGroupedRows(&app.engine, app.includeExited, true, &app.filterText,
-                                   app.detailSortCol, app.detailSortAsc, &app.expandedGroups)
-    let totalRows = len(rows)
+    let rows = tv.buildGroupedRowsAt(&app.engine, app.includeExited, true, &app.filterText,
+                                     app.detailSortCol, app.detailSortAsc, &app.expandedGroups, app.scrubAgo)
+    let totalRows = if tooOld { 1 } else { len(rows) }
     app.procScrollId = ui.beginTableScroll(2, STYLE_BG, totalRows, 26, -1)
     let vr = ui.virtualRange(app.procScrollId, 24, 6)
     let effFirst = max(0, min(max(0, totalRows - vr.visibleCount), vr.firstRow))
@@ -3031,108 +3469,65 @@ fn renderProcessesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let endM = min(totalRows, effFirst + vr.visibleCount + vr.overscan)
     let pal = app.pal
 
-    for rIdx in firstM..endM {
-        let row = &rows[rIdx]
-        match row.kind {
-            tv.GroupRowKind.CategoryHeader {
-                let domKey = hashStrNegKey(&("cat:" + row.groupKey))
-                let _rid = ui.beginTableRow(domKey, 0, STYLE_CAT_HDR, arena.packPad(6, 6, 3, 3), 26)
-                let _c0 = ui.text(1, &row.label, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
-                let _c1 = ui.text(2, &$"{row.machPct30:.1f}%", STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
-                let _c2 = ui.text(3, &row.subLabel, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
-                let _c3 = ui.text(4, &tg.fmtKb(row.rssKb), STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
-                let _c4 = ui.text(5, &tg.fmtBytesRate(row.diskBps30), STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
-                let _c5 = ui.text(6, &tg.fmtNetBitsRate(row.netBps30), STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
-                let _c6 = ui.text(7, &tg.fmtKb(row.vramKb), STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
-                ui.endTableRow()
-            }
-            tv.GroupRowKind.AppGroup {
-                let hasLead = row.procIdx >= 0 && row.procIdx < len(app.engine.procs)
-                let leadKey = if hasLead { app.engine.procs[row.procIdx].key } else { 0 }
-                let leadPid = if hasLead { app.engine.procs[row.procIdx].pid } else { 0 }
-                let isSel = hasLead && leadKey == app.selectedKey
-                let stys = rowStylePair(isSel, row.alive, rIdx)
-                let rSty = stys[0]
-                let rStyR = stys[1]
-                let domKey = hashStrNegKey(&("grp:" + row.groupKey))
-                let rid = ui.beginTableRow(domKey, arena.NF_INTERACTIVE, rSty, arena.packPad(6, 6, 2, 2), 26)
-
-                let _nc = ui.beginRow(1, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFixed(22))
-                let chev = iconStr(if row.expanded { icons.CHEVRON_DOWN } else { icons.CHEVRON_RIGHT })
-                let chId = ui.button(1, &chev, STYLE_CHEVRON_BTN, arena.packPad(3, 3, 1, 1),
-                                     arena.axisFixed(18), arena.axisFixed(20))
-                append(mut &app.groupToggleIds, chId)
-                append(mut &app.groupToggleKeys, row.groupKey.clone())
-
-                var spans: []lexui.ClientSpan = [lexui.ClientSpan{
-                    text: row.label.clone(),
-                    fgRgba: if !row.alive { pal.fgMuted } else { pal.fgStrong },
-                    fontFlags: 1,
-                }]
-                if len(row.subLabel) > 0 {
-                    append(mut &spans, lexui.ClientSpan{
-                        text: "  " + row.subLabel,
-                        fgRgba: pal.fgDim,
-                        fontFlags: 0,
-                    })
+    if tooOld && totalRows > 0 && firstM == 0 {
+        let _oldId = ui.beginTableRow(-999996, 0, STYLE_ROW_REM, arena.packPad(6, 6, 2, 2), 26)
+        let _o0 = ui.text(1, &"Per-process history covers last 30s (-29s..now)", STYLE_ROW_REM, arena.axisFit(), arena.axisFit())
+        for ci in 1..7 {
+            let _oc = ui.text(ci + 1, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
+        }
+        ui.endTableRow()
+    } else {
+        for rIdx in firstM..endM {
+            let row = &rows[rIdx]
+            match row.kind {
+                tv.GroupRowKind.CategoryHeader {
+                    let domKey = hashStrNegKey(&("cat:" + row.groupKey))
+                    let _rid = ui.beginTableRow(domKey, 0, STYLE_CAT_HDR, arena.packPad(6, 6, 3, 3), 26)
+                    let _c0 = ui.text(1, &row.label, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+                    let _c1 = ui.text(2, &$"{row.machPct30:.1f}%", STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
+                    let _c2 = ui.text(3, &row.subLabel, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
+                    let _c3 = ui.text(4, &tg.fmtKb(row.rssKb), STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
+                    let _c4 = ui.text(5, &tg.fmtBytesRate(row.diskBps30), STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
+                    let _c5 = ui.text(6, &tg.fmtNetBitsRate(row.netBps30), STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
+                    let _c6 = ui.text(7, &tg.fmtKb(row.vramKb), STYLE_CAT_HDR_R, arena.axisFit(), arena.axisFit())
+                    ui.endTableRow()
                 }
-                let _lbl = ui.textSpans(2, &spans, STYLE_TEXT, arena.axisGrow(1), arena.axisFit())
-                ui.endBox()
-
-                let _c1 = ui.text(2, &$"{row.machPct30:.1f}%", rStyR, arena.axisFit(), arena.axisFit())
-                renderCoreLoadCell(ui, 3, row.avgCores30, row.singleCorePegged, row.alive, rSty, &pal)
-                let memStr = $"{tg.fmtKb(row.rssKb)} ({fmtSignedKb(row.rssDeltaKb30)})"
-                let _c3 = ui.text(4, &memStr, rStyR, arena.axisFit(), arena.axisFit())
-                if !row.hasIo {
-                    renderDimDashCell(ui, 5, rStyR, &pal)
-                } else {
-                    let _c4 = ui.text(5, &tg.fmtBytesRate(row.diskBps30), rStyR, arena.axisFit(), arena.axisFit())
-                }
-                let _c5 = ui.text(6, &tg.fmtNetBitsRate(row.netBps30), rStyR, arena.axisFit(), arena.axisFit())
-                let _c6 = ui.text(7, &tg.fmtKb(row.vramKb), rStyR, arena.axisFit(), arena.axisFit())
-                ui.endTableRow()
-                if hasLead {
-                    append(mut &app.rowWidgetIds, rid)
-                    append(mut &app.rowPids, leadPid)
-                    append(mut &app.rowKeys, leadKey)
-                }
-            }
-            tv.GroupRowKind.ProcItem {
-                if row.procIdx >= 0 && row.procIdx < len(app.engine.procs) {
-                    let pKey = app.engine.procs[row.procIdx].key
-                    let pPid = app.engine.procs[row.procIdx].pid
-                    let pAlive = app.engine.procs[row.procIdx].alive
-                    let pComm = app.engine.procs[row.procIdx].comm.clone()
-                    let isSel = pKey == app.selectedKey
-                    let stys = rowStylePair(isSel, pAlive, rIdx)
+                tv.GroupRowKind.AppGroup {
+                    let hasLead = row.procIdx >= 0 && row.procIdx < len(app.engine.procs)
+                    let leadKey = if hasLead { app.engine.procs[row.procIdx].key } else { 0 }
+                    let leadPid = if hasLead { app.engine.procs[row.procIdx].pid } else { 0 }
+                    let isSel = hasLead && leadKey == app.selectedKey
+                    let stys = rowStylePair(isSel, row.alive, rIdx)
                     let rSty = stys[0]
                     let rStyR = stys[1]
-                    let rid = ui.beginTableRow(pKey, arena.NF_INTERACTIVE, rSty, arena.packPad(6, 6, 2, 2), 26)
+                    let domKey = hashStrNegKey(&("grp:" + row.groupKey))
+                    let rid = ui.beginTableRow(domKey, arena.NF_INTERACTIVE, rSty, arena.packPad(6, 6, 2, 2), 26)
 
-                    var spans: []lexui.ClientSpan = []
-                    if row.indented {
-                        let isLast = (rIdx + 1 >= totalRows) ||
-                                     (rows[rIdx + 1].kind != tv.GroupRowKind.ProcItem) ||
-                                     !rows[rIdx + 1].indented
-                        let conn = if isLast { "   └─ " } else { "   ├─ " }
+                    let _nc = ui.beginRow(1, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFixed(22))
+                    let chev = iconStr(if row.expanded { icons.CHEVRON_DOWN } else { icons.CHEVRON_RIGHT })
+                    let chId = ui.button(1, &chev, STYLE_CHEVRON_BTN, arena.packPad(3, 3, 1, 1),
+                                         arena.axisFixed(18), arena.axisFixed(20))
+                    append(mut &app.groupToggleIds, chId)
+                    append(mut &app.groupToggleKeys, row.groupKey.clone())
+
+                    var spans: []lexui.ClientSpan = [lexui.ClientSpan{
+                        text: row.label.clone(),
+                        fgRgba: if !row.alive { pal.fgMuted } else { pal.fgStrong },
+                        fontFlags: 1,
+                    }]
+                    if len(row.subLabel) > 0 {
                         append(mut &spans, lexui.ClientSpan{
-                            text: conn, fgRgba: pal.fgMuted, fontFlags: 0
+                            text: "  " + row.subLabel,
+                            fgRgba: pal.fgDim,
+                            fontFlags: 0,
                         })
                     }
-                    append(mut &spans, lexui.ClientSpan{
-                        text: pComm,
-                        fgRgba: if !pAlive { pal.fgMuted } else if isSel { pal.fgStrong } else { pal.fg },
-                        fontFlags: if isSel { 1 } else { 0 },
-                    })
-                    append(mut &spans, lexui.ClientSpan{
-                        text: $"  ({pPid})",
-                        fgRgba: pal.fgDim,
-                        fontFlags: 0,
-                    })
-                    let _c0 = ui.textSpans(1, &spans, rSty, arena.axisFit(), arena.axisFit())
+                    let _lbl = ui.textSpans(2, &spans, STYLE_TEXT, arena.axisGrow(1), arena.axisFit())
+                    ui.endBox()
+
                     let _c1 = ui.text(2, &$"{row.machPct30:.1f}%", rStyR, arena.axisFit(), arena.axisFit())
                     renderCoreLoadCell(ui, 3, row.avgCores30, row.singleCorePegged, row.alive, rSty, &pal)
-                    let memStr = $"{tg.fmtKb(row.rssKb)} ({fmtSignedKb(row.rssDeltaKb30)})"
+                    let memStr = if isScrub { tg.fmtKb(row.rssKb) } else { $"{tg.fmtKb(row.rssKb)} ({fmtSignedKb(row.rssDeltaKb30)})" }
                     let _c3 = ui.text(4, &memStr, rStyR, arena.axisFit(), arena.axisFit())
                     if !row.hasIo {
                         renderDimDashCell(ui, 5, rStyR, &pal)
@@ -3142,9 +3537,61 @@ fn renderProcessesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
                     let _c5 = ui.text(6, &tg.fmtNetBitsRate(row.netBps30), rStyR, arena.axisFit(), arena.axisFit())
                     let _c6 = ui.text(7, &tg.fmtKb(row.vramKb), rStyR, arena.axisFit(), arena.axisFit())
                     ui.endTableRow()
-                    append(mut &app.rowWidgetIds, rid)
-                    append(mut &app.rowPids, pPid)
-                    append(mut &app.rowKeys, pKey)
+                    if hasLead {
+                        append(mut &app.rowWidgetIds, rid)
+                        append(mut &app.rowPids, leadPid)
+                        append(mut &app.rowKeys, leadKey)
+                    }
+                }
+                tv.GroupRowKind.ProcItem {
+                    if row.procIdx >= 0 && row.procIdx < len(app.engine.procs) {
+                        let pKey = app.engine.procs[row.procIdx].key
+                        let pPid = app.engine.procs[row.procIdx].pid
+                        let pAlive = row.alive
+                        let pComm = app.engine.procs[row.procIdx].comm.clone()
+                        let isSel = pKey == app.selectedKey
+                        let stys = rowStylePair(isSel, pAlive, rIdx)
+                        let rSty = stys[0]
+                        let rStyR = stys[1]
+                        let rid = ui.beginTableRow(pKey, arena.NF_INTERACTIVE, rSty, arena.packPad(6, 6, 2, 2), 26)
+
+                        var spans: []lexui.ClientSpan = []
+                        if row.indented {
+                            let isLast = (rIdx + 1 >= totalRows) ||
+                                         (rows[rIdx + 1].kind != tv.GroupRowKind.ProcItem) ||
+                                         !rows[rIdx + 1].indented
+                            let conn = if isLast { "   └─ " } else { "   ├─ " }
+                            append(mut &spans, lexui.ClientSpan{
+                                text: conn, fgRgba: pal.fgMuted, fontFlags: 0
+                            })
+                        }
+                        append(mut &spans, lexui.ClientSpan{
+                            text: pComm,
+                            fgRgba: if !pAlive { pal.fgMuted } else if isSel { pal.fgStrong } else { pal.fg },
+                            fontFlags: if isSel { 1 } else { 0 },
+                        })
+                        append(mut &spans, lexui.ClientSpan{
+                            text: $"  ({pPid})",
+                            fgRgba: pal.fgDim,
+                            fontFlags: 0,
+                        })
+                        let _c0 = ui.textSpans(1, &spans, rSty, arena.axisFit(), arena.axisFit())
+                        let _c1 = ui.text(2, &$"{row.machPct30:.1f}%", rStyR, arena.axisFit(), arena.axisFit())
+                        renderCoreLoadCell(ui, 3, row.avgCores30, row.singleCorePegged, row.alive, rSty, &pal)
+                        let memStr = if isScrub { tg.fmtKb(row.rssKb) } else { $"{tg.fmtKb(row.rssKb)} ({fmtSignedKb(row.rssDeltaKb30)})" }
+                        let _c3 = ui.text(4, &memStr, rStyR, arena.axisFit(), arena.axisFit())
+                        if !row.hasIo {
+                            renderDimDashCell(ui, 5, rStyR, &pal)
+                        } else {
+                            let _c4 = ui.text(5, &tg.fmtBytesRate(row.diskBps30), rStyR, arena.axisFit(), arena.axisFit())
+                        }
+                        let _c5 = ui.text(6, &tg.fmtNetBitsRate(row.netBps30), rStyR, arena.axisFit(), arena.axisFit())
+                        let _c6 = ui.text(7, &tg.fmtKb(row.vramKb), rStyR, arena.axisFit(), arena.axisFit())
+                        ui.endTableRow()
+                        append(mut &app.rowWidgetIds, rid)
+                        append(mut &app.rowPids, pPid)
+                        append(mut &app.rowKeys, pKey)
+                    }
                 }
             }
         }
@@ -3176,6 +3623,10 @@ fn renderDetailHdrBtn(ui: mut &lexui.Ui, app: mut &TaskmanApp, callTag: int,
 
 fn renderDetailsPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     resetProcDetailWidgetIds(app)
+    let isScrub = app.scrubAgo >= 0
+    let isProcWin = isScrub && app.scrubAgo < tt.PROC_WIN
+    let tooOld = app.scrubAgo >= tt.PROC_WIN
+    let agoLbl = scrubAgoLabel(app.scrubAgo)
 
     let _card = ui.beginCol(lexui.tag(&"tm-details-pane"), STYLE_CARD, arena.packPad(8, 8, 6, 6), 6,
                             arena.axisGrow(1), arena.axisGrow(1))
@@ -3183,6 +3634,9 @@ fn renderDetailsPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     // Toolbar
     let _tb = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFixed(26))
     let _ttl = ui.text(1, &"Details", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    if isScrub {
+        renderPillBadge(ui, 9, &$"@ {agoLbl}", STYLE_BADGE_YELLOW)
+    }
     app.detTreeBtnId = ui.button(2, &"Tree View", if app.detailTreeMode { STYLE_BTN_ON } else { STYLE_BTN },
                                  arena.packPad(8, 8, 3, 3), arena.axisFit(), arena.axisFixed(24))
     app.detHideKthreadBtnId = ui.button(3, &"Hide Kernel Threads",
@@ -3219,18 +3673,18 @@ fn renderDetailsPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     renderDetailHdrBtn(ui, app, 2, &"PID", tv.DetailSortCol.Pid, true)
     renderDetailHdrBtn(ui, app, 3, &"S", tv.DetailSortCol.State, false)
     renderDetailHdrBtn(ui, app, 4, &"User", tv.DetailSortCol.User, false)
-    renderDetailHdrBtn(ui, app, 5, &"30s Mach%", tv.DetailSortCol.Cpu30, true)
-    renderDetailHdrBtn(ui, app, 6, &"30s Core", tv.DetailSortCol.Core30, false)
+    renderDetailHdrBtn(ui, app, 5, &(if isScrub { $"@{agoLbl}%" } else { "30s Mach%".clone() }), tv.DetailSortCol.Cpu30, true)
+    renderDetailHdrBtn(ui, app, 6, &(if isScrub { "Core" } else { "30s Core" }), tv.DetailSortCol.Core30, false)
     renderDetailHdrBtn(ui, app, 7, &"RSS", tv.DetailSortCol.Mem, true)
-    renderDetailHdrBtn(ui, app, 8, &"Disk 30s", tv.DetailSortCol.Disk30, true)
-    renderDetailHdrBtn(ui, app, 9, &"Net 30s", tv.DetailSortCol.Net30, true)
+    renderDetailHdrBtn(ui, app, 8, &(if isScrub { "Disk" } else { "Disk 30s" }), tv.DetailSortCol.Disk30, true)
+    renderDetailHdrBtn(ui, app, 9, &(if isScrub { "Net" } else { "Net 30s" }), tv.DetailSortCol.Net30, true)
     renderDetailHdrBtn(ui, app, 10, &"NI", tv.DetailSortCol.Nice, true)
     renderDetailHdrBtn(ui, app, 11, &"THR", tv.DetailSortCol.Threads, true)
     ui.endTableHeader()
 
-    let rows = tv.buildDetailRows(&app.engine, app.includeExited, app.hideKernelThreads, &app.filterText,
-                                  app.detailSortCol, app.detailSortAsc, app.detailTreeMode)
-    let totalRows = len(rows)
+    let rows = tv.buildDetailRowsAt(&app.engine, app.includeExited, app.hideKernelThreads, &app.filterText,
+                                    app.detailSortCol, app.detailSortAsc, app.detailTreeMode, app.scrubAgo)
+    let totalRows = if tooOld { 1 } else { len(rows) }
     app.detScrollId = ui.beginTableScroll(2, STYLE_BG, totalRows, 24, -1)
     let vr = ui.virtualRange(app.detScrollId, 26, 6)
     let effFirst = max(0, min(max(0, totalRows - vr.visibleCount), vr.firstRow))
@@ -3238,73 +3692,86 @@ fn renderDetailsPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let endM = min(totalRows, effFirst + vr.visibleCount + vr.overscan)
     let pal = app.pal
 
-    for rIdx in firstM..endM {
-        let row = &rows[rIdx]
-        let pKey = app.engine.procs[row.procIdx].key
-        let pPid = app.engine.procs[row.procIdx].pid
-        let pAlive = app.engine.procs[row.procIdx].alive
-        let pState = app.engine.procs[row.procIdx].state
-        let pUser = app.engine.procs[row.procIdx].user.clone()
-        let pComm = app.engine.procs[row.procIdx].comm.clone()
-        let pIsKt = app.engine.procs[row.procIdx].isKernelThread
-        let pMach = app.engine.procs[row.procIdx].machPct30
-        let pAvgC = app.engine.procs[row.procIdx].avgCores30
-        let pPeg = app.engine.procs[row.procIdx].singleCorePegged
-        let pRss = app.engine.procs[row.procIdx].rssKbNow
-        let pHasIo = app.engine.procs[row.procIdx].hasIo
-        let pDisk = app.engine.procs[row.procIdx].diskReadAvg30 + app.engine.procs[row.procIdx].diskWriteAvg30
-        let pNet = app.engine.procs[row.procIdx].netRxAvg30 + app.engine.procs[row.procIdx].netTxAvg30
-        let pNice = app.engine.procs[row.procIdx].nice
-        let pThr = app.engine.procs[row.procIdx].numThreads
-
-        let isSel = pKey == app.selectedKey
-        let stys = rowStylePair(isSel, pAlive, rIdx)
-        let rSty = stys[0]
-        let rStyR = stys[1]
-        let rid = ui.beginTableRow(pKey, arena.NF_INTERACTIVE, rSty, arena.packPad(6, 6, 2, 2), 24)
-
-        var nameSpans: []lexui.ClientSpan = []
-        if len(row.treePrefix) > 0 {
-            append(mut &nameSpans, lexui.ClientSpan{
-                text: row.treePrefix.clone(), fgRgba: pal.fgMuted, fontFlags: 0
-            })
+    if tooOld && totalRows > 0 && firstM == 0 {
+        let _oldId = ui.beginTableRow(-999995, 0, STYLE_ROW_REM, arena.packPad(6, 6, 2, 2), 24)
+        let _o0 = ui.text(1, &"Per-process history covers last 30s (-29s..now)", STYLE_ROW_REM, arena.axisFit(), arena.axisFit())
+        for ci in 1..11 {
+            let _oc = ui.text(ci + 1, &"-", STYLE_ROW_REM_R, arena.axisFit(), arena.axisFit())
         }
-        let nameCol = if !pAlive { pal.fgMuted }
-                      else if pIsKt { pal.cyan }
-                      else if isSel { pal.fgStrong }
-                      else { pal.fg }
-        append(mut &nameSpans, lexui.ClientSpan{
-            text: pComm, fgRgba: nameCol, fontFlags: if isSel { 1 } else { 0 }
-        })
-        let _c0 = ui.textSpans(1, &nameSpans, rSty, arena.axisFit(), arena.axisFit())
-        let _c1 = ui.text(2, &pPid.toStr(), rStyR, arena.axisFit(), arena.axisFit())
-
-        let stTxt = if !pAlive { "ex" } else { stateChar(pState) }
-        let stCol = if !pAlive { pal.yellow }
-                    else if pState == byte('D') || pState == byte('T') { pal.red }
-                    else if pState == byte('R') { pal.green }
-                    else { pal.fgDim }
-        let stSpans: []lexui.ClientSpan = [lexui.ClientSpan{
-            text: stTxt, fgRgba: stCol, fontFlags: if !pAlive || pState == byte('D') { 1 } else { 0 }
-        }]
-        let _c2 = ui.textSpans(3, &stSpans, rSty, arena.axisFit(), arena.axisFit())
-        let _c3 = ui.text(4, &pUser, rSty, arena.axisFit(), arena.axisFit())
-        let _c4 = ui.text(5, &$"{pMach:.1f}%", rStyR, arena.axisFit(), arena.axisFit())
-        renderCoreLoadCell(ui, 6, pAvgC, pPeg, pAlive, rSty, &pal)
-        let _c6 = ui.text(7, &tg.fmtKb(pRss), rStyR, arena.axisFit(), arena.axisFit())
-        if !pHasIo {
-            renderDimDashCell(ui, 8, rStyR, &pal)
-        } else {
-            let _c7 = ui.text(8, &tg.fmtBytesRate(pDisk), rStyR, arena.axisFit(), arena.axisFit())
-        }
-        let _c8 = ui.text(9, &tg.fmtNetBitsRate(pNet), rStyR, arena.axisFit(), arena.axisFit())
-        let _c9 = ui.text(10, &pNice.toStr(), rStyR, arena.axisFit(), arena.axisFit())
-        let _c10 = ui.text(11, &pThr.toStr(), rStyR, arena.axisFit(), arena.axisFit())
         ui.endTableRow()
+    } else {
+        for rIdx in firstM..endM {
+            let row = &rows[rIdx]
+            let p = &app.engine.procs[row.procIdx]
+            let ps = if isProcWin { ts.procSampleAtAgo(p, app.engine.numCores, app.scrubAgo) }
+                     else { ts.procSampleAtAgo(p, app.engine.numCores, -1) }
+            let pKey = p.key
+            let pPid = p.pid
+            let pAlive = if isProcWin { ps.aliveAt } else { p.alive }
+            let pState = p.state
+            let pUser = p.user.clone()
+            let pComm = p.comm.clone()
+            let pIsKt = p.isKernelThread
+            let pMach = if isProcWin { ps.machPct } else { p.machPct30 }
+            let pAvgC = if isProcWin { ps.cpuCores } else { p.avgCores30 }
+            let pPeg = if isProcWin { ps.singleCorePegged } else { p.singleCorePegged }
+            let pRss = if isProcWin { ps.rssKb } else { p.rssKbNow }
+            let pHasIo = p.hasIo
+            let pDisk = if isProcWin { ps.diskReadBps + ps.diskWriteBps } else { p.diskReadAvg30 + p.diskWriteAvg30 }
+            let pNet = if isProcWin { ps.netRxBps + ps.netTxBps } else { p.netRxAvg30 + p.netTxAvg30 }
+            let pNice = p.nice
+            let pThr = p.numThreads
+            let isLiveTick = !isProcWin || app.scrubAgo == 0
 
-        append(mut &app.rowWidgetIds, rid)
-        append(mut &app.rowPids, pPid)
-        append(mut &app.rowKeys, pKey)
+            let isSel = pKey == app.selectedKey
+            let stys = rowStylePair(isSel, pAlive, rIdx)
+            let rSty = stys[0]
+            let rStyR = stys[1]
+            let rid = ui.beginTableRow(pKey, arena.NF_INTERACTIVE, rSty, arena.packPad(6, 6, 2, 2), 24)
+
+            var nameSpans: []lexui.ClientSpan = []
+            if len(row.treePrefix) > 0 {
+                append(mut &nameSpans, lexui.ClientSpan{
+                    text: row.treePrefix.clone(), fgRgba: pal.fgMuted, fontFlags: 0
+                })
+            }
+            let nameCol = if !pAlive { pal.fgMuted }
+                          else if pIsKt { pal.cyan }
+                          else if isSel { pal.fgStrong }
+                          else { pal.fg }
+            append(mut &nameSpans, lexui.ClientSpan{
+                text: pComm, fgRgba: nameCol, fontFlags: if isSel { 1 } else { 0 }
+            })
+            let _c0 = ui.textSpans(1, &nameSpans, rSty, arena.axisFit(), arena.axisFit())
+            let _c1 = ui.text(2, &pPid.toStr(), rStyR, arena.axisFit(), arena.axisFit())
+
+            let stTxt = if !pAlive { "ex" } else if isLiveTick { stateChar(pState) } else { "•" }
+            let stCol = if !pAlive { pal.yellow }
+                        else if isLiveTick && (pState == byte('D') || pState == byte('T')) { pal.red }
+                        else if isLiveTick && pState == byte('R') { pal.green }
+                        else { pal.fgDim }
+            let stSpans: []lexui.ClientSpan = [lexui.ClientSpan{
+                text: stTxt, fgRgba: stCol, fontFlags: if !pAlive || (isLiveTick && pState == byte('D')) { 1 } else { 0 }
+            }]
+            let _c2 = ui.textSpans(3, &stSpans, rSty, arena.axisFit(), arena.axisFit())
+            let _c3 = ui.text(4, &pUser, rSty, arena.axisFit(), arena.axisFit())
+            let _c4 = ui.text(5, &$"{pMach:.1f}%", rStyR, arena.axisFit(), arena.axisFit())
+            renderCoreLoadCell(ui, 6, pAvgC, pPeg, pAlive, rSty, &pal)
+            let _c6 = ui.text(7, &tg.fmtKb(pRss), rStyR, arena.axisFit(), arena.axisFit())
+            if !pHasIo {
+                renderDimDashCell(ui, 8, rStyR, &pal)
+            } else {
+                let _c7 = ui.text(8, &tg.fmtBytesRate(pDisk), rStyR, arena.axisFit(), arena.axisFit())
+            }
+            let _c8 = ui.text(9, &tg.fmtNetBitsRate(pNet), rStyR, arena.axisFit(), arena.axisFit())
+            let _c9 = ui.text(10, &pNice.toStr(), rStyR, arena.axisFit(), arena.axisFit())
+            let _c10 = ui.text(11, &pThr.toStr(), rStyR, arena.axisFit(), arena.axisFit())
+            ui.endTableRow()
+
+            append(mut &app.rowWidgetIds, rid)
+            append(mut &app.rowPids, pPid)
+            append(mut &app.rowKeys, pKey)
+        }
     }
 
     ui.endTableScroll()
@@ -3479,6 +3946,11 @@ fn serviceSortRank(sv: &tt.ServiceEntry): int {
 
 fn renderServicesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     resetStep7WidgetIds(app)
+    let isScrub = app.scrubAgo >= 0
+    let isProcWin = isScrub && app.scrubAgo < tt.PROC_WIN
+    let tooOld = app.scrubAgo >= tt.PROC_WIN
+    let agoLbl = scrubAgoLabel(app.scrubAgo)
+    let scrubAgo = app.scrubAgo
 
     let _card = ui.beginCol(lexui.tag(&"tm-services-pane"), STYLE_CARD, arena.packPad(8, 8, 6, 6), 6,
                             arena.axisGrow(1), arena.axisGrow(1))
@@ -3496,6 +3968,9 @@ fn renderServicesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     // Toolbar
     let _tb = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFixed(26))
     let _ttl = ui.text(1, &"Services (systemd)", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+    if isScrub {
+        renderPillBadge(ui, 11, &$"@ {agoLbl}", STYLE_BADGE_YELLOW)
+    }
     app.svcFilterAllId = ui.button(2, &"All", if app.serviceScopeFilter == 0 { STYLE_BTN_ON } else { STYLE_BTN },
                                    arena.packPad(8, 8, 3, 3), arena.axisFit(), arena.axisFixed(24))
     app.svcFilterSysId = ui.button(3, &"System", if app.serviceScopeFilter == 1 { STYLE_BTN_ON } else { STYLE_BTN },
@@ -3533,9 +4008,9 @@ fn renderServicesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let _h1 = ui.text(2, &"PID", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
     let _h2 = ui.text(3, &"Description", STYLE_HDR, arena.axisFit(), arena.axisFit())
     let _h3 = ui.text(4, &"Status", STYLE_HDR, arena.axisFit(), arena.axisFit())
-    let _h4 = ui.text(5, &"30s CPU", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+    let _h4 = ui.text(5, &(if isScrub { $"CPU ({agoLbl})" } else { "30s CPU".clone() }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
     let _h5 = ui.text(6, &"Memory", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-    let _h6 = ui.text(7, &"Disk 30s", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+    let _h6 = ui.text(7, &(if isScrub { "Disk" } else { "Disk 30s" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
     let _h7 = ui.text(8, &"Enabled", STYLE_HDR, arena.axisFit(), arena.axisFit())
     ui.endTableHeader()
 
@@ -3555,12 +4030,27 @@ fn renderServicesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
         if ra > rb { return 1 }
         let sha = ts.findServiceHistory(eng, &a.scope, &a.unit)
         let shb = ts.findServiceHistory(eng, &b.scope, &b.unit)
-        let ca = if sha >= 0 { eng.serviceRings[sha].avgCores30 } else { 0.0f }
-        let cb = if shb >= 0 { eng.serviceRings[shb].avgCores30 } else { 0.0f }
+        var ca = 0.0f
+        var cb = 0.0f
+        var ma = a.memCurrentKb
+        var mb = b.memCurrentKb
+        if isProcWin {
+            if sha >= 0 {
+                let ssa = ts.serviceSampleAtAgo(&eng.serviceRings[sha], scrubAgo)
+                if ssa.valid { ca = ssa.cpuCores; ma = ssa.memKb } else { ma = 0 }
+            } else { ma = 0 }
+            if shb >= 0 {
+                let ssb = ts.serviceSampleAtAgo(&eng.serviceRings[shb], scrubAgo)
+                if ssb.valid { cb = ssb.cpuCores; mb = ssb.memKb } else { mb = 0 }
+            } else { mb = 0 }
+        } else if !tooOld {
+            ca = if sha >= 0 { eng.serviceRings[sha].avgCores30 } else { 0.0f }
+            cb = if shb >= 0 { eng.serviceRings[shb].avgCores30 } else { 0.0f }
+        }
         if ca > cb { return -1 }
         if ca < cb { return 1 }
-        if a.memCurrentKb > b.memCurrentKb { return -1 }
-        if a.memCurrentKb < b.memCurrentKb { return 1 }
+        if ma > mb { return -1 }
+        if ma < mb { return 1 }
         let nc = strings.natcmpFold(&a.unit, &b.unit)
         if nc != 0 { return nc }
         return strings.natcmpFold(&a.scope, &b.scope)
@@ -3618,17 +4108,26 @@ fn renderServicesPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
         }]
         let _c3 = ui.textSpans(4, &stSpans, rSty, arena.axisFit(), arena.axisFit())
 
-        let cpuStr = if shIdx >= 0 { $"{eng.serviceRings[shIdx].avgCores30:.2f}c" } else { "-" }
-        let _c4 = ui.text(5, &cpuStr, rStyR, arena.axisFit(), arena.axisFit())
-
-        let memStr = if sv.memCurrentKb > 0 { tg.fmtKb(sv.memCurrentKb) } else { "-" }
-        let _c5 = ui.text(6, &memStr, rStyR, arena.axisFit(), arena.axisFit())
-
-        let diskStr = if shIdx >= 0 {
-            tg.fmtBytesRate(eng.serviceRings[shIdx].ioReadAvg30 + eng.serviceRings[shIdx].ioWriteAvg30)
-        } else {
-            "-"
+        var cpuStr = "-"
+        var memStr = if !isScrub && sv.memCurrentKb > 0 { tg.fmtKb(sv.memCurrentKb) } else { "-" }
+        var diskStr = "-"
+        if tooOld {
+            memStr = "-"
+        } else if isProcWin {
+            if shIdx >= 0 {
+                let ss = ts.serviceSampleAtAgo(&eng.serviceRings[shIdx], scrubAgo)
+                if ss.valid {
+                    cpuStr = $"{ss.cpuCores:.2f}c"
+                    memStr = if ss.memKb > 0 { tg.fmtKb(ss.memKb) } else { "-" }
+                    diskStr = tg.fmtBytesRate(ss.ioReadBps + ss.ioWriteBps)
+                }
+            }
+        } else if shIdx >= 0 {
+            cpuStr = $"{eng.serviceRings[shIdx].avgCores30:.2f}c"
+            diskStr = tg.fmtBytesRate(eng.serviceRings[shIdx].ioReadAvg30 + eng.serviceRings[shIdx].ioWriteAvg30)
         }
+        let _c4 = ui.text(5, &cpuStr, rStyR, arena.axisFit(), arena.axisFit())
+        let _c5 = ui.text(6, &memStr, rStyR, arena.axisFit(), arena.axisFit())
         let _c6 = ui.text(7, &diskStr, rStyR, arena.axisFit(), arena.axisFit())
 
         let enStr = if len(sv.enabledState) > 0 { sv.enabledState.clone() } else { "-" }
@@ -3840,6 +4339,11 @@ type UserDisplayRow = record {
 
 fn renderUsersPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     resetStep7WidgetIds(app)
+    let isScrub = app.scrubAgo >= 0
+    let isProcWin = isScrub && app.scrubAgo < tt.PROC_WIN
+    let tooOld = app.scrubAgo >= tt.PROC_WIN
+    let agoLbl = scrubAgoLabel(app.scrubAgo)
+    let scrubAgo = app.scrubAgo
 
     let _card = ui.beginCol(lexui.tag(&"tm-users-pane"), STYLE_CARD, arena.packPad(8, 8, 6, 6), 6,
                             arena.axisGrow(1), arena.axisGrow(1))
@@ -3888,48 +4392,63 @@ fn renderUsersPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
         }
     }
 
-    for pi in 0..len(eng.procs) {
-        let p = &eng.procs[pi]
-        if !app.includeExited && !p.alive { continue }
-        let aIdx = match uidMap.find(&p.uid) {
-            Some(idx) { idx }
-            None { -1 }
+    if !tooOld {
+        for pi in 0..len(eng.procs) {
+            let p = &eng.procs[pi]
+            let ps = if isProcWin { ts.procSampleAtAgo(p, eng.numCores, scrubAgo) }
+                     else { ts.procSampleAtAgo(p, eng.numCores, -1) }
+            if isProcWin && !ps.valid { continue }
+            let pAlive = if isProcWin { ps.aliveAt } else { p.alive }
+            if !app.includeExited && !pAlive { continue }
+            let aIdx = match uidMap.find(&p.uid) {
+                Some(idx) { idx }
+                None { -1 }
+            }
+            var targetIdx = aIdx
+            if targetIdx < 0 {
+                targetIdx = len(aggs)
+                uidMap.put(p.uid, targetIdx)
+                append(mut &aggs, UserAggregate{
+                    uid: p.uid,
+                    user: p.user.clone(),
+                    seat: "-",
+                    tty: "-",
+                    state: "no session",
+                    sessionCount: 0,
+                    procCount: 0,
+                    machPct30: 0.0f,
+                    avgCores30: 0.0f,
+                    rssKb: 0,
+                    diskBps30: 0.0f,
+                    netBps30: 0.0f,
+                    vramKb: 0,
+                    procIndices: [],
+                    topProcIdx: -1,
+                })
+            }
+            if len(aggs[targetIdx].user) == 0 && len(p.user) > 0 {
+                aggs[targetIdx].user = p.user.clone()
+            }
+            if pAlive {
+                aggs[targetIdx].procCount += 1
+            }
+            if isProcWin {
+                aggs[targetIdx].machPct30 += ps.machPct
+                aggs[targetIdx].avgCores30 += ps.cpuCores
+                aggs[targetIdx].rssKb += ps.rssKb
+                aggs[targetIdx].diskBps30 += ps.diskReadBps + ps.diskWriteBps
+                aggs[targetIdx].netBps30 += ps.netRxBps + ps.netTxBps
+                aggs[targetIdx].vramKb += ps.vramKb
+            } else {
+                aggs[targetIdx].machPct30 += p.machPct30
+                aggs[targetIdx].avgCores30 += p.avgCores30
+                aggs[targetIdx].rssKb += p.rssKbNow
+                aggs[targetIdx].diskBps30 += p.diskReadAvg30 + p.diskWriteAvg30
+                aggs[targetIdx].netBps30 += p.netRxAvg30 + p.netTxAvg30
+                aggs[targetIdx].vramKb += p.vramKbNow
+            }
+            append(mut &aggs[targetIdx].procIndices, pi)
         }
-        var targetIdx = aIdx
-        if targetIdx < 0 {
-            targetIdx = len(aggs)
-            uidMap.put(p.uid, targetIdx)
-            append(mut &aggs, UserAggregate{
-                uid: p.uid,
-                user: p.user.clone(),
-                seat: "-",
-                tty: "-",
-                state: "no session",
-                sessionCount: 0,
-                procCount: 0,
-                machPct30: 0.0f,
-                avgCores30: 0.0f,
-                rssKb: 0,
-                diskBps30: 0.0f,
-                netBps30: 0.0f,
-                vramKb: 0,
-                procIndices: [],
-                topProcIdx: -1,
-            })
-        }
-        if len(aggs[targetIdx].user) == 0 && len(p.user) > 0 {
-            aggs[targetIdx].user = p.user.clone()
-        }
-        if p.alive {
-            aggs[targetIdx].procCount += 1
-        }
-        aggs[targetIdx].machPct30 += p.machPct30
-        aggs[targetIdx].avgCores30 += p.avgCores30
-        aggs[targetIdx].rssKb += p.rssKbNow
-        aggs[targetIdx].diskBps30 += p.diskReadAvg30 + p.diskWriteAvg30
-        aggs[targetIdx].netBps30 += p.netRxAvg30 + p.netTxAvg30
-        aggs[targetIdx].vramKb += p.vramKbNow
-        append(mut &aggs[targetIdx].procIndices, pi)
     }
 
     // Sort each user's processes & filter
@@ -3938,10 +4457,22 @@ fn renderUsersPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
         collections.sortBy(mut &aggs[ai].procIndices, fn(pa: &int, pb: &int): int {
             let a = &eng.procs[pa]
             let b = &eng.procs[pb]
-            if a.avgCores30 > b.avgCores30 { return -1 }
-            if a.avgCores30 < b.avgCores30 { return 1 }
-            if a.rssKbNow > b.rssKbNow { return -1 }
-            if a.rssKbNow < b.rssKbNow { return 1 }
+            var ac = a.avgCores30
+            var bc = b.avgCores30
+            var ar = a.rssKbNow
+            var br = b.rssKbNow
+            if isProcWin {
+                let psa = ts.procSampleAtAgo(a, eng.numCores, scrubAgo)
+                let psb = ts.procSampleAtAgo(b, eng.numCores, scrubAgo)
+                ac = psa.cpuCores
+                bc = psb.cpuCores
+                ar = psa.rssKb
+                br = psb.rssKb
+            }
+            if ac > bc { return -1 }
+            if ac < bc { return 1 }
+            if ar > br { return -1 }
+            if ar < br { return 1 }
             if a.pid < b.pid { return -1 }
             if a.pid > b.pid { return 1 }
             return 0
@@ -3995,6 +4526,9 @@ fn renderUsersPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let _ttl = ui.text(1, &"Users & Sessions", STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
     let badgeTxt = $"{len(visibleAggs)} users · {len(eng.latest.users)} sessions"
     renderPillBadge(ui, 2, &badgeTxt, STYLE_BADGE_ACCENT)
+    if isScrub {
+        renderPillBadge(ui, 4, &$"@ {agoLbl}", STYLE_BADGE_YELLOW)
+    }
     let _sp = ui.spacer(3, arena.axisGrow(1), arena.axisFixed(1))
     ui.endBox()
 
@@ -4016,11 +4550,11 @@ fn renderUsersPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let _h0 = ui.text(1, &"User / Process", STYLE_HDR, arena.axisFit(), arena.axisFit())
     let _h1 = ui.text(2, &"Session / PID", STYLE_HDR, arena.axisFit(), arena.axisFit())
     let _h2 = ui.text(3, &"Procs", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-    let _h3 = ui.text(4, &"30s Mach%", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-    let _h4 = ui.text(5, &"30s Core Load", STYLE_HDR, arena.axisFit(), arena.axisFit())
+    let _h3 = ui.text(4, &(if isScrub { $"@{agoLbl}%" } else { "30s Mach%".clone() }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+    let _h4 = ui.text(5, &(if isScrub { "Core Load" } else { "30s Core Load" }), STYLE_HDR, arena.axisFit(), arena.axisFit())
     let _h5 = ui.text(6, &"RSS", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-    let _h6 = ui.text(7, &"Disk 30s", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
-    let _h7 = ui.text(8, &"Net 30s", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+    let _h6 = ui.text(7, &(if isScrub { "Disk" } else { "Disk 30s" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
+    let _h7 = ui.text(8, &(if isScrub { "Net" } else { "Net 30s" }), STYLE_HDR_R, arena.axisFit(), arena.axisFit())
     let _h8 = ui.text(9, &"VRAM", STYLE_HDR_R, arena.axisFit(), arena.axisFit())
     ui.endTableHeader()
 
@@ -4110,8 +4644,20 @@ fn renderUsersPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
             }
         } else {
             let p = &eng.procs[row.procIdx]
+            let ps = if isProcWin { ts.procSampleAtAgo(p, eng.numCores, scrubAgo) }
+                     else { ts.procSampleAtAgo(p, eng.numCores, -1) }
+            let pAlive = if isProcWin { ps.aliveAt } else { p.alive }
+            let pMach = if isProcWin { ps.machPct } else { p.machPct30 }
+            let pAvgC = if isProcWin { ps.cpuCores } else { p.avgCores30 }
+            let pPeg = if isProcWin { ps.singleCorePegged } else { p.singleCorePegged }
+            let pRss = if isProcWin { ps.rssKb } else { p.rssKbNow }
+            let pDisk = if isProcWin { ps.diskReadBps + ps.diskWriteBps } else { p.diskReadAvg30 + p.diskWriteAvg30 }
+            let pNet = if isProcWin { ps.netRxBps + ps.netTxBps } else { p.netRxAvg30 + p.netTxAvg30 }
+            let pVram = if isProcWin { ps.vramKb } else { p.vramKbNow }
+            let isLiveTick = !isProcWin || scrubAgo == 0
+
             let isSel = (len(app.selectedServiceUnit) == 0 && p.key == app.selectedKey)
-            let stys = rowStylePair(isSel, p.alive, rIdx)
+            let stys = rowStylePair(isSel, pAlive, rIdx)
             let rSty = stys[0]
             let rStyR = stys[1]
             let domKey = hashStrNegKey(&("uproc:" + row.uid.toStr() + ":" + p.key.toStr()))
@@ -4123,23 +4669,24 @@ fn renderUsersPane(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
                 lexui.ClientSpan{text: conn, fgRgba: pal.fgMuted, fontFlags: 0},
                 lexui.ClientSpan{
                     text: p.comm.clone(),
-                    fgRgba: if !p.alive { pal.fgMuted } else if isSel { pal.fgStrong } else { pal.fg },
+                    fgRgba: if !pAlive { pal.fgMuted } else if isSel { pal.fgStrong } else { pal.fg },
                     fontFlags: if isSel { 1 } else { 0 },
                 },
             ]
             let _c0 = ui.textSpans(1, &pSpans, rSty, arena.axisFit(), arena.axisFit())
             let _c1 = ui.text(2, &$"PID {p.pid}", rSty, arena.axisFit(), arena.axisFit())
-            let _c2 = ui.text(3, &stateChar(p.state), rStyR, arena.axisFit(), arena.axisFit())
-            let _c3 = ui.text(4, &$"{p.machPct30:.1f}%", rStyR, arena.axisFit(), arena.axisFit())
-            renderCoreLoadCell(ui, 5, p.avgCores30, p.singleCorePegged, p.alive, rSty, &pal)
-            let _c5 = ui.text(6, &tg.fmtKb(p.rssKbNow), rStyR, arena.axisFit(), arena.axisFit())
+            let stTxt = if !pAlive { "ex" } else if isLiveTick { stateChar(p.state) } else { "•" }
+            let _c2 = ui.text(3, &stTxt, rStyR, arena.axisFit(), arena.axisFit())
+            let _c3 = ui.text(4, &$"{pMach:.1f}%", rStyR, arena.axisFit(), arena.axisFit())
+            renderCoreLoadCell(ui, 5, pAvgC, pPeg, pAlive, rSty, &pal)
+            let _c5 = ui.text(6, &tg.fmtKb(pRss), rStyR, arena.axisFit(), arena.axisFit())
             if !p.hasIo {
                 renderDimDashCell(ui, 7, rStyR, &pal)
             } else {
-                let _c6 = ui.text(7, &tg.fmtBytesRate(p.diskReadAvg30 + p.diskWriteAvg30), rStyR, arena.axisFit(), arena.axisFit())
+                let _c6 = ui.text(7, &tg.fmtBytesRate(pDisk), rStyR, arena.axisFit(), arena.axisFit())
             }
-            let _c7 = ui.text(8, &tg.fmtNetBitsRate(p.netRxAvg30 + p.netTxAvg30), rStyR, arena.axisFit(), arena.axisFit())
-            let _c8 = ui.text(9, &tg.fmtKb(p.vramKbNow), rStyR, arena.axisFit(), arena.axisFit())
+            let _c7 = ui.text(8, &tg.fmtNetBitsRate(pNet), rStyR, arena.axisFit(), arena.axisFit())
+            let _c8 = ui.text(9, &tg.fmtKb(pVram), rStyR, arena.axisFit(), arena.axisFit())
             ui.endTableRow()
 
             append(mut &app.userRowIds, rid)
@@ -4222,7 +4769,7 @@ fn renderViewPlaceholder(ui: mut &lexui.Ui, app: &TaskmanApp) {
 }
 
 fn renderDrawerMiniGraph(ui: mut &lexui.Ui, callTag: int, dotCol: u32, pal: &TaskmanPalette,
-                         title: &str, valStr: &str, subStr: &str, cmds: &[byte]) {
+                         title: &str, valStr: &str, subStr: &str, cmds: &[byte]): u32 {
     let _box = ui.beginCol(callTag, STYLE_CARD, arena.packPad(6, 6, 4, 4), 2,
                            arena.axisGrow(1), arena.axisFixed(86))
     let _top = ui.beginRow(1, STYLE_TEXT, u32(0), 4, arena.axisGrow(1), arena.axisFit())
@@ -4235,143 +4782,238 @@ fn renderDrawerMiniGraph(ui: mut &lexui.Ui, callTag: int, dotCol: u32, pal: &Tas
     let _v = ui.text(3, valStr, STYLE_TEXT_SM_STRONG, arena.axisFit(), arena.axisFit())
     ui.endBox()
 
-    let _cv = ui.canvas(2, STYLE_CANVAS, arena.axisGrow(1), arena.axisFixed(46),
-                        arena.CF_SCALE_TO_BOX, 160.0f, 46.0f, cmds)
+    let cvFlags = arena.CF_SCALE_TO_BOX | arena.CF_CROSSHAIR_X | arena.CF_REPORT_HOVER
+    let cvId = ui.canvas(2, STYLE_CANVAS, arena.axisGrow(1), arena.axisFixed(46),
+                         cvFlags, 160.0f, 46.0f, cmds)
     let _s = ui.text(3, subStr, STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
     ui.endBox()
+    return cvId
 }
 
 fn renderServiceDrawer(ui: mut &lexui.Ui, app: mut &TaskmanApp): bool {
-    let eng = &app.engine
-    let svIdx = findServiceEntryIdx(&eng.latest, &app.selectedServiceScope, &app.selectedServiceUnit)
-    let shIdx = ts.findServiceHistory(eng, &app.selectedServiceScope, &app.selectedServiceUnit)
-    if svIdx < 0 && shIdx < 0 { return false }
+    var dCvIds: []u32 = []
+    var dLens: []int = []
+    var ok = true
+    let scrubAgo = app.scrubAgo
+    let isScrub = scrubAgo >= 0
+    let isProcWin = isScrub && scrubAgo < tt.PROC_WIN
+    let agoLbl = scrubAgoLabel(scrubAgo)
 
-    app.drawerInspectBtnId = u32(0)
-    app.drawerEffBtnId = u32(0)
-    app.drawerKillBtnId = u32(0)
-
-    let pal = &app.pal
-    let mainPid = if svIdx >= 0 { eng.latest.services[svIdx].mainPid } else { eng.serviceRings[shIdx].mainPid }
-    let cgPath = if svIdx >= 0 { eng.latest.services[svIdx].cgroupPath.clone() } else { eng.serviceRings[shIdx].cgroupPath.clone() }
-    let actSt = if svIdx >= 0 { eng.latest.services[svIdx].activeState.clone() } else { "active" }
-    let subSt = if svIdx >= 0 { eng.latest.services[svIdx].subState.clone() } else { "running" }
-    let procIdx = if mainPid > 0 { ts.findProcByPid(eng, mainPid) } else { -1 }
-
-    let _dr = ui.beginCol(lexui.tag(&"tm-drawer"), STYLE_DRAWER, arena.packPad(8, 8, 5, 5), 4,
-                          arena.axisGrow(1), arena.axisFixed(122))
-
-    let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFixed(22))
-    renderPillBadge(ui, 11, &"SERVICE · cgroup v2", STYLE_BADGE_GREEN)
-    let _name = ui.text(1, &app.selectedServiceUnit, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
-    let pidStr = if mainPid > 0 { mainPid.toStr() } else { "-" }
-    let cgLabel = if len(cgPath) > 0 { cgPath } else { "-" }
-    let meta = $"scope:{app.selectedServiceScope}  ·  PID {pidStr}  ·  {actSt}/{subSt}  ·  {cgLabel}"
-    let _meta = ui.text(2, &meta, STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
-    if actSt == "failed" || subSt == "failed" {
-        renderPillBadge(ui, 3, &"failed", STYLE_BADGE_RED)
-    } else if subSt == "running" {
-        renderPillBadge(ui, 4, &"running", STYLE_BADGE_GREEN)
-    }
-    app.drawerSvcLogsBtnId = ui.button(6, &"Logs", STYLE_BTN, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    app.drawerSvcStartBtnId = ui.button(7, &"Start", STYLE_BTN, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    app.drawerSvcStopBtnId = ui.button(8, &"Stop", STYLE_BTN_DANGER_SOFT, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    app.drawerSvcRestartBtnId = ui.button(9, &"Restart", STYLE_BTN, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    app.drawerCloseBtnId = ui.button(10, &iconStr(icons.CLOSE), STYLE_BTN, arena.packPad(6, 6, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    ui.endBox()
-
-    let _graphs = ui.beginRow(2, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFit())
-    let emptyS2: []float = []
-    let zeroSeries: []float = [0.0f, 0.0f]
-
-    if shIdx >= 0 {
-        let sh = &eng.serviceRings[shIdx]
-        // 1. CPU (30s) from cgroup cpu.stat
-        let cpuS = ts.chronologicalRing(&sh.cpuCores, sh.ringHead, sh.ringCount, tt.PROC_WIN)
-        let machPct = if eng.numCores > 0 { (sh.avgCores30 / float(eng.numCores)) * 100.0f } else { sh.avgCores30 * 100.0f }
-        let cpuMax = max(1.0f, maxSeries1(&cpuS, 1.0f) * 1.15f)
-        let cpuCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &cpuS, cpuMax, pal.accent, 52,
-                                            pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                            &$"{cpuMax:.1f}c", &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 1, pal.accent, pal, &"CPU (30s)", &$"{sh.avgCores30:.2f}c ({machPct:.1f}%)",
-                              &"cgroup cpu.stat", &cpuCmds)
-
-        // 2. Memory (30s) from cgroup memory.current
-        let memS = ts.chronologicalRing(&sh.memKb, sh.ringHead, sh.ringCount, tt.PROC_WIN)
-        let memMax = max(1024.0f, maxSeries1(&memS, 1024.0f) * 1.15f)
-        let memCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &memS, memMax, pal.mauve, 52,
-                                            pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                            &tg.fmtKb(int(memMax)), &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 2, pal.mauve, pal, &"Memory (30s)", &tg.fmtKb(sh.memKbNow),
-                              &"cgroup memory.current", &memCmds)
-
-        // 3. Disk R/W (30s) from cgroup io.stat (works for root services!)
-        let drS = ts.chronologicalRing(&sh.ioReadBps, sh.ringHead, sh.ringCount, tt.PROC_WIN)
-        let dwS = ts.chronologicalRing(&sh.ioWriteBps, sh.ringHead, sh.ringCount, tt.PROC_WIN)
-        let diskMax = maxSeries2(&drS, &dwS, 4096.0f) * 1.1f
-        let diskCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &drS, diskMax, pal.green, 48,
-                                             pal.gridCol, &dwS, pal.yellow, 0.0f, u32(0),
-                                             &tg.fmtBytesRate(diskMax), &"", pal.fgDim)
-        let diskSub = $"cgroup io.stat · R {tg.fmtBytesRate(sh.ioReadAvg30)} · W {tg.fmtBytesRate(sh.ioWriteAvg30)}"
-        renderDrawerMiniGraph(ui, 3, pal.green, pal, &"Disk R/W (30s)", &tg.fmtBytesRate(sh.ioReadAvg30 + sh.ioWriteAvg30),
-                              &diskSub, &diskCmds)
-    } else {
-        let zCmds1 = tg.buildMiniGraphCmds(160.0f, 46.0f, &zeroSeries, 1.0f, pal.accent, 32,
-                                           pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                           &"1.0c", &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 1, pal.accent, pal, &"CPU (30s)", &"0.00c", &"cgroup cpu.stat", &zCmds1)
-        let zCmds2 = tg.buildMiniGraphCmds(160.0f, 46.0f, &zeroSeries, 1024.0f, pal.mauve, 32,
-                                           pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                           &"1.0 MB", &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 2, pal.mauve, pal, &"Memory (30s)", &"0 KB", &"cgroup memory.current", &zCmds2)
-        let zCmds3 = tg.buildMiniGraphCmds(160.0f, 46.0f, &zeroSeries, 4096.0f, pal.green, 32,
-                                           pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                           &"4.0 KB/s", &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 3, pal.green, pal, &"Disk R/W (30s)", &"0 B/s", &"cgroup io.stat", &zCmds3)
-    }
-
-    // 4. Network & 5. GPU/Ctx from mainPid if running
-    if procIdx >= 0 {
-        let p = &eng.procs[procIdx]
-        let nrS = ts.chronologicalRing(&p.netRxBps, p.ringHead, p.ringCount, tt.PROC_WIN)
-        let ntS = ts.chronologicalRing(&p.netTxBps, p.ringHead, p.ringCount, tt.PROC_WIN)
-        let netMax = maxSeries2(&nrS, &ntS, 1024.0f) * 1.1f
-        let netCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &nrS, netMax, pal.cyan, 48,
-                                            pal.gridCol, &ntS, pal.mauve, 0.0f, u32(0),
-                                            &tg.fmtNetBitsRate(netMax), &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 4, pal.cyan, pal, &"Network (30s)", &tg.fmtNetBitsRate(p.netRxAvg30 + p.netTxAvg30),
-                              &$"{p.tcpConns} TCP · {p.udpConns} UDP", &netCmds)
-
-        if p.vramPeakKb30 > 0 || p.gpuPctAvg30 > 0.0f {
-            let vrS = ts.chronologicalRing(&p.vramKb, p.ringHead, p.ringCount, tt.PROC_WIN)
-            let vrMax = max(1024.0f, maxSeries1(&vrS, 1024.0f) * 1.15f)
-            let vrCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &vrS, vrMax, pal.yellow, 52,
-                                               pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                               &tg.fmtKb(int(vrMax)), &"", pal.fgDim)
-            renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &"GPU (30s)", &tg.fmtKb(p.vramKbNow),
-                                  &$"busy {p.gpuPctAvg30:.1f}% · peak {tg.fmtKb(p.vramPeakKb30)}", &vrCmds)
+    {
+        let eng = &app.engine
+        let svIdx = findServiceEntryIdx(&eng.latest, &app.selectedServiceScope, &app.selectedServiceUnit)
+        let shIdx = ts.findServiceHistory(eng, &app.selectedServiceScope, &app.selectedServiceUnit)
+        if svIdx < 0 && shIdx < 0 {
+            ok = false
         } else {
-            let cxS = ts.chronologicalRing(&p.ctxtPerSec, p.ringHead, p.ringCount, tt.PROC_WIN)
-            let cxMax = max(10.0f, maxSeries1(&cxS, 10.0f) * 1.15f)
-            let cxCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &cxS, cxMax, pal.yellow, 52,
-                                               pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                               &$"{int(cxMax)}/s", &"", pal.fgDim)
-            renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &"Ctx Sw (30s)", &$"{int(p.ctxtAvg30)}/s",
-                                  &$"avg {int(p.ctxtAvg30)} ctx/s", &cxCmds)
-        }
-    } else {
-        let zNet = tg.buildMiniGraphCmds(160.0f, 46.0f, &zeroSeries, 1024.0f, pal.cyan, 32,
-                                         pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                         &"8.2 Kbps", &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 4, pal.cyan, pal, &"Network (30s)", &"0 bps", &"no main PID", &zNet)
-        let zCtx = tg.buildMiniGraphCmds(160.0f, 46.0f, &zeroSeries, 10.0f, pal.yellow, 32,
-                                         pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                         &"10/s", &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &"Ctx Sw (30s)", &"0/s", &"cgroup service", &zCtx)
-    }
+            app.drawerInspectBtnId = u32(0)
+            app.drawerEffBtnId = u32(0)
+            app.drawerKillBtnId = u32(0)
 
-    ui.endBox()
-    ui.endBox()
+            let pal = &app.pal
+            let mainPid = if svIdx >= 0 { eng.latest.services[svIdx].mainPid } else { eng.serviceRings[shIdx].mainPid }
+            let cgPath = if svIdx >= 0 { eng.latest.services[svIdx].cgroupPath.clone() } else { eng.serviceRings[shIdx].cgroupPath.clone() }
+            let actSt = if svIdx >= 0 { eng.latest.services[svIdx].activeState.clone() } else { "active" }
+            let subSt = if svIdx >= 0 { eng.latest.services[svIdx].subState.clone() } else { "running" }
+            let procIdx = if mainPid > 0 { ts.findProcByPid(eng, mainPid) } else { -1 }
+
+            let _dr = ui.beginCol(lexui.tag(&"tm-drawer"), STYLE_DRAWER, arena.packPad(8, 8, 5, 5), 4,
+                                  arena.axisGrow(1), arena.axisFixed(122))
+
+            let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFixed(22))
+            renderPillBadge(ui, 11, &"SERVICE · cgroup v2", STYLE_BADGE_GREEN)
+            let _name = ui.text(1, &app.selectedServiceUnit, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+            let pidStr = if mainPid > 0 { mainPid.toStr() } else { "-" }
+            let cgLabel = if len(cgPath) > 0 { cgPath } else { "-" }
+            let meta = $"scope:{app.selectedServiceScope}  ·  PID {pidStr}  ·  {actSt}/{subSt}  ·  {cgLabel}"
+            let _meta = ui.text(2, &meta, STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
+            if isScrub {
+                renderPillBadge(ui, 12, &$"@ {agoLbl}", STYLE_BADGE_YELLOW)
+            }
+            if actSt == "failed" || subSt == "failed" {
+                renderPillBadge(ui, 3, &"failed", STYLE_BADGE_RED)
+            } else if subSt == "running" {
+                renderPillBadge(ui, 4, &"running", STYLE_BADGE_GREEN)
+            }
+            app.drawerSvcLogsBtnId = ui.button(6, &"Logs", STYLE_BTN, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+            app.drawerSvcStartBtnId = ui.button(7, &"Start", STYLE_BTN, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+            app.drawerSvcStopBtnId = ui.button(8, &"Stop", STYLE_BTN_DANGER_SOFT, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+            app.drawerSvcRestartBtnId = ui.button(9, &"Restart", STYLE_BTN, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+            app.drawerCloseBtnId = ui.button(10, &iconStr(icons.CLOSE), STYLE_BTN, arena.packPad(6, 6, 2, 2), arena.axisFit(), arena.axisFixed(22))
+            ui.endBox()
+
+            let _graphs = ui.beginRow(2, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFit())
+            let emptyS2: []float = []
+            let zeroSeries: []float = [0.0f, 0.0f]
+
+            if shIdx >= 0 {
+                let sh = &eng.serviceRings[shIdx]
+                let ss = if isProcWin { ts.serviceSampleAtAgo(sh, scrubAgo) }
+                         else { ts.serviceSampleAtAgo(sh, -1) }
+                let useSvPt = isProcWin && ss.valid
+
+                // 1. CPU (30s) from cgroup cpu.stat
+                let cpuS = ts.chronologicalRing(&sh.cpuCores, sh.ringHead, sh.ringCount, tt.PROC_WIN)
+                let cpuCoresVal = if useSvPt { ss.cpuCores } else { sh.avgCores30 }
+                let machPct = if eng.numCores > 0 { (cpuCoresVal / float(eng.numCores)) * 100.0f } else { cpuCoresVal * 100.0f }
+                let cpuMax = max(1.0f, maxSeries1(&cpuS, 1.0f) * 1.15f)
+                let cpuSIdx = scrubIndexForSeries(scrubAgo, len(cpuS), true)
+                let cpuSLbl = drawerScrubLabel(scrubAgo, cpuSIdx)
+                let cpuCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &cpuS, cpuMax, pal.accent, 52,
+                                                         pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                         &$"{cpuMax:.1f}c", &"", pal.fgDim,
+                                                         cpuSIdx, scrubMarkerColor(pal, pal.accent), &cpuSLbl)
+                let cpuTitle = if isScrub { $"CPU (@ {agoLbl})" } else { "CPU (30s)".clone() }
+                let cpuVal = if isScrub && !useSvPt { "-" } else { $"{cpuCoresVal:.2f}c ({machPct:.1f}%)" }
+                let cpuSub = if useSvPt { $"@ {agoLbl} · cgroup cpu.stat" }
+                             else if isScrub { $"@ {agoLbl} · >30s window" }
+                             else { "cgroup cpu.stat".clone() }
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 1, pal.accent, pal, &cpuTitle, &cpuVal, &cpuSub, &cpuCmds))
+                append(mut &dLens, len(cpuS))
+
+                // 2. Memory (30s) from cgroup memory.current
+                let memS = ts.chronologicalRing(&sh.memKb, sh.ringHead, sh.ringCount, tt.PROC_WIN)
+                let memMax = max(1024.0f, maxSeries1(&memS, 1024.0f) * 1.15f)
+                let memSIdx = scrubIndexForSeries(scrubAgo, len(memS), true)
+                let memSLbl = drawerScrubLabel(scrubAgo, memSIdx)
+                let memCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &memS, memMax, pal.mauve, 52,
+                                                         pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                         &tg.fmtKb(int(memMax)), &"", pal.fgDim,
+                                                         memSIdx, scrubMarkerColor(pal, pal.mauve), &memSLbl)
+                let memTitle = if isScrub { $"Memory (@ {agoLbl})" } else { "Memory (30s)".clone() }
+                let memVal = if useSvPt { tg.fmtKb(ss.memKb) } else if isScrub { "-" } else { tg.fmtKb(sh.memKbNow) }
+                let memSub = if useSvPt { $"@ {agoLbl} · cgroup memory.current" }
+                             else if isScrub { $"@ {agoLbl} · >30s window" }
+                             else { "cgroup memory.current".clone() }
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 2, pal.mauve, pal, &memTitle, &memVal, &memSub, &memCmds))
+                append(mut &dLens, len(memS))
+
+                // 3. Disk R/W (30s) from cgroup io.stat (works for root services!)
+                let drS = ts.chronologicalRing(&sh.ioReadBps, sh.ringHead, sh.ringCount, tt.PROC_WIN)
+                let dwS = ts.chronologicalRing(&sh.ioWriteBps, sh.ringHead, sh.ringCount, tt.PROC_WIN)
+                let diskMax = maxSeries2(&drS, &dwS, 4096.0f) * 1.1f
+                let dSIdx = scrubIndexForSeries(scrubAgo, len(drS), true)
+                let dSLbl = drawerScrubLabel(scrubAgo, dSIdx)
+                let diskCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &drS, diskMax, pal.green, 48,
+                                                          pal.gridCol, &dwS, pal.yellow, 0.0f, u32(0),
+                                                          &tg.fmtBytesRate(diskMax), &"", pal.fgDim,
+                                                          dSIdx, scrubMarkerColor(pal, pal.green), &dSLbl)
+                let diskTitle = if isScrub { $"Disk R/W (@ {agoLbl})" } else { "Disk R/W (30s)".clone() }
+                let diskVal = if useSvPt { tg.fmtBytesRate(ss.ioReadBps + ss.ioWriteBps) }
+                              else if isScrub { "-" }
+                              else { tg.fmtBytesRate(sh.ioReadAvg30 + sh.ioWriteAvg30) }
+                let diskSub = if useSvPt { $"@ {agoLbl} · R {tg.fmtBytesRate(ss.ioReadBps)} · W {tg.fmtBytesRate(ss.ioWriteBps)}" }
+                              else if isScrub { $"@ {agoLbl} · >30s window" }
+                              else { $"cgroup io.stat · R {tg.fmtBytesRate(sh.ioReadAvg30)} · W {tg.fmtBytesRate(sh.ioWriteAvg30)}" }
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 3, pal.green, pal, &diskTitle, &diskVal, &diskSub, &diskCmds))
+                append(mut &dLens, len(drS))
+            } else {
+                let zIdx = scrubIndexForSeries(scrubAgo, len(zeroSeries), true)
+                let zLbl = drawerScrubLabel(scrubAgo, zIdx)
+                let zCmds1 = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &zeroSeries, 1.0f, pal.accent, 32,
+                                                        pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                        &"1.0c", &"", pal.fgDim,
+                                                        zIdx, scrubMarkerColor(pal, pal.accent), &zLbl)
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 1, pal.accent, pal, &"CPU (30s)", &"0.00c", &"cgroup cpu.stat", &zCmds1))
+                append(mut &dLens, len(zeroSeries))
+                let zCmds2 = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &zeroSeries, 1024.0f, pal.mauve, 32,
+                                                        pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                        &"1.0 MB", &"", pal.fgDim,
+                                                        zIdx, scrubMarkerColor(pal, pal.mauve), &zLbl)
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 2, pal.mauve, pal, &"Memory (30s)", &"0 KB", &"cgroup memory.current", &zCmds2))
+                append(mut &dLens, len(zeroSeries))
+                let zCmds3 = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &zeroSeries, 4096.0f, pal.green, 32,
+                                                        pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                        &"4.0 KB/s", &"", pal.fgDim,
+                                                        zIdx, scrubMarkerColor(pal, pal.green), &zLbl)
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 3, pal.green, pal, &"Disk R/W (30s)", &"0 B/s", &"cgroup io.stat", &zCmds3))
+                append(mut &dLens, len(zeroSeries))
+            }
+
+            // 4. Network & 5. GPU/Ctx from mainPid if running
+            if procIdx >= 0 {
+                let p = &eng.procs[procIdx]
+                let ps = if isProcWin { ts.procSampleAtAgo(p, eng.numCores, scrubAgo) }
+                         else { ts.procSampleAtAgo(p, eng.numCores, -1) }
+                let usePt = isProcWin && ps.valid
+
+                let nrS = ts.chronologicalRing(&p.netRxBps, p.ringHead, p.ringCount, tt.PROC_WIN)
+                let ntS = ts.chronologicalRing(&p.netTxBps, p.ringHead, p.ringCount, tt.PROC_WIN)
+                let netMax = maxSeries2(&nrS, &ntS, 1024.0f) * 1.1f
+                let nSIdx = scrubIndexForSeries(scrubAgo, len(nrS), true)
+                let nSLbl = drawerScrubLabel(scrubAgo, nSIdx)
+                let netCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &nrS, netMax, pal.cyan, 48,
+                                                         pal.gridCol, &ntS, pal.mauve, 0.0f, u32(0),
+                                                         &tg.fmtNetBitsRate(netMax), &"", pal.fgDim,
+                                                         nSIdx, scrubMarkerColor(pal, pal.cyan), &nSLbl)
+                let netTitle = if isScrub { $"Network (@ {agoLbl})" } else { "Network (30s)".clone() }
+                let netVal = if usePt { tg.fmtNetBitsRate(ps.netRxBps + ps.netTxBps) }
+                             else if isScrub { "-" }
+                             else { tg.fmtNetBitsRate(p.netRxAvg30 + p.netTxAvg30) }
+                let netSub = if usePt { $"@ {agoLbl} · Rx {tg.fmtNetBitsRate(ps.netRxBps)} · Tx {tg.fmtNetBitsRate(ps.netTxBps)}" }
+                             else if isScrub { $"@ {agoLbl} · >30s window" }
+                             else { $"{p.tcpConns} TCP · {p.udpConns} UDP" }
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 4, pal.cyan, pal, &netTitle, &netVal, &netSub, &netCmds))
+                append(mut &dLens, len(nrS))
+
+                if p.vramPeakKb30 > 0 || p.gpuPctAvg30 > 0.0f {
+                    let vrS = ts.chronologicalRing(&p.vramKb, p.ringHead, p.ringCount, tt.PROC_WIN)
+                    let vrMax = max(1024.0f, maxSeries1(&vrS, 1024.0f) * 1.15f)
+                    let vSIdx = scrubIndexForSeries(scrubAgo, len(vrS), true)
+                    let vSLbl = drawerScrubLabel(scrubAgo, vSIdx)
+                    let vrCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &vrS, vrMax, pal.yellow, 52,
+                                                            pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                            &tg.fmtKb(int(vrMax)), &"", pal.fgDim,
+                                                            vSIdx, scrubMarkerColor(pal, pal.yellow), &vSLbl)
+                    let vrTitle = if isScrub { $"GPU (@ {agoLbl})" } else { "GPU (30s)".clone() }
+                    let vrVal = if usePt { tg.fmtKb(ps.vramKb) } else if isScrub { "-" } else { tg.fmtKb(p.vramKbNow) }
+                    let vrSub = if usePt { $"@ {agoLbl} · busy {ps.gpuPct:.1f}%" }
+                                else if isScrub { $"@ {agoLbl} · >30s window" }
+                                else { $"busy {p.gpuPctAvg30:.1f}% · peak {tg.fmtKb(p.vramPeakKb30)}" }
+                    append(mut &dCvIds, renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &vrTitle, &vrVal, &vrSub, &vrCmds))
+                    append(mut &dLens, len(vrS))
+                } else {
+                    let cxS = ts.chronologicalRing(&p.ctxtPerSec, p.ringHead, p.ringCount, tt.PROC_WIN)
+                    let cxMax = max(10.0f, maxSeries1(&cxS, 10.0f) * 1.15f)
+                    let cSIdx = scrubIndexForSeries(scrubAgo, len(cxS), true)
+                    let cSLbl = drawerScrubLabel(scrubAgo, cSIdx)
+                    let cxCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &cxS, cxMax, pal.yellow, 52,
+                                                            pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                            &$"{int(cxMax)}/s", &"", pal.fgDim,
+                                                            cSIdx, scrubMarkerColor(pal, pal.yellow), &cSLbl)
+                    let cxTitle = if isScrub { $"Ctx Sw (@ {agoLbl})" } else { "Ctx Sw (30s)".clone() }
+                    let cxVal = if usePt { $"{int(ps.ctxtPerSec)}/s" } else if isScrub { "-" } else { $"{int(p.ctxtAvg30)}/s" }
+                    let cxSub = if usePt { $"@ {agoLbl} · {int(ps.ctxtPerSec)} ctx/s" }
+                                else if isScrub { $"@ {agoLbl} · >30s window" }
+                                else { $"avg {int(p.ctxtAvg30)} ctx/s" }
+                    append(mut &dCvIds, renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &cxTitle, &cxVal, &cxSub, &cxCmds))
+                    append(mut &dLens, len(cxS))
+                }
+            } else {
+                let zIdx = scrubIndexForSeries(scrubAgo, len(zeroSeries), true)
+                let zLbl = drawerScrubLabel(scrubAgo, zIdx)
+                let zNet = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &zeroSeries, 1024.0f, pal.cyan, 32,
+                                                      pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                      &"8.2 Kbps", &"", pal.fgDim,
+                                                      zIdx, scrubMarkerColor(pal, pal.cyan), &zLbl)
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 4, pal.cyan, pal, &"Network (30s)", &"0 bps", &"no main PID", &zNet))
+                append(mut &dLens, len(zeroSeries))
+                let zCtx = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &zeroSeries, 10.0f, pal.yellow, 32,
+                                                      pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                      &"10/s", &"", pal.fgDim,
+                                                      zIdx, scrubMarkerColor(pal, pal.yellow), &zLbl)
+                append(mut &dCvIds, renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &"Ctx Sw (30s)", &"0/s", &"cgroup service", &zCtx))
+                append(mut &dLens, len(zeroSeries))
+            }
+
+            ui.endBox()
+            ui.endBox()
+        }
+    }
+    if !ok { return false }
+    for i in 0..len(dCvIds) {
+        registerScrubGraph(app, dCvIds[i], dLens[i])
+    }
     return true
 }
 
@@ -4400,96 +5042,171 @@ fn renderSelectedDrawer(ui: mut &lexui.Ui, app: mut &TaskmanApp) {
     let idx = findProcIdxByKey(&app.engine, app.selectedKey)
     if idx < 0 { return }
 
-    let p = &app.engine.procs[idx]
-    let pal = &app.pal
+    var dCvIds: []u32 = []
+    var dLens: []int = []
+    let scrubAgo = app.scrubAgo
+    let isScrub = scrubAgo >= 0
+    let isProcWin = isScrub && scrubAgo < tt.PROC_WIN
+    let agoLbl = scrubAgoLabel(scrubAgo)
 
-    let _dr = ui.beginCol(lexui.tag(&"tm-drawer"), STYLE_DRAWER, arena.packPad(8, 8, 5, 5), 4,
-                          arena.axisGrow(1), arena.axisFixed(122))
+    {
+        let p = &app.engine.procs[idx]
+        let pal = &app.pal
+        let ps = if isProcWin { ts.procSampleAtAgo(p, app.engine.numCores, scrubAgo) }
+                 else { ts.procSampleAtAgo(p, app.engine.numCores, -1) }
+        let usePt = isProcWin && ps.valid
 
-    // Header row
-    let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFixed(22))
-    renderPillBadge(ui, 10, &"PROCESS", STYLE_BADGE_ACCENT)
-    let _name = ui.text(1, &p.comm, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
-    let meta = $"PID {p.pid}  ·  user:{p.user}  ·  thr:{p.numThreads}  ·  core:{p.lastCore}  ·  {p.cgroup}"
-    let _meta = ui.text(2, &meta, STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
-    if p.singleCorePegged {
-        renderPillBadge(ui, 3, &"1c MAX", STYLE_BADGE_RED)
+        let _dr = ui.beginCol(lexui.tag(&"tm-drawer"), STYLE_DRAWER, arena.packPad(8, 8, 5, 5), 4,
+                              arena.axisGrow(1), arena.axisFixed(122))
+
+        // Header row
+        let _hdr = ui.beginRow(1, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFixed(22))
+        renderPillBadge(ui, 10, &"PROCESS", STYLE_BADGE_ACCENT)
+        let _name = ui.text(1, &p.comm, STYLE_TEXT_STRONG, arena.axisFit(), arena.axisFit())
+        let meta = $"PID {p.pid}  ·  user:{p.user}  ·  thr:{p.numThreads}  ·  core:{p.lastCore}  ·  {p.cgroup}"
+        let _meta = ui.text(2, &meta, STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
+        if isScrub {
+            renderPillBadge(ui, 11, &$"@ {agoLbl}", STYLE_BADGE_YELLOW)
+        }
+        let pegged = if usePt { ps.singleCorePegged } else { p.singleCorePegged }
+        let aliveAt = if usePt { ps.aliveAt } else { p.alive }
+        if pegged {
+            renderPillBadge(ui, 3, &"1c MAX", STYLE_BADGE_RED)
+        }
+        if !aliveAt {
+            renderPillBadge(ui, 4, &(if usePt { "exited" } else { "exited <30s" }), STYLE_BADGE_YELLOW)
+        }
+        app.drawerInspectBtnId = ui.button(6, &"Inspect", STYLE_BTN, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        let effSty = if p.nice >= 10 { STYLE_BTN_ON } else { STYLE_BTN }
+        app.drawerEffBtnId = ui.button(7, &"Efficiency", effSty, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        app.drawerKillBtnId = ui.button(8, &"End Task", STYLE_BTN_DANGER_SOFT, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        app.drawerCloseBtnId = ui.button(9, &iconStr(icons.CLOSE), STYLE_BTN, arena.packPad(6, 6, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        ui.endBox()
+
+        // 5 mini-graphs row
+        let _graphs = ui.beginRow(2, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFit())
+        let emptyS2: []float = []
+
+        // 1. CPU (30s)
+        let cpuS = ts.chronologicalRing(&p.cpuCores, p.ringHead, p.ringCount, tt.PROC_WIN)
+        let ref1c = if p.numThreads == 1 { 1.0f } else { 0.0f }
+        let cpuMax = max(1.1f, max(p.peakCore30 * 1.15f, maxSeries1(&cpuS, 1.0f)))
+        let cpuSIdx = scrubIndexForSeries(scrubAgo, len(cpuS), true)
+        let cpuSLbl = drawerScrubLabel(scrubAgo, cpuSIdx)
+        let cpuCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &cpuS, cpuMax, pal.accent, 52,
+                                                 pal.gridCol, &emptyS2, u32(0), ref1c, pal.red,
+                                                 &$"{cpuMax:.1f}c", &"1.0c", pal.fgDim,
+                                                 cpuSIdx, scrubMarkerColor(pal, pal.accent), &cpuSLbl)
+        let cpuTitle = if isScrub { $"CPU (@ {agoLbl})" } else { "CPU (30s)".clone() }
+        let cpuVal = if usePt { $"{ps.cpuCores:.2f}c ({ps.machPct:.1f}%)" }
+                     else if isScrub { "-" }
+                     else { $"{p.avgCores30:.2f}c ({p.machPct30:.1f}%)" }
+        let cpuSub = if usePt { $"@ {agoLbl} · {ps.cpuCores:.2f} cores" }
+                     else if isScrub { $"@ {agoLbl} · >30s window" }
+                     else { $"{p.cpuSecs30:.1f} CPU-s · peak {p.peakCore30:.2f}c" }
+        append(mut &dCvIds, renderDrawerMiniGraph(ui, 1, pal.accent, pal, &cpuTitle, &cpuVal, &cpuSub, &cpuCmds))
+        append(mut &dLens, len(cpuS))
+
+        // 2. Memory (30s)
+        let memS = ts.chronologicalRing(&p.rssKb, p.ringHead, p.ringCount, tt.PROC_WIN)
+        let memMax = max(1024.0f, maxSeries1(&memS, 1024.0f) * 1.15f)
+        let memSIdx = scrubIndexForSeries(scrubAgo, len(memS), true)
+        let memSLbl = drawerScrubLabel(scrubAgo, memSIdx)
+        let memCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &memS, memMax, pal.mauve, 52,
+                                                 pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                 &tg.fmtKb(int(memMax)), &"", pal.fgDim,
+                                                 memSIdx, scrubMarkerColor(pal, pal.mauve), &memSLbl)
+        let memTitle = if isScrub { $"Memory (@ {agoLbl})" } else { "Memory (30s)".clone() }
+        let memVal = if usePt { tg.fmtKb(ps.rssKb) } else if isScrub { "-" } else { tg.fmtKb(p.rssKbNow) }
+        let memSub = if usePt { $"@ {agoLbl} · d30s: {fmtSignedKb(p.rssDeltaKb30)}" }
+                     else if isScrub { $"@ {agoLbl} · >30s window" }
+                     else { $"d30s: {fmtSignedKb(p.rssDeltaKb30)}" }
+        append(mut &dCvIds, renderDrawerMiniGraph(ui, 2, pal.mauve, pal, &memTitle, &memVal, &memSub, &memCmds))
+        append(mut &dLens, len(memS))
+
+        // 3. Disk R/W (30s)
+        let drS = ts.chronologicalRing(&p.diskReadBps, p.ringHead, p.ringCount, tt.PROC_WIN)
+        let dwS = ts.chronologicalRing(&p.diskWriteBps, p.ringHead, p.ringCount, tt.PROC_WIN)
+        let diskMax = maxSeries2(&drS, &dwS, 4096.0f) * 1.1f
+        let dSIdx = scrubIndexForSeries(scrubAgo, len(drS), true)
+        let dSLbl = drawerScrubLabel(scrubAgo, dSIdx)
+        let diskCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &drS, diskMax, pal.green, 48,
+                                                  pal.gridCol, &dwS, pal.yellow, 0.0f, u32(0),
+                                                  &tg.fmtBytesRate(diskMax), &"", pal.fgDim,
+                                                  dSIdx, scrubMarkerColor(pal, pal.green), &dSLbl)
+        let diskTitle = if isScrub { $"Disk R/W (@ {agoLbl})" } else { "Disk R/W (30s)".clone() }
+        let diskVal = if usePt { tg.fmtBytesRate(ps.diskReadBps + ps.diskWriteBps) }
+                      else if isScrub { "-" }
+                      else { tg.fmtBytesRate(p.diskReadAvg30 + p.diskWriteAvg30) }
+        let diskSub = if !p.hasIo { "Other UID (0400)".clone() }
+                      else if usePt { $"@ {agoLbl} · R {tg.fmtBytesRate(ps.diskReadBps)} · W {tg.fmtBytesRate(ps.diskWriteBps)}" }
+                      else if isScrub { $"@ {agoLbl} · >30s window" }
+                      else { $"R {tg.fmtBytesRate(p.diskReadAvg30)} · W {tg.fmtBytesRate(p.diskWriteAvg30)}" }
+        append(mut &dCvIds, renderDrawerMiniGraph(ui, 3, pal.green, pal, &diskTitle, &diskVal, &diskSub, &diskCmds))
+        append(mut &dLens, len(drS))
+
+        // 4. Network (30s)
+        let nrS = ts.chronologicalRing(&p.netRxBps, p.ringHead, p.ringCount, tt.PROC_WIN)
+        let ntS = ts.chronologicalRing(&p.netTxBps, p.ringHead, p.ringCount, tt.PROC_WIN)
+        let netMax = maxSeries2(&nrS, &ntS, 1024.0f) * 1.1f
+        let nSIdx = scrubIndexForSeries(scrubAgo, len(nrS), true)
+        let nSLbl = drawerScrubLabel(scrubAgo, nSIdx)
+        let netCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &nrS, netMax, pal.cyan, 48,
+                                                 pal.gridCol, &ntS, pal.mauve, 0.0f, u32(0),
+                                                 &tg.fmtNetBitsRate(netMax), &"", pal.fgDim,
+                                                 nSIdx, scrubMarkerColor(pal, pal.cyan), &nSLbl)
+        let netTitle = if isScrub { $"Network (@ {agoLbl})" } else { "Network (30s)".clone() }
+        let netVal = if usePt { tg.fmtNetBitsRate(ps.netRxBps + ps.netTxBps) }
+                     else if isScrub { "-" }
+                     else { tg.fmtNetBitsRate(p.netRxAvg30 + p.netTxAvg30) }
+        let netSub = if usePt { $"@ {agoLbl} · Rx {tg.fmtNetBitsRate(ps.netRxBps)} · Tx {tg.fmtNetBitsRate(ps.netTxBps)}" }
+                     else if isScrub { $"@ {agoLbl} · >30s window" }
+                     else { $"{p.tcpConns} TCP · {p.udpConns} UDP" }
+        append(mut &dCvIds, renderDrawerMiniGraph(ui, 4, pal.cyan, pal, &netTitle, &netVal, &netSub, &netCmds))
+        append(mut &dLens, len(nrS))
+
+        // 5. GPU (30s) or Ctx Sw (30s)
+        if p.vramPeakKb30 > 0 || p.gpuPctAvg30 > 0.0f {
+            let vrS = ts.chronologicalRing(&p.vramKb, p.ringHead, p.ringCount, tt.PROC_WIN)
+            let vrMax = max(1024.0f, maxSeries1(&vrS, 1024.0f) * 1.15f)
+            let vSIdx = scrubIndexForSeries(scrubAgo, len(vrS), true)
+            let vSLbl = drawerScrubLabel(scrubAgo, vSIdx)
+            let vrCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &vrS, vrMax, pal.yellow, 52,
+                                                    pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                    &tg.fmtKb(int(vrMax)), &"", pal.fgDim,
+                                                    vSIdx, scrubMarkerColor(pal, pal.yellow), &vSLbl)
+            let vrTitle = if isScrub { $"GPU (@ {agoLbl})" } else { "GPU (30s)".clone() }
+            let vrVal = if usePt { tg.fmtKb(ps.vramKb) } else if isScrub { "-" } else { tg.fmtKb(p.vramKbNow) }
+            let vrSub = if usePt { $"@ {agoLbl} · busy {ps.gpuPct:.1f}%" }
+                        else if isScrub { $"@ {agoLbl} · >30s window" }
+                        else { $"busy {p.gpuPctAvg30:.1f}% · peak {tg.fmtKb(p.vramPeakKb30)}" }
+            append(mut &dCvIds, renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &vrTitle, &vrVal, &vrSub, &vrCmds))
+            append(mut &dLens, len(vrS))
+        } else {
+            let cxS = ts.chronologicalRing(&p.ctxtPerSec, p.ringHead, p.ringCount, tt.PROC_WIN)
+            let cxMax = max(10.0f, maxSeries1(&cxS, 10.0f) * 1.15f)
+            let cSIdx = scrubIndexForSeries(scrubAgo, len(cxS), true)
+            let cSLbl = drawerScrubLabel(scrubAgo, cSIdx)
+            let cxCmds = tg.buildMiniGraphCmdsScrub(160.0f, 46.0f, &cxS, cxMax, pal.yellow, 52,
+                                                    pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
+                                                    &$"{int(cxMax)}/s", &"", pal.fgDim,
+                                                    cSIdx, scrubMarkerColor(pal, pal.yellow), &cSLbl)
+            let cxTitle = if isScrub { $"Ctx Sw (@ {agoLbl})" } else { "Ctx Sw (30s)".clone() }
+            let cxVal = if usePt { $"{int(ps.ctxtPerSec)}/s" } else if isScrub { "-" } else { $"{int(p.ctxtAvg30)}/s" }
+            let cxSub = if usePt { $"@ {agoLbl} · {int(ps.ctxtPerSec)} ctx/s" }
+                        else if isScrub { $"@ {agoLbl} · >30s window" }
+                        else { $"avg {int(p.ctxtAvg30)} ctx/s" }
+            append(mut &dCvIds, renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &cxTitle, &cxVal, &cxSub, &cxCmds))
+            append(mut &dLens, len(cxS))
+        }
+
+        ui.endBox()
+        ui.endBox()
     }
-    if !p.alive {
-        renderPillBadge(ui, 4, &"exited <30s", STYLE_BADGE_YELLOW)
+
+    for i in 0..len(dCvIds) {
+        registerScrubGraph(app, dCvIds[i], dLens[i])
     }
-    app.drawerInspectBtnId = ui.button(6, &"Inspect", STYLE_BTN, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    let effSty = if p.nice >= 10 { STYLE_BTN_ON } else { STYLE_BTN }
-    app.drawerEffBtnId = ui.button(7, &"Efficiency", effSty, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    app.drawerKillBtnId = ui.button(8, &"End Task", STYLE_BTN_DANGER_SOFT, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    app.drawerCloseBtnId = ui.button(9, &iconStr(icons.CLOSE), STYLE_BTN, arena.packPad(6, 6, 2, 2), arena.axisFit(), arena.axisFixed(22))
-    ui.endBox()
-
-    // 5 mini-graphs row
-    let _graphs = ui.beginRow(2, STYLE_TEXT, u32(0), 6, arena.axisGrow(1), arena.axisFit())
-    let emptyS2: []float = []
-
-    // 1. CPU (30s)
-    let cpuS = ts.chronologicalRing(&p.cpuCores, p.ringHead, p.ringCount, tt.PROC_WIN)
-    let ref1c = if p.numThreads == 1 { 1.0f } else { 0.0f }
-    let cpuMax = max(1.1f, max(p.peakCore30 * 1.15f, maxSeries1(&cpuS, 1.0f)))
-    let cpuCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &cpuS, cpuMax, pal.accent, 52,
-                                        pal.gridCol, &emptyS2, u32(0), ref1c, pal.red,
-                                        &$"{cpuMax:.1f}c", &"1.0c", pal.fgDim)
-    renderDrawerMiniGraph(ui, 1, pal.accent, pal, &"CPU (30s)", &$"{p.avgCores30:.2f}c ({p.machPct30:.1f}%)",
-                          &$"{p.cpuSecs30:.1f} CPU-s · peak {p.peakCore30:.2f}c", &cpuCmds)
-
-    // 2. Memory (30s)
-    let memS = ts.chronologicalRing(&p.rssKb, p.ringHead, p.ringCount, tt.PROC_WIN)
-    let memMax = max(1024.0f, maxSeries1(&memS, 1024.0f) * 1.15f)
-    let memCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &memS, memMax, pal.mauve, 52,
-                                        pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                        &tg.fmtKb(int(memMax)), &"", pal.fgDim)
-    renderDrawerMiniGraph(ui, 2, pal.mauve, pal, &"Memory (30s)", &tg.fmtKb(p.rssKbNow),
-                          &$"d30s: {fmtSignedKb(p.rssDeltaKb30)}", &memCmds)
-
-    // 3. Disk R/W (30s)
-    let drS = ts.chronologicalRing(&p.diskReadBps, p.ringHead, p.ringCount, tt.PROC_WIN)
-    let dwS = ts.chronologicalRing(&p.diskWriteBps, p.ringHead, p.ringCount, tt.PROC_WIN)
-    let diskMax = maxSeries2(&drS, &dwS, 4096.0f) * 1.1f
-    let diskCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &drS, diskMax, pal.green, 48,
-                                         pal.gridCol, &dwS, pal.yellow, 0.0f, u32(0),
-                                         &tg.fmtBytesRate(diskMax), &"", pal.fgDim)
-    let diskSub = if !p.hasIo { "Other UID (0400)" } else { $"R {tg.fmtBytesRate(p.diskReadAvg30)} · W {tg.fmtBytesRate(p.diskWriteAvg30)}" }
-    renderDrawerMiniGraph(ui, 3, pal.green, pal, &"Disk R/W (30s)", &tg.fmtBytesRate(p.diskReadAvg30 + p.diskWriteAvg30),
-                          &diskSub, &diskCmds)
-
-    // 4. Network (30s)
-    let nrS = ts.chronologicalRing(&p.netRxBps, p.ringHead, p.ringCount, tt.PROC_WIN)
-    let ntS = ts.chronologicalRing(&p.netTxBps, p.ringHead, p.ringCount, tt.PROC_WIN)
-    let netMax = maxSeries2(&nrS, &ntS, 1024.0f) * 1.1f
-    let netCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &nrS, netMax, pal.cyan, 48,
-                                        pal.gridCol, &ntS, pal.mauve, 0.0f, u32(0),
-                                        &tg.fmtNetBitsRate(netMax), &"", pal.fgDim)
-    renderDrawerMiniGraph(ui, 4, pal.cyan, pal, &"Network (30s)", &tg.fmtNetBitsRate(p.netRxAvg30 + p.netTxAvg30),
-                          &$"{p.tcpConns} TCP · {p.udpConns} UDP", &netCmds)
-
-    // 5. GPU (30s) or Ctx Sw (30s)
-    if p.vramPeakKb30 > 0 || p.gpuPctAvg30 > 0.0f {
-        let vrS = ts.chronologicalRing(&p.vramKb, p.ringHead, p.ringCount, tt.PROC_WIN)
-        let vrMax = max(1024.0f, maxSeries1(&vrS, 1024.0f) * 1.15f)
-        let vrCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &vrS, vrMax, pal.yellow, 52,
-                                           pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                           &tg.fmtKb(int(vrMax)), &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &"GPU (30s)", &tg.fmtKb(p.vramKbNow),
-                              &$"busy {p.gpuPctAvg30:.1f}% · peak {tg.fmtKb(p.vramPeakKb30)}", &vrCmds)
-    } else {
-        let cxS = ts.chronologicalRing(&p.ctxtPerSec, p.ringHead, p.ringCount, tt.PROC_WIN)
-        let cxMax = max(10.0f, maxSeries1(&cxS, 10.0f) * 1.15f)
-        let cxCmds = tg.buildMiniGraphCmds(160.0f, 46.0f, &cxS, cxMax, pal.yellow, 52,
-                                           pal.gridCol, &emptyS2, u32(0), 0.0f, u32(0),
-                                           &$"{int(cxMax)}/s", &"", pal.fgDim)
-        renderDrawerMiniGraph(ui, 5, pal.yellow, pal, &"Ctx Sw (30s)", &$"{int(p.ctxtAvg30)}/s",
-                              &$"avg {int(p.ctxtAvg30)} ctx/s", &cxCmds)
-    }
-
-    ui.endBox()
-    ui.endBox()
 }
 
 // ---------------------------------------------------------------- main frame
@@ -4541,9 +5258,16 @@ pub fn renderFrame(ui: mut &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
             arena.KeyBindingEntry{scopeWidgetId: u32(0), keycode: int(' '), mods: 0, actionId: ACT_PAUSE, flags: stdFlags},
             arena.KeyBindingEntry{scopeWidgetId: u32(0), keycode: 57365, mods: 0, actionId: ACT_THEME, flags: prevFlags},
             arena.KeyBindingEntry{scopeWidgetId: u32(0), keycode: 27, mods: 0, actionId: ACT_ESC, flags: protocol_wire.KB_ALLOW_IN_INPUT},
+            arena.KeyBindingEntry{scopeWidgetId: u32(0), keycode: 57350, mods: 0, actionId: ACT_SCRUB_BACK_1, flags: stdFlags},
+            arena.KeyBindingEntry{scopeWidgetId: u32(0), keycode: 57351, mods: 0, actionId: ACT_SCRUB_FWD_1, flags: stdFlags},
+            arena.KeyBindingEntry{scopeWidgetId: u32(0), keycode: 57350, mods: protocol_wire.KMOD_SHIFT, actionId: ACT_SCRUB_BACK_5, flags: stdFlags},
+            arena.KeyBindingEntry{scopeWidgetId: u32(0), keycode: 57351, mods: protocol_wire.KMOD_SHIFT, actionId: ACT_SCRUB_FWD_5, flags: stdFlags},
         ]
         ui.bindKeys(0, &binds)
     }
+
+    app.scrubGraphIds = []
+    app.scrubGraphLens = []
 
     ui.beginFrame()
     let _win = ui.beginWindow(0, lexui.tag(&"tm-win"), 0, 1280, 820, &"taskman", STYLE_BG, u32(0), 0)
@@ -4577,7 +5301,13 @@ pub fn renderFrame(ui: mut &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
     }
 
     let pIcon = iconStr(if app.paused { icons.PLAY } else { icons.PAUSE })
-    let pLbl = if app.paused { $"{pIcon} Paused" } else { $"{pIcon} {float(app.delayMs) / 1000.0f:.1f}s Live" }
+    let pLbl = if app.scrubAgo >= 0 {
+        $"{pIcon} @ {scrubAgoLabel(app.scrubAgo)}"
+    } else if app.paused {
+        $"{pIcon} Paused"
+    } else {
+        $"{pIcon} {float(app.delayMs) / 1000.0f:.1f}s Live"
+    }
     app.pauseBtnId = ui.button(4, &pLbl, if app.paused { STYLE_BTN_ON } else { STYLE_BTN },
                                arena.packPad(10, 10, 4, 4), arena.axisFit(), arena.axisFixed(26))
     let thLabel = iconStr(icons.SETTINGS) + " " + themes.getTheme(app.themeId).label
@@ -4607,22 +5337,50 @@ pub fn renderFrame(ui: mut &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
     let _mHdr = ui.text(11, &"WHAT'S USING MY...", STYLE_TEXT_MUTED, arena.axisFit(), arena.axisFit())
     let isMon = app.activeView == tt.ViewKind.Monitor
     app.monCpuId = renderRailMonitor(ui, 12, &app.engine, &app.pal, tt.ResourceKind.Cpu,
-                                     isMon && app.activeMonitor == tt.ResourceKind.Cpu)
+                                     isMon && app.activeMonitor == tt.ResourceKind.Cpu, app.scrubAgo)
     app.monMemId = renderRailMonitor(ui, 13, &app.engine, &app.pal, tt.ResourceKind.Mem,
-                                     isMon && app.activeMonitor == tt.ResourceKind.Mem)
+                                     isMon && app.activeMonitor == tt.ResourceKind.Mem, app.scrubAgo)
     app.monDiskId = renderRailMonitor(ui, 14, &app.engine, &app.pal, tt.ResourceKind.Disk,
-                                      isMon && app.activeMonitor == tt.ResourceKind.Disk)
+                                      isMon && app.activeMonitor == tt.ResourceKind.Disk, app.scrubAgo)
     app.monNetId = renderRailMonitor(ui, 15, &app.engine, &app.pal, tt.ResourceKind.Net,
-                                     isMon && app.activeMonitor == tt.ResourceKind.Net)
+                                     isMon && app.activeMonitor == tt.ResourceKind.Net, app.scrubAgo)
     app.monGpuId = renderRailMonitor(ui, 16, &app.engine, &app.pal, tt.ResourceKind.Gpu,
-                                     isMon && app.activeMonitor == tt.ResourceKind.Gpu)
+                                     isMon && app.activeMonitor == tt.ResourceKind.Gpu, app.scrubAgo)
     app.monPsiId = renderRailMonitor(ui, 17, &app.engine, &app.pal, tt.ResourceKind.Psi,
-                                     isMon && app.activeMonitor == tt.ResourceKind.Psi)
+                                     isMon && app.activeMonitor == tt.ResourceKind.Psi, app.scrubAgo)
     ui.endBox()
 
     // Right Workspace Column
     let _ws = ui.beginCol(lexui.tag(&"tm-ws"), STYLE_BG, arena.packPad(8, 8, 8, 8), 8,
                           arena.axisGrow(1), arena.axisGrow(1))
+
+    if app.scrubAgo >= 0 {
+        let agoLbl = scrubAgoLabel(app.scrubAgo)
+        let _sbar = ui.beginRow(lexui.tag(&"tm-scrub-bar"), STYLE_SCRUB_BAR,
+                                arena.packPad(8, 8, 3, 3), 6, arena.axisGrow(1), arena.axisFixed(30))
+        renderPillBadge(ui, 1, &$"PAUSED @ {agoLbl}", STYLE_BADGE_YELLOW)
+        let curTick = max(1, app.engine.sysCount - app.scrubAgo)
+        let infoSuffix = if app.scrubAgo >= tt.PROC_WIN {
+            " · System snapshot only (per-process history: last 30s)"
+        } else {
+            " · Click any graph or press ←/→ to step"
+        }
+        let infoTxt = $"tick {curTick}/{app.engine.sysCount}" + infoSuffix
+        let _sinfo = ui.text(2, &infoTxt, STYLE_TEXT_DIM, arena.axisGrow(1), arena.axisFit())
+        app.scrubBack5BtnId = ui.button(3, &"◀◀ -5s", STYLE_BTN, arena.packPad(6, 6, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        app.scrubBack1BtnId = ui.button(4, &"◀ -1s", STYLE_BTN, arena.packPad(6, 6, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        app.scrubFwd1BtnId = ui.button(5, &"+1s ▶", STYLE_BTN, arena.packPad(6, 6, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        app.scrubFwd5BtnId = ui.button(6, &"+5s ▶▶", STYLE_BTN, arena.packPad(6, 6, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        app.scrubResumeBtnId = ui.button(7, &"▶ Resume Live", STYLE_BTN_ON, arena.packPad(8, 8, 2, 2), arena.axisFit(), arena.axisFixed(22))
+        ui.endBox()
+    } else {
+        app.scrubBack5BtnId = u32(0)
+        app.scrubBack1BtnId = u32(0)
+        app.scrubFwd1BtnId = u32(0)
+        app.scrubFwd5BtnId = u32(0)
+        app.scrubResumeBtnId = u32(0)
+    }
+
     let _pane = ui.beginCol(lexui.tag(&"tm-pane"), STYLE_BG, u32(0), 6,
                             arena.axisGrow(1), arena.axisGrow(1))
     if app.activeView == tt.ViewKind.Overview {
@@ -4716,7 +5474,12 @@ pub fn renderFrame(ui: mut &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
                              arena.axisGrow(1), arena.axisFixed(1))
     ui.endBox()
 
-    let snap = &app.engine.latest
+    let fIdxSb = activeFrameIdx(&app.engine, app.scrubAgo)
+    let sbOpenFiles = frameOpenFiles(&app.engine, fIdxSb)
+    let sbLoad1 = frameLoad1(&app.engine, fIdxSb).clone()
+    let sbLoad5 = frameLoad5(&app.engine, fIdxSb).clone()
+    let sbLoad15 = frameLoad15(&app.engine, fIdxSb).clone()
+    let sbUptime = frameUptimeSecs(&app.engine, fIdxSb)
     var aliveCnt = 0
     for p in &app.engine.procs {
         if p.alive { aliveCnt += 1 }
@@ -4728,11 +5491,11 @@ pub fn renderFrame(ui: mut &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
         lexui.ClientSpan{text: "Tasks: ", fgRgba: pal.fgDim, fontFlags: 0},
         lexui.ClientSpan{text: aliveCnt.toStr(), fgRgba: pal.fgStrong, fontFlags: 1},
         lexui.ClientSpan{text: $" ({len(app.engine.procs)} in 30s)  ·  Open Files: ", fgRgba: pal.fgDim, fontFlags: 0},
-        lexui.ClientSpan{text: snap.openFiles.toStr(), fgRgba: pal.fg, fontFlags: 0},
+        lexui.ClientSpan{text: sbOpenFiles.toStr(), fgRgba: pal.fg, fontFlags: 0},
         lexui.ClientSpan{text: "  ·  Load: ", fgRgba: pal.fgDim, fontFlags: 0},
-        lexui.ClientSpan{text: $"{snap.load1} {snap.load5} {snap.load15}", fgRgba: pal.fg, fontFlags: 0},
+        lexui.ClientSpan{text: $"{sbLoad1} {sbLoad5} {sbLoad15}", fgRgba: pal.fg, fontFlags: 0},
         lexui.ClientSpan{text: "  ·  Uptime: ", fgRgba: pal.fgDim, fontFlags: 0},
-        lexui.ClientSpan{text: tg.fmtUptime(snap.uptimeSecs), fgRgba: pal.fg, fontFlags: 0},
+        lexui.ClientSpan{text: tg.fmtUptime(sbUptime), fgRgba: pal.fg, fontFlags: 0},
     ]
     let _sbTxt = ui.textSpans(1, &sbSpans, STYLE_TEXT_DIM, arena.axisFit(), arena.axisFit())
     let _sbSp = ui.spacer(2, arena.axisGrow(1), arena.axisFixed(1))
@@ -4741,7 +5504,7 @@ pub fn renderFrame(ui: mut &lexui.Ui, app: mut &TaskmanApp, nowNs: int) {
         let tIco = iconStr(if app.toastIsErr { icons.ALERT_TRIANGLE } else { icons.CHECK })
         renderPillBadge(ui, 3, &($"{tIco} {app.toastText}"), tSty)
     } else {
-        let _hints = ui.text(4, &"1-6 Views · / Filter · Space Pause · F2 Theme · Esc",
+        let _hints = ui.text(4, &"1-6 Views · / Filter · Space Pause · ←/→ Scrub · F2 Theme · Esc",
                              STYLE_TEXT_MUTED, arena.axisFit(), arena.axisFit())
     }
     ui.endBox()

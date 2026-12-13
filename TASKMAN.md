@@ -13,6 +13,7 @@ Taskman takes the familiar visual clarity of Windows 11 Task Manager and rethink
 ## Why it's different
 
 - **Answers *"What's using all my X?"* in one click.** Every hardware monitor (`CPU`, `Memory`, `Disk`, `Wi-Fi / Net`, `GPU`, `PSI / Temp`) lives directly in the bottom half of the left rail with a live mini-sparkline — no nested double sidebar. Clicking any monitor (or any Overview card) opens its 60-second vector graph paired directly above a live 30-second consumer table for that exact resource.
+- **Time-travel / click-to-scrub on every graph.** Click any point on any graph (Overview sparklines, 60-second Monitor graphs, CPU logical core sparklines, or any of the 5 Selected-Row Drawer mini-graphs) to pause the entire app and rewind every view, stat card, consumer table, and `hwmon` temperature/sensor reading to that exact second. A synced vertical cursor marks the timestamp across every graph simultaneously (including the left rail), and you can step backward/forward with clicks, `←`/`→` (`Shift+←`/`→` for 5s), or the Time-Travel Control Bar before clicking **Resume Live** (or pressing `Space`/`Esc`).
 - **30-second rolling window for every process (including recently exited ones).** Instead of jittery 1-second snapshots, Taskman maintains a 30-second circular ring per `(pid, starttime)` across CPU, Memory RSS, Disk R/W, Network Rx/Tx, GPU VRAM/Engine, and context switches. Short-lived compilers and build jobs stay visible for up to 30 seconds after exiting (toggleable with **Exited `<30s`**).
 - **Dual CPU scale + `1c MAX` single-core bottleneck detection.** Every CPU table shows both **whole-machine %** (`0–100%`, matching the system CPU graph) and **Core Load** (`1.00c (100%)` + 30s CPU-seconds). Single-threaded workloads pegging one core get an unmistakable **`1c MAX`** badge and a dashed red `1.0c` ceiling line in the drawer.
 - **Universal 5-graph 30-second drawer.** Select any row on Overview, Processes, Details, Services, Startup Apps, Users, or any Monitor page to inspect its synchronized 30-second `CPU`, `Memory`, `Disk R/W`, `Network`, and `GPU / Ctx Sw` mini-graphs along with one-click `Inspect`, `Efficiency`, and `End Task` actions.
@@ -77,9 +78,11 @@ Usage: taskman [options]
 | `1` – `6` | Switch Views (`1` Overview, `2` Processes, `3` Details, `4` Services, `5` Startup Apps, `6` Users) |
 | `Alt+1` – `Alt+6` | Jump directly to Monitor (`1` CPU, `2` Memory, `3` Disk, `4` Wi-Fi/Net, `5` GPU, `6` PSI/Temp) |
 | `/` or `Ctrl+F` | Focus live search / filter input |
-| `Space` | Pause / resume live sampling |
+| `Space` | Pause / resume live sampling (also exits time-travel scrub mode) |
+| `←` / `→` | Step time-travel scrub cursor backward / forward by 1 second (`←` from live pauses at `-1s`) |
+| `Shift+←` / `Shift+→` | Step time-travel scrub cursor backward / forward by 5 seconds |
 | `F2` | Cycle through all 14 LexUI themes |
-| `Esc` | Close active modal → clear & unfocus search filter → hide 30s drawer |
+| `Esc` | Close active modal → clear & unfocus search filter → resume from time-travel scrub → hide 30s drawer |
 
 ## Architecture & tests
 
