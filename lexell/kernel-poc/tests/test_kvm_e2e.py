@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-11)."""
+"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-12)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 
 KERNEL_POC = Path(__file__).resolve().parent.parent
@@ -851,6 +853,156 @@ def test_gate11_4core_pthreads_futex(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def recv_http_response(sock: socket.socket) -> str:
+    chunks: list[bytes] = []
+    while True:
+        try:
+            data = sock.recv(4096)
+        except TimeoutError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+        joined = b"".join(chunks)
+        if b"\r\n\r\n" in joined:
+            hdr, body = joined.split(b"\r\n\r\n", 1)
+            m = re.search(rb"Content-Length:\s*(\d+)", hdr, re.IGNORECASE)
+            if m and len(body) >= int(m.group(1)):
+                break
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def test_gate12_virtio_net_http(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 12] Running live QEMU/KVM virtio-net-pci + ARP/IPv4/TCP stack + static musl HTTP server...")
+    g12_dir = tmpdir / "gate12_net_http"
+    iso_root = g12_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "http_server_musl.c"),
+        "-o", str(boot_dir / "http_server_musl.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/http_server_musl.elf\n"
+        "    module_cmdline: http_server_musl\n"
+    )
+
+    disk_path = g12_dir / "disk.raw"
+    disk_path.write_bytes(b"\0" * (1024 * 1024))
+
+    iso_path = g12_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        host_port = probe.getsockname()[1]
+
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={disk_path},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{host_port}-:8080",
+        "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines: list[str] = []
+    listening_ev = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.replace("\r", "")
+            log_lines.append(clean)
+            if "[http @ core 0] listening on 0.0.0.0:8080" in clean:
+                listening_ev.set()
+
+    reader_thr = threading.Thread(target=reader, daemon=True)
+    reader_thr.start()
+
+    try:
+        if not listening_ev.wait(timeout=30.0):
+            raise RuntimeError(
+                "Timed out waiting for HTTP server listening banner on serial!\n"
+                + "".join(log_lines)
+            )
+
+        with socket.create_connection(("127.0.0.1", host_port), timeout=10.0) as s1:
+            s1.settimeout(10.0)
+            s1.sendall(b"GET /hello HTTP/1.1\r\nHost: lexell\r\n\r\n")
+            resp1 = recv_http_response(s1)
+
+        if "HTTP/1.1 200 OK" not in resp1:
+            raise RuntimeError(f"Gate 12 /hello missing HTTP/1.1 200 OK:\n{resp1!r}")
+        if "Hello from LexellKernel HTTP server over lock-free virtio-net!" not in resp1:
+            raise RuntimeError(f"Gate 12 /hello body mismatch:\n{resp1!r}")
+
+        with socket.create_connection(("127.0.0.1", host_port), timeout=10.0) as s2:
+            s2.settimeout(10.0)
+            s2.sendall(b"GET /quit HTTP/1.1\r\nHost: lexell\r\n\r\n")
+            resp2 = recv_http_response(s2)
+
+        if "HTTP/1.1 200 OK" not in resp2 or "Bye!" not in resp2:
+            raise RuntimeError(f"Gate 12 /quit response mismatch:\n{resp2!r}")
+
+        rc = proc.wait(timeout=30)
+        reader_thr.join(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            reader_thr.join(timeout=2.0)
+
+    elapsed_s = time.monotonic() - t_start
+    log = "".join(log_lines)
+    if rc != 33:
+        raise RuntimeError(f"Gate 12 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[core 0] virtio-net-pci online (ip=10.0.2.15)",
+        "[http @ core 0] listening on 0.0.0.0:8080",
+        "[http @ core 0] ALL GATE 12 HTTP SERVER CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 12 log:\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [host TCP 127.0.0.1:{host_port}] GET /hello response:\n{resp1.rstrip()}")
+    print(f"  [host TCP 127.0.0.1:{host_port}] GET /quit  response:\n{resp2.rstrip()}")
+    print(f"  PASS Gate 12: QEMU exit=33, live virtio-net HTTP server verified, elapsed={elapsed_s:.2f}s")
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -864,11 +1016,12 @@ def main() -> int:
         test_gate9_lxlc_on_lexellkernel(tmpdir, kbuild)
         test_gate10_persistent_ext2(tmpdir, kbuild)
         test_gate11_4core_pthreads_futex(tmpdir, kbuild)
+        test_gate12_virtio_net_http(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-11) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-12) PASSED!")
     return 0
 
 
