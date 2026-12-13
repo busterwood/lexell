@@ -207,13 +207,15 @@ ABI_SPECS = [
         "f_result": 8,
         "f_flags": 12,
     }),
-    ("FramePool", "pmm_FramePool", 48, None, {
+    ("FramePool", "pmm_FramePool", 64, None, {
         "f_bumpNext": 0,
         "f_bumpEnd": 8,
         "f_freeHead": 16,
         "f_freeCount": 24,
         "f_allocPages": 32,
         "f_freedPages": 40,
+        "f_refBase": 48,
+        "f_dataBase": 56,
     }),
     ("VirtqDesc", "virtio_blk_VirtqDesc", 16, None, {}),
     ("VirtqUsedElem", "virtio_blk_VirtqUsedElem", 8, None, {}),

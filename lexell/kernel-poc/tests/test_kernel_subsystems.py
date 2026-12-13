@@ -1228,6 +1228,83 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 12 {
+        // Phase 17: COW cloneUserAddressSpace + resolveCowPage + refcount zero-leak
+        var cowPool = pmm.FramePool.init(core0.pool.bumpNext, core0.pool.bumpEnd)
+        cowPool.enableCow(pm)
+        if cowPool.refBase == 0 { return 1201 }
+        let baseline = cowPool.livePages()
+        if baseline != 0 { return 1231 }
+
+        let srcCr3 = match vm.newUserPml4(mut &cowPool, pm, KERNEL_CR3_PHYS) {
+            Ok(c)  { c }
+            Err(_) { return 1202 }
+        }
+        let rwPage = match cowPool.allocZeroed(pm) { Some(f) { f } None { return 1203 } }
+        let roPage = match cowPool.allocZeroed(pm) { Some(f) { f } None { return 1204 } }
+        let rwWords = pm.sliceMut[u64](rwPage, 512)
+        rwWords[0]   = 0xdead_beef_cafe_babe
+        rwWords[511] = 0x1234_5678_9abc_def0
+        let roWords = pm.sliceMut[u64](roPage, 512)
+        roWords[0]   = 0xface_b00c_dead_c0de
+
+        let _m1 = match vm.mapUserPage(mut &cowPool, pm, srcCr3, 0x0000_0000_0040_0000, rwPage, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_)  { true }
+            Err(_) { return 1205 }
+        }
+        let _m2 = match vm.mapUserPage(mut &cowPool, pm, srcCr3, 0x0000_0000_0040_1000, roPage, vm.PTE_NX) {
+            Ok(_)  { true }
+            Err(_) { return 1206 }
+        }
+        if cowPool.getRef(pm, rwPage) != 1 || cowPool.getRef(pm, roPage) != 1 { return 1207 }
+
+        let dstCr3 = match vm.cloneUserAddressSpace(mut &cowPool, pm, KERNEL_CR3_PHYS, srcCr3) {
+            Ok(c)  { c }
+            Err(_) { return 1208 }
+        }
+        let dstRwPage = match vm.lookupUserPage(pm, dstCr3, 0x0000_0000_0040_0000) {
+            Some(p) { p }
+            None    { return 1209 }
+        }
+        if dstRwPage != rwPage { return 1210 }
+        if cowPool.getRef(pm, rwPage) != 2 || cowPool.getRef(pm, roPage) != 2 { return 1211 }
+
+        let sRwPte = match vm.lookupUserPte(pm, srcCr3, 0x0000_0000_0040_0000) { Some(v) { v } None { return 1212 } }
+        let dRwPte = match vm.lookupUserPte(pm, dstCr3, 0x0000_0000_0040_0000) { Some(v) { v } None { return 1213 } }
+        if (sRwPte & vm.PTE_COW) == 0 || (sRwPte & vm.PTE_WRITABLE) != 0 { return 1214 }
+        if (dRwPte & vm.PTE_COW) == 0 || (dRwPte & vm.PTE_WRITABLE) != 0 { return 1215 }
+
+        let dRoPte = match vm.lookupUserPte(pm, dstCr3, 0x0000_0000_0040_1000) { Some(v) { v } None { return 1216 } }
+        if (dRoPte & vm.PTE_COW) != 0 || (dRoPte & vm.PTE_WRITABLE) != 0 { return 1217 }
+        if vm.resolveCowPage(mut &cowPool, pm, dstCr3, 0x0000_0000_0040_1000) { return 1218 }
+
+        // Resolve COW write fault in dstCr3 -> allocates new private frame and decrements rwPage refcount to 1
+        if !vm.resolveCowPage(mut &cowPool, pm, dstCr3, 0x0000_0000_0040_0100) { return 1219 }
+        let newDstRwPage = match vm.lookupUserPage(pm, dstCr3, 0x0000_0000_0040_0000) {
+            Some(p) { p }
+            None    { return 1220 }
+        }
+        if newDstRwPage == rwPage { return 1221 }
+        if cowPool.getRef(pm, rwPage) != 1 || cowPool.getRef(pm, newDstRwPage) != 1 { return 1222 }
+        let newDstW = pm.sliceMut[u64](newDstRwPage, 512)
+        if newDstW[0] != 0xdead_beef_cafe_babe || newDstW[511] != 0x1234_5678_9abc_def0 { return 1223 }
+        newDstW[0] = 0xaaaa_bbbb_cccc_dddd
+        if rwWords[0] != 0xdead_beef_cafe_babe { return 1224 }
+
+        // Resolve COW write fault in srcCr3 (sole owner, ref==1) -> in-place upgrade without new frame
+        if !vm.resolveCowPage(mut &cowPool, pm, srcCr3, 0x0000_0000_0040_0000) { return 1225 }
+        let srcRwAfter = match vm.lookupUserPage(pm, srcCr3, 0x0000_0000_0040_0000) { Some(p) { p } None { return 1226 } }
+        if srcRwAfter != rwPage { return 1227 }
+        let sRwPteAfter = match vm.lookupUserPte(pm, srcCr3, 0x0000_0000_0040_0000) { Some(v) { v } None { return 1228 } }
+        if (sRwPteAfter & vm.PTE_COW) != 0 || (sRwPteAfter & vm.PTE_WRITABLE) == 0 { return 1229 }
+
+        let _f1 = vm.freeUserAddressSpace(mut &cowPool, pm, dstCr3)
+        let _f2 = vm.freeUserAddressSpace(mut &cowPool, pm, srcCr3)
+        if cowPool.livePages() != baseline { return 1230 }
+
+        return 0
+    }
+
     return 999
 }
 """
@@ -1520,6 +1597,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 11 failed rc=%d\\n", rc); return 1; }
     printf("PASS Phase B B1+B2: crc32c(\\"123456789\\")==0xe3069283, 8-slot DMA headroom, tiered WLM + 32ms floor, SQE_F_IO_LINK & -EBADMSG\\n");
+
+    /* ---- Step 12: Phase 17 COW cloneUserAddressSpace + resolveCowPage + refcount zero-leak ---- */
+    rc = bspMain(12, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 12 failed rc=%d\\n", rc); return 1; }
+    printf("PASS Phase 17 COW: cloneUserAddressSpace shared-frame refcounting + resolveCowPage + zero-leak\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

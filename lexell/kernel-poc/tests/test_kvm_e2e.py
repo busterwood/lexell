@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zipfile
 
 KERNEL_POC = Path(__file__).resolve().parent.parent
 REPO_ROOT = KERNEL_POC.parent.parent
@@ -2303,6 +2304,142 @@ def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def build_python314_zip_bytes() -> bytes:
+    stdlib = Path("/usr/lib/python3.14")
+    items = [
+        "encodings", "json", "re", "collections",
+        "os.py", "posixpath.py", "genericpath.py", "stat.py", "codecs.py",
+        "io.py", "abc.py", "_collections_abc.py", "functools.py", "types.py",
+        "enum.py", "copyreg.py", "operator.py", "keyword.py", "reprlib.py",
+        "warnings.py", "linecache.py", "tokenize.py", "token.py",
+        "sre_compile.py", "sre_parse.py", "sre_constants.py",
+        "_weakrefset.py", "weakref.py", "copy.py", "contextlib.py",
+    ]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for item in items:
+            p = stdlib / item
+            if not p.exists():
+                continue
+            if p.is_dir():
+                for py in sorted(p.glob("*.py")):
+                    zf.write(py, f"{item}/{py.name}")
+            else:
+                zf.write(p, item)
+    return buf.getvalue()
+
+
+def test_gate22_cow_ext2_bash_python3(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 22] Running COW fork() + multi-group/double-indirect ext2 (5 MiB) + host /usr/bin/bash & /usr/bin/python3...")
+    g22_dir = tmpdir / "gate22_cow_bash_py"
+    iso_root = g22_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase17_cow_bash_py_test.c"),
+        "-o", str(boot_dir / "phase17_test.elf"),
+    ])
+    wc_bin = g22_dir / "wc"
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "u_wc.c"),
+        "-o", str(wc_bin),
+    ])
+
+    host_bash = Path("/usr/bin/bash")
+    host_py = Path("/usr/bin/python3").resolve()
+    math_so = Path("/usr/lib/python3.14/lib-dynload/math.cpython-314-x86_64-linux-gnu.so")
+    for req in (host_bash, host_py, math_so):
+        if not req.exists():
+            raise RuntimeError(f"Missing required host binary/library for Gate 22: {req}")
+
+    host_libs = collect_host_ldd_libs([host_bash, host_py])
+    py_zip_bytes = build_python314_zip_bytes()
+    print(f"  [Gate 22] Packaging host deps: {sorted(host_libs.keys())}, python314.zip={len(py_zip_bytes)} B")
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "bin/wc", wc_bin.read_bytes(), 0o755)
+        add_tar_bytes(tf, "usr/bin/bash", host_bash.read_bytes(), 0o755)
+        add_tar_bytes(tf, "usr/bin/python3", host_py.read_bytes(), 0o755)
+        add_tar_bytes(tf, "usr/lib/python314.zip", py_zip_bytes, 0o644)
+        add_tar_bytes(tf, "usr/lib/python3.14/lib-dynload/math.so", math_so.read_bytes(), 0o755)
+        for arcname, real_path in sorted(host_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase17_test.elf\n"
+        "    module_cmdline: phase17_test\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext2_img = g22_dir / "ext2_16m.img"
+    ext2_img.write_bytes(b"\0" * (16 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext2", "-b", "4096", "-g", "1024", "-F", "-L", "lexell16m", str(ext2_img)])
+
+    iso_path = g22_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext2_img, timeout=120)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 22 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[core 0] mounted ustar initramfs",
+        "[phase17 @ core 0] COW fork() 4 MiB isolation PASS",
+        "[phase17 @ core 0] host /usr/bin/bash pipeline output=5 PASS",
+        "PY314_OK LexellKernel 55 12",
+        "[phase17 @ core 0] ext2 5 MiB double-indirect + multi-group PASS",
+        "PHASE17_GATE22_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 22 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 22 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 24:
+        raise RuntimeError(
+            f"Gate 22 leaked physical frames! Expected live_pages == 24 (ext2 baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    run_checked(["e2fsck", "-fn", str(ext2_img)])
+    py_json_res = run_checked(["debugfs", "-R", "cat /py_out.json", str(ext2_img)])
+    if py_json_res.stdout.strip() != '{"fib10": 55, "kernel": "LexellKernel", "sqrt": 12}':
+        raise RuntimeError(f"Gate 22 /py_out.json mismatch: {py_json_res.stdout!r}")
+    big_stat_res = run_checked(["debugfs", "-R", "stat /big5m.bin", str(ext2_img)])
+    if "Size: 5242880" not in big_stat_res.stdout:
+        raise RuntimeError(f"Gate 22 /big5m.bin stat mismatch:\n{big_stat_res.stdout}")
+
+    print(
+        f"  PASS Gate 22 (COW fork + bash + Python 3.14 + 5 MiB ext2): QEMU exit=33, "
+        f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 24), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -2326,11 +2463,12 @@ def main() -> int:
         test_gate19_shadow_pair_and_hotswap(tmpdir, kbuild)
         test_gate20_native_lexell_app(tmpdir, kbuild)
         test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
+        test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-21) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-22) PASSED!")
     return 0
 
 
