@@ -31,6 +31,8 @@
 .equ CL_HOTSWAP_TIMER_RIP,   208
 .equ CL_HOTSWAP_BLK_RIP,     216
 .equ CL_HOTSWAP_UPDATE_IDT,  224
+.equ CL_NVME_IRQS,           240
+.equ CL_VFIO_IRQ_PENDING,      254
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -234,6 +236,113 @@ isr_virtio_blk:
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
     and rsp, -16
     call onVirtioBlkIrq
+
+/* =========================================================================
+ * 3B. VECTOR 0x34: PER-CORE NVME MSI-X COMPLETION
+ * ========================================================================= */
+.global isr_nvme_irq
+.align 16
+isr_nvme_irq:
+    test byte ptr [rsp + 8], 3
+    jnz .Lnvme_from_user
+
+    push rax
+    push rcx
+    push rdx
+    inc qword ptr gs:[CL_NVME_IRQS]
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+.Lnvme_from_user:
+    swapgs
+    push rax
+    push rcx
+    push rdx
+    inc qword ptr gs:[CL_NVME_IRQS]
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    swapgs
+    iretq
+
+/* =========================================================================
+ * 3C. VECTOR 0x35: LEXVFIO RING-3 MSI-X FORWARDING (LXL_CQE_IRQ)
+ * ========================================================================= */
+.global isr_vfio_irq
+.align 16
+isr_vfio_irq:
+    test byte ptr [rsp + 8], 3
+    jnz .Lvfio_from_user
+
+    /* Fired during Ring 0 `sti; hlt; cli` idle wait: record pending flag, ACK EOI, return to scheduleNext */
+    push rax
+    push rcx
+    push rdx
+    mov byte ptr gs:[CL_VFIO_IRQ_PENDING], 1
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+.Lvfio_from_user:
+    swapgs
+    push r15
+    mov r15, qword ptr gs:[CL_ACTIVE_TCB]
+
+    mov qword ptr [r15 + REG_RAX], rax
+    mov qword ptr [r15 + REG_RBX], rbx
+    mov qword ptr [r15 + REG_RCX], rcx
+    mov qword ptr [r15 + REG_RDX], rdx
+    mov qword ptr [r15 + REG_RSI], rsi
+    mov qword ptr [r15 + REG_RDI], rdi
+    mov qword ptr [r15 + REG_RBP], rbp
+    mov qword ptr [r15 + REG_R8],  r8
+    mov qword ptr [r15 + REG_R9],  r9
+    mov qword ptr [r15 + REG_R10], r10
+    mov qword ptr [r15 + REG_R11], r11
+    mov qword ptr [r15 + REG_R12], r12
+    mov qword ptr [r15 + REG_R13], r13
+    mov qword ptr [r15 + REG_R14], r14
+    pop rax
+    mov qword ptr [r15 + REG_R15], rax
+
+    mov rax, qword ptr [rsp + 0]
+    mov qword ptr [r15 + REG_RIP], rax
+    mov rax, qword ptr [rsp + 16]
+    mov qword ptr [r15 + REG_RFLAGS], rax
+    mov rax, qword ptr [rsp + 24]
+    mov qword ptr [r15 + REG_RSP], rax
+    mov byte ptr  [r15 + TCB_ENTRY_MODE], 0
+
+    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+
+    mov ecx, 0x0000080b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+
+    rdgsbase rdi
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    mov ecx, 0x35
+    xor r8d, r8d
+    xor r9d, r9d
+    and rsp, -16
+    call onUserFault
 
 /* =========================================================================
  * 4. RESUME TCB: lxl_resume_tcb(rdi = &CoreLocal, rsi = &Tcb): never

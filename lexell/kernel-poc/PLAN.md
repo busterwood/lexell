@@ -288,3 +288,20 @@ Before compiling `lib/*.lxl` and `kernel/*.lxl`, inspect the Lexell compiler (`c
 - **Phase 18 (Gate 23):** `virtio-net-pci` MSI-X RX IRQ (`vector 0x30`), dynamic TCP sliding window + window-update ACKs + retransmission, unmodified host `/usr/bin/curl` (27 `.so` libs, 8 KiB HTTP in 23 ms, `live_pages == 58`), and **in-guest self-compiling + live self-hot-swapping `LexellKernel`** (`/bin/lxlc` 198 ms + `/usr/bin/as` 14 ms + `/usr/bin/ld` 12 ms + live `SYS_LEXELL_KEXEC_CORE` 1 ms → `0.3.0-self-compiled-in-guest`, `live_pages == 22 + 125`).
 - **Phase 19 (Gate 24):** Zero-syscall `LXL_OP_NET_RECV`/`LXL_OP_NET_SEND` + chained `BLK_READ_4K -> VERIFY_CRC32C -> NET_SEND` (`io_syscalls=0`, `-EBADMSG` abort), live WLM P99 benchmark (unloaded 25/38 µs vs. saturated 40/59 µs under 274 batch ops), and **50/50 zero-drop HTTP 200 OK live hot-swap** across `v1 -> v2`.
 - **Phase 20 (Gate 25):** Dynamic N-core SMP scaling (`MAX_CORES = 16`, 256 KiB/core boot-carved arenas, verified live on **`-smp 8`** with 12 `musl` pthreads + O(1)-bucketed futex + TLB shootdowns, `live_pages == 22`), native **PCIe NVMe** driver (`/dev/nvme0n1`, 4 × 4 KiB read/write verified on host disk), **Limine 1280×800×32 framebuffer console** (`/proc/fb`), and **PS/2 i8042 keyboard** driver (`kernel/kbd.lxl`).
+
+---
+
+## Hardware Driver & IOMMU User-Space Architecture (ALL DONE — Gates 26–29, `docs/DRIVER_ARCHITECTURE.md`)
+
+**Core Mandate:** Keep Ring-0 permanently under **~25,000 LOC** (achieved: **`24,037` LOC** with all four milestones M1–M4 live-verified!) by targeting modern ring-buffer silicon natively (Tier 1) and running complex vendor drivers in **IOMMU-fenced Ring-3 processes (LexVFIO)** over zero-syscall `lexring` SPSC queues + `LXL_OP_GRANT_PAGES`.
+
+- **Driver M1 (DONE — Gate 26 — ACPI/ECAM, PAT WC/UC, `/dev/fb0`, Multi-Queue NVMe):**
+  - Limine RSDP request + static ACPI parser (`kernel/acpi.lxl`: `MADT`, `MCFG` PCIe ECAM MMIO config space `98` reads, `DMAR` `0xfed90000`, `FADT` `0x608`) + `/proc/acpi`.
+  - `IA32_PAT` MSR initialization on every core (`0x0007010600070106`) for deterministic UC (MMIO) + WC (framebuffer), `PTE_MMIO` guard, Ring-3 `/dev/fb0` WC `mmap` + `FBIOGET_*SCREENINFO`, and 2-queue per-core MSI-X NVMe (`17` IRQs across Cores 0 & 1, `32 KiB` host disk verified, `live_pages=30`).
+- **Driver M2 (DONE — Gate 27 — Intel VT-d IOMMU & LexVFIO Ring-3 Driver Framework):**
+  - Ring-0 Intel VT-d DMA remapping (`kernel/iommu.lxl`, 409 LOC) + LexVFIO capability syscalls `460..463` (`kernel/vfio.lxl`, 796 LOC) + `/proc/pci` + MSI-X vector `0x35` (`LXL_CQE_F_IRQ`) + automatic VT-d revoke & PCIe FLR on process exit/crash.
+  - Gate 27 live on QEMU `q35` + `-device intel-iommu,intremap=on`: Ring-3 NVMe Identify (`SN='VFIO0001'`) via `LXL_CQE_F_IRQ` (`0` syscalls), hardware VT-d rogue-DMA rejection (`faults=1 addr=0x200000 sid=0x0028 reason=0x05`), `SIGSEGV` → FLR → gen bump `1→2→3` → clean re-claim (`live_pages=33`).
+- **Driver M3 (DONE — Gate 28 — Ring-3 IOMMU-Fenced Bare-Metal Intel `e1000e` NIC Driver):**
+  - 100% Ring-3 Intel 82574L (`e1000e`) driver (`userspace/driver_m3_e1000e.c`, **0 `e1000e` LOC in Ring 0**) over LexVFIO + Core 1 app worker (`userspace/driver_m3_app.c`) exchanging RX/TX frames zero-copy via `SQE_F_GRANT_VFIO_DMA` (`GRANT_MODE_SHARE_RO`/`MOVE`), serving `6` live host UDP echoes across mid-stream `SIGKILL`/respawn (`faults=0`, `live_pages=27`, `0.43s`).
+- **Driver M4 (DONE — Gate 29 — Ring-3 xHCI USB 3.x Host Controller + HID/Mass Storage):**
+  - 100% Ring-3 xHCI USB 3.x host controller + USB HID boot keyboard + USB BOT mass storage (`userspace/driver_m4_xhci.c`, **0 USB LOC in Ring 0**) over LexVFIO on QEMU `q35` + `intel-iommu` + `qemu-xhci` (`33` MSI-X IRQs, `INQUIRY`/`READ(10)`/`WRITE(10)` verified on host `usb.img`, `faults=0`, `live_pages=27`, `0.54s`).

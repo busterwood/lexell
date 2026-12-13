@@ -17,6 +17,7 @@ import "./uaccess"
 import "./fdops"
 import "./signals"
 import "./syscall_net"
+import "./vfio"
 
 fn kernelRelease(): &str {
     return "0.1.0-shared-nothing"
@@ -487,14 +488,16 @@ fn drainNativeSqAndTee(
         let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
         oldCqTail = ctrl[0].cqTail
     }
-    let wake = lexring.drainNativeSq(
+    let wake = lexring.drainNativeSqWithIommu(
         mut &core.nativeRing,
         mut &core.blkQueue,
         txPeer,
         pm,
         ownerEnclave,
         mut &core.net,
-        &fdSockMap
+        &fdSockMap,
+        mut &core.iommu,
+        mut &core.vfio
     )
     if doTee {
         let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
@@ -1280,7 +1283,9 @@ pub fn onSyscallTrap(
                 match vm.lookupUserPte(pm, cr3, pageVa) {
                     Some(e1) {
                         var flags = pteFlags
-                        if (e1 & vm.PTE_COW) != 0 {
+                        if (e1 & vm.PTE_MMIO) != 0 {
+                            flags |= vm.PTE_MMIO | (e1 & (vm.PTE_PWT | vm.PTE_PCD))
+                        } else if (e1 & vm.PTE_COW) != 0 {
                             if (a3 & PROT_WRITE) != 0 {
                                 let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa)
                             } else {
@@ -1321,15 +1326,17 @@ pub fn onSyscallTrap(
                 while pageVa < endVa {
                     match vm.detachUserPage(pm, cr3, pageVa) {
                         Some(entry) {
-                            detached[detCount] = entry & vm.PTE_ADDR_MASK
-                            detCount += 1
-                            if detCount == 64 {
-                                arch.writeCr3(cr3)
-                                performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
-                                for k in 0..detCount {
-                                    core.pool.freeFrame(pm, detached[k])
+                            if (entry & vm.PTE_MMIO) == 0 {
+                                detached[detCount] = entry & vm.PTE_ADDR_MASK
+                                detCount += 1
+                                if detCount == 64 {
+                                    arch.writeCr3(cr3)
+                                    performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
+                                    for k in 0..detCount {
+                                        core.pool.freeFrame(pm, detached[k])
+                                    }
+                                    detCount = 0
                                 }
-                                detCount = 0
                             }
                         }
                         None {}
@@ -1508,19 +1515,23 @@ pub fn onSyscallTrap(
             handleNanosleep(core, txPeer, rxPeer, pm, idx, a3, a2 == TIMER_ABSTIME)
         }
         lexring.SYS_LEXELL_SETUP_RINGS {
-            match lexring.setupRingsForTask(
-                mut &core.pool,
-                pm,
-                core.tcbs[idx].regs.cr3,
-                byte(idx),
-                core.defaultPipeHandle
-            ) {
-                Ok(attached) {
-                    core.nativeRing = attached
-                    core.tcbs[idx].regs.rax = lexring.USER_RING_VADDR
-                }
-                Err(_) {
-                    core.tcbs[idx].regs.rax = ~u64(11) // -ENOMEM
+            if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
+                core.tcbs[idx].regs.rax = lexring.USER_RING_VADDR
+            } else {
+                match lexring.setupRingsForTask(
+                    mut &core.pool,
+                    pm,
+                    core.tcbs[idx].regs.cr3,
+                    byte(idx),
+                    core.defaultPipeHandle
+                ) {
+                    Ok(attached) {
+                        core.nativeRing = attached
+                        core.tcbs[idx].regs.rax = lexring.USER_RING_VADDR
+                    }
+                    Err(_) {
+                        core.tcbs[idx].regs.rax = ~u64(11) // -ENOMEM
+                    }
                 }
             }
             resumeActiveSlot(core, idx)
@@ -1627,6 +1638,29 @@ pub fn onSyscallTrap(
                 panic("test frr")
             }
             core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            resumeActiveSlot(core, idx)
+        }
+        vfio.SYS_LEXELL_VFIO_CLAIM {
+            core.tcbs[idx].regs.rax = handleVfioClaim(core, pm, idx, a1, a2)
+            resumeActiveSlot(core, idx)
+        }
+        vfio.SYS_LEXELL_VFIO_BIND_IRQ {
+            if core.coreId != 0 || !core.iommu.enabled {
+                core.tcbs[idx].regs.rax = ~u64(18) // -ENODEV
+            } else {
+                let res = core.vfio.bindIrq(
+                    mut &core.pool, pm, mut &core.acpi, core.kernelCr3, core.hhdmBase, byte(idx), a1, a2, a3
+                )
+                core.tcbs[idx].regs.rax = if res < 0 { 0 -% u64(-int(res)) } else { u64(res) }
+            }
+            resumeActiveSlot(core, idx)
+        }
+        vfio.SYS_LEXELL_VFIO_RELEASE {
+            core.tcbs[idx].regs.rax = handleVfioRelease(core, pm, idx, a1, a2)
+            resumeActiveSlot(core, idx)
+        }
+        vfio.SYS_LEXELL_VFIO_POLL_FAULTS {
+            core.tcbs[idx].regs.rax = handleVfioPollFaults(core, pm, idx, a1)
             resumeActiveSlot(core, idx)
         }
         SYS_FUTEX {
@@ -1853,7 +1887,7 @@ fn handleMmap(
             resumeActiveSlot(core, idx)
         }
         fe = core.tcbs[idx].fds[int(rawFd)]
-        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_EXT2_FILE {
+        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_EXT2_FILE && fe.kind != tcb.FD_DEV_FB0 {
             core.tcbs[idx].regs.rax = ~u64(8) // -EBADF
             resumeActiveSlot(core, idx)
         }
@@ -1861,6 +1895,50 @@ fn handleMmap(
             core.tcbs[idx].regs.rax = ~u64(12) // -EACCES
             resumeActiveSlot(core, idx)
         }
+    }
+
+    if !isAnon && fe.kind == tcb.FD_DEV_FB0 {
+        if !core.fb.ready {
+            core.tcbs[idx].regs.rax = ~u64(18) // -ENODEV
+            resumeActiveSlot(core, idx)
+        }
+        let fbSize = u64(core.fb.pitch) * u64(core.fb.height)
+        let fbPhys = if core.fb.addr >= core.hhdmBase { core.fb.addr - core.hhdmBase } else { core.fb.addr }
+        if a6 >= fbSize || (fbPhys & 0xfff) != 0 {
+            core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            resumeActiveSlot(core, idx)
+        }
+        let availAligned = ((fbSize - a6) + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let reqAligned   = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let mapLen       = if reqAligned < availAligned { reqAligned } else { availAligned }
+        var fbBaseVa: u64 = 0
+        if isFixed {
+            if (a1 & 0xfff) != 0 || a1 >= 0x0000_7fff_0000_0000 || mapLen > (0x0000_7fff_0000_0000 - a1) {
+                core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+                resumeActiveSlot(core, idx)
+            }
+            fbBaseVa = a1
+        } else {
+            fbBaseVa = core.tcbs[idx].mmapNext
+            if fbBaseVa == 0 { fbBaseVa = uaccess.USER_MMAP_BASE }
+            if fbBaseVa >= 0x0000_7fff_0000_0000 || mapLen >= (0x0000_7fff_0000_0000 - fbBaseVa) {
+                core.tcbs[idx].regs.rax = ~u64(11) // -ENOMEM
+                resumeActiveSlot(core, idx)
+            }
+            core.tcbs[idx].mmapNext = fbBaseVa + mapLen
+        }
+        let cr3 = core.tcbs[idx].regs.cr3
+        match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, fbBaseVa, fbPhys + a6, mapLen, true) {
+            Ok(_) {
+                if isFixed { arch.writeCr3(cr3) }
+                core.tcbs[idx].regs.rax = fbBaseVa
+            }
+            Err(e) {
+                if !isFixed { core.tcbs[idx].mmapNext = fbBaseVa }
+                core.tcbs[idx].regs.rax = 0 -% u64(-e)
+            }
+        }
+        resumeActiveSlot(core, idx)
     }
 
     let alignedLen = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
@@ -1891,14 +1969,17 @@ fn handleMmap(
     var ok     = true
     while pageVa < endVa {
         var frame: u64 = 0
-        match vm.lookupUserPage(pm, cr3, pageVa) {
-            Some(existingPhys) {
-                if core.pool.getRef(pm, existingPhys) > 1 {
+        match vm.lookupUserPte(pm, cr3, pageVa) {
+            Some(existingPte) {
+                let existingPhys = existingPte & vm.PTE_ADDR_MASK
+                if (existingPte & vm.PTE_MMIO) != 0 || core.pool.getRef(pm, existingPhys) > 1 {
                     match core.pool.allocZeroed(pm) {
                         Some(newFrame) {
                             match vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, newFrame, pteFlags) {
                                 Ok(_) {
-                                    core.pool.freeFrame(pm, existingPhys)
+                                    if (existingPte & vm.PTE_MMIO) == 0 {
+                                        core.pool.freeFrame(pm, existingPhys)
+                                    }
                                     frame = newFrame
                                 }
                                 Err(_) {
@@ -2033,7 +2114,7 @@ fn handleMremap(
         match vm.detachUserPage(pm, cr3, srcVa) {
             Some(entry) {
                 let phys   = entry & vm.PTE_ADDR_MASK
-                let pflags = entry & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_COW)
+                let pflags = entry & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_COW | vm.PTE_MMIO | vm.PTE_PWT | vm.PTE_PCD)
                 match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, phys, pflags) {
                     Ok(_)  { movedPages += 1 }
                     Err(_) {
@@ -2225,6 +2306,12 @@ fn readFromFd(
     }
     if fe.kind == tcb.FD_PROC_FB {
         return fdops.readProcFb(core, pm, idx, int(fd), userVa, count)
+    }
+    if fe.kind == tcb.FD_PROC_ACPI {
+        return fdops.readProcAcpi(core, pm, idx, int(fd), userVa, count)
+    }
+    if fe.kind == tcb.FD_PROC_PCI {
+        return fdops.readProcPci(core, pm, idx, int(fd), userVa, count)
     }
     if fe.kind == tcb.FD_NVME_DEV {
         if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
@@ -3079,6 +3166,9 @@ fn handleExecve(
     if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
         core.nativeRing.reset()
     }
+    vfio.releaseAllForTcb(
+        mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, core.tcbs[idx].regs.cr3, byte(idx)
+    )
     detachAndReleaseGrant(core, txPeer, pm, idx)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbs[idx])
     if core.lastFpuTcbPtr == selfTcbPtr {
@@ -3131,6 +3221,9 @@ pub fn terminateTask(
     if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
         core.nativeRing.reset()
     }
+    vfio.releaseAllForTcb(
+        mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, core.tcbs[idx].regs.cr3, byte(idx)
+    )
     detachAndReleaseGrant(core, txPeer, pm, idx)
 
     for p in 0..pipe.MAX_PIPES {
@@ -3607,6 +3700,9 @@ fn exitThreadAndSchedule(
         }
     }
 
+    vfio.releaseAllForTcb(
+        mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, cr3, byte(idx)
+    )
     detachAndReleaseGrant(core, txPeer, pm, idx)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbs[idx])
     if core.lastFpuTcbPtr == selfTcbPtr {
@@ -3668,6 +3764,9 @@ fn exitGroupOnly(
                 if core.lastFpuTcbPtr == tPtr {
                     core.lastFpuTcbPtr = 0
                 }
+                vfio.releaseAllForTcb(
+                    mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, sharedCr3, byte(t)
+                )
                 detachAndReleaseGrant(core, txPeer, pm, t)
                 core.tcbs[t].regs.cr3      = 0
                 core.tcbs[t].isThread      = false
@@ -3723,6 +3822,9 @@ fn killAndCleanupFaultedTcb(
     if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
         core.nativeRing.reset()
     }
+    vfio.releaseAllForTcb(
+        mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, core.tcbs[idx].regs.cr3, byte(idx)
+    )
     detachAndReleaseGrant(core, txPeer, pm, idx)
     for s in 0..virtio_blk.MAX_SLOTS {
         match core.blkQueue.waiters[s] {
@@ -3772,6 +3874,9 @@ fn killAndCleanupFaultedTcb(
                 if core.lastFpuTcbPtr == tPtr {
                     core.lastFpuTcbPtr = 0
                 }
+                vfio.releaseAllForTcb(
+                    mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, taskCr3, byte(t)
+                )
                 detachAndReleaseGrant(core, txPeer, pm, t)
                 core.tcbs[t].regs.cr3      = 0
                 core.tcbs[t].isThread      = false
@@ -4006,6 +4111,9 @@ pub fn onUserFault(
     if vec == 0xfe {
         onKernelSoftTrap(core, txPeer, rxPeer)
     }
+    if vec == 0x35 {
+        onVfioIrqUser(core, txPeer, rxPeer)
+    }
 
     let pm  = arch.PhysMapper.new(core.hhdmBase)
     let idx = int(core.activeIdx) & tcb.TCB_MASK
@@ -4190,6 +4298,147 @@ pub fn onVirtioBlkIrq(
         syscall_net.pollNetwork(core, pm)
         syscall_net.serviceMuxWaiters(core, pm, arch.loadAcquireU64(&core.ticks))
     }
+    if core.activeIdx != 0xff {
+        core.enqueueReady(core.activeIdx)
+    }
+    scheduleNext(core, txPeer, rxPeer)
+}
+
+fn writeVfioFaultInfo(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    outVa: u64,
+    irqCount: u64
+): bool {
+    let fi = core.vfio.fillFaultInfo(&core.iommu, irqCount)
+    var buf: [32]byte = [0; 32]
+    ring.putU64LE(mut &buf, 0, fi.faultCount)
+    ring.putU64LE(mut &buf, 8, fi.lastFaultAddr)
+    ring.putU64LE(mut &buf, 16, fi.irqCount)
+    ring.putU32LE(mut &buf, 24, fi.flrCount)
+    ring.putU16LE(mut &buf, 28, fi.lastFaultSid)
+    buf[30] = fi.lastFaultReason
+    buf[31] = fi.iommuEnabled
+    return uaccess.copyToUser(mut &core.pool, pm, cr3, outVa, &buf)
+}
+
+fn handleVfioClaim(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, bdfArg: u64, outInfoVa: u64): u64 {
+    if core.coreId != 0 || !core.iommu.enabled {
+        return ~u64(18) // -ENODEV
+    }
+    if outInfoVa == 0 || outInfoVa >= uaccess.USER_STACK_TOP {
+        return ~u64(13) // -EFAULT
+    }
+    var info = vfio.VfioDeviceInfo{
+        bar0Va: 0, bar0Size: 0, dmaVa: 0, dmaIova: 0, dmaSize: 0, handle: 0,
+        bdf: 0, vendorId: 0, deviceId: 0, generation: 0, classCode: 0,
+        hasMsix: 0, hasFlr: 0, domainId: 0, bar0Mapped: 0
+    }
+    let cr3 = core.tcbs[idx].regs.cr3
+    let res = core.vfio.claimDevice(
+        mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, cr3, byte(idx), bdfArg, mut &info
+    )
+    if res < 0 {
+        return 0 -% u64(-int(res))
+    }
+    var buf: [64]byte = [0; 64]
+    ring.putU64LE(mut &buf, 0, info.bar0Va)
+    ring.putU64LE(mut &buf, 8, info.bar0Size)
+    ring.putU64LE(mut &buf, 16, info.dmaVa)
+    ring.putU64LE(mut &buf, 24, info.dmaIova)
+    ring.putU32LE(mut &buf, 32, info.dmaSize)
+    ring.putU32LE(mut &buf, 36, info.handle)
+    ring.putU16LE(mut &buf, 40, info.bdf)
+    ring.putU16LE(mut &buf, 42, info.vendorId)
+    ring.putU16LE(mut &buf, 44, info.deviceId)
+    ring.putU16LE(mut &buf, 46, info.generation)
+    ring.putU32LE(mut &buf, 48, info.classCode)
+    buf[52] = info.hasMsix
+    buf[53] = info.hasFlr
+    ring.putU16LE(mut &buf, 54, info.domainId)
+    ring.putU64LE(mut &buf, 56, info.bar0Mapped)
+    if !uaccess.copyToUser(mut &core.pool, pm, cr3, outInfoVa, &buf) {
+        var dummyIrq: u64 = 0
+        let _ = core.vfio.releaseByHandle(
+            mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, cr3, byte(idx), u64(res), mut &dummyIrq
+        )
+        return ~u64(13) // -EFAULT
+    }
+    return u64(res)
+}
+
+fn handleVfioRelease(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, handleArg: u64, outFaultVa: u64): u64 {
+    if core.coreId != 0 {
+        return ~u64(18) // -ENODEV
+    }
+    if outFaultVa != 0 && outFaultVa >= uaccess.USER_STACK_TOP {
+        return ~u64(13) // -EFAULT
+    }
+    var irqCnt: u64 = 0
+    let cr3 = core.tcbs[idx].regs.cr3
+    let res = core.vfio.releaseByHandle(
+        mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, cr3, byte(idx), handleArg, mut &irqCnt
+    )
+    if res < 0 {
+        return 0 -% u64(-int(res))
+    }
+    if outFaultVa != 0 {
+        if !writeVfioFaultInfo(core, pm, cr3, outFaultVa, irqCnt) {
+            return ~u64(13) // -EFAULT
+        }
+    }
+    return 0
+}
+
+fn handleVfioPollFaults(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, outFaultVa: u64): u64 {
+    if core.coreId != 0 || !core.iommu.enabled {
+        return ~u64(18) // -ENODEV
+    }
+    if outFaultVa == 0 || outFaultVa >= uaccess.USER_STACK_TOP {
+        return ~u64(13) // -EFAULT
+    }
+    core.iommu.pollFaults()
+    if !writeVfioFaultInfo(core, pm, core.tcbs[idx].regs.cr3, outFaultVa, 0) {
+        return ~u64(13) // -EFAULT
+    }
+    return 0
+}
+
+// Entry from trap.S `isr_vfio_irq` (Vector 0x35 MSI-X forwarding to Ring-3 lexring CQ)
+pub fn onVfioIrq(core: mut &tcb.CoreLocal) {
+    let pm = arch.PhysMapper.new(core.hhdmBase)
+    for s in 0..vfio.MAX_VFIO_DEVS {
+        if core.vfio.devs[s].inUse && core.vfio.devs[s].msixEnabled {
+            core.vfio.devs[s].irqCount += 1
+            if core.nativeRing.active && core.vfio.devs[s].ownerTcbIdx == core.nativeRing.ownerTcbIdx {
+                let handle = i32(u32(s) | (u32(core.vfio.devs[s].generation) << 16))
+                let _ = lexring.postNativeCqWithFlags(
+                    &core.nativeRing, pm, core.vfio.devs[s].irqCookie, handle, lexring.LXL_CQE_F_IRQ
+                )
+                let oIdx = int(core.nativeRing.ownerTcbIdx) & tcb.TCB_MASK
+                match core.tcbs[oIdx].state {
+                    tcb.TaskState.Waiting {
+                        match core.tcbs[oIdx].cont {
+                            tcb.SyscallCont.None {
+                                core.enqueueReady(core.nativeRing.ownerTcbIdx)
+                            }
+                            else {}
+                        }
+                    }
+                    else {}
+                }
+            }
+        }
+    }
+}
+
+pub fn onVfioIrqUser(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): never {
+    onVfioIrq(core)
     if core.activeIdx != 0xff {
         core.enqueueReady(core.activeIdx)
     }
@@ -4562,6 +4811,9 @@ fn handleInboundMsg(
                 if arch.readCr3() == core.nativeRing.ownerCr3 {
                     arch.writeCr3(core.nativeRing.ownerCr3)
                 }
+            } else if cmd.mode == lexring.GRANT_MODE_SHARE_RO {
+                let ownerCr3 = core.tcbs[int(cmd.ownerTcbIdx) & tcb.TCB_MASK].regs.cr3
+                let _ = vfio.restoreDmaUserRwIfOwned(&core.vfio, pm, ownerCr3, cmd.ownerTcbIdx, cmd.physBase, cmd.arenaOffset)
             } else if cmd.mode == lexring.GRANT_MODE_MOVE {
                 for p in 0..int(cmd.pageCount) {
                     core.pool.freeFrame(pm, cmd.physBase + u64(p) * pmm.PAGE_SIZE)
@@ -4821,6 +5073,10 @@ pub fn scheduleNext(
     while true {
         core.activeIdx    = 0xff
         core.activeTcbPtr = 0
+        if core.vfioIrqPending != 0 {
+            core.vfioIrqPending = 0
+            onVfioIrq(core)
+        }
         if core.hasSerial {
             pollSerialRx(core, pm)
         }

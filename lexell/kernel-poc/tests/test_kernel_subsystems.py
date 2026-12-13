@@ -34,6 +34,8 @@ import "./vfs"
 import "./kbd"
 import "./fb"
 import "./uaccess"
+import "./iommu"
+import "./vfio"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1470,6 +1472,53 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 15 {
+        // Test 3-level (AW=1) and 4-level (AW=2) VT-d SLPT map/unmap/free zero-leak + VFIO DMA revoke
+        let baseline = core0.pool.livePages()
+        var iom = iommu.CoreIommu.empty()
+        for levelMode in 1..3 {
+            iom.aw = byte(levelMode)
+            let root = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1501 } }
+            let leaf0 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1502 } }
+            let leaf1 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1503 } }
+            if !iom.mapSlptPage(mut &core0.pool, pm, root, 0x1000_0000, leaf0, true) { return 1504 }
+            if !iom.mapSlptPage(mut &core0.pool, pm, root, 0x1000_1000, leaf1, false) { return 1505 }
+            if !iom.unmapSlptPage(pm, root, 0x1000_1000) { return 1506 }
+            if iom.unmapSlptPage(pm, root, 0x1000_1000) { return 1507 }
+            iom.freeSlptTables(mut &core0.pool, pm, root)
+            core0.pool.freeFrame(pm, leaf0)
+            core0.pool.freeFrame(pm, leaf1)
+            if core0.pool.livePages() != baseline { return 1508 }
+        }
+        // Verify 3-level rejects IOVA >= 512 GiB while 4-level accepts it
+        iom.aw = 1
+        let root3 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1509 } }
+        if iom.mapSlptPage(mut &core0.pool, pm, root3, u64(1) << 39, 0x2000, true) { return 1510 }
+        iom.freeSlptTables(mut &core0.pool, pm, root3)
+        if core0.pool.livePages() != baseline { return 1511 }
+
+        // Test revokeDmaFrameIfOwned unmaps SLPT entry and clears dmaFramePhys slot
+        iom.aw = 2
+        core0.vfio.initEmpty()
+        let vRoot = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1512 } }
+        let dFrame = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1513 } }
+        if !iom.mapSlptPage(mut &core0.pool, pm, vRoot, 0x1000_0000, dFrame, true) { return 1514 }
+        core0.vfio.devs[0].inUse = true
+        core0.vfio.devs[0].ownerTcbIdx = 3
+        core0.vfio.devs[0].dmaIovaBase = 0x1000_0000
+        core0.vfio.devs[0].dmaPages = 1
+        core0.vfio.devs[0].slptRootPhys = vRoot
+        core0.vfio.devs[0].dmaFramePhys[0] = dFrame
+        vfio.revokeDmaFrameIfOwned(mut &core0.vfio, mut &iom, pm, 3, dFrame)
+        if core0.vfio.devs[0].dmaFramePhys[0] != 0 { return 1515 }
+        if iom.unmapSlptPage(pm, vRoot, 0x1000_0000) { return 1516 }
+        iom.freeSlptTables(mut &core0.pool, pm, vRoot)
+        core0.pool.freeFrame(pm, dFrame)
+        core0.vfio.initEmpty()
+        if core0.pool.livePages() != baseline { return 1517 }
+        return 0
+    }
+
     return 999
 }
 """
@@ -1783,6 +1832,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 14 failed rc=%d\\n", rc); return 1; }
     printf("PASS Phase 20 Kbd+Fb: Set-1 scancodes (Shift/Ctrl-C/Enter/BS) + 8x8 glyphRow + pixel render + /proc/fb\\n");
+
+    /* ---- Step 15: Driver M2 VT-d 3/4-level SLPT zero-leak & VFIO GRANT_MODE_MOVE revocation ---- */
+    rc = bspMain(15, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 15 failed rc=%d\\n", rc); return 1; }
+    printf("PASS Driver M2 IOMMU+VFIO: 3/4-level SLPT map/unmap/free zero-leak + revokeDmaFrameIfOwned\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

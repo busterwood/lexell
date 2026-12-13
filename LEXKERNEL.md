@@ -122,24 +122,38 @@ You do not have to throw away your existing tools to adopt LexKernel. LexKernel 
 | **QoS / SLA under saturation** | `cgroups` (loses priority in I/O queues) | End-to-end **`EnclaveTag`** + **8 reserved hardware DMA slots** |
 | **Cross-core bulk IPC** | Byte copies + locks | **Zero-copy page-table grants** (`SHARE_RO` / `MOVE`) |
 | **Build toolchain** | Massive C codebase + GCC/Clang | **Native `lxlc --kernel --emit-obj`** (0.15 s build, **zero `gcc`**) |
+| **Vendor device drivers** | 30M+ LOC in Ring 0 (1 bug panics OS) | **IOMMU-fenced Ring-3 LexVFIO** (Ring 0 permanently `< 25K` LOC) |
 | **Linux binaries** | Native | **Unmodified static & dynamic ELF64** (134 syscalls and growing) |
+
+### 6. IOMMU-Fenced Ring-3 Drivers (**LexVFIO** — Ring 0 Permanently `< 25,000` LOC)
+
+Instead of recreating Linux's 30-million-line Ring-0 `drivers/` monolith, LexKernel keeps Ring 0 small (**24,037 LOC**) with standardized ring-buffer silicon (ACPI ECAM, Multi-Queue MSI-X NVMe, VirtIO 1.1+, UEFI GOP `/dev/fb0`), and runs complex vendor hardware (Intel `e1000e` NICs, xHCI USB 3.x) as **ordinary unprivileged Ring-3 processes** fenced by hardware **Intel VT-d IOMMU**:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+  <img alt="LexVFIO IOMMU-fenced Ring-3 driver architecture showing hardware VT-d DMA fencing, UC MMIO BAR mapping, zero-syscall MSI-X LXL_CQE_F_IRQ delivery, zero-copy grants, and PCIe FLR auto-recovery" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+</picture>
+
+→ Architecture spec: **[Hardware Driver Strategy & IOMMU User-Space Architecture](lexell/kernel-poc/docs/DRIVER_ARCHITECTURE.md)**
 
 ---
 
-## What is verified live today (26 automated KVM gates, Gates 0–25)
+## What is verified live today (30 automated KVM gates, Gates 0–29)
 
 Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel with **zero `gcc`** (`lxlc --kernel --emit-obj` + `as` + `ld`, plus `--emit-c` cross-check) and proves the following live on QEMU/KVM:
 
-| Capability | Live KVM Measurement (Gates 0–25) |
+| Capability | Live KVM Measurement (Gates 0–29) |
 |---|---|
-| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `150` `_Static_assert`s, static acyclic `< 12 KiB` stack proof, `0` leaked frames across all 26 gates |
+| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `177` `_Static_assert`s, static acyclic `< 12 KiB` stack proof, **`24,037` Ring-0 LOC (< 25K ceiling)**, `0` leaked frames across all 30 gates |
 | **Zero-GCC native kernel build** | Full kernel compiled directly to x86-64 ELF64 in **0.15 s** (542 KiB) |
 | **In-guest self-compile & live self-hot-swap** | Inside LexellKernel: `lxlc` (**198 ms**) + `as` (**14 ms**) + `ld` (**12 ms**) + live `SYS_LEXELL_KEXEC_CORE` (**1 ms**) upgrades `0.1.0-shared-nothing` → `0.3.0-self-compiled-in-guest` with **0 reboot** |
 | **Zero-drop live HTTP hot-swap under load** | **50/50 HTTP 200 OK** across a live `v1 → v2` kernel swap mid-stream (**0 dropped requests**, **0 dropped tasks**) |
 | **WLM SLA latency under 100% batch saturation** | Unloaded `QOS_LATENCY_SLA`: **25 µs P50 / 38 µs P99**; under 2 saturating `QOS_BATCH_BG` CPU+disk workers (274 ops): **40 µs P50 / 59 µs P99** (0 tail-latency collapse, 0 batch starvation) |
 | **Chained Disk → CRC32C → Net channel** | `BLK_READ_4K → VERIFY_CRC32C → NET_SEND` + `NET_RECV`: **0 I/O syscalls**, 4,096 verified bytes delivered to host TCP client, corrupt CRC aborted with `-74` (`-EBADMSG`) and **0 corrupt bytes sent** |
 | **Zero-copy page-grant IPC & Shadow Pairs** | 64 KiB `SHARE_RO` (hardware `SIGSEGV` RO verified) + 32 KiB `MOVE` with **0 byte copies** & **0 leaked frames** (entire boot-to-shutdown Gate 18 test incl. 24 disk reads, `fork`/`SIGSEGV` probe & CRC32C: 5 timer ticks); Tandem shadow failover in **0 ms tick delta** |
-| **Dynamic N-core SMP & bare-metal hardware** | **8-core `-smp 8`** dynamic boot arenas (12 `musl` pthreads, O(1)-bucketed lock-free futex, TLB shootdowns, `live_pages=22`); **PCIe NVMe** `/dev/nvme0n1` 4 KiB read/write; **Limine 1280×800×32 framebuffer console** (`/proc/fb`) + **PS/2 keyboard** |
+| **Dynamic N-core SMP & bare-metal hardware** | **8-core `-smp 8`** dynamic boot arenas (12 `musl` pthreads, O(1)-bucketed lock-free futex, TLB shootdowns, `live_pages=22`); **ACPI (`MADT`/`MCFG` ECAM/`DMAR`/`FADT`)**, `IA32_PAT` WC+UC, **`/dev/fb0` WC `mmap`**, **2-queue MSI-X NVMe** (`17` IRQs across Cores 0 & 1) |
+| **Intel VT-d IOMMU & LexVFIO Ring-3 drivers** | **Gate 27:** Hardware VT-d blocked rogue DMA (`fault=0x200000 sid=0x0028 reason=0x05`) + Ring-3 NVMe via `LXL_CQE_F_IRQ` + crash/FLR/respawn (`gen 1→2→3`). **Gate 28:** Ring-3 Intel `e1000e` NIC (**0 NIC LOC in Ring 0**) with zero-copy `SQE_F_GRANT_VFIO_DMA` + mid-stream `SIGKILL`/respawn (`6` live host UDP echoes, `faults=0`). **Gate 29:** Ring-3 xHCI USB 3.x (**0 USB LOC in Ring 0**) HID keyboard + BOT mass storage (`33` MSI-X IRQs, `faults=0`, disk verified) |
 | **Unmodified Linux userland** | Arch Linux **`/usr/bin/bash`**, **`/usr/bin/python3` (3.14.10)**, **`/usr/bin/curl`** (27 `.so` libs, 8 KiB HTTP in 23 ms), **`/usr/bin/lua`**, **`/usr/bin/sqlite3`**, COW `fork()`, 4-group 5 MiB double-indirect `ext2` (`e2fsck=0`), `epoll`, Ring-3 signals |
 
 ---
@@ -147,7 +161,7 @@ Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel
 ## Try it yourself
 
 ```bash
-# Run all 22 automated live QEMU/KVM gates (0–21)
+# Run all 30 automated live QEMU/KVM gates (0–29)
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 
 # Boot an interactive LexellKernel serial console
@@ -160,6 +174,7 @@ bash lexell/kernel-poc/scripts/run_interactive.sh
   - [Zero-Downtime Reliability: FRR, FFDC, Shadow Pairs & Live Hot-Swap](lexell/kernel-poc/docs/RELIABILITY_AND_HOTSWAP.md)
   - [Zero-Lock Performance: Shared-Nothing Cores, WLM Enclaves, Channel Programs & Page Grants](lexell/kernel-poc/docs/ZERO_LOCK_PERFORMANCE.md)
   - [Linux Compatibility & Native Lexell Applications](lexell/kernel-poc/docs/LINUX_COMPAT_AND_APPS.md)
+  - [Hardware Driver Strategy & IOMMU User-Space Architecture (LexVFIO)](lexell/kernel-poc/docs/DRIVER_ARCHITECTURE.md)
 - **Engineering & design specifications:**
   - [Mainframe Reliability & Zero-Stop Architecture Spec](lexell/kernel-poc/docs/MAINFRAME_ARCHITECTURE.md)
   - [Core Kernel Architecture](lexell/kernel-poc/docs/ARCHITECTURE.md)
