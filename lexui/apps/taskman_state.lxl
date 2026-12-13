@@ -1,0 +1,883 @@
+// taskman_state: Pure 30-second per-process and 60-second system rolling-window
+// state engine for Taskman. Zero OS imports for deterministic offscreen testing.
+
+import "collections"
+import "strings"
+import "./taskman_types" as tt
+
+// ---------------------------------------------------------------- ring helpers
+
+pub fn allocFloatRing(cap: int): []float {
+    var xs: []float = []
+    for _i in 0..cap {
+        append(mut &xs, 0.0f)
+    }
+    return xs
+}
+
+pub fn ringGet(buf: &[]float, head: int, count: int, cap: int, i: int): float {
+    if i < 0 || i >= count || count <= 0 || cap <= 0 { return 0.0f }
+    let idx = (head - count + i + cap) % cap
+    return buf[idx]
+}
+
+pub fn chronologicalRing(buf: &[]float, head: int, count: int, cap: int): []float {
+    var out: []float = []
+    for i in 0..count {
+        append(mut &out, ringGet(buf, head, count, cap, i))
+    }
+    return out
+}
+
+fn clampPct(v: float): float {
+    if v < 0.0f { return 0.0f }
+    if v > 100.0f { return 100.0f }
+    return v
+}
+
+// ---------------------------------------------------------------- constructors
+
+pub fn emptySnapshot(): tt.SysSnapshot {
+    return tt.SysSnapshot{
+        timestampNs: 0,
+        uptimeSecs: 0,
+        clkTck: 100,
+        numCores: 1,
+        cpuModel: "",
+        osName: "",
+        kernelVer: "",
+        hostname: "",
+        cpuTotal: tt.CpuCoreTick{id: -1, userPct: 0.0f, sysPct: 0.0f, ioWaitPct: 0.0f, totalPct: 0.0f, freqMhz: 0},
+        cores: [],
+        avgFreqMhz: 0,
+        cpuTempMilliC: 0,
+        ctxtPerSec: 0,
+        intrPerSec: 0,
+        openFiles: 0,
+        load1: "",
+        load5: "",
+        load15: "",
+        mem: tt.MemSample{
+            totalKb: 0, availableKb: 0, freeKb: 0, usedKb: 0,
+            buffersKb: 0, cachedKb: 0, dirtyKb: 0,
+            slabReclaimKb: 0, slabUnreclaimKb: 0,
+            committedKb: 0, commitLimitKb: 0,
+            swapTotalKb: 0, swapUsedKb: 0, zramOrigKb: 0, zramComprKb: 0,
+        },
+        disks: [],
+        nets: [],
+        gpus: [],
+        psi: tt.PsiSample{cpuSome10: 0.0f, cpuFull10: 0.0f, memSome10: 0.0f, memFull10: 0.0f, ioSome10: 0.0f, ioFull10: 0.0f},
+        sensors: [],
+        procs: [],
+        services: [],
+        startups: [],
+        users: [],
+    }
+}
+
+pub fn procKey(pid: int, startTime: int): int {
+    return (startTime << 22) ^ pid
+}
+
+fn newProcHistory(s: &tt.ProcTickSample): tt.ProcHistory {
+    return tt.ProcHistory{
+        key: procKey(s.pid, s.startTime),
+        pid: s.pid,
+        ppid: s.ppid,
+        startTime: s.startTime,
+        uid: s.uid,
+        user: s.user.clone(),
+        comm: s.comm.clone(),
+        cmdline: s.cmdline.clone(),
+        cgroup: s.cgroup.clone(),
+        category: s.category,
+        state: s.state,
+        nice: s.nice,
+        priority: s.priority,
+        numThreads: s.numThreads,
+        lastCore: s.lastCore,
+        isKernelThread: s.isKernelThread,
+        alive: true,
+        exitedAgeTicks: 0,
+        prevCpuTicks: 0,
+        prevIoRead: 0,
+        prevIoWrite: 0,
+        prevGpuNs: 0,
+        prevCtxt: 0,
+        hasPrev: false,
+        hasPrevIo: false,
+        hasPrevGpu: false,
+        hasPrevCtxt: false,
+        hasIo: s.hasIo,
+        ioFromCgroup: s.ioFromCgroup,
+        cpuCores: allocFloatRing(tt.PROC_WIN),
+        rssKb: allocFloatRing(tt.PROC_WIN),
+        diskReadBps: allocFloatRing(tt.PROC_WIN),
+        diskWriteBps: allocFloatRing(tt.PROC_WIN),
+        netRxBps: allocFloatRing(tt.PROC_WIN),
+        netTxBps: allocFloatRing(tt.PROC_WIN),
+        gpuPct: allocFloatRing(tt.PROC_WIN),
+        vramKb: allocFloatRing(tt.PROC_WIN),
+        ctxtPerSec: allocFloatRing(tt.PROC_WIN),
+        dtSecs: allocFloatRing(tt.PROC_WIN),
+        ringHead: 0,
+        ringCount: 0,
+        rssKbNow: s.rssKb,
+        pssKbNow: s.pssKb,
+        swapKbNow: s.swapKb,
+        vramKbNow: s.vramKb,
+        gttKbNow: s.gttKb,
+        tcpConns: s.tcpConns,
+        udpConns: s.udpConns,
+        topPeer: s.topPeer.clone(),
+        avgCores30: 0.0f,
+        peakCore30: 0.0f,
+        machPct30: 0.0f,
+        cpuSecs30: 0.0f,
+        singleCorePegged: false,
+        rssPeakKb30: 0,
+        rssDeltaKb30: 0,
+        diskReadAvg30: 0.0f,
+        diskWriteAvg30: 0.0f,
+        diskTotalBytes30: 0.0f,
+        netRxAvg30: 0.0f,
+        netTxAvg30: 0.0f,
+        netTotalBytes30: 0.0f,
+        gpuPctAvg30: 0.0f,
+        vramPeakKb30: 0,
+        ctxtAvg30: 0.0f,
+    }
+}
+
+fn newServiceHistory(sv: &tt.ServiceEntry, key: &str): tt.ServiceHistory {
+    return tt.ServiceHistory{
+        key: key.clone(),
+        unit: sv.unit.clone(),
+        scope: sv.scope.clone(),
+        cgroupPath: sv.cgroupPath.clone(),
+        mainPid: sv.mainPid,
+        prevCpuUsec: 0,
+        prevIoRead: 0,
+        prevIoWrite: 0,
+        hasPrev: false,
+        cpuCores: allocFloatRing(tt.PROC_WIN),
+        memKb: allocFloatRing(tt.PROC_WIN),
+        ioReadBps: allocFloatRing(tt.PROC_WIN),
+        ioWriteBps: allocFloatRing(tt.PROC_WIN),
+        dtSecs: allocFloatRing(tt.PROC_WIN),
+        ringHead: 0,
+        ringCount: 0,
+        avgCores30: 0.0f,
+        memKbNow: sv.memCurrentKb,
+        ioReadAvg30: 0.0f,
+        ioWriteAvg30: 0.0f,
+    }
+}
+
+pub type TaskmanEngine = record {
+    pub tickCount: int
+    pub lastTimestampNs: int
+    pub numCores: int
+    pub clkTck: int
+    pub procs: []tt.ProcHistory
+    pub procIndex: FastMap[int, int]
+
+    // 60-second system history rings (capacity SYS_HIST)
+    pub cpuTotalHist: []float
+    pub cpuSysHist: []float
+    pub cpuCoreHists: [][]float
+    pub memPctHist: []float
+    pub diskActiveHist: []float
+    pub diskReadBpsHist: []float
+    pub diskWriteBpsHist: []float
+    pub netRxBpsHist: []float
+    pub netTxBpsHist: []float
+    pub gpuBusyHist: []float
+    pub psiIoHist: []float
+    pub psiCpuHist: []float
+    pub sysDtHist: []float
+    pub sysHead: int
+    pub sysCount: int
+
+    pub latest: tt.SysSnapshot
+    pub serviceRings: []tt.ServiceHistory
+    pub serviceIndex: FastMap[str, int]
+}
+
+pub fn newEngine(): TaskmanEngine {
+    return TaskmanEngine{
+        tickCount: 0,
+        lastTimestampNs: 0,
+        numCores: 1,
+        clkTck: 100,
+        procs: [],
+        procIndex: newFastMap[int, int](),
+        cpuTotalHist: allocFloatRing(tt.SYS_HIST),
+        cpuSysHist: allocFloatRing(tt.SYS_HIST),
+        cpuCoreHists: [],
+        memPctHist: allocFloatRing(tt.SYS_HIST),
+        diskActiveHist: allocFloatRing(tt.SYS_HIST),
+        diskReadBpsHist: allocFloatRing(tt.SYS_HIST),
+        diskWriteBpsHist: allocFloatRing(tt.SYS_HIST),
+        netRxBpsHist: allocFloatRing(tt.SYS_HIST),
+        netTxBpsHist: allocFloatRing(tt.SYS_HIST),
+        gpuBusyHist: allocFloatRing(tt.SYS_HIST),
+        psiIoHist: allocFloatRing(tt.SYS_HIST),
+        psiCpuHist: allocFloatRing(tt.SYS_HIST),
+        sysDtHist: allocFloatRing(tt.SYS_HIST),
+        sysHead: 0,
+        sysCount: 0,
+        latest: emptySnapshot(),
+        serviceRings: [],
+        serviceIndex: newFastMap[str, int](),
+    }
+}
+
+// ---------------------------------------------------------------- lookup helpers
+
+fn findProcIdx(eng: &TaskmanEngine, pid: int, startTime: int): int {
+    let k = procKey(pid, startTime)
+    match eng.procIndex.find(&k) {
+        Some(idx) {
+            if idx >= 0 && idx < len(eng.procs) {
+                if eng.procs[idx].pid == pid && eng.procs[idx].startTime == startTime {
+                    return idx
+                }
+            }
+        }
+        None {}
+    }
+    for i in 0..len(eng.procs) {
+        if eng.procs[i].pid == pid && eng.procs[i].startTime == startTime {
+            return i
+        }
+    }
+    return -1
+}
+
+pub fn findProcByPid(eng: &TaskmanEngine, pid: int): int {
+    var fallback = -1
+    for i in 0..len(eng.procs) {
+        if eng.procs[i].pid == pid {
+            if eng.procs[i].alive { return i }
+            if fallback < 0 { fallback = i }
+        }
+    }
+    return fallback
+}
+
+pub fn findServiceHistory(eng: &TaskmanEngine, scope: &str, unit: &str): int {
+    let key = scope + ":" + unit
+    match eng.serviceIndex.find(&key) {
+        Some(idx) { return idx }
+        None { return -1 }
+    }
+}
+
+// ---------------------------------------------------------------- per-process & service updates
+
+fn pushProcRing(p: mut &tt.ProcHistory, cpuC: float, rss: float, dr: float, dw: float,
+                nr: float, nt: float, gp: float, vr: float, cx: float, dt: float) {
+    let h = p.ringHead
+    p.cpuCores[h] = cpuC
+    p.rssKb[h] = rss
+    p.diskReadBps[h] = dr
+    p.diskWriteBps[h] = dw
+    p.netRxBps[h] = nr
+    p.netTxBps[h] = nt
+    p.gpuPct[h] = gp
+    p.vramKb[h] = vr
+    p.ctxtPerSec[h] = cx
+    p.dtSecs[h] = dt
+    p.ringHead = (h + 1) % tt.PROC_WIN
+    if p.ringCount < tt.PROC_WIN {
+        p.ringCount += 1
+    }
+}
+
+fn recomputeProcAggregates(p: mut &tt.ProcHistory, numCores: int) {
+    let n = p.ringCount
+    if n <= 0 {
+        p.avgCores30 = 0.0f
+        p.peakCore30 = 0.0f
+        p.machPct30 = 0.0f
+        p.cpuSecs30 = 0.0f
+        p.singleCorePegged = false
+        p.rssPeakKb30 = 0
+        p.rssDeltaKb30 = 0
+        p.diskReadAvg30 = 0.0f
+        p.diskWriteAvg30 = 0.0f
+        p.diskTotalBytes30 = 0.0f
+        p.netRxAvg30 = 0.0f
+        p.netTxAvg30 = 0.0f
+        p.netTotalBytes30 = 0.0f
+        p.gpuPctAvg30 = 0.0f
+        p.vramPeakKb30 = 0
+        p.ctxtAvg30 = 0.0f
+        return
+    }
+
+    var winSecs = 0.0f
+    var cpuSecs = 0.0f
+    var peakCore = 0.0f
+    var rssPeak = 0
+    var oldestRss = 0
+    var hasOldestRss = false
+    var diskReadBytes = 0.0f
+    var diskWriteBytes = 0.0f
+    var netRxBytes = 0.0f
+    var netTxBytes = 0.0f
+    var gpuWeighted = 0.0f
+    var vramPeak = 0
+    var ctxtWeighted = 0.0f
+
+    for i in 0..n {
+        let dt = ringGet(&p.dtSecs, p.ringHead, n, tt.PROC_WIN, i)
+        let c = ringGet(&p.cpuCores, p.ringHead, n, tt.PROC_WIN, i)
+        let r = ringGet(&p.rssKb, p.ringHead, n, tt.PROC_WIN, i)
+        let dr = ringGet(&p.diskReadBps, p.ringHead, n, tt.PROC_WIN, i)
+        let dw = ringGet(&p.diskWriteBps, p.ringHead, n, tt.PROC_WIN, i)
+        let nr = ringGet(&p.netRxBps, p.ringHead, n, tt.PROC_WIN, i)
+        let nt = ringGet(&p.netTxBps, p.ringHead, n, tt.PROC_WIN, i)
+        let gp = ringGet(&p.gpuPct, p.ringHead, n, tt.PROC_WIN, i)
+        let vr = ringGet(&p.vramKb, p.ringHead, n, tt.PROC_WIN, i)
+        let cx = ringGet(&p.ctxtPerSec, p.ringHead, n, tt.PROC_WIN, i)
+
+        winSecs += dt
+        cpuSecs += c * dt
+        if c > peakCore { peakCore = c }
+
+        let rInt = int(r)
+        if rInt > rssPeak { rssPeak = rInt }
+        if !hasOldestRss && rInt > 0 {
+            oldestRss = rInt
+            hasOldestRss = true
+        }
+
+        diskReadBytes += dr * dt
+        diskWriteBytes += dw * dt
+        netRxBytes += nr * dt
+        netTxBytes += nt * dt
+        gpuWeighted += gp * dt
+
+        let vInt = int(vr)
+        if vInt > vramPeak { vramPeak = vInt }
+        ctxtWeighted += cx * dt
+    }
+
+    p.cpuSecs30 = cpuSecs
+    p.peakCore30 = peakCore
+    p.avgCores30 = if winSecs > 0.0f { cpuSecs / winSecs } else { 0.0f }
+    let coresF = if numCores > 0 { float(numCores) } else { 1.0f }
+    p.machPct30 = (p.avgCores30 / coresF) * 100.0f
+    p.singleCorePegged = (p.numThreads == 1 && p.avgCores30 >= 0.85f) || (!p.alive && p.numThreads == 1 && p.peakCore30 >= 0.90f)
+
+    p.rssPeakKb30 = rssPeak
+    p.rssDeltaKb30 = if p.alive && hasOldestRss { p.rssKbNow - oldestRss } else { 0 }
+
+    p.diskReadAvg30 = if winSecs > 0.0f { diskReadBytes / winSecs } else { 0.0f }
+    p.diskWriteAvg30 = if winSecs > 0.0f { diskWriteBytes / winSecs } else { 0.0f }
+    p.diskTotalBytes30 = diskReadBytes + diskWriteBytes
+
+    p.netRxAvg30 = if winSecs > 0.0f { netRxBytes / winSecs } else { 0.0f }
+    p.netTxAvg30 = if winSecs > 0.0f { netTxBytes / winSecs } else { 0.0f }
+    p.netTotalBytes30 = netRxBytes + netTxBytes
+
+    p.gpuPctAvg30 = if winSecs > 0.0f { gpuWeighted / winSecs } else { 0.0f }
+    p.vramPeakKb30 = vramPeak
+    p.ctxtAvg30 = if winSecs > 0.0f { ctxtWeighted / winSecs } else { 0.0f }
+}
+
+fn updateLiveProc(p: mut &tt.ProcHistory, s: &tt.ProcTickSample, dtSecs: float, clkTck: int, numCores: int) {
+    let clkF = if clkTck > 0 { float(clkTck) } else { 100.0f }
+    let coresF = if numCores > 0 { float(numCores) } else { 1.0f }
+
+    var cpuCoresVal = 0.0f
+    if p.hasPrev {
+        let dTicks = s.cpuTicks - p.prevCpuTicks
+        if dTicks > 0 {
+            cpuCoresVal = float(dTicks) / (dtSecs * clkF)
+            if cpuCoresVal > coresF { cpuCoresVal = coresF }
+        }
+    }
+    p.prevCpuTicks = s.cpuTicks
+    p.hasPrev = true
+
+    var diskR = 0.0f
+    var diskW = 0.0f
+    p.hasIo = s.hasIo
+    p.ioFromCgroup = s.ioFromCgroup
+    if s.hasIo {
+        if p.hasPrevIo {
+            let dr = s.ioReadBytes - p.prevIoRead
+            let dw = s.ioWriteBytes - p.prevIoWrite
+            if dr > 0 { diskR = float(dr) / dtSecs }
+            if dw > 0 { diskW = float(dw) / dtSecs }
+        }
+        p.prevIoRead = s.ioReadBytes
+        p.prevIoWrite = s.ioWriteBytes
+        p.hasPrevIo = true
+    } else {
+        p.hasPrevIo = false
+    }
+
+    let netR = if s.netRxBps > 0.0f { s.netRxBps } else { 0.0f }
+    let netW = if s.netTxBps > 0.0f { s.netTxBps } else { 0.0f }
+
+    var gpuP = 0.0f
+    if s.hasGpuEngine {
+        if p.hasPrevGpu {
+            let dg = s.gpuEngineNs - p.prevGpuNs
+            if dg > 0 {
+                gpuP = (float(dg) / (dtSecs * 1000000000.0f)) * 100.0f
+                if gpuP > 100.0f { gpuP = 100.0f }
+            }
+        }
+        p.prevGpuNs = s.gpuEngineNs
+        p.hasPrevGpu = true
+    } else {
+        p.hasPrevGpu = false
+    }
+
+    var ctxtRate = 0.0f
+    if p.hasPrevCtxt {
+        let dc = s.ctxtSwitches - p.prevCtxt
+        if dc > 0 { ctxtRate = float(dc) / dtSecs }
+    }
+    p.prevCtxt = s.ctxtSwitches
+    p.hasPrevCtxt = true
+
+    p.ppid = s.ppid
+    p.uid = s.uid
+    p.user = s.user.clone()
+    p.comm = s.comm.clone()
+    p.cmdline = s.cmdline.clone()
+    p.cgroup = s.cgroup.clone()
+    p.category = s.category
+    p.state = s.state
+    p.nice = s.nice
+    p.priority = s.priority
+    p.numThreads = s.numThreads
+    p.lastCore = s.lastCore
+    p.isKernelThread = s.isKernelThread
+    p.alive = true
+    p.exitedAgeTicks = 0
+
+    p.rssKbNow = s.rssKb
+    p.pssKbNow = s.pssKb
+    p.swapKbNow = s.swapKb
+    p.vramKbNow = s.vramKb
+    p.gttKbNow = s.gttKb
+    p.tcpConns = s.tcpConns
+    p.udpConns = s.udpConns
+    p.topPeer = s.topPeer.clone()
+
+    pushProcRing(p, cpuCoresVal, float(s.rssKb), diskR, diskW, netR, netW, gpuP, float(s.vramKb), ctxtRate, dtSecs)
+    recomputeProcAggregates(p, numCores)
+}
+
+fn updateExitedProc(p: mut &tt.ProcHistory, dtSecs: float, numCores: int) {
+    p.alive = false
+    p.state = byte('X')
+    p.exitedAgeTicks += 1
+    p.rssKbNow = 0
+    p.pssKbNow = -1
+    p.swapKbNow = 0
+    p.vramKbNow = 0
+    p.gttKbNow = 0
+    p.tcpConns = 0
+    p.udpConns = 0
+    pushProcRing(p, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, dtSecs)
+    recomputeProcAggregates(p, numCores)
+}
+
+fn updateServiceHistory(sh: mut &tt.ServiceHistory, sv: &tt.ServiceEntry, dtSecs: float) {
+    var cpuC = 0.0f
+    var ioR = 0.0f
+    var ioW = 0.0f
+    if sh.hasPrev {
+        let dc = sv.cpuUsageUsec - sh.prevCpuUsec
+        if dc > 0 { cpuC = float(dc) / (dtSecs * 1000000.0f) }
+        let dr = sv.ioReadBytes - sh.prevIoRead
+        if dr > 0 { ioR = float(dr) / dtSecs }
+        let dw = sv.ioWriteBytes - sh.prevIoWrite
+        if dw > 0 { ioW = float(dw) / dtSecs }
+    }
+    sh.prevCpuUsec = sv.cpuUsageUsec
+    sh.prevIoRead = sv.ioReadBytes
+    sh.prevIoWrite = sv.ioWriteBytes
+    sh.hasPrev = true
+    sh.cgroupPath = sv.cgroupPath.clone()
+    sh.mainPid = sv.mainPid
+    sh.memKbNow = sv.memCurrentKb
+
+    let h = sh.ringHead
+    sh.cpuCores[h] = cpuC
+    sh.memKb[h] = float(sv.memCurrentKb)
+    sh.ioReadBps[h] = ioR
+    sh.ioWriteBps[h] = ioW
+    sh.dtSecs[h] = dtSecs
+    sh.ringHead = (h + 1) % tt.PROC_WIN
+    if sh.ringCount < tt.PROC_WIN {
+        sh.ringCount += 1
+    }
+
+    var winSecs = 0.0f
+    var cpuSecs = 0.0f
+    var readBytes = 0.0f
+    var writeBytes = 0.0f
+    let n = sh.ringCount
+    for i in 0..n {
+        let dt = ringGet(&sh.dtSecs, sh.ringHead, n, tt.PROC_WIN, i)
+        winSecs += dt
+        cpuSecs += ringGet(&sh.cpuCores, sh.ringHead, n, tt.PROC_WIN, i) * dt
+        readBytes += ringGet(&sh.ioReadBps, sh.ringHead, n, tt.PROC_WIN, i) * dt
+        writeBytes += ringGet(&sh.ioWriteBps, sh.ringHead, n, tt.PROC_WIN, i) * dt
+    }
+    sh.avgCores30 = if winSecs > 0.0f { cpuSecs / winSecs } else { 0.0f }
+    sh.ioReadAvg30 = if winSecs > 0.0f { readBytes / winSecs } else { 0.0f }
+    sh.ioWriteAvg30 = if winSecs > 0.0f { writeBytes / winSecs } else { 0.0f }
+}
+
+// ---------------------------------------------------------------- main ingest
+
+pub fn ingest(eng: mut &TaskmanEngine, snap: tt.SysSnapshot) {
+    var dtSecs = 1.0f
+    if eng.tickCount > 0 {
+        let diffNs = snap.timestampNs - eng.lastTimestampNs
+        if diffNs > 0 {
+            dtSecs = float(diffNs) / 1000000000.0f
+            if dtSecs < 0.1f { dtSecs = 0.1f }
+            if dtSecs > 10.0f { dtSecs = 10.0f }
+        }
+    }
+
+    if snap.numCores > 0 {
+        eng.numCores = snap.numCores
+    } else if len(snap.cores) > 0 {
+        eng.numCores = len(snap.cores)
+    }
+    if snap.clkTck > 0 {
+        eng.clkTck = snap.clkTck
+    }
+
+    // Update 60s system rings
+    let sh = eng.sysHead
+    eng.cpuTotalHist[sh] = clampPct(snap.cpuTotal.totalPct)
+    eng.cpuSysHist[sh] = clampPct(snap.cpuTotal.sysPct)
+
+    while len(eng.cpuCoreHists) < len(snap.cores) {
+        append(mut &eng.cpuCoreHists, allocFloatRing(tt.SYS_HIST))
+    }
+    for ci in 0..len(eng.cpuCoreHists) {
+        if ci < len(snap.cores) {
+            eng.cpuCoreHists[ci][sh] = clampPct(snap.cores[ci].totalPct)
+        } else {
+            eng.cpuCoreHists[ci][sh] = 0.0f
+        }
+    }
+
+    let memPct = if snap.mem.totalKb > 0 {
+        clampPct(float(snap.mem.usedKb) * 100.0f / float(snap.mem.totalKb))
+    } else {
+        0.0f
+    }
+    eng.memPctHist[sh] = memPct
+
+    var diskAct = 0.0f
+    var diskR = 0.0f
+    var diskW = 0.0f
+    for d in &snap.disks {
+        if d.activePct > diskAct { diskAct = d.activePct }
+        if d.readBps > 0.0f { diskR += d.readBps }
+        if d.writeBps > 0.0f { diskW += d.writeBps }
+    }
+    eng.diskActiveHist[sh] = clampPct(diskAct)
+    eng.diskReadBpsHist[sh] = diskR
+    eng.diskWriteBpsHist[sh] = diskW
+
+    var netR = 0.0f
+    var netT = 0.0f
+    for n in &snap.nets {
+        if !n.isLoopback {
+            if n.rxBps > 0.0f { netR += n.rxBps }
+            if n.txBps > 0.0f { netT += n.txBps }
+        }
+    }
+    eng.netRxBpsHist[sh] = netR
+    eng.netTxBpsHist[sh] = netT
+
+    var gpuBusy = 0.0f
+    for g in &snap.gpus {
+        if g.busyPct > gpuBusy { gpuBusy = g.busyPct }
+    }
+    eng.gpuBusyHist[sh] = clampPct(gpuBusy)
+    eng.psiIoHist[sh] = snap.psi.ioSome10
+    eng.psiCpuHist[sh] = snap.psi.cpuSome10
+    eng.sysDtHist[sh] = dtSecs
+
+    eng.sysHead = (sh + 1) % tt.SYS_HIST
+    if eng.sysCount < tt.SYS_HIST {
+        eng.sysCount += 1
+    }
+
+    // Update per-process 30s histories
+    let oldLen = len(eng.procs)
+    var seen: []bool = []
+    for _i in 0..oldLen {
+        append(mut &seen, false)
+    }
+
+    for s in &snap.procs {
+        let idx = findProcIdx(eng, s.pid, s.startTime)
+        if idx >= 0 {
+            if idx < oldLen { seen[idx] = true }
+            updateLiveProc(mut &eng.procs[idx], s, dtSecs, eng.clkTck, eng.numCores)
+        } else {
+            var proc = newProcHistory(s)
+            updateLiveProc(mut &proc, s, dtSecs, eng.clkTck, eng.numCores)
+            let newIdx = len(eng.procs)
+            eng.procIndex.put(proc.key, newIdx)
+            append(mut &eng.procs, proc)
+        }
+    }
+
+    var needPrune = false
+    for i in 0..oldLen {
+        if !seen[i] {
+            updateExitedProc(mut &eng.procs[i], dtSecs, eng.numCores)
+            if eng.procs[i].exitedAgeTicks >= tt.PROC_WIN {
+                needPrune = true
+            }
+        }
+    }
+
+    if needPrune {
+        var oldProcs = replace(mut &eng.procs, [])
+        var kept: []tt.ProcHistory = []
+        eng.procIndex.clear()
+        for p in move(oldProcs) {
+            if p.alive || p.exitedAgeTicks < tt.PROC_WIN {
+                let idx = len(kept)
+                eng.procIndex.put(p.key, idx)
+                append(mut &kept, p)
+            }
+        }
+        eng.procs = kept
+    }
+
+    // Update per-service 30s cgroup histories
+    for sv in &snap.services {
+        let skey = sv.scope + ":" + sv.unit
+        let sIdx = match eng.serviceIndex.find(&skey) {
+            Some(idx) { idx }
+            None { -1 }
+        }
+        if sIdx >= 0 {
+            updateServiceHistory(mut &eng.serviceRings[sIdx], sv, dtSecs)
+        } else {
+            var shEntry = newServiceHistory(sv, &skey)
+            updateServiceHistory(mut &shEntry, sv, dtSecs)
+            let newIdx = len(eng.serviceRings)
+            eng.serviceIndex.put(skey, newIdx)
+            append(mut &eng.serviceRings, shEntry)
+        }
+    }
+
+    eng.tickCount += 1
+    eng.lastTimestampNs = snap.timestampNs
+    eng.latest = snap
+}
+
+// ---------------------------------------------------------------- filtering & consumer ranking
+
+fn containsLower(haystack: &str, needleLower: &str): bool {
+    if len(haystack) < len(needleLower) { return false }
+    let low = strings.toLowerAscii(haystack)
+    return strings.contains(&low, needleLower)
+}
+
+fn procMatchesFilter(p: &tt.ProcHistory, qLower: &str): bool {
+    if containsLower(&p.comm, qLower) { return true }
+    if containsLower(&p.cmdline, qLower) { return true }
+    if containsLower(&p.user, qLower) { return true }
+    if containsLower(&p.cgroup, qLower) { return true }
+    if containsLower(&p.topPeer, qLower) { return true }
+    let pidStr = p.pid.toStr()
+    if strings.contains(&pidStr, qLower) { return true }
+    return false
+}
+
+fn cmpFloatDesc(a: float, b: float): int {
+    if a > b { return -1 }
+    if a < b { return 1 }
+    return 0
+}
+
+fn cmpIntDesc(a: int, b: int): int {
+    if a > b { return -1 }
+    if a < b { return 1 }
+    return 0
+}
+
+fn cmpBoolTrueFirst(a: bool, b: bool): int {
+    if a && !b { return -1 }
+    if !a && b { return 1 }
+    return 0
+}
+
+fn cmpMem(a: &tt.ProcHistory, b: &tt.ProcHistory): int {
+    let m = cmpIntDesc(a.rssKbNow, b.rssKbNow)
+    if m != 0 { return m }
+    return cmpIntDesc(a.rssPeakKb30, b.rssPeakKb30)
+}
+
+fn cmpGpu(a: &tt.ProcHistory, b: &tt.ProcHistory): int {
+    let ga = a.gpuPctAvg30 * 100.0f + float(a.vramKbNow) / 1024.0f
+    let gb = b.gpuPctAvg30 * 100.0f + float(b.vramKbNow) / 1024.0f
+    return cmpFloatDesc(ga, gb)
+}
+
+fn cmpPsi(a: &tt.ProcHistory, b: &tt.ProcHistory): int {
+    let c1 = cmpBoolTrueFirst(a.state == byte('D'), b.state == byte('D'))
+    if c1 != 0 { return c1 }
+    let c2 = cmpBoolTrueFirst(a.singleCorePegged, b.singleCorePegged)
+    if c2 != 0 { return c2 }
+    let c3 = cmpFloatDesc(a.avgCores30, b.avgCores30)
+    if c3 != 0 { return c3 }
+    return cmpFloatDesc(a.diskReadAvg30 + a.diskWriteAvg30, b.diskReadAvg30 + b.diskWriteAvg30)
+}
+
+fn compareConsumer(a: &tt.ProcHistory, b: &tt.ProcHistory, kind: tt.ResourceKind): int {
+    let c = match kind {
+        tt.ResourceKind.Cpu { cmpFloatDesc(a.avgCores30, b.avgCores30) }
+        tt.ResourceKind.Mem { cmpMem(a, b) }
+        tt.ResourceKind.Disk { cmpFloatDesc(a.diskReadAvg30 + a.diskWriteAvg30, b.diskReadAvg30 + b.diskWriteAvg30) }
+        tt.ResourceKind.Net { cmpFloatDesc(a.netRxAvg30 + a.netTxAvg30, b.netRxAvg30 + b.netTxAvg30) }
+        tt.ResourceKind.Gpu { cmpGpu(a, b) }
+        tt.ResourceKind.Psi { cmpPsi(a, b) }
+    }
+    if c != 0 { return c }
+    let al = cmpBoolTrueFirst(a.alive, b.alive)
+    if al != 0 { return al }
+    if a.pid < b.pid { return -1 }
+    if a.pid > b.pid { return 1 }
+    if a.startTime < b.startTime { return -1 }
+    if a.startTime > b.startTime { return 1 }
+    return 0
+}
+
+fn sysLatestRate(a: &[]float, b: &[]float, head: int, count: int): float {
+    if count <= 0 { return 0.0f }
+    let va = ringGet(a, head, count, tt.SYS_HIST, count - 1)
+    let vb = ringGet(b, head, count, tt.SYS_HIST, count - 1)
+    return va + vb
+}
+
+fn sysTotal30Bytes(a: &[]float, b: &[]float, dts: &[]float, head: int, count: int): float {
+    if count <= 0 { return 0.0f }
+    let start = if count > tt.PROC_WIN { count - tt.PROC_WIN } else { 0 }
+    var sum = 0.0f
+    for i in start..count {
+        let rate = ringGet(a, head, count, tt.SYS_HIST, i) + ringGet(b, head, count, tt.SYS_HIST, i)
+        let dt = ringGet(dts, head, count, tt.SYS_HIST, i)
+        sum += rate * dt
+    }
+    return sum
+}
+
+pub fn topConsumers(eng: &TaskmanEngine, kind: tt.ResourceKind, includeExited: bool, filterText: &str, limit: int): tt.ConsumerResult {
+    let qLower = strings.toLowerAscii(filterText)
+    let hasQ = len(qLower) > 0
+    var rows: []int = []
+
+    for i in 0..len(eng.procs) {
+        let p = &eng.procs[i]
+        if !includeExited && !p.alive { continue }
+        if hasQ && !procMatchesFilter(p, &qLower) { continue }
+        append(mut &rows, i)
+    }
+
+    collections.sortBy(mut &rows, fn(ai: &int, bi: &int): int {
+        return compareConsumer(&eng.procs[ai], &eng.procs[bi], kind)
+    })
+
+    if limit > 0 && len(rows) > limit {
+        var trimmed: []int = []
+        for i in 0..limit {
+            append(mut &trimmed, rows[i])
+        }
+        rows = trimmed
+    }
+
+    var unattrRate = 0.0f
+    var unattrTotal30 = 0.0f
+    var unattrHint = ""
+
+    match kind {
+        tt.ResourceKind.Disk {
+            let sysRate = sysLatestRate(&eng.diskReadBpsHist, &eng.diskWriteBpsHist, eng.sysHead, eng.sysCount)
+            var procRate = 0.0f
+            var procTotal30 = 0.0f
+            for p in &eng.procs {
+                procTotal30 += p.diskTotalBytes30
+                if p.alive && p.ringCount > 0 {
+                    let dr = ringGet(&p.diskReadBps, p.ringHead, p.ringCount, tt.PROC_WIN, p.ringCount - 1)
+                    let dw = ringGet(&p.diskWriteBps, p.ringHead, p.ringCount, tt.PROC_WIN, p.ringCount - 1)
+                    procRate += dr + dw
+                }
+            }
+            if sysRate > procRate { unattrRate = sysRate - procRate }
+            let sysTotal30 = sysTotal30Bytes(&eng.diskReadBpsHist, &eng.diskWriteBpsHist, &eng.sysDtHist, eng.sysHead, eng.sysCount)
+            if sysTotal30 > procTotal30 { unattrTotal30 = sysTotal30 - procTotal30 }
+            if unattrRate > 0.0f || unattrTotal30 > 0.0f {
+                unattrHint = "Root / kernel writeback"
+            }
+        }
+        tt.ResourceKind.Net {
+            let sysRate = sysLatestRate(&eng.netRxBpsHist, &eng.netTxBpsHist, eng.sysHead, eng.sysCount)
+            var procRate = 0.0f
+            var procTotal30 = 0.0f
+            var bestUdpIdx = -1
+            var bestUdpCount = 0
+            for i in 0..len(eng.procs) {
+                let p = &eng.procs[i]
+                procTotal30 += p.netTotalBytes30
+                if p.alive {
+                    if p.ringCount > 0 {
+                        let nr = ringGet(&p.netRxBps, p.ringHead, p.ringCount, tt.PROC_WIN, p.ringCount - 1)
+                        let nt = ringGet(&p.netTxBps, p.ringHead, p.ringCount, tt.PROC_WIN, p.ringCount - 1)
+                        procRate += nr + nt
+                    }
+                    if p.udpConns > bestUdpCount {
+                        bestUdpCount = p.udpConns
+                        bestUdpIdx = i
+                    }
+                }
+            }
+            if sysRate > procRate { unattrRate = sysRate - procRate }
+            let sysTotal30 = sysTotal30Bytes(&eng.netRxBpsHist, &eng.netTxBpsHist, &eng.sysDtHist, eng.sysHead, eng.sysCount)
+            if sysTotal30 > procTotal30 { unattrTotal30 = sysTotal30 - procTotal30 }
+            if unattrRate > 0.0f || unattrTotal30 > 0.0f {
+                if bestUdpIdx >= 0 {
+                    let bp = &eng.procs[bestUdpIdx]
+                    unattrHint = $"Active UDP: {bp.comm} ({bp.udpConns})"
+                } else {
+                    unattrHint = "Kernel / non-TCP sockets"
+                }
+            }
+        }
+        tt.ResourceKind.Cpu {}
+        tt.ResourceKind.Mem {}
+        tt.ResourceKind.Gpu {}
+        tt.ResourceKind.Psi {}
+    }
+
+    return tt.ConsumerResult{
+        rows: rows,
+        unattributedRate: unattrRate,
+        unattributedTotal30: unattrTotal30,
+        unattributedHint: unattrHint,
+    }
+}
