@@ -12,8 +12,15 @@
 .equ CL_ACTIVE_TCB,    16
 .equ CL_TX_RING_PTR,   48
 .equ CL_RX_RING_PTR,   56
-.equ CL_FPU_POOL_PTR,  72
-.equ CL_BOOT_CORE_ID,  143
+.equ CL_FPU_POOL_PTR,        72
+.equ CL_ACTIVE_IDX,          142
+.equ CL_BOOT_CORE_ID,        143
+.equ CL_SCHEMA_VERSION,      144
+.equ CL_IN_RECOVERY,         148
+.equ CL_LAST_SYSCALL_NO,     152
+.equ CL_SOFT_TRAP_MSG_PTR,   160
+.equ CL_SOFT_TRAP_MSG_LEN,   168
+.equ CL_SOFT_TRAP_WHERE_PTR, 176
 
 .equ REG_RAX,          0
 .equ REG_RBX,          8
@@ -330,8 +337,9 @@ load_cpu_features_and_gs:
     ltr ax
     lidt [rip + idtr_shared]
 
-    /* Record kernelRsp at CoreLocal + 8 before cpuid/rdmsr clobber rdx */
+    /* Record kernelRsp at CoreLocal + 8 and activeIdx = 0xff before cpuid/rdmsr clobber rdx */
     mov qword ptr [rsi + 8], rdx
+    mov byte ptr  [rsi + CL_ACTIVE_IDX], 0xff
 
     /* Enable SSE/XMM for Ring-3 payloads (kernel uses -mgeneral-regs-only, 0 XMM) */
     mov rax, cr0
@@ -938,6 +946,41 @@ _start_ap3:
 .type rt_kernel_panic, @function
 rt_kernel_panic:
     cli
+    mov r12, rdi                    /* msg */
+    mov r13, rsi                    /* len */
+    mov r14, rdx                    /* where */
+
+    /* Check IA32_GS_BASE for task-context soft-trap Functional Recovery (FRR) */
+    mov ecx, 0xc0000101
+    rdmsr
+    shl rdx, 32
+    or  rax, rdx
+    test rax, rax
+    jz .Lhard_panic
+    cmp dword ptr [rax + CL_SCHEMA_VERSION], 1
+    jne .Lhard_panic
+    cmp qword ptr [rax + CL_KERNEL_RSP], 0
+    je .Lhard_panic
+    cmp byte ptr [rax + CL_ACTIVE_IDX], 0xff
+    je .Lhard_panic
+    cmp byte ptr [rax + CL_IN_RECOVERY], 0
+    jne .Lhard_panic
+
+    mov byte ptr  [rax + CL_IN_RECOVERY], 1
+    mov qword ptr [rax + CL_SOFT_TRAP_MSG_PTR], r12
+    mov qword ptr [rax + CL_SOFT_TRAP_MSG_LEN], r13
+    mov qword ptr [rax + CL_SOFT_TRAP_WHERE_PTR], r14
+    mov rsp, qword ptr [rax + CL_KERNEL_RSP]
+    mov rdi, rax
+    mov rsi, qword ptr [rax + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rax + CL_RX_RING_PTR]
+    mov rcx, 0xfe
+    mov r8,  r13
+    mov r9,  r12
+    and rsp, -16
+    call onUserFault
+
+.Lhard_panic:
     /* If called from any AP stack (Cores 1..3), never touch COM1; just halt. */
     lea rax, [rip + core1_stack_bottom]
     cmp rsp, rax
@@ -964,10 +1007,6 @@ rt_kernel_panic:
     jmp .Lap_panic_halt
 
 .Lbsp_panic:
-    mov r12, rdi                    /* msg */
-    mov r13, rsi                    /* len */
-    mov r14, rdx                    /* where */
-
     lea rsi, [rip + msg_panic_prefix]
     call .Luart_puts_z
 

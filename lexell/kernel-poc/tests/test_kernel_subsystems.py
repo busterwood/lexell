@@ -28,6 +28,7 @@ import "./pipe"
 import "./ring"
 import "./tcb"
 import "./uart"
+import "./wlm"
 import "./sched"
 import "./vfs"
 
@@ -227,8 +228,8 @@ pub fn bspMain(
         core0.tcbs[3].state = tcb.TaskState.Waiting
         core0.tcbs[3].cont  = tcb.SyscallCont.WaitVirtioBlk{physDst: STAGE4_DATA_PHYS, len: 4096}
 
-        let waiter = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 3, byteLen: 4096}
-        if !core0.blkQueue.trySubmit4k(pm, false, 17, STAGE4_DATA_PHYS, waiter) {
+        let waiter = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 3, byteLen: 4096, enclave: wlm.EnclaveTag.defaultInteractive()}
+        if !core0.blkQueue.trySubmit4k(pm, false, 17, STAGE4_DATA_PHYS, waiter, wlm.EnclaveTag.defaultInteractive()) {
             return 203
         }
         if !core0.blkQueue.pendingDoorbell { return 204 }
@@ -319,11 +320,12 @@ pub fn bspMain(
             byteLen: 4096,
             sectorOrArg: 42,
             coroPtr: 0x1234_5678_9abc_def0,
-            pad: [0; 32]
+            enclave: wlm.EnclaveTag.defaultInteractive(),
+            pad: [0; 28]
         }
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
 
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
         if ctrl[0].sqHead != 1 { return 415 }
         if core1.blkQueue.availIdx != 1 { return 416 }
 
@@ -394,11 +396,12 @@ pub fn bspMain(
             byteLen: 4096,
             sectorOrArg: 0,
             coroPtr: 0xfeed_0001,
-            pad: [0; 32]
+            enclave: wlm.EnclaveTag.defaultInteractive(),
+            pad: [0; 28]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         // Core 0 pops OP_PIPE_WRITE from r10 -> direct rendezvous into POSIX_READER_PHYS
         let wMsg = match r10.tryPop() { Some(m) { m } None { return 607 } }
@@ -435,11 +438,12 @@ pub fn bspMain(
             byteLen: 4096,
             sectorOrArg: 0,
             coroPtr: 0xfeed_0002,
-            pad: [0; 32]
+            enclave: wlm.EnclaveTag.defaultInteractive(),
+            pad: [0; 28]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let wMsg2 = match r10.tryPop() { Some(m) { m } None { return 616 } }
         var woken2: u32 = 0
@@ -470,11 +474,12 @@ pub fn bspMain(
                 byteLen: 4096,
                 sectorOrArg: 0,
                 coroPtr: 0xbeef_0000 + u64(k),
-                pad: [0; 32]
+                enclave: wlm.EnclaveTag.defaultInteractive(),
+                pad: [0; 28]
             }
             sqT = sqT +% 1
             arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-            lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+            lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
             let wm = match r10.tryPop() { Some(m) { m } None { return 623 } }
             var wb: u32 = 0
@@ -494,11 +499,12 @@ pub fn bspMain(
             byteLen: 4096,
             sectorOrArg: 0,
             coroPtr: 0xbeef_0010,
-            pad: [0; 32]
+            enclave: wlm.EnclaveTag.defaultInteractive(),
+            pad: [0; 28]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let wm17 = match r10.tryPop() { Some(m) { m } None { return 627 } }
         var wb17: u32 = 0
@@ -539,11 +545,12 @@ pub fn bspMain(
             byteLen: 64,
             sectorOrArg: 0,
             coroPtr: 0xbad_0001,
-            pad: [0; 32]
+            enclave: wlm.EnclaveTag.defaultInteractive(),
+            pad: [0; 28]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let badMsg = match r10.tryPop() { Some(m) { m } None { return 638 } }
         var wbBad: u32 = 0
@@ -569,11 +576,12 @@ pub fn bspMain(
             byteLen: 0,
             sectorOrArg: 0,
             coroPtr: 0xfeed_0099,
-            pad: [0; 32]
+            enclave: wlm.EnclaveTag.defaultInteractive(),
+            pad: [0; 28]
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm)
+        lexring.drainNativeSq(&core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let eofMsg = match r10.tryPop() { Some(m) { m } None { return 644 } }
         if eofMsg.opcode != ring.OP_PIPE_EOF { return 645 }

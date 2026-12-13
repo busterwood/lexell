@@ -41,7 +41,8 @@ REQUIRED_KERNEL_SYMBOLS = [
     "syscall_entry",
     "isr_apic_timer",
     "isr_virtio_blk",
-    "lxl_resume_tcb",
+        "lxl_resume_tcb",
+    "lxl_recover_to_scheduler",
     "rt_kernel_panic",
 ]
 
@@ -1323,6 +1324,77 @@ def test_gate14_epoll_nonblock_signals(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate15_mainframe_frr_ffdc(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 15] Running Phase A Mainframe FRR, FFDC crash ring, /proc/ffdc, and EnclaveTag E2E...")
+    g15_dir = tmpdir / "gate15_ffdc"
+    iso_root = g15_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase14_ffdc_test.c"),
+        "-o", str(boot_dir / "phase14_ffdc_test.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase14_ffdc_test.elf\n"
+        "    module_cmdline: phase14_ffdc_test\n"
+    )
+
+    disk_path = g15_dir / "disk.raw"
+    disk_path.write_bytes(b"\0" * (1024 * 1024))
+
+    iso_path = g15_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=60)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 15 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[FFDC core 0 seq 0]",
+        "[FFDC core 0 seq 1]",
+        "sys=459",
+        "test frr",
+        "PHASE_A_GATE15_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 15 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 15 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(
+            f"Gate 15 leaked physical frames! Expected live_pages == 22, got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 15: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 22 zero-leak baseline), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -1339,11 +1411,12 @@ def main() -> int:
         test_gate12_virtio_net_http(tmpdir, kbuild)
         test_gate13_dynamic_elf_and_host_apps(tmpdir, kbuild)
         test_gate14_epoll_nonblock_signals(tmpdir, kbuild)
+        test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-14) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-15) PASSED!")
     return 0
 
 

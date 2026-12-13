@@ -29,6 +29,8 @@ import "./pmm"
 import "./tcb"
 import "./lexring"
 import "./virtio_blk"
+import "./wlm"
+import "./ffdc"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -43,22 +45,52 @@ pub fn bspMain(
     j: &virtio_blk.VirtqDesc,
     k: &virtio_blk.VirtqUsedElem,
     l: &virtio_blk.VirtioBlkReqHdr,
-    m: &pmm.FramePool
+    m: &pmm.FramePool,
+    n: &wlm.EnclaveTag,
+    o: &ffdc.FfdcRecord,
+    p: &ffdc.FfdcRing
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
-        u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages()
+        u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
+        u64(n.qosClass) + o.tick + u64(p.writeSeq)
 }
 """
 
 ABI_SPECS = [
+    ("EnclaveTag", "wlm_EnclaveTag", 4, None, {
+        "f_qosClass": 0,
+        "f_flags": 1,
+        "f_deadlineTicks": 2,
+    }),
+    ("FfdcRecord", "ffdc_FfdcRecord", 200, None, {
+        "f_tick": 0,
+        "f_coreId": 8,
+        "f_activeTcbIdx": 9,
+        "f_trapCode": 10,
+        "f_qosClass": 11,
+        "f_tcbId": 12,
+        "f_tcbGeneration": 14,
+        "f_lastSyscallNo": 16,
+        "f_userRip": 24,
+        "f_userRsp": 32,
+        "f_faultArg0": 40,
+        "f_faultArg1": 48,
+        "f_whereText": 56,
+        "f_msgText": 120,
+    }),
+    ("FfdcRing", "ffdc_FfdcRing", 3208, None, {
+        "f_writeSeq": 0,
+        "f_entries": 8,
+    }),
     ("KernelMsg", "ring_KernelMsg", 64, None, {
         "f_opcode": 0,
         "f_senderCore": 4,
         "f_payloadLen": 5,
         "f_reserved": 6,
         "f_tick": 8,
+        "f_enclave": 12,
         "f_payload": 16,
     }),
     ("SpscRing", "ring_SpscRing", 16512, None, {
@@ -133,7 +165,14 @@ ABI_SPECS = [
         "f_rxRingPtr": 56,
         "f_lastFpuTcbPtr": 64,
         "f_fpuPoolPtr": 72,
+        "f_activeIdx": 142,
         "f_bootCoreId": 143,
+        "f_schemaVersion": 144,
+        "f_inRecovery": 148,
+        "f_lastSyscallNo": 152,
+        "f_softTrapMsgPtr": 160,
+        "f_softTrapMsgLen": 168,
+        "f_softTrapWherePtr": 176,
     }),
     ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
         "f_sqTail": 0,
@@ -150,6 +189,7 @@ ABI_SPECS = [
         "f_byteLen": 12,
         "f_sectorOrArg": 16,
         "f_coroPtr": 24,
+        "f_enclave": 32,
     }),
     ("CqEntry", "lexring_CqEntry", 16, None, {
         "f_coroPtr": 0,
@@ -187,6 +227,9 @@ def verify_assembly_constants() -> None:
         "CL_TICKS": 0, "CL_KERNEL_RSP": 8, "CL_ACTIVE_TCB": 16, "CL_SCRATCH_RSP": 24,
         "CL_ACTIVE_CR3": 32, "CL_ACTIVE_FS": 40, "CL_TX_RING_PTR": 48, "CL_RX_RING_PTR": 56,
         "CL_LAST_FPU_TCB": 64, "CL_FPU_POOL_PTR": 72,
+        "CL_ACTIVE_IDX": 142, "CL_BOOT_CORE_ID": 143, "CL_SCHEMA_VERSION": 144,
+        "CL_IN_RECOVERY": 148, "CL_LAST_SYSCALL_NO": 152, "CL_SOFT_TRAP_MSG_PTR": 160,
+        "CL_SOFT_TRAP_MSG_LEN": 168, "CL_SOFT_TRAP_WHERE_PTR": 176,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,
@@ -199,6 +242,19 @@ def verify_assembly_constants() -> None:
             raise RuntimeError(f"boot/trap.S {k}={trap_equs.get(k)} != expected {v}")
 
     boot_s = (KERNEL_POC / "boot" / "boot.S").read_text()
+    boot_equs = {
+        name: int(val, 0)
+        for name, val in re.findall(r"\.equ\s+([A-Z0-9_]+)\s*,\s*([0-9]+|0x[0-9a-fA-F]+)", boot_s)
+    }
+    expected_boot_cl = {
+        "CL_KERNEL_RSP": 8, "CL_ACTIVE_TCB": 16, "CL_TX_RING_PTR": 48, "CL_RX_RING_PTR": 56,
+        "CL_FPU_POOL_PTR": 72, "CL_ACTIVE_IDX": 142, "CL_BOOT_CORE_ID": 143,
+        "CL_SCHEMA_VERSION": 144, "CL_IN_RECOVERY": 148, "CL_LAST_SYSCALL_NO": 152,
+        "CL_SOFT_TRAP_MSG_PTR": 160, "CL_SOFT_TRAP_MSG_LEN": 168, "CL_SOFT_TRAP_WHERE_PTR": 176,
+    }
+    for k, v in expected_boot_cl.items():
+        if boot_equs.get(k) != v:
+            raise RuntimeError(f"boot/boot.S {k}={boot_equs.get(k)} != expected {v}")
     for sym, expected_skip in [
         ("Core0Local", 131072),
         ("Core1Local", 131072),
@@ -266,6 +322,18 @@ def main() -> int:
                     f'"{label}.{field} offset mismatch");'
                 )
 
+        # Task A3: verify zero raw function pointers or closures inside CoreLocal or VFS/FD state structs
+        for suffix in ("tcb_CoreLocal", "tcb_Tcb", "tcb_FdEntry", "vfs_CoreVfs", "vfs_VfsNode"):
+            m_struct = re.search(
+                rf"\bstruct\s+S\d+_{re.escape(suffix)}\s*\{{(.*?)\}};",
+                c_src,
+                re.DOTALL,
+            )
+            if m_struct:
+                body = m_struct.group(1)
+                if "(*" in body or "lxl_clo" in body:
+                    raise RuntimeError(f"Task A3 violation: raw fn ptr/closure in {suffix}:\n{body}")
+
         assertions.append(
             '__attribute__((section(".abi_sizes"), used)) '
             'const uint64_t abi_sizes[] = {'
@@ -313,6 +381,7 @@ def main() -> int:
             + "_Static_assert(offsetof(struct SqEntry, byteLen) == 12, \"worker SqEntry.byteLen\");\n"
             + "_Static_assert(offsetof(struct SqEntry, sectorOrArg) == 16, \"worker SqEntry.sectorOrArg\");\n"
             + "_Static_assert(offsetof(struct SqEntry, coroPtr) == 24, \"worker SqEntry.coroPtr\");\n"
+            + "_Static_assert(offsetof(struct SqEntry, qosClass) == 32, \"worker SqEntry.qosClass\");\n"
             + "_Static_assert(sizeof(struct CqEntry) == 16, \"worker CqEntry sizeof\");\n"
             + "_Static_assert(offsetof(struct CqEntry, coroPtr) == 0, \"worker CqEntry.coroPtr\");\n"
             + "_Static_assert(offsetof(struct CqEntry, result) == 8, \"worker CqEntry.result\");\n"

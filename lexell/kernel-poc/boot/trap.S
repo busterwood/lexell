@@ -4,6 +4,7 @@
 .extern onSyscallTrap
 .extern onTimerPreempt
 .extern onVirtioBlkIrq
+.extern onUserFault
 
 /* CoreLocal prefix offsets (must match kernel/tcb.lxl CoreLocal) */
 .equ CL_TICKS,         0
@@ -14,8 +15,16 @@
 .equ CL_ACTIVE_FS,     40
 .equ CL_TX_RING_PTR,   48
 .equ CL_RX_RING_PTR,   56
-.equ CL_LAST_FPU_TCB,  64
-.equ CL_FPU_POOL_PTR,  72
+.equ CL_LAST_FPU_TCB,        64
+.equ CL_FPU_POOL_PTR,        72
+.equ CL_ACTIVE_IDX,          142
+.equ CL_BOOT_CORE_ID,        143
+.equ CL_SCHEMA_VERSION,      144
+.equ CL_IN_RECOVERY,         148
+.equ CL_LAST_SYSCALL_NO,     152
+.equ CL_SOFT_TRAP_MSG_PTR,   160
+.equ CL_SOFT_TRAP_MSG_LEN,   168
+.equ CL_SOFT_TRAP_WHERE_PTR, 176
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -53,6 +62,7 @@ syscall_entry:
     swapgs
     mov qword ptr gs:[CL_SCRATCH_RSP], rsp
     mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+    mov qword ptr gs:[CL_LAST_SYSCALL_NO], rax
 
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]
@@ -226,6 +236,8 @@ isr_virtio_blk:
 .align 16
 lxl_resume_tcb:
     cli
+    test rsi, rsi
+    jz lxl_recover_to_scheduler
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
 
     mov rax, qword ptr [rsi + REG_CR3]
@@ -336,6 +348,19 @@ lxl_resume_tcb:
 .Lforce_iret_fallback:
     mov byte ptr [rsi + TCB_ENTRY_MODE], 0
     jmp lxl_resume_tcb
+
+.global lxl_recover_to_scheduler
+.align 16
+lxl_recover_to_scheduler:
+    cli
+    mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    mov rcx, 0xff
+    xor r8d, r8d
+    xor r9d, r9d
+    and rsp, -16
+    call onUserFault
 
 .section .rodata
 .align 4

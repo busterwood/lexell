@@ -49,7 +49,10 @@ struct SqEntry {
     uint32_t byteLen;
     uint64_t sectorOrArg;
     uint64_t coroPtr;
-    uint8_t  pad[32];
+    uint8_t  qosClass;
+    uint8_t  enclaveFlags;
+    uint16_t deadlineTicks;
+    uint8_t  pad[28];
 };
 
 struct CqEntry {
