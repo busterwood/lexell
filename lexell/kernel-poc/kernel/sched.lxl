@@ -792,27 +792,17 @@ fn enqueueSignal(core: mut &tcb.CoreLocal, targetIdx: int, sig: int) {
     }
 }
 
-fn terminateBySignal(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sig: u64): never {
-    let txArr = arch.virtSliceMut[ring.SpscRing](core.txRingPtr, 1)
-    let rxArr = arch.virtSliceMut[ring.SpscRing](core.rxRingPtr, 1)
-    if core.tcbs[idx].isThread {
-        exitGroupAndSchedule(core, mut &txArr[0], mut &rxArr[0], pm, idx, 0, sig)
-    } else {
-        finishTaskAndSchedule(core, mut &txArr[0], mut &rxArr[0], pm, idx, 0, sig)
-    }
-}
-
-fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int) {
+fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
     let pm  = arch.PhysMapper.new(core.hhdmBase)
     let cr3 = core.tcbs[idx].regs.cr3
     if cr3 == 0 {
-        return
+        return 0
     }
     while true {
         let pend = core.tcbs[idx].sigPending
         let eff  = pend & (~core.tcbs[idx].sigMask | (u64(1) << 8))
         if eff == 0 {
-            return
+            return 0
         }
         var sig: int = 0
         for s in 1..32 {
@@ -822,13 +812,13 @@ fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int) {
             }
         }
         if sig == 0 {
-            return
+            return 0
         }
         let bit = u64(1) << (sig - 1)
         core.tcbs[idx].sigPending &= ~bit
 
         if sig == 9 {
-            terminateBySignal(core, pm, idx, 9)
+            return 9
         }
         let handler = core.tcbs[idx].sigHandlers[sig]
         if handler == 1 {
@@ -838,18 +828,18 @@ fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int) {
             if sig == 17 || sig == 23 || sig == 28 {
                 continue
             }
-            terminateBySignal(core, pm, idx, u64(sig))
+            return u64(sig)
         }
         let restorer = core.tcbs[idx].sigRestorers[sig]
         if restorer == 0 {
-            terminateBySignal(core, pm, idx, u64(sig))
+            return u64(sig)
         }
 
         let r         = core.tcbs[idx].regs
         let frameBase = (r.rsp -% 128 -% 1088) & ~u64(15)
         let newRsp    = frameBase -% 8
         if frameBase + 1072 > USER_STACK_TOP {
-            terminateBySignal(core, pm, idx, 11)
+            return 11
         }
 
         var pVa = newRsp & pmm.PAGE_MASK
@@ -882,13 +872,13 @@ fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int) {
             pVa += pmm.PAGE_SIZE
         }
         if !mapOk {
-            terminateBySignal(core, pm, idx, 11)
+            return 11
         }
 
         var restBuf: [8]byte = [0; 8]
         ring.putU64LE(mut &restBuf, 0, restorer)
         if !copyToUser(pm, cr3, newRsp, &restBuf) {
-            terminateBySignal(core, pm, idx, 11)
+            return 11
         }
 
         var ucBuf: [344]byte = [0; 344]
@@ -914,14 +904,14 @@ fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int) {
         ring.putU64LE(mut &ucBuf, 320, SIG_FRAME_MAGIC)
         ring.putU64LE(mut &ucBuf, 328, r.fsBase)
         if !copyToUser(pm, cr3, frameBase, &ucBuf) {
-            terminateBySignal(core, pm, idx, 11)
+            return 11
         }
 
         var siBuf: [128]byte = [0; 128]
         ring.putI32LE(mut &siBuf, 0, i32(sig))
         ring.putI32LE(mut &siBuf, 8, 0)
         if !copyToUser(pm, cr3, frameBase + 944, &siBuf) {
-            terminateBySignal(core, pm, idx, 11)
+            return 11
         }
 
         if (core.tcbs[idx].sigFlags[sig] & tcb.SA_FLAG_NODEFER) == 0 {
@@ -938,8 +928,16 @@ fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int) {
         core.tcbs[idx].regs.rsp    = newRsp
         core.tcbs[idx].regs.rflags = (r.rflags & ~u64(0x400)) | 0x0202
         core.tcbs[idx].entryMode   = tcb.MODE_IRET
-        return
+        return 0
     }
+}
+
+fn resumeActiveSlotDirect(core: mut &tcb.CoreLocal, masked: int): never {
+    core.activeIdx = byte(masked)
+    core.tcbs[masked].state = tcb.TaskState.Running
+    let coreAddr = arch.addrOf[tcb.CoreLocal](core)
+    let tcbAddr  = arch.addrOf[tcb.Tcb](&core.tcbs[masked])
+    arch.resumeTcbRaw(coreAddr, tcbAddr)
 }
 
 // Borrow-clean helper (Rule 10.3: computes raw pointers inside one borrow of `core`)
@@ -949,14 +947,21 @@ pub fn resumeActiveSlot(core: mut &tcb.CoreLocal, slotIdx: int): never {
     if pend != 0 {
         let eff = pend & (~core.tcbs[masked].sigMask | (u64(1) << 8))
         if eff != 0 {
-            deliverPendingSignals(core, masked)
+            let termSig = deliverPendingSignals(core, masked)
+            if termSig != 0 {
+                let pm = arch.PhysMapper.new(core.hhdmBase)
+                let txArr = arch.virtSliceMut[ring.SpscRing](core.txRingPtr, 1)
+                let rxArr = arch.virtSliceMut[ring.SpscRing](core.rxRingPtr, 1)
+                if core.tcbs[masked].isThread {
+                    exitGroupOnly(core, mut &txArr[0], mut &rxArr[0], pm, masked, 0, termSig)
+                } else {
+                    finishTaskOnly(core, mut &txArr[0], mut &rxArr[0], pm, masked, 0, termSig)
+                }
+                arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+            }
         }
     }
-    core.activeIdx = byte(masked)
-    core.tcbs[masked].state = tcb.TaskState.Running
-    let coreAddr = arch.addrOf[tcb.CoreLocal](core)
-    let tcbAddr  = arch.addrOf[tcb.Tcb](&core.tcbs[masked])
-    arch.resumeTcbRaw(coreAddr, tcbAddr)
+    resumeActiveSlotDirect(core, masked)
 }
 
 // Entry from trap.S `syscall_entry`
@@ -2331,8 +2336,7 @@ fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEntry,
 }
 
 fn fillStatForProcFfdc(core: &tcb.CoreLocal, st: mut &[byte]) {
-    var tmp: [4096]byte = [0; 4096]
-    let sz = u64(core.ffdc.formatText(mut &tmp))
+    let sz = u64(core.ffdc.formatTotalSize())
     ring.putU64LE(st, 8, 300)
     ring.putU64LE(st, 16, 1)
     ring.putU32LE(st, 24, 0x8124) // S_IFREG | 0444
@@ -2730,8 +2734,7 @@ fn handleLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64,
         resumeActiveSlot(core, idx)
     }
     if fe.kind == tcb.FD_PROC_FFDC {
-        var tmp: [4096]byte = [0; 4096]
-        let sz = core.ffdc.formatText(mut &tmp)
+        let sz = core.ffdc.formatTotalSize()
         var newOff: int = 0
         if whence == 0 {
             newOff = off
@@ -2840,9 +2843,8 @@ fn handlePipe2(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pipefdVa
     }
 
     let gen = core.pipes[pSlot].generation +% 1
-    match pipe.CorePipe.create(mut &core.pool, pm, gen) {
-        Ok(np) {
-            core.pipes[pSlot]         = np
+    match pipe.CorePipe.initInPlace(mut &core.pipes[pSlot], mut &core.pool, pm, gen) {
+        Ok(_) {
             core.pipes[pSlot].isLocal = true
             core.pipes[pSlot].readers = 1
             core.pipes[pSlot].writers = 1
@@ -4319,19 +4321,41 @@ fn readFromFd(
     }
 
     if fe.kind == tcb.FD_PROC_FFDC {
-        var buf: [4096]byte = [0; 4096]
-        let total = core.ffdc.formatText(mut &buf)
+        let total = core.ffdc.writeSeq
         let off = int(fe.offset)
-        if off >= total {
+        if total == 0 {
             return 0
         }
-        let avail = total - off
-        let take = if count < u64(avail) { int(count) } else { avail }
-        if !copyToUser(pm, cr3, userVa, &buf[off..(off + take)]) {
-            return ~u64(13) // -EFAULT
+        let startSeq: u32 = if total > u32(ffdc.FFDC_RING_SIZE) {
+            total - u32(ffdc.FFDC_RING_SIZE)
+        } else {
+            0
         }
-        core.tcbs[idx].fds[int(fd)].offset = u32(off + take)
-        return u64(take)
+        var ebuf: [320]byte = [0; 320]
+        var curOff = 0
+        var copied = 0
+        var seq = startSeq
+        while seq != total && u64(copied) < count {
+            let elen = core.ffdc.formatEntry(seq, mut &ebuf)
+            let entryEnd = curOff + elen
+            if entryEnd > off {
+                let sOff = if off > curOff { off - curOff } else { 0 }
+                let rem = int(count) - copied
+                let avail = elen - sOff
+                let step = if rem < avail { rem } else { avail }
+                if step > 0 {
+                    if !copyToUser(pm, cr3, userVa + u64(copied), &ebuf[sOff..(sOff + step)]) {
+                        if copied > 0 { break }
+                        return ~u64(13) // -EFAULT
+                    }
+                    copied += step
+                }
+            }
+            curOff = entryEnd
+            seq = seq +% 1
+        }
+        core.tcbs[idx].fds[int(fd)].offset = u32(off + copied)
+        return u64(copied)
     }
 
     if fe.kind == tcb.FD_VFS_FILE {
@@ -5452,7 +5476,7 @@ pub fn terminateTask(
     }
 }
 
-fn finishTaskAndSchedule(
+fn finishTaskOnly(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing,
@@ -5460,7 +5484,7 @@ fn finishTaskAndSchedule(
     idx: int,
     exitCode: u64,
     termSig: u64
-): never {
+) {
     terminateTask(core, txPeer, pm, idx, exitCode, termSig)
 
     if core.coreId == 0 && core.activeTaskCount == 0 {
@@ -5487,7 +5511,18 @@ fn finishTaskAndSchedule(
         core.serial.writeByte('\n')
         arch.outb(0x00f4, if core.lastExitStatus == 0 { 0x10 } else { 0x11 })
     }
+}
 
+fn finishTaskAndSchedule(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    exitCode: u64,
+    termSig: u64
+): never {
+    finishTaskOnly(core, txPeer, rxPeer, pm, idx, exitCode, termSig)
     scheduleNext(core, txPeer, rxPeer)
 }
 
@@ -5803,7 +5838,7 @@ fn exitThreadAndSchedule(
     scheduleNext(core, txPeer, rxPeer)
 }
 
-fn exitGroupAndSchedule(
+fn exitGroupOnly(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing,
@@ -5811,7 +5846,7 @@ fn exitGroupAndSchedule(
     idx: int,
     exitCode: u64,
     termSig: u64
-): never {
+) {
     if core.coreId == 0 {
         let sharedCr3 = core.tcbs[idx].regs.cr3
         while core.remoteLiveThreads > 0 {
@@ -5849,7 +5884,20 @@ fn exitGroupAndSchedule(
         }
         core.sharedCr3Mask = 0
     }
-    finishTaskAndSchedule(core, txPeer, rxPeer, pm, idx, exitCode, termSig)
+    finishTaskOnly(core, txPeer, rxPeer, pm, idx, exitCode, termSig)
+}
+
+fn exitGroupAndSchedule(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    exitCode: u64,
+    termSig: u64
+): never {
+    exitGroupOnly(core, txPeer, rxPeer, pm, idx, exitCode, termSig)
+    scheduleNext(core, txPeer, rxPeer)
 }
 
 fn bytesContains(haystack: &[byte], needle: &str): bool {
@@ -7472,27 +7520,28 @@ fn socketWriteFromUser(
         }
         let sent = core.net.udpSendTo(pm, sockIdx, &ubuf[0..int(count)], dstIp, dstPort)
         return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
+    } else {
+        var kbuf: [1400]byte = [0; 1400]
+        var done: u64 = 0
+        while done < count {
+            let rem  = count - done
+            let step = if rem > 1400 { 1400 } else { int(rem) }
+            if !copyFromUser(pm, cr3, userVa + done, mut &kbuf[0..step]) {
+                if done > 0 { return done }
+                return ~u64(13) // -EFAULT
+            }
+            let sent = core.net.tcpSendData(pm, sockIdx, &kbuf[0..step])
+            if sent < 0 {
+                if done > 0 { return done }
+                return 0 -% u64(-sent)
+            }
+            done += u64(sent)
+            if sent < i32(step) {
+                break
+            }
+        }
+        return done
     }
-    var kbuf: [1400]byte = [0; 1400]
-    var done: u64 = 0
-    while done < count {
-        let rem  = count - done
-        let step = if rem > 1400 { 1400 } else { int(rem) }
-        if !copyFromUser(pm, cr3, userVa + done, mut &kbuf[0..step]) {
-            if done > 0 { return done }
-            return ~u64(13) // -EFAULT
-        }
-        let sent = core.net.tcpSendData(pm, sockIdx, &kbuf[0..step])
-        if sent < 0 {
-            if done > 0 { return done }
-            return 0 -% u64(-sent)
-        }
-        done += u64(sent)
-        if sent < i32(step) {
-            break
-        }
-    }
-    return done
 }
 
 fn socketReadNoPark(
@@ -7520,30 +7569,31 @@ fn socketReadNoPark(
             return ~u64(13) // -EFAULT
         }
         return u64(got)
+    } else {
+        var kbuf: [1536]byte = [0; 1536]
+        var done: u64 = 0
+        while done < count {
+            let rem  = count - done
+            let step = if rem > 1536 { 1536 } else { int(rem) }
+            let got  = core.net.tcpRead(pm, sockIdx, mut &kbuf[0..step])
+            if got < 0 {
+                if done > 0 { return done }
+                return 0 -% u64(-got)
+            }
+            if got == 0 {
+                return done
+            }
+            if !copyToUser(pm, cr3, userVa + done, &kbuf[0..int(got)]) {
+                if done > 0 { return done }
+                return ~u64(13) // -EFAULT
+            }
+            done += u64(got)
+            if int(got) < step {
+                break
+            }
+        }
+        return done
     }
-    var kbuf: [1536]byte = [0; 1536]
-    var done: u64 = 0
-    while done < count {
-        let rem  = count - done
-        let step = if rem > 1536 { 1536 } else { int(rem) }
-        let got  = core.net.tcpRead(pm, sockIdx, mut &kbuf[0..step])
-        if got < 0 {
-            if done > 0 { return done }
-            return 0 -% u64(-got)
-        }
-        if got == 0 {
-            return done
-        }
-        if !copyToUser(pm, cr3, userVa + done, &kbuf[0..int(got)]) {
-            if done > 0 { return done }
-            return ~u64(13) // -EFAULT
-        }
-        done += u64(got)
-        if int(got) < step {
-            break
-        }
-    }
-    return done
 }
 
 fn socketReadToUser(
@@ -7628,9 +7678,10 @@ fn handleSendTo(
         let sent = core.net.udpSendTo(pm, sIdx, &ubuf[0..int(count)], dstIp, dstPort)
         core.tcbs[idx].regs.rax = if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
         resumeActiveSlot(core, idx)
+    } else {
+        core.tcbs[idx].regs.rax = socketWriteFromUser(core, pm, idx, sIdx, bufVa, count)
+        resumeActiveSlot(core, idx)
     }
-    core.tcbs[idx].regs.rax = socketWriteFromUser(core, pm, idx, sIdx, bufVa, count)
-    resumeActiveSlot(core, idx)
 }
 
 fn tryCompleteUdpRecvFrom(
@@ -7874,6 +7925,58 @@ fn handleSendMsg(
     resumeActiveSlot(core, idx)
 }
 
+fn tryCompleteUdpRecvMsg(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    msgVa: u64,
+    msgName: u64,
+    msgNameLen: u32,
+    msgIov: u64,
+    msgIovLen: u64
+): u64 {
+    var kbuf: [1536]byte = [0; 1536]
+    var srcIp: u32   = 0
+    var srcPort: u16 = 0
+    let got = core.net.udpRecvFrom(pm, sockIdx, mut &kbuf[0..1536], mut &srcIp, mut &srcPort)
+    if got < 0 {
+        return 0 -% u64(-got)
+    }
+    var copied: int = 0
+    let avail       = int(got)
+    for i in 0..int(msgIovLen) {
+        if copied >= avail {
+            break
+        }
+        var iov: [16]byte = [0; 16]
+        if !copyFromUser(pm, cr3, msgIov +% u64(i * 16), mut &iov) {
+            if copied > 0 { break }
+            return ~u64(13) // -EFAULT
+        }
+        let base = ring.getU64LE(&iov, 0)
+        let blen = ring.getU64LE(&iov, 8)
+        if blen > 0 {
+            let rem  = avail - copied
+            let step = if blen < u64(rem) { int(blen) } else { rem }
+            if !copyToUser(pm, cr3, base, &kbuf[copied..(copied + step)]) {
+                if copied > 0 { break }
+                return ~u64(13) // -EFAULT
+            }
+            copied += step
+        }
+    }
+    if msgName != 0 && msgNameLen > 0 {
+        let _ = writeSockAddrInToUser(pm, cr3, msgName, msgVa + 8, srcIp, srcPort)
+    } else {
+        var z4: [4]byte = [0; 4]
+        let _ = copyToUser(pm, cr3, msgVa + 8, &z4)
+    }
+    var f4: [4]byte = [0; 4]
+    let _ = copyToUser(pm, cr3, msgVa + 48, &f4)
+    return u64(copied)
+}
+
 fn tryCompleteRecvMsg(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -7895,45 +7998,7 @@ fn tryCompleteRecvMsg(
     }
 
     if core.net.sockets[sockIdx].sockKind == net.SOCK_KIND_UDP {
-        var kbuf: [1536]byte = [0; 1536]
-        var srcIp: u32   = 0
-        var srcPort: u16 = 0
-        let got = core.net.udpRecvFrom(pm, sockIdx, mut &kbuf[0..1536], mut &srcIp, mut &srcPort)
-        if got < 0 {
-            return 0 -% u64(-got)
-        }
-        var copied: int = 0
-        let avail       = int(got)
-        for i in 0..int(msgIovLen) {
-            if copied >= avail {
-                break
-            }
-            var iov: [16]byte = [0; 16]
-            if !copyFromUser(pm, cr3, msgIov +% u64(i * 16), mut &iov) {
-                if copied > 0 { break }
-                return ~u64(13) // -EFAULT
-            }
-            let base = ring.getU64LE(&iov, 0)
-            let blen = ring.getU64LE(&iov, 8)
-            if blen > 0 {
-                let rem  = avail - copied
-                let step = if blen < u64(rem) { int(blen) } else { rem }
-                if !copyToUser(pm, cr3, base, &kbuf[copied..(copied + step)]) {
-                    if copied > 0 { break }
-                    return ~u64(13) // -EFAULT
-                }
-                copied += step
-            }
-        }
-        if msgName != 0 && msgNameLen > 0 {
-            let _ = writeSockAddrInToUser(pm, cr3, msgName, msgVa + 8, srcIp, srcPort)
-        } else {
-            var z4: [4]byte = [0; 4]
-            let _ = copyToUser(pm, cr3, msgVa + 8, &z4)
-        }
-        var f4: [4]byte = [0; 4]
-        let _ = copyToUser(pm, cr3, msgVa + 48, &f4)
-        return u64(copied)
+        return tryCompleteUdpRecvMsg(core, pm, cr3, sockIdx, msgVa, msgName, msgNameLen, msgIov, msgIovLen)
     }
 
     var total: u64 = 0
@@ -8115,7 +8180,23 @@ pub fn scheduleNext(
                 let n = int(nextIdx) & tcb.TCB_MASK
                 match core.tcbs[n].state {
                     tcb.TaskState.Ready {
-                        resumeActiveSlot(core, n)
+                        var termSig: u64 = 0
+                        let pend = core.tcbs[n].sigPending
+                        if pend != 0 {
+                            let eff = pend & (~core.tcbs[n].sigMask | (u64(1) << 8))
+                            if eff != 0 {
+                                termSig = deliverPendingSignals(core, n)
+                            }
+                        }
+                        if termSig != 0 {
+                            if core.tcbs[n].isThread {
+                                exitGroupOnly(core, txPeer, rxPeer, pm, n, 0, termSig)
+                            } else {
+                                finishTaskOnly(core, txPeer, rxPeer, pm, n, 0, termSig)
+                            }
+                            continue
+                        }
+                        resumeActiveSlotDirect(core, n)
                     }
                     else {}
                 }

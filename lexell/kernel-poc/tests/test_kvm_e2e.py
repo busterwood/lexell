@@ -1964,6 +1964,294 @@ def test_gate19_shadow_pair_and_hotswap(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate20_native_lexell_app(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 20] Running native Lexell Ring-3 app (quicksort + SHA-256 + tmpfs + persistent ext2 + /proc/ffdc)...")
+    g20_dir = tmpdir / "gate20_native_app"
+    iso_root = g20_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    app_elf = boot_dir / "lexell_native_app.elf"
+    run_checked(
+        [
+            str(LXLC),
+            str(KERNEL_POC / "userspace" / "lexell_native_app.lxl"),
+            "--native",
+            "-o", str(app_elf),
+        ],
+        env={"LXL_LIB": str(LXL_LIB)},
+    )
+
+    host_libs = collect_host_ldd_libs([app_elf])
+    print(f"  [Gate 20] Packaging native Lexell ELF deps: {sorted(host_libs.keys())}")
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        for arcname, real_path in sorted(host_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexell_native_app.elf\n"
+        "    module_cmdline: lexell_native_app\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext2_img = g20_dir / "ext2.img"
+    ext2_img.write_bytes(b"\0" * (8 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext2", "-b", "4096", "-F", "-L", "lexell", str(ext2_img)])
+
+    iso_path = g20_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext2_img, timeout=90)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 20 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    summary = "sorted_sample=0,8,16,24,32,40,48,56 sum=2016"
+    expected_sha256 = hashlib.sha256(summary.encode()).hexdigest()
+    expected_payload = f"LexellNativeGate20\n{summary}\nsha256={expected_sha256}\n"
+
+    required_markers = [
+        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[core 0] mounted ustar initramfs",
+        f"[lexell_native_app @ core 0] quicksort=ok sha256={expected_sha256} tmpfs=ok ext2=ok ffdc_bytes=",
+        "LEXELL_NATIVE_GATE20_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 20 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 20 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 24:
+        raise RuntimeError(f"Gate 20 leaked physical frames! Expected live_pages == 24, got {live_pages}\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext2_img)])
+    print("  [host e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    cat_res = run_checked(["debugfs", "-R", "cat /lexell_native.txt", str(ext2_img)])
+    if cat_res.stdout != expected_payload:
+        raise RuntimeError(
+            f"Host debugfs cat /lexell_native.txt mismatch!\n"
+            f"expected={expected_payload!r}\ngot={cat_res.stdout!r}"
+        )
+    print(f"  [host debugfs] cat /lexell_native.txt OK ({len(cat_res.stdout)} bytes)")
+
+    print(
+        f"  PASS Gate 20: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 24), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
+def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 21] Building & booting FULL LexellKernel via lxlc --kernel --emit-obj -> ld (ZERO gcc!)...")
+    g21_dir = tmpdir / "gate21_native_kernel"
+    g21_dir.mkdir(parents=True, exist_ok=True)
+
+    boot_o = g21_dir / "boot.o"
+    trap_o = g21_dir / "trap.o"
+    kernel_o = g21_dir / "kernel_native.o"
+    kernel_elf = g21_dir / "kernel_native.elf"
+
+    run_checked(["as", "--64", str(KERNEL_POC / "boot" / "boot.S"), "-o", str(boot_o)])
+    run_checked(["as", "--64", str(KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
+
+    t_compile = time.monotonic()
+    run_checked(
+        [
+            str(LXLC),
+            str(KERNEL_POC / "kernel" / "boot.lxl"),
+            "-L", str(KERNEL_POC / "lib"),
+            "--kernel",
+            "--emit-obj",
+            "-o", str(kernel_o),
+        ],
+        env={"LXL_LIB": str(LXL_LIB)},
+    )
+    compile_s = time.monotonic() - t_compile
+
+    run_checked(["readelf", "-a", str(kernel_o)])
+    run_checked([
+        LD, "-m", "elf_x86_64", "-nostdlib", "-static", "--no-undefined",
+        "-z", "max-page-size=0x1000",
+        "-T", str(KERNEL_POC / "boot" / "kernel.ld"),
+        str(boot_o), str(trap_o), str(kernel_o),
+        "-o", str(kernel_elf),
+    ])
+
+    disasm = run_checked([OBJDUMP, "-d", "-Mintel", str(kernel_elf)]).stdout
+    if re.search(r"\t(.*[ \t])?lock\b", disasm, re.IGNORECASE):
+        raise RuntimeError("Unexpected LOCK instruction found in kernel_native.elf")
+    if re.search(r"\b[xyz]mm[0-9]+\b", disasm, re.IGNORECASE):
+        raise RuntimeError("Unexpected XMM/YMM/ZMM instruction found in kernel_native.elf")
+
+    syms = run_checked([NM, "-P", "-g", "--defined-only", str(kernel_elf)]).stdout
+    for sym in REQUIRED_KERNEL_SYMBOLS:
+        if not re.search(rf"^{re.escape(sym)}\s+T\s", syms, re.MULTILINE):
+            raise RuntimeError(f"Missing required text symbol in kernel_native.elf: {sym}")
+
+    resume_disasm = extract_function_disasm(disasm, "lxl_resume_tcb")
+    if not re.search(r"\bsar\s+rax,\s*(?:0x2f|47)\b", resume_disasm, re.IGNORECASE):
+        raise RuntimeError("kernel_native.elf lxl_resume_tcb missing CVE-2012-0217 `sar rax, 0x2f` check")
+
+    print(
+        f"  VERIFIED kernel_native.elf: obj={kernel_o.stat().st_size} B, elf={kernel_elf.stat().st_size} B, "
+        f"0 LOCK, 0 XMM/YMM/ZMM, all {len(REQUIRED_KERNEL_SYMBOLS)} symbols + CVE-2012-0217, compile={compile_s:.2f}s"
+    )
+
+    # 21A: 64 MiB 2-core zero-syscall streaming (hello_wc_musl + lexell_ring_worker)
+    iso_root_a = g21_dir / "iso_a"
+    boot_dir_a = iso_root_a / "boot"
+    boot_dir_a.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kernel_elf, boot_dir_a / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "hello_wc_musl.elf", boot_dir_a / "hello_wc_musl.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexell_ring_worker.elf", boot_dir_a / "lexell_ring_worker.elf")
+    shutil.copy2(KERNEL_POC / "boot" / "limine.conf", boot_dir_a / "limine.conf")
+
+    disk_a = g21_dir / "disk_a.raw"
+    with disk_a.open("wb") as f:
+        chunk = DISK_LINE * 16384
+        for _ in range(64):
+            f.write(chunk)
+    iso_a = g21_dir / "kernel_a.iso"
+    build_limine_iso(iso_root_a, iso_a)
+
+    t_start_a = time.monotonic()
+    rc_a, log_a = run_qemu_iso(iso_a, disk_a, timeout=90)
+    elapsed_a = time.monotonic() - t_start_a
+    if rc_a != 33:
+        raise RuntimeError(f"Gate 21A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
+    for marker in (
+        "[core 0] virtio-blk-pci dual MSI-X queues online",
+        "[musl user @ core 0] uname: LexellKernel 0.1.0-shared-nothing (x86_64)",
+        "[lexell worker @ core 1] ring complete: blocks=16384 bytes=67108864 io_syscalls=0 setup_syscalls=1",
+        "stream complete: 67108864 bytes, 1048576 lines counted via zero-lock cross-core pipe in",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_a:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 21A log:\n{log_a}")
+    tel_a = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_a,
+        re.MULTILINE,
+    )
+    if not tel_a:
+        raise RuntimeError(f"Missing telemetry line in Gate 21A log:\n{log_a}")
+    ticks_a, syscalls_a, preempts_a, virqs_a, live_a = (int(x) for x in tel_a.groups())
+    if live_a != 22:
+        raise RuntimeError(f"Gate 21A leaked physical frames! Expected live_pages == 22, got {live_a}\n{log_a}")
+    print(
+        f"  PASS Gate 21A (kernel_native.elf 64 MiB streaming): QEMU exit=33, ticks={ticks_a}, syscalls={syscalls_a}, "
+        f"preempts={preempts_a}, virtio_irqs={virqs_a}, live_pages={live_a} (== 22), elapsed={elapsed_a:.2f}s"
+    )
+
+    # 21B: Native Lexell Ring-3 app + ext2 + initrd on kernel_native.elf
+    iso_root_b = g21_dir / "iso_b"
+    boot_dir_b = iso_root_b / "boot"
+    boot_dir_b.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kernel_elf, boot_dir_b / "kernel.elf")
+
+    app_elf = boot_dir_b / "lexell_native_app.elf"
+    run_checked(
+        [
+            str(LXLC),
+            str(KERNEL_POC / "userspace" / "lexell_native_app.lxl"),
+            "--native",
+            "-o", str(app_elf),
+        ],
+        env={"LXL_LIB": str(LXL_LIB)},
+    )
+    host_libs = collect_host_ldd_libs([app_elf])
+    initrd_path = boot_dir_b / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        for arcname, real_path in sorted(host_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+    (boot_dir_b / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexell_native_app.elf\n"
+        "    module_cmdline: lexell_native_app\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+    ext2_img = g21_dir / "ext2.img"
+    ext2_img.write_bytes(b"\0" * (8 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext2", "-b", "4096", "-F", "-L", "lexell", str(ext2_img)])
+    iso_b = g21_dir / "kernel_b.iso"
+    build_limine_iso(iso_root_b, iso_b)
+
+    t_start_b = time.monotonic()
+    rc_b, log_b = run_qemu_iso(iso_b, ext2_img, timeout=90)
+    elapsed_b = time.monotonic() - t_start_b
+    if rc_b != 33:
+        raise RuntimeError(f"Gate 21B QEMU exited with status {rc_b} (expected 33)\n{log_b}")
+
+    summary = "sorted_sample=0,8,16,24,32,40,48,56 sum=2016"
+    expected_sha256 = hashlib.sha256(summary.encode()).hexdigest()
+    expected_payload = f"LexellNativeGate20\n{summary}\nsha256={expected_sha256}\n"
+    for marker in (
+        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[core 0] mounted ustar initramfs",
+        f"[lexell_native_app @ core 0] quicksort=ok sha256={expected_sha256} tmpfs=ok ext2=ok ffdc_bytes=",
+        "LEXELL_NATIVE_GATE20_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_b:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 21B log:\n{log_b}")
+
+    tel_b = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_b,
+        re.MULTILINE,
+    )
+    if not tel_b:
+        raise RuntimeError(f"Missing telemetry line in Gate 21B log:\n{log_b}")
+    ticks_b, syscalls_b, preempts_b, virqs_b, live_b = (int(x) for x in tel_b.groups())
+    if live_b != 24:
+        raise RuntimeError(f"Gate 21B leaked physical frames! Expected live_pages == 24, got {live_b}\n{log_b}")
+
+    run_checked(["e2fsck", "-fn", str(ext2_img)])
+    cat_res = run_checked(["debugfs", "-R", "cat /lexell_native.txt", str(ext2_img)])
+    if cat_res.stdout != expected_payload:
+        raise RuntimeError(f"Gate 21B ext2 payload mismatch: {cat_res.stdout!r}")
+
+    print(
+        f"  PASS Gate 21B (kernel_native.elf + lexell_native_app): QEMU exit=33, ticks={ticks_b}, "
+        f"syscalls={syscalls_b}, preempts={preempts_b}, virtio_irqs={virqs_b}, live_pages={live_b} (== 24), "
+        f"e2fsck=0, elapsed={elapsed_b:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -1985,11 +2273,13 @@ def main() -> int:
         test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
         test_gate18_zero_copy_grant_ipc(tmpdir, kbuild)
         test_gate19_shadow_pair_and_hotswap(tmpdir, kbuild)
+        test_gate20_native_lexell_app(tmpdir, kbuild)
+        test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-19) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-21) PASSED!")
     return 0
 
 

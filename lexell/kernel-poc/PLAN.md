@@ -51,18 +51,27 @@ lexell-kernel-poc/
 ## Phase-by-Phase Execution Plan for the Coding Agent
 
 **Branch status:** All compiler freestanding prerequisites (`u16`, inline `[N]T`
-arrays and `[expr; N]` literals, `extern value record`, `--kernel --emit-c`
-with `extern "intrinsic"` lowering, and assembly-callable `bspMain`/`ap1Main`/
-`onSyscallTrap`/`onTimerPreempt`/`onVirtioBlkIrq`/`onUserFault`) and kernel
-Phases 0–10 + Phase 11 native Lexell userspace (**Gates 0–12**) are implemented
-and live-verified on QEMU/KVM. The Stage 0 [Limine smoke test](smoke/README.md)
-(`smoke/smoke.sh run`, `--overflow`, `--smp`) and Stage 1 SPSC boot test
-(`stage1/stage1.sh run`) pass under QEMU, and the full higher-half `kernel.elf`
-(`scripts/build_and_run_qemu.sh --link-only`) builds with **0 `LOCK`
-instructions**, **0 kernel XMM/YMM/ZMM instructions**, `CoreLocal` `55,448 <=
-65,536` bytes, 16 KiB single stack per core (up to 4 cores), and the
-CVE-2012-0217 non-canonical `RCX` check in `lxl_resume_tcb`. Live QEMU/KVM runs
-verify:
+arrays and `[expr; N]` literals, `extern value record`, `--kernel --emit-c` and
+direct native `--kernel --emit-obj` GPR-only ELF64 object emission with static
+call-graph cycle & `< 12 KiB` stack-depth verification, `extern "intrinsic"`
+lowering, and assembly-callable `bspMain`/`ap1Main`/`onSyscallTrap`/
+`onTimerPreempt`/`onVirtioBlkIrq`/`onUserFault`) and all kernel phases
+(**Phases 0–14 + Phase A + Phase B1–B4 + Phase 11A–11B, Gates 0–21**) are
+implemented and live-verified on QEMU/KVM. Both the C-lowered `kernel.elf` and
+zero-GCC native `kernel_native.elf` build with **0 `LOCK` instructions**,
+**0 kernel XMM/YMM/ZMM instructions**, `CoreLocal` `117,688 <= 131,072` bytes
+(144 `_Static_assert`s, 0 raw function pointers), 16 KiB single stack per core
+(up to 4 cores), 134 Linux syscalls (+ native Lexell ring/WLM/grant/shadow/hotswap
+syscalls), and the CVE-2012-0217 non-canonical `RCX` check in `lxl_resume_tcb`.
+Live QEMU/KVM runs verify **Gates 0–21** (including unmodified dynamic host
+`/usr/bin/lua` & `/usr/bin/sqlite3` on persistent `ext2`, `poll`/`select`/`epoll`/
+`eventfd2` + Ring-3 signals/`rt_sigreturn`, Mainframe FRR/FFDC `/proc/ffdc`,
+outbound TCP `connect()`/UDP/`AF_UNIX` + nested `ext2` subdirs, WLM tiered SLA
+scheduler + 8-slot DMA headroom + chained `IO_LINK`/`CRC32C` channel programs,
+zero-copy `LXL_OP_GRANT_PAGES` `SHARE_RO`/`MOVE` IPC, Tandem shadow process pairs
+with 0 ms tick failover, live per-core `kernel_v2.elf` hot-swap over a streaming
+pipe, native Lexell Ring-3 app over `ext2`, and full zero-GCC native
+`kernel_native.elf` boot). Live highlights include:
 - **Gates 3, 5, 6:** 64 MiB zero-lock cross-core streaming (32-coroutine
   `lexell_ring_worker.c` on Core 1 with `io_syscalls=0, setup_syscalls=1` feeding
   `hello_wc_musl.c` on Core 0 across `CorePipe` to count 67,108,864 bytes /
@@ -264,9 +273,11 @@ Before compiling `lib/*.lxl` and `kernel/*.lxl`, inspect the Lexell compiler (`c
 - Outbound TCP `connect()` via ARP + SYN/SYN-ACK + retransmission, loopback `127.0.0.1` TCP & UDP, `AF_UNIX` `socketpair`, `getsockname`/`getpeername`/`sendmsg`/`recvmsg` (**134 Linux syscalls** + native Lexell ring/diagnostic syscalls), and persistent `ext2` nested `mkdir`/`rmdir` (`bg_used_dirs_count` + `ENOTEMPTY`).
 - **Gate 16 verified:** Live outbound TCP `connect(10.0.2.2)` talking to host echo server via `sendmsg`/`recvmsg`, loopback TCP/UDP, `AF_UNIX` `socketpair` + `epoll_wait`, and nested `/mnt/work/sub/hello.txt` (`e2fsck -fn` rc=0, `live_pages == 60`).
 
-### Phase B (B1 + B2 DONE — Gate 17; B3–B4 Follow-Up, `docs/MAINFRAME_ARCHITECTURE.md` §5)
+### Phase B (ALL DONE — Gates 17–19, `docs/MAINFRAME_ARCHITECTURE.md` §5)
 1. **Milestone B1 (DONE — Gate 17A):** Active Goal-Oriented WLM tiered per-core run rings (`critRing`, `interRing`, `batchRing` with 32 ms starvation floor), 8 reserved VirtIO-Blk DMA slots (`inFlight < 24` cap for `QOS_BATCH_BG`), and `SYS_LEXELL_SET_ENCLAVE (452)`.
 2. **Milestone B2 (DONE — Gate 17B):** Chained SQ Channel Programs (`SQE_F_IO_LINK`, `SQE_F_PASS_LEN`, pure-GPR Castagnoli `LXL_OP_VERIFY_CRC32C` with 0 XMM/YMM), verified end-to-end with 3-SQE `BLK_READ_4K -> VERIFY_CRC32C -> PIPE_WRITE` (`io_syscalls=0`, 1 CQE/chain) and `-EBADMSG (-74)` abort on corrupt checksums (`live_pages == 22`).
-3. **Milestone B3 (NEXT — Zero-Copy Arena Page Transfer IPC — `LXL_OP_GRANT_PAGES`):** `MOVE` / `SHARE_RO` capability physical frame handoff across cores with zero byte copies.
-4. **Milestone B4 (NEXT — Tandem Shadow Process Pairs & Per-Core Live Kernel Hot-Swap):** `ENCLAVE_F_SHADOW_PAIR` deterministic `CqEntry` teeing across cores, and `SYS_LEXELL_KEXEC_CORE` top-of-loop quiesced per-core `kernel_v2.elf` hot-swap validating `CORE_SCHEMA_V1` with zero dropped tasks or connections.
-5. **Phase 11 Compiler Hardening Completion (NEXT):** Static `< 12 KiB` stack-depth/recursion verifier in `lexell/compiler/bare.lxl` and native `--kernel` ELF64 emission in `lexell/compiler/x64gen.lxl`.
+3. **Milestone B3 (DONE — Gate 18):** Zero-Copy Arena Page Transfer IPC (`LXL_OP_GRANT_PAGES` with `GRANT_MODE_SHARE_RO` hardware RO page-table handoff + `GRANT_MODE_MOVE` exclusive RW transfer, `SYS_LEXELL_RECV_GRANT = 453`, `SYS_LEXELL_RELEASE_GRANT = 454`, verified with 64 KiB `SHARE_RO` + `SIGSEGV` RO probe + 32 KiB `MOVE` at `live_pages == 22`).
+4. **Milestone B4 (DONE — Gate 19):** Tandem Shadow Process Pairs (`ENCLAVE_F_SHADOW_PAIR` deterministic `OP_SHADOW_CQE` teeing + `SYS_LEXELL_SHADOW_RECV = 455` + `failover_ms=0` `OP_SHADOW_PROMOTE` on Core 1 crash) and Top-of-Loop Per-Core Live Kernel Hot-Swap (`SYS_LEXELL_KEXEC_CORE = 456`, separately compiled `kernel_v2.elf` at `0xffffffff82000000`, rolling Core 1 -> Core 0 across empty 16 KiB single stack, live `uname` `"0.1.0-shared-nothing"` -> `"0.2.0-hotswap-v2"` with 64/64 streaming pipe chunks delivered and 0 dropped).
+5. **Phase 11 Compiler Hardening & Zero-GCC Native Kernel Backend (DONE — Gates 20–21):**
+   - **Phase 11A (Gate 20):** Static call-graph cycle detector (3-color DFS, zero recursion), indirect-call rejection, and `< 12 KiB` structural worst-case stack-depth verifier in `lexell/compiler/bare.lxl` (eliminating `sched.lxl` signal-kill cycle and large stack buffers; entry frames 24–3,288 B), plus native Lexell Ring-3 app (`userspace/lexell_native_app.lxl` exercising recursive quicksort, SHA-256, `/tmp`, persistent `ext2`, `/proc/ffdc`, `live_pages == 24`).
+   - **Phase 11B (Gate 21):** Direct native `--kernel --emit-obj` GPR-only ELF64 `ET_REL` object backend in `lexell/compiler/{x64,x64gen,elf,main}.lxl` compiling the full `LexellKernel` in `0.15s` with **zero `gcc`** (`kernel_native.elf`, 0 `LOCK`, 0 `XMM/YMM/ZMM`), verified live on QEMU/KVM for 64 MiB 2-core streaming (`live_pages == 22`) and `lexell_native_app` over persistent `ext2` (`e2fsck=0`, `live_pages == 24`).
