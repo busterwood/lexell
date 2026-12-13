@@ -32,6 +32,7 @@ mkdir -p lexui/out
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/taskman_state_test.lxl -O -o lexui/out/taskman_state_test
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tests/taskman_linux_test.lxl -O -o lexui/out/taskman_linux_test
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tests/taskman_net_test.lxl -O -o lexui/out/taskman_net_test
+./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tests/taskman_systemd_test.lxl -O -o lexui/out/taskman_systemd_test
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/taskman_ui_headless.lxl -O -o lexui/out/taskman_ui_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec07_features_headless.lxl -O -o lexui/out/spec07_features_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec06_features_headless.lxl -O -o lexui/out/spec06_features_headless

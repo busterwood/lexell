@@ -1,0 +1,956 @@
+// taskman_systemd: Linux systemd service, cgroup v2 telemetry, XDG Autostart,
+// systemd-analyze blame, and logind session collector + pure parsers.
+
+import "collections"
+import "fs"
+import "io"
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "./taskman_types" as tt
+
+// ---------------------------------------------------------------- pure cgroup & command helpers
+
+pub type CgroupIoTotals = value record {
+    pub readBytes: int
+    pub writeBytes: int
+    pub hasIo: bool
+}
+
+pub fn parseCgroupCpuUsec(text: &str): int {
+    for line in strings.lines(text) {
+        let fs = strings.fields(line)
+        if len(fs) >= 2 && fs[0] == "usage_usec" {
+            return strings.parseIntOpt(fs[1]).unwrapOr(0)
+        }
+    }
+    return 0
+}
+
+pub fn parseCgroupIoStat(text: &str): CgroupIoTotals {
+    var physR = 0
+    var physW = 0
+    var hasPhys = false
+    var dmR = 0
+    var dmW = 0
+    var hasDm = false
+
+    for line in strings.lines(text) {
+        let fs = strings.fields(line)
+        if len(fs) < 2 { continue }
+        var isDm = false
+        match strings.cut(fs[0], ":") {
+            Some(majMin) {
+                let maj = strings.parseIntOpt(majMin.before).unwrapOr(-1)
+                if maj < 0 { continue }
+                if maj == 253 { isDm = true }
+            }
+            None { continue }
+        }
+        var lineR = 0
+        var lineW = 0
+        var gotField = false
+        for i in 1..len(fs) {
+            if strings.startsWith(fs[i], "rbytes=") {
+                lineR = strings.parseIntOpt(fs[i][7..]).unwrapOr(0)
+                gotField = true
+            } else if strings.startsWith(fs[i], "wbytes=") {
+                lineW = strings.parseIntOpt(fs[i][7..]).unwrapOr(0)
+                gotField = true
+            }
+        }
+        if !gotField { continue }
+        if isDm {
+            dmR += lineR
+            dmW += lineW
+            hasDm = true
+        } else {
+            physR += lineR
+            physW += lineW
+            hasPhys = true
+        }
+    }
+
+    if hasPhys { return CgroupIoTotals{readBytes: physR, writeBytes: physW, hasIo: true} }
+    if hasDm { return CgroupIoTotals{readBytes: dmR, writeBytes: dmW, hasIo: true} }
+    return CgroupIoTotals{readBytes: 0, writeBytes: 0, hasIo: false}
+}
+
+fn isWs(b: byte): bool {
+    return b == byte(' ') || b == byte('\t') || b == byte('\r')
+}
+
+fn isDigits(s: &str): bool {
+    if len(s) == 0 { return false }
+    for i in 0..len(s) {
+        if s[i] < byte('0') || s[i] > byte('9') { return false }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------- pure systemd parsers
+
+pub fn parseSystemctlUnits(text: &str, scope: &str): []tt.ServiceEntry {
+    var out: []tt.ServiceEntry = []
+    for rawLine in strings.lines(text) {
+        let trimmed = strings.trim(rawLine)
+        if len(trimmed) == 0 { continue }
+
+        let n = len(trimmed)
+        var pos = 0
+        var tokIdx = 0
+        var unit = ""
+        var loadState = ""
+        var activeState = ""
+        var subState = ""
+        var descStart = n
+
+        while pos < n && tokIdx < 4 {
+            while pos < n && isWs(trimmed[pos]) { pos += 1 }
+            if pos >= n { break }
+            let start = pos
+            while pos < n && !isWs(trimmed[pos]) { pos += 1 }
+            let tok = trimmed[start..pos]
+            if tokIdx == 0 && (tok == "*" || tok == "●") {
+                continue
+            }
+            if tokIdx == 0 { unit = tok.clone() }
+            else if tokIdx == 1 { loadState = tok.clone() }
+            else if tokIdx == 2 { activeState = tok.clone() }
+            else if tokIdx == 3 {
+                subState = tok.clone()
+                while pos < n && isWs(trimmed[pos]) { pos += 1 }
+                descStart = pos
+            }
+            tokIdx += 1
+        }
+
+        if tokIdx < 4 || len(unit) == 0 { continue }
+        let desc = if descStart < n { strings.trim(trimmed[descStart..n]) } else { "" }
+
+        append(mut &out, tt.ServiceEntry{
+            unit: unit,
+            description: desc,
+            scope: scope.clone(),
+            loadState: loadState,
+            activeState: activeState,
+            subState: subState,
+            enabledState: "",
+            mainPid: 0,
+            cgroupPath: "",
+            memCurrentKb: 0,
+            cpuUsageUsec: 0,
+            ioReadBytes: 0,
+            ioWriteBytes: 0,
+        })
+    }
+    return out
+}
+
+fn flushShowRecord(idxMap: &FastMap[str, int], entries: mut &[]tt.ServiceEntry,
+                   id: &str, mainPid: int, cgroupPath: &str, enabledState: &str) {
+    if len(id) == 0 { return }
+    match idxMap.find(id) {
+        Some(idx) {
+            if idx >= 0 && idx < len(entries) {
+                entries[idx].mainPid = mainPid
+                entries[idx].cgroupPath = cgroupPath.clone()
+                entries[idx].enabledState = enabledState.clone()
+            }
+        }
+        None {}
+    }
+}
+
+pub fn parseSystemctlShowBatch(text: &str, entries: mut &[]tt.ServiceEntry) {
+    var idxMap = newFastMap[str, int]()
+    for i in 0..len(entries) {
+        idxMap.put(entries[i].unit.clone(), i)
+    }
+
+    var curId = ""
+    var curPid = 0
+    var curCgroup = ""
+    var curEnabled = ""
+    var hasAny = false
+
+    for rawLine in strings.lines(text) {
+        let line = strings.trim(rawLine)
+        if len(line) == 0 {
+            if hasAny {
+                flushShowRecord(&idxMap, entries, &curId, curPid, &curCgroup, &curEnabled)
+                curId = ""
+                curPid = 0
+                curCgroup = ""
+                curEnabled = ""
+                hasAny = false
+            }
+            continue
+        }
+        match strings.cut(line, "=") {
+            Some(kv) {
+                hasAny = true
+                let k = kv.before
+                let v = kv.after
+                if k == "Id" { curId = v.clone() }
+                else if k == "MainPID" { curPid = strings.parseIntOpt(v).unwrapOr(0) }
+                else if k == "ControlGroup" { curCgroup = v.clone() }
+                else if k == "UnitFileState" { curEnabled = v.clone() }
+            }
+            None {}
+        }
+    }
+    if hasAny {
+        flushShowRecord(&idxMap, entries, &curId, curPid, &curCgroup, &curEnabled)
+    }
+}
+
+// ---------------------------------------------------------------- XDG Desktop Entry parsing
+
+fn splitExecTokens(execLine: &str): []str {
+    var toks: []str = []
+    var cur = ""
+    var inTok = false
+    var quote: byte = byte(0)
+    var esc = false
+
+    for i in 0..len(execLine) {
+        let b = execLine[i]
+        if esc {
+            cur.addByte(b)
+            esc = false
+            inTok = true
+            continue
+        }
+        if b == byte('\\') && quote != byte('\'') {
+            esc = true
+            inTok = true
+            continue
+        }
+        if quote != byte(0) {
+            if b == quote {
+                quote = byte(0)
+            } else {
+                cur.addByte(b)
+            }
+            inTok = true
+            continue
+        }
+        if b == byte('"') || b == byte('\'') {
+            quote = b
+            inTok = true
+            continue
+        }
+        if isWs(b) {
+            if inTok {
+                append(mut &toks, cur)
+                cur = ""
+                inTok = false
+            }
+            continue
+        }
+        cur.addByte(b)
+        inTok = true
+    }
+    if inTok {
+        append(mut &toks, cur)
+    }
+    return toks
+}
+
+fn isFieldCode(tok: &str): bool {
+    return len(tok) == 2 && tok[0] == byte('%')
+}
+
+fn cleanExecCommand(execLine: &str): str {
+    let toks = splitExecTokens(execLine)
+    var kept: []str = []
+    for t in &toks {
+        if isFieldCode(t) { continue }
+        append(mut &kept, t.clone())
+    }
+    return strings.join(&kept, &" ")
+}
+
+pub fn extractExecBasename(execLine: &str): str {
+    let toks = splitExecTokens(execLine)
+    var i = 0
+    while i < len(toks) {
+        let t = &toks[i]
+        if len(t) == 0 || isFieldCode(t) {
+            i += 1
+            continue
+        }
+        if t == "env" || t == "/usr/bin/env" || t == "/bin/env" {
+            i += 1
+            while i < len(toks) {
+                let nt = &toks[i]
+                if nt == "-u" || nt == "--unset" {
+                    i += 2
+                    continue
+                }
+                if strings.startsWith(nt, "-") || strings.indexOfByte(nt, byte('='), 0) >= 0 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if strings.indexOfByte(t, byte('='), 0) > 0 && !strings.startsWith(t, "/") {
+            i += 1
+            continue
+        }
+        let slash = strings.lastIndexOfByte(t, byte('/'))
+        if slash >= 0 && slash + 1 < len(t) {
+            return t[slash + 1..].clone()
+        }
+        return t.clone()
+    }
+    return ""
+}
+
+fn parseDesktopBool(val: &str, fallback: bool): bool {
+    let low = strings.toLowerAscii(strings.trim(val))
+    if low == "true" || low == "1" || low == "yes" { return true }
+    if low == "false" || low == "0" || low == "no" { return false }
+    return fallback
+}
+
+pub fn parseDesktopFile(text: &str, path: &str): Option[tt.StartupEntry] {
+    var inEntry = false
+    var name = ""
+    var execRaw = ""
+    var typeVal = ""
+    var hidden = false
+    var gnomeEnabled = true
+    var _noDisplay = false
+
+    for rawLine in strings.lines(text) {
+        let line = strings.trim(rawLine)
+        if len(line) == 0 || strings.startsWith(line, "#") { continue }
+        if line[0] == byte('[') {
+            inEntry = (line == "[Desktop Entry]")
+            continue
+        }
+        if !inEntry { continue }
+
+        match strings.cut(line, "=") {
+            Some(kv) {
+                let k = strings.trim(kv.before)
+                let v = strings.trim(kv.after)
+                if k == "Type" { typeVal = v }
+                else if k == "Name" { name = v }
+                else if k == "Exec" { execRaw = v }
+                else if k == "Hidden" { hidden = parseDesktopBool(&v, false) }
+                else if k == "X-GNOME-Autostart-enabled" { gnomeEnabled = parseDesktopBool(&v, true) }
+                else if k == "NoDisplay" { _noDisplay = parseDesktopBool(&v, false) }
+            }
+            None {}
+        }
+    }
+
+    if len(typeVal) > 0 && typeVal != "Application" { return None }
+    if len(execRaw) == 0 { return None }
+
+    let cmd = cleanExecCommand(&execRaw)
+    if len(cmd) == 0 { return None }
+
+    if len(name) == 0 {
+        let base = fs.baseName(path)
+        name = if strings.endsWith(&base, ".desktop") && len(base) > 8 {
+            base[0..len(base) - 8].clone()
+        } else {
+            base
+        }
+    }
+
+    return Some(tt.StartupEntry{
+        name: name,
+        source: "XDG Autostart",
+        command: cmd,
+        desktopPath: path.clone(),
+        unitName: "",
+        enabled: !hidden && gnomeEnabled,
+        bootMs: 0,
+        matchedPid: 0,
+    })
+}
+
+pub fn updateDesktopHidden(text: &str, enable: bool): str {
+    let targetHidden = if enable { "Hidden=false" } else { "Hidden=true" }
+    var outLines: []str = []
+    var inEntry = false
+    var seenEntry = false
+    var wroteHidden = false
+
+    for rawLine in strings.lines(text) {
+        let trimmed = strings.trim(rawLine)
+        if len(trimmed) > 0 && trimmed[0] == byte('[') {
+            if inEntry && !wroteHidden {
+                append(mut &outLines, targetHidden.clone())
+                wroteHidden = true
+            }
+            inEntry = (trimmed == "[Desktop Entry]")
+            if inEntry { seenEntry = true }
+            append(mut &outLines, rawLine.clone())
+            continue
+        }
+        if inEntry {
+            match strings.cut(trimmed, "=") {
+                Some(kv) {
+                    let k = strings.trim(kv.before)
+                    if k == "Hidden" {
+                        if !wroteHidden {
+                            append(mut &outLines, targetHidden.clone())
+                            wroteHidden = true
+                        }
+                        continue
+                    }
+                    if k == "X-GNOME-Autostart-enabled" && enable {
+                        append(mut &outLines, "X-GNOME-Autostart-enabled=true")
+                        continue
+                    }
+                }
+                None {}
+            }
+        }
+        append(mut &outLines, rawLine.clone())
+    }
+
+    if !seenEntry {
+        append(mut &outLines, "[Desktop Entry]")
+        append(mut &outLines, "Type=Application")
+        append(mut &outLines, targetHidden)
+    } else if !wroteHidden {
+        append(mut &outLines, targetHidden)
+    }
+
+    return strings.join(&outLines, &"\n") + "\n"
+}
+
+// ---------------------------------------------------------------- systemd-analyze & loginctl parsers
+
+fn parseBlameTokenMs(tok: &str): int {
+    if strings.endsWith(tok, "ms") && len(tok) > 2 {
+        let num = math.parse(&tok[0..len(tok) - 2]).unwrapOr(0.0f)
+        return int(num + 0.5f)
+    }
+    if strings.endsWith(tok, "us") && len(tok) > 2 {
+        let num = math.parse(&tok[0..len(tok) - 2]).unwrapOr(0.0f)
+        return int(num / 1000.0f + 0.5f)
+    }
+    if strings.endsWith(tok, "min") && len(tok) > 3 {
+        let num = math.parse(&tok[0..len(tok) - 3]).unwrapOr(0.0f)
+        return int(num * 60000.0f + 0.5f)
+    }
+    if strings.endsWith(tok, "h") && len(tok) > 1 {
+        let num = math.parse(&tok[0..len(tok) - 1]).unwrapOr(0.0f)
+        return int(num * 3600000.0f + 0.5f)
+    }
+    if strings.endsWith(tok, "s") && len(tok) > 1 {
+        let num = math.parse(&tok[0..len(tok) - 1]).unwrapOr(0.0f)
+        return int(num * 1000.0f + 0.5f)
+    }
+    return 0
+}
+
+pub fn parseBlameMs(text: &str): FastMap[str, int] {
+    var out = newFastMap[str, int]()
+    for line in strings.lines(text) {
+        let fs = strings.fields(line)
+        if len(fs) < 2 { continue }
+        let unit = fs[len(fs) - 1].clone()
+        var totalMs = 0
+        for i in 0..(len(fs) - 1) {
+            totalMs += parseBlameTokenMs(fs[i])
+        }
+        if totalMs > 0 && len(unit) > 0 {
+            out.put(unit, totalMs)
+        }
+    }
+    return out
+}
+
+pub fn parseLoginctlSessions(text: &str): []tt.UserSession {
+    var out: []tt.UserSession = []
+    for line in strings.lines(text) {
+        let fs = strings.fields(line)
+        if len(fs) < 5 { continue }
+        let uid = match strings.parseIntOpt(fs[1]) {
+            Some(u) { u }
+            None { continue }
+        }
+        let sessionId = fs[0].clone()
+        let user = fs[2].clone()
+        let seat = fs[3].clone()
+        var tty = "-"
+        var state = "active"
+        if len(fs) >= 7 && isDigits(fs[4]) {
+            // systemd 256+ format: SESSION UID USER SEAT LEADER CLASS TTY [IDLE] [SINCE]
+            state = fs[5].clone()
+            tty = fs[6].clone()
+        } else {
+            // Classic format: SESSION UID USER SEAT TTY [STATE]
+            tty = fs[4].clone()
+            if len(fs) >= 6 {
+                state = fs[5].clone()
+            }
+        }
+        append(mut &out, tt.UserSession{
+            sessionId: sessionId,
+            uid: uid,
+            user: user,
+            seat: seat,
+            tty: tty,
+            state: state,
+        })
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- subprocess & file helpers
+
+fn runCmdOutput(program: &str, args: []str): str {
+    let cmd = proc.command(program, args)
+    return match proc.output(&cmd) {
+        Ok(out) {
+            if out.exit.ok() { out.stdoutStr() } else { "" }
+        }
+        Err(_) { "" }
+    }
+}
+
+fn readSmallFileStr(path: &str): str {
+    return match io.read(path) {
+        Ok(s) { s }
+        Err(_) { "" }
+    }
+}
+
+fn parseUnitFiles(text: &str): []tt.StartupEntry {
+    var out: []tt.StartupEntry = []
+    for line in strings.lines(text) {
+        let fs = strings.fields(line)
+        if len(fs) < 2 { continue }
+        let unit = fs[0]
+        let state = fs[1]
+        if strings.contains(unit, "@autostart.service") { continue }
+        if state != "enabled" && state != "disabled" && state != "enabled-runtime" {
+            continue
+        }
+        let niceName = if strings.endsWith(unit, ".service") && len(unit) > 8 {
+            unit[0..len(unit) - 8].clone()
+        } else {
+            unit.clone()
+        }
+        append(mut &out, tt.StartupEntry{
+            name: niceName,
+            source: "systemd --user",
+            command: unit.clone(),
+            desktopPath: "",
+            unitName: unit.clone(),
+            enabled: state == "enabled" || state == "enabled-runtime",
+            bootMs: 0,
+            matchedPid: 0,
+        })
+    }
+    return out
+}
+
+fn scanXdgDir(dirPath: &str, byName: mut &FastMap[str, tt.StartupEntry]) {
+    if !fs.isDir(dirPath) { return }
+    let names = match fs.listNames(dirPath) {
+        Ok(ns) { ns }
+        Err(_) { return }
+    }
+    for nm in &names {
+        if !strings.endsWith(nm, ".desktop") { continue }
+        let full = fs.join(dirPath, nm)
+        let txt = readSmallFileStr(&full)
+        if len(txt) == 0 { continue }
+        match parseDesktopFile(&txt, &full) {
+            Some(ent) {
+                byName.put(nm.clone(), ent)
+            }
+            None {}
+        }
+    }
+}
+
+fn userAutostartDir(): str {
+    let xdg = os.envOr("XDG_CONFIG_HOME", "")
+    let cfg = if len(xdg) > 0 { xdg } else { fs.join(&os.homeDir(), ".config") }
+    return fs.join(&cfg, "autostart")
+}
+
+fn collectStartups(blameMap: &FastMap[str, int]): []tt.StartupEntry {
+    var out: []tt.StartupEntry = []
+    var xdgByFile = newFastMap[str, tt.StartupEntry]()
+    scanXdgDir(&"/etc/xdg/autostart", mut &xdgByFile)
+    let usrDir = userAutostartDir()
+    scanXdgDir(&usrDir, mut &xdgByFile)
+
+    let xdgKeys = xdgByFile.keys()
+    for k in &xdgKeys {
+        match xdgByFile.find(k) {
+            Some(ent) {
+                var e = tt.StartupEntry{
+                    name: ent.name.clone(),
+                    source: ent.source.clone(),
+                    command: ent.command.clone(),
+                    desktopPath: ent.desktopPath.clone(),
+                    unitName: ent.unitName.clone(),
+                    enabled: ent.enabled,
+                    bootMs: ent.bootMs,
+                    matchedPid: 0,
+                }
+                if len(e.unitName) > 0 {
+                    e.bootMs = match blameMap.find(&e.unitName) {
+                        Some(v) { v }
+                        None { 0 }
+                    }
+                }
+                append(mut &out, e)
+            }
+            None {}
+        }
+    }
+
+    let unitFilesTxt = runCmdOutput("systemctl", ["--user", "list-unit-files", "--type=service", "--no-pager", "--no-legend"])
+    var userUnits = parseUnitFiles(&unitFilesTxt)
+    for i in 0..len(userUnits) {
+        let u = &userUnits[i].unitName
+        userUnits[i].bootMs = match blameMap.find(u) {
+            Some(v) { v }
+            None { 0 }
+        }
+        append(mut &out, userUnits[i].clone())
+    }
+    return out
+}
+
+fn collectScopeServices(scope: &str): []tt.ServiceEntry {
+    let listArgs = if scope == "user" {
+        ["--user", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain"]
+    } else {
+        ["list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain"]
+    }
+    let unitsTxt = runCmdOutput("systemctl", listArgs)
+    if len(unitsTxt) == 0 { return [] }
+    var entries = parseSystemctlUnits(&unitsTxt, scope)
+    if len(entries) == 0 { return entries }
+
+    // Batch systemctl show in chunks of 200 to stay well under arg limits while minimizing process spawns.
+    var start = 0
+    while start < len(entries) {
+        let end = min(len(entries), start + 200)
+        var showArgs: []str = if scope == "user" {
+            ["--user", "show", "--property=Id,MainPID,ControlGroup,UnitFileState"]
+        } else {
+            ["show", "--property=Id,MainPID,ControlGroup,UnitFileState"]
+        }
+        for i in start..end {
+            append(mut &showArgs, entries[i].unit.clone())
+        }
+        let showTxt = runCmdOutput("systemctl", showArgs)
+        if len(showTxt) > 0 {
+            parseSystemctlShowBatch(&showTxt, mut &entries)
+        }
+        start = end
+    }
+    return entries
+}
+
+// ---------------------------------------------------------------- SystemdCollector
+
+pub type SystemdSample = record {
+    pub services: []tt.ServiceEntry
+    pub startups: []tt.StartupEntry
+    pub users: []tt.UserSession
+}
+
+pub type SystemdCollector = record {
+    tick: int
+    blameLoaded: bool
+    blameMs: FastMap[str, int]
+    servicesCache: []tt.ServiceEntry
+    startupsCache: []tt.StartupEntry
+    usersCache: []tt.UserSession
+}
+
+pub fn newSystemdCollector(): SystemdCollector {
+    return SystemdCollector{
+        tick: 0,
+        blameLoaded: false,
+        blameMs: newFastMap[str, int](),
+        servicesCache: [],
+        startupsCache: [],
+        usersCache: [],
+    }
+}
+
+fn refreshServiceCgroups(services: mut &[]tt.ServiceEntry) {
+    for i in 0..len(services) {
+        let cgLen = len(services[i].cgroupPath)
+        let isAct = services[i].activeState == "active"
+        let mpid = services[i].mainPid
+        if cgLen == 0 || (!isAct && mpid <= 0) {
+            services[i].cpuUsageUsec = 0
+            services[i].memCurrentKb = 0
+            services[i].ioReadBytes = 0
+            services[i].ioWriteBytes = 0
+            continue
+        }
+        let base = "/sys/fs/cgroup" + services[i].cgroupPath
+        let cpuTxt = readSmallFileStr(&(base + "/cpu.stat"))
+        let memTxt = readSmallFileStr(&(base + "/memory.current"))
+        let ioTxt = readSmallFileStr(&(base + "/io.stat"))
+
+        services[i].cpuUsageUsec = if len(cpuTxt) > 0 { parseCgroupCpuUsec(&cpuTxt) } else { 0 }
+        let memBytes = if len(memTxt) > 0 { strings.parseIntOpt(&strings.trim(&memTxt)).unwrapOr(0) } else { 0 }
+        services[i].memCurrentKb = memBytes / 1024
+        if len(ioTxt) > 0 {
+            let iot = parseCgroupIoStat(&ioTxt)
+            services[i].ioReadBytes = iot.readBytes
+            services[i].ioWriteBytes = iot.writeBytes
+        } else {
+            services[i].ioReadBytes = 0
+            services[i].ioWriteBytes = 0
+        }
+    }
+}
+
+fn matchStartupPids(startups: mut &[]tt.StartupEntry, services: &[]tt.ServiceEntry, procs: &[]tt.ProcTickSample) {
+    var userSvcPid = newFastMap[str, int]()
+    for sv in services {
+        if sv.scope == "user" && sv.mainPid > 0 {
+            userSvcPid.put(sv.unit.clone(), sv.mainPid)
+        }
+    }
+
+    for i in 0..len(startups) {
+        var matched = 0
+        if startups[i].source == "systemd --user" && len(startups[i].unitName) > 0 {
+            let uname = &startups[i].unitName
+            matched = match userSvcPid.find(uname) {
+                Some(v) { v }
+                None { 0 }
+            }
+            if matched <= 0 {
+                for p in procs {
+                    if !p.isKernelThread && strings.contains(&p.cgroup, uname) {
+                        matched = p.pid
+                        break
+                    }
+                }
+            }
+        } else {
+            let base = extractExecBasename(&startups[i].command)
+            if len(base) > 0 {
+                for p in procs {
+                    if p.isKernelThread { continue }
+                    if p.comm == base ||
+                       (len(base) >= 15 && len(p.comm) == 15 && strings.startsWith(&base, &p.comm)) ||
+                       extractExecBasename(&p.cmdline) == base {
+                        matched = p.pid
+                        break
+                    }
+                }
+            }
+        }
+        startups[i].matchedPid = matched
+    }
+}
+
+fn cloneServices(src: &[]tt.ServiceEntry): []tt.ServiceEntry {
+    var out: []tt.ServiceEntry = []
+    for s in src {
+        append(mut &out, tt.ServiceEntry{
+            unit: s.unit.clone(),
+            description: s.description.clone(),
+            scope: s.scope.clone(),
+            loadState: s.loadState.clone(),
+            activeState: s.activeState.clone(),
+            subState: s.subState.clone(),
+            enabledState: s.enabledState.clone(),
+            mainPid: s.mainPid,
+            cgroupPath: s.cgroupPath.clone(),
+            memCurrentKb: s.memCurrentKb,
+            cpuUsageUsec: s.cpuUsageUsec,
+            ioReadBytes: s.ioReadBytes,
+            ioWriteBytes: s.ioWriteBytes,
+        })
+    }
+    return out
+}
+
+fn cloneStartups(src: &[]tt.StartupEntry): []tt.StartupEntry {
+    var out: []tt.StartupEntry = []
+    for s in src {
+        append(mut &out, tt.StartupEntry{
+            name: s.name.clone(),
+            source: s.source.clone(),
+            command: s.command.clone(),
+            desktopPath: s.desktopPath.clone(),
+            unitName: s.unitName.clone(),
+            enabled: s.enabled,
+            bootMs: s.bootMs,
+            matchedPid: s.matchedPid,
+        })
+    }
+    return out
+}
+
+fn cloneUsers(src: &[]tt.UserSession): []tt.UserSession {
+    var out: []tt.UserSession = []
+    for u in src {
+        append(mut &out, tt.UserSession{
+            sessionId: u.sessionId.clone(),
+            uid: u.uid,
+            user: u.user.clone(),
+            seat: u.seat.clone(),
+            tty: u.tty.clone(),
+            state: u.state.clone(),
+        })
+    }
+    return out
+}
+
+pub fn (c: mut &SystemdCollector) sample(procs: &[]tt.ProcTickSample): SystemdSample {
+    c.tick += 1
+
+    if !c.blameLoaded {
+        c.blameLoaded = true
+        let sysBlame = parseBlameMs(&runCmdOutput("systemd-analyze", ["blame"]))
+        for k in &sysBlame.keys() {
+            match sysBlame.find(k) {
+                Some(v) { c.blameMs.put(k.clone(), v) }
+                None {}
+            }
+        }
+        let usrBlame = parseBlameMs(&runCmdOutput("systemd-analyze", ["--user", "blame"]))
+        for k in &usrBlame.keys() {
+            match usrBlame.find(k) {
+                Some(v) { c.blameMs.put(k.clone(), v) }
+                None {}
+            }
+        }
+    }
+
+    if c.tick == 1 || (c.tick % 10) == 0 {
+        var allSvcs = collectScopeServices(&"system")
+        let usrSvcs = collectScopeServices(&"user")
+        for s in move(usrSvcs) {
+            append(mut &allSvcs, s)
+        }
+        c.servicesCache = allSvcs
+        c.startupsCache = collectStartups(&c.blameMs)
+        c.usersCache = parseLoginctlSessions(&runCmdOutput("loginctl", ["list-sessions", "--no-legend"]))
+    }
+
+    refreshServiceCgroups(mut &c.servicesCache)
+    matchStartupPids(mut &c.startupsCache, &c.servicesCache, procs)
+
+    return SystemdSample{
+        services: cloneServices(&c.servicesCache),
+        startups: cloneStartups(&c.startupsCache),
+        users: cloneUsers(&c.usersCache),
+    }
+}
+
+// ---------------------------------------------------------------- live actions
+
+pub fn liveServiceAction(scope: &str, unit: &str, action: &str): Result[Unit, str] {
+    if action != "start" && action != "stop" && action != "restart" {
+        return Err($"unsupported service action: {action}")
+    }
+    if len(unit) == 0 {
+        return Err("no service unit selected")
+    }
+    let args: []str = if scope == "user" {
+        ["--user", action.clone(), unit.clone()]
+    } else {
+        [action.clone(), unit.clone()]
+    }
+    let cmd = proc.command("systemctl", args)
+    match proc.output(&cmd) {
+        Ok(out) {
+            if out.exit.ok() {
+                return Ok(Unit{})
+            }
+            let errTxt = strings.trim(&out.stderrStr())
+            return Err(if len(errTxt) > 0 { errTxt } else { $"systemctl {action} {unit} failed ({out.exit.toStr()})" })
+        }
+        Err(e) { return Err(e.toStr()) }
+    }
+}
+
+pub fn liveServiceLogs(scope: &str, unit: &str): str {
+    if len(unit) == 0 { return "(no service unit selected)" }
+    let args: []str = if scope == "user" {
+        ["--user-unit", unit.clone(), "-n", "40", "--no-pager"]
+    } else {
+        ["-u", unit.clone(), "-n", "40", "--no-pager"]
+    }
+    let cmd = proc.command("journalctl", args)
+    match proc.output(&cmd) {
+        Ok(out) {
+            let s = strings.trim(&out.stdoutStr())
+            if len(s) > 0 { return s }
+            let se = strings.trim(&out.stderrStr())
+            return if len(se) > 0 { se } else { "(no journal entries)" }
+        }
+        Err(e) { return $"journalctl failed: {e.toStr()}" }
+    }
+}
+
+pub fn liveSetStartupEnabled(ent: &tt.StartupEntry, enable: bool): Result[Unit, str] {
+    if ent.source == "systemd --user" && len(ent.unitName) > 0 {
+        let verb = if enable { "enable" } else { "disable" }
+        let cmd = proc.command("systemctl", ["--user", verb.clone(), ent.unitName.clone()])
+        match proc.output(&cmd) {
+            Ok(out) {
+                if out.exit.ok() {
+                    return Ok(Unit{})
+                }
+                let errTxt = strings.trim(&out.stderrStr())
+                return Err(if len(errTxt) > 0 { errTxt } else { $"systemctl --user {verb} {ent.unitName} failed" })
+            }
+            Err(e) { return Err(e.toStr()) }
+        }
+    }
+
+    let autoDir = userAutostartDir()
+    match fs.mkdirAll(&autoDir) {
+        Ok(_) {}
+        Err(e) { return Err(e.toStr()) }
+    }
+
+    var fileName = if len(ent.desktopPath) > 0 {
+        fs.baseName(&ent.desktopPath)
+    } else {
+        strings.replaceAll(&ent.name, &"/", &"_") + ".desktop"
+    }
+    if !strings.endsWith(&fileName, ".desktop") {
+        fileName += ".desktop"
+    }
+    let targetPath = fs.join(&autoDir, &fileName)
+
+    var srcText = ""
+    if fs.exists(&targetPath) {
+        srcText = readSmallFileStr(&targetPath)
+    } else if len(ent.desktopPath) > 0 {
+        srcText = readSmallFileStr(&ent.desktopPath)
+    }
+    if len(srcText) == 0 {
+        srcText = $"[Desktop Entry]\nType=Application\nName={ent.name}\nExec={ent.command}\n"
+    }
+
+    let updated = updateDesktopHidden(&srcText, enable)
+    return match fs.writeAtomic(&targetPath, &updated) {
+        Ok(_) { Ok(Unit{}) }
+        Err(e) { Err(e.toStr()) }
+    }
+}
