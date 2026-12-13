@@ -9,6 +9,7 @@ import "./virtio_blk"
 import "./lexring"
 import "./pipe"
 import "./vfs"
+import "./ext2"
 
 // Linux x86_64 Syscall ABI numbers
 const SYS_READ: u64            = 0
@@ -371,7 +372,7 @@ pub fn onSyscallTrap(
                 resumeActiveSlot(core, idx)
             }
             var st: [144]byte = [0; 144]
-            fillStatForFd(core, core.tcbs[idx].fds[int(a1)], int(a1), mut &st)
+            fillStatForFd(core, pm, core.tcbs[idx].fds[int(a1)], int(a1), mut &st)
             if copyToUser(pm, core.tcbs[idx].regs.cr3, a2, &st) {
                 core.tcbs[idx].regs.rax = 0
             } else {
@@ -380,7 +381,7 @@ pub fn onSyscallTrap(
             resumeActiveSlot(core, idx)
         }
         SYS_LSEEK {
-            handleLseek(core, idx, a1, a2, a3)
+            handleLseek(core, pm, idx, a1, a2, a3)
         }
         SYS_PIPE {
             handlePipe2(core, pm, idx, a1, 0)
@@ -1160,6 +1161,14 @@ fn resolveUserPath(
     if dirfdU64 >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_NONE {
         return -9 // -EBADF
     }
+    if core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_EXT2_DIR {
+        if u32(core.tcbs[idx].fds[int(dirfdU64)].targetIdx) == ext2.EXT2_ROOT_INO {
+            let mntStr: &str = "/mnt"
+            let nlen = vfs.CoreVfs.normalizePath(mntStr.bytes(), rawSlice, out)
+            return if nlen < 0 { -36 } else { i32(nlen) }
+        }
+        return -20 // -ENOTDIR
+    }
     if core.tcbs[idx].fds[int(dirfdU64)].kind != tcb.FD_VFS_DIR {
         return -20 // -ENOTDIR
     }
@@ -1167,6 +1176,51 @@ fn resolveUserPath(
     let dlen = int(core.vfs.nodes[dirNode].pathLen)
     let nlen = vfs.CoreVfs.normalizePath(&core.vfs.nodes[dirNode].path[0..dlen], rawSlice, out)
     return if nlen < 0 { -36 } else { i32(nlen) }
+}
+
+fn isExt2Path(core: &tcb.CoreLocal, normPath: &[byte]): bool {
+    if !core.ext2.mounted {
+        return false
+    }
+    let n = len(normPath)
+    if n == 4 && bytesEqStr(normPath, "/mnt") {
+        return true
+    }
+    if n > 5 && normPath[0] == byte('/') && normPath[1] == byte('m') &&
+       normPath[2] == byte('n') && normPath[3] == byte('t') && normPath[4] == byte('/') {
+        return true
+    }
+    return false
+}
+
+fn ext2RelPath(normPath: &[byte]): &[byte] {
+    let n = len(normPath)
+    if n <= 5 {
+        return &normPath[n..n]
+    }
+    return &normPath[5..n]
+}
+
+fn fillStatForExt2(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ino: u32,
+    st: mut &[byte]
+): bool {
+    var imode: u16  = 0
+    var isize: u32  = 0
+    var ilinks: u16 = 0
+    if !core.ext2.readInodeMeta(mut &core.blkQueue, pm, ino, mut &imode, mut &isize, mut &ilinks) {
+        return false
+    }
+    ring.putU64LE(st, 8, u64(ino))
+    ring.putU64LE(st, 16, u64(ilinks))
+    ring.putU32LE(st, 24, u32(imode))
+    let sz = u64(isize)
+    ring.putU64LE(st, 48, sz)
+    ring.putU64LE(st, 56, 4096)
+    ring.putU64LE(st, 64, (sz + 511) / 512)
+    return true
 }
 
 fn fillStatForNode(v: &vfs.CoreVfs, nodeIdx: int, st: mut &[byte]) {
@@ -1199,9 +1253,11 @@ fn fillStatForDev(devKind: byte, st: mut &[byte]) {
     }
 }
 
-fn fillStatForFd(core: &tcb.CoreLocal, fe: tcb.FdEntry, fdIdx: int, st: mut &[byte]) {
+fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEntry, fdIdx: int, st: mut &[byte]) {
     if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
         fillStatForNode(&core.vfs, int(fe.targetIdx), st)
+    } else if fe.kind == tcb.FD_EXT2_FILE || fe.kind == tcb.FD_EXT2_DIR {
+        let _ = fillStatForExt2(core, pm, u32(fe.targetIdx), st)
     } else if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE {
         ring.putU64LE(st, 8, u64(10 + int(fe.targetIdx)))
         ring.putU64LE(st, 16, 1)
@@ -1246,6 +1302,64 @@ fn handleOpen(
         }
         core.tcbs[idx].fds[newFd] = tcb.FdEntry{kind: devKind, flags: fdFlags, targetIdx: 0, offset: 0}
         core.tcbs[idx].regs.rax   = u64(newFd)
+        resumeActiveSlot(core, idx)
+    }
+
+    if isExt2Path(core, normSlice) {
+        let rel = ext2RelPath(normSlice)
+        var ino = core.ext2.lookupPath(mut &core.blkQueue, pm, rel)
+        var isDir = false
+        if ino == 0 {
+            if (flags & O_CREAT) != 0 && (flags & O_DIRECTORY) == 0 {
+                let rawPerm = u32(mode & 0x0fff)
+                let maskedPerm = if rawPerm == 0 { u32(0x1a4) } else { rawPerm & ~core.tcbs[idx].umask }
+                ino = core.ext2.createFile(mut &core.blkQueue, pm, rel, u16(maskedPerm))
+                if ino == 0 {
+                    core.tcbs[idx].regs.rax = ~u64(27) // -ENOSPC
+                    resumeActiveSlot(core, idx)
+                }
+            } else {
+                core.tcbs[idx].regs.rax = ~u64(1) // -ENOENT
+                resumeActiveSlot(core, idx)
+            }
+        } else {
+            if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 {
+                core.tcbs[idx].regs.rax = ~u64(16) // -EEXIST
+                resumeActiveSlot(core, idx)
+            }
+            var imode: u16  = 0
+            var isize: u32  = 0
+            var ilinks: u16 = 0
+            let _ = core.ext2.readInodeMeta(mut &core.blkQueue, pm, ino, mut &imode, mut &isize, mut &ilinks)
+            isDir = (imode & ext2.EXT2_S_IFMT) == ext2.EXT2_S_IFDIR
+            if isDir {
+                if (flags & O_ACCMODE) != 0 {
+                    core.tcbs[idx].regs.rax = ~u64(20) // -EISDIR
+                    resumeActiveSlot(core, idx)
+                }
+            } else {
+                if (flags & O_DIRECTORY) != 0 {
+                    core.tcbs[idx].regs.rax = ~u64(19) // -ENOTDIR
+                    resumeActiveSlot(core, idx)
+                }
+                if (flags & O_TRUNC) != 0 && (flags & O_ACCMODE) != 0 {
+                    core.ext2.truncateFile(mut &core.blkQueue, pm, ino)
+                }
+            }
+        }
+        let newFd = allocFd(core, idx, 0)
+        if newFd < 0 {
+            core.tcbs[idx].regs.rax = ~u64(23) // -EMFILE
+            resumeActiveSlot(core, idx)
+        }
+        let kind = if isDir { tcb.FD_EXT2_DIR } else { tcb.FD_EXT2_FILE }
+        core.tcbs[idx].fds[newFd] = tcb.FdEntry{
+            kind: kind,
+            flags: fdFlags,
+            targetIdx: u16(ino),
+            offset: 0
+        }
+        core.tcbs[idx].regs.rax = u64(newFd)
         resumeActiveSlot(core, idx)
     }
 
@@ -1319,7 +1433,7 @@ fn handleStatPath(
                 resumeActiveSlot(core, idx)
             }
             var st: [144]byte = [0; 144]
-            fillStatForFd(core, core.tcbs[idx].fds[int(dirfdU64)], int(dirfdU64), mut &st)
+            fillStatForFd(core, pm, core.tcbs[idx].fds[int(dirfdU64)], int(dirfdU64), mut &st)
             core.tcbs[idx].regs.rax = if copyToUser(pm, core.tcbs[idx].regs.cr3, statVa, &st) { 0 } else { ~u64(13) }
             resumeActiveSlot(core, idx)
         }
@@ -1337,6 +1451,16 @@ fn handleStatPath(
     let devKind = isDevPath(normSlice)
     if devKind != tcb.FD_NONE {
         fillStatForDev(devKind, mut &st)
+    } else if isExt2Path(core, normSlice) {
+        let ino = core.ext2.lookupPath(mut &core.blkQueue, pm, ext2RelPath(normSlice))
+        if ino == 0 {
+            core.tcbs[idx].regs.rax = ~u64(1) // -ENOENT
+            resumeActiveSlot(core, idx)
+        }
+        if !fillStatForExt2(core, pm, ino, mut &st) {
+            core.tcbs[idx].regs.rax = ~u64(4) // -EIO
+            resumeActiveSlot(core, idx)
+        }
     } else {
         let nodeIdx = core.vfs.find(normSlice)
         if nodeIdx < 0 {
@@ -1362,7 +1486,7 @@ fn u64ToSignedInt(v: u64): int {
     return int(v)
 }
 
-fn handleLseek(core: mut &tcb.CoreLocal, idx: int, fd: u64, offU64: u64, whence: u64): never {
+fn handleLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, offU64: u64, whence: u64): never {
     if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
         core.tcbs[idx].regs.rax = ~u64(8) // -EBADF
         resumeActiveSlot(core, idx)
@@ -1399,6 +1523,33 @@ fn handleLseek(core: mut &tcb.CoreLocal, idx: int, fd: u64, offU64: u64, whence:
     }
     if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
         let sz = int(core.vfs.nodes[int(fe.targetIdx)].size)
+        var newOff: int = 0
+        if whence == 0 {
+            newOff = off
+        } else if whence == 1 {
+            newOff = int(fe.offset) + off
+        } else if whence == 2 {
+            newOff = sz + off
+        } else {
+            core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            resumeActiveSlot(core, idx)
+        }
+        if newOff < 0 {
+            core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            resumeActiveSlot(core, idx)
+        }
+        core.tcbs[idx].fds[int(fd)].offset = u32(newOff)
+        core.tcbs[idx].regs.rax = u64(newOff)
+        resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_EXT2_FILE || fe.kind == tcb.FD_EXT2_DIR {
+        var imode: u16  = 0
+        var isize: u32  = 0
+        var ilinks: u16 = 0
+        if whence == 2 {
+            let _ = core.ext2.readInodeMeta(mut &core.blkQueue, pm, u32(fe.targetIdx), mut &imode, mut &isize, mut &ilinks)
+        }
+        let sz = int(isize)
         var newOff: int = 0
         if whence == 0 {
             newOff = off
@@ -1612,7 +1763,29 @@ fn handleChdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa: 
         core.tcbs[idx].regs.rax = 0 -% u64(-nlen)
         resumeActiveSlot(core, idx)
     }
-    let nodeIdx = core.vfs.find(&normBuf[0..int(nlen)])
+    let normSlice = &normBuf[0..int(nlen)]
+    if isExt2Path(core, normSlice) {
+        let ino = core.ext2.lookupPath(mut &core.blkQueue, pm, ext2RelPath(normSlice))
+        if ino == 0 {
+            core.tcbs[idx].regs.rax = ~u64(1) // -ENOENT
+            resumeActiveSlot(core, idx)
+        }
+        var imode: u16  = 0
+        var isize: u32  = 0
+        var ilinks: u16 = 0
+        let _ = core.ext2.readInodeMeta(mut &core.blkQueue, pm, ino, mut &imode, mut &isize, mut &ilinks)
+        if (imode & ext2.EXT2_S_IFMT) != ext2.EXT2_S_IFDIR {
+            core.tcbs[idx].regs.rax = ~u64(19) // -ENOTDIR
+            resumeActiveSlot(core, idx)
+        }
+        core.tcbs[idx].cwdLen = u16(nlen)
+        for i in 0..int(nlen) {
+            core.tcbs[idx].cwd[i] = normBuf[i]
+        }
+        core.tcbs[idx].regs.rax = 0
+        resumeActiveSlot(core, idx)
+    }
+    let nodeIdx = core.vfs.find(normSlice)
     if nodeIdx < 0 {
         core.tcbs[idx].regs.rax = ~u64(1) // -ENOENT
         resumeActiveSlot(core, idx)
@@ -1636,9 +1809,15 @@ fn handleMkdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64
         core.tcbs[idx].regs.rax = 0 -% u64(-nlen)
         resumeActiveSlot(core, idx)
     }
+    let normSlice = &normBuf[0..int(nlen)]
+    if isExt2Path(core, normSlice) {
+        let ino = core.ext2.lookupPath(mut &core.blkQueue, pm, ext2RelPath(normSlice))
+        core.tcbs[idx].regs.rax = if ino != 0 { ~u64(16) } else { ~u64(29) } // -EEXIST or -EROFS
+        resumeActiveSlot(core, idx)
+    }
     let rawPerm = u32(mode & 0x0fff)
     let maskedPerm = if rawPerm == 0 { 0 } else { rawPerm & ~core.tcbs[idx].umask }
-    let res = core.vfs.createDir(&normBuf[0..int(nlen)], maskedPerm)
+    let res = core.vfs.createDir(normSlice, maskedPerm)
     core.tcbs[idx].regs.rax = if res < 0 { 0 -% u64(-res) } else { 0 }
     resumeActiveSlot(core, idx)
 }
@@ -1653,6 +1832,11 @@ fn handleChmod(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64
     let normSlice = &normBuf[0..int(nlen)]
     if isDevPath(normSlice) != tcb.FD_NONE {
         core.tcbs[idx].regs.rax = 0
+        resumeActiveSlot(core, idx)
+    }
+    if isExt2Path(core, normSlice) {
+        let ino = core.ext2.lookupPath(mut &core.blkQueue, pm, ext2RelPath(normSlice))
+        core.tcbs[idx].regs.rax = if ino != 0 { 0 } else { ~u64(1) }
         resumeActiveSlot(core, idx)
     }
     let res = core.vfs.chmod(normSlice, u32(mode & 0x0fff))
@@ -1686,7 +1870,22 @@ fn handleTruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathV
         core.tcbs[idx].regs.rax = 0 -% u64(-nlen)
         resumeActiveSlot(core, idx)
     }
-    let nodeIdx = core.vfs.find(&normBuf[0..int(nlen)])
+    let normSlice = &normBuf[0..int(nlen)]
+    if isExt2Path(core, normSlice) {
+        let ino = core.ext2.lookupPath(mut &core.blkQueue, pm, ext2RelPath(normSlice))
+        if ino == 0 {
+            core.tcbs[idx].regs.rax = ~u64(1) // -ENOENT
+            resumeActiveSlot(core, idx)
+        }
+        if length != 0 {
+            core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            resumeActiveSlot(core, idx)
+        }
+        core.ext2.truncateFile(mut &core.blkQueue, pm, ino)
+        core.tcbs[idx].regs.rax = 0
+        resumeActiveSlot(core, idx)
+    }
+    let nodeIdx = core.vfs.find(normSlice)
     if nodeIdx < 0 {
         core.tcbs[idx].regs.rax = ~u64(1) // -ENOENT
         resumeActiveSlot(core, idx)
@@ -1702,8 +1901,21 @@ fn handleFtruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: 
         resumeActiveSlot(core, idx)
     }
     let fe = core.tcbs[idx].fds[int(fd)]
+    if fe.kind == tcb.FD_EXT2_FILE {
+        if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+            core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            resumeActiveSlot(core, idx)
+        }
+        if length != 0 {
+            core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            resumeActiveSlot(core, idx)
+        }
+        core.ext2.truncateFile(mut &core.blkQueue, pm, u32(fe.targetIdx))
+        core.tcbs[idx].regs.rax = 0
+        resumeActiveSlot(core, idx)
+    }
     if fe.kind != tcb.FD_VFS_FILE {
-        core.tcbs[idx].regs.rax = if fe.kind == tcb.FD_VFS_DIR { ~u64(20) } else { ~u64(21) }
+        core.tcbs[idx].regs.rax = if fe.kind == tcb.FD_VFS_DIR || fe.kind == tcb.FD_EXT2_DIR { ~u64(20) } else { ~u64(21) }
         resumeActiveSlot(core, idx)
     }
     if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
@@ -1743,6 +1955,10 @@ fn handleRename(
     }
     let oldSlice = &oldBuf[0..int(oldLen)]
     let newSlice = &newBuf[0..int(newLen)]
+    if isExt2Path(core, oldSlice) || isExt2Path(core, newSlice) {
+        core.tcbs[idx].regs.rax = ~u64(17) // -EXDEV
+        resumeActiveSlot(core, idx)
+    }
     if (flags & 1) != 0 && core.vfs.find(newSlice) >= 0 {
         core.tcbs[idx].regs.rax = ~u64(16) // -EEXIST
         resumeActiveSlot(core, idx)
@@ -1798,6 +2014,11 @@ fn handleReadlink(
         } else {
             core.tcbs[idx].regs.rax = ~u64(13) // -EFAULT
         }
+        resumeActiveSlot(core, idx)
+    }
+    if isExt2Path(core, normSlice) {
+        let ino = core.ext2.lookupPath(mut &core.blkQueue, pm, ext2RelPath(normSlice))
+        core.tcbs[idx].regs.rax = if ino != 0 { ~u64(21) } else { ~u64(1) }
         resumeActiveSlot(core, idx)
     }
     if isDevPath(normSlice) != tcb.FD_NONE || core.vfs.find(normSlice) >= 0 {
@@ -2022,8 +2243,23 @@ fn handleUnlink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU6
         core.tcbs[idx].regs.rax = 0 -% u64(-nlen)
         resumeActiveSlot(core, idx)
     }
+    let normSlice = &normBuf[0..int(nlen)]
     let expectDir = (flags & AT_REMOVEDIR) != 0
-    let res = core.vfs.unlink(mut &core.pool, pm, &normBuf[0..int(nlen)], expectDir)
+    if isExt2Path(core, normSlice) {
+        if expectDir {
+            core.tcbs[idx].regs.rax = ~u64(19) // -ENOTDIR / unsupported rmdir
+            resumeActiveSlot(core, idx)
+        }
+        let rel = ext2RelPath(normSlice)
+        if len(rel) == 0 {
+            core.tcbs[idx].regs.rax = ~u64(15) // -EBUSY
+            resumeActiveSlot(core, idx)
+        }
+        let res = core.ext2.unlinkFile(mut &core.blkQueue, pm, rel)
+        core.tcbs[idx].regs.rax = if res < 0 { 0 -% u64(-res) } else { 0 }
+        resumeActiveSlot(core, idx)
+    }
+    let res = core.vfs.unlink(mut &core.pool, pm, normSlice, expectDir)
     core.tcbs[idx].regs.rax = if res < 0 { 0 -% u64(-res) } else { 0 }
     resumeActiveSlot(core, idx)
 }
@@ -2036,6 +2272,11 @@ fn handleAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU6
         resumeActiveSlot(core, idx)
     }
     let normSlice = &normBuf[0..int(nlen)]
+    if isExt2Path(core, normSlice) {
+        let ino = core.ext2.lookupPath(mut &core.blkQueue, pm, ext2RelPath(normSlice))
+        core.tcbs[idx].regs.rax = if ino != 0 { 0 } else { ~u64(1) }
+        resumeActiveSlot(core, idx)
+    }
     if isDevPath(normSlice) != tcb.FD_NONE || core.vfs.find(normSlice) >= 0 {
         core.tcbs[idx].regs.rax = 0
     } else {
@@ -2049,12 +2290,32 @@ fn handleGetdents64(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd:
         core.tcbs[idx].regs.rax = ~u64(8) // -EBADF
         resumeActiveSlot(core, idx)
     }
-    if core.tcbs[idx].fds[int(fd)].kind != tcb.FD_VFS_DIR {
+    let feKind = core.tcbs[idx].fds[int(fd)].kind
+    if feKind != tcb.FD_VFS_DIR && feKind != tcb.FD_EXT2_DIR {
         core.tcbs[idx].regs.rax = ~u64(19) // -ENOTDIR
         resumeActiveSlot(core, idx)
     }
     if dirpVa == 0 {
         core.tcbs[idx].regs.rax = ~u64(13) // -EFAULT
+        resumeActiveSlot(core, idx)
+    }
+    if feKind == tcb.FD_EXT2_DIR {
+        var cursor = core.tcbs[idx].fds[int(fd)].offset
+        var dirBuf: [1024]byte = [0; 1024]
+        let maxB = if count > 1024 { 1024 } else { int(count) }
+        let n = core.ext2.listDir(mut &core.blkQueue, pm, u32(core.tcbs[idx].fds[int(fd)].targetIdx), mut &cursor, mut &dirBuf[0..maxB])
+        if n < 0 {
+            core.tcbs[idx].regs.rax = 0 -% u64(-n)
+            resumeActiveSlot(core, idx)
+        }
+        if n > 0 {
+            if !copyToUser(pm, core.tcbs[idx].regs.cr3, dirpVa, &dirBuf[0..int(n)]) {
+                core.tcbs[idx].regs.rax = ~u64(13) // -EFAULT
+                resumeActiveSlot(core, idx)
+            }
+        }
+        core.tcbs[idx].fds[int(fd)].offset = cursor
+        core.tcbs[idx].regs.rax = u64(n)
         resumeActiveSlot(core, idx)
     }
 
@@ -2277,6 +2538,75 @@ fn vfsWriteFromUser(
     return done
 }
 
+fn ext2ReadToUser(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    ino: u32,
+    startOff: u32,
+    userVa: u64,
+    count: u64,
+    outNewOff: mut &u32
+): u64 {
+    var kbuf: [1024]byte = [0; 1024]
+    var done: u64 = 0
+    var off = startOff
+    while done < count {
+        let rem  = count - done
+        let step = if rem > 1024 { 1024 } else { int(rem) }
+        let got  = core.ext2.readFile(mut &core.blkQueue, pm, ino, off, mut &kbuf[0..step])
+        if got == 0 {
+            break
+        }
+        if !copyToUser(pm, cr3, userVa + done, &kbuf[0..int(got)]) {
+            outNewOff = off
+            if done > 0 { return done }
+            return ~u64(13) // -EFAULT
+        }
+        off  += got
+        done += u64(got)
+        if int(got) < step {
+            break
+        }
+    }
+    outNewOff = off
+    return done
+}
+
+fn ext2WriteFromUser(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    ino: u32,
+    startOff: u32,
+    userVa: u64,
+    count: u64,
+    outNewOff: mut &u32
+): u64 {
+    var kbuf: [1024]byte = [0; 1024]
+    var done: u64 = 0
+    var writeOff = startOff
+    while done < count {
+        let rem  = count - done
+        let step = if rem > 1024 { 1024 } else { int(rem) }
+        if !copyFromUser(pm, cr3, userVa + done, mut &kbuf[0..step]) {
+            outNewOff = writeOff
+            if done > 0 { return done }
+            return ~u64(13) // -EFAULT
+        }
+        let wres = core.ext2.writeFile(mut &core.blkQueue, pm, ino, writeOff, &kbuf[0..step])
+        if wres < 0 {
+            outNewOff = writeOff
+            if done > 0 { return done }
+            return 0 -% u64(-wres)
+        }
+        writeOff += u32(wres)
+        done     += u64(wres)
+    }
+    outNewOff = writeOff
+    return done
+}
+
 fn readFromFd(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -2292,7 +2622,7 @@ fn readFromFd(
         return ~u64(8) // -EBADF
     }
     let fe = core.tcbs[idx].fds[int(fd)]
-    if fe.kind == tcb.FD_VFS_DIR {
+    if fe.kind == tcb.FD_VFS_DIR || fe.kind == tcb.FD_EXT2_DIR {
         return ~u64(20) // -EISDIR
     }
     if fe.kind == tcb.FD_PIPE_WRITE {
@@ -2342,6 +2672,12 @@ fn readFromFd(
     if fe.kind == tcb.FD_VFS_FILE {
         var newOff: u32 = fe.offset
         let res = vfsReadToUser(core, pm, cr3, int(fe.targetIdx), fe.offset, userVa, count, mut &newOff)
+        core.tcbs[idx].fds[int(fd)].offset = newOff
+        return res
+    }
+    if fe.kind == tcb.FD_EXT2_FILE {
+        var newOff: u32 = fe.offset
+        let res = ext2ReadToUser(core, pm, cr3, u32(fe.targetIdx), fe.offset, userVa, count, mut &newOff)
         core.tcbs[idx].fds[int(fd)].offset = newOff
         return res
     }
@@ -2407,7 +2743,7 @@ fn writeToFd(
         return ~u64(8) // -EBADF
     }
     let fe = core.tcbs[idx].fds[int(fd)]
-    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_VFS_DIR {
+    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_VFS_DIR || fe.kind == tcb.FD_EXT2_DIR {
         return ~u64(8) // -EBADF
     }
     if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 && fe.kind != tcb.FD_SERIAL {
@@ -2436,6 +2772,22 @@ fn writeToFd(
         }
         var newOff: u32 = startOff
         let res = vfsWriteFromUser(core, pm, cr3, nodeIdx, startOff, userVa, count, mut &newOff)
+        core.tcbs[idx].fds[int(fd)].offset = newOff
+        return res
+    }
+    if fe.kind == tcb.FD_EXT2_FILE {
+        let ino = u32(fe.targetIdx)
+        var startOff = fe.offset
+        if (fe.flags & tcb.FD_FLAG_APPEND) != 0 {
+            var imode: u16  = 0
+            var isize: u32  = 0
+            var ilinks: u16 = 0
+            if core.ext2.readInodeMeta(mut &core.blkQueue, pm, ino, mut &imode, mut &isize, mut &ilinks) {
+                startOff = isize
+            }
+        }
+        var newOff: u32 = startOff
+        let res = ext2WriteFromUser(core, pm, cr3, ino, startOff, userVa, count, mut &newOff)
         core.tcbs[idx].fds[int(fd)].offset = newOff
         return res
     }
@@ -2547,6 +2899,40 @@ fn submitPosixBlkIo(
             }
             core.tcbs[idx].regs.rax = vfsReadToUser(
                 core, pm, cr3, int(fe.targetIdx), u32(offset), bufVa, count, mut &dummyOff
+            )
+        }
+        resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_EXT2_FILE {
+        let cr3 = core.tcbs[idx].regs.cr3
+        var dummyOff: u32 = 0
+        if isWrite {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+                core.tcbs[idx].regs.rax = ~u64(8) // -EBADF
+                resumeActiveSlot(core, idx)
+            }
+            if count == 0 {
+                core.tcbs[idx].regs.rax = 0
+                resumeActiveSlot(core, idx)
+            }
+            if offset > u64(ext2.MAX_FILE_BYTES) {
+                core.tcbs[idx].regs.rax = ~u64(27) // -ENOSPC
+                resumeActiveSlot(core, idx)
+            }
+            core.tcbs[idx].regs.rax = ext2WriteFromUser(
+                core, pm, cr3, u32(fe.targetIdx), u32(offset), bufVa, count, mut &dummyOff
+            )
+        } else {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
+                core.tcbs[idx].regs.rax = ~u64(8) // -EBADF
+                resumeActiveSlot(core, idx)
+            }
+            if count == 0 || offset > 0xffff_ffff {
+                core.tcbs[idx].regs.rax = 0
+                resumeActiveSlot(core, idx)
+            }
+            core.tcbs[idx].regs.rax = ext2ReadToUser(
+                core, pm, cr3, u32(fe.targetIdx), u32(offset), bufVa, count, mut &dummyOff
             )
         }
         resumeActiveSlot(core, idx)
@@ -3345,6 +3731,7 @@ pub fn completeVirtioUsedRing(
                 }
             }
             virtio_blk.IoWaiter.Empty {}
+            virtio_blk.IoWaiter.SyncKernel {}
         }
     }
 

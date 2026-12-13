@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-9)."""
+"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-10)."""
 
 from __future__ import annotations
 
@@ -650,6 +650,128 @@ def test_gate9_lxlc_on_lexellkernel(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate10_persistent_ext2(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 10] Running persistent read/write ext2 (/mnt) over VirtIO-Blk vq[0] + host e2fsck/debugfs...")
+    g10_dir = tmpdir / "gate10_ext2"
+    iso_root = g10_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "ext2_test.c"),
+        "-o", str(boot_dir / "ext2_test.elf"),
+    ])
+    run_checked([
+        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
+        "-DTOTAL_BLOCKS_TO_STREAM=2",
+        str(KERNEL_POC / "userspace" / "lexell_ring_worker.c"),
+        "-o", str(boot_dir / "lexell_ring_worker_2blk.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/ext2_test.elf\n"
+        "    module_cmdline: ext2_test\n"
+        "    module_path: boot():/boot/lexell_ring_worker_2blk.elf\n"
+        "    module_cmdline: lexell_ring_worker_2blk\n"
+    )
+
+    ext2_img = g10_dir / "ext2.img"
+    ext2_img.write_bytes(b"\0" * (16 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext2", "-b", "4096", "-F", "-L", "lexell", str(ext2_img)])
+
+    readme_src = g10_dir / "host_readme.txt"
+    readme_src.write_bytes(b"Hello from host ext2.img! LexellKernel persistent /mnt works.\n")
+    run_checked(["debugfs", "-w", "-R", f"write {readme_src} /readme.txt", str(ext2_img)])
+
+    iso_path = g10_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext2_img, timeout=90)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 10 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[ext2 test @ core 0] ALL GATE 10 PERSISTENT EXT2 CHECKS PASSED!",
+        "[lexell worker @ core 1] ring complete: blocks=2 bytes=8192 io_syscalls=0 setup_syscalls=1",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 10 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 10 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages > 26:
+        raise RuntimeError(
+            f"Gate 10 leaked physical frames! Expected live_pages <= 26 (22 baseline + 2 ext2 scratch + 2 overhead), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+
+    # Host post-boot verification on ext2.img
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext2_img)])
+    print("  [host e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    expected_from_lexell = (
+        "Line 1: written by static musl binary inside LexellKernel\n"
+        "Line 2: persisted via VirtIO-Blk vq[0] ext2 driver!\n"
+    )
+    cat_res = run_checked(["debugfs", "-R", "cat /from_lexell.txt", str(ext2_img)])
+    if cat_res.stdout != expected_from_lexell:
+        raise RuntimeError(
+            f"Host debugfs cat /from_lexell.txt mismatch!\n"
+            f"expected={expected_from_lexell!r}\ngot={cat_res.stdout!r}"
+        )
+    print(f"  [host debugfs] cat /from_lexell.txt OK ({len(cat_res.stdout)} bytes)")
+
+    stat_big = run_checked(["debugfs", "-R", "stat /big.bin", str(ext2_img)])
+    if not re.search(r"\bSize:\s*61440\b", stat_big.stdout):
+        raise RuntimeError(f"Host debugfs stat /big.bin size != 61440:\n{stat_big.stdout}")
+    big_cat = subprocess.run(
+        ["debugfs", "-R", "cat /big.bin", str(ext2_img)],
+        stdin=subprocess.DEVNULL, capture_output=True, check=True,
+    )
+    expected_big = bytes(((i * 131 + (i >> 8)) & 0xff) for i in range(60 * 1024))
+    if big_cat.stdout != expected_big:
+        raise RuntimeError(f"Host debugfs cat /big.bin byte mismatch (got {len(big_cat.stdout)} bytes)")
+    print("  [host debugfs] stat /big.bin Size: 61440 + 61440-byte payload verified!")
+
+    stat_del = subprocess.run(
+        ["debugfs", "-R", "stat /temp_del.txt", str(ext2_img)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+    )
+    if "File not found" not in stat_del.stderr or stat_del.stdout.strip() != "":
+        raise RuntimeError(
+            f"Expected /temp_del.txt to be unlinked on ext2.img!\n"
+            f"stdout={stat_del.stdout!r}\nstderr={stat_del.stderr!r}"
+        )
+    print("  [host debugfs] stat /temp_del.txt -> File not found (cleanly unlinked)")
+
+    print(
+        f"  PASS Gate 10: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages}, e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -661,11 +783,12 @@ def main() -> int:
         test_gate7_process_lifecycle(tmpdir, kbuild)
         test_gate8_shell_vfs_and_native_lexell(tmpdir, kbuild)
         test_gate9_lxlc_on_lexellkernel(tmpdir, kbuild)
+        test_gate10_persistent_ext2(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-9) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-10) PASSED!")
     return 0
 
 
