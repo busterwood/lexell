@@ -2689,6 +2689,372 @@ def test_gate23_curl_and_self_hotswap(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate24_phase19(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 24] Running Phase 19 (Zero-Syscall NetRing Chain + WLM P99 Bench + Zero-Drop HTTP Hot-Swap)...")
+
+    # --- 24A: Live Chained Disk-to-Network Channel Server (LXL_OP_NET_RECV + BLK_READ_4K -> CRC32C -> NET_SEND) ---
+    g24a_dir = tmpdir / "gate24a_netring"
+    iso_root_a = g24a_dir / "iso_root"
+    boot_dir_a = iso_root_a / "boot"
+    boot_dir_a.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_a / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase19_netring_server.c"),
+        "-o", str(boot_dir_a / "phase19_netring_server.elf"),
+    ])
+
+    (boot_dir_a / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase19_netring_server.elf\n"
+        "    module_cmdline: phase19_netring_server\n"
+    )
+
+    disk_a = g24a_dir / "disk.raw"
+    blocks_a = bytearray(1024 * 1024)
+    blk0_expected = bytes(((0 * 37 + i * 13 + 7) & 0xff) for i in range(4096))
+    blocks_a[0:4096] = blk0_expected
+    disk_a.write_bytes(bytes(blocks_a))
+
+    iso_a = g24a_dir / "kernel.iso"
+    build_limine_iso(iso_root_a, iso_a)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port_a = probe.getsockname()[1]
+
+    cmd_a = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={disk_a},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port_a}-:8082",
+        "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+        "-cdrom", str(iso_a),
+    ]
+
+    t_start_a = time.monotonic()
+    proc_a = subprocess.Popen(
+        cmd_a,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines_a: list[str] = []
+    listen_ev_a = threading.Event()
+
+    def reader_a() -> None:
+        assert proc_a.stdout is not None
+        for line in proc_a.stdout:
+            clean = line.replace("\r", "")
+            log_lines_a.append(clean)
+            if "[phase19_netring @ core 0] listening on 0.0.0.0:8082" in clean:
+                listen_ev_a.set()
+
+    thr_a = threading.Thread(target=reader_a, daemon=True)
+    thr_a.start()
+    rx_bytes = b""
+    try:
+        if not listen_ev_a.wait(timeout=30.0):
+            raise RuntimeError("Timed out waiting for Gate 24A server banner\n" + "".join(log_lines_a))
+
+        with socket.create_connection(("127.0.0.1", port_a), timeout=10.0) as s:
+            s.settimeout(10.0)
+            s.sendall(b"GET_BLOCK_0")
+            chunks: list[bytes] = []
+            while True:
+                data = s.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            rx_bytes = b"".join(chunks)
+
+        rc_a = proc_a.wait(timeout=30)
+        thr_a.join(timeout=5.0)
+    finally:
+        if proc_a.poll() is None:
+            proc_a.kill()
+            proc_a.wait(timeout=5)
+            thr_a.join(timeout=2.0)
+
+    elapsed_a = time.monotonic() - t_start_a
+    log_a = "".join(log_lines_a)
+    if rc_a != 33:
+        raise RuntimeError(f"Gate 24A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
+    if len(rx_bytes) != 4096 or rx_bytes != blk0_expected:
+        raise RuntimeError(
+            f"Gate 24A host received {len(rx_bytes)} bytes (expected 4096 exact blk0 bytes, "
+            f"0 corrupt bytes from aborted chain)\n{log_a}"
+        )
+    for marker in (
+        "[phase19_netring @ core 0] net_recv=11 corrupt_aborted=-74 chain_sent=4096 io_syscalls=0 setup_syscalls=1",
+        "PHASE19_NETRING_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_a:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 24A log:\n{log_a}")
+
+    tel_a = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_a,
+        re.MULTILINE,
+    )
+    if not tel_a:
+        raise RuntimeError(f"Missing telemetry line in Gate 24A log:\n{log_a}")
+    ticks_a, syscalls_a, preempts_a, virqs_a, live_a = (int(x) for x in tel_a.groups())
+    if live_a != 58:
+        raise RuntimeError(f"Gate 24A leaked physical frames! Expected live_pages == 58, got {live_a}\n{log_a}")
+    for line in log_a.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 24A (Zero-Syscall NetRing Chain): QEMU exit=33, host_rx=4096 B (exact), "
+        f"ticks={ticks_a}, syscalls={syscalls_a}, preempts={preempts_a}, virtio_irqs={virqs_a}, "
+        f"live_pages={live_a} (== 58), elapsed={elapsed_a:.2f}s"
+    )
+
+    # --- 24B: Live WLM P99 Latency Benchmark Under 100% Batch Saturation ---
+    g24b_dir = tmpdir / "gate24b_wlm_bench"
+    iso_root_b = g24b_dir / "iso_root"
+    boot_dir_b = iso_root_b / "boot"
+    boot_dir_b.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_b / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase19_wlm_bench.c"),
+        "-o", str(boot_dir_b / "phase19_wlm_bench.elf"),
+    ])
+
+    (boot_dir_b / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase19_wlm_bench.elf\n"
+        "    module_cmdline: phase19_wlm_bench\n"
+    )
+
+    disk_b = g24b_dir / "disk.raw"
+    disk_b.write_bytes(b"LexellWLM19Bench" * (64 * 1024))
+    iso_b = g24b_dir / "kernel.iso"
+    build_limine_iso(iso_root_b, iso_b)
+
+    t_start_b = time.monotonic()
+    rc_b, log_b = run_qemu_iso(iso_b, disk_b, timeout=60)
+    elapsed_b = time.monotonic() - t_start_b
+    if rc_b != 33:
+        raise RuntimeError(f"Gate 24B QEMU exited with status {rc_b} (expected 33)\n{log_b}")
+    if "[core 0] process exited cleanly with status 0" not in log_b:
+        raise RuntimeError(f"Gate 24B missing clean exit marker:\n{log_b}")
+
+    bench_m = re.search(
+        r"^WLM_BENCH_PASS\s+unloaded_p50_us=(\d+)\s+unloaded_p99_us=(\d+)\s+loaded_p50_us=(\d+)\s+loaded_p99_us=(\d+)\s+batch_ops=(\d+)\b",
+        log_b,
+        re.MULTILINE,
+    )
+    if not bench_m:
+        raise RuntimeError(f"Gate 24B missing WLM_BENCH_PASS summary:\n{log_b}")
+    u_p50, u_p99, l_p50, l_p99, batch_ops = (int(x) for x in bench_m.groups())
+    if batch_ops <= 0:
+        raise RuntimeError(f"Gate 24B batch workers starved! batch_ops={batch_ops}\n{log_b}")
+    if l_p99 > max(2 * u_p99, 3000):
+        raise RuntimeError(f"Gate 24B SLA P99 out of bounds: loaded={l_p99}us vs unloaded={u_p99}us\n{log_b}")
+
+    tel_b = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_b,
+        re.MULTILINE,
+    )
+    if not tel_b:
+        raise RuntimeError(f"Missing telemetry line in Gate 24B log:\n{log_b}")
+    ticks_b, syscalls_b, preempts_b, virqs_b, live_b = (int(x) for x in tel_b.groups())
+    if live_b != 22:
+        raise RuntimeError(f"Gate 24B leaked physical frames! Expected live_pages == 22, got {live_b}\n{log_b}")
+    for line in log_b.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 24B (WLM P99 Benchmark): unloaded=({u_p50}/{u_p99}us) loaded=({l_p50}/{l_p99}us) "
+        f"batch_ops={batch_ops}, live_pages={live_b} (== 22), elapsed={elapsed_b:.2f}s"
+    )
+
+    # --- 24C: Zero-Drop Live HTTP Hot-Swap Under Continuous Host Load ---
+    g24c_dir = tmpdir / "gate24c_zerodrop_http"
+    iso_root_c = g24c_dir / "iso_root"
+    boot_dir_c = iso_root_c / "boot"
+    boot_dir_c.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_c / "kernel.elf")
+
+    v2_elf = build_hotswap_kernel_v2(g24c_dir / "v2_build")
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase19_zerodrop_http.c"),
+        "-o", str(boot_dir_c / "phase19_zerodrop_http.elf"),
+    ])
+
+    initrd_c = boot_dir_c / "initrd.tar"
+    with tarfile.open(initrd_c, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "boot/kernel_v2.elf", v2_elf.read_bytes(), 0o755)
+
+    (boot_dir_c / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase19_zerodrop_http.elf\n"
+        "    module_cmdline: phase19_zerodrop_http\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_c = g24c_dir / "disk.raw"
+    disk_c.write_bytes(b"\0" * (1024 * 1024))
+    iso_c = g24c_dir / "kernel.iso"
+    build_limine_iso(iso_root_c, iso_c)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port_c = probe.getsockname()[1]
+
+    cmd_c = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={disk_c},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port_c}-:8083",
+        "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+        "-cdrom", str(iso_c),
+    ]
+
+    t_start_c = time.monotonic()
+    proc_c = subprocess.Popen(
+        cmd_c,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines_c: list[str] = []
+    listen_ev_c = threading.Event()
+
+    def reader_c() -> None:
+        assert proc_c.stdout is not None
+        for line in proc_c.stdout:
+            clean = line.replace("\r", "")
+            log_lines_c.append(clean)
+            if "[phase19_http @ core 0] listening on 0.0.0.0:8083" in clean:
+                listen_ev_c.set()
+
+    thr_c = threading.Thread(target=reader_c, daemon=True)
+    thr_c.start()
+
+    try:
+        if not listen_ev_c.wait(timeout=30.0):
+            raise RuntimeError("Timed out waiting for Gate 24C HTTP server banner\n" + "".join(log_lines_c))
+
+        for req_idx in range(1, 51):
+            path = "/hotswap" if req_idx == 20 else "/status"
+            with socket.create_connection(("127.0.0.1", port_c), timeout=10.0) as s:
+                s.settimeout(10.0)
+                s.sendall(f"GET {path} HTTP/1.1\r\nHost: lexell\r\nConnection: close\r\n\r\n".encode())
+                resp = recv_http_response(s)
+            if "HTTP/1.1 200 OK" not in resp:
+                raise RuntimeError(f"Gate 24C request #{req_idx} ({path}) failed:\n{resp!r}")
+            if req_idx < 20:
+                if "VERSION=0.1.0-shared-nothing" not in resp:
+                    raise RuntimeError(f"Gate 24C request #{req_idx} expected v1, got:\n{resp!r}")
+            elif req_idx == 20:
+                if "SWAPPED=0.2.0-hotswap-v2" not in resp:
+                    raise RuntimeError(f"Gate 24C request #20 /hotswap expected v2, got:\n{resp!r}")
+            else:
+                if "VERSION=0.2.0-hotswap-v2" not in resp:
+                    raise RuntimeError(f"Gate 24C request #{req_idx} expected v2, got:\n{resp!r}")
+
+        with socket.create_connection(("127.0.0.1", port_c), timeout=10.0) as sq:
+            sq.settimeout(10.0)
+            sq.sendall(b"GET /quit HTTP/1.1\r\nHost: lexell\r\nConnection: close\r\n\r\n")
+            resp_q = recv_http_response(sq)
+        if "HTTP/1.1 200 OK" not in resp_q or "BYE" not in resp_q:
+            raise RuntimeError(f"Gate 24C /quit failed:\n{resp_q!r}")
+
+        rc_c = proc_c.wait(timeout=30)
+        thr_c.join(timeout=5.0)
+    finally:
+        if proc_c.poll() is None:
+            proc_c.kill()
+            proc_c.wait(timeout=5)
+            thr_c.join(timeout=2.0)
+
+    elapsed_c = time.monotonic() - t_start_c
+    log_c = "".join(log_lines_c)
+    if rc_c != 33:
+        raise RuntimeError(f"Gate 24C QEMU exited with status {rc_c} (expected 33)\n{log_c}")
+
+    for marker in (
+        "[core 0] live hot-swap -> kernel v2 (0xffffffff82000000, mapped ",
+        "[phase19_http @ core 0] served_requests=50 hotswaps=1",
+        "PHASE19_ZERODROP_HTTP_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_c:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 24C log:\n{log_c}")
+
+    hs_c = re.search(
+        r"^\[core 0\] live hot-swap -> kernel v2 \(0xffffffff82000000, mapped (\d+) pages, 0 dropped tasks\)$",
+        log_c,
+        re.MULTILINE,
+    )
+    if not hs_c:
+        raise RuntimeError(f"Missing hot-swap mapped page count in Gate 24C log:\n{log_c}")
+    mapped_v2_c = int(hs_c.group(1))
+
+    tel_c = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_c,
+        re.MULTILINE,
+    )
+    if not tel_c:
+        raise RuntimeError(f"Missing telemetry line in Gate 24C log:\n{log_c}")
+    ticks_c, syscalls_c, preempts_c, virqs_c, live_c = (int(x) for x in tel_c.groups())
+    expected_live_c = 58 + mapped_v2_c
+    if live_c != expected_live_c:
+        raise RuntimeError(
+            f"Gate 24C leaked physical frames! Expected live_pages == {expected_live_c} "
+            f"(58 + {mapped_v2_c}), got {live_c}\n{log_c}"
+        )
+    for line in log_c.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 24C (Zero-Drop HTTP Hot-Swap): 50/50 HTTP 200 OK (1..19 v1, 20 swap, 21..50 v2), "
+        f"live_pages={live_c} (== 58 + {mapped_v2_c}), elapsed={elapsed_c:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -2714,11 +3080,12 @@ def main() -> int:
         test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
         test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
         test_gate23_curl_and_self_hotswap(tmpdir, kbuild)
+        test_gate24_phase19(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-23) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-24) PASSED!")
     return 0
 
 

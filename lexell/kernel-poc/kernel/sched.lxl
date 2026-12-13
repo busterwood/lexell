@@ -472,13 +472,31 @@ fn drainNativeSqAndTee(
     pm: arch.PhysMapper,
     ownerEnclave: wlm.EnclaveTag
 ): bool {
+    var fdSockMap: [32]byte = [0xff; 32]
+    if core.nativeRing.active {
+        let oIdx = int(core.nativeRing.ownerTcbIdx) & tcb.TCB_MASK
+        for fd in 0..tcb.MAX_FDS {
+            let fe = core.tcbs[oIdx].fds[fd]
+            if fe.kind == tcb.FD_SOCKET {
+                fdSockMap[fd] = byte(fe.targetIdx & 0xff)
+            }
+        }
+    }
     let doTee = core.coreId > 0 && core.nativeRing.active && ((ownerEnclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0)
     var oldCqTail: u32 = 0
     if doTee {
         let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
         oldCqTail = ctrl[0].cqTail
     }
-    let wake = lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, ownerEnclave)
+    let wake = lexring.drainNativeSq(
+        mut &core.nativeRing,
+        mut &core.blkQueue,
+        txPeer,
+        pm,
+        ownerEnclave,
+        mut &core.net,
+        &fdSockMap
+    )
     if doTee {
         let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
         let newCqTail = ctrl[0].cqTail
@@ -489,6 +507,22 @@ fn drainNativeSqAndTee(
             pushShadowCqe(core, txPeer, e.coroPtr, e.result, ownerEnclave)
             t = t +% 1
         }
+    }
+    return wake
+}
+
+fn serviceNativeRingNetAndSq(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    ownerEnclave: wlm.EnclaveTag
+): bool {
+    var wake = false
+    if lexring.pollPendingNetRecv(mut &core.nativeRing, mut &core.net, pm) {
+        wake = true
+    }
+    if drainNativeSqAndTee(core, txPeer, pm, ownerEnclave) {
+        wake = true
     }
     return wake
 }
@@ -1492,10 +1526,22 @@ pub fn onSyscallTrap(
             resumeActiveSlot(core, idx)
         }
         lexring.SYS_LEXELL_PARK {
-            // Drain any pending SQ submissions first before parking the native ring worker
-            let wakeNow = drainNativeSqAndTee(core, txPeer, pm, core.tcbs[idx].enclave)
+            // Ensure needWakeup is armed and drain pending netRecv + SQ before parking
+            var wakeNow = false
+            var hasUnreadCq = false
+            if core.nativeRing.active {
+                let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+                arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
+                wakeNow = serviceNativeRingNetAndSq(core, txPeer, pm, core.tcbs[idx].enclave)
+                let cqT = arch.loadAcquireU32(&ctrl[0].cqTail)
+                let cqH = arch.loadAcquireU32(&ctrl[0].cqHead)
+                if cqT != cqH {
+                    hasUnreadCq = true
+                    arch.storeReleaseU32(mut &ctrl[0].needWakeup, 0)
+                }
+            }
             core.tcbs[idx].regs.rax = 0
-            if wakeNow {
+            if wakeNow || hasUnreadCq {
                 resumeActiveSlot(core, idx)
             } else {
                 core.tcbs[idx].state = tcb.TaskState.Waiting
@@ -2997,8 +3043,7 @@ fn handleExecve(
     fdops.closeCloexecFds(core, pm, idx)
 
     if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
-        core.nativeRing.active = false
-        core.nativeRing.ownerCr3 = 0
+        core.nativeRing.reset()
     }
     detachAndReleaseGrant(core, txPeer, pm, idx)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbs[idx])
@@ -3050,8 +3095,7 @@ pub fn terminateTask(
     termSig: u64
 ) {
     if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
-        core.nativeRing.active = false
-        core.nativeRing.ownerCr3 = 0
+        core.nativeRing.reset()
     }
     detachAndReleaseGrant(core, txPeer, pm, idx)
 
@@ -3617,8 +3661,7 @@ fn killAndCleanupFaultedTcb(
 
     // 2. Detach native ring & cancel any parked VirtIO/pipe waiters
     if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
-        core.nativeRing.active = false
-        core.nativeRing.ownerCr3 = 0
+        core.nativeRing.reset()
     }
     detachAndReleaseGrant(core, txPeer, pm, idx)
     for s in 0..virtio_blk.MAX_SLOTS {
@@ -4704,7 +4747,7 @@ pub fn scheduleNext(
         } else {
             wlm.EnclaveTag.defaultInteractive()
         }
-        if drainNativeSqAndTee(core, txPeer, pm, nrOwnerEnc) {
+        if serviceNativeRingNetAndSq(core, txPeer, pm, nrOwnerEnc) {
             wakeNativeRingOwnerIfParked(core)
         }
         wakeExpiredTimers(core)

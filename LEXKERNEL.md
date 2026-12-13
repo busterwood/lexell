@@ -120,18 +120,22 @@ You do not have to throw away your existing tools to adopt LexKernel. LexKernel 
 
 ---
 
-## What is verified live today — and what benchmarks are coming next
+## What is verified live today (25 automated KVM gates, Gates 0–24)
 
-> **A note on performance claims:** We will not publish head-to-head throughput or P99.9 latency speedup numbers against Linux until our apples-to-apples benchmark suite (WLM P99.9 under 100% batch saturation + zero-drop HTTP hot-swap under continuous load) lands and is measured reproducibly on fixed hardware.
+Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel with **zero `gcc`** (`lxlc --kernel --emit-obj` + `as` + `ld`, plus `--emit-c` cross-check) and proves the following live on QEMU/KVM:
 
-What **is** already implemented and automatically verified on every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` (**22 live QEMU/KVM gates, Gates 0–21**):
+| Capability | Live KVM Measurement (Gates 0–24) |
+|---|---|
+| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `146` `_Static_assert`s, static acyclic `< 12 KiB` stack proof, `0` leaked frames across all 25 gates |
+| **Zero-GCC native kernel build** | Full kernel compiled directly to x86-64 ELF64 in **0.15 s** (542 KiB) |
+| **In-guest self-compile & live self-hot-swap** | Inside LexellKernel: `lxlc` (**203 ms**) + `as` (**15 ms**) + `ld` (**11 ms**) + live `SYS_LEXELL_KEXEC_CORE` (**1 ms**) upgrades `0.1.0-shared-nothing` → `0.3.0-self-compiled-in-guest` with **0 reboot** |
+| **Zero-drop live HTTP hot-swap under load** | **50/50 HTTP 200 OK** across a live `v1 → v2` kernel swap mid-stream (**0 dropped requests**, **0 dropped tasks**) |
+| **WLM SLA latency under 100% batch saturation** | Unloaded `QOS_LATENCY_SLA`: **25 µs P50 / 55 µs P99**; under 2 saturating `QOS_BATCH_BG` CPU+disk workers (261 ops): **36 µs P50 / 52 µs P99** (0 tail-latency collapse, 0 batch starvation) |
+| **Chained Disk → CRC32C → Net channel** | `BLK_READ_4K → VERIFY_CRC32C → NET_SEND` + `NET_RECV`: **0 I/O syscalls**, 4,096 verified bytes delivered to host TCP client, corrupt CRC aborted with `-74` (`-EBADMSG`) and **0 corrupt bytes sent** |
+| **Zero-copy page-grant IPC & Shadow Pairs** | 64 KiB `SHARE_RO` (hardware `SIGSEGV` RO verified) + 32 KiB `MOVE` in **5 ms** (0 byte copies); Tandem shadow failover in **0 ms tick delta** |
+| **Unmodified Linux userland** | Arch Linux **`/usr/bin/bash`**, **`/usr/bin/python3` (3.14.10)**, **`/usr/bin/curl`** (27 `.so` libs, 8 KiB HTTP in 23 ms), **`/usr/bin/lua`**, **`/usr/bin/sqlite3`**, COW `fork()`, 4-group 5 MiB double-indirect `ext2` (`e2fsck=0`), 4-core `pthreads`, `epoll`, Ring-3 signals |
 
-- **Compile-time & binary invariants:** `0` atomic `LOCK` instructions, `0` kernel `XMM/YMM/ZMM` instructions, `0` raw function pointers in kernel state, `144` ABI `_Static_assert`s, static acyclic call graph with `< 12 KiB` worst-case stack depth, and **zero leaked physical frames** across every test gate.
-- **Zero-GCC native kernel compilation:** `lxlc --kernel --emit-obj` compiles the full kernel directly to a 553 KiB ELF64 image in **0.15 s** and boots live on KVM.
-- **Unmodified Linux userland:** dynamically linked `musl` (`.so` + `dlopen`), unmodified Arch Linux `/usr/bin/lua`, unmodified Arch Linux `/usr/bin/sqlite3` on `e2fsck`-clean persistent `ext2`, 4-core `pthreads` + lock-free `futex`, `poll`/`select`/`epoll`/`eventfd2`, Ring-3 signals (`rt_sigreturn`), outbound TCP `connect()`, UDP, `AF_UNIX`, and live HTTP serving.
-- **Mainframe capabilities live on KVM:** Ring-0 FRR recovery + `/proc/ffdc`, WLM tiered scheduler + 8-slot DMA headroom, 3-SQE chained `BLK_READ → CRC32C → PIPE_WRITE` channel programs (`0` I/O syscalls, `-EBADMSG` abort on bit-rot), 64 KiB `SHARE_RO` + 32 KiB `MOVE` zero-copy page grants, Tandem shadow pair failover (`0 ms` tick delta), and live `v1 → v2` kernel hot-swap over a streaming pipe (`64/64` chunks, `0` dropped).
-
-**Actively in progress next:** Copy-on-Write `fork()`, multi-group `ext2`, unmodified `/usr/bin/bash` + `/usr/bin/python3` + `/usr/bin/curl`, in-guest self-compiling + self-hot-swapping `LexellKernel`, zero-syscall `LXL_OP_NET_RECV`/`SEND` + head-to-head WLM P99.9 & zero-drop HTTP hot-swap benchmarks, dynamic 8+ core SMP, PCIe NVMe, and framebuffer console.
+> **Next in progress:** Dynamic 8+ core SMP scaling with sharded futexes, PCIe NVMe driver, Limine framebuffer console + PS/2 keyboard, and head-to-head Linux comparison charts.
 
 ---
 

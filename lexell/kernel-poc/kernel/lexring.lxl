@@ -5,6 +5,7 @@ import "./vm"
 import "./ring"
 import "./virtio_blk"
 import "./wlm"
+import "./net"
 
 pub const SYS_LEXELL_SETUP_RINGS: u64 = 450
 pub const SYS_LEXELL_PARK: u64        = 451
@@ -27,6 +28,8 @@ pub const LXL_OP_PIPE_WRITE: u32    = 3
 pub const LXL_OP_PIPE_CLOSE: u32    = 4
 pub const LXL_OP_VERIFY_CRC32C: u32 = 5
 pub const LXL_OP_GRANT_PAGES: u32   = 6
+pub const LXL_OP_NET_RECV: u32      = 7
+pub const LXL_OP_NET_SEND: u32      = 8
 
 pub const GRANT_MODE_SHARE_RO: u32  = 0
 pub const GRANT_MODE_MOVE: u32      = 1
@@ -72,12 +75,32 @@ pub type AttachedNativeRing = value record {
     pub ownerTcbIdx: byte
     pub chainStalled: bool
     pub abortChain: bool
+    pub netRecvWaiting: bool
+    pub netRecvLinked: bool
+    pub netRecvSockIdx: u16
     pub lastChainLen: u32
+    pub netRecvOffset: u32
+    pub netRecvMaxLen: u32
+    pub netRecvCoroPtr: u64
     pub ctrlPhys: u64
     pub sqPhys: u64
     pub cqPhys: u64
     pub arenaPhysBase: u64
     pub ownerCr3: u64
+}
+
+pub fn (nr: mut &AttachedNativeRing) reset() {
+    nr.active = false
+    nr.ownerCr3 = 0
+    nr.chainStalled = false
+    nr.abortChain = false
+    nr.lastChainLen = 0
+    nr.netRecvWaiting = false
+    nr.netRecvLinked = false
+    nr.netRecvSockIdx = 0
+    nr.netRecvOffset = 0
+    nr.netRecvMaxLen = 0
+    nr.netRecvCoroPtr = 0
 }
 
 pub fn crc32cBytes(data: &[byte]): u32 {
@@ -142,7 +165,13 @@ pub fn setupRingsForTask(
         ownerTcbIdx: tcbIdx,
         chainStalled: false,
         abortChain: false,
+        netRecvWaiting: false,
+        netRecvLinked: false,
+        netRecvSockIdx: 0,
         lastChainLen: 0,
+        netRecvOffset: 0,
+        netRecvMaxLen: 0,
+        netRecvCoroPtr: 0,
         ctrlPhys: ctrlPhys,
         sqPhys: sqPhys,
         cqPhys: cqPhys,
@@ -151,12 +180,57 @@ pub fn setupRingsForTask(
     })
 }
 
+fn resolveFdSockIdx(fdSockMap: &[byte], handleIdx: u32): int {
+    if handleIdx >= u32(len(fdSockMap)) {
+        return -1
+    }
+    let s = fdSockMap[int(handleIdx)]
+    if s == 0xff {
+        return -1
+    }
+    return int(s)
+}
+
+pub fn pollPendingNetRecv(
+    nr: mut &AttachedNativeRing,
+    coreNet: mut &net.CoreNet,
+    pm: arch.PhysMapper
+): bool {
+    if !nr.active || !nr.netRecvWaiting {
+        return false
+    }
+    let _ = coreNet.poll(pm)
+    let sockIdx = int(nr.netRecvSockIdx)
+    if !coreNet.hasRxOrEof(sockIdx) {
+        return false
+    }
+    let dst = pm.sliceMut[byte](nr.arenaPhysBase + u64(nr.netRecvOffset), int(nr.netRecvMaxLen))
+    let got = coreNet.tcpRead(pm, sockIdx, dst)
+    let linked = nr.netRecvLinked
+    let coroPtr = nr.netRecvCoroPtr
+    nr.netRecvWaiting = false
+    nr.netRecvLinked  = false
+    nr.chainStalled   = false
+    if linked {
+        if got < 0 {
+            nr.abortChain = true
+            return postNativeCq(nr, pm, coroPtr, got)
+        }
+        nr.lastChainLen = u32(got)
+        return false
+    }
+    nr.lastChainLen = 0
+    return postNativeCq(nr, pm, coroPtr, got)
+}
+
 pub fn drainNativeSq(
     nr: mut &AttachedNativeRing,
     vq: mut &virtio_blk.CoreBlkQueue,
     txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
-    ownerEnclave: wlm.EnclaveTag
+    ownerEnclave: wlm.EnclaveTag,
+    coreNet: mut &net.CoreNet,
+    fdSockMap: &[byte]
 ): bool {
     if !nr.active {
         return false
@@ -363,6 +437,110 @@ pub fn drainNativeSq(
                     nr.lastChainLen = e.byteLen
                 } else {
                     nr.lastChainLen = 0
+                }
+            }
+        } else if e.opcode == LXL_OP_NET_RECV {
+            if nr.netRecvWaiting {
+                break
+            }
+            let sockIdx = resolveFdSockIdx(fdSockMap, e.handleIdx)
+            if sockIdx < 0 {
+                if postNativeCq(nr, pm, e.coroPtr, -9) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else if effLen == 0 || (u64(e.arenaOffset) + u64(effLen)) > u64(ARENA_BYTES) {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else {
+                let _ = coreNet.poll(pm)
+                if coreNet.hasRxOrEof(sockIdx) {
+                    let dst = pm.sliceMut[byte](nr.arenaPhysBase + u64(e.arenaOffset), int(effLen))
+                    let got = coreNet.tcpRead(pm, sockIdx, dst)
+                    head = head +% 1
+                    if got < 0 {
+                        if postNativeCq(nr, pm, e.coroPtr, got) {
+                            wakeOwner = true
+                        }
+                        if isLinked {
+                            nr.abortChain = true
+                        } else {
+                            nr.lastChainLen = 0
+                        }
+                    } else if isLinked {
+                        nr.lastChainLen = u32(got)
+                    } else {
+                        nr.lastChainLen = 0
+                        if postNativeCq(nr, pm, e.coroPtr, got) {
+                            wakeOwner = true
+                        }
+                    }
+                } else {
+                    nr.netRecvWaiting = true
+                    nr.netRecvLinked  = isLinked
+                    nr.netRecvSockIdx = u16(sockIdx)
+                    nr.netRecvOffset  = e.arenaOffset
+                    nr.netRecvMaxLen  = effLen
+                    nr.netRecvCoroPtr = e.coroPtr
+                    nr.chainStalled   = isLinked
+                    head = head +% 1
+                    break
+                }
+            }
+        } else if e.opcode == LXL_OP_NET_SEND {
+            let sockIdx = resolveFdSockIdx(fdSockMap, e.handleIdx)
+            if sockIdx < 0 {
+                if postNativeCq(nr, pm, e.coroPtr, -9) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else if effLen == 0 || (u64(e.arenaOffset) + u64(effLen)) > u64(ARENA_BYTES) {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else {
+                let dataSlice = pm.sliceMut[byte](nr.arenaPhysBase + u64(e.arenaOffset), int(effLen))
+                let sent = coreNet.tcpSendData(pm, sockIdx, dataSlice)
+                head = head +% 1
+                if sent < 0 {
+                    if postNativeCq(nr, pm, e.coroPtr, sent) {
+                        wakeOwner = true
+                    }
+                    if isLinked {
+                        nr.abortChain = true
+                    } else {
+                        nr.lastChainLen = 0
+                    }
+                } else if isLinked {
+                    nr.lastChainLen = u32(sent)
+                } else {
+                    nr.lastChainLen = 0
+                    if postNativeCq(nr, pm, e.coroPtr, sent) {
+                        wakeOwner = true
+                    }
                 }
             }
         } else {

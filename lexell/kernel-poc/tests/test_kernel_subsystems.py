@@ -488,7 +488,8 @@ pub fn bspMain(
         }
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
 
-        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        var noSockMap: [32]byte = [0xff; 32]
+        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
         if ctrl[0].sqHead != 1 { return 415 }
         if core1.blkQueue.availIdx != 1 { return 416 }
 
@@ -565,7 +566,8 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        var noSockMap: [32]byte = [0xff; 32]
+        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         // Core 0 pops OP_PIPE_WRITE from r10 -> direct rendezvous into POSIX_READER_PHYS
         let wMsg = match r10.tryPop() { Some(m) { m } None { return 607 } }
@@ -608,7 +610,7 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         let wMsg2 = match r10.tryPop() { Some(m) { m } None { return 616 } }
         var woken2: u32 = 0
@@ -645,7 +647,7 @@ pub fn bspMain(
             }
             sqT = sqT +% 1
             arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
             let wm = match r10.tryPop() { Some(m) { m } None { return 623 } }
             var wb: u32 = 0
@@ -671,7 +673,7 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         let wm17 = match r10.tryPop() { Some(m) { m } None { return 627 } }
         var wb17: u32 = 0
@@ -718,7 +720,7 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         let badMsg = match r10.tryPop() { Some(m) { m } None { return 638 } }
         var wbBad: u32 = 0
@@ -750,7 +752,7 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         let eofMsg = match r10.tryPop() { Some(m) { m } None { return 644 } }
         if eofMsg.opcode != ring.OP_PIPE_EOF { return 645 }
@@ -1140,7 +1142,8 @@ pub fn bspMain(
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
 
         // Drain submits SQE[0] only and stalls chain until VirtIO IRQ completes
-        let _wc0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, slaEnc)
+        var noSockMap: [32]byte = [0xff; 32]
+        let _wc0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, slaEnc, mut &core1.net, &noSockMap)
         if !core1.nativeRing.chainStalled { return 1134 }
         if ctrl[0].sqHead != (sqT -% 2) { return 1135 }
 
@@ -1209,7 +1212,7 @@ pub fn bspMain(
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
 
-        let _wc1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, slaEnc)
+        let _wc1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, slaEnc, mut &core1.net, &noSockMap)
         statusArr[0] = 0
         usedRing[1] = virtio_blk.VirtqUsedElem{id: 0, len: 4096}
         usedHdr[1] = 2
@@ -1302,6 +1305,108 @@ pub fn bspMain(
         let _f2 = vm.freeUserAddressSpace(mut &cowPool, pm, srcCr3)
         if cowPool.livePages() != baseline { return 1230 }
 
+        return 0
+    }
+
+    if step == 13 {
+        // Phase 19: LXL_OP_NET_RECV + LXL_OP_NET_SEND + pollPendingNetRecv over socket pair
+        var s0: int = -1
+        var s1: int = -1
+        if !core0.net.createUnixPair(mut &core0.pool, pm, mut &s0, mut &s1) { return 1301 }
+        var sockMap: [32]byte = [0xff; 32]
+        sockMap[4] = byte(s0)
+        sockMap[5] = byte(s1)
+
+        let nrCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
+            Ok(c)  { c }
+            Err(_) { return 1302 }
+        }
+        var nr = match lexring.setupRingsForTask(mut &core0.pool, pm, nrCr3, 0, 0) {
+            Ok(r)  { r }
+            Err(_) { return 1303 }
+        }
+        let ctrl = pm.sliceMut[lexring.RingCtrlPage](nr.ctrlPhys, 1)
+        let sq   = pm.sliceMut[lexring.SqEntry](nr.sqPhys, lexring.SQ_RING_SIZE)
+        let cq   = pm.sliceMut[lexring.CqEntry](nr.cqPhys, lexring.CQ_RING_SIZE)
+        let enc  = wlm.EnclaveTag.defaultInteractive()
+
+        // 13a. Post LXL_OP_NET_RECV on fd=5 before data arrives -> parks waiter
+        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
+        sq[0] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_NET_RECV,
+            handleIdx: 5,
+            arenaOffset: 0x0000,
+            byteLen: 64,
+            sectorOrArg: 0,
+            coroPtr: 0x1901,
+            enclave: enc,
+            flags: 0,
+            pad: [0; 24]
+        }
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
+        if lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, pm, enc, mut &core0.net, &sockMap) {
+            return 1304
+        }
+        if !nr.netRecvWaiting { return 1305 }
+        if ctrl[0].cqTail != 0 { return 1306 }
+
+        // 13b. Send 11 bytes via LXL_OP_NET_SEND on fd=4 -> pollPendingNetRecv delivers to fd=5!
+        let txSlice = pm.sliceMut[byte](nr.arenaPhysBase + 0x1000, 11)
+        let msgStr: &str = "GET_BLOCK_0"
+        let msg = msgStr.bytes()
+        for i in 0..11 {
+            txSlice[i] = msg[i]
+        }
+        sq[1] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_NET_SEND,
+            handleIdx: 4,
+            arenaOffset: 0x1000,
+            byteLen: 11,
+            sectorOrArg: 0,
+            coroPtr: 0x1902,
+            enclave: enc,
+            flags: 0,
+            pad: [0; 24]
+        }
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, 2)
+        if !lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, pm, enc, mut &core0.net, &sockMap) {
+            return 1307
+        }
+        if ctrl[0].cqTail != 1 { return 1308 }
+        if cq[0].coroPtr != 0x1902 || cq[0].result != 11 { return 1309 }
+
+        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
+        if !lexring.pollPendingNetRecv(mut &nr, mut &core0.net, pm) { return 1310 }
+        if nr.netRecvWaiting { return 1311 }
+        if ctrl[0].cqTail != 2 { return 1312 }
+        if cq[1].coroPtr != 0x1901 || cq[1].result != 11 { return 1313 }
+
+        let rxSlice = pm.sliceMut[byte](nr.arenaPhysBase + 0x0000, 11)
+        for i in 0..11 {
+            if rxSlice[i] != msg[i] { return 1314 }
+        }
+
+        // 13c. Invalid FD -> -EBADF (-9)
+        sq[2] = lexring.SqEntry{
+            opcode: lexring.LXL_OP_NET_SEND,
+            handleIdx: 7,
+            arenaOffset: 0x1000,
+            byteLen: 4,
+            sectorOrArg: 0,
+            coroPtr: 0x1903,
+            enclave: enc,
+            flags: 0,
+            pad: [0; 24]
+        }
+        arch.storeReleaseU32(mut &ctrl[0].sqTail, 3)
+        let _wb = lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, pm, enc, mut &core0.net, &sockMap)
+        if ctrl[0].cqTail != 3 { return 1315 }
+        if cq[2].coroPtr != 0x1903 || cq[2].result != -9 { return 1316 }
+
+        nr.reset()
+        core0.net.releaseSocket(mut &core0.pool, pm, s0)
+        core0.net.releaseSocket(mut &core0.pool, pm, s1)
+        let _freedNr = vm.freeUserAddressSpace(mut &core0.pool, pm, nrCr3)
         return 0
     }
 
@@ -1604,6 +1709,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 12 failed rc=%d\\n", rc); return 1; }
     printf("PASS Phase 17 COW: cloneUserAddressSpace shared-frame refcounting + resolveCowPage + zero-leak\\n");
+
+    /* ---- Step 13: Phase 19 LXL_OP_NET_RECV / LXL_OP_NET_SEND + pollPendingNetRecv ---- */
+    rc = bspMain(13, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 13 failed rc=%d\\n", rc); return 1; }
+    printf("PASS Phase 19 NetRing: LXL_OP_NET_RECV + pollPendingNetRecv + LXL_OP_NET_SEND + -EBADF\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
