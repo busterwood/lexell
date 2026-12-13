@@ -2440,6 +2440,255 @@ def test_gate22_cow_ext2_bash_python3(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate23_curl_and_self_hotswap(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 23] Running Gate 23A (unmodified host /usr/bin/curl 8 KiB HTTP) + Gate 23B (in-guest self-compile & live hot-swap)...")
+
+    # --- 23A: Unmodified Host /usr/bin/curl ---
+    g23a_dir = tmpdir / "gate23a_curl"
+    iso_root_a = g23a_dir / "iso_root"
+    boot_dir_a = iso_root_a / "boot"
+    boot_dir_a.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_a / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase18_curl_test.c"),
+        "-o", str(boot_dir_a / "phase18_curl_test.elf"),
+    ])
+
+    host_curl = Path("/usr/bin/curl")
+    if not host_curl.exists():
+        raise RuntimeError(f"Missing required host binary for Gate 23A: {host_curl}")
+    curl_libs = collect_host_ldd_libs([host_curl])
+    print(f"  [Gate 23A] Packaging /usr/bin/curl + {len(curl_libs)} ldd libs")
+
+    expected_body = b"".join(
+        f"LEXELL_CURL_{i:04d}_0123456789ABCD\n".encode("ascii") for i in range(256)
+    )
+    assert len(expected_body) == 8192
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(45.0)
+    host_port = srv.getsockname()[1]
+
+    srv_errors: list[str] = []
+    srv_paths: list[str] = []
+
+    def http_server() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(15.0)
+                req_chunks: list[bytes] = []
+                while True:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    req_chunks.append(chunk)
+                    if b"\r\n\r\n" in b"".join(req_chunks):
+                        break
+                req_text = b"".join(req_chunks).decode("ascii", errors="replace")
+                first_line = req_text.splitlines()[0] if req_text else ""
+                srv_paths.append(first_line)
+                if "GET /big " not in first_line:
+                    raise RuntimeError(f"Unexpected HTTP request line: {first_line!r}")
+                hdr = (
+                    "HTTP/1.1 200 OK\r\n"
+                    f"Content-Length: {len(expected_body)}\r\n"
+                    "Content-Type: text/plain\r\n"
+                    "Connection: close\r\n"
+                    "\r\n"
+                ).encode("ascii")
+                conn.sendall(hdr + expected_body)
+        except Exception as exc:
+            srv_errors.append(repr(exc))
+        finally:
+            srv.close()
+
+    srv_thr = threading.Thread(target=http_server, daemon=True)
+    srv_thr.start()
+
+    initrd_a = boot_dir_a / "initrd.tar"
+    with tarfile.open(initrd_a, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "etc/host_port", f"{host_port}\n".encode("ascii"), 0o644)
+        add_tar_bytes(tf, "usr/bin/curl", host_curl.read_bytes(), 0o755)
+        for arcname, real_path in sorted(curl_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+    (boot_dir_a / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase18_curl_test.elf\n"
+        "    module_cmdline: phase18_curl_test\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_a = g23a_dir / "disk.raw"
+    disk_a.write_bytes(b"\0" * (1024 * 1024))
+    iso_a = g23a_dir / "kernel.iso"
+    build_limine_iso(iso_root_a, iso_a)
+
+    t_start_a = time.monotonic()
+    rc_a, log_a = run_qemu_iso(
+        iso_a,
+        disk_a,
+        timeout=60,
+        extra_args=["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"],
+    )
+    elapsed_a = time.monotonic() - t_start_a
+    srv_thr.join(timeout=2.0)
+
+    if rc_a != 33:
+        raise RuntimeError(f"Gate 23A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
+    if srv_errors:
+        raise RuntimeError(f"Gate 23A host HTTP server error: {srv_errors}\n{log_a}")
+    for marker in (
+        "[core 0] virtio-net-pci online (ip=10.0.2.15)",
+        f"[phase18_curl @ core 0] PASS: url=http://10.0.2.2:{host_port}/big bytes=8192 ",
+        "PHASE18_CURL_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_a:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 23A log:\n{log_a}")
+
+    tel_a = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_a,
+        re.MULTILINE,
+    )
+    if not tel_a:
+        raise RuntimeError(f"Missing telemetry line in Gate 23A log:\n{log_a}")
+    ticks_a, syscalls_a, preempts_a, virqs_a, live_a = (int(x) for x in tel_a.groups())
+    if live_a != 58:
+        raise RuntimeError(
+            f"Gate 23A leaked physical frames! Expected live_pages == 58 (net baseline), got {live_a}\n{log_a}"
+        )
+    for line in log_a.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 23A (unmodified /usr/bin/curl 8 KiB HTTP): QEMU exit=33, ticks={ticks_a}, "
+        f"syscalls={syscalls_a}, preempts={preempts_a}, virtio_irqs={virqs_a}, live_pages={live_a} (== 58), "
+        f"req={srv_paths[0]!r}, elapsed={elapsed_a:.2f}s"
+    )
+
+    # --- 23B: In-Guest Self-Compile & Live Self-Hot-Swap ---
+    g23b_dir = tmpdir / "gate23b_self_hotswap"
+    iso_root_b = g23b_dir / "iso_root"
+    boot_dir_b = iso_root_b / "boot"
+    boot_dir_b.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_b / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase18_self_hotswap.c"),
+        "-o", str(boot_dir_b / "phase18_self_hotswap.elf"),
+    ])
+
+    lxlc_elf = get_cached_musl_lxlc()
+    host_as = Path("/usr/bin/as")
+    host_ld = Path("/usr/bin/ld")
+    binutils_libs = collect_host_ldd_libs([host_as, host_ld])
+    kernel_src_files = sorted((KERNEL_POC / "kernel").glob("*.lxl"))
+    std_lib_files = collect_std_lib_closure()
+    print(
+        f"  [Gate 23B] Packaging static /bin/lxlc + /usr/bin/as + /usr/bin/ld + "
+        f"{len(binutils_libs)} ldd libs + {len(kernel_src_files)} kernel .lxl + {len(std_lib_files)} stdlib files"
+    )
+
+    initrd_b = boot_dir_b / "initrd.tar"
+    with tarfile.open(initrd_b, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "bin/lxlc", lxlc_elf.read_bytes(), 0o755)
+        add_tar_bytes(tf, "usr/bin/as", host_as.read_bytes(), 0o755)
+        add_tar_bytes(tf, "usr/bin/ld", host_ld.read_bytes(), 0o755)
+        for arcname, real_path in sorted(binutils_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+        for ksrc in kernel_src_files:
+            add_tar_bytes(tf, f"src/kernel/{ksrc.name}", ksrc.read_bytes(), 0o644)
+        add_tar_bytes(tf, "src/lib/arch.lxl", (KERNEL_POC / "lib" / "arch.lxl").read_bytes(), 0o644)
+        for slib in std_lib_files:
+            add_tar_bytes(tf, f"src/std/{slib.name}", slib.read_bytes(), 0o644)
+        for bname in ("trap.S", "hotswap_v2.S", "kernel_v2.ld"):
+            add_tar_bytes(tf, f"src/boot/{bname}", (KERNEL_POC / "boot" / bname).read_bytes(), 0o644)
+
+    (boot_dir_b / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase18_self_hotswap.elf\n"
+        "    module_cmdline: phase18_self_hotswap\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_b = g23b_dir / "disk.raw"
+    disk_b.write_bytes(b"\0" * (1024 * 1024))
+    iso_b = g23b_dir / "kernel.iso"
+    build_limine_iso(iso_root_b, iso_b)
+
+    t_start_b = time.monotonic()
+    rc_b, log_b = run_qemu_iso(iso_b, disk_b, timeout=120)
+    elapsed_b = time.monotonic() - t_start_b
+    if rc_b != 33:
+        raise RuntimeError(f"Gate 23B QEMU exited with status {rc_b} (expected 33)\n{log_b}")
+
+    for marker in (
+        "[core 0] live hot-swap -> kernel v2 (0xffffffff82000000, mapped ",
+        "[phase18_self_hotswap @ core 0] PASS: v1=0.1.0-shared-nothing -> v2=0.3.0-self-compiled-in-guest ",
+        "PHASE18_SELF_HOTSWAP_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_b:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 23B log:\n{log_b}")
+
+    hs_m = re.search(
+        r"^\[core 0\] live hot-swap -> kernel v2 \(0xffffffff82000000, mapped (\d+) pages, 0 dropped tasks\)$",
+        log_b,
+        re.MULTILINE,
+    )
+    if not hs_m:
+        raise RuntimeError(f"Missing hot-swap mapped page count in Gate 23B log:\n{log_b}")
+    mapped_v2_pages = int(hs_m.group(1))
+
+    tel_b = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_b,
+        re.MULTILINE,
+    )
+    if not tel_b:
+        raise RuntimeError(f"Missing telemetry line in Gate 23B log:\n{log_b}")
+    ticks_b, syscalls_b, preempts_b, virqs_b, live_b = (int(x) for x in tel_b.groups())
+    expected_live_b = 22 + mapped_v2_pages
+    if live_b != expected_live_b:
+        raise RuntimeError(
+            f"Gate 23B leaked physical frames! Expected live_pages == {expected_live_b} "
+            f"(22 + {mapped_v2_pages}), got {live_b}\n{log_b}"
+        )
+
+    for line in log_b.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 23B (in-guest self-compile + link + live hot-swap): QEMU exit=33, ticks={ticks_b}, "
+        f"syscalls={syscalls_b}, preempts={preempts_b}, virtio_irqs={virqs_b}, "
+        f"live_pages={live_b} (== 22 + {mapped_v2_pages}), elapsed={elapsed_b:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -2464,11 +2713,12 @@ def main() -> int:
         test_gate20_native_lexell_app(tmpdir, kbuild)
         test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
         test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
+        test_gate23_curl_and_self_hotswap(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-22) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-23) PASSED!")
     return 0
 
 

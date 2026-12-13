@@ -62,10 +62,16 @@ pub type TcpSocket = value record {
     pub udpMsgLen: u16
     pub remoteMac: [6]byte
     pub sndNxt: u32
+    pub sndUna: u32
     pub rcvNxt: u32
     pub rxHead: u32
     pub rxTail: u32
     pub ownBufPhys: u64
+    pub txPending: bool
+    pub txRetries: byte
+    pub txRetryLen: u16
+    pub txRetryTick: u32
+    pub txSeq: u32
 }
 
 pub type CoreNet = value record {
@@ -78,6 +84,7 @@ pub type CoreNet = value record {
     pub gatewayMac: [6]byte
     pub dev: virtio_net.CoreNetDev
     pub sockets: [8]TcpSocket
+    pub txBufs: [8][1400]byte
 }
 
 fn emptySocket(): TcpSocket {
@@ -102,10 +109,16 @@ fn emptySocket(): TcpSocket {
         udpMsgLen: 0,
         remoteMac: [0; 6],
         sndNxt: 0,
+        sndUna: 0,
         rcvNxt: 0,
         rxHead: 0,
         rxTail: 0,
-        ownBufPhys: 0
+        ownBufPhys: 0,
+        txPending: false,
+        txRetries: 0,
+        txRetryLen: 0,
+        txRetryTick: 0,
+        txSeq: 0
     }
 }
 
@@ -159,7 +172,8 @@ pub fn (net: mut &CoreNet) initOnBsp(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     hhdmBase: u64,
-    kernelCr3: u64
+    kernelCr3: u64,
+    bspApicId: byte
 ): bool {
     net.ready             = false
     net.hasGatewayMac     = false
@@ -173,7 +187,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
         net.sockets[i] = emptySocket()
     }
 
-    match virtio_net.initOnBsp(pool, pm, kernelCr3, hhdmBase) {
+    match virtio_net.initOnBsp(pool, pm, kernelCr3, hhdmBase, bspApicId) {
         Ok(dev) {
             if !dev.ready {
                 return false
@@ -185,6 +199,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
             net.dev          = dev
             net.sockBufsPhys = bufs
             net.ready        = true
+            net.sendArpRequest(pm, GATEWAY_IP)
             return true
         }
         Err(_) {
@@ -348,14 +363,16 @@ pub fn (net: &CoreNet) hasRxOrEof(sockIdx: int): bool {
     return s.peerFin || s.state == SOCK_CLOSE_WAIT || s.state == SOCK_CLOSED || s.state == SOCK_FREE
 }
 
-fn (net: mut &CoreNet) sendTcpSegment(
+fn (net: mut &CoreNet) sendTcpSegmentWithBuf(
     pm: arch.PhysMapper,
     sockIdx: int,
     flags: byte,
-    payload: &[byte]
+    payload: &[byte],
+    useTxBuf: bool
 ): bool {
     let s        = net.sockets[sockIdx]
-    let plen     = len(payload)
+    let plen     = if useTxBuf { int(s.txRetryLen) } else { len(payload) }
+    let seqNum   = if useTxBuf { s.txSeq } else { s.sndNxt }
     let totalTcp = 20 + plen
     let totalIp  = 20 + totalTcp
     let totalEth = 14 + totalIp
@@ -391,7 +408,7 @@ fn (net: mut &CoreNet) sendTcpSegment(
     // TCP header (+34..53)
     putU16BE(pkt, 34, s.localPort)
     putU16BE(pkt, 36, s.remotePort)
-    putU32BE(pkt, 38, s.sndNxt)
+    putU32BE(pkt, 38, seqNum)
     putU32BE(pkt, 42, s.rcvNxt)
     pkt[46] = 0x50 // 5 * 4 = 20 bytes
     pkt[47] = flags
@@ -401,8 +418,14 @@ fn (net: mut &CoreNet) sendTcpSegment(
     putU16BE(pkt, 50, 0)
     putU16BE(pkt, 52, 0)
 
-    for i in 0..plen {
-        pkt[54 + i] = payload[i]
+    if useTxBuf {
+        for i in 0..plen {
+            pkt[54 + i] = net.txBufs[sockIdx][i]
+        }
+    } else {
+        for i in 0..plen {
+            pkt[54 + i] = payload[i]
+        }
     }
 
     var psum: u32 = 0
@@ -416,6 +439,15 @@ fn (net: mut &CoreNet) sendTcpSegment(
     putU16BE(pkt, 50, finishChecksum(psum))
 
     return virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth)
+}
+
+fn (net: mut &CoreNet) sendTcpSegment(
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    flags: byte,
+    payload: &[byte]
+): bool {
+    return net.sendTcpSegmentWithBuf(pm, sockIdx, flags, payload, false)
 }
 
 fn (net: mut &CoreNet) detachPeerOnClose(sockIdx: int) {
@@ -479,12 +511,21 @@ pub fn (net: mut &CoreNet) tcpSendData(
     let total = len(data)
     var off = 0
     while off < total {
-        let rem  = total - off
-        let step = if rem > TCP_MAX_MSS { TCP_MAX_MSS } else { rem }
+        let rem    = total - off
+        let step   = if rem > TCP_MAX_MSS { TCP_MAX_MSS } else { rem }
+        let segSeq = net.sockets[sockIdx].sndNxt
         if !net.sendTcpSegment(pm, sockIdx, TCP_PSH | TCP_ACK, &data[off..(off + step)]) {
             return if off > 0 { i32(off) } else { -5 }
         }
-        net.sockets[sockIdx].sndNxt = net.sockets[sockIdx].sndNxt +% u32(step)
+        net.sockets[sockIdx].txSeq       = segSeq
+        net.sockets[sockIdx].txRetryLen  = u16(step)
+        net.sockets[sockIdx].txRetries   = 0
+        net.sockets[sockIdx].txRetryTick = net.tick
+        net.sockets[sockIdx].txPending   = true
+        for bi in 0..step {
+            net.txBufs[sockIdx][bi] = data[off + bi]
+        }
+        net.sockets[sockIdx].sndNxt = segSeq +% u32(step)
         off += step
     }
     return i32(off)
@@ -526,6 +567,7 @@ pub fn (net: mut &CoreNet) tcpRead(
         }
         return -11 // -EAGAIN
     }
+    let prevFree = if avail >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(avail) }
     let req  = len(dst)
     let take = if req < int(avail) { req } else { int(avail) }
     let ring = pm.sliceMut[byte](net.rxRingPhys(sockIdx), SOCK_BUF_SIZE)
@@ -534,6 +576,14 @@ pub fn (net: mut &CoreNet) tcpRead(
         dst[i] = ring[int(head +% u32(i)) & SOCK_BUF_MASK]
     }
     net.sockets[sockIdx].rxHead = head +% u32(take)
+    let newAvail = net.sockets[sockIdx].rxTail -% net.sockets[sockIdx].rxHead
+    let newFree  = if newAvail >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(newAvail) }
+    let s = net.sockets[sockIdx]
+    if !s.isLoopback && s.sockKind == SOCK_KIND_TCP && s.state == SOCK_ESTABLISHED &&
+       prevFree < 2048 && newFree >= 2048 {
+        var empty: [1]byte = [0; 1]
+        let _ = net.sendTcpSegment(pm, sockIdx, TCP_ACK, &empty[0..0])
+    }
     return i32(take)
 }
 
@@ -647,6 +697,7 @@ pub fn (net: mut &CoreNet) tcpConnect(
     net.sockets[sockIdx].isLoopback = false
     net.sockets[sockIdx].state      = SOCK_SYN_SENT
     net.sockets[sockIdx].sndNxt     = 0x2000_0001 +% (net.tick *% 64000)
+    net.sockets[sockIdx].sndUna     = net.sockets[sockIdx].sndNxt
     net.tick += 1
     net.sockets[sockIdx].synTick    = net.tick
     net.sockets[sockIdx].synRetries = 0
@@ -686,6 +737,7 @@ pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
                         for m in 0..6 {
                             net.sockets[i].remoteMac[m] = net.gatewayMac[m]
                         }
+                        net.sockets[i].sndUna  = net.sockets[i].sndNxt
                         let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
                         net.sockets[i].sndNxt  = net.sockets[i].sndNxt +% 1
                         net.sockets[i].synSent = true
@@ -694,6 +746,18 @@ pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
                         let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
                         net.sockets[i].sndNxt = net.sockets[i].sndNxt +% 1
                     }
+                }
+            }
+        } else if (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) &&
+                  s.sockKind == SOCK_KIND_TCP && !s.isLoopback && s.txPending {
+            if (net.tick -% s.txRetryTick) >= 40 {
+                if s.txRetries >= 6 {
+                    net.sockets[i].txPending = false
+                    net.sockets[i].state     = SOCK_CLOSED
+                } else {
+                    net.sockets[i].txRetries  += 1
+                    net.sockets[i].txRetryTick = net.tick
+                    let _ = net.sendTcpSegmentWithBuf(pm, i, TCP_PSH | TCP_ACK, &empty[0..0], true)
                 }
             }
         }
@@ -799,10 +863,23 @@ pub fn (net: mut &CoreNet) udpSendTo(
     putU16BE(pkt, 34, srcPort)
     putU16BE(pkt, 36, dstPort)
     putU16BE(pkt, 38, u16(totalUdp))
-    putU16BE(pkt, 40, 0) // checksum 0 valid for IPv4 UDP
+    putU16BE(pkt, 40, 0)
     for i in 0..plen {
         pkt[42 + i] = data[i]
     }
+    var psum: u32 = 0
+    psum += (GUEST_IP >> 16) & 0xffff
+    psum += GUEST_IP & 0xffff
+    psum += (dstIp >> 16) & 0xffff
+    psum += dstIp & 0xffff
+    psum += u32(IP_PROTO_UDP)
+    psum += u32(totalUdp)
+    psum = onesCompAdd(psum, &pkt[34..totalEth])
+    var uCksum = finishChecksum(psum)
+    if uCksum == 0 {
+        uCksum = 0xffff
+    }
+    putU16BE(pkt, 40, uCksum)
     if !virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth) {
         return -5 // -EIO
     }
@@ -897,6 +974,7 @@ fn (net: mut &CoreNet) handleArp(pm: arch.PhysMapper, frame: &[byte]) {
                     for m in 0..6 {
                         net.sockets[i].remoteMac[m] = net.gatewayMac[m]
                     }
+                    net.sockets[i].sndUna  = net.sockets[i].sndNxt
                     let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
                     net.sockets[i].sndNxt  = net.sockets[i].sndNxt +% 1
                     net.sockets[i].synSent = true
@@ -1032,6 +1110,7 @@ fn (net: mut &CoreNet) handleTcp(
             }
             net.sockets[childIdx].rcvNxt = seq +% 1
             net.sockets[childIdx].sndNxt = 0x1000_0001 +% (net.tick *% 64000)
+            net.sockets[childIdx].sndUna = net.sockets[childIdx].sndNxt
             net.tick += 1
 
             let _ = net.sendTcpSegment(pm, childIdx, TCP_SYN | TCP_ACK, &empty[0..0])
@@ -1041,14 +1120,16 @@ fn (net: mut &CoreNet) handleTcp(
     }
 
     if (flags & TCP_RST) != 0 {
-        net.sockets[matchIdx].peerFin = true
-        net.sockets[matchIdx].state   = SOCK_CLOSED
+        net.sockets[matchIdx].txPending = false
+        net.sockets[matchIdx].peerFin   = true
+        net.sockets[matchIdx].state     = SOCK_CLOSED
         return
     }
 
     if net.sockets[matchIdx].state == SOCK_SYN_SENT {
         if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) &&
            net.sockets[matchIdx].synSent && ack == net.sockets[matchIdx].sndNxt {
+            net.sockets[matchIdx].sndUna = ack
             net.sockets[matchIdx].rcvNxt = seq +% 1
             net.sockets[matchIdx].state  = SOCK_ESTABLISHED
             let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &empty[0..0])
@@ -1058,7 +1139,8 @@ fn (net: mut &CoreNet) handleTcp(
 
     if net.sockets[matchIdx].state == SOCK_SYN_RCVD {
         if (flags & TCP_ACK) != 0 && ack == net.sockets[matchIdx].sndNxt {
-            net.sockets[matchIdx].state = SOCK_ESTABLISHED
+            net.sockets[matchIdx].sndUna = ack
+            net.sockets[matchIdx].state  = SOCK_ESTABLISHED
         } else if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 && (seq +% 1) == net.sockets[matchIdx].rcvNxt {
             net.sockets[matchIdx].sndNxt = net.sockets[matchIdx].sndNxt -% 1
             let _ = net.sendTcpSegment(pm, matchIdx, TCP_SYN | TCP_ACK, &empty[0..0])
@@ -1070,8 +1152,23 @@ fn (net: mut &CoreNet) handleTcp(
     }
 
     if net.sockets[matchIdx].state == SOCK_ESTABLISHED || net.sockets[matchIdx].state == SOCK_CLOSE_WAIT {
+        if (flags & TCP_ACK) != 0 {
+            let una = net.sockets[matchIdx].sndUna
+            let nxt = net.sockets[matchIdx].sndNxt
+            if i32(ack -% una) > 0 && i32(nxt -% ack) >= 0 {
+                net.sockets[matchIdx].sndUna = ack
+                if net.sockets[matchIdx].txPending {
+                    let endSeq = net.sockets[matchIdx].txSeq +% u32(net.sockets[matchIdx].txRetryLen)
+                    if i32(ack -% endSeq) >= 0 {
+                        net.sockets[matchIdx].txPending = false
+                        net.sockets[matchIdx].txRetries = 0
+                    }
+                }
+            }
+        }
         var needAck = false
         if payloadLen > 0 {
+            needAck = true
             if seq == net.sockets[matchIdx].rcvNxt {
                 let used   = net.sockets[matchIdx].rxTail -% net.sockets[matchIdx].rxHead
                 let free   = if used >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(used) }
@@ -1084,10 +1181,7 @@ fn (net: mut &CoreNet) handleTcp(
                     }
                     net.sockets[matchIdx].rxTail = tail +% u32(toCopy)
                     net.sockets[matchIdx].rcvNxt = net.sockets[matchIdx].rcvNxt +% u32(toCopy)
-                    needAck = true
                 }
-            } else {
-                needAck = true
             }
         }
         if (flags & TCP_FIN) != 0 && net.sockets[matchIdx].state == SOCK_ESTABLISHED {
