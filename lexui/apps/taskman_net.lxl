@@ -1,0 +1,604 @@
+// taskman_net: Unprivileged per-process Network / Wi-Fi attribution via
+// Linux NETLINK_SOCK_DIAG (inet_diag_req_v2 + tcp_info) and /proc/[pid]/fd
+// socket-inode mapping.
+
+import "collections"
+import "os"
+import "strings"
+
+// ---------------------------------------------------------------- Linux Netlink ABI constants
+
+pub const AF_NETLINK = 16
+pub const SOCK_DGRAM = 2
+pub const SOCK_CLOEXEC = 0x80000
+pub const NETLINK_SOCK_DIAG = 4
+pub const SOCK_DIAG_BY_FAMILY = 20
+
+pub const NLM_F_REQUEST = 1
+pub const NLM_F_DUMP = 768
+pub const NLMSG_ERROR = 2
+pub const NLMSG_DONE = 3
+
+pub const AF_INET = 2
+pub const AF_INET6 = 10
+pub const IPPROTO_TCP = 6
+pub const IPPROTO_UDP = 17
+pub const INET_DIAG_INFO = 2
+
+const SOL_SOCKET = 1
+const SO_RCVTIMEO = 20
+const EINTR = 4
+
+// ---------------------------------------------------------------- C externs
+
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cSetsockoptBuf(fd: i32, level: i32, name: i32, v: &[int], n: i32): i32 as "setsockopt"
+extern "c" fn cSend(fd: i32, b: &[byte], n: int, flags: i32): int as "send"
+extern "c" fn cRecv(fd: i32, b: mut &[byte], n: int, flags: i32): int as "recv"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn sysDirOpen(path: &str): int as "lxllib_dir_open"
+extern "c" fn sysDirRead(fd: int, buf: mut &[byte], n: int): int as "lxllib_dir_read"
+extern "c" fn sysReadlinkInto(path: &str, buf: mut &[byte], n: int): int as "lxllib_readlink_into"
+extern "c" fn sysErrno(): int as "lxl_errno"
+
+// ---------------------------------------------------------------- public types
+
+pub type DiagSock = record {
+    pub family: int
+    pub proto: int
+    pub state: int
+    pub inode: int
+    pub uid: int
+    pub sport: int
+    pub dport: int
+    pub srcIp: str
+    pub dstIp: str
+    pub isLoopback: bool
+    pub bytesSent: int
+    pub bytesRecv: int
+    pub rttUs: int
+    pub bytesRetrans: int
+}
+
+pub type PidNetStats = record {
+    pub rxBps: float
+    pub txBps: float
+    pub tcpConns: int
+    pub udpConns: int
+    pub topPeer: str
+}
+
+pub type NetTracker = record {
+    nlFd: int
+    selfUid: int
+    seq: int
+    recvBuf: []byte
+    reqBuf: []byte
+    fdDirBuf: []byte
+    linkBuf: []byte
+    prevSockSent: FastMap[int, int]
+    prevSockRecv: FastMap[int, int]
+    inodeToPid: FastMap[int, int]
+    tick: int
+}
+
+// ---------------------------------------------------------------- byte-order helpers
+
+fn leU16(b: &[byte], off: int): int {
+    return int(b[off]) | (int(b[off + 1]) << 8)
+}
+
+fn beU16(b: &[byte], off: int): int {
+    return (int(b[off]) << 8) | int(b[off + 1])
+}
+
+fn leU32(b: &[byte], off: int): int {
+    return int(b[off]) |
+        (int(b[off + 1]) << 8) |
+        (int(b[off + 2]) << 16) |
+        (int(b[off + 3]) << 24)
+}
+
+fn leU64(b: &[byte], off: int): int {
+    var v = 0
+    for i in 0..8 {
+        v = v | (int(b[off + i]) << (i * 8))
+    }
+    return v
+}
+
+fn putLeU16(b: mut &[byte], off: int, v: int) {
+    b[off] = byte(v & 0xFF)
+    b[off + 1] = byte((v >> 8) & 0xFF)
+}
+
+fn putLeU32(b: mut &[byte], off: int, v: int) {
+    b[off] = byte(v & 0xFF)
+    b[off + 1] = byte((v >> 8) & 0xFF)
+    b[off + 2] = byte((v >> 16) & 0xFF)
+    b[off + 3] = byte((v >> 24) & 0xFF)
+}
+
+// ---------------------------------------------------------------- pure pub parsers
+
+pub fn formatIpv4(b: &[byte], off: int): str {
+    if off < 0 || off + 4 > len(b) { return "" }
+    let a0 = int(b[off])
+    let a1 = int(b[off + 1])
+    let a2 = int(b[off + 2])
+    let a3 = int(b[off + 3])
+    return $"{a0}.{a1}.{a2}.{a3}"
+}
+
+pub fn formatIpv6(b: &[byte], off: int): str {
+    if off < 0 || off + 16 > len(b) { return "" }
+
+    // Check IPv4-mapped IPv6 ::ffff:a.b.c.d
+    var v4Mapped = (b[off + 10] == byte(0xFF)) && (b[off + 11] == byte(0xFF))
+    if v4Mapped {
+        for i in 0..10 {
+            if b[off + i] != byte(0) {
+                v4Mapped = false
+                break
+            }
+        }
+    }
+    if v4Mapped {
+        return "::ffff:" + formatIpv4(b, off + 12)
+    }
+
+    var groups: []int = []
+    for g in 0..8 {
+        let ghi = int(b[off + g * 2])
+        let glo = int(b[off + g * 2 + 1])
+        append(mut &groups, (ghi << 8) | glo)
+    }
+
+    var bestStart = -1
+    var bestLen = 0
+    var curStart = -1
+    var curLen = 0
+    for g in 0..8 {
+        if groups[g] == 0 {
+            if curStart < 0 {
+                curStart = g
+                curLen = 1
+            } else {
+                curLen += 1
+            }
+            if curLen >= 2 && curLen > bestLen {
+                bestStart = curStart
+                bestLen = curLen
+            }
+        } else {
+            curStart = -1
+            curLen = 0
+        }
+    }
+
+    var out = ""
+    var gi = 0
+    while gi < 8 {
+        if bestStart >= 0 && gi == bestStart {
+            out += "::"
+            gi += bestLen
+            continue
+        }
+        if gi > 0 && !(bestStart >= 0 && gi == bestStart + bestLen) {
+            out += ":"
+        }
+        out += &strings.hex(groups[gi])
+        gi += 1
+    }
+    return out
+}
+
+pub fn isLoopbackAddr(family: int, b: &[byte], off: int): bool {
+    if family == AF_INET {
+        if off < 0 || off + 4 > len(b) { return false }
+        return b[off] == byte(127)
+    }
+    if family == AF_INET6 {
+        if off < 0 || off + 16 > len(b) { return false }
+        var isV6Lo = b[off + 15] == byte(1)
+        if isV6Lo {
+            for i in 0..15 {
+                if b[off + i] != byte(0) {
+                    isV6Lo = false
+                    break
+                }
+            }
+        }
+        if isV6Lo { return true }
+
+        if b[off + 10] == byte(0xFF) && b[off + 11] == byte(0xFF) && b[off + 12] == byte(127) {
+            for i in 0..10 {
+                if b[off + i] != byte(0) { return false }
+            }
+            return true
+        }
+    }
+    return false
+}
+
+pub fn parseSocketInodeLink(target: &str): int {
+    if len(target) <= 9 { return -1 }
+    if !strings.startsWith(target, "socket:[") || !strings.endsWith(target, "]") {
+        return -1
+    }
+    let inner = target[8..len(target) - 1]
+    for i in 0..len(inner) {
+        let ch = inner[i]
+        if ch < byte('0') || ch > byte('9') { return -1 }
+    }
+    return strings.parseIntOpt(inner).unwrapOr(-1)
+}
+
+pub fn parseDiagMessages(buf: &[byte], n: int, proto: int, out: mut &[]DiagSock): bool {
+    let limit = if n < len(buf) { n } else { len(buf) }
+    var off = 0
+    while off + 16 <= limit {
+        let msgLen = leU32(buf, off)
+        let msgType = leU16(buf, off + 4)
+        if msgLen < 16 || off + msgLen > limit { break }
+        if msgType == NLMSG_DONE || msgType == NLMSG_ERROR {
+            return true
+        }
+        if msgType == SOCK_DIAG_BY_FAMILY && msgLen >= 88 {
+            let d = off + 16
+            let family = int(buf[d])
+            let state = int(buf[d + 1])
+            let sport = beU16(buf, d + 4)
+            let dport = beU16(buf, d + 6)
+            let uid = leU32(buf, d + 64)
+            let inode = leU32(buf, d + 68)
+            let srcIp = if family == AF_INET {
+                formatIpv4(buf, d + 8)
+            } else if family == AF_INET6 {
+                formatIpv6(buf, d + 8)
+            } else {
+                ""
+            }
+            let dstIp = if family == AF_INET {
+                formatIpv4(buf, d + 24)
+            } else if family == AF_INET6 {
+                formatIpv6(buf, d + 24)
+            } else {
+                ""
+            }
+            let isLo = isLoopbackAddr(family, buf, d + 8) || isLoopbackAddr(family, buf, d + 24)
+
+            var rttUs = 0
+            var bytesSent = 0
+            var bytesRecv = 0
+            var bytesRetrans = 0
+
+            var aoff = off + 88
+            let msgEnd = off + msgLen
+            while aoff + 4 <= msgEnd {
+                let rtaLen = leU16(buf, aoff)
+                let rtaType = leU16(buf, aoff + 2) & 0x7FFF
+                if rtaLen < 4 || aoff + rtaLen > msgEnd { break }
+
+                if rtaType == INET_DIAG_INFO && proto == IPPROTO_TCP {
+                    let pOff = aoff + 4
+                    let pLen = rtaLen - 4
+                    if pLen >= 72 {
+                        rttUs = leU32(buf, pOff + 68)
+                    }
+                    var bytesAcked = 0
+                    if pLen >= 128 {
+                        bytesAcked = leU64(buf, pOff + 120)
+                    }
+                    if pLen >= 136 {
+                        bytesRecv = leU64(buf, pOff + 128)
+                    }
+                    if pLen >= 208 {
+                        bytesSent = leU64(buf, pOff + 200)
+                    } else {
+                        bytesSent = bytesAcked
+                    }
+                    if pLen >= 216 {
+                        bytesRetrans = leU64(buf, pOff + 208)
+                    }
+                }
+                aoff += ((rtaLen + 3) / 4) * 4
+            }
+
+            append(mut &out, DiagSock{
+                family: family,
+                proto: proto,
+                state: state,
+                inode: inode,
+                uid: uid,
+                sport: sport,
+                dport: dport,
+                srcIp: srcIp,
+                dstIp: dstIp,
+                isLoopback: isLo,
+                bytesSent: bytesSent,
+                bytesRecv: bytesRecv,
+                rttUs: rttUs,
+                bytesRetrans: bytesRetrans,
+            })
+        }
+        off += ((msgLen + 3) / 4) * 4
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- /proc/[pid]/fd helpers
+
+fn readDirNames(path: &str, dirBuf: mut &[byte]): []str {
+    var names: []str = []
+    var fd = sysDirOpen(path)
+    while fd == -4 { fd = sysDirOpen(path) }
+    if fd < 0 { return names }
+    let cap = len(dirBuf)
+    while true {
+        let n = sysDirRead(fd, dirBuf, cap)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        var at = 0
+        while at + 19 <= n {
+            let reclen = int(dirBuf[at + 16]) + int(dirBuf[at + 17]) * 256
+            if reclen <= 0 || at + reclen > n { break }
+            var end = at + 19
+            while end < at + reclen && dirBuf[end] != 0 { end += 1 }
+            let name = strFromBytes(&dirBuf[at + 19..end])
+            if name != "." && name != ".." {
+                append(mut &names, name)
+            }
+            at += reclen
+        }
+    }
+    cClose(i32(fd))
+    return names
+}
+
+fn readlinkStr(path: &str, linkBuf: mut &[byte]): str {
+    let n = sysReadlinkInto(path, linkBuf, len(linkBuf))
+    if n <= 0 { return "" }
+    return strFromBytes(&linkBuf[0..n])
+}
+
+fn refreshInodeMap(nt: mut &NetTracker, pids: &[]int) {
+    var nextMap = newFastMap[int, int]()
+    for pid in pids {
+        let fdDir = "/proc/" + pid.toStr() + "/fd"
+        let names = readDirNames(&fdDir, mut &nt.fdDirBuf)
+        for nm in &names {
+            let target = readlinkStr(&(fdDir + "/" + nm), mut &nt.linkBuf)
+            if strings.startsWith(&target, "socket:[") {
+                let ino = parseSocketInodeLink(&target)
+                if ino > 0 {
+                    nextMap.put(ino, pid)
+                }
+            }
+        }
+    }
+    nt.inodeToPid = nextMap
+}
+
+// ---------------------------------------------------------------- live sampling
+
+pub fn newNetTracker(): NetTracker {
+    let fd = int(cSocket(i32(AF_NETLINK), i32(SOCK_DGRAM | SOCK_CLOEXEC), i32(NETLINK_SOCK_DIAG)))
+    if fd >= 0 {
+        // 50ms receive timeout (struct timeval on x86_64: tv_sec=0, tv_usec=50000)
+        let tv = [0, 50000]
+        cSetsockoptBuf(i32(fd), i32(SOL_SOCKET), i32(SO_RCVTIMEO), &tv, i32(16))
+    }
+    return NetTracker{
+        nlFd: fd,
+        selfUid: os.effectiveUid(),
+        seq: 0,
+        recvBuf: array(65536, byte(0)),
+        reqBuf: array(72, byte(0)),
+        fdDirBuf: array(16384, byte(0)),
+        linkBuf: array(512, byte(0)),
+        prevSockSent: newFastMap[int, int](),
+        prevSockRecv: newFastMap[int, int](),
+        inodeToPid: newFastMap[int, int](),
+        tick: 0,
+    }
+}
+
+pub fn (nt: mut &NetTracker) close() {
+    if nt.nlFd >= 0 {
+        cClose(i32(nt.nlFd))
+        nt.nlFd = -1
+    }
+}
+
+fn dumpFamilyProto(nt: mut &NetTracker, family: int, proto: int, out: mut &[]DiagSock) {
+    if nt.nlFd < 0 { return }
+    nt.seq += 1
+    for i in 0..72 { nt.reqBuf[i] = byte(0) }
+
+    // nlmsghdr (16 bytes)
+    putLeU32(mut &nt.reqBuf, 0, 72)
+    putLeU16(mut &nt.reqBuf, 4, SOCK_DIAG_BY_FAMILY)
+    putLeU16(mut &nt.reqBuf, 6, NLM_F_REQUEST | NLM_F_DUMP)
+    putLeU32(mut &nt.reqBuf, 8, nt.seq)
+    putLeU32(mut &nt.reqBuf, 12, 0)
+
+    // inet_diag_req_v2 (56 bytes at offset 16)
+    nt.reqBuf[16] = byte(family)
+    nt.reqBuf[17] = byte(proto)
+    nt.reqBuf[18] = byte(if proto == IPPROTO_TCP { 1 << (INET_DIAG_INFO - 1) } else { 0 })
+    nt.reqBuf[19] = byte(0)
+    putLeU32(mut &nt.reqBuf, 20, 0xFFFFFFFF)
+
+    var sent = -1
+    for _attempt in 0..4 {
+        sent = cSend(i32(nt.nlFd), &nt.reqBuf, 72, i32(0))
+        if sent >= 0 { break }
+        if sysErrno() != EINTR { break }
+    }
+    if sent != 72 { return }
+
+    for _iter in 0..1024 {
+        let n = cRecv(i32(nt.nlFd), mut &nt.recvBuf, len(nt.recvBuf), i32(0))
+        if n < 0 {
+            if sysErrno() == EINTR { continue }
+            break
+        }
+        if n == 0 { break }
+        if parseDiagMessages(&nt.recvBuf, n, proto, out) {
+            break
+        }
+    }
+}
+
+fn formatPeer(s: &DiagSock): str {
+    if s.dport <= 0 || len(s.dstIp) == 0 { return "" }
+    let addr = if s.family == AF_INET6 && !strings.startsWith(&s.dstIp, "::ffff:") {
+        $"[{s.dstIp}]:{s.dport}"
+    } else {
+        $"{s.dstIp}:{s.dport}"
+    }
+    if s.rttUs > 0 {
+        var ms = (s.rttUs + 500) / 1000
+        if ms < 1 { ms = 1 }
+        return $"{addr} · {ms}ms"
+    }
+    return addr
+}
+
+type PidNetAgg = record {
+    rxBps: float
+    txBps: float
+    tcpConns: int
+    udpConns: int
+    bestRate: float
+    bestBytes: int
+    topPeer: str
+}
+
+pub fn (nt: mut &NetTracker) sample(pids: &[]int, dtSecs: float, includeLoopback: bool): FastMap[int, PidNetStats] {
+    var out = newFastMap[int, PidNetStats]()
+    if nt.nlFd < 0 {
+        nt.tick += 1
+        return out
+    }
+
+    var socks: []DiagSock = []
+    dumpFamilyProto(nt, AF_INET, IPPROTO_TCP, mut &socks)
+    dumpFamilyProto(nt, AF_INET6, IPPROTO_TCP, mut &socks)
+    dumpFamilyProto(nt, AF_INET, IPPROTO_UDP, mut &socks)
+    dumpFamilyProto(nt, AF_INET6, IPPROTO_UDP, mut &socks)
+
+    var needScan = (nt.tick == 0) || ((nt.tick % 3) == 0)
+    if !needScan {
+        for s in &socks {
+            if s.inode > 0 && (includeLoopback || !s.isLoopback) {
+                if (nt.selfUid == 0 || s.uid == nt.selfUid) &&
+                   !nt.inodeToPid.has(&s.inode) &&
+                   !nt.prevSockSent.has(&s.inode) {
+                    needScan = true
+                    break
+                }
+            }
+        }
+    }
+    if needScan {
+        refreshInodeMap(nt, pids)
+    }
+
+    var nextSent = newFastMap[int, int]()
+    var nextRecv = newFastMap[int, int]()
+    var aggs = newFastMap[int, PidNetAgg]()
+    var seenPids: []int = []
+
+    for s in &socks {
+        if s.inode <= 0 { continue }
+
+        var dRx = 0.0f
+        var dTx = 0.0f
+        if nt.tick > 0 && dtSecs > 0.0f {
+            let curRecv = if s.bytesRecv > 0 { s.bytesRecv } else { 0 }
+            let curSent = if s.bytesSent > 0 { s.bytesSent } else { 0 }
+            let dr = match nt.prevSockRecv.find(&s.inode) {
+                Some(pr) { if curRecv > pr { curRecv - pr } else { 0 } }
+                None { curRecv }
+            }
+            let ds = match nt.prevSockSent.find(&s.inode) {
+                Some(ps) { if curSent > ps { curSent - ps } else { 0 } }
+                None { curSent }
+            }
+            dRx = float(dr) / dtSecs
+            dTx = float(ds) / dtSecs
+        }
+
+        nextSent.put(s.inode, s.bytesSent)
+        nextRecv.put(s.inode, s.bytesRecv)
+
+        if !includeLoopback && s.isLoopback { continue }
+
+        let pid = match nt.inodeToPid.find(&s.inode) {
+            Some(p) { p }
+            None { -1 }
+        }
+        if pid <= 0 { continue }
+
+        var agg = PidNetAgg{
+            rxBps: 0.0f,
+            txBps: 0.0f,
+            tcpConns: 0,
+            udpConns: 0,
+            bestRate: -1.0f,
+            bestBytes: -1,
+            topPeer: "",
+        }
+        match aggs.remove(&pid) {
+            Some(a) { agg = a }
+            None { append(mut &seenPids, pid) }
+        }
+
+        agg.rxBps += dRx
+        agg.txBps += dTx
+        if s.proto == IPPROTO_TCP { agg.tcpConns += 1 }
+        else if s.proto == IPPROTO_UDP { agg.udpConns += 1 }
+
+        let peer = formatPeer(s)
+        if len(peer) > 0 {
+            let rate = dRx + dTx
+            let totBytes = s.bytesSent + s.bytesRecv
+            let takePeer = if agg.bestRate < 0.0f {
+                true
+            } else if rate > 0.0f || agg.bestRate > 0.0f {
+                rate > agg.bestRate
+            } else {
+                totBytes > agg.bestBytes
+            }
+            if takePeer {
+                agg.bestRate = rate
+                agg.bestBytes = totBytes
+                agg.topPeer = peer
+            }
+        }
+
+        aggs.put(pid, agg)
+    }
+
+    for pid in seenPids {
+        match aggs.remove(&pid) {
+            Some(a) {
+                out.put(pid, PidNetStats{
+                    rxBps: a.rxBps,
+                    txBps: a.txBps,
+                    tcpConns: a.tcpConns,
+                    udpConns: a.udpConns,
+                    topPeer: a.topPeer.clone(),
+                })
+            }
+            None {}
+        }
+    }
+
+    nt.prevSockSent = nextSent
+    nt.prevSockRecv = nextRecv
+    nt.tick += 1
+    return out
+}
