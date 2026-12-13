@@ -16,6 +16,10 @@ const PT_PHDR: u32      = 6
 const PF_X: u32 = 1
 const PF_W: u32 = 2
 
+pub const HOTSWAP_MAGIC: u64     = 0x4c58_4c48_5357_4150
+pub const HOTSWAP_VADDR_MIN: u64 = 0xffff_ffff_8200_0000
+pub const HOTSWAP_VADDR_MAX: u64 = 0xffff_ffff_8300_0000
+
 const PIE_BASE: u64         = 0x0000_0000_0040_0000
 const INTERP_BASE: u64      = 0x0000_7e00_0000_0000
 const USER_STACK_TOP: u64   = 0x0000_7fff_ffff_0000
@@ -151,6 +155,131 @@ pub fn extractInterpPath(image: &[byte], outBuf: mut &[byte]): int {
         }
     }
     return 0
+}
+
+pub fn loadKernelHotswapElf(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    image: &[byte],
+    expectedSchema: u32
+): Result[bool, &str] {
+    var eType: u16      = 0
+    var eEntry: u64     = 0
+    var ePhoff: u64     = 0
+    var ePhentsize: u16 = 0
+    var ePhnum: u16     = 0
+    let hdrErr = validateElfHeader(image, mut &eType, mut &eEntry, mut &ePhoff, mut &ePhentsize, mut &ePhnum)
+    if hdrErr != 0 {
+        return Err(elfErrMsg(hdrErr))
+    }
+
+    let imgLen = u64(len(image))
+    var hasHeader = false
+    for i in 0..int(ePhnum) {
+        let phOff = int(ePhoff) + i * int(ePhentsize)
+        if phOff < 0 || phOff + 56 > len(image) {
+            return Err("truncated program header")
+        }
+        let pType = readU32LE(image, phOff + 0)
+        if pType != PT_LOAD {
+            continue
+        }
+        let pOffset = readU64LE(image, phOff + 8)
+        let pVaddr  = readU64LE(image, phOff + 16)
+        let pFilesz = readU64LE(image, phOff + 32)
+        let pMemsz  = readU64LE(image, phOff + 40)
+        if pMemsz == 0 {
+            continue
+        }
+        if pFilesz > pMemsz || pOffset > imgLen || pFilesz > imgLen - pOffset {
+            return Err("invalid hotswap segment bounds")
+        }
+        if pVaddr < HOTSWAP_VADDR_MIN || pMemsz > (HOTSWAP_VADDR_MAX - pVaddr) {
+            return Err("hotswap segment outside 0xffffffff82000000..0xffffffff83000000")
+        }
+        if pVaddr == HOTSWAP_VADDR_MIN {
+            if pFilesz < 64 {
+                return Err("truncated hotswap header")
+            }
+            let magic = readU64LE(image, int(pOffset) + 0)
+            let schema = readU32LE(image, int(pOffset) + 8)
+            if magic != HOTSWAP_MAGIC || schema != expectedSchema {
+                return Err("invalid hotswap magic or schema version")
+            }
+            hasHeader = true
+        }
+    }
+    if !hasHeader {
+        return Err("missing hotswap header at 0xffffffff82000000")
+    }
+
+    for i in 0..int(ePhnum) {
+        let phOff = int(ePhoff) + i * int(ePhentsize)
+        let pType = readU32LE(image, phOff + 0)
+        if pType != PT_LOAD {
+            continue
+        }
+        let pFlags  = readU32LE(image, phOff + 4)
+        let pOffset = readU64LE(image, phOff + 8)
+        let pVaddr  = readU64LE(image, phOff + 16)
+        let pFilesz = readU64LE(image, phOff + 32)
+        let pMemsz  = readU64LE(image, phOff + 40)
+        if pMemsz == 0 {
+            continue
+        }
+
+        var pteFlags: u64 = 0
+        if (pFlags & PF_W) != 0 { pteFlags |= vm.PTE_WRITABLE }
+        if (pFlags & PF_X) == 0 { pteFlags |= vm.PTE_NX }
+
+        let segStartPage = pVaddr & pmm.PAGE_MASK
+        let segEndPage   = (pVaddr + pMemsz + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        var pageVa = segStartPage
+        while pageVa < segEndPage {
+            match vm.lookupKernelPage(pm, kernelCr3, pageVa) {
+                Some(existingPhys) {
+                    let _ = try vm.mapKernelPage(pool, pm, kernelCr3, pageVa, existingPhys, pteFlags | vm.PTE_WRITABLE)
+                }
+                None {
+                    let frame = match pool.allocZeroed(pm) {
+                        Some(f) { f }
+                        None    { return Err("out of physical frames for hotswap image") }
+                    }
+                    match vm.mapKernelPage(pool, pm, kernelCr3, pageVa, frame, pteFlags) {
+                        Ok(_)  {}
+                        Err(_) {
+                            pool.freeFrame(pm, frame)
+                            return Err("hotswap page mapping failed")
+                        }
+                    }
+                }
+            }
+            pageVa += pmm.PAGE_SIZE
+        }
+
+        var copied: u64 = 0
+        while copied < pFilesz {
+            let dstVa    = pVaddr + copied
+            let pageOff  = int(dstVa & 0xfff)
+            let chunkMax = int(pmm.PAGE_SIZE) - pageOff
+            let rem      = int(pFilesz - copied)
+            let chunk    = if rem < chunkMax { rem } else { chunkMax }
+
+            let physPage = match vm.lookupKernelPage(pm, kernelCr3, dstVa & pmm.PAGE_MASK) {
+                Some(p) { p }
+                None    { return Err("hotswap page lookup failed") }
+            }
+            let dstBytes = pm.sliceMut[byte](physPage, 4096)
+            let srcStart = int(pOffset + copied)
+            for b in 0..chunk {
+                dstBytes[pageOff + b] = image[srcStart + b]
+            }
+            copied += u64(chunk)
+        }
+    }
+
+    return Ok(true)
 }
 
 pub fn loadStaticElf(

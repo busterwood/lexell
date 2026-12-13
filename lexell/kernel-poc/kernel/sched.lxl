@@ -14,6 +14,10 @@ import "./net"
 import "./wlm"
 import "./ffdc"
 
+fn kernelRelease(): &str {
+    return "0.1.0-shared-nothing"
+}
+
 // Linux x86_64 Syscall ABI numbers
 const SYS_READ: u64            = 0
 const SYS_WRITE: u64           = 1
@@ -151,6 +155,8 @@ const SYS_RSEQ: u64            = 334
 const SYS_LEXELL_SET_ENCLAVE: u64 = 452
 const SYS_LEXELL_RECV_GRANT: u64  = 453
 const SYS_LEXELL_RELEASE_GRANT: u64 = 454
+const SYS_LEXELL_SHADOW_RECV: u64 = 455
+const SYS_LEXELL_KEXEC_CORE: u64  = 456
 const SYS_LEXELL_TEST_SOFT_TRAP: u64 = 459
 
 const O_ACCMODE: u64           = 3
@@ -467,6 +473,223 @@ fn deliverGrantToTcb(
     }, g.enclave)
     sendToCore(core, txPeer, g.senderCore, ackOk)
     return 0
+}
+
+fn writeShadowEventToUser(pm: arch.PhysMapper, cr3: u64, outVa: u64, ev: tcb.ShadowEvent): bool {
+    var buf: [32]byte = [0; 32]
+    ring.putU32LE(mut &buf, 0, ev.kind)
+    ring.putU32LE(mut &buf, 4, ev.seq)
+    ring.putI32LE(mut &buf, 8, ev.result)
+    ring.putU32LE(mut &buf, 12, ev.trapCode)
+    ring.putU64LE(mut &buf, 16, ev.coroPtr)
+    ring.putU64LE(mut &buf, 24, ev.failTick)
+    return copyToUser(pm, cr3, outVa, &buf)
+}
+
+fn pushShadowCqe(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    coroPtr: u64,
+    res: i32,
+    enc: wlm.EnclaveTag
+) {
+    core.shadowSeq = core.shadowSeq +% 1
+    let cmd = ring.ShadowCqeCmd{
+        coroPtr: coroPtr,
+        result: res,
+        seq: core.shadowSeq
+    }
+    pushRingSpin(txPeer, ring.KernelMsg.shadowCqe(core.coreId, cmd, enc))
+}
+
+fn postNativeCqAndTee(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    coroPtr: u64,
+    res: i32
+): bool {
+    let wake = lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res)
+    if core.coreId > 0 && core.nativeRing.active {
+        let ownerIdx = int(core.nativeRing.ownerTcbIdx) & tcb.TCB_MASK
+        let enc = core.tcbs[ownerIdx].enclave
+        if (enc.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
+            pushShadowCqe(core, txPeer, coroPtr, res, enc)
+        }
+    }
+    return wake
+}
+
+fn drainNativeSqAndTee(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    ownerEnclave: wlm.EnclaveTag
+): bool {
+    let doTee = core.coreId > 0 && core.nativeRing.active && ((ownerEnclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0)
+    var oldCqTail: u32 = 0
+    if doTee {
+        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+        oldCqTail = ctrl[0].cqTail
+    }
+    let wake = lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, ownerEnclave)
+    if doTee {
+        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+        let newCqTail = ctrl[0].cqTail
+        let cq = pm.sliceMut[lexring.CqEntry](core.nativeRing.cqPhys, lexring.CQ_RING_SIZE)
+        var t = oldCqTail
+        while t != newCqTail {
+            let e = cq[int(t) & lexring.CQ_RING_MASK]
+            pushShadowCqe(core, txPeer, e.coroPtr, e.result, ownerEnclave)
+            t = t +% 1
+        }
+    }
+    return wake
+}
+
+fn enqueueShadowEvent(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ev: tcb.ShadowEvent) {
+    if (core.shadowTail -% core.shadowHead) < 16 {
+        core.shadowRing[int(core.shadowTail) & 15] = ev
+        core.shadowTail = core.shadowTail +% 1
+    }
+    for t in 0..tcb.MAX_TCBS {
+        var isWaitShadow = false
+        var outVa: u64 = 0
+        match core.tcbs[t].state {
+            tcb.TaskState.Waiting {
+                match core.tcbs[t].cont {
+                    tcb.SyscallCont.WaitShadow(va, _) {
+                        isWaitShadow = true
+                        outVa = va
+                    }
+                    else {}
+                }
+            }
+            else {}
+        }
+        if isWaitShadow && core.shadowHead != core.shadowTail {
+            let popEv = core.shadowRing[int(core.shadowHead) & 15]
+            core.tcbs[t].cont = tcb.SyscallCont.None
+            if writeShadowEventToUser(pm, core.tcbs[t].regs.cr3, outVa, popEv) {
+                core.shadowHead = core.shadowHead +% 1
+                core.tcbs[t].regs.rax = 0
+            } else {
+                core.tcbs[t].regs.rax = ~u64(13) // -EFAULT
+            }
+            core.enqueueReady(byte(t))
+            break
+        }
+    }
+}
+
+fn handleKexecCore(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    pathVa: u64
+): never {
+    if core.coreId != 0 {
+        core.tcbs[idx].regs.rax = ~u64(0) // -EPERM
+        resumeActiveSlot(core, idx)
+    }
+    var normBuf: [64]byte = [0; 64]
+    let nlen = resolveUserPath(core, pm, idx, ~u64(99), pathVa, mut &normBuf)
+    if nlen < 0 {
+        core.tcbs[idx].regs.rax = 0 -% u64(-nlen)
+        resumeActiveSlot(core, idx)
+    }
+    let vIdx = core.vfs.find(&normBuf[0..int(nlen)])
+    if vIdx < 0 || core.vfs.nodes[vIdx].isDir || core.vfs.nodes[vIdx].size == 0 || core.vfs.nodes[vIdx].dataAddr == 0 {
+        core.tcbs[idx].regs.rax = ~u64(1) // -ENOENT
+        resumeActiveSlot(core, idx)
+    }
+    let beforePages = core.pool.livePages()
+    var loadOk = false
+    if core.vfs.nodes[vIdx].isInitrd {
+        let elfBytes = arch.bootModuleSlice(core.vfs.nodes[vIdx].dataAddr, u64(core.vfs.nodes[vIdx].size))
+        match elf.loadKernelHotswapElf(mut &core.pool, pm, core.kernelCr3, elfBytes, core.schemaVersion) {
+            Ok(_) { loadOk = true }
+            Err(_) {}
+        }
+    } else {
+        let elfBytes = pm.sliceMut[byte](core.vfs.nodes[vIdx].dataAddr, int(core.vfs.nodes[vIdx].size))
+        match elf.loadKernelHotswapElf(mut &core.pool, pm, core.kernelCr3, elfBytes, core.schemaVersion) {
+            Ok(_) { loadOk = true }
+            Err(_) {}
+        }
+    }
+    if !loadOk {
+        core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+        resumeActiveSlot(core, idx)
+    }
+    let afterPages = core.pool.livePages()
+    core.hotswapMappedPages = u32(afterPages - beforePages)
+
+    arch.writeCr3(core.tcbs[idx].regs.cr3)
+
+    let hdr            = arch.virtBytes(elf.HOTSWAP_VADDR_MIN, 64)
+    let magic          = ring.getU64LE(hdr, 0)
+    let expectedSchema = ring.getU32LE(hdr, 8)
+    let versionTag     = ring.getU32LE(hdr, 12)
+    let enterRip       = ring.getU64LE(hdr, 16)
+    let syscallRip     = ring.getU64LE(hdr, 24)
+    let timerRip       = ring.getU64LE(hdr, 32)
+    let blkRip         = ring.getU64LE(hdr, 40)
+
+    if magic != elf.HOTSWAP_MAGIC || expectedSchema != core.schemaVersion ||
+       enterRip < elf.HOTSWAP_VADDR_MIN || syscallRip < elf.HOTSWAP_VADDR_MIN ||
+       timerRip < elf.HOTSWAP_VADDR_MIN || blkRip < elf.HOTSWAP_VADDR_MIN {
+        core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+        resumeActiveSlot(core, idx)
+    }
+
+    if core.cpuCount > 1 {
+        core.hotswapAckedCores = 0
+        let cmd = ring.HotswapCoreCmd{
+            enterRip: enterRip,
+            syscallRip: syscallRip,
+            timerRip: timerRip,
+            blkRip: blkRip,
+            versionTag: versionTag,
+            expectedSchema: expectedSchema
+        }
+        let msg = ring.KernelMsg.hotswapCore(0, cmd)
+        pushRingSpin(txPeer, msg)
+        for c in 2..4 {
+            if c < int(core.cpuCount) {
+                sendToCore(core, txPeer, byte(c), msg)
+            }
+        }
+        var expectedMask: byte = 0
+        for c in 1..4 {
+            if c < int(core.cpuCount) {
+                expectedMask = expectedMask | byte(1 << c)
+            }
+        }
+        while (core.hotswapAckedCores & expectedMask) != expectedMask {
+            drainInboundSpsc(core, txPeer, rxPeer, pm)
+            arch.spinHint()
+        }
+    }
+
+    core.serial.writeStr("[core 0] live hot-swap -> kernel v2 (0xffffffff82000000, mapped ")
+    core.serial.writeU64(u64(core.hotswapMappedPages))
+    core.serial.writeStr(" pages, 0 dropped tasks)\n")
+
+    core.tcbs[idx].regs.rax = 0
+    core.enqueueReady(byte(idx))
+    core.activeIdx         = 0xff
+    core.activeTcbPtr      = 0
+    core.hotswapEnterRip   = enterRip
+    core.hotswapSyscallRip = syscallRip
+    core.hotswapTimerRip   = timerRip
+    core.hotswapBlkRip     = blkRip
+    core.hotswapUpdateIdt  = 1
+    core.kernelVersion     = versionTag
+    core.hotswapCount     += 1
+    arch.jumpHotswapRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
 fn resetTcbSignals(core: mut &tcb.CoreLocal, idx: int, keepMask: bool, keepIgn: bool) {
@@ -1196,7 +1419,7 @@ pub fn onSyscallTrap(
             var uts: [390]byte = [0; 390]
             writeStrField(mut &uts, 0,   "LexellKernel")
             writeStrField(mut &uts, 65,  "lexell-2core")
-            writeStrField(mut &uts, 130, "0.1.0-shared-nothing")
+            writeStrField(mut &uts, 130, kernelRelease())
             writeStrField(mut &uts, 195, "#1 SMP PREEMPT_NONE Lexell")
             writeStrField(mut &uts, 260, "x86_64")
             writeStrField(mut &uts, 325, "(none)")
@@ -1478,7 +1701,7 @@ pub fn onSyscallTrap(
         }
         lexring.SYS_LEXELL_PARK {
             // Drain any pending SQ submissions first before parking the native ring worker
-            let wakeNow = lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, core.tcbs[idx].enclave)
+            let wakeNow = drainNativeSqAndTee(core, txPeer, pm, core.tcbs[idx].enclave)
             core.tcbs[idx].regs.rax = 0
             if wakeNow {
                 resumeActiveSlot(core, idx)
@@ -1527,6 +1750,33 @@ pub fn onSyscallTrap(
                 core.tcbs[idx].regs.rax = 0
             }
             resumeActiveSlot(core, idx)
+        }
+        SYS_LEXELL_SHADOW_RECV {
+            if a1 == 0 || a1 >= USER_STACK_TOP {
+                core.tcbs[idx].regs.rax = ~u64(13) // -EFAULT
+                resumeActiveSlot(core, idx)
+            } else if core.shadowHead != core.shadowTail {
+                let ev = core.shadowRing[int(core.shadowHead) & 15]
+                if writeShadowEventToUser(pm, core.tcbs[idx].regs.cr3, a1, ev) {
+                    core.shadowHead = core.shadowHead +% 1
+                    core.tcbs[idx].regs.rax = 0
+                } else {
+                    core.tcbs[idx].regs.rax = ~u64(13) // -EFAULT
+                }
+                resumeActiveSlot(core, idx)
+            } else {
+                let now = arch.loadAcquireU64(&core.ticks)
+                let deadline: u64 = if a2 == 0 { 0 } else { now +% a2 }
+                core.tcbs[idx].cont = tcb.SyscallCont.WaitShadow{
+                    outEventVa: a1,
+                    deadlineTick: deadline
+                }
+                core.tcbs[idx].state = tcb.TaskState.Waiting
+                scheduleNext(core, txPeer, rxPeer)
+            }
+        }
+        SYS_LEXELL_KEXEC_CORE {
+            handleKexecCore(core, txPeer, rxPeer, pm, idx, a1)
         }
         SYS_LEXELL_TEST_SOFT_TRAP {
             if a1 == 1 {
@@ -5914,6 +6164,15 @@ fn onKernelSoftTrap(
         let _ = txPeer.tryPush(ring.KernelMsg.log(core.coreId, tick, "FFDC soft-trap recovered"))
     }
 
+    if core.coreId > 0 && (core.tcbs[idx].enclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
+        let pCmd = ring.ShadowPromoteCmd{
+            lastSeq: core.shadowSeq,
+            trapCode: u32(trapCode),
+            failTick: tick
+        }
+        pushRingSpin(txPeer, ring.KernelMsg.shadowPromote(core.coreId, pCmd, core.tcbs[idx].enclave))
+    }
+
     killAndCleanupFaultedTcb(core, txPeer, rxPeer, pm, idx)
 
     if core.coreId == 0 && core.activeTaskCount == 0 {
@@ -6006,6 +6265,15 @@ pub fn onUserFault(
         core.serial.writeByte('\n')
     } else {
         let _ = txPeer.tryPush(ring.KernelMsg.log(core.coreId, core.ticks, "user fault killed task"))
+    }
+
+    if core.coreId > 0 && (core.tcbs[idx].enclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
+        let pCmd = ring.ShadowPromoteCmd{
+            lastSeq: core.shadowSeq,
+            trapCode: u32(ffdc.TRAP_USER_FAULT),
+            failTick: arch.loadAcquireU64(&core.ticks)
+        }
+        pushRingSpin(txPeer, ring.KernelMsg.shadowPromote(core.coreId, pCmd, core.tcbs[idx].enclave))
     }
 
     if core.tcbs[idx].isThread {
@@ -6155,7 +6423,7 @@ pub fn completeVirtioUsedRing(
                     core.nativeRing.chainStalled = false
                     if res < 0 {
                         core.nativeRing.abortChain = true
-                        if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
+                        if postNativeCqAndTee(core, txPeer, pm, coroPtr, res) {
                             wakeNativeRingOwnerIfParked(core)
                         }
                     } else {
@@ -6165,12 +6433,12 @@ pub fn completeVirtioUsedRing(
                         } else {
                             wlm.EnclaveTag.defaultInteractive()
                         }
-                        if lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, nrOwnerEnc) {
+                        if drainNativeSqAndTee(core, txPeer, pm, nrOwnerEnc) {
                             wakeNativeRingOwnerIfParked(core)
                         }
                     }
                 } else {
-                    if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
+                    if postNativeCqAndTee(core, txPeer, pm, coroPtr, res) {
                         wakeNativeRingOwnerIfParked(core)
                     }
                 }
@@ -6185,7 +6453,7 @@ pub fn completeVirtioUsedRing(
     } else {
         wlm.EnclaveTag.defaultInteractive()
     }
-    if lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, nrOwnerEnc) {
+    if drainNativeSqAndTee(core, txPeer, pm, nrOwnerEnc) {
         wakeNativeRingOwnerIfParked(core)
     }
 }
@@ -6247,7 +6515,7 @@ fn handleInboundMsg(
         ring.OP_PIPE_ACK {
             let coroPtr = ring.getU64LE(&msg.payload, 0)
             let res     = ring.getI32LE(&msg.payload, 8)
-            if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
+            if postNativeCqAndTee(core, txPeer, pm, coroPtr, res) {
                 wakeNativeRingOwnerIfParked(core)
             }
         }
@@ -6444,7 +6712,7 @@ fn handleInboundMsg(
         }
         ring.OP_GRANT_ACK {
             let cmd = msg.decodeGrantAck()
-            if lexring.postNativeCq(&core.nativeRing, pm, cmd.coroPtr, cmd.result) {
+            if postNativeCqAndTee(core, txPeer, pm, cmd.coroPtr, cmd.result) {
                 wakeNativeRingOwnerIfParked(core)
             }
         }
@@ -6466,6 +6734,61 @@ fn handleInboundMsg(
                 for p in 0..int(cmd.pageCount) {
                     core.pool.freeFrame(pm, cmd.physBase + u64(p) * pmm.PAGE_SIZE)
                 }
+            }
+        }
+        ring.OP_SHADOW_CQE {
+            let cmd = msg.decodeShadowCqe()
+            enqueueShadowEvent(core, pm, tcb.ShadowEvent{
+                kind: tcb.SHADOW_EVENT_CQE,
+                seq: cmd.seq,
+                result: cmd.result,
+                trapCode: 0,
+                coroPtr: cmd.coroPtr,
+                failTick: 0
+            })
+        }
+        ring.OP_SHADOW_PROMOTE {
+            let cmd = msg.decodeShadowPromote()
+            enqueueShadowEvent(core, pm, tcb.ShadowEvent{
+                kind: tcb.SHADOW_EVENT_PROMOTE,
+                seq: cmd.lastSeq,
+                result: 0,
+                trapCode: cmd.trapCode,
+                coroPtr: 0,
+                failTick: cmd.failTick
+            })
+        }
+        ring.OP_HOTSWAP_CORE {
+            let cmd = msg.decodeHotswapCore()
+            if cmd.expectedSchema == core.schemaVersion &&
+               cmd.enterRip >= elf.HOTSWAP_VADDR_MIN &&
+               cmd.syscallRip >= elf.HOTSWAP_VADDR_MIN {
+                if core.activeIdx != 0xff {
+                    core.enqueueReady(core.activeIdx)
+                    core.activeIdx = 0xff
+                    core.activeTcbPtr = 0
+                }
+                if core.kernelCr3 != 0 {
+                    arch.writeCr3(core.kernelCr3)
+                    core.activeCr3 = core.kernelCr3
+                } else {
+                    arch.writeCr3(arch.readCr3())
+                }
+                pushRingSpin(txPeer, ring.KernelMsg.hotswapAck(core.coreId, cmd.versionTag))
+                core.hotswapEnterRip   = cmd.enterRip
+                core.hotswapSyscallRip = cmd.syscallRip
+                core.hotswapTimerRip   = cmd.timerRip
+                core.hotswapBlkRip     = cmd.blkRip
+                core.hotswapUpdateIdt  = 0
+                core.kernelVersion     = cmd.versionTag
+                core.hotswapCount     += 1
+                arch.jumpHotswapRaw(arch.addrOf[tcb.CoreLocal](core))
+            }
+        }
+        ring.OP_HOTSWAP_ACK {
+            let cmd = msg.decodeHotswapAck()
+            if cmd.coreId > 0 && cmd.coreId < 4 {
+                core.hotswapAckedCores = core.hotswapAckedCores | byte(1 << int(cmd.coreId))
             }
         }
         else {}
@@ -7780,7 +8103,7 @@ pub fn scheduleNext(
         } else {
             wlm.EnclaveTag.defaultInteractive()
         }
-        if lexring.drainNativeSq(mut &core.nativeRing, mut &core.blkQueue, txPeer, pm, nrOwnerEnc) {
+        if drainNativeSqAndTee(core, txPeer, pm, nrOwnerEnc) {
             wakeNativeRingOwnerIfParked(core)
         }
         wakeExpiredTimers(core)
@@ -8854,6 +9177,23 @@ fn serviceEventWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
             }
             tcb.SyscallCont.WaitGrant(_, deadlineTick) {
                 if deadlineTick != 0 && now >= deadlineTick {
+                    core.tcbs[t].cont     = tcb.SyscallCont.None
+                    core.tcbs[t].regs.rax = ~u64(109) // -ETIMEDOUT (-110)
+                    core.enqueueReady(byte(t))
+                }
+            }
+            tcb.SyscallCont.WaitShadow(outEventVa, deadlineTick) {
+                if core.shadowHead != core.shadowTail {
+                    let ev = core.shadowRing[int(core.shadowHead) & 15]
+                    core.tcbs[t].cont = tcb.SyscallCont.None
+                    if writeShadowEventToUser(pm, core.tcbs[t].regs.cr3, outEventVa, ev) {
+                        core.shadowHead = core.shadowHead +% 1
+                        core.tcbs[t].regs.rax = 0
+                    } else {
+                        core.tcbs[t].regs.rax = ~u64(13) // -EFAULT
+                    }
+                    core.enqueueReady(byte(t))
+                } else if deadlineTick != 0 && now >= deadlineTick {
                     core.tcbs[t].cont     = tcb.SyscallCont.None
                     core.tcbs[t].regs.rax = ~u64(109) // -ETIMEDOUT (-110)
                     core.enqueueReady(byte(t))

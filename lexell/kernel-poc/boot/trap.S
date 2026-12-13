@@ -25,6 +25,12 @@
 .equ CL_SOFT_TRAP_MSG_PTR,   160
 .equ CL_SOFT_TRAP_MSG_LEN,   168
 .equ CL_SOFT_TRAP_WHERE_PTR, 176
+.equ CL_IDT_VADDR,           184
+.equ CL_HOTSWAP_ENTER_RIP,   192
+.equ CL_HOTSWAP_SYSCALL_RIP, 200
+.equ CL_HOTSWAP_TIMER_RIP,   208
+.equ CL_HOTSWAP_BLK_RIP,     216
+.equ CL_HOTSWAP_UPDATE_IDT,  224
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -238,6 +244,8 @@ lxl_resume_tcb:
     cli
     test rsi, rsi
     jz lxl_recover_to_scheduler
+    cmp rsi, 1
+    je lxl_do_hotswap
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
 
     mov rax, qword ptr [rsi + REG_CR3]
@@ -361,6 +369,57 @@ lxl_recover_to_scheduler:
     xor r9d, r9d
     and rsp, -16
     call onUserFault
+
+.global lxl_do_hotswap
+.align 16
+lxl_do_hotswap:
+    cli
+    /* Update MSR_LSTAR (0xC0000082) to v2 syscall_entry */
+    mov rax, qword ptr [rdi + CL_HOTSWAP_SYSCALL_RIP]
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, 0xc0000082
+    wrmsr
+
+    /* If Core 0 requested IDT update, patch vectors 0x20 (timer) & 0x30 (virtio_blk) */
+    cmp byte ptr [rdi + CL_HOTSWAP_UPDATE_IDT], 0
+    je .Lhs_skip_idt
+    mov r8, qword ptr [rdi + CL_IDT_VADDR]
+    test r8, r8
+    jz .Lhs_skip_idt
+
+    mov rax, qword ptr [rdi + CL_HOTSWAP_TIMER_RIP]
+    lea r9, [r8 + (0x20 * 16)]
+    mov word ptr  [r9 + 0], ax
+    mov word ptr  [r9 + 2], 0x08
+    mov byte ptr  [r9 + 4], 0
+    mov byte ptr  [r9 + 5], 0x8e
+    shr rax, 16
+    mov word ptr  [r9 + 6], ax
+    shr rax, 16
+    mov dword ptr [r9 + 8], eax
+    mov dword ptr [r9 + 12], 0
+
+    mov rax, qword ptr [rdi + CL_HOTSWAP_BLK_RIP]
+    lea r9, [r8 + (0x30 * 16)]
+    mov word ptr  [r9 + 0], ax
+    mov word ptr  [r9 + 2], 0x08
+    mov byte ptr  [r9 + 4], 0
+    mov byte ptr  [r9 + 5], 0x8e
+    shr rax, 16
+    mov word ptr  [r9 + 6], ax
+    shr rax, 16
+    mov dword ptr [r9 + 8], eax
+    mov dword ptr [r9 + 12], 0
+
+    mov byte ptr [rdi + CL_HOTSWAP_UPDATE_IDT], 0
+.Lhs_skip_idt:
+    mov rcx, qword ptr [rdi + CL_HOTSWAP_ENTER_RIP]
+    mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    and rsp, -16
+    jmp rcx
 
 .section .rodata
 .align 4

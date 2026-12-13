@@ -21,6 +21,12 @@
 .equ CL_SOFT_TRAP_MSG_PTR,   160
 .equ CL_SOFT_TRAP_MSG_LEN,   168
 .equ CL_SOFT_TRAP_WHERE_PTR, 176
+.equ CL_IDT_VADDR,           184
+.equ CL_HOTSWAP_ENTER_RIP,   192
+.equ CL_HOTSWAP_SYSCALL_RIP, 200
+.equ CL_HOTSWAP_TIMER_RIP,   208
+.equ CL_HOTSWAP_BLK_RIP,     216
+.equ CL_HOTSWAP_UPDATE_IDT,  224
 
 .equ REG_RAX,          0
 .equ REG_RBX,          8
@@ -337,9 +343,11 @@ load_cpu_features_and_gs:
     ltr ax
     lidt [rip + idtr_shared]
 
-    /* Record kernelRsp at CoreLocal + 8 and activeIdx = 0xff before cpuid/rdmsr clobber rdx */
+    /* Record kernelRsp at CoreLocal + 8, activeIdx = 0xff, and idtVaddr before cpuid/rdmsr clobber rdx */
     mov qword ptr [rsi + 8], rdx
     mov byte ptr  [rsi + CL_ACTIVE_IDX], 0xff
+    lea rax, [rip + idt_table]
+    mov qword ptr [rsi + CL_IDT_VADDR], rax
 
     /* Enable SSE/XMM for Ring-3 payloads (kernel uses -mgeneral-regs-only, 0 XMM) */
     mov rax, cr0

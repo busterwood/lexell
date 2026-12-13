@@ -22,6 +22,7 @@ REPO_ROOT = KERNEL_POC.parent.parent
 LXLC = Path(os.environ.get("LXLC") or (REPO_ROOT / "lexell" / "compiler" / "out" / "lxlc"))
 LXL_LIB = Path(os.environ.get("LXL_LIB") or (REPO_ROOT / "lexell" / "lib"))
 CC = os.environ.get("CC") or "cc"
+LD = os.environ.get("LD") or "ld"
 MUSL_GCC = os.environ.get("MUSL_GCC") or "musl-gcc"
 NM = os.environ.get("NM") or "nm"
 OBJDUMP = os.environ.get("OBJDUMP") or "objdump"
@@ -41,8 +42,9 @@ REQUIRED_KERNEL_SYMBOLS = [
     "syscall_entry",
     "isr_apic_timer",
     "isr_virtio_blk",
-        "lxl_resume_tcb",
+    "lxl_resume_tcb",
     "lxl_recover_to_scheduler",
+    "lxl_do_hotswap",
     "rt_kernel_panic",
 ]
 
@@ -1750,6 +1752,218 @@ def test_gate18_zero_copy_grant_ipc(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def build_hotswap_kernel_v2(v2_dir: Path) -> Path:
+    src_dir = v2_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    for src in (KERNEL_POC / "kernel").glob("*.lxl"):
+        shutil.copy2(src, src_dir / src.name)
+
+    sched_path = src_dir / "sched.lxl"
+    sched_text = sched_path.read_text()
+    v1_banner = '"0.1.0-shared-nothing"'
+    v2_banner = '"0.2.0-hotswap-v2"'
+    if v1_banner not in sched_text:
+        raise RuntimeError(f"Expected {v1_banner} in kernel/sched.lxl for kernel_v2 build")
+    sched_path.write_text(sched_text.replace(v1_banner, v2_banner))
+
+    v2_c = v2_dir / "lexell_kernel_v2.c"
+    res = run_checked(
+        [str(LXLC), str(src_dir / "boot.lxl"), "--kernel", "--emit-c", "-L", str(KERNEL_POC / "lib")],
+        env={"LXL_LIB": str(LXL_LIB)},
+    )
+    v2_c.write_text(res.stdout)
+
+    v2_o = v2_dir / "lexell_kernel_v2.o"
+    run_checked([
+        CC, "-m64", "-std=gnu11", "-O2", "-ffreestanding", "-fno-stack-protector",
+        "-fno-pic", "-fno-pie", "-fcf-protection=none", "-mno-red-zone",
+        "-mgeneral-regs-only", "-mcmodel=kernel",
+        "-c", str(v2_c), "-o", str(v2_o),
+    ])
+
+    hs_o = v2_dir / "hotswap_v2.o"
+    trap_o = v2_dir / "trap.o"
+    run_checked([CC, "-m64", "-c", str(KERNEL_POC / "boot" / "hotswap_v2.S"), "-o", str(hs_o)])
+    run_checked([CC, "-m64", "-c", str(KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
+
+    v2_elf = v2_dir / "kernel_v2.elf"
+    run_checked([
+        LD, "-m", "elf_x86_64", "-nostdlib", "-static", "--no-undefined",
+        "-z", "max-page-size=0x1000", "-T", str(KERNEL_POC / "boot" / "kernel_v2.ld"),
+        str(hs_o), str(trap_o), str(v2_o), "-o", str(v2_elf),
+    ])
+
+    v2_disasm = run_checked([OBJDUMP, "-d", "-Mintel", str(v2_elf)]).stdout
+    if re.search(r"\t(.*[ \t])?lock\b", v2_disasm, re.IGNORECASE):
+        raise RuntimeError("Unexpected LOCK instruction found in kernel_v2.elf")
+    if re.search(r"\b[xyz]mm[0-9]+\b", v2_disasm, re.IGNORECASE):
+        raise RuntimeError("Unexpected XMM/YMM/ZMM instruction found in kernel_v2.elf")
+    print(f"  [Gate 19B] VERIFIED: kernel_v2.elf ({v2_elf.stat().st_size} B) has 0 LOCK and 0 XMM/YMM/ZMM instructions")
+    return v2_elf
+
+
+def test_gate19_shadow_pair_and_hotswap(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 19] Running Phase B Milestone B4 (Tandem Shadow Process Pairs + Live Per-Core Kernel Hot-Swap)...")
+
+    # --- 19A: Tandem Shadow Process Pair ---
+    g19a_dir = tmpdir / "gate19a_shadow"
+    iso_root_a = g19a_dir / "iso_root"
+    boot_dir_a = iso_root_a / "boot"
+    boot_dir_a.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_a / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "shadow_standby.c"),
+        "-o", str(boot_dir_a / "shadow_standby.elf"),
+    ])
+    run_checked([
+        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
+        str(KERNEL_POC / "userspace" / "shadow_primary.c"),
+        "-o", str(boot_dir_a / "shadow_primary.elf"),
+    ])
+
+    (boot_dir_a / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/shadow_standby.elf\n"
+        "    module_cmdline: shadow_standby\n"
+        "    module_path: boot():/boot/shadow_primary.elf\n"
+        "    module_cmdline: shadow_primary\n"
+    )
+
+    disk_a = g19a_dir / "disk.raw"
+    blocks = bytearray(1024 * 1024)
+    for b in range(16):
+        base = b * 4096
+        for i in range(4096):
+            blocks[base + i] = (b * 37 + i * 13 + 7) & 0xff
+    disk_a.write_bytes(bytes(blocks))
+
+    iso_a = g19a_dir / "kernel.iso"
+    build_limine_iso(iso_root_a, iso_a)
+
+    t_start_a = time.monotonic()
+    rc_a, log_a = run_qemu_iso(iso_a, disk_a, timeout=60)
+    elapsed_a = time.monotonic() - t_start_a
+    if rc_a != 33:
+        raise RuntimeError(f"Gate 19A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
+
+    for marker in (
+        "[shadow_primary @ core 1] 4 checkpoints teed (io_syscalls=0), triggering fault!",
+        "[core 1] user fault killed task",
+        "[shadow_standby @ core 0] PASS: mirrored=4 last_seq=4 trap=14",
+        "resumed_tx=4",
+        "SHADOW_PAIR_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_a:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 19A log:\n{log_a}")
+
+    tel_a = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_a,
+        re.MULTILINE,
+    )
+    if not tel_a:
+        raise RuntimeError(f"Missing telemetry line in Gate 19A log:\n{log_a}")
+    ticks_a, syscalls_a, preempts_a, virqs_a, live_a = (int(x) for x in tel_a.groups())
+    if live_a != 22:
+        raise RuntimeError(f"Gate 19A leaked physical frames! Expected live_pages == 22, got {live_a}\n{log_a}")
+
+    for line in log_a.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 19A (Shadow Pair): QEMU exit=33, ticks={ticks_a}, syscalls={syscalls_a}, "
+        f"preempts={preempts_a}, virtio_irqs={virqs_a}, live_pages={live_a} (== 22), elapsed={elapsed_a:.2f}s"
+    )
+
+    # --- 19B: Live Per-Core Kernel Hot-Swap ---
+    g19b_dir = tmpdir / "gate19b_hotswap"
+    iso_root_b = g19b_dir / "iso_root"
+    boot_dir_b = iso_root_b / "boot"
+    boot_dir_b.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_b / "kernel.elf")
+
+    v2_elf = build_hotswap_kernel_v2(g19b_dir / "v2_build")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "hotswap_test.c"),
+        "-o", str(boot_dir_b / "hotswap_test.elf"),
+    ])
+
+    initrd_path = boot_dir_b / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "boot/kernel_v2.elf", v2_elf.read_bytes(), 0o755)
+
+    (boot_dir_b / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hotswap_test.elf\n"
+        "    module_cmdline: hotswap_test\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_b = g19b_dir / "disk.raw"
+    disk_b.write_bytes(b"\0" * (1024 * 1024))
+    iso_b = g19b_dir / "kernel.iso"
+    build_limine_iso(iso_root_b, iso_b)
+
+    t_start_b = time.monotonic()
+    rc_b, log_b = run_qemu_iso(iso_b, disk_b, timeout=60)
+    elapsed_b = time.monotonic() - t_start_b
+    if rc_b != 33:
+        raise RuntimeError(f"Gate 19B QEMU exited with status {rc_b} (expected 33)\n{log_b}")
+
+    for marker in (
+        "[core 0] live hot-swap -> kernel v2 (0xffffffff82000000, mapped ",
+        "[hotswap_test @ core 0] PASS: v1=0.1.0-shared-nothing v2=0.2.0-hotswap-v2 chunks=64/64 dropped=0",
+        "HOTSWAP_V2_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_b:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 19B log:\n{log_b}")
+
+    hs_m = re.search(
+        r"^\[core 0\] live hot-swap -> kernel v2 \(0xffffffff82000000, mapped (\d+) pages, 0 dropped tasks\)$",
+        log_b,
+        re.MULTILINE,
+    )
+    if not hs_m:
+        raise RuntimeError(f"Missing hot-swap mapped page count in Gate 19B log:\n{log_b}")
+    mapped_v2_pages = int(hs_m.group(1))
+
+    tel_b = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_b,
+        re.MULTILINE,
+    )
+    if not tel_b:
+        raise RuntimeError(f"Missing telemetry line in Gate 19B log:\n{log_b}")
+    ticks_b, syscalls_b, preempts_b, virqs_b, live_b = (int(x) for x in tel_b.groups())
+    expected_live_b = 22 + mapped_v2_pages
+    if live_b != expected_live_b:
+        raise RuntimeError(
+            f"Gate 19B leaked physical frames! Expected live_pages == {expected_live_b} "
+            f"(22 + {mapped_v2_pages}), got {live_b}\n{log_b}"
+        )
+
+    for line in log_b.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 19B (Live Hot-Swap): QEMU exit=33, ticks={ticks_b}, syscalls={syscalls_b}, "
+        f"preempts={preempts_b}, virtio_irqs={virqs_b}, live_pages={live_b} (== 22 + {mapped_v2_pages}), elapsed={elapsed_b:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -1770,11 +1984,12 @@ def main() -> int:
         test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
         test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
         test_gate18_zero_copy_grant_ipc(tmpdir, kbuild)
+        test_gate19_shadow_pair_and_hotswap(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-18) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-19) PASSED!")
     return 0
 
 

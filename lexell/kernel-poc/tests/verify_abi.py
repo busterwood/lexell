@@ -173,6 +173,16 @@ ABI_SPECS = [
         "f_softTrapMsgPtr": 160,
         "f_softTrapMsgLen": 168,
         "f_softTrapWherePtr": 176,
+        "f_idtVaddr": 184,
+        "f_hotswapEnterRip": 192,
+        "f_hotswapSyscallRip": 200,
+        "f_hotswapTimerRip": 208,
+        "f_hotswapBlkRip": 216,
+        "f_hotswapUpdateIdt": 224,
+        "f_hotswapAckedCores": 225,
+        "f_kernelVersion": 228,
+        "f_hotswapCount": 232,
+        "f_hotswapMappedPages": 236,
     }),
     ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
         "f_sqTail": 0,
@@ -231,6 +241,9 @@ def verify_assembly_constants() -> None:
         "CL_ACTIVE_IDX": 142, "CL_BOOT_CORE_ID": 143, "CL_SCHEMA_VERSION": 144,
         "CL_IN_RECOVERY": 148, "CL_LAST_SYSCALL_NO": 152, "CL_SOFT_TRAP_MSG_PTR": 160,
         "CL_SOFT_TRAP_MSG_LEN": 168, "CL_SOFT_TRAP_WHERE_PTR": 176,
+        "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192,
+        "CL_HOTSWAP_SYSCALL_RIP": 200, "CL_HOTSWAP_TIMER_RIP": 208,
+        "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,
@@ -252,6 +265,8 @@ def verify_assembly_constants() -> None:
         "CL_FPU_POOL_PTR": 72, "CL_ACTIVE_IDX": 142, "CL_BOOT_CORE_ID": 143,
         "CL_SCHEMA_VERSION": 144, "CL_IN_RECOVERY": 148, "CL_LAST_SYSCALL_NO": 152,
         "CL_SOFT_TRAP_MSG_PTR": 160, "CL_SOFT_TRAP_MSG_LEN": 168, "CL_SOFT_TRAP_WHERE_PTR": 176,
+        "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192, "CL_HOTSWAP_SYSCALL_RIP": 200,
+        "CL_HOTSWAP_TIMER_RIP": 208, "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
     }
     for k, v in expected_boot_cl.items():
         if boot_equs.get(k) != v:
