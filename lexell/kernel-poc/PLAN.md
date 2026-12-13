@@ -52,21 +52,34 @@ lexell-kernel-poc/
 
 **Branch status:** All compiler freestanding prerequisites (`u16`, inline `[N]T`
 arrays and `[expr; N]` literals, `extern value record`, `--kernel --emit-c`
-with `extern "intrinsic"` lowering, and assembly-callable `bspMain`/`ap1Main`)
-and kernel Phases 0–6 (Gates 0–6) are implemented and live-verified. The Stage 0
-[Limine smoke test](smoke/README.md) (`smoke/smoke.sh run`, `--overflow`,
-`--smp`) and Stage 1 SPSC boot test (`stage1/stage1.sh run`) pass under QEMU,
-and the full higher-half `kernel.elf` (`scripts/build_and_run_qemu.sh
---link-only`) builds with 0 `LOCK` instructions, 0 XMM/YMM/ZMM instructions,
-`CoreLocal <= 32768`, and the CVE-2012-0217 non-canonical `RCX` check in
-`lxl_resume_tcb`. Live 2-core QEMU/KVM runs verify full 64 MiB zero-lock
-cross-core streaming (32-coroutine `lexell_ring_worker.c` on Core 1 with
-`io_syscalls=0, setup_syscalls=1` feeding `hello_wc_musl.c` on Core 0 across
-`CorePipe` to count 67,108,864 bytes / 1,048,576 lines), dual-task Core 0 timer
-preemption with lazy FPU (`fxsave64`/`fxrstor64`), `pwrite64`/`pread64` VirtIO
-block I/O, and expanded Linux syscalls (`mmap`, `mprotect`, `munmap`, `fstat`,
-`lseek`, `uname`, `getrandom`, `fcntl`, `getpid`, `gettid`, `sched_yield`,
-`nanosleep`, `close`). Automated verification commands:
+with `extern "intrinsic"` lowering, and assembly-callable `bspMain`/`ap1Main`/
+`onSyscallTrap`/`onTimerPreempt`/`onVirtioBlkIrq`/`onUserFault`) and kernel
+Phases 0–8 (Gates 0–8, plus Phase 11 native Lexell Ring-3 userspace) are
+implemented and live-verified. The Stage 0 [Limine smoke test](smoke/README.md)
+(`smoke/smoke.sh run`, `--overflow`, `--smp`) and Stage 1 SPSC boot test
+(`stage1/stage1.sh run`) pass under QEMU, and the full higher-half `kernel.elf`
+(`scripts/build_and_run_qemu.sh --link-only`) builds with 0 `LOCK` instructions,
+0 XMM/YMM/ZMM instructions, `CoreLocal <= 65536`, and the CVE-2012-0217
+non-canonical `RCX` check in `lxl_resume_tcb`. Live 2-core QEMU/KVM runs verify:
+- **Gates 3, 5, 6:** 64 MiB zero-lock cross-core streaming (32-coroutine
+  `lexell_ring_worker.c` on Core 1 with `io_syscalls=0, setup_syscalls=1` feeding
+  `hello_wc_musl.c` on Core 0 across `CorePipe` to count 67,108,864 bytes /
+  1,048,576 lines at ~41.7 MiB/s).
+- **Gates 2 & 4:** Dual-task Core 0 timer preemption with lazy FPU
+  (`fxsave64`/`fxrstor64`), `pwrite64`/`pread64` VirtIO-Blk DMA, and POSIX
+  syscalls (`mmap`, `mprotect`, `munmap`, `fstat`, `lseek`, `uname`,
+  `getrandom`, `fcntl`, `getpid`, `gettid`, `sched_yield`, `nanosleep`, `close`).
+- **Gate 7:** Ring-3 exception isolation (`SIGSEGV` kills only the faulting TCB),
+  64 KiB demand user stack growth, real `SYS_MUNMAP` + full `freeUserAddressSpace`
+  reclamation, `fork`/`clone`/`vfork`, `execve`, `wait4`, `kill`, and 200-fork +
+  100 `mmap`/`munmap` zero-frame-leak stress (`live_pages == 22`).
+- **Gate 8 (+ Phase 11 native Lexell Ring-3):** Per-TCB `FdTable[16]`,
+  `CoreVfs` (`tmpfs` + zero-copy POSIX `ustar` `initramfs`), local `pipe2`/`dup2`,
+  multi-arg `argv` `execve`, static `musl` POSIX shell (`mini_sh`) + `/bin/ls`,
+  `/bin/cat`, `/bin/wc` pipelines, and a native Lexell ELF64 binary
+  (`/bin/hello_lexell` compiled with `lxlc --native`) executing in Ring 3 with
+  `OSXSAVE`/AVX enabled and zero frame leaks (`live_pages == 22`).
+Automated verification commands:
 `python3 lexell/kernel-poc/tests/verify_abi.py`,
 `python3 lexell/kernel-poc/tests/test_kernel_subsystems.py`, and
 `python3 lexell/kernel-poc/tests/test_kvm_e2e.py`.

@@ -25,6 +25,7 @@ CFLAGS = [
 
 PROBE_LXL = """\
 import "./ring"
+import "./pmm"
 import "./tcb"
 import "./lexring"
 import "./virtio_blk"
@@ -41,12 +42,13 @@ pub fn bspMain(
     i: &lexring.CqEntry,
     j: &virtio_blk.VirtqDesc,
     k: &virtio_blk.VirtqUsedElem,
-    l: &virtio_blk.VirtioBlkReqHdr
+    l: &virtio_blk.VirtioBlkReqHdr,
+    m: &pmm.FramePool
 ): u64 {
-    let x = match b.tryPop() { Some(m) { u64(m.opcode) } None { 0 } }
+    let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
-        u64(j.addr) + u64(k.id) + u64(l.reqType)
+        u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages()
 }
 """
 
@@ -112,7 +114,7 @@ ABI_SPECS = [
         "f_brkCurrent": 176,
         "f_fpuStatePtr": 192,
     }),
-    ("CoreLocal", "tcb_CoreLocal", None, 32768, {
+    ("CoreLocal", "tcb_CoreLocal", None, 65536, {
         "f_ticks": 0,
         "f_kernelRsp": 8,
         "f_activeTcbPtr": 16,
@@ -144,6 +146,14 @@ ABI_SPECS = [
         "f_coroPtr": 0,
         "f_result": 8,
         "f_flags": 12,
+    }),
+    ("FramePool", "pmm_FramePool", 48, None, {
+        "f_bumpNext": 0,
+        "f_bumpEnd": 8,
+        "f_freeHead": 16,
+        "f_freeCount": 24,
+        "f_allocPages": 32,
+        "f_freedPages": 40,
     }),
     ("VirtqDesc", "virtio_blk_VirtqDesc", 16, None, {}),
     ("VirtqUsedElem", "virtio_blk_VirtqUsedElem", 8, None, {}),
@@ -181,7 +191,8 @@ def verify_assembly_constants() -> None:
 
     boot_s = (KERNEL_POC / "boot" / "boot.S").read_text()
     for sym, expected_skip in [
-        ("Core0Local", 32768),
+        ("Core0Local", 65536),
+        ("Core1Local", 65536),
         ("Core0FpuPool", 32768),
         ("Core1FpuPool", 32768),
         ("Ring0To1", 16512),

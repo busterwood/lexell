@@ -29,6 +29,7 @@ import "./ring"
 import "./tcb"
 import "./uart"
 import "./sched"
+import "./vfs"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -81,6 +82,13 @@ fn initQueueDescriptors(pm: arch.PhysMapper, p0: u64) {
 fn checkI32RoundTrip(buf: mut &[byte], v: i32): bool {
     ring.putI32LE(buf, 0, v)
     return ring.getI32LE(buf, 0) == v
+}
+
+fn copyLit(dst: mut &[byte], off: int, s: &str) {
+    let raw = s.bytes()
+    for i in 0..len(raw) {
+        dst[off + i] = raw[i]
+    }
 }
 
 pub fn bspMain(
@@ -588,6 +596,215 @@ pub fn bspMain(
         return i32(tiny[99])
     }
 
+    if step == 8 {
+        // Phase 7A: verify unmapUserPage + freeUserAddressSpace returns pool.livePages() to exact baseline
+        let baseline = core0.pool.livePages()
+        let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
+            Ok(c)  { c }
+            Err(_) { return 801 }
+        }
+        let fA = match core0.pool.allocZeroed(pm) { Some(f) { f } None { return 802 } }
+        let fB = match core0.pool.allocZeroed(pm) { Some(f) { f } None { return 803 } }
+        let fC = match core0.pool.allocZeroed(pm) { Some(f) { f } None { return 804 } }
+        let fD = match core0.pool.allocZeroed(pm) { Some(f) { f } None { return 805 } }
+
+        let _mA = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0000_2000_0000_0000, fA, vm.PTE_WRITABLE | vm.PTE_NX) { Ok(_) { true } Err(_) { return 806 } }
+        let _mB = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0000_2000_0000_1000, fB, vm.PTE_WRITABLE | vm.PTE_NX) { Ok(_) { true } Err(_) { return 807 } }
+        let _mC = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0000_2000_0020_0000, fC, vm.PTE_WRITABLE | vm.PTE_NX) { Ok(_) { true } Err(_) { return 808 } }
+        let _mD = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0000_0080_0000_0000, fD, vm.PTE_WRITABLE | vm.PTE_NX) { Ok(_) { true } Err(_) { return 809 } }
+
+        // Also attach a native ring + 512-page contiguous DMA arena into uCr3
+        let _nr = match lexring.setupRingsForTask(mut &core0.pool, pm, uCr3, 5, 0) {
+            Ok(a)  { a }
+            Err(_) { return 810 }
+        }
+
+        if core0.pool.livePages() <= baseline { return 811 }
+
+        // unmapUserPage safety & exact accounting checks
+        if vm.unmapUserPage(mut &core0.pool, pm, uCr3, 0xffff_8000_0000_0000) { return 812 }
+        if vm.unmapUserPage(mut &core0.pool, pm, uCr3, 0x0000_2000_0000_9000) { return 813 }
+
+        let beforeUnmap = core0.pool.livePages()
+        if !vm.unmapUserPage(mut &core0.pool, pm, uCr3, 0x0000_2000_0000_1000) { return 814 }
+        if core0.pool.livePages() != (beforeUnmap - 1) { return 815 }
+        match vm.lookupUserPage(pm, uCr3, 0x0000_2000_0000_1000) {
+            Some(_) { return 816 }
+            None    {}
+        }
+        if vm.unmapUserPage(mut &core0.pool, pm, uCr3, 0x0000_2000_0000_1000) { return 817 }
+
+        // Full address space teardown must return livePages() to exact baseline
+        let freed = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
+        if freed == 0 { return 818 }
+        if core0.pool.livePages() != baseline { return 819 }
+
+        // Higher-half kernel PML4 entries must remain intact
+        let kPml4 = pm.sliceMut[u64](KERNEL_CR3_PHYS, 512)
+        for i in 256..512 {
+            if kPml4[i] != (0x0000_cafe_0000_0003 + u64(i) * pmm.PAGE_SIZE) { return 820 }
+        }
+
+        // Phase 7B: cloneUserAddressSpace deep copy + isolation + zero-leak cleanup
+        let srcCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
+            Ok(c)  { c }
+            Err(_) { return 821 }
+        }
+        let srcPage = match core0.pool.allocZeroed(pm) { Some(f) { f } None { return 822 } }
+        let srcW = pm.sliceMut[u64](srcPage, 512)
+        srcW[0]   = 0xdead_beef_cafe_babe
+        srcW[511] = 0x1234_5678_9abc_def0
+        let _ms = match vm.mapUserPage(mut &core0.pool, pm, srcCr3, 0x0000_0000_0040_0000, srcPage, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_)  { true }
+            Err(_) { return 823 }
+        }
+        let dstCr3 = match vm.cloneUserAddressSpace(mut &core0.pool, pm, KERNEL_CR3_PHYS, srcCr3) {
+            Ok(c)  { c }
+            Err(_) { return 824 }
+        }
+        let dstPage = match vm.lookupUserPage(pm, dstCr3, 0x0000_0000_0040_0000) {
+            Some(p) { p }
+            None    { return 825 }
+        }
+        if dstPage == srcPage { return 826 }
+        let dstW = pm.sliceMut[u64](dstPage, 512)
+        if dstW[0] != 0xdead_beef_cafe_babe || dstW[511] != 0x1234_5678_9abc_def0 { return 827 }
+        dstW[0] = 0xaaaa_bbbb_cccc_dddd
+        if srcW[0] != 0xdead_beef_cafe_babe { return 828 }
+        let _f1 = vm.freeUserAddressSpace(mut &core0.pool, pm, dstCr3)
+        let _f2 = vm.freeUserAddressSpace(mut &core0.pool, pm, srcCr3)
+        if core0.pool.livePages() != baseline { return 829 }
+
+        return 0
+    }
+
+    if step == 9 {
+        // Phase 8A: CoreVfs init + normalizePath + loadTarArchive + tmpfs create/write/grow/read/unlink zero-leak
+        let baseline = core0.pool.livePages()
+        core0.vfs.init()
+        if core0.vfs.find("/".bytes()) < 0 { return 901 }
+        if core0.vfs.find("/bin".bytes()) < 0 { return 902 }
+        if core0.vfs.find("/dev".bytes()) < 0 { return 903 }
+        if core0.vfs.find("/etc".bytes()) < 0 { return 904 }
+        if core0.vfs.find("/tmp".bytes()) < 0 { return 905 }
+
+        var norm: [64]byte = [0; 64]
+        let n1 = vfs.CoreVfs.normalizePath("/tmp".bytes(), "../etc//./motd/".bytes(), mut &norm)
+        if n1 != 9 { return 906 }
+        if norm[0] != byte('/') || norm[1] != byte('e') || norm[8] != byte('d') { return 907 }
+
+        // Build a valid 3-block (1536-byte) ustar archive in low RAM at phys 0x5000
+        let tarPhys: u64 = 0x5000
+        let tarVaddr = hhdmBase + tarPhys
+        let tar = pm.sliceMut[byte](tarPhys, 2048)
+        for z in 0..2048 { tar[z] = 0 }
+        // Entry 0: "./etc/motd", mode="0000644\0", size="00000000014\0" (12 bytes), typeflag='0'
+        copyLit(mut &tar, 0, "./etc/motd")
+        copyLit(mut &tar, 100, "0000644")
+        copyLit(mut &tar, 124, "00000000014")
+        tar[156] = byte('0')
+        copyLit(mut &tar, 257, "ustar")
+        copyLit(mut &tar, 512, "hello_lexell")
+
+        core0.vfs.loadTarArchive(tar, tarVaddr)
+        let motdIdx = core0.vfs.find("/etc/motd".bytes())
+        if motdIdx < 0 { return 908 }
+        if !core0.vfs.nodes[motdIdx].isInitrd { return 909 }
+        if core0.vfs.nodes[motdIdx].dataAddr != tarVaddr + 512 { return 910 }
+        if core0.vfs.nodes[motdIdx].size != 12 { return 911 }
+
+        var rbuf: [32]byte = [0; 32]
+        let gotMotd = core0.vfs.readFile(pm, motdIdx, 0, mut &rbuf)
+        if gotMotd != 12 { return 912 }
+        let msgLit: &str = "hello_lexell"
+        let msg = msgLit.bytes()
+        for i in 0..12 {
+            if rbuf[i] != msg[i] { return 913 }
+        }
+
+        // Tmpfs mkdir + createFile + writeFile (1 page -> grow to 2 pages) + readFile + unlink zero-leak
+        if core0.vfs.createDir("/tmp/sub".bytes(), 0x41ed) < 0 { return 914 }
+        let fIdx = core0.vfs.createFile("/tmp/sub/data.bin".bytes(), 0x81a4)
+        if fIdx < 0 { return 915 }
+
+        var w1: [256]byte = [0; 256]
+        for i in 0..256 { w1[i] = byte(i ^ 0x55) }
+        if core0.vfs.writeFile(mut &core0.pool, pm, fIdx, 0, &w1) != 256 { return 916 }
+        if core0.pool.livePages() != baseline + 1 { return 917 }
+
+        // Grow past 4 KiB (offset 5000 -> 2 pages = 8192 capBytes, freeing old 1 page!)
+        var w2: [128]byte = [0; 128]
+        for i in 0..128 { w2[i] = byte(i + 0x11) }
+        if core0.vfs.writeFile(mut &core0.pool, pm, fIdx, 5000, &w2) != 128 { return 918 }
+        if core0.pool.livePages() != baseline + 2 { return 919 }
+        if core0.vfs.nodes[fIdx].size != 5128 { return 920 }
+
+        var rcheck: [256]byte = [0; 256]
+        if core0.vfs.readFile(pm, fIdx, 0, mut &rcheck) != 256 { return 921 }
+        for i in 0..256 {
+            if rcheck[i] != byte(i ^ 0x55) { return 922 }
+        }
+        if core0.vfs.readFile(pm, fIdx, 5000, mut &rcheck[0..128]) != 128 { return 923 }
+        for i in 0..128 {
+            if rcheck[i] != byte(i + 0x11) { return 924 }
+        }
+
+        // Non-empty dir unlink must return -ENOTEMPTY (-39)
+        if core0.vfs.unlink(mut &core0.pool, pm, "/tmp/sub".bytes(), true) != -39 { return 925 }
+        // File unlink with expectDir=true must return -ENOTDIR (-20)
+        if core0.vfs.unlink(mut &core0.pool, pm, "/tmp/sub/data.bin".bytes(), true) != -20 { return 926 }
+        // Dir unlink with expectDir=false must return -EISDIR (-21)
+        if core0.vfs.unlink(mut &core0.pool, pm, "/tmp/sub".bytes(), false) != -21 { return 927 }
+
+        if core0.vfs.unlink(mut &core0.pool, pm, "/tmp/sub/data.bin".bytes(), false) != 0 { return 928 }
+        if core0.vfs.unlink(mut &core0.pool, pm, "/tmp/sub".bytes(), true) != 0 { return 929 }
+        if core0.pool.livePages() != baseline { return 930 }
+
+        // Multi-arg ELF loader + freeUserAddressSpace zero-leak check
+        var aBuf: [512]byte = [0; 512]
+        var aLens: [8]u16 = [0; 8]
+        copyLit(mut &aBuf, 0, "/bin/w")
+        aLens[0] = 6
+        copyLit(mut &aBuf, 6, "-l")
+        aLens[1] = 2
+        copyLit(mut &aBuf, 8, "/etc/motd")
+        aLens[2] = 9
+
+        let modBytes = arch.bootModuleSlice(elfVaddr, elfSize)
+        let loaded3 = match elf.loadStaticElfArgv(mut &core0.pool, pm, KERNEL_CR3_PHYS, modBytes, &aBuf, &aLens, 3) {
+            Ok(l)  { l }
+            Err(_) { return 931 }
+        }
+        if (loaded3.initialRsp & 0xf) != 0 { return 932 }
+        let spPhys = match vm.lookupUserPage(pm, loaded3.cr3, loaded3.initialRsp & pmm.PAGE_MASK) {
+            Some(p) { p }
+            None    { return 933 }
+        }
+        let spWords = pm.sliceMut[u64](spPhys + (loaded3.initialRsp & 0xfff), 8)
+        if spWords[0] != 3 || spWords[4] != 0 || spWords[5] != 0 { return 934 }
+        let _f3 = vm.freeUserAddressSpace(mut &core0.pool, pm, loaded3.cr3)
+        if core0.pool.livePages() != baseline { return 935 }
+
+        // Local pipe create + localWrite + destroy zero-leak check
+        var lp = match pipe.CorePipe.create(mut &core0.pool, pm, 1) {
+            Ok(p)  { p }
+            Err(_) { return 936 }
+        }
+        lp.isLocal = true
+        lp.readers = 1
+        lp.writers = 1
+        let srcPhys: u64 = 0x6000
+        let srcBytes = pm.sliceMut[byte](srcPhys, 16)
+        for i in 0..16 { srcBytes[i] = byte(0x41 + i) }
+        var wb: u32 = 0
+        let _w = lp.localWrite(pm, srcPhys, 16, mut &wb)
+        if lp.bufferedBytes() != 16 { return 937 }
+        lp.destroy(mut &core0.pool, pm)
+        if lp.allocated || core0.pool.livePages() != baseline { return 938 }
+
+        return 0
+    }
+
     return 999
 }
 """
@@ -852,6 +1069,20 @@ int main(int argc, char **argv) {
     if (rc != 0) { fprintf(stderr, "Step 6 failed rc=%d\\n", rc); return 1; }
     assert(rep[13] == 6);
     printf("PASS Stage 6: Cross-core pipe rendezvous, 64 KiB ring, backpressure, -EPIPE(-32) & EOF\\n");
+
+    /* ---- Step 8: Phase 7A VM reclamation (unmapUserPage + freeUserAddressSpace) ---- */
+    rc = bspMain(8, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 8 failed rc=%d\\n", rc); return 1; }
+    printf("PASS Phase 7A/7B VM reclamation & clone: unmapUserPage + freeUserAddressSpace + cloneUserAddressSpace returned livePages() to exact baseline\\n");
+
+    /* ---- Step 9: Phase 8A CoreVfs + loadStaticElfArgv + CorePipe.destroy zero-leak ---- */
+    rc = bspMain(9, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 9 failed rc=%d\\n", rc); return 1; }
+    printf("PASS Phase 8A VFS (ustar initrd + tmpfs grow/read/unlink) + multi-arg ELF + local pipe destroy zero-leak\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

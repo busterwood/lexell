@@ -5,6 +5,33 @@
 .extern ap1Main
 .extern isr_apic_timer
 .extern isr_virtio_blk
+.extern onUserFault
+
+/* CoreLocal & SavedRegs/Tcb offsets for Ring-3 exception isolation (must match trap.S & tcb.lxl) */
+.equ CL_KERNEL_RSP,    8
+.equ CL_ACTIVE_TCB,    16
+.equ CL_TX_RING_PTR,   48
+.equ CL_RX_RING_PTR,   56
+
+.equ REG_RAX,          0
+.equ REG_RBX,          8
+.equ REG_RCX,          16
+.equ REG_RDX,          24
+.equ REG_RSI,          32
+.equ REG_RDI,          40
+.equ REG_RBP,          48
+.equ REG_R8,           56
+.equ REG_R9,           64
+.equ REG_R10,          72
+.equ REG_R11,          80
+.equ REG_R12,          88
+.equ REG_R13,          96
+.equ REG_R14,          104
+.equ REG_R15,          112
+.equ REG_RIP,          120
+.equ REG_RSP,          128
+.equ REG_RFLAGS,       136
+.equ TCB_ENTRY_MODE,   160
 
 /* =========================================================================
  * 1. LIMINE BOOT PROTOCOL REQUESTS (Base Revision 3)
@@ -111,16 +138,16 @@ core1_stack_bottom:
 .global core1_stack_top
 core1_stack_top:
 
-/* CoreLocal size: generously reserve 32 KiB per core (holds 64 TCBs + VirtIO state + Pipes) */
+/* CoreLocal size: reserve 64 KiB per core (holds 64 TCBs + FDs + CoreVfs + VirtIO state + Pipes) */
 .align 4096
 .global Core0Local
 Core0Local:
-    .skip 32768
+    .skip 65536
 
 .align 4096
 .global Core1Local
 Core1Local:
-    .skip 32768
+    .skip 65536
 
 /* Per-core 64 x 512-byte 16-byte-aligned FPU/SSE fxsave64 pools (32 KiB each) */
 .align 16
@@ -245,6 +272,25 @@ load_cpu_features_and_gs:
     or  rax, (1 << 16)
     mov cr4, rax
 .Lskip_fsgsbase:
+
+    /* Enable CR4.OSXSAVE (bit 18) + XCR0 (x87 | SSE | AVX) if CPUID.1:ECX.XSAVE[26] == 1 */
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    test ecx, (1 << 26)
+    jz .Lskip_xsave
+    mov rax, cr4
+    or  rax, (1 << 18)
+    mov cr4, rax
+    mov eax, 0x0d
+    xor ecx, ecx
+    cpuid
+    and eax, 7
+    or  eax, 3
+    xor edx, edx
+    xor ecx, ecx
+    xsetbv
+.Lskip_xsave:
     pop rbx
 
     /* Enable IA32_EFER.NXE (bit 11) + SCE (bit 0) */
@@ -313,6 +359,9 @@ EXC_NOERR 31
 isr_exception_common:
     cli
     cld
+    test byte ptr [rsp + 24], 3
+    jnz .Lexc_from_user
+
     mov r12, qword ptr [rsp + 0]        /* vec */
     mov r13, qword ptr [rsp + 8]        /* err */
     mov r14, qword ptr [rsp + 16]       /* rip */
@@ -362,6 +411,48 @@ isr_exception_common:
 .Lhalt_trap:
     hlt
     jmp .Lhalt_trap
+
+.Lexc_from_user:
+    swapgs
+    push r15
+    mov r15, qword ptr gs:[CL_ACTIVE_TCB]
+
+    mov qword ptr [r15 + REG_RAX], rax
+    mov qword ptr [r15 + REG_RBX], rbx
+    mov qword ptr [r15 + REG_RCX], rcx
+    mov qword ptr [r15 + REG_RDX], rdx
+    mov qword ptr [r15 + REG_RSI], rsi
+    mov qword ptr [r15 + REG_RDI], rdi
+    mov qword ptr [r15 + REG_RBP], rbp
+    mov qword ptr [r15 + REG_R8],  r8
+    mov qword ptr [r15 + REG_R9],  r9
+    mov qword ptr [r15 + REG_R10], r10
+    mov qword ptr [r15 + REG_R11], r11
+    mov qword ptr [r15 + REG_R12], r12
+    mov qword ptr [r15 + REG_R13], r13
+    mov qword ptr [r15 + REG_R14], r14
+    pop rax
+    mov qword ptr [r15 + REG_R15], rax
+
+    mov rax, qword ptr [rsp + 16]
+    mov qword ptr [r15 + REG_RIP], rax
+    mov rax, qword ptr [rsp + 32]
+    mov qword ptr [r15 + REG_RFLAGS], rax
+    mov rax, qword ptr [rsp + 40]
+    mov qword ptr [r15 + REG_RSP], rax
+    mov byte ptr  [r15 + TCB_ENTRY_MODE], 0 /* MODE_IRET = 0 */
+
+    mov rcx, qword ptr [rsp + 0]        /* arg4: vec */
+    mov r8,  qword ptr [rsp + 8]        /* arg5: err */
+    mov r9,  cr2                        /* arg6: cr2 */
+
+    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+    and rsp, -16
+
+    rdgsbase rdi                        /* arg1: &CoreLocal */
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    call onUserFault
 
 /* -------------------------------------------------------------------------
  * CORE 0 ENTRY (_start_bsp)
@@ -497,6 +588,33 @@ _start_bsp:
     mov qword ptr [rbx + 72], rax
     mov rax, qword ptr [rdi + 16]
     mov qword ptr [rbx + 80], rax
+    mov rax, qword ptr [rdi + 32]       /* limine_file.string (module_cmdline) */
+    test rax, rax
+    jz .Ldone_mods
+    cmp byte ptr [rax + 0], 'e'
+    jne .Lcheck_initrd
+    cmp byte ptr [rax + 1], 'x'
+    jne .Ldone_mods
+    cmp byte ptr [rax + 2], 'e'
+    jne .Ldone_mods
+    cmp byte ptr [rax + 3], 'c'
+    jne .Ldone_mods
+    mov byte ptr [rbx + 66], 1          /* mod2NoSpawn = 1 ("exec") */
+    jmp .Ldone_mods
+.Lcheck_initrd:
+    cmp byte ptr [rax + 0], 'i'
+    jne .Ldone_mods
+    cmp byte ptr [rax + 1], 'n'
+    jne .Ldone_mods
+    cmp byte ptr [rax + 2], 'i'
+    jne .Ldone_mods
+    cmp byte ptr [rax + 3], 't'
+    jne .Ldone_mods
+    cmp byte ptr [rax + 4], 'r'
+    jne .Ldone_mods
+    cmp byte ptr [rax + 5], 'd'
+    jne .Ldone_mods
+    mov byte ptr [rbx + 66], 2          /* mod2NoSpawn = 2 ("initrd") */
 .Ldone_mods:
 
     /* Wake Core 1 via Limine SMP/MP response & record both APIC IDs */

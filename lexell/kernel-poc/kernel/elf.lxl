@@ -47,6 +47,19 @@ fn readU64LE(b: &[byte], off: int): u64 {
     return lo | (hi << 32)
 }
 
+fn elfErrMsg(code: u32): &str {
+    if code == 1 { return "ELF image shorter than 64-byte Elf64_Ehdr" }
+    if code == 2 { return "invalid ELF64 little-endian magic" }
+    if code == 3 { return "unsupported ELF type or architecture" }
+    if code == 4 { return "unexpected Elf64_Phdr entry size" }
+    if code == 5 { return "ELF program header table truncated" }
+    if code == 6 { return "corrupt PT_LOAD segment bounds" }
+    if code == 7 { return "OOM mapping ELF PT_LOAD segment" }
+    if code == 8 { return "internal page lookup failure" }
+    if code == 9 { return "OOM allocating user stack" }
+    return "ELF load failure"
+}
+
 pub fn loadStaticElf(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
@@ -54,11 +67,49 @@ pub fn loadStaticElf(
     image: &[byte],
     argv0: &str
 ): Result[LoadedElf, &str] {
+    var argvBuf: [512]byte = [0; 512]
+    var argvLens: [8]u16 = [0; 8]
+    let raw = argv0.bytes()
+    let n = if len(raw) > 511 { 511 } else { len(raw) }
+    for i in 0..n {
+        argvBuf[i] = raw[i]
+    }
+    argvLens[0] = u16(n)
+    match loadStaticElfCore(pool, pm, kernelCr3, image, &argvBuf, &argvLens, 1) {
+        Ok(loaded) { return Ok(loaded) }
+        Err(code)  { return Err(elfErrMsg(code)) }
+    }
+}
+
+pub fn loadStaticElfArgv(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    image: &[byte],
+    argvBuf: &[byte],
+    argvLens: &[u16],
+    argc: int
+): Result[LoadedElf, &str] {
+    match loadStaticElfCore(pool, pm, kernelCr3, image, argvBuf, argvLens, argc) {
+        Ok(loaded) { return Ok(loaded) }
+        Err(code)  { return Err(elfErrMsg(code)) }
+    }
+}
+
+fn loadStaticElfCore(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    image: &[byte],
+    argvBuf: &[byte],
+    argvLens: &[u16],
+    argc: int
+): Result[LoadedElf, u32] {
     if len(image) < 64 {
-        return Err("ELF image shorter than 64-byte Elf64_Ehdr")
+        return Err(1)
     }
     if readU32LE(image, 0) != ELF_MAGIC || image[4] != ELFCLASS64 || image[5] != ELFDATA2LSB {
-        return Err("invalid ELF64 little-endian magic")
+        return Err(2)
     }
 
     let eType      = readU16LE(image, 16)
@@ -69,14 +120,17 @@ pub fn loadStaticElf(
     let ePhnum     = readU16LE(image, 56)
 
     if (eType != ET_EXEC && eType != ET_DYN) || eMachine != EM_X86_64 {
-        return Err("unsupported ELF type or architecture")
+        return Err(3)
     }
     if ePhentsize < 56 {
-        return Err("unexpected Elf64_Phdr entry size")
+        return Err(4)
     }
 
     let baseBias: u64 = if eType == ET_DYN && eEntry < PIE_BASE { PIE_BASE } else { 0 }
-    let userCr3 = try vm.newUserPml4(pool, pm, kernelCr3)
+    let userCr3 = match vm.newUserPml4(pool, pm, kernelCr3) {
+        Ok(c)  { c }
+        Err(_) { return Err(7) }
+    }
 
     var highestBrk: u64    = 0
     var phdrUserVaddr: u64 = 0
@@ -84,7 +138,7 @@ pub fn loadStaticElf(
     for i in 0..int(ePhnum) {
         let phOff = int(ePhoff) + i * int(ePhentsize)
         if phOff + 56 > len(image) {
-            return Err("ELF program header table truncated")
+            return Err(5)
         }
 
         let pType = readU32LE(image, phOff + 0)
@@ -96,7 +150,7 @@ pub fn loadStaticElf(
             let pMemsz  = readU64LE(image, phOff + 40)
 
             if pFilesz > pMemsz || int(pOffset + pFilesz) > len(image) {
-                return Err("corrupt PT_LOAD segment bounds")
+                return Err(6)
             }
 
             if ePhoff >= pOffset && (ePhoff + u64(ePhnum) * u64(ePhentsize)) <= (pOffset + pFilesz) {
@@ -114,14 +168,20 @@ pub fn loadStaticElf(
             while pageVa < segEndPage {
                 match vm.lookupUserPage(pm, userCr3, pageVa) {
                     Some(existingPhys) {
-                        let _ = try vm.mapUserPage(pool, pm, userCr3, pageVa, existingPhys, pteFlags | vm.PTE_WRITABLE)
+                        match vm.mapUserPage(pool, pm, userCr3, pageVa, existingPhys, pteFlags | vm.PTE_WRITABLE) {
+                            Ok(_)  {}
+                            Err(_) { return Err(7) }
+                        }
                     }
                     None {
                         let frame = match pool.allocZeroed(pm) {
                             Some(f) { f }
-                            None    { return Err("OOM mapping ELF PT_LOAD segment") }
+                            None    { return Err(7) }
                         }
-                        let _ = try vm.mapUserPage(pool, pm, userCr3, pageVa, frame, pteFlags)
+                        match vm.mapUserPage(pool, pm, userCr3, pageVa, frame, pteFlags) {
+                            Ok(_)  {}
+                            Err(_) { return Err(7) }
+                        }
                     }
                 }
                 pageVa += pmm.PAGE_SIZE
@@ -137,7 +197,7 @@ pub fn loadStaticElf(
 
                 let physPage = match vm.lookupUserPage(pm, userCr3, dstVa & pmm.PAGE_MASK) {
                     Some(p) { p }
-                    None    { return Err("internal page lookup failure") }
+                    None    { return Err(8) }
                 }
                 let dstBytes = pm.sliceMut[byte](physPage, 4096)
                 let srcStart = int(pOffset + copied)
@@ -158,20 +218,25 @@ pub fn loadStaticElf(
     for p in 0..USER_STACK_PAGES {
         let frame = match pool.allocZeroed(pm) {
             Some(f) { f }
-            None    { return Err("OOM allocating user stack") }
+            None    { return Err(9) }
         }
         let va = stackBottom + u64(p) * pmm.PAGE_SIZE
-        let _ = try vm.mapUserPage(pool, pm, userCr3, va, frame, vm.PTE_WRITABLE | vm.PTE_NX)
+        match vm.mapUserPage(pool, pm, userCr3, va, frame, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_)  {}
+            Err(_) { return Err(9) }
+        }
         if p == USER_STACK_PAGES - 1 {
             topPagePhys = frame
         }
     }
 
-    let initialRsp = buildMuslStackTopPage(
+    let initialRsp = buildMuslStackTopPageArgv(
         pm,
         topPagePhys,
         USER_STACK_TOP,
-        argv0,
+        argvBuf,
+        argvLens,
+        argc,
         phdrUserVaddr,
         u64(ePhentsize),
         u64(ePhnum),
@@ -186,11 +251,13 @@ pub fn loadStaticElf(
     })
 }
 
-fn buildMuslStackTopPage(
+fn buildMuslStackTopPageArgv(
     pm: arch.PhysMapper,
     topPagePhys: u64,
     stackTopVa: u64,
-    argv0: &str,
+    argvBuf: &[byte],
+    argvLens: &[u16],
+    argc: int,
     phdrVa: u64,
     phent: u64,
     phnum: u64,
@@ -206,33 +273,54 @@ fn buildMuslStackTopPage(
     }
     let randomVa = pageBaseVa + u64(cursor)
 
-    let rawArg = argv0.bytes()
-    let argLen = if len(rawArg) > 128 { 128 } else { len(rawArg) }
-    cursor -= (argLen + 1)
-    for i in 0..argLen {
-        pageBytes[cursor + i] = rawArg[i]
+    let nArgs = if argc < 0 { 0 } else if argc > 8 { 8 } else { argc }
+    var argVas: [8]u64 = [0; 8]
+    var bufOff = 0
+    for i in 0..nArgs {
+        var alen = int(argvLens[i])
+        if bufOff + alen > len(argvBuf) {
+            alen = len(argvBuf) - bufOff
+        }
+        if alen < 0 {
+            alen = 0
+        }
+        if cursor - (alen + 1) < 256 {
+            alen = 0
+        }
+        cursor -= (alen + 1)
+        for k in 0..alen {
+            pageBytes[cursor + k] = argvBuf[bufOff + k]
+        }
+        pageBytes[cursor + alen] = 0
+        argVas[i] = pageBaseVa + u64(cursor)
+        bufOff += int(argvLens[i])
     }
-    pageBytes[cursor + argLen] = 0
-    let argv0Va = pageBaseVa + u64(cursor)
 
-    cursor = cursor & ~15
+    cursor = cursor & ~7
 
-    let pageWords = pm.sliceMut[u64](topPagePhys, 512)
-    let wIdx      = (cursor >> 3) - 18
-    let finalRsp  = pageBaseVa + u64(wIdx << 3)
+    let totalWords = 17 + nArgs
+    let pageWords  = pm.sliceMut[u64](topPagePhys, 512)
+    var wIdx       = (cursor >> 3) - totalWords
+    if (wIdx & 1) != 0 {
+        wIdx -= 1
+    }
+    let finalRsp   = pageBaseVa + u64(wIdx << 3)
 
-    pageWords[wIdx + 0]  = 1
-    pageWords[wIdx + 1]  = argv0Va
-    pageWords[wIdx + 2]  = 0
-    pageWords[wIdx + 3]  = 0
+    pageWords[wIdx + 0] = u64(nArgs)
+    for i in 0..nArgs {
+        pageWords[wIdx + 1 + i] = argVas[i]
+    }
+    pageWords[wIdx + 1 + nArgs] = 0
+    pageWords[wIdx + 2 + nArgs] = 0
 
-    pageWords[wIdx + 4]  = AT_PAGESZ;  pageWords[wIdx + 5]  = 4096
-    pageWords[wIdx + 6]  = AT_PHDR;    pageWords[wIdx + 7]  = phdrVa
-    pageWords[wIdx + 8]  = AT_PHENT;   pageWords[wIdx + 9]  = phent
-    pageWords[wIdx + 10] = AT_PHNUM;   pageWords[wIdx + 11] = phnum
-    pageWords[wIdx + 12] = AT_ENTRY;   pageWords[wIdx + 13] = entryVa
-    pageWords[wIdx + 14] = AT_RANDOM;  pageWords[wIdx + 15] = randomVa
-    pageWords[wIdx + 16] = AT_NULL;    pageWords[wIdx + 17] = 0
+    let auxBase = wIdx + 3 + nArgs
+    pageWords[auxBase + 0]  = AT_PAGESZ;  pageWords[auxBase + 1]  = 4096
+    pageWords[auxBase + 2]  = AT_PHDR;    pageWords[auxBase + 3]  = phdrVa
+    pageWords[auxBase + 4]  = AT_PHENT;   pageWords[auxBase + 5]  = phent
+    pageWords[auxBase + 6]  = AT_PHNUM;   pageWords[auxBase + 7]  = phnum
+    pageWords[auxBase + 8]  = AT_ENTRY;   pageWords[auxBase + 9]  = entryVa
+    pageWords[auxBase + 10] = AT_RANDOM;  pageWords[auxBase + 11] = randomVa
+    pageWords[auxBase + 12] = AT_NULL;    pageWords[auxBase + 13] = 0
 
     return finalRsp
 }

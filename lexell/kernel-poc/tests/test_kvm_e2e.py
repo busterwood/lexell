@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-6)."""
+"""Automated live QEMU/KVM end-to-end verification suite for LexellKernel (Gates 0-8)."""
 
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 
 KERNEL_POC = Path(__file__).resolve().parent.parent
+REPO_ROOT = KERNEL_POC.parent.parent
+LXLC = Path(os.environ.get("LXLC") or (REPO_ROOT / "lexell" / "compiler" / "out" / "lxlc"))
+LXL_LIB = Path(os.environ.get("LXL_LIB") or (REPO_ROOT / "lexell" / "lib"))
 CC = os.environ.get("CC") or "cc"
 MUSL_GCC = os.environ.get("MUSL_GCC") or "musl-gcc"
 NM = os.environ.get("NM") or "nm"
@@ -28,6 +34,7 @@ REQUIRED_KERNEL_SYMBOLS = [
     "onSyscallTrap",
     "onTimerPreempt",
     "onVirtioBlkIrq",
+    "onUserFault",
     "syscall_entry",
     "isr_apic_timer",
     "isr_virtio_blk",
@@ -279,14 +286,14 @@ def test_gates_2_4_compat_preempt(tmpdir: Path, kbuild: Path) -> None:
             raise RuntimeError(f"Missing marker {marker!r} in compat/preempt log:\n{log}")
 
     tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)$",
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
         log,
         re.MULTILINE,
     )
     if not tel_m:
         raise RuntimeError(f"Missing telemetry line in compat/preempt log:\n{log}")
 
-    ticks, syscalls, preempts, virtio_irqs = (int(x) for x in tel_m.groups())
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
     if preempts <= 0 or virtio_irqs <= 0:
         raise RuntimeError(
             f"Expected preempts > 0 and virtio_irqs > 0, got preempts={preempts}, virtio_irqs={virtio_irqs}\n{log}"
@@ -295,7 +302,210 @@ def test_gates_2_4_compat_preempt(tmpdir: Path, kbuild: Path) -> None:
     for line in log.splitlines():
         if any(tag in line for tag in ("[compat test", "[preempt worker", "[lexell worker", "[core 0] telemetry:")):
             print(f"  {line}")
-    print(f"  PASS Gates 2 & 4: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}")
+    print(f"  PASS Gates 2 & 4: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, live_pages={live_pages}")
+
+
+def test_gate7_process_lifecycle(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 7] Running dynamic process lifecycle (SIGSEGV isolation, demand stack, fork/execve/wait4/kill, 200 forks, 100 mmap/munmap)...")
+    p7_dir = tmpdir / "gate7_lifecycle"
+    iso_root = p7_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase7_test.c"),
+        "-o", str(boot_dir / "phase7_test.elf"),
+    ])
+    run_checked([
+        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
+        "-DTOTAL_BLOCKS_TO_STREAM=2",
+        str(KERNEL_POC / "userspace" / "lexell_ring_worker.c"),
+        "-o", str(boot_dir / "lexell_ring_worker_2blk.elf"),
+    ])
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "exec_target.c"),
+        "-o", str(boot_dir / "exec_target.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase7_test.elf\n"
+        "    module_cmdline: phase7_test\n"
+        "    module_path: boot():/boot/lexell_ring_worker_2blk.elf\n"
+        "    module_cmdline: lexell_ring_worker_2blk\n"
+        "    module_path: boot():/boot/exec_target.elf\n"
+        "    module_cmdline: exec_target\n"
+    )
+
+    disk_path = p7_dir / "disk.raw"
+    disk_path.write_bytes(DISK_LINE * 16384)  # 1 MiB
+
+    iso_path = p7_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=90)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 7 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    if not re.search(r"user fault pid=\d+\s+sig=11\b", log):
+        raise RuntimeError(f"Missing Ring-3 SIGSEGV fault isolation marker in Gate 7 log:\n{log}")
+    if not re.search(r"\[exec_target\]\s+pid=\d+\s+ppid=\d+\s+execve ok!", log):
+        raise RuntimeError(f"Missing [exec_target] execve marker in Gate 7 log:\n{log}")
+    if "[phase7 test @ core 0] ALL GATE 7 CHECKS PASSED (SIGSEGV isolation, demand stack, execve, 200 forks, 100 mmap/munmap)!" not in log:
+        raise RuntimeError(f"Missing ALL GATE 7 CHECKS PASSED marker in Gate 7 log:\n{log}")
+    if "[lexell worker @ core 1] ring complete: blocks=2 bytes=8192 io_syscalls=0 setup_syscalls=1" not in log:
+        raise RuntimeError(f"Missing Core 1 worker completion marker in Gate 7 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 7 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages > 24:
+        raise RuntimeError(
+            f"Gate 7 leaked physical frames! Expected live_pages <= 24 (kernel baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if any(tag in line for tag in (
+            "user fault pid=", "[exec_target]", "[phase7 test", "[lexell worker", "[core 0] telemetry:"
+        )):
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 7: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (<= 24 baseline), elapsed={elapsed_s:.2f}s"
+    )
+
+
+def add_tar_bytes(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) -> None:
+    ti = tarfile.TarInfo(name=arcname)
+    ti.size = len(data)
+    ti.mode = mode
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.mtime = 0
+    tf.addfile(ti, io.BytesIO(data))
+
+
+def test_gate8_shell_vfs_and_native_lexell(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 8] Running static musl mini_sh + POSIX utilities + ustar initramfs + native Lexell Ring-3 ELF64...")
+    g8_dir = tmpdir / "gate8_shell"
+    iso_root = g8_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    bin_dir = g8_dir / "initrd_bins"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "mini_sh.c"),
+        "-o", str(boot_dir / "mini_sh.elf"),
+    ])
+    run_checked([
+        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
+        "-DTOTAL_BLOCKS_TO_STREAM=2",
+        str(KERNEL_POC / "userspace" / "lexell_ring_worker.c"),
+        "-o", str(boot_dir / "lexell_ring_worker_2blk.elf"),
+    ])
+
+    for name, src in (("ls", "u_ls.c"), ("cat", "u_cat.c"), ("wc", "u_wc.c")):
+        run_checked([
+            MUSL_GCC, "-static", "-O2",
+            str(KERNEL_POC / "userspace" / src),
+            "-o", str(bin_dir / name),
+        ])
+
+    run_checked(
+        [
+            str(LXLC),
+            str(KERNEL_POC / "userspace" / "hello_lexell.lxl"),
+            "--native",
+            "-o", str(bin_dir / "hello_lexell"),
+        ],
+        env={"LXL_LIB": str(LXL_LIB)},
+    )
+
+    initrd_path = boot_dir / "initrd.tar"
+    motd_bytes = b"Welcome to LexellKernel 0.1.0 (shared-nothing, 0 locks, 2 x 16 KiB stacks)\n"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "etc/motd", motd_bytes, 0o644)
+        for name in ("ls", "cat", "wc", "hello_lexell"):
+            add_tar_bytes(tf, f"bin/{name}", (bin_dir / name).read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/mini_sh.elf\n"
+        "    module_cmdline: mini_sh\n"
+        "    module_path: boot():/boot/lexell_ring_worker_2blk.elf\n"
+        "    module_cmdline: lexell_ring_worker_2blk\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_path = g8_dir / "disk.raw"
+    disk_path.write_bytes(DISK_LINE * 16384)  # 1 MiB
+
+    iso_path = g8_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=90)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 8 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[core 0] mounted ustar initramfs",
+        "Welcome to LexellKernel 0.1.0",
+        "[hello_lexell @ core 0] native Lexell ELF64 running in Ring 3 on LexellKernel! fib(20)=6765 sum=4950",
+        "[mini_sh @ core 0] ALL GATE 8 SHELL + PIPELINE + NATIVE LEXELL CHECKS PASSED!",
+        "[lexell worker @ core 1] ring complete: blocks=2 bytes=8192 io_syscalls=0 setup_syscalls=1",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 8 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 8 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages > 24:
+        raise RuntimeError(
+            f"Gate 8 leaked physical frames! Expected live_pages <= 24 (kernel baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 8: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (<= 24 baseline), elapsed={elapsed_s:.2f}s"
+    )
 
 
 def main() -> int:
@@ -306,11 +516,13 @@ def main() -> int:
         kbuild = test_kernel_invariants(tmpdir)
         test_gates_3_5_6_streaming(tmpdir, kbuild)
         test_gates_2_4_compat_preempt(tmpdir, kbuild)
+        test_gate7_process_lifecycle(tmpdir, kbuild)
+        test_gate8_shell_vfs_and_native_lexell(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-6) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-8) PASSED!")
     return 0
 
 

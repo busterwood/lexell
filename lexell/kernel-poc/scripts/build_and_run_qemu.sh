@@ -99,6 +99,7 @@ REQ_SYMS=(
     onSyscallTrap
     onTimerPreempt
     onVirtioBlkIrq
+    onUserFault
     syscall_entry
     isr_apic_timer
     isr_virtio_blk
