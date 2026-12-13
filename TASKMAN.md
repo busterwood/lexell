@@ -7,7 +7,7 @@ Taskman takes the familiar visual clarity of Windows 11 Task Manager and rethink
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/taskman/taskman-overview-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/taskman/taskman-overview-light.png">
-  <img alt="Taskman Overview default tab showing 6 live sparkline cards, Top 10 rolling 30s consumers, and the universal 5-graph 30s drawer" src="lexell/docs/taskman/taskman-overview-dark.png">
+  <img alt="Taskman Overview default tab showing 6 live sparkline cards, Top 20 rolling 30s consumers, and the universal 5-graph 30s drawer" src="lexell/docs/taskman/taskman-overview-dark.png">
 </picture>
 
 ## Why it's different
