@@ -1671,6 +1671,85 @@ def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate18_zero_copy_grant_ipc(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 18] Running Phase B Milestone B3 (Zero-Copy Arena Page Transfer IPC: SHARE_RO + MOVE)...")
+    g18_dir = tmpdir / "gate18_grant"
+    iso_root = g18_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "grant_consumer.c"),
+        "-o", str(boot_dir / "grant_consumer.elf"),
+    ])
+    run_checked([
+        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
+        str(KERNEL_POC / "userspace" / "grant_producer.c"),
+        "-o", str(boot_dir / "grant_producer.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/grant_consumer.elf\n"
+        "    module_cmdline: grant_consumer\n"
+        "    module_path: boot():/boot/grant_producer.elf\n"
+        "    module_cmdline: grant_producer\n"
+    )
+
+    disk = g18_dir / "disk.raw"
+    blocks = bytearray(1024 * 1024)
+    for b in range(24):
+        base = b * 4096
+        for i in range(4096):
+            blocks[base + i] = (b * 37 + i * 13 + 7) & 0xff
+    disk.write_bytes(bytes(blocks))
+
+    iso_path = g18_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk, timeout=60)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 18 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = (
+        "[grant_producer @ core 1] PASS: share_ro=65536 move=32768 io_syscalls=0 setup_syscalls=1",
+        "sig=11 vec=14",
+        "cr2=0x0000610000000000",
+        "[grant_consumer @ core 0] PASS: share_ro_sigsegv=1 move_rw=1 zero_copy=1",
+        "PHASE_B3_GATE18_PASS",
+        "[core 0] process exited cleanly with status 0",
+    )
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 18 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 18 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 18 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 18 (Grant IPC): QEMU exit=33, ticks={ticks}, syscalls={syscalls}, "
+        f"preempts={preempts}, virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -1690,11 +1769,12 @@ def main() -> int:
         test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
         test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
         test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
+        test_gate18_zero_copy_grant_ipc(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-17) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-18) PASSED!")
     return 0
 
 

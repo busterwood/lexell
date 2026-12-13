@@ -9,21 +9,27 @@ import "./wlm"
 pub const SYS_LEXELL_SETUP_RINGS: u64 = 450
 pub const SYS_LEXELL_PARK: u64        = 451
 
-pub const USER_RING_VADDR: u64  = 0x0000_6000_0000_0000
-pub const USER_ARENA_VADDR: u64 = 0x0000_6000_0020_0000
-pub const ARENA_PAGES: int      = 512
-pub const ARENA_BYTES: u32      = 2 * 1024 * 1024
+pub const USER_RING_VADDR: u64     = 0x0000_6000_0000_0000
+pub const USER_ARENA_VADDR: u64    = 0x0000_6000_0020_0000
+pub const USER_GRANT_RX_VADDR: u64 = 0x0000_6100_0000_0000
+pub const ARENA_PAGES: int         = 512
+pub const ARENA_BYTES: u32         = 2 * 1024 * 1024
+pub const MAX_GRANT_PAGES: u32     = 64
 
 pub const SQ_RING_SIZE = 64
 pub const SQ_RING_MASK = 63
 pub const CQ_RING_SIZE = 256
 pub const CQ_RING_MASK = 255
 
-pub const LXL_OP_BLK_READ_4K: u32  = 1
-pub const LXL_OP_BLK_WRITE_4K: u32 = 2
-pub const LXL_OP_PIPE_WRITE: u32   = 3
-pub const LXL_OP_PIPE_CLOSE: u32   = 4
+pub const LXL_OP_BLK_READ_4K: u32   = 1
+pub const LXL_OP_BLK_WRITE_4K: u32  = 2
+pub const LXL_OP_PIPE_WRITE: u32    = 3
+pub const LXL_OP_PIPE_CLOSE: u32    = 4
 pub const LXL_OP_VERIFY_CRC32C: u32 = 5
+pub const LXL_OP_GRANT_PAGES: u32   = 6
+
+pub const GRANT_MODE_SHARE_RO: u32  = 0
+pub const GRANT_MODE_MOVE: u32      = 1
 
 pub const SQE_F_IO_LINK: u32       = 1 << 0
 pub const SQE_F_PASS_LEN: u32      = 1 << 1
@@ -71,6 +77,7 @@ pub type AttachedNativeRing = value record {
     pub sqPhys: u64
     pub cqPhys: u64
     pub arenaPhysBase: u64
+    pub ownerCr3: u64
 }
 
 pub fn crc32cBytes(data: &[byte]): u32 {
@@ -139,7 +146,8 @@ pub fn setupRingsForTask(
         ctrlPhys: ctrlPhys,
         sqPhys: sqPhys,
         cqPhys: cqPhys,
-        arenaPhysBase: arenaBase
+        arenaPhysBase: arenaBase,
+        ownerCr3: userCr3
     })
 }
 
@@ -302,6 +310,60 @@ pub fn drainNativeSq(
                 head = head +% 1
             } else {
                 break
+            }
+        } else if e.opcode == LXL_OP_GRANT_PAGES {
+            let mode = u32((e.sectorOrArg >> 32) & 0xffff_ffff)
+            let grantSeq = u32(e.sectorOrArg & 0xffff_ffff)
+            let pageCount = e.byteLen >> 12
+            let validGrant = (e.arenaOffset & 0xfff) == 0 &&
+                (e.byteLen & 0xfff) == 0 &&
+                pageCount >= 1 && pageCount <= MAX_GRANT_PAGES &&
+                (u64(e.arenaOffset) + u64(e.byteLen)) <= u64(ARENA_BYTES) &&
+                mode <= GRANT_MODE_MOVE &&
+                nr.ownerCr3 != 0
+            if !validGrant {
+                if postNativeCq(nr, pm, e.coroPtr, -22) {
+                    wakeOwner = true
+                }
+                head = head +% 1
+                if isLinked {
+                    nr.abortChain = true
+                } else {
+                    nr.lastChainLen = 0
+                }
+            } else if !txPeer.canPush() {
+                break
+            } else {
+                let physBase = nr.arenaPhysBase + u64(e.arenaOffset)
+                for p in 0..int(pageCount) {
+                    let va = USER_ARENA_VADDR + u64(e.arenaOffset) + u64(p) * pmm.PAGE_SIZE
+                    let phys = physBase + u64(p) * pmm.PAGE_SIZE
+                    if mode == GRANT_MODE_SHARE_RO {
+                        let _ = vm.setUserPageFlags(pm, nr.ownerCr3, va, phys, vm.PTE_NX)
+                    } else {
+                        let _ = vm.detachUserPage(pm, nr.ownerCr3, va)
+                    }
+                }
+                if arch.readCr3() == nr.ownerCr3 {
+                    arch.writeCr3(nr.ownerCr3)
+                }
+                let cmd = ring.GrantPagesCmd{
+                    physBase: physBase,
+                    pageCount: pageCount,
+                    mode: mode,
+                    grantSeq: grantSeq,
+                    arenaOffset: e.arenaOffset,
+                    coroPtr: e.coroPtr,
+                    senderCore: 1,
+                    ownerTcbIdx: nr.ownerTcbIdx
+                }
+                let _ = txPeer.tryPush(ring.KernelMsg.grantPages(1, cmd, effEnclave))
+                head = head +% 1
+                if isLinked {
+                    nr.lastChainLen = e.byteLen
+                } else {
+                    nr.lastChainLen = 0
+                }
             }
         } else {
             if postNativeCq(nr, pm, e.coroPtr, -38) {
