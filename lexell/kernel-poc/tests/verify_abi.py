@@ -31,6 +31,7 @@ import "./lexring"
 import "./virtio_blk"
 import "./wlm"
 import "./ffdc"
+import "./vfio"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -48,13 +49,16 @@ pub fn bspMain(
     m: &pmm.FramePool,
     n: &wlm.EnclaveTag,
     o: &ffdc.FfdcRecord,
-    p: &ffdc.FfdcRing
+    p: &ffdc.FfdcRing,
+    q: &vfio.VfioDeviceInfo,
+    r: &vfio.VfioFaultInfo
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
-        u64(n.qosClass) + o.tick + u64(p.writeSeq)
+        u64(n.qosClass) + o.tick + u64(p.writeSeq) +
+        q.bar0Va + r.faultCount
 }
 """
 
@@ -189,6 +193,7 @@ ABI_SPECS = [
         "f_hotswapCount": 232,
         "f_hotswapMappedPages": 236,
         "f_nvmeIrqs": 240,
+        "f_vfioIrqPending": 254,
     }),
     ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
         "f_sqTail": 0,
@@ -226,6 +231,32 @@ ABI_SPECS = [
     ("VirtqDesc", "virtio_blk_VirtqDesc", 16, None, {}),
     ("VirtqUsedElem", "virtio_blk_VirtqUsedElem", 8, None, {}),
     ("VirtioBlkReqHdr", "virtio_blk_VirtioBlkReqHdr", 16, None, {}),
+    ("VfioDeviceInfo", "vfio_VfioDeviceInfo", 64, None, {
+        "f_bar0Va": 0,
+        "f_bar0Size": 8,
+        "f_dmaVa": 16,
+        "f_dmaIova": 24,
+        "f_dmaSize": 32,
+        "f_handle": 36,
+        "f_bdf": 40,
+        "f_vendorId": 42,
+        "f_deviceId": 44,
+        "f_generation": 46,
+        "f_classCode": 48,
+        "f_hasMsix": 52,
+        "f_hasFlr": 53,
+        "f_domainId": 54,
+        "f_bar0Mapped": 56,
+    }),
+    ("VfioFaultInfo", "vfio_VfioFaultInfo", 32, None, {
+        "f_faultCount": 0,
+        "f_lastFaultAddr": 8,
+        "f_irqCount": 16,
+        "f_flrCount": 24,
+        "f_lastFaultSid": 28,
+        "f_lastFaultReason": 30,
+        "f_iommuEnabled": 31,
+    }),
 ]
 
 
@@ -252,7 +283,7 @@ def verify_assembly_constants() -> None:
         "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192,
         "CL_HOTSWAP_SYSCALL_RIP": 200, "CL_HOTSWAP_TIMER_RIP": 208,
         "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
-        "CL_NVME_IRQS": 240,
+        "CL_NVME_IRQS": 240, "CL_VFIO_IRQ_PENDING": 254,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,

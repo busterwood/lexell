@@ -6,6 +6,8 @@ import "./ring"
 import "./virtio_blk"
 import "./wlm"
 import "./net"
+import "./iommu"
+import "./vfio"
 
 pub const SYS_LEXELL_SETUP_RINGS: u64 = 450
 pub const SYS_LEXELL_PARK: u64        = 451
@@ -36,6 +38,7 @@ pub const GRANT_MODE_MOVE: u32      = 1
 
 pub const SQE_F_IO_LINK: u32       = 1 << 0
 pub const SQE_F_PASS_LEN: u32      = 1 << 1
+pub const LXL_CQE_F_IRQ: u32       = 1 << 0
 pub const EBADMSG_ERR: i32         = -74
 
 pub type RingCtrlPage = extern value record {
@@ -87,6 +90,14 @@ pub type AttachedNativeRing = value record {
     pub cqPhys: u64
     pub arenaPhysBase: u64
     pub ownerCr3: u64
+    pub deferGrantMove: bool
+    pub pendingMoveActive: bool
+    pub pendingMovePages: u32
+    pub pendingMoveOffset: u32
+    pub pendingMoveSeq: u32
+    pub pendingMoveEnclave: wlm.EnclaveTag
+    pub pendingMovePhys: u64
+    pub pendingMoveCoro: u64
 }
 
 pub fn (nr: mut &AttachedNativeRing) reset() {
@@ -101,6 +112,8 @@ pub fn (nr: mut &AttachedNativeRing) reset() {
     nr.netRecvOffset = 0
     nr.netRecvMaxLen = 0
     nr.netRecvCoroPtr = 0
+    nr.deferGrantMove = false
+    nr.pendingMoveActive = false
 }
 
 pub fn crc32cBytes(data: &[byte]): u32 {
@@ -150,6 +163,9 @@ pub fn setupRingsForTask(
     ctrl[0].defaultPipeHandle = defaultPipeHandle
 
     let rwNx = vm.PTE_WRITABLE | vm.PTE_NX
+    let _u0 = vm.unmapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x0000)
+    let _u1 = vm.unmapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x1000)
+    let _u2 = vm.unmapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x2000)
     let _m0 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x0000, ctrlPhys, rwNx)
     let _m1 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x1000, sqPhys,   rwNx)
     let _m2 = try vm.mapUserPage(pool, pm, userCr3, USER_RING_VADDR + 0x2000, cqPhys,   rwNx)
@@ -157,6 +173,7 @@ pub fn setupRingsForTask(
     for p in 0..ARENA_PAGES {
         let va   = USER_ARENA_VADDR + u64(p) * pmm.PAGE_SIZE
         let phys = arenaBase + u64(p) * pmm.PAGE_SIZE
+        let _u3 = vm.unmapUserPage(pool, pm, userCr3, va)
         let _m3 = try vm.mapUserPage(pool, pm, userCr3, va, phys, rwNx)
     }
 
@@ -176,7 +193,15 @@ pub fn setupRingsForTask(
         sqPhys: sqPhys,
         cqPhys: cqPhys,
         arenaPhysBase: arenaBase,
-        ownerCr3: userCr3
+        ownerCr3: userCr3,
+        deferGrantMove: false,
+        pendingMoveActive: false,
+        pendingMovePages: 0,
+        pendingMoveOffset: 0,
+        pendingMoveSeq: 0,
+        pendingMoveEnclave: wlm.EnclaveTag.defaultInteractive(),
+        pendingMovePhys: 0,
+        pendingMoveCoro: 0
     })
 }
 
@@ -223,7 +248,7 @@ pub fn pollPendingNetRecv(
     return postNativeCq(nr, pm, coroPtr, got)
 }
 
-pub fn drainNativeSq(
+fn drainNativeSqInner(
     nr: mut &AttachedNativeRing,
     vq: mut &virtio_blk.CoreBlkQueue,
     txPeer: mut &ring.SpscRing,
@@ -421,6 +446,22 @@ pub fn drainNativeSq(
                 if arch.readCr3() == nr.ownerCr3 {
                     arch.writeCr3(nr.ownerCr3)
                 }
+                if mode == GRANT_MODE_MOVE && nr.deferGrantMove {
+                    nr.pendingMoveActive  = true
+                    nr.pendingMovePages   = pageCount
+                    nr.pendingMoveOffset  = e.arenaOffset
+                    nr.pendingMoveSeq     = grantSeq
+                    nr.pendingMoveEnclave = effEnclave
+                    nr.pendingMovePhys    = physBase
+                    nr.pendingMoveCoro    = e.coroPtr
+                    head = head +% 1
+                    if isLinked {
+                        nr.lastChainLen = e.byteLen
+                    } else {
+                        nr.lastChainLen = 0
+                    }
+                    break
+                }
                 let cmd = ring.GrantPagesCmd{
                     physBase: physBase,
                     pageCount: pageCount,
@@ -561,11 +602,67 @@ pub fn drainNativeSq(
     return wakeOwner
 }
 
-pub fn postNativeCq(
+pub fn drainNativeSq(
+    nr: mut &AttachedNativeRing,
+    vq: mut &virtio_blk.CoreBlkQueue,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    ownerEnclave: wlm.EnclaveTag,
+    coreNet: mut &net.CoreNet,
+    fdSockMap: &[byte]
+): bool {
+    nr.deferGrantMove    = false
+    nr.pendingMoveActive = false
+    return drainNativeSqInner(nr, vq, txPeer, pm, ownerEnclave, coreNet, fdSockMap)
+}
+
+pub fn drainNativeSqWithIommu(
+    nr: mut &AttachedNativeRing,
+    vq: mut &virtio_blk.CoreBlkQueue,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    ownerEnclave: wlm.EnclaveTag,
+    coreNet: mut &net.CoreNet,
+    fdSockMap: &[byte],
+    iom: mut &iommu.CoreIommu,
+    vf: mut &vfio.CoreVfio
+): bool {
+    var wake = false
+    nr.deferGrantMove    = true
+    nr.pendingMoveActive = false
+    while true {
+        if drainNativeSqInner(nr, vq, txPeer, pm, ownerEnclave, coreNet, fdSockMap) {
+            wake = true
+        }
+        if !nr.pendingMoveActive {
+            break
+        }
+        for p in 0..int(nr.pendingMovePages) {
+            vfio.revokeDmaFrameIfOwned(vf, iom, pm, nr.ownerTcbIdx, nr.pendingMovePhys + u64(p) * pmm.PAGE_SIZE)
+        }
+        let cmd = ring.GrantPagesCmd{
+            physBase: nr.pendingMovePhys,
+            pageCount: nr.pendingMovePages,
+            mode: GRANT_MODE_MOVE,
+            grantSeq: nr.pendingMoveSeq,
+            arenaOffset: nr.pendingMoveOffset,
+            coroPtr: nr.pendingMoveCoro,
+            senderCore: 1,
+            ownerTcbIdx: nr.ownerTcbIdx
+        }
+        let _ = txPeer.tryPush(ring.KernelMsg.grantPages(1, cmd, nr.pendingMoveEnclave))
+        nr.pendingMoveActive = false
+    }
+    nr.deferGrantMove = false
+    return wake
+}
+
+pub fn postNativeCqWithFlags(
     nr: &AttachedNativeRing,
     pm: arch.PhysMapper,
     coroPtr: u64,
-    res: i32
+    res: i32,
+    flags: u32
 ): bool {
     if !nr.active {
         return false
@@ -577,7 +674,7 @@ pub fn postNativeCq(
     cq[int(tail) & CQ_RING_MASK] = CqEntry{
         coroPtr: coroPtr,
         result: res,
-        flags: 0
+        flags: flags
     }
     arch.storeReleaseU32(mut &ctrl[0].cqTail, tail +% 1)
 
@@ -587,4 +684,13 @@ pub fn postNativeCq(
         return true
     }
     return false
+}
+
+pub fn postNativeCq(
+    nr: &AttachedNativeRing,
+    pm: arch.PhysMapper,
+    coroPtr: u64,
+    res: i32
+): bool {
+    return postNativeCqWithFlags(nr, pm, coroPtr, res, 0)
 }

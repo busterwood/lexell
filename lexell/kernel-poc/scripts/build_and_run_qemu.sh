@@ -113,6 +113,7 @@ REQ_SYMS=(
     isr_apic_timer
     isr_virtio_blk
     isr_nvme_irq
+    isr_vfio_irq
     lxl_resume_tcb
     rt_kernel_panic
 )

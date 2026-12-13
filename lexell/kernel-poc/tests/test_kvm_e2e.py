@@ -44,6 +44,7 @@ REQUIRED_KERNEL_SYMBOLS = [
     "isr_apic_timer",
     "isr_virtio_blk",
     "isr_nvme_irq",
+    "isr_vfio_irq",
     "lxl_resume_tcb",
     "lxl_recover_to_scheduler",
     "lxl_do_hotswap",
@@ -3305,6 +3306,94 @@ def test_gate26_driver_m1(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate27_driver_m2(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 27] Testing Driver M2 (Intel VT-d DMA fencing + LexVFIO Ring-3 NVMe + FLR/crash recovery)...")
+    g27_dir = tmpdir / "gate27_driver_m2"
+    iso_root = g27_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "driver_m2_vfio_test.c"),
+        "-o", str(boot_dir / "driver_m2_vfio_test.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/driver_m2_vfio_test.elf\n"
+        "    module_cmdline: driver_m2_vfio_test\n"
+    )
+
+    disk_img = g27_dir / "disk.raw"
+    disk_img.write_bytes(b"\0" * (1024 * 1024))
+    nvme0_img = g27_dir / "nvme0.img"
+    nvme0_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+    nvme1_img = g27_dir / "nvme1.img"
+    nvme1_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+    iso_path = g27_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        disk_img,
+        timeout=60,
+        smp=2,
+        extra_args=[
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "intel-iommu,intremap=on",
+            "-drive", f"file={nvme0_img},if=none,id=nv0,format=raw",
+            "-device", "nvme,drive=nv0,serial=RING0NVME",
+            "-drive", f"file={nvme1_img},if=none,id=nv1,format=raw",
+            "-device", "nvme,drive=nv1,serial=VFIO0001",
+        ],
+    )
+    elapsed = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 27 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] iommu: vt-d enabled (",
+        "[core 0] virtio-blk-pci dual MSI-X queues online",
+        "[core 0] nvme-pci online (",
+        "owner=ring0",
+        "owner=free",
+        "Ring-3 NVMe Identify verified SN='VFIO0001",
+        "VT-d blocked rogue DMA:",
+        "DRIVER_M2_GATE27_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 27 log:\n{log}")
+
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate 27 log:\n{log}")
+    ticks, syscalls, preempts, virqs, live_pages = (int(x) for x in tel.groups())
+    # 22 baseline + 6 NVMe0 + 2 VT-d Root/Bus0Ctx + up to 8 MMIO PT frames (0 leaked VFIO/SLPT/DMA frames)
+    if live_pages < 30 or live_pages > 38:
+        raise RuntimeError(
+            f"Gate 27 unexpected live_pages={live_pages} (expected 30..38 with 0 leaked frames)\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 27 (Driver M2 VT-d + LexVFIO): Ring-3 NVMe Identify, rogue DMA fault, "
+        f"SIGSEGV/FLR/respawn verified, live_pages={live_pages}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -3333,11 +3422,12 @@ def main() -> int:
         test_gate24_phase19(tmpdir, kbuild)
         test_gate25_phase20(tmpdir, kbuild)
         test_gate26_driver_m1(tmpdir, kbuild)
+        test_gate27_driver_m2(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-26) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-27) PASSED!")
     return 0
 
 
