@@ -240,3 +240,33 @@ Before compiling `lib/*.lxl` and `kernel/*.lxl`, inspect the Lexell compiler (`c
 1. **Run native Lexell ELF64 binaries (`lxlc --native`) directly in Ring 3 on LexellKernel**, including a native Lexell zero-syscall ring worker.
 2. **Static call-graph cycle & stack-frame depth verifier (`< 12 KiB`)** in `lexell/compiler/bare.lxl` enforcing the 16 KiB per-core stack budget (`COMPILER_KERNEL_SPEC.md` §2.4).
 3. **Direct native `--kernel` object emission** in `lexell/compiler/x64gen.lxl` (GPR-only, `-mno-red-zone`, `-mcmodel=kernel`) to eliminate the `gcc` step for kernel builds.
+
+---
+
+## Extended Roadmap: Linux ABI Expansion & Mainframe Reliability (`docs/MAINFRAME_ARCHITECTURE.md`)
+
+### Phase 12 (DONE — Gate 13): Dynamic ELF64 (`PT_INTERP`), File-Backed `mmap`, & Host Linux Binaries
+- `CoreLocal` expanded to 128 KiB/core (`FdTable[32]`, `CoreVfs[160]`, 2-pass POSIX ustar symlinks).
+- `PT_INTERP` dynamic loader (`INTERP_BASE = 0x7e00_0000_0000`, `AT_BASE`, `AT_PHDR`, `AT_ENTRY`, `AT_UID..AT_SECURE`) + file-backed `mmap` + `MAP_FIXED` zeroing + ~18 Linux startup/FS syscalls (`statx`, `fsync`/`fdatasync`, `fcntl` locking, `sched_getaffinity`, `prctl`, `gettimeofday`, `sysinfo`, `/dev/urandom`, etc.).
+- **Gate 13 verified:** Dynamic `musl` `.so` + `dlopen`, unmodified host `/usr/bin/lua` (`glibc`), and unmodified host `/usr/bin/sqlite3` (`glibc`) writing persistent `/mnt/gate13.db` (`e2fsck -fn` rc=0, `live_pages == 24`).
+
+### Phase 13 (IN PROGRESS — Gate 14): Event Multiplexing (`poll`/`select`/`epoll`/`eventfd2`), `O_NONBLOCK`, & User Signals (`rt_sigreturn`)
+- Lock-free stackless `poll`/`ppoll`/`select`/`pselect6`/`epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`/`eventfd2`, real `O_NONBLOCK` (`-EAGAIN`), `WNOHANG`, and full Ring-3 signal delivery (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `setitimer`/`alarm`, `SIGINT`/`SIGUSR1`/`SIGUSR2`/`SIGPIPE`/`SIGCHLD`/`SIGALRM`).
+
+### Phase A (IMMEDIATE — Gate 15): Mainframe Structural Hooks, FRR & FFDC (`docs/MAINFRAME_ARCHITECTURE.md` §4)
+Execute immediately alongside Linux ABI / shell work so every syscall written onward is mainframe-compliant:
+1. **Task A1 (`EnclaveTag` Propagation):** Add 4-byte `EnclaveTag` (`kernel/wlm.lxl`: `QOS_CRITICAL_SYS`, `QOS_LATENCY_SLA`, `QOS_INTERACTIVE`, `QOS_BATCH_BG`, `flags`, `deadlineTicks`) to `Tcb`, `KernelMsg` (keeping 64 B exact), `SqEntry` (keeping 64 B exact), and `IoWaiter`. Propagate across `fork`/`clone`/`execve`/SPSC/VirtIO.
+2. **Task A2 (FRR & FFDC Crash Ring):** Add `kernel/ffdc.lxl` (`FfdcRing` 16 entries inline in `CoreLocal`), `lxl_recover_to_scheduler` in `boot/trap.S` (unwinding the abandoned single 16 KiB stack via `RSP = core.kernelRsp`), `onKernelSoftTrap` routing `rt_kernel_panic` in task context (`activeIdx != 0xff && !inRecovery`) to capture an `FfdcRecord`, bump `tcbs[idx].generation`, close FDs/pipes cleanly, reclaim exclusive user pages, and recover into `scheduleNextFromRecovery` without halting the core. Expose `/proc/ffdc` in VFS.
+3. **Task A3 (Hot-Swap & Capability Guardrails):** Add `schemaVersion: u32` (`CORE_SCHEMA_V1 = 1`) at a verified header offset in `CoreLocal`, enforce zero raw function pointers in kernel state structs, generational handle discipline, and 0 `LOCK` instructions.
+
+*Verification Gate 15:* Trigger a deliberate kernel soft-trap (bounds error / `panic("test frr")`) inside a diagnostic syscall from a child process while a parent shell / sibling task is running on Core 0 -> verify `[FFDC]` capture, child termination + parent `wait4` wake, surviving parent reads `/proc/ffdc` cleanly, and `live_pages` returns to exact baseline.
+
+### Phase 14 (Gate 16): Outbound Networking (`connect`, UDP, `127.0.0.1`, `AF_UNIX`), Persistent `ext2` Subdirectories, & Interactive Workstation
+- Outbound TCP `connect()`, UDP, loopback `127.0.0.1`, `AF_UNIX` `socketpair`, `getsockname`/`getpeername`/`sendmsg`/`recvmsg`, TCP retransmission timer, persistent `ext2` nested `mkdir`/`rmdir`, and upgraded interactive shell shipping `/bin/lxlc`, `/usr/bin/lua`, `/usr/bin/sqlite3`, and `/proc/ffdc`.
+
+### Phase B (POST-SHELL / FOLLOW-UP — Milestones B1–B4, `docs/MAINFRAME_ARCHITECTURE.md` §5)
+1. **Milestone B1 (Active Goal-Oriented WLM Scheduler & DMA Headroom):** Tiered lock-free per-core run rings (`critAndSlaRing`, `interactiveRing`, `batchRing`), 8 reserved VirtIO DMA slots for SLA/Interactive work (`popcount(inFlightMask) < 24` cap for `QOS_BATCH_BG`), and `SYS_LEXELL_SET_ENCLAVE (452)` (`wlm-run`).
+2. **Milestone B2 (Chained SQ Channel Programs — `LXL_SQE_CHAIN`):** `SQE_F_IO_LINK` / `SQE_F_PASS_LEN` chained command execution inside MSI-X handlers + pure-GPR hardware `LXL_OP_VERIFY_CRC32C` (`crc32q`, 0 XMM).
+3. **Milestone B3 (Zero-Copy Arena Page Transfer IPC — `LXL_OP_GRANT_PAGES`):** `MOVE` / `SHARE_RO` capability physical frame handoff across cores with zero byte copies.
+4. **Milestone B4 (Tandem Shadow Process Pairs & Per-Core Live Kernel Hot-Swap):** `ENCLAVE_F_SHADOW_PAIR` deterministic `CqEntry` teeing across cores, and `SYS_LEXELL_KEXEC_CORE` top-of-loop quiesced per-core `kernel_v2.elf` hot-swap validating `CORE_SCHEMA_V1` with zero dropped tasks or connections.
+5. **Phase 11 Compiler Hardening Completion:** Static `< 12 KiB` stack-depth/recursion verifier in `lexell/compiler/bare.lxl` and native `--kernel` ELF64 emission in `lexell/compiler/x64gen.lxl`.

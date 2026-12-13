@@ -1179,6 +1179,150 @@ def test_gate13_dynamic_elf_and_host_apps(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate14_epoll_nonblock_signals(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 14] Running O_NONBLOCK + poll/select/epoll/eventfd2 + virtio-net epoll TCP + Ring-3 signals/rt_sigreturn...")
+    g14_dir = tmpdir / "gate14_epoll_signals"
+    iso_root = g14_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "phase13_test.c"),
+        "-o", str(boot_dir / "phase13_test.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/phase13_test.elf\n"
+        "    module_cmdline: phase13_test\n"
+    )
+
+    disk_path = g14_dir / "disk.raw"
+    disk_path.write_bytes(b"\0" * (1024 * 1024))
+
+    iso_path = g14_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        host_port = probe.getsockname()[1]
+
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={disk_path},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{host_port}-:8081",
+        "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines: list[str] = []
+    listening_ev = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.replace("\r", "")
+            log_lines.append(clean)
+            if "[phase13 @ core 0] epoll TCP server listening on 0.0.0.0:8081" in clean:
+                listening_ev.set()
+
+    reader_thr = threading.Thread(target=reader, daemon=True)
+    reader_thr.start()
+
+    resp = ""
+    try:
+        if not listening_ev.wait(timeout=30.0):
+            raise RuntimeError(
+                "Timed out waiting for Gate 14 epoll TCP server listening banner on serial!\n"
+                + "".join(log_lines)
+            )
+
+        with socket.create_connection(("127.0.0.1", host_port), timeout=10.0) as s:
+            s.settimeout(10.0)
+            s.sendall(b"GET /epoll HTTP/1.1\r\nHost: lexell\r\n\r\n")
+            resp = recv_http_response(s)
+
+        if "HTTP/1.1 200 OK" not in resp or "EPOLL_NET_OK" not in resp:
+            rc_err = proc.wait(timeout=10)
+            reader_thr.join(timeout=2.0)
+            raise RuntimeError(
+                f"Gate 14 /epoll response mismatch (rc={rc_err}):\n{resp!r}\nLog:\n{''.join(log_lines)}"
+            )
+
+        rc = proc.wait(timeout=30)
+        reader_thr.join(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            reader_thr.join(timeout=2.0)
+
+    elapsed_s = time.monotonic() - t_start
+    log = "".join(log_lines)
+    if rc != 33:
+        raise RuntimeError(f"Gate 14 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[core 0] virtio-net-pci online (ip=10.0.2.15)",
+        "[phase13 @ core 0] PASS: O_NONBLOCK pipe + poll + select",
+        "[phase13 @ core 0] PASS: eventfd2 + epoll_create1/ctl/wait (12-byte packed events + u64 cookies)",
+        "[phase13 @ core 0] PASS: live virtio-net epoll_wait TCP server served GET /epoll",
+        "[phase13 @ core 0] PASS: Ring-3 signals (SA_SIGINFO, rt_sigreturn, sigprocmask, setitimer/SIGALRM, SIGCHLD, SIGPIPE)",
+        "PHASE13_GATE14_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 14 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 14 log:\n{log}")
+
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 58:
+        raise RuntimeError(
+            f"Gate 14 leaked physical frames! Expected live_pages == 58 (virtio-net baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [host TCP 127.0.0.1:{host_port}] GET /epoll response:\n{resp.rstrip()}")
+    print(
+        f"  PASS Gate 14: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 58 baseline), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -1194,11 +1338,12 @@ def main() -> int:
         test_gate11_4core_pthreads_futex(tmpdir, kbuild)
         test_gate12_virtio_net_http(tmpdir, kbuild)
         test_gate13_dynamic_elf_and_host_apps(tmpdir, kbuild)
+        test_gate14_epoll_nonblock_signals(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-13) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-14) PASSED!")
     return 0
 
 
