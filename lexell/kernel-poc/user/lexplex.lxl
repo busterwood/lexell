@@ -24,6 +24,7 @@ extern "c" fn cIoctl(fd: i32, req: int, arg: mut &[byte]): i32 as "ioctl"
 extern "c" fn cClose(fd: i32): i32 as "close"
 extern "c" fn cFork(): i32 as "fork"
 extern "c" fn cExecl6(path: &[byte], arg0: &[byte], arg1: &[byte], arg2: &[byte], arg3: &[byte], arg4: &[byte], nullArg: int): i32 as "execl"
+extern "c" fn cExecv(path: &[byte], argv: &[ptr]): i32 as "execv"
 extern "c" fn cKill(pid: i32, sig: i32): i32 as "kill"
 extern "c" fn cWaitpid(pid: i32, status: mut &i32, opts: i32): i32 as "waitpid"
 extern "c" fn cPipe(fds: mut &[i32]): i32 as "pipe"
@@ -340,10 +341,77 @@ type VipEntry = value record {
     generation: int
 }
 
+type ManagedSvc = record {
+    name: str
+    pid: i32
+    serviceId: int
+    generation: int
+    vipIp: str
+    vipPort: int
+    targetNode: int
+    targetPort: int
+    standbyNode: int
+    standbyReplPort: int
+    witnessNode: int
+    qosClass: int
+    partitionPolicy: int
+    deterministicPair: bool
+    role: str
+    fenced: bool
+    leaseExpiryMs: int
+    lastRenewMs: int
+    surviveKeptAlive: int
+    surviveVerified: bool
+}
+
+type ClusterLease = record {
+    active: bool
+    svcName: str
+    serviceId: int
+    generation: int
+    vipIp: str
+    vipPort: int
+    primaryNode: int
+    standbyNode: int
+    standbyReplPort: int
+    targetPort: int
+    qosClass: int
+    partitionPolicy: int
+    leaseMs: int
+    guardMs: int
+    leaseIssuedMs: int
+    leaseExpiryMs: int
+    promoted: bool
+    promotionMs: int
+    guardWaitMs: int
+}
+
+type CachedVipConn = record {
+    vipAddr: str
+    gen: int
+    conn: net.Conn
+}
+
 type RuntimeState = record {
     svcPid: i32
     satPid: i32
     vipRoutes: []VipEntry
+    vipSvcNames: FastMap[str, int]
+    managed: []ManagedSvc
+    clusterLease: ClusterLease
+    witnessCount: int
+    lastWitnessDigest: str
+    fencedCount: int
+    vipPool: []CachedVipConn
+}
+
+fn emptyClusterLease(): ClusterLease {
+    return ClusterLease{
+        active: false, svcName: "", serviceId: 0, generation: 0, vipIp: "", vipPort: 0,
+        primaryNode: -1, standbyNode: -1, standbyReplPort: 0, targetPort: 0, qosClass: 1,
+        partitionPolicy: 0, leaseMs: 250, guardMs: 20, leaseIssuedMs: 0, leaseExpiryMs: 0,
+        promoted: false, promotionMs: -1, guardWaitMs: 0
+    }
 }
 
 type DaemonState = record {
@@ -745,7 +813,7 @@ fn gossipRecvLoop(sock: udp.Socket, nPeers: int, gossip: task.Shared[GossipState
                         let sla = binary.readI32LE(&buf, 48)
                         let dma = binary.readI32LE(&buf, 52)
                         let up = binary.readU64LE(&buf, 56)
-                        let now = (time.monotonicNs() / 1000000) - t0Ms
+                        let now = time.monotonicNs() / 1000000
                         gossip.with(fn(g: mut &GossipState) {
                             g.gossipCount += 1
                             g.peers[sid] = PeerGossip{
@@ -796,7 +864,7 @@ fn gossipTask(arg: GossipArg): int {
                                     let sla = binary.readI32LE(&rbuf, 48)
                                     let dma = binary.readI32LE(&rbuf, 52)
                                     let up = binary.readU64LE(&rbuf, 56)
-                                    let now = (time.monotonicNs() / 1000000) - t0Ms
+                                    let now = time.monotonicNs() / 1000000
                                     gossip.with(fn(g: mut &GossipState) {
                                         g.gossipCount += 1
                                         g.peers[sid] = PeerGossip{
@@ -825,7 +893,7 @@ fn gossipTask(arg: GossipArg): int {
             g.peers[nodeId] = PeerGossip{
                 alive: true, role: myR, term: myT, leaderId: myL, commitIdx: myC,
                 busyTicks: busyT, idleWakeups: wakeI, wlmSlaDepth: 0, freeDmaSlots: 24,
-                uptimeMs: upMs, lastSeenMs: (time.monotonicNs() / 1000000) - t0Ms
+                uptimeMs: upMs, lastSeenMs: time.monotonicNs() / 1000000
             }
         })
         binary.setU32LE(mut &pkt, 0, 0x574c4d31)
@@ -1050,6 +1118,24 @@ fn handleHttpClient(arg: HttpConnArg): int {
                 })
                 peersJson += "]"
                 let rss = readRssKb()
+                var survKept = 0
+                var fencedCnt = 0
+                var promoFlag = 0
+                var promoMs = -1
+                var gWaitMs = 0
+                var actGen = 0
+                var witCnt = 0
+                rt.with(fn(r: mut &RuntimeState) {
+                    fencedCnt = r.fencedCount
+                    witCnt = r.witnessCount
+                    for m in &r.managed {
+                        if m.surviveKeptAlive > survKept { survKept = m.surviveKeptAlive }
+                    }
+                    if r.clusterLease.promoted { promoFlag = 1 }
+                    promoMs = r.clusterLease.promotionMs
+                    gWaitMs = r.clusterLease.guardWaitMs
+                    actGen = r.clusterLease.generation
+                })
                 let js = "{\"nodeId\":" + st.nodeId.toStr() +
                          ",\"role\":\"" + roleStr(st.role) + "\"" +
                          ",\"term\":" + st.term.toStr() +
@@ -1062,6 +1148,13 @@ fn handleHttpClient(arg: HttpConnArg): int {
                          ",\"gossipCount\":" + gc.toStr() +
                          ",\"rssKb\":" + rss.toStr() +
                          ",\"services\":" + st.serviceCount.toStr() +
+                         ",\"surviveKeptAlive\":" + survKept.toStr() +
+                         ",\"fencedCount\":" + fencedCnt.toStr() +
+                         ",\"promoted\":" + promoFlag.toStr() +
+                         ",\"promotionMs\":" + promoMs.toStr() +
+                         ",\"guardWaitMs\":" + gWaitMs.toStr() +
+                         ",\"activeGen\":" + actGen.toStr() +
+                         ",\"witnessCount\":" + witCnt.toStr() +
                          ",\"peers\":" + peersJson + "}\n"
                 httpReply(&c, "200 OK", &js)
             }
@@ -1152,17 +1245,98 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
 
+    if method == "POST" && path == "/witness" {
+        let dig = parseJsonField(&bodyStr, "digest")
+        let txId = parseJsonInt(&bodyStr, "txId")
+        var wc = 0
+        rt.with(fn(r: mut &RuntimeState) {
+            r.witnessCount += 1
+            wc = r.witnessCount
+            if len(dig) > 0 { r.lastWitnessDigest = dig.clone() }
+        })
+        httpReply(&c, "200 OK", &("{\"status\":\"WITNESS_OK\",\"txId\":" + txId.toStr() + ",\"witnessCount\":" + wc.toStr() + "}\n"))
+        return 0
+    }
+
+    if method == "POST" && path == "/lease/init" {
+        let nowMs = time.monotonicNs() / 1000000
+        let svcName = parseJsonField(&bodyStr, "name")
+        let vipStr = parseJsonField(&bodyStr, "vipIp")
+        let svcId = parseJsonInt(&bodyStr, "serviceId")
+        let gen = parseJsonInt(&bodyStr, "generation")
+        let vipPort = parseJsonInt(&bodyStr, "vipPort")
+        let priNode = parseJsonInt(&bodyStr, "primaryNode")
+        let stbNode = parseJsonInt(&bodyStr, "standbyNode")
+        let stbReplPort = parseJsonInt(&bodyStr, "standbyReplPort")
+        let tgtPort = parseJsonInt(&bodyStr, "targetPort")
+        let qos = parseJsonInt(&bodyStr, "qosClass")
+        let pol = parseJsonInt(&bodyStr, "partitionPolicy")
+        let lMsR = parseJsonInt(&bodyStr, "leaseMs")
+        let lMs = if lMsR > 0 { lMsR } else { 250 }
+        rt.with(fn(r: mut &RuntimeState) {
+            r.clusterLease = ClusterLease{
+                active: true, svcName: svcName.clone(), serviceId: svcId, generation: gen,
+                vipIp: vipStr.clone(), vipPort: vipPort, primaryNode: priNode,
+                standbyNode: stbNode, standbyReplPort: stbReplPort, targetPort: tgtPort,
+                qosClass: if qos >= 0 { qos } else { 1 },
+                partitionPolicy: if pol >= 0 { pol } else { 1 },
+                leaseMs: lMs, guardMs: 20, leaseIssuedMs: nowMs, leaseExpiryMs: nowMs + lMs,
+                promoted: false, promotionMs: -1, guardWaitMs: 0
+            }
+        })
+        httpReply(&c, "200 OK", "{\"ok\":true}\n")
+        return 0
+    }
+
+    if method == "GET" && path == "/lease/renew" {
+        let nowMs = time.monotonicNs() / 1000000
+        var alivePeers = 0
+        gossip.with(fn(g: mut &GossipState) {
+            for i in 0..len(g.peers) {
+                if i == cfg.nodeId || (g.peers[i].alive && (nowMs - g.peers[i].lastSeenMs) < 150) {
+                    alivePeers += 1
+                }
+            }
+        })
+        if alivePeers < 2 {
+            httpReply(&c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no quorum\"}\n")
+            return 0
+        }
+        rt.with(fn(r: mut &RuntimeState) {
+            if r.clusterLease.active && !r.clusterLease.promoted {
+                r.clusterLease.leaseIssuedMs = nowMs
+                r.clusterLease.leaseExpiryMs = nowMs + r.clusterLease.leaseMs
+            }
+        })
+        httpReply(&c, "200 OK", "{\"ok\":true,\"leaseMs\":250}\n")
+        return 0
+    }
+
     if method == "POST" && path == "/local/spawn" {
         let t0Ns = time.monotonicNs()
+        let svcName = parseJsonField(&bodyStr, "name")
         let mhash = parseJsonField(&bodyStr, "manifestHash")
         let vipStr = parseJsonField(&bodyStr, "vipIp")
         let srcIp = parseJsonField(&bodyStr, "sourceIp")
+        let roleStr = parseJsonField(&bodyStr, "role")
         let svcId = parseJsonInt(&bodyStr, "serviceId")
         let gen = parseJsonInt(&bodyStr, "generation")
         let targetPort = parseJsonInt(&bodyStr, "targetPort")
+        let vipPortR = parseJsonInt(&bodyStr, "vipPort")
+        let vipPort = if vipPortR > 0 { vipPortR } else { targetPort }
         let qosClass = parseJsonInt(&bodyStr, "qosClass")
         let capsMask = parseJsonInt(&bodyStr, "capsMask")
         let memLimit = parseJsonInt(&bodyStr, "memLimitPages")
+        let polR = parseJsonInt(&bodyStr, "partitionPolicy")
+        let pol = if polR >= 0 { polR } else { 0 }
+        let detPairR = parseJsonInt(&bodyStr, "deterministicPair")
+        let detPair = detPairR > 0
+        let arg1 = parseJsonField(&bodyStr, "arg1")
+        let arg2 = parseJsonField(&bodyStr, "arg2")
+        let arg3 = parseJsonField(&bodyStr, "arg3")
+        let arg4 = parseJsonField(&bodyStr, "arg4")
+        let arg5 = parseJsonField(&bodyStr, "arg5")
+        let arg6 = parseJsonField(&bodyStr, "arg6")
 
         var peerAddrs: []str = []
         if len(srcIp) > 0 { append(mut &peerAddrs, srcIp + ":" + cfg.httpPort.toStr()) }
@@ -1172,9 +1346,27 @@ fn handleHttpClient(arg: HttpConnArg): int {
             return 0
         }
         let mres = mresR.unwrap()
-        var oldPid: i32 = i32(0)
-        rt.with(fn(r: mut &RuntimeState) { oldPid = r.svcPid; r.svcPid = i32(0) })
-        stopPid(oldPid)
+        var oldPids: []i32 = []
+        rt.with(fn(r: mut &RuntimeState) {
+            if len(svcName) == 0 || r.svcPid > i32(0) {
+                if r.svcPid > i32(0) && len(svcName) == 0 {
+                    append(mut &oldPids, r.svcPid)
+                    r.svcPid = i32(0)
+                }
+            }
+            var oldM = replace(mut &r.managed, [])
+            var nextM: []ManagedSvc = []
+            while len(oldM) > 0 {
+                let item = pop(mut &oldM)
+                if (len(svcName) > 0 && item.name == svcName) || (targetPort > 0 && item.targetPort == targetPort) {
+                    if item.pid > i32(0) { append(mut &oldPids, item.pid) }
+                } else {
+                    append(mut &nextM, item)
+                }
+            }
+            r.managed = nextM
+        })
+        for opid in oldPids { stopPid(opid) }
 
         let pBytes = cStrBytes(&mres.binPath)
         let zArg = cStrBytes("")
@@ -1189,10 +1381,38 @@ fn handleHttpClient(arg: HttpConnArg): int {
             let _e = cSyscall(SYS_LEXELL_SET_ENCLAVE, qosClass, 0, 0, 0, 0)
             let _s = cSyscall(SYS_LEXELL_SET_SERVICE_CTX, svcId, gen, vipU32, memLimit, targetPort)
             let _d = cSyscall(SYS_LEXELL_DROP_CAPS, dropMask, 0, 0, 0, 0)
-            let _x = cExecl6(&pBytes, &pBytes, &zArg, &zArg, &zArg, &zArg, 0)
+            if len(arg1) > 0 {
+                let m0 = ffi.cstr(&mres.binPath)
+                let m1 = ffi.cstr(&arg1)
+                let m2 = ffi.cstr(&arg2)
+                let m3 = ffi.cstr(&arg3)
+                let m4 = ffi.cstr(&arg4)
+                let m5 = ffi.cstr(&arg5)
+                let m6 = ffi.cstr(&arg6)
+                let mNull = ffi.alloc(8)
+                let argv: []ptr = [m0.ptr(), m1.ptr(), m2.ptr(), m3.ptr(), m4.ptr(), m5.ptr(), m6.ptr(), mNull.getPtr(0)]
+                let _xv = cExecv(&pBytes, &argv)
+            } else {
+                let _x = cExecl6(&pBytes, &pBytes, &zArg, &zArg, &zArg, &zArg, 0)
+            }
             cExit(i32(127))
         }
-        rt.with(fn(r: mut &RuntimeState) { r.svcPid = pid })
+        let nowMs = time.monotonicNs() / 1000000
+        if len(svcName) == 0 {
+            rt.with(fn(r: mut &RuntimeState) { r.svcPid = pid })
+        } else {
+            let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
+            rt.with(fn(r: mut &RuntimeState) {
+                append(mut &r.managed, ManagedSvc{
+                    name: svcName.clone(), pid: pid, serviceId: svcId, generation: gen,
+                    vipIp: vipStr.clone(), vipPort: vipPort, targetNode: cfg.nodeId, targetPort: targetPort,
+                    standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
+                    qosClass: qosClass, partitionPolicy: pol, deterministicPair: detPair,
+                    role: effRole.clone(), fenced: false, leaseExpiryMs: nowMs + 250, lastRenewMs: nowMs,
+                    surviveKeptAlive: 0, surviveVerified: false
+                })
+            })
+        }
         let _sl = task.sleep(2)
         let deployMs = (time.monotonicNs() - t0Ns) / 1000000
         let js = "{\"ok\":true,\"pid\":" + int(pid).toStr() +
@@ -1205,6 +1425,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
     }
 
     if method == "POST" && path == "/vip/sync" {
+        let svcName = parseJsonField(&bodyStr, "name")
         let vipStr = parseJsonField(&bodyStr, "vipIp")
         let tgtStr = parseJsonField(&bodyStr, "targetIp")
         let vipPort = parseJsonInt(&bodyStr, "vipPort")
@@ -1220,6 +1441,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
             qosClass: qosClass, enclaveId: encId, serviceId: svcId, generation: gen
         }
         rt.with(fn(r: mut &RuntimeState) {
+            if len(svcName) > 0 { r.vipSvcNames.put(svcName.clone(), svcId) }
             var next: []VipEntry = []
             var replaced = false
             for x in &r.vipRoutes {
@@ -1254,6 +1476,20 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let memLimit = parseJsonInt(&bodyStr, "memLimitPages")
         let svcId = parseJsonInt(&bodyStr, "serviceId")
         let gen = parseJsonInt(&bodyStr, "generation")
+        let polR = parseJsonInt(&bodyStr, "partitionPolicy")
+        let pol = if polR >= 0 { polR } else { 0 }
+        let detPairR = parseJsonInt(&bodyStr, "deterministicPair")
+        let detPair = if detPairR > 0 { 1 } else { 0 }
+        let roleStr = parseJsonField(&bodyStr, "role")
+        let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
+        let stbNode = parseJsonInt(&bodyStr, "standbyNode")
+        let stbReplPort = parseJsonInt(&bodyStr, "standbyReplPort")
+        let arg1 = parseJsonField(&bodyStr, "arg1")
+        let arg2 = parseJsonField(&bodyStr, "arg2")
+        let arg3 = parseJsonField(&bodyStr, "arg3")
+        let arg4 = parseJsonField(&bodyStr, "arg4")
+        let arg5 = parseJsonField(&bodyStr, "arg5")
+        let arg6 = parseJsonField(&bodyStr, "arg6")
         if tgtNode < 0 || tgtNode >= len(cfg.peers) {
             httpReply(&c, "400 Bad Request", "{\"error\":\"bad targetNode\"}\n"); return 0
         }
@@ -1261,11 +1497,15 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let tgtAddr = tgtIp + ":" + cfg.httpPort.toStr()
         var srcIp = parseJsonField(&bodyStr, "sourceIp")
         if len(srcIp) == 0 { srcIp = cfg.ip.clone() }
-        let spBody = "{\"manifestHash\":\"" + mhash + "\",\"vipIp\":\"" + vipStr +
-                     "\",\"sourceIp\":\"" + srcIp + "\",\"serviceId\":" + svcId.toStr() +
-                     ",\"generation\":" + gen.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
+        let spBody = "{\"name\":\"" + name + "\",\"manifestHash\":\"" + mhash + "\",\"vipIp\":\"" + vipStr +
+                     "\",\"sourceIp\":\"" + srcIp + "\",\"role\":\"" + effRole +
+                     "\",\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() +
+                     ",\"vipPort\":" + vipPort.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
                      ",\"qosClass\":" + qosClass.toStr() + ",\"capsMask\":" + capsMask.toStr() +
-                     ",\"memLimitPages\":" + memLimit.toStr() + "}"
+                     ",\"memLimitPages\":" + memLimit.toStr() +
+                     ",\"partitionPolicy\":" + pol.toStr() + ",\"deterministicPair\":" + detPair.toStr() +
+                     ",\"arg1\":\"" + arg1 + "\",\"arg2\":\"" + arg2 + "\",\"arg3\":\"" + arg3 +
+                     "\",\"arg4\":\"" + arg4 + "\",\"arg5\":\"" + arg5 + "\",\"arg6\":\"" + arg6 + "\"}"
         let spReq = "POST /local/spawn HTTP/1.1\r\nHost: " + tgtAddr + "\r\nContent-Length: " +
                     len(spBody).toStr() + "\r\nConnection: close\r\n\r\n" + spBody
         let spR = httpCall(&tgtAddr, &spReq)
@@ -1276,11 +1516,13 @@ fn handleHttpClient(arg: HttpConnArg): int {
         if strings.indexOf(&spB, "\"ok\":true", 0) < 0 {
             httpReply(&c, "500 Internal Server Error", &spB); return 0
         }
+        let nowMs = time.monotonicNs() / 1000000
+        let leaseExp = nowMs + 250
         let ops = [
             raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: name.clone(),
-                           val: "hash=" + mhash + ",vip=" + vipStr + ":" + vipPort.toStr() + ",qos=" + qosClass.toStr()},
-            raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: name,
-                           val: "node=" + tgtNode.toStr() + ",target=" + tgtIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + gen.toStr()}
+                           val: "hash=" + mhash + ",vip=" + vipStr + ":" + vipPort.toStr() + ",qos=" + qosClass.toStr() + ",policy=" + pol.toStr() + ",detPair=" + detPair.toStr()},
+            raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: name.clone() + ":" + effRole,
+                           val: "node=" + tgtNode.toStr() + ",target=" + tgtIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + gen.toStr() + ",role=" + effRole + ",leaseExpiryMs=" + leaseExp.toStr()}
         ]
         let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
         postCmd(&mbox, RaftCmd.Propose{ops: ops, done: p})
@@ -1294,15 +1536,30 @@ fn handleHttpClient(arg: HttpConnArg): int {
             }
             Err(_) { httpReply(&c, "504 Gateway Timeout", "{\"error\":\"raft timeout\"}\n"); return 0 }
         }
-        let vBody = "{\"vipIp\":\"" + vipStr + "\",\"targetIp\":\"" + tgtIp +
-                    "\",\"vipPort\":" + vipPort.toStr() + ",\"targetNode\":" + tgtNode.toStr() +
-                    ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
-                    ",\"enclaveId\":1,\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() + "}"
-        for peer in &cfg.peers {
-            let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-            let vReq = "POST /vip/sync HTTP/1.1\r\nHost: " + pAddr + "\r\nContent-Length: " +
-                       len(vBody).toStr() + "\r\nConnection: close\r\n\r\n" + vBody
-            let _vr = httpCall(&pAddr, &vReq)
+        if effRole != "HotStandby" {
+            let vBody = "{\"name\":\"" + name + "\",\"vipIp\":\"" + vipStr + "\",\"targetIp\":\"" + tgtIp +
+                        "\",\"vipPort\":" + vipPort.toStr() + ",\"targetNode\":" + tgtNode.toStr() +
+                        ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
+                        ",\"enclaveId\":1,\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() + "}"
+            for peer in &cfg.peers {
+                let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
+                let vReq = "POST /vip/sync HTTP/1.1\r\nHost: " + pAddr + "\r\nContent-Length: " +
+                           len(vBody).toStr() + "\r\nConnection: close\r\n\r\n" + vBody
+                let _vr = httpCall(&pAddr, &vReq)
+            }
+        }
+        if effRole == "Active" && pol == 1 && stbNode >= 0 {
+            let lBody = "{\"name\":\"" + name + "\",\"vipIp\":\"" + vipStr + "\",\"vipPort\":" + vipPort.toStr() +
+                        ",\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() +
+                        ",\"primaryNode\":" + tgtNode.toStr() + ",\"standbyNode\":" + stbNode.toStr() +
+                        ",\"standbyReplPort\":" + stbReplPort.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
+                        ",\"qosClass\":" + qosClass.toStr() + ",\"partitionPolicy\":1,\"leaseMs\":250}"
+            for peer in &cfg.peers {
+                let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
+                let lReq = "POST /lease/init HTTP/1.1\r\nHost: " + pAddr + "\r\nContent-Length: " +
+                           len(lBody).toStr() + "\r\nConnection: close\r\n\r\n" + lBody
+                let _lr = httpCall(&pAddr, &lReq)
+            }
         }
         let dMs = parseJsonInt(&spB, "deployMs")
         let cTot = parseJsonInt(&spB, "chunksTotal")
@@ -1396,9 +1653,18 @@ fn handleHttpClient(arg: HttpConnArg): int {
     if method == "POST" && path == "/shutdown" {
         var sdSvc: i32 = i32(0)
         var sdSat: i32 = i32(0)
-        rt.with(fn(r: mut &RuntimeState) { sdSvc = r.svcPid; sdSat = r.satPid; r.svcPid = i32(0); r.satPid = i32(0) })
+        var sdManaged: []i32 = []
+        rt.with(fn(r: mut &RuntimeState) {
+            sdSvc = r.svcPid; sdSat = r.satPid; r.svcPid = i32(0); r.satPid = i32(0)
+            for m in &r.managed {
+                if m.pid > i32(0) { append(mut &sdManaged, m.pid) }
+            }
+            r.managed = []
+            r.vipPool = []
+        })
         stopPid(sdSvc)
         stopPid(sdSat)
+        for mp in sdManaged { stopPid(mp) }
         let _vt = cSyscall(SYS_LEXELL_SET_VIP_TABLE, 0, 0, 0, 0, 0)
         httpReply(&c, "200 OK", "{\"ok\":true}\n")
         stopFlag.with(fn(f: mut &StopBox) { f.stop = true })
@@ -1456,18 +1722,725 @@ fn httpListenTask(arg: HttpListenArg): int {
     return 0
 }
 
+// ---- PartitionPolicy Lease Fencing, Failover & Sysplex Distributor Ingress (9443)
+
+fn runLocalVipClientEcho(vipIp: &str, port: int, count: int): str {
+    var fds = array(2, i32(0))
+    if cPipe(mut &fds) != i32(0) { return "" }
+    let cpath = cStrBytes("/bin/sysplex_vip_client")
+    let carg1 = cStrBytes("--echo")
+    let carg2 = cStrBytes(vipIp)
+    let carg3 = cStrBytes(&port.toStr())
+    let carg4 = cStrBytes(&count.toStr())
+    let pid = cFork()
+    if pid == i32(0) {
+        let _c0 = cClose(fds[0])
+        let _d1 = cDup2(fds[1], i32(1))
+        let _d2 = cDup2(fds[1], i32(2))
+        let _c1 = cClose(fds[1])
+        let _ex = cExecl6(&cpath, &cpath, &carg1, &carg2, &carg3, &carg4, 0)
+        cExit(i32(127))
+    }
+    let _cp = cClose(fds[1])
+    var outStr = ""
+    var obuf = array(2048, byte(0))
+    while true {
+        let nr = cReadFd(fds[0], mut &obuf, len(obuf))
+        if nr <= 0 { break }
+        outStr += strFromBytes(&obuf[0..nr])
+    }
+    let _cr = cClose(fds[0])
+    var st: i32 = 0
+    let _wp = cWaitpid(pid, mut &st, i32(0))
+    return outStr
+}
+
+type LeaseTaskArg = record {
+    cfg: SysplexConf
+    mbox: task.Shared[Mailbox]
+    gossip: task.Shared[GossipState]
+    stopFlag: task.Shared[StopBox]
+    rt: task.Shared[RuntimeState]
+}
+
+fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
+    let LeaseTaskArg{cfg: cfg, mbox: mbox, gossip: gossip, stopFlag: stopFlag, rt: rt} = move(arg)
+    while !isStopping(&stopFlag) {
+        let nowMs = time.monotonicNs() / 1000000
+        var myRole = 0
+        var myLeader = -1
+        var aliveCount = 0
+        var otherAlive = 0
+        var priLastSeen = 0
+        var priAlive = false
+        var leasePrimary = -1
+        var leaseActive = false
+        var leasePromoted = false
+        var leaseExpMs = 0
+        var leaseIssMs = 0
+        var leaseMs = 250
+        var guardMs = 20
+        var svcName = ""
+        var vipIp = ""
+        var vipPort = 0
+        var stbNode = -1
+        var stbReplPort = 0
+        var tgtPort = 0
+        var qosClass = 1
+        var svcId = 0
+        var gen = 1
+
+        // Snapshot local managed services needing renewal/fencing/survive check
+        var needRenewIdx = -1
+        var needRenewLeader = -1
+        var fenceIdx = -1
+        var fencePid: i32 = i32(0)
+        var fenceSvcId = 0
+        var fenceName = ""
+        var survIdx = -1
+        var survPid: i32 = i32(0)
+        var survVipIp = ""
+        var survVipPort = 0
+
+        rt.with(fn(r: mut &RuntimeState) {
+            leaseActive = r.clusterLease.active
+            leasePromoted = r.clusterLease.promoted
+            leasePrimary = r.clusterLease.primaryNode
+            leaseExpMs = r.clusterLease.leaseExpiryMs
+            leaseIssMs = r.clusterLease.leaseIssuedMs
+            leaseMs = r.clusterLease.leaseMs
+            guardMs = r.clusterLease.guardMs
+            svcName = r.clusterLease.svcName.clone()
+            vipIp = r.clusterLease.vipIp.clone()
+            vipPort = r.clusterLease.vipPort
+            stbNode = r.clusterLease.standbyNode
+            stbReplPort = r.clusterLease.standbyReplPort
+            tgtPort = r.clusterLease.targetPort
+            qosClass = r.clusterLease.qosClass
+            svcId = r.clusterLease.serviceId
+            gen = r.clusterLease.generation
+        })
+
+        gossip.with(fn(g: mut &GossipState) {
+            myRole = g.myRole
+            myLeader = g.myLeaderId
+            for i in 0..len(g.peers) {
+                let pg = g.peers[i]
+                let fresh = i == cfg.nodeId || (pg.alive && (nowMs - pg.lastSeenMs) < 120)
+                if fresh {
+                    aliveCount += 1
+                    if i != cfg.nodeId { otherAlive += 1 }
+                }
+                if i == leasePrimary && pg.alive {
+                    priLastSeen = pg.lastSeenMs
+                    if (nowMs - pg.lastSeenMs) < 120 { priAlive = true }
+                }
+            }
+        })
+
+        // Keep clusterLease expiry synced with primary's last live gossip while primary is alive
+        if leaseActive && !leasePromoted && priAlive && priLastSeen > leaseIssMs {
+            rt.with(fn(r: mut &RuntimeState) {
+                if priLastSeen > r.clusterLease.leaseIssuedMs {
+                    r.clusterLease.leaseIssuedMs = priLastSeen
+                    r.clusterLease.leaseExpiryMs = priLastSeen + r.clusterLease.leaseMs
+                }
+            })
+            leaseIssMs = priLastSeen
+            leaseExpMs = priLastSeen + leaseMs
+        }
+
+        // Check local managed services (FenceOnLeaseExpiry vs Survive)
+        rt.with(fn(r: mut &RuntimeState) {
+            for i in 0..len(r.managed) {
+                let pol = r.managed[i].partitionPolicy
+                let mrole = r.managed[i].role.clone()
+                let fenced = r.managed[i].fenced
+                let mpid = r.managed[i].pid
+                if pol == 1 && mrole == "Active" && !fenced && mpid > i32(0) {
+                    if nowMs >= r.managed[i].leaseExpiryMs - 20 {
+                        fenceIdx = i
+                        fencePid = mpid
+                        fenceSvcId = r.managed[i].serviceId
+                        fenceName = r.managed[i].name.clone()
+                    } else if nowMs - r.managed[i].lastRenewMs >= 50 && needRenewIdx < 0 {
+                        needRenewIdx = i
+                        needRenewLeader = myLeader
+                    }
+                } else if pol == 0 && mpid > i32(0) && otherAlive == 0 && !r.managed[i].surviveVerified {
+                    if cKill(mpid, i32(0)) == i32(0) {
+                        r.managed[i].surviveKeptAlive = 1
+                        survIdx = i
+                        survPid = mpid
+                        survVipIp = r.managed[i].vipIp.clone()
+                        survVipPort = r.managed[i].vipPort
+                    }
+                }
+            }
+        })
+
+        // 1. Fence local Primary before promotion if lease renewal failed within 20 ms guard band
+        if fenceIdx >= 0 && fencePid > i32(0) {
+            let _kk = cKill(fencePid, i32(9))
+            var wst: i32 = 0
+            let _kw = cWaitpid(fencePid, mut &wst, i32(1))
+            rt.with(fn(r: mut &RuntimeState) {
+                if fenceIdx < len(r.managed) {
+                    r.managed[fenceIdx].fenced = true
+                    r.managed[fenceIdx].pid = i32(0)
+                }
+                r.fencedCount += 1
+                var keepV: []VipEntry = []
+                for v in &r.vipRoutes {
+                    if v.serviceId != fenceSvcId { append(mut &keepV, v) }
+                }
+                r.vipRoutes = keepV
+            })
+            let _av = applyVipTable(&rt, &gossip)
+            println("[lexplex node " + cfg.nodeId.toStr() + "] FENCED primary svc=" + fenceName + " pid=" + int(fencePid).toStr())
+            let _flf = io.flushStdout()
+        }
+
+        // 2. Renew Primary lease every 50 ms with 2-of-3 Raft quorum
+        if needRenewIdx >= 0 {
+            var renewed = false
+            if needRenewLeader == cfg.nodeId || needRenewLeader < 0 {
+                if aliveCount >= 2 { renewed = true }
+            } else if needRenewLeader >= 0 && needRenewLeader < len(cfg.peers) {
+                let lAddr = cfg.peers[needRenewLeader].ip + ":" + cfg.httpPort.toStr()
+                match httpCallFor(&lAddr, "GET /lease/renew HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 80) {
+                    Ok(resp) {
+                        if strings.indexOf(&resp, "\"ok\":true", 0) >= 0 { renewed = true }
+                    }
+                    Err(_) {}
+                }
+            }
+            if renewed {
+                let rNow = time.monotonicNs() / 1000000
+                rt.with(fn(r: mut &RuntimeState) {
+                    if needRenewIdx < len(r.managed) && !r.managed[needRenewIdx].fenced {
+                        r.managed[needRenewIdx].lastRenewMs = rNow
+                        r.managed[needRenewIdx].leaseExpiryMs = rNow + 250
+                    }
+                })
+            }
+        }
+
+        // 3. Survive static stability verification while partitioned
+        if survIdx >= 0 && fs.exists("/bin/sysplex_vip_client") {
+            let cout = runLocalVipClientEcho(&survVipIp, survVipPort, 5)
+            if strings.indexOf(&cout, "GATE48_CLIENT_PASS", 0) >= 0 {
+                rt.with(fn(r: mut &RuntimeState) {
+                    if survIdx < len(r.managed) {
+                        r.managed[survIdx].surviveVerified = true
+                        r.managed[survIdx].surviveKeptAlive = 1
+                    }
+                })
+                println("GATE49_SURVIVE_PARTITION_PASS node=" + cfg.nodeId.toStr() + " pid=" + int(survPid).toStr() + " survive_kept_alive=1")
+                let _fls = io.flushStdout()
+            }
+        }
+
+        // 4. Surviving 2-of-3 Raft quorum promotes HotStandby in < 10 ms AFTER leaseExpiryMs + guardMs
+        if leaseActive && !leasePromoted && myRole == raft.ROLE_LEADER && aliveCount >= 2 &&
+           !priAlive && nowMs > leaseExpMs + guardMs && stbNode >= 0 && stbNode < len(cfg.peers) {
+            let tPromoStartNs = time.monotonicNs()
+            let guardWaitMs = nowMs - leaseIssMs
+            let newGen = gen + 1
+            let stbIp = cfg.peers[stbNode].ip.clone()
+            let replAddr = stbIp + ":" + stbReplPort.toStr()
+            let pBody = "{\"generation\":" + newGen.toStr() + "}"
+            let pReq = "POST /promote HTTP/1.1\r\nHost: " + replAddr + "\r\nContent-Length: " +
+                       len(pBody).toStr() + "\r\nConnection: close\r\n\r\n" + pBody
+            let pRes = httpCallFor(&replAddr, &pReq, 500)
+            let promoOk = strings.indexOf(&pRes.unwrapOr(""), "PROMOTE_OK", 0) >= 0
+            if promoOk {
+                let tAfterPromoNs = time.monotonicNs()
+                // Flip VipRoutePage on all surviving nodes immediately so VIP traffic reaches Active gen=2
+                let vBody = "{\"name\":\"" + svcName + "\",\"vipIp\":\"" + vipIp + "\",\"targetIp\":\"" + stbIp +
+                            "\",\"vipPort\":" + vipPort.toStr() + ",\"targetNode\":" + stbNode.toStr() +
+                            ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
+                            ",\"enclaveId\":1,\"serviceId\":" + svcId.toStr() + ",\"generation\":" + newGen.toStr() + "}"
+                for peer in &cfg.peers {
+                    if peer.id == leasePrimary { continue }
+                    if peer.id == cfg.nodeId {
+                        let entry = VipEntry{
+                            vipIp: parseIpv4U32(&vipIp), vipPort: u16(vipPort),
+                            targetNode: stbNode, targetIp: parseIpv4U32(&stbIp), targetPort: u16(tgtPort),
+                            qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen
+                        }
+                        rt.with(fn(r: mut &RuntimeState) {
+                            r.vipSvcNames.put(svcName.clone(), svcId)
+                            var nextV: []VipEntry = []
+                            var rep = false
+                            for x in &r.vipRoutes {
+                                if x.vipIp == entry.vipIp && x.vipPort == entry.vipPort && x.serviceId == entry.serviceId {
+                                    append(mut &nextV, entry); rep = true
+                                } else {
+                                    append(mut &nextV, x)
+                                }
+                            }
+                            if !rep { append(mut &nextV, entry) }
+                            r.vipRoutes = nextV
+                        })
+                        let _av2 = applyVipTable(&rt, &gossip)
+                    } else {
+                        let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
+                        let vReq = "POST /vip/sync HTTP/1.1\r\nHost: " + pAddr + "\r\nContent-Length: " +
+                                   len(vBody).toStr() + "\r\nConnection: close\r\n\r\n" + vBody
+                        let _vr = httpCallFor(&pAddr, &vReq, 500)
+                    }
+                }
+                let tAfterVipNs = time.monotonicNs()
+
+                // Commit promoted placement durably to 2-of-3 Raft
+                let ops = [
+                    raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: svcName.clone() + ":Active",
+                                   val: "node=" + stbNode.toStr() + ",target=" + stbIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + newGen.toStr() + ",role=Active"}
+                ]
+                let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+                postCmd(&mbox, RaftCmd.Propose{ops: ops, done: p})
+                let _rf = f.waitFor(1000)
+
+                let tEndNs = time.monotonicNs()
+                let promoRpcMs = (tAfterPromoNs - tPromoStartNs) / 1000000
+                let vipFlipMs = (tAfterVipNs - tAfterPromoNs) / 1000000
+                let raftCommitMs = (tEndNs - tAfterVipNs) / 1000000
+                let promoMs = (tAfterVipNs - tPromoStartNs) / 1000000
+                rt.with(fn(r: mut &RuntimeState) {
+                    r.clusterLease.promoted = true
+                    r.clusterLease.promotionMs = promoMs
+                    r.clusterLease.guardWaitMs = guardWaitMs
+                    r.clusterLease.generation = newGen
+                    r.clusterLease.primaryNode = stbNode
+                })
+                println("GATE49_PROMOTED_ACTIVE node=" + stbNode.toStr() + " gen=" + newGen.toStr() +
+                        " promotion_ms=" + promoMs.toStr() + " promo_rpc_ms=" + promoRpcMs.toStr() +
+                        " vip_flip_ms=" + vipFlipMs.toStr() + " raft_commit_ms=" + raftCommitMs.toStr() +
+                        " guard_wait_ms=" + guardWaitMs.toStr())
+                let _flp = io.flushStdout()
+            }
+        }
+
+        let _sl = task.sleep(if leaseActive && !leasePromoted { 2 } else { 5 })
+    }
+    return 0
+}
+
+// ---- North-South Sysplex Distributor Ingress (Port 9443)
+
+type IngressConnArg = record {
+    c: net.Conn
+    gossip: task.Shared[GossipState]
+    rt: task.Shared[RuntimeState]
+}
+
+fn formatIpv4(ip: u32): str {
+    let b0 = int(ip >> 24) & 255
+    let b1 = int(ip >> 16) & 255
+    let b2 = int(ip >> 8) & 255
+    let b3 = int(ip) & 255
+    return b0.toStr() + "." + b1.toStr() + "." + b2.toStr() + "." + b3.toStr()
+}
+
+fn handleIngressClient(arg: IngressConnArg): int {
+    let IngressConnArg{c: c, gossip: gossip, rt: rt} = move(arg)
+    var buf = array(4096, byte(0))
+    var total = 0
+    var hdrEnd = -1
+    while total < len(buf) {
+        let rr = c.readFor(mut &buf[total..len(buf)], 2000)
+        if rr.isErr() { return 1 }
+        let n = rr.unwrap()
+        if n == 0 { break }
+        total += n
+        let cur = strFromBytes(&buf[0..total])
+        let pos = strings.indexOf(&cur, "\r\n\r\n", 0)
+        if pos >= 0 { hdrEnd = pos + 4; break }
+    }
+    if hdrEnd < 0 { httpReply(&c, "400 Bad Request", "{\"error\":\"bad request\"}\n"); return 0 }
+    let headStr = strFromBytes(&buf[0..hdrEnd])
+    var clen = 0
+    for hl in io.splitLines(&headStr) {
+        let low = asciiLower(&hl)
+        if strings.startsWith(&low, "content-length:") {
+            clen = strings.parseIntOpt(&strings.trim(&hl[15..len(hl)])).unwrapOr(0)
+        }
+    }
+    var bodyStr = strFromBytes(&buf[hdrEnd..total])
+    while len(bodyStr) < clen && total < len(buf) {
+        let rr = c.readFor(mut &buf[total..len(buf)], 2000)
+        if rr.isErr() { break }
+        let rn = rr.unwrap()
+        if rn == 0 { break }
+        total += rn
+        bodyStr = strFromBytes(&buf[hdrEnd..total])
+    }
+    if len(bodyStr) > clen && clen >= 0 { bodyStr = bodyStr[0..clen].toStr() }
+
+    let sp1 = strings.indexOf(&headStr, " ", 0)
+    let sp2 = if sp1 > 0 { strings.indexOf(&headStr, " ", sp1 + 1) } else { -1 }
+    if sp1 <= 0 || sp2 <= sp1 { httpReply(&c, "400 Bad Request", "{\"error\":\"bad req line\"}\n"); return 0 }
+    let method = headStr[0..sp1].toStr()
+    let fullPath = headStr[sp1 + 1..sp2].toStr()
+
+    var svcName = ""
+    var subPath = fullPath.clone()
+    if strings.startsWith(&fullPath, "/ingress/") {
+        let rest = fullPath[9..len(fullPath)].toStr()
+        let sl = strings.indexOf(&rest, "/", 0)
+        if sl > 0 {
+            svcName = rest[0..sl].toStr()
+            subPath = rest[sl..len(rest)].toStr()
+        } else {
+            svcName = rest
+            subPath = "/"
+        }
+    }
+
+    // Select lowest-WLM alive VIP placement
+    var vipAddr = ""
+    var vipGen = 0
+    var reused: []net.Conn = []
+    rt.with(fn(r: mut &RuntimeState) {
+        let wantedSvcId = if len(svcName) > 0 { r.vipSvcNames.getOr(&svcName, -1) } else { -1 }
+        var bestScore = -1
+        for ve in &r.vipRoutes {
+            if wantedSvcId >= 0 && ve.serviceId != wantedSvcId { continue }
+            var score = 1000
+            gossip.with(fn(g: mut &GossipState) {
+                if ve.targetNode >= 0 && ve.targetNode < len(g.peers) {
+                    let pg = g.peers[ve.targetNode]
+                    score = if !pg.alive { 1 } else { 1000 - pg.wlmSlaDepth * 10 }
+                }
+            })
+            if score > bestScore {
+                bestScore = score
+                vipAddr = formatIpv4(ve.vipIp) + ":" + int(ve.vipPort).toStr()
+                vipGen = ve.generation
+            }
+        }
+        var oldPool = replace(mut &r.vipPool, [])
+        var keepPool: []CachedVipConn = []
+        while len(oldPool) > 0 {
+            let item = pop(mut &oldPool)
+            if item.vipAddr == vipAddr && item.gen == vipGen && len(reused) == 0 {
+                append(mut &reused, item.conn)
+            } else if item.gen == vipGen {
+                append(mut &keepPool, item)
+            }
+        }
+        r.vipPool = keepPool
+    })
+    if len(vipAddr) == 0 {
+        httpReply(&c, "503 Service Unavailable", "{\"error\":\"no vip backend\"}\n")
+        return 0
+    }
+    let fwdReq = method + " " + subPath + " HTTP/1.1\r\nHost: " + vipAddr +
+                 "\r\nContent-Length: " + len(bodyStr).toStr() +
+                 "\r\nConnection: keep-alive\r\n\r\n" + bodyStr
+    var sentOk = false
+    var finalResp = ""
+    var lastErr = ""
+    for attempt in 0..2 {
+        var vcList: []net.Conn = []
+        if attempt == 0 && len(reused) > 0 {
+            append(mut &vcList, pop(mut &reused))
+        } else {
+            match net.connectFor(&vipAddr, 1500) {
+                Ok(nc) {
+                    let _nd = nc.setNoDelay(true)
+                    append(mut &vcList, nc)
+                }
+                Err(e) { lastErr = e.toStr(); continue }
+            }
+        }
+        let vc = pop(mut &vcList)
+        if vc.writeStr(&fwdReq).isErr() {
+            lastErr = "write failed"
+            continue
+        }
+        var rbuf = array(4096, byte(0))
+        var rtot = 0
+        var rhEnd = -1
+        var rclen = -1
+        while rtot < len(rbuf) {
+            let rr = vc.readFor(mut &rbuf[rtot..len(rbuf)], 1500)
+            if rr.isErr() { break }
+            let rn = rr.unwrap()
+            if rn == 0 { break }
+            rtot += rn
+            if rhEnd < 0 {
+                let rcur = strFromBytes(&rbuf[0..rtot])
+                let rpos = strings.indexOf(&rcur, "\r\n\r\n", 0)
+                if rpos >= 0 {
+                    rhEnd = rpos + 4
+                    let rhStr = strFromBytes(&rbuf[0..rhEnd])
+                    for rhl in io.splitLines(&rhStr) {
+                        let rlow = asciiLower(&rhl)
+                        if strings.startsWith(&rlow, "content-length:") {
+                            rclen = strings.parseIntOpt(&strings.trim(&rhl[15..len(rhl)])).unwrapOr(-1)
+                        }
+                    }
+                }
+            }
+            if rhEnd >= 0 && rclen >= 0 && (rtot - rhEnd) >= rclen { break }
+        }
+        if rhEnd >= 0 {
+            finalResp = strFromBytes(&rbuf[0..rtot])
+            sentOk = true
+            var backConn: []net.Conn = [vc]
+            rt.with(fn(r: mut &RuntimeState) {
+                append(mut &r.vipPool, CachedVipConn{vipAddr: vipAddr.clone(), gen: vipGen, conn: pop(mut &backConn)})
+            })
+            break
+        } else {
+            lastErr = "empty backend response"
+        }
+    }
+    if sentOk && len(finalResp) > 0 {
+        let _w = c.writeStr(&finalResp)
+    } else {
+        httpReply(&c, "502 Bad Gateway", &("{\"error\":\"" + lastErr + "\"}\n"))
+    }
+    return 0
+}
+
+type IngressListenArg = record {
+    port: int
+    gossip: task.Shared[GossipState]
+    stopFlag: task.Shared[StopBox]
+    rt: task.Shared[RuntimeState]
+}
+
+fn ingressListenTask(arg: IngressListenArg): int {
+    let IngressListenArg{port: port, gossip: gossip, stopFlag: stopFlag, rt: rt} = move(arg)
+    let lr = net.listen(&("0.0.0.0:" + port.toStr()))
+    if lr.isErr() {
+        eprintln("[lexplex] ingress listen :" + port.toStr() + " failed: " + lr.unwrapErr().toStr())
+        return 1
+    }
+    let ln = lr.unwrap()
+    task.scope(fn(s: mut &task.Scope) {
+        while !isStopping(&stopFlag) {
+            let ac = task.within(150, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+            match ac {
+                Ok(c) {
+                    s.spawn(handleIngressClient, IngressConnArg{
+                        c: c, gossip: gossip.share(), rt: rt.share()
+                    })
+                }
+                Err(_) {}
+            }
+        }
+    })
+    return 0
+}
+
+// ---- Gate 49 Live 3-VM Probe Client (--probe49)
+
+fn runProbe49(cfg: &SysplexConf): int {
+    println("[gate49_probe] waiting for 3-VM Raft leader & gossip convergence...")
+    var leaderId = -1
+    var term = 0
+    for _ in 0..80 {
+        var agreed = true
+        var firstLid = -1
+        var firstTerm = 0
+        for p in &cfg.peers {
+            let addr = p.ip + ":" + cfg.httpPort.toStr()
+            match httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+                Ok(r) {
+                    let b = httpBody(&r)
+                    let lid = parseJsonInt(&b, "leaderId")
+                    let tm = parseJsonInt(&b, "term")
+                    let gc = parseJsonInt(&b, "gossipCount")
+                    if lid < 0 || tm < 1 || gc < 3 { agreed = false; break }
+                    if firstLid < 0 { firstLid = lid; firstTerm = tm }
+                    if lid != firstLid { agreed = false; break }
+                }
+                Err(_) { agreed = false; break }
+            }
+        }
+        if agreed && firstLid >= 0 { leaderId = firstLid; term = firstTerm; break }
+        let _sl = task.sleep(50)
+    }
+    if leaderId < 0 { eprintln("[gate49_probe] FAIL: no leader"); return 1 }
+
+    let expEcho = strings.trim(&io.read("/mnt/etc/gate49_echo_manifest.txt").unwrapOr(""))
+    let expLedger = strings.trim(&io.read("/mnt/etc/gate49_ledger_manifest.txt").unwrapOr(""))
+    let echoHash = cas.packBinary("/mnt/var/lexcas", "/bin/sysplex_echo_svc", "sysplex_echo_svc.elf").unwrapOr("")
+    let ledgerHash = cas.packBinary("/mnt/var/lexcas", "/bin/det_ledger_actor", "det_ledger_actor.elf").unwrapOr("")
+    if echoHash != expEcho || ledgerHash != expLedger {
+        eprintln("[gate49_probe] FAIL manifest hash mismatch echo=" + echoHash + " ledger=" + ledgerHash)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n0Addr = n0Ip + ":" + cfg.httpPort.toStr()
+    let n0Ing = n0Ip + ":" + (cfg.httpPort + 1).toStr()
+    let n2Addr = cfg.peers[2].ip + ":" + cfg.httpPort.toStr()
+
+    // 0. Deploy stateless echo-svc (PartitionPolicy.Survive=0) onto Node 2
+    let depEcho = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + echoHash + "\",\"sourceIp\":\"" + n0Ip +
+                  "\",\"role\":\"Stateless\",\"partitionPolicy\":0,\"deterministicPair\":0," +
+                  "\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":2,\"targetPort\":18080," +
+                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1}"
+    let dEchoR = postJson(&leaderAddr, "/deploy", &depEcho)
+    if strings.indexOf(&dEchoR.unwrapOr(""), "\"ok\":true", 0) < 0 {
+        eprintln("[gate49_probe] FAIL deploy echo-svc"); return 1
+    }
+
+    // Deploy det_ledger_actor HotStandby (gen=2) onto Node 2
+    let depStb = "{\"name\":\"det-ledger\",\"manifestHash\":\"" + ledgerHash + "\",\"sourceIp\":\"" + n0Ip +
+                 "\",\"role\":\"HotStandby\",\"partitionPolicy\":1,\"deterministicPair\":1," +
+                 "\"vipIp\":\"100.64.0.20\",\"vipPort\":8081,\"targetNode\":2,\"targetPort\":18081," +
+                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":4096,\"serviceId\":20,\"generation\":2," +
+                 "\"arg1\":\"standby\",\"arg2\":\"8081\",\"arg3\":\"10.42.0.13:18082\",\"arg4\":\"2\",\"arg5\":\"none\",\"arg6\":\"10.42.0.11:9442\"}"
+    let dStbR = postJson(&leaderAddr, "/deploy", &depStb)
+    if strings.indexOf(&dStbR.unwrapOr(""), "\"ok\":true", 0) < 0 {
+        eprintln("[gate49_probe] FAIL deploy det-ledger HotStandby"); return 1
+    }
+
+    // Deploy det_ledger_actor Active Primary (gen=1, FenceOnLeaseExpiry=1) onto Node 1
+    let depAct = "{\"name\":\"det-ledger\",\"manifestHash\":\"" + ledgerHash + "\",\"sourceIp\":\"" + n0Ip +
+                 "\",\"role\":\"Active\",\"partitionPolicy\":1,\"deterministicPair\":1," +
+                 "\"standbyNode\":2,\"standbyReplPort\":18082,\"witnessNode\":0," +
+                 "\"vipIp\":\"100.64.0.20\",\"vipPort\":8081,\"targetNode\":1,\"targetPort\":18081," +
+                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":4096,\"serviceId\":20,\"generation\":1," +
+                 "\"arg1\":\"active\",\"arg2\":\"8081\",\"arg3\":\"none\",\"arg4\":\"1\",\"arg5\":\"10.42.0.13:18082\",\"arg6\":\"10.42.0.11:9442\"}"
+    let dActR = postJson(&leaderAddr, "/deploy", &depAct)
+    if strings.indexOf(&dActR.unwrapOr(""), "\"ok\":true", 0) < 0 {
+        eprintln("[gate49_probe] FAIL deploy det-ledger Active"); return 1
+    }
+    let _wSpawn = task.sleep(40)
+
+    // Step 1: Partition Node 2 via L2Switch and confirm PartitionPolicy.Survive keeps echo-svc alive
+    println("GATE49_STEP1_PARTITION_NODE2")
+    let _fl1 = io.flushStdout()
+    var survOk = false
+    for _ in 0..80 {
+        match httpCallFor(&n2Addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 150) {
+            Ok(r) {
+                let b = httpBody(&r)
+                if parseJsonInt(&b, "surviveKeptAlive") == 1 { survOk = true; break }
+            }
+            Err(_) {}
+        }
+        let _s = task.sleep(40)
+    }
+    if !survOk {
+        eprintln("[gate49_probe] FAIL Node 2 Survive check did not complete"); return 1
+    }
+    println("GATE49_STEP1_HEALED_OK survive_kept_alive=1")
+    let _fl1b = io.flushStdout()
+
+    // Step 2: Route 20 ledger POST /tx commits (tx 1..20, total=210) through Sysplex Distributor on Node 0
+    for txId in 1..21 {
+        let txBody = "{\"txId\":" + txId.toStr() + ",\"key\":\"acctA\",\"delta\":" + txId.toStr() +
+                     ",\"timestamp\":" + (1000 + txId).toStr() + ",\"rngSeed\":" + (42 + txId).toStr() + "}"
+        let r = postJson(&n0Ing, "/ingress/det-ledger/tx", &txBody)
+        if r.isErr() {
+            eprintln("[gate49_probe] FAIL tx " + txId.toStr() + " err=" + r.unwrapErr()); return 1
+        }
+        let rb = r.unwrap()
+        if strings.indexOf(&rb, "COMMIT_OK", 0) < 0 || parseJsonInt(&rb, "generation") != 1 {
+            eprintln("[gate49_probe] FAIL tx " + txId.toStr() + " resp=" + rb); return 1
+        }
+    }
+    let bal1R = httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if bal1R.isErr() { eprintln("[gate49_probe] FAIL pre-kill balance"); return 1 }
+    let bal1 = httpBody(&bal1R.unwrap())
+    if parseJsonInt(&bal1, "totalBalance") != 210 || parseJsonInt(&bal1, "txCount") != 20 {
+        eprintln("[gate49_probe] FAIL pre-kill balance mismatch: " + bal1); return 1
+    }
+    println("GATE49_STEP2_WRITES_PASS tx_count=20 balance=210 gen=1")
+    let _fl2 = io.flushStdout()
+
+    // Step 3: Trigger hard SIGKILL of Node 1's entire QEMU VM!
+    println("GATE49_STEP3_KILL_NODE1")
+    let _fl3 = io.flushStdout()
+
+    // Step 4: Wait for lease guard band + <10ms promotion on Node 2, then verify zero lost transactions
+    let _wGuard = task.sleep(260)
+    var promoMs = -1
+    var guardWaitMs = 0
+    var promoted = false
+    for _ in 0..40 {
+        for checkAddr in [n0Addr.clone(), n2Addr.clone()] {
+            match httpCallFor(&checkAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 150) {
+                Ok(r) {
+                    let b = httpBody(&r)
+                    if parseJsonInt(&b, "promoted") == 1 {
+                        promoMs = parseJsonInt(&b, "promotionMs")
+                        guardWaitMs = parseJsonInt(&b, "guardWaitMs")
+                        promoted = true
+                        break
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        if promoted { break }
+        let _s = task.sleep(40)
+    }
+    if !promoted {
+        eprintln("[gate49_probe] FAIL Node 2 HotStandby was not promoted after Node 1 kill -9"); return 1
+    }
+
+    // Immediately verify balance via Sysplex Distributor -> Node 2 (gen=2)
+    let bal2R = httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if bal2R.isErr() { eprintln("[gate49_probe] FAIL post-failover balance"); return 1 }
+    let bal2 = httpBody(&bal2R.unwrap())
+    if parseJsonInt(&bal2, "totalBalance") != 210 || parseJsonInt(&bal2, "txCount") != 20 || parseJsonInt(&bal2, "generation") != 2 {
+        eprintln("[gate49_probe] FAIL post-failover data loss or wrong gen: " + bal2); return 1
+    }
+
+    // Commit tx 21..25 (sum=115, new total=325) seamlessly through Sysplex Distributor -> Node 2 (gen=2)
+    for txId in 21..26 {
+        let txBody = "{\"txId\":" + txId.toStr() + ",\"key\":\"acctA\",\"delta\":" + txId.toStr() +
+                     ",\"timestamp\":" + (1000 + txId).toStr() + ",\"rngSeed\":" + (42 + txId).toStr() + "}"
+        let r = postJson(&n0Ing, "/ingress/det-ledger/tx", &txBody)
+        if r.isErr() {
+            eprintln("[gate49_probe] FAIL post-failover tx " + txId.toStr() + " err=" + r.unwrapErr()); return 1
+        }
+        let rb = r.unwrap()
+        if strings.indexOf(&rb, "COMMIT_OK", 0) < 0 || parseJsonInt(&rb, "generation") != 2 {
+            eprintln("[gate49_probe] FAIL post-failover tx " + txId.toStr() + " resp=" + rb); return 1
+        }
+    }
+    let bal3R = httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if bal3R.isErr() { eprintln("[gate49_probe] FAIL final balance"); return 1 }
+    let bal3 = httpBody(&bal3R.unwrap())
+    if parseJsonInt(&bal3, "totalBalance") != 325 || parseJsonInt(&bal3, "txCount") != 25 || parseJsonInt(&bal3, "generation") != 2 {
+        eprintln("[gate49_probe] FAIL final balance mismatch: " + bal3); return 1
+    }
+
+    println("GATE49_PROBE_PASS promotion_ms=" + promoMs.toStr() + " guard_wait_ms=" + guardWaitMs.toStr() +
+            " pre_balance=210 post_balance=325 tx_count=25 gen=2 survive_kept_alive=1 term=" + term.toStr())
+    let _fl4 = io.flushStdout()
+
+    for pid in [2, 0] {
+        let addr = cfg.peers[pid].ip + ":" + cfg.httpPort.toStr()
+        let _sd = httpCallFor(&addr, "POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 500)
+    }
+    return 0
+}
+
 // ---- Gate 47 Live 3-VM Probe Client (--probe)
 
-fn httpCall(addr: &str, req: &str): Result[str, str] {
-    let c = match net.connectFor(addr, 1500) {
+fn httpCallFor(addr: &str, req: &str, ms: int): Result[str, str] {
+    let c = match net.connectFor(addr, ms) {
         Ok(x) { x }
         Err(e) { return Err(e.toStr()) }
     }
+    let _nd = c.setNoDelay(true)
     if c.writeStr(req).isErr() { return Err("write failed") }
     var out = ""
     var buf = array(4096, byte(0))
     while true {
-        match c.readFor(mut &buf, 2000) {
+        match c.readFor(mut &buf, ms) {
             Ok(n) {
                 if n == 0 { break }
                 out += strFromBytes(&buf[0..n])
@@ -1476,6 +2449,10 @@ fn httpCall(addr: &str, req: &str): Result[str, str] {
         }
     }
     return Ok(out)
+}
+
+fn httpCall(addr: &str, req: &str): Result[str, str] {
+    return httpCallFor(addr, req, 1500)
 }
 
 fn httpBody(resp: &str): str {
@@ -1857,6 +2834,7 @@ fn main() {
     var confPath = "/mnt/etc/sysplex.conf"
     var probeMode = false
     var probe48Mode = false
+    var probe49Mode = false
     var keygenDir = ""
     var i = 0
     while i < len(rawArgs) {
@@ -1869,6 +2847,9 @@ fn main() {
             i += 1
         } else if a == "--probe48" {
             probe48Mode = true
+            i += 1
+        } else if a == "--probe49" {
+            probe49Mode = true
             i += 1
         } else if a == "--keygen" && i + 1 < len(rawArgs) {
             keygenDir = rawArgs[i + 1].clone()
@@ -1894,6 +2875,11 @@ fn main() {
     }
     if probe48Mode {
         let rc = runProbe48(&cfg)
+        if rc != 0 { os.quit(rc) }
+        return
+    }
+    if probe49Mode {
+        let rc = runProbe49(&cfg)
         if rc != 0 { os.quit(rc) }
         return
     }
@@ -1930,7 +2916,11 @@ fn main() {
         gossipCount: 0, peers: pgList, myRole: 0, myTerm: 0, myLeaderId: -1, myCommitIdx: 0, stop: false
     })
     let stopFlag = task.shared(StopBox{stop: false})
-    let rt = task.shared(RuntimeState{svcPid: i32(0), satPid: i32(0), vipRoutes: []})
+    let rt = task.shared(RuntimeState{
+        svcPid: i32(0), satPid: i32(0), vipRoutes: [], vipSvcNames: newFastMap(),
+        managed: [], clusterLease: emptyClusterLease(), witnessCount: 0,
+        lastWitnessDigest: "", fencedCount: 0, vipPool: []
+    })
 
     println("[lexplex node " + cfg.nodeId.toStr() + "] starting on " + cfg.ip + " raft=" + cfg.raftPort.toStr() + " gossip=" + cfg.gossipPort.toStr() + " http=" + cfg.httpPort.toStr())
 
@@ -1970,6 +2960,13 @@ fn main() {
         s.spawn(httpListenTask, HttpListenArg{
             port: cfg.httpPort, cfg: cfg.clone(), mbox: mbox.share(), gossip: gossip.share(),
             stopFlag: stopFlag.share(), peerBoxes: boxCopiesC, rt: rt.share()
+        })
+        s.spawn(leaseAndFailoverTask, LeaseTaskArg{
+            cfg: cfg.clone(), mbox: mbox.share(), gossip: gossip.share(),
+            stopFlag: stopFlag.share(), rt: rt.share()
+        })
+        s.spawn(ingressListenTask, IngressListenArg{
+            port: cfg.httpPort + 1, gossip: gossip.share(), stopFlag: stopFlag.share(), rt: rt.share()
         })
 
         // Wait until shutdown requested

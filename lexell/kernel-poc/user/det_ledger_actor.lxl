@@ -1,0 +1,405 @@
+// det_ledger_actor.lxl -- Deterministic Stateful Ledger Actor (compiled with lxlc --deterministic)
+// Pure deterministic state machine: zero inline asm, zero wall-clock/monotonic time,
+// zero OS entropy, zero threads, zero POSIX signals.
+//
+// CLI:
+//   det_ledger_actor <role:active|standby> <vipPort> <replBindAddr|none> <gen> <standbyAddr|none> <witnessAddr|none>
+
+import "net"
+import "io"
+import "strings"
+import "crypto_hash" as ch
+
+type LedgerState = record {
+    role: str
+    gen: int
+    totalBalance: int
+    txCount: int
+    lastTxId: int
+    digestHex: str
+    accounts: FastMap[str, int]
+    seenTx: FastMap[int, bool]
+    standbyAddr: str
+    witnessAddr: str
+}
+
+fn toHex(b: &[byte]): str {
+    let digits = "0123456789abcdef"
+    var s = ""
+    for x in b {
+        s.addByte(digits[int(x) / 16])
+        s.addByte(digits[int(x) % 16])
+    }
+    return s
+}
+
+fn computeDigest(prevDigest: &str, txId: int, key: &str, delta: int, ts: int, seed: int): str {
+    let msg = prevDigest + "|" + txId.toStr() + "|" + key + "|" + delta.toStr() + "|" + ts.toStr() + "|" + seed.toStr()
+    return toHex(&ch.sha256(msg.bytes()))
+}
+
+fn asciiLower(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        out.addByte(if c >= byte('A') && c <= byte('Z') { byte(int(c) + 32) } else { c })
+    }
+    return out
+}
+
+fn parseJsonStr(body: &str, key: &str): str {
+    let pat = "\"" + key + "\""
+    let idx = strings.indexOf(body, &pat, 0)
+    if idx < 0 { return "" }
+    var p = idx + len(pat)
+    while p < len(body) && (body[p] == byte(' ') || body[p] == byte(':')) { p += 1 }
+    if p >= len(body) || body[p] != byte('"') { return "" }
+    p += 1
+    var out = ""
+    while p < len(body) && body[p] != byte('"') {
+        out.addByte(body[p])
+        p += 1
+    }
+    return out
+}
+
+fn parseJsonInt(js: &str, key: &str, dflt: int): int {
+    let pat = "\"" + key + "\""
+    let idx = strings.indexOf(js, &pat, 0)
+    if idx < 0 { return dflt }
+    var p = idx + len(pat)
+    while p < len(js) && (js[p] == byte(' ') || js[p] == byte(':')) { p += 1 }
+    if p >= len(js) { return dflt }
+    var neg = false
+    if js[p] == byte('-') { neg = true; p += 1 }
+    if p >= len(js) || js[p] < byte('0') || js[p] > byte('9') { return dflt }
+    var v = 0
+    while p < len(js) && js[p] >= byte('0') && js[p] <= byte('9') {
+        v = v * 10 + (int(js[p]) - int('0'))
+        p += 1
+    }
+    return if neg { -v } else { v }
+}
+
+fn httpReply(c: &net.Conn, status: &str, body: &str, keepAlive: bool) {
+    let connHdr = if keepAlive { "keep-alive" } else { "close" }
+    let hdr = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+              len(body).toStr() + "\r\nConnection: " + connHdr + "\r\n\r\n" + body
+    let _w = c.writeStr(&hdr)
+}
+
+fn httpPostPeer(addr: &str, path: &str, body: &str): Result[str, str] {
+    let c = match net.connect(addr) {
+        Ok(x) { x }
+        Err(e) { return Err(e.toStr()) }
+    }
+    let _nd = c.setNoDelay(true)
+    let req = "POST " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nContent-Length: " +
+              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    if c.writeStr(&req).isErr() { return Err("write failed") }
+    var raw = ""
+    var buf = array(2048, byte(0))
+    while true {
+        match c.read(mut &buf) {
+            Ok(n) {
+                if n == 0 { break }
+                raw += strFromBytes(&buf[0..n])
+            }
+            Err(_) { break }
+        }
+    }
+    let p = strings.indexOf(&raw, "\r\n\r\n", 0)
+    if p < 0 { return Ok(raw) }
+    return Ok(raw[p + 4..len(raw)].toStr())
+}
+
+type HttpReq = record {
+    ok: bool
+    keepAlive: bool
+    method: str
+    path: str
+    body: str
+}
+
+fn readHttpReq(c: &net.Conn): HttpReq {
+    var buf = array(4096, byte(0))
+    var total = 0
+    var hdrEnd = -1
+    while total < len(buf) {
+        let rr = c.read(mut &buf[total..len(buf)])
+        if rr.isErr() { break }
+        let n = rr.unwrap()
+        if n == 0 { break }
+        total += n
+        let cur = strFromBytes(&buf[0..total])
+        let pos = strings.indexOf(&cur, "\r\n\r\n", 0)
+        if pos >= 0 { hdrEnd = pos + 4; break }
+    }
+    if hdrEnd < 0 { return HttpReq{ok: false, keepAlive: false, method: "", path: "", body: ""} }
+    let headStr = strFromBytes(&buf[0..hdrEnd])
+    var clen = 0
+    var ka = false
+    for hl in io.splitLines(&headStr) {
+        let low = asciiLower(&hl)
+        if strings.startsWith(&low, "content-length:") {
+            clen = strings.parseIntOpt(&strings.trim(&hl[15..len(hl)])).unwrapOr(0)
+        } else if strings.startsWith(&low, "connection:") && strings.indexOf(&low, "keep-alive", 0) >= 0 {
+            ka = true
+        }
+    }
+    var bodyStr = strFromBytes(&buf[hdrEnd..total])
+    while len(bodyStr) < clen && total < len(buf) {
+        let rr = c.read(mut &buf[total..len(buf)])
+        if rr.isErr() { break }
+        let rn = rr.unwrap()
+        if rn == 0 { break }
+        total += rn
+        bodyStr = strFromBytes(&buf[hdrEnd..total])
+    }
+    if clen >= 0 && len(bodyStr) > clen { bodyStr = bodyStr[0..clen].toStr() }
+    let sp1 = strings.indexOf(&headStr, " ", 0)
+    let sp2 = if sp1 > 0 { strings.indexOf(&headStr, " ", sp1 + 1) } else { -1 }
+    if sp1 <= 0 || sp2 <= sp1 { return HttpReq{ok: false, keepAlive: false, method: "", path: "", body: ""} }
+    return HttpReq{
+        ok: true,
+        keepAlive: ka,
+        method: headStr[0..sp1].toStr(),
+        path: headStr[sp1 + 1..sp2].toStr(),
+        body: bodyStr
+    }
+}
+
+fn applyDeterministicTx(st: mut &LedgerState, txId: int, key: &str, delta: int, ts: int, seed: int, expectedDigest: &str): Result[int, str] {
+    let nextDigest = computeDigest(&st.digestHex, txId, key, delta, ts, seed)
+    if len(expectedDigest) > 0 && nextDigest != expectedDigest {
+        return Err("digest mismatch")
+    }
+    if st.seenTx.has(&txId) {
+        return Ok(st.accounts.getOr(key, 0))
+    }
+    st.seenTx.put(txId, true)
+    let cur = st.accounts.getOr(key, 0) + delta
+    st.accounts.put(key.clone(), cur)
+    st.totalBalance += delta
+    st.txCount += 1
+    if txId > st.lastTxId { st.lastTxId = txId }
+    st.digestHex = nextDigest
+    return Ok(cur)
+}
+
+fn balanceJson(st: &LedgerState): str {
+    return "{\"status\":\"OK\",\"totalBalance\":" + st.totalBalance.toStr() +
+           ",\"txCount\":" + st.txCount.toStr() +
+           ",\"lastTxId\":" + st.lastTxId.toStr() +
+           ",\"digest\":\"" + st.digestHex + "\"" +
+           ",\"generation\":" + st.gen.toStr() +
+           ",\"role\":\"" + st.role + "\"}\n"
+}
+
+fn serveStandby(st: mut &LedgerState, replBindAddr: &str): int {
+    let lnR = net.listen(replBindAddr)
+    if lnR.isErr() {
+        eprintln("[det_ledger_actor] standby listen " + replBindAddr + " failed: " + lnR.unwrapErr().toStr())
+        return 1
+    }
+    let ln = lnR.unwrap()
+    println("[det_ledger_actor] ready role=standby gen=" + st.gen.toStr() + " repl=" + replBindAddr)
+    let _fl = io.flushStdout()
+    while true {
+        let cR = ln.accept()
+        if cR.isErr() { continue }
+        let c = cR.unwrap()
+        let _nd = c.setNoDelay(true)
+        let req = readHttpReq(&c)
+        if !req.ok {
+            httpReply(&c, "400 Bad Request", "{\"error\":\"bad request\"}\n", false)
+            c.close()
+            continue
+        }
+        if req.method == "POST" && req.path == "/repl" {
+            let txId = parseJsonInt(&req.body, "txId", -1)
+            let key = parseJsonStr(&req.body, "key")
+            let delta = parseJsonInt(&req.body, "delta", 0)
+            let ts = parseJsonInt(&req.body, "timestamp", 0)
+            let seed = parseJsonInt(&req.body, "rngSeed", 0)
+            let dig = parseJsonStr(&req.body, "digest")
+            if txId < 0 || len(key) == 0 {
+                httpReply(&c, "400 Bad Request", "{\"error\":\"missing txId/key\"}\n", false)
+                c.close()
+                continue
+            }
+            match applyDeterministicTx(st, txId, &key, delta, ts, seed, &dig) {
+                Ok(_) {
+                    let js = "{\"status\":\"REPL_OK\",\"txId\":" + txId.toStr() +
+                             ",\"txCount\":" + st.txCount.toStr() +
+                             ",\"totalBalance\":" + st.totalBalance.toStr() +
+                             ",\"digest\":\"" + st.digestHex + "\"}\n"
+                    httpReply(&c, "200 OK", &js, false)
+                }
+                Err(e) {
+                    httpReply(&c, "400 Bad Request", &("{\"error\":\"" + e + "\"}\n"), false)
+                }
+            }
+            c.close()
+        } else if req.method == "POST" && req.path == "/promote" {
+            let newGen = parseJsonInt(&req.body, "generation", st.gen)
+            if newGen > st.gen { st.gen = newGen }
+            st.role = "active"
+            st.standbyAddr = "none"
+            let js = "{\"status\":\"PROMOTE_OK\",\"generation\":" + st.gen.toStr() +
+                     ",\"txCount\":" + st.txCount.toStr() +
+                     ",\"totalBalance\":" + st.totalBalance.toStr() +
+                     ",\"digest\":\"" + st.digestHex + "\"}\n"
+            httpReply(&c, "200 OK", &js, false)
+            c.close()
+            break
+        } else if req.method == "GET" && req.path == "/balance" {
+            httpReply(&c, "200 OK", &balanceJson(st), false)
+            c.close()
+        } else {
+            httpReply(&c, "404 Not Found", "{\"error\":\"not found\"}\n", false)
+            c.close()
+        }
+    }
+    ln.close()
+    return 0
+}
+
+fn serveActive(st: mut &LedgerState, vipLn: net.Listener): int {
+    println("[det_ledger_actor] ready role=active gen=" + st.gen.toStr() +
+            " txCount=" + st.txCount.toStr() + " totalBalance=" + st.totalBalance.toStr())
+    let _fl = io.flushStdout()
+    while true {
+        let cR = vipLn.accept()
+        if cR.isErr() { continue }
+        let c = cR.unwrap()
+        let _nd = c.setNoDelay(true)
+        while true {
+            let req = readHttpReq(&c)
+            if !req.ok { break }
+            if req.method == "GET" && (req.path == "/balance" || req.path == "/health") {
+                httpReply(&c, "200 OK", &balanceJson(st), req.keepAlive)
+                if !req.keepAlive { break }
+                continue
+            }
+            if req.method == "POST" && req.path == "/tx" {
+                let txId = parseJsonInt(&req.body, "txId", -1)
+                let key = parseJsonStr(&req.body, "key")
+                let delta = parseJsonInt(&req.body, "delta", 0)
+                let ts = parseJsonInt(&req.body, "timestamp", 0)
+                let seed = parseJsonInt(&req.body, "rngSeed", 0)
+                if txId < 0 || len(key) == 0 {
+                    httpReply(&c, "400 Bad Request", "{\"error\":\"missing txId/key\"}\n", req.keepAlive)
+                    if !req.keepAlive { break }
+                    continue
+                }
+                if st.seenTx.has(&txId) {
+                    let bal = st.accounts.getOr(&key, 0)
+                    let js = "{\"status\":\"COMMIT_OK\",\"txId\":" + txId.toStr() +
+                             ",\"balance\":" + bal.toStr() +
+                             ",\"totalBalance\":" + st.totalBalance.toStr() +
+                             ",\"txCount\":" + st.txCount.toStr() +
+                             ",\"digest\":\"" + st.digestHex + "\"" +
+                             ",\"generation\":" + st.gen.toStr() + "}\n"
+                    httpReply(&c, "200 OK", &js, req.keepAlive)
+                    if !req.keepAlive { break }
+                    continue
+                }
+                let nextDigest = computeDigest(&st.digestHex, txId, &key, delta, ts, seed)
+                let replBody = "{\"txId\":" + txId.toStr() +
+                               ",\"key\":\"" + key + "\"" +
+                               ",\"delta\":" + delta.toStr() +
+                               ",\"timestamp\":" + ts.toStr() +
+                               ",\"rngSeed\":" + seed.toStr() +
+                               ",\"digest\":\"" + nextDigest + "\"}"
+                var acks = 1
+                var standbyOk = true
+                if len(st.standbyAddr) > 0 && st.standbyAddr != "none" {
+                    match httpPostPeer(&st.standbyAddr, "/repl", &replBody) {
+                        Ok(resp) {
+                            if strings.indexOf(&resp, "REPL_OK", 0) >= 0 { acks += 1 }
+                            else { standbyOk = false }
+                        }
+                        Err(_) { standbyOk = false }
+                    }
+                }
+                if !standbyOk {
+                    httpReply(&c, "503 Service Unavailable", "{\"status\":\"STANDBY_REPL_FAIL\"}\n", req.keepAlive)
+                    if !req.keepAlive { break }
+                    continue
+                }
+                if len(st.witnessAddr) > 0 && st.witnessAddr != "none" {
+                    match httpPostPeer(&st.witnessAddr, "/witness", &replBody) {
+                        Ok(resp) {
+                            if strings.indexOf(&resp, "WITNESS_OK", 0) >= 0 { acks += 1 }
+                        }
+                        Err(_) {}
+                    }
+                }
+                if acks < 2 {
+                    httpReply(&c, "503 Service Unavailable", "{\"status\":\"QUORUM_FAIL\"}\n", req.keepAlive)
+                    if !req.keepAlive { break }
+                    continue
+                }
+                match applyDeterministicTx(st, txId, &key, delta, ts, seed, &nextDigest) {
+                    Ok(bal) {
+                        let js = "{\"status\":\"COMMIT_OK\",\"txId\":" + txId.toStr() +
+                                 ",\"balance\":" + bal.toStr() +
+                                 ",\"totalBalance\":" + st.totalBalance.toStr() +
+                                 ",\"txCount\":" + st.txCount.toStr() +
+                                 ",\"digest\":\"" + st.digestHex + "\"" +
+                                 ",\"generation\":" + st.gen.toStr() + "}\n"
+                        httpReply(&c, "200 OK", &js, req.keepAlive)
+                    }
+                    Err(e) {
+                        httpReply(&c, "500 Internal Server Error", &("{\"error\":\"" + e + "\"}\n"), req.keepAlive)
+                    }
+                }
+                if !req.keepAlive { break }
+                continue
+            }
+            httpReply(&c, "404 Not Found", "{\"error\":\"not found\"}\n", req.keepAlive)
+            if !req.keepAlive { break }
+        }
+        c.close()
+    }
+    return 0
+}
+
+fn main() {
+    let argv = args()
+    let role = if len(argv) > 1 { argv[1].clone() } else { "active" }
+    let vipPort = if len(argv) > 2 { strings.parseIntOpt(&argv[2]).unwrapOr(8081) } else { 8081 }
+    let replBindAddr = if len(argv) > 3 { argv[3].clone() } else { "none" }
+    let gen = if len(argv) > 4 { strings.parseIntOpt(&argv[4]).unwrapOr(1) } else { 1 }
+    let standbyAddr = if len(argv) > 5 { argv[5].clone() } else { "none" }
+    let witnessAddr = if len(argv) > 6 { argv[6].clone() } else { "none" }
+
+    let genesis = toHex(&ch.sha256("LEXELL-DET-LEDGER-GENESIS".bytes()))
+    var st = LedgerState{
+        role: role.clone(),
+        gen: gen,
+        totalBalance: 0,
+        txCount: 0,
+        lastTxId: 0,
+        digestHex: genesis,
+        accounts: newFastMap(),
+        seenTx: newFastMap(),
+        standbyAddr: standbyAddr,
+        witnessAddr: witnessAddr
+    }
+
+    let vipLnR = net.listen(&("0.0.0.0:" + vipPort.toStr()))
+    if vipLnR.isErr() {
+        eprintln("[det_ledger_actor] vip listen :" + vipPort.toStr() + " failed: " + vipLnR.unwrapErr().toStr())
+        exit(1)
+    }
+    let vipLn = vipLnR.unwrap()
+
+    if st.role == "standby" {
+        let rc = serveStandby(mut &st, &replBindAddr)
+        if rc != 0 { exit(rc) }
+    }
+    let rc2 = serveActive(mut &st, vipLn)
+    if rc2 != 0 { exit(rc2) }
+}

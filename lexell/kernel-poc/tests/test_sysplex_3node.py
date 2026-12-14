@@ -725,6 +725,302 @@ def test_gate48_lexcas_lexwire_vip(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate49a_deterministic_compiler(tmpdir: Path) -> Path:
+    print("[Gate 49A] Verifying lxlc --deterministic compiler checks...")
+    g49a_dir = tmpdir / "gate49a_det"
+    g49a_dir.mkdir(parents=True, exist_ok=True)
+    det_src = e2e.KERNEL_POC / "user" / "det_ledger_actor.lxl"
+    det_bin = g49a_dir / "det_ledger_actor.elf"
+    res_ok = e2e.run_checked(
+        [str(e2e.LXLC), str(det_src), "--deterministic", "-o", str(det_bin)],
+        env={"LXL_LIB": str(e2e.LXL_LIB)},
+        timeout=60,
+    )
+    if res_ok.returncode != 0 or not det_bin.exists():
+        raise RuntimeError(f"Gate 49A: det_ledger_actor.lxl failed --deterministic:\n{res_ok.stderr}")
+
+    neg_cases = [
+        ("neg_extern_rdtsc.lxl", [], 'extern "c" fn lxl_rdtsc(): u64\nfn main() { let _ = lxl_rdtsc() }\n'),
+        ("neg_arch_rdmsr.lxl", ["-L", str(e2e.KERNEL_POC / "lib")], 'import "arch"\nfn main() { let _ = arch.rdmsr(0) }\n'),
+        ("neg_arch_rdtsc.lxl", ["-L", str(e2e.KERNEL_POC / "lib")], 'import "arch"\nfn main() { let _ = arch.rdtsc() }\n'),
+        ("neg_time_now.lxl", [], 'import "time"\nfn main() { let _ = time.now() }\n'),
+        ("neg_crypto_rand.lxl", [], 'import "crypto"\nfn main() { let _ = crypto.randomBytes(16) }\n'),
+        ("neg_task_spawn.lxl", [], 'import "task"\nfn w(x: int): int { return x }\nfn main() { task.scope(fn(s: mut &task.Scope) { s.spawn(w, 1) }) }\n'),
+        ("neg_task_sig.lxl", [], 'import "task"\nfn main() { task.watchSignals(&[15]) }\n'),
+    ]
+    for fname, extra_args, code in neg_cases:
+        fpath = g49a_dir / fname
+        fpath.write_text(code)
+        outp = g49a_dir / (fname + ".out")
+        r = subprocess.run(
+            [str(e2e.LXLC), str(fpath), "--deterministic", *extra_args, "-o", str(outp)],
+            env=dict(os.environ, LXL_LIB=str(e2e.LXL_LIB)),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r.returncode == 0 or "--deterministic" not in r.stderr:
+            raise RuntimeError(
+                f"Gate 49A: {fname} was not cleanly rejected with --deterministic!\n"
+                f"rc={r.returncode}\nstdout={r.stdout}\nstderr={r.stderr}"
+            )
+    print(
+        f"  PASS Gate 49A (lxlc --deterministic): det_ledger_actor.lxl compiled ({det_bin.stat().st_size}B), "
+        f"{len(neg_cases)} nondeterministic programs rejected with --deterministic"
+    )
+    return det_bin
+
+
+def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: Path, det_actor_bin: Path) -> None:
+    print("[Gate 49B] Booting 3-VM live KVM cluster for PartitionPolicy + kill -9 NonStop Failover...")
+    g49_dir = tmpdir / "gate49_sysplex"
+    g49_dir.mkdir(parents=True, exist_ok=True)
+
+    lxl_watch = [
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        e2e.KERNEL_POC / "user" / "lexcas.lxl",
+        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
+        e2e.KERNEL_POC / "user" / "det_ledger_actor.lxl",
+        e2e.LXLC,
+    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
+    lexplex_bin = e2e._compile_cached_lxl_bin(
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        "lexplex",
+        g49_dir / "lexplex",
+        lxl_watch,
+    )
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, det_actor_bin])
+
+    init_elf = g49_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+    svc_elf = g49_dir / "sysplex_echo_svc.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "sysplex_echo_svc.c"),
+        "-o", str(svc_elf),
+    ])
+    cli_elf = g49_dir / "sysplex_vip_client.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "sysplex_vip_client.c"),
+        "-o", str(cli_elf),
+    ])
+
+    lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+    echo_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(svc_elf), str(g49_dir / "cas_echo")]).stdout.strip())
+    ledger_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(det_actor_bin), str(g49_dir / "cas_ledger")]).stdout.strip())
+    echo_mhash = echo_pack["manifest_hash"]
+    ledger_mhash = ledger_pack["manifest_hash"]
+    print(f"  [Gate 49B lexpack] echo={echo_mhash[:16]}... ({echo_pack['total_bytes']}B), ledger={ledger_mhash[:16]}... ({ledger_pack['total_bytes']}B)")
+
+    conf_dir = g49_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+
+    sw = L2VirtualSwitch()
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+    node2_partitioned = threading.Event()
+    node2_healed = threading.Event()
+    node1_killed = threading.Event()
+    kill_ts: list[float] = [0.0]
+
+    try:
+        for i in range(3):
+            ndir = g49_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "etc/gate49", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "etc/gate49_echo_manifest.txt", (echo_mhash + "\n").encode(), 0o644)
+                    e2e.add_tar_bytes(tf, "etc/gate49_ledger_manifest.txt", (ledger_mhash + "\n").encode(), 0o644)
+                    e2e.add_tar_bytes(tf, "bin/sysplex_echo_svc", svc_elf.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/det_ledger_actor", det_actor_bin.read_bytes(), 0o755)
+                if i == 2:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_vip_client", cli_elf.read_bytes(), 0o755)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"sysplex{i}", str(ext4_img)])
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                line_s = line_b.decode("utf-8", errors="replace").replace("\r", "")
+                logs[idx].append(line_s)
+                if idx == 0:
+                    if "GATE49_STEP1_PARTITION_NODE2" in line_s and not node2_partitioned.is_set():
+                        sw.block_mac(NODE_MACS[2])
+                        node2_partitioned.set()
+                        print(f"  [L2Switch] Partitioned Node 2 ({NODE_MACS[2]})")
+                    elif "GATE49_STEP3_KILL_NODE1" in line_s and not node1_killed.is_set():
+                        procs[1].kill()
+                        kill_ts[0] = time.monotonic()
+                        node1_killed.set()
+                        print(f"  [PSU Explosion] Sent SIGKILL (kill -9) to Node 1 QEMU pid={procs[1].pid}")
+                elif idx == 2:
+                    if "GATE49_SURVIVE_PARTITION_PASS" in line_s and not node2_healed.is_set():
+                        sw.unblock_mac(NODE_MACS[2])
+                        node2_healed.set()
+                        print(f"  [L2Switch] Healed Node 2 ({NODE_MACS[2]})")
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 30.0
+            for i in [0, 2]:
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if i == 0 and rcs[0] != 33:
+                    raise RuntimeError(f"Gate 49B Node 0 exited early rc={rcs[0]}")
+            rcs[1] = procs[1].wait(timeout=5.0)
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    if not node2_partitioned.is_set() or not node2_healed.is_set() or not node1_killed.is_set():
+        raise RuntimeError(
+            f"Gate 49B state flags incomplete: part={node2_partitioned.is_set()} "
+            f"heal={node2_healed.is_set()} kill={node1_killed.is_set()}\n"
+            f"--- Node 0 ---\n{full_logs[0]}\n--- Node 2 ---\n{full_logs[2]}"
+        )
+    if rcs[1] != -9:
+        raise RuntimeError(f"Gate 49B Node 1 expected rc=-9 (SIGKILL), got rc={rcs[1]}")
+    for i in [0, 2]:
+        if rcs[i] != 33:
+            raise RuntimeError(f"Gate 49B surviving Node {i} exited rc={rcs[i]} (expected 33)\n{full_logs[i]}")
+        if "GATE49_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 49B surviving Node {i} missing GATE49_NODE_CLEAN_EXIT\n{full_logs[i]}")
+
+    if "GATE49_SURVIVE_PARTITION_PASS" not in full_logs[2]:
+        raise RuntimeError(f"Gate 49B Node 2 missing GATE49_SURVIVE_PARTITION_PASS:\n{full_logs[2]}")
+    if "GATE49_STEP2_WRITES_PASS" not in full_logs[0] or "GATE49_PROBE_PASS" not in full_logs[0]:
+        raise RuntimeError(f"Gate 49B Node 0 missing Gate 49 pass markers:\n{full_logs[0]}")
+
+    m_p49 = re.search(
+        r"GATE49_PROBE_PASS promotion_ms=(\d+) guard_wait_ms=(\d+) pre_balance=(\d+) post_balance=(\d+) tx_count=(\d+) gen=(\d+) survive_kept_alive=(\d+)",
+        full_logs[0],
+    )
+    if not m_p49:
+        raise RuntimeError(f"Gate 49B missing GATE49_PROBE_PASS metrics:\n{full_logs[0]}")
+    promo_ms = int(m_p49.group(1))
+    guard_wait_ms = int(m_p49.group(2))
+    pre_bal = int(m_p49.group(3))
+    post_bal = int(m_p49.group(4))
+    tx_count = int(m_p49.group(5))
+    gen = int(m_p49.group(6))
+    survive_alive = int(m_p49.group(7))
+
+    if promo_ms >= 10:
+        raise RuntimeError(f"Gate 49B promotion_ms={promo_ms}ms >= 10ms budget!\n{full_logs[0]}")
+    if guard_wait_ms < 270:
+        raise RuntimeError(f"Gate 49B guard_wait_ms={guard_wait_ms}ms < 270ms (250ms lease + 20ms guard band)!")
+    if pre_bal != 210 or post_bal != 325 or tx_count != 25 or gen != 2 or survive_alive != 1:
+        raise RuntimeError(
+            f"Gate 49B ledger/policy mismatch: pre={pre_bal} post={post_bal} tx={tx_count} gen={gen} survive={survive_alive}"
+        )
+
+    if sw.lexwire_udp_9445 == 0 or sw.lexwire_magic_ok != sw.lexwire_udp_9445:
+        raise RuntimeError(f"Gate 49B LexWire mismatch: udp9445={sw.lexwire_udp_9445} magic_ok={sw.lexwire_magic_ok}")
+
+    live_list: list[int] = []
+    for i in [0, 2]:
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 49B Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        live_list.append(lp)
+        if lp != 60:
+            raise RuntimeError(f"Gate 49B Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    for i in [0, 2]:
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(ext4_imgs[i])])
+        print(f"  [Gate 49B node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    print(
+        f"  PASS Gate 49B (LexSysplex S3 NonStop Failover + PartitionPolicies): "
+        f"promotion_ms={promo_ms}ms (<10ms), guard_wait_ms={guard_wait_ms}ms (>=270ms), "
+        f"pre_balance={pre_bal}, post_balance={post_bal}, tx_count={tx_count} (0 lost!), gen={gen}, "
+        f"survive_kept_alive={survive_alive}, live_pages={live_list}, "
+        f"wire(lw9445={sw.lexwire_udp_9445}, magic_ok={sw.lexwire_magic_ok}, part_drop={sw.dropped_partition}), "
+        f"elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -733,9 +1029,11 @@ def main() -> int:
         kbuild = e2e.test_kernel_invariants(tmpdir)
         test_gate47_3node_cluster(tmpdir, kbuild)
         test_gate48_lexcas_lexwire_vip(tmpdir, kbuild)
+        det_actor_bin = test_gate49a_deterministic_compiler(tmpdir)
+        test_gate49b_nonstop_failover_and_partition_policies(tmpdir, kbuild, det_actor_bin)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47 & 48 (LEXSYSPLEX MILESTONES S1 + S2) PASSED!")
+    print("GATES 47, 48 & 49 (LEXSYSPLEX MILESTONES S1 + S2 + S3) PASSED!")
     let_unused = fuzz_line
     return 0
 
