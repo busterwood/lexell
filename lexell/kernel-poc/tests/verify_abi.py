@@ -35,6 +35,8 @@ import "./vfio"
 import "./lexfs"
 import "./pty"
 import "./lpar"
+import "./net"
+import "./vfs"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -60,7 +62,9 @@ pub fn bspMain(
     u: &pty.PtySlot,
     v: &lpar.LparRunState,
     w: &lpar.LparSlot,
-    x2: &lpar.LparTable
+    x2: &lpar.LparTable,
+    y2: &net.TcpSocket,
+    z2: &vfs.VfsNode
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
@@ -68,7 +72,7 @@ pub fn bspMain(
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
-        v.exitCode + w.vmcbPhys + x2.hostVmcbPhys
+        v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(z2.size)
 }
 """
 
@@ -193,7 +197,7 @@ ABI_SPECS = [
     ("FdEntry", "tcb_FdEntry", 8, None, {}),
     ("EpollWatch", "tcb_EpollWatch", 16, None, {}),
     ("EpollInst", "tcb_EpollInst", 16, None, {}),
-    ("CoreLocal", "tcb_CoreLocal", None, 196608, {
+    ("CoreLocal", "tcb_CoreLocal", None, 65536, {
         "f_ticks": 0,
         "f_kernelRsp": 8,
         "f_activeTcbPtr": 16,
@@ -233,21 +237,27 @@ ABI_SPECS = [
         "f_mwaitHint": 296,
         "f_mwaitExpected": 300,
         "f_armedDeadlineTsc": 304,
+        "f_tcbsPhys": 312,
+        "f_socketsPhys": 320,
+        "f_vfsNodesPhys": 328,
         "f_hhdmBase": 112,
-        "f_ptyTablePhys": 193008,
-        "f_lparHsavePhys": 193016,
-        "f_lparTablePhys": 193024,
-        "f_lparVmExits": 193032,
-        "f_svmCapable": 193040,
-        "f_vmxCapable": 193041,
-        "f_catCapable": 193042,
-        "f_catCosCount": 193043,
-        "f_lparActiveCount": 193044,
-        "f_lparPendingExit": 193046,
-        "f_lparCurCos": 193047,
-        "f_sigFpuHva0": 194136,
-        "f_sigFpuHva1": 194144,
+        "f_apicIds": 38472,
+        "f_ptyTablePhys": 41904,
+        "f_lparHsavePhys": 41912,
+        "f_lparTablePhys": 41920,
+        "f_lparVmExits": 41928,
+        "f_svmCapable": 41936,
+        "f_vmxCapable": 41937,
+        "f_catCapable": 41938,
+        "f_catCosCount": 41939,
+        "f_lparActiveCount": 41940,
+        "f_lparPendingExit": 41942,
+        "f_lparCurCos": 41943,
+        "f_sigFpuHva0": 42008,
+        "f_sigFpuHva1": 42016,
     }),
+    ("TcpSocket", "net_TcpSocket", None, 128, {}),
+    ("VfsNode", "vfs_VfsNode", None, 128, {}),
     ("PtySlot", "pty_PtySlot", None, 256, {}),
     ("LparRunState", "lpar_LparRunState", 184, None, {
         "f_rax": 0,
@@ -380,7 +390,7 @@ def verify_assembly_constants() -> None:
     trap_s = (KERNEL_POC / "boot" / "trap.S").read_text()
     trap_equs = {
         name: int(val, 0)
-        for name, val in re.findall(r"\.equ\s+([A-Z0-9_]+)\s*,\s*([0-9]+|0x[0-9a-fA-F]+)", trap_s)
+        for name, val in re.findall(r"\.equ\s+([A-Z0-9_]+)\s*,\s*(0x[0-9a-fA-F]+|[0-9]+)", trap_s)
     }
     expected_trap = {
         "CL_TICKS": 0, "CL_KERNEL_RSP": 8, "CL_ACTIVE_TCB": 16, "CL_SCRATCH_RSP": 24,
@@ -395,8 +405,8 @@ def verify_assembly_constants() -> None:
         "CL_NVME_IRQS": 240, "CL_VFIO_IRQ_PENDING": 254, "CL_HAS_PCID": 255, "CL_VFIO_IRQS": 264,
         "CL_LAST_TSC": 272, "CL_NEXT_QUANTUM_TSC": 280, "CL_MWAIT_ADDR": 288,
         "CL_MWAIT_HINT": 296, "CL_MWAIT_EXPECTED": 300, "CL_ARMED_DEADLINE_TSC": 304,
-        "CL_HHDM_BASE": 112, "CL_LPAR_TABLE_PHYS": 193024,
-        "CL_LPAR_VMEXITS": 193032, "CL_LPAR_PENDING_EXIT": 193046,
+        "CL_HHDM_BASE": 112, "CL_LPAR_TABLE_PHYS": 41920,
+        "CL_LPAR_VMEXITS": 41928, "CL_LPAR_PENDING_EXIT": 41942,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,
@@ -412,7 +422,7 @@ def verify_assembly_constants() -> None:
     boot_s = (KERNEL_POC / "boot" / "boot.S").read_text()
     boot_equs = {
         name: int(val, 0)
-        for name, val in re.findall(r"\.equ\s+([A-Z0-9_]+)\s*,\s*([0-9]+|0x[0-9a-fA-F]+)", boot_s)
+        for name, val in re.findall(r"\.equ\s+([A-Z0-9_]+)\s*,\s*(0x[0-9a-fA-F]+|[0-9]+)", boot_s)
     }
     expected_boot_cl = {
         "CL_KERNEL_RSP": 8, "CL_ACTIVE_TCB": 16, "CL_TX_RING_PTR": 48, "CL_RX_RING_PTR": 56,
@@ -421,6 +431,9 @@ def verify_assembly_constants() -> None:
         "CL_SOFT_TRAP_MSG_PTR": 160, "CL_SOFT_TRAP_MSG_LEN": 168, "CL_SOFT_TRAP_WHERE_PTR": 176,
         "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192, "CL_HOTSWAP_SYSCALL_RIP": 200,
         "CL_HOTSWAP_TIMER_RIP": 208, "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
+        "CL_TCBS_PHYS": 312, "CL_SOCKETS_PHYS": 320, "CL_VFS_NODES_PHYS": 328, "CL_APIC_IDS": 38472,
+        "TCB_SLAB_BYTES": 0x58000, "SOCK_SLAB_BYTES": 0x10000, "VFS_SLAB_BYTES": 0x10000,
+        "SLAB_PER_CORE": 0x78000,
     }
     for k, v in expected_boot_cl.items():
         if boot_equs.get(k) != v:
@@ -501,6 +514,19 @@ def main() -> int:
         for _, cname, _, _, _ in resolved:
             assertions.append(f"    sizeof(struct {cname}),")
         assertions.append("};")
+        cname_map = {lbl: cn for lbl, cn, _, _, _ in resolved}
+        assertions.append(
+            f'_Static_assert(256 * sizeof(struct {cname_map["Tcb"]}) <= 0x58000, '
+            f'"Tcb 256-slot slab exceeds TCB_SLAB_BYTES");'
+        )
+        assertions.append(
+            f'_Static_assert(512 * sizeof(struct {cname_map["TcpSocket"]}) <= 0x10000, '
+            f'"TcpSocket 512-slot slab exceeds SOCK_SLAB_BYTES");'
+        )
+        assertions.append(
+            f'_Static_assert(480 * sizeof(struct {cname_map["VfsNode"]}) <= 0x10000, '
+            f'"VfsNode 480-slot slab exceeds VFS_SLAB_BYTES");'
+        )
 
         check_c = tmpdir / "abi_check.c"
         check_o = tmpdir / "abi_check.o"

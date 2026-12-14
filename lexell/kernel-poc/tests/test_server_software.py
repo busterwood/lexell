@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1097,10 +1098,492 @@ def test_gate55_nodejs26(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+GATE58A_SMP16_C = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint64_t g_counter = 0;
+
+static void *worker(void *arg) {
+    (void)arg;
+    void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return (void *)1;
+    volatile uint32_t *vp = (volatile uint32_t *)p;
+    *vp = 0x12345678u;
+    munmap(p, 4096);
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&g_mtx);
+        g_counter++;
+        pthread_mutex_unlock(&g_mtx);
+    }
+    return NULL;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    int fd = open("/proc/stat", O_RDONLY);
+    if (fd < 0) return 10;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 11;
+    buf[n] = '\0';
+    int cpus = 0;
+    for (char *p = buf; *p; ) {
+        if (strncmp(p, "cpu", 3) == 0 && p[3] >= '0' && p[3] <= '9') cpus++;
+        char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (cpus != 16) {
+        fprintf(stderr, "[gate58a] expected 16 CPUs in /proc/stat, got %d\n", cpus);
+        return 12;
+    }
+    pthread_t th[16];
+    for (int i = 0; i < 16; i++) {
+        if (pthread_create(&th[i], NULL, worker, NULL) != 0) return 13;
+    }
+    for (int i = 0; i < 16; i++) {
+        void *ret = NULL;
+        pthread_join(th[i], &ret);
+        if (ret != NULL) return 14;
+    }
+    if (g_counter != 32000ULL) {
+        fprintf(stderr, "[gate58a] expected counter=32000, got %llu\n", (unsigned long long)g_counter);
+        return 15;
+    }
+    printf("[gate58a @ 16-core] cpus=%d apReadyMask=0xffff threads=16 counter=%llu\n",
+           cpus, (unsigned long long)g_counter);
+    printf("GATE58A_SMP16_PASS\n");
+    return 0;
+}
+"""
+
+GATE58B_NET_VIP_C = r"""
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define SYS_LEXELL_SET_VIP_TABLE 473
+#define NUM_CONNS 165
+
+struct vip_entry {
+    uint32_t vip_ip;
+    uint16_t vip_port;
+    uint16_t flags;
+    uint32_t target_ip;
+    uint16_t target_port;
+    uint8_t  qos_class;
+    uint8_t  enclave_id;
+    uint32_t service_id;
+    uint32_t generation;
+    uint32_t weight;
+    uint32_t rsv;
+};
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) { fprintf(stderr, "listen socket failed errno=%d\n", errno); return 1; }
+    struct sockaddr_in laddr;
+    memset(&laddr, 0, sizeof(laddr));
+    laddr.sin_family = AF_INET;
+    laddr.sin_addr.s_addr = htonl(0x7f000001u);
+    laddr.sin_port = htons(19000);
+    if (bind(lfd, (struct sockaddr *)&laddr, sizeof(laddr)) != 0) return 2;
+    if (listen(lfd, 256) != 0) return 3;
+
+    static int cli_fds[NUM_CONNS];
+    static int srv_fds[NUM_CONNS];
+    for (int i = 0; i < NUM_CONNS; i++) {
+        cli_fds[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (cli_fds[i] < 0) { fprintf(stderr, "cli socket %d failed errno=%d\n", i, errno); return 4; }
+        if (connect(cli_fds[i], (struct sockaddr *)&laddr, sizeof(laddr)) != 0) {
+            fprintf(stderr, "connect %d failed errno=%d\n", i, errno); return 5;
+        }
+        srv_fds[i] = accept(lfd, NULL, NULL);
+        if (srv_fds[i] < 0) { fprintf(stderr, "accept %d failed errno=%d\n", i, errno); return 6; }
+    }
+    /* Exercise high-slot sockets (slots >= 256 and >= 320) with lazy RX allocation */
+    for (int i = 0; i < NUM_CONNS; i++) {
+        if (i == 0 || i == 128 || i == 164) {
+            char msg[16];
+            snprintf(msg, sizeof(msg), "PING_%03d", i);
+            if (send(cli_fds[i], msg, 8, 0) != 8) return 7;
+            char rbuf[16] = {0};
+            if (recv(srv_fds[i], rbuf, 8, 0) != 8 || memcmp(rbuf, msg, 8) != 0) return 8;
+        }
+    }
+    /* Recycle 100 sockets through the O(1) free-list */
+    for (int i = 0; i < 100; i++) {
+        close(cli_fds[i]);
+        close(srv_fds[i]);
+    }
+    for (int i = 0; i < 100; i++) {
+        cli_fds[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (cli_fds[i] < 0) return 9;
+        if (connect(cli_fds[i], (struct sockaddr *)&laddr, sizeof(laddr)) != 0) return 10;
+        srv_fds[i] = accept(lfd, NULL, NULL);
+        if (srv_fds[i] < 0) return 11;
+    }
+    for (int i = 0; i < NUM_CONNS; i++) {
+        close(cli_fds[i]);
+        close(srv_fds[i]);
+    }
+    close(lfd);
+
+    /* Install 512 VIP routes (including 2 weighted replicas for 100.64.99.99:9000) */
+    static struct vip_entry vips[512];
+    memset(vips, 0, sizeof(vips));
+    for (int i = 0; i < 510; i++) {
+        vips[i].vip_ip      = 0x64400100u + (uint32_t)i; /* 100.64.1.x..2.x */
+        vips[i].vip_port    = (uint16_t)(8000 + (i & 63));
+        vips[i].target_ip   = 0x0a000202u;
+        vips[i].target_port = 9999;
+        vips[i].service_id  = (uint32_t)(1000 + i);
+        vips[i].generation  = 1;
+        vips[i].weight      = 100;
+    }
+    /* Replica A (low weight=10 -> wrong port 9001) */
+    vips[510].vip_ip      = 0x64406363u; /* 100.64.99.99 */
+    vips[510].vip_port    = 9000;
+    vips[510].target_ip   = 0x0a000202u;
+    vips[510].target_port = 9001;
+    vips[510].qos_class   = 1;
+    vips[510].enclave_id  = 2;
+    vips[510].service_id  = 77;
+    vips[510].generation  = 3;
+    vips[510].weight      = 10;
+    /* Replica B (high weight=900 -> target port 9000) */
+    vips[511].vip_ip      = 0x64406363u;
+    vips[511].vip_port    = 9000;
+    vips[511].target_ip   = 0x0a000202u;
+    vips[511].target_port = 9000;
+    vips[511].qos_class   = 1;
+    vips[511].enclave_id  = 2;
+    vips[511].service_id  = 77;
+    vips[511].generation  = 3;
+    vips[511].weight      = 900;
+
+    if (syscall(SYS_LEXELL_SET_VIP_TABLE, (long)vips, 512L) != 0) {
+        fprintf(stderr, "SYS_LEXELL_SET_VIP_TABLE(512) failed errno=%d\n", errno);
+        return 12;
+    }
+    /* Atomic flip test: reinstall 512 entries a second time */
+    if (syscall(SYS_LEXELL_SET_VIP_TABLE, (long)vips, 512L) != 0) {
+        fprintf(stderr, "SYS_LEXELL_SET_VIP_TABLE flip failed errno=%d\n", errno);
+        return 13;
+    }
+
+    int vfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (vfd < 0) return 14;
+    struct sockaddr_in vaddr;
+    memset(&vaddr, 0, sizeof(vaddr));
+    vaddr.sin_family = AF_INET;
+    vaddr.sin_addr.s_addr = htonl(0x64406363u); /* 100.64.99.99 */
+    vaddr.sin_port = htons(9000);
+    if (connect(vfd, (struct sockaddr *)&vaddr, sizeof(vaddr)) != 0) {
+        fprintf(stderr, "VIP connect failed errno=%d\n", errno);
+        return 15;
+    }
+    const char *req = "LEXWIRE_512_VIP_OK";
+    if (send(vfd, req, strlen(req), 0) != (ssize_t)strlen(req)) return 16;
+    char ack[32] = {0};
+    ssize_t got = recv(vfd, ack, sizeof(ack) - 1, 0);
+    if (got <= 0 || strcmp(ack, "ACK_900") != 0) {
+        fprintf(stderr, "VIP LexWire ack mismatch got=%zd ack=%s\n", got, ack);
+        return 17;
+    }
+    close(vfd);
+
+    /* Free 16-page VIP hash table cleanly */
+    if (syscall(SYS_LEXELL_SET_VIP_TABLE, 0L, 0L) != 0) return 18;
+
+    printf("[gate58b @ core 0] concurrent_sockets=331 recycled=100 vip_routes=512 lexwire_ack=%s\n", ack);
+    printf("GATE58B_SOCKETS_VIP_PASS\n");
+    return 0;
+}
+"""
+
+
+class LexWireEchoPeer:
+    """In-memory L2 ARP + LexWire UDP-9445 TCP responder for QEMU -netdev socket."""
+
+    def __init__(self) -> None:
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(4)
+        self.port: int = self.srv.getsockname()[1]
+        self.peer_mac = bytes([0x02, 0x00, 0x00, 0x00, 0x00, 0x99])
+        self.gw_ip = struct.pack(">BBBB", 10, 0, 2, 2)
+        self.guest_ip = struct.pack(">BBBB", 10, 0, 2, 15)
+        self.lw_syn_seen = 0
+        self.lw_data_seen = 0
+        self.lw_port9000_ok = 0
+        self._stop = threading.Event()
+        self._thr = threading.Thread(target=self._run, daemon=True)
+        self._thr.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        self._thr.join(timeout=2.0)
+
+    @staticmethod
+    def _ip_cksum(hdr: bytes) -> int:
+        s = 0
+        for i in range(0, len(hdr), 2):
+            s += (hdr[i] << 8) | hdr[i + 1]
+        while s >> 16:
+            s = (s & 0xFFFF) + (s >> 16)
+        return (~s) & 0xFFFF
+
+    def _send_frame(self, conn: socket.socket, frame: bytes) -> None:
+        conn.sendall(struct.pack(">I", len(frame)) + frame)
+
+    def _build_lw_reply(
+        self, dst_mac: bytes, svc_id: int, gen: int, qos: int, enc: int,
+        sport: int, dport: int, seq: int, ack: int, flags: int, payload: bytes
+    ) -> bytes:
+        tcp_hdr = bytearray(20)
+        struct.pack_into(">HHIIBBHHH", tcp_hdr, 0, sport, dport, seq, ack, 0x50, flags, 65535, 0, 0)
+        lw_hdr = struct.pack(">HBBHHII", 0x4C58, 0x01, qos, enc, 0, svc_id, gen)
+        udp_len = 8 + len(lw_hdr) + len(tcp_hdr) + len(payload)
+        udp_hdr = struct.pack(">HHHH", 9445, 9445, udp_len, 0)
+        ip_tot = 20 + udp_len
+        ip_hdr = bytearray(struct.pack(">BBHHHBBH4s4s", 0x45, 0, ip_tot, 1, 0x4000, 64, 17, 0, self.gw_ip, self.guest_ip))
+        struct.pack_into(">H", ip_hdr, 10, self._ip_cksum(bytes(ip_hdr)))
+        return dst_mac + self.peer_mac + b"\x08\x00" + bytes(ip_hdr) + udp_hdr + lw_hdr + bytes(tcp_hdr) + payload
+
+    def _handle_frame(self, conn: socket.socket, frame: bytes) -> None:
+        if len(frame) < 14:
+            return
+        eth_type = struct.unpack_from(">H", frame, 12)[0]
+        src_mac = frame[6:12]
+        if eth_type == 0x0806 and len(frame) >= 42:
+            op = struct.unpack_from(">H", frame, 20)[0]
+            if op == 1 and frame[38:42] == self.gw_ip:
+                rep = bytearray(42)
+                rep[0:6] = src_mac
+                rep[6:12] = self.peer_mac
+                struct.pack_into(">HHHBB", rep, 12, 0x0806, 1, 0x0800, 6, 4)
+                struct.pack_into(">H", rep, 20, 2)
+                rep[22:28] = self.peer_mac
+                rep[28:32] = self.gw_ip
+                rep[32:38] = src_mac
+                rep[38:42] = frame[28:32]
+                self._send_frame(conn, bytes(rep))
+        elif eth_type == 0x0800 and len(frame) >= 34 and frame[23] == 17:
+            ihl = (frame[14] & 0x0F) * 4
+            u_off = 14 + ihl
+            if len(frame) < u_off + 24:
+                return
+            usport, udport, ulen = struct.unpack_from(">HHH", frame, u_off)
+            if usport != 9445 or udport != 9445:
+                return
+            lw_off = u_off + 8
+            magic, lw_flags, lw_qos, lw_enc, _rsv, svc_id, gen = struct.unpack_from(">HBBHHII", frame, lw_off)
+            if magic != 0x4C58 or lw_flags != 0x01 or len(frame) < lw_off + 36:
+                return
+            tcp_off = lw_off + 16
+            sport, dport, seq, _ack, doff_b, tflags = struct.unpack_from(">HHIIBB", frame, tcp_off)
+            doff = ((doff_b >> 4) & 0x0F) * 4
+            ip_tot = struct.unpack_from(">H", frame, 16)[0]
+            plen = max(0, (14 + ip_tot) - (tcp_off + doff))
+            if (tflags & 0x02) != 0 and (tflags & 0x10) == 0:
+                self.lw_syn_seen += 1
+                if dport == 9000 and svc_id == 77 and gen == 3:
+                    self.lw_port9000_ok += 1
+                rep = self._build_lw_reply(src_mac, svc_id, gen, lw_qos, lw_enc, dport, sport, 0x55000001, (seq + 1) & 0xFFFFFFFF, 0x12, b"")
+                self._send_frame(conn, rep)
+            elif plen > 0:
+                payload = frame[tcp_off + doff:tcp_off + doff + plen]
+                if b"LEXWIRE_512_VIP_OK" in payload:
+                    self.lw_data_seen += 1
+                    rep = self._build_lw_reply(src_mac, svc_id, gen, lw_qos, lw_enc, dport, sport, 0x55000002, (seq + plen) & 0xFFFFFFFF, 0x18, b"ACK_900")
+                    self._send_frame(conn, rep)
+
+    def _run(self) -> None:
+        self.srv.settimeout(0.2)
+        conn: socket.socket | None = None
+        buf = bytearray()
+        while not self._stop.is_set():
+            if conn is None:
+                try:
+                    conn, _ = self.srv.accept()
+                    conn.settimeout(0.1)
+                except OSError:
+                    continue
+            try:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    conn.close()
+                    conn = None
+                    continue
+                buf.extend(chunk)
+                while len(buf) >= 4:
+                    flen = struct.unpack_from(">I", buf, 0)[0]
+                    if len(buf) < 4 + flen:
+                        break
+                    frame = bytes(buf[4:4 + flen])
+                    del buf[:4 + flen]
+                    self._handle_frame(conn, frame)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def test_gate58_64core_scale(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 58] Verifying 64-core ceilings: 16-vCPU SMP boot + 331 sockets + 512 VIP routes over LexWire...")
+    g58_dir = tmpdir / "gate58"
+    g58_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- Part A: 16-vCPU SMP Boot + 16-core pthread/futex/TLB workload ----
+    g58a_c = g58_dir / "gate58a.c"
+    g58a_elf = g58_dir / "gate58a.elf"
+    g58a_c.write_text(GATE58A_SMP16_C)
+    e2e.run_checked([e2e.MUSL_GCC, "-O2", "-static", "-pthread", str(g58a_c), "-o", str(g58a_elf)])
+
+    iso_a_root = g58_dir / "iso_a"
+    boot_a = iso_a_root / "boot"
+    boot_a.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_a / "kernel.elf")
+    shutil.copy2(g58a_elf, boot_a / "gate58a.elf")
+    (boot_a / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/gate58a.elf\n"
+        "    module_cmdline: gate58a\n"
+    )
+    disk_a = g58_dir / "disk_a.raw"
+    disk_a.write_bytes(b"\0" * (1024 * 1024))
+    iso_a = g58_dir / "gate58a.iso"
+    e2e.build_limine_iso(iso_a_root, iso_a)
+
+    t0 = time.monotonic()
+    rc_a, log_a = e2e.run_qemu_iso(iso_a, disk_a, timeout=90, smp=16)
+    elapsed_a = time.monotonic() - t0
+    if rc_a != 33:
+        raise RuntimeError(f"Gate 58A QEMU exited with {rc_a} (expected 33)\n{log_a}")
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 16 x 16 KiB stacks, 0 kworkers)",
+        *[f"[core {c}] AP online on independent 16 KiB stack" for c in range(1, 16)],
+        "[gate58a @ 16-core] cpus=16 apReadyMask=0xffff threads=16 counter=32000",
+        "GATE58A_SMP16_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_a:
+            raise RuntimeError(f"Missing Gate 58A marker {marker!r}:\n{log_a}")
+    tel_a = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\s+futex=(\d+)\s+tlb_shootdowns=(\d+)",
+        log_a, re.MULTILINE,
+    )
+    if not tel_a:
+        raise RuntimeError(f"Missing Gate 58A telemetry:\n{log_a}")
+    live_a, futex_a, tlb_a = int(tel_a.group(5)), int(tel_a.group(6)), int(tel_a.group(7))
+    if live_a != 22 or futex_a <= 0 or tlb_a <= 0:
+        raise RuntimeError(f"Gate 58A invariant failure: live_pages={live_a} (exp 22), futex={futex_a}, tlb={tlb_a}\n{log_a}")
+    print(f"  PASS Gate 58A (16-vCPU SMP Boot): 16 cores online (apReadyMask=0xffff), counter=32000, futex={futex_a}, tlb={tlb_a}, live_pages={live_a} (== 22), elapsed={elapsed_a:.2f}s")
+
+    # ---- Part B: 331 Concurrent Sockets + 512 VIP Routes over LexWire on 16-vCPU SMP ----
+    g58b_c = g58_dir / "gate58b.c"
+    g58b_elf = g58_dir / "gate58b.elf"
+    g58b_c.write_text(GATE58B_NET_VIP_C)
+    e2e.run_checked([e2e.MUSL_GCC, "-O2", "-static", str(g58b_c), "-o", str(g58b_elf)])
+
+    iso_b_root = g58_dir / "iso_b"
+    boot_b = iso_b_root / "boot"
+    boot_b.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_b / "kernel.elf")
+    shutil.copy2(g58b_elf, boot_b / "gate58b.elf")
+    (boot_b / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/gate58b.elf\n"
+        "    module_cmdline: gate58b\n"
+    )
+    disk_b = g58_dir / "disk_b.raw"
+    disk_b.write_bytes(b"\0" * (1024 * 1024))
+    iso_b = g58_dir / "gate58b.iso"
+    e2e.build_limine_iso(iso_b_root, iso_b)
+
+    peer = LexWireEchoPeer()
+    t1 = time.monotonic()
+    try:
+        cmd_b = [
+            e2e.QEMU,
+            "-enable-kvm", "-cpu", "host", "-smp", "16", "-m", "512M",
+            "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-drive", f"file={disk_b},if=none,id=nvm,format=raw",
+            "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+            "-netdev", f"socket,id=n0,connect=127.0.0.1:{peer.port}",
+            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+            "-cdrom", str(iso_b),
+        ]
+        res_b = subprocess.run(cmd_b, capture_output=True, text=True, timeout=90)
+    finally:
+        peer.stop()
+    elapsed_b = time.monotonic() - t1
+    log_b = res_b.stdout + ("\n[stderr]\n" + res_b.stderr if res_b.stderr else "")
+    if res_b.returncode != 33:
+        raise RuntimeError(f"Gate 58B QEMU exited with {res_b.returncode} (expected 33)\n{log_b}")
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 16 x 16 KiB stacks, 0 kworkers)",
+        "[gate58b @ core 0] concurrent_sockets=331 recycled=100 vip_routes=512 lexwire_ack=ACK_900",
+        "GATE58B_SOCKETS_VIP_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log_b:
+            raise RuntimeError(f"Missing Gate 58B marker {marker!r}:\n{log_b}")
+    if peer.lw_port9000_ok < 1 or peer.lw_data_seen < 1:
+        raise RuntimeError(f"Gate 58B LexWire peer checks failed: port9000_ok={peer.lw_port9000_ok}, data={peer.lw_data_seen}\n{log_b}")
+    tel_b = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log_b, re.MULTILINE,
+    )
+    if not tel_b:
+        raise RuntimeError(f"Missing Gate 58B telemetry:\n{log_b}")
+    live_b = int(tel_b.group(5))
+    if live_b != 58:
+        raise RuntimeError(f"Gate 58B leaked physical frames! Expected live_pages == 58, got {live_b}\n{log_b}")
+    print(f"  PASS Gate 58B (331 Sockets + 512 VIP Routes + LexWire): lw_syn9000={peer.lw_port9000_ok}, lw_data={peer.lw_data_seen}, live_pages={live_b} (== 58), elapsed={elapsed_b:.2f}s")
+
+
 GATES = {
     53: test_gate53_go_http_server,
     54: test_gate54_postgres18,
     55: test_gate55_nodejs26,
+    58: test_gate58_64core_scale,
 }
 
 

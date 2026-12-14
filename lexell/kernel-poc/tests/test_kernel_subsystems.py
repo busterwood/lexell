@@ -128,8 +128,8 @@ fn runStep10Vfs(
         }
     }
     core0.pool.freeFrame(pm, chunkPhys)
-    if core0.vfs.nodes[bigIdx].size != 131072 { return 1003 }
-    if core0.vfs.nodes[bigIdx].capBytes != 131072 { return 1004 }
+    if core0.vfs.nodes()[bigIdx].size != 131072 { return 1003 }
+    if core0.vfs.nodes()[bigIdx].capBytes != 131072 { return 1004 }
     if core0.pool.livePages() != baseline + 32 { return 1005 }
 
     // Verify contents across the 128 KiB file
@@ -141,12 +141,12 @@ fn runStep10Vfs(
 
     // chmod check
     if core0.vfs.chmod("/tmp/big.bin".bytes(), 0x1ed) != 0 { return 1008 }
-    if (core0.vfs.nodes[bigIdx].mode & 0x0fff) != 0x1ed { return 1009 }
+    if (core0.vfs.nodes()[bigIdx].mode & 0x0fff) != 0x1ed { return 1009 }
     if core0.vfs.chmod("/tmp/missing".bytes(), 0x1a4) != -2 { return 1010 }
 
     // truncateTo shrink + re-extend zero check + truncate to 0 frees pages
     if core0.vfs.truncateTo(mut &core0.pool, pm, bigIdx, 100) != 0 { return 1011 }
-    if core0.vfs.nodes[bigIdx].size != 100 { return 1012 }
+    if core0.vfs.nodes()[bigIdx].size != 100 { return 1012 }
     if core0.vfs.truncateTo(mut &core0.pool, pm, bigIdx, 200) != 0 { return 1013 }
     if core0.vfs.readFile(pm, bigIdx, 100, mut &rblk) != 64 { return 1014 }
     for k in 0..64 {
@@ -285,17 +285,33 @@ pub fn bspMain(
 
     if step == 1 {
         // Stage 3: PMM + 4-level VM + real static ELF64 loader
-        core0.coreId    = 0
-        core0.hasSerial = true
-        core0.activeIdx = 0xff
-        core0.hhdmBase  = hhdmBase
-        core0.serial    = uart.Uart16550.initCom1()
+        core0.coreId       = 0
+        core0.hasSerial    = true
+        core0.activeIdx    = 0xff
+        core0.hhdmBase     = hhdmBase
+        core0.tcbsPhys     = 0x0200_0000
+        core0.socketsPhys  = 0x0205_8000
+        core0.vfsNodesPhys = 0x0206_8000
+        core0.vfs.hhdmBase  = hhdmBase
+        core0.vfs.nodesPhys = core0.vfsNodesPhys
+        core0.net.hhdmBase  = hhdmBase
+        core0.net.socketsPhys = core0.socketsPhys
+        core0.net.initSockets()
+        core0.serial       = uart.Uart16550.initCom1()
         core0.serial.writeStr("[host-test] Stage 3 starting\\n")
 
-        core1.coreId    = 1
-        core1.hasSerial = false
-        core1.activeIdx = 0xff
-        core1.hhdmBase  = hhdmBase
+        core1.coreId       = 1
+        core1.hasSerial    = false
+        core1.activeIdx    = 0xff
+        core1.hhdmBase     = hhdmBase
+        core1.tcbsPhys     = 0x0207_8000
+        core1.socketsPhys  = 0x020d_0000
+        core1.vfsNodesPhys = 0x020e_0000
+        core1.vfs.hhdmBase  = hhdmBase
+        core1.vfs.nodesPhys = core1.vfsNodesPhys
+        core1.net.hhdmBase  = hhdmBase
+        core1.net.socketsPhys = core1.socketsPhys
+        core1.net.initSockets()
 
         let halfLen = (USABLE_LEN / 2) & pmm.PAGE_MASK
         core0.pool = pmm.FramePool.init(USABLE_BASE, USABLE_BASE + halfLen)
@@ -380,10 +396,10 @@ pub fn bspMain(
 
         // Verify spawnLoadedElf initializes TCB slot 0 properly
         sched.spawnLoadedElf(core0, 0, loaded)
-        if core0.tcbs[0].regs.rip != loaded.entryRip { return 114 }
-        if core0.tcbs[0].regs.rsp != loaded.initialRsp { return 115 }
-        if core0.tcbs[0].regs.cr3 != loaded.cr3 { return 116 }
-        if core0.tcbs[0].regs.rflags != 0x0202 { return 117 }
+        if core0.tcbs()[0].regs.rip != loaded.entryRip { return 114 }
+        if core0.tcbs()[0].regs.rsp != loaded.initialRsp { return 115 }
+        if core0.tcbs()[0].regs.cr3 != loaded.cr3 { return 116 }
+        if core0.tcbs()[0].regs.rflags != 0x0202 { return 117 }
         match core0.popReady() {
             Some(slot) { if slot != 0 { return 118 } }
             None       { return 119 }
@@ -400,8 +416,8 @@ pub fn bspMain(
         initQueueDescriptors(pm, p0)
 
         core0.blkQueue.initFromHandoff(p0, p1, db0Va, 0)
-        core0.tcbs[3].state = tcb.TaskState.Waiting
-        core0.tcbs[3].cont  = tcb.SyscallCont.WaitVirtioBlk{physDst: STAGE4_DATA_PHYS, len: 4096}
+        core0.tcbs()[3].state = tcb.TaskState.Waiting
+        core0.tcbs()[3].cont  = tcb.SyscallCont.WaitVirtioBlk{physDst: STAGE4_DATA_PHYS, len: 4096}
 
         let waiter = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 3, byteLen: 4096, enclave: wlm.EnclaveTag.defaultInteractive()}
         if !core0.blkQueue.trySubmit4k(pm, false, 17, STAGE4_DATA_PHYS, waiter, wlm.EnclaveTag.defaultInteractive()) {
@@ -425,8 +441,8 @@ pub fn bspMain(
 
         if core0.blkQueue.lastUsedIdx != 1 { return 301 }
         if core0.blkQueue.freeSlotMask != 0xffff_ffff { return 302 }
-        if core0.tcbs[3].regs.rax != 4096 { return 303 }
-        match core0.tcbs[3].cont {
+        if core0.tcbs()[3].regs.rax != 4096 { return 303 }
+        match core0.tcbs()[3].cont {
             tcb.SyscallCont.None {}
             else { return 304 }
         }
@@ -900,9 +916,9 @@ pub fn bspMain(
         core0.vfs.loadTarArchive(tar, tarVaddr)
         let motdIdx = core0.vfs.find("/etc/motd".bytes())
         if motdIdx < 0 { return 908 }
-        if !core0.vfs.nodes[motdIdx].isInitrd { return 909 }
-        if core0.vfs.nodes[motdIdx].dataAddr != tarVaddr + 512 { return 910 }
-        if core0.vfs.nodes[motdIdx].size != 12 { return 911 }
+        if !core0.vfs.nodes()[motdIdx].isInitrd { return 909 }
+        if core0.vfs.nodes()[motdIdx].dataAddr != tarVaddr + 512 { return 910 }
+        if core0.vfs.nodes()[motdIdx].size != 12 { return 911 }
 
         var rbuf: [32]byte = [0; 32]
         let gotMotd = core0.vfs.readFile(pm, motdIdx, 0, mut &rbuf)
@@ -928,7 +944,7 @@ pub fn bspMain(
         for i in 0..128 { w2[i] = byte(i + 0x11) }
         if core0.vfs.writeFile(mut &core0.pool, pm, fIdx, 5000, &w2) != 128 { return 918 }
         if core0.pool.livePages() != baseline + 2 { return 919 }
-        if core0.vfs.nodes[fIdx].size != 5128 { return 920 }
+        if core0.vfs.nodes()[fIdx].size != 5128 { return 920 }
 
         var rcheck: [256]byte = [0; 256]
         if core0.vfs.readFile(pm, fIdx, 0, mut &rcheck) != 256 { return 921 }
@@ -1052,10 +1068,10 @@ pub fn bspMain(
         }
         core0.ticks = 10
         core0.lastBatchRunTick = 10
-        core0.tcbs[10].enclave = batchEnc
-        core0.tcbs[11].enclave = wlm.EnclaveTag.defaultInteractive()
-        core0.tcbs[12].enclave = slaEnc
-        core0.tcbs[13].enclave = wlm.EnclaveTag.criticalSys()
+        core0.tcbs()[10].enclave = batchEnc
+        core0.tcbs()[11].enclave = wlm.EnclaveTag.defaultInteractive()
+        core0.tcbs()[12].enclave = slaEnc
+        core0.tcbs()[13].enclave = wlm.EnclaveTag.criticalSys()
 
         core0.enqueueReady(10)
         core0.enqueueReady(11)
@@ -1610,7 +1626,7 @@ pub fn bspMain(
         req.pathLen = 8
         copyLit(mut &req.path, 0, "seed.txt")
         if !core0.lexfs.enqueueWaiter(req) { return 1704 }
-        core0.lexfs.active = match core0.lexfs.popWaiter() { Some(r) { r } None { return 1705 } }
+        if !core0.lexfs.popWaiterToActive() { return 1705 }
         lexfs.writeActiveReqToShm(mut &core0.lexfs, pm, core0.lexfs.active.op, 0, 2, 0, 0, 0x1a4, true)
         let hdr = pm.sliceMut[lexfs.LexFsShmHdr](core0.lexfs.shmPhys[0], 1)
         if hdr[0].magic != lexfs.LEXFS_SHM_MAGIC || hdr[0].op != lexfs.OP_OPEN_CREATE || hdr[0].pathLen != 8 { return 1706 }
@@ -1643,32 +1659,32 @@ pub fn bspMain(
         core0.nextPid = 4
         core0.dynArenaBase = 0
         for t in 0..tcb.MAX_TCBS {
-            core0.tcbs[t].state = tcb.TaskState.Free
-            core0.tcbs[t].id = 0
+            core0.tcbs()[t].state = tcb.TaskState.Free
+            core0.tcbs()[t].id = u16(0)
         }
-        core0.tcbs[0].state = tcb.TaskState.Running
-        core0.tcbs[0].id = 1
-        core0.tcbs[0].tgid = 1
-        core0.tcbs[0].pgid = 1
-        core0.tcbs[0].parentIdx = 0xff
-        core0.tcbs[0].generation = 1
-        core0.tcbs[0].utimeTicks = 250
-        core0.tcbs[0].brkBase = 0x400000
-        core0.tcbs[0].brkCurrent = 0x410000
-        core0.tcbs[0].execPathLen = 9
-        copyLit(mut &core0.tcbs[0].execPath, 0, "/bin/init")
+        core0.tcbs()[0].state = tcb.TaskState.Running
+        core0.tcbs()[0].id = u16(1)
+        core0.tcbs()[0].tgid = u16(1)
+        core0.tcbs()[0].pgid = u16(1)
+        core0.tcbs()[0].parentIdx = byte(0xff)
+        core0.tcbs()[0].generation = u16(1)
+        core0.tcbs()[0].utimeTicks = u32(250)
+        core0.tcbs()[0].brkBase = u64(0x400000)
+        core0.tcbs()[0].brkCurrent = u64(0x410000)
+        core0.tcbs()[0].execPathLen = u16(9)
+        copyLit(mut &core0.tcbs()[0].execPath, 0, "/bin/init")
 
-        core0.tcbs[1].state = tcb.TaskState.Waiting
-        core0.tcbs[1].id = 2
-        core0.tcbs[1].tgid = 2
-        core0.tcbs[1].pgid = 2
-        core0.tcbs[1].parentIdx = 0
-        core0.tcbs[1].generation = 2
-        core0.tcbs[1].utimeTicks = 140
-        core0.tcbs[1].brkBase = 0x500000
-        core0.tcbs[1].brkCurrent = 0x520000
-        core0.tcbs[1].execPathLen = 9
-        copyLit(mut &core0.tcbs[1].execPath, 0, "/bin/htop")
+        core0.tcbs()[1].state = tcb.TaskState.Waiting
+        core0.tcbs()[1].id = u16(2)
+        core0.tcbs()[1].tgid = u16(2)
+        core0.tcbs()[1].pgid = u16(2)
+        core0.tcbs()[1].parentIdx = byte(0)
+        core0.tcbs()[1].generation = u16(2)
+        core0.tcbs()[1].utimeTicks = u32(140)
+        core0.tcbs()[1].brkBase = u64(0x500000)
+        core0.tcbs()[1].brkCurrent = u64(0x520000)
+        core0.tcbs()[1].execPathLen = u16(9)
+        copyLit(mut &core0.tcbs()[1].execPath, 0, "/bin/htop")
 
         // Verify lookupPath & expandSelfPath
         let mRoot = procfs.lookupPath(core0, "/proc".bytes())
@@ -1696,8 +1712,8 @@ pub fn bspMain(
         match vm.mapUserPage(mut &core0.pool, pm, dirCr3, 0x400000, dirPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
             Ok(_) {} Err(_) { return 1908 }
         }
-        core0.tcbs[0].regs.cr3 = dirCr3
-        core0.tcbs[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 0, offset: 0}
+        core0.tcbs()[0].regs.cr3 = dirCr3
+        core0.tcbs()[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 0, offset: 0}
         let dRootLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
         if dRootLen == 0 || dRootLen > 4096 { return 1909 }
         let dRootSlice = pm.sliceMut[byte](dirPhys, 4096)
@@ -1705,7 +1721,7 @@ pub fn bspMain(
         let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 16384)
         for i in 0..16384 { out[i] = 0 }
         for i in 0..int(dRootLen) { out[13824 + i] = dRootSlice[i] }
-        core0.tcbs[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 2, offset: 0}
+        core0.tcbs()[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 2, offset: 0}
         let dPidLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
         if dPidLen == 0 || dPidLen > 1024 { return 1910 }
         for i in 0..int(dPidLen) { out[15360 + i] = dRootSlice[i] }
@@ -1859,41 +1875,41 @@ fn runStep21(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
 fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64): i32 {
     // H1B Host: Tcb 256-FD overflow frame alloc/clone/free + EpollInst 256-watch frame zero-leak
     let baseLive = core0.pool.livePages()
-    core0.tcbs[0].extraFdsPhys = 0
-    core0.tcbs[1].extraFdsPhys = 0
+    core0.tcbs()[0].extraFdsPhys = u64(0)
+    core0.tcbs()[1].extraFdsPhys = u64(0)
     for f in 0..tcb.INLINE_FDS {
-        core0.tcbs[0].fds[f] = tcb.emptyFd()
-        core0.tcbs[1].fds[f] = tcb.emptyFd()
+        core0.tcbs()[0].fds[f] = tcb.emptyFd()
+        core0.tcbs()[1].fds[f] = tcb.emptyFd()
     }
 
     // 1. Inline FD (< 32) allocates 0 overflow frames
     if !core0.setFd(pm, 0, 5, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0}) {
         return 2201
     }
-    if core0.tcbs[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2202 }
+    if core0.tcbs()[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2202 }
     let _c5 = core0.setFd(pm, 0, 5, tcb.emptyFd())
 
     // 2. Overflow FD (>= 32) allocates exactly 1 lazy 4 KiB frame
     if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_DEV_ZERO, flags: 2, targetIdx: 77, offset: 1234}) {
         return 2203
     }
-    if core0.tcbs[0].extraFdsPhys == 0 || core0.pool.livePages() != baseLive + 1 { return 2204 }
+    if core0.tcbs()[0].extraFdsPhys == 0 || core0.pool.livePages() != baseLive + 1 { return 2204 }
     let g200 = core0.getFd(pm, 0, 200)
     if g200.kind != tcb.FD_DEV_ZERO || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
 
     // 3. cloneExtraFds clones overflow frame + freeExtraFds frees cleanly
     if !core0.cloneExtraFds(pm, 1, 0) { return 2206 }
-    if core0.tcbs[1].extraFdsPhys == 0 || core0.tcbs[1].extraFdsPhys == core0.tcbs[0].extraFdsPhys { return 2207 }
+    if core0.tcbs()[1].extraFdsPhys == 0 || core0.tcbs()[1].extraFdsPhys == core0.tcbs()[0].extraFdsPhys { return 2207 }
     if core0.pool.livePages() != baseLive + 2 { return 2208 }
     let c200 = core0.getFd(pm, 1, 200)
     if c200.kind != tcb.FD_DEV_ZERO || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
     core0.freeExtraFds(pm, 1)
-    if core0.tcbs[1].extraFdsPhys != 0 || core0.pool.livePages() != baseLive + 1 { return 2210 }
+    if core0.tcbs()[1].extraFdsPhys != 0 || core0.pool.livePages() != baseLive + 1 { return 2210 }
 
     // 4. maybeFreeExtraFdsIfEmpty reclaims frame when all >= 32 FDs are cleared
     let _ = core0.setFd(pm, 0, 200, tcb.emptyFd())
     core0.maybeFreeExtraFdsIfEmpty(pm, 0)
-    if core0.tcbs[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2211 }
+    if core0.tcbs()[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2211 }
 
     // 5. Open 200 FDs + EpollInst 256-watch frame + 180 epoll watches + closeAllFds zero-leak
     let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, kernelCr3Phys) { Ok(c) { c } Err(_) { return 2212 } }
@@ -1901,7 +1917,7 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     let _um = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
         Ok(_) { true } Err(_) { return 2214 }
     }
-    core0.tcbs[0].regs.cr3 = uCr3
+    core0.tcbs()[0].regs.cr3 = uCr3
     for f in 0..200 {
         let slot = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0})
         if slot < 0 { return 2215 }
@@ -1923,8 +1939,8 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
 
     fdops.closeAllFds(mut &core0, pm, 0)
     let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
-    core0.tcbs[0].regs.cr3 = 0
-    if core0.tcbs[0].extraFdsPhys != 0 || core0.epolls[eIdx].used || core0.epolls[eIdx].watchesPhys != 0 {
+    core0.tcbs()[0].regs.cr3 = u64(0)
+    if core0.tcbs()[0].extraFdsPhys != 0 || core0.epolls[eIdx].used || core0.epolls[eIdx].watchesPhys != 0 {
         return 2220
     }
     if core0.pool.livePages() != baseLive { return 2221 }
@@ -1941,11 +1957,11 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     let _um = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
         Ok(_) { true } Err(_) { return 2304 }
     }
-    core0.tcbs[0].id = 10; core0.tcbs[0].pgid = 10; core0.tcbs[0].regs.cr3 = uCr3; core0.tcbs[0].state = tcb.TaskState.Running
-    core0.tcbs[1].id = 11; core0.tcbs[1].pgid = 11; core0.tcbs[1].regs.cr3 = uCr3; core0.tcbs[1].state = tcb.TaskState.Ready
-    core0.tcbs[1].sigHandlers[28] = 0x1000
-    core0.tcbs[1].sigHandlers[2] = 0x1000
-    core0.tcbs[1].sigPending = 0
+    core0.tcbs()[0].id = u16(10); core0.tcbs()[0].pgid = u16(10); core0.tcbs()[0].regs.cr3 = uCr3; core0.tcbs()[0].state = tcb.TaskState.Running
+    core0.tcbs()[1].id = u16(11); core0.tcbs()[1].pgid = u16(11); core0.tcbs()[1].regs.cr3 = uCr3; core0.tcbs()[1].state = tcb.TaskState.Ready
+    core0.tcbs()[1].sigHandlers[28] = u64(0x1000)
+    core0.tcbs()[1].sigHandlers[2] = u64(0x1000)
+    core0.tcbs()[1].sigPending = u64(0)
 
     let slot = pty.openMaster(mut &core0, pm)
     if slot != 0 || core0.ptyTablePhys == 0 { return 2305 }
@@ -1977,14 +1993,14 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     // TIOCSWINSZ -> 30x68 + SIGWINCH(28) queued on slave
     ring.putU16LE(mut &uBytes, 0, 30); ring.putU16LE(mut &uBytes, 2, 68)
     if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x5414, 0x0040_0000) != 0 { return 2317 }
-    if (core0.tcbs[1].sigPending & (u64(1) << 27)) == 0 { return 2318 }
+    if (core0.tcbs()[1].sigPending & (u64(1) << 27)) == 0 { return 2318 }
     if pty.handleIoctl(mut &core0, pm, 1, 0, false, 0x5413, 0x0040_0010) != 0 { return 2319 }
     if uBytes[16] != 30 || uBytes[18] != 68 { return 2320 }
 
     // Ctrl+C (0x03) -> SIGINT(2) queued on slave + ^C echoed to master
     uBytes[0] = 0x03; wr = 0
     if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 1, mut &wr) != 1 { return 2321 }
-    if (core0.tcbs[1].sigPending & (u64(1) << 1)) == 0 { return 2322 }
+    if (core0.tcbs()[1].sigPending & (u64(1) << 1)) == 0 { return 2322 }
     if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 16) != 3 { return 2323 }
     if uBytes[64] != byte('^') || uBytes[65] != byte('C') { return 2324 }
 
@@ -1996,8 +2012,8 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     fdops.closeAllFds(mut &core0, pm, 0)
     fdops.closeAllFds(mut &core0, pm, 1)
     let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
-    core0.tcbs[0].regs.cr3 = 0; core0.tcbs[1].regs.cr3 = 0
-    core0.tcbs[0].state = tcb.TaskState.Free; core0.tcbs[1].state = tcb.TaskState.Free
+    core0.tcbs()[0].regs.cr3 = u64(0); core0.tcbs()[1].regs.cr3 = u64(0)
+    core0.tcbs()[0].state = tcb.TaskState.Free; core0.tcbs()[1].state = tcb.TaskState.Free
     if core0.ptyTablePhys != 0 || core0.pool.livePages() != baseLive { return 2327 }
     return 0
 }
@@ -2137,7 +2153,7 @@ HOST_C_DRIVER = """\
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define RAM_BYTES        (32u * 1024u * 1024u)
+#define RAM_BYTES        (36u * 1024u * 1024u)
 #define REPORT_PHYS      0x00001000ULL
 #define STAGE4_DATA_PHYS 0x00004000ULL
 
@@ -2252,7 +2268,7 @@ int main(int argc, char **argv) {
 
     _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
-    _Static_assert(sizeof(struct __CORE_TYPE__) <= 196608, "CoreLocal sizeof exceeded 196608");
+    _Static_assert(sizeof(struct __CORE_TYPE__) <= 65536, "CoreLocal sizeof exceeded 65536");
     assert(g_core0.f_inCommitSection == 0);
     assert(g_core1.f_inCommitSection == 0);
     printf("PASS CoreLocal.inCommitSection ABI/default: offset=149, sizeof=%zu, default=0\\n", sizeof(struct __CORE_TYPE__));

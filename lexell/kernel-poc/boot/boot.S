@@ -1,4 +1,4 @@
-/* boot/boot.S -- Freestanding x86_64 Limine dynamic N-core (up to 16) bootstrap for LexellKernel */
+/* boot/boot.S -- Freestanding x86_64 Limine dynamic N-core (up to 64) bootstrap for LexellKernel */
 .intel_syntax noprefix
 
 .extern bspMain
@@ -30,6 +30,14 @@
 .equ CL_HOTSWAP_TIMER_RIP,   208
 .equ CL_HOTSWAP_BLK_RIP,     216
 .equ CL_HOTSWAP_UPDATE_IDT,  224
+.equ CL_TCBS_PHYS,           312
+.equ CL_SOCKETS_PHYS,        320
+.equ CL_VFS_NODES_PHYS,      328
+.equ CL_APIC_IDS,            38472
+.equ TCB_SLAB_BYTES,         0x58000
+.equ SOCK_SLAB_BYTES,        0x10000
+.equ VFS_SLAB_BYTES,         0x10000
+.equ SLAB_PER_CORE,          0x78000
 
 .equ REG_RAX,          0
 .equ REG_RBX,          8
@@ -159,6 +167,10 @@ KernelBootInfo:
 .align 4096
 idt_table:
     .skip (256 * 16)
+
+.align 64
+boot_apic_ids:
+    .skip 64
 
 /* =========================================================================
  * 4. BOOT HELPERS & ENTRY POINTS
@@ -869,28 +881,34 @@ _start_bsp:
     jl .Lentropy_loop
     pop rbx
 
-    /* Pass 1: Count CPUs (clamped 1..16) and record LAPIC IDs */
+    /* Pass 1: Count CPUs (clamped 1..64) and record LAPIC IDs */
     mov dword ptr [rbx + 88], 1
     mov rax, qword ptr [rip + limine_smp_resp]
     test rax, rax
     jz .Ldone_smp_count
     mov edx, dword ptr [rax + 12]       /* bsp_lapic_id */
     mov byte ptr [rbx + 64], dl
-    mov byte ptr [rbx + 136], dl        /* apicIds[0] */
+    mov byte ptr [rbx + 136], dl        /* BootInfo.apicIds[0] */
+    mov byte ptr [rip + boot_apic_ids], dl
     mov rcx, qword ptr [rax + 16]       /* cpu_count */
     cmp rcx, 2
     jl .Ldone_smp_count
     mov r8, qword ptr [rax + 24]        /* cpus** */
     xor r9d, r9d
     mov r12d, 1                         /* discovered cpuCount (BSP = 1) */
+    lea r11, [rip + boot_apic_ids]
 .Lcount_ap:
-    cmp r12d, 16
+    cmp r12d, 64
     jge .Lsave_smp_count
     mov r10, qword ptr [r8 + r9 * 8]
     mov eax, dword ptr [r10 + 4]        /* lapic_id */
     cmp eax, edx
     je .Lnext_count_ap
-    mov byte ptr [rbx + r12 + 136], al  /* apicIds[k] */
+    mov byte ptr [r11 + r12], al        /* boot_apic_ids[k] */
+    cmp r12d, 16
+    jge .Lchk_ap1_id
+    mov byte ptr [rbx + r12 + 136], al  /* BootInfo.apicIds[k] (0..15) */
+.Lchk_ap1_id:
     cmp r12d, 1
     jne .Lchk_ap2_id
     mov byte ptr [rbx + 65], al         /* ap1ApicId */
@@ -912,8 +930,8 @@ _start_bsp:
     mov dword ptr [rbx + 88], r12d
 .Ldone_smp_count:
 
-    /* Dynamic N-core arena & SPSC ring carving from start of usablePhysBase */
-    mov eax, dword ptr [rbx + 88]       /* cpuCount (1..16) */
+    /* Dynamic N-core arena, SPSC rings & per-core TCB/Socket/VFS slabs from usablePhysBase */
+    mov eax, dword ptr [rbx + 88]       /* cpuCount (1..64) */
     mov r12, rax
     mov r13, rax
     shl r13, 18                         /* coreBytes = cpuCount * 262144 */
@@ -925,11 +943,13 @@ _start_bsp:
 .Lhave_ring_cnt:
     imul rcx, rcx, 33024                /* ringBytes = max(cpuCount - 1, 1) * 33024 */
     lea r14, [r13 + rcx + 4095]
-    and r14, -4096                      /* totalCarved rounded up to 4096 */
+    and r14, -4096                      /* ringsEndOff rounded up to 4096 */
+    imul rax, r12, SLAB_PER_CORE        /* slabBytes = cpuCount * 480 KiB */
+    lea r10, [r14 + rax]                /* totalCarved (4096-aligned) */
 
     mov r15, qword ptr [rbx + 16]       /* dynPhys = usablePhysBase */
-    add qword ptr [rbx + 16], r14       /* usablePhysBase += totalCarved */
-    sub qword ptr [rbx + 24], r14       /* usablePhysLen -= totalCarved */
+    add qword ptr [rbx + 16], r10       /* usablePhysBase += totalCarved */
+    sub qword ptr [rbx + 24], r10       /* usablePhysLen -= totalCarved */
 
     mov r8, qword ptr [rbx + 0]         /* hhdmBase */
     add r8, r15                         /* r8 = dynArenaBase */
@@ -937,14 +957,16 @@ _start_bsp:
     lea r9, [r8 + r13]                  /* r9 = dynRingBase */
     mov qword ptr [rbx + 104], r9       /* info.dynRingBase */
 
-    /* Zero entire carved arena + SPSC rings */
+    /* Zero entire carved arena + SPSC rings + per-core slabs */
     mov rdi, r8
-    mov rcx, r14
+    mov rcx, r10
     shr rcx, 3
     xor eax, eax
     rep stosq
 
-    /* Initialize per-core GDT, GDTR, TSS, fpuPoolPtr, bootCoreId, activeIdx, tx/rx ring ptrs */
+    add r15, r14                        /* r15 = dynSlabPhys = dynPhys + ringsEndOff */
+
+    /* Initialize per-core GDT, GDTR, TSS, fpuPoolPtr, slabs, apicIds, bootCoreId, activeIdx, tx/rx ring ptrs */
     xor r13d, r13d                      /* k = 0 */
 .Linit_core_loop:
     mov r14, r13
@@ -969,10 +991,23 @@ _start_bsp:
     pop r9
     pop r8
 
-    lea rax, [r14 + 196608]
+    lea rax, [r14 + 65536]
     mov qword ptr [r14 + CL_FPU_POOL_PTR], rax
     mov byte ptr  [r14 + CL_BOOT_CORE_ID], r13b
     mov byte ptr  [r14 + CL_ACTIVE_IDX], 0xff
+
+    imul rax, r13, SLAB_PER_CORE
+    add rax, r15
+    mov qword ptr [r14 + CL_TCBS_PHYS], rax
+    add rax, TCB_SLAB_BYTES
+    mov qword ptr [r14 + CL_SOCKETS_PHYS], rax
+    add rax, SOCK_SLAB_BYTES
+    mov qword ptr [r14 + CL_VFS_NODES_PHYS], rax
+
+    lea rsi, [rip + boot_apic_ids]
+    lea rdi, [r14 + CL_APIC_IDS]
+    mov ecx, 8
+    rep movsq
 
     test r13, r13
     jz .Linit_core0_rings
@@ -1135,7 +1170,7 @@ rt_kernel_panic:
     or  rax, rdx
     test rax, rax
     jz .Lhard_panic
-    cmp dword ptr [rax + CL_SCHEMA_VERSION], 1
+    cmp dword ptr [rax + CL_SCHEMA_VERSION], 2
     jne .Lhard_panic
     cmp qword ptr [rax + CL_KERNEL_RSP], 0
     je .Lhard_panic
