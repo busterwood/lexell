@@ -39,7 +39,7 @@ if [ -n "${KERNEL_ELF:-}" ] && [ -f "${KERNEL_ELF}" ]; then
 else
     "${AS}" --64 "${KERNEL_POC}/boot/boot.S" -o "${WORK_DIR}/boot.o"
     "${AS}" --64 "${KERNEL_POC}/boot/trap.S" -o "${WORK_DIR}/trap.o"
-    "${LEXELLC}" "${KERNEL_POC}/kernel/boot.lxl" --kernel --emit-obj -L "${KERNEL_POC}/lib" -o "${WORK_DIR}/lexell_kernel.o"
+    "${LEXELLC}" "${KERNEL_POC}/kernel/boot.lxl" --kernel --emit-obj -O -L "${KERNEL_POC}/lib" -o "${WORK_DIR}/lexell_kernel.o"
     "${LD}" -m elf_x86_64 -nostdlib -static --no-undefined -z max-page-size=0x1000 \
         -T "${KERNEL_POC}/boot/kernel.ld" "${WORK_DIR}/boot.o" "${WORK_DIR}/trap.o" "${WORK_DIR}/lexell_kernel.o" \
         -o "${ESP_ROOT}/boot/kernel.elf"
