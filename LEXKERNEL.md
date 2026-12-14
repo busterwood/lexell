@@ -122,8 +122,8 @@ LexKernel keeps its core kernel permanently tiny (**under 30,000 lines**) and mo
 
 → Deep dive: **[Tickless Idle, Cloud Readiness, Security Hardening & Built-In Virtualization](lexell/kernel-poc/docs/POWER_AND_CLOUD.md)**
 
-### 8. Replace Kubernetes, Docker & Envoy across 3–16 servers in under 1 MB (`LexSysplex`)
-Running a resilient multi-server cluster shouldn't cost gigabytes of RAM and millions of lines of control-plane plumbing. **LexSysplex** coordinates 3 to 16 servers with a single **`652 KiB` daemon** and a tiny built-in routing table:
+### 8. Replace Kubernetes, Docker & Envoy across 3–16-server cells in under 1 MB (`LexSysplex`)
+Running a resilient multi-server cluster shouldn't cost gigabytes of RAM and millions of lines of control-plane plumbing. **LexSysplex** coordinates rack-sized cells of **3 to 16 servers** (deliberately bounded for blast-radius isolation and millisecond speed — scale to hundreds of servers by running independent cells side by side) with a single **`652 KiB` daemon** and a tiny built-in routing table:
 - **No overlay networks or sidecar proxies:** Unmodified apps talk to cluster services over standard sockets with zero port collisions, automatic priority propagation across servers, and built-in stale-route protection so packets can never leak across tenants.
 - **5-millisecond deduplicated deployments:** Shared binaries and libraries are stored once across services and verified locally before traffic switches over, with strict per-service memory limits so one noisy app can never starve a server.
 - **Automatic failover when a server dies:** If a server loses power (`kill -9` on an entire VM), a quorum-fenced hot standby takes over in **2 to 4 milliseconds** with **zero lost committed transactions** — while stateless workers on other nodes ride through network splits uninterrupted.
