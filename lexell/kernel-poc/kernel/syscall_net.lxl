@@ -157,6 +157,19 @@ pub fn sysBind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64,
     } else if port < 1024 && (core.tcbs[idx].caps & tcb.CAP_NET_PRIV) == 0 {
         return ~u64(0) // -EPERM
     }
+    let sctx = core.getServiceCtx(pm, idx)
+    if sctx.virtualIp != 0 && (ip == 0 || ip == sctx.virtualIp) {
+        let wp = if sctx.wirePort != 0 { sctx.wirePort } else { u16(49152 + sIdx) }
+        let _ = core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
+            lwEnabled: 1, lwStale: 0, lwQos: core.tcbs[idx].enclave.qosClass, ownerTcb: byte(idx),
+            lwEnclaveId: 0, logicalPort: port, lwServiceId: sctx.serviceId, lwGen: sctx.serviceGen, logicalIp: sctx.virtualIp
+        })
+        core.net.sockets[sIdx].localIp   = 0
+        core.net.sockets[sIdx].localPort = wp
+        core.net.sockets[sIdx].state     = net.SOCK_BOUND
+        return 0
+    }
+    core.net.clearSockLw(pm, sIdx)
     core.net.sockets[sIdx].localIp   = ip
     core.net.sockets[sIdx].localPort = port
     core.net.sockets[sIdx].state     = net.SOCK_BOUND
@@ -186,6 +199,20 @@ pub fn sysConnect(
         dstIp = net.LOOPBACK_IP
     }
     let sIdx = int(sRes)
+    if (dstIp & 0xffc0_0000) == 0x6440_0000 {
+        var ve = net.VipRouteEntry{ vipIp: 0, vipPort: 0, flags: 0, targetIp: 0, targetPort: 0, qosClass: 0, enclaveId: 0, serviceId: 0, generation: 0, weight: 0, rsv: 0 }
+        if !core.net.lookupVip(pm, dstIp, dstPort, mut &ve) {
+            return Some(~u64(110)) // -ECONNREFUSED
+        }
+        let _ = core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
+            lwEnabled: 1, lwStale: 0, lwQos: ve.qosClass, ownerTcb: byte(idx),
+            lwEnclaveId: u16(ve.enclaveId), logicalPort: dstPort, lwServiceId: ve.serviceId, lwGen: ve.generation, logicalIp: dstIp
+        })
+        dstIp   = ve.targetIp
+        dstPort = ve.targetPort
+    } else {
+        core.net.clearSockLw(pm, sIdx)
+    }
     let rc   = core.net.tcpConnect(mut &core.pool, pm, sIdx, dstIp, dstPort)
     if rc == 0 {
         return Some(0)
@@ -245,15 +272,18 @@ pub fn sysGetSockOrPeerName(
 
     var ip: u32   = 0
     var port: u16 = 0
+    let lw = core.net.getSockLw(pm, sIdx)
     if isPeer {
         if (s.state != net.SOCK_ESTABLISHED && s.state != net.SOCK_CLOSE_WAIT) || s.remotePort == 0 {
             return ~u64(106) // -ENOTCONN
         }
-        ip   = s.remoteIp
-        port = s.remotePort
+        ip   = if lw.lwEnabled != 0 && lw.logicalIp != 0 { lw.logicalIp } else { s.remoteIp }
+        port = if lw.lwEnabled != 0 && lw.logicalPort != 0 { lw.logicalPort } else { s.remotePort }
     } else {
-        port = s.localPort
-        ip   = if s.localIp != 0 {
+        port = if lw.lwEnabled != 0 && lw.logicalPort != 0 { lw.logicalPort } else { s.localPort }
+        ip   = if lw.lwEnabled != 0 && lw.logicalPort != 0 {
+            lw.logicalIp
+        } else if s.localIp != 0 {
             s.localIp
         } else if s.isLoopback {
             net.LOOPBACK_IP
@@ -371,7 +401,8 @@ pub fn sysGetsockopt(
             if olen >= 4 {
                 var valBuf: [4]byte = [0; 4]
                 if optname == 4 && core.net.sockets[sIdx].state == net.SOCK_CLOSED {
-                    ring.putU32LE(mut &valBuf, 0, 111) // ECONNREFUSED
+                    let errVal: u32 = if core.net.isSockStale(pm, sIdx) { 104 } else { 111 }
+                    ring.putU32LE(mut &valBuf, 0, errVal)
                 }
                 let _u1 = uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, optvalVa, &valBuf)
                 ring.putU32LE(mut &lenBuf, 0, 4)
@@ -426,6 +457,12 @@ fn tryAcceptReady(
     }
     core.net.sockets[childIdx].accepted = true
     core.net.sockets[childIdx].refCount = 1
+    if core.net.isLwEnabled(pm, childIdx) {
+        var lw = core.net.getSockLw(pm, childIdx)
+        lw.ownerTcb = byte(idx)
+        let _ = core.net.setSockLw(mut &core.pool, pm, childIdx, lw)
+        if lw.lwQos == 1 && core.tcbs[idx].enclave.qosClass > 1 { core.tcbs[idx].enclave.qosClass = 1 }
+    }
     return Some(u64(newFd))
 }
 
@@ -497,6 +534,42 @@ fn socketWriteUdpFromUser(
     return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
 }
 
+fn tcpWriteKbuf(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    userVa: u64,
+    count: u64
+): u64 {
+    var kbuf: [1460]byte = [0; 1460]
+    var done: u64 = 0
+    while done < count {
+        let rem  = count - done
+        let step = if rem > 1460 { 1460 } else { int(rem) }
+        if !uaccess.copyFromUser(pm, cr3, userVa + done, mut &kbuf[0..step]) {
+            if done > 0 { return done }
+            return ~u64(13) // -EFAULT
+        }
+        let sent = core.net.tcpQueueData(pm, sockIdx, &kbuf[0..step])
+        if sent < 0 {
+            if done > 0 {
+                core.net.txDrain(pm, sockIdx)
+                return done
+            }
+            return 0 -% u64(-sent)
+        }
+        done += u64(sent)
+        if sent < i32(step) {
+            break
+        }
+    }
+    if done > 0 {
+        core.net.txDrain(pm, sockIdx)
+    }
+    return done
+}
+
 fn tcpWriteFromUser(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -540,32 +613,7 @@ fn tcpWriteFromUser(
             return u64(toQueue)
         }
     }
-    var kbuf: [1460]byte = [0; 1460]
-    var done: u64 = 0
-    while done < count {
-        let rem  = count - done
-        let step = if rem > 1460 { 1460 } else { int(rem) }
-        if !uaccess.copyFromUser(pm, cr3, userVa + done, mut &kbuf[0..step]) {
-            if done > 0 { return done }
-            return ~u64(13) // -EFAULT
-        }
-        let sent = core.net.tcpQueueData(pm, sockIdx, &kbuf[0..step])
-        if sent < 0 {
-            if done > 0 {
-                core.net.txDrain(pm, sockIdx)
-                return done
-            }
-            return 0 -% u64(-sent)
-        }
-        done += u64(sent)
-        if sent < i32(step) {
-            break
-        }
-    }
-    if done > 0 {
-        core.net.txDrain(pm, sockIdx)
-    }
-    return done
+    return tcpWriteKbuf(core, pm, cr3, sockIdx, userVa, count)
 }
 
 pub fn socketWriteFromUser(
@@ -1138,6 +1186,12 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     if core.net.ready {
         core.net.tick = u32((arch.loadAcquireU64(&core.ticks) +% 1) & 0xffff_ffff)
         if rxReady { let _ = core.net.poll(mut &core.pool, pm) }
+        if core.net.slaBoostMask != 0 {
+            let m = core.net.slaBoostMask; core.net.slaBoostMask = 0
+            for bt in 0..tcb.MAX_TCBS {
+                if (m & (u64(1) << bt)) != 0 && core.tcbs[bt].enclave.qosClass > 1 { core.tcbs[bt].enclave.qosClass = 1 }
+            }
+        }
         if core.net.activeCount > 0 && core.net.tick != core.net.lastRetransTick {
             core.net.lastRetransTick = core.net.tick
             core.net.tickRetransmit(pm)
@@ -1175,7 +1229,7 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
                     core.enqueueReady(byte(t))
                 } else if s.state == net.SOCK_CLOSED || s.state == net.SOCK_FREE {
                     core.tcbs[t].cont     = tcb.SyscallCont.None
-                    core.tcbs[t].regs.rax = ~u64(110) // -ECONNREFUSED
+                    core.tcbs[t].regs.rax = if core.net.isSockStale(pm, int(sockIdx)) { ~u64(103) } else { ~u64(110) }
                     core.enqueueReady(byte(t))
                 }
             }
@@ -1819,4 +1873,25 @@ pub fn serviceMuxWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64
             else {}
         }
     }
+}
+
+pub fn sysSetVipTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, userBufVa: u64, count: u64): u64 {
+    if (core.tcbs[idx].caps & tcb.CAP_NET_PRIV) == 0 { return ~u64(0) }
+    if count > u64(net.VIP_MAX_ENTRIES) { return ~u64(21) }
+    if count == 0 {
+        if core.net.vipTablePhys != 0 { core.pool.freeFrame(pm, core.net.vipTablePhys); core.net.vipTablePhys = 0 }
+        core.net.vipCount = 0
+        return 0
+    }
+    if userBufVa == 0 { return ~u64(13) }
+    if core.net.vipTablePhys == 0 {
+        match core.pool.allocZeroed(pm) {
+            Some(p) { core.net.vipTablePhys = p }
+            None    { return ~u64(11) }
+        }
+    }
+    let dst = pm.sliceMut[byte](core.net.vipTablePhys, int(count) * 32)
+    if !uaccess.copyFromUser(pm, core.tcbs[idx].regs.cr3, userBufVa, dst) { return ~u64(13) }
+    core.net.vipCount = u16(count)
+    return 0
 }

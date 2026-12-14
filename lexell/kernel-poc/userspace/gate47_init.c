@@ -77,6 +77,10 @@ int main(void) {
         fprintf(stderr, "[gate47_init] failed to copy /etc/sysplex.conf\n");
         return 3;
     }
+    int is_gate48 = (stat("/etc/gate48", &st) == 0);
+    if (is_gate48 && stat("/etc/gate48_manifest.txt", &st) == 0) {
+        (void)copy_file_sync("/etc/gate48_manifest.txt", "/mnt/etc/gate48_manifest.txt");
+    }
 
     pid_t daemon_pid = fork();
     if (daemon_pid < 0) return 4;
@@ -93,7 +97,8 @@ int main(void) {
         probe_pid = fork();
         if (probe_pid < 0) return 5;
         if (probe_pid == 0) {
-            char *const argv[] = { "/bin/lexplex", "--probe", "--conf", "/mnt/etc/sysplex.conf", NULL };
+            char *probe_flag = is_gate48 ? "--probe48" : "--probe";
+            char *const argv[] = { "/bin/lexplex", probe_flag, "--conf", "/mnt/etc/sysplex.conf", NULL };
             execve("/bin/lexplex", argv, LEXPLEX_ENVP);
             fprintf(stderr, "[gate47_init] execve /bin/lexplex --probe failed errno=%d\n", errno);
             _exit(127);
@@ -112,6 +117,7 @@ int main(void) {
         return 7;
     }
 
-    printf("[gate47_init] %s GATE47_NODE_CLEAN_EXIT\n", cfg.hostname);
+    printf("[gate47_init] %s %s\n", cfg.hostname,
+           is_gate48 ? "GATE48_NODE_CLEAN_EXIT" : "GATE47_NODE_CLEAN_EXIT");
     return 0;
 }

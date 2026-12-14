@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -64,6 +65,12 @@ class L2VirtualSwitch:
         self.raft_tcp_9440 = 0
         self.gossip_udp_9441 = 0
         self.http_tcp_9442 = 0
+        self.lexwire_udp_9445 = 0
+        self.lexwire_magic_ok = 0
+        self.lexwire_qos1_frames = 0
+        self.lexwire_mss1360_frames = 0
+        self.lexwire_max_tcp_payload = 0
+        self.lexwire_stale_nacks = 0
         self.dropped_partition = 0
 
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -106,8 +113,28 @@ class L2VirtualSwitch:
                         self.raft_tcp_9440 += 1
                     elif sport == 9442 or dport == 9442:
                         self.http_tcp_9442 += 1
-                elif proto == 17 and (sport == 9441 or dport == 9441):
-                    self.gossip_udp_9441 += 1
+                elif proto == 17:
+                    if sport == 9441 or dport == 9441:
+                        self.gossip_udp_9441 += 1
+                    elif sport == 9445 and dport == 9445 and len(frame) >= 14 + ihl + 8 + 16:
+                        self.lexwire_udp_9445 += 1
+                        lw_off = 14 + ihl + 8
+                        magic, lw_flags, lw_qos, _enc, _rsv, _svc, _gen = struct.unpack_from(">HBBHHII", frame, lw_off)
+                        if magic == 0x4C58:
+                            self.lexwire_magic_ok += 1
+                            if lw_flags == 0x80:
+                                self.lexwire_stale_nacks += 1
+                            elif lw_flags == 0x01 and len(frame) >= lw_off + 16 + 20:
+                                tcp_off = lw_off + 16
+                                tcp_doff = ((frame[tcp_off + 12] >> 4) & 0x0F) * 4
+                                ip_tot = struct.unpack_from(">H", frame, 16)[0]
+                                tcp_plen = max(0, (14 + ip_tot) - (tcp_off + tcp_doff))
+                                if tcp_plen > self.lexwire_max_tcp_payload:
+                                    self.lexwire_max_tcp_payload = tcp_plen
+                                if tcp_plen == 1360:
+                                    self.lexwire_mss1360_frames += 1
+                                if lw_qos == 1 and frame[15] == 0xB8:
+                                    self.lexwire_qos1_frames += 1
 
     def _forward_frame(self, src_sock: socket.socket, frame: bytes) -> None:
         if len(frame) < 14:
@@ -469,6 +496,235 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate48_lexcas_lexwire_vip(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 48] Booting 3-VM live KVM cluster for LexCAS + LexWire VIP + memLimitPages...")
+    g48_dir = tmpdir / "gate48_sysplex"
+    g48_dir.mkdir(parents=True, exist_ok=True)
+
+    lxl_watch = [
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        e2e.KERNEL_POC / "user" / "lexcas.lxl",
+        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
+        e2e.LXLC,
+    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
+    lexplex_bin = e2e._compile_cached_lxl_bin(
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        "lexplex",
+        g48_dir / "lexplex",
+        lxl_watch,
+    )
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
+
+    init_elf = g48_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+    svc_elf = g48_dir / "sysplex_echo_svc.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "sysplex_echo_svc.c"),
+        "-o", str(svc_elf),
+    ])
+    cli_elf = g48_dir / "sysplex_vip_client.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "sysplex_vip_client.c"),
+        "-o", str(cli_elf),
+    ])
+
+    # Pack sysplex_echo_svc via tools/lexpack.py and verify chunk deduplication
+    lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+    cas_dir = g48_dir / "cas_node0"
+    pack_res = e2e.run_checked(["python3", str(lexpack), "pack", str(svc_elf), str(cas_dir)])
+    pack_info = json.loads(pack_res.stdout.strip())
+    mhash = pack_info["manifest_hash"]
+
+    # Verify deduplication on a second tree sharing sysplex_echo_svc.elf + extra file
+    dedup_dir_a = g48_dir / "dedup_a"
+    dedup_dir_b = g48_dir / "dedup_b"
+    dedup_dir_a.mkdir()
+    dedup_dir_b.mkdir()
+    shutil.copy2(svc_elf, dedup_dir_a / "svc.elf")
+    shutil.copy2(svc_elf, dedup_dir_b / "svc.elf")
+    (dedup_dir_b / "extra.txt").write_text("extra\n")
+    dedup_res = e2e.run_checked([
+        "python3", str(lexpack), "verify-dedup", str(dedup_dir_a), str(dedup_dir_b), str(g48_dir / "cas_dedup"),
+    ])
+    dedup_info = json.loads(dedup_res.stdout.strip())
+    print(f"  [Gate 48 lexpack] manifest={mhash[:16]}... bytes={pack_info['total_bytes']} "
+          f"chunks={pack_info['total_chunks']} dedup_saved={dedup_info['second']['dedup_saved_bytes']}B")
+
+    conf_dir = g48_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+
+    sw = L2VirtualSwitch()
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = g48_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "etc/gate48", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "etc/gate48_manifest.txt", (mhash + "\n").encode(), 0o644)
+                    e2e.add_tar_bytes(tf, "bin/sysplex_echo_svc", svc_elf.read_bytes(), 0o755)
+                if i == 2:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_vip_client", cli_elf.read_bytes(), 0o755)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"sysplex{i}", str(ext4_img)])
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 30.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if i == 0 and rcs[0] != 33:
+                    raise RuntimeError(f"Gate 48 Node 0 exited early rc={rcs[0]}")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    for i in range(3):
+        if rcs[i] != 33:
+            raise RuntimeError(f"Gate 48 Node {i} QEMU exited rc={rcs[i]}\n{full_logs[i]}")
+        if "GATE48_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 48 Node {i} missing GATE48_NODE_CLEAN_EXIT\n{full_logs[i]}")
+
+    for marker in ("GATE48_DEPLOY_PASS", "GATE48_VIP_SLA_OOM_PASS", "GATE48_STALE_NACK_PASS", "GATE48_PROBE_PASS"):
+        if marker not in full_logs[0]:
+            raise RuntimeError(f"Gate 48 Node 0 missing {marker}:\n{full_logs[0]}")
+
+    m_dep = re.search(r"GATE48_DEPLOY_PASS leader=(\d+) term=(\d+) deploy_ms=(\d+) chunks_fetched=(\d+) bytes_fetched=(\d+)", full_logs[0])
+    assert m_dep is not None
+    deploy_ms = int(m_dep.group(3))
+    chunks_fetched = int(m_dep.group(4))
+    bytes_fetched = int(m_dep.group(5))
+    if deploy_ms >= 15:
+        raise RuntimeError(f"Gate 48 deploy_ms={deploy_ms}ms >= 15ms budget!")
+    m_vip = re.search(r"GATE48_VIP_SLA_OOM_PASS (.+)", full_logs[0])
+    m_stale = re.search(r"GATE48_STALE_NACK_PASS (.+)", full_logs[0])
+    print(f"  [Gate 48 live] {m_vip.group(1) if m_vip else ''}")
+    print(f"  [Gate 48 stale] {m_stale.group(1) if m_stale else ''}")
+
+    if sw.lexwire_udp_9445 == 0 or sw.lexwire_magic_ok != sw.lexwire_udp_9445:
+        raise RuntimeError(f"Gate 48 LexWire magic/count mismatch: udp9445={sw.lexwire_udp_9445} magic_ok={sw.lexwire_magic_ok}")
+    if sw.lexwire_qos1_frames == 0:
+        raise RuntimeError("Gate 48 observed 0 QOS_LATENCY_SLA (qos=1, TOS=0xB8) LexWire frames on wire!")
+    if sw.lexwire_max_tcp_payload == 0 or sw.lexwire_max_tcp_payload > 1360 or sw.lexwire_mss1360_frames < 3:
+        raise RuntimeError(
+            f"Gate 48 MSS<=1360 segmentation failed: max_payload={sw.lexwire_max_tcp_payload} "
+            f"mss1360_frames={sw.lexwire_mss1360_frames}"
+        )
+    if sw.lexwire_stale_nacks < 1:
+        raise RuntimeError(f"Gate 48 observed 0 LEXWIRE_STALE_ROUTE NACKs on wire!")
+
+    live_list: list[int] = []
+    for i in range(3):
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 48 Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        live_list.append(lp)
+        if lp != 60:
+            raise RuntimeError(f"Gate 48 Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 48 node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    print(
+        f"  PASS Gate 48 (LexSysplex S2 LexCAS + LexWire VIP + Quota): deploy_ms={deploy_ms}ms, "
+        f"cas_fetched={chunks_fetched} chunks ({bytes_fetched}B), live_pages={live_list}, "
+        f"wire(lw9445={sw.lexwire_udp_9445}, magic_ok={sw.lexwire_magic_ok}, qos1={sw.lexwire_qos1_frames}, "
+        f"max_tcp_payload={sw.lexwire_max_tcp_payload}<=1360, mss1360={sw.lexwire_mss1360_frames}, "
+        f"stale_nacks={sw.lexwire_stale_nacks}), elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -476,9 +732,10 @@ def main() -> int:
         tmpdir = Path(tmp)
         kbuild = e2e.test_kernel_invariants(tmpdir)
         test_gate47_3node_cluster(tmpdir, kbuild)
+        test_gate48_lexcas_lexwire_vip(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATE 47 (LEXSYSPLEX MILESTONE S1) PASSED!")
+    print("GATES 47 & 48 (LEXSYSPLEX MILESTONES S1 + S2) PASSED!")
     let_unused = fuzz_line
     return 0
 

@@ -12,16 +12,32 @@ import "fs"
 import "strings"
 import "binary"
 import "time"
+import "ffi"
 import "crypto_ecc" as ecc
 import "crypto_hash" as ch
 import "./lexdb_repl_net" as raft
+import "./lexcas" as cas
 
-extern "c" fn cSyscall3(n: int, a1: int, a2: int, a3: int): int as "syscall"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
 extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
 extern "c" fn cIoctl(fd: i32, req: int, arg: mut &[byte]): i32 as "ioctl"
 extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cFork(): i32 as "fork"
+extern "c" fn cExecl6(path: &[byte], arg0: &[byte], arg1: &[byte], arg2: &[byte], arg3: &[byte], arg4: &[byte], nullArg: int): i32 as "execl"
+extern "c" fn cKill(pid: i32, sig: i32): i32 as "kill"
+extern "c" fn cWaitpid(pid: i32, status: mut &i32, opts: i32): i32 as "waitpid"
+extern "c" fn cPipe(fds: mut &[i32]): i32 as "pipe"
+extern "c" fn cDup2(oldfd: i32, newfd: i32): i32 as "dup2"
+extern "c" fn cReadFd(fd: i32, buf: mut &[byte], n: int): int as "read"
+extern "c" fn cWriteFd(fd: i32, buf: &[byte], n: int): int as "write"
+extern "c" fn cFsync(fd: i32): i32 as "fsync"
+extern "c" fn cOpenRW(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn cExit(code: i32): never as "_exit"
 
-const SYS_LEXELL_SET_ENCLAVE = 452
+const SYS_LEXELL_SET_ENCLAVE     = 452
+const SYS_LEXELL_DROP_CAPS       = 468
+const SYS_LEXELL_SET_VIP_TABLE   = 473
+const SYS_LEXELL_SET_SERVICE_CTX = 474
 
 type PeerConf = record {
     id: int
@@ -311,6 +327,24 @@ type PeerConnTable = record {
 }
 
 type StopBox = record { stop: bool }
+
+type VipEntry = value record {
+    vipIp: u32
+    vipPort: u16
+    targetNode: int
+    targetIp: u32
+    targetPort: u16
+    qosClass: int
+    enclaveId: int
+    serviceId: int
+    generation: int
+}
+
+type RuntimeState = record {
+    svcPid: i32
+    satPid: i32
+    vipRoutes: []VipEntry
+}
 
 type DaemonState = record {
     cfg: SysplexConf
@@ -864,16 +898,98 @@ fn parseJsonField(body: &str, key: &str): str {
     return out
 }
 
+fn httpReplyBytes(c: &net.Conn, data: &[byte]) {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+              len(data).toStr() + "\r\nConnection: close\r\n\r\n"
+    if c.writeStr(&hdr).isOk() && len(data) > 0 {
+        if c.write(data).isOk() && len(data) > 16384 {
+            var eofBuf = array(16, byte(0))
+            let _r = c.readFor(mut &eofBuf, 500)
+        }
+    }
+}
+
+fn parseIpv4U32(s: &str): u32 {
+    match parseIpv4(s) {
+        Some(b) { return (u32(b[0]) << 24) | (u32(b[1]) << 16) | (u32(b[2]) << 8) | u32(b[3]) }
+        None { return u32(0) }
+    }
+}
+
+fn cStrBytes(s: &str): []byte {
+    var b: []byte = withCapacity(len(s) + 1)
+    for x in s.bytes() { append(mut &b, x) }
+    append(mut &b, byte(0))
+    return b
+}
+
+fn applyVipTable(rt: &task.Shared[RuntimeState], gossip: &task.Shared[GossipState]): int {
+    var routes: []VipEntry = []
+    rt.with(fn(r: mut &RuntimeState) {
+        for x in &r.vipRoutes { append(mut &routes, x) }
+    })
+    let n = len(routes)
+    if n == 0 {
+        return cSyscall(SYS_LEXELL_SET_VIP_TABLE, 0, 0, 0, 0, 0)
+    }
+    var weights: []int = []
+    gossip.with(fn(g: mut &GossipState) {
+        for r in &routes {
+            var w = 1000
+            if r.targetNode >= 0 && r.targetNode < len(g.peers) {
+                let pg = g.peers[r.targetNode]
+                if !pg.alive { w = 1 }
+                else {
+                    w = 1000 - pg.wlmSlaDepth * 10
+                    if w < 10 { w = 10 }
+                }
+            }
+            append(mut &weights, w)
+        }
+    })
+    var buf = array(n * 32, byte(0))
+    for i in 0..n {
+        let r = routes[i]
+        let off = i * 32
+        binary.setU32LE(mut &buf, off + 0, int(r.vipIp))
+        binary.setU16LE(mut &buf, off + 4, int(r.vipPort))
+        binary.setU32LE(mut &buf, off + 8, int(r.targetIp))
+        binary.setU16LE(mut &buf, off + 12, int(r.targetPort))
+        buf[off + 14] = byte(r.qosClass & 0xff)
+        buf[off + 15] = byte(r.enclaveId & 0xff)
+        binary.setU32LE(mut &buf, off + 16, r.serviceId)
+        binary.setU32LE(mut &buf, off + 20, r.generation)
+        binary.setU32LE(mut &buf, off + 24, weights[i])
+    }
+    var m = ffi.alloc(n * 32)
+    for j in 0..(n * 32) { m.set(j, buf[j]) }
+    var pBox = ffi.alloc(8)
+    pBox.setPtr(0, m.ptr())
+    var ptrInt = 0
+    for b in 0..8 { ptrInt |= (int(pBox.get(b)) << (b * 8)) }
+    return cSyscall(SYS_LEXELL_SET_VIP_TABLE, ptrInt, n, 0, 0, 0)
+}
+
+fn stopPid(pid: i32) {
+    if pid > i32(0) {
+        let _k = cKill(pid, i32(9))
+        var st: i32 = 0
+        let _w = cWaitpid(pid, mut &st, i32(0))
+    }
+}
+
 type HttpConnArg = record {
     c: net.Conn
+    cfg: SysplexConf
     mbox: task.Shared[Mailbox]
     gossip: task.Shared[GossipState]
     stopFlag: task.Shared[StopBox]
     peerBoxes: []task.Shared[PeerOutbox]
+    rt: task.Shared[RuntimeState]
 }
 
 fn handleHttpClient(arg: HttpConnArg): int {
-    let HttpConnArg{c: c, mbox: mbox, gossip: gossip, stopFlag: stopFlag, peerBoxes: peerBoxes} = move(arg)
+    let HttpConnArg{c: c, cfg: cfg, mbox: mbox, gossip: gossip, stopFlag: stopFlag, peerBoxes: peerBoxes, rt: rt} = move(arg)
     var buf = array(4096, byte(0))
     var total = 0
     var hdrEnd = -1
@@ -1016,7 +1132,274 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
 
+    if method == "GET" && strings.startsWith(&path, "/cas/manifest/") {
+        let h = path[14..len(path)].toStr()
+        if !cas.isValidHash(&h) { httpReply(&c, "400 Bad Request", "{\"error\":\"bad hash\"}\n"); return 0 }
+        match cas.readVerified(&cas.manifestPath("/mnt/var/lexcas", &h), &h) {
+            Ok(b) { httpReplyBytes(&c, &b) }
+            Err(_) { httpReply(&c, "404 Not Found", "{\"error\":\"missing manifest\"}\n") }
+        }
+        return 0
+    }
+
+    if method == "GET" && strings.startsWith(&path, "/cas/chunk/") {
+        let h = path[11..len(path)].toStr()
+        if !cas.isValidHash(&h) { httpReply(&c, "400 Bad Request", "{\"error\":\"bad hash\"}\n"); return 0 }
+        match cas.readVerified(&cas.chunkPath("/mnt/var/lexcas", &h), &h) {
+            Ok(b) { httpReplyBytes(&c, &b) }
+            Err(_) { httpReply(&c, "404 Not Found", "{\"error\":\"missing chunk\"}\n") }
+        }
+        return 0
+    }
+
+    if method == "POST" && path == "/local/spawn" {
+        let t0Ns = time.monotonicNs()
+        let mhash = parseJsonField(&bodyStr, "manifestHash")
+        let vipStr = parseJsonField(&bodyStr, "vipIp")
+        let srcIp = parseJsonField(&bodyStr, "sourceIp")
+        let svcId = parseJsonInt(&bodyStr, "serviceId")
+        let gen = parseJsonInt(&bodyStr, "generation")
+        let targetPort = parseJsonInt(&bodyStr, "targetPort")
+        let qosClass = parseJsonInt(&bodyStr, "qosClass")
+        let capsMask = parseJsonInt(&bodyStr, "capsMask")
+        let memLimit = parseJsonInt(&bodyStr, "memLimitPages")
+
+        var peerAddrs: []str = []
+        if len(srcIp) > 0 { append(mut &peerAddrs, srcIp + ":" + cfg.httpPort.toStr()) }
+        let mresR = cas.materializeExec("/mnt/var/lexcas", &mhash, &peerAddrs)
+        if mresR.isErr() {
+            httpReply(&c, "500 Internal Server Error", &("{\"error\":\"" + mresR.unwrapErr() + "\"}\n"))
+            return 0
+        }
+        let mres = mresR.unwrap()
+        var oldPid: i32 = i32(0)
+        rt.with(fn(r: mut &RuntimeState) { oldPid = r.svcPid; r.svcPid = i32(0) })
+        stopPid(oldPid)
+
+        let pBytes = cStrBytes(&mres.binPath)
+        let zArg = cStrBytes("")
+        let vipU32 = int(parseIpv4U32(&vipStr))
+        let dropMask = ~capsMask
+        let pid = cFork()
+        if pid < i32(0) {
+            httpReply(&c, "500 Internal Server Error", "{\"error\":\"fork failed\"}\n")
+            return 0
+        }
+        if pid == i32(0) {
+            let _e = cSyscall(SYS_LEXELL_SET_ENCLAVE, qosClass, 0, 0, 0, 0)
+            let _s = cSyscall(SYS_LEXELL_SET_SERVICE_CTX, svcId, gen, vipU32, memLimit, targetPort)
+            let _d = cSyscall(SYS_LEXELL_DROP_CAPS, dropMask, 0, 0, 0, 0)
+            let _x = cExecl6(&pBytes, &pBytes, &zArg, &zArg, &zArg, &zArg, 0)
+            cExit(i32(127))
+        }
+        rt.with(fn(r: mut &RuntimeState) { r.svcPid = pid })
+        let _sl = task.sleep(2)
+        let deployMs = (time.monotonicNs() - t0Ns) / 1000000
+        let js = "{\"ok\":true,\"pid\":" + int(pid).toStr() +
+                 ",\"deployMs\":" + deployMs.toStr() +
+                 ",\"chunksTotal\":" + mres.chunksTotal.toStr() +
+                 ",\"chunksFetched\":" + mres.chunksFetched.toStr() +
+                 ",\"bytesFetched\":" + mres.bytesFetched.toStr() + "}\n"
+        httpReply(&c, "200 OK", &js)
+        return 0
+    }
+
+    if method == "POST" && path == "/vip/sync" {
+        let vipStr = parseJsonField(&bodyStr, "vipIp")
+        let tgtStr = parseJsonField(&bodyStr, "targetIp")
+        let vipPort = parseJsonInt(&bodyStr, "vipPort")
+        let tgtNode = parseJsonInt(&bodyStr, "targetNode")
+        let tgtPort = parseJsonInt(&bodyStr, "targetPort")
+        let qosClass = parseJsonInt(&bodyStr, "qosClass")
+        let encId = parseJsonInt(&bodyStr, "enclaveId")
+        let svcId = parseJsonInt(&bodyStr, "serviceId")
+        let gen = parseJsonInt(&bodyStr, "generation")
+        let entry = VipEntry{
+            vipIp: parseIpv4U32(&vipStr), vipPort: u16(vipPort),
+            targetNode: tgtNode, targetIp: parseIpv4U32(&tgtStr), targetPort: u16(tgtPort),
+            qosClass: qosClass, enclaveId: encId, serviceId: svcId, generation: gen
+        }
+        rt.with(fn(r: mut &RuntimeState) {
+            var next: []VipEntry = []
+            var replaced = false
+            for x in &r.vipRoutes {
+                if x.vipIp == entry.vipIp && x.vipPort == entry.vipPort && x.serviceId == entry.serviceId {
+                    append(mut &next, entry)
+                    replaced = true
+                } else {
+                    append(mut &next, x)
+                }
+            }
+            if !replaced { append(mut &next, entry) }
+            r.vipRoutes = next
+        })
+        let rc = applyVipTable(&rt, &gossip)
+        if rc != 0 {
+            httpReply(&c, "500 Internal Server Error", &("{\"error\":\"vip syscall rc=" + rc.toStr() + "\"}\n"))
+        } else {
+            httpReply(&c, "200 OK", "{\"ok\":true}\n")
+        }
+        return 0
+    }
+
+    if method == "POST" && path == "/deploy" {
+        let name = parseJsonField(&bodyStr, "name")
+        let mhash = parseJsonField(&bodyStr, "manifestHash")
+        let vipStr = parseJsonField(&bodyStr, "vipIp")
+        let tgtNode = parseJsonInt(&bodyStr, "targetNode")
+        let vipPort = parseJsonInt(&bodyStr, "vipPort")
+        let tgtPort = parseJsonInt(&bodyStr, "targetPort")
+        let qosClass = parseJsonInt(&bodyStr, "qosClass")
+        let capsMask = parseJsonInt(&bodyStr, "capsMask")
+        let memLimit = parseJsonInt(&bodyStr, "memLimitPages")
+        let svcId = parseJsonInt(&bodyStr, "serviceId")
+        let gen = parseJsonInt(&bodyStr, "generation")
+        if tgtNode < 0 || tgtNode >= len(cfg.peers) {
+            httpReply(&c, "400 Bad Request", "{\"error\":\"bad targetNode\"}\n"); return 0
+        }
+        let tgtIp = cfg.peers[tgtNode].ip.clone()
+        let tgtAddr = tgtIp + ":" + cfg.httpPort.toStr()
+        var srcIp = parseJsonField(&bodyStr, "sourceIp")
+        if len(srcIp) == 0 { srcIp = cfg.ip.clone() }
+        let spBody = "{\"manifestHash\":\"" + mhash + "\",\"vipIp\":\"" + vipStr +
+                     "\",\"sourceIp\":\"" + srcIp + "\",\"serviceId\":" + svcId.toStr() +
+                     ",\"generation\":" + gen.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
+                     ",\"qosClass\":" + qosClass.toStr() + ",\"capsMask\":" + capsMask.toStr() +
+                     ",\"memLimitPages\":" + memLimit.toStr() + "}"
+        let spReq = "POST /local/spawn HTTP/1.1\r\nHost: " + tgtAddr + "\r\nContent-Length: " +
+                    len(spBody).toStr() + "\r\nConnection: close\r\n\r\n" + spBody
+        let spR = httpCall(&tgtAddr, &spReq)
+        if spR.isErr() {
+            httpReply(&c, "502 Bad Gateway", &("{\"error\":\"" + spR.unwrapErr() + "\"}\n")); return 0
+        }
+        let spB = httpBody(&spR.unwrap())
+        if strings.indexOf(&spB, "\"ok\":true", 0) < 0 {
+            httpReply(&c, "500 Internal Server Error", &spB); return 0
+        }
+        let ops = [
+            raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: name.clone(),
+                           val: "hash=" + mhash + ",vip=" + vipStr + ":" + vipPort.toStr() + ",qos=" + qosClass.toStr()},
+            raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: name,
+                           val: "node=" + tgtNode.toStr() + ",target=" + tgtIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + gen.toStr()}
+        ]
+        let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+        postCmd(&mbox, RaftCmd.Propose{ops: ops, done: p})
+        var rIdx: u64 = 0
+        match f.waitFor(3000) {
+            Ok(r) {
+                match r {
+                    Ok(idx) { rIdx = idx }
+                    Err(e) { httpReply(&c, "503 Service Unavailable", &("{\"error\":\"" + e + "\"}\n")); return 0 }
+                }
+            }
+            Err(_) { httpReply(&c, "504 Gateway Timeout", "{\"error\":\"raft timeout\"}\n"); return 0 }
+        }
+        let vBody = "{\"vipIp\":\"" + vipStr + "\",\"targetIp\":\"" + tgtIp +
+                    "\",\"vipPort\":" + vipPort.toStr() + ",\"targetNode\":" + tgtNode.toStr() +
+                    ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
+                    ",\"enclaveId\":1,\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() + "}"
+        for peer in &cfg.peers {
+            let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
+            let vReq = "POST /vip/sync HTTP/1.1\r\nHost: " + pAddr + "\r\nContent-Length: " +
+                       len(vBody).toStr() + "\r\nConnection: close\r\n\r\n" + vBody
+            let _vr = httpCall(&pAddr, &vReq)
+        }
+        let dMs = parseJsonInt(&spB, "deployMs")
+        let cTot = parseJsonInt(&spB, "chunksTotal")
+        let cFet = parseJsonInt(&spB, "chunksFetched")
+        let bFet = parseJsonInt(&spB, "bytesFetched")
+        let cPid = parseJsonInt(&spB, "pid")
+        httpReply(&c, "200 OK", &("{\"ok\":true,\"pid\":" + cPid.toStr() + ",\"deployMs\":" + dMs.toStr() +
+                                  ",\"chunksTotal\":" + cTot.toStr() + ",\"chunksFetched\":" + cFet.toStr() +
+                                  ",\"bytesFetched\":" + bFet.toStr() + ",\"raftIndex\":" + rIdx.toStr() + "}\n"))
+        return 0
+    }
+
+    if method == "POST" && path == "/saturate" {
+        let act = parseJsonField(&bodyStr, "action")
+        var oldSat: i32 = i32(0)
+        rt.with(fn(r: mut &RuntimeState) { oldSat = r.satPid; r.satPid = i32(0) })
+        stopPid(oldSat)
+        if act == "start" {
+            let spid = cFork()
+            if spid == i32(0) {
+                let _e = cSyscall(SYS_LEXELL_SET_ENCLAVE, 3, 0, 0, 0, 0) // QOS_BATCH_BG
+                var sbuf = array(4096, byte(0x5a))
+                var acc: u64 = 1
+                while true {
+                    let fd = cOpenRW("/mnt/var/sat_bg.tmp", i32(578), u32(420)) // O_RDWR|O_CREAT|O_TRUNC
+                    if fd >= i32(0) {
+                        let _w = cWriteFd(fd, &sbuf, 4096)
+                        let _fs = cFsync(fd)
+                        let _cl = cClose(fd)
+                    }
+                    for k in 0..50000 { acc = (acc *% u64(6364136223846793005)) +% u64(k) }
+                    sbuf[0] = byte(acc & 0xff)
+                }
+                cExit(i32(0))
+            }
+            rt.with(fn(r: mut &RuntimeState) { r.satPid = spid })
+        } else {
+            let _rm = fs.remove("/mnt/var/sat_bg.tmp")
+        }
+        httpReply(&c, "200 OK", "{\"ok\":true}\n")
+        return 0
+    }
+
+    if method == "POST" && path == "/run-client" {
+        let mode = parseJsonField(&bodyStr, "mode")
+        let vip = parseJsonField(&bodyStr, "vipIp")
+        let port = parseJsonInt(&bodyStr, "port")
+        let count = parseJsonInt(&bodyStr, "count")
+        var fds = array(2, i32(0))
+        if cPipe(mut &fds) != i32(0) {
+            httpReply(&c, "500 Internal Server Error", "{\"error\":\"pipe failed\"}\n"); return 0
+        }
+        let cpath = cStrBytes("/bin/sysplex_vip_client")
+        let carg1 = cStrBytes(&(if mode == "stale" { "--expect-stale" } else { "--echo" }))
+        let carg2 = cStrBytes(&vip)
+        let carg3 = cStrBytes(&port.toStr())
+        let carg4 = cStrBytes(&(if count > 0 { count.toStr() } else { "20" }))
+        let pid = cFork()
+        if pid == i32(0) {
+            let _c0 = cClose(fds[0])
+            let _d1 = cDup2(fds[1], i32(1))
+            let _d2 = cDup2(fds[1], i32(2))
+            let _c1 = cClose(fds[1])
+            let _ex = cExecl6(&cpath, &cpath, &carg1, &carg2, &carg3, &carg4, 0)
+            cExit(i32(127))
+        }
+        let _cp = cClose(fds[1])
+        var outStr = ""
+        var obuf = array(2048, byte(0))
+        while true {
+            let nr = cReadFd(fds[0], mut &obuf, len(obuf))
+            if nr <= 0 { break }
+            outStr += strFromBytes(&obuf[0..nr])
+        }
+        let _cr = cClose(fds[0])
+        var st: i32 = 0
+        let _wp = cWaitpid(pid, mut &st, i32(0))
+        let exitRc = (int(st) >> 8) & 0xff
+        var cleanOut = ""
+        for oi in 0..len(outStr) {
+            let oc = outStr[oi]
+            if oc == byte('"') { cleanOut.addByte(byte('\'')) }
+            else if oc == byte('\n') || oc == byte('\r') { cleanOut.addByte(byte(' ')) }
+            else { cleanOut.addByte(oc) }
+        }
+        httpReply(&c, "200 OK", &("{\"ok\":" + (if exitRc == 0 { "true" } else { "false" }) +
+                                  ",\"rc\":" + exitRc.toStr() + ",\"output\":\"" + cleanOut + "\"}\n"))
+        return 0
+    }
+
     if method == "POST" && path == "/shutdown" {
+        var sdSvc: i32 = i32(0)
+        var sdSat: i32 = i32(0)
+        rt.with(fn(r: mut &RuntimeState) { sdSvc = r.svcPid; sdSat = r.satPid; r.svcPid = i32(0); r.satPid = i32(0) })
+        stopPid(sdSvc)
+        stopPid(sdSat)
+        let _vt = cSyscall(SYS_LEXELL_SET_VIP_TABLE, 0, 0, 0, 0, 0)
         httpReply(&c, "200 OK", "{\"ok\":true}\n")
         stopFlag.with(fn(f: mut &StopBox) { f.stop = true })
         gossip.with(fn(g: mut &GossipState) { g.stop = true })
@@ -1038,14 +1421,16 @@ fn handleHttpClient(arg: HttpConnArg): int {
 
 type HttpListenArg = record {
     port: int
+    cfg: SysplexConf
     mbox: task.Shared[Mailbox]
     gossip: task.Shared[GossipState]
     stopFlag: task.Shared[StopBox]
     peerBoxes: []task.Shared[PeerOutbox]
+    rt: task.Shared[RuntimeState]
 }
 
 fn httpListenTask(arg: HttpListenArg): int {
-    let HttpListenArg{port: port, mbox: mbox, gossip: gossip, stopFlag: stopFlag, peerBoxes: peerBoxes} = move(arg)
+    let HttpListenArg{port: port, cfg: cfg, mbox: mbox, gossip: gossip, stopFlag: stopFlag, peerBoxes: peerBoxes, rt: rt} = move(arg)
     let lr = net.listen(&("0.0.0.0:" + port.toStr()))
     if lr.isErr() {
         eprintln("[lexplex] http listen :" + port.toStr() + " failed: " + lr.unwrapErr().toStr())
@@ -1060,7 +1445,8 @@ fn httpListenTask(arg: HttpListenArg): int {
                     var copyBoxes: []task.Shared[PeerOutbox] = []
                     for b in &peerBoxes { append(mut &copyBoxes, b.share()) }
                     s.spawn(handleHttpClient, HttpConnArg{
-                        c: c, mbox: mbox.share(), gossip: gossip.share(), stopFlag: stopFlag.share(), peerBoxes: copyBoxes
+                        c: c, cfg: cfg.clone(), mbox: mbox.share(), gossip: gossip.share(),
+                        stopFlag: stopFlag.share(), peerBoxes: copyBoxes, rt: rt.share()
                     })
                 }
                 Err(_) {}
@@ -1151,6 +1537,7 @@ fn runProbe(cfg: &SysplexConf): int {
     var leaderId = -1
     var term = 0
     var electMs = 9999
+    var lastDiag = ""
     for attempt in 0..80 {
         var agreed = true
         var firstLid = -1
@@ -1163,12 +1550,12 @@ fn runProbe(cfg: &SysplexConf): int {
                     let lid = parseJsonInt(&b, "leaderId")
                     let tm = parseJsonInt(&b, "term")
                     let gc = parseJsonInt(&b, "gossipCount")
-                    if lid < 0 || tm < 1 || gc < 3 { agreed = false; break }
+                    if lid < 0 || tm < 1 || gc < 3 { lastDiag = "node" + p.id.toStr() + ":" + b; agreed = false; break }
                     if firstLid < 0 { firstLid = lid; firstTerm = tm }
-                    if lid != firstLid { agreed = false; break }
+                    if lid != firstLid { lastDiag = "split:" + b; agreed = false; break }
                     if p.id == lid { electMs = parseJsonInt(&b, "electionMs") }
                 }
-                Err(_) { agreed = false; break }
+                Err(e) { lastDiag = "err@" + addr + ":" + e; agreed = false; break }
             }
         }
         if agreed && firstLid >= 0 {
@@ -1179,7 +1566,7 @@ fn runProbe(cfg: &SysplexConf): int {
         let _sl = task.sleep(50)
     }
     if leaderId < 0 {
-        eprintln("[gate47_probe] FAIL: cluster did not elect single leader")
+        eprintln("[gate47_probe] FAIL: cluster did not elect single leader (" + lastDiag + ")")
         return 1
     }
     println("[gate47_probe] elected leader=" + leaderId.toStr() + " term=" + term.toStr() + " election_ms=" + electMs.toStr())
@@ -1321,17 +1708,155 @@ fn runProbe(cfg: &SysplexConf): int {
     return 0
 }
 
+fn postJson(addr: &str, path: &str, body: &str): Result[str, str] {
+    let req = "POST " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nContent-Length: " +
+              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    let r = try httpCall(addr, &req)
+    return Ok(httpBody(&r))
+}
+
+fn runProbe48(cfg: &SysplexConf): int {
+    println("[gate48_probe] waiting for 3-VM Raft leader & gossip convergence...")
+    var leaderId = -1
+    var term = 0
+    for _ in 0..80 {
+        var agreed = true
+        var firstLid = -1
+        var firstTerm = 0
+        for p in &cfg.peers {
+            let addr = p.ip + ":" + cfg.httpPort.toStr()
+            match httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+                Ok(r) {
+                    let b = httpBody(&r)
+                    let lid = parseJsonInt(&b, "leaderId")
+                    let tm = parseJsonInt(&b, "term")
+                    let gc = parseJsonInt(&b, "gossipCount")
+                    if lid < 0 || tm < 1 || gc < 3 { agreed = false; break }
+                    if firstLid < 0 { firstLid = lid; firstTerm = tm }
+                    if lid != firstLid { agreed = false; break }
+                }
+                Err(_) { agreed = false; break }
+            }
+        }
+        if agreed && firstLid >= 0 { leaderId = firstLid; term = firstTerm; break }
+        let _sl = task.sleep(50)
+    }
+    if leaderId < 0 { eprintln("[gate48_probe] FAIL: no leader"); return 1 }
+
+    let expectedHash = strings.trim(&io.read("/mnt/etc/gate48_manifest.txt").unwrapOr(""))
+    if !cas.isValidHash(&expectedHash) {
+        eprintln("[gate48_probe] FAIL: missing /mnt/etc/gate48_manifest.txt")
+        return 1
+    }
+    let packedR = cas.packBinary("/mnt/var/lexcas", "/bin/sysplex_echo_svc", "sysplex_echo_svc.elf")
+    if packedR.isErr() {
+        eprintln("[gate48_probe] FAIL cas.packBinary: " + packedR.unwrapErr())
+        return 1
+    }
+    let mhash = packedR.unwrap()
+    if mhash != expectedHash {
+        eprintln("[gate48_probe] FAIL manifest hash mismatch: got " + mhash + " expected " + expectedHash)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n1Addr = cfg.peers[1].ip + ":" + cfg.httpPort.toStr()
+    let n2Addr = cfg.peers[2].ip + ":" + cfg.httpPort.toStr()
+
+    // 1. Deploy sysplex_echo_svc onto Node 1 via LexCAS + Raft + VipRoutePage
+    let depBody = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + mhash + "\",\"sourceIp\":\"" + n0Ip +
+                  "\",\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080," +
+                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1}"
+    let depR = postJson(&leaderAddr, "/deploy", &depBody)
+    if depR.isErr() { eprintln("[gate48_probe] FAIL /deploy: " + depR.unwrapErr()); return 1 }
+    let depB = depR.unwrap()
+    if strings.indexOf(&depB, "\"ok\":true", 0) < 0 {
+        eprintln("[gate48_probe] FAIL /deploy resp: " + depB); return 1
+    }
+    let deployMs = parseJsonInt(&depB, "deployMs")
+    let cFetched = parseJsonInt(&depB, "chunksFetched")
+    let bFetched = parseJsonInt(&depB, "bytesFetched")
+    if cFetched < 1 || bFetched <= 0 {
+        eprintln("[gate48_probe] FAIL expected LexCAS transfer from Node 0 -> Node 1: " + depB); return 1
+    }
+    println("GATE48_DEPLOY_PASS leader=" + leaderId.toStr() + " term=" + term.toStr() +
+            " deploy_ms=" + deployMs.toStr() + " chunks_fetched=" + cFetched.toStr() +
+            " bytes_fetched=" + bFetched.toStr())
+    let _fl1 = io.flushStdout()
+
+    // 2. Start QOS_BATCH_BG CPU/disk saturator on Node 1 & run 20 echo requests from Node 2 via VIP 100.64.0.10:8080
+    let _sat1 = postJson(&n1Addr, "/saturate", "{\"action\":\"start\"}")
+    let _w0 = task.sleep(50)
+    let cli1R = postJson(&n2Addr, "/run-client", "{\"mode\":\"echo\",\"vipIp\":\"100.64.0.10\",\"port\":8080,\"count\":20}")
+    let _sat0 = postJson(&n1Addr, "/saturate", "{\"action\":\"stop\"}")
+    if cli1R.isErr() { eprintln("[gate48_probe] FAIL client1: " + cli1R.unwrapErr()); return 1 }
+    let cli1 = cli1R.unwrap()
+    if strings.indexOf(&cli1, "\"ok\":true", 0) < 0 ||
+       strings.indexOf(&cli1, "GATE48_CLIENT_PASS", 0) < 0 ||
+       strings.indexOf(&cli1, "qos=1", 0) < 0 ||
+       strings.indexOf(&cli1, "logical_port=8080", 0) < 0 ||
+       strings.indexOf(&cli1, "oom_enomem=1", 0) < 0 {
+        eprintln("[gate48_probe] FAIL VIP echo/SLA/OOM check: " + cli1); return 1
+    }
+    println("GATE48_VIP_SLA_OOM_PASS " + cli1)
+    let _fl2 = io.flushStdout()
+
+    // 3. Stale generation NACK test: respawn echo_svc on Node 1 with generation=2 BEFORE updating Node 2 VipRoutePage
+    let sp2Body = "{\"manifestHash\":\"" + mhash + "\",\"vipIp\":\"100.64.0.10\",\"sourceIp\":\"\"," +
+                  "\"serviceId\":1,\"generation\":2,\"targetPort\":18080,\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64}"
+    let sp2R = postJson(&n1Addr, "/local/spawn", &sp2Body)
+    if sp2R.isErr() {
+        eprintln("[gate48_probe] FAIL respawn gen=2 on Node 1: " + sp2R.unwrapErr()); return 1
+    }
+    if strings.indexOf(&sp2R.unwrap(), "\"ok\":true", 0) < 0 {
+        eprintln("[gate48_probe] FAIL respawn gen=2 on Node 1"); return 1
+    }
+    let staleR = postJson(&n2Addr, "/run-client", "{\"mode\":\"stale\",\"vipIp\":\"100.64.0.10\",\"port\":8080}")
+    if staleR.isErr() { eprintln("[gate48_probe] FAIL stale client call: " + staleR.unwrapErr()); return 1 }
+    let staleB = staleR.unwrap()
+    if strings.indexOf(&staleB, "\"ok\":true", 0) < 0 || strings.indexOf(&staleB, "GATE48_STALE_REJECTED", 0) < 0 {
+        eprintln("[gate48_probe] FAIL stale generation was not rejected: " + staleB); return 1
+    }
+    println("GATE48_STALE_NACK_PASS " + staleB)
+    let _fl3 = io.flushStdout()
+
+    // 4. Refresh VipRoutePage to generation=2 on all 3 nodes & verify client immediately succeeds
+    let v2Body = "{\"vipIp\":\"100.64.0.10\",\"targetIp\":\"" + cfg.peers[1].ip +
+                 "\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080,\"qosClass\":1," +
+                 "\"enclaveId\":1,\"serviceId\":1,\"generation\":2}"
+    for peer in &cfg.peers {
+        let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
+        let _vr = postJson(&pAddr, "/vip/sync", &v2Body)
+    }
+    let cli2R = postJson(&n2Addr, "/run-client", "{\"mode\":\"echo\",\"vipIp\":\"100.64.0.10\",\"port\":8080,\"count\":5}")
+    if cli2R.isErr() { eprintln("[gate48_probe] FAIL client2: " + cli2R.unwrapErr()); return 1 }
+    let cli2 = cli2R.unwrap()
+    if strings.indexOf(&cli2, "\"ok\":true", 0) < 0 || strings.indexOf(&cli2, "GATE48_CLIENT_PASS", 0) < 0 {
+        eprintln("[gate48_probe] FAIL gen=2 recovery client: " + cli2); return 1
+    }
+    println("GATE48_PROBE_PASS " + cli2)
+    let _fl4 = io.flushStdout()
+
+    for pid in [1, 2, 0] {
+        let addr = cfg.peers[pid].ip + ":" + cfg.httpPort.toStr()
+        let _sd = httpCall(&addr, "POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    return 0
+}
+
 // ---- Main Entrypoint
 
 fn main() {
     // Pin enclave to QOS_CRITICAL_SYS (0) or fallback QOS_LATENCY_SLA (1)
-    if cSyscall3(SYS_LEXELL_SET_ENCLAVE, 0, 0, 0) < 0 {
-        let _e1 = cSyscall3(SYS_LEXELL_SET_ENCLAVE, 1, 0, 0)
+    if cSyscall(SYS_LEXELL_SET_ENCLAVE, 0, 0, 0, 0, 0) < 0 {
+        let _e1 = cSyscall(SYS_LEXELL_SET_ENCLAVE, 1, 0, 0, 0, 0)
     }
 
     let rawArgs = os.arguments()
     var confPath = "/mnt/etc/sysplex.conf"
     var probeMode = false
+    var probe48Mode = false
     var keygenDir = ""
     var i = 0
     while i < len(rawArgs) {
@@ -1341,6 +1866,9 @@ fn main() {
             i += 2
         } else if a == "--probe" {
             probeMode = true
+            i += 1
+        } else if a == "--probe48" {
+            probe48Mode = true
             i += 1
         } else if a == "--keygen" && i + 1 < len(rawArgs) {
             keygenDir = rawArgs[i + 1].clone()
@@ -1361,6 +1889,11 @@ fn main() {
 
     if probeMode {
         let rc = runProbe(&cfg)
+        if rc != 0 { os.quit(rc) }
+        return
+    }
+    if probe48Mode {
+        let rc = runProbe48(&cfg)
         if rc != 0 { os.quit(rc) }
         return
     }
@@ -1397,6 +1930,7 @@ fn main() {
         gossipCount: 0, peers: pgList, myRole: 0, myTerm: 0, myLeaderId: -1, myCommitIdx: 0, stop: false
     })
     let stopFlag = task.shared(StopBox{stop: false})
+    let rt = task.shared(RuntimeState{svcPid: i32(0), satPid: i32(0), vipRoutes: []})
 
     println("[lexplex node " + cfg.nodeId.toStr() + "] starting on " + cfg.ip + " raft=" + cfg.raftPort.toStr() + " gossip=" + cfg.gossipPort.toStr() + " http=" + cfg.httpPort.toStr())
 
@@ -1434,8 +1968,8 @@ fn main() {
             bcastIp: cfg.bcast.clone(), gossip: gossip.share(), stopFlag: stopFlag.share()
         })
         s.spawn(httpListenTask, HttpListenArg{
-            port: cfg.httpPort, mbox: mbox.share(), gossip: gossip.share(),
-            stopFlag: stopFlag.share(), peerBoxes: boxCopiesC
+            port: cfg.httpPort, cfg: cfg.clone(), mbox: mbox.share(), gossip: gossip.share(),
+            stopFlag: stopFlag.share(), peerBoxes: boxCopiesC, rt: rt.share()
         })
 
         // Wait until shutdown requested
@@ -1446,5 +1980,5 @@ fn main() {
     })
     println("[lexplex node " + cfg.nodeId.toStr() + "] clean shutdown")
     let _fls = io.flushStdout()
-    let _ex = cSyscall3(231, 0, 0, 0)
+    let _ex = cSyscall(231, 0, 0, 0, 0, 0)
 }
