@@ -21,6 +21,7 @@
 .equ CL_BOOT_CORE_ID,        143
 .equ CL_SCHEMA_VERSION,      144
 .equ CL_IN_RECOVERY,         148
+.equ CL_IN_COMMIT_SECTION,   149
 .equ CL_LAST_SYSCALL_NO,     152
 .equ CL_SOFT_TRAP_MSG_PTR,   160
 .equ CL_SOFT_TRAP_MSG_LEN,   168
@@ -72,6 +73,7 @@ syscall_entry:
     mov qword ptr gs:[CL_SCRATCH_RSP], rsp
     mov rsp, qword ptr gs:[CL_KERNEL_RSP]
     mov qword ptr gs:[CL_LAST_SYSCALL_NO], rax
+    mov byte ptr  gs:[CL_IN_COMMIT_SECTION], 0
 
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]

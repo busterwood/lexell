@@ -4105,6 +4105,116 @@ def test_gate32_uefi_gpt_appliance(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate33_frr_commit_fence(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 33] Running FRR commit-fence (pre-commit recovery vs mid-commit tainted-core halt) E2E...")
+    g33_dir = tmpdir / "gate33_commit_fence"
+    iso_root = g33_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "frr_commit_fence_test.c"),
+        "-o", str(boot_dir / "frr_commit_fence_test.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/frr_commit_fence_test.elf\n"
+        "    module_cmdline: frr_commit_fence_test\n"
+    )
+
+    disk_path = g33_dir / "disk.raw"
+    disk_path.write_bytes(b"\0" * (1024 * 1024))
+    iso_path = g33_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={disk_path},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines: list[str] = []
+    tainted_ev = threading.Event()
+    failed_ev = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.replace("\r", "")
+            log_lines.append(clean)
+            if "[FFDC TAINTED core 0" in clean:
+                tainted_ev.set()
+            if "FAIL_TAINTED_CONTINUED" in clean:
+                failed_ev.set()
+
+    reader_thr = threading.Thread(target=reader, daemon=True)
+    reader_thr.start()
+
+    try:
+        saw_tainted = tainted_ev.wait(timeout=10.0)
+        if saw_tainted:
+            # Give QEMU a short window to verify userspace never continues after tainted fence
+            failed_ev.wait(timeout=0.3)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        reader_thr.join(timeout=2.0)
+
+    elapsed_s = time.monotonic() - t_start
+    log = "".join(log_lines)
+
+    if not saw_tainted:
+        raise RuntimeError(f"Gate 33 timed out waiting for '[FFDC TAINTED core 0':\n{log}")
+    if "FAIL_TAINTED_CONTINUED" in log:
+        raise RuntimeError(f"Gate 33 FAILED: kernel resumed userspace after mid-commit trap!\n{log}")
+
+    for marker in (
+        "[FFDC core 0 seq 0]",
+        "PRE_COMMIT_RECOVERED_OK",
+        "TRIGGERING_MID_COMMIT_TRAP",
+        "[FFDC core 0 seq 1]",
+        "test tainted commit",
+        "[FFDC TAINTED core 0 seq 1] mid-commit trap; fencing core",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 33 log:\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  PASS Gate 33: pre-commit FRR recovered + mid-commit tainted core fenced with FFDC, elapsed={elapsed_s:.2f}s")
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -4139,11 +4249,12 @@ def main() -> int:
         test_gate30_grant_microbench(tmpdir, kbuild)
         test_gate31_appliance_supervisor_dhcp(tmpdir, kbuild)
         test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
+        test_gate33_frr_commit_fence(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-32) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-33) PASSED!")
     return 0
 
 

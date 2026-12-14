@@ -69,7 +69,6 @@ rt_kernel_panic:
     cmp byte ptr [rax + CL_IN_RECOVERY], 0
     jne .Lv2_hard_panic
 
-    mov byte ptr  [rax + CL_IN_RECOVERY], 1
     mov qword ptr [rax + CL_SOFT_TRAP_MSG_PTR], r12
     mov qword ptr [rax + CL_SOFT_TRAP_MSG_LEN], r13
     mov qword ptr [rax + CL_SOFT_TRAP_WHERE_PTR], r14

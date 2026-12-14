@@ -1623,6 +1623,7 @@ HOST_C_DRIVER = """\
 #include <assert.h>
 #include <elf.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1793,6 +1794,13 @@ int main(int argc, char **argv) {
     memset(&g_core1, 0, sizeof(g_core1));
     memset(&g_ring0to1, 0, sizeof(g_ring0to1));
     memset(&g_ring1to0, 0, sizeof(g_ring1to0));
+
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
+    _Static_assert(sizeof(struct __CORE_TYPE__) == 133992, "CoreLocal sizeof changed unexpectedly");
+    assert(g_core0.f_inCommitSection == 0);
+    assert(g_core1.f_inCommitSection == 0);
+    printf("PASS CoreLocal.inCommitSection ABI/default: offset=149, sizeof=133992, default=0\\n");
 
     /* ---- Step 1: Stage 3 (PMM + 4-level VM + real ELF64 loader) ---- */
     int32_t rc = bspMain(1, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,

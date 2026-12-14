@@ -243,3 +243,19 @@ Replace byte-copy IPC between native Lexell workers with AS/400-style capability
 - [ ] **WLM SLA Test:** Under a background `QOS_BATCH_BG` worker saturating Core 1 with 100% continuous 4 KiB disk writes, a `QOS_LATENCY_SLA` task issuing periodic 4 KiB reads on the same core maintains P99 read latency within `< 2x` unloaded baseline (via 8 reserved VirtIO DMA slots and tiered `critAndSlaRing`).
 - [ ] **Channel Program Test:** A 3-SQE `IO_LINK` chain (`BLK_READ_4K -> VERIFY_CRC32C -> PIPE_WRITE`) completes end-to-end with 0 syscalls and 1 CQE, and intentionally flipping a disk byte aborts at `SQE[1]` with `-EBADMSG` without executing `SQE[2]`.
 - [ ] **Hot-Swap Test:** Updating a version banner string inside `kernel_v2` and hot-swapping Core 1, then Core 0, upgrades the running kernel while an active pipeline continues streaming without interruption.
+
+---
+
+## 7. Post-Implementation Audit Refinements
+
+1. **`CoreLocal.inCommitSection` FRR Commit Fence (`+149`):**
+   - Multi-field kernel state commits (`SYS_CLONE`/`SYS_FORK`, `SYS_MMAP`/`SYS_MUNMAP`, `SYS_PIPE`/`SYS_PIPE2`, `SYS_LEXELL_VFIO_CLAIM`/`SYS_LEXELL_VFIO_RELEASE`, and mutating `ext2` operations in `fdops.lxl`) set `core.inCommitSection = 1` strictly around the post-validation state commit and clear it on every return path (as well as at `syscall_entry`, `scheduleNext`, and `scheduleNextFromRecovery`).
+   - Inside `onKernelSoftTrap`, `FfdcRecord` is always captured and emitted first. If `core.activeIdx == 0xff || core.inCommitSection != 0 || wasInRecovery`, FRR emits `[FFDC TAINTED core N seq M] mid-commit trap; fencing core` and halts the core via `arch.haltForever()` rather than resuming on half-mutated tables (Gate 33).
+2. **Pure-GPR Optional `crc32q` & Zero Ring-0 Compute Creep:**
+   - Chained `lexring` SQ opcodes remain strictly bounded to DMA I/O (`BLK_READ_4K`, `NET_SEND`, `PIPE_WRITE`, `GRANT_PAGES`) plus optional pure-GPR hardware `crc32q` verification (`LXL_OP_VERIFY_CRC32C`), with zero eBPF VM, protocol parsing, or XMM/YMM/ZMM instructions in Ring 0.
+3. **Strictly $O(1)$ WLM Scheduling:**
+   - Workload management uses fixed-size per-core run rings (`critRing`, `interRing`, `batchRing`) with a 32 ms batch starvation guard and 8 reserved VirtIO DMA slots — strictly $O(1)$ per dispatch with no heap allocation or cross-core lock.
+4. **Same-Schema Hot-Swap & Shadow-Pair Scope:**
+   - `SYS_LEXELL_KEXEC_CORE` targets same-schema live kernel patches (`schemaVersion == CORE_SCHEMA_V1`, zero struct-migration shims), while Ring-3 LexVFIO handles device-driver restarts.
+   - `ENCLAVE_F_SHADOW_PAIR` provides sub-millisecond same-box software-fault failover across cores, complementing (not replacing) multi-node replication for hardware or power loss.
+

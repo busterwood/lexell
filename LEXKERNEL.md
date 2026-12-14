@@ -36,11 +36,11 @@ Fifty years ago, mainframes (IBM System/360 → z/OS, AS/400, Tandem NonStop) so
 </picture>
 
 ### 1. A kernel fault kills one request — not the server
-In LexKernel, each CPU core owns its own memory pool, file tables, queues, and a **single 16 KiB kernel stack**. Nothing is shared by pointer across cores. If a checked bounds trap or assertion fires while servicing a syscall, LexKernel's **Functional Recovery Routine (FRR)** captures a complete binary diagnostic record into `/proc/ffdc`, closes that task's file descriptors cleanly, reclaims its memory, resets the 16 KiB stack to empty, and keeps every other process and connection running.
+In LexKernel, each CPU core owns its own memory pool, file tables, queues, and a **single 16 KiB kernel stack**. Nothing is shared by pointer across cores. If a checked bounds trap or assertion fires while servicing a syscall, LexKernel's **Functional Recovery Routine (FRR)** captures a complete binary diagnostic record into `/proc/ffdc`, closes that task's file descriptors cleanly, reclaims its memory, resets the 16 KiB stack to empty, and keeps every other process and connection running. To prevent silent data corruption if a fault ever occurs mid-mutation, critical multi-field state commits are wrapped in an **`inCommitSection` commit fence**: pre-commit traps kill only the faulting task, whereas mid-commit traps flush FFDC and fence that core cleanly (`[FFDC TAINTED]`) rather than resuming on half-mutated tables.
 → Deep dive: **[Zero-Downtime Reliability, FRR, FFDC & Live Hot-Swap](lexell/kernel-poc/docs/RELIABILITY_AND_HOTSWAP.md)**
 
 ### 2. Upgrade the running kernel in milliseconds — zero reboot, zero dropped connections
-Because there are **no kernel threads sleeping on old call stacks**, every core's stack is 100% empty at the top of its scheduler loop, and all state lives in one flat, schema-versioned `CoreLocal` struct with **zero raw function pointers**. To patch the kernel, LexKernel maps `kernel_v2.elf` into memory, validates the schema version, and rolls cores over one by one at that empty boundary.
+Because there are **no kernel threads sleeping on old call stacks**, every core's stack is 100% empty at the top of its scheduler loop, and all state lives in one flat, schema-versioned `CoreLocal` struct with **zero raw function pointers**. To patch the kernel, LexKernel maps `kernel_v2.elf` into memory, validates the schema version, and rolls cores over one by one at that empty boundary. Live hot-swap targets **same-schema live kernel patches** (`schemaVersion` verified; zero struct-migration shims), while Ring-3 LexVFIO handles independent device driver restarts.
 
 ```mermaid
 sequenceDiagram
@@ -69,7 +69,7 @@ Linux `cgroups` cap CPU percentages, but once a disk read or packet enters the k
 ### 4. Zero locks, zero kernel threads, zero syscalls under load
 The entire compiled `kernel.elf` binary is statically checked on every build to contain **0 atomic `LOCK` instructions** and **0 kernel SIMD/XMM instructions**. Cross-core communication uses cache-line-isolated SPSC rings with plain x86-64 acquire/release loads and stores.
 
-For native services like [LexDB](LEXDB.md), LexKernel goes further with IBM System/360-style **Chained Channel Programs** and AS/400-style **Zero-Copy Page Grants**:
+For native services like [LexDB](LEXDB.md), LexKernel goes further with IBM System/360-style **Chained Channel Programs** and AS/400-style **Zero-Copy Page Grants** (Ring-0 `SQ` opcodes stay strictly scoped to **DMA I/O + optional pure-GPR `crc32q`**, with zero eBPF or parsing compute creep in Ring 0):
 
 ```mermaid
 flowchart LR
@@ -95,7 +95,7 @@ flowchart LR
 → Deep dive: **[Zero-Lock Performance, WLM Enclaves, Channel Programs & Page Grants](lexell/kernel-poc/docs/ZERO_LOCK_PERFORMANCE.md)**
 
 ### 5. Sub-millisecond Shadow Process Pairs for mission-critical services
-Inspired by Tandem NonStop, a native service can opt into `ENCLAVE_F_SHADOW_PAIR`. Every completion posted to the primary on Core 1 is deterministically teed across a lock-free ring to a hot standby on Core 0. If the primary faults, the standby promotes immediately — live-verified on KVM with **0 ms tick failover delta**.
+Inspired by Tandem NonStop, a native service can opt into `ENCLAVE_F_SHADOW_PAIR`. Every completion posted to the primary on Core 1 is deterministically teed across a lock-free ring to a hot standby on Core 0. If the primary faults, the standby promotes immediately — live-verified on KVM with **0 ms tick failover delta**. Same-box shadow pairs provide **sub-millisecond software-fault failover**, complementing (not replacing) multi-node replication for hardware or power loss.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-shadow-pairs-dark.svg">
@@ -155,13 +155,14 @@ Measured at **fixed 3.8 GHz (`cpu-boost off`)** on identical QEMU 11.1.3 KVM gue
 
 ---
 
-## What is verified live today (33 automated KVM gates, Gates 0–32)
+## What is verified live today (34 automated KVM gates, Gates 0–33)
 
 Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel with **zero `gcc`** (`lxlc --kernel --emit-obj` + `as` + `ld`, plus `--emit-c` cross-check) and proves the following live on QEMU/KVM:
 
-| Capability | Live KVM Measurement (Gates 0–32) |
+| Capability | Live KVM Measurement (Gates 0–33) |
 |---|---|
-| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `178` `_Static_assert`s, static acyclic `< 12 KiB` stack proof (post-`-O`), **`24,408` Ring-0 LOC (< 25K ceiling)**, `0` leaked frames across all 33 gates |
+| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `179` `_Static_assert`s, static acyclic `< 12 KiB` stack proof (post-`-O`), **`24,470` Ring-0 LOC (< 25K ceiling)**, `0` leaked frames across all recovery gates |
+| **FRR + `inCommitSection` commit fence** | **Gates 15 & 33:** Pre-commit Ring-0 bounds traps & `panic()` kill only the faulting task (`SIGABRT`, pipe EOF, `/proc/ffdc`, `live_pages == 22`); mid-commit traps (`inCommitSection == 1`) flush FFDC and fence the core (`[FFDC TAINTED]`) without resuming userspace |
 | **Zero-GCC native kernel build (`-O`)** | Full kernel compiled directly to optimized x86-64 ELF64 (`lxlc --kernel --emit-obj -O` + HW `crc32q`) in **~0.2 s** (`580 KiB`) |
 | **In-guest self-compile & live self-hot-swap** | Inside LexellKernel: `lxlc` (**198 ms**) + `as` (**14 ms**) + `ld` (**12 ms**) + live `SYS_LEXELL_KEXEC_CORE` (**1 ms**) upgrades `0.1.0-shared-nothing` → `0.3.0-self-compiled-in-guest` with **0 reboot** |
 | **Zero-drop live HTTP hot-swap under load** | **50/50 HTTP 200 OK** across a live `v1 → v2` kernel swap mid-stream (**0 dropped requests**, **0 dropped tasks**) |
@@ -178,7 +179,7 @@ Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel
 ## Try it yourself
 
 ```bash
-# Run all 33 automated live QEMU/KVM gates (0–32)
+# Run all 34 automated live QEMU/KVM gates (0–33)
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 
 # Run head-to-head LexKernel vs. Linux KVM benchmarks
