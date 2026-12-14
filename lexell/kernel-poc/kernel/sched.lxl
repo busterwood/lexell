@@ -301,6 +301,94 @@ pub fn serviceNativeRingNetAndSq(
     return wake
 }
 
+pub fn kickAndWaitOne(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    flags: u64,
+    minComplete: u64
+): never {
+    if !core.nativeRing.active || core.nativeRing.ownerTcbIdx != byte(idx) {
+        core.tcbs()[idx].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+    arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 1)
+    if core.net.ready {
+        core.net.dev.reclaimTx(pm)
+        let _ = core.net.poll(mut &core.pool, pm)
+    }
+    if core.nativeRing.netRecvWaiting {
+        let _ = lexring.pollPendingNetRecv(mut &core.nativeRing, mut &core.net, mut &core.pool, pm)
+    }
+    let _ = drainNativeSqAndTee(core, txPeer, pm, core.tcbs()[idx].enclave)
+    if (flags & lexring.LXL_KICK_F_WAIT_ONE) == 0 {
+        core.blkQueue.flushDoorbellIfNeeded()
+        core.tcbs()[idx].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    let cqH = arch.loadAcquireU32(&ctrl[0].cqHead)
+    let minWait: u32 = if minComplete <= 1 {
+        u32(1)
+    } else if minComplete > u64(lexring.CQ_RING_SIZE - 1) {
+        u32(lexring.CQ_RING_SIZE - 1)
+    } else {
+        u32(minComplete)
+    }
+    if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait {
+        core.blkQueue.flushDoorbellIfNeeded()
+        core.tcbs()[idx].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    let qos = core.tcbs()[idx].enclave.qosClass
+    if qos <= wlm.QOS_LATENCY_SLA && core.blkQueue.ready && core.blkQueue.freeSlotMask != 0xffff_ffff {
+        let availHdr = pm.sliceMut[u16](core.blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
+        availHdr[0] = 1
+        arch.mfence()
+        core.blkQueue.flushDoorbellIfNeeded()
+
+        let hasOtherSlaOrInter = (core.critHead != core.critTail) || (core.interHead != core.interTail)
+        let maxCycles: u64 = if hasOtherSlaOrInter { 15_000 } else { 185_000 }
+        let startTsc = core.lastTsc
+        let usedHdr32 = pm.sliceMut[u32](core.blkQueue.page1Phys, 1)
+        var spins: u32 = 0
+        while (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) < minWait {
+            let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
+            if devUsed != core.blkQueue.lastUsedIdx {
+                completeVirtioUsedRing(core, txPeer, pm)
+                if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait { break }
+            }
+            if core.blkQueue.freeSlotMask == 0xffff_ffff && !core.nativeRing.chainStalled { break }
+            arch.spinHint()
+            spins = spins +% 1
+            if (spins & 127) == 0 && (arch.rdtsc() -% startTsc) >= maxCycles { break }
+        }
+        availHdr[0] = 0
+        arch.mfence()
+        completeVirtioUsedRing(core, txPeer, pm)
+    } else {
+        core.blkQueue.flushDoorbellIfNeeded()
+    }
+
+    core.tcbs()[idx].regs.rax = u64(0)
+    if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait {
+        proc.resumeActiveSlot(core, idx)
+    }
+    arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
+    arch.mfence()
+    completeVirtioUsedRing(core, txPeer, pm)
+    if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait {
+        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 0)
+        proc.resumeActiveSlot(core, idx)
+    }
+    core.tcbs()[idx].state = tcb.TaskState.Waiting
+    scheduleNext(core, txPeer, rxPeer)
+}
+
 pub fn writeUserBufToConsole(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -1731,28 +1819,31 @@ pub fn scheduleNext(
             onVfioIrq(core, txPeer)
         }
         let curTick = core.syncTicksFromTsc()
-        let tickChanged = (curTick != core.lastMaintTick)
+        let prevMaint = core.lastMaintTick
+        let tickChanged = (curTick != prevMaint)
         if tickChanged {
             core.lastMaintTick = curTick
-            if core.hasSerial {
-                pollSerialRx(core, pm)
-            }
-            if core.coreId == 0 && core.acpi.pollPowerButton() {
-                core.serial.writeStr("[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)\n")
-                var pid1Slot: int = -1
-                for t in 0..tcb.MAX_TCBS {
-                    match core.tcbs()[t].state {
-                        tcb.TaskState.Free, tcb.TaskState.Zombie {}
-                        else {
-                            if core.tcbs()[t].id == 1 && !core.tcbs()[t].isThread {
-                                pid1Slot = t
-                                break
+            if (curTick >> 4) != (prevMaint >> 4) {
+                if core.hasSerial {
+                    pollSerialRx(core, pm)
+                }
+                if core.coreId == 0 && core.acpi.pollPowerButton() {
+                    core.serial.writeStr("[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)\n")
+                    var pid1Slot: int = -1
+                    for t in 0..tcb.MAX_TCBS {
+                        match core.tcbs()[t].state {
+                            tcb.TaskState.Free, tcb.TaskState.Zombie {}
+                            else {
+                                if core.tcbs()[t].id == 1 && !core.tcbs()[t].isThread {
+                                    pid1Slot = t
+                                    break
+                                }
                             }
                         }
                     }
-                }
-                if pid1Slot >= 0 {
-                    signals.queueSignal(core, pid1Slot, 15)
+                    if pid1Slot >= 0 {
+                        signals.queueSignal(core, pid1Slot, 15)
+                    }
                 }
             }
         }

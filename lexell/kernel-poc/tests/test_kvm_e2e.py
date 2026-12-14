@@ -4990,7 +4990,7 @@ def test_gate40_lexdb_and_httpd(tmpdir: Path, kbuild: Path) -> None:
 
     ext4_img = g40_dir / "ext4_32m.img"
     ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
-    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "gate40", str(ext4_img)])
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "gate40", str(ext4_img), "4096"])
 
     iso_path = g40_dir / "kernel.iso"
     build_limine_iso(iso_root, iso_path)
@@ -5089,9 +5089,49 @@ def test_gate40_lexdb_and_httpd(tmpdir: Path, kbuild: Path) -> None:
 
         with socket.create_connection(("127.0.0.1", stop_port), timeout=10.0) as ss:
             ss.settimeout(10.0)
+            lexdb_ready.clear()
             ack = ss.recv(64)
             if b"STOP_OK" not in ack:
                 raise RuntimeError(f"Gate 40 stop doorbell unexpected reply: {ack!r}")
+
+        if not lexdb_ready.wait(timeout=45.0):
+            raise RuntimeError("Gate 40C1 timed out waiting for raw LexRing lexdb listening banner\n" + "".join(log_lines))
+
+        with socket.create_connection(("127.0.0.1", pg_port), timeout=15.0) as pg:
+            pg.settimeout(15.0)
+            _pgwire_startup(pg)
+            _, tc1 = _pgwire_query(pg, "CREATE TABLE wal_t (id INT, val INT);")
+            _, ti1 = _pgwire_query(pg, "INSERT INTO wal_t VALUES (1, 111), (2, 222);")
+            rows_c1, ts1 = _pgwire_query(pg, "SELECT COUNT(*), SUM(val) FROM wal_t;")
+            pg.sendall(b"X\x00\x00\x00\x04")
+        if rows_c1 != [["2", "333"]]:
+            raise RuntimeError(f"Gate 40C1 raw LexRing query mismatch: got {rows_c1!r}")
+        print(f"  [Gate 40C1] Raw LexRing LBA=32768 CREATE={tc1} INSERT={ti1} SELECT={ts1} rows={rows_c1}")
+
+        with socket.create_connection(("127.0.0.1", stop_port), timeout=10.0) as ss2:
+            ss2.settimeout(10.0)
+            lexdb_ready.clear()
+            ack2 = ss2.recv(64)
+            if b"CRASH_OK" not in ack2:
+                raise RuntimeError(f"Gate 40C crash doorbell unexpected reply: {ack2!r}")
+
+        if not lexdb_ready.wait(timeout=45.0):
+            raise RuntimeError("Gate 40C2 timed out waiting for raw LexRing WAL-replay lexdb banner\n" + "".join(log_lines))
+
+        with socket.create_connection(("127.0.0.1", pg_port), timeout=15.0) as pg:
+            pg.settimeout(15.0)
+            _pgwire_startup(pg)
+            rows_c2, ts2 = _pgwire_query(pg, "SELECT COUNT(*), SUM(val) FROM wal_t;")
+            pg.sendall(b"X\x00\x00\x00\x04")
+        if rows_c2 != [["2", "333"]]:
+            raise RuntimeError(f"Gate 40C2 raw LexRing WAL recovery mismatch: got {rows_c2!r}")
+        print(f"  [Gate 40C2] Raw LexRing SIGKILL+WAL replay SELECT={ts2} rows={rows_c2}")
+
+        with socket.create_connection(("127.0.0.1", stop_port), timeout=10.0) as ss3:
+            ss3.settimeout(10.0)
+            ack3 = ss3.recv(64)
+            if b"STOP2_OK" not in ack3:
+                raise RuntimeError(f"Gate 40C2 stop doorbell unexpected reply: {ack3!r}")
 
         rc = proc.wait(timeout=45)
         reader_thr.join(timeout=5.0)
@@ -5111,6 +5151,7 @@ def test_gate40_lexdb_and_httpd(tmpdir: Path, kbuild: Path) -> None:
         "[gate40 @ core 0] PART_A_HTTPD_PASS",
         "lexdb: stopping",
         "[gate40 @ core 0] PART_B_LEXDB_PASS",
+        "[gate40 @ core 0] PART_C_LEXRING_RAW_WAL_PASS",
         "[gate40 @ core 0] ALL GATE 40 CHECKS PASSED!",
         "[core 0] process exited cleanly with status 0",
     ):

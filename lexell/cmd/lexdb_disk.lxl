@@ -21,6 +21,8 @@
 import "task"
 import "fs"
 import "strings"
+import "os"
+import "ffi"
 import "./lexdb_base"
 
 pub const PAGE = 4096
@@ -34,6 +36,363 @@ extern "c" fn lseek(fd: i32, off: int, whence: i32): int
 extern "c" fn errno(): int as "lxl_errno"
 extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
 extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+
+// ---- Native LexRing backend (LexKernel 2 MiB HugePage DMA arena + BLK_READ_4K / VERIFY_CRC32C / KICK_F_WAIT_ONE)
+const SYS_LEXELL_SETUP_RINGS: int = 450
+const SYS_LEXELL_SET_ENCLAVE: int = 452
+const SYS_LEXELL_KICK: int        = 457
+const LXL_KICK_F_WAIT_ONE: int    = 1
+
+const LXL_OP_BLK_READ_4K: int     = 1
+const LXL_OP_BLK_WRITE_4K: int    = 2
+const LXL_OP_VERIFY_CRC32C: int   = 5
+const SQE_F_IO_LINK: int          = 1
+const CRC_HDR_SENTINEL: int       = -2          // 0xfffffffffffffffe: LE CRC32C at arenaOffset - 4
+
+const LR_SQ_MASK: int             = 63
+const LR_CQ_MASK: int             = 255
+const LR_ARENA_PAGES: int         = 512
+const LR_ENCLAVE_SLA: int         = 0x00050001  // qos=1 (QOS_LATENCY_SLA), flags=0, deadline=5
+
+const LR_MODE_UNINIT: int         = 0
+const LR_MODE_OFF: int            = -1
+const LR_MODE_ARENA: int          = 1
+const LR_MODE_RAW: int            = 2
+
+const LR_SB_MAGIC: int            = 0x4752584C  // "LXRG"
+const LR_MAX_EXTENTS: int         = 9
+const LR_SEG_SECTORS: int         = 1024        // 512 KiB per WAL segment slot
+const LR_DATA_OFF_SECTORS: int    = 8200        // 8 (superblock) + 8 * 1024 (4 MiB WAL)
+
+type RawExtent = record {
+    used: bool
+    slotId: int
+    startLba: int
+    sizeBytes: int
+    name: str
+}
+
+type LexRingState = record {
+    ready: bool
+    failed: bool
+    ctrlPtr: ptr
+    sqPtr: ptr
+    cqPtr: ptr
+    arenaPtr: ptr
+    busy: []bool
+    rawLoaded: bool
+    rawBaseLba: int
+    extents: []RawExtent
+}
+
+var LR_CACHED_MODE: int = LR_MODE_UNINIT
+var LR_RAW_ACTIVE: bool = false
+var LR_CTX: once task.Shared[LexRingState]
+
+fn lrCtx(): task.Shared[LexRingState] {
+    if !LR_CTX.isSet() {
+        LR_CTX.set(task.shared(LexRingState{
+            ready: false, failed: false,
+            ctrlPtr: nullPtr(), sqPtr: nullPtr(), cqPtr: nullPtr(), arenaPtr: nullPtr(),
+            busy: [], rawLoaded: false, rawBaseLba: 0, extents: []
+        }))
+    }
+    return LR_CTX.get().share()
+}
+
+fn ptrFromAddr(addr: int): ptr {
+    var box = ffi.alloc(8)
+    for b in 0..8 { box.set(b, byte((addr >> (b * 8)) & 255)) }
+    return box.getPtr(0)
+}
+
+fn isRawManagedName(name: &str): bool {
+    return name == "data" || name == "spare" || strings.startsWith(name, "seg")
+}
+
+fn detectLexRingMode(dir: &str): int {
+    if LR_CACHED_MODE != LR_MODE_UNINIT { return LR_CACHED_MODE }
+    match os.env("LXL_LEXRING") {
+        Some(v) {
+            if v == "0" {
+                LR_CACHED_MODE = LR_MODE_OFF
+                return LR_CACHED_MODE
+            }
+        }
+        None {}
+    }
+    if !fs.exists("/proc/lexkernel") {
+        LR_CACHED_MODE = LR_MODE_OFF
+        return LR_CACHED_MODE
+    }
+    let hasRawEnv = match os.env("LEXDB_RAW_LBA") {
+        Some(v) { len(v) > 0 }
+        None { false }
+    } || match os.env("LEXDB_LEXRING_RAW") {
+        Some(v) { v == "1" }
+        None { false }
+    }
+    if hasRawEnv || strings.startsWith(dir, "lexring://") || strings.startsWith(dir, "/dev/") {
+        LR_CACHED_MODE = LR_MODE_RAW
+        LR_RAW_ACTIVE = true
+        return LR_CACHED_MODE
+    }
+    let wantArena = match os.env("LXL_LEXRING") {
+        Some(v) { v == "1" }
+        None { false }
+    } || match os.env("LEXDB_LEXRING_MODE") {
+        Some(v) { v == "arena" }
+        None { false }
+    }
+    LR_CACHED_MODE = if wantArena { LR_MODE_ARENA } else { LR_MODE_OFF }
+    return LR_CACHED_MODE
+}
+
+fn lrEnsureInit(st: mut &LexRingState): bool {
+    if st.ready { return true }
+    if st.failed { return false }
+    let _e = cSyscall(SYS_LEXELL_SET_ENCLAVE, 1, 5, 0, 0, 0)
+    let base = cSyscall(SYS_LEXELL_SETUP_RINGS, 0, 0, 0, 0, 0)
+    if base < 0 {
+        st.failed = true
+        return false
+    }
+    st.ctrlPtr = ptrFromAddr(base)
+    st.sqPtr = ptrFromAddr(base + 0x1000)
+    st.cqPtr = ptrFromAddr(base + 0x2000)
+    st.arenaPtr = ptrFromAddr(base + 0x200000)
+    st.busy = array(LR_ARENA_PAGES, false)
+    st.busy[0] = true   // page 0 reserved for raw superblock / metadata
+    st.rawBaseLba = match os.env("LEXDB_RAW_LBA") {
+        Some(v) { strings.parseIntOpt(&v).unwrapOr(0) }
+        None { 0 }
+    }
+    for i in 0..LR_MAX_EXTENTS {
+        append(mut &st.extents, RawExtent{used: false, slotId: i, startLba: 0, sizeBytes: 0, name: ""})
+    }
+    st.ready = true
+    return true
+}
+
+fn lrPushSq(st: &LexRingState, op: int, arenaOff: int, byteLen: int, sectorOrArg: int, tag: int, flags: int) {
+    let tail = int(ffi.peekI32(st.ctrlPtr, 0))
+    let b = (tail & LR_SQ_MASK) * 16
+    ffi.pokeI32(st.sqPtr, b + 0, i32(op))
+    ffi.pokeI32(st.sqPtr, b + 1, 0)
+    ffi.pokeI32(st.sqPtr, b + 2, i32(arenaOff))
+    ffi.pokeI32(st.sqPtr, b + 3, i32(byteLen))
+    ffi.pokeI32(st.sqPtr, b + 4, i32(sectorOrArg & 0xFFFFFFFF))
+    ffi.pokeI32(st.sqPtr, b + 5, i32((sectorOrArg >> 32) & 0xFFFFFFFF))
+    ffi.pokeI32(st.sqPtr, b + 6, i32(tag & 0xFFFFFFFF))
+    ffi.pokeI32(st.sqPtr, b + 7, i32((tag >> 32) & 0xFFFFFFFF))
+    ffi.pokeI32(st.sqPtr, b + 8, i32(LR_ENCLAVE_SLA))
+    ffi.pokeI32(st.sqPtr, b + 9, i32(flags))
+    ffi.pokeI32(st.ctrlPtr, 0, i32(tail + 1))
+}
+
+fn lrWaitCq(st: &LexRingState, count: int): int {
+    var lastRes = 0
+    for k in 0..count {
+        let head = int(ffi.peekI32(st.ctrlPtr, 32))
+        while int(ffi.peekI32(st.ctrlPtr, 17)) == head {
+            let _k = cSyscall(SYS_LEXELL_KICK, LXL_KICK_F_WAIT_ONE, 1, 0, 0, 0)
+        }
+        let res = int(ffi.peekI32(st.cqPtr, (head & LR_CQ_MASK) * 4 + 2))
+        ffi.pokeI32(st.ctrlPtr, 32, i32(head + 1))
+        if res < 0 && lastRes >= 0 { lastRes = res }
+        else if k == 0 && lastRes == 0 { lastRes = res }
+    }
+    return lastRes
+}
+
+fn lrAcquirePtr(np: int, outAp: mut &int): ptr {
+    var p = nullPtr()
+    var ap = -1
+    lrCtx().with(fn(st: mut &LexRingState) {
+        if !st.ready { return }
+        ap = lrAllocArena(st, np)
+        if ap >= 0 { p = ptrFromAddr(addrFromArena(st.arenaPtr, ap)) }
+    })
+    outAp = ap
+    return p
+}
+
+fn addrFromArena(arenaPtr: ptr, pageIdx: int): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, arenaPtr)
+    var base = 0
+    for b in 0..8 { base |= int(box.get(b)) << (b * 8) }
+    return base + pageIdx * PAGE
+}
+
+fn lrAllocArena(st: mut &LexRingState, np: int): int {
+    if np <= 0 || np >= LR_ARENA_PAGES { return -1 }
+    var run = 0
+    var start = 1
+    for p in 1..LR_ARENA_PAGES {
+        if !st.busy[p] {
+            if run == 0 { start = p }
+            run += 1
+            if run == np {
+                for j in start..start + np { st.busy[j] = true }
+                return start
+            }
+        } else {
+            run = 0
+        }
+    }
+    return -1
+}
+
+fn lrFreeArena(st: mut &LexRingState, start: int, np: int) {
+    for j in start..start + np { st.busy[j] = false }
+}
+
+fn lrLoadSuperblock(st: mut &LexRingState) {
+    if st.rawLoaded { return }
+    st.rawLoaded = true
+    lrPushSq(st, LXL_OP_BLK_READ_4K, 0, PAGE, st.rawBaseLba, 1, 0)
+    if lrWaitCq(st, 1) < 0 { return }
+    var sb = array(PAGE, byte(0))
+    copyOut(mut &sb, st.arenaPtr, 0, PAGE)
+    let magic = int(sb[0]) | (int(sb[1]) << 8) | (int(sb[2]) << 16) | (int(sb[3]) << 24)
+    if magic != LR_SB_MAGIC { return }
+    for i in 0..LR_MAX_EXTENTS {
+        let off = 64 + i * 64
+        let used = int(sb[off]) | (int(sb[off + 1]) << 8) | (int(sb[off + 2]) << 16) | (int(sb[off + 3]) << 24)
+        if used != 0 {
+            var sl = 0
+            var lba = 0
+            var sz = 0
+            for b in 0..4 { sl |= int(sb[off + 4 + b]) << (b * 8) }
+            for b in 0..8 {
+                lba |= int(sb[off + 8 + b]) << (b * 8)
+                sz |= int(sb[off + 16 + b]) << (b * 8)
+            }
+            let nlen = int(sb[off + 24])
+            var nm = ""
+            for k in 0..min(nlen, 32) { nm.addByte(sb[off + 28 + k]) }
+            st.extents[i] = RawExtent{used: true, slotId: sl, startLba: lba, sizeBytes: sz, name: nm}
+        }
+    }
+}
+
+fn lrSaveSuperblock(st: &LexRingState): int {
+    var sb = array(PAGE, byte(0))
+    for b in 0..4 { sb[b] = byte((LR_SB_MAGIC >> (b * 8)) & 255) }
+    sb[4] = 1
+    for i in 0..LR_MAX_EXTENTS {
+        let e = &st.extents[i]
+        if e.used {
+            let off = 64 + i * 64
+            sb[off] = 1
+            for b in 0..4 { sb[off + 4 + b] = byte((e.slotId >> (b * 8)) & 255) }
+            for b in 0..8 {
+                sb[off + 8 + b] = byte((e.startLba >> (b * 8)) & 255)
+                sb[off + 16 + b] = byte((e.sizeBytes >> (b * 8)) & 255)
+            }
+            let nlen = min(len(e.name), 32)
+            sb[off + 24] = byte(nlen)
+            for k in 0..nlen { sb[off + 28 + k] = e.name[k] }
+        }
+    }
+    copyIn(st.arenaPtr, 0, &sb, PAGE)
+    lrPushSq(st, LXL_OP_BLK_WRITE_4K, 0, PAGE, st.rawBaseLba, 2, 0)
+    return lrWaitCq(st, 1)
+}
+
+fn lrFindExtent(st: &LexRingState, name: &str): int {
+    for i in 0..LR_MAX_EXTENTS {
+        if st.extents[i].used && st.extents[i].name == name { return i }
+    }
+    return -1
+}
+
+fn lrPackMeta(fd: i32, buffered: bool, isData: bool, isRaw: bool, slot: int): int {
+    var m = int(fd) & 0xFFFFFFFF
+    if buffered { m |= (1 << 32) }
+    if isData   { m |= (1 << 33) }
+    if isRaw    { m |= (1 << 34) }
+    m |= ((slot & 0x1F) << 35)
+    return m
+}
+
+fn lrMetaFd(m: int): i32 { return i32(m & 0xFFFFFFFF) }
+fn lrMetaBuffered(m: int): bool { return (m & (1 << 32)) != 0 }
+fn lrMetaIsData(m: int): bool { return (m & (1 << 33)) != 0 }
+fn lrMetaIsRaw(m: int): bool { return (m & (1 << 34)) != 0 }
+fn lrMetaSlot(m: int): int { return (m >> 35) & 0x1F }
+
+fn lrVerifyArenaPages(arenaOff: int, np: int, tmp: &[byte]) {
+    lrCtx().with(fn(st: mut &LexRingState) {
+        if !st.ready { return }
+        for j in 0..np {
+            let pOff = j * PAGE
+            var hasData = false
+            for b in 0..8 { if tmp[pOff + b] != 0 { hasData = true; break } }
+            if hasData {
+                lrPushSq(st, LXL_OP_VERIFY_CRC32C, arenaOff + pOff + 4, PAGE - 4, CRC_HDR_SENTINEL, 0x9000 + j, 0)
+                let _r = lrWaitCq(st, 1)
+            }
+        }
+    })
+}
+
+fn lrRawReadPages(baseLba: int, startPage: int, np: int, isData: bool, dst: mut &[byte], dstAt: int): int {
+    var rc = 0
+    var at = 0
+    while at < np {
+        let batch = min(np - at, 16)
+        lrCtx().with(fn(st: mut &LexRingState) {
+            let ap = lrAllocArena(st, batch)
+            if ap < 0 { rc = -12; return }
+            for j in 0..batch {
+                let aOff = (ap + j) * PAGE
+                let lba = baseLba + (startPage + at + j) * 8
+                if isData {
+                    lrPushSq(st, LXL_OP_BLK_READ_4K, aOff, PAGE, lba, 0x3000 + j, SQE_F_IO_LINK)
+                    lrPushSq(st, LXL_OP_VERIFY_CRC32C, aOff + 4, PAGE - 4, CRC_HDR_SENTINEL, 0x3000 + j, 0)
+                } else {
+                    lrPushSq(st, LXL_OP_BLK_READ_4K, aOff, PAGE, lba, 0x3000 + j, 0)
+                }
+            }
+            let wres = lrWaitCq(st, batch)
+            if wres == -5 || wres == -22 {
+                rc = wres
+            } else {
+                copyOut(mut &dst[dstAt + at * PAGE..dstAt + (at + batch) * PAGE], st.arenaPtr, ap * PAGE, batch * PAGE)
+            }
+            lrFreeArena(st, ap, batch)
+        })
+        if rc < 0 { return rc }
+        at += batch
+    }
+    return 0
+}
+
+fn lrRawWritePages(baseLba: int, startPage: int, np: int, src: &[byte], srcAt: int): int {
+    var rc = 0
+    var at = 0
+    while at < np {
+        let batch = min(np - at, 32)
+        lrCtx().with(fn(st: mut &LexRingState) {
+            let ap = lrAllocArena(st, batch)
+            if ap < 0 { rc = -12; return }
+            copyIn(st.arenaPtr, ap * PAGE, &src[srcAt + at * PAGE..srcAt + (at + batch) * PAGE], batch * PAGE)
+            for j in 0..batch {
+                let lba = baseLba + (startPage + at + j) * 8
+                lrPushSq(st, LXL_OP_BLK_WRITE_4K, (ap + j) * PAGE, PAGE, lba, 0x5000 + j, 0)
+            }
+            let wres = lrWaitCq(st, batch)
+            if wres < 0 { rc = wres }
+            lrFreeArena(st, ap, batch)
+        })
+        if rc < 0 { return rc }
+        at += batch
+    }
+    return 0
+}
 
 const O_RDONLY: i32 = 0
 const O_RDWR: i32 = 2
@@ -60,6 +419,7 @@ pub type File = value closed {
     Real(i32, bool)                 // the descriptor; opened without O_DIRECT (openBuffered): its reads,
                                     // which the page cache may serve, are tried inline (fs.pread, not preadDirect: 9.69)
     Sim(task.Shared[SimFs], int)    // the file's index in the SimFs
+    LexRing(int, int)               // native LexKernel HugePage DMA arena / raw block-backed handle
 }
 
 // Another handle to the same file (a handle: clone, a copy, does not apply; design/consistency.md).
@@ -67,6 +427,7 @@ pub fn (f: &File) share(): File {
     match f {
         File.Real(fd, b) { return File.Real(fd, b) }
         File.Sim(fs, i) { return File.Sim(fs.share(), i) }
+        File.LexRing(m, lba) { return File.LexRing(m, lba) }
     }
 }
 
@@ -174,12 +535,64 @@ pub fn (f: &Fs) openBuffered(name: &str, create: bool): Result[File, lexdb_base.
 // write with FUA on a drive that has it, no journal commit: about a third of
 // a write and an fdatasync on this machine (9.131). A simulated file is
 // opened as open does: its writes still need flush.
+fn lrDirPath(dir: &str): str {
+    if strings.startsWith(dir, "lexring://") {
+        let rest = strSlice(dir, 10, len(dir))
+        return if len(rest) == 0 { "/tmp/lexdb_meta" } else { rest }
+    }
+    if strings.startsWith(dir, "/dev/") { return "/tmp/lexdb_meta" }
+    return dir.clone()
+}
+
+fn lrOpenRaw(name: &str, create: bool, direct: bool): Result[File, lexdb_base.DbErr] {
+    var slot = -1
+    var lba = 0
+    var err = 0
+    lrCtx().with(fn(st: mut &LexRingState) {
+        if !lrEnsureInit(st) { err = 5; return }
+        lrLoadSuperblock(st)
+        slot = lrFindExtent(st, name)
+        if slot >= 0 {
+            lba = st.extents[slot].startLba
+            return
+        }
+        if !create { err = 2; return }
+        if name == "data" {
+            slot = 0
+            lba = st.rawBaseLba + LR_DATA_OFF_SECTORS
+        } else {
+            for s in 1..LR_MAX_EXTENTS {
+                if !st.extents[s].used {
+                    slot = s
+                    lba = st.rawBaseLba + 8 + (s - 1) * LR_SEG_SECTORS
+                    break
+                }
+            }
+        }
+        if slot < 0 { err = 28; return }
+        st.extents[slot] = RawExtent{used: true, slotId: slot, startLba: lba, sizeBytes: 0, name: name.clone()}
+        if lrSaveSuperblock(st) < 0 { err = 5 }
+    })
+    if err != 0 { return Err(lexdb_base.ioErr(&("open " + name), err)) }
+    return Ok(File.LexRing(lrPackMeta(-1, !direct, name == "data", true, slot), lba))
+}
+
 pub fn (f: &Fs) openDsync(name: &str): Result[File, lexdb_base.DbErr] {
     match f {
         Fs.Real(dir) {
-            let path = fs.join(dir, name)
+            let mode = detectLexRingMode(&dir)
+            if mode == LR_MODE_RAW && isRawManagedName(name) {
+                return lrOpenRaw(name, false, true)
+            }
+            let rdir = if LR_RAW_ACTIVE { lrDirPath(&dir) } else { dir.clone() }
+            let path = fs.join(&rdir, name)
             let fd = openFile(path, O_RDWR | O_DIRECT | O_DSYNC | O_CLOEXEC, 420)
             if fd < 0 { return Err(lexdb_base.ioErr(&("open " + path), errno())) }
+            if mode == LR_MODE_ARENA && isRawManagedName(name) {
+                var ok = false
+                lrCtx().with(fn(st: mut &LexRingState) { ok = lrEnsureInit(st) })
+                if ok { return Ok(File.LexRing(lrPackMeta(fd, false, name == "data", false, 0), 0)) }
+            }
             return Ok(File.Real(fd, false))
         }
         Fs.Sim(_) { return f.openWith(name, false, true) }
@@ -189,13 +602,23 @@ pub fn (f: &Fs) openDsync(name: &str): Result[File, lexdb_base.DbErr] {
 fn (f: &Fs) openWith(name: &str, create: bool, direct: bool): Result[File, lexdb_base.DbErr] {
     match f {
         Fs.Real(dir) {
-            let path = fs.join(dir, &name)
+            let mode = detectLexRingMode(&dir)
+            if mode == LR_MODE_RAW && isRawManagedName(name) {
+                return lrOpenRaw(name, create, direct)
+            }
+            let rdir = if LR_RAW_ACTIVE { lrDirPath(&dir) } else { dir.clone() }
+            let path = fs.join(&rdir, &name)
             var flags = if direct { O_RDWR | O_DIRECT | O_CLOEXEC } else { O_RDWR | O_CLOEXEC }
             let isNew = create && !fs.exists(&path)
             if create { flags = flags | O_CREAT }
             let fd = openFile(path, flags, 420)
             if fd < 0 { return Err(lexdb_base.ioErr(&("open " + path), errno())) }
             if isNew { try f.syncDir() }
+            if mode == LR_MODE_ARENA && isRawManagedName(name) {
+                var ok = false
+                lrCtx().with(fn(st: mut &LexRingState) { ok = lrEnsureInit(st) })
+                if ok { return Ok(File.LexRing(lrPackMeta(fd, !direct, name == "data", false, 0), 0)) }
+            }
             return Ok(File.Real(fd, !direct))
         }
         Fs.Sim(sh) {
@@ -215,7 +638,19 @@ fn (f: &Fs) openWith(name: &str, create: bool, direct: bool): Result[File, lexdb
 
 pub fn (f: &Fs) exists(name: &str): bool {
     match f {
-        Fs.Real(dir) { return fs.exists(&(fs.join(dir, &name))) }
+        Fs.Real(dir) {
+            if LR_RAW_ACTIVE && isRawManagedName(name) {
+                var found = false
+                lrCtx().with(fn(st: mut &LexRingState) {
+                    if lrEnsureInit(st) {
+                        lrLoadSuperblock(st)
+                        found = lrFindExtent(st, name) >= 0
+                    }
+                })
+                return found
+            }
+            return fs.exists(&(fs.join(dir, &name)))
+        }
         Fs.Sim(sh) {
             var found = false
             sh.with(fn(st: mut &SimFs) { found = simFind(st, &name) >= 0 })
@@ -229,7 +664,18 @@ pub fn (f: &Fs) names(): []str {
     var out: []str = []
     match f {
         Fs.Real(dir) {
-            match fs.listNames(dir) {
+            if LR_RAW_ACTIVE {
+                lrCtx().with(fn(st: mut &LexRingState) {
+                    if lrEnsureInit(st) {
+                        lrLoadSuperblock(st)
+                        for i in 0..LR_MAX_EXTENTS {
+                            if st.extents[i].used { append(mut &out, st.extents[i].name.clone()) }
+                        }
+                    }
+                })
+            }
+            let rdir = if LR_RAW_ACTIVE { lrDirPath(&dir) } else { dir.clone() }
+            match fs.listNames(&rdir) {
                 Ok(ns) { for n in ns { if n != "." && n != ".." { append(mut &out, n.clone()) } } }
                 Err(_) {}
             }
@@ -246,6 +692,20 @@ pub fn (f: &Fs) names(): []str {
 pub fn (f: &Fs) remove(name: &str): Result[Unit, lexdb_base.DbErr] {
     match f {
         Fs.Real(dir) {
+            if LR_RAW_ACTIVE && isRawManagedName(name) {
+                var err = 0
+                lrCtx().with(fn(st: mut &LexRingState) {
+                    if !lrEnsureInit(st) { err = 5; return }
+                    lrLoadSuperblock(st)
+                    let i = lrFindExtent(st, name)
+                    if i >= 0 {
+                        st.extents[i].used = false
+                        if lrSaveSuperblock(st) < 0 { err = 5 }
+                    }
+                })
+                if err != 0 { return Err(lexdb_base.ioErr(&("remove " + name), err)) }
+                return Ok(Unit{})
+            }
             match fs.remove(&(fs.join(dir, &name))) {
                 Ok(_) {}
                 Err(e) { return Err(lexdb_base.ioErr(&("remove " + name), e.errno)) }
@@ -266,6 +726,21 @@ pub fn (f: &Fs) remove(name: &str): Result[Unit, lexdb_base.DbErr] {
 pub fn (f: &Fs) rename(from: &str, to: &str): Result[Unit, lexdb_base.DbErr] {
     match f {
         Fs.Real(dir) {
+            if LR_RAW_ACTIVE && isRawManagedName(from) {
+                var err = 0
+                lrCtx().with(fn(st: mut &LexRingState) {
+                    if !lrEnsureInit(st) { err = 5; return }
+                    lrLoadSuperblock(st)
+                    let i = lrFindExtent(st, from)
+                    if i < 0 { err = 2; return }
+                    let old = lrFindExtent(st, to)
+                    if old >= 0 && old != i { st.extents[old].used = false }
+                    st.extents[i].name = to.clone()
+                    if lrSaveSuperblock(st) < 0 { err = 5 }
+                })
+                if err != 0 { return Err(lexdb_base.ioErr(&("rename " + from), err)) }
+                return Ok(Unit{})
+            }
             match fs.rename(&(fs.join(dir, &from)), &(fs.join(dir, &to))) {
                 Ok(_) {}
                 Err(e) { return Err(lexdb_base.ioErr(&("rename " + from), e.errno)) }
@@ -431,6 +906,127 @@ fn simIo(st: mut &SimFs): bool {
     return fail
 }
 
+fn lrReleasePtr(ap: int, np: int) {
+    if ap < 0 { return }
+    lrCtx().with(fn(st: mut &LexRingState) { lrFreeArena(st, ap, np) })
+}
+
+fn lrRawSize(slot: int): int {
+    var sz = 0
+    lrCtx().with(fn(st: mut &LexRingState) {
+        if slot >= 0 && slot < LR_MAX_EXTENTS && st.extents[slot].used {
+            sz = st.extents[slot].sizeBytes
+        }
+    })
+    return sz
+}
+
+fn lrRawGrow(slot: int, baseLba: int, newEnd: int, zeroNew: bool): Result[Unit, lexdb_base.DbErr] {
+    var oldSz = 0
+    var err = 0
+    lrCtx().with(fn(st: mut &LexRingState) {
+        if slot < 0 || slot >= LR_MAX_EXTENTS || !st.extents[slot].used { err = 9; return }
+        oldSz = st.extents[slot].sizeBytes
+        if newEnd <= oldSz { return }
+        if zeroNew {
+            let p0 = oldSz / PAGE
+            let p1 = (newEnd + PAGE - 1) / PAGE
+            let zeros = array(min(p1 - p0, 32) * PAGE, byte(0))
+            var curP = p0
+            while curP < p1 {
+                let b = min(p1 - curP, 32)
+                let ap = lrAllocArena(st, b)
+                if ap < 0 { err = 12; return }
+                copyIn(st.arenaPtr, ap * PAGE, &zeros[0..b * PAGE], b * PAGE)
+                for j in 0..b {
+                    lrPushSq(st, LXL_OP_BLK_WRITE_4K, (ap + j) * PAGE, PAGE, baseLba + (curP + j) * 8, 0x6000 + j, 0)
+                }
+                let wres = lrWaitCq(st, b)
+                lrFreeArena(st, ap, b)
+                if wres < 0 { err = -wres; return }
+                curP += b
+            }
+        }
+        st.extents[slot].sizeBytes = newEnd
+        if lrSaveSuperblock(st) < 0 { err = 5 }
+    })
+    if err != 0 { return Err(lexdb_base.ioErr("fallocate", err)) }
+    return Ok(Unit{})
+}
+
+fn lrReadSlice(m: int, baseLba: int, off: int, dst: mut &[byte], n: int): Result[Unit, lexdb_base.DbErr] {
+    if lrMetaIsRaw(m) {
+        let sz = lrRawSize(lrMetaSlot(m))
+        let avail = max(min(sz - off, n), 0)
+        let havePages = (avail + PAGE - 1) / PAGE
+        if havePages > 0 {
+            let rc = lrRawReadPages(baseLba, off / PAGE, havePages, lrMetaIsData(m), dst, 0)
+            if rc < 0 { return Err(lexdb_base.ioErr("blk_read", -rc)) }
+        }
+        for i in avail..n { dst[i] = 0 }
+        return Ok(Unit{})
+    }
+    let fd = lrMetaFd(m)
+    let buffered = lrMetaBuffered(m)
+    let isData = lrMetaIsData(m)
+    let step = min(n, 256 * PAGE)
+    var ap = -1
+    var arenaP = lrAcquirePtr((step + PAGE - 1) / PAGE, mut &ap)
+    let useArena = ap >= 0
+    let io = if useArena { IoBuf{p: arenaP, cap: step} } else { acquireIoBuf(step) }
+    var at = 0
+    while at < n {
+        let k = min(n - at, step)
+        let got = if buffered { fs.pread(int(fd), io.p, k, off + at) } else { fs.preadDirect(int(fd), io.p, k, off + at) }
+        if got < 0 {
+            if useArena { lrReleasePtr(ap, (step + PAGE - 1) / PAGE) } else { releaseIoBuf(io) }
+            return Err(lexdb_base.ioErr("pread", -got))
+        }
+        if got > 0 {
+            copyOut(mut &dst[at..at + got], io.p, 0, got)
+            if useArena && isData && got == PAGE {
+                lrVerifyArenaPages(ap * PAGE, 1, &dst[at..at + PAGE])
+            }
+        }
+        at += got
+        if got < k { break }
+    }
+    if useArena { lrReleasePtr(ap, (step + PAGE - 1) / PAGE) } else { releaseIoBuf(io) }
+    for i in at..n { dst[i] = 0 }
+    return Ok(Unit{})
+}
+
+fn lrWriteSlice(m: int, baseLba: int, off: int, src: &[byte], n: int): Result[Unit, lexdb_base.DbErr] {
+    if lrMetaIsRaw(m) {
+        let rc = lrRawWritePages(baseLba, off / PAGE, n / PAGE, src, 0)
+        if rc < 0 { return Err(lexdb_base.ioErr("blk_write", -rc)) }
+        let slot = lrMetaSlot(m)
+        if off + n > lrRawSize(slot) {
+            return lrRawGrow(slot, baseLba, off + n, false)
+        }
+        return Ok(Unit{})
+    }
+    let fd = lrMetaFd(m)
+    let step = min(n, 256 * PAGE)
+    var ap = -1
+    var arenaP = lrAcquirePtr((step + PAGE - 1) / PAGE, mut &ap)
+    let useArena = ap >= 0
+    let buf = if useArena { arenaP } else { acquireIoBuf(step).p }
+    var at = 0
+    while at < n {
+        let k = min(n - at, step)
+        copyIn(buf, 0, &src[at..at + k], k)
+        let put = fs.pwrite(int(fd), buf, k, off + at)
+        if put <= 0 {
+            if useArena { lrReleasePtr(ap, (step + PAGE - 1) / PAGE) } else { freeMem(buf) }
+            return Err(lexdb_base.ioErr("pwrite", if put < 0 { -put } else { 5 }))
+        }
+        at += put
+    }
+    if useArena { lrReleasePtr(ap, (step + PAGE - 1) / PAGE) } else { releaseIoBuf(IoBuf{p: buf, cap: step}) }
+    return Ok(Unit{})
+}
+
 pub fn (f: &File) size(): Result[int, lexdb_base.DbErr] {
     match f {
         File.Real(fd, _) {
@@ -441,6 +1037,12 @@ pub fn (f: &File) size(): Result[int, lexdb_base.DbErr] {
         File.Sim(sh, i) {
             var n = 0
             sh.with(fn(st: mut &SimFs) { n = len(st.files[i].cur) })
+            return Ok(n)
+        }
+        File.LexRing(m, _) {
+            if lrMetaIsRaw(m) { return Ok(lrRawSize(lrMetaSlot(m))) }
+            let n = lseek(lrMetaFd(m), 0, 2)
+            if n < 0 { return Err(lexdb_base.ioErr("lseek", errno())) }
             return Ok(n)
         }
     }
@@ -464,6 +1066,12 @@ pub fn (f: &File) grow(n: int): Result[Unit, lexdb_base.DbErr] {
             if full { return Err(lexdb_base.ioErr("fallocate", 28)) }
             return Ok(Unit{})
         }
+        File.LexRing(m, baseLba) {
+            if lrMetaIsRaw(m) { return lrRawGrow(lrMetaSlot(m), baseLba, n, true) }
+            let r = fs.fallocate(int(lrMetaFd(m)), 0, n)
+            if r != 0 { return Err(lexdb_base.ioErr("fallocate", -r)) }
+            return Ok(Unit{})
+        }
     }
 }
 
@@ -480,6 +1088,12 @@ pub fn (f: &File) reserve(off: int, n: int): Result[Unit, lexdb_base.DbErr] {
             return Ok(Unit{})
         }
         File.Sim(_, _) { return Ok(Unit{}) }
+        File.LexRing(m, baseLba) {
+            if lrMetaIsRaw(m) { return lrRawGrow(lrMetaSlot(m), baseLba, off + n, true) }
+            let r = fs.fallocate(int(lrMetaFd(m)), off, n)
+            if r != 0 { return Err(lexdb_base.ioErr("fallocate", -r)) }
+            return Ok(Unit{})
+        }
     }
 }
 
@@ -509,6 +1123,14 @@ pub fn (f: &File) readPages(off: int, dst: mut &[][]byte): Result[Unit, lexdb_ba
         }
         File.Sim(_, _) {
             for j in 0..np { try f.read(off + j * PAGE, mut &dst[j][0..PAGE], PAGE) }
+            return Ok(Unit{})
+        }
+        File.LexRing(m, baseLba) {
+            var flat = array(n, byte(0))
+            try lrReadSlice(m, baseLba, off, mut &flat, n)
+            for j in 0..np {
+                for i in 0..PAGE { dst[j][i] = flat[j * PAGE + i] }
+            }
             return Ok(Unit{})
         }
     }
@@ -633,6 +1255,12 @@ pub fn (f: &File) readPagesFlat(off: int, np: int): Result[[]byte, lexdb_base.Db
             for j in 0..np { try f.read(off + j * PAGE, mut &out[j * PAGE..(j + 1) * PAGE], PAGE) }
             return Ok(out)
         }
+        File.LexRing(m, baseLba) {
+            match lrReadSlice(m, baseLba, off, mut &out, n) {
+                Ok(_) { return Ok(out) }
+                Err(e) { recycleFlat(out); return Err(e) }
+            }
+        }
     }
 }
 
@@ -674,6 +1302,9 @@ pub fn (f: &File) read(off: int, dst: mut &[byte], n: int): Result[Unit, lexdb_b
             if fail { return Err(lexdb_base.ioErr("pread", 5)) }
             return Ok(Unit{})
         }
+        File.LexRing(m, baseLba) {
+            return lrReadSlice(m, baseLba, off, dst, n)
+        }
     }
 }
 
@@ -707,6 +1338,9 @@ pub fn (f: &File) write(off: int, src: &[byte]): Result[Unit, lexdb_base.DbErr] 
             if fail { return Err(lexdb_base.ioErr("pwrite", 5)) }
             return Ok(Unit{})
         }
+        File.LexRing(m, baseLba) {
+            return lrWriteSlice(m, baseLba, off, src, n)
+        }
     }
 }
 
@@ -732,6 +1366,13 @@ pub fn (f: &File) writePages(off: int, pages: &[][]byte): Result[Unit, lexdb_bas
         File.Sim(_, _) {
             for j in 0..len(pages) { try f.write(off + j * PAGE, &pages[j]) }
             return Ok(Unit{})
+        }
+        File.LexRing(m, baseLba) {
+            var flat = array(n, byte(0))
+            for j in 0..len(pages) {
+                for i in 0..PAGE { flat[j * PAGE + i] = pages[j][i] }
+            }
+            return lrWriteSlice(m, baseLba, off, &flat, n)
         }
     }
 }
@@ -769,6 +1410,9 @@ pub fn (f: &File) writeText(text: &str): Result[Unit, lexdb_base.DbErr] {
             if fail { return Err(lexdb_base.ioErr("pwrite", 5)) }
             return Ok(Unit{})
         }
+        File.LexRing(m, _) {
+            return File.Real(lrMetaFd(m), true).writeText(text)
+        }
     }
 }
 
@@ -801,6 +1445,9 @@ pub fn (f: &File) readText(): Result[str, lexdb_base.DbErr] {
             })
             if fail { return Err(lexdb_base.ioErr("pread", 5)) }
             return Ok(textUpToZero(&bs, n))
+        }
+        File.LexRing(m, _) {
+            return File.Real(lrMetaFd(m), true).readText()
         }
     }
 }
@@ -849,6 +1496,20 @@ pub fn (f: &File) flush(): Result[Unit, lexdb_base.DbErr] {
             if fail { return Err(lexdb_base.ioErr("fdatasync", 5)) }
             return Ok(Unit{})
         }
+        File.LexRing(m, _) {
+            if NO_SYNC { return Ok(Unit{}) }
+            if lrMetaIsRaw(m) {
+                var err = 0
+                lrCtx().with(fn(st: mut &LexRingState) {
+                    if lrSaveSuperblock(st) < 0 { err = 5 }
+                })
+                if err != 0 { return Err(lexdb_base.ioErr("fdatasync", err)) }
+                return Ok(Unit{})
+            }
+            let r = fs.fdatasync(int(lrMetaFd(m)))
+            if r != 0 { return Err(lexdb_base.ioErr("fdatasync", -r)) }
+            return Ok(Unit{})
+        }
     }
 }
 
@@ -856,5 +1517,8 @@ pub fn (f: &File) close() {
     match f {
         File.Real(fd, _) { closeFd(fd) }
         File.Sim(_, _) {}
+        File.LexRing(m, _) {
+            if !lrMetaIsRaw(m) && lrMetaFd(m) >= 0 { closeFd(lrMetaFd(m)) }
+        }
     }
 }

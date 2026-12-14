@@ -1687,15 +1687,15 @@ pub fn bspMain(
         copyLit(mut &core0.tcbs()[1].execPath, 0, "/bin/htop")
 
         // Verify lookupPath & expandSelfPath
-        let mRoot = procfs.lookupPath(core0, "/proc".bytes())
+        let mRoot = procfs.lookupPath(core0, 0, "/proc".bytes())
         if mRoot.kind != procfs.PROC_MATCH_ROOT { return 1901 }
-        let mStat = procfs.lookupPath(core0, "/proc/stat".bytes())
+        let mStat = procfs.lookupPath(core0, 0, "/proc/stat".bytes())
         if mStat.kind != procfs.PROC_MATCH_G_FILE || mStat.subkind != procfs.PROC_G_STAT { return 1902 }
-        let mPidDir = procfs.lookupPath(core0, "/proc/2".bytes())
+        let mPidDir = procfs.lookupPath(core0, 0, "/proc/2".bytes())
         if mPidDir.kind != procfs.PROC_MATCH_PID_DIR || mPidDir.pid != 2 { return 1903 }
-        let mPidStat = procfs.lookupPath(core0, "/proc/2/stat".bytes())
+        let mPidStat = procfs.lookupPath(core0, 0, "/proc/2/stat".bytes())
         if mPidStat.kind != procfs.PROC_MATCH_P_FILE || mPidStat.subkind != procfs.PROC_P_STAT { return 1904 }
-        let mDead = procfs.lookupPath(core0, "/proc/99/stat".bytes())
+        let mDead = procfs.lookupPath(core0, 0, "/proc/99/stat".bytes())
         if mDead.kind != procfs.PROC_MATCH_NONE { return 1905 }
         var exp: [64]byte = [0; 64]
         let elen = procfs.expandSelfPath(2, "/proc/self/status".bytes(), mut &exp, true)

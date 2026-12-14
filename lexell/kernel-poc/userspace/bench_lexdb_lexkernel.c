@@ -21,6 +21,7 @@
 #define SYS_LEXELL_PARK        451L
 #define SYS_LEXELL_SET_ENCLAVE 452L
 #define SYS_LEXELL_KICK        457L
+#define LXL_KICK_F_WAIT_ONE    (1L << 0)
 
 #define QOS_LATENCY_SLA        1L
 #define QOS_BATCH_BG           3L
@@ -177,31 +178,23 @@ static int bsearch_page(const struct LxdbPage *pg, uint64_t key, uint64_t *out_v
     return -1;
 }
 
-static inline void sq_push(struct RingCtrlPage *ctrl, struct SqEntry *sq, struct SqEntry e) {
+static inline void sq_push_nokick(struct RingCtrlPage *ctrl, struct SqEntry *sq, struct SqEntry e) {
     for (;;) {
         uint32_t tail = ctrl->sqTail;
         uint32_t head = __atomic_load_n(&ctrl->sqHead, __ATOMIC_ACQUIRE);
         if ((tail - head) < 64U) {
             sq[tail & SQ_MASK] = e;
             __atomic_store_n(&ctrl->sqTail, tail + 1U, __ATOMIC_RELEASE);
-            if (__atomic_load_n(&ctrl->kernelAwake, __ATOMIC_ACQUIRE) == 0U) {
-                syscall(SYS_LEXELL_KICK);
-            }
             return;
         }
         __asm__ volatile("pause" ::: "memory");
     }
 }
 
-static struct CqEntry cq_wait_park(struct RingCtrlPage *ctrl, struct CqEntry *cq) {
+static struct CqEntry cq_wait_kick(struct RingCtrlPage *ctrl, struct CqEntry *cq) {
     uint32_t head = ctrl->cqHead;
     while (__atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE) == head) {
-        __atomic_store_n(&ctrl->needWakeup, 1U, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE) != head) {
-            __atomic_store_n(&ctrl->needWakeup, 0U, __ATOMIC_RELEASE);
-            break;
-        }
-        syscall(SYS_LEXELL_PARK);
+        syscall(SYS_LEXELL_KICK, LXL_KICK_F_WAIT_ONE, 1L);
     }
     struct CqEntry cqe = cq[head & CQ_MASK];
     __atomic_store_n(&ctrl->cqHead, head + 1U, __ATOMIC_RELEASE);
@@ -292,17 +285,17 @@ int main(void) {
     for (uint32_t i = 0; i < N_WARMUP; i++) {
         uint32_t pg_id = (i * 73U) & (N_PAGES - 1U);
         uint64_t tag = 0x1000ULL + i;
-        sq_push(ctrl, sq, (struct SqEntry){
+        sq_push_nokick(ctrl, sq, (struct SqEntry){
             .opcode = LXL_OP_BLK_READ_4K, .arenaOffset = 0x1000U, .byteLen = 4096U,
             .sectorOrArg = (uint64_t)pg_id * 8ULL, .coroPtr = tag,
             .qosClass = 1, .deadlineTicks = 5, .flags = SQE_F_IO_LINK
         });
-        sq_push(ctrl, sq, (struct SqEntry){
+        sq_push_nokick(ctrl, sq, (struct SqEntry){
             .opcode = LXL_OP_VERIFY_CRC32C, .arenaOffset = 0x1000U, .byteLen = 4088U,
             .sectorOrArg = CRC_TRAILER_SENTINEL, .coroPtr = tag,
             .qosClass = 1, .deadlineTicks = 5, .flags = 0
         });
-        struct CqEntry cqe = cq_wait_park(ctrl, cq);
+        struct CqEntry cqe = cq_wait_kick(ctrl, cq);
         if (cqe.result != 4088) {
             fprintf(stderr, "FAIL: warmup cqe.result=%d\n", cqe.result);
             return 6;
@@ -321,17 +314,17 @@ int main(void) {
         uint64_t tag = 0x20000ULL + i;
 
         uint64_t t0 = rdtsc_ordered();
-        sq_push(ctrl, sq, (struct SqEntry){
+        sq_push_nokick(ctrl, sq, (struct SqEntry){
             .opcode = LXL_OP_BLK_READ_4K, .arenaOffset = 0x1000U, .byteLen = 4096U,
             .sectorOrArg = (uint64_t)pg_id * 8ULL, .coroPtr = tag,
             .qosClass = 1, .deadlineTicks = 5, .flags = SQE_F_IO_LINK
         });
-        sq_push(ctrl, sq, (struct SqEntry){
+        sq_push_nokick(ctrl, sq, (struct SqEntry){
             .opcode = LXL_OP_VERIFY_CRC32C, .arenaOffset = 0x1000U, .byteLen = 4088U,
             .sectorOrArg = CRC_TRAILER_SENTINEL, .coroPtr = tag,
             .qosClass = 1, .deadlineTicks = 5, .flags = 0
         });
-        struct CqEntry cqe = cq_wait_park(ctrl, cq);
+        struct CqEntry cqe = cq_wait_kick(ctrl, cq);
         if (cqe.coroPtr != tag || cqe.result != 4088) {
             fprintf(stderr, "FAIL: lookup iter=%u res=%d\n", i, cqe.result);
             return 7;
@@ -353,19 +346,19 @@ int main(void) {
         for (uint32_t k = 0; k < 4U; k++) {
             uint32_t aoff = (k + 1U) * 0x1000U;
             uint64_t tag = 0x40000ULL + i * 4ULL + k;
-            sq_push(ctrl, sq, (struct SqEntry){
+            sq_push_nokick(ctrl, sq, (struct SqEntry){
                 .opcode = LXL_OP_BLK_READ_4K, .arenaOffset = aoff, .byteLen = 4096U,
                 .sectorOrArg = (uint64_t)(base_pg + k) * 8ULL, .coroPtr = tag,
                 .qosClass = 1, .deadlineTicks = 5, .flags = SQE_F_IO_LINK
             });
-            sq_push(ctrl, sq, (struct SqEntry){
+            sq_push_nokick(ctrl, sq, (struct SqEntry){
                 .opcode = LXL_OP_VERIFY_CRC32C, .arenaOffset = aoff, .byteLen = 4088U,
                 .sectorOrArg = CRC_TRAILER_SENTINEL, .coroPtr = tag,
                 .qosClass = 1, .deadlineTicks = 5, .flags = 0
             });
         }
         for (uint32_t k = 0; k < 4U; k++) {
-            struct CqEntry cqe = cq_wait_park(ctrl, cq);
+            struct CqEntry cqe = cq_wait_kick(ctrl, cq);
             if (cqe.result != 4088) {
                 fprintf(stderr, "FAIL: scan iter=%u step=%u res=%d\n", i, k, cqe.result);
                 return 9;
