@@ -93,6 +93,13 @@ pub type CoreNet = value record {
     pub lastRetransTick: u32
     pub isnSeed: u64
     pub gatewayMac: [6]byte
+    pub guestIp: u32
+    pub netmask: u32
+    pub gatewayIp: u32
+    arpSlot: byte
+    arpIps: [16]u32
+    arpMacs: [96]byte
+    arpValid: [16]byte
     pub dev: virtio_net.CoreNetDev
     pub sockets: [64]TcpSocket
 }
@@ -149,7 +156,7 @@ fn putU16BE(buf: mut &[byte], off: int, v: u16) {
     buf[off + 1] = byte(v & 0xff)
 }
 
-fn getU32BE(buf: &[byte], off: int): u32 {
+pub fn getU32BE(buf: &[byte], off: int): u32 {
     return (u32(buf[off + 0]) << 24) |
         (u32(buf[off + 1]) << 16) |
         (u32(buf[off + 2]) << 8) |
@@ -213,6 +220,13 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.tick              = 1
     net.lastRetransTick   = 0
     net.gatewayMac        = [0; 6]
+    net.guestIp           = GUEST_IP
+    net.netmask           = 0xffff_ff00
+    net.gatewayIp         = GATEWAY_IP
+    net.arpSlot           = 0
+    net.arpIps            = [0; 16]
+    net.arpMacs           = [0; 96]
+    net.arpValid          = [0; 16]
     net.dev               = virtio_net.CoreNetDev.empty()
     for i in 0..MAX_SOCKETS {
         net.sockets[i] = emptySocket()
@@ -225,7 +239,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
             }
             net.dev   = dev
             net.ready = true
-            net.sendArpRequest(pm, GATEWAY_IP)
+            net.sendArpRequest(pm, net.gatewayIp)
             return true
         }
         Err(_) {
@@ -471,7 +485,7 @@ fn (net: mut &CoreNet) writeTcpEthIpHdr(
     hdr[22] = 64
     hdr[23] = IP_PROTO_TCP
     putU16BE(hdr, 24, 0)
-    putU32BE(hdr, 26, GUEST_IP)
+    putU32BE(hdr, 26, net.guestIp)
     putU32BE(hdr, 30, s.remoteIp)
     putU16BE(hdr, 24, finishChecksum(onesCompAdd(0, &hdr[14..34])))
 
@@ -527,9 +541,9 @@ fn (net: mut &CoreNet) sendTcpSegment(
             csumOffset: 16,
             numBuffers: 0
         }
-        putU16BE(pkt, 50, tcpPseudoChecksum(GUEST_IP, s.remoteIp, u16(totalTcp)))
+        putU16BE(pkt, 50, tcpPseudoChecksum(net.guestIp, s.remoteIp, u16(totalTcp)))
     } else {
-        var psum: u32 = u32(tcpPseudoChecksum(GUEST_IP, s.remoteIp, u16(totalTcp)))
+        var psum: u32 = u32(tcpPseudoChecksum(net.guestIp, s.remoteIp, u16(totalTcp)))
         psum = onesCompAdd(psum, &pkt[34..totalEth])
         putU16BE(pkt, 50, finishChecksum(psum))
     }
@@ -554,7 +568,7 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter(
     let gsoType: byte = if gso { virtio_net.VIRTIO_NET_HDR_GSO_TCPV4 } else { virtio_net.VIRTIO_NET_HDR_GSO_NONE }
     let gsoSize: u16  = if gso { 1460 } else { 0 }
     let csumTcpLen: u16 = if gso { 0 } else { u16(20 + payloadLen) }
-    putU16BE(mut &hdr[0..54], 50, tcpPseudoChecksum(GUEST_IP, net.sockets[sockIdx].remoteIp, csumTcpLen))
+    putU16BE(mut &hdr[0..54], 50, tcpPseudoChecksum(net.guestIp, net.sockets[sockIdx].remoteIp, csumTcpLen))
     let sentOk = net.dev.txFrameScatter(
         pm, &hdr[0..54], payloadPhys, payloadLen,
         virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType, 54, gsoSize, 34, 16
@@ -636,9 +650,9 @@ fn (net: mut &CoreNet) sendTcpFromRing(
             csumOffset: 16,
             numBuffers: 0
         }
-        putU16BE(pkt, 50, tcpPseudoChecksum(GUEST_IP, s.remoteIp, u16(totalTcp)))
+        putU16BE(pkt, 50, tcpPseudoChecksum(net.guestIp, s.remoteIp, u16(totalTcp)))
     } else {
-        var psum: u32 = u32(tcpPseudoChecksum(GUEST_IP, s.remoteIp, u16(totalTcp)))
+        var psum: u32 = u32(tcpPseudoChecksum(net.guestIp, s.remoteIp, u16(totalTcp)))
         psum = onesCompAdd(psum, &pkt[34..totalEth])
         putU16BE(pkt, 50, finishChecksum(psum))
     }
@@ -876,6 +890,50 @@ pub fn (net: mut &CoreNet) tcpRead(
     return i32(take)
 }
 
+fn (net: &CoreNet) isBcastIp(ip: u32): bool {
+    return ip == 0xffff_ffff || (net.netmask != 0 && ip == (net.guestIp | ~net.netmask))
+}
+
+fn (net: &CoreNet) nextHopIp(dstIp: u32): u32 {
+    if net.isBcastIp(dstIp) || (dstIp & net.netmask) == (net.guestIp & net.netmask) { return dstIp }
+    return net.gatewayIp
+}
+
+fn (net: mut &CoreNet) learnArp(ip: u32, mac: &[byte]) {
+    if ip == 0 || net.isBcastIp(ip) { return }
+    if ip == net.gatewayIp {
+        for m in 0..6 { net.gatewayMac[m] = mac[m] }
+        net.hasGatewayMac = true
+    }
+    var slot = -1
+    for i in 0..16 {
+        if net.arpValid[i] != 0 && net.arpIps[i] == ip { slot = i; break }
+        if slot < 0 && net.arpValid[i] == 0 { slot = i }
+    }
+    if slot < 0 { slot = int(net.arpSlot) & 15; net.arpSlot = (net.arpSlot +% 1) & 15 }
+    net.arpValid[slot] = 1
+    net.arpIps[slot] = ip
+    for m in 0..6 { net.arpMacs[slot * 6 + m] = mac[m] }
+}
+
+fn (net: &CoreNet) lookupArp(ip: u32, outMac: mut &[byte]): bool {
+    if net.isBcastIp(ip) {
+        for m in 0..6 { outMac[m] = 0xff }
+        return true
+    }
+    for i in 0..16 {
+        if net.arpValid[i] != 0 && net.arpIps[i] == ip {
+            for m in 0..6 { outMac[m] = net.arpMacs[i * 6 + m] }
+            return true
+        }
+    }
+    if ip == net.gatewayIp && net.hasGatewayMac {
+        for m in 0..6 { outMac[m] = net.gatewayMac[m] }
+        return true
+    }
+    return false
+}
+
 pub fn (net: mut &CoreNet) sendArpRequest(pm: arch.PhysMapper, targetIp: u32) {
     if !net.ready {
         return
@@ -893,7 +951,7 @@ pub fn (net: mut &CoreNet) sendArpRequest(pm: arch.PhysMapper, targetIp: u32) {
     req[18] = 6
     req[19] = 4
     putU16BE(mut &req, 20, 1) // ARP Request
-    putU32BE(mut &req, 28, GUEST_IP)
+    putU32BE(mut &req, 28, net.guestIp)
     putU32BE(mut &req, 38, targetIp)
 
     let _ = virtio_net.sendFrame(mut &net.dev, pm, &req[0..42])
@@ -914,11 +972,11 @@ pub fn (net: mut &CoreNet) tcpConnect(
         if net.sockets[sockIdx].localPort == 0 {
             net.sockets[sockIdx].localPort = net.assignEphemeralPort()
         }
-        let isLb = (dstIp == LOOPBACK_IP || dstIp == GUEST_IP)
+        let isLb = (dstIp == LOOPBACK_IP || dstIp == net.guestIp)
         net.sockets[sockIdx].remoteIp   = dstIp
         net.sockets[sockIdx].remotePort = dstPort
         net.sockets[sockIdx].isLoopback = isLb
-        net.sockets[sockIdx].localIp    = if isLb { dstIp } else { GUEST_IP }
+        net.sockets[sockIdx].localIp    = if isLb { dstIp } else { net.guestIp }
         net.sockets[sockIdx].state      = SOCK_ESTABLISHED
         return 0
     }
@@ -938,8 +996,8 @@ pub fn (net: mut &CoreNet) tcpConnect(
         net.sockets[sockIdx].localPort = net.assignEphemeralPort()
     }
 
-    // Loopback (127.0.0.1 or 10.0.2.15)
-    if dstIp == LOOPBACK_IP || dstIp == GUEST_IP {
+    // Loopback (127.0.0.1 or local guestIp)
+    if dstIp == LOOPBACK_IP || dstIp == net.guestIp {
         var listenIdx: int = -1
         for i in 0..MAX_SOCKETS {
             let ls = net.sockets[i]
@@ -986,7 +1044,7 @@ pub fn (net: mut &CoreNet) tcpConnect(
             None    { return -12 } // -ENOMEM
         }
     }
-    net.sockets[sockIdx].localIp       = GUEST_IP
+    net.sockets[sockIdx].localIp       = net.guestIp
     net.sockets[sockIdx].remoteIp      = dstIp
     net.sockets[sockIdx].remotePort    = dstPort
     net.sockets[sockIdx].isLoopback    = false
@@ -1004,16 +1062,16 @@ pub fn (net: mut &CoreNet) tcpConnect(
     net.sockets[sockIdx].txTimerActive = false
     net.sockets[sockIdx].zcPending     = false
 
-    if net.hasGatewayMac {
-        for m in 0..6 {
-            net.sockets[sockIdx].remoteMac[m] = net.gatewayMac[m]
-        }
+    let hop = net.nextHopIp(dstIp)
+    var dstMac: [6]byte = [0; 6]
+    if net.lookupArp(hop, mut &dstMac) {
+        for m in 0..6 { net.sockets[sockIdx].remoteMac[m] = dstMac[m] }
         var empty: [1]byte = [0; 1]
         let _ = net.sendTcpSegment(pm, sockIdx, TCP_SYN, &empty[0..0])
         net.sockets[sockIdx].sndNxt  = net.sockets[sockIdx].sndNxt +% 1
         net.sockets[sockIdx].synSent = true
     } else {
-        net.sendArpRequest(pm, GATEWAY_IP)
+        net.sendArpRequest(pm, hop)
     }
     return 1 // in progress
 }
@@ -1033,12 +1091,12 @@ pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
                 } else {
                     net.sockets[i].synRetries += 1
                     net.sockets[i].synTick     = net.tick
-                    if !net.hasGatewayMac {
-                        net.sendArpRequest(pm, GATEWAY_IP)
+                    let hop = net.nextHopIp(s.remoteIp)
+                    var dstMac: [6]byte = [0; 6]
+                    if !net.lookupArp(hop, mut &dstMac) {
+                        net.sendArpRequest(pm, hop)
                     } else if !s.synSent {
-                        for m in 0..6 {
-                            net.sockets[i].remoteMac[m] = net.gatewayMac[m]
-                        }
+                        for m in 0..6 { net.sockets[i].remoteMac[m] = dstMac[m] }
                         net.sockets[i].sndUna      = net.sockets[i].sndNxt
                         net.sockets[i].sndWriteSeq = net.sockets[i].sndNxt
                         let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
@@ -1124,7 +1182,7 @@ pub fn (net: mut &CoreNet) udpSendTo(
     let plen    = len(data)
 
     // Loopback UDP
-    if dstIp == LOOPBACK_IP || dstIp == GUEST_IP {
+    if dstIp == LOOPBACK_IP || dstIp == net.guestIp {
         var dstIdx: int = -1
         for i in 0..MAX_SOCKETS {
             let ds = net.sockets[i]
@@ -1154,18 +1212,16 @@ pub fn (net: mut &CoreNet) udpSendTo(
     if !net.ready {
         return -101 // -ENETUNREACH
     }
-    if !net.hasGatewayMac {
-        net.sendArpRequest(pm, GATEWAY_IP)
+    let hop = net.nextHopIp(dstIp)
+    var dstMac: [6]byte = [0; 6]
+    if !net.lookupArp(hop, mut &dstMac) {
+        net.sendArpRequest(pm, hop)
         for attempt in 0..2000 {
             let _ = net.poll(pool, pm)
-            if net.hasGatewayMac {
-                break
-            }
+            if net.lookupArp(hop, mut &dstMac) { break }
             arch.spinHint()
         }
-        if !net.hasGatewayMac {
-            return -11 // -EAGAIN
-        }
+        if !net.lookupArp(hop, mut &dstMac) { return -11 }
     }
     let totalUdp = 8 + plen
     let totalIp  = 20 + totalUdp
@@ -1180,7 +1236,7 @@ pub fn (net: mut &CoreNet) udpSendTo(
     }
     let pkt = pm.sliceMut[byte](bufPhys + 12, totalEth)
     for i in 0..6 {
-        pkt[i]     = net.gatewayMac[i]
+        pkt[i]     = dstMac[i]
         pkt[6 + i] = net.dev.mac[i]
     }
     putU16BE(pkt, 12, ETHERTYPE_IPV4)
@@ -1193,7 +1249,7 @@ pub fn (net: mut &CoreNet) udpSendTo(
     pkt[22] = 64
     pkt[23] = IP_PROTO_UDP
     putU16BE(pkt, 24, 0)
-    putU32BE(pkt, 26, GUEST_IP)
+    putU32BE(pkt, 26, net.guestIp)
     putU32BE(pkt, 30, dstIp)
     putU16BE(pkt, 24, finishChecksum(onesCompAdd(0, &pkt[14..34])))
 
@@ -1205,8 +1261,8 @@ pub fn (net: mut &CoreNet) udpSendTo(
         pkt[42 + i] = data[i]
     }
     var psum: u32 = 0
-    psum += (GUEST_IP >> 16) & 0xffff
-    psum += GUEST_IP & 0xffff
+    psum += (net.guestIp >> 16) & 0xffff
+    psum += net.guestIp & 0xffff
     psum += (dstIp >> 16) & 0xffff
     psum += dstIp & 0xffff
     psum += u32(IP_PROTO_UDP)
@@ -1266,22 +1322,32 @@ fn (net: mut &CoreNet) handleArp(pm: arch.PhysMapper, frame: &[byte]) {
     }
     let op       = getU16BE(frame, 20)
     let senderIp = getU32BE(frame, 28)
-
-    if op == 1 {
-        if senderIp == GATEWAY_IP && !net.hasGatewayMac {
-            for i in 0..6 {
-                net.gatewayMac[i] = frame[22 + i]
+    if op == 1 || op == 2 {
+        net.learnArp(senderIp, &frame[22..28])
+        var mac: [6]byte = [0; 6]
+        if net.lookupArp(senderIp, mut &mac) {
+            var empty: [1]byte = [0; 1]
+            for i in 0..MAX_SOCKETS {
+                if net.sockets[i].state == SOCK_SYN_SENT && !net.sockets[i].synSent &&
+                   net.nextHopIp(net.sockets[i].remoteIp) == senderIp {
+                    for m in 0..6 { net.sockets[i].remoteMac[m] = mac[m] }
+                    net.sockets[i].sndUna = net.sockets[i].sndNxt
+                    let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
+                    net.sockets[i].sndNxt  = net.sockets[i].sndNxt +% 1
+                    net.sockets[i].synSent = true
+                    net.sockets[i].synTick = net.tick
+                }
             }
-            net.hasGatewayMac = true
         }
+    }
+    if op == 1 {
         let targetIp = getU32BE(frame, 38)
-        if targetIp != GUEST_IP {
+        if targetIp != net.guestIp {
             return
         }
-
         var reply: [42]byte = [0; 42]
         for i in 0..6 {
-            reply[i]      = frame[22 + i] // eth dst = sender MAC
+            reply[i]      = frame[22 + i]
             reply[6 + i]  = net.dev.mac[i]
             reply[22 + i] = net.dev.mac[i]
             reply[32 + i] = frame[22 + i]
@@ -1291,34 +1357,10 @@ fn (net: mut &CoreNet) handleArp(pm: arch.PhysMapper, frame: &[byte]) {
         putU16BE(mut &reply, 16, ETHERTYPE_IPV4)
         reply[18] = 6
         reply[19] = 4
-        putU16BE(mut &reply, 20, 2) // ARP Reply
-        putU32BE(mut &reply, 28, GUEST_IP)
+        putU16BE(mut &reply, 20, 2)
+        putU32BE(mut &reply, 28, net.guestIp)
         putU32BE(mut &reply, 38, senderIp)
-
         let _ = virtio_net.sendFrame(mut &net.dev, pm, &reply[0..42])
-        return
-    }
-
-    if op == 2 {
-        if senderIp == GATEWAY_IP {
-            for i in 0..6 {
-                net.gatewayMac[i] = frame[22 + i]
-            }
-            net.hasGatewayMac = true
-            var empty: [1]byte = [0; 1]
-            for i in 0..MAX_SOCKETS {
-                if net.sockets[i].state == SOCK_SYN_SENT && !net.sockets[i].synSent {
-                    for m in 0..6 {
-                        net.sockets[i].remoteMac[m] = net.gatewayMac[m]
-                    }
-                    net.sockets[i].sndUna  = net.sockets[i].sndNxt
-                    let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
-                    net.sockets[i].sndNxt  = net.sockets[i].sndNxt +% 1
-                    net.sockets[i].synSent = true
-                    net.sockets[i].synTick = net.tick
-                }
-            }
-        }
     }
 }
 
@@ -1358,7 +1400,7 @@ fn (net: mut &CoreNet) handleIcmp(
     reply[22] = 64
     reply[23] = IP_PROTO_ICMP
     putU16BE(reply, 24, 0)
-    putU32BE(reply, 26, GUEST_IP)
+    putU32BE(reply, 26, net.guestIp)
     putU32BE(reply, 30, srcIp)
     putU16BE(reply, 24, finishChecksum(onesCompAdd(0, &reply[14..34])))
 
@@ -1455,7 +1497,7 @@ fn (net: mut &CoreNet) handleTcp(
             net.sockets[childIdx].listenParent = byte(listenIdx)
             net.sockets[childIdx].rxBufPhys    = rxBuf
             net.sockets[childIdx].txBufPhys    = txBuf
-            net.sockets[childIdx].localIp      = GUEST_IP
+            net.sockets[childIdx].localIp      = net.guestIp
             net.sockets[childIdx].localPort    = dstPort
             net.sockets[childIdx].remotePort   = srcPort
             net.sockets[childIdx].remoteIp     = srcIp
@@ -1609,7 +1651,8 @@ fn (net: mut &CoreNet) handleUdp(
     for i in 0..MAX_SOCKETS {
         if net.sockets[i].state == SOCK_FREE { continue }
         let s = net.sockets[i]
-        if s.state != SOCK_FREE && s.sockKind == SOCK_KIND_UDP && s.localPort == dstPort {
+        if s.state != SOCK_FREE && s.sockKind == SOCK_KIND_UDP && s.localPort == dstPort &&
+           (s.localIp == 0 || s.localIp == net.guestIp) {
             dstIdx = i
             break
         }
@@ -1645,11 +1688,18 @@ fn (net: mut &CoreNet) handleIpv4(pool: mut &pmm.FramePool, pm: arch.PhysMapper,
         return
     }
     let dstIp = getU32BE(frame, 30)
-    if dstIp != GUEST_IP {
+    let isBcast = net.isBcastIp(dstIp)
+    if dstIp != net.guestIp && !isBcast {
         return
     }
     let srcIp        = getU32BE(frame, 26)
+    if (srcIp & net.netmask) == (net.guestIp & net.netmask) {
+        net.learnArp(srcIp, &frame[6..12])
+    }
     let proto        = frame[23]
+    if isBcast && proto != IP_PROTO_UDP {
+        return
+    }
     let ipPayloadOff = 14 + ihl
     let ipPayloadLen = totalLen - ihl
 

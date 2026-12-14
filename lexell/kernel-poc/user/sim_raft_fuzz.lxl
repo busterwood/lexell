@@ -1,0 +1,485 @@
+// sim_raft_fuzz.lxl -- Deterministic 1,000-run SimNet + Fs.Sim Raft & CoW Snapshot Fuzz Test
+import "task"
+import "time"
+import "crypto_ecc" as ecc
+import "crypto_hash" as ch
+import "../../cmd/lexdb_base"
+import "../../cmd/lexdb_disk"
+import "../../cmd/lexdb_store"
+import "./lexdb_repl_net" as raft
+
+type NetPacket = record {
+    fromPeer: int
+    toPeer: int
+    deliverAtMs: int
+    msg: raft.RaftMsg
+}
+
+type SimNet = record {
+    rng: lexdb_base.Rng
+    blocked: []bool       // 3x3 matrix: blocked[src * 3 + dst]
+    crashed: []bool
+    queue: []NetPacket
+    dropPct: int
+    reorderPct: int
+    delivered: int
+    dropped: int
+}
+
+fn newSimNet(seed: int, dropPct: int, reorderPct: int): SimNet {
+    return SimNet{
+        rng: lexdb_base.rng(seed),
+        blocked: array(9, false),
+        crashed: array(3, false),
+        queue: [],
+        dropPct: dropPct,
+        reorderPct: reorderPct,
+        delivered: 0,
+        dropped: 0
+    }
+}
+
+fn (sn: mut &SimNet) send(fromP: int, toP: int, nowMs: int, m: raft.RaftMsg) {
+    if sn.crashed[fromP] || sn.crashed[toP] || sn.blocked[fromP * 3 + toP] {
+        sn.dropped += 1
+        return
+    }
+    if sn.dropPct > 0 && sn.rng.below(100) < sn.dropPct {
+        sn.dropped += 1
+        return
+    }
+    var delay = 1 + sn.rng.below(6)
+    if sn.reorderPct > 0 && sn.rng.below(100) < sn.reorderPct {
+        delay += 8 + sn.rng.below(20)
+    }
+    append(mut &sn.queue, NetPacket{fromPeer: fromP, toPeer: toP, deliverAtMs: nowMs + delay, msg: m})
+}
+
+fn flushNodeOutbox(sn: mut &SimNet, nodes: mut &[]raft.RaftNode, i: int, nowMs: int) {
+    var q = nodes[i].drainOutbox()
+    for k in 0..len(q) {
+        let raft.OutboundMsg{toPeer: tp, msg: m} = replace(mut &q[k], raft.OutboundMsg{toPeer: -1, msg: raft.RaftMsg.VoteResp{term: 0, voterId: 0, voteGranted: false, preVote: false}})
+        if tp >= 0 { sn.send(i, tp, nowMs, m) }
+    }
+}
+
+fn deliverSimNet(sn: mut &SimNet, nodes: mut &[]raft.RaftNode, nowMs: int) {
+    var oldQ = replace(mut &sn.queue, [])
+    var keepQ: []NetPacket = []
+    for k in 0..len(oldQ) {
+        let pkt = replace(mut &oldQ[k], NetPacket{fromPeer: 0, toPeer: 0, deliverAtMs: 0, msg: raft.RaftMsg.VoteResp{term: 0, voterId: 0, voteGranted: false, preVote: false}})
+        if pkt.deliverAtMs <= nowMs {
+            if !sn.crashed[pkt.toPeer] && !sn.blocked[pkt.fromPeer * 3 + pkt.toPeer] {
+                nodes[pkt.toPeer].handleMsg(pkt.fromPeer, &pkt.msg, nowMs)
+                flushNodeOutbox(sn, nodes, pkt.toPeer, nowMs)
+                sn.delivered += 1
+            }
+        } else {
+            append(mut &keepQ, pkt)
+        }
+    }
+    var newQ = replace(mut &sn.queue, [])
+    for k in 0..len(newQ) {
+        let pkt = replace(mut &newQ[k], NetPacket{fromPeer: 0, toPeer: 0, deliverAtMs: 0, msg: raft.RaftMsg.VoteResp{term: 0, voterId: 0, voteGranted: false, preVote: false}})
+        append(mut &keepQ, pkt)
+    }
+    sn.queue = keepQ
+}
+
+fn verifyAuthScenario(rootSeed: &[byte], rootPub: &[byte], nodeSeeds: &[][]byte, nodePubs: &[][]byte, nodeCerts: &[][]byte): bool {
+    let nonceA = ch.randomBytes(16).unwrap()
+    let nonceB = ch.randomBytes(16).unwrap()
+    for i in 0..3 {
+        if !raft.verifyNodeCert(rootPub, i, &nodePubs[i], &nodeCerts[i]) { return false }
+        let sig = raft.makeAuthChallenge(&nodeSeeds[i], i, &nonceA, &nonceB).unwrap()
+        if !raft.verifyAuthChallenge(&nodePubs[i], i, &nonceA, &nonceB, &sig) { return false }
+        // Negative check: forged/wrong node signature must fail
+        var badSig: []byte = []
+        for b in sig { append(mut &badSig, b) }
+        badSig[0] = badSig[0] ^ byte(0xff)
+        if raft.verifyAuthChallenge(&nodePubs[i], i, &nonceA, &nonceB, &badSig) { return false }
+        if raft.verifyNodeCert(rootPub, (i + 1) % 3, &nodePubs[i], &nodeCerts[i]) { return false }
+    }
+    let _rs = rootSeed
+    return true
+}
+
+fn bytesHexHash(b: &[byte]): str {
+    let d = ch.sha256(b)
+    let digits = "0123456789abcdef"
+    var s = ""
+    for x in d {
+        s.addByte(digits[int(x) / 16])
+        s.addByte(digits[int(x) % 16])
+    }
+    return s
+}
+
+fn checkSplitBrain(
+    nodes: &[raft.RaftNode],
+    crashed: &[bool],
+    committedTerm: mut &[]u64,
+    committedHash: mut &[]str,
+    committedSet: mut &[]bool
+): Option[str] {
+    // At most 1 leader per term
+    var leaderTerm: u64 = 0
+    var leaderId = -1
+    for i in 0..len(nodes) {
+        if crashed[i] { continue }
+        if nodes[i].role == raft.ROLE_LEADER {
+            if leaderId >= 0 && nodes[i].currentTerm == leaderTerm {
+                return Some("dual leaders in term " + leaderTerm.toStr())
+            }
+            if nodes[i].currentTerm >= leaderTerm {
+                leaderTerm = nodes[i].currentTerm
+                leaderId = i
+            }
+        }
+    }
+    // Every committed entry at index idx across all live nodes must agree on (term, payloadHash)
+    for i in 0..len(nodes) {
+        if crashed[i] { continue }
+        let n = &nodes[i]
+        for e in n.entries {
+            if e.index > n.commitIndex { break }
+            let idx = int(e.index)
+            while len(committedSet) <= idx {
+                append(committedSet, false)
+                append(committedTerm, u64(0))
+                append(committedHash, "")
+            }
+            let h = bytesHexHash(&e.payload)
+            if committedSet[idx] {
+                if committedTerm[idx] != e.term || committedHash[idx] != h {
+                    return Some("split-brain commit at index " + idx.toStr())
+                }
+            } else {
+                committedSet[idx] = true
+                committedTerm[idx] = e.term
+                committedHash[idx] = h
+            }
+        }
+    }
+    return None
+}
+
+fn runOneScenario(
+    runIdx: int,
+    totalSnapshots: mut &int,
+    totalCommits: mut &int,
+    totalCrashes: mut &int,
+    totalPartitions: mut &int
+): Option[str] {
+    let seed = 100003 + runIdx * 7919
+    var rng = lexdb_base.rng(seed)
+    let opts = lexdb_store.Options{cacheBytes: 256 * 1024, segBytes: 32 * 1024, ckptBytes: 8 * 1024, snapNodes: 1000}
+    let compactThresh = 4 + rng.below(5)
+
+    var fss: []lexdb_disk.Fs = [lexdb_disk.sim(seed + 1), lexdb_disk.sim(seed + 2), lexdb_disk.sim(seed + 3)]
+    var errMsg: Option[str] = None
+
+    task.scope(fn(s: mut &task.Scope) {
+        var hosts: []raft.StoreHost = []
+        var nodes: []raft.RaftNode = []
+        for i in 0..3 {
+            let h = raft.newStoreHost(fss[i].share(), opts)
+            s.spawn(raft.runStoreHost, h.share())
+            append(mut &hosts, h)
+        }
+        for i in 0..3 {
+            match raft.openRaftNode(i, 3, fss[i].share(), hosts[i].share(), 0, compactThresh) {
+                Ok(n) { append(mut &nodes, n) }
+                Err(e) { errMsg = Some("openRaftNode: " + e); return }
+            }
+        }
+        for i in 0..3 {
+            // Stagger timeouts slightly per run
+            nodes[i].electionTimeoutMs = 35 + ((i + runIdx) % 3) * 18
+        }
+
+        let dropPct = if runIdx % 5 == 0 { 15 } else { 6 }
+        var sn = newSimNet(seed + 17, dropPct, 12)
+        var committedTerm: []u64 = []
+        var committedHash: []str = []
+        var committedSet: []bool = []
+
+        var expectedSvc: []str = []
+        var expectedVal: []str = []
+        var expectedApplied: []bool = []
+
+        var nowMs = 0
+        let totalSteps = 65
+        var partEndMs = -1
+        var crashEndMs = -1
+        var crashedNode = -1
+
+        for step in 0..totalSteps {
+            nowMs = step * 10
+
+            // Heal scheduled partition
+            if partEndMs >= 0 && nowMs >= partEndMs {
+                for k in 0..9 { sn.blocked[k] = false }
+                partEndMs = -1
+            }
+
+            // Restart crashed node after torn-sector crash
+            if crashEndMs >= 0 && nowMs >= crashEndMs && crashedNode >= 0 {
+                let ci = crashedNode
+                let crashedFs = fss[ci].crash(seed + step * 31 + ci)
+                fss[ci] = crashedFs
+                let nh = raft.newStoreHost(fss[ci].share(), opts)
+                s.spawn(raft.runStoreHost, nh.share())
+                hosts[ci] = nh
+                let needSb = nodes[ci].snapIndex > u64(0)
+                match raft.auditDataFileOpt(&fss[ci], needSb) {
+                    Ok(_) {}
+                    Err(e) { errMsg = Some("post-crash audit failed on node " + ci.toStr() + ": " + e); break }
+                }
+                match raft.openRaftNode(ci, 3, fss[ci].share(), hosts[ci].share(), nowMs, compactThresh) {
+                    Ok(rn) { nodes[ci] = rn }
+                    Err(e) { errMsg = Some("post-crash reopen failed: " + e); break }
+                }
+                sn.crashed[ci] = false
+                crashedNode = -1
+                crashEndMs = -1
+            }
+
+            // Inject failures mid-run (keeping majority available for recovery phase)
+            if step == 14 && rng.below(10) < 7 {
+                // Asymmetric network partition or isolate one node
+                let vic = rng.below(3)
+                if rng.below(2) == 0 {
+                    // Symmetric isolate vic
+                    for p in 0..3 {
+                        if p != vic {
+                            sn.blocked[vic * 3 + p] = true
+                            sn.blocked[p * 3 + vic] = true
+                        }
+                    }
+                } else {
+                    // Asymmetric: A->B dropped, B->C dropped
+                    let a = vic
+                    let b = (vic + 1) % 3
+                    sn.blocked[a * 3 + b] = true
+                    sn.blocked[b * 3 + a] = true
+                }
+                partEndMs = nowMs + 90
+                totalPartitions += 1
+            }
+
+            if step == 24 && crashedNode < 0 && rng.below(10) < 6 {
+                // Kill leader (or random node) with torn-sector crash
+                var target = rng.below(3)
+                for i in 0..3 {
+                    if !sn.crashed[i] && nodes[i].role == raft.ROLE_LEADER { target = i; break }
+                }
+                sn.crashed[target] = true
+                hosts[target].stop()
+                crashedNode = target
+                crashEndMs = nowMs + 80
+                totalCrashes += 1
+            }
+
+            // Tick all live nodes & drain outboxes
+            for i in 0..3 {
+                if sn.crashed[i] { continue }
+                nodes[i].tick(nowMs)
+                flushNodeOutbox(mut &sn, mut &nodes, i, nowMs)
+            }
+
+            // Deliver due packets
+            deliverSimNet(mut &sn, mut &nodes, nowMs)
+
+            // Propose mutations on current leader
+            if step >= 8 && step < 42 && step % 3 == 0 {
+                for i in 0..3 {
+                    if !sn.crashed[i] && nodes[i].role == raft.ROLE_LEADER {
+                        let k = "svc-" + runIdx.toStr() + "-" + step.toStr()
+                        let v = "replicas=" + ((step % 4) + 1).toStr() + ",term=" + nodes[i].currentTerm.toStr()
+                        let ops = [
+                            raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: k.clone(), val: v.clone()},
+                            raft.CatalogOp{treeKind: raft.CAT_NODES, isDel: false, key: "node-" + i.toStr(), val: "up"}
+                        ]
+                        match nodes[i].propose(&ops, nowMs) {
+                            Ok(idx) {
+                                append(mut &expectedSvc, k)
+                                append(mut &expectedVal, v)
+                                append(mut &expectedApplied, false)
+                                let _ix = idx
+                                flushNodeOutbox(mut &sn, mut &nodes, i, nowMs)
+                            }
+                            Err(_) {}
+                        }
+                        break
+                    }
+                }
+            }
+
+            match checkSplitBrain(&nodes, &sn.crashed, mut &committedTerm, mut &committedHash, mut &committedSet) {
+                Some(e) { errMsg = Some(e); break }
+                None {}
+            }
+        }
+
+        // Heal everything and run clean convergence phase (drop=0, reorder=0)
+        if errMsg.isNone() {
+            for k in 0..9 { sn.blocked[k] = false }
+            sn.dropPct = 0
+            sn.reorderPct = 0
+            if crashedNode >= 0 {
+                let ci = crashedNode
+                let crashedFs = fss[ci].crash(seed + 999 + ci)
+                fss[ci] = crashedFs
+                let nh = raft.newStoreHost(fss[ci].share(), opts)
+                s.spawn(raft.runStoreHost, nh.share())
+                hosts[ci] = nh
+                let needSb = nodes[ci].snapIndex > u64(0)
+                match raft.auditDataFileOpt(&fss[ci], needSb) {
+                    Ok(_) {}
+                    Err(e) { errMsg = Some("final post-crash audit failed: " + e) }
+                }
+                if errMsg.isNone() {
+                    match raft.openRaftNode(ci, 3, fss[ci].share(), hosts[ci].share(), nowMs, compactThresh) {
+                        Ok(rn) { nodes[ci] = rn }
+                        Err(e) { errMsg = Some("final reopen failed: " + e) }
+                    }
+                }
+                sn.crashed[ci] = false
+            }
+        }
+
+        if errMsg.isNone() {
+            for step in 0..80 {
+                nowMs += 10
+                for i in 0..3 {
+                    nodes[i].tick(nowMs)
+                    flushNodeOutbox(mut &sn, mut &nodes, i, nowMs)
+                }
+                deliverSimNet(mut &sn, mut &nodes, nowMs)
+                match checkSplitBrain(&nodes, &sn.crashed, mut &committedTerm, mut &committedHash, mut &committedSet) {
+                    Some(e) { errMsg = Some(e); break }
+                    None {}
+                }
+                var lId = -1
+                var lCnt = 0
+                for i in 0..3 {
+                    if nodes[i].role == raft.ROLE_LEADER { lCnt += 1; lId = i }
+                }
+                if lCnt == 1 {
+                    let targetC = nodes[lId].lastLogIndex()
+                    if nodes[0].commitIndex == targetC && nodes[0].lastApplied == targetC &&
+                       nodes[1].commitIndex == targetC && nodes[1].lastApplied == targetC &&
+                       nodes[2].commitIndex == targetC && nodes[2].lastApplied == targetC {
+                        break
+                    }
+                }
+            }
+        }
+
+        if errMsg.isNone() {
+            // Verify single converged leader and identical catalog state across all 3 nodes
+            var leaders = 0
+            for i in 0..3 {
+                if nodes[i].role == raft.ROLE_LEADER { leaders += 1 }
+                totalSnapshots += nodes[i].snapshotCount
+            }
+            if leaders != 1 {
+                var diag = ""
+                for i in 0..3 {
+                    diag += " n" + i.toStr() + "(role=" + nodes[i].role.toStr() + ",t=" + nodes[i].currentTerm.toStr() + ",vf=" + nodes[i].votedFor.toStr() + ",lh=" + nodes[i].lastHeardMs.toStr() + ",et=" + nodes[i].electionTimeoutMs.toStr() + ",lli=" + nodes[i].lastLogIndex().toStr() + ",llt=" + nodes[i].lastLogTerm().toStr() + ")"
+                }
+                errMsg = Some("expected 1 converged leader, got " + leaders.toStr() + " now=" + nowMs.toStr() + diag)
+            } else {
+                for i in 0..3 {
+                    let _ck = nodes[i].host.store().checkpoint()
+                }
+                let c0 = nodes[0].commitIndex
+                for i in 1..3 {
+                    if nodes[i].commitIndex != c0 || nodes[i].lastApplied != c0 {
+                        errMsg = Some("replica lag after convergence: node0=" + c0.toStr() + " node" + i.toStr() + "=" + nodes[i].commitIndex.toStr() + "/" + nodes[i].lastApplied.toStr())
+                        break
+                    }
+                }
+                if errMsg.isNone() {
+                    let baseRows = nodes[0].listCatalog(raft.CAT_SERVICES).unwrapOr([])
+                    totalCommits += len(baseRows)
+                    for i in 1..3 {
+                        let r = nodes[i].listCatalog(raft.CAT_SERVICES).unwrapOr([])
+                        if len(r) != len(baseRows) {
+                            var ks0 = ""
+                            for x in baseRows { ks0 += x.key + "," }
+                            var ksN = ""
+                            for x in r { ksN += x.key + "," }
+                            errMsg = Some("catalog count mismatch node0=" + len(baseRows).toStr() + " node" + i.toStr() + "=" + len(r).toStr() + " c0=" + c0.toStr() + " sn0=" + nodes[0].snapIndex.toStr() + " snN=" + nodes[i].snapIndex.toStr() + " sc0=" + nodes[0].snapshotCount.toStr() + " scN=" + nodes[i].snapshotCount.toStr() + " k0=[" + ks0 + "] kN=[" + ksN + "]")
+                            break
+                        }
+                        for j in 0..len(baseRows) {
+                            if r[j].key != baseRows[j].key || r[j].val != baseRows[j].val {
+                                errMsg = Some("catalog divergence on key " + baseRows[j].key)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in 0..3 { hosts[i].stop() }
+    })
+
+    if errMsg.isSome() { return errMsg }
+
+    // Final B+tree & CRC32C check on all 3 nodes after clean Store shutdown
+    for i in 0..3 {
+        match raft.auditDataFile(&fss[i]) {
+            Ok(_) {}
+            Err(e) { return Some("final auditDataFile node" + i.toStr() + ": " + e) }
+        }
+    }
+    return None
+}
+
+pub fn main() {
+    let t0 = time.monotonicNs() / 1000000
+    let rootSeed = ch.sha256(&[byte(1), byte(2), byte(3), byte(4)])
+    let rootPub = ecc.ed25519PublicKey(&rootSeed).unwrap()
+    var nodeSeeds: [][]byte = []
+    var nodePubs: [][]byte = []
+    var nodeCerts: [][]byte = []
+    for i in 0..3 {
+        let ns = ch.sha256(&[byte(10 + i), byte(20 + i), byte(30 + i)])
+        let np = ecc.ed25519PublicKey(&ns).unwrap()
+        let nc = raft.makeNodeCert(&rootSeed, i, &np).unwrap()
+        append(mut &nodeSeeds, ns)
+        append(mut &nodePubs, np)
+        append(mut &nodeCerts, nc)
+    }
+    if !verifyAuthScenario(&rootSeed, &rootPub, &nodeSeeds, &nodePubs, &nodeCerts) {
+        panic("FAIL: Ed25519 mutual auth verification failed")
+    }
+
+    var totalSnapshots = 0
+    var totalCommits = 0
+    var totalCrashes = 0
+    var totalPartitions = 0
+    let runs = 1000
+    for r in 0..runs {
+        match runOneScenario(r, mut &totalSnapshots, mut &totalCommits, mut &totalCrashes, mut &totalPartitions) {
+            Some(err) {
+                panic("FAIL at run " + r.toStr() + ": " + err)
+            }
+            None {}
+        }
+    }
+    let elapsedMs = (time.monotonicNs() / 1000000) - t0
+    println(
+        "SIM_RAFT_FUZZ_PASS runs=" + runs.toStr() +
+        " split_brain=0 btree_crc_errors=0" +
+        " crashes=" + totalCrashes.toStr() +
+        " partitions=" + totalPartitions.toStr() +
+        " cow_snapshots=" + totalSnapshots.toStr() +
+        " committed_rows=" + totalCommits.toStr() +
+        " elapsed_ms=" + elapsedMs.toStr()
+    )
+}

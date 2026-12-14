@@ -2,12 +2,18 @@
 #ifndef LEXELL_CONFIG2_PROBE_H
 #define LEXELL_CONFIG2_PROBE_H
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <net/route.h>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -103,6 +109,58 @@ static int cfg2_json_str(const char *json, const char *key, char *out, size_t ca
     return (i > 0) ? 0 : -1;
 }
 
+static int cfg2_configure_net(const struct config2_result *res) {
+    if (!res || !res->ip[0]) return 0;
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) return -1;
+
+    struct ifreq ifr;
+    struct sockaddr_in *sin;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "eth0", IFNAMSIZ - 1);
+    sin = (struct sockaddr_in *)&ifr.ifr_addr;
+    sin->sin_family = AF_INET;
+    if (inet_pton(AF_INET, res->ip, &sin->sin_addr) != 1 ||
+        ioctl(sock, SIOCSIFADDR, &ifr) != 0) {
+        close(sock);
+        return -1;
+    }
+
+    if (res->netmask[0]) {
+        memset(&ifr, 0, sizeof(ifr));
+        strncpy(ifr.ifr_name, "eth0", IFNAMSIZ - 1);
+        sin = (struct sockaddr_in *)&ifr.ifr_netmask;
+        sin->sin_family = AF_INET;
+        if (inet_pton(AF_INET, res->netmask, &sin->sin_addr) != 1 ||
+            ioctl(sock, SIOCSIFNETMASK, &ifr) != 0) {
+            close(sock);
+            return -1;
+        }
+    }
+
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "eth0", IFNAMSIZ - 1);
+    if (ioctl(sock, SIOCGIFFLAGS, &ifr) == 0) {
+        ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+        (void)ioctl(sock, SIOCSIFFLAGS, &ifr);
+    }
+
+    if (res->gateway[0]) {
+        struct rtentry rt;
+        memset(&rt, 0, sizeof(rt));
+        ((struct sockaddr_in *)&rt.rt_dst)->sin_family = AF_INET;
+        ((struct sockaddr_in *)&rt.rt_genmask)->sin_family = AF_INET;
+        ((struct sockaddr_in *)&rt.rt_gateway)->sin_family = AF_INET;
+        if (inet_pton(AF_INET, res->gateway, &((struct sockaddr_in *)&rt.rt_gateway)->sin_addr) == 1) {
+            rt.rt_flags = RTF_UP | RTF_GATEWAY;
+            rt.rt_dev = "eth0";
+            (void)ioctl(sock, SIOCADDRT, &rt);
+        }
+    }
+    close(sock);
+    return 0;
+}
+
 static int cfg2_apply(const char *blk_path, const char *out_path, struct config2_result *res) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -151,6 +209,7 @@ static int cfg2_apply(const char *blk_path, const char *out_path, struct config2
     (void)cfg2_json_str(nd_buf, "gateway", res->gateway, sizeof(res->gateway));
 
     if (syscall(SYS_sethostname, res->hostname, strlen(res->hostname)) != 0) return -1;
+    if (res->ip[0] && cfg2_configure_net(res) != 0) return -1;
 
     int rfd = open("/dev/urandom", O_WRONLY);
     if (rfd >= 0) {

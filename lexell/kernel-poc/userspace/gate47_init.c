@@ -1,0 +1,117 @@
+/* userspace/gate47_init.c -- Gate 47: 3-VM LexSysplex Init & OpenStack config-2 Bootstrap */
+#include "config2_probe.h"
+#include <stdlib.h>
+#include <sys/wait.h>
+
+static char *const LEXPLEX_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/lib:/usr/lib",
+    "LXL_URING=0",
+    "LXL_HELPERS=0",
+    "LXL_PAR=0",
+    NULL
+};
+
+static int copy_file_sync(const char *src, const char *dst) {
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) return -1;
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out_fd < 0) {
+        close(in_fd);
+        return -1;
+    }
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                close(in_fd);
+                close(out_fd);
+                return -1;
+            }
+            off += w;
+        }
+    }
+    close(in_fd);
+    if (fsync(out_fd) != 0) {
+        close(out_fd);
+        return -1;
+    }
+    close(out_fd);
+    return (n < 0) ? -1 : 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    struct stat st;
+    int mounted = 0;
+    for (int i = 0; i < 400; i++) {
+        if (stat("/mnt/lost+found", &st) == 0) {
+            mounted = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!mounted) {
+        fprintf(stderr, "[gate47_init] timeout waiting for /mnt/lost+found\n");
+        return 1;
+    }
+
+    (void)mkdir("/mnt/etc", 0755);
+    (void)mkdir("/mnt/sysplex.db", 0755);
+
+    struct config2_result cfg;
+    if (cfg2_apply("/dev/vdb", "/mnt/etc/cloud_provisioned.txt", &cfg) != 0) {
+        fprintf(stderr, "[gate47_init] cfg2_apply(/dev/vdb) failed\n");
+        return 2;
+    }
+    printf("[gate47_init] %s provisioned ip=%s netmask=%s gw=%s in %ld us\n",
+           cfg.hostname, cfg.ip, cfg.netmask, cfg.gateway, cfg.provision_us);
+
+    if (copy_file_sync("/etc/sysplex.conf", "/mnt/etc/sysplex.conf") != 0) {
+        fprintf(stderr, "[gate47_init] failed to copy /etc/sysplex.conf\n");
+        return 3;
+    }
+
+    pid_t daemon_pid = fork();
+    if (daemon_pid < 0) return 4;
+    if (daemon_pid == 0) {
+        char *const argv[] = { "/bin/lexplex", "--conf", "/mnt/etc/sysplex.conf", NULL };
+        execve("/bin/lexplex", argv, LEXPLEX_ENVP);
+        fprintf(stderr, "[gate47_init] execve /bin/lexplex failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    pid_t probe_pid = -1;
+    if (strcmp(cfg.hostname, "sysplex-node0") == 0) {
+        usleep(150000);
+        probe_pid = fork();
+        if (probe_pid < 0) return 5;
+        if (probe_pid == 0) {
+            char *const argv[] = { "/bin/lexplex", "--probe", "--conf", "/mnt/etc/sysplex.conf", NULL };
+            execve("/bin/lexplex", argv, LEXPLEX_ENVP);
+            fprintf(stderr, "[gate47_init] execve /bin/lexplex --probe failed errno=%d\n", errno);
+            _exit(127);
+        }
+        int pst = 0;
+        if (waitpid(probe_pid, &pst, 0) != probe_pid || !WIFEXITED(pst) || WEXITSTATUS(pst) != 0) {
+            fprintf(stderr, "[gate47_init] probe failed st=0x%x\n", pst);
+            (void)kill(daemon_pid, SIGKILL);
+            return 6;
+        }
+    }
+
+    int dst = 0;
+    if (waitpid(daemon_pid, &dst, 0) != daemon_pid || !WIFEXITED(dst) || WEXITSTATUS(dst) != 0) {
+        fprintf(stderr, "[gate47_init] lexplex daemon exited abnormally st=0x%x\n", dst);
+        return 7;
+    }
+
+    printf("[gate47_init] %s GATE47_NODE_CLEAN_EXIT\n", cfg.hostname);
+    return 0;
+}

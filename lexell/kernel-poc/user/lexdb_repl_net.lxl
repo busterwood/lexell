@@ -1,0 +1,1635 @@
+// lexdb_repl_net.lxl -- Embedded lexdb_store 3/5-node Raft control plane,
+// Ed25519 mutual peer auth, 24-byte Raft WAL frames, and CoW checkpoint snapshot sync.
+
+import "task"
+import "net"
+import "io"
+import "binary"
+import "strings"
+import "time"
+import "crypto_ecc" as ecc
+import "crypto_hash" as ch
+import "../../cmd/lexdb_base"
+import "../../cmd/lexdb_disk"
+import "../../cmd/lexdb_page"
+import "../../cmd/lexdb_store"
+
+pub const ROLE_FOLLOWER: int  = 0
+pub const ROLE_CANDIDATE: int = 1
+pub const ROLE_LEADER: int    = 2
+
+pub const TREE_META: int       = 1
+pub const TREE_NODES: int      = 2
+pub const TREE_SERVICES: int   = 3
+pub const TREE_PLACEMENTS: int = 4
+
+pub const CAT_NODES: int      = 1
+pub const CAT_SERVICES: int   = 2
+pub const CAT_PLACEMENTS: int = 3
+
+pub const RAFT_HDR_SIZE: int = 24
+const WAL_MAGIC: int         = 0x52414654 // "RAFT"
+const META_MAGIC: int        = 0x524D4554 // "RMET"
+const BATCH_MAGIC: int       = 0x53595350 // "SYSP"
+const WIRE_MAGIC: int        = 0x4C585250 // "LXRP"
+const PAGE: int              = 4096
+
+const MSG_VOTE_REQ: int    = 1
+const MSG_VOTE_RESP: int   = 2
+const MSG_APPEND_REQ: int  = 3
+const MSG_APPEND_RESP: int = 4
+const MSG_SNAP_REQ: int    = 5
+const MSG_SNAP_RESP: int   = 6
+
+pub type CatalogOp = value record {
+    pub treeKind: int
+    pub isDel: bool
+    pub key: str
+    pub val: str
+}
+
+pub type RaftEntry = record {
+    pub term: u64
+    pub index: u64
+    pub prevTerm: u64
+    pub prevIndex: u64
+    pub payload: []byte
+}
+
+pub type RaftMsg = value closed {
+    VoteReq { term: u64; candidateId: int; lastLogIndex: u64; lastLogTerm: u64; preVote: bool }
+    VoteResp { term: u64; voterId: int; voteGranted: bool; preVote: bool }
+    AppendReq { term: u64; leaderId: int; prevLogIndex: u64; prevLogTerm: u64; entries: []RaftEntry; leaderCommit: u64 }
+    AppendResp { term: u64; followerId: int; success: bool; matchIndex: u64; needSnapshot: bool }
+    SnapReq { term: u64; leaderId: int; snapIndex: u64; snapTerm: u64; npages: int; data: []byte }
+    SnapResp { term: u64; followerId: int; success: bool; matchIndex: u64 }
+}
+
+pub type OutboundMsg = record {
+    pub toPeer: int
+    pub msg: RaftMsg
+}
+
+pub type AuthConfig = record {
+    pub nodeId: int
+    pub clusterPub: []byte
+    pub nodeSeed: []byte
+    pub nodePub: []byte
+    pub nodeCert: []byte
+    pub peerPubs: [][]byte
+}
+
+pub fn (a: &AuthConfig) clone(): AuthConfig {
+    var pp: [][]byte = []
+    for p in &a.peerPubs { append(mut &pp, cloneBytes(p)) }
+    return AuthConfig{
+        nodeId: a.nodeId,
+        clusterPub: cloneBytes(&a.clusterPub),
+        nodeSeed: cloneBytes(&a.nodeSeed),
+        nodePub: cloneBytes(&a.nodePub),
+        nodeCert: cloneBytes(&a.nodeCert),
+        peerPubs: pp
+    }
+}
+
+// ---- Batch serialization
+
+fn treeKindToId(kind: int): int {
+    if kind == CAT_NODES { return TREE_NODES }
+    if kind == CAT_SERVICES { return TREE_SERVICES }
+    return TREE_PLACEMENTS
+}
+
+pub fn encodeBatch(ops: &[]CatalogOp): []byte {
+    var b: []byte = []
+    binary.appendU32LE(mut &b, BATCH_MAGIC)
+    binary.appendU32LE(mut &b, len(ops))
+    for op in ops {
+        append(mut &b, byte(op.treeKind))
+        append(mut &b, if op.isDel { byte(1) } else { byte(0) })
+        binary.appendU32LE(mut &b, len(op.key))
+        for i in 0..len(op.key) { append(mut &b, op.key[i]) }
+        binary.appendU32LE(mut &b, len(op.val))
+        for i in 0..len(op.val) { append(mut &b, op.val[i]) }
+    }
+    return b
+}
+
+pub fn decodeBatch(b: &[byte]): Result[[]CatalogOp, str] {
+    if len(b) == 0 { return Ok([]) }
+    if len(b) < 8 || binary.readU32LE(b, 0) != BATCH_MAGIC {
+        return Err("bad batch magic")
+    }
+    let count = binary.readU32LE(b, 4)
+    if count < 0 || count > 4096 { return Err("bad batch count") }
+    var off = 8
+    var out: []CatalogOp = []
+    for _ in 0..count {
+        if off + 10 > len(b) { return Err("truncated batch op") }
+        let tk = int(b[off])
+        let isDel = b[off + 1] != 0
+        off += 2
+        let klen = binary.readU32LE(b, off)
+        off += 4
+        if klen < 0 || off + klen + 4 > len(b) { return Err("bad batch key") }
+        let k = strFromBytes(&b[off..off + klen])
+        off += klen
+        let vlen = binary.readU32LE(b, off)
+        off += 4
+        if vlen < 0 || off + vlen > len(b) { return Err("bad batch val") }
+        let v = strFromBytes(&b[off..off + vlen])
+        off += vlen
+        append(mut &out, CatalogOp{treeKind: tk, isDel: isDel, key: k, val: v})
+    }
+    return Ok(out)
+}
+
+// ---- 24-byte Raft frame header + wire codecs
+
+pub fn encodeRaftHdr(b: mut &[]byte, term: u64, index: u64, prevTerm: u64, prevIndex: u64) {
+    binary.appendU64LE(b, int(term))
+    binary.appendU64LE(b, int(index))
+    binary.appendU32LE(b, int(prevTerm))
+    binary.appendU32LE(b, int(prevIndex))
+}
+
+pub fn decodeRaftHdr(b: &[byte], off: int, term: mut &u64, index: mut &u64, prevTerm: mut &u64, prevIndex: mut &u64): bool {
+    if off + RAFT_HDR_SIZE > len(b) { return false }
+    term = binary.readU64LE(b, off)
+    index = binary.readU64LE(b, off + 8)
+    prevTerm = u64(binary.readU32LE(b, off + 16))
+    prevIndex = u64(binary.readU32LE(b, off + 20))
+    return true
+}
+
+fn cloneBytes(s: &[byte]): []byte {
+    var d: []byte = withCapacity(len(s))
+    for x in s { append(mut &d, x) }
+    return d
+}
+
+fn appendBytes(dst: mut &[]byte, src: &[byte]) {
+    for x in src { append(dst, x) }
+}
+
+pub fn encodeMsg(m: &RaftMsg): []byte {
+    var b: []byte = []
+    binary.appendU32LE(mut &b, WIRE_MAGIC)
+    match m {
+        RaftMsg.VoteReq(term, candidateId, lastLogIndex, lastLogTerm, preVote) {
+            append(mut &b, byte(MSG_VOTE_REQ))
+            binary.appendU64LE(mut &b, int(term))
+            binary.appendU32LE(mut &b, candidateId)
+            binary.appendU64LE(mut &b, int(lastLogIndex))
+            binary.appendU64LE(mut &b, int(lastLogTerm))
+            append(mut &b, if preVote { byte(1) } else { byte(0) })
+        }
+        RaftMsg.VoteResp(term, voterId, voteGranted, preVote) {
+            append(mut &b, byte(MSG_VOTE_RESP))
+            binary.appendU64LE(mut &b, int(term))
+            binary.appendU32LE(mut &b, voterId)
+            append(mut &b, if voteGranted { byte(1) } else { byte(0) })
+            append(mut &b, if preVote { byte(1) } else { byte(0) })
+        }
+        RaftMsg.AppendReq(term, leaderId, prevLogIndex, prevLogTerm, entries, leaderCommit) {
+            append(mut &b, byte(MSG_APPEND_REQ))
+            binary.appendU64LE(mut &b, int(term))
+            binary.appendU32LE(mut &b, leaderId)
+            binary.appendU64LE(mut &b, int(prevLogIndex))
+            binary.appendU64LE(mut &b, int(prevLogTerm))
+            binary.appendU64LE(mut &b, int(leaderCommit))
+            binary.appendU32LE(mut &b, len(entries))
+            for e in entries {
+                encodeRaftHdr(mut &b, e.term, e.index, e.prevTerm, e.prevIndex)
+                binary.appendU32LE(mut &b, len(e.payload))
+                appendBytes(mut &b, &e.payload)
+            }
+        }
+        RaftMsg.AppendResp(term, followerId, success, matchIndex, needSnapshot) {
+            append(mut &b, byte(MSG_APPEND_RESP))
+            binary.appendU64LE(mut &b, int(term))
+            binary.appendU32LE(mut &b, followerId)
+            append(mut &b, if success { byte(1) } else { byte(0) })
+            append(mut &b, if needSnapshot { byte(1) } else { byte(0) })
+            binary.appendU64LE(mut &b, int(matchIndex))
+        }
+        RaftMsg.SnapReq(term, leaderId, snapIndex, snapTerm, npages, data) {
+            append(mut &b, byte(MSG_SNAP_REQ))
+            binary.appendU64LE(mut &b, int(term))
+            binary.appendU32LE(mut &b, leaderId)
+            binary.appendU64LE(mut &b, int(snapIndex))
+            binary.appendU64LE(mut &b, int(snapTerm))
+            binary.appendU32LE(mut &b, npages)
+            binary.appendU32LE(mut &b, len(data))
+            appendBytes(mut &b, data)
+        }
+        RaftMsg.SnapResp(term, followerId, success, matchIndex) {
+            append(mut &b, byte(MSG_SNAP_RESP))
+            binary.appendU64LE(mut &b, int(term))
+            binary.appendU32LE(mut &b, followerId)
+            append(mut &b, if success { byte(1) } else { byte(0) })
+            binary.appendU64LE(mut &b, int(matchIndex))
+        }
+    }
+    return b
+}
+
+pub fn decodeMsg(b: &[byte]): Result[RaftMsg, str] {
+    if len(b) < 5 || binary.readU32LE(b, 0) != WIRE_MAGIC { return Err("bad wire magic") }
+    let kind = int(b[4])
+    var off = 5
+    if kind == MSG_VOTE_REQ {
+        if off + 29 > len(b) { return Err("short vote req") }
+        let t = binary.readU64LE(b, off)
+        let cid = binary.readI32LE(b, off + 8)
+        let lli = binary.readU64LE(b, off + 12)
+        let llt = binary.readU64LE(b, off + 20)
+        let pv = b[off + 28] != 0
+        return Ok(RaftMsg.VoteReq{term: t, candidateId: cid, lastLogIndex: lli, lastLogTerm: llt, preVote: pv})
+    }
+    if kind == MSG_VOTE_RESP {
+        if off + 14 > len(b) { return Err("short vote resp") }
+        let t = binary.readU64LE(b, off)
+        let vid = binary.readI32LE(b, off + 8)
+        let g = b[off + 12] != 0
+        let pv = b[off + 13] != 0
+        return Ok(RaftMsg.VoteResp{term: t, voterId: vid, voteGranted: g, preVote: pv})
+    }
+    if kind == MSG_APPEND_REQ {
+        if off + 40 > len(b) { return Err("short append req") }
+        let t = binary.readU64LE(b, off)
+        let lid = binary.readI32LE(b, off + 8)
+        let pli = binary.readU64LE(b, off + 12)
+        let plt = binary.readU64LE(b, off + 20)
+        let lc = binary.readU64LE(b, off + 28)
+        let n = binary.readU32LE(b, off + 36)
+        off += 40
+        if n < 0 || n > 4096 { return Err("bad append count") }
+        var ents: []RaftEntry = []
+        for _ in 0..n {
+            var et: u64 = 0; var ei: u64 = 0; var ept: u64 = 0; var epi: u64 = 0
+            if !decodeRaftHdr(b, off, mut &et, mut &ei, mut &ept, mut &epi) { return Err("bad raft hdr") }
+            off += RAFT_HDR_SIZE
+            if off + 4 > len(b) { return Err("short entry len") }
+            let plen = binary.readU32LE(b, off)
+            off += 4
+            if plen < 0 || off + plen > len(b) { return Err("short entry payload") }
+            append(mut &ents, RaftEntry{term: et, index: ei, prevTerm: ept, prevIndex: epi, payload: cloneBytes(&b[off..off + plen])})
+            off += plen
+        }
+        return Ok(RaftMsg.AppendReq{term: t, leaderId: lid, prevLogIndex: pli, prevLogTerm: plt, entries: ents, leaderCommit: lc})
+    }
+    if kind == MSG_APPEND_RESP {
+        if off + 22 > len(b) { return Err("short append resp") }
+        let t = binary.readU64LE(b, off)
+        let fid = binary.readI32LE(b, off + 8)
+        let ok = b[off + 12] != 0
+        let ns = b[off + 13] != 0
+        let mi = binary.readU64LE(b, off + 14)
+        return Ok(RaftMsg.AppendResp{term: t, followerId: fid, success: ok, matchIndex: mi, needSnapshot: ns})
+    }
+    if kind == MSG_SNAP_REQ {
+        if off + 36 > len(b) { return Err("short snap req") }
+        let t = binary.readU64LE(b, off)
+        let lid = binary.readI32LE(b, off + 8)
+        let si = binary.readU64LE(b, off + 12)
+        let st = binary.readU64LE(b, off + 20)
+        let np = binary.readU32LE(b, off + 28)
+        let dlen = binary.readU32LE(b, off + 32)
+        off += 36
+        if dlen < 0 || off + dlen > len(b) { return Err("short snap data") }
+        return Ok(RaftMsg.SnapReq{term: t, leaderId: lid, snapIndex: si, snapTerm: st, npages: np, data: cloneBytes(&b[off..off + dlen])})
+    }
+    if kind == MSG_SNAP_RESP {
+        if off + 21 > len(b) { return Err("short snap resp") }
+        let t = binary.readU64LE(b, off)
+        let fid = binary.readI32LE(b, off + 8)
+        let ok = b[off + 12] != 0
+        let mi = binary.readU64LE(b, off + 13)
+        return Ok(RaftMsg.SnapResp{term: t, followerId: fid, success: ok, matchIndex: mi})
+    }
+    return Err("unknown msg kind")
+}
+
+// ---- Ed25519 mutual peer authentication
+
+fn certMsg(nodeId: int, nodePub: &[byte]): []byte {
+    var m: []byte = []
+    let pfx = "SYSPLEX-NODE:" + nodeId.toStr() + ":"
+    for i in 0..len(pfx) { append(mut &m, pfx[i]) }
+    appendBytes(mut &m, nodePub)
+    return m
+}
+
+fn challengeMsg(peerId: int, nonceA: &[byte], nonceB: &[byte]): []byte {
+    var m: []byte = []
+    let pfx = "SYSPLEX-AUTH:" + peerId.toStr() + ":"
+    for i in 0..len(pfx) { append(mut &m, pfx[i]) }
+    appendBytes(mut &m, nonceA)
+    appendBytes(mut &m, nonceB)
+    return m
+}
+
+pub fn makeNodeCert(rootSeed: &[byte], nodeId: int, nodePub: &[byte]): Result[[]byte, str] {
+    return ecc.ed25519Sign(rootSeed, &certMsg(nodeId, nodePub))
+}
+
+pub fn verifyNodeCert(clusterPub: &[byte], nodeId: int, nodePub: &[byte], cert: &[byte]): bool {
+    match ecc.ed25519Verify(clusterPub, &certMsg(nodeId, nodePub), cert) {
+        Ok(ok) { return ok }
+        Err(_) { return false }
+    }
+}
+
+pub fn makeAuthChallenge(seed: &[byte], signerId: int, nonceA: &[byte], nonceB: &[byte]): Result[[]byte, str] {
+    return ecc.ed25519Sign(seed, &challengeMsg(signerId, nonceA, nonceB))
+}
+
+pub fn verifyAuthChallenge(pubKey: &[byte], signerId: int, nonceA: &[byte], nonceB: &[byte], sig: &[byte]): bool {
+    match ecc.ed25519Verify(pubKey, &challengeMsg(signerId, nonceA, nonceB), sig) {
+        Ok(ok) { return ok }
+        Err(_) { return false }
+    }
+}
+
+pub fn bytesEq(a: &[byte], b: &[byte]): bool {
+    if len(a) != len(b) { return false }
+    return ch.constantTimeEq(a, b)
+}
+
+pub fn readExact(r: &net.ReadHalf, dst: mut &[byte], ms: int): bool {
+    let _ms = ms
+    var off = 0
+    while off < len(dst) {
+        match r.read(mut &dst[off..len(dst)]) {
+            Ok(n) {
+                if n == 0 { return false }
+                off += n
+            }
+            Err(_) { return false }
+        }
+    }
+    return true
+}
+
+pub fn readFrameTcp(r: &net.ReadHalf, ms: int): Result[[]byte, str] {
+    var hdr = array(4, byte(0))
+    if !readExact(r, mut &hdr, ms) { return Err("eof") }
+    let n = binary.readU32LE(&hdr, 0)
+    if n <= 0 || n > 32 * 1024 * 1024 { return Err("bad frame len") }
+    var body = array(n, byte(0))
+    if !readExact(r, mut &body, ms) { return Err("truncated frame") }
+    return Ok(body)
+}
+
+pub fn readFrameTcpIdle(r: &net.ReadHalf, idleMs: int): Result[Option[[]byte], str] {
+    var b0 = array(1, byte(0))
+    let r0 = task.within(idleMs, fn(): Result[int, io.IoError] { return r.read(mut &b0) })
+    match r0 {
+        Ok(k) {
+            if k == 0 { return Err("eof") }
+        }
+        Err(e) {
+            if e.isTimeout() || e.isCancelled() { return Ok(None) }
+            return Err(e.toStr())
+        }
+    }
+    var hdr = array(4, byte(0))
+    hdr[0] = b0[0]
+    if !readExact(r, mut &hdr[1..4], 0) { return Err("eof") }
+    let n = binary.readU32LE(&hdr, 0)
+    if n <= 0 || n > 32 * 1024 * 1024 { return Err("bad frame len") }
+    var body = array(n, byte(0))
+    if !readExact(r, mut &body, 0) { return Err("truncated frame") }
+    return Ok(Some(body))
+}
+
+pub fn writeFrameTcp(w: &net.WriteHalf, body: &[byte]): Result[Unit, str] {
+    var out: []byte = withCapacity(4 + len(body))
+    binary.appendU32LE(mut &out, len(body))
+    appendBytes(mut &out, body)
+    match w.writeStalled(&out, 3000) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err(e.toStr()) }
+    }
+}
+
+pub fn authClientTcp(cfg: &AuthConfig, expectedPeerId: int, r: &net.ReadHalf, w: &net.WriteHalf): Result[int, str] {
+    let nonceA = try ch.randomBytes(16)
+    var hello: []byte = []
+    binary.appendU32LE(mut &hello, cfg.nodeId)
+    appendBytes(mut &hello, &cfg.nodePub)
+    appendBytes(mut &hello, &cfg.nodeCert)
+    appendBytes(mut &hello, &nonceA)
+    try writeFrameTcp(w, &hello)
+
+    let chal = try readFrameTcp(r, 3000)
+    if len(chal) != 4 + 32 + 64 + 16 + 64 { return Err("bad auth challenge len") }
+    let peerId = binary.readI32LE(&chal, 0)
+    if expectedPeerId >= 0 && peerId != expectedPeerId { return Err("peer id mismatch") }
+    if peerId < 0 || peerId >= len(cfg.peerPubs) { return Err("unknown peer id") }
+    let peerPub = &chal[4..36]
+    if !bytesEq(peerPub, &cfg.peerPubs[peerId]) { return Err("peer pubkey mismatch") }
+    if !verifyNodeCert(&cfg.clusterPub, peerId, peerPub, &chal[36..100]) { return Err("bad peer cert") }
+    let nonceB = &chal[100..116]
+    if !verifyAuthChallenge(peerPub, peerId, &nonceA, nonceB, &chal[116..180]) { return Err("bad peer auth sig") }
+
+    let sigA = try makeAuthChallenge(&cfg.nodeSeed, cfg.nodeId, nonceB, &nonceA)
+    try writeFrameTcp(w, &sigA)
+    return Ok(peerId)
+}
+
+pub fn authServerTcp(cfg: &AuthConfig, r: &net.ReadHalf, w: &net.WriteHalf): Result[int, str] {
+    let hello = try readFrameTcp(r, 3000)
+    if len(hello) != 4 + 32 + 64 + 16 { return Err("bad auth hello len") }
+    let peerId = binary.readI32LE(&hello, 0)
+    if peerId < 0 || peerId >= len(cfg.peerPubs) { return Err("unknown peer id") }
+    let peerPub = &hello[4..36]
+    if !bytesEq(peerPub, &cfg.peerPubs[peerId]) { return Err("peer pubkey mismatch") }
+    if !verifyNodeCert(&cfg.clusterPub, peerId, peerPub, &hello[36..100]) { return Err("bad peer cert") }
+    let nonceA = &hello[100..116]
+
+    let nonceB = try ch.randomBytes(16)
+    let sigB = try makeAuthChallenge(&cfg.nodeSeed, cfg.nodeId, nonceA, &nonceB)
+    var chal: []byte = []
+    binary.appendU32LE(mut &chal, cfg.nodeId)
+    appendBytes(mut &chal, &cfg.nodePub)
+    appendBytes(mut &chal, &cfg.nodeCert)
+    appendBytes(mut &chal, &nonceB)
+    appendBytes(mut &chal, &sigB)
+    try writeFrameTcp(w, &chal)
+
+    let proof = try readFrameTcp(r, 3000)
+    if len(proof) != 64 { return Err("bad auth proof len") }
+    if !verifyAuthChallenge(peerPub, peerId, &nonceB, nonceA, &proof) { return Err("bad peer proof sig") }
+    return Ok(peerId)
+}
+
+// ---- Data file & B+tree verification
+
+pub fn auditDataFile(fs: &lexdb_disk.Fs): Result[int, str] {
+    return auditNamedFile(fs, lexdb_store.DATA, true)
+}
+
+pub fn auditDataFileOpt(fs: &lexdb_disk.Fs, requireSuperblock: bool): Result[int, str] {
+    return auditNamedFile(fs, lexdb_store.DATA, requireSuperblock)
+}
+
+pub fn auditNamedFile(fs: &lexdb_disk.Fs, name: &str, requireSuperblock: bool): Result[int, str] {
+    if !fs.exists(name) { return Ok(0) }
+    let dataR = fs.openBuffered(name, false)
+    if dataR.isErr() { return Err(dataR.unwrapErr().toStr()) }
+    let data = dataR.unwrap()
+    let szR = data.size()
+    if szR.isErr() { data.close(); return Err(szR.unwrapErr().toStr()) }
+    let sz = szR.unwrap()
+    if sz < 2 * PAGE { data.close(); return Ok(0) }
+    var best: Option[lexdb_page.Meta] = None
+    var b = array(PAGE, byte(0))
+    for i in 0..2 {
+        let rr = data.read(i * PAGE, mut &b[0..PAGE], PAGE)
+        if rr.isErr() { data.close(); return Err(rr.unwrapErr().toStr()) }
+        match lexdb_page.decodeMeta(&b, i) {
+            Some(m) {
+                let better = match best { Some(o) { m.ckpt > o.ckpt } None { true } }
+                if better { best = Some(m) }
+            }
+            None {}
+        }
+    }
+    if best.isNone() {
+        data.close()
+        if requireSuperblock { return Err("no valid meta superblock") }
+        return Ok(0)
+    }
+    let m = best.unwrap()
+    var lists: []int = []
+    let rootsR = lexdb_page.readList(&data, m.roots, mut &lists)
+    if rootsR.isErr() { data.close(); return Err(rootsR.unwrapErr().toStr()) }
+    let roots = rootsR.unwrap()
+    var checked = 0
+    var seen = array(m.npages, false)
+    var stack: []int = []
+    var ri = 0
+    while ri + 1 < len(roots) {
+        append(mut &stack, roots[ri + 1])
+        ri += 2
+    }
+    while len(stack) > 0 {
+        let p = pop(mut &stack)
+        if p < 2 || p >= m.npages {
+            data.close()
+            return Err("page out of bounds: " + p.toStr())
+        }
+        if seen[p] { continue }
+        seen[p] = true
+        let pr = data.read(p * PAGE, mut &b[0..PAGE], PAGE)
+        if pr.isErr() { data.close(); return Err(pr.unwrapErr().toStr()) }
+        let cr = lexdb_page.check(&b, p, lexdb_page.T_ANY)
+        if cr.isErr() { data.close(); return Err("page " + p.toStr() + ": " + cr.unwrapErr().toStr()) }
+        checked += 1
+        if int(b[12]) == lexdb_page.T_INTERNAL {
+            for k in lexdb_page.decodeNode(&b).kids { append(mut &stack, k) }
+        }
+    }
+    data.close()
+    return Ok(checked)
+}
+
+fn verifySnapshotBytes(data: &[byte], npages: int): Result[lexdb_page.Meta, str] {
+    if npages < 2 || len(data) != npages * PAGE { return Err("bad snapshot byte size") }
+    var best: Option[lexdb_page.Meta] = None
+    for i in 0..2 {
+        let s = i * PAGE
+        let pg = cloneBytes(&data[s..s + PAGE])
+        match lexdb_page.decodeMeta(&pg, i) {
+            Some(m) {
+                let better = match best { Some(o) { m.ckpt > o.ckpt } None { true } }
+                if better { best = Some(m) }
+            }
+            None {}
+        }
+    }
+    let m = match best {
+        Some(x) { x }
+        None { return Err("snapshot has no valid superblock") }
+    }
+    if m.npages != npages { return Err("snapshot npages mismatch") }
+    return Ok(m)
+}
+
+// ---- Store Supervisor & Catalog Helpers
+
+type StoreBox = record {
+    st: Option[lexdb_store.Store]
+    stop: bool
+    swapWant: bool
+    swapInProgress: bool
+    wakeSup: []task.Promise[Unit]
+    waitReady: []task.Promise[Unit]
+    waitSwapReady: []task.Promise[Unit]
+    waitSwapDone: []task.Promise[Unit]
+}
+
+pub type StoreHost = record {
+    fs: lexdb_disk.Fs
+    opts: lexdb_store.Options
+    box: task.Shared[StoreBox]
+}
+
+pub fn raftFsReal(dir: &str): lexdb_disk.Fs { return lexdb_disk.real(dir) }
+
+pub fn defaultOpts(cacheBytes: int, segBytes: int, ckptBytes: int, snapNodes: int): lexdb_store.Options {
+    return lexdb_store.Options{cacheBytes: cacheBytes, segBytes: segBytes, ckptBytes: ckptBytes, snapNodes: snapNodes}
+}
+
+pub fn newStoreHost(fs: lexdb_disk.Fs, opts: lexdb_store.Options): StoreHost {
+    return StoreHost{
+        fs: fs,
+        opts: opts,
+        box: task.shared(StoreBox{
+            st: None, stop: false, swapWant: false, swapInProgress: false,
+            wakeSup: [], waitReady: [], waitSwapReady: [], waitSwapDone: []
+        })
+    }
+}
+
+pub fn (h: &StoreHost) share(): StoreHost {
+    return StoreHost{fs: h.fs.share(), opts: h.opts, box: h.box.share()}
+}
+
+pub fn runStoreHost(h: StoreHost): int { return h.run() }
+
+pub fn (h: &StoreHost) run(): int {
+    while true {
+        let stRes = lexdb_store.open(h.fs.share(), h.opts)
+        if stRes.isErr() {
+            eprintln("lexdb_repl_net: open store failed: " + stRes.unwrapErr().toStr())
+            return 1
+        }
+        let st = stRes.unwrap()
+        var wake: []task.Promise[Unit] = []
+        h.box.with(fn(b: mut &StoreBox) {
+            b.st = Some(st.share())
+            while len(b.waitReady) > 0 { append(mut &wake, pop(mut &b.waitReady)) }
+        })
+        while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+
+        task.scope(fn(s: mut &task.Scope) {
+            s.spawn(lexdb_store.writer, st.share())
+            var fut: []task.Future[Unit] = []
+            while true {
+                var done = false
+                h.box.with(fn(b: mut &StoreBox) {
+                    if b.stop || b.swapWant {
+                        done = true
+                        return
+                    }
+                    let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+                    append(mut &b.wakeSup, p)
+                    append(mut &fut, f)
+                })
+                if done { break }
+                let _ = pop(mut &fut).wait()
+            }
+            st.close()
+        })
+
+        var doStop = false
+        var doSwap = false
+        var swapFut: []task.Future[Unit] = []
+        var readySwap: []task.Promise[Unit] = []
+        h.box.with(fn(b: mut &StoreBox) {
+            b.st = None
+            doStop = b.stop
+            doSwap = b.swapWant && !b.stop
+            if doSwap {
+                b.swapInProgress = true
+                while len(b.waitSwapReady) > 0 { append(mut &readySwap, pop(mut &b.waitSwapReady)) }
+                let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+                append(mut &b.waitSwapDone, p)
+                append(mut &swapFut, f)
+            }
+        })
+        while len(readySwap) > 0 { pop(mut &readySwap).complete(Unit{}) }
+        if doStop { return 0 }
+        if doSwap {
+            let _ = pop(mut &swapFut).wait()
+            h.box.with(fn(b: mut &StoreBox) {
+                b.swapWant = false
+                b.swapInProgress = false
+            })
+        }
+    }
+    return 0
+}
+
+pub fn (h: &StoreHost) store(): lexdb_store.Store {
+    while true {
+        var out: Option[lexdb_store.Store] = None
+        var fut: []task.Future[Unit] = []
+        h.box.with(fn(b: mut &StoreBox) {
+            match &b.st {
+                Some(s) { out = Some(s.share()) }
+                None {
+                    let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+                    append(mut &b.waitReady, p)
+                    append(mut &fut, f)
+                }
+            }
+        })
+        match out {
+            Some(s) { return s }
+            None { let _ = pop(mut &fut).wait() }
+        }
+    }
+    panic("unreachable")
+}
+
+pub fn (h: &StoreHost) beginSwap() {
+    var fut: []task.Future[Unit] = []
+    var wake: []task.Promise[Unit] = []
+    h.box.with(fn(b: mut &StoreBox) {
+        if b.st.isNone() && !b.swapInProgress { return }
+        b.swapWant = true
+        while len(b.wakeSup) > 0 { append(mut &wake, pop(mut &b.wakeSup)) }
+        if !b.swapInProgress {
+            let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+            append(mut &b.waitSwapReady, p)
+            append(mut &fut, f)
+        }
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+    if len(fut) > 0 { let _ = pop(mut &fut).wait() }
+}
+
+pub fn (h: &StoreHost) finishSwap() {
+    var wake: []task.Promise[Unit] = []
+    h.box.with(fn(b: mut &StoreBox) {
+        while len(b.waitSwapDone) > 0 { append(mut &wake, pop(mut &b.waitSwapDone)) }
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+    let _ = h.store()
+}
+
+pub fn (h: &StoreHost) stop() {
+    var wake: []task.Promise[Unit] = []
+    h.box.with(fn(b: mut &StoreBox) {
+        b.stop = true
+        while len(b.wakeSup) > 0 { append(mut &wake, pop(mut &b.wakeSup)) }
+        while len(b.waitSwapDone) > 0 { append(mut &wake, pop(mut &b.waitSwapDone)) }
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+}
+
+// ---- Raft Persistent WAL + Superblock
+
+const META_FILE = "raft.meta"
+const WAL_FILE  = "raft.wal"
+const SNAP_TMP  = "sysplex.db.tmp"
+
+fn readMeta(fs: &lexdb_disk.Fs, term: mut &u64, votedFor: mut &int, commitIdx: mut &u64, snapIdx: mut &u64, snapTerm: mut &u64, seqOut: mut &u64) {
+    term = 0; votedFor = -1; commitIdx = 0; snapIdx = 0; snapTerm = 0; seqOut = 0
+    if !fs.exists(META_FILE) { return }
+    let f = match fs.openBuffered(META_FILE, false) {
+        Ok(x) { x }
+        Err(_) { return }
+    }
+    let sz = f.size().unwrapOr(0)
+    var bestSeq: u64 = 0
+    var hasBest = false
+    var buf = array(PAGE, byte(0))
+    for slot in 0..2 {
+        if (slot + 1) * PAGE > sz { continue }
+        if f.read(slot * PAGE, mut &buf, PAGE).isErr() { continue }
+        if binary.readU32LE(&buf, 0) != META_MAGIC { continue }
+        let wantCrc = binary.readU32LE(&buf, 4)
+        let gotCrc = int(lexdb_base.crc32c(&buf, 8, 56))
+        if gotCrc != wantCrc { continue }
+        let seq = binary.readU64LE(&buf, 8)
+        if !hasBest || seq > bestSeq {
+            hasBest = true
+            bestSeq = seq
+            term = binary.readU64LE(&buf, 16)
+            votedFor = binary.readI32LE(&buf, 24)
+            commitIdx = binary.readU64LE(&buf, 32)
+            snapIdx = binary.readU64LE(&buf, 40)
+            snapTerm = binary.readU64LE(&buf, 48)
+            seqOut = seq
+        }
+    }
+    f.close()
+}
+
+fn writeMeta(fs: &lexdb_disk.Fs, seq: u64, term: u64, votedFor: int, commitIdx: u64, snapIdx: u64, snapTerm: u64): Result[Unit, lexdb_base.DbErr] {
+    let f = try fs.openBuffered(META_FILE, true)
+    var buf = array(PAGE, byte(0))
+    binary.setU32LE(mut &buf, 0, META_MAGIC)
+    binary.setU64LE(mut &buf, 8, int(seq))
+    binary.setU64LE(mut &buf, 16, int(term))
+    binary.setU32LE(mut &buf, 24, votedFor)
+    binary.setU64LE(mut &buf, 32, int(commitIdx))
+    binary.setU64LE(mut &buf, 40, int(snapIdx))
+    binary.setU64LE(mut &buf, 48, int(snapTerm))
+    let c = lexdb_base.crc32c(&buf, 8, 56)
+    binary.setU32LE(mut &buf, 4, int(c))
+    let slot = int(seq % u64(2))
+    try f.write(slot * PAGE, &buf)
+    try f.flush()
+    f.close()
+    return Ok(Unit{})
+}
+
+fn walSlotSize(payloadLen: int): int {
+    let raw = 36 + payloadLen
+    return ((raw + PAGE - 1) / PAGE) * PAGE
+}
+
+fn encodeWalSlot(e: &RaftEntry): []byte {
+    let plen = len(e.payload)
+    let sz = walSlotSize(plen)
+    var b = array(sz, byte(0))
+    binary.setU32LE(mut &b, 0, WAL_MAGIC)
+    var hdr: []byte = []
+    encodeRaftHdr(mut &hdr, e.term, e.index, e.prevTerm, e.prevIndex)
+    for i in 0..RAFT_HDR_SIZE { b[8 + i] = hdr[i] }
+    binary.setU32LE(mut &b, 32, plen)
+    for i in 0..plen { b[36 + i] = e.payload[i] }
+    let c = lexdb_base.crc32c(&b, 8, 36 + plen)
+    binary.setU32LE(mut &b, 4, int(c))
+    return b
+}
+
+fn readWal(fs: &lexdb_disk.Fs, afterIndex: u64, entriesOut: mut &[]RaftEntry, offsOut: mut &[]int, endOffOut: mut &int) {
+    entriesOut = []
+    offsOut = []
+    endOffOut = 0
+    if !fs.exists(WAL_FILE) { return }
+    let f = match fs.openBuffered(WAL_FILE, false) {
+        Ok(x) { x }
+        Err(_) { return }
+    }
+    let sz = f.size().unwrapOr(0)
+    var off = 0
+    var expectIdx = afterIndex + u64(1)
+    var page = array(PAGE, byte(0))
+    while off + PAGE <= sz {
+        if f.read(off, mut &page, PAGE).isErr() { break }
+        if binary.readU32LE(&page, 0) != WAL_MAGIC { break }
+        let wantCrc = binary.readU32LE(&page, 4)
+        var t: u64 = 0; var idx: u64 = 0; var pt: u64 = 0; var pi: u64 = 0
+        if !decodeRaftHdr(&page, 8, mut &t, mut &idx, mut &pt, mut &pi) { break }
+        let plen = binary.readU32LE(&page, 32)
+        if plen < 0 || plen > 1048576 { break }
+        let total = walSlotSize(plen)
+        if off + total > sz { break }
+        var full = array(total, byte(0))
+        if f.read(off, mut &full, total).isErr() { break }
+        let gotCrc = int(lexdb_base.crc32c(&full, 8, 36 + plen))
+        if gotCrc != wantCrc { break }
+        if idx == expectIdx {
+            append(entriesOut, RaftEntry{term: t, index: idx, prevTerm: pt, prevIndex: pi, payload: cloneBytes(&full[36..36 + plen])})
+            append(offsOut, off)
+            expectIdx += u64(1)
+        } else if idx <= afterIndex {
+            // already included in snapshot
+        } else {
+            break
+        }
+        off += total
+    }
+    endOffOut = off
+    f.close()
+}
+
+fn rewriteWal(fs: &lexdb_disk.Fs, entries: &[]RaftEntry, offsOut: mut &[]int, endOffOut: mut &int): Result[Unit, lexdb_base.DbErr] {
+    let tmp = WAL_FILE + ".tmp"
+    if fs.exists(tmp) { try fs.remove(tmp) }
+    let f = try fs.openBuffered(tmp, true)
+    offsOut = []
+    var off = 0
+    for e in entries {
+        let slot = encodeWalSlot(e)
+        try f.write(off, &slot)
+        append(offsOut, off)
+        off += len(slot)
+    }
+    try f.flush()
+    f.close()
+    try fs.rename(tmp, WAL_FILE)
+    endOffOut = off
+    return Ok(Unit{})
+}
+
+// ---- RaftNode State Machine
+
+pub type RaftNode = record {
+    pub id: int
+    pub nPeers: int
+    pub role: int
+    pub currentTerm: u64
+    pub votedFor: int
+    pub leaderId: int
+    pub snapIndex: u64
+    pub snapTerm: u64
+    pub commitIndex: u64
+    pub lastApplied: u64
+    pub entries: []RaftEntry
+    pub walOffs: []int
+    pub walEndOff: int
+    pub walCompactThreshold: int
+    pub raftWrites: int
+    pub snapshotCount: int
+    pub votes: []bool
+    pub preVotes: []bool
+    pub inPreVote: bool
+    pub nextIndex: []u64
+    pub matchIndex: []u64
+    pub snapInFlight: []bool
+    pub electionTimeoutMs: int
+    pub heartbeatMs: int
+    pub lastHeardMs: int
+    pub lastTickMs: int
+    pub lastSentMs: []int
+    pub electionStartMs: int
+    pub lastElectionDurationMs: int
+    pub metaSeq: u64
+    pub fs: lexdb_disk.Fs
+    pub host: StoreHost
+    pub outbox: []OutboundMsg
+}
+
+fn ensureCatalogTrees(st: &lexdb_store.Store): Result[Unit, lexdb_base.DbErr] {
+    let ts = st.trees()
+    if len(ts) >= 4 { return Ok(Unit{}) }
+    var t = lexdb_store.begin()
+    let t1 = st.createTree(mut &t)
+    let t2 = st.createTree(mut &t)
+    let t3 = st.createTree(mut &t)
+    let t4 = st.createTree(mut &t)
+    try t.put(t1, "applied_idx", "0")
+    try t.put(t1, "applied_term", "0")
+    return st.commit(t)
+}
+
+fn readStoreApplied(st: &lexdb_store.Store, idxOut: mut &u64, termOut: mut &u64) {
+    idxOut = 0; termOut = 0
+    if len(st.trees()) < 1 { return }
+    var t = match st.beginSnapshot() {
+        Ok(x) { x }
+        Err(_) { return }
+    }
+    match st.get(mut &t, TREE_META, "applied_idx") {
+        Ok(opt) {
+            match opt {
+                Some(s) { idxOut = u64(strings.parseIntOpt(&s).unwrapOr(0)) }
+                None {}
+            }
+        }
+        Err(_) {}
+    }
+    match st.get(mut &t, TREE_META, "applied_term") {
+        Ok(opt) {
+            match opt {
+                Some(s) { termOut = u64(strings.parseIntOpt(&s).unwrapOr(0)) }
+                None {}
+            }
+        }
+        Err(_) {}
+    }
+    st.endSnapshot(&t)
+}
+
+fn cleanupOldLogs(fs: &lexdb_disk.Fs) {
+    for n in fs.names() {
+        if n == "log.spare" || (strings.startsWith(&n, "log.") && len(n) > 4) {
+            let _ = fs.remove(&n)
+        }
+    }
+}
+
+pub fn openRaftNode(id: int, nPeers: int, fs: lexdb_disk.Fs, host: StoreHost, nowMs: int, compactThresh: int): Result[RaftNode, str] {
+    let _ed = fs.ensureDir()
+    if fs.exists(SNAP_TMP) { let _rs = fs.remove(SNAP_TMP) }
+    var term: u64 = 0; var voted = -1; var cIdx: u64 = 0; var sIdx: u64 = 0; var sTerm: u64 = 0; var mSeq: u64 = 0
+    readMeta(&fs, mut &term, mut &voted, mut &cIdx, mut &sIdx, mut &sTerm, mut &mSeq)
+
+    let st = host.store()
+    match ensureCatalogTrees(&st) {
+        Ok(_) {}
+        Err(e) { return Err("ensureCatalogTrees: " + e.toStr()) }
+    }
+    var stIdx: u64 = 0; var stTerm: u64 = 0
+    readStoreApplied(&st, mut &stIdx, mut &stTerm)
+    if stIdx > sIdx {
+        sIdx = stIdx
+        sTerm = stTerm
+        if cIdx < stIdx { cIdx = stIdx }
+        mSeq += u64(1)
+        let _wm = writeMeta(&fs, mSeq, term, voted, cIdx, sIdx, sTerm)
+        var tmpOffs: []int = []
+        var tmpEnd = 0
+        let _rw = rewriteWal(&fs, &[], mut &tmpOffs, mut &tmpEnd)
+    }
+
+    var ents: []RaftEntry = []
+    var offs: []int = []
+    var endOff = 0
+    readWal(&fs, sIdx, mut &ents, mut &offs, mut &endOff)
+
+    let lastLog = sIdx + u64(len(ents))
+    if cIdx > lastLog { cIdx = lastLog }
+
+    var votes: []bool = []
+    var preVotes: []bool = []
+    var nextIdx: []u64 = []
+    var matchIdx: []u64 = []
+    var snapFl: []bool = []
+    var lastSent: []int = []
+    for _ in 0..nPeers {
+        append(mut &votes, false)
+        append(mut &preVotes, false)
+        append(mut &nextIdx, lastLog + u64(1))
+        append(mut &matchIdx, u64(0))
+        append(mut &snapFl, false)
+        append(mut &lastSent, 0)
+    }
+
+    var node = RaftNode{
+        id: id, nPeers: nPeers, role: ROLE_FOLLOWER, currentTerm: term, votedFor: voted, leaderId: -1,
+        snapIndex: sIdx, snapTerm: sTerm, commitIndex: cIdx, lastApplied: stIdx,
+        entries: ents, walOffs: offs, walEndOff: endOff, walCompactThreshold: compactThresh,
+        raftWrites: 0, snapshotCount: 0,
+        votes: votes, preVotes: preVotes, inPreVote: false, nextIndex: nextIdx, matchIndex: matchIdx, snapInFlight: snapFl,
+        electionTimeoutMs: 42 + id * 16, heartbeatMs: 15, lastHeardMs: nowMs, lastTickMs: nowMs,
+        lastSentMs: lastSent, electionStartMs: 0, lastElectionDurationMs: 0, metaSeq: mSeq,
+        fs: fs, host: host, outbox: []
+    }
+    node.applyCommitted()
+    return Ok(node)
+}
+
+pub fn (n: &RaftNode) lastLogIndex(): u64 { return n.snapIndex + u64(len(n.entries)) }
+
+pub fn (n: &RaftNode) logTermAt(idx: u64): u64 {
+    if idx == 0 { return 0 }
+    if idx == n.snapIndex { return n.snapTerm }
+    if idx < n.snapIndex || idx > n.lastLogIndex() { return 0 }
+    return n.entries[int(idx - n.snapIndex - u64(1))].term
+}
+
+pub fn (n: &RaftNode) lastLogTerm(): u64 { return n.logTermAt(n.lastLogIndex()) }
+
+fn (n: mut &RaftNode) saveMeta() {
+    n.metaSeq += u64(1)
+    let _ = writeMeta(&n.fs, n.metaSeq, n.currentTerm, n.votedFor, n.commitIndex, n.snapIndex, n.snapTerm)
+}
+
+fn (n: mut &RaftNode) appendEntryDurable(e: RaftEntry): bool {
+    let slot = encodeWalSlot(&e)
+    let f = match n.fs.openBuffered(WAL_FILE, true) {
+        Ok(x) { x }
+        Err(_) { return false }
+    }
+    let off = n.walEndOff
+    if f.write(off, &slot).isErr() || f.flush().isErr() {
+        f.close()
+        return false
+    }
+    f.close()
+    append(mut &n.entries, e)
+    append(mut &n.walOffs, off)
+    n.walEndOff = off + len(slot)
+    n.raftWrites += 1
+    return true
+}
+
+fn (n: mut &RaftNode) truncateTailFrom(fromIdx: u64) {
+    if fromIdx <= n.snapIndex || fromIdx > n.lastLogIndex() { return }
+    let keep = int(fromIdx - n.snapIndex - u64(1))
+    if keep < 0 || keep >= len(n.entries) { return }
+    let zeroOff = n.walOffs[keep]
+    while len(n.entries) > keep {
+        let _e = pop(mut &n.entries)
+        let _o = pop(mut &n.walOffs)
+    }
+    n.walEndOff = zeroOff
+    // Invalidate the truncated slot on disk so a crash cannot resurrect divergent tail
+    if n.fs.exists(WAL_FILE) {
+        match n.fs.openBuffered(WAL_FILE, false) {
+            Ok(f) {
+                let z = array(PAGE, byte(0))
+                let _fw = f.write(zeroOff, &z)
+                let _ff = f.flush()
+                f.close()
+            }
+            Err(_) {}
+        }
+    }
+}
+
+fn (n: mut &RaftNode) becomeFollower(term: u64) {
+    n.role = ROLE_FOLLOWER
+    n.inPreVote = false
+    if term > n.currentTerm {
+        n.currentTerm = term
+        n.votedFor = -1
+        n.leaderId = -1
+        n.saveMeta()
+    }
+}
+
+fn (n: mut &RaftNode) applyCommitted() {
+    if n.lastApplied >= n.commitIndex { return }
+    let st = n.host.store()
+    while n.lastApplied < n.commitIndex {
+        let nextIdx = n.lastApplied + u64(1)
+        if nextIdx <= n.snapIndex {
+            n.lastApplied = n.snapIndex
+            continue
+        }
+        let pos = int(nextIdx - n.snapIndex - u64(1))
+        if pos < 0 || pos >= len(n.entries) { break }
+        let e = &n.entries[pos]
+        let ops = match decodeBatch(&e.payload) {
+            Ok(xs) { xs }
+            Err(_) { [] }
+        }
+        var txn = lexdb_store.begin()
+        for op in ops {
+            let tid = treeKindToId(op.treeKind)
+            if op.isDel {
+                txn.del(tid, &op.key)
+            } else {
+                let _p1 = txn.put(tid, &op.key, &op.val)
+            }
+        }
+        let _p2 = txn.put(TREE_META, "applied_idx", &(nextIdx.toStr()))
+        let _p3 = txn.put(TREE_META, "applied_term", &(e.term.toStr()))
+        if st.commit(txn).isErr() { break }
+        n.lastApplied = nextIdx
+    }
+    if len(n.entries) >= n.walCompactThreshold && n.lastApplied > n.snapIndex {
+        n.compactWal()
+    }
+}
+
+pub fn (n: mut &RaftNode) compactWal() {
+    if n.lastApplied <= n.snapIndex { return }
+    let st = n.host.store()
+    if st.checkpoint().isErr() { return }
+    let newSnapIdx = n.lastApplied
+    let newSnapTerm = n.logTermAt(newSnapIdx)
+    let cut = int(newSnapIdx - n.snapIndex)
+    var rem: []RaftEntry = []
+    for i in cut..len(n.entries) { append(mut &rem, RaftEntry{
+        term: n.entries[i].term, index: n.entries[i].index,
+        prevTerm: n.entries[i].prevTerm, prevIndex: n.entries[i].prevIndex,
+        payload: cloneBytes(&n.entries[i].payload)
+    }) }
+    var newOffs: []int = []
+    var newEnd = 0
+    if rewriteWal(&n.fs, &rem, mut &newOffs, mut &newEnd).isErr() { return }
+    n.entries = rem
+    n.walOffs = newOffs
+    n.walEndOff = newEnd
+    n.snapIndex = newSnapIdx
+    n.snapTerm = newSnapTerm
+    n.saveMeta()
+}
+
+fn (n: mut &RaftNode) sendAppendTo(peer: int, nowMs: int) {
+    let ni = n.nextIndex[peer]
+    if ni <= n.snapIndex {
+        if n.snapInFlight[peer] && (nowMs - n.lastSentMs[peer]) < 40 {
+            // Keep lagging follower's election timer reset while snapshot is in flight
+            append(mut &n.outbox, OutboundMsg{toPeer: peer, msg: RaftMsg.AppendReq{
+                term: n.currentTerm, leaderId: n.id,
+                prevLogIndex: n.lastLogIndex(), prevLogTerm: n.lastLogTerm(),
+                entries: [], leaderCommit: n.commitIndex
+            }})
+            return
+        }
+        let st = n.host.store()
+        if st.checkpoint().isErr() { return }
+        let heldCkpt = st.holdNowFor(peer + 1)
+        let _hc = heldCkpt
+        var snapBytes: []byte = []
+        var npages = 0
+        match n.fs.openBuffered(lexdb_store.DATA, false) {
+            Ok(df) {
+                var p0 = array(PAGE, byte(0))
+                var p1 = array(PAGE, byte(0))
+                if df.read(0, mut &p0, PAGE).isOk() && df.read(PAGE, mut &p1, PAGE).isOk() {
+                    var best: Option[lexdb_page.Meta] = None
+                    for i in 0..2 {
+                        let pb = if i == 0 { &p0 } else { &p1 }
+                        match lexdb_page.decodeMeta(pb, i) {
+                            Some(m) {
+                                let better = match best { Some(o) { m.ckpt > o.ckpt } None { true } }
+                                if better { best = Some(m) }
+                            }
+                            None {}
+                        }
+                    }
+                    match best {
+                        Some(m) {
+                            npages = m.npages
+                            snapBytes = array(npages * PAGE, byte(0))
+                            for i in 0..PAGE {
+                                snapBytes[i] = p0[i]
+                                snapBytes[PAGE + i] = p1[i]
+                            }
+                            for pg in 2..npages {
+                                var pb = array(PAGE, byte(0))
+                                if df.read(pg * PAGE, mut &pb, PAGE).isOk() {
+                                    for k in 0..PAGE { snapBytes[pg * PAGE + k] = pb[k] }
+                                }
+                            }
+                        }
+                        None {}
+                    }
+                }
+                df.close()
+            }
+            Err(_) {}
+        }
+        var snapIdxAtCkpt: u64 = 0; var snapTermAtCkpt: u64 = 0
+        readStoreApplied(&st, mut &snapIdxAtCkpt, mut &snapTermAtCkpt)
+        st.holdFor(peer + 1, -1, -1)
+        if npages >= 2 {
+            n.snapInFlight[peer] = true
+            n.lastSentMs[peer] = nowMs
+            n.snapshotCount += 1
+            append(mut &n.outbox, OutboundMsg{toPeer: peer, msg: RaftMsg.SnapReq{
+                term: n.currentTerm, leaderId: n.id,
+                snapIndex: snapIdxAtCkpt, snapTerm: snapTermAtCkpt,
+                npages: npages, data: snapBytes
+            }})
+        }
+        return
+    }
+    let prevIdx = ni - u64(1)
+    let prevTerm = n.logTermAt(prevIdx)
+    var sendEnts: []RaftEntry = []
+    let startPos = int(ni - n.snapIndex - u64(1))
+    var sent = 0
+    var i = startPos
+    while i >= 0 && i < len(n.entries) && sent < 32 {
+        let e = &n.entries[i]
+        append(mut &sendEnts, RaftEntry{
+            term: e.term, index: e.index, prevTerm: e.prevTerm, prevIndex: e.prevIndex,
+            payload: cloneBytes(&e.payload)
+        })
+        i += 1
+        sent += 1
+    }
+    n.lastSentMs[peer] = nowMs
+    append(mut &n.outbox, OutboundMsg{toPeer: peer, msg: RaftMsg.AppendReq{
+        term: n.currentTerm, leaderId: n.id,
+        prevLogIndex: prevIdx, prevLogTerm: prevTerm,
+        entries: sendEnts, leaderCommit: n.commitIndex
+    }})
+}
+
+fn (n: mut &RaftNode) becomeLeader(nowMs: int) {
+    n.role = ROLE_LEADER
+    n.leaderId = n.id
+    n.lastHeardMs = nowMs
+    if n.electionStartMs > 0 {
+        n.lastElectionDurationMs = nowMs - n.electionStartMs
+    }
+    let nextI = n.lastLogIndex() + u64(1)
+    for p in 0..n.nPeers {
+        n.nextIndex[p] = nextI
+        n.matchIndex[p] = u64(0)
+        n.snapInFlight[p] = false
+        n.lastSentMs[p] = nowMs
+    }
+    n.matchIndex[n.id] = n.lastLogIndex()
+    // Append a no-op entry in currentTerm to establish commit barrier (Figure 2)
+    let prevIdx = n.lastLogIndex()
+    let prevTerm = n.lastLogTerm()
+    let _ = n.appendEntryDurable(RaftEntry{
+        term: n.currentTerm, index: prevIdx + u64(1),
+        prevTerm: prevTerm, prevIndex: prevIdx, payload: []
+    })
+    n.matchIndex[n.id] = n.lastLogIndex()
+    for p in 0..n.nPeers {
+        if p != n.id { n.sendAppendTo(p, nowMs) }
+    }
+}
+
+fn (n: mut &RaftNode) startPreVote(nowMs: int) {
+    n.inPreVote = true
+    n.lastHeardMs = nowMs
+    n.electionStartMs = nowMs
+    for p in 0..n.nPeers { n.preVotes[p] = (p == n.id) }
+    let lli = n.lastLogIndex()
+    let llt = n.lastLogTerm()
+    let nextTerm = n.currentTerm + u64(1)
+    for p in 0..n.nPeers {
+        if p != n.id {
+            append(mut &n.outbox, OutboundMsg{toPeer: p, msg: RaftMsg.VoteReq{
+                term: nextTerm, candidateId: n.id, lastLogIndex: lli, lastLogTerm: llt, preVote: true
+            }})
+        }
+    }
+}
+
+pub fn (n: mut &RaftNode) startElection(nowMs: int) {
+    n.role = ROLE_CANDIDATE
+    n.inPreVote = false
+    n.currentTerm += u64(1)
+    n.votedFor = n.id
+    n.leaderId = -1
+    n.lastHeardMs = nowMs
+    if n.electionStartMs == 0 { n.electionStartMs = nowMs }
+    for p in 0..n.nPeers { n.votes[p] = (p == n.id) }
+    n.saveMeta()
+    let lli = n.lastLogIndex()
+    let llt = n.lastLogTerm()
+    for p in 0..n.nPeers {
+        if p != n.id {
+            append(mut &n.outbox, OutboundMsg{toPeer: p, msg: RaftMsg.VoteReq{
+                term: n.currentTerm, candidateId: n.id, lastLogIndex: lli, lastLogTerm: llt, preVote: false
+            }})
+        }
+    }
+}
+
+pub fn (n: mut &RaftNode) tick(nowMs: int) {
+    n.lastTickMs = nowMs
+    if n.role == ROLE_LEADER {
+        for p in 0..n.nPeers {
+            if p != n.id && (nowMs - n.lastSentMs[p]) >= n.heartbeatMs {
+                n.sendAppendTo(p, nowMs)
+            }
+        }
+        return
+    }
+    if (nowMs - n.lastHeardMs) >= n.electionTimeoutMs {
+        n.role = ROLE_FOLLOWER
+        n.startPreVote(nowMs)
+    }
+}
+
+pub fn (n: mut &RaftNode) propose(ops: &[]CatalogOp, nowMs: int): Result[u64, str] {
+    if n.role != ROLE_LEADER { return Err("not leader") }
+    let prevIdx = n.lastLogIndex()
+    let prevTerm = n.lastLogTerm()
+    let idx = prevIdx + u64(1)
+    let payload = encodeBatch(ops)
+    if !n.appendEntryDurable(RaftEntry{
+        term: n.currentTerm, index: idx, prevTerm: prevTerm, prevIndex: prevIdx, payload: payload
+    }) {
+        return Err("wal write failed")
+    }
+    n.matchIndex[n.id] = idx
+    for p in 0..n.nPeers {
+        if p != n.id { n.sendAppendTo(p, nowMs) }
+    }
+    return Ok(idx)
+}
+
+fn (n: mut &RaftNode) advanceLeaderCommit() {
+    if n.role != ROLE_LEADER { return }
+    let maj = (n.nPeers / 2) + 1
+    var newC = n.commitIndex
+    var idx = n.lastLogIndex()
+    while idx > n.commitIndex {
+        if n.logTermAt(idx) == n.currentTerm {
+            var cnt = 0
+            for p in 0..n.nPeers {
+                if n.matchIndex[p] >= idx { cnt += 1 }
+            }
+            if cnt >= maj {
+                newC = idx
+                break
+            }
+        }
+        idx -= u64(1)
+    }
+    if newC > n.commitIndex {
+        n.commitIndex = newC
+        n.saveMeta()
+        n.applyCommitted()
+    }
+}
+
+fn (n: mut &RaftNode) installSnapshot(msgTerm: u64, leaderId: int, snapIdx: u64, snapTerm: u64, npages: int, data: &[byte]): bool {
+    if snapIdx <= n.commitIndex { return true }
+    match verifySnapshotBytes(data, npages) {
+        Ok(_) {}
+        Err(_) { return false }
+    }
+    if n.fs.exists(SNAP_TMP) { let _r0 = n.fs.remove(SNAP_TMP) }
+    let tmp = match n.fs.openBuffered(SNAP_TMP, true) {
+        Ok(f) { f }
+        Err(_) { return false }
+    }
+    for pg in 0..npages {
+        if tmp.write(pg * PAGE, &data[pg * PAGE..(pg + 1) * PAGE]).isErr() {
+            tmp.close()
+            let _r1 = n.fs.remove(SNAP_TMP)
+            return false
+        }
+    }
+    if tmp.flush().isErr() {
+        tmp.close()
+        let _r2 = n.fs.remove(SNAP_TMP)
+        return false
+    }
+    tmp.close()
+
+    if auditNamedFile(&n.fs, SNAP_TMP, true).isErr() {
+        let _r3 = n.fs.remove(SNAP_TMP)
+        return false
+    }
+
+    n.host.beginSwap()
+    cleanupOldLogs(&n.fs)
+    if n.fs.rename(SNAP_TMP, lexdb_store.DATA).isErr() {
+        n.host.finishSwap()
+        return false
+    }
+    n.entries = []
+    n.walOffs = []
+    var endOff = 0
+    let _rw = rewriteWal(&n.fs, &[], mut &n.walOffs, mut &endOff)
+    n.walEndOff = endOff
+    n.snapIndex = snapIdx
+    n.snapTerm = snapTerm
+    n.commitIndex = snapIdx
+    n.lastApplied = snapIdx
+    n.currentTerm = msgTerm
+    n.leaderId = leaderId
+    n.saveMeta()
+    n.host.finishSwap()
+    n.snapshotCount += 1
+    return true
+}
+
+pub fn (n: mut &RaftNode) handleMsg(fromPeer: int, m: &RaftMsg, nowMs: int) {
+    match m {
+        RaftMsg.VoteReq(term, candidateId, lastLogIndex, lastLogTerm, preVote) {
+            let leaseMs = if n.role == ROLE_LEADER { n.electionTimeoutMs } else { 35 }
+            if n.leaderId >= 0 && (nowMs - n.lastHeardMs) < leaseMs {
+                append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.VoteResp{
+                    term: n.currentTerm, voterId: n.id, voteGranted: false, preVote: preVote
+                }})
+                return
+            }
+            if preVote {
+                let myT = n.lastLogTerm()
+                let myI = n.lastLogIndex()
+                let upToDate = lastLogTerm > myT || (lastLogTerm == myT && lastLogIndex >= myI)
+                let grant = term > n.currentTerm && upToDate
+                append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.VoteResp{
+                    term: n.currentTerm, voterId: n.id, voteGranted: grant, preVote: true
+                }})
+                return
+            }
+            if term > n.currentTerm { n.becomeFollower(term) }
+            var grant = false
+            if term == n.currentTerm && (n.votedFor == -1 || n.votedFor == candidateId) {
+                let myT = n.lastLogTerm()
+                let myI = n.lastLogIndex()
+                let upToDate = lastLogTerm > myT || (lastLogTerm == myT && lastLogIndex >= myI)
+                if upToDate {
+                    grant = true
+                    n.votedFor = candidateId
+                    n.lastHeardMs = nowMs
+                    n.saveMeta()
+                }
+            }
+            append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.VoteResp{
+                term: n.currentTerm, voterId: n.id, voteGranted: grant, preVote: false
+            }})
+        }
+        RaftMsg.VoteResp(term, voterId, voteGranted, preVote) {
+            if preVote {
+                if n.role != ROLE_FOLLOWER || !n.inPreVote { return }
+                if term > n.currentTerm { n.becomeFollower(term); return }
+                if voteGranted && voterId >= 0 && voterId < n.nPeers {
+                    n.preVotes[voterId] = true
+                    var cnt = 0
+                    for p in 0..n.nPeers { if n.preVotes[p] { cnt += 1 } }
+                    if cnt >= (n.nPeers / 2) + 1 { n.startElection(nowMs) }
+                }
+                return
+            }
+            if term > n.currentTerm { n.becomeFollower(term); return }
+            if n.role != ROLE_CANDIDATE || term != n.currentTerm { return }
+            if voteGranted && voterId >= 0 && voterId < n.nPeers {
+                n.votes[voterId] = true
+                var cnt = 0
+                for p in 0..n.nPeers { if n.votes[p] { cnt += 1 } }
+                if cnt >= (n.nPeers / 2) + 1 { n.becomeLeader(nowMs) }
+            }
+        }
+        RaftMsg.AppendReq(term, leaderId, prevLogIndex, prevLogTerm, entries, leaderCommit) {
+            if term < n.currentTerm {
+                append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.AppendResp{
+                    term: n.currentTerm, followerId: n.id, success: false, matchIndex: 0, needSnapshot: false
+                }})
+                return
+            }
+            if term > n.currentTerm || n.role != ROLE_FOLLOWER { n.becomeFollower(term) }
+            n.leaderId = leaderId
+            n.lastHeardMs = nowMs
+
+            if prevLogIndex < n.snapIndex {
+                // Delayed or overlapping prefix with already-compacted snapshot
+                let endIdx = prevLogIndex + u64(len(entries))
+                if endIdx <= n.snapIndex {
+                    append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.AppendResp{
+                        term: n.currentTerm, followerId: n.id, success: true, matchIndex: n.lastLogIndex(), needSnapshot: false
+                    }})
+                    return
+                }
+                let skip = int(n.snapIndex - prevLogIndex)
+                if entries[skip - 1].term != n.snapTerm {
+                    append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.AppendResp{
+                        term: n.currentTerm, followerId: n.id, success: false, matchIndex: n.snapIndex, needSnapshot: false
+                    }})
+                    return
+                }
+                for j in skip..len(entries) {
+                    let e = &entries[j]
+                    if e.index <= n.lastLogIndex() {
+                        if n.logTermAt(e.index) != e.term { n.truncateTailFrom(e.index) }
+                    }
+                    if e.index > n.lastLogIndex() {
+                        let _ = n.appendEntryDurable(RaftEntry{
+                            term: e.term, index: e.index, prevTerm: e.prevTerm, prevIndex: e.prevIndex,
+                            payload: cloneBytes(&e.payload)
+                        })
+                    }
+                }
+            } else {
+                if prevLogIndex > n.lastLogIndex() || n.logTermAt(prevLogIndex) != prevLogTerm {
+                    append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.AppendResp{
+                        term: n.currentTerm, followerId: n.id, success: false, matchIndex: n.lastLogIndex(), needSnapshot: false
+                    }})
+                    return
+                }
+                for e in entries {
+                    if e.index <= n.lastLogIndex() {
+                        if n.logTermAt(e.index) != e.term { n.truncateTailFrom(e.index) }
+                    }
+                    if e.index > n.lastLogIndex() {
+                        let _ = n.appendEntryDurable(RaftEntry{
+                            term: e.term, index: e.index, prevTerm: e.prevTerm, prevIndex: e.prevIndex,
+                            payload: cloneBytes(&e.payload)
+                        })
+                    }
+                }
+            }
+            if leaderCommit > n.commitIndex {
+                let targetC = if leaderCommit < n.lastLogIndex() { leaderCommit } else { n.lastLogIndex() }
+                if targetC > n.commitIndex {
+                    n.commitIndex = targetC
+                    n.saveMeta()
+                    n.applyCommitted()
+                }
+            }
+            append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.AppendResp{
+                term: n.currentTerm, followerId: n.id, success: true, matchIndex: n.lastLogIndex(), needSnapshot: false
+            }})
+        }
+        RaftMsg.AppendResp(term, followerId, success, matchIndex, needSnapshot) {
+            let _ns = needSnapshot
+            if term > n.currentTerm { n.becomeFollower(term); return }
+            if n.role != ROLE_LEADER || term != n.currentTerm { return }
+            if followerId < 0 || followerId >= n.nPeers { return }
+            if success {
+                n.lastHeardMs = nowMs
+                if matchIndex > n.matchIndex[followerId] { n.matchIndex[followerId] = matchIndex }
+                n.nextIndex[followerId] = n.matchIndex[followerId] + u64(1)
+                n.advanceLeaderCommit()
+            } else {
+                if matchIndex + u64(1) < n.nextIndex[followerId] {
+                    n.nextIndex[followerId] = matchIndex + u64(1)
+                } else if n.nextIndex[followerId] > u64(1) {
+                    n.nextIndex[followerId] -= u64(1)
+                }
+                if !n.snapInFlight[followerId] { n.sendAppendTo(followerId, nowMs) }
+            }
+        }
+        RaftMsg.SnapReq(term, leaderId, snapIndex, snapTerm, npages, data) {
+            if term < n.currentTerm {
+                append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.SnapResp{
+                    term: n.currentTerm, followerId: n.id, success: false, matchIndex: n.lastLogIndex()
+                }})
+                return
+            }
+            if term > n.currentTerm || n.role != ROLE_FOLLOWER { n.becomeFollower(term) }
+            n.leaderId = leaderId
+            n.lastHeardMs = nowMs
+            let ok = n.installSnapshot(term, leaderId, snapIdxFrom(snapIndex), snapTerm, npages, data)
+            append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.SnapResp{
+                term: n.currentTerm, followerId: n.id, success: ok, matchIndex: n.lastLogIndex()
+            }})
+        }
+        RaftMsg.SnapResp(term, followerId, success, matchIndex) {
+            if term > n.currentTerm { n.becomeFollower(term); return }
+            if n.role != ROLE_LEADER || term != n.currentTerm { return }
+            if followerId < 0 || followerId >= n.nPeers { return }
+            n.snapInFlight[followerId] = false
+            if success {
+                n.lastHeardMs = nowMs
+                if matchIndex > n.matchIndex[followerId] { n.matchIndex[followerId] = matchIndex }
+                n.nextIndex[followerId] = n.matchIndex[followerId] + u64(1)
+                n.advanceLeaderCommit()
+                if !n.snapInFlight[followerId] { n.sendAppendTo(followerId, nowMs) }
+            }
+        }
+    }
+}
+
+fn snapIdxFrom(v: u64): u64 { return v }
+
+pub fn (n: mut &RaftNode) drainOutbox(): []OutboundMsg {
+    var out: []OutboundMsg = []
+    while len(n.outbox) > 0 { append(mut &out, pop(mut &n.outbox)) }
+    // reverse to preserve FIFO order
+    var rev: []OutboundMsg = []
+    while len(out) > 0 { append(mut &rev, pop(mut &out)) }
+    return rev
+}
+
+// Read all entries from a catalog tree (CAT_NODES | CAT_SERVICES | CAT_PLACEMENTS)
+pub type CatalogKV = value record { pub key: str; pub val: str }
+
+pub fn (n: &RaftNode) listCatalog(kind: int): Result[[]CatalogKV, str] {
+    let st = n.host.store()
+    var t = match st.beginSnapshot() {
+        Ok(x) { x }
+        Err(e) { return Err(e.toStr()) }
+    }
+    let tid = treeKindToId(kind)
+    var out: []CatalogKV = []
+    let r = st.scan(mut &t, tid, "", "", fn(e: &lexdb_store.Entry): bool {
+        append(mut &out, CatalogKV{key: e.key.clone(), val: e.val.clone()})
+        return true
+    })
+    st.endSnapshot(&t)
+    if r.isErr() { return Err(r.unwrapErr().toStr()) }
+    return Ok(out)
+}
+
+pub fn (n: &RaftNode) getCatalog(kind: int, key: &str): Option[str] {
+    let st = n.host.store()
+    var t = match st.beginSnapshot() {
+        Ok(x) { x }
+        Err(_) { return None }
+    }
+    let tid = treeKindToId(kind)
+    let res = match st.get(mut &t, tid, key) {
+        Ok(v) { v }
+        Err(_) { None }
+    }
+    st.endSnapshot(&t)
+    return res
+}

@@ -1,0 +1,1450 @@
+// lexplex.lxl -- Ring-3 LexSysplex Cluster Daemon (QOS_CRITICAL_SYS / QOS_LATENCY_SLA)
+// Runs embedded lexdb_store 3/5-node Raft control plane (TCP 9440, Ed25519 mutual auth),
+// 10 ms in-memory WLM UDP gossip (UDP 9441, zero Raft disk writes),
+// and lightweight HTTP Control API (TCP 9442: GET /status, POST /service, GET /services).
+
+import "task"
+import "net"
+import "udp"
+import "io"
+import "os"
+import "fs"
+import "strings"
+import "binary"
+import "time"
+import "crypto_ecc" as ecc
+import "crypto_hash" as ch
+import "./lexdb_repl_net" as raft
+
+extern "c" fn cSyscall3(n: int, a1: int, a2: int, a3: int): int as "syscall"
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cIoctl(fd: i32, req: int, arg: mut &[byte]): i32 as "ioctl"
+extern "c" fn cClose(fd: i32): i32 as "close"
+
+const SYS_LEXELL_SET_ENCLAVE = 452
+
+type PeerConf = record {
+    id: int
+    ip: str
+    pubHex: str
+    pubBytes: []byte
+}
+
+type SysplexConf = record {
+    nodeId: int
+    ip: str
+    netmask: str
+    gateway: str
+    bcast: str
+    dbDir: str
+    raftPort: int
+    gossipPort: int
+    httpPort: int
+    walCompact: int
+    clusterPub: []byte
+    nodeSeed: []byte
+    nodePub: []byte
+    nodeCert: []byte
+    peers: []PeerConf
+}
+
+fn cloneBytes(s: &[byte]): []byte {
+    var d: []byte = withCapacity(len(s))
+    for x in s { append(mut &d, x) }
+    return d
+}
+
+fn (c: &SysplexConf) clone(): SysplexConf {
+    var ps: []PeerConf = []
+    for p in &c.peers {
+        append(mut &ps, PeerConf{id: p.id, ip: p.ip.clone(), pubHex: p.pubHex.clone(), pubBytes: cloneBytes(&p.pubBytes)})
+    }
+    return SysplexConf{
+        nodeId: c.nodeId, ip: c.ip.clone(), netmask: c.netmask.clone(), gateway: c.gateway.clone(),
+        bcast: c.bcast.clone(), dbDir: c.dbDir.clone(), raftPort: c.raftPort, gossipPort: c.gossipPort,
+        httpPort: c.httpPort, walCompact: c.walCompact,
+        clusterPub: cloneBytes(&c.clusterPub), nodeSeed: cloneBytes(&c.nodeSeed),
+        nodePub: cloneBytes(&c.nodePub), nodeCert: cloneBytes(&c.nodeCert), peers: ps
+    }
+}
+
+fn hexVal(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c) - int('0') }
+    if c >= byte('a') && c <= byte('f') { return 10 + int(c) - int('a') }
+    if c >= byte('A') && c <= byte('F') { return 10 + int(c) - int('A') }
+    return -1
+}
+
+fn toHex(b: &[byte]): str {
+    let digits = "0123456789abcdef"
+    var s = ""
+    for x in b {
+        s.addByte(digits[int(x) / 16])
+        s.addByte(digits[int(x) % 16])
+    }
+    return s
+}
+
+fn runKeygen(outDir: &str): int {
+    let _mk = fs.mkdirAll(outDir)
+    let rootSeed = ch.randomBytes(32).unwrap()
+    let rootPub = ecc.ed25519PublicKey(&rootSeed).unwrap()
+    let rootPubHex = toHex(&rootPub)
+    var seeds: [][]byte = []
+    var pubs: []str = []
+    var certs: []str = []
+    for i in 0..3 {
+        let ns = ch.randomBytes(32).unwrap()
+        let np = ecc.ed25519PublicKey(&ns).unwrap()
+        let nc = raft.makeNodeCert(&rootSeed, i, &np).unwrap()
+        append(mut &seeds, ns)
+        append(mut &pubs, toHex(&np))
+        append(mut &certs, toHex(&nc))
+    }
+    let ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    for i in 0..3 {
+        var txt = "node_id=" + i.toStr() + "\n" +
+                  "ip=" + ips[i] + "\n" +
+                  "netmask=255.255.255.0\n" +
+                  "gateway=10.42.0.1\n" +
+                  "bcast=10.42.0.255\n" +
+                  "db_dir=/mnt/sysplex.db\n" +
+                  "raft_port=9440\n" +
+                  "gossip_port=9441\n" +
+                  "http_port=9442\n" +
+                  "wal_compact=5\n" +
+                  "cluster_pub=" + rootPubHex + "\n" +
+                  "node_seed=" + toHex(&seeds[i]) + "\n" +
+                  "node_cert=" + certs[i] + "\n"
+        for j in 0..3 {
+            txt += "peer=" + j.toStr() + "," + ips[j] + "," + pubs[j] + "\n"
+        }
+        let path = outDir + "/node" + i.toStr() + ".conf"
+        if io.write(&path, &txt).isErr() {
+            eprintln("keygen write failed: " + path)
+            return 1
+        }
+    }
+    return 0
+}
+
+fn parseHex(s: &str): Result[[]byte, str] {
+    if len(s) % 2 != 0 { return Err("odd hex length") }
+    var out: []byte = withCapacity(len(s) / 2)
+    var i = 0
+    while i < len(s) {
+        let hi = hexVal(s[i])
+        let lo = hexVal(s[i + 1])
+        if hi < 0 || lo < 0 { return Err("bad hex digit") }
+        append(mut &out, byte(hi * 16 + lo))
+        i += 2
+    }
+    return Ok(out)
+}
+
+fn parseIpv4(s: &str): Option[[]byte] {
+    let parts = strings.splitByte(s, byte('.'))
+    if len(parts) != 4 { return None }
+    var b: []byte = []
+    for p in parts {
+        match strings.parseIntOpt(&p) {
+            Some(v) {
+                if v < 0 || v > 255 { return None }
+                append(mut &b, byte(v))
+            }
+            None { return None }
+        }
+    }
+    return Some(b)
+}
+
+fn configureNic(ip: &str, netmask: &str, gateway: &str) {
+    if len(ip) == 0 { return }
+    let ipB = match parseIpv4(ip) { Some(x) { x } None { return } }
+    let fd = cSocket(i32(2), i32(2), i32(0)) // AF_INET, SOCK_DGRAM
+    if fd < i32(0) { return }
+
+    var ifr = array(40, byte(0))
+    let name = "eth0"
+    for i in 0..len(name) { ifr[i] = name[i] }
+    ifr[16] = byte(2) // AF_INET
+    for i in 0..4 { ifr[20 + i] = ipB[i] }
+    let _r1 = cIoctl(fd, 0x8916, mut &ifr) // SIOCSIFADDR
+
+    match parseIpv4(netmask) {
+        Some(nmB) {
+            var nm = array(40, byte(0))
+            for i in 0..len(name) { nm[i] = name[i] }
+            nm[16] = byte(2)
+            for i in 0..4 { nm[20 + i] = nmB[i] }
+            let _r2 = cIoctl(fd, 0x891c, mut &nm) // SIOCSIFNETMASK
+        }
+        None {}
+    }
+
+    match parseIpv4(gateway) {
+        Some(gwB) {
+            var rt = array(120, byte(0))
+            rt[24] = byte(2) // rt_gateway.sin_family = AF_INET
+            for i in 0..4 { rt[28 + i] = gwB[i] }
+            let _r3 = cIoctl(fd, 0x890b, mut &rt) // SIOCADDRT
+        }
+        None {}
+    }
+
+    let _rc = cClose(fd)
+}
+
+fn loadConf(path: &str): Result[SysplexConf, str] {
+    let txtR = io.read(path)
+    if txtR.isErr() { return Err("read conf " + path + ": " + txtR.unwrapErr().toStr()) }
+    let txt = txtR.unwrap()
+    var cfg = SysplexConf{
+        nodeId: 0, ip: "10.42.0.11", netmask: "255.255.255.0", gateway: "10.42.0.1",
+        bcast: "10.42.0.255", dbDir: "/mnt/sysplex.db",
+        raftPort: 9440, gossipPort: 9441, httpPort: 9442, walCompact: 5,
+        clusterPub: [], nodeSeed: [], nodePub: [], nodeCert: [], peers: []
+    }
+    for rawLine in io.splitLines(&txt) {
+        let line = strings.trim(&rawLine)
+        if len(line) == 0 || line[0] == byte('#') { continue }
+        let eq = strings.indexOf(&line, "=", 0)
+        if eq <= 0 { continue }
+        let k = strings.trim(&line[0..eq])
+        let v = strings.trim(&line[eq + 1..len(line)])
+        if k == "node_id" { cfg.nodeId = strings.parseIntOpt(&v).unwrapOr(0) }
+        else if k == "ip" { cfg.ip = v.clone() }
+        else if k == "netmask" { cfg.netmask = v.clone() }
+        else if k == "gateway" { cfg.gateway = v.clone() }
+        else if k == "bcast" { cfg.bcast = v.clone() }
+        else if k == "db_dir" { cfg.dbDir = v.clone() }
+        else if k == "raft_port" { cfg.raftPort = strings.parseIntOpt(&v).unwrapOr(9440) }
+        else if k == "gossip_port" { cfg.gossipPort = strings.parseIntOpt(&v).unwrapOr(9441) }
+        else if k == "http_port" { cfg.httpPort = strings.parseIntOpt(&v).unwrapOr(9442) }
+        else if k == "wal_compact" { cfg.walCompact = strings.parseIntOpt(&v).unwrapOr(5) }
+        else if k == "cluster_pub" { cfg.clusterPub = try parseHex(&v) }
+        else if k == "node_seed" { cfg.nodeSeed = try parseHex(&v) }
+        else if k == "node_cert" { cfg.nodeCert = try parseHex(&v) }
+        else if k == "peer" {
+            let ps = strings.splitByte(&v, byte(','))
+            if len(ps) >= 3 {
+                let pid = strings.parseIntOpt(&ps[0]).unwrapOr(-1)
+                let pip = ps[1].clone()
+                let ppub = try parseHex(&ps[2])
+                append(mut &cfg.peers, PeerConf{id: pid, ip: pip, pubHex: ps[2].clone(), pubBytes: ppub})
+            }
+        }
+    }
+    cfg.nodePub = try ecc.ed25519PublicKey(&cfg.nodeSeed)
+    return Ok(cfg)
+}
+
+// ---- Shared Status, Gossip, and Actor Mailbox
+
+type PeerGossip = value record {
+    alive: bool
+    role: int
+    term: u64
+    leaderId: int
+    commitIdx: u64
+    busyTicks: u64
+    idleWakeups: u64
+    wlmSlaDepth: int
+    freeDmaSlots: int
+    uptimeMs: u64
+    lastSeenMs: int
+}
+
+type GossipState = record {
+    gossipCount: int
+    peers: []PeerGossip
+    myRole: int
+    myTerm: u64
+    myLeaderId: int
+    myCommitIdx: u64
+    stop: bool
+}
+
+type NodeStatus = record {
+    nodeId: int
+    role: int
+    term: u64
+    leaderId: int
+    commitIdx: u64
+    appliedIdx: u64
+    electionMs: int
+    raftWrites: int
+    snapshotCount: int
+    serviceCount: int
+}
+
+type RaftCmd = value closed {
+    NetMsg { fromPeer: int; msg: raft.RaftMsg }
+    Propose { ops: []raft.CatalogOp; done: task.Promise[Result[u64, str]] }
+    Compact { done: task.Promise[Result[u64, str]] }
+    GetStatus { done: task.Promise[NodeStatus] }
+    GetServices { done: task.Promise[[]raft.CatalogKV] }
+    Stop
+}
+
+type PendingProp = record {
+    idx: u64
+    term: u64
+    done: task.Promise[Result[u64, str]]
+}
+
+type Mailbox = record {
+    cmds: []RaftCmd
+    wake: []task.Promise[Unit]
+    stop: bool
+}
+
+type PeerOutbox = record {
+    gen: int
+    connected: bool
+    frames: [][]byte
+    wake: []task.Promise[Unit]
+}
+
+type PeerConnTable = record {
+    boxes: []task.Shared[PeerOutbox]
+}
+
+type StopBox = record { stop: bool }
+
+type DaemonState = record {
+    cfg: SysplexConf
+    auth: raft.AuthConfig
+    mbox: task.Shared[Mailbox]
+    gossip: task.Shared[GossipState]
+    peerBoxes: []task.Shared[PeerOutbox]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn postCmd(mbox: &task.Shared[Mailbox], cmd: RaftCmd) {
+    var wake: []task.Promise[Unit] = []
+    var cs: []RaftCmd = [cmd]
+    mbox.with(fn(m: mut &Mailbox) {
+        append(mut &m.cmds, pop(mut &cs))
+        while len(m.wake) > 0 { append(mut &wake, pop(mut &m.wake)) }
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+}
+
+fn isStopping(stopFlag: &task.Shared[StopBox]): bool {
+    var s = false
+    stopFlag.with(fn(f: mut &StopBox) { s = f.stop })
+    return s
+}
+
+fn triggerStop(st: &DaemonState) {
+    st.stopFlag.with(fn(f: mut &StopBox) { f.stop = true })
+    st.gossip.with(fn(g: mut &GossipState) { g.stop = true })
+    postCmd(&st.mbox, RaftCmd.Stop)
+    for pb in &st.peerBoxes {
+        var wake: []task.Promise[Unit] = []
+        pb.with(fn(o: mut &PeerOutbox) {
+            o.gen += 1
+            while len(o.wake) > 0 { append(mut &wake, pop(mut &o.wake)) }
+        })
+        while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+    }
+}
+
+// ---- TCP Peer Transport (9440) with Ed25519 Mutual Auth
+
+type PeerWriteArg = record {
+    peerId: int
+    gen: int
+    w: net.WriteHalf
+    box: task.Shared[PeerOutbox]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn peerWriteLoop(arg: PeerWriteArg): int {
+    let PeerWriteArg{peerId: _, gen: myGen, w: w, box: box, stopFlag: stopFlag} = move(arg)
+    while !isStopping(&stopFlag) {
+        var sendList: [][]byte = []
+        var stale = false
+        var fut: []task.Future[Unit] = []
+        box.with(fn(o: mut &PeerOutbox) {
+            if o.gen != myGen { stale = true; return }
+            if len(o.frames) > 0 {
+                sendList = replace(mut &o.frames, [])
+            } else {
+                let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+                append(mut &o.wake, p)
+                append(mut &fut, f)
+            }
+        })
+        if stale { let _cw = w.closeWrite(); return 0 }
+        if len(fut) > 0 {
+            let _ = pop(mut &fut).wait()
+            continue
+        }
+        for fr in &sendList {
+            if raft.writeFrameTcp(&w, fr).isErr() {
+                box.with(fn(o: mut &PeerOutbox) {
+                    if o.gen == myGen { o.connected = false; o.gen += 1 }
+                })
+                let _cw = w.closeWrite()
+                return 1
+            }
+        }
+    }
+    let _cw = w.closeWrite()
+    return 0
+}
+
+fn servePeerConn(
+    peerId: int,
+    r: net.ReadHalf,
+    w: net.WriteHalf,
+    box: task.Shared[PeerOutbox],
+    mbox: task.Shared[Mailbox],
+    stopFlag: task.Shared[StopBox]
+) {
+    var myGen = 0
+    var wake: []task.Promise[Unit] = []
+    box.with(fn(o: mut &PeerOutbox) {
+        o.gen += 1
+        myGen = o.gen
+        o.connected = true
+        o.frames = []
+        while len(o.wake) > 0 { append(mut &wake, pop(mut &o.wake)) }
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+
+    var ws: []net.WriteHalf = [w]
+    task.scope(fn(s: mut &task.Scope) {
+        s.spawn(peerWriteLoop, PeerWriteArg{peerId: peerId, gen: myGen, w: pop(mut &ws), box: box.share(), stopFlag: stopFlag.share()})
+        while !isStopping(&stopFlag) {
+            let fr = raft.readFrameTcpIdle(&r, 150)
+            if fr.isErr() {
+                eprintln("[peer " + peerId.toStr() + "] readFrameTcpIdle err: " + fr.unwrapErr())
+                break
+            }
+            match fr.unwrap() {
+                Some(body) {
+                    match raft.decodeMsg(&body) {
+                        Ok(msg) {
+                            postCmd(&mbox, RaftCmd.NetMsg{fromPeer: peerId, msg: msg})
+                        }
+                        Err(e) { eprintln("[peer " + peerId.toStr() + "] decodeMsg err: " + e); break }
+                    }
+                }
+                None {}
+            }
+        }
+        var wake2: []task.Promise[Unit] = []
+        box.with(fn(o: mut &PeerOutbox) {
+            if o.gen == myGen {
+                o.connected = false
+                o.gen += 1
+                while len(o.wake) > 0 { append(mut &wake2, pop(mut &o.wake)) }
+            }
+        })
+        while len(wake2) > 0 { pop(mut &wake2).complete(Unit{}) }
+    })
+}
+
+type AcceptConnArg = record {
+    c: net.Conn
+    auth: raft.AuthConfig
+    boxes: []task.Shared[PeerOutbox]
+    mbox: task.Shared[Mailbox]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn handleAcceptedPeer(arg: AcceptConnArg): int {
+    let AcceptConnArg{c: c, auth: auth, boxes: boxes, mbox: mbox, stopFlag: stopFlag} = move(arg)
+    let net.Halves{read: r, write: w} = c.split()
+    let peerR = raft.authServerTcp(&auth, &r, &w)
+    if peerR.isErr() {
+        eprintln("[lexplex node " + auth.nodeId.toStr() + "] authServerTcp rejected: " + peerR.unwrapErr())
+        return 1
+    }
+    let pid = peerR.unwrap()
+    if pid >= 0 && pid < len(boxes) {
+        servePeerConn(pid, r, w, boxes[pid].share(), mbox, stopFlag)
+    }
+    return 0
+}
+
+type ListenArg = record {
+    port: int
+    auth: raft.AuthConfig
+    boxes: []task.Shared[PeerOutbox]
+    mbox: task.Shared[Mailbox]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn peerListenTask(arg: ListenArg): int {
+    let ListenArg{port: port, auth: auth, boxes: boxes, mbox: mbox, stopFlag: stopFlag} = move(arg)
+    let lr = net.listen(&("0.0.0.0:" + port.toStr()))
+    if lr.isErr() {
+        eprintln("[lexplex] raft listen :" + port.toStr() + " failed: " + lr.unwrapErr().toStr())
+        return 1
+    }
+    let ln = lr.unwrap()
+    task.scope(fn(s: mut &task.Scope) {
+        while !isStopping(&stopFlag) {
+            let ac = task.within(150, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+            match ac {
+                Ok(c) {
+                    var copyBoxes: []task.Shared[PeerOutbox] = []
+                    for b in &boxes { append(mut &copyBoxes, b.share()) }
+                    s.spawn(handleAcceptedPeer, AcceptConnArg{
+                        c: c, auth: auth.clone(), boxes: copyBoxes, mbox: mbox.share(), stopFlag: stopFlag.share()
+                    })
+                }
+                Err(_) {}
+            }
+        }
+    })
+    return 0
+}
+
+type DialArg = record {
+    peerId: int
+    peerAddr: str
+    auth: raft.AuthConfig
+    box: task.Shared[PeerOutbox]
+    mbox: task.Shared[Mailbox]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn peerDialTask(arg: DialArg): int {
+    let DialArg{peerId: pid, peerAddr: addr, auth: auth, box: box, mbox: mbox, stopFlag: stopFlag} = move(arg)
+    while !isStopping(&stopFlag) {
+        var already = false
+        box.with(fn(o: mut &PeerOutbox) { already = o.connected })
+        if already {
+            let _sl = task.sleep(50)
+            continue
+        }
+        match net.connectFor(&addr, 400) {
+            Ok(c) {
+                let net.Halves{read: r, write: w} = c.split()
+                match raft.authClientTcp(&auth, pid, &r, &w) {
+                    Ok(_) {
+                        servePeerConn(pid, r, w, box.share(), mbox.share(), stopFlag.share())
+                    }
+                    Err(e) {
+                        eprintln("[lexplex node " + auth.nodeId.toStr() + "] authClientTcp(" + pid.toStr() + ") failed: " + e)
+                    }
+                }
+            }
+            Err(_) {}
+        }
+        let _sl = task.sleep(40)
+    }
+    return 0
+}
+
+// ---- Raft Actor Loop
+
+type ActorArg = record {
+    cfg: SysplexConf
+    host: raft.StoreHost
+    mbox: task.Shared[Mailbox]
+    gossip: task.Shared[GossipState]
+    peerBoxes: []task.Shared[PeerOutbox]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn pushPeerOutbox(peerBoxes: &[]task.Shared[PeerOutbox], node: mut &raft.RaftNode) {
+    var obs = node.drainOutbox()
+    for k in 0..len(obs) {
+        let raft.OutboundMsg{toPeer: tp, msg: m} = replace(mut &obs[k], raft.OutboundMsg{
+            toPeer: -1, msg: raft.RaftMsg.VoteResp{term: 0, voterId: 0, voteGranted: false, preVote: false}
+        })
+        if tp >= 0 && tp < len(peerBoxes) {
+            var bs: [][]byte = [raft.encodeMsg(&m)]
+            var wake: []task.Promise[Unit] = []
+            peerBoxes[tp].with(fn(o: mut &PeerOutbox) {
+                if o.connected {
+                    append(mut &o.frames, pop(mut &bs))
+                    while len(o.wake) > 0 { append(mut &wake, pop(mut &o.wake)) }
+                }
+            })
+            while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+        }
+    }
+}
+
+fn raftActorLoop(arg: ActorArg): int {
+    let ActorArg{cfg: cfg, host: host, mbox: mbox, gossip: gossip, peerBoxes: peerBoxes, stopFlag: stopFlag} = move(arg)
+    let startMs = time.monotonicNs() / 1000000
+    let nodeR = raft.openRaftNode(cfg.nodeId, len(cfg.peers), raft.raftFsReal(&cfg.dbDir), host, 0, cfg.walCompact)
+    if nodeR.isErr() {
+        eprintln("[lexplex] openRaftNode failed: " + nodeR.unwrapErr())
+        return 1
+    }
+    var node = nodeR.unwrap()
+    // Stagger election timeouts for < 100 ms election while tolerating ext4 checkpoint fsync
+    node.electionTimeoutMs = 70 + cfg.nodeId * 25
+    node.heartbeatMs = 15
+
+    var pending: []PendingProp = []
+    while !isStopping(&stopFlag) {
+        let nowMs = (time.monotonicNs() / 1000000) - startMs
+        var batch: []RaftCmd = []
+        mbox.with(fn(m: mut &Mailbox) {
+            if len(m.cmds) > 0 { batch = replace(mut &m.cmds, []) }
+        })
+        for k in 0..len(batch) {
+            let cmd = replace(mut &batch[k], RaftCmd.Stop)
+            match move(cmd) {
+                RaftCmd.NetMsg(fp, msg) {
+                    node.handleMsg(fp, &msg, nowMs)
+                }
+                RaftCmd.Propose(ops, done) {
+                    match node.propose(&ops, nowMs) {
+                        Ok(idx) {
+                            append(mut &pending, PendingProp{idx: idx, term: node.currentTerm, done: done})
+                        }
+                        Err(e) {
+                            done.complete(Err(e))
+                        }
+                    }
+                }
+                RaftCmd.Compact(done) {
+                    node.compactWal()
+                    done.complete(Ok(node.snapIndex))
+                }
+                RaftCmd.GetStatus(done) {
+                    let svcs = node.listCatalog(raft.CAT_SERVICES).unwrapOr([])
+                    done.complete(NodeStatus{
+                        nodeId: node.id, role: node.role, term: node.currentTerm,
+                        leaderId: node.leaderId, commitIdx: node.commitIndex, appliedIdx: node.lastApplied,
+                        electionMs: node.lastElectionDurationMs, raftWrites: node.raftWrites,
+                        snapshotCount: node.snapshotCount, serviceCount: len(svcs)
+                    })
+                }
+                RaftCmd.GetServices(done) {
+                    let svcs = node.listCatalog(raft.CAT_SERVICES).unwrapOr([])
+                    done.complete(svcs)
+                }
+                RaftCmd.Stop {
+                    break
+                }
+            }
+        }
+        node.tick(nowMs)
+        pushPeerOutbox(&peerBoxes, mut &node)
+
+        gossip.with(fn(g: mut &GossipState) {
+            g.myRole = node.role
+            g.myTerm = node.currentTerm
+            g.myLeaderId = node.leaderId
+            g.myCommitIdx = node.commitIndex
+        })
+
+        // Complete any satisfied or lost proposals
+        var keepP: []PendingProp = []
+        while len(pending) > 0 {
+            let PendingProp{idx: pIdx, term: pTerm, done: pDone} = pop(mut &pending)
+            if node.lastApplied >= pIdx {
+                pDone.complete(Ok(pIdx))
+            } else if node.currentTerm > pTerm && node.logTermAt(pIdx) != pTerm {
+                pDone.complete(Err("leadership lost"))
+            } else {
+                append(mut &keepP, PendingProp{idx: pIdx, term: pTerm, done: pDone})
+            }
+        }
+        pending = keepP
+
+        // Sleep up to 10 ms or until mailbox wakes
+        var waitFut: []task.Future[Unit] = []
+        mbox.with(fn(m: mut &Mailbox) {
+            if len(m.cmds) == 0 && !m.stop {
+                let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+                append(mut &m.wake, p)
+                append(mut &waitFut, f)
+            }
+        })
+        if len(waitFut) > 0 {
+            let _w = pop(mut &waitFut).waitFor(10)
+        }
+    }
+    return 0
+}
+
+// ---- 10 ms In-Memory WLM UDP Gossip (Port 9441)
+
+fn parseProcU64(txt: &str, key: &str): u64 {
+    let idx = strings.indexOf(txt, key, 0)
+    if idx < 0 { return 0 }
+    var p = idx + len(key)
+    var val: u64 = 0
+    while p < len(txt) && txt[p] >= byte('0') && txt[p] <= byte('9') {
+        val = val * u64(10) + u64(int(txt[p]) - int('0'))
+        p += 1
+    }
+    return val
+}
+
+type GossipArg = record {
+    nodeId: int
+    nPeers: int
+    gossipPort: int
+    bcastIp: str
+    gossip: task.Shared[GossipState]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn gossipRecvLoop(sock: udp.Socket, nPeers: int, gossip: task.Shared[GossipState], stopFlag: task.Shared[StopBox], t0Ms: int) {
+    var buf = array(128, byte(0))
+    while !isStopping(&stopFlag) {
+        match sock.recvFromFor(mut &buf, 100) {
+            Ok(dg) {
+                if dg.n == 64 && binary.readU32LE(&buf, 0) == 0x574c4d31 {
+                    let sid = binary.readI32LE(&buf, 4)
+                    if sid >= 0 && sid < nPeers {
+                        let role = binary.readI32LE(&buf, 8)
+                        let term = binary.readU64LE(&buf, 12)
+                        let lid = binary.readI32LE(&buf, 20)
+                        let cidx = binary.readU64LE(&buf, 24)
+                        let bt = binary.readU64LE(&buf, 32)
+                        let iw = binary.readU64LE(&buf, 40)
+                        let sla = binary.readI32LE(&buf, 48)
+                        let dma = binary.readI32LE(&buf, 52)
+                        let up = binary.readU64LE(&buf, 56)
+                        let now = (time.monotonicNs() / 1000000) - t0Ms
+                        gossip.with(fn(g: mut &GossipState) {
+                            g.gossipCount += 1
+                            g.peers[sid] = PeerGossip{
+                                alive: true, role: role, term: term, leaderId: lid, commitIdx: cidx,
+                                busyTicks: bt, idleWakeups: iw, wlmSlaDepth: sla, freeDmaSlots: dma,
+                                uptimeMs: up, lastSeenMs: now
+                            }
+                        })
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
+}
+
+fn gossipTask(arg: GossipArg): int {
+    let GossipArg{nodeId: nodeId, nPeers: nPeers, gossipPort: port, bcastIp: bcastIp, gossip: gossip, stopFlag: stopFlag} = move(arg)
+    let sockR = udp.bind(&("0.0.0.0:" + port.toStr()))
+    if sockR.isErr() {
+        eprintln("[lexplex] udp.bind :" + port.toStr() + " failed: " + sockR.unwrapErr().toStr())
+        return 1
+    }
+    let sock = sockR.unwrap()
+    let bcastOpt = udp.parseAddr(&(bcastIp + ":" + port.toStr()))
+    if bcastOpt.isNone() { return 1 }
+    let bcastAddr = bcastOpt.unwrap()
+    let t0Ms = time.monotonicNs() / 1000000
+    // Single-socket non-blocking 10ms send + drain recv loop
+    var pkt = array(64, byte(0))
+    var rbuf = array(128, byte(0))
+    while !isStopping(&stopFlag) {
+        // Drain all received UDP gossip packets
+        while true {
+            match sock.tryRecv(mut &rbuf) {
+                Ok(opt) {
+                    match opt {
+                        Some(dg) {
+                            if dg.n == 64 && binary.readU32LE(&rbuf, 0) == 0x574c4d31 {
+                                let sid = binary.readI32LE(&rbuf, 4)
+                                if sid >= 0 && sid < nPeers {
+                                    let role = binary.readI32LE(&rbuf, 8)
+                                    let term = binary.readU64LE(&rbuf, 12)
+                                    let lid = binary.readI32LE(&rbuf, 20)
+                                    let cidx = binary.readU64LE(&rbuf, 24)
+                                    let bt = binary.readU64LE(&rbuf, 32)
+                                    let iw = binary.readU64LE(&rbuf, 40)
+                                    let sla = binary.readI32LE(&rbuf, 48)
+                                    let dma = binary.readI32LE(&rbuf, 52)
+                                    let up = binary.readU64LE(&rbuf, 56)
+                                    let now = (time.monotonicNs() / 1000000) - t0Ms
+                                    gossip.with(fn(g: mut &GossipState) {
+                                        g.gossipCount += 1
+                                        g.peers[sid] = PeerGossip{
+                                            alive: true, role: role, term: term, leaderId: lid, commitIdx: cidx,
+                                            busyTicks: bt, idleWakeups: iw, wlmSlaDepth: sla, freeDmaSlots: dma,
+                                            uptimeMs: up, lastSeenMs: now
+                                        }
+                                    })
+                                }
+                            }
+                        }
+                        None { break }
+                    }
+                }
+                Err(_) { break }
+            }
+        }
+        // Read /proc/lexkernel telemetry (0 Raft disk writes)
+        let lk = io.read("/proc/lexkernel").unwrapOr("")
+        let busyT = parseProcU64(&lk, "busy_ticks=")
+        let wakeI = parseProcU64(&lk, "idle_wakeups=")
+        let upMs = parseProcU64(&lk, "ticks=")
+        var myR = 0; var myT: u64 = 0; var myL = -1; var myC: u64 = 0
+        gossip.with(fn(g: mut &GossipState) {
+            myR = g.myRole; myT = g.myTerm; myL = g.myLeaderId; myC = g.myCommitIdx
+            g.peers[nodeId] = PeerGossip{
+                alive: true, role: myR, term: myT, leaderId: myL, commitIdx: myC,
+                busyTicks: busyT, idleWakeups: wakeI, wlmSlaDepth: 0, freeDmaSlots: 24,
+                uptimeMs: upMs, lastSeenMs: (time.monotonicNs() / 1000000) - t0Ms
+            }
+        })
+        binary.setU32LE(mut &pkt, 0, 0x574c4d31)
+        binary.setU32LE(mut &pkt, 4, nodeId)
+        binary.setU32LE(mut &pkt, 8, myR)
+        binary.setU64LE(mut &pkt, 12, int(myT))
+        binary.setU32LE(mut &pkt, 20, myL)
+        binary.setU64LE(mut &pkt, 24, int(myC))
+        binary.setU64LE(mut &pkt, 32, int(busyT))
+        binary.setU64LE(mut &pkt, 40, int(wakeI))
+        binary.setU32LE(mut &pkt, 48, 0)
+        binary.setU32LE(mut &pkt, 52, 24)
+        binary.setU64LE(mut &pkt, 56, int(upMs))
+        let _sr = sock.trySend(&pkt, &bcastAddr)
+        let _sl = task.sleep(10)
+    }
+    return 0
+}
+
+// ---- Lightweight HTTP Control API (Port 9442)
+
+fn readRssKb(): int {
+    let st = io.read("/proc/self/status").unwrapOr("")
+    let idx = strings.indexOf(&st, "VmRSS:", 0)
+    if idx < 0 { return 0 }
+    var p = idx + 6
+    while p < len(st) && (st[p] == byte(' ') || st[p] == byte('\t')) { p += 1 }
+    var v = 0
+    while p < len(st) && st[p] >= byte('0') && st[p] <= byte('9') {
+        v = v * 10 + (int(st[p]) - int('0'))
+        p += 1
+    }
+    return v
+}
+
+fn roleStr(r: int): str {
+    if r == raft.ROLE_LEADER { return "leader" }
+    if r == raft.ROLE_CANDIDATE { return "candidate" }
+    return "follower"
+}
+
+fn asciiLower(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        out.addByte(if c >= byte('A') && c <= byte('Z') { byte(int(c) + 32) } else { c })
+    }
+    return out
+}
+
+fn httpReply(c: &net.Conn, status: &str, body: &str) {
+    let hdr = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    let _w = c.writeStr(&hdr)
+}
+
+fn parseJsonField(body: &str, key: &str): str {
+    let pat = "\"" + key + "\""
+    let idx = strings.indexOf(body, &pat, 0)
+    if idx < 0 { return "" }
+    var p = idx + len(pat)
+    while p < len(body) && (body[p] == byte(' ') || body[p] == byte(':')) { p += 1 }
+    if p >= len(body) || body[p] != byte('"') { return "" }
+    p += 1
+    var out = ""
+    while p < len(body) && body[p] != byte('"') {
+        out.addByte(body[p])
+        p += 1
+    }
+    return out
+}
+
+type HttpConnArg = record {
+    c: net.Conn
+    mbox: task.Shared[Mailbox]
+    gossip: task.Shared[GossipState]
+    stopFlag: task.Shared[StopBox]
+    peerBoxes: []task.Shared[PeerOutbox]
+}
+
+fn handleHttpClient(arg: HttpConnArg): int {
+    let HttpConnArg{c: c, mbox: mbox, gossip: gossip, stopFlag: stopFlag, peerBoxes: peerBoxes} = move(arg)
+    var buf = array(4096, byte(0))
+    var total = 0
+    var hdrEnd = -1
+    while total < len(buf) {
+        let rr = c.readFor(mut &buf[total..len(buf)], 2000)
+        if rr.isErr() { return 1 }
+        let n = rr.unwrap()
+        if n == 0 { break }
+        total += n
+        let cur = strFromBytes(&buf[0..total])
+        let pos = strings.indexOf(&cur, "\r\n\r\n", 0)
+        if pos >= 0 { hdrEnd = pos + 4; break }
+    }
+    if hdrEnd < 0 { httpReply(&c, "400 Bad Request", "{\"error\":\"bad request\"}\n"); return 0 }
+    let headStr = strFromBytes(&buf[0..hdrEnd])
+    var clen = 0
+    for hl in io.splitLines(&headStr) {
+        let low = asciiLower(&hl)
+        if strings.startsWith(&low, "content-length:") {
+            clen = strings.parseIntOpt(&strings.trim(&hl[15..len(hl)])).unwrapOr(0)
+        }
+    }
+    var bodyStr = strFromBytes(&buf[hdrEnd..total])
+    while len(bodyStr) < clen && total < len(buf) {
+        let rr = c.readFor(mut &buf[total..len(buf)], 2000)
+        if rr.isErr() { break }
+        let rn = rr.unwrap()
+        if rn == 0 { break }
+        total += rn
+        bodyStr = strFromBytes(&buf[hdrEnd..total])
+    }
+    if len(bodyStr) > clen && clen >= 0 { bodyStr = bodyStr[0..clen].toStr() }
+
+    let sp1 = strings.indexOf(&headStr, " ", 0)
+    let sp2 = if sp1 > 0 { strings.indexOf(&headStr, " ", sp1 + 1) } else { -1 }
+    if sp1 <= 0 || sp2 <= sp1 { httpReply(&c, "400 Bad Request", "{\"error\":\"bad req line\"}\n"); return 0 }
+    let method = headStr[0..sp1].toStr()
+    let path = headStr[sp1 + 1..sp2].toStr()
+
+    if method == "GET" && path == "/status" {
+        let task.Handoff{promise: p, future: f} = task.promise[NodeStatus]()
+        postCmd(&mbox, RaftCmd.GetStatus{done: p})
+        match f.waitFor(2000) {
+            Ok(st) {
+                var gc = 0
+                var peersJson = "["
+                gossip.with(fn(g: mut &GossipState) {
+                    gc = g.gossipCount
+                    for i in 0..len(g.peers) {
+                        if i > 0 { peersJson += "," }
+                        let pg = g.peers[i]
+                        peersJson += "{\"id\":" + i.toStr() +
+                                     ",\"alive\":" + (if pg.alive { "true" } else { "false" }) +
+                                     ",\"busyTicks\":" + pg.busyTicks.toStr() +
+                                     ",\"idleWakeups\":" + pg.idleWakeups.toStr() +
+                                     ",\"uptimeMs\":" + pg.uptimeMs.toStr() + "}"
+                    }
+                })
+                peersJson += "]"
+                let rss = readRssKb()
+                let js = "{\"nodeId\":" + st.nodeId.toStr() +
+                         ",\"role\":\"" + roleStr(st.role) + "\"" +
+                         ",\"term\":" + st.term.toStr() +
+                         ",\"leaderId\":" + st.leaderId.toStr() +
+                         ",\"commitIdx\":" + st.commitIdx.toStr() +
+                         ",\"appliedIdx\":" + st.appliedIdx.toStr() +
+                         ",\"electionMs\":" + st.electionMs.toStr() +
+                         ",\"raftWrites\":" + st.raftWrites.toStr() +
+                         ",\"snapshotCount\":" + st.snapshotCount.toStr() +
+                         ",\"gossipCount\":" + gc.toStr() +
+                         ",\"rssKb\":" + rss.toStr() +
+                         ",\"services\":" + st.serviceCount.toStr() +
+                         ",\"peers\":" + peersJson + "}\n"
+                httpReply(&c, "200 OK", &js)
+            }
+            Err(_) { httpReply(&c, "503 Service Unavailable", "{\"error\":\"timeout\"}\n") }
+        }
+        return 0
+    }
+
+    if method == "GET" && path == "/services" {
+        let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+        postCmd(&mbox, RaftCmd.GetServices{done: p})
+        match f.waitFor(2000) {
+            Ok(rows) {
+                var js = "{\"services\":["
+                for i in 0..len(rows) {
+                    if i > 0 { js += "," }
+                    js += "{\"name\":\"" + rows[i].key + "\",\"spec\":\"" + rows[i].val + "\"}"
+                }
+                js += "]}\n"
+                httpReply(&c, "200 OK", &js)
+            }
+            Err(_) { httpReply(&c, "503 Service Unavailable", "{\"error\":\"timeout\"}\n") }
+        }
+        return 0
+    }
+
+    if method == "POST" && path == "/service" {
+        var name = parseJsonField(&bodyStr, "name")
+        var spec = parseJsonField(&bodyStr, "spec")
+        if len(name) == 0 {
+            let eq = strings.indexOf(&bodyStr, "=", 0)
+            if eq > 0 {
+                name = strings.trim(&bodyStr[0..eq])
+                spec = strings.trim(&bodyStr[eq + 1..len(bodyStr)])
+            }
+        }
+        if len(name) == 0 { httpReply(&c, "400 Bad Request", "{\"error\":\"missing name\"}\n"); return 0 }
+        let ops = [
+            raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: name.clone(), val: spec.clone()},
+            raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: name, val: "node=0"}
+        ]
+        let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+        postCmd(&mbox, RaftCmd.Propose{ops: ops, done: p})
+        match f.waitFor(3000) {
+            Ok(r) {
+                match r {
+                    Ok(idx) { httpReply(&c, "200 OK", &("{\"ok\":true,\"index\":" + idx.toStr() + "}\n")) }
+                    Err(e) { httpReply(&c, "503 Service Unavailable", &("{\"error\":\"" + e + "\"}\n")) }
+                }
+            }
+            Err(_) { httpReply(&c, "504 Gateway Timeout", "{\"error\":\"quorum timeout\"}\n") }
+        }
+        return 0
+    }
+
+    if method == "POST" && path == "/compact" {
+        let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+        postCmd(&mbox, RaftCmd.Compact{done: p})
+        match f.waitFor(3000) {
+            Ok(r) {
+                match r {
+                    Ok(sidx) { httpReply(&c, "200 OK", &("{\"ok\":true,\"snapIdx\":" + sidx.toStr() + "}\n")) }
+                    Err(e) { httpReply(&c, "500 Internal Server Error", &("{\"error\":\"" + e + "\"}\n")) }
+                }
+            }
+            Err(_) { httpReply(&c, "504 Gateway Timeout", "{\"error\":\"compact timeout\"}\n") }
+        }
+        return 0
+    }
+
+    if method == "POST" && path == "/shutdown" {
+        httpReply(&c, "200 OK", "{\"ok\":true}\n")
+        stopFlag.with(fn(f: mut &StopBox) { f.stop = true })
+        gossip.with(fn(g: mut &GossipState) { g.stop = true })
+        postCmd(&mbox, RaftCmd.Stop)
+        for pb in &peerBoxes {
+            var wake: []task.Promise[Unit] = []
+            pb.with(fn(o: mut &PeerOutbox) {
+                o.gen += 1
+                while len(o.wake) > 0 { append(mut &wake, pop(mut &o.wake)) }
+            })
+            while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+        }
+        return 0
+    }
+
+    httpReply(&c, "404 Not Found", "{\"error\":\"not found\"}\n")
+    return 0
+}
+
+type HttpListenArg = record {
+    port: int
+    mbox: task.Shared[Mailbox]
+    gossip: task.Shared[GossipState]
+    stopFlag: task.Shared[StopBox]
+    peerBoxes: []task.Shared[PeerOutbox]
+}
+
+fn httpListenTask(arg: HttpListenArg): int {
+    let HttpListenArg{port: port, mbox: mbox, gossip: gossip, stopFlag: stopFlag, peerBoxes: peerBoxes} = move(arg)
+    let lr = net.listen(&("0.0.0.0:" + port.toStr()))
+    if lr.isErr() {
+        eprintln("[lexplex] http listen :" + port.toStr() + " failed: " + lr.unwrapErr().toStr())
+        return 1
+    }
+    let ln = lr.unwrap()
+    task.scope(fn(s: mut &task.Scope) {
+        while !isStopping(&stopFlag) {
+            let ac = task.within(150, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+            match ac {
+                Ok(c) {
+                    var copyBoxes: []task.Shared[PeerOutbox] = []
+                    for b in &peerBoxes { append(mut &copyBoxes, b.share()) }
+                    s.spawn(handleHttpClient, HttpConnArg{
+                        c: c, mbox: mbox.share(), gossip: gossip.share(), stopFlag: stopFlag.share(), peerBoxes: copyBoxes
+                    })
+                }
+                Err(_) {}
+            }
+        }
+    })
+    return 0
+}
+
+// ---- Gate 47 Live 3-VM Probe Client (--probe)
+
+fn httpCall(addr: &str, req: &str): Result[str, str] {
+    let c = match net.connectFor(addr, 1500) {
+        Ok(x) { x }
+        Err(e) { return Err(e.toStr()) }
+    }
+    if c.writeStr(req).isErr() { return Err("write failed") }
+    var out = ""
+    var buf = array(4096, byte(0))
+    while true {
+        match c.readFor(mut &buf, 2000) {
+            Ok(n) {
+                if n == 0 { break }
+                out += strFromBytes(&buf[0..n])
+            }
+            Err(_) { break }
+        }
+    }
+    return Ok(out)
+}
+
+fn httpBody(resp: &str): str {
+    let p = strings.indexOf(resp, "\r\n\r\n", 0)
+    if p < 0 { return resp.clone() }
+    return resp[p + 4..len(resp)].toStr()
+}
+
+fn parseJsonInt(js: &str, key: &str): int {
+    let pat = "\"" + key + "\":"
+    let idx = strings.indexOf(js, &pat, 0)
+    if idx < 0 { return -1 }
+    var p = idx + len(pat)
+    var neg = false
+    if p < len(js) && js[p] == byte('-') { neg = true; p += 1 }
+    var v = 0
+    while p < len(js) && js[p] >= byte('0') && js[p] <= byte('9') {
+        v = v * 10 + (int(js[p]) - int('0'))
+        p += 1
+    }
+    return if neg { -v } else { v }
+}
+
+fn httpPostService(addr: &str, name: &str, spec: &str): bool {
+    let body = "{\"name\":\"" + name + "\",\"spec\":\"" + spec + "\"}"
+    let req = "POST /service HTTP/1.1\r\nHost: " + addr + "\r\nContent-Length: " + len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    match httpCall(addr, &req) {
+        Ok(r) {
+            if strings.indexOf(&r, "\"ok\":true", 0) >= 0 { return true }
+            eprintln("[gate47_probe] POST /service " + name + " to " + addr + " resp: " + r)
+            return false
+        }
+        Err(e) {
+            eprintln("[gate47_probe] POST /service " + name + " to " + addr + " err: " + e)
+            return false
+        }
+    }
+}
+
+fn findLeaderHttp(cfg: &SysplexConf, skipPeer: int): Option[int] {
+    for p in &cfg.peers {
+        if p.id == skipPeer { continue }
+        let addr = p.ip + ":" + cfg.httpPort.toStr()
+        match httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+            Ok(r) {
+                let b = httpBody(&r)
+                if strings.indexOf(&b, "\"role\":\"leader\"", 0) >= 0 {
+                    return Some(p.id)
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return None
+}
+
+fn runProbe(cfg: &SysplexConf): int {
+    println("[gate47_probe] waiting for 3-VM Raft leader election & convergence...")
+    var leaderId = -1
+    var term = 0
+    var electMs = 9999
+    for attempt in 0..80 {
+        var agreed = true
+        var firstLid = -1
+        var firstTerm = 0
+        for p in &cfg.peers {
+            let addr = p.ip + ":" + cfg.httpPort.toStr()
+            match httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+                Ok(r) {
+                    let b = httpBody(&r)
+                    let lid = parseJsonInt(&b, "leaderId")
+                    let tm = parseJsonInt(&b, "term")
+                    let gc = parseJsonInt(&b, "gossipCount")
+                    if lid < 0 || tm < 1 || gc < 3 { agreed = false; break }
+                    if firstLid < 0 { firstLid = lid; firstTerm = tm }
+                    if lid != firstLid { agreed = false; break }
+                    if p.id == lid { electMs = parseJsonInt(&b, "electionMs") }
+                }
+                Err(_) { agreed = false; break }
+            }
+        }
+        if agreed && firstLid >= 0 {
+            leaderId = firstLid
+            term = firstTerm
+            break
+        }
+        let _sl = task.sleep(50)
+    }
+    if leaderId < 0 {
+        eprintln("[gate47_probe] FAIL: cluster did not elect single leader")
+        return 1
+    }
+    println("[gate47_probe] elected leader=" + leaderId.toStr() + " term=" + term.toStr() + " election_ms=" + electMs.toStr())
+
+    let leaderIp = cfg.peers[leaderId].ip.clone()
+    let leaderAddr = leaderIp + ":" + cfg.httpPort.toStr()
+    for s in ["svc-web", "svc-api", "svc-cache"] {
+        if !httpPostService(&leaderAddr, &s, "replicas=3") {
+            eprintln("[gate47_probe] FAIL: POST /service " + s)
+            return 1
+        }
+    }
+
+    // Verify all 3 nodes replicated the 3 services (allowing 1 heartbeat RTT for follower apply) + UDP gossip telemetry
+    var gossipOk = true
+    var maxRss = 0
+    var leaderWrites = 0
+    for p in &cfg.peers {
+        let addr = p.ip + ":" + cfg.httpPort.toStr()
+        var replOk = false
+        var lastSb = ""
+        for _ in 0..20 {
+            let svcsR = httpCall(&addr, "GET /services HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            if svcsR.isOk() {
+                lastSb = httpBody(&svcsR.unwrap())
+                if strings.indexOf(&lastSb, "svc-web", 0) >= 0 &&
+                   strings.indexOf(&lastSb, "svc-api", 0) >= 0 &&
+                   strings.indexOf(&lastSb, "svc-cache", 0) >= 0 {
+                    replOk = true
+                    break
+                }
+            }
+            let _sl = task.sleep(25)
+        }
+        if !replOk {
+            eprintln("[gate47_probe] FAIL: missing replicated service on node " + p.id.toStr() + ": " + lastSb)
+            return 1
+        }
+        let stR = httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        if stR.isErr() { return 1 }
+        let stb = httpBody(&stR.unwrap())
+        let rss = parseJsonInt(&stb, "rssKb")
+        if rss > maxRss { maxRss = rss }
+        if p.id == leaderId { leaderWrites = parseJsonInt(&stb, "raftWrites") }
+        let gc = parseJsonInt(&stb, "gossipCount")
+        if gc < 3 { gossipOk = false }
+    }
+    if !gossipOk {
+        eprintln("[gate47_probe] FAIL: UDP gossip convergence failed")
+        return 1
+    }
+    println("GATE47_PHASE_A_PASS leader=" + leaderId.toStr() + " term=" + term.toStr() +
+            " election_ms=" + electMs.toStr() + " raft_writes=" + leaderWrites.toStr() +
+            " max_rss_kb=" + maxRss.toStr())
+    let _fl1 = io.flushStdout()
+
+    // Wait briefly for Python L2 switch to partition Node 2
+    let _w1 = task.sleep(200)
+    var pLeader = -1
+    for _ in 0..40 {
+        match findLeaderHttp(cfg, 2) {
+            Some(lid) { pLeader = lid; break }
+            None { let _s = task.sleep(30) }
+        }
+    }
+    if pLeader < 0 {
+        eprintln("[gate47_probe] FAIL: no 2-of-3 leader during Node 2 partition")
+        return 1
+    }
+    var pAddr = cfg.peers[pLeader].ip + ":" + cfg.httpPort.toStr()
+    for s in ["svc-p1", "svc-p2", "svc-p3", "svc-p4", "svc-p5", "svc-p6"] {
+        var ok = httpPostService(&pAddr, &s, "replicas=2")
+        if !ok {
+            match findLeaderHttp(cfg, 2) {
+                Some(nl) {
+                    pLeader = nl
+                    pAddr = cfg.peers[pLeader].ip + ":" + cfg.httpPort.toStr()
+                    ok = httpPostService(&pAddr, &s, "replicas=2")
+                }
+                None {}
+            }
+        }
+        if !ok {
+            eprintln("[gate47_probe] FAIL: Phase B 2-of-3 quorum POST /service " + s)
+            return 1
+        }
+    }
+    let _cmp = httpCall(&pAddr, "POST /compact HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    // Allow unacked leader->Node2 TCP connection to expire retransmit limit while partitioned
+    let _wdrop = task.sleep(1000)
+    println("GATE47_PHASE_B_READY leader=" + pLeader.toStr())
+    let _fl2 = io.flushStdout()
+
+    // Poll Node 2 until CoW snapshot transfer + WAL catch-up completes
+    let n2Addr = cfg.peers[2].ip + ":" + cfg.httpPort.toStr()
+    var n2Caught = false
+    var n2Snaps = 0
+    var n2Cnt = 0
+    for _ in 0..80 {
+        let st2R = httpCall(&n2Addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        if st2R.isOk() {
+            let st2 = httpBody(&st2R.unwrap())
+            n2Cnt = parseJsonInt(&st2, "services")
+            n2Snaps = parseJsonInt(&st2, "snapshotCount")
+            if n2Cnt >= 9 && n2Snaps >= 1 {
+                n2Caught = true
+                break
+            }
+        }
+        let _s = task.sleep(50)
+    }
+    if !n2Caught {
+        eprintln("[gate47_probe] FAIL: Node 2 did not catch up via CoW snapshot (snaps=" + n2Snaps.toStr() + " services=" + n2Cnt.toStr() + ")")
+        return 1
+    }
+    let svcs2 = httpCall(&n2Addr, "GET /services HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+    if strings.indexOf(&svcs2, "svc-p6", 0) < 0 {
+        eprintln("[gate47_probe] FAIL: Node 2 missing svc-p6 after snapshot catch-up")
+        return 1
+    }
+
+    // Verify zero Raft heartbeat disk writes by checking raftWrites didn't grow while idle
+    let wBefore = parseJsonInt(&httpBody(&(httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))), "raftWrites")
+    let _w2 = task.sleep(150)
+    let wAfter = parseJsonInt(&httpBody(&(httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))), "raftWrites")
+    if wAfter != wBefore {
+        eprintln("[gate47_probe] FAIL: Raft disk writes increased while idle (" + wBefore.toStr() + " -> " + wAfter.toStr() + ")")
+        return 1
+    }
+
+    println("GATE47_PROBE_PASS node2_snapshots=" + n2Snaps.toStr() + " idle_raft_writes=0 max_rss_kb=" + maxRss.toStr())
+    let _fl3 = io.flushStdout()
+
+    // Cleanly shut down remote nodes first, then local node
+    for pid in [1, 2, 0] {
+        let addr = cfg.peers[pid].ip + ":" + cfg.httpPort.toStr()
+        let _sd = httpCall(&addr, "POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    return 0
+}
+
+// ---- Main Entrypoint
+
+fn main() {
+    // Pin enclave to QOS_CRITICAL_SYS (0) or fallback QOS_LATENCY_SLA (1)
+    if cSyscall3(SYS_LEXELL_SET_ENCLAVE, 0, 0, 0) < 0 {
+        let _e1 = cSyscall3(SYS_LEXELL_SET_ENCLAVE, 1, 0, 0)
+    }
+
+    let rawArgs = os.arguments()
+    var confPath = "/mnt/etc/sysplex.conf"
+    var probeMode = false
+    var keygenDir = ""
+    var i = 0
+    while i < len(rawArgs) {
+        let a = &rawArgs[i]
+        if a == "--conf" && i + 1 < len(rawArgs) {
+            confPath = rawArgs[i + 1].clone()
+            i += 2
+        } else if a == "--probe" {
+            probeMode = true
+            i += 1
+        } else if a == "--keygen" && i + 1 < len(rawArgs) {
+            keygenDir = rawArgs[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if len(keygenDir) > 0 {
+        let krc = runKeygen(&keygenDir)
+        if krc != 0 { os.quit(krc) }
+        return
+    }
+
+    let cfgR = loadConf(&confPath)
+    if cfgR.isErr() { eprintln("lexplex: " + cfgR.unwrapErr()); os.quit(1) }
+    let cfg = cfgR.unwrap()
+
+    if probeMode {
+        let rc = runProbe(&cfg)
+        if rc != 0 { os.quit(rc) }
+        return
+    }
+
+    configureNic(&cfg.ip, &cfg.netmask, &cfg.gateway)
+
+    var peerPubs: [][]byte = []
+    for _ in 0..len(cfg.peers) { append(mut &peerPubs, []) }
+    for p in &cfg.peers {
+        if p.id >= 0 && p.id < len(peerPubs) { peerPubs[p.id] = cloneBytes(&p.pubBytes) }
+    }
+    let auth = raft.AuthConfig{
+        nodeId: cfg.nodeId,
+        clusterPub: cloneBytes(&cfg.clusterPub),
+        nodeSeed: cloneBytes(&cfg.nodeSeed),
+        nodePub: cloneBytes(&cfg.nodePub),
+        nodeCert: cloneBytes(&cfg.nodeCert),
+        peerPubs: peerPubs
+    }
+
+    let opts = raft.defaultOpts(2 * 1024 * 1024, 512 * 1024, 256 * 1024, 4096)
+    let host = raft.newStoreHost(raft.raftFsReal(&cfg.dbDir), opts)
+    let mbox = task.shared(Mailbox{cmds: [], wake: [], stop: false})
+    var pgList: []PeerGossip = []
+    var pBoxes: []task.Shared[PeerOutbox] = []
+    for _ in 0..len(cfg.peers) {
+        append(mut &pgList, PeerGossip{
+            alive: false, role: 0, term: 0, leaderId: -1, commitIdx: 0,
+            busyTicks: 0, idleWakeups: 0, wlmSlaDepth: 0, freeDmaSlots: 0, uptimeMs: 0, lastSeenMs: 0
+        })
+        append(mut &pBoxes, task.shared(PeerOutbox{gen: 0, connected: false, frames: [], wake: []}))
+    }
+    let gossip = task.shared(GossipState{
+        gossipCount: 0, peers: pgList, myRole: 0, myTerm: 0, myLeaderId: -1, myCommitIdx: 0, stop: false
+    })
+    let stopFlag = task.shared(StopBox{stop: false})
+
+    println("[lexplex node " + cfg.nodeId.toStr() + "] starting on " + cfg.ip + " raft=" + cfg.raftPort.toStr() + " gossip=" + cfg.gossipPort.toStr() + " http=" + cfg.httpPort.toStr())
+
+    task.scope(fn(s: mut &task.Scope) {
+        s.spawn(raft.runStoreHost, host.share())
+
+        var boxCopiesA: []task.Shared[PeerOutbox] = []
+        var boxCopiesB: []task.Shared[PeerOutbox] = []
+        var boxCopiesC: []task.Shared[PeerOutbox] = []
+        for b in &pBoxes {
+            append(mut &boxCopiesA, b.share())
+            append(mut &boxCopiesB, b.share())
+            append(mut &boxCopiesC, b.share())
+        }
+
+        s.spawn(raftActorLoop, ActorArg{
+            cfg: cfg.clone(), host: host.share(), mbox: mbox.share(), gossip: gossip.share(),
+            peerBoxes: boxCopiesA, stopFlag: stopFlag.share()
+        })
+        s.spawn(peerListenTask, ListenArg{
+            port: cfg.raftPort, auth: auth.clone(), boxes: boxCopiesB, mbox: mbox.share(), stopFlag: stopFlag.share()
+        })
+
+        for p in &cfg.peers {
+            if cfg.nodeId < p.id {
+                s.spawn(peerDialTask, DialArg{
+                    peerId: p.id, peerAddr: p.ip + ":" + cfg.raftPort.toStr(),
+                    auth: auth.clone(), box: pBoxes[p.id].share(), mbox: mbox.share(), stopFlag: stopFlag.share()
+                })
+            }
+        }
+
+        s.spawn(gossipTask, GossipArg{
+            nodeId: cfg.nodeId, nPeers: len(cfg.peers), gossipPort: cfg.gossipPort,
+            bcastIp: cfg.bcast.clone(), gossip: gossip.share(), stopFlag: stopFlag.share()
+        })
+        s.spawn(httpListenTask, HttpListenArg{
+            port: cfg.httpPort, mbox: mbox.share(), gossip: gossip.share(),
+            stopFlag: stopFlag.share(), peerBoxes: boxCopiesC
+        })
+
+        // Wait until shutdown requested
+        while !isStopping(&stopFlag) {
+            let _sl = task.sleep(50)
+        }
+        host.stop()
+    })
+    println("[lexplex node " + cfg.nodeId.toStr() + "] clean shutdown")
+    let _fls = io.flushStdout()
+    let _ex = cSyscall3(231, 0, 0, 0)
+}
