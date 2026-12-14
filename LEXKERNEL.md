@@ -144,7 +144,7 @@ Measured on identical QEMU/KVM virtual machines at **fixed 3.8 GHz (`cpu-boost o
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
-  <img alt="Head-to-head KVM benchmark chart at fixed 3.8 GHz comparing LexKernel vs Linux 7.3.6 on cross-core IPC latency (up to 5.2x tighter P99), verified disk-to-CRC-to-TCP serving (22% faster P50 with 0 I/O syscalls), and saturated disk SLA P99 latency" src="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
+  <img alt="Head-to-head KVM benchmark chart at fixed 3.8 GHz comparing LexKernel vs Linux 7.3.6 on cross-core IPC latency (12.2x to 37.5x tighter P99), verified disk-to-CRC-to-TCP serving (45% faster P50 with 0 I/O syscalls), and saturated disk SLA P99 latency" src="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
 </picture>
 
 ---
