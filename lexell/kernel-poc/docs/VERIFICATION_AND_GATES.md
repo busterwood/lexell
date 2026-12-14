@@ -6,11 +6,11 @@ Every build and test run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` co
 
 ---
 
-## Live KVM Verification Matrix (Gates 0–46)
+## Live KVM Verification Matrix (Gates 0–50)
 
 | Area | Live KVM Proof & Exact Measurements |
 |---|---|
-| **Compile-time & binary invariants** | `0` atomic `LOCK` instructions, `0` kernel `XMM/YMM/ZMM` instructions, `0` raw function pointers in `CoreLocal`/VFS state, **`270` kernel `_Static_assert`s** (`verify_abi.py`), `CoreLocal = 190,824 <= 196,608`, `BootInfo = 256`, static acyclic `< 12 KiB` stack depth proof (post-`-O`), **`29,600` Ring-0 LOC** (`< 30,000` ceiling, including `+850`-LOC `LexLPAR` hypervisor), `0` leaked physical frames across all 47 gates |
+| **Compile-time & binary invariants** | `0` atomic `LOCK` instructions, `0` kernel `XMM/YMM/ZMM` instructions, `0` raw function pointers in `CoreLocal`/VFS state, **`270` kernel `_Static_assert`s** (`verify_abi.py`), `CoreLocal = 191,560 <= 196,608`, `BootInfo = 256`, static acyclic `< 12 KiB` stack depth proof (post-`-O`), **`29,935` Ring-0 LOC** (`< 30,000` ceiling, including `+850`-LOC `LexLPAR` hypervisor + `LexWire` VIP routing), `0` leaked physical frames across all 51 gates |
 | **FRR + `inCommitSection` commit fence** | **Gates 15 & 33:** Pre-commit Ring-0 bounds traps & `panic()` capture a binary `FfdcRecord` into `/proc/ffdc`, kill only the faulting task (`SIGABRT`, pipe EOF, `live_pages == 22`), and keep surviving tasks running; mid-commit traps (`CoreLocal.inCommitSection == 1`, offset `+149`) flush FFDC and cleanly fence the core (`[FFDC TAINTED]`) without resuming userspace |
 | **Zero-GCC native kernel build (`-O`)** | Full kernel compiled directly from Lexell to optimized x86-64 ELF64 (`lxlc --kernel --emit-obj -O` + pure-GPR hardware `crc32q`) in **~0.2 s** |
 | **In-guest self-compile & live self-hot-swap** | **Gate 23:** Inside LexellKernel, `/bin/lxlc` (**198 ms**) + `as` (**14 ms**) + `ld` (**12 ms**) + live `SYS_LEXELL_KEXEC_CORE` (**1 ms**) upgrades `0.1.0-shared-nothing` → `0.3.0-self-compiled-in-guest` with **0 reboot** |
@@ -30,7 +30,11 @@ Every build and test run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` co
 | **High-FD Scaling, `epoll` & `64 KiB` Sliding-Window TCP (H1B)** | **Gate 43:** Verifies `200` open FDs (`max_fd=203`) via lazy overflow FD frame, `150` live `epoll` watches, `24` concurrent sockets, and `256 KiB` bi-directional SHA-256 + CRC32C verified sliding-window TCP transfer in **`4 ms` (~128 MiB/s)** with `live_pages == 58` |
 | **Enterprise Cloud Guest: `pvclock`, MQ Net, `virtio-rng`, `config-2` & ACPI Powerdown (C1)** | **Gate 44:** Verifies `CPUID 0x40000000` (`hv=kvm`), drift-free KVM `pvclock` (`CLOCK_MONOTONIC` + `CLOCK_REALTIME`), 2-pair multi-queue `virtio-net` (`net_mq_pairs=2`), `virtio-rng` (`virtio_rng=1`), **`0.62 ms`** zero-Python OpenStack `config-2` ISO provisioning from `/dev/vdb`, and graceful QEMU `system_powerdown` → `SIGTERM` → `lexfsd` flush → ACPI `S5` power-off (`QEMU rc=0`, `e2fsck -fn` clean) |
 | **Pseudo-Terminals (`/dev/ptmx`) & Ring-3 Graphical Task Manager (`lextaskman`, G2)** | **Gate 45:** Verifies 16-slot lazy-frame `/dev/ptmx` + `/dev/pts/N` (`TIOCGPTN`, `TIOCSPTLCK`, `TIOCSWINSZ` → `SIGWINCH`, `Ctrl+C` → `SIGINT`, `Ctrl+D` → `EOF`) and double-buffered Ring-3 `lextaskman` on `1280×800×32` WC `/dev/fb0` (`2.73 ms` full frame, `2.17 ms` dirty-row frame, `931,620` rendered UI pixels verified by readback, `live_pages == 22`, `e2fsck -fn` clean) |
-| **`LexLPAR` Hardware Hypervisor: Nested AMD-V `SVM`, 4-Level `NPT`/`EPT`, Ring-3 `lexvmm` & `HiperSockets` (V1)** | **Gate 46:** Under live nested KVM (`-cpu host,+svm`), boots a real 64-bit guest micro-kernel via single-stack `VMRUN`/`#VMEXIT` (`122` VM-exits), emulates guest COM1 (`LEXLPAR_GUEST_HELLO`) 100% in Ring-3 `lexvmm`, executes **100 zero-copy `HiperSockets` `vmmcall` round-trips at `9–13 µs` P50**, traps out-of-bounds GPA `0x20000000` via 4-level hardware `NPT` (`EXIT_NPF`), and verifies `SIGKILL` of `lexvmm` auto-reclaims all hypervisor frames (`live_pages == 22`) |
+| **`LexLPAR` Hardware Hypervisor: Nested AMD-V `SVM`, 4-Level `NPT`/`EPT`, Ring-3 `lexvmm` & `HiperSockets` (V1)** | **Gate 46:** Under live nested KVM (`-cpu host,+svm`), boots a real 64-bit guest micro-kernel via single-stack `VMRUN`/`#VMEXIT` (`122` VM-exits), emulates guest COM1 (`LEXLPAR_GUEST_HELLO`) 100% in Ring-3 `lexvmm`, executes **100 zero-copy `HiperSockets` `vmmcall` round-trips at `8–13 µs` P50**, traps out-of-bounds GPA `0x20000000` via 4-level hardware `NPT` (`EXIT_NPF`), and verifies `SIGKILL` of `lexvmm` auto-reclaims all hypervisor frames (`live_pages == 22`) |
+| **`LexSysplex` S1: 3-Node `lexdb_store` Raft, Ed25519 Auth & 10 ms `WLM` Gossip** | **Gate 47:** `1,000`-run `SimNet` + `Fs.Sim` crash/partition/torn-sector fuzz test (`0` split-brain, `0` B+tree CRC errors, `1,798` CoW snapshots); 3 live 2-core KVM VMs (`10.42.0.11..13`) elect leader in **`7–8 ms`** (`< 100 ms`), `0` idle Raft writes, live L2 partition/heal + CoW snapshot sync, `lexplex` max RSS **`652 KiB`**, `live_pages=[60, 60, 60]`, `e2fsck -fn` clean on all 3 disks |
+| **`LexSysplex` S2: `LexCAS` Deduplication, Ring-0 `VipRoutePage`, 16B `LexWire` (`MSS=1360`) & `memLimitPages`** | **Gate 48:** `lexpack.py` 64 KiB SHA-256 chunk dedup; **`5–7 ms`** live cross-node deploy + eager pin + fenced spawn; `224/224` valid `LexWire` UDP-9445 frames (`MSS <= 1360`, `qos=1` TOS `0xB8` propagated under `QOS_BATCH_BG` saturation); `memLimitPages` enforces `ENOMEM`; stale `gen=1` rejected via `LEXWIRE_STALE_ROUTE` (`0` bytes leaked); `live_pages=[60, 60, 60]`, `e2fsck -fn` clean |
+| **`LexSysplex` S3: `lxlc --deterministic`, Partition Policies & Hard `kill -9` NonStop Failover** | **Gate 49:** `lxlc --deterministic` compiles `det_ledger_actor.lxl` cleanly (`seed_check.py` fixed point) & rejects 7 nondeterministic negative cases; `PartitionPolicy.Survive` keeps stateless workers alive across L2 partition; after **`kill -9`** on Node 1's entire QEMU VM, quorum honors `271 ms` lease guard band, promotes Node 2 hot standby (`gen=2`) in **`2–4 ms`** (`< 10 ms`), and routes via **Sysplex Distributor** with **`0` lost acknowledged transactions** (`25/25`, balance `210 → 325`) |
+| **`LexSysplex` S4: Ed25519-Signed Fleet Canary Hot-Swap, `FFDC` Auto-Rollback, `/metrics` & RFC 5424 Syslog** | **Gate 50:** `/run/secrets` pinned strictly in `tmpfs` (`0` secrets on `ext4`); tampered signature rejected (`403`); signed `kernel_v2.elf` rolls across all 3 VMs in **`~1.7 ms`** with **`60/60` zero-drop live requests** (`0` PID changes); faulty `kernel_bad.elf` triggers `FFDC` delta `1` on Canary Node 1 → **automatic `1.6 ms` rollback** to `v2` & rollout abort (Nodes 0 & 2 untouched); Prometheus `/metrics` & 4 UDP-5140 RFC 5424 Syslog datagrams verified live |
 
 ---
 
@@ -43,8 +47,11 @@ python3 lexell/kernel-poc/tests/verify_abi.py
 # 2. Run host-side kernel subsystem unit tests + Ring-3 lexfsd build check
 python3 lexell/kernel-poc/tests/test_kernel_subsystems.py
 
-# 3. Run all 47 live QEMU/KVM end-to-end gates (Gates 0–46)
+# 3. Run all 47 single-node live QEMU/KVM end-to-end gates (Gates 0–46)
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+
+# 4. Run all 4 LexSysplex 3-VM live KVM cluster gates + 1,000-run Raft fuzz test (Gates 47–50)
+python3 lexell/kernel-poc/tests/test_sysplex_3node.py
 
 # 4. Run head-to-head LexKernel vs. Linux 7.3.6 KVM benchmarks (all 8 suites, fixed 3.8 GHz)
 python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
