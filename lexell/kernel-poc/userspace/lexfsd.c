@@ -2110,7 +2110,10 @@ static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst) {
     if (rc != 0) return rc;
     const uint8_t *ip = blk_get_ro(iblk);
     if (!ip) return -EIO;
-    const uint8_t *inop = ip + ioff;
+    uint8_t ino_snap[256];
+    size_t icopy = G.inode_size <= sizeof(ino_snap) ? (size_t)G.inode_size : sizeof(ino_snap);
+    memcpy(ino_snap, ip + ioff, icopy);
+    const uint8_t *inop = ino_snap;
     if ((get16(inop, 0) & EXT2_S_IFMT) == EXT2_S_IFDIR) return -EISDIR;
     uint64_t fsz = inode_get_size(inop);
     if (off >= fsz) return 0;
@@ -2433,7 +2436,10 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         if (rc != 0) { hdr->resp_status = rc; return; }
         const uint8_t *ip = blk_get_ro(iblk);
         if (!ip) { hdr->resp_status = -EIO; return; }
-        const uint8_t *dino = ip + ioff;
+        uint8_t dino_snap[256];
+        size_t icopy = G.inode_size <= sizeof(dino_snap) ? (size_t)G.inode_size : sizeof(dino_snap);
+        memcpy(dino_snap, ip + ioff, icopy);
+        const uint8_t *dino = dino_snap;
         if ((get16(dino, 0) & EXT2_S_IFMT) != EXT2_S_IFDIR) { hdr->resp_status = -ENOTDIR; return; }
         uint64_t dsize = inode_get_size(dino);
         uint64_t cursor = hdr->offset;

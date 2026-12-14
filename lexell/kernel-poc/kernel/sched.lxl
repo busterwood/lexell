@@ -21,6 +21,8 @@ import "./vfio"
 import "./proc"
 import "./pty"
 import "./lpar"
+import "./timerfd"
+import "./memfd"
 
 fn kernelRelease(): &str {
     return "0.1.0-shared-nothing"
@@ -121,17 +123,13 @@ pub fn pumpLexFsQueue(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
 
 pub fn submitLexFsReq(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
-    pm: arch.PhysMapper, idx: int, reqIn: lexfs.LexFsReq
+    pm: arch.PhysMapper, idx: int, reqIn: &lexfs.LexFsReq
 ): never {
     if core.lexfs.mounted == 0 && core.lexfs.starting == 0 {
         core.tcbs[idx].regs.rax = if core.lexfs.wasMounted != 0 { ~u64(4) } else { ~u64(1) }
         proc.resumeActiveSlot(core, idx)
     }
-    var req = reqIn
-    req.used = true
-    req.tcbIdx = byte(idx)
-    req.clientGen = core.tcbs[idx].generation
-    if !core.lexfs.enqueueWaiter(req) {
+    if !core.lexfs.enqueueWaiterRef(reqIn, byte(idx), core.tcbs[idx].generation) {
         core.tcbs[idx].regs.rax = ~u64(10)
         proc.resumeActiveSlot(core, idx)
     }
@@ -154,7 +152,7 @@ pub fn submitLexFsRead(
     req.ino = u32(fe.targetIdx); req.fd = u16(fd)
     req.updateOff = if updateOff { 1 } else { 0 }
     req.offset = startOff; req.length = count; req.userVa = userVa
-    submitLexFsReq(core, txPeer, rxPeer, pm, idx, req)
+    submitLexFsReq(core, txPeer, rxPeer, pm, idx, &req)
 }
 
 pub fn submitLexFsWrite(
@@ -169,7 +167,7 @@ pub fn submitLexFsWrite(
     req.updateOff = if updateOff { 1 } else { 0 }
     req.flags = if updateOff && (fe.flags & tcb.FD_FLAG_APPEND) != 0 { 1 } else { 0 }
     req.offset = startOff; req.length = count; req.userVa = userVa
-    submitLexFsReq(core, txPeer, rxPeer, pm, idx, req)
+    submitLexFsReq(core, txPeer, rxPeer, pm, idx, &req)
 }
 
 pub fn finishSyscallOption(
@@ -351,6 +349,16 @@ pub fn submitPosixBlkIo(
         }
         proc.resumeActiveSlot(core, idx)
     }
+    if fe.kind == tcb.FD_MEMFD {
+        if isWrite {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbs[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            core.tcbs[idx].regs.rax = memfd.writeFd(core, pm, idx, int(fe.targetIdx), offset, bufVa, count)
+        } else {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbs[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            core.tcbs[idx].regs.rax = memfd.readFd(core, pm, idx, int(fe.targetIdx), offset, bufVa, count)
+        }
+        proc.resumeActiveSlot(core, idx)
+    }
     if fe.kind == tcb.FD_LEXFS_FILE {
         if isWrite {
             if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbs[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
@@ -426,6 +434,21 @@ pub fn submitPosixBlkIo(
     }
 }
 
+fn readDevZero(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, userVa: u64, count: u64): u64 {
+    var zeros: [512]byte = [0; 512]
+    var done: u64 = 0
+    while done < count {
+        let rem  = count - done
+        let step = if rem > 512 { 512 } else { int(rem) }
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done, &zeros[0..step]) {
+            if done > 0 { return done }
+            return ~u64(13)
+        }
+        done += u64(step)
+    }
+    return done
+}
+
 pub fn readFromFd(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -485,6 +508,20 @@ pub fn readFromFd(
         return 8
     }
 
+    if fe.kind == tcb.FD_TIMERFD {
+        if !canPark { return 0 }
+        match timerfd.readFd(core, pm, idx, fe, userVa, count) {
+            Some(r) { return r }
+            None    { scheduleNext(core, txPeer, rxPeer) }
+        }
+    }
+
+    if fe.kind == tcb.FD_MEMFD {
+        let got = memfd.readFd(core, pm, idx, int(fe.targetIdx), u64(fe.offset), userVa, count)
+        if got < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + got)) }
+        return got
+    }
+
     if fe.kind == tcb.FD_SIGNALFD {
         if count < 128 { return ~u64(21) }
         let hit = core.tcbs[idx].sigPending & u64(fe.offset)
@@ -511,18 +548,7 @@ pub fn readFromFd(
     if fe.kind == tcb.FD_DEV_NULL { return 0 }
 
     if fe.kind == tcb.FD_DEV_ZERO {
-        var zeros: [512]byte = [0; 512]
-        var done: u64 = 0
-        while done < count {
-            let rem  = count - done
-            let step = if rem > 512 { 512 } else { int(rem) }
-            if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done, &zeros[0..step]) {
-                if done > 0 { return done }
-                return ~u64(13)
-            }
-            done += u64(step)
-        }
-        return done
+        return readDevZero(core, pm, cr3, userVa, count)
     }
 
     if fe.kind == tcb.FD_DEV_URANDOM {
@@ -574,6 +600,12 @@ pub fn readFromFd(
         let res = fdops.vfsReadToUser(core, pm, cr3, int(fe.targetIdx), fe.offset, userVa, count, mut &newOff)
         fdops.setFdOffset(core, pm, idx, int(fd), newOff)
         return res
+    }
+
+    if fe.kind == tcb.FD_MEMFD {
+        let got = memfd.readFd(core, pm, idx, int(fe.targetIdx), u64(fe.offset), userVa, count)
+        if got < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + got)) }
+        return got
     }
 
     if fe.kind == tcb.FD_LEXFS_FILE {
@@ -733,6 +765,13 @@ pub fn writeToFd(
         let res = fdops.vfsWriteFromUser(core, pm, cr3, nodeIdx, startOff, userVa, count, mut &newOff)
         fdops.setFdOffset(core, pm, idx, int(fd), newOff)
         return res
+    }
+
+    if fe.kind == tcb.FD_MEMFD {
+        let startOff = if (fe.flags & tcb.FD_FLAG_APPEND) != 0 { memfd.sizeOf(core, pm, int(fe.targetIdx)) } else { u64(fe.offset) }
+        let wrote = memfd.writeFd(core, pm, idx, int(fe.targetIdx), startOff, userVa, count)
+        if wrote < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(startOff + wrote)) }
+        return wrote
     }
 
     if fe.kind == tcb.FD_LEXFS_FILE {
@@ -1046,6 +1085,8 @@ pub fn onUserFault(
         core.serial.writeU64(sig)
         core.serial.writeStr(" vec=")
         core.serial.writeU64(vec)
+        core.serial.writeStr(" err=")
+        core.serial.writeHex64(err)
         core.serial.writeStr(" rip=")
         core.serial.writeHex64(core.tcbs[idx].regs.rip)
         core.serial.writeStr(" cr2=")
@@ -1358,6 +1399,7 @@ pub fn sysBlkBatch(
 }
 
 fn wakeExpiredTimers(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, now: u64) {
+    timerfd.tickAll(core, arch.PhysMapper.new(core.hhdmBase), now)
     for i in 0..tcb.MAX_TCBS {
         match core.tcbs[i].cont {
             tcb.SyscallCont.SleepUntil(wakeTick) {

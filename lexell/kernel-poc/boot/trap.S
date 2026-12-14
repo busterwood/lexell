@@ -50,6 +50,8 @@
 .equ CL_FAST_CLK_VCPU_VA,    193064
 .equ CL_FAST_CLK_BOOT_NS,    193072
 .equ CL_FAST_CLK_LAST_NS,    193080
+.equ CL_SIG_FPU_HVA0,        194136
+.equ CL_SIG_FPU_HVA1,        194144
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -509,6 +511,50 @@ lxl_resume_tcb:
     mov qword ptr [rdi + CL_ACTIVE_FS], rax
     wrfsbase rax
 .Lsame_fs:
+
+    /* Save live FPU/XMM state into user rt_sigframe if a signal handler is being entered */
+    mov r8, qword ptr [rdi + CL_SIG_FPU_HVA0]
+    test r8, r8
+    jz .Lno_sig_fpu
+    mov qword ptr [rdi + CL_SIG_FPU_HVA0], 0
+    mov r9, qword ptr [rdi + CL_SIG_FPU_HVA1]
+    mov qword ptr [rdi + CL_SIG_FPU_HVA1], 0
+    mov rdx, qword ptr [rsi + TCB_FPU_PTR]
+    test rdx, rdx
+    jz .Lno_sig_fpu
+    fxsave64 [rdx]
+    cld
+    push rdi
+    push rsi
+    mov r10, r8
+    and r10, 0xfff
+    mov rcx, 4096
+    sub rcx, r10
+    cmp rcx, 512
+    jb .Lsig_fpu_split
+    mov rdi, r8
+    mov rsi, rdx
+    mov rcx, 64
+    rep movsq
+    jmp .Lsig_fpu_copied
+.Lsig_fpu_split:
+    mov r11, rcx
+    shr rcx, 3
+    mov rdi, r8
+    mov rsi, rdx
+    rep movsq
+    test r9, r9
+    jz .Lsig_fpu_copied
+    mov rcx, 512
+    sub rcx, r11
+    shr rcx, 3
+    mov rdi, r9
+    rep movsq
+.Lsig_fpu_copied:
+    pop rsi
+    pop rdi
+    mov qword ptr [rdi + CL_LAST_FPU_TCB], 0
+.Lno_sig_fpu:
 
     /* Lazy per-TCB FPU/SSE context save/restore (0 XMM registers touched) */
     cmp rsi, qword ptr [rdi + CL_LAST_FPU_TCB]

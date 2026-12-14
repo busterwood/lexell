@@ -245,6 +245,8 @@ ABI_SPECS = [
         "f_lparActiveCount": 193044,
         "f_lparPendingExit": 193046,
         "f_lparCurCos": 193047,
+        "f_sigFpuHva0": 194136,
+        "f_sigFpuHva1": 194144,
     }),
     ("PtySlot", "pty_PtySlot", None, 256, {}),
     ("LparRunState", "lpar_LparRunState", 184, None, {

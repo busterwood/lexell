@@ -28,6 +28,94 @@ import test_kvm_e2e as e2e  # noqa: E402
 
 GO_BIN = os.environ.get("GO") or "/usr/bin/go"
 
+GATE55_LAUNCHER_C = r"""
+#include <errno.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static char *const NODE_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/lib:/usr/lib",
+    "HOST=127.0.0.1",
+    "PORT=3000",
+    "TZ=UTC",
+    NULL
+};
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    struct stat st;
+    int mounted = 0;
+    for (int i = 0; i < 400; i++) {
+        if (stat("/mnt/lost+found", &st) == 0 &&
+            stat("/mnt/usr/bin/node", &st) == 0 &&
+            stat("/mnt/server.js", &st) == 0) {
+            mounted = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!mounted) {
+        fprintf(stderr, "[gate55] timeout waiting for /mnt/usr/bin/node and /mnt/server.js\n");
+        return 1;
+    }
+
+    if (rmdir("/usr") != 0 && errno != ENOENT) {
+        fprintf(stderr, "[gate55] rmdir /usr errno=%d\n", errno);
+    }
+    if (symlink("/mnt/usr", "/usr") != 0) {
+        fprintf(stderr, "[gate55] symlink /usr errno=%d\n", errno);
+        return 1;
+    }
+    if (rmdir("/lib") != 0 && errno != ENOENT) {
+        fprintf(stderr, "[gate55] rmdir /lib errno=%d\n", errno);
+    }
+    if (symlink("/mnt/usr/lib", "/lib") != 0) {
+        fprintf(stderr, "[gate55] symlink /lib errno=%d\n", errno);
+        return 1;
+    }
+    if (rmdir("/etc") != 0 && errno != ENOENT) {
+        fprintf(stderr, "[gate55] rmdir /etc errno=%d\n", errno);
+    }
+    if (symlink("/mnt/etc", "/etc") != 0) {
+        fprintf(stderr, "[gate55] symlink /etc errno=%d\n", errno);
+        return 1;
+    }
+    if (rmdir("/tmp") != 0 && errno != ENOENT) {
+        fprintf(stderr, "[gate55] rmdir /tmp errno=%d\n", errno);
+    }
+    if (symlink("/mnt/tmp", "/tmp") != 0) {
+        fprintf(stderr, "[gate55] symlink /tmp errno=%d\n", errno);
+        return 1;
+    }
+
+    printf("[gate55 @ core 0] launching unmodified /usr/bin/node /mnt/server.js\n");
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "[gate55] fork failed errno=%d\n", errno);
+        return 2;
+    }
+    if (pid == 0) {
+        char *const argv[] = { "/usr/bin/node", "/mnt/server.js", NULL };
+        execve("/usr/bin/node", argv, NODE_ENVP);
+        fprintf(stderr, "[gate55] execve /usr/bin/node failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    int wst = 0;
+    if (waitpid(pid, &wst, 0) != pid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate55] node exited abnormally: 0x%x\n", wst);
+        return 3;
+    }
+    printf("[gate55 @ core 0] ALL GATE 55 CHECKS PASSED!\n");
+    return 0;
+}
+"""
+
 GATE53_LAUNCHER_C = r"""
 #include <errno.h>
 #include <stdio.h>
@@ -737,9 +825,282 @@ def test_gate54_postgres18(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def _find_host_node() -> tuple[Path, str]:
+    node_path: Path | None = None
+    mise_bin = shutil.which("mise")
+    if mise_bin:
+        res = subprocess.run([mise_bin, "which", "node"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            cand = Path(res.stdout.strip()).resolve()
+            if cand.exists():
+                node_path = cand
+    if node_path is None:
+        which_node = shutil.which("node")
+        if which_node:
+            cand = Path(which_node).resolve()
+            if cand.exists():
+                node_path = cand
+    if node_path is None:
+        raise RuntimeError("Could not locate host node binary via 'mise which node' or 'shutil.which(\"node\")'")
+    ver = e2e.run_checked([str(node_path), "--version"]).stdout.strip()
+    if not ver.startswith("v26."):
+        raise RuntimeError(f"Expected Node.js v26.x, found {ver!r} at {node_path}")
+    return node_path, ver
+
+
+def _expected_sieve_checksum(n: int) -> tuple[int, int]:
+    is_prime = bytearray([1]) * (n + 1)
+    is_prime[0] = 0
+    is_prime[1] = 0
+    i = 2
+    while i * i <= n:
+        if is_prime[i]:
+            for j in range(i * i, n + 1, i):
+                is_prime[j] = 0
+        i += 1
+    primes = 0
+    checksum = 0
+    for p in range(2, n + 1):
+        if is_prime[p]:
+            primes += 1
+            checksum = (checksum * 131 + p) & 0xFFFFFFFF
+    return primes, checksum
+
+
+def test_gate55_nodejs26(tmpdir: Path, kbuild: Path) -> None:
+    node_bin, node_ver = _find_host_node()
+    print(f"[Gate 55] Booting real unmodified Node.js {node_ver} (V8 JIT + libuv + http + crypto + fs.promises) on Ring-3 ext4...")
+    g55_dir = tmpdir / "gate55_nodejs26"
+    iso_root = g55_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    ext4_root = g55_dir / "ext4_root"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    ext4_root.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    host_libs = e2e.collect_host_ldd_libs([node_bin])
+    print(
+        f"  [Gate 55] Packaging {node_bin.name} ({node_bin.stat().st_size // (1024 * 1024)} MiB) "
+        f"+ {len(host_libs)} shared libs + server.js onto 256 MiB ext4"
+    )
+
+    (ext4_root / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+    (ext4_root / "usr" / "lib").mkdir(parents=True, exist_ok=True)
+    (ext4_root / "lib64").mkdir(parents=True, exist_ok=True)
+    (ext4_root / "etc").mkdir(parents=True, exist_ok=True)
+    (ext4_root / "tmp").mkdir(parents=True, exist_ok=True)
+    os.chmod(ext4_root / "tmp", 0o1777)
+
+    dst_node = ext4_root / "usr" / "bin" / "node"
+    shutil.copy2(node_bin, dst_node)
+    os.chmod(dst_node, 0o755)
+
+    ld_linux_real: Path | None = None
+    for arcname, real_path in sorted(host_libs.items()):
+        if arcname.endswith("ld-linux-x86-64.so.2"):
+            ld_linux_real = real_path
+            dst = ext4_root / "usr" / "lib" / "ld-linux-x86-64.so.2"
+        else:
+            dst = ext4_root / arcname
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_path, dst)
+        os.chmod(dst, 0o755)
+    assert ld_linux_real is not None
+    os.symlink("../usr/lib/ld-linux-x86-64.so.2", ext4_root / "lib64" / "ld-linux-x86-64.so.2")
+
+    (ext4_root / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/sh\n")
+    (ext4_root / "etc" / "group").write_text("root:x:0:\n")
+    (ext4_root / "etc" / "hosts").write_text("127.0.0.1 localhost\n")
+
+    server_js_src = e2e.KERNEL_POC / "apps" / "node_server" / "server.js"
+    dst_js = ext4_root / "server.js"
+    shutil.copy2(server_js_src, dst_js)
+    os.chmod(dst_js, 0o644)
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "lib64/ld-linux-x86-64.so.2", ld_linux_real.read_bytes(), 0o755)
+
+    launcher_c = g55_dir / "gate55_launcher.c"
+    launcher_c.write_text(GATE55_LAUNCHER_C)
+    launcher_elf = boot_dir / "gate55_launcher.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(launcher_c), "-o", str(launcher_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/gate55_launcher.elf\n"
+        "    module_cmdline: gate55_launcher\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g55_dir / "ext4_256m.img"
+    with open(ext4_img, "wb") as f:
+        f.truncate(256 * 1024 * 1024)
+    e2e.run_checked([
+        "mke2fs", "-q", "-t", "ext4", "-b", "4096", "-N", "32768",
+        "-F", "-L", "gate55", "-d", str(ext4_root), str(ext4_img),
+    ])
+
+    iso_path = g55_dir / "kernel.iso"
+    e2e.build_limine_iso(iso_root, iso_path)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        http_port = probe.getsockname()[1]
+
+    cmd = [
+        e2e.QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "1536M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={ext4_img},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{http_port}-:3000",
+        "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines: list[str] = []
+    server_ready = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.replace("\r", "")
+            log_lines.append(clean)
+            if "[node_server] listening on" in clean:
+                server_ready.set()
+
+    reader_thr = threading.Thread(target=reader, daemon=True)
+    reader_thr.start()
+
+    try:
+        if not server_ready.wait(timeout=60.0):
+            raise RuntimeError("Gate 55 timed out waiting for node_server listening banner\n" + "".join(log_lines))
+
+        base_url = f"http://127.0.0.1:{http_port}"
+
+        st, health = _http_request(f"{base_url}/health", timeout=20.0)
+        if (
+            st != 200
+            or health.get("status") != "ok"
+            or health.get("node_version") != node_ver
+            or health.get("arch") != "x64"
+            or int(health.get("totalmem", 0)) <= 0
+            or int(health.get("cpus", 0)) < 1
+        ):
+            raise RuntimeError(f"Gate 55 /health mismatch: status={st} body={health!r}")
+        print(f"  [Gate 55A] GET /health -> 200 {health}")
+
+        exp_primes, exp_checksum = _expected_sieve_checksum(5000)
+        def run_jit(req_i: int) -> dict:
+            jst, jbody = _http_request(f"{base_url}/jit?n=5000", timeout=20.0)
+            if (
+                jst != 200
+                or jbody.get("n") != 5000
+                or jbody.get("primes") != exp_primes
+                or jbody.get("checksum") != exp_checksum
+            ):
+                raise RuntimeError(f"Gate 55 /jit[{req_i}] mismatch: status={jst} body={jbody!r}")
+            return jbody
+
+        # Exercise sequential + parallel V8 JIT invocations
+        jit_first = run_jit(0)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jit_rest = list(pool.map(run_jit, range(1, 9)))
+        print(f"  [Gate 55B] 9x GET /jit?n=5000 -> 200 primes={jit_first['primes']} checksum={jit_rest[-1]['checksum']}")
+
+        payload = (b"lexell-node26-v8-libuv-fspromises-sha256-payload-0123456789abcdef-" * 96)
+        exp_sha = hashlib.sha256(payload).hexdigest()
+        hst, hbody = _http_request(f"{base_url}/hash", data=payload, method="POST", timeout=20.0)
+        if hst != 200 or hbody.get("len") != len(payload) or hbody.get("sha256") != exp_sha:
+            raise RuntimeError(f"Gate 55 /hash mismatch: status={hst} body={hbody!r} expected_sha={exp_sha}")
+        print(f"  [Gate 55C] POST /hash ({len(payload)}B via fs.promises + sha256) -> 200 len={hbody['len']} sha256={hbody['sha256'][:16]}...")
+
+        sst, sbody = _http_request(f"{base_url}/shutdown", data=b"", method="POST", timeout=20.0)
+        if sst != 200 or sbody.get("status") != "shutting_down":
+            raise RuntimeError(f"Gate 55 /shutdown mismatch: status={sst} body={sbody!r}")
+        print(f"  [Gate 55D] POST /shutdown -> 200 {sbody}")
+
+        rc = proc.wait(timeout=20)
+        reader_thr.join(timeout=5.0)
+    except Exception as exc:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        reader_thr.join(timeout=2.0)
+        raise RuntimeError(f"Gate 55 failed: {exc}\n--- serial log ---\n{''.join(log_lines)}") from exc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            reader_thr.join(timeout=2.0)
+
+    elapsed_s = time.monotonic() - t_start
+    log = "".join(log_lines)
+    if rc != 33:
+        raise RuntimeError(f"Gate 55 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[node_server] listening on",
+        "[node_server] shutdown complete",
+        "[gate55 @ core 0] ALL GATE 55 CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 55 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 55 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 58:
+        raise RuntimeError(f"Gate 55 leaked physical frames! Expected live_pages == 58 (virtio-net zero-leak baseline), got {live_pages}\n{log}")
+
+    fsck_res = e2e.run_checked(["e2fsck", "-fn", str(ext4_img)])
+    print(f"  [Gate 55 e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+    print(
+        f"  PASS Gate 55 (Node.js {node_ver} V8 JIT + libuv + http + crypto + fs.promises on Ring-3 ext4): "
+        f"QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 58 virtio-net baseline), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 GATES = {
     53: test_gate53_go_http_server,
     54: test_gate54_postgres18,
+    55: test_gate55_nodejs26,
 }
 
 
