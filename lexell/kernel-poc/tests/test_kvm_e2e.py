@@ -5135,6 +5135,89 @@ def test_gate40_lexdb_and_httpd(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate41_ring3_fs_cache_and_share_ro(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 41] Running Ring-3 Clock-LRU FS Cache, Batched DMA, SHARE_RO mmap & SIGKILL E2E...")
+    g41_dir = tmpdir / "gate41_fs_cache"
+    boot_dir = g41_dir / "iso_root" / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    lexfsd_elf = kbuild / "iso_root" / "boot" / "lexfsd.elf"
+    test_elf = boot_dir / "fs_cache_test.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "fs_cache_test.c"),
+        "-o", str(test_elf),
+    ])
+
+    initrd_tar = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_tar, "w") as tf:
+        add_tar_bytes(tf, "sbin/lexfsd", lexfsd_elf.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/fs_cache_test.elf\n"
+        "    module_cmdline: fs_cache_test\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+    iso_path = g41_dir / "gate41.iso"
+    build_limine_iso(g41_dir / "iso_root", iso_path)
+
+    ext4_img = g41_dir / "ext4_cache.img"
+    ext4_img.write_bytes(b"\0" * (16 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "g41cache", str(ext4_img)])
+    payload_src = g41_dir / "payload.bin"
+    payload_bytes = bytes(((i * 131 + (i >> 8)) & 0xff) for i in range(256 * 1024))
+    payload_src.write_bytes(payload_bytes)
+    run_checked(["debugfs", "-w", "-R", f"write {payload_src} /payload.bin", str(ext4_img)])
+
+    t0 = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext4_img, timeout=120)
+    elapsed_s = time.monotonic() - t0
+    if rc != 33:
+        raise RuntimeError(f"Gate 41 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[fs_cache_test @ core 0] TEST1_CACHE_HIT_PASS",
+        "[fs_cache_test @ core 0] TEST2_SHARE_RO_SIGSEGV_PASS",
+        "[fs_cache_test @ core 0] TEST3_SIGKILL_DURABILITY_PASS",
+        "[fs_cache_test @ core 0] ALL GATE 41 CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 41 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 41 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 41 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext4_img)])
+    after_res = run_checked(["debugfs", "-R", "cat /after_cache.txt", str(ext4_img)])
+    if after_res.stdout != "GATE41_SIGKILL_DURABLE_OK\n":
+        raise RuntimeError(f"Gate 41 /after_cache.txt mismatch: {after_res.stdout!r}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [Gate 41 e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+    print(
+        f"  PASS Gate 41 (Ring-3 Clock-LRU + SHARE_RO mmap + SIGKILL Durability): QEMU exit=33, "
+        f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 22), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -5177,11 +5260,12 @@ def main() -> int:
         test_gate38_procfs_and_htop(tmpdir, kbuild)
         test_gate39_tickless_idle(tmpdir, kbuild)
         test_gate40_lexdb_and_httpd(tmpdir, kbuild)
+        test_gate41_ring3_fs_cache_and_share_ro(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-40) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-41) PASSED!")
     return 0
 
 

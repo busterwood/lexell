@@ -207,6 +207,7 @@ ABI_SPECS = [
         "f_mwaitAddr": 288,
         "f_mwaitHint": 296,
         "f_mwaitExpected": 300,
+        "f_armedDeadlineTsc": 304,
     }),
     ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
         "f_sqTail": 0,
@@ -271,7 +272,7 @@ ABI_SPECS = [
         "f_lastFaultReason": 30,
         "f_iommuEnabled": 31,
     }),
-    ("LexFsShmHdr", "lexfs_LexFsShmHdr", 608, None, {
+    ("LexFsShmHdr", "lexfs_LexFsShmHdr", 640, None, {
         "f_magic": 0,
         "f_version": 4,
         "f_reqSeq": 8,
@@ -293,6 +294,10 @@ ABI_SPECS = [
         "f_respNextCursor": 88,
         "f_path": 96,
         "f_path2": 352,
+        "f_cacheBytes": 608,
+        "f_cacheHits": 616,
+        "f_cacheMisses": 624,
+        "f_pinnedRoPages": 632,
     }),
 ]
 
@@ -322,7 +327,7 @@ def verify_assembly_constants() -> None:
         "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
         "CL_NVME_IRQS": 240, "CL_VFIO_IRQ_PENDING": 254, "CL_VFIO_IRQS": 264,
         "CL_LAST_TSC": 272, "CL_NEXT_QUANTUM_TSC": 280, "CL_MWAIT_ADDR": 288,
-        "CL_MWAIT_HINT": 296, "CL_MWAIT_EXPECTED": 300,
+        "CL_MWAIT_HINT": 296, "CL_MWAIT_EXPECTED": 300, "CL_ARMED_DEADLINE_TSC": 304,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,

@@ -128,6 +128,7 @@ const SYS_PRCTL: u64           = 157
 const SYS_ARCH_PRCTL: u64      = 158
 const SYS_REBOOT: u64          = 169
 const SYS_GETTID: u64          = 186
+const SYS_LEXELL_BLK_BATCH: u64 = 467
 
 const LINUX_REBOOT_MAGIC1: u64        = 0xfee1_dead
 const LINUX_REBOOT_CMD_RESTART: u64   = 0x0123_4567
@@ -191,6 +192,7 @@ const SYS_LEXELL_TEST_SOFT_TRAP: u64 = 459
 const ARCH_SET_FS: u64         = 0x1002
 const PROT_WRITE: u64          = 2
 const PROT_EXEC: u64           = 4
+const MAP_PRIVATE: u64         = 0x02
 const MAP_FIXED: u64           = 0x10
 const MAP_ANONYMOUS: u64       = 0x20
 const MREMAP_MAYMOVE: u64      = 1
@@ -447,6 +449,77 @@ fn completeOrAdvanceLexFsClient(core: mut &tcb.CoreLocal, txPeer: mut &ring.Spsc
         }
         updateLexFsFdOff(core, cIdx)
         proc.finishLexFsClient(core, cIdx, core.lexfs.active.done)
+        return
+    }
+    if kind == lexfs.REQ_MMAP_SHARE_RO {
+        if respStatus < 0 {
+            var undoVa = core.lexfs.active.userVa
+            let undoEnd = undoVa + core.lexfs.active.done
+            while undoVa < undoEnd {
+                let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, undoVa)
+                undoVa += pmm.PAGE_SIZE
+            }
+            if core.tcbs[cIdx].mmapNext == core.lexfs.active.userVa + core.lexfs.active.arg0 {
+                core.tcbs[cIdx].mmapNext = core.lexfs.active.userVa
+            }
+            proc.finishLexFsClient(core, cIdx, statusToU64(respStatus))
+            return
+        }
+        let numPages = respDataLen >> 3
+        let sIdx = int(core.lexfs.serverTcbIdx) & tcb.TCB_MASK
+        let serverCr3 = core.tcbs[sIdx].regs.cr3
+        let pteFlags = core.lexfs.active.arg1
+        let vaArr = pm.sliceMut[u64](core.lexfs.shmPhys[1], 512)
+        var mapOk = true
+        var mapped: u64 = 0
+        for p in 0..numPages {
+            let srvVa = vaArr[p]
+            let dstVa = core.lexfs.active.userVa + core.lexfs.active.done + u64(p) * pmm.PAGE_SIZE
+            if srvVa != 0 {
+                let _ = vm.resolveCowPage(mut &core.pool, pm, serverCr3, srvVa)
+                match vm.lookupUserPte(pm, serverCr3, srvVa) {
+                    Some(sPte) {
+                        if (sPte & vm.PTE_MMIO) != 0 { mapOk = false; break }
+                        let phys = sPte & vm.PTE_ADDR_MASK
+                        core.pool.incRef(pm, phys)
+                        match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, phys, pteFlags) {
+                            Ok(_) { mapped += pmm.PAGE_SIZE }
+                            Err(_) { core.pool.freeFrame(pm, phys); mapOk = false; break }
+                        }
+                    }
+                    None { mapOk = false; break }
+                }
+            } else {
+                match core.pool.allocZeroed(pm) {
+                    Some(newFrame) {
+                        match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, newFrame, pteFlags) {
+                            Ok(_) { mapped += pmm.PAGE_SIZE }
+                            Err(_) { core.pool.freeFrame(pm, newFrame); mapOk = false; break }
+                        }
+                    }
+                    None { mapOk = false; break }
+                }
+            }
+        }
+        if !mapOk {
+            var undoVa = core.lexfs.active.userVa
+            let undoEnd = core.lexfs.active.userVa + core.lexfs.active.done + mapped
+            while undoVa < undoEnd {
+                let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, undoVa)
+                undoVa += pmm.PAGE_SIZE
+            }
+            if core.tcbs[cIdx].mmapNext == core.lexfs.active.userVa + core.lexfs.active.arg0 {
+                core.tcbs[cIdx].mmapNext = core.lexfs.active.userVa
+            }
+            proc.finishLexFsClient(core, cIdx, ~u64(11))
+            return
+        }
+        core.lexfs.active.done += u64(numPages) * pmm.PAGE_SIZE
+        if core.lexfs.active.done < core.lexfs.active.arg0 && numPages == 512 {
+            let _ = sched.prepareActiveLexFsShm(core, pm)
+            return
+        }
+        proc.finishLexFsClient(core, cIdx, core.lexfs.active.userVa)
         return
     }
     if kind == lexfs.REQ_MMAP {
@@ -976,6 +1049,19 @@ fn handleMmap(
     if (a3 & PROT_WRITE) != 0 { pteFlags |= vm.PTE_WRITABLE }
     if (a3 & PROT_EXEC) == 0  { pteFlags |= vm.PTE_NX }
 
+    if !isAnon && fe.kind == tcb.FD_LEXFS_FILE && (a3 & PROT_WRITE) == 0 && (a4 & MAP_PRIVATE) != 0 && !isFixed && (a6 & 0xfff) == 0 {
+        var req = lexfs.emptyReq()
+        req.reqKind = lexfs.REQ_MMAP_SHARE_RO
+        req.op = lexfs.OP_GET_CACHE_PAGES
+        req.ino = u32(fe.targetIdx)
+        req.offset = a6
+        req.length = alignedLen
+        req.userVa = baseVa
+        req.arg0 = alignedLen
+        req.arg1 = pteFlags
+        sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, req)
+    }
+
     core.inCommitSection = 1
     let cr3    = core.tcbs[idx].regs.cr3
     var pageVa = baseVa
@@ -1199,7 +1285,7 @@ fn handleMunmap(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mu
     let endVa  = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
     let cr3    = core.tcbs[idx].regs.cr3
     core.inCommitSection = 1
-    if core.coreId == 0 && core.sharedCr3Mask != 0 {
+    if proc.getSharedCr3Mask(core) != 0 {
         var detached: [64]u64 = [0; 64]
         var detCount = 0
         var pageVa = a1
@@ -1212,7 +1298,11 @@ fn handleMunmap(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mu
                         if detCount == 64 {
                             if core.activeCr3 == cr3 { arch.writeCr3(cr3) }
                             proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
-                            for k in 0..detCount { core.pool.freeFrame(pm, detached[k]) }
+                            for k in 0..detCount {
+                                if core.pool.refBase == 0 || core.pool.ownsFrame(detached[k]) {
+                                    core.pool.freeFrame(pm, detached[k])
+                                }
+                            }
                             detCount = 0
                         }
                     }
@@ -1223,7 +1313,11 @@ fn handleMunmap(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mu
         }
         if core.activeCr3 == cr3 { arch.writeCr3(cr3) }
         proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
-        for k in 0..detCount { core.pool.freeFrame(pm, detached[k]) }
+        for k in 0..detCount {
+            if core.pool.refBase == 0 || core.pool.ownsFrame(detached[k]) {
+                core.pool.freeFrame(pm, detached[k])
+            }
+        }
     } else {
         var pageVa = a1
         while pageVa < endVa {
@@ -1880,6 +1974,7 @@ pub fn onSyscallTrap(
         }
         lexfs.SYS_LEXELL_FS_MOUNT { core.tcbs[idx].regs.rax = handleLexFsMount(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
         lexfs.SYS_LEXELL_FS_POLL  { handleLexFsPoll(core, txPeer, rxPeer, pm, idx, a1, a2) }
+        SYS_LEXELL_BLK_BATCH      { core.tcbs[idx].regs.rax = sched.sysBlkBatch(core, txPeer, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
         vfio.SYS_LEXELL_VFIO_CLAIM { core.tcbs[idx].regs.rax = handleVfioClaim(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
         vfio.SYS_LEXELL_VFIO_BIND_IRQ {
             if core.coreId != 0 || !core.iommu.enabled { core.tcbs[idx].regs.rax = ~u64(18) }

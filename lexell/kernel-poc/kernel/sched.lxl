@@ -71,6 +71,16 @@ pub fn prepareActiveLexFsShm(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): u64
         )
         return 0
     }
+    if core.lexfs.active.reqKind == lexfs.REQ_MMAP_SHARE_RO {
+        let rem = core.lexfs.active.length - core.lexfs.active.done
+        let maxChunk = u64(512 * 4096)
+        let step = if rem > maxChunk { maxChunk } else { rem }
+        lexfs.writeActiveReqToShm(
+            mut &core.lexfs, pm, lexfs.OP_GET_CACHE_PAGES, 0, core.lexfs.active.ino,
+            core.lexfs.active.offset + core.lexfs.active.done, step, 0, false
+        )
+        return 0
+    }
     lexfs.writeActiveReqToShm(
         mut &core.lexfs, pm, core.lexfs.active.op, core.lexfs.active.flags,
         core.lexfs.active.ino, core.lexfs.active.offset, core.lexfs.active.length,
@@ -955,6 +965,7 @@ pub fn onTimerPreempt(
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing
 ): never {
+    core.armedDeadlineTsc = 0
     let _ = core.syncTicksFromTsc()
     core.timerPreempts += 1
     if core.tscPerMs != 0 {
@@ -971,6 +982,10 @@ pub fn onTimerPreempt(
         core.enqueueReady(core.activeIdx)
     }
     scheduleNext(core, txPeer, rxPeer)
+}
+
+pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal) {
+    proc.drainUrgentTlb(core)
 }
 
 // Entry from trap.S `isr_virtio_blk` (Vector 0x30 MSI-X completion while in Ring 3)
@@ -1069,7 +1084,11 @@ pub fn completeVirtioUsedRing(
                 }
             }
             virtio_blk.IoWaiter.Empty {}
-            virtio_blk.IoWaiter.SyncKernel {}
+            virtio_blk.IoWaiter.SyncKernel {
+                if !okStatus {
+                    core.blkQueue.syncErrMask |= (u32(1) << slot)
+                }
+            }
         }
     }
 
@@ -1079,6 +1098,108 @@ pub fn completeVirtioUsedRing(
             proc.wakeNativeRingOwnerIfParked(core)
         }
     }
+}
+
+pub fn sysBlkBatch(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: u64,
+    entriesVa: u64,
+    count: u64
+): u64 {
+    if count == 0 { return 0 }
+    if count > 256 || entriesVa == 0 || entriesVa >= uaccess.USER_STACK_TOP { return ~u64(21) }
+    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind != tcb.FD_BLKDEV { return ~u64(8) }
+    if !core.blkQueue.ready { return ~u64(4) }
+    let fe = core.tcbs[idx].fds[int(fd)]
+    let accMode = fe.flags & tcb.FD_FLAG_ACCMODE_MASK
+    let devBytes = fdops.blkdevBytes(core)
+    let cr3 = core.tcbs[idx].regs.cr3
+    let total = int(count)
+    var done = 0
+    var ebuf: [24]byte = [0; 24]
+    while done < total {
+        var submittedMask: u32 = 0
+        var batchDone = 0
+        while (done + batchDone) < total && batchDone < 24 {
+            let entVa = entriesVa + u64(done + batchDone) * 24
+            if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) {
+                if submittedMask != 0 {
+                    core.blkQueue.flushDoorbellIfNeeded()
+                    while (core.blkQueue.freeSlotMask & submittedMask) != submittedMask {
+                        completeVirtioUsedRing(core, txPeer, pm)
+                        arch.spinHint()
+                    }
+                    core.blkQueue.syncErrMask &= ~submittedMask
+                }
+                return if done > 0 { u64(done) } else { ~u64(13) }
+            }
+            let byteOff = ring.getU64LE(&ebuf, 0)
+            let bufVa   = ring.getU64LE(&ebuf, 8)
+            let isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+            if (isWrite && accMode == 0) || (!isWrite && accMode == 1) {
+                if submittedMask != 0 {
+                    core.blkQueue.flushDoorbellIfNeeded()
+                    while (core.blkQueue.freeSlotMask & submittedMask) != submittedMask {
+                        completeVirtioUsedRing(core, txPeer, pm)
+                        arch.spinHint()
+                    }
+                    core.blkQueue.syncErrMask &= ~submittedMask
+                }
+                return if done > 0 { u64(done) } else { ~u64(8) }
+            }
+            if (byteOff & 0x1ff) != 0 || (bufVa & 0xfff) != 0 || byteOff >= devBytes || (devBytes - byteOff) < 4096 {
+                if submittedMask != 0 {
+                    core.blkQueue.flushDoorbellIfNeeded()
+                    while (core.blkQueue.freeSlotMask & submittedMask) != submittedMask {
+                        completeVirtioUsedRing(core, txPeer, pm)
+                        arch.spinHint()
+                    }
+                    core.blkQueue.syncErrMask &= ~submittedMask
+                }
+                return if done > 0 { u64(done) } else { ~u64(21) }
+            }
+            if !isWrite {
+                let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa)
+            }
+            var physPage: u64 = 0
+            match vm.lookupUserPage(pm, cr3, bufVa) {
+                Some(p) { physPage = p }
+                None {
+                    if batchDone > 0 { break }
+                    return if done > 0 { u64(done) } else { ~u64(13) }
+                }
+            }
+            while core.blkQueue.freeSlotMask == 0 {
+                completeVirtioUsedRing(core, txPeer, pm)
+                arch.spinHint()
+            }
+            let slot = core.blkQueue.trySubmit4kSlot(
+                pm, isWrite, byteOff / 512, physPage, virtio_blk.IoWaiter.SyncKernel, wlm.EnclaveTag.criticalSys()
+            )
+            if slot < 0 { break }
+            submittedMask |= (u32(1) << slot)
+            batchDone += 1
+        }
+        if submittedMask == 0 {
+            return if done > 0 { u64(done) } else { ~u64(4) }
+        }
+        core.blkQueue.syncErrMask &= ~submittedMask
+        core.blkQueue.flushDoorbellIfNeeded()
+        while (core.blkQueue.freeSlotMask & submittedMask) != submittedMask {
+            completeVirtioUsedRing(core, txPeer, pm)
+            arch.spinHint()
+        }
+        let hadErr = (core.blkQueue.syncErrMask & submittedMask) != 0
+        core.blkQueue.syncErrMask &= ~submittedMask
+        if hadErr {
+            return if done > 0 { u64(done) } else { ~u64(4) }
+        }
+        done += batchDone
+    }
+    return u64(done)
 }
 
 fn wakeExpiredTimers(core: mut &tcb.CoreLocal, now: u64) {
@@ -1293,9 +1414,10 @@ fn anyInboundPending(core: &tcb.CoreLocal, rxPeer: &ring.SpscRing): bool {
     return false
 }
 
-fn programIdleTimer(core: &tcb.CoreLocal, curTick: u64, earliestMs: u64) {
+fn programIdleTimer(core: mut &tcb.CoreLocal, curTick: u64, earliestMs: u64) {
     if core.ticklessEnabled == 0 { return }
     if core.hasTscDeadline != 0 {
+        core.armedDeadlineTsc = 0
         arch.setTscDeadline(if earliestMs == 0 { u64(0) } else { core.bootTsc + earliestMs * core.tscPerMs })
     } else if earliestMs == 0 {
         arch.setOneShotCount(0)
@@ -1350,6 +1472,7 @@ pub fn scheduleNext(
         } else if core.net.hasActiveSocket() {
             syscall_net.pollNetwork(core, pm)
         }
+        proc.drainUrgentTlb(core)
         proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
         completeVirtioUsedRing(core, txPeer, pm)
         if core.nativeRing.active {

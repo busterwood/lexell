@@ -5,6 +5,7 @@
 .extern onTimerPreempt
 .extern onVirtioBlkIrq
 .extern onUserFault
+.extern onIpiWakeFromUser
 
 /* CoreLocal prefix offsets (must match kernel/tcb.lxl CoreLocal) */
 .equ CL_TICKS,         0
@@ -40,6 +41,7 @@
 .equ CL_MWAIT_ADDR,          288
 .equ CL_MWAIT_HINT,          296
 .equ CL_MWAIT_EXPECTED,      300
+.equ CL_ARMED_DEADLINE_TSC,  304
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -134,6 +136,7 @@ isr_apic_timer:
     /* Interrupted Ring 0 `sti; hlt; cli` idle wait */
     push rax; push rcx; push rdx
     RDTSC_STORE
+    mov qword ptr gs:[CL_ARMED_DEADLINE_TSC], 0
     EOI_X2APIC
     pop rdx; pop rcx; pop rax
     iretq
@@ -193,10 +196,33 @@ isr_ipi_wake:
     iretq
 .Lipi_wake_from_user:
     swapgs
-    push rax; push rcx; push rdx
+    push rbp
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
     RDTSC_STORE
     EOI_X2APIC
-    pop rdx; pop rcx; pop rax
+    rdgsbase rdi
+    mov rbp, rsp
+    and rsp, -16
+    call onIpiWakeFromUser
+    mov rsp, rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    pop rbp
     swapgs
     iretq
 
@@ -410,7 +436,14 @@ lxl_resume_tcb:
     shl rdx, 32
     or  rax, rdx
     mov qword ptr [rdi + CL_LAST_TSC], rax
+    mov r8, qword ptr [rdi + CL_ARMED_DEADLINE_TSC]
+    test r8, r8
+    jz .Larm_new_deadline
+    cmp rax, r8
+    jb .Lskip_arm_deadline
+.Larm_new_deadline:
     add rax, rcx
+    mov qword ptr [rdi + CL_ARMED_DEADLINE_TSC], rax
     mov rdx, rax
     shr rdx, 32
     mov ecx, 0x000006e0

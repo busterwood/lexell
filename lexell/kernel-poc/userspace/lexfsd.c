@@ -19,22 +19,24 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_FS_MOUNT 465
-#define SYS_LEXELL_FS_POLL  466
+#define SYS_LEXELL_FS_MOUNT  465
+#define SYS_LEXELL_FS_POLL   466
+#define SYS_LEXELL_BLK_BATCH 467
 #ifndef BLKGETSIZE64
 #define BLKGETSIZE64 0x80081272ULL
 #endif
 
 #define LEXFS_SHM_MAGIC   0x4C584653U
 #define LEXFS_SHM_VERSION 1U
-#define LEXFS_SHM_SIZE    (16 * 4096)
-#define LEXFS_DATA_MAX    (15 * 4096)
+#define LEXFS_SHM_PAGES   17
+#define LEXFS_SHM_SIZE    (LEXFS_SHM_PAGES * 4096)
+#define LEXFS_DATA_MAX    (16 * 4096)
 
 enum {
     OP_LOOKUP = 1, OP_STAT = 2, OP_OPEN_CREATE = 3, OP_READ = 4, OP_WRITE = 5,
     OP_TRUNCATE = 6, OP_MKDIR = 7, OP_RMDIR = 8, OP_UNLINK = 9, OP_READDIR = 10,
     OP_BUILD_DIR_PATH = 11, OP_RENAME = 12, OP_CHMOD = 13, OP_SYMLINK = 14,
-    OP_READLINK = 15, OP_SYNC = 16, OP_SHUTDOWN = 17
+    OP_READLINK = 15, OP_SYNC = 16, OP_SHUTDOWN = 17, OP_GET_CACHE_PAGES = 18
 };
 
 struct lexfs_shm_hdr {
@@ -59,9 +61,13 @@ struct lexfs_shm_hdr {
     uint64_t resp_next_cursor;
     uint8_t  path[256];
     uint8_t  path2[256];
+    uint64_t cache_bytes;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t pinned_ro_pages;
 };
 
-_Static_assert(sizeof(struct lexfs_shm_hdr) == 608, "LexFsShmHdr size mismatch");
+_Static_assert(sizeof(struct lexfs_shm_hdr) == 640, "LexFsShmHdr size mismatch");
 
 /* ext2/ext4 constants */
 #define EXT2_SUPER_MAGIC          0xEF53U
@@ -115,8 +121,9 @@ _Static_assert(sizeof(struct lexfs_shm_hdr) == 608, "LexFsShmHdr size mismatch")
 #define JBD2_INCOMPAT_CSUM_V2     0x08U
 #define JBD2_INCOMPAT_CSUM_V3     0x10U
 
-#define BLK_CACHE_SLOTS 256
-#define MAX_TX_DIRTY    128
+#define DEFAULT_CACHE_MB 16U
+#define MAX_TX_DIRTY     128
+#define MAX_BLK_BATCH    256
 
 static volatile sig_atomic_t g_stop = 0;
 static void sig_handler(int s) { (void)s; g_stop = 1; }
@@ -179,17 +186,26 @@ static uint32_t crc32c_raw(uint32_t crc, const void *buf, size_t len) {
     return crc;
 }
 
-struct blk_slot {
+struct cache_slot_meta {
     uint64_t blk_no;
+    uint32_t pin_count;
+    int32_t  hash_next;
     uint8_t  valid;
     uint8_t  dirty;
     uint8_t  is_meta;
-    uint64_t age;
-    uint8_t  data[4096];
+    uint8_t  ref_bit;
+};
+
+struct blk_batch_req {
+    uint64_t byte_off;
+    uint64_t buf_va;
+    uint32_t is_write;
+    uint32_t pad;
 };
 
 struct lexfs_state {
     int      dev_fd;
+    int      use_blk_batch;
     uint64_t part_offset;
     uint64_t dev_bytes;
 
@@ -225,14 +241,31 @@ struct lexfs_state {
     uint32_t j_cur_blk;
     uint64_t *j_map;
     uint32_t j_map_len;
+    int      jsb_valid;
 
-    /* Block cache & dirty metadata tracking */
-    struct blk_slot cache[BLK_CACHE_SLOTS];
-    uint64_t cache_tick;
+    /* O(1) Hashed Bounded Clock-LRU Block Cache & JBD2 DMA scratch */
+    uint8_t  *cache_arena;
+    struct cache_slot_meta *cache_meta;
+    int32_t  *hash_buckets;
+    uint32_t num_slots;
+    uint32_t hash_size;
+    uint32_t hash_mask;
+    uint32_t clock_hand;
+    uint32_t valid_slots;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t pinned_ro_pages;
+
+    uint8_t  *jbuf_arena;
+    _Alignas(4096) uint8_t jsb_buf[4096];
+    _Alignas(4096) uint8_t j_desc_buf[4096];
+    _Alignas(4096) uint8_t j_comm_buf[4096];
+
     uint64_t tx_meta[MAX_TX_DIRTY];
     int      tx_meta_cnt;
 };
 
+static uint32_t g_cache_mb_cfg = DEFAULT_CACHE_MB;
 static struct lexfs_state G;
 
 static int raw_pread(uint64_t byte_off, void *buf, size_t len) {
@@ -268,59 +301,201 @@ static int blk_write_raw(uint64_t blk, const void *in) {
     return raw_pwrite(G.part_offset + blk * 4096ULL, in, 4096);
 }
 
-static void cache_invalidate_all(void) {
-    for (int i = 0; i < BLK_CACHE_SLOTS; i++) {
-        G.cache[i].valid = 0;
-        G.cache[i].dirty = 0;
-        G.cache[i].is_meta = 0;
+static int blk_batch_submit(struct blk_batch_req *reqs, int count) {
+    if (count <= 0) return 0;
+    int off = 0;
+    while (off < count) {
+        int step = count - off;
+        if (step > MAX_BLK_BATCH) step = MAX_BLK_BATCH;
+        if (G.use_blk_batch) {
+            long r = syscall(SYS_LEXELL_BLK_BATCH, (long)G.dev_fd, &reqs[off], (long)step);
+            if (r == (long)step) {
+                off += step;
+                continue;
+            }
+            if (r < 0 && errno == ENOSYS) {
+                G.use_blk_batch = 0;
+            } else {
+                return -EIO;
+            }
+        }
+        for (int i = 0; i < step; i++) {
+            struct blk_batch_req *rq = &reqs[off + i];
+            int rc = rq->is_write
+                ? raw_pwrite(rq->byte_off, (const void *)(uintptr_t)rq->buf_va, 4096)
+                : raw_pread(rq->byte_off, (void *)(uintptr_t)rq->buf_va, 4096);
+            if (rc != 0) return -EIO;
+        }
+        off += step;
     }
+    return 0;
+}
+
+static inline uint32_t fast_hash_blk(uint64_t blk) {
+    uint64_t x = blk + 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= (x >> 31);
+    return (uint32_t)(x & G.hash_mask);
+}
+
+static inline uint8_t *slot_ptr(uint32_t slot) {
+    return G.cache_arena + ((size_t)slot << 12);
+}
+
+static int init_cache_arena(uint32_t req_mb) {
+    if (req_mb < 1U) req_mb = 1U;
+    if (req_mb > 64U) req_mb = 64U;
+    uint32_t slots = req_mb * 256U;
+    uint8_t *arena = mmap(NULL, (size_t)slots * 4096ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED && slots > 1024U) {
+        slots = 1024U;
+        arena = mmap(NULL, (size_t)slots * 4096ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+    if (arena == MAP_FAILED) return -ENOMEM;
+
+    uint32_t hsz = 1U;
+    while (hsz < slots * 2U) hsz <<= 1;
+
+    G.cache_meta = (struct cache_slot_meta *)calloc(slots, sizeof(struct cache_slot_meta));
+    G.hash_buckets = (int32_t *)malloc((size_t)hsz * sizeof(int32_t));
+    G.jbuf_arena = mmap(NULL, (size_t)MAX_TX_DIRTY * 4096ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!G.cache_meta || !G.hash_buckets || G.jbuf_arena == MAP_FAILED) {
+        munmap(arena, (size_t)slots * 4096ULL);
+        free(G.cache_meta);
+        free(G.hash_buckets);
+        if (G.jbuf_arena && G.jbuf_arena != MAP_FAILED) munmap(G.jbuf_arena, (size_t)MAX_TX_DIRTY * 4096ULL);
+        return -ENOMEM;
+    }
+
+    G.cache_arena = arena;
+    G.num_slots = slots;
+    G.hash_size = hsz;
+    G.hash_mask = hsz - 1U;
+    G.clock_hand = 0;
+    G.valid_slots = 0;
+    G.pinned_ro_pages = 0;
+    for (uint32_t i = 0; i < hsz; i++) G.hash_buckets[i] = -1;
+    for (uint32_t i = 0; i < slots; i++) G.cache_meta[i].hash_next = -1;
+    return 0;
+}
+
+static void cache_hash_insert(uint32_t slot, uint64_t blk) {
+    uint32_t b = fast_hash_blk(blk);
+    G.cache_meta[slot].hash_next = G.hash_buckets[b];
+    G.hash_buckets[b] = (int32_t)slot;
+}
+
+static void cache_hash_remove(uint32_t slot, uint64_t blk) {
+    uint32_t b = fast_hash_blk(blk);
+    int32_t cur = G.hash_buckets[b];
+    int32_t prev = -1;
+    while (cur >= 0) {
+        if ((uint32_t)cur == slot) {
+            if (prev < 0) G.hash_buckets[b] = G.cache_meta[slot].hash_next;
+            else G.cache_meta[prev].hash_next = G.cache_meta[slot].hash_next;
+            G.cache_meta[slot].hash_next = -1;
+            return;
+        }
+        prev = cur;
+        cur = G.cache_meta[cur].hash_next;
+    }
+}
+
+static int32_t cache_lookup_slot(uint64_t blk) {
+    uint32_t b = fast_hash_blk(blk);
+    int32_t cur = G.hash_buckets[b];
+    while (cur >= 0) {
+        if (G.cache_meta[cur].valid && G.cache_meta[cur].blk_no == blk) {
+            return cur;
+        }
+        cur = G.cache_meta[cur].hash_next;
+    }
+    return -1;
+}
+
+static void cache_invalidate_all(void) {
+    for (uint32_t i = 0; i < G.num_slots; i++) {
+        G.cache_meta[i].valid = 0;
+        G.cache_meta[i].dirty = 0;
+        G.cache_meta[i].is_meta = 0;
+        G.cache_meta[i].ref_bit = 0;
+        G.cache_meta[i].pin_count = 0;
+        G.cache_meta[i].hash_next = -1;
+    }
+    for (uint32_t i = 0; i < G.hash_size; i++) G.hash_buckets[i] = -1;
+    G.clock_hand = 0;
+    G.valid_slots = 0;
+    G.pinned_ro_pages = 0;
     G.tx_meta_cnt = 0;
 }
 
-static struct blk_slot *cache_get(uint64_t blk, int for_write, int is_meta) {
-    int free_idx = -1;
-    int lru_idx = -1;
-    uint64_t best_age = UINT64_MAX;
-    for (int i = 0; i < BLK_CACHE_SLOTS; i++) {
-        if (G.cache[i].valid && G.cache[i].blk_no == blk) {
-            G.cache[i].age = ++G.cache_tick;
-            if (for_write) G.cache[i].dirty = 1;
-            if (is_meta) G.cache[i].is_meta = 1;
-            return &G.cache[i];
+static int32_t alloc_cache_slot(void) {
+    uint32_t limit = G.num_slots * 2U + 4U;
+    for (uint32_t step = 0; step < limit; step++) {
+        uint32_t s = G.clock_hand;
+        G.clock_hand++;
+        if (G.clock_hand >= G.num_slots) G.clock_hand = 0;
+        struct cache_slot_meta *m = &G.cache_meta[s];
+        if (!m->valid) return (int32_t)s;
+        if (m->pin_count > 0) continue;
+        if (m->ref_bit) {
+            m->ref_bit = 0;
+            continue;
         }
-        if (!G.cache[i].valid && free_idx < 0) free_idx = i;
-        if (G.cache[i].valid && !G.cache[i].dirty && G.cache[i].age < best_age) {
-            best_age = G.cache[i].age;
-            lru_idx = i;
+        if (m->dirty) {
+            if (blk_write_raw(m->blk_no, slot_ptr(s)) != 0) return -1;
+            m->dirty = 0;
         }
+        cache_hash_remove(s, m->blk_no);
+        m->valid = 0;
+        m->is_meta = 0;
+        if (G.valid_slots > 0) G.valid_slots--;
+        return (int32_t)s;
     }
-    int idx = free_idx >= 0 ? free_idx : lru_idx;
-    if (idx < 0) {
-        /* Evict oldest dirty non-meta block or oldest dirty block */
-        best_age = UINT64_MAX;
-        for (int i = 0; i < BLK_CACHE_SLOTS; i++) {
-            if (G.cache[i].age < best_age && !G.cache[i].is_meta) {
-                best_age = G.cache[i].age; idx = i;
-            }
+    return -1;
+}
+
+static uint8_t *cache_get_ex(uint64_t blk, int for_write, int is_meta, int skip_read, int pin_ro) {
+    int32_t slot = cache_lookup_slot(blk);
+    if (slot >= 0) {
+        G.cache_hits++;
+        struct cache_slot_meta *m = &G.cache_meta[slot];
+        m->ref_bit = 1;
+        if (for_write) m->dirty = 1;
+        if (is_meta) m->is_meta = 1;
+        if (pin_ro) {
+            if (m->pin_count == 0) G.pinned_ro_pages++;
+            m->pin_count++;
         }
-        if (idx < 0) idx = 0;
-        if (G.cache[idx].valid && G.cache[idx].dirty) {
-            if (blk_write_raw(G.cache[idx].blk_no, G.cache[idx].data) != 0) return NULL;
-            G.cache[idx].dirty = 0;
-        }
+        return slot_ptr((uint32_t)slot);
     }
-    if (blk_read_raw(blk, G.cache[idx].data) != 0) return NULL;
-    G.cache[idx].blk_no = blk;
-    G.cache[idx].valid = 1;
-    G.cache[idx].dirty = (uint8_t)(for_write ? 1 : 0);
-    G.cache[idx].is_meta = (uint8_t)(is_meta ? 1 : 0);
-    G.cache[idx].age = ++G.cache_tick;
-    return &G.cache[idx];
+    G.cache_misses++;
+    slot = alloc_cache_slot();
+    if (slot < 0) return NULL;
+    uint8_t *buf = slot_ptr((uint32_t)slot);
+    if (!skip_read) {
+        if (blk_read_raw(blk, buf) != 0) return NULL;
+    }
+    struct cache_slot_meta *m = &G.cache_meta[slot];
+    m->blk_no = blk;
+    m->valid = 1;
+    m->dirty = (uint8_t)(for_write ? 1 : 0);
+    m->is_meta = (uint8_t)(is_meta ? 1 : 0);
+    m->ref_bit = 1;
+    m->pin_count = pin_ro ? 1U : 0U;
+    if (pin_ro) G.pinned_ro_pages++;
+    G.valid_slots++;
+    cache_hash_insert((uint32_t)slot, blk);
+    return buf;
 }
 
 static uint8_t *blk_get_ro(uint64_t blk) {
-    struct blk_slot *s = cache_get(blk, 0, 0);
-    return s ? s->data : NULL;
+    return cache_get_ex(blk, 0, 0, 0, 0);
+}
+
+static uint8_t *blk_get_ro_pin(uint64_t blk) {
+    return cache_get_ex(blk, 0, 0, 0, 1);
 }
 
 static void tx_track_meta(uint64_t blk) {
@@ -331,35 +506,76 @@ static void tx_track_meta(uint64_t blk) {
 }
 
 static uint8_t *blk_get_meta_rw(uint64_t blk) {
-    struct blk_slot *s = cache_get(blk, 1, 1);
-    if (!s) return NULL;
+    uint8_t *p = cache_get_ex(blk, 1, 1, 0, 0);
+    if (!p) return NULL;
     tx_track_meta(blk);
-    return s->data;
+    return p;
 }
 
 static uint8_t *blk_get_data_rw(uint64_t blk, int zero_init) {
-    struct blk_slot *s = cache_get(blk, 1, 0);
-    if (!s) return NULL;
-    if (zero_init) memset(s->data, 0, 4096);
-    return s->data;
+    uint8_t *p = cache_get_ex(blk, 1, 0, zero_init ? 1 : 0, 0);
+    if (!p) return NULL;
+    if (zero_init) memset(p, 0, 4096);
+    return p;
+}
+
+static uint8_t *blk_get_data_rw_overwrite(uint64_t blk) {
+    return cache_get_ex(blk, 1, 0, 1, 0);
 }
 
 static int flush_data_blocks(void) {
-    for (int i = 0; i < BLK_CACHE_SLOTS; i++) {
-        if (G.cache[i].valid && G.cache[i].dirty && !G.cache[i].is_meta) {
-            if (blk_write_raw(G.cache[i].blk_no, G.cache[i].data) != 0) return -EIO;
-            G.cache[i].dirty = 0;
+    struct blk_batch_req reqs[MAX_BLK_BATCH];
+    int32_t slots[MAX_BLK_BATCH];
+    int n = 0;
+    for (uint32_t i = 0; i < G.num_slots; i++) {
+        if (G.cache_meta[i].valid && G.cache_meta[i].dirty && !G.cache_meta[i].is_meta) {
+            reqs[n].byte_off = G.part_offset + G.cache_meta[i].blk_no * 4096ULL;
+            reqs[n].buf_va = (uint64_t)(uintptr_t)slot_ptr(i);
+            reqs[n].is_write = 1;
+            reqs[n].pad = 0;
+            slots[n] = (int32_t)i;
+            n++;
+            if (n == MAX_BLK_BATCH) {
+                if (blk_batch_submit(reqs, n) != 0) return -EIO;
+                for (int k = 0; k < n; k++) G.cache_meta[slots[k]].dirty = 0;
+                n = 0;
+            }
         }
+    }
+    if (n > 0) {
+        if (blk_batch_submit(reqs, n) != 0) return -EIO;
+        for (int k = 0; k < n; k++) G.cache_meta[slots[k]].dirty = 0;
     }
     return 0;
 }
 
 static int flush_all_dirty_blocks(void) {
-    for (int i = 0; i < BLK_CACHE_SLOTS; i++) {
-        if (G.cache[i].valid && G.cache[i].dirty) {
-            if (blk_write_raw(G.cache[i].blk_no, G.cache[i].data) != 0) return -EIO;
-            G.cache[i].dirty = 0;
-            G.cache[i].is_meta = 0;
+    struct blk_batch_req reqs[MAX_BLK_BATCH];
+    int32_t slots[MAX_BLK_BATCH];
+    int n = 0;
+    for (uint32_t i = 0; i < G.num_slots; i++) {
+        if (G.cache_meta[i].valid && G.cache_meta[i].dirty) {
+            reqs[n].byte_off = G.part_offset + G.cache_meta[i].blk_no * 4096ULL;
+            reqs[n].buf_va = (uint64_t)(uintptr_t)slot_ptr(i);
+            reqs[n].is_write = 1;
+            reqs[n].pad = 0;
+            slots[n] = (int32_t)i;
+            n++;
+            if (n == MAX_BLK_BATCH) {
+                if (blk_batch_submit(reqs, n) != 0) return -EIO;
+                for (int k = 0; k < n; k++) {
+                    G.cache_meta[slots[k]].dirty = 0;
+                    G.cache_meta[slots[k]].is_meta = 0;
+                }
+                n = 0;
+            }
+        }
+    }
+    if (n > 0) {
+        if (blk_batch_submit(reqs, n) != 0) return -EIO;
+        for (int k = 0; k < n; k++) {
+            G.cache_meta[slots[k]].dirty = 0;
+            G.cache_meta[slots[k]].is_meta = 0;
         }
     }
     G.tx_meta_cnt = 0;
@@ -1038,9 +1254,10 @@ static int jbd2_load_map(void) {
     G.j_map_len = nblks;
     for (uint32_t i = 0; i < nblks; i++) G.j_map[i] = inode_get_block(ino8, i);
 
-    uint8_t jsb[4096];
-    if (!G.j_map[0] || blk_read_raw(G.j_map[0], jsb) != 0) return -EIO;
+    if (!G.j_map[0] || blk_read_raw(G.j_map[0], G.jsb_buf) != 0) return -EIO;
+    const uint8_t *jsb = G.jsb_buf;
     if (get32be(jsb, 0) != JBD2_MAGIC_NUMBER || get32be(jsb, 4) != JBD2_SUPERBLOCK_V2) return -EINVAL;
+    G.jsb_valid = 1;
     G.j_maxlen = get32be(jsb, 16);
     if (G.j_maxlen > G.j_map_len) G.j_maxlen = G.j_map_len;
     G.j_first = get32be(jsb, 20);
@@ -1134,6 +1351,8 @@ static int jbd2_replay_on_mount(void) {
     put32be(jsb, 28, 0); /* s_start = 0 */
     jbd2_update_jsb_csum(jsb);
     blk_write_raw(G.j_map[0], jsb);
+    memcpy(G.jsb_buf, jsb, 4096);
+    G.jsb_valid = 1;
     G.j_seq = seq;
     G.j_cur_blk = G.j_first;
 
@@ -1153,8 +1372,9 @@ static int jbd2_replay_on_mount(void) {
 }
 
 static int tx_commit(int crash_before_checkpoint) {
-    if (flush_data_blocks() != 0) return -EIO;
-    if (G.tx_meta_cnt == 0) return 0;
+    if (G.tx_meta_cnt == 0) {
+        return flush_data_blocks();
+    }
 
     if (!G.has_journal || !G.j_map) {
         return flush_all_dirty_blocks();
@@ -1171,8 +1391,8 @@ static int tx_commit(int crash_before_checkpoint) {
     uint32_t tx_start = G.j_cur_blk;
     uint32_t cur = tx_start;
 
-    uint8_t desc[4096];
-    memset(desc, 0, sizeof(desc));
+    uint8_t *desc = G.j_desc_buf;
+    memset(desc, 0, 4096);
     put32be(desc, 0, JBD2_MAGIC_NUMBER);
     put32be(desc, 4, JBD2_DESCRIPTOR_BLOCK);
     put32be(desc, 8, seq);
@@ -1182,12 +1402,33 @@ static int tx_commit(int crash_before_checkpoint) {
     size_t pos = 12;
     uint32_t data_j = jbd2_next(cur);
 
+    /* Batch 1: dirty data blocks + all journal metadata blocks + descriptor block */
+    struct blk_batch_req batch1[MAX_BLK_BATCH];
+    int32_t data_slots[MAX_BLK_BATCH];
+    int b1_cnt = 0;
+    int d_cnt = 0;
+
+    for (uint32_t i = 0; i < G.num_slots; i++) {
+        if (G.cache_meta[i].valid && G.cache_meta[i].dirty && !G.cache_meta[i].is_meta) {
+            batch1[b1_cnt].byte_off = G.part_offset + G.cache_meta[i].blk_no * 4096ULL;
+            batch1[b1_cnt].buf_va = (uint64_t)(uintptr_t)slot_ptr(i);
+            batch1[b1_cnt].is_write = 1;
+            batch1[b1_cnt].pad = 0;
+            b1_cnt++;
+            data_slots[d_cnt++] = (int32_t)i;
+            if (b1_cnt == MAX_BLK_BATCH) {
+                if (blk_batch_submit(batch1, b1_cnt) != 0) return -EIO;
+                b1_cnt = 0;
+            }
+        }
+    }
+
     for (int i = 0; i < G.tx_meta_cnt; i++) {
         uint64_t hblk = G.tx_meta[i];
-        struct blk_slot *s = cache_get(hblk, 0, 1);
-        if (!s) return -EIO;
-        uint8_t jbuf[4096];
-        memcpy(jbuf, s->data, 4096);
+        const uint8_t *src = blk_get_ro(hblk);
+        if (!src) return -EIO;
+        uint8_t *jbuf = G.jbuf_arena + ((size_t)i << 12);
+        memcpy(jbuf, src, 4096);
         uint32_t tflags = (i == 0 ? 0U : JBD2_FLAG_SAME_UUID);
         if (i == G.tx_meta_cnt - 1) tflags |= JBD2_FLAG_LAST_TAG;
         if (get32be(jbuf, 0) == JBD2_MAGIC_NUMBER) {
@@ -1212,17 +1453,33 @@ static int tx_commit(int crash_before_checkpoint) {
             if (is_64) { put32be(desc, pos, (uint32_t)(hblk >> 32)); pos += 4; }
         }
         if (i == 0) { memcpy(desc + pos, G.j_uuid, 16); pos += 16; }
-        if (blk_write_raw(G.j_map[data_j], jbuf) != 0) return -EIO;
+
+        batch1[b1_cnt].byte_off = G.part_offset + G.j_map[data_j] * 4096ULL;
+        batch1[b1_cnt].buf_va = (uint64_t)(uintptr_t)jbuf;
+        batch1[b1_cnt].is_write = 1;
+        batch1[b1_cnt].pad = 0;
+        b1_cnt++;
+        if (b1_cnt == MAX_BLK_BATCH) {
+            if (blk_batch_submit(batch1, b1_cnt) != 0) return -EIO;
+            b1_cnt = 0;
+        }
         data_j = jbd2_next(data_j);
     }
     if (is_v3) {
         uint32_t c = crc32c_raw(G.j_csum_seed, desc, 4092);
         put32be(desc, 4092, c);
     }
-    if (blk_write_raw(G.j_map[cur], desc) != 0) return -EIO;
+    batch1[b1_cnt].byte_off = G.part_offset + G.j_map[cur] * 4096ULL;
+    batch1[b1_cnt].buf_va = (uint64_t)(uintptr_t)desc;
+    batch1[b1_cnt].is_write = 1;
+    batch1[b1_cnt].pad = 0;
+    b1_cnt++;
+    if (blk_batch_submit(batch1, b1_cnt) != 0) return -EIO;
+    for (int k = 0; k < d_cnt; k++) G.cache_meta[data_slots[k]].dirty = 0;
 
-    uint8_t comm[4096];
-    memset(comm, 0, sizeof(comm));
+    /* Batch 2: JBD2 commit block + JBD2 superblock s_start = tx_start */
+    uint8_t *comm = G.j_comm_buf;
+    memset(comm, 0, 4096);
     put32be(comm, 0, JBD2_MAGIC_NUMBER);
     put32be(comm, 4, JBD2_COMMIT_BLOCK);
     put32be(comm, 8, seq);
@@ -1231,15 +1488,25 @@ static int tx_commit(int crash_before_checkpoint) {
         uint32_t c = crc32c_raw(G.j_csum_seed, comm, 4096);
         put32be(comm, 16, c);
     }
-    if (blk_write_raw(G.j_map[data_j], comm) != 0) return -EIO;
 
-    /* Update JBD2 superblock s_start = tx_start */
-    uint8_t jsb[4096];
-    if (blk_read_raw(G.j_map[0], jsb) != 0) return -EIO;
-    put32be(jsb, 24, seq);
-    put32be(jsb, 28, tx_start);
-    jbd2_update_jsb_csum(jsb);
-    if (blk_write_raw(G.j_map[0], jsb) != 0) return -EIO;
+    if (!G.jsb_valid) {
+        if (blk_read_raw(G.j_map[0], G.jsb_buf) != 0) return -EIO;
+        G.jsb_valid = 1;
+    }
+    put32be(G.jsb_buf, 24, seq);
+    put32be(G.jsb_buf, 28, tx_start);
+    jbd2_update_jsb_csum(G.jsb_buf);
+
+    struct blk_batch_req batch2[2];
+    batch2[0].byte_off = G.part_offset + G.j_map[data_j] * 4096ULL;
+    batch2[0].buf_va = (uint64_t)(uintptr_t)comm;
+    batch2[0].is_write = 1;
+    batch2[0].pad = 0;
+    batch2[1].byte_off = G.part_offset + G.j_map[0] * 4096ULL;
+    batch2[1].buf_va = (uint64_t)(uintptr_t)G.jsb_buf;
+    batch2[1].is_write = 1;
+    batch2[1].pad = 0;
+    if (blk_batch_submit(batch2, 2) != 0) return -EIO;
 
     if (crash_before_checkpoint) {
         /* Simulate sudden power loss right after journal commit! */
@@ -1247,17 +1514,18 @@ static int tx_commit(int crash_before_checkpoint) {
         _exit(99);
     }
 
-    /* Checkpoint: write home blocks cleanly, then clear s_start & INCOMPAT_RECOVER */
+    /* Batch 3: Checkpoint home metadata blocks cleanly */
     put32(blk0 + 1024, 0x60, old_incompat & ~INCOMPAT_RECOVER);
     sb_update_csum(blk0);
     if (flush_all_dirty_blocks() != 0) return -EIO;
 
+    /* Batch 4: Clear s_start = 0 in JBD2 superblock */
     G.j_seq = seq + 1;
     G.j_cur_blk = jbd2_next(data_j);
-    put32be(jsb, 24, G.j_seq);
-    put32be(jsb, 28, 0);
-    jbd2_update_jsb_csum(jsb);
-    if (blk_write_raw(G.j_map[0], jsb) != 0) return -EIO;
+    put32be(G.jsb_buf, 24, G.j_seq);
+    put32be(G.jsb_buf, 28, 0);
+    jbd2_update_jsb_csum(G.jsb_buf);
+    if (blk_write_raw(G.j_map[0], G.jsb_buf) != 0) return -EIO;
     return 0;
 }
 
@@ -1722,7 +1990,9 @@ static int op_write_ino(uint32_t ino, uint64_t off, uint64_t len, uint32_t flags
             if (done > 0) break;
             return -ENOSPC;
         }
-        uint8_t *db = blk_get_data_rw(pblk, 0);
+        uint8_t *db = (boff == 0 && step == 4096)
+            ? blk_get_data_rw_overwrite(pblk)
+            : blk_get_data_rw(pblk, 0);
         if (!db) return -EIO;
         memcpy(db + boff, src + done, step);
         done += step;
@@ -1755,7 +2025,7 @@ static int create_file_in_dir(uint32_t p_ino, const char *base, uint16_t mode, u
 }
 
 /* Request dispatcher */
-static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
+static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
     char p1[256], p2[256];
     size_t l1 = hdr->path_len < 255 ? hdr->path_len : 255;
     size_t l2 = hdr->path2_len < 255 ? hdr->path2_len : 255;
@@ -2209,16 +2479,59 @@ static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         flush_all_dirty_blocks();
         fsync(G.dev_fd);
         break;
+    case OP_GET_CACHE_PAGES: {
+        uint64_t iblk = 0; size_t ioff = 0;
+        int rc = locate_inode(hdr->ino, &iblk, &ioff);
+        if (rc != 0) { hdr->resp_status = rc; return; }
+        const uint8_t *ip = blk_get_ro(iblk);
+        if (!ip) { hdr->resp_status = -EIO; return; }
+        const uint8_t *inop = ip + ioff;
+        if ((get16(inop, 0) & EXT2_S_IFMT) == EXT2_S_IFDIR) { hdr->resp_status = -EISDIR; return; }
+        uint64_t fsz = inode_get_size(inop);
+        uint32_t npages = (uint32_t)(hdr->length / 4096ULL);
+        if (npages > 512U) npages = 512U;
+        uint64_t *out_vas = (uint64_t *)data_buf;
+        for (uint32_t i = 0; i < npages; i++) {
+            uint64_t foff = hdr->offset + (uint64_t)i * 4096ULL;
+            if (foff >= fsz) {
+                out_vas[i] = 0ULL;
+                continue;
+            }
+            uint64_t pblk = inode_get_block(inop, (uint32_t)(foff / 4096ULL));
+            if (!pblk) {
+                out_vas[i] = 0ULL;
+                continue;
+            }
+            uint8_t *slot_va = blk_get_ro_pin(pblk);
+            if (!slot_va) { hdr->resp_status = -ENOMEM; return; }
+            out_vas[i] = (uint64_t)(uintptr_t)slot_va;
+            /* Re-fetch inop if clock eviction happened (though cache is >= 1024 slots) */
+            ip = blk_get_ro(iblk);
+            inop = ip + ioff;
+        }
+        hdr->resp_data_len = npages * 8U;
+        break;
+    }
     default:
         hdr->resp_status = -ENOSYS;
         break;
     }
 }
 
+static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
+    handle_request_inner(hdr, data_buf);
+    hdr->cache_bytes = (uint64_t)G.valid_slots * 4096ULL;
+    hdr->cache_hits = G.cache_hits;
+    hdr->cache_misses = G.cache_misses;
+    hdr->pinned_ro_pages = G.pinned_ro_pages;
+}
+
 static int mount_filesystem(const char *dev_path) {
     memset(&G, 0, sizeof(G));
     init_crc32c();
     G.now_ts = 0x67000000U;
+    G.use_blk_batch = 1;
+    if (init_cache_arena(g_cache_mb_cfg) != 0) return -ENOMEM;
     G.dev_fd = open(dev_path, O_RDWR);
     if (G.dev_fd < 0) return -errno;
 
@@ -2302,7 +2615,15 @@ static int mount_filesystem(const char *dev_path) {
 }
 
 int main(int argc, char **argv) {
-    const char *dev = (argc > 1) ? argv[1] : "/dev/vda";
+    const char *dev = "/dev/vda";
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--cache-mb") == 0 && (i + 1) < argc) {
+            int mb = atoi(argv[++i]);
+            if (mb >= 1 && mb <= 64) g_cache_mb_cfg = (uint32_t)mb;
+        } else if (argv[i][0] != '-') {
+            dev = argv[i];
+        }
+    }
     if (mount_filesystem(dev) != 0) {
         return 0; /* Blank/unformatted disk: exit cleanly so kernel clears starting=0 */
     }
@@ -2321,6 +2642,10 @@ int main(int argc, char **argv) {
     if (handle < 0) return 1;
 
     struct lexfs_shm_hdr *hdr = (struct lexfs_shm_hdr *)shm;
+    hdr->cache_bytes = (uint64_t)G.valid_slots * 4096ULL;
+    hdr->cache_hits = G.cache_hits;
+    hdr->cache_misses = G.cache_misses;
+    hdr->pinned_ro_pages = G.pinned_ro_pages;
     uint8_t *data_buf = shm + 4096;
 
     long rc = syscall(SYS_LEXELL_FS_POLL, handle, 0L);

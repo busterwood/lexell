@@ -230,7 +230,7 @@ pub fn failLexFsReq(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, req: lexfs.Le
     if !req.used { return }
     let cIdx = int(req.tcbIdx) & tcb.TCB_MASK
     if isLexFsClientWaiting(core, cIdx, req.clientGen) {
-        if req.reqKind == lexfs.REQ_MMAP {
+        if req.reqKind == lexfs.REQ_MMAP || req.reqKind == lexfs.REQ_MMAP_SHARE_RO {
             let cr3 = core.tcbs[cIdx].regs.cr3
             var va = req.userVa
             let endVa = va + req.arg0
@@ -957,6 +957,41 @@ pub fn drainInboundSpsc(
     }
 }
 
+pub fn getSharedCr3Mask(core: &tcb.CoreLocal): u16 {
+    if core.coreId == 0 || core.dynArenaBase == 0 {
+        return core.sharedCr3Mask
+    }
+    let bsp = arch.virtSliceMut[tcb.CoreLocal](core.dynArenaBase, 1)
+    arch.mfence()
+    return bsp[0].sharedCr3Mask
+}
+
+pub fn drainUrgentTlb(core: mut &tcb.CoreLocal) {
+    if core.dynArenaBase == 0 { return }
+    let me = int(core.coreId) & 15
+    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    for s in 0..nCpus {
+        if s == me { continue }
+        let seq = arch.loadAcquireU64(&core.tlbReqSeq[s])
+        if seq != core.tlbSeenSeq[s] {
+            let reqCr3 = core.tlbReqCr3[s]
+            if reqCr3 != 0 && core.activeCr3 == reqCr3 {
+                if core.activeIdx != 0xff {
+                    arch.writeCr3(reqCr3)
+                } else if core.kernelCr3 != 0 {
+                    arch.writeCr3(core.kernelCr3)
+                    core.activeCr3 = core.kernelCr3
+                } else {
+                    arch.writeCr3(reqCr3)
+                }
+            }
+            core.tlbSeenSeq[s] = seq
+            let senderCore = arch.virtSliceMut[tcb.CoreLocal](core.dynArenaBase + u64(s) * 262144, 1)
+            arch.storeReleaseU64(mut &senderCore[0].tlbAckSeq[me], seq)
+        }
+    }
+}
+
 pub fn performTlbShootdown(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -964,27 +999,40 @@ pub fn performTlbShootdown(
     pm: arch.PhysMapper,
     cr3: u64
 ) {
-    let mask = core.sharedCr3Mask
-    if mask == 0 || core.coreId != 0 { return }
+    let mask = getSharedCr3Mask(core)
+    if mask == 0 || core.dynArenaBase == 0 { return }
+    let me = int(core.coreId) & 15
+    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
     core.tlbEpoch = core.tlbEpoch +% 1
+    if core.tlbEpoch == 0 { core.tlbEpoch = 1 }
     let epoch = core.tlbEpoch
-    core.tlbAckCount = 0
-    var expected: u32 = 0
-    let enc = if core.activeIdx != 0xff {
-        core.tcbs[int(core.activeIdx) & tcb.TCB_MASK].enclave
-    } else {
-        wlm.EnclaveTag.criticalSys()
-    }
-    for c in 1..tcb.MAX_CORES {
+    var targetMask: u16 = 0
+    for c in 0..nCpus {
+        if c == me { continue }
         if (mask & (u16(1) << c)) != 0 {
-            expected += 1
-            sendToCore(core, txPeer, byte(c), ring.KernelMsg.tlbShootdown(cr3, epoch, enc))
+            targetMask |= (u16(1) << c)
+            let dstCore = arch.virtSliceMut[tcb.CoreLocal](core.dynArenaBase + u64(c) * 262144, 1)
+            dstCore[0].tlbReqCr3[me] = cr3
+            arch.storeReleaseU64(mut &dstCore[0].tlbReqSeq[me], epoch)
+            arch.sendX2ApicIpi(core.apicIds[c], arch.IPI_WAKE_VECTOR)
         }
     }
-    if expected == 0 { return }
-    while core.tlbAckCount < expected {
+    if targetMask == 0 { return }
+    var ackedMask: u16 = 0
+    while ackedMask != targetMask {
+        drainUrgentTlb(core)
         drainInboundSpsc(core, txPeer, rxPeer, pm)
-        arch.spinHint()
+        for c in 0..nCpus {
+            let bit = u16(1) << c
+            if (targetMask & bit) != 0 && (ackedMask & bit) == 0 {
+                if arch.loadAcquireU64(&core.tlbAckSeq[c]) == epoch {
+                    ackedMask |= bit
+                }
+            }
+        }
+        if ackedMask != targetMask {
+            arch.spinHint()
+        }
     }
     core.tlbShootdowns += 1
 }
@@ -1128,7 +1176,8 @@ pub fn handleForkOrClone(
             core.inCommitSection = 0
         } else {
             core.inCommitSection = 1
-            core.sharedCr3Mask |= (u16(1) << int(targetCore))
+            core.sharedCr3Mask |= u16(1) | (u16(1) << int(targetCore))
+            arch.mfence()
             core.remoteLiveThreads += 1
             let r = core.tcbs[idx].regs
             let enc = core.tcbs[idx].enclave
