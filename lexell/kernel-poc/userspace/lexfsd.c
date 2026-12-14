@@ -949,6 +949,10 @@ static uint64_t inode_get_or_alloc_block(uint32_t ino, uint8_t *inop, uint32_t l
 static void free_all_inode_blocks(uint32_t ino, uint8_t *inop) {
     (void)ino;
     uint32_t iflags = get32(inop, 0x20);
+    if ((get16(inop, 0) & EXT2_S_IFMT) == EXT2_S_IFLNK && get32(inop, 0x1C) == 0 && !(iflags & EXT4_EXTENTS_FL)) {
+        memset(inop + 0x28, 0, 60);
+        return;
+    }
     if (iflags & EXT4_EXTENTS_FL) {
         uint8_t *root = inop + 0x28;
         if (get16(root, 0) == EXT4_EXT_MAGIC) {
@@ -1796,7 +1800,8 @@ static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
             return;
         }
         uint32_t ino = 0;
-        int rc = resolve_path_ex(p1, 1, &ino, 0);
+        int follow = (hdr->flags & 0x20000U) ? 0 : 1;
+        int rc = resolve_path_ex(p1, follow, &ino, 0);
         if (rc == -ENOENT) {
             if ((hdr->flags & O_CREAT) && !(hdr->flags & O_DIRECTORY)) {
                 uint32_t p_ino = 0; char base[256];
@@ -1816,6 +1821,7 @@ static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
             locate_inode(ino, &iblk, &ioff);
             const uint8_t *ip = blk_get_ro(iblk);
             uint16_t mode = get16(ip + ioff, 0);
+            if (!follow && (mode & EXT2_S_IFMT) == EXT2_S_IFLNK) { hdr->resp_status = -ELOOP; return; }
             if ((mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
                 if ((hdr->flags & O_ACCMODE) != 0) { hdr->resp_status = -EISDIR; return; }
             } else {
@@ -1876,6 +1882,7 @@ static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         break;
     }
     case OP_MKDIR: {
+        if (p1[0] == '\0') { hdr->resp_status = -EEXIST; return; }
         uint32_t p_ino = 0; char base[256];
         int rc = resolve_parent_and_base(p1, &p_ino, base, sizeof(base));
         if (rc != 0) { hdr->resp_status = rc; return; }
@@ -1920,6 +1927,7 @@ static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         break;
     }
     case OP_RMDIR: {
+        if (p1[0] == '\0') { hdr->resp_status = -EBUSY; return; }
         uint32_t p_ino = 0; char base[256];
         int rc = resolve_parent_and_base(p1, &p_ino, base, sizeof(base));
         if (rc != 0) { hdr->resp_status = rc; return; }
@@ -1951,6 +1959,7 @@ static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         break;
     }
     case OP_UNLINK: {
+        if (p1[0] == '\0') { hdr->resp_status = -EISDIR; return; }
         uint32_t p_ino = 0; char base[256];
         int rc = resolve_parent_and_base(p1, &p_ino, base, sizeof(base));
         if (rc != 0) { hdr->resp_status = rc; return; }

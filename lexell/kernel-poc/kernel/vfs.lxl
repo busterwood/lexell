@@ -2,21 +2,23 @@
 import "arch"
 import "./pmm"
 
-pub const VFS_MAX_NODES   = 160
+pub const VFS_MAX_NODES   = 480
 pub const VFS_PATH_MAX    = 64
 pub const TMPFS_MAX_BYTES: u32 = 16 * 1024 * 1024
 
 pub const S_IFMT: u32  = 0xf000
 pub const S_IFDIR: u32 = 0x4000
 pub const S_IFREG: u32 = 0x8000
-pub const DEFAULT_DIR_MODE: u32  = 0x41ed // 0o040755
-pub const DEFAULT_FILE_MODE: u32 = 0x81a4 // 0o100644
+pub const S_IFLNK: u32 = 0xa000
+pub const DEFAULT_DIR_MODE: u32     = 0x41ed // 0o040755
+pub const DEFAULT_FILE_MODE: u32    = 0x81a4 // 0o100644
+pub const DEFAULT_SYMLINK_MODE: u32 = 0xa1ff // 0o120777
 
 pub type VfsNode = value record {
     pub used: bool
     pub isDir: bool
     pub isInitrd: bool
-    pub pad: byte
+    pub isSymlink: bool
     pub pathLen: u16
     pub pad2: u16
     pub dataAddr: u64
@@ -24,10 +26,11 @@ pub type VfsNode = value record {
     pub capBytes: u32
     pub mode: u32
     pub path: [64]byte
+    pub inlineTarget: [32]byte
 }
 
 pub type CoreVfs = value record {
-    pub nodes: [160]VfsNode
+    pub nodes: [480]VfsNode
 }
 
 fn emptyNode(): VfsNode {
@@ -35,14 +38,15 @@ fn emptyNode(): VfsNode {
         used: false,
         isDir: false,
         isInitrd: false,
-        pad: 0,
+        isSymlink: false,
         pathLen: 0,
         pad2: 0,
         dataAddr: 0,
         size: 0,
         capBytes: 0,
         mode: 0,
-        path: [0; 64]
+        path: [0; 64],
+        inlineTarget: [0; 32]
     }
 }
 
@@ -315,6 +319,133 @@ pub fn (v: mut &CoreVfs) createFile(path: &[byte], mode: u32): int {
     return slot
 }
 
+pub fn (v: mut &CoreVfs) createSymlink(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    path: &[byte],
+    target: &[byte]
+): i32 {
+    let plen = len(path)
+    if plen == 0 || path[0] != byte('/') {
+        return -22 // -EINVAL
+    }
+    if plen > VFS_PATH_MAX || len(target) > 4096 {
+        return -36 // -ENAMETOOLONG
+    }
+    if len(target) == 0 {
+        return -2 // -ENOENT
+    }
+    if v.find(path) >= 0 {
+        return -17 // -EEXIST
+    }
+    let slash = findLastSlash(path)
+    if slash > 0 {
+        let pIdx = v.find(&path[0..slash])
+        if pIdx < 0 { return -2 }
+        if !v.nodes[pIdx].isDir { return -20 }
+    }
+    let slot = v.allocFreeSlot()
+    if slot < 0 {
+        return -28 // -ENOSPC
+    }
+    v.nodes[slot] = emptyNode()
+    v.nodes[slot].used      = true
+    v.nodes[slot].isSymlink = true
+    v.nodes[slot].pathLen   = u16(plen)
+    v.nodes[slot].mode      = DEFAULT_SYMLINK_MODE
+    copyBytes(mut &v.nodes[slot].path, 0, path, plen)
+    if len(target) <= 32 {
+        v.nodes[slot].size = u32(len(target))
+        copyBytes(mut &v.nodes[slot].inlineTarget, 0, target, len(target))
+        return i32(slot)
+    }
+    let wres = v.writeFile(pool, pm, slot, 0, target)
+    if wres < 0 {
+        v.nodes[slot] = emptyNode()
+        return wres
+    }
+    return i32(slot)
+}
+
+fn isMntPath(p: &[byte]): bool {
+    let n = len(p)
+    if n == 4 && bytesEqualStr(p, "/mnt") { return true }
+    return n > 5 && p[0] == byte('/') && p[1] == byte('m') && p[2] == byte('n') && p[3] == byte('t') && p[4] == byte('/')
+}
+
+pub fn (v: &CoreVfs) resolvePath(
+    pm: arch.PhysMapper,
+    normIn: &[byte],
+    followLast: bool,
+    stopAtMnt: bool,
+    outNorm: mut &[byte]
+): i32 {
+    let inLen = len(normIn)
+    if inLen == 0 || inLen > len(outNorm) || inLen > 128 {
+        return -36 // -ENAMETOOLONG
+    }
+    var cur: [128]byte = [0; 128]
+    copyBytes(mut &cur, 0, normIn, inLen)
+    var curLen = inLen
+    let rootStr: &str = "/"
+    var tgt: [128]byte = [0; 128]
+    var baseBuf: [128]byte = [0; 128]
+    var nextBuf: [128]byte = [0; 128]
+
+    for _hop in 0..8 {
+        if stopAtMnt && isMntPath(&cur[0..curLen]) {
+            if curLen > len(outNorm) { return -36 }
+            copyBytes(outNorm, 0, &cur[0..curLen], curLen)
+            return i32(curLen)
+        }
+        var expanded = false
+        var pos = 1
+        while pos < curLen {
+            if cur[pos] == byte('/') {
+                let subIdx = v.find(&cur[0..pos])
+                if subIdx >= 0 && v.nodes[subIdx].isSymlink {
+                    let tLen = int(v.readFile(pm, subIdx, 0, mut &tgt))
+                    if tLen <= 0 { return -2 }
+                    var pEnd = pos - 1
+                    while pEnd > 0 && cur[pEnd] != byte('/') { pEnd -= 1 }
+                    let pSlice = if pEnd == 0 { rootStr.bytes() } else { &cur[0..pEnd] }
+                    let bLen = CoreVfs.normalizePath(pSlice, &tgt[0..tLen], mut &baseBuf)
+                    if bLen <= 0 { return -36 }
+                    let nLen = CoreVfs.normalizePath(&baseBuf[0..bLen], &cur[(pos + 1)..curLen], mut &nextBuf)
+                    if nLen <= 0 { return -36 }
+                    copyBytes(mut &cur, 0, &nextBuf[0..nLen], nLen)
+                    curLen = nLen
+                    expanded = true
+                    break
+                }
+            }
+            pos += 1
+        }
+        if expanded { continue }
+
+        if followLast {
+            let fIdx = v.find(&cur[0..curLen])
+            if fIdx >= 0 && v.nodes[fIdx].isSymlink {
+                let tLen = int(v.readFile(pm, fIdx, 0, mut &tgt))
+                if tLen <= 0 { return -2 }
+                var pEnd = curLen - 1
+                while pEnd > 0 && cur[pEnd] != byte('/') { pEnd -= 1 }
+                let pSlice = if pEnd == 0 { rootStr.bytes() } else { &cur[0..pEnd] }
+                let nLen = CoreVfs.normalizePath(pSlice, &tgt[0..tLen], mut &nextBuf)
+                if nLen <= 0 { return -36 }
+                copyBytes(mut &cur, 0, &nextBuf[0..nLen], nLen)
+                curLen = nLen
+                continue
+            }
+        }
+
+        if curLen > len(outNorm) { return -36 }
+        copyBytes(outNorm, 0, &cur[0..curLen], curLen)
+        return i32(curLen)
+    }
+    return -40 // -ELOOP
+}
+
 pub fn (v: mut &CoreVfs) truncateFile(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
@@ -409,6 +540,10 @@ pub fn (v: &CoreVfs) readFile(
         let src = arch.bootModuleSlice(v.nodes[nodeIdx].dataAddr + u64(offset), u64(n))
         for i in 0..n {
             dst[i] = src[i]
+        }
+    } else if v.nodes[nodeIdx].isSymlink && v.nodes[nodeIdx].dataAddr == 0 {
+        for i in 0..n {
+            dst[i] = v.nodes[nodeIdx].inlineTarget[int(offset) + i]
         }
     } else {
         if v.nodes[nodeIdx].dataAddr == 0 {
@@ -766,84 +901,47 @@ pub fn (v: mut &CoreVfs) loadTarArchive(
                     }
                 }
                 if slot >= 0 && !v.nodes[slot].isDir {
-                    v.nodes[slot].used     = true
-                    v.nodes[slot].isDir    = false
-                    v.nodes[slot].isInitrd = true
-                    v.nodes[slot].pathLen  = u16(normLen)
-                    v.nodes[slot].dataAddr = archiveVaddr + u64(off + 512)
-                    v.nodes[slot].size     = u32(fsize)
-                    v.nodes[slot].capBytes = 0
-                    v.nodes[slot].mode     = fmode
+                    v.nodes[slot].used      = true
+                    v.nodes[slot].isDir     = false
+                    v.nodes[slot].isInitrd  = true
+                    v.nodes[slot].isSymlink = false
+                    v.nodes[slot].pathLen   = u16(normLen)
+                    v.nodes[slot].dataAddr  = archiveVaddr + u64(off + 512)
+                    v.nodes[slot].size      = u32(fsize)
+                    v.nodes[slot].capBytes  = 0
+                    v.nodes[slot].mode      = fmode
                     copyBytes(mut &v.nodes[slot].path, 0, normSlice, normLen)
+                }
+            } else if typeflag == byte('2') {
+                var linkLen = 0
+                while linkLen < 100 && archive[off + 157 + linkLen] != 0 {
+                    linkLen += 1
+                }
+                if linkLen > 0 {
+                    v.ensureParentDirs(normSlice)
+                    var slot = v.find(normSlice)
+                    if slot < 0 {
+                        slot = v.allocFreeSlot()
+                        if slot >= 0 {
+                            v.nodes[slot] = emptyNode()
+                        }
+                    }
+                    if slot >= 0 && !v.nodes[slot].isDir {
+                        v.nodes[slot].used      = true
+                        v.nodes[slot].isDir     = false
+                        v.nodes[slot].isInitrd  = true
+                        v.nodes[slot].isSymlink = true
+                        v.nodes[slot].pathLen   = u16(normLen)
+                        v.nodes[slot].dataAddr  = archiveVaddr + u64(off + 157)
+                        v.nodes[slot].size      = u32(linkLen)
+                        v.nodes[slot].capBytes  = 0
+                        v.nodes[slot].mode      = DEFAULT_SYMLINK_MODE
+                        copyBytes(mut &v.nodes[slot].path, 0, normSlice, normLen)
+                    }
                 }
             }
         }
 
         off += 512 + padded
-    }
-
-    // Resolve ustar symlinks (typeflag '2') in up to 2 passes (handles chained symlinks)
-    for pass in 0..2 {
-        let _pass = pass
-        off = 0
-        while off + 512 <= total {
-            if archive[off] == 0 {
-                break
-            }
-            let fsize    = parseOctal(&archive[(off + 124)..(off + 136)])
-            let typeflag = archive[off + 156]
-            let remBytes = u64(total - off - 512)
-            if fsize > remBytes {
-                break
-            }
-            let padded = (int(fsize) + 511) & ~511
-
-            if typeflag == byte('2') {
-                var normPath: [64]byte = [0; 64]
-                let normLen = extractTarEntryPath(archive, off, mut &normPath)
-                if normLen > 0 {
-                    let normSlice = &normPath[0..normLen]
-                    var linkBuf: [100]byte = [0; 100]
-                    var linkLen = 0
-                    while linkLen < 100 && archive[off + 157 + linkLen] != 0 {
-                        linkBuf[linkLen] = archive[off + 157 + linkLen]
-                        linkLen += 1
-                    }
-                    if linkLen > 0 {
-                        let slash = findLastSlash(normSlice)
-                        let rootStr: &str = "/"
-                        let parentSlice = if slash <= 0 { rootStr.bytes() } else { &normSlice[0..slash] }
-                        var targetPath: [64]byte = [0; 64]
-                        let tLen = CoreVfs.normalizePath(parentSlice, &linkBuf[0..linkLen], mut &targetPath)
-                        if tLen > 0 {
-                            let tIdx = v.find(&targetPath[0..tLen])
-                            if tIdx >= 0 && v.nodes[tIdx].used && !v.nodes[tIdx].isDir && v.nodes[tIdx].isInitrd {
-                                v.ensureParentDirs(normSlice)
-                                var slot = v.find(normSlice)
-                                if slot < 0 {
-                                    slot = v.allocFreeSlot()
-                                    if slot >= 0 {
-                                        v.nodes[slot] = emptyNode()
-                                    }
-                                }
-                                if slot >= 0 && !v.nodes[slot].isDir {
-                                    v.nodes[slot].used     = true
-                                    v.nodes[slot].isDir    = false
-                                    v.nodes[slot].isInitrd = true
-                                    v.nodes[slot].pathLen  = u16(normLen)
-                                    v.nodes[slot].dataAddr = v.nodes[tIdx].dataAddr
-                                    v.nodes[slot].size     = v.nodes[tIdx].size
-                                    v.nodes[slot].capBytes = 0
-                                    v.nodes[slot].mode     = v.nodes[tIdx].mode
-                                    copyBytes(mut &v.nodes[slot].path, 0, normSlice, normLen)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            off += 512 + padded
-        }
     }
 }

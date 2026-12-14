@@ -4443,6 +4443,224 @@ def test_gate35_amd_vi_iommu(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def _busybox_test_script() -> bytes:
+    return (
+        "#!/bin/sh\n"
+        "set -e\n"
+        "mkdir -p /mnt/bb/src\n"
+        "echo \"banana\" > /mnt/bb/src/words.txt\n"
+        "echo \"apple\" >> /mnt/bb/src/words.txt\n"
+        "echo \"banana\" >> /mnt/bb/src/words.txt\n"
+        "echo \"cherry\" >> /mnt/bb/src/words.txt\n"
+        "echo \"10 alpha\" > /mnt/bb/src/nums.txt\n"
+        "echo \"25 beta\" >> /mnt/bb/src/nums.txt\n"
+        "echo \"7 gamma\" >> /mnt/bb/src/nums.txt\n"
+        "\n"
+        "CNT=$(cat /mnt/bb/src/words.txt | tr 'a-z' 'A-Z' | sort | uniq -c | wc -l)\n"
+        "GCNT=$(grep -c \"banana\" /mnt/bb/src/words.txt)\n"
+        "SED_OUT=$(sed 's/banana/mango/g' /mnt/bb/src/words.txt | grep -c \"mango\")\n"
+        "AWK_SUM=$(awk '{s += $1} END {print s}' /mnt/bb/src/nums.txt)\n"
+        "BC_VAL=$(echo \"2^32 + 12345\" | bc)\n"
+        "FILES=$(find /mnt/bb/src -type f | sort | wc -l)\n"
+        "\n"
+        "ln -s /mnt/bb/src/words.txt /mnt/bb/words.link\n"
+        "RL_OUT=$(readlink /mnt/bb/words.link)\n"
+        "LINK_LINES=$(cat /mnt/bb/words.link | wc -l)\n"
+        "\n"
+        "tar -czf /mnt/bb/bundle.tar.gz -C /mnt/bb src\n"
+        "mkdir -p /mnt/bb/out\n"
+        "tar -xzf /mnt/bb/bundle.tar.gz -C /mnt/bb/out\n"
+        "diff -r /mnt/bb/src /mnt/bb/out/src\n"
+        "SHA1=$(sha256sum /mnt/bb/src/words.txt | awk '{print $1}')\n"
+        "SHA2=$(sha256sum /mnt/bb/out/src/words.txt | awk '{print $1}')\n"
+        "test \"$SHA1\" = \"$SHA2\"\n"
+        "\n"
+        "cp /mnt/bb/src/words.txt /mnt/bb/tmp_copy.txt\n"
+        "mv /mnt/bb/tmp_copy.txt /mnt/bb/moved.txt\n"
+        "chmod 755 /mnt/bb/moved.txt\n"
+        "test -x /mnt/bb/moved.txt\n"
+        "rm /mnt/bb/moved.txt\n"
+        "\n"
+        "SUM=$((10 + 20 * 3))\n"
+        "for i in 1 2 3; do\n"
+        "  SUM=$((SUM + i))\n"
+        "done\n"
+        "\n"
+        "cat > /mnt/bb/summary.txt <<OUT\n"
+        "cnt=$CNT\n"
+        "gcnt=$GCNT\n"
+        "sed=$SED_OUT\n"
+        "awk=$AWK_SUM\n"
+        "bc=$BC_VAL\n"
+        "files=$FILES\n"
+        "rl=$RL_OUT\n"
+        "link_lines=$LINK_LINES\n"
+        "sha1=$SHA1\n"
+        "sha2=$SHA2\n"
+        "sum=$SUM\n"
+        "OUT\n"
+        "echo \"BUSYBOX_SUITE_ALL_PASS\"\n"
+    ).encode()
+
+
+def _run_busybox_ext4_gate(
+    tmpdir: Path,
+    kbuild: Path,
+    *,
+    gate_num: int,
+    label: str,
+    bb_bin: Path,
+    fs_label: str,
+) -> bytes:
+    gdir = tmpdir / f"gate{gate_num}_{label}"
+    iso_root = gdir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    launcher_elf = boot_dir / "busybox_launcher.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "busybox_launcher.c"),
+        "-o", str(launcher_elf),
+    ])
+
+    host_libs = collect_host_ldd_libs([bb_bin])
+    print(f"  [Gate {gate_num}] Packaging {bb_bin.name} ({bb_bin.stat().st_size} B) + deps: {sorted(host_libs.keys())}")
+
+    shebang_script = b"#!/bin/sh\necho \"SHEBANG_OK:$1\"\n"
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "bin/busybox", bb_bin.read_bytes(), 0o755)
+        add_tar_bytes(tf, "test_busybox.sh", _busybox_test_script(), 0o755)
+        add_tar_bytes(tf, "shebang_test.sh", shebang_script, 0o755)
+        for arcname, real_path in sorted(host_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/busybox_launcher.elf\n"
+        "    module_cmdline: busybox_launcher\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = gdir / "ext4_16m.img"
+    ext4_img.write_bytes(b"\0" * (16 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", fs_label, str(ext4_img)])
+
+    iso_path = gdir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext4_img, timeout=180)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate {gate_num} QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[core 0] mounted ustar initramfs",
+        "[busybox_launcher @ core 0] --install -s /bin verified PASS",
+        "[busybox_launcher @ core 0] #!/bin/sh shebang execve PASS",
+        "BUSYBOX_SUITE_ALL_PASS",
+        "[busybox_launcher @ core 0] GATE_BUSYBOX_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate {gate_num} log:\n{log}")
+
+    app_m = re.search(r"\[busybox_launcher @ core 0\] applets=(\d+) PASS", log)
+    if not app_m or int(app_m.group(1)) <= 200:
+        raise RuntimeError(f"Gate {gate_num} applet count invalid:\n{log}")
+    applets = int(app_m.group(1))
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate {gate_num} log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(
+            f"Gate {gate_num} leaked physical frames! Expected live_pages == 22 (zero-leak baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext4_img)])
+    print(f"  [Gate {gate_num} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    sum_dump = gdir / "summary_check.txt"
+    run_checked(["debugfs", "-R", f"dump /bb/summary.txt {sum_dump}", str(ext4_img)])
+    sum_bytes = sum_dump.read_bytes()
+
+    bundle_stat = run_checked(["debugfs", "-R", "stat /bb/bundle.tar.gz", str(ext4_img)])
+    bm = re.search(r"Project:\s+\d+\s+Size:\s+(\d+)", bundle_stat.stdout)
+    if "Type: regular" not in bundle_stat.stdout or not bm or int(bm.group(1)) <= 0:
+        raise RuntimeError(f"Gate {gate_num} /bb/bundle.tar.gz invalid:\n{bundle_stat.stdout}")
+
+    print(
+        f"  PASS Gate {gate_num} ({label} on Ring-3 ext4): applets={applets}, QEMU exit=33, "
+        f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 22), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+    return sum_bytes
+
+
+def test_gate36_lexell_busybox_on_ext4(tmpdir: Path, kbuild: Path) -> bytes:
+    print("[Gate 36] Booting 100%-Lexell BusyBox (`lexell/busybox/busybox.lxl`) on Ring-3 ext4...")
+    lex_bb = tmpdir / "lexell_busybox"
+    run_checked(
+        [
+            str(LXLC),
+            str(REPO_ROOT / "lexell" / "busybox" / "busybox.lxl"),
+            "-O",
+            "-o", str(lex_bb),
+        ],
+        env={"LXL_LIB": str(LXL_LIB)},
+    )
+    return _run_busybox_ext4_gate(
+        tmpdir, kbuild,
+        gate_num=36,
+        label="lexell_busybox",
+        bb_bin=lex_bb,
+        fs_label="lexbb4",
+    )
+
+
+def test_gate37_c_busybox_on_ext4(tmpdir: Path, kbuild: Path, expected_summary: bytes) -> None:
+    print("[Gate 37] Booting Unmodified Reference C BusyBox on Ring-3 ext4...")
+    c_bb = Path("/home/chris/Work/ref/busybox-dl/busybox/busybox")
+    if not c_bb.exists():
+        raise RuntimeError(f"Missing reference C BusyBox binary: {c_bb}")
+    c_summary = _run_busybox_ext4_gate(
+        tmpdir, kbuild,
+        gate_num=37,
+        label="c_busybox",
+        bb_bin=c_bb,
+        fs_label="cbb4",
+    )
+    if c_summary != expected_summary:
+        raise RuntimeError(
+            f"Gate 36 vs Gate 37 /mnt/bb/summary.txt mismatch!\n"
+            f"Lexell BusyBox ({len(expected_summary)} B):\n{expected_summary.decode(errors='replace')}\n"
+            f"C BusyBox ({len(c_summary)} B):\n{c_summary.decode(errors='replace')}"
+        )
+    print(f"  VERIFIED Gate 36 == Gate 37 /mnt/bb/summary.txt byte-for-byte match ({len(c_summary)} bytes)!")
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -4480,11 +4698,13 @@ def main() -> int:
         test_gate33_frr_commit_fence(tmpdir, kbuild)
         test_gate34_ring3_ext4_jbd2(tmpdir, kbuild)
         test_gate35_amd_vi_iommu(tmpdir, kbuild)
+        g36_summary = test_gate36_lexell_busybox_on_ext4(tmpdir, kbuild)
+        test_gate37_c_busybox_on_ext4(tmpdir, kbuild, g36_summary)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-35) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-37) PASSED!")
     return 0
 
 
