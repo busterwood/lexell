@@ -1,0 +1,304 @@
+// kernel/lexfs.lxl -- Non-blocking Ring-0 LexFS mount bridge & 64 KiB SHM channel ABI
+import "arch"
+import "./pmm"
+import "./vm"
+import "./ring"
+import "./uaccess"
+
+pub const LEXFS_SHM_MAGIC: u32   = 0x4C584653 // "LXFS"
+pub const LEXFS_SHM_VERSION: u32 = 1
+pub const LEXFS_SHM_PAGES: int   = 16
+pub const LEXFS_DATA_MAX: int    = 15 * 4096 // 61440 bytes
+pub const MAX_WAITERS: int       = 16
+pub const WAITER_MASK: int       = 15
+
+pub const SYS_LEXELL_FS_MOUNT: u64 = 465
+pub const SYS_LEXELL_FS_POLL: u64  = 466
+
+pub const OP_LOOKUP: u32         = 1
+pub const OP_STAT: u32           = 2
+pub const OP_OPEN_CREATE: u32    = 3
+pub const OP_READ: u32           = 4
+pub const OP_WRITE: u32          = 5
+pub const OP_TRUNCATE: u32       = 6
+pub const OP_MKDIR: u32          = 7
+pub const OP_RMDIR: u32          = 8
+pub const OP_UNLINK: u32         = 9
+pub const OP_READDIR: u32        = 10
+pub const OP_BUILD_DIR_PATH: u32 = 11
+pub const OP_RENAME: u32         = 12
+pub const OP_CHMOD: u32          = 13
+pub const OP_SYMLINK: u32        = 14
+pub const OP_READLINK: u32       = 15
+pub const OP_SYNC: u32           = 16
+pub const OP_SHUTDOWN: u32       = 17
+
+pub const REQ_OPEN: byte      = 1
+pub const REQ_STAT: byte      = 2
+pub const REQ_STATX: byte     = 3
+pub const REQ_ACCESS: byte    = 4
+pub const REQ_CHDIR: byte     = 5
+pub const REQ_FCHDIR: byte    = 6
+pub const REQ_MKDIR: byte     = 7
+pub const REQ_UNLINK: byte    = 8
+pub const REQ_RMDIR: byte     = 9
+pub const REQ_TRUNCATE: byte  = 10
+pub const REQ_RENAME: byte    = 11
+pub const REQ_CHMOD: byte     = 12
+pub const REQ_SYMLINK: byte   = 13
+pub const REQ_READLINK: byte  = 14
+pub const REQ_GETDENTS: byte  = 15
+pub const REQ_READ: byte      = 16
+pub const REQ_WRITE: byte     = 17
+pub const REQ_SYNC: byte      = 18
+pub const REQ_MMAP: byte      = 19
+pub const REQ_EXECVE: byte    = 20
+pub const REQ_LSEEK_END: byte = 21
+pub const REQ_UTIME: byte     = 22
+
+// Page 0 of the 64 KiB SHM channel (shared ABI with userspace/lexfsd.c)
+pub type LexFsShmHdr = extern value record {
+    pub magic: u32           // +0
+    pub version: u32         // +4
+    pub reqSeq: u32          // +8
+    pub op: u32              // +12
+    pub flags: u32           // +16
+    pub ino: u32             // +20
+    pub offset: u64          // +24
+    pub length: u64          // +32
+    pub mode: u32            // +40
+    pub pathLen: u32         // +44
+    pub path2Len: u32        // +48
+    pub pad0: u32            // +52
+    pub respStatus: int      // +56
+    pub respIno: u32         // +64
+    pub respMode: u32        // +68
+    pub respSize: u64        // +72
+    pub respNlink: u32       // +80
+    pub respDataLen: u32     // +84
+    pub respNextCursor: u64  // +88
+    pub path: [256]byte      // +96..351
+    pub path2: [256]byte     // +352..607
+}
+
+pub type LexFsReq = value record {
+    pub used: bool
+    pub tcbIdx: byte
+    pub reqKind: byte
+    pub updateOff: byte
+    pub phase: byte
+    pub pad0: byte
+    pub clientGen: u16
+    pub op: u32
+    pub flags: u32
+    pub ino: u32
+    pub dirfd1Ino: u32
+    pub dirfd2Ino: u32
+    pub mode: u32
+    pub fd: u16
+    pub pathLen: u16
+    pub path2Len: u16
+    pub pad1: u16
+    pub offset: u64
+    pub length: u64
+    pub done: u64
+    pub userVa: u64
+    pub arg0: u64
+    pub arg1: u64
+    pub arg2: u64
+    pub path: [128]byte
+    pub path2: [128]byte
+}
+
+pub type CoreLexFs = value record {
+    pub mounted: byte
+    pub starting: byte
+    pub wasMounted: byte
+    pub shuttingDown: byte
+    pub shutdownSent: byte
+    pub inFlight: byte
+    pub serverTcbIdx: byte
+    pub pad0: byte
+    pub serverGen: u16
+    pub generation: u16
+    pub waitHead: u16
+    pub waitTail: u16
+    pub waitCount: u16
+    pub pad1: u16
+    pub reqSeq: u32
+    pub shmPhys: [16]u64
+    pub waiters: [16]LexFsReq
+    pub active: LexFsReq
+}
+
+pub fn emptyReq(): LexFsReq {
+    return LexFsReq{
+        used: false, tcbIdx: 0, reqKind: 0, updateOff: 0, phase: 0, pad0: 0,
+        clientGen: 0, op: 0, flags: 0, ino: 0, dirfd1Ino: 0, dirfd2Ino: 0,
+        mode: 0, fd: 0, pathLen: 0, path2Len: 0, pad1: 0,
+        offset: 0, length: 0, done: 0, userVa: 0, arg0: 0, arg1: 0, arg2: 0,
+        path: [0; 128], path2: [0; 128]
+    }
+}
+
+pub fn isMountPath(normPath: &[byte]): bool {
+    let n = len(normPath)
+    if n == 4 && uaccess.bytesEqStr(normPath, "/mnt") { return true }
+    return n > 5 && normPath[0] == byte('/') && normPath[1] == byte('m') &&
+        normPath[2] == byte('n') && normPath[3] == byte('t') && normPath[4] == byte('/')
+}
+
+pub fn relPath(normPath: &[byte]): &[byte] {
+    let n = len(normPath)
+    return if n <= 5 { &normPath[n..n] } else { &normPath[5..n] }
+}
+
+pub fn shmReadBytes(fs: &CoreLexFs, pm: arch.PhysMapper, dst: mut &[byte]): int {
+    let total = len(dst)
+    var done = 0
+    while done < total && done < LEXFS_DATA_MAX {
+        let pIdx = 1 + (done >> 12)
+        let pOff = done & 0xfff
+        let avail = 4096 - pOff
+        let rem = total - done
+        let step = if rem < avail { rem } else { avail }
+        let page = pm.sliceMut[byte](fs.shmPhys[pIdx], 4096)
+        for i in 0..step { dst[done + i] = page[pOff + i] }
+        done += step
+    }
+    return done
+}
+
+pub fn shmReadToPhys(fs: &CoreLexFs, pm: arch.PhysMapper, dstPhys: u64, nbytes: int) {
+    var done = 0
+    while done < nbytes && done < LEXFS_DATA_MAX {
+        let pIdx = 1 + (done >> 12)
+        let pOff = done & 0xfff
+        let avail = 4096 - pOff
+        let rem = nbytes - done
+        let step = if rem < avail { rem } else { avail }
+        let src = pm.sliceMut[byte](fs.shmPhys[pIdx], 4096)
+        let dst = pm.sliceMut[byte](dstPhys + u64(done), step)
+        for i in 0..step { dst[i] = src[pOff + i] }
+        done += step
+    }
+}
+
+pub fn shmCopyUser(
+    fs: &CoreLexFs, pool: mut &pmm.FramePool, pm: arch.PhysMapper,
+    cr3: u64, userVa: u64, nbytes: int, toUser: bool
+): bool {
+    var done = 0
+    while done < nbytes && done < LEXFS_DATA_MAX {
+        let pIdx = 1 + (done >> 12)
+        let pOff = done & 0xfff
+        let avail = 4096 - pOff
+        let rem = nbytes - done
+        let step = if rem < avail { rem } else { avail }
+        let page = pm.sliceMut[byte](fs.shmPhys[pIdx], 4096)
+        let ok = if toUser {
+            uaccess.copyToUser(pool, pm, cr3, userVa + u64(done), &page[pOff..(pOff + step)])
+        } else {
+            uaccess.copyFromUser(pm, cr3, userVa + u64(done), mut &page[pOff..(pOff + step)])
+        }
+        if !ok { return false }
+        done += step
+    }
+    return true
+}
+
+pub fn fillStatBuf(ino: u32, mode: u32, size: u64, nlink: u32, st: mut &[byte]) {
+    ring.putU64LE(st, 8, u64(ino))
+    ring.putU64LE(st, 16, u64(nlink))
+    ring.putU32LE(st, 24, mode)
+    ring.putU64LE(st, 48, size)
+    ring.putU64LE(st, 56, 4096)
+    ring.putU64LE(st, 64, (size + 511) / 512)
+}
+
+pub fn writeActiveReqToShm(
+    fs: mut &CoreLexFs, pm: arch.PhysMapper, op: u32, flags: u32,
+    ino: u32, offset: u64, length: u64, mode: u32, copyPaths: bool
+) {
+    let hdr = pm.sliceMut[LexFsShmHdr](fs.shmPhys[0], 1)
+    fs.reqSeq = fs.reqSeq +% 1
+    hdr[0].magic = LEXFS_SHM_MAGIC
+    hdr[0].version = LEXFS_SHM_VERSION
+    hdr[0].reqSeq = fs.reqSeq
+    hdr[0].op = op
+    hdr[0].flags = flags
+    hdr[0].ino = ino
+    hdr[0].offset = offset
+    hdr[0].length = length
+    hdr[0].mode = mode
+    hdr[0].respStatus = 0
+    hdr[0].respDataLen = 0
+    if copyPaths {
+        let l1 = if int(fs.active.pathLen) > 127 { 127 } else { int(fs.active.pathLen) }
+        let l2 = if int(fs.active.path2Len) > 127 { 127 } else { int(fs.active.path2Len) }
+        hdr[0].pathLen = u32(l1)
+        hdr[0].path2Len = u32(l2)
+        for i in 0..l1 { hdr[0].path[i] = fs.active.path[i] }
+        hdr[0].path[l1] = 0
+        for i in 0..l2 { hdr[0].path2[i] = fs.active.path2[i] }
+        hdr[0].path2[l2] = 0
+    } else {
+        hdr[0].pathLen = 0
+        hdr[0].path2Len = 0
+        hdr[0].path[0] = 0
+        hdr[0].path2[0] = 0
+    }
+}
+
+pub fn (fs: mut &CoreLexFs) enqueueWaiter(req: LexFsReq): bool {
+    if int(fs.waitCount) >= MAX_WAITERS { return false }
+    let slot = int(fs.waitTail) & WAITER_MASK
+    fs.waiters[slot] = req
+    fs.waiters[slot].used = true
+    fs.waitTail = u16((slot + 1) & WAITER_MASK)
+    fs.waitCount += 1
+    return true
+}
+
+pub fn (fs: mut &CoreLexFs) popWaiter(): Option[LexFsReq] {
+    if fs.waitCount == 0 { return None }
+    let slot = int(fs.waitHead) & WAITER_MASK
+    let req = fs.waiters[slot]
+    fs.waiters[slot].used = false
+    fs.waitHead = u16((slot + 1) & WAITER_MASK)
+    fs.waitCount -= 1
+    return Some(req)
+}
+
+pub fn (fs: mut &CoreLexFs) pinShmPages(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, cr3: u64, shmVa: u64
+): bool {
+    if shmVa == 0 || (shmVa & 0xfff) != 0 || shmVa >= uaccess.USER_STACK_TOP { return false }
+    if (uaccess.USER_STACK_TOP - shmVa) < u64(LEXFS_SHM_PAGES * 4096) { return false }
+    var physArr: [16]u64 = [0; 16]
+    for p in 0..LEXFS_SHM_PAGES {
+        let va = shmVa + u64(p * 4096)
+        let _ = vm.resolveCowPage(pool, pm, cr3, va)
+        match vm.lookupUserPte(pm, cr3, va) {
+            Some(pte) {
+                if (pte & vm.PTE_MMIO) != 0 || (pte & vm.PTE_WRITABLE) == 0 { return false }
+                physArr[p] = pte & vm.PTE_ADDR_MASK
+            }
+            None { return false }
+        }
+    }
+    for p in 0..LEXFS_SHM_PAGES {
+        pool.incRef(pm, physArr[p])
+        fs.shmPhys[p] = physArr[p]
+    }
+    return true
+}
+
+pub fn (fs: mut &CoreLexFs) unpinShmPages(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    for p in 0..LEXFS_SHM_PAGES {
+        if fs.shmPhys[p] != 0 {
+            pool.freeFrame(pm, fs.shmPhys[p])
+            fs.shmPhys[p] = 0
+        }
+    }
+}

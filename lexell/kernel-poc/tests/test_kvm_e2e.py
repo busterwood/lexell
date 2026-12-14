@@ -214,6 +214,11 @@ def test_kernel_invariants(tmpdir: Path) -> Path:
         kbuild_c / "kernel.disasm.txt",
         "--emit-c cross-check",
     )
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "lexfsd.c"),
+        "-o", str(kbuild / "iso_root" / "boot" / "lexfsd.elf"),
+    ])
     return kbuild
 
 
@@ -711,6 +716,7 @@ def test_gate10_persistent_ext2(tmpdir: Path, kbuild: Path) -> None:
     boot_dir.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
 
     run_checked([
         MUSL_GCC, "-static", "-O2",
@@ -729,6 +735,8 @@ def test_gate10_persistent_ext2(tmpdir: Path, kbuild: Path) -> None:
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
         "    module_path: boot():/boot/ext2_test.elf\n"
         "    module_cmdline: ext2_test\n"
         "    module_path: boot():/boot/lexell_ring_worker_2blk.elf\n"
@@ -753,7 +761,7 @@ def test_gate10_persistent_ext2(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Gate 10 QEMU exited with status {rc} (expected 33)\n{log}")
 
     required_markers = [
-        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[lexfsd] mounted persistent ext2 filesystem at /mnt",
         "[ext2 test @ core 0] ALL GATE 10 PERSISTENT EXT2 CHECKS PASSED!",
         "[lexell worker @ core 1] ring complete: blocks=2 bytes=8192 io_syscalls=0 setup_syscalls=1",
         "[core 0] process exited cleanly with status 0",
@@ -771,9 +779,9 @@ def test_gate10_persistent_ext2(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Missing telemetry line in Gate 10 log:\n{log}")
 
     ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages > 26:
+    if live_pages > 24:
         raise RuntimeError(
-            f"Gate 10 leaked physical frames! Expected live_pages <= 26 (22 baseline + 2 ext2 scratch + 2 overhead), got live_pages={live_pages}\n{log}"
+            f"Gate 10 leaked physical frames! Expected live_pages <= 24 (22 baseline + 2 overhead), got live_pages={live_pages}\n{log}"
         )
 
     for line in log.splitlines():
@@ -1128,11 +1136,14 @@ def test_gate13_dynamic_elf_and_host_apps(tmpdir: Path, kbuild: Path) -> None:
             else:
                 add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
 
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
     (boot_dir / "limine.conf").write_text(
         "timeout: 0\n\n"
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
         "    module_path: boot():/boot/phase12_runner.elf\n"
         "    module_cmdline: phase12_runner\n"
         "    module_path: boot():/boot/initrd.tar\n"
@@ -1153,7 +1164,7 @@ def test_gate13_dynamic_elf_and_host_apps(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Gate 13 QEMU exited with status {rc} (expected 33)\n{log}")
 
     required_markers = [
-        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[lexfsd] mounted persistent ext2 filesystem at /mnt",
         "[core 0] mounted ustar initramfs",
         "[dyn_musl @ core 0] PASS: fib(15)=610 dlopen_fib(20)=6765",
         "[lua @ core 0] fib(15)=610 sorted=1,3,5,7,9 sin=1000",
@@ -1178,9 +1189,9 @@ def test_gate13_dynamic_elf_and_host_apps(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Missing telemetry line in Gate 13 log:\n{log}")
 
     ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages != 24:
+    if live_pages != 22:
         raise RuntimeError(
-            f"Gate 13 leaked physical frames! Expected live_pages == 24 (ext2 baseline), got live_pages={live_pages}\n{log}"
+            f"Gate 13 leaked physical frames! Expected live_pages == 22 (zero-leak baseline), got live_pages={live_pages}\n{log}"
         )
 
     for line in log.splitlines():
@@ -1480,11 +1491,14 @@ def test_gate16_outbound_net_and_ext2_subdirs(tmpdir: Path, kbuild: Path) -> Non
     with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
         add_tar_bytes(tf, "etc/host_port", f"{host_port}\n".encode("ascii"), 0o644)
 
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
     (boot_dir / "limine.conf").write_text(
         "timeout: 0\n\n"
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
         "    module_path: boot():/boot/phase14_net_ext2_test.elf\n"
         "    module_cmdline: phase14_net_ext2_test\n"
         "    module_path: boot():/boot/initrd.tar\n"
@@ -1516,7 +1530,7 @@ def test_gate16_outbound_net_and_ext2_subdirs(tmpdir: Path, kbuild: Path) -> Non
         raise RuntimeError(f"Gate 16 host echo server saw {host_seen!r}, expected [b'HELLO_HOST_TCP']\n{log}")
 
     required_markers = [
-        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[lexfsd] mounted persistent ext2 filesystem at /mnt",
         "[core 0] virtio-net-pci online (ip=10.0.2.15)",
         f"[phase14_net_ext2 @ core 0] PASS: outbound TCP connect(10.0.2.2:{host_port}) + getsockname/getpeername + sendmsg/recvmsg",
         "[phase14_net_ext2 @ core 0] PASS: 127.0.0.1:9090 loopback TCP client <-> server",
@@ -1539,9 +1553,9 @@ def test_gate16_outbound_net_and_ext2_subdirs(tmpdir: Path, kbuild: Path) -> Non
         raise RuntimeError(f"Missing telemetry line in Gate 16 log:\n{log}")
 
     ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages != 60:
+    if live_pages != 58:
         raise RuntimeError(
-            f"Gate 16 leaked physical frames! Expected live_pages == 60 (58 net + 2 ext2), got live_pages={live_pages}\n{log}"
+            f"Gate 16 leaked physical frames! Expected live_pages == 58 (net zero-leak), got live_pages={live_pages}\n{log}"
         )
 
     for line in log.splitlines():
@@ -1560,7 +1574,7 @@ def test_gate16_outbound_net_and_ext2_subdirs(tmpdir: Path, kbuild: Path) -> Non
 
     print(
         f"  PASS Gate 16: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
-        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 60 net+ext2 zero-leak), "
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 58 net zero-leak), "
         f"e2fsck=0, host_tcp_echo={host_seen[0]!r}, elapsed={elapsed_s:.2f}s"
     )
 
@@ -2012,11 +2026,14 @@ def test_gate20_native_lexell_app(tmpdir: Path, kbuild: Path) -> None:
             else:
                 add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
 
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
     (boot_dir / "limine.conf").write_text(
         "timeout: 0\n\n"
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
         "    module_path: boot():/boot/lexell_native_app.elf\n"
         "    module_cmdline: lexell_native_app\n"
         "    module_path: boot():/boot/initrd.tar\n"
@@ -2041,7 +2058,7 @@ def test_gate20_native_lexell_app(tmpdir: Path, kbuild: Path) -> None:
     expected_payload = f"LexellNativeGate20\n{summary}\nsha256={expected_sha256}\n"
 
     required_markers = [
-        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[lexfsd] mounted persistent ext2 filesystem at /mnt",
         "[core 0] mounted ustar initramfs",
         f"[lexell_native_app @ core 0] quicksort=ok sha256={expected_sha256} tmpfs=ok ext2=ok ffdc_bytes=",
         "LEXELL_NATIVE_GATE20_PASS",
@@ -2059,8 +2076,8 @@ def test_gate20_native_lexell_app(tmpdir: Path, kbuild: Path) -> None:
     if not tel_m:
         raise RuntimeError(f"Missing telemetry line in Gate 20 log:\n{log}")
     ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages != 24:
-        raise RuntimeError(f"Gate 20 leaked physical frames! Expected live_pages == 24, got {live_pages}\n{log}")
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 20 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
 
     for line in log.splitlines():
         if line.strip():
@@ -2079,7 +2096,7 @@ def test_gate20_native_lexell_app(tmpdir: Path, kbuild: Path) -> None:
 
     print(
         f"  PASS Gate 20: QEMU exit=33, ticks={ticks}, syscalls={syscalls}, preempts={preempts}, "
-        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 24), e2fsck=0, elapsed={elapsed_s:.2f}s"
+        f"virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 22), e2fsck=0, elapsed={elapsed_s:.2f}s"
     )
 
 
@@ -2212,11 +2229,14 @@ def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
             else:
                 add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
 
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir_b / "lexfsd.elf")
     (boot_dir_b / "limine.conf").write_text(
         "timeout: 0\n\n"
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
         "    module_path: boot():/boot/lexell_native_app.elf\n"
         "    module_cmdline: lexell_native_app\n"
         "    module_path: boot():/boot/initrd.tar\n"
@@ -2238,7 +2258,7 @@ def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
     expected_sha256 = hashlib.sha256(summary.encode()).hexdigest()
     expected_payload = f"LexellNativeGate20\n{summary}\nsha256={expected_sha256}\n"
     for marker in (
-        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[lexfsd] mounted persistent ext2 filesystem at /mnt",
         "[core 0] mounted ustar initramfs",
         f"[lexell_native_app @ core 0] quicksort=ok sha256={expected_sha256} tmpfs=ok ext2=ok ffdc_bytes=",
         "LEXELL_NATIVE_GATE20_PASS",
@@ -2255,8 +2275,8 @@ def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
     if not tel_b:
         raise RuntimeError(f"Missing telemetry line in Gate 21B log:\n{log_b}")
     ticks_b, syscalls_b, preempts_b, virqs_b, live_b = (int(x) for x in tel_b.groups())
-    if live_b != 24:
-        raise RuntimeError(f"Gate 21B leaked physical frames! Expected live_pages == 24, got {live_b}\n{log_b}")
+    if live_b != 22:
+        raise RuntimeError(f"Gate 21B leaked physical frames! Expected live_pages == 22, got {live_b}\n{log_b}")
 
     run_checked(["e2fsck", "-fn", str(ext2_img)])
     cat_res = run_checked(["debugfs", "-R", "cat /lexell_native.txt", str(ext2_img)])
@@ -2265,7 +2285,7 @@ def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
 
     print(
         f"  PASS Gate 21B (kernel_native.elf + lexell_native_app): QEMU exit=33, ticks={ticks_b}, "
-        f"syscalls={syscalls_b}, preempts={preempts_b}, virtio_irqs={virqs_b}, live_pages={live_b} (== 24), "
+        f"syscalls={syscalls_b}, preempts={preempts_b}, virtio_irqs={virqs_b}, live_pages={live_b} (== 22), "
         f"e2fsck=0, elapsed={elapsed_b:.2f}s"
     )
 
@@ -2370,11 +2390,14 @@ def test_gate22_cow_ext2_bash_python3(tmpdir: Path, kbuild: Path) -> None:
             else:
                 add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
 
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
     (boot_dir / "limine.conf").write_text(
         "timeout: 0\n\n"
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
         "    module_path: boot():/boot/phase17_test.elf\n"
         "    module_cmdline: phase17_test\n"
         "    module_path: boot():/boot/initrd.tar\n"
@@ -2395,7 +2418,7 @@ def test_gate22_cow_ext2_bash_python3(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Gate 22 QEMU exited with status {rc} (expected 33)\n{log}")
 
     for marker in (
-        "[core 0] mounted persistent ext2 filesystem at /mnt",
+        "[lexfsd] mounted persistent ext2 filesystem at /mnt",
         "[core 0] mounted ustar initramfs",
         "[phase17 @ core 0] COW fork() 4 MiB isolation PASS",
         "[phase17 @ core 0] host /usr/bin/bash pipeline output=5 PASS",
@@ -2415,9 +2438,9 @@ def test_gate22_cow_ext2_bash_python3(tmpdir: Path, kbuild: Path) -> None:
     if not tel_m:
         raise RuntimeError(f"Missing telemetry line in Gate 22 log:\n{log}")
     ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages != 24:
+    if live_pages != 22:
         raise RuntimeError(
-            f"Gate 22 leaked physical frames! Expected live_pages == 24 (ext2 baseline), got live_pages={live_pages}\n{log}"
+            f"Gate 22 leaked physical frames! Expected live_pages == 22 (zero-leak baseline), got live_pages={live_pages}\n{log}"
         )
 
     run_checked(["e2fsck", "-fn", str(ext2_img)])
@@ -2431,7 +2454,7 @@ def test_gate22_cow_ext2_bash_python3(tmpdir: Path, kbuild: Path) -> None:
     print(
         f"  PASS Gate 22 (COW fork + bash + Python 3.14 + 5 MiB ext2): QEMU exit=33, "
         f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
-        f"live_pages={live_pages} (== 24), e2fsck=0, elapsed={elapsed_s:.2f}s"
+        f"live_pages={live_pages} (== 22), e2fsck=0, elapsed={elapsed_s:.2f}s"
     )
 
 
@@ -4054,7 +4077,8 @@ def test_gate32_uefi_gpt_appliance(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Gate 32 QEMU exited with status {rc} (expected 33)\n{log}")
 
     for marker in (
-        "ext2: mounted GPT partition",
+        "[lexfsd] detected GPT partition 2 at LBA",
+        "[lexfsd] mounted persistent ext2 filesystem at /mnt",
         "hostname=lexell-uefi-appliance",
         "[xhci_drv] READY hid=1 storage=1",
         "[e1000e_drv] DHCP_LEASE ip=10.0.2.15",
@@ -4215,6 +4239,119 @@ def test_gate33_frr_commit_fence(tmpdir: Path, kbuild: Path) -> None:
     print(f"  PASS Gate 33: pre-commit FRR recovered + mid-commit tainted core fenced with FFDC, elapsed={elapsed_s:.2f}s")
 
 
+def test_gate34_ring3_ext4_jbd2(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 34] Running Milestone F1: Ring-3 ext4 (extents + metadata_csum + JBD2 replay) E2E...")
+    g34_dir = tmpdir / "gate34_ext4_jbd2"
+    iso_root = g34_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    lexfsd_elf = kbuild / "iso_root" / "boot" / "lexfsd.elf"
+
+    test_elf = boot_dir / "ext4_jbd2_test.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "ext4_jbd2_test.c"),
+        "-o", str(test_elf),
+    ])
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "sbin/lexfsd", lexfsd_elf.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/ext4_jbd2_test.elf\n"
+        "    module_cmdline: ext4_jbd2_test\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g34_dir / "ext4.img"
+    ext4_img.write_bytes(b"\0" * (16 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "lexext4", str(ext4_img)])
+
+    seed_src = g34_dir / "seed.txt"
+    seed_src.write_bytes(b"EXT4_SEED_HELLO\n")
+    run_checked(["debugfs", "-w", "-R", f"write {seed_src} /seed.txt", str(ext4_img)])
+
+    iso_path = g34_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext4_img, timeout=120)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 34 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    required_markers = [
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[ext4_jbd2_test @ core 0] /mnt/seed.txt verified (16 bytes)",
+        "[ext4_jbd2_test @ core 0] 1 MiB extent_1m.bin write + readback verified",
+        "[ext4_jbd2_test @ core 0] symlink + readlink verified",
+        "[ext4_jbd2_test @ core 0] rename verified",
+        "[ext4_jbd2_test @ core 0] truncate + unlink + fsync verified",
+        "[ext4_jbd2_test @ core 0] lexfsd exited with 99; checking -EIO while unmounted...",
+        "[lexfsd] jbd2: replayed",
+        "[ext4_jbd2_test @ core 0] PASS: JBD2 recovered /mnt/recovered_from_jbd2.txt = JBD2_REPLAY_OK_42",
+        "[ext4_jbd2_test @ core 0] ALL GATE 34 EXT4 + JBD2 REPLAY CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ]
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 34 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 34 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(
+            f"Gate 34 leaked physical frames! Expected live_pages == 22 (zero-leak baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext4_img)])
+    print("  [host e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    # Verify /extent_1m.bin, /renamed.txt, /recovered_from_jbd2.txt, and /dir/sub via debugfs
+    ext_dump = g34_dir / "extent_1m_check.bin"
+    run_checked(["debugfs", "-R", f"dump /extent_1m.bin {ext_dump}", str(ext4_img)])
+    got_1m = ext_dump.read_bytes()
+    expected_1m = bytes(((i * 131 + (i >> 8)) & 0xFF) for i in range(1024 * 1024))
+    if got_1m != expected_1m:
+        raise RuntimeError(f"Gate 34 host debugfs /extent_1m.bin mismatch (len={len(got_1m)})")
+
+    ren_res = run_checked(["debugfs", "-R", "cat /renamed.txt", str(ext4_img)])
+    if ren_res.stdout != "RENAME_OK\n":
+        raise RuntimeError(f"Gate 34 /renamed.txt mismatch: {ren_res.stdout!r}")
+
+    rec_res = run_checked(["debugfs", "-R", "cat /recovered_from_jbd2.txt", str(ext4_img)])
+    if rec_res.stdout != "JBD2_REPLAY_OK_42\n":
+        raise RuntimeError(f"Gate 34 /recovered_from_jbd2.txt mismatch: {rec_res.stdout!r}")
+
+    sub_res = run_checked(["debugfs", "-R", "stat /dir/sub", str(ext4_img)])
+    if "Type: directory" not in sub_res.stdout:
+        raise RuntimeError(f"Gate 34 /dir/sub not a directory:\n{sub_res.stdout}")
+
+    print(
+        f"  PASS Gate 34 (Ring-3 ext4 + extents + metadata_csum + JBD2 replay): QEMU exit=33, "
+        f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 22), e2fsck -fn clean, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -4250,11 +4387,12 @@ def main() -> int:
         test_gate31_appliance_supervisor_dhcp(tmpdir, kbuild)
         test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
         test_gate33_frr_commit_fence(tmpdir, kbuild)
+        test_gate34_ring3_ext4_jbd2(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-33) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-34) PASSED!")
     return 0
 
 

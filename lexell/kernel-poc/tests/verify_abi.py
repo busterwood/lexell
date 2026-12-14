@@ -32,6 +32,7 @@ import "./virtio_blk"
 import "./wlm"
 import "./ffdc"
 import "./vfio"
+import "./lexfs"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -51,14 +52,15 @@ pub fn bspMain(
     o: &ffdc.FfdcRecord,
     p: &ffdc.FfdcRing,
     q: &vfio.VfioDeviceInfo,
-    r: &vfio.VfioFaultInfo
+    r: &vfio.VfioFaultInfo,
+    s: &lexfs.LexFsShmHdr
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
-        q.bar0Va + r.faultCount
+        q.bar0Va + r.faultCount + u64(s.magic)
 }
 """
 
@@ -130,6 +132,8 @@ ABI_SPECS = [
         "f_fbBpp": 132,
         "f_apicIds": 136,
         "f_rsdpPhys": 152,
+        "f_mod3Vaddr": 160,
+        "f_mod3Size": 168,
     }),
     ("SavedRegs", "tcb_SavedRegs", 160, None, {
         "f_rax": 0,
@@ -258,6 +262,29 @@ ABI_SPECS = [
         "f_lastFaultSid": 28,
         "f_lastFaultReason": 30,
         "f_iommuEnabled": 31,
+    }),
+    ("LexFsShmHdr", "lexfs_LexFsShmHdr", 608, None, {
+        "f_magic": 0,
+        "f_version": 4,
+        "f_reqSeq": 8,
+        "f_op": 12,
+        "f_flags": 16,
+        "f_ino": 20,
+        "f_offset": 24,
+        "f_length": 32,
+        "f_mode": 40,
+        "f_pathLen": 44,
+        "f_path2Len": 48,
+        "f_pad0": 52,
+        "f_respStatus": 56,
+        "f_respIno": 64,
+        "f_respMode": 68,
+        "f_respSize": 72,
+        "f_respNlink": 80,
+        "f_respDataLen": 84,
+        "f_respNextCursor": 88,
+        "f_path": 96,
+        "f_path2": 352,
     }),
 ]
 

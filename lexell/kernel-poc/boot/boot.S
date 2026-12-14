@@ -529,82 +529,113 @@ _start_bsp:
     mov qword ptr [rbx + 24], r8        /* usablePhysLen */
 .Ldone_memmap:
 
-    /* Extract up to 3 boot modules */
+    /* Extract Limine boot modules (mod0/mod1/mod2 + optional mod3 "lexfsd") */
+    mov qword ptr [rbx + 32], 0
+    mov qword ptr [rbx + 40], 0
+    mov qword ptr [rbx + 48], 0
+    mov qword ptr [rbx + 56], 0
+    mov byte ptr [rbx + 66], 0
+    mov qword ptr [rbx + 72], 0
+    mov qword ptr [rbx + 80], 0
+    mov qword ptr [rbx + 160], 0
+    mov qword ptr [rbx + 168], 0
+
     mov rax, qword ptr [rip + limine_module_resp]
     test rax, rax
     jz .Ldone_mods
     mov rcx, qword ptr [rax + 8]        /* module_count */
     mov rsi, qword ptr [rax + 16]       /* modules** */
-    cmp rcx, 1
-    jl .Ldone_mods
-    mov rdi, qword ptr [rsi + 0]        /* limine_file*: [8]=address, [16]=size */
-    mov rax, qword ptr [rdi + 8]
-    mov qword ptr [rbx + 32], rax
-    mov rax, qword ptr [rdi + 16]
-    mov qword ptr [rbx + 40], rax
-    cmp rcx, 2
-    jl .Ldone_mods
-    mov rdi, qword ptr [rsi + 8]
+    xor r10d, r10d
+.Lmod_loop:
+    cmp r10, rcx
+    jge .Ldone_mods
+    mov rdi, qword ptr [rsi + r10 * 8]  /* limine_file* */
     mov rax, qword ptr [rdi + 32]       /* limine_file.string (module_cmdline) */
     test rax, rax
-    jz .Lmod1_regular
-    cmp byte ptr [rax + 0], 'i'
-    jne .Lmod1_regular
-    cmp byte ptr [rax + 1], 'n'
-    jne .Lmod1_regular
-    cmp byte ptr [rax + 2], 'i'
-    jne .Lmod1_regular
-    cmp byte ptr [rax + 3], 't'
-    jne .Lmod1_regular
-    cmp byte ptr [rax + 4], 'r'
-    jne .Lmod1_regular
+    jz .Lmod_regular
+
+    /* Check "lexfsd" -> mod3 (+160/+168) */
+    cmp byte ptr [rax + 0], 'l'
+    jne .Lmod_chk_initrd
+    cmp byte ptr [rax + 1], 'e'
+    jne .Lmod_chk_initrd
+    cmp byte ptr [rax + 2], 'x'
+    jne .Lmod_chk_initrd
+    cmp byte ptr [rax + 3], 'f'
+    jne .Lmod_chk_initrd
+    cmp byte ptr [rax + 4], 's'
+    jne .Lmod_chk_initrd
     cmp byte ptr [rax + 5], 'd'
-    jne .Lmod1_regular
-    mov rax, qword ptr [rdi + 8]
-    mov qword ptr [rbx + 72], rax
-    mov rax, qword ptr [rdi + 16]
-    mov qword ptr [rbx + 80], rax
+    jne .Lmod_chk_initrd
+    mov r8, qword ptr [rdi + 8]
+    mov qword ptr [rbx + 160], r8
+    mov r8, qword ptr [rdi + 16]
+    mov qword ptr [rbx + 168], r8
+    jmp .Lmod_next
+
+.Lmod_chk_initrd:
+    cmp byte ptr [rax + 0], 'i'
+    jne .Lmod_chk_exec
+    cmp byte ptr [rax + 1], 'n'
+    jne .Lmod_chk_exec
+    cmp byte ptr [rax + 2], 'i'
+    jne .Lmod_chk_exec
+    cmp byte ptr [rax + 3], 't'
+    jne .Lmod_chk_exec
+    cmp byte ptr [rax + 4], 'r'
+    jne .Lmod_chk_exec
+    cmp byte ptr [rax + 5], 'd'
+    jne .Lmod_chk_exec
+    mov r8, qword ptr [rdi + 8]
+    mov qword ptr [rbx + 72], r8
+    mov r8, qword ptr [rdi + 16]
+    mov qword ptr [rbx + 80], r8
     mov byte ptr [rbx + 66], 2          /* mod2NoSpawn = 2 ("initrd") */
-    jmp .Ldone_mods
-.Lmod1_regular:
-    mov rax, qword ptr [rdi + 8]
-    mov qword ptr [rbx + 48], rax
-    mov rax, qword ptr [rdi + 16]
-    mov qword ptr [rbx + 56], rax
-    cmp rcx, 3
-    jl .Ldone_mods
-    mov rdi, qword ptr [rsi + 16]
-    mov rax, qword ptr [rdi + 8]
-    mov qword ptr [rbx + 72], rax
-    mov rax, qword ptr [rdi + 16]
-    mov qword ptr [rbx + 80], rax
-    mov rax, qword ptr [rdi + 32]       /* limine_file.string (module_cmdline) */
-    test rax, rax
-    jz .Ldone_mods
+    jmp .Lmod_next
+
+.Lmod_chk_exec:
     cmp byte ptr [rax + 0], 'e'
-    jne .Lcheck_initrd
+    jne .Lmod_regular
     cmp byte ptr [rax + 1], 'x'
-    jne .Ldone_mods
+    jne .Lmod_regular
     cmp byte ptr [rax + 2], 'e'
-    jne .Ldone_mods
+    jne .Lmod_regular
     cmp byte ptr [rax + 3], 'c'
-    jne .Ldone_mods
+    jne .Lmod_regular
+    mov r8, qword ptr [rdi + 8]
+    mov qword ptr [rbx + 72], r8
+    mov r8, qword ptr [rdi + 16]
+    mov qword ptr [rbx + 80], r8
     mov byte ptr [rbx + 66], 1          /* mod2NoSpawn = 1 ("exec") */
-    jmp .Ldone_mods
-.Lcheck_initrd:
-    cmp byte ptr [rax + 0], 'i'
-    jne .Ldone_mods
-    cmp byte ptr [rax + 1], 'n'
-    jne .Ldone_mods
-    cmp byte ptr [rax + 2], 'i'
-    jne .Ldone_mods
-    cmp byte ptr [rax + 3], 't'
-    jne .Ldone_mods
-    cmp byte ptr [rax + 4], 'r'
-    jne .Ldone_mods
-    cmp byte ptr [rax + 5], 'd'
-    jne .Ldone_mods
-    mov byte ptr [rbx + 66], 2          /* mod2NoSpawn = 2 ("initrd") */
+    jmp .Lmod_next
+
+.Lmod_regular:
+    cmp qword ptr [rbx + 32], 0
+    jne .Lmod_try1
+    mov r8, qword ptr [rdi + 8]
+    mov qword ptr [rbx + 32], r8
+    mov r8, qword ptr [rdi + 16]
+    mov qword ptr [rbx + 40], r8
+    jmp .Lmod_next
+.Lmod_try1:
+    cmp qword ptr [rbx + 48], 0
+    jne .Lmod_try2
+    mov r8, qword ptr [rdi + 8]
+    mov qword ptr [rbx + 48], r8
+    mov r8, qword ptr [rdi + 16]
+    mov qword ptr [rbx + 56], r8
+    jmp .Lmod_next
+.Lmod_try2:
+    cmp qword ptr [rbx + 72], 0
+    jne .Lmod_next
+    mov r8, qword ptr [rdi + 8]
+    mov qword ptr [rbx + 72], r8
+    mov r8, qword ptr [rdi + 16]
+    mov qword ptr [rbx + 80], r8
+
+.Lmod_next:
+    inc r10
+    jmp .Lmod_loop
 .Ldone_mods:
 
     /* Extract Limine linear framebuffer (first available framebuffer) */

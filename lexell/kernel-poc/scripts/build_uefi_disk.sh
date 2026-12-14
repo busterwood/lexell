@@ -46,6 +46,7 @@ else
 fi
 
 "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexinit.c" -o "${ESP_ROOT}/boot/lexinit.elf"
+"${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexfsd.c" -o "${ESP_ROOT}/boot/lexfsd.elf"
 
 for bin_name in e1000e_drv xhci_drv u_cat u_ls u_wc mini_sh; do
     "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/${bin_name}.c" -o "${PART2_ROOT}/bin/${bin_name}"
@@ -63,6 +64,8 @@ serial: yes
 /LexellKernel UEFI Appliance
     protocol: limine
     path: boot():/boot/kernel.elf
+    module_path: boot():/boot/lexfsd.elf
+    module_cmdline: lexfsd
     module_path: boot():/boot/lexinit.elf
     module_cmdline: lexinit_uefi
 EOF
