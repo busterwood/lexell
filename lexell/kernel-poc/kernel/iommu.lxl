@@ -1,7 +1,11 @@
-// kernel/iommu.lxl -- Intel VT-d IOMMU DMA translation, Root/Context/SLPT tables, IOTLB invalidation & fault polling
+// kernel/iommu.lxl -- Intel VT-d & AMD-Vi IOMMU DMA translation, SLPT/v1 tables, invalidation & fault polling
 import "arch"
 import "./pmm"
 import "./vm"
+
+pub const IOMMU_NONE: byte  = 0
+pub const IOMMU_VTD: byte   = 1
+pub const IOMMU_AMDVI: byte = 2
 
 const VTD_CAP_REG: u64    = 0x08
 const VTD_ECAP_REG: u64   = 0x10
@@ -26,20 +30,52 @@ const SLPT_W: u64         = 1 << 1
 const SLPT_RW: u64        = SLPT_R | SLPT_W
 const SLPT_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000
 
+const AMD_DTE_BASE_REG: u64 = 0x0000
+const AMD_CMD_BASE_REG: u64 = 0x0008
+const AMD_EVT_BASE_REG: u64 = 0x0010
+const AMD_CTRL_REG: u64     = 0x0018
+const AMD_EFR_REG: u64      = 0x0030
+const AMD_CMD_HEAD_REG: u64 = 0x2000
+const AMD_CMD_TAIL_REG: u64 = 0x2008
+const AMD_EVT_HEAD_REG: u64 = 0x2010
+const AMD_EVT_TAIL_REG: u64 = 0x2018
+const AMD_STATUS_REG: u64   = 0x2020
+
+const AMD_CTRL_IOMMU_EN: u64  = 1 << 0
+const AMD_CTRL_EVTLOG_EN: u64 = 1 << 2
+const AMD_CTRL_CMDBUF_EN: u64 = 1 << 12
+
+const AMD_DTE_V: u64  = 1 << 0
+const AMD_DTE_TV: u64 = 1 << 1
+const AMD_DTE_IR: u64 = 0x2000_0000_0000_0000
+const AMD_DTE_IW: u64 = 0x4000_0000_0000_0000
+const AMD_PTE_PR: u64 = 1 << 0
+
+const AMD_CMD_INVAL_DEVTAB: u64 = 0x02
+const AMD_CMD_INVAL_PAGES: u64  = 0x03
+const AMD_CMD_INVAL_ALL: u64    = 0x08
+
 pub type CoreIommu = value record {
     pub enabled: bool
     pub passThroughSupported: bool
+    pub kind: byte
     pub sagawBits: byte
     pub aw: byte
+    pub pad0: byte
     pub nfr: u16
-    pub pad0: u16
     pub mmioBase: u64
     pub cap: u64
     pub ecap: u64
     pub rootPhys: u64
     pub bus0CtxPhys: u64
+    pub dtePhys: u64
+    pub cmdBufPhys: u64
+    pub evtLogPhys: u64
+    pub hhdmBase: u64
     pub froOffset: u32
     pub iroOffset: u32
+    pub cmdTail: u32
+    pub evtHead: u32
     pub faultCount: u64
     pub lastFaultAddr: u64
     pub lastFaultSid: u16
@@ -51,17 +87,24 @@ pub fn (CoreIommu) empty(): CoreIommu {
     return CoreIommu{
         enabled: false,
         passThroughSupported: false,
+        kind: IOMMU_NONE,
         sagawBits: 0,
         aw: 2,
-        nfr: 0,
         pad0: 0,
+        nfr: 0,
         mmioBase: 0,
         cap: 0,
         ecap: 0,
         rootPhys: 0,
         bus0CtxPhys: 0,
+        dtePhys: 0,
+        cmdBufPhys: 0,
+        evtLogPhys: 0,
+        hhdmBase: 0,
         froOffset: 0,
         iroOffset: 0,
+        cmdTail: 0,
+        evtHead: 0,
         faultCount: 0,
         lastFaultAddr: 0,
         lastFaultSid: 0,
@@ -90,8 +133,32 @@ fn (iom: &CoreIommu) writeGcmdAndWait(cmdBit: u32, stsBit: u32): bool {
     return false
 }
 
+fn (iom: &CoreIommu) amdSendCmd(lo: u64, hi: u64) {
+    if iom.mmioBase == 0 || iom.cmdBufPhys == 0 || iom.hhdmBase == 0 {
+        return
+    }
+    let tail = arch.mmioRead32(iom.mmioBase + AMD_CMD_TAIL_REG) & 0x0ff0
+    let slotVa = iom.hhdmBase + iom.cmdBufPhys + u64(tail)
+    arch.mmioWrite64(slotVa + 0, lo)
+    arch.mmioWrite64(slotVa + 8, hi)
+    let nextTail = (tail + 16) & 0x0ff0
+    arch.mmioWrite64(iom.mmioBase + AMD_CMD_TAIL_REG, u64(nextTail))
+    var tries = 0
+    while tries < 10_000_000 {
+        if (arch.mmioRead32(iom.mmioBase + AMD_CMD_HEAD_REG) & 0x7ff0) == nextTail {
+            return
+        }
+        arch.spinHint()
+        tries += 1
+    }
+}
+
 pub fn (iom: &CoreIommu) invalidateContextGlobal() {
     if iom.mmioBase == 0 {
+        return
+    }
+    if iom.kind == IOMMU_AMDVI {
+        iom.amdSendCmd(AMD_CMD_INVAL_ALL << 60, 0)
         return
     }
     // ICC (bit 63) | CIRG=Global (1 << 61)
@@ -108,6 +175,10 @@ pub fn (iom: &CoreIommu) invalidateContextGlobal() {
 
 pub fn (iom: &CoreIommu) invalidateIotlbGlobal() {
     if iom.mmioBase == 0 {
+        return
+    }
+    if iom.kind == IOMMU_AMDVI {
+        iom.amdSendCmd(AMD_CMD_INVAL_ALL << 60, 0)
         return
     }
     let reg = iom.mmioBase + u64(iom.iroOffset) + 8
@@ -139,6 +210,8 @@ pub fn (iom: mut &CoreIommu) initOnBsp(
         Err(_) { return false }
     }
 
+    iom.kind     = IOMMU_VTD
+    iom.hhdmBase = hhdmBase
     iom.mmioBase = hhdmBase + drhdPhys
     iom.cap      = mmioRead64(iom.mmioBase + VTD_CAP_REG)
     iom.ecap     = mmioRead64(iom.mmioBase + VTD_ECAP_REG)
@@ -219,6 +292,70 @@ pub fn (iom: mut &CoreIommu) initOnBsp(
     return true
 }
 
+pub fn (iom: mut &CoreIommu) initAmdViOnBsp(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    hhdmBase: u64,
+    ivrsPhys: u64
+): bool {
+    iom = CoreIommu.empty()
+    if ivrsPhys == 0 {
+        return false
+    }
+    match vm.mapKernelMmioRange(pool, pm, kernelCr3, ivrsPhys, 4 * pmm.PAGE_SIZE) {
+        Ok(_)  {}
+        Err(_) { return false }
+    }
+
+    let dtePhys = match pool.allocContiguousZeroed(pm, 2) { Some(p) { p } None { 0 } }
+    let cmdPhys = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    let evtPhys = match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    if dtePhys == 0 || cmdPhys == 0 || evtPhys == 0 {
+        if dtePhys != 0 {
+            pool.freeFrame(pm, dtePhys)
+            pool.freeFrame(pm, dtePhys + pmm.PAGE_SIZE)
+        }
+        if cmdPhys != 0 { pool.freeFrame(pm, cmdPhys) }
+        if evtPhys != 0 { pool.freeFrame(pm, evtPhys) }
+        return false
+    }
+
+    iom.kind                 = IOMMU_AMDVI
+    iom.aw                   = 2
+    iom.passThroughSupported = true
+    iom.mmioBase             = hhdmBase + ivrsPhys
+    iom.hhdmBase             = hhdmBase
+    iom.dtePhys              = dtePhys
+    iom.cmdBufPhys           = cmdPhys
+    iom.evtLogPhys           = evtPhys
+    iom.cap                  = mmioRead64(iom.mmioBase + AMD_EFR_REG)
+
+    // Initialize all 256 Bus 0 DTEs to Pass-Through (V=1, TV=0, IR=1, IW=1)
+    let dteTbl = pm.sliceMut[u64](dtePhys, 1024)
+    let ptLo: u64 = AMD_DTE_V | AMD_DTE_IR | AMD_DTE_IW
+    for i in 0..256 {
+        dteTbl[i * 4 + 0] = ptLo
+    }
+
+    arch.mmioWrite64(iom.mmioBase + AMD_DTE_BASE_REG, (dtePhys & SLPT_ADDR_MASK) | 1)
+    arch.mmioWrite64(iom.mmioBase + AMD_CMD_BASE_REG, (cmdPhys & SLPT_ADDR_MASK) | (u64(8) << 56))
+    arch.mmioWrite64(iom.mmioBase + AMD_EVT_BASE_REG, (evtPhys & SLPT_ADDR_MASK) | (u64(8) << 56))
+
+    arch.mmioWrite64(iom.mmioBase + AMD_CMD_HEAD_REG, 0)
+    arch.mmioWrite64(iom.mmioBase + AMD_CMD_TAIL_REG, 0)
+    arch.mmioWrite64(iom.mmioBase + AMD_EVT_HEAD_REG, 0)
+    arch.mmioWrite64(iom.mmioBase + AMD_EVT_TAIL_REG, 0)
+    iom.cmdTail = 0
+    iom.evtHead = 0
+
+    arch.mmioWrite64(iom.mmioBase + AMD_CTRL_REG, AMD_CTRL_IOMMU_EN | AMD_CTRL_EVTLOG_EN | AMD_CTRL_CMDBUF_EN)
+    iom.enabled = true
+    iom.amdSendCmd(AMD_CMD_INVAL_ALL << 60, 0)
+    iom.cmdTail = arch.mmioRead32(iom.mmioBase + AMD_CMD_TAIL_REG) & 0x0ff0
+    return true
+}
+
 pub fn (iom: &CoreIommu) attachDeviceSlpt(
     pm: arch.PhysMapper,
     bus: byte,
@@ -227,15 +364,36 @@ pub fn (iom: &CoreIommu) attachDeviceSlpt(
     domainId: u16,
     slptRootPhys: u64
 ) {
-    if !iom.enabled || bus != 0 || iom.bus0CtxPhys == 0 {
+    if !iom.enabled || bus != 0 {
         return
     }
-    let ctxIdx = (int(dev & 0x1f) << 3) | int(func & 0x07)
+    let sid = (int(dev & 0x1f) << 3) | int(func & 0x07)
+    if iom.kind == IOMMU_AMDVI {
+        if iom.dtePhys == 0 {
+            return
+        }
+        let dteTbl = pm.sliceMut[u64](iom.dtePhys, 1024)
+        let base = sid * 4
+        arch.storeReleaseU64(mut &dteTbl[base + 0], 0)
+        dteTbl[base + 1] = u64(domainId) & 0xffff
+        dteTbl[base + 2] = 0
+        dteTbl[base + 3] = 0
+        arch.storeReleaseU64(
+            mut &dteTbl[base + 0],
+            AMD_DTE_V | AMD_DTE_TV | (u64(4) << 9) | (slptRootPhys & SLPT_ADDR_MASK) | AMD_DTE_IR | AMD_DTE_IW
+        )
+        iom.amdSendCmd((AMD_CMD_INVAL_DEVTAB << 60) | u64(sid), 0)
+        iom.amdSendCmd((AMD_CMD_INVAL_PAGES << 60) | (u64(domainId) << 32), 0x7fff_ffff_ffff_f003)
+        return
+    }
+    if iom.bus0CtxPhys == 0 {
+        return
+    }
     let ctxTbl = pm.sliceMut[u64](iom.bus0CtxPhys, 512)
-    arch.storeReleaseU64(mut &ctxTbl[ctxIdx * 2 + 0], 0)
-    ctxTbl[ctxIdx * 2 + 1] = (u64(domainId) << 8) | u64(iom.aw)
+    arch.storeReleaseU64(mut &ctxTbl[sid * 2 + 0], 0)
+    ctxTbl[sid * 2 + 1] = (u64(domainId) << 8) | u64(iom.aw)
     arch.storeReleaseU64(
-        mut &ctxTbl[ctxIdx * 2 + 0],
+        mut &ctxTbl[sid * 2 + 0],
         (slptRootPhys & SLPT_ADDR_MASK) | CTX_TT_TRANSLATED | CTX_P
     )
     iom.invalidateContextGlobal()
@@ -248,13 +406,31 @@ pub fn (iom: &CoreIommu) detachDevice(
     dev: byte,
     func: byte
 ) {
-    if !iom.enabled || bus != 0 || iom.bus0CtxPhys == 0 {
+    if !iom.enabled || bus != 0 {
         return
     }
-    let ctxIdx = (int(dev & 0x1f) << 3) | int(func & 0x07)
+    let sid = (int(dev & 0x1f) << 3) | int(func & 0x07)
+    if iom.kind == IOMMU_AMDVI {
+        if iom.dtePhys == 0 {
+            return
+        }
+        let dteTbl = pm.sliceMut[u64](iom.dtePhys, 1024)
+        let base = sid * 4
+        arch.storeReleaseU64(mut &dteTbl[base + 0], 0)
+        dteTbl[base + 1] = 0
+        dteTbl[base + 2] = 0
+        dteTbl[base + 3] = 0
+        arch.storeReleaseU64(mut &dteTbl[base + 0], AMD_DTE_V | AMD_DTE_IR | AMD_DTE_IW)
+        iom.amdSendCmd((AMD_CMD_INVAL_DEVTAB << 60) | u64(sid), 0)
+        iom.amdSendCmd(AMD_CMD_INVAL_ALL << 60, 0)
+        return
+    }
+    if iom.bus0CtxPhys == 0 {
+        return
+    }
     let ctxTbl = pm.sliceMut[u64](iom.bus0CtxPhys, 512)
-    arch.storeReleaseU64(mut &ctxTbl[ctxIdx * 2 + 0], 0)
-    ctxTbl[ctxIdx * 2 + 1] = 0
+    arch.storeReleaseU64(mut &ctxTbl[sid * 2 + 0], 0)
+    ctxTbl[sid * 2 + 1] = 0
     iom.invalidateContextGlobal()
     iom.invalidateIotlbGlobal()
 }
@@ -263,19 +439,25 @@ fn slptWalkOrAlloc(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     tablePhys: u64,
-    idx: int
+    idx: int,
+    presentMask: u64,
+    entryFlags: u64
 ): Option[u64] {
     let tbl   = pm.sliceMut[u64](tablePhys, 512)
     let entry = tbl[idx & 511]
-    if (entry & SLPT_RW) != 0 {
+    if (entry & presentMask) != 0 {
         return Some(entry & SLPT_ADDR_MASK)
     }
     let child = match pool.allocZeroed(pm) {
         Some(p) { p }
         None    { return None }
     }
-    tbl[idx & 511] = child | SLPT_RW
+    tbl[idx & 511] = child | entryFlags
     return Some(child)
+}
+
+fn amdDirFlags(nextLevel: byte): u64 {
+    return AMD_PTE_PR | (u64(nextLevel) << 9) | AMD_DTE_IR | AMD_DTE_IW
 }
 
 pub fn (iom: &CoreIommu) mapSlptPage(
@@ -289,29 +471,38 @@ pub fn (iom: &CoreIommu) mapSlptPage(
     if slptRootPhys == 0 {
         return false
     }
-    if iom.aw == 1 && (iova >> 39) != 0 {
+    let isAmd = iom.kind == IOMMU_AMDVI
+    if !isAmd && iom.aw == 1 && (iova >> 39) != 0 {
         return false
     }
-    if iom.aw == 2 && (iova >> 48) != 0 {
+    if (isAmd || iom.aw == 2) && (iova >> 48) != 0 {
         return false
     }
+    let presentMask = if isAmd { AMD_PTE_PR } else { SLPT_RW }
     var tblPhys = slptRootPhys
-    if iom.aw == 2 {
-        tblPhys = match slptWalkOrAlloc(pool, pm, tblPhys, int((iova >> 39) & 511)) {
+    if isAmd || iom.aw == 2 {
+        let f4 = if isAmd { amdDirFlags(3) } else { SLPT_RW }
+        tblPhys = match slptWalkOrAlloc(pool, pm, tblPhys, int((iova >> 39) & 511), presentMask, f4) {
             Some(p) { p }
             None    { return false }
         }
     }
-    tblPhys = match slptWalkOrAlloc(pool, pm, tblPhys, int((iova >> 30) & 511)) {
+    let f3 = if isAmd { amdDirFlags(2) } else { SLPT_RW }
+    tblPhys = match slptWalkOrAlloc(pool, pm, tblPhys, int((iova >> 30) & 511), presentMask, f3) {
         Some(p) { p }
         None    { return false }
     }
-    tblPhys = match slptWalkOrAlloc(pool, pm, tblPhys, int((iova >> 21) & 511)) {
+    let f2 = if isAmd { amdDirFlags(1) } else { SLPT_RW }
+    tblPhys = match slptWalkOrAlloc(pool, pm, tblPhys, int((iova >> 21) & 511), presentMask, f2) {
         Some(p) { p }
         None    { return false }
     }
     let pt        = pm.sliceMut[u64](tblPhys, 512)
-    let leafFlags = if writable { SLPT_RW } else { SLPT_R }
+    let leafFlags = if isAmd {
+        AMD_PTE_PR | AMD_DTE_IR | (if writable { AMD_DTE_IW } else { 0 })
+    } else {
+        if writable { SLPT_RW } else { SLPT_R }
+    }
     pt[int((iova >> 12) & 511)] = (physFrame & SLPT_ADDR_MASK) | leafFlags
     return true
 }
@@ -324,19 +515,27 @@ pub fn (iom: &CoreIommu) unmapSlptPage(
     if slptRootPhys == 0 {
         return false
     }
+    let isAmd = iom.kind == IOMMU_AMDVI
+    if !isAmd && iom.aw == 1 && (iova >> 39) != 0 {
+        return false
+    }
+    if (isAmd || iom.aw == 2) && (iova >> 48) != 0 {
+        return false
+    }
+    let presentMask = if isAmd { AMD_PTE_PR } else { SLPT_RW }
     var tblPhys = slptRootPhys
-    if iom.aw == 2 {
+    if isAmd || iom.aw == 2 {
         let l4 = pm.sliceMut[u64](tblPhys, 512)
         let e4 = l4[int((iova >> 39) & 511)]
-        if (e4 & SLPT_RW) == 0 { return false }
+        if (e4 & presentMask) == 0 { return false }
         tblPhys = e4 & SLPT_ADDR_MASK
     }
     let l3 = pm.sliceMut[u64](tblPhys, 512)
     let e3 = l3[int((iova >> 30) & 511)]
-    if (e3 & SLPT_RW) == 0 { return false }
+    if (e3 & presentMask) == 0 { return false }
     let l2 = pm.sliceMut[u64](e3 & SLPT_ADDR_MASK, 512)
     let e2 = l2[int((iova >> 21) & 511)]
-    if (e2 & SLPT_RW) == 0 { return false }
+    if (e2 & presentMask) == 0 { return false }
     let pt    = pm.sliceMut[u64](e2 & SLPT_ADDR_MASK, 512)
     let ptIdx = int((iova >> 12) & 511)
     let old   = pt[ptIdx]
@@ -344,19 +543,19 @@ pub fn (iom: &CoreIommu) unmapSlptPage(
     if iom.enabled {
         iom.invalidateIotlbGlobal()
     }
-    return (old & SLPT_RW) != 0
+    return (old & presentMask) != 0
 }
 
-fn freeSlptLevel3(pool: mut &pmm.FramePool, pm: arch.PhysMapper, pdptPhys: u64) {
+fn freeSlptLevel3(pool: mut &pmm.FramePool, pm: arch.PhysMapper, pdptPhys: u64, presentMask: u64) {
     let pdpt = pm.sliceMut[u64](pdptPhys, 512)
     for i3 in 0..512 {
         let e3 = pdpt[i3]
-        if (e3 & SLPT_RW) == 0 { continue }
+        if (e3 & presentMask) == 0 { continue }
         let pdPhys = e3 & SLPT_ADDR_MASK
         let pd     = pm.sliceMut[u64](pdPhys, 512)
         for i2 in 0..512 {
             let e2 = pd[i2]
-            if (e2 & SLPT_RW) == 0 { continue }
+            if (e2 & presentMask) == 0 { continue }
             pool.freeFrame(pm, e2 & SLPT_ADDR_MASK)
         }
         pool.freeFrame(pm, pdPhys)
@@ -372,21 +571,46 @@ pub fn (iom: &CoreIommu) freeSlptTables(
     if slptRootPhys == 0 {
         return
     }
-    if iom.aw == 2 {
+    let presentMask = if iom.kind == IOMMU_AMDVI { AMD_PTE_PR } else { SLPT_RW }
+    if iom.kind == IOMMU_AMDVI || iom.aw == 2 {
         let pml4 = pm.sliceMut[u64](slptRootPhys, 512)
         for i4 in 0..512 {
             let e4 = pml4[i4]
-            if (e4 & SLPT_RW) == 0 { continue }
-            freeSlptLevel3(pool, pm, e4 & SLPT_ADDR_MASK)
+            if (e4 & presentMask) == 0 { continue }
+            freeSlptLevel3(pool, pm, e4 & SLPT_ADDR_MASK, presentMask)
         }
         pool.freeFrame(pm, slptRootPhys)
     } else {
-        freeSlptLevel3(pool, pm, slptRootPhys)
+        freeSlptLevel3(pool, pm, slptRootPhys, presentMask)
     }
 }
 
 pub fn (iom: mut &CoreIommu) pollFaults() {
     if !iom.enabled || iom.mmioBase == 0 {
+        return
+    }
+    if iom.kind == IOMMU_AMDVI {
+        if iom.evtLogPhys == 0 || iom.hhdmBase == 0 {
+            return
+        }
+        let evtTail = arch.mmioRead32(iom.mmioBase + AMD_EVT_TAIL_REG) & 0x7ff0
+        while iom.evtHead != evtTail {
+            let slotVa = iom.hhdmBase + iom.evtLogPhys + u64(iom.evtHead)
+            let w0 = arch.mmioRead32(slotVa + 0)
+            let w1 = arch.mmioRead32(slotVa + 4)
+            let w2 = arch.mmioRead32(slotVa + 8)
+            let w3 = arch.mmioRead32(slotVa + 12)
+            iom.faultCount     += 1
+            iom.lastFaultSid    = u16(w0 & 0xffff)
+            iom.lastFaultReason = byte((w1 >> 28) & 0x0f)
+            iom.lastFaultAddr   = u64(w2) | (u64(w3) << 32)
+            iom.evtHead = (iom.evtHead + 16) & 0x0ff0
+            arch.mmioWrite64(iom.mmioBase + AMD_EVT_HEAD_REG, u64(iom.evtHead))
+        }
+        let sts = arch.mmioRead32(iom.mmioBase + AMD_STATUS_REG)
+        if (sts & 1) != 0 {
+            arch.mmioWrite64(iom.mmioBase + AMD_STATUS_REG, 1)
+        }
         return
     }
     let fsts = arch.mmioRead32(iom.mmioBase + VTD_FSTS_REG)

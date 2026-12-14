@@ -4352,6 +4352,97 @@ def test_gate34_ring3_ext4_jbd2(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate35_amd_vi_iommu(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 35] Testing Milestone D5 (AMD-Vi IVRS IOMMU + LexVFIO unmodified Ring-3 NVMe + IO_PAGE_FAULT + FLR/crash recovery)...")
+    g35_dir = tmpdir / "gate35_amd_vi"
+    iso_root = g35_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "driver_m2_vfio_test.c"),
+        "-o", str(boot_dir / "driver_m2_vfio_test.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/driver_m2_vfio_test.elf\n"
+        "    module_cmdline: driver_m2_vfio_test\n"
+    )
+
+    disk_img = g35_dir / "disk.raw"
+    disk_img.write_bytes(b"\0" * (1024 * 1024))
+    nvme0_img = g35_dir / "nvme0.img"
+    nvme0_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+    nvme1_img = g35_dir / "nvme1.img"
+    nvme1_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+    iso_path = g35_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        disk_img,
+        timeout=60,
+        smp=2,
+        extra_args=[
+            "-machine", "q35,kernel-irqchip=split",
+            "-device", "amd-iommu,dma-remap=on",
+            "-drive", f"file={nvme0_img},if=none,id=nv0,format=raw",
+            "-device", "nvme,drive=nv0,serial=RING0NVME",
+            "-drive", f"file={nvme1_img},if=none,id=nv1,format=raw",
+            "-device", "nvme,drive=nv1,serial=VFIO0001",
+        ],
+    )
+    elapsed = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 35 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "ivrs=1 ivrs0=0x",
+        "[core 0] iommu: amd-vi enabled (mmio=0x",
+        ", dte=256, pt=1)",
+        "[core 0] virtio-blk-pci dual MSI-X queues online",
+        "[core 0] nvme-pci online (",
+        "owner=ring0",
+        "owner=free",
+        "Ring-3 NVMe Identify verified SN='VFIO0001",
+        "VT-d blocked rogue DMA:",
+        "reason=0x02",
+        "DRIVER_M2_GATE27_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 35 log:\n{log}")
+
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate 35 log:\n{log}")
+    ticks, syscalls, preempts, virqs, live_pages = (int(x) for x in tel.groups())
+    # 22 baseline + 6 NVMe0 + 4 AMD-Vi DTE(2)/Cmd(1)/Evt(1) + MMIO PT frames (0 leaked VFIO/SLPT/DMA frames)
+    if live_pages < 32 or live_pages > 42:
+        raise RuntimeError(
+            f"Gate 35 unexpected live_pages={live_pages} (expected 32..42 with 0 leaked frames)\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 35 (Milestone D5 AMD-Vi + LexVFIO): IVRS + Ring-3 NVMe Identify + "
+        f"IO_PAGE_FAULT (reason=0x02, sid=0x0030) + SIGSEGV/FLR/respawn, live_pages={live_pages}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -4388,11 +4479,12 @@ def main() -> int:
         test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
         test_gate33_frr_commit_fence(tmpdir, kbuild)
         test_gate34_ring3_ext4_jbd2(tmpdir, kbuild)
+        test_gate35_amd_vi_iommu(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-34) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-35) PASSED!")
     return 0
 
 

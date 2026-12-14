@@ -1625,6 +1625,47 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 18 {
+        // D5 Host: AMD-Vi 4-level v1 I/O page-table bit layout (PR=1, NextLevel=3/2/1/0, IR=1, IW=1) + zero-leak
+        let baseline = core0.pool.livePages()
+        var iom = iommu.CoreIommu.empty()
+        iom.kind = iommu.IOMMU_AMDVI
+        iom.aw   = 2
+        let root  = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1801 } }
+        let leaf0 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1802 } }
+        let leaf1 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1803 } }
+        let testIova: u64 = 0x1000_0000
+        if !iom.mapSlptPage(mut &core0.pool, pm, root, testIova, leaf0, true) { return 1804 }
+        if !iom.mapSlptPage(mut &core0.pool, pm, root, testIova + 0x1000, leaf1, false) { return 1805 }
+
+        // Verify L4 -> L3 (NextLevel=3) -> L2 (NextLevel=2) -> L1 (NextLevel=1) -> Leaf (NextLevel=0)
+        let irIwMask: u64 = 0x6000_0000_0000_0000
+        let irOnly: u64   = 0x2000_0000_0000_0000
+        let addrMask: u64 = 0x000f_ffff_ffff_f000
+        let l4 = pm.sliceMut[u64](root, 512)
+        let e4 = l4[int((testIova >> 39) & 511)]
+        if (e4 & 1) == 0 || ((e4 >> 9) & 7) != 3 || (e4 & irIwMask) != irIwMask { return 1806 }
+        let l3 = pm.sliceMut[u64](e4 & addrMask, 512)
+        let e3 = l3[int((testIova >> 30) & 511)]
+        if (e3 & 1) == 0 || ((e3 >> 9) & 7) != 2 || (e3 & irIwMask) != irIwMask { return 1807 }
+        let l2 = pm.sliceMut[u64](e3 & addrMask, 512)
+        let e2 = l2[int((testIova >> 21) & 511)]
+        if (e2 & 1) == 0 || ((e2 >> 9) & 7) != 1 || (e2 & irIwMask) != irIwMask { return 1808 }
+        let l1 = pm.sliceMut[u64](e2 & addrMask, 512)
+        let e1w = l1[int((testIova >> 12) & 511)]
+        let e1r = l1[int(((testIova + 0x1000) >> 12) & 511)]
+        if (e1w & 1) == 0 || ((e1w >> 9) & 7) != 0 || (e1w & irIwMask) != irIwMask || (e1w & addrMask) != leaf0 { return 1809 }
+        if (e1r & 1) == 0 || ((e1r >> 9) & 7) != 0 || (e1r & irIwMask) != irOnly   || (e1r & addrMask) != leaf1 { return 1810 }
+
+        if !iom.unmapSlptPage(pm, root, testIova + 0x1000) { return 1811 }
+        if iom.unmapSlptPage(pm, root, testIova + 0x1000) { return 1812 }
+        iom.freeSlptTables(mut &core0.pool, pm, root)
+        core0.pool.freeFrame(pm, leaf0)
+        core0.pool.freeFrame(pm, leaf1)
+        if core0.pool.livePages() != baseline { return 1813 }
+        return 0
+    }
+
     return 999
 }
 """
@@ -1968,6 +2009,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 17 (CoreLexFs) failed rc=%d\\n", rc); return 1; }
     printf("PASS F1 Host: CoreLexFs 64KiB SHM pin/unpin, waiter queue, shmReadBytes, fillStatBuf (0 leaked frames)\\n");
+
+    /* ---- Step 18: Milestone D5 AMD-Vi 4-level v1 I/O Page-Table Layout & Zero-Leak ---- */
+    rc = bspMain(18, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 18 (AMD-Vi v1 PT) failed rc=%d\\n", rc); return 1; }
+    printf("PASS D5 Host: AMD-Vi 4-level v1 PT (PR=1, NextLevel=3/2/1/0, IR/IW) map/unmap/free (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

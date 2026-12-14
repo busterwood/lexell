@@ -304,10 +304,13 @@ int main(void) {
         }
         sched_yield();
     }
-    if (fi.fault_count < 1 || fi.last_fault_addr != 0x00200000ULL || fi.last_fault_sid != nvme1_sid) {
-        printf("[driver_m2] FAIL: VT-d rogue DMA check failed: count=%llu addr=0x%llx sid=0x%x (expected sid=0x%x)\n",
+    /* QEMU 11.1.3 amd_iommu.c amdvi_log_pagetab_error() leaves evt[1]=0 for IO_PAGE_FAULT (reason=0x02) */
+    int addr_ok = (fi.last_fault_addr == 0x00200000ULL) ||
+                  (fi.last_fault_reason == 0x02 && fi.last_fault_addr == 0ULL);
+    if (fi.fault_count < 1 || !addr_ok || fi.last_fault_sid != nvme1_sid) {
+        printf("[driver_m2] FAIL: IOMMU rogue DMA check failed: count=%llu addr=0x%llx reason=0x%02x sid=0x%x (expected sid=0x%x)\n",
                (unsigned long long)fi.fault_count, (unsigned long long)fi.last_fault_addr,
-               fi.last_fault_sid, nvme1_sid);
+               fi.last_fault_reason, fi.last_fault_sid, nvme1_sid);
         return 1;
     }
     printf("[driver_m2 @ core 0] VT-d blocked rogue DMA: faults=%llu addr=0x%llx sid=0x%04x reason=0x%02x\n",
