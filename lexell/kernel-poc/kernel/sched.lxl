@@ -913,6 +913,15 @@ pub fn onUserFault(
     )
     let sig: u64 = if vec == 0 { 8 } else if vec == 6 { 4 } else { 11 }
 
+    if core.coreId > 0 && (core.tcbs[idx].enclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
+        core.lastTsc = arch.rdtsc()
+        let faultTick = core.syncTicksFromTsc()
+        let pCmd = ring.ShadowPromoteCmd{
+            lastSeq: core.shadowSeq, trapCode: u32(ffdc.TRAP_USER_FAULT), failTick: faultTick
+        }
+        proc.pushRingSpin(txPeer, ring.KernelMsg.shadowPromote(core.coreId, pCmd, core.tcbs[idx].enclave))
+    }
+
     if core.hasSerial {
         core.serial.writeStr("[core ")
         core.serial.writeU64(u64(core.coreId))
@@ -931,13 +940,6 @@ pub fn onUserFault(
         let _ = txPeer.tryPush(ring.KernelMsg.log(core.coreId, core.ticks, "user fault killed task"))
     }
 
-    if core.coreId > 0 && (core.tcbs[idx].enclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
-        let pCmd = ring.ShadowPromoteCmd{
-            lastSeq: core.shadowSeq, trapCode: u32(ffdc.TRAP_USER_FAULT), failTick: arch.loadAcquireU64(&core.ticks)
-        }
-        proc.pushRingSpin(txPeer, ring.KernelMsg.shadowPromote(core.coreId, pCmd, core.tcbs[idx].enclave))
-    }
-
     if core.tcbs[idx].isThread {
         if core.coreId == 0 && sig != 0 { core.lastExitStatus = u32(sig) }
         proc.exitThreadOnly(core, txPeer, pm, idx)
@@ -953,8 +955,16 @@ pub fn onTimerPreempt(
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing
 ): never {
+    let _ = core.syncTicksFromTsc()
     core.timerPreempts += 1
-    core.busyTicks += 1
+    if core.tscPerMs != 0 {
+        let nowTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
+        core.busyTscTotal += (nowTsc -% core.lastTransitionTsc)
+        core.lastTransitionTsc = nowTsc
+        core.busyTicks = core.busyTscTotal / core.tscPerMs
+    } else {
+        core.busyTicks += 1
+    }
     if core.activeIdx != 0xff {
         let aSlot = int(core.activeIdx) & tcb.TCB_MASK
         core.tcbs[aSlot].utimeTicks = core.tcbs[aSlot].utimeTicks +% 1
@@ -969,12 +979,13 @@ pub fn onVirtioBlkIrq(
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing
 ): never {
+    let now = core.syncTicksFromTsc()
     core.virtioIrqs += 1
     if core.net.ready {
         let pm = arch.PhysMapper.new(core.hhdmBase)
         core.net.dev.reclaimTx(pm)
         syscall_net.pollNetwork(core, pm)
-        syscall_net.serviceMuxWaiters(core, pm, arch.loadAcquireU64(&core.ticks))
+        syscall_net.serviceMuxWaiters(core, pm, now)
     }
     if core.activeIdx != 0xff {
         core.enqueueReady(core.activeIdx)
@@ -1222,6 +1233,78 @@ fn serviceEventWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64) 
     }
 }
 
+fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64): u64 {
+    var earliest: u64 = 0
+    for i in 0..tcb.MAX_TCBS {
+        var isLive = false
+        var isWaiting = false
+        match core.tcbs[i].state {
+            tcb.TaskState.Ready, tcb.TaskState.Running { isLive = true }
+            tcb.TaskState.Waiting { isLive = true; isWaiting = true }
+            else {}
+        }
+        if !isLive { continue }
+        let at = core.tcbs[i].alarmTick
+        if at != 0 && (earliest == 0 || at < earliest) { earliest = at }
+        if !isWaiting { continue }
+        var cand: u64 = 0
+        match core.tcbs[i].cont {
+            tcb.SyscallCont.SleepUntil(wt) { cand = wt }
+            tcb.SyscallCont.WaitPoll(_, _, dt) { cand = dt }
+            tcb.SyscallCont.WaitEpoll(_, _, _, dt) { cand = dt }
+            tcb.SyscallCont.WaitGrant(_, dt) { cand = dt }
+            tcb.SyscallCont.WaitShadow(_, dt) { cand = dt }
+            tcb.SyscallCont.WaitSelect(_, _, _, _, dt) { cand = dt }
+            tcb.SyscallCont.WaitSerialRead(_, _) { if core.hasSerial { cand = nowMs + 10 } }
+            tcb.SyscallCont.WaitNetAccept(_, _, _) { if !core.net.ready { cand = nowMs + 1 } }
+            tcb.SyscallCont.WaitNetConnect(_) { if !core.net.ready { cand = nowMs + 1 } }
+            tcb.SyscallCont.WaitNetRecv(_, _, _) { if !core.net.ready { cand = nowMs + 1 } }
+            tcb.SyscallCont.WaitNetRecvFrom(_, _, _, _, _) { if !core.net.ready { cand = nowMs + 1 } }
+            tcb.SyscallCont.WaitNetRecvMsg(_, _, _) { if !core.net.ready { cand = nowMs + 1 } }
+            else {}
+        }
+        if cand != 0 && (earliest == 0 || cand < earliest) { earliest = cand }
+    }
+    return earliest
+}
+
+fn setInboundSleeping(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, val: u32) {
+    arch.storeReleaseU32(mut &rxPeer.consumerSleeping, val)
+    if core.coreId == 0 && core.cpuCount > 2 {
+        for c in 2..int(core.cpuCount) {
+            if c < tcb.MAX_CORES && core.peerRxPtrs[c] != 0 {
+                let rxC = arch.virtSliceMut[ring.SpscRing](core.peerRxPtrs[c], 1)
+                arch.storeReleaseU32(mut &rxC[0].consumerSleeping, val)
+            }
+        }
+    }
+}
+
+fn anyInboundPending(core: &tcb.CoreLocal, rxPeer: &ring.SpscRing): bool {
+    if !rxPeer.isEmpty() { return true }
+    if core.coreId == 0 && core.cpuCount > 2 {
+        for c in 2..int(core.cpuCount) {
+            if c < tcb.MAX_CORES && core.peerRxPtrs[c] != 0 {
+                let rxC = arch.virtSliceMut[ring.SpscRing](core.peerRxPtrs[c], 1)
+                if !rxC[0].isEmpty() { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn programIdleTimer(core: &tcb.CoreLocal, curTick: u64, earliestMs: u64) {
+    if core.ticklessEnabled == 0 { return }
+    if core.hasTscDeadline != 0 {
+        arch.setTscDeadline(if earliestMs == 0 { u64(0) } else { core.bootTsc + earliestMs * core.tscPerMs })
+    } else if earliestMs == 0 {
+        arch.setOneShotCount(0)
+    } else {
+        let delta = earliestMs - curTick
+        arch.setOneShotCount(u32((if delta > 60000 { u64(60000) } else { delta }) * 62500))
+    }
+}
+
 // Single-stack per-core dispatch loop
 pub fn scheduleNext(
     core: mut &tcb.CoreLocal,
@@ -1232,6 +1315,17 @@ pub fn scheduleNext(
     let pm = arch.PhysMapper.new(core.hhdmBase)
 
     while true {
+        if core.mwaitPending != 0 {
+            core.mwaitPending = 0
+            setInboundSleeping(core, rxPeer, 0)
+            let wakeTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
+            if core.tscPerMs != 0 {
+                core.idleTscTotal += (wakeTsc -% core.lastTransitionTsc)
+                core.lastTransitionTsc = wakeTsc
+                core.idleTicks = core.idleTscTotal / core.tscPerMs
+            }
+            core.idleWakeups += 1
+        }
         core.activeIdx    = 0xff
         core.activeTcbPtr = 0
         if core.nativeRing.active {
@@ -1242,7 +1336,7 @@ pub fn scheduleNext(
             core.vfioIrqPending = 0
             onVfioIrq(core, txPeer)
         }
-        let curTick = arch.loadAcquireU64(&core.ticks)
+        let curTick = core.syncTicksFromTsc()
         let tickChanged = (curTick != core.lastMaintTick)
         if tickChanged {
             core.lastMaintTick = curTick
@@ -1299,20 +1393,62 @@ pub fn scheduleNext(
             None {
                 core.activeIdx    = 0xff
                 core.activeTcbPtr = 0
+                let earliestMs = computeEarliestWakeMs(core, curTick)
+                if earliestMs != 0 && earliestMs <= curTick {
+                    wakeExpiredTimers(core, curTick)
+                    signals.checkAlarmTimers(core)
+                    serviceEventWaiters(core, pm, curTick)
+                    continue
+                }
+                programIdleTimer(core, curTick, earliestMs)
+                setInboundSleeping(core, rxPeer, 1)
                 if core.nativeRing.active {
                     let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
                     arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 0)
-                    arch.mfence()
+                }
+                arch.mfence()
+                var workArrived = anyInboundPending(core, rxPeer)
+                if !workArrived && core.nativeRing.active {
+                    let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
                     if arch.loadAcquireU32(&ctrl[0].sqTail) != ctrl[0].sqHead {
-                        arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 1)
-                        continue
+                        workArrived = true
                     }
+                }
+                if workArrived {
+                    setInboundSleeping(core, rxPeer, 0)
+                    if core.nativeRing.active {
+                        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+                        arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 1)
+                    }
+                    continue
+                }
+                let sleepEnterTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
+                if core.tscPerMs != 0 {
+                    core.busyTscTotal += (sleepEnterTsc -% core.lastTransitionTsc)
+                    core.lastTransitionTsc = sleepEnterTsc
+                    core.busyTicks = core.busyTscTotal / core.tscPerMs
+                }
+                if core.hasMwait != 0 && (earliestMs == 0 || (earliestMs - curTick) * 1000 > 200) {
+                    core.mwaitAddr = arch.addrOf[u32](&rxPeer.head)
+                    core.mwaitExpected = arch.loadAcquireU32(&rxPeer.head)
+                    core.mwaitHint = 0x20
+                    core.mwaitPending = 1
+                    arch.mwaitIdleRaw(arch.addrOf[tcb.CoreLocal](core))
                 }
                 let idleBefore = arch.loadAcquireU64(&core.ticks)
                 arch.waitForInterrupt()
-                let idleAfter = arch.loadAcquireU64(&core.ticks)
-                if idleAfter > idleBefore {
-                    core.idleTicks += (idleAfter - idleBefore)
+                setInboundSleeping(core, rxPeer, 0)
+                if core.tscPerMs != 0 {
+                    let wakeTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
+                    core.idleTscTotal += (wakeTsc -% core.lastTransitionTsc)
+                    core.lastTransitionTsc = wakeTsc
+                    core.idleTicks = core.idleTscTotal / core.tscPerMs
+                    let _ = core.syncTicksFromTsc()
+                } else {
+                    let idleAfter = arch.loadAcquireU64(&core.ticks)
+                    if idleAfter > idleBefore {
+                        core.idleTicks += (idleAfter - idleBefore)
+                    }
                 }
                 core.idleWakeups += 1
             }

@@ -43,12 +43,14 @@ REQUIRED_KERNEL_SYMBOLS = [
     "onUserFault",
     "syscall_entry",
     "isr_apic_timer",
+    "isr_ipi_wake",
     "isr_virtio_blk",
     "isr_nvme_irq",
     "isr_vfio_irq",
     "lxl_resume_tcb",
     "lxl_recover_to_scheduler",
     "lxl_do_hotswap",
+    "lxl_do_mwait_idle",
     "rt_kernel_panic",
 ]
 
@@ -4770,6 +4772,83 @@ def test_gate38_procfs_and_htop(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate39_tickless_idle(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 39] Running Milestone PM1 Tickless TSC-Deadline Zero-Wakeup Idle & IPI_WAKE_VECTOR (0x21) Latency Proof...")
+    g39_dir = tmpdir / "gate39_tickless_idle"
+    iso_root = g39_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "tickless_idle_test.c"),
+        "-o", str(boot_dir / "tickless_idle_test.elf"),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/tickless_idle_test.elf\n"
+        "    module_cmdline: tickless_idle_test\n"
+    )
+
+    disk_path = g39_dir / "disk.raw"
+    disk_path.write_bytes(b"\0" * (1024 * 1024))
+
+    iso_path = g39_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=90, smp=2)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 39 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    pass_m = re.search(
+        r"^\[tickless_idle_test @ core 0\] PASS:\s+tickless=(\d+)\s+tsc_mhz=(\d+)\s+hwp=(\d+)\s+"
+        r"elapsed_ms=(\d+)\s+dc0=(\d+)\s+dc1=(\d+)\s+didle0=(\d+)\s+didle1=(\d+)\s+"
+        r"ipi_oneway_us=(\d+)\s+ipi_rt_us=(\d+)\s+tlb_us=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not pass_m:
+        raise RuntimeError(f"Missing PASS line in Gate 39 log:\n{log}")
+    if "[core 0] process exited cleanly with status 0" not in log:
+        raise RuntimeError(f"Missing clean exit marker in Gate 39 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 39 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 39 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
+
+    tickless, tsc_mhz, hwp, e_ms, dc0, dc1, di0, di1, ow_us, rt_us, tlb_us = (int(x) for x in pass_m.groups())
+    if tickless != 1 or tsc_mhz <= 500 or dc1 > 4 or dc0 > 10 or not (1850 <= e_ms <= 2400):
+        raise RuntimeError(f"Gate 39 invariant out of range: {pass_m.group(0)}\n{log}")
+    if ow_us >= 500 or rt_us >= 500 or tlb_us >= 500:
+        raise RuntimeError(f"Gate 39 IPI latency >= 500us: {pass_m.group(0)}\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+
+    print(
+        f"  PASS Gate 39 (Milestone PM1 Tickless Zero-Wakeup Idle): QEMU exit=33, "
+        f"tsc_mhz={tsc_mhz}, dc0={dc0}, dc1={dc1}, elapsed_ms={e_ms}, "
+        f"ipi_oneway={ow_us}us, ipi_rt={rt_us}us, tlb_shootdown={tlb_us}us, "
+        f"live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -4810,11 +4889,12 @@ def main() -> int:
         g36_summary = test_gate36_lexell_busybox_on_ext4(tmpdir, kbuild)
         test_gate37_c_busybox_on_ext4(tmpdir, kbuild, g36_summary)
         test_gate38_procfs_and_htop(tmpdir, kbuild)
+        test_gate39_tickless_idle(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-38) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-39) PASSED!")
     return 0
 
 

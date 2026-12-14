@@ -4,6 +4,7 @@
 .extern bspMain
 .extern ap1Main
 .extern isr_apic_timer
+.extern isr_ipi_wake
 .extern isr_virtio_blk
 .extern isr_nvme_irq
 .extern isr_vfio_irq
@@ -478,6 +479,10 @@ _start_bsp:
     lea rsi, [rip + isr_apic_timer]
     call set_idt_gate
 
+    mov rdi, 0x21
+    lea rsi, [rip + isr_ipi_wake]
+    call set_idt_gate
+
     mov rdi, 0x30
     lea rsi, [rip + isr_virtio_blk]
     call set_idt_gate
@@ -674,6 +679,30 @@ _start_bsp:
     mov qword ptr [rbx + 152], rax
 .Ldone_rsdp:
 
+    /* Probe CPUID leaves for PM1 (TSC calibration, MWAIT, TSC-Deadline, HWP/CPPC) */
+    mov r14, rbx
+    push rbx
+    xor eax, eax; cpuid; mov r15d, eax
+    cmp r15d, 1; jb .Lcpuid_kvm
+    mov eax, 1; xor ecx, ecx; cpuid; mov dword ptr [r14 + 176], ecx
+    cmp r15d, 6; jb .Lcpuid_kvm
+    mov eax, 6; xor ecx, ecx; cpuid; mov dword ptr [r14 + 180], eax
+    cmp r15d, 0x15; jb .Lcpuid_kvm
+    mov eax, 0x15; xor ecx, ecx; cpuid
+    mov dword ptr [r14 + 184], eax; mov dword ptr [r14 + 188], ebx; mov dword ptr [r14 + 192], ecx
+    cmp r15d, 0x16; jb .Lcpuid_kvm
+    mov eax, 0x16; xor ecx, ecx; cpuid; mov dword ptr [r14 + 196], eax
+.Lcpuid_kvm:
+    test dword ptr [r14 + 176], (1 << 31); jz .Lcpuid_ext
+    mov eax, 0x40000000; xor ecx, ecx; cpuid
+    cmp eax, 0x40000010; jb .Lcpuid_ext; cmp eax, 0x40000100; ja .Lcpuid_ext
+    mov eax, 0x40000010; xor ecx, ecx; cpuid; mov dword ptr [r14 + 200], eax
+.Lcpuid_ext:
+    mov eax, 0x80000000; xor ecx, ecx; cpuid; cmp eax, 0x80000008; jb .Lcpuid_done
+    mov eax, 0x80000008; xor ecx, ecx; cpuid; mov dword ptr [r14 + 204], ebx
+.Lcpuid_done:
+    pop rbx
+
     /* Pass 1: Count CPUs (clamped 1..16) and record LAPIC IDs */
     mov dword ptr [rbx + 88], 1
     mov rax, qword ptr [rip + limine_smp_resp]
@@ -805,6 +834,7 @@ _start_bsp:
     mov rsi, r14
     lea rdx, [r14 + 245760]
     call load_cpu_features_and_gs
+    rdtsc; shl rdx, 32; or rax, rdx; mov qword ptr [rbx + 208], rax
 
     /* Pass 2: Wake every AP k = 1..cpuCount-1 via unified _start_ap */
     mov rax, qword ptr [rip + limine_smp_resp]
@@ -854,14 +884,13 @@ _start_ap:
     shl r12, 18                         /* k * 262144 */
     lea rbx, [rip + KernelBootInfo]
     add r12, qword ptr [rbx + 96]       /* r12 = coreArena(k) */
+    rdtsc; shl rdx, 32; or rax, rdx; mov qword ptr [r12 + 272], rax
     lea rsp, [r12 + 245760]
 
     lea rdi, [r12 + 245936]
     mov rsi, r12
     lea rdx, [r12 + 245760]
     call load_cpu_features_and_gs
-
-    /* ap1Main(mut &CoreLocal(k), mut &RingKTo0, mut &Ring0ToK, &KernelBootInfo) */
     mov rdi, r12
     mov rsi, qword ptr [r12 + CL_TX_RING_PTR]
     mov rdx, qword ptr [r12 + CL_RX_RING_PTR]

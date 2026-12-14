@@ -27,6 +27,15 @@ pub type AcpiInfo = value record {
     pub ivhdPhys: [2]u64
     pub pmTimerPort: u32
     pub pm1aCntPort: u32
+    pub fadtFlags: u32
+    pub resetPort: u32
+    pub dsdtPhys: u64
+    pub resetVal: byte
+    pub hasResetReg: bool
+    pub s5Valid: bool
+    pub s5SlpTypA: byte
+    pub s5SlpTypB: byte
+    pub padS5: [3]byte
 }
 
 pub fn (AcpiInfo) empty(): AcpiInfo {
@@ -53,6 +62,15 @@ pub fn (AcpiInfo) empty(): AcpiInfo {
         ivhdPhys: [0; 2],
         pmTimerPort: 0,
         pm1aCntPort: 0,
+        fadtFlags: 0,
+        resetPort: 0,
+        dsdtPhys: 0,
+        resetVal: 0,
+        hasResetReg: false,
+        s5Valid: false,
+        s5SlpTypA: 0,
+        s5SlpTypB: 0,
+        padS5: [0; 3],
     }
 }
 
@@ -216,20 +234,82 @@ pub fn parseIvrs(ac: mut &AcpiInfo, tbl: &[byte]) {
     }
 }
 
-fn parseFadt(ac: mut &AcpiInfo, tbl: &[byte]) {
-    if len(tbl) < 68 {
-        return
+fn readAmlInt(buf: &[byte], pos: mut &int, outVal: mut &byte): bool {
+    if pos >= len(buf) { return false }
+    let op = buf[pos]
+    if op == 0x00 || op == 0x01 { outVal = op; pos += 1; return true }
+    if op == 0x0a && pos + 1 < len(buf) { outVal = buf[pos + 1]; pos += 2; return true }
+    if op == 0x0b && pos + 2 < len(buf) { outVal = buf[pos + 1]; pos += 3; return true }
+    return false
+}
+
+pub fn scanDsdtS5(ac: mut &AcpiInfo, dsdt: &[byte]) {
+    var i = 0
+    while i + 8 <= len(dsdt) {
+        if dsdt[i] == 0x5f && dsdt[i + 1] == 0x53 && dsdt[i + 2] == 0x35 && dsdt[i + 3] == 0x5f &&
+           ((i >= 1 && dsdt[i - 1] == 0x08) || (i >= 2 && dsdt[i - 2] == 0x08 && (dsdt[i - 1] == 0x5c || dsdt[i - 1] == 0x5f))) &&
+           dsdt[i + 4] == 0x12 {
+            var p = i + 5
+            if p < len(dsdt) { p += 1 + int(dsdt[p] >> 6) }
+            if p < len(dsdt) && dsdt[p] >= 1 {
+                let numElems = dsdt[p]; p += 1
+                var typA: byte = 0; var typB: byte = 0
+                if readAmlInt(dsdt, mut &p, mut &typA) {
+                    if numElems >= 2 { let _ = readAmlInt(dsdt, mut &p, mut &typB) }
+                    ac.s5Valid = true; ac.s5SlpTypA = typA & 7; ac.s5SlpTypB = typB & 7
+                    return
+                }
+            }
+        }
+        i += 1
     }
+}
+
+pub fn (ac: &AcpiInfo) reboot(): never {
+    if ac.hasResetReg && ac.resetPort != 0 { arch.outb(u16(ac.resetPort & 0xffff), ac.resetVal) }
+    arch.outb(0x0cf9, 0x06)
+    arch.outb(0x0064, 0xfe)
+    arch.haltForever()
+}
+
+pub fn (ac: &AcpiInfo) powerOff(): never {
+    if ac.s5Valid && ac.pm1aCntPort != 0 {
+        arch.outl(u16(ac.pm1aCntPort & 0xffff), (u32(ac.s5SlpTypA & 7) << 10) | (1 << 13))
+    }
+    arch.outl(0x0604, 0x2000)
+    arch.outl(0xb004, 0x2000)
+    arch.haltForever()
+}
+
+fn parseFadt(ac: mut &AcpiInfo, pool: mut &pmm.FramePool, pm: arch.PhysMapper, kernelCr3: u64, tbl: &[byte]) {
+    if len(tbl) < 68 { return }
     ac.fadtFound   = true
     ac.pm1aCntPort = ring.getU32LE(tbl, 64)
-    if len(tbl) >= 80 {
-        ac.pmTimerPort = ring.getU32LE(tbl, 76)
-    }
+    if len(tbl) >= 80 { ac.pmTimerPort = ring.getU32LE(tbl, 76) }
     if ac.pm1aCntPort == 0 && len(tbl) >= 184 && tbl[172] == 1 {
         ac.pm1aCntPort = u32(ring.getU64LE(tbl, 176) & 0xffff_ffff)
     }
     if ac.pmTimerPort == 0 && len(tbl) >= 220 && tbl[208] == 1 {
         ac.pmTimerPort = u32(ring.getU64LE(tbl, 212) & 0xffff_ffff)
+    }
+    if len(tbl) >= 116 { ac.fadtFlags = ring.getU32LE(tbl, 112) }
+    if len(tbl) >= 129 && (ac.fadtFlags & (1 << 10)) != 0 && tbl[116] == 1 {
+        ac.resetPort = u32(ring.getU64LE(tbl, 120) & 0xffff)
+        ac.resetVal  = tbl[128]
+        ac.hasResetReg = (ac.resetPort != 0)
+    }
+    var dsdt = u64(ring.getU32LE(tbl, 40))
+    if len(tbl) >= 148 {
+        let xdsdt = ring.getU64LE(tbl, 140)
+        if xdsdt != 0 { dsdt = xdsdt }
+    }
+    ac.dsdtPhys = dsdt
+    if dsdt != 0 && ensurePhysMapped(pool, pm, kernelCr3, dsdt, 36) {
+        let hdr = pm.sliceMut[byte](dsdt, 36)
+        let dlen = ring.getU32LE(hdr, 4)
+        if dlen >= 36 && dlen <= 262144 && ensurePhysMapped(pool, pm, kernelCr3, dsdt, u64(dlen)) {
+            scanDsdtS5(ac, pm.sliceMut[byte](dsdt, int(dlen)))
+        }
     }
 }
 
@@ -263,7 +343,7 @@ fn parseAcpiSubtable(
     } else if sigEq4(tbl, 0, "DMAR") {
         parseDmar(ac, tbl)
     } else if sigEq4(tbl, 0, "FACP") {
-        parseFadt(ac, tbl)
+        parseFadt(ac, pool, pm, kernelCr3, tbl)
     } else if sigEq4(tbl, 0, "IVRS") {
         parseIvrs(ac, tbl)
     }

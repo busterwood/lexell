@@ -1763,6 +1763,23 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 20 {
+        // PM1 Host: SpscRing.consumerSleeping ABI + static DSDT _S5_ byte scanner
+        r01.consumerSleeping = 1
+        r01.consumerApicId = 0
+        if r01.consumerSleeping != 1 { return 2001 }
+        var dsdt: [64]byte = [0; 64]
+        // ACPI DSDT AML: Name (_S5_, Package (4) { BytePrefix(0x05), ZeroOp, ZeroOp, ZeroOp })
+        dsdt[36] = 0x08; dsdt[37] = 0x5c
+        dsdt[38] = 0x5f; dsdt[39] = 0x53; dsdt[40] = 0x35; dsdt[41] = 0x5f
+        dsdt[42] = 0x12; dsdt[43] = 0x06; dsdt[44] = 0x04
+        dsdt[45] = 0x0a; dsdt[46] = 0x05; dsdt[47] = 0x00; dsdt[48] = 0x00; dsdt[49] = 0x00
+        var ac = acpi.AcpiInfo.empty()
+        acpi.scanDsdtS5(mut &ac, &dsdt)
+        if !ac.s5Valid || ac.s5SlpTypA != 5 || ac.s5SlpTypB != 0 { return 2002 }
+        return 0
+    }
+
     return 999
 }
 """
@@ -2139,7 +2156,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -2180,6 +2197,14 @@ int main(int argc, char **argv) {
         assert(seen_pid == ((1 << 6) - 1));
     }
     printf("PASS G1 Host: /proc/stat, meminfo, uptime, loadavg, lexkernel, /proc/<pid>/* (52 fields) + getdents64 + lookup/self\\n");
+
+    /* ---- Step 20: Milestone PM1 SpscRing.consumerSleeping + DSDT _S5_ scanner ---- */
+    _Static_assert(sizeof(struct __RING_TYPE__) == 16512, "SpscRing sizeof != 16512");
+    rc = bspMain(20, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 20 (PM1) failed rc=%d\\n", rc); return 1; }
+    printf("PASS PM1 Host: SpscRing.consumerSleeping ABI (sizeof==16512) + static DSDT _S5_ scanner (SLP_TYPa=5)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

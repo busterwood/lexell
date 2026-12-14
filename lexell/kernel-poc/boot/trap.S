@@ -35,6 +35,11 @@
 .equ CL_NVME_IRQS,           240
 .equ CL_VFIO_IRQ_PENDING,      254
 .equ CL_VFIO_IRQS,           264
+.equ CL_LAST_TSC,            272
+.equ CL_NEXT_QUANTUM_TSC,    280
+.equ CL_MWAIT_ADDR,          288
+.equ CL_MWAIT_HINT,          296
+.equ CL_MWAIT_EXPECTED,      300
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -63,6 +68,14 @@
 
 .section .text
 
+.macro RDTSC_STORE
+    rdtsc; shl rdx, 32; or rax, rdx; mov qword ptr gs:[CL_LAST_TSC], rax
+.endm
+
+.macro EOI_X2APIC
+    mov ecx, 0x0000080b; xor eax, eax; xor edx, edx; wrmsr
+.endm
+
 /* =========================================================================
  * 1. FAST SYSCALL ENTRY (Ring 3 `syscall` -> MSR_LSTAR)
  * ========================================================================= */
@@ -82,6 +95,7 @@ syscall_entry:
     mov qword ptr [r15 + REG_RBX],    rbx
     mov qword ptr [r15 + REG_RCX],    rcx
     mov qword ptr [r15 + REG_RDX],    rdx
+    RDTSC_STORE
     mov qword ptr [r15 + REG_RSI],    rsi
     mov qword ptr [r15 + REG_RDI],    rdi
     mov qword ptr [r15 + REG_RBP],    rbp
@@ -118,17 +132,10 @@ isr_apic_timer:
     jnz .Ltimer_from_user
 
     /* Interrupted Ring 0 `sti; hlt; cli` idle wait */
-    push rax
-    push rcx
-    push rdx
-    inc qword ptr gs:[CL_TICKS]
-    mov ecx, 0x0000080b
-    xor eax, eax
-    xor edx, edx
-    wrmsr
-    pop rdx
-    pop rcx
-    pop rax
+    push rax; push rcx; push rdx
+    RDTSC_STORE
+    EOI_X2APIC
+    pop rdx; pop rcx; pop rax
     iretq
 
 .Ltimer_from_user:
@@ -162,18 +169,36 @@ isr_apic_timer:
     mov byte ptr  [r15 + TCB_ENTRY_MODE], 0 /* MODE_IRET = 0 */
 
     mov rsp, qword ptr gs:[CL_KERNEL_RSP]
-
-    inc qword ptr gs:[CL_TICKS]
-    mov ecx, 0x0000080b
-    xor eax, eax
-    xor edx, edx
-    wrmsr
+    RDTSC_STORE
+    EOI_X2APIC
 
     rdgsbase rdi
     mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
     and rsp, -16
     call onTimerPreempt
+
+/* =========================================================================
+ * 2B. VECTOR 0x21: IPI_WAKE_VECTOR (cross-core tickless idle wakeup)
+ * ========================================================================= */
+.global isr_ipi_wake
+.align 16
+isr_ipi_wake:
+    test byte ptr [rsp + 8], 3
+    jnz .Lipi_wake_from_user
+    push rax; push rcx; push rdx
+    RDTSC_STORE
+    EOI_X2APIC
+    pop rdx; pop rcx; pop rax
+    iretq
+.Lipi_wake_from_user:
+    swapgs
+    push rax; push rcx; push rdx
+    RDTSC_STORE
+    EOI_X2APIC
+    pop rdx; pop rcx; pop rax
+    swapgs
+    iretq
 
 /* =========================================================================
  * 3. VECTOR 0x30: PER-CORE VIRTIO-BLK MSI-X COMPLETION
@@ -185,16 +210,10 @@ isr_virtio_blk:
     jnz .Lvirtio_from_user
 
     /* Fired during Ring 0 `sti; hlt; cli` idle wait: send EOI and return to scheduleNext loop! */
-    push rax
-    push rcx
-    push rdx
-    mov ecx, 0x0000080b
-    xor eax, eax
-    xor edx, edx
-    wrmsr
-    pop rdx
-    pop rcx
-    pop rax
+    push rax; push rcx; push rdx
+    RDTSC_STORE
+    EOI_X2APIC
+    pop rdx; pop rcx; pop rax
     iretq
 
 .Lvirtio_from_user:
@@ -228,12 +247,8 @@ isr_virtio_blk:
     mov byte ptr  [r15 + TCB_ENTRY_MODE], 0
 
     mov rsp, qword ptr gs:[CL_KERNEL_RSP]
-
-    mov ecx, 0x0000080b
-    xor eax, eax
-    xor edx, edx
-    wrmsr
-
+    EOI_X2APIC
+    RDTSC_STORE
     rdgsbase rdi
     mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
@@ -249,32 +264,20 @@ isr_nvme_irq:
     test byte ptr [rsp + 8], 3
     jnz .Lnvme_from_user
 
-    push rax
-    push rcx
-    push rdx
+    push rax; push rcx; push rdx
+    RDTSC_STORE
     inc qword ptr gs:[CL_NVME_IRQS]
-    mov ecx, 0x0000080b
-    xor eax, eax
-    xor edx, edx
-    wrmsr
-    pop rdx
-    pop rcx
-    pop rax
+    EOI_X2APIC
+    pop rdx; pop rcx; pop rax
     iretq
 
 .Lnvme_from_user:
     swapgs
-    push rax
-    push rcx
-    push rdx
+    push rax; push rcx; push rdx
+    RDTSC_STORE
     inc qword ptr gs:[CL_NVME_IRQS]
-    mov ecx, 0x0000080b
-    xor eax, eax
-    xor edx, edx
-    wrmsr
-    pop rdx
-    pop rcx
-    pop rax
+    EOI_X2APIC
+    pop rdx; pop rcx; pop rax
     swapgs
     iretq
 
@@ -288,18 +291,12 @@ isr_vfio_irq:
     jnz .Lvfio_from_user
 
     /* Fired during Ring 0 `sti; hlt; cli` idle wait: record pending flag, ACK EOI, return to scheduleNext */
-    push rax
-    push rcx
-    push rdx
+    push rax; push rcx; push rdx
+    RDTSC_STORE
     inc qword ptr gs:[CL_VFIO_IRQS]
     mov byte ptr gs:[CL_VFIO_IRQ_PENDING], 1
-    mov ecx, 0x0000080b
-    xor eax, eax
-    xor edx, edx
-    wrmsr
-    pop rdx
-    pop rcx
-    pop rax
+    EOI_X2APIC
+    pop rdx; pop rcx; pop rax
     iretq
 
 .Lvfio_from_user:
@@ -334,12 +331,8 @@ isr_vfio_irq:
     mov byte ptr  [r15 + TCB_ENTRY_MODE], 0
 
     mov rsp, qword ptr gs:[CL_KERNEL_RSP]
-
-    mov ecx, 0x0000080b
-    xor eax, eax
-    xor edx, edx
-    wrmsr
-
+    EOI_X2APIC
+    RDTSC_STORE
     rdgsbase rdi
     mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
@@ -360,6 +353,8 @@ lxl_resume_tcb:
     jz lxl_recover_to_scheduler
     cmp rsi, 1
     je lxl_do_hotswap
+    cmp rsi, 2
+    je lxl_do_mwait_idle
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
 
     mov rax, qword ptr [rsi + REG_CR3]
@@ -407,6 +402,20 @@ lxl_resume_tcb:
 .Lsame_fpu:
 
     mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
+
+    mov rcx, qword ptr [rdi + CL_NEXT_QUANTUM_TSC]
+    test rcx, rcx
+    jz .Lskip_arm_deadline
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    mov qword ptr [rdi + CL_LAST_TSC], rax
+    add rax, rcx
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, 0x000006e0
+    wrmsr
+.Lskip_arm_deadline:
 
     cmp byte ptr [rsi + TCB_ENTRY_MODE], 1
     je .Lexit_via_sysret
@@ -483,6 +492,29 @@ lxl_recover_to_scheduler:
     xor r9d, r9d
     and rsp, -16
     call onUserFault
+
+.global lxl_do_mwait_idle
+.align 16
+lxl_do_mwait_idle:
+    cli
+    mov rax, qword ptr [rdi + CL_MWAIT_ADDR]
+    xor ecx, ecx
+    xor edx, edx
+    monitor
+    mov ecx, dword ptr [rax]
+    cmp ecx, dword ptr [rdi + CL_MWAIT_EXPECTED]
+    jne .Lmwait_done
+    mov eax, dword ptr [rdi + CL_MWAIT_HINT]
+    mov ecx, 1
+    sti
+    mwait
+    cli
+.Lmwait_done:
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    mov qword ptr [rdi + CL_LAST_TSC], rax
+    jmp lxl_recover_to_scheduler
 
 .global lxl_do_hotswap
 .align 16

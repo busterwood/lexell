@@ -125,7 +125,13 @@ const SYS_STATFS: u64          = 137
 const SYS_FSTATFS: u64         = 138
 const SYS_PRCTL: u64           = 157
 const SYS_ARCH_PRCTL: u64      = 158
+const SYS_REBOOT: u64          = 169
 const SYS_GETTID: u64          = 186
+
+const LINUX_REBOOT_MAGIC1: u64        = 0xfee1_dead
+const LINUX_REBOOT_CMD_RESTART: u64   = 0x0123_4567
+const LINUX_REBOOT_CMD_HALT: u64      = 0xcdef_0123
+const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321_fedc
 const SYS_TKILL: u64           = 200
 const SYS_TIME: u64            = 201
 const SYS_FUTEX: u64           = 202
@@ -1141,12 +1147,100 @@ fn handleMremap(
     proc.resumeActiveSlot(core, idx)
 }
 
+fn readTscSecAndNs(core: &tcb.CoreLocal, outSec: mut &u64, outNs: mut &u64) {
+    if core.tscPerMs != 0 && core.lastTsc >= core.bootTsc {
+        let elapsedTsc = core.lastTsc - core.bootTsc
+        let ms = elapsedTsc / core.tscPerMs
+        outSec = ms / 1000
+        outNs = (ms % 1000) * 1_000_000 + ((elapsedTsc % core.tscPerMs) * 1_000_000) / core.tscPerMs
+    } else {
+        let t = arch.loadAcquireU64(&core.ticks)
+        outSec = t / 1000
+        outNs = (t % 1000) * 1_000_000
+    }
+}
+
+fn copyTimeSpecToUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, userVa: u64, asNs: bool): u64 {
+    var buf: [16]byte = [0; 16]
+    var sec: u64 = 0
+    var ns: u64 = 0
+    readTscSecAndNs(core, mut &sec, mut &ns)
+    ring.putU64LE(mut &buf, 0, sec)
+    ring.putU64LE(mut &buf, 8, if asNs { ns } else { ns / 1000 })
+    return if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, userVa, &buf) { 0 } else { ~u64(13) }
+}
+
+fn handleGetrusage(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a2: u64): u64 {
+    if a2 == 0 { return ~u64(13) }
+    var ru: [144]byte = [0; 144]
+    return if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, a2, &ru) { 0 } else { ~u64(13) }
+}
+
+fn handleSysinfo(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64): u64 {
+    if a1 == 0 { return ~u64(13) }
+    var si: [112]byte = [0; 112]
+    let ticksNow = arch.loadAcquireU64(&core.ticks)
+    let freeRam  = (core.pool.bumpEnd - core.pool.bumpNext) + core.pool.freeCount * pmm.PAGE_SIZE
+    let totalRam = freeRam + core.pool.livePages() * pmm.PAGE_SIZE
+    ring.putU64LE(mut &si, 0, ticksNow / 1000)
+    ring.putU64LE(mut &si, 8, 6554); ring.putU64LE(mut &si, 16, 3277); ring.putU64LE(mut &si, 24, 1311)
+    ring.putU64LE(mut &si, 32, totalRam); ring.putU64LE(mut &si, 40, freeRam)
+    let procs = u16(core.activeTaskCount)
+    si[80] = byte(procs & 0xff); si[81] = byte((procs >> 8) & 0xff)
+    ring.putU32LE(mut &si, 104, 1)
+    return if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, a1, &si) { 0 } else { ~u64(13) }
+}
+
+fn handleMunmap(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int, a1: u64, a2: u64): u64 {
+    if a2 == 0 || (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP { return ~u64(21) }
+    if a2 > uaccess.USER_STACK_TOP - a1 { return ~u64(21) }
+    let endVa  = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    let cr3    = core.tcbs[idx].regs.cr3
+    core.inCommitSection = 1
+    if core.coreId == 0 && core.sharedCr3Mask != 0 {
+        var detached: [64]u64 = [0; 64]
+        var detCount = 0
+        var pageVa = a1
+        while pageVa < endVa {
+            match vm.detachUserPage(pm, cr3, pageVa) {
+                Some(entry) {
+                    if (entry & vm.PTE_MMIO) == 0 {
+                        detached[detCount] = entry & vm.PTE_ADDR_MASK
+                        detCount += 1
+                        if detCount == 64 {
+                            if core.activeCr3 == cr3 { arch.writeCr3(cr3) }
+                            proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
+                            for k in 0..detCount { core.pool.freeFrame(pm, detached[k]) }
+                            detCount = 0
+                        }
+                    }
+                }
+                None {}
+            }
+            pageVa += pmm.PAGE_SIZE
+        }
+        if core.activeCr3 == cr3 { arch.writeCr3(cr3) }
+        proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
+        for k in 0..detCount { core.pool.freeFrame(pm, detached[k]) }
+    } else {
+        var pageVa = a1
+        while pageVa < endVa {
+            let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, pageVa)
+            pageVa += pmm.PAGE_SIZE
+        }
+        if core.activeCr3 == cr3 { arch.writeCr3(cr3) }
+    }
+    core.inCommitSection = 0
+    return 0
+}
+
 // Entry from trap.S `syscall_entry`
 pub fn onSyscallTrap(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing
 ): never {
+    let _syncTick = core.syncTicksFromTsc()
     core.syscallsHandled += 1
     let pm    = arch.PhysMapper.new(core.hhdmBase)
     let idx   = int(core.activeIdx) & tcb.TCB_MASK
@@ -1460,12 +1554,8 @@ pub fn onSyscallTrap(
         SYS_GETTIMEOFDAY {
             let cr3 = core.tcbs[idx].regs.cr3
             if a1 != 0 {
-                var tvBuf: [16]byte = [0; 16]
-                let t = arch.loadAcquireU64(&core.ticks)
-                ring.putU64LE(mut &tvBuf, 0, t / 1000); ring.putU64LE(mut &tvBuf, 8, (t % 1000) * 1000)
-                if !uaccess.copyToUser(mut &core.pool, pm, cr3, a1, &tvBuf) {
-                    core.tcbs[idx].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx)
-                }
+                let rc = copyTimeSpecToUser(core, pm, idx, a1, false)
+                if rc != 0 { core.tcbs[idx].regs.rax = rc; proc.resumeActiveSlot(core, idx) }
             }
             if a2 != 0 {
                 var tzBuf: [8]byte = [0; 8]
@@ -1475,27 +1565,8 @@ pub fn onSyscallTrap(
             }
             core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx)
         }
-        SYS_GETRUSAGE {
-            if a2 == 0 { core.tcbs[idx].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
-            var ru: [144]byte = [0; 144]
-            core.tcbs[idx].regs.rax = if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, a2, &ru) { 0 } else { ~u64(13) }
-            proc.resumeActiveSlot(core, idx)
-        }
-        SYS_SYSINFO {
-            if a1 == 0 { core.tcbs[idx].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
-            var si: [112]byte = [0; 112]
-            let ticksNow = arch.loadAcquireU64(&core.ticks)
-            let freeRam  = (core.pool.bumpEnd - core.pool.bumpNext) + core.pool.freeCount * pmm.PAGE_SIZE
-            let totalRam = freeRam + core.pool.livePages() * pmm.PAGE_SIZE
-            ring.putU64LE(mut &si, 0, ticksNow / 1000)
-            ring.putU64LE(mut &si, 8, 6554); ring.putU64LE(mut &si, 16, 3277); ring.putU64LE(mut &si, 24, 1311)
-            ring.putU64LE(mut &si, 32, totalRam); ring.putU64LE(mut &si, 40, freeRam)
-            let procs = u16(core.activeTaskCount)
-            si[80] = byte(procs & 0xff); si[81] = byte((procs >> 8) & 0xff)
-            ring.putU32LE(mut &si, 104, 1)
-            core.tcbs[idx].regs.rax = if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, a1, &si) { 0 } else { ~u64(13) }
-            proc.resumeActiveSlot(core, idx)
-        }
+        SYS_GETRUSAGE { core.tcbs[idx].regs.rax = handleGetrusage(core, pm, idx, a2); proc.resumeActiveSlot(core, idx) }
+        SYS_SYSINFO   { core.tcbs[idx].regs.rax = handleSysinfo(core, pm, idx, a1); proc.resumeActiveSlot(core, idx) }
         SYS_GETUID  { core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx) }
         SYS_GETGID  { core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx) }
         SYS_GETEUID { core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx) }
@@ -1576,49 +1647,8 @@ pub fn onSyscallTrap(
             core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx)
         }
         SYS_MUNMAP {
-            if a2 == 0 || (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP {
-                core.tcbs[idx].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
-            }
-            let maxSpan = uaccess.USER_STACK_TOP - a1
-            if a2 > maxSpan { core.tcbs[idx].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
-            let endVa  = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
-            let cr3    = core.tcbs[idx].regs.cr3
-            core.inCommitSection = 1
-            if core.coreId == 0 && core.sharedCr3Mask != 0 {
-                var detached: [64]u64 = [0; 64]
-                var detCount = 0
-                var pageVa = a1
-                while pageVa < endVa {
-                    match vm.detachUserPage(pm, cr3, pageVa) {
-                        Some(entry) {
-                            if (entry & vm.PTE_MMIO) == 0 {
-                                detached[detCount] = entry & vm.PTE_ADDR_MASK
-                                detCount += 1
-                                if detCount == 64 {
-                                    if core.activeCr3 == cr3 { arch.writeCr3(cr3) }
-                                    proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
-                                    for k in 0..detCount { core.pool.freeFrame(pm, detached[k]) }
-                                    detCount = 0
-                                }
-                            }
-                        }
-                        None {}
-                    }
-                    pageVa += pmm.PAGE_SIZE
-                }
-                if core.activeCr3 == cr3 { arch.writeCr3(cr3) }
-                proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
-                for k in 0..detCount { core.pool.freeFrame(pm, detached[k]) }
-            } else {
-                var pageVa = a1
-                while pageVa < endVa {
-                    let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, pageVa)
-                    pageVa += pmm.PAGE_SIZE
-                }
-                if core.activeCr3 == cr3 { arch.writeCr3(cr3) }
-            }
-            core.inCommitSection = 0
-            core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx)
+            core.tcbs[idx].regs.rax = handleMunmap(core, txPeer, rxPeer, pm, idx, a1, a2)
+            proc.resumeActiveSlot(core, idx)
         }
         SYS_BRK {
             let cur = core.tcbs[idx].brkCurrent
@@ -1711,10 +1741,7 @@ pub fn onSyscallTrap(
         SYS_PREAD64  { sched.submitPosixBlkIo(core, txPeer, rxPeer, pm, idx, false, a1, a2, a3, a4) }
         SYS_PWRITE64 { sched.submitPosixBlkIo(core, txPeer, rxPeer, pm, idx, true, a1, a2, a3, a4) }
         SYS_CLOCK_GETTIME {
-            var tsBuf: [16]byte = [0; 16]
-            let t = arch.loadAcquireU64(&core.ticks)
-            ring.putU64LE(mut &tsBuf, 0, t / 1000); ring.putU64LE(mut &tsBuf, 8, (t % 1000) * 1_000_000)
-            core.tcbs[idx].regs.rax = if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, a2, &tsBuf) { 0 } else { ~u64(13) }
+            core.tcbs[idx].regs.rax = copyTimeSpecToUser(core, pm, idx, a2, true)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_CLOCK_GETRES {
@@ -1876,6 +1903,20 @@ pub fn onSyscallTrap(
         SYS_RECVMSG     { sched.finishSyscallOption(core, txPeer, rxPeer, idx, syscall_net.sysRecvMsg(core, pm, idx, a1, a2, a3)) }
         SYS_TKILL       { core.tcbs[idx].regs.rax = signals.sysTkill(core, a1, a2, false, 0); proc.resumeActiveSlot(core, idx) }
         SYS_TGKILL      { core.tcbs[idx].regs.rax = signals.sysTkill(core, a2, a3, true, a1); proc.resumeActiveSlot(core, idx) }
+        SYS_REBOOT {
+            if a1 != LINUX_REBOOT_MAGIC1 {
+                core.tcbs[idx].regs.rax = ~u64(21)
+                proc.resumeActiveSlot(core, idx)
+            }
+            if a3 == LINUX_REBOOT_CMD_RESTART {
+                core.acpi.reboot()
+            }
+            if a3 == LINUX_REBOOT_CMD_POWER_OFF || a3 == LINUX_REBOOT_CMD_HALT {
+                core.acpi.powerOff()
+            }
+            core.tcbs[idx].regs.rax = ~u64(21)
+            proc.resumeActiveSlot(core, idx)
+        }
         SYS_EXIT {
             if core.tcbs[idx].isThread { proc.exitThreadOnly(core, txPeer, pm, idx) }
             else { proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, a1, 0) }
