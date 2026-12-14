@@ -184,6 +184,7 @@ const SYS_PREADV2: u64         = 327
 const SYS_PWRITEV2: u64        = 328
 const SYS_STATX: u64           = 332
 const SYS_RSEQ: u64            = 334
+const SYS_CLONE3: u64          = 435
 const SYS_FACCESSAT2: u64      = 439
 const SYS_LEXELL_SET_ENCLAVE: u64    = 452
 const SYS_LEXELL_RECV_GRANT: u64     = 453
@@ -203,7 +204,7 @@ const MAP_FIXED: u64           = 0x10
 const MAP_ANONYMOUS: u64       = 0x20
 const MAP_HUGETLB: u64         = 0x40000
 const MREMAP_MAYMOVE: u64      = 1
-const MAX_MMAP_BYTES: u64      = 64 * 1024 * 1024
+const MAX_MMAP_BYTES: u64      = 1024 * 1024 * 1024
 
 const PR_GET_DUMPABLE: u64     = 3
 const PR_SET_DUMPABLE: u64     = 4
@@ -391,7 +392,7 @@ fn completeOrAdvanceLexFsClient(core: mut &tcb.CoreLocal, txPeer: mut &ring.Spsc
         if core.lexfs.active.phase == 0 {
             if respStatus < 0 { proc.finishLexFsClient(core, cIdx, statusToU64(respStatus)); return }
             if (respMode & 0xf000) == 0x4000 { proc.finishLexFsClient(core, cIdx, ~u64(12)); return }
-            if respSize == 0 || respSize > 4 * 1024 * 1024 { proc.finishLexFsClient(core, cIdx, ~u64(7)); return }
+            if respSize == 0 || respSize > 64 * 1024 * 1024 { proc.finishLexFsClient(core, cIdx, ~u64(7)); return }
             let pages = int((respSize + 4095) / 4096)
             match core.pool.allocContiguousZeroed(pm, pages) {
                 Some(bufPhys) {
@@ -845,6 +846,7 @@ fn handleExecve(
         sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, req)
     }
     proc.handleExecveSync(core, txPeer, pm, idx, pSlice, a2, a3)
+    proc.resumeActiveSlot(core, idx)
 }
 
 fn handleSignalfd(
@@ -1191,7 +1193,12 @@ fn handleMmap(
             }
         }
         if ok {
-            if isFixed { proc.flushLocalCr3(core, cr3) }
+            if isFixed {
+                proc.flushLocalCr3(core, cr3)
+                if proc.getSharedCr3Mask(core) != 0 {
+                    proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
+                }
+            }
             core.inCommitSection = 0
             core.tcbs[idx].regs.rax = baseVa
             proc.resumeActiveSlot(core, idx)
@@ -1564,64 +1571,182 @@ fn freeDetachedMunmapEntry(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: i
     if core.tcbs[idx].memUsedPages >= freed { core.tcbs[idx].memUsedPages -= freed } else { core.tcbs[idx].memUsedPages = 0 }
 }
 
-fn handleMunmap(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int, a1: u64, a2: u64): u64 {
-    if a2 == 0 || (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP { return ~u64(21) }
-    if a2 > uaccess.USER_STACK_TOP - a1 { return ~u64(21) }
-    let endVa  = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
-    let cr3    = core.tcbs[idx].regs.cr3
+fn unmapOrDontneedRange(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    a1: u64,
+    a2: u64,
+    isDontneed: bool
+): u64 {
+    let endVa = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    let cr3   = core.tcbs[idx].regs.cr3
     core.inCommitSection = 1
+    var anyFlushed = false
     if proc.getSharedCr3Mask(core) != 0 {
         var detached: [64]u64 = [0; 64]
         var detCount = 0
         var pageVa = a1
         while pageVa < endVa {
-            var nextVa = pageVa + pmm.PAGE_SIZE
-            match vm.detachUserPage(pm, cr3, pageVa) {
-                Some(entry) {
-                    if (entry & vm.PTE_HUGE) != 0 {
-                        nextVa = (pageVa & vm.HUGE_PAGE_MASK) + vm.HUGE_PAGE_SIZE
+            var entry: u64 = 0
+            let nextVa = vm.detachUserStep(pm, cr3, pageVa, isDontneed, mut &entry)
+            if (entry & vm.PTE_PRESENT) != 0 && (entry & vm.PTE_MMIO) == 0 {
+                anyFlushed = true
+                detached[detCount] = entry
+                detCount += 1
+                if detCount == 64 {
+                    proc.flushLocalCr3(core, cr3)
+                    proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
+                    for k in 0..detCount {
+                        freeDetachedMunmapEntry(core, pm, idx, detached[k])
                     }
-                    if (entry & vm.PTE_PRESENT) != 0 && (entry & vm.PTE_MMIO) == 0 {
-                        detached[detCount] = entry
-                        detCount += 1
-                        if detCount == 64 {
-                            proc.flushLocalCr3(core, cr3)
-                            proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
-                            for k in 0..detCount {
-                                freeDetachedMunmapEntry(core, pm, idx, detached[k])
-                            }
-                            detCount = 0
-                        }
-                    }
+                    detCount = 0
                 }
-                None {}
             }
             pageVa = nextVa
         }
-        proc.flushLocalCr3(core, cr3)
-        proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
-        for k in 0..detCount {
-            freeDetachedMunmapEntry(core, pm, idx, detached[k])
+        if detCount > 0 || anyFlushed {
+            proc.flushLocalCr3(core, cr3)
+            proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
+            for k in 0..detCount {
+                freeDetachedMunmapEntry(core, pm, idx, detached[k])
+            }
         }
     } else {
         var pageVa = a1
         while pageVa < endVa {
-            var nextVa = pageVa + pmm.PAGE_SIZE
-            match vm.detachUserPage(pm, cr3, pageVa) {
-                Some(entry) {
-                    if (entry & vm.PTE_HUGE) != 0 {
-                        nextVa = (pageVa & vm.HUGE_PAGE_MASK) + vm.HUGE_PAGE_SIZE
-                    }
-                    freeDetachedMunmapEntry(core, pm, idx, entry)
-                }
-                None {}
+            var entry: u64 = 0
+            let nextVa = vm.detachUserStep(pm, cr3, pageVa, isDontneed, mut &entry)
+            if entry != 0 {
+                anyFlushed = true
+                freeDetachedMunmapEntry(core, pm, idx, entry)
             }
             pageVa = nextVa
         }
-        proc.flushLocalCr3(core, cr3)
+        if anyFlushed {
+            proc.flushLocalCr3(core, cr3)
+        }
     }
     core.inCommitSection = 0
     return 0
+}
+
+fn handleMprotect(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, a1: u64, a2: u64, a3: u64
+): never {
+    if a2 == 0 { core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx) }
+    let startVa = a1 & pmm.PAGE_MASK
+    let endVa   = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    let cr3     = core.tcbs[idx].regs.cr3
+    let pteFlags: u64    = (if (a3 & PROT_WRITE) != 0 { vm.PTE_WRITABLE } else { 0 }) | (if (a3 & PROT_EXEC) == 0 { vm.PTE_NX } else { 0 })
+    let demandFlags: u64 = vm.PTE_DEMAND | (if (a3 & PROT_WRITE) != 0 { vm.PTE_DEMAND_W } else { 0 }) | (if (a3 & PROT_EXEC) == 0 { vm.PTE_DEMAND_NX } else { 0 })
+    var lastPdKey: u64  = ~u64(0)
+    var lastPtPhys: u64 = 0
+    var pageVa = startVa
+    while pageVa < endVa {
+        match vm.lookupUserPteRaw(pm, cr3, pageVa) {
+            Some(e1) {
+                if a3 == 0 && (e1 & vm.PTE_MMIO) == 0 {
+                    let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, pageVa)
+                    lastPdKey = ~u64(0); lastPtPhys = 0
+                    pageVa += pmm.PAGE_SIZE; continue
+                }
+                if (e1 & vm.PTE_PRESENT) == 0 && (e1 & vm.PTE_DEMAND) != 0 {
+                    let _md = vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, demandFlags, mut &lastPdKey, mut &lastPtPhys)
+                    pageVa += pmm.PAGE_SIZE; continue
+                }
+                var flags = pteFlags
+                if (e1 & vm.PTE_MMIO) != 0 { flags |= vm.PTE_MMIO | (e1 & (vm.PTE_PWT | vm.PTE_PCD)) }
+                else if (e1 & vm.PTE_COW) != 0 {
+                    if (a3 & PROT_WRITE) != 0 { let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa) } else { flags |= vm.PTE_COW }
+                } else if (a3 & PROT_WRITE) != 0 && (e1 & vm.PTE_HUGE) == 0 {
+                    let curPhys = e1 & vm.PTE_ADDR_MASK
+                    if core.pool.getRef(pm, curPhys) > 1 {
+                        match core.pool.allocOrder(pm, 0) {
+                            Some(np) {
+                                let sw = pm.sliceMut[u64](curPhys, 512); let dw = pm.sliceMut[u64](np, 512)
+                                for w in 0..512 { dw[w] = sw[w] }
+                                let _mp = vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, np, flags)
+                                core.pool.freeFrame(pm, curPhys); pageVa += pmm.PAGE_SIZE; continue
+                            }
+                            None {}
+                        }
+                    }
+                }
+                match vm.lookupUserPage(pm, cr3, pageVa) {
+                    Some(phys) { let _mp = vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, phys, flags) }
+                    None {}
+                }
+            }
+            None {
+                if a3 != 0 && pageVa >= 0x10000 && pageVa < uaccess.USER_STACK_TOP {
+                    let _md = vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, demandFlags, mut &lastPdKey, mut &lastPtPhys)
+                }
+            }
+        }
+        pageVa += pmm.PAGE_SIZE
+    }
+    proc.flushLocalCr3(core, cr3)
+    if proc.getSharedCr3Mask(core) != 0 {
+        proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3)
+    }
+    core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx)
+}
+
+fn handleMunmap(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int, a1: u64, a2: u64): u64 {
+    if a2 == 0 || (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP { return ~u64(21) }
+    if a2 > uaccess.USER_STACK_TOP - a1 { return ~u64(21) }
+    return unmapOrDontneedRange(core, txPeer, rxPeer, pm, idx, a1, a2, false)
+}
+
+fn handleMadvise(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int, a1: u64, a2: u64, a3: u64): u64 {
+    if a3 != 4 || a2 == 0 { return 0 }
+    if (a1 & 0xfff) != 0 { return ~u64(21) }
+    if a1 >= uaccess.USER_STACK_TOP || a2 > uaccess.USER_STACK_TOP - a1 { return ~u64(11) }
+    return unmapOrDontneedRange(core, txPeer, rxPeer, pm, idx, a1, a2, true)
+}
+
+fn handleClone3(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    argsVa: u64,
+    size: u64
+): never {
+    if size < 64 {
+        core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    if argsVa == 0 {
+        core.tcbs[idx].regs.rax = ~u64(13) // -EFAULT
+        proc.resumeActiveSlot(core, idx)
+    }
+    var abuf: [64]byte = [0; 64]
+    if !uaccess.copyFromUser(pm, core.tcbs[idx].regs.cr3, argsVa, mut &abuf) {
+        core.tcbs[idx].regs.rax = ~u64(13) // -EFAULT
+        proc.resumeActiveSlot(core, idx)
+    }
+    let flags     = ring.getU64LE(&abuf, 0)
+    let childTid  = ring.getU64LE(&abuf, 16)
+    let parentTid = ring.getU64LE(&abuf, 24)
+    let stack     = ring.getU64LE(&abuf, 40)
+    let stackSize = ring.getU64LE(&abuf, 48)
+    let tls       = ring.getU64LE(&abuf, 56)
+    if (stack == 0 && stackSize != 0) || (stack != 0 && stackSize == 0) {
+        core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    let childRsp = if stack != 0 { stack +% stackSize } else { 0 }
+    if stack != 0 && childRsp < stack {
+        core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    proc.handleForkOrClone(core, txPeer, rxPeer, pm, idx, SYS_CLONE, flags, childRsp, parentTid, childTid, tls)
 }
 
 // Entry from trap.S `syscall_entry`
@@ -1706,7 +1831,7 @@ pub fn onSyscallTrap(
             core.tcbs[idx].regs.rax = if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, a2, &rl) { 0 } else { ~u64(13) }
             proc.resumeActiveSlot(core, idx)
         }
-        SYS_SIGALTSTACK { core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx) }
+        SYS_SIGALTSTACK { core.tcbs[idx].regs.rax = signals.sysSigaltstack(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
         SYS_PRLIMIT64 {
             if a4 != 0 {
                 var rl: [16]byte = [0; 16]
@@ -1718,9 +1843,10 @@ pub fn onSyscallTrap(
             }
             core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx)
         }
-        SYS_CLONE  { proc.handleForkOrClone(core, txPeer, pm, idx, sysno, a1, a2, a3, a4, a5) }
-        SYS_FORK   { proc.handleForkOrClone(core, txPeer, pm, idx, sysno, 0, 0, 0, 0, 0) }
-        SYS_VFORK  { proc.handleForkOrClone(core, txPeer, pm, idx, sysno, 0, 0, 0, 0, 0) }
+        SYS_CLONE  { proc.handleForkOrClone(core, txPeer, rxPeer, pm, idx, sysno, a1, a2, a3, a4, a5) }
+        SYS_CLONE3 { handleClone3(core, txPeer, rxPeer, pm, idx, a1, a2) }
+        SYS_FORK   { proc.handleForkOrClone(core, txPeer, rxPeer, pm, idx, sysno, 0, 0, 0, 0, 0) }
+        SYS_VFORK  { proc.handleForkOrClone(core, txPeer, rxPeer, pm, idx, sysno, 0, 0, 0, 0, 0) }
         SYS_EXECVE { handleExecve(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
         SYS_WAIT4  { sched.finishSyscallOption(core, txPeer, rxPeer, idx, proc.handleWait4Option(core, pm, idx, a1, a2, a3)) }
         SYS_KILL   { core.tcbs[idx].regs.rax = signals.sysKill(core, a1, a2); proc.resumeActiveSlot(core, idx) }
@@ -2014,58 +2140,7 @@ pub fn onSyscallTrap(
         }
         SYS_MMAP   { handleMmap(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4, a5, a6) }
         SYS_MREMAP { handleMremap(core, pm, idx, a1, a2, a3, a4) }
-        SYS_MPROTECT {
-            if a2 == 0 { core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx) }
-            let startVa = a1 & pmm.PAGE_MASK
-            let endVa   = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
-            let cr3     = core.tcbs[idx].regs.cr3
-            let pteFlags: u64    = (if (a3 & PROT_WRITE) != 0 { vm.PTE_WRITABLE } else { 0 }) | (if (a3 & PROT_EXEC) == 0 { vm.PTE_NX } else { 0 })
-            let demandFlags: u64 = vm.PTE_DEMAND | (if (a3 & PROT_WRITE) != 0 { vm.PTE_DEMAND_W } else { 0 }) | (if (a3 & PROT_EXEC) == 0 { vm.PTE_DEMAND_NX } else { 0 })
-            var lastPdKey: u64  = ~u64(0)
-            var lastPtPhys: u64 = 0
-            var pageVa = startVa
-            while pageVa < endVa {
-                match vm.lookupUserPteRaw(pm, cr3, pageVa) {
-                    Some(e1) {
-                        if (e1 & vm.PTE_PRESENT) == 0 && (e1 & vm.PTE_DEMAND) != 0 {
-                            if a3 == 0 { let _ = vm.detachUserPage(pm, cr3, pageVa) }
-                            else { let _md = vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, demandFlags, mut &lastPdKey, mut &lastPtPhys) }
-                            pageVa += pmm.PAGE_SIZE; continue
-                        }
-                        var flags = pteFlags
-                        if (e1 & vm.PTE_MMIO) != 0 { flags |= vm.PTE_MMIO | (e1 & (vm.PTE_PWT | vm.PTE_PCD)) }
-                        else if (e1 & vm.PTE_COW) != 0 {
-                            if (a3 & PROT_WRITE) != 0 { let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa) } else { flags |= vm.PTE_COW }
-                        } else if (a3 & PROT_WRITE) != 0 && (e1 & vm.PTE_HUGE) == 0 {
-                            let curPhys = e1 & vm.PTE_ADDR_MASK
-                            if core.pool.getRef(pm, curPhys) > 1 {
-                                match core.pool.allocOrder(pm, 0) {
-                                    Some(np) {
-                                        let sw = pm.sliceMut[u64](curPhys, 512); let dw = pm.sliceMut[u64](np, 512)
-                                        for w in 0..512 { dw[w] = sw[w] }
-                                        let _mp = vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, np, flags)
-                                        core.pool.freeFrame(pm, curPhys); pageVa += pmm.PAGE_SIZE; continue
-                                    }
-                                    None {}
-                                }
-                            }
-                        }
-                        match vm.lookupUserPage(pm, cr3, pageVa) {
-                            Some(phys) { let _mp = vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, phys, flags) }
-                            None {}
-                        }
-                    }
-                    None {
-                        if a3 != 0 && pageVa >= 0x10000 && pageVa < uaccess.USER_STACK_TOP {
-                            let _md = vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, demandFlags, mut &lastPdKey, mut &lastPtPhys)
-                        }
-                    }
-                }
-                pageVa += pmm.PAGE_SIZE
-            }
-            proc.flushLocalCr3(core, cr3)
-            core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx)
-        }
+        SYS_MPROTECT { handleMprotect(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
         SYS_MUNMAP {
             core.tcbs[idx].regs.rax = handleMunmap(core, txPeer, rxPeer, pm, idx, a1, a2)
             proc.resumeActiveSlot(core, idx)
@@ -2157,7 +2232,10 @@ pub fn onSyscallTrap(
             }
             core.tcbs[idx].regs.rax = total; proc.resumeActiveSlot(core, idx)
         }
-        SYS_MADVISE  { core.tcbs[idx].regs.rax = 0; proc.resumeActiveSlot(core, idx) }
+        SYS_MADVISE  {
+            core.tcbs[idx].regs.rax = handleMadvise(core, txPeer, rxPeer, pm, idx, a1, a2, a3)
+            proc.resumeActiveSlot(core, idx)
+        }
         SYS_FALLOCATE { core.tcbs[idx].regs.rax = ~u64(94); proc.resumeActiveSlot(core, idx) } // -EOPNOTSUPP (-95)
         SYS_PREAD64  { sched.submitPosixBlkIo(core, txPeer, rxPeer, pm, idx, false, a1, a2, a3, a4) }
         SYS_PWRITE64 { sched.submitPosixBlkIo(core, txPeer, rxPeer, pm, idx, true, a1, a2, a3, a4) }

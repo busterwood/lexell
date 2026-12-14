@@ -25,9 +25,11 @@ pub fn resetTcbSignals(core: mut &tcb.CoreLocal, idx: int, keepMask: bool, keepI
     core.tcbs[idx].sigPending         = 0
     core.tcbs[idx].alarmTick          = 0
     core.tcbs[idx].alarmIntervalTicks = 0
+    core.sigAltSp[idx]                = 0
+    core.sigAltSize[idx]              = 0
 }
 
-pub fn copyTcbSignals(core: mut &tcb.CoreLocal, dstIdx: int, srcIdx: int) {
+pub fn copyTcbSignals(core: mut &tcb.CoreLocal, dstIdx: int, srcIdx: int, copyAlt: bool) {
     for s in 0..32 {
         core.tcbs[dstIdx].sigHandlers[s]  = core.tcbs[srcIdx].sigHandlers[s]
         core.tcbs[dstIdx].sigRestorers[s] = core.tcbs[srcIdx].sigRestorers[s]
@@ -37,6 +39,8 @@ pub fn copyTcbSignals(core: mut &tcb.CoreLocal, dstIdx: int, srcIdx: int) {
     core.tcbs[dstIdx].sigPending         = 0
     core.tcbs[dstIdx].alarmTick          = 0
     core.tcbs[dstIdx].alarmIntervalTicks = 0
+    core.sigAltSp[dstIdx]                = if copyAlt { core.sigAltSp[srcIdx] } else { 0 }
+    core.sigAltSize[dstIdx]              = if copyAlt { core.sigAltSize[srcIdx] } else { 0 }
 }
 
 fn cancelTaskWaitForSignal(core: mut &tcb.CoreLocal, targetIdx: int, sig: int) {
@@ -68,7 +72,7 @@ fn cancelTaskWaitForSignal(core: mut &tcb.CoreLocal, targetIdx: int, sig: int) {
             wakeRax = if written > 0 { u64(written) } else { ~u64(3) }
             shouldWake = true
         }
-        tcb.SyscallCont.WaitFutex(_) {
+        tcb.SyscallCont.WaitFutex(_, _) {
             core.clearFutexWaiterForTcb(core.coreId, byte(targetIdx))
             shouldWake = true
         }
@@ -168,9 +172,17 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
         }
 
         let r         = core.tcbs[idx].regs
-        let frameBase = (r.rsp -% 128 -% 1088) & ~u64(15)
+        let altSp     = core.sigAltSp[idx]
+        let altSz     = core.sigAltSize[idx]
+        let onAltNow  = altSz >= 2048 && altSp != 0 && r.rsp >= altSp && r.rsp <= (altSp +% altSz)
+        let switchAlt = (core.tcbs[idx].sigFlags[sig] & tcb.SA_FLAG_ONSTACK) != 0 &&
+                        altSz >= 2048 && altSp != 0 && !onAltNow
+        let stackTop  = if switchAlt { altSp +% altSz } else { r.rsp }
+        let stackMin  = if switchAlt { altSp } else { u64(0) }
+        let stackMax  = if switchAlt { altSp +% altSz } else { uaccess.USER_STACK_TOP }
+        let frameBase = (stackTop -% (if switchAlt { u64(0) } else { u64(128) }) -% 1088) & ~u64(15)
         let newRsp    = frameBase -% 8
-        if frameBase + 1072 > uaccess.USER_STACK_TOP {
+        if newRsp < stackMin || frameBase + 1072 > stackMax {
             return 11
         }
         if !uaccess.ensureUserStackPages(mut &core.pool, pm, cr3, newRsp, frameBase + 1072) {
@@ -184,6 +196,9 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
         }
 
         var ucBuf: [344]byte = [0; 344]
+        ring.putU64LE(mut &ucBuf, 16, altSp)
+        ring.putI32LE(mut &ucBuf, 24, if onAltNow || switchAlt { 1 } else if altSz == 0 { 2 } else { 0 })
+        ring.putU64LE(mut &ucBuf, 32, altSz)
         ring.putU64LE(mut &ucBuf, 40 + 0 * 8,  r.r8)
         ring.putU64LE(mut &ucBuf, 40 + 1 * 8,  r.r9)
         ring.putU64LE(mut &ucBuf, 40 + 2 * 8,  r.r10)
@@ -293,6 +308,7 @@ pub fn rtSigaction(
         if (cf & tcb.SA_FLAG_RESETHAND) != 0 { oldFlags |= 0x8000_0000 }
         if (cf & tcb.SA_FLAG_NODEFER) != 0   { oldFlags |= 0x4000_0000 }
         if (cf & tcb.SA_FLAG_RESTART) != 0   { oldFlags |= 0x1000_0000 }
+        if (cf & tcb.SA_FLAG_ONSTACK) != 0   { oldFlags |= 0x0800_0000 }
         if oldRest != 0                      { oldFlags |= 0x0400_0000 }
         ring.putU64LE(mut &oldBuf, 0, oldHandler)
         ring.putU64LE(mut &oldBuf, 8, oldFlags)
@@ -314,9 +330,60 @@ pub fn rtSigaction(
         if (flags & 0x8000_0000) != 0 { cf |= tcb.SA_FLAG_RESETHAND }
         if (flags & 0x4000_0000) != 0 { cf |= tcb.SA_FLAG_NODEFER }
         if (flags & 0x1000_0000) != 0 { cf |= tcb.SA_FLAG_RESTART }
+        if (flags & 0x0800_0000) != 0 { cf |= tcb.SA_FLAG_ONSTACK }
         core.tcbs[idx].sigHandlers[sig]  = handler
         core.tcbs[idx].sigRestorers[sig] = restorer
         core.tcbs[idx].sigFlags[sig]     = cf
+    }
+    return 0
+}
+
+pub fn sysSigaltstack(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    ssVa: u64,
+    oldSsVa: u64
+): u64 {
+    let cr3 = core.tcbs[idx].regs.cr3
+    let curSp = core.sigAltSp[idx]
+    let curSz = core.sigAltSize[idx]
+    let rsp   = core.tcbs[idx].regs.rsp
+    let onAlt = curSz >= 2048 && curSp != 0 && rsp >= curSp && rsp <= (curSp +% curSz)
+    if oldSsVa != 0 {
+        var oldBuf: [24]byte = [0; 24]
+        ring.putU64LE(mut &oldBuf, 0, curSp)
+        let oldFl: i32 = if onAlt { 1 } else if curSz == 0 { 2 } else { 0 }
+        ring.putI32LE(mut &oldBuf, 8, oldFl)
+        ring.putU64LE(mut &oldBuf, 16, curSz)
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, oldSsVa, &oldBuf) {
+            return ~u64(13) // -EFAULT
+        }
+    }
+    if ssVa != 0 {
+        if onAlt {
+            return ~u64(0) // -EPERM
+        }
+        var newBuf: [24]byte = [0; 24]
+        if !uaccess.copyFromUser(pm, cr3, ssVa, mut &newBuf) {
+            return ~u64(13) // -EFAULT
+        }
+        let sp    = ring.getU64LE(&newBuf, 0)
+        let flags = ring.getU32LE(&newBuf, 8)
+        let sz    = ring.getU64LE(&newBuf, 16)
+        if (flags & 2) != 0 {
+            core.sigAltSp[idx]   = 0
+            core.sigAltSize[idx] = 0
+        } else {
+            if flags != 0 {
+                return ~u64(21) // -EINVAL
+            }
+            if sz < 2048 {
+                return ~u64(11) // -ENOMEM
+            }
+            core.sigAltSp[idx]   = sp
+            core.sigAltSize[idx] = sz
+        }
     }
     return 0
 }

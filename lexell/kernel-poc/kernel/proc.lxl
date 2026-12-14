@@ -93,6 +93,7 @@ pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.Loade
     core.tcbs[idx].tgid          = pid
     core.tcbs[idx].isThread      = false
     core.tcbs[idx].isDaemon      = false
+    core.tcbs[idx].fdOwnerIdx    = 0xff
     core.tcbs[idx].clearChildTid = 0
     core.tcbs[idx].brkBase       = loaded.initialBrk
     core.tcbs[idx].brkCurrent    = loaded.initialBrk
@@ -645,7 +646,12 @@ pub fn futexRequeue(
                 }
                 if wCore == 0 {
                     let slot = int(wIdx) & tcb.TCB_MASK
-                    core.tcbs[slot].cont = tcb.SyscallCont.WaitFutex{physAddr: phys2}
+                    var keepDt: u64 = 0
+                    match core.tcbs[slot].cont {
+                        tcb.SyscallCont.WaitFutex(_, dt) { keepDt = dt }
+                        else {}
+                    }
+                    core.tcbs[slot].cont = tcb.SyscallCont.WaitFutex{physAddr: phys2, deadlineTick: keepDt}
                 }
                 requeued += 1
             } else {
@@ -781,6 +787,7 @@ pub fn handleInboundMsg(
                     core.tcbs[slot].id            = core.pendingSpawn.tid
                     core.tcbs[slot].tgid          = core.pendingSpawn.tgid
                     core.tcbs[slot].isThread      = true
+                    core.tcbs[slot].fdOwnerIdx    = 0xff
                     core.tcbs[slot].clearChildTid = core.pendingSpawn.clearChildTid
                     core.tcbs[slot].fpuStatePtr   = if core.fpuPoolPtr != 0 {
                         core.fpuPoolPtr + u64(slot) * 512
@@ -795,7 +802,7 @@ pub fn handleInboundMsg(
                     core.tcbs[slot].fds[1] = tcb.FdEntry{kind: tcb.FD_SERIAL, flags: 1, targetIdx: 0, offset: 0}
                     core.tcbs[slot].fds[2] = tcb.FdEntry{kind: tcb.FD_SERIAL, flags: 1, targetIdx: 0, offset: 0}
                     core.tcbs[slot].cont = tcb.SyscallCont.None
-                    core.tcbs[slot].mmapNext = uaccess.USER_MMAP_BASE + (u64(core.coreId) * 0x0080_0000_0000) + (u64(slot) * 0x0000_4000_0000)
+                    core.tcbs[slot].mmapNext = uaccess.USER_MMAP_BASE + (u64(core.coreId) * 0x0400_0000_0000) + (u64(slot) * 0x0010_0000_0000)
                     clearTcbGrant(core, slot)
                     signals.resetTcbSignals(core, slot, false, false)
                     core.activeTaskCount += 1
@@ -829,9 +836,34 @@ pub fn handleInboundMsg(
             match core.tcbs[slot].state {
                 tcb.TaskState.Waiting {
                     match core.tcbs[slot].cont {
-                        tcb.SyscallCont.WaitFutex(_) {
+                        tcb.SyscallCont.WaitFutex(_, _) {
                             core.tcbs[slot].cont = tcb.SyscallCont.None
                             core.tcbs[slot].regs.rax = if cmd.result < 0 { 0 -% u64(-int(cmd.result)) } else { u64(cmd.result) }
+                            core.enqueueReady(byte(slot))
+                        }
+                        else {}
+                    }
+                }
+                else {}
+            }
+        }
+        ring.OP_FUTEX_CANCEL {
+            let tSlot = byte(ring.getU32LE(&msg.payload, 0) & 0x3f)
+            core.clearFutexWaiterForTcb(msg.senderCore, tSlot)
+        }
+        ring.OP_CLONE_THREAD_REQ {
+            let cmd = msg.decodeCloneThreadReq()
+            handleRemoteCloneThreadReq(core, txPeer, pm, msg.senderCore, cmd)
+        }
+        ring.OP_CLONE_THREAD_ACK {
+            let cmd  = msg.decodeCloneThreadAck()
+            let slot = int(cmd.callerSlot) & tcb.TCB_MASK
+            match core.tcbs[slot].state {
+                tcb.TaskState.Waiting {
+                    match core.tcbs[slot].cont {
+                        tcb.SyscallCont.WaitClone {
+                            core.tcbs[slot].cont     = tcb.SyscallCont.None
+                            core.tcbs[slot].regs.rax = u64(cmd.result)
                             core.enqueueReady(byte(slot))
                         }
                         else {}
@@ -1147,9 +1179,224 @@ pub fn resumeActiveSlot(core: mut &tcb.CoreLocal, slotIdx: int): never {
     resumeActiveSlotDirect(core, masked)
 }
 
+fn dispatchRemoteSpawn(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    targetCore: byte,
+    srcRegs: &tcb.SavedRegs,
+    childRsp: u64,
+    childFs: u64,
+    ctid: u64,
+    tid: u16,
+    parentTgid: u16,
+    enc: wlm.EnclaveTag
+) {
+    core.inCommitSection = 1
+    core.sharedCr3Mask |= u16(1) | (u16(1) << int(targetCore))
+    arch.mfence()
+    core.remoteLiveThreads += 1
+    let msgA = ring.KernelMsg.spawnThreadA(ring.SpawnThreadACmd{
+        rip: srcRegs.rip, rsp: childRsp, fsBase: childFs, cr3: srcRegs.cr3,
+        clearChildTid: ctid, tid: tid, tgid: parentTgid, rflags: u32(srcRegs.rflags & 0xffff_ffff)
+    }, enc)
+    let msgB = ring.KernelMsg.spawnThreadB(ring.SpawnThreadBCmd{
+        rbx: srcRegs.rbx, rbp: srcRegs.rbp, r12: srcRegs.r12, r13: srcRegs.r13, r14: srcRegs.r14, r15: srcRegs.r15
+    }, enc)
+    let msgC = ring.KernelMsg.spawnThreadC(ring.SpawnThreadCCmd{
+        rdi: srcRegs.rdi, rsi: srcRegs.rsi, rdx: srcRegs.rdx, r8: srcRegs.r8, r9: srcRegs.r9, r10: srcRegs.r10
+    }, enc)
+    sendToCore(core, txPeer, targetCore, msgA)
+    sendToCore(core, txPeer, targetCore, msgB)
+    sendToCore(core, txPeer, targetCore, msgC)
+    core.inCommitSection = 0
+}
+
+fn writeCloneTids(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    flags: u64,
+    a3Ptid: u64,
+    a4Ctid: u64,
+    tid: u16
+) {
+    var tidBuf: [4]byte = [0; 4]
+    ring.putU32LE(mut &tidBuf, 0, u32(tid))
+    if (flags & CLONE_PARENT_SETTID) != 0 && a3Ptid != 0 {
+        let _ = uaccess.copyToUser(mut &core.pool, pm, cr3, a3Ptid, &tidBuf)
+    }
+    if (flags & CLONE_CHILD_SETTID) != 0 && a4Ctid != 0 {
+        let _ = uaccess.copyToUser(mut &core.pool, pm, cr3, a4Ctid, &tidBuf)
+    }
+}
+
+fn fillLocalThreadSlot(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    childIdx: int,
+    srcRegs: &tcb.SavedRegs,
+    templateIdx: int,
+    leaderIdx: int,
+    tid: u16,
+    parentTgid: u16,
+    enc: wlm.EnclaveTag,
+    childRsp: u64,
+    childFs: u64,
+    ctid: u64
+) {
+    core.inCommitSection = 1
+    core.tcbs[childIdx].regs.rax      = 0
+    core.tcbs[childIdx].regs.rbx      = srcRegs.rbx
+    core.tcbs[childIdx].regs.rcx      = srcRegs.rcx
+    core.tcbs[childIdx].regs.rdx      = srcRegs.rdx
+    core.tcbs[childIdx].regs.rsi      = srcRegs.rsi
+    core.tcbs[childIdx].regs.rdi      = srcRegs.rdi
+    core.tcbs[childIdx].regs.rbp      = srcRegs.rbp
+    core.tcbs[childIdx].regs.r8       = srcRegs.r8
+    core.tcbs[childIdx].regs.r9       = srcRegs.r9
+    core.tcbs[childIdx].regs.r10      = srcRegs.r10
+    core.tcbs[childIdx].regs.r11      = srcRegs.r11
+    core.tcbs[childIdx].regs.r12      = srcRegs.r12
+    core.tcbs[childIdx].regs.r13      = srcRegs.r13
+    core.tcbs[childIdx].regs.r14      = srcRegs.r14
+    core.tcbs[childIdx].regs.r15      = srcRegs.r15
+    core.tcbs[childIdx].regs.rip      = srcRegs.rip
+    core.tcbs[childIdx].regs.rsp      = childRsp
+    core.tcbs[childIdx].regs.rflags   = srcRegs.rflags
+    core.tcbs[childIdx].regs.fsBase   = childFs
+    core.tcbs[childIdx].regs.cr3      = srcRegs.cr3
+    core.tcbs[childIdx].entryMode     = tcb.MODE_IRET
+    core.tcbs[childIdx].fpuUsed       = 0
+    core.tcbs[childIdx].pcidValid     = 0
+    core.tcbs[childIdx].pcid          = if core.hasPcid != 0 { byte(childIdx + 1) } else { 0 }
+    core.tcbs[childIdx].id            = tid
+    core.tcbs[childIdx].tgid          = parentTgid
+    core.tcbs[childIdx].isThread      = true
+    core.tcbs[childIdx].isDaemon      = false
+    core.tcbs[childIdx].fdOwnerIdx    = if leaderIdx >= 0 { byte(leaderIdx) } else { 0xff }
+    core.tcbs[childIdx].clearChildTid = ctid
+    core.tcbs[childIdx].mmapNext      = uaccess.USER_MMAP_BASE + (u64(childIdx) * 0x0010_0000_0000)
+    core.tcbs[childIdx].fpuStatePtr   = if core.fpuPoolPtr != 0 { core.fpuPoolPtr + u64(childIdx) * 512 } else { 0 }
+    core.tcbs[childIdx].parentIdx     = 0xff
+    core.tcbs[childIdx].waitStatus    = 0
+    core.tcbs[childIdx].enclave       = enc
+    core.tcbs[childIdx].utimeTicks    = 0
+    core.tcbs[childIdx].cont          = tcb.SyscallCont.None
+    for f in 0..tcb.INLINE_FDS { core.tcbs[childIdx].fds[f] = fdops.emptyFd() }
+    core.tcbs[childIdx].extraFdsPhys  = 0
+    if templateIdx >= 0 {
+        core.tcbs[childIdx].caps          = core.tcbs[templateIdx].caps
+        core.tcbs[childIdx].pgid          = core.tcbs[templateIdx].pgid
+        core.tcbs[childIdx].brkBase       = core.tcbs[templateIdx].brkBase
+        core.tcbs[childIdx].brkCurrent    = core.tcbs[templateIdx].brkCurrent
+        core.tcbs[childIdx].umask         = core.tcbs[templateIdx].umask
+        core.tcbs[childIdx].memLimitPages = core.tcbs[templateIdx].memLimitPages
+        core.tcbs[childIdx].memUsedPages  = core.tcbs[templateIdx].memUsedPages
+        if core.serviceCtxPhys != 0 { let _ = core.setServiceCtx(pm, childIdx, core.getServiceCtx(pm, templateIdx)) }
+        core.tcbs[childIdx].cwdLen        = core.tcbs[templateIdx].cwdLen
+        core.tcbs[childIdx].cwd           = core.tcbs[templateIdx].cwd
+        core.tcbs[childIdx].execPathLen   = core.tcbs[templateIdx].execPathLen
+        core.tcbs[childIdx].execPath      = core.tcbs[templateIdx].execPath
+        signals.copyTcbSignals(core, childIdx, templateIdx, false)
+    } else {
+        core.tcbs[childIdx].caps  = tcb.CAP_ALL
+        core.tcbs[childIdx].umask = 0x12
+        signals.resetTcbSignals(core, childIdx, false, false)
+    }
+    clearTcbGrant(core, childIdx)
+    core.activeTaskCount += 1
+    core.enqueueReady(byte(childIdx))
+    core.inCommitSection = 0
+}
+
+fn spawnThreadOnCore0(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    srcRegs: &tcb.SavedRegs,
+    templateIdx: int,
+    leaderIdx: int,
+    parentTgid: u16,
+    enc: wlm.EnclaveTag,
+    flags: u64,
+    a2Rsp: u64,
+    a3Ptid: u64,
+    a4Ctid: u64,
+    a5Tls: u64
+): u64 {
+    let tid      = allocPid(core)
+    let ctid     = if (flags & CLONE_CHILD_CLEARTID) != 0 { a4Ctid } else { 0 }
+    let childRsp = if a2Rsp != 0 { a2Rsp } else { srcRegs.rsp }
+    let childFs  = if (flags & CLONE_SETTLS) != 0 && a5Tls != 0 { a5Tls } else { srcRegs.fsBase }
+    writeCloneTids(core, pm, srcRegs.cr3, flags, a3Ptid, a4Ctid, tid)
+
+    let nCpus = if core.cpuCount == 0 { byte(1) } else { core.cpuCount }
+    var targetCore: byte = 0
+    if nCpus > 1 && !core.net.ready && core.lexfs.mounted == 0 {
+        var cand = (core.nextThreadCore +% 1) % nCpus
+        if cand == 1 && core.mod1Size > 0 {
+            cand = (cand +% 1) % nCpus
+        }
+        core.nextThreadCore = cand
+        targetCore = cand
+    }
+
+    if targetCore == 0 {
+        var childIdx: int = -1
+        for i in 0..tcb.MAX_TCBS {
+            match core.tcbs[i].state {
+                tcb.TaskState.Free { childIdx = i; break }
+                else {}
+            }
+        }
+        if childIdx < 0 {
+            return ~u64(10) // -EAGAIN
+        }
+        fillLocalThreadSlot(core, pm, childIdx, srcRegs, templateIdx, leaderIdx, tid, parentTgid, enc, childRsp, childFs, ctid)
+    } else {
+        dispatchRemoteSpawn(core, txPeer, targetCore, srcRegs, childRsp, childFs, ctid, tid, parentTgid, enc)
+    }
+    return u64(tid)
+}
+
+fn handleRemoteCloneThreadReq(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    senderCore: byte,
+    cmd: ring.CloneThreadReqCmd
+) {
+    if core.coreId != 0 || core.dynArenaBase == 0 || int(senderCore) >= tcb.MAX_CORES {
+        sendToCore(core, txPeer, senderCore, ring.KernelMsg.cloneThreadAck(core.coreId, cmd.callerSlot, ~u64(37)))
+        return
+    }
+    let srcCore    = arch.virtSliceMut[tcb.CoreLocal](core.dynArenaBase + u64(senderCore) * 262144, 1)
+    let callerSlot = int(cmd.callerSlot) & tcb.TCB_MASK
+    let srcRegs    = &srcCore[0].tcbs[callerSlot].regs
+    let parentTgid = if srcCore[0].tcbs[callerSlot].tgid != 0 {
+        srcCore[0].tcbs[callerSlot].tgid
+    } else {
+        srcCore[0].tcbs[callerSlot].id
+    }
+    let enc = srcCore[0].tcbs[callerSlot].enclave
+    var leaderIdx: int = -1
+    for t in 0..tcb.MAX_TCBS {
+        if core.tcbs[t].regs.cr3 == srcRegs.cr3 && (!core.tcbs[t].isThread || core.tcbs[t].id == parentTgid) {
+            leaderIdx = t
+            break
+        }
+    }
+    let res = spawnThreadOnCore0(
+        core, txPeer, pm, srcRegs, leaderIdx, leaderIdx, parentTgid, enc,
+        u64(cmd.flags), cmd.childRsp, cmd.ptid, cmd.ctid, cmd.tls
+    )
+    sendToCore(core, txPeer, senderCore, ring.KernelMsg.cloneThreadAck(core.coreId, cmd.callerSlot, res))
+}
+
 pub fn handleForkOrClone(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
     idx: int,
     sysno: u64,
@@ -1161,118 +1408,27 @@ pub fn handleForkOrClone(
 ): never {
     if sysno == SYS_CLONE && (a1 & CLONE_THREAD) != 0 {
         if core.coreId != 0 {
-            core.tcbs[idx].regs.rax = ~u64(37) // -ENOSYS
-            resumeActiveSlot(core, idx)
+            core.tcbs[idx].state = tcb.TaskState.Waiting
+            core.tcbs[idx].cont  = tcb.SyscallCont.WaitClone
+            let cmd = ring.CloneThreadReqCmd{
+                callerSlot: u32(idx),
+                flags: u32(a1 & 0xffff_ffff),
+                childRsp: a2,
+                ptid: a3,
+                ctid: a4,
+                tls: a5
+            }
+            pushRingSpin(txPeer, ring.KernelMsg.cloneThreadReq(core.coreId, cmd))
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
-        let parentCr3  = core.tcbs[idx].regs.cr3
         let parentTgid = if core.tcbs[idx].tgid != 0 { core.tcbs[idx].tgid } else { core.tcbs[idx].id }
-        let tid        = allocPid(core)
-        let ctid       = if (a1 & CLONE_CHILD_CLEARTID) != 0 { a4 } else { 0 }
-        let childRsp   = if a2 != 0 { a2 } else { core.tcbs[idx].regs.rsp }
-        let childFs    = if (a1 & CLONE_SETTLS) != 0 && a5 != 0 { a5 } else { core.tcbs[idx].regs.fsBase }
-
-        var tidBuf: [4]byte = [0; 4]
-        ring.putU32LE(mut &tidBuf, 0, u32(tid))
-        if (a1 & CLONE_PARENT_SETTID) != 0 && a3 != 0 {
-            let _ = uaccess.copyToUser(mut &core.pool, pm, parentCr3, a3, &tidBuf)
-        }
-        if (a1 & CLONE_CHILD_SETTID) != 0 && a4 != 0 {
-            let _ = uaccess.copyToUser(mut &core.pool, pm, parentCr3, a4, &tidBuf)
-        }
-
-        let nCpus = if core.cpuCount == 0 { byte(1) } else { core.cpuCount }
-        var targetCore: byte = 0
-        if nCpus > 1 {
-            var cand = (core.nextThreadCore +% 1) % nCpus
-            if cand == 1 && core.mod1Size > 0 {
-                cand = (cand +% 1) % nCpus
-            }
-            core.nextThreadCore = cand
-            targetCore = cand
-        }
-
-        if targetCore == 0 {
-            var childIdx: int = -1
-            for i in 0..tcb.MAX_TCBS {
-                match core.tcbs[i].state {
-                    tcb.TaskState.Free { childIdx = i; break }
-                    else {}
-                }
-            }
-            if childIdx < 0 {
-                core.tcbs[idx].regs.rax = ~u64(10) // -EAGAIN
-                resumeActiveSlot(core, idx)
-            }
-            core.inCommitSection = 1
-            core.tcbs[childIdx].regs          = core.tcbs[idx].regs
-            core.tcbs[childIdx].regs.rax      = 0
-            core.tcbs[childIdx].regs.rsp      = childRsp
-            core.tcbs[childIdx].regs.fsBase   = childFs
-            core.tcbs[childIdx].entryMode     = tcb.MODE_IRET
-            core.tcbs[childIdx].fpuUsed       = 0
-            core.tcbs[childIdx].pcidValid     = 0
-            core.tcbs[childIdx].pcid          = if core.hasPcid != 0 { byte(childIdx + 1) } else { 0 }
-            core.tcbs[childIdx].caps          = core.tcbs[idx].caps
-            core.tcbs[childIdx].id            = tid
-            core.tcbs[childIdx].pgid          = core.tcbs[idx].pgid
-            core.tcbs[childIdx].tgid          = parentTgid
-            core.tcbs[childIdx].isThread      = true
-            core.tcbs[childIdx].isDaemon      = false
-            core.tcbs[childIdx].clearChildTid = ctid
-            core.tcbs[childIdx].brkBase       = core.tcbs[idx].brkBase
-            core.tcbs[childIdx].brkCurrent    = core.tcbs[idx].brkCurrent
-            core.tcbs[childIdx].mmapNext      = uaccess.USER_MMAP_BASE + (u64(childIdx) * 0x0000_4000_0000)
-            core.tcbs[childIdx].fpuStatePtr   = if core.fpuPoolPtr != 0 { core.fpuPoolPtr + u64(childIdx) * 512 } else { 0 }
-            core.tcbs[childIdx].parentIdx     = 0xff
-            core.tcbs[childIdx].waitStatus    = 0
-            core.tcbs[childIdx].enclave       = core.tcbs[idx].enclave
-            core.tcbs[childIdx].umask         = core.tcbs[idx].umask
-            core.tcbs[childIdx].memLimitPages = core.tcbs[idx].memLimitPages
-            core.tcbs[childIdx].memUsedPages  = core.tcbs[idx].memUsedPages
-            if core.serviceCtxPhys != 0 { let _ = core.setServiceCtx(pm, childIdx, core.getServiceCtx(pm, idx)) }
-            if !core.cloneExtraFds(pm, childIdx, idx) {
-                core.tcbs[childIdx].regs.cr3 = 0
-                core.tcbs[childIdx].isThread = false
-                core.tcbs[childIdx].state    = tcb.TaskState.Free
-                core.inCommitSection         = 0
-                core.tcbs[idx].regs.rax      = ~u64(11) // -ENOMEM
-                resumeActiveSlot(core, idx)
-            }
-            core.tcbs[childIdx].cwdLen        = core.tcbs[idx].cwdLen
-            core.tcbs[childIdx].cwd           = core.tcbs[idx].cwd
-            core.tcbs[childIdx].execPathLen   = core.tcbs[idx].execPathLen
-            core.tcbs[childIdx].execPath      = core.tcbs[idx].execPath
-            core.tcbs[childIdx].utimeTicks    = 0
-            core.tcbs[childIdx].cont          = tcb.SyscallCont.None
-            clearTcbGrant(core, childIdx)
-            signals.copyTcbSignals(core, childIdx, idx)
-            core.activeTaskCount += 1
-            core.enqueueReady(byte(childIdx))
-            core.inCommitSection = 0
-        } else {
-            core.inCommitSection = 1
-            core.sharedCr3Mask |= u16(1) | (u16(1) << int(targetCore))
-            arch.mfence()
-            core.remoteLiveThreads += 1
-            let r = core.tcbs[idx].regs
-            let enc = core.tcbs[idx].enclave
-            let msgA = ring.KernelMsg.spawnThreadA(ring.SpawnThreadACmd{
-                rip: r.rip, rsp: childRsp, fsBase: childFs, cr3: parentCr3,
-                clearChildTid: ctid, tid: tid, tgid: parentTgid, rflags: u32(r.rflags & 0xffff_ffff)
-            }, enc)
-            let msgB = ring.KernelMsg.spawnThreadB(ring.SpawnThreadBCmd{
-                rbx: r.rbx, rbp: r.rbp, r12: r.r12, r13: r.r13, r14: r.r14, r15: r.r15
-            }, enc)
-            let msgC = ring.KernelMsg.spawnThreadC(ring.SpawnThreadCCmd{
-                rdi: r.rdi, rsi: r.rsi, rdx: r.rdx, r8: r.r8, r9: r.r9, r10: r.r10
-            }, enc)
-            sendToCore(core, txPeer, targetCore, msgA)
-            sendToCore(core, txPeer, targetCore, msgB)
-            sendToCore(core, txPeer, targetCore, msgC)
-            core.inCommitSection = 0
-        }
-
-        core.tcbs[idx].regs.rax = u64(tid)
+        let leaderIdx  = core.fdOwner(idx)
+        let savedR = core.tcbs[idx].regs
+        let res = spawnThreadOnCore0(
+            core, txPeer, pm, &savedR, idx, leaderIdx, parentTgid, core.tcbs[idx].enclave,
+            a1, a2, a3, a4, a5
+        )
+        core.tcbs[idx].regs.rax = u64(res)
         resumeActiveSlot(core, idx)
     }
 
@@ -1321,6 +1477,7 @@ pub fn handleForkOrClone(
     core.tcbs[childIdx].tgid        = childId
     core.tcbs[childIdx].isThread    = false
     core.tcbs[childIdx].isDaemon    = false
+    core.tcbs[childIdx].fdOwnerIdx  = 0xff
     core.tcbs[childIdx].clearChildTid = 0
     core.tcbs[childIdx].brkBase     = core.tcbs[idx].brkBase
     core.tcbs[childIdx].brkCurrent  = core.tcbs[idx].brkCurrent
@@ -1355,7 +1512,7 @@ pub fn handleForkOrClone(
     core.tcbs[childIdx].utimeTicks  = 0
     core.tcbs[childIdx].cont        = tcb.SyscallCont.None
     clearTcbGrant(core, childIdx)
-    signals.copyTcbSignals(core, childIdx, idx)
+    signals.copyTcbSignals(core, childIdx, idx, true)
 
     if sysno == SYS_CLONE {
         var tidBuf: [4]byte = [0; 4]
@@ -1531,6 +1688,7 @@ pub fn finishExecveSwap(
     core.tcbs[idx].pcid          = if core.hasPcid != 0 { byte(idx + 1) } else { 0 }
     core.tcbs[idx].isThread      = false
     core.tcbs[idx].isDaemon      = false
+    core.tcbs[idx].fdOwnerIdx    = 0xff
     core.tcbs[idx].clearChildTid = 0
     core.tcbs[idx].brkBase       = loaded.initialBrk
     core.tcbs[idx].brkCurrent    = loaded.initialBrk
@@ -1641,12 +1799,12 @@ pub fn loadExecImageOrShebang(
 pub fn handleExecveSync(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     idx: int, pSlice: &[byte], a2: u64, a3: u64
-): never {
+) {
     let cr3 = core.tcbs[idx].regs.cr3
     var argvBuf: [1024]byte = [0; 1024]
     var argvLens: [16]u16   = [0; 16]
     let argcRes = uaccess.copyUserStrArray(pm, cr3, a2, mut &argvBuf, mut &argvLens)
-    if argcRes < 0 { core.tcbs[idx].regs.rax = 0 -% u64(-argcRes); resumeActiveSlot(core, idx) }
+    if argcRes < 0 { core.tcbs[idx].regs.rax = 0 -% u64(-argcRes); return }
     var argc: int = int(argcRes)
     if argc == 0 {
         let take = if len(pSlice) > 1024 { 1024 } else { len(pSlice) }
@@ -1657,7 +1815,7 @@ pub fn handleExecveSync(
     var envpBuf: [512]byte  = [0; 512]
     var envpLens: [16]u16   = [0; 16]
     let envcRes = uaccess.copyUserStrArray(pm, cr3, a3, mut &envpBuf, mut &envpLens)
-    if envcRes < 0 { core.tcbs[idx].regs.rax = 0 -% u64(-envcRes); resumeActiveSlot(core, idx) }
+    if envcRes < 0 { core.tcbs[idx].regs.rax = 0 -% u64(-envcRes); return }
     let envc: int = int(envcRes)
     var loaded = elf.LoadedElf{cr3: 0, entryRip: 0, initialRsp: 0, initialBrk: 0}
     var execPathBuf: [64]byte = [0; 64]
@@ -1686,9 +1844,8 @@ pub fn handleExecveSync(
             loadOk = loadExecImageOrShebang(core, pm, modBytes, pSlice, mut &argvBuf, mut &argvLens, mut &argc, &envpBuf, &envpLens, envc, mut &loaded, mut &execPathBuf, mut &execPathLen, mut &loadErr)
         }
     }
-    if !loadOk { core.tcbs[idx].regs.rax = loadErr; resumeActiveSlot(core, idx) }
+    if !loadOk { core.tcbs[idx].regs.rax = loadErr; return }
     finishExecveSwap(core, txPeer, pm, idx, loaded, &execPathBuf[0..execPathLen])
-    resumeActiveSlot(core, idx)
 }
 
 fn reparentOrphanChildren(core: mut &tcb.CoreLocal, idx: int) {
@@ -1758,7 +1915,7 @@ fn cleanupSiblingThreads(
         arch.spinHint()
     }
     for t in 0..tcb.MAX_TCBS {
-        if t != idx && core.tcbs[t].isThread && core.tcbs[t].regs.cr3 == sharedCr3 {
+        if t != idx && sharedCr3 != 0 && core.tcbs[t].regs.cr3 == sharedCr3 {
             core.clearFutexWaiterForTcb(0, byte(t))
             for f in 0..tcb.INLINE_FDS { core.tcbs[t].fds[f] = fdops.emptyFd() }
             core.freeExtraFds(pm, t)
@@ -1771,6 +1928,7 @@ fn cleanupSiblingThreads(
             detachAndReleaseGrant(core, txPeer, pm, t)
             core.tcbs[t].regs.cr3      = 0
             core.tcbs[t].isThread      = false
+            core.tcbs[t].fdOwnerIdx    = 0xff
             core.tcbs[t].tgid          = 0
             core.tcbs[t].clearChildTid = 0
             core.tcbs[t].parentIdx     = 0xff
@@ -1905,6 +2063,23 @@ pub fn finishTaskOnly(
     }
 }
 
+fn futexClockMs(core: &tcb.CoreLocal, isRealtime: bool): u64 {
+    if core.pvclockActive != 0 && core.pvclockVcpuVa != 0 {
+        let pvNs = arch.readPvclockNsTsc(core.pvclockVcpuVa, core.lastTsc)
+        if isRealtime && core.pvclockWallVa != 0 {
+            var wSec: u64 = 0
+            var wNs: u64  = 0
+            arch.readPvclockWall(core.pvclockWallVa, mut &wSec, mut &wNs)
+            if wSec != 0 {
+                return wSec * 1000 + (wNs + pvNs) / 1_000_000
+            }
+        }
+        let monoNs = if pvNs >= core.pvclockBootNs { pvNs - core.pvclockBootNs } else { 0 }
+        return monoNs / 1_000_000
+    }
+    return arch.loadAcquireU64(&core.ticks)
+}
+
 pub fn handleFutexOption(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -1931,18 +2106,59 @@ pub fn handleFutexOption(
     let phys1 = pagePhys1 + (a1 & 0xfff)
 
     if cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET {
+        var deadline: u64 = 0
+        var immediateTimeout = false
+        if a4 != 0 {
+            var tsBuf: [16]byte = [0; 16]
+            if !uaccess.copyFromUser(pm, cr3, a4, mut &tsBuf) {
+                return Some(~u64(13)) // -EFAULT
+            }
+            let tvSec  = ring.getU64LE(&tsBuf, 0)
+            let tvNsec = ring.getU64LE(&tsBuf, 8)
+            if (tvSec >> 63) != 0 || (tvNsec >> 63) != 0 || tvNsec >= 1_000_000_000 {
+                return Some(~u64(21)) // -EINVAL
+            }
+            let _ = core.syncTicksFromTsc()
+            let nowTicks   = arch.loadAcquireU64(&core.ticks)
+            let secClamped = if tvSec > 1_000_000_000 { u64(1_000_000_000) } else { tvSec }
+            let ms         = secClamped * 1000 + (tvNsec + 999_999) / 1_000_000
+            if cmd == FUTEX_WAIT {
+                if tvSec == 0 && tvNsec == 0 {
+                    immediateTimeout = true
+                } else {
+                    let waitMs = if ms == 0 { u64(1) } else { ms }
+                    deadline = nowTicks +% waitMs
+                    if deadline == 0 { deadline = 1 }
+                }
+            } else {
+                let curClkMs = futexClockMs(core, (a2 & 256) != 0)
+                if ms <= curClkMs {
+                    immediateTimeout = true
+                } else {
+                    deadline = nowTicks +% (ms - curClkMs)
+                    if deadline == 0 { deadline = 1 }
+                }
+            }
+        }
         if core.coreId == 0 {
             let words = pm.sliceMut[u32](pagePhys1, 1024)
             let curVal = arch.loadAcquireU32(&words[int(a1 & 0xfff) >> 2])
             if curVal != u32(a3 & 0xffff_ffff) { return Some(~u64(10)) }
+            if immediateTimeout { return Some(~u64(109)) }
             if !addFutexWaiter(core, 0, byte(idx), phys1) { return Some(~u64(10)) }
             core.tcbs[idx].state = tcb.TaskState.Waiting
-            core.tcbs[idx].cont  = tcb.SyscallCont.WaitFutex{physAddr: phys1}
+            core.tcbs[idx].cont  = tcb.SyscallCont.WaitFutex{physAddr: phys1, deadlineTick: deadline}
             return None
         } else {
+            if immediateTimeout {
+                let words = pm.sliceMut[u32](pagePhys1, 1024)
+                let curVal = arch.loadAcquireU32(&words[int(a1 & 0xfff) >> 2])
+                if curVal != u32(a3 & 0xffff_ffff) { return Some(~u64(10)) }
+                return Some(~u64(109))
+            }
             let enc = core.tcbs[idx].enclave
             core.tcbs[idx].state = tcb.TaskState.Waiting
-            core.tcbs[idx].cont  = tcb.SyscallCont.WaitFutex{physAddr: phys1}
+            core.tcbs[idx].cont  = tcb.SyscallCont.WaitFutex{physAddr: phys1, deadlineTick: deadline}
             pushRingSpin(txPeer, ring.KernelMsg.futexWait(core.coreId, phys1, u32(a3 & 0xffff_ffff), u32(idx), enc))
             return None
         }
@@ -2026,6 +2242,7 @@ pub fn exitThreadOnly(
     core.tcbs[idx].regs.cr3      = 0
     core.tcbs[idx].pcidValid     = 0
     core.tcbs[idx].isThread      = false
+    core.tcbs[idx].fdOwnerIdx    = 0xff
     core.tcbs[idx].tgid          = 0
     core.tcbs[idx].clearChildTid = 0
     core.tcbs[idx].parentIdx     = 0xff
@@ -2044,6 +2261,25 @@ pub fn exitThreadOnly(
     }
 }
 
+fn transferLeaderToThread(core: mut &tcb.CoreLocal, idx: int, sharedCr3: u64) {
+    let owner = core.fdOwner(idx)
+    if owner != idx && core.tcbs[owner].regs.cr3 == sharedCr3 {
+        for f in 0..tcb.INLINE_FDS {
+            core.tcbs[idx].fds[f] = core.tcbs[owner].fds[f]
+            core.tcbs[owner].fds[f] = fdops.emptyFd()
+        }
+        core.tcbs[idx].extraFdsPhys = core.tcbs[owner].extraFdsPhys
+        core.tcbs[owner].extraFdsPhys = 0
+        core.tcbs[idx].id = core.tcbs[owner].id
+        core.tcbs[idx].parentIdx = core.tcbs[owner].parentIdx
+        core.tcbs[owner].parentIdx = 0xff
+        core.tcbs[idx].isDaemon = core.tcbs[owner].isDaemon
+        core.tcbs[owner].isDaemon = false
+    }
+    core.tcbs[idx].isThread   = false
+    core.tcbs[idx].fdOwnerIdx = 0xff
+}
+
 pub fn exitGroupOnly(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -2054,7 +2290,11 @@ pub fn exitGroupOnly(
     termSig: u64
 ) {
     if core.coreId == 0 {
-        cleanupSiblingThreads(core, txPeer, rxPeer, pm, idx, core.tcbs[idx].regs.cr3)
+        let sharedCr3 = core.tcbs[idx].regs.cr3
+        if core.tcbs[idx].isThread {
+            transferLeaderToThread(core, idx, sharedCr3)
+        }
+        cleanupSiblingThreads(core, txPeer, rxPeer, pm, idx, sharedCr3)
     }
     finishTaskOnly(core, txPeer, rxPeer, pm, idx, exitCode, termSig)
 }
@@ -2119,6 +2359,7 @@ pub fn killAndCleanupFaultedTcb(
     core.tcbs[idx].regs.cr3      = 0
     core.tcbs[idx].pcidValid     = 0
     core.tcbs[idx].isThread      = false
+    core.tcbs[idx].fdOwnerIdx    = 0xff
     core.tcbs[idx].tgid          = 0
     core.tcbs[idx].clearChildTid = 0
 
