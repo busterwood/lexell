@@ -94,6 +94,8 @@ static int exit_guest(int is_linux, int rc) {
     fflush(stdout);
     fflush(stderr);
     if (is_linux) {
+        struct timespec ts = {0, 20000000L};
+        nanosleep(&ts, NULL);
         sync();
         reboot(RB_POWER_OFF);
     }

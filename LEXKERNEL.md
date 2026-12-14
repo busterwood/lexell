@@ -102,7 +102,7 @@ For mission-critical services, a worker on one core can mirror its completions i
 ### 6. Drivers and filesystems that cannot crash your server
 Over 70% of Linux is device drivers and filesystems — **30+ million lines of privileged C code** running inside the core OS. One memory bug in an Ethernet driver or filesystem parser takes down the whole machine.
 
-LexKernel keeps its core kernel permanently tiny (**currently ~23,400 lines**) and moves complex vendor drivers (Intel Ethernet, USB 3.x) and persistent filesystems (**crash-safe `ext4` & `ext2`**) out into **ordinary, restartable user-space apps**:
+LexKernel keeps its core kernel permanently tiny (**currently ~24,700 lines**) and moves complex vendor drivers (Intel Ethernet, USB 3.x) and persistent filesystems (**crash-safe `ext4` & `ext2`**) out into **ordinary, restartable user-space apps**:
 - **Hardware-fenced drivers (IOMMU):** Every modern Intel and AMD CPU includes a hardware memory guard (**IOMMU** — Intel VT-d / AMD-Vi) that physically fences each plug-in card to its own small slice of RAM. A buggy or compromised driver cannot overwrite kernel memory or other apps.
 - **Self-healing restarts:** If a network driver, USB driver, or `ext4` filesystem daemon crashes, LexKernel resets it, replays any journaled disk transactions automatically, and brings it back in milliseconds while the rest of the OS stays up.
 - **No microkernel slowdown:** User-space drivers hand data straight to applications via zero-copy memory grants instead of copying packets through the kernel.
@@ -144,19 +144,27 @@ Measured on identical QEMU/KVM virtual machines at **fixed 3.8 GHz (`cpu-boost o
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
-  <img alt="Head-to-head KVM benchmark chart at fixed 3.8 GHz comparing LexKernel vs Linux 7.3.6 on cross-core IPC latency (12.2x to 37.5x tighter P99), verified disk-to-CRC-to-TCP serving (45% faster P50 with 0 I/O syscalls), and saturated disk SLA P99 latency" src="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
+  <img alt="Head-to-head KVM benchmark chart at fixed 3.8 GHz comparing LexKernel vs Linux 7.3.6 on cross-core IPC latency (11.1x to 12.7x tighter P99), verified disk-to-CRC-to-TCP serving (2.0x faster P50 with 0 I/O syscalls), and saturated disk SLA P99 latency" src="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
 </picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-bench-wave2-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-bench-wave2-light.svg">
+  <img alt="Wave 2 head-to-head KVM benchmark chart at fixed 3.8 GHz comparing LexKernel vs Linux 7.3.6 on LexDB CRC32C page-store OLTP + concurrent compaction and real Lexell userland BusyBox pipeline + live httpd.lxl HTTP/1.1 serving" src="lexell/docs/charts/lexkernel-bench-wave2-light.svg">
+</picture>
+
+→ Full 8-suite measurements & analysis: **[Zero-Lock Performance, Enclaves, Pipelines & Wave 1/2 Benchmarks](lexell/kernel-poc/docs/ZERO_LOCK_PERFORMANCE.md)**
 
 ---
 
-## Working live today (35 automated KVM gates)
+## Working live today (41 automated KVM gates)
 
-Every commit is verified across **35 automated QEMU/KVM end-to-end tests** — compiled directly by Lexell with **zero `gcc`**:
+Every commit is verified across **41 automated QEMU/KVM end-to-end tests** — compiled directly by Lexell with **zero `gcc`**:
 
-- **Boots on real 64-bit UEFI** (GPT disk image, zero BIOS, zero ISO) with a self-healing `lexinit` supervisor.
-- **Runs unmodified Linux software:** Arch Linux `bash`, `python3`, `curl`, `lua`, `sqlite3`, multi-core `pthreads`, and self-hosted `lxlc` compiling and live-upgrading LexKernel inside itself in **0.2 seconds**.
+- **Boots on real 64-bit UEFI** (GPT disk image, zero BIOS, zero ISO) with a self-healing `lexinit` supervisor and tickless zero-wakeup idle (TSC-Deadline + `IPI_WAKE_VECTOR`).
+- **Runs real production Lexell services & unmodified Linux software:** Real [`LexDB`](LEXDB.md) (serving PostgreSQL SQL over TCP onto Ring-3 `ext4`), `httpd` HTTP/1.1 static file server, 100%-Lexell & unmodified C BusyBox (`>200` applets), native `htop --once` via `/proc`, Arch Linux `bash`, `python3`, `curl`, `lua`, `sqlite3`, multi-core `pthreads`, and self-hosted `lxlc` compiling and live-upgrading LexKernel inside itself in **0.2 seconds**.
 - **Crash-safe user-space `ext4` & `ext2` (`lexfsd`):** Full extents, metadata checksums, and JBD2 journal crash recovery running cleanly in Ring 3 — passing host `e2fsck -fn` with zero errors.
-- **Hardware-fenced Ring-3 drivers:** Restartable Intel Ethernet (`e1000e` with live DHCP) and USB 3.x (`xHCI` keyboard & storage) fenced by Intel VT-d IOMMU, with rogue hardware DMA physically blocked.
+- **Hardware-fenced Ring-3 drivers:** Restartable Intel Ethernet (`e1000e` with live DHCP) and USB 3.x (`xHCI` keyboard & storage) fenced by **both Intel VT-d and AMD-Vi** hardware IOMMUs, with rogue hardware DMA physically blocked.
 - **Zero-downtime mainframe guarantees proven live:** Zero-drop HTTP across live kernel hot-swap, sub-millisecond shadow-pair failover, and isolated fault recovery with zero memory leaks.
 
 → Full gate-by-gate engineering measurements & invariants: **[Verification & Live KVM Gate Matrix](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)**
@@ -166,10 +174,10 @@ Every commit is verified across **35 automated QEMU/KVM end-to-end tests** — c
 ## Try it yourself
 
 ```bash
-# Run all 35 automated live QEMU/KVM verification gates
+# Run all 41 automated live QEMU/KVM verification gates
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 
-# Run head-to-head LexKernel vs. Linux KVM benchmarks (fixed 3.8 GHz)
+# Run head-to-head LexKernel vs. Linux KVM benchmarks (all 8 suites, fixed 3.8 GHz)
 python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
 
 # Build a bootable 64-bit UEFI GPT disk image (lexell-os.img)
@@ -188,7 +196,7 @@ bash lexell/kernel-poc/scripts/run_interactive.sh
   - [Zero-Lock Performance: Shared-Nothing Cores, WLM Enclaves, Channel Programs & Page Grants](lexell/kernel-poc/docs/ZERO_LOCK_PERFORMANCE.md)
   - [Hardware Driver Strategy & IOMMU User-Space Architecture (LexVFIO)](lexell/kernel-poc/docs/DRIVER_ARCHITECTURE.md)
   - [Linux Compatibility & Native Lexell Applications](lexell/kernel-poc/docs/LINUX_COMPAT_AND_APPS.md)
-  - [Verification & Live KVM Gate Matrix (Gates 0–34)](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)
+  - [Verification & Live KVM Gate Matrix (Gates 0–40)](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)
 - **Engineering specifications:**
   - [Mainframe Reliability & Zero-Stop Architecture Spec](lexell/kernel-poc/docs/MAINFRAME_ARCHITECTURE.md)
   - [Tickless Power Management Plan (TSC-Deadline, MWAIT & HWP/CPPC)](lexell/kernel-poc/docs/POWER_MANAGEMENT.md)

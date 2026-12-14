@@ -47,6 +47,7 @@ import "task"
 import "net"
 import "io"
 import "os"
+import "fs"
 import "strings"
 import "postgres"
 import "sqlserver"
@@ -60,6 +61,7 @@ type App = value record {
     db: Option[postgres.Pool]
     ms: Option[sqlserver.Pool]        // with LXL_DB=sqlserver instead of db
     worker: int                       // the worker's index, or -1 without workers
+    root: str                         // optional static file root (--root DIR)
 }
 
 // Other handles to the pools (the app gets these; main keeps its own for the counters).
@@ -137,19 +139,45 @@ fn queryMs(pool: &sqlserver.Pool, n: int): Result[int, sqlserver.Error] {
     return rows.int(0, 0)
 }
 
-fn routes(): http.Router[App] {
+fn serveStatic(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let p = rq.param("path")
+    if len(p) == 0 || strings.startsWith(&p, "/") || strings.contains(&p, "..") {
+        w.status(403)
+        return w.text("forbidden\n")
+    }
+    let full = fs.join(&app.root, &p)
+    match io.open(&full) {
+        Ok(src) {
+            var f = src
+            w.header("Content-Type", "application/octet-stream")
+            let wr = w.writeFrom(mut &f)
+            let _c = f.close()
+            let _w = try wr
+            return Ok(Unit{})
+        }
+        Err(_) {
+            w.status(404)
+            return w.text("not found\n")
+        }
+    }
+}
+
+fn routes(hasRoot: bool): http.Router[App] {
     var r = http.router[App]()
     r.handle("GET /{$}", hello)
     r.handle("GET /db", db)
     r.handle("GET /stats", stats)
     r.handle("GET /shutdown", shutdown)
+    if hasRoot {
+        r.handle("GET /{path...}", serveStatic)
+    }
     return r
 }
 
 // ---- main
 
 // Serves on ln until /shutdown, SIGTERM or SIGINT; then prints its counters.
-fn run(ln: net.Listener, size: int, worker: int, tlsCert: &str, tlsKey: &str, h3: bool) {
+fn run(ln: net.Listener, size: int, worker: int, tlsCert: &str, tlsKey: &str, h3: bool, root: &str) {
     var pool: Option[postgres.Pool] = None
     var ms: Option[sqlserver.Pool] = None
     let which = os.envOr("LXL_DB", "postgres")
@@ -178,7 +206,8 @@ fn run(ln: net.Listener, size: int, worker: int, tlsCert: &str, tlsKey: &str, h3
     cfg.maxConns = 30000                  // the gates hold 10,000 idle connections and more
     cfg.h3 = h3
     let who = if worker >= 0 { "worker " + intToStr(worker) + ": " } else { "" }
-    let app = App{db: sharePg(&pool), ms: shareMs(&ms), worker: worker}
+    let hasRoot = len(root) > 0
+    let app = App{db: sharePg(&pool), ms: shareMs(&ms), worker: worker, root: root.clone()}
     var srvRes: Result[http.Stats, http.Error] = Err(http.error(500, "not started"))
     if len(tlsCert) > 0 {
         var o = tls.defaults()
@@ -186,14 +215,14 @@ fn run(ln: net.Listener, size: int, worker: int, tlsCert: &str, tlsKey: &str, h3
         o.keyFile = if len(tlsKey) > 0 { tlsKey.clone() } else { tlsCert.clone() }
         o.alpn = "h2,http/1.1"
         match tls.server(o) {
-            Ok(ctx) { srvRes = http.serveTls(ln, ctx, app, routes(), cfg) }
+            Ok(ctx) { srvRes = http.serveTls(ln, ctx, app, routes(hasRoot), cfg) }
             Err(e) {
                 eprintln("httpd: tls: " + e.toStr())
                 os.quit(1)
             }
         }
     } else {
-        srvRes = http.serve(ln, app, routes(), cfg)
+        srvRes = http.serve(ln, app, routes(hasRoot), cfg)
     }
     match srvRes {
         Ok(s) {
@@ -234,7 +263,7 @@ fn listenOr(addr: &str, reuseport: bool): net.Listener {
 // WORKERS processes, supervised by this one (task.workersWith and the
 // server's policy: a worker that crashes after it serves is restarted, and
 // such crashes never make the supervisor give up).
-fn runWorkers(addr: &str, size: int, n: int, reuseport: bool, tlsCert: &str, tlsKey: &str, h3: bool) {
+fn runWorkers(addr: &str, size: int, n: int, reuseport: bool, tlsCert: &str, tlsKey: &str, h3: bool, root: &str) {
     var lst: Option[net.Listener] = None
     var at: str = addr.clone()
     if reuseport {
@@ -257,10 +286,11 @@ fn runWorkers(addr: &str, size: int, n: int, reuseport: bool, tlsCert: &str, tls
     io.flushStdout().unwrap()
     let certCopy = tlsCert.clone()
     let keyCopy = tlsKey.clone()
+    let rootCopy = root.clone()
     let r = task.workersWith(n, http.workerPolicy(), fn(i: int) {
         task.watchSignals(&[task.SIGTERM, task.SIGINT])   // before anything: a stop is never lost
         let ln = if reuseport { listenOr(&at, true) } else { replace(mut &lst, None).unwrap() }
-        run(ln, size, i, &certCopy, &keyCopy, h3)
+        run(ln, size, i, &certCopy, &keyCopy, h3, &rootCopy)
     })
     match r {
         Ok(ends) { for e in ends { println("stopped: " + e.toStr()) } }
@@ -277,6 +307,7 @@ fn main() {
     var pos: []str = []
     var tlsCert = ""
     var tlsKey = ""
+    var root = ""
     var h3 = false
     var i = 0
     while i < len(rawArgs) {
@@ -286,6 +317,9 @@ fn main() {
             i += 2
         } else if a == "--tls-key" && i + 1 < len(rawArgs) {
             tlsKey = rawArgs[i + 1].clone()
+            i += 2
+        } else if a == "--root" && i + 1 < len(rawArgs) {
+            root = rawArgs[i + 1].clone()
             i += 2
         } else if a == "--h3" {
             h3 = true
@@ -308,12 +342,12 @@ fn main() {
         os.quit(2)
     }
     if n > 0 {
-        runWorkers(&addr, size, n, mode == "reuseport", &tlsCert, &tlsKey, h3)
+        runWorkers(&addr, size, n, mode == "reuseport", &tlsCert, &tlsKey, h3, &root)
         return
     }
     task.watchSignals(&[task.SIGTERM, task.SIGINT])
     let ln = listenOr(&addr, false)
     println("listening on " + ln.localAddr())
     io.flushStdout().unwrap()
-    run(ln, size, -1, &tlsCert, &tlsKey, h3)
+    run(ln, size, -1, &tlsCert, &tlsKey, h3, &root)
 }

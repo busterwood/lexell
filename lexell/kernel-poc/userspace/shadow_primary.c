@@ -137,6 +137,13 @@ __attribute__((noreturn)) void worker_main(void) {
         "[shadow_primary @ core 1] 4 checkpoints teed (io_syscalls=0), triggering fault!\n";
     raw_syscall3(SYS_WRITE, 1, (uint64_t)(uintptr_t)pre_msg, sizeof(pre_msg) - 1);
 
+    /* Let Core 0 finish flushing pre_msg to UART/FB so failover timing measures pure #PF->promote latency */
+    struct { int64_t tv_sec; int64_t tv_nsec; } flush_ts = { 0, 3000000 };
+    __asm__ volatile("syscall"
+                     :
+                     : "a"(35ULL), "D"((uint64_t)(uintptr_t)&flush_ts), "S"(0ULL)
+                     : "rcx", "r11", "memory");
+
     /* Intentional Ring-3 NULL dereference (#PF) to trigger Tandem failover */
     *(volatile int *)0 = 1;
 

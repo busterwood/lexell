@@ -27,6 +27,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -462,6 +463,9 @@ def run_chain_vm(
 
         rc = proc.wait(timeout=30)
         thr.join(timeout=5.0)
+    except Exception as exc:
+        time.sleep(0.3)
+        raise RuntimeError(f"httpd bench failed ({exc})\n--- VM log ---\n" + "".join(log_lines)) from exc
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -829,6 +833,453 @@ def run_suite6_ext4(
     }
 
 
+def make_lexdb_disk(disk_path: Path, bin_dir: Path) -> None:
+    gen_bin = bin_dir / "gen_lexdb_disk"
+    if not gen_bin.exists():
+        gen_c = bin_dir / "gen_lexdb_disk.c"
+        gen_c.write_text(
+            "#include <stdint.h>\n"
+            "#include <stdio.h>\n"
+            "#include <string.h>\n"
+            "struct Tuple { uint64_t key, val; };\n"
+            "struct Page {\n"
+            "    uint32_t magic, page_id, level, num_tuples;\n"
+            "    uint64_t lsn;\n"
+            "    uint8_t pad_hdr[40];\n"
+            "    struct Tuple tuples[250];\n"
+            "    uint8_t pad_tail[24];\n"
+            "    uint32_t crc32c, crc_tag;\n"
+            "};\n"
+            "static uint32_t hw_crc32c(const void *buf, size_t len) {\n"
+            "    uint64_t crc = 0xffffffffULL;\n"
+            "    const uint64_t *p = (const uint64_t *)buf;\n"
+            "    for (size_t i = 0; i < (len >> 3); i++)\n"
+            "        __asm__ volatile(\"crc32q %1, %0\" : \"+r\"(crc) : \"rm\"(p[i]));\n"
+            "    return (uint32_t)(crc ^ 0xffffffffULL);\n"
+            "}\n"
+            "int main(int argc, char **argv) {\n"
+            "    if (argc != 2) return 1;\n"
+            "    FILE *f = fopen(argv[1], \"wb\");\n"
+            "    if (!f) return 2;\n"
+            "    struct Page pg;\n"
+            "    for (uint32_t p = 0; p < 2048U; p++) {\n"
+            "        memset(&pg, 0, sizeof(pg));\n"
+            "        pg.magic = 0x4C584442U; pg.page_id = p; pg.level = 0;\n"
+            "        pg.num_tuples = 250U; pg.lsn = 1000ULL + p; pg.crc_tag = 0x43524333U;\n"
+            "        for (uint32_t k = 0; k < 250U; k++) {\n"
+            "            uint64_t key = (uint64_t)p * 250U + k;\n"
+            "            pg.tuples[k].key = key;\n"
+            "            pg.tuples[k].val = (key * 0x9e3779b97f4a7c15ULL) ^ 0xCAFEBABE12345678ULL;\n"
+            "        }\n"
+            "        pg.crc32c = hw_crc32c(&pg, 4088);\n"
+            "        if (fwrite(&pg, 4096, 1, f) != 1) return 3;\n"
+            "    }\n"
+            "    memset(&pg, 0, sizeof(pg));\n"
+            "    for (uint32_t p = 2048U; p < 4096U; p++) {\n"
+            "        if (fwrite(&pg, 4096, 1, f) != 1) return 4;\n"
+            "    }\n"
+            "    fclose(f);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", str(gen_c), "-o", str(gen_bin)])
+    e2e.run_checked([str(gen_bin), str(disk_path)])
+
+
+def parse_bench_s7(log: str, expected_os: str) -> dict[str, int]:
+    m = re.search(
+        r"^LEXDB_BENCH_PASS\s+os=(\w+)\s+lookups=(\d+)\s+scans=(\d+)\s+qps=(\d+)\s+"
+        r"p50_us=(\d+)\s+p99_us=(\d+)\s+max_us=(\d+)\s+"
+        r"scan_p50_us=(\d+)\s+scan_p99_us=(\d+)\s+"
+        r"io_syscalls_per_query=(\d+)\s+compaction_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not m or m.group(1) != expected_os:
+        raise RuntimeError(f"Missing or mismatched LEXDB_BENCH_PASS (expected os={expected_os})\n{log}")
+    return {
+        "lookups": int(m.group(2)),
+        "scans": int(m.group(3)),
+        "qps": int(m.group(4)),
+        "p50_us": int(m.group(5)),
+        "p99_us": int(m.group(6)),
+        "max_us": int(m.group(7)),
+        "scan_p50_us": int(m.group(8)),
+        "scan_p99_us": int(m.group(9)),
+        "io_syscalls_per_query": int(m.group(10)),
+        "compaction_pages": int(m.group(11)),
+    }
+
+
+def run_suite7_lexdb_oltp(
+    tmpdir: Path,
+    bin_dir: Path,
+    kernel_elf: Path,
+    vmlinuz: Path,
+    lex_s7_elf: Path,
+    lin_s7_elf: Path,
+) -> dict[str, object]:
+    print(f"[Suite 7] LexDB CRC32C Page-Store OLTP + Concurrent Compaction ({RUNS_PER_SUITE} runs each)...")
+    s7_dir = tmpdir / "suite7_lexdb_oltp"
+    s7_dir.mkdir(parents=True, exist_ok=True)
+    disk = s7_dir / "lexdb_16m.raw"
+    make_lexdb_disk(disk, bin_dir)
+
+    lex_iso = build_lexkernel_iso(s7_dir / "lex", kernel_elf, lex_s7_elf, "bench_lexdb_lexkernel")
+    initrd_linux = s7_dir / "linux_s7_initrd.cpio.gz"
+    initrd_linux.write_bytes(build_cpio_newc_gz([
+        ("init", 0o100755, lin_s7_elf.read_bytes()),
+    ]))
+
+    lex_runs: list[dict[str, int]] = []
+    for r in range(RUNS_PER_SUITE):
+        rc, log = e2e.run_qemu_iso(lex_iso, disk, timeout=90, smp=2)
+        if rc != 33:
+            raise RuntimeError(f"LexKernel Suite 7 run {r} failed rc={rc}\n{log}")
+        d = parse_bench_s7(log, "lexkernel")
+        lex_runs.append(d)
+        print(
+            f"  LexKernel run {r+1}: qps={d['qps']:,} lookup=({d['p50_us']}/{d['p99_us']}/{d['max_us']} us) "
+            f"scan4=({d['scan_p50_us']}/{d['scan_p99_us']} us) bg_compact={d['compaction_pages']} pages"
+        )
+
+    lin_runs: list[dict[str, int]] = []
+    for r in range(RUNS_PER_SUITE):
+        rc, log = run_linux_vm(vmlinuz, initrd_linux, disk, timeout=90, smp=2)
+        if rc != 0:
+            raise RuntimeError(f"Linux Suite 7 run {r} failed rc={rc}\n{log}")
+        d = parse_bench_s7(log, "linux")
+        lin_runs.append(d)
+        print(
+            f"  Linux     run {r+1}: qps={d['qps']:,} lookup=({d['p50_us']}/{d['p99_us']}/{d['max_us']} us) "
+            f"scan4=({d['scan_p50_us']}/{d['scan_p99_us']} us) bg_compact={d['compaction_pages']} pages"
+        )
+
+    return {
+        "lexkernel": {"runs": lex_runs, "median": median_dict(lex_runs)},
+        "linux": {"runs": lin_runs, "median": median_dict(lin_runs)},
+    }
+
+
+def parse_bench_s8a(log: str, expected_os: str) -> dict[str, float | int]:
+    m = re.search(
+        r"^BENCH_S8A\s+os=(\w+)\s+iters=(\d+)\s+p50_us=(\d+)\s+p99_us=(\d+)\s+"
+        r"p50_ms=([0-9.]+)\s+p99_ms=([0-9.]+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not m or m.group(1) != expected_os:
+        raise RuntimeError(f"Missing or mismatched BENCH_S8A (expected os={expected_os})\n{log}")
+    return {
+        "iters": int(m.group(2)),
+        "p50_us": int(m.group(3)),
+        "p99_us": int(m.group(4)),
+        "p50_ms": float(m.group(5)),
+        "p99_ms": float(m.group(6)),
+    }
+
+
+def _build_cpio_for_dyn_app(
+    init_elf: Path,
+    app_entries: list[tuple[str, bytes, int]],
+    host_libs: dict[str, Path],
+    extra_dirs: list[str] | tuple[str, ...] = (),
+    extra_files: list[tuple[str, bytes, int]] | tuple[tuple[str, bytes, int], ...] = (),
+) -> bytes:
+    entries: list[tuple[str, int, bytes]] = [
+        ("init", 0o100755, init_elf.read_bytes()),
+        ("bin", 0o040755, b""),
+        ("lib", 0o040755, b""),
+        ("lib64", 0o040755, b""),
+        ("usr", 0o040755, b""),
+        ("usr/lib", 0o040755, b""),
+        ("tmp", 0o040755, b""),
+    ]
+    for d in extra_dirs:
+        entries.append((d, 0o040755, b""))
+    for name, data, mode in app_entries:
+        entries.append((name, 0o100000 | mode, data))
+    for name, data, mode in extra_files:
+        entries.append((name, 0o100000 | mode, data))
+    for arcname, real_path in sorted(host_libs.items()):
+        if arcname.endswith("ld-linux-x86-64.so.2"):
+            entries.append(("usr/lib/ld-linux-x86-64.so.2", 0o100755, real_path.read_bytes()))
+            entries.append(("lib64/ld-linux-x86-64.so.2", 0o120777, b"../usr/lib/ld-linux-x86-64.so.2"))
+        else:
+            entries.append((arcname, 0o100755, real_path.read_bytes()))
+    return build_cpio_newc_gz(entries)
+
+
+def run_httpd_bench_vm(
+    cmd: list[str],
+    port: int,
+    expected_payload: bytes,
+    expected_rc: int,
+) -> dict[str, int]:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines: list[str] = []
+    listen_ev = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.replace("\r", "")
+            log_lines.append(clean)
+            if "listening on 10.0.2.15:8080" in clean:
+                listen_ev.set()
+
+    thr = threading.Thread(target=reader, daemon=True)
+    thr.start()
+
+    def recv_one_http(sock: socket.socket) -> tuple[int, bytes]:
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("Unexpected EOF reading HTTP headers")
+            buf.extend(chunk)
+        hdr_end = bytes(buf).index(b"\r\n\r\n") + 4
+        hdr = bytes(buf[:hdr_end]).decode("latin1")
+        status_line = hdr.splitlines()[0]
+        code = int(status_line.split()[1])
+        m = re.search(r"Content-Length:\s*(\d+)", hdr, re.IGNORECASE)
+        clen = int(m.group(1)) if m else 0
+        while len(buf) < hdr_end + clen:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("Unexpected EOF reading HTTP body")
+            buf.extend(chunk)
+        return code, bytes(buf[hdr_end:hdr_end + clen])
+
+    try:
+        if not listen_ev.wait(timeout=30.0):
+            raise RuntimeError("Timed out waiting for httpd listening banner\n" + "".join(log_lines))
+
+        rtts_us: list[int] = []
+        with socket.create_connection(("127.0.0.1", port), timeout=10.0) as s:
+            s.settimeout(10.0)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            req = b"GET /payload.bin HTTP/1.1\r\nHost: 10.0.2.15:8080\r\n\r\n"
+            for i in range(5):
+                s.sendall(req)
+                code, body = recv_one_http(s)
+                if code != 200 or body != expected_payload:
+                    raise RuntimeError(f"Warmup HTTP mismatch i={i} code={code} len={len(body)}")
+
+            t_all_0 = time.perf_counter_ns()
+            for i in range(50):
+                t0 = time.perf_counter_ns()
+                s.sendall(req)
+                code, body = recv_one_http(s)
+                t1 = time.perf_counter_ns()
+                if code != 200 or body != expected_payload:
+                    raise RuntimeError(f"Timed HTTP mismatch i={i} code={code} len={len(body)}")
+                rtts_us.append(max(1, int((t1 - t0) // 1000)))
+            t_all_1 = time.perf_counter_ns()
+
+            s.sendall(b"GET /shutdown HTTP/1.1\r\nHost: 10.0.2.15:8080\r\n\r\n")
+            code_bye, _ = recv_one_http(s)
+            if code_bye != 200:
+                raise RuntimeError(f"/shutdown status {code_bye}")
+
+        rc = proc.wait(timeout=30)
+        thr.join(timeout=5.0)
+    except Exception as exc:
+        time.sleep(0.3)
+        raise RuntimeError(f"httpd bench failed ({exc})\n--- VM log ---\n" + "".join(log_lines)) from exc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            thr.join(timeout=2.0)
+
+    log = "".join(log_lines)
+    if rc != expected_rc or "HTTPD_BENCH_EXIT_OK" not in log:
+        raise RuntimeError(f"httpd bench VM failed rc={rc}\n{log}")
+
+    rtts_us.sort()
+    total_s = max(1e-6, (t_all_1 - t_all_0) / 1e9)
+    return {
+        "p50_us": rtts_us[len(rtts_us) // 2],
+        "p99_us": rtts_us[(len(rtts_us) * 99) // 100],
+        "req_per_sec": int(round(50.0 / total_s)),
+    }
+
+
+def run_suite8_userland_real(
+    tmpdir: Path,
+    kernel_elf: Path,
+    vmlinuz: Path,
+    bb_pipe_elf: Path,
+    httpd_launch_elf: Path,
+) -> dict[str, object]:
+    print(f"[Suite 8] Real Userland Workloads: lexell/busybox Pipeline + httpd.lxl HTTP/1.1 ({RUNS_PER_SUITE} runs each)...")
+    s8_dir = tmpdir / "suite8_userland_real"
+    s8_dir.mkdir(parents=True, exist_ok=True)
+    disk = s8_dir / "disk.raw"
+    make_test_disk(disk)
+
+    bb_bin = e2e._compile_cached_lxl_bin(
+        e2e.REPO_ROOT / "lexell" / "busybox" / "busybox.lxl",
+        "busybox",
+        s8_dir / "busybox",
+        [e2e.REPO_ROOT / "lexell" / "busybox" / "busybox.lxl", e2e.LXLC],
+    )
+    httpd_bin = e2e._compile_cached_lxl_bin(
+        e2e.REPO_ROOT / "lexell" / "cmd" / "httpd.lxl",
+        "httpd",
+        s8_dir / "httpd",
+        [e2e.REPO_ROOT / "lexell" / "cmd" / "httpd.lxl", e2e.LXLC],
+    )
+
+    bb_libs = e2e.collect_host_ldd_libs([bb_bin])
+    httpd_libs = e2e.collect_host_ldd_libs([httpd_bin])
+
+    # --- 8A: BusyBox pipeline ---
+    s8a_lex_dir = s8_dir / "8a_lex"
+    s8a_initrd_tar = s8_dir / "lex_s8a_initrd.tar"
+    with tarfile.open(s8a_initrd_tar, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "bin/busybox", bb_bin.read_bytes(), 0o755)
+        for arcname, real_path in sorted(bb_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+    lex_s8a_iso = build_lexkernel_iso(
+        s8a_lex_dir,
+        kernel_elf,
+        bb_pipe_elf,
+        "bench_bb_pipeline",
+        extra_modules=[(s8a_initrd_tar, "initrd")],
+    )
+
+    lin_s8a_initrd = s8_dir / "linux_s8a_initrd.cpio.gz"
+    lin_s8a_initrd.write_bytes(_build_cpio_for_dyn_app(
+        bb_pipe_elf,
+        [("bin/busybox", bb_bin.read_bytes(), 0o755)],
+        bb_libs,
+    ))
+
+    bb_lex_runs: list[dict[str, float | int]] = []
+    for r in range(RUNS_PER_SUITE):
+        rc, log = e2e.run_qemu_iso(lex_s8a_iso, disk, timeout=90, smp=2)
+        if rc != 33:
+            raise RuntimeError(f"LexKernel Suite 8A run {r} failed rc={rc}\n{log}")
+        d = parse_bench_s8a(log, "lexkernel")
+        bb_lex_runs.append(d)
+        print(f"  LexKernel 8A run {r+1}: pipeline=({d['p50_ms']:.2f}/{d['p99_ms']:.2f} ms)")
+
+    bb_lin_runs: list[dict[str, float | int]] = []
+    for r in range(RUNS_PER_SUITE):
+        rc, log = run_linux_vm(vmlinuz, lin_s8a_initrd, disk, timeout=90, smp=2)
+        if rc != 0:
+            raise RuntimeError(f"Linux Suite 8A run {r} failed rc={rc}\n{log}")
+        d = parse_bench_s8a(log, "linux")
+        bb_lin_runs.append(d)
+        print(f"  Linux     8A run {r+1}: pipeline=({d['p50_ms']:.2f}/{d['p99_ms']:.2f} ms)")
+
+    # --- 8B: Live httpd.lxl HTTP/1.1 ---
+    payload_4k = bytes(((i * 31 + 17) & 0xFF) for i in range(4096))
+
+    s8b_lex_dir = s8_dir / "8b_lex"
+    s8b_initrd_tar = s8_dir / "lex_s8b_initrd.tar"
+    with tarfile.open(s8b_initrd_tar, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "bin/httpd", httpd_bin.read_bytes(), 0o755)
+        e2e.add_tar_bytes(tf, "www/payload.bin", payload_4k, 0o644)
+        e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+        for arcname, real_path in sorted(httpd_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+    lex_s8b_iso = build_lexkernel_iso(
+        s8b_lex_dir,
+        kernel_elf,
+        httpd_launch_elf,
+        "bench_httpd_launcher",
+        extra_modules=[(s8b_initrd_tar, "initrd")],
+    )
+
+    rel = vmlinuz.parent.name
+    ko_failover = decompress_kmod(find_kmod_path(rel, "net/core/failover"))
+    ko_net_failover = decompress_kmod(find_kmod_path(rel, "drivers/net/net_failover"))
+    ko_virtio_net = decompress_kmod(find_kmod_path(rel, "drivers/net/virtio_net"))
+
+    lin_s8b_initrd = s8_dir / "linux_s8b_initrd.cpio.gz"
+    lin_s8b_initrd.write_bytes(_build_cpio_for_dyn_app(
+        httpd_launch_elf,
+        [("bin/httpd", httpd_bin.read_bytes(), 0o755)],
+        httpd_libs,
+        extra_dirs=["www", "etc", "lib/modules"],
+        extra_files=[
+            ("www/payload.bin", payload_4k, 0o644),
+            ("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644),
+            ("etc/group", b"root:x:0:\n", 0o644),
+            ("lib/modules/failover.ko", ko_failover, 0o644),
+            ("lib/modules/net_failover.ko", ko_net_failover, 0o644),
+            ("lib/modules/virtio_net.ko", ko_virtio_net, 0o644),
+        ],
+    ))
+
+    http_lex_runs: list[dict[str, int]] = []
+    for r in range(RUNS_PER_SUITE):
+        port = alloc_ephemeral_port()
+        cmd = [
+            e2e.QEMU,
+            "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "512M",
+            "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-drive", f"file={disk},if=none,id=nvm,format=raw",
+            "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+            "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080",
+            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+            "-cdrom", str(lex_s8b_iso),
+        ]
+        res = run_httpd_bench_vm(cmd, port, payload_4k, 33)
+        http_lex_runs.append(res)
+        print(f"  LexKernel 8B run {r+1}: httpd=({res['p50_us']}/{res['p99_us']} us) {res['req_per_sec']} req/s")
+
+    http_lin_runs: list[dict[str, int]] = []
+    for r in range(RUNS_PER_SUITE):
+        port = alloc_ephemeral_port()
+        cmd = [
+            e2e.QEMU,
+            "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "512M",
+            "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+            "-drive", f"file={disk},if=none,id=nvm,format=raw",
+            "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+            "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080",
+            "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+            "-kernel", str(vmlinuz),
+            "-initrd", str(lin_s8b_initrd),
+            "-append", "console=ttyS0 quiet rdinit=/init panic=-1",
+        ]
+        res = run_httpd_bench_vm(cmd, port, payload_4k, 0)
+        http_lin_runs.append(res)
+        print(f"  Linux     8B run {r+1}: httpd=({res['p50_us']}/{res['p99_us']} us) {res['req_per_sec']} req/s")
+
+    return {
+        "busybox_pipeline": {
+            "lexkernel": {"runs": bb_lex_runs, "median": median_dict(bb_lex_runs)},
+            "linux": {"runs": bb_lin_runs, "median": median_dict(bb_lin_runs)},
+        },
+        "httpd_http": {
+            "lexkernel": {"runs": http_lex_runs, "median": median_dict(http_lex_runs)},
+            "linux": {"runs": http_lin_runs, "median": median_dict(http_lin_runs)},
+        },
+    }
+
+
 def format_markdown_summary(results: dict[str, object]) -> str:
     s1 = results["suite1_wlm"]
     s2 = results["suite2_ipc"]
@@ -836,6 +1287,8 @@ def format_markdown_summary(results: dict[str, object]) -> str:
     s4 = results["suite4_syscall_ctx"]
     s5 = results["suite5_smp_scaling"]
     s6 = results["suite6_ext4_durability"]
+    s7 = results["suite7_lexdb_oltp"]
+    s8 = results["suite8_userland_real"]
 
     s1_lex = s1["lexkernel"]["median"]
     s1_lin = s1["linux"]["median"]
@@ -851,6 +1304,12 @@ def format_markdown_summary(results: dict[str, object]) -> str:
     s5_4_lin = s5["smp4"]["linux"]["median"]
     s6_lex = s6["lexkernel"]["median"]
     s6_lin = s6["linux"]["median"]
+    s7_lex = s7["lexkernel"]["median"]
+    s7_lin = s7["linux"]["median"]
+    s8a_lex = s8["busybox_pipeline"]["lexkernel"]["median"]
+    s8a_lin = s8["busybox_pipeline"]["linux"]["median"]
+    s8b_lex = s8["httpd_http"]["lexkernel"]["median"]
+    s8b_lin = s8["httpd_http"]["linux"]["median"]
 
     lines = [
         "",
@@ -875,6 +1334,10 @@ def format_markdown_summary(results: dict[str, object]) -> str:
         f"| **6A. ext4 4K+fsync** | 32 × Create+4K+fsync (p50 / p99 µs) | {s6_lex['cwrite_p50_us']} / {s6_lex['cwrite_p99_us']} | {s6_lin['cwrite_p50_us']} / {s6_lin['cwrite_p99_us']} | Ring-3 `lexfsd` vs. Ring-0 `ext4` |",
         f"| **6B. ext4 1 MiB Seq** | Write+fsync / Read (ms) | {s6_lex['seq_write_ms']:.2f} / {s6_lex['seq_read_ms']:.2f} | {s6_lin['seq_write_ms']:.2f} / {s6_lin['seq_read_ms']:.2f} | 1 MiB verified + `e2fsck -fn` OK |",
         f"| **6C. ext4 Metadata** | 32 × `stat`+`unlink` (p50 / p99 µs) | {s6_lex['sunlink_p50_us']} / {s6_lex['sunlink_p99_us']} | {s6_lin['sunlink_p50_us']} / {s6_lin['sunlink_p99_us']} | Persistent `ext4` metadata |",
+        f"| **7. LexDB OLTP+Compact** | Point-Lookup QPS & (p50 / p99 / max µs) | {s7_lex['qps']:,} QPS ({s7_lex['p50_us']} / {s7_lex['p99_us']} / {s7_lex['max_us']} µs) | {s7_lin['qps']:,} QPS ({s7_lin['p50_us']} / {s7_lin['p99_us']} / {s7_lin['max_us']} µs) | 0 syscalls/q vs. O_DIRECT (`{s7_lex['compaction_pages']:,}` vs. `{s7_lin['compaction_pages']:,}` bg pages) |",
+        f"| **7. LexDB Range Scan** | 4-Page CRC32C Scan (p50 / p99 µs) | {s7_lex['scan_p50_us']} / {s7_lex['scan_p99_us']} | {s7_lin['scan_p50_us']} / {s7_lin['scan_p99_us']} | 100 × 16 KiB verified scans |",
+        f"| **8A. BusyBox Pipeline** | `cat \\| grep \\| wc -l` (p50 / p99 ms) | {s8a_lex['p50_ms']:.2f} / {s8a_lex['p99_ms']:.2f} ms | {s8a_lin['p50_ms']:.2f} / {s8a_lin['p99_ms']:.2f} ms | Identical `lexell/busybox` (`fork`+`exec`+2 pipes) |",
+        f"| **8B. Real `httpd.lxl`** | 4 KiB HTTP/1.1 GET (p50 / p99 µs, req/s) | {s8b_lex['p50_us']} / {s8b_lex['p99_us']} µs ({s8b_lex['req_per_sec']:,}/s) | {s8b_lin['p50_us']} / {s8b_lin['p99_us']} µs ({s8b_lin['req_per_sec']:,}/s) | Identical `httpd.lxl` over slirp TCP |",
         "",
     ]
     return "\n".join(lines)
@@ -953,6 +1416,10 @@ def main() -> int:
                 "bench_smp_scaling": KERNEL_POC / "userspace" / "bench_smp_scaling.c",
                 "bench_ext4": KERNEL_POC / "userspace" / "bench_ext4.c",
                 "lexfsd": KERNEL_POC / "userspace" / "lexfsd.c",
+                "bench_lexdb_lexkernel": KERNEL_POC / "userspace" / "bench_lexdb_lexkernel.c",
+                "bench_lexdb_linux": KERNEL_POC / "userspace" / "bench_lexdb_linux.c",
+                "bench_bb_pipeline": KERNEL_POC / "userspace" / "bench_bb_pipeline.c",
+                "bench_httpd_launcher": KERNEL_POC / "userspace" / "bench_httpd_launcher.c",
             }
             bins: dict[str, Path] = {}
             for name, src in sources.items():
@@ -972,6 +1439,14 @@ def main() -> int:
             s4 = run_suite4_syscall_ctx(tmpdir, kernel_elf, vmlinuz, bins["bench_syscall_ctx"])
             s5 = run_suite5_smp_scaling(tmpdir, kernel_elf, vmlinuz, bins["bench_smp_scaling"])
             s6 = run_suite6_ext4(tmpdir, kernel_elf, vmlinuz, bins["lexfsd"], bins["bench_ext4"])
+            s7 = run_suite7_lexdb_oltp(
+                tmpdir, bin_dir, kernel_elf, vmlinuz,
+                bins["bench_lexdb_lexkernel"], bins["bench_lexdb_linux"],
+            )
+            s8 = run_suite8_userland_real(
+                tmpdir, kernel_elf, vmlinuz,
+                bins["bench_bb_pipeline"], bins["bench_httpd_launcher"],
+            )
     finally:
         if restore_boost:
             subprocess.run(["sudo", "-n", str(CPU_BOOST_HELPER), "on"], check=False)
@@ -991,6 +1466,8 @@ def main() -> int:
         "suite4_syscall_ctx": s4,
         "suite5_smp_scaling": s5,
         "suite6_ext4_durability": s6,
+        "suite7_lexdb_oltp": s7,
+        "suite8_userland_real": s8,
     }
 
     out_json = BENCH_DIR / "results_latest.json"

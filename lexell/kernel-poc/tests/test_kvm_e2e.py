@@ -4849,6 +4849,292 @@ def test_gate39_tickless_idle(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def _compile_cached_lxl_bin(src: Path, name: str, out_bin: Path, watch_paths: list[Path]) -> Path:
+    cache_dir = Path("/tmp/lexell-kbuild-cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    max_mtime = max(int(p.stat().st_mtime_ns) for p in watch_paths if p.exists())
+    cached = cache_dir / f"{name}-{max_mtime}.bin"
+    if not cached.exists():
+        tmp_out = cache_dir / f"{name}-{os.getpid()}.tmp"
+        t0 = time.monotonic()
+        run_checked(
+            [str(LXLC), str(src), "-O", "-o", str(tmp_out)],
+            env={"LXL_LIB": str(LXL_LIB)},
+        )
+        os.replace(tmp_out, cached)
+        print(f"  [build cache] compiled {src.name} -> {cached.name} ({cached.stat().st_size} B) in {time.monotonic() - t0:.2f}s")
+    shutil.copy2(cached, out_bin)
+    return out_bin
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise RuntimeError(f"pgwire unexpected EOF after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _pgwire_read_msg(sock: socket.socket) -> tuple[str, bytes]:
+    mtype = _recv_exact(sock, 1).decode("ascii")
+    mlen = struct.unpack(">I", _recv_exact(sock, 4))[0]
+    body = _recv_exact(sock, mlen - 4) if mlen > 4 else b""
+    return mtype, body
+
+
+def _pgwire_startup(sock: socket.socket) -> None:
+    payload = struct.pack(">I", 196608) + b"user\x00postgres\x00database\x00lexdb\x00\x00"
+    sock.sendall(struct.pack(">I", 4 + len(payload)) + payload)
+    while True:
+        mtype, body = _pgwire_read_msg(sock)
+        if mtype == "E":
+            raise RuntimeError(f"pgwire startup error: {body!r}")
+        if mtype == "Z":
+            return
+
+
+def _pgwire_query(sock: socket.socket, sql: str) -> tuple[list[list[str | None]], list[str]]:
+    q = sql.encode("utf-8") + b"\x00"
+    sock.sendall(b"Q" + struct.pack(">I", 4 + len(q)) + q)
+    rows: list[list[str | None]] = []
+    tags: list[str] = []
+    while True:
+        mtype, body = _pgwire_read_msg(sock)
+        if mtype == "D":
+            ncols = struct.unpack(">H", body[:2])[0]
+            off = 2
+            row: list[str | None] = []
+            for _ in range(ncols):
+                clen = struct.unpack(">i", body[off:off + 4])[0]
+                off += 4
+                if clen < 0:
+                    row.append(None)
+                else:
+                    row.append(body[off:off + clen].decode("utf-8"))
+                    off += clen
+            rows.append(row)
+        elif mtype == "C":
+            tags.append(body.rstrip(b"\x00").decode("utf-8"))
+        elif mtype == "E":
+            raise RuntimeError(f"pgwire query error on {sql!r}: {body!r}")
+        elif mtype == "Z":
+            return rows, tags
+
+
+def test_gate40_lexdb_and_httpd(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 40] Booting real Lexell httpd.lxl + lexdb.lxl (pgwire v3) on Ring-3 ext4...")
+    g40_dir = tmpdir / "gate40_lexdb_httpd"
+    iso_root = g40_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    httpd_bin = _compile_cached_lxl_bin(
+        REPO_ROOT / "lexell" / "cmd" / "httpd.lxl",
+        "httpd",
+        g40_dir / "httpd",
+        [REPO_ROOT / "lexell" / "cmd" / "httpd.lxl", LXLC],
+    )
+    lexdb_watch = list((REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl")) + [LXLC]
+    lexdb_bin = _compile_cached_lxl_bin(
+        REPO_ROOT / "lexell" / "cmd" / "lexdb.lxl",
+        "lexdb",
+        g40_dir / "lexdb",
+        lexdb_watch,
+    )
+
+    launcher_elf = boot_dir / "gate40_launcher.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "gate40_launcher.c"),
+        "-o", str(launcher_elf),
+    ])
+
+    host_libs = collect_host_ldd_libs([httpd_bin, lexdb_bin])
+    print(
+        f"  [Gate 40] Packaging httpd ({httpd_bin.stat().st_size} B) + "
+        f"lexdb ({lexdb_bin.stat().st_size} B) + deps: {sorted(host_libs.keys())}"
+    )
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "bin/httpd", httpd_bin.read_bytes(), 0o755)
+        add_tar_bytes(tf, "bin/lexdb", lexdb_bin.read_bytes(), 0o755)
+        add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+        for arcname, real_path in sorted(host_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/gate40_launcher.elf\n"
+        "    module_cmdline: gate40_launcher\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g40_dir / "ext4_32m.img"
+    ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "gate40", str(ext4_img)])
+
+    iso_path = g40_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    ports: list[int] = []
+    for _ in range(3):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            ports.append(probe.getsockname()[1])
+    http_port, stop_port, pg_port = ports
+
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={ext4_img},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-netdev", (
+            f"user,id=n0,"
+            f"hostfwd=tcp:127.0.0.1:{http_port}-:8080,"
+            f"hostfwd=tcp:127.0.0.1:{stop_port}-:8081,"
+            f"hostfwd=tcp:127.0.0.1:{pg_port}-:5433"
+        ),
+        "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    log_lines: list[str] = []
+    httpd_ready = threading.Event()
+    lexdb_ready = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.replace("\r", "")
+            log_lines.append(clean)
+            if "listening on 10.0.2.15:8080" in clean:
+                httpd_ready.set()
+            if "lexdb: listening on 10.0.2.15:5433" in clean:
+                lexdb_ready.set()
+
+    reader_thr = threading.Thread(target=reader, daemon=True)
+    reader_thr.start()
+
+    try:
+        if not httpd_ready.wait(timeout=30.0):
+            raise RuntimeError("Gate 40 timed out waiting for httpd listening banner\n" + "".join(log_lines))
+
+        with socket.create_connection(("127.0.0.1", http_port), timeout=10.0) as hs:
+            hs.settimeout(10.0)
+            hs.sendall(b"GET /hello.txt HTTP/1.1\r\nHost: 10.0.2.15:8080\r\nConnection: close\r\n\r\n")
+            resp_file = recv_http_response(hs)
+        if "HTTP/1.1 200 OK" not in resp_file or "LexellKernel Ring-3 ext4 + httpd.lxl Gate 40 OK!" not in resp_file:
+            time.sleep(0.5)
+            raise RuntimeError(f"Gate 40 httpd /hello.txt mismatch:\n{resp_file!r}\n--- serial log ---\n" + "".join(log_lines))
+        print(f"  [Gate 40A] GET /hello.txt -> HTTP 200 OK ({len(resp_file)} B)")
+
+        with socket.create_connection(("127.0.0.1", http_port), timeout=10.0) as hs2:
+            hs2.settimeout(10.0)
+            hs2.sendall(b"GET /shutdown HTTP/1.1\r\nHost: 10.0.2.15:8080\r\n\r\n")
+            resp_bye = recv_http_response(hs2)
+        if "HTTP/1.1 200 OK" not in resp_bye or "bye" not in resp_bye:
+            time.sleep(0.5)
+            raise RuntimeError(f"Gate 40 httpd /shutdown mismatch:\n{resp_bye!r}\n--- serial log ---\n" + "".join(log_lines))
+
+        if not lexdb_ready.wait(timeout=45.0):
+            raise RuntimeError("Gate 40 timed out waiting for lexdb listening banner\n" + "".join(log_lines))
+
+        with socket.create_connection(("127.0.0.1", pg_port), timeout=15.0) as pg:
+            pg.settimeout(15.0)
+            _pgwire_startup(pg)
+            _, t_create = _pgwire_query(pg, "CREATE TABLE items (id INT, name TEXT, val INT);")
+            _, t_ins = _pgwire_query(pg, "INSERT INTO items VALUES (1, 'alpha', 100), (2, 'beta', 250), (3, 'gamma', 650);")
+            rows, t_sel = _pgwire_query(pg, "SELECT COUNT(*), SUM(val) FROM items;")
+            pg.sendall(b"X\x00\x00\x00\x04")
+
+        if rows != [["3", "1000"]]:
+            raise RuntimeError(f"Gate 40 LexDB query mismatch: got {rows!r}, expected [['3', '1000']]")
+        print(f"  [Gate 40B] pgwire v3 CREATE={t_create} INSERT={t_ins} SELECT={t_sel} rows={rows}")
+
+        with socket.create_connection(("127.0.0.1", stop_port), timeout=10.0) as ss:
+            ss.settimeout(10.0)
+            ack = ss.recv(64)
+            if b"STOP_OK" not in ack:
+                raise RuntimeError(f"Gate 40 stop doorbell unexpected reply: {ack!r}")
+
+        rc = proc.wait(timeout=45)
+        reader_thr.join(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            reader_thr.join(timeout=2.0)
+
+    elapsed_s = time.monotonic() - t_start
+    log = "".join(log_lines)
+    if rc != 33:
+        raise RuntimeError(f"Gate 40 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[gate40 @ core 0] PART_A_HTTPD_PASS",
+        "lexdb: stopping",
+        "[gate40 @ core 0] PART_B_LEXDB_PASS",
+        "[gate40 @ core 0] ALL GATE 40 CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 40 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 40 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 58:
+        raise RuntimeError(f"Gate 40 leaked physical frames! Expected live_pages == 58 (virtio-net zero-leak baseline), got {live_pages}\n{log}")
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext4_img)])
+    print(f"  [Gate 40 e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+    print(
+        f"  PASS Gate 40 (Real httpd.lxl + lexdb.lxl on Ring-3 ext4): QEMU exit=33, "
+        f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 58 virtio-net baseline), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -4890,11 +5176,12 @@ def main() -> int:
         test_gate37_c_busybox_on_ext4(tmpdir, kbuild, g36_summary)
         test_gate38_procfs_and_htop(tmpdir, kbuild)
         test_gate39_tickless_idle(tmpdir, kbuild)
+        test_gate40_lexdb_and_httpd(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-39) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-40) PASSED!")
     return 0
 
 
