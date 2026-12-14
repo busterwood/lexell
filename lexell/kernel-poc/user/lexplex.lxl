@@ -35,7 +35,10 @@ extern "c" fn cFsync(fd: i32): i32 as "fsync"
 extern "c" fn cOpenRW(path: &str, flags: i32, mode: u32): i32 as "open"
 extern "c" fn cExit(code: i32): never as "_exit"
 
+const SYS_UNAME                  = 63
 const SYS_LEXELL_SET_ENCLAVE     = 452
+const SYS_LEXELL_KEXEC_CORE      = 456
+const SYS_LEXELL_TEST_SOFT_TRAP  = 459
 const SYS_LEXELL_DROP_CAPS       = 468
 const SYS_LEXELL_SET_VIP_TABLE   = 473
 const SYS_LEXELL_SET_SERVICE_CTX = 474
@@ -54,11 +57,13 @@ type SysplexConf = record {
     gateway: str
     bcast: str
     dbDir: str
+    syslogAddr: str
     raftPort: int
     gossipPort: int
     httpPort: int
     walCompact: int
     clusterPub: []byte
+    operatorRootPub: []byte
     nodeSeed: []byte
     nodePub: []byte
     nodeCert: []byte
@@ -78,9 +83,11 @@ fn (c: &SysplexConf) clone(): SysplexConf {
     }
     return SysplexConf{
         nodeId: c.nodeId, ip: c.ip.clone(), netmask: c.netmask.clone(), gateway: c.gateway.clone(),
-        bcast: c.bcast.clone(), dbDir: c.dbDir.clone(), raftPort: c.raftPort, gossipPort: c.gossipPort,
+        bcast: c.bcast.clone(), dbDir: c.dbDir.clone(), syslogAddr: c.syslogAddr.clone(),
+        raftPort: c.raftPort, gossipPort: c.gossipPort,
         httpPort: c.httpPort, walCompact: c.walCompact,
-        clusterPub: cloneBytes(&c.clusterPub), nodeSeed: cloneBytes(&c.nodeSeed),
+        clusterPub: cloneBytes(&c.clusterPub), operatorRootPub: cloneBytes(&c.operatorRootPub),
+        nodeSeed: cloneBytes(&c.nodeSeed),
         nodePub: cloneBytes(&c.nodePub), nodeCert: cloneBytes(&c.nodeCert), peers: ps
     }
 }
@@ -107,6 +114,14 @@ fn runKeygen(outDir: &str): int {
     let rootSeed = ch.randomBytes(32).unwrap()
     let rootPub = ecc.ed25519PublicKey(&rootSeed).unwrap()
     let rootPubHex = toHex(&rootPub)
+    if io.write(&(outDir + "/operator_root.seed"), &(toHex(&rootSeed) + "\n")).isErr() {
+        eprintln("keygen write failed: operator_root.seed")
+        return 1
+    }
+    if io.write(&(outDir + "/operator_root.pub"), &(rootPubHex + "\n")).isErr() {
+        eprintln("keygen write failed: operator_root.pub")
+        return 1
+    }
     var seeds: [][]byte = []
     var pubs: []str = []
     var certs: []str = []
@@ -114,6 +129,11 @@ fn runKeygen(outDir: &str): int {
         let ns = ch.randomBytes(32).unwrap()
         let np = ecc.ed25519PublicKey(&ns).unwrap()
         let nc = raft.makeNodeCert(&rootSeed, i, &np).unwrap()
+        let seedPath = outDir + "/node" + i.toStr() + "_seed.key"
+        if io.write(&seedPath, &(toHex(&ns) + "\n")).isErr() {
+            eprintln("keygen write failed: " + seedPath)
+            return 1
+        }
         append(mut &seeds, ns)
         append(mut &pubs, toHex(&np))
         append(mut &certs, toHex(&nc))
@@ -126,12 +146,11 @@ fn runKeygen(outDir: &str): int {
                   "gateway=10.42.0.1\n" +
                   "bcast=10.42.0.255\n" +
                   "db_dir=/mnt/sysplex.db\n" +
+                  "syslog_addr=10.42.0.11:5140\n" +
                   "raft_port=9440\n" +
                   "gossip_port=9441\n" +
                   "http_port=9442\n" +
                   "wal_compact=5\n" +
-                  "cluster_pub=" + rootPubHex + "\n" +
-                  "node_seed=" + toHex(&seeds[i]) + "\n" +
                   "node_cert=" + certs[i] + "\n"
         for j in 0..3 {
             txt += "peer=" + j.toStr() + "," + ips[j] + "," + pubs[j] + "\n"
@@ -212,15 +231,52 @@ fn configureNic(ip: &str, netmask: &str, gateway: &str) {
     let _rc = cClose(fd)
 }
 
+fn readSecretKey32(path: &str): Result[[]byte, str] {
+    let rawR = io.read(path)
+    if rawR.isErr() { return Err("read secret " + path + ": " + rawR.unwrapErr().toStr()) }
+    let raw = rawR.unwrap()
+    let rb = raw.bytes()
+    if len(rb) == 32 { return Ok(cloneBytes(rb)) }
+    let trimmed = strings.trim(&raw)
+    let dec = try parseHex(&trimmed)
+    if len(dec) != 32 { return Err("bad 32-byte key in " + path) }
+    return Ok(dec)
+}
+
+fn runSign(seedPath: &str, elfPath: &str): int {
+    let seedR = readSecretKey32(seedPath)
+    if seedR.isErr() {
+        eprintln("sign seed error: " + seedR.unwrapErr())
+        return 1
+    }
+    let seed = seedR.unwrap()
+    let elfR = io.read(elfPath)
+    if elfR.isErr() {
+        eprintln("sign elf read error: " + elfR.unwrapErr().toStr())
+        return 1
+    }
+    let elfRaw = elfR.unwrap()
+    let shaHex = cas.sha256Hex(elfRaw.bytes())
+    let msg = "LEXKERNEL-KEXEC-V1:" + shaHex
+    let sigR = ecc.ed25519Sign(&seed, msg.bytes())
+    if sigR.isErr() {
+        eprintln("sign failed: " + sigR.unwrapErr())
+        return 1
+    }
+    let sigHex = toHex(&sigR.unwrap())
+    println("{\"sha256\":\"" + shaHex + "\",\"sig\":\"" + sigHex + "\"}")
+    return 0
+}
+
 fn loadConf(path: &str): Result[SysplexConf, str] {
     let txtR = io.read(path)
     if txtR.isErr() { return Err("read conf " + path + ": " + txtR.unwrapErr().toStr()) }
     let txt = txtR.unwrap()
     var cfg = SysplexConf{
         nodeId: 0, ip: "10.42.0.11", netmask: "255.255.255.0", gateway: "10.42.0.1",
-        bcast: "10.42.0.255", dbDir: "/mnt/sysplex.db",
+        bcast: "10.42.0.255", dbDir: "/mnt/sysplex.db", syslogAddr: "10.42.0.11:5140",
         raftPort: 9440, gossipPort: 9441, httpPort: 9442, walCompact: 5,
-        clusterPub: [], nodeSeed: [], nodePub: [], nodeCert: [], peers: []
+        clusterPub: [], operatorRootPub: [], nodeSeed: [], nodePub: [], nodeCert: [], peers: []
     }
     for rawLine in io.splitLines(&txt) {
         let line = strings.trim(&rawLine)
@@ -235,6 +291,7 @@ fn loadConf(path: &str): Result[SysplexConf, str] {
         else if k == "gateway" { cfg.gateway = v.clone() }
         else if k == "bcast" { cfg.bcast = v.clone() }
         else if k == "db_dir" { cfg.dbDir = v.clone() }
+        else if k == "syslog_addr" { cfg.syslogAddr = v.clone() }
         else if k == "raft_port" { cfg.raftPort = strings.parseIntOpt(&v).unwrapOr(9440) }
         else if k == "gossip_port" { cfg.gossipPort = strings.parseIntOpt(&v).unwrapOr(9441) }
         else if k == "http_port" { cfg.httpPort = strings.parseIntOpt(&v).unwrapOr(9442) }
@@ -252,6 +309,18 @@ fn loadConf(path: &str): Result[SysplexConf, str] {
             }
         }
     }
+    if fs.exists("/run/secrets/operator_root.pub") {
+        let opPub = try readSecretKey32("/run/secrets/operator_root.pub")
+        cfg.operatorRootPub = cloneBytes(&opPub)
+        if len(cfg.clusterPub) == 0 { cfg.clusterPub = opPub }
+    } else if len(cfg.clusterPub) == 32 {
+        cfg.operatorRootPub = cloneBytes(&cfg.clusterPub)
+    }
+    if fs.exists("/run/secrets/node_seed.key") {
+        cfg.nodeSeed = try readSecretKey32("/run/secrets/node_seed.key")
+    }
+    if len(cfg.operatorRootPub) != 32 { return Err("missing /run/secrets/operator_root.pub") }
+    if len(cfg.nodeSeed) != 32 { return Err("missing /run/secrets/node_seed.key") }
     cfg.nodePub = try ecc.ed25519PublicKey(&cfg.nodeSeed)
     return Ok(cfg)
 }
@@ -403,6 +472,17 @@ type RuntimeState = record {
     lastWitnessDigest: str
     fencedCount: int
     vipPool: []CachedVipConn
+    operatorRootPub: []byte
+    curKernelVer: str
+    curManifestHash: str
+    curSigHex: str
+    prevKernelVer: str
+    prevManifestHash: str
+    prevSigHex: str
+    rolloutsTotal: int
+    rollbacksTotal: int
+    casHits: int
+    syslogEvents: []str
 }
 
 fn emptyClusterLease(): ClusterLease {
@@ -950,6 +1030,336 @@ fn httpReply(c: &net.Conn, status: &str, body: &str) {
     let _w = c.writeStr(&hdr)
 }
 
+fn httpReplyProm(c: &net.Conn, body: &str) {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: " +
+              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    let _w = c.writeStr(&hdr)
+}
+
+fn parseJsonBool(js: &str, key: &str): bool {
+    let pat = "\"" + key + "\""
+    let idx = strings.indexOf(js, &pat, 0)
+    if idx < 0 { return false }
+    var p = idx + len(pat)
+    while p < len(js) && (js[p] == byte(' ') || js[p] == byte(':')) { p += 1 }
+    if p + 4 <= len(js) && js[p..p + 4] == "true" { return true }
+    if p < len(js) && js[p] == byte('1') { return true }
+    return false
+}
+
+fn readKernelRelease(): str {
+    var uts = ffi.alloc(390)
+    var pBox = ffi.alloc(8)
+    pBox.setPtr(0, uts.ptr())
+    var ptrInt = 0
+    for b in 0..8 { ptrInt |= (int(pBox.get(b)) << (b * 8)) }
+    if cSyscall(SYS_UNAME, ptrInt, 0, 0, 0, 0) < 0 { return "" }
+    var out = ""
+    for i in 0..64 {
+        let ch = uts.get(130 + i)
+        if ch == byte(0) { break }
+        out.addByte(ch)
+    }
+    return out
+}
+
+type FfdcStats = value record {
+    writeSeq: int
+    lastEntry: str
+}
+
+fn readFfdcStats(): FfdcStats {
+    let txt = io.read("/proc/ffdc").unwrapOr("")
+    if len(txt) == 0 { return FfdcStats{writeSeq: 0, lastEntry: ""} }
+    var last = ""
+    var cnt = 0
+    for rawLine in io.splitLines(&txt) {
+        let line = strings.trim(&rawLine)
+        if len(line) > 0 {
+            last = line.clone()
+            cnt += 1
+        }
+    }
+    if len(last) == 0 { return FfdcStats{writeSeq: 0, lastEntry: ""} }
+    var seqVal = cnt - 1
+    if strings.startsWith(&last, "seq=") {
+        var p = 4
+        var v = 0
+        var hasD = false
+        while p < len(last) && last[p] >= byte('0') && last[p] <= byte('9') {
+            v = v * 10 + (int(last[p]) - int('0'))
+            hasD = true
+            p += 1
+        }
+        if hasD { seqVal = v }
+    }
+    return FfdcStats{writeSeq: seqVal + 1, lastEntry: last}
+}
+
+fn countCasChunks(): int {
+    let root = "/mnt/var/lexcas/chunks"
+    var total = 0
+    match fs.listNames(root) {
+        Ok(subs) {
+            for sub in subs {
+                match fs.listNames(&(root + "/" + sub)) {
+                    Ok(files) { total += len(files) }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return total
+}
+
+fn jsonEscape(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let ch = s[i]
+        if ch == byte('"') { out += "\\\"" }
+        else if ch == byte('\\') { out += "\\\\" }
+        else if ch == byte('\n') || ch == byte('\r') { out.addByte(byte(' ')) }
+        else { out.addByte(ch) }
+    }
+    return out
+}
+
+fn sendSyslogEvent(cfg: &SysplexConf, pri: int, msgId: &str, ver: &str, extraSd: &str, msg: &str) {
+    if len(cfg.syslogAddr) == 0 { return }
+    let targetOpt = udp.parseAddr(&cfg.syslogAddr)
+    if targetOpt.isNone() { return }
+    let targetAddr = targetOpt.unwrap()
+    let sockR = udp.bind("0.0.0.0:0")
+    if sockR.isErr() { return }
+    let sock = sockR.unwrap()
+    let secs = time.unixSeconds()
+    let tm = time.gmtimeOf(secs)
+    let ts = time.strftime(&tm, "%Y-%m-%dT%H:%M:%SZ", "UTC")
+    let host = "sysplex-node" + cfg.nodeId.toStr()
+    let pid = os.pid()
+    let dgram = "<" + pri.toStr() + ">1 " + ts + " " + host + " lexplex " + pid.toStr() + " " +
+                msgId + " [lex@42424 node=\"" + cfg.nodeId.toStr() + "\" version=\"" + ver + "\"" +
+                extraSd + "] " + msg
+    let _sr = sock.trySend(dgram.bytes(), &targetAddr)
+}
+
+type SyslogArg = record {
+    port: int
+    rt: task.Shared[RuntimeState]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn syslogCollectorTask(arg: SyslogArg): int {
+    let SyslogArg{port: port, rt: rt, stopFlag: stopFlag} = move(arg)
+    let sockR = udp.bind(&("0.0.0.0:" + port.toStr()))
+    if sockR.isErr() {
+        eprintln("[lexplex] syslog udp.bind :" + port.toStr() + " failed: " + sockR.unwrapErr().toStr())
+        return 1
+    }
+    let sock = sockR.unwrap()
+    var buf = array(2048, byte(0))
+    while !isStopping(&stopFlag) {
+        var gotAny = false
+        while true {
+            match sock.tryRecv(mut &buf) {
+                Ok(opt) {
+                    match opt {
+                        Some(dg) {
+                            if dg.n > 0 {
+                                gotAny = true
+                                let line = strFromBytes(&buf[0..dg.n])
+                                println("[syslog-collector] " + line)
+                                rt.with(fn(r: mut &RuntimeState) {
+                                    append(mut &r.syslogEvents, line.clone())
+                                })
+                            }
+                        }
+                        None { break }
+                    }
+                }
+                Err(_) { break }
+            }
+        }
+        if !gotAny { let _sl = task.sleep(10) }
+    }
+    return 0
+}
+
+fn verifySignedElf(pubKey: &[byte], elfBytes: &[byte], sigHex: &str): Result[str, str] {
+    if len(pubKey) != 32 { return Err("SIGNATURE_INVALID") }
+    let sigR = parseHex(sigHex)
+    if sigR.isErr() { return Err("SIGNATURE_INVALID") }
+    let sigBytes = sigR.unwrap()
+    if len(sigBytes) != 64 { return Err("SIGNATURE_INVALID") }
+    let shaHex = cas.sha256Hex(elfBytes)
+    let msg = "LEXKERNEL-KEXEC-V1:" + shaHex
+    match ecc.ed25519Verify(pubKey, msg.bytes(), &sigBytes) {
+        Ok(valid) {
+            if valid { return Ok(shaHex) }
+            return Err("SIGNATURE_INVALID")
+        }
+        Err(_) { return Err("SIGNATURE_INVALID") }
+    }
+}
+
+fn execKernelKexec(elfBytes: &[byte], tmpPath: &str): Result[int, str] {
+    let wr = io.write(tmpPath, &strFromBytes(elfBytes))
+    if wr.isErr() { return Err("stage kexec failed: " + wr.unwrapErr().toStr()) }
+    let mPath = ffi.cstr(tmpPath)
+    var pBox = ffi.alloc(8)
+    pBox.setPtr(0, mPath.ptr())
+    var ptrInt = 0
+    for b in 0..8 { ptrInt |= (int(pBox.get(b)) << (b * 8)) }
+    let t0Ns = time.monotonicNs()
+    let krc = cSyscall(SYS_LEXELL_KEXEC_CORE, ptrInt, 0, 0, 0, 0)
+    let kexecUs = (time.monotonicNs() - t0Ns) / 1000
+    let _rm = fs.remove(tmpPath)
+    if krc < 0 { return Err("SYS_LEXELL_KEXEC_CORE failed rc=" + krc.toStr()) }
+    return Ok(kexecUs)
+}
+
+fn cloneByteVec(v: &[byte]): []byte {
+    var out: []byte = withCapacity(len(v))
+    for x in v { append(mut &out, x) }
+    return out
+}
+
+type ApplyRes = value record {
+    statusCode: int
+    body: str
+}
+
+fn applyKernelLocal(
+    cfg: &SysplexConf,
+    rt: &task.Shared[RuntimeState],
+    version: &str,
+    mhash: &str,
+    sigHex: &str,
+    srcIp: &str,
+    prevVerReq: &str,
+    prevHashReq: &str,
+    prevSigReq: &str,
+    injectFault: bool,
+    bakeMs: int
+): ApplyRes {
+    var peerAddrs: []str = []
+    if len(srcIp) > 0 { append(mut &peerAddrs, srcIp + ":" + cfg.httpPort.toStr()) }
+    var hadLocal = fs.exists(&cas.manifestPath("/mnt/var/lexcas", mhash))
+    let mresR = cas.materializeExec("/mnt/var/lexcas", mhash, &peerAddrs)
+    if mresR.isErr() {
+        return ApplyRes{statusCode: 500, body: "{\"ok\":false,\"error\":\"" + jsonEscape(&mresR.unwrapErr()) + "\"}\n"}
+    }
+    let mres = mresR.unwrap()
+    let elfR = io.read(&mres.binPath)
+    if elfR.isErr() {
+        return ApplyRes{statusCode: 500, body: "{\"ok\":false,\"error\":\"read materialized kernel failed\"}\n"}
+    }
+    let elfStr = elfR.unwrap()
+    let elfBytes = elfStr.bytes()
+
+    var pinnedPub: []byte = []
+    var curVer = ""
+    var curHash = ""
+    var curSig = ""
+    rt.with(fn(r: mut &RuntimeState) {
+        if hadLocal { r.casHits += 1 }
+        pinnedPub = cloneByteVec(&r.operatorRootPub)
+        curVer = if len(r.curKernelVer) > 0 { r.curKernelVer.clone() } else { readKernelRelease() }
+        curHash = r.curManifestHash.clone()
+        curSig = r.curSigHex.clone()
+    })
+
+    if verifySignedElf(&pinnedPub, elfBytes, sigHex).isErr() {
+        sendSyslogEvent(cfg, 34, "SECURITY_SIG_REJECT", &curVer, " reason=\"SIGNATURE_INVALID\"",
+                        &("Rejected unsigned or tampered kernel artifact manifest=" + mhash))
+        return ApplyRes{statusCode: 403, body: "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\",\"version\":\"" + curVer + "\"}\n"}
+    }
+
+    let rbHash = if len(curHash) > 0 { curHash.clone() } else { prevHashReq.clone() }
+    let rbSig  = if len(curSig) > 0 { curSig.clone() } else { prevSigReq.clone() }
+    let rbVerExp = if len(curVer) > 0 { curVer.clone() } else { prevVerReq.clone() }
+
+    let ffdcBefore = readFfdcStats()
+    let kexecR = execKernelKexec(elfBytes, "/tmp/kx_next.elf")
+    if kexecR.isErr() {
+        return ApplyRes{statusCode: 500, body: "{\"ok\":false,\"error\":\"" + jsonEscape(&kexecR.unwrapErr()) + "\"}\n"}
+    }
+    let kexecUs = kexecR.unwrap()
+    let verAfter = readKernelRelease()
+
+    let effBake = if bakeMs > 0 { bakeMs } else if injectFault { 50 } else { 40 }
+    let _bs = task.sleep(effBake)
+
+    if injectFault {
+        let fpid = cFork()
+        if fpid == i32(0) {
+            let _tr = cSyscall(SYS_LEXELL_TEST_SOFT_TRAP, 1, 7, 0, 0, 0)
+            cExit(i32(1))
+        }
+        if fpid > i32(0) {
+            var fst: i32 = i32(0)
+            let _wp = cWaitpid(fpid, mut &fst, i32(0))
+        }
+    }
+
+    let ffdcAfter = readFfdcStats()
+    let ffdcDelta = ffdcAfter.writeSeq - ffdcBefore.writeSeq
+    if ffdcDelta > 0 {
+        var rbUs = -1
+        var verRb = verAfter.clone()
+        if cas.isValidHash(&rbHash) && len(rbSig) > 0 {
+            let rbMresR = cas.materializeExec("/mnt/var/lexcas", &rbHash, &peerAddrs)
+            if rbMresR.isOk() {
+                let rbMres = rbMresR.unwrap()
+                let rbElfR = io.read(&rbMres.binPath)
+                if rbElfR.isOk() {
+                    let rbStr = rbElfR.unwrap()
+                    if verifySignedElf(&pinnedPub, rbStr.bytes(), &rbSig).isOk() {
+                        let kxRb = execKernelKexec(rbStr.bytes(), "/tmp/kx_rb.elf")
+                        if kxRb.isOk() {
+                            rbUs = kxRb.unwrap()
+                            verRb = readKernelRelease()
+                        }
+                    }
+                }
+            }
+        }
+        rt.with(fn(r: mut &RuntimeState) {
+            r.rollbacksTotal += 1
+            r.curKernelVer = verRb.clone()
+        })
+        sendSyslogEvent(cfg, 131, "KEXEC_CANARY_ROLLBACK", &verRb,
+                        &(" ffdcDelta=\"" + ffdcDelta.toStr() + "\" rollbackUs=\"" + rbUs.toStr() + "\""),
+                        &("Canary FFDC soft-trap detected; rolled back to " + verRb + " | " + ffdcAfter.lastEntry))
+        return ApplyRes{
+            statusCode: 200,
+            body: "{\"ok\":false,\"status\":\"ROLLED_BACK\",\"rolledBack\":true,\"version\":\"" + verRb +
+                  "\",\"expectedPrev\":\"" + rbVerExp + "\",\"kexecUs\":" + kexecUs.toStr() +
+                  ",\"rollbackUs\":" + rbUs.toStr() + ",\"ffdcDelta\":" + ffdcDelta.toStr() +
+                  ",\"ffdcSummary\":\"" + jsonEscape(&ffdcAfter.lastEntry) + "\"}\n"
+        }
+    }
+
+    rt.with(fn(r: mut &RuntimeState) {
+        r.prevKernelVer = curVer.clone()
+        r.prevManifestHash = curHash.clone()
+        r.prevSigHex = curSig.clone()
+        r.curKernelVer = verAfter.clone()
+        r.curManifestHash = mhash.clone()
+        r.curSigHex = sigHex.clone()
+        r.rolloutsTotal += 1
+    })
+    sendSyslogEvent(cfg, 134, "KEXEC_UPGRADE_OK", &verAfter,
+                    &(" kexecUs=\"" + kexecUs.toStr() + "\""),
+                    &("Signed kexec_core upgrade succeeded: " + curVer + " -> " + verAfter))
+    return ApplyRes{
+        statusCode: 200,
+        body: "{\"ok\":true,\"status\":\"APPLIED\",\"rolledBack\":false,\"version\":\"" + verAfter +
+              "\",\"prevVersion\":\"" + curVer + "\",\"kexecUs\":" + kexecUs.toStr() + ",\"ffdcDelta\":0}\n"
+    }
+}
+
 fn parseJsonField(body: &str, key: &str): str {
     let pat = "\"" + key + "\""
     let idx = strings.indexOf(body, &pat, 0)
@@ -1125,9 +1535,13 @@ fn handleHttpClient(arg: HttpConnArg): int {
                 var gWaitMs = 0
                 var actGen = 0
                 var witCnt = 0
+                var rOutCnt = 0
+                var rBackCnt = 0
                 rt.with(fn(r: mut &RuntimeState) {
                     fencedCnt = r.fencedCount
                     witCnt = r.witnessCount
+                    rOutCnt = r.rolloutsTotal
+                    rBackCnt = r.rollbacksTotal
                     for m in &r.managed {
                         if m.surviveKeptAlive > survKept { survKept = m.surviveKeptAlive }
                     }
@@ -1136,6 +1550,8 @@ fn handleHttpClient(arg: HttpConnArg): int {
                     gWaitMs = r.clusterLease.guardWaitMs
                     actGen = r.clusterLease.generation
                 })
+                let kVer = readKernelRelease()
+                let ffdcSt = readFfdcStats()
                 let js = "{\"nodeId\":" + st.nodeId.toStr() +
                          ",\"role\":\"" + roleStr(st.role) + "\"" +
                          ",\"term\":" + st.term.toStr() +
@@ -1155,11 +1571,98 @@ fn handleHttpClient(arg: HttpConnArg): int {
                          ",\"guardWaitMs\":" + gWaitMs.toStr() +
                          ",\"activeGen\":" + actGen.toStr() +
                          ",\"witnessCount\":" + witCnt.toStr() +
+                         ",\"kernelVersion\":\"" + kVer + "\"" +
+                         ",\"rolloutsTotal\":" + rOutCnt.toStr() +
+                         ",\"rollbacksTotal\":" + rBackCnt.toStr() +
+                         ",\"ffdcFaults\":" + ffdcSt.writeSeq.toStr() +
                          ",\"peers\":" + peersJson + "}\n"
                 httpReply(&c, "200 OK", &js)
             }
             Err(_) { httpReply(&c, "503 Service Unavailable", "{\"error\":\"timeout\"}\n") }
         }
+        return 0
+    }
+
+    if method == "GET" && path == "/metrics" {
+        let task.Handoff{promise: p, future: f} = task.promise[NodeStatus]()
+        postCmd(&mbox, RaftCmd.GetStatus{done: p})
+        var rTerm: u64 = 0
+        var rCommit: u64 = 0
+        match f.waitFor(1500) {
+            Ok(st) { rTerm = st.term; rCommit = st.commitIdx }
+            Err(_) {}
+        }
+        let lk = io.read("/proc/lexkernel").unwrapOr("")
+        let busyTicks = parseProcU64(&lk, "busy_ticks=")
+        let idleWakeups = parseProcU64(&lk, "idle_wakeups=")
+        let fsHits = parseProcU64(&lk, "fs_cache_hits=")
+        let ffdcSt = readFfdcStats()
+        let nowMs = time.monotonicNs() / 1000000
+        var alivePeers = 0
+        gossip.with(fn(g: mut &GossipState) {
+            for i in 0..len(g.peers) {
+                if i == cfg.nodeId || (g.peers[i].alive && (nowMs - g.peers[i].lastSeenMs) < 500) {
+                    alivePeers += 1
+                }
+            }
+        })
+        var casHits = 0
+        var rollouts = 0
+        var rollbacks = 0
+        rt.with(fn(r: mut &RuntimeState) {
+            casHits = r.casHits
+            rollouts = r.rolloutsTotal
+            rollbacks = r.rollbacksTotal
+        })
+        let totalCasHits = u64(casHits) + fsHits
+        let chunksStored = countCasChunks()
+        let body =
+            "# HELP lexkernel_cpu_busy_ticks Total kernel CPU busy ticks across cores\n" +
+            "# TYPE lexkernel_cpu_busy_ticks counter\n" +
+            "lexkernel_cpu_busy_ticks " + busyTicks.toStr() + "\n" +
+            "# HELP lexkernel_idle_wakeups_total Total tickless idle wakeups across cores\n" +
+            "# TYPE lexkernel_idle_wakeups_total counter\n" +
+            "lexkernel_idle_wakeups_total " + idleWakeups.toStr() + "\n" +
+            "# HELP lexkernel_ffdc_faults_total Total Ring-0 FFDC soft-trap fault records\n" +
+            "# TYPE lexkernel_ffdc_faults_total counter\n" +
+            "lexkernel_ffdc_faults_total " + ffdcSt.writeSeq.toStr() + "\n" +
+            "# HELP lexsysplex_raft_term Current Raft term\n" +
+            "# TYPE lexsysplex_raft_term gauge\n" +
+            "lexsysplex_raft_term " + rTerm.toStr() + "\n" +
+            "# HELP lexsysplex_raft_commit_index Latest Raft committed log index\n" +
+            "# TYPE lexsysplex_raft_commit_index counter\n" +
+            "lexsysplex_raft_commit_index " + rCommit.toStr() + "\n" +
+            "# HELP lexsysplex_cas_hits_total Total LexCAS and page-cache hits\n" +
+            "# TYPE lexsysplex_cas_hits_total counter\n" +
+            "lexsysplex_cas_hits_total " + totalCasHits.toStr() + "\n" +
+            "# HELP lexsysplex_cas_chunks_stored Number of 64 KiB LexCAS chunks stored locally\n" +
+            "# TYPE lexsysplex_cas_chunks_stored gauge\n" +
+            "lexsysplex_cas_chunks_stored " + chunksStored.toStr() + "\n" +
+            "# HELP lexsysplex_kexec_rollouts_total Total signed kexec_core upgrades applied\n" +
+            "# TYPE lexsysplex_kexec_rollouts_total counter\n" +
+            "lexsysplex_kexec_rollouts_total " + rollouts.toStr() + "\n" +
+            "# HELP lexsysplex_kexec_rollbacks_total Total automatic FFDC canary rollbacks\n" +
+            "# TYPE lexsysplex_kexec_rollbacks_total counter\n" +
+            "lexsysplex_kexec_rollbacks_total " + rollbacks.toStr() + "\n" +
+            "# HELP lexsysplex_wlm_gossip_peers Number of healthy WLM gossip peers\n" +
+            "# TYPE lexsysplex_wlm_gossip_peers gauge\n" +
+            "lexsysplex_wlm_gossip_peers " + alivePeers.toStr() + "\n"
+        httpReplyProm(&c, &body)
+        return 0
+    }
+
+    if method == "GET" && path == "/syslog" {
+        var evs: []str = []
+        rt.with(fn(r: mut &RuntimeState) {
+            for e in &r.syslogEvents { append(mut &evs, e.clone()) }
+        })
+        var js = "{\"count\":" + len(evs).toStr() + ",\"events\":["
+        for i in 0..len(evs) {
+            if i > 0 { js += "," }
+            js += "\"" + jsonEscape(&evs[i]) + "\""
+        }
+        js += "]}\n"
+        httpReply(&c, "200 OK", &js)
         return 0
     }
 
@@ -1229,7 +1732,10 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let h = path[14..len(path)].toStr()
         if !cas.isValidHash(&h) { httpReply(&c, "400 Bad Request", "{\"error\":\"bad hash\"}\n"); return 0 }
         match cas.readVerified(&cas.manifestPath("/mnt/var/lexcas", &h), &h) {
-            Ok(b) { httpReplyBytes(&c, &b) }
+            Ok(b) {
+                rt.with(fn(r: mut &RuntimeState) { r.casHits += 1 })
+                httpReplyBytes(&c, &b)
+            }
             Err(_) { httpReply(&c, "404 Not Found", "{\"error\":\"missing manifest\"}\n") }
         }
         return 0
@@ -1239,9 +1745,213 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let h = path[11..len(path)].toStr()
         if !cas.isValidHash(&h) { httpReply(&c, "400 Bad Request", "{\"error\":\"bad hash\"}\n"); return 0 }
         match cas.readVerified(&cas.chunkPath("/mnt/var/lexcas", &h), &h) {
-            Ok(b) { httpReplyBytes(&c, &b) }
+            Ok(b) {
+                rt.with(fn(r: mut &RuntimeState) { r.casHits += 1 })
+                httpReplyBytes(&c, &b)
+            }
             Err(_) { httpReply(&c, "404 Not Found", "{\"error\":\"missing chunk\"}\n") }
         }
+        return 0
+    }
+
+    if method == "POST" && path == "/kernel/apply" {
+        let ver = parseJsonField(&bodyStr, "version")
+        let mhash = parseJsonField(&bodyStr, "manifestHash")
+        let sigHex = parseJsonField(&bodyStr, "sigHex")
+        let srcIp = parseJsonField(&bodyStr, "sourceIp")
+        let prevVer = parseJsonField(&bodyStr, "prevVersion")
+        let prevHash = parseJsonField(&bodyStr, "prevManifestHash")
+        let prevSig = parseJsonField(&bodyStr, "prevSigHex")
+        let injectFault = parseJsonBool(&bodyStr, "injectFaultTest")
+        let bakeMs = parseJsonInt(&bodyStr, "bakeMs")
+        let res = applyKernelLocal(
+            &cfg, &rt, &ver, &mhash, &sigHex, &srcIp,
+            &prevVer, &prevHash, &prevSig, injectFault, bakeMs
+        )
+        let stStr = if res.statusCode == 403 {
+            "403 Forbidden"
+        } else if res.statusCode == 500 {
+            "500 Internal Server Error"
+        } else {
+            "200 OK"
+        }
+        httpReply(&c, stStr, &res.body)
+        return 0
+    }
+
+    if method == "POST" && path == "/kernel/rollout" {
+        let ver = parseJsonField(&bodyStr, "version")
+        let mhash = parseJsonField(&bodyStr, "manifestHash")
+        let sigHex = parseJsonField(&bodyStr, "sigHex")
+        var srcIp = parseJsonField(&bodyStr, "sourceIp")
+        if len(srcIp) == 0 { srcIp = cfg.ip.clone() }
+        let prevVer = parseJsonField(&bodyStr, "prevVersion")
+        let prevHash = parseJsonField(&bodyStr, "prevManifestHash")
+        let prevSig = parseJsonField(&bodyStr, "prevSigHex")
+        let injectFault = parseJsonBool(&bodyStr, "injectFaultTest")
+        let bakeMsR = parseJsonInt(&bodyStr, "bakeMs")
+        let bakeMs = if bakeMsR > 0 { bakeMsR } else { 50 }
+        let canaryR = parseJsonInt(&bodyStr, "canaryNode")
+        let canaryNode = if canaryR >= 0 && canaryR < len(cfg.peers) { canaryR } else { 1 }
+
+        // Pre-verify Ed25519 signature against pinned /run/secrets/operator_root.pub before Raft or fleet rollout
+        var peerAddrs: []str = []
+        if len(srcIp) > 0 && srcIp != cfg.ip { append(mut &peerAddrs, srcIp + ":" + cfg.httpPort.toStr()) }
+        let mresR = cas.materializeExec("/mnt/var/lexcas", &mhash, &peerAddrs)
+        if mresR.isErr() {
+            httpReply(&c, "500 Internal Server Error", &("{\"ok\":false,\"error\":\"" + jsonEscape(&mresR.unwrapErr()) + "\"}\n"))
+            return 0
+        }
+        let elfR = io.read(&mresR.unwrap().binPath)
+        if elfR.isErr() {
+            httpReply(&c, "500 Internal Server Error", "{\"ok\":false,\"error\":\"read kernel artifact failed\"}\n")
+            return 0
+        }
+        let elfStr = elfR.unwrap()
+        var pinnedPub: []byte = []
+        var curVer = ""
+        rt.with(fn(r: mut &RuntimeState) {
+            pinnedPub = cloneByteVec(&r.operatorRootPub)
+            curVer = if len(r.curKernelVer) > 0 { r.curKernelVer.clone() } else { readKernelRelease() }
+        })
+        if verifySignedElf(&pinnedPub, elfStr.bytes(), &sigHex).isErr() {
+            sendSyslogEvent(&cfg, 34, "SECURITY_SIG_REJECT", &curVer, " reason=\"SIGNATURE_INVALID\"",
+                            &("Fleet rollout rejected unsigned/tampered artifact manifest=" + mhash))
+            httpReply(&c, "403 Forbidden", &("{\"ok\":false,\"error\":\"SIGNATURE_INVALID\",\"version\":\"" + curVer + "\"}\n"))
+            return 0
+        }
+
+        // Record kernel_releases entry in 2-of-3 Raft (CAT_RELEASES)
+        let relSigPrefix = if len(sigHex) >= 16 { sigHex[0..16].toStr() } else { sigHex.clone() }
+        let opsStart = [
+            raft.CatalogOp{treeKind: raft.CAT_RELEASES, isDel: false, key: ver.clone(),
+                           val: "hash=" + mhash + ",sig=" + relSigPrefix + ",status=ROLLING_OUT,canary=" + canaryNode.toStr()}
+        ]
+        let task.Handoff{promise: p0, future: f0} = task.promise[Result[u64, str]]()
+        postCmd(&mbox, RaftCmd.Propose{ops: opsStart, done: p0})
+        var rIdx: u64 = 0
+        match f0.waitFor(3000) {
+            Ok(r) {
+                match r {
+                    Ok(idx) { rIdx = idx }
+                    Err(e) { httpReply(&c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + jsonEscape(&e) + "\"}\n")); return 0 }
+                }
+            }
+            Err(_) { httpReply(&c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n"); return 0 }
+        }
+
+        let applyPayload = "{\"version\":\"" + ver + "\",\"manifestHash\":\"" + mhash + "\",\"sigHex\":\"" + sigHex +
+                           "\",\"sourceIp\":\"" + srcIp + "\",\"prevVersion\":\"" + prevVer +
+                           "\",\"prevManifestHash\":\"" + prevHash + "\",\"prevSigHex\":\"" + prevSig +
+                           "\",\"injectFaultTest\":" + (if injectFault { "true" } else { "false" }) +
+                           ",\"bakeMs\":" + bakeMs.toStr() + "}"
+
+        // Step 1: Roll out Canary Node first
+        var canaryBody = ""
+        var canaryCode = 200
+        if canaryNode == cfg.nodeId {
+            let aRes = applyKernelLocal(
+                &cfg, &rt, &ver, &mhash, &sigHex, &srcIp,
+                &prevVer, &prevHash, &prevSig, injectFault, bakeMs
+            )
+            canaryCode = aRes.statusCode
+            canaryBody = aRes.body
+        } else {
+            let cAddr = cfg.peers[canaryNode].ip + ":" + cfg.httpPort.toStr()
+            let cReq = "POST /kernel/apply HTTP/1.1\r\nHost: " + cAddr + "\r\nContent-Length: " +
+                       len(applyPayload).toStr() + "\r\nConnection: close\r\n\r\n" + applyPayload
+            let cR = httpCallFor(&cAddr, &cReq, 10000)
+            if cR.isErr() {
+                httpReply(&c, "502 Bad Gateway", &("{\"ok\":false,\"error\":\"canary apply failed: " + jsonEscape(&cR.unwrapErr()) + "\"}\n"))
+                return 0
+            }
+            let cRaw = cR.unwrap()
+            canaryBody = httpBody(&cRaw)
+            if strings.indexOf(&cRaw, "403 Forbidden", 0) >= 0 { canaryCode = 403 }
+        }
+
+        if canaryCode == 403 || strings.indexOf(&canaryBody, "\"rolledBack\":true", 0) >= 0 ||
+           strings.indexOf(&canaryBody, "\"ok\":true", 0) < 0 {
+            if canaryNode != cfg.nodeId {
+                rt.with(fn(r: mut &RuntimeState) { r.rollbacksTotal += 1 })
+            }
+            let opsRb = [
+                raft.CatalogOp{treeKind: raft.CAT_RELEASES, isDel: false, key: ver.clone(),
+                               val: "hash=" + mhash + ",sig=" + relSigPrefix + ",status=ROLLED_BACK,canary=" + canaryNode.toStr()}
+            ]
+            let task.Handoff{promise: pRb, future: fRb} = task.promise[Result[u64, str]]()
+            postCmd(&mbox, RaftCmd.Propose{ops: opsRb, done: pRb})
+            let _frb = fRb.waitFor(2000)
+
+            let rbUs = parseJsonInt(&canaryBody, "rollbackUs")
+            let ffdcDelta = parseJsonInt(&canaryBody, "ffdcDelta")
+            let cVer = parseJsonField(&canaryBody, "version")
+            httpReply(&c, "200 OK", &("{\"ok\":false,\"status\":\"ROLLED_BACK\",\"rolledBack\":true,\"canaryNode\":" +
+                                      canaryNode.toStr() + ",\"canaryVersion\":\"" + cVer + "\",\"rollbackUs\":" +
+                                      rbUs.toStr() + ",\"ffdcDelta\":" + ffdcDelta.toStr() +
+                                      ",\"abortedNodes\":true,\"raftIndex\":" + rIdx.toStr() + "}\n"))
+            return 0
+        }
+
+        let canaryKexecUs = parseJsonInt(&canaryBody, "kexecUs")
+
+        // Step 2: Canary passed bake + FFDC check; roll sequentially to remaining nodes (self last)
+        let cleanPayload = "{\"version\":\"" + ver + "\",\"manifestHash\":\"" + mhash + "\",\"sigHex\":\"" + sigHex +
+                           "\",\"sourceIp\":\"" + srcIp + "\",\"prevVersion\":\"" + prevVer +
+                           "\",\"prevManifestHash\":\"" + prevHash + "\",\"prevSigHex\":\"" + prevSig +
+                           "\",\"injectFaultTest\":false,\"bakeMs\":10}"
+        var order: []int = []
+        for p in &cfg.peers {
+            if p.id != canaryNode && p.id != cfg.nodeId { append(mut &order, p.id) }
+        }
+        if cfg.nodeId != canaryNode { append(mut &order, cfg.nodeId) }
+
+        for nid in order {
+            if nid == cfg.nodeId {
+                let sRes = applyKernelLocal(
+                    &cfg, &rt, &ver, &mhash, &sigHex, &srcIp,
+                    &prevVer, &prevHash, &prevSig, false, 10
+                )
+                if sRes.statusCode != 200 || strings.indexOf(&sRes.body, "\"ok\":true", 0) < 0 {
+                    httpReply(&c, "500 Internal Server Error", &sRes.body)
+                    return 0
+                }
+            } else {
+                let nAddr = cfg.peers[nid].ip + ":" + cfg.httpPort.toStr()
+                let nReq = "POST /kernel/apply HTTP/1.1\r\nHost: " + nAddr + "\r\nContent-Length: " +
+                           len(cleanPayload).toStr() + "\r\nConnection: close\r\n\r\n" + cleanPayload
+                let nR = httpCallFor(&nAddr, &nReq, 10000)
+                if nR.isErr() {
+                    httpReply(&c, "502 Bad Gateway", &("{\"ok\":false,\"error\":\"peer " + nid.toStr() + " apply failed\"}\n"))
+                    return 0
+                }
+                let nB = httpBody(&nR.unwrap())
+                if strings.indexOf(&nB, "\"ok\":true", 0) < 0 {
+                    httpReply(&c, "500 Internal Server Error", &nB)
+                    return 0
+                }
+            }
+        }
+
+        if cfg.nodeId == canaryNode {
+            // already updated above
+        } else {
+            // Ensure controller rollout metric reflects fleet rollout if self wasn't counted twice
+        }
+        let opsDone = [
+            raft.CatalogOp{treeKind: raft.CAT_RELEASES, isDel: false, key: ver.clone(),
+                           val: "hash=" + mhash + ",sig=" + relSigPrefix + ",status=ACTIVE,canary=" + canaryNode.toStr()}
+        ]
+        let task.Handoff{promise: pD, future: fD} = task.promise[Result[u64, str]]()
+        postCmd(&mbox, RaftCmd.Propose{ops: opsDone, done: pD})
+        match fD.waitFor(2000) {
+            Ok(r) { match r { Ok(idx) { rIdx = idx } Err(_) {} } }
+            Err(_) {}
+        }
+
+        httpReply(&c, "200 OK", &("{\"ok\":true,\"status\":\"ROLLED_OUT\",\"version\":\"" + ver +
+                                  "\",\"canaryNode\":" + canaryNode.toStr() + ",\"canaryKexecUs\":" +
+                                  canaryKexecUs.toStr() + ",\"raftIndex\":" + rIdx.toStr() + "}\n"))
         return 0
     }
 
@@ -2822,6 +3532,381 @@ fn runProbe48(cfg: &SysplexConf): int {
     return 0
 }
 
+// ---- Gate 50 Live 3-VM Probe Client (--probe50)
+
+type LoadStats = record {
+    stop: bool
+    reqOk: int
+    reqErr: int
+    firstPid: int
+    lastPid: int
+    pidChanges: int
+    lastErr: str
+}
+
+type LoadTaskArg = record {
+    vipAddr: str
+    stats: task.Shared[LoadStats]
+}
+
+fn vipReadExact(c: &net.Conn, buf: mut &[byte], n: int): bool {
+    var got = 0
+    while got < n {
+        match c.readFor(mut &buf[got..n], 2000) {
+            Ok(r) {
+                if r <= 0 { return false }
+                got += r
+            }
+            Err(_) { return false }
+        }
+    }
+    return true
+}
+
+fn vipRpcCall(c: &net.Conn, op: int, payload: &[byte], outBuf: mut &[byte]): int {
+    var hdr = array(8, byte(0))
+    binary.setU32BE(mut &hdr, 0, op)
+    binary.setU32BE(mut &hdr, 4, len(payload))
+    if c.write(&hdr).isErr() { return -1 }
+    if len(payload) > 0 && c.write(payload).isErr() { return -1 }
+    var rhdr = array(8, byte(0))
+    if !vipReadExact(c, mut &rhdr, 8) { return -1 }
+    let status = binary.readU32BE(&rhdr, 0)
+    let rlen = binary.readU32BE(&rhdr, 4)
+    if rlen > len(outBuf) { return -1 }
+    if rlen > 0 && !vipReadExact(c, mut &outBuf[0..rlen], rlen) { return -1 }
+    if status != 0 { return -1 }
+    return rlen
+}
+
+fn persistentVipLoadLoop(arg: LoadTaskArg): int {
+    let LoadTaskArg{vipAddr: vipAddr, stats: stats} = move(arg)
+    let cR = net.connectFor(&vipAddr, 3000)
+    if cR.isErr() {
+        let e = cR.unwrapErr().toStr()
+        stats.with(fn(s: mut &LoadStats) { s.reqErr += 1; s.lastErr = "connect: " + e })
+        return 1
+    }
+    let c = cR.unwrap()
+    let _nd = c.setNoDelay(true)
+    var echoReq = array(64, byte(0x5a))
+    for k in 0..64 { echoReq[k] = byte((k * 13 + 7) & 0xff) }
+    var rbuf = array(512, byte(0))
+    while true {
+        var doStop = false
+        stats.with(fn(s: mut &LoadStats) { doStop = s.stop })
+        if doStop { break }
+
+        let n1 = vipRpcCall(&c, 1, &echoReq, mut &rbuf)
+        if n1 != 64 {
+            stats.with(fn(s: mut &LoadStats) { s.reqErr += 1; s.lastErr = "echo op=1 failed" })
+            break
+        }
+        var matchOk = true
+        for k in 0..64 {
+            if rbuf[k] != echoReq[k] { matchOk = false; break }
+        }
+        if !matchOk {
+            stats.with(fn(s: mut &LoadStats) { s.reqErr += 1; s.lastErr = "echo mismatch" })
+            break
+        }
+
+        let n2 = vipRpcCall(&c, 2, &[], mut &rbuf)
+        if n2 <= 0 {
+            stats.with(fn(s: mut &LoadStats) { s.reqErr += 1; s.lastErr = "info op=2 failed" })
+            break
+        }
+        let infoStr = strFromBytes(&rbuf[0..n2])
+        let pIdx = strings.indexOf(&infoStr, "pid=", 0)
+        var pidVal = -1
+        if pIdx >= 0 {
+            var q = pIdx + 4
+            var v = 0
+            while q < len(infoStr) && infoStr[q] >= byte('0') && infoStr[q] <= byte('9') {
+                v = v * 10 + (int(infoStr[q]) - int('0'))
+                q += 1
+            }
+            pidVal = v
+        }
+        stats.with(fn(s: mut &LoadStats) {
+            s.reqOk += 1
+            if pidVal > 0 {
+                if s.firstPid <= 0 { s.firstPid = pidVal }
+                else if pidVal != s.lastPid && s.lastPid > 0 { s.pidChanges += 1 }
+                s.lastPid = pidVal
+            }
+        })
+        let _sl = task.sleep(5)
+    }
+    return 0
+}
+
+fn runProbe50(cfg: &SysplexConf): int {
+    println("[gate50_probe] waiting for 3-VM Raft leader & gossip convergence...")
+    var leaderId = -1
+    var term = 0
+    for _ in 0..80 {
+        var agreed = true
+        var firstLid = -1
+        var firstTerm = 0
+        for p in &cfg.peers {
+            let addr = p.ip + ":" + cfg.httpPort.toStr()
+            match httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+                Ok(r) {
+                    let b = httpBody(&r)
+                    let lid = parseJsonInt(&b, "leaderId")
+                    let tm = parseJsonInt(&b, "term")
+                    let gc = parseJsonInt(&b, "gossipCount")
+                    if lid < 0 || tm < 1 || gc < 3 { agreed = false; break }
+                    if firstLid < 0 { firstLid = lid; firstTerm = tm }
+                    if lid != firstLid { agreed = false; break }
+                }
+                Err(_) { agreed = false; break }
+            }
+        }
+        if agreed && firstLid >= 0 { leaderId = firstLid; term = firstTerm; break }
+        let _sl = task.sleep(50)
+    }
+    if leaderId < 0 { eprintln("[gate50_probe] FAIL: no leader"); return 1 }
+
+    let relTxt = io.read("/etc/gate50_release.txt").unwrapOr("")
+    var expEcho = ""; var expV2 = ""; var v2Sig = ""; var expBad = ""; var badSig = ""
+    for rawLine in io.splitLines(&relTxt) {
+        let line = strings.trim(&rawLine)
+        let eq = strings.indexOf(&line, "=", 0)
+        if eq <= 0 { continue }
+        let k = strings.trim(&line[0..eq])
+        let v = strings.trim(&line[eq + 1..len(line)])
+        if k == "echo_hash" { expEcho = v.clone() }
+        else if k == "v2_hash" { expV2 = v.clone() }
+        else if k == "v2_sig" { v2Sig = v.clone() }
+        else if k == "bad_hash" { expBad = v.clone() }
+        else if k == "bad_sig" { badSig = v.clone() }
+    }
+
+    let echoHash = cas.packBinary("/mnt/var/lexcas", "/bin/sysplex_echo_svc", "sysplex_echo_svc.elf").unwrapOr("")
+    let v2Hash = cas.packBinary("/mnt/var/lexcas", "/boot/kernel_v2.elf", "kernel_v2.elf").unwrapOr("")
+    let badHash = cas.packBinary("/mnt/var/lexcas", "/boot/kernel_bad.elf", "kernel_bad.elf").unwrapOr("")
+    if echoHash != expEcho || v2Hash != expV2 || badHash != expBad {
+        eprintln("[gate50_probe] FAIL manifest hash mismatch echo=" + echoHash + " v2=" + v2Hash + " bad=" + badHash)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n0Addr = n0Ip + ":" + cfg.httpPort.toStr()
+    let n1Addr = cfg.peers[1].ip + ":" + cfg.httpPort.toStr()
+    let n2Addr = cfg.peers[2].ip + ":" + cfg.httpPort.toStr()
+
+    // Deploy sysplex_echo_svc (100.64.0.10:8080) onto Node 1
+    let depBody = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + echoHash + "\",\"sourceIp\":\"" + n0Ip +
+                  "\",\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080," +
+                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1}"
+    let depR = httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr +
+               "\r\nContent-Length: " + len(depBody).toStr() + "\r\nConnection: close\r\n\r\n" + depBody), 5000)
+    if depR.isErr() {
+        eprintln("[gate50_probe] FAIL deploy echo-svc onto Node 1"); return 1
+    }
+    let depStr = depR.unwrap()
+    if strings.indexOf(&depStr, "\"ok\":true", 0) < 0 {
+        eprintln("[gate50_probe] FAIL deploy echo-svc onto Node 1: " + depStr); return 1
+    }
+    let svcPid = parseJsonInt(&depStr, "pid")
+    println("[gate50_probe] echo-svc deployed on Node 1 pid=" + svcPid.toStr() + " term=" + term.toStr())
+
+    let loadStats = task.shared(LoadStats{
+        stop: false, reqOk: 0, reqErr: 0, firstPid: -1, lastPid: -1, pidChanges: 0, lastErr: ""
+    })
+
+    var stepFailed = false
+    var v2CanaryUs = -1
+    var rbUs = -1
+    var ffdcDelta = 0
+    var metricsN1 = ""
+    var syslogJs = ""
+
+    task.scope(fn(s: mut &task.Scope) {
+        s.spawn(persistentVipLoadLoop, LoadTaskArg{vipAddr: "100.64.0.10:8080", stats: loadStats.share()})
+
+        // Wait for initial persistent load requests to confirm socket is active
+        for _ in 0..40 {
+            var okNow = 0
+            loadStats.with(fn(st: mut &LoadStats) { okNow = st.reqOk })
+            if okNow >= 3 { break }
+            let _sl = task.sleep(10)
+        }
+
+        // Step 1: Tampered Signature Rejection (on Node 1 so SECURITY_SIG_REJECT crosses wire to 10.42.0.11:5140)
+        let badFirst = if v2Sig[0] == byte('0') { "1" } else { "0" }
+        let tamperedSig = badFirst + v2Sig[1..len(v2Sig)].toStr()
+        let tampBody = "{\"version\":\"0.2.0-sysplex-v2\",\"manifestHash\":\"" + v2Hash + "\",\"sigHex\":\"" +
+                       tamperedSig + "\",\"sourceIp\":\"" + n0Ip + "\",\"injectFaultTest\":false}"
+        let tampReq = "POST /kernel/apply HTTP/1.1\r\nHost: " + n1Addr + "\r\nContent-Length: " +
+                      len(tampBody).toStr() + "\r\nConnection: close\r\n\r\n" + tampBody
+        let tampR = httpCallFor(&n1Addr, &tampReq, 8000)
+        if tampR.isErr() {
+            eprintln("[gate50_probe] FAIL Step 1 tampered request error: " + tampR.unwrapErr())
+            stepFailed = true
+        } else {
+            let tr = tampR.unwrap()
+            if strings.indexOf(&tr, "403 Forbidden", 0) < 0 || strings.indexOf(&tr, "SIGNATURE_INVALID", 0) < 0 {
+                eprintln("[gate50_probe] FAIL Step 1 expected 403 SIGNATURE_INVALID, got: " + tr)
+                stepFailed = true
+            }
+        }
+        for p in &cfg.peers {
+            let pAddr = p.ip + ":" + cfg.httpPort.toStr()
+            let stStr = httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+            let kv = parseJsonField(&stStr, "kernelVersion")
+            if kv != "0.1.0-shared-nothing" {
+                eprintln("[gate50_probe] FAIL Step 1 node " + p.id.toStr() + " kernelVersion=" + kv)
+                stepFailed = true
+            }
+        }
+        if !stepFailed {
+            println("GATE50_STEP1_TAMPER_REJECT_PASS")
+            let _fl1 = io.flushStdout()
+        }
+
+        // Step 2: Signed Fleet Canary Hot-Swap (v1 -> v2) Under Live Persistent Load
+        if !stepFailed {
+            let v2Body = "{\"version\":\"0.2.0-sysplex-v2\",\"manifestHash\":\"" + v2Hash + "\",\"sigHex\":\"" +
+                         v2Sig + "\",\"sourceIp\":\"" + n0Ip + "\",\"canaryNode\":1,\"bakeMs\":60,\"injectFaultTest\":false}"
+            let v2Req = "POST /kernel/rollout HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                        len(v2Body).toStr() + "\r\nConnection: close\r\n\r\n" + v2Body
+            let v2R = httpCallFor(&leaderAddr, &v2Req, 15000)
+            if v2R.isErr() {
+                eprintln("[gate50_probe] FAIL Step 2 rollout err: " + v2R.unwrapErr())
+                stepFailed = true
+            } else {
+                let r2 = v2R.unwrap()
+                if strings.indexOf(&r2, "\"status\":\"ROLLED_OUT\"", 0) < 0 {
+                    eprintln("[gate50_probe] FAIL Step 2 rollout resp: " + r2)
+                    stepFailed = true
+                } else {
+                    v2CanaryUs = parseJsonInt(&r2, "canaryKexecUs")
+                }
+            }
+            for p in &cfg.peers {
+                let pAddr = p.ip + ":" + cfg.httpPort.toStr()
+                let stStr = httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+                let kv = parseJsonField(&stStr, "kernelVersion")
+                if kv != "0.2.0-sysplex-v2" {
+                    eprintln("[gate50_probe] FAIL Step 2 node " + p.id.toStr() + " expected 0.2.0-sysplex-v2, got=" + kv)
+                    stepFailed = true
+                }
+            }
+            if !stepFailed {
+                println("GATE50_STEP2_CANARY_V2_PASS canary_kexec_us=" + v2CanaryUs.toStr())
+                let _fl2 = io.flushStdout()
+            }
+        }
+
+        // Step 3: Automatic FFDC Canary Rollback (kernel_bad.elf -> v2)
+        if !stepFailed {
+            let badBody = "{\"version\":\"0.2.1-sysplex-bad\",\"manifestHash\":\"" + badHash + "\",\"sigHex\":\"" +
+                          badSig + "\",\"sourceIp\":\"" + n0Ip + "\",\"prevVersion\":\"0.2.0-sysplex-v2\"," +
+                          "\"prevManifestHash\":\"" + v2Hash + "\",\"prevSigHex\":\"" + v2Sig + "\"," +
+                          "\"canaryNode\":1,\"bakeMs\":60,\"injectFaultTest\":true}"
+            let badReq = "POST /kernel/rollout HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                         len(badBody).toStr() + "\r\nConnection: close\r\n\r\n" + badBody
+            let badR = httpCallFor(&leaderAddr, &badReq, 15000)
+            if badR.isErr() {
+                eprintln("[gate50_probe] FAIL Step 3 rollback err: " + badR.unwrapErr())
+                stepFailed = true
+            } else {
+                let r3 = badR.unwrap()
+                if strings.indexOf(&r3, "\"status\":\"ROLLED_BACK\"", 0) < 0 ||
+                   strings.indexOf(&r3, "\"rolledBack\":true", 0) < 0 {
+                    eprintln("[gate50_probe] FAIL Step 3 expected ROLLED_BACK, got: " + r3)
+                    stepFailed = true
+                } else {
+                    rbUs = parseJsonInt(&r3, "rollbackUs")
+                    ffdcDelta = parseJsonInt(&r3, "ffdcDelta")
+                    if rbUs < 0 || ffdcDelta < 1 {
+                        eprintln("[gate50_probe] FAIL Step 3 bad metrics rbUs=" + rbUs.toStr() + " ffdcDelta=" + ffdcDelta.toStr())
+                        stepFailed = true
+                    }
+                }
+            }
+            for p in &cfg.peers {
+                let pAddr = p.ip + ":" + cfg.httpPort.toStr()
+                let stStr = httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+                let kv = parseJsonField(&stStr, "kernelVersion")
+                if kv != "0.2.0-sysplex-v2" {
+                    eprintln("[gate50_probe] FAIL Step 3 node " + p.id.toStr() + " expected 0.2.0-sysplex-v2, got=" + kv)
+                    stepFailed = true
+                }
+            }
+            if !stepFailed {
+                println("GATE50_STEP3_FFDC_ROLLBACK_PASS rollback_us=" + rbUs.toStr() + " ffdc_delta=" + ffdcDelta.toStr())
+                let _fl3 = io.flushStdout()
+            }
+        }
+
+        // Stop persistent load loop and allow clean join
+        loadStats.with(fn(st: mut &LoadStats) { st.stop = true })
+    })
+
+    var finalOk = 0; var finalErr = 0; var fPid = 0; var pidChg = 0; var lErr = ""
+    loadStats.with(fn(st: mut &LoadStats) {
+        finalOk = st.reqOk; finalErr = st.reqErr
+        fPid = st.firstPid; pidChg = st.pidChanges; lErr = st.lastErr.clone()
+    })
+    if stepFailed { return 1 }
+    if finalOk < 10 || finalErr != 0 || pidChg != 0 || fPid != svcPid {
+        eprintln("[gate50_probe] FAIL persistent load check ok=" + finalOk.toStr() + " err=" + finalErr.toStr() +
+                  " pidChg=" + pidChg.toStr() + " firstPid=" + fPid.toStr() + " svcPid=" + svcPid.toStr() + " lastErr=" + lErr)
+        return 1
+    }
+
+    // Step 4: Fetch Prometheus /metrics from Node 1 and Syslog from Node 0
+    let mR1 = httpCallFor(&n1Addr, "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+    if mR1.isErr() { eprintln("[gate50_probe] FAIL GET /metrics Node 1"); return 1 }
+    metricsN1 = httpBody(&mR1.unwrap())
+    for mName in [
+        "lexkernel_cpu_busy_ticks",
+        "lexkernel_idle_wakeups_total",
+        "lexkernel_ffdc_faults_total",
+        "lexsysplex_raft_term",
+        "lexsysplex_raft_commit_index",
+        "lexsysplex_cas_hits_total",
+        "lexsysplex_cas_chunks_stored",
+        "lexsysplex_kexec_rollouts_total",
+        "lexsysplex_kexec_rollbacks_total",
+        "lexsysplex_wlm_gossip_peers"
+    ] {
+        if strings.indexOf(&metricsN1, mName, 0) < 0 || strings.indexOf(&metricsN1, &("# HELP " + mName), 0) < 0 {
+            eprintln("[gate50_probe] FAIL /metrics missing " + mName + "\n" + metricsN1)
+            return 1
+        }
+    }
+    println("GATE50_METRICS_BEGIN\n" + metricsN1 + "GATE50_METRICS_END")
+    let _flm = io.flushStdout()
+
+    let _slWait = task.sleep(40)
+    let sR = httpCallFor(&n0Addr, "GET /syslog HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+    if sR.isErr() { eprintln("[gate50_probe] FAIL GET /syslog Node 0"); return 1 }
+    syslogJs = httpBody(&sR.unwrap())
+    for sigEv in ["SECURITY_SIG_REJECT", "KEXEC_UPGRADE_OK", "KEXEC_CANARY_ROLLBACK"] {
+        if strings.indexOf(&syslogJs, sigEv, 0) < 0 {
+            eprintln("[gate50_probe] FAIL /syslog missing " + sigEv + "\n" + syslogJs)
+            return 1
+        }
+    }
+    println("GATE50_PROBE_PASS req_ok=" + finalOk.toStr() + " req_err=" + finalErr.toStr() +
+            " svc_pid=" + svcPid.toStr() + " pid_changes=" + pidChg.toStr() +
+            " canary_kexec_us=" + v2CanaryUs.toStr() + " rollback_us=" + rbUs.toStr() +
+            " ffdc_delta=" + ffdcDelta.toStr())
+    let _flp = io.flushStdout()
+
+    for pid in [1, 2, 0] {
+        let addr = cfg.peers[pid].ip + ":" + cfg.httpPort.toStr()
+        let _sd = httpCall(&addr, "POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    return 0
+}
+
 // ---- Main Entrypoint
 
 fn main() {
@@ -2835,7 +3920,10 @@ fn main() {
     var probeMode = false
     var probe48Mode = false
     var probe49Mode = false
+    var probe50Mode = false
     var keygenDir = ""
+    var signSeed = ""
+    var signElf = ""
     var i = 0
     while i < len(rawArgs) {
         let a = &rawArgs[i]
@@ -2851,9 +3939,16 @@ fn main() {
         } else if a == "--probe49" {
             probe49Mode = true
             i += 1
+        } else if a == "--probe50" {
+            probe50Mode = true
+            i += 1
         } else if a == "--keygen" && i + 1 < len(rawArgs) {
             keygenDir = rawArgs[i + 1].clone()
             i += 2
+        } else if a == "--sign" && i + 2 < len(rawArgs) {
+            signSeed = rawArgs[i + 1].clone()
+            signElf = rawArgs[i + 2].clone()
+            i += 3
         } else {
             i += 1
         }
@@ -2861,6 +3956,11 @@ fn main() {
     if len(keygenDir) > 0 {
         let krc = runKeygen(&keygenDir)
         if krc != 0 { os.quit(krc) }
+        return
+    }
+    if len(signSeed) > 0 {
+        let src = runSign(&signSeed, &signElf)
+        if src != 0 { os.quit(src) }
         return
     }
 
@@ -2880,6 +3980,11 @@ fn main() {
     }
     if probe49Mode {
         let rc = runProbe49(&cfg)
+        if rc != 0 { os.quit(rc) }
+        return
+    }
+    if probe50Mode {
+        let rc = runProbe50(&cfg)
         if rc != 0 { os.quit(rc) }
         return
     }
@@ -2916,12 +4021,20 @@ fn main() {
         gossipCount: 0, peers: pgList, myRole: 0, myTerm: 0, myLeaderId: -1, myCommitIdx: 0, stop: false
     })
     let stopFlag = task.shared(StopBox{stop: false})
+    let initRel = readKernelRelease()
     let rt = task.shared(RuntimeState{
         svcPid: i32(0), satPid: i32(0), vipRoutes: [], vipSvcNames: newFastMap(),
         managed: [], clusterLease: emptyClusterLease(), witnessCount: 0,
-        lastWitnessDigest: "", fencedCount: 0, vipPool: []
+        lastWitnessDigest: "", fencedCount: 0, vipPool: [],
+        operatorRootPub: cloneBytes(&cfg.operatorRootPub),
+        curKernelVer: initRel.clone(), curManifestHash: "", curSigHex: "",
+        prevKernelVer: "", prevManifestHash: "", prevSigHex: "",
+        rolloutsTotal: 0, rollbacksTotal: 0, casHits: 0, syslogEvents: []
     })
 
+    let rootPubHex = toHex(&cfg.operatorRootPub)
+    let pubPreview = if len(rootPubHex) >= 16 { rootPubHex[0..16].toStr() } else { rootPubHex.clone() }
+    println("[lexplex node " + cfg.nodeId.toStr() + "] pinned /run/secrets/operator_root.pub (" + pubPreview + "...) in memory")
     println("[lexplex node " + cfg.nodeId.toStr() + "] starting on " + cfg.ip + " raft=" + cfg.raftPort.toStr() + " gossip=" + cfg.gossipPort.toStr() + " http=" + cfg.httpPort.toStr())
 
     task.scope(fn(s: mut &task.Scope) {
@@ -2968,6 +4081,11 @@ fn main() {
         s.spawn(ingressListenTask, IngressListenArg{
             port: cfg.httpPort + 1, gossip: gossip.share(), stopFlag: stopFlag.share(), rt: rt.share()
         })
+        if cfg.nodeId == 0 {
+            s.spawn(syslogCollectorTask, SyslogArg{
+                port: 5140, rt: rt.share(), stopFlag: stopFlag.share()
+            })
+        }
 
         // Wait until shutdown requested
         while !isStopping(&stopFlag) {

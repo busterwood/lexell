@@ -72,6 +72,7 @@ class L2VirtualSwitch:
         self.lexwire_max_tcp_payload = 0
         self.lexwire_stale_nacks = 0
         self.dropped_partition = 0
+        self.syslog_udp_5140: list[str] = []
 
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -116,6 +117,14 @@ class L2VirtualSwitch:
                 elif proto == 17:
                     if sport == 9441 or dport == 9441:
                         self.gossip_udp_9441 += 1
+                    elif (sport == 5140 or dport == 5140) and len(frame) >= 14 + ihl + 8:
+                        ip_tot = struct.unpack_from(">H", frame, 16)[0]
+                        u_off = 14 + ihl + 8
+                        u_end = min(len(frame), 14 + ip_tot)
+                        if u_end > u_off:
+                            msg = frame[u_off:u_end].decode("utf-8", errors="replace")
+                            with self._lock:
+                                self.syslog_udp_5140.append(msg)
                     elif sport == 9445 and dport == 9445 and len(frame) >= 14 + ihl + 8 + 16:
                         self.lexwire_udp_9445 += 1
                         lw_off = 14 + ihl + 8
@@ -318,6 +327,8 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
                 e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
                 for arcname, real_path in sorted(host_libs.items()):
@@ -578,6 +589,8 @@ def test_gate48_lexcas_lexwire_vip(tmpdir: Path, kbuild: Path) -> None:
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/gate48", b"1\n", 0o644)
                 e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
                 e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
@@ -843,6 +856,8 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/gate49", b"1\n", 0o644)
                 e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
                 e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
@@ -1021,6 +1036,338 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
     )
 
 
+def build_sysplex_hotswap_kernel(out_dir: Path, version_str: str, label: str) -> Path:
+    src_dir = out_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    for src in (e2e.KERNEL_POC / "kernel").glob("*.lxl"):
+        shutil.copy2(src, src_dir / src.name)
+
+    v1_banner = '"0.1.0-shared-nothing"'
+    for fname in ("sched.lxl", "procfs.lxl"):
+        fpath = src_dir / fname
+        txt = fpath.read_text()
+        if v1_banner not in txt and fname == "sched.lxl":
+            raise RuntimeError(f"Expected {v1_banner} in kernel/{fname}")
+        if fname == "sched.lxl":
+            fpath.write_text(txt.replace(v1_banner, f'"{version_str}"'))
+        else:
+            fpath.write_text(txt.replace("version=0.1.0-shared-nothing", f"version={version_str}"))
+
+    obj_path = out_dir / f"lexell_{label}.o"
+    e2e.run_checked(
+        [str(e2e.LXLC), str(src_dir / "boot.lxl"), "--kernel", "--emit-obj", "-O", "-L", str(e2e.KERNEL_POC / "lib"), "-o", str(obj_path)],
+        env={"LXL_LIB": str(e2e.LXL_LIB)},
+    )
+
+    hs_o = out_dir / "hotswap_v2.o"
+    trap_o = out_dir / "trap.o"
+    e2e.run_checked([e2e.CC, "-m64", "-c", str(e2e.KERNEL_POC / "boot" / "hotswap_v2.S"), "-o", str(hs_o)])
+    e2e.run_checked([e2e.CC, "-m64", "-c", str(e2e.KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
+
+    elf_path = out_dir / f"kernel_{label}.elf"
+    e2e.run_checked([
+        e2e.LD, "-m", "elf_x86_64", "-nostdlib", "-static", "--no-undefined",
+        "-z", "max-page-size=0x1000", "-T", str(e2e.KERNEL_POC / "boot" / "kernel_v2.ld"),
+        str(hs_o), str(trap_o), str(obj_path), "-o", str(elf_path),
+    ])
+
+    disasm = e2e.run_checked([e2e.OBJDUMP, "-d", "-Mintel", str(elf_path)]).stdout
+    if re.search(r"\t(.*[ \t])?lock\b", disasm, re.IGNORECASE):
+        raise RuntimeError(f"Unexpected LOCK instruction found in {elf_path.name}")
+    if re.search(r"\b[xyz]mm[0-9]+\b", disasm, re.IGNORECASE):
+        raise RuntimeError(f"Unexpected XMM/YMM/ZMM instruction found in {elf_path.name}")
+    print(f"  [Gate 50 {label}] VERIFIED: {elf_path.name} ({elf_path.stat().st_size} B) version={version_str!r}, 0 LOCK, 0 XMM/YMM/ZMM")
+    return elf_path
+
+
+def verify_zero_secrets_on_ext4(img_path: Path, node_idx: int) -> None:
+    root_ls = e2e.run_checked(["debugfs", "-R", "ls -l /", str(img_path)]).stdout
+    if "run" in root_ls.split() or "secrets" in root_ls or "operator_root" in root_ls or "node_seed" in root_ls:
+        raise RuntimeError(f"Gate 50 node{node_idx} ext4 / contains unexpected secret entry:\n{root_ls}")
+    etc_ls = e2e.run_checked(["debugfs", "-R", "ls -l /etc", str(img_path)]).stdout
+    if "secret" in etc_ls or "operator_root" in etc_ls or "seed" in etc_ls:
+        raise RuntimeError(f"Gate 50 node{node_idx} ext4 /etc contains secret file:\n{etc_ls}")
+    conf_txt = e2e.run_checked(["debugfs", "-R", "cat /etc/sysplex.conf", str(img_path)]).stdout
+    if "node_seed=" in conf_txt or "operator_root" in conf_txt:
+        raise RuntimeError(f"Gate 50 node{node_idx} ext4 /etc/sysplex.conf leaked private seed:\n{conf_txt}")
+
+
+def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 50] Booting 3-VM live KVM cluster for Signed Canary kexec_core + FFDC Rollback + /metrics + RFC 5424 Syslog...")
+    g50_dir = tmpdir / "gate50_sysplex"
+    g50_dir.mkdir(parents=True, exist_ok=True)
+
+    lxl_watch = [
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        e2e.KERNEL_POC / "user" / "lexcas.lxl",
+        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
+        e2e.LXLC,
+    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
+    lexplex_bin = e2e._compile_cached_lxl_bin(
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        "lexplex",
+        g50_dir / "lexplex",
+        lxl_watch,
+    )
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
+
+    init_elf = g50_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+    svc_elf = g50_dir / "sysplex_echo_svc.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "sysplex_echo_svc.c"),
+        "-o", str(svc_elf),
+    ])
+
+    v2_elf = build_sysplex_hotswap_kernel(g50_dir / "build_v2", "0.2.0-sysplex-v2", "v2")
+    bad_elf = build_sysplex_hotswap_kernel(g50_dir / "build_bad", "0.2.1-sysplex-bad", "bad")
+
+    conf_dir = g50_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+
+    v2_sign_info = json.loads(e2e.run_checked([str(lexplex_bin), "--sign", str(conf_dir / "operator_root.seed"), str(v2_elf)]).stdout.strip())
+    bad_sign_info = json.loads(e2e.run_checked([str(lexplex_bin), "--sign", str(conf_dir / "operator_root.seed"), str(bad_elf)]).stdout.strip())
+
+    lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+    echo_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(svc_elf), str(g50_dir / "cas_echo")]).stdout.strip())
+    v2_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(v2_elf), str(g50_dir / "cas_v2")]).stdout.strip())
+    bad_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(bad_elf), str(g50_dir / "cas_bad")]).stdout.strip())
+
+    release_txt = (
+        f"echo_hash={echo_pack['manifest_hash']}\n"
+        f"v2_hash={v2_pack['manifest_hash']}\n"
+        f"v2_sig={v2_sign_info['sig']}\n"
+        f"bad_hash={bad_pack['manifest_hash']}\n"
+        f"bad_sig={bad_sign_info['sig']}\n"
+    )
+    print(
+        f"  [Gate 50 signed artifacts] v2={v2_pack['manifest_hash'][:16]}... sig={v2_sign_info['sig'][:16]}..., "
+        f"bad={bad_pack['manifest_hash'][:16]}... sig={bad_sign_info['sig'][:16]}..."
+    )
+
+    sw = L2VirtualSwitch()
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = g50_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate50", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "etc/gate50_release.txt", release_txt.encode(), 0o644)
+                    e2e.add_tar_bytes(tf, "bin/sysplex_echo_svc", svc_elf.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "boot/kernel_v2.elf", v2_elf.read_bytes(), 0o644)
+                    e2e.add_tar_bytes(tf, "boot/kernel_bad.elf", bad_elf.read_bytes(), 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"sysplex{i}", str(ext4_img)])
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 60.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 50 Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    for i in range(3):
+        if "GATE50_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 50 Node {i} missing GATE50_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        if "pinned /run/secrets/operator_root.pub" not in full_logs[i]:
+            raise RuntimeError(f"Gate 50 Node {i} missing /run/secrets/operator_root.pub pinning log:\n{full_logs[i]}")
+
+    for marker in (
+        "GATE50_STEP1_TAMPER_REJECT_PASS",
+        "GATE50_STEP2_CANARY_V2_PASS",
+        "GATE50_STEP3_FFDC_ROLLBACK_PASS",
+        "GATE50_PROBE_PASS",
+    ):
+        if marker not in full_logs[0]:
+            raise RuntimeError(f"Gate 50 Node 0 missing marker {marker}:\n{full_logs[0]}")
+
+    m_p50 = re.search(
+        r"GATE50_PROBE_PASS req_ok=(\d+) req_err=(\d+) svc_pid=(\d+) pid_changes=(\d+) "
+        r"canary_kexec_us=(\d+) rollback_us=(\d+) ffdc_delta=(\d+)",
+        full_logs[0],
+    )
+    if not m_p50:
+        raise RuntimeError(f"Gate 50 missing GATE50_PROBE_PASS metrics:\n{full_logs[0]}")
+    req_ok, req_err, svc_pid, pid_changes, canary_kexec_us, rollback_us, ffdc_delta = (int(x) for x in m_p50.groups())
+    if req_ok < 10 or req_err != 0 or pid_changes != 0:
+        raise RuntimeError(f"Gate 50 live load failed: req_ok={req_ok} req_err={req_err} pid_changes={pid_changes}")
+    if rollback_us >= 10000 or canary_kexec_us >= 10000:
+        raise RuntimeError(f"Gate 50 kexec latency exceeded 10ms budget: canary={canary_kexec_us}us rollback={rollback_us}us")
+    if ffdc_delta < 1:
+        raise RuntimeError(f"Gate 50 expected ffdc_delta >= 1, got {ffdc_delta}")
+
+    # Verify Canary Node 1 executed 3 kexecs (v1->v2, v2->bad, bad->v2) while Nodes 0 & 2 executed 1 (v1->v2 only)
+    for i, expected_kexecs in [(0, 1), (1, 3), (2, 1)]:
+        mapped_matches = re.findall(
+            r"^\[core 0\] live hot-swap -> kernel v2 \(0xffffffff82000000, mapped (\d+) pages, 0 dropped tasks\)$",
+            full_logs[i],
+            re.MULTILINE,
+        )
+        if len(mapped_matches) != expected_kexecs:
+            raise RuntimeError(
+                f"Gate 50 Node {i} expected {expected_kexecs} kexec_core transitions, got {len(mapped_matches)}:\n{full_logs[i]}"
+            )
+        total_mapped = sum(int(m) for m in mapped_matches)
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 50 Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        if lp != 60 + total_mapped:
+            raise RuntimeError(
+                f"Gate 50 Node {i} leaked frames: live_pages={lp} (expected 60 + {total_mapped} = {60 + total_mapped})\n{full_logs[i]}"
+            )
+
+    # Verify Prometheus /metrics exposition & real non-zero counters
+    m_met = re.search(r"GATE50_METRICS_BEGIN\n(.*?)GATE50_METRICS_END", full_logs[0], re.DOTALL)
+    if not m_met:
+        raise RuntimeError(f"Gate 50 missing GATE50_METRICS block:\n{full_logs[0]}")
+    metrics_txt = m_met.group(1)
+    parsed_metrics: dict[str, int] = {}
+    for line in metrics_txt.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if len(parts) == 2:
+            parsed_metrics[parts[0]] = int(parts[1])
+    for req_metric in (
+        "lexkernel_cpu_busy_ticks",
+        "lexkernel_idle_wakeups_total",
+        "lexkernel_ffdc_faults_total",
+        "lexsysplex_raft_term",
+        "lexsysplex_raft_commit_index",
+        "lexsysplex_cas_hits_total",
+        "lexsysplex_cas_chunks_stored",
+        "lexsysplex_kexec_rollouts_total",
+        "lexsysplex_kexec_rollbacks_total",
+        "lexsysplex_wlm_gossip_peers",
+    ):
+        if f"# HELP {req_metric}" not in metrics_txt or f"# TYPE {req_metric}" not in metrics_txt:
+            raise RuntimeError(f"Gate 50 /metrics missing HELP/TYPE for {req_metric}:\n{metrics_txt}")
+        if parsed_metrics.get(req_metric, 0) <= 0:
+            raise RuntimeError(f"Gate 50 /metrics expected {req_metric} > 0, got {parsed_metrics.get(req_metric)}:\n{metrics_txt}")
+
+    # Verify all 3 RFC 5424 Syslog messages traversed UDP 5140 on L2VirtualSwitch
+    wire_syslog = "\n".join(sw.syslog_udp_5140)
+    for msgid in ("SECURITY_SIG_REJECT", "KEXEC_UPGRADE_OK", "KEXEC_CANARY_ROLLBACK"):
+        if msgid not in wire_syslog:
+            raise RuntimeError(f"Gate 50 L2Switch UDP 5140 missing RFC 5424 {msgid}:\n{wire_syslog}")
+        if not any(re.match(r"^<\d+>1 \S+ sysplex-node\d+ lexplex \d+ " + msgid + r" \[lex@42424 ", msg) for msg in sw.syslog_udp_5140):
+            raise RuntimeError(f"Gate 50 UDP 5140 {msgid} malformed RFC 5424 header:\n{wire_syslog}")
+
+    # Verify host e2fsck -fn AND zero secret files on /mnt ext4
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        verify_zero_secrets_on_ext4(img, i)
+        print(f"  [Gate 50 node{i} e2fsck -fn + 0-secrets]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    print(
+        f"  PASS Gate 50 (LexSysplex S4 Signed Canary kexec_core + FFDC Auto-Rollback + /metrics + RFC5424): "
+        f"tamper_reject=403, canary_kexec={canary_kexec_us}us, ffdc_rollback={rollback_us}us (ffdc_delta={ffdc_delta}), "
+        f"zero_drop_load={req_ok}/{req_ok} (pid={svc_pid}, pid_changes=0), "
+        f"syslog_udp5140={len(sw.syslog_udp_5140)} dgrams, "
+        f"metrics(term={parsed_metrics['lexsysplex_raft_term']}, chunks={parsed_metrics['lexsysplex_cas_chunks_stored']}, "
+        f"rollouts={parsed_metrics['lexsysplex_kexec_rollouts_total']}, rollbacks={parsed_metrics['lexsysplex_kexec_rollbacks_total']}, "
+        f"ffdc={parsed_metrics['lexkernel_ffdc_faults_total']}, peers={parsed_metrics['lexsysplex_wlm_gossip_peers']}), "
+        f"elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -1031,9 +1378,10 @@ def main() -> int:
         test_gate48_lexcas_lexwire_vip(tmpdir, kbuild)
         det_actor_bin = test_gate49a_deterministic_compiler(tmpdir)
         test_gate49b_nonstop_failover_and_partition_policies(tmpdir, kbuild, det_actor_bin)
+        test_gate50_signed_canary_hotswap_and_observability(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48 & 49 (LEXSYSPLEX MILESTONES S1 + S2 + S3) PASSED!")
+    print("GATES 47, 48, 49 & 50 (LEXSYSPLEX MILESTONES S1 + S2 + S3 + S4) PASSED!")
     let_unused = fuzz_line
     return 0
 
