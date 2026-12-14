@@ -38,16 +38,35 @@ The `3–16` server range is an **intentional reliability boundary**, not a ceil
 - **Embedded `lexdb_store` Raft:** Stores only declarative cluster state (`nodes`, `services`, `placements`, `kernel_releases`) across 2-of-3 Raft quorums with mutual **Ed25519** peer authentication and live CoW checkpoint snapshot sync (`Store.hold`, zero write stalls). Verified across **1,000 randomized crash/partition/torn-sector fuzz runs** (`0` split-brain commits, `0` B+tree checksum errors) and **3 live KVM VMs** (**`7–8 ms` leader election**, **`652 KiB` RSS**).
 - **Zero-disk 10 ms `WLM` UDP Gossip:** Heartbeats, CPU utilization, and disk DMA queue headroom flow over 64-byte UDP datagrams — **zero Raft disk writes** while idle.
 
-### 2. `LexCAS` Deduplicated Distribution & 3. Zero-Overlay `LexWire` VIP Routing (**Gate 48**)
+### 2. Replacing Docker & OCI Containers (`LexCAS`) (**Gate 48**)
+
+Traditional containers solve packaging by wrapping entire Linux root filesystems inside gzipped multi-layer OCI tarballs (`100–500 MiB` each), pulling them over the network, decompressing them onto stacked `overlayfs` mounts, and booting a heavyweight `containerd` + `runc` runtime. Even if 30 services on the same server all use the exact same `libc`, `libssl`, and language runtime, slightly different base layers force every container to duplicate files on disk and in memory — turning simple deploys into multi-second cold starts.
+
+**`LexCAS` throws away tarballs, decompression, and `overlayfs` completely** while still running both single-file native binaries (Lexell, Go, Rust) **and** existing unpacked Linux/OCI rootfs trees:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-oci-vs-lexcas-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-oci-vs-lexcas-light.svg">
+  <img alt="Side-by-side comparison and bar charts contrasting Traditional Docker/OCI containers against LexCAS + Zero-Copy RAM Sharing across cold deploy time (5-7 ms vs 2,000-10,000 ms) and 30-service shared RAM deduplication" src="../../docs/charts/lexkernel-sysplex-oci-vs-lexcas-light.svg">
+</picture>
+
+- **Automatic cluster-wide deduplication (`lexpack`):** Every binary or unpacked OCI directory is sliced into **64 KiB SHA-256 chunks** indexed by a tiny `< 4 KiB` manifest. Shared libraries like `libc.so.6` and `libssl.so` are stored **once** across the entire cell — never downloaded or stored twice.
+- **5-millisecond verified deployments (zero mid-run crashes):** When scheduling a service onto a server, `lexplex` pulls *only* the missing 64 KiB chunks directly from neighboring servers' RAM caches, verifies 100% of SHA-256 hashes locally, and pins them on local storage **before** routing traffic (**`5–7 ms` live in Gate 48** — hundreds of times faster than Docker pull + unpack, with zero risk of network page-fault crashes hours later).
+- **Zero-copy RAM sharing across 30+ isolated apps:** When 30 services on the same server run shared code or libraries from `LexCAS`, LexKernel maps the **exact same read-only physical RAM pages** into all 30 address spaces (`GRANT_MODE_SHARE_RO`, hardware write-protected) — **0 bytes copied** and up to 30× less RAM than isolated container page caches.
+- **Hard built-in isolation without a container daemon:** Every spawned service runs inside its own immutable manifest root with irreversibly dropped capabilities (`Tcb.caps`) and a strict per-service RAM ceiling (`memLimitPages` → clean `ENOMEM` if an app tries to leak memory, leaving the server and neighboring services untouched).
+
+---
+
+### 3. Zero-Overlay VIP Routing & OpenStack-Safe `LexWire` (**Gate 48**)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-cas-wire-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-cas-wire-light.svg">
-  <img alt="Diagram showing LexCAS 64 KiB SHA-256 deduplicated 5 ms deployment and RAM sharing above LexWire zero-overlay VIP routing with 16-byte headers, 1360 B OpenStack-safe MSS, SLA propagation, and stale-generation NACK protection" src="../../docs/charts/lexkernel-sysplex-cas-wire-light.svg">
+  <img alt="Diagram showing LexCAS chunk pinning and LexWire zero-overlay VIP routing with 16-byte headers, 1360 B OpenStack-safe MSS, SLA propagation, and stale-generation NACK protection" src="../../docs/charts/lexkernel-sysplex-cas-wire-light.svg">
 </picture>
 
-- **`LexCAS` deduplicated deploys:** Instead of unpacking gigabyte OCI tarballs onto `overlayfs`, `lexpack` splits binaries and Linux rootfs trees into deduplicated **64 KiB SHA-256 chunks** (`libc.so.6` is stored once across every service). Services eagerly verify and pin 100% of their chunks locally before going `Active` (**`5–7 ms` deploy time** across live VMs) and run with attenuated capabilities (`Tcb.caps`) and hard per-process RAM caps (`memLimitPages` → clean `ENOMEM` with zero impact on neighboring services).
-- **Zero-overlay `LexWire` VIPs:** Unmodified apps simply call `bind(0.0.0.0:8080)` and `connect(100.64.0.10:8080)` — **no CNI bridges, no `iptables`, no Envoy sidecars**. Ring 0 translates cluster VIPs via a lock-free `VipRoutePage` weighted by live 10 ms `WLM` headroom, encapsulates traffic in a **16-byte `LexWire` header** clamped to **1,360-byte MSS** (fitting cleanly inside OpenStack VXLAN/Geneve overlays with zero fragmentation), carries `EnclaveTag` (`QOS_LATENCY_SLA`) end-to-end across servers, and immediately rejects stale placement generations (`LEXWIRE_STALE_ROUTE`, **0 cross-tenant leaks**).
+- **No CNI bridges, no `iptables`, no Envoy sidecars:** Unmodified apps simply call `bind(0.0.0.0:8080)` and `connect(100.64.0.10:8080)` with zero port collisions across services.
+- **Priority & security built into the wire:** Ring 0 translates cluster VIPs via a lock-free 4 KiB `VipRoutePage` weighted by live 10 ms `WLM` headroom, wraps traffic in a **16-byte `LexWire` header** clamped to **1,360-byte MSS** (fitting cleanly inside OpenStack VXLAN/Geneve overlays with zero fragmentation), carries `EnclaveTag` (`QOS_LATENCY_SLA`) end-to-end across servers, and immediately rejects stale placement generations (`LEXWIRE_STALE_ROUTE`, **0 cross-tenant leaks**).
 
 ### 4. Compiler-Verified NonStop Failover & Honest Partition Policies (**Gate 49**)
 
