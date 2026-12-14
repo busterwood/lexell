@@ -80,9 +80,9 @@ Kubernetes networking usually layers virtual Ethernet pairs, software bridges, t
 >    - **Zero cross-tenant leaks:** If Payments on Server 1 just crashed and its port was recycled by another app, the version tag won't match — Server 1 immediately rejects the stale packet in microseconds and Server 2 transparently retries the new healthy instance.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-cas-wire-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-cas-wire-light.svg">
-  <img alt="Diagram showing LexCAS chunk pinning and LexWire zero-overlay VIP routing with 16-byte headers, OpenStack-safe packet sizing, priority propagation, and stale-version rejection" src="../../docs/charts/lexkernel-sysplex-cas-wire-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-lexwire-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-lexwire-light.svg">
+  <img alt="Diagram illustrating the Web Frontend on Server 2 connecting to Payments Service on Server 1 via LexWire: built-in 4 KiB routing table, 16-byte priority and version tag, OpenStack-safe packet sizing, and instant stale-version rejection" src="../../docs/charts/lexkernel-sysplex-lexwire-light.svg">
 </picture>
 
 ---
