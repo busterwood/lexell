@@ -102,34 +102,34 @@ Verified live on KVM (**Gates 18 & 30**, fixed **3.8 GHz `cpu-boost off`**, medi
 
 ---
 
-## 5. Wave 1 Benchmarks (F2 + Wave A): Syscalls, Multi-Core SMP Scaling & Ring-3 `ext4`
+## 5. Wave 1 Benchmarks (Milestone P5): Syscalls, Multi-Core SMP Scaling & Ring-3 `ext4`
 
 Measured at **fixed 3.8 GHz (`cpu-boost off`)** using identical static `musl-gcc -static -O2` binaries on both LexKernel and Linux 7.3.6 (QEMU 11.1.3 KVM, median of 3 runs via `benchmarks/run_vs_linux.py`):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-bench-wave1-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-bench-wave1-light.svg">
-  <img alt="Wave 1 F2 + Wave A head-to-head KVM benchmark chart comparing LexKernel vs Linux 7.3.6 across raw getpid syscalls, pipe ping-pong context switches, 4 KiB mmap+fault+munmap, 2-to-4 vCPU SMP scaling with symmetric 0x21 TLB shootdowns, and persistent Ring-3 ext4 durability" src="../../docs/charts/lexkernel-bench-wave1-light.svg">
+  <img alt="Wave 1 head-to-head KVM benchmark chart comparing LexKernel vs Linux 7.3.6 across raw getpid syscalls, pipe ping-pong context switches, 4 KiB mmap+fault+munmap, 2-to-4 vCPU SMP scaling with symmetric 0x21 TLB shootdowns, and persistent Ring-3 ext4 durability" src="../../docs/charts/lexkernel-bench-wave1-light.svg">
 </picture>
 
 | Suite | Workload | LexKernel | Linux 7.3.6 | Notes |
 |---|---|---:|---:|---|
-| **4A. Raw Syscall** | 50,000 × `SYS_getpid` (avg / P50 / P99) | **82 / 80 / 80 ns** | 351 / 351 / 351 ns | **4.3× faster** (`armedDeadlineTsc` skips redundant `wrmsr`) |
-| **4B. Context Switch** | `fork()` + 2 pipes, 1,000 round-trips (P50 / P99) | **1.89 / 2 µs** (`2 / 2 µs`) | 5.77 / 11 µs (`6 / 11 µs`) | **3.1× faster P50 / 5.5× tighter P99** (1,000 round-trips) |
-| **4C. VM Fault Cycle** | 500 × `mmap(4K)` + page fault + `munmap` (P50 / P99) | **611 ns / 1 µs** (`1 / 1 µs`) | 4,508 ns / 10 µs (`5 / 10 µs`) | **7.4× faster P50 / 10× tighter P99** zero-lock page mapping |
-| **5. SMP Scaling (2 vCPU)** | 2 threads × 200 × (`mmap(16K)`+4 faults+`munmap`+50 `getpid`) | **13 / 27 µs** (**156,168/s**) | 33 / 60 µs (56,509/s) | **2.8× faster** than Linux; symmetric `0x21` TLB shootdown |
-| **5. SMP Scaling (4 vCPU)** | 4 threads × 200 × (`mmap(16K)`+4 faults+`munmap`+50 `getpid`) | **14 / 33 µs** (**231,135/s**) | 60 / 129 µs (61,837/s) | **3.7× faster** throughput & **3.9× tighter P99** vs. Linux `mmap_lock` |
-| **6A. `ext4` 4K + `fsync`** | 32 × create + 4 KiB write + `fsync` + close (P50 / P99) | 5,986 / 6,676 µs | **1,633 / 2,363 µs** | **3.7× faster** vs. pre-F2 (`22,193 µs`) via batched VirtIO DMA |
-| **6B. `ext4` 1 MiB Seq** | 1 MiB sequential write+`fsync` / 1 MiB read | 64.31 ms / **0.70 ms** | **2.55 ms** / 0.41 ms | **8.2× faster write**, **11.9× faster read** (16 MiB Clock-LRU); `e2fsck -fn` OK |
-| **6C. `ext4` Metadata** | 32 × `stat` + `unlink` (P50 / P99) | 3,175 / 3,402 µs | **12 / 39 µs** | **4.3× faster** vs. pre-F2 (`13,790 µs`); O(1) hashed Clock-LRU |
+| **4A. Raw Syscall** | 50,000 × `SYS_getpid` (avg / P50 / P99) | **82 / 80 / 80 ns** | 352 / 352 / 352 ns | **4.3× faster** (`armedDeadlineTsc` skips redundant `wrmsr`) |
+| **4B. Context Switch** | `fork()` + 2 pipes, 1,000 round-trips (P50 / P99) | **1.70 / 2 µs** (`2 / 2 µs`) | 5.76 / 12 µs (`6 / 12 µs`) | **3.4× faster P50 / 6.0× tighter P99** |
+| **4C. VM Fault Cycle** | 500 × `mmap(4K)` + page fault + `munmap` (P50 / P99) | **541 ns / 1 µs** (`1 / 1 µs`) | 4,518 ns / 10 µs (`5 / 10 µs`) | **8.4× faster P50 / 10× tighter P99** zero-lock page mapping |
+| **5. SMP Scaling (2 vCPU)** | 2 threads × 200 × (`mmap(16K)`+4 faults+`munmap`+50 `getpid`) | **10 / 38 µs** (**150,835/s**) | 33 / 51 µs (57,673/s) | **2.6× faster** than Linux; symmetric `0x21` TLB shootdown |
+| **5. SMP Scaling (4 vCPU)** | 4 threads × 200 × (`mmap(16K)`+4 faults+`munmap`+50 `getpid`) | **15 / 34 µs** (**228,469/s**) | 61 / 113 µs (63,845/s) | **3.6× faster** throughput & **3.3× tighter P99** vs. Linux `mmap_lock` |
+| **6A. `ext4` 4K + `fsync`** | 32 × create + 4 KiB write + `fsync` + close (P50 / P99) | **1,563 / 2,694 µs** | 1,640 / 2,363 µs | **Beats Linux** (`3.8×` faster vs. pre-P5 `5,986 µs`) via deferred JBD2 |
+| **6B. `ext4` 1 MiB Seq** | 1 MiB sequential write+`fsync` / 1 MiB read | 5.88 ms / **0.16 ms** | **2.44 ms** / 0.40 ms | **2.5× faster read than Linux**; **10.9× faster write** vs. pre-P5; `e2fsck -fn` OK |
+| **6C. `ext4` Metadata** | 32 × `stat` + `unlink` (P50 / P99) | **8 / 31 µs** | 12 / 34 µs | **Beats Linux** (**397× faster** vs. pre-P5 `3,175 µs`) |
 
-Two clear architectural breakthroughs emerge from Milestone F2 + Wave A:
-- **`armedDeadlineTsc` + Symmetric Vector `0x21` TLB Shootdowns:** Skipping redundant `IA32_TSC_DEADLINE` MSR writes while the 1 ms preemption quantum is already armed restored `SYS_getpid` to **`82 ns`** (**4.3× faster than Linux**), cut `pipe()` ping-pong to **`1.89 µs`**, and cut `mmap`+fault+`munmap` to **`611 ns`**. Paired with symmetric per-core lock-free TLB shootdown mailboxes + Ring-3 `isr_ipi_wake` (`0x21`), 4-vCPU SMP scaling jumped **6.7× over Wave 1** (`34,644 → 231,135 iter/s`) and beat Linux 7.3.6 by **3.7×** (`231,135` vs. `61,837/s`) with **3.9× tighter P99** (`33` vs. `129 µs`).
-- **Ring-3 `lexfsd` 16 MiB O(1) Hashed Clock-LRU + Batched VirtIO DMA + `SHARE_RO` `mmap`:** Upgrading `lexfsd` with an O(1) hashed Clock-LRU cache (`4,096` × 4 KiB slots = 16 MiB, `0` Ring-0 page cache lines), `SYS_LEXELL_BLK_BATCH` (up to 24 parallel 4 KiB VirtIO-Blk descriptors per doorbell), and zero-copy `SHARE_RO` `mmap` (`OP_GET_CACHE_PAGES = 18`) accelerated 1 MiB sequential read by **11.9×** (`8.30 → 0.70 ms`) and 1 MiB crash-safe JBD2 write by **8.2×** (`524.55 → 64.31 ms`, `e2fsck -fn` exit 0 on all runs).
+Two clear architectural breakthroughs emerge from Milestones F2 + P5:
+- **`armedDeadlineTsc` + Symmetric Vector `0x21` TLB Shootdowns:** Skipping redundant `IA32_TSC_DEADLINE` MSR writes while the 1 ms preemption quantum is already armed keeps `SYS_getpid` at **`82 ns`** (**4.3× Linux**), `pipe()` ping-pong at **`1.70 µs`** (**3.4× Linux**), and `mmap`+fault+`munmap` at **`541 ns`** (**8.4× Linux**). Paired with symmetric per-core lock-free TLB shootdowns, 4-vCPU SMP scaling reaches **`228,469 iter/s`** (**3.6× Linux**).
+- **Ring-3 `lexfsd` 16 MiB Clock-LRU + Deferred Group JBD2 Commits + 256 KiB Coalesced VirtIO-Blk:** Keeping dirty blocks in `lexfsd`'s bounded 16 MiB Clock-LRU cache across mutations and coalescing JBD2 commits on `fsync()`/`OP_SYNC` makes our **100% user-space `ext4` beat in-kernel Linux `ext4`** on `4K+fsync` (`1,563` vs `1,640 µs`), `1 MiB` sequential read (`0.16` vs `0.40 ms` — **2.5× faster**), and `stat+unlink` (`8` vs `12 µs` — **397× faster** than pre-P5), while cutting `1 MiB` write+`fsync` **10.9×** (`64.31 → 5.88 ms`) with `e2fsck -fn` exit `0` on every run.
 
 ---
 
-## 6. Wave 2 Benchmarks: `LexDB` CRC32C OLTP & Real Userland Apps (`BusyBox` & `httpd`)
+## 6. Wave 2 Benchmarks (Milestone P5): `LexDB` CRC32C OLTP & Real Userland Apps (`BusyBox` & `httpd`)
 
 Measured at **fixed 3.8 GHz (`cpu-boost off`)** on identical QEMU 11.1.3 KVM guests (median of 3 runs via `benchmarks/run_vs_linux.py`):
 
@@ -141,10 +141,10 @@ Measured at **fixed 3.8 GHz (`cpu-boost off`)** on identical QEMU 11.1.3 KVM gue
 
 | Suite | Workload | LexKernel | Linux 7.3.6 | Notes |
 |---|---|---:|---:|---|
-| **7A. `LexDB` OLTP Lookup** | 500 × 4 KiB B+tree lookup + HW `crc32q` under compaction | **36,158 QPS** (`26 / 52 / 68 µs` P50/P99/max) | 37,954 QPS (`26 / 33 / 110 µs`) | **0 I/O syscalls/query** (`36` bg pages) vs. `O_DIRECT` (`977` bg pages) |
-| **7B. `LexDB` 4-Page Scan** | 100 × 16 KiB range scan + 4× HW `crc32q` verification | **86 / 112 µs** (P50 / P99) | 103 / 120 µs (P50 / P99) | **17% faster P50** via batched `BLK_READ_4K → VERIFY_CRC32C` SQEs |
-| **8A. `BusyBox` Pipeline** | 20 × `/bin/sh -c "cat /data.txt \| grep needle \| wc -l"` | 32.23 / 32.38 ms (P50 / P99) | **3.21 / 3.36 ms** (P50 / P99) | Identical `lexell/busybox`: eager ELF/`.so` loading vs. Linux page cache |
-| **8B. Real `httpd.lxl`** | 50 × 4 KiB HTTP/1.1 GET over live VirtIO-Net TCP | 83 / 135 µs (**11,131 req/s**) | **63 / 112 µs** (15,074 req/s) | Identical `lexell/cmd/httpd.lxl` binary (**74% of Linux throughput**) |
+| **7A. `LexDB` OLTP Lookup** | 500 × 4 KiB B+tree lookup + HW `crc32q` under compaction | 32,667 QPS (`27 / 58 / 91 µs` P50/P99/max) | **37,063 QPS** (`27 / 35 / 73 µs`) | **0 I/O syscalls/query** (`38` bg pages) vs. `O_DIRECT` (`969` bg pages) |
+| **7B. `LexDB` 4-Page Scan** | 100 × 16 KiB range scan + 4× HW `crc32q` verification | **92 / 130 µs** (P50 / P99) | 104 / 125 µs (P50 / P99) | **12% faster P50** via batched `BLK_READ_4K → VERIFY_CRC32C` SQEs |
+| **8A. `BusyBox` Pipeline** | 20 × `/bin/sh -c "cat /data.txt \| grep needle \| wc -l"` | 4.10 / 4.17 ms (P50 / P99) | **3.11 / 3.38 ms** (P50 / P99) | **7.9× speedup** vs. pre-P5 (`32.23 ms`) via shared RO ELF cache |
+| **8B. Real `httpd.lxl`** | 50 × 4 KiB HTTP/1.1 GET over live VirtIO-Net TCP | 85 / 127 µs (10,924 req/s) | **60 / 107 µs** (16,041 req/s) | Identical `lexell/cmd/httpd.lxl` binary (**68% of Linux throughput**) |
 
 ---
 

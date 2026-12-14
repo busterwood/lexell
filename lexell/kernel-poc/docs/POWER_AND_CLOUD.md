@@ -27,7 +27,7 @@ LexKernel runs **completely tickless**:
 
 Cloud images often spend **10 to 30 seconds** booting a heavyweight Python `cloud-init` stack just to set a hostname and seed randomness. LexKernel replaces that entire chain with lightweight, built-in cloud plumbing verified live in **Gate 44**:
 
-- **6.6 ms zero-Python OpenStack `config-2` provisioning:** Reads the attached ISO9660 `config-2` metadata drive (`/dev/vdb`) directly in C, applies the instance hostname (`sethostname`), seeds `/dev/urandom`, and persists `/mnt/etc/cloud_provisioned.txt` in **6.6 milliseconds**.
+- **0.62 ms zero-Python OpenStack `config-2` provisioning:** Reads the attached ISO9660 `config-2` metadata drive (`/dev/vdb`) directly in C, applies the instance hostname (`sethostname`), seeds `/dev/urandom`, and persists `/mnt/etc/cloud_provisioned.txt` in **0.62 milliseconds** (verified live in **Gate 44**).
 - **Drift-free KVM `pvclock`:** Discovers the hypervisor via `CPUID 0x40000000` and reads host-synchronized monotonic and wall-clock time straight from the lock-free KVM paravirtualized clock page — zero backward jumps even under host load or VM migration.
 - **Multi-queue VirtIO networking (`VIRTIO_NET_F_MQ`):** Negotiates per-core RX/TX queue pairs with MSI-X steering so network interrupts scale horizontally across CPU cores without locks.
 - **Hardware entropy (`virtio-rng` + `RDSEED`/`RDRAND`):** Seeds per-core randomness at boot from both CPU hardware RNG instructions and hypervisor `virtio-rng-pci`.
@@ -42,6 +42,17 @@ Verified live in **Gate 42** without adding a single `LOCK` instruction or kerne
 - **Hardware CPU defenses enabled at boot:** `CR4.SMEP` (prevents the kernel from executing user-space memory), `CR4.UMIP` (blocks unprivileged processes from leaking kernel descriptor addresses), global kernel page mappings (`CR4.PGE`), and `CR4.PCID` where advertised by silicon.
 - **Least-privilege capability drops:** Every task carries a 64-bit capability bitmask (`SYS_LEXELL_DROP_CAPS`), allowing daemons and sandboxed workers to irreversibly drop privileged operations (`CAP_VFIO`, `CAP_KEXEC`, `CAP_FS_MOUNT`, `CAP_REBOOT`) right after startup.
 - **Per-core isolated memory pools:** `Order-9` Buddy allocation (`4 KiB` up to `2 MiB` HugePages) runs completely lock-free inside each core's own memory partition, with strict ownership verification on every page release.
+
+---
+
+## 4. Built-In Mainframe Hypervisor (`LexLPAR` & `HiperSockets`)
+
+Verified live under nested AMD-V KVM (`-cpu host,+svm`) in **Gate 46**, LexKernel adds hardware virtualization in just **`+850` lines of Ring-0 code** (zero legacy device emulation in Ring 0):
+
+- **Single-stack hardware `VMRUN` + 4-level `NPT` / `EPT`:** Runs 64-bit guest micro-kernels directly on hardware virtualization with zero sleeping kernel stacks and strict 4-level nested page-table memory isolation (`EXIT_NPF` trapped cleanly on out-of-bounds guest access).
+- **Firecracker-style Ring-3 VMM (`lexvmm`):** All virtual consoles, storage, and networking live safely in Ring 3 — if `lexvmm` crashes or receives `SIGKILL`, Ring 0 automatically reclaims all VMCB, IOPM, and 4-level NPT frames with zero leaks (`live_pages == 22`).
+- **`9–13 µs` zero-copy `HiperSockets` IPC:** Guests share zero-copy ring memory with `lexvmm` via `vmmcall`, achieving **`9–13 µs`** guest-to-host round-trips even under nested virtualization.
+- **Hardware L3 Cache Isolation (`CAT` / `PQoS`):** Probes CPUID leaf `0x10` and partitions L3 cache ways by `EnclaveTag` on bare-metal silicon that exposes `RDT-A` MSRs.
 
 ---
 

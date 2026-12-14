@@ -35,14 +35,14 @@ Moving a filesystem to user space historically meant slow copies and extra sysca
 
 ---
 
-## Measured impact (fixed 3.8 GHz KVM)
+## Measured impact (fixed 3.8 GHz KVM, vs. Linux 7.3.6)
 
-| Workload | Before F2 Cache & Batching | After F2 (`lexfsd` Clock-LRU + Batching) | Speedup |
-|---|---:|---:|---:|
-| **1 MiB sequential `ext4` read** | `8.30 ms` | **`0.70 ms`** | **11.9× faster** |
-| **1 MiB sequential `ext4` write** | `524 ms` | **`64.3 ms`** | **8.1× faster** |
-| **Warm cached reads (Gate 41)** | Cold disk path | **`12.1× faster` (`0` cache misses)** | **12.1× faster** |
-| **Real `LexDB` + `httpd` full E2E boot & test (Gate 40)** | `13.45 s` | **`5.57 s`** | **2.4× faster** |
+| Workload | Pre-F2 Baseline | After F2 + P5 (`lexfsd` Clock-LRU + Deferred JBD2 + 256 KiB Batching) | Linux 7.3.6 | Result |
+|---|---:|---:|---:|---|
+| **`4K` create + write + `fsync` (6A)** | `22,193 µs` | **`1,563 µs`** | `1,640 µs` | **14.2× speedup — beats Linux** |
+| **1 MiB sequential `ext4` read (6B)** | `8.30 ms` | **`0.16 ms`** | `0.40 ms` | **51.9× speedup — 2.5× faster than Linux** |
+| **1 MiB sequential `ext4` write+`fsync` (6B)** | `524.55 ms` | **`5.88 ms`** | `2.44 ms` | **89.2× speedup** (`e2fsck -fn` clean) |
+| **`stat` + `unlink` metadata (6C)** | `13,790 µs` | **`8 µs`** | `12 µs` | **1,724× speedup — beats Linux** |
 
 Live cache statistics (`fs_cache_hits`, `fs_cache_misses`, `fs_pinned_ro_pages`) are visible in `/proc/lexkernel` and `Cached:` in `/proc/meminfo`.
 

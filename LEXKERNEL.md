@@ -102,7 +102,7 @@ For mission-critical services, a worker on one core can mirror its completions i
 ### 6. Drivers and filesystems that cannot crash your server
 Over 70% of Linux is device drivers and filesystems — **30+ million lines of privileged C code** running inside the core OS. One memory bug in an Ethernet driver or filesystem parser takes down the whole machine.
 
-LexKernel keeps its core kernel permanently tiny (**currently ~27,084 lines**) and moves complex vendor drivers (Intel Ethernet, USB 3.x) and persistent filesystems (**crash-safe `ext4` & `ext2` with a bounded 16 MiB cache**) out into **ordinary, restartable user-space apps**:
+LexKernel keeps its core kernel permanently tiny (**currently ~29,141 lines** — including its built-in hardware hypervisor!) and moves complex vendor drivers (Intel Ethernet, USB 3.x), virtual machine device emulation (`lexvmm`), and persistent filesystems (**crash-safe `ext4` & `ext2` with a bounded 16 MiB cache**) out into **ordinary, restartable user-space apps**:
 - **Hardware-fenced drivers (IOMMU):** Every modern Intel and AMD CPU includes a hardware memory guard (**IOMMU** — Intel VT-d / AMD-Vi) that physically fences each plug-in card to its own small slice of RAM. A buggy or compromised driver cannot overwrite kernel memory or other apps.
 - **Self-healing restarts & zero-copy caching:** If a network driver, USB driver, or `ext4` filesystem daemon crashes, LexKernel resets it, replays any journaled disk transactions automatically, and brings it back in milliseconds. Warm cached reads map **zero-copy read-only** directly into apps (**12× faster** with zero kernel page-cache bloat).
 
@@ -114,10 +114,12 @@ LexKernel keeps its core kernel permanently tiny (**currently ~27,084 lines**) a
 
 → Deep dives: **[Hardware Driver Strategy & IOMMU Architecture](lexell/kernel-poc/docs/DRIVER_ARCHITECTURE.md)** · **[Crash-Safe User-Space Storage & Bounded Cache (`lexfsd`)](lexell/kernel-poc/docs/STORAGE_AND_FILESYSTEMS.md)**
 
-### 7. Zero-wakeup idle, millisecond cloud boot & modern hardware hardening
-LexKernel runs **completely tickless** when idle — disarming its timer so sleeping cores generate **0 wakeups per second** while waking in under `0.5 ms` when real work arrives. In OpenStack and KVM clouds, it provisions directly from a `config-2` drive in **6.6 milliseconds** (no Python `cloud-init`), syncs drift-free time over KVM `pvclock`, scales across multi-queue VirtIO networking, enforces `SMEP`/`UMIP` and capability drops, and flushes `ext4` cleanly on cloud power-down.
+### 7. Zero-wakeup idle, sub-millisecond cloud boot & built-in `LexLPAR` virtualization
+LexKernel runs **completely tickless** when idle — disarming its timer so sleeping cores generate **0 wakeups per second** while waking in under `0.5 ms` when real work arrives. In OpenStack and KVM clouds, it provisions directly from a `config-2` drive in **0.62 milliseconds** (no Python `cloud-init`), syncs drift-free time over KVM `pvclock`, scales across multi-queue VirtIO networking, enforces `SMEP`/`UMIP` and capability drops, and flushes `ext4` cleanly on cloud power-down.
 
-→ Deep dive: **[Tickless Idle, Hardware Hardening & Enterprise Cloud Guest](lexell/kernel-poc/docs/POWER_AND_CLOUD.md)**
+LexKernel also acts as a **mainframe-style bare-metal hypervisor (`LexLPAR`)** in just `+850` lines of Ring-0 code: hardware AMD-V `SVM` / 4-level `NPT` (plus Intel `EPT`), Firecracker-style Ring-3 `lexvmm` (zero legacy device emulation in Ring 0), and **`9–13 µs` zero-copy `HiperSockets`** guest-to-host IPC.
+
+→ Deep dive: **[Tickless Idle, Hardware Hardening, Cloud Guest & `LexLPAR`](lexell/kernel-poc/docs/POWER_AND_CLOUD.md)**
 
 ### 8. Keep your existing Linux software — adopt native features at your own pace
 You do not have to throw away your existing ecosystem. LexKernel runs **unmodified Linux x86-64 binaries** (static and dynamic) alongside native zero-syscall Lexell services — including real [`LexDB`](LEXDB.md), `httpd`, `lexell/busybox` and unmodified C BusyBox (`>200` applets), native `htop`, and Arch Linux `bash`, `python3`, `curl`, `lua`, and `sqlite3`.
@@ -138,7 +140,8 @@ You do not have to throw away your existing ecosystem. LexKernel runs **unmodifi
 | **QoS under heavy disk load** | Background writes clog shared queues | **End-to-end SLA tags** + 25% reserved disk queue slots |
 | **Cross-core bulk IPC** | Byte copies + locks | **Zero-copy memory grants** (0 bytes copied) |
 | **Drivers & filesystems** | 30M+ lines inside privileged kernel | **Restartable user-space apps** (`< 30K`-line core kernel) |
-| **Cloud guest provisioning** | 10–30 s Python `cloud-init` | **6.6 ms** built-in OpenStack `config-2` |
+| **Cloud guest provisioning** | 10–30 s Python `cloud-init` | **0.62 ms** built-in OpenStack `config-2` |
+| **Built-in VM hypervisor** | Heavyweight KVM + QEMU stack | **`+850`-line `LexLPAR`** + Ring-3 `lexvmm` (`9–13 µs` `HiperSockets`) |
 | **Existing Linux programs** | Native | **Unmodified Linux x86-64 binaries** supported |
 
 ---
@@ -169,13 +172,13 @@ Measured on identical QEMU/KVM virtual machines at **fixed 3.8 GHz (`cpu-boost o
 
 ---
 
-## Working live today (45 automated KVM gates)
+## Working live today (47 automated KVM gates)
 
-Every commit is verified across **45 automated QEMU/KVM end-to-end tests** — compiled directly by Lexell with **zero `gcc`**:
+Every commit is verified across **47 automated QEMU/KVM end-to-end tests** — compiled directly by Lexell with **zero `gcc`**:
 
-- **Boots on real 64-bit UEFI & OpenStack clouds:** Pure 64-bit UEFI GPT disk image (`lexell-os.img`), self-healing `lexinit` supervisor, tickless `0`-wakeup idle, KVM `pvclock`, multi-queue `virtio-net`, `virtio-rng`, `6.6 ms` `config-2` provisioning, and graceful ACPI power-button shutdown.
-- **Runs real production Lexell services & unmodified Linux software:** Real [`LexDB`](LEXDB.md) (serving PostgreSQL SQL over TCP onto Ring-3 `ext4`), `httpd` HTTP/1.1 static server, 100%-Lexell & unmodified C BusyBox (`>200` applets), native `htop --once` via `/proc`, Arch Linux `bash`, `python3`, `curl`, `lua`, `sqlite3`, multi-core `pthreads`, `256` FDs/`epoll` + `64 KiB` sliding-window TCP, and self-hosted `lxlc` compiling and live-upgrading LexKernel inside itself in **0.2 seconds**.
-- **Cached, crash-safe user-space `ext4` & `ext2` (`lexfsd`):** Bounded 16 MiB Clock-LRU cache, zero-copy `SHARE_RO` `mmap`, 24-block batched disk I/O, extents, metadata checksums, and JBD2 crash recovery running cleanly in Ring 3 — passing host `e2fsck -fn` with zero errors.
+- **Boots on real 64-bit UEFI, OpenStack clouds & runs nested hardware VMs (`LexLPAR`):** Pure 64-bit UEFI GPT disk image (`lexell-os.img`), self-healing `lexinit` supervisor, tickless `0`-wakeup idle, KVM `pvclock`, multi-queue `virtio-net`, `virtio-rng`, **`0.62 ms`** `config-2` provisioning, graceful ACPI power-button shutdown, and **live nested AMD-V `SVM` + 4-level `NPT` hardware virtualization** (`9–13 µs` zero-copy `HiperSockets`).
+- **Runs real production Lexell services, GUI task manager & unmodified Linux software:** Real [`LexDB`](LEXDB.md) (serving PostgreSQL SQL over TCP onto Ring-3 `ext4`), `httpd` HTTP/1.1 static server, double-buffered **`lextaskman` graphical task manager** on `1280×800×32` `/dev/fb0` (`2.2 ms` frames) with embedded `/dev/ptmx` pseudo-terminals, 100%-Lexell & unmodified C BusyBox (`>200` applets), native `htop --once` via `/proc`, Arch Linux `bash`, `python3`, `curl`, `lua`, `sqlite3`, multi-core `pthreads`, `256` FDs/`epoll` + `64 KiB` sliding-window TCP, and self-hosted `lxlc` compiling and live-upgrading LexKernel inside itself in **0.2 seconds**.
+- **Cached, crash-safe user-space `ext4` & `ext2` (`lexfsd`) — beating Linux on `4K+fsync`, reads & `unlink`:** Bounded 16 MiB Clock-LRU cache, deferred group JBD2 commits, zero-copy `SHARE_RO` `mmap`, 256 KiB coalesced disk I/O, extents, and metadata checksums running cleanly in Ring 3 — passing host `e2fsck -fn` with zero errors.
 - **Hardware-fenced Ring-3 drivers & security:** Restartable Intel Ethernet (`e1000e` with live DHCP) and USB 3.x (`xHCI` keyboard & storage) fenced by **both Intel VT-d and AMD-Vi** hardware IOMMUs, paired with `SMEP`/`UMIP`, capability drops, and `2 MiB` `MAP_HUGETLB` HugePages.
 - **Zero-downtime mainframe guarantees proven live:** Zero-drop HTTP across live kernel hot-swap, sub-millisecond shadow-pair failover, and isolated fault recovery with zero leaked memory frames.
 
@@ -186,7 +189,7 @@ Every commit is verified across **45 automated QEMU/KVM end-to-end tests** — c
 ## Try it yourself
 
 ```bash
-# Run all 45 automated live QEMU/KVM verification gates
+# Run all 47 automated live QEMU/KVM verification gates
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 
 # Run head-to-head LexKernel vs. Linux KVM benchmarks (all 8 suites, fixed 3.8 GHz)
@@ -210,7 +213,7 @@ bash lexell/kernel-poc/scripts/run_interactive.sh
   - [Crash-Safe User-Space Storage, Filesystems & Bounded Caching (`lexfsd`)](lexell/kernel-poc/docs/STORAGE_AND_FILESYSTEMS.md)
   - [Tickless Idle, Hardware Hardening & Enterprise Cloud Guest](lexell/kernel-poc/docs/POWER_AND_CLOUD.md)
   - [Linux Compatibility & Native Lexell Applications](lexell/kernel-poc/docs/LINUX_COMPAT_AND_APPS.md)
-  - [Verification & Live KVM Gate Matrix (Gates 0–44)](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)
+  - [Verification & Live KVM Gate Matrix (Gates 0–46)](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)
 - **Engineering specifications & roadmap:**
   - [Mainframe Reliability & Zero-Stop Architecture Spec](lexell/kernel-poc/docs/MAINFRAME_ARCHITECTURE.md)
   - [Tickless Power Management Spec](lexell/kernel-poc/docs/POWER_MANAGEMENT.md)
