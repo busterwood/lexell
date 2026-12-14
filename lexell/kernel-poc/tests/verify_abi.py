@@ -207,6 +207,7 @@ ABI_SPECS = [
         "f_defaultPipeHandle": 8,
         "f_sqHead": 64,
         "f_cqTail": 68,
+        "f_kernelAwake": 72,
         "f_cqHead": 128,
     }),
     ("SqEntry", "lexring_SqEntry", 64, None, {
@@ -448,6 +449,7 @@ def main() -> int:
             + "_Static_assert(offsetof(struct RingCtrlPage, defaultPipeHandle) == 8, \"worker defaultPipeHandle\");\n"
             + "_Static_assert(offsetof(struct RingCtrlPage, sqHead) == 64, \"worker sqHead\");\n"
             + "_Static_assert(offsetof(struct RingCtrlPage, cqTail) == 68, \"worker cqTail\");\n"
+            + "_Static_assert(offsetof(struct RingCtrlPage, kernelAwake) == 72, \"worker kernelAwake\");\n"
             + "_Static_assert(offsetof(struct RingCtrlPage, cqHead) == 128, \"worker cqHead\");\n"
             + "_Static_assert(sizeof(struct SqEntry) == 64, \"worker SqEntry sizeof\");\n"
             + "_Static_assert(offsetof(struct SqEntry, opcode) == 0, \"worker SqEntry.opcode\");\n"

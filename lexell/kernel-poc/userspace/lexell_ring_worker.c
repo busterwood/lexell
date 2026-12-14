@@ -36,7 +36,8 @@ struct RingCtrlPage {
 
     uint32_t sqHead;
     uint32_t cqTail;
-    uint8_t  pad1[56];
+    uint32_t kernelAwake;
+    uint8_t  pad1[52];
 
     uint32_t cqHead;
     uint8_t  pad2[60];

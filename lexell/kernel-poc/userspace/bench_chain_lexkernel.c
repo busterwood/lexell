@@ -19,6 +19,7 @@
 #define SYS_LEXELL_SETUP_RINGS 450L
 #define SYS_LEXELL_PARK        451L
 #define SYS_LEXELL_SET_ENCLAVE 452L
+#define SYS_LEXELL_KICK        457L
 
 #define LXL_OP_BLK_READ_4K     1U
 #define LXL_OP_VERIFY_CRC32C   5U
@@ -42,7 +43,8 @@ struct RingCtrlPage {
 
     volatile uint32_t sqHead;
     volatile uint32_t cqTail;
-    uint8_t  pad1[56];
+    volatile uint32_t kernelAwake;
+    uint8_t  pad1[52];
 
     volatile uint32_t cqHead;
     uint8_t  pad2[60];
@@ -139,6 +141,9 @@ static inline void sq_push(struct RingCtrlPage *ctrl, struct SqEntry *sq, struct
         if ((tail - head) < 64U) {
             sq[tail & SQ_MASK] = e;
             __atomic_store_n(&ctrl->sqTail, tail + 1U, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&ctrl->kernelAwake, __ATOMIC_ACQUIRE) == 0U) {
+                syscall(SYS_LEXELL_KICK);
+            }
             return;
         }
         __asm__ volatile("pause" ::: "memory");

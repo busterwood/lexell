@@ -1,0 +1,208 @@
+// kernel/hotswap.lxl -- SYS_LEXELL_KEXEC_CORE loader, CORE_SCHEMA_V1 validation & hotswapAck handling
+import "arch"
+import "./pmm"
+import "./vm"
+import "./tcb"
+import "./ring"
+import "./elf"
+import "./fdops"
+
+fn pushRingSpin(r: mut &ring.SpscRing, msg: ring.KernelMsg) {
+    while !r.tryPush(msg) {
+        arch.spinHint()
+    }
+}
+
+fn sendHotswapToCore(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, targetCore: byte, msg: ring.KernelMsg) {
+    if targetCore <= 1 || core.coreId != 0 {
+        pushRingSpin(txPeer, msg)
+        return
+    }
+    if int(targetCore) < tcb.MAX_CORES {
+        let txPtr = core.peerTxPtrs[int(targetCore)]
+        if txPtr != 0 {
+            let txC = arch.virtSliceMut[ring.SpscRing](txPtr, 1)
+            pushRingSpin(mut &txC[0], msg)
+        }
+    }
+}
+
+pub fn handleHotswapAckMsg(core: mut &tcb.CoreLocal, msg: ring.KernelMsg) {
+    let cmd = msg.decodeHotswapAck()
+    if cmd.coreId > 0 && int(cmd.coreId) < tcb.MAX_CORES {
+        core.hotswapAckedMask = core.hotswapAckedMask | (u16(1) << int(cmd.coreId))
+        if cmd.coreId < 8 {
+            core.hotswapAckedCores = core.hotswapAckedCores | byte(1 << int(cmd.coreId))
+        }
+    }
+}
+
+pub fn handleHotswapCoreMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, msg: ring.KernelMsg) {
+    let cmd = msg.decodeHotswapCore()
+    if cmd.expectedSchema == core.schemaVersion &&
+       cmd.enterRip >= elf.HOTSWAP_VADDR_MIN &&
+       cmd.syscallRip >= elf.HOTSWAP_VADDR_MIN {
+        if core.activeIdx != 0xff {
+            core.enqueueReady(core.activeIdx)
+            core.activeIdx = 0xff
+            core.activeTcbPtr = 0
+        }
+        if core.kernelCr3 != 0 {
+            arch.writeCr3(core.kernelCr3)
+            core.activeCr3 = core.kernelCr3
+        } else {
+            arch.writeCr3(arch.readCr3())
+        }
+        pushRingSpin(txPeer, ring.KernelMsg.hotswapAck(core.coreId, cmd.versionTag))
+        core.hotswapEnterRip   = cmd.enterRip
+        core.hotswapSyscallRip = cmd.syscallRip
+        core.hotswapTimerRip   = cmd.timerRip
+        core.hotswapBlkRip     = cmd.blkRip
+        core.hotswapUpdateIdt  = 0
+        core.kernelVersion     = cmd.versionTag
+        core.hotswapCount     += 1
+        arch.jumpHotswapRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+}
+
+fn handleWaitAckMsg(core: mut &tcb.CoreLocal, msg: ring.KernelMsg) {
+    if msg.opcode == ring.OP_HOTSWAP_ACK {
+        handleHotswapAckMsg(core, msg)
+    } else if msg.opcode == ring.OP_TLB_ACK {
+        let epoch = ring.getU64LE(&msg.payload, 0)
+        if epoch == core.tlbEpoch {
+            core.tlbAckCount += 1
+        }
+    }
+}
+
+fn drainHotswapAcks(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing) {
+    while true {
+        match rxPeer.tryPop() {
+            Some(msg) { handleWaitAckMsg(core, msg) }
+            None { break }
+        }
+    }
+    if core.coreId == 0 {
+        for c in 2..tcb.MAX_CORES {
+            if c < int(core.cpuCount) {
+                let rxPtr = core.peerRxPtrs[c]
+                if rxPtr != 0 {
+                    let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
+                    while true {
+                        match rxC[0].tryPop() {
+                            Some(msg) { handleWaitAckMsg(core, msg) }
+                            None { break }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn tryKexecCore(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    pathVa: u64
+): u64 {
+    if core.coreId != 0 {
+        return ~u64(0) // -EPERM
+    }
+    var normBuf: [64]byte = [0; 64]
+    let nlen = fdops.resolveUserPath(core, pm, idx, ~u64(99), pathVa, mut &normBuf)
+    if nlen < 0 {
+        return 0 -% u64(-nlen)
+    }
+    let vIdx = core.vfs.find(&normBuf[0..int(nlen)])
+    if vIdx < 0 || core.vfs.nodes[vIdx].isDir || core.vfs.nodes[vIdx].size == 0 || core.vfs.nodes[vIdx].dataAddr == 0 {
+        return ~u64(1) // -ENOENT
+    }
+    let beforePages = core.pool.livePages()
+    var loadOk = false
+    if core.vfs.nodes[vIdx].isInitrd {
+        let elfBytes = arch.bootModuleSlice(core.vfs.nodes[vIdx].dataAddr, u64(core.vfs.nodes[vIdx].size))
+        match elf.loadKernelHotswapElf(mut &core.pool, pm, core.kernelCr3, elfBytes, core.schemaVersion) {
+            Ok(_) { loadOk = true }
+            Err(_) {}
+        }
+    } else {
+        let elfBytes = pm.sliceMut[byte](core.vfs.nodes[vIdx].dataAddr, int(core.vfs.nodes[vIdx].size))
+        match elf.loadKernelHotswapElf(mut &core.pool, pm, core.kernelCr3, elfBytes, core.schemaVersion) {
+            Ok(_) { loadOk = true }
+            Err(_) {}
+        }
+    }
+    if !loadOk {
+        return ~u64(21) // -EINVAL
+    }
+    let afterPages = core.pool.livePages()
+    core.hotswapMappedPages = u32(afterPages - beforePages)
+
+    arch.writeCr3(core.tcbs[idx].regs.cr3)
+
+    let hdr            = arch.virtBytes(elf.HOTSWAP_VADDR_MIN, 64)
+    let magic          = ring.getU64LE(hdr, 0)
+    let expectedSchema = ring.getU32LE(hdr, 8)
+    let versionTag     = ring.getU32LE(hdr, 12)
+    let enterRip       = ring.getU64LE(hdr, 16)
+    let syscallRip     = ring.getU64LE(hdr, 24)
+    let timerRip       = ring.getU64LE(hdr, 32)
+    let blkRip         = ring.getU64LE(hdr, 40)
+
+    if magic != elf.HOTSWAP_MAGIC || expectedSchema != core.schemaVersion ||
+       enterRip < elf.HOTSWAP_VADDR_MIN || syscallRip < elf.HOTSWAP_VADDR_MIN ||
+       timerRip < elf.HOTSWAP_VADDR_MIN || blkRip < elf.HOTSWAP_VADDR_MIN {
+        return ~u64(21) // -EINVAL
+    }
+
+    if core.cpuCount > 1 {
+        core.hotswapAckedCores = 0
+        core.hotswapAckedMask  = 0
+        let cmd = ring.HotswapCoreCmd{
+            enterRip: enterRip,
+            syscallRip: syscallRip,
+            timerRip: timerRip,
+            blkRip: blkRip,
+            versionTag: versionTag,
+            expectedSchema: expectedSchema
+        }
+        let msg = ring.KernelMsg.hotswapCore(0, cmd)
+        pushRingSpin(txPeer, msg)
+        for c in 2..tcb.MAX_CORES {
+            if c < int(core.cpuCount) {
+                sendHotswapToCore(core, txPeer, byte(c), msg)
+            }
+        }
+        var expectedMask: u16 = 0
+        for c in 1..tcb.MAX_CORES {
+            if c < int(core.cpuCount) {
+                expectedMask = expectedMask | (u16(1) << c)
+            }
+        }
+        while (core.hotswapAckedMask & expectedMask) != expectedMask {
+            drainHotswapAcks(core, rxPeer)
+            arch.spinHint()
+        }
+    }
+
+    core.serial.writeStr("[core 0] live hot-swap -> kernel v2 (0xffffffff82000000, mapped ")
+    core.serial.writeU64(u64(core.hotswapMappedPages))
+    core.serial.writeStr(" pages, 0 dropped tasks)\n")
+
+    core.tcbs[idx].regs.rax = 0
+    core.enqueueReady(byte(idx))
+    core.activeIdx         = 0xff
+    core.activeTcbPtr      = 0
+    core.hotswapEnterRip   = enterRip
+    core.hotswapSyscallRip = syscallRip
+    core.hotswapTimerRip   = timerRip
+    core.hotswapBlkRip     = blkRip
+    core.hotswapUpdateIdt  = 1
+    core.kernelVersion     = versionTag
+    core.hotswapCount     += 1
+    arch.jumpHotswapRaw(arch.addrOf[tcb.CoreLocal](core))
+}
