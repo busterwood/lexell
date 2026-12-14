@@ -38,6 +38,7 @@ import "./iommu"
 import "./vfio"
 import "./acpi"
 import "./lexfs"
+import "./procfs"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1666,6 +1667,102 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 19 {
+        core0.cpuCount = 2
+        core0.ticks = 5230
+        core0.busyTicks = 1200
+        core0.idleTicks = 3800
+        core0.idleWakeups = 450
+        core0.syscallsHandled = 300
+        core0.timerPreempts = 120
+        core0.nextPid = 4
+        core0.dynArenaBase = 0
+        for t in 0..tcb.MAX_TCBS {
+            core0.tcbs[t].state = tcb.TaskState.Free
+            core0.tcbs[t].id = 0
+        }
+        core0.tcbs[0].state = tcb.TaskState.Running
+        core0.tcbs[0].id = 1
+        core0.tcbs[0].tgid = 1
+        core0.tcbs[0].pgid = 1
+        core0.tcbs[0].parentIdx = 0xff
+        core0.tcbs[0].generation = 1
+        core0.tcbs[0].utimeTicks = 250
+        core0.tcbs[0].brkBase = 0x400000
+        core0.tcbs[0].brkCurrent = 0x410000
+        core0.tcbs[0].execPathLen = 9
+        copyLit(mut &core0.tcbs[0].execPath, 0, "/bin/init")
+
+        core0.tcbs[1].state = tcb.TaskState.Waiting
+        core0.tcbs[1].id = 2
+        core0.tcbs[1].tgid = 2
+        core0.tcbs[1].pgid = 2
+        core0.tcbs[1].parentIdx = 0
+        core0.tcbs[1].generation = 2
+        core0.tcbs[1].utimeTicks = 140
+        core0.tcbs[1].brkBase = 0x500000
+        core0.tcbs[1].brkCurrent = 0x520000
+        core0.tcbs[1].execPathLen = 9
+        copyLit(mut &core0.tcbs[1].execPath, 0, "/bin/htop")
+
+        // Verify lookupPath & expandSelfPath
+        let mRoot = procfs.lookupPath(core0, "/proc".bytes())
+        if mRoot.kind != procfs.PROC_MATCH_ROOT { return 1901 }
+        let mStat = procfs.lookupPath(core0, "/proc/stat".bytes())
+        if mStat.kind != procfs.PROC_MATCH_G_FILE || mStat.subkind != procfs.PROC_G_STAT { return 1902 }
+        let mPidDir = procfs.lookupPath(core0, "/proc/2".bytes())
+        if mPidDir.kind != procfs.PROC_MATCH_PID_DIR || mPidDir.pid != 2 { return 1903 }
+        let mPidStat = procfs.lookupPath(core0, "/proc/2/stat".bytes())
+        if mPidStat.kind != procfs.PROC_MATCH_P_FILE || mPidStat.subkind != procfs.PROC_P_STAT { return 1904 }
+        let mDead = procfs.lookupPath(core0, "/proc/99/stat".bytes())
+        if mDead.kind != procfs.PROC_MATCH_NONE { return 1905 }
+        var exp: [64]byte = [0; 64]
+        let elen = procfs.expandSelfPath(2, "/proc/self/status".bytes(), mut &exp, true)
+        if elen != 14 || !uaccess.bytesEqStr(&exp[0..elen], "/proc/2/status") { return 1906 }
+
+        // Verify getdents on /proc and /proc/2 (zero-leak)
+        let baseline = core0.pool.livePages()
+        let dirCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
+            Ok(c) { c } Err(_) { return 1908 }
+        }
+        let dirPhys = match core0.pool.allocZeroed(pm) {
+            Some(p) { p } None { return 1908 }
+        }
+        match vm.mapUserPage(mut &core0.pool, pm, dirCr3, 0x400000, dirPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_) {} Err(_) { return 1908 }
+        }
+        core0.tcbs[0].regs.cr3 = dirCr3
+        core0.tcbs[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 0, offset: 0}
+        let dRootLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
+        if dRootLen == 0 || dRootLen > 4096 { return 1909 }
+        let dRootSlice = pm.sliceMut[byte](dirPhys, 4096)
+        // Copy /proc dirents to STAGE4_DATA_PHYS + 13824 for C inspection
+        let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 16384)
+        for i in 0..16384 { out[i] = 0 }
+        for i in 0..int(dRootLen) { out[13824 + i] = dRootSlice[i] }
+        core0.tcbs[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 2, offset: 0}
+        let dPidLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
+        if dPidLen == 0 || dPidLen > 1024 { return 1910 }
+        for i in 0..int(dPidLen) { out[15360 + i] = dRootSlice[i] }
+        vm.freeUserAddressSpace(mut &core0.pool, pm, dirCr3)
+        if core0.pool.livePages() != baseline { return 1911 }
+
+        // Write formatted files into STAGE4_DATA_PHYS + k*1536 for C verification
+        let l0 = procfs.formatFile(core0, procfs.PROC_G_STAT, 0, mut &out[0..1536])
+        let l1 = procfs.formatFile(core0, procfs.PROC_G_MEMINFO, 0, mut &out[1536..3072])
+        let l2 = procfs.formatFile(core0, procfs.PROC_G_UPTIME, 0, mut &out[3072..4608])
+        let l3 = procfs.formatFile(core0, procfs.PROC_G_LOADAVG, 0, mut &out[4608..6144])
+        let l4 = procfs.formatFile(core0, procfs.PROC_G_LEXKERNEL, 0, mut &out[6144..7680])
+        let l5 = procfs.formatFile(core0, procfs.PROC_P_STAT, 2, mut &out[7680..9216])
+        let l6 = procfs.formatFile(core0, procfs.PROC_P_STATUS, 2, mut &out[9216..10752])
+        let l7 = procfs.formatFile(core0, procfs.PROC_P_STATM, 2, mut &out[10752..12288])
+        let l8 = procfs.formatFile(core0, procfs.PROC_P_CMDLINE, 2, mut &out[12288..13824])
+        if l0 <= 0 || l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0 || l6 <= 0 || l7 <= 0 || l8 <= 0 {
+            return 1907
+        }
+        return 0
+    }
+
     return 999
 }
 """
@@ -2016,6 +2113,73 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 18 (AMD-Vi v1 PT) failed rc=%d\\n", rc); return 1; }
     printf("PASS D5 Host: AMD-Vi 4-level v1 PT (PR=1, NextLevel=3/2/1/0, IR/IW) map/unmap/free (0 leaked frames)\\n");
+
+    /* ---- Step 19: Milestone G1 /proc Virtual Filesystem Formatting & Lookup ---- */
+    rc = bspMain(19, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 19 (/proc) failed rc=%d\\n", rc); return 1; }
+    {
+        const char *p_base = (const char *)(ram + STAGE4_DATA_PHYS);
+        const char *p_stat = p_base + 0;
+        const char *p_mem  = p_base + 1536;
+        const char *p_up   = p_base + 3072;
+        const char *p_load = p_base + 4608;
+        const char *p_lk   = p_base + 6144;
+        const char *p_pstat = p_base + 7680;
+        const char *p_pstatus = p_base + 9216;
+        const char *p_pstatm = p_base + 10752;
+        const char *p_pcmd = p_base + 12288;
+
+        assert(strstr(p_stat, "cpu  120 0 23 903 0 0 0 0 0 0\\n") != NULL);
+        assert(strstr(p_stat, "cpu0 120 0 23 380 0 0 0 0 0 0\\n") != NULL);
+        assert(strstr(p_stat, "cpu1 0 0 0 523 0 0 0 0 0 0\\n") != NULL);
+        assert(strstr(p_stat, "ctxt 420\\nbtime 1700000000\\nprocesses 4\\nprocs_running 1\\nprocs_blocked 0\\n") != NULL);
+        assert(strstr(p_mem, "MemTotal:") != NULL && strstr(p_mem, "MemFree:") != NULL && strstr(p_mem, "MemAvailable:") != NULL && strstr(p_mem, "SReclaimable:") != NULL);
+        assert(strcmp(p_up, "5.23 9.03\\n") == 0);
+        assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
+        assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0\\n") != NULL);
+        assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
+        /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
+        int fields = 0, in_tok = 0;
+        for (const char *q = p_pstat; *q && *q != '\\n'; q++) {
+            if (*q == ' ') { in_tok = 0; } else if (!in_tok) { in_tok = 1; fields++; }
+        }
+        assert(fields == 52);
+        assert(strstr(p_pstatus, "Name:\\thtop\\nState:\\tS (sleeping)\\nTgid:\\t2\\nPid:\\t2\\nPPid:\\t1\\n") != NULL);
+        assert(strstr(p_pstatus, "VmSize:\\t640 kB\\nVmRSS:\\t640 kB\\nThreads:\\t1\\n") != NULL);
+        assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
+        assert(strcmp(p_pcmd, "/bin/htop") == 0);
+        /* Verify /proc & /proc/2 getdents64 dirent names */
+        const char *req_root[] = { ".", "..", "stat", "meminfo", "loadavg", "uptime", "lexkernel", "ffdc", "acpi", "pci", "fb", "self", "1", "2" };
+        const uint8_t *d_root = (const uint8_t *)(p_base + 13824);
+        int seen_root = 0;
+        for (int off = 0; off < 1536; ) {
+            uint16_t rl = (uint16_t)d_root[off + 16] | ((uint16_t)d_root[off + 17] << 8);
+            if (rl == 0) break;
+            const char *nm = (const char *)(d_root + off + 19);
+            for (int k = 0; k < 14; k++) {
+                if (strcmp(nm, req_root[k]) == 0) seen_root |= (1 << k);
+            }
+            off += rl;
+        }
+        assert(seen_root == ((1 << 14) - 1));
+        const char *req_pid[] = { ".", "..", "stat", "statm", "cmdline", "status" };
+        const uint8_t *d_pid = (const uint8_t *)(p_base + 15360);
+        int seen_pid = 0;
+        for (int off = 0; off < 1024; ) {
+            uint16_t rl = (uint16_t)d_pid[off + 16] | ((uint16_t)d_pid[off + 17] << 8);
+            if (rl == 0) break;
+            const char *nm = (const char *)(d_pid + off + 19);
+            for (int k = 0; k < 6; k++) {
+                if (strcmp(nm, req_pid[k]) == 0) seen_pid |= (1 << k);
+            }
+            off += rl;
+        }
+        assert(seen_pid == ((1 << 6) - 1));
+    }
+    printf("PASS G1 Host: /proc/stat, meminfo, uptime, loadavg, lexkernel, /proc/<pid>/* (52 fields) + getdents64 + lookup/self\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

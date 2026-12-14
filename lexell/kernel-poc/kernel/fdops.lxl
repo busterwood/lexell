@@ -10,6 +10,7 @@ import "./lexfs"
 import "./net"
 import "./ffdc"
 import "./uaccess"
+import "./procfs"
 
 pub const O_ACCMODE: u64           = 3
 pub const O_CREAT: u64             = 0x40
@@ -338,6 +339,20 @@ pub fn resolveUserPath(
     if core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_LEXFS_DIR {
         return RESOLVE_NEEDS_LEXFS_DIR
     }
+    if core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_PROC_DIR {
+        var pBase: [16]byte = [0; 16]
+        var pLen = 0
+        let pid = core.tcbs[idx].fds[int(dirfdU64)].targetIdx
+        let pStr: &str = "/proc"
+        let ps = pStr.bytes()
+        for k in 0..len(ps) { pBase[k] = ps[k]; pLen += 1 }
+        if pid > 0 {
+            pBase[pLen] = byte('/'); pLen += 1
+            procfs.appendU64(mut &pBase, mut &pLen, u64(pid))
+        }
+        let nlen = vfs.CoreVfs.normalizePath(&pBase[0..pLen], rawSlice, out)
+        return if nlen < 0 { -36 } else { i32(nlen) }
+    }
     if core.tcbs[idx].fds[int(dirfdU64)].kind != tcb.FD_VFS_DIR {
         return -20 // -ENOTDIR
     }
@@ -369,7 +384,17 @@ pub fn resolveUserPathEx(
         return nlen
     }
     let stopAtMnt = core.lexfs.mounted != 0 || core.lexfs.starting != 0 || core.lexfs.wasMounted != 0
-    return core.vfs.resolvePath(pm, &rawNorm[0..int(nlen)], followLast, stopAtMnt, out)
+    let rlen = core.vfs.resolvePath(pm, &rawNorm[0..int(nlen)], followLast, stopAtMnt, out)
+    if rlen > 0 {
+        var expBuf: [64]byte = [0; 64]
+        let elen = procfs.expandSelfPath(core.tcbs[idx].id, &out[0..int(rlen)], mut &expBuf, followLast)
+        if elen > 0 {
+            if elen > len(out) { return -36 }
+            for k in 0..elen { out[k] = expBuf[k] }
+            return i32(elen)
+        }
+    }
+    return rlen
 }
 
 pub fn fdPollEvents(core: &tcb.CoreLocal, idx: int, fd: i32): u32 {
@@ -576,6 +601,8 @@ pub fn fillStatForFd(core: mut &tcb.CoreLocal, _pm: arch.PhysMapper, fe: tcb.FdE
         fillStatForProcAcpi(core, st)
     } else if fe.kind == tcb.FD_PROC_PCI {
         fillStatForProcPci(core, st)
+    } else if fe.kind == tcb.FD_PROC_DIR || fe.kind == tcb.FD_PROC_FILE {
+        procfs.fillStatForEntry(core, fe, st)
     } else if fe.kind == tcb.FD_DEV_FB0 {
         fillStatForFb0(core, st)
     } else if fe.kind == tcb.FD_NVME_DEV {
@@ -657,6 +684,11 @@ fn fillStatForPath(
         fillStatForProcPci(core, st)
         return 0
     }
+    let pmRes = procfs.lookupPath(core, normSlice)
+    if pmRes.kind != procfs.PROC_MATCH_NONE {
+        procfs.fillStatForMatch(core, pmRes, core.tcbs[idx].id, st)
+        return 0
+    }
     let nodeIdx = core.vfs.find(normSlice)
     if nodeIdx < 0 {
         return -2 // -ENOENT
@@ -720,6 +752,29 @@ pub fn sysOpen(
         if newFd < 0 { return ~u64(23) }
         core.tcbs[idx].fds[newFd] = tcb.FdEntry{kind: procKind, flags: fdFlags, targetIdx: 0, offset: 0}
         return u64(newFd)
+    }
+    let pmRes = procfs.lookupPath(core, normSlice)
+    if pmRes.kind == procfs.PROC_MATCH_ROOT || pmRes.kind == procfs.PROC_MATCH_PID_DIR {
+        if (flags & O_ACCMODE) != 0 { return ~u64(20) }
+        let newFd = allocFd(core, idx, 0)
+        if newFd < 0 { return ~u64(23) }
+        core.tcbs[idx].fds[newFd] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: fdFlags, targetIdx: pmRes.pid, offset: 0}
+        return u64(newFd)
+    }
+    if pmRes.kind == procfs.PROC_MATCH_G_FILE || pmRes.kind == procfs.PROC_MATCH_P_FILE {
+        if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
+        if (flags & O_ACCMODE) != 0 { return ~u64(12) }
+        let newFd = allocFd(core, idx, 0)
+        if newFd < 0 { return ~u64(23) }
+        let pFlags = (fdFlags & 0x1f) | ((pmRes.subkind & 7) << 5)
+        core.tcbs[idx].fds[newFd] = tcb.FdEntry{kind: tcb.FD_PROC_FILE, flags: pFlags, targetIdx: pmRes.pid, offset: 0}
+        return u64(newFd)
+    }
+    if pmRes.kind == procfs.PROC_MATCH_SELF_LNK || pmRes.kind == procfs.PROC_MATCH_PID_EXE {
+        return ~u64(39) // -ELOOP
+    }
+    if procfs.isProcPrefix(normSlice) {
+        return ~u64(1) // -ENOENT
     }
 
     var nodeIdx = core.vfs.find(normSlice)
@@ -915,6 +970,11 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     } else if fe.kind == tcb.FD_PROC_PCI {
         var tmp: [2048]byte = [0; 2048]
         sz = core.vfio.formatProcPci(mut &core.acpi, core.hhdmBase, mut &tmp)
+    } else if fe.kind == tcb.FD_PROC_FILE {
+        var tmp: [1536]byte = [0; 1536]
+        sz = procfs.formatFile(core, (fe.flags >> 5) & 7, fe.targetIdx, mut &tmp)
+    } else if fe.kind == tcb.FD_PROC_DIR {
+        sz = 0
     } else if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
         sz = int(core.vfs.nodes[int(fe.targetIdx)].size)
     } else if (fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR) && whence != 2 {
@@ -1148,6 +1208,23 @@ pub fn sysFchdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u6
         }
         return 0
     }
+    if fe.kind == tcb.FD_PROC_DIR {
+        var pLen = 0
+        core.tcbs[idx].cwd = [0; 64]
+        let pStr: &str = "/proc"
+        let ps = pStr.bytes()
+        for k in 0..len(ps) { core.tcbs[idx].cwd[k] = ps[k]; pLen += 1 }
+        if fe.targetIdx > 0 {
+            core.tcbs[idx].cwd[pLen] = byte('/'); pLen += 1
+            var pidBuf: [16]byte = [0; 16]
+            var n = 0
+            procfs.appendU64(mut &pidBuf, mut &n, u64(fe.targetIdx))
+            for k in 0..n { core.tcbs[idx].cwd[pLen + k] = pidBuf[k] }
+            pLen += n
+        }
+        core.tcbs[idx].cwdLen = u16(pLen)
+        return 0
+    }
     return ~u64(19) // -ENOTDIR
 }
 
@@ -1158,6 +1235,13 @@ pub fn sysChdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa:
         return 0 -% u64(-nlen)
     }
     let normSlice = &normBuf[0..int(nlen)]
+    let pmRes = procfs.lookupPath(core, normSlice)
+    if pmRes.kind == procfs.PROC_MATCH_ROOT || pmRes.kind == procfs.PROC_MATCH_PID_DIR {
+        core.tcbs[idx].cwdLen = u16(nlen)
+        for i in 0..int(nlen) { core.tcbs[idx].cwd[i] = normBuf[i] }
+        return 0
+    }
+    if pmRes.kind != procfs.PROC_MATCH_NONE { return ~u64(19) }
     let nodeIdx = core.vfs.find(normSlice)
     if nodeIdx < 0 {
         return ~u64(1) // -ENOENT
@@ -1300,28 +1384,36 @@ pub fn sysReadlink(
         return 0 -% u64(-nlen)
     }
     let normSlice = &normBuf[0..int(nlen)]
-    if uaccess.bytesEqStr(normSlice, "/proc/self/exe") {
+    let pmRes = procfs.lookupPath(core, normSlice)
+    if pmRes.kind == procfs.PROC_MATCH_SELF_LNK {
+        var pidBuf: [16]byte = [0; 16]
+        var pLen = 0
+        procfs.appendU64(mut &pidBuf, mut &pLen, u64(core.tcbs[idx].id))
+        let copyLen = if bufSiz < u64(pLen) { int(bufSiz) } else { pLen }
+        return if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, bufVa, &pidBuf[0..copyLen]) {
+            u64(copyLen)
+        } else { ~u64(13) }
+    }
+    if pmRes.kind == procfs.PROC_MATCH_PID_EXE {
+        let t = int(pmRes.tcbIdx)
         let cr3 = core.tcbs[idx].regs.cr3
         var exeBuf: [64]byte = [0; 64]
-        var exeLen = int(core.tcbs[idx].execPathLen)
+        var exeLen = int(core.tcbs[t].execPathLen)
         if exeLen <= 0 || exeLen > 64 {
             let defStr: &str = "/bin/init"
             let defExe = defStr.bytes()
             exeLen = len(defExe)
-            for i in 0..exeLen {
-                exeBuf[i] = defExe[i]
-            }
+            for i in 0..exeLen { exeBuf[i] = defExe[i] }
         } else {
-            for i in 0..exeLen {
-                exeBuf[i] = core.tcbs[idx].execPath[i]
-            }
+            for i in 0..exeLen { exeBuf[i] = core.tcbs[t].execPath[i] }
         }
         let copyLen = if bufSiz < u64(exeLen) { int(bufSiz) } else { exeLen }
         return if uaccess.copyToUser(mut &core.pool, pm, cr3, bufVa, &exeBuf[0..copyLen]) {
             u64(copyLen)
-        } else {
-            ~u64(13) // -EFAULT
-        }
+        } else { ~u64(13) }
+    }
+    if pmRes.kind != procfs.PROC_MATCH_NONE {
+        return ~u64(21) // -EINVAL
     }
     let nodeIdx = core.vfs.find(normSlice)
     if nodeIdx >= 0 {
@@ -1464,6 +1556,7 @@ pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
        uaccess.bytesEqStr(normSlice, "/proc/fb") ||
        uaccess.bytesEqStr(normSlice, "/proc/acpi") ||
        uaccess.bytesEqStr(normSlice, "/proc/pci") ||
+       procfs.lookupPath(core, normSlice).kind != procfs.PROC_MATCH_NONE ||
        core.vfs.find(normSlice) >= 0 {
         return 0
     }
@@ -1475,6 +1568,10 @@ pub fn sysGetdents64(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd
         return ~u64(8) // -EBADF
     }
     let feKind = core.tcbs[idx].fds[int(fd)].kind
+    if feKind == tcb.FD_PROC_DIR {
+        if dirpVa == 0 { return ~u64(13) }
+        return procfs.getdents(core, pm, idx, int(fd), dirpVa, count)
+    }
     if feKind != tcb.FD_VFS_DIR {
         return ~u64(19) // -ENOTDIR
     }
@@ -1766,6 +1863,20 @@ pub fn readProcPci(
 ): u64 {
     var sbuf: [2048]byte = [0; 2048]
     let totalLen = core.vfio.formatProcPci(mut &core.acpi, core.hhdmBase, mut &sbuf)
+    return copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
+}
+
+pub fn readProcFile(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: int,
+    userVa: u64,
+    count: u64
+): u64 {
+    let fe = core.tcbs[idx].fds[fd]
+    var sbuf: [1536]byte = [0; 1536]
+    let totalLen = procfs.formatFile(core, (fe.flags >> 5) & 7, fe.targetIdx, mut &sbuf)
     return copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
 }
 

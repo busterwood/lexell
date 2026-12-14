@@ -4661,6 +4661,115 @@ def test_gate37_c_busybox_on_ext4(tmpdir: Path, kbuild: Path, expected_summary: 
     print(f"  VERIFIED Gate 36 == Gate 37 /mnt/bb/summary.txt byte-for-byte match ({len(c_summary)} bytes)!")
 
 
+def test_gate38_procfs_and_htop(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 38] Booting Milestone G1 (/proc + native Lexell htop --once + busybox ps/free/uptime)...")
+    g38_dir = tmpdir / "gate38_procfs_htop"
+    iso_root = g38_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    htop_bin = g38_dir / "htop"
+    run_checked(
+        [str(LXLC), str(REPO_ROOT / "lexell" / "cmd" / "htop.lxl"), "-O", "-o", str(htop_bin)],
+        env={"LXL_LIB": str(LXL_LIB)},
+    )
+    bb_bin = tmpdir / "lexell_busybox"
+    if not bb_bin.exists():
+        run_checked(
+            [str(LXLC), str(REPO_ROOT / "lexell" / "busybox" / "busybox.lxl"), "-O", "-o", str(bb_bin)],
+            env={"LXL_LIB": str(LXL_LIB)},
+        )
+
+    launcher_elf = boot_dir / "procfs_htop_test.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "procfs_htop_test.c"),
+        "-o", str(launcher_elf),
+    ])
+
+    host_libs = collect_host_ldd_libs([htop_bin, bb_bin])
+    print(f"  [Gate 38] Packaging htop ({htop_bin.stat().st_size} B) + busybox ({bb_bin.stat().st_size} B) + deps: {sorted(host_libs.keys())}")
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "bin/htop", htop_bin.read_bytes(), 0o755)
+        add_tar_bytes(tf, "bin/busybox", bb_bin.read_bytes(), 0o755)
+        add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+        for arcname, real_path in sorted(host_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+            else:
+                add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/procfs_htop_test.elf\n"
+        "    module_cmdline: procfs_htop_test\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_path = g38_dir / "disk.raw"
+    disk_path.write_bytes(DISK_LINE * 16384)
+
+    iso_path = g38_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=90, smp=2)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate 38 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] mounted ustar initramfs",
+        "=== /proc/stat ===",
+        "=== /proc/meminfo ===",
+        "=== /proc/loadavg ===",
+        "=== /proc/uptime ===",
+        "=== /proc/lexkernel ===",
+        "=== /proc/self/status ===",
+        "=== /bin/htop --once ===",
+        "=== /bin/busybox ps ===",
+        "=== /bin/busybox free ===",
+        "=== /bin/busybox uptime ===",
+        "[procfs_htop_test @ core 0] ALL GATE 38 PROCFS + HTOP + BUSYBOX CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 38 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 38 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(
+            f"Gate 38 leaked physical frames! Expected live_pages == 22 (zero-leak baseline), got live_pages={live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+
+    print(
+        f"  PASS Gate 38 (Milestone G1 /proc + htop --once + ps/free/uptime): QEMU exit=33, "
+        f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -4700,11 +4809,12 @@ def main() -> int:
         test_gate35_amd_vi_iommu(tmpdir, kbuild)
         g36_summary = test_gate36_lexell_busybox_on_ext4(tmpdir, kbuild)
         test_gate37_c_busybox_on_ext4(tmpdir, kbuild, g36_summary)
+        test_gate38_procfs_and_htop(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-37) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-38) PASSED!")
     return 0
 
 

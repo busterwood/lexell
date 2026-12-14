@@ -1,0 +1,548 @@
+// kernel/procfs.lxl -- Virtual /proc filesystem generator (global & per-PID stats, getdents64, /proc/self)
+import "arch"
+import "./tcb"
+import "./pmm"
+import "./lexfs"
+import "./uaccess"
+import "./ring"
+
+pub const PROC_MATCH_NONE: byte     = 0
+pub const PROC_MATCH_ROOT: byte     = 1
+pub const PROC_MATCH_PID_DIR: byte  = 2
+pub const PROC_MATCH_G_FILE: byte   = 3
+pub const PROC_MATCH_P_FILE: byte   = 4
+pub const PROC_MATCH_SELF_LNK: byte = 5
+pub const PROC_MATCH_PID_EXE: byte  = 6
+
+pub const PROC_G_STAT: byte      = 0
+pub const PROC_G_MEMINFO: byte   = 1
+pub const PROC_G_LOADAVG: byte   = 2
+pub const PROC_G_UPTIME: byte    = 3
+pub const PROC_G_LEXKERNEL: byte = 4
+
+pub const PROC_P_STAT: byte    = 0
+pub const PROC_P_STATM: byte   = 1
+pub const PROC_P_CMDLINE: byte = 2
+pub const PROC_P_STATUS: byte  = 3
+
+const DT_DIR: byte = 4
+const DT_REG: byte = 8
+const DT_LNK: byte = 10
+
+pub type ProcMatch = value record {
+    pub kind: byte
+    pub subkind: byte
+    pub pid: u16
+    pub tcbIdx: i32
+}
+
+fn noneMatch(): ProcMatch {
+    return ProcMatch{kind: PROC_MATCH_NONE, subkind: 0, pid: 0, tcbIdx: -1}
+}
+
+fn appendByte(buf: mut &[byte], pos: mut &int, b: byte) {
+    if pos < len(buf) {
+        buf[pos] = b
+        pos += 1
+    }
+}
+
+fn appendBytes(buf: mut &[byte], pos: mut &int, src: &[byte]) {
+    for i in 0..len(src) {
+        if pos >= len(buf) { break }
+        buf[pos] = src[i]
+        pos += 1
+    }
+}
+
+fn appendStr(buf: mut &[byte], pos: mut &int, s: &str) {
+    appendBytes(buf, pos, s.bytes())
+}
+
+pub fn appendU64(buf: mut &[byte], pos: mut &int, val: u64) {
+    if val == 0 {
+        appendByte(buf, pos, byte('0'))
+        return
+    }
+    var tmp: [24]byte = [0; 24]
+    var n = 0
+    var v = val
+    while v > 0 && n < 24 {
+        tmp[n] = byte('0') + byte(v % 10)
+        v /= 10
+        n += 1
+    }
+    var k = n - 1
+    while k >= 0 {
+        appendByte(buf, pos, tmp[k])
+        k -= 1
+    }
+}
+
+fn appendU64Pad2(buf: mut &[byte], pos: mut &int, val: u64) {
+    let v = val % 100
+    appendByte(buf, pos, byte('0') + byte(v / 10))
+    appendByte(buf, pos, byte('0') + byte(v % 10))
+}
+
+fn appendMemLine(buf: mut &[byte], pos: mut &int, label: &str, kb: u64) {
+    appendStr(buf, pos, label)
+    appendStr(buf, pos, "       ")
+    appendU64(buf, pos, kb)
+    appendStr(buf, pos, " kB\n")
+}
+
+fn isTaskActive(st: tcb.TaskState): bool {
+    match st {
+        tcb.TaskState.Free { return false }
+        else { return true }
+    }
+}
+
+fn taskStateChar(st: tcb.TaskState): byte {
+    match st {
+        tcb.TaskState.Ready   { return byte('R') }
+        tcb.TaskState.Running { return byte('R') }
+        tcb.TaskState.Waiting { return byte('S') }
+        tcb.TaskState.Zombie  { return byte('Z') }
+        tcb.TaskState.Free    { return byte('Z') }
+    }
+}
+
+pub fn findTcbByPid(core: &tcb.CoreLocal, pid: u16): int {
+    if pid == 0 { return -1 }
+    for t in 0..tcb.MAX_TCBS {
+        if isTaskActive(core.tcbs[t].state) && core.tcbs[t].id == pid {
+            return t
+        }
+    }
+    return -1
+}
+
+pub fn isProcPrefix(path: &[byte]): bool {
+    if len(path) == 5 && uaccess.bytesEqStr(path, "/proc") { return true }
+    return len(path) >= 6 && path[0] == byte('/') && path[1] == byte('p') &&
+        path[2] == byte('r') && path[3] == byte('o') && path[4] == byte('c') && path[5] == byte('/')
+}
+
+pub fn lookupPath(core: &tcb.CoreLocal, path: &[byte]): ProcMatch {
+    if !isProcPrefix(path) { return noneMatch() }
+    if len(path) == 5 {
+        return ProcMatch{kind: PROC_MATCH_ROOT, subkind: 0, pid: 0, tcbIdx: -1}
+    }
+    let rest = &path[6..len(path)]
+    if uaccess.bytesEqStr(rest, "stat")      { return ProcMatch{kind: PROC_MATCH_G_FILE, subkind: PROC_G_STAT, pid: 0, tcbIdx: -1} }
+    if uaccess.bytesEqStr(rest, "meminfo")   { return ProcMatch{kind: PROC_MATCH_G_FILE, subkind: PROC_G_MEMINFO, pid: 0, tcbIdx: -1} }
+    if uaccess.bytesEqStr(rest, "loadavg")   { return ProcMatch{kind: PROC_MATCH_G_FILE, subkind: PROC_G_LOADAVG, pid: 0, tcbIdx: -1} }
+    if uaccess.bytesEqStr(rest, "uptime")    { return ProcMatch{kind: PROC_MATCH_G_FILE, subkind: PROC_G_UPTIME, pid: 0, tcbIdx: -1} }
+    if uaccess.bytesEqStr(rest, "lexkernel") { return ProcMatch{kind: PROC_MATCH_G_FILE, subkind: PROC_G_LEXKERNEL, pid: 0, tcbIdx: -1} }
+    if uaccess.bytesEqStr(rest, "self")      { return ProcMatch{kind: PROC_MATCH_SELF_LNK, subkind: 0, pid: 0, tcbIdx: -1} }
+
+    if len(rest) == 0 || rest[0] < byte('1') || rest[0] > byte('9') { return noneMatch() }
+    var pidVal: u64 = 0
+    var i = 0
+    while i < len(rest) && rest[i] != byte('/') {
+        let ch = rest[i]
+        if ch < byte('0') || ch > byte('9') { return noneMatch() }
+        pidVal = pidVal * 10 + u64(ch - byte('0'))
+        if pidVal > 65535 { return noneMatch() }
+        i += 1
+    }
+    let tIdx = findTcbByPid(core, u16(pidVal))
+    if tIdx < 0 { return noneMatch() }
+    if i == len(rest) {
+        return ProcMatch{kind: PROC_MATCH_PID_DIR, subkind: 0, pid: u16(pidVal), tcbIdx: i32(tIdx)}
+    }
+    let sub = &rest[(i + 1)..len(rest)]
+    if uaccess.bytesEqStr(sub, "stat")    { return ProcMatch{kind: PROC_MATCH_P_FILE, subkind: PROC_P_STAT, pid: u16(pidVal), tcbIdx: i32(tIdx)} }
+    if uaccess.bytesEqStr(sub, "statm")   { return ProcMatch{kind: PROC_MATCH_P_FILE, subkind: PROC_P_STATM, pid: u16(pidVal), tcbIdx: i32(tIdx)} }
+    if uaccess.bytesEqStr(sub, "cmdline") { return ProcMatch{kind: PROC_MATCH_P_FILE, subkind: PROC_P_CMDLINE, pid: u16(pidVal), tcbIdx: i32(tIdx)} }
+    if uaccess.bytesEqStr(sub, "status")  { return ProcMatch{kind: PROC_MATCH_P_FILE, subkind: PROC_P_STATUS, pid: u16(pidVal), tcbIdx: i32(tIdx)} }
+    if uaccess.bytesEqStr(sub, "exe")     { return ProcMatch{kind: PROC_MATCH_PID_EXE, subkind: 0, pid: u16(pidVal), tcbIdx: i32(tIdx)} }
+    return noneMatch()
+}
+
+pub fn expandSelfPath(callerPid: u16, path: &[byte], out: mut &[byte], followSelf: bool): int {
+    let n = len(path)
+    let isExact = (n == 10 && uaccess.bytesEqStr(path, "/proc/self"))
+    let isSub   = (n > 10 && uaccess.bytesEqStr(&path[0..11], "/proc/self/"))
+    if !isSub && !(isExact && followSelf) {
+        return -1
+    }
+    var pos = 0
+    appendStr(out, mut &pos, "/proc/")
+    appendU64(out, mut &pos, u64(callerPid))
+    if isSub {
+        appendBytes(out, mut &pos, &path[10..n])
+    }
+    if pos < len(out) { out[pos] = 0 }
+    return pos
+}
+
+fn readCoreField(core: &tcb.CoreLocal, c: int, fieldPtr: &u64): u64 {
+    if core.dynArenaBase == 0 || c == int(core.coreId) {
+        return arch.loadAcquireU64(fieldPtr)
+    }
+    let off = arch.addrOf[u64](fieldPtr) - arch.addrOf[tcb.CoreLocal](core)
+    let slot = arch.virtSliceMut[u64](core.dynArenaBase + u64(c) * 262144 + off, 1)
+    return arch.loadAcquireU64(&slot[0])
+}
+
+fn countTasks(core: &tcb.CoreLocal, outRun: mut &u64, outTotal: mut &u64) {
+    var r: u64 = 0
+    var tot: u64 = 0
+    for t in 0..tcb.MAX_TCBS {
+        match core.tcbs[t].state {
+            tcb.TaskState.Ready, tcb.TaskState.Running { r += 1; tot += 1 }
+            tcb.TaskState.Waiting, tcb.TaskState.Zombie { tot += 1 }
+            tcb.TaskState.Free {}
+        }
+    }
+    if r == 0 { r = 1 }
+    if tot == 0 { tot = 1 }
+    outRun = r
+    outTotal = tot
+}
+
+fn appendCpuStatLine(buf: mut &[byte], pos: mut &int, idx: int, userJ: u64, sysJ: u64, idleJ: u64) {
+    appendStr(buf, pos, "cpu")
+    if idx < 0 {
+        appendStr(buf, pos, "  ")
+    } else {
+        appendU64(buf, pos, u64(idx))
+        appendByte(buf, pos, byte(' '))
+    }
+    appendU64(buf, pos, userJ); appendStr(buf, pos, " 0 ")
+    appendU64(buf, pos, sysJ); appendByte(buf, pos, byte(' '))
+    appendU64(buf, pos, idleJ); appendStr(buf, pos, " 0 0 0 0 0 0\n")
+}
+
+fn formatStatFile(core: &tcb.CoreLocal, out: mut &[byte]): int {
+    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    var totUserJ: u64 = 0
+    var totSysJ: u64 = 0
+    var totIdleJ: u64 = 0
+    var totCtxt: u64 = 0
+    var perUser: [16]u64 = [0; 16]
+    var perSys: [16]u64 = [0; 16]
+    var perIdle: [16]u64 = [0; 16]
+
+    for c in 0..nCpus {
+        var tMs: u64 = 0
+        var bMs: u64 = 0
+        var iMs: u64 = 0
+        if core.dynArenaBase != 0 || c == int(core.coreId) || (core.dynArenaBase == 0 && c == 0) {
+            tMs = readCoreField(core, c, &core.ticks)
+            bMs = readCoreField(core, c, &core.busyTicks)
+            iMs = readCoreField(core, c, &core.idleTicks)
+            totCtxt += readCoreField(core, c, &core.syscallsHandled) + readCoreField(core, c, &core.timerPreempts)
+        } else {
+            tMs = core.ticks
+            iMs = core.ticks
+        }
+        let sMs = if tMs > (bMs + iMs) { tMs - bMs - iMs } else { 0 }
+        perUser[c] = bMs / 10
+        perSys[c]  = sMs / 10
+        perIdle[c] = iMs / 10
+        totUserJ += perUser[c]
+        totSysJ  += perSys[c]
+        totIdleJ += perIdle[c]
+    }
+
+    var pos = 0
+    appendCpuStatLine(out, mut &pos, -1, totUserJ, totSysJ, totIdleJ)
+    for c in 0..nCpus {
+        appendCpuStatLine(out, mut &pos, c, perUser[c], perSys[c], perIdle[c])
+    }
+    var runCnt: u64 = 0
+    var totCnt: u64 = 0
+    countTasks(core, mut &runCnt, mut &totCnt)
+    let procs = if core.nextPid > 0 { u64(core.nextPid) } else { 1 }
+    appendStr(out, mut &pos, "ctxt "); appendU64(out, mut &pos, totCtxt); appendByte(out, mut &pos, byte('\n'))
+    appendStr(out, mut &pos, "btime 1700000000\n")
+    appendStr(out, mut &pos, "processes "); appendU64(out, mut &pos, procs); appendByte(out, mut &pos, byte('\n'))
+    appendStr(out, mut &pos, "procs_running "); appendU64(out, mut &pos, runCnt); appendByte(out, mut &pos, byte('\n'))
+    appendStr(out, mut &pos, "procs_blocked 0\n")
+    return pos
+}
+
+fn formatMeminfoFile(core: &tcb.CoreLocal, out: mut &[byte]): int {
+    let freeFrames = ((core.pool.bumpEnd - core.pool.bumpNext) >> 12) + core.pool.freeCount
+    let totalFrames = freeFrames + core.pool.livePages()
+    let totalKb = totalFrames * 4
+    let freeKb  = freeFrames * 4
+    var pos = 0
+    appendMemLine(out, mut &pos, "MemTotal:", totalKb)
+    appendMemLine(out, mut &pos, "MemFree:", freeKb)
+    appendMemLine(out, mut &pos, "MemAvailable:", freeKb)
+    appendMemLine(out, mut &pos, "Buffers:", 0)
+    appendMemLine(out, mut &pos, "Cached:", 0)
+    appendMemLine(out, mut &pos, "SReclaimable:", 0)
+    appendMemLine(out, mut &pos, "SwapTotal:", 0)
+    appendMemLine(out, mut &pos, "SwapFree:", 0)
+    return pos
+}
+
+fn formatGlobalAux(core: &tcb.CoreLocal, subkind: byte, out: mut &[byte]): int {
+    var pos = 0
+    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    if subkind == PROC_G_LOADAVG {
+        var runCnt: u64 = 0
+        var totCnt: u64 = 0
+        countTasks(core, mut &runCnt, mut &totCnt)
+        let lastPid = if core.nextPid > 1 { u64(core.nextPid - 1) } else { 1 }
+        appendStr(out, mut &pos, "0.10 0.05 0.02 ")
+        appendU64(out, mut &pos, runCnt); appendByte(out, mut &pos, byte('/')); appendU64(out, mut &pos, totCnt)
+        appendByte(out, mut &pos, byte(' ')); appendU64(out, mut &pos, lastPid); appendByte(out, mut &pos, byte('\n'))
+        return pos
+    }
+    var idleSum: u64 = 0
+    var busySum: u64 = 0
+    var wakeSum: u64 = 0
+    var sysSum: u64 = 0
+    var preSum: u64 = 0
+    for c in 0..nCpus {
+        if core.dynArenaBase != 0 || c == int(core.coreId) || (core.dynArenaBase == 0 && c == 0) {
+            busySum += readCoreField(core, c, &core.busyTicks)
+            idleSum += readCoreField(core, c, &core.idleTicks)
+            wakeSum += readCoreField(core, c, &core.idleWakeups)
+            sysSum  += readCoreField(core, c, &core.syscallsHandled)
+            preSum  += readCoreField(core, c, &core.timerPreempts)
+        } else {
+            idleSum += core.ticks
+        }
+    }
+    let ticksNow = core.ticks
+    if subkind == PROC_G_UPTIME {
+        appendU64(out, mut &pos, ticksNow / 1000); appendByte(out, mut &pos, byte('.')); appendU64Pad2(out, mut &pos, (ticksNow % 1000) / 10)
+        appendByte(out, mut &pos, byte(' '))
+        appendU64(out, mut &pos, idleSum / 1000); appendByte(out, mut &pos, byte('.')); appendU64Pad2(out, mut &pos, (idleSum % 1000) / 10)
+        appendByte(out, mut &pos, byte('\n'))
+        return pos
+    }
+    // PROC_G_LEXKERNEL
+    appendStr(out, mut &pos, "version=0.1.0-shared-nothing cpus="); appendU64(out, mut &pos, u64(nCpus))
+    appendStr(out, mut &pos, " ticks="); appendU64(out, mut &pos, ticksNow)
+    appendStr(out, mut &pos, " syscalls="); appendU64(out, mut &pos, sysSum)
+    appendStr(out, mut &pos, " preempts="); appendU64(out, mut &pos, preSum)
+    appendStr(out, mut &pos, " live_pages="); appendU64(out, mut &pos, core.pool.livePages())
+    appendStr(out, mut &pos, " busy_ticks="); appendU64(out, mut &pos, busySum)
+    appendStr(out, mut &pos, " idle_ticks="); appendU64(out, mut &pos, idleSum)
+    appendStr(out, mut &pos, " idle_wakeups="); appendU64(out, mut &pos, wakeSum)
+    appendStr(out, mut &pos, " tickless=0 tsc_mhz=0 hwp=0\n")
+    return pos
+}
+
+fn appendComm(core: &tcb.CoreLocal, tIdx: int, out: mut &[byte], pos: mut &int) {
+    let plen = int(core.tcbs[tIdx].execPathLen)
+    if plen <= 0 || plen > 64 {
+        appendStr(out, pos, "init")
+        return
+    }
+    var start = 0
+    for i in 0..plen {
+        if core.tcbs[tIdx].execPath[i] == byte('/') { start = i + 1 }
+    }
+    var cnt = 0
+    for i in start..plen {
+        if cnt >= 15 { break }
+        let ch = core.tcbs[tIdx].execPath[i]
+        if ch == 0 { break }
+        appendByte(out, pos, if ch == byte(')') || ch == byte('(') { byte('_') } else { ch })
+        cnt += 1
+    }
+    if cnt == 0 { appendStr(out, pos, "init") }
+}
+
+fn taskMemBytes(core: &tcb.CoreLocal, tIdx: int): u64 {
+    let heap = if core.tcbs[tIdx].brkCurrent > core.tcbs[tIdx].brkBase {
+        core.tcbs[tIdx].brkCurrent - core.tcbs[tIdx].brkBase
+    } else { 0 }
+    return 512 * 1024 + heap
+}
+
+fn formatPidFile(core: &tcb.CoreLocal, subkind: byte, tIdx: int, out: mut &[byte]): int {
+    var pos = 0
+    let pid = u64(core.tcbs[tIdx].id)
+    let pIdx = int(core.tcbs[tIdx].parentIdx)
+    let ppid: u64 = if pIdx >= 0 && pIdx < tcb.MAX_TCBS && isTaskActive(core.tcbs[pIdx].state) {
+        u64(core.tcbs[pIdx].id)
+    } else { 0 }
+    let pgrp = if core.tcbs[tIdx].pgid != 0 { u64(core.tcbs[tIdx].pgid) } else { pid }
+    let sid  = if core.tcbs[tIdx].tgid != 0 { u64(core.tcbs[tIdx].tgid) } else { pid }
+    let stCh = taskStateChar(core.tcbs[tIdx].state)
+    let vsize = taskMemBytes(core, tIdx)
+    let rssPages = vsize / 4096
+
+    if subkind == PROC_P_CMDLINE {
+        let plen = int(core.tcbs[tIdx].execPathLen)
+        if plen <= 0 || plen > 64 {
+            appendStr(out, mut &pos, "/bin/init")
+        } else {
+            appendBytes(out, mut &pos, &core.tcbs[tIdx].execPath[0..plen])
+        }
+        appendByte(out, mut &pos, 0)
+        return pos
+    }
+    if subkind == PROC_P_STATM {
+        appendU64(out, mut &pos, rssPages); appendByte(out, mut &pos, byte(' '))
+        appendU64(out, mut &pos, rssPages); appendStr(out, mut &pos, " 0 0 0 0 0\n")
+        return pos
+    }
+    if subkind == PROC_P_STATUS {
+        appendStr(out, mut &pos, "Name:\t"); appendComm(core, tIdx, out, mut &pos); appendByte(out, mut &pos, byte('\n'))
+        appendStr(out, mut &pos, "State:\t"); appendByte(out, mut &pos, stCh)
+        if stCh == byte('R') { appendStr(out, mut &pos, " (running)\n") }
+        else if stCh == byte('Z') { appendStr(out, mut &pos, " (zombie)\n") }
+        else { appendStr(out, mut &pos, " (sleeping)\n") }
+        appendStr(out, mut &pos, "Tgid:\t"); appendU64(out, mut &pos, sid); appendByte(out, mut &pos, byte('\n'))
+        appendStr(out, mut &pos, "Pid:\t"); appendU64(out, mut &pos, pid); appendByte(out, mut &pos, byte('\n'))
+        appendStr(out, mut &pos, "PPid:\t"); appendU64(out, mut &pos, ppid); appendByte(out, mut &pos, byte('\n'))
+        appendStr(out, mut &pos, "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n")
+        appendStr(out, mut &pos, "VmSize:\t"); appendU64(out, mut &pos, vsize / 1024); appendStr(out, mut &pos, " kB\n")
+        appendStr(out, mut &pos, "VmRSS:\t"); appendU64(out, mut &pos, rssPages * 4); appendStr(out, mut &pos, " kB\n")
+        appendStr(out, mut &pos, "Threads:\t1\n")
+        return pos
+    }
+    // PROC_P_STAT (52 fields)
+    let utime = u64(core.tcbs[tIdx].utimeTicks / 10)
+    let startTime = if core.tcbs[tIdx].generation > 0 { u64(core.tcbs[tIdx].generation) } else { 1 }
+    appendU64(out, mut &pos, pid); appendStr(out, mut &pos, " (")
+    appendComm(core, tIdx, out, mut &pos); appendStr(out, mut &pos, ") ")
+    appendByte(out, mut &pos, stCh); appendByte(out, mut &pos, byte(' '))
+    appendU64(out, mut &pos, ppid); appendByte(out, mut &pos, byte(' '))
+    appendU64(out, mut &pos, pgrp); appendByte(out, mut &pos, byte(' '))
+    appendU64(out, mut &pos, sid); appendStr(out, mut &pos, " 0 -1 0 0 0 0 0 ")
+    appendU64(out, mut &pos, utime); appendStr(out, mut &pos, " 0 0 0 20 0 1 0 ")
+    appendU64(out, mut &pos, startTime); appendByte(out, mut &pos, byte(' '))
+    appendU64(out, mut &pos, vsize); appendByte(out, mut &pos, byte(' '))
+    appendU64(out, mut &pos, rssPages)
+    for _z in 0..28 { appendStr(out, mut &pos, " 0") }
+    appendByte(out, mut &pos, byte('\n'))
+    return pos
+}
+
+pub fn formatFile(core: &tcb.CoreLocal, subkind: byte, pid: u16, out: mut &[byte]): int {
+    if pid == 0 {
+        if subkind == PROC_G_STAT { return formatStatFile(core, out) }
+        if subkind == PROC_G_MEMINFO { return formatMeminfoFile(core, out) }
+        return formatGlobalAux(core, subkind, out)
+    }
+    let tIdx = findTcbByPid(core, pid)
+    if tIdx < 0 { return 0 }
+    return formatPidFile(core, subkind, tIdx, out)
+}
+
+pub fn fillStatForMatch(core: &tcb.CoreLocal, m: ProcMatch, callerPid: u16, st: mut &[byte]) {
+    if m.kind == PROC_MATCH_ROOT {
+        lexfs.fillStatBuf(300, 0x416d, 0, 2, st)
+    } else if m.kind == PROC_MATCH_PID_DIR {
+        lexfs.fillStatBuf(1000 + u32(m.pid), 0x416d, 0, 2, st)
+    } else if m.kind == PROC_MATCH_SELF_LNK {
+        var tmp: [16]byte = [0; 16]
+        var p = 0
+        appendU64(mut &tmp, mut &p, u64(callerPid))
+        lexfs.fillStatBuf(315, 0xa1ff, u64(p), 1, st)
+    } else if m.kind == PROC_MATCH_PID_EXE {
+        let lenExe = if m.tcbIdx >= 0 { u64(core.tcbs[int(m.tcbIdx)].execPathLen) } else { 9 }
+        lexfs.fillStatBuf(10000 + u32(m.pid) * 8 + 4, 0xa1ff, lenExe, 1, st)
+    } else if m.kind == PROC_MATCH_G_FILE || m.kind == PROC_MATCH_P_FILE {
+        var tmp: [1536]byte = [0; 1536]
+        let sz = formatFile(core, m.subkind, m.pid, mut &tmp)
+        let ino: u32 = if m.pid == 0 { u32(310 + int(m.subkind)) } else { u32(10000 + int(m.pid) * 8 + int(m.subkind)) }
+        lexfs.fillStatBuf(ino, 0x8124, u64(sz), 1, st)
+    }
+}
+
+pub fn fillStatForEntry(core: &tcb.CoreLocal, fe: tcb.FdEntry, st: mut &[byte]) {
+    if fe.kind == tcb.FD_PROC_DIR {
+        let ino: u32 = if fe.targetIdx == 0 { 300 } else { 1000 + u32(fe.targetIdx) }
+        lexfs.fillStatBuf(ino, 0x416d, 0, 2, st)
+    } else {
+        let sub = (fe.flags >> 5) & 7
+        var tmp: [1536]byte = [0; 1536]
+        let sz = formatFile(core, sub, fe.targetIdx, mut &tmp)
+        let ino: u32 = if fe.targetIdx == 0 { u32(310 + int(sub)) } else { u32(10000 + int(fe.targetIdx) * 8 + int(sub)) }
+        lexfs.fillStatBuf(ino, 0x8124, u64(sz), 1, st)
+    }
+}
+
+fn procRootEntry(core: &tcb.CoreLocal, cursor: int, nameBuf: mut &[byte], dType: mut &byte, ino: mut &u64): int {
+    dType = DT_REG
+    var pos = 0
+    if cursor == 2       { ino = 310; appendStr(nameBuf, mut &pos, "stat") }
+    else if cursor == 3  { ino = 311; appendStr(nameBuf, mut &pos, "meminfo") }
+    else if cursor == 4  { ino = 312; appendStr(nameBuf, mut &pos, "loadavg") }
+    else if cursor == 5  { ino = 313; appendStr(nameBuf, mut &pos, "uptime") }
+    else if cursor == 6  { ino = 314; appendStr(nameBuf, mut &pos, "lexkernel") }
+    else if cursor == 7  { ino = 300; appendStr(nameBuf, mut &pos, "ffdc") }
+    else if cursor == 8  { ino = 302; appendStr(nameBuf, mut &pos, "acpi") }
+    else if cursor == 9  { ino = 303; appendStr(nameBuf, mut &pos, "pci") }
+    else if cursor == 10 { ino = 301; appendStr(nameBuf, mut &pos, "fb") }
+    else if cursor == 11 { ino = 315; dType = DT_LNK; appendStr(nameBuf, mut &pos, "self") }
+    else {
+        let t = cursor - 12
+        if t >= 0 && t < tcb.MAX_TCBS && isTaskActive(core.tcbs[t].state) && !core.tcbs[t].isThread && core.tcbs[t].id != 0 {
+            dType = DT_DIR
+            ino = 1000 + u64(core.tcbs[t].id)
+            appendU64(nameBuf, mut &pos, u64(core.tcbs[t].id))
+        }
+    }
+    return pos
+}
+
+pub fn getdents(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, dirpVa: u64, count: u64): u64 {
+    let targetPid = core.tcbs[idx].fds[fd].targetIdx
+    var cursor = int(core.tcbs[idx].fds[fd].offset)
+    var written = 0
+    let maxBytes = if count > 0x7fff_ffff { 0x7fff_ffff } else { int(count) }
+    let cr3 = core.tcbs[idx].regs.cr3
+    let limit = if targetPid == 0 { 12 + tcb.MAX_TCBS } else if findTcbByPid(core, targetPid) >= 0 { 6 } else { 0 }
+
+    while cursor < limit {
+        var ino: u64 = 0
+        var dType: byte = DT_DIR
+        var nameBuf: [32]byte = [0; 32]
+        var nameLen = 0
+
+        if cursor == 0 {
+            ino = if targetPid == 0 { 300 } else { 1000 + u64(targetPid) }
+            nameBuf[0] = byte('.'); nameLen = 1
+        } else if cursor == 1 {
+            ino = if targetPid == 0 { 100 } else { 300 }
+            nameBuf[0] = byte('.'); nameBuf[1] = byte('.'); nameLen = 2
+        } else if targetPid == 0 {
+            nameLen = procRootEntry(core, cursor, mut &nameBuf, mut &dType, mut &ino)
+        } else {
+            dType = DT_REG
+            ino = 10000 + u64(targetPid) * 8 + u64(cursor - 2)
+            if cursor == 2      { appendStr(mut &nameBuf, mut &nameLen, "stat") }
+            else if cursor == 3 { appendStr(mut &nameBuf, mut &nameLen, "statm") }
+            else if cursor == 4 { appendStr(mut &nameBuf, mut &nameLen, "cmdline") }
+            else if cursor == 5 { appendStr(mut &nameBuf, mut &nameLen, "status") }
+        }
+
+        if nameLen == 0 { cursor += 1; continue }
+        let reclen = (19 + nameLen + 1 + 7) & ~7
+        if written + reclen > maxBytes {
+            if written == 0 { return ~u64(21) }
+            break
+        }
+        var entryBuf: [64]byte = [0; 64]
+        ring.putU64LE(mut &entryBuf, 0, ino)
+        ring.putU64LE(mut &entryBuf, 8, u64(cursor + 1))
+        entryBuf[16] = byte(reclen & 0xff)
+        entryBuf[17] = byte((reclen >> 8) & 0xff)
+        entryBuf[18] = dType
+        for c in 0..nameLen { entryBuf[19 + c] = nameBuf[c] }
+        entryBuf[19 + nameLen] = 0
+
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, dirpVa + u64(written), &entryBuf[0..reclen]) {
+            return ~u64(13)
+        }
+        written += reclen
+        cursor += 1
+    }
+    core.tcbs[idx].fds[fd].offset = u32(cursor)
+    return u64(written)
+}
