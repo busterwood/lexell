@@ -58,9 +58,9 @@ Traditional containers bundle whole Linux filesystems into `100–500 MiB` compr
   <img alt="Side-by-side comparison and bar charts contrasting Traditional Docker/OCI containers against LexCAS + Zero-Copy RAM Sharing across cold deploy time (5-7 ms vs 2,000-10,000 ms) and 30-service shared RAM deduplication" src="../../docs/charts/lexkernel-sysplex-oci-vs-lexcas-light.svg">
 </picture>
 
-- **Store shared libraries once, not 30 times:** Any app or unpacked Linux container directory is automatically split into small content-addressed pieces. If 30 services share the same libraries, those pieces are stored **once** across the cluster and never downloaded twice.
-- **5-millisecond verified deploys:** When deploying to a server, LexSysplex fetches *only* the missing pieces directly from neighboring servers' memory, verifies every single piece before starting, and pins them locally (**`5–7 ms` live** — hundreds of times faster than a Docker pull and unpack).
-- **Share memory safely across isolated apps:** When 30 services run the same shared code on one server, LexKernel maps **one physical read-only copy** into all 30 apps (hardware write-protected, zero bytes copied) while enforcing strict per-app memory limits so a leaky app gets a clean out-of-memory error without hurting the server.
+- **Store shared libraries once, not 30 times:** Any app or unpacked Linux container directory is automatically split into small 64 KiB content-addressed pieces. Proven live with two distinct `3.8 MiB` dynamically-linked Linux (`glibc`) container trees (`oci-web` and `oci-worker`): **`99.5%` of bytes (`59` of `61` chunks)** were deduplicated and hardlinked directly on disk — only `17 KiB` of unique files crossed the network for the second container!
+- **4-millisecond deduplicated deploys:** Deploying the first full `3.8 MiB` container cold over the LAN took **`185 ms`**; deploying the second container sharing those libraries took just **`4 ms`**, with every piece verified locally before starting and each container isolated inside its own `chroot` root.
+- **636 KiB per extra running Linux container:** Running **8 concurrent isolated dynamic `glibc` containers** side by side (`4` web + `4` worker) pinned **`851` shared read-only pages (`3.4 MiB`)** once in RAM — adding just **`636 KiB` per extra full Linux container** (hardware write-protected, zero bytes copied) while enforcing hard per-app memory limits (`ENOMEM`) so a leaky app can never hurt the server.
 
 ---
 
@@ -143,7 +143,7 @@ Instead of installing separate metrics exporters, log shippers, and security age
 ## Try it yourself
 
 ```bash
-# Run all 4 live 3-server KVM cluster tests + 1,000-run fault/partition fuzz test (Gates 47–50)
+# Run all 5 live 3-server KVM cluster tests + 1,000-run fault/partition fuzz test (Gates 47–51)
 python3 lexell/kernel-poc/tests/test_sysplex_3node.py
 ```
 

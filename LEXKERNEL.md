@@ -125,7 +125,7 @@ LexKernel keeps its core kernel permanently tiny (**under 30,000 lines**) and mo
 ### 8. Replace Kubernetes, Docker & Envoy across 3–16-server cells in under 1 MB (`LexSysplex`)
 Running a resilient multi-server cluster shouldn't cost gigabytes of RAM and millions of lines of control-plane plumbing. **LexSysplex** coordinates rack-sized cells of **3 to 16 servers** (up to thousands of cores and tens of terabytes of RAM in a single blast-radius-isolated cell — scale further by running independent cells side by side) with a single **`652 KiB` daemon** and a tiny built-in routing table:
 - **No overlay networks or sidecar proxies:** Unmodified apps talk to cluster services over standard sockets with zero port collisions, automatic priority propagation across servers, and built-in stale-route protection so packets can never leak across tenants.
-- **5-millisecond deduplicated deployments:** Shared binaries and libraries are stored once across services and verified locally before traffic switches over, with strict per-service memory limits so one noisy app can never starve a server.
+- **4-millisecond deduplicated deployments:** Shared binaries and Linux libraries are stored once across services (`99.5%` deduplicated live across two dynamic Linux containers, adding just **`636 KiB` RAM per extra running container**) and verified locally before traffic switches over, with strict per-service memory limits.
 - **Automatic failover when a server dies:** If a server loses power (`kill -9` on an entire VM), a quorum-fenced hot standby takes over in **2 to 4 milliseconds** with **zero lost committed transactions** — while stateless workers on other nodes ride through network splits uninterrupted.
 - **Self-reverting fleet kernel updates:** Operator-signed kernel upgrades roll out one canary server at a time in **~1.7 ms** with **zero dropped connections** — and if the canary detects a kernel fault, it automatically rolls back in **~1.6 ms** and halts the rollout before any other server is touched.
 
@@ -189,17 +189,17 @@ Measured on identical QEMU/KVM virtual machines at **fixed 3.8 GHz (CPU boost of
 
 ---
 
-## Proven live today (51 automated KVM tests)
+## Proven live today (52 automated KVM tests)
 
-Every commit is compiled directly by Lexell with **zero `gcc`** and verified automatically across **51 live virtual-machine tests** (47 single-server tests + 4 live 3-server cluster tests):
+Every commit is compiled directly by Lexell with **zero `gcc`** and verified automatically across **52 live virtual-machine tests** (47 single-server tests + 5 live 3-server cluster tests):
 
 - **Single-server mainframe reliability:** Isolated task-only fault recovery, zero-drop live kernel hot-swaps, sub-millisecond shadow-pair failover, and self-compiling + live-upgrading itself in **0.2 seconds**.
 - **Real Linux & Lexell workloads:** Production [`LexDB`](LEXDB.md) SQL serving, live HTTP/1.1 serving (**faster than Linux 7.3.6**), BusyBox shell pipelines, a native graphical task manager, and unmodified Arch Linux `bash`, `python3`, `curl`, `lua`, and `sqlite3`.
 - **Crash-safe user-space storage & fenced drivers:** Standard Linux-compatible `ext4`/`ext2` running in user space (beating Linux on `4K + fsync`, reads, and metadata), plus hardware-fenced Ethernet and USB 3.x drivers on both Intel and AMD silicon.
 - **Cloud-ready & bare-metal virtualization:** Pure 64-bit UEFI disk boot, zero-wakeup idle, sub-millisecond cloud provisioning, clean power-button shutdown, and nested hardware VMs with microsecond host IPC.
-- **Live 3-server `LexSysplex` clusters:** `1,000`-run fault/partition fuzz verification (`0` split-brain), `5 ms` deduplicated deploys, zero-overlay priority networking, `2–4 ms` hard-failover after killing an entire server VM (`0` lost transactions), and signed canary kernel rollouts with automatic `1.6 ms` rollback.
+- **Live 3-server `LexSysplex` clusters:** `1,000`-run fault/partition fuzz verification (`0` split-brain), `4 ms` deduplicated multi-file Linux container deploys (`99.5%` dedup, **`636 KiB`/extra container** across 8 live instances), zero-overlay priority networking, `2–4 ms` hard-failover after killing an entire server VM (`0` lost transactions), and signed canary kernel rollouts with automatic `1.6 ms` rollback.
 
-→ Full test-by-test engineering telemetry & invariants: **[Verification & Live KVM Gate Matrix (Gates 0–50)](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)**
+→ Full test-by-test engineering telemetry & invariants: **[Verification & Live KVM Gate Matrix (Gates 0–51)](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)**
 
 ---
 
@@ -209,7 +209,7 @@ Every commit is compiled directly by Lexell with **zero `gcc`** and verified aut
 # Run all 47 single-server live QEMU/KVM verification tests (Gates 0–46)
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 
-# Run all 4 LexSysplex 3-server live KVM cluster tests + 1,000-run Raft fuzz (Gates 47–50)
+# Run all 5 LexSysplex 3-server live KVM cluster tests + 1,000-run Raft fuzz (Gates 47–51)
 python3 lexell/kernel-poc/tests/test_sysplex_3node.py
 
 # Run head-to-head LexKernel vs. Linux KVM benchmarks (all 8 suites, fixed 3.8 GHz)
@@ -234,7 +234,7 @@ bash lexell/kernel-poc/scripts/run_interactive.sh
   - [Tickless Idle, Cloud Readiness, Security Hardening & Built-In Virtualization](lexell/kernel-poc/docs/POWER_AND_CLOUD.md)
   - [LexSysplex: Mainframe Multi-Node Orchestration Without Kubernetes](lexell/kernel-poc/docs/LEXSYSPLEX.md)
   - [Linux Binary Compatibility & Native Lexell Applications](lexell/kernel-poc/docs/LINUX_COMPAT_AND_APPS.md)
-  - [Verification & Live KVM Gate Matrix (Gates 0–50)](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)
+  - [Verification & Live KVM Gate Matrix (Gates 0–51)](lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md)
 - **Engineering specifications & roadmap:**
   - [LexSysplex Multi-Node Orchestration Spec](lexell/kernel-poc/docs/LEXSYSPLEX_PLAN.md)
   - [Mainframe Reliability & Zero-Stop Architecture Spec](lexell/kernel-poc/docs/MAINFRAME_ARCHITECTURE.md)
