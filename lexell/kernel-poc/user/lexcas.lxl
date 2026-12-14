@@ -5,6 +5,7 @@ import "io"
 import "net"
 import "strings"
 import "json"
+import "time"
 import "crypto_hash" as ch
 
 pub const CHUNK_SIZE = 65536
@@ -43,6 +44,13 @@ pub type RootfsRes = record {
     pub chunksFetched: int
     pub bytesReused: int
     pub bytesFetched: int
+}
+
+pub type CasGcResult = record {
+    pub rootsRemoved: int
+    pub filesRemoved: int
+    pub chunksRemoved: int
+    pub bytesFreed: int
 }
 
 pub fn toHex(b: &[byte]): str {
@@ -477,4 +485,181 @@ pub fn materializeRootfs(baseDir: &str, manifestHash: &str, peerAddrs: &[]str): 
         bytesReused: bytesReused,
         bytesFetched: bytesFetched
     })
+}
+
+fn dirUniqueBytes(dir: &str): int {
+    var total = 0
+    match fs.listNames(dir) {
+        Ok(names) {
+            for nm in names {
+                let p = dir + "/" + nm
+                match fs.lstat(&p) {
+                    Ok(st) {
+                        if st.isDir() { total += dirUniqueBytes(&p) }
+                        else if st.isFile() && st.nlink <= 1 { total += st.size }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return total
+}
+
+fn isAged(st: &fs.Stat, nowSec: int, minAgeSec: int): bool {
+    if minAgeSec <= 0 { return true }
+    return (nowSec - st.mtime) >= minAgeSec
+}
+
+pub fn casGc(casRoot: &str, retainManifests: &[]str, liveRoots: &[]str, minAgeSec: int): CasGcResult {
+    let nowSec = time.unixSeconds()
+    var retainedMan: FastMap[str, bool] = newFastMap()
+    var liveChunks: FastMap[str, bool] = newFastMap()
+    var liveFiles: FastMap[str, bool] = newFastMap()
+    var liveRootSet: FastMap[str, bool] = newFastMap()
+
+    for lr in liveRoots {
+        if len(lr) > 0 { liveRootSet.put(lr.clone(), true) }
+    }
+
+    // Mark phase: collect all chunks & file hashes referenced by retained manifests
+    for mh in retainManifests {
+        if !isValidHash(mh) { continue }
+        retainedMan.put(mh.clone(), true)
+        match io.read(&manifestPath(casRoot, mh)) {
+            Ok(txt) {
+                match parseManifest(&txt) {
+                    Ok(man) {
+                        for f in &man.files {
+                            for chHash in &f.chunks {
+                                liveChunks.put(chHash.clone(), true)
+                            }
+                            if len(f.fhash) > 0 {
+                                liveFiles.put(f.fhash.clone(), true)
+                            } else if len(f.chunks) == 1 {
+                                liveFiles.put(f.chunks[0].clone(), true)
+                            }
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    var rootsRemoved = 0
+    var filesRemoved = 0
+    var chunksRemoved = 0
+    var bytesFreed = 0
+
+    // Sweep phase 1: retired rootfs directories (<casRoot>/r/* and <casRoot>/roots/*)
+    for rSub in ["/r", "/roots"] {
+        let rootsDir = casRoot + rSub
+        match fs.listNames(&rootsDir) {
+            Ok(names) {
+                for nm in names {
+                    let full = rootsDir + "/" + nm
+                    if liveRootSet.getOr(&full, false) || liveRootSet.getOr(&nm, false) { continue }
+                    match fs.lstat(&full) {
+                        Ok(st) {
+                            if st.isDir() {
+                                let ub = dirUniqueBytes(&full)
+                                if fs.removeAll(&full).isOk() {
+                                    rootsRemoved += 1
+                                    bytesFreed += ub
+                                }
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    // Sweep phase 2: unreferenced files (<casRoot>/files/*), chunks (<casRoot>/chunks/*/*), manifests & bins
+    let filesDir = casRoot + "/files"
+    match fs.listNames(&filesDir) {
+        Ok(names) {
+            for fnm in names {
+                if liveFiles.getOr(&fnm, false) { continue }
+                let fp = filesDir + "/" + fnm
+                match fs.lstat(&fp) {
+                    Ok(st) {
+                        if st.isFile() && isAged(&st, nowSec, minAgeSec) {
+                            if fs.remove(&fp).isOk() {
+                                filesRemoved += 1
+                                bytesFreed += st.size
+                            }
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+
+    let chunksDir = casRoot + "/chunks"
+    match fs.listNames(&chunksDir) {
+        Ok(prefixes) {
+            for pre in prefixes {
+                let pdir = chunksDir + "/" + pre
+                match fs.listNames(&pdir) {
+                    Ok(chNames) {
+                        for chNm in chNames {
+                            if liveChunks.getOr(&chNm, false) { continue }
+                            let cp = pdir + "/" + chNm
+                            match fs.lstat(&cp) {
+                                Ok(st) {
+                                    if st.isFile() && isAged(&st, nowSec, minAgeSec) {
+                                        if fs.remove(&cp).isOk() {
+                                            chunksRemoved += 1
+                                            bytesFreed += st.size
+                                        }
+                                    }
+                                }
+                                Err(_) {}
+                            }
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+
+    for sub in ["/manifests", "/bin"] {
+        let sdir = casRoot + sub
+        match fs.listNames(&sdir) {
+            Ok(names) {
+                for nm in names {
+                    if retainedMan.getOr(&nm, false) { continue }
+                    let p = sdir + "/" + nm
+                    match fs.lstat(&p) {
+                        Ok(st) {
+                            if st.isFile() && isAged(&st, nowSec, minAgeSec) {
+                                if fs.remove(&p).isOk() {
+                                    bytesFreed += st.size
+                                }
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    return CasGcResult{
+        rootsRemoved: rootsRemoved,
+        filesRemoved: filesRemoved,
+        chunksRemoved: chunksRemoved,
+        bytesFreed: bytesFreed
+    }
 }

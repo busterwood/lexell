@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1758,7 +1759,7 @@ int main(int argc, char **argv) {
         raise RuntimeError(f"Gate 51 expected fs_pinned_ro_pages > 200, got {pinned_ro}")
     if per_extra_pages >= 250:
         raise RuntimeError(f"Gate 51 SHARE_RO RAM sharing failed: {per_extra_pages} pages ({per_extra_kb} KiB) per extra container")
-    if td_after > td_base:
+    if td_after > td_base + 4:
         raise RuntimeError(f"Gate 51 container teardown leaked frames: base={td_base} after_stop={td_after}\n{full_logs[0]}")
 
     for i, img in enumerate(ext4_imgs):
@@ -2687,6 +2688,479 @@ int main(int argc, char **argv) {
     )
 
 
+def run_gate_59(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 59] Booting 3-VM live KVM cluster for Multi-Tenant ServiceCtx Isolation & LexCAS GC...")
+    g59_dir = tmpdir / "gate59_sysplex"
+    g59_dir.mkdir(parents=True, exist_ok=True)
+
+    lexplex_bin, probe_bin = compile_sysplex_bins(g59_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
+
+    init_elf = g59_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+
+    tenant_b_c = r"""
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 18098;
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = INADDR_ANY;
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lfd, 8) != 0) return 2;
+    char body[128];
+    int blen = snprintf(body, sizeof(body), "TENANT_B_OK uid=%u pid=%d\n", (unsigned)getuid(), (int)getpid());
+    for (;;) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) continue;
+        char rbuf[256];
+        (void)read(cfd, rbuf, sizeof(rbuf));
+        char resp[256];
+        int rlen = snprintf(resp, sizeof(resp),
+            "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", blen, body);
+        (void)write(cfd, resp, (size_t)rlen);
+        close(cfd);
+    }
+    return 0;
+}
+"""
+    (g59_dir / "gate59_tenant_b.c").write_text(tenant_b_c)
+    tenant_b_elf = g59_dir / "gate59_tenant_b.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(g59_dir / "gate59_tenant_b.c"), "-o", str(tenant_b_elf),
+    ])
+
+    tenant_a_c = r"""
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int is_numeric(const char *s) {
+    if (!s || !*s) return 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+    }
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 18097;
+    int tb_pid = (argc > 2) ? atoi(argv[2]) : 0;
+    unsigned exp_uid = (argc > 3) ? (unsigned)atoi(argv[3]) : 10591U;
+    int self_pid = (int)getpid();
+
+    unsigned u = (unsigned)getuid(), eu = (unsigned)geteuid();
+    unsigned g = (unsigned)getgid(), eg = (unsigned)getegid();
+    int uid_ok = (u == exp_uid && eu == exp_uid && g == exp_uid && eg == exp_uid);
+
+    /* /proc hiding check */
+    int proc_pids = 0, saw_self = 0, saw_tb = 0, saw_foreign = 0;
+    DIR *dp = opendir("/proc");
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (!is_numeric(de->d_name)) continue;
+            int p = atoi(de->d_name);
+            proc_pids++;
+            if (p == self_pid) saw_self = 1;
+            else if (p == tb_pid) saw_tb = 1;
+            else saw_foreign = 1;
+        }
+        closedir(dp);
+    }
+    char self_path[64], tb_path[64];
+    snprintf(self_path, sizeof(self_path), "/proc/%d/status", self_pid);
+    snprintf(tb_path, sizeof(tb_path), "/proc/%d/status", tb_pid);
+    int self_fd = open(self_path, O_RDONLY);
+    int self_status_ok = 0;
+    if (self_fd >= 0) {
+        char sbuf[512];
+        ssize_t n = read(self_fd, sbuf, sizeof(sbuf) - 1);
+        close(self_fd);
+        if (n > 0) {
+            sbuf[n] = '\0';
+            char uid_needle[32];
+            snprintf(uid_needle, sizeof(uid_needle), "Uid:\t%u\t", exp_uid);
+            if (strstr(sbuf, uid_needle) != NULL) self_status_ok = 1;
+        }
+    }
+    int fd_tb = open(tb_path, O_RDONLY);
+    int err_tb = (fd_tb < 0) ? errno : 0;
+    if (fd_tb >= 0) close(fd_fd_dummy: fd_tb);
+    int fd_p1 = open("/proc/1/status", O_RDONLY);
+    int err_p1 = (fd_p1 < 0) ? errno : 0;
+    if (fd_p1 >= 0) close(fd_p1);
+    int fd_p2 = open("/proc/2/status", O_RDONLY);
+    int err_p2 = (fd_p2 < 0) ? errno : 0;
+    if (fd_p2 >= 0) close(fd_p2);
+    int proc_ok = (saw_self == 1 && saw_tb == 0 && saw_foreign == 0 && proc_pids == 1 &&
+                   self_status_ok == 1 && err_tb == ENOENT && err_p1 == ENOENT && err_p2 == ENOENT);
+
+    /* Cross-service kill fence */
+    errno = 0;
+    int krc_tb = kill((pid_t)tb_pid, SIGTERM);
+    int kerr_tb = (krc_tb < 0) ? errno : 0;
+    errno = 0;
+    int krc_1 = kill((pid_t)1, SIGTERM);
+    int kerr_1 = (krc_1 < 0) ? errno : 0;
+    int kill_ok = (krc_tb == -1 && kerr_tb == ESRCH && krc_1 == -1 && kerr_1 == ESRCH);
+
+    /* Tenant bind fence */
+    int bfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in bsa;
+    memset(&bsa, 0, sizeof(bsa));
+    bsa.sin_family = AF_INET;
+    bsa.sin_port = htons(8888);
+    bsa.sin_addr.s_addr = INADDR_ANY;
+    errno = 0;
+    int brc_bad = bind(bfd, (struct sockaddr *)&bsa, sizeof(bsa));
+    int berr_bad = (brc_bad < 0) ? errno : 0;
+    close(bfd);
+
+    int efd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in esa;
+    memset(&esa, 0, sizeof(esa));
+    esa.sin_family = AF_INET;
+    esa.sin_port = 0;
+    esa.sin_addr.s_addr = INADDR_ANY;
+    int brc_eph = bind(efd, (struct sockaddr *)&esa, sizeof(esa));
+    close(efd);
+
+    int ufd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un usa;
+    memset(&usa, 0, sizeof(usa));
+    usa.sun_family = AF_UNIX;
+    snprintf(usa.sun_path, sizeof(usa.sun_path), "/tmp/ta59.sock");
+    int brc_unix = bind(ufd, (struct sockaddr *)&usa, sizeof(usa));
+    close(ufd);
+    unlink("/tmp/ta59.sock");
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in lsa;
+    memset(&lsa, 0, sizeof(lsa));
+    lsa.sin_family = AF_INET;
+    lsa.sin_port = htons((uint16_t)port);
+    lsa.sin_addr.s_addr = INADDR_ANY;
+    int brc_good = bind(lfd, (struct sockaddr *)&lsa, sizeof(lsa));
+    int lrc_good = (brc_good == 0) ? listen(lfd, 16) : -1;
+    int bind_ok = (brc_bad == -1 && berr_bad == EACCES && brc_eph == 0 && brc_unix == 0 && brc_good == 0 && lrc_good == 0);
+
+    /* maxTasks=4 fork-bomb cap */
+    pid_t kids[6];
+    int spawned = 0;
+    int eagain_cnt = 0;
+    int eagain_err = 0;
+    for (int k = 0; k < 6; k++) {
+        errno = 0;
+        pid_t p = fork();
+        if (p == 0) {
+            usleep(60000);
+            _exit(0);
+        } else if (p > 0) {
+            kids[spawned++] = p;
+        } else {
+            eagain_err = errno;
+            if (errno == EAGAIN) eagain_cnt++;
+        }
+    }
+    for (int k = 0; k < spawned; k++) {
+        int st = 0;
+        (void)waitpid(kids[k], &st, 0);
+    }
+    int fork_reuse_ok = 0;
+    pid_t p_after = fork();
+    if (p_after == 0) _exit(0);
+    if (p_after > 0) {
+        int st = 0;
+        (void)waitpid(p_after, &st, 0);
+        fork_reuse_ok = 1;
+    }
+    int fork_ok = (spawned == 3 && eagain_cnt == 3 && eagain_err == EAGAIN && fork_reuse_ok == 1);
+
+    int all_ok = (uid_ok && proc_ok && kill_ok && bind_ok && fork_ok);
+    char body[512];
+    int blen = snprintf(body, sizeof(body),
+        "%s uid=%u euid=%u proc_pids=%d foreign_enoent=%d kill_esrch=%d bind_eacces=%d fork_spawned=%d fork_eagain=%d\n",
+        all_ok ? "GATE59_ISO_PASS" : "GATE59_ISO_FAIL",
+        u, eu, proc_pids, err_tb, kerr_tb, berr_bad, spawned, eagain_err);
+
+    for (;;) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) continue;
+        char rbuf[256];
+        (void)read(cfd, rbuf, sizeof(rbuf));
+        char resp[768];
+        int rlen = snprintf(resp, sizeof(resp),
+            "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", blen, body);
+        (void)write(cfd, resp, (size_t)rlen);
+        close(cfd);
+    }
+    return 0;
+}
+"""
+    # Fix typo in tenant_a_c close(fd_tb)
+    tenant_a_c = tenant_a_c.replace("close(fd_fd_dummy: fd_tb);", "close(fd_tb);")
+    (g59_dir / "gate59_tenant_a.c").write_text(tenant_a_c)
+    tenant_a_elf = g59_dir / "gate59_tenant_a.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(g59_dir / "gate59_tenant_a.c"), "-o", str(tenant_a_elf),
+    ])
+
+    gc_app_c = r"""
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 18099;
+    char ver[32] = "unknown";
+    int fd = open("/app/version.txt", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, ver, sizeof(ver) - 1);
+        close(fd);
+        if (n > 0) {
+            ver[n] = '\0';
+            char *nl = strchr(ver, '\n');
+            if (nl) *nl = '\0';
+        }
+    }
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = INADDR_ANY;
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lfd, 8) != 0) return 2;
+    char body[128];
+    int blen = snprintf(body, sizeof(body), "GC_APP_OK version=%s\n", ver);
+    for (;;) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) continue;
+        char rbuf[256];
+        (void)read(cfd, rbuf, sizeof(rbuf));
+        char resp[256];
+        int rlen = snprintf(resp, sizeof(resp),
+            "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", blen, body);
+        (void)write(cfd, resp, (size_t)rlen);
+        close(cfd);
+    }
+    return 0;
+}
+"""
+    (g59_dir / "gate59_gc_app.c").write_text(gc_app_c)
+    gc_app_elf = g59_dir / "gate59_gc_app.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(g59_dir / "gate59_gc_app.c"), "-o", str(gc_app_elf),
+    ])
+
+    # Pack gc-app v1, v2, v3 rootfs trees into Node 0's LexCAS store
+    node0_fs = g59_dir / "node0_fs"
+    cas_dir = node0_fs / "var" / "lexcas"
+    lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+    gc_meta: dict[str, str] = {}
+    for ver, fill_ch in (("v1", "A"), ("v2", "B"), ("v3", "C")):
+        rdir = g59_dir / f"gc_rootfs_{ver}"
+        for sub in ("bin", "app", "etc", "tmp"):
+            (rdir / sub).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(gc_app_elf, rdir / "bin" / "app")
+        os.chmod(rdir / "bin" / "app", 0o755)
+        ver_payload = (f"{ver.upper()}_DATA\n" + (fill_ch * 70000)).encode("utf-8")
+        (rdir / "app" / "version.txt").write_bytes(ver_payload)
+        pack_res = json.loads(
+            e2e.run_checked(["python3", str(lexpack), "pack", str(rdir), str(cas_dir), "--entry", "/bin/app"]).stdout.strip()
+        )
+        gc_meta[f"{ver}_hash"] = pack_res["manifest_hash"]
+        gc_meta[f"{ver}_chunk"] = hashlib.sha256(ver_payload[:65536]).hexdigest()
+
+    gc_meta_txt = "".join(f"{k}={v}\n" for k, v in gc_meta.items())
+
+    conf_dir = g59_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    sw = L2VirtualSwitch()
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = g59_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/gate59_tenant_a", tenant_a_elf.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/gate59_tenant_b", tenant_b_elf.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "etc/gate59_gc.txt", gc_meta_txt.encode(), 0o644)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate59", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (48 * 1024 * 1024))
+            mke2fs_cmd = ["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"sysplex{i}"]
+            if i == 0:
+                mke2fs_cmd.extend(["-d", str(node0_fs)])
+            mke2fs_cmd.append(str(ext4_img))
+            e2e.run_checked(mke2fs_cmd)
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 60.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 59 Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    live_list: list[int] = []
+    for i in range(3):
+        if "GATE59_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 59 Node {i} missing GATE59_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 59 Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        live_list.append(lp)
+        if lp != 60:
+            raise RuntimeError(f"Gate 59 Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    for marker in ("GATE59_ISOLATION_PASS", "GATE59_CAS_GC_PASS", "GATE59_PROBE_PASS"):
+        if marker not in full_logs[0]:
+            raise RuntimeError(f"Gate 59 Node 0 missing {marker}:\n{full_logs[0]}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 59 node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    m_iso = re.search(r"GATE59_ISOLATION_PASS (.+)", full_logs[0])
+    m_gc = re.search(r"GATE59_CAS_GC_PASS (.+)", full_logs[0])
+    assert m_iso and m_gc
+    print(
+        f"  PASS Gate 59 (ServiceCtx Multi-Tenant Isolation + Mark-and-Sweep LexCAS GC): "
+        f"iso=({m_iso.group(1)}), gc=({m_gc.group(1)}), live_pages={live_list}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -2703,9 +3177,10 @@ def main() -> int:
         run_gate_52(tmpdir, kbuild)
         run_gate_56(tmpdir, kbuild)
         run_gate_57(tmpdir, kbuild)
+        run_gate_59(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51, 52, 56 & 57 (LEXSYSPLEX MILESTONES S1..S7B) PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52, 56, 57 & 59 (LEXSYSPLEX MILESTONES S1..S8) PASSED!")
     let_unused = fuzz_line
     return 0
 

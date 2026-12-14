@@ -64,7 +64,8 @@ pub fn bspMain(
     w: &lpar.LparSlot,
     x2: &lpar.LparTable,
     y2: &net.TcpSocket,
-    z2: &vfs.VfsNode
+    z2: &vfs.VfsNode,
+    sc: &tcb.ServiceCtx
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
@@ -72,7 +73,7 @@ pub fn bspMain(
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
-        v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(z2.size)
+        v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(z2.size) + u64(sc.serviceId)
 }
 """
 
@@ -195,6 +196,19 @@ ABI_SPECS = [
         "f_pcid": 202,
     }),
     ("FdEntry", "tcb_FdEntry", 8, None, {}),
+    ("ServiceCtx", "tcb_ServiceCtx", 80, 128, {
+        "f_serviceId": 0,
+        "f_serviceGen": 4,
+        "f_virtualIp": 8,
+        "f_wirePort": 12,
+        "f_rootLen": 14,
+        "f_uid": 64,
+        "f_gid": 68,
+        "f_maxTasks": 72,
+        "f_isolationFlags": 74,
+        "f_logicalPort": 76,
+        "f_auxPort": 78,
+    }),
     ("EpollWatch", "tcb_EpollWatch", 16, None, {}),
     ("EpollInst", "tcb_EpollInst", 16, None, {}),
     ("CoreLocal", "tcb_CoreLocal", None, 65536, {
@@ -518,6 +532,10 @@ def main() -> int:
         assertions.append(
             f'_Static_assert(256 * sizeof(struct {cname_map["Tcb"]}) <= 0x58000, '
             f'"Tcb 256-slot slab exceeds TCB_SLAB_BYTES");'
+        )
+        assertions.append(
+            f'_Static_assert(256 * sizeof(struct {cname_map["ServiceCtx"]}) <= 32768, '
+            f'"ServiceCtx 256-slot slab exceeds order-3 32 KiB allocation");'
         )
         assertions.append(
             f'_Static_assert(512 * sizeof(struct {cname_map["TcpSocket"]}) <= 0x10000, '

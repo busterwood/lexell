@@ -637,8 +637,11 @@ fn handleGetMetrics(
         }
     })
     var casHits = 0; var rollouts = 0; var rollbacks = 0; var authFails = 0
+    var gcRuns = 0; var gcRoots = 0; var gcChunks = 0; var gcBytes = 0
     rtSt.with(fn(r: mut &rt.RuntimeState) {
         casHits = r.casHits; rollouts = r.rolloutsTotal; rollbacks = r.rollbacksTotal; authFails = r.authFailuresTotal
+        gcRuns = r.casGcRunsTotal; gcRoots = r.casGcRootsRemovedTotal
+        gcChunks = r.casGcChunksRemovedTotal; gcBytes = r.casGcBytesFreedTotal
     })
     var dnsQueries = 0; var dnsHits = 0; var dnsNxdomain = 0
     dnsSt.with(fn(d: mut &dns.DnsState) {
@@ -688,7 +691,19 @@ fn handleGetMetrics(
         "lexsysplex_dns_nxdomain_total " + dnsNxdomain.toStr() + "\n" +
         "# HELP lexsysplex_auth_failures_total Total rejected control HTTP authentication requests\n" +
         "# TYPE lexsysplex_auth_failures_total counter\n" +
-        "lexsysplex_auth_failures_total " + authFails.toStr() + "\n"
+        "lexsysplex_auth_failures_total " + authFails.toStr() + "\n" +
+        "# HELP lexsysplex_cas_gc_runs_total Total LexCAS mark-and-sweep GC runs\n" +
+        "# TYPE lexsysplex_cas_gc_runs_total counter\n" +
+        "lexsysplex_cas_gc_runs_total " + gcRuns.toStr() + "\n" +
+        "# HELP lexsysplex_cas_gc_roots_removed_total Total retired LexCAS root directories removed by GC\n" +
+        "# TYPE lexsysplex_cas_gc_roots_removed_total counter\n" +
+        "lexsysplex_cas_gc_roots_removed_total " + gcRoots.toStr() + "\n" +
+        "# HELP lexsysplex_cas_gc_chunks_removed_total Total unreferenced LexCAS chunks removed by GC\n" +
+        "# TYPE lexsysplex_cas_gc_chunks_removed_total counter\n" +
+        "lexsysplex_cas_gc_chunks_removed_total " + gcChunks.toStr() + "\n" +
+        "# HELP lexsysplex_cas_gc_bytes_freed_total Total bytes freed by LexCAS GC\n" +
+        "# TYPE lexsysplex_cas_gc_bytes_freed_total counter\n" +
+        "lexsysplex_cas_gc_bytes_freed_total " + gcBytes.toStr() + "\n"
     conf.httpReplyProm(c, &body)
 }
 
@@ -1024,6 +1039,10 @@ fn handleDeploy(
         role: Some(effRole.clone()),
         serviceId: Some(svcId),
         generation: Some(gen),
+        uid: req.uid,
+        gid: req.gid,
+        maxTasks: req.maxTasks,
+        isolationFlags: req.isolationFlags,
         vipPort: Some(effVipPort),
         targetPort: Some(tgtPort),
         qosClass: Some(qosClass),
@@ -1032,6 +1051,7 @@ fn handleDeploy(
         partitionPolicy: Some(pol),
         deterministicPair: Some(detPair),
         rootfs: Some(isRootfs),
+        trackManifest: Some(true),
         count: Some(spawnCount),
         arg1: Some(arg1.clone()),
         arg2: Some(arg2.clone()),
@@ -1318,6 +1338,76 @@ fn verifyControlAuth(
     return true
 }
 
+fn extractRaftManifestHash(spec: &str): str {
+    let idx = strings.indexOf(spec, "hash=", 0)
+    if idx < 0 { return "" }
+    let start = idx + 5
+    if start + 64 > len(spec) { return "" }
+    let cand = spec[start..(start + 64)].toStr()
+    return if cas.isValidHash(&cand) { cand } else { "" }
+}
+
+fn handlePostCasGc(
+    c: &net.Conn,
+    mbox: &task.Shared[rt.Mailbox],
+    dnsSt: &task.Shared[dns.DnsState],
+    rtSt: &task.Shared[rt.RuntimeState],
+    bodyStr: &str
+) {
+    var minAge = 300
+    if len(strings.trim(bodyStr)) > 0 {
+        let reqOpt = decodeBody[conf.GcReq](c, bodyStr)
+        if reqOpt.isNone() { return }
+        minAge = conf.optInt(&reqOpt.unwrap().minAgeSec, 300)
+    }
+
+    var retainManifests: []str = []
+    var liveRoots: []str = []
+
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetServices{done: p})
+    match f.waitFor(2000) {
+        Ok(rows) {
+            for kv in &rows {
+                let mh = extractRaftManifestHash(&kv.val)
+                if len(mh) > 0 { append(mut &retainManifests, mh) }
+            }
+        }
+        Err(_) {}
+    }
+
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        if cas.isValidHash(&r.curManifestHash) { append(mut &retainManifests, r.curManifestHash.clone()) }
+        if cas.isValidHash(&r.prevManifestHash) { append(mut &retainManifests, r.prevManifestHash.clone()) }
+        for mt in &r.manifestHistory {
+            if cas.isValidHash(&mt.activeHash) { append(mut &retainManifests, mt.activeHash.clone()) }
+            if cas.isValidHash(&mt.rollbackHash) { append(mut &retainManifests, mt.rollbackHash.clone()) }
+        }
+    })
+    dnsSt.with(fn(d: mut &dns.DnsState) {
+        for rd in &d.activeRootfs {
+            if len(rd) > 0 { append(mut &liveRoots, rd.clone()) }
+        }
+    })
+
+    let gcRes = cas.casGc("/mnt/var/lexcas", &retainManifests, &liveRoots, minAge)
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        r.casGcRunsTotal += 1
+        r.casGcRootsRemovedTotal += gcRes.rootsRemoved
+        r.casGcChunksRemovedTotal += gcRes.chunksRemoved
+        r.casGcBytesFreedTotal += gcRes.bytesFreed
+    })
+    let respObj = conf.GcResp{
+        ok: true,
+        rootsRemoved: gcRes.rootsRemoved,
+        filesRemoved: gcRes.filesRemoved,
+        chunksRemoved: gcRes.chunksRemoved,
+        bytesFreed: gcRes.bytesFreed
+    }
+    let out = json.encode(&respObj) + "\n"
+    conf.httpReply(c, "200 OK", &out)
+}
+
 fn handleHttpClient(arg: HttpConnArg): int {
     let HttpConnArg{c: c, cfg: cfg, clusterPeers: cp, auth: auth, mbox: mbox, gossip: gossipSt, dns: dnsSt, stopFlag: stopFlag, peerBoxes: peerBoxes, rt: rtSt} = move(arg)
     let reqOpt = conf.readHttpRequestEx(&c)
@@ -1384,10 +1474,12 @@ fn handleHttpClient(arg: HttpConnArg): int {
         }
         var pids: []i32 = []
         rtSt.with(fn(r: mut &rt.RuntimeState) {
-            var oldM = replace(mut &r.managed, [])
-            while len(oldM) > 0 {
-                let m = pop(mut &oldM)
+            while len(r.managed) > 0 {
+                let m = pop(mut &r.managed)
                 if m.pid > i32(0) { append(mut &pids, m.pid) }
+            }
+            while len(r.manifestHistory) > 0 {
+                let _ = pop(mut &r.manifestHistory)
             }
         })
         dnsSt.with(fn(d: mut &dns.DnsState) { d.activeRootfs = [] })
@@ -1475,6 +1567,10 @@ fn handleHttpClient(arg: HttpConnArg): int {
             }
             Err(_) { conf.httpReply(&c, "504 Gateway Timeout", "{\"error\":\"compact timeout\"}\n") }
         }
+        return 0
+    }
+    if method == "POST" && path == "/cas/gc" {
+        handlePostCasGc(&c, &mbox, &dnsSt, &rtSt, &bodyStr)
         return 0
     }
     if method == "GET" && strings.startsWith(&path, "/cas/manifest/") {
