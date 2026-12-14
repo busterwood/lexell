@@ -33,6 +33,8 @@ extern "c" fn cReadFd(fd: i32, buf: mut &[byte], n: int): int as "read"
 extern "c" fn cWriteFd(fd: i32, buf: &[byte], n: int): int as "write"
 extern "c" fn cFsync(fd: i32): i32 as "fsync"
 extern "c" fn cOpenRW(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn cChroot(path: &[byte]): i32 as "chroot"
+extern "c" fn cChdir(path: &str): i32 as "chdir"
 extern "c" fn cExit(code: i32): never as "_exit"
 
 const SYS_UNAME                  = 63
@@ -1583,6 +1585,39 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
 
+    if method == "GET" && path == "/proc-mem" {
+        let lk = io.read("/proc/lexkernel").unwrapOr("")
+        let livePages = parseProcU64(&lk, "live_pages=")
+        let pinnedRo = parseProcU64(&lk, "fs_pinned_ro_pages=")
+        let fsHits = parseProcU64(&lk, "fs_cache_hits=")
+        let fsMisses = parseProcU64(&lk, "fs_cache_misses=")
+        let fsBytes = parseProcU64(&lk, "fs_cache_bytes=")
+        var mCnt = 0
+        rt.with(fn(r: mut &RuntimeState) { mCnt = len(r.managed) })
+        let js = "{\"ok\":true,\"livePages\":" + livePages.toStr() +
+                 ",\"fsPinnedRoPages\":" + pinnedRo.toStr() +
+                 ",\"fsCacheHits\":" + fsHits.toStr() +
+                 ",\"fsCacheMisses\":" + fsMisses.toStr() +
+                 ",\"fsCacheBytes\":" + fsBytes.toStr() +
+                 ",\"managedCount\":" + mCnt.toStr() + "}\n"
+        httpReply(&c, "200 OK", &js)
+        return 0
+    }
+
+    if method == "POST" && path == "/containers/stop" {
+        var pids: []i32 = []
+        rt.with(fn(r: mut &RuntimeState) {
+            var oldM = replace(mut &r.managed, [])
+            while len(oldM) > 0 {
+                let m = pop(mut &oldM)
+                if m.pid > i32(0) { append(mut &pids, m.pid) }
+            }
+        })
+        for p in pids { stopPid(p) }
+        httpReply(&c, "200 OK", &("{\"ok\":true,\"stopped\":" + len(pids).toStr() + "}\n"))
+        return 0
+    }
+
     if method == "GET" && path == "/metrics" {
         let task.Handoff{promise: p, future: f} = task.promise[NodeStatus]()
         postCmd(&mbox, RaftCmd.GetStatus{done: p})
@@ -2041,6 +2076,9 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let pol = if polR >= 0 { polR } else { 0 }
         let detPairR = parseJsonInt(&bodyStr, "deterministicPair")
         let detPair = detPairR > 0
+        let isRootfs = parseJsonBool(&bodyStr, "rootfs")
+        let countR = parseJsonInt(&bodyStr, "count")
+        let spawnCount = if countR > 1 { countR } else { 1 }
         let arg1 = parseJsonField(&bodyStr, "arg1")
         let arg2 = parseJsonField(&bodyStr, "arg2")
         let arg3 = parseJsonField(&bodyStr, "arg3")
@@ -2050,12 +2088,47 @@ fn handleHttpClient(arg: HttpConnArg): int {
 
         var peerAddrs: []str = []
         if len(srcIp) > 0 { append(mut &peerAddrs, srcIp + ":" + cfg.httpPort.toStr()) }
-        let mresR = cas.materializeExec("/mnt/var/lexcas", &mhash, &peerAddrs)
-        if mresR.isErr() {
-            httpReply(&c, "500 Internal Server Error", &("{\"error\":\"" + mresR.unwrapErr() + "\"}\n"))
-            return 0
+
+        var execPath = ""
+        var rootDir = ""
+        var filesTotal = 0
+        var filesDeduped = 0
+        var chunksTotal = 0
+        var chunksReused = 0
+        var chunksFetched = 0
+        var bytesReused = 0
+        var bytesFetched = 0
+        if isRootfs {
+            let rresR = cas.materializeRootfs("/mnt/var/lexcas", &mhash, &peerAddrs)
+            if rresR.isErr() {
+                httpReply(&c, "500 Internal Server Error", &("{\"error\":\"" + jsonEscape(&rresR.unwrapErr()) + "\"}\n"))
+                return 0
+            }
+            let rres = rresR.unwrap()
+            rootDir = rres.rootDir.clone()
+            execPath = rres.entryPath.clone()
+            filesTotal = rres.filesTotal
+            filesDeduped = rres.filesDeduped
+            chunksTotal = rres.chunksTotal
+            chunksReused = rres.chunksReused
+            chunksFetched = rres.chunksFetched
+            bytesReused = rres.bytesReused
+            bytesFetched = rres.bytesFetched
+        } else {
+            let mresR = cas.materializeExec("/mnt/var/lexcas", &mhash, &peerAddrs)
+            if mresR.isErr() {
+                httpReply(&c, "500 Internal Server Error", &("{\"error\":\"" + mresR.unwrapErr() + "\"}\n"))
+                return 0
+            }
+            let mres = mresR.unwrap()
+            execPath = mres.binPath.clone()
+            filesTotal = 1
+            chunksTotal = mres.chunksTotal
+            chunksFetched = mres.chunksFetched
+            chunksReused = mres.chunksTotal - mres.chunksFetched
+            bytesFetched = mres.bytesFetched
         }
-        let mres = mresR.unwrap()
+
         var oldPids: []i32 = []
         rt.with(fn(r: mut &RuntimeState) {
             if len(svcName) == 0 || r.svcPid > i32(0) {
@@ -2068,7 +2141,16 @@ fn handleHttpClient(arg: HttpConnArg): int {
             var nextM: []ManagedSvc = []
             while len(oldM) > 0 {
                 let item = pop(mut &oldM)
-                if (len(svcName) > 0 && item.name == svcName) || (targetPort > 0 && item.targetPort == targetPort) {
+                var matchPort = false
+                if targetPort > 0 && item.targetPort >= targetPort && item.targetPort < targetPort + spawnCount {
+                    matchPort = true
+                }
+                var matchName = false
+                if len(svcName) > 0 {
+                    if spawnCount == 1 { matchName = item.name == svcName }
+                    else { matchName = strings.startsWith(&item.name, &(svcName + "-")) }
+                }
+                if matchName || matchPort {
                     if item.pid > i32(0) { append(mut &oldPids, item.pid) }
                 } else {
                     append(mut &nextM, item)
@@ -2078,58 +2160,75 @@ fn handleHttpClient(arg: HttpConnArg): int {
         })
         for opid in oldPids { stopPid(opid) }
 
-        let pBytes = cStrBytes(&mres.binPath)
+        let pBytes = cStrBytes(&execPath)
         let zArg = cStrBytes("")
         let vipU32 = int(parseIpv4U32(&vipStr))
         let dropMask = ~capsMask
-        let pid = cFork()
-        if pid < i32(0) {
-            httpReply(&c, "500 Internal Server Error", "{\"error\":\"fork failed\"}\n")
-            return 0
-        }
-        if pid == i32(0) {
-            let _e = cSyscall(SYS_LEXELL_SET_ENCLAVE, qosClass, 0, 0, 0, 0)
-            let _s = cSyscall(SYS_LEXELL_SET_SERVICE_CTX, svcId, gen, vipU32, memLimit, targetPort)
-            let _d = cSyscall(SYS_LEXELL_DROP_CAPS, dropMask, 0, 0, 0, 0)
-            if len(arg1) > 0 {
-                let m0 = ffi.cstr(&mres.binPath)
-                let m1 = ffi.cstr(&arg1)
-                let m2 = ffi.cstr(&arg2)
-                let m3 = ffi.cstr(&arg3)
-                let m4 = ffi.cstr(&arg4)
-                let m5 = ffi.cstr(&arg5)
-                let m6 = ffi.cstr(&arg6)
-                let mNull = ffi.alloc(8)
-                let argv: []ptr = [m0.ptr(), m1.ptr(), m2.ptr(), m3.ptr(), m4.ptr(), m5.ptr(), m6.ptr(), mNull.getPtr(0)]
-                let _xv = cExecv(&pBytes, &argv)
-            } else {
-                let _x = cExecl6(&pBytes, &pBytes, &zArg, &zArg, &zArg, &zArg, 0)
+        var lastPid: i32 = i32(0)
+        for instIdx in 0..spawnCount {
+            let instName = if spawnCount == 1 { svcName.clone() } else { svcName + "-" + instIdx.toStr() }
+            let instPort = if targetPort > 0 { targetPort + instIdx } else { 0 }
+            let pid = cFork()
+            if pid < i32(0) {
+                httpReply(&c, "500 Internal Server Error", "{\"error\":\"fork failed\"}\n")
+                return 0
             }
-            cExit(i32(127))
-        }
-        let nowMs = time.monotonicNs() / 1000000
-        if len(svcName) == 0 {
-            rt.with(fn(r: mut &RuntimeState) { r.svcPid = pid })
-        } else {
-            let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
-            rt.with(fn(r: mut &RuntimeState) {
-                append(mut &r.managed, ManagedSvc{
-                    name: svcName.clone(), pid: pid, serviceId: svcId, generation: gen,
-                    vipIp: vipStr.clone(), vipPort: vipPort, targetNode: cfg.nodeId, targetPort: targetPort,
-                    standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
-                    qosClass: qosClass, partitionPolicy: pol, deterministicPair: detPair,
-                    role: effRole.clone(), fenced: false, leaseExpiryMs: nowMs + 250, lastRenewMs: nowMs,
-                    surviveKeptAlive: 0, surviveVerified: false
+            if pid == i32(0) {
+                let _e = cSyscall(SYS_LEXELL_SET_ENCLAVE, qosClass, 0, 0, 0, 0)
+                let _s = cSyscall(SYS_LEXELL_SET_SERVICE_CTX, svcId, gen, vipU32, memLimit, instPort)
+                if len(rootDir) > 0 {
+                    let rBytes = cStrBytes(&rootDir)
+                    if cChroot(&rBytes) != i32(0) { cExit(i32(125)) }
+                    if cChdir("/") != i32(0) { cExit(i32(124)) }
+                }
+                let _d = cSyscall(SYS_LEXELL_DROP_CAPS, dropMask, 0, 0, 0, 0)
+                let effArg1 = if len(arg1) > 0 { arg1.clone() } else if instPort > 0 && isRootfs { instPort.toStr() } else { "" }
+                if len(effArg1) > 0 {
+                    let m0 = ffi.cstr(&execPath)
+                    let m1 = ffi.cstr(&effArg1)
+                    let m2 = ffi.cstr(&arg2)
+                    let m3 = ffi.cstr(&arg3)
+                    let m4 = ffi.cstr(&arg4)
+                    let m5 = ffi.cstr(&arg5)
+                    let m6 = ffi.cstr(&arg6)
+                    let mNull = ffi.alloc(8)
+                    let argv: []ptr = [m0.ptr(), m1.ptr(), m2.ptr(), m3.ptr(), m4.ptr(), m5.ptr(), m6.ptr(), mNull.getPtr(0)]
+                    let _xv = cExecv(&pBytes, &argv)
+                } else {
+                    let _x = cExecl6(&pBytes, &pBytes, &zArg, &zArg, &zArg, &zArg, 0)
+                }
+                cExit(i32(127))
+            }
+            lastPid = pid
+            let nowMs = time.monotonicNs() / 1000000
+            if len(svcName) == 0 {
+                rt.with(fn(r: mut &RuntimeState) { r.svcPid = pid })
+            } else {
+                let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
+                rt.with(fn(r: mut &RuntimeState) {
+                    append(mut &r.managed, ManagedSvc{
+                        name: instName.clone(), pid: pid, serviceId: svcId, generation: gen,
+                        vipIp: vipStr.clone(), vipPort: vipPort, targetNode: cfg.nodeId, targetPort: instPort,
+                        standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
+                        qosClass: qosClass, partitionPolicy: pol, deterministicPair: detPair,
+                        role: effRole.clone(), fenced: false, leaseExpiryMs: nowMs + 250, lastRenewMs: nowMs,
+                        surviveKeptAlive: 0, surviveVerified: false
+                    })
                 })
-            })
+            }
         }
         let _sl = task.sleep(2)
         let deployMs = (time.monotonicNs() - t0Ns) / 1000000
-        let js = "{\"ok\":true,\"pid\":" + int(pid).toStr() +
+        let js = "{\"ok\":true,\"pid\":" + int(lastPid).toStr() +
                  ",\"deployMs\":" + deployMs.toStr() +
-                 ",\"chunksTotal\":" + mres.chunksTotal.toStr() +
-                 ",\"chunksFetched\":" + mres.chunksFetched.toStr() +
-                 ",\"bytesFetched\":" + mres.bytesFetched.toStr() + "}\n"
+                 ",\"filesTotal\":" + filesTotal.toStr() +
+                 ",\"filesDeduped\":" + filesDeduped.toStr() +
+                 ",\"chunksTotal\":" + chunksTotal.toStr() +
+                 ",\"chunksReused\":" + chunksReused.toStr() +
+                 ",\"chunksFetched\":" + chunksFetched.toStr() +
+                 ",\"bytesReused\":" + bytesReused.toStr() +
+                 ",\"bytesFetched\":" + bytesFetched.toStr() +
+                 ",\"rootDir\":\"" + jsonEscape(&rootDir) + "\"}\n"
         httpReply(&c, "200 OK", &js)
         return 0
     }
@@ -2194,6 +2293,9 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
         let stbNode = parseJsonInt(&bodyStr, "standbyNode")
         let stbReplPort = parseJsonInt(&bodyStr, "standbyReplPort")
+        let isRootfs = parseJsonBool(&bodyStr, "rootfs")
+        let countR = parseJsonInt(&bodyStr, "count")
+        let spawnCount = if countR > 1 { countR } else { 1 }
         let arg1 = parseJsonField(&bodyStr, "arg1")
         let arg2 = parseJsonField(&bodyStr, "arg2")
         let arg3 = parseJsonField(&bodyStr, "arg3")
@@ -2213,6 +2315,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
                      ",\"vipPort\":" + vipPort.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
                      ",\"qosClass\":" + qosClass.toStr() + ",\"capsMask\":" + capsMask.toStr() +
                      ",\"memLimitPages\":" + memLimit.toStr() +
+                     ",\"rootfs\":" + (if isRootfs { "true" } else { "false" }) + ",\"count\":" + spawnCount.toStr() +
                      ",\"partitionPolicy\":" + pol.toStr() + ",\"deterministicPair\":" + detPair.toStr() +
                      ",\"arg1\":\"" + arg1 + "\",\"arg2\":\"" + arg2 + "\",\"arg3\":\"" + arg3 +
                      "\",\"arg4\":\"" + arg4 + "\",\"arg5\":\"" + arg5 + "\",\"arg6\":\"" + arg6 + "\"}"
@@ -2246,7 +2349,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
             }
             Err(_) { httpReply(&c, "504 Gateway Timeout", "{\"error\":\"raft timeout\"}\n"); return 0 }
         }
-        if effRole != "HotStandby" {
+        if effRole != "HotStandby" && len(vipStr) > 0 && vipPort > 0 {
             let vBody = "{\"name\":\"" + name + "\",\"vipIp\":\"" + vipStr + "\",\"targetIp\":\"" + tgtIp +
                         "\",\"vipPort\":" + vipPort.toStr() + ",\"targetNode\":" + tgtNode.toStr() +
                         ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
@@ -2272,13 +2375,21 @@ fn handleHttpClient(arg: HttpConnArg): int {
             }
         }
         let dMs = parseJsonInt(&spB, "deployMs")
+        let fTot = parseJsonInt(&spB, "filesTotal")
+        let fDed = parseJsonInt(&spB, "filesDeduped")
         let cTot = parseJsonInt(&spB, "chunksTotal")
+        let cReu = parseJsonInt(&spB, "chunksReused")
         let cFet = parseJsonInt(&spB, "chunksFetched")
+        let bReu = parseJsonInt(&spB, "bytesReused")
         let bFet = parseJsonInt(&spB, "bytesFetched")
+        let rDir = parseJsonField(&spB, "rootDir")
         let cPid = parseJsonInt(&spB, "pid")
         httpReply(&c, "200 OK", &("{\"ok\":true,\"pid\":" + cPid.toStr() + ",\"deployMs\":" + dMs.toStr() +
-                                  ",\"chunksTotal\":" + cTot.toStr() + ",\"chunksFetched\":" + cFet.toStr() +
-                                  ",\"bytesFetched\":" + bFet.toStr() + ",\"raftIndex\":" + rIdx.toStr() + "}\n"))
+                                  ",\"filesTotal\":" + fTot.toStr() + ",\"filesDeduped\":" + fDed.toStr() +
+                                  ",\"chunksTotal\":" + cTot.toStr() + ",\"chunksReused\":" + cReu.toStr() +
+                                  ",\"chunksFetched\":" + cFet.toStr() + ",\"bytesReused\":" + bReu.toStr() +
+                                  ",\"bytesFetched\":" + bFet.toStr() + ",\"rootDir\":\"" + jsonEscape(&rDir) +
+                                  "\",\"raftIndex\":" + rIdx.toStr() + "}\n"))
         return 0
     }
 
@@ -3907,6 +4018,227 @@ fn runProbe50(cfg: &SysplexConf): int {
     return 0
 }
 
+fn probeHttpGet(addr: &str, path: &str): Result[str, str] {
+    let req = "GET " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nConnection: close\r\n\r\n"
+    for _ in 0..60 {
+        match httpCallFor(addr, &req, 1500) {
+            Ok(r) {
+                let b = httpBody(&r)
+                if len(b) > 0 { return Ok(b) }
+            }
+            Err(_) {}
+        }
+        let _sl = task.sleep(20)
+    }
+    return Err("timeout probing " + addr + path)
+}
+
+fn runProbe51(cfg: &SysplexConf): int {
+    println("[gate51_probe] waiting for 3-VM Raft leader & gossip convergence...")
+    var leaderId = -1
+    for _ in 0..80 {
+        var agreed = true
+        var firstLid = -1
+        for p in &cfg.peers {
+            let addr = p.ip + ":" + cfg.httpPort.toStr()
+            match httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+                Ok(r) {
+                    let b = httpBody(&r)
+                    let lid = parseJsonInt(&b, "leaderId")
+                    let tm = parseJsonInt(&b, "term")
+                    let gc = parseJsonInt(&b, "gossipCount")
+                    if lid < 0 || tm < 1 || gc < 3 { agreed = false; break }
+                    if firstLid < 0 { firstLid = lid }
+                    if lid != firstLid { agreed = false; break }
+                }
+                Err(_) { agreed = false; break }
+            }
+        }
+        if agreed && firstLid >= 0 { leaderId = firstLid; break }
+        let _sl = task.sleep(50)
+    }
+    if leaderId < 0 { eprintln("[gate51_probe] FAIL: no leader"); return 1 }
+
+    let mTxt = io.read("/mnt/etc/gate51_manifests.txt").unwrapOr("")
+    var webHash = ""
+    var workerHash = ""
+    for ln in io.splitLines(&mTxt) {
+        let t = strings.trim(&ln)
+        if strings.startsWith(&t, "web=") { webHash = t[4..len(t)].toStr() }
+        if strings.startsWith(&t, "worker=") { workerHash = t[7..len(t)].toStr() }
+    }
+    if !cas.isValidHash(&webHash) || !cas.isValidHash(&workerHash) {
+        eprintln("[gate51_probe] FAIL invalid gate51_manifests.txt: " + mTxt)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n1Ip = cfg.peers[1].ip.clone()
+    let n1Addr = n1Ip + ":" + cfg.httpPort.toStr()
+
+    // Step 1: Cold Deploy oci-web (Node 0 -> Node 1)
+    let depWebBody = "{\"name\":\"oci-web\",\"manifestHash\":\"" + webHash + "\",\"sourceIp\":\"" + n0Ip +
+                     "\",\"targetNode\":1,\"targetPort\":18091,\"qosClass\":1,\"capsMask\":0," +
+                     "\"memLimitPages\":0,\"serviceId\":11,\"generation\":1,\"rootfs\":true,\"role\":\"Container\"}"
+    let wDepR = httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                len(depWebBody).toStr() + "\r\nConnection: close\r\n\r\n" + depWebBody), 30000)
+    if wDepR.isErr() { eprintln("[gate51_probe] FAIL Step 1 deploy: " + wDepR.unwrapErr()); return 1 }
+    let wDep = httpBody(&wDepR.unwrap())
+    if strings.indexOf(&wDep, "\"ok\":true", 0) < 0 { eprintln("[gate51_probe] FAIL Step 1 resp: " + wDep); return 1 }
+    let wMs = parseJsonInt(&wDep, "deployMs")
+    let wFiles = parseJsonInt(&wDep, "filesTotal")
+    let wChunks = parseJsonInt(&wDep, "chunksTotal")
+    let wFetched = parseJsonInt(&wDep, "chunksFetched")
+    let wBytes = parseJsonInt(&wDep, "bytesFetched")
+    let wPid = parseJsonInt(&wDep, "pid")
+    if wFetched < 30 || wBytes < 2000000 {
+        eprintln("[gate51_probe] FAIL Step 1 expected full .so transfer: " + wDep); return 1
+    }
+    let wInfoR = probeHttpGet(&(n1Ip + ":18091"), "/info")
+    if wInfoR.isErr() { eprintln("[gate51_probe] FAIL Step 1 probe: " + wInfoR.unwrapErr()); return 1 }
+    let wInfo = wInfoR.unwrap()
+    if strings.indexOf(&wInfo, "\"role\":\"web\"", 0) < 0 || strings.indexOf(&wInfo, "\"libm\":13", 0) < 0 ||
+       strings.indexOf(&wInfo, "\"hello\":\"hello_from_oci_web\"", 0) < 0 {
+        eprintln("[gate51_probe] FAIL Step 1 container info: " + wInfo); return 1
+    }
+    println("GATE51_STEP1_COLD_WEB_PASS deploy_ms=" + wMs.toStr() + " files_total=" + wFiles.toStr() +
+            " chunks_total=" + wChunks.toStr() + " chunks_fetched=" + wFetched.toStr() +
+            " bytes_fetched=" + wBytes.toStr() + " pid=" + wPid.toStr())
+    let _fl1 = io.flushStdout()
+
+    // Step 2: Deduplicated Deploy oci-worker (Node 0 -> Node 1)
+    let depWrkBody = "{\"name\":\"oci-worker\",\"manifestHash\":\"" + workerHash + "\",\"sourceIp\":\"" + n0Ip +
+                     "\",\"targetNode\":1,\"targetPort\":18092,\"qosClass\":1,\"capsMask\":0," +
+                     "\"memLimitPages\":0,\"serviceId\":12,\"generation\":1,\"rootfs\":true,\"role\":\"Container\"}"
+    let kDepR = httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                len(depWrkBody).toStr() + "\r\nConnection: close\r\n\r\n" + depWrkBody), 30000)
+    if kDepR.isErr() { eprintln("[gate51_probe] FAIL Step 2 deploy: " + kDepR.unwrapErr()); return 1 }
+    let kDep = httpBody(&kDepR.unwrap())
+    if strings.indexOf(&kDep, "\"ok\":true", 0) < 0 { eprintln("[gate51_probe] FAIL Step 2 resp: " + kDep); return 1 }
+    let kMs = parseJsonInt(&kDep, "deployMs")
+    let kFiles = parseJsonInt(&kDep, "filesTotal")
+    let kDedupFiles = parseJsonInt(&kDep, "filesDeduped")
+    let kReused = parseJsonInt(&kDep, "chunksReused")
+    let kFetched = parseJsonInt(&kDep, "chunksFetched")
+    let kBReused = parseJsonInt(&kDep, "bytesReused")
+    let kBFetched = parseJsonInt(&kDep, "bytesFetched")
+    let kTotBytes = kBReused + kBFetched
+    let dedupPct = if kTotBytes > 0 { (kBReused * 100) / kTotBytes } else { 0 }
+    if kReused < 30 || kDedupFiles < 3 || dedupPct < 85 {
+        eprintln("[gate51_probe] FAIL Step 2 insufficient dedup: " + kDep); return 1
+    }
+    let kInfoR = probeHttpGet(&(n1Ip + ":18092"), "/info")
+    if kInfoR.isErr() { eprintln("[gate51_probe] FAIL Step 2 probe: " + kInfoR.unwrapErr()); return 1 }
+    let kInfo = kInfoR.unwrap()
+    if strings.indexOf(&kInfo, "\"role\":\"worker\"", 0) < 0 || strings.indexOf(&kInfo, "\"libm\":25", 0) < 0 ||
+       strings.indexOf(&kInfo, "\"www_exists\":false", 0) < 0 {
+        eprintln("[gate51_probe] FAIL Step 2 container info/chroot: " + kInfo); return 1
+    }
+    println("GATE51_STEP2_DEDUP_WORKER_PASS deploy_ms=" + kMs.toStr() + " files_total=" + kFiles.toStr() +
+            " files_deduped=" + kDedupFiles.toStr() + " chunks_reused=" + kReused.toStr() +
+            " chunks_fetched=" + kFetched.toStr() + " bytes_reused=" + kBReused.toStr() +
+            " bytes_fetched=" + kBFetched.toStr() + " dedup_pct=" + dedupPct.toStr())
+    let _fl2 = io.flushStdout()
+
+    // Step 3: Live 8-Container SHARE_RO RAM Measurement on Node 1
+    let _st0 = postJson(&n1Addr, "/containers/stop", "{}")
+    let _sl0 = task.sleep(30)
+    let pmBase = httpBody(&httpCall(&n1Addr, "GET /proc-mem HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let baseLive = parseJsonInt(&pmBase, "livePages")
+
+    let spWeb0 = "{\"name\":\"web-0\",\"manifestHash\":\"" + webHash + "\",\"sourceIp\":\"\",\"targetPort\":18100," +
+                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":0,\"serviceId\":21,\"generation\":1,\"rootfs\":true}"
+    let rW0 = postJson(&n1Addr, "/local/spawn", &spWeb0).unwrapOr("")
+    if strings.indexOf(&rW0, "\"ok\":true", 0) < 0 {
+        eprintln("[gate51_probe] FAIL Step 3 spawn web-0"); return 1
+    }
+    let pW0 = probeHttpGet(&(n1Ip + ":18100"), "/info").unwrapOr("")
+    if strings.indexOf(&pW0, "\"role\":\"web\"", 0) < 0 {
+        eprintln("[gate51_probe] FAIL Step 3 probe web-0"); return 1
+    }
+    let pmOne = httpBody(&httpCall(&n1Addr, "GET /proc-mem HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let oneLive = parseJsonInt(&pmOne, "livePages")
+
+    // Spawn 3 more oci-web (web-1..3) and 4 oci-worker (wrk-0..3) = 8 concurrent containers
+    for k in 1..4 {
+        let sp = "{\"name\":\"web-" + k.toStr() + "\",\"manifestHash\":\"" + webHash + "\",\"sourceIp\":\"\"," +
+                 "\"targetPort\":" + (18100 + k).toStr() + ",\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":0," +
+                 "\"serviceId\":" + (21 + k).toStr() + ",\"generation\":1,\"rootfs\":true}"
+        let rr = postJson(&n1Addr, "/local/spawn", &sp).unwrapOr("")
+        if strings.indexOf(&rr, "\"ok\":true", 0) < 0 {
+            eprintln("[gate51_probe] FAIL Step 3 spawn web-" + k.toStr()); return 1
+        }
+    }
+    for k in 0..4 {
+        let sp = "{\"name\":\"wrk-" + k.toStr() + "\",\"manifestHash\":\"" + workerHash + "\",\"sourceIp\":\"\"," +
+                 "\"targetPort\":" + (18110 + k).toStr() + ",\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":0," +
+                 "\"serviceId\":" + (31 + k).toStr() + ",\"generation\":1,\"rootfs\":true}"
+        let rr = postJson(&n1Addr, "/local/spawn", &sp).unwrapOr("")
+        if strings.indexOf(&rr, "\"ok\":true", 0) < 0 {
+            eprintln("[gate51_probe] FAIL Step 3 spawn wrk-" + k.toStr()); return 1
+        }
+    }
+
+    var pids: []int = []
+    for k in 0..4 {
+        let bW = probeHttpGet(&(n1Ip + ":" + (18100 + k).toStr()), "/info")
+        if bW.isErr() { eprintln("[gate51_probe] FAIL probe web-" + k.toStr()); return 1 }
+        let sW = bW.unwrap()
+        if strings.indexOf(&sW, "\"role\":\"web\"", 0) < 0 { eprintln("[gate51_probe] bad web-" + k.toStr() + ": " + sW); return 1 }
+        append(mut &pids, parseJsonInt(&sW, "pid"))
+
+        let bK = probeHttpGet(&(n1Ip + ":" + (18110 + k).toStr()), "/info")
+        if bK.isErr() { eprintln("[gate51_probe] FAIL probe wrk-" + k.toStr()); return 1 }
+        let sK = bK.unwrap()
+        if strings.indexOf(&sK, "\"role\":\"worker\"", 0) < 0 { eprintln("[gate51_probe] bad wrk-" + k.toStr() + ": " + sK); return 1 }
+        append(mut &pids, parseJsonInt(&sK, "pid"))
+    }
+    for a in 0..len(pids) {
+        for b in (a + 1)..len(pids) {
+            if pids[a] <= 0 || pids[a] == pids[b] {
+                eprintln("[gate51_probe] FAIL duplicate/invalid container PIDs"); return 1
+            }
+        }
+    }
+
+    let pmEight = httpBody(&httpCall(&n1Addr, "GET /proc-mem HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let eightLive = parseJsonInt(&pmEight, "livePages")
+    let eightPinned = parseJsonInt(&pmEight, "fsPinnedRoPages")
+    let cacheHits = parseJsonInt(&pmEight, "fsCacheHits")
+    let cacheMisses = parseJsonInt(&pmEight, "fsCacheMisses")
+    let mCount = parseJsonInt(&pmEight, "managedCount")
+    if mCount != 8 || eightPinned <= 200 {
+        eprintln("[gate51_probe] FAIL Step 3 proc-mem: " + pmEight); return 1
+    }
+    let delta7 = eightLive - oneLive
+    let perExtraPages = delta7 / 7
+    let perExtraKb = (delta7 * 4) / 7
+    println("GATE51_STEP3_SHARED_RAM_PASS base_live=" + baseLive.toStr() + " one_live=" + oneLive.toStr() +
+            " eight_live=" + eightLive.toStr() + " delta_7=" + delta7.toStr() +
+            " per_extra_pages=" + perExtraPages.toStr() + " per_extra_kb=" + perExtraKb.toStr() +
+            " pinned_ro_pages=" + eightPinned.toStr() + " cache_hits=" + cacheHits.toStr() +
+            " cache_misses=" + cacheMisses.toStr())
+    let _fl3 = io.flushStdout()
+
+    // Step 4: Clean Teardown
+    let stopR = postJson(&n1Addr, "/containers/stop", "{}").unwrapOr("")
+    if parseJsonInt(&stopR, "stopped") != 8 {
+        eprintln("[gate51_probe] FAIL Step 4 stop 8 containers: " + stopR); return 1
+    }
+    let _sl1 = task.sleep(30)
+    let pmAfter = httpBody(&httpCall(&n1Addr, "GET /proc-mem HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let afterStopLive = parseJsonInt(&pmAfter, "livePages")
+    println("GATE51_STEP4_TEARDOWN_PASS base_live=" + baseLive.toStr() + " after_stop_live=" + afterStopLive.toStr())
+    let _fl4 = io.flushStdout()
+
+    for pid in [1, 2, 0] {
+        let addr = cfg.peers[pid].ip + ":" + cfg.httpPort.toStr()
+        let _sd = httpCall(&addr, "POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    return 0
+}
+
 // ---- Main Entrypoint
 
 fn main() {
@@ -3921,6 +4253,7 @@ fn main() {
     var probe48Mode = false
     var probe49Mode = false
     var probe50Mode = false
+    var probe51Mode = false
     var keygenDir = ""
     var signSeed = ""
     var signElf = ""
@@ -3941,6 +4274,9 @@ fn main() {
             i += 1
         } else if a == "--probe50" {
             probe50Mode = true
+            i += 1
+        } else if a == "--probe51" {
+            probe51Mode = true
             i += 1
         } else if a == "--keygen" && i + 1 < len(rawArgs) {
             keygenDir = rawArgs[i + 1].clone()
@@ -3985,6 +4321,11 @@ fn main() {
     }
     if probe50Mode {
         let rc = runProbe50(&cfg)
+        if rc != 0 { os.quit(rc) }
+        return
+    }
+    if probe51Mode {
+        let rc = runProbe51(&cfg)
         if rc != 0 { os.quit(rc) }
         return
     }

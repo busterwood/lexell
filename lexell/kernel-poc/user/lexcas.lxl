@@ -7,15 +7,21 @@ import "strings"
 import "crypto_hash" as ch
 
 pub const CHUNK_SIZE = 65536
+pub const MANIFEST_MAX_BYTES = 262144
+
+extern "c" fn cLink(oldpath: &[byte], newpath: &[byte]): i32 as "link"
 
 pub type ManifestFile = record {
     pub path: str
     pub mode: int
     pub size: int
+    pub link: str
+    pub fhash: str
     pub chunks: []str
 }
 
 pub type LexManifest = record {
+    pub entry: str
     pub files: []ManifestFile
 }
 
@@ -23,6 +29,18 @@ pub type MaterializeRes = record {
     pub binPath: str
     pub chunksTotal: int
     pub chunksFetched: int
+    pub bytesFetched: int
+}
+
+pub type RootfsRes = record {
+    pub rootDir: str
+    pub entryPath: str
+    pub filesTotal: int
+    pub filesDeduped: int
+    pub chunksTotal: int
+    pub chunksReused: int
+    pub chunksFetched: int
+    pub bytesReused: int
     pub bytesFetched: int
 }
 
@@ -54,6 +72,8 @@ pub fn casInit(baseDir: &str) {
     let _1 = fs.mkdirAll(&(baseDir + "/chunks"))
     let _2 = fs.mkdirAll(&(baseDir + "/manifests"))
     let _3 = fs.mkdirAll(&(baseDir + "/bin"))
+    let _4 = fs.mkdirAll(&(baseDir + "/r"))
+    let _5 = fs.mkdirAll(&(baseDir + "/files"))
 }
 
 pub fn chunkPath(baseDir: &str, h: &str): str {
@@ -106,7 +126,7 @@ pub fn writeVerifiedChunk(baseDir: &str, h: &str, data: &[byte]): Result[Unit, s
 }
 
 pub fn writeVerifiedManifest(baseDir: &str, h: &str, data: &[byte]): Result[Unit, str] {
-    if !isValidHash(h) || len(data) >= 4096 { return Err("invalid manifest") }
+    if !isValidHash(h) || len(data) == 0 || len(data) > MANIFEST_MAX_BYTES { return Err("invalid manifest") }
     if sha256Hex(data) != h { return Err("manifest sha256 mismatch") }
     let _mk = fs.mkdirAll(&(baseDir + "/manifests"))
     let p = manifestPath(baseDir, h)
@@ -176,18 +196,25 @@ fn parseJsonStrAt(s: &str, key: &str, start: int): str {
 pub fn parseManifest(txt: &str): Result[LexManifest, str] {
     let fIdx = strings.indexOf(txt, "\"files\":[", 0)
     if fIdx < 0 { return Err("manifest missing files array") }
+    let hdr = txt[0..fIdx].toStr()
+    let entryVal = parseJsonStrAt(&hdr, "entry", 0)
     var files: []ManifestFile = []
     var pos = fIdx + 9
     while pos < len(txt) {
         let objStart = strings.indexOf(txt, "{", pos)
         if objStart < 0 { break }
-        let path = parseJsonStrAt(txt, "path", objStart)
-        let mode = parseJsonIntAt(txt, "mode", objStart)
-        let size = parseJsonIntAt(txt, "size", objStart)
         let cArr = strings.indexOf(txt, "\"chunks\":[", objStart)
         if cArr < 0 { return Err("manifest entry missing chunks") }
         let cEnd = strings.indexOf(txt, "]", cArr)
         if cEnd < 0 { return Err("manifest entry unterminated chunks") }
+        let objEnd = strings.indexOf(txt, "}", cEnd)
+        if objEnd < 0 { return Err("manifest entry unterminated object") }
+        let obj = txt[objStart..objEnd + 1].toStr()
+        let path = parseJsonStrAt(&obj, "path", 0)
+        let mode = parseJsonIntAt(&obj, "mode", 0)
+        let size = parseJsonIntAt(&obj, "size", 0)
+        let link = parseJsonStrAt(&obj, "link", 0)
+        let fhash = parseJsonStrAt(&obj, "fhash", 0)
         var chunks: []str = []
         var cp = cArr + 10
         while cp < cEnd {
@@ -204,14 +231,15 @@ pub fn parseManifest(txt: &str): Result[LexManifest, str] {
             path: path,
             mode: if mode > 0 { mode } else { 493 },
             size: if size >= 0 { size } else { 0 },
+            link: link,
+            fhash: fhash,
             chunks: chunks
         })
-        let objEnd = strings.indexOf(txt, "}", cEnd)
-        if objEnd < 0 { break }
         pos = objEnd + 1
     }
     if len(files) == 0 { return Err("empty manifest") }
-    return Ok(LexManifest{files: files})
+    let effEntry = if len(entryVal) > 0 { entryVal } else { files[0].path.clone() }
+    return Ok(LexManifest{entry: effEntry, files: files})
 }
 
 fn asciiLower(s: &str): str {
@@ -271,10 +299,30 @@ fn httpFetchBytes(addr: &str, path: &str): Result[[]byte, str] {
     return Ok(cloneBytes(&raw[hdrEnd..endIdx]))
 }
 
-pub fn materializeExec(baseDir: &str, manifestHash: &str, peerAddrs: &[]str): Result[MaterializeRes, str] {
+fn cStrBytes(s: &str): []byte {
+    var b: []byte = withCapacity(len(s) + 1)
+    for x in s.bytes() { append(mut &b, x) }
+    append(mut &b, byte(0))
+    return b
+}
+
+fn parentDir(p: &str): str {
+    var i = len(p) - 1
+    while i > 0 {
+        if p[i] == byte('/') { return p[0..i].toStr() }
+        i -= 1
+    }
+    return "/"
+}
+
+type ChunkFetchRes = record {
+    data: []byte
+    fetched: bool
+}
+
+fn fetchOrReadManifest(baseDir: &str, manifestHash: &str, peerAddrs: &[]str): Result[LexManifest, str] {
     if !isValidHash(manifestHash) { return Err("invalid manifest hash") }
     casInit(baseDir)
-
     let mPath = manifestPath(baseDir, manifestHash)
     var mBytes: []byte = []
     match readVerified(&mPath, manifestHash) {
@@ -296,42 +344,44 @@ pub fn materializeExec(baseDir: &str, manifestHash: &str, peerAddrs: &[]str): Re
             if !fetched { return Err("failed to fetch/verify manifest " + manifestHash) }
         }
     }
+    return parseManifest(&strFromBytes(&mBytes))
+}
 
-    let man = try parseManifest(&strFromBytes(&mBytes))
+fn fetchOrReadChunk(baseDir: &str, chHash: &str, peerAddrs: &[]str): Result[ChunkFetchRes, str] {
+    let cp = chunkPath(baseDir, chHash)
+    match readVerified(&cp, chHash) {
+        Ok(b) { return Ok(ChunkFetchRes{data: b, fetched: false}) }
+        Err(_) {}
+    }
+    var lastErr = ""
+    for pa in peerAddrs {
+        match httpFetchBytes(pa, &("/cas/chunk/" + chHash)) {
+            Ok(b) {
+                match writeVerifiedChunk(baseDir, chHash, &b) {
+                    Ok(_) { return Ok(ChunkFetchRes{data: b, fetched: true}) }
+                    Err(we) { lastErr = we + " got=" + len(b).toStr() }
+                }
+            }
+            Err(fe) { lastErr = fe }
+        }
+    }
+    return Err("failed to fetch/verify chunk " + chHash + " (" + lastErr + ")")
+}
+
+pub fn materializeExec(baseDir: &str, manifestHash: &str, peerAddrs: &[]str): Result[MaterializeRes, str] {
+    let man = try fetchOrReadManifest(baseDir, manifestHash, peerAddrs)
     let f0 = &man.files[0]
     var fullBytes: []byte = withCapacity(f0.size)
     var fetchedCount = 0
     var fetchedBytes = 0
 
     for chHash in &f0.chunks {
-        let cp = chunkPath(baseDir, chHash)
-        var cBytes: []byte = []
-        match readVerified(&cp, chHash) {
-            Ok(b) { cBytes = b }
-            Err(e) {
-                var ok = false
-                var lastErr = ""
-                for pa in peerAddrs {
-                    match httpFetchBytes(pa, &("/cas/chunk/" + chHash)) {
-                        Ok(b) {
-                            match writeVerifiedChunk(baseDir, chHash, &b) {
-                                Ok(_) {
-                                    fetchedCount += 1
-                                    fetchedBytes += len(b)
-                                    cBytes = b
-                                    ok = true
-                                    break
-                                }
-                                Err(we) { lastErr = we + " got=" + len(b).toStr() }
-                            }
-                        }
-                        Err(fe) { lastErr = fe }
-                    }
-                }
-                if !ok { return Err("failed to fetch/verify chunk " + chHash + " (" + lastErr + ")") }
-            }
+        let cr = try fetchOrReadChunk(baseDir, chHash, peerAddrs)
+        if cr.fetched {
+            fetchedCount += 1
+            fetchedBytes += len(cr.data)
         }
-        for x in &cBytes { append(mut &fullBytes, x) }
+        for x in &cr.data { append(mut &fullBytes, x) }
     }
 
     let bPath = binPathFor(baseDir, manifestHash)
@@ -343,5 +393,90 @@ pub fn materializeExec(baseDir: &str, manifestHash: &str, peerAddrs: &[]str): Re
         chunksTotal: len(f0.chunks),
         chunksFetched: fetchedCount,
         bytesFetched: fetchedBytes
+    })
+}
+
+pub fn materializeRootfs(baseDir: &str, manifestHash: &str, peerAddrs: &[]str): Result[RootfsRes, str] {
+    let man = try fetchOrReadManifest(baseDir, manifestHash, peerAddrs)
+    let rootDir = baseDir + "/r/" + manifestHash[0..16].toStr()
+    let filesDir = baseDir + "/files"
+    let _mkR = fs.mkdirAll(&rootDir)
+    let _mkF = fs.mkdirAll(&filesDir)
+
+    var filesTotal = 0
+    var filesDeduped = 0
+    var chunksTotal = 0
+    var chunksReused = 0
+    var chunksFetched = 0
+    var bytesReused = 0
+    var bytesFetched = 0
+
+    for f in &man.files {
+        let rel = if len(f.path) > 0 && f.path[0] == byte('/') { f.path[1..len(f.path)].toStr() } else { f.path.clone() }
+        let dstPath = rootDir + "/" + rel
+        let pdir = parentDir(&dstPath)
+        let _mkp = fs.mkdirAll(&pdir)
+        let _rm = fs.remove(&dstPath)
+
+        if len(f.link) > 0 {
+            let sl = fs.symlink(&f.link, &dstPath)
+            if sl.isErr() { return Err("symlink failed " + dstPath + ": " + sl.unwrapErr().toStr()) }
+            continue
+        }
+
+        filesTotal += 1
+        chunksTotal += len(f.chunks)
+        let preKey = if isValidHash(&f.fhash) { f.fhash.clone() } else { "" }
+        if len(preKey) > 0 {
+            let sp0 = filesDir + "/" + preKey
+            if fs.exists(&sp0) {
+                filesDeduped += 1
+                chunksReused += len(f.chunks)
+                bytesReused += f.size
+                if cLink(&cStrBytes(&sp0), &cStrBytes(&dstPath)) != 0 {
+                    return Err("hardlink failed " + sp0 + " -> " + dstPath)
+                }
+                continue
+            }
+        }
+
+        var fullBytes: []byte = withCapacity(f.size)
+        for chHash in &f.chunks {
+            let cr = try fetchOrReadChunk(baseDir, chHash, peerAddrs)
+            if cr.fetched {
+                chunksFetched += 1
+                bytesFetched += len(cr.data)
+            } else {
+                chunksReused += 1
+                bytesReused += len(cr.data)
+            }
+            for x in &cr.data { append(mut &fullBytes, x) }
+        }
+        let fKey = sha256Hex(&fullBytes)
+        if len(preKey) > 0 && fKey != preKey {
+            return Err("file sha256 mismatch for " + rel)
+        }
+        let sp = filesDir + "/" + fKey
+        if !fs.exists(&sp) {
+            let w = fs.writeAtomic(&sp, &strFromBytes(&fullBytes))
+            if w.isErr() { return Err("writeAtomic file failed: " + w.unwrapErr().toStr()) }
+            let _cm = fs.chmod(&sp, f.mode)
+        }
+        if cLink(&cStrBytes(&sp), &cStrBytes(&dstPath)) != 0 {
+            return Err("hardlink failed " + sp + " -> " + dstPath)
+        }
+    }
+
+    let entryPath = if len(man.entry) > 0 && man.entry[0] != byte('/') { "/" + man.entry } else { man.entry.clone() }
+    return Ok(RootfsRes{
+        rootDir: rootDir,
+        entryPath: entryPath,
+        filesTotal: filesTotal,
+        filesDeduped: filesDeduped,
+        chunksTotal: chunksTotal,
+        chunksReused: chunksReused,
+        chunksFetched: chunksFetched,
+        bytesReused: bytesReused,
+        bytesFetched: bytesFetched
     })
 }

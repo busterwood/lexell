@@ -1368,6 +1368,365 @@ def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Pa
     )
 
 
+def test_gate51_real_oci_lexcas_dedup_and_shared_ram(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 51] Real Multi-File OCI Container Deployment (LexCAS hardlink dedup + chroot + 8-container SHARE_RO RAM)...")
+    g51_dir = tmpdir / "gate51_sysplex"
+    g51_dir.mkdir(parents=True, exist_ok=True)
+
+    lxl_watch = [
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        e2e.KERNEL_POC / "user" / "lexcas.lxl",
+        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
+        e2e.LXLC,
+    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
+    lexplex_bin = e2e._compile_cached_lxl_bin(
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        "lexplex",
+        g51_dir / "lexplex",
+        lxl_watch,
+    )
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
+
+    init_elf = g51_dir / "gate47_init.elf"
+    e2e.run_checked([
+        "gcc", "-O2", "-Wall", "-Wextra",
+        "-I", str(e2e.KERNEL_POC / "userspace"),
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+
+    # 1. Build TWO real dynamically-linked Linux (glibc) container binaries linking libc.so.6 + libm.so.6
+    oci_app_src = r"""
+#include <arpa/inet.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef WORKER_BUILD
+static const char BUILD_TAG[] = "oci-worker-container-v1";
+#else
+static const char BUILD_TAG[] = "oci-web-container-v1";
+#endif
+
+static int read_role(char *out, size_t cap) {
+    FILE *f = fopen("/etc/service.conf", "r");
+    if (!f) return -1;
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    char *p = strstr(buf, "role=");
+    if (!p) return -1;
+    p += 5;
+    size_t i = 0;
+    while (p[i] && p[i] != '\n' && p[i] != '\r' && i + 1 < cap) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 18091;
+    char role[64] = "unknown";
+    if (read_role(role, sizeof(role)) != 0) return 2;
+    char cwd[128] = "";
+    if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, "err");
+
+    volatile double base_val = (strcmp(role, "web") == 0) ? 144.0 : 576.0;
+    volatile double zero_val = 0.0;
+    long libm_res = llround(sqrt(base_val) + cos(zero_val));
+
+    char hello[64] = "";
+    int www_exists = 0;
+    FILE *hf = fopen("/www/hello.txt", "r");
+    if (hf) {
+        www_exists = 1;
+        size_t hn = fread(hello, 1, sizeof(hello) - 1, hf);
+        fclose(hf);
+        while (hn > 0 && (hello[hn - 1] == '\n' || hello[hn - 1] == '\r')) hn--;
+        hello[hn] = '\0';
+    }
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 3;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 4;
+    if (listen(srv, 16) != 0) return 5;
+
+    char body[512];
+    int blen;
+    if (www_exists) {
+        blen = snprintf(body, sizeof(body),
+            "{\"role\":\"%s\",\"tag\":\"%s\",\"pid\":%d,\"libm\":%ld,\"cwd\":\"%s\",\"www_exists\":true,\"hello\":\"%s\"}\n",
+            role, BUILD_TAG, (int)getpid(), libm_res, cwd, hello);
+    } else {
+        blen = snprintf(body, sizeof(body),
+            "{\"role\":\"%s\",\"tag\":\"%s\",\"pid\":%d,\"libm\":%ld,\"cwd\":\"%s\",\"www_exists\":false}\n",
+            role, BUILD_TAG, (int)getpid(), libm_res, cwd);
+    }
+    char resp[768];
+    int rlen = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+        blen, body);
+
+    while (1) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) continue;
+        char rbuf[512];
+        (void)read(c, rbuf, sizeof(rbuf));
+        size_t off = 0;
+        while (off < (size_t)rlen) {
+            ssize_t w = write(c, resp + off, (size_t)rlen - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(c);
+    }
+    return 0;
+}
+"""
+    oci_src_path = g51_dir / "oci_app.c"
+    oci_src_path.write_text(oci_app_src)
+    web_bin = g51_dir / "oci_web_app"
+    worker_bin = g51_dir / "oci_worker_app"
+    e2e.run_checked(["gcc", "-O2", "-Wall", "-Wextra", str(oci_src_path), "-lm", "-o", str(web_bin)])
+    # Compile worker distinctly so /bin/app differs in bytes/fhash while sharing all .so libs
+    e2e.run_checked(["gcc", "-O2", "-DWORKER_BUILD=1", "-Wall", "-Wextra", str(oci_src_path), "-lm", "-o", str(worker_bin)])
+
+    # Collect real host glibc + libm + ld-linux shared libraries
+    app_libs = e2e.collect_host_ldd_libs([web_bin])
+    if not any("libc.so.6" in k for k in app_libs) or not any("libm.so.6" in k for k in app_libs):
+        raise RuntimeError(f"Gate 51 expected libc.so.6 and libm.so.6 in ldd deps, got {sorted(app_libs.keys())}")
+
+    # 2. Assemble TWO real multi-file OCI rootfs trees
+    def build_oci_rootfs(root: Path, app_bin: Path, role: str, extra_www: bool) -> None:
+        (root / "bin").mkdir(parents=True, exist_ok=True)
+        (root / "etc").mkdir(parents=True, exist_ok=True)
+        (root / "usr" / "lib").mkdir(parents=True, exist_ok=True)
+        (root / "lib64").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(app_bin, root / "bin" / "app")
+        os.chmod(root / "bin" / "app", 0o755)
+        (root / "etc" / "service.conf").write_text(f"role={role}\n")
+        os.chmod(root / "etc" / "service.conf", 0o644)
+        if extra_www:
+            (root / "www").mkdir(parents=True, exist_ok=True)
+            (root / "www" / "hello.txt").write_text("hello_from_oci_web\n")
+            os.chmod(root / "www" / "hello.txt", 0o644)
+        for arcname, real_path in sorted(app_libs.items()):
+            bname = Path(arcname).name
+            dst = root / "usr" / "lib" / bname
+            shutil.copy2(real_path, dst)
+            os.chmod(dst, 0o755)
+            if bname == "ld-linux-x86-64.so.2":
+                os.symlink("../usr/lib/ld-linux-x86-64.so.2", root / "lib64" / "ld-linux-x86-64.so.2")
+
+    web_rootfs = g51_dir / "oci_web_rootfs"
+    worker_rootfs = g51_dir / "oci_worker_rootfs"
+    build_oci_rootfs(web_rootfs, web_bin, "web", extra_www=True)
+    build_oci_rootfs(worker_rootfs, worker_bin, "worker", extra_www=False)
+
+    # 3. Pack BOTH OCI rootfs dirs into Node 0's LexCAS store & verify >= 85% host-side dedup
+    node0_fs = g51_dir / "node0_fs"
+    cas_dir = node0_fs / "var" / "lexcas"
+    lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+    web_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(web_rootfs), str(cas_dir), "--entry", "/bin/app"]).stdout.strip())
+    worker_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(worker_rootfs), str(cas_dir), "--entry", "/bin/app"]).stdout.strip())
+    web_hash = web_pack["manifest_hash"]
+    worker_hash = worker_pack["manifest_hash"]
+    host_dedup_pct = (worker_pack["dedup_saved_bytes"] * 100.0) / max(1, worker_pack["total_bytes"])
+    if host_dedup_pct < 85.0 or worker_pack["symlinks"] < 1:
+        raise RuntimeError(f"Gate 51 expected >=85% host lexpack dedup and >=1 symlink, got {worker_pack}")
+    print(
+        f"  [Gate 51 lexpack] oci-web={web_hash[:16]}... ({web_pack['files']} files, {web_pack['total_bytes']}B, "
+        f"{web_pack['total_chunks']} chunks) | oci-worker={worker_hash[:16]}... "
+        f"(dedup={worker_pack['dedup_saved_bytes']}/{worker_pack['total_bytes']}B = {host_dedup_pct:.1f}%)"
+    )
+
+    # 4. Provision 3-node config & boot 3-VM 2-core KVM cluster with 64 MiB ext4 disks
+    conf_dir = g51_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    sw = L2VirtualSwitch()
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = g51_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate51", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "etc/gate51_manifests.txt", f"web={web_hash}\nworker={worker_hash}\n".encode(), 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (64 * 1024 * 1024))
+            mke2fs_cmd = ["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"sysplex{i}"]
+            if i == 0:
+                mke2fs_cmd.extend(["-d", str(node0_fs)])
+            mke2fs_cmd.append(str(ext4_img))
+            e2e.run_checked(mke2fs_cmd)
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 60.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 51 Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    for i in range(3):
+        if "GATE51_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 51 Node {i} missing GATE51_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 51 Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        if lp != 60:
+            raise RuntimeError(f"Gate 51 Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    m1 = re.search(
+        r"GATE51_STEP1_COLD_WEB_PASS deploy_ms=(\d+) files_total=(\d+) chunks_total=(\d+) chunks_fetched=(\d+) bytes_fetched=(\d+) pid=(\d+)",
+        full_logs[0],
+    )
+    m2 = re.search(
+        r"GATE51_STEP2_DEDUP_WORKER_PASS deploy_ms=(\d+) files_total=(\d+) files_deduped=(\d+) chunks_reused=(\d+) chunks_fetched=(\d+) bytes_reused=(\d+) bytes_fetched=(\d+) dedup_pct=(\d+)",
+        full_logs[0],
+    )
+    m3 = re.search(
+        r"GATE51_STEP3_SHARED_RAM_PASS base_live=(\d+) one_live=(\d+) eight_live=(\d+) delta_7=(\d+) per_extra_pages=(\d+) per_extra_kb=(\d+) pinned_ro_pages=(\d+) cache_hits=(\d+) cache_misses=(\d+)",
+        full_logs[0],
+    )
+    m4 = re.search(
+        r"GATE51_STEP4_TEARDOWN_PASS base_live=(\d+) after_stop_live=(\d+)",
+        full_logs[0],
+    )
+    if not (m1 and m2 and m3 and m4):
+        raise RuntimeError(f"Gate 51 Node 0 missing step markers:\n{full_logs[0]}")
+
+    cold_ms, w_files, w_chunks, w_fetched, w_bytes, w_pid = (int(x) for x in m1.groups())
+    warm_ms, k_files, k_dedup_files, k_reused, k_fetched, k_breused, k_bfetched, dedup_pct = (int(x) for x in m2.groups())
+    base_live, one_live, eight_live, delta_7, per_extra_pages, per_extra_kb, pinned_ro, chits, cmisses = (int(x) for x in m3.groups())
+    td_base, td_after = (int(x) for x in m4.groups())
+
+    if k_reused < 30 or dedup_pct < 85 or k_dedup_files < 3:
+        raise RuntimeError(f"Gate 51 dedup too low: {m2.group(0)}")
+    if pinned_ro <= 200:
+        raise RuntimeError(f"Gate 51 expected fs_pinned_ro_pages > 200, got {pinned_ro}")
+    if per_extra_pages >= 250:
+        raise RuntimeError(f"Gate 51 SHARE_RO RAM sharing failed: {per_extra_pages} pages ({per_extra_kb} KiB) per extra container")
+    if td_after > td_base:
+        raise RuntimeError(f"Gate 51 container teardown leaked frames: base={td_base} after_stop={td_after}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 51 node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    print(
+        f"  PASS Gate 51 (Multi-File OCI Containers + LexCAS Hardlink Dedup + chroot + 8-Container SHARE_RO): "
+        f"oci-web cold={cold_ms}ms ({w_files} files, {w_fetched}/{w_chunks} chunks, {w_bytes}B), "
+        f"oci-worker warm={warm_ms}ms (dedup={dedup_pct}%, {k_dedup_files}/{k_files} files hardlinked, "
+        f"reused={k_reused} chunks/{k_breused}B, fetched={k_fetched} chunks/{k_bfetched}B), "
+        f"8-containers SHARE_RO(1={one_live}p -> 8={eight_live}p, +{per_extra_pages}p = {per_extra_kb} KiB/container, "
+        f"pinned_ro={pinned_ro}p, cache_hits={chits}), teardown={td_base}->{td_after}p, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -1379,9 +1738,10 @@ def main() -> int:
         det_actor_bin = test_gate49a_deterministic_compiler(tmpdir)
         test_gate49b_nonstop_failover_and_partition_policies(tmpdir, kbuild, det_actor_bin)
         test_gate50_signed_canary_hotswap_and_observability(tmpdir, kbuild)
+        test_gate51_real_oci_lexcas_dedup_and_shared_ram(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49 & 50 (LEXSYSPLEX MILESTONES S1 + S2 + S3 + S4) PASSED!")
+    print("GATES 47, 48, 49, 50 & 51 (LEXSYSPLEX MILESTONES S1 + S2 + S3 + S4 + S5) PASSED!")
     let_unused = fuzz_line
     return 0
 

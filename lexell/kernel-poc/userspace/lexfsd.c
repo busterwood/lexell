@@ -36,7 +36,8 @@ enum {
     OP_LOOKUP = 1, OP_STAT = 2, OP_OPEN_CREATE = 3, OP_READ = 4, OP_WRITE = 5,
     OP_TRUNCATE = 6, OP_MKDIR = 7, OP_RMDIR = 8, OP_UNLINK = 9, OP_READDIR = 10,
     OP_BUILD_DIR_PATH = 11, OP_RENAME = 12, OP_CHMOD = 13, OP_SYMLINK = 14,
-    OP_READLINK = 15, OP_SYNC = 16, OP_SHUTDOWN = 17, OP_GET_CACHE_PAGES = 18
+    OP_READLINK = 15, OP_SYNC = 16, OP_SHUTDOWN = 17, OP_GET_CACHE_PAGES = 18,
+    OP_LINK = 19
 };
 
 struct lexfs_shm_hdr {
@@ -2575,6 +2576,28 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
             put16(ip + io, 0x1A, get16(ip + io, 0x1A) + 1);
             inode_update_csum(np_ino, ip + io);
         }
+        if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
+        break;
+    }
+    case OP_LINK: {
+        uint32_t old_ino = 0, np_ino = 0; char nbase[256];
+        int rc = resolve_path_ex(p1, (hdr->flags & 0x400U) != 0, &old_ino, 0);
+        if (rc != 0) { hdr->resp_status = rc; return; }
+        uint64_t oib = 0; size_t oio = 0;
+        locate_inode(old_ino, &oib, &oio);
+        uint16_t omode = get16(blk_get_ro(oib) + oio, 0);
+        if ((omode & EXT2_S_IFMT) == EXT2_S_IFDIR) { hdr->resp_status = -EPERM; return; }
+        rc = resolve_parent_and_base(p2, &np_ino, nbase, sizeof(nbase));
+        if (rc != 0) { hdr->resp_status = rc; return; }
+        uint32_t existing = 0;
+        if (dir_lookup_one(np_ino, nbase, strlen(nbase), &existing) == 0) { hdr->resp_status = -EEXIST; return; }
+        uint8_t ftype = ((omode & EXT2_S_IFMT) == EXT2_S_IFLNK) ? EXT2_FT_SYMLINK : EXT2_FT_REG_FILE;
+        rc = dir_add_entry(np_ino, old_ino, nbase, ftype);
+        if (rc != 0) { hdr->resp_status = rc; return; }
+        locate_inode(old_ino, &oib, &oio);
+        uint8_t *oip = blk_get_meta_rw(oib);
+        put16(oip + oio, 0x1A, get16(oip + oio, 0x1A) + 1);
+        inode_update_csum(old_ino, oip + oio);
         if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }

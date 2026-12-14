@@ -11,22 +11,26 @@ from pathlib import Path
 import sys
 
 CHUNK_SIZE = 65536
+MANIFEST_MAX_BYTES = 262144
 
 
-def pack_path(input_path: Path, out_cas_dir: Path) -> dict:
+def pack_path(input_path: Path, out_cas_dir: Path, entry: str | None = None) -> dict:
     chunks_dir = out_cas_dir / "chunks"
     manifests_dir = out_cas_dir / "manifests"
     chunks_dir.mkdir(parents=True, exist_ok=True)
     manifests_dir.mkdir(parents=True, exist_ok=True)
 
+    is_dir = input_path.is_dir()
     if input_path.is_file():
-        entries = [(input_path.name, input_path)]
-    elif input_path.is_dir():
-        entries = [
-            (str(p.relative_to(input_path)), p)
-            for p in sorted(input_path.rglob("*"))
-            if p.is_file()
-        ]
+        entries = [("file", input_path.name, input_path)]
+    elif is_dir:
+        entries = []
+        for p in sorted(input_path.rglob("*")):
+            rel = str(p.relative_to(input_path)).replace("\\", "/")
+            if p.is_symlink():
+                entries.append(("link", rel, p))
+            elif p.is_file():
+                entries.append(("file", rel, p))
     else:
         raise FileNotFoundError(f"Input path not found: {input_path}")
 
@@ -36,10 +40,24 @@ def pack_path(input_path: Path, out_cas_dir: Path) -> dict:
     dedup_chunks = 0
     total_bytes = 0
     dedup_bytes = 0
+    symlinks = 0
+    use_multi_schema = is_dir or entry is not None
 
-    for rel_path, fpath in entries:
+    for kind, rel_path, fpath in entries:
+        if kind == "link":
+            target = os.readlink(fpath)
+            manifest_files.append({
+                "path": rel_path,
+                "mode": 0o777,
+                "size": 0,
+                "link": target,
+                "chunks": [],
+            })
+            symlinks += 1
+            continue
+
         data = fpath.read_bytes()
-        st_mode = os.stat(fpath).st_mode & 0o777
+        st_mode = os.lstat(fpath).st_mode & 0o777
         if input_path.is_file() and (st_mode & 0o111) == 0:
             st_mode = 0o755
         file_chunks = []
@@ -62,17 +80,24 @@ def pack_path(input_path: Path, out_cas_dir: Path) -> dict:
                 break
             off += CHUNK_SIZE
         total_bytes += len(data)
-        manifest_files.append({
-            "path": rel_path.replace("\\", "/"),
+        entry_obj: dict = {
+            "path": rel_path,
             "mode": st_mode,
             "size": len(data),
-            "chunks": file_chunks,
-        })
+        }
+        if use_multi_schema:
+            entry_obj["fhash"] = hashlib.sha256(data).hexdigest()
+        entry_obj["chunks"] = file_chunks
+        manifest_files.append(entry_obj)
 
-    manifest_obj = {"v": 1, "files": manifest_files}
+    if use_multi_schema:
+        eff_entry = entry if entry is not None else ("/bin/app" if is_dir else input_path.name)
+        manifest_obj: dict = {"v": 1, "entry": eff_entry, "files": manifest_files}
+    else:
+        manifest_obj = {"v": 1, "files": manifest_files}
     manifest_bytes = json.dumps(manifest_obj, separators=(",", ":")).encode("utf-8")
-    if len(manifest_bytes) >= 4096:
-        raise RuntimeError(f"LexManifest size {len(manifest_bytes)} >= 4096 byte limit")
+    if len(manifest_bytes) >= MANIFEST_MAX_BYTES:
+        raise RuntimeError(f"LexManifest size {len(manifest_bytes)} >= {MANIFEST_MAX_BYTES} byte limit")
     manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
     (manifests_dir / manifest_hash).write_bytes(manifest_bytes)
 
@@ -80,6 +105,7 @@ def pack_path(input_path: Path, out_cas_dir: Path) -> dict:
         "manifest_hash": manifest_hash,
         "manifest_bytes": len(manifest_bytes),
         "files": len(manifest_files),
+        "symlinks": symlinks,
         "total_chunks": total_chunks,
         "new_chunks": new_chunks,
         "dedup_chunks": dedup_chunks,
@@ -95,6 +121,7 @@ def main() -> int:
     p_pack = sub.add_parser("pack", help="Pack a file or directory into LexCAS")
     p_pack.add_argument("input", type=Path)
     p_pack.add_argument("cas_dir", type=Path)
+    p_pack.add_argument("--entry", default=None, help="Container entrypoint path (default /bin/app for dirs)")
 
     p_dedup = sub.add_parser("verify-dedup", help="Pack two inputs and verify chunk deduplication")
     p_dedup.add_argument("input_a", type=Path)
@@ -103,7 +130,7 @@ def main() -> int:
 
     args = ap.parse_args()
     if args.cmd == "pack":
-        info = pack_path(args.input, args.cas_dir)
+        info = pack_path(args.input, args.cas_dir, entry=args.entry)
         print(json.dumps(info))
         return 0
     if args.cmd == "verify-dedup":

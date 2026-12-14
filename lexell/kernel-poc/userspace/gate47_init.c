@@ -80,8 +80,12 @@ int main(void) {
     int is_gate48 = (stat("/etc/gate48", &st) == 0);
     int is_gate49 = (stat("/etc/gate49", &st) == 0);
     int is_gate50 = (stat("/etc/gate50", &st) == 0);
+    int is_gate51 = (stat("/etc/gate51", &st) == 0);
     if (is_gate48 && stat("/etc/gate48_manifest.txt", &st) == 0) {
         (void)copy_file_sync("/etc/gate48_manifest.txt", "/mnt/etc/gate48_manifest.txt");
+    }
+    if (is_gate51 && stat("/etc/gate51_manifests.txt", &st) == 0) {
+        (void)copy_file_sync("/etc/gate51_manifests.txt", "/mnt/etc/gate51_manifests.txt");
     }
     if (is_gate49) {
         if (stat("/etc/gate49_echo_manifest.txt", &st) == 0) {
@@ -115,7 +119,7 @@ int main(void) {
         probe_pid = fork();
         if (probe_pid < 0) return 5;
         if (probe_pid == 0) {
-            char *probe_flag = is_gate50 ? "--probe50" : (is_gate49 ? "--probe49" : (is_gate48 ? "--probe48" : "--probe"));
+            char *probe_flag = is_gate51 ? "--probe51" : (is_gate50 ? "--probe50" : (is_gate49 ? "--probe49" : (is_gate48 ? "--probe48" : "--probe")));
             char *const argv[] = { "/bin/lexplex", probe_flag, "--conf", "/mnt/etc/sysplex.conf", NULL };
             execve("/bin/lexplex", argv, LEXPLEX_ENVP);
             fprintf(stderr, "[gate47_init] execve /bin/lexplex --probe failed errno=%d\n", errno);
@@ -136,8 +140,9 @@ int main(void) {
     }
 
     printf("[gate47_init] %s %s\n", cfg.hostname,
-           is_gate50 ? "GATE50_NODE_CLEAN_EXIT" :
+           is_gate51 ? "GATE51_NODE_CLEAN_EXIT" :
+           (is_gate50 ? "GATE50_NODE_CLEAN_EXIT" :
            (is_gate49 ? "GATE49_NODE_CLEAN_EXIT" :
-           (is_gate48 ? "GATE48_NODE_CLEAN_EXIT" : "GATE47_NODE_CLEAN_EXIT")));
+           (is_gate48 ? "GATE48_NODE_CLEAN_EXIT" : "GATE47_NODE_CLEAN_EXIT"))));
     return 0;
 }
