@@ -35,6 +35,7 @@
 .equ CL_HOTSWAP_UPDATE_IDT,  224
 .equ CL_NVME_IRQS,           240
 .equ CL_VFIO_IRQ_PENDING,      254
+.equ CL_HAS_PCID,              255
 .equ CL_VFIO_IRQS,           264
 .equ CL_LAST_TSC,            272
 .equ CL_NEXT_QUANTUM_TSC,    280
@@ -67,6 +68,8 @@
 .equ TCB_ENTRY_MODE,   160
 .equ TCB_FPU_USED,     161
 .equ TCB_FPU_PTR,      192
+.equ TCB_PCID_VALID,   201
+.equ TCB_PCID,         202
 
 .section .text
 
@@ -384,9 +387,26 @@ lxl_resume_tcb:
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
 
     mov rax, qword ptr [rsi + REG_CR3]
+    cmp byte ptr [rdi + CL_HAS_PCID], 0
+    je  .Lcheck_cr3
+    movzx ecx, byte ptr [rsi + TCB_PCID]
+    and rcx, 0xfff
+    or  rax, rcx
+.Lcheck_cr3:
     cmp rax, qword ptr [rdi + CL_ACTIVE_CR3]
     je .Lsame_cr3
     mov qword ptr [rdi + CL_ACTIVE_CR3], rax
+    cmp byte ptr [rdi + CL_HAS_PCID], 0
+    je  .Lwrite_cr3_plain
+    cmp byte ptr [rsi + TCB_PCID_VALID], 0
+    je  .Lwrite_cr3_flush_pcid
+    mov rcx, 1
+    shl rcx, 63
+    or  rax, rcx
+    jmp .Lwrite_cr3_plain
+.Lwrite_cr3_flush_pcid:
+    mov byte ptr [rsi + TCB_PCID_VALID], 1
+.Lwrite_cr3_plain:
     mov cr3, rax
 .Lsame_cr3:
 

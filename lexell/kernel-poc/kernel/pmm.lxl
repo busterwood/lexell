@@ -1,18 +1,21 @@
-// kernel/pmm.lxl -- Per-core physical frame bump + intrusive freelist allocator
+// kernel/pmm.lxl -- Per-core physical Order-9 buddy PMM (4 KiB..2 MiB) & dynamic COW refcounting
 import "arch"
 
 pub const PAGE_SIZE: u64 = 4096
 pub const PAGE_MASK: u64 = 0xffff_ffff_ffff_f000
+pub const MAX_ORDER: int = 9
+const BUDDY_FREE_MAGIC: u64 = 0x4255_4444_5900_0000
 
 pub type FramePool = extern value record {
     pub bumpNext: u64
     pub bumpEnd: u64
-    pub freeHead: u64
+    pub freeHeads: [10]u64
     pub freeCount: u64
     pub allocPages: u64
     pub freedPages: u64
     pub refBase: u64
     pub dataBase: u64
+    pub refCountCap: u64
 }
 
 pub fn (FramePool) init(physStart: u64, physEnd: u64): FramePool {
@@ -21,40 +24,47 @@ pub fn (FramePool) init(physStart: u64, physEnd: u64): FramePool {
     return FramePool{
         bumpNext: alignedStart,
         bumpEnd: alignedEnd,
-        freeHead: 0,
+        freeHeads: [0; 10],
         freeCount: 0,
         allocPages: 0,
         freedPages: 0,
         refBase: 0,
-        dataBase: 0
+        dataBase: alignedStart,
+        refCountCap: 0
     }
 }
 
 pub fn (pool: mut &FramePool) enableCow(pm: arch.PhysMapper) {
-    if pool.refBase != 0 {
+    if pool.refBase != 0 || pool.bumpEnd <= pool.bumpNext {
         return
     }
-    if (pool.bumpEnd - pool.bumpNext) >= 256 * 1024 {
-        let tblPhys = pool.bumpNext
-        let words = pm.sliceMut[u64](tblPhys, 8192)
-        for i in 0..8192 {
-            words[i] = 0
-        }
-        pool.refBase = tblPhys
-        pool.bumpNext += 65536
-        pool.dataBase = pool.bumpNext
+    let span = pool.bumpEnd - pool.bumpNext
+    let totalFrames = span >> 12
+    let tblBytes = (totalFrames + (PAGE_SIZE - 1)) & PAGE_MASK
+    if tblBytes == 0 || span < tblBytes + 16 * PAGE_SIZE {
+        return
     }
+    let tblPhys = pool.bumpNext
+    let qwords = int(tblBytes >> 3)
+    let words = pm.sliceMut[u64](tblPhys, qwords)
+    for i in 0..qwords {
+        words[i] = 0
+    }
+    pool.refBase = tblPhys
+    pool.bumpNext += tblBytes
+    pool.dataBase = pool.bumpNext
+    pool.refCountCap = (pool.bumpEnd - pool.dataBase) >> 12
 }
 
 fn (pool: &FramePool) refIdx(phys: u64): int {
     if pool.refBase == 0 || phys < pool.dataBase || phys >= pool.bumpEnd {
         return -1
     }
-    let idx = int((phys - pool.dataBase) >> 12)
-    if idx < 0 || idx >= 65536 {
+    let idx = (phys - pool.dataBase) >> 12
+    if idx >= pool.refCountCap {
         return -1
     }
-    return idx
+    return int(idx)
 }
 
 pub fn (pool: &FramePool) ownsFrame(phys: u64): bool {
@@ -66,14 +76,14 @@ pub fn (pool: &FramePool) getRef(pm: arch.PhysMapper, phys: u64): byte {
     if idx < 0 {
         return 1
     }
-    let refs = pm.sliceMut[byte](pool.refBase, 65536)
+    let refs = pm.sliceMut[byte](pool.refBase, int(pool.refCountCap))
     return refs[idx]
 }
 
 pub fn (pool: mut &FramePool) incRef(pm: arch.PhysMapper, phys: u64) {
     let idx = pool.refIdx(phys)
     if idx >= 0 {
-        let refs = pm.sliceMut[byte](pool.refBase, 65536)
+        let refs = pm.sliceMut[byte](pool.refBase, int(pool.refCountCap))
         if refs[idx] < 255 {
             refs[idx] = refs[idx] + 1
         }
@@ -84,39 +94,275 @@ pub fn (pool: &FramePool) livePages(): u64 {
     return pool.allocPages - pool.freedPages
 }
 
+fn (pool: mut &FramePool) buddyPush(pm: arch.PhysMapper, phys: u64, order: int) {
+    let head = pool.freeHeads[order]
+    let words = pm.sliceMut[u64](phys, 3)
+    words[0] = head
+    words[1] = 0
+    words[2] = BUDDY_FREE_MAGIC | u64(order)
+    if head != 0 {
+        let hw = pm.sliceMut[u64](head, 2)
+        hw[1] = phys
+    }
+    pool.freeHeads[order] = phys
+}
+
+fn (pool: mut &FramePool) buddyRemove(pm: arch.PhysMapper, phys: u64, order: int) {
+    let words = pm.sliceMut[u64](phys, 3)
+    let next = words[0]
+    let prev = words[1]
+    if prev != 0 {
+        let pw = pm.sliceMut[u64](prev, 1)
+        pw[0] = next
+    } else {
+        pool.freeHeads[order] = next
+    }
+    if next != 0 {
+        let nw = pm.sliceMut[u64](next, 2)
+        nw[1] = prev
+    }
+    words[0] = 0
+    words[1] = 0
+    words[2] = 0
+}
+
+fn (pool: &FramePool) isBuddyFreeAtOrder(pm: arch.PhysMapper, buddy: u64, order: int): bool {
+    let blockBytes = PAGE_SIZE << order
+    if buddy < pool.dataBase || buddy + blockBytes > pool.bumpNext {
+        return false
+    }
+    if (buddy & (blockBytes - 1)) != 0 {
+        return false
+    }
+    if pool.refBase != 0 {
+        let idx = pool.refIdx(buddy)
+        if idx < 0 { return false }
+        let refs = pm.sliceMut[byte](pool.refBase, int(pool.refCountCap))
+        if refs[idx] != 0 { return false }
+    } else {
+        var cur = pool.freeHeads[order]
+        var found = false
+        while cur != 0 {
+            if cur == buddy { found = true; break }
+            let cw = pm.sliceMut[u64](cur, 1)
+            cur = cw[0]
+        }
+        if !found { return false }
+    }
+    let bw = pm.sliceMut[u64](buddy, 3)
+    return bw[2] == (BUDDY_FREE_MAGIC | u64(order))
+}
+
+fn (pool: mut &FramePool) markBlockRefs(pm: arch.PhysMapper, phys: u64, count: int, val: byte) {
+    if pool.refBase == 0 {
+        return
+    }
+    let idx = pool.refIdx(phys)
+    if idx < 0 {
+        return
+    }
+    let refs = pm.sliceMut[byte](pool.refBase, int(pool.refCountCap))
+    let lim = if u64(idx) + u64(count) <= pool.refCountCap { count } else { int(pool.refCountCap - u64(idx)) }
+    for p in 0..lim {
+        refs[idx + p] = val
+    }
+}
+
+pub fn (pool: mut &FramePool) allocOrder(pm: arch.PhysMapper, order: int): Option[u64] {
+    if order < 0 || order > MAX_ORDER {
+        return None
+    }
+    let count = u64(1) << order
+    var phys: u64 = 0
+    var k = order
+    while k <= MAX_ORDER {
+        if pool.freeHeads[k] != 0 {
+            phys = pool.freeHeads[k]
+            pool.buddyRemove(pm, phys, k)
+            while k > order {
+                k -= 1
+                pool.buddyPush(pm, phys + (PAGE_SIZE << k), k)
+            }
+            pool.freeCount -= count
+            break
+        }
+        k += 1
+    }
+
+    if phys == 0 {
+        let blockBytes = PAGE_SIZE << order
+        let aligned = (pool.bumpNext + (blockBytes - 1)) & ~(blockBytes - 1)
+        if aligned < pool.bumpNext || aligned >= pool.bumpEnd || blockBytes > (pool.bumpEnd - aligned) {
+            return None
+        }
+        while pool.bumpNext < aligned {
+            var gapOrd = MAX_ORDER
+            while gapOrd > 0 {
+                let gBytes = PAGE_SIZE << gapOrd
+                if (pool.bumpNext & (gBytes - 1)) == 0 && (pool.bumpNext + gBytes) <= aligned {
+                    break
+                }
+                gapOrd -= 1
+            }
+            let gPhys = pool.bumpNext
+            pool.bumpNext += PAGE_SIZE << gapOrd
+            pool.buddyPush(pm, gPhys, gapOrd)
+            pool.freeCount += u64(1) << gapOrd
+        }
+        phys = aligned
+        pool.bumpNext += blockBytes
+    }
+
+    pool.allocPages += count
+    if pool.refBase != 0 && phys >= pool.dataBase && phys < pool.bumpEnd {
+        let idx = (phys - pool.dataBase) >> 12
+        if idx < pool.refCountCap {
+            let refs = pm.sliceMut[byte](pool.refBase, int(pool.refCountCap))
+            let lim = if idx + count <= pool.refCountCap { int(count) } else { int(pool.refCountCap - idx) }
+            for p in 0..lim {
+                refs[int(idx) + p] = 1
+            }
+        }
+    }
+    return Some(phys)
+}
+
+pub fn (pool: mut &FramePool) allocOrderZeroed(pm: arch.PhysMapper, order: int): Option[u64] {
+    let phys = match pool.allocOrder(pm, order) {
+        Some(p) { p }
+        None    { return None }
+    }
+    let qwords = 512 * (1 << order)
+    let words = pm.sliceMut[u64](phys, qwords)
+    for i in 0..qwords {
+        words[i] = 0
+    }
+    return Some(phys)
+}
+
+fn (pool: mut &FramePool) freeOrderExact(pm: arch.PhysMapper, aligned: u64, order: int) {
+    let count = u64(1) << order
+    if pool.refBase != 0 {
+        let idx = pool.refIdx(aligned)
+        if idx >= 0 {
+            let refs = pm.sliceMut[byte](pool.refBase, int(pool.refCountCap))
+            if refs[idx] > 1 {
+                refs[idx] = refs[idx] - 1
+                return
+            }
+            pool.markBlockRefs(pm, aligned, int(count), 0)
+        }
+    }
+
+    var curPhys = aligned
+    var curOrder = order
+    while curOrder < MAX_ORDER {
+        let curBytes = PAGE_SIZE << curOrder
+        if (curPhys & (curBytes - 1)) != 0 { break }
+        let buddy = curPhys ^ curBytes
+        if !pool.isBuddyFreeAtOrder(pm, buddy, curOrder) { break }
+        pool.buddyRemove(pm, buddy, curOrder)
+        if buddy < curPhys {
+            let cw = pm.sliceMut[u64](curPhys, 3)
+            cw[2] = 0
+            curPhys = buddy
+        }
+        curOrder += 1
+    }
+    pool.buddyPush(pm, curPhys, curOrder)
+    pool.freeCount += count
+    pool.freedPages += count
+}
+
+pub fn (pool: mut &FramePool) freeOrder(pm: arch.PhysMapper, phys: u64, order: int) {
+    if order < 0 || order > MAX_ORDER {
+        return
+    }
+    let blockBytes = PAGE_SIZE << order
+    if (phys & (blockBytes - 1)) != 0 {
+        let pages = 1 << order
+        let base = phys & PAGE_MASK
+        for p in 0..pages {
+            pool.freeOrderExact(pm, base + u64(p) * PAGE_SIZE, 0)
+        }
+        return
+    }
+    pool.freeOrderExact(pm, phys, order)
+}
+
 pub fn (pool: mut &FramePool) allocZeroed(pm: arch.PhysMapper): Option[u64] {
     var phys: u64 = 0
-    if pool.freeHead != 0 {
-        phys = pool.freeHead
-        let words = pm.sliceMut[u64](phys, 512)
-        pool.freeHead = words[0]
-        pool.freeCount -= 1
-    } else {
+    var k = 0
+    while k <= MAX_ORDER {
+        if pool.freeHeads[k] != 0 {
+            phys = pool.freeHeads[k]
+            let pw = pm.sliceMut[u64](phys, 3)
+            let next = pw[0]
+            pool.freeHeads[k] = next
+            if next != 0 {
+                let nw = pm.sliceMut[u64](next, 2)
+                nw[1] = 0
+            }
+            pw[0] = 0; pw[1] = 0; pw[2] = 0
+            while k > 0 {
+                k -= 1
+                let buddy = phys + (PAGE_SIZE << k)
+                let head = pool.freeHeads[k]
+                let bw = pm.sliceMut[u64](buddy, 3)
+                bw[0] = head
+                bw[1] = 0
+                bw[2] = BUDDY_FREE_MAGIC | u64(k)
+                if head != 0 {
+                    let hw = pm.sliceMut[u64](head, 2)
+                    hw[1] = buddy
+                }
+                pool.freeHeads[k] = buddy
+            }
+            pool.freeCount -= 1
+            break
+        }
+        k += 1
+    }
+    if phys == 0 {
         if pool.bumpNext >= pool.bumpEnd {
             return None
         }
         phys = pool.bumpNext
         pool.bumpNext += PAGE_SIZE
     }
-
     let words = pm.sliceMut[u64](phys, 512)
-    for i in 0..512 {
-        words[i] = 0
-    }
-    let idx = pool.refIdx(phys)
-    if idx >= 0 {
-        let refs = pm.sliceMut[byte](pool.refBase, 65536)
-        refs[idx] = 1
+    for i in 0..512 { words[i] = 0 }
+    if pool.refBase != 0 && phys >= pool.dataBase && phys < pool.bumpEnd {
+        let idx = (phys - pool.dataBase) >> 12
+        if idx < pool.refCountCap {
+            let refs = pm.sliceMut[byte](pool.refBase, int(pool.refCountCap))
+            refs[int(idx)] = 1
+        }
     }
     pool.allocPages += 1
     return Some(phys)
 }
 
-// Guarantees `count` physically contiguous zeroed 4 KiB pages from the bump region (for DMA arenas & pipes)
 pub fn (pool: mut &FramePool) allocContiguousZeroed(pm: arch.PhysMapper, count: int): Option[u64] {
     if count <= 0 {
         return None
     }
+    if count <= 512 {
+        var ord = 0
+        while (1 << ord) < count {
+            ord += 1
+        }
+        let base = match pool.allocOrderZeroed(pm, ord) {
+            Some(p) { p }
+            None    { return None }
+        }
+        let total = 1 << ord
+        for p in count..total {
+            pool.freeOrder(pm, base + u64(p) * PAGE_SIZE, 0)
+        }
+        return Some(base)
+    }
+
     let totalBytes = u64(count) * PAGE_SIZE
     if totalBytes > (pool.bumpEnd - pool.bumpNext) {
         return None
@@ -129,30 +375,12 @@ pub fn (pool: mut &FramePool) allocContiguousZeroed(pm: arch.PhysMapper, count: 
         for i in 0..512 {
             words[i] = 0
         }
-        let idx = pool.refIdx(pPhys)
-        if idx >= 0 {
-            let refs = pm.sliceMut[byte](pool.refBase, 65536)
-            refs[idx] = 1
-        }
     }
+    pool.markBlockRefs(pm, base, count, 1)
     pool.allocPages += u64(count)
     return Some(base)
 }
 
 pub fn (pool: mut &FramePool) freeFrame(pm: arch.PhysMapper, phys: u64) {
-    let aligned = phys & PAGE_MASK
-    let idx = pool.refIdx(aligned)
-    if idx >= 0 {
-        let refs = pm.sliceMut[byte](pool.refBase, 65536)
-        if refs[idx] > 1 {
-            refs[idx] = refs[idx] - 1
-            return
-        }
-        refs[idx] = 0
-    }
-    let words = pm.sliceMut[u64](aligned, 1)
-    words[0] = pool.freeHead
-    pool.freeHead = aligned
-    pool.freeCount += 1
-    pool.freedPages += 1
+    pool.freeOrder(pm, phys & PAGE_MASK, 0)
 }

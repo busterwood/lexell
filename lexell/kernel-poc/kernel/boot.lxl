@@ -3,8 +3,10 @@ import "arch"
 import "./uart"
 import "./ring"
 import "./pmm"
+import "./vm"
 import "./tcb"
 import "./elf"
+import "./uaccess"
 import "./virtio_blk"
 import "./pipe"
 import "./vfs"
@@ -24,13 +26,14 @@ fn loadBootElf(
     modBytes: &[byte],
     argv0: &str
 ): Result[elf.LoadedElf, &str] {
+    let seed = uaccess.nextRand64(mut &core.rngState, arch.rdtsc())
     var interpBuf: [64]byte = [0; 64]
     let ilen = elf.extractInterpPath(modBytes, mut &interpBuf)
     if ilen < 0 {
         return Err("invalid ELF header or PT_INTERP")
     }
     if ilen == 0 {
-        return elf.loadStaticElf(mut &core.pool, pm, kernelCr3, modBytes, argv0)
+        return elf.loadStaticElfSeeded(mut &core.pool, pm, kernelCr3, modBytes, argv0, seed)
     }
 
     var normInterp: [64]byte = [0; 64]
@@ -61,16 +64,16 @@ fn loadBootElf(
 
     if core.vfs.nodes[iIdx].isInitrd {
         let interpBytes = arch.bootModuleSlice(core.vfs.nodes[iIdx].dataAddr, u64(core.vfs.nodes[iIdx].size))
-        match elf.loadDynamicElfArgvEnvp(
-            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0
+        match elf.loadDynamicElfArgvEnvpSeeded(
+            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0, seed
         ) {
             Ok(l)  { return Ok(l) }
             Err(_) { return Err("dynamic ELF load failed") }
         }
     } else {
         let interpBytes = pm.sliceMut[byte](core.vfs.nodes[iIdx].dataAddr, int(core.vfs.nodes[iIdx].size))
-        match elf.loadDynamicElfArgvEnvp(
-            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0
+        match elf.loadDynamicElfArgvEnvpSeeded(
+            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0, seed
         ) {
             Ok(l)  { return Ok(l) }
             Err(_) { return Err("dynamic ELF load failed") }
@@ -213,6 +216,18 @@ pub fn bspMain(
     core.hhdmBase     = info.hhdmBase
     core.kernelCr3    = info.kernelCr3
     core.dynArenaBase = info.dynArenaBase
+    core.hasSmep      = info.hasSmep
+    core.hasUmip      = info.hasUmip
+    core.hasPcid      = info.hasPcid
+    core.hasRdrand    = info.hasRdrand
+    core.hasRdseed    = info.hasRdseed
+    core.hasPge       = info.hasPge
+    core.rngState     = info.hwEntropy[0] ^ info.hwEntropy[1] ^ info.hwEntropy[2] ^ info.hwEntropy[3] ^ arch.rdtsc() ^ 1
+    let _seedWarm = uaccess.nextRand64(mut &core.rngState, info.hwEntropy[0])
+    let pm            = arch.PhysMapper.new(info.hhdmBase)
+    if core.hasPge != 0 && info.kernelCr3 != 0 {
+        vm.markKernelMappingsGlobal(pm, info.kernelCr3)
+    }
     if nCpus >= 2 && info.dynArenaBase != 0 {
         let ap1 = arch.virtSliceMut[tcb.CoreLocal](info.dynArenaBase + 262144, 1)
         for _w in 0..50_000_000 {
@@ -279,7 +294,6 @@ pub fn bspMain(
     // Partition largest usable physical RAM region equally across `nCpus` cores
     let sliceLen = (info.usablePhysLen / u64(nCpus)) & pmm.PAGE_MASK
     core.pool    = pmm.FramePool.init(info.usablePhysBase, info.usablePhysBase + sliceLen)
-    let pm       = arch.PhysMapper.new(info.hhdmBase)
     core.pool.enableCow(pm)
 
     core.acpi.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.rsdpPhys)
@@ -379,6 +393,7 @@ pub fn bspMain(
     }
 
     if core.net.initOnBsp(mut &core.pool, pm, info.hhdmBase, info.kernelCr3, mut &core.acpi, info.bspApicId) {
+        core.net.isnSeed = uaccess.nextRand64(mut &core.rngState, arch.rdtsc())
         core.vfio.markRing0Claimed(core.net.dev.pciDev, 0)
         bootWriteStr(core, "[core 0] virtio-net-pci online (ip=10.0.2.15)\n")
     }
@@ -503,6 +518,14 @@ pub fn ap1Main(
     core.hhdmBase  = info.hhdmBase
     core.kernelCr3 = info.kernelCr3
     core.dynArenaBase = info.dynArenaBase
+    core.hasSmep   = info.hasSmep
+    core.hasUmip   = info.hasUmip
+    core.hasPcid   = info.hasPcid
+    core.hasRdrand = info.hasRdrand
+    core.hasRdseed = info.hasRdseed
+    core.hasPge    = info.hasPge
+    core.rngState  = info.hwEntropy[int(myCoreId) & 3] ^ arch.rdtsc() ^ (u64(myCoreId) << 32) ^ 1
+    let _apSeed = uaccess.nextRand64(mut &core.rngState, info.hwEntropy[(int(myCoreId) + 1) & 3])
     core.busyTicks = 0
     core.idleTicks = 0
     core.idleWakeups = 0
@@ -558,7 +581,8 @@ pub fn ap1Main(
         }
 
         let modBytes = arch.bootModuleSlice(info.mod1Vaddr, info.mod1Size)
-        match elf.loadStaticElf(mut &core.pool, pm, info.kernelCr3, modBytes, "lexell_ring_worker") {
+        let workerSeed = uaccess.nextRand64(mut &core.rngState, arch.rdtsc())
+        match elf.loadStaticElfSeeded(mut &core.pool, pm, info.kernelCr3, modBytes, "lexell_ring_worker", workerSeed) {
             Ok(loaded) {
                 sched.spawnLoadedElf(core, 0, loaded)
                 let _ = txToCore0.tryPush(ring.KernelMsg.log(1, 0, "spawned zero-syscall ring worker on Core 1"))

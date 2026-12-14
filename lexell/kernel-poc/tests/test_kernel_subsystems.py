@@ -59,7 +59,7 @@ const KERNEL_CR3_PHYS: u64     = 0x0000_2000
 const POSIX_READER_PHYS: u64   = 0x0000_3000
 const STAGE4_DATA_PHYS: u64    = 0x0000_4000
 const USABLE_BASE: u64         = 0x0001_0000
-const USABLE_LEN: u64          = 0x00ff_0000
+const USABLE_LEN: u64          = 0x01ff_0000
 
 fn initQueueDescriptors(pm: arch.PhysMapper, p0: u64) {
     let descs = pm.sliceMut[virtio_blk.VirtqDesc](p0 + virtio_blk.OFF_DESC, virtio_blk.QUEUE_SIZE)
@@ -1780,6 +1780,69 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 21 {
+        // H1A Host: 100 consecutive Order-9 (2 MiB) alloc/free cycles + mixed splits/coalescing + hugepage COW
+        var bPool = pmm.FramePool.init(core0.pool.bumpNext, core0.pool.bumpEnd)
+        bPool.enableCow(pm)
+        if bPool.refBase == 0 || bPool.refCountCap == 0 { return 2101 }
+        let baseLive = bPool.livePages()
+        if baseLive != 0 { return 2102 }
+
+        let first2M = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2103 } }
+        if (first2M & (vm.HUGE_PAGE_SIZE - 1)) != 0 { return 2104 }
+        if bPool.livePages() != 512 { return 2105 }
+        let bumpAfterFirst = bPool.bumpNext
+        bPool.freeOrder(pm, first2M, 9)
+        if bPool.livePages() != 0 { return 2106 }
+
+        for _c in 0..100 {
+            let p2m = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2107 } }
+            if p2m != first2M || bPool.bumpNext != bumpAfterFirst { return 2108 }
+            let w2m = pm.sliceMut[u64](p2m, 512)
+            if w2m[0] != 0 || w2m[511] != 0 { return 2109 }
+            w2m[0] = 0x1234_5678_9abc_def0
+            bPool.freeOrder(pm, p2m, 9)
+            if bPool.livePages() != 0 { return 2110 }
+        }
+
+        // Mixed Order-9 split -> Order-4 + Order-1 + Order-0, then free all & verify coalescing back to Order-9
+        let blk9 = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2111 } }
+        bPool.freeOrder(pm, blk9, 9)
+        let o4 = match bPool.allocOrderZeroed(pm, 4) { Some(p) { p } None { return 2112 } }
+        let o1 = match bPool.allocOrderZeroed(pm, 1) { Some(p) { p } None { return 2113 } }
+        let o0a = match bPool.allocZeroed(pm) { Some(p) { p } None { return 2114 } }
+        let o0b = match bPool.allocZeroed(pm) { Some(p) { p } None { return 2115 } }
+        if bPool.livePages() != (16 + 2 + 1 + 1) { return 2116 }
+        bPool.freeFrame(pm, o0a)
+        bPool.freeOrder(pm, o1, 1)
+        bPool.freeFrame(pm, o0b)
+        bPool.freeOrder(pm, o4, 4)
+        if bPool.livePages() != 0 || bPool.freeHeads[9] == 0 { return 2117 }
+
+        // mapUserHugePage2M + cloneUserAddressSpace (COW) + resolveCowPage + freeUserAddressSpace zero-leak
+        let hCr3 = match vm.newUserPml4(mut &bPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 2118 } }
+        let hPhys = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2119 } }
+        let hw = pm.sliceMut[u64](hPhys, 512)
+        hw[0] = 0xcafe_babe_0000_0042
+        let _hm = match vm.mapUserHugePage2M(mut &bPool, pm, hCr3, 0x0000_2000_0020_0000, hPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_) { true } Err(_) { return 2120 }
+        }
+        match vm.lookupUserPage(pm, hCr3, 0x0000_2000_0020_3000) {
+            Some(p) { if p != hPhys + 0x3000 { return 2121 } }
+            None { return 2122 }
+        }
+        let hChild = match vm.cloneUserAddressSpace(mut &bPool, pm, KERNEL_CR3_PHYS, hCr3) {
+            Ok(c) { c } Err(_) { return 2123 }
+        }
+        if bPool.getRef(pm, hPhys) != 2 { return 2124 }
+        if !vm.resolveCowPage(mut &bPool, pm, hChild, 0x0000_2000_0020_3000) { return 2125 }
+        if bPool.getRef(pm, hPhys) != 1 { return 2126 }
+        let _fh1 = vm.freeUserAddressSpace(mut &bPool, pm, hCr3)
+        let _fh2 = vm.freeUserAddressSpace(mut &bPool, pm, hChild)
+        if bPool.livePages() != 0 { return 2127 }
+        return 0
+    }
+
     return 999
 }
 """
@@ -1797,7 +1860,7 @@ HOST_C_DRIVER = """\
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define RAM_BYTES        (16u * 1024u * 1024u)
+#define RAM_BYTES        (32u * 1024u * 1024u)
 #define REPORT_PHYS      0x00001000ULL
 #define STAGE4_DATA_PHYS 0x00004000ULL
 
@@ -2156,7 +2219,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -2205,6 +2268,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 20 (PM1) failed rc=%d\\n", rc); return 1; }
     printf("PASS PM1 Host: SpscRing.consumerSleeping ABI (sizeof==16512) + static DSDT _S5_ scanner (SLP_TYPa=5)\\n");
+
+    /* ---- Step 21: H1A Order-9 Buddy PMM (100x 2 MiB cycles + splits/coalesce + 2M PTE_HUGE COW) ---- */
+    rc = bspMain(21, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 21 (H1A) failed rc=%d\\n", rc); return 1; }
+    printf("PASS H1A Host: 100x Order-9 (2 MiB) cycles, mixed splits/coalescing & PTE_HUGE COW (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

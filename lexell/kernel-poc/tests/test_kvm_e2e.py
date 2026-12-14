@@ -5218,6 +5218,70 @@ def test_gate41_ring3_fs_cache_and_share_ro(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate42_security_buddy_hugepage_pcid(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 42] Running H1A: CR4.SMEP/UMIP/PGE/PCID, RDRAND/RDSEED, Tcb.caps, Order-9 Buddy & 2 MiB MAP_HUGETLB...")
+    g42_dir = tmpdir / "gate42_h1a"
+    boot_dir = g42_dir / "iso_root" / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    test_elf = boot_dir / "hardening_test.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "hardening_test.c"),
+        "-o", str(test_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hardening_test.elf\n"
+        "    module_cmdline: hardening_test\n"
+    )
+    iso_path = g42_dir / "gate42.iso"
+    build_limine_iso(g42_dir / "iso_root", iso_path)
+    disk_img = g42_dir / "gate42.img"
+    disk_img.write_bytes(b"\0" * (2 * 1024 * 1024))
+
+    t0 = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_img, timeout=60)
+    elapsed_s = time.monotonic() - t0
+    if rc != 33:
+        raise RuntimeError(f"Gate 42 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[hardening_test @ core 0] TEST1_CPUID_FLAGS_PASS",
+        "[hardening_test @ core 0] TEST2_ENTROPY_PASS",
+        "[hardening_test @ core 0] TEST3_CAPS_ENFORCEMENT_PASS",
+        "[hardening_test @ core 0] TEST4_HUGETLB_16X2M_PASS",
+        "[hardening_test @ core 0] ALL GATE 42 CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 42 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 42 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 42 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 42 (H1A Hardening + Order-9 Buddy + 2 MiB MAP_HUGETLB): QEMU exit=33, "
+        f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -5261,11 +5325,12 @@ def main() -> int:
         test_gate39_tickless_idle(tmpdir, kbuild)
         test_gate40_lexdb_and_httpd(tmpdir, kbuild)
         test_gate41_ring3_fs_cache_and_share_ro(tmpdir, kbuild)
+        test_gate42_security_buddy_hugepage_pcid(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-41) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-42) PASSED!")
     return 0
 
 

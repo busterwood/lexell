@@ -232,27 +232,25 @@ load_cpu_features_and_gs:
     or  rax, ((1 << 9) | (1 << 10))
     mov cr4, rax
 
-    /* Enable CR4.FSGSBASE (bit 16) only if CPUID leaf 7 EBX[0] == 1 */
+    /* Probe CPUID leaves & enable CR4.FSGSBASE, CR4.PGE, CR4.SMEP, CR4.UMIP, CR4.OSXSAVE, CR4.PCID */
     push rbx
     xor eax, eax
     cpuid
-    cmp eax, 7
-    jb .Lskip_fsgsbase
-    mov eax, 7
-    xor ecx, ecx
-    cpuid
-    test ebx, 1
-    jz .Lskip_fsgsbase
-    mov rax, cr4
-    or  rax, (1 << 16)
-    mov cr4, rax
-.Lskip_fsgsbase:
-
-    /* Enable CR4.OSXSAVE (bit 18) + XCR0 (x87 | SSE | AVX) if CPUID.1:ECX.XSAVE[26] == 1 */
+    mov r8d, eax                        /* r8d = max basic CPUID leaf */
+    xor r9d, r9d                        /* r9d = saved CPUID.1:ECX */
+    cmp r8d, 1
+    jb .Lskip_leaf1_cr4
     mov eax, 1
     xor ecx, ecx
     cpuid
-    test ecx, (1 << 26)
+    mov r9d, ecx
+    test edx, (1 << 13)                 /* PGE */
+    jz .Lskip_pge_cr4
+    mov rax, cr4
+    or  rax, (1 << 7)
+    mov cr4, rax
+.Lskip_pge_cr4:
+    test r9d, (1 << 26)                 /* OSXSAVE */
     jz .Lskip_xsave
     mov rax, cr4
     or  rax, (1 << 18)
@@ -266,6 +264,40 @@ load_cpu_features_and_gs:
     xor ecx, ecx
     xsetbv
 .Lskip_xsave:
+.Lskip_leaf1_cr4:
+    cmp r8d, 7
+    jb .Lskip_leaf7_cr4
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    mov rax, cr4
+    test ebx, 1                         /* FSGSBASE (bit 16) */
+    jz .Lno_fsgsbase_bit
+    or  rax, (1 << 16)
+.Lno_fsgsbase_bit:
+    test ebx, (1 << 7)                  /* SMEP (bit 20) */
+    jz .Lno_smep_bit
+    or  rax, (1 << 20)
+.Lno_smep_bit:
+    test ecx, (1 << 2)                  /* UMIP (bit 11) */
+    jz .Lno_umip_bit
+    or  rax, (1 << 11)
+.Lno_umip_bit:
+    mov cr4, rax
+.Lskip_leaf7_cr4:
+    /* Enable CR4.PCID (bit 17) ONLY after verifying CR3[11:0] == 0 */
+    test r9d, (1 << 17)
+    jz .Lskip_pcid_cr4
+    mov rax, cr3
+    test eax, 0xfff
+    jz .Lcr3_pcid0_clean
+    and rax, -4096
+    mov cr3, rax
+.Lcr3_pcid0_clean:
+    mov rax, cr4
+    or  rax, (1 << 17)
+    mov cr4, rax
+.Lskip_pcid_cr4:
     pop rbx
 
     /* Enable IA32_EFER.NXE (bit 11) + SCE (bit 0) */
@@ -701,6 +733,76 @@ _start_bsp:
     mov eax, 0x80000000; xor ecx, ecx; cpuid; cmp eax, 0x80000008; jb .Lcpuid_done
     mov eax, 0x80000008; xor ecx, ecx; cpuid; mov dword ptr [r14 + 204], ebx
 .Lcpuid_done:
+    /* Probe security & TRNG CPUID flags into KernelBootInfo (+248..253) */
+    cmp r15d, 1
+    jb .Lsec_flags_done
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    test edx, (1 << 13)                 /* PGE */
+    jz .Lno_pge_flag
+    mov byte ptr [r14 + 253], 1
+.Lno_pge_flag:
+    test ecx, (1 << 17)                 /* PCID */
+    jz .Lno_pcid_flag
+    mov byte ptr [r14 + 250], 1
+.Lno_pcid_flag:
+    test ecx, (1 << 30)                 /* RDRAND */
+    jz .Lno_rdrand_flag
+    mov byte ptr [r14 + 251], 1
+.Lno_rdrand_flag:
+    cmp r15d, 7
+    jb .Lsec_flags_done
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, (1 << 7)                  /* SMEP */
+    jz .Lno_smep_flag
+    mov byte ptr [r14 + 248], 1
+.Lno_smep_flag:
+    test ebx, (1 << 18)                 /* RDSEED */
+    jz .Lno_rdseed_flag
+    mov byte ptr [r14 + 252], 1
+.Lno_rdseed_flag:
+    test ecx, (1 << 2)                  /* UMIP */
+    jz .Lsec_flags_done
+    mov byte ptr [r14 + 249], 1
+.Lsec_flags_done:
+    /* Harvest 256 bits of hardware TRNG entropy (RDSEED/RDRAND + RDTSC) into hwEntropy[0..3] (+216..247) */
+    xor r8d, r8d
+.Lentropy_loop:
+    xor r9d, r9d
+    cmp byte ptr [r14 + 252], 0
+    je .Ltry_rdrand_boot
+    mov ecx, 32
+.Lrdseed_retry_boot:
+    rdseed rax
+    jc .Lhave_hw_rand_boot
+    pause
+    dec ecx
+    jnz .Lrdseed_retry_boot
+.Ltry_rdrand_boot:
+    cmp byte ptr [r14 + 251], 0
+    je .Lmix_rdtsc_boot
+    mov ecx, 16
+.Lrdrand_retry_boot:
+    rdrand rax
+    jc .Lhave_hw_rand_boot
+    pause
+    dec ecx
+    jnz .Lrdrand_retry_boot
+    jmp .Lmix_rdtsc_boot
+.Lhave_hw_rand_boot:
+    mov r9, rax
+.Lmix_rdtsc_boot:
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    xor r9, rax
+    mov qword ptr [r14 + 216 + r8 * 8], r9
+    inc r8d
+    cmp r8d, 4
+    jl .Lentropy_loop
     pop rbx
 
     /* Pass 1: Count CPUs (clamped 1..16) and record LAPIC IDs */
