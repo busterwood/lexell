@@ -34,6 +34,13 @@ The `3–16` server range is an **intentional safety boundary**, not a limit on 
 
 ### 1. A tiny cluster brain that doesn't hammer your disks
 Traditional cluster databases like `etcd` burn gigabytes of RAM and constantly write heartbeats and status churn to disk. LexSysplex splits the job in two:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-raft-compare-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-raft-compare-light.svg">
+  <img alt="Comparison and bar charts contrasting Kubernetes + etcd (~1.2-1.5 GiB RAM, 1,000-3,000 ms elections) and K3s/Nomad (~300-500 MiB) against LexSysplex's embedded Raft control plane (652 KiB RAM, 7-8 ms election, 0 idle disk writes)" src="../../docs/charts/lexkernel-sysplex-raft-compare-light.svg">
+</picture>
+
 - **Cluster state (saved safely across 3 servers):** Only real changes — which services should run, where they are placed, and approved kernel versions — are written to disk, protected by cryptographic server-to-server authentication. If a server falls behind or joins fresh, it catches up cleanly in the background without pausing live writes (**`7–8 ms` leader election**, **`652 KiB` RAM**, verified across **1,000 simulated crash & network-split runs** with zero corruption).
 - **Live health & load (memory only):** Every 10 milliseconds, servers broadcast tiny health packets with their current CPU load and disk queue headroom — **zero disk writes** while running.
 
