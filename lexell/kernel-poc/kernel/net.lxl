@@ -121,6 +121,42 @@ pub type TcpSocket = value record {
     pub zcPhys: u64
 }
 
+pub type NetBridgeCtrl = extern value record {
+    pub txHead: u32
+    pub txTail: u32
+    pub rxHead: u32
+    pub rxTail: u32
+    pub ringSlots: u32
+    pub slotStride: u32
+    pub mtu: u32
+    pub flags: u32
+    pub mac: [6]byte
+    pub padM: u16
+    pub txPackets: u64
+    pub rxPackets: u64
+}
+
+pub type NetBridge = value record {
+    pub active: bool
+    pub ownerTcbIdx: byte
+    pub ownerGen: u16
+    pub mtu: u16
+    pub numDataPages: byte
+    pub padB: byte
+    pub ringMask: u32
+    pub ctrlPhys: u64
+    pub txPages: [8]u64
+    pub rxPages: [8]u64
+}
+
+pub fn (NetBridge) empty(): NetBridge {
+    return NetBridge{
+        active: false, ownerTcbIdx: 0, ownerGen: 0, mtu: 1500,
+        numDataPages: 0, padB: 0, ringMask: 0, ctrlPhys: 0,
+        txPages: [0; 8], rxPages: [0; 8],
+    }
+}
+
 pub type CoreNet = value record {
     pub ready: bool
     pub hasGatewayMac: bool
@@ -130,6 +166,7 @@ pub type CoreNet = value record {
     pub tick: u32
     pub lastRetransTick: u32
     pub isnSeed: u64
+    pub mac: [6]byte
     pub gatewayMac: [6]byte
     pub vipCount: u16
     pub guestIp: u32
@@ -140,6 +177,7 @@ pub type CoreNet = value record {
     arpMacs: [96]byte
     arpValid: [16]byte
     pub dev: virtio_net.CoreNetDev
+    pub bridge: NetBridge
     pub socketsPhys: u64
     pub hhdmBase: u64
     pub freeHead: u16
@@ -281,9 +319,9 @@ pub fn (net: mut &CoreNet) initOnBsp(
     hhdmBase: u64,
     kernelCr3: u64,
     ac: mut &acpi.AcpiInfo,
-    bspApicId: byte,
+    bspApicId: u32,
     cpuCount: byte,
-    ap1ApicId: byte
+    ap1ApicId: u32
 ): bool {
     net.ready             = false
     net.hasGatewayMac     = false
@@ -292,6 +330,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.activeCount       = 0
     net.tick              = 1
     net.lastRetransTick   = 0
+    net.mac               = [0; 6]
     net.gatewayMac        = [0; 6]
     net.vipCount          = 0
     net.vipTablePhys      = 0
@@ -306,6 +345,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.arpMacs           = [0; 96]
     net.arpValid          = [0; 16]
     net.dev               = virtio_net.CoreNetDev.empty()
+    net.bridge            = NetBridge.empty()
     net.initSockets()
 
     match virtio_net.initOnBsp(pool, pm, kernelCr3, hhdmBase, ac, bspApicId, cpuCount, ap1ApicId) {
@@ -314,6 +354,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
                 return false
             }
             net.dev   = dev
+            for i in 0..6 { net.mac[i] = dev.mac[i] }
             net.ready = true
             net.sendArpRequest(pm, net.gatewayIp)
             return true
@@ -321,6 +362,138 @@ pub fn (net: mut &CoreNet) initOnBsp(
         Err(_) {
             return false
         }
+    }
+}
+
+pub fn (net: mut &CoreNet) detachBridge(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if !net.bridge.active { return }
+    if net.bridge.ctrlPhys != 0 { pool.freeFrame(pm, net.bridge.ctrlPhys) }
+    for i in 0..int(net.bridge.numDataPages) {
+        if net.bridge.txPages[i] != 0 { pool.freeFrame(pm, net.bridge.txPages[i]) }
+        if net.bridge.rxPages[i] != 0 { pool.freeFrame(pm, net.bridge.rxPages[i]) }
+    }
+    net.bridge = NetBridge.empty()
+    net.ready  = net.dev.ready
+    if net.dev.ready {
+        for i in 0..6 { net.mac[i] = net.dev.mac[i] }
+    } else {
+        net.mac = [0; 6]
+    }
+}
+
+pub fn (net: mut &CoreNet) attachBridge(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    ownerTcbIdx: byte,
+    ownerGen: u16,
+    ctrlPhys: u64,
+    txPages: &[u64],
+    rxPages: &[u64],
+    numDataPages: int,
+    ringSlots: u32,
+    mtu: u16,
+    mac: &[byte]
+) {
+    if net.bridge.active { net.detachBridge(pool, pm) }
+    pool.incRef(pm, ctrlPhys)
+    for i in 0..numDataPages {
+        pool.incRef(pm, txPages[i])
+        pool.incRef(pm, rxPages[i])
+        net.bridge.txPages[i] = txPages[i]
+        net.bridge.rxPages[i] = rxPages[i]
+    }
+    net.bridge.ctrlPhys     = ctrlPhys
+    net.bridge.ownerTcbIdx  = ownerTcbIdx
+    net.bridge.ownerGen     = ownerGen
+    net.bridge.numDataPages = byte(numDataPages)
+    net.bridge.ringMask     = ringSlots - 1
+    net.bridge.mtu          = mtu
+    net.bridge.active       = true
+    for i in 0..6 { net.mac[i] = mac[i] }
+    if net.guestIp == 0 {
+        net.guestIp   = GUEST_IP
+        net.netmask   = 0xffff_ff00
+        net.gatewayIp = GATEWAY_IP
+    }
+    net.ready = true
+    net.sendGarp(pm, net.guestIp)
+    net.sendArpRequest(pm, net.gatewayIp)
+}
+
+fn (net: mut &CoreNet) allocBridgeTx(pm: arch.PhysMapper, totalEth: int): u64 {
+    if totalEth <= 0 || totalEth > 1514 { return 0 }
+    let ctrl = pm.sliceMut[NetBridgeCtrl](net.bridge.ctrlPhys, 1)
+    let txH  = arch.loadAcquireU32(&ctrl[0].txHead)
+    let txT  = ctrl[0].txTail
+    if (txT -% txH) > net.bridge.ringMask { return 0 }
+    let slot = txT & net.bridge.ringMask
+    return net.bridge.txPages[int(slot >> 1)] + u64((slot & 1) * 2048)
+}
+
+fn (net: mut &CoreNet) allocEthTx(pm: arch.PhysMapper, totalEth: int): u64 {
+    if net.bridge.active {
+        return net.allocBridgeTx(pm, totalEth)
+    }
+    return virtio_net.allocTxBuf(mut &net.dev, pm, totalEth)
+}
+
+fn (net: &CoreNet) pktOff(): u64 {
+    return if net.bridge.active { 16 } else { 12 }
+}
+
+fn (net: mut &CoreNet) submitBridgeTx(pm: arch.PhysMapper, bufPhys: u64, totalEth: int): bool {
+    let lenWord = pm.sliceMut[u32](bufPhys, 1)
+    lenWord[0] = u32(totalEth)
+    let ctrl = pm.sliceMut[NetBridgeCtrl](net.bridge.ctrlPhys, 1)
+    let nextT = ctrl[0].txTail +% 1
+    arch.storeReleaseU32(mut &ctrl[0].txTail, nextT)
+    ctrl[0].txPackets += 1
+    return true
+}
+
+fn (net: mut &CoreNet) submitEthTx(pm: arch.PhysMapper, bufPhys: u64, totalEth: int): bool {
+    if net.bridge.active {
+        return net.submitBridgeTx(pm, bufPhys, totalEth)
+    }
+    return virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth)
+}
+
+fn (net: mut &CoreNet) sendRawEthFrame(pm: arch.PhysMapper, frame: &[byte]): bool {
+    if !net.ready { return false }
+    if net.bridge.active {
+        let n = len(frame)
+        if n < 14 || n > 1514 { return false }
+        let bufPhys = net.allocEthTx(pm, n)
+        if bufPhys == 0 { return false }
+        let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), n)
+        for i in 0..n { pkt[i] = frame[i] }
+        return net.submitEthTx(pm, bufPhys, n)
+    }
+    return virtio_net.sendFrame(mut &net.dev, pm, frame)
+}
+
+pub fn (net: mut &CoreNet) freeEthTxSlots(pm: arch.PhysMapper): int {
+    if net.bridge.active {
+        let ctrl = pm.sliceMut[NetBridgeCtrl](net.bridge.ctrlPhys, 1)
+        let used = ctrl[0].txTail -% arch.loadAcquireU32(&ctrl[0].txHead)
+        let cap  = int(net.bridge.ringMask) + 1
+        return if int(used) >= cap { 0 } else { cap - int(used) }
+    }
+    return net.dev.freeTxSlots(pm)
+}
+
+pub fn (net: &CoreNet) hasRxPending(pm: arch.PhysMapper): bool {
+    if !net.ready { return false }
+    if net.bridge.active {
+        let ctrl = pm.sliceMut[NetBridgeCtrl](net.bridge.ctrlPhys, 1)
+        return arch.loadAcquireU32(&ctrl[0].rxTail) != ctrl[0].rxHead
+    }
+    return net.dev.hasRxPending(pm)
+}
+
+pub fn (net: mut &CoreNet) reclaimEthTx(pm: arch.PhysMapper) {
+    if !net.bridge.active && net.dev.ready {
+        net.dev.reclaimTx(pm)
     }
 }
 
@@ -426,7 +599,7 @@ fn (net: mut &CoreNet) freeSocketSlot(
     pm: arch.PhysMapper,
     sockIdx: int
 ) {
-    if net.ready && !net.sockets()[sockIdx].isLoopback && net.sockets()[sockIdx].sockKind == SOCK_KIND_TCP {
+    if net.ready && !net.bridge.active && net.dev.ready && !net.sockets()[sockIdx].isLoopback && net.sockets()[sockIdx].sockKind == SOCK_KIND_TCP {
         var spins = 0
         while spins < 1_000_000 && (net.dev.txIdx -% net.dev.txLastUsedIdx) != 0 {
             net.dev.reclaimTx(pm)
@@ -661,7 +834,7 @@ fn (net: mut &CoreNet) writeEthIpHdr(
         for i in 0..6 { hdr[i] = ro[sockIdx].remoteMac[i] }
         remoteIp = ro[sockIdx].remoteIp
     }
-    for i in 0..6 { hdr[6 + i] = net.dev.mac[i] }
+    for i in 0..6 { hdr[6 + i] = net.mac[i] }
     putU16BE(hdr, 12, ETHERTYPE_IPV4)
     hdr[14] = 0x45; hdr[15] = tos
     putU16BE(hdr, 16, u16(totalIp))
@@ -703,9 +876,13 @@ fn (net: mut &CoreNet) txTcpPayload(
     let tcpOff = if isLw { 58 } else { 34 }
     let totalEth = hdrLen + plen
     if totalEth > 1514 { return false }
-    let bufPhys = virtio_net.allocTxBuf(mut &net.dev, pm, totalEth)
+    let bufPhys = if net.bridge.active {
+        net.allocBridgeTx(pm, totalEth)
+    } else {
+        virtio_net.allocTxBuf(mut &net.dev, pm, totalEth)
+    }
     if bufPhys == 0 { return false }
-    let pkt = pm.sliceMut[byte](bufPhys + 12, totalEth)
+    let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
     if isLw {
         let tos: byte = if lw.lwQos == 1 { 0xb8 } else { 0 }
         net.writeEthIpHdr(pkt, sockIdx, tos, IP_PROTO_UDP, 64 + plen)
@@ -724,7 +901,7 @@ fn (net: mut &CoreNet) txTcpPayload(
     } else {
         for i in 0..plen { pkt[hdrLen + i] = data[i] }
     }
-    if !isLw && net.dev.txCsumOffload {
+    if !isLw && !net.bridge.active && net.dev.txCsumOffload {
         let vhdr = pm.sliceMut[virtio_net.VirtioNetHdr](bufPhys, 1)
         vhdr[0] = virtio_net.VirtioNetHdr{
             flags: virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: virtio_net.VIRTIO_NET_HDR_GSO_NONE,
@@ -736,7 +913,11 @@ fn (net: mut &CoreNet) txTcpPayload(
         psum = onesCompAdd(psum, &pkt[tcpOff..totalEth])
         putU16BE(pkt, tcpOff + 16, finishChecksum(psum))
     }
-    let sentOk = virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth)
+    let sentOk = if net.bridge.active {
+        net.submitBridgeTx(pm, bufPhys, totalEth)
+    } else {
+        virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth)
+    }
     if sentOk && (flags & TCP_ACK) != 0 { net.sockets()[sockIdx].ackPending = false }
     return sentOk
 }
@@ -777,7 +958,7 @@ pub fn (net: &CoreNet) canZeroCopySend(pm: arch.PhysMapper, sockIdx: int, payloa
     let s = net.socketsRo()[sockIdx]
     return s.sockKind == SOCK_KIND_TCP && !s.isLoopback && !net.isLwEnabled(pm, sockIdx) &&
         (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) &&
-        net.dev.txCsumOffload && net.dev.txTso4 &&
+        !net.bridge.active && net.dev.txCsumOffload && net.dev.txTso4 &&
         s.sndWriteSeq == s.sndNxt && s.sndUna == s.sndNxt && !s.zcPending &&
         s.peerWnd >= u32(payloadLen)
 }
@@ -817,7 +998,7 @@ pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
     let pw = socks0[sockIdx].peerWnd
     let effWnd: u32 = if pw < 32768 { pw } else { 32768 }
     let isLw        = net.isLwEnabled(pm, sockIdx)
-    let useTso4     = net.dev.txCsumOffload && net.dev.txTso4 && !isLw
+    let useTso4     = !net.bridge.active && net.dev.txCsumOffload && net.dev.txTso4 && !isLw
     let maxMss      = if isLw { u32(TCP_VIP_MSS) } else { u32(TCP_MAX_MSS) }
     var empty: [1]byte = [0; 1]
     while true {
@@ -831,7 +1012,7 @@ pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
         if unsent == 0 || inFlight >= effWnd {
             break
         }
-        if net.dev.freeTxSlots(pm) <= 0 {
+        if net.freeEthTxSlots(pm) <= 0 {
             break
         }
         let wndRem  = effWnd - inFlight
@@ -1100,15 +1281,15 @@ fn (net: &CoreNet) lookupArp(ip: u32, outMac: mut &[byte]): bool {
     return false
 }
 
-pub fn (net: mut &CoreNet) sendArpRequest(pm: arch.PhysMapper, targetIp: u32) {
+pub fn (net: mut &CoreNet) sendArpPacket(pm: arch.PhysMapper, srcIp: u32, targetIp: u32) {
     if !net.ready {
         return
     }
     var req: [42]byte = [0; 42]
     for i in 0..6 {
         req[i]      = 0xff
-        req[6 + i]  = net.dev.mac[i]
-        req[22 + i] = net.dev.mac[i]
+        req[6 + i]  = net.mac[i]
+        req[22 + i] = net.mac[i]
         req[32 + i] = 0
     }
     putU16BE(mut &req, 12, ETHERTYPE_ARP)
@@ -1117,10 +1298,21 @@ pub fn (net: mut &CoreNet) sendArpRequest(pm: arch.PhysMapper, targetIp: u32) {
     req[18] = 6
     req[19] = 4
     putU16BE(mut &req, 20, 1) // ARP Request
-    putU32BE(mut &req, 28, net.guestIp)
+    putU32BE(mut &req, 28, srcIp)
     putU32BE(mut &req, 38, targetIp)
 
-    let _ = virtio_net.sendFrame(mut &net.dev, pm, &req[0..42])
+    let _ = net.sendRawEthFrame(pm, &req[0..42])
+}
+
+pub fn (net: mut &CoreNet) sendArpRequest(pm: arch.PhysMapper, targetIp: u32) {
+    net.sendArpPacket(pm, net.guestIp, targetIp)
+}
+
+pub fn (net: mut &CoreNet) sendGarp(pm: arch.PhysMapper, ipAddr: u32) {
+    let ip = if ipAddr != 0 { ipAddr } else { net.guestIp }
+    if ip != 0 {
+        net.sendArpPacket(pm, ip, ip)
+    }
 }
 
 pub fn (net: mut &CoreNet) tcpConnect(
@@ -1402,14 +1594,18 @@ pub fn (net: mut &CoreNet) udpSendTo(
         return -90 // -EMSGSIZE
     }
 
-    let bufPhys = virtio_net.allocTxBuf(mut &net.dev, pm, totalEth)
+    let bufPhys = if net.bridge.active {
+        net.allocBridgeTx(pm, totalEth)
+    } else {
+        virtio_net.allocTxBuf(mut &net.dev, pm, totalEth)
+    }
     if bufPhys == 0 {
         return -5 // -EIO
     }
-    let pkt = pm.sliceMut[byte](bufPhys + 12, totalEth)
+    let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
     for i in 0..6 {
         pkt[i]     = dstMac[i]
-        pkt[6 + i] = net.dev.mac[i]
+        pkt[6 + i] = net.mac[i]
     }
     putU16BE(pkt, 12, ETHERTYPE_IPV4)
     pkt[14] = 0x45
@@ -1445,7 +1641,7 @@ pub fn (net: mut &CoreNet) udpSendTo(
         uCksum = 0xffff
     }
     putU16BE(pkt, 40, uCksum)
-    if !virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth) {
+    if !net.submitEthTx(pm, bufPhys, totalEth) {
         return -5 // -EIO
     }
     return i32(plen)
@@ -1520,8 +1716,8 @@ fn (net: mut &CoreNet) handleArp(pm: arch.PhysMapper, frame: &[byte]) {
         var reply: [42]byte = [0; 42]
         for i in 0..6 {
             reply[i]      = frame[22 + i]
-            reply[6 + i]  = net.dev.mac[i]
-            reply[22 + i] = net.dev.mac[i]
+            reply[6 + i]  = net.mac[i]
+            reply[22 + i] = net.mac[i]
             reply[32 + i] = frame[22 + i]
         }
         putU16BE(mut &reply, 12, ETHERTYPE_ARP)
@@ -1532,7 +1728,7 @@ fn (net: mut &CoreNet) handleArp(pm: arch.PhysMapper, frame: &[byte]) {
         putU16BE(mut &reply, 20, 2)
         putU32BE(mut &reply, 28, net.guestIp)
         putU32BE(mut &reply, 38, senderIp)
-        let _ = virtio_net.sendFrame(mut &net.dev, pm, &reply[0..42])
+        let _ = net.sendRawEthFrame(pm, &reply[0..42])
     }
 }
 
@@ -1552,14 +1748,14 @@ fn (net: mut &CoreNet) handleIcmp(
 
     let totalIp  = 20 + icmpLen
     let totalEth = 14 + totalIp
-    let bufPhys  = virtio_net.allocTxBuf(mut &net.dev, pm, totalEth)
+    let bufPhys  = net.allocEthTx(pm, totalEth)
     if bufPhys == 0 {
         return
     }
-    let reply = pm.sliceMut[byte](bufPhys + 12, totalEth)
+    let reply = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
     for i in 0..6 {
         reply[i]     = frame[6 + i]
-        reply[6 + i] = net.dev.mac[i]
+        reply[6 + i] = net.mac[i]
     }
     putU16BE(reply, 12, ETHERTYPE_IPV4)
 
@@ -1584,14 +1780,14 @@ fn (net: mut &CoreNet) handleIcmp(
     putU16BE(reply, 36, 0)
     putU16BE(reply, 36, finishChecksum(onesCompAdd(0, &reply[34..totalEth])))
 
-    let _ = virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth)
+    let _ = net.submitEthTx(pm, bufPhys, totalEth)
 }
 
 fn (net: mut &CoreNet) sendLwStaleNack(pm: arch.PhysMapper, dstIp: u32, dstMac: &[byte], svcId: u32, gen: u32) {
-    let bufPhys = virtio_net.allocTxBuf(mut &net.dev, pm, 58)
+    let bufPhys = net.allocEthTx(pm, 58)
     if bufPhys == 0 { return }
-    let pkt = pm.sliceMut[byte](bufPhys + 12, 58)
-    for i in 0..6 { pkt[i] = dstMac[i]; pkt[6 + i] = net.dev.mac[i] }
+    let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), 58)
+    for i in 0..6 { pkt[i] = dstMac[i]; pkt[6 + i] = net.mac[i] }
     putU16BE(pkt, 12, ETHERTYPE_IPV4)
     pkt[14] = 0x45; pkt[15] = 0
     putU16BE(pkt, 16, 44); putU16BE(pkt, 18, net.nextIpId); net.nextIpId = net.nextIpId +% 1
@@ -1603,7 +1799,7 @@ fn (net: mut &CoreNet) sendLwStaleNack(pm: arch.PhysMapper, dstIp: u32, dstMac: 
     putU16BE(pkt, 42, LEXWIRE_MAGIC); pkt[44] = LEXWIRE_STALE; pkt[45] = 0
     putU16BE(pkt, 46, 0); putU16BE(pkt, 48, 0)
     putU32BE(pkt, 50, svcId); putU32BE(pkt, 54, gen)
-    let _ = virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, 58)
+    let _ = net.submitEthTx(pm, bufPhys, 58)
 }
 
 fn (net: mut &CoreNet) handleTcpSyn(
@@ -1964,36 +2160,64 @@ fn (net: mut &CoreNet) handleIpv4(pool: mut &pmm.FramePool, pm: arch.PhysMapper,
     }
 }
 
-fn (net: mut &CoreNet) dispatchRxFrame(pool: mut &pmm.FramePool, pm: arch.PhysMapper, rxBufsPhys: u64, slot: int, frameLen: int) {
-    if frameLen >= 14 {
-        let frame   = virtio_net.rxFrameSlicePhys(rxBufsPhys, pm, slot, frameLen)
-        let ethType = getU16BE(frame, 12)
-        if ethType == ETHERTYPE_ARP {
-            net.handleArp(pm, frame)
-        } else if ethType == ETHERTYPE_IPV4 {
-            net.handleIpv4(pool, pm, frame)
-        }
-    }
-}
-
 pub fn (net: mut &CoreNet) poll(pool: mut &pmm.FramePool, pm: arch.PhysMapper): bool {
     if !net.ready {
         return false
     }
     var processed = false
+    if net.bridge.active {
+        let ctrl = pm.sliceMut[NetBridgeCtrl](net.bridge.ctrlPhys, 1)
+        let rxT  = arch.loadAcquireU32(&ctrl[0].rxTail)
+        var rxH  = ctrl[0].rxHead
+        while rxH != rxT {
+            let slot     = rxH & net.bridge.ringMask
+            let slotPhys = net.bridge.rxPages[int(slot >> 1)] + u64((slot & 1) * 2048)
+            let flen     = int(arch.loadAcquireU32(&pm.sliceMut[u32](slotPhys, 1)[0]))
+            if flen >= 14 && flen <= 1514 {
+                let frame = pm.sliceMut[byte](slotPhys + 16, flen)
+                let ethType = getU16BE(frame, 12)
+                if ethType == ETHERTYPE_ARP {
+                    net.handleArp(pm, frame)
+                } else if ethType == ETHERTYPE_IPV4 {
+                    net.handleIpv4(pool, pm, frame)
+                }
+            }
+            rxH = rxH +% 1
+            arch.storeReleaseU32(mut &ctrl[0].rxHead, rxH)
+            ctrl[0].rxPackets += 1
+            processed = true
+        }
+        return processed
+    }
     var slot: int     = 0
     var frameLen: int = 0
     let rxBufsPhys    = net.dev.rxBufsPhys
     while virtio_net.pollRx(mut &net.dev, pm, mut &slot, mut &frameLen) {
         processed = true
-        net.dispatchRxFrame(pool, pm, rxBufsPhys, slot, frameLen)
+        if frameLen >= 14 {
+            let frame = virtio_net.rxFrameSlicePhys(rxBufsPhys, pm, slot, frameLen)
+            let ethType = getU16BE(frame, 12)
+            if ethType == ETHERTYPE_ARP {
+                net.handleArp(pm, frame)
+            } else if ethType == ETHERTYPE_IPV4 {
+                net.handleIpv4(pool, pm, frame)
+            }
+        }
         virtio_net.repostRx(mut &net.dev, pm, slot)
     }
     if net.dev.mqPairs >= 2 {
         let rx1BufsPhys = net.dev.rx1BufsPhys
         while virtio_net.pollRx1(mut &net.dev, pm, mut &slot, mut &frameLen) {
             processed = true
-            net.dispatchRxFrame(pool, pm, rx1BufsPhys, slot, frameLen)
+            if frameLen >= 14 {
+                let frame = virtio_net.rxFrameSlicePhys(rx1BufsPhys, pm, slot, frameLen)
+                let ethType = getU16BE(frame, 12)
+                if ethType == ETHERTYPE_ARP {
+                    net.handleArp(pm, frame)
+                } else if ethType == ETHERTYPE_IPV4 {
+                    net.handleIpv4(pool, pm, frame)
+                }
+            }
             virtio_net.repostRx1(mut &net.dev, pm, slot)
         }
     }

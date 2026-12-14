@@ -14,9 +14,128 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "config2_probe.h"
+
+static uint64_t lex_u64le(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i]) << (i * 8);
+    return v;
+}
+
+static int copy_file_sync(const char *src, const char *dst) {
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) return -1;
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out_fd < 0) { close(in_fd); return -1; }
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w <= 0) { close(in_fd); close(out_fd); return -1; }
+            off += w;
+        }
+    }
+    close(in_fd);
+    int fs_rc = fsync(out_fd);
+    close(out_fd);
+    return (n < 0 || fs_rc != 0) ? -1 : 0;
+}
+
+static int probe_gpt_lexcfg(const char *dev_path, const char *dst_conf) {
+    int fd = open(dev_path, O_RDONLY);
+    if (fd < 0) return -1;
+    uint8_t hdr[512];
+    if (pread(fd, hdr, sizeof(hdr), 512) != (ssize_t)sizeof(hdr)) { close(fd); return -1; }
+    if (memcmp(hdr, "EFI PART", 8) != 0) { close(fd); return -1; }
+    uint64_t ent_lba = lex_u64le(hdr + 72);
+    uint32_t num_ent = cfg2_u32le(hdr + 80);
+    uint32_t ent_sz = cfg2_u32le(hdr + 84);
+    if (ent_sz < 128 || ent_sz > 512 || num_ent > 128) { close(fd); return -1; }
+
+    uint8_t ent[512];
+    for (uint32_t i = 0; i < num_ent; i++) {
+        if (pread(fd, ent, ent_sz, (off_t)(ent_lba * 512ULL + (uint64_t)i * ent_sz)) != (ssize_t)ent_sz) {
+            break;
+        }
+        /* Match GPT UTF-16LE name "LEXCFG" at +56 */
+        static const uint8_t target[12] = {'L',0,'E',0,'X',0,'C',0,'F',0,'G',0};
+        if (memcmp(ent + 56, target, 12) == 0 && ent[68] == 0 && ent[69] == 0) {
+            uint64_t first_lba = lex_u64le(ent + 32);
+            uint64_t last_lba = lex_u64le(ent + 40);
+            if (last_lba >= first_lba) {
+                char cfgbuf[8192];
+                size_t to_read = ((last_lba - first_lba + 1) * 512ULL < sizeof(cfgbuf) - 1)
+                    ? (size_t)((last_lba - first_lba + 1) * 512ULL) : (sizeof(cfgbuf) - 1);
+                ssize_t nr = pread(fd, cfgbuf, to_read, (off_t)(first_lba * 512ULL));
+                close(fd);
+                if (nr <= 0) return -1;
+                size_t len = 0;
+                while (len < (size_t)nr && cfgbuf[len] != '\0') len++;
+                if (len == 0) return -1;
+                int ofd = open(dst_conf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (ofd < 0) return -1;
+                ssize_t wr = write(ofd, cfgbuf, len);
+                (void)fsync(ofd);
+                close(ofd);
+                return (wr == (ssize_t)len) ? 0 : -1;
+            }
+        }
+    }
+    close(fd);
+    return -1;
+}
+
+static int probe_usb_cidata(const char *dev_path) {
+    int fd = open(dev_path, O_RDONLY);
+    if (fd < 0) return -1;
+    uint8_t pvd[2048];
+    if (pread(fd, pvd, sizeof(pvd), 16LL * 2048LL) != (ssize_t)sizeof(pvd) ||
+        pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) {
+        close(fd);
+        return -1;
+    }
+    uint32_t root_lba = cfg2_u32le(pvd + 156 + 2);
+    uint32_t root_len = cfg2_u32le(pvd + 156 + 10);
+    uint32_t ud_lba = 0, ud_len = 0;
+    int found = (cfg2_iso_find(fd, root_lba, root_len, "user-data", &ud_lba, &ud_len) == 0);
+    close(fd);
+    return found ? 0 : -1;
+}
+
+static int find_baremetal_nic(char bdf[16], int *is_igc) {
+    int fd = open("/proc/pci", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strstr(line, "vendor=0x8086") && strstr(line, "class=0x020000") && strstr(line, "owner=free")) {
+            int igc = (strstr(line, "device=0x15f2") || strstr(line, "device=0x15f3") ||
+                       strstr(line, "device=0x125b") || strstr(line, "device=0x125c"));
+            int e1k = (strstr(line, "device=0x10d3") != NULL);
+            if (igc || e1k) {
+                unsigned int b = 0, d = 0, f = 0;
+                if (sscanf(line, "bdf=%x:%x.%x", &b, &d, &f) == 3) {
+                    snprintf(bdf, 16, "%02x:%02x.%x", b, d, f);
+                    *is_igc = igc ? 1 : 0;
+                    return 0;
+                }
+            }
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    return -1;
+}
 
 static int scan_pci_devices(char e1k_bdf[16]) {
     int fd = open("/proc/pci", O_RDONLY);
@@ -59,6 +178,131 @@ static int read_exact_line(int fd, char *out, size_t max_len) {
     }
     out[pos] = '\0';
     return (pos > 0) ? 0 : -1;
+}
+
+static int run_bare_metal_sysplex(int argc, char **argv) {
+    struct stat st;
+    int has_blk = (access("/dev/nvme0n1", F_OK) == 0 || access("/dev/vda", F_OK) == 0);
+    if (has_blk) {
+        for (int i = 0; i < 400; i++) {
+            if (stat("/mnt/lost+found", &st) == 0) break;
+            usleep(10000);
+        }
+    }
+    (void)mkdir("/run", 0755);
+    (void)mkdir("/run/secrets", 0700);
+    if (access("/mnt", W_OK) == 0) {
+        (void)mkdir("/mnt/etc", 0755);
+        (void)mkdir("/mnt/sysplex.db", 0755);
+    }
+
+    const char *active_conf = NULL;
+    const char *dst_conf = (access("/mnt", W_OK) == 0) ? "/mnt/etc/sysplex.conf" : "/tmp/sysplex.conf";
+    if (access("/etc/sysplex.conf", R_OK) == 0) {
+        printf("[lexinit] provision source=initrd (/etc/sysplex.conf, /run/secrets tmpfs)\n");
+        if (access("/mnt", W_OK) == 0) (void)copy_file_sync("/etc/sysplex.conf", "/mnt/etc/sysplex.conf");
+        active_conf = (access("/mnt/etc/sysplex.conf", R_OK) == 0) ? "/mnt/etc/sysplex.conf" : "/etc/sysplex.conf";
+    } else if (probe_gpt_lexcfg("/dev/nvme0n1", dst_conf) == 0 ||
+               probe_gpt_lexcfg("/dev/vda", dst_conf) == 0) {
+        printf("[lexinit] provision source=gpt-LEXCFG -> %s\n", dst_conf);
+        active_conf = dst_conf;
+    } else if (access("/dev/vdb", R_OK) == 0) {
+        struct config2_result cfg;
+        const char *out_p = (access("/mnt", W_OK) == 0) ? "/mnt/etc/cloud_provisioned.txt" : NULL;
+        if (cfg2_apply("/dev/vdb", out_p, &cfg) == 0) {
+            printf("[lexinit] provision source=config-2 (/dev/vdb) hostname=%s ip=%s in %ld us\n",
+                   cfg.hostname, cfg.ip, cfg.provision_us);
+        }
+    } else if (probe_usb_cidata("/dev/sda") == 0 || probe_usb_cidata("/dev/vdc") == 0) {
+        printf("[lexinit] provision source=usb-cidata\n");
+    }
+
+    char nic_bdf[16] = {0};
+    int is_igc = 0;
+    pid_t nic_pid = -1;
+    char *const empty_env[] = { NULL };
+    if (find_baremetal_nic(nic_bdf, &is_igc) == 0) {
+        const char *drv = is_igc
+            ? ((access("/bin/igc_drv", X_OK) == 0) ? "/bin/igc_drv" : "/mnt/bin/igc_drv")
+            : ((access("/bin/e1000e_drv", X_OK) == 0) ? "/bin/e1000e_drv" : "/mnt/bin/e1000e_drv");
+        if (access(drv, X_OK) == 0) {
+            int rpipe[2];
+            if (pipe(rpipe) == 0) {
+                nic_pid = fork();
+                if (nic_pid == 0) {
+                    close(rpipe[0]);
+                    char rfd[16];
+                    snprintf(rfd, sizeof(rfd), "%d", rpipe[1]);
+                    char *const dargv[] = { (char *)drv, nic_bdf, "0", "--bridge", "--ready-fd", rfd, NULL };
+                    execve(drv, dargv, empty_env);
+                    _exit(127);
+                }
+                close(rpipe[1]);
+                char rmsg[64] = {0};
+                if (read_exact_line(rpipe[0], rmsg, sizeof(rmsg)) == 0 && strncmp(rmsg, "READY", 5) == 0) {
+                    printf("[lexinit] attached L2 bridge %s (%s)\n", drv, nic_bdf);
+                } else {
+                    printf("[lexinit] WARN: NIC bridge %s did not report READY (%s)\n", drv, rmsg);
+                }
+                close(rpipe[0]);
+            }
+        }
+    }
+
+    const char *plex_bin = (access("/bin/lexplex", X_OK) == 0) ? "/bin/lexplex" :
+                           ((access("/mnt/bin/lexplex", X_OK) == 0) ? "/mnt/bin/lexplex" : NULL);
+    static char custom_exec[128];
+    if (!plex_bin && access("/etc/lexinit.baremetal", R_OK) == 0) {
+        int efd = open("/etc/lexinit.baremetal", O_RDONLY);
+        if (efd >= 0) {
+            ssize_t en = read(efd, custom_exec, sizeof(custom_exec) - 1);
+            close(efd);
+            if (en > 0) {
+                custom_exec[en] = '\0';
+                while (en > 0 && (custom_exec[en - 1] == '\n' || custom_exec[en - 1] == '\r')) custom_exec[--en] = '\0';
+                if (custom_exec[0] == '/' && access(custom_exec, X_OK) == 0) plex_bin = custom_exec;
+            }
+        }
+    }
+    for (int a = 1; a + 1 < argc; a++) {
+        if (strcmp(argv[a], "--exec") == 0 && access(argv[a + 1], X_OK) == 0) {
+            plex_bin = argv[a + 1];
+            break;
+        }
+    }
+    int rc = 0;
+    if (plex_bin) {
+        char *largv[8];
+        int li = 0;
+        largv[li++] = (char *)plex_bin;
+        if (active_conf) {
+            largv[li++] = "--conf";
+            largv[li++] = (char *)active_conf;
+        }
+        for (int a = 1; a < argc && li < 7; a++) {
+            if (strcmp(argv[a], "--bare-metal") == 0) continue;
+            if (strcmp(argv[a], "--exec") == 0) { a++; continue; }
+            largv[li++] = argv[a];
+        }
+        largv[li] = NULL;
+        pid_t ppid = fork();
+        if (ppid == 0) {
+            execve(plex_bin, largv, empty_env);
+            _exit(127);
+        }
+        int st_p = 0;
+        if (waitpid(ppid, &st_p, 0) != ppid || !WIFEXITED(st_p)) rc = 1;
+        else rc = WEXITSTATUS(st_p);
+    } else {
+        printf("LEXINIT_BAREMETAL_READY\n");
+    }
+
+    if (nic_pid > 0) {
+        kill(nic_pid, SIGTERM);
+        int st_n = 0;
+        (void)waitpid(nic_pid, &st_n, 0);
+    }
+    return rc;
 }
 
 static int verify_proc_acpi(void) {
@@ -174,6 +418,13 @@ static int run_uefi_appliance(const char *e1k_bdf) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+
+    if ((argc > 1 && strcmp(argv[1], "--bare-metal") == 0) ||
+        access("/etc/sysplex.conf", R_OK) == 0 ||
+        access("/etc/lexinit.baremetal", F_OK) == 0 ||
+        access("/bin/lexplex", X_OK) == 0) {
+        return run_bare_metal_sysplex(argc, argv);
+    }
 
     if (access("/dev/vdb", R_OK) == 0) {
         struct config2_result cfg;

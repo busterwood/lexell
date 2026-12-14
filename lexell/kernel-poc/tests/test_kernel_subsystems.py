@@ -1751,6 +1751,7 @@ pub fn bspMain(
     if step == 23 { return runStep23(core0, pm, KERNEL_CR3_PHYS) }
     if step == 24 { return runStep24(core0, pm) }
     if step == 25 { return runStep25(core0, pm) }
+    if step == 26 { return runStep26(core0, pm, mut &r01) }
 
     return 999
 }
@@ -2136,6 +2137,105 @@ fn runStep25(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     let _f2 = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
     let _f3 = vm.freeUserAddressSpace(mut &core0.pool, pm, kCr3)
     if core0.pool.livePages() != baseLive { return 2518 }
+    return 0
+}
+
+fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.SpscRing): i32 {
+    // BM1 Host: Multi-DRHD scope, DMAR RMRR + IVRS IVMD parsing, 1:1 mapIdentityRange zero-leak, u32 x2APIC IDs > 255
+    let baseLive = core0.pool.livePages()
+
+    // 1. DMAR with DRHD #0 (scoped bus 0x01) + DRHD #1 (INCLUDE_ALL) + RMRR (type 1, bus 0x02)
+    // Header=48B + DRHD#0(16+8=24B @48) + DRHD#1(16B @72) + RMRR(24+8=32B @88) = 120B
+    var dmar: [120]byte = [0; 120]
+    copyLit(mut &dmar, 0, "DMAR")
+    ring.putU32LE(mut &dmar, 4, 120)
+    dmar[36] = 47 // HAW=48 bits
+    // DRHD #0 @ 48: type=0, len=24, flags=0, resv=0, seg=0, base=0xfed9_0000
+    ring.putU16LE(mut &dmar, 48, 0)
+    ring.putU16LE(mut &dmar, 50, 24)
+    dmar[52] = 0
+    ring.putU16LE(mut &dmar, 54, 0)
+    ring.putU64LE(mut &dmar, 56, 0xfed9_0000)
+    // Device scope @ 64: type=1, len=8, startBus=0x01, path=(0x00, 0x00)
+    dmar[64] = 1; dmar[65] = 8; dmar[69] = 0x01; dmar[70] = 0; dmar[71] = 0
+    // DRHD #1 @ 72: type=0, len=16, flags=1 (INCLUDE_ALL), seg=0, base=0xfed9_1000
+    ring.putU16LE(mut &dmar, 72, 0)
+    ring.putU16LE(mut &dmar, 74, 16)
+    dmar[76] = 1
+    ring.putU16LE(mut &dmar, 78, 0)
+    ring.putU64LE(mut &dmar, 80, 0xfed9_1000)
+    // RMRR @ 88: type=1, len=32, seg=0, base=0x000a_0000, limit=0x000a_1fff
+    ring.putU16LE(mut &dmar, 88, 1)
+    ring.putU16LE(mut &dmar, 90, 32)
+    ring.putU16LE(mut &dmar, 94, 0)
+    ring.putU64LE(mut &dmar, 96, 0x000a_0000)
+    ring.putU64LE(mut &dmar, 104, 0x000a_1fff)
+    dmar[112] = 1; dmar[113] = 8; dmar[117] = 0x02; dmar[118] = 0; dmar[119] = 0
+    var dsum: u32 = 0
+    for i in 0..120 { dsum = dsum +% u32(dmar[i]) }
+    dmar[9] = byte((256 - (dsum & 0xff)) & 0xff)
+
+    var ac = acpi.AcpiInfo.empty()
+    acpi.parseDmar(mut &ac, &dmar)
+    if !ac.dmarFound || ac.drhdCount != 2 { return 2601 }
+    if ac.drhdPhys[0] != 0xfed9_0000 || ac.drhdPhys[1] != 0xfed9_1000 { return 2602 }
+    if ac.findDrhdForBdf(0, 1) != 0 || ac.findDrhdForBdf(0, 2) != 1 { return 2603 }
+    if ac.rmrrCount != 1 || ac.rmrrBase[0] != 0x000a_0000 || ac.rmrrLimit[0] != 0x000a_1fff { return 2604 }
+    if ac.rmrrScope[0] != 1 || ac.rmrrBdfStart[0] != 0x0200 { return 2605 }
+
+    // 2. Verify 1:1 mapIdentityRange in VT-d 4-level SLPT with zero leaked frames
+    core0.iommu.resetEmpty()
+    core0.iommu.kind = iommu.IOMMU_VTD
+    core0.iommu.aw = 2
+    let slptRoot = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2609 } }
+    if !core0.iommu.mapIdentityRange(mut &core0.pool, pm, slptRoot, ac.rmrrBase[0], ac.rmrrLimit[0]) { return 2610 }
+    let mask: u64 = 0x000f_ffff_ffff_f000
+    let sPml4 = pm.sliceMut[u64](slptRoot, 512)
+    let sPdpt = pm.sliceMut[u64](sPml4[0] & mask, 512)
+    let sPd   = pm.sliceMut[u64](sPdpt[0] & mask, 512)
+    let sPt   = pm.sliceMut[u64](sPd[0] & mask, 512)
+    if (sPt[0xa0] & mask) != 0x000a_0000 || (sPt[0xa0] & 3) != 3 { return 2611 }
+    if (sPt[0xa1] & mask) != 0x000a_1000 || (sPt[0xa1] & 3) != 3 { return 2612 }
+    core0.iommu.freeSlptTables(mut &core0.pool, pm, slptRoot)
+    core0.iommu.resetEmpty()
+    if core0.pool.livePages() != baseLive { return 2613 }
+
+    // 3. IVRS with IVHD(0x10, 24B @48) + IVMD All(0x20, 32B @72) + IVMD Range(0x22, 32B @104) = 136B
+    var ivrs: [136]byte = [0; 136]
+    copyLit(mut &ivrs, 0, "IVRS")
+    ring.putU32LE(mut &ivrs, 4, 136)
+    ivrs[8] = 2
+    ivrs[48] = 0x10; ring.putU16LE(mut &ivrs, 50, 24); ring.putU64LE(mut &ivrs, 56, 0xfeb8_0000)
+    // IVMD type 0x20 @ 72 (length=32)
+    ivrs[72] = 0x20; ring.putU16LE(mut &ivrs, 74, 32)
+    ring.putU64LE(mut &ivrs, 88, 0x000b_0000); ring.putU64LE(mut &ivrs, 96, 8192)
+    // IVMD type 0x22 @ 104 (length=32, devId=0x0200, end=0x0207)
+    ivrs[104] = 0x22; ring.putU16LE(mut &ivrs, 106, 32)
+    ring.putU16LE(mut &ivrs, 108, 0x0200); ring.putU16LE(mut &ivrs, 110, 0x0207)
+    ring.putU64LE(mut &ivrs, 120, 0x000c_0000); ring.putU64LE(mut &ivrs, 128, 4096)
+    var isum: u32 = 0
+    for i in 0..136 { isum = isum +% u32(ivrs[i]) }
+    ivrs[9] = byte((256 - (isum & 0xff)) & 0xff)
+
+    ac = acpi.AcpiInfo.empty()
+    acpi.parseIvrs(mut &ac, &ivrs)
+    if !ac.ivrsFound || ac.ivhdCount != 1 || ac.rmrrCount != 2 { return 2606 }
+    if ac.rmrrScope[0] != 0 || ac.rmrrBase[0] != 0x000b_0000 || ac.rmrrLimit[0] != 0x000b_1fff { return 2607 }
+    if ac.rmrrScope[1] != 2 || ac.rmrrBdfStart[1] != 0x0200 || ac.rmrrBdfEnd[1] != 0x0207 { return 2608 }
+
+    // 4. u32 x2APIC IDs > 255
+    let oldA0 = core0.apicIds[0]
+    let oldA1 = core0.apicIds[1]
+    let oldCons = rTest.consumerApicId
+    core0.apicIds[0] = 0x0123
+    core0.apicIds[1] = 0x1042
+    rTest.consumerApicId = 0x8000_0000 | core0.apicIds[1]
+    let apicOk = core0.apicIds[0] == 0x0123 && core0.apicIds[1] == 0x1042 &&
+                 (rTest.consumerApicId & 0x7fff_ffff) == 0x1042
+    core0.apicIds[0] = oldA0
+    core0.apicIds[1] = oldA1
+    rTest.consumerApicId = oldCons
+    if !apicOk { return 2614 }
     return 0
 }
 """
@@ -2596,6 +2696,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 25 (P6 PTE_DEMAND) failed rc=%d\\n", rc); return 1; }
     printf("PASS P6 Host: PTE_DEMAND alloc/fault/copyFromUser/copyToUser/clone/unmap/free (0 leaked frames)\\n");
+
+    /* ---- Step 26: BM1 Host Multi-DRHD, DMAR RMRR, IVRS IVMD, 1:1 mapIdentityRange & u32 x2APIC > 255 ---- */
+    rc = bspMain(26, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 26 (BM1 Multi-DRHD/RMRR/IVMD/x2APIC) failed rc=%d\\n", rc); return 1; }
+    printf("PASS BM1 Host: Multi-DRHD scope, DMAR RMRR + IVRS IVMD, 1:1 mapIdentityRange (0 leaked frames) & u32 x2APIC > 255\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

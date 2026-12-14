@@ -4,6 +4,9 @@ import "./pmm"
 import "./vm"
 import "./ring"
 
+pub const MAX_IOMMU_UNITS: int = 8
+pub const MAX_RMRR_RANGES: int = 16
+
 pub type AcpiInfo = value record {
     pub rsdpPhys: u64
     pub madtFound: bool
@@ -18,13 +21,25 @@ pub type AcpiInfo = value record {
     pub drhdCount: byte
     pub ivrsFound: bool
     pub ivhdCount: byte
-    pub pad0: [3]byte
+    pub rmrrCount: byte
+    pub pad0: [2]byte
     pub lapicPhys: u64
     pub ioapicPhys: u64
     pub ecamPhysBase: u64
     pub ecamReads: u64
-    pub drhdPhys: [4]u64
-    pub ivhdPhys: [2]u64
+    pub drhdPhys: [8]u64
+    pub drhdSeg: [8]u16
+    pub drhdFlags: [8]byte
+    pub drhdStartBus: [8]byte
+    pub drhdEndBus: [8]byte
+    pub ivhdPhys: [8]u64
+    pub ivhdSeg: [8]u16
+    pub rmrrBase: [16]u64
+    pub rmrrLimit: [16]u64
+    pub rmrrSeg: [16]u16
+    pub rmrrBdfStart: [16]u16
+    pub rmrrBdfEnd: [16]u16
+    pub rmrrScope: [16]byte
     pub pmTimerPort: u32
     pub pm1aCntPort: u32
     pub pm1aEvtPort: u32
@@ -55,13 +70,25 @@ pub fn (AcpiInfo) empty(): AcpiInfo {
         drhdCount: 0,
         ivrsFound: false,
         ivhdCount: 0,
-        pad0: [0; 3],
+        rmrrCount: 0,
+        pad0: [0; 2],
         lapicPhys: 0,
         ioapicPhys: 0,
         ecamPhysBase: 0,
         ecamReads: 0,
-        drhdPhys: [0; 4],
-        ivhdPhys: [0; 2],
+        drhdPhys: [0; 8],
+        drhdSeg: [0; 8],
+        drhdFlags: [0; 8],
+        drhdStartBus: [0; 8],
+        drhdEndBus: [0; 8],
+        ivhdPhys: [0; 8],
+        ivhdSeg: [0; 8],
+        rmrrBase: [0; 16],
+        rmrrLimit: [0; 16],
+        rmrrSeg: [0; 16],
+        rmrrBdfStart: [0; 16],
+        rmrrBdfEnd: [0; 16],
+        rmrrScope: [0; 16],
         pmTimerPort: 0,
         pm1aCntPort: 0,
         pm1aEvtPort: 0,
@@ -177,11 +204,13 @@ fn parseMcfg(
         let seg  = ring.getU16LE(tbl, off + 8)
         let sbus = tbl[off + 10]
         let ebus = tbl[off + 11]
-        if seg == 0 && base != 0 && sbus == 0 {
+        if seg == 0 && base != 0 && ebus >= sbus {
             ac.ecamPhysBase = base
             ac.ecamStartBus = sbus
             ac.ecamEndBus   = ebus
-            match vm.mapKernelMmioRange(pool, pm, kernelCr3, base, 0x10_0000) {
+            let mapPhys  = base + u64(sbus) * 0x10_0000
+            let mapBytes = (u64(ebus) - u64(sbus) + 1) * 0x10_0000
+            match vm.mapKernelMmioRange(pool, pm, kernelCr3, mapPhys, mapBytes) {
                 Ok(_)  { ac.ecamMapped = true }
                 Err(_) { ac.ecamMapped = false }
             }
@@ -191,7 +220,29 @@ fn parseMcfg(
     }
 }
 
-fn parseDmar(ac: mut &AcpiInfo, tbl: &[byte]) {
+fn addRmrrRange(
+    ac: mut &AcpiInfo,
+    seg: u16,
+    baseAddr: u64,
+    limitAddr: u64,
+    bdfStart: u16,
+    bdfEnd: u16,
+    scope: byte
+) {
+    if limitAddr < baseAddr || int(ac.rmrrCount) >= MAX_RMRR_RANGES {
+        return
+    }
+    let idx = int(ac.rmrrCount)
+    ac.rmrrBase[idx]     = baseAddr & pmm.PAGE_MASK
+    ac.rmrrLimit[idx]    = limitAddr | 0x0fff
+    ac.rmrrSeg[idx]      = seg
+    ac.rmrrBdfStart[idx] = bdfStart
+    ac.rmrrBdfEnd[idx]   = bdfEnd
+    ac.rmrrScope[idx]    = scope
+    ac.rmrrCount += 1
+}
+
+pub fn parseDmar(ac: mut &AcpiInfo, tbl: &[byte]) {
     if len(tbl) < 48 {
         return
     }
@@ -205,10 +256,62 @@ fn parseDmar(ac: mut &AcpiInfo, tbl: &[byte]) {
             break
         }
         if stype == 0 && slen >= 16 {
+            let flags   = tbl[off + 4]
+            let seg     = ring.getU16LE(tbl, off + 6)
             let regBase = ring.getU64LE(tbl, off + 8)
-            if regBase != 0 && int(ac.drhdCount) < 4 {
-                ac.drhdPhys[int(ac.drhdCount)] = regBase
-                ac.drhdCount += 1
+            if regBase != 0 && int(ac.drhdCount) < MAX_IOMMU_UNITS {
+                var dupDrhd = false
+                for j in 0..int(ac.drhdCount) {
+                    if ac.drhdPhys[j] == regBase { dupDrhd = true; break }
+                }
+                if !dupDrhd {
+                    let idx = int(ac.drhdCount)
+                    ac.drhdPhys[idx]  = regBase
+                    ac.drhdSeg[idx]   = seg
+                    ac.drhdFlags[idx] = flags
+                    if (flags & 1) != 0 {
+                        ac.drhdStartBus[idx] = 0
+                        ac.drhdEndBus[idx]   = 255
+                    } else {
+                        var minB: byte = 255
+                        var maxB: byte = 0
+                        var dsOff = off + 16
+                        while dsOff + 6 <= off + slen {
+                            let dsType = tbl[dsOff]
+                            let dsLen  = int(tbl[dsOff + 1])
+                            if dsLen < 6 || dsOff + dsLen > off + slen { break }
+                            let sbus = tbl[dsOff + 5]
+                            if sbus < minB { minB = sbus }
+                            if dsType == 2 && sbus > maxB { maxB = 255 }
+                            else if sbus > maxB { maxB = sbus }
+                            dsOff += dsLen
+                        }
+                        if minB > maxB { minB = 0; maxB = 255 }
+                        ac.drhdStartBus[idx] = minB
+                        ac.drhdEndBus[idx]   = maxB
+                    }
+                    ac.drhdCount += 1
+                }
+            }
+        } else if stype == 1 && slen >= 24 {
+            let seg       = ring.getU16LE(tbl, off + 6)
+            let baseAddr  = ring.getU64LE(tbl, off + 8)
+            let limitAddr = ring.getU64LE(tbl, off + 16)
+            var dsOff = off + 24
+            var hadScope = false
+            while dsOff + 8 <= off + slen {
+                let dsLen = int(tbl[dsOff + 1])
+                if dsLen < 8 || dsOff + dsLen > off + slen { break }
+                let sbus = tbl[dsOff + 5]
+                let dev  = tbl[dsOff + 6] & 0x1f
+                let func = tbl[dsOff + 7] & 0x07
+                let bdf  = (u16(sbus) << 8) | (u16(dev) << 3) | u16(func)
+                addRmrrRange(ac, seg, baseAddr, limitAddr, bdf, bdf, 1)
+                hadScope = true
+                dsOff += dsLen
+            }
+            if !hadScope {
+                addRmrrRange(ac, seg, baseAddr, limitAddr, 0, 0xffff, 0)
             }
         }
         off += slen
@@ -229,13 +332,48 @@ pub fn parseIvrs(ac: mut &AcpiInfo, tbl: &[byte]) {
         }
         if (btype == 0x10 || btype == 0x11 || btype == 0x40) && blen >= 24 {
             let mmioBase = ring.getU64LE(tbl, off + 8)
-            if mmioBase != 0 && int(ac.ivhdCount) < 2 {
-                ac.ivhdPhys[int(ac.ivhdCount)] = mmioBase
-                ac.ivhdCount += 1
+            let seg      = ring.getU16LE(tbl, off + 16)
+            if mmioBase != 0 && int(ac.ivhdCount) < MAX_IOMMU_UNITS {
+                var dupIvhd = false
+                for j in 0..int(ac.ivhdCount) {
+                    if ac.ivhdPhys[j] == mmioBase { dupIvhd = true; break }
+                }
+                if !dupIvhd {
+                    let idx = int(ac.ivhdCount)
+                    ac.ivhdPhys[idx] = mmioBase
+                    ac.ivhdSeg[idx]  = seg
+                    ac.ivhdCount += 1
+                }
+            }
+        } else if (btype == 0x20 || btype == 0x21 || btype == 0x22) && blen >= 32 {
+            let devId  = ring.getU16LE(tbl, off + 4)
+            let auxEnd = ring.getU16LE(tbl, off + 6)
+            let startA = ring.getU64LE(tbl, off + 16)
+            let lenA   = ring.getU64LE(tbl, off + 24)
+            if lenA > 0 {
+                let limitA = startA + lenA - 1
+                let scope: byte = if btype == 0x20 { 0 } else if btype == 0x21 { 1 } else { 2 }
+                let endId = if btype == 0x22 { auxEnd } else { devId }
+                addRmrrRange(ac, 0, startA, limitA, devId, endId, scope)
             }
         }
         off += blen
     }
+}
+
+pub fn (ac: &AcpiInfo) findDrhdForBdf(seg: u16, bus: byte): int {
+    for i in 0..int(ac.drhdCount) {
+        if ac.drhdSeg[i] == seg && (ac.drhdFlags[i] & 1) == 0 &&
+           bus >= ac.drhdStartBus[i] && bus <= ac.drhdEndBus[i] {
+            return i
+        }
+    }
+    for i in 0..int(ac.drhdCount) {
+        if ac.drhdSeg[i] == seg && (ac.drhdFlags[i] & 1) != 0 {
+            return i
+        }
+    }
+    return if ac.drhdCount > 0 { 0 } else { -1 }
 }
 
 fn readAmlInt(buf: &[byte], pos: mut &int, outVal: mut &byte): bool {
@@ -444,17 +582,17 @@ pub fn (ac: mut &AcpiInfo) initOnBsp(
 }
 
 pub fn pciCfgRead32(ac: mut &AcpiInfo, hhdmBase: u64, bus: byte, slot: byte, func: byte, reg: u16): u32 {
-    if ac.ecamMapped && bus == 0 {
+    if ac.ecamMapped && bus >= ac.ecamStartBus && bus <= ac.ecamEndBus {
         ac.ecamReads += 1
-        let off = (u64(slot & 0x1f) << 15) | (u64(func & 0x07) << 12) | u64(reg & 0x0ffc)
+        let off = (u64(bus) << 20) | (u64(slot & 0x1f) << 15) | (u64(func & 0x07) << 12) | u64(reg & 0x0ffc)
         return arch.mmioRead32(hhdmBase + ac.ecamPhysBase + off)
     }
     return arch.pciRead32(bus, slot, func, byte(reg & 0xfc))
 }
 
 pub fn pciCfgWrite32(ac: &AcpiInfo, hhdmBase: u64, bus: byte, slot: byte, func: byte, reg: u16, val: u32) {
-    if ac.ecamMapped && bus == 0 {
-        let off = (u64(slot & 0x1f) << 15) | (u64(func & 0x07) << 12) | u64(reg & 0x0ffc)
+    if ac.ecamMapped && bus >= ac.ecamStartBus && bus <= ac.ecamEndBus {
+        let off = (u64(bus) << 20) | (u64(slot & 0x1f) << 15) | (u64(func & 0x07) << 12) | u64(reg & 0x0ffc)
         arch.mmioWrite32(hhdmBase + ac.ecamPhysBase + off, val)
         return
     }
@@ -471,6 +609,46 @@ pub fn pciCfgRead8(ac: mut &AcpiInfo, hhdmBase: u64, bus: byte, slot: byte, func
     let word  = pciCfgRead32(ac, hhdmBase, bus, slot, func, reg & 0x0ffc)
     let shift = int(reg & 3) * 8
     return byte((word >> shift) & 0xff)
+}
+
+pub fn discoverActivePciBuses(ac: mut &AcpiInfo, hhdmBase: u64, busMask: mut &[byte]) {
+    for i in 0..len(busMask) { busMask[i] = 0 }
+    busMask[0] = 1
+    let maxBus = if ac.ecamMapped { int(ac.ecamEndBus) } else { 255 }
+    if ac.ecamMapped {
+        for b in int(ac.ecamStartBus)..(maxBus + 1) {
+            if b == 0 { continue }
+            let id0 = pciCfgRead32(ac, hhdmBase, byte(b), 0, 0, 0x00)
+            if (id0 & 0xffff) != 0xffff {
+                busMask[b >> 3] |= (byte(1) << (b & 7))
+            }
+        }
+    }
+    for bus in 0..(maxBus + 1) {
+        if (busMask[bus >> 3] & (byte(1) << (bus & 7))) == 0 { continue }
+        for slot in 0..32 {
+            let id0 = pciCfgRead32(ac, hhdmBase, byte(bus), byte(slot), 0, 0x00)
+            if (id0 & 0xffff) == 0xffff { continue }
+            let hdr0 = pciCfgRead8(ac, hhdmBase, byte(bus), byte(slot), 0, 0x0e)
+            let maxFunc = if (hdr0 & 0x80) != 0 { 8 } else { 1 }
+            for func in 0..maxFunc {
+                let id = if func == 0 { id0 } else { pciCfgRead32(ac, hhdmBase, byte(bus), byte(slot), byte(func), 0x00) }
+                if (id & 0xffff) == 0xffff { continue }
+                let hdr = pciCfgRead8(ac, hhdmBase, byte(bus), byte(slot), byte(func), 0x0e) & 0x7f
+                if hdr == 1 {
+                    let breg = pciCfgRead32(ac, hhdmBase, byte(bus), byte(slot), byte(func), 0x18)
+                    let secB = int((breg >> 8) & 0xff)
+                    let subB = int((breg >> 16) & 0xff)
+                    if secB > bus && subB >= secB {
+                        let lim = if subB > maxBus { maxBus } else { subB }
+                        for nb in secB..(lim + 1) {
+                            busMask[nb >> 3] |= (byte(1) << (nb & 7))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn appendStr(buf: mut &[byte], pos: int, s: &str): int {

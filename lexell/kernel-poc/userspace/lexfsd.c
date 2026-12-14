@@ -2817,13 +2817,22 @@ static int mount_filesystem(const char *dev_path) {
 }
 
 int main(int argc, char **argv) {
-    const char *dev = "/dev/vda";
+    const char *dev = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--cache-mb") == 0 && (i + 1) < argc) {
             int mb = atoi(argv[++i]);
             if (mb >= 1 && mb <= 64) g_cache_mb_cfg = (uint32_t)mb;
         } else if (argv[i][0] != '-') {
             dev = argv[i];
+        }
+    }
+    if (!dev) {
+        int probe = open("/dev/vda", O_RDWR);
+        if (probe >= 0) {
+            close(probe);
+            dev = "/dev/vda";
+        } else {
+            dev = "/dev/nvme0n1";
         }
     }
     if (mount_filesystem(dev) != 0) {

@@ -8,11 +8,13 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SYS_LEXELL_SETUP_RINGS      450L
@@ -21,6 +23,7 @@
 #define SYS_LEXELL_VFIO_BIND_IRQ    461L
 #define SYS_LEXELL_VFIO_RELEASE     462L
 #define SYS_LEXELL_VFIO_POLL_FAULTS 463L
+#define SYS_LEXELL_NETDEV_ATTACH    475L
 
 #define LXL_CQE_F_IRQ               (1U << 0)
 #define CQ_RING_MASK                255U
@@ -571,13 +574,152 @@ static void run_udp_echo(const struct VfioDeviceInfo *info, struct RingCtrlPage 
     }
 }
 
+struct LexNetBridgeCtrl {
+    volatile uint32_t txHead;
+    volatile uint32_t txTail;
+    volatile uint32_t rxHead;
+    volatile uint32_t rxTail;
+    uint32_t ringSlots;
+    uint32_t slotStride;
+    uint32_t mtu;
+    uint32_t flags;
+    uint8_t  mac[6];
+    uint16_t padM;
+    uint64_t txPackets;
+    uint64_t rxPackets;
+};
+
+struct LexNetdevAttach {
+    uint64_t ctrl_va;
+    uint64_t tx_ring_va;
+    uint64_t rx_ring_va;
+    uint32_t ring_slots;
+    uint32_t mtu;
+    uint8_t  mac[6];
+    uint16_t flags;
+};
+
+static volatile sig_atomic_t g_bridge_stop = 0;
+static void bridge_sig_handler(int sig) { (void)sig; g_bridge_stop = 1; }
+
+static int run_bridge_loop(const struct VfioDeviceInfo *info, struct RingCtrlPage *ctrl,
+                           struct CqEntry *cq, const uint8_t mac[6],
+                           uint32_t *rx_idx, uint32_t *tx_idx, uint64_t *irq_seen_out,
+                           int ready_fd) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = bridge_sig_handler;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    uint64_t ctrl_va = info->dma_va + 0x8000ULL;
+    uint64_t tx_va   = info->dma_va + 0x9000ULL;
+    uint64_t rx_va   = info->dma_va + 0xB000ULL;
+    struct LexNetBridgeCtrl *bctrl = (struct LexNetBridgeCtrl *)(uintptr_t)ctrl_va;
+    memset(bctrl, 0, 4096);
+
+    struct LexNetdevAttach att;
+    memset(&att, 0, sizeof(att));
+    att.ctrl_va    = ctrl_va;
+    att.tx_ring_va = tx_va;
+    att.rx_ring_va = rx_va;
+    att.ring_slots = 4U;
+    att.mtu        = 1500U;
+    memcpy(att.mac, mac, 6);
+    att.flags      = 0U;
+
+    if (syscall(SYS_LEXELL_NETDEV_ATTACH, (long)&att) != 0) {
+        printf("[e1000e_drv] FAIL: SYS_LEXELL_NETDEV_ATTACH errno=%d\n", errno);
+        return 1;
+    }
+    printf("[e1000e_drv] BRIDGE_ATTACHED mac=%02x:%02x:%02x:%02x:%02x:%02x bdf=%02x:%02x.%x\n",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+           (info->bdf >> 8) & 0xffU, (info->bdf >> 3) & 0x1fU, info->bdf & 0x07U);
+    if (ready_fd >= 0) {
+        (void)write(ready_fd, "READY\n", 6);
+        close(ready_fd);
+    }
+
+    volatile struct e1000_rx_desc *rx = (volatile struct e1000_rx_desc *)(uintptr_t)(info->dma_va + 0x0000ULL);
+    uint32_t idle_spins = 0;
+    struct LexNetdevAttach kick_req;
+    memset(&kick_req, 0, sizeof(kick_req));
+    kick_req.flags = 2U;
+
+    while (!g_bridge_stop) {
+        int did_work = 0;
+        drain_cq_irqs(info, ctrl, cq, irq_seen_out);
+
+        int rx_pushed = 0;
+        while ((__atomic_load_n(&rx[*rx_idx].status, __ATOMIC_ACQUIRE) & RXD_STAT_DD) != 0) {
+            uint32_t rxH = __atomic_load_n(&bctrl->rxHead, __ATOMIC_ACQUIRE);
+            uint32_t rxT = bctrl->rxTail;
+            if ((rxT - rxH) >= 4U) break;
+
+            uint32_t off = 0x2000U + (*rx_idx & 3U) * 0x1000U;
+            const uint8_t *pkt = (const uint8_t *)(uintptr_t)(info->dma_va + off);
+            uint16_t plen = rx[*rx_idx].length;
+            if (plen >= 14U && plen <= 1514U) {
+                uint32_t slot = rxT & 3U;
+                uint64_t slot_va = rx_va + (uint64_t)slot * 2048ULL;
+                memcpy((void *)(uintptr_t)(slot_va + 16ULL), pkt, plen);
+                __atomic_store_n((uint32_t *)(uintptr_t)slot_va, (uint32_t)plen, __ATOMIC_RELEASE);
+                __atomic_store_n(&bctrl->rxTail, rxT + 1U, __ATOMIC_RELEASE);
+                rx_pushed++;
+            }
+            rx_refill_next(info, rx, rx_idx);
+            did_work = 1;
+        }
+        if (rx_pushed > 0) {
+            (void)syscall(SYS_LEXELL_NETDEV_ATTACH, (long)&kick_req);
+        }
+
+        for (;;) {
+            uint32_t txH = bctrl->txHead;
+            uint32_t txT = __atomic_load_n(&bctrl->txTail, __ATOMIC_ACQUIRE);
+            if (txH == txT) break;
+            uint32_t slot = txH & 3U;
+            uint64_t slot_va = tx_va + (uint64_t)slot * 2048ULL;
+            uint32_t plen = __atomic_load_n((uint32_t *)(uintptr_t)slot_va, __ATOMIC_ACQUIRE);
+            if (plen >= 14U && plen <= 1514U) {
+                e1000e_tx_frame(info, tx_idx, (const uint8_t *)(uintptr_t)(slot_va + 16ULL), (uint16_t)plen);
+            }
+            __atomic_store_n(&bctrl->txHead, txH + 1U, __ATOMIC_RELEASE);
+            did_work = 1;
+        }
+
+        if (!did_work) {
+            idle_spins++;
+            if (idle_spins >= 32U) {
+                struct timespec ts = { 0, 100000L };
+                nanosleep(&ts, NULL);
+                idle_spins = 0;
+            } else {
+                __builtin_ia32_pause();
+            }
+        } else {
+            idle_spins = 0;
+        }
+    }
+
+    att.flags = 1U;
+    (void)syscall(SYS_LEXELL_NETDEV_ATTACH, (long)&att);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    int bridge_mode = 0;
+    int ready_fd = -1;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--bridge") == 0) bridge_mode = 1;
+        else if (strcmp(argv[i], "--ready-fd") == 0 && (i + 1) < argc) ready_fd = atoi(argv[++i]);
+    }
     const char *bdf_arg = (argc >= 2) ? argv[1] : "auto";
     uint32_t target_core = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 0U;
-    uint16_t port        = (argc >= 4) ? (uint16_t)atoi(argv[3]) : 7788U;
-    uint32_t max_echoes  = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 2U;
-    int done_wr_fd       = (argc >= 6) ? atoi(argv[5]) : -1;
+    uint16_t port        = (!bridge_mode && argc >= 4) ? (uint16_t)atoi(argv[3]) : 7788U;
+    uint32_t max_echoes  = (!bridge_mode && argc >= 5) ? (uint32_t)atoi(argv[4]) : 2U;
+    int done_wr_fd       = (!bridge_mode && argc >= 6) ? atoi(argv[5]) : -1;
 
     uint32_t claim_bdf = 0;
     uint16_t e1k_sid   = 0;
@@ -613,6 +755,16 @@ int main(int argc, char **argv) {
 
     uint32_t rx_idx = 0, tx_idx = 0;
     uint64_t irq_seen = 0;
+    if (bridge_mode) {
+        int brc = run_bridge_loop(&info, ctrl, cq, mac, &rx_idx, &tx_idx, &irq_seen, ready_fd);
+        struct VfioFaultInfo fi;
+        memset(&fi, 0, sizeof(fi));
+        (void)syscall(SYS_LEXELL_VFIO_RELEASE, (long)info.handle, (long)&fi);
+        printf("[e1000e_drv] BRIDGE_EXIT irq_seen=%llu faults=%llu\n",
+               (unsigned long long)irq_seen, (unsigned long long)fi.fault_count);
+        return brc;
+    }
+
     struct dhcp_lease lease;
     if (dhcp_acquire(&info, ctrl, cq, mac, info.generation, &rx_idx, &tx_idx, &irq_seen, &lease) != 0) {
         printf("[e1000e_drv] FAIL: RFC 2131 DHCP failed\n");

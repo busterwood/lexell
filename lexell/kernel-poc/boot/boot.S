@@ -33,7 +33,7 @@
 .equ CL_TCBS_PHYS,           312
 .equ CL_SOCKETS_PHYS,        320
 .equ CL_VFS_NODES_PHYS,      328
-.equ CL_APIC_IDS,            38472
+.equ CL_APIC_IDS,            41296
 .equ TCB_SLAB_BYTES,         0x58000
 .equ SOCK_SLAB_BYTES,        0x10000
 .equ VFS_SLAB_BYTES,         0x10000
@@ -170,7 +170,7 @@ idt_table:
 
 .align 64
 boot_apic_ids:
-    .skip 64
+    .skip 256
 
 /* =========================================================================
  * 4. BOOT HELPERS & ENTRY POINTS
@@ -888,8 +888,8 @@ _start_bsp:
     jz .Ldone_smp_count
     mov edx, dword ptr [rax + 12]       /* bsp_lapic_id */
     mov byte ptr [rbx + 64], dl
-    mov byte ptr [rbx + 136], dl        /* BootInfo.apicIds[0] */
-    mov byte ptr [rip + boot_apic_ids], dl
+    mov dword ptr [rbx + 136], edx      /* BootInfo.apicIds[0] (u32) */
+    mov dword ptr [rip + boot_apic_ids], edx
     mov rcx, qword ptr [rax + 16]       /* cpu_count */
     cmp rcx, 2
     jl .Ldone_smp_count
@@ -904,10 +904,10 @@ _start_bsp:
     mov eax, dword ptr [r10 + 4]        /* lapic_id */
     cmp eax, edx
     je .Lnext_count_ap
-    mov byte ptr [r11 + r12], al        /* boot_apic_ids[k] */
-    cmp r12d, 16
+    mov dword ptr [r11 + r12 * 4], eax  /* boot_apic_ids[k] (u32) */
+    cmp r12d, 4
     jge .Lchk_ap1_id
-    mov byte ptr [rbx + r12 + 136], al  /* BootInfo.apicIds[k] (0..15) */
+    mov dword ptr [rbx + r12 * 4 + 136], eax  /* BootInfo.apicIds[k] (0..3, u32) */
 .Lchk_ap1_id:
     cmp r12d, 1
     jne .Lchk_ap2_id
@@ -1006,7 +1006,7 @@ _start_bsp:
 
     lea rsi, [rip + boot_apic_ids]
     lea rdi, [r14 + CL_APIC_IDS]
-    mov ecx, 8
+    mov ecx, 32
     rep movsq
 
     test r13, r13

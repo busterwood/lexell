@@ -1632,13 +1632,24 @@ fn handleSocketIoctl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, cm
     }
     if (core.tcbs()[idx].caps & tcb.CAP_NET_PRIV) == 0 { return ~u64(0) }
     if cmd == 0x8914 { return 0 }
-    if cmd == 0x8916 { core.net.guestIp = net.getU32BE(&buf, 20); return 0 }
+    if cmd == 0x8916 {
+        core.net.guestIp = net.getU32BE(&buf, 20)
+        if core.net.ready && core.net.guestIp != 0 {
+            core.net.sendGarp(pm, core.net.guestIp)
+        }
+        return 0
+    }
     if cmd == 0x891c { core.net.netmask = net.getU32BE(&buf, 20); return 0 }
     if cmd == 0x890b {
         let gw = net.getU32BE(&buf, 28)
         if gw != 0 && gw != core.net.gatewayIp {
             core.net.gatewayIp = gw; core.net.hasGatewayMac = false; core.net.sendArpRequest(pm, gw)
         }
+        return 0
+    }
+    if cmd == 0x89f0 {
+        let garpIp = net.getU32BE(&buf, 20)
+        core.net.sendGarp(pm, garpIp)
         return 0
     }
     return ~u64(24)
@@ -1659,13 +1670,19 @@ pub fn sysIoctl(
     let kind = fe.kind
     let cmd = req & 0xffff_ffff
     let cr3 = core.tcbs()[idx].regs.cr3
-    if kind == tcb.FD_BLKDEV || kind == tcb.FD_BLKDEV_B {
+    if kind == tcb.FD_BLKDEV || kind == tcb.FD_BLKDEV_B || kind == tcb.FD_NVME_DEV {
         if cmd == BLKGETSIZE64 {
             if arg == 0 {
                 return ~u64(13) // -EFAULT
             }
             var szBuf: [8]byte = [0; 8]
-            let bsz = if kind == tcb.FD_BLKDEV { blkdevBytes(core) } else { blkdevQueueBytes(&core.blkQueueB) }
+            let bsz = if kind == tcb.FD_BLKDEV {
+                blkdevBytes(core)
+            } else if kind == tcb.FD_BLKDEV_B {
+                blkdevQueueBytes(&core.blkQueueB)
+            } else {
+                core.nvme.numBlocks4k * 4096
+            }
             ring.putU64LE(mut &szBuf, 0, bsz)
             return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &szBuf) { 0 } else { ~u64(13) }
         }
@@ -2089,6 +2106,49 @@ pub fn readProcPci(
     return copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
 }
 
+fn readMonoNsForSettime(core: mut &tcb.CoreLocal): u64 {
+    if core.pvclockActive != 0 && core.pvclockVcpuVa != 0 {
+        var pvNs = arch.readPvclockNsTsc(core.pvclockVcpuVa, core.lastTsc)
+        if pvNs < core.fastClkLastNs { pvNs = core.fastClkLastNs } else { core.fastClkLastNs = pvNs }
+        if pvNs < core.lastPvclockNs { pvNs = core.lastPvclockNs } else { core.lastPvclockNs = pvNs }
+        return if pvNs >= core.pvclockBootNs { pvNs - core.pvclockBootNs } else { 0 }
+    }
+    if core.tscPerMs != 0 && core.lastTsc >= core.bootTsc {
+        let elapsedTsc = core.lastTsc - core.bootTsc
+        let ms = elapsedTsc / core.tscPerMs
+        return ms * 1_000_000 + ((elapsedTsc % core.tscPerMs) * 1_000_000) / core.tscPerMs
+    }
+    return core.syncTicksFromTsc() * 1_000_000
+}
+
+pub fn sysClockSettime(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    clkId: u64,
+    userVa: u64
+): u64 {
+    if clkId != 0 { return ~u64(21) }
+    if (core.tcbs()[idx].caps & tcb.CAP_NET_PRIV) == 0 || core.tcbs()[idx].uid != 0 {
+        return ~u64(0)
+    }
+    if userVa == 0 || userVa >= uaccess.USER_STACK_TOP { return ~u64(13) }
+    var buf: [16]byte = [0; 16]
+    if !uaccess.copyFromUser(pm, core.tcbs()[idx].regs.cr3, userVa, mut &buf) {
+        return ~u64(13)
+    }
+    let reqSec = ring.getU64LE(&buf, 0)
+    let reqNs  = ring.getU64LE(&buf, 8)
+    if (reqSec >> 63) != 0 || reqNs >= 1_000_000_000 { return ~u64(21) }
+    let monoNs = readMonoNsForSettime(core)
+    let targetNs = reqSec * 1_000_000_000 + reqNs
+    core.wallEpochOffsetNs  = int(targetNs) - int(monoNs)
+    core.wallSlewBaseMonoNs = monoNs
+    core.wallSlewPpm        = 0
+    core.wallClockSet       = 1
+    return 0
+}
+
 pub fn readProcFile(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -2144,7 +2204,7 @@ pub fn nvmeRwFromUser(
                 }
             }
             let blk = (startOff + done) / 4096
-            let qIdx = if core.nvme.ioQueues >= 2 { int(blk & 1) } else { 0 }
+            let qIdx = if core.nvme.ioQueues >= 2 { int(blk % u64(core.nvme.ioQueues)) } else { 0 }
             if !core.nvme.io4kOnQueue(pm, qIdx, isWrite, blk, physPage) {
                 if done > 0 { return done }
                 return ~u64(4) // -EIO
@@ -2166,7 +2226,7 @@ pub fn nvmeRwFromUser(
         while done < toDo {
             let curOff = startOff + done
             let blk = curOff / 4096
-            let qIdx = if core.nvme.ioQueues >= 2 { int(blk & 1) } else { 0 }
+            let qIdx = if core.nvme.ioQueues >= 2 { int(blk % u64(core.nvme.ioQueues)) } else { 0 }
             let blkOff = int(curOff & 0xfff)
             let availInBlk = 4096 - blkOff
             let step = if (toDo - done) < u64(availInBlk) { int(toDo - done) } else { availInBlk }
