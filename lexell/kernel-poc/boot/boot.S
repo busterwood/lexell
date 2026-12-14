@@ -727,7 +727,29 @@ _start_bsp:
 .Lcpuid_kvm:
     test dword ptr [r14 + 176], (1 << 31); jz .Lcpuid_ext
     mov eax, 0x40000000; xor ecx, ecx; cpuid
-    cmp eax, 0x40000010; jb .Lcpuid_ext; cmp eax, 0x40000100; ja .Lcpuid_ext
+    mov r8d, eax
+    cmp ebx, 0x4b4d564b; jne .Lhv_chk_vmware
+    cmp ecx, 0x564b4d56; jne .Lhv_chk_vmware
+    cmp edx, 0x0000004d; jne .Lhv_chk_vmware
+    mov byte ptr [r14 + 67], 1
+    jmp .Lhv_leaves
+.Lhv_chk_vmware:
+    cmp ebx, 0x61774d56; jne .Lhv_chk_hyperv
+    cmp ecx, 0x4d566572; jne .Lhv_chk_hyperv
+    cmp edx, 0x65726177; jne .Lhv_chk_hyperv
+    mov byte ptr [r14 + 67], 2
+    jmp .Lhv_leaves
+.Lhv_chk_hyperv:
+    cmp ebx, 0x7263694d; jne .Lhv_leaves
+    cmp ecx, 0x666f736f; jne .Lhv_leaves
+    cmp edx, 0x76482074; jne .Lhv_leaves
+    mov byte ptr [r14 + 67], 3
+.Lhv_leaves:
+    cmp r8d, 0x40000001; jb .Lcpuid_ext; cmp r8d, 0x40000100; ja .Lcpuid_ext
+    cmp byte ptr [r14 + 67], 1; jne .Lhv_tsc_freq
+    mov eax, 0x40000001; xor ecx, ecx; cpuid; mov dword ptr [r14 + 68], eax
+.Lhv_tsc_freq:
+    cmp r8d, 0x40000010; jb .Lcpuid_ext
     mov eax, 0x40000010; xor ecx, ecx; cpuid; mov dword ptr [r14 + 200], eax
 .Lcpuid_ext:
     mov eax, 0x80000000; xor ecx, ecx; cpuid; cmp eax, 0x80000008; jb .Lcpuid_done

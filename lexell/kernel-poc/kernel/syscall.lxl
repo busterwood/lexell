@@ -127,6 +127,7 @@ const SYS_FSTATFS: u64         = 138
 const SYS_PRCTL: u64           = 157
 const SYS_ARCH_PRCTL: u64      = 158
 const SYS_REBOOT: u64          = 169
+const SYS_SETHOSTNAME: u64     = 170
 const SYS_GETTID: u64          = 186
 const SYS_LEXELL_BLK_BATCH: u64 = 467
 
@@ -1309,11 +1310,33 @@ fn readTscSecAndNs(core: &tcb.CoreLocal, outSec: mut &u64, outNs: mut &u64) {
     }
 }
 
-fn copyTimeSpecToUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, userVa: u64, asNs: bool): u64 {
+fn copyTimeSpecToUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, userVa: u64, asNs: bool, clkId: u64): u64 {
     var buf: [16]byte = [0; 16]
     var sec: u64 = 0
     var ns: u64 = 0
-    readTscSecAndNs(core, mut &sec, mut &ns)
+    if core.pvclockActive != 0 && core.pvclockVcpuVa != 0 {
+        var pvNs = arch.readPvclockNs(core.pvclockVcpuVa)
+        if pvNs < core.lastPvclockNs { pvNs = core.lastPvclockNs } else { core.lastPvclockNs = pvNs }
+        if clkId == 0 && core.pvclockWallVa != 0 {
+            var wSec: u64 = 0
+            var wNs: u64 = 0
+            arch.readPvclockWall(core.pvclockWallVa, mut &wSec, mut &wNs)
+            if wSec != 0 {
+                let totNs = wNs + pvNs
+                sec = wSec + totNs / 1_000_000_000
+                ns = totNs % 1_000_000_000
+            } else {
+                sec = pvNs / 1_000_000_000
+                ns = pvNs % 1_000_000_000
+            }
+        } else {
+            let monoNs = if pvNs >= core.pvclockBootNs { pvNs - core.pvclockBootNs } else { 0 }
+            sec = monoNs / 1_000_000_000
+            ns = monoNs % 1_000_000_000
+        }
+    } else {
+        readTscSecAndNs(core, mut &sec, mut &ns)
+    }
     ring.putU64LE(mut &buf, 0, sec)
     ring.putU64LE(mut &buf, 8, if asNs { ns } else { ns / 1000 })
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, userVa, &buf) { 0 } else { ~u64(13) }
@@ -1735,7 +1758,7 @@ pub fn onSyscallTrap(
         SYS_GETTIMEOFDAY {
             let cr3 = core.tcbs[idx].regs.cr3
             if a1 != 0 {
-                let rc = copyTimeSpecToUser(core, pm, idx, a1, false)
+                let rc = copyTimeSpecToUser(core, pm, idx, a1, false, 0)
                 if rc != 0 { core.tcbs[idx].regs.rax = rc; proc.resumeActiveSlot(core, idx) }
             }
             if a2 != 0 {
@@ -1776,7 +1799,13 @@ pub fn onSyscallTrap(
         SYS_UNAME {
             var uts: [390]byte = [0; 390]
             uaccess.writeStrField(mut &uts, 0,   "LexellKernel")
-            uaccess.writeStrField(mut &uts, 65,  "lexell-2core")
+            if core.hostnameLen > 0 && int(core.hostnameLen) <= 64 {
+                let hlen = int(core.hostnameLen)
+                for hi in 0..hlen { uts[65 + hi] = core.hostname[hi] }
+                uts[65 + hlen] = 0
+            } else {
+                uaccess.writeStrField(mut &uts, 65,  "lexell-2core")
+            }
             uaccess.writeStrField(mut &uts, 130, sched.kernelVersionStr())
             uaccess.writeStrField(mut &uts, 195, "#1 SMP PREEMPT_NONE Lexell")
             uaccess.writeStrField(mut &uts, 260, "x86_64")
@@ -1927,13 +1956,14 @@ pub fn onSyscallTrap(
         SYS_PREAD64  { sched.submitPosixBlkIo(core, txPeer, rxPeer, pm, idx, false, a1, a2, a3, a4) }
         SYS_PWRITE64 { sched.submitPosixBlkIo(core, txPeer, rxPeer, pm, idx, true, a1, a2, a3, a4) }
         SYS_CLOCK_GETTIME {
-            core.tcbs[idx].regs.rax = copyTimeSpecToUser(core, pm, idx, a2, true)
+            core.tcbs[idx].regs.rax = copyTimeSpecToUser(core, pm, idx, a2, true, a1)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_CLOCK_GETRES {
             if a2 != 0 {
                 var tsBuf: [16]byte = [0; 16]
-                ring.putU64LE(mut &tsBuf, 0, 0); ring.putU64LE(mut &tsBuf, 8, 1_000_000)
+                let resNs: u64 = if core.pvclockActive != 0 { 1 } else { 1_000_000 }
+                ring.putU64LE(mut &tsBuf, 0, 0); ring.putU64LE(mut &tsBuf, 8, resNs)
                 if !uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, a2, &tsBuf) {
                     core.tcbs[idx].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx)
                 }
@@ -2098,6 +2128,22 @@ pub fn onSyscallTrap(
         SYS_RECVMSG     { sched.finishSyscallOption(core, txPeer, rxPeer, idx, syscall_net.sysRecvMsg(core, pm, idx, a1, a2, a3)) }
         SYS_TKILL       { core.tcbs[idx].regs.rax = signals.sysTkill(core, a1, a2, false, 0); proc.resumeActiveSlot(core, idx) }
         SYS_TGKILL      { core.tcbs[idx].regs.rax = signals.sysTkill(core, a2, a3, true, a1); proc.resumeActiveSlot(core, idx) }
+        SYS_SETHOSTNAME {
+            if a2 > 64 {
+                core.tcbs[idx].regs.rax = ~u64(21) // -EINVAL
+            } else if a2 > 0 && a1 == 0 {
+                core.tcbs[idx].regs.rax = ~u64(13) // -EFAULT
+            } else {
+                let hlen = int(a2)
+                if hlen > 0 && !uaccess.copyFromUser(pm, core.tcbs[idx].regs.cr3, a1, mut &core.hostname[0..hlen]) {
+                    core.tcbs[idx].regs.rax = ~u64(13)
+                } else {
+                    core.hostnameLen = byte(hlen)
+                    core.tcbs[idx].regs.rax = 0
+                }
+            }
+            proc.resumeActiveSlot(core, idx)
+        }
         SYS_REBOOT {
             if (core.tcbs[idx].caps & tcb.CAP_SYS_MOUNT) == 0 {
                 core.tcbs[idx].regs.rax = ~u64(0) // -EPERM

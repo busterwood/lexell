@@ -26,6 +26,8 @@ const VRING_DESC_F_WRITE: u16 = 2
 const VIRTIO_NET_F_CSUM_BIT: u32      = 1 << 0
 const VIRTIO_NET_F_MAC_BIT: u32       = 1 << 5
 const VIRTIO_NET_F_HOST_TSO4_BIT: u32 = 1 << 11
+const VIRTIO_NET_F_CTRL_VQ_BIT: u32   = 1 << 17
+const VIRTIO_NET_F_MQ_BIT: u32        = 1 << 22
 
 pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: byte = 1
 pub const VIRTIO_NET_HDR_GSO_NONE: byte     = 0
@@ -71,6 +73,7 @@ pub type CoreNetDev = value record {
     pub txCsumOffload: bool
     pub txTso4: bool
     pub pciDev: byte
+    pub mqPairs: byte
     pub mac: [6]byte
     pub rxPage0Phys: u64
     pub rxPage1Phys: u64
@@ -85,6 +88,19 @@ pub type CoreNetDev = value record {
     pub txAvailIdx: u16
     pub txLastUsedIdx: u16
     pub txIdx: u16
+    pub rx1Page0Phys: u64
+    pub rx1Page1Phys: u64
+    pub rx1BufsPhys: u64
+    pub rx1DoorbellVa: u64
+    pub rx1AvailIdx: u16
+    pub rx1LastUsedIdx: u16
+    pub tx1Page0Phys: u64
+    pub tx1Page1Phys: u64
+    pub tx1BufsPhys: u64
+    pub tx1DoorbellVa: u64
+    pub tx1AvailIdx: u16
+    pub tx1LastUsedIdx: u16
+    pub tx1Idx: u16
 }
 
 pub fn (CoreNetDev) empty(): CoreNetDev {
@@ -93,6 +109,7 @@ pub fn (CoreNetDev) empty(): CoreNetDev {
         txCsumOffload: false,
         txTso4: false,
         pciDev: 0xff,
+        mqPairs: 0,
         mac: [0; 6],
         rxPage0Phys: 0,
         rxPage1Phys: 0,
@@ -106,7 +123,20 @@ pub fn (CoreNetDev) empty(): CoreNetDev {
         txDoorbellVa: 0,
         txAvailIdx: 0,
         txLastUsedIdx: 0,
-        txIdx: 0
+        txIdx: 0,
+        rx1Page0Phys: 0,
+        rx1Page1Phys: 0,
+        rx1BufsPhys: 0,
+        rx1DoorbellVa: 0,
+        rx1AvailIdx: 0,
+        rx1LastUsedIdx: 0,
+        tx1Page0Phys: 0,
+        tx1Page1Phys: 0,
+        tx1BufsPhys: 0,
+        tx1DoorbellVa: 0,
+        tx1AvailIdx: 0,
+        tx1LastUsedIdx: 0,
+        tx1Idx: 0
     }
 }
 
@@ -122,13 +152,89 @@ fn readPciBar64(ac: mut &acpi.AcpiInfo, hhdmBase: u64, dev: byte, barIdx: byte):
     return addrLo
 }
 
+fn setupNetQueue(
+    commonVa: u64,
+    notifyPhys: u64,
+    notifyMult: u32,
+    hhdmBase: u64,
+    qIdx: u16,
+    reqSize: u16,
+    msixVec: u16,
+    p0Phys: u64,
+    p1Phys: u64
+): u64 {
+    arch.mmioWrite16(commonVa + 22, qIdx)
+    let qMax = arch.mmioRead16(commonVa + 24)
+    let qSize = if reqSize != 0 { reqSize } else if qMax == 0 { u16(16) } else if qMax > 64 { u16(64) } else { qMax }
+    arch.mmioWrite16(commonVa + 24, qSize)
+    arch.mmioWrite16(commonVa + 26, msixVec)
+    let notifyOff = arch.mmioRead16(commonVa + 30)
+    arch.mmioWrite64(commonVa + 32, p0Phys + OFF_DESC)
+    arch.mmioWrite64(commonVa + 40, p0Phys + OFF_AVAIL)
+    arch.mmioWrite64(commonVa + 48, p1Phys)
+    arch.mmioWrite16(commonVa + 28, 1)
+    return hhdmBase + notifyPhys + u64(notifyOff) * u64(notifyMult)
+}
+
+fn prepostRxQueue(pm: arch.PhysMapper, page0Phys: u64, bufsPhys: u64) {
+    let rxDescs = pm.sliceMut[VirtqDesc](page0Phys + OFF_DESC, RX_QUEUE_SIZE)
+    let rxAvail = pm.sliceMut[u16](page0Phys + OFF_AVAIL + 4, RX_QUEUE_SIZE)
+    for i in 0..RX_QUEUE_SIZE {
+        rxDescs[i] = VirtqDesc{
+            addr: bufsPhys + u64(i * RX_SLOT_BYTES),
+            len: u32(RX_SLOT_BYTES),
+            flags: VRING_DESC_F_WRITE,
+            next: 0
+        }
+        rxAvail[i] = u16(i)
+    }
+    let rxAvailHdr32 = pm.sliceMut[u32](page0Phys + OFF_AVAIL, 1)
+    arch.storeReleaseU32(mut &rxAvailHdr32[0], u32(RX_QUEUE_SIZE) << 16)
+}
+
+fn submitCtrlMqPairs(
+    pm: arch.PhysMapper,
+    ctrlP0: u64,
+    ctrlP1: u64,
+    ctrlDoorbellVa: u64,
+    ctrlQIdx: u16,
+    pairs: u16
+): bool {
+    let descs = pm.sliceMut[VirtqDesc](ctrlP0 + OFF_DESC, 4)
+    let data = pm.sliceMut[byte](ctrlP0 + 3072, 16)
+    data[0] = 4 // VIRTIO_NET_CTRL_MQ
+    data[1] = 0 // VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET
+    data[2] = byte(pairs & 0xff)
+    data[3] = byte((pairs >> 8) & 0xff)
+    data[4] = 0xff
+    descs[0] = VirtqDesc{addr: ctrlP0 + 3072, len: 2, flags: VRING_DESC_F_NEXT, next: 1}
+    descs[1] = VirtqDesc{addr: ctrlP0 + 3074, len: 2, flags: VRING_DESC_F_NEXT, next: 2}
+    descs[2] = VirtqDesc{addr: ctrlP0 + 3076, len: 1, flags: VRING_DESC_F_WRITE, next: 0}
+    let avail = pm.sliceMut[u16](ctrlP0 + OFF_AVAIL + 4, 4)
+    avail[0] = 0
+    let availHdr = pm.sliceMut[u32](ctrlP0 + OFF_AVAIL, 1)
+    arch.storeReleaseU32(mut &availHdr[0], 1 << 16)
+    arch.mmioWrite16(ctrlDoorbellVa, ctrlQIdx)
+
+    let usedHdr32 = pm.sliceMut[u32](ctrlP1, 1)
+    for _w in 0..10_000_000 {
+        if u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16) != 0 {
+            return data[4] == 0
+        }
+        arch.spinHint()
+    }
+    return false
+}
+
 pub fn initOnBsp(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     kernelCr3: u64,
     hhdmBase: u64,
     ac: mut &acpi.AcpiInfo,
-    bspApicId: byte
+    bspApicId: byte,
+    cpuCount: byte,
+    ap1ApicId: byte
 ): Result[CoreNetDev, &str] {
     var foundSlot: int = -1
     for slot in 0..32 {
@@ -193,7 +299,8 @@ pub fn initOnBsp(
         let _m3 = try vm.mapKernelMmioRange(pool, pm, kernelCr3, devCfgPhys, 4096)
     }
 
-    var rxMsixVec: u16 = 0xffff
+    var rxMsixVec: u16  = 0xffff
+    var rx1MsixVec: u16 = 0xffff
     if msixTablePhys != 0 {
         let _mMsix = try vm.mapKernelMmioRange(pool, pm, kernelCr3, msixTablePhys, 4096)
         let msixCtrl = acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, u16(msixCapOff))
@@ -202,6 +309,12 @@ pub fn initOnBsp(
         let entryIdx: u16 = if maxEntry >= 1 { 1 } else { 0 }
         arch.programMsixVector(hhdmBase, msixTablePhys, entryIdx, bspApicId, MSIX_NET_VECTOR)
         rxMsixVec = entryIdx
+        if maxEntry >= 2 && cpuCount >= 2 {
+            arch.programMsixVector(hhdmBase, msixTablePhys, 2, ap1ApicId, MSIX_NET_VECTOR)
+            rx1MsixVec = 2
+        } else {
+            rx1MsixVec = entryIdx
+        }
     }
 
     let commonVa = hhdmBase + commonPhys
@@ -212,12 +325,18 @@ pub fn initOnBsp(
     let devFeat0 = arch.mmioRead32(commonVa + 4)
     let hasCsum  = (devFeat0 & VIRTIO_NET_F_CSUM_BIT) != 0
     let hasTso4  = hasCsum && ((devFeat0 & VIRTIO_NET_F_HOST_TSO4_BIT) != 0)
+    let wantMq   = (cpuCount >= 2) && (devCfgPhys != 0) &&
+                   ((devFeat0 & VIRTIO_NET_F_CTRL_VQ_BIT) != 0) &&
+                   ((devFeat0 & VIRTIO_NET_F_MQ_BIT) != 0)
     var drvFeat0 = devFeat0 & VIRTIO_NET_F_MAC_BIT
     if hasCsum {
         drvFeat0 = drvFeat0 | VIRTIO_NET_F_CSUM_BIT
     }
     if hasTso4 {
         drvFeat0 = drvFeat0 | VIRTIO_NET_F_HOST_TSO4_BIT
+    }
+    if wantMq {
+        drvFeat0 = drvFeat0 | VIRTIO_NET_F_CTRL_VQ_BIT | VIRTIO_NET_F_MQ_BIT
     }
     arch.mmioWrite32(commonVa + 8, 0)
     arch.mmioWrite32(commonVa + 12, drvFeat0)
@@ -256,52 +375,65 @@ pub fn initOnBsp(
     let txPage1Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net txPage1") } }
     let txBufsPhys  = match pool.allocContiguousZeroed(pm, 16) { Some(p) { p } None { return Err("OOM net txBufs") } }
 
-    // Queue 0: RX (size 32, MSI-X vector 0x30 via rxMsixVec or polled 0xffff fallback)
+    // Queue 0 (RX0) and Queue 1 (TX0)
     arch.mmioWrite16(commonVa + 16, 0xffff)
-    arch.mmioWrite16(commonVa + 22, 0)
-    arch.mmioWrite16(commonVa + 24, u16(RX_QUEUE_SIZE))
-    arch.mmioWrite16(commonVa + 26, rxMsixVec)
-    let rxNotifyOff = arch.mmioRead16(commonVa + 30)
-    arch.mmioWrite64(commonVa + 32, rxPage0Phys + OFF_DESC)
-    arch.mmioWrite64(commonVa + 40, rxPage0Phys + OFF_AVAIL)
-    arch.mmioWrite64(commonVa + 48, rxPage1Phys)
-    arch.mmioWrite16(commonVa + 28, 1)
-    let rxDoorbellVa = hhdmBase + notifyPhys + u64(rxNotifyOff) * u64(notifyMult)
+    let rxDoorbellVa = setupNetQueue(commonVa, notifyPhys, notifyMult, hhdmBase, 0, u16(RX_QUEUE_SIZE), rxMsixVec, rxPage0Phys, rxPage1Phys)
+    let txDoorbellVa = setupNetQueue(commonVa, notifyPhys, notifyMult, hhdmBase, 1, u16(TX_QUEUE_SIZE), 0xffff, txPage0Phys, txPage1Phys)
+    prepostRxQueue(pm, rxPage0Phys, rxBufsPhys)
 
-    // Queue 1: TX (size 32, polled: msix_vector = 0xffff)
-    arch.mmioWrite16(commonVa + 22, 1)
-    arch.mmioWrite16(commonVa + 24, u16(TX_QUEUE_SIZE))
-    arch.mmioWrite16(commonVa + 26, 0xffff)
-    let txNotifyOff = arch.mmioRead16(commonVa + 30)
-    arch.mmioWrite64(commonVa + 32, txPage0Phys + OFF_DESC)
-    arch.mmioWrite64(commonVa + 40, txPage0Phys + OFF_AVAIL)
-    arch.mmioWrite64(commonVa + 48, txPage1Phys)
-    arch.mmioWrite16(commonVa + 28, 1)
-    let txDoorbellVa = hhdmBase + notifyPhys + u64(txNotifyOff) * u64(notifyMult)
+    var mqPairs: byte = 1
+    var rx1Page0Phys: u64 = 0
+    var rx1Page1Phys: u64 = 0
+    var rx1BufsPhys: u64  = 0
+    var rx1DoorbellVa: u64 = 0
+    var rx1AvailIdx: u16 = 0
+    var tx1Page0Phys: u64 = 0
+    var tx1Page1Phys: u64 = 0
+    var tx1BufsPhys: u64  = 0
+    var tx1DoorbellVa: u64 = 0
+    var ctrlP0: u64 = 0
+    var ctrlP1: u64 = 0
+    var ctrlQIdx: u16 = 0
+    var ctrlDoorbellVa: u64 = 0
 
-    // Pre-post all 32 RX descriptors
-    let rxDescs = pm.sliceMut[VirtqDesc](rxPage0Phys + OFF_DESC, RX_QUEUE_SIZE)
-    let rxAvail = pm.sliceMut[u16](rxPage0Phys + OFF_AVAIL + 4, RX_QUEUE_SIZE)
-    for i in 0..RX_QUEUE_SIZE {
-        rxDescs[i] = VirtqDesc{
-            addr: rxBufsPhys + u64(i * RX_SLOT_BYTES),
-            len: u32(RX_SLOT_BYTES),
-            flags: VRING_DESC_F_WRITE,
-            next: 0
-        }
-        rxAvail[i] = u16(i)
+    let maxPairs = if wantMq && devCfgPhys != 0 { arch.mmioRead16(hhdmBase + devCfgPhys + 8) } else { u16(1) }
+    let mqActive = wantMq && maxPairs >= 2 && cpuCount >= 2
+    if mqActive {
+        rx1Page0Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net rx1Page0") } }
+        rx1Page1Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net rx1Page1") } }
+        rx1BufsPhys  = match pool.allocContiguousZeroed(pm, 16) { Some(p) { p } None { return Err("OOM net rx1Bufs") } }
+        tx1Page0Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net tx1Page0") } }
+        tx1Page1Phys = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net tx1Page1") } }
+        tx1BufsPhys  = match pool.allocContiguousZeroed(pm, 16) { Some(p) { p } None { return Err("OOM net tx1Bufs") } }
+        ctrlP0       = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net ctrlP0") } }
+        ctrlP1       = match pool.allocZeroed(pm) { Some(p) { p } None { return Err("OOM net ctrlP1") } }
+
+        rx1DoorbellVa = setupNetQueue(commonVa, notifyPhys, notifyMult, hhdmBase, 2, u16(RX_QUEUE_SIZE), rx1MsixVec, rx1Page0Phys, rx1Page1Phys)
+        tx1DoorbellVa = setupNetQueue(commonVa, notifyPhys, notifyMult, hhdmBase, 3, u16(TX_QUEUE_SIZE), 0xffff, tx1Page0Phys, tx1Page1Phys)
+        prepostRxQueue(pm, rx1Page0Phys, rx1BufsPhys)
+        rx1AvailIdx = u16(RX_QUEUE_SIZE)
+
+        ctrlQIdx = maxPairs * 2
+        ctrlDoorbellVa = setupNetQueue(commonVa, notifyPhys, notifyMult, hhdmBase, ctrlQIdx, 0, 0xffff, ctrlP0, ctrlP1)
     }
-    let rxAvailHdr32 = pm.sliceMut[u32](rxPage0Phys + OFF_AVAIL, 1)
-    arch.storeReleaseU32(mut &rxAvailHdr32[0], u32(RX_QUEUE_SIZE) << 16)
 
     arch.mmioWrite8(commonVa + 20, statusFeat | STATUS_DRIVER_OK)
     arch.mmioWrite16(rxDoorbellVa, 0)
+    if mqActive {
+        arch.mmioWrite16(rx1DoorbellVa, 2)
+        let targetPairs: u16 = if u16(cpuCount) < maxPairs { u16(cpuCount) } else { maxPairs }
+        let setPairs: u16 = if targetPairs > 2 { 2 } else { targetPairs }
+        if submitCtrlMqPairs(pm, ctrlP0, ctrlP1, ctrlDoorbellVa, ctrlQIdx, setPairs) {
+            mqPairs = byte(setPairs)
+        }
+    }
 
     return Ok(CoreNetDev{
         ready: true,
         txCsumOffload: hasCsum,
         txTso4: hasTso4,
         pciDev: dev,
+        mqPairs: mqPairs,
         mac: mac,
         rxPage0Phys: rxPage0Phys,
         rxPage1Phys: rxPage1Phys,
@@ -315,30 +447,81 @@ pub fn initOnBsp(
         txDoorbellVa: txDoorbellVa,
         txAvailIdx: 0,
         txLastUsedIdx: 0,
-        txIdx: 0
+        txIdx: 0,
+        rx1Page0Phys: rx1Page0Phys,
+        rx1Page1Phys: rx1Page1Phys,
+        rx1BufsPhys: rx1BufsPhys,
+        rx1DoorbellVa: rx1DoorbellVa,
+        rx1AvailIdx: rx1AvailIdx,
+        rx1LastUsedIdx: 0,
+        tx1Page0Phys: tx1Page0Phys,
+        tx1Page1Phys: tx1Page1Phys,
+        tx1BufsPhys: tx1BufsPhys,
+        tx1DoorbellVa: tx1DoorbellVa,
+        tx1AvailIdx: 0,
+        tx1LastUsedIdx: 0,
+        tx1Idx: 0
     })
 }
 
-pub fn pollRx(net: mut &CoreNetDev, pm: arch.PhysMapper, outSlot: mut &int, outLen: mut &int): bool {
-    if !net.ready {
-        return false
-    }
-    let usedHdr32 = pm.sliceMut[u32](net.rxPage1Phys, 1)
+fn pollRxQueue(
+    pm: arch.PhysMapper,
+    rxPage1Phys: u64,
+    lastUsedIdx: mut &u16,
+    outSlot: mut &int,
+    outLen: mut &int
+): bool {
+    let usedHdr32 = pm.sliceMut[u32](rxPage1Phys, 1)
     let hdrWord   = arch.loadAcquireU32(&usedHdr32[0])
     let devUsed   = u16(hdrWord >> 16)
-    if net.rxLastUsedIdx == devUsed {
+    if lastUsedIdx == devUsed {
         return false
     }
-    let usedRing = pm.sliceMut[VirtqUsedElem](net.rxPage1Phys + 4, RX_QUEUE_SIZE)
-    let elem     = usedRing[int(net.rxLastUsedIdx) & RX_QUEUE_MASK]
-    net.rxLastUsedIdx = net.rxLastUsedIdx +% 1
+    let usedRing = pm.sliceMut[VirtqUsedElem](rxPage1Phys + 4, RX_QUEUE_SIZE)
+    let elem     = usedRing[int(lastUsedIdx) & RX_QUEUE_MASK]
+    lastUsedIdx  = lastUsedIdx +% 1
 
     let slot     = int(elem.id) & RX_QUEUE_MASK
     let rawLen   = int(elem.len)
-    let frameLen = if rawLen > VIRTIO_NET_HDR_SIZE { rawLen - VIRTIO_NET_HDR_SIZE } else { 0 }
-    outSlot = slot
-    outLen  = frameLen
+    outSlot      = slot
+    outLen       = if rawLen > VIRTIO_NET_HDR_SIZE { rawLen - VIRTIO_NET_HDR_SIZE } else { 0 }
     return true
+}
+
+fn repostRxQueue(
+    pm: arch.PhysMapper,
+    rxPage0Phys: u64,
+    rxBufsPhys: u64,
+    rxDoorbellVa: u64,
+    rxAvailIdx: mut &u16,
+    qIdx: u16,
+    slot: int
+) {
+    let s = slot & RX_QUEUE_MASK
+    let rxDescs = pm.sliceMut[VirtqDesc](rxPage0Phys + OFF_DESC, RX_QUEUE_SIZE)
+    rxDescs[s] = VirtqDesc{
+        addr: rxBufsPhys + u64(s * RX_SLOT_BYTES),
+        len: u32(RX_SLOT_BYTES),
+        flags: VRING_DESC_F_WRITE,
+        next: 0
+    }
+    let rxAvail = pm.sliceMut[u16](rxPage0Phys + OFF_AVAIL + 4, RX_QUEUE_SIZE)
+    rxAvail[int(rxAvailIdx) & RX_QUEUE_MASK] = u16(s)
+    rxAvailIdx = rxAvailIdx +% 1
+
+    let rxAvailHdr32 = pm.sliceMut[u32](rxPage0Phys + OFF_AVAIL, 1)
+    arch.storeReleaseU32(mut &rxAvailHdr32[0], u32(rxAvailIdx) << 16)
+    arch.mmioWrite16(rxDoorbellVa, qIdx)
+}
+
+pub fn pollRx(net: mut &CoreNetDev, pm: arch.PhysMapper, outSlot: mut &int, outLen: mut &int): bool {
+    if !net.ready { return false }
+    return pollRxQueue(pm, net.rxPage1Phys, mut &net.rxLastUsedIdx, outSlot, outLen)
+}
+
+pub fn pollRx1(net: mut &CoreNetDev, pm: arch.PhysMapper, outSlot: mut &int, outLen: mut &int): bool {
+    if !net.ready || net.mqPairs < 2 || net.rx1Page1Phys == 0 { return false }
+    return pollRxQueue(pm, net.rx1Page1Phys, mut &net.rx1LastUsedIdx, outSlot, outLen)
 }
 
 pub fn rxFrameSlicePhys(rxBufsPhys: u64, pm: arch.PhysMapper, slot: int, frameLen: int): &[byte] {
@@ -347,24 +530,13 @@ pub fn rxFrameSlicePhys(rxBufsPhys: u64, pm: arch.PhysMapper, slot: int, frameLe
 }
 
 pub fn repostRx(net: mut &CoreNetDev, pm: arch.PhysMapper, slot: int) {
-    if !net.ready {
-        return
-    }
-    let s = slot & RX_QUEUE_MASK
-    let rxDescs = pm.sliceMut[VirtqDesc](net.rxPage0Phys + OFF_DESC, RX_QUEUE_SIZE)
-    rxDescs[s] = VirtqDesc{
-        addr: net.rxBufsPhys + u64(s * RX_SLOT_BYTES),
-        len: u32(RX_SLOT_BYTES),
-        flags: VRING_DESC_F_WRITE,
-        next: 0
-    }
-    let rxAvail = pm.sliceMut[u16](net.rxPage0Phys + OFF_AVAIL + 4, RX_QUEUE_SIZE)
-    rxAvail[int(net.rxAvailIdx) & RX_QUEUE_MASK] = u16(s)
-    net.rxAvailIdx = net.rxAvailIdx +% 1
+    if !net.ready { return }
+    repostRxQueue(pm, net.rxPage0Phys, net.rxBufsPhys, net.rxDoorbellVa, mut &net.rxAvailIdx, 0, slot)
+}
 
-    let rxAvailHdr32 = pm.sliceMut[u32](net.rxPage0Phys + OFF_AVAIL, 1)
-    arch.storeReleaseU32(mut &rxAvailHdr32[0], u32(net.rxAvailIdx) << 16)
-    arch.mmioWrite16(net.rxDoorbellVa, 0)
+pub fn repostRx1(net: mut &CoreNetDev, pm: arch.PhysMapper, slot: int) {
+    if !net.ready || net.mqPairs < 2 { return }
+    repostRxQueue(pm, net.rx1Page0Phys, net.rx1BufsPhys, net.rx1DoorbellVa, mut &net.rx1AvailIdx, 2, slot)
 }
 
 pub fn (net: mut &CoreNetDev) reclaimTx(pm: arch.PhysMapper) {

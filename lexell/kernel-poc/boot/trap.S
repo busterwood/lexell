@@ -384,6 +384,8 @@ lxl_resume_tcb:
     je lxl_do_hotswap
     cmp rsi, 2
     je lxl_do_mwait_idle
+    cmp rsi, 3
+    je lxl_acpi_poweroff
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
 
     mov rax, qword ptr [rsi + REG_CR3]
@@ -619,6 +621,26 @@ lxl_do_hotswap:
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
     and rsp, -16
     jmp rcx
+
+.global lxl_acpi_poweroff
+.align 16
+lxl_acpi_poweroff:
+    cli
+    mov eax, edi
+    mov edx, edi
+    shr edx, 16
+    test dx, dx
+    jz .Lpo_qemu_fallback
+    out dx, ax
+.Lpo_qemu_fallback:
+    mov dx, 0x0604
+    mov ax, 0x2000
+    out dx, ax
+    mov dx, 0xb004
+    out dx, ax
+.Lpo_halt:
+    hlt
+    jmp .Lpo_halt
 
 .section .rodata
 .align 4

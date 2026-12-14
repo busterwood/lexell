@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import socket
 import struct
@@ -5413,6 +5414,230 @@ def test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir: Path, kbuild: Path) -> 
     )
 
 
+def test_gate44_cloud_guest_openstack(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 44] Booting Enterprise Cloud Guest (KVM pvclock, MQ virtio-net, virtio-rng, config-2, ACPI system_powerdown)...")
+    g44_dir = tmpdir / "gate44_cloud_guest"
+    iso_root = g44_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    test_elf = boot_dir / "cloud_guest_test.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "cloud_guest_test.c"),
+        "-o", str(test_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/cloud_guest_test.elf\n"
+        "    module_cmdline: cloud_guest_test\n"
+    )
+
+    ext4_img = g44_dir / "ext4_16m.img"
+    ext4_img.write_bytes(b"\0" * (16 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "cloudroot", str(ext4_img)])
+
+    cfg2_src = g44_dir / "config2_src"
+    cfg2_latest = cfg2_src / "openstack" / "latest"
+    cfg2_latest.mkdir(parents=True, exist_ok=True)
+    (cfg2_latest / "meta_data.json").write_text(
+        '{"uuid": "8f3b2c10-4a5b-6c7d-8e9f-001122334455", '
+        '"hostname": "lexell-cloud-node01", '
+        '"random_seed": "bGV4ZWxsLWNsb3VkLWVudHJvcHktc2VlZC02NC1ieXRlcw=="}\n'
+    )
+    (cfg2_latest / "network_data.json").write_text(
+        '{"networks": [{"type": "ipv4", "ip_address": "10.0.2.15", '
+        '"netmask": "255.255.255.0", "gateway": "10.0.2.2"}]}\n'
+    )
+    cfg2_iso = g44_dir / "config2.iso"
+    run_checked(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-V", "config-2", "-o", str(cfg2_iso), str(cfg2_src)])
+
+    iso_path = g44_dir / "gate44.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    vu_sock = g44_dir / "vhost_user_mq.sock"
+    vu_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    vu_srv.bind(str(vu_sock))
+    vu_srv.listen(1)
+    vu_stop = threading.Event()
+
+    def vhost_user_stub() -> None:
+        try:
+            vu_srv.settimeout(30.0)
+            conn, _ = vu_srv.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(0.5)
+            buf = bytearray()
+            while not vu_stop.is_set():
+                try:
+                    data, ancdata, _, _ = conn.recvmsg(4096, socket.CMSG_SPACE(64))
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                for _lvl, _type, cdata in ancdata:
+                    if _lvl == socket.SOL_SOCKET and _type == socket.SCM_RIGHTS:
+                        for fd in struct.unpack(f"<{len(cdata) // 4}i", cdata):
+                            os.close(fd)
+                if not data:
+                    break
+                buf.extend(data)
+                while len(buf) >= 12:
+                    req, flags, size = struct.unpack_from("<III", buf, 0)
+                    if len(buf) < 12 + size:
+                        break
+                    del buf[:12 + size]
+                    if req == 1:  # VHOST_USER_GET_FEATURES
+                        val = (1 << 30) | (1 << 22) | (1 << 17) | (1 << 11) | (1 << 5) | (1 << 0) | (1 << 32)
+                        conn.sendall(struct.pack("<IIIQ", req, 5, 8, val))
+                    elif req == 15:  # VHOST_USER_GET_PROTOCOL_FEATURES
+                        conn.sendall(struct.pack("<IIIQ", req, 5, 8, (1 << 0) | (1 << 3)))
+                    elif req == 17:  # VHOST_USER_GET_QUEUE_NUM
+                        conn.sendall(struct.pack("<IIIQ", req, 5, 8, 2))
+                    elif req == 11:  # VHOST_USER_GET_VRING_BASE
+                        conn.sendall(struct.pack("<IIIQ", req, 5, 8, 0))
+                    elif (flags & 8) != 0:  # VHOST_USER_NEED_REPLY
+                        conn.sendall(struct.pack("<IIIQ", req, 5, 8, 0))
+
+    vu_thr = threading.Thread(target=vhost_user_stub, daemon=True)
+    vu_thr.start()
+
+    mon_sock = g44_dir / "qmp_mon.sock"
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-object", "memory-backend-memfd,id=mem0,size=512M,share=on",
+        "-numa", "node,memdev=mem0",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", f"unix:{mon_sock},server,nowait",
+        "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+        "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+        "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+        "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+        "-chardev", f"socket,id=chr_mq,path={vu_sock}",
+        "-netdev", "vhost-user,id=n0,chardev=chr_mq,queues=2",
+        "-device", "virtio-net-pci,netdev=n0,mq=on,vectors=6,disable-legacy=on",
+        "-device", "virtio-rng-pci,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    log_chunks: list[str] = []
+    ready_seen = False
+    try:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            rlist, _, _ = select.select([proc.stdout], [], [], 0.2)
+            if rlist:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                line_s = line_b.decode("utf-8", errors="replace")
+                log_chunks.append(line_s)
+                if "CLOUD_GUEST_READY_FOR_POWERDOWN" in line_s:
+                    ready_seen = True
+                    break
+            elif proc.poll() is not None:
+                break
+
+        if not ready_seen:
+            raise RuntimeError(f"Gate 44 never reached CLOUD_GUEST_READY_FOR_POWERDOWN\n{''.join(log_chunks)}")
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as mon:
+            mon.settimeout(5.0)
+            mon.connect(str(mon_sock))
+            try:
+                mon.recv(1024)
+            except OSError:
+                pass
+            mon.sendall(b"system_powerdown\n")
+            time.sleep(0.1)
+
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            rest = proc.stdout.read().decode("utf-8", errors="replace")
+            if rest:
+                log_chunks.append(rest)
+            raise RuntimeError(f"Gate 44 timed out waiting for ACPI power-off:\n{''.join(log_chunks)}") from exc
+        rest = proc.stdout.read().decode("utf-8", errors="replace")
+        if rest:
+            log_chunks.append(rest)
+    finally:
+        vu_stop.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        try:
+            vu_srv.close()
+        except OSError:
+            pass
+        vu_thr.join(timeout=2.0)
+    elapsed_s = time.monotonic() - t0
+    log = "".join(log_chunks)
+
+    if rc != 0:
+        raise RuntimeError(f"Gate 44 expected clean ACPI power-off rc==0, got rc={rc}\n{log}")
+
+    for marker in (
+        "[core 0] virtio-blk-pci /dev/vdb online",
+        "[core 0] virtio-net-pci mq online (pairs=2, ctrl_vq=1)",
+        "[core 0] virtio-rng-pci online (seeded 64B)",
+        "CLOUD_GUEST_OK hostname=lexell-cloud-node01 uuid=8f3b2c10-4a5b-6c7d-8e9f-001122334455 ip=10.0.2.15",
+        "CLOUD_GUEST_READY_FOR_POWERDOWN",
+        "[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 44 log:\n{log}")
+
+    prov_m = re.search(r"CLOUD_GUEST_OK\s+hostname=lexell-cloud-node01.*provision_us=(\d+)", log)
+    if not prov_m or int(prov_m.group(1)) >= 50000:
+        raise RuntimeError(f"Gate 44 provisioning latency >= 50ms or missing:\n{log}")
+    prov_us = int(prov_m.group(1))
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext4_img)])
+    print("  [host e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+    ok_cat = run_checked(["debugfs", "-R", "cat /cloud_ok.txt", str(ext4_img)])
+    if "CLOUD_GUEST_OK hostname=lexell-cloud-node01 uuid=8f3b2c10-4a5b-6c7d-8e9f-001122334455 ip=10.0.2.15" not in ok_cat.stdout:
+        raise RuntimeError(f"Gate 44 /cloud_ok.txt mismatch:\n{ok_cat.stdout}")
+    prov_cat = run_checked(["debugfs", "-R", "cat /etc/cloud_provisioned.txt", str(ext4_img)])
+    if "hostname=lexell-cloud-node01" not in prov_cat.stdout or "gateway=10.0.2.2" not in prov_cat.stdout:
+        raise RuntimeError(f"Gate 44 /etc/cloud_provisioned.txt mismatch:\n{prov_cat.stdout}")
+
+    print(
+        f"  PASS Gate 44 (Enterprise Cloud Guest: pvclock + MQ virtio-net + virtio-rng + config-2 + ACPI powerdown): "
+        f"QEMU rc=0, config2_provision={prov_us}us (<50ms), e2fsck -fn clean, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -5458,11 +5683,12 @@ def main() -> int:
         test_gate41_ring3_fs_cache_and_share_ro(tmpdir, kbuild)
         test_gate42_security_buddy_hugepage_pcid(tmpdir, kbuild)
         test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
+        test_gate44_cloud_guest_openstack(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-43) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-44) PASSED!")
     return 0
 
 

@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "config2_probe.h"
 
 static int scan_pci_devices(char e1k_bdf[16]) {
     int fd = open("/proc/pci", O_RDONLY);
@@ -173,6 +174,15 @@ static int run_uefi_appliance(const char *e1k_bdf) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+
+    if (access("/dev/vdb", R_OK) == 0) {
+        struct config2_result cfg;
+        const char *out_p = (access("/mnt", W_OK) == 0) ? "/mnt/etc/cloud_provisioned.txt" : NULL;
+        if (cfg2_apply("/dev/vdb", out_p, &cfg) == 0) {
+            printf("[lexinit] config-2 provisioned hostname=%s ip=%s in %ld us\n",
+                   cfg.hostname, cfg.ip, cfg.provision_us);
+        }
+    }
 
     char e1k_bdf[16] = { 0 };
     if (scan_pci_devices(e1k_bdf) != 0) {

@@ -137,8 +137,21 @@ fn initPowerAndTsc(core: mut &tcb.CoreLocal, info: &tcb.BootInfo, pmTimerPort: u
     for c in 0..tcb.MAX_CORES {
         core.apicIds[c] = info.apicIds[c]
     }
+    core.hvKind = info.hvKind
+    core.kvmFeatures = info.kvmFeatures
     var tscKHz: u64 = 0
     if core.coreId == 0 {
+        if info.hvKind == 1 && (info.kvmFeatures & (u32(1) << int(arch.KVM_FEATURE_CLOCKSOURCE2))) != 0 {
+            let vcpuVa = (arch.addrOf[byte](&core.pvclockVcpuBuf[0]) + 31) & ~u64(31)
+            core.pvclockVcpuVa = vcpuVa
+            arch.wrmsr(arch.MSR_KVM_SYSTEM_TIME_NEW, (vcpuVa - info.hhdmBase) | 1)
+            let wallVa = (arch.addrOf[byte](&core.pvclockWallBuf[0]) + 15) & ~u64(15)
+            core.pvclockWallVa = wallVa
+            arch.wrmsr(arch.MSR_KVM_WALL_CLOCK_NEW, wallVa - info.hhdmBase)
+            core.pvclockBootNs = arch.readPvclockNs(vcpuVa)
+            core.lastPvclockNs = core.pvclockBootNs
+            core.pvclockActive = 1
+        }
         tscKHz = arch.calibrateTscKHz(
             info.kvmTscKhz, info.cpuid15Eax, info.cpuid15Ebx, info.cpuid15Ecx, info.cpuid16Eax, pmTimerPort
         )
@@ -147,7 +160,19 @@ fn initPowerAndTsc(core: mut &tcb.CoreLocal, info: &tcb.BootInfo, pmTimerPort: u
             let bsp = arch.virtSliceMut[tcb.CoreLocal](info.dynArenaBase, 1)
             for _w in 0..50_000_000 {
                 let bspTscMs = arch.loadAcquireU64(&bsp[0].tscPerMs)
-                if bspTscMs != 0 { tscKHz = bspTscMs; break }
+                if bspTscMs != 0 {
+                    tscKHz = bspTscMs
+                    if bsp[0].pvclockActive != 0 {
+                        let vcpuVa = (arch.addrOf[byte](&core.pvclockVcpuBuf[0]) + 31) & ~u64(31)
+                        core.pvclockVcpuVa = vcpuVa
+                        arch.wrmsr(arch.MSR_KVM_SYSTEM_TIME_NEW, (vcpuVa - info.hhdmBase) | 1)
+                        core.pvclockWallVa = bsp[0].pvclockWallVa
+                        core.pvclockBootNs = bsp[0].pvclockBootNs
+                        core.lastPvclockNs = core.pvclockBootNs
+                        core.pvclockActive = 1
+                    }
+                    break
+                }
                 arch.spinHint()
             }
         }
@@ -297,6 +322,7 @@ pub fn bspMain(
     core.pool.enableCow(pm)
 
     core.acpi.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.rsdpPhys)
+    core.acpi.enablePowerButton()
     core.vfio.initEmpty()
     core.vfio.bspApicId = info.bspApicId
     core.vfio.cpuCount  = byte(nCpus)
@@ -384,6 +410,17 @@ pub fn bspMain(
             let _ = txToCore1.tryPush(ring.KernelMsg.vqHandoff(handoff))
             core.vfio.markRing0Claimed(core.blkQueue.pciDev, 0)
             core.serial.writeStr("[core 0] virtio-blk-pci dual MSI-X queues online (vq0->core0, vq1->core1)\n")
+            match virtio_blk.initSecondaryQueueInPlace(
+                mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, core.blkQueue.pciDev, mut &core.blkQueueB
+            ) {
+                Ok(hasB) {
+                    if hasB {
+                        core.vfio.markRing0Claimed(core.blkQueueB.pciDev, 0)
+                        bootWriteStr(core, "[core 0] virtio-blk-pci /dev/vdb online\n")
+                    }
+                }
+                Err(_) {}
+            }
         }
         Err(e) {
             core.serial.writeStr("[core 0] virtio-blk note: ")
@@ -392,10 +429,32 @@ pub fn bspMain(
         }
     }
 
-    if core.net.initOnBsp(mut &core.pool, pm, info.hhdmBase, info.kernelCr3, mut &core.acpi, info.bspApicId) {
+    if core.net.initOnBsp(mut &core.pool, pm, info.hhdmBase, info.kernelCr3, mut &core.acpi, info.bspApicId, core.cpuCount, info.ap1ApicId) {
         core.net.isnSeed = uaccess.nextRand64(mut &core.rngState, arch.rdtsc())
         core.vfio.markRing0Claimed(core.net.dev.pciDev, 0)
+        core.netMqPairs = core.net.dev.mqPairs
         bootWriteStr(core, "[core 0] virtio-net-pci online (ip=10.0.2.15)\n")
+        if core.net.dev.mqPairs >= 2 {
+            bootWriteStr(core, "[core 0] virtio-net-pci mq online (pairs=")
+            bootWriteU64(core, u64(core.net.dev.mqPairs))
+            bootWriteStr(core, ", ctrl_vq=1)\n")
+        }
+    }
+
+    var rngWords: [8]u64 = [0; 8]
+    var rngPciDev: byte = 0xff
+    match virtio_blk.initVirtioRng(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, mut &rngWords, mut &rngPciDev) {
+        Ok(rngOk) {
+            if rngOk {
+                for i in 0..8 {
+                    let _w = uaccess.nextRand64(mut &core.rngState, rngWords[i])
+                }
+                core.virtioRngReady = 1
+                core.vfio.markRing0Claimed(rngPciDev, 0)
+                bootWriteStr(core, "[core 0] virtio-rng-pci online (seeded 64B)\n")
+            }
+        }
+        Err(_) {}
     }
 
     if core.nvme.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, core.cpuCount, info.bspApicId, info.ap1ApicId) {
@@ -419,26 +478,10 @@ pub fn bspMain(
 
     var nextBootSlot: byte = 0
     if info.mod3Vaddr != 0 && info.mod3Size > 0 {
-        let mod3Bytes = arch.bootModuleSlice(info.mod3Vaddr, info.mod3Size)
-        match loadBootElf(core, pm, info.kernelCr3, mod3Bytes, "/sbin/lexfsd") {
-            Ok(loaded3) {
-                let sSlot = nextBootSlot
-                sched.spawnLoadedElf(core, sSlot, loaded3)
-                core.tcbs[int(sSlot)].isDaemon = true
-                core.daemonTaskCount += 1
-                core.lexfs.starting = 1
-                nextBootSlot += 1
-                bootWriteStr(core, "[core 0] spawned Ring-3 lexfsd daemon\n")
-            }
-            Err(e) {
-                core.serial.writeStr("[core 0] lexfsd ELF load failed: ")
-                core.serial.writeStr(e)
-                core.serial.writeByte('\n')
-            }
-        }
+        core.lexfs.starting = 1
     }
 
-    // Load boot module 0 (`hello_wc_musl.elf`) onto Core 0
+    // Load boot module 0 (`hello_wc_musl.elf` / PID 1 init) onto Core 0
     if info.mod0Vaddr == 0 || info.mod0Size == 0 {
         core.serial.writeStr("[core 0] WARN boot module 0 missing: mod0Size=")
         core.serial.writeU64(info.mod0Size)
@@ -458,6 +501,26 @@ pub fn bspMain(
             }
             Err(e) {
                 core.serial.writeStr("[core 0] ELF load failed: ")
+                core.serial.writeStr(e)
+                core.serial.writeByte('\n')
+            }
+        }
+    }
+
+    if info.mod3Vaddr != 0 && info.mod3Size > 0 {
+        let mod3Bytes = arch.bootModuleSlice(info.mod3Vaddr, info.mod3Size)
+        match loadBootElf(core, pm, info.kernelCr3, mod3Bytes, "/sbin/lexfsd") {
+            Ok(loaded3) {
+                let sSlot = nextBootSlot
+                sched.spawnLoadedElf(core, sSlot, loaded3)
+                core.tcbs[int(sSlot)].isDaemon = true
+                core.daemonTaskCount += 1
+                core.lexfs.starting = 1
+                nextBootSlot += 1
+                bootWriteStr(core, "[core 0] spawned Ring-3 lexfsd daemon\n")
+            }
+            Err(e) {
+                core.serial.writeStr("[core 0] lexfsd ELF load failed: ")
                 core.serial.writeStr(e)
                 core.serial.writeByte('\n')
             }

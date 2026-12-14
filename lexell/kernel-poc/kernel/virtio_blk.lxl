@@ -8,6 +8,8 @@ import "./wlm"
 const PCI_VENDOR_VIRTIO: u16          = 0x1af4
 const PCI_DEVICE_BLK_MODERN: u16      = 0x1042
 const PCI_DEVICE_BLK_TRANS: u16       = 0x1001
+const PCI_DEVICE_RNG_MODERN: u16      = 0x1044
+const PCI_DEVICE_RNG_TRANS: u16       = 0x1005
 const PCI_CAP_ID_VNDR: byte           = 0x09
 const PCI_CAP_ID_MSIX: byte           = 0x11
 const VIRTIO_PCI_CAP_COMMON_CFG: byte = 1
@@ -420,6 +422,177 @@ fn readPciBar64(ac: mut &acpi.AcpiInfo, hhdmBase: u64, dev: byte, barIdx: byte):
         return addrLo | (hi << 32)
     }
     return addrLo
+}
+
+type VirtioCaps = value record {
+    commonPhys: u64
+    notifyPhys: u64
+    devicePhys: u64
+    notifyMult: u32
+}
+
+fn probeVirtioCaps(ac: mut &acpi.AcpiInfo, hhdmBase: u64, dev: byte): VirtioCaps {
+    var caps = VirtioCaps{commonPhys: 0, notifyPhys: 0, devicePhys: 0, notifyMult: 0}
+    var capPtr = acpi.pciCfgRead8(ac, hhdmBase, 0, dev, 0, 0x34) & 0xfc
+    var guard = 0
+    while capPtr != 0 && guard < 64 {
+        guard += 1
+        let capId = acpi.pciCfgRead8(ac, hhdmBase, 0, dev, 0, u16(capPtr))
+        if capId == PCI_CAP_ID_VNDR {
+            let cfgType = acpi.pciCfgRead8(ac, hhdmBase, 0, dev, 0, u16(capPtr + 3))
+            let barIdx  = acpi.pciCfgRead8(ac, hhdmBase, 0, dev, 0, u16(capPtr + 4))
+            let barOff  = u64(acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, u16(capPtr + 8)))
+            let barPhys = readPciBar64(ac, hhdmBase, dev, barIdx)
+            if cfgType == VIRTIO_PCI_CAP_COMMON_CFG {
+                caps.commonPhys = barPhys + barOff
+            } else if cfgType == VIRTIO_PCI_CAP_NOTIFY_CFG {
+                caps.notifyPhys = barPhys + barOff
+                caps.notifyMult = acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, u16(capPtr + 16))
+            } else if cfgType == VIRTIO_PCI_CAP_DEVICE_CFG {
+                caps.devicePhys = barPhys + barOff
+            }
+        }
+        capPtr = acpi.pciCfgRead8(ac, hhdmBase, 0, dev, 0, u16(capPtr + 1)) & 0xfc
+    }
+    return caps
+}
+
+fn findVirtioPciSlot(ac: mut &acpi.AcpiInfo, hhdmBase: u64, devA: u16, devB: u16, skipSlot: int): int {
+    for slot in 0..32 {
+        if slot == skipSlot { continue }
+        let id = acpi.pciCfgRead32(ac, hhdmBase, 0, byte(slot), 0, 0x00)
+        let vendor = u16(id & 0xffff)
+        let device = u16((id >> 16) & 0xffff)
+        if vendor == PCI_VENDOR_VIRTIO && (device == devA || device == devB) {
+            return slot
+        }
+    }
+    return -1
+}
+
+pub fn initSecondaryQueueInPlace(
+    pool0: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    hhdmBase: u64,
+    ac: mut &acpi.AcpiInfo,
+    firstPciDev: byte,
+    outQ: mut &CoreBlkQueue
+): Result[bool, &str] {
+    let foundSlot = findVirtioPciSlot(ac, hhdmBase, PCI_DEVICE_BLK_MODERN, PCI_DEVICE_BLK_TRANS, int(firstPciDev))
+    if foundSlot < 0 { return Ok(false) }
+    let dev = byte(foundSlot)
+    let cmd = acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, 0x04)
+    acpi.pciCfgWrite32(ac, hhdmBase, 0, dev, 0, 0x04, (cmd | 0x0006) | 0x0400)
+
+    let caps = probeVirtioCaps(ac, hhdmBase, dev)
+    if caps.commonPhys == 0 || caps.notifyPhys == 0 { return Ok(false) }
+    let _m1 = try vm.mapKernelMmioRange(pool0, pm, kernelCr3, caps.commonPhys, 4096)
+    let _m2 = try vm.mapKernelMmioRange(pool0, pm, kernelCr3, caps.notifyPhys, 16384)
+    var capBytes: u64 = 0
+    if caps.devicePhys != 0 {
+        let _m3 = try vm.mapKernelMmioRange(pool0, pm, kernelCr3, caps.devicePhys, 4096)
+        let capLo = u64(arch.mmioRead32(hhdmBase + caps.devicePhys))
+        let capHi = u64(arch.mmioRead32(hhdmBase + caps.devicePhys + 4))
+        capBytes = (capLo | (capHi << 32)) * 512
+    }
+
+    let commonVa = hhdmBase + caps.commonPhys
+    arch.mmioWrite8(commonVa + 20, 0)
+    arch.mmioWrite8(commonVa + 20, STATUS_ACKNOWLEDGE | STATUS_DRIVER)
+    arch.mmioWrite32(commonVa + 0, 0)
+    let devFeat0 = arch.mmioRead32(commonVa + 4)
+    arch.mmioWrite32(commonVa + 8, 0)
+    arch.mmioWrite32(commonVa + 12, devFeat0 & (1 << 12))
+    arch.mmioWrite32(commonVa + 0, 1)
+    let devFeat1 = arch.mmioRead32(commonVa + 4)
+    arch.mmioWrite32(commonVa + 8, 1)
+    arch.mmioWrite32(commonVa + 12, devFeat1 & 1)
+    let statusFeat = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK
+    arch.mmioWrite8(commonVa + 20, statusFeat)
+    if (arch.mmioRead8(commonVa + 20) & STATUS_FEATURES_OK) == 0 { return Ok(false) }
+
+    let info0 = try setupOneQueueInfo(pool0, pm, hhdmBase, commonVa, caps.notifyPhys, caps.notifyMult, 0, 0xffff)
+    outQ.initFromHandoff(info0.page0Phys, info0.page1Phys, info0.doorbellVaddr, info0.queueIndex)
+    outQ.pciDev = dev
+    outQ.capacityBytes = capBytes
+    arch.mmioWrite8(commonVa + 20, statusFeat | STATUS_DRIVER_OK)
+    return Ok(true)
+}
+
+pub fn initVirtioRng(
+    pool0: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    hhdmBase: u64,
+    ac: mut &acpi.AcpiInfo,
+    outSeedWords: mut &[u64],
+    outPciDev: mut &byte
+): Result[bool, &str] {
+    let foundSlot = findVirtioPciSlot(ac, hhdmBase, PCI_DEVICE_RNG_MODERN, PCI_DEVICE_RNG_TRANS, -1)
+    if foundSlot < 0 { return Ok(false) }
+    let dev = byte(foundSlot)
+    outPciDev = dev
+    let cmd = acpi.pciCfgRead32(ac, hhdmBase, 0, dev, 0, 0x04)
+    acpi.pciCfgWrite32(ac, hhdmBase, 0, dev, 0, 0x04, (cmd | 0x0006) | 0x0400)
+
+    let caps = probeVirtioCaps(ac, hhdmBase, dev)
+    if caps.commonPhys == 0 || caps.notifyPhys == 0 { return Ok(false) }
+    let _m1 = try vm.mapKernelMmioRange(pool0, pm, kernelCr3, caps.commonPhys, 4096)
+    let _m2 = try vm.mapKernelMmioRange(pool0, pm, kernelCr3, caps.notifyPhys, 16384)
+
+    let commonVa = hhdmBase + caps.commonPhys
+    arch.mmioWrite8(commonVa + 20, 0)
+    arch.mmioWrite8(commonVa + 20, STATUS_ACKNOWLEDGE | STATUS_DRIVER)
+    arch.mmioWrite32(commonVa + 0, 0); arch.mmioWrite32(commonVa + 8, 0); arch.mmioWrite32(commonVa + 12, 0)
+    arch.mmioWrite32(commonVa + 0, 1)
+    let devFeat1 = arch.mmioRead32(commonVa + 4)
+    arch.mmioWrite32(commonVa + 8, 1); arch.mmioWrite32(commonVa + 12, devFeat1 & 1)
+    let statusFeat = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK
+    arch.mmioWrite8(commonVa + 20, statusFeat)
+    if (arch.mmioRead8(commonVa + 20) & STATUS_FEATURES_OK) == 0 { return Ok(false) }
+
+    let p0 = match pool0.allocZeroed(pm) { Some(p) { p } None { return Err("OOM rng p0") } }
+    let p1 = match pool0.allocZeroed(pm) { Some(p) { p } None { return Err("OOM rng p1") } }
+
+    arch.mmioWrite16(commonVa + 22, 0)
+    let qMax = arch.mmioRead16(commonVa + 24)
+    let qSize = if qMax == 0 { u16(8) } else if qMax > 64 { u16(64) } else { qMax }
+    arch.mmioWrite16(commonVa + 24, qSize)
+    arch.mmioWrite16(commonVa + 26, 0xffff)
+    let qNotifyOff = arch.mmioRead16(commonVa + 30)
+    arch.mmioWrite64(commonVa + 32, p0)
+    arch.mmioWrite64(commonVa + 40, p0 + OFF_AVAIL)
+    arch.mmioWrite64(commonVa + 48, p1)
+    arch.mmioWrite16(commonVa + 28, 1)
+    let doorbellVa = hhdmBase + caps.notifyPhys + u64(qNotifyOff) * u64(caps.notifyMult)
+
+    let descs = pm.sliceMut[VirtqDesc](p0, 4)
+    descs[0] = VirtqDesc{addr: p0 + 3072, len: 64, flags: VRING_DESC_F_WRITE, next: 0}
+    let availRing = pm.sliceMut[u16](p0 + OFF_AVAIL + 4, 4)
+    availRing[0] = 0
+    let availHdr32 = pm.sliceMut[u32](p0 + OFF_AVAIL, 1)
+
+    arch.mmioWrite8(commonVa + 20, statusFeat | STATUS_DRIVER_OK)
+    arch.storeReleaseU32(mut &availHdr32[0], 1 << 16)
+    arch.mmioWrite16(doorbellVa, 0)
+
+    let usedHdr32 = pm.sliceMut[u32](p1, 1)
+    var ok = false
+    for _w in 0..10_000_000 {
+        if u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16) != 0 {
+            ok = true
+            break
+        }
+        arch.spinHint()
+    }
+    if ok {
+        let seedBuf = pm.sliceMut[u64](p0 + 3072, 8)
+        for i in 0..8 {
+            outSeedWords[i] = seedBuf[i]
+        }
+    }
+    return Ok(ok)
 }
 
 fn setupOneQueue(
