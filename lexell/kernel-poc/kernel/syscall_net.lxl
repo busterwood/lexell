@@ -6,6 +6,7 @@ import "./ring"
 import "./net"
 import "./uaccess"
 import "./fdops"
+import "./vfs"
 
 const SOCK_NONBLOCK: u64       = 0x800
 const SOCK_CLOEXEC: u64        = 0x80000
@@ -140,10 +141,143 @@ pub fn sysSocket(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, domain
     return u64(fd)
 }
 
+fn parseUnixPath(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    addrVa: u64,
+    addrLen: u64,
+    out: mut &[byte]
+): i32 {
+    if addrVa == 0 { return -14 } // -EFAULT
+    if addrLen < 3 || addrLen > 128 { return -22 } // -EINVAL
+    var raw: [128]byte = [0; 128]
+    let n = int(addrLen)
+    if !uaccess.copyFromUser(pm, core.tcbs[idx].regs.cr3, addrVa, mut &raw[0..n]) {
+        return -14 // -EFAULT
+    }
+    let fam = u16(raw[0]) | (u16(raw[1]) << 8)
+    if fam != 1 { return -97 } // -EAFNOSUPPORT
+    if raw[2] == 0 { return -22 } // abstract unix sockets unsupported -> -EINVAL
+    var plen = 0
+    while (2 + plen) < n && raw[2 + plen] != 0 { plen += 1 }
+    if plen == 0 || plen >= 120 { return -22 }
+    var normBuf: [128]byte = [0; 128]
+    var baseLen = int(core.tcbs[idx].cwdLen)
+    if baseLen <= 0 || baseLen > 64 { baseLen = 1 }
+    let rootStr: &str = "/"
+    let baseSlice = if raw[2] == byte('/') { rootStr.bytes() } else { &core.tcbs[idx].cwd[0..baseLen] }
+    let nlen = vfs.CoreVfs.normalizePath(baseSlice, &raw[2..(2 + plen)], mut &normBuf)
+    if nlen <= 0 || nlen > 63 { return -36 } // -ENAMETOOLONG
+    let stopAtMnt = core.lexfs.mounted != 0 || core.lexfs.starting != 0 || core.lexfs.wasMounted != 0
+    let rlen = core.vfs.resolvePath(pm, &normBuf[0..nlen], true, stopAtMnt, out)
+    if rlen <= 0 || rlen > 63 { return -36 }
+    return rlen
+}
+
+fn findUnixSocketByPath(core: &tcb.CoreLocal, pm: arch.PhysMapper, p: &[byte]): int {
+    if core.unixPathsPhys == 0 { return -1 }
+    let plen = len(p)
+    if plen <= 0 || plen > 63 { return -1 }
+    let tbl = pm.sliceMut[byte](core.unixPathsPhys, 4096)
+    for i in 0..net.MAX_SOCKETS {
+        let st = core.net.sockets[i].state
+        if (st == net.SOCK_BOUND || st == net.SOCK_LISTEN) && core.net.sockets[i].sockKind == net.SOCK_KIND_UNIX {
+            let off = i * 64
+            if int(tbl[off]) == plen {
+                var eq = true
+                for k in 0..plen {
+                    if tbl[off + 1 + k] != p[k] { eq = false; break }
+                }
+                if eq { return i }
+            }
+        }
+    }
+    return -1
+}
+
+pub fn hasUnixListenerPath(core: &tcb.CoreLocal, pm: arch.PhysMapper, p: &[byte]): bool {
+    return findUnixSocketByPath(core, pm, p) >= 0
+}
+
+pub fn unlinkUnixPath(core: &tcb.CoreLocal, pm: arch.PhysMapper, p: &[byte]): bool {
+    if core.unixPathsPhys == 0 { return false }
+    let plen = len(p)
+    if plen <= 0 || plen > 63 { return false }
+    let tbl = pm.sliceMut[byte](core.unixPathsPhys, 4096)
+    var found = false
+    for i in 0..net.MAX_SOCKETS {
+        let off = i * 64
+        if int(tbl[off]) == plen {
+            var eq = true
+            for k in 0..plen {
+                if tbl[off + 1 + k] != p[k] { eq = false; break }
+            }
+            if eq {
+                tbl[off] = 0
+                found = true
+            }
+        }
+    }
+    return found
+}
+
+fn writeUnixAddrToUser(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    addrVa: u64,
+    addrLenVa: u64
+): i32 {
+    var lenBuf: [4]byte = [0; 4]
+    if !uaccess.copyFromUser(pm, cr3, addrLenVa, mut &lenBuf) { return -14 }
+    let userLen = ring.getU32LE(&lenBuf, 0)
+    var su: [66]byte = [0; 66]
+    su[0] = 1
+    su[1] = 0
+    var totalLen: u32 = 2
+    if core.unixPathsPhys != 0 && sockIdx >= 0 && sockIdx < net.MAX_SOCKETS {
+        let tbl = pm.sliceMut[byte](core.unixPathsPhys, 4096)
+        let plen = int(tbl[sockIdx * 64])
+        if plen > 0 && plen <= 63 {
+            for k in 0..plen { su[2 + k] = tbl[sockIdx * 64 + 1 + k] }
+            su[2 + plen] = 0
+            totalLen = u32(2 + plen + 1)
+        }
+    }
+    let copyLen = if userLen < totalLen { int(userLen) } else { int(totalLen) }
+    if copyLen > 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, addrVa, &su[0..copyLen]) { return -14 }
+    ring.putU32LE(mut &lenBuf, 0, totalLen)
+    if !uaccess.copyToUser(mut &core.pool, pm, cr3, addrLenVa, &lenBuf) { return -14 }
+    return 0
+}
+
 pub fn sysBind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, addrVa: u64, addrLen: u64): u64 {
     let sRes = requireSocketFd(core, pm, idx, fd)
     if sRes < 0 {
         return 0 -% u64(-sRes)
+    }
+    let sIdx = int(sRes)
+    if core.net.sockets[sIdx].sockKind == net.SOCK_KIND_UNIX {
+        var pathBuf: [64]byte = [0; 64]
+        let plen = parseUnixPath(core, pm, idx, addrVa, addrLen, mut &pathBuf)
+        if plen < 0 { return 0 -% u64(-plen) }
+        if findUnixSocketByPath(core, pm, &pathBuf[0..int(plen)]) >= 0 {
+            return ~u64(97) // -EADDRINUSE (-98)
+        }
+        if core.unixPathsPhys == 0 {
+            match core.pool.allocZeroed(pm) {
+                Some(p) { core.unixPathsPhys = p }
+                None    { return ~u64(11) }
+            }
+        }
+        let tbl = pm.sliceMut[byte](core.unixPathsPhys, 4096)
+        let off = sIdx * 64
+        tbl[off] = byte(plen)
+        for k in 0..int(plen) { tbl[off + 1 + k] = pathBuf[k] }
+        core.net.sockets[sIdx].state = net.SOCK_BOUND
+        return 0
     }
     var ip: u32   = 0
     var port: u16 = 0
@@ -151,7 +285,6 @@ pub fn sysBind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64,
     if pr < 0 {
         return 0 -% u64(-pr)
     }
-    let sIdx = int(sRes)
     if port == 0 {
         port = core.net.assignEphemeralPort()
     } else if port < 1024 && (core.tcbs[idx].caps & tcb.CAP_NET_PRIV) == 0 {
@@ -188,6 +321,26 @@ pub fn sysConnect(
     if sRes < 0 {
         return Some(0 -% u64(-sRes))
     }
+    let sIdx = int(sRes)
+    if core.net.sockets[sIdx].sockKind == net.SOCK_KIND_UNIX {
+        var pathBuf: [64]byte = [0; 64]
+        let plen = parseUnixPath(core, pm, idx, addrVa, addrLen, mut &pathBuf)
+        if plen < 0 { return Some(0 -% u64(-plen)) }
+        let listenIdx = findUnixSocketByPath(core, pm, &pathBuf[0..int(plen)])
+        if listenIdx < 0 { return Some(~u64(1)) } // -ENOENT (-2)
+        if core.net.sockets[listenIdx].state != net.SOCK_LISTEN {
+            return Some(~u64(110)) // -ECONNREFUSED (-111)
+        }
+        let childIdx = core.net.allocSocketWithKind(mut &core.pool, pm, net.SOCK_KIND_UNIX)
+        if childIdx < 0 { return Some(~u64(10)) } // -EAGAIN
+        core.net.sockets[childIdx].state        = net.SOCK_ESTABLISHED
+        core.net.sockets[childIdx].listenParent = byte(listenIdx)
+        core.net.sockets[childIdx].accepted     = false
+        core.net.sockets[childIdx].peerSock     = byte(sIdx)
+        core.net.sockets[sIdx].state            = net.SOCK_ESTABLISHED
+        core.net.sockets[sIdx].peerSock         = byte(childIdx)
+        return Some(0)
+    }
     let fe = core.getFd(pm, idx, int(fd))
     var dstIp: u32   = 0
     var dstPort: u16 = 0
@@ -198,7 +351,6 @@ pub fn sysConnect(
     if dstIp == 0 {
         dstIp = net.LOOPBACK_IP
     }
-    let sIdx = int(sRes)
     if (dstIp & 0xffc0_0000) == 0x6440_0000 {
         var ve = net.VipRouteEntry{ vipIp: 0, vipPort: 0, flags: 0, targetIp: 0, targetPort: 0, qosClass: 0, enclaveId: 0, serviceId: 0, generation: 0, weight: 0, rsv: 0 }
         if !core.net.lookupVip(pm, dstIp, dstPort, mut &ve) {
@@ -252,22 +404,9 @@ pub fn sysGetSockOrPeerName(
         if isPeer && s.peerSock == 0xff && s.state != net.SOCK_ESTABLISHED {
             return ~u64(106) // -ENOTCONN
         }
-        var lenBuf: [4]byte = [0; 4]
-        if !uaccess.copyFromUser(pm, cr3, addrLenVa, mut &lenBuf) {
-            return ~u64(13) // -EFAULT
-        }
-        let userLen = ring.getU32LE(&lenBuf, 0)
-        var su: [2]byte = [0; 2] // AF_UNIX
-        su[0] = 1
-        let copyLen = if userLen < 2 { int(userLen) } else { 2 }
-        if copyLen > 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, addrVa, &su[0..copyLen]) {
-            return ~u64(13) // -EFAULT
-        }
-        ring.putU32LE(mut &lenBuf, 0, 2)
-        if !uaccess.copyToUser(mut &core.pool, pm, cr3, addrLenVa, &lenBuf) {
-            return ~u64(13) // -EFAULT
-        }
-        return 0
+        let targetS = if isPeer { int(s.peerSock) & net.SOCK_MASK } else { sIdx }
+        let wr = writeUnixAddrToUser(core, pm, cr3, targetS, addrVa, addrLenVa)
+        return if wr < 0 { 0 -% u64(-wr) } else { 0 }
     }
 
     var ip: u32   = 0
@@ -398,9 +537,24 @@ pub fn sysGetsockopt(
         var lenBuf: [4]byte = [0; 4]
         if uaccess.copyFromUser(pm, core.tcbs[idx].regs.cr3, optlenVa, mut &lenBuf) {
             let olen = ring.getU32LE(&lenBuf, 0)
-            if olen >= 4 {
+            if optname == 17 && olen >= 12 && core.net.sockets[sIdx].sockKind == net.SOCK_KIND_UNIX {
+                var credBuf: [12]byte = [0; 12]
+                let pid = u32(if core.tcbs[idx].tgid != 0 { core.tcbs[idx].tgid } else { core.tcbs[idx].id })
+                ring.putU32LE(mut &credBuf, 0, pid)
+                ring.putU32LE(mut &credBuf, 4, core.tcbs[idx].euid)
+                ring.putU32LE(mut &credBuf, 8, core.tcbs[idx].egid)
+                let _uc = uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, optvalVa, &credBuf)
+                ring.putU32LE(mut &lenBuf, 0, 12)
+                let _ul = uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, optlenVa, &lenBuf)
+            } else if olen >= 4 {
                 var valBuf: [4]byte = [0; 4]
-                if optname == 4 && core.net.sockets[sIdx].state == net.SOCK_CLOSED {
+                if optname == 3 {
+                    let styp: u32 = if core.net.sockets[sIdx].sockKind == net.SOCK_KIND_UDP { 2 } else { 1 }
+                    ring.putU32LE(mut &valBuf, 0, styp)
+                } else if optname == 30 {
+                    let isL: u32 = if core.net.sockets[sIdx].state == net.SOCK_LISTEN { 1 } else { 0 }
+                    ring.putU32LE(mut &valBuf, 0, isL)
+                } else if optname == 4 && core.net.sockets[sIdx].state == net.SOCK_CLOSED {
                     let errVal: u32 = if core.net.isSockStale(pm, sIdx) { 104 } else { 111 }
                     ring.putU32LE(mut &valBuf, 0, errVal)
                 }
@@ -437,10 +591,14 @@ fn tryAcceptReady(
     }
     let cr3 = core.tcbs[idx].regs.cr3
     if addrVa != 0 && addrLenVa != 0 {
-        let wr = writeSockAddrInToUser(
-            mut &core.pool, pm, cr3, addrVa, addrLenVa,
-            core.net.sockets[childIdx].remoteIp, core.net.sockets[childIdx].remotePort
-        )
+        let wr = if core.net.sockets[childIdx].sockKind == net.SOCK_KIND_UNIX {
+            writeUnixAddrToUser(core, pm, cr3, childIdx, addrVa, addrLenVa)
+        } else {
+            writeSockAddrInToUser(
+                mut &core.pool, pm, cr3, addrVa, addrLenVa,
+                core.net.sockets[childIdx].remoteIp, core.net.sockets[childIdx].remotePort
+            )
+        }
         if wr < 0 {
             return Some(0 -% u64(-wr))
         }

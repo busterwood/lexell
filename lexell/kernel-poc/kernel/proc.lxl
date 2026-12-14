@@ -17,6 +17,7 @@ import "./signals"
 import "./vfio"
 import "./hotswap"
 import "./lpar"
+import "./shm"
 
 const SYS_CLONE: u64            = 56
 const CLONE_THREAD: u64         = 0x0001_0000
@@ -91,6 +92,11 @@ pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.Loade
     core.tcbs[idx].id            = pid
     core.tcbs[idx].pgid          = pid
     core.tcbs[idx].tgid          = pid
+    core.tcbs[idx].sid           = pid
+    core.tcbs[idx].uid           = 0
+    core.tcbs[idx].euid          = 0
+    core.tcbs[idx].gid           = 0
+    core.tcbs[idx].egid          = 0
     core.tcbs[idx].isThread      = false
     core.tcbs[idx].isDaemon      = false
     core.tcbs[idx].fdOwnerIdx    = 0xff
@@ -1287,6 +1293,11 @@ fn fillLocalThreadSlot(
     if templateIdx >= 0 {
         core.tcbs[childIdx].caps          = core.tcbs[templateIdx].caps
         core.tcbs[childIdx].pgid          = core.tcbs[templateIdx].pgid
+        core.tcbs[childIdx].sid           = core.tcbs[templateIdx].sid
+        core.tcbs[childIdx].uid           = core.tcbs[templateIdx].uid
+        core.tcbs[childIdx].euid          = core.tcbs[templateIdx].euid
+        core.tcbs[childIdx].gid           = core.tcbs[templateIdx].gid
+        core.tcbs[childIdx].egid          = core.tcbs[templateIdx].egid
         core.tcbs[childIdx].brkBase       = core.tcbs[templateIdx].brkBase
         core.tcbs[childIdx].brkCurrent    = core.tcbs[templateIdx].brkCurrent
         core.tcbs[childIdx].umask         = core.tcbs[templateIdx].umask
@@ -1301,6 +1312,11 @@ fn fillLocalThreadSlot(
     } else {
         core.tcbs[childIdx].caps  = tcb.CAP_ALL
         core.tcbs[childIdx].umask = 0x12
+        core.tcbs[childIdx].sid   = parentTgid
+        core.tcbs[childIdx].uid   = 0
+        core.tcbs[childIdx].euid  = 0
+        core.tcbs[childIdx].gid   = 0
+        core.tcbs[childIdx].egid  = 0
         signals.resetTcbSignals(core, childIdx, false, false)
     }
     clearTcbGrant(core, childIdx)
@@ -1475,6 +1491,11 @@ pub fn handleForkOrClone(
     core.tcbs[childIdx].id          = childId
     core.tcbs[childIdx].pgid        = if core.tcbs[idx].pgid != 0 { core.tcbs[idx].pgid } else { core.tcbs[idx].id }
     core.tcbs[childIdx].tgid        = childId
+    core.tcbs[childIdx].sid         = if core.tcbs[idx].sid != 0 { core.tcbs[idx].sid } else { core.tcbs[idx].id }
+    core.tcbs[childIdx].uid         = core.tcbs[idx].uid
+    core.tcbs[childIdx].euid        = core.tcbs[idx].euid
+    core.tcbs[childIdx].gid         = core.tcbs[idx].gid
+    core.tcbs[childIdx].egid        = core.tcbs[idx].egid
     core.tcbs[childIdx].isThread    = false
     core.tcbs[childIdx].isDaemon    = false
     core.tcbs[childIdx].fdOwnerIdx  = 0xff
@@ -1513,6 +1534,7 @@ pub fn handleForkOrClone(
     core.tcbs[childIdx].cont        = tcb.SyscallCont.None
     clearTcbGrant(core, childIdx)
     signals.copyTcbSignals(core, childIdx, idx, true)
+    shm.onFork(core, pm, childIdx, idx)
 
     if sysno == SYS_CLONE {
         var tidBuf: [4]byte = [0; 4]
@@ -1665,6 +1687,7 @@ pub fn finishExecveSwap(
     )
     lpar.cleanupForTcb(core, pm, idx)
     detachAndReleaseGrant(core, txPeer, pm, idx)
+    shm.detachAllForTcb(core, pm, idx)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbs[idx])
     if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
 
@@ -1700,6 +1723,7 @@ pub fn finishExecveSwap(
     for e in 0..nlen { core.tcbs[idx].execPath[e] = normSlice[e] }
     core.tcbs[idx].cont          = tcb.SyscallCont.None
     signals.resetTcbSignals(core, idx, true, true)
+    elf.patchAuxvCreds(pm, loaded.cr3, loaded.initialRsp, core.tcbs[idx].uid, core.tcbs[idx].euid, core.tcbs[idx].gid, core.tcbs[idx].egid)
 }
 
 fn prependShebangArgs(
@@ -1796,26 +1820,35 @@ pub fn loadExecImageOrShebang(
     return loadElfImageForExecve(core, pm, img, argvBuf, argvLens, argc, envpBuf, envpLens, envc, outLoaded, outErr)
 }
 
+pub type ExecArgsScratch = value record {
+    pub argvBuf: [2048]byte
+    pub envpBuf: [1024]byte
+    pub argvLens: [48]u16
+    pub envpLens: [24]u16
+}
+
 pub fn handleExecveSync(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     idx: int, pSlice: &[byte], a2: u64, a3: u64
 ) {
     let cr3 = core.tcbs[idx].regs.cr3
-    var argvBuf: [1024]byte = [0; 1024]
-    var argvLens: [16]u16   = [0; 16]
-    let argcRes = uaccess.copyUserStrArray(pm, cr3, a2, mut &argvBuf, mut &argvLens)
-    if argcRes < 0 { core.tcbs[idx].regs.rax = 0 -% u64(-argcRes); return }
+    var scPhys: u64 = 0
+    match core.pool.allocZeroed(pm) {
+        Some(p) { scPhys = p }
+        None    { core.tcbs[idx].regs.rax = ~u64(11); return }
+    }
+    let sc = pm.sliceMut[ExecArgsScratch](scPhys, 1)
+    let argcRes = uaccess.copyUserStrArray(pm, cr3, a2, mut &sc[0].argvBuf, mut &sc[0].argvLens)
+    if argcRes < 0 { core.pool.freeFrame(pm, scPhys); core.tcbs[idx].regs.rax = 0 -% u64(-argcRes); return }
     var argc: int = int(argcRes)
     if argc == 0 {
-        let take = if len(pSlice) > 1024 { 1024 } else { len(pSlice) }
-        for k in 0..take { argvBuf[k] = pSlice[k] }
-        argvLens[0] = u16(take)
+        let take = if len(pSlice) > 2048 { 2048 } else { len(pSlice) }
+        for k in 0..take { sc[0].argvBuf[k] = pSlice[k] }
+        sc[0].argvLens[0] = u16(take)
         argc = 1
     }
-    var envpBuf: [512]byte  = [0; 512]
-    var envpLens: [16]u16   = [0; 16]
-    let envcRes = uaccess.copyUserStrArray(pm, cr3, a3, mut &envpBuf, mut &envpLens)
-    if envcRes < 0 { core.tcbs[idx].regs.rax = 0 -% u64(-envcRes); return }
+    let envcRes = uaccess.copyUserStrArray(pm, cr3, a3, mut &sc[0].envpBuf, mut &sc[0].envpLens)
+    if envcRes < 0 { core.pool.freeFrame(pm, scPhys); core.tcbs[idx].regs.rax = 0 -% u64(-envcRes); return }
     let envc: int = int(envcRes)
     var loaded = elf.LoadedElf{cr3: 0, entryRip: 0, initialRsp: 0, initialBrk: 0}
     var execPathBuf: [64]byte = [0; 64]
@@ -1828,10 +1861,10 @@ pub fn handleExecveSync(
         else if core.vfs.nodes[vIdx].size == 0 || core.vfs.nodes[vIdx].dataAddr == 0 { loadErr = ~u64(7) }
         else if core.vfs.nodes[vIdx].isInitrd {
             let img = arch.bootModuleSlice(core.vfs.nodes[vIdx].dataAddr, u64(core.vfs.nodes[vIdx].size))
-            loadOk = loadExecImageOrShebang(core, pm, img, pSlice, mut &argvBuf, mut &argvLens, mut &argc, &envpBuf, &envpLens, envc, mut &loaded, mut &execPathBuf, mut &execPathLen, mut &loadErr)
+            loadOk = loadExecImageOrShebang(core, pm, img, pSlice, mut &sc[0].argvBuf, mut &sc[0].argvLens, mut &argc, &sc[0].envpBuf, &sc[0].envpLens, envc, mut &loaded, mut &execPathBuf, mut &execPathLen, mut &loadErr)
         } else {
             let img = pm.sliceMut[byte](core.vfs.nodes[vIdx].dataAddr, int(core.vfs.nodes[vIdx].size))
-            loadOk = loadExecImageOrShebang(core, pm, img, pSlice, mut &argvBuf, mut &argvLens, mut &argc, &envpBuf, &envpLens, envc, mut &loaded, mut &execPathBuf, mut &execPathLen, mut &loadErr)
+            loadOk = loadExecImageOrShebang(core, pm, img, pSlice, mut &sc[0].argvBuf, mut &sc[0].argvLens, mut &argc, &sc[0].envpBuf, &sc[0].envpLens, envc, mut &loaded, mut &execPathBuf, mut &execPathLen, mut &loadErr)
         }
     } else {
         var modVaddr: u64 = 0
@@ -1841,9 +1874,10 @@ pub fn handleExecveSync(
         else if uaccess.bytesEqStr(pSlice, "/bin/mod2") || uaccess.bytesEqStr(pSlice, "/bin/child") { modVaddr = core.mod2Vaddr; modSize = core.mod2Size }
         if modVaddr != 0 && modSize != 0 {
             let modBytes = arch.bootModuleSlice(modVaddr, modSize)
-            loadOk = loadExecImageOrShebang(core, pm, modBytes, pSlice, mut &argvBuf, mut &argvLens, mut &argc, &envpBuf, &envpLens, envc, mut &loaded, mut &execPathBuf, mut &execPathLen, mut &loadErr)
+            loadOk = loadExecImageOrShebang(core, pm, modBytes, pSlice, mut &sc[0].argvBuf, mut &sc[0].argvLens, mut &argc, &sc[0].envpBuf, &sc[0].envpLens, envc, mut &loaded, mut &execPathBuf, mut &execPathLen, mut &loadErr)
         }
     }
+    core.pool.freeFrame(pm, scPhys)
     if !loadOk { core.tcbs[idx].regs.rax = loadErr; return }
     finishExecveSwap(core, txPeer, pm, idx, loaded, &execPathBuf[0..execPathLen])
 }
@@ -1973,6 +2007,10 @@ pub fn terminateTask(
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbs[idx])
     if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
 
+    if !core.tcbs[idx].isThread {
+        shm.detachAllForTcb(core, pm, idx)
+    }
+
     let taskCr3 = core.tcbs[idx].regs.cr3
     if taskCr3 != 0 && taskCr3 != core.kernelCr3 {
         if arch.cr3Phys(core.activeCr3) == taskCr3 && core.kernelCr3 != 0 {
@@ -2042,6 +2080,8 @@ pub fn finishTaskOnly(
         }
         elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys)
         elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys)
+        shm.cleanupAll(core, pm)
+        if core.unixPathsPhys != 0 { core.pool.freeFrame(pm, core.unixPathsPhys); core.unixPathsPhys = 0 }
         core.freeServiceCtx(pm)
         core.net.freeVipAndLwTables(mut &core.pool, pm)
         core.serial.writeStr("[core 0] telemetry: ticks=")
@@ -2231,6 +2271,7 @@ pub fn exitThreadOnly(
     )
     lpar.cleanupForTcb(core, pm, idx)
     detachAndReleaseGrant(core, txPeer, pm, idx)
+    shm.detachAllForTcb(core, pm, idx)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbs[idx])
     if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
     if arch.cr3Phys(core.activeCr3) == cr3 && core.kernelCr3 != 0 {
@@ -2292,7 +2333,9 @@ pub fn exitGroupOnly(
     if core.coreId == 0 {
         let sharedCr3 = core.tcbs[idx].regs.cr3
         if core.tcbs[idx].isThread {
+            let oldOwner = core.fdOwner(idx)
             transferLeaderToThread(core, idx, sharedCr3)
+            shm.rebindOwner(core, pm, oldOwner, idx)
         }
         cleanupSiblingThreads(core, txPeer, rxPeer, pm, idx, sharedCr3)
     }
@@ -2338,6 +2381,10 @@ pub fn killAndCleanupFaultedTcb(
 
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbs[idx])
     if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
+
+    if !core.tcbs[idx].isThread {
+        shm.detachAllForTcb(core, pm, idx)
+    }
 
     let taskCr3 = core.tcbs[idx].regs.cr3
     if !core.tcbs[idx].isThread && core.coreId == 0 && core.sharedCr3Mask != 0 && taskCr3 != 0 {

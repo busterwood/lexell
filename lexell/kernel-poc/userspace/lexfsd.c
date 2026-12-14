@@ -122,7 +122,7 @@ _Static_assert(sizeof(struct lexfs_shm_hdr) == 640, "LexFsShmHdr size mismatch")
 #define JBD2_INCOMPAT_CSUM_V2     0x08U
 #define JBD2_INCOMPAT_CSUM_V3     0x10U
 
-#define DEFAULT_CACHE_MB 16U
+#define DEFAULT_CACHE_MB 32U
 #define MAX_TX_DIRTY     128
 #define MAX_BLK_BATCH    256
 
@@ -2680,6 +2680,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         uint64_t fsz = inode_get_size(inop);
         uint32_t npages = (uint32_t)(hdr->length / 4096ULL);
         if (npages > 512U) npages = 512U;
+        uint64_t pin_cap = (uint64_t)G.num_slots * 3ULL / 4ULL;
         uint64_t *out_vas = (uint64_t *)data_buf;
         for (uint32_t i = 0; i < npages; i++) {
             uint64_t foff = hdr->offset + (uint64_t)i * 4096ULL;
@@ -2692,11 +2693,16 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
                 out_vas[i] = 0ULL;
                 continue;
             }
+            if (cache_lookup_slot(pblk) < 0 && G.pinned_ro_pages >= pin_cap) {
+                hdr->resp_status = -ENOMEM;
+                return;
+            }
             uint8_t *slot_va = blk_get_ro_pin(pblk);
             if (!slot_va) { hdr->resp_status = -ENOMEM; return; }
             out_vas[i] = (uint64_t)(uintptr_t)slot_va;
             /* Re-fetch inop if clock eviction happened (though cache is >= 1024 slots) */
             ip = blk_get_ro(iblk);
+            if (!ip) { hdr->resp_status = -EIO; return; }
             inop = ip + ioff;
         }
         hdr->resp_data_len = npages * 8U;

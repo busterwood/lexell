@@ -1,0 +1,365 @@
+// kernel/shm.lxl -- Per-core SysV Shared Memory (shmget/shmat/shmdt/shmctl)
+import "arch"
+import "./pmm"
+import "./vm"
+import "./tcb"
+import "./uaccess"
+import "./ring"
+
+pub const MAX_SHM_SEGS: int   = 16
+pub const MAX_SHM_ATTACH: int = 128
+pub const SHM_MAX_PAGES: int  = 512
+
+const IPC_RMID: u64   = 0
+const IPC_SET: u64    = 1
+const IPC_STAT: u64   = 2
+const IPC_CREAT: u64  = 0x200
+const IPC_EXCL: u64   = 0x400
+
+const SHM_RDONLY: u64 = 0x1000
+const SHM_RND: u64    = 0x2000
+
+pub type ShmSeg = value record {
+    pub used: bool
+    pub rmid: bool
+    pub mode: u16
+    pub shmid: i32
+    pub key: i32
+    pub numPages: u32
+    pub size: u64
+    pub frameListPhys: u64
+    pub cpid: u32
+    pub lpid: u32
+    pub nattch: u32
+    pub pad: u32
+}
+
+pub type ShmAttach = value record {
+    pub used: byte
+    pub ownerIdx: byte
+    pub pad: u16
+    pub shmid: i32
+    pub va: u64
+    pub numPages: u32
+    pub pad2: u32
+}
+
+pub type ShmTable = value record {
+    pub nextSeq: u32
+    pub pad: u32
+    pub segs: [16]ShmSeg
+    pub attaches: [128]ShmAttach
+}
+
+fn zeroSeg(): ShmSeg {
+    return ShmSeg{
+        used: false, rmid: false, mode: 0, shmid: 0, key: 0, numPages: 0,
+        size: 0, frameListPhys: 0, cpid: 0, lpid: 0, nattch: 0, pad: 0
+    }
+}
+
+fn zeroAttach(): ShmAttach {
+    return ShmAttach{ used: 0, ownerIdx: 0, pad: 0, shmid: 0, va: 0, numPages: 0, pad2: 0 }
+}
+
+fn ensureTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    if core.shmTablePhys != 0 { return true }
+    match core.pool.allocZeroed(pm) {
+        Some(p) { core.shmTablePhys = p; return true }
+        None    { return false }
+    }
+}
+
+fn findSegById(tbl: &ShmTable, shmid: i32): int {
+    for i in 0..MAX_SHM_SEGS {
+        if tbl.segs[i].used && tbl.segs[i].shmid == shmid { return i }
+    }
+    return -1
+}
+
+fn destroySeg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, tbl: mut &ShmTable, sIdx: int) {
+    let flPhys = tbl.segs[sIdx].frameListPhys
+    let nPages = int(tbl.segs[sIdx].numPages)
+    if flPhys != 0 {
+        let frames = pm.sliceMut[u64](flPhys, SHM_MAX_PAGES)
+        for p in 0..nPages {
+            if frames[p] != 0 {
+                core.pool.freeFrame(pm, frames[p])
+                frames[p] = 0
+            }
+        }
+        core.pool.freeFrame(pm, flPhys)
+    }
+    tbl.segs[sIdx] = zeroSeg()
+}
+
+pub fn sysShmget(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, keyU64: u64, size: u64, shmflg: u64): u64 {
+    if !ensureTable(core, pm) { return ~u64(11) } // -ENOMEM
+    let tbl = pm.sliceMut[ShmTable](core.shmTablePhys, 1)
+    let key = i32(u32(keyU64 & 0xffff_ffff))
+    if key != 0 {
+        for i in 0..MAX_SHM_SEGS {
+            if tbl[0].segs[i].used && !tbl[0].segs[i].rmid && tbl[0].segs[i].key == key {
+                if (shmflg & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL) {
+                    return ~u64(16) // -EEXIST (-17)
+                }
+                if size > tbl[0].segs[i].size {
+                    return ~u64(21) // -EINVAL (-22)
+                }
+                return u64(u32(tbl[0].segs[i].shmid))
+            }
+        }
+        if (shmflg & IPC_CREAT) == 0 {
+            return ~u64(1) // -ENOENT (-2)
+        }
+    }
+    if size == 0 || size > u64(SHM_MAX_PAGES) * pmm.PAGE_SIZE {
+        return ~u64(21) // -EINVAL
+    }
+    var slot: int = -1
+    for i in 0..MAX_SHM_SEGS {
+        if !tbl[0].segs[i].used { slot = i; break }
+    }
+    if slot < 0 { return ~u64(27) } // -ENOSPC (-28)
+
+    let numPages = int((size + pmm.PAGE_SIZE - 1) >> 12)
+    let flPhys = match core.pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return ~u64(11) }
+    }
+    let frames = pm.sliceMut[u64](flPhys, SHM_MAX_PAGES)
+    for p in 0..numPages {
+        match core.pool.allocZeroed(pm) {
+            Some(fp) { frames[p] = fp }
+            None {
+                for u in 0..p { core.pool.freeFrame(pm, frames[u]) }
+                core.pool.freeFrame(pm, flPhys)
+                return ~u64(11)
+            }
+        }
+    }
+    tbl[0].nextSeq += 1
+    let newId = i32(tbl[0].nextSeq * 16 + u32(slot) + 1)
+    let pid   = u32(if core.tcbs[idx].tgid != 0 { core.tcbs[idx].tgid } else { core.tcbs[idx].id })
+    tbl[0].segs[slot] = ShmSeg{
+        used: true,
+        rmid: false,
+        mode: u16(shmflg & 0x1ff),
+        shmid: newId,
+        key: key,
+        numPages: u32(numPages),
+        size: size,
+        frameListPhys: flPhys,
+        cpid: pid,
+        lpid: pid,
+        nattch: 0,
+        pad: 0
+    }
+    return u64(u32(newId))
+}
+
+pub fn sysShmat(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, shmidU64: u64, shmaddr: u64, shmflg: u64): u64 {
+    if core.shmTablePhys == 0 { return ~u64(21) }
+    let tbl   = pm.sliceMut[ShmTable](core.shmTablePhys, 1)
+    let shmid = i32(u32(shmidU64 & 0xffff_ffff))
+    let sIdx  = findSegById(&tbl[0], shmid)
+    if sIdx < 0 { return ~u64(21) } // -EINVAL
+
+    let nPages = int(tbl[0].segs[sIdx].numPages)
+    let span   = u64(nPages) * pmm.PAGE_SIZE
+    let prevMmapNext = core.tcbs[idx].mmapNext
+    var va: u64 = 0
+    if shmaddr == 0 {
+        va = prevMmapNext
+        if va == 0 { va = uaccess.USER_MMAP_BASE }
+        if va >= 0x0000_7fff_0000_0000 || span >= (0x0000_7fff_0000_0000 - va) {
+            return ~u64(11)
+        }
+        core.tcbs[idx].mmapNext = va + span
+    } else {
+        va = if (shmflg & SHM_RND) != 0 { shmaddr & pmm.PAGE_MASK } else { shmaddr }
+        if (va & 0xfff) != 0 || va < 0x10000 || va >= uaccess.USER_STACK_TOP || span > (uaccess.USER_STACK_TOP - va) {
+            return ~u64(21)
+        }
+    }
+
+    var aSlot: int = -1
+    for a in 0..MAX_SHM_ATTACH {
+        if tbl[0].attaches[a].used == 0 { aSlot = a; break }
+    }
+    if aSlot < 0 {
+        if shmaddr == 0 { core.tcbs[idx].mmapNext = prevMmapNext }
+        return ~u64(11)
+    }
+
+    let flPhys = tbl[0].segs[sIdx].frameListPhys
+    let frames = pm.sliceMut[u64](flPhys, SHM_MAX_PAGES)
+    let cr3    = core.tcbs[idx].regs.cr3
+    let flags  = vm.PTE_NX | vm.PTE_SHARED | (if (shmflg & SHM_RDONLY) != 0 { 0 } else { vm.PTE_WRITABLE })
+    var lastPdKey: u64  = ~u64(0)
+    var lastPtPhys: u64 = 0
+    var mapped = 0
+    while mapped < nPages {
+        let pVa = va + u64(mapped) * pmm.PAGE_SIZE
+        match vm.mapUserPageFast(mut &core.pool, pm, cr3, pVa, frames[mapped], flags, mut &lastPdKey, mut &lastPtPhys) {
+            Ok(_) {
+                core.pool.incRef(pm, frames[mapped])
+                mapped += 1
+            }
+            Err(_) {
+                for u in 0..mapped {
+                    let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, va + u64(u) * pmm.PAGE_SIZE)
+                }
+                if shmaddr == 0 { core.tcbs[idx].mmapNext = prevMmapNext }
+                return ~u64(11)
+            }
+        }
+    }
+
+    let owner = byte(core.fdOwner(idx))
+    tbl[0].attaches[aSlot] = ShmAttach{
+        used: 1,
+        ownerIdx: owner,
+        pad: 0,
+        shmid: shmid,
+        va: va,
+        numPages: u32(nPages),
+        pad2: 0
+    }
+    tbl[0].segs[sIdx].nattch += 1
+    tbl[0].segs[sIdx].lpid = u32(if core.tcbs[idx].tgid != 0 { core.tcbs[idx].tgid } else { core.tcbs[idx].id })
+    return va
+}
+
+pub fn sysShmdt(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, shmaddr: u64, outNeedFlush: mut &bool): u64 {
+    outNeedFlush = false
+    if core.shmTablePhys == 0 || shmaddr == 0 || (shmaddr & 0xfff) != 0 { return ~u64(21) }
+    let tbl   = pm.sliceMut[ShmTable](core.shmTablePhys, 1)
+    let owner = byte(core.fdOwner(idx))
+    var aSlot: int = -1
+    for a in 0..MAX_SHM_ATTACH {
+        if tbl[0].attaches[a].used != 0 && tbl[0].attaches[a].ownerIdx == owner && tbl[0].attaches[a].va == shmaddr {
+            aSlot = a
+            break
+        }
+    }
+    if aSlot < 0 { return ~u64(21) } // -EINVAL
+
+    let shmid  = tbl[0].attaches[aSlot].shmid
+    let nPages = int(tbl[0].attaches[aSlot].numPages)
+    let cr3    = core.tcbs[idx].regs.cr3
+    for p in 0..nPages {
+        let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, shmaddr + u64(p) * pmm.PAGE_SIZE)
+    }
+    outNeedFlush = true
+    tbl[0].attaches[aSlot] = zeroAttach()
+
+    let sIdx = findSegById(&tbl[0], shmid)
+    if sIdx >= 0 {
+        if tbl[0].segs[sIdx].nattch > 0 { tbl[0].segs[sIdx].nattch -= 1 }
+        tbl[0].segs[sIdx].lpid = u32(if core.tcbs[idx].tgid != 0 { core.tcbs[idx].tgid } else { core.tcbs[idx].id })
+        if tbl[0].segs[sIdx].rmid && tbl[0].segs[sIdx].nattch == 0 {
+            destroySeg(core, pm, mut &tbl[0], sIdx)
+        }
+    }
+    return 0
+}
+
+pub fn sysShmctl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, shmidU64: u64, cmdU64: u64, bufVa: u64): u64 {
+    if core.shmTablePhys == 0 { return ~u64(21) }
+    let tbl   = pm.sliceMut[ShmTable](core.shmTablePhys, 1)
+    let shmid = i32(u32(shmidU64 & 0xffff_ffff))
+    let sIdx  = findSegById(&tbl[0], shmid)
+    if sIdx < 0 { return ~u64(21) }
+
+    let cmd = cmdU64 & 0xff
+    if cmd == IPC_RMID {
+        tbl[0].segs[sIdx].rmid = true
+        tbl[0].segs[sIdx].key  = 0
+        if tbl[0].segs[sIdx].nattch == 0 {
+            destroySeg(core, pm, mut &tbl[0], sIdx)
+        }
+        return 0
+    }
+    if cmd == IPC_SET {
+        return 0
+    }
+    if cmd == IPC_STAT {
+        if bufVa == 0 { return ~u64(13) } // -EFAULT
+        var ds: [112]byte = [0; 112]
+        let s = tbl[0].segs[sIdx]
+        ring.putI32LE(mut &ds, 0, s.key)
+        ring.putU32LE(mut &ds, 4, core.tcbs[idx].euid)
+        ring.putU32LE(mut &ds, 8, core.tcbs[idx].egid)
+        ring.putU32LE(mut &ds, 12, core.tcbs[idx].uid)
+        ring.putU32LE(mut &ds, 16, core.tcbs[idx].gid)
+        ds[20] = byte(s.mode & 0xff)
+        ds[21] = byte((s.mode >> 8) & 0xff)
+        ring.putU64LE(mut &ds, 48, s.size)
+        ring.putU32LE(mut &ds, 80, s.cpid)
+        ring.putU32LE(mut &ds, 84, s.lpid)
+        ring.putU64LE(mut &ds, 88, u64(s.nattch))
+        return if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, bufVa, &ds) { 0 } else { ~u64(13) }
+    }
+    return ~u64(21) // -EINVAL
+}
+
+pub fn onFork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, childIdx: int, parentIdx: int) {
+    if core.shmTablePhys == 0 { return }
+    let tbl    = pm.sliceMut[ShmTable](core.shmTablePhys, 1)
+    let pOwner = byte(core.fdOwner(parentIdx))
+    for a in 0..MAX_SHM_ATTACH {
+        if tbl[0].attaches[a].used != 0 && tbl[0].attaches[a].ownerIdx == pOwner {
+            for dst in 0..MAX_SHM_ATTACH {
+                if tbl[0].attaches[dst].used == 0 {
+                    tbl[0].attaches[dst] = tbl[0].attaches[a]
+                    tbl[0].attaches[dst].ownerIdx = byte(childIdx)
+                    let sIdx = findSegById(&tbl[0], tbl[0].attaches[a].shmid)
+                    if sIdx >= 0 { tbl[0].segs[sIdx].nattch += 1 }
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn rebindOwner(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, oldOwner: int, newOwner: int) {
+    if core.shmTablePhys == 0 || oldOwner == newOwner { return }
+    let tbl = pm.sliceMut[ShmTable](core.shmTablePhys, 1)
+    for a in 0..MAX_SHM_ATTACH {
+        if tbl[0].attaches[a].used != 0 && tbl[0].attaches[a].ownerIdx == byte(oldOwner) {
+            tbl[0].attaches[a].ownerIdx = byte(newOwner)
+        }
+    }
+}
+
+pub fn detachAllForTcb(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.shmTablePhys == 0 { return }
+    let tbl = pm.sliceMut[ShmTable](core.shmTablePhys, 1)
+    let owner = byte(idx)
+    for a in 0..MAX_SHM_ATTACH {
+        if tbl[0].attaches[a].used != 0 && tbl[0].attaches[a].ownerIdx == owner {
+            let shmid = tbl[0].attaches[a].shmid
+            tbl[0].attaches[a] = zeroAttach()
+            let sIdx = findSegById(&tbl[0], shmid)
+            if sIdx >= 0 {
+                if tbl[0].segs[sIdx].nattch > 0 { tbl[0].segs[sIdx].nattch -= 1 }
+                if tbl[0].segs[sIdx].rmid && tbl[0].segs[sIdx].nattch == 0 {
+                    destroySeg(core, pm, mut &tbl[0], sIdx)
+                }
+            }
+        }
+    }
+}
+
+pub fn cleanupAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.shmTablePhys == 0 { return }
+    let tbl = pm.sliceMut[ShmTable](core.shmTablePhys, 1)
+    for i in 0..MAX_SHM_SEGS {
+        if tbl[0].segs[i].used {
+            destroySeg(core, pm, mut &tbl[0], i)
+        }
+    }
+    core.pool.freeFrame(pm, core.shmTablePhys)
+    core.shmTablePhys = 0
+}
