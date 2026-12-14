@@ -20,9 +20,16 @@ const STATUS_DRIVER: byte      = 2
 const STATUS_DRIVER_OK: byte   = 4
 const STATUS_FEATURES_OK: byte = 8
 
+const VRING_DESC_F_NEXT: u16  = 1
 const VRING_DESC_F_WRITE: u16 = 2
 
-const VIRTIO_NET_F_MAC_BIT: u32 = 1 << 5
+const VIRTIO_NET_F_CSUM_BIT: u32      = 1 << 0
+const VIRTIO_NET_F_MAC_BIT: u32       = 1 << 5
+const VIRTIO_NET_F_HOST_TSO4_BIT: u32 = 1 << 11
+
+pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: byte = 1
+pub const VIRTIO_NET_HDR_GSO_NONE: byte     = 0
+pub const VIRTIO_NET_HDR_GSO_TCPV4: byte    = 1
 const VIRTIO_NET_HDR_SIZE: int  = 12
 const RX_SLOT_BYTES: int        = 2048
 const TX_SLOT_BYTES: int        = 2048
@@ -49,8 +56,20 @@ pub type VirtqUsedElem = extern value record {
     pub len: u32
 }
 
+pub type VirtioNetHdr = extern value record {
+    pub flags: byte
+    pub gsoType: byte
+    pub hdrLen: u16
+    pub gsoSize: u16
+    pub csumStart: u16
+    pub csumOffset: u16
+    pub numBuffers: u16
+}
+
 pub type CoreNetDev = value record {
     pub ready: bool
+    pub txCsumOffload: bool
+    pub txTso4: bool
     pub pciDev: byte
     pub mac: [6]byte
     pub rxPage0Phys: u64
@@ -71,6 +90,8 @@ pub type CoreNetDev = value record {
 pub fn (CoreNetDev) empty(): CoreNetDev {
     return CoreNetDev{
         ready: false,
+        txCsumOffload: false,
+        txTso4: false,
         pciDev: 0xff,
         mac: [0; 6],
         rxPage0Phys: 0,
@@ -189,7 +210,15 @@ pub fn initOnBsp(
 
     arch.mmioWrite32(commonVa + 0, 0)
     let devFeat0 = arch.mmioRead32(commonVa + 4)
-    let drvFeat0 = devFeat0 & VIRTIO_NET_F_MAC_BIT
+    let hasCsum  = (devFeat0 & VIRTIO_NET_F_CSUM_BIT) != 0
+    let hasTso4  = hasCsum && ((devFeat0 & VIRTIO_NET_F_HOST_TSO4_BIT) != 0)
+    var drvFeat0 = devFeat0 & VIRTIO_NET_F_MAC_BIT
+    if hasCsum {
+        drvFeat0 = drvFeat0 | VIRTIO_NET_F_CSUM_BIT
+    }
+    if hasTso4 {
+        drvFeat0 = drvFeat0 | VIRTIO_NET_F_HOST_TSO4_BIT
+    }
     arch.mmioWrite32(commonVa + 8, 0)
     arch.mmioWrite32(commonVa + 12, drvFeat0)
 
@@ -270,6 +299,8 @@ pub fn initOnBsp(
 
     return Ok(CoreNetDev{
         ready: true,
+        txCsumOffload: hasCsum,
+        txTso4: hasTso4,
         pciDev: dev,
         mac: mac,
         rxPage0Phys: rxPage0Phys,
@@ -336,11 +367,7 @@ pub fn repostRx(net: mut &CoreNetDev, pm: arch.PhysMapper, slot: int) {
     arch.mmioWrite16(net.rxDoorbellVa, 0)
 }
 
-pub fn allocTxBuf(net: mut &CoreNetDev, pm: arch.PhysMapper, flen: int): u64 {
-    if !net.ready || flen <= 0 || VIRTIO_NET_HDR_SIZE + flen > TX_SLOT_BYTES {
-        return 0
-    }
-    // Drain TX used ring and ensure TX slot is free before reusing it
+fn waitFreeTxSlot(net: mut &CoreNetDev, pm: arch.PhysMapper): int {
     let txUsedHdr32 = pm.sliceMut[u32](net.txPage1Phys, 1)
     while (net.txIdx -% net.txLastUsedIdx) >= u16(TX_SLOT_COUNT) {
         let devUsed = u16(arch.loadAcquireU32(&txUsedHdr32[0]) >> 16)
@@ -351,13 +378,28 @@ pub fn allocTxBuf(net: mut &CoreNetDev, pm: arch.PhysMapper, flen: int): u64 {
         }
     }
     net.txLastUsedIdx = u16(arch.loadAcquireU32(&txUsedHdr32[0]) >> 16)
+    return int(net.txIdx) & TX_SLOT_MASK
+}
 
-    let slot    = int(net.txIdx) & TX_SLOT_MASK
-    let bufPhys = net.txBufsPhys + u64(slot * TX_SLOT_BYTES)
-    let hdr     = pm.sliceMut[byte](bufPhys, VIRTIO_NET_HDR_SIZE)
-    for i in 0..VIRTIO_NET_HDR_SIZE {
-        hdr[i] = 0
+fn publishTxDesc(net: mut &CoreNetDev, pm: arch.PhysMapper, headDesc: int) {
+    let txAvail = pm.sliceMut[u16](net.txPage0Phys + OFF_AVAIL + 4, TX_QUEUE_SIZE)
+    txAvail[int(net.txAvailIdx) & TX_QUEUE_MASK] = u16(headDesc)
+    net.txAvailIdx = net.txAvailIdx +% 1
+    net.txIdx      = net.txIdx +% 1
+
+    let txAvailHdr32 = pm.sliceMut[u32](net.txPage0Phys + OFF_AVAIL, 1)
+    arch.storeReleaseU32(mut &txAvailHdr32[0], u32(net.txAvailIdx) << 16)
+    arch.mmioWrite16(net.txDoorbellVa, 1)
+}
+
+pub fn allocTxBuf(net: mut &CoreNetDev, pm: arch.PhysMapper, flen: int): u64 {
+    if !net.ready || flen <= 0 || VIRTIO_NET_HDR_SIZE + flen > TX_SLOT_BYTES {
+        return 0
     }
+    let slot    = waitFreeTxSlot(net, pm)
+    let bufPhys = net.txBufsPhys + u64(slot * TX_SLOT_BYTES)
+    let hdr     = pm.sliceMut[VirtioNetHdr](bufPhys, 1)
+    hdr[0]      = VirtioNetHdr{ flags: 0, gsoType: 0, hdrLen: 0, gsoSize: 0, csumStart: 0, csumOffset: 0, numBuffers: 0 }
     return bufPhys
 }
 
@@ -365,23 +407,66 @@ pub fn submitTxBuf(net: mut &CoreNetDev, pm: arch.PhysMapper, bufPhys: u64, flen
     if !net.ready || bufPhys == 0 {
         return false
     }
-    let slot    = int(net.txIdx) & TX_SLOT_MASK
+    let d0      = (int(net.txIdx) & TX_SLOT_MASK) * 2
     let txDescs = pm.sliceMut[VirtqDesc](net.txPage0Phys + OFF_DESC, TX_QUEUE_SIZE)
-    txDescs[slot] = VirtqDesc{
+    txDescs[d0] = VirtqDesc{
         addr: bufPhys,
         len: u32(VIRTIO_NET_HDR_SIZE + flen),
         flags: 0,
         next: 0
     }
+    publishTxDesc(net, pm, d0)
+    return true
+}
 
-    let txAvail = pm.sliceMut[u16](net.txPage0Phys + OFF_AVAIL + 4, TX_QUEUE_SIZE)
-    txAvail[int(net.txAvailIdx) & TX_QUEUE_MASK] = u16(slot)
-    net.txAvailIdx = net.txAvailIdx +% 1
-    net.txIdx      = net.txIdx +% 1
-
-    let txAvailHdr32 = pm.sliceMut[u32](net.txPage0Phys + OFF_AVAIL, 1)
-    arch.storeReleaseU32(mut &txAvailHdr32[0], u32(net.txAvailIdx) << 16)
-    arch.mmioWrite16(net.txDoorbellVa, 1)
+pub fn (net: mut &CoreNetDev) txFrameScatter(
+    pm: arch.PhysMapper,
+    ethIpTcpHdr: &[byte],
+    payloadPhys: u64,
+    payloadLen: int,
+    hdrFlags: byte,
+    gsoType: byte,
+    hdrLen: u16,
+    gsoSize: u16,
+    csumStart: u16,
+    csumOffset: u16
+): bool {
+    let hlen = len(ethIpTcpHdr)
+    if !net.ready || payloadPhys == 0 || payloadLen <= 0 || VIRTIO_NET_HDR_SIZE + hlen > TX_SLOT_BYTES {
+        return false
+    }
+    let slot        = waitFreeTxSlot(net, pm)
+    let hdrSlotPhys = net.txBufsPhys + u64(slot * TX_SLOT_BYTES)
+    let vhdr        = pm.sliceMut[VirtioNetHdr](hdrSlotPhys, 1)
+    vhdr[0] = VirtioNetHdr{
+        flags: hdrFlags,
+        gsoType: gsoType,
+        hdrLen: hdrLen,
+        gsoSize: gsoSize,
+        csumStart: csumStart,
+        csumOffset: csumOffset,
+        numBuffers: 0
+    }
+    let dstHdr = pm.sliceMut[byte](hdrSlotPhys + u64(VIRTIO_NET_HDR_SIZE), hlen)
+    for i in 0..hlen {
+        dstHdr[i] = ethIpTcpHdr[i]
+    }
+    let d0      = slot * 2
+    let d1      = d0 + 1
+    let txDescs = pm.sliceMut[VirtqDesc](net.txPage0Phys + OFF_DESC, TX_QUEUE_SIZE)
+    txDescs[d0] = VirtqDesc{
+        addr: hdrSlotPhys,
+        len: u32(VIRTIO_NET_HDR_SIZE + hlen),
+        flags: VRING_DESC_F_NEXT,
+        next: u16(d1)
+    }
+    txDescs[d1] = VirtqDesc{
+        addr: payloadPhys,
+        len: u32(payloadLen),
+        flags: 0,
+        next: 0
+    }
+    publishTxDesc(net, pm, d0)
     return true
 }
 
