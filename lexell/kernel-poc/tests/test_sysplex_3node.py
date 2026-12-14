@@ -343,6 +343,7 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 if i == 0:
                     e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -659,6 +660,7 @@ int main(void) {
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 if i == 0:
                     e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -916,6 +918,7 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 if i == 0:
                     e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -1220,6 +1223,7 @@ def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Pa
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 if i == 0:
                     e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -1619,6 +1623,7 @@ int main(int argc, char **argv) {
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 if i == 0:
                     e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -2039,6 +2044,7 @@ int main(int argc, char **argv) {
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
                 if i == 0:
                     e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -2264,6 +2270,7 @@ def run_gate_56(tmpdir: Path, kbuild: Path) -> None:
                 e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
                 if i == 0:
                     e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
                     e2e.add_tar_bytes(tf, "bin/sysplex_echo_svc", svc_elf.read_bytes(), 0o755)
                     e2e.add_tar_bytes(tf, "etc/gate56_joiner.txt", f"ip=10.42.0.14\npub={n3_pub}\n".encode(), 0o644)
                 for arcname, real_path in sorted(host_libs.items()):
@@ -2385,6 +2392,301 @@ def run_gate_56(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def run_gate_57(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 57] Booting 3-VM live KVM cluster for Ed25519 :9442 Auth, Replay Window, Fuzz & Ring-0 Mgmt Fencing...")
+    g57_dir = tmpdir / "gate57_sysplex"
+    g57_dir.mkdir(parents=True, exist_ok=True)
+
+    lexplex_bin, probe_bin = compile_sysplex_bins(g57_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
+
+    init_elf = g57_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+
+    fence_c = r"""
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static int check_connect(int sock_type, const char *ip, int port, int *err_out) {
+    int fd = socket(AF_INET, sock_type, 0);
+    if (fd < 0) { *err_out = errno; return -1; }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = inet_addr(ip);
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    int e = errno;
+    close(fd);
+    *err_out = e;
+    return (rc == -1 && e == EACCES) ? 0 : -1;
+}
+
+static int check_sendto(int sock_type, const char *ip, int port, int *err_out) {
+    int fd = socket(AF_INET, sock_type, 0);
+    if (fd < 0) { *err_out = errno; return -1; }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = inet_addr(ip);
+    const char buf[4] = {'T','E','S','T'};
+    ssize_t rc = sendto(fd, buf, sizeof(buf), 0, (struct sockaddr *)&sa, sizeof(sa));
+    int e = errno;
+    close(fd);
+    *err_out = e;
+    return (rc == -1 && e == EACCES) ? 0 : -1;
+}
+
+static int check_sendmsg_udp(const char *ip, int port, int *err_out) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { *err_out = errno; return -1; }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = inet_addr(ip);
+    char buf[4] = {'M','S','G','!'};
+    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &sa;
+    msg.msg_namelen = sizeof(sa);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    ssize_t rc = sendmsg(fd, &msg, 0);
+    int e = errno;
+    close(fd);
+    *err_out = e;
+    return (rc == -1 && e == EACCES) ? 0 : -1;
+}
+
+int main(int argc, char **argv) {
+    int listen_port = (argc > 1) ? atoi(argv[1]) : 18097;
+    const char *node_ip = (argc > 2) ? argv[2] : "10.42.0.12";
+
+    int e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0, e8 = 0, e9 = 0, e10 = 0;
+    int ok = 1;
+    if (check_connect(SOCK_STREAM, node_ip, 9440, &e1) != 0) ok = 0;
+    if (check_connect(SOCK_STREAM, node_ip, 9442, &e2) != 0) ok = 0;
+    if (check_connect(SOCK_STREAM, "127.0.0.1", 9442, &e3) != 0) ok = 0;
+    if (check_connect(SOCK_DGRAM, node_ip, 9441, &e4) != 0) ok = 0;
+    if (check_sendto(SOCK_DGRAM, node_ip, 9440, &e5) != 0) ok = 0;
+    if (check_sendto(SOCK_DGRAM, node_ip, 9441, &e6) != 0) ok = 0;
+    if (check_sendto(SOCK_DGRAM, node_ip, 9442, &e7) != 0) ok = 0;
+    if (check_sendto(SOCK_STREAM, node_ip, 9442, &e8) != 0) ok = 0;
+    if (check_sendmsg_udp(node_ip, 9441, &e9) != 0) ok = 0;
+    if (check_connect(SOCK_STREAM, "127.0.0.1", 9440, &e10) != 0) ok = 0;
+
+    char body[512];
+    int blen = snprintf(body, sizeof(body),
+        "%s tcp9440=%d tcp9442=%d lb9442=%d udp_conn9441=%d udp_send9440=%d udp_send9441=%d udp_send9442=%d tcp_send9442=%d sendmsg9441=%d lb9440=%d\n",
+        ok ? "GATE57_FENCE_PASS" : "GATE57_FENCE_FAIL",
+        e1, e2, e3, e4, e5, e6, e7, e8, e9, e10);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in lsa;
+    memset(&lsa, 0, sizeof(lsa));
+    lsa.sin_family = AF_INET;
+    lsa.sin_port = htons((uint16_t)listen_port);
+    lsa.sin_addr.s_addr = INADDR_ANY;
+    if (bind(lfd, (struct sockaddr *)&lsa, sizeof(lsa)) != 0 || listen(lfd, 8) != 0) {
+        return 2;
+    }
+    for (;;) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) continue;
+        char rbuf[512];
+        ssize_t _rr = read(cfd, rbuf, sizeof(rbuf));
+        (void)_rr;
+        char resp[1024];
+        int rlen = snprintf(resp, sizeof(resp),
+            "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+            blen, body);
+        ssize_t _rw = write(cfd, resp, (size_t)rlen);
+        (void)_rw;
+        close(cfd);
+    }
+    return 0;
+}
+"""
+    (g57_dir / "gate57_tenant_fence.c").write_text(fence_c)
+    fence_elf = g57_dir / "gate57_tenant_fence.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(g57_dir / "gate57_tenant_fence.c"),
+        "-o", str(fence_elf),
+    ])
+
+    conf_dir = g57_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    sw = L2VirtualSwitch()
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = g57_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/gate57_tenant_fence", fence_elf.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate57", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"sysplex{i}", str(ext4_img)])
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 45.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 57 Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    live_list: list[int] = []
+    for i in range(3):
+        if "GATE57_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 57 Node {i} missing GATE57_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 57 Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        live_list.append(lp)
+        if lp != 60:
+            raise RuntimeError(f"Gate 57 Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    for marker in (
+        "GATE57_STEP_A_UNSIGNED_401_PASS",
+        "GATE57_STEP_B_TAMPER_403_PASS",
+        "GATE57_STEP_C_REPLAY_403_PASS",
+        "GATE57_STEP_D_STALE_TS_403_PASS",
+        "GATE57_STEP_E_JSON_FUZZ_400_PASS",
+        "GATE57_STEP_F_SIGNED_CTL_200_PASS",
+        "GATE57_STEP_G_RING0_FENCE_EACCES_PASS",
+        "GATE57_PROBE_PASS",
+    ):
+        if marker not in full_logs[0]:
+            raise RuntimeError(f"Gate 57 Node 0 missing {marker}:\n{full_logs[0]}")
+
+    auth_syslog = [s for s in sw.syslog_udp_5140 if "AUTH_REJECT" in s]
+    if not auth_syslog:
+        raise RuntimeError(f"Gate 57 L2 switch captured 0 RFC 5424 AUTH_REJECT syslog datagrams: {sw.syslog_udp_5140}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 57 node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    m_b = re.search(r"GATE57_STEP_B_TAMPER_403_PASS auth_failures_before=(\d+) auth_failures_after=(\d+)", full_logs[0])
+    m_e = re.search(r"GATE57_STEP_E_JSON_FUZZ_400_PASS cases=(\d+)", full_logs[0])
+    m_g = re.search(r"GATE57_STEP_G_RING0_FENCE_EACCES_PASS (.+)", full_logs[0])
+    assert m_b and m_e and m_g
+    print(
+        f"  PASS Gate 57 (Control HTTP Ed25519 Auth + 4096-Replay + JSON Fuzz + Ring-0 Mgmt Fencing): "
+        f"auth_failures={m_b.group(1)}->{m_b.group(2)}, syslog_auth_reject={len(auth_syslog)}, "
+        f"fuzz_400={m_e.group(1)}, fence=({m_g.group(1)}), live_pages={live_list}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -2400,9 +2702,10 @@ def main() -> int:
         test_gate51_real_oci_lexcas_dedup_and_shared_ram(tmpdir, kbuild)
         run_gate_52(tmpdir, kbuild)
         run_gate_56(tmpdir, kbuild)
+        run_gate_57(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51, 52 & 56 (LEXSYSPLEX MILESTONES S1..S7A) PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52, 56 & 57 (LEXSYSPLEX MILESTONES S1..S7B) PASSED!")
     let_unused = fuzz_line
     return 0
 

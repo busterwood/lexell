@@ -9,6 +9,7 @@ import "strings"
 import "binary"
 import "time"
 import "ffi"
+import "json"
 import "./lexplex_conf" as conf
 import "./lexplex_gossip" as gossip
 import "./lexplex_dns" as dns
@@ -259,6 +260,7 @@ fn handleAcceptedPeer(arg: AcceptConnArg): int {
 }
 
 pub type ListenArg = record {
+    pub bindIp: str
     pub port: int
     pub auth: task.Shared[raft.AuthConfig]
     pub boxes: task.Shared[[]task.Shared[PeerOutbox]]
@@ -267,8 +269,8 @@ pub type ListenArg = record {
 }
 
 pub fn peerListenTask(arg: ListenArg): int {
-    let ListenArg{port: port, auth: auth, boxes: boxes, mbox: mbox, stopFlag: stopFlag} = move(arg)
-    let lr = net.listen(&("0.0.0.0:" + port.toStr()))
+    let ListenArg{bindIp: bindIp, port: port, auth: auth, boxes: boxes, mbox: mbox, stopFlag: stopFlag} = move(arg)
+    let lr = net.listen(&(bindIp + ":" + port.toStr()))
     if lr.isErr() {
         eprintln("[lexplex] raft listen :" + port.toStr() + " failed: " + lr.unwrapErr().toStr())
         return 1
@@ -729,6 +731,11 @@ pub type CachedVipConn = record {
     pub conn: net.Conn
 }
 
+pub type NonceSlot = value record {
+    pub lo: u64
+    pub hi: u64
+}
+
 pub type RuntimeState = record {
     pub svcPid: i32
     pub vipRoutes: []VipEntry
@@ -750,6 +757,10 @@ pub type RuntimeState = record {
     pub rolloutsTotal: int
     pub rollbacksTotal: int
     pub casHits: int
+    pub authFailuresTotal: int
+    pub replayRing: []NonceSlot
+    pub replayCount: int
+    pub replayHead: int
     pub syslogEvents: []str
 }
 
@@ -862,34 +873,34 @@ pub fn spawnLocalService(
     httpPort: int,
     rt: &task.Shared[RuntimeState],
     dnsSt: &task.Shared[dns.DnsState],
-    bodyStr: &str
+    req: &conf.SpawnReq
 ): Result[str, str] {
     let t0Ns = time.monotonicNs()
-    let svcName = conf.parseJsonField(bodyStr, "name")
-    let mhash = conf.parseJsonField(bodyStr, "manifestHash")
-    let vipStr = conf.parseJsonField(bodyStr, "vipIp")
-    let srcIp = conf.parseJsonField(bodyStr, "sourceIp")
-    let roleStr = conf.parseJsonField(bodyStr, "role")
-    let svcId = conf.parseJsonInt(bodyStr, "serviceId")
-    let gen = conf.parseJsonInt(bodyStr, "generation")
-    let targetPort = conf.parseJsonInt(bodyStr, "targetPort")
-    let vipPortR = conf.parseJsonInt(bodyStr, "vipPort")
+    let svcName = conf.optStr(&req.name)
+    let mhash = req.manifestHash.clone()
+    let vipStr = conf.optStr(&req.vipIp)
+    let srcIp = conf.optStr(&req.sourceIp)
+    let roleStr = conf.optStr(&req.role)
+    let svcId = conf.optInt(&req.serviceId, 0)
+    let gen = conf.optInt(&req.generation, 0)
+    let targetPort = conf.optInt(&req.targetPort, 0)
+    let vipPortR = conf.optInt(&req.vipPort, -1)
     let vipPort = if vipPortR > 0 { vipPortR } else { targetPort }
-    let qosClass = conf.parseJsonInt(bodyStr, "qosClass")
-    let capsMask = conf.parseJsonInt(bodyStr, "capsMask")
-    let memLimit = conf.parseJsonInt(bodyStr, "memLimitPages")
-    let polR = conf.parseJsonInt(bodyStr, "partitionPolicy")
+    let qosClass = conf.optInt(&req.qosClass, 0)
+    let capsMask = conf.optInt(&req.capsMask, 0)
+    let memLimit = conf.optInt(&req.memLimitPages, 0)
+    let polR = conf.optInt(&req.partitionPolicy, 0)
     let pol = if polR >= 0 { polR } else { 0 }
-    let detPair = conf.parseJsonInt(bodyStr, "deterministicPair") > 0
-    let isRootfs = conf.parseJsonBool(bodyStr, "rootfs")
-    let countR = conf.parseJsonInt(bodyStr, "count")
+    let detPair = conf.optInt(&req.deterministicPair, 0) > 0
+    let isRootfs = conf.optBool(&req.rootfs, false)
+    let countR = conf.optInt(&req.count, 1)
     let spawnCount = if countR > 1 { countR } else { 1 }
-    let arg1 = conf.parseJsonField(bodyStr, "arg1")
-    let arg2 = conf.parseJsonField(bodyStr, "arg2")
-    let arg3 = conf.parseJsonField(bodyStr, "arg3")
-    let arg4 = conf.parseJsonField(bodyStr, "arg4")
-    let arg5 = conf.parseJsonField(bodyStr, "arg5")
-    let arg6 = conf.parseJsonField(bodyStr, "arg6")
+    let arg1 = conf.optStr(&req.arg1)
+    let arg2 = conf.optStr(&req.arg2)
+    let arg3 = conf.optStr(&req.arg3)
+    let arg4 = conf.optStr(&req.arg4)
+    let arg5 = conf.optStr(&req.arg5)
+    let arg6 = conf.optStr(&req.arg6)
 
     var peerAddrs: []str = []
     if len(srcIp) > 0 { append(mut &peerAddrs, srcIp + ":" + httpPort.toStr()) }
@@ -1220,7 +1231,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                 match findClusterPeerIp(&cp, needRenewLeader) {
                     Some(lip) {
                         let lAddr = lip + ":" + cfg.httpPort.toStr()
-                        match conf.httpCallFor(&lAddr, "GET /lease/renew HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 80) {
+                        match conf.signedHttpCallFor(&lAddr, "GET", "/lease/renew", "", "peer", cfg.nodeId, &cfg.nodeSeed, 80) {
                             Ok(resp) {
                                 if strings.indexOf(&resp, "\"ok\":true", 0) >= 0 { renewed = true }
                             }
@@ -1270,10 +1281,19 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                     let promoOk = strings.indexOf(&pRes.unwrapOr(""), "PROMOTE_OK", 0) >= 0
                     if promoOk {
                         let tAfterPromoNs = time.monotonicNs()
-                        let vBody = "{\"name\":\"" + svcName + "\",\"vipIp\":\"" + vipIp + "\",\"targetIp\":\"" + stbIp +
-                                    "\",\"vipPort\":" + vipPort.toStr() + ",\"targetNode\":" + stbNode.toStr() +
-                                    ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
-                                    ",\"enclaveId\":1,\"serviceId\":" + svcId.toStr() + ",\"generation\":" + newGen.toStr() + "}"
+                        let vReqObj = conf.VipSyncReq{
+                            name: Some(svcName.clone()),
+                            vipIp: vipIp.clone(),
+                            targetIp: stbIp.clone(),
+                            vipPort: vipPort,
+                            targetNode: stbNode,
+                            targetPort: tgtPort,
+                            qosClass: Some(qosClass),
+                            enclaveId: Some(1),
+                            serviceId: Some(svcId),
+                            generation: Some(newGen)
+                        }
+                        let vBody = json.encode(&vReqObj)
                         let peers = snapshotClusterPeers(&cp)
                         for peer in &peers {
                             if peer.id == leasePrimary { continue }
@@ -1287,9 +1307,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                                 let _av2 = applyVipTable(&rt, &gossipSt)
                             } else {
                                 let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-                                let vReq = "POST /vip/sync HTTP/1.1\r\nHost: " + pAddr + "\r\nContent-Length: " +
-                                           len(vBody).toStr() + "\r\nConnection: close\r\n\r\n" + vBody
-                                let _vr = conf.httpCallFor(&pAddr, &vReq, 500)
+                                let _vr = conf.signedHttpCallFor(&pAddr, "POST", "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSeed, 500)
                             }
                         }
                         let tAfterVipNs = time.monotonicNs()

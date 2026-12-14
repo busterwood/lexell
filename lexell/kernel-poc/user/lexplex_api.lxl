@@ -10,6 +10,10 @@ import "fs"
 import "strings"
 import "time"
 import "ffi"
+import "json"
+import "binary"
+import "crypto_ecc" as ecc
+import "crypto_hash" as ch
 import "./lexplex_conf" as conf
 import "./lexplex_gossip" as gossip
 import "./lexplex_dns" as dns
@@ -414,7 +418,7 @@ fn handleGetClusterNodes(
     conf.httpReply(c, "200 OK", &js)
 }
 
-fn syncVipRoutesToNode(rtSt: &task.Shared[rt.RuntimeState], peerIp: &str, httpPort: int) {
+fn syncVipRoutesToNode(cfg: &conf.SysplexConf, rtSt: &task.Shared[rt.RuntimeState], peerIp: &str, httpPort: int) {
     var routes: []rt.VipEntry = []
     var namesBySvcId: FastMap[int, str] = newFastMap()
     rtSt.with(fn(r: mut &rt.RuntimeState) {
@@ -427,17 +431,30 @@ fn syncVipRoutesToNode(rtSt: &task.Shared[rt.RuntimeState], peerIp: &str, httpPo
     let pAddr = peerIp + ":" + httpPort.toStr()
     for ve in &routes {
         let svcName = namesBySvcId.getOr(&ve.serviceId, "")
-        let vBody = "{\"name\":\"" + conf.jsonEscape(&svcName) +
-                    "\",\"vipIp\":\"" + conf.formatIpv4U32(ve.vipIp) +
-                    "\",\"targetIp\":\"" + conf.formatIpv4U32(ve.targetIp) +
-                    "\",\"vipPort\":" + int(ve.vipPort).toStr() +
-                    ",\"targetNode\":" + ve.targetNode.toStr() +
-                    ",\"targetPort\":" + int(ve.targetPort).toStr() +
-                    ",\"qosClass\":" + ve.qosClass.toStr() +
-                    ",\"enclaveId\":" + ve.enclaveId.toStr() +
-                    ",\"serviceId\":" + ve.serviceId.toStr() +
-                    ",\"generation\":" + ve.generation.toStr() + "}"
-        let _vr = conf.postJson(&pAddr, "/vip/sync", &vBody)
+        let vObj = conf.VipSyncReq{
+            name: Some(svcName),
+            vipIp: conf.formatIpv4U32(ve.vipIp),
+            targetIp: conf.formatIpv4U32(ve.targetIp),
+            vipPort: int(ve.vipPort),
+            targetNode: ve.targetNode,
+            targetPort: int(ve.targetPort),
+            qosClass: Some(ve.qosClass),
+            enclaveId: Some(ve.enclaveId),
+            serviceId: Some(ve.serviceId),
+            generation: Some(ve.generation)
+        }
+        let vBody = json.encode(&vObj)
+        let _vr = conf.signedPostJson(&pAddr, "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSeed)
+    }
+}
+
+fn decodeBody[T: Deserialize](c: &net.Conn, bodyStr: &str): Option[T] {
+    match json.decode[T](bodyStr) {
+        Ok(v) { return Some(v) }
+        Err(e) {
+            conf.httpReply(c, "400 Bad Request", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e.toStr()) + "\"}\n"))
+            return None
+        }
     }
 }
 
@@ -451,16 +468,19 @@ fn handlePostClusterNodes(
     rtSt: &task.Shared[rt.RuntimeState],
     bodyStr: &str
 ) {
-    let action = conf.parseJsonField(bodyStr, "action")
-    let nid = conf.parseJsonInt(bodyStr, "nodeId")
+    let reqOpt = decodeBody[conf.ClusterNodeReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    let action = req.action.clone()
+    let nid = req.nodeId
     if nid < 0 || nid >= raft.MAX_CLUSTER_NODES {
         conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"nodeId out of range 0..15\"}\n")
         return
     }
     if action == "add" {
-        let ip = conf.parseJsonField(bodyStr, "ip")
-        let pubHex = conf.parseJsonField(bodyStr, "pubHex")
-        let roleRaw = conf.parseJsonField(bodyStr, "role")
+        let ip = conf.optStr(&req.ip)
+        let pubHex = conf.optStr(&req.pubHex)
+        let roleRaw = conf.optStr(&req.role)
         let roleStr = if roleRaw == "voter" { "voter" } else { "learner" }
         let raftRole = if roleStr == "voter" { raft.PEER_VOTER } else { raft.PEER_LEARNER }
         if conf.parseIpv4(&ip).isNone() {
@@ -489,7 +509,7 @@ fn handlePostClusterNodes(
             Ok(res) {
                 match res {
                     Ok(idx) {
-                        syncVipRoutesToNode(rtSt, &ip, cfg.httpPort)
+                        syncVipRoutesToNode(cfg, rtSt, &ip, cfg.httpPort)
                         conf.httpReply(c, "200 OK", &("{\"ok\":true,\"action\":\"add\",\"nodeId\":" + nid.toStr() +
                                                       ",\"role\":\"" + roleStr + "\",\"index\":" + idx.toStr() + "}\n"))
                     }
@@ -616,9 +636,9 @@ fn handleGetMetrics(
             }
         }
     })
-    var casHits = 0; var rollouts = 0; var rollbacks = 0
+    var casHits = 0; var rollouts = 0; var rollbacks = 0; var authFails = 0
     rtSt.with(fn(r: mut &rt.RuntimeState) {
-        casHits = r.casHits; rollouts = r.rolloutsTotal; rollbacks = r.rollbacksTotal
+        casHits = r.casHits; rollouts = r.rolloutsTotal; rollbacks = r.rollbacksTotal; authFails = r.authFailuresTotal
     })
     var dnsQueries = 0; var dnsHits = 0; var dnsNxdomain = 0
     dnsSt.with(fn(d: mut &dns.DnsState) {
@@ -665,7 +685,10 @@ fn handleGetMetrics(
         "lexsysplex_dns_hits_total " + dnsHits.toStr() + "\n" +
         "# HELP lexsysplex_dns_nxdomain_total Total embedded DNS queries returning NXDOMAIN\n" +
         "# TYPE lexsysplex_dns_nxdomain_total counter\n" +
-        "lexsysplex_dns_nxdomain_total " + dnsNxdomain.toStr() + "\n"
+        "lexsysplex_dns_nxdomain_total " + dnsNxdomain.toStr() + "\n" +
+        "# HELP lexsysplex_auth_failures_total Total rejected control HTTP authentication requests\n" +
+        "# TYPE lexsysplex_auth_failures_total counter\n" +
+        "lexsysplex_auth_failures_total " + authFails.toStr() + "\n"
     conf.httpReplyProm(c, &body)
 }
 
@@ -677,18 +700,25 @@ fn handleKernelRollout(
     rtSt: &task.Shared[rt.RuntimeState],
     bodyStr: &str
 ) {
-    let ver = conf.parseJsonField(bodyStr, "version")
-    let mhash = conf.parseJsonField(bodyStr, "manifestHash")
-    let sigHex = conf.parseJsonField(bodyStr, "sigHex")
-    var srcIp = conf.parseJsonField(bodyStr, "sourceIp")
+    let reqOpt = decodeBody[conf.RolloutReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    let ver = conf.optStr(&req.version)
+    let mhash = req.manifestHash.clone()
+    if !cas.isValidHash(&mhash) {
+        conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid manifestHash\"}\n")
+        return
+    }
+    let sigHex = req.sigHex.clone()
+    var srcIp = conf.optStr(&req.sourceIp)
     if len(srcIp) == 0 { srcIp = cfg.ip.clone() }
-    let prevVer = conf.parseJsonField(bodyStr, "prevVersion")
-    let prevHash = conf.parseJsonField(bodyStr, "prevManifestHash")
-    let prevSig = conf.parseJsonField(bodyStr, "prevSigHex")
-    let injectFault = conf.parseJsonBool(bodyStr, "injectFaultTest")
-    let bakeMsR = conf.parseJsonInt(bodyStr, "bakeMs")
+    let prevVer = conf.optStr(&req.prevVersion)
+    let prevHash = conf.optStr(&req.prevManifestHash)
+    let prevSig = conf.optStr(&req.prevSigHex)
+    let injectFault = conf.optBool(&req.injectFaultTest, false)
+    let bakeMsR = conf.optInt(&req.bakeMs, 50)
     let bakeMs = if bakeMsR > 0 { bakeMsR } else { 50 }
-    let canaryR = conf.parseJsonInt(bodyStr, "canaryNode")
+    let canaryR = conf.optInt(&req.canaryNode, -1)
     let peers = rt.snapshotClusterPeers(cp)
     var canaryNode = cfg.nodeId
     var canaryIp = cfg.ip.clone()
@@ -745,11 +775,19 @@ fn handleKernelRollout(
         Err(_) { conf.httpReply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n"); return }
     }
 
-    let applyPayload = "{\"version\":\"" + ver + "\",\"manifestHash\":\"" + mhash + "\",\"sigHex\":\"" + sigHex +
-                       "\",\"sourceIp\":\"" + srcIp + "\",\"prevVersion\":\"" + prevVer +
-                       "\",\"prevManifestHash\":\"" + prevHash + "\",\"prevSigHex\":\"" + prevSig +
-                       "\",\"injectFaultTest\":" + (if injectFault { "true" } else { "false" }) +
-                       ",\"bakeMs\":" + bakeMs.toStr() + "}"
+    let applyReqObj = conf.RolloutReq{
+        version: Some(ver.clone()),
+        manifestHash: mhash.clone(),
+        sigHex: sigHex.clone(),
+        sourceIp: Some(srcIp.clone()),
+        prevVersion: Some(prevVer.clone()),
+        prevManifestHash: Some(prevHash.clone()),
+        prevSigHex: Some(prevSig.clone()),
+        injectFaultTest: Some(injectFault),
+        bakeMs: Some(bakeMs),
+        canaryNode: None
+    }
+    let applyPayload = json.encode(&applyReqObj)
 
     var canaryBody = ""
     var canaryCode = 200
@@ -759,9 +797,7 @@ fn handleKernelRollout(
         canaryBody = aRes.body
     } else {
         let cAddr = canaryIp + ":" + cfg.httpPort.toStr()
-        let cReq = "POST /kernel/apply HTTP/1.1\r\nHost: " + cAddr + "\r\nContent-Length: " +
-                   len(applyPayload).toStr() + "\r\nConnection: close\r\n\r\n" + applyPayload
-        let cR = conf.httpCallFor(&cAddr, &cReq, 10000)
+        let cR = conf.signedHttpCallFor(&cAddr, "POST", "/kernel/apply", &applyPayload, "peer", cfg.nodeId, &cfg.nodeSeed, 10000)
         if cR.isErr() {
             conf.httpReply(c, "502 Bad Gateway", &("{\"ok\":false,\"error\":\"canary apply failed: " + conf.jsonEscape(&cR.unwrapErr()) + "\"}\n"))
             return
@@ -771,8 +807,17 @@ fn handleKernelRollout(
         if strings.indexOf(&cRaw, "403 Forbidden", 0) >= 0 { canaryCode = 403 }
     }
 
-    if canaryCode == 403 || strings.indexOf(&canaryBody, "\"rolledBack\":true", 0) >= 0 ||
-       strings.indexOf(&canaryBody, "\"ok\":true", 0) < 0 {
+    let cParsedOpt = json.decode[conf.ApplyResp](&canaryBody)
+    let cRolledBack = match &cParsedOpt {
+        Ok(ar) { conf.optBool(&ar.rolledBack, false) }
+        Err(_) { false }
+    }
+    let cOk = match &cParsedOpt {
+        Ok(ar) { conf.optBool(&ar.ok, false) }
+        Err(_) { false }
+    }
+
+    if canaryCode == 403 || cRolledBack || !cOk {
         if canaryNode != cfg.nodeId {
             rtSt.with(fn(r: mut &rt.RuntimeState) { r.rollbacksTotal += 1 })
         }
@@ -784,21 +829,41 @@ fn handleKernelRollout(
         rt.postCmd(mbox, rt.RaftCmd.Propose{ops: opsRb, done: pRb})
         let _frb = fRb.waitFor(2000)
 
-        let rbUs = conf.parseJsonInt(&canaryBody, "rollbackUs")
-        let ffdcDelta = conf.parseJsonInt(&canaryBody, "ffdcDelta")
-        let cVer = conf.parseJsonField(&canaryBody, "version")
+        var rbUs = -1
+        var ffdcDelta = 0
+        var cVer = ""
+        match &cParsedOpt {
+            Ok(ar) {
+                rbUs = conf.optInt(&ar.rollbackUs, -1)
+                ffdcDelta = conf.optInt(&ar.ffdcDelta, 0)
+                cVer = conf.optStr(&ar.version)
+            }
+            Err(_) {}
+        }
         conf.httpReply(c, "200 OK", &("{\"ok\":false,\"status\":\"ROLLED_BACK\",\"rolledBack\":true,\"canaryNode\":" +
-                                      canaryNode.toStr() + ",\"canaryVersion\":\"" + cVer + "\",\"rollbackUs\":" +
+                                      canaryNode.toStr() + ",\"canaryVersion\":\"" + conf.jsonEscape(&cVer) + "\",\"rollbackUs\":" +
                                       rbUs.toStr() + ",\"ffdcDelta\":" + ffdcDelta.toStr() +
                                       ",\"abortedNodes\":true,\"raftIndex\":" + rIdx.toStr() + "}\n"))
         return
     }
 
-    let canaryKexecUs = conf.parseJsonInt(&canaryBody, "kexecUs")
-    let cleanPayload = "{\"version\":\"" + ver + "\",\"manifestHash\":\"" + mhash + "\",\"sigHex\":\"" + sigHex +
-                       "\",\"sourceIp\":\"" + srcIp + "\",\"prevVersion\":\"" + prevVer +
-                       "\",\"prevManifestHash\":\"" + prevHash + "\",\"prevSigHex\":\"" + prevSig +
-                       "\",\"injectFaultTest\":false,\"bakeMs\":10}"
+    let canaryKexecUs = match &cParsedOpt {
+        Ok(ar) { conf.optInt(&ar.kexecUs, -1) }
+        Err(_) { -1 }
+    }
+    let cleanReqObj = conf.RolloutReq{
+        version: Some(ver.clone()),
+        manifestHash: mhash.clone(),
+        sigHex: sigHex.clone(),
+        sourceIp: Some(srcIp.clone()),
+        prevVersion: Some(prevVer.clone()),
+        prevManifestHash: Some(prevHash.clone()),
+        prevSigHex: Some(prevSig.clone()),
+        injectFaultTest: Some(false),
+        bakeMs: Some(10),
+        canaryNode: None
+    }
+    let cleanPayload = json.encode(&cleanReqObj)
     var order: []conf.PeerConf = []
     for p in &peers {
         if p.id != canaryNode && p.id != cfg.nodeId { append(mut &order, p.clone()) }
@@ -816,9 +881,7 @@ fn handleKernelRollout(
             }
         } else {
             let nAddr = peer.ip + ":" + cfg.httpPort.toStr()
-            let nReq = "POST /kernel/apply HTTP/1.1\r\nHost: " + nAddr + "\r\nContent-Length: " +
-                       len(cleanPayload).toStr() + "\r\nConnection: close\r\n\r\n" + cleanPayload
-            let nR = conf.httpCallFor(&nAddr, &nReq, 10000)
+            let nR = conf.signedHttpCallFor(&nAddr, "POST", "/kernel/apply", &cleanPayload, "peer", cfg.nodeId, &cfg.nodeSeed, 10000)
             if nR.isErr() {
                 conf.httpReply(c, "502 Bad Gateway", &("{\"ok\":false,\"error\":\"peer " + peer.id.toStr() + " apply failed\"}\n"))
                 return
@@ -856,33 +919,48 @@ fn handleDeploy(
     rtSt: &task.Shared[rt.RuntimeState],
     bodyStr: &str
 ) {
-    let name = conf.parseJsonField(bodyStr, "name")
-    let mhash = conf.parseJsonField(bodyStr, "manifestHash")
-    let vipStrRaw = conf.parseJsonField(bodyStr, "vipIp")
-    let tgtNode = conf.parseJsonInt(bodyStr, "targetNode")
-    let vipPort = conf.parseJsonInt(bodyStr, "vipPort")
-    let tgtPort = conf.parseJsonInt(bodyStr, "targetPort")
-    let qosClass = conf.parseJsonInt(bodyStr, "qosClass")
-    let capsMask = conf.parseJsonInt(bodyStr, "capsMask")
-    let memLimit = conf.parseJsonInt(bodyStr, "memLimitPages")
-    let svcId = conf.parseJsonInt(bodyStr, "serviceId")
-    let gen = conf.parseJsonInt(bodyStr, "generation")
-    let polR = conf.parseJsonInt(bodyStr, "partitionPolicy")
+    let reqOpt = decodeBody[conf.DeployReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    let name = req.name.clone()
+    let mhash = req.manifestHash.clone()
+    if len(name) == 0 || !cas.isValidHash(&mhash) {
+        conf.httpReply(c, "400 Bad Request", "{\"error\":\"invalid name or manifestHash\"}\n")
+        return
+    }
+    let vipStrRaw = conf.optStr(&req.vipIp)
+    let tgtNode = req.targetNode
+    let vipPort = conf.optInt(&req.vipPort, 0)
+    let tgtPort = conf.optInt(&req.targetPort, 0)
+    if vipPort < 0 || vipPort > 65535 || tgtPort < 0 || tgtPort > 65535 {
+        conf.httpReply(c, "400 Bad Request", "{\"error\":\"port out of range\"}\n")
+        return
+    }
+    let qosClass = conf.optInt(&req.qosClass, 0)
+    let capsMask = conf.optInt(&req.capsMask, 0)
+    let memLimit = conf.optInt(&req.memLimitPages, 0)
+    let svcId = conf.optInt(&req.serviceId, 0)
+    let gen = conf.optInt(&req.generation, 0)
+    let polR = conf.optInt(&req.partitionPolicy, 0)
     let pol = if polR >= 0 { polR } else { 0 }
-    let detPair = if conf.parseJsonInt(bodyStr, "deterministicPair") > 0 { 1 } else { 0 }
-    let roleRaw = conf.parseJsonField(bodyStr, "role")
+    let detPair = if conf.optInt(&req.deterministicPair, 0) > 0 { 1 } else { 0 }
+    let roleRaw = conf.optStr(&req.role)
     let effRole = if len(roleRaw) > 0 { roleRaw } else { "Stateless" }
-    let stbNode = conf.parseJsonInt(bodyStr, "standbyNode")
-    let stbReplPort = conf.parseJsonInt(bodyStr, "standbyReplPort")
-    let isRootfs = conf.parseJsonBool(bodyStr, "rootfs")
-    let countR = conf.parseJsonInt(bodyStr, "count")
-    let spawnCount = if countR > 1 { countR } else { 1 }
-    let arg1 = conf.parseJsonField(bodyStr, "arg1")
-    let arg2 = conf.parseJsonField(bodyStr, "arg2")
-    let arg3 = conf.parseJsonField(bodyStr, "arg3")
-    let arg4 = conf.parseJsonField(bodyStr, "arg4")
-    let arg5 = conf.parseJsonField(bodyStr, "arg5")
-    let arg6 = conf.parseJsonField(bodyStr, "arg6")
+    let stbNode = conf.optInt(&req.standbyNode, -1)
+    let stbReplPort = conf.optInt(&req.standbyReplPort, 0)
+    let isRootfs = conf.optBool(&req.rootfs, false)
+    let countR = conf.optInt(&req.count, 1)
+    if countR < 1 || countR > 64 {
+        conf.httpReply(c, "400 Bad Request", "{\"error\":\"count out of range 1..64\"}\n")
+        return
+    }
+    let spawnCount = countR
+    let arg1 = conf.optStr(&req.arg1)
+    let arg2 = conf.optStr(&req.arg2)
+    let arg3 = conf.optStr(&req.arg3)
+    let arg4 = conf.optStr(&req.arg4)
+    let arg5 = conf.optStr(&req.arg5)
+    let arg6 = conf.optStr(&req.arg6)
 
     let tgtIpOpt = rt.findClusterPeerIp(cp, tgtNode)
     if tgtIpOpt.isNone() {
@@ -936,24 +1014,44 @@ fn handleDeploy(
     }
 
     let tgtAddr = tgtIp + ":" + cfg.httpPort.toStr()
-    var srcIp = conf.parseJsonField(bodyStr, "sourceIp")
+    var srcIp = conf.optStr(&req.sourceIp)
     if len(srcIp) == 0 { srcIp = cfg.ip.clone() }
-    let spBody = "{\"name\":\"" + name + "\",\"manifestHash\":\"" + mhash + "\",\"vipIp\":\"" + vipStr +
-                 "\",\"sourceIp\":\"" + srcIp + "\",\"role\":\"" + effRole +
-                 "\",\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() +
-                 ",\"vipPort\":" + effVipPort.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
-                 ",\"qosClass\":" + qosClass.toStr() + ",\"capsMask\":" + capsMask.toStr() +
-                 ",\"memLimitPages\":" + memLimit.toStr() +
-                 ",\"rootfs\":" + (if isRootfs { "true" } else { "false" }) + ",\"count\":" + spawnCount.toStr() +
-                 ",\"partitionPolicy\":" + pol.toStr() + ",\"deterministicPair\":" + detPair.toStr() +
-                 ",\"arg1\":\"" + arg1 + "\",\"arg2\":\"" + arg2 + "\",\"arg3\":\"" + arg3 +
-                 "\",\"arg4\":\"" + arg4 + "\",\"arg5\":\"" + arg5 + "\",\"arg6\":\"" + arg6 + "\"}"
-    let spR = conf.postJson(&tgtAddr, "/local/spawn", &spBody)
-    if spR.isErr() {
-        conf.httpReply(c, "502 Bad Gateway", &("{\"error\":\"" + spR.unwrapErr() + "\"}\n")); return
+    let spReqObj = conf.SpawnReq{
+        name: Some(name.clone()),
+        manifestHash: mhash.clone(),
+        vipIp: Some(vipStr.clone()),
+        sourceIp: Some(srcIp.clone()),
+        role: Some(effRole.clone()),
+        serviceId: Some(svcId),
+        generation: Some(gen),
+        vipPort: Some(effVipPort),
+        targetPort: Some(tgtPort),
+        qosClass: Some(qosClass),
+        capsMask: Some(capsMask),
+        memLimitPages: Some(memLimit),
+        partitionPolicy: Some(pol),
+        deterministicPair: Some(detPair),
+        rootfs: Some(isRootfs),
+        count: Some(spawnCount),
+        arg1: Some(arg1.clone()),
+        arg2: Some(arg2.clone()),
+        arg3: Some(arg3.clone()),
+        arg4: Some(arg4.clone()),
+        arg5: Some(arg5.clone()),
+        arg6: Some(arg6.clone())
     }
-    let spB = spR.unwrap()
-    if strings.indexOf(&spB, "\"ok\":true", 0) < 0 {
+    let spBody = json.encode(&spReqObj)
+    let spR = conf.signedHttpCallFor(&tgtAddr, "POST", "/local/spawn", &spBody, "peer", cfg.nodeId, &cfg.nodeSeed, 30000)
+    if spR.isErr() {
+        conf.httpReply(c, "502 Bad Gateway", &("{\"error\":\"" + conf.jsonEscape(&spR.unwrapErr()) + "\"}\n")); return
+    }
+    let spB = conf.httpBody(&spR.unwrap())
+    let spDec = json.decode[conf.SpawnResp](&spB)
+    if spDec.isErr() {
+        conf.httpReply(c, "500 Internal Server Error", &spB); return
+    }
+    let spResp = spDec.unwrap()
+    if !conf.optBool(&spResp.ok, false) {
         conf.httpReply(c, "500 Internal Server Error", &spB); return
     }
 
@@ -985,37 +1083,56 @@ fn handleDeploy(
 
     let peers = rt.snapshotClusterPeers(cp)
     if effRole != "HotStandby" && len(vipStr) > 0 && effVipPort > 0 {
-        let vBody = "{\"name\":\"" + name + "\",\"vipIp\":\"" + vipStr + "\",\"targetIp\":\"" + tgtIp +
-                    "\",\"vipPort\":" + effVipPort.toStr() + ",\"targetNode\":" + tgtNode.toStr() +
-                    ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
-                    ",\"enclaveId\":1,\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() + "}"
+        let vReqObj = conf.VipSyncReq{
+            name: Some(name.clone()),
+            vipIp: vipStr.clone(),
+            targetIp: tgtIp.clone(),
+            vipPort: effVipPort,
+            targetNode: tgtNode,
+            targetPort: tgtPort,
+            qosClass: Some(qosClass),
+            enclaveId: Some(1),
+            serviceId: Some(svcId),
+            generation: Some(gen)
+        }
+        let vBody = json.encode(&vReqObj)
         for peer in &peers {
             let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-            let _vr = conf.postJson(&pAddr, "/vip/sync", &vBody)
+            let _vr = conf.signedPostJson(&pAddr, "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSeed)
         }
     }
     if effRole == "Active" && pol == 1 && stbNode >= 0 {
-        let lBody = "{\"name\":\"" + name + "\",\"vipIp\":\"" + vipStr + "\",\"vipPort\":" + effVipPort.toStr() +
-                    ",\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() +
-                    ",\"primaryNode\":" + tgtNode.toStr() + ",\"standbyNode\":" + stbNode.toStr() +
-                    ",\"standbyReplPort\":" + stbReplPort.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
-                    ",\"qosClass\":" + qosClass.toStr() + ",\"partitionPolicy\":1,\"leaseMs\":250}"
+        let lReqObj = conf.LeaseInitReq{
+            name: name.clone(),
+            vipIp: vipStr.clone(),
+            serviceId: svcId,
+            generation: gen,
+            vipPort: effVipPort,
+            primaryNode: tgtNode,
+            standbyNode: stbNode,
+            standbyReplPort: stbReplPort,
+            targetPort: tgtPort,
+            qosClass: Some(qosClass),
+            partitionPolicy: Some(1),
+            leaseMs: Some(250)
+        }
+        let lBody = json.encode(&lReqObj)
         for peer in &peers {
             let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-            let _lr = conf.postJson(&pAddr, "/lease/init", &lBody)
+            let _lr = conf.signedPostJson(&pAddr, "/lease/init", &lBody, "peer", cfg.nodeId, &cfg.nodeSeed)
         }
     }
 
-    let dMs = conf.parseJsonInt(&spB, "deployMs")
-    let fTot = conf.parseJsonInt(&spB, "filesTotal")
-    let fDed = conf.parseJsonInt(&spB, "filesDeduped")
-    let cTot = conf.parseJsonInt(&spB, "chunksTotal")
-    let cReu = conf.parseJsonInt(&spB, "chunksReused")
-    let cFet = conf.parseJsonInt(&spB, "chunksFetched")
-    let bReu = conf.parseJsonInt(&spB, "bytesReused")
-    let bFet = conf.parseJsonInt(&spB, "bytesFetched")
-    let rDir = conf.parseJsonField(&spB, "rootDir")
-    let cPid = conf.parseJsonInt(&spB, "pid")
+    let dMs = conf.optInt(&spResp.deployMs, 0)
+    let fTot = conf.optInt(&spResp.filesTotal, 0)
+    let fDed = conf.optInt(&spResp.filesDeduped, 0)
+    let cTot = conf.optInt(&spResp.chunksTotal, 0)
+    let cReu = conf.optInt(&spResp.chunksReused, 0)
+    let cFet = conf.optInt(&spResp.chunksFetched, 0)
+    let bReu = conf.optInt(&spResp.bytesReused, 0)
+    let bFet = conf.optInt(&spResp.bytesFetched, 0)
+    let rDir = conf.optStr(&spResp.rootDir)
+    let cPid = conf.optInt(&spResp.pid, 0)
     conf.httpReply(c, "200 OK", &("{\"ok\":true,\"pid\":" + cPid.toStr() + ",\"vipIp\":\"" + conf.jsonEscape(&vipStr) +
                                   "\",\"vipPort\":" + effVipPort.toStr() + ",\"deployMs\":" + dMs.toStr() +
                                   ",\"filesTotal\":" + fTot.toStr() + ",\"filesDeduped\":" + fDed.toStr() +
@@ -1038,12 +1155,192 @@ pub type HttpConnArg = record {
     pub rt: task.Shared[rt.RuntimeState]
 }
 
+const REPLAY_RING_CAP: int = 4096
+const AUTH_CLOCK_SKEW_MS: int = 60000
+
+fn recordAuthRejection(
+    cfg: &conf.SysplexConf,
+    rtSt: &task.Shared[rt.RuntimeState],
+    reason: &str,
+    method: &str,
+    path: &str
+) {
+    var curVer = ""
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        r.authFailuresTotal += 1
+        curVer = if len(r.curKernelVer) > 0 { r.curKernelVer.clone() } else { readKernelRelease() }
+    })
+    sendSyslogEvent(
+        cfg, 34, "AUTH_REJECT", &curVer,
+        &(" reason=\"" + conf.jsonEscape(reason) + "\" route=\"" + conf.jsonEscape(method) + " " + conf.jsonEscape(path) + "\""),
+        &("Rejected control HTTP request: " + reason)
+    )
+}
+
+fn nonceToSlot(nonce: &str): rt.NonceSlot {
+    let d = ch.sha256(nonce.bytes())
+    return rt.NonceSlot{
+        lo: u64(binary.readU64LE(&d, 0)),
+        hi: u64(binary.readU64LE(&d, 8))
+    }
+}
+
+fn verifyControlAuth(
+    c: &net.Conn,
+    cfg: &conf.SysplexConf,
+    auth: &task.Shared[raft.AuthConfig],
+    rtSt: &task.Shared[rt.RuntimeState],
+    req: &conf.HttpRequest
+): bool {
+    if len(req.authRole) == 0 || len(req.authTimestamp) == 0 || len(req.authNonce) == 0 || len(req.authSignature) == 0 {
+        recordAuthRejection(cfg, rtSt, "MISSING_AUTH", &req.method, &req.path)
+        conf.httpReply(c, "401 Unauthorized", "{\"ok\":false,\"error\":\"UNAUTHORIZED\"}\n")
+        return false
+    }
+    if req.authRole == "peer" && len(req.authNode) == 0 {
+        recordAuthRejection(cfg, rtSt, "MISSING_PEER_NODE", &req.method, &req.path)
+        conf.httpReply(c, "401 Unauthorized", "{\"ok\":false,\"error\":\"UNAUTHORIZED\"}\n")
+        return false
+    }
+
+    var pubKey: []byte = []
+    if req.authRole == "operator" {
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            pubKey = conf.cloneBytes(&r.operatorRootPub)
+        })
+    } else if req.authRole == "peer" {
+        var nid = -1
+        match strings.parseIntOpt(&req.authNode) {
+            Some(v) { nid = v }
+            None {
+                recordAuthRejection(cfg, rtSt, "UNKNOWN_PEER", &req.method, &req.path)
+                conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"UNKNOWN_PEER\"}\n")
+                return false
+            }
+        }
+        auth.with(fn(a: mut &raft.AuthConfig) {
+            if nid >= 0 && nid < len(a.peerPubs) {
+                pubKey = conf.cloneBytes(&a.peerPubs[nid])
+            }
+        })
+        if len(pubKey) != 32 {
+            recordAuthRejection(cfg, rtSt, "UNKNOWN_PEER", &req.method, &req.path)
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"UNKNOWN_PEER\"}\n")
+            return false
+        }
+    } else {
+        recordAuthRejection(cfg, rtSt, "BAD_ROLE", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"BAD_ROLE\"}\n")
+        return false
+    }
+
+    var tsMs = 0
+    match strings.parseIntOpt(&req.authTimestamp) {
+        Some(v) { tsMs = v }
+        None {
+            recordAuthRejection(cfg, rtSt, "BAD_TIMESTAMP", &req.method, &req.path)
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"BAD_TIMESTAMP\"}\n")
+            return false
+        }
+    }
+    let nowMs = time.unixMillis()
+    let diffMs = nowMs - tsMs
+    if diffMs > AUTH_CLOCK_SKEW_MS || diffMs < -AUTH_CLOCK_SKEW_MS {
+        recordAuthRejection(cfg, rtSt, "TIMESTAMP_EXPIRED", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"TIMESTAMP_EXPIRED\"}\n")
+        return false
+    }
+
+    if len(req.authNonce) > 128 {
+        recordAuthRejection(cfg, rtSt, "BAD_NONCE", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"BAD_NONCE\"}\n")
+        return false
+    }
+    let ns = nonceToSlot(&req.authNonce)
+    var seenNonce = false
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        for i in 0..r.replayCount {
+            let slot = r.replayRing[i]
+            if slot.lo == ns.lo && slot.hi == ns.hi { seenNonce = true; break }
+        }
+    })
+    if seenNonce {
+        recordAuthRejection(cfg, rtSt, "REPLAY_NONCE", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"REPLAY_NONCE\"}\n")
+        return false
+    }
+
+    let sigR = conf.parseHex(&req.authSignature)
+    if sigR.isErr() {
+        recordAuthRejection(cfg, rtSt, "SIGNATURE_INVALID", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\"}\n")
+        return false
+    }
+    let sigBytes = sigR.unwrap()
+    if len(sigBytes) != 64 {
+        recordAuthRejection(cfg, rtSt, "SIGNATURE_INVALID", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\"}\n")
+        return false
+    }
+    let canonical = conf.canonicalSignPayload(&req.method, &req.path, &req.authTimestamp, &req.authNonce, &req.body)
+    let sigOk = match ecc.ed25519Verify(&pubKey, canonical.bytes(), &sigBytes) {
+        Ok(valid) { valid }
+        Err(_) { false }
+    }
+    if !sigOk {
+        recordAuthRejection(cfg, rtSt, "SIGNATURE_INVALID", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\"}\n")
+        return false
+    }
+
+    var racedReplay = false
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        for i in 0..r.replayCount {
+            let slot = r.replayRing[i]
+            if slot.lo == ns.lo && slot.hi == ns.hi { racedReplay = true; return }
+        }
+        if r.replayCount < len(r.replayRing) {
+            r.replayRing[r.replayCount] = ns
+            r.replayCount += 1
+        } else if len(r.replayRing) < REPLAY_RING_CAP {
+            append(mut &r.replayRing, ns)
+            r.replayCount += 1
+        } else {
+            r.replayRing[r.replayHead] = ns
+            r.replayHead = (r.replayHead + 1) % REPLAY_RING_CAP
+        }
+    })
+    if racedReplay {
+        recordAuthRejection(cfg, rtSt, "REPLAY_NONCE", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"REPLAY_NONCE\"}\n")
+        return false
+    }
+    return true
+}
+
 fn handleHttpClient(arg: HttpConnArg): int {
     let HttpConnArg{c: c, cfg: cfg, clusterPeers: cp, auth: auth, mbox: mbox, gossip: gossipSt, dns: dnsSt, stopFlag: stopFlag, peerBoxes: peerBoxes, rt: rtSt} = move(arg)
-    var method = ""
-    var path = ""
-    var bodyStr = ""
-    if !conf.readHttpRequest(&c, mut &method, mut &path, mut &bodyStr) { return 0 }
+    let reqOpt = conf.readHttpRequestEx(&c)
+    if reqOpt.isNone() { return 0 }
+    let req = reqOpt.unwrap()
+    let method = req.method.clone()
+    let path = req.path.clone()
+    let bodyStr = req.body.clone()
+
+    let isPublic = (method == "GET") && (
+        path == "/metrics" ||
+        path == "/health" ||
+        strings.startsWith(&path, "/cas/manifest/") ||
+        strings.startsWith(&path, "/cas/chunk/")
+    )
+    if !isPublic {
+        if !verifyControlAuth(&c, &cfg, &auth, &rtSt, &req) { return 0 }
+    }
+
+    if method == "GET" && path == "/health" {
+        conf.httpReply(&c, "200 OK", "{\"ok\":true,\"status\":\"ok\"}\n")
+        return 0
+    }
 
     if method == "GET" && path == "/status" {
         handleGetStatus(&c, &mbox, &gossipSt, &rtSt)
@@ -1076,6 +1373,15 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
     if method == "POST" && path == "/containers/stop" {
+        if len(strings.trim(&bodyStr)) > 0 {
+            match json.parse(&bodyStr) {
+                Ok(_) {}
+                Err(e) {
+                    conf.httpReply(&c, "400 Bad Request", &("{\"error\":\"" + conf.jsonEscape(&e.toStr()) + "\"}\n"))
+                    return 0
+                }
+            }
+        }
         var pids: []i32 = []
         rtSt.with(fn(r: mut &rt.RuntimeState) {
             var oldM = replace(mut &r.managed, [])
@@ -1125,15 +1431,11 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
     if method == "POST" && path == "/service" {
-        var name = conf.parseJsonField(&bodyStr, "name")
-        var spec = conf.parseJsonField(&bodyStr, "spec")
-        if len(name) == 0 {
-            let eq = strings.indexOf(&bodyStr, "=", 0)
-            if eq > 0 {
-                name = strings.trim(&bodyStr[0..eq])
-                spec = strings.trim(&bodyStr[eq + 1..len(bodyStr)])
-            }
-        }
+        let svcReqOpt = decodeBody[conf.ServiceSpec](&c, &bodyStr)
+        if svcReqOpt.isNone() { return 0 }
+        let svcReq = svcReqOpt.unwrap()
+        let name = svcReq.name.clone()
+        let spec = conf.optStr(&svcReq.spec)
         if len(name) == 0 { conf.httpReply(&c, "400 Bad Request", "{\"error\":\"missing name\"}\n"); return 0 }
         let ops = [
             raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: name.clone(), val: spec.clone()},
@@ -1153,6 +1455,15 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
     if method == "POST" && path == "/compact" {
+        if len(strings.trim(&bodyStr)) > 0 {
+            match json.parse(&bodyStr) {
+                Ok(_) {}
+                Err(e) {
+                    conf.httpReply(&c, "400 Bad Request", &("{\"error\":\"" + conf.jsonEscape(&e.toStr()) + "\"}\n"))
+                    return 0
+                }
+            }
+        }
         let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
         rt.postCmd(&mbox, rt.RaftCmd.Compact{done: p})
         match f.waitFor(3000) {
@@ -1191,15 +1502,22 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
     if method == "POST" && path == "/kernel/apply" {
-        let ver = conf.parseJsonField(&bodyStr, "version")
-        let mhash = conf.parseJsonField(&bodyStr, "manifestHash")
-        let sigHex = conf.parseJsonField(&bodyStr, "sigHex")
-        let srcIp = conf.parseJsonField(&bodyStr, "sourceIp")
-        let prevVer = conf.parseJsonField(&bodyStr, "prevVersion")
-        let prevHash = conf.parseJsonField(&bodyStr, "prevManifestHash")
-        let prevSig = conf.parseJsonField(&bodyStr, "prevSigHex")
-        let injectFault = conf.parseJsonBool(&bodyStr, "injectFaultTest")
-        let bakeMs = conf.parseJsonInt(&bodyStr, "bakeMs")
+        let reqObjOpt = decodeBody[conf.RolloutReq](&c, &bodyStr)
+        if reqObjOpt.isNone() { return 0 }
+        let reqObj = reqObjOpt.unwrap()
+        let ver = conf.optStr(&reqObj.version)
+        let mhash = reqObj.manifestHash.clone()
+        if !cas.isValidHash(&mhash) {
+            conf.httpReply(&c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid manifestHash\"}\n")
+            return 0
+        }
+        let sigHex = reqObj.sigHex.clone()
+        let srcIp = conf.optStr(&reqObj.sourceIp)
+        let prevVer = conf.optStr(&reqObj.prevVersion)
+        let prevHash = conf.optStr(&reqObj.prevManifestHash)
+        let prevSig = conf.optStr(&reqObj.prevSigHex)
+        let injectFault = conf.optBool(&reqObj.injectFaultTest, false)
+        let bakeMs = conf.optInt(&reqObj.bakeMs, 50)
         let res = applyKernelLocal(
             &cfg, &rtSt, &ver, &mhash, &sigHex, &srcIp,
             &prevVer, &prevHash, &prevSig, injectFault, bakeMs
@@ -1215,8 +1533,11 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
     if method == "POST" && path == "/witness" {
-        let dig = conf.parseJsonField(&bodyStr, "digest")
-        let txId = conf.parseJsonInt(&bodyStr, "txId")
+        let wReqOpt = decodeBody[conf.WitnessReq](&c, &bodyStr)
+        if wReqOpt.isNone() { return 0 }
+        let wReq = wReqOpt.unwrap()
+        let dig = conf.optStr(&wReq.digest)
+        let txId = wReq.txId
         var wc = 0
         rtSt.with(fn(r: mut &rt.RuntimeState) {
             r.witnessCount += 1
@@ -1227,25 +1548,24 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
     if method == "POST" && path == "/lease/init" {
+        let lReqOpt = decodeBody[conf.LeaseInitReq](&c, &bodyStr)
+        if lReqOpt.isNone() { return 0 }
+        let lReq = lReqOpt.unwrap()
+        if len(lReq.name) == 0 || conf.parseIpv4(&lReq.vipIp).isNone() ||
+           lReq.vipPort < 0 || lReq.vipPort > 65535 || lReq.targetPort < 0 || lReq.targetPort > 65535 {
+            conf.httpReply(&c, "400 Bad Request", "{\"error\":\"invalid lease init fields\"}\n")
+            return 0
+        }
         let nowMs = time.monotonicNs() / 1000000
-        let svcName = conf.parseJsonField(&bodyStr, "name")
-        let vipStr = conf.parseJsonField(&bodyStr, "vipIp")
-        let svcId = conf.parseJsonInt(&bodyStr, "serviceId")
-        let gen = conf.parseJsonInt(&bodyStr, "generation")
-        let vipPort = conf.parseJsonInt(&bodyStr, "vipPort")
-        let priNode = conf.parseJsonInt(&bodyStr, "primaryNode")
-        let stbNode = conf.parseJsonInt(&bodyStr, "standbyNode")
-        let stbReplPort = conf.parseJsonInt(&bodyStr, "standbyReplPort")
-        let tgtPort = conf.parseJsonInt(&bodyStr, "targetPort")
-        let qos = conf.parseJsonInt(&bodyStr, "qosClass")
-        let pol = conf.parseJsonInt(&bodyStr, "partitionPolicy")
-        let lMsR = conf.parseJsonInt(&bodyStr, "leaseMs")
+        let qos = conf.optInt(&lReq.qosClass, 1)
+        let pol = conf.optInt(&lReq.partitionPolicy, 1)
+        let lMsR = conf.optInt(&lReq.leaseMs, 250)
         let lMs = if lMsR > 0 { lMsR } else { 250 }
         rtSt.with(fn(r: mut &rt.RuntimeState) {
             r.clusterLease = rt.ClusterLease{
-                active: true, svcName: svcName.clone(), serviceId: svcId, generation: gen,
-                vipIp: vipStr.clone(), vipPort: vipPort, primaryNode: priNode,
-                standbyNode: stbNode, standbyReplPort: stbReplPort, targetPort: tgtPort,
+                active: true, svcName: lReq.name.clone(), serviceId: lReq.serviceId, generation: lReq.generation,
+                vipIp: lReq.vipIp.clone(), vipPort: lReq.vipPort, primaryNode: lReq.primaryNode,
+                standbyNode: lReq.standbyNode, standbyReplPort: lReq.standbyReplPort, targetPort: lReq.targetPort,
                 qosClass: if qos >= 0 { qos } else { 1 },
                 partitionPolicy: if pol >= 0 { pol } else { 1 },
                 leaseMs: lMs, guardMs: 20, leaseIssuedMs: nowMs, leaseExpiryMs: nowMs + lMs,
@@ -1280,27 +1600,37 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
     if method == "POST" && path == "/local/spawn" {
-        match rt.spawnLocalService(cfg.nodeId, cfg.httpPort, &rtSt, &dnsSt, &bodyStr) {
+        let spReqOpt = decodeBody[conf.SpawnReq](&c, &bodyStr)
+        if spReqOpt.isNone() { return 0 }
+        let spReq = spReqOpt.unwrap()
+        let tp = conf.optInt(&spReq.targetPort, 0)
+        let vp = conf.optInt(&spReq.vipPort, 0)
+        let cnt = conf.optInt(&spReq.count, 1)
+        if !cas.isValidHash(&spReq.manifestHash) || tp < 0 || tp > 65535 || vp < 0 || vp > 65535 || cnt < 1 || cnt > 64 {
+            conf.httpReply(&c, "400 Bad Request", "{\"error\":\"invalid spawn fields\"}\n")
+            return 0
+        }
+        match rt.spawnLocalService(cfg.nodeId, cfg.httpPort, &rtSt, &dnsSt, &spReq) {
             Ok(js) { conf.httpReply(&c, "200 OK", &js) }
             Err(e) { conf.httpReply(&c, "500 Internal Server Error", &("{\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
         }
         return 0
     }
     if method == "POST" && path == "/vip/sync" {
-        let svcName = conf.parseJsonField(&bodyStr, "name")
-        let vipStr = conf.parseJsonField(&bodyStr, "vipIp")
-        let tgtStr = conf.parseJsonField(&bodyStr, "targetIp")
-        let vipPort = conf.parseJsonInt(&bodyStr, "vipPort")
-        let tgtNode = conf.parseJsonInt(&bodyStr, "targetNode")
-        let tgtPort = conf.parseJsonInt(&bodyStr, "targetPort")
-        let qosClass = conf.parseJsonInt(&bodyStr, "qosClass")
-        let encId = conf.parseJsonInt(&bodyStr, "enclaveId")
-        let svcId = conf.parseJsonInt(&bodyStr, "serviceId")
-        let gen = conf.parseJsonInt(&bodyStr, "generation")
+        let vReqOpt = decodeBody[conf.VipSyncReq](&c, &bodyStr)
+        if vReqOpt.isNone() { return 0 }
+        let vReq = vReqOpt.unwrap()
+        if conf.parseIpv4(&vReq.vipIp).isNone() || conf.parseIpv4(&vReq.targetIp).isNone() ||
+           vReq.vipPort < 1 || vReq.vipPort > 65535 || vReq.targetPort < 1 || vReq.targetPort > 65535 || vReq.targetNode < 0 {
+            conf.httpReply(&c, "400 Bad Request", "{\"error\":\"invalid vip sync fields\"}\n")
+            return 0
+        }
+        let svcName = conf.optStr(&vReq.name)
         let entry = rt.VipEntry{
-            vipIp: conf.parseIpv4U32(&vipStr), vipPort: u16(vipPort),
-            targetNode: tgtNode, targetIp: conf.parseIpv4U32(&tgtStr), targetPort: u16(tgtPort),
-            qosClass: qosClass, enclaveId: encId, serviceId: svcId, generation: gen
+            vipIp: conf.parseIpv4U32(&vReq.vipIp), vipPort: u16(vReq.vipPort),
+            targetNode: vReq.targetNode, targetIp: conf.parseIpv4U32(&vReq.targetIp), targetPort: u16(vReq.targetPort),
+            qosClass: conf.optInt(&vReq.qosClass, 1), enclaveId: conf.optInt(&vReq.enclaveId, 1),
+            serviceId: conf.optInt(&vReq.serviceId, 0), generation: conf.optInt(&vReq.generation, 1)
         }
         rt.upsertVipRoute(&rtSt, &dnsSt, &svcName, entry)
         let rc = rt.applyVipTable(&rtSt, &gossipSt)
@@ -1356,7 +1686,7 @@ pub type HttpListenArg = record {
 
 pub fn httpListenTask(arg: HttpListenArg): int {
     let HttpListenArg{port: port, cfg: cfg, clusterPeers: cp, auth: auth, mbox: mbox, gossip: gossipSt, dns: dnsSt, stopFlag: stopFlag, peerBoxes: peerBoxes, rt: rtSt} = move(arg)
-    let lr = net.listen(&("0.0.0.0:" + port.toStr()))
+    let lr = net.listen(&(cfg.ip + ":" + port.toStr()))
     if lr.isErr() {
         eprintln("[lexplex] http listen :" + port.toStr() + " failed: " + lr.unwrapErr().toStr())
         return 1
