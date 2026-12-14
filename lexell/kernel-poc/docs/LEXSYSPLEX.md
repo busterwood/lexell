@@ -61,7 +61,7 @@ The `3–16` server range is an **intentional reliability boundary**, not a ceil
 - **Explicit Partition Policies:** Stateless services use `PartitionPolicy.Survive` (staying online through network splits), while single-writer stateful primaries use `PartitionPolicy.FenceOnLeaseExpiry` (`250 ms` quorum lease + `20 ms` guard band guaranteeing zero split-brain).
 - **Proven live under hard `kill -9`:** Killing Node 1's **entire QEMU VM** mid-workload triggered a **`2–4 ms` post-guard-band promotion** on Node 2 with **zero lost acknowledged transactions** (`25/25` preserved) seamlessly routed by the **Sysplex Distributor**.
 
-### 5. Ed25519-Signed Fleet Canary Hot-Swaps & Enterprise Border Protocols (**Gate 50**)
+### 5. Ed25519-Signed Fleet Canary Hot-Swaps & Auto-Rollback (**Gate 50**)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-canary-dark.svg">
@@ -69,9 +69,23 @@ The `3–16` server range is an **intentional reliability boundary**, not a ceil
   <img alt="Flowchart showing Ed25519 signature verification against RAM-only /run/secrets, 1.7 ms live canary hot-swap on Node 1, healthy fleet rollout across remaining nodes, or automatic 1.6 ms rollback and rollout abort on FFDC fault detection" src="../../docs/charts/lexkernel-sysplex-canary-light.svg">
 </picture>
 
-- Cluster root keys live strictly in unswappable `tmpfs` `/run/secrets` (`debugfs` verified **0 secrets on `ext4`**). Unsigned or tampered kernel upgrades are rejected with `403 Forbidden`.
+- Cluster root keys live strictly in unswappable `tmpfs` `/run/secrets` (`debugfs` verified **0 secrets on `ext4`**). Unsigned or tampered kernel upgrades are rejected immediately with `403 Forbidden`.
 - Valid signed upgrades roll out **1 canary node first** in **`~1.7 ms`** with **`60/60` zero-drop live requests** (`0` service restarts, `0` reboots). If a faulty canary triggers an `FFDC` kernel soft-trap, it **automatically rolls back in `1.6 ms`** and aborts the fleet rollout before any other node is touched.
-- Built-in **Prometheus/OpenMetrics `GET /metrics`** and outbound **RFC 5424 Syslog** forward live health, security rejections, and rollback records directly to standard enterprise monitoring stacks.
+
+---
+
+## Metrics, Audit Trails & Enterprise Monitoring
+
+Instead of deploying separate `node_exporter`, Fluentd, and security-agent containers onto every server, `lexplex` exposes standard enterprise observability directly at the cell border with **zero extra agents and zero disk I/O**:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-observability-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-observability-light.svg">
+  <img alt="Diagram showing live kernel /proc counters, FFDC snapshots, and Raft/LexCAS cluster state flowing directly through lexplex into Prometheus/Grafana (GET /metrics) and Splunk/Datadog/Elastic (RFC 5424 Syslog) with zero sidecar agents" src="../../docs/charts/lexkernel-sysplex-observability-light.svg">
+</picture>
+
+- **Prometheus / OpenMetrics (`GET /metrics`):** Standard text exposition scraped directly by Prometheus and Grafana, reporting live per-node CPU busy ticks, `0` idle wakeups, `FFDC` fault counts, Raft term & commit index, `LexCAS` cache hits/stored chunks, live `WLM` gossip peer count, and kernel rollout/rollback totals.
+- **Outbound RFC 5424 Syslog:** Streams structured audit records over UDP directly to existing SIEM pipelines (Splunk, Datadog, Elastic) whenever an unsigned kernel is rejected (`SECURITY_SIG_REJECT`), a signed fleet upgrade completes (`KEXEC_UPGRADE_OK`), or an `FFDC` soft-trap triggers an automatic canary rollback (`KEXEC_CANARY_ROLLBACK`).
 
 ---
 
