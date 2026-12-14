@@ -34,6 +34,7 @@ import "./ffdc"
 import "./vfio"
 import "./lexfs"
 import "./pty"
+import "./lpar"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -56,14 +57,18 @@ pub fn bspMain(
     r: &vfio.VfioFaultInfo,
     s: &lexfs.LexFsShmHdr,
     t: &tcb.EpollWatch,
-    u: &pty.PtySlot
+    u: &pty.PtySlot,
+    v: &lpar.LparRunState,
+    w: &lpar.LparSlot,
+    x2: &lpar.LparTable
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
-        q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys
+        q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
+        v.exitCode + w.vmcbPhys + x2.hostVmcbPhys
 }
 """
 
@@ -135,6 +140,8 @@ ABI_SPECS = [
         "f_fbHeight": 124,
         "f_fbPitch": 128,
         "f_fbBpp": 132,
+        "f_catCapable": 134,
+        "f_catCbmLen": 135,
         "f_apicIds": 136,
         "f_rsdpPhys": 152,
         "f_mod3Vaddr": 160,
@@ -146,6 +153,8 @@ ABI_SPECS = [
         "f_hasRdrand": 251,
         "f_hasRdseed": 252,
         "f_hasPge": 253,
+        "f_svmCapable": 254,
+        "f_catCosCount": 255,
     }),
     ("SavedRegs", "tcb_SavedRegs", 160, None, {
         "f_rax": 0,
@@ -224,9 +233,46 @@ ABI_SPECS = [
         "f_mwaitHint": 296,
         "f_mwaitExpected": 300,
         "f_armedDeadlineTsc": 304,
+        "f_hhdmBase": 112,
         "f_ptyTablePhys": 190744,
+        "f_lparHsavePhys": 190752,
+        "f_lparTablePhys": 190760,
+        "f_lparVmExits": 190768,
+        "f_svmCapable": 190776,
+        "f_vmxCapable": 190777,
+        "f_catCapable": 190778,
+        "f_catCosCount": 190779,
+        "f_lparActiveCount": 190780,
+        "f_lparPendingExit": 190782,
+        "f_lparCurCos": 190783,
     }),
     ("PtySlot", "pty_PtySlot", None, 256, {}),
+    ("LparRunState", "lpar_LparRunState", 184, None, {
+        "f_rax": 0,
+        "f_rip": 120,
+        "f_rsp": 128,
+        "f_rflags": 136,
+        "f_cr3": 144,
+        "f_exitCode": 152,
+        "f_exitInfo1": 160,
+        "f_exitInfo2": 168,
+        "f_nRip": 176,
+    }),
+    ("LparSlot", "lpar_LparSlot", 160, None, {
+        "f_gprs": 0,
+        "f_vmcbPhys": 128,
+        "f_iopmPhys": 136,
+        "f_nptRootPhys": 144,
+        "f_ownerGen": 152,
+        "f_ownerTcbIdx": 154,
+        "f_used": 155,
+    }),
+    ("LparTable", "lpar_LparTable", 672, None, {
+        "f_activeVmcbPhys": 0,
+        "f_activeGprsVa": 8,
+        "f_hostVmcbPhys": 16,
+        "f_slots": 32,
+    }),
     ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
         "f_sqTail": 0,
         "f_needWakeup": 4,
@@ -347,6 +393,8 @@ def verify_assembly_constants() -> None:
         "CL_NVME_IRQS": 240, "CL_VFIO_IRQ_PENDING": 254, "CL_HAS_PCID": 255, "CL_VFIO_IRQS": 264,
         "CL_LAST_TSC": 272, "CL_NEXT_QUANTUM_TSC": 280, "CL_MWAIT_ADDR": 288,
         "CL_MWAIT_HINT": 296, "CL_MWAIT_EXPECTED": 300, "CL_ARMED_DEADLINE_TSC": 304,
+        "CL_HHDM_BASE": 112, "CL_LPAR_TABLE_PHYS": 190760,
+        "CL_LPAR_VMEXITS": 190768, "CL_LPAR_PENDING_EXIT": 190782,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,

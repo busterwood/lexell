@@ -1,0 +1,159 @@
+// kernel/vm_ept.lxl -- Lock-free 4-level AMD NPT & Intel EPT guest page-table engine
+import "arch"
+import "./pmm"
+
+pub const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000
+
+// AMD NPT bits (standard x86-64 PTE layout; guest accesses require PTE_USER)
+pub const NPT_PRESENT:  u64 = 1 << 0
+pub const NPT_WRITABLE: u64 = 1 << 1
+pub const NPT_USER:     u64 = 1 << 2
+pub const NPT_HUGE:     u64 = 1 << 7
+pub const NPT_NX:       u64 = 1 << 63
+
+// Intel EPT bits (SDM Vol. 3C Sec. 29.3.2)
+pub const EPT_READ:     u64 = 1 << 0
+pub const EPT_WRITE:    u64 = 1 << 1
+pub const EPT_EXEC:     u64 = 1 << 2
+pub const EPT_MT_WB:    u64 = 6 << 3
+pub const EPT_HUGE:     u64 = 1 << 7
+pub const EPT_RWX:      u64 = EPT_READ | EPT_WRITE | EPT_EXEC
+
+const INTERMEDIATE_FLAGS: u64 = 0x7
+
+pub fn allocRoot(pool: mut &pmm.FramePool, pm: arch.PhysMapper): Option[u64] {
+    return pool.allocZeroed(pm)
+}
+
+fn entryPresent(entry: u64, isIntelEpt: bool): bool {
+    if isIntelEpt {
+        return (entry & EPT_RWX) != 0
+    }
+    return (entry & NPT_PRESENT) != 0
+}
+
+fn walkOrAllocNext(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    tablePhys: u64,
+    idx: int,
+    isIntelEpt: bool
+): u64 {
+    let table = pm.sliceMut[u64](tablePhys, 512)
+    let entry = table[idx & 511]
+    if entryPresent(entry, isIntelEpt) {
+        if (entry & NPT_HUGE) != 0 {
+            return 0
+        }
+        return entry & ADDR_MASK
+    }
+    let childPhys = match pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return 0 }
+    }
+    table[idx & 511] = childPhys | INTERMEDIATE_FLAGS
+    return childPhys
+}
+
+pub fn mapPage4k(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    rootPhys: u64,
+    gpa: u64,
+    hpa: u64,
+    writable: bool,
+    exec: bool,
+    isIntelEpt: bool
+): bool {
+    if rootPhys == 0 || (gpa & 0xfff) != 0 || (hpa & 0xfff) != 0 {
+        return false
+    }
+    let pml4Idx = int((gpa >> 39) & 511)
+    let pdptIdx = int((gpa >> 30) & 511)
+    let pdIdx   = int((gpa >> 21) & 511)
+    let ptIdx   = int((gpa >> 12) & 511)
+
+    let pdptPhys = walkOrAllocNext(pool, pm, rootPhys, pml4Idx, isIntelEpt)
+    if pdptPhys == 0 { return false }
+    let pdPhys   = walkOrAllocNext(pool, pm, pdptPhys, pdptIdx, isIntelEpt)
+    if pdPhys == 0 { return false }
+    let ptPhys   = walkOrAllocNext(pool, pm, pdPhys, pdIdx, isIntelEpt)
+    if ptPhys == 0 { return false }
+
+    let pt = pm.sliceMut[u64](ptPhys, 512)
+    var pte: u64 = hpa & ADDR_MASK
+    if isIntelEpt {
+        pte |= EPT_MT_WB | EPT_READ
+        if writable { pte |= EPT_WRITE }
+        if exec     { pte |= EPT_EXEC }
+    } else {
+        pte |= NPT_PRESENT | NPT_USER
+        if writable { pte |= NPT_WRITABLE }
+        if !exec    { pte |= NPT_NX }
+    }
+    pt[ptIdx] = pte
+    return true
+}
+
+pub fn lookupPage4k(
+    pm: arch.PhysMapper,
+    rootPhys: u64,
+    gpa: u64,
+    isIntelEpt: bool
+): u64 {
+    if rootPhys == 0 {
+        return 0
+    }
+    let pml4 = pm.sliceMut[u64](rootPhys, 512)
+    let e4 = pml4[int((gpa >> 39) & 511)]
+    if !entryPresent(e4, isIntelEpt) { return 0 }
+
+    let pdpt = pm.sliceMut[u64](e4 & ADDR_MASK, 512)
+    let e3 = pdpt[int((gpa >> 30) & 511)]
+    if !entryPresent(e3, isIntelEpt) || (e3 & NPT_HUGE) != 0 { return 0 }
+
+    let pd = pm.sliceMut[u64](e3 & ADDR_MASK, 512)
+    let e2 = pd[int((gpa >> 21) & 511)]
+    if !entryPresent(e2, isIntelEpt) || (e2 & NPT_HUGE) != 0 { return 0 }
+
+    let pt = pm.sliceMut[u64](e2 & ADDR_MASK, 512)
+    let e1 = pt[int((gpa >> 12) & 511)]
+    if !entryPresent(e1, isIntelEpt) { return 0 }
+
+    return e1 & ADDR_MASK
+}
+
+// Frees only NPT/EPT page-table frames; leaf guest RAM frames remain owned by caller/VMM.
+pub fn freeAllTables(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    rootPhys: u64,
+    isIntelEpt: bool
+) {
+    if rootPhys == 0 {
+        return
+    }
+    let pml4 = pm.sliceMut[u64](rootPhys, 512)
+    for i4 in 0..512 {
+        let e4 = pml4[i4]
+        if !entryPresent(e4, isIntelEpt) { continue }
+        let pdptPhys = e4 & ADDR_MASK
+        let pdpt = pm.sliceMut[u64](pdptPhys, 512)
+        for i3 in 0..512 {
+            let e3 = pdpt[i3]
+            if !entryPresent(e3, isIntelEpt) { continue }
+            if (e3 & NPT_HUGE) != 0 { continue }
+            let pdPhys = e3 & ADDR_MASK
+            let pd = pm.sliceMut[u64](pdPhys, 512)
+            for i2 in 0..512 {
+                let e2 = pd[i2]
+                if !entryPresent(e2, isIntelEpt) { continue }
+                if (e2 & NPT_HUGE) != 0 { continue }
+                pool.freeFrame(pm, e2 & ADDR_MASK)
+            }
+            pool.freeFrame(pm, pdPhys)
+        }
+        pool.freeFrame(pm, pdptPhys)
+    }
+    pool.freeFrame(pm, rootPhys)
+}

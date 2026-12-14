@@ -87,12 +87,13 @@ def run_qemu_iso(
     *,
     timeout: int = 60,
     smp: int = 2,
+    cpu: str = "host",
     extra_args: tuple[str, ...] | list[str] = (),
 ) -> tuple[int, str]:
     cmd = [
         QEMU,
         "-enable-kvm",
-        "-cpu", "host",
+        "-cpu", cpu,
         "-smp", str(smp),
         "-m", "512M",
         "-serial", "stdio",
@@ -5742,6 +5743,92 @@ def test_gate45_pty_and_lextaskman(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate46_lexlpar_nested_svm_hipersockets(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 46] Running LexLPAR Nested AMD-V SVM + 4-level NPT + Ring-3 lexvmm + HiperSockets + SIGKILL reclaim...")
+    g46_dir = tmpdir / "gate46_lexlpar"
+    boot_dir = g46_dir / "iso_root" / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    vmm_elf = boot_dir / "lexvmm.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "lexvmm.c"),
+        "-o", str(vmm_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexvmm.elf\n"
+        "    module_cmdline: lexvmm\n"
+    )
+    iso_path = g46_dir / "gate46.iso"
+    build_limine_iso(g46_dir / "iso_root", iso_path)
+    disk_img = g46_dir / "gate46.img"
+    disk_img.write_bytes(b"\0" * (2 * 1024 * 1024))
+
+    t0 = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_img, timeout=60, smp=2, cpu="host,+svm")
+    elapsed_s = time.monotonic() - t0
+    if rc != 33:
+        raise RuntimeError(f"Gate 46 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] virt: svm=1",
+        'guest_serial="LEXLPAR_GUEST_HELLO"',
+        "hipersockets_ops=100",
+        "npf_caught=1",
+        "kill_reclaim=1",
+        "svm=1",
+        "lpar_active=0",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 46 log:\n{log}")
+
+    vm_m = re.search(
+        r'LEXLPAR_PASS\s+guest_serial="LEXLPAR_GUEST_HELLO"\s+hipersockets_ops=(\d+)\s+'
+        r"p50_us=(\d+)\s+avg_us=(\d+)\s+npf_caught=(\d+)\s+vmexits=(\d+)\s+kill_reclaim=(\d+)",
+        log,
+    )
+    if not vm_m:
+        raise RuntimeError(f"Could not parse LEXLPAR_PASS line in Gate 46 log:\n{log}")
+    hs_ops, p50_us, avg_us, npf_caught, vmexits, kill_reclaim = (int(x) for x in vm_m.groups())
+    if hs_ops != 100 or npf_caught != 1 or vmexits <= 100 or kill_reclaim != 1:
+        raise RuntimeError(
+            f"Gate 46 invalid LEXLPAR metrics: ops={hs_ops} npf={npf_caught} vmexits={vmexits} kill={kill_reclaim}\n{log}"
+        )
+    if p50_us >= 100:
+        raise RuntimeError(f"Gate 46 HiperSockets P50 latency >= 100 us: p50_us={p50_us}\n{log}")
+
+    pk_m = re.search(r"\[lexvmm\] proc_lexkernel:.*\blpar_vmexits=(\d+)\b", log)
+    if not pk_m or int(pk_m.group(1)) <= 100:
+        raise RuntimeError(f"Gate 46 /proc/lexkernel lpar_vmexits <= 100 or missing:\n{log}")
+    proc_vmexits = int(pk_m.group(1))
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 46 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 46 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 46 (LexLPAR Nested AMD-V SVM + 4-level NPT + HiperSockets + CAT): "
+        f"vmexits={vmexits} (proc={proc_vmexits}), hs_ops={hs_ops}, p50={p50_us}us, avg={avg_us}us, "
+        f"npf_caught={npf_caught}, kill_reclaim={kill_reclaim}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -5789,11 +5876,12 @@ def main() -> int:
         test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
         test_gate44_cloud_guest_openstack(tmpdir, kbuild)
         test_gate45_pty_and_lextaskman(tmpdir, kbuild)
+        test_gate46_lexlpar_nested_svm_hipersockets(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-45) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-46) PASSED!")
     return 0
 
 

@@ -42,6 +42,7 @@ import "./procfs"
 import "./fdops"
 import "./syscall_net"
 import "./pty"
+import "./vm_ept"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1992,6 +1993,77 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 24 {
+        // V1 Host: 4-level AMD NPT & Intel EPT map/lookup/teardown (0 leaked table frames, guest RAM preserved)
+        let baseLive = core0.pool.livePages()
+        var gFrames: [4]u64 = [0; 4]
+        for i in 0..4 {
+            match core0.pool.allocZeroed(pm) {
+                Some(p) { gFrames[i] = p }
+                None    { return 2401 }
+            }
+        }
+        if core0.pool.livePages() != baseLive + 4 { return 2402 }
+
+        var gpas: [4]u64 = [0; 4]
+        gpas[0] = 0x0000_0000_0000_0000
+        gpas[1] = 0x0000_0000_0020_1000
+        gpas[2] = 0x0000_0000_4000_2000
+        gpas[3] = 0x0000_0080_0000_3000
+        var wFlags: [4]bool = [true; 4]
+        wFlags[1] = false; wFlags[3] = false
+        var xFlags: [4]bool = [true; 4]
+        xFlags[1] = false; xFlags[2] = false
+
+        // 1. AMD NPT
+        let nptRoot = match vm_ept.allocRoot(mut &core0.pool, pm) {
+            Some(p) { p }
+            None    { return 2403 }
+        }
+        for i in 0..4 {
+            if !vm_ept.mapPage4k(mut &core0.pool, pm, nptRoot, gpas[i], gFrames[i], wFlags[i], xFlags[i], false) {
+                return 2404
+            }
+        }
+        for i in 0..4 {
+            if vm_ept.lookupPage4k(pm, nptRoot, gpas[i], false) != gFrames[i] { return 2405 }
+        }
+        if vm_ept.lookupPage4k(pm, nptRoot, 0x2000_0000, false) != 0 { return 2406 }
+        vm_ept.freeAllTables(mut &core0.pool, pm, nptRoot, false)
+        if core0.pool.livePages() != baseLive + 4 { return 2407 }
+
+        // 2. Intel EPT
+        let eptRoot = match vm_ept.allocRoot(mut &core0.pool, pm) {
+            Some(p) { p }
+            None    { return 2408 }
+        }
+        for i in 0..4 {
+            if !vm_ept.mapPage4k(mut &core0.pool, pm, eptRoot, gpas[i], gFrames[i], wFlags[i], xFlags[i], true) {
+                return 2409
+            }
+        }
+        for i in 0..4 {
+            if vm_ept.lookupPage4k(pm, eptRoot, gpas[i], true) != gFrames[i] { return 2410 }
+        }
+        if vm_ept.lookupPage4k(pm, eptRoot, 0x2000_0000, true) != 0 { return 2411 }
+        // Verify EPT leaf bits for entry 0 (R|W|X|WB = 0x37) and entry 1 (R|WB = 0x31)
+        let ePml4 = pm.sliceMut[u64](eptRoot, 512)
+        let ePdpt = pm.sliceMut[u64](ePml4[0] & vm_ept.ADDR_MASK, 512)
+        let ePd   = pm.sliceMut[u64](ePdpt[0] & vm_ept.ADDR_MASK, 512)
+        let ePt0  = pm.sliceMut[u64](ePd[0] & vm_ept.ADDR_MASK, 512)
+        let ePt1  = pm.sliceMut[u64](ePd[1] & vm_ept.ADDR_MASK, 512)
+        if (ePt0[0] & 0xfff) != 0x37 { return 2412 }
+        if (ePt1[1] & 0xfff) != 0x31 { return 2413 }
+        vm_ept.freeAllTables(mut &core0.pool, pm, eptRoot, true)
+        if core0.pool.livePages() != baseLive + 4 { return 2414 }
+
+        for i in 0..4 {
+            core0.pool.freeFrame(pm, gFrames[i])
+        }
+        if core0.pool.livePages() != baseLive { return 2415 }
+        return 0
+    }
+
     return 999
 }
 """
@@ -2368,7 +2440,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lpar_active=0 lpar_vmexits=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -2438,6 +2510,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 23 (G2 PTY) failed rc=%d\\n", rc); return 1; }
     printf("PASS G2 Host: pty.lxl slot alloc/unlock, m2s/s2m read/write, SIGWINCH/SIGINT/EOF, 0 leaked frames\\n");
+
+    /* ---- Step 24: V1 4-level AMD NPT & Intel EPT map, lookup & zero-leak teardown ---- */
+    rc = bspMain(24, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 24 (V1 NPT/EPT) failed rc=%d\\n", rc); return 1; }
+    printf("PASS V1 Host: 4-level AMD NPT & Intel EPT map/lookup/teardown (0 leaked table frames, guest RAM preserved)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

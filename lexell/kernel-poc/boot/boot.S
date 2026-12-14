@@ -787,9 +787,51 @@ _start_bsp:
     mov byte ptr [r14 + 252], 1
 .Lno_rdseed_flag:
     test ecx, (1 << 2)                  /* UMIP */
-    jz .Lsec_flags_done
+    jz .Lchk_rdt_cat
     mov byte ptr [r14 + 249], 1
+.Lchk_rdt_cat:
+    test ebx, (1 << 15)                 /* RDT-A / PQoS */
+    jz .Lsec_flags_done
+    cmp r15d, 0x10
+    jb .Lsec_flags_done
+    mov eax, 0x10
+    xor ecx, ecx
+    cpuid
+    test ebx, (1 << 1)                  /* L3 CAT */
+    jz .Lsec_flags_done
+    mov eax, 0x10
+    mov ecx, 1
+    cpuid
+    and eax, 0x1f
+    inc eax
+    mov byte ptr [r14 + 135], al        /* catCbmLen */
+    and edx, 0xffff
+    inc edx
+    cmp edx, 255
+    jbe .Lcat_cos_ok
+    mov edx, 255
+.Lcat_cos_ok:
+    mov byte ptr [r14 + 255], dl        /* catCosCount */
+    mov byte ptr [r14 + 134], 1         /* catCapable */
 .Lsec_flags_done:
+    /* Probe AMD-V SVM (0x80000001 ECX[2]) + 4-level NPT (0x8000000A EDX[0]) */
+    mov eax, 0x80000000
+    xor ecx, ecx
+    cpuid
+    cmp eax, 0x8000000a
+    jb .Lsvm_probe_done
+    mov eax, 0x80000001
+    xor ecx, ecx
+    cpuid
+    test ecx, (1 << 2)
+    jz .Lsvm_probe_done
+    mov eax, 0x8000000a
+    xor ecx, ecx
+    cpuid
+    test edx, 1
+    jz .Lsvm_probe_done
+    mov byte ptr [r14 + 254], 1         /* svmCapable */
+.Lsvm_probe_done:
     /* Harvest 256 bits of hardware TRNG entropy (RDSEED/RDRAND + RDTSC) into hwEntropy[0..3] (+216..247) */
     xor r8d, r8d
 .Lentropy_loop:

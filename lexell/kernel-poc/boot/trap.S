@@ -43,6 +43,10 @@
 .equ CL_MWAIT_HINT,          296
 .equ CL_MWAIT_EXPECTED,      300
 .equ CL_ARMED_DEADLINE_TSC,  304
+.equ CL_HHDM_BASE,           112
+.equ CL_LPAR_TABLE_PHYS,     190760
+.equ CL_LPAR_VMEXITS,        190768
+.equ CL_LPAR_PENDING_EXIT,   190782
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -386,6 +390,8 @@ lxl_resume_tcb:
     je lxl_do_mwait_idle
     cmp rsi, 3
     je lxl_acpi_poweroff
+    cmp rsi, 4
+    je lxl_do_svm_vmrun
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
 
     mov rax, qword ptr [rsi + REG_CR3]
@@ -641,6 +647,91 @@ lxl_acpi_poweroff:
 .Lpo_halt:
     hlt
     jmp .Lpo_halt
+
+.global lxl_do_svm_vmrun
+.align 16
+lxl_do_svm_vmrun:
+    cli
+    mov rax, qword ptr [rdi + CL_LAST_FPU_TCB]
+    test rax, rax
+    jz .Lsvm_fpu_clean
+    mov rdx, qword ptr [rax + TCB_FPU_PTR]
+    test rdx, rdx
+    jz .Lsvm_clear_fpu
+    fxsave64 [rdx]
+    mov byte ptr [rax + TCB_FPU_USED], 1
+.Lsvm_clear_fpu:
+    mov qword ptr [rdi + CL_LAST_FPU_TCB], 0
+.Lsvm_fpu_clean:
+
+    mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
+    mov r15, qword ptr [rdi + CL_LPAR_TABLE_PHYS]
+    add r15, qword ptr [rdi + CL_HHDM_BASE]
+    mov rbx, qword ptr [r15 + 0]
+    mov rcx, qword ptr [r15 + 8]
+    mov rdx, qword ptr [r15 + 16]
+
+    push rdi
+    push rbx
+    push rcx
+    push rdx
+
+    clgi
+    mov rax, rdx
+    vmsave rax
+    mov rax, rbx
+    vmload rax
+
+    mov rbx, qword ptr [rcx + 8]
+    mov rdx, qword ptr [rcx + 24]
+    mov rsi, qword ptr [rcx + 32]
+    mov rdi, qword ptr [rcx + 40]
+    mov rbp, qword ptr [rcx + 48]
+    mov r8,  qword ptr [rcx + 56]
+    mov r9,  qword ptr [rcx + 64]
+    mov r10, qword ptr [rcx + 72]
+    mov r11, qword ptr [rcx + 80]
+    mov r12, qword ptr [rcx + 88]
+    mov r13, qword ptr [rcx + 96]
+    mov r14, qword ptr [rcx + 104]
+    mov r15, qword ptr [rcx + 112]
+    mov rcx, qword ptr [rcx + 16]
+
+    vmrun rax
+
+    vmsave rax
+
+    push rcx
+    mov rcx, qword ptr [rsp + 16]
+    mov qword ptr [rcx + 8],   rbx
+    mov qword ptr [rcx + 24],  rdx
+    mov qword ptr [rcx + 32],  rsi
+    mov qword ptr [rcx + 40],  rdi
+    mov qword ptr [rcx + 48],  rbp
+    mov qword ptr [rcx + 56],  r8
+    mov qword ptr [rcx + 64],  r9
+    mov qword ptr [rcx + 72],  r10
+    mov qword ptr [rcx + 80],  r11
+    mov qword ptr [rcx + 88],  r12
+    mov qword ptr [rcx + 96],  r13
+    mov qword ptr [rcx + 104], r14
+    mov qword ptr [rcx + 112], r15
+    pop rax
+    mov qword ptr [rcx + 16],  rax
+
+    pop rax
+    vmload rax
+    stgi
+
+    add rsp, 16
+    pop rdi
+    inc qword ptr [rdi + CL_LPAR_VMEXITS]
+    mov byte ptr [rdi + CL_LPAR_PENDING_EXIT], 1
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    mov qword ptr [rdi + CL_LAST_TSC], rax
+    jmp lxl_recover_to_scheduler
 
 .section .rodata
 .align 4
