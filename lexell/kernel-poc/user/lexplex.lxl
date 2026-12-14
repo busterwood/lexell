@@ -468,6 +468,14 @@ type RuntimeState = record {
     satPid: i32
     vipRoutes: []VipEntry
     vipSvcNames: FastMap[str, int]
+    dnsMap: FastMap[str, u32]
+    dnsVersion: int
+    nextVipHost: int
+    activeRootfs: []str
+    etcVersion: FastMap[str, int]
+    dnsQueries: int
+    dnsHits: int
+    dnsNxdomain: int
     managed: []ManagedSvc
     clusterLease: ClusterLease
     witnessCount: int
@@ -1396,6 +1404,268 @@ fn parseIpv4U32(s: &str): u32 {
     }
 }
 
+fn formatIpv4U32(ip: u32): str {
+    let a = (ip >> 24) & u32(0xff)
+    let b = (ip >> 16) & u32(0xff)
+    let c = (ip >> 8) & u32(0xff)
+    let d = ip & u32(0xff)
+    return int(a).toStr() + "." + int(b).toStr() + "." + int(c).toStr() + "." + int(d).toStr()
+}
+
+fn buildHostsText(rt: &task.Shared[RuntimeState]): str {
+    var txt = "127.0.0.1 localhost\n"
+    rt.with(fn(r: mut &RuntimeState) {
+        for k in r.dnsMap.keys() {
+            let ip = r.dnsMap.getOr(&k, u32(0))
+            if ip != u32(0) {
+                txt += formatIpv4U32(ip) + " " + k + ".lex " + k + "\n"
+            }
+        }
+    })
+    return txt
+}
+
+fn refreshActiveHosts(rt: &task.Shared[RuntimeState]) {
+    var roots: []str = []
+    var ver = 0
+    rt.with(fn(r: mut &RuntimeState) {
+        ver = r.dnsVersion
+        for rd in &r.activeRootfs { append(mut &roots, rd.clone()) }
+    })
+    if len(roots) == 0 { return }
+    let hostsTxt = buildHostsText(rt)
+    for rd in &roots {
+        let p = rd + "/etc/hosts"
+        let _mk = fs.mkdirAll(&(rd + "/etc"))
+        let _w = fs.writeAtomic(&p, &hostsTxt)
+        let _cm = fs.chmod(&p, 0x1a4)
+        rt.with(fn(r: mut &RuntimeState) { r.etcVersion.put(rd.clone(), ver) })
+    }
+}
+
+fn injectContainerEtc(rootDir: &str, rt: &task.Shared[RuntimeState]) {
+    if len(rootDir) == 0 { return }
+    var ver = 0
+    var upToDate = false
+    rt.with(fn(r: mut &RuntimeState) {
+        ver = r.dnsVersion
+        if r.etcVersion.getOr(rootDir, 0) == ver {
+            upToDate = true
+        }
+    })
+    if upToDate { return }
+    let etcDir = rootDir + "/etc"
+    let hostsTxt = buildHostsText(rt)
+    let _mk = fs.mkdirAll(&etcDir)
+    let resolvTxt = "nameserver 127.0.0.1\nsearch lex svc.lex\noptions single-request ndots:1\n"
+    let resPath = etcDir + "/resolv.conf"
+    let _wRes = fs.writeAtomic(&resPath, &resolvTxt)
+    let _cmRes = fs.chmod(&resPath, 0x1a4)
+    let nssPath = etcDir + "/nsswitch.conf"
+    if !fs.exists(&nssPath) {
+        let _wNss = fs.writeAtomic(&nssPath, "hosts: dns files\n")
+        let _cmNss = fs.chmod(&nssPath, 0x1a4)
+    }
+    let hostsPath = etcDir + "/hosts"
+    let _wHosts = fs.writeAtomic(&hostsPath, &hostsTxt)
+    let _cmHosts = fs.chmod(&hostsPath, 0x1a4)
+    rt.with(fn(r: mut &RuntimeState) {
+        r.etcVersion.put(rootDir.clone(), ver)
+    })
+}
+
+fn normalizeDnsKey(qname: &str): str {
+    var s = qname.clone()
+    while len(s) > 0 && s[len(s) - 1] == byte('.') {
+        s = s[0..(len(s) - 1)].toStr()
+    }
+    if strings.endsWith(&s, ".svc.cluster.local") {
+        s = s[0..(len(s) - 18)].toStr()
+    } else if strings.endsWith(&s, ".svc.lex") {
+        s = s[0..(len(s) - 8)].toStr()
+    } else if strings.endsWith(&s, ".lex") {
+        s = s[0..(len(s) - 4)].toStr()
+    }
+    return s
+}
+
+fn lookupDnsIp(baseName: &str, cfg: &SysplexConf, rt: &task.Shared[RuntimeState]): Option[u32] {
+    if len(baseName) == 0 { return None }
+    if baseName == "localhost" { return Some(u32(0x7f000001)) }
+    var found: Option[u32] = None
+    rt.with(fn(r: mut &RuntimeState) {
+        found = r.dnsMap.get(baseName)
+    })
+    if found.isSome() { return found }
+    if strings.startsWith(baseName, "node") {
+        let idStr = baseName[4..len(baseName)].toStr()
+        match strings.parseIntOpt(&idStr) {
+            Some(pid) {
+                for p in &cfg.peers {
+                    if p.id == pid {
+                        let ipU = parseIpv4U32(&p.ip)
+                        if ipU != u32(0) { return Some(ipU) }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    return None
+}
+
+fn handleDnsPacket(sock: &udp.Socket, from: &udp.Addr, pkt: &[byte], cfg: &SysplexConf, rt: &task.Shared[RuntimeState]) {
+    let pktLen = len(pkt)
+    if pktLen < 12 { return }
+    let qdCount = (int(pkt[4]) << 8) | int(pkt[5])
+    if qdCount < 1 { return }
+
+    var pos = 12
+    var qname = ""
+    var ended = false
+    while pos < pktLen {
+        let llen = int(pkt[pos])
+        pos += 1
+        if llen == 0 {
+            ended = true
+            break
+        }
+        if (llen & 0xc0) != 0 || llen > 63 { return }
+        if pos + llen > pktLen { return }
+        if len(qname) > 0 {
+            if len(qname) + 1 + llen > 255 { return }
+            qname.addByte(byte('.'))
+        } else if llen > 255 {
+            return
+        }
+        for k in 0..llen {
+            var ch = pkt[pos + k]
+            if ch >= byte('A') && ch <= byte('Z') { ch = byte(int(ch) + 32) }
+            qname.addByte(ch)
+        }
+        pos += llen
+    }
+    if !ended || pos + 4 > pktLen { return }
+    let qtype = (int(pkt[pos]) << 8) | int(pkt[pos + 1])
+    let _qclass = (int(pkt[pos + 2]) << 8) | int(pkt[pos + 3])
+    let qEnd = pos + 4
+    if qEnd + 16 > 512 { return }
+
+    let baseName = normalizeDnsKey(&qname)
+    let ipOpt = lookupDnsIp(&baseName, cfg, rt)
+
+    var respLen = qEnd
+    var rcode = 3 // NXDOMAIN
+    var anCount = 0
+    var ansIp: u32 = u32(0)
+
+    match ipOpt {
+        Some(vip) {
+            rcode = 0
+            if qtype == 1 || qtype == 255 {
+                anCount = 1
+                ansIp = vip
+                respLen = qEnd + 16
+            } else {
+                // QTYPE == 28 (AAAA) or other RR types: NOERROR + ANCOUNT=0
+                anCount = 0
+            }
+            rt.with(fn(r: mut &RuntimeState) {
+                r.dnsQueries += 1
+                r.dnsHits += 1
+            })
+        }
+        None {
+            rcode = 3
+            anCount = 0
+            rt.with(fn(r: mut &RuntimeState) {
+                r.dnsQueries += 1
+                r.dnsNxdomain += 1
+            })
+        }
+    }
+
+    var resp = array(respLen, byte(0))
+    for i in 0..qEnd { resp[i] = pkt[i] }
+    // QR=1 (0x80), AA=1 (0x04), preserve OPCODE (0x78) and RD (0x01)
+    resp[2] = byte(0x84 | (int(pkt[2]) & 0x79))
+    // RA=1 (0x80), Z=0, RCODE
+    resp[3] = byte(0x80 | (rcode & 0x0f))
+    resp[4] = byte(0)
+    resp[5] = byte(1)
+    resp[6] = byte((anCount >> 8) & 0xff)
+    resp[7] = byte(anCount & 0xff)
+    resp[8] = byte(0)
+    resp[9] = byte(0)
+    resp[10] = byte(0)
+    resp[11] = byte(0)
+
+    if anCount == 1 {
+        // Name pointer 0xC0 0x0C, TYPE=A (1), CLASS=IN (1), TTL=5, RDLENGTH=4, RDATA=ansIp
+        resp[qEnd + 0] = byte(0xc0)
+        resp[qEnd + 1] = byte(0x0c)
+        resp[qEnd + 2] = byte(0)
+        resp[qEnd + 3] = byte(1)
+        resp[qEnd + 4] = byte(0)
+        resp[qEnd + 5] = byte(1)
+        resp[qEnd + 6] = byte(0)
+        resp[qEnd + 7] = byte(0)
+        resp[qEnd + 8] = byte(0)
+        resp[qEnd + 9] = byte(5)
+        resp[qEnd + 10] = byte(0)
+        resp[qEnd + 11] = byte(4)
+        resp[qEnd + 12] = byte((ansIp >> 24) & u32(0xff))
+        resp[qEnd + 13] = byte((ansIp >> 16) & u32(0xff))
+        resp[qEnd + 14] = byte((ansIp >> 8) & u32(0xff))
+        resp[qEnd + 15] = byte(ansIp & u32(0xff))
+    }
+
+    let _tx = sock.trySend(&resp, from)
+}
+
+type DnsArg = record {
+    sock: udp.Socket
+    cfg: SysplexConf
+    rt: task.Shared[RuntimeState]
+    stopFlag: task.Shared[StopBox]
+}
+
+fn dnsServerTask(arg: DnsArg): int {
+    let DnsArg{sock: sock, cfg: cfg, rt: rt, stopFlag: stopFlag} = move(arg)
+    var buf = array(512, byte(0))
+    var activeBurst = 0
+    while !isStopping(&stopFlag) {
+        var handled = 0
+        while handled < 16 {
+            match sock.tryRecv(mut &buf) {
+                Ok(opt) {
+                    match opt {
+                        Some(dg) {
+                            handled += 1
+                            activeBurst = 100
+                            handleDnsPacket(&sock, &dg.from, &buf[0..dg.n], &cfg, &rt)
+                        }
+                        None { break }
+                    }
+                }
+                Err(_) { break }
+            }
+        }
+        if handled == 0 {
+            var waitMs = 2
+            if activeBurst > 0 { activeBurst -= 1; waitMs = 1 }
+            match sock.recvFromFor(mut &buf, waitMs) {
+                Ok(dg) {
+                    activeBurst = 100
+                    handleDnsPacket(&sock, &dg.from, &buf[0..dg.n], &cfg, &rt)
+                }
+                Err(_) {}
+            }
+        }
+    }
+    return 0
+}
+
 fn cStrBytes(s: &str): []byte {
     var b: []byte = withCapacity(len(s) + 1)
     for x in s.bytes() { append(mut &b, x) }
@@ -1612,6 +1882,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
                 let m = pop(mut &oldM)
                 if m.pid > i32(0) { append(mut &pids, m.pid) }
             }
+            r.activeRootfs = []
         })
         for p in pids { stopPid(p) }
         httpReply(&c, "200 OK", &("{\"ok\":true,\"stopped\":" + len(pids).toStr() + "}\n"))
@@ -1644,10 +1915,16 @@ fn handleHttpClient(arg: HttpConnArg): int {
         var casHits = 0
         var rollouts = 0
         var rollbacks = 0
+        var dnsQueries = 0
+        var dnsHits = 0
+        var dnsNxdomain = 0
         rt.with(fn(r: mut &RuntimeState) {
             casHits = r.casHits
             rollouts = r.rolloutsTotal
             rollbacks = r.rollbacksTotal
+            dnsQueries = r.dnsQueries
+            dnsHits = r.dnsHits
+            dnsNxdomain = r.dnsNxdomain
         })
         let totalCasHits = u64(casHits) + fsHits
         let chunksStored = countCasChunks()
@@ -1681,7 +1958,16 @@ fn handleHttpClient(arg: HttpConnArg): int {
             "lexsysplex_kexec_rollbacks_total " + rollbacks.toStr() + "\n" +
             "# HELP lexsysplex_wlm_gossip_peers Number of healthy WLM gossip peers\n" +
             "# TYPE lexsysplex_wlm_gossip_peers gauge\n" +
-            "lexsysplex_wlm_gossip_peers " + alivePeers.toStr() + "\n"
+            "lexsysplex_wlm_gossip_peers " + alivePeers.toStr() + "\n" +
+            "# HELP lexsysplex_dns_queries_total Total embedded DNS UDP queries received\n" +
+            "# TYPE lexsysplex_dns_queries_total counter\n" +
+            "lexsysplex_dns_queries_total " + dnsQueries.toStr() + "\n" +
+            "# HELP lexsysplex_dns_hits_total Total embedded DNS queries resolved\n" +
+            "# TYPE lexsysplex_dns_hits_total counter\n" +
+            "lexsysplex_dns_hits_total " + dnsHits.toStr() + "\n" +
+            "# HELP lexsysplex_dns_nxdomain_total Total embedded DNS queries returning NXDOMAIN\n" +
+            "# TYPE lexsysplex_dns_nxdomain_total counter\n" +
+            "lexsysplex_dns_nxdomain_total " + dnsNxdomain.toStr() + "\n"
         httpReplyProm(&c, &body)
         return 0
     }
@@ -2163,6 +2449,22 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let pBytes = cStrBytes(&execPath)
         let zArg = cStrBytes("")
         let vipU32 = int(parseIpv4U32(&vipStr))
+        if len(svcName) > 0 && vipU32 != 0 {
+            rt.with(fn(r: mut &RuntimeState) {
+                r.dnsMap.put(svcName.clone(), u32(vipU32))
+                r.dnsVersion += 1
+            })
+        }
+        if len(rootDir) > 0 {
+            rt.with(fn(r: mut &RuntimeState) {
+                var exists = false
+                for rd in &r.activeRootfs {
+                    if rd == rootDir { exists = true; break }
+                }
+                if !exists { append(mut &r.activeRootfs, rootDir.clone()) }
+            })
+            injectContainerEtc(&rootDir, &rt)
+        }
         let dropMask = ~capsMask
         var lastPid: i32 = i32(0)
         for instIdx in 0..spawnCount {
@@ -2250,7 +2552,13 @@ fn handleHttpClient(arg: HttpConnArg): int {
             qosClass: qosClass, enclaveId: encId, serviceId: svcId, generation: gen
         }
         rt.with(fn(r: mut &RuntimeState) {
-            if len(svcName) > 0 { r.vipSvcNames.put(svcName.clone(), svcId) }
+            if len(svcName) > 0 {
+                r.vipSvcNames.put(svcName.clone(), svcId)
+                if entry.vipIp != u32(0) {
+                    r.dnsMap.put(svcName.clone(), entry.vipIp)
+                    r.dnsVersion += 1
+                }
+            }
             var next: []VipEntry = []
             var replaced = false
             for x in &r.vipRoutes {
@@ -2264,6 +2572,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
             if !replaced { append(mut &next, entry) }
             r.vipRoutes = next
         })
+        refreshActiveHosts(&rt)
         let rc = applyVipTable(&rt, &gossip)
         if rc != 0 {
             httpReply(&c, "500 Internal Server Error", &("{\"error\":\"vip syscall rc=" + rc.toStr() + "\"}\n"))
@@ -2276,7 +2585,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
     if method == "POST" && path == "/deploy" {
         let name = parseJsonField(&bodyStr, "name")
         let mhash = parseJsonField(&bodyStr, "manifestHash")
-        let vipStr = parseJsonField(&bodyStr, "vipIp")
+        let vipStrRaw = parseJsonField(&bodyStr, "vipIp")
         let tgtNode = parseJsonInt(&bodyStr, "targetNode")
         let vipPort = parseJsonInt(&bodyStr, "vipPort")
         let tgtPort = parseJsonInt(&bodyStr, "targetPort")
@@ -2305,6 +2614,49 @@ fn handleHttpClient(arg: HttpConnArg): int {
         if tgtNode < 0 || tgtNode >= len(cfg.peers) {
             httpReply(&c, "400 Bad Request", "{\"error\":\"bad targetNode\"}\n"); return 0
         }
+        var vipStr = vipStrRaw.clone()
+        let wantsAutoVip = (len(vipStr) == 0 && vipPort > 0) || (vipStr == "auto" && (vipPort > 0 || tgtPort > 0))
+        let effVipPort = if vipPort > 0 { vipPort } else if wantsAutoVip { tgtPort } else { 0 }
+        if wantsAutoVip {
+            var allocIp: u32 = u32(0)
+            rt.with(fn(r: mut &RuntimeState) {
+                if len(name) > 0 {
+                    match r.dnsMap.get(&name) {
+                        Some(existing) {
+                            if (existing & u32(0xffc00000)) == u32(0x64400000) {
+                                allocIp = existing
+                            }
+                        }
+                        None {}
+                    }
+                }
+                if allocIp == u32(0) {
+                    while true {
+                        if (r.nextVipHost & 0xff) == 0 { r.nextVipHost += 1 }
+                        let cand = (u32(100) << 24) | (u32(64) << 16) | u32(r.nextVipHost)
+                        r.nextVipHost += 1
+                        var used = false
+                        for vr in &r.vipRoutes {
+                            if vr.vipIp == cand { used = true; break }
+                        }
+                        if !used {
+                            for k in r.dnsMap.keys() {
+                                if r.dnsMap.getOr(&k, u32(0)) == cand { used = true; break }
+                            }
+                        }
+                        if !used {
+                            allocIp = cand
+                            break
+                        }
+                    }
+                    if len(name) > 0 {
+                        r.dnsMap.put(name.clone(), allocIp)
+                        r.dnsVersion += 1
+                    }
+                }
+            })
+            vipStr = formatIpv4U32(allocIp)
+        }
         let tgtIp = cfg.peers[tgtNode].ip.clone()
         let tgtAddr = tgtIp + ":" + cfg.httpPort.toStr()
         var srcIp = parseJsonField(&bodyStr, "sourceIp")
@@ -2312,7 +2664,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let spBody = "{\"name\":\"" + name + "\",\"manifestHash\":\"" + mhash + "\",\"vipIp\":\"" + vipStr +
                      "\",\"sourceIp\":\"" + srcIp + "\",\"role\":\"" + effRole +
                      "\",\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() +
-                     ",\"vipPort\":" + vipPort.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
+                     ",\"vipPort\":" + effVipPort.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
                      ",\"qosClass\":" + qosClass.toStr() + ",\"capsMask\":" + capsMask.toStr() +
                      ",\"memLimitPages\":" + memLimit.toStr() +
                      ",\"rootfs\":" + (if isRootfs { "true" } else { "false" }) + ",\"count\":" + spawnCount.toStr() +
@@ -2331,12 +2683,17 @@ fn handleHttpClient(arg: HttpConnArg): int {
         }
         let nowMs = time.monotonicNs() / 1000000
         let leaseExp = nowMs + 250
-        let ops = [
+        var ops = [
             raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: name.clone(),
-                           val: "hash=" + mhash + ",vip=" + vipStr + ":" + vipPort.toStr() + ",qos=" + qosClass.toStr() + ",policy=" + pol.toStr() + ",detPair=" + detPair.toStr()},
+                           val: "hash=" + mhash + ",vip=" + vipStr + ":" + effVipPort.toStr() + ",qos=" + qosClass.toStr() + ",policy=" + pol.toStr() + ",detPair=" + detPair.toStr()},
             raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: name.clone() + ":" + effRole,
                            val: "node=" + tgtNode.toStr() + ",target=" + tgtIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + gen.toStr() + ",role=" + effRole + ",leaseExpiryMs=" + leaseExp.toStr()}
         ]
+        if len(vipStr) > 0 && len(name) > 0 {
+            append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "deploy/" + name,
+                val: "vip=" + vipStr + ",vipPort=" + effVipPort.toStr() + ",targetNode=" + tgtNode.toStr() + ",targetPort=" + tgtPort.toStr()})
+            append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "vip/alloc/" + name, val: vipStr.clone()})
+        }
         let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
         postCmd(&mbox, RaftCmd.Propose{ops: ops, done: p})
         var rIdx: u64 = 0
@@ -2349,9 +2706,9 @@ fn handleHttpClient(arg: HttpConnArg): int {
             }
             Err(_) { httpReply(&c, "504 Gateway Timeout", "{\"error\":\"raft timeout\"}\n"); return 0 }
         }
-        if effRole != "HotStandby" && len(vipStr) > 0 && vipPort > 0 {
+        if effRole != "HotStandby" && len(vipStr) > 0 && effVipPort > 0 {
             let vBody = "{\"name\":\"" + name + "\",\"vipIp\":\"" + vipStr + "\",\"targetIp\":\"" + tgtIp +
-                        "\",\"vipPort\":" + vipPort.toStr() + ",\"targetNode\":" + tgtNode.toStr() +
+                        "\",\"vipPort\":" + effVipPort.toStr() + ",\"targetNode\":" + tgtNode.toStr() +
                         ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
                         ",\"enclaveId\":1,\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() + "}"
             for peer in &cfg.peers {
@@ -2362,7 +2719,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
             }
         }
         if effRole == "Active" && pol == 1 && stbNode >= 0 {
-            let lBody = "{\"name\":\"" + name + "\",\"vipIp\":\"" + vipStr + "\",\"vipPort\":" + vipPort.toStr() +
+            let lBody = "{\"name\":\"" + name + "\",\"vipIp\":\"" + vipStr + "\",\"vipPort\":" + effVipPort.toStr() +
                         ",\"serviceId\":" + svcId.toStr() + ",\"generation\":" + gen.toStr() +
                         ",\"primaryNode\":" + tgtNode.toStr() + ",\"standbyNode\":" + stbNode.toStr() +
                         ",\"standbyReplPort\":" + stbReplPort.toStr() + ",\"targetPort\":" + tgtPort.toStr() +
@@ -2384,7 +2741,8 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let bFet = parseJsonInt(&spB, "bytesFetched")
         let rDir = parseJsonField(&spB, "rootDir")
         let cPid = parseJsonInt(&spB, "pid")
-        httpReply(&c, "200 OK", &("{\"ok\":true,\"pid\":" + cPid.toStr() + ",\"deployMs\":" + dMs.toStr() +
+        httpReply(&c, "200 OK", &("{\"ok\":true,\"pid\":" + cPid.toStr() + ",\"vipIp\":\"" + jsonEscape(&vipStr) +
+                                  "\",\"vipPort\":" + effVipPort.toStr() + ",\"deployMs\":" + dMs.toStr() +
                                   ",\"filesTotal\":" + fTot.toStr() + ",\"filesDeduped\":" + fDed.toStr() +
                                   ",\"chunksTotal\":" + cTot.toStr() + ",\"chunksReused\":" + cReu.toStr() +
                                   ",\"chunksFetched\":" + cFet.toStr() + ",\"bytesReused\":" + bReu.toStr() +
@@ -3506,6 +3864,7 @@ fn runProbe(cfg: &SysplexConf): int {
     return 0
 }
 
+
 fn postJson(addr: &str, path: &str, body: &str): Result[str, str] {
     let req = "POST " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nContent-Length: " +
               len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
@@ -3642,6 +4001,7 @@ fn runProbe48(cfg: &SysplexConf): int {
     }
     return 0
 }
+
 
 // ---- Gate 50 Live 3-VM Probe Client (--probe50)
 
@@ -4018,6 +4378,7 @@ fn runProbe50(cfg: &SysplexConf): int {
     return 0
 }
 
+
 fn probeHttpGet(addr: &str, path: &str): Result[str, str] {
     let req = "GET " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nConnection: close\r\n\r\n"
     for _ in 0..60 {
@@ -4239,6 +4600,148 @@ fn runProbe51(cfg: &SysplexConf): int {
     return 0
 }
 
+fn parsePromCounter(txt: &str, metricName: &str): int {
+    let prefix = metricName + " "
+    for ln in io.splitLines(txt) {
+        let t = strings.trim(&ln)
+        if strings.startsWith(&t, &prefix) {
+            let vStr = strings.trim(&t[len(prefix)..len(t)].toStr())
+            return strings.parseIntOpt(&vStr).unwrapOr(-1)
+        }
+    }
+    return -1
+}
+
+fn runProbe52(cfg: &SysplexConf): int {
+    println("[gate52_probe] waiting for 3-VM Raft leader & gossip convergence...")
+    var leaderId = -1
+    for _ in 0..80 {
+        var agreed = true
+        var firstLid = -1
+        for p in &cfg.peers {
+            let addr = p.ip + ":" + cfg.httpPort.toStr()
+            match httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+                Ok(r) {
+                    let b = httpBody(&r)
+                    let lid = parseJsonInt(&b, "leaderId")
+                    let tm = parseJsonInt(&b, "term")
+                    let gc = parseJsonInt(&b, "gossipCount")
+                    if lid < 0 || tm < 1 || gc < 3 { agreed = false; break }
+                    if firstLid < 0 { firstLid = lid }
+                    if lid != firstLid { agreed = false; break }
+                }
+                Err(_) { agreed = false; break }
+            }
+        }
+        if agreed && firstLid >= 0 { leaderId = firstLid; break }
+        let _sl = task.sleep(50)
+    }
+    if leaderId < 0 { eprintln("[gate52_probe] FAIL: no leader"); return 1 }
+
+    let mTxt = io.read("/mnt/etc/gate52_manifests.txt").unwrapOr("")
+    var payHash = ""
+    var cliHash = ""
+    for ln in io.splitLines(&mTxt) {
+        let t = strings.trim(&ln)
+        if strings.startsWith(&t, "payments=") { payHash = t[9..len(t)].toStr() }
+        if strings.startsWith(&t, "client=") { cliHash = t[7..len(t)].toStr() }
+    }
+    if !cas.isValidHash(&payHash) || !cas.isValidHash(&cliHash) {
+        eprintln("[gate52_probe] FAIL invalid gate52_manifests.txt: " + mTxt)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n0Addr = n0Ip + ":" + cfg.httpPort.toStr()
+    let n1Ip = cfg.peers[1].ip.clone()
+    let n1Addr = n1Ip + ":" + cfg.httpPort.toStr()
+
+    // Step 1: Deploy payments onto Node 1 WITHOUT vipIp (auto-VIP allocation)
+    let depPayBody = "{\"name\":\"payments\",\"manifestHash\":\"" + payHash + "\",\"sourceIp\":\"" + n0Ip +
+                     "\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18090,\"qosClass\":1,\"capsMask\":0," +
+                     "\"memLimitPages\":0,\"serviceId\":52,\"generation\":1,\"rootfs\":true,\"role\":\"Container\"}"
+    let pDepR = httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                len(depPayBody).toStr() + "\r\nConnection: close\r\n\r\n" + depPayBody), 30000)
+    if pDepR.isErr() { eprintln("[gate52_probe] FAIL payments deploy: " + pDepR.unwrapErr()); return 1 }
+    let pDep = httpBody(&pDepR.unwrap())
+    if strings.indexOf(&pDep, "\"ok\":true", 0) < 0 {
+        eprintln("[gate52_probe] FAIL payments deploy resp: " + pDep); return 1
+    }
+    let allocVip = parseJsonField(&pDep, "vipIp")
+    if !strings.startsWith(&allocVip, "100.64.") {
+        eprintln("[gate52_probe] FAIL expected auto-allocated 100.64.x.y VIP, got '" + allocVip + "' in " + pDep); return 1
+    }
+
+    // Re-deploy payments and verify stable VIP is preserved
+    let pDep2R = httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                 len(depPayBody).toStr() + "\r\nConnection: close\r\n\r\n" + depPayBody), 30000)
+    if pDep2R.isErr() { eprintln("[gate52_probe] FAIL payments re-deploy: " + pDep2R.unwrapErr()); return 1 }
+    let allocVip2 = parseJsonField(&httpBody(&pDep2R.unwrap()), "vipIp")
+    if allocVip2 != allocVip {
+        eprintln("[gate52_probe] FAIL re-deploy changed VIP: " + allocVip + " -> " + allocVip2); return 1
+    }
+    println("GATE52_STEP1_AUTOVIP_PASS vip=" + allocVip + " stable_redeploy=1")
+    let _fl1 = io.flushStdout()
+
+    let _slReady = task.sleep(20)
+
+    // Step 2: Spawn web-dns-client container on Node 0 (chrooted, nsswitch hosts: dns only)
+    let spCliBody = "{\"name\":\"web-dns-client\",\"manifestHash\":\"" + cliHash + "\",\"sourceIp\":\"" + n0Ip +
+                    "\",\"targetPort\":18095,\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":0," +
+                    "\"serviceId\":53,\"generation\":1,\"rootfs\":true}"
+    let cSpR = postJson(&n0Addr, "/local/spawn", &spCliBody)
+    if cSpR.isErr() { eprintln("[gate52_probe] FAIL spawn web-dns-client: " + cSpR.unwrapErr()); return 1 }
+    let cSp = cSpR.unwrap()
+    if strings.indexOf(&cSp, "\"ok\":true", 0) < 0 {
+        eprintln("[gate52_probe] FAIL spawn web-dns-client resp: " + cSp); return 1
+    }
+
+    let cliResR = probeHttpGet(&(n0Ip + ":18095"), "/result")
+    if cliResR.isErr() { eprintln("[gate52_probe] FAIL fetch /result from web-dns-client: " + cliResR.unwrapErr()); return 1 }
+    let cliRes = strings.trim(&cliResR.unwrap())
+    if strings.indexOf(&cliRes, "GATE52_OK", 0) < 0 ||
+       strings.indexOf(&cliRes, &("resolved=" + allocVip), 0) < 0 ||
+       strings.indexOf(&cliRes, "svc_lex_ok=1", 0) < 0 ||
+       strings.indexOf(&cliRes, "short_ok=1", 0) < 0 ||
+       strings.indexOf(&cliRes, "nxdomain_ok=1", 0) < 0 ||
+       strings.indexOf(&cliRes, "nss_dns_only=1", 0) < 0 ||
+       strings.indexOf(&cliRes, "reply=PAYMENT_OK service=payments", 0) < 0 {
+        eprintln("[gate52_probe] FAIL web-dns-client result: " + cliRes)
+        return 1
+    }
+    println("GATE52_STEP2_DNS_LEXWIRE_PASS " + cliRes)
+    let _fl2 = io.flushStdout()
+
+    // Step 3: Verify Node 0 /metrics DNS counters
+    let mR0 = httpCallFor(&n0Addr, "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+    if mR0.isErr() { eprintln("[gate52_probe] FAIL GET /metrics Node 0"); return 1 }
+    let metricsN0 = httpBody(&mR0.unwrap())
+    let dnsQ = parsePromCounter(&metricsN0, "lexsysplex_dns_queries_total")
+    let dnsH = parsePromCounter(&metricsN0, "lexsysplex_dns_hits_total")
+    let dnsNx = parsePromCounter(&metricsN0, "lexsysplex_dns_nxdomain_total")
+    if dnsQ < 4 || dnsH < 3 || dnsNx < 1 {
+        eprintln("[gate52_probe] FAIL /metrics DNS counters q=" + dnsQ.toStr() + " h=" + dnsH.toStr() + " nx=" + dnsNx.toStr() + "\n" + metricsN0)
+        return 1
+    }
+    println("GATE52_STEP3_METRICS_PASS dns_queries=" + dnsQ.toStr() + " dns_hits=" + dnsH.toStr() + " dns_nxdomain=" + dnsNx.toStr())
+    let _fl3 = io.flushStdout()
+
+    // Step 4: Clean Teardown on Node 0 & Node 1
+    let st0 = postJson(&n0Addr, "/containers/stop", "{}").unwrapOr("")
+    let st1 = postJson(&n1Addr, "/containers/stop", "{}").unwrapOr("")
+    if parseJsonInt(&st0, "stopped") < 1 || parseJsonInt(&st1, "stopped") < 1 {
+        eprintln("[gate52_probe] FAIL stop containers n0=" + st0 + " n1=" + st1); return 1
+    }
+    let _slEnd = task.sleep(30)
+
+    for pid in [1, 2, 0] {
+        let addr = cfg.peers[pid].ip + ":" + cfg.httpPort.toStr()
+        let _sd = httpCall(&addr, "POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    return 0
+}
+
 // ---- Main Entrypoint
 
 fn main() {
@@ -4254,6 +4757,7 @@ fn main() {
     var probe49Mode = false
     var probe50Mode = false
     var probe51Mode = false
+    var probe52Mode = false
     var keygenDir = ""
     var signSeed = ""
     var signElf = ""
@@ -4277,6 +4781,9 @@ fn main() {
             i += 1
         } else if a == "--probe51" {
             probe51Mode = true
+            i += 1
+        } else if a == "--probe52" {
+            probe52Mode = true
             i += 1
         } else if a == "--keygen" && i + 1 < len(rawArgs) {
             keygenDir = rawArgs[i + 1].clone()
@@ -4329,6 +4836,11 @@ fn main() {
         if rc != 0 { os.quit(rc) }
         return
     }
+    if probe52Mode {
+        let rc = runProbe52(&cfg)
+        if rc != 0 { os.quit(rc) }
+        return
+    }
 
     configureNic(&cfg.ip, &cfg.netmask, &cfg.gateway)
 
@@ -4363,8 +4875,21 @@ fn main() {
     })
     let stopFlag = task.shared(StopBox{stop: false})
     let initRel = readKernelRelease()
+    var initDnsMap: FastMap[str, u32] = newFastMap()
+    for p in &cfg.peers {
+        let pIpU = parseIpv4U32(&p.ip)
+        if pIpU != u32(0) { initDnsMap.put("node" + p.id.toStr(), pIpU) }
+    }
+    var wroteHostResolv = false
+    if !fs.exists("/etc/resolv.conf") {
+        if io.write("/etc/resolv.conf", "nameserver 127.0.0.1\nsearch lex svc.lex\noptions single-request ndots:1\n").isOk() {
+            wroteHostResolv = true
+        }
+    }
     let rt = task.shared(RuntimeState{
         svcPid: i32(0), satPid: i32(0), vipRoutes: [], vipSvcNames: newFastMap(),
+        dnsMap: initDnsMap, dnsVersion: 1, nextVipHost: 10, activeRootfs: [], etcVersion: newFastMap(),
+        dnsQueries: 0, dnsHits: 0, dnsNxdomain: 0,
         managed: [], clusterLease: emptyClusterLease(), witnessCount: 0,
         lastWitnessDigest: "", fencedCount: 0, vipPool: [],
         operatorRootPub: cloneBytes(&cfg.operatorRootPub),
@@ -4377,6 +4902,17 @@ fn main() {
     let pubPreview = if len(rootPubHex) >= 16 { rootPubHex[0..16].toStr() } else { rootPubHex.clone() }
     println("[lexplex node " + cfg.nodeId.toStr() + "] pinned /run/secrets/operator_root.pub (" + pubPreview + "...) in memory")
     println("[lexplex node " + cfg.nodeId.toStr() + "] starting on " + cfg.ip + " raft=" + cfg.raftPort.toStr() + " gossip=" + cfg.gossipPort.toStr() + " http=" + cfg.httpPort.toStr())
+
+    var dnsSocks: []udp.Socket = []
+    match udp.bind("0.0.0.0:53") {
+        Ok(ds) {
+            println("[lexplex node " + cfg.nodeId.toStr() + "] embedded DNS listening on udp :53")
+            append(mut &dnsSocks, ds)
+        }
+        Err(e) {
+            eprintln("[lexplex node " + cfg.nodeId.toStr() + "] embedded DNS udp.bind :53 failed: " + e.toStr())
+        }
+    }
 
     task.scope(fn(s: mut &task.Scope) {
         s.spawn(raft.runStoreHost, host.share())
@@ -4427,6 +4963,11 @@ fn main() {
                 port: 5140, rt: rt.share(), stopFlag: stopFlag.share()
             })
         }
+        if len(dnsSocks) > 0 {
+            s.spawn(dnsServerTask, DnsArg{
+                sock: pop(mut &dnsSocks), cfg: cfg.clone(), rt: rt.share(), stopFlag: stopFlag.share()
+            })
+        }
 
         // Wait until shutdown requested
         while !isStopping(&stopFlag) {
@@ -4434,6 +4975,7 @@ fn main() {
         }
         host.stop()
     })
+    if wroteHostResolv { let _rmr = fs.remove("/etc/resolv.conf") }
     println("[lexplex node " + cfg.nodeId.toStr() + "] clean shutdown")
     let _fls = io.flushStdout()
     let _ex = cSyscall(231, 0, 0, 0, 0, 0)

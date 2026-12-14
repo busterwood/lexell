@@ -1727,6 +1727,421 @@ int main(int argc, char **argv) {
     )
 
 
+def run_gate_52(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 52] Auto-VIP Allocation (100.64.0.10+) + Embedded UDP-53 DNS + glibc getaddrinfo -> LexWire...")
+    g52_dir = tmpdir / "gate52_sysplex"
+    g52_dir.mkdir(parents=True, exist_ok=True)
+
+    lxl_watch = [
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        e2e.KERNEL_POC / "user" / "lexcas.lxl",
+        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
+        e2e.LXLC,
+    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
+    lexplex_bin = e2e._compile_cached_lxl_bin(
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        "lexplex",
+        g52_dir / "lexplex",
+        lxl_watch,
+    )
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
+
+    init_elf = g52_dir / "gate47_init.elf"
+    e2e.run_checked([
+        "gcc", "-O2", "-Wall", "-Wextra",
+        "-I", str(e2e.KERNEL_POC / "userspace"),
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+
+    payments_src = r"""
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 8080;
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 2;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 3;
+    if (listen(srv, 16) != 0) return 4;
+
+    static const char reply[] = "PAYMENT_OK service=payments\n";
+    while (1) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) continue;
+        size_t off = 0;
+        size_t len = sizeof(reply) - 1;
+        while (off < len) {
+            ssize_t w = write(c, reply + off, len - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(c);
+    }
+    return 0;
+}
+"""
+    client_src = r"""
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static int check_nss_dns_only(void) {
+    FILE *f = fopen("/etc/nsswitch.conf", "r");
+    if (!f) return 0;
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return (strstr(buf, "dns") != NULL && strstr(buf, "files") == NULL) ? 1 : 0;
+}
+
+static int resolve_v4(const char *host, const char *port, char *out, size_t cap, struct addrinfo **out_ai) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo(host, port, &hints, &res);
+    if (rc != 0 || !res) {
+        if (res) freeaddrinfo(res);
+        return rc ? rc : EAI_FAIL;
+    }
+    struct addrinfo *it = res;
+    while (it && it->ai_family != AF_INET) it = it->ai_next;
+    if (!it) {
+        freeaddrinfo(res);
+        return EAI_NONAME;
+    }
+    struct sockaddr_in *sin = (struct sockaddr_in *)it->ai_addr;
+    if (!inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap)) {
+        freeaddrinfo(res);
+        return EAI_FAIL;
+    }
+    if (out_ai) *out_ai = res;
+    else freeaddrinfo(res);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int http_port = (argc > 1) ? atoi(argv[1]) : 18095;
+    int nss_dns_only = check_nss_dns_only();
+
+    char resolved[64] = "";
+    char ip_svc[64] = "";
+    char ip_short[64] = "";
+    char ip_nxd[64] = "";
+    struct addrinfo *pay_res = NULL;
+
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    int rc1 = resolve_v4("payments.lex", "8080", resolved, sizeof(resolved), &pay_res);
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    long dns_us = (ts1.tv_sec - ts0.tv_sec) * 1000000L + (ts1.tv_nsec - ts0.tv_nsec) / 1000L;
+    if (rc1 != 0 || !pay_res) {
+        fprintf(stderr, "getaddrinfo(payments.lex) failed rc=%d\n", rc1);
+        return 10;
+    }
+
+    int rc2 = resolve_v4("payments.svc.lex", "8080", ip_svc, sizeof(ip_svc), NULL);
+    int svc_lex_ok = (rc2 == 0 && strcmp(ip_svc, resolved) == 0) ? 1 : 0;
+
+    int rc3 = resolve_v4("payments", "8080", ip_short, sizeof(ip_short), NULL);
+    int short_ok = (rc3 == 0 && strcmp(ip_short, resolved) == 0) ? 1 : 0;
+
+    int rc4 = resolve_v4("doesnotexist.lex", "8080", ip_nxd, sizeof(ip_nxd), NULL);
+    int nxdomain_ok = (rc4 == EAI_NONAME) ? 1 : 0;
+
+    char reply[128] = "";
+    int connected = 0;
+    for (int attempt = 0; attempt < 20; attempt++) {
+        int s = socket(pay_res->ai_family, pay_res->ai_socktype, pay_res->ai_protocol);
+        if (s < 0) break;
+        if (connect(s, pay_res->ai_addr, pay_res->ai_addrlen) == 0) {
+            size_t tot = 0;
+            while (tot + 1 < sizeof(reply)) {
+                ssize_t r = read(s, reply + tot, sizeof(reply) - 1 - tot);
+                if (r <= 0) break;
+                tot += (size_t)r;
+            }
+            reply[tot] = '\0';
+            while (tot > 0 && (reply[tot - 1] == '\n' || reply[tot - 1] == '\r')) {
+                reply[--tot] = '\0';
+            }
+            close(s);
+            connected = 1;
+            break;
+        }
+        close(s);
+        usleep(10000);
+    }
+    freeaddrinfo(pay_res);
+    if (!connected) {
+        fprintf(stderr, "connect(payments.lex -> %s:8080) failed errno=%d\n", resolved, errno);
+        return 11;
+    }
+
+    char result_line[512];
+    int rlen_body = snprintf(
+        result_line, sizeof(result_line),
+        "GATE52_OK resolved=%s dns_us=%ld svc_lex_ok=%d short_ok=%d nxdomain_ok=%d nss_dns_only=%d reply=%s\n",
+        resolved, dns_us, svc_lex_ok, short_ok, nxdomain_ok, nss_dns_only, reply
+    );
+    printf("%s", result_line);
+    fflush(stdout);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 12;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)http_port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 13;
+    if (listen(srv, 8) != 0) return 14;
+
+    char http_resp[768];
+    int hlen = snprintf(
+        http_resp, sizeof(http_resp),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+        rlen_body, result_line
+    );
+    while (1) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) continue;
+        char reqbuf[256];
+        (void)read(c, reqbuf, sizeof(reqbuf));
+        size_t off = 0;
+        while (off < (size_t)hlen) {
+            ssize_t w = write(c, http_resp + off, (size_t)hlen - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(c);
+    }
+    return 0;
+}
+"""
+    (g52_dir / "payments.c").write_text(payments_src)
+    (g52_dir / "web_dns_client.c").write_text(client_src)
+    pay_bin = g52_dir / "payments_app"
+    cli_bin = g52_dir / "web_dns_client_app"
+    e2e.run_checked(["gcc", "-O2", "-Wall", "-Wextra", str(g52_dir / "payments.c"), "-o", str(pay_bin)])
+    e2e.run_checked(["gcc", "-O2", "-Wall", "-Wextra", str(g52_dir / "web_dns_client.c"), "-o", str(cli_bin)])
+
+    app_libs = e2e.collect_host_ldd_libs([pay_bin, cli_bin])
+    if not any("libc.so.6" in k for k in app_libs):
+        raise RuntimeError(f"Gate 52 expected libc.so.6 in ldd deps, got {sorted(app_libs.keys())}")
+
+    def build_svc_rootfs(root: Path, app_bin: Path, dns_only_nss: bool) -> None:
+        (root / "bin").mkdir(parents=True, exist_ok=True)
+        (root / "etc").mkdir(parents=True, exist_ok=True)
+        (root / "usr" / "lib").mkdir(parents=True, exist_ok=True)
+        (root / "lib64").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(app_bin, root / "bin" / "app")
+        os.chmod(root / "bin" / "app", 0o755)
+        if dns_only_nss:
+            (root / "etc" / "nsswitch.conf").write_text("hosts: dns\n")
+            os.chmod(root / "etc" / "nsswitch.conf", 0o644)
+        for arcname, real_path in sorted(app_libs.items()):
+            bname = Path(arcname).name
+            dst = root / "usr" / "lib" / bname
+            shutil.copy2(real_path, dst)
+            os.chmod(dst, 0o755)
+            if bname == "ld-linux-x86-64.so.2":
+                os.symlink("../usr/lib/ld-linux-x86-64.so.2", root / "lib64" / "ld-linux-x86-64.so.2")
+
+    pay_rootfs = g52_dir / "payments_rootfs"
+    cli_rootfs = g52_dir / "client_rootfs"
+    build_svc_rootfs(pay_rootfs, pay_bin, dns_only_nss=False)
+    build_svc_rootfs(cli_rootfs, cli_bin, dns_only_nss=True)
+
+    node0_fs = g52_dir / "node0_fs"
+    cas_dir = node0_fs / "var" / "lexcas"
+    lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+    pay_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(pay_rootfs), str(cas_dir), "--entry", "/bin/app"]).stdout.strip())
+    cli_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(cli_rootfs), str(cas_dir), "--entry", "/bin/app"]).stdout.strip())
+    pay_hash = pay_pack["manifest_hash"]
+    cli_hash = cli_pack["manifest_hash"]
+
+    conf_dir = g52_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    sw = L2VirtualSwitch()
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = g52_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate52", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "etc/gate52_manifests.txt", f"payments={pay_hash}\nclient={cli_hash}\n".encode(), 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (64 * 1024 * 1024))
+            mke2fs_cmd = ["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"sysplex{i}"]
+            if i == 0:
+                mke2fs_cmd.extend(["-d", str(node0_fs)])
+            mke2fs_cmd.append(str(ext4_img))
+            e2e.run_checked(mke2fs_cmd)
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 60.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 52 Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    for i in range(3):
+        if "GATE52_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 52 Node {i} missing GATE52_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        if f"[lexplex node {i}] embedded DNS listening on udp :53" not in full_logs[i]:
+            raise RuntimeError(f"Gate 52 Node {i} missing embedded DNS startup log:\n{full_logs[i]}")
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 52 Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        if lp != 60:
+            raise RuntimeError(f"Gate 52 Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    m1 = re.search(r"GATE52_STEP1_AUTOVIP_PASS vip=(\S+) stable_redeploy=1", full_logs[0])
+    m2 = re.search(
+        r"GATE52_STEP2_DNS_LEXWIRE_PASS GATE52_OK resolved=(\S+) dns_us=(\d+) svc_lex_ok=1 short_ok=1 nxdomain_ok=1 nss_dns_only=1 reply=(PAYMENT_OK service=payments)",
+        full_logs[0],
+    )
+    m3 = re.search(r"GATE52_STEP3_METRICS_PASS dns_queries=(\d+) dns_hits=(\d+) dns_nxdomain=(\d+)", full_logs[0])
+    if not (m1 and m2 and m3):
+        raise RuntimeError(f"Gate 52 Node 0 missing step markers:\n{full_logs[0]}")
+
+    vip_ip = m1.group(1)
+    resolved_ip, dns_us_s, reply_s = m2.groups()
+    dns_us = int(dns_us_s)
+    dns_q, dns_h, dns_nx = (int(x) for x in m3.groups())
+
+    if vip_ip != "100.64.0.10" or resolved_ip != vip_ip:
+        raise RuntimeError(f"Gate 52 VIP mismatch: allocated={vip_ip} resolved={resolved_ip}")
+    if dns_q < 4 or dns_h < 3 or dns_nx < 1:
+        raise RuntimeError(f"Gate 52 DNS metrics too low: q={dns_q} h={dns_h} nx={dns_nx}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 52 node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    print(
+        f"  PASS Gate 52 (Auto-VIP + Embedded UDP-53 DNS + glibc getaddrinfo -> LexWire): "
+        f"auto_vip={vip_ip}, resolved={resolved_ip}, dns_us={dns_us}us ({dns_us/1000.0:.2f}ms), "
+        f"queries={dns_q} hits={dns_h} nxdomain={dns_nx}, reply='{reply_s}', "
+        f"live_pages=60 (0 leaked), elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -1739,9 +2154,10 @@ def main() -> int:
         test_gate49b_nonstop_failover_and_partition_policies(tmpdir, kbuild, det_actor_bin)
         test_gate50_signed_canary_hotswap_and_observability(tmpdir, kbuild)
         test_gate51_real_oci_lexcas_dedup_and_shared_ram(tmpdir, kbuild)
+        run_gate_52(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50 & 51 (LEXSYSPLEX MILESTONES S1 + S2 + S3 + S4 + S5) PASSED!")
+    print("GATES 47, 48, 49, 50, 51 & 52 (LEXSYSPLEX MILESTONES S1 + S2 + S3 + S4 + S5 + S6) PASSED!")
     let_unused = fuzz_line
     return 0
 
