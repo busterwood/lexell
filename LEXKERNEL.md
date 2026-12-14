@@ -105,8 +105,24 @@ Inspired by Tandem NonStop, a native service can opt into `ENCLAVE_F_SHADOW_PAIR
 
 ### 6. Keep your existing Linux software — upgrade only what matters
 You do not have to throw away your existing tools to adopt LexKernel. LexKernel runs **unmodified Linux x86-64 ELF binaries** — both static `musl` and dynamically linked `glibc` programs — right alongside native zero-syscall Lexell services.
-- **Already running live on KVM today:** unmodified Arch Linux `/usr/bin/lua`, unmodified Arch Linux `/usr/bin/sqlite3` on persistent `ext2`, static & dynamic `musl` `.so` (`dlopen`), 4-core `pthreads`, `epoll` TCP/HTTP servers, outbound TCP/UDP/`AF_UNIX`, and self-hosted `/bin/lxlc` compiling native binaries inside the guest in **27 ms**.
+- **Already running live on KVM today:** unmodified Arch Linux `/usr/bin/bash`, `/usr/bin/python3` (3.14.10), `/usr/bin/curl`, `/usr/bin/lua`, `/usr/bin/sqlite3` on persistent `ext2`, 8-core `pthreads`, `epoll` TCP/HTTP servers, and self-hosted `/bin/lxlc` compiling and live-upgrading LexKernel inside itself in **225 ms**.
 → Deep dive: **[Linux Binary Compatibility & Native Lexell Apps](lexell/kernel-poc/docs/LINUX_COMPAT_AND_APPS.md)**
+
+### 7. Hardware drivers that cannot crash your server
+Over 70% of Linux is device drivers — more than **30 million lines of privileged C code** running inside the core OS. If a network card or USB driver has a single memory bug, the entire machine crashes.
+
+LexKernel keeps its core kernel permanently tiny (**under 25,000 lines**) and runs complex vendor drivers (like Intel Ethernet cards and USB 3.x controllers) as **ordinary user-space apps**. To make that completely safe, it uses the **IOMMU** (*Input–Output Memory Management Unit* — called **Intel VT-d** on Intel CPUs and **AMD-Vi** on AMD CPUs): a hardware security guard built into every modern PC and server CPU that fences each plug-in card to its own small slice of RAM.
+- **Rogue hardware writes are physically blocked:** Even if a driver has a bug or is compromised, the CPU's IOMMU stops the hardware card from touching kernel memory or any other app's data.
+- **Instant self-healing without a reboot:** If a network or USB driver crashes, LexKernel automatically resets the card, revokes its memory access, and restarts a fresh copy in milliseconds while the rest of the OS keeps running.
+- **No microkernel slowdown:** Classic user-space drivers were slow because every packet had to be copied through the kernel multiple times. LexKernel hands data directly from the driver to your app via **zero-copy page grants** (0 bytes copied).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+  <img alt="Diagram showing a hardware card fenced by the CPU IOMMU (Intel VT-d / AMD-Vi) talking to a restartable user-space driver app, which hands data zero-copy to applications above a tiny under-25,000-line kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+</picture>
+
+→ Technical deep dive: **[Hardware Driver Strategy & IOMMU User-Space Architecture](lexell/kernel-poc/docs/DRIVER_ARCHITECTURE.md)**
 
 ---
 
@@ -122,20 +138,8 @@ You do not have to throw away your existing tools to adopt LexKernel. LexKernel 
 | **QoS / SLA under saturation** | `cgroups` (loses priority in I/O queues) | End-to-end **`EnclaveTag`** + **8 reserved hardware DMA slots** |
 | **Cross-core bulk IPC** | Byte copies + locks | **Zero-copy page-table grants** (`SHARE_RO` / `MOVE`) |
 | **Build toolchain** | Massive C codebase + GCC/Clang | **Native `lxlc --kernel --emit-obj`** (0.15 s build, **zero `gcc`**) |
-| **Vendor device drivers** | 30M+ LOC in Ring 0 (1 bug panics OS) | **IOMMU-fenced Ring-3 LexVFIO** (Ring 0 permanently `< 25K` LOC) |
+| **Vendor device drivers** | 30M+ LOC in kernel (1 bug panics OS) | **Hardware-fenced user-space apps** (IOMMU; core kernel `< 25K` LOC) |
 | **Linux binaries** | Native | **Unmodified static & dynamic ELF64** (134 syscalls and growing) |
-
-### 6. IOMMU-Fenced Ring-3 Drivers (**LexVFIO** — Ring 0 Permanently `< 25,000` LOC)
-
-Instead of recreating Linux's 30-million-line Ring-0 `drivers/` monolith, LexKernel keeps Ring 0 small (**24,037 LOC**) with standardized ring-buffer silicon (ACPI ECAM, Multi-Queue MSI-X NVMe, VirtIO 1.1+, UEFI GOP `/dev/fb0`), and runs complex vendor hardware (Intel `e1000e` NICs, xHCI USB 3.x) as **ordinary unprivileged Ring-3 processes** fenced by hardware **Intel VT-d IOMMU**:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
-  <img alt="LexVFIO IOMMU-fenced Ring-3 driver architecture showing hardware VT-d DMA fencing, UC MMIO BAR mapping, zero-syscall MSI-X LXL_CQE_F_IRQ delivery, zero-copy grants, and PCIe FLR auto-recovery" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
-</picture>
-
-→ Architecture spec: **[Hardware Driver Strategy & IOMMU User-Space Architecture](lexell/kernel-poc/docs/DRIVER_ARCHITECTURE.md)**
 
 ---
 
