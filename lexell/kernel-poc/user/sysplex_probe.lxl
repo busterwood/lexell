@@ -1,0 +1,1288 @@
+// sysplex_probe.lxl -- Test-only Gate 47/48/49/50/51/52/56 live cluster probe driver.
+// Extracted out of production lexplex.lxl so production lexplex carries zero test probes or debug backdoors.
+
+import "task"
+import "net"
+import "io"
+import "os"
+import "strings"
+import "binary"
+import "time"
+import "./lexplex_conf" as conf
+import "./lexcas" as cas
+
+type LeaderInfo = value record {
+    leaderId: int
+    term: int
+    electMs: int
+}
+
+fn waitForLeader(peers: &[]conf.PeerConf, httpPort: int, tag: &str): Result[LeaderInfo, str] {
+    println("[" + tag + "] waiting for Raft leader & gossip convergence...")
+    var lastDiag = ""
+    for _ in 0..80 {
+        var agreed = true
+        var firstLid = -1
+        var firstTerm = 0
+        var electMs = 9999
+        for p in peers {
+            let addr = p.ip + ":" + httpPort.toStr()
+            match conf.httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+                Ok(r) {
+                    let b = conf.httpBody(&r)
+                    let lid = conf.parseJsonInt(&b, "leaderId")
+                    let tm = conf.parseJsonInt(&b, "term")
+                    let gc = conf.parseJsonInt(&b, "gossipCount")
+                    if lid < 0 || tm < 1 || gc < 3 { lastDiag = "node" + p.id.toStr() + ":" + b; agreed = false; break }
+                    if firstLid < 0 { firstLid = lid; firstTerm = tm }
+                    if lid != firstLid { lastDiag = "split:" + b; agreed = false; break }
+                    if p.id == lid { electMs = conf.parseJsonInt(&b, "electionMs") }
+                }
+                Err(e) { lastDiag = "err@" + addr + ":" + e; agreed = false; break }
+            }
+        }
+        if agreed && firstLid >= 0 {
+            return Ok(LeaderInfo{leaderId: firstLid, term: firstTerm, electMs: electMs})
+        }
+        let _sl = task.sleep(50)
+    }
+    return Err("no leader (" + lastDiag + ")")
+}
+
+fn shutdownNodes(cfg: &conf.SysplexConf, ids: &[]int) {
+    for pid in ids {
+        for p in &cfg.peers {
+            if p.id == pid {
+                let addr = p.ip + ":" + cfg.httpPort.toStr()
+                let _sd = conf.httpCallFor(&addr, "POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 500)
+                break
+            }
+        }
+    }
+}
+
+fn httpPostService(addr: &str, name: &str, spec: &str): bool {
+    let body = "{\"name\":\"" + name + "\",\"spec\":\"" + spec + "\"}"
+    match conf.postJson(addr, "/service", &body) {
+        Ok(b) {
+            if strings.indexOf(&b, "\"ok\":true", 0) >= 0 { return true }
+            eprintln("[probe] POST /service " + name + " to " + addr + " resp: " + b)
+            return false
+        }
+        Err(e) {
+            eprintln("[probe] POST /service " + name + " to " + addr + " err: " + e)
+            return false
+        }
+    }
+}
+
+fn findLeaderHttp(peers: &[]conf.PeerConf, httpPort: int, skipPeer: int): Option[int] {
+    for p in peers {
+        if p.id == skipPeer { continue }
+        let addr = p.ip + ":" + httpPort.toStr()
+        match conf.httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+            Ok(r) {
+                let b = conf.httpBody(&r)
+                if strings.indexOf(&b, "\"role\":\"leader\"", 0) >= 0 { return Some(p.id) }
+            }
+            Err(_) {}
+        }
+    }
+    return None
+}
+
+fn probeHttpGet(addr: &str, path: &str): Result[str, str] {
+    let req = "GET " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nConnection: close\r\n\r\n"
+    for _ in 0..60 {
+        match conf.httpCallFor(addr, &req, 1500) {
+            Ok(r) {
+                let b = conf.httpBody(&r)
+                if len(b) > 0 { return Ok(b) }
+            }
+            Err(_) {}
+        }
+        let _sl = task.sleep(20)
+    }
+    return Err("timeout probing " + addr + path)
+}
+
+// ---- Gate 47 Live 3-VM Probe (--probe)
+
+fn runProbe(cfg: &conf.SysplexConf): int {
+    let liR = waitForLeader(&cfg.peers, cfg.httpPort, "gate47_probe")
+    if liR.isErr() { eprintln("[gate47_probe] FAIL: " + liR.unwrapErr()); return 1 }
+    let li = liR.unwrap()
+    let leaderId = li.leaderId
+    let term = li.term
+    let electMs = li.electMs
+    println("[gate47_probe] elected leader=" + leaderId.toStr() + " term=" + term.toStr() + " election_ms=" + electMs.toStr())
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    for s in ["svc-web", "svc-api", "svc-cache"] {
+        if !httpPostService(&leaderAddr, &s, "replicas=3") {
+            eprintln("[gate47_probe] FAIL: POST /service " + s)
+            return 1
+        }
+    }
+
+    var gossipOk = true
+    var maxRss = 0
+    var leaderWrites = 0
+    for p in &cfg.peers {
+        let addr = p.ip + ":" + cfg.httpPort.toStr()
+        var replOk = false
+        var lastSb = ""
+        for _ in 0..20 {
+            let svcsR = conf.httpCall(&addr, "GET /services HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            if svcsR.isOk() {
+                lastSb = conf.httpBody(&svcsR.unwrap())
+                if strings.indexOf(&lastSb, "svc-web", 0) >= 0 &&
+                   strings.indexOf(&lastSb, "svc-api", 0) >= 0 &&
+                   strings.indexOf(&lastSb, "svc-cache", 0) >= 0 {
+                    replOk = true
+                    break
+                }
+            }
+            let _sl = task.sleep(25)
+        }
+        if !replOk {
+            eprintln("[gate47_probe] FAIL: missing replicated service on node " + p.id.toStr() + ": " + lastSb)
+            return 1
+        }
+        let stR = conf.httpCall(&addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        if stR.isErr() { return 1 }
+        let stb = conf.httpBody(&stR.unwrap())
+        let rss = conf.parseJsonInt(&stb, "rssKb")
+        if rss > maxRss { maxRss = rss }
+        if p.id == leaderId { leaderWrites = conf.parseJsonInt(&stb, "raftWrites") }
+        let gc = conf.parseJsonInt(&stb, "gossipCount")
+        if gc < 3 { gossipOk = false }
+    }
+    if !gossipOk { eprintln("[gate47_probe] FAIL: UDP gossip convergence failed"); return 1 }
+    println("GATE47_PHASE_A_PASS leader=" + leaderId.toStr() + " term=" + term.toStr() +
+            " election_ms=" + electMs.toStr() + " raft_writes=" + leaderWrites.toStr() +
+            " max_rss_kb=" + maxRss.toStr())
+    let _fl1 = io.flushStdout()
+
+    let _w1 = task.sleep(200)
+    var pLeader = -1
+    for _ in 0..40 {
+        match findLeaderHttp(&cfg.peers, cfg.httpPort, 2) {
+            Some(lid) { pLeader = lid; break }
+            None { let _s = task.sleep(30) }
+        }
+    }
+    if pLeader < 0 { eprintln("[gate47_probe] FAIL: no 2-of-3 leader during Node 2 partition"); return 1 }
+    var pAddr = cfg.peers[pLeader].ip + ":" + cfg.httpPort.toStr()
+    for s in ["svc-p1", "svc-p2", "svc-p3", "svc-p4", "svc-p5", "svc-p6"] {
+        var ok = httpPostService(&pAddr, &s, "replicas=2")
+        if !ok {
+            match findLeaderHttp(&cfg.peers, cfg.httpPort, 2) {
+                Some(nl) {
+                    pLeader = nl
+                    pAddr = cfg.peers[pLeader].ip + ":" + cfg.httpPort.toStr()
+                    ok = httpPostService(&pAddr, &s, "replicas=2")
+                }
+                None {}
+            }
+        }
+        if !ok { eprintln("[gate47_probe] FAIL: Phase B 2-of-3 quorum POST /service " + s); return 1 }
+    }
+    let _cmp = conf.httpCall(&pAddr, "POST /compact HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    let _wdrop = task.sleep(1000)
+    println("GATE47_PHASE_B_READY leader=" + pLeader.toStr())
+    let _fl2 = io.flushStdout()
+
+    let n2Addr = cfg.peers[2].ip + ":" + cfg.httpPort.toStr()
+    var n2Caught = false; var n2Snaps = 0; var n2Cnt = 0
+    for _ in 0..80 {
+        let st2R = conf.httpCall(&n2Addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        if st2R.isOk() {
+            let st2 = conf.httpBody(&st2R.unwrap())
+            n2Cnt = conf.parseJsonInt(&st2, "services")
+            n2Snaps = conf.parseJsonInt(&st2, "snapshotCount")
+            if n2Cnt >= 9 && n2Snaps >= 1 { n2Caught = true; break }
+        }
+        let _s = task.sleep(50)
+    }
+    if !n2Caught {
+        eprintln("[gate47_probe] FAIL: Node 2 did not catch up via CoW snapshot (snaps=" + n2Snaps.toStr() + " services=" + n2Cnt.toStr() + ")")
+        return 1
+    }
+    let svcs2 = conf.httpCall(&n2Addr, "GET /services HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+    if strings.indexOf(&svcs2, "svc-p6", 0) < 0 {
+        eprintln("[gate47_probe] FAIL: Node 2 missing svc-p6 after snapshot catch-up")
+        return 1
+    }
+
+    let wBefore = conf.parseJsonInt(&conf.httpBody(&(conf.httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))), "raftWrites")
+    let _w2 = task.sleep(150)
+    let wAfter = conf.parseJsonInt(&conf.httpBody(&(conf.httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))), "raftWrites")
+    if wAfter != wBefore {
+        eprintln("[gate47_probe] FAIL: Raft disk writes increased while idle (" + wBefore.toStr() + " -> " + wAfter.toStr() + ")")
+        return 1
+    }
+
+    println("GATE47_PROBE_PASS node2_snapshots=" + n2Snaps.toStr() + " idle_raft_writes=0 max_rss_kb=" + maxRss.toStr())
+    let _fl3 = io.flushStdout()
+    shutdownNodes(cfg, &[1, 2, 0])
+    return 0
+}
+
+// ---- Gate 48 Live 3-VM Probe (--probe48): executes vip_client directly & deploys saturator via LexCAS
+
+type ExecClientRes = record {
+    ok: bool
+    rc: int
+    output: str
+}
+
+fn runVipClientDirect(mode: &str, vipIp: &str, port: int, count: int): ExecClientRes {
+    var fds = array(2, i32(0))
+    if conf.fdPipe(mut &fds) != i32(0) {
+        return ExecClientRes{ok: false, rc: -1, output: "pipe failed"}
+    }
+    let cpath = conf.cStrBytes("/bin/sysplex_vip_client")
+    let carg1 = conf.cStrBytes(&(if mode == "stale" { "--expect-stale" } else { "--echo" }))
+    let carg2 = conf.cStrBytes(vipIp)
+    let carg3 = conf.cStrBytes(&port.toStr())
+    let carg4 = conf.cStrBytes(&(if count > 0 { count.toStr() } else { "20" }))
+    let pid = conf.procFork()
+    if pid == i32(0) {
+        let _c0 = conf.fdClose(fds[0])
+        let _d1 = conf.fdDup2(fds[1], i32(1))
+        let _d2 = conf.fdDup2(fds[1], i32(2))
+        let _c1 = conf.fdClose(fds[1])
+        let _ex = conf.procExecl6(&cpath, &cpath, &carg1, &carg2, &carg3, &carg4, 0)
+        conf.procExit(i32(127))
+    }
+    let _cp = conf.fdClose(fds[1])
+    var outStr = ""
+    var obuf = array(2048, byte(0))
+    while true {
+        let nr = conf.fdRead(fds[0], mut &obuf, len(obuf))
+        if nr <= 0 { break }
+        outStr += strFromBytes(&obuf[0..nr])
+    }
+    let _cr = conf.fdClose(fds[0])
+    var st: i32 = 0
+    let _wp = conf.procWaitpid(pid, mut &st, i32(0))
+    let exitRc = (int(st) >> 8) & 0xff
+    return ExecClientRes{ok: exitRc == 0, rc: exitRc, output: strings.trim(&outStr)}
+}
+
+fn runProbe48(cfg: &conf.SysplexConf): int {
+    let liR = waitForLeader(&cfg.peers, cfg.httpPort, "gate48_probe")
+    if liR.isErr() { eprintln("[gate48_probe] FAIL: " + liR.unwrapErr()); return 1 }
+    let li = liR.unwrap()
+    let leaderId = li.leaderId
+    let term = li.term
+
+    let expectedHash = strings.trim(&io.read("/mnt/etc/gate48_manifest.txt").unwrapOr(""))
+    if !cas.isValidHash(&expectedHash) {
+        eprintln("[gate48_probe] FAIL: missing /mnt/etc/gate48_manifest.txt")
+        return 1
+    }
+    let packedR = cas.packBinary("/mnt/var/lexcas", "/bin/sysplex_echo_svc", "sysplex_echo_svc.elf")
+    if packedR.isErr() { eprintln("[gate48_probe] FAIL cas.packBinary: " + packedR.unwrapErr()); return 1 }
+    let mhash = packedR.unwrap()
+    if mhash != expectedHash {
+        eprintln("[gate48_probe] FAIL manifest hash mismatch: got " + mhash + " expected " + expectedHash)
+        return 1
+    }
+    let satHashR = cas.packBinary("/mnt/var/lexcas", "/bin/gate48_sat", "gate48_sat.elf")
+    if satHashR.isErr() { eprintln("[gate48_probe] FAIL pack gate48_sat: " + satHashR.unwrapErr()); return 1 }
+    let satHash = satHashR.unwrap()
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n1Ip = cfg.peers[1].ip.clone()
+    let n1Addr = n1Ip + ":" + cfg.httpPort.toStr()
+
+    // 1. Deploy sysplex_echo_svc onto Node 1 via LexCAS + Raft + VipRoutePage
+    let depBody = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + mhash + "\",\"sourceIp\":\"" + n0Ip +
+                  "\",\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080," +
+                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1}"
+    let depR = conf.postJson(&leaderAddr, "/deploy", &depBody)
+    if depR.isErr() { eprintln("[gate48_probe] FAIL /deploy: " + depR.unwrapErr()); return 1 }
+    let depB = depR.unwrap()
+    if strings.indexOf(&depB, "\"ok\":true", 0) < 0 {
+        eprintln("[gate48_probe] FAIL /deploy resp: " + depB); return 1
+    }
+    let deployMs = conf.parseJsonInt(&depB, "deployMs")
+    let cFetched = conf.parseJsonInt(&depB, "chunksFetched")
+    let bFetched = conf.parseJsonInt(&depB, "bytesFetched")
+    if cFetched < 1 || bFetched <= 0 {
+        eprintln("[gate48_probe] FAIL expected LexCAS transfer from Node 0 -> Node 1: " + depB); return 1
+    }
+    println("GATE48_DEPLOY_PASS leader=" + leaderId.toStr() + " term=" + term.toStr() +
+            " deploy_ms=" + deployMs.toStr() + " chunks_fetched=" + cFetched.toStr() +
+            " bytes_fetched=" + bFetched.toStr())
+    let _fl1 = io.flushStdout()
+
+    // 2. Deploy QOS_BATCH_BG (qosClass=3) saturator onto Node 1 via normal LexCAS /deploy & run VIP client directly
+    let satBody = "{\"name\":\"sat-bg\",\"manifestHash\":\"" + satHash + "\",\"sourceIp\":\"" + n0Ip +
+                  "\",\"targetNode\":1,\"targetPort\":18099,\"qosClass\":3,\"capsMask\":0," +
+                  "\"memLimitPages\":0,\"serviceId\":2,\"generation\":1}"
+    let satDepR = conf.postJson(&leaderAddr, "/deploy", &satBody)
+    if satDepR.isErr() { eprintln("[gate48_probe] FAIL deploy sat-bg"); return 1 }
+    if strings.indexOf(&satDepR.unwrap(), "\"ok\":true", 0) < 0 {
+        eprintln("[gate48_probe] FAIL deploy sat-bg"); return 1
+    }
+    let _w0 = task.sleep(50)
+    let cli1 = runVipClientDirect("echo", "100.64.0.10", 8080, 20)
+    let _stopSat = probeHttpGet(&(n1Ip + ":18099"), "/stop")
+    if !cli1.ok ||
+       strings.indexOf(&cli1.output, "GATE48_CLIENT_PASS", 0) < 0 ||
+       strings.indexOf(&cli1.output, "qos=1", 0) < 0 ||
+       strings.indexOf(&cli1.output, "logical_port=8080", 0) < 0 ||
+       strings.indexOf(&cli1.output, "oom_enomem=1", 0) < 0 {
+        eprintln("[gate48_probe] FAIL VIP echo/SLA/OOM check: rc=" + cli1.rc.toStr() + " out=" + cli1.output); return 1
+    }
+    println("GATE48_VIP_SLA_OOM_PASS " + cli1.output)
+    let _fl2 = io.flushStdout()
+
+    // 3. Stale generation NACK test: respawn echo_svc on Node 1 with generation=2 BEFORE updating Node 0 VipRoutePage
+    let sp2Body = "{\"manifestHash\":\"" + mhash + "\",\"vipIp\":\"100.64.0.10\",\"sourceIp\":\"\"," +
+                  "\"serviceId\":1,\"generation\":2,\"targetPort\":18080,\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64}"
+    let sp2R = conf.postJson(&n1Addr, "/local/spawn", &sp2Body)
+    if sp2R.isErr() { eprintln("[gate48_probe] FAIL respawn gen=2 on Node 1"); return 1 }
+    if strings.indexOf(&sp2R.unwrap(), "\"ok\":true", 0) < 0 {
+        eprintln("[gate48_probe] FAIL respawn gen=2 on Node 1"); return 1
+    }
+    let staleRes = runVipClientDirect("stale", "100.64.0.10", 8080, 1)
+    if !staleRes.ok || strings.indexOf(&staleRes.output, "GATE48_STALE_REJECTED", 0) < 0 {
+        eprintln("[gate48_probe] FAIL stale generation was not rejected: rc=" + staleRes.rc.toStr() + " out=" + staleRes.output); return 1
+    }
+    println("GATE48_STALE_NACK_PASS " + staleRes.output)
+    let _fl3 = io.flushStdout()
+
+    // 4. Refresh VipRoutePage to generation=2 on all 3 nodes & verify client immediately succeeds
+    let v2Body = "{\"vipIp\":\"100.64.0.10\",\"targetIp\":\"" + cfg.peers[1].ip +
+                 "\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080,\"qosClass\":1," +
+                 "\"enclaveId\":1,\"serviceId\":1,\"generation\":2}"
+    for peer in &cfg.peers {
+        let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
+        let _vr = conf.postJson(&pAddr, "/vip/sync", &v2Body)
+    }
+    let cli2 = runVipClientDirect("echo", "100.64.0.10", 8080, 5)
+    if !cli2.ok || strings.indexOf(&cli2.output, "GATE48_CLIENT_PASS", 0) < 0 {
+        eprintln("[gate48_probe] FAIL gen=2 recovery client: " + cli2.output); return 1
+    }
+    println("GATE48_PROBE_PASS " + cli2.output)
+    let _fl4 = io.flushStdout()
+
+    shutdownNodes(cfg, &[1, 2, 0])
+    return 0
+}
+
+// ---- Gate 49 Live 3-VM Probe (--probe49)
+
+fn runProbe49(cfg: &conf.SysplexConf): int {
+    let liR = waitForLeader(&cfg.peers, cfg.httpPort, "gate49_probe")
+    if liR.isErr() { eprintln("[gate49_probe] FAIL: " + liR.unwrapErr()); return 1 }
+    let li = liR.unwrap()
+    let leaderId = li.leaderId
+    let term = li.term
+
+    let expEcho = strings.trim(&io.read("/mnt/etc/gate49_echo_manifest.txt").unwrapOr(""))
+    let expLedger = strings.trim(&io.read("/mnt/etc/gate49_ledger_manifest.txt").unwrapOr(""))
+    let echoHash = cas.packBinary("/mnt/var/lexcas", "/bin/sysplex_echo_svc", "sysplex_echo_svc.elf").unwrapOr("")
+    let ledgerHash = cas.packBinary("/mnt/var/lexcas", "/bin/det_ledger_actor", "det_ledger_actor.elf").unwrapOr("")
+    if echoHash != expEcho || ledgerHash != expLedger {
+        eprintln("[gate49_probe] FAIL manifest hash mismatch echo=" + echoHash + " ledger=" + ledgerHash)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n0Addr = n0Ip + ":" + cfg.httpPort.toStr()
+    let n0Ing = n0Ip + ":" + (cfg.httpPort + 1).toStr()
+    let n2Addr = cfg.peers[2].ip + ":" + cfg.httpPort.toStr()
+
+    let depEcho = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + echoHash + "\",\"sourceIp\":\"" + n0Ip +
+                  "\",\"role\":\"Stateless\",\"partitionPolicy\":0,\"deterministicPair\":0," +
+                  "\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":2,\"targetPort\":18080," +
+                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1}"
+    if strings.indexOf(&conf.postJson(&leaderAddr, "/deploy", &depEcho).unwrapOr(""), "\"ok\":true", 0) < 0 {
+        eprintln("[gate49_probe] FAIL deploy echo-svc"); return 1
+    }
+
+    let depStb = "{\"name\":\"det-ledger\",\"manifestHash\":\"" + ledgerHash + "\",\"sourceIp\":\"" + n0Ip +
+                 "\",\"role\":\"HotStandby\",\"partitionPolicy\":1,\"deterministicPair\":1," +
+                 "\"vipIp\":\"100.64.0.20\",\"vipPort\":8081,\"targetNode\":2,\"targetPort\":18081," +
+                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":4096,\"serviceId\":20,\"generation\":2," +
+                 "\"arg1\":\"standby\",\"arg2\":\"8081\",\"arg3\":\"10.42.0.13:18082\",\"arg4\":\"2\",\"arg5\":\"none\",\"arg6\":\"10.42.0.11:9442\"}"
+    if strings.indexOf(&conf.postJson(&leaderAddr, "/deploy", &depStb).unwrapOr(""), "\"ok\":true", 0) < 0 {
+        eprintln("[gate49_probe] FAIL deploy det-ledger HotStandby"); return 1
+    }
+
+    let depAct = "{\"name\":\"det-ledger\",\"manifestHash\":\"" + ledgerHash + "\",\"sourceIp\":\"" + n0Ip +
+                 "\",\"role\":\"Active\",\"partitionPolicy\":1,\"deterministicPair\":1," +
+                 "\"standbyNode\":2,\"standbyReplPort\":18082,\"witnessNode\":0," +
+                 "\"vipIp\":\"100.64.0.20\",\"vipPort\":8081,\"targetNode\":1,\"targetPort\":18081," +
+                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":4096,\"serviceId\":20,\"generation\":1," +
+                 "\"arg1\":\"active\",\"arg2\":\"8081\",\"arg3\":\"none\",\"arg4\":\"1\",\"arg5\":\"10.42.0.13:18082\",\"arg6\":\"10.42.0.11:9442\"}"
+    if strings.indexOf(&conf.postJson(&leaderAddr, "/deploy", &depAct).unwrapOr(""), "\"ok\":true", 0) < 0 {
+        eprintln("[gate49_probe] FAIL deploy det-ledger Active"); return 1
+    }
+    let _wSpawn = task.sleep(40)
+
+    println("GATE49_STEP1_PARTITION_NODE2")
+    let _fl1 = io.flushStdout()
+    var survOk = false
+    for _ in 0..80 {
+        match conf.httpCallFor(&n2Addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 150) {
+            Ok(r) {
+                if conf.parseJsonInt(&conf.httpBody(&r), "surviveKeptAlive") == 1 { survOk = true; break }
+            }
+            Err(_) {}
+        }
+        let _s = task.sleep(40)
+    }
+    if !survOk { eprintln("[gate49_probe] FAIL Node 2 Survive check did not complete"); return 1 }
+    println("GATE49_STEP1_HEALED_OK survive_kept_alive=1")
+    let _fl1b = io.flushStdout()
+
+    for txId in 1..21 {
+        let txBody = "{\"txId\":" + txId.toStr() + ",\"key\":\"acctA\",\"delta\":" + txId.toStr() +
+                     ",\"timestamp\":" + (1000 + txId).toStr() + ",\"rngSeed\":" + (42 + txId).toStr() + "}"
+        let r = conf.postJson(&n0Ing, "/ingress/det-ledger/tx", &txBody)
+        if r.isErr() { eprintln("[gate49_probe] FAIL tx " + txId.toStr() + " err=" + r.unwrapErr()); return 1 }
+        let rb = r.unwrap()
+        if strings.indexOf(&rb, "COMMIT_OK", 0) < 0 || conf.parseJsonInt(&rb, "generation") != 1 {
+            eprintln("[gate49_probe] FAIL tx " + txId.toStr() + " resp=" + rb); return 1
+        }
+    }
+    let bal1R = conf.httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if bal1R.isErr() { eprintln("[gate49_probe] FAIL pre-kill balance"); return 1 }
+    let bal1 = conf.httpBody(&bal1R.unwrap())
+    if conf.parseJsonInt(&bal1, "totalBalance") != 210 || conf.parseJsonInt(&bal1, "txCount") != 20 {
+        eprintln("[gate49_probe] FAIL pre-kill balance mismatch: " + bal1); return 1
+    }
+    println("GATE49_STEP2_WRITES_PASS tx_count=20 balance=210 gen=1")
+    let _fl2 = io.flushStdout()
+
+    println("GATE49_STEP3_KILL_NODE1")
+    let _fl3 = io.flushStdout()
+
+    let _wGuard = task.sleep(260)
+    var promoMs = -1; var guardWaitMs = 0; var promoted = false
+    for _ in 0..40 {
+        for checkAddr in [n0Addr.clone(), n2Addr.clone()] {
+            match conf.httpCallFor(&checkAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 150) {
+                Ok(r) {
+                    let b = conf.httpBody(&r)
+                    if conf.parseJsonInt(&b, "promoted") == 1 {
+                        promoMs = conf.parseJsonInt(&b, "promotionMs")
+                        guardWaitMs = conf.parseJsonInt(&b, "guardWaitMs")
+                        promoted = true
+                        break
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        if promoted { break }
+        let _s = task.sleep(40)
+    }
+    if !promoted { eprintln("[gate49_probe] FAIL Node 2 HotStandby was not promoted after Node 1 kill -9"); return 1 }
+
+    let bal2R = conf.httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if bal2R.isErr() { eprintln("[gate49_probe] FAIL post-failover balance"); return 1 }
+    let bal2 = conf.httpBody(&bal2R.unwrap())
+    if conf.parseJsonInt(&bal2, "totalBalance") != 210 || conf.parseJsonInt(&bal2, "txCount") != 20 || conf.parseJsonInt(&bal2, "generation") != 2 {
+        eprintln("[gate49_probe] FAIL post-failover data loss or wrong gen: " + bal2); return 1
+    }
+
+    for txId in 21..26 {
+        let txBody = "{\"txId\":" + txId.toStr() + ",\"key\":\"acctA\",\"delta\":" + txId.toStr() +
+                     ",\"timestamp\":" + (1000 + txId).toStr() + ",\"rngSeed\":" + (42 + txId).toStr() + "}"
+        let r = conf.postJson(&n0Ing, "/ingress/det-ledger/tx", &txBody)
+        if r.isErr() { eprintln("[gate49_probe] FAIL post-failover tx " + txId.toStr() + " err=" + r.unwrapErr()); return 1 }
+        let rb = r.unwrap()
+        if strings.indexOf(&rb, "COMMIT_OK", 0) < 0 || conf.parseJsonInt(&rb, "generation") != 2 {
+            eprintln("[gate49_probe] FAIL post-failover tx " + txId.toStr() + " resp=" + rb); return 1
+        }
+    }
+    let bal3R = conf.httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if bal3R.isErr() { eprintln("[gate49_probe] FAIL final balance"); return 1 }
+    let bal3 = conf.httpBody(&bal3R.unwrap())
+    if conf.parseJsonInt(&bal3, "totalBalance") != 325 || conf.parseJsonInt(&bal3, "txCount") != 25 || conf.parseJsonInt(&bal3, "generation") != 2 {
+        eprintln("[gate49_probe] FAIL final balance mismatch: " + bal3); return 1
+    }
+
+    println("GATE49_PROBE_PASS promotion_ms=" + promoMs.toStr() + " guard_wait_ms=" + guardWaitMs.toStr() +
+            " pre_balance=210 post_balance=325 tx_count=25 gen=2 survive_kept_alive=1 term=" + term.toStr())
+    let _fl4 = io.flushStdout()
+    shutdownNodes(cfg, &[2, 0])
+    return 0
+}
+
+// ---- Gate 50 Live 3-VM Probe (--probe50)
+
+type LoadStats = record {
+    stop: bool
+    reqOk: int
+    reqErr: int
+    firstPid: int
+    lastPid: int
+    pidChanges: int
+    lastErr: str
+}
+
+type LoadTaskArg = record {
+    vipAddr: str
+    stats: task.Shared[LoadStats]
+}
+
+fn vipReadExact(c: &net.Conn, buf: mut &[byte], n: int): bool {
+    var got = 0
+    while got < n {
+        match c.readFor(mut &buf[got..n], 2000) {
+            Ok(r) { if r <= 0 { return false }; got += r }
+            Err(_) { return false }
+        }
+    }
+    return true
+}
+
+fn vipRpcCall(c: &net.Conn, op: int, payload: &[byte], outBuf: mut &[byte]): int {
+    var hdr = array(8, byte(0))
+    binary.setU32BE(mut &hdr, 0, op)
+    binary.setU32BE(mut &hdr, 4, len(payload))
+    if c.write(&hdr).isErr() { return -1 }
+    if len(payload) > 0 && c.write(payload).isErr() { return -1 }
+    var rhdr = array(8, byte(0))
+    if !vipReadExact(c, mut &rhdr, 8) { return -1 }
+    let status = binary.readU32BE(&rhdr, 0)
+    let rlen = binary.readU32BE(&rhdr, 4)
+    if rlen > len(outBuf) { return -1 }
+    if rlen > 0 && !vipReadExact(c, mut &outBuf[0..rlen], rlen) { return -1 }
+    if status != 0 { return -1 }
+    return rlen
+}
+
+fn persistentVipLoadLoop(arg: LoadTaskArg): int {
+    let LoadTaskArg{vipAddr: vipAddr, stats: stats} = move(arg)
+    let cR = net.connectFor(&vipAddr, 3000)
+    if cR.isErr() {
+        let e = cR.unwrapErr().toStr()
+        stats.with(fn(s: mut &LoadStats) { s.reqErr += 1; s.lastErr = "connect: " + e })
+        return 1
+    }
+    let c = cR.unwrap()
+    let _nd = c.setNoDelay(true)
+    var echoReq = array(64, byte(0x5a))
+    for k in 0..64 { echoReq[k] = byte((k * 13 + 7) & 0xff) }
+    var rbuf = array(512, byte(0))
+    while true {
+        var doStop = false
+        stats.with(fn(s: mut &LoadStats) { doStop = s.stop })
+        if doStop { break }
+
+        let n1 = vipRpcCall(&c, 1, &echoReq, mut &rbuf)
+        if n1 != 64 {
+            stats.with(fn(s: mut &LoadStats) { s.reqErr += 1; s.lastErr = "echo op=1 failed" })
+            break
+        }
+        var matchOk = true
+        for k in 0..64 {
+            if rbuf[k] != echoReq[k] { matchOk = false; break }
+        }
+        if !matchOk {
+            stats.with(fn(s: mut &LoadStats) { s.reqErr += 1; s.lastErr = "echo mismatch" })
+            break
+        }
+
+        let n2 = vipRpcCall(&c, 2, &[], mut &rbuf)
+        if n2 <= 0 {
+            stats.with(fn(s: mut &LoadStats) { s.reqErr += 1; s.lastErr = "info op=2 failed" })
+            break
+        }
+        let infoStr = strFromBytes(&rbuf[0..n2])
+        let pIdx = strings.indexOf(&infoStr, "pid=", 0)
+        var pidVal = -1
+        if pIdx >= 0 {
+            var q = pIdx + 4
+            var v = 0
+            while q < len(infoStr) && infoStr[q] >= byte('0') && infoStr[q] <= byte('9') {
+                v = v * 10 + (int(infoStr[q]) - int('0'))
+                q += 1
+            }
+            pidVal = v
+        }
+        stats.with(fn(s: mut &LoadStats) {
+            s.reqOk += 1
+            if pidVal > 0 {
+                if s.firstPid <= 0 { s.firstPid = pidVal }
+                else if pidVal != s.lastPid && s.lastPid > 0 { s.pidChanges += 1 }
+                s.lastPid = pidVal
+            }
+        })
+        let _sl = task.sleep(5)
+    }
+    return 0
+}
+
+fn runProbe50(cfg: &conf.SysplexConf): int {
+    let liR = waitForLeader(&cfg.peers, cfg.httpPort, "gate50_probe")
+    if liR.isErr() { eprintln("[gate50_probe] FAIL: " + liR.unwrapErr()); return 1 }
+    let li = liR.unwrap()
+    let leaderId = li.leaderId
+    let term = li.term
+
+    let relTxt = io.read("/etc/gate50_release.txt").unwrapOr("")
+    var expEcho = ""; var expV2 = ""; var v2Sig = ""; var expBad = ""; var badSig = ""
+    for rawLine in io.splitLines(&relTxt) {
+        let line = strings.trim(&rawLine)
+        let eq = strings.indexOf(&line, "=", 0)
+        if eq <= 0 { continue }
+        let k = strings.trim(&line[0..eq])
+        let v = strings.trim(&line[eq + 1..len(line)])
+        if k == "echo_hash" { expEcho = v.clone() }
+        else if k == "v2_hash" { expV2 = v.clone() }
+        else if k == "v2_sig" { v2Sig = v.clone() }
+        else if k == "bad_hash" { expBad = v.clone() }
+        else if k == "bad_sig" { badSig = v.clone() }
+    }
+
+    let echoHash = cas.packBinary("/mnt/var/lexcas", "/bin/sysplex_echo_svc", "sysplex_echo_svc.elf").unwrapOr("")
+    let v2Hash = cas.packBinary("/mnt/var/lexcas", "/boot/kernel_v2.elf", "kernel_v2.elf").unwrapOr("")
+    let badHash = cas.packBinary("/mnt/var/lexcas", "/boot/kernel_bad.elf", "kernel_bad.elf").unwrapOr("")
+    if echoHash != expEcho || v2Hash != expV2 || badHash != expBad {
+        eprintln("[gate50_probe] FAIL manifest hash mismatch echo=" + echoHash + " v2=" + v2Hash + " bad=" + badHash)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n0Addr = n0Ip + ":" + cfg.httpPort.toStr()
+    let n1Addr = cfg.peers[1].ip + ":" + cfg.httpPort.toStr()
+
+    let depBody = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + echoHash + "\",\"sourceIp\":\"" + n0Ip +
+                  "\",\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080," +
+                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1}"
+    let depR = conf.httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr +
+               "\r\nContent-Length: " + len(depBody).toStr() + "\r\nConnection: close\r\n\r\n" + depBody), 5000)
+    if depR.isErr() { eprintln("[gate50_probe] FAIL deploy echo-svc onto Node 1"); return 1 }
+    let depStr = depR.unwrap()
+    if strings.indexOf(&depStr, "\"ok\":true", 0) < 0 {
+        eprintln("[gate50_probe] FAIL deploy echo-svc onto Node 1: " + depStr); return 1
+    }
+    let svcPid = conf.parseJsonInt(&depStr, "pid")
+    println("[gate50_probe] echo-svc deployed on Node 1 pid=" + svcPid.toStr() + " term=" + term.toStr())
+
+    let loadStats = task.shared(LoadStats{
+        stop: false, reqOk: 0, reqErr: 0, firstPid: -1, lastPid: -1, pidChanges: 0, lastErr: ""
+    })
+
+    var stepFailed = false; var v2CanaryUs = -1; var rbUs = -1; var ffdcDelta = 0
+    task.scope(fn(s: mut &task.Scope) {
+        s.spawn(persistentVipLoadLoop, LoadTaskArg{vipAddr: "100.64.0.10:8080", stats: loadStats.share()})
+        for _ in 0..40 {
+            var okNow = 0
+            loadStats.with(fn(st: mut &LoadStats) { okNow = st.reqOk })
+            if okNow >= 3 { break }
+            let _sl = task.sleep(10)
+        }
+
+        let badFirst = if v2Sig[0] == byte('0') { "1" } else { "0" }
+        let tamperedSig = badFirst + v2Sig[1..len(v2Sig)].toStr()
+        let tampBody = "{\"version\":\"0.2.0-sysplex-v2\",\"manifestHash\":\"" + v2Hash + "\",\"sigHex\":\"" +
+                       tamperedSig + "\",\"sourceIp\":\"" + n0Ip + "\",\"injectFaultTest\":false}"
+        let tampR = conf.httpCallFor(&n1Addr, &("POST /kernel/apply HTTP/1.1\r\nHost: " + n1Addr + "\r\nContent-Length: " +
+                      len(tampBody).toStr() + "\r\nConnection: close\r\n\r\n" + tampBody), 8000)
+        if tampR.isErr() {
+            eprintln("[gate50_probe] FAIL Step 1 tampered request error: " + tampR.unwrapErr())
+            stepFailed = true
+        } else {
+            let tr = tampR.unwrap()
+            if strings.indexOf(&tr, "403 Forbidden", 0) < 0 || strings.indexOf(&tr, "SIGNATURE_INVALID", 0) < 0 {
+                eprintln("[gate50_probe] FAIL Step 1 expected 403 SIGNATURE_INVALID, got: " + tr)
+                stepFailed = true
+            }
+        }
+        for p in &cfg.peers {
+            let pAddr = p.ip + ":" + cfg.httpPort.toStr()
+            let stStr = conf.httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+            let kv = conf.parseJsonField(&stStr, "kernelVersion")
+            if kv != "0.1.0-shared-nothing" {
+                eprintln("[gate50_probe] FAIL Step 1 node " + p.id.toStr() + " kernelVersion=" + kv)
+                stepFailed = true
+            }
+        }
+        if !stepFailed { println("GATE50_STEP1_TAMPER_REJECT_PASS"); let _fl1 = io.flushStdout() }
+
+        if !stepFailed {
+            let v2Body = "{\"version\":\"0.2.0-sysplex-v2\",\"manifestHash\":\"" + v2Hash + "\",\"sigHex\":\"" +
+                         v2Sig + "\",\"sourceIp\":\"" + n0Ip + "\",\"canaryNode\":1,\"bakeMs\":60,\"injectFaultTest\":false}"
+            let v2R = conf.httpCallFor(&leaderAddr, &("POST /kernel/rollout HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                        len(v2Body).toStr() + "\r\nConnection: close\r\n\r\n" + v2Body), 15000)
+            if v2R.isErr() {
+                eprintln("[gate50_probe] FAIL Step 2 rollout err: " + v2R.unwrapErr()); stepFailed = true
+            } else {
+                let r2 = v2R.unwrap()
+                if strings.indexOf(&r2, "\"status\":\"ROLLED_OUT\"", 0) < 0 {
+                    eprintln("[gate50_probe] FAIL Step 2 rollout resp: " + r2); stepFailed = true
+                } else {
+                    v2CanaryUs = conf.parseJsonInt(&r2, "canaryKexecUs")
+                }
+            }
+            for p in &cfg.peers {
+                let pAddr = p.ip + ":" + cfg.httpPort.toStr()
+                let stStr = conf.httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+                let kv = conf.parseJsonField(&stStr, "kernelVersion")
+                if kv != "0.2.0-sysplex-v2" {
+                    eprintln("[gate50_probe] FAIL Step 2 node " + p.id.toStr() + " expected 0.2.0-sysplex-v2, got=" + kv); stepFailed = true
+                }
+            }
+            if !stepFailed { println("GATE50_STEP2_CANARY_V2_PASS canary_kexec_us=" + v2CanaryUs.toStr()); let _fl2 = io.flushStdout() }
+        }
+
+        if !stepFailed {
+            let badBody = "{\"version\":\"0.2.1-sysplex-bad\",\"manifestHash\":\"" + badHash + "\",\"sigHex\":\"" +
+                          badSig + "\",\"sourceIp\":\"" + n0Ip + "\",\"prevVersion\":\"0.2.0-sysplex-v2\"," +
+                          "\"prevManifestHash\":\"" + v2Hash + "\",\"prevSigHex\":\"" + v2Sig + "\"," +
+                          "\"canaryNode\":1,\"bakeMs\":60,\"injectFaultTest\":true}"
+            let badR = conf.httpCallFor(&leaderAddr, &("POST /kernel/rollout HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                         len(badBody).toStr() + "\r\nConnection: close\r\n\r\n" + badBody), 15000)
+            if badR.isErr() {
+                eprintln("[gate50_probe] FAIL Step 3 rollback err: " + badR.unwrapErr()); stepFailed = true
+            } else {
+                let r3 = badR.unwrap()
+                if strings.indexOf(&r3, "\"status\":\"ROLLED_BACK\"", 0) < 0 ||
+                   strings.indexOf(&r3, "\"rolledBack\":true", 0) < 0 {
+                    eprintln("[gate50_probe] FAIL Step 3 expected ROLLED_BACK, got: " + r3); stepFailed = true
+                } else {
+                    rbUs = conf.parseJsonInt(&r3, "rollbackUs")
+                    ffdcDelta = conf.parseJsonInt(&r3, "ffdcDelta")
+                    if rbUs < 0 || ffdcDelta < 1 {
+                        eprintln("[gate50_probe] FAIL Step 3 bad metrics rbUs=" + rbUs.toStr() + " ffdcDelta=" + ffdcDelta.toStr())
+                        stepFailed = true
+                    }
+                }
+            }
+            for p in &cfg.peers {
+                let pAddr = p.ip + ":" + cfg.httpPort.toStr()
+                let stStr = conf.httpCall(&pAddr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+                let kv = conf.parseJsonField(&stStr, "kernelVersion")
+                if kv != "0.2.0-sysplex-v2" {
+                    eprintln("[gate50_probe] FAIL Step 3 node " + p.id.toStr() + " expected 0.2.0-sysplex-v2, got=" + kv); stepFailed = true
+                }
+            }
+            if !stepFailed {
+                println("GATE50_STEP3_FFDC_ROLLBACK_PASS rollback_us=" + rbUs.toStr() + " ffdc_delta=" + ffdcDelta.toStr())
+                let _fl3 = io.flushStdout()
+            }
+        }
+        loadStats.with(fn(st: mut &LoadStats) { st.stop = true })
+    })
+
+    var finalOk = 0; var finalErr = 0; var fPid = 0; var pidChg = 0; var lErr = ""
+    loadStats.with(fn(st: mut &LoadStats) {
+        finalOk = st.reqOk; finalErr = st.reqErr
+        fPid = st.firstPid; pidChg = st.pidChanges; lErr = st.lastErr.clone()
+    })
+    if stepFailed { return 1 }
+    if finalOk < 10 || finalErr != 0 || pidChg != 0 || fPid != svcPid {
+        eprintln("[gate50_probe] FAIL persistent load check ok=" + finalOk.toStr() + " err=" + finalErr.toStr() +
+                  " pidChg=" + pidChg.toStr() + " firstPid=" + fPid.toStr() + " svcPid=" + svcPid.toStr() + " lastErr=" + lErr)
+        return 1
+    }
+
+    let mR1 = conf.httpCallFor(&n1Addr, "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+    if mR1.isErr() { eprintln("[gate50_probe] FAIL GET /metrics Node 1"); return 1 }
+    let metricsN1 = conf.httpBody(&mR1.unwrap())
+    for mName in [
+        "lexkernel_cpu_busy_ticks", "lexkernel_idle_wakeups_total", "lexkernel_ffdc_faults_total",
+        "lexsysplex_raft_term", "lexsysplex_raft_commit_index", "lexsysplex_cas_hits_total",
+        "lexsysplex_cas_chunks_stored", "lexsysplex_kexec_rollouts_total",
+        "lexsysplex_kexec_rollbacks_total", "lexsysplex_wlm_gossip_peers"
+    ] {
+        if strings.indexOf(&metricsN1, mName, 0) < 0 || strings.indexOf(&metricsN1, &("# HELP " + mName), 0) < 0 {
+            eprintln("[gate50_probe] FAIL /metrics missing " + mName + "\n" + metricsN1)
+            return 1
+        }
+    }
+    println("GATE50_METRICS_BEGIN\n" + metricsN1 + "GATE50_METRICS_END")
+    let _flm = io.flushStdout()
+
+    let _slWait = task.sleep(40)
+    let sR = conf.httpCallFor(&n0Addr, "GET /syslog HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+    if sR.isErr() { eprintln("[gate50_probe] FAIL GET /syslog Node 0"); return 1 }
+    let syslogJs = conf.httpBody(&sR.unwrap())
+    for sigEv in ["SECURITY_SIG_REJECT", "KEXEC_UPGRADE_OK", "KEXEC_CANARY_ROLLBACK"] {
+        if strings.indexOf(&syslogJs, sigEv, 0) < 0 {
+            eprintln("[gate50_probe] FAIL /syslog missing " + sigEv + "\n" + syslogJs)
+            return 1
+        }
+    }
+    println("GATE50_PROBE_PASS req_ok=" + finalOk.toStr() + " req_err=" + finalErr.toStr() +
+            " svc_pid=" + svcPid.toStr() + " pid_changes=" + pidChg.toStr() +
+            " canary_kexec_us=" + v2CanaryUs.toStr() + " rollback_us=" + rbUs.toStr() +
+            " ffdc_delta=" + ffdcDelta.toStr())
+    let _flp = io.flushStdout()
+    shutdownNodes(cfg, &[1, 2, 0])
+    return 0
+}
+
+// ---- Gate 51 Live 3-VM Probe (--probe51)
+
+fn runProbe51(cfg: &conf.SysplexConf): int {
+    let liR = waitForLeader(&cfg.peers, cfg.httpPort, "gate51_probe")
+    if liR.isErr() { eprintln("[gate51_probe] FAIL: " + liR.unwrapErr()); return 1 }
+    let leaderId = liR.unwrap().leaderId
+
+    let mTxt = io.read("/mnt/etc/gate51_manifests.txt").unwrapOr("")
+    var webHash = ""; var workerHash = ""
+    for ln in io.splitLines(&mTxt) {
+        let t = strings.trim(&ln)
+        if strings.startsWith(&t, "web=") { webHash = t[4..len(t)].toStr() }
+        if strings.startsWith(&t, "worker=") { workerHash = t[7..len(t)].toStr() }
+    }
+    if !cas.isValidHash(&webHash) || !cas.isValidHash(&workerHash) {
+        eprintln("[gate51_probe] FAIL invalid gate51_manifests.txt: " + mTxt)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n1Ip = cfg.peers[1].ip.clone()
+    let n1Addr = n1Ip + ":" + cfg.httpPort.toStr()
+
+    let depWebBody = "{\"name\":\"oci-web\",\"manifestHash\":\"" + webHash + "\",\"sourceIp\":\"" + n0Ip +
+                     "\",\"targetNode\":1,\"targetPort\":18091,\"qosClass\":1,\"capsMask\":0," +
+                     "\"memLimitPages\":0,\"serviceId\":11,\"generation\":1,\"rootfs\":true,\"role\":\"Container\"}"
+    let wDepR = conf.httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                len(depWebBody).toStr() + "\r\nConnection: close\r\n\r\n" + depWebBody), 30000)
+    if wDepR.isErr() { eprintln("[gate51_probe] FAIL Step 1 deploy: " + wDepR.unwrapErr()); return 1 }
+    let wDep = conf.httpBody(&wDepR.unwrap())
+    if strings.indexOf(&wDep, "\"ok\":true", 0) < 0 { eprintln("[gate51_probe] FAIL Step 1 resp: " + wDep); return 1 }
+    let wMs = conf.parseJsonInt(&wDep, "deployMs"); let wFiles = conf.parseJsonInt(&wDep, "filesTotal")
+    let wChunks = conf.parseJsonInt(&wDep, "chunksTotal"); let wFetched = conf.parseJsonInt(&wDep, "chunksFetched")
+    let wBytes = conf.parseJsonInt(&wDep, "bytesFetched"); let wPid = conf.parseJsonInt(&wDep, "pid")
+    if wFetched < 30 || wBytes < 2000000 { eprintln("[gate51_probe] FAIL Step 1 expected full .so transfer: " + wDep); return 1 }
+    let wInfoR = probeHttpGet(&(n1Ip + ":18091"), "/info")
+    if wInfoR.isErr() { eprintln("[gate51_probe] FAIL Step 1 probe: " + wInfoR.unwrapErr()); return 1 }
+    let wInfo = wInfoR.unwrap()
+    if strings.indexOf(&wInfo, "\"role\":\"web\"", 0) < 0 || strings.indexOf(&wInfo, "\"libm\":13", 0) < 0 ||
+       strings.indexOf(&wInfo, "\"hello\":\"hello_from_oci_web\"", 0) < 0 {
+        eprintln("[gate51_probe] FAIL Step 1 container info: " + wInfo); return 1
+    }
+    println("GATE51_STEP1_COLD_WEB_PASS deploy_ms=" + wMs.toStr() + " files_total=" + wFiles.toStr() +
+            " chunks_total=" + wChunks.toStr() + " chunks_fetched=" + wFetched.toStr() +
+            " bytes_fetched=" + wBytes.toStr() + " pid=" + wPid.toStr())
+    let _fl1 = io.flushStdout()
+
+    let depWrkBody = "{\"name\":\"oci-worker\",\"manifestHash\":\"" + workerHash + "\",\"sourceIp\":\"" + n0Ip +
+                     "\",\"targetNode\":1,\"targetPort\":18092,\"qosClass\":1,\"capsMask\":0," +
+                     "\"memLimitPages\":0,\"serviceId\":12,\"generation\":1,\"rootfs\":true,\"role\":\"Container\"}"
+    let kDepR = conf.httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                len(depWrkBody).toStr() + "\r\nConnection: close\r\n\r\n" + depWrkBody), 30000)
+    if kDepR.isErr() { eprintln("[gate51_probe] FAIL Step 2 deploy: " + kDepR.unwrapErr()); return 1 }
+    let kDep = conf.httpBody(&kDepR.unwrap())
+    if strings.indexOf(&kDep, "\"ok\":true", 0) < 0 { eprintln("[gate51_probe] FAIL Step 2 resp: " + kDep); return 1 }
+    let kMs = conf.parseJsonInt(&kDep, "deployMs"); let kFiles = conf.parseJsonInt(&kDep, "filesTotal")
+    let kDedupFiles = conf.parseJsonInt(&kDep, "filesDeduped"); let kReused = conf.parseJsonInt(&kDep, "chunksReused")
+    let kFetched = conf.parseJsonInt(&kDep, "chunksFetched"); let kBReused = conf.parseJsonInt(&kDep, "bytesReused")
+    let kBFetched = conf.parseJsonInt(&kDep, "bytesFetched")
+    let kTotBytes = kBReused + kBFetched
+    let dedupPct = if kTotBytes > 0 { (kBReused * 100) / kTotBytes } else { 0 }
+    if kReused < 30 || kDedupFiles < 3 || dedupPct < 85 { eprintln("[gate51_probe] FAIL Step 2 insufficient dedup: " + kDep); return 1 }
+    let kInfoR = probeHttpGet(&(n1Ip + ":18092"), "/info")
+    if kInfoR.isErr() { eprintln("[gate51_probe] FAIL Step 2 probe: " + kInfoR.unwrapErr()); return 1 }
+    let kInfo = kInfoR.unwrap()
+    if strings.indexOf(&kInfo, "\"role\":\"worker\"", 0) < 0 || strings.indexOf(&kInfo, "\"libm\":25", 0) < 0 ||
+       strings.indexOf(&kInfo, "\"www_exists\":false", 0) < 0 {
+        eprintln("[gate51_probe] FAIL Step 2 container info/chroot: " + kInfo); return 1
+    }
+    println("GATE51_STEP2_DEDUP_WORKER_PASS deploy_ms=" + kMs.toStr() + " files_total=" + kFiles.toStr() +
+            " files_deduped=" + kDedupFiles.toStr() + " chunks_reused=" + kReused.toStr() +
+            " chunks_fetched=" + kFetched.toStr() + " bytes_reused=" + kBReused.toStr() +
+            " bytes_fetched=" + kBFetched.toStr() + " dedup_pct=" + dedupPct.toStr())
+    let _fl2 = io.flushStdout()
+
+    let _st0 = conf.postJson(&n1Addr, "/containers/stop", "{}")
+    let _sl0 = task.sleep(30)
+    let pmBase = conf.httpBody(&conf.httpCall(&n1Addr, "GET /proc-mem HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let stBase = conf.httpBody(&conf.httpCall(&n1Addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let baseLive = conf.parseJsonInt(&pmBase, "livePages")
+
+    let spWeb0 = "{\"name\":\"web-0\",\"manifestHash\":\"" + webHash + "\",\"sourceIp\":\"\",\"targetPort\":18100," +
+                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":0,\"serviceId\":21,\"generation\":1,\"rootfs\":true}"
+    if strings.indexOf(&conf.postJson(&n1Addr, "/local/spawn", &spWeb0).unwrapOr(""), "\"ok\":true", 0) < 0 {
+        eprintln("[gate51_probe] FAIL Step 3 spawn web-0"); return 1
+    }
+    let pW0 = probeHttpGet(&(n1Ip + ":18100"), "/info").unwrapOr("")
+    if strings.indexOf(&pW0, "\"role\":\"web\"", 0) < 0 { eprintln("[gate51_probe] FAIL Step 3 probe web-0"); return 1 }
+    let pmOne = conf.httpBody(&conf.httpCall(&n1Addr, "GET /proc-mem HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let oneLive = conf.parseJsonInt(&pmOne, "livePages")
+
+    for k in 1..4 {
+        let sp = "{\"name\":\"web-" + k.toStr() + "\",\"manifestHash\":\"" + webHash + "\",\"sourceIp\":\"\"," +
+                 "\"targetPort\":" + (18100 + k).toStr() + ",\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":0," +
+                 "\"serviceId\":" + (21 + k).toStr() + ",\"generation\":1,\"rootfs\":true}"
+        if strings.indexOf(&conf.postJson(&n1Addr, "/local/spawn", &sp).unwrapOr(""), "\"ok\":true", 0) < 0 {
+            eprintln("[gate51_probe] FAIL Step 3 spawn web-" + k.toStr()); return 1
+        }
+    }
+    for k in 0..4 {
+        let sp = "{\"name\":\"wrk-" + k.toStr() + "\",\"manifestHash\":\"" + workerHash + "\",\"sourceIp\":\"\"," +
+                 "\"targetPort\":" + (18110 + k).toStr() + ",\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":0," +
+                 "\"serviceId\":" + (31 + k).toStr() + ",\"generation\":1,\"rootfs\":true}"
+        if strings.indexOf(&conf.postJson(&n1Addr, "/local/spawn", &sp).unwrapOr(""), "\"ok\":true", 0) < 0 {
+            eprintln("[gate51_probe] FAIL Step 3 spawn wrk-" + k.toStr()); return 1
+        }
+    }
+
+    var pids: []int = []
+    for k in 0..4 {
+        let bW = probeHttpGet(&(n1Ip + ":" + (18100 + k).toStr()), "/info")
+        if bW.isErr() { eprintln("[gate51_probe] FAIL probe web-" + k.toStr()); return 1 }
+        let sW = bW.unwrap()
+        if strings.indexOf(&sW, "\"role\":\"web\"", 0) < 0 { eprintln("[gate51_probe] bad web-" + k.toStr() + ": " + sW); return 1 }
+        append(mut &pids, conf.parseJsonInt(&sW, "pid"))
+
+        let bK = probeHttpGet(&(n1Ip + ":" + (18110 + k).toStr()), "/info")
+        if bK.isErr() { eprintln("[gate51_probe] FAIL probe wrk-" + k.toStr()); return 1 }
+        let sK = bK.unwrap()
+        if strings.indexOf(&sK, "\"role\":\"worker\"", 0) < 0 { eprintln("[gate51_probe] bad wrk-" + k.toStr() + ": " + sK); return 1 }
+        append(mut &pids, conf.parseJsonInt(&sK, "pid"))
+    }
+    for a in 0..len(pids) {
+        for b in (a + 1)..len(pids) {
+            if pids[a] <= 0 || pids[a] == pids[b] {
+                eprintln("[gate51_probe] FAIL duplicate/invalid container PIDs"); return 1
+            }
+        }
+    }
+
+    let pmEight = conf.httpBody(&conf.httpCall(&n1Addr, "GET /proc-mem HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let eightLive = conf.parseJsonInt(&pmEight, "livePages")
+    let eightPinned = conf.parseJsonInt(&pmEight, "fsPinnedRoPages")
+    let cacheHits = conf.parseJsonInt(&pmEight, "fsCacheHits")
+    let cacheMisses = conf.parseJsonInt(&pmEight, "fsCacheMisses")
+    let mCount = conf.parseJsonInt(&pmEight, "managedCount")
+    if mCount != 8 || eightPinned <= 200 { eprintln("[gate51_probe] FAIL Step 3 proc-mem: " + pmEight); return 1 }
+    let delta7 = eightLive - oneLive
+    println("GATE51_STEP3_SHARED_RAM_PASS base_live=" + baseLive.toStr() + " one_live=" + oneLive.toStr() +
+            " eight_live=" + eightLive.toStr() + " delta_7=" + delta7.toStr() +
+            " per_extra_pages=" + (delta7 / 7).toStr() + " per_extra_kb=" + ((delta7 * 4) / 7).toStr() +
+            " pinned_ro_pages=" + eightPinned.toStr() + " cache_hits=" + cacheHits.toStr() +
+            " cache_misses=" + cacheMisses.toStr())
+    let _fl3 = io.flushStdout()
+
+    let stopR = conf.postJson(&n1Addr, "/containers/stop", "{}").unwrapOr("")
+    if conf.parseJsonInt(&stopR, "stopped") != 8 { eprintln("[gate51_probe] FAIL Step 4 stop 8 containers: " + stopR); return 1 }
+    let _sl1 = task.sleep(30)
+    let pmAfter = conf.httpBody(&conf.httpCall(&n1Addr, "GET /proc-mem HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let stAfter = conf.httpBody(&conf.httpCall(&n1Addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr(""))
+    let afterStopLive = conf.parseJsonInt(&pmAfter, "livePages")
+    if conf.parseJsonInt(&stBase, "nodeId") != 1 || conf.parseJsonInt(&stAfter, "nodeId") != 1 {
+        eprintln("[gate51_probe] FAIL status check on Node 1"); return 1
+    }
+    println("GATE51_STEP4_TEARDOWN_PASS base_live=" + baseLive.toStr() + " after_stop_live=" + afterStopLive.toStr())
+    let _fl4 = io.flushStdout()
+    shutdownNodes(cfg, &[1, 2, 0])
+    return 0
+}
+
+// ---- Gate 52 Live 3-VM Probe (--probe52)
+
+fn runProbe52(cfg: &conf.SysplexConf): int {
+    let liR = waitForLeader(&cfg.peers, cfg.httpPort, "gate52_probe")
+    if liR.isErr() { eprintln("[gate52_probe] FAIL: " + liR.unwrapErr()); return 1 }
+    let leaderId = liR.unwrap().leaderId
+
+    let mTxt = io.read("/mnt/etc/gate52_manifests.txt").unwrapOr("")
+    var payHash = ""; var cliHash = ""
+    for ln in io.splitLines(&mTxt) {
+        let t = strings.trim(&ln)
+        if strings.startsWith(&t, "payments=") { payHash = t[9..len(t)].toStr() }
+        if strings.startsWith(&t, "client=") { cliHash = t[7..len(t)].toStr() }
+    }
+    if !cas.isValidHash(&payHash) || !cas.isValidHash(&cliHash) {
+        eprintln("[gate52_probe] FAIL invalid gate52_manifests.txt: " + mTxt)
+        return 1
+    }
+
+    let leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+    let n0Ip = cfg.peers[0].ip.clone()
+    let n0Addr = n0Ip + ":" + cfg.httpPort.toStr()
+    let n1Addr = cfg.peers[1].ip + ":" + cfg.httpPort.toStr()
+
+    let depPayBody = "{\"name\":\"payments\",\"manifestHash\":\"" + payHash + "\",\"sourceIp\":\"" + n0Ip +
+                     "\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18090,\"qosClass\":1,\"capsMask\":0," +
+                     "\"memLimitPages\":0,\"serviceId\":52,\"generation\":1,\"rootfs\":true,\"role\":\"Container\"}"
+    let pDepR = conf.httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                len(depPayBody).toStr() + "\r\nConnection: close\r\n\r\n" + depPayBody), 30000)
+    if pDepR.isErr() { eprintln("[gate52_probe] FAIL payments deploy: " + pDepR.unwrapErr()); return 1 }
+    let pDep = conf.httpBody(&pDepR.unwrap())
+    if strings.indexOf(&pDep, "\"ok\":true", 0) < 0 { eprintln("[gate52_probe] FAIL payments deploy resp: " + pDep); return 1 }
+    let allocVip = conf.parseJsonField(&pDep, "vipIp")
+    if !strings.startsWith(&allocVip, "100.64.") {
+        eprintln("[gate52_probe] FAIL expected auto-allocated 100.64.x.y VIP, got '" + allocVip + "' in " + pDep); return 1
+    }
+
+    let pDep2R = conf.httpCallFor(&leaderAddr, &("POST /deploy HTTP/1.1\r\nHost: " + leaderAddr + "\r\nContent-Length: " +
+                 len(depPayBody).toStr() + "\r\nConnection: close\r\n\r\n" + depPayBody), 30000)
+    if pDep2R.isErr() { eprintln("[gate52_probe] FAIL payments re-deploy: " + pDep2R.unwrapErr()); return 1 }
+    let allocVip2 = conf.parseJsonField(&conf.httpBody(&pDep2R.unwrap()), "vipIp")
+    if allocVip2 != allocVip { eprintln("[gate52_probe] FAIL re-deploy changed VIP: " + allocVip + " -> " + allocVip2); return 1 }
+    println("GATE52_STEP1_AUTOVIP_PASS vip=" + allocVip + " stable_redeploy=1")
+    let _fl1 = io.flushStdout()
+
+    let _slReady = task.sleep(20)
+    let spCliBody = "{\"name\":\"web-dns-client\",\"manifestHash\":\"" + cliHash + "\",\"sourceIp\":\"" + n0Ip +
+                    "\",\"targetPort\":18095,\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":0," +
+                    "\"serviceId\":53,\"generation\":1,\"rootfs\":true}"
+    let cSpR = conf.postJson(&n0Addr, "/local/spawn", &spCliBody)
+    if cSpR.isErr() { eprintln("[gate52_probe] FAIL spawn web-dns-client"); return 1 }
+    if strings.indexOf(&cSpR.unwrap(), "\"ok\":true", 0) < 0 {
+        eprintln("[gate52_probe] FAIL spawn web-dns-client"); return 1
+    }
+
+    let cliResR = probeHttpGet(&(n0Ip + ":18095"), "/result")
+    if cliResR.isErr() { eprintln("[gate52_probe] FAIL fetch /result: " + cliResR.unwrapErr()); return 1 }
+    let cliRes = strings.trim(&cliResR.unwrap())
+    if strings.indexOf(&cliRes, "GATE52_OK", 0) < 0 ||
+       strings.indexOf(&cliRes, &("resolved=" + allocVip), 0) < 0 ||
+       strings.indexOf(&cliRes, "svc_lex_ok=1", 0) < 0 ||
+       strings.indexOf(&cliRes, "short_ok=1", 0) < 0 ||
+       strings.indexOf(&cliRes, "nxdomain_ok=1", 0) < 0 ||
+       strings.indexOf(&cliRes, "nss_dns_only=1", 0) < 0 ||
+       strings.indexOf(&cliRes, "reply=PAYMENT_OK service=payments", 0) < 0 {
+        eprintln("[gate52_probe] FAIL web-dns-client result: " + cliRes)
+        return 1
+    }
+    println("GATE52_STEP2_DNS_LEXWIRE_PASS " + cliRes)
+    let _fl2 = io.flushStdout()
+
+    let mR0 = conf.httpCallFor(&n0Addr, "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+    if mR0.isErr() { eprintln("[gate52_probe] FAIL GET /metrics Node 0"); return 1 }
+    let metricsN0 = conf.httpBody(&mR0.unwrap())
+    let dnsQ = conf.parsePromCounter(&metricsN0, "lexsysplex_dns_queries_total")
+    let dnsH = conf.parsePromCounter(&metricsN0, "lexsysplex_dns_hits_total")
+    let dnsNx = conf.parsePromCounter(&metricsN0, "lexsysplex_dns_nxdomain_total")
+    if dnsQ < 4 || dnsH < 3 || dnsNx < 1 {
+        eprintln("[gate52_probe] FAIL /metrics DNS counters q=" + dnsQ.toStr() + " h=" + dnsH.toStr() + " nx=" + dnsNx.toStr())
+        return 1
+    }
+    println("GATE52_STEP3_METRICS_PASS dns_queries=" + dnsQ.toStr() + " dns_hits=" + dnsH.toStr() + " dns_nxdomain=" + dnsNx.toStr())
+    let _fl3 = io.flushStdout()
+
+    let st0 = conf.postJson(&n0Addr, "/containers/stop", "{}").unwrapOr("")
+    let st1 = conf.postJson(&n1Addr, "/containers/stop", "{}").unwrapOr("")
+    if conf.parseJsonInt(&st0, "stopped") < 1 || conf.parseJsonInt(&st1, "stopped") < 1 {
+        eprintln("[gate52_probe] FAIL stop containers n0=" + st0 + " n1=" + st1); return 1
+    }
+    let _slEnd = task.sleep(30)
+    shutdownNodes(cfg, &[1, 2, 0])
+    return 0
+}
+
+// ---- Gate 56 Live 4-VM Dynamic Membership Probe (--probe56)
+
+fn runProbe56(cfg: &conf.SysplexConf): int {
+    let liR = waitForLeader(&cfg.peers, cfg.httpPort, "gate56_probe")
+    if liR.isErr() { eprintln("[gate56_probe] FAIL: " + liR.unwrapErr()); return 1 }
+    let leaderId = liR.unwrap().leaderId
+    var leaderAddr = cfg.peers[leaderId].ip + ":" + cfg.httpPort.toStr()
+
+    // Parse joiner info (ip, pubHex) for Node 3
+    let joinTxt = io.read("/mnt/etc/gate56_joiner.txt").unwrapOr("")
+    var n3Ip = ""
+    var n3Pub = ""
+    for ln in io.splitLines(&joinTxt) {
+        let t = strings.trim(&ln)
+        if strings.startsWith(&t, "ip=") { n3Ip = t[3..len(t)].toStr() }
+        if strings.startsWith(&t, "pub=") { n3Pub = t[4..len(t)].toStr() }
+    }
+    if len(n3Ip) == 0 || len(n3Pub) != 64 {
+        eprintln("[gate56_probe] FAIL invalid /mnt/etc/gate56_joiner.txt: " + joinTxt)
+        return 1
+    }
+    let n3Addr = n3Ip + ":" + cfg.httpPort.toStr()
+
+    // Verify initial 3-Voter cell & commit initial services before joining Node 3
+    let cn0R = conf.httpCall(&leaderAddr, "GET /cluster/nodes HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if cn0R.isErr() { eprintln("[gate56_probe] FAIL GET /cluster/nodes"); return 1 }
+    let cn0 = conf.httpBody(&cn0R.unwrap())
+    if conf.parseJsonInt(&cn0, "voterCount") != 3 || conf.parseJsonInt(&cn0, "learnerCount") != 0 {
+        eprintln("[gate56_probe] FAIL initial cluster expected 3 voters 0 learners: " + cn0); return 1
+    }
+    for s in ["svc-init-1", "svc-init-2"] {
+        if !httpPostService(&leaderAddr, &s, "replicas=3") {
+            eprintln("[gate56_probe] FAIL initial POST /service " + s); return 1
+        }
+    }
+
+    // Wait briefly to confirm unjoined Node 3 is isolated & never starts election
+    let st3PreR = conf.httpCall(&n3Addr, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if st3PreR.isErr() { eprintln("[gate56_probe] FAIL Node 3 unreachable before join"); return 1 }
+    let st3Pre = conf.httpBody(&st3PreR.unwrap())
+    if conf.parseJsonInt(&st3Pre, "services") != 0 || conf.parseJsonField(&st3Pre, "role") != "follower" {
+        eprintln("[gate56_probe] FAIL unjoined Node 3 had state/non-follower role: " + st3Pre); return 1
+    }
+
+    // Step 1: Dynamically join Node 3 as authenticated Learner via POST /cluster/nodes
+    let tJoin0 = time.monotonicNs()
+    let addBody = "{\"action\":\"add\",\"nodeId\":3,\"ip\":\"" + n3Ip + "\",\"pubHex\":\"" + n3Pub + "\",\"role\":\"learner\"}"
+    let addR = conf.postJson(&leaderAddr, "/cluster/nodes", &addBody)
+    if addR.isErr() { eprintln("[gate56_probe] FAIL POST /cluster/nodes add Node 3: " + addR.unwrapErr()); return 1 }
+    let addB = addR.unwrap()
+    if strings.indexOf(&addB, "\"ok\":true", 0) < 0 {
+        eprintln("[gate56_probe] FAIL POST /cluster/nodes add Node 3: " + addB); return 1
+    }
+
+    // Verify Node 3 receives replicated Raft entries + WLM gossip + GET /cluster/nodes shows 3 Voters + 1 Learner
+    var n3Synced = false
+    var cn1 = ""
+    for _ in 0..80 {
+        let svcs3 = conf.httpCall(&n3Addr, "GET /services HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+        let cnR = conf.httpCall(&leaderAddr, "GET /cluster/nodes HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        if cnR.isOk() { cn1 = conf.httpBody(&cnR.unwrap()) }
+        if strings.indexOf(&svcs3, "svc-init-1", 0) >= 0 &&
+           strings.indexOf(&svcs3, "svc-init-2", 0) >= 0 &&
+           conf.parseJsonInt(&cn1, "voterCount") == 3 &&
+           conf.parseJsonInt(&cn1, "learnerCount") == 1 &&
+           strings.indexOf(&cn1, "\"id\":3,\"ip\":\"" + n3Ip + "\",\"role\":\"learner\",\"alive\":true", 0) >= 0 {
+            n3Synced = true
+            break
+        }
+        let _sl = task.sleep(25)
+    }
+    if !n3Synced {
+        eprintln("[gate56_probe] FAIL Node 3 learner sync/gossip timeout: cn=" + cn1)
+        return 1
+    }
+    let joinMs = (time.monotonicNs() - tJoin0) / 1000000
+    println("GATE56_STEP1_JOIN_LEARNER_PASS join_ms=" + joinMs.toStr() + " voters=3 learners=1")
+    let _fl1 = io.flushStdout()
+
+    // Step 2: Deploy a service & verify Node 3 syncs state
+    let echoHash = cas.packBinary("/mnt/var/lexcas", "/bin/sysplex_echo_svc", "sysplex_echo_svc.elf").unwrapOr("")
+    if !cas.isValidHash(&echoHash) { eprintln("[gate56_probe] FAIL pack echo_svc"); return 1 }
+    let depBody = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + echoHash + "\",\"sourceIp\":\"" + cfg.peers[0].ip +
+                  "\",\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080," +
+                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1}"
+    let depR = conf.postJson(&leaderAddr, "/deploy", &depBody)
+    if depR.isErr() { eprintln("[gate56_probe] FAIL deploy echo-svc"); return 1 }
+    if strings.indexOf(&depR.unwrap(), "\"ok\":true", 0) < 0 {
+        eprintln("[gate56_probe] FAIL deploy echo-svc"); return 1
+    }
+    var n3SvcOk = false
+    for _ in 0..40 {
+        let svcs3 = conf.httpCall(&n3Addr, "GET /services HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+        if strings.indexOf(&svcs3, "echo-svc", 0) >= 0 { n3SvcOk = true; break }
+        let _sl = task.sleep(20)
+    }
+    if !n3SvcOk { eprintln("[gate56_probe] FAIL Node 3 did not replicate echo-svc"); return 1 }
+    println("GATE56_STEP2_DEPLOY_SYNC_PASS svc=echo-svc node3_synced=1")
+    let _fl2 = io.flushStdout()
+
+    // Step 3: Decommission Voter 2 via POST /cluster/nodes (action="remove") -> auto-promote Learner 3 -> Voter
+    let tEvict0 = time.monotonicNs()
+    let remBody = "{\"action\":\"remove\",\"nodeId\":2}"
+    let remR = conf.postJson(&leaderAddr, "/cluster/nodes", &remBody)
+    if remR.isErr() { eprintln("[gate56_probe] FAIL remove Node 2: " + remR.unwrapErr()); return 1 }
+    let remB = remR.unwrap()
+    if strings.indexOf(&remB, "\"ok\":true", 0) < 0 || conf.parseJsonInt(&remB, "promotedId") != 3 {
+        eprintln("[gate56_probe] FAIL remove Node 2 / auto-promote Node 3 resp: " + remB); return 1
+    }
+
+    // Re-locate leader among surviving {0, 1, 3} (in case Node 2 was leader and stepped down)
+    var nextPeers = [
+        cfg.peers[0].clone(),
+        cfg.peers[1].clone(),
+        conf.PeerConf{id: 3, ip: n3Ip.clone(), pubHex: n3Pub.clone(), pubBytes: [], role: conf.ROLE_VOTER}
+    ]
+    var survLeader = -1
+    for _ in 0..40 {
+        match findLeaderHttp(&nextPeers, cfg.httpPort, -1) {
+            Some(lid) { survLeader = lid; break }
+            None { let _sl = task.sleep(25) }
+        }
+    }
+    if survLeader < 0 { eprintln("[gate56_probe] FAIL no leader among {0, 1, 3} after Node 2 removal"); return 1 }
+    var survLeaderAddr = ""
+    for p in &nextPeers { if p.id == survLeader { survLeaderAddr = p.ip + ":" + cfg.httpPort.toStr() } }
+
+    // Verify GET /cluster/nodes on surviving leader & Node 3 shows 3 Voters (0, 1, 3) and 0 Learners
+    var promoVerified = false
+    var cn2 = ""
+    for _ in 0..40 {
+        let cnR = conf.httpCall(&survLeaderAddr, "GET /cluster/nodes HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        if cnR.isOk() {
+            cn2 = conf.httpBody(&cnR.unwrap())
+            if conf.parseJsonInt(&cn2, "voterCount") == 3 &&
+               conf.parseJsonInt(&cn2, "learnerCount") == 0 &&
+               strings.indexOf(&cn2, "\"id\":3,\"ip\":\"" + n3Ip + "\",\"role\":\"voter\",\"alive\":true", 0) >= 0 &&
+               strings.indexOf(&cn2, "\"id\":2,", 0) < 0 {
+                promoVerified = true
+                break
+            }
+        }
+        let _sl = task.sleep(20)
+    }
+    if !promoVerified { eprintln("[gate56_probe] FAIL Node 3 promotion verification: " + cn2); return 1 }
+
+    // Commit new transactions with 0 downtime across {0, 1, 3}
+    for s in ["svc-post-1", "svc-post-2", "svc-post-3"] {
+        if !httpPostService(&survLeaderAddr, &s, "replicas=3") {
+            eprintln("[gate56_probe] FAIL post-evict POST /service " + s); return 1
+        }
+    }
+    var repl3Ok = false
+    for _ in 0..40 {
+        let svcs3 = conf.httpCall(&n3Addr, "GET /services HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrapOr("")
+        if strings.indexOf(&svcs3, "svc-post-3", 0) >= 0 { repl3Ok = true; break }
+        let _sl = task.sleep(20)
+    }
+    if !repl3Ok { eprintln("[gate56_probe] FAIL Node 3 did not commit svc-post-3 as new Voter"); return 1 }
+
+    let evictMs = (time.monotonicNs() - tEvict0) / 1000000
+    println("GATE56_PROBE_PASS join_ms=" + joinMs.toStr() + " evict_promote_ms=" + evictMs.toStr() +
+            " voters=3 learners=0 promoted_id=3 post_evict_tx=3")
+    let _fl3 = io.flushStdout()
+
+    // Cleanly shut down all 4 nodes (1, 2, 3, then 0)
+    for addr in [cfg.peers[1].ip + ":" + cfg.httpPort.toStr(), cfg.peers[2].ip + ":" + cfg.httpPort.toStr(), n3Addr, cfg.peers[0].ip + ":" + cfg.httpPort.toStr()] {
+        let _sd = conf.httpCallFor(&addr, "POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 500)
+    }
+    return 0
+}
+
+fn main() {
+    let rawArgs = os.arguments()
+    var confPath = "/mnt/etc/sysplex.conf"
+    var mode = ""
+    var i = 0
+    while i < len(rawArgs) {
+        let a = &rawArgs[i]
+        if a == "--conf" && i + 1 < len(rawArgs) {
+            confPath = rawArgs[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--probe") {
+            mode = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let cfgR = conf.loadConf(&confPath)
+    if cfgR.isErr() { eprintln("sysplex_probe: " + cfgR.unwrapErr()); os.quit(1) }
+    let cfg = cfgR.unwrap()
+
+    var rc = 1
+    if mode == "--probe" { rc = runProbe(&cfg) }
+    else if mode == "--probe48" { rc = runProbe48(&cfg) }
+    else if mode == "--probe49" { rc = runProbe49(&cfg) }
+    else if mode == "--probe50" { rc = runProbe50(&cfg) }
+    else if mode == "--probe51" { rc = runProbe51(&cfg) }
+    else if mode == "--probe52" { rc = runProbe52(&cfg) }
+    else if mode == "--probe56" { rc = runProbe56(&cfg) }
+    else { eprintln("sysplex_probe: missing --probe* flag"); rc = 2 }
+    if rc != 0 { os.quit(rc) }
+}

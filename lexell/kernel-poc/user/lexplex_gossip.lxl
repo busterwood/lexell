@@ -1,0 +1,156 @@
+// lexplex_gossip.lxl -- 10 ms UDP :9441 WLM gossip (busyTicks, SLA headroom, node liveness across 3..16 nodes)
+
+import "task"
+import "udp"
+import "io"
+import "binary"
+import "time"
+import "./lexplex_conf" as conf
+import "./lexdb_repl_net" as raft
+
+pub type PeerGossip = value record {
+    pub known: bool
+    pub alive: bool
+    pub role: int
+    pub nodeRole: byte
+    pub term: u64
+    pub leaderId: int
+    pub commitIdx: u64
+    pub busyTicks: u64
+    pub idleWakeups: u64
+    pub wlmSlaDepth: int
+    pub freeDmaSlots: int
+    pub uptimeMs: u64
+    pub lastSeenMs: int
+}
+
+pub type GossipState = record {
+    pub gossipCount: int
+    pub peers: []PeerGossip
+    pub myRole: int
+    pub myTerm: u64
+    pub myLeaderId: int
+    pub myCommitIdx: u64
+    pub myRemoved: bool
+    pub stop: bool
+}
+
+pub type GossipArg = record {
+    pub nodeId: int
+    pub gossipPort: int
+    pub bcastIp: str
+    pub gossip: task.Shared[GossipState]
+    pub stopFlag: task.Shared[conf.StopBox]
+}
+
+pub fn emptyPeerGossip(known: bool, nodeRole: byte): PeerGossip {
+    return PeerGossip{
+        known: known, alive: false, role: 0, nodeRole: nodeRole, term: 0, leaderId: -1, commitIdx: 0,
+        busyTicks: 0, idleWakeups: 0, wlmSlaDepth: 0, freeDmaSlots: 0, uptimeMs: 0, lastSeenMs: 0
+    }
+}
+
+pub fn initGossipState(cfg: &conf.SysplexConf): GossipState {
+    var pgList: []PeerGossip = []
+    for _ in 0..raft.MAX_CLUSTER_NODES {
+        append(mut &pgList, emptyPeerGossip(false, conf.ROLE_VOTER))
+    }
+    for p in &cfg.peers {
+        if p.id >= 0 && p.id < len(pgList) {
+            pgList[p.id] = emptyPeerGossip(true, p.role)
+        }
+    }
+    return GossipState{
+        gossipCount: 0, peers: pgList, myRole: 0, myTerm: 0, myLeaderId: -1, myCommitIdx: 0,
+        myRemoved: false, stop: false
+    }
+}
+
+pub fn gossipTask(arg: GossipArg): int {
+    let GossipArg{nodeId: nodeId, gossipPort: port, bcastIp: bcastIp, gossip: gossip, stopFlag: stopFlag} = move(arg)
+    let sockR = udp.bind(&("0.0.0.0:" + port.toStr()))
+    if sockR.isErr() {
+        eprintln("[lexplex] udp.bind :" + port.toStr() + " failed: " + sockR.unwrapErr().toStr())
+        return 1
+    }
+    let sock = sockR.unwrap()
+    let bcastOpt = udp.parseAddr(&(bcastIp + ":" + port.toStr()))
+    if bcastOpt.isNone() { return 1 }
+    let bcastAddr = bcastOpt.unwrap()
+    var pkt = array(64, byte(0))
+    var rbuf = array(128, byte(0))
+    while !conf.isStopping(&stopFlag) {
+        while true {
+            match sock.tryRecv(mut &rbuf) {
+                Ok(opt) {
+                    match opt {
+                        Some(dg) {
+                            if dg.n == 64 && binary.readU32LE(&rbuf, 0) == 0x574c4d31 {
+                                let sid = binary.readI32LE(&rbuf, 4)
+                                if sid >= 0 && sid < raft.MAX_CLUSTER_NODES {
+                                    let role = binary.readI32LE(&rbuf, 8)
+                                    let term = binary.readU64LE(&rbuf, 12)
+                                    let lid = binary.readI32LE(&rbuf, 20)
+                                    let cidx = binary.readU64LE(&rbuf, 24)
+                                    let bt = binary.readU64LE(&rbuf, 32)
+                                    let iw = binary.readU64LE(&rbuf, 40)
+                                    let sla = binary.readI32LE(&rbuf, 48)
+                                    let dma = binary.readI32LE(&rbuf, 52)
+                                    let up = binary.readU64LE(&rbuf, 56)
+                                    let now = time.monotonicNs() / 1000000
+                                    gossip.with(fn(g: mut &GossipState) {
+                                        if sid < len(g.peers) && g.peers[sid].known {
+                                            let nRole = g.peers[sid].nodeRole
+                                            g.gossipCount += 1
+                                            g.peers[sid] = PeerGossip{
+                                                known: true, alive: true, role: role, nodeRole: nRole,
+                                                term: term, leaderId: lid, commitIdx: cidx,
+                                                busyTicks: bt, idleWakeups: iw, wlmSlaDepth: sla, freeDmaSlots: dma,
+                                                uptimeMs: up, lastSeenMs: now
+                                            }
+                                        }
+                                    })
+                                }
+                            }
+                        }
+                        None { break }
+                    }
+                }
+                Err(_) { break }
+            }
+        }
+        let lk = io.read("/proc/lexkernel").unwrapOr("")
+        let busyT = conf.parseProcU64(&lk, "busy_ticks=")
+        let wakeI = conf.parseProcU64(&lk, "idle_wakeups=")
+        let upMs = conf.parseProcU64(&lk, "ticks=")
+        var myR = 0; var myT: u64 = 0; var myL = -1; var myC: u64 = 0; var removed = false
+        gossip.with(fn(g: mut &GossipState) {
+            myR = g.myRole; myT = g.myTerm; myL = g.myLeaderId; myC = g.myCommitIdx; removed = g.myRemoved
+            if !removed && nodeId >= 0 && nodeId < len(g.peers) && g.peers[nodeId].known {
+                let myNRole = g.peers[nodeId].nodeRole
+                g.peers[nodeId] = PeerGossip{
+                    known: true, alive: true, role: myR, nodeRole: myNRole,
+                    term: myT, leaderId: myL, commitIdx: myC,
+                    busyTicks: busyT, idleWakeups: wakeI, wlmSlaDepth: 0, freeDmaSlots: 24,
+                    uptimeMs: upMs, lastSeenMs: time.monotonicNs() / 1000000
+                }
+            }
+        })
+        if !removed {
+            binary.setU32LE(mut &pkt, 0, 0x574c4d31)
+            binary.setU32LE(mut &pkt, 4, nodeId)
+            binary.setU32LE(mut &pkt, 8, myR)
+            binary.setU64LE(mut &pkt, 12, int(myT))
+            binary.setU32LE(mut &pkt, 20, myL)
+            binary.setU64LE(mut &pkt, 24, int(myC))
+            binary.setU64LE(mut &pkt, 32, int(busyT))
+            binary.setU64LE(mut &pkt, 40, int(wakeI))
+            binary.setU32LE(mut &pkt, 48, 0)
+            binary.setU32LE(mut &pkt, 52, 24)
+            binary.setU64LE(mut &pkt, 56, int(upMs))
+            let _sr = sock.trySend(&pkt, &bcastAddr)
+        }
+        let _sl = task.sleep(10)
+    }
+    return 0
+}

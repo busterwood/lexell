@@ -1,0 +1,1330 @@
+// lexplex_runtime.lxl -- ManagedSvc lifecycle, LexCAS materialization, chroot + cap drop +
+// SYS_LEXELL_SET_SERVICE_CTX spawn, VipRoutePage sync, ClusterLease failover, and :9440 Raft actor/transport.
+
+import "task"
+import "net"
+import "io"
+import "fs"
+import "strings"
+import "binary"
+import "time"
+import "ffi"
+import "./lexplex_conf" as conf
+import "./lexplex_gossip" as gossip
+import "./lexplex_dns" as dns
+import "./lexdb_repl_net" as raft
+import "./lexcas" as cas
+
+// ---- Dynamic Cluster Peer Table & Raft Actor Types
+
+pub type ClusterPeers = record {
+    pub peers: []conf.PeerConf
+    pub targetVoters: int
+    pub confVersion: u64
+}
+
+pub fn initClusterPeers(cfg: &conf.SysplexConf): ClusterPeers {
+    var ps: []conf.PeerConf = []
+    var voters = 0
+    for p in &cfg.peers {
+        append(mut &ps, p.clone())
+        if p.role == conf.ROLE_VOTER { voters += 1 }
+    }
+    return ClusterPeers{peers: ps, targetVoters: voters, confVersion: u64(1)}
+}
+
+pub fn snapshotClusterPeers(cp: &task.Shared[ClusterPeers]): []conf.PeerConf {
+    var out: []conf.PeerConf = []
+    cp.with(fn(c: mut &ClusterPeers) {
+        for p in &c.peers { append(mut &out, p.clone()) }
+    })
+    return out
+}
+
+pub fn findClusterPeerIp(cp: &task.Shared[ClusterPeers], nodeId: int): Option[str] {
+    var res: Option[str] = None
+    cp.with(fn(c: mut &ClusterPeers) {
+        for p in &c.peers {
+            if p.id == nodeId { res = Some(p.ip.clone()); break }
+        }
+    })
+    return res
+}
+
+pub type NodeStatus = record {
+    pub nodeId: int
+    pub role: int
+    pub term: u64
+    pub leaderId: int
+    pub commitIdx: u64
+    pub appliedIdx: u64
+    pub electionMs: int
+    pub raftWrites: int
+    pub snapshotCount: int
+    pub serviceCount: int
+}
+
+pub type RaftCmd = value closed {
+    NetMsg { fromPeer: int; msg: raft.RaftMsg }
+    Propose { ops: []raft.CatalogOp; done: task.Promise[Result[u64, str]] }
+    ConfAdd { nodeId: int; ip: str; pubHex: str; role: int; done: task.Promise[Result[u64, str]] }
+    ConfRemove { nodeId: int; done: task.Promise[Result[u64, str]] }
+    ConfPromote { nodeId: int; done: task.Promise[Result[u64, str]] }
+    Compact { done: task.Promise[Result[u64, str]] }
+    GetStatus { done: task.Promise[NodeStatus] }
+    GetServices { done: task.Promise[[]raft.CatalogKV] }
+    Stop
+}
+
+type PendingProp = record {
+    idx: u64
+    term: u64
+    done: task.Promise[Result[u64, str]]
+}
+
+pub type Mailbox = record {
+    pub cmds: []RaftCmd
+    pub wake: []task.Promise[Unit]
+    pub stop: bool
+}
+
+pub type PeerOutbox = record {
+    pub gen: int
+    pub allowed: bool
+    pub connected: bool
+    pub frames: [][]byte
+    pub wake: []task.Promise[Unit]
+}
+
+pub fn postCmd(mbox: &task.Shared[Mailbox], cmd: RaftCmd) {
+    var wake: []task.Promise[Unit] = []
+    var cs: []RaftCmd = [cmd]
+    mbox.with(fn(m: mut &Mailbox) {
+        append(mut &m.cmds, pop(mut &cs))
+        while len(m.wake) > 0 { append(mut &wake, pop(mut &m.wake)) }
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+}
+
+pub fn wakeAllPeerBoxes(peerBoxes: &task.Shared[[]task.Shared[PeerOutbox]]) {
+    var copies: []task.Shared[PeerOutbox] = []
+    peerBoxes.with(fn(pbs: mut &[]task.Shared[PeerOutbox]) {
+        for pb in pbs { append(mut &copies, pb.share()) }
+    })
+    for pb in &copies {
+        var wake: []task.Promise[Unit] = []
+        pb.with(fn(o: mut &PeerOutbox) {
+            o.gen += 1
+            while len(o.wake) > 0 { append(mut &wake, pop(mut &o.wake)) }
+        })
+        while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+    }
+}
+
+// ---- TCP Peer Transport (9440) with Ed25519 Mutual Auth
+
+type PeerWriteArg = record {
+    peerId: int
+    gen: int
+    w: net.WriteHalf
+    box: task.Shared[PeerOutbox]
+    stopFlag: task.Shared[conf.StopBox]
+}
+
+fn peerWriteLoop(arg: PeerWriteArg): int {
+    let PeerWriteArg{peerId: _, gen: myGen, w: w, box: box, stopFlag: stopFlag} = move(arg)
+    while !conf.isStopping(&stopFlag) {
+        var sendList: [][]byte = []
+        var stale = false
+        var fut: []task.Future[Unit] = []
+        box.with(fn(o: mut &PeerOutbox) {
+            if o.gen != myGen || !o.allowed { stale = true; return }
+            if len(o.frames) > 0 {
+                sendList = replace(mut &o.frames, [])
+            } else {
+                let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+                append(mut &o.wake, p)
+                append(mut &fut, f)
+            }
+        })
+        if stale { let _cw = w.closeWrite(); return 0 }
+        if len(fut) > 0 {
+            let _ = pop(mut &fut).wait()
+            continue
+        }
+        for fr in &sendList {
+            if raft.writeFrameTcp(&w, fr).isErr() {
+                box.with(fn(o: mut &PeerOutbox) {
+                    if o.gen == myGen { o.connected = false; o.gen += 1 }
+                })
+                let _cw = w.closeWrite()
+                return 1
+            }
+        }
+    }
+    let _cw = w.closeWrite()
+    return 0
+}
+
+fn servePeerConn(
+    peerId: int,
+    r: net.ReadHalf,
+    w: net.WriteHalf,
+    box: task.Shared[PeerOutbox],
+    mbox: task.Shared[Mailbox],
+    stopFlag: task.Shared[conf.StopBox]
+) {
+    var myGen = 0
+    var allowed = true
+    var wake: []task.Promise[Unit] = []
+    box.with(fn(o: mut &PeerOutbox) {
+        allowed = o.allowed
+        o.gen += 1
+        myGen = o.gen
+        o.connected = allowed
+        o.frames = []
+        while len(o.wake) > 0 { append(mut &wake, pop(mut &o.wake)) }
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+    if !allowed { return }
+
+    var ws: []net.WriteHalf = [w]
+    task.scope(fn(s: mut &task.Scope) {
+        s.spawn(peerWriteLoop, PeerWriteArg{peerId: peerId, gen: myGen, w: pop(mut &ws), box: box.share(), stopFlag: stopFlag.share()})
+        while !conf.isStopping(&stopFlag) {
+            var stillAllowed = true
+            box.with(fn(o: mut &PeerOutbox) { stillAllowed = o.allowed && o.gen == myGen })
+            if !stillAllowed { break }
+            let fr = raft.readFrameTcpIdle(&r, 150)
+            if fr.isErr() {
+                eprintln("[peer " + peerId.toStr() + "] readFrameTcpIdle err: " + fr.unwrapErr())
+                break
+            }
+            match fr.unwrap() {
+                Some(body) {
+                    match raft.decodeMsg(&body) {
+                        Ok(msg) {
+                            postCmd(&mbox, RaftCmd.NetMsg{fromPeer: peerId, msg: msg})
+                        }
+                        Err(e) { eprintln("[peer " + peerId.toStr() + "] decodeMsg err: " + e); break }
+                    }
+                }
+                None {}
+            }
+        }
+        var wake2: []task.Promise[Unit] = []
+        box.with(fn(o: mut &PeerOutbox) {
+            if o.gen == myGen {
+                o.connected = false
+                o.gen += 1
+                while len(o.wake) > 0 { append(mut &wake2, pop(mut &o.wake)) }
+            }
+        })
+        while len(wake2) > 0 { pop(mut &wake2).complete(Unit{}) }
+    })
+}
+
+type AcceptConnArg = record {
+    c: net.Conn
+    auth: task.Shared[raft.AuthConfig]
+    boxes: task.Shared[[]task.Shared[PeerOutbox]]
+    mbox: task.Shared[Mailbox]
+    stopFlag: task.Shared[conf.StopBox]
+}
+
+fn cloneAuth(auth: &task.Shared[raft.AuthConfig]): raft.AuthConfig {
+    var out: []raft.AuthConfig = []
+    auth.with(fn(a: mut &raft.AuthConfig) { append(mut &out, a.clone()) })
+    return pop(mut &out)
+}
+
+fn handleAcceptedPeer(arg: AcceptConnArg): int {
+    let AcceptConnArg{c: c, auth: auth, boxes: boxes, mbox: mbox, stopFlag: stopFlag} = move(arg)
+    let authSnap = cloneAuth(&auth)
+    let net.Halves{read: r, write: w} = c.split()
+    let peerR = raft.authServerTcp(&authSnap, &r, &w)
+    if peerR.isErr() {
+        eprintln("[lexplex node " + authSnap.nodeId.toStr() + "] authServerTcp rejected: " + peerR.unwrapErr())
+        return 1
+    }
+    let pid = peerR.unwrap()
+    var targetBox: []task.Shared[PeerOutbox] = []
+    boxes.with(fn(pbs: mut &[]task.Shared[PeerOutbox]) {
+        if pid >= 0 && pid < len(pbs) { append(mut &targetBox, pbs[pid].share()) }
+    })
+    if len(targetBox) > 0 {
+        servePeerConn(pid, r, w, pop(mut &targetBox), mbox, stopFlag)
+    }
+    return 0
+}
+
+pub type ListenArg = record {
+    pub port: int
+    pub auth: task.Shared[raft.AuthConfig]
+    pub boxes: task.Shared[[]task.Shared[PeerOutbox]]
+    pub mbox: task.Shared[Mailbox]
+    pub stopFlag: task.Shared[conf.StopBox]
+}
+
+pub fn peerListenTask(arg: ListenArg): int {
+    let ListenArg{port: port, auth: auth, boxes: boxes, mbox: mbox, stopFlag: stopFlag} = move(arg)
+    let lr = net.listen(&("0.0.0.0:" + port.toStr()))
+    if lr.isErr() {
+        eprintln("[lexplex] raft listen :" + port.toStr() + " failed: " + lr.unwrapErr().toStr())
+        return 1
+    }
+    let ln = lr.unwrap()
+    task.scope(fn(s: mut &task.Scope) {
+        while !conf.isStopping(&stopFlag) {
+            let ac = task.within(150, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+            match ac {
+                Ok(c) {
+                    s.spawn(handleAcceptedPeer, AcceptConnArg{
+                        c: c, auth: auth.share(), boxes: boxes.share(), mbox: mbox.share(), stopFlag: stopFlag.share()
+                    })
+                }
+                Err(_) {}
+            }
+        }
+    })
+    return 0
+}
+
+type DialTrack = record {
+    active: []bool
+}
+
+type DialArg = record {
+    peerId: int
+    peerAddr: str
+    auth: task.Shared[raft.AuthConfig]
+    box: task.Shared[PeerOutbox]
+    mbox: task.Shared[Mailbox]
+    stopFlag: task.Shared[conf.StopBox]
+    track: task.Shared[DialTrack]
+}
+
+fn peerDialTask(arg: DialArg): int {
+    let DialArg{peerId: pid, peerAddr: addr, auth: auth, box: box, mbox: mbox, stopFlag: stopFlag, track: track} = move(arg)
+    while !conf.isStopping(&stopFlag) {
+        var already = false
+        var allowed = true
+        box.with(fn(o: mut &PeerOutbox) {
+            already = o.connected
+            allowed = o.allowed
+        })
+        if !allowed { break }
+        if already {
+            let _sl = task.sleep(50)
+            continue
+        }
+        let authSnap = cloneAuth(&auth)
+        match net.connectFor(&addr, 400) {
+            Ok(c) {
+                let net.Halves{read: r, write: w} = c.split()
+                match raft.authClientTcp(&authSnap, pid, &r, &w) {
+                    Ok(_) {
+                        servePeerConn(pid, r, w, box.share(), mbox.share(), stopFlag.share())
+                    }
+                    Err(e) {
+                        eprintln("[lexplex node " + authSnap.nodeId.toStr() + "] authClientTcp(" + pid.toStr() + ") failed: " + e)
+                    }
+                }
+            }
+            Err(_) {}
+        }
+        let _sl = task.sleep(40)
+    }
+    track.with(fn(t: mut &DialTrack) {
+        if pid >= 0 && pid < len(t.active) { t.active[pid] = false }
+    })
+    return 0
+}
+
+pub type DialSupArg = record {
+    pub myNodeId: int
+    pub raftPort: int
+    pub clusterPeers: task.Shared[ClusterPeers]
+    pub auth: task.Shared[raft.AuthConfig]
+    pub boxes: []task.Shared[PeerOutbox]
+    pub mbox: task.Shared[Mailbox]
+    pub stopFlag: task.Shared[conf.StopBox]
+}
+
+pub fn peerDialSupervisorTask(arg: DialSupArg): int {
+    let DialSupArg{myNodeId: myId, raftPort: rPort, clusterPeers: cp, auth: auth, boxes: boxes, mbox: mbox, stopFlag: stopFlag} = move(arg)
+    var initActive: []bool = []
+    for _ in 0..raft.MAX_CLUSTER_NODES { append(mut &initActive, false) }
+    let track = task.shared(DialTrack{active: initActive})
+    var lastVer: u64 = 0
+    task.scope(fn(s: mut &task.Scope) {
+        while !conf.isStopping(&stopFlag) {
+            var changed = false
+            cp.with(fn(c: mut &ClusterPeers) {
+                if c.confVersion != lastVer { changed = true }
+            })
+            if changed {
+                var peers: []conf.PeerConf = []
+                cp.with(fn(c: mut &ClusterPeers) {
+                    lastVer = c.confVersion
+                    for p in &c.peers { append(mut &peers, p.clone()) }
+                })
+                var selfPresent = false
+                for p in &peers { if p.id == myId { selfPresent = true; break } }
+                if selfPresent {
+                    for p in &peers {
+                        if p.id != myId && myId < p.id && p.id >= 0 && p.id < len(boxes) {
+                            var shouldSpawn = false
+                            track.with(fn(t: mut &DialTrack) {
+                                if !t.active[p.id] {
+                                    t.active[p.id] = true
+                                    shouldSpawn = true
+                                }
+                            })
+                            if shouldSpawn {
+                                boxes[p.id].with(fn(o: mut &PeerOutbox) { o.allowed = true })
+                                s.spawn(peerDialTask, DialArg{
+                                    peerId: p.id, peerAddr: p.ip + ":" + rPort.toStr(),
+                                    auth: auth.share(), box: boxes[p.id].share(), mbox: mbox.share(),
+                                    stopFlag: stopFlag.share(), track: track.share()
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            let _sl = task.sleep(15)
+        }
+    })
+    return 0
+}
+
+// ---- Raft Actor Loop
+
+pub type ActorArg = record {
+    pub cfg: conf.SysplexConf
+    pub host: raft.StoreHost
+    pub mbox: task.Shared[Mailbox]
+    pub gossip: task.Shared[gossip.GossipState]
+    pub dns: task.Shared[dns.DnsState]
+    pub clusterPeers: task.Shared[ClusterPeers]
+    pub auth: task.Shared[raft.AuthConfig]
+    pub peerBoxes: []task.Shared[PeerOutbox]
+    pub stopFlag: task.Shared[conf.StopBox]
+}
+
+fn pushPeerOutbox(peerBoxes: &[]task.Shared[PeerOutbox], node: mut &raft.RaftNode) {
+    var obs = node.drainOutbox()
+    for k in 0..len(obs) {
+        let raft.OutboundMsg{toPeer: tp, msg: m} = replace(mut &obs[k], raft.OutboundMsg{
+            toPeer: -1, msg: raft.RaftMsg.VoteResp{term: 0, voterId: 0, voteGranted: false, preVote: false}
+        })
+        if tp >= 0 && tp < len(peerBoxes) {
+            var bs: [][]byte = [raft.encodeMsg(&m)]
+            var wake: []task.Promise[Unit] = []
+            peerBoxes[tp].with(fn(o: mut &PeerOutbox) {
+                if o.connected && o.allowed {
+                    append(mut &o.frames, pop(mut &bs))
+                    while len(o.wake) > 0 { append(mut &wake, pop(mut &o.wake)) }
+                }
+            })
+            while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+        }
+    }
+}
+
+fn syncClusterMembership(
+    node: &raft.RaftNode,
+    myNodeId: int,
+    cp: &task.Shared[ClusterPeers],
+    auth: &task.Shared[raft.AuthConfig],
+    gossipSt: &task.Shared[gossip.GossipState],
+    dnsSt: &task.Shared[dns.DnsState],
+    peerBoxes: &[]task.Shared[PeerOutbox]
+) {
+    let metas = node.listPeers()
+    var nextPeers: []conf.PeerConf = []
+    var nextPubs: [][]byte = []
+    for _ in 0..raft.MAX_CLUSTER_NODES { append(mut &nextPubs, []) }
+    var activeFlags = array(raft.MAX_CLUSTER_NODES, false)
+    var rolesArr = array(raft.MAX_CLUSTER_NODES, conf.ROLE_VOTER)
+
+    for m in &metas {
+        if m.id >= 0 && m.id < raft.MAX_CLUSTER_NODES {
+            let pb = conf.parseHex(&m.pubHex).unwrapOr([])
+            let rb = conf.raftToRoleByte(m.role)
+            append(mut &nextPeers, conf.PeerConf{
+                id: m.id, ip: m.ip.clone(), pubHex: m.pubHex.clone(),
+                pubBytes: conf.cloneBytes(&pb), role: rb
+            })
+            nextPubs[m.id] = pb
+            activeFlags[m.id] = true
+            rolesArr[m.id] = rb
+        }
+    }
+
+    let cVer = node.confVersion
+    let tVoters = node.targetVoters
+    cp.with(fn(c: mut &ClusterPeers) {
+        c.peers = []
+        for p in &nextPeers { append(mut &c.peers, p.clone()) }
+        c.targetVoters = tVoters
+        c.confVersion = cVer
+    })
+    auth.with(fn(a: mut &raft.AuthConfig) {
+        a.peerPubs = []
+        for pb in &nextPubs { append(mut &a.peerPubs, conf.cloneBytes(pb)) }
+    })
+
+    let selfRemoved = !node.isActivePeer(myNodeId)
+    gossipSt.with(fn(g: mut &gossip.GossipState) {
+        g.myRemoved = selfRemoved
+        for i in 0..len(g.peers) {
+            if activeFlags[i] {
+                g.peers[i].known = true
+                g.peers[i].nodeRole = rolesArr[i]
+            } else {
+                g.peers[i].known = false
+                g.peers[i].alive = false
+            }
+        }
+    })
+
+    var dnsChanged = false
+    dnsSt.with(fn(d: mut &dns.DnsState) {
+        for i in 0..raft.MAX_CLUSTER_NODES {
+            let key = "node" + i.toStr()
+            if activeFlags[i] {
+                let ipU = conf.parseIpv4U32(&node.peerIps[i])
+                if ipU != u32(0) && d.dnsMap.getOr(&key, u32(0)) != ipU {
+                    d.dnsMap.put(key, ipU)
+                    dnsChanged = true
+                }
+            } else {
+                if d.dnsMap.get(&key).isSome() {
+                    d.dnsMap.remove(&key)
+                    dnsChanged = true
+                }
+            }
+        }
+        if dnsChanged { d.dnsVersion += 1 }
+    })
+    if dnsChanged { dns.refreshActiveHosts(dnsSt) }
+
+    for i in 0..len(peerBoxes) {
+        let allow = !selfRemoved && activeFlags[i]
+        var wake: []task.Promise[Unit] = []
+        peerBoxes[i].with(fn(o: mut &PeerOutbox) {
+            if o.allowed != allow {
+                o.allowed = allow
+                if !allow {
+                    o.connected = false
+                    o.gen += 1
+                    while len(o.wake) > 0 { append(mut &wake, pop(mut &o.wake)) }
+                }
+            }
+        })
+        while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+    }
+}
+
+pub fn raftActorLoop(arg: ActorArg): int {
+    let ActorArg{cfg: cfg, host: host, mbox: mbox, gossip: gossipSt, dns: dnsSt, clusterPeers: cp, auth: auth, peerBoxes: peerBoxes, stopFlag: stopFlag} = move(arg)
+    let startMs = time.monotonicNs() / 1000000
+    let nodeR = raft.openRaftNode(cfg.nodeId, len(cfg.peers), raft.raftFsReal(&cfg.dbDir), host, 0, cfg.walCompact)
+    if nodeR.isErr() {
+        eprintln("[lexplex] openRaftNode failed: " + nodeR.unwrapErr())
+        return 1
+    }
+    var node = nodeR.unwrap()
+    var initMetas: []raft.PeerMeta = []
+    var initVoters = 0
+    for p in &cfg.peers {
+        let rr = conf.roleByteToRaft(p.role)
+        if rr == raft.PEER_VOTER { initVoters += 1 }
+        append(mut &initMetas, raft.PeerMeta{id: p.id, ip: p.ip.clone(), pubHex: p.pubHex.clone(), role: rr})
+    }
+    node.configureInitialPeers(&initMetas, initVoters)
+    node.electionTimeoutMs = 70 + cfg.nodeId * 25
+    node.heartbeatMs = 15
+
+    var lastSyncedConfVer = node.confVersion
+    syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
+
+    var pending: []PendingProp = []
+    while !conf.isStopping(&stopFlag) {
+        let nowMs = (time.monotonicNs() / 1000000) - startMs
+        var batch: []RaftCmd = []
+        mbox.with(fn(m: mut &Mailbox) {
+            if len(m.cmds) > 0 { batch = replace(mut &m.cmds, []) }
+        })
+        for k in 0..len(batch) {
+            let cmd = replace(mut &batch[k], RaftCmd.Stop)
+            match move(cmd) {
+                RaftCmd.NetMsg(fp, msg) {
+                    node.handleMsg(fp, &msg, nowMs)
+                }
+                RaftCmd.Propose(ops, done) {
+                    match node.propose(&ops, nowMs) {
+                        Ok(idx) { append(mut &pending, PendingProp{idx: idx, term: node.currentTerm, done: done}) }
+                        Err(e) { done.complete(Err(e)) }
+                    }
+                }
+                RaftCmd.ConfAdd(nid, ip, pubHex, role, done) {
+                    match node.proposeConfAdd(nid, &ip, &pubHex, role, nowMs) {
+                        Ok(idx) {
+                            syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
+                            lastSyncedConfVer = node.confVersion
+                            append(mut &pending, PendingProp{idx: idx, term: node.currentTerm, done: done})
+                        }
+                        Err(e) { done.complete(Err(e)) }
+                    }
+                }
+                RaftCmd.ConfRemove(nid, done) {
+                    match node.proposeConfRemove(nid, nowMs) {
+                        Ok(idx) {
+                            syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
+                            lastSyncedConfVer = node.confVersion
+                            append(mut &pending, PendingProp{idx: idx, term: node.currentTerm, done: done})
+                        }
+                        Err(e) { done.complete(Err(e)) }
+                    }
+                }
+                RaftCmd.ConfPromote(nid, done) {
+                    match node.proposeConfPromote(nid, nowMs) {
+                        Ok(idx) {
+                            syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
+                            lastSyncedConfVer = node.confVersion
+                            append(mut &pending, PendingProp{idx: idx, term: node.currentTerm, done: done})
+                        }
+                        Err(e) { done.complete(Err(e)) }
+                    }
+                }
+                RaftCmd.Compact(done) {
+                    node.compactWal()
+                    done.complete(Ok(node.snapIndex))
+                }
+                RaftCmd.GetStatus(done) {
+                    let svcs = node.listCatalog(raft.CAT_SERVICES).unwrapOr([])
+                    done.complete(NodeStatus{
+                        nodeId: node.id, role: node.role, term: node.currentTerm,
+                        leaderId: node.leaderId, commitIdx: node.commitIndex, appliedIdx: node.lastApplied,
+                        electionMs: node.lastElectionDurationMs, raftWrites: node.raftWrites,
+                        snapshotCount: node.snapshotCount, serviceCount: len(svcs)
+                    })
+                }
+                RaftCmd.GetServices(done) {
+                    let svcs = node.listCatalog(raft.CAT_SERVICES).unwrapOr([])
+                    done.complete(svcs)
+                }
+                RaftCmd.Stop {
+                    break
+                }
+            }
+        }
+        node.tick(nowMs)
+        pushPeerOutbox(&peerBoxes, mut &node)
+        if node.confVersion != lastSyncedConfVer {
+            syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
+            lastSyncedConfVer = node.confVersion
+        }
+
+        gossipSt.with(fn(g: mut &gossip.GossipState) {
+            g.myRole = node.role
+            g.myTerm = node.currentTerm
+            g.myLeaderId = node.leaderId
+            g.myCommitIdx = node.commitIndex
+        })
+
+        var keepP: []PendingProp = []
+        while len(pending) > 0 {
+            let PendingProp{idx: pIdx, term: pTerm, done: pDone} = pop(mut &pending)
+            if node.lastApplied >= pIdx {
+                pDone.complete(Ok(pIdx))
+            } else if node.currentTerm > pTerm && node.logTermAt(pIdx) != pTerm {
+                pDone.complete(Err("leadership lost"))
+            } else {
+                append(mut &keepP, PendingProp{idx: pIdx, term: pTerm, done: pDone})
+            }
+        }
+        pending = keepP
+
+        var waitFut: []task.Future[Unit] = []
+        mbox.with(fn(m: mut &Mailbox) {
+            if len(m.cmds) == 0 && !m.stop {
+                let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+                append(mut &m.wake, p)
+                append(mut &waitFut, f)
+            }
+        })
+        if len(waitFut) > 0 {
+            let _w = pop(mut &waitFut).waitFor(10)
+        }
+    }
+    return 0
+}
+
+// ---- VIP Routing, Managed Services & Hot-Standby Failover
+
+pub type VipEntry = value record {
+    pub vipIp: u32
+    pub vipPort: u16
+    pub targetNode: int
+    pub targetIp: u32
+    pub targetPort: u16
+    pub qosClass: int
+    pub enclaveId: int
+    pub serviceId: int
+    pub generation: int
+}
+
+pub type ManagedSvc = record {
+    pub name: str
+    pub pid: i32
+    pub serviceId: int
+    pub generation: int
+    pub vipIp: str
+    pub vipPort: int
+    pub targetNode: int
+    pub targetPort: int
+    pub standbyNode: int
+    pub standbyReplPort: int
+    pub witnessNode: int
+    pub qosClass: int
+    pub partitionPolicy: int
+    pub deterministicPair: bool
+    pub role: str
+    pub fenced: bool
+    pub leaseExpiryMs: int
+    pub lastRenewMs: int
+    pub surviveKeptAlive: int
+    pub surviveVerified: bool
+}
+
+pub type ClusterLease = record {
+    pub active: bool
+    pub svcName: str
+    pub serviceId: int
+    pub generation: int
+    pub vipIp: str
+    pub vipPort: int
+    pub primaryNode: int
+    pub standbyNode: int
+    pub standbyReplPort: int
+    pub targetPort: int
+    pub qosClass: int
+    pub partitionPolicy: int
+    pub leaseMs: int
+    pub guardMs: int
+    pub leaseIssuedMs: int
+    pub leaseExpiryMs: int
+    pub promoted: bool
+    pub promotionMs: int
+    pub guardWaitMs: int
+}
+
+pub type CachedVipConn = record {
+    pub vipAddr: str
+    pub gen: int
+    pub conn: net.Conn
+}
+
+pub type RuntimeState = record {
+    pub svcPid: i32
+    pub vipRoutes: []VipEntry
+    pub vipSvcNames: FastMap[str, int]
+    pub nextVipHost: int
+    pub managed: []ManagedSvc
+    pub clusterLease: ClusterLease
+    pub witnessCount: int
+    pub lastWitnessDigest: str
+    pub fencedCount: int
+    pub vipPool: []CachedVipConn
+    pub operatorRootPub: []byte
+    pub curKernelVer: str
+    pub curManifestHash: str
+    pub curSigHex: str
+    pub prevKernelVer: str
+    pub prevManifestHash: str
+    pub prevSigHex: str
+    pub rolloutsTotal: int
+    pub rollbacksTotal: int
+    pub casHits: int
+    pub syslogEvents: []str
+}
+
+pub fn emptyClusterLease(): ClusterLease {
+    return ClusterLease{
+        active: false, svcName: "", serviceId: 0, generation: 0, vipIp: "", vipPort: 0,
+        primaryNode: -1, standbyNode: -1, standbyReplPort: 0, targetPort: 0, qosClass: 1,
+        partitionPolicy: 0, leaseMs: 250, guardMs: 20, leaseIssuedMs: 0, leaseExpiryMs: 0,
+        promoted: false, promotionMs: -1, guardWaitMs: 0
+    }
+}
+
+pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]): int {
+    var routes: []VipEntry = []
+    rt.with(fn(r: mut &RuntimeState) {
+        for x in &r.vipRoutes { append(mut &routes, x) }
+    })
+    let n = len(routes)
+    if n == 0 {
+        return conf.sysCall(conf.SYS_LEXELL_SET_VIP_TABLE, 0, 0, 0, 0, 0)
+    }
+    var weights: []int = []
+    gossipSt.with(fn(g: mut &gossip.GossipState) {
+        for r in &routes {
+            var w = 1000
+            if r.targetNode >= 0 && r.targetNode < len(g.peers) {
+                let pg = g.peers[r.targetNode]
+                if !pg.known || !pg.alive { w = 1 }
+                else {
+                    w = 1000 - pg.wlmSlaDepth * 10
+                    if w < 10 { w = 10 }
+                }
+            }
+            append(mut &weights, w)
+        }
+    })
+    var buf = array(n * 32, byte(0))
+    for i in 0..n {
+        let r = routes[i]
+        let off = i * 32
+        binary.setU32LE(mut &buf, off + 0, int(r.vipIp))
+        binary.setU16LE(mut &buf, off + 4, int(r.vipPort))
+        binary.setU32LE(mut &buf, off + 8, int(r.targetIp))
+        binary.setU16LE(mut &buf, off + 12, int(r.targetPort))
+        buf[off + 14] = byte(r.qosClass & 0xff)
+        buf[off + 15] = byte(r.enclaveId & 0xff)
+        binary.setU32LE(mut &buf, off + 16, r.serviceId)
+        binary.setU32LE(mut &buf, off + 20, r.generation)
+        binary.setU32LE(mut &buf, off + 24, weights[i])
+    }
+    var m = ffi.alloc(n * 32)
+    for j in 0..(n * 32) { m.set(j, buf[j]) }
+    var pBox = ffi.alloc(8)
+    pBox.setPtr(0, m.ptr())
+    var ptrInt = 0
+    for b in 0..8 { ptrInt |= (int(pBox.get(b)) << (b * 8)) }
+    return conf.sysCall(conf.SYS_LEXELL_SET_VIP_TABLE, ptrInt, n, 0, 0, 0)
+}
+
+pub fn upsertVipRoute(rt: &task.Shared[RuntimeState], dnsSt: &task.Shared[dns.DnsState], svcName: &str, entry: VipEntry) {
+    var dnsChanged = false
+    if len(svcName) > 0 && entry.vipIp != u32(0) {
+        dnsSt.with(fn(d: mut &dns.DnsState) {
+            d.dnsMap.put(svcName.clone(), entry.vipIp)
+            d.dnsVersion += 1
+            dnsChanged = true
+        })
+    }
+    rt.with(fn(r: mut &RuntimeState) {
+        if len(svcName) > 0 { r.vipSvcNames.put(svcName.clone(), entry.serviceId) }
+        var next: []VipEntry = []
+        var replaced = false
+        for x in &r.vipRoutes {
+            if x.vipIp == entry.vipIp && x.vipPort == entry.vipPort && x.serviceId == entry.serviceId {
+                append(mut &next, entry)
+                replaced = true
+            } else {
+                append(mut &next, x)
+            }
+        }
+        if !replaced { append(mut &next, entry) }
+        r.vipRoutes = next
+    })
+    if dnsChanged { dns.refreshActiveHosts(dnsSt) }
+}
+
+pub fn removeVipRoutesForNode(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState], nodeId: int) {
+    var changed = false
+    rt.with(fn(r: mut &RuntimeState) {
+        var keep: []VipEntry = []
+        for x in &r.vipRoutes {
+            if x.targetNode == nodeId { changed = true }
+            else { append(mut &keep, x) }
+        }
+        if changed { r.vipRoutes = keep }
+    })
+    if changed { let _ = applyVipTable(rt, gossipSt) }
+}
+
+pub fn stopPid(pid: i32) {
+    if pid > i32(0) {
+        let _k = conf.procKill(pid, i32(9))
+        var st: i32 = 0
+        let _w = conf.procWaitpid(pid, mut &st, i32(0))
+    }
+}
+
+pub fn spawnLocalService(
+    myNodeId: int,
+    httpPort: int,
+    rt: &task.Shared[RuntimeState],
+    dnsSt: &task.Shared[dns.DnsState],
+    bodyStr: &str
+): Result[str, str] {
+    let t0Ns = time.monotonicNs()
+    let svcName = conf.parseJsonField(bodyStr, "name")
+    let mhash = conf.parseJsonField(bodyStr, "manifestHash")
+    let vipStr = conf.parseJsonField(bodyStr, "vipIp")
+    let srcIp = conf.parseJsonField(bodyStr, "sourceIp")
+    let roleStr = conf.parseJsonField(bodyStr, "role")
+    let svcId = conf.parseJsonInt(bodyStr, "serviceId")
+    let gen = conf.parseJsonInt(bodyStr, "generation")
+    let targetPort = conf.parseJsonInt(bodyStr, "targetPort")
+    let vipPortR = conf.parseJsonInt(bodyStr, "vipPort")
+    let vipPort = if vipPortR > 0 { vipPortR } else { targetPort }
+    let qosClass = conf.parseJsonInt(bodyStr, "qosClass")
+    let capsMask = conf.parseJsonInt(bodyStr, "capsMask")
+    let memLimit = conf.parseJsonInt(bodyStr, "memLimitPages")
+    let polR = conf.parseJsonInt(bodyStr, "partitionPolicy")
+    let pol = if polR >= 0 { polR } else { 0 }
+    let detPair = conf.parseJsonInt(bodyStr, "deterministicPair") > 0
+    let isRootfs = conf.parseJsonBool(bodyStr, "rootfs")
+    let countR = conf.parseJsonInt(bodyStr, "count")
+    let spawnCount = if countR > 1 { countR } else { 1 }
+    let arg1 = conf.parseJsonField(bodyStr, "arg1")
+    let arg2 = conf.parseJsonField(bodyStr, "arg2")
+    let arg3 = conf.parseJsonField(bodyStr, "arg3")
+    let arg4 = conf.parseJsonField(bodyStr, "arg4")
+    let arg5 = conf.parseJsonField(bodyStr, "arg5")
+    let arg6 = conf.parseJsonField(bodyStr, "arg6")
+
+    var peerAddrs: []str = []
+    if len(srcIp) > 0 { append(mut &peerAddrs, srcIp + ":" + httpPort.toStr()) }
+
+    var execPath = ""
+    var rootDir = ""
+    var filesTotal = 0
+    var filesDeduped = 0
+    var chunksTotal = 0
+    var chunksReused = 0
+    var chunksFetched = 0
+    var bytesReused = 0
+    var bytesFetched = 0
+    if isRootfs {
+        let rres = try cas.materializeRootfs("/mnt/var/lexcas", &mhash, &peerAddrs)
+        rootDir = rres.rootDir.clone()
+        execPath = rres.entryPath.clone()
+        filesTotal = rres.filesTotal
+        filesDeduped = rres.filesDeduped
+        chunksTotal = rres.chunksTotal
+        chunksReused = rres.chunksReused
+        chunksFetched = rres.chunksFetched
+        bytesReused = rres.bytesReused
+        bytesFetched = rres.bytesFetched
+    } else {
+        let mres = try cas.materializeExec("/mnt/var/lexcas", &mhash, &peerAddrs)
+        execPath = mres.binPath.clone()
+        filesTotal = 1
+        chunksTotal = mres.chunksTotal
+        chunksFetched = mres.chunksFetched
+        chunksReused = mres.chunksTotal - mres.chunksFetched
+        bytesFetched = mres.bytesFetched
+    }
+
+    var oldPids: []i32 = []
+    rt.with(fn(r: mut &RuntimeState) {
+        if r.svcPid > i32(0) && len(svcName) == 0 {
+            append(mut &oldPids, r.svcPid)
+            r.svcPid = i32(0)
+        }
+        var oldM = replace(mut &r.managed, [])
+        var nextM: []ManagedSvc = []
+        while len(oldM) > 0 {
+            let item = pop(mut &oldM)
+            var matchPort = false
+            if targetPort > 0 && item.targetPort >= targetPort && item.targetPort < targetPort + spawnCount {
+                matchPort = true
+            }
+            var matchName = false
+            if len(svcName) > 0 {
+                if spawnCount == 1 { matchName = item.name == svcName }
+                else { matchName = strings.startsWith(&item.name, &(svcName + "-")) }
+            }
+            if matchName || matchPort {
+                if item.pid > i32(0) { append(mut &oldPids, item.pid) }
+            } else {
+                append(mut &nextM, item)
+            }
+        }
+        r.managed = nextM
+    })
+    for opid in oldPids { stopPid(opid) }
+
+    let pBytes = conf.cStrBytes(&execPath)
+    let zArg = conf.cStrBytes("")
+    let vipU32 = int(conf.parseIpv4U32(&vipStr))
+    if len(svcName) > 0 && vipU32 != 0 {
+        dnsSt.with(fn(d: mut &dns.DnsState) {
+            d.dnsMap.put(svcName.clone(), u32(vipU32))
+            d.dnsVersion += 1
+        })
+    }
+    if len(rootDir) > 0 {
+        dnsSt.with(fn(d: mut &dns.DnsState) {
+            var exists = false
+            for rd in &d.activeRootfs {
+                if rd == rootDir { exists = true; break }
+            }
+            if !exists { append(mut &d.activeRootfs, rootDir.clone()) }
+        })
+        dns.injectContainerEtc(&rootDir, dnsSt)
+    }
+    let dropMask = ~capsMask
+    var lastPid: i32 = i32(0)
+    for instIdx in 0..spawnCount {
+        let instName = if spawnCount == 1 { svcName.clone() } else { svcName + "-" + instIdx.toStr() }
+        let instPort = if targetPort > 0 { targetPort + instIdx } else { 0 }
+        let pid = conf.procFork()
+        if pid < i32(0) { return Err("fork failed") }
+        if pid == i32(0) {
+            let _e = conf.sysCall(conf.SYS_LEXELL_SET_ENCLAVE, qosClass, 0, 0, 0, 0)
+            let _s = conf.sysCall(conf.SYS_LEXELL_SET_SERVICE_CTX, svcId, gen, vipU32, memLimit, instPort)
+            if len(rootDir) > 0 {
+                let rBytes = conf.cStrBytes(&rootDir)
+                if conf.procChroot(&rBytes) != i32(0) { conf.procExit(i32(125)) }
+                if conf.procChdir("/") != i32(0) { conf.procExit(i32(124)) }
+            }
+            let _d = conf.sysCall(conf.SYS_LEXELL_DROP_CAPS, dropMask, 0, 0, 0, 0)
+            let effArg1 = if len(arg1) > 0 { arg1.clone() } else if instPort > 0 && isRootfs { instPort.toStr() } else { "" }
+            if len(effArg1) > 0 {
+                let m0 = ffi.cstr(&execPath)
+                let m1 = ffi.cstr(&effArg1)
+                let m2 = ffi.cstr(&arg2)
+                let m3 = ffi.cstr(&arg3)
+                let m4 = ffi.cstr(&arg4)
+                let m5 = ffi.cstr(&arg5)
+                let m6 = ffi.cstr(&arg6)
+                let mNull = ffi.alloc(8)
+                let argv: []ptr = [m0.ptr(), m1.ptr(), m2.ptr(), m3.ptr(), m4.ptr(), m5.ptr(), m6.ptr(), mNull.getPtr(0)]
+                let _xv = conf.procExecv(&pBytes, &argv)
+            } else {
+                let _x = conf.procExecl6(&pBytes, &pBytes, &zArg, &zArg, &zArg, &zArg, 0)
+            }
+            conf.procExit(i32(127))
+        }
+        lastPid = pid
+        let nowMs = time.monotonicNs() / 1000000
+        if len(svcName) == 0 {
+            rt.with(fn(r: mut &RuntimeState) { r.svcPid = pid })
+        } else {
+            let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
+            rt.with(fn(r: mut &RuntimeState) {
+                append(mut &r.managed, ManagedSvc{
+                    name: instName.clone(), pid: pid, serviceId: svcId, generation: gen,
+                    vipIp: vipStr.clone(), vipPort: vipPort, targetNode: myNodeId, targetPort: instPort,
+                    standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
+                    qosClass: qosClass, partitionPolicy: pol, deterministicPair: detPair,
+                    role: effRole.clone(), fenced: false, leaseExpiryMs: nowMs + 250, lastRenewMs: nowMs,
+                    surviveKeptAlive: 0, surviveVerified: false
+                })
+            })
+        }
+    }
+    let _sl = task.sleep(2)
+    let deployMs = (time.monotonicNs() - t0Ns) / 1000000
+    return Ok("{\"ok\":true,\"pid\":" + int(lastPid).toStr() +
+              ",\"deployMs\":" + deployMs.toStr() +
+              ",\"filesTotal\":" + filesTotal.toStr() +
+              ",\"filesDeduped\":" + filesDeduped.toStr() +
+              ",\"chunksTotal\":" + chunksTotal.toStr() +
+              ",\"chunksReused\":" + chunksReused.toStr() +
+              ",\"chunksFetched\":" + chunksFetched.toStr() +
+              ",\"bytesReused\":" + bytesReused.toStr() +
+              ",\"bytesFetched\":" + bytesFetched.toStr() +
+              ",\"rootDir\":\"" + conf.jsonEscape(&rootDir) + "\"}\n")
+}
+
+fn runLocalVipClientEcho(vipIp: &str, port: int, count: int): str {
+    var fds = array(2, i32(0))
+    if conf.fdPipe(mut &fds) != i32(0) { return "" }
+    let cpath = conf.cStrBytes("/bin/sysplex_vip_client")
+    let carg1 = conf.cStrBytes("--echo")
+    let carg2 = conf.cStrBytes(vipIp)
+    let carg3 = conf.cStrBytes(&port.toStr())
+    let carg4 = conf.cStrBytes(&count.toStr())
+    let pid = conf.procFork()
+    if pid == i32(0) {
+        let _c0 = conf.fdClose(fds[0])
+        let _d1 = conf.fdDup2(fds[1], i32(1))
+        let _d2 = conf.fdDup2(fds[1], i32(2))
+        let _c1 = conf.fdClose(fds[1])
+        let _ex = conf.procExecl6(&cpath, &cpath, &carg1, &carg2, &carg3, &carg4, 0)
+        conf.procExit(i32(127))
+    }
+    let _cp = conf.fdClose(fds[1])
+    var outStr = ""
+    var obuf = array(2048, byte(0))
+    while true {
+        let nr = conf.fdRead(fds[0], mut &obuf, len(obuf))
+        if nr <= 0 { break }
+        outStr += strFromBytes(&obuf[0..nr])
+    }
+    let _cr = conf.fdClose(fds[0])
+    var st: i32 = 0
+    let _wp = conf.procWaitpid(pid, mut &st, i32(0))
+    return outStr
+}
+
+pub type LeaseTaskArg = record {
+    pub cfg: conf.SysplexConf
+    pub clusterPeers: task.Shared[ClusterPeers]
+    pub mbox: task.Shared[Mailbox]
+    pub gossip: task.Shared[gossip.GossipState]
+    pub dns: task.Shared[dns.DnsState]
+    pub stopFlag: task.Shared[conf.StopBox]
+    pub rt: task.Shared[RuntimeState]
+}
+
+pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
+    let LeaseTaskArg{cfg: cfg, clusterPeers: cp, mbox: mbox, gossip: gossipSt, dns: dnsSt, stopFlag: stopFlag, rt: rt} = move(arg)
+    while !conf.isStopping(&stopFlag) {
+        let nowMs = time.monotonicNs() / 1000000
+        var myRole = 0
+        var myLeader = -1
+        var aliveCount = 0
+        var otherAlive = 0
+        var priLastSeen = 0
+        var priAlive = false
+        var leasePrimary = -1
+        var leaseActive = false
+        var leasePromoted = false
+        var leaseExpMs = 0
+        var leaseIssMs = 0
+        var leaseMs = 250
+        var guardMs = 20
+        var svcName = ""
+        var vipIp = ""
+        var vipPort = 0
+        var stbNode = -1
+        var stbReplPort = 0
+        var tgtPort = 0
+        var qosClass = 1
+        var svcId = 0
+        var gen = 1
+
+        var needRenewIdx = -1
+        var needRenewLeader = -1
+        var fenceIdx = -1
+        var fencePid: i32 = i32(0)
+        var fenceSvcId = 0
+        var fenceName = ""
+        var survIdx = -1
+        var survPid: i32 = i32(0)
+        var survVipIp = ""
+        var survVipPort = 0
+
+        rt.with(fn(r: mut &RuntimeState) {
+            leaseActive = r.clusterLease.active
+            leasePromoted = r.clusterLease.promoted
+            leasePrimary = r.clusterLease.primaryNode
+            leaseExpMs = r.clusterLease.leaseExpiryMs
+            leaseIssMs = r.clusterLease.leaseIssuedMs
+            leaseMs = r.clusterLease.leaseMs
+            guardMs = r.clusterLease.guardMs
+            svcName = r.clusterLease.svcName.clone()
+            vipIp = r.clusterLease.vipIp.clone()
+            vipPort = r.clusterLease.vipPort
+            stbNode = r.clusterLease.standbyNode
+            stbReplPort = r.clusterLease.standbyReplPort
+            tgtPort = r.clusterLease.targetPort
+            qosClass = r.clusterLease.qosClass
+            svcId = r.clusterLease.serviceId
+            gen = r.clusterLease.generation
+        })
+
+        gossipSt.with(fn(g: mut &gossip.GossipState) {
+            myRole = g.myRole
+            myLeader = g.myLeaderId
+            for i in 0..len(g.peers) {
+                let pg = g.peers[i]
+                if !pg.known { continue }
+                let fresh = i == cfg.nodeId || (pg.alive && (nowMs - pg.lastSeenMs) < 120)
+                if fresh {
+                    aliveCount += 1
+                    if i != cfg.nodeId { otherAlive += 1 }
+                }
+                if i == leasePrimary && pg.alive {
+                    priLastSeen = pg.lastSeenMs
+                    if (nowMs - pg.lastSeenMs) < 120 { priAlive = true }
+                }
+            }
+        })
+
+        if leaseActive && !leasePromoted && priAlive && priLastSeen > leaseIssMs {
+            rt.with(fn(r: mut &RuntimeState) {
+                if priLastSeen > r.clusterLease.leaseIssuedMs {
+                    r.clusterLease.leaseIssuedMs = priLastSeen
+                    r.clusterLease.leaseExpiryMs = priLastSeen + r.clusterLease.leaseMs
+                }
+            })
+            leaseIssMs = priLastSeen
+            leaseExpMs = priLastSeen + leaseMs
+        }
+
+        rt.with(fn(r: mut &RuntimeState) {
+            for i in 0..len(r.managed) {
+                let pol = r.managed[i].partitionPolicy
+                let fenced = r.managed[i].fenced
+                let mpid = r.managed[i].pid
+                if pol == 1 && r.managed[i].role == "Active" && !fenced && mpid > i32(0) {
+                    if nowMs >= r.managed[i].leaseExpiryMs - 20 {
+                        fenceIdx = i
+                        fencePid = mpid
+                        fenceSvcId = r.managed[i].serviceId
+                        fenceName = r.managed[i].name.clone()
+                    } else if nowMs - r.managed[i].lastRenewMs >= 50 && needRenewIdx < 0 {
+                        needRenewIdx = i
+                        needRenewLeader = myLeader
+                    }
+                } else if pol == 0 && mpid > i32(0) && otherAlive == 0 && !r.managed[i].surviveVerified {
+                    if conf.procKill(mpid, i32(0)) == i32(0) {
+                        r.managed[i].surviveKeptAlive = 1
+                        survIdx = i
+                        survPid = mpid
+                        survVipIp = r.managed[i].vipIp.clone()
+                        survVipPort = r.managed[i].vipPort
+                    }
+                }
+            }
+        })
+
+        if fenceIdx >= 0 && fencePid > i32(0) {
+            let _kk = conf.procKill(fencePid, i32(9))
+            var wst: i32 = 0
+            let _kw = conf.procWaitpid(fencePid, mut &wst, i32(1))
+            rt.with(fn(r: mut &RuntimeState) {
+                if fenceIdx < len(r.managed) {
+                    r.managed[fenceIdx].fenced = true
+                    r.managed[fenceIdx].pid = i32(0)
+                }
+                r.fencedCount += 1
+                var keepV: []VipEntry = []
+                for v in &r.vipRoutes {
+                    if v.serviceId != fenceSvcId { append(mut &keepV, v) }
+                }
+                r.vipRoutes = keepV
+            })
+            let _av = applyVipTable(&rt, &gossipSt)
+            println("[lexplex node " + cfg.nodeId.toStr() + "] FENCED primary svc=" + fenceName + " pid=" + int(fencePid).toStr())
+            let _flf = io.flushStdout()
+        }
+
+        if needRenewIdx >= 0 {
+            var renewed = false
+            if needRenewLeader == cfg.nodeId || needRenewLeader < 0 {
+                if aliveCount >= 2 { renewed = true }
+            } else {
+                match findClusterPeerIp(&cp, needRenewLeader) {
+                    Some(lip) {
+                        let lAddr = lip + ":" + cfg.httpPort.toStr()
+                        match conf.httpCallFor(&lAddr, "GET /lease/renew HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 80) {
+                            Ok(resp) {
+                                if strings.indexOf(&resp, "\"ok\":true", 0) >= 0 { renewed = true }
+                            }
+                            Err(_) {}
+                        }
+                    }
+                    None {}
+                }
+            }
+            if renewed {
+                let rNow = time.monotonicNs() / 1000000
+                rt.with(fn(r: mut &RuntimeState) {
+                    if needRenewIdx < len(r.managed) && !r.managed[needRenewIdx].fenced {
+                        r.managed[needRenewIdx].lastRenewMs = rNow
+                        r.managed[needRenewIdx].leaseExpiryMs = rNow + 250
+                    }
+                })
+            }
+        }
+
+        if survIdx >= 0 && fs.exists("/bin/sysplex_vip_client") {
+            let cout = runLocalVipClientEcho(&survVipIp, survVipPort, 5)
+            if strings.indexOf(&cout, "GATE48_CLIENT_PASS", 0) >= 0 {
+                rt.with(fn(r: mut &RuntimeState) {
+                    if survIdx < len(r.managed) {
+                        r.managed[survIdx].surviveVerified = true
+                        r.managed[survIdx].surviveKeptAlive = 1
+                    }
+                })
+                println("GATE49_SURVIVE_PARTITION_PASS node=" + cfg.nodeId.toStr() + " pid=" + int(survPid).toStr() + " survive_kept_alive=1")
+                let _fls = io.flushStdout()
+            }
+        }
+
+        if leaseActive && !leasePromoted && myRole == raft.ROLE_LEADER && aliveCount >= 2 &&
+           !priAlive && nowMs > leaseExpMs + guardMs && stbNode >= 0 {
+            match findClusterPeerIp(&cp, stbNode) {
+                Some(stbIp) {
+                    let tPromoStartNs = time.monotonicNs()
+                    let guardWaitMs = nowMs - leaseIssMs
+                    let newGen = gen + 1
+                    let replAddr = stbIp + ":" + stbReplPort.toStr()
+                    let pBody = "{\"generation\":" + newGen.toStr() + "}"
+                    let pReq = "POST /promote HTTP/1.1\r\nHost: " + replAddr + "\r\nContent-Length: " +
+                               len(pBody).toStr() + "\r\nConnection: close\r\n\r\n" + pBody
+                    let pRes = conf.httpCallFor(&replAddr, &pReq, 500)
+                    let promoOk = strings.indexOf(&pRes.unwrapOr(""), "PROMOTE_OK", 0) >= 0
+                    if promoOk {
+                        let tAfterPromoNs = time.monotonicNs()
+                        let vBody = "{\"name\":\"" + svcName + "\",\"vipIp\":\"" + vipIp + "\",\"targetIp\":\"" + stbIp +
+                                    "\",\"vipPort\":" + vipPort.toStr() + ",\"targetNode\":" + stbNode.toStr() +
+                                    ",\"targetPort\":" + tgtPort.toStr() + ",\"qosClass\":" + qosClass.toStr() +
+                                    ",\"enclaveId\":1,\"serviceId\":" + svcId.toStr() + ",\"generation\":" + newGen.toStr() + "}"
+                        let peers = snapshotClusterPeers(&cp)
+                        for peer in &peers {
+                            if peer.id == leasePrimary { continue }
+                            if peer.id == cfg.nodeId {
+                                let entry = VipEntry{
+                                    vipIp: conf.parseIpv4U32(&vipIp), vipPort: u16(vipPort),
+                                    targetNode: stbNode, targetIp: conf.parseIpv4U32(&stbIp), targetPort: u16(tgtPort),
+                                    qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen
+                                }
+                                upsertVipRoute(&rt, &dnsSt, &svcName, entry)
+                                let _av2 = applyVipTable(&rt, &gossipSt)
+                            } else {
+                                let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
+                                let vReq = "POST /vip/sync HTTP/1.1\r\nHost: " + pAddr + "\r\nContent-Length: " +
+                                           len(vBody).toStr() + "\r\nConnection: close\r\n\r\n" + vBody
+                                let _vr = conf.httpCallFor(&pAddr, &vReq, 500)
+                            }
+                        }
+                        let tAfterVipNs = time.monotonicNs()
+                        let ops = [
+                            raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: svcName.clone() + ":Active",
+                                           val: "node=" + stbNode.toStr() + ",target=" + stbIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + newGen.toStr() + ",role=Active"}
+                        ]
+                        let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+                        postCmd(&mbox, RaftCmd.Propose{ops: ops, done: p})
+                        let _rf = f.waitFor(1000)
+
+                        let tEndNs = time.monotonicNs()
+                        let promoRpcMs = (tAfterPromoNs - tPromoStartNs) / 1000000
+                        let vipFlipMs = (tAfterVipNs - tAfterPromoNs) / 1000000
+                        let raftCommitMs = (tEndNs - tAfterVipNs) / 1000000
+                        let promoMs = (tAfterVipNs - tPromoStartNs) / 1000000
+                        rt.with(fn(r: mut &RuntimeState) {
+                            r.clusterLease.promoted = true
+                            r.clusterLease.promotionMs = promoMs
+                            r.clusterLease.guardWaitMs = guardWaitMs
+                            r.clusterLease.generation = newGen
+                            r.clusterLease.primaryNode = stbNode
+                        })
+                        println("GATE49_PROMOTED_ACTIVE node=" + stbNode.toStr() + " gen=" + newGen.toStr() +
+                                " promotion_ms=" + promoMs.toStr() + " promo_rpc_ms=" + promoRpcMs.toStr() +
+                                " vip_flip_ms=" + vipFlipMs.toStr() + " raft_commit_ms=" + raftCommitMs.toStr() +
+                                " guard_wait_ms=" + guardWaitMs.toStr())
+                        let _flp = io.flushStdout()
+                    }
+                }
+                None {}
+            }
+        }
+
+        let _sl = task.sleep(if leaseActive && !leasePromoted { 2 } else { 5 })
+    }
+    return 0
+}

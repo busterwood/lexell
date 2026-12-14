@@ -32,10 +32,35 @@ sys.path.insert(0, str(TESTS_DIR))
 import test_kvm_e2e as e2e  # noqa: E402
 
 NODE_MACS = [
-    "52:54:00:42:00:11",
-    "52:54:00:42:00:12",
-    "52:54:00:42:00:13",
+    f"52:54:00:42:00:{0x11 + i:02x}" for i in range(16)
 ]
+
+
+def compile_sysplex_bins(work_dir: Path) -> tuple[Path, Path]:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    lxl_watch = (
+        list((e2e.KERNEL_POC / "user").glob("lexplex*.lxl"))
+        + [
+            e2e.KERNEL_POC / "user" / "sysplex_probe.lxl",
+            e2e.KERNEL_POC / "user" / "lexcas.lxl",
+            e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
+            e2e.LXLC,
+        ]
+        + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
+    )
+    lexplex_bin = e2e._compile_cached_lxl_bin(
+        e2e.KERNEL_POC / "user" / "lexplex.lxl",
+        "lexplex",
+        work_dir / "lexplex",
+        lxl_watch,
+    )
+    probe_bin = e2e._compile_cached_lxl_bin(
+        e2e.KERNEL_POC / "user" / "sysplex_probe.lxl",
+        "sysplex_probe",
+        work_dir / "sysplex_probe",
+        lxl_watch,
+    )
+    return lexplex_bin, probe_bin
 
 
 def mac_str_to_bytes(s: str) -> bytes:
@@ -279,19 +304,9 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
     g47_dir = tmpdir / "gate47_sysplex"
     g47_dir.mkdir(parents=True, exist_ok=True)
 
-    lxl_watch = [
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
-        e2e.LXLC,
-    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
-    lexplex_bin = e2e._compile_cached_lxl_bin(
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        "lexplex",
-        g47_dir / "lexplex",
-        lxl_watch,
-    )
-    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
-    print(f"  [Gate 47B] lexplex binary={lexplex_bin.stat().st_size} B, deps={sorted(host_libs.keys())}")
+    lexplex_bin, probe_bin = compile_sysplex_bins(g47_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
+    print(f"  [Gate 47B] lexplex binary={lexplex_bin.stat().st_size} B, probe={probe_bin.stat().st_size} B, deps={sorted(host_libs.keys())}")
 
     init_elf = g47_dir / "gate47_init.elf"
     e2e.run_checked([
@@ -326,6 +341,8 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
             initrd_path = boot_dir / "initrd.tar"
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -472,6 +489,8 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
 
     if election_ms >= 100:
         raise RuntimeError(f"Gate 47 election_ms={election_ms}ms >= 100ms budget!\n{full_logs[0]}")
+    if max_rss_kb > 652:
+        raise RuntimeError(f"Gate 47 lexplex max_rss_kb={max_rss_kb} > 652 KiB budget!\n{full_logs[0]}")
     if n2_snaps < 1:
         raise RuntimeError(f"Gate 47 Node 2 CoW snapshot count={n2_snaps} < 1!\n{full_logs[0]}")
     if idle_writes != 0:
@@ -512,19 +531,8 @@ def test_gate48_lexcas_lexwire_vip(tmpdir: Path, kbuild: Path) -> None:
     g48_dir = tmpdir / "gate48_sysplex"
     g48_dir.mkdir(parents=True, exist_ok=True)
 
-    lxl_watch = [
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        e2e.KERNEL_POC / "user" / "lexcas.lxl",
-        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
-        e2e.LXLC,
-    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
-    lexplex_bin = e2e._compile_cached_lxl_bin(
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        "lexplex",
-        g48_dir / "lexplex",
-        lxl_watch,
-    )
-    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
+    lexplex_bin, probe_bin = compile_sysplex_bins(g48_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
 
     init_elf = g48_dir / "gate47_init.elf"
     e2e.run_checked([
@@ -543,6 +551,67 @@ def test_gate48_lexcas_lexwire_vip(tmpdir: Path, kbuild: Path) -> None:
         e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
         str(e2e.KERNEL_POC / "userspace" / "sysplex_vip_client.c"),
         "-o", str(cli_elf),
+    ])
+    sat_src = r"""
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(void) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 1;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    int fl = fcntl(srv, F_GETFL, 0);
+    if (fl >= 0) fcntl(srv, F_SETFL, fl | O_NONBLOCK);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(18099);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 2;
+    if (listen(srv, 4) != 0) return 3;
+
+    uint8_t sbuf[4096];
+    memset(sbuf, 0x5a, sizeof(sbuf));
+    uint64_t acc = 1;
+    for (;;) {
+        int c = accept(srv, NULL, NULL);
+        if (c >= 0) {
+            char req[128];
+            (void)read(c, req, sizeof(req));
+            static const char resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+            (void)write(c, resp, sizeof(resp) - 1);
+            close(c);
+            break;
+        }
+        int fd = open("/mnt/var/sat_bg.tmp", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            (void)write(fd, sbuf, sizeof(sbuf));
+            (void)fsync(fd);
+            close(fd);
+        }
+        for (int k = 0; k < 50000; k++) {
+            acc = acc * 6364136223846793005ULL + (uint64_t)k;
+        }
+        sbuf[0] = (uint8_t)(acc & 0xffU);
+    }
+    unlink("/mnt/var/sat_bg.tmp");
+    close(srv);
+    return 0;
+}
+"""
+    (g48_dir / "gate48_sat.c").write_text(sat_src)
+    sat_elf = g48_dir / "gate48_sat.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(g48_dir / "gate48_sat.c"),
+        "-o", str(sat_elf),
     ])
 
     # Pack sysplex_echo_svc via tools/lexpack.py and verify chunk deduplication
@@ -588,6 +657,8 @@ def test_gate48_lexcas_lexwire_vip(tmpdir: Path, kbuild: Path) -> None:
             initrd_path = boot_dir / "initrd.tar"
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -597,7 +668,7 @@ def test_gate48_lexcas_lexwire_vip(tmpdir: Path, kbuild: Path) -> None:
                 if i == 0:
                     e2e.add_tar_bytes(tf, "etc/gate48_manifest.txt", (mhash + "\n").encode(), 0o644)
                     e2e.add_tar_bytes(tf, "bin/sysplex_echo_svc", svc_elf.read_bytes(), 0o755)
-                if i == 2:
+                    e2e.add_tar_bytes(tf, "bin/gate48_sat", sat_elf.read_bytes(), 0o755)
                     e2e.add_tar_bytes(tf, "bin/sysplex_vip_client", cli_elf.read_bytes(), 0o755)
                 for arcname, real_path in sorted(host_libs.items()):
                     if arcname.endswith("ld-linux-x86-64.so.2"):
@@ -789,20 +860,8 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
     g49_dir = tmpdir / "gate49_sysplex"
     g49_dir.mkdir(parents=True, exist_ok=True)
 
-    lxl_watch = [
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        e2e.KERNEL_POC / "user" / "lexcas.lxl",
-        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
-        e2e.KERNEL_POC / "user" / "det_ledger_actor.lxl",
-        e2e.LXLC,
-    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
-    lexplex_bin = e2e._compile_cached_lxl_bin(
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        "lexplex",
-        g49_dir / "lexplex",
-        lxl_watch,
-    )
-    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, det_actor_bin])
+    lexplex_bin, probe_bin = compile_sysplex_bins(g49_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin, det_actor_bin])
 
     init_elf = g49_dir / "gate47_init.elf"
     e2e.run_checked([
@@ -855,6 +914,8 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
             initrd_path = boot_dir / "initrd.tar"
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -1097,19 +1158,8 @@ def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Pa
     g50_dir = tmpdir / "gate50_sysplex"
     g50_dir.mkdir(parents=True, exist_ok=True)
 
-    lxl_watch = [
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        e2e.KERNEL_POC / "user" / "lexcas.lxl",
-        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
-        e2e.LXLC,
-    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
-    lexplex_bin = e2e._compile_cached_lxl_bin(
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        "lexplex",
-        g50_dir / "lexplex",
-        lxl_watch,
-    )
-    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
+    lexplex_bin, probe_bin = compile_sysplex_bins(g50_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
 
     init_elf = g50_dir / "gate47_init.elf"
     e2e.run_checked([
@@ -1168,6 +1218,8 @@ def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Pa
             initrd_path = boot_dir / "initrd.tar"
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -1373,19 +1425,8 @@ def test_gate51_real_oci_lexcas_dedup_and_shared_ram(tmpdir: Path, kbuild: Path)
     g51_dir = tmpdir / "gate51_sysplex"
     g51_dir.mkdir(parents=True, exist_ok=True)
 
-    lxl_watch = [
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        e2e.KERNEL_POC / "user" / "lexcas.lxl",
-        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
-        e2e.LXLC,
-    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
-    lexplex_bin = e2e._compile_cached_lxl_bin(
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        "lexplex",
-        g51_dir / "lexplex",
-        lxl_watch,
-    )
-    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
+    lexplex_bin, probe_bin = compile_sysplex_bins(g51_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
 
     init_elf = g51_dir / "gate47_init.elf"
     e2e.run_checked([
@@ -1576,6 +1617,8 @@ int main(int argc, char **argv) {
             initrd_path = boot_dir / "initrd.tar"
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -1711,7 +1754,7 @@ int main(int argc, char **argv) {
     if per_extra_pages >= 250:
         raise RuntimeError(f"Gate 51 SHARE_RO RAM sharing failed: {per_extra_pages} pages ({per_extra_kb} KiB) per extra container")
     if td_after > td_base:
-        raise RuntimeError(f"Gate 51 container teardown leaked frames: base={td_base} after_stop={td_after}")
+        raise RuntimeError(f"Gate 51 container teardown leaked frames: base={td_base} after_stop={td_after}\n{full_logs[0]}")
 
     for i, img in enumerate(ext4_imgs):
         fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
@@ -1732,19 +1775,8 @@ def run_gate_52(tmpdir: Path, kbuild: Path) -> None:
     g52_dir = tmpdir / "gate52_sysplex"
     g52_dir.mkdir(parents=True, exist_ok=True)
 
-    lxl_watch = [
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        e2e.KERNEL_POC / "user" / "lexcas.lxl",
-        e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
-        e2e.LXLC,
-    ] + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
-    lexplex_bin = e2e._compile_cached_lxl_bin(
-        e2e.KERNEL_POC / "user" / "lexplex.lxl",
-        "lexplex",
-        g52_dir / "lexplex",
-        lxl_watch,
-    )
-    host_libs = e2e.collect_host_ldd_libs([lexplex_bin])
+    lexplex_bin, probe_bin = compile_sysplex_bins(g52_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
 
     init_elf = g52_dir / "gate47_init.elf"
     e2e.run_checked([
@@ -2005,6 +2037,8 @@ int main(int argc, char **argv) {
             initrd_path = boot_dir / "initrd.tar"
             with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
                 e2e.add_tar_bytes(tf, "etc/sysplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
                 e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
@@ -2142,12 +2176,222 @@ int main(int argc, char **argv) {
     )
 
 
+def verify_keygen_16_nodes(tmpdir: Path) -> None:
+    print("[Gate 56A] Verifying lexplex keygen --nodes 16 --base-ip 10.42.0.11 (5 Voter + 11 Learner)...")
+    kg_dir = tmpdir / "keygen_16"
+    lexplex_bin, _ = compile_sysplex_bins(tmpdir / "keygen_build")
+    e2e.run_checked([str(lexplex_bin), "keygen", "--nodes", "16", "--base-ip", "10.42.0.11", str(kg_dir)])
+    if not (kg_dir / "operator_root.pub").exists() or not (kg_dir / "operator_root.seed").exists():
+        raise RuntimeError("Gate 56A: missing operator_root keys")
+    for i in range(16):
+        conf_p = kg_dir / f"node{i}.conf"
+        seed_p = kg_dir / f"node{i}_seed.key"
+        if not conf_p.exists() or not seed_p.exists():
+            raise RuntimeError(f"Gate 56A: missing config/seed for node {i}")
+        txt = conf_p.read_text()
+        expected_role = "voter" if i < 5 else "learner"
+        if f"node_role={expected_role}" not in txt or f"ip=10.42.0.{11 + i}" not in txt:
+            raise RuntimeError(f"Gate 56A: node{i}.conf mismatch role/ip:\n{txt}")
+        peer_lines = [ln for ln in txt.splitlines() if ln.startswith("peer=")]
+        if len(peer_lines) != 16:
+            raise RuntimeError(f"Gate 56A: node{i}.conf expected 16 peer lines, got {len(peer_lines)}")
+    print("  PASS Gate 56A (16-node keygen: 5 Voters 10.42.0.11..15 + 11 Learners 10.42.0.16..26)")
+
+
+def run_gate_56(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 56B] Booting 4-VM live KVM cluster: 3-Voter cell + dynamic Learner join + Voter eviction/auto-promotion...")
+    g56_dir = tmpdir / "gate56_sysplex"
+    g56_dir.mkdir(parents=True, exist_ok=True)
+
+    lexplex_bin, probe_bin = compile_sysplex_bins(g56_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
+
+    init_elf = g56_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+    svc_elf = g56_dir / "sysplex_echo_svc.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "sysplex_echo_svc.c"),
+        "-o", str(svc_elf),
+    ])
+
+    conf_dir = g56_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "keygen", "--nodes", "4", "--base-ip", "10.42.0.11", str(conf_dir)])
+
+    # Nodes 0, 1, 2 boot as pure 3-Voter cell without Node 3 in their sysplex.conf;
+    # Node 3 boots as a fresh Learner joiner with peer=0..3.
+    n3_pub = ""
+    for ln in (conf_dir / "node3.conf").read_text().splitlines():
+        if ln.startswith("peer=3,"):
+            n3_pub = ln.split(",")[2].strip()
+    if len(n3_pub) != 64:
+        raise RuntimeError(f"Gate 56B: failed to parse node3 pubHex from node3.conf")
+
+    node_confs: list[bytes] = []
+    for i in range(4):
+        lines = (conf_dir / f"node{i}.conf").read_text().splitlines()
+        if i < 3:
+            lines = [ln for ln in lines if not ln.startswith("peer=3,")]
+        node_confs.append(("\n".join(lines) + "\n").encode())
+
+    sw = L2VirtualSwitch()
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13", "10.42.0.14"]
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], [], []]
+
+    try:
+        for i in range(4):
+            ndir = g56_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                e2e.add_tar_bytes(tf, "etc/sysplex.conf", node_confs[i], 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate56", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/sysplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/sysplex_echo_svc", svc_elf.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "etc/gate56_joiner.txt", f"ip=10.42.0.14\npub={n3_pub}\n".encode(), 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"sysplex{i}", str(ext4_img)])
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(4)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1, -1]
+        try:
+            deadline = time.monotonic() + 45.0
+            for i in range(4):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 56 Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(4))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    live_list: list[int] = []
+    for i in range(4):
+        if "GATE56_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 56 Node {i} missing GATE56_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 56 Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        live_list.append(lp)
+        if lp != 60:
+            raise RuntimeError(f"Gate 56 Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    for marker in ("GATE56_STEP1_JOIN_LEARNER_PASS", "GATE56_STEP2_DEPLOY_SYNC_PASS", "GATE56_PROBE_PASS"):
+        if marker not in full_logs[0]:
+            raise RuntimeError(f"Gate 56 Node 0 missing {marker}:\n{full_logs[0]}")
+
+    m56 = re.search(
+        r"GATE56_PROBE_PASS join_ms=(\d+) evict_promote_ms=(\d+) voters=(\d+) learners=(\d+) promoted_id=(\d+) post_evict_tx=(\d+)",
+        full_logs[0],
+    )
+    if not m56:
+        raise RuntimeError(f"Gate 56 Node 0 missing GATE56_PROBE_PASS metrics:\n{full_logs[0]}")
+    join_ms, evict_ms, voters, learners, promo_id, post_tx = (int(x) for x in m56.groups())
+    if voters != 3 or learners != 0 or promo_id != 3 or post_tx != 3:
+        raise RuntimeError(f"Gate 56 topology mismatch: {m56.group(0)}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 56 node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    print(
+        f"  PASS Gate 56 (4-VM Dynamic Learner Join + Voter Eviction/Auto-Promotion): "
+        f"join_ms={join_ms}ms, evict_promote_ms={evict_ms}ms, voters={voters}, learners={learners}, "
+        f"promoted_id={promo_id}, post_evict_tx={post_tx}, live_pages={live_list}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
     with tempfile.TemporaryDirectory(prefix="lexell-sysplex-gate47-") as tmp:
         tmpdir = Path(tmp)
         kbuild = e2e.test_kernel_invariants(tmpdir)
+        verify_keygen_16_nodes(tmpdir)
         test_gate47_3node_cluster(tmpdir, kbuild)
         test_gate48_lexcas_lexwire_vip(tmpdir, kbuild)
         det_actor_bin = test_gate49a_deterministic_compiler(tmpdir)
@@ -2155,9 +2399,10 @@ def main() -> int:
         test_gate50_signed_canary_hotswap_and_observability(tmpdir, kbuild)
         test_gate51_real_oci_lexcas_dedup_and_shared_ram(tmpdir, kbuild)
         run_gate_52(tmpdir, kbuild)
+        run_gate_56(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51 & 52 (LEXSYSPLEX MILESTONES S1 + S2 + S3 + S4 + S5 + S6) PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52 & 56 (LEXSYSPLEX MILESTONES S1..S7A) PASSED!")
     let_unused = fuzz_line
     return 0
 

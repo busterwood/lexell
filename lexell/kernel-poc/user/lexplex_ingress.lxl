@@ -1,0 +1,174 @@
+// lexplex_ingress.lxl -- North-South Sysplex Distributor L4 WLM-weighted TCP router (port 9443)
+
+import "task"
+import "net"
+import "io"
+import "strings"
+import "./lexplex_conf" as conf
+import "./lexplex_gossip" as gossip
+import "./lexplex_runtime" as rt
+
+pub type IngressConnArg = record {
+    pub c: net.Conn
+    pub gossip: task.Shared[gossip.GossipState]
+    pub rt: task.Shared[rt.RuntimeState]
+}
+
+pub type IngressListenArg = record {
+    pub port: int
+    pub gossip: task.Shared[gossip.GossipState]
+    pub stopFlag: task.Shared[conf.StopBox]
+    pub rt: task.Shared[rt.RuntimeState]
+}
+
+fn handleIngressClient(arg: IngressConnArg): int {
+    let IngressConnArg{c: c, gossip: gossipSt, rt: rtSt} = move(arg)
+    var method = ""
+    var fullPath = ""
+    var bodyStr = ""
+    if !conf.readHttpRequest(&c, mut &method, mut &fullPath, mut &bodyStr) { return 0 }
+
+    var svcName = ""
+    var subPath = fullPath.clone()
+    if strings.startsWith(&fullPath, "/ingress/") {
+        let rest = fullPath[9..len(fullPath)].toStr()
+        let sl = strings.indexOf(&rest, "/", 0)
+        if sl > 0 {
+            svcName = rest[0..sl].toStr()
+            subPath = rest[sl..len(rest)].toStr()
+        } else {
+            svcName = rest
+            subPath = "/"
+        }
+    }
+
+    var vipAddr = ""
+    var vipGen = 0
+    var reused: []net.Conn = []
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        let wantedSvcId = if len(svcName) > 0 { r.vipSvcNames.getOr(&svcName, -1) } else { -1 }
+        var bestScore = -1
+        for ve in &r.vipRoutes {
+            if wantedSvcId >= 0 && ve.serviceId != wantedSvcId { continue }
+            var score = 1000
+            gossipSt.with(fn(g: mut &gossip.GossipState) {
+                if ve.targetNode >= 0 && ve.targetNode < len(g.peers) {
+                    let pg = g.peers[ve.targetNode]
+                    score = if !pg.known || !pg.alive { 1 } else { 1000 - pg.wlmSlaDepth * 10 }
+                }
+            })
+            if score > bestScore {
+                bestScore = score
+                vipAddr = conf.formatIpv4U32(ve.vipIp) + ":" + int(ve.vipPort).toStr()
+                vipGen = ve.generation
+            }
+        }
+        var oldPool = replace(mut &r.vipPool, [])
+        var keepPool: []rt.CachedVipConn = []
+        while len(oldPool) > 0 {
+            let item = pop(mut &oldPool)
+            if item.vipAddr == vipAddr && item.gen == vipGen && len(reused) == 0 {
+                append(mut &reused, item.conn)
+            } else if item.gen == vipGen {
+                append(mut &keepPool, item)
+            }
+        }
+        r.vipPool = keepPool
+    })
+    if len(vipAddr) == 0 {
+        conf.httpReply(&c, "503 Service Unavailable", "{\"error\":\"no vip backend\"}\n")
+        return 0
+    }
+    let fwdReq = method + " " + subPath + " HTTP/1.1\r\nHost: " + vipAddr +
+                 "\r\nContent-Length: " + len(bodyStr).toStr() +
+                 "\r\nConnection: keep-alive\r\n\r\n" + bodyStr
+    var sentOk = false
+    var finalResp = ""
+    var lastErr = ""
+    for attempt in 0..2 {
+        var vcList: []net.Conn = []
+        if attempt == 0 && len(reused) > 0 {
+            append(mut &vcList, pop(mut &reused))
+        } else {
+            match net.connectFor(&vipAddr, 1500) {
+                Ok(nc) {
+                    let _nd = nc.setNoDelay(true)
+                    append(mut &vcList, nc)
+                }
+                Err(e) { lastErr = e.toStr(); continue }
+            }
+        }
+        let vc = pop(mut &vcList)
+        if vc.writeStr(&fwdReq).isErr() {
+            lastErr = "write failed"
+            continue
+        }
+        var rbuf = array(4096, byte(0))
+        var rtot = 0
+        var rhEnd = -1
+        var rclen = -1
+        while rtot < len(rbuf) {
+            let rr = vc.readFor(mut &rbuf[rtot..len(rbuf)], 1500)
+            if rr.isErr() { break }
+            let rn = rr.unwrap()
+            if rn == 0 { break }
+            rtot += rn
+            if rhEnd < 0 {
+                let rcur = strFromBytes(&rbuf[0..rtot])
+                let rpos = strings.indexOf(&rcur, "\r\n\r\n", 0)
+                if rpos >= 0 {
+                    rhEnd = rpos + 4
+                    let rhStr = strFromBytes(&rbuf[0..rhEnd])
+                    for rhl in io.splitLines(&rhStr) {
+                        let rlow = conf.asciiLower(&rhl)
+                        if strings.startsWith(&rlow, "content-length:") {
+                            rclen = strings.parseIntOpt(&strings.trim(&rhl[15..len(rhl)])).unwrapOr(-1)
+                        }
+                    }
+                }
+            }
+            if rhEnd >= 0 && rclen >= 0 && (rtot - rhEnd) >= rclen { break }
+        }
+        if rhEnd >= 0 {
+            finalResp = strFromBytes(&rbuf[0..rtot])
+            sentOk = true
+            var backConn: []net.Conn = [vc]
+            rtSt.with(fn(r: mut &rt.RuntimeState) {
+                append(mut &r.vipPool, rt.CachedVipConn{vipAddr: vipAddr.clone(), gen: vipGen, conn: pop(mut &backConn)})
+            })
+            break
+        } else {
+            lastErr = "empty backend response"
+        }
+    }
+    if sentOk && len(finalResp) > 0 {
+        let _w = c.writeStr(&finalResp)
+    } else {
+        conf.httpReply(&c, "502 Bad Gateway", &("{\"error\":\"" + lastErr + "\"}\n"))
+    }
+    return 0
+}
+
+pub fn ingressListenTask(arg: IngressListenArg): int {
+    let IngressListenArg{port: port, gossip: gossipSt, stopFlag: stopFlag, rt: rtSt} = move(arg)
+    let lr = net.listen(&("0.0.0.0:" + port.toStr()))
+    if lr.isErr() {
+        eprintln("[lexplex] ingress listen :" + port.toStr() + " failed: " + lr.unwrapErr().toStr())
+        return 1
+    }
+    let ln = lr.unwrap()
+    task.scope(fn(s: mut &task.Scope) {
+        while !conf.isStopping(&stopFlag) {
+            let ac = task.within(150, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+            match ac {
+                Ok(c) {
+                    s.spawn(handleIngressClient, IngressConnArg{
+                        c: c, gossip: gossipSt.share(), rt: rtSt.share()
+                    })
+                }
+                Err(_) {}
+            }
+        }
+    })
+    return 0
+}

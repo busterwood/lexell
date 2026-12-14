@@ -18,6 +18,22 @@ pub const ROLE_FOLLOWER: int  = 0
 pub const ROLE_CANDIDATE: int = 1
 pub const ROLE_LEADER: int    = 2
 
+pub const MAX_CLUSTER_NODES: int = 16
+pub const PEER_REMOVED: int      = 0
+pub const PEER_VOTER: int        = 1
+pub const PEER_LEARNER: int      = 2
+
+pub type PeerMeta = record {
+    pub id: int
+    pub ip: str
+    pub pubHex: str
+    pub role: int
+}
+
+pub fn (p: &PeerMeta) clone(): PeerMeta {
+    return PeerMeta{id: p.id, ip: p.ip.clone(), pubHex: p.pubHex.clone(), role: p.role}
+}
+
 pub const TREE_META: int       = 1
 pub const TREE_NODES: int      = 2
 pub const TREE_SERVICES: int   = 3
@@ -430,7 +446,7 @@ pub fn authClientTcp(cfg: &AuthConfig, expectedPeerId: int, r: &net.ReadHalf, w:
     if len(chal) != 4 + 32 + 64 + 16 + 64 { return Err("bad auth challenge len") }
     let peerId = binary.readI32LE(&chal, 0)
     if expectedPeerId >= 0 && peerId != expectedPeerId { return Err("peer id mismatch") }
-    if peerId < 0 || peerId >= len(cfg.peerPubs) { return Err("unknown peer id") }
+    if peerId < 0 || peerId >= len(cfg.peerPubs) || len(cfg.peerPubs[peerId]) != 32 { return Err("unknown peer id") }
     let peerPub = &chal[4..36]
     if !bytesEq(peerPub, &cfg.peerPubs[peerId]) { return Err("peer pubkey mismatch") }
     if !verifyNodeCert(&cfg.clusterPub, peerId, peerPub, &chal[36..100]) { return Err("bad peer cert") }
@@ -446,7 +462,7 @@ pub fn authServerTcp(cfg: &AuthConfig, r: &net.ReadHalf, w: &net.WriteHalf): Res
     let hello = try readFrameTcp(r, 3000)
     if len(hello) != 4 + 32 + 64 + 16 { return Err("bad auth hello len") }
     let peerId = binary.readI32LE(&hello, 0)
-    if peerId < 0 || peerId >= len(cfg.peerPubs) { return Err("unknown peer id") }
+    if peerId < 0 || peerId >= len(cfg.peerPubs) || len(cfg.peerPubs[peerId]) != 32 { return Err("unknown peer id") }
     let peerPub = &hello[4..36]
     if !bytesEq(peerPub, &cfg.peerPubs[peerId]) { return Err("peer pubkey mismatch") }
     if !verifyNodeCert(&cfg.clusterPub, peerId, peerPub, &hello[36..100]) { return Err("bad peer cert") }
@@ -883,6 +899,11 @@ pub type RaftNode = record {
     pub walCompactThreshold: int
     pub raftWrites: int
     pub snapshotCount: int
+    pub peerRoles: []int
+    pub peerIps: []str
+    pub peerPubHex: []str
+    pub targetVoters: int
+    pub confVersion: u64
     pub votes: []bool
     pub preVotes: []bool
     pub inPreVote: bool
@@ -990,13 +1011,20 @@ pub fn openRaftNode(id: int, nPeers: int, fs: lexdb_disk.Fs, host: StoreHost, no
     let lastLog = sIdx + u64(len(ents))
     if cIdx > lastLog { cIdx = lastLog }
 
+    var peerRoles: []int = []
+    var peerIps: []str = []
+    var peerPubHex: []str = []
     var votes: []bool = []
     var preVotes: []bool = []
     var nextIdx: []u64 = []
     var matchIdx: []u64 = []
     var snapFl: []bool = []
     var lastSent: []int = []
-    for _ in 0..nPeers {
+    let capPeers = if nPeers > MAX_CLUSTER_NODES { nPeers } else { MAX_CLUSTER_NODES }
+    for idxP in 0..capPeers {
+        append(mut &peerRoles, if idxP < nPeers { PEER_VOTER } else { PEER_REMOVED })
+        append(mut &peerIps, "")
+        append(mut &peerPubHex, "")
         append(mut &votes, false)
         append(mut &preVotes, false)
         append(mut &nextIdx, lastLog + u64(1))
@@ -1010,13 +1038,205 @@ pub fn openRaftNode(id: int, nPeers: int, fs: lexdb_disk.Fs, host: StoreHost, no
         snapIndex: sIdx, snapTerm: sTerm, commitIndex: cIdx, lastApplied: stIdx,
         entries: ents, walOffs: offs, walEndOff: endOff, walCompactThreshold: compactThresh,
         raftWrites: 0, snapshotCount: 0,
+        peerRoles: peerRoles, peerIps: peerIps, peerPubHex: peerPubHex,
+        targetVoters: nPeers, confVersion: u64(1),
         votes: votes, preVotes: preVotes, inPreVote: false, nextIndex: nextIdx, matchIndex: matchIdx, snapInFlight: snapFl,
         electionTimeoutMs: 42 + id * 16, heartbeatMs: 15, lastHeardMs: nowMs, lastTickMs: nowMs,
         lastSentMs: lastSent, electionStartMs: 0, lastElectionDurationMs: 0, metaSeq: mSeq,
         fs: fs, host: host, outbox: []
     }
     node.applyCommitted()
+    node.reloadMembershipFromStore()
     return Ok(node)
+}
+
+pub fn (n: &RaftNode) isActivePeer(p: int): bool {
+    return p >= 0 && p < len(n.peerRoles) && n.peerRoles[p] != PEER_REMOVED
+}
+
+pub fn (n: &RaftNode) isVoter(p: int): bool {
+    return p >= 0 && p < len(n.peerRoles) && n.peerRoles[p] == PEER_VOTER
+}
+
+pub fn (n: &RaftNode) voterCount(): int {
+    var cnt = 0
+    for r in &n.peerRoles { if r == PEER_VOTER { cnt += 1 } }
+    return cnt
+}
+
+pub fn (n: &RaftNode) activeCount(): int {
+    var cnt = 0
+    for r in &n.peerRoles { if r != PEER_REMOVED { cnt += 1 } }
+    return cnt
+}
+
+pub fn (n: &RaftNode) listPeers(): []PeerMeta {
+    var out: []PeerMeta = []
+    for i in 0..len(n.peerRoles) {
+        if n.peerRoles[i] != PEER_REMOVED {
+            append(mut &out, PeerMeta{
+                id: i, ip: n.peerIps[i].clone(), pubHex: n.peerPubHex[i].clone(), role: n.peerRoles[i]
+            })
+        }
+    }
+    return out
+}
+
+fn formatPeerVal(p: &PeerMeta): str {
+    let rs = if p.role == PEER_VOTER { "voter" } else if p.role == PEER_LEARNER { "learner" } else { "removed" }
+    return "id=" + p.id.toStr() + ",ip=" + p.ip + ",role=" + rs + ",pub=" + p.pubHex
+}
+
+fn parsePeerVal(val: &str): Option[PeerMeta] {
+    var id = -1
+    var ip = ""
+    var pubHex = ""
+    var role = PEER_VOTER
+    for part in strings.splitByte(val, byte(',')) {
+        let eq = strings.indexOf(&part, "=", 0)
+        if eq <= 0 { continue }
+        let k = part[0..eq].toStr()
+        let v = part[eq + 1..len(part)].toStr()
+        if k == "id" { id = strings.parseIntOpt(&v).unwrapOr(-1) }
+        else if k == "ip" { ip = v }
+        else if k == "pub" { pubHex = v }
+        else if k == "role" {
+            if v == "learner" { role = PEER_LEARNER }
+            else if v == "removed" { role = PEER_REMOVED }
+            else { role = PEER_VOTER }
+        }
+    }
+    if id < 0 || id >= MAX_CLUSTER_NODES { return None }
+    return Some(PeerMeta{id: id, ip: ip, pubHex: pubHex, role: role})
+}
+
+pub fn (n: &RaftNode) hasPersistedPeers(): bool {
+    let rows = n.listCatalog(CAT_NODES).unwrapOr([])
+    for r in &rows {
+        if strings.startsWith(&r.key, "peer/") { return true }
+    }
+    return false
+}
+
+pub fn (n: mut &RaftNode) reloadMembershipFromStore() {
+    let rows = n.listCatalog(CAT_NODES).unwrapOr([])
+    var found = false
+    for r in &rows {
+        if strings.startsWith(&r.key, "peer/") { found = true; break }
+    }
+    if !found { return }
+    for i in 0..len(n.peerRoles) {
+        n.peerRoles[i] = PEER_REMOVED
+        n.peerIps[i] = ""
+        n.peerPubHex[i] = ""
+    }
+    var maxId = -1
+    for r in &rows {
+        if !strings.startsWith(&r.key, "peer/") { continue }
+        match parsePeerVal(&r.val) {
+            Some(pm) {
+                if pm.id >= 0 && pm.id < len(n.peerRoles) {
+                    n.peerRoles[pm.id] = pm.role
+                    n.peerIps[pm.id] = pm.ip.clone()
+                    n.peerPubHex[pm.id] = pm.pubHex.clone()
+                    if pm.role != PEER_REMOVED && pm.id > maxId { maxId = pm.id }
+                }
+            }
+            None {}
+        }
+    }
+    if maxId + 1 > n.nPeers { n.nPeers = maxId + 1 }
+    n.confVersion += u64(1)
+    if n.role == ROLE_LEADER && !n.isVoter(n.id) {
+        n.role = ROLE_FOLLOWER
+        n.leaderId = -1
+    }
+}
+
+pub fn (n: mut &RaftNode) configureInitialPeers(peers: &[]PeerMeta, targetVoters: int) {
+    if targetVoters > 0 { n.targetVoters = targetVoters }
+    if n.hasPersistedPeers() {
+        n.reloadMembershipFromStore()
+        return
+    }
+    for i in 0..len(n.peerRoles) {
+        n.peerRoles[i] = PEER_REMOVED
+        n.peerIps[i] = ""
+        n.peerPubHex[i] = ""
+    }
+    var maxId = -1
+    for p in peers {
+        if p.id >= 0 && p.id < len(n.peerRoles) {
+            n.peerRoles[p.id] = p.role
+            n.peerIps[p.id] = p.ip.clone()
+            n.peerPubHex[p.id] = p.pubHex.clone()
+            if p.id > maxId { maxId = p.id }
+        }
+    }
+    if maxId + 1 > 0 { n.nPeers = maxId + 1 }
+    n.confVersion += u64(1)
+}
+
+fn (n: &RaftNode) seedPeerOps(skipId: int): []CatalogOp {
+    var ops: []CatalogOp = []
+    if !n.hasPersistedPeers() {
+        for i in 0..len(n.peerRoles) {
+            if i != skipId && n.peerRoles[i] != PEER_REMOVED {
+                let pm = PeerMeta{id: i, ip: n.peerIps[i].clone(), pubHex: n.peerPubHex[i].clone(), role: n.peerRoles[i]}
+                append(mut &ops, CatalogOp{
+                    treeKind: CAT_NODES, isDel: false, key: "peer/" + i.toStr(), val: formatPeerVal(&pm)
+                })
+            }
+        }
+    }
+    return ops
+}
+
+pub fn (n: mut &RaftNode) proposeConfAdd(id: int, ip: &str, pubHex: &str, role: int, nowMs: int): Result[u64, str] {
+    if n.role != ROLE_LEADER { return Err("not leader") }
+    if id < 0 || id >= len(n.peerRoles) { return Err("nodeId out of range 0..15") }
+    if role != PEER_VOTER && role != PEER_LEARNER { return Err("invalid role") }
+    if n.isActivePeer(id) { return Err("node already in cluster") }
+    var ops = n.seedPeerOps(id)
+    let pm = PeerMeta{id: id, ip: ip.clone(), pubHex: pubHex.clone(), role: role}
+    append(mut &ops, CatalogOp{treeKind: CAT_NODES, isDel: false, key: "peer/" + id.toStr(), val: formatPeerVal(&pm)})
+    n.peerRoles[id] = role
+    n.peerIps[id] = ip.clone()
+    n.peerPubHex[id] = pubHex.clone()
+    n.nextIndex[id] = u64(1)
+    n.matchIndex[id] = u64(0)
+    n.snapInFlight[id] = false
+    n.lastSentMs[id] = 0
+    if id + 1 > n.nPeers { n.nPeers = id + 1 }
+    n.confVersion += u64(1)
+    let idx = try n.propose(&ops, nowMs)
+    return Ok(idx)
+}
+
+pub fn (n: mut &RaftNode) proposeConfPromote(id: int, nowMs: int): Result[u64, str] {
+    if n.role != ROLE_LEADER { return Err("not leader") }
+    if id < 0 || id >= len(n.peerRoles) || !n.isActivePeer(id) { return Err("unknown node") }
+    if n.peerRoles[id] == PEER_VOTER { return Ok(n.lastLogIndex()) }
+    var ops = n.seedPeerOps(id)
+    let pm = PeerMeta{id: id, ip: n.peerIps[id].clone(), pubHex: n.peerPubHex[id].clone(), role: PEER_VOTER}
+    append(mut &ops, CatalogOp{treeKind: CAT_NODES, isDel: false, key: "peer/" + id.toStr(), val: formatPeerVal(&pm)})
+    n.peerRoles[id] = PEER_VOTER
+    n.confVersion += u64(1)
+    let idx = try n.propose(&ops, nowMs)
+    return Ok(idx)
+}
+
+pub fn (n: mut &RaftNode) proposeConfRemove(id: int, nowMs: int): Result[u64, str] {
+    if n.role != ROLE_LEADER { return Err("not leader") }
+    if id < 0 || id >= len(n.peerRoles) || !n.isActivePeer(id) { return Err("unknown node") }
+    if n.activeCount() <= 1 { return Err("cannot remove last node") }
+    var ops = n.seedPeerOps(id)
+    append(mut &ops, CatalogOp{treeKind: CAT_NODES, isDel: true, key: "peer/" + id.toStr(), val: ""})
+    // Drop from voting quorum immediately, keep active briefly as learner so commit reaches target before reloadMembershipFromStore removes it
+    n.peerRoles[id] = PEER_LEARNER
+    n.confVersion += u64(1)
+    let idx = try n.propose(&ops, nowMs)
+    return Ok(idx)
 }
 
 pub fn (n: &RaftNode) lastLogIndex(): u64 { return n.snapIndex + u64(len(n.entries)) }
@@ -1092,6 +1312,8 @@ fn (n: mut &RaftNode) becomeFollower(term: u64) {
 fn (n: mut &RaftNode) applyCommitted() {
     if n.lastApplied >= n.commitIndex { return }
     let st = n.host.store()
+    var membershipChanged = false
+    var removedPeers: []int = []
     while n.lastApplied < n.commitIndex {
         let nextIdx = n.lastApplied + u64(1)
         if nextIdx <= n.snapIndex {
@@ -1108,6 +1330,13 @@ fn (n: mut &RaftNode) applyCommitted() {
         var txn = lexdb_store.begin()
         for op in ops {
             let tid = treeKindToId(op.treeKind)
+            if op.treeKind == CAT_NODES && strings.startsWith(&op.key, "peer/") {
+                membershipChanged = true
+                if op.isDel {
+                    let pid = strings.parseIntOpt(&op.key[5..len(op.key)]).unwrapOr(-1)
+                    if pid >= 0 && pid != n.id { append(mut &removedPeers, pid) }
+                }
+            }
             if op.isDel {
                 txn.del(tid, &op.key)
             } else {
@@ -1118,6 +1347,20 @@ fn (n: mut &RaftNode) applyCommitted() {
         let _p3 = txn.put(TREE_META, "applied_term", &(e.term.toStr()))
         if st.commit(txn).isErr() { break }
         n.lastApplied = nextIdx
+    }
+    if membershipChanged {
+        if n.role == ROLE_LEADER {
+            for rpid in removedPeers {
+                if n.isActivePeer(rpid) {
+                    append(mut &n.outbox, OutboundMsg{toPeer: rpid, msg: RaftMsg.AppendReq{
+                        term: n.currentTerm, leaderId: n.id,
+                        prevLogIndex: n.lastLogIndex(), prevLogTerm: n.lastLogTerm(),
+                        entries: [], leaderCommit: n.commitIndex
+                    }})
+                }
+            }
+        }
+        n.reloadMembershipFromStore()
     }
     if len(n.entries) >= n.walCompactThreshold && n.lastApplied > n.snapIndex {
         n.compactWal()
@@ -1243,6 +1486,7 @@ fn (n: mut &RaftNode) sendAppendTo(peer: int, nowMs: int) {
 }
 
 fn (n: mut &RaftNode) becomeLeader(nowMs: int) {
+    if !n.isVoter(n.id) { return }
     n.role = ROLE_LEADER
     n.leaderId = n.id
     n.lastHeardMs = nowMs
@@ -1250,7 +1494,7 @@ fn (n: mut &RaftNode) becomeLeader(nowMs: int) {
         n.lastElectionDurationMs = nowMs - n.electionStartMs
     }
     let nextI = n.lastLogIndex() + u64(1)
-    for p in 0..n.nPeers {
+    for p in 0..len(n.peerRoles) {
         n.nextIndex[p] = nextI
         n.matchIndex[p] = u64(0)
         n.snapInFlight[p] = false
@@ -1265,21 +1509,22 @@ fn (n: mut &RaftNode) becomeLeader(nowMs: int) {
         prevTerm: prevTerm, prevIndex: prevIdx, payload: []
     })
     n.matchIndex[n.id] = n.lastLogIndex()
-    for p in 0..n.nPeers {
-        if p != n.id { n.sendAppendTo(p, nowMs) }
+    for p in 0..len(n.peerRoles) {
+        if p != n.id && n.isActivePeer(p) { n.sendAppendTo(p, nowMs) }
     }
 }
 
 fn (n: mut &RaftNode) startPreVote(nowMs: int) {
+    if !n.isVoter(n.id) { return }
     n.inPreVote = true
     n.lastHeardMs = nowMs
     n.electionStartMs = nowMs
-    for p in 0..n.nPeers { n.preVotes[p] = (p == n.id) }
+    for p in 0..len(n.peerRoles) { n.preVotes[p] = (p == n.id) }
     let lli = n.lastLogIndex()
     let llt = n.lastLogTerm()
     let nextTerm = n.currentTerm + u64(1)
-    for p in 0..n.nPeers {
-        if p != n.id {
+    for p in 0..len(n.peerRoles) {
+        if p != n.id && n.isVoter(p) {
             append(mut &n.outbox, OutboundMsg{toPeer: p, msg: RaftMsg.VoteReq{
                 term: nextTerm, candidateId: n.id, lastLogIndex: lli, lastLogTerm: llt, preVote: true
             }})
@@ -1288,6 +1533,7 @@ fn (n: mut &RaftNode) startPreVote(nowMs: int) {
 }
 
 pub fn (n: mut &RaftNode) startElection(nowMs: int) {
+    if !n.isVoter(n.id) { return }
     n.role = ROLE_CANDIDATE
     n.inPreVote = false
     n.currentTerm += u64(1)
@@ -1295,12 +1541,12 @@ pub fn (n: mut &RaftNode) startElection(nowMs: int) {
     n.leaderId = -1
     n.lastHeardMs = nowMs
     if n.electionStartMs == 0 { n.electionStartMs = nowMs }
-    for p in 0..n.nPeers { n.votes[p] = (p == n.id) }
+    for p in 0..len(n.peerRoles) { n.votes[p] = (p == n.id) }
     n.saveMeta()
     let lli = n.lastLogIndex()
     let llt = n.lastLogTerm()
-    for p in 0..n.nPeers {
-        if p != n.id {
+    for p in 0..len(n.peerRoles) {
+        if p != n.id && n.isVoter(p) {
             append(mut &n.outbox, OutboundMsg{toPeer: p, msg: RaftMsg.VoteReq{
                 term: n.currentTerm, candidateId: n.id, lastLogIndex: lli, lastLogTerm: llt, preVote: false
             }})
@@ -1310,14 +1556,16 @@ pub fn (n: mut &RaftNode) startElection(nowMs: int) {
 
 pub fn (n: mut &RaftNode) tick(nowMs: int) {
     n.lastTickMs = nowMs
+    if !n.isActivePeer(n.id) { return }
     if n.role == ROLE_LEADER {
-        for p in 0..n.nPeers {
-            if p != n.id && (nowMs - n.lastSentMs[p]) >= n.heartbeatMs {
+        for p in 0..len(n.peerRoles) {
+            if p != n.id && n.isActivePeer(p) && (nowMs - n.lastSentMs[p]) >= n.heartbeatMs {
                 n.sendAppendTo(p, nowMs)
             }
         }
         return
     }
+    if !n.isVoter(n.id) { return }
     if (nowMs - n.lastHeardMs) >= n.electionTimeoutMs {
         n.role = ROLE_FOLLOWER
         n.startPreVote(nowMs)
@@ -1336,22 +1584,24 @@ pub fn (n: mut &RaftNode) propose(ops: &[]CatalogOp, nowMs: int): Result[u64, st
         return Err("wal write failed")
     }
     n.matchIndex[n.id] = idx
-    for p in 0..n.nPeers {
-        if p != n.id { n.sendAppendTo(p, nowMs) }
+    for p in 0..len(n.peerRoles) {
+        if p != n.id && n.isActivePeer(p) { n.sendAppendTo(p, nowMs) }
     }
     return Ok(idx)
 }
 
 fn (n: mut &RaftNode) advanceLeaderCommit() {
     if n.role != ROLE_LEADER { return }
-    let maj = (n.nPeers / 2) + 1
+    let vc = n.voterCount()
+    if vc <= 0 { return }
+    let maj = (vc / 2) + 1
     var newC = n.commitIndex
     var idx = n.lastLogIndex()
     while idx > n.commitIndex {
         if n.logTermAt(idx) == n.currentTerm {
             var cnt = 0
-            for p in 0..n.nPeers {
-                if n.matchIndex[p] >= idx { cnt += 1 }
+            for p in 0..len(n.peerRoles) {
+                if n.isVoter(p) && n.matchIndex[p] >= idx { cnt += 1 }
             }
             if cnt >= maj {
                 newC = idx
@@ -1417,12 +1667,19 @@ fn (n: mut &RaftNode) installSnapshot(msgTerm: u64, leaderId: int, snapIdx: u64,
     n.saveMeta()
     n.host.finishSwap()
     n.snapshotCount += 1
+    n.reloadMembershipFromStore()
     return true
 }
 
 pub fn (n: mut &RaftNode) handleMsg(fromPeer: int, m: &RaftMsg, nowMs: int) {
     match m {
         RaftMsg.VoteReq(term, candidateId, lastLogIndex, lastLogTerm, preVote) {
+            if !n.isVoter(n.id) || !n.isVoter(candidateId) {
+                append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.VoteResp{
+                    term: n.currentTerm, voterId: n.id, voteGranted: false, preVote: preVote
+                }})
+                return
+            }
             let leaseMs = if n.role == ROLE_LEADER { n.electionTimeoutMs } else { 35 }
             if n.leaderId >= 0 && (nowMs - n.lastHeardMs) < leaseMs {
                 append(mut &n.outbox, OutboundMsg{toPeer: fromPeer, msg: RaftMsg.VoteResp{
@@ -1458,24 +1715,28 @@ pub fn (n: mut &RaftNode) handleMsg(fromPeer: int, m: &RaftMsg, nowMs: int) {
             }})
         }
         RaftMsg.VoteResp(term, voterId, voteGranted, preVote) {
+            if !n.isVoter(n.id) { return }
+            let vc = n.voterCount()
+            if vc <= 0 { return }
+            let maj = (vc / 2) + 1
             if preVote {
                 if n.role != ROLE_FOLLOWER || !n.inPreVote { return }
                 if term > n.currentTerm { n.becomeFollower(term); return }
-                if voteGranted && voterId >= 0 && voterId < n.nPeers {
+                if voteGranted && n.isVoter(voterId) {
                     n.preVotes[voterId] = true
                     var cnt = 0
-                    for p in 0..n.nPeers { if n.preVotes[p] { cnt += 1 } }
-                    if cnt >= (n.nPeers / 2) + 1 { n.startElection(nowMs) }
+                    for p in 0..len(n.peerRoles) { if n.isVoter(p) && n.preVotes[p] { cnt += 1 } }
+                    if cnt >= maj { n.startElection(nowMs) }
                 }
                 return
             }
             if term > n.currentTerm { n.becomeFollower(term); return }
             if n.role != ROLE_CANDIDATE || term != n.currentTerm { return }
-            if voteGranted && voterId >= 0 && voterId < n.nPeers {
+            if voteGranted && n.isVoter(voterId) {
                 n.votes[voterId] = true
                 var cnt = 0
-                for p in 0..n.nPeers { if n.votes[p] { cnt += 1 } }
-                if cnt >= (n.nPeers / 2) + 1 { n.becomeLeader(nowMs) }
+                for p in 0..len(n.peerRoles) { if n.isVoter(p) && n.votes[p] { cnt += 1 } }
+                if cnt >= maj { n.becomeLeader(nowMs) }
             }
         }
         RaftMsg.AppendReq(term, leaderId, prevLogIndex, prevLogTerm, entries, leaderCommit) {
@@ -1552,7 +1813,7 @@ pub fn (n: mut &RaftNode) handleMsg(fromPeer: int, m: &RaftMsg, nowMs: int) {
             let _ns = needSnapshot
             if term > n.currentTerm { n.becomeFollower(term); return }
             if n.role != ROLE_LEADER || term != n.currentTerm { return }
-            if followerId < 0 || followerId >= n.nPeers { return }
+            if !n.isActivePeer(followerId) { return }
             if success {
                 n.lastHeardMs = nowMs
                 if matchIndex > n.matchIndex[followerId] { n.matchIndex[followerId] = matchIndex }
@@ -1585,7 +1846,7 @@ pub fn (n: mut &RaftNode) handleMsg(fromPeer: int, m: &RaftMsg, nowMs: int) {
         RaftMsg.SnapResp(term, followerId, success, matchIndex) {
             if term > n.currentTerm { n.becomeFollower(term); return }
             if n.role != ROLE_LEADER || term != n.currentTerm { return }
-            if followerId < 0 || followerId >= n.nPeers { return }
+            if !n.isActivePeer(followerId) { return }
             n.snapInFlight[followerId] = false
             if success {
                 n.lastHeardMs = nowMs

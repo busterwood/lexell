@@ -1,0 +1,263 @@
+// lexplex_dns.lxl -- RFC 1035 UDP :53 responder (*.lex, *.svc.lex) and /etc/resolv.conf + /etc/hosts container injection
+
+import "task"
+import "udp"
+import "fs"
+import "strings"
+import "./lexplex_conf" as conf
+
+pub type DnsState = record {
+    pub dnsMap: FastMap[str, u32]
+    pub dnsVersion: int
+    pub activeRootfs: []str
+    pub etcVersion: FastMap[str, int]
+    pub dnsQueries: int
+    pub dnsHits: int
+    pub dnsNxdomain: int
+}
+
+pub type DnsArg = record {
+    pub sock: udp.Socket
+    pub dns: task.Shared[DnsState]
+    pub stopFlag: task.Shared[conf.StopBox]
+}
+
+pub fn initDnsState(cfg: &conf.SysplexConf): DnsState {
+    var m: FastMap[str, u32] = newFastMap()
+    for p in &cfg.peers {
+        let pIpU = conf.parseIpv4U32(&p.ip)
+        if pIpU != u32(0) { m.put("node" + p.id.toStr(), pIpU) }
+    }
+    return DnsState{
+        dnsMap: m, dnsVersion: 1, activeRootfs: [], etcVersion: newFastMap(),
+        dnsQueries: 0, dnsHits: 0, dnsNxdomain: 0
+    }
+}
+
+pub fn buildHostsText(dns: &task.Shared[DnsState]): str {
+    var txt = "127.0.0.1 localhost\n"
+    dns.with(fn(d: mut &DnsState) {
+        for k in d.dnsMap.keys() {
+            let ip = d.dnsMap.getOr(&k, u32(0))
+            if ip != u32(0) {
+                txt += conf.formatIpv4U32(ip) + " " + k + ".lex " + k + "\n"
+            }
+        }
+    })
+    return txt
+}
+
+pub fn refreshActiveHosts(dns: &task.Shared[DnsState]) {
+    var roots: []str = []
+    var ver = 0
+    dns.with(fn(d: mut &DnsState) {
+        ver = d.dnsVersion
+        for rd in &d.activeRootfs { append(mut &roots, rd.clone()) }
+    })
+    if len(roots) == 0 { return }
+    let hostsTxt = buildHostsText(dns)
+    for rd in &roots {
+        let p = rd + "/etc/hosts"
+        let _mk = fs.mkdirAll(&(rd + "/etc"))
+        let _w = fs.writeAtomic(&p, &hostsTxt)
+        let _cm = fs.chmod(&p, 0x1a4)
+        dns.with(fn(d: mut &DnsState) { d.etcVersion.put(rd.clone(), ver) })
+    }
+}
+
+pub fn injectContainerEtc(rootDir: &str, dns: &task.Shared[DnsState]) {
+    if len(rootDir) == 0 { return }
+    var ver = 0
+    var upToDate = false
+    dns.with(fn(d: mut &DnsState) {
+        ver = d.dnsVersion
+        if d.etcVersion.getOr(rootDir, 0) == ver {
+            upToDate = true
+        }
+    })
+    if upToDate { return }
+    let etcDir = rootDir + "/etc"
+    let hostsTxt = buildHostsText(dns)
+    let _mk = fs.mkdirAll(&etcDir)
+    let resolvTxt = "nameserver 127.0.0.1\nsearch lex svc.lex\noptions single-request ndots:1\n"
+    let resPath = etcDir + "/resolv.conf"
+    let _wRes = fs.writeAtomic(&resPath, &resolvTxt)
+    let _cmRes = fs.chmod(&resPath, 0x1a4)
+    let nssPath = etcDir + "/nsswitch.conf"
+    if !fs.exists(&nssPath) {
+        let _wNss = fs.writeAtomic(&nssPath, "hosts: dns files\n")
+        let _cmNss = fs.chmod(&nssPath, 0x1a4)
+    }
+    let hostsPath = etcDir + "/hosts"
+    let _wHosts = fs.writeAtomic(&hostsPath, &hostsTxt)
+    let _cmHosts = fs.chmod(&hostsPath, 0x1a4)
+    dns.with(fn(d: mut &DnsState) {
+        d.etcVersion.put(rootDir.clone(), ver)
+    })
+}
+
+pub fn normalizeDnsKey(qname: &str): str {
+    var s = qname.clone()
+    while len(s) > 0 && s[len(s) - 1] == byte('.') {
+        s = s[0..(len(s) - 1)].toStr()
+    }
+    if strings.endsWith(&s, ".svc.cluster.local") {
+        s = s[0..(len(s) - 18)].toStr()
+    } else if strings.endsWith(&s, ".svc.lex") {
+        s = s[0..(len(s) - 8)].toStr()
+    } else if strings.endsWith(&s, ".lex") {
+        s = s[0..(len(s) - 4)].toStr()
+    }
+    return s
+}
+
+pub fn lookupDnsIp(baseName: &str, dns: &task.Shared[DnsState]): Option[u32] {
+    if len(baseName) == 0 { return None }
+    if baseName == "localhost" { return Some(u32(0x7f000001)) }
+    var found: Option[u32] = None
+    dns.with(fn(d: mut &DnsState) {
+        found = d.dnsMap.get(baseName)
+    })
+    return found
+}
+
+pub fn handleDnsPacket(sock: &udp.Socket, from: &udp.Addr, pkt: &[byte], dns: &task.Shared[DnsState]) {
+    let pktLen = len(pkt)
+    if pktLen < 12 { return }
+    let qdCount = (int(pkt[4]) << 8) | int(pkt[5])
+    if qdCount < 1 { return }
+
+    var pos = 12
+    var qname = ""
+    var ended = false
+    while pos < pktLen {
+        let llen = int(pkt[pos])
+        pos += 1
+        if llen == 0 {
+            ended = true
+            break
+        }
+        if (llen & 0xc0) != 0 || llen > 63 { return }
+        if pos + llen > pktLen { return }
+        if len(qname) > 0 {
+            if len(qname) + 1 + llen > 255 { return }
+            qname.addByte(byte('.'))
+        } else if llen > 255 {
+            return
+        }
+        for k in 0..llen {
+            var ch = pkt[pos + k]
+            if ch >= byte('A') && ch <= byte('Z') { ch = byte(int(ch) + 32) }
+            qname.addByte(ch)
+        }
+        pos += llen
+    }
+    if !ended || pos + 4 > pktLen { return }
+    let qtype = (int(pkt[pos]) << 8) | int(pkt[pos + 1])
+    let _qclass = (int(pkt[pos + 2]) << 8) | int(pkt[pos + 3])
+    let qEnd = pos + 4
+    if qEnd + 16 > 512 { return }
+
+    let baseName = normalizeDnsKey(&qname)
+    let ipOpt = lookupDnsIp(&baseName, dns)
+
+    var respLen = qEnd
+    var rcode = 3 // NXDOMAIN
+    var anCount = 0
+    var ansIp: u32 = u32(0)
+
+    match ipOpt {
+        Some(vip) {
+            rcode = 0
+            if qtype == 1 || qtype == 255 {
+                anCount = 1
+                ansIp = vip
+                respLen = qEnd + 16
+            } else {
+                anCount = 0
+            }
+            dns.with(fn(d: mut &DnsState) {
+                d.dnsQueries += 1
+                d.dnsHits += 1
+            })
+        }
+        None {
+            rcode = 3
+            anCount = 0
+            dns.with(fn(d: mut &DnsState) {
+                d.dnsQueries += 1
+                d.dnsNxdomain += 1
+            })
+        }
+    }
+
+    var resp = array(respLen, byte(0))
+    for i in 0..qEnd { resp[i] = pkt[i] }
+    resp[2] = byte(0x84 | (int(pkt[2]) & 0x79))
+    resp[3] = byte(0x80 | (rcode & 0x0f))
+    resp[4] = byte(0)
+    resp[5] = byte(1)
+    resp[6] = byte((anCount >> 8) & 0xff)
+    resp[7] = byte(anCount & 0xff)
+    resp[8] = byte(0)
+    resp[9] = byte(0)
+    resp[10] = byte(0)
+    resp[11] = byte(0)
+
+    if anCount == 1 {
+        resp[qEnd + 0] = byte(0xc0)
+        resp[qEnd + 1] = byte(0x0c)
+        resp[qEnd + 2] = byte(0)
+        resp[qEnd + 3] = byte(1)
+        resp[qEnd + 4] = byte(0)
+        resp[qEnd + 5] = byte(1)
+        resp[qEnd + 6] = byte(0)
+        resp[qEnd + 7] = byte(0)
+        resp[qEnd + 8] = byte(0)
+        resp[qEnd + 9] = byte(5)
+        resp[qEnd + 10] = byte(0)
+        resp[qEnd + 11] = byte(4)
+        resp[qEnd + 12] = byte((ansIp >> 24) & u32(0xff))
+        resp[qEnd + 13] = byte((ansIp >> 16) & u32(0xff))
+        resp[qEnd + 14] = byte((ansIp >> 8) & u32(0xff))
+        resp[qEnd + 15] = byte(ansIp & u32(0xff))
+    }
+
+    let _tx = sock.trySend(&resp, from)
+}
+
+pub fn dnsServerTask(arg: DnsArg): int {
+    let DnsArg{sock: sock, dns: dns, stopFlag: stopFlag} = move(arg)
+    var buf = array(512, byte(0))
+    var activeBurst = 0
+    while !conf.isStopping(&stopFlag) {
+        var handled = 0
+        while handled < 16 {
+            match sock.tryRecv(mut &buf) {
+                Ok(opt) {
+                    match opt {
+                        Some(dg) {
+                            handled += 1
+                            activeBurst = 100
+                            handleDnsPacket(&sock, &dg.from, &buf[0..dg.n], &dns)
+                        }
+                        None { break }
+                    }
+                }
+                Err(_) { break }
+            }
+        }
+        if handled == 0 {
+            var waitMs = 2
+            if activeBurst > 0 { activeBurst -= 1; waitMs = 1 }
+            match sock.recvFromFor(mut &buf, waitMs) {
+                Ok(dg) {
+                    activeBurst = 100
+                    handleDnsPacket(&sock, &dg.from, &buf[0..dg.n], &dns)
+                }
+                Err(_) {}
+            }
+        }
+    }
+    return 0
+}

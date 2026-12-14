@@ -1,0 +1,649 @@
+// lexplex_conf.lxl -- SysplexConf, PeerConf (Voter/Learner), dynamic keygen,
+// Ed25519 ELF/message signing & verification, NIC config, and shared HTTP/JSON helpers.
+
+import "task"
+import "net"
+import "io"
+import "fs"
+import "strings"
+import "crypto_ecc" as ecc
+import "crypto_hash" as ch
+import "./lexdb_repl_net" as raft
+import "./lexcas" as cas
+
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cIoctl(fd: i32, req: int, arg: mut &[byte]): i32 as "ioctl"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cFork(): i32 as "fork"
+extern "c" fn cExecl6(path: &[byte], arg0: &[byte], arg1: &[byte], arg2: &[byte], arg3: &[byte], arg4: &[byte], nullArg: int): i32 as "execl"
+extern "c" fn cExecv(path: &[byte], argv: &[ptr]): i32 as "execv"
+extern "c" fn cKill(pid: i32, sig: i32): i32 as "kill"
+extern "c" fn cWaitpid(pid: i32, status: mut &i32, opts: i32): i32 as "waitpid"
+extern "c" fn cPipe(fds: mut &[i32]): i32 as "pipe"
+extern "c" fn cDup2(oldfd: i32, newfd: i32): i32 as "dup2"
+extern "c" fn cReadFd(fd: i32, buf: mut &[byte], n: int): int as "read"
+extern "c" fn cWriteFd(fd: i32, buf: &[byte], n: int): int as "write"
+extern "c" fn cFsync(fd: i32): i32 as "fsync"
+extern "c" fn cOpenRW(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn cChroot(path: &[byte]): i32 as "chroot"
+extern "c" fn cChdir(path: &str): i32 as "chdir"
+extern "c" fn cExit(code: i32): never as "_exit"
+
+pub const ROLE_VOTER: byte   = 0
+pub const ROLE_LEARNER: byte = 1
+
+pub const SYS_UNAME: int                  = 63
+pub const SYS_LEXELL_SET_ENCLAVE: int     = 452
+pub const SYS_LEXELL_KEXEC_CORE: int      = 456
+pub const SYS_LEXELL_TEST_SOFT_TRAP: int  = 459
+pub const SYS_LEXELL_DROP_CAPS: int       = 468
+pub const SYS_LEXELL_SET_VIP_TABLE: int   = 473
+pub const SYS_LEXELL_SET_SERVICE_CTX: int = 474
+
+pub fn sysCall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int { return cSyscall(n, a1, a2, a3, a4, a5) }
+pub fn procFork(): i32 { return cFork() }
+pub fn procKill(pid: i32, sig: i32): i32 { return cKill(pid, sig) }
+pub fn procWaitpid(pid: i32, status: mut &i32, opts: i32): i32 { return cWaitpid(pid, status, opts) }
+pub fn procExecv(path: &[byte], argv: &[ptr]): i32 { return cExecv(path, argv) }
+pub fn procExecl6(path: &[byte], arg0: &[byte], arg1: &[byte], arg2: &[byte], arg3: &[byte], arg4: &[byte], nullArg: int): i32 {
+    return cExecl6(path, arg0, arg1, arg2, arg3, arg4, nullArg)
+}
+pub fn procChroot(path: &[byte]): i32 { return cChroot(path) }
+pub fn procChdir(path: &str): i32 { return cChdir(path) }
+pub fn procExit(code: i32): never { cExit(code) }
+pub fn fdPipe(fds: mut &[i32]): i32 { return cPipe(fds) }
+pub fn fdDup2(oldfd: i32, newfd: i32): i32 { return cDup2(oldfd, newfd) }
+pub fn fdRead(fd: i32, buf: mut &[byte], n: int): int { return cReadFd(fd, buf, n) }
+pub fn fdWrite(fd: i32, buf: &[byte], n: int): int { return cWriteFd(fd, buf, n) }
+pub fn fdClose(fd: i32): i32 { return cClose(fd) }
+pub fn fdOpenRW(path: &str, flags: i32, mode: u32): i32 { return cOpenRW(path, flags, mode) }
+pub fn fdFsync(fd: i32): i32 { return cFsync(fd) }
+
+pub type PeerConf = record {
+    pub id: int
+    pub ip: str
+    pub pubHex: str
+    pub pubBytes: []byte
+    pub role: byte
+}
+
+pub fn (p: &PeerConf) clone(): PeerConf {
+    return PeerConf{
+        id: p.id, ip: p.ip.clone(), pubHex: p.pubHex.clone(),
+        pubBytes: cloneBytes(&p.pubBytes), role: p.role
+    }
+}
+
+pub type SysplexConf = record {
+    pub nodeId: int
+    pub nodeRole: byte
+    pub ip: str
+    pub netmask: str
+    pub gateway: str
+    pub bcast: str
+    pub dbDir: str
+    pub syslogAddr: str
+    pub raftPort: int
+    pub gossipPort: int
+    pub httpPort: int
+    pub walCompact: int
+    pub clusterPub: []byte
+    pub operatorRootPub: []byte
+    pub nodeSeed: []byte
+    pub nodePub: []byte
+    pub nodeCert: []byte
+    pub peers: []PeerConf
+}
+
+pub type StopBox = record { pub stop: bool }
+
+pub fn isStopping(stopFlag: &task.Shared[StopBox]): bool {
+    var s = false
+    stopFlag.with(fn(f: mut &StopBox) { s = f.stop })
+    return s
+}
+
+pub fn cloneBytes(s: &[byte]): []byte {
+    var d: []byte = withCapacity(len(s))
+    for x in s { append(mut &d, x) }
+    return d
+}
+
+pub fn cStrBytes(s: &str): []byte {
+    var b: []byte = withCapacity(len(s) + 1)
+    for x in s.bytes() { append(mut &b, x) }
+    append(mut &b, byte(0))
+    return b
+}
+
+pub fn (c: &SysplexConf) clone(): SysplexConf {
+    var ps: []PeerConf = []
+    for p in &c.peers { append(mut &ps, p.clone()) }
+    return SysplexConf{
+        nodeId: c.nodeId, nodeRole: c.nodeRole, ip: c.ip.clone(), netmask: c.netmask.clone(),
+        gateway: c.gateway.clone(), bcast: c.bcast.clone(), dbDir: c.dbDir.clone(),
+        syslogAddr: c.syslogAddr.clone(), raftPort: c.raftPort, gossipPort: c.gossipPort,
+        httpPort: c.httpPort, walCompact: c.walCompact,
+        clusterPub: cloneBytes(&c.clusterPub), operatorRootPub: cloneBytes(&c.operatorRootPub),
+        nodeSeed: cloneBytes(&c.nodeSeed),
+        nodePub: cloneBytes(&c.nodePub), nodeCert: cloneBytes(&c.nodeCert), peers: ps
+    }
+}
+
+pub fn roleByteToStr(r: byte): str {
+    return if r == ROLE_LEARNER { "learner" } else { "voter" }
+}
+
+pub fn roleByteToRaft(r: byte): int {
+    return if r == ROLE_LEARNER { raft.PEER_LEARNER } else { raft.PEER_VOTER }
+}
+
+pub fn raftToRoleByte(r: int): byte {
+    return if r == raft.PEER_LEARNER { ROLE_LEARNER } else { ROLE_VOTER }
+}
+
+pub fn hexVal(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c) - int('0') }
+    if c >= byte('a') && c <= byte('f') { return 10 + int(c) - int('a') }
+    if c >= byte('A') && c <= byte('F') { return 10 + int(c) - int('A') }
+    return -1
+}
+
+pub fn toHex(b: &[byte]): str {
+    let digits = "0123456789abcdef"
+    var s = ""
+    for x in b {
+        s.addByte(digits[int(x) / 16])
+        s.addByte(digits[int(x) % 16])
+    }
+    return s
+}
+
+pub fn parseHex(s: &str): Result[[]byte, str] {
+    if len(s) % 2 != 0 { return Err("odd hex length") }
+    var out: []byte = withCapacity(len(s) / 2)
+    var i = 0
+    while i < len(s) {
+        let hi = hexVal(s[i])
+        let lo = hexVal(s[i + 1])
+        if hi < 0 || lo < 0 { return Err("bad hex digit") }
+        append(mut &out, byte(hi * 16 + lo))
+        i += 2
+    }
+    return Ok(out)
+}
+
+pub fn parseIpv4(s: &str): Option[[]byte] {
+    let parts = strings.splitByte(s, byte('.'))
+    if len(parts) != 4 { return None }
+    var b: []byte = []
+    for p in parts {
+        match strings.parseIntOpt(&p) {
+            Some(v) {
+                if v < 0 || v > 255 { return None }
+                append(mut &b, byte(v))
+            }
+            None { return None }
+        }
+    }
+    return Some(b)
+}
+
+pub fn parseIpv4U32(s: &str): u32 {
+    match parseIpv4(s) {
+        Some(b) { return (u32(b[0]) << 24) | (u32(b[1]) << 16) | (u32(b[2]) << 8) | u32(b[3]) }
+        None { return u32(0) }
+    }
+}
+
+pub fn formatIpv4U32(ip: u32): str {
+    let a = (ip >> 24) & u32(0xff)
+    let b = (ip >> 16) & u32(0xff)
+    let c = (ip >> 8) & u32(0xff)
+    let d = ip & u32(0xff)
+    return int(a).toStr() + "." + int(b).toStr() + "." + int(c).toStr() + "." + int(d).toStr()
+}
+
+pub fn keygenVoterCount(numNodes: int): int {
+    if numNodes == 5 || numNodes >= 6 { return 5 }
+    return 3
+}
+
+pub fn runKeygen(outDir: &str, numNodes: int, baseIp: &str): int {
+    if numNodes < 3 || numNodes > raft.MAX_CLUSTER_NODES {
+        eprintln("keygen error: --nodes must be between 3 and 16")
+        return 1
+    }
+    let baseOpt = parseIpv4(baseIp)
+    if baseOpt.isNone() {
+        eprintln("keygen error: invalid --base-ip: " + baseIp)
+        return 1
+    }
+    let bp = baseOpt.unwrap()
+    let b0 = int(bp[0]); let b1 = int(bp[1]); let b2 = int(bp[2]); let b3 = int(bp[3])
+    if b3 + numNodes - 1 > 254 {
+        eprintln("keygen error: IP range overflows /24 subnet from " + baseIp)
+        return 1
+    }
+
+    let _mk = fs.mkdirAll(outDir)
+    let rootSeed = ch.randomBytes(32).unwrap()
+    let rootPub = ecc.ed25519PublicKey(&rootSeed).unwrap()
+    let rootPubHex = toHex(&rootPub)
+    if io.write(&(outDir + "/operator_root.seed"), &(toHex(&rootSeed) + "\n")).isErr() {
+        eprintln("keygen write failed: operator_root.seed")
+        return 1
+    }
+    if io.write(&(outDir + "/operator_root.pub"), &(rootPubHex + "\n")).isErr() {
+        eprintln("keygen write failed: operator_root.pub")
+        return 1
+    }
+
+    let voterCap = keygenVoterCount(numNodes)
+    let gw = b0.toStr() + "." + b1.toStr() + "." + b2.toStr() + ".1"
+    let bcast = b0.toStr() + "." + b1.toStr() + "." + b2.toStr() + ".255"
+    var ips: []str = []
+    var pubs: []str = []
+    var certs: []str = []
+    var roles: []byte = []
+    for i in 0..numNodes {
+        let ns = ch.randomBytes(32).unwrap()
+        let np = ecc.ed25519PublicKey(&ns).unwrap()
+        let nc = raft.makeNodeCert(&rootSeed, i, &np).unwrap()
+        let seedPath = outDir + "/node" + i.toStr() + "_seed.key"
+        if io.write(&seedPath, &(toHex(&ns) + "\n")).isErr() {
+            eprintln("keygen write failed: " + seedPath)
+            return 1
+        }
+        append(mut &ips, b0.toStr() + "." + b1.toStr() + "." + b2.toStr() + "." + (b3 + i).toStr())
+        append(mut &pubs, toHex(&np))
+        append(mut &certs, toHex(&nc))
+        append(mut &roles, if i < voterCap { ROLE_VOTER } else { ROLE_LEARNER })
+    }
+    for i in 0..numNodes {
+        var txt = "node_id=" + i.toStr() + "\n" +
+                  "node_role=" + roleByteToStr(roles[i]) + "\n" +
+                  "ip=" + ips[i] + "\n" +
+                  "netmask=255.255.255.0\n" +
+                  "gateway=" + gw + "\n" +
+                  "bcast=" + bcast + "\n" +
+                  "db_dir=/mnt/sysplex.db\n" +
+                  "syslog_addr=" + ips[0] + ":5140\n" +
+                  "raft_port=9440\n" +
+                  "gossip_port=9441\n" +
+                  "http_port=9442\n" +
+                  "wal_compact=5\n" +
+                  "node_cert=" + certs[i] + "\n"
+        for j in 0..numNodes {
+            txt += "peer=" + j.toStr() + "," + ips[j] + "," + pubs[j] + "," + roleByteToStr(roles[j]) + "\n"
+        }
+        let path = outDir + "/node" + i.toStr() + ".conf"
+        if io.write(&path, &txt).isErr() {
+            eprintln("keygen write failed: " + path)
+            return 1
+        }
+    }
+    return 0
+}
+
+pub fn configureNic(ip: &str, netmask: &str, gateway: &str) {
+    if len(ip) == 0 { return }
+    let ipB = match parseIpv4(ip) { Some(x) { x } None { return } }
+    let fd = cSocket(i32(2), i32(2), i32(0)) // AF_INET, SOCK_DGRAM
+    if fd < i32(0) { return }
+
+    var ifr = array(40, byte(0))
+    let name = "eth0"
+    for i in 0..len(name) { ifr[i] = name[i] }
+    ifr[16] = byte(2) // AF_INET
+    for i in 0..4 { ifr[20 + i] = ipB[i] }
+    let _r1 = cIoctl(fd, 0x8916, mut &ifr) // SIOCSIFADDR
+
+    match parseIpv4(netmask) {
+        Some(nmB) {
+            var nm = array(40, byte(0))
+            for i in 0..len(name) { nm[i] = name[i] }
+            nm[16] = byte(2)
+            for i in 0..4 { nm[20 + i] = nmB[i] }
+            let _r2 = cIoctl(fd, 0x891c, mut &nm) // SIOCSIFNETMASK
+        }
+        None {}
+    }
+
+    match parseIpv4(gateway) {
+        Some(gwB) {
+            var rt = array(120, byte(0))
+            rt[24] = byte(2) // rt_gateway.sin_family = AF_INET
+            for i in 0..4 { rt[28 + i] = gwB[i] }
+            let _r3 = cIoctl(fd, 0x890b, mut &rt) // SIOCADDRT
+        }
+        None {}
+    }
+
+    let _rc = cClose(fd)
+}
+
+pub fn readSecretKey32(path: &str): Result[[]byte, str] {
+    let rawR = io.read(path)
+    if rawR.isErr() { return Err("read secret " + path + ": " + rawR.unwrapErr().toStr()) }
+    let raw = rawR.unwrap()
+    let rb = raw.bytes()
+    if len(rb) == 32 { return Ok(cloneBytes(rb)) }
+    let trimmed = strings.trim(&raw)
+    let dec = try parseHex(&trimmed)
+    if len(dec) != 32 { return Err("bad 32-byte key in " + path) }
+    return Ok(dec)
+}
+
+pub fn runSign(seedPath: &str, elfPath: &str): int {
+    let seedR = readSecretKey32(seedPath)
+    if seedR.isErr() {
+        eprintln("sign seed error: " + seedR.unwrapErr())
+        return 1
+    }
+    let seed = seedR.unwrap()
+    let elfR = io.read(elfPath)
+    if elfR.isErr() {
+        eprintln("sign elf read error: " + elfR.unwrapErr().toStr())
+        return 1
+    }
+    let elfRaw = elfR.unwrap()
+    let shaHex = cas.sha256Hex(elfRaw.bytes())
+    let msg = "LEXKERNEL-KEXEC-V1:" + shaHex
+    let sigR = ecc.ed25519Sign(&seed, msg.bytes())
+    if sigR.isErr() {
+        eprintln("sign failed: " + sigR.unwrapErr())
+        return 1
+    }
+    let sigHex = toHex(&sigR.unwrap())
+    println("{\"sha256\":\"" + shaHex + "\",\"sig\":\"" + sigHex + "\"}")
+    return 0
+}
+
+pub fn verifySignedElf(pubKey: &[byte], elfBytes: &[byte], sigHex: &str): Result[str, str] {
+    if len(pubKey) != 32 { return Err("SIGNATURE_INVALID") }
+    let sigR = parseHex(sigHex)
+    if sigR.isErr() { return Err("SIGNATURE_INVALID") }
+    let sigBytes = sigR.unwrap()
+    if len(sigBytes) != 64 { return Err("SIGNATURE_INVALID") }
+    let shaHex = cas.sha256Hex(elfBytes)
+    let msg = "LEXKERNEL-KEXEC-V1:" + shaHex
+    match ecc.ed25519Verify(pubKey, msg.bytes(), &sigBytes) {
+        Ok(valid) {
+            if valid { return Ok(shaHex) }
+            return Err("SIGNATURE_INVALID")
+        }
+        Err(_) { return Err("SIGNATURE_INVALID") }
+    }
+}
+
+pub fn loadConf(path: &str): Result[SysplexConf, str] {
+    let txtR = io.read(path)
+    if txtR.isErr() { return Err("read conf " + path + ": " + txtR.unwrapErr().toStr()) }
+    let txt = txtR.unwrap()
+    var cfg = SysplexConf{
+        nodeId: 0, nodeRole: ROLE_VOTER, ip: "10.42.0.11", netmask: "255.255.255.0",
+        gateway: "10.42.0.1", bcast: "10.42.0.255", dbDir: "/mnt/sysplex.db",
+        syslogAddr: "10.42.0.11:5140", raftPort: 9440, gossipPort: 9441,
+        httpPort: 9442, walCompact: 5,
+        clusterPub: [], operatorRootPub: [], nodeSeed: [], nodePub: [], nodeCert: [], peers: []
+    }
+    for rawLine in io.splitLines(&txt) {
+        let line = strings.trim(&rawLine)
+        if len(line) == 0 || line[0] == byte('#') { continue }
+        let eq = strings.indexOf(&line, "=", 0)
+        if eq <= 0 { continue }
+        let k = strings.trim(&line[0..eq])
+        let v = strings.trim(&line[eq + 1..len(line)])
+        if k == "node_id" { cfg.nodeId = strings.parseIntOpt(&v).unwrapOr(0) }
+        else if k == "node_role" { cfg.nodeRole = if v == "learner" { ROLE_LEARNER } else { ROLE_VOTER } }
+        else if k == "ip" { cfg.ip = v.clone() }
+        else if k == "netmask" { cfg.netmask = v.clone() }
+        else if k == "gateway" { cfg.gateway = v.clone() }
+        else if k == "bcast" { cfg.bcast = v.clone() }
+        else if k == "db_dir" { cfg.dbDir = v.clone() }
+        else if k == "syslog_addr" { cfg.syslogAddr = v.clone() }
+        else if k == "raft_port" { cfg.raftPort = strings.parseIntOpt(&v).unwrapOr(9440) }
+        else if k == "gossip_port" { cfg.gossipPort = strings.parseIntOpt(&v).unwrapOr(9441) }
+        else if k == "http_port" { cfg.httpPort = strings.parseIntOpt(&v).unwrapOr(9442) }
+        else if k == "wal_compact" { cfg.walCompact = strings.parseIntOpt(&v).unwrapOr(5) }
+        else if k == "cluster_pub" { cfg.clusterPub = try parseHex(&v) }
+        else if k == "node_seed" { cfg.nodeSeed = try parseHex(&v) }
+        else if k == "node_cert" { cfg.nodeCert = try parseHex(&v) }
+        else if k == "peer" {
+            let ps = strings.splitByte(&v, byte(','))
+            if len(ps) >= 3 {
+                let pid = strings.parseIntOpt(&ps[0]).unwrapOr(-1)
+                let pip = ps[1].clone()
+                let ppub = try parseHex(&ps[2])
+                var prole = ROLE_VOTER
+                if len(ps) >= 4 && strings.trim(&ps[3]) == "learner" { prole = ROLE_LEARNER }
+                append(mut &cfg.peers, PeerConf{id: pid, ip: pip, pubHex: ps[2].clone(), pubBytes: ppub, role: prole})
+            }
+        }
+    }
+    if fs.exists("/run/secrets/operator_root.pub") {
+        let opPub = try readSecretKey32("/run/secrets/operator_root.pub")
+        cfg.operatorRootPub = cloneBytes(&opPub)
+        if len(cfg.clusterPub) == 0 { cfg.clusterPub = opPub }
+    } else if len(cfg.clusterPub) == 32 {
+        cfg.operatorRootPub = cloneBytes(&cfg.clusterPub)
+    }
+    if fs.exists("/run/secrets/node_seed.key") {
+        cfg.nodeSeed = try readSecretKey32("/run/secrets/node_seed.key")
+    }
+    if len(cfg.operatorRootPub) != 32 { return Err("missing /run/secrets/operator_root.pub") }
+    if len(cfg.nodeSeed) != 32 { return Err("missing /run/secrets/node_seed.key") }
+    cfg.nodePub = try ecc.ed25519PublicKey(&cfg.nodeSeed)
+    return Ok(cfg)
+}
+
+// ---- Shared Proc, JSON, and HTTP Helpers
+
+pub fn parseProcU64(txt: &str, key: &str): u64 {
+    let idx = strings.indexOf(txt, key, 0)
+    if idx < 0 { return 0 }
+    var p = idx + len(key)
+    var val: u64 = 0
+    while p < len(txt) && txt[p] >= byte('0') && txt[p] <= byte('9') {
+        val = val * u64(10) + u64(int(txt[p]) - int('0'))
+        p += 1
+    }
+    return val
+}
+
+pub fn readRssKb(): int {
+    let st = io.read("/proc/self/status").unwrapOr("")
+    let idx = strings.indexOf(&st, "VmRSS:", 0)
+    if idx < 0 { return 0 }
+    var p = idx + 6
+    while p < len(st) && (st[p] == byte(' ') || st[p] == byte('\t')) { p += 1 }
+    var v = 0
+    while p < len(st) && st[p] >= byte('0') && st[p] <= byte('9') {
+        v = v * 10 + (int(st[p]) - int('0'))
+        p += 1
+    }
+    return v
+}
+
+pub fn asciiLower(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        out.addByte(if c >= byte('A') && c <= byte('Z') { byte(int(c) + 32) } else { c })
+    }
+    return out
+}
+
+pub fn jsonEscape(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let ch = s[i]
+        if ch == byte('"') { out += "\\\"" }
+        else if ch == byte('\\') { out += "\\\\" }
+        else if ch == byte('\n') || ch == byte('\r') { out.addByte(byte(' ')) }
+        else { out.addByte(ch) }
+    }
+    return out
+}
+
+pub fn parseJsonField(body: &str, key: &str): str {
+    let pat = "\"" + key + "\""
+    let idx = strings.indexOf(body, &pat, 0)
+    if idx < 0 { return "" }
+    var p = idx + len(pat)
+    while p < len(body) && (body[p] == byte(' ') || body[p] == byte(':')) { p += 1 }
+    if p >= len(body) || body[p] != byte('"') { return "" }
+    p += 1
+    var out = ""
+    while p < len(body) && body[p] != byte('"') {
+        out.addByte(body[p])
+        p += 1
+    }
+    return out
+}
+
+pub fn parseJsonInt(js: &str, key: &str): int {
+    let pat = "\"" + key + "\":"
+    let idx = strings.indexOf(js, &pat, 0)
+    if idx < 0 { return -1 }
+    var p = idx + len(pat)
+    while p < len(js) && js[p] == byte(' ') { p += 1 }
+    var neg = false
+    if p < len(js) && js[p] == byte('-') { neg = true; p += 1 }
+    if p >= len(js) || js[p] < byte('0') || js[p] > byte('9') { return -1 }
+    var v = 0
+    while p < len(js) && js[p] >= byte('0') && js[p] <= byte('9') {
+        v = v * 10 + (int(js[p]) - int('0'))
+        p += 1
+    }
+    return if neg { -v } else { v }
+}
+
+pub fn parseJsonBool(js: &str, key: &str): bool {
+    let pat = "\"" + key + "\""
+    let idx = strings.indexOf(js, &pat, 0)
+    if idx < 0 { return false }
+    var p = idx + len(pat)
+    while p < len(js) && (js[p] == byte(' ') || js[p] == byte(':')) { p += 1 }
+    if p + 4 <= len(js) && js[p..p + 4] == "true" { return true }
+    if p < len(js) && js[p] == byte('1') { return true }
+    return false
+}
+
+pub fn parsePromCounter(txt: &str, metricName: &str): int {
+    let prefix = metricName + " "
+    for ln in io.splitLines(txt) {
+        let t = strings.trim(&ln)
+        if strings.startsWith(&t, &prefix) {
+            let vStr = strings.trim(&t[len(prefix)..len(t)].toStr())
+            return strings.parseIntOpt(&vStr).unwrapOr(-1)
+        }
+    }
+    return -1
+}
+
+pub fn httpReply(c: &net.Conn, status: &str, body: &str) {
+    let hdr = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    let _w = c.writeStr(&hdr)
+}
+
+pub fn httpReplyProm(c: &net.Conn, body: &str) {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: " +
+              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    let _w = c.writeStr(&hdr)
+}
+
+pub fn httpReplyBytes(c: &net.Conn, data: &[byte]) {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+              len(data).toStr() + "\r\nConnection: close\r\n\r\n"
+    if c.writeStr(&hdr).isOk() && len(data) > 0 {
+        if c.write(data).isOk() && len(data) > 16384 {
+            var eofBuf = array(16, byte(0))
+            let _r = c.readFor(mut &eofBuf, 500)
+        }
+    }
+}
+
+pub fn httpCallFor(addr: &str, req: &str, ms: int): Result[str, str] {
+    let c = match net.connectFor(addr, ms) {
+        Ok(x) { x }
+        Err(e) { return Err(e.toStr()) }
+    }
+    let _nd = c.setNoDelay(true)
+    if c.writeStr(req).isErr() { return Err("write failed") }
+    var out = ""
+    var buf = array(4096, byte(0))
+    while true {
+        match c.readFor(mut &buf, ms) {
+            Ok(n) {
+                if n == 0 { break }
+                out += strFromBytes(&buf[0..n])
+            }
+            Err(_) { break }
+        }
+    }
+    return Ok(out)
+}
+
+pub fn httpCall(addr: &str, req: &str): Result[str, str] {
+    return httpCallFor(addr, req, 1500)
+}
+
+pub fn httpBody(resp: &str): str {
+    let p = strings.indexOf(resp, "\r\n\r\n", 0)
+    if p < 0 { return resp.clone() }
+    return resp[p + 4..len(resp)].toStr()
+}
+
+pub fn postJson(addr: &str, path: &str, body: &str): Result[str, str] {
+    let req = "POST " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nContent-Length: " +
+              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    let r = try httpCall(addr, &req)
+    return Ok(httpBody(&r))
+}
+
+pub fn readHttpRequest(c: &net.Conn, methodOut: mut &str, pathOut: mut &str, bodyOut: mut &str): bool {
+    var buf = array(4096, byte(0))
+    var total = 0
+    var hdrEnd = -1
+    while total < len(buf) {
+        let rr = c.readFor(mut &buf[total..len(buf)], 2000)
+        if rr.isErr() { return false }
+        let n = rr.unwrap()
+        if n == 0 { break }
+        total += n
+        let cur = strFromBytes(&buf[0..total])
+        let pos = strings.indexOf(&cur, "\r\n\r\n", 0)
+        if pos >= 0 { hdrEnd = pos + 4; break }
+    }
+    if hdrEnd < 0 { httpReply(c, "400 Bad Request", "{\"error\":\"bad request\"}\n"); return false }
+    let headStr = strFromBytes(&buf[0..hdrEnd])
+    var clen = 0
+    for hl in io.splitLines(&headStr) {
+        let low = asciiLower(&hl)
+        if strings.startsWith(&low, "content-length:") {
+            clen = strings.parseIntOpt(&strings.trim(&hl[15..len(hl)])).unwrapOr(0)
+        }
+    }
+    var bodyStr = strFromBytes(&buf[hdrEnd..total])
+    while len(bodyStr) < clen && total < len(buf) {
+        let rr = c.readFor(mut &buf[total..len(buf)], 2000)
+        if rr.isErr() { break }
+        let rn = rr.unwrap()
+        if rn == 0 { break }
+        total += rn
+        bodyStr = strFromBytes(&buf[hdrEnd..total])
+    }
+    if len(bodyStr) > clen && clen >= 0 { bodyStr = bodyStr[0..clen].toStr() }
+
+    let sp1 = strings.indexOf(&headStr, " ", 0)
+    let sp2 = if sp1 > 0 { strings.indexOf(&headStr, " ", sp1 + 1) } else { -1 }
+    if sp1 <= 0 || sp2 <= sp1 { httpReply(c, "400 Bad Request", "{\"error\":\"bad req line\"}\n"); return false }
+    methodOut = headStr[0..sp1].toStr()
+    pathOut = headStr[sp1 + 1..sp2].toStr()
+    bodyOut = bodyStr
+    return true
+}
