@@ -88,9 +88,11 @@ Moving 64 KiB–2 MiB buffers between processes on Linux typically copies bytes 
 - **`GRANT_MODE_SHARE_RO`:** Core 1 flips the sender's arena PTEs to read-only, sends the physical frame descriptor across `Ring1To0`, and Core 0 maps those **exact same physical RAM pages** read-only into the receiver's address space (`0x6100_0000_0000`). Writing from the receiver triggers hardware `#PF` (`SIGSEGV`); zero bytes are copied.
 - **`GRANT_MODE_MOVE`:** Core 1 detaches the pages from the sender and grants exclusive read-write ownership to the receiver, returning frames cleanly to the originating core's pool on release.
 
-Verified live on KVM (**Gates 18 & 30**):
-- **64 KiB `GRANT_MODE_SHARE_RO` (100 timed iterations, calibrated `RDTSC`):** **`13 µs` P50 / `20 µs` P99** (avg `13.6 µs`, **`0` bytes copied**, hardware `SIGSEGV` RO verified) vs. Linux 7.3.6 cross-core `pipe()` on identical KVM hardware at **`16 µs` P50 / `129 µs` P99** (`19.66 MiB` copied) — **6.45× tighter P99 tail latency**.
-- **32 KiB `GRANT_MODE_MOVE` (32 timed iterations):** **`13 µs` P50 / `18 µs` P99** (`0` bytes copied, `0` leaked frames) vs. Linux 7.3.6 `pipe()` at **`9 µs` P50 / `67 µs` P99** — **3.7× tighter P99**.
+Verified live on KVM (**Gates 18 & 30**, fixed **3.8 GHz `cpu-boost off`**, median of 3 runs via `benchmarks/run_vs_linux.py`):
+- **64 KiB `GRANT_MODE_SHARE_RO` (100 timed iterations, calibrated `RDTSC`):** **`17 µs` P50 / `26 µs` P99** (**`0` bytes copied**, hardware `SIGSEGV` RO verified) vs. Linux 7.3.6 cross-core `pipe()` on identical KVM hardware at **`16 µs` P50 / `134 µs` P99** (`19.66 MiB` copied) — **5.2× tighter P99 tail latency**.
+- **32 KiB `GRANT_MODE_MOVE` (32 timed iterations):** **`17 µs` P50 / `17 µs` P99** (`0` bytes copied, `0` leaked frames) vs. Linux 7.3.6 `pipe()` at **`12 µs` P50 / `71 µs` P99** — **4.2× tighter P99**.
+- **Verified Disk → HW `CRC32Q` → TSO4 Zero-Copy TCP (`100 × 4 KiB`):** **`61 µs` P50** (`0` I/O syscalls/req) vs. GCC `-O2` Linux 7.3.6 at **`78 µs` P50** (`3` syscalls/req) — **22% faster P50**.
+- **WLM Saturation (`64 × 4 KiB` reads under 2 saturating write+CPU workers):** **`39 → 40 µs` P50 (+1 µs)** and **`87 µs` saturated P99** vs. Linux 7.3.6 `O_DIRECT` + `nice(19)` at **`93 µs` saturated P99**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-bench-vs-linux-dark.svg">

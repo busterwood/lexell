@@ -105,8 +105,24 @@ Inspired by Tandem NonStop, a native service can opt into `ENCLAVE_F_SHADOW_PAIR
 
 ### 6. Keep your existing Linux software — upgrade only what matters
 You do not have to throw away your existing tools to adopt LexKernel. LexKernel runs **unmodified Linux x86-64 ELF binaries** — both static `musl` and dynamically linked `glibc` programs — right alongside native zero-syscall Lexell services.
-- **Already running live on KVM today:** unmodified Arch Linux `/usr/bin/lua`, unmodified Arch Linux `/usr/bin/sqlite3` on persistent `ext2`, static & dynamic `musl` `.so` (`dlopen`), 4-core `pthreads`, `epoll` TCP/HTTP servers, outbound TCP/UDP/`AF_UNIX`, and self-hosted `/bin/lxlc` compiling native binaries inside the guest in **27 ms**.
+- **Already running live on KVM today:** unmodified Arch Linux `/usr/bin/bash`, `/usr/bin/python3` (3.14.10), `/usr/bin/curl`, `/usr/bin/lua`, `/usr/bin/sqlite3` on persistent `ext2`, 8-core `pthreads`, `epoll` TCP/HTTP servers, and self-hosted `/bin/lxlc` compiling and live-upgrading LexKernel inside itself in **225 ms**.
 → Deep dive: **[Linux Binary Compatibility & Native Lexell Apps](lexell/kernel-poc/docs/LINUX_COMPAT_AND_APPS.md)**
+
+### 7. Hardware drivers that cannot crash your server
+Over 70% of Linux is device drivers — more than **30 million lines of privileged C code** running inside the core OS. If a network card or USB driver has a single memory bug, the entire machine crashes.
+
+LexKernel keeps its core kernel permanently tiny (**under 25,000 lines**) and runs complex vendor drivers (like Intel Ethernet cards and USB 3.x controllers) as **ordinary user-space apps**. To make that completely safe, it uses the **IOMMU** (*Input–Output Memory Management Unit* — called **Intel VT-d** on Intel CPUs and **AMD-Vi** on AMD CPUs): a hardware security guard built into every modern PC and server CPU that fences each plug-in card to its own small slice of RAM.
+- **Rogue hardware writes are physically blocked:** Even if a driver has a bug or is compromised, the CPU's IOMMU stops the hardware card from touching kernel memory or any other app's data.
+- **Instant self-healing without a reboot:** If a network or USB driver crashes, LexKernel automatically resets the card, revokes its memory access, and restarts a fresh copy in milliseconds while the rest of the OS keeps running.
+- **No microkernel slowdown:** Classic user-space drivers were slow because every packet had to be copied through the kernel multiple times. LexKernel hands data directly from the driver to your app via **zero-copy page grants** (0 bytes copied).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+  <img alt="Diagram showing a hardware card fenced by the CPU IOMMU (Intel VT-d / AMD-Vi) talking to a restartable user-space driver app, which hands data zero-copy to applications above a tiny under-25,000-line kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+</picture>
+
+→ Technical deep dive: **[Hardware Driver Strategy & IOMMU User-Space Architecture](lexell/kernel-poc/docs/DRIVER_ARCHITECTURE.md)**
 
 ---
 
@@ -122,31 +138,19 @@ You do not have to throw away your existing tools to adopt LexKernel. LexKernel 
 | **QoS / SLA under saturation** | `cgroups` (loses priority in I/O queues) | End-to-end **`EnclaveTag`** + **8 reserved hardware DMA slots** |
 | **Cross-core bulk IPC** | Byte copies + locks | **Zero-copy page-table grants** (`SHARE_RO` / `MOVE`) |
 | **Build toolchain** | Massive C codebase + GCC/Clang | **Native `lxlc --kernel --emit-obj`** (0.15 s build, **zero `gcc`**) |
-| **Vendor device drivers** | 30M+ LOC in Ring 0 (1 bug panics OS) | **IOMMU-fenced Ring-3 LexVFIO** (Ring 0 permanently `< 25K` LOC) |
+| **Vendor device drivers** | 30M+ LOC in kernel (1 bug panics OS) | **Hardware-fenced user-space apps** (IOMMU; core kernel `< 25K` LOC) |
 | **Linux binaries** | Native | **Unmodified static & dynamic ELF64** (134 syscalls and growing) |
-
-### 6. IOMMU-Fenced Ring-3 Drivers (**LexVFIO** — Ring 0 Permanently `< 25,000` LOC)
-
-Instead of recreating Linux's 30-million-line Ring-0 `drivers/` monolith, LexKernel keeps Ring 0 small (**24,037 LOC**) with standardized ring-buffer silicon (ACPI ECAM, Multi-Queue MSI-X NVMe, VirtIO 1.1+, UEFI GOP `/dev/fb0`), and runs complex vendor hardware (Intel `e1000e` NICs, xHCI USB 3.x) as **ordinary unprivileged Ring-3 processes** fenced by hardware **Intel VT-d IOMMU**:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
-  <img alt="LexVFIO IOMMU-fenced Ring-3 driver architecture showing hardware VT-d DMA fencing, UC MMIO BAR mapping, zero-syscall MSI-X LXL_CQE_F_IRQ delivery, zero-copy grants, and PCIe FLR auto-recovery" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
-</picture>
-
-→ Architecture spec: **[Hardware Driver Strategy & IOMMU User-Space Architecture](lexell/kernel-poc/docs/DRIVER_ARCHITECTURE.md)**
 
 ---
 
 ## Head-to-Head KVM Benchmarks: LexKernel vs. Linux 7.3.6
 
-Measured on identical QEMU 11.1.3 KVM guests (`-enable-kvm -cpu host -smp 2 -m 512M`, identical `virtio-blk-pci`, median of 3 runs via [`run_vs_linux.py`](lexell/kernel-poc/benchmarks/run_vs_linux.py)):
+Measured at **fixed 3.8 GHz (`cpu-boost off`)** on identical QEMU 11.1.3 KVM guests (`-enable-kvm -cpu host -smp 2 -m 512M`, identical `virtio-blk-pci`, median of 3 runs via [`run_vs_linux.py`](lexell/kernel-poc/benchmarks/run_vs_linux.py)):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
-  <img alt="Head-to-head KVM benchmark chart comparing LexKernel vs Linux 7.3.6 on 64 KiB and 32 KiB cross-core IPC latency (20 us vs 129 us P99), verified disk-to-CRC32C-to-TCP serving (65 us with 0 syscalls vs 61 us with 3 syscalls), and WLM disk read latency under load" src="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
+  <img alt="Head-to-head KVM benchmark chart at fixed 3.8 GHz (cpu-boost off) comparing LexKernel vs Linux 7.3.6 on 64 KiB and 32 KiB cross-core IPC latency (26 us vs 134 us and 17 us vs 71 us P99), verified disk-to-CRC32C-to-TCP serving (61 us with 0 syscalls vs 78 us with 3 syscalls — 22% faster), and WLM disk read latency under load (87 us vs 93 us P99)" src="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
 </picture>
 
 ---
@@ -157,13 +161,13 @@ Every run of `python3 lexell/kernel-poc/tests/test_kvm_e2e.py` builds the kernel
 
 | Capability | Live KVM Measurement (Gates 0–32) |
 |---|---|
-| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `178` `_Static_assert`s, static acyclic `< 12 KiB` stack proof, **`24,210` Ring-0 LOC (< 25K ceiling)**, `0` leaked frames across all 33 gates |
-| **Zero-GCC native kernel build** | Full kernel compiled directly to x86-64 ELF64 in **0.15 s** (542 KiB) |
+| **Compile-time & binary invariants** | `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers, `178` `_Static_assert`s, static acyclic `< 12 KiB` stack proof (post-`-O`), **`24,408` Ring-0 LOC (< 25K ceiling)**, `0` leaked frames across all 33 gates |
+| **Zero-GCC native kernel build (`-O`)** | Full kernel compiled directly to optimized x86-64 ELF64 (`lxlc --kernel --emit-obj -O` + HW `crc32q`) in **~0.2 s** (`580 KiB`) |
 | **In-guest self-compile & live self-hot-swap** | Inside LexellKernel: `lxlc` (**198 ms**) + `as` (**14 ms**) + `ld` (**12 ms**) + live `SYS_LEXELL_KEXEC_CORE` (**1 ms**) upgrades `0.1.0-shared-nothing` → `0.3.0-self-compiled-in-guest` with **0 reboot** |
 | **Zero-drop live HTTP hot-swap under load** | **50/50 HTTP 200 OK** across a live `v1 → v2` kernel swap mid-stream (**0 dropped requests**, **0 dropped tasks**) |
-| **WLM SLA latency under 100% batch saturation** | Unloaded `QOS_LATENCY_SLA`: **25 µs P50 / 38 µs P99**; under 2 saturating `QOS_BATCH_BG` CPU+disk workers (274 ops): **40 µs P50 / 59 µs P99** (0 tail-latency collapse, 0 batch starvation) |
-| **Chained Disk → CRC32C → Net channel** | `BLK_READ_4K → VERIFY_CRC32C → NET_SEND` + `NET_RECV`: **0 I/O syscalls**, 4,096 verified bytes delivered to host TCP client, corrupt CRC aborted with `-74` (`-EBADMSG`) and **0 corrupt bytes sent** |
-| **Zero-copy page-grant IPC & Shadow Pairs** | **Gate 30 microbench:** 64 KiB `SHARE_RO` = **`13 µs` P50 / `20 µs` P99** (`0` B copied, **6.45× tighter P99** than Linux 7.3.6 `pipe()` at `129 µs`); 32 KiB `MOVE` = **`13 µs` P50 / `18 µs` P99** (**3.7× tighter P99** than Linux `67 µs`); hardware `SIGSEGV` RO verified; Tandem shadow failover in **0 ms tick delta** |
+| **WLM SLA latency under 100% batch saturation** | Fixed 3.8 GHz: `QOS_LATENCY_SLA` **`39 → 40 µs` P50 (+1 µs)** and **`87 µs` saturated P99** (beating Linux 7.3.6 `O_DIRECT` + `nice(19)` at **`93 µs` saturated P99**), 0 batch starvation |
+| **Chained Disk → CRC32C → Net channel** | Fixed 3.8 GHz: `BLK_READ_4K → HW CRC32Q → TSO4 Zero-Copy NET_SEND`: **`61 µs` P50** (**22% faster than Linux 7.3.6** at **`78 µs` P50**), **0 I/O syscalls/req**, corrupt CRC aborted with `-74` (`-EBADMSG`) and **0 corrupt bytes sent** |
+| **Zero-copy page-grant IPC & Shadow Pairs** | Fixed 3.8 GHz (**Gate 30**): 64 KiB `SHARE_RO` = **`17 µs` P50 / `26 µs` P99** (`0` B copied, **5.2× tighter P99** than Linux 7.3.6 `pipe()` at `134 µs`); 32 KiB `MOVE` = **`17 µs` P50 / `17 µs` P99** (**4.2× tighter P99** than Linux `71 µs`); hardware `SIGSEGV` RO verified; Tandem shadow failover in **0 ms tick delta** |
 | **Dynamic N-core SMP & bare-metal hardware** | **8-core `-smp 8`** dynamic boot arenas (12 `musl` pthreads, O(1)-bucketed lock-free futex, TLB shootdowns, `live_pages=22`); **ACPI (`MADT`/`MCFG` ECAM/`DMAR`/`IVRS`/`FADT`)**, `IA32_PAT` WC+UC, **`/dev/fb0` WC `mmap`**, **2-queue MSI-X NVMe** (`17` IRQs across Cores 0 & 1) |
 | **Intel VT-d IOMMU & LexVFIO Ring-3 drivers** | **Gate 27:** VT-d blocked rogue DMA (`fault=0x200000 sid=0x0028 reason=0x05`) + Ring-3 NVMe via `LXL_CQE_F_IRQ` + crash/FLR/respawn (`gen 1→2→3`). **Gate 28:** Ring-3 Intel `e1000e` NIC (**0 NIC LOC in Ring 0**) with zero-copy `SQE_F_GRANT_VFIO_DMA` + `SIGKILL`/respawn (`6` live UDP echoes, `faults=0`). **Gate 29:** Ring-3 xHCI USB 3.x (**0 USB LOC in Ring 0**) HID + BOT mass storage (`33` IRQs, `faults=0`) |
 | **Pure-64-bit UEFI Appliance & Self-Healing Init** | **Gate 31:** PID 1 `lexinit` auto-respawns `SIGKILL`'d `e1000e_drv` (MSI-X steered to Core 1: `vfio_c1=11`) with real RFC 2131 DHCP (`10.0.2.15`) + concurrent `xhci_drv`. **Gate 32:** Real 82 MiB GPT UEFI disk (`lexell-os.img`) booted under **pure 64-bit OVMF UEFI** (zero BIOS, zero ISO), mounts GPT Partition 2 `ext2`, runs DHCP + UDP + xHCI, persists `/mnt/uefi_boot_ok.txt` (`e2fsck=0`) |

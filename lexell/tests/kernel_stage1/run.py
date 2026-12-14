@@ -267,9 +267,17 @@ def emit_obj_tests(compiler, cc, cwd, kernel_poc):
     reject(compiler, obj_dir, "smoke.lxl", ["--emit-obj"], rb"--emit-obj.*--kernel")
     reject(compiler, obj_dir, "smoke.lxl", ["--kernel", "--emit-c", "--emit-obj"], rb"--kernel.*--emit-c")
     reject(compiler, obj_dir, "smoke.lxl", ["--kernel", "--emit-obj", "--run"], rb"--kernel.*--emit-c")
+    reject(compiler, obj_dir, "smoke.lxl", ["--kernel", "--emit-c", "-O"], rb"--kernel.*--emit-c")
 
     expect(run([compiler, "smoke.lxl", "--kernel", "--emit-obj", "-o", "smoke_obj.o"], obj_dir),
            0, "emit smoke.lxl native .o")
+    expect(run([compiler, "smoke.lxl", "--kernel", "--emit-obj", "-O", "-o", "smoke_opt.o"], obj_dir),
+           0, "emit smoke.lxl native .o -O")
+    opt_disasm = expect(run(["objdump", "-d", "smoke_opt.o"], obj_dir), 0, "disassemble smoke_opt.o")
+    if re.search(rb"\block\b", opt_disasm, re.IGNORECASE) or re.search(rb"%[xyz]mm\d+", opt_disasm, re.IGNORECASE):
+        raise ValueError("smoke_opt.o must contain zero LOCK and zero XMM/YMM/ZMM instructions")
+    expect(run([compiler, "smoke.lxl", "--kernel", "--emit-obj", "-Os", "-o", "smoke_optsize.o"], obj_dir),
+           0, "emit smoke.lxl native .o -Os")
     expect(run(["readelf", "-a", "smoke_obj.o"], obj_dir), 0, "readelf smoke_obj.o")
 
     undefined = expect(run(["nm", "-P", "-u", "smoke_obj.o"], obj_dir), 0, "smoke_obj.o undef")

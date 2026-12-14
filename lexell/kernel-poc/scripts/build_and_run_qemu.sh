@@ -68,8 +68,8 @@ echo "[3/6] Assembling x86_64 Limine bootstrap & single-stack trap stubs..."
 "${AS}" --64 boot/trap.S -o "${BUILD_DIR}/trap.o"
 
 if [ "${EMIT_C}" -eq 0 ]; then
-    echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-obj, zero-GCC)..."
-    "${LEXELLC}" kernel/boot.lxl --kernel --emit-obj -L lib -o "${BUILD_DIR}/lexell_kernel.o"
+    echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-obj -O, zero-GCC)..."
+    "${LEXELLC}" kernel/boot.lxl --kernel --emit-obj -O -L lib -o "${BUILD_DIR}/lexell_kernel.o"
 else
     echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-c GPR-only mode)..."
     "${LEXELLC}" kernel/boot.lxl --kernel --emit-c -L lib > "${BUILD_DIR}/lexell_kernel.c"

@@ -1792,20 +1792,11 @@ def build_hotswap_kernel_v2(v2_dir: Path) -> Path:
         raise RuntimeError(f"Expected {v1_banner} in kernel/sched.lxl for kernel_v2 build")
     sched_path.write_text(sched_text.replace(v1_banner, v2_banner))
 
-    v2_c = v2_dir / "lexell_kernel_v2.c"
-    res = run_checked(
-        [str(LXLC), str(src_dir / "boot.lxl"), "--kernel", "--emit-c", "-L", str(KERNEL_POC / "lib")],
+    v2_o = v2_dir / "lexell_kernel_v2.o"
+    run_checked(
+        [str(LXLC), str(src_dir / "boot.lxl"), "--kernel", "--emit-obj", "-O", "-L", str(KERNEL_POC / "lib"), "-o", str(v2_o)],
         env={"LXL_LIB": str(LXL_LIB)},
     )
-    v2_c.write_text(res.stdout)
-
-    v2_o = v2_dir / "lexell_kernel_v2.o"
-    run_checked([
-        CC, "-m64", "-std=gnu11", "-O2", "-ffreestanding", "-fno-stack-protector",
-        "-fno-pic", "-fno-pie", "-fcf-protection=none", "-mno-red-zone",
-        "-mgeneral-regs-only", "-mcmodel=kernel",
-        "-c", str(v2_c), "-o", str(v2_o),
-    ])
 
     hs_o = v2_dir / "hotswap_v2.o"
     trap_o = v2_dir / "trap.o"
@@ -2113,6 +2104,7 @@ def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
             "-L", str(KERNEL_POC / "lib"),
             "--kernel",
             "--emit-obj",
+            "-O",
             "-o", str(kernel_o),
         ],
         env={"LXL_LIB": str(LXL_LIB)},

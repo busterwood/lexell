@@ -605,47 +605,94 @@ def format_markdown_summary(results: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+BOOST_FILE = Path("/sys/devices/system/cpu/cpufreq/boost")
+CPU_BOOST_HELPER = Path("/usr/local/sbin/cpu-boost")
+
+
+def read_sysfs_str(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def read_cpu_clock_info() -> dict[str, object]:
+    boost = read_sysfs_str(BOOST_FILE)
+    max_khz_s = read_sysfs_str(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"))
+    gov = read_sysfs_str(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"))
+    max_khz = int(max_khz_s) if max_khz_s.isdigit() else 0
+    return {
+        "boost": int(boost) if boost.isdigit() else -1,
+        "scaling_max_khz": max_khz,
+        "scaling_governor": gov,
+        "clock_ghz": round(max_khz / 1_000_000.0, 2) if max_khz > 0 else 0.0,
+    }
+
+
 def main() -> int:
     vmlinuz = find_linux_vmlinuz()
     print(f"Using Linux kernel: {vmlinuz}")
 
-    with tempfile.TemporaryDirectory(prefix="lexell-vs-linux-") as tmp:
-        tmpdir = Path(tmp)
+    boost_mode = os.environ.get("LXL_BOOST", "off").lower()
+    restore_boost = False
+    if boost_mode == "off" and BOOST_FILE.exists():
+        if read_sysfs_str(BOOST_FILE) != "0":
+            if CPU_BOOST_HELPER.exists():
+                rc = subprocess.run(["sudo", "-n", str(CPU_BOOST_HELPER), "off"], check=False).returncode
+                if rc == 0:
+                    restore_boost = True
+                else:
+                    raise RuntimeError("run_vs_linux.py: cannot turn CPU boost off; set LXL_BOOST=keep to override")
+            else:
+                raise RuntimeError(f"run_vs_linux.py: {CPU_BOOST_HELPER} missing; set LXL_BOOST=keep to override")
 
-        print("Building LexellKernel ELF...")
-        kbuild = tmpdir / "kernel_build"
-        e2e.run_checked(
-            [str(KERNEL_POC / "scripts" / "build_and_run_qemu.sh"), "--link-only"],
-            env={"BUILD_DIR": str(kbuild)},
+    try:
+        cpu_info = read_cpu_clock_info()
+        print(
+            f"Host CPU clock: boost={cpu_info['boost']} "
+            f"max={cpu_info['clock_ghz']} GHz gov={cpu_info['scaling_governor']}"
         )
-        kernel_elf = kbuild / "iso_root" / "boot" / "kernel.elf"
 
-        bin_dir = tmpdir / "bins"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        sources = {
-            "phase19_wlm_bench": KERNEL_POC / "userspace" / "phase19_wlm_bench.c",
-            "linux_wlm_bench": KERNEL_POC / "userspace" / "linux_wlm_bench.c",
-            "bench_grant_consumer": KERNEL_POC / "userspace" / "bench_grant_consumer.c",
-            "bench_grant_producer": KERNEL_POC / "userspace" / "bench_grant_producer.c",
-            "linux_ipc_bench": KERNEL_POC / "userspace" / "linux_ipc_bench.c",
-            "bench_chain_lexkernel": KERNEL_POC / "userspace" / "bench_chain_lexkernel.c",
-            "linux_chain_bench": KERNEL_POC / "userspace" / "linux_chain_bench.c",
-        }
-        bins: dict[str, Path] = {}
-        for name, src in sources.items():
-            out_elf = bin_dir / f"{name}.elf"
-            e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", str(src), "-o", str(out_elf)])
-            bins[name] = out_elf
+        with tempfile.TemporaryDirectory(prefix="lexell-vs-linux-") as tmp:
+            tmpdir = Path(tmp)
 
-        s1 = run_suite1_wlm(tmpdir, kernel_elf, vmlinuz, bins["phase19_wlm_bench"], bins["linux_wlm_bench"])
-        s2 = run_suite2_ipc(
-            tmpdir, kernel_elf, vmlinuz,
-            bins["bench_grant_consumer"], bins["bench_grant_producer"], bins["linux_ipc_bench"],
-        )
-        s3 = run_suite3_chain(
-            tmpdir, kernel_elf, vmlinuz,
-            bins["bench_chain_lexkernel"], bins["linux_chain_bench"],
-        )
+            print("Building LexellKernel ELF...")
+            kbuild = tmpdir / "kernel_build"
+            e2e.run_checked(
+                [str(KERNEL_POC / "scripts" / "build_and_run_qemu.sh"), "--link-only"],
+                env={"BUILD_DIR": str(kbuild)},
+            )
+            kernel_elf = kbuild / "iso_root" / "boot" / "kernel.elf"
+
+            bin_dir = tmpdir / "bins"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            sources = {
+                "phase19_wlm_bench": KERNEL_POC / "userspace" / "phase19_wlm_bench.c",
+                "linux_wlm_bench": KERNEL_POC / "userspace" / "linux_wlm_bench.c",
+                "bench_grant_consumer": KERNEL_POC / "userspace" / "bench_grant_consumer.c",
+                "bench_grant_producer": KERNEL_POC / "userspace" / "bench_grant_producer.c",
+                "linux_ipc_bench": KERNEL_POC / "userspace" / "linux_ipc_bench.c",
+                "bench_chain_lexkernel": KERNEL_POC / "userspace" / "bench_chain_lexkernel.c",
+                "linux_chain_bench": KERNEL_POC / "userspace" / "linux_chain_bench.c",
+            }
+            bins: dict[str, Path] = {}
+            for name, src in sources.items():
+                out_elf = bin_dir / f"{name}.elf"
+                e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", str(src), "-o", str(out_elf)])
+                bins[name] = out_elf
+
+            s1 = run_suite1_wlm(tmpdir, kernel_elf, vmlinuz, bins["phase19_wlm_bench"], bins["linux_wlm_bench"])
+            s2 = run_suite2_ipc(
+                tmpdir, kernel_elf, vmlinuz,
+                bins["bench_grant_consumer"], bins["bench_grant_producer"], bins["linux_ipc_bench"],
+            )
+            s3 = run_suite3_chain(
+                tmpdir, kernel_elf, vmlinuz,
+                bins["bench_chain_lexkernel"], bins["linux_chain_bench"],
+            )
+    finally:
+        if restore_boost:
+            subprocess.run(["sudo", "-n", str(CPU_BOOST_HELPER), "on"], check=False)
 
     qemu_ver = subprocess.run([e2e.QEMU, "--version"], capture_output=True, text=True, check=False).stdout.splitlines()[0]
     results = {
@@ -654,6 +701,7 @@ def main() -> int:
         "linux_release": vmlinuz.parent.name,
         "qemu_version": qemu_ver,
         "qemu_machine_args": "-enable-kvm -cpu host -smp 2 -m 512M (identical virtio-blk-pci num-queues=2,vectors=3,disable-legacy=on)",
+        "cpu_clock": cpu_info,
         "runs_per_suite": RUNS_PER_SUITE,
         "suite1_wlm": s1,
         "suite2_ipc": s2,

@@ -3907,10 +3907,24 @@ fn (g: &Gen) mathInline(e: int): bool {
     return nargs == 3 && name == "fma"
 }
 
+// Whether the call e is a kernel CRC32C intrinsic (lxl_crc32_u64 or lxl_crc32_u8),
+// generated inline with a single pure-GPR instruction (uses only rax, rcx and the frame).
+fn (g: &Gen) crc32InlineKind(e: int): int {
+    let n = g.u.nodes[e]
+    let c = n.a
+    if g.u.nk(c) != ir.E_DECAY || g.u.nk(g.u.nodes[c].a) != ir.E_FUNC { return 0 }
+    let direct = g.u.nodes[g.u.nodes[c].a].a
+    let f = &g.u.funcs[direct]
+    if f.body >= 0 || !f.isExtern || g.u.listLen(n.b) != 2 { return 0 }
+    if f.asmName == "intrinsic:lxl_crc32_u64" { return 8 }
+    if f.asmName == "intrinsic:lxl_crc32_u8" { return 1 }
+    return 0
+}
+
 // Whether the call e of a runtime function is generated inline by inlineRt with no call, and
 // changes no register but rax, rcx and rdx (and the frame).
 fn (g: &Gen) quietRt(e: int): bool {
-    if g.checkedOp(e).k >= 0 || g.mathInline(e) { return true }
+    if g.checkedOp(e).k >= 0 || g.mathInline(e) || g.crc32InlineKind(e) > 0 { return true }
     let name = g.rtName(e)
     if name == "" { return false }
     let n = g.u.nodes[e]
@@ -7303,6 +7317,9 @@ fn (g: &Gen) pure(x: int): bool {
     let k = n.k
     if k == ir.E_ASSIGN || k == ir.E_POSTINC || k == ir.E_CLIT { return false }
     if k == ir.E_CALL {
+        if g.crc32InlineKind(x) > 0 {
+            return g.pure(g.u.listAt(n.b, 0)) && g.pure(g.u.listAt(n.b, 1))
+        }
         let c = n.a
         if g.u.nk(c) != ir.E_DECAY || g.u.nk(g.u.nodes[c].a) != ir.E_FUNC { return false }
         let name = &g.u.funcs[g.u.nodes[g.u.nodes[c].a].a].name
@@ -8803,6 +8820,11 @@ fn (g: mut &Gen) genTo(e: int, dst: int) {
     } else if k == ir.E_CALL {
         if dst != RAX && !g.isAggr(t) && !g.isFV(t) && !g.is128(t) && g.checkedOp(e).k < 0 &&
             g.inlineTarget(e, false, g.loops) < 0 {
+            let crcSz = g.crc32InlineKind(e)
+            if crcSz > 0 {
+                g.genCrc32To(e, crcSz, dst)
+                return
+            }
             let rtName = g.rtName(e)
             if (rtName == "rt_str_byte" || rtName == "rt_str_word") && g.u.listLen(n.b) == 3 && g.isWhere(g.u.listAt(n.b, 2)) {
                 g.byteDest = dst
@@ -11439,6 +11461,44 @@ fn (g: mut &Gen) inlineMath(e: int, name: &str): bool {
     return false
 }
 
+fn (g: mut &Gen) emitCrc32Src(sz: int, dst: int, s: Src) {
+    if s.imm {
+        g.setRI(RCX, s.v)
+        if sz == 8 { g.a.crc32q(dst, RCX) } else { g.a.crc32b(dst, RCX) }
+    } else if s.r == -2 {
+        if sz == 8 { g.a.crc32qRM(dst, s.m) } else { g.a.crc32bRM(dst, s.m) }
+    } else {
+        if sz == 8 { g.a.crc32q(dst, s.r) } else { g.a.crc32b(dst, s.r) }
+    }
+}
+
+fn (g: mut &Gen) genCrc32To(e: int, sz: int, dst: int) {
+    let n = g.u.nodes[e]
+    let a = g.u.listAt(n.b, 0)
+    let b = g.u.listAt(n.b, 1)
+    if dst != RAX {
+        if g.srcOnly(b) && !g.srcUsesReg(b, dst) {
+            g.genTo(a, dst)
+            g.emitCrc32Src(sz, dst, g.pairSrc(-1, b))
+            return
+        }
+        if g.preservesDst(b, dst) && !g.usesRegTree(b, dst) {
+            g.genTo(a, dst)
+            let prevBusy = g.dstBusy
+            g.dstBusy = prevBusy | (1 << dst)
+            g.genTo(b, RAX)
+            g.dstBusy = prevBusy
+            if sz == 8 { g.a.crc32q(dst, RAX) } else { g.a.crc32b(dst, RAX) }
+            return
+        }
+        g.genCrc32To(e, sz, RAX)
+        g.a.movDead(dst, RAX)
+        return
+    }
+    let s = g.pairSrc(a, b)
+    g.emitCrc32Src(sz, RAX, s)
+}
+
 fn (g: &Gen) allF(pts: &[]int): bool {
     for t in pts {
         if !g.isF(t) { return false }
@@ -11469,6 +11529,12 @@ fn (g: mut &Gen) genCall(e: int) {
             g.destUsed = false
             return
         }
+    }
+    let crcSz = g.crc32InlineKind(e)
+    if crcSz > 0 {
+        g.genCrc32To(e, crcSz, RAX)
+        g.destUsed = false
+        return
     }
     if direct >= 0 && g.u.funcs[direct].body < 0 && !g.u.funcs[direct].isExtern {
         let rtName = g.u.funcs[direct].name.clone()      // a copy: inlineRt takes g mutably
@@ -14538,6 +14604,14 @@ fn (g: mut &Gen) genBareStubs() {
             g.a.ret()
         } else if name == "lxl_mmio_write64" || name == "lxl_store_release_u64" {
             g.a.store(8, x64.mem(RDI, 0), RSI)
+            g.a.ret()
+        } else if name == "lxl_crc32_u64" {
+            g.a.movRR(8, RAX, RDI)
+            g.a.crc32q(RAX, RSI)
+            g.a.ret()
+        } else if name == "lxl_crc32_u8" {
+            g.a.movRR(4, RAX, RDI)
+            g.a.crc32b(RAX, RSI)
             g.a.ret()
         } else if name == "lxl_sti_hlt" {
             g.a.sti()
