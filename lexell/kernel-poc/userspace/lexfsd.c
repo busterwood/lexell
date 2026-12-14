@@ -182,8 +182,22 @@ static void init_crc32c(void) {
 }
 static uint32_t crc32c_raw(uint32_t crc, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
-    for (size_t i = 0; i < len; i++) crc = (crc >> 8) ^ crc32c_tab[(crc ^ p[i]) & 0xffU];
-    return crc;
+    uint64_t acc = crc;
+    while (len >= 8 && (((uintptr_t)p) & 7U) != 0) {
+        __asm__ volatile("crc32b %1, %0" : "+r"(acc) : "rm"(*p));
+        p++; len--;
+    }
+    while (len >= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        __asm__ volatile("crc32q %1, %0" : "+r"(acc) : "rm"(v));
+        p += 8; len -= 8;
+    }
+    while (len > 0) {
+        __asm__ volatile("crc32b %1, %0" : "+r"(acc) : "rm"(*p));
+        p++; len--;
+    }
+    return (uint32_t)acc;
 }
 
 struct cache_slot_meta {
@@ -263,6 +277,11 @@ struct lexfs_state {
 
     uint64_t tx_meta[MAX_TX_DIRTY];
     int      tx_meta_cnt;
+    uint32_t dirty_count;
+    uint32_t j_used_blks;
+    int      j_has_uncheckpointed;
+    int      tx_dirty;
+    int      in_tx_commit;
 };
 
 static uint32_t g_cache_mb_cfg = DEFAULT_CACHE_MB;
@@ -414,6 +433,22 @@ static int32_t cache_lookup_slot(uint64_t blk) {
     return -1;
 }
 
+static inline void mark_slot_dirty(struct cache_slot_meta *m) {
+    if (!m->dirty) {
+        m->dirty = 1;
+        G.dirty_count++;
+    }
+}
+
+static inline void clear_slot_dirty(struct cache_slot_meta *m) {
+    if (m->dirty) {
+        m->dirty = 0;
+        if (G.dirty_count > 0) G.dirty_count--;
+    }
+}
+
+static int tx_commit(int crash_before_checkpoint, int do_checkpoint);
+
 static void cache_invalidate_all(void) {
     for (uint32_t i = 0; i < G.num_slots; i++) {
         G.cache_meta[i].valid = 0;
@@ -428,6 +463,11 @@ static void cache_invalidate_all(void) {
     G.valid_slots = 0;
     G.pinned_ro_pages = 0;
     G.tx_meta_cnt = 0;
+    G.dirty_count = 0;
+    G.j_used_blks = 0;
+    G.j_has_uncheckpointed = 0;
+    G.tx_dirty = 0;
+    G.in_tx_commit = 0;
 }
 
 static int32_t alloc_cache_slot(void) {
@@ -444,8 +484,15 @@ static int32_t alloc_cache_slot(void) {
             continue;
         }
         if (m->dirty) {
-            if (blk_write_raw(m->blk_no, slot_ptr(s)) != 0) return -1;
-            m->dirty = 0;
+            if (m->is_meta) {
+                if (G.in_tx_commit) continue;
+                if (tx_commit(0, 1) != 0) return -1;
+                if (!m->valid) return (int32_t)s;
+                if (m->pin_count > 0 || m->dirty) continue;
+            } else {
+                if (blk_write_raw(m->blk_no, slot_ptr(s)) != 0) return -1;
+                clear_slot_dirty(m);
+            }
         }
         cache_hash_remove(s, m->blk_no);
         m->valid = 0;
@@ -462,7 +509,7 @@ static uint8_t *cache_get_ex(uint64_t blk, int for_write, int is_meta, int skip_
         G.cache_hits++;
         struct cache_slot_meta *m = &G.cache_meta[slot];
         m->ref_bit = 1;
-        if (for_write) m->dirty = 1;
+        if (for_write) mark_slot_dirty(m);
         if (is_meta) m->is_meta = 1;
         if (pin_ro) {
             if (m->pin_count == 0) G.pinned_ro_pages++;
@@ -480,7 +527,8 @@ static uint8_t *cache_get_ex(uint64_t blk, int for_write, int is_meta, int skip_
     struct cache_slot_meta *m = &G.cache_meta[slot];
     m->blk_no = blk;
     m->valid = 1;
-    m->dirty = (uint8_t)(for_write ? 1 : 0);
+    m->dirty = 0;
+    if (for_write) mark_slot_dirty(m);
     m->is_meta = (uint8_t)(is_meta ? 1 : 0);
     m->ref_bit = 1;
     m->pin_count = pin_ro ? 1U : 0U;
@@ -537,14 +585,14 @@ static int flush_data_blocks(void) {
             n++;
             if (n == MAX_BLK_BATCH) {
                 if (blk_batch_submit(reqs, n) != 0) return -EIO;
-                for (int k = 0; k < n; k++) G.cache_meta[slots[k]].dirty = 0;
+                for (int k = 0; k < n; k++) clear_slot_dirty(&G.cache_meta[slots[k]]);
                 n = 0;
             }
         }
     }
     if (n > 0) {
         if (blk_batch_submit(reqs, n) != 0) return -EIO;
-        for (int k = 0; k < n; k++) G.cache_meta[slots[k]].dirty = 0;
+        for (int k = 0; k < n; k++) clear_slot_dirty(&G.cache_meta[slots[k]]);
     }
     return 0;
 }
@@ -564,7 +612,7 @@ static int flush_all_dirty_blocks(void) {
             if (n == MAX_BLK_BATCH) {
                 if (blk_batch_submit(reqs, n) != 0) return -EIO;
                 for (int k = 0; k < n; k++) {
-                    G.cache_meta[slots[k]].dirty = 0;
+                    clear_slot_dirty(&G.cache_meta[slots[k]]);
                     G.cache_meta[slots[k]].is_meta = 0;
                 }
                 n = 0;
@@ -574,7 +622,7 @@ static int flush_all_dirty_blocks(void) {
     if (n > 0) {
         if (blk_batch_submit(reqs, n) != 0) return -EIO;
         for (int k = 0; k < n; k++) {
-            G.cache_meta[slots[k]].dirty = 0;
+            clear_slot_dirty(&G.cache_meta[slots[k]]);
             G.cache_meta[slots[k]].is_meta = 0;
         }
     }
@@ -777,6 +825,8 @@ static int ensure_inode_bmap_init(uint32_t g, uint8_t *gd) {
     return 0;
 }
 
+static uint32_t blk_alloc_hint[32];
+
 static uint64_t alloc_block(uint32_t hint_group) {
     for (uint32_t pass = 0; pass < G.groups_count; pass++) {
         uint32_t g = (hint_group + pass) % G.groups_count;
@@ -790,10 +840,14 @@ static uint64_t alloc_block(uint32_t hint_group) {
         uint8_t *bm = blk_get_meta_rw(bb);
         if (!bm) return 0;
         uint32_t gcnt = group_block_count(g);
-        for (uint32_t b = 0; b < gcnt; b++) {
+        uint32_t start = (g < 32 && blk_alloc_hint[g] < gcnt) ? blk_alloc_hint[g] : 0;
+        for (uint32_t off = 0; off < gcnt; off++) {
+            uint32_t b = start + off;
+            if (b >= gcnt) b -= gcnt;
             if (!(bm[b >> 3] & (1U << (b & 7)))) {
                 uint64_t pblk = group_start_block(g) + b;
                 bm[b >> 3] |= (uint8_t)(1U << (b & 7));
+                if (g < 32) blk_alloc_hint[g] = b + 1;
                 gd_set_u32_lohi(gd, 0x0C, 0x2C, fb - 1);
                 gd_update_bitmap_csum(g, gd, 0, bm);
                 adjust_sb_free_counts(-1, 0);
@@ -818,6 +872,7 @@ static void free_block(uint64_t pblk) {
     if (!bm) return;
     if (bm[b >> 3] & (1U << (b & 7))) {
         bm[b >> 3] &= (uint8_t)~(1U << (b & 7));
+        if (g < 32 && b < blk_alloc_hint[g]) blk_alloc_hint[g] = b;
         uint32_t fb = gd_get_u32_lohi(gd, 0x0C, 0x2C);
         gd_set_u32_lohi(gd, 0x0C, 0x2C, fb + 1);
         gd_update_bitmap_csum(g, gd, 0, bm);
@@ -1371,18 +1426,76 @@ static int jbd2_replay_on_mount(void) {
     return 0;
 }
 
-static int tx_commit(int crash_before_checkpoint) {
+static int flush_tx_batch1(struct blk_batch_req *batch1, int *b1_cnt, int32_t *data_slots, int *d_cnt) {
+    if (*b1_cnt <= 0) return 0;
+    if (blk_batch_submit(batch1, *b1_cnt) != 0) return -EIO;
+    for (int k = 0; k < *d_cnt; k++) {
+        clear_slot_dirty(&G.cache_meta[data_slots[k]]);
+    }
+    *b1_cnt = 0;
+    *d_cnt = 0;
+    return 0;
+}
+
+static int checkpoint_journal(void) {
+    if (!G.has_journal || !G.j_map) {
+        int rc = flush_all_dirty_blocks();
+        if (rc == 0) {
+            G.j_has_uncheckpointed = 0;
+            G.j_used_blks = 0;
+        }
+        return rc;
+    }
+    uint8_t *blk0 = blk_get_meta_rw(0);
+    if (!blk0) return -EIO;
+    uint32_t old_incompat = get32(blk0 + 1024, 0x60);
+    put32(blk0 + 1024, 0x60, old_incompat & ~INCOMPAT_RECOVER);
+    sb_update_csum(blk0);
+    if (flush_all_dirty_blocks() != 0) return -EIO;
+
+    if (!G.jsb_valid) {
+        if (blk_read_raw(G.j_map[0], G.jsb_buf) != 0) return -EIO;
+        G.jsb_valid = 1;
+    }
+    put32be(G.jsb_buf, 24, G.j_seq);
+    put32be(G.jsb_buf, 28, 0);
+    jbd2_update_jsb_csum(G.jsb_buf);
+    struct blk_batch_req batch4;
+    batch4.byte_off = G.part_offset + G.j_map[0] * 4096ULL;
+    batch4.buf_va = (uint64_t)(uintptr_t)G.jsb_buf;
+    batch4.is_write = 1;
+    batch4.pad = 0;
+    if (blk_batch_submit(&batch4, 1) != 0) return -EIO;
+    G.j_has_uncheckpointed = 0;
+    G.j_used_blks = 0;
+    return 0;
+}
+
+static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
     if (G.tx_meta_cnt == 0) {
-        return flush_data_blocks();
+        int rc = flush_data_blocks();
+        if (rc != 0) return rc;
+        G.tx_dirty = 0;
+        if (do_checkpoint && G.j_has_uncheckpointed) {
+            G.in_tx_commit = 1;
+            rc = checkpoint_journal();
+            G.in_tx_commit = 0;
+            return rc;
+        }
+        return 0;
     }
 
     if (!G.has_journal || !G.j_map) {
-        return flush_all_dirty_blocks();
+        int rc = flush_all_dirty_blocks();
+        if (rc == 0) G.tx_dirty = 0;
+        return rc;
     }
+
+    G.in_tx_commit = 1;
 
     /* Ensure block 0 has INCOMPAT_RECOVER set during active journal window */
     uint8_t *blk0 = blk_get_meta_rw(0);
-    if (!blk0) return -EIO;
+    if (!blk0) { G.in_tx_commit = 0; return -EIO; }
     uint32_t old_incompat = get32(blk0 + 1024, 0x60);
     put32(blk0 + 1024, 0x60, old_incompat | INCOMPAT_RECOVER);
     sb_update_csum(blk0);
@@ -1417,16 +1530,44 @@ static int tx_commit(int crash_before_checkpoint) {
             b1_cnt++;
             data_slots[d_cnt++] = (int32_t)i;
             if (b1_cnt == MAX_BLK_BATCH) {
-                if (blk_batch_submit(batch1, b1_cnt) != 0) return -EIO;
-                b1_cnt = 0;
+                for (int a = 1; a < b1_cnt; a++) {
+                    struct blk_batch_req kr = batch1[a];
+                    int32_t ks = data_slots[a];
+                    int b = a - 1;
+                    while (b >= 0 && batch1[b].byte_off > kr.byte_off) {
+                        batch1[b + 1] = batch1[b];
+                        data_slots[b + 1] = data_slots[b];
+                        b--;
+                    }
+                    batch1[b + 1] = kr;
+                    data_slots[b + 1] = ks;
+                }
+                if (flush_tx_batch1(batch1, &b1_cnt, data_slots, &d_cnt) != 0) {
+                    G.in_tx_commit = 0;
+                    return -EIO;
+                }
             }
+        }
+    }
+    if (b1_cnt > 1) {
+        for (int a = 1; a < b1_cnt; a++) {
+            struct blk_batch_req kr = batch1[a];
+            int32_t ks = data_slots[a];
+            int b = a - 1;
+            while (b >= 0 && batch1[b].byte_off > kr.byte_off) {
+                batch1[b + 1] = batch1[b];
+                data_slots[b + 1] = data_slots[b];
+                b--;
+            }
+            batch1[b + 1] = kr;
+            data_slots[b + 1] = ks;
         }
     }
 
     for (int i = 0; i < G.tx_meta_cnt; i++) {
         uint64_t hblk = G.tx_meta[i];
         const uint8_t *src = blk_get_ro(hblk);
-        if (!src) return -EIO;
+        if (!src) { G.in_tx_commit = 0; return -EIO; }
         uint8_t *jbuf = G.jbuf_arena + ((size_t)i << 12);
         memcpy(jbuf, src, 4096);
         uint32_t tflags = (i == 0 ? 0U : JBD2_FLAG_SAME_UUID);
@@ -1460,8 +1601,10 @@ static int tx_commit(int crash_before_checkpoint) {
         batch1[b1_cnt].pad = 0;
         b1_cnt++;
         if (b1_cnt == MAX_BLK_BATCH) {
-            if (blk_batch_submit(batch1, b1_cnt) != 0) return -EIO;
-            b1_cnt = 0;
+            if (flush_tx_batch1(batch1, &b1_cnt, data_slots, &d_cnt) != 0) {
+                G.in_tx_commit = 0;
+                return -EIO;
+            }
         }
         data_j = jbd2_next(data_j);
     }
@@ -1474,10 +1617,12 @@ static int tx_commit(int crash_before_checkpoint) {
     batch1[b1_cnt].is_write = 1;
     batch1[b1_cnt].pad = 0;
     b1_cnt++;
-    if (blk_batch_submit(batch1, b1_cnt) != 0) return -EIO;
-    for (int k = 0; k < d_cnt; k++) G.cache_meta[data_slots[k]].dirty = 0;
+    if (flush_tx_batch1(batch1, &b1_cnt, data_slots, &d_cnt) != 0) {
+        G.in_tx_commit = 0;
+        return -EIO;
+    }
 
-    /* Batch 2: JBD2 commit block + JBD2 superblock s_start = tx_start */
+    /* Batch 2: JBD2 commit block (+ JBD2 superblock s_start = tx_start if first uncheckpointed tx) */
     uint8_t *comm = G.j_comm_buf;
     memset(comm, 0, 4096);
     put32be(comm, 0, JBD2_MAGIC_NUMBER);
@@ -1489,24 +1634,34 @@ static int tx_commit(int crash_before_checkpoint) {
         put32be(comm, 16, c);
     }
 
-    if (!G.jsb_valid) {
-        if (blk_read_raw(G.j_map[0], G.jsb_buf) != 0) return -EIO;
-        G.jsb_valid = 1;
-    }
-    put32be(G.jsb_buf, 24, seq);
-    put32be(G.jsb_buf, 28, tx_start);
-    jbd2_update_jsb_csum(G.jsb_buf);
-
     struct blk_batch_req batch2[2];
+    int b2_cnt = 1;
     batch2[0].byte_off = G.part_offset + G.j_map[data_j] * 4096ULL;
     batch2[0].buf_va = (uint64_t)(uintptr_t)comm;
     batch2[0].is_write = 1;
     batch2[0].pad = 0;
-    batch2[1].byte_off = G.part_offset + G.j_map[0] * 4096ULL;
-    batch2[1].buf_va = (uint64_t)(uintptr_t)G.jsb_buf;
-    batch2[1].is_write = 1;
-    batch2[1].pad = 0;
-    if (blk_batch_submit(batch2, 2) != 0) return -EIO;
+    if (!G.j_has_uncheckpointed) {
+        if (!G.jsb_valid) {
+            if (blk_read_raw(G.j_map[0], G.jsb_buf) != 0) { G.in_tx_commit = 0; return -EIO; }
+            G.jsb_valid = 1;
+        }
+        put32be(G.jsb_buf, 24, seq);
+        put32be(G.jsb_buf, 28, tx_start);
+        jbd2_update_jsb_csum(G.jsb_buf);
+        batch2[1].byte_off = G.part_offset + G.j_map[0] * 4096ULL;
+        batch2[1].buf_va = (uint64_t)(uintptr_t)G.jsb_buf;
+        batch2[1].is_write = 1;
+        batch2[1].pad = 0;
+        b2_cnt = 2;
+    }
+    if (blk_batch_submit(batch2, b2_cnt) != 0) { G.in_tx_commit = 0; return -EIO; }
+
+    G.j_used_blks += (uint32_t)(2 + G.tx_meta_cnt);
+    G.j_seq = seq + 1;
+    G.j_cur_blk = jbd2_next(data_j);
+    G.j_has_uncheckpointed = 1;
+    G.tx_meta_cnt = 0;
+    G.tx_dirty = 0;
 
     if (crash_before_checkpoint) {
         /* Simulate sudden power loss right after journal commit! */
@@ -1514,18 +1669,32 @@ static int tx_commit(int crash_before_checkpoint) {
         _exit(99);
     }
 
-    /* Batch 3: Checkpoint home metadata blocks cleanly */
-    put32(blk0 + 1024, 0x60, old_incompat & ~INCOMPAT_RECOVER);
-    sb_update_csum(blk0);
-    if (flush_all_dirty_blocks() != 0) return -EIO;
+    uint32_t j_avail = (G.j_maxlen > G.j_first) ? (G.j_maxlen - G.j_first) : 0U;
+    if (do_checkpoint || G.j_used_blks + 160U >= j_avail) {
+        if (checkpoint_journal() != 0) { G.in_tx_commit = 0; return -EIO; }
+    }
 
-    /* Batch 4: Clear s_start = 0 in JBD2 superblock */
-    G.j_seq = seq + 1;
-    G.j_cur_blk = jbd2_next(data_j);
-    put32be(G.jsb_buf, 24, G.j_seq);
-    put32be(G.jsb_buf, 28, 0);
-    jbd2_update_jsb_csum(G.jsb_buf);
-    if (blk_write_raw(G.j_map[0], G.jsb_buf) != 0) return -EIO;
+    G.in_tx_commit = 0;
+    return 0;
+}
+
+static int mark_tx_dirty(void) {
+    G.tx_dirty = 1;
+    if (G.dirty_count >= 512U || G.tx_meta_cnt >= (MAX_TX_DIRTY - 16)) {
+        return tx_commit(0, 0);
+    }
+    return 0;
+}
+
+static int sync_tx(int do_checkpoint) {
+    if (G.tx_dirty || G.tx_meta_cnt > 0 || (do_checkpoint && (G.dirty_count > 0 || G.j_has_uncheckpointed))) {
+        int rc = tx_commit(0, do_checkpoint);
+        if (rc != 0) return rc;
+    } else if (G.dirty_count > 0) {
+        int rc = flush_data_blocks();
+        if (rc != 0) return rc;
+    }
+    if (fsync(G.dev_fd) != 0) return -errno;
     return 0;
 }
 
@@ -2079,7 +2248,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
                 if (rc != 0) { hdr->resp_status = rc; return; }
                 rc = create_file_in_dir(p_ino, base, (uint16_t)hdr->mode, &ino);
                 if (rc != 0) { hdr->resp_status = rc; return; }
-                tx_commit(0);
+                if (mark_tx_dirty() != 0) { hdr->resp_status = -EIO; return; }
             } else {
                 hdr->resp_status = -ENOENT; return;
             }
@@ -2098,7 +2267,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
                 if (hdr->flags & O_DIRECTORY) { hdr->resp_status = -ENOTDIR; return; }
                 if ((hdr->flags & O_TRUNC) && ((hdr->flags & O_ACCMODE) != 0)) {
                     op_truncate_ino(ino, 0);
-                    tx_commit(0);
+                    if (mark_tx_dirty() != 0) { hdr->resp_status = -EIO; return; }
                 }
             }
         }
@@ -2127,14 +2296,14 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
             uint64_t end_off = 0;
             int w = op_write_ino(rino, 0, hdr->length, 0, data_buf, &end_off);
             if (w < 0) { hdr->resp_status = w; return; }
-            tx_commit(1); /* Commits JBD2 and exits(99) WITHOUT checkpointing home metadata! */
+            tx_commit(1, 0); /* Commits JBD2 and exits(99) WITHOUT checkpointing home metadata! */
             return;
         }
         uint64_t end_off = 0;
         int w = op_write_ino(hdr->ino, hdr->offset, hdr->length, hdr->flags, data_buf, &end_off);
         if (w < 0) hdr->resp_status = w;
+        else if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         else {
-            tx_commit(0);
             hdr->resp_status = w;
             hdr->resp_next_cursor = end_off;
         }
@@ -2148,7 +2317,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         }
         int rc = op_truncate_ino(ino, hdr->length);
         if (rc != 0) hdr->resp_status = rc;
-        else tx_commit(0);
+        else if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
     case OP_MKDIR: {
@@ -2193,7 +2362,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         uint8_t *pip = blk_get_meta_rw(piblk);
         put16(pip + pioff, 0x1A, get16(pip + pioff, 0x1A) + 1);
         inode_update_csum(p_ino, pip + pioff);
-        tx_commit(0);
+        if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
     case OP_RMDIR: {
@@ -2225,7 +2394,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         uint16_t pnl = get16(pip + pio, 0x1A);
         if (pnl > 1) put16(pip + pio, 0x1A, pnl - 1);
         inode_update_csum(p_ino, pip + pio);
-        tx_commit(0);
+        if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
     case OP_UNLINK: {
@@ -2254,7 +2423,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
             inode_update_csum(t_ino, tip + tio);
             free_inode(t_ino, 0);
         }
-        tx_commit(0);
+        if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
     case OP_READDIR: {
@@ -2406,7 +2575,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
             put16(ip + io, 0x1A, get16(ip + io, 0x1A) + 1);
             inode_update_csum(np_ino, ip + io);
         }
-        tx_commit(0);
+        if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
     case OP_CHMOD: {
@@ -2422,7 +2591,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         uint16_t old_m = get16(ip + io, 0);
         put16(ip + io, 0, (old_m & EXT2_S_IFMT) | ((uint16_t)hdr->mode & 0x0fffU));
         inode_update_csum(ino, ip + io);
-        tx_commit(0);
+        if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
     case OP_SYMLINK: {
@@ -2457,7 +2626,7 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         inode_update_csum(nino, inop);
         rc = dir_add_entry(p_ino, nino, base, EXT2_FT_SYMLINK);
         if (rc != 0) { free_all_inode_blocks(nino, inop); free_inode(nino, 0); hdr->resp_status = rc; return; }
-        tx_commit(0);
+        if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
     case OP_READLINK: {
@@ -2472,12 +2641,10 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
         break;
     }
     case OP_SYNC:
-        if (flush_all_dirty_blocks() != 0) hdr->resp_status = -EIO;
-        fsync(G.dev_fd);
+        if (sync_tx(0) != 0) hdr->resp_status = -EIO;
         break;
     case OP_SHUTDOWN:
-        flush_all_dirty_blocks();
-        fsync(G.dev_fd);
+        if (sync_tx(1) != 0) hdr->resp_status = -EIO;
         break;
     case OP_GET_CACHE_PAGES: {
         uint64_t iblk = 0; size_t ioff = 0;
@@ -2658,8 +2825,7 @@ int main(int argc, char **argv) {
         rc = syscall(SYS_LEXELL_FS_POLL, handle, 1L);
     }
 
-    flush_all_dirty_blocks();
-    fsync(G.dev_fd);
+    sync_tx(1);
     close(G.dev_fd);
     return 0;
 }

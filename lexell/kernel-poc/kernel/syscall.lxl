@@ -541,6 +541,12 @@ fn completeOrAdvanceLexFsClient(core: mut &tcb.CoreLocal, txPeer: mut &ring.Spsc
 
     var retVal: u64 = statusToU64(respStatus)
     if respStatus >= 0 {
+        if core.execCachePhys != 0 &&
+           (kind == lexfs.REQ_WRITE || kind == lexfs.REQ_TRUNCATE || kind == lexfs.REQ_UNLINK ||
+            kind == lexfs.REQ_RMDIR || kind == lexfs.REQ_RENAME ||
+            (kind == lexfs.REQ_OPEN && (u64(core.lexfs.active.flags) & fdops.O_TRUNC) != 0)) {
+            elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys)
+        }
         if kind == lexfs.REQ_OPEN {
             let newFd = fdops.allocAndSetFd(core, pm, cIdx, 0, tcb.FdEntry{
                 kind: if (respMode & 0xf000) == 0x4000 { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
@@ -1130,7 +1136,58 @@ fn handleMmap(
     var pageVa = baseVa
     let endVa  = baseVa + alignedLen
     var ok     = true
+    let useVfsRoCache = !isAnon && fe.kind == tcb.FD_VFS_FILE &&
+        (a3 & PROT_WRITE) == 0 && (a4 & MAP_PRIVATE) != 0 && core.pool.refBase != 0 &&
+        int(fe.targetIdx) >= 0 && int(fe.targetIdx) < vfs.VFS_MAX_NODES &&
+        core.vfs.nodes[int(fe.targetIdx)].isInitrd
+    var roSlot: int = -1
+    if useVfsRoCache {
+        let vIdx0 = int(fe.targetIdx)
+        roSlot = elf.vfsRoCacheFindSlot(
+            pm, core.vfsRoCachePhys, u64(vIdx0), core.vfs.nodes[vIdx0].dataAddr, u64(core.vfs.nodes[vIdx0].size)
+        )
+    }
+    var lastPdKey: u64  = ~u64(0)
+    var lastPtPhys: u64 = 0
     while pageVa < endVa {
+        if useVfsRoCache {
+            let vIdx     = int(fe.targetIdx)
+            let fileOff  = a6 + (pageVa - baseVa)
+            let fPageIdx = int(fileOff >> 12)
+            let cached   = if roSlot >= 0 { elf.vfsRoCacheGetBySlot(pm, core.vfsRoCachePhys, roSlot, fPageIdx) } else { 0 }
+            if cached != 0 {
+                var sameFrame = false
+                var oldPhys: u64 = 0
+                var hasOld = false
+                if isFixed {
+                    match vm.lookupUserPte(pm, cr3, pageVa) {
+                        Some(existingPte) {
+                            if (existingPte & vm.PTE_HUGE) != 0 {
+                                let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, pageVa)
+                                lastPdKey = ~u64(0); lastPtPhys = 0
+                            } else if (existingPte & vm.PTE_MMIO) == 0 && (existingPte & vm.PTE_ADDR_MASK) == cached {
+                                sameFrame = true
+                            } else if (existingPte & vm.PTE_MMIO) == 0 {
+                                hasOld = true
+                                oldPhys = existingPte & vm.PTE_ADDR_MASK
+                            }
+                        }
+                        None {}
+                    }
+                }
+                match vm.mapUserPageFast(mut &core.pool, pm, cr3, pageVa, cached, pteFlags, mut &lastPdKey, mut &lastPtPhys) {
+                    Ok(_) {
+                        if !sameFrame {
+                            core.pool.incRef(pm, cached)
+                            if hasOld { core.pool.freeFrame(pm, oldPhys) }
+                        }
+                        pageVa += pmm.PAGE_SIZE
+                        continue
+                    }
+                    Err(_) { ok = false; break }
+                }
+            }
+        }
         var frame: u64 = 0
         match vm.lookupUserPte(pm, cr3, pageVa) {
             Some(existingPte) {
@@ -1138,7 +1195,7 @@ fn handleMmap(
                 if (existingPte & vm.PTE_MMIO) != 0 || core.pool.getRef(pm, existingPhys) > 1 {
                     match core.pool.allocZeroed(pm) {
                         Some(newFrame) {
-                            match vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, newFrame, pteFlags) {
+                            match vm.mapUserPageFast(mut &core.pool, pm, cr3, pageVa, newFrame, pteFlags, mut &lastPdKey, mut &lastPtPhys) {
                                 Ok(_) {
                                     if (existingPte & vm.PTE_MMIO) == 0 { core.pool.freeFrame(pm, existingPhys) }
                                     frame = newFrame
@@ -1151,7 +1208,7 @@ fn handleMmap(
                 } else {
                     let words = pm.sliceMut[u64](existingPhys, 512)
                     for w in 0..512 { words[w] = 0 }
-                    match vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, existingPhys, pteFlags) {
+                    match vm.mapUserPageFast(mut &core.pool, pm, cr3, pageVa, existingPhys, pteFlags, mut &lastPdKey, mut &lastPtPhys) {
                         Ok(_)  { frame = existingPhys }
                         Err(_) { ok = false; break }
                     }
@@ -1160,7 +1217,7 @@ fn handleMmap(
             None {
                 match core.pool.allocZeroed(pm) {
                     Some(newFrame) {
-                        match vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, newFrame, pteFlags) {
+                        match vm.mapUserPageFast(mut &core.pool, pm, cr3, pageVa, newFrame, pteFlags, mut &lastPdKey, mut &lastPtPhys) {
                             Ok(_)  { frame = newFrame }
                             Err(_) { core.pool.freeFrame(pm, newFrame); ok = false; break }
                         }
@@ -1174,6 +1231,19 @@ fn handleMmap(
             if fileOff < 0x1_0000_0000 {
                 let frameSlice = pm.sliceMut[byte](frame, 4096)
                 let _ = core.vfs.readFile(pm, int(fe.targetIdx), u32(fileOff), frameSlice)
+            }
+            if useVfsRoCache {
+                let vIdx = int(fe.targetIdx)
+                let _ = elf.vfsRoCacheInsertPage(
+                    mut &core.pool, pm, mut &core.vfsRoCachePhys,
+                    u64(vIdx), core.vfs.nodes[vIdx].dataAddr, u64(core.vfs.nodes[vIdx].size),
+                    int(fileOff >> 12), frame
+                )
+                if roSlot < 0 {
+                    roSlot = elf.vfsRoCacheFindSlot(
+                        pm, core.vfsRoCachePhys, u64(vIdx), core.vfs.nodes[vIdx].dataAddr, u64(core.vfs.nodes[vIdx].size)
+                    )
+                }
             }
         }
         pageVa += pmm.PAGE_SIZE
@@ -1848,6 +1918,22 @@ pub fn onSyscallTrap(
                         } else if (e1 & vm.PTE_COW) != 0 {
                             if (a3 & PROT_WRITE) != 0 { let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa) }
                             else { flags |= vm.PTE_COW }
+                        } else if (a3 & PROT_WRITE) != 0 && (e1 & vm.PTE_HUGE) == 0 {
+                            let curPhys = e1 & vm.PTE_ADDR_MASK
+                            if core.pool.getRef(pm, curPhys) > 1 {
+                                match core.pool.allocZeroed(pm) {
+                                    Some(np) {
+                                        let sw = pm.sliceMut[u64](curPhys, 512)
+                                        let dw = pm.sliceMut[u64](np, 512)
+                                        for w in 0..512 { dw[w] = sw[w] }
+                                        let _mp = vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, np, flags)
+                                        core.pool.freeFrame(pm, curPhys)
+                                        pageVa += pmm.PAGE_SIZE
+                                        continue
+                                    }
+                                    None {}
+                                }
+                            }
                         }
                         match vm.lookupUserPage(pm, cr3, pageVa) {
                             Some(phys) { let _mp = vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, phys, flags) }
