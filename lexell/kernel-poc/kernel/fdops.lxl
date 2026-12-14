@@ -12,6 +12,7 @@ import "./ffdc"
 import "./uaccess"
 import "./procfs"
 import "./virtio_blk"
+import "./pty"
 
 pub const O_ACCMODE: u64           = 3
 pub const O_CREAT: u64             = 0x40
@@ -130,6 +131,8 @@ pub fn dupFdRef(core: mut &tcb.CoreLocal, fe: tcb.FdEntry) {
         if core.eventfds[eIdx].used {
             core.eventfds[eIdx].refCount += 1
         }
+    } else if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
+        pty.addRef(core, int(fe.targetIdx), fe.kind == tcb.FD_PTY_MASTER)
     }
 }
 
@@ -299,6 +302,8 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
                 core.eventfds[eIdx].counter  = 0
             }
         }
+    } else if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
+        pty.closeRef(core, pm, int(fe.targetIdx), fe.kind == tcb.FD_PTY_MASTER)
     }
     if fe.kind != tcb.FD_EPOLL {
         let limit = if core.tcbs[idx].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
@@ -548,6 +553,9 @@ pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32
     if fe.kind == tcb.FD_SIGNALFD {
         return if (core.tcbs[idx].sigPending & u64(fe.offset)) != 0 { POLLIN | POLLRDNORM } else { 0 }
     }
+    if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
+        return pty.pollEvents(core, pm, int(fe.targetIdx), fe.kind == tcb.FD_PTY_MASTER)
+    }
     return POLLIN | POLLOUT
 }
 
@@ -672,6 +680,10 @@ pub fn fillStatForFd(core: mut &tcb.CoreLocal, _pm: arch.PhysMapper, fe: tcb.FdE
         fillStatForFb0(core, st)
     } else if fe.kind == tcb.FD_NVME_DEV {
         fillStatForNvme(core, st)
+    } else if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
+        let baseIno: u32 = if fe.kind == tcb.FD_PTY_MASTER { 420 } else { 400 }
+        lexfs.fillStatBuf(baseIno + u32(fe.targetIdx), 0x2190, 0, 1, st)
+        if fe.kind == tcb.FD_PTY_SLAVE { ring.putU64LE(st, 40, (u64(136) << 8) | u64(fe.targetIdx)) }
     } else {
         fillStatForDev(fe.kind, st)
     }
@@ -738,6 +750,22 @@ fn fillStatForPath(
             return 0
         }
         fillStatForDev(devKind, st)
+        return 0
+    }
+    if uaccess.bytesEqStr(normSlice, "/dev/ptmx") {
+        lexfs.fillStatBuf(9, 0x21b6, 0, 1, st)
+        ring.putU64LE(st, 40, (u64(5) << 8) | 2)
+        return 0
+    }
+    if uaccess.bytesEqStr(normSlice, "/dev/pts") {
+        lexfs.fillStatBuf(10, 0x41ed, 0, 2, st)
+        return 0
+    }
+    let ptsIdx = pty.parsePtsPath(normSlice)
+    if ptsIdx >= 0 {
+        if !pty.isSlotActive(core, pm, ptsIdx) { return -2 }
+        lexfs.fillStatBuf(u32(400 + ptsIdx), 0x2190, 0, 1, st)
+        ring.putU64LE(st, 40, (u64(136) << 8) | u64(ptsIdx))
         return 0
     }
     if uaccess.bytesEqStr(normSlice, "/proc/ffdc") {
@@ -811,6 +839,23 @@ pub fn sysOpen(
         if newFd < 0 {
             return 0 -% u64(-newFd)
         }
+        return u64(newFd)
+    }
+    if uaccess.bytesEqStr(normSlice, "/dev/ptmx") {
+        if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
+        let slot = pty.openMaster(core, pm)
+        if slot < 0 { return 0 -% u64(-slot) }
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PTY_MASTER, flags: fdFlags, targetIdx: u16(slot), offset: 0})
+        if newFd < 0 { pty.closeRef(core, pm, int(slot), true); return 0 -% u64(-newFd) }
+        return u64(newFd)
+    }
+    let ptsN = pty.parsePtsPath(normSlice)
+    if ptsN >= 0 {
+        if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
+        let rc = pty.openSlave(core, pm, idx, ptsN)
+        if rc < 0 { return 0 -% u64(-rc) }
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PTY_SLAVE, flags: fdFlags, targetIdx: u16(ptsN), offset: 0})
+        if newFd < 0 { pty.closeRef(core, pm, ptsN, false); return 0 -% u64(-newFd) }
         return u64(newFd)
     }
 
@@ -1020,7 +1065,8 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
-    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SERIAL {
+    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SERIAL ||
+       fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
         return ~u64(28) // -ESPIPE (-29)
     }
     if fe.kind == tcb.FD_DEV_NULL || fe.kind == tcb.FD_DEV_ZERO {
@@ -1573,6 +1619,9 @@ pub fn sysIoctl(
         }
         return ~u64(24) // -ENOTTY
     }
+    if kind == tcb.FD_PTY_MASTER || kind == tcb.FD_PTY_SLAVE {
+        return pty.handleIoctl(core, pm, idx, int(fe.targetIdx), kind == tcb.FD_PTY_MASTER, cmd, arg)
+    }
     if kind != tcb.FD_SERIAL {
         return ~u64(24) // -ENOTTY (-25)
     }
@@ -1633,6 +1682,9 @@ pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     let normSlice = &normBuf[0..int(nlen)]
     let devKind = isDevPath(normSlice)
     if (devKind != tcb.FD_NONE && (devKind != tcb.FD_BLKDEV || core.blkQueue.ready) && (devKind != tcb.FD_BLKDEV_B || core.blkQueueB.ready) && (devKind != tcb.FD_NVME_DEV || core.nvme.ready) && (devKind != tcb.FD_DEV_FB0 || core.fb.ready)) ||
+       uaccess.bytesEqStr(normSlice, "/dev/ptmx") ||
+       uaccess.bytesEqStr(normSlice, "/dev/pts") ||
+       pty.isSlotActive(core, pm, pty.parsePtsPath(normSlice)) ||
        uaccess.bytesEqStr(normSlice, "/proc/ffdc") ||
        uaccess.bytesEqStr(normSlice, "/proc/fb") ||
        uaccess.bytesEqStr(normSlice, "/proc/acpi") ||

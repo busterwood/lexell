@@ -5638,6 +5638,110 @@ def test_gate44_cloud_guest_openstack(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate45_pty_and_lextaskman(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 45] Testing Pseudo-Terminals (/dev/ptmx + /dev/pts/N) & Native Task Manager lextaskman on /dev/fb0...")
+    g45_dir = tmpdir / "gate45_pty_lextaskman"
+    iso_root = g45_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    lexfsd_elf = kbuild / "iso_root" / "boot" / "lexfsd.elf"
+    taskman_elf = boot_dir / "lextaskman.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "lextaskman.c"),
+        "-o", str(taskman_elf),
+    ])
+
+    initrd_tar = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_tar, "w") as tf:
+        add_tar_bytes(tf, "sbin/lexfsd", lexfsd_elf.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    resolution: 1280x800x32\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lextaskman.elf\n"
+        "    module_cmdline: lextaskman\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g45_dir / "ext4_16m.img"
+    ext4_img.write_bytes(b"\0" * (16 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "taskman", str(ext4_img)])
+
+    iso_path = g45_dir / "gate45.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t0 = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        ext4_img,
+        timeout=90,
+        smp=2,
+        extra_args=["-vga", "std"],
+    )
+    elapsed_s = time.monotonic() - t0
+    if rc != 33:
+        raise RuntimeError(f"Gate 45 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "LEXTASKMAN_PASS ",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 45 log:\n{log}")
+
+    pm = re.search(
+        r"LEXTASKMAN_PASS\s+res=(\S+)\s+frame0_us=(\d+)\s+dirty0=(\d+)\s+frame1_us=(\d+)\s+dirty1=(\d+)\s+"
+        r"non_bg=(\d+)\s+panels=(\d+),(\d+),(\d+),(\d+),(\d+)\s+csum=0x([0-9a-fA-F]+)\s+"
+        r"pty_winch=(\d+)\s+pty_sigint=(\d+)\s+pty_eof=(\d+)",
+        log,
+    )
+    if not pm:
+        raise RuntimeError(f"Could not parse LEXTASKMAN_PASS line in Gate 45 log:\n{log}")
+    res_s = pm.group(1)
+    f0_us, _d0, f1_us, _d1, non_bg = (int(pm.group(k)) for k in range(2, 7))
+    panels = [int(pm.group(k)) for k in range(7, 12)]
+    csum = int(pm.group(12), 16)
+    winch, sigint, eof = (int(pm.group(k)) for k in range(13, 16))
+    if res_s != "1280x800x32":
+        raise RuntimeError(f"Gate 45 unexpected resolution {res_s!r} (expected 1280x800x32)")
+    if f0_us >= 8000 or f1_us >= 8000:
+        raise RuntimeError(f"Gate 45 frame render time >= 8000 us: frame0={f0_us}us frame1={f1_us}us")
+    if non_bg <= 40000 or any(p == 0 for p in panels) or csum == 0:
+        raise RuntimeError(f"Gate 45 invalid framebuffer content: non_bg={non_bg} panels={panels} csum=0x{csum:x}")
+    if (winch, sigint, eof) != (1, 1, 1):
+        raise RuntimeError(f"Gate 45 PTY signal/EOF failure: winch={winch} sigint={sigint} eof={eof}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 45 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(f"Gate 45 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext4_img)])
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print("  [Gate 45 e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+    print(
+        f"  PASS Gate 45 (PTY + lextaskman on /dev/fb0): res={res_s}, frame0={f0_us}us, frame1={f1_us}us, "
+        f"non_bg={non_bg}, csum=0x{csum:016x}, pty=(winch=1,sigint=1,eof=1), "
+        f"live_pages={live_pages} (== 22), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -5684,11 +5788,12 @@ def main() -> int:
         test_gate42_security_buddy_hugepage_pcid(tmpdir, kbuild)
         test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
         test_gate44_cloud_guest_openstack(tmpdir, kbuild)
+        test_gate45_pty_and_lextaskman(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-44) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-45) PASSED!")
     return 0
 
 

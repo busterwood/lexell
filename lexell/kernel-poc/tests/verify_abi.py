@@ -33,6 +33,7 @@ import "./wlm"
 import "./ffdc"
 import "./vfio"
 import "./lexfs"
+import "./pty"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -54,14 +55,15 @@ pub fn bspMain(
     q: &vfio.VfioDeviceInfo,
     r: &vfio.VfioFaultInfo,
     s: &lexfs.LexFsShmHdr,
-    t: &tcb.EpollWatch
+    t: &tcb.EpollWatch,
+    u: &pty.PtySlot
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
-        q.bar0Va + r.faultCount + u64(s.magic) + t.data
+        q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys
 }
 """
 
@@ -222,7 +224,9 @@ ABI_SPECS = [
         "f_mwaitHint": 296,
         "f_mwaitExpected": 300,
         "f_armedDeadlineTsc": 304,
+        "f_ptyTablePhys": 190744,
     }),
+    ("PtySlot", "pty_PtySlot", None, 256, {}),
     ("RingCtrlPage", "lexring_RingCtrlPage", None, None, {
         "f_sqTail": 0,
         "f_needWakeup": 4,

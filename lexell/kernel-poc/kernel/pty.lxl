@@ -1,0 +1,312 @@
+// kernel/pty.lxl -- Compact Ring-0 pseudo-terminals (/dev/ptmx & /dev/pts/N)
+import "arch"
+import "./pmm"
+import "./tcb"
+import "./uaccess"
+import "./ring"
+import "./signals"
+
+pub const MAX_PTYS: int      = 16
+pub const PTY_RING_SIZE: int = 2048
+pub const PTY_RING_MASK: int = 2047
+const ISIG: u32   = 0x0001
+const ICANON: u32 = 0x0002
+const ECHO: u32   = 0x0008
+const ICRNL: u32  = 0x0100
+const ONLCR: u32  = 0x0005
+
+pub type PtySlot = value record {
+    pub inUse: byte
+    pub locked: byte
+    pub masterRefs: u16
+    pub slaveRefs: u16
+    pub rows: u16
+    pub cols: u16
+    pub fgPgid: u32
+    pub lflag: u32
+    pub iflag: u32
+    pub oflag: u32
+    pub cflag: u32
+    pub bufPhys: u64
+    pub m2sHead: u16
+    pub m2sTail: u16
+    pub s2mHead: u16
+    pub s2mTail: u16
+    pub eofPending: byte
+    pub pad: [7]byte
+}
+
+fn ringUsed(head: u16, tail: u16): int { return int(tail -% head) }
+fn ringFree(head: u16, tail: u16): int { return PTY_RING_SIZE - int(tail -% head) }
+fn pushRing(pm: arch.PhysMapper, base: u64, head: u16, tail: mut &u16, b: byte): bool {
+    if ringFree(head, tail) <= 0 { return false }
+    pm.sliceMut[byte](base, PTY_RING_SIZE)[int(tail) & PTY_RING_MASK] = b
+    tail = tail +% 1; return true
+}
+fn m2sHasNl(pm: arch.PhysMapper, s: PtySlot): bool {
+    let n = ringUsed(s.m2sHead, s.m2sTail)
+    let r = pm.sliceMut[byte](s.bufPhys, PTY_RING_SIZE)
+    for i in 0..n { if r[(int(s.m2sHead) + i) & PTY_RING_MASK] == byte('\n') { return true } }
+    return false
+}
+pub fn parsePtsPath(path: &[byte]): int {
+    if len(path) < 10 || len(path) > 11 || !uaccess.bytesEqStr(&path[0..9], "/dev/pts/") { return -1 }
+    let d0 = path[9]
+    if d0 < byte('0') || d0 > byte('9') { return -1 }
+    if len(path) == 10 { return int(d0 - byte('0')) }
+    let d1 = path[10]
+    return if d0 == byte('1') && d1 >= byte('0') && d1 <= byte('5') { 10 + int(d1 - byte('0')) } else { -1 }
+}
+pub fn isSlotActive(core: &tcb.CoreLocal, pm: arch.PhysMapper, ptyIdx: int): bool {
+    return ptyIdx >= 0 && ptyIdx < MAX_PTYS && core.ptyTablePhys != 0 && pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)[ptyIdx].inUse != 0
+}
+pub fn openMaster(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    var allocTab = false
+    if core.ptyTablePhys == 0 {
+        match core.pool.allocZeroed(pm) { Some(p) { core.ptyTablePhys = p; allocTab = true } None { return -12 } }
+    }
+    let tPhys = core.ptyTablePhys
+    let t = pm.sliceMut[PtySlot](tPhys, MAX_PTYS)
+    var slot = -1
+    for i in 0..MAX_PTYS { if t[i].inUse == 0 { slot = i; break } }
+    if slot < 0 { return -24 }
+    var bp: u64 = 0
+    match core.pool.allocZeroed(pm) {
+        Some(p) { bp = p }
+        None { if allocTab { core.pool.freeFrame(pm, tPhys); core.ptyTablePhys = 0 }; return -12 }
+    }
+    t[slot] = PtySlot{
+        inUse: 1, locked: 1, masterRefs: 1, slaveRefs: 0, rows: 25, cols: 80, fgPgid: 0,
+        lflag: ISIG | ICANON | ECHO, iflag: ICRNL, oflag: 0, cflag: 0x00bf, bufPhys: bp,
+        m2sHead: 0, m2sTail: 0, s2mHead: 0, s2mTail: 0, eofPending: 0, pad: [0; 7]
+    }
+    return i32(slot)
+}
+pub fn openSlave(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, ptyIdx: int): i32 {
+    if !isSlotActive(core, pm, ptyIdx) { return -2 }
+    let t = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)
+    if t[ptyIdx].locked != 0 { return -5 }
+    t[ptyIdx].inUse = 2; t[ptyIdx].slaveRefs += 1
+    if t[ptyIdx].fgPgid == 0 { t[ptyIdx].fgPgid = u32(if core.tcbs[callerIdx].pgid != 0 { core.tcbs[callerIdx].pgid } else { core.tcbs[callerIdx].id }) }
+    return 0
+}
+pub fn addRef(core: mut &tcb.CoreLocal, ptyIdx: int, isMaster: bool) {
+    let pm = arch.PhysMapper.new(core.hhdmBase)
+    if !isSlotActive(core, pm, ptyIdx) { return }
+    let t = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)
+    if isMaster { t[ptyIdx].masterRefs += 1 } else { t[ptyIdx].slaveRefs += 1 }
+}
+fn taskHoldsSlave(core: &tcb.CoreLocal, pm: arch.PhysMapper, tIdx: int, ptyIdx: int): bool {
+    let lim = if core.tcbs[tIdx].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
+    for f in 0..lim {
+        let fe = core.getFd(pm, tIdx, f)
+        if fe.kind == tcb.FD_PTY_SLAVE && int(fe.targetIdx) == ptyIdx { return true }
+    }
+    return false
+}
+fn signalSlave(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, ptyIdx: int, sig: int) {
+    if !isSlotActive(core, pm, ptyIdx) { return }
+    let fgPgid = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)[ptyIdx].fgPgid
+    var sent = 0
+    for t in 0..tcb.MAX_TCBS {
+        var live = false
+        match core.tcbs[t].state { tcb.TaskState.Free, tcb.TaskState.Zombie {} else { live = true } }
+        if !live { continue }
+        let holdsSlave = taskHoldsSlave(core, pm, t, ptyIdx)
+        let tPg = u32(if core.tcbs[t].pgid != 0 { core.tcbs[t].pgid } else { core.tcbs[t].id })
+        if (fgPgid != 0 && tPg == fgPgid && !(t == callerIdx && !holdsSlave)) || (holdsSlave && t != callerIdx) {
+            signals.queueSignal(core, t, sig); sent += 1
+        }
+    }
+    if sent == 0 && callerIdx >= 0 && taskHoldsSlave(core, pm, callerIdx, ptyIdx) { signals.queueSignal(core, callerIdx, sig) }
+}
+pub fn pollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, ptyIdx: int, isMaster: bool): u32 {
+    if !isSlotActive(core, pm, ptyIdx) { return 0x008 }
+    let s = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)[ptyIdx]
+    if s.bufPhys == 0 { return 0x008 }
+    var ev: u32 = 0
+    if isMaster {
+        if ringUsed(s.s2mHead, s.s2mTail) > 0 { ev |= 0x041 }
+        if ringFree(s.m2sHead, s.m2sTail) > 0 { ev |= 0x104 }
+        if s.inUse == 2 && s.slaveRefs == 0 { ev |= 0x010 }
+    } else {
+        let avail = ringUsed(s.m2sHead, s.m2sTail)
+        let canon = (s.lflag & ICANON) != 0
+        if s.eofPending != 0 || s.masterRefs == 0 || (avail > 0 && (!canon || avail == PTY_RING_SIZE || m2sHasNl(pm, s))) { ev |= 0x041 }
+        if ringFree(s.s2mHead, s.s2mTail) > 0 && s.masterRefs > 0 { ev |= 0x104 }
+        if s.masterRefs == 0 { ev |= 0x010 }
+    }
+    return ev
+}
+pub fn tryReadUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, ptyIdx: int, isMaster: bool, userVa: u64, count: u64): int {
+    if !isSlotActive(core, pm, ptyIdx) { return -9 }
+    if count == 0 { return 0 }
+    let t = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)
+    let s = t[ptyIdx]
+    if s.bufPhys == 0 { return -5 }
+    let canon = !isMaster && (s.lflag & ICANON) != 0
+    let avail = if isMaster { ringUsed(s.s2mHead, s.s2mTail) } else { ringUsed(s.m2sHead, s.m2sTail) }
+    if avail == 0 {
+        if isMaster { return if s.inUse == 2 && s.slaveRefs == 0 { 0 } else { -11 } }
+        if s.eofPending != 0 { t[ptyIdx].eofPending = 0; return 0 }
+        return if s.masterRefs == 0 { 0 } else { -11 }
+    }
+    if canon && s.eofPending == 0 && s.masterRefs > 0 && avail < PTY_RING_SIZE && !m2sHasNl(pm, s) { return -11 }
+    let rSlice = pm.sliceMut[byte](if isMaster { s.bufPhys + u64(PTY_RING_SIZE) } else { s.bufPhys }, PTY_RING_SIZE)
+    var head = if isMaster { s.s2mHead } else { s.m2sHead }
+    let want = if count < u64(avail) { int(count) } else { avail }
+    var done = 0; var buf: [64]byte = [0; 64]; var hitNl = false
+    while done < want && !hitNl {
+        var step = 0
+        while step < 64 && (done + step) < want {
+            let b = rSlice[int(head) & PTY_RING_MASK]; head = head +% 1; buf[step] = b; step += 1
+            if canon && b == byte('\n') { hitNl = true; break }
+        }
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + u64(done), &buf[0..step]) { return if done > 0 { done } else { -14 } }
+        done += step
+        if isMaster { t[ptyIdx].s2mHead = head } else { t[ptyIdx].m2sHead = head }
+    }
+    return done
+}
+pub fn tryWriteUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, ptyIdx: int, isMaster: bool, userVa: u64, totalLen: u64, written: mut &u32): int {
+    if !isSlotActive(core, pm, ptyIdx) { return -9 }
+    let t = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)
+    let bp = t[ptyIdx].bufPhys
+    if bp == 0 { return -5 }
+    if !isMaster && t[ptyIdx].masterRefs == 0 { return if written > 0 { int(written) } else { -5 } }
+    let s2mBase = bp + u64(PTY_RING_SIZE); let cr3 = core.tcbs[callerIdx].regs.cr3
+    var buf: [64]byte = [0; 64]
+    while u64(written) < totalLen {
+        let rem = totalLen - u64(written)
+        let chunk = if rem > 64 { 64 } else { int(rem) }
+        if !uaccess.copyFromUser(pm, cr3, userVa + u64(written), mut &buf[0..chunk]) { return if written > 0 { int(written) } else { -14 } }
+        for i in 0..chunk {
+            let b = buf[i]
+            if isMaster {
+                let lf = t[ptyIdx].lflag
+                if (lf & ISIG) != 0 && b == 0x03 {
+                    signalSlave(core, pm, callerIdx, ptyIdx, 2)
+                    if (lf & ECHO) != 0 {
+                        var st = t[ptyIdx].s2mTail
+                        let _0 = pushRing(pm, s2mBase, t[ptyIdx].s2mHead, mut &st, byte('^'))
+                        let _1 = pushRing(pm, s2mBase, t[ptyIdx].s2mHead, mut &st, byte('C'))
+                        let _2 = pushRing(pm, s2mBase, t[ptyIdx].s2mHead, mut &st, byte('\n'))
+                        t[ptyIdx].s2mTail = st
+                    }
+                    written += 1; continue
+                }
+                if (lf & ICANON) != 0 && b == 0x04 { t[ptyIdx].eofPending = 1; written += 1; continue }
+                let ch = if (t[ptyIdx].iflag & ICRNL) != 0 && b == 0x0d { byte('\n') } else { b }
+                var mt = t[ptyIdx].m2sTail
+                if !pushRing(pm, bp, t[ptyIdx].m2sHead, mut &mt, ch) { return -11 }
+                t[ptyIdx].m2sTail = mt
+                if (lf & ECHO) != 0 {
+                    var st = t[ptyIdx].s2mTail
+                    if ch == byte('\n') {
+                        if (t[ptyIdx].oflag & ONLCR) == ONLCR { let _r = pushRing(pm, s2mBase, t[ptyIdx].s2mHead, mut &st, byte('\r')) }
+                        let _n = pushRing(pm, s2mBase, t[ptyIdx].s2mHead, mut &st, byte('\n'))
+                    } else if ch >= 0x20 || ch == 0x09 { let _c = pushRing(pm, s2mBase, t[ptyIdx].s2mHead, mut &st, ch) }
+                    t[ptyIdx].s2mTail = st
+                }
+            } else {
+                let needCr = (b == byte('\n')) && ((t[ptyIdx].oflag & ONLCR) == ONLCR)
+                if ringFree(t[ptyIdx].s2mHead, t[ptyIdx].s2mTail) < (if needCr { 2 } else { 1 }) { return -11 }
+                var st = t[ptyIdx].s2mTail
+                if needCr { let _r = pushRing(pm, s2mBase, t[ptyIdx].s2mHead, mut &st, byte('\r')) }
+                let _b = pushRing(pm, s2mBase, t[ptyIdx].s2mHead, mut &st, b)
+                t[ptyIdx].s2mTail = st
+            }
+            written += 1
+        }
+    }
+    return int(written)
+}
+pub fn wakeWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ptyIdx: int) {
+    for t in 0..tcb.MAX_TCBS {
+        var waiting = false
+        match core.tcbs[t].state { tcb.TaskState.Waiting { waiting = true } else {} }
+        if !waiting { continue }
+        match core.tcbs[t].cont {
+            tcb.SyscallCont.WaitPtyRead(p, isM, va, maxL) {
+                if int(p) == ptyIdx {
+                    let res = tryReadUser(core, pm, core.tcbs[t].regs.cr3, ptyIdx, isM != 0, va, u64(maxL))
+                    if res != -11 { core.tcbs[t].cont = tcb.SyscallCont.None; core.tcbs[t].regs.rax = if res >= 0 { u64(res) } else { 0 -% u64(-res) }; core.enqueueReady(byte(t)) }
+                }
+            }
+            tcb.SyscallCont.WaitPtyWrite(p, isM, va, totL, wr) {
+                if int(p) == ptyIdx {
+                    var curW = wr
+                    let res = tryWriteUser(core, pm, t, ptyIdx, isM != 0, va, u64(totL), mut &curW)
+                    if res != -11 { core.tcbs[t].cont = tcb.SyscallCont.None; core.tcbs[t].regs.rax = if res >= 0 { u64(res) } else { 0 -% u64(-res) }; core.enqueueReady(byte(t)) }
+                    else { core.tcbs[t].cont = tcb.SyscallCont.WaitPtyWrite{ ptyIdx: p, isMaster: isM, bufVa: va, totalLen: totL, written: curW } }
+                }
+            }
+            else {}
+        }
+    }
+}
+pub fn closeRef(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ptyIdx: int, isMaster: bool) {
+    if !isSlotActive(core, pm, ptyIdx) { return }
+    let t = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)
+    if isMaster { if t[ptyIdx].masterRefs > 0 { t[ptyIdx].masterRefs -= 1 } }
+    else        { if t[ptyIdx].slaveRefs > 0  { t[ptyIdx].slaveRefs -= 1 } }
+    if t[ptyIdx].masterRefs == 0 && t[ptyIdx].slaveRefs == 0 {
+        if t[ptyIdx].bufPhys != 0 { core.pool.freeFrame(pm, t[ptyIdx].bufPhys); t[ptyIdx].bufPhys = 0 }
+        t[ptyIdx].inUse = 0
+        var any = false
+        for i in 0..MAX_PTYS { if t[i].inUse != 0 { any = true; break } }
+        if !any { core.pool.freeFrame(pm, core.ptyTablePhys); core.ptyTablePhys = 0 }
+    } else { wakeWaiters(core, pm, ptyIdx) }
+}
+pub fn handleIoctl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ptyIdx: int, isMaster: bool, cmd: u64, arg: u64): u64 {
+    if !isSlotActive(core, pm, ptyIdx) { return ~u64(4) }
+    let t = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)
+    let cr3 = core.tcbs[idx].regs.cr3
+    if cmd == 0x4004_5431 {
+        if !isMaster { return ~u64(24) }
+        var v: u32 = 0
+        if arg < 0x1000 { v = u32(arg) } else { var b4: [4]byte = [0; 4]; if !uaccess.copyFromUser(pm, cr3, arg, mut &b4) { return ~u64(13) }; v = ring.getU32LE(&b4, 0) }
+        t[ptyIdx].locked = if v != 0 { 1 } else { 0 }; return 0
+    }
+    if cmd == 0x540e {
+        if isMaster { return ~u64(24) }
+        t[ptyIdx].fgPgid = u32(if core.tcbs[idx].pgid != 0 { core.tcbs[idx].pgid } else { core.tcbs[idx].id }); return 0
+    }
+    if arg == 0 { return ~u64(13) }
+    if cmd == 0x8004_5430 {
+        if !isMaster { return ~u64(24) }
+        var b4: [4]byte = [0; 4]; ring.putU32LE(mut &b4, 0, u32(ptyIdx))
+        return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &b4) { 0 } else { ~u64(13) }
+    }
+    if cmd == 0x5413 {
+        var ws: [8]byte = [0; 8]; ring.putU16LE(mut &ws, 0, t[ptyIdx].rows); ring.putU16LE(mut &ws, 2, t[ptyIdx].cols)
+        return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &ws) { 0 } else { ~u64(13) }
+    }
+    if cmd == 0x5414 {
+        var ws: [8]byte = [0; 8]; if !uaccess.copyFromUser(pm, cr3, arg, mut &ws) { return ~u64(13) }
+        t[ptyIdx].rows = u16(ws[0]) | (u16(ws[1]) << 8); t[ptyIdx].cols = u16(ws[2]) | (u16(ws[3]) << 8)
+        signalSlave(core, pm, idx, ptyIdx, 28); return 0
+    }
+    if cmd == 0x5401 || cmd == 0x802c_542a {
+        var tio: [44]byte = [0; 44]
+        ring.putU32LE(mut &tio, 0, t[ptyIdx].iflag); ring.putU32LE(mut &tio, 4, t[ptyIdx].oflag)
+        ring.putU32LE(mut &tio, 8, t[ptyIdx].cflag); ring.putU32LE(mut &tio, 12, t[ptyIdx].lflag)
+        tio[17] = 3; tio[21] = 4
+        return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &tio[0..(if cmd == 0x5401 { 36 } else { 44 })]) { 0 } else { ~u64(13) }
+    }
+    if cmd == 0x5402 || cmd == 0x5403 || cmd == 0x5404 {
+        var tio: [16]byte = [0; 16]; if !uaccess.copyFromUser(pm, cr3, arg, mut &tio) { return ~u64(13) }
+        t[ptyIdx].iflag = ring.getU32LE(&tio, 0); t[ptyIdx].oflag = ring.getU32LE(&tio, 4)
+        t[ptyIdx].cflag = ring.getU32LE(&tio, 8); t[ptyIdx].lflag = ring.getU32LE(&tio, 12); return 0
+    }
+    if cmd == 0x540f || cmd == 0x5410 {
+        var pg4: [4]byte = [0; 4]
+        if cmd == 0x540f {
+            let pg = if t[ptyIdx].fgPgid != 0 { t[ptyIdx].fgPgid } else { u32(if core.tcbs[idx].pgid != 0 { core.tcbs[idx].pgid } else { core.tcbs[idx].id }) }
+            ring.putU32LE(mut &pg4, 0, pg); return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &pg4) { 0 } else { ~u64(13) }
+        }
+        if !uaccess.copyFromUser(pm, cr3, arg, mut &pg4) { return ~u64(13) }
+        t[ptyIdx].fgPgid = ring.getU32LE(&pg4, 0); return 0
+    }
+    return ~u64(24)
+}

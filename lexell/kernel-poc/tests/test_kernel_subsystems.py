@@ -41,6 +41,7 @@ import "./lexfs"
 import "./procfs"
 import "./fdops"
 import "./syscall_net"
+import "./pty"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1920,6 +1921,77 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 23 {
+        // G2 Host: pty.lxl slot alloc, unlock, m2s/s2m read/write, TIOCSWINSZ (SIGWINCH), Ctrl+C (SIGINT), Ctrl+D (EOF), zero-leak
+        let baseLive = core0.pool.livePages()
+        if core0.ptyTablePhys != 0 { return 2301 }
+
+        let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 2302 } }
+        let uPagePhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2303 } }
+        let _um = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_) { true } Err(_) { return 2304 }
+        }
+        core0.tcbs[0].id = 10; core0.tcbs[0].pgid = 10; core0.tcbs[0].regs.cr3 = uCr3; core0.tcbs[0].state = tcb.TaskState.Running
+        core0.tcbs[1].id = 11; core0.tcbs[1].pgid = 11; core0.tcbs[1].regs.cr3 = uCr3; core0.tcbs[1].state = tcb.TaskState.Ready
+        core0.tcbs[1].sigHandlers[28] = 0x1000
+        core0.tcbs[1].sigHandlers[2] = 0x1000
+        core0.tcbs[1].sigPending = 0
+
+        let slot = pty.openMaster(mut &core0, pm)
+        if slot != 0 || core0.ptyTablePhys == 0 { return 2305 }
+        if pty.openSlave(mut &core0, pm, 1, 0) != -5 { return 2306 } // locked -> -EIO
+        if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x4004_5431, 0) != 0 { return 2307 } // TIOCSPTLCK(0)
+        if pty.openSlave(mut &core0, pm, 1, 0) != 0 { return 2308 }
+
+        let _mfd = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_PTY_MASTER, flags: 2, targetIdx: 0, offset: 0})
+        let _sfd = fdops.allocAndSetFd(mut &core0, pm, 1, 0, tcb.FdEntry{kind: tcb.FD_PTY_SLAVE, flags: 2, targetIdx: 0, offset: 0})
+
+        let uBytes = pm.sliceMut[byte](uPagePhys, 256)
+        uBytes[0] = byte('h'); uBytes[1] = byte('i'); uBytes[2] = 10
+        var wr: u32 = 0
+        if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 3, mut &wr) != 3 { return 2309 }
+        // Master reads echoed hi
+        if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 32) != 3 { return 2310 }
+        if uBytes[64] != byte('h') || uBytes[65] != byte('i') || uBytes[66] != 10 { return 2311 }
+        // Slave reads hi from m2s
+        if pty.tryReadUser(mut &core0, pm, uCr3, 0, false, 0x0040_0080, 32) != 3 { return 2312 }
+        if uBytes[128] != byte('h') || uBytes[129] != byte('i') || uBytes[130] != 10 { return 2313 }
+
+        // Slave writes ok -> Master reads ok from s2m
+        uBytes[0] = byte('o'); uBytes[1] = byte('k'); uBytes[2] = 10
+        wr = 0
+        if pty.tryWriteUser(mut &core0, pm, 1, 0, false, 0x0040_0000, 3, mut &wr) != 3 { return 2314 }
+        if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_00c0, 32) != 3 { return 2315 }
+        if uBytes[192] != byte('o') || uBytes[193] != byte('k') { return 2316 }
+
+        // TIOCSWINSZ -> 30x68 + SIGWINCH(28) queued on slave
+        ring.putU16LE(mut &uBytes, 0, 30); ring.putU16LE(mut &uBytes, 2, 68)
+        if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x5414, 0x0040_0000) != 0 { return 2317 }
+        if (core0.tcbs[1].sigPending & (u64(1) << 27)) == 0 { return 2318 }
+        if pty.handleIoctl(mut &core0, pm, 1, 0, false, 0x5413, 0x0040_0010) != 0 { return 2319 }
+        if uBytes[16] != 30 || uBytes[18] != 68 { return 2320 }
+
+        // Ctrl+C (0x03) -> SIGINT(2) queued on slave + ^C echoed to master
+        uBytes[0] = 0x03; wr = 0
+        if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 1, mut &wr) != 1 { return 2321 }
+        if (core0.tcbs[1].sigPending & (u64(1) << 1)) == 0 { return 2322 }
+        if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 16) != 3 { return 2323 }
+        if uBytes[64] != byte('^') || uBytes[65] != byte('C') { return 2324 }
+
+        // Ctrl+D (0x04) -> slave read returns 0 (EOF)
+        uBytes[0] = 0x04; wr = 0
+        if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 1, mut &wr) != 1 { return 2325 }
+        if pty.tryReadUser(mut &core0, pm, uCr3, 0, false, 0x0040_0080, 16) != 0 { return 2326 }
+
+        fdops.closeAllFds(mut &core0, pm, 0)
+        fdops.closeAllFds(mut &core0, pm, 1)
+        let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
+        core0.tcbs[0].regs.cr3 = 0; core0.tcbs[1].regs.cr3 = 0
+        core0.tcbs[0].state = tcb.TaskState.Free; core0.tcbs[1].state = tcb.TaskState.Free
+        if core0.ptyTablePhys != 0 || core0.pool.livePages() != baseLive { return 2327 }
+        return 0
+    }
+
     return 999
 }
 """
@@ -2359,6 +2431,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 22 (H1B) failed rc=%d\\n", rc); return 1; }
     printf("PASS H1B Host: Tcb 256-FD overflow frame alloc/clone/free + EpollInst 256-watch frame zero-leak\\n");
+
+    /* ---- Step 23: G2 PTY slot alloc, unlock, m2s/s2m, SIGWINCH, Ctrl+C, Ctrl+D & zero-leak ---- */
+    rc = bspMain(23, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 23 (G2 PTY) failed rc=%d\\n", rc); return 1; }
+    printf("PASS G2 Host: pty.lxl slot alloc/unlock, m2s/s2m read/write, SIGWINCH/SIGINT/EOF, 0 leaked frames\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
