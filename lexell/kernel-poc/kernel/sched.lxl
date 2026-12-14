@@ -272,7 +272,9 @@ pub fn writeUserBufToConsole(
         let rem      = if diff > 4096 { 4096 } else { int(diff) }
         let chunk    = if rem < maxChunk { rem } else { maxChunk }
 
-        match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+        let pageVa = va & pmm.PAGE_MASK
+        let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, false, false)
+        match vm.lookupUserPage(pm, cr3, pageVa) {
             Some(phys) {
                 let slice = pm.sliceMut[byte](phys, 4096)
                 if core.hasSerial {
@@ -383,6 +385,11 @@ pub fn submitPosixBlkIo(
         proc.resumeActiveSlot(core, idx)
     }
     let cr3 = core.tcbs[idx].regs.cr3
+    if !isWrite {
+        let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
+    } else {
+        let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
+    }
     var physPage: u64 = 0
     match vm.lookupUserPte(pm, cr3, bufVa) {
         Some(e1) {
@@ -576,7 +583,12 @@ pub fn readFromFd(
     if fe.kind == tcb.FD_SOCKET {
         let sIdx = int(fe.targetIdx) & net.SOCK_MASK
         match syscall_net.trySocketReadOrPark(core, pm, idx, sIdx, userVa, count, canPark && !isNonBlock) {
-            Some(res) { return res }
+            Some(res) {
+                if res == ~u64(10) || !core.net.hasRxOrEof(sIdx) {
+                    syscall_net.clearEpollEdge(core, pm, fd, 1)
+                }
+                return res
+            }
             None      { scheduleNext(core, txPeer, rxPeer) }
         }
     }
@@ -611,6 +623,7 @@ pub fn readFromFd(
             let maxPage  = u64(4096) - pageOff
             let rem      = count - totalRead
             let clampLen = u32(if rem < maxPage { rem } else { maxPage })
+            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, true, false)
             if vm.resolveCowPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK) && arch.cr3Phys(core.activeCr3) == cr3 {
                 arch.writeCr3(cr3)
             }
@@ -729,7 +742,12 @@ pub fn writeToFd(
     if fe.kind == tcb.FD_SOCKET {
         let sIdx = int(fe.targetIdx) & net.SOCK_MASK
         match syscall_net.trySocketWriteOrPark(core, pm, idx, sIdx, userVa, count, canPark && !isNonBlock) {
-            Some(res) { return res }
+            Some(res) {
+                if res == ~u64(10) {
+                    syscall_net.clearEpollEdge(core, pm, fd, 4)
+                }
+                return res
+            }
             None      { scheduleNext(core, txPeer, rxPeer) }
         }
     }
@@ -762,6 +780,7 @@ pub fn writeToFd(
             let maxPage  = u64(4096) - pageOff
             let rem      = count - totalWritten
             let clampLen = u32(if rem < maxPage { rem } else { maxPage })
+            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, false, false)
             var physPage: u64 = 0
             match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
                 Some(p) { physPage = p }
@@ -963,10 +982,17 @@ pub fn onUserFault(
     let pm  = arch.PhysMapper.new(core.hhdmBase)
     let idx = int(core.activeIdx) & tcb.TCB_MASK
 
-    if vec == 14 && (err & 2) != 0 {
+    if vec == 14 && (err & 1) != 0 && (err & 2) != 0 {
         let cr3 = core.tcbs[idx].regs.cr3
         if vm.resolveCowPage(mut &core.pool, pm, cr3, cr2) {
             arch.writeCr3(cr3)
+            proc.resumeActiveSlot(core, idx)
+        }
+    }
+
+    if vec == 14 && (err & 1) == 0 {
+        let cr3 = core.tcbs[idx].regs.cr3
+        if vm.resolveDemandPage(mut &core.pool, pm, cr3, cr2, (err & 2) != 0, (err & 16) != 0) {
             proc.resumeActiveSlot(core, idx)
         }
     }
@@ -1062,22 +1088,19 @@ pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal) {
 }
 
 // Entry from trap.S `isr_virtio_blk` (Vector 0x30 MSI-X completion while in Ring 3)
-pub fn onVirtioBlkIrq(
-    core: mut &tcb.CoreLocal,
-    txPeer: mut &ring.SpscRing,
-    rxPeer: mut &ring.SpscRing
-): never {
+pub fn onVirtioBlkIrq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing): never {
     let now = core.syncTicksFromTsc()
     core.virtioIrqs += 1
-    if core.net.ready {
+    if core.activeIdx != 0xff && core.blkQueue.freeSlotMask == 0xffff_ffff && (!core.blkQueueB.ready || core.blkQueueB.freeSlotMask == 0xffff_ffff) {
         let pm = arch.PhysMapper.new(core.hhdmBase)
-        core.net.dev.reclaimTx(pm)
-        syscall_net.pollNetwork(core, pm)
-        syscall_net.serviceMuxWaiters(core, pm, now)
+        if core.net.ready && (core.net.activeCount > 0 || core.net.dev.hasRxPending(pm)) {
+            core.net.dev.reclaimTx(pm)
+            syscall_net.pollNetwork(core, pm)
+            syscall_net.serviceMuxWaiters(core, pm, now)
+        }
+        if !core.hasAnyReady() { proc.resumeActiveSlot(core, int(core.activeIdx) & tcb.TCB_MASK) }
     }
-    if core.activeIdx != 0xff {
-        core.enqueueReady(core.activeIdx)
-    }
+    if core.activeIdx != 0xff { core.enqueueReady(core.activeIdx) }
     scheduleNext(core, txPeer, rxPeer)
 }
 
@@ -1215,7 +1238,10 @@ pub fn sysBlkBatch(
                     break
                 }
                 if !isWrite {
+                    let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
                     let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa)
+                } else {
+                    let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
                 }
                 match vm.lookupUserPage(pm, cr3, bufVa) {
                     Some(p) { runPhys[runLen] = p; runLen += 1 }
@@ -1282,7 +1308,10 @@ pub fn sysBlkBatch(
                 return if done > 0 { u64(done) } else { ~u64(21) }
             }
             if !isWrite {
+                let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
                 let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa)
+            } else {
+                let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
             }
             var physPage: u64 = 0
             match vm.lookupUserPage(pm, cr3, bufVa) {
@@ -1507,6 +1536,10 @@ fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64): u64 {
         }
         if cand != 0 && (earliest == 0 || cand < earliest) { earliest = cand }
     }
+    if core.net.hasPendingAck() {
+        let ackAt = nowMs + 1
+        if earliest == 0 || ackAt < earliest { earliest = ackAt }
+    }
     if core.net.hasPendingRetransmit() {
         let retxAt = nowMs + 40
         if earliest == 0 || retxAt < earliest { earliest = retxAt }
@@ -1542,8 +1575,14 @@ fn anyInboundPending(core: &tcb.CoreLocal, rxPeer: &ring.SpscRing): bool {
 fn programIdleTimer(core: mut &tcb.CoreLocal, curTick: u64, earliestMs: u64) {
     if core.ticklessEnabled == 0 { return }
     if core.hasTscDeadline != 0 {
-        core.armedDeadlineTsc = 0
-        arch.setTscDeadline(if earliestMs == 0 { u64(0) } else { core.bootTsc + earliestMs * core.tscPerMs })
+        let targetTsc: u64 = if earliestMs == 0 { u64(0) } else { core.bootTsc + earliestMs * core.tscPerMs }
+        if targetTsc != core.armedDeadlineTsc {
+            if targetTsc != 0 && core.armedDeadlineTsc != 0 && core.armedDeadlineTsc <= targetTsc {
+                return
+            }
+            core.armedDeadlineTsc = targetTsc
+            arch.setTscDeadline(targetTsc)
+        }
     } else if earliestMs == 0 {
         arch.setOneShotCount(0)
     } else {
@@ -1609,10 +1648,10 @@ pub fn scheduleNext(
                 }
             }
         }
-        if core.net.ready {
+        if core.net.ready && (core.net.activeCount > 0 || core.net.dev.hasRxPending(pm)) {
             core.net.dev.reclaimTx(pm)
             syscall_net.pollNetwork(core, pm)
-        } else if core.net.hasActiveSocket() {
+        } else if core.net.activeCount > 0 {
             syscall_net.pollNetwork(core, pm)
         }
         proc.drainUrgentTlb(core)

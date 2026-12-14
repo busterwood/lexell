@@ -47,6 +47,9 @@
 .equ CL_LPAR_TABLE_PHYS,     190760
 .equ CL_LPAR_VMEXITS,        190768
 .equ CL_LPAR_PENDING_EXIT,   190782
+.equ CL_FAST_CLK_VCPU_VA,    190800
+.equ CL_FAST_CLK_BOOT_NS,    190808
+.equ CL_FAST_CLK_LAST_NS,    190816
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -92,6 +95,9 @@
 .align 16
 syscall_entry:
     swapgs
+    cmp rax, 228
+    je .Lfast_clk_check
+.Lnormal_syscall:
     mov qword ptr gs:[CL_SCRATCH_RSP], rsp
     mov rsp, qword ptr gs:[CL_KERNEL_RSP]
     mov qword ptr gs:[CL_LAST_SYSCALL_NO], rax
@@ -130,6 +136,85 @@ syscall_entry:
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
     and rsp, -16
     call onSyscallTrap
+
+.Lfast_clk_check:
+    cmp rdi, 1
+    jne .Lnormal_syscall
+    test rsi, 7
+    jnz .Lnormal_syscall
+    mov qword ptr gs:[CL_SCRATCH_RSP], rsp
+    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+    push rcx; push rdx; push r8; push r9; push r10
+    mov ecx, esi; and ecx, 0xfff
+    cmp ecx, 4080; ja .Lclk_fallback
+    mov r8, qword ptr gs:[CL_FAST_CLK_VCPU_VA]
+    test r8, r8; jz .Lclk_fallback
+    /* Walk 4-level user PT for rsi -> writable 4K phys page */
+    mov r10, qword ptr gs:[CL_ACTIVE_TCB]
+    mov r9, qword ptr [r10 + REG_CR3]
+    mov r10, qword ptr gs:[CL_HHDM_BASE]
+    mov rax, rsi; shr rax, 39; and eax, 511
+    cmp eax, 256; jae .Lclk_fallback
+    add r9, r10
+    mov rax, qword ptr [r9 + rax * 8]
+    mov edx, eax; and edx, 5; cmp edx, 5; jne .Lclk_fallback
+    movabs rcx, 0x000ffffffffff000
+    and rax, rcx; add rax, r10
+    mov r9, rsi; shr r9, 30; and r9d, 511
+    mov rax, qword ptr [rax + r9 * 8]
+    mov edx, eax; and edx, 0x85; cmp edx, 5; jne .Lclk_fallback
+    and rax, rcx; add rax, r10
+    mov r9, rsi; shr r9, 21; and r9d, 511
+    mov rax, qword ptr [rax + r9 * 8]
+    mov edx, eax; and edx, 0x85; cmp edx, 5; jne .Lclk_fallback
+    and rax, rcx; add rax, r10
+    mov r9, rsi; shr r9, 12; and r9d, 511
+    mov rax, qword ptr [rax + r9 * 8]
+    mov edx, eax; and edx, 0x687; cmp edx, 7; jne .Lclk_fallback
+    and rax, rcx
+    add r10, rax
+    /* r8 = vcpu_time_info, r10 = writable user page HHDM */
+    mov r9d, dword ptr [r8 + 0]
+    test r9d, 1; jnz .Lclk_fallback
+    rdtsc; shl rdx, 32; or rax, rdx
+    mov qword ptr gs:[CL_LAST_TSC], rax
+    sub rax, qword ptr [r8 + 8]; jae .Lclk_sh; xor eax, eax
+.Lclk_sh:
+    mov cl, byte ptr [r8 + 28]; test cl, cl; js .Lclk_rsh
+    shl rax, cl; jmp .Lclk_mul
+.Lclk_rsh:
+    neg cl; shr rax, cl
+.Lclk_mul:
+    push r10
+    mov r10d, dword ptr [r8 + 24]
+    mul r10
+    shrd rax, rdx, 32
+    add rax, qword ptr [r8 + 16]
+    cmp r9d, dword ptr [r8 + 0]; jne .Lclk_fallback_pop
+    cmp rax, qword ptr gs:[CL_FAST_CLK_LAST_NS]; jae .Lclk_upd
+    mov rax, qword ptr gs:[CL_FAST_CLK_LAST_NS]; jmp .Lclk_sub
+.Lclk_upd:
+    mov qword ptr gs:[CL_FAST_CLK_LAST_NS], rax
+.Lclk_sub:
+    sub rax, qword ptr gs:[CL_FAST_CLK_BOOT_NS]; jae .Lclk_div; xor eax, eax
+.Lclk_div:
+    xor edx, edx; mov r10d, 1000000000; div r10
+    pop r9
+    mov ecx, esi; and ecx, 0xfff
+    mov qword ptr [r9 + rcx], rax
+    mov qword ptr [r9 + rcx + 8], rdx
+    pop r10; pop r9; pop r8; pop rdx; pop rcx
+    mov rsp, qword ptr gs:[CL_SCRATCH_RSP]
+    xor eax, eax
+    swapgs
+    sysretq
+.Lclk_fallback_pop:
+    pop r10
+.Lclk_fallback:
+    pop r10; pop r9; pop r8; pop rdx; pop rcx
+    mov rsp, qword ptr gs:[CL_SCRATCH_RSP]
+    mov eax, 228
+    jmp .Lnormal_syscall
 
 /* =========================================================================
  * 2. VECTOR 0x20: x2APIC 1 ms PERIODIC TIMER

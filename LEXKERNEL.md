@@ -102,7 +102,7 @@ For mission-critical services, a worker on one core can mirror its completions i
 ### 6. Drivers and filesystems that cannot crash your server
 Over 70% of Linux is device drivers and filesystems — **30+ million lines of privileged C code** running inside the core OS. One memory bug in an Ethernet driver or filesystem parser takes down the whole machine.
 
-LexKernel keeps its core kernel permanently tiny (**currently ~29,141 lines** — including its built-in hardware hypervisor!) and moves complex vendor drivers (Intel Ethernet, USB 3.x), virtual machine device emulation (`lexvmm`), and persistent filesystems (**crash-safe `ext4` & `ext2` with a bounded 16 MiB cache**) out into **ordinary, restartable user-space apps**:
+LexKernel keeps its core kernel permanently tiny (**currently ~29,600 lines** — including its built-in hardware hypervisor!) and moves complex vendor drivers (Intel Ethernet, USB 3.x), virtual machine device emulation (`lexvmm`), and persistent filesystems (**crash-safe `ext4` & `ext2` with a bounded 16 MiB cache**) out into **ordinary, restartable user-space apps**:
 - **Hardware-fenced drivers (IOMMU):** Every modern Intel and AMD CPU includes a hardware memory guard (**IOMMU** — Intel VT-d / AMD-Vi) that physically fences each plug-in card to its own small slice of RAM. A buggy or compromised driver cannot overwrite kernel memory or other apps.
 - **Self-healing restarts & zero-copy caching:** If a network driver, USB driver, or `ext4` filesystem daemon crashes, LexKernel resets it, replays any journaled disk transactions automatically, and brings it back in milliseconds. Warm cached reads map **zero-copy read-only** directly into apps (**12× faster** with zero kernel page-cache bloat).
 

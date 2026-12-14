@@ -230,14 +230,14 @@ fn runStep10(
     if core0.pool.livePages() != baseline { return 1044 }
 
     // 4. elf.loadStaticElfArgvEnvp stack layout + zero-leak
-    var aBuf: [512]byte = [0; 512]
+    var aBuf: [64]byte = [0; 64]
     var aLens: [8]u16   = [0; 8]
     copyLit(mut &aBuf, 0, "/bin/app")
     aLens[0] = 8
     copyLit(mut &aBuf, 8, "--flag")
     aLens[1] = 6
 
-    var eBuf: [512]byte = [0; 512]
+    var eBuf: [64]byte = [0; 64]
     var eLens: [8]u16   = [0; 8]
     copyLit(mut &eBuf, 0, "PATH=/bin")
     eLens[0] = 9
@@ -1630,46 +1630,7 @@ pub fn bspMain(
         return 0
     }
 
-    if step == 18 {
-        // D5 Host: AMD-Vi 4-level v1 I/O page-table bit layout (PR=1, NextLevel=3/2/1/0, IR=1, IW=1) + zero-leak
-        let baseline = core0.pool.livePages()
-        var iom = iommu.CoreIommu.empty()
-        iom.kind = iommu.IOMMU_AMDVI
-        iom.aw   = 2
-        let root  = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1801 } }
-        let leaf0 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1802 } }
-        let leaf1 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1803 } }
-        let testIova: u64 = 0x1000_0000
-        if !iom.mapSlptPage(mut &core0.pool, pm, root, testIova, leaf0, true) { return 1804 }
-        if !iom.mapSlptPage(mut &core0.pool, pm, root, testIova + 0x1000, leaf1, false) { return 1805 }
-
-        // Verify L4 -> L3 (NextLevel=3) -> L2 (NextLevel=2) -> L1 (NextLevel=1) -> Leaf (NextLevel=0)
-        let irIwMask: u64 = 0x6000_0000_0000_0000
-        let irOnly: u64   = 0x2000_0000_0000_0000
-        let addrMask: u64 = 0x000f_ffff_ffff_f000
-        let l4 = pm.sliceMut[u64](root, 512)
-        let e4 = l4[int((testIova >> 39) & 511)]
-        if (e4 & 1) == 0 || ((e4 >> 9) & 7) != 3 || (e4 & irIwMask) != irIwMask { return 1806 }
-        let l3 = pm.sliceMut[u64](e4 & addrMask, 512)
-        let e3 = l3[int((testIova >> 30) & 511)]
-        if (e3 & 1) == 0 || ((e3 >> 9) & 7) != 2 || (e3 & irIwMask) != irIwMask { return 1807 }
-        let l2 = pm.sliceMut[u64](e3 & addrMask, 512)
-        let e2 = l2[int((testIova >> 21) & 511)]
-        if (e2 & 1) == 0 || ((e2 >> 9) & 7) != 1 || (e2 & irIwMask) != irIwMask { return 1808 }
-        let l1 = pm.sliceMut[u64](e2 & addrMask, 512)
-        let e1w = l1[int((testIova >> 12) & 511)]
-        let e1r = l1[int(((testIova + 0x1000) >> 12) & 511)]
-        if (e1w & 1) == 0 || ((e1w >> 9) & 7) != 0 || (e1w & irIwMask) != irIwMask || (e1w & addrMask) != leaf0 { return 1809 }
-        if (e1r & 1) == 0 || ((e1r >> 9) & 7) != 0 || (e1r & irIwMask) != irOnly   || (e1r & addrMask) != leaf1 { return 1810 }
-
-        if !iom.unmapSlptPage(pm, root, testIova + 0x1000) { return 1811 }
-        if iom.unmapSlptPage(pm, root, testIova + 0x1000) { return 1812 }
-        iom.freeSlptTables(mut &core0.pool, pm, root)
-        core0.pool.freeFrame(pm, leaf0)
-        core0.pool.freeFrame(pm, leaf1)
-        if core0.pool.livePages() != baseline { return 1813 }
-        return 0
-    }
+    if step == 18 { return runStep18(core0, pm) }
 
     if step == 19 {
         core0.cpuCount = 2
@@ -1767,304 +1728,399 @@ pub fn bspMain(
         return 0
     }
 
-    if step == 20 {
-        // PM1 Host: SpscRing.consumerSleeping ABI + static DSDT _S5_ byte scanner
-        r01.consumerSleeping = 1
-        r01.consumerApicId = 0
-        if r01.consumerSleeping != 1 { return 2001 }
-        var dsdt: [64]byte = [0; 64]
-        // ACPI DSDT AML: Name (_S5_, Package (4) { BytePrefix(0x05), ZeroOp, ZeroOp, ZeroOp })
-        dsdt[36] = 0x08; dsdt[37] = 0x5c
-        dsdt[38] = 0x5f; dsdt[39] = 0x53; dsdt[40] = 0x35; dsdt[41] = 0x5f
-        dsdt[42] = 0x12; dsdt[43] = 0x06; dsdt[44] = 0x04
-        dsdt[45] = 0x0a; dsdt[46] = 0x05; dsdt[47] = 0x00; dsdt[48] = 0x00; dsdt[49] = 0x00
-        var ac = acpi.AcpiInfo.empty()
-        acpi.scanDsdtS5(mut &ac, &dsdt)
-        if !ac.s5Valid || ac.s5SlpTypA != 5 || ac.s5SlpTypB != 0 { return 2002 }
-        return 0
-    }
+    if step == 20 { return runStep20(mut &r01) }
 
-    if step == 21 {
-        // H1A Host: 100 consecutive Order-9 (2 MiB) alloc/free cycles + mixed splits/coalescing + hugepage COW
-        var bPool = pmm.FramePool.init(core0.pool.bumpNext, core0.pool.bumpEnd)
-        bPool.enableCow(pm)
-        if bPool.refBase == 0 || bPool.refCountCap == 0 { return 2101 }
-        let baseLive = bPool.livePages()
-        if baseLive != 0 { return 2102 }
-
-        let first2M = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2103 } }
-        if (first2M & (vm.HUGE_PAGE_SIZE - 1)) != 0 { return 2104 }
-        if bPool.livePages() != 512 { return 2105 }
-        let bumpAfterFirst = bPool.bumpNext
-        bPool.freeOrder(pm, first2M, 9)
-        if bPool.livePages() != 0 { return 2106 }
-
-        for _c in 0..100 {
-            let p2m = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2107 } }
-            if p2m != first2M || bPool.bumpNext != bumpAfterFirst { return 2108 }
-            let w2m = pm.sliceMut[u64](p2m, 512)
-            if w2m[0] != 0 || w2m[511] != 0 { return 2109 }
-            w2m[0] = 0x1234_5678_9abc_def0
-            bPool.freeOrder(pm, p2m, 9)
-            if bPool.livePages() != 0 { return 2110 }
-        }
-
-        // Mixed Order-9 split -> Order-4 + Order-1 + Order-0, then free all & verify coalescing back to Order-9
-        let blk9 = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2111 } }
-        bPool.freeOrder(pm, blk9, 9)
-        let o4 = match bPool.allocOrderZeroed(pm, 4) { Some(p) { p } None { return 2112 } }
-        let o1 = match bPool.allocOrderZeroed(pm, 1) { Some(p) { p } None { return 2113 } }
-        let o0a = match bPool.allocZeroed(pm) { Some(p) { p } None { return 2114 } }
-        let o0b = match bPool.allocZeroed(pm) { Some(p) { p } None { return 2115 } }
-        if bPool.livePages() != (16 + 2 + 1 + 1) { return 2116 }
-        bPool.freeFrame(pm, o0a)
-        bPool.freeOrder(pm, o1, 1)
-        bPool.freeFrame(pm, o0b)
-        bPool.freeOrder(pm, o4, 4)
-        if bPool.livePages() != 0 || bPool.freeHeads[9] == 0 { return 2117 }
-
-        // mapUserHugePage2M + cloneUserAddressSpace (COW) + resolveCowPage + freeUserAddressSpace zero-leak
-        let hCr3 = match vm.newUserPml4(mut &bPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 2118 } }
-        let hPhys = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2119 } }
-        let hw = pm.sliceMut[u64](hPhys, 512)
-        hw[0] = 0xcafe_babe_0000_0042
-        let _hm = match vm.mapUserHugePage2M(mut &bPool, pm, hCr3, 0x0000_2000_0020_0000, hPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
-            Ok(_) { true } Err(_) { return 2120 }
-        }
-        match vm.lookupUserPage(pm, hCr3, 0x0000_2000_0020_3000) {
-            Some(p) { if p != hPhys + 0x3000 { return 2121 } }
-            None { return 2122 }
-        }
-        let hChild = match vm.cloneUserAddressSpace(mut &bPool, pm, KERNEL_CR3_PHYS, hCr3) {
-            Ok(c) { c } Err(_) { return 2123 }
-        }
-        if bPool.getRef(pm, hPhys) != 2 { return 2124 }
-        if !vm.resolveCowPage(mut &bPool, pm, hChild, 0x0000_2000_0020_3000) { return 2125 }
-        if bPool.getRef(pm, hPhys) != 1 { return 2126 }
-        let _fh1 = vm.freeUserAddressSpace(mut &bPool, pm, hCr3)
-        let _fh2 = vm.freeUserAddressSpace(mut &bPool, pm, hChild)
-        if bPool.livePages() != 0 { return 2127 }
-        return 0
-    }
-
-    if step == 22 {
-        // H1B Host: Tcb 256-FD overflow frame alloc/clone/free + EpollInst 256-watch frame zero-leak
-        let baseLive = core0.pool.livePages()
-        core0.tcbs[0].extraFdsPhys = 0
-        core0.tcbs[1].extraFdsPhys = 0
-        for f in 0..tcb.INLINE_FDS {
-            core0.tcbs[0].fds[f] = tcb.emptyFd()
-            core0.tcbs[1].fds[f] = tcb.emptyFd()
-        }
-
-        // 1. Inline FD (< 32) allocates 0 overflow frames
-        if !core0.setFd(pm, 0, 5, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0}) {
-            return 2201
-        }
-        if core0.tcbs[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2202 }
-        let _c5 = core0.setFd(pm, 0, 5, tcb.emptyFd())
-
-        // 2. Overflow FD (>= 32) allocates exactly 1 lazy 4 KiB frame
-        if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_DEV_ZERO, flags: 2, targetIdx: 77, offset: 1234}) {
-            return 2203
-        }
-        if core0.tcbs[0].extraFdsPhys == 0 || core0.pool.livePages() != baseLive + 1 { return 2204 }
-        let g200 = core0.getFd(pm, 0, 200)
-        if g200.kind != tcb.FD_DEV_ZERO || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
-
-        // 3. cloneExtraFds clones overflow frame + freeExtraFds frees cleanly
-        if !core0.cloneExtraFds(pm, 1, 0) { return 2206 }
-        if core0.tcbs[1].extraFdsPhys == 0 || core0.tcbs[1].extraFdsPhys == core0.tcbs[0].extraFdsPhys { return 2207 }
-        if core0.pool.livePages() != baseLive + 2 { return 2208 }
-        let c200 = core0.getFd(pm, 1, 200)
-        if c200.kind != tcb.FD_DEV_ZERO || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
-        core0.freeExtraFds(pm, 1)
-        if core0.tcbs[1].extraFdsPhys != 0 || core0.pool.livePages() != baseLive + 1 { return 2210 }
-
-        // 4. maybeFreeExtraFdsIfEmpty reclaims frame when all >= 32 FDs are cleared
-        let _ = core0.setFd(pm, 0, 200, tcb.emptyFd())
-        core0.maybeFreeExtraFdsIfEmpty(pm, 0)
-        if core0.tcbs[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2211 }
-
-        // 5. Open 200 FDs + EpollInst 256-watch frame + 180 epoll watches + closeAllFds zero-leak
-        let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 2212 } }
-        let uPagePhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2213 } }
-        let _um = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
-            Ok(_) { true } Err(_) { return 2214 }
-        }
-        core0.tcbs[0].regs.cr3 = uCr3
-        for f in 0..200 {
-            let slot = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0})
-            if slot < 0 { return 2215 }
-        }
-        let epfd = syscall_net.sysEpollCreate(mut &core0, pm, 0, 0)
-        if (epfd >> 63) != 0 || epfd != 200 { return 2216 }
-        let evU8 = pm.sliceMut[byte](uPagePhys, 16)
-        for w in 0..180 {
-            ring.putU32LE(mut &evU8, 0, fdops.POLLIN)
-            ring.putU64LE(mut &evU8, 4, u64(0x1000 + w))
-            let ctlRc = syscall_net.sysEpollCtl(mut &core0, pm, 0, epfd, 1, u64(w), 0x0040_0000)
-            if ctlRc != 0 { return 2217 }
-        }
-        // Close FD #149 -> auto-purges watch #149
-        if fdops.closeFd(mut &core0, pm, 0, 149) != 0 { return 2218 }
-        let eIdx = int(core0.getFd(pm, 0, int(epfd)).targetIdx) & tcb.EPOLL_MASK
-        let watches = pm.sliceMut[tcb.EpollWatch](core0.epolls[eIdx].watchesPhys, tcb.MAX_EPOLL_WATCHES)
-        if watches[149].used { return 2219 }
-
-        fdops.closeAllFds(mut &core0, pm, 0)
-        let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
-        core0.tcbs[0].regs.cr3 = 0
-        if core0.tcbs[0].extraFdsPhys != 0 || core0.epolls[eIdx].used || core0.epolls[eIdx].watchesPhys != 0 {
-            return 2220
-        }
-        if core0.pool.livePages() != baseLive { return 2221 }
-        return 0
-    }
-
-    if step == 23 {
-        // G2 Host: pty.lxl slot alloc, unlock, m2s/s2m read/write, TIOCSWINSZ (SIGWINCH), Ctrl+C (SIGINT), Ctrl+D (EOF), zero-leak
-        let baseLive = core0.pool.livePages()
-        if core0.ptyTablePhys != 0 { return 2301 }
-
-        let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 2302 } }
-        let uPagePhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2303 } }
-        let _um = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
-            Ok(_) { true } Err(_) { return 2304 }
-        }
-        core0.tcbs[0].id = 10; core0.tcbs[0].pgid = 10; core0.tcbs[0].regs.cr3 = uCr3; core0.tcbs[0].state = tcb.TaskState.Running
-        core0.tcbs[1].id = 11; core0.tcbs[1].pgid = 11; core0.tcbs[1].regs.cr3 = uCr3; core0.tcbs[1].state = tcb.TaskState.Ready
-        core0.tcbs[1].sigHandlers[28] = 0x1000
-        core0.tcbs[1].sigHandlers[2] = 0x1000
-        core0.tcbs[1].sigPending = 0
-
-        let slot = pty.openMaster(mut &core0, pm)
-        if slot != 0 || core0.ptyTablePhys == 0 { return 2305 }
-        if pty.openSlave(mut &core0, pm, 1, 0) != -5 { return 2306 } // locked -> -EIO
-        if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x4004_5431, 0) != 0 { return 2307 } // TIOCSPTLCK(0)
-        if pty.openSlave(mut &core0, pm, 1, 0) != 0 { return 2308 }
-
-        let _mfd = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_PTY_MASTER, flags: 2, targetIdx: 0, offset: 0})
-        let _sfd = fdops.allocAndSetFd(mut &core0, pm, 1, 0, tcb.FdEntry{kind: tcb.FD_PTY_SLAVE, flags: 2, targetIdx: 0, offset: 0})
-
-        let uBytes = pm.sliceMut[byte](uPagePhys, 256)
-        uBytes[0] = byte('h'); uBytes[1] = byte('i'); uBytes[2] = 10
-        var wr: u32 = 0
-        if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 3, mut &wr) != 3 { return 2309 }
-        // Master reads echoed hi
-        if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 32) != 3 { return 2310 }
-        if uBytes[64] != byte('h') || uBytes[65] != byte('i') || uBytes[66] != 10 { return 2311 }
-        // Slave reads hi from m2s
-        if pty.tryReadUser(mut &core0, pm, uCr3, 0, false, 0x0040_0080, 32) != 3 { return 2312 }
-        if uBytes[128] != byte('h') || uBytes[129] != byte('i') || uBytes[130] != 10 { return 2313 }
-
-        // Slave writes ok -> Master reads ok from s2m
-        uBytes[0] = byte('o'); uBytes[1] = byte('k'); uBytes[2] = 10
-        wr = 0
-        if pty.tryWriteUser(mut &core0, pm, 1, 0, false, 0x0040_0000, 3, mut &wr) != 3 { return 2314 }
-        if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_00c0, 32) != 3 { return 2315 }
-        if uBytes[192] != byte('o') || uBytes[193] != byte('k') { return 2316 }
-
-        // TIOCSWINSZ -> 30x68 + SIGWINCH(28) queued on slave
-        ring.putU16LE(mut &uBytes, 0, 30); ring.putU16LE(mut &uBytes, 2, 68)
-        if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x5414, 0x0040_0000) != 0 { return 2317 }
-        if (core0.tcbs[1].sigPending & (u64(1) << 27)) == 0 { return 2318 }
-        if pty.handleIoctl(mut &core0, pm, 1, 0, false, 0x5413, 0x0040_0010) != 0 { return 2319 }
-        if uBytes[16] != 30 || uBytes[18] != 68 { return 2320 }
-
-        // Ctrl+C (0x03) -> SIGINT(2) queued on slave + ^C echoed to master
-        uBytes[0] = 0x03; wr = 0
-        if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 1, mut &wr) != 1 { return 2321 }
-        if (core0.tcbs[1].sigPending & (u64(1) << 1)) == 0 { return 2322 }
-        if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 16) != 3 { return 2323 }
-        if uBytes[64] != byte('^') || uBytes[65] != byte('C') { return 2324 }
-
-        // Ctrl+D (0x04) -> slave read returns 0 (EOF)
-        uBytes[0] = 0x04; wr = 0
-        if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 1, mut &wr) != 1 { return 2325 }
-        if pty.tryReadUser(mut &core0, pm, uCr3, 0, false, 0x0040_0080, 16) != 0 { return 2326 }
-
-        fdops.closeAllFds(mut &core0, pm, 0)
-        fdops.closeAllFds(mut &core0, pm, 1)
-        let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
-        core0.tcbs[0].regs.cr3 = 0; core0.tcbs[1].regs.cr3 = 0
-        core0.tcbs[0].state = tcb.TaskState.Free; core0.tcbs[1].state = tcb.TaskState.Free
-        if core0.ptyTablePhys != 0 || core0.pool.livePages() != baseLive { return 2327 }
-        return 0
-    }
-
-    if step == 24 {
-        // V1 Host: 4-level AMD NPT & Intel EPT map/lookup/teardown (0 leaked table frames, guest RAM preserved)
-        let baseLive = core0.pool.livePages()
-        var gFrames: [4]u64 = [0; 4]
-        for i in 0..4 {
-            match core0.pool.allocZeroed(pm) {
-                Some(p) { gFrames[i] = p }
-                None    { return 2401 }
-            }
-        }
-        if core0.pool.livePages() != baseLive + 4 { return 2402 }
-
-        var gpas: [4]u64 = [0; 4]
-        gpas[0] = 0x0000_0000_0000_0000
-        gpas[1] = 0x0000_0000_0020_1000
-        gpas[2] = 0x0000_0000_4000_2000
-        gpas[3] = 0x0000_0080_0000_3000
-        var wFlags: [4]bool = [true; 4]
-        wFlags[1] = false; wFlags[3] = false
-        var xFlags: [4]bool = [true; 4]
-        xFlags[1] = false; xFlags[2] = false
-
-        // 1. AMD NPT
-        let nptRoot = match vm_ept.allocRoot(mut &core0.pool, pm) {
-            Some(p) { p }
-            None    { return 2403 }
-        }
-        for i in 0..4 {
-            if !vm_ept.mapPage4k(mut &core0.pool, pm, nptRoot, gpas[i], gFrames[i], wFlags[i], xFlags[i], false) {
-                return 2404
-            }
-        }
-        for i in 0..4 {
-            if vm_ept.lookupPage4k(pm, nptRoot, gpas[i], false) != gFrames[i] { return 2405 }
-        }
-        if vm_ept.lookupPage4k(pm, nptRoot, 0x2000_0000, false) != 0 { return 2406 }
-        vm_ept.freeAllTables(mut &core0.pool, pm, nptRoot, false)
-        if core0.pool.livePages() != baseLive + 4 { return 2407 }
-
-        // 2. Intel EPT
-        let eptRoot = match vm_ept.allocRoot(mut &core0.pool, pm) {
-            Some(p) { p }
-            None    { return 2408 }
-        }
-        for i in 0..4 {
-            if !vm_ept.mapPage4k(mut &core0.pool, pm, eptRoot, gpas[i], gFrames[i], wFlags[i], xFlags[i], true) {
-                return 2409
-            }
-        }
-        for i in 0..4 {
-            if vm_ept.lookupPage4k(pm, eptRoot, gpas[i], true) != gFrames[i] { return 2410 }
-        }
-        if vm_ept.lookupPage4k(pm, eptRoot, 0x2000_0000, true) != 0 { return 2411 }
-        // Verify EPT leaf bits for entry 0 (R|W|X|WB = 0x37) and entry 1 (R|WB = 0x31)
-        let ePml4 = pm.sliceMut[u64](eptRoot, 512)
-        let ePdpt = pm.sliceMut[u64](ePml4[0] & vm_ept.ADDR_MASK, 512)
-        let ePd   = pm.sliceMut[u64](ePdpt[0] & vm_ept.ADDR_MASK, 512)
-        let ePt0  = pm.sliceMut[u64](ePd[0] & vm_ept.ADDR_MASK, 512)
-        let ePt1  = pm.sliceMut[u64](ePd[1] & vm_ept.ADDR_MASK, 512)
-        if (ePt0[0] & 0xfff) != 0x37 { return 2412 }
-        if (ePt1[1] & 0xfff) != 0x31 { return 2413 }
-        vm_ept.freeAllTables(mut &core0.pool, pm, eptRoot, true)
-        if core0.pool.livePages() != baseLive + 4 { return 2414 }
-
-        for i in 0..4 {
-            core0.pool.freeFrame(pm, gFrames[i])
-        }
-        if core0.pool.livePages() != baseLive { return 2415 }
-        return 0
-    }
+    if step == 21 { return runStep21(core0, pm, KERNEL_CR3_PHYS) }
+    if step == 22 { return runStep22(core0, pm, KERNEL_CR3_PHYS) }
+    if step == 23 { return runStep23(core0, pm, KERNEL_CR3_PHYS) }
+    if step == 24 { return runStep24(core0, pm) }
+    if step == 25 { return runStep25(core0, pm) }
 
     return 999
+}
+
+fn runStep18(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let baseline = core0.pool.livePages()
+    var iom = iommu.CoreIommu.empty()
+    iom.kind = iommu.IOMMU_AMDVI
+    iom.aw   = 2
+    let root  = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1801 } }
+    let leaf0 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1802 } }
+    let leaf1 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1803 } }
+    let testIova: u64 = 0x1000_0000
+    if !iom.mapSlptPage(mut &core0.pool, pm, root, testIova, leaf0, true) { return 1804 }
+    if !iom.mapSlptPage(mut &core0.pool, pm, root, testIova + 0x1000, leaf1, false) { return 1805 }
+
+    let irIwMask: u64 = 0x6000_0000_0000_0000
+    let irOnly: u64   = 0x2000_0000_0000_0000
+    let addrMask: u64 = 0x000f_ffff_ffff_f000
+    let l4 = pm.sliceMut[u64](root, 512)
+    let e4 = l4[int((testIova >> 39) & 511)]
+    if (e4 & 1) == 0 || ((e4 >> 9) & 7) != 3 || (e4 & irIwMask) != irIwMask { return 1806 }
+    let l3 = pm.sliceMut[u64](e4 & addrMask, 512)
+    let e3 = l3[int((testIova >> 30) & 511)]
+    if (e3 & 1) == 0 || ((e3 >> 9) & 7) != 2 || (e3 & irIwMask) != irIwMask { return 1807 }
+    let l2 = pm.sliceMut[u64](e3 & addrMask, 512)
+    let e2 = l2[int((testIova >> 21) & 511)]
+    if (e2 & 1) == 0 || ((e2 >> 9) & 7) != 1 || (e2 & irIwMask) != irIwMask { return 1808 }
+    let l1 = pm.sliceMut[u64](e2 & addrMask, 512)
+    let e1w = l1[int((testIova >> 12) & 511)]
+    let e1r = l1[int(((testIova + 0x1000) >> 12) & 511)]
+    if (e1w & 1) == 0 || ((e1w >> 9) & 7) != 0 || (e1w & irIwMask) != irIwMask || (e1w & addrMask) != leaf0 { return 1809 }
+    if (e1r & 1) == 0 || ((e1r >> 9) & 7) != 0 || (e1r & irIwMask) != irOnly   || (e1r & addrMask) != leaf1 { return 1810 }
+
+    if !iom.unmapSlptPage(pm, root, testIova + 0x1000) { return 1811 }
+    if iom.unmapSlptPage(pm, root, testIova + 0x1000) { return 1812 }
+    iom.freeSlptTables(mut &core0.pool, pm, root)
+    core0.pool.freeFrame(pm, leaf0)
+    core0.pool.freeFrame(pm, leaf1)
+    if core0.pool.livePages() != baseline { return 1813 }
+    return 0
+}
+
+fn runStep20(r01: mut &ring.SpscRing): i32 {
+    r01.consumerSleeping = 1
+    r01.consumerApicId = 0
+    if r01.consumerSleeping != 1 { return 2001 }
+    var dsdt: [64]byte = [0; 64]
+    dsdt[36] = 0x08; dsdt[37] = 0x5c
+    dsdt[38] = 0x5f; dsdt[39] = 0x53; dsdt[40] = 0x35; dsdt[41] = 0x5f
+    dsdt[42] = 0x12; dsdt[43] = 0x06; dsdt[44] = 0x04
+    dsdt[45] = 0x0a; dsdt[46] = 0x05; dsdt[47] = 0x00; dsdt[48] = 0x00; dsdt[49] = 0x00
+    var ac = acpi.AcpiInfo.empty()
+    acpi.scanDsdtS5(mut &ac, &dsdt)
+    if !ac.s5Valid || ac.s5SlpTypA != 5 || ac.s5SlpTypB != 0 { return 2002 }
+    return 0
+}
+
+fn runStep21(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64): i32 {
+    // H1A Host: 100 consecutive Order-9 (2 MiB) alloc/free cycles + mixed splits/coalescing + hugepage COW
+    var bPool = pmm.FramePool.init(core0.pool.bumpNext, core0.pool.bumpEnd)
+    bPool.enableCow(pm)
+    if bPool.refBase == 0 || bPool.refCountCap == 0 { return 2101 }
+    let baseLive = bPool.livePages()
+    if baseLive != 0 { return 2102 }
+
+    let first2M = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2103 } }
+    if (first2M & (vm.HUGE_PAGE_SIZE - 1)) != 0 { return 2104 }
+    if bPool.livePages() != 512 { return 2105 }
+    let bumpAfterFirst = bPool.bumpNext
+    bPool.freeOrder(pm, first2M, 9)
+    if bPool.livePages() != 0 { return 2106 }
+
+    for _c in 0..100 {
+        let p2m = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2107 } }
+        if p2m != first2M || bPool.bumpNext != bumpAfterFirst { return 2108 }
+        let w2m = pm.sliceMut[u64](p2m, 512)
+        if w2m[0] != 0 || w2m[511] != 0 { return 2109 }
+        w2m[0] = 0x1234_5678_9abc_def0
+        bPool.freeOrder(pm, p2m, 9)
+        if bPool.livePages() != 0 { return 2110 }
+    }
+
+    // Mixed Order-9 split -> Order-4 + Order-1 + Order-0, then free all & verify coalescing back to Order-9
+    let blk9 = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2111 } }
+    bPool.freeOrder(pm, blk9, 9)
+    let o4 = match bPool.allocOrderZeroed(pm, 4) { Some(p) { p } None { return 2112 } }
+    let o1 = match bPool.allocOrderZeroed(pm, 1) { Some(p) { p } None { return 2113 } }
+    let o0a = match bPool.allocZeroed(pm) { Some(p) { p } None { return 2114 } }
+    let o0b = match bPool.allocZeroed(pm) { Some(p) { p } None { return 2115 } }
+    if bPool.livePages() != (16 + 2 + 1 + 1) { return 2116 }
+    bPool.freeFrame(pm, o0a)
+    bPool.freeOrder(pm, o1, 1)
+    bPool.freeFrame(pm, o0b)
+    bPool.freeOrder(pm, o4, 4)
+    if bPool.livePages() != 0 || bPool.freeHeads[9] == 0 { return 2117 }
+
+    // mapUserHugePage2M + cloneUserAddressSpace (COW) + resolveCowPage + freeUserAddressSpace zero-leak
+    let hCr3 = match vm.newUserPml4(mut &bPool, pm, kernelCr3Phys) { Ok(c) { c } Err(_) { return 2118 } }
+    let hPhys = match bPool.allocOrderZeroed(pm, 9) { Some(p) { p } None { return 2119 } }
+    let hw = pm.sliceMut[u64](hPhys, 512)
+    hw[0] = 0xcafe_babe_0000_0042
+    let _hm = match vm.mapUserHugePage2M(mut &bPool, pm, hCr3, 0x0000_2000_0020_0000, hPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) { true } Err(_) { return 2120 }
+    }
+    match vm.lookupUserPage(pm, hCr3, 0x0000_2000_0020_3000) {
+        Some(p) { if p != hPhys + 0x3000 { return 2121 } }
+        None { return 2122 }
+    }
+    let hChild = match vm.cloneUserAddressSpace(mut &bPool, pm, kernelCr3Phys, hCr3) {
+        Ok(c) { c } Err(_) { return 2123 }
+    }
+    if bPool.getRef(pm, hPhys) != 2 { return 2124 }
+    if !vm.resolveCowPage(mut &bPool, pm, hChild, 0x0000_2000_0020_3000) { return 2125 }
+    if bPool.getRef(pm, hPhys) != 1 { return 2126 }
+    let _fh1 = vm.freeUserAddressSpace(mut &bPool, pm, hCr3)
+    let _fh2 = vm.freeUserAddressSpace(mut &bPool, pm, hChild)
+    if bPool.livePages() != 0 { return 2127 }
+    return 0
+}
+
+fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64): i32 {
+    // H1B Host: Tcb 256-FD overflow frame alloc/clone/free + EpollInst 256-watch frame zero-leak
+    let baseLive = core0.pool.livePages()
+    core0.tcbs[0].extraFdsPhys = 0
+    core0.tcbs[1].extraFdsPhys = 0
+    for f in 0..tcb.INLINE_FDS {
+        core0.tcbs[0].fds[f] = tcb.emptyFd()
+        core0.tcbs[1].fds[f] = tcb.emptyFd()
+    }
+
+    // 1. Inline FD (< 32) allocates 0 overflow frames
+    if !core0.setFd(pm, 0, 5, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0}) {
+        return 2201
+    }
+    if core0.tcbs[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2202 }
+    let _c5 = core0.setFd(pm, 0, 5, tcb.emptyFd())
+
+    // 2. Overflow FD (>= 32) allocates exactly 1 lazy 4 KiB frame
+    if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_DEV_ZERO, flags: 2, targetIdx: 77, offset: 1234}) {
+        return 2203
+    }
+    if core0.tcbs[0].extraFdsPhys == 0 || core0.pool.livePages() != baseLive + 1 { return 2204 }
+    let g200 = core0.getFd(pm, 0, 200)
+    if g200.kind != tcb.FD_DEV_ZERO || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
+
+    // 3. cloneExtraFds clones overflow frame + freeExtraFds frees cleanly
+    if !core0.cloneExtraFds(pm, 1, 0) { return 2206 }
+    if core0.tcbs[1].extraFdsPhys == 0 || core0.tcbs[1].extraFdsPhys == core0.tcbs[0].extraFdsPhys { return 2207 }
+    if core0.pool.livePages() != baseLive + 2 { return 2208 }
+    let c200 = core0.getFd(pm, 1, 200)
+    if c200.kind != tcb.FD_DEV_ZERO || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
+    core0.freeExtraFds(pm, 1)
+    if core0.tcbs[1].extraFdsPhys != 0 || core0.pool.livePages() != baseLive + 1 { return 2210 }
+
+    // 4. maybeFreeExtraFdsIfEmpty reclaims frame when all >= 32 FDs are cleared
+    let _ = core0.setFd(pm, 0, 200, tcb.emptyFd())
+    core0.maybeFreeExtraFdsIfEmpty(pm, 0)
+    if core0.tcbs[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2211 }
+
+    // 5. Open 200 FDs + EpollInst 256-watch frame + 180 epoll watches + closeAllFds zero-leak
+    let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, kernelCr3Phys) { Ok(c) { c } Err(_) { return 2212 } }
+    let uPagePhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2213 } }
+    let _um = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) { true } Err(_) { return 2214 }
+    }
+    core0.tcbs[0].regs.cr3 = uCr3
+    for f in 0..200 {
+        let slot = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0})
+        if slot < 0 { return 2215 }
+    }
+    let epfd = syscall_net.sysEpollCreate(mut &core0, pm, 0, 0)
+    if (epfd >> 63) != 0 || epfd != 200 { return 2216 }
+    let evU8 = pm.sliceMut[byte](uPagePhys, 16)
+    for w in 0..180 {
+        ring.putU32LE(mut &evU8, 0, fdops.POLLIN)
+        ring.putU64LE(mut &evU8, 4, u64(0x1000 + w))
+        let ctlRc = syscall_net.sysEpollCtl(mut &core0, pm, 0, epfd, 1, u64(w), 0x0040_0000)
+        if ctlRc != 0 { return 2217 }
+    }
+    // Close FD #149 -> auto-purges watch #149
+    if fdops.closeFd(mut &core0, pm, 0, 149) != 0 { return 2218 }
+    let eIdx = int(core0.getFd(pm, 0, int(epfd)).targetIdx) & tcb.EPOLL_MASK
+    let watches = pm.sliceMut[tcb.EpollWatch](core0.epolls[eIdx].watchesPhys, tcb.MAX_EPOLL_WATCHES)
+    if watches[149].used { return 2219 }
+
+    fdops.closeAllFds(mut &core0, pm, 0)
+    let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
+    core0.tcbs[0].regs.cr3 = 0
+    if core0.tcbs[0].extraFdsPhys != 0 || core0.epolls[eIdx].used || core0.epolls[eIdx].watchesPhys != 0 {
+        return 2220
+    }
+    if core0.pool.livePages() != baseLive { return 2221 }
+    return 0
+}
+
+fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64): i32 {
+    // G2 Host: pty.lxl slot alloc, unlock, m2s/s2m read/write, TIOCSWINSZ (SIGWINCH), Ctrl+C (SIGINT), Ctrl+D (EOF), zero-leak
+    let baseLive = core0.pool.livePages()
+    if core0.ptyTablePhys != 0 { return 2301 }
+
+    let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, kernelCr3Phys) { Ok(c) { c } Err(_) { return 2302 } }
+    let uPagePhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2303 } }
+    let _um = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) { true } Err(_) { return 2304 }
+    }
+    core0.tcbs[0].id = 10; core0.tcbs[0].pgid = 10; core0.tcbs[0].regs.cr3 = uCr3; core0.tcbs[0].state = tcb.TaskState.Running
+    core0.tcbs[1].id = 11; core0.tcbs[1].pgid = 11; core0.tcbs[1].regs.cr3 = uCr3; core0.tcbs[1].state = tcb.TaskState.Ready
+    core0.tcbs[1].sigHandlers[28] = 0x1000
+    core0.tcbs[1].sigHandlers[2] = 0x1000
+    core0.tcbs[1].sigPending = 0
+
+    let slot = pty.openMaster(mut &core0, pm)
+    if slot != 0 || core0.ptyTablePhys == 0 { return 2305 }
+    if pty.openSlave(mut &core0, pm, 1, 0) != -5 { return 2306 } // locked -> -EIO
+    if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x4004_5431, 0) != 0 { return 2307 } // TIOCSPTLCK(0)
+    if pty.openSlave(mut &core0, pm, 1, 0) != 0 { return 2308 }
+
+    let _mfd = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_PTY_MASTER, flags: 2, targetIdx: 0, offset: 0})
+    let _sfd = fdops.allocAndSetFd(mut &core0, pm, 1, 0, tcb.FdEntry{kind: tcb.FD_PTY_SLAVE, flags: 2, targetIdx: 0, offset: 0})
+
+    let uBytes = pm.sliceMut[byte](uPagePhys, 256)
+    uBytes[0] = byte('h'); uBytes[1] = byte('i'); uBytes[2] = 10
+    var wr: u32 = 0
+    if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 3, mut &wr) != 3 { return 2309 }
+    // Master reads echoed hi
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 32) != 3 { return 2310 }
+    if uBytes[64] != byte('h') || uBytes[65] != byte('i') || uBytes[66] != 10 { return 2311 }
+    // Slave reads hi from m2s
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, false, 0x0040_0080, 32) != 3 { return 2312 }
+    if uBytes[128] != byte('h') || uBytes[129] != byte('i') || uBytes[130] != 10 { return 2313 }
+
+    // Slave writes ok -> Master reads ok from s2m
+    uBytes[0] = byte('o'); uBytes[1] = byte('k'); uBytes[2] = 10
+    wr = 0
+    if pty.tryWriteUser(mut &core0, pm, 1, 0, false, 0x0040_0000, 3, mut &wr) != 3 { return 2314 }
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_00c0, 32) != 3 { return 2315 }
+    if uBytes[192] != byte('o') || uBytes[193] != byte('k') { return 2316 }
+
+    // TIOCSWINSZ -> 30x68 + SIGWINCH(28) queued on slave
+    ring.putU16LE(mut &uBytes, 0, 30); ring.putU16LE(mut &uBytes, 2, 68)
+    if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x5414, 0x0040_0000) != 0 { return 2317 }
+    if (core0.tcbs[1].sigPending & (u64(1) << 27)) == 0 { return 2318 }
+    if pty.handleIoctl(mut &core0, pm, 1, 0, false, 0x5413, 0x0040_0010) != 0 { return 2319 }
+    if uBytes[16] != 30 || uBytes[18] != 68 { return 2320 }
+
+    // Ctrl+C (0x03) -> SIGINT(2) queued on slave + ^C echoed to master
+    uBytes[0] = 0x03; wr = 0
+    if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 1, mut &wr) != 1 { return 2321 }
+    if (core0.tcbs[1].sigPending & (u64(1) << 1)) == 0 { return 2322 }
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 16) != 3 { return 2323 }
+    if uBytes[64] != byte('^') || uBytes[65] != byte('C') { return 2324 }
+
+    // Ctrl+D (0x04) -> slave read returns 0 (EOF)
+    uBytes[0] = 0x04; wr = 0
+    if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 1, mut &wr) != 1 { return 2325 }
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, false, 0x0040_0080, 16) != 0 { return 2326 }
+
+    fdops.closeAllFds(mut &core0, pm, 0)
+    fdops.closeAllFds(mut &core0, pm, 1)
+    let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
+    core0.tcbs[0].regs.cr3 = 0; core0.tcbs[1].regs.cr3 = 0
+    core0.tcbs[0].state = tcb.TaskState.Free; core0.tcbs[1].state = tcb.TaskState.Free
+    if core0.ptyTablePhys != 0 || core0.pool.livePages() != baseLive { return 2327 }
+    return 0
+}
+
+fn runStep24(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // V1 Host: 4-level AMD NPT & Intel EPT map/lookup/teardown (0 leaked table frames, guest RAM preserved)
+    let baseLive = core0.pool.livePages()
+    var gFrames: [4]u64 = [0; 4]
+    for i in 0..4 {
+        match core0.pool.allocZeroed(pm) {
+            Some(p) { gFrames[i] = p }
+            None    { return 2401 }
+        }
+    }
+    if core0.pool.livePages() != baseLive + 4 { return 2402 }
+
+    var gpas: [4]u64 = [0; 4]
+    gpas[0] = 0x0000_0000_0000_0000
+    gpas[1] = 0x0000_0000_0020_1000
+    gpas[2] = 0x0000_0000_4000_2000
+    gpas[3] = 0x0000_0080_0000_3000
+    var wFlags: [4]bool = [true; 4]
+    wFlags[1] = false; wFlags[3] = false
+    var xFlags: [4]bool = [true; 4]
+    xFlags[1] = false; xFlags[2] = false
+
+    // 1. AMD NPT
+    let nptRoot = match vm_ept.allocRoot(mut &core0.pool, pm) {
+        Some(p) { p }
+        None    { return 2403 }
+    }
+    for i in 0..4 {
+        if !vm_ept.mapPage4k(mut &core0.pool, pm, nptRoot, gpas[i], gFrames[i], wFlags[i], xFlags[i], false) {
+            return 2404
+        }
+    }
+    for i in 0..4 {
+        if vm_ept.lookupPage4k(pm, nptRoot, gpas[i], false) != gFrames[i] { return 2405 }
+    }
+    if vm_ept.lookupPage4k(pm, nptRoot, 0x2000_0000, false) != 0 { return 2406 }
+    vm_ept.freeAllTables(mut &core0.pool, pm, nptRoot, false)
+    if core0.pool.livePages() != baseLive + 4 { return 2407 }
+
+    // 2. Intel EPT
+    let eptRoot = match vm_ept.allocRoot(mut &core0.pool, pm) {
+        Some(p) { p }
+        None    { return 2408 }
+    }
+    for i in 0..4 {
+        if !vm_ept.mapPage4k(mut &core0.pool, pm, eptRoot, gpas[i], gFrames[i], wFlags[i], xFlags[i], true) {
+            return 2409
+        }
+    }
+    for i in 0..4 {
+        if vm_ept.lookupPage4k(pm, eptRoot, gpas[i], true) != gFrames[i] { return 2410 }
+    }
+    if vm_ept.lookupPage4k(pm, eptRoot, 0x2000_0000, true) != 0 { return 2411 }
+    // Verify EPT leaf bits for entry 0 (R|W|X|WB = 0x37) and entry 1 (R|WB = 0x31)
+    let ePml4 = pm.sliceMut[u64](eptRoot, 512)
+    let ePdpt = pm.sliceMut[u64](ePml4[0] & vm_ept.ADDR_MASK, 512)
+    let ePd   = pm.sliceMut[u64](ePdpt[0] & vm_ept.ADDR_MASK, 512)
+    let ePt0  = pm.sliceMut[u64](ePd[0] & vm_ept.ADDR_MASK, 512)
+    let ePt1  = pm.sliceMut[u64](ePd[1] & vm_ept.ADDR_MASK, 512)
+    if (ePt0[0] & 0xfff) != 0x37 { return 2412 }
+    if (ePt1[1] & 0xfff) != 0x31 { return 2413 }
+    vm_ept.freeAllTables(mut &core0.pool, pm, eptRoot, true)
+    if core0.pool.livePages() != baseLive + 4 { return 2414 }
+
+    for i in 0..4 {
+        core0.pool.freeFrame(pm, gFrames[i])
+    }
+    if core0.pool.livePages() != baseLive { return 2415 }
+    return 0
+}
+
+fn runStep25(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // P6 Host: PTE_DEMAND map/lookupRaw/copyFromUser/copyToUser/resolve/clone/unmap/free zero-leak
+    let baseLive = core0.pool.livePages()
+    let kCr3 = match vm.newUserPml4(mut &core0.pool, pm, core0.kernelCr3) {
+        Ok(c) { c } Err(_) { return 2501 }
+    }
+    let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, kCr3) {
+        Ok(c) { c } Err(_) { return 2502 }
+    }
+    var lk: u64 = ~u64(0)
+    var lp: u64 = 0
+    let dFlags = vm.PTE_DEMAND | vm.PTE_DEMAND_W | vm.PTE_DEMAND_NX
+    for i in 0..8 {
+        match vm.mapDemandPageFast(mut &core0.pool, pm, uCr3, 0x2000_0000_0000 + u64(i * 4096), dFlags, mut &lk, mut &lp) {
+            Ok(_) {} Err(_) { return 2503 }
+        }
+    }
+    // Only 3 PT/PD/PDPT + 1 PML4 frames allocated for 8 demand pages (0 data frames!)
+    if vm.lookupUserPage(pm, uCr3, 0x2000_0000_0000).isSome() { return 2504 }
+    if vm.lookupUserPteRaw(pm, uCr3, 0x2000_0000_0000).isNone() { return 2505 }
+    // copyFromUser on untouched demand page returns all zeros without allocating a data frame
+    let liveBeforeRead = core0.pool.livePages()
+    var rbuf: [16]byte = [0x55; 16]
+    if !uaccess.copyFromUser(pm, uCr3, 0x2000_0000_0000, mut &rbuf) { return 2506 }
+    for k in 0..16 { if rbuf[k] != 0 { return 2507 } }
+    if core0.pool.livePages() != liveBeforeRead { return 2508 }
+    // copyToUser on demand page allocates 1 frame and writes bytes
+    var wmsg: [4]byte = [0x4c; 4]
+    wmsg[1] = 0x58; wmsg[2] = 0x4c; wmsg[3] = 0x36
+    if !uaccess.copyToUser(mut &core0.pool, pm, uCr3, 0x2000_0000_1000, &wmsg) { return 2509 }
+    if core0.pool.livePages() != liveBeforeRead + 1 { return 2510 }
+    // Direct fault resolution on page 2 (write+noexec allowed, exec denied)
+    if vm.resolveDemandPage(mut &core0.pool, pm, uCr3, 0x2000_0000_2000, true, true) { return 2511 }
+    if !vm.resolveDemandPage(mut &core0.pool, pm, uCr3, 0x2000_0000_2000, true, false) { return 2512 }
+    // Clone preserves untouched PTE_DEMAND pages without allocating data frames
+    let childCr3 = match vm.cloneUserAddressSpace(mut &core0.pool, pm, kCr3, uCr3) {
+        Ok(c) { c } Err(_) { return 2513 }
+    }
+    if vm.lookupUserPage(pm, childCr3, 0x2000_0000_3000).isSome() { return 2514 }
+    if vm.lookupUserPteRaw(pm, childCr3, 0x2000_0000_3000).isNone() { return 2515 }
+    // Unmap 1 demand page & free both address spaces -> exact 0 leaked frames
+    if !vm.unmapUserPage(mut &core0.pool, pm, childCr3, 0x2000_0000_3000) { return 2516 }
+    if vm.lookupUserPteRaw(pm, childCr3, 0x2000_0000_3000).isSome() { return 2517 }
+    let _f1 = vm.freeUserAddressSpace(mut &core0.pool, pm, childCr3)
+    let _f2 = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
+    let _f3 = vm.freeUserAddressSpace(mut &core0.pool, pm, kCr3)
+    if core0.pool.livePages() != baseLive { return 2518 }
+    return 0
 }
 """
 
@@ -2517,6 +2573,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 24 (V1 NPT/EPT) failed rc=%d\\n", rc); return 1; }
     printf("PASS V1 Host: 4-level AMD NPT & Intel EPT map/lookup/teardown (0 leaked table frames, guest RAM preserved)\\n");
+
+    /* ---- Step 25: P6 PTE_DEMAND map/read/write/fault/clone/unmap/free zero-leak ---- */
+    rc = bspMain(25, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 25 (P6 PTE_DEMAND) failed rc=%d\\n", rc); return 1; }
+    printf("PASS P6 Host: PTE_DEMAND alloc/fault/copyFromUser/copyToUser/clone/unmap/free (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

@@ -17,6 +17,7 @@ const EFD_CLOEXEC: u64         = 0x80000
 const EPOLL_CTL_ADD: u64       = 1
 const EPOLL_CTL_DEL: u64       = 2
 const EPOLL_CTL_MOD: u64       = 3
+const EPOLLET: u32             = 0x8000_0000
 
 fn requireSocketFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64): i32 {
     if fd >= u64(tcb.MAX_FDS) {
@@ -457,6 +458,7 @@ pub fn sysAccept(
     }
 
     if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 {
+        clearEpollEdge(core, pm, fd, 1)
         return Some(~u64(10)) // -EAGAIN
     }
 
@@ -505,6 +507,38 @@ fn tcpWriteFromUser(
 ): u64 {
     if core.net.ready {
         let _ = core.net.poll(mut &core.pool, pm)
+    }
+    if sockIdx >= 0 && sockIdx < net.MAX_SOCKETS {
+        let s = core.net.sockets[sockIdx]
+        if s.sockKind == net.SOCK_KIND_TCP && !s.isLoopback && s.txBufPhys != 0 &&
+           (s.state == net.SOCK_ESTABLISHED || s.state == net.SOCK_CLOSE_WAIT) {
+            let used = s.sndWriteSeq -% s.sndUna
+            let free = if used >= u32(net.SOCK_BUF_SIZE) { 0 } else { net.SOCK_BUF_SIZE - int(used) }
+            if free == 0 {
+                core.net.txDrain(pm, sockIdx)
+                return ~u64(10) // -EAGAIN
+            }
+            let toQueue  = if count < u64(free) { int(count) } else { free }
+            let startOff = int((s.txHead +% used) & u32(net.SOCK_BUF_MASK))
+            let firstCap = net.SOCK_BUF_SIZE - startOff
+            let n1       = if toQueue < firstCap { toQueue } else { firstCap }
+            let dst1     = pm.sliceMut[byte](s.txBufPhys + u64(startOff), n1)
+            if !uaccess.copyFromUser(pm, cr3, userVa, mut &dst1) {
+                return ~u64(13) // -EFAULT
+            }
+            if toQueue > n1 {
+                let n2   = toQueue - n1
+                let dst2 = pm.sliceMut[byte](s.txBufPhys, n2)
+                if !uaccess.copyFromUser(pm, cr3, userVa + u64(n1), mut &dst2) {
+                    core.net.sockets[sockIdx].sndWriteSeq = s.sndWriteSeq +% u32(n1)
+                    core.net.txDrain(pm, sockIdx)
+                    return u64(n1)
+                }
+            }
+            core.net.sockets[sockIdx].sndWriteSeq = s.sndWriteSeq +% u32(toQueue)
+            core.net.txDrain(pm, sockIdx)
+            return u64(toQueue)
+        }
     }
     var kbuf: [1460]byte = [0; 1460]
     var done: u64 = 0
@@ -613,6 +647,41 @@ fn socketReadTcpNoPark(
     userVa: u64,
     count: u64
 ): u64 {
+    if sockIdx >= 0 && sockIdx < net.MAX_SOCKETS {
+        let s = core.net.sockets[sockIdx]
+        if s.sockKind == net.SOCK_KIND_TCP && !s.isLoopback && s.rxBufPhys != 0 {
+            let avail = s.rxTail -% s.rxHead
+            if avail == 0 {
+                if s.peerFin || s.state == net.SOCK_CLOSE_WAIT ||
+                   s.state == net.SOCK_CLOSED || s.state == net.SOCK_FREE {
+                    return 0
+                }
+                return ~u64(10) // -EAGAIN
+            }
+            let prevFree = if avail >= u32(net.SOCK_BUF_SIZE) { 0 } else { net.SOCK_BUF_SIZE - int(avail) }
+            let take     = if count < u64(avail) { int(count) } else { int(avail) }
+            let startOff = int(s.rxHead & u32(net.SOCK_BUF_MASK))
+            let firstCap = net.SOCK_BUF_SIZE - startOff
+            let n1       = if take < firstCap { take } else { firstCap }
+            let src1     = pm.sliceMut[byte](s.rxBufPhys + u64(startOff), n1)
+            if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, src1) {
+                return ~u64(13) // -EFAULT
+            }
+            if take > n1 {
+                let n2   = take - n1
+                let src2 = pm.sliceMut[byte](s.rxBufPhys, n2)
+                if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + u64(n1), src2) {
+                    core.net.sockets[sockIdx].rxHead = s.rxHead +% u32(n1)
+                    return u64(n1)
+                }
+            }
+            core.net.sockets[sockIdx].rxHead = s.rxHead +% u32(take)
+            let newAvail = core.net.sockets[sockIdx].rxTail -% core.net.sockets[sockIdx].rxHead
+            let newFree  = if newAvail >= u32(net.SOCK_BUF_SIZE) { 0 } else { net.SOCK_BUF_SIZE - int(newAvail) }
+            core.net.maybeSendWindowAck(pm, sockIdx, prevFree, newFree)
+            return u64(take)
+        }
+    }
     var kbuf: [1536]byte = [0; 1536]
     var done: u64 = 0
     while done < count {
@@ -700,131 +769,69 @@ fn sendToUdpFromUser(
     var dstPort = core.net.sockets[sIdx].remotePort
     if addrVa != 0 {
         let pr = parseSockAddrIn(pm, cr3, addrVa, addrLen, mut &dstIp, mut &dstPort)
-        if pr < 0 {
-            return 0 -% u64(-pr)
-        }
-        if dstIp == 0 {
-            dstIp = net.LOOPBACK_IP
-        }
-    } else if dstIp == 0 || dstPort == 0 {
-        return ~u64(106) // -ENOTCONN
-    }
-    if count > 1472 {
-        return ~u64(89) // -EMSGSIZE
-    }
+        if pr < 0 { return 0 -% u64(-pr) }
+        if dstIp == 0 { dstIp = net.LOOPBACK_IP }
+    } else if dstIp == 0 || dstPort == 0 { return ~u64(106) }
+    if count > 1472 { return ~u64(89) }
     var ubuf: [1472]byte = [0; 1472]
-    if count > 0 && !uaccess.copyFromUser(pm, cr3, bufVa, mut &ubuf[0..int(count)]) {
-        return ~u64(13) // -EFAULT
-    }
+    if count > 0 && !uaccess.copyFromUser(pm, cr3, bufVa, mut &ubuf[0..int(count)]) { return ~u64(13) }
     let sent = core.net.udpSendTo(mut &core.pool, pm, sIdx, &ubuf[0..int(count)], dstIp, dstPort)
     return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
 }
 
-pub fn sysSendTo(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: u64,
-    bufVa: u64,
-    count: u64,
-    flags: u64,
-    addrVa: u64,
-    addrLen: u64
-): Option[u64] {
+pub fn sysSendTo(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, bufVa: u64, count: u64, flags: u64, addrVa: u64, addrLen: u64): Option[u64] {
     let sRes = requireSocketFd(core, pm, idx, fd)
-    if sRes < 0 {
-        return Some(0 -% u64(-sRes))
-    }
-    let fe       = core.getFd(pm, idx, int(fd))
-    let sIdx     = int(sRes)
+    if sRes < 0 { return Some(0 -% u64(-sRes)) }
+    let fe = core.getFd(pm, idx, int(fd))
+    let sIdx = int(sRes)
     let nonBlock = ((fe.flags & tcb.FD_FLAG_NONBLOCK) != 0) || ((flags & 0x40) != 0)
-    if core.net.sockets[sIdx].sockKind == net.SOCK_KIND_UDP {
-        return Some(sendToUdpFromUser(core, pm, idx, sIdx, bufVa, count, addrVa, addrLen))
-    }
-    return trySocketWriteOrPark(core, pm, idx, sIdx, bufVa, count, !nonBlock)
+    if core.net.sockets[sIdx].sockKind == net.SOCK_KIND_UDP { return Some(sendToUdpFromUser(core, pm, idx, sIdx, bufVa, count, addrVa, addrLen)) }
+    let wr = trySocketWriteOrPark(core, pm, idx, sIdx, bufVa, count, !nonBlock)
+    match wr { Some(rv) { if rv == ~u64(10) { clearEpollEdge(core, pm, fd, 4) } } None {} }
+    return wr
 }
 
-fn tryCompleteUdpRecvFrom(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    sockIdx: int,
-    bufVa: u64,
-    count: u64,
-    addrVa: u64,
-    addrLenVa: u64
-): u64 {
-    let cr3  = core.tcbs[idx].regs.cr3
+fn tryCompleteUdpRecvFrom(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sockIdx: int, bufVa: u64, count: u64, addrVa: u64, addrLenVa: u64): u64 {
+    let cr3 = core.tcbs[idx].regs.cr3
     let step = if count > 1536 { 1536 } else { int(count) }
     var kbuf: [1536]byte = [0; 1536]
-    var srcIp: u32   = 0
-    var srcPort: u16 = 0
+    var srcIp: u32 = 0; var srcPort: u16 = 0
     let got = core.net.udpRecvFrom(pm, sockIdx, mut &kbuf[0..step], mut &srcIp, mut &srcPort)
-    if got < 0 {
-        return 0 -% u64(-got)
-    }
-    if got > 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, bufVa, &kbuf[0..int(got)]) {
-        return ~u64(13) // -EFAULT
-    }
+    if got < 0 { return 0 -% u64(-got) }
+    if got > 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, bufVa, &kbuf[0..int(got)]) { return ~u64(13) }
     if addrVa != 0 && addrLenVa != 0 {
         let wr = writeSockAddrInToUser(mut &core.pool, pm, cr3, addrVa, addrLenVa, srcIp, srcPort)
-        if wr < 0 {
-            return 0 -% u64(-wr)
-        }
+        if wr < 0 { return 0 -% u64(-wr) }
     }
     return u64(got)
 }
 
-pub fn sysRecvFrom(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: u64,
-    bufVa: u64,
-    count: u64,
-    flags: u64,
-    addrVa: u64,
-    addrLenVa: u64
-): Option[u64] {
+pub fn sysRecvFrom(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, bufVa: u64, count: u64, flags: u64, addrVa: u64, addrLenVa: u64): Option[u64] {
     let sRes = requireSocketFd(core, pm, idx, fd)
-    if sRes < 0 {
-        return Some(0 -% u64(-sRes))
-    }
-    let fe       = core.getFd(pm, idx, int(fd))
-    let sIdx     = int(sRes)
+    if sRes < 0 { return Some(0 -% u64(-sRes)) }
+    let fe = core.getFd(pm, idx, int(fd))
+    let sIdx = int(sRes)
     let nonBlock = ((fe.flags & tcb.FD_FLAG_NONBLOCK) != 0) || ((flags & 0x40) != 0)
-    if core.net.ready {
-        let _ = core.net.poll(mut &core.pool, pm)
-    }
+    if core.net.ready { let _ = core.net.poll(mut &core.pool, pm) }
     if core.net.sockets[sIdx].sockKind == net.SOCK_KIND_UDP {
         let res = tryCompleteUdpRecvFrom(core, pm, idx, sIdx, bufVa, count, addrVa, addrLenVa)
         if res == ~u64(10) && !nonBlock {
             let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
             core.tcbs[idx].state = tcb.TaskState.Waiting
-            core.tcbs[idx].cont  = tcb.SyscallCont.WaitNetRecvFrom{
-                sockIdx: u16(sIdx),
-                userBufVa: bufVa,
-                maxLen: clamped,
-                addrUserVa: addrVa,
-                addrLenUserVa: addrLenVa
-            }
+            core.tcbs[idx].cont = tcb.SyscallCont.WaitNetRecvFrom{sockIdx: u16(sIdx), userBufVa: bufVa, maxLen: clamped, addrUserVa: addrVa, addrLenUserVa: addrLenVa}
             return None
         }
         return Some(res)
     }
     match trySocketReadOrPark(core, pm, idx, sIdx, bufVa, count, !nonBlock) {
         Some(res) {
+            if res == ~u64(10) || !core.net.hasRxOrEof(sIdx) { clearEpollEdge(core, pm, fd, 1) }
             if (res >> 63) == 0 && addrVa != 0 && addrLenVa != 0 && core.net.sockets[sIdx].sockKind == net.SOCK_KIND_TCP {
-                let _ = writeSockAddrInToUser(
-                    mut &core.pool, pm, core.tcbs[idx].regs.cr3, addrVa, addrLenVa,
-                    core.net.sockets[sIdx].remoteIp, core.net.sockets[sIdx].remotePort
-                )
+                let _ = writeSockAddrInToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, addrVa, addrLenVa, core.net.sockets[sIdx].remoteIp, core.net.sockets[sIdx].remotePort)
             }
             return Some(res)
         }
-        None {
-            return None
-        }
+        None { return None }
     }
 }
 
@@ -1126,11 +1133,17 @@ pub fn sysRecvMsg(
 }
 
 pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    let rxReady = core.net.ready && core.net.dev.hasRxPending(pm)
+    if !rxReady && core.net.activeCount == 0 { return }
     if core.net.ready {
         core.net.tick = u32((arch.loadAcquireU64(&core.ticks) +% 1) & 0xffff_ffff)
-        let _ = core.net.poll(mut &core.pool, pm)
-        core.net.tickRetransmit(pm)
+        if rxReady { let _ = core.net.poll(mut &core.pool, pm) }
+        if core.net.activeCount > 0 && core.net.tick != core.net.lastRetransTick {
+            core.net.lastRetransTick = core.net.tick
+            core.net.tickRetransmit(pm)
+        }
     }
+    if core.net.activeCount == 0 { return }
     for t in 0..tcb.MAX_TCBS {
         var isWaiting = false
         match core.tcbs[t].state {
@@ -1452,88 +1465,36 @@ pub fn sysSelect(
         }
     }
 
-    if core.net.ready {
-        let _ = core.net.poll(mut &core.pool, pm)
-    }
+    if core.net.ready { let _ = core.net.poll(mut &core.pool, pm) }
     let nfds = if nfdsU64 > u64(tcb.MAX_FDS) { u32(tcb.MAX_FDS) } else { u32(nfdsU64) }
     let res  = tryCompleteSelect(core, pm, idx, nfds, rVa, wVa, eVa, isImm)
-    if res < 0 {
-        return Some(0 -% u64(-res))
-    }
-    if res > 0 || isImm {
-        return Some(u64(res))
-    }
+    if res < 0 { return Some(0 -% u64(-res)) }
+    if res > 0 || isImm { return Some(u64(res)) }
     core.tcbs[idx].state = tcb.TaskState.Waiting
-    core.tcbs[idx].cont  = tcb.SyscallCont.WaitSelect{
-        nfds: nfds,
-        readFdsVa: rVa,
-        writeFdsVa: wVa,
-        exceptFdsVa: eVa,
-        deadlineTick: deadline
-    }
+    core.tcbs[idx].cont  = tcb.SyscallCont.WaitSelect{nfds: nfds, readFdsVa: rVa, writeFdsVa: wVa, exceptFdsVa: eVa, deadlineTick: deadline}
     return None
 }
 
 pub fn sysEpollCreate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, flags: u64): u64 {
-    if (flags & ~EPOLL_CLOEXEC) != 0 {
-        return ~u64(21) // -EINVAL
-    }
+    if (flags & ~EPOLL_CLOEXEC) != 0 { return ~u64(21) }
     var eIdx: int = -1
-    for i in 0..tcb.MAX_EPOLLS {
-        if !core.epolls[i].used {
-            eIdx = i
-            break
-        }
-    }
-    if eIdx < 0 {
-        return ~u64(23) // -EMFILE
-    }
-    let watchesPhys = match core.pool.allocZeroed(pm) {
-        Some(p) { p }
-        None    { return ~u64(11) } // -ENOMEM
-    }
+    for i in 0..tcb.MAX_EPOLLS { if !core.epolls[i].used { eIdx = i; break } }
+    if eIdx < 0 { return ~u64(23) }
+    let watchesPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
     let cloFlag: byte = if (flags & EPOLL_CLOEXEC) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }
-    let fd = fdops.allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{
-        kind: tcb.FD_EPOLL,
-        flags: cloFlag,
-        targetIdx: u16(eIdx),
-        offset: 0
-    })
-    if fd < 0 {
-        core.pool.freeFrame(pm, watchesPhys)
-        return 0 -% u64(-fd)
-    }
-    core.epolls[eIdx] = tcb.EpollInst{
-        used: true,
-        refCount: 1,
-        watchesPhys: watchesPhys
-    }
+    let fd = fdops.allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_EPOLL, flags: cloFlag, targetIdx: u16(eIdx), offset: 0})
+    if fd < 0 { core.pool.freeFrame(pm, watchesPhys); return 0 -% u64(-fd) }
+    core.epolls[eIdx] = tcb.EpollInst{used: true, refCount: 1, maxWatchEnd: 0, watchesPhys: watchesPhys}
     return u64(fd)
 }
 
-pub fn sysEpollCtl(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    epfdU64: u64,
-    op: u64,
-    fdU64: u64,
-    eventVa: u64
-): u64 {
+pub fn sysEpollCtl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, epfdU64: u64, op: u64, fdU64: u64, eventVa: u64): u64 {
     let epFe = core.getFd(pm, idx, int(epfdU64))
-    if epfdU64 >= u64(tcb.MAX_FDS) || epFe.kind != tcb.FD_EPOLL {
-        return ~u64(8) // -EBADF
-    }
-    if fdU64 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(fdU64)).kind == tcb.FD_NONE {
-        return ~u64(8) // -EBADF
-    }
-    if fdU64 == epfdU64 {
-        return ~u64(21) // -EINVAL
-    }
+    if epfdU64 >= u64(tcb.MAX_FDS) || epFe.kind != tcb.FD_EPOLL { return ~u64(8) }
+    if fdU64 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(fdU64)).kind == tcb.FD_NONE { return ~u64(8) }
+    if fdU64 == epfdU64 { return ~u64(21) }
     let eIdx = int(epFe.targetIdx) & tcb.EPOLL_MASK
-    if !core.epolls[eIdx].used || core.epolls[eIdx].watchesPhys == 0 {
-        return ~u64(8) // -EBADF
-    }
+    if !core.epolls[eIdx].used || core.epolls[eIdx].watchesPhys == 0 { return ~u64(8) }
     let watches  = pm.sliceMut[tcb.EpollWatch](core.epolls[eIdx].watchesPhys, tcb.MAX_EPOLL_WATCHES)
     let targetFd = u16(fdU64)
 
@@ -1576,10 +1537,13 @@ pub fn sysEpollCtl(
         }
         watches[freeSlot] = tcb.EpollWatch{
             used: true,
-            pad: 0,
+            lastEv: 0,
             fd: targetFd,
             events: evMask,
             data: evData
+        }
+        if u16(freeSlot + 1) > core.epolls[eIdx].maxWatchEnd {
+            core.epolls[eIdx].maxWatchEnd = u16(freeSlot + 1)
         }
         return 0
     }
@@ -1589,10 +1553,27 @@ pub fn sysEpollCtl(
         if watches[w].used && watches[w].fd == targetFd {
             watches[w].events = evMask
             watches[w].data   = evData
+            watches[w].lastEv = 0
             return 0
         }
     }
     return ~u64(1) // -ENOENT
+}
+
+pub fn clearEpollEdge(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fd: u64, edgeBit: byte) {
+    if fd >= u64(tcb.MAX_FDS) { return }
+    let targetFd = u16(fd)
+    for e in 0..tcb.MAX_EPOLLS {
+        if core.epolls[e].used && core.epolls[e].watchesPhys != 0 {
+            let watches = pm.sliceMut[tcb.EpollWatch](core.epolls[e].watchesPhys, tcb.MAX_EPOLL_WATCHES)
+            let wEnd    = int(core.epolls[e].maxWatchEnd)
+            for w in 0..wEnd {
+                if watches[w].used && watches[w].fd == targetFd {
+                    watches[w].lastEv &= ~edgeBit
+                }
+            }
+        }
+    }
 }
 
 fn tryCompleteEpollWait(
@@ -1606,12 +1587,13 @@ fn tryCompleteEpollWait(
     if !core.epolls[eIdx].used || core.epolls[eIdx].watchesPhys == 0 {
         return -9 // -EBADF
     }
-    let watches = pm.sliceMut[tcb.EpollWatch](core.epolls[eIdx].watchesPhys, tcb.MAX_EPOLL_WATCHES)
-    let cap     = if maxEvents > u32(tcb.MAX_EPOLL_WATCHES) { tcb.MAX_EPOLL_WATCHES } else { int(maxEvents) }
+    let watches  = pm.sliceMut[tcb.EpollWatch](core.epolls[eIdx].watchesPhys, tcb.MAX_EPOLL_WATCHES)
+    let watchEnd = int(core.epolls[eIdx].maxWatchEnd)
+    let cap      = if maxEvents > u32(tcb.MAX_EPOLL_WATCHES) { tcb.MAX_EPOLL_WATCHES } else { int(maxEvents) }
     var outBuf: [384]byte = [0; 384]
     var ready: int      = 0
     var chunkCount: int = 0
-    for w in 0..tcb.MAX_EPOLL_WATCHES {
+    for w in 0..watchEnd {
         if ready >= cap {
             break
         }
@@ -1622,7 +1604,16 @@ fn tryCompleteEpollWait(
         if wfd < 0 || wfd >= tcb.MAX_FDS || core.getFd(pm, idx, wfd).kind == tcb.FD_NONE {
             continue
         }
-        let ev = fdops.fdPollEvents(core, pm, idx, i32(wfd)) & (watches[w].events | fdops.POLLERR | fdops.POLLHUP)
+        let rawEv = fdops.fdPollEvents(core, pm, idx, i32(wfd)) & (watches[w].events | fdops.POLLERR | fdops.POLLHUP)
+        var ev    = rawEv
+        if (watches[w].events & EPOLLET) != 0 {
+            let curBits: byte = byte((rawEv & 0x1f) | (if (rawEv & 0x2000) != 0 { 0x20 } else { 0 }))
+            let newBits       = curBits & ~watches[w].lastEv
+            watches[w].lastEv = curBits
+            if newBits == 0 {
+                ev = 0
+            }
+        }
         if ev != 0 {
             let off = chunkCount * 12
             ring.putU32LE(mut &outBuf, off, ev)
