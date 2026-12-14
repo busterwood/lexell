@@ -53,14 +53,15 @@ pub fn bspMain(
     p: &ffdc.FfdcRing,
     q: &vfio.VfioDeviceInfo,
     r: &vfio.VfioFaultInfo,
-    s: &lexfs.LexFsShmHdr
+    s: &lexfs.LexFsShmHdr,
+    t: &tcb.EpollWatch
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
-        q.bar0Va + r.faultCount + u64(s.magic)
+        q.bar0Va + r.faultCount + u64(s.magic) + t.data
 }
 """
 
@@ -178,6 +179,9 @@ ABI_SPECS = [
         "f_pcidValid": 201,
         "f_pcid": 202,
     }),
+    ("FdEntry", "tcb_FdEntry", 8, None, {}),
+    ("EpollWatch", "tcb_EpollWatch", 16, None, {}),
+    ("EpollInst", "tcb_EpollInst", 16, None, {}),
     ("CoreLocal", "tcb_CoreLocal", None, 196608, {
         "f_ticks": 0,
         "f_kernelRsp": 8,

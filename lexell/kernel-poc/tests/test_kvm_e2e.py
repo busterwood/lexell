@@ -5282,6 +5282,137 @@ def test_gate42_security_buddy_hugepage_pcid(tmpdir: Path, kbuild: Path) -> None
     )
 
 
+def test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 43] Running H1B: 200 Open FDs, 150 Epoll Watches, 24 Sockets & 256 KiB Sliding-Window TCP...")
+    g43_dir = tmpdir / "gate43_h1b"
+    iso_root = g43_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    test_elf = boot_dir / "scaling_tcp_test.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "scaling_tcp_test.c"),
+        "-o", str(test_elf),
+    ])
+
+    expected_len = 256 * 1024
+    rng = 0x13572468
+    expected_bytes = bytearray(expected_len)
+    for i in range(expected_len):
+        rng ^= (rng << 13) & 0xffffffff
+        rng ^= (rng >> 17) & 0xffffffff
+        rng ^= (rng << 5) & 0xffffffff
+        expected_bytes[i] = rng & 0xff
+    expected_sha256 = hashlib.sha256(expected_bytes).hexdigest()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(45.0)
+    host_port = srv.getsockname()[1]
+
+    host_rx_sha256: list[str] = []
+    host_rx_len: list[int] = []
+    srv_errors: list[str] = []
+
+    def echo_server() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(30.0)
+                h = hashlib.sha256()
+                total = 0
+                while total < expected_len:
+                    chunk = conn.recv(16384)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    total += len(chunk)
+                    conn.sendall(chunk)
+                host_rx_len.append(total)
+                host_rx_sha256.append(h.hexdigest())
+        except Exception as exc:
+            srv_errors.append(repr(exc))
+        finally:
+            srv.close()
+
+    srv_thr = threading.Thread(target=echo_server, daemon=True)
+    srv_thr.start()
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "etc/host_port", f"{host_port}\n".encode("ascii"), 0o644)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/scaling_tcp_test.elf\n"
+        "    module_cmdline: scaling_tcp_test\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+    iso_path = g43_dir / "gate43.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_img = g43_dir / "gate43.img"
+    disk_img.write_bytes(b"\0" * (2 * 1024 * 1024))
+
+    t0 = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        disk_img,
+        timeout=60,
+        extra_args=["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"],
+    )
+    elapsed_s = time.monotonic() - t0
+    srv_thr.join(timeout=5.0)
+
+    if srv_errors:
+        raise RuntimeError(f"Gate 43 host echo server errors: {srv_errors}\n{log}")
+    if host_rx_len != [expected_len]:
+        raise RuntimeError(f"Gate 43 host echo server received {host_rx_len} bytes (expected [{expected_len}])\n{log}")
+    if host_rx_sha256 != [expected_sha256]:
+        raise RuntimeError(
+            f"Gate 43 host SHA-256 mismatch: got {host_rx_sha256}, expected [{expected_sha256}]\n{log}"
+        )
+    if rc != 33:
+        raise RuntimeError(f"Gate 43 QEMU exited with status {rc} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] virtio-net-pci online (ip=10.0.2.15)",
+        "[scaling_tcp_test @ core 0] TEST1_200FDS_150EPOLL_PASS",
+        "[scaling_tcp_test @ core 0] TEST2_24SOCKS_256K_TCP_PASS",
+        "[scaling_tcp_test @ core 0] ALL GATE 43 CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate 43 log:\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 43 log:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 58:
+        raise RuntimeError(f"Gate 43 leaked physical frames! Expected live_pages == 58, got {live_pages}\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [Gate 43 host TCP 127.0.0.1:{host_port}] 256 KiB SHA-256={expected_sha256[:16]}... verified")
+    print(
+        f"  PASS Gate 43 (H1B 256 FDs/Epoll + 64-Sock 64 KiB Sliding-Window TCP): QEMU exit=33, "
+        f"ticks={ticks}, syscalls={syscalls}, preempts={preempts}, virtio_irqs={virtio_irqs}, "
+        f"live_pages={live_pages} (== 58), elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -5326,11 +5457,12 @@ def main() -> int:
         test_gate40_lexdb_and_httpd(tmpdir, kbuild)
         test_gate41_ring3_fs_cache_and_share_ro(tmpdir, kbuild)
         test_gate42_security_buddy_hugepage_pcid(tmpdir, kbuild)
+        test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-42) PASSED!")
+    print("ALL LIVE KVM E2E GATES (0-43) PASSED!")
     return 0
 
 

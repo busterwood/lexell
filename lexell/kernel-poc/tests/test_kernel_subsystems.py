@@ -39,6 +39,8 @@ import "./vfio"
 import "./acpi"
 import "./lexfs"
 import "./procfs"
+import "./fdops"
+import "./syscall_net"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -497,7 +499,7 @@ pub fn bspMain(
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
 
         var noSockMap: [32]byte = [0xff; 32]
-        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
         if ctrl[0].sqHead != 1 { return 415 }
         if core1.blkQueue.availIdx != 1 { return 416 }
 
@@ -575,7 +577,7 @@ pub fn bspMain(
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
         var noSockMap: [32]byte = [0xff; 32]
-        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         // Core 0 pops OP_PIPE_WRITE from r10 -> direct rendezvous into POSIX_READER_PHYS
         let wMsg = match r10.tryPop() { Some(m) { m } None { return 607 } }
@@ -618,7 +620,7 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         let wMsg2 = match r10.tryPop() { Some(m) { m } None { return 616 } }
         var woken2: u32 = 0
@@ -655,7 +657,7 @@ pub fn bspMain(
             }
             sqT = sqT +% 1
             arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
             let wm = match r10.tryPop() { Some(m) { m } None { return 623 } }
             var wb: u32 = 0
@@ -681,7 +683,7 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         let wm17 = match r10.tryPop() { Some(m) { m } None { return 627 } }
         var wb17: u32 = 0
@@ -728,7 +730,7 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         let badMsg = match r10.tryPop() { Some(m) { m } None { return 638 } }
         var wbBad: u32 = 0
@@ -760,7 +762,7 @@ pub fn bspMain(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
 
         let eofMsg = match r10.tryPop() { Some(m) { m } None { return 644 } }
         if eofMsg.opcode != ring.OP_PIPE_EOF { return 645 }
@@ -1151,7 +1153,7 @@ pub fn bspMain(
 
         // Drain submits SQE[0] only and stalls chain until VirtIO IRQ completes
         var noSockMap: [32]byte = [0xff; 32]
-        let _wc0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, slaEnc, mut &core1.net, &noSockMap)
+        let _wc0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, slaEnc, mut &core1.net, &noSockMap)
         if !core1.nativeRing.chainStalled { return 1134 }
         if ctrl[0].sqHead != (sqT -% 2) { return 1135 }
 
@@ -1220,7 +1222,7 @@ pub fn bspMain(
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
 
-        let _wc1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, slaEnc, mut &core1.net, &noSockMap)
+        let _wc1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, slaEnc, mut &core1.net, &noSockMap)
         statusArr[0] = 0
         usedRing[1] = virtio_blk.VirtqUsedElem{id: 0, len: 4096}
         usedHdr[1] = 2
@@ -1321,7 +1323,7 @@ pub fn bspMain(
         var s0: int = -1
         var s1: int = -1
         if !core0.net.createUnixPair(mut &core0.pool, pm, mut &s0, mut &s1) { return 1301 }
-        var sockMap: [32]byte = [0xff; 32]
+        var sockMap: [256]byte = [0xff; 256]
         sockMap[4] = byte(s0)
         sockMap[5] = byte(s1)
 
@@ -1352,7 +1354,7 @@ pub fn bspMain(
             pad: [0; 24]
         }
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
-        if lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, pm, enc, mut &core0.net, &sockMap) {
+        if lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, mut &core0.pool, pm, enc, mut &core0.net, &sockMap) {
             return 1304
         }
         if !nr.netRecvWaiting { return 1305 }
@@ -1377,14 +1379,14 @@ pub fn bspMain(
             pad: [0; 24]
         }
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 2)
-        if !lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, pm, enc, mut &core0.net, &sockMap) {
+        if !lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, mut &core0.pool, pm, enc, mut &core0.net, &sockMap) {
             return 1307
         }
         if ctrl[0].cqTail != 1 { return 1308 }
         if cq[0].coroPtr != 0x1902 || cq[0].result != 11 { return 1309 }
 
         arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
-        if !lexring.pollPendingNetRecv(mut &nr, mut &core0.net, pm) { return 1310 }
+        if !lexring.pollPendingNetRecv(mut &nr, mut &core0.net, mut &core0.pool, pm) { return 1310 }
         if nr.netRecvWaiting { return 1311 }
         if ctrl[0].cqTail != 2 { return 1312 }
         if cq[1].coroPtr != 0x1901 || cq[1].result != 11 { return 1313 }
@@ -1407,7 +1409,7 @@ pub fn bspMain(
             pad: [0; 24]
         }
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 3)
-        let _wb = lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, pm, enc, mut &core0.net, &sockMap)
+        let _wb = lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, mut &core0.pool, pm, enc, mut &core0.net, &sockMap)
         if ctrl[0].cqTail != 3 { return 1315 }
         if cq[2].coroPtr != 0x1903 || cq[2].result != -9 { return 1316 }
 
@@ -1843,6 +1845,81 @@ pub fn bspMain(
         return 0
     }
 
+    if step == 22 {
+        // H1B Host: Tcb 256-FD overflow frame alloc/clone/free + EpollInst 256-watch frame zero-leak
+        let baseLive = core0.pool.livePages()
+        core0.tcbs[0].extraFdsPhys = 0
+        core0.tcbs[1].extraFdsPhys = 0
+        for f in 0..tcb.INLINE_FDS {
+            core0.tcbs[0].fds[f] = tcb.emptyFd()
+            core0.tcbs[1].fds[f] = tcb.emptyFd()
+        }
+
+        // 1. Inline FD (< 32) allocates 0 overflow frames
+        if !core0.setFd(pm, 0, 5, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0}) {
+            return 2201
+        }
+        if core0.tcbs[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2202 }
+        let _c5 = core0.setFd(pm, 0, 5, tcb.emptyFd())
+
+        // 2. Overflow FD (>= 32) allocates exactly 1 lazy 4 KiB frame
+        if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_DEV_ZERO, flags: 2, targetIdx: 77, offset: 1234}) {
+            return 2203
+        }
+        if core0.tcbs[0].extraFdsPhys == 0 || core0.pool.livePages() != baseLive + 1 { return 2204 }
+        let g200 = core0.getFd(pm, 0, 200)
+        if g200.kind != tcb.FD_DEV_ZERO || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
+
+        // 3. cloneExtraFds clones overflow frame + freeExtraFds frees cleanly
+        if !core0.cloneExtraFds(pm, 1, 0) { return 2206 }
+        if core0.tcbs[1].extraFdsPhys == 0 || core0.tcbs[1].extraFdsPhys == core0.tcbs[0].extraFdsPhys { return 2207 }
+        if core0.pool.livePages() != baseLive + 2 { return 2208 }
+        let c200 = core0.getFd(pm, 1, 200)
+        if c200.kind != tcb.FD_DEV_ZERO || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
+        core0.freeExtraFds(pm, 1)
+        if core0.tcbs[1].extraFdsPhys != 0 || core0.pool.livePages() != baseLive + 1 { return 2210 }
+
+        // 4. maybeFreeExtraFdsIfEmpty reclaims frame when all >= 32 FDs are cleared
+        let _ = core0.setFd(pm, 0, 200, tcb.emptyFd())
+        core0.maybeFreeExtraFdsIfEmpty(pm, 0)
+        if core0.tcbs[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2211 }
+
+        // 5. Open 200 FDs + EpollInst 256-watch frame + 180 epoll watches + closeAllFds zero-leak
+        let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 2212 } }
+        let uPagePhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2213 } }
+        let _um = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_) { true } Err(_) { return 2214 }
+        }
+        core0.tcbs[0].regs.cr3 = uCr3
+        for f in 0..200 {
+            let slot = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0})
+            if slot < 0 { return 2215 }
+        }
+        let epfd = syscall_net.sysEpollCreate(mut &core0, pm, 0, 0)
+        if (epfd >> 63) != 0 || epfd != 200 { return 2216 }
+        let evU8 = pm.sliceMut[byte](uPagePhys, 16)
+        for w in 0..180 {
+            ring.putU32LE(mut &evU8, 0, fdops.POLLIN)
+            ring.putU64LE(mut &evU8, 4, u64(0x1000 + w))
+            let ctlRc = syscall_net.sysEpollCtl(mut &core0, pm, 0, epfd, 1, u64(w), 0x0040_0000)
+            if ctlRc != 0 { return 2217 }
+        }
+        // Close FD #149 -> auto-purges watch #149
+        if fdops.closeFd(mut &core0, pm, 0, 149) != 0 { return 2218 }
+        let eIdx = int(core0.getFd(pm, 0, int(epfd)).targetIdx) & tcb.EPOLL_MASK
+        let watches = pm.sliceMut[tcb.EpollWatch](core0.epolls[eIdx].watchesPhys, tcb.MAX_EPOLL_WATCHES)
+        if watches[149].used { return 2219 }
+
+        fdops.closeAllFds(mut &core0, pm, 0)
+        let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
+        core0.tcbs[0].regs.cr3 = 0
+        if core0.tcbs[0].extraFdsPhys != 0 || core0.epolls[eIdx].used || core0.epolls[eIdx].watchesPhys != 0 {
+            return 2220
+        }
+        if core0.pool.livePages() != baseLive { return 2221 }
+        return 0
+    }
+
     return 999
 }
 """
@@ -2275,6 +2352,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 21 (H1A) failed rc=%d\\n", rc); return 1; }
     printf("PASS H1A Host: 100x Order-9 (2 MiB) cycles, mixed splits/coalescing & PTE_HUGE COW (0 leaked frames)\\n");
+
+    /* ---- Step 22: H1B 256-FD overflow frame + 256-watch epoll frame zero-leak ---- */
+    rc = bspMain(22, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 22 (H1B) failed rc=%d\\n", rc); return 1; }
+    printf("PASS H1B Host: Tcb 256-FD overflow frame alloc/clone/free + EpollInst 256-watch frame zero-leak\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

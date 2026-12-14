@@ -66,17 +66,47 @@ pub const RESOLVE_NEEDS_LEXFS_DIR: i32 = -1000
 const STATX_BASIC_STATS: u32       = 0x07ff
 
 pub fn emptyFd(): tcb.FdEntry {
-    return tcb.FdEntry{kind: tcb.FD_NONE, flags: 0, targetIdx: 0, offset: 0}
+    return tcb.emptyFd()
 }
 
-pub fn allocFd(core: &tcb.CoreLocal, idx: int, minFd: int): int {
+pub fn allocFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, minFd: int): int {
     let start = if minFd < 0 { 0 } else { minFd }
-    for f in start..tcb.MAX_FDS {
+    for f in start..tcb.INLINE_FDS {
         if core.tcbs[idx].fds[f].kind == tcb.FD_NONE {
             return f
         }
     }
+    if start >= tcb.MAX_FDS {
+        return -1
+    }
+    let extraStart = if start > tcb.INLINE_FDS { start } else { tcb.INLINE_FDS }
+    if core.tcbs[idx].extraFdsPhys == 0 {
+        return extraStart
+    }
+    let extra = pm.sliceMut[tcb.FdEntry](core.tcbs[idx].extraFdsPhys, tcb.MAX_FDS - tcb.INLINE_FDS)
+    for f in extraStart..tcb.MAX_FDS {
+        if extra[f - tcb.INLINE_FDS].kind == tcb.FD_NONE {
+            return f
+        }
+    }
     return -1
+}
+
+pub fn allocAndSetFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, minFd: int, entry: tcb.FdEntry): int {
+    let fd = allocFd(core, pm, idx, minFd)
+    if fd < 0 {
+        return -24 // -EMFILE
+    }
+    if !core.setFd(pm, idx, fd, entry) {
+        return -12 // -ENOMEM
+    }
+    return fd
+}
+
+pub fn setFdOffset(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, off: u32) {
+    var fe = core.getFd(pm, idx, fd)
+    fe.offset = off
+    let _ = core.setFd(pm, idx, fd, fe)
 }
 
 pub fn dupFdRef(core: mut &tcb.CoreLocal, fe: tcb.FdEntry) {
@@ -199,11 +229,11 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
     if fd < 0 || fd >= tcb.MAX_FDS {
         return -9 // -EBADF
     }
-    let fe = core.tcbs[idx].fds[fd]
+    let fe = core.getFd(pm, idx, fd)
     if fe.kind == tcb.FD_NONE {
         return -9 // -EBADF
     }
-    core.tcbs[idx].fds[fd] = emptyFd()
+    let _ = core.setFd(pm, idx, fd, emptyFd())
 
     if fe.kind == tcb.FD_PIPE_READ {
         let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
@@ -248,11 +278,12 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
             if core.epolls[eIdx].refCount > 1 {
                 core.epolls[eIdx].refCount -= 1
             } else {
+                if core.epolls[eIdx].watchesPhys != 0 {
+                    core.pool.freeFrame(pm, core.epolls[eIdx].watchesPhys)
+                    core.epolls[eIdx].watchesPhys = 0
+                }
                 core.epolls[eIdx].used     = false
                 core.epolls[eIdx].refCount = 0
-                for w in 0..tcb.MAX_EPOLL_WATCHES {
-                    core.epolls[eIdx].watches[w].used = false
-                }
             }
         }
     } else if fe.kind == tcb.FD_EVENTFD {
@@ -269,13 +300,16 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
         }
     }
     if fe.kind != tcb.FD_EPOLL {
-        for f in 0..tcb.MAX_FDS {
-            if core.tcbs[idx].fds[f].kind == tcb.FD_EPOLL {
-                let ep = int(core.tcbs[idx].fds[f].targetIdx) & tcb.EPOLL_MASK
-                if core.epolls[ep].used {
+        let limit = if core.tcbs[idx].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
+        for f in 0..limit {
+            let efe = core.getFd(pm, idx, f)
+            if efe.kind == tcb.FD_EPOLL {
+                let ep = int(efe.targetIdx) & tcb.EPOLL_MASK
+                if core.epolls[ep].used && core.epolls[ep].watchesPhys != 0 {
+                    let watches = pm.sliceMut[tcb.EpollWatch](core.epolls[ep].watchesPhys, tcb.MAX_EPOLL_WATCHES)
                     for w in 0..tcb.MAX_EPOLL_WATCHES {
-                        if core.epolls[ep].watches[w].used && core.epolls[ep].watches[w].fd == i32(fd) {
-                            core.epolls[ep].watches[w].used = false
+                        if watches[w].used && watches[w].fd == u16(fd) {
+                            watches[w].used = false
                         }
                     }
                 }
@@ -286,20 +320,24 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
 }
 
 pub fn closeAllFds(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
-    for f in 0..tcb.MAX_FDS {
-        if core.tcbs[idx].fds[f].kind != tcb.FD_NONE {
+    let limit = if core.tcbs[idx].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
+    for f in 0..limit {
+        if core.getFd(pm, idx, f).kind != tcb.FD_NONE {
             let _ = closeFd(core, pm, idx, f)
         }
     }
+    core.freeExtraFds(pm, idx)
 }
 
 pub fn closeCloexecFds(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
-    for f in 0..tcb.MAX_FDS {
-        if core.tcbs[idx].fds[f].kind != tcb.FD_NONE &&
-           (core.tcbs[idx].fds[f].flags & tcb.FD_FLAG_CLOEXEC) != 0 {
+    let limit = if core.tcbs[idx].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
+    for f in 0..limit {
+        let fe = core.getFd(pm, idx, f)
+        if fe.kind != tcb.FD_NONE && (fe.flags & tcb.FD_FLAG_CLOEXEC) != 0 {
             let _ = closeFd(core, pm, idx, f)
         }
     }
+    core.maybeFreeExtraFdsIfEmpty(pm, idx)
 }
 
 pub fn isDevPath(normPath: &[byte]): byte {
@@ -347,16 +385,17 @@ pub fn resolveUserPath(
         let nlen = vfs.CoreVfs.normalizePath(&core.tcbs[idx].cwd[0..clen], rawSlice, out)
         return if nlen < 0 { -36 } else { i32(nlen) }
     }
-    if dirfdU64 >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_NONE {
+    let dirFe = core.getFd(pm, idx, int(dirfdU64))
+    if dirfdU64 >= u64(tcb.MAX_FDS) || dirFe.kind == tcb.FD_NONE {
         return -9 // -EBADF
     }
-    if core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_LEXFS_DIR {
+    if dirFe.kind == tcb.FD_LEXFS_DIR {
         return RESOLVE_NEEDS_LEXFS_DIR
     }
-    if core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_PROC_DIR {
+    if dirFe.kind == tcb.FD_PROC_DIR {
         var pBase: [16]byte = [0; 16]
         var pLen = 0
-        let pid = core.tcbs[idx].fds[int(dirfdU64)].targetIdx
+        let pid = dirFe.targetIdx
         let pStr: &str = "/proc"
         let ps = pStr.bytes()
         for k in 0..len(ps) { pBase[k] = ps[k]; pLen += 1 }
@@ -367,10 +406,10 @@ pub fn resolveUserPath(
         let nlen = vfs.CoreVfs.normalizePath(&pBase[0..pLen], rawSlice, out)
         return if nlen < 0 { -36 } else { i32(nlen) }
     }
-    if core.tcbs[idx].fds[int(dirfdU64)].kind != tcb.FD_VFS_DIR {
+    if dirFe.kind != tcb.FD_VFS_DIR {
         return -20 // -ENOTDIR
     }
-    let dirNode = int(core.tcbs[idx].fds[int(dirfdU64)].targetIdx)
+    let dirNode = int(dirFe.targetIdx)
     let dlen = int(core.vfs.nodes[dirNode].pathLen)
     let nlen = vfs.CoreVfs.normalizePath(&core.vfs.nodes[dirNode].path[0..dlen], rawSlice, out)
     return if nlen < 0 { -36 } else { i32(nlen) }
@@ -411,11 +450,11 @@ pub fn resolveUserPathEx(
     return rlen
 }
 
-pub fn fdPollEvents(core: &tcb.CoreLocal, idx: int, fd: i32): u32 {
+pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32): u32 {
     if fd < 0 || fd >= i32(tcb.MAX_FDS) {
         return POLLNVAL
     }
-    let fe = core.tcbs[idx].fds[int(fd)]
+    let fe = core.getFd(pm, idx, int(fd))
     if fe.kind == tcb.FD_NONE {
         return POLLNVAL
     }
@@ -473,7 +512,7 @@ pub fn fdPollEvents(core: &tcb.CoreLocal, idx: int, fd: i32): u32 {
             ev |= POLLOUT | POLLWRNORM | POLLERR
         } else if s.sockKind == net.SOCK_KIND_UDP {
             ev |= POLLOUT | POLLWRNORM
-        } else if s.state == net.SOCK_ESTABLISHED {
+        } else if s.state == net.SOCK_ESTABLISHED || s.state == net.SOCK_CLOSE_WAIT {
             if s.sockKind == net.SOCK_KIND_UNIX || s.isLoopback {
                 if s.peerSock != 0xff {
                     let p = core.net.sockets[int(s.peerSock) & net.SOCK_MASK]
@@ -481,7 +520,7 @@ pub fn fdPollEvents(core: &tcb.CoreLocal, idx: int, fd: i32): u32 {
                         ev |= POLLOUT | POLLWRNORM
                     }
                 }
-            } else {
+            } else if (s.sndWriteSeq -% s.sndUna) < u32(net.SOCK_BUF_SIZE) {
                 ev |= POLLOUT | POLLWRNORM
             }
         }
@@ -746,11 +785,10 @@ pub fn sysOpen(
         if (flags & O_DIRECTORY) != 0 {
             return ~u64(19) // -ENOTDIR
         }
-        let newFd = allocFd(core, idx, 0)
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: devKind, flags: fdFlags, targetIdx: 0, offset: 0})
         if newFd < 0 {
-            return ~u64(23) // -EMFILE
+            return 0 -% u64(-newFd)
         }
-        core.tcbs[idx].fds[newFd] = tcb.FdEntry{kind: devKind, flags: fdFlags, targetIdx: 0, offset: 0}
         return u64(newFd)
     }
 
@@ -762,26 +800,23 @@ pub fn sysOpen(
     if procKind != tcb.FD_NONE {
         if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
         if (flags & O_ACCMODE) != 0 { return ~u64(12) }
-        let newFd = allocFd(core, idx, 0)
-        if newFd < 0 { return ~u64(23) }
-        core.tcbs[idx].fds[newFd] = tcb.FdEntry{kind: procKind, flags: fdFlags, targetIdx: 0, offset: 0}
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: procKind, flags: fdFlags, targetIdx: 0, offset: 0})
+        if newFd < 0 { return 0 -% u64(-newFd) }
         return u64(newFd)
     }
     let pmRes = procfs.lookupPath(core, normSlice)
     if pmRes.kind == procfs.PROC_MATCH_ROOT || pmRes.kind == procfs.PROC_MATCH_PID_DIR {
         if (flags & O_ACCMODE) != 0 { return ~u64(20) }
-        let newFd = allocFd(core, idx, 0)
-        if newFd < 0 { return ~u64(23) }
-        core.tcbs[idx].fds[newFd] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: fdFlags, targetIdx: pmRes.pid, offset: 0}
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: fdFlags, targetIdx: pmRes.pid, offset: 0})
+        if newFd < 0 { return 0 -% u64(-newFd) }
         return u64(newFd)
     }
     if pmRes.kind == procfs.PROC_MATCH_G_FILE || pmRes.kind == procfs.PROC_MATCH_P_FILE {
         if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
         if (flags & O_ACCMODE) != 0 { return ~u64(12) }
-        let newFd = allocFd(core, idx, 0)
-        if newFd < 0 { return ~u64(23) }
         let pFlags = (fdFlags & 0x1f) | ((pmRes.subkind & 7) << 5)
-        core.tcbs[idx].fds[newFd] = tcb.FdEntry{kind: tcb.FD_PROC_FILE, flags: pFlags, targetIdx: pmRes.pid, offset: 0}
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PROC_FILE, flags: pFlags, targetIdx: pmRes.pid, offset: 0})
+        if newFd < 0 { return 0 -% u64(-newFd) }
         return u64(newFd)
     }
     if pmRes.kind == procfs.PROC_MATCH_SELF_LNK || pmRes.kind == procfs.PROC_MATCH_PID_EXE {
@@ -825,26 +860,26 @@ pub fn sysOpen(
         }
     }
 
-    let newFd = allocFd(core, idx, 0)
-    if newFd < 0 {
-        return ~u64(23) // -EMFILE
-    }
     let kind = if core.vfs.nodes[nodeIdx].isDir { tcb.FD_VFS_DIR } else { tcb.FD_VFS_FILE }
-    core.tcbs[idx].fds[newFd] = tcb.FdEntry{
+    let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{
         kind: kind,
         flags: fdFlags,
         targetIdx: u16(nodeIdx),
         offset: 0
+    })
+    if newFd < 0 {
+        return 0 -% u64(-newFd)
     }
     return u64(newFd)
 }
 
 pub fn sysFstat(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, statVa: u64): u64 {
-    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
+    let fe = core.getFd(pm, idx, int(fd))
+    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     var st: [144]byte = [0; 144]
-    fillStatForFd(core, pm, core.tcbs[idx].fds[int(fd)], int(fd), mut &st)
+    fillStatForFd(core, pm, fe, int(fd), mut &st)
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, statVa, &st) { 0 } else { ~u64(13) }
 }
 
@@ -862,10 +897,11 @@ pub fn sysStatPath(
         var peek: [2]byte = [0; 2]
         let plen = uaccess.copyCStringFromUser(pm, core.tcbs[idx].regs.cr3, pathVa, mut &peek)
         if plen == 0 {
-            if dirfdU64 >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_NONE {
+            let dfe = core.getFd(pm, idx, int(dirfdU64))
+            if dirfdU64 >= u64(tcb.MAX_FDS) || dfe.kind == tcb.FD_NONE {
                 return ~u64(8) // -EBADF
             }
-            fillStatForFd(core, pm, core.tcbs[idx].fds[int(dirfdU64)], int(dirfdU64), mut &st)
+            fillStatForFd(core, pm, dfe, int(dirfdU64), mut &st)
             return if uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, statVa, &st) { 0 } else { ~u64(13) }
         }
     }
@@ -901,10 +937,11 @@ pub fn sysStatx(
             }
         }
         if emptyPath {
-            if dirfdU64 >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_NONE {
+            let dfe = core.getFd(pm, idx, int(dirfdU64))
+            if dirfdU64 >= u64(tcb.MAX_FDS) || dfe.kind == tcb.FD_NONE {
                 return ~u64(8) // -EBADF
             }
-            fillStatForFd(core, pm, core.tcbs[idx].fds[int(dirfdU64)], int(dirfdU64), mut &st)
+            fillStatForFd(core, pm, dfe, int(dirfdU64), mut &st)
             handledEmpty = true
         }
     }
@@ -922,7 +959,7 @@ pub fn sysStatx(
 
 pub fn sysUtimensat(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, flags: u64): u64 {
     if pathVa == 0 {
-        if dirfdU64 >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(dirfdU64)].kind == tcb.FD_NONE {
+        if dirfdU64 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(dirfdU64)).kind == tcb.FD_NONE {
             return ~u64(8) // -EBADF
         }
         return 0
@@ -957,10 +994,10 @@ fn applySeekOffset(curOff: u32, sz: int, off: int, whence: u64): int {
 }
 
 pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, offU64: u64, whence: u64): u64 {
-    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
+    let fe = core.getFd(pm, idx, int(fd))
+    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
-    let fe = core.tcbs[idx].fds[int(fd)]
     if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SERIAL {
         return ~u64(28) // -ESPIPE (-29)
     }
@@ -1000,7 +1037,7 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     if res < 0 {
         return ~u64(21) // -EINVAL
     }
-    core.tcbs[idx].fds[int(fd)].offset = u32(res)
+    setFdOffset(core, pm, idx, int(fd), u32(res))
     return u64(res)
 }
 
@@ -1023,17 +1060,16 @@ pub fn sysPipe2(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pipefdV
         return ~u64(23) // -EMFILE
     }
 
-    let rfd = allocFd(core, idx, 0)
+    let rfd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PIPE_READ, flags: 0, targetIdx: u16(pSlot), offset: 0})
     if rfd < 0 {
-        return ~u64(23) // -EMFILE
+        return 0 -% u64(-rfd)
     }
     core.inCommitSection = 1
-    core.tcbs[idx].fds[rfd] = tcb.FdEntry{kind: tcb.FD_PIPE_READ, flags: 0, targetIdx: u16(pSlot), offset: 0}
-    let wfd = allocFd(core, idx, 0)
+    let wfd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PIPE_WRITE, flags: 1, targetIdx: u16(pSlot), offset: 0})
     if wfd < 0 {
-        core.tcbs[idx].fds[rfd] = emptyFd()
+        let _r0 = core.setFd(pm, idx, rfd, emptyFd())
         core.inCommitSection = 0
-        return ~u64(23) // -EMFILE
+        return 0 -% u64(-wfd)
     }
 
     let gen = core.pipes[pSlot].generation +% 1
@@ -1044,7 +1080,8 @@ pub fn sysPipe2(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pipefdV
             core.pipes[pSlot].writers = 1
         }
         Err(_) {
-            core.tcbs[idx].fds[rfd] = emptyFd()
+            let _r1 = core.setFd(pm, idx, rfd, emptyFd())
+            let _w1 = core.setFd(pm, idx, wfd, emptyFd())
             core.inCommitSection = 0
             return ~u64(11) // -ENOMEM
         }
@@ -1054,7 +1091,8 @@ pub fn sysPipe2(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pipefdV
     ring.putI32LE(mut &pairBuf, 0, i32(rfd))
     ring.putI32LE(mut &pairBuf, 4, i32(wfd))
     if !uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, pipefdVa, &pairBuf) {
-        core.tcbs[idx].fds[rfd] = emptyFd()
+        let _r2 = core.setFd(pm, idx, rfd, emptyFd())
+        let _w2 = core.setFd(pm, idx, wfd, emptyFd())
         core.pipes[pSlot].destroy(mut &core.pool, pm)
         core.inCommitSection = 0
         return ~u64(13) // -EFAULT
@@ -1062,8 +1100,8 @@ pub fn sysPipe2(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pipefdV
 
     let cloFlag: byte = if (flags & O_CLOEXEC) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }
     let nbFlag: byte  = if (flags & O_NONBLOCK) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 }
-    core.tcbs[idx].fds[rfd] = tcb.FdEntry{kind: tcb.FD_PIPE_READ, flags: cloFlag | nbFlag, targetIdx: u16(pSlot), offset: 0}
-    core.tcbs[idx].fds[wfd] = tcb.FdEntry{kind: tcb.FD_PIPE_WRITE, flags: 1 | cloFlag | nbFlag, targetIdx: u16(pSlot), offset: 0}
+    let _r3 = core.setFd(pm, idx, rfd, tcb.FdEntry{kind: tcb.FD_PIPE_READ, flags: cloFlag | nbFlag, targetIdx: u16(pSlot), offset: 0})
+    let _w3 = core.setFd(pm, idx, wfd, tcb.FdEntry{kind: tcb.FD_PIPE_WRITE, flags: 1 | cloFlag | nbFlag, targetIdx: u16(pSlot), offset: 0})
     core.inCommitSection = 0
     return 0
 }
@@ -1077,18 +1115,17 @@ pub fn sysDup(
     flags: u64,
     mode: int
 ): u64 {
-    if oldfd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(oldfd)].kind == tcb.FD_NONE {
+    var srcFe = core.getFd(pm, idx, int(oldfd))
+    if oldfd >= u64(tcb.MAX_FDS) || srcFe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     if mode == 0 {
-        let dst = allocFd(core, idx, 0)
+        srcFe.flags = srcFe.flags & ~tcb.FD_FLAG_CLOEXEC
+        let dst = allocAndSetFd(core, pm, idx, 0, srcFe)
         if dst < 0 {
-            return ~u64(23) // -EMFILE
+            return 0 -% u64(-dst)
         }
-        var fe = core.tcbs[idx].fds[int(oldfd)]
-        fe.flags = fe.flags & ~tcb.FD_FLAG_CLOEXEC
-        core.tcbs[idx].fds[dst] = fe
-        dupFdRef(core, fe)
+        dupFdRef(core, srcFe)
         return u64(dst)
     }
     if newfd >= u64(tcb.MAX_FDS) {
@@ -1100,53 +1137,56 @@ pub fn sysDup(
     if mode == 2 && (flags & ~O_CLOEXEC) != 0 {
         return ~u64(21) // -EINVAL
     }
-    if core.tcbs[idx].fds[int(newfd)].kind != tcb.FD_NONE {
+    if core.getFd(pm, idx, int(newfd)).kind != tcb.FD_NONE {
         let _ = closeFd(core, pm, idx, int(newfd))
     }
-    var fe = core.tcbs[idx].fds[int(oldfd)]
+    var fe = core.getFd(pm, idx, int(oldfd))
     if mode == 2 && (flags & O_CLOEXEC) != 0 {
         fe.flags = fe.flags | tcb.FD_FLAG_CLOEXEC
     } else {
         fe.flags = fe.flags & ~tcb.FD_FLAG_CLOEXEC
     }
-    core.tcbs[idx].fds[int(newfd)] = fe
+    if !core.setFd(pm, idx, int(newfd), fe) {
+        return ~u64(11) // -ENOMEM
+    }
     dupFdRef(core, fe)
     return newfd
 }
 
 pub fn sysFcntl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, cmd: u64, arg: u64): u64 {
-    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
+    var fe = core.getFd(pm, idx, int(fd))
+    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
         let minFd = if arg > u64(tcb.MAX_FDS) { tcb.MAX_FDS } else { int(arg) }
-        let dst = allocFd(core, idx, minFd)
-        if dst < 0 {
-            return ~u64(23) // -EMFILE
-        }
-        var fe = core.tcbs[idx].fds[int(fd)]
+        var dupFe = fe
         if cmd == F_DUPFD_CLOEXEC {
-            fe.flags = fe.flags | tcb.FD_FLAG_CLOEXEC
+            dupFe.flags = dupFe.flags | tcb.FD_FLAG_CLOEXEC
         } else {
-            fe.flags = fe.flags & ~tcb.FD_FLAG_CLOEXEC
+            dupFe.flags = dupFe.flags & ~tcb.FD_FLAG_CLOEXEC
         }
-        core.tcbs[idx].fds[dst] = fe
-        dupFdRef(core, fe)
+        let dst = allocAndSetFd(core, pm, idx, minFd, dupFe)
+        if dst < 0 {
+            return 0 -% u64(-dst)
+        }
+        dupFdRef(core, dupFe)
         return u64(dst)
     }
     if cmd == F_GETFD {
-        return if (core.tcbs[idx].fds[int(fd)].flags & tcb.FD_FLAG_CLOEXEC) != 0 { 1 } else { 0 }
+        return if (fe.flags & tcb.FD_FLAG_CLOEXEC) != 0 { 1 } else { 0 }
     }
     if cmd == F_SETFD {
         if (arg & 1) != 0 {
-            core.tcbs[idx].fds[int(fd)].flags |= tcb.FD_FLAG_CLOEXEC
+            fe.flags |= tcb.FD_FLAG_CLOEXEC
         } else {
-            core.tcbs[idx].fds[int(fd)].flags &= ~tcb.FD_FLAG_CLOEXEC
+            fe.flags &= ~tcb.FD_FLAG_CLOEXEC
         }
+        let _sf1 = core.setFd(pm, idx, int(fd), fe)
         return 0
     }
     if cmd == F_GETFL {
-        let fl = core.tcbs[idx].fds[int(fd)].flags
+        let fl = fe.flags
         var ret = u64(fl & tcb.FD_FLAG_ACCMODE_MASK)
         if (fl & tcb.FD_FLAG_APPEND) != 0 {
             ret |= O_APPEND
@@ -1158,15 +1198,16 @@ pub fn sysFcntl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     }
     if cmd == F_SETFL {
         if (arg & O_APPEND) != 0 {
-            core.tcbs[idx].fds[int(fd)].flags |= tcb.FD_FLAG_APPEND
+            fe.flags |= tcb.FD_FLAG_APPEND
         } else {
-            core.tcbs[idx].fds[int(fd)].flags &= ~tcb.FD_FLAG_APPEND
+            fe.flags &= ~tcb.FD_FLAG_APPEND
         }
         if (arg & O_NONBLOCK) != 0 {
-            core.tcbs[idx].fds[int(fd)].flags |= tcb.FD_FLAG_NONBLOCK
+            fe.flags |= tcb.FD_FLAG_NONBLOCK
         } else {
-            core.tcbs[idx].fds[int(fd)].flags &= ~tcb.FD_FLAG_NONBLOCK
+            fe.flags &= ~tcb.FD_FLAG_NONBLOCK
         }
+        let _sf2 = core.setFd(pm, idx, int(fd), fe)
         return 0
     }
     if cmd == F_GETLK {
@@ -1205,10 +1246,10 @@ pub fn sysGetcwd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, bufVa:
 }
 
 pub fn sysFchdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64): u64 {
-    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
+    let fe = core.getFd(pm, idx, int(fd))
+    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
-    let fe = core.tcbs[idx].fds[int(fd)]
     if fe.kind == tcb.FD_VFS_DIR {
         let nodeIdx = int(fe.targetIdx)
         if nodeIdx < 0 || nodeIdx >= vfs.VFS_MAX_NODES || !core.vfs.nodes[nodeIdx].used || !core.vfs.nodes[nodeIdx].isDir {
@@ -1297,11 +1338,11 @@ pub fn sysChmod(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU6
     return if res < 0 { 0 -% u64(-res) } else { 0 }
 }
 
-pub fn sysFchmod(core: mut &tcb.CoreLocal, idx: int, fd: u64, mode: u64): u64 {
-    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
+pub fn sysFchmod(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, mode: u64): u64 {
+    let fe = core.getFd(pm, idx, int(fd))
+    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
-    let fe = core.tcbs[idx].fds[int(fd)]
     if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
         let res = core.vfs.chmodNode(int(fe.targetIdx), u32(mode & 0x0fff))
         return if res < 0 { 0 -% u64(-res) } else { 0 }
@@ -1328,10 +1369,10 @@ pub fn sysTruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, path
 }
 
 pub fn sysFtruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, length: u64): u64 {
-    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
+    let fe = core.getFd(pm, idx, int(fd))
+    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
-    let fe = core.tcbs[idx].fds[int(fd)]
     if fe.kind != tcb.FD_VFS_FILE {
         return if fe.kind == tcb.FD_VFS_DIR { ~u64(20) } else { ~u64(21) }
     }
@@ -1459,10 +1500,11 @@ pub fn sysIoctl(
     req: u64,
     arg: u64
 ): u64 {
-    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
+    let fe = core.getFd(pm, idx, int(fd))
+    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
-    let kind = core.tcbs[idx].fds[int(fd)].kind
+    let kind = fe.kind
     let cmd = req & 0xffff_ffff
     let cr3 = core.tcbs[idx].regs.cr3
     if kind == tcb.FD_BLKDEV {
@@ -1578,10 +1620,11 @@ pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
 }
 
 pub fn sysGetdents64(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, dirpVa: u64, count: u64): u64 {
-    if fd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(fd)].kind == tcb.FD_NONE {
+    let fe = core.getFd(pm, idx, int(fd))
+    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
-    let feKind = core.tcbs[idx].fds[int(fd)].kind
+    let feKind = fe.kind
     if feKind == tcb.FD_PROC_DIR {
         if dirpVa == 0 { return ~u64(13) }
         return procfs.getdents(core, pm, idx, int(fd), dirpVa, count)
@@ -1593,9 +1636,9 @@ pub fn sysGetdents64(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd
         return ~u64(13) // -EFAULT
     }
 
-    let dirNodeIdx = int(core.tcbs[idx].fds[int(fd)].targetIdx)
+    let dirNodeIdx = int(fe.targetIdx)
     let dirLen     = int(core.vfs.nodes[dirNodeIdx].pathLen)
-    var cursor     = int(core.tcbs[idx].fds[int(fd)].offset)
+    var cursor     = int(fe.offset)
     var written    = 0
     let maxBytes   = if count > 0x7fff_ffff { 0x7fff_ffff } else { int(count) }
     let cr3        = core.tcbs[idx].regs.cr3
@@ -1725,7 +1768,7 @@ pub fn sysGetdents64(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd
         cursor  += 1
     }
 
-    core.tcbs[idx].fds[int(fd)].offset = u32(cursor)
+    setFdOffset(core, pm, idx, int(fd), u32(cursor))
     return u64(written)
 }
 
@@ -1778,7 +1821,7 @@ pub fn readProcFfdc(
     count: u64
 ): u64 {
     let total = core.ffdc.writeSeq
-    let off = int(core.tcbs[idx].fds[fd].offset)
+    let off = int(core.getFd(pm, idx, fd).offset)
     if total == 0 {
         return 0
     }
@@ -1811,7 +1854,7 @@ pub fn readProcFfdc(
         curOff = entryEnd
         seq = seq +% 1
     }
-    core.tcbs[idx].fds[fd].offset = u32(off + copied)
+    setFdOffset(core, pm, idx, fd, u32(off + copied))
     return u64(copied)
 }
 
@@ -1825,7 +1868,7 @@ fn copyProcSliceToUser(
     sbuf: &[byte],
     totalLen: int
 ): u64 {
-    let off = int(core.tcbs[idx].fds[fd].offset)
+    let off = int(core.getFd(pm, idx, fd).offset)
     if off >= totalLen || count == 0 {
         return 0
     }
@@ -1837,7 +1880,7 @@ fn copyProcSliceToUser(
     if !uaccess.copyToUser(mut &core.pool, pm, core.tcbs[idx].regs.cr3, userVa, &sbuf[off..(off + step)]) {
         return ~u64(13) // -EFAULT
     }
-    core.tcbs[idx].fds[fd].offset = u32(off + step)
+    setFdOffset(core, pm, idx, fd, u32(off + step))
     return u64(step)
 }
 
@@ -1888,7 +1931,7 @@ pub fn readProcFile(
     userVa: u64,
     count: u64
 ): u64 {
-    let fe = core.tcbs[idx].fds[fd]
+    let fe = core.getFd(pm, idx, fd)
     var sbuf: [1536]byte = [0; 1536]
     let totalLen = procfs.formatFile(core, (fe.flags >> 5) & 7, fe.targetIdx, mut &sbuf)
     return copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
@@ -2185,10 +2228,11 @@ pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOr
     }
     var isExt4 = false
     if isFd {
-        if pathOrFd >= u64(tcb.MAX_FDS) || core.tcbs[idx].fds[int(pathOrFd)].kind == tcb.FD_NONE {
+        let fe = core.getFd(pm, idx, int(pathOrFd))
+        if pathOrFd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
             return ~u64(8) // -EBADF
         }
-        let k = core.tcbs[idx].fds[int(pathOrFd)].kind
+        let k = fe.kind
         isExt4 = (k == tcb.FD_LEXFS_FILE || k == tcb.FD_LEXFS_DIR)
     } else {
         var normBuf: [128]byte = [0; 128]
@@ -2228,8 +2272,8 @@ pub fn sysSendfile(
     if outFd >= u64(tcb.MAX_FDS) || inFd >= u64(tcb.MAX_FDS) {
         return ~u64(8) // -EBADF
     }
-    let inFe = core.tcbs[idx].fds[int(inFd)]
-    let outFe = core.tcbs[idx].fds[int(outFd)]
+    let inFe = core.getFd(pm, idx, int(inFd))
+    let outFe = core.getFd(pm, idx, int(outFd))
     if inFe.kind == tcb.FD_NONE || outFe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
@@ -2259,13 +2303,13 @@ pub fn sysSendfile(
         if got == 0 { break }
         if outFe.kind == tcb.FD_VFS_FILE {
             let dstNode = int(outFe.targetIdx)
-            let wOff = if (outFe.flags & tcb.FD_FLAG_APPEND) != 0 { core.vfs.nodes[dstNode].size } else { core.tcbs[idx].fds[int(outFd)].offset }
+            let wOff = if (outFe.flags & tcb.FD_FLAG_APPEND) != 0 { core.vfs.nodes[dstNode].size } else { core.getFd(pm, idx, int(outFd)).offset }
             let wres = core.vfs.writeFile(mut &core.pool, pm, dstNode, wOff, &kbuf[0..int(got)])
             if wres < 0 {
                 if total > 0 { break }
                 return 0 -% u64(-wres)
             }
-            core.tcbs[idx].fds[int(outFd)].offset = wOff + u32(wres)
+            setFdOffset(core, pm, idx, int(outFd), wOff + u32(wres))
             curOff += u32(wres)
             total += u64(wres)
             if u32(wres) < got { break }
@@ -2281,7 +2325,7 @@ pub fn sysSendfile(
             return ~u64(13)
         }
     } else {
-        core.tcbs[idx].fds[int(inFd)].offset = curOff
+        setFdOffset(core, pm, idx, int(inFd), curOff)
     }
     return total
 }

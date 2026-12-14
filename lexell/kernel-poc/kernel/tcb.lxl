@@ -24,7 +24,8 @@ pub const MAX_TCBS = 64
 pub const TCB_MASK = 63
 pub const MAX_FUTEX_WAITERS = 256
 
-pub const MAX_FDS           = 32
+pub const INLINE_FDS        = 32
+pub const MAX_FDS           = 256
 pub const FD_NONE: byte       = 0
 pub const FD_SERIAL: byte     = 1
 pub const FD_PIPE_READ: byte  = 2
@@ -60,11 +61,11 @@ pub const SA_FLAG_RESETHAND: byte = 0x02
 pub const SA_FLAG_NODEFER: byte   = 0x04
 pub const SA_FLAG_RESTART: byte   = 0x08
 
-pub const MAX_EPOLLS        = 8
-pub const EPOLL_MASK        = 7
-pub const MAX_EPOLL_WATCHES = 16
-pub const MAX_EVENTFDS      = 16
-pub const EVENTFD_MASK      = 15
+pub const MAX_EPOLLS        = 16
+pub const EPOLL_MASK        = 15
+pub const MAX_EPOLL_WATCHES = 256
+pub const MAX_EVENTFDS      = 32
+pub const EVENTFD_MASK      = 31
 
 pub const MODE_IRET: byte   = 0
 pub const MODE_SYSRET: byte = 1
@@ -169,6 +170,7 @@ pub type SyscallCont = value closed {
     WaitFutex { physAddr: u64 }
     WaitNetAccept { sockIdx: u16; addrUserVa: u64; addrLenUserVa: u64 }
     WaitNetConnect { sockIdx: u16 }
+    WaitNetSend { sockIdx: u16; userBufVa: u64; maxLen: u32 }
     WaitNetRecv { sockIdx: u16; userBufVa: u64; maxLen: u32 }
     WaitNetRecvFrom { sockIdx: u16; userBufVa: u64; maxLen: u32; addrUserVa: u64; addrLenUserVa: u64 }
     WaitNetRecvMsg { sockIdx: u16; msgUserVa: u64; flags: u32 }
@@ -184,7 +186,8 @@ pub type SyscallCont = value closed {
 
 pub type EpollWatch = value record {
     pub used: bool
-    pub fd: i32
+    pub pad: byte
+    pub fd: u16
     pub events: u32
     pub data: u64
 }
@@ -192,7 +195,7 @@ pub type EpollWatch = value record {
 pub type EpollInst = value record {
     pub used: bool
     pub refCount: byte
-    pub watches: [16]EpollWatch
+    pub watchesPhys: u64
 }
 
 pub type EventFdSlot = value record {
@@ -308,6 +311,7 @@ pub type Tcb = extern value record {
     pub grantArenaOffset: u32
     pub grantSeq: u32
     pub caps: u64
+    pub extraFdsPhys: u64
 }
 
 // Prefix offsets +0..+79 MUST match trap.S `.equ CL_*` constants!
@@ -421,12 +425,12 @@ pub type CoreLocal = extern value record {
     pub pool: pmm.FramePool
     pub blkQueue: virtio_blk.CoreBlkQueue
     pub nativeRing: lexring.AttachedNativeRing
-    pub pipes: [8]pipe.CorePipe
+    pub pipes: [16]pipe.CorePipe
     pub vfs: vfs.CoreVfs
     pub lexfs: lexfs.CoreLexFs
     pub net: net.CoreNet
-    pub epolls: [8]EpollInst
-    pub eventfds: [16]EventFdSlot
+    pub epolls: [16]EpollInst
+    pub eventfds: [32]EventFdSlot
     pub ffdc: ffdc.FfdcRing
     pub nvme: nvme.CoreNvme
     pub fb: fb.CoreFb
@@ -539,4 +543,86 @@ pub fn (c: mut &CoreLocal) popReady(): Option[byte] {
         return Some(idx)
     }
     return None
+}
+
+pub fn emptyFd(): FdEntry {
+    return FdEntry{kind: FD_NONE, flags: 0, targetIdx: 0, offset: 0}
+}
+
+pub fn (c: &CoreLocal) getFd(pm: arch.PhysMapper, idx: int, fd: int): FdEntry {
+    if fd < 0 || fd >= MAX_FDS {
+        return emptyFd()
+    }
+    if fd < INLINE_FDS {
+        return c.tcbs[idx].fds[fd]
+    }
+    if c.tcbs[idx].extraFdsPhys == 0 {
+        return emptyFd()
+    }
+    let extra = pm.sliceMut[FdEntry](c.tcbs[idx].extraFdsPhys, MAX_FDS - INLINE_FDS)
+    return extra[fd - INLINE_FDS]
+}
+
+pub fn (c: mut &CoreLocal) setFd(pm: arch.PhysMapper, idx: int, fd: int, entry: FdEntry): bool {
+    if fd < 0 || fd >= MAX_FDS {
+        return false
+    }
+    if fd < INLINE_FDS {
+        c.tcbs[idx].fds[fd] = entry
+        return true
+    }
+    if c.tcbs[idx].extraFdsPhys == 0 {
+        if entry.kind == FD_NONE {
+            return true
+        }
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.tcbs[idx].extraFdsPhys = p }
+            None    { return false }
+        }
+    }
+    let extra = pm.sliceMut[FdEntry](c.tcbs[idx].extraFdsPhys, MAX_FDS - INLINE_FDS)
+    extra[fd - INLINE_FDS] = entry
+    return true
+}
+
+pub fn (c: mut &CoreLocal) freeExtraFds(pm: arch.PhysMapper, idx: int) {
+    if c.tcbs[idx].extraFdsPhys != 0 {
+        c.pool.freeFrame(pm, c.tcbs[idx].extraFdsPhys)
+        c.tcbs[idx].extraFdsPhys = 0
+    }
+}
+
+pub fn (c: mut &CoreLocal) maybeFreeExtraFdsIfEmpty(pm: arch.PhysMapper, idx: int) {
+    if c.tcbs[idx].extraFdsPhys == 0 {
+        return
+    }
+    let extra = pm.sliceMut[FdEntry](c.tcbs[idx].extraFdsPhys, MAX_FDS - INLINE_FDS)
+    for i in 0..(MAX_FDS - INLINE_FDS) {
+        if extra[i].kind != FD_NONE {
+            return
+        }
+    }
+    c.pool.freeFrame(pm, c.tcbs[idx].extraFdsPhys)
+    c.tcbs[idx].extraFdsPhys = 0
+}
+
+pub fn (c: mut &CoreLocal) cloneExtraFds(pm: arch.PhysMapper, dstIdx: int, srcIdx: int): bool {
+    for f in 0..INLINE_FDS {
+        c.tcbs[dstIdx].fds[f] = c.tcbs[srcIdx].fds[f]
+    }
+    c.tcbs[dstIdx].extraFdsPhys = 0
+    if c.tcbs[srcIdx].extraFdsPhys == 0 {
+        return true
+    }
+    let dstPhys = match c.pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return false }
+    }
+    c.tcbs[dstIdx].extraFdsPhys = dstPhys
+    let srcExtra = pm.sliceMut[FdEntry](c.tcbs[srcIdx].extraFdsPhys, MAX_FDS - INLINE_FDS)
+    let dstExtra = pm.sliceMut[FdEntry](dstPhys, MAX_FDS - INLINE_FDS)
+    for i in 0..(MAX_FDS - INLINE_FDS) {
+        dstExtra[i] = srcExtra[i]
+    }
+    return true
 }
