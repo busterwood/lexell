@@ -64,18 +64,19 @@ Traditional containers bundle whole Linux filesystems into `100–500 MiB` compr
 
 ---
 
-### 3. Simple, zero-overlay networking (`LexWire`)
+### 3. Simple, zero-overlay networking & built-in DNS (`LexWire`)
 
-Kubernetes networking usually layers virtual Ethernet pairs, software bridges, thousands of firewall rules, and sidecar proxies in front of every app — adding latency and operational headaches.
+Kubernetes networking usually layers CoreDNS pods, virtual Ethernet pairs, software bridges, thousands of firewall rules, and sidecar proxies in front of every app — adding latency and operational headaches.
 
 **Here is a simple example of how LexWire works instead:**
 
 > Suppose your **Web Frontend** on Server 2 needs to call your **Payments Service**.
 >
-> 1. Your frontend code simply connects to `100.64.0.10:8080` using a normal network socket — **zero code changes, no sidecar proxy, no firewall rules**.
-> 2. LexKernel looks up `100.64.0.10:8080` in a tiny built-in routing table and automatically picks the healthiest, least-busy copy of Payments (say, on Server 1).
-> 3. Before the packet leaves Server 2, LexKernel stamps a **16-byte tag** onto it carrying two things: the request's **priority level** (for example, *Latency-Sensitive*) and the **exact version number** of the Payments instance it expects to reach — sized to travel cleanly across cloud networks like OpenStack with zero packet fragmentation.
-> 4. When Server 1 receives the packet, two great things happen automatically:
+> 1. When you deploy `payments`, LexSysplex **automatically assigns it a permanent cluster IP** (like `100.64.0.10`, saved in Raft so re-deploys keep the exact same address) and registers `payments.lex` in every server's built-in DNS.
+> 2. Your frontend code simply connects to **`payments.lex:8080`** (or `payments.svc.lex` / `payments`) using standard Linux DNS & sockets — **zero hardcoded IPs, zero CoreDNS cluster, zero sidecar proxies, zero firewall rules**. `lexplex`'s local UDP `:53` responder answers from memory in **`~1.7 ms`**.
+> 3. LexKernel looks up `100.64.0.10:8080` in a tiny built-in routing table and automatically picks the healthiest, least-busy copy of Payments (say, on Server 1).
+> 4. Before the packet leaves Server 2, LexKernel stamps a **16-byte tag** onto it carrying two things: the request's **priority level** (for example, *Latency-Sensitive*) and the **exact version number** of the Payments instance it expects to reach — sized to travel cleanly across cloud networks like OpenStack with zero packet fragmentation.
+> 5. When Server 1 receives the packet, two great things happen automatically:
 >    - **Priority follows the request:** Even if Server 1 is busy running heavy background batch jobs, it immediately gives the Payments request priority on CPU and disk queues.
 >    - **Zero cross-tenant leaks:** If Payments on Server 1 just crashed and its port was recycled by another app, the version tag won't match — Server 1 immediately rejects the stale packet in microseconds and Server 2 transparently retries the new healthy instance.
 
@@ -143,7 +144,7 @@ Instead of installing separate metrics exporters, log shippers, and security age
 ## Try it yourself
 
 ```bash
-# Run all 5 live 3-server KVM cluster tests + 1,000-run fault/partition fuzz test (Gates 47–51)
+# Run all 6 live 3-server KVM cluster tests + 1,000-run fault/partition fuzz test (Gates 47–52)
 python3 lexell/kernel-poc/tests/test_sysplex_3node.py
 ```
 
