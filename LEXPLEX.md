@@ -11,7 +11,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 - **The management stack eats your servers** — burning **1.5 GB or more of memory on every machine** and wearing out solid-state drives with constant heartbeat writes before you run a single line of business code.
 - **One bad cluster update can take down everything** — putting hundreds of servers under one giant cluster control plane means a single bad configuration push can trigger a company-wide outage.
 
-**LexPlex** replaces that entire stack with **one tiny program using under 1 MB of memory** (`652 KB`), built to pair with [LexKernel](LEXKERNEL.md). Inspired by five decades of fault-tolerant mainframe engineering, it delivers **2-to-4-millisecond failover when a server loses power**, **zero-reboot OS security updates across your fleet**, and **4-millisecond app deployments** — while running your existing Linux software (Go, PostgreSQL, Node.js, Python, C/C++) unchanged.
+**LexPlex** replaces that entire stack with **one tiny program using under 1 MB of memory** (`652 KB`), built to pair with [LexKernel](LEXKERNEL.md). Inspired by five decades of fault-tolerant mainframe engineering, it delivers **2-to-4-millisecond failover when a server loses power**, **zero-reboot post-quantum signed OS security updates across your fleet**, **4-millisecond app deployments**, and **mandatory post-quantum cryptography (`Ed25519 + ML-DSA-87`, `X25519 + ML-KEM-1024`, CNSA 2.0 ready)** out of the box — while running your existing Linux software (Go, PostgreSQL, Node.js, Python, C/C++) unchanged.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-dark.svg">
@@ -43,12 +43,12 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 **The problem today:** Applying an operating-system security patch across a cluster normally means draining live users off one machine at a time, rebooting it, waiting minutes for databases and caches to warm back up, and hoping the update doesn't break anything in production.
 
-**How LexPlex solves it:** Together with [LexKernel](LEXKERNEL.md), LexPlex applies cryptographically signed OS kernel updates **live, in ~1.7 milliseconds, with zero reboots and zero dropped user connections**. It upgrades **one "canary" server first** while live traffic keeps flowing, and watches the built-in fault recorder: if the new OS version triggers even a single isolated error, that canary server **automatically reverts to the previous OS in ~1.6 milliseconds** and cancels the rollout before any other server in your cluster is touched.
+**How LexPlex solves it:** Together with [LexKernel](LEXKERNEL.md), LexPlex applies **post-quantum cryptographically signed** OS kernel updates (`Ed25519 + ML-DSA-87` by default, or pure `ML-DSA-87` in `cnsa2-strict` CNSA 2.0 mode, over `SHA-384`) **live, in ~1.7 milliseconds, with zero reboots and zero dropped user connections**. It upgrades **one "canary" server first** while live traffic keeps flowing, and watches the built-in fault recorder: if the new OS version triggers even a single isolated error, that canary server **automatically reverts to the previous OS in ~1.6 milliseconds** and cancels the rollout before any other server in your cluster is touched.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-canary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-canary-light.svg">
-  <img alt="Canary OS rollout: verify operator signature, live-upgrade Server 1 in 1.7 ms with zero dropped traffic, continue across cluster or auto-revert in 1.6 ms on fault" src="lexell/docs/charts/lexkernel-plex-canary-light.svg">
+  <img alt="Canary OS rollout: verify post-quantum operator signature (Ed25519 + ML-DSA-87), live-upgrade Server 1 in 1.7 ms with zero dropped traffic, continue across cluster or auto-revert in 1.6 ms on fault" src="lexell/docs/charts/lexkernel-plex-canary-light.svg">
 </picture>
 
 → *How it works under the hood:* **[Zero-Reboot Canary OS Rollouts, CLI & Agentless Monitoring](lexell/docs/lexplex/fleet-upgrades-and-ops.md)**
@@ -59,11 +59,12 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 **The problem today:** Docker packages every app together with a full copy of its Linux system libraries into a `100–500 MB` compressed archive. Even when 30 services on the same machine use the exact same standard libraries, each container downloads, unpacks, and loads duplicate copies into memory — turning small updates into slow deployments and wasted RAM.
 
-**How LexPlex solves it:** LexPlex splits applications and standard Linux containers into small, reusable 64 KB building blocks. Shared libraries are stored on disk and loaded into memory **once**, then safely shared read-only across every container that uses them. In live tests with standard Linux applications, **99.5% of files were already shared**: deploying a second service transferred just **17 KB**, started in **4 milliseconds**, and each extra running Linux container added only **`636 KB` of memory** — while keeping every app strictly isolated from its neighbors. Old versions are cleaned up automatically while preserving rollback history.
+**How LexPlex solves it:** LexPlex splits applications and standard Linux containers into small, reusable 64 KB building blocks verified with post-quantum-strength **`SHA-384`** digests (enforced under `cnsa2-strict` CNSA 2.0 mode). Shared libraries are stored on disk and loaded into memory **once**, then safely shared read-only across every container that uses them. In live tests with standard Linux applications, **99.5% of files were already shared**: deploying a second service transferred just **17 KB**, started in **4 milliseconds**, and each extra running Linux container added only **`636 KB` of memory** — while keeping every app strictly isolated from its neighbors. Old versions are cleaned up automatically while preserving rollback history.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-oci-vs-lexcas-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-oci-vs-lexcas-light.svg">
+  <img alt="Comparing traditional Docker/OCI containers against LexCAS 64 KiB SHA-384 deduplicated chunks: 4 ms warm deploy and 636 KB per extra running container" src="lexell/docs/charts/lexkernel-plex-oci-vs-lexcas-light.svg">
 </picture>
 
 → *How it works under the hood:* **[Deduplicated Linux Containers, Memory Sharing & Multi-Tenant Isolation (`LexCAS`)](lexell/docs/lexplex/containers-and-lexcas.md)**
@@ -98,7 +99,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
   <img alt="Comparing Kubernetes + etcd (1.2-1.5 GB RAM, 1-3 second elections) against LexPlex (652 KB RAM, 7-8 ms election, zero idle disk writes)" src="lexell/docs/charts/lexkernel-plex-raft-compare-light.svg">
 </picture>
 
-→ *How it works under the hood:* **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Zero-Trust Security](lexell/docs/lexplex/control-plane-and-security.md)**
+→ *How it works under the hood:* **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Post-Quantum Security](lexell/docs/lexplex/control-plane-and-security.md)**
 
 ---
 
@@ -122,7 +123,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 **The problem today:** Letting multiple product teams (`payments`, `checkout`, `risk`) share a cluster safely usually forces developers to maintain Dockerfiles, Helm charts, `NetworkPolicy` firewall YAML, Vault sidecars, and separate `kubectl`/`docker` toolchains — and one misconfigured rule can still expose an internal database.
 
-**How LexPlex solves it:** Central IT signs a quantum-safe **`TeamGrant`** giving each team its own memory cap, replica limit, QoS ceiling, and allowed cross-team connections. From there, product teams ship Go, Node.js, PostgreSQL, or native Lexell services in 3 commands using a plain 10-line `lex.yaml` and **`lexctl`**:
+**How LexPlex solves it:** Central IT signs a **post-quantum (`Ed25519 + ML-DSA-87`) `TeamGrant`** giving each team its own memory cap, replica limit, QoS ceiling, and allowed cross-team connections. From there, product teams ship Go, Node.js, PostgreSQL, or native Lexell services in 3 commands using a plain 10-line `lex.yaml` and **`lexctl`**:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-devflow-dark.svg">
@@ -149,14 +150,14 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 | What matters in production | Kubernetes + Docker + `etcd` + Envoy | LexPlex (on [LexKernel](LEXKERNEL.md)) |
 |---|---|---|
 | **Recovery when a server loses power** | 10 – 45 seconds | **2 – 4 milliseconds** (`0` lost committed transactions) |
-| **OS kernel security updates** | Drain traffic & reboot every server | **~1.7 ms live update** (`0` dropped connections, `~1.6 ms` auto-rollback) |
+| **OS kernel security updates** | Drain traffic & reboot every server | **~1.7 ms post-quantum signed live update** (`0` dropped connections, `~1.6 ms` auto-rollback) |
 | **Deploying a service update** | Multi-second tarball pull & unpack | **4 milliseconds** (`99.5%` shared-library deduplication) |
 | **Extra memory per Linux container** | Tens of MBs of duplicated library RAM | **`636 KB` per extra running container** |
 | **Service discovery & routing** | Extra DNS pods, virtual networks & proxies | **Built-in `~1.7 ms` DNS (`*.lex`)** & direct priority routing |
 | **Control-plane memory per server** | ~1.2 – 1.5 GB before running any apps | **Under 1 MB (`652 KB`)** |
 | **Idle background SSD wear** | Continuous heartbeat writes to disk | **Zero idle disk writes** |
 | **Monitoring & security audit logs** | Extra exporter & log-shipping agents | **Built-in Prometheus `/metrics` & Syslog** (`0` extra agents) |
-| **Multi-team isolation & PQC** | RBAC + `iptables` + Vault + classical TLS | **Fail-closed Ring-0 VIP ACLs & mandatory `ML-DSA-87` + `ML-KEM-1024`** |
+| **Multi-team isolation & PQC** | RBAC + `iptables` + Vault + classical TLS | **Fail-closed Ring-0 VIP ACLs & mandatory Hybrid PQC (`ML-DSA-87` + `ML-KEM-1024`, CNSA 2.0 ready)** |
 | **Existing Linux applications** | Native | **Unmodified Linux binaries** (Go, PostgreSQL, Node.js, Python) |
 
 ---
@@ -186,7 +187,7 @@ For systems and infrastructure engineers who want wire layouts, consensus invari
 2. **[Zero-Reboot Canary OS Rollouts, CLI & Agentless Monitoring](lexell/docs/lexplex/fleet-upgrades-and-ops.md)**
 3. **[Deduplicated Linux Containers, Memory Sharing & Multi-Tenant Isolation (`LexCAS`)](lexell/docs/lexplex/containers-and-lexcas.md)**
 4. **[Built-In DNS, Zero-Overlay Routing & Cross-Server Priority (`LexWire`)](lexell/docs/lexplex/networking-and-lexwire.md)**
-5. **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Zero-Trust Security](lexell/docs/lexplex/control-plane-and-security.md)**
+5. **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Post-Quantum Security](lexell/docs/lexplex/control-plane-and-security.md)**
 6. **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-clusters.md)**
 7. **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)** · *[Engineering Spec](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)*
 8. **[LexKernel Overview](LEXKERNEL.md)** & **[Full Verification Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)**

@@ -1,10 +1,10 @@
-# Embedded Raft Control Plane, Dynamic 3..16 Scaling & Zero-Trust Security
+# Embedded Raft Control Plane, Dynamic 3..16 Scaling & Post-Quantum Security
 
 *[← Back to LexPlex Overview](../../../LEXPLEX.md) · [LexKernel Overview](../../../LEXKERNEL.md)*
 
 A standard Kubernetes control plane (`kube-apiserver`, `etcd`, `kube-controller-manager`, `kube-scheduler`, `kubelet`) consumes **1.2–1.5 GiB of RAM** and writes continuous lease/heartbeat WAL churn to SSDs even when nothing in your cluster has changed. Lighter alternatives like K3s or Nomad still burn `300–500 MiB` and take seconds to elect a new leader on failure.
 
-LexPlex embeds its entire Raft consensus engine, gossip scheduler, DNS server, `LexCAS` distributor, and signed HTTP control API inside **7 modular Lexell files running in `652 KiB` max RSS** — with **`0` idle disk writes** and **`7–8 ms` leader elections**.
+LexPlex embeds its entire Raft consensus engine, gossip scheduler, DNS server, `LexCAS` distributor, and post-quantum signed HTTP control API inside **7 modular Lexell files running in `652 KiB` max RSS** — with **`0` idle disk writes** and **`7–8 ms` leader elections**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-plex-raft-compare-dark.svg">

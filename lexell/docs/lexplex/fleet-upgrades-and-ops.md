@@ -4,12 +4,12 @@
 
 Even if applications deploy in milliseconds, operating-system kernel CVEs still force traditional Linux + Kubernetes fleets into rolling node drains, reboots, cold page caches, and multi-hour maintenance windows — plus a tangle of DaemonSet agents just to scrape metrics and ship audit logs.
 
-Paired with [LexKernel's top-of-loop live hot-swap](../lexkernel/live-hotswap.md), LexPlex turns fleet-wide OS patching into a **cryptographically signed, zero-reboot canary rollout with automatic millisecond rollback**, and ships native Prometheus and RFC 5424 Syslog telemetry out of the single `652 KB` `lexplex` binary.
+Paired with [LexKernel's top-of-loop live hot-swap](../lexkernel/live-hotswap.md), LexPlex turns fleet-wide OS patching into a **post-quantum cryptographically signed (`Ed25519 + ML-DSA-87` / CNSA 2.0 `ML-DSA-87` over `SHA-384`), zero-reboot canary rollout with automatic millisecond rollback**, and ships native Prometheus and RFC 5424 Syslog telemetry out of the single `652 KB` `lexplex` binary.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-plex-canary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="../charts/lexkernel-plex-canary-light.svg">
-  <img alt="Flowchart showing Ed25519 signature verification, 1.7 ms live canary hot-swap on Server 1, FFDC fault check, healthy fleet rollout or automatic 1.6 ms rollback" src="../charts/lexkernel-plex-canary-light.svg">
+  <img alt="Flowchart showing post-quantum (Ed25519 + ML-DSA-87 / CNSA 2.0) signature verification, 1.7 ms live canary hot-swap on Server 1, FFDC fault check, healthy fleet rollout or automatic 1.6 ms rollback" src="../charts/lexkernel-plex-canary-light.svg">
 </picture>
 
 ---
@@ -76,7 +76,7 @@ lexctl exec authorizer -- /bin/sh
 
 ## 5. Verified Live Telemetry (Gates 50 & 60)
 
-- **Gate 50 (3-VM KVM Canary & Auto-Rollback):** Verified `/run/secrets` strictly in `tmpfs` (`0` secrets on `ext4`); tampered image rejected (`403`); signed `kernel_v2.elf` live-upgraded all 3 VMs in **`~1.7 ms`** while serving **`60/60` live requests (`0` dropped, `0` PID changes)**; injected faulty `kernel_bad.elf` tripped `FFDC` delta `1` on Canary Node 1 → **automatic `1.6 ms` rollback to `v2`** and rollout abort (Nodes 0 & 2 untouched); Prometheus `/metrics` and `4` RFC 5424 Syslog packets verified live.
+- **Gate 50 (3-VM KVM Canary & Auto-Rollback):** Verified `/run/secrets` strictly in `tmpfs` (`0` secrets on `ext4`); tampered image rejected (`403`); post-quantum (`HYBRID_DSA87`) signed `kernel_v2.elf` live-upgraded all 3 VMs in **`~1.7 ms`** while serving **`60/60` live requests (`0` dropped, `0` PID changes)**; injected faulty `kernel_bad.elf` tripped `FFDC` delta `1` on Canary Node 1 → **automatic `1.6 ms` rollback to `v2`** and rollout abort (Nodes 0 & 2 untouched); Prometheus `/metrics` and `4` RFC 5424 Syslog packets verified live.
 - **Gate 60 (Zero-VirtIO Bare-Metal):** Verified live on `q35` + `intel-iommu` (`virtio_irqs=0`) with secondary-bus NVMe, VT-d-fenced `e1000e`, CMOS RTC + SNTP, and `3×` `GARP` switch announcements in **`0.67 s`**.
 
 ```bash

@@ -16,9 +16,9 @@ Standard OCI/Docker deployments bundle an application and an entire Linux usersp
 
 ## 1. Content-Addressed 64 KiB Chunks & `4 ms` Warm Deploys
 
-1. **4 KiB Merkle Root Manifests (`LexManifest`):** `lexpack` hashes any static binary or multi-file unpacked OCI container rootfs into immutable `64 KiB` SHA-256 chunks stored under `/var/lexcas/chunks/<aa>/<sha256>`, preserving POSIX paths, permissions, and symlinks (`ld-linux-x86-64.so.2`, `libc.so.6`, `/etc/*`).
+1. **4 KiB Merkle Root Manifests (`LexManifest`):** `lexctl up` / `lexpack` hashes any static binary or multi-file unpacked OCI container rootfs into immutable `64 KiB` post-quantum-strength **`SHA-384`** chunks (enforced under `--crypto-profile=cnsa2-strict`; `SHA-256` also accepted under `hybrid-pqc`) stored under `/var/lexcas/chunks/<aa>/<digest>`, preserving POSIX paths, permissions, and symlinks (`ld-linux-x86-64.so.2`, `libc.so.6`, `/etc/*`).
 2. **Delta-only network transfer & `ext4` hardlink assembly:** When a node schedules a manifest, `lexplex` checks its local chunk store and fetches *only* missing `64 KiB` chunks from peers. Container root directories are materialized instantly via shared `ext4` inode hardlinks — **zero tarball decompression and zero `overlayfs` indirection**.
-3. **Eager verification before `Active`:** `QOS_CRITICAL_SYS` and `QOS_LATENCY_SLA` services verify 100% of SHA-256 chunks on local NVMe before transitioning to `Active`, eliminating lazy pull stalls on the first user request.
+3. **Eager verification before `Active`:** `QOS_CRITICAL_SYS` and `QOS_LATENCY_SLA` services verify 100% of `SHA-384`/`SHA-256` chunk digests on local NVMe before transitioning to `Active`, eliminating lazy pull stalls on the first user request.
 
 ---
 
@@ -34,7 +34,7 @@ Because identical libraries across different containers resolve to the **exact s
 
 ## 3. Multi-Tenant `ServiceCtx` Isolation & Mark-and-Sweep GC
 
-Running without Docker or Linux namespaces does **not** mean running unsandboxed processes. Every container executes inside an isolated `chroot` rootfs under an 80-byte kernel **`ServiceCtx`** capability sandbox:
+Running without Docker or Linux namespaces does **not** mean running unsandboxed processes. Every container executes inside an isolated `chroot` rootfs under an 84-byte kernel **`ServiceCtx`** capability sandbox (carrying its locked `teamId` for fail-closed Ring-0 VIP ACLs):
 
 | Isolation Boundary | Kernel Enforcement Mechanism | Result on Violation |
 |---|---|---|
