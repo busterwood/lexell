@@ -163,6 +163,11 @@ python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
 # Build a bootable 64-bit UEFI disk image & boot an interactive console
 bash lexell/kernel-poc/scripts/build_uefi_disk.sh /tmp/lexell-os.img
 bash lexell/kernel-poc/scripts/run_interactive.sh
+
+# Build a pure-UEFI USB stick image (persistent ext4 rootfs + BusyBox shell +
+# USB hub/HID keyboard + xHCI BOT mass-storage /dev/sda) and test it in OVMF
+bash lexell/kernel-poc/scripts/build_usb_image.sh /tmp/lexell-usb.img
+python3 lexell/kernel-poc/tests/test_usb_boot.py
 ```
 
 ---

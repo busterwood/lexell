@@ -1,0 +1,172 @@
+// kernel/usbblk.lxl -- Ring-3 USB mass-storage block device shared-memory ABI
+import "arch"
+import "./pmm"
+import "./vm"
+import "./uaccess"
+
+pub const USB_BLK_SHM_MAGIC: u32    = 0x4C585542 // "LXUB"
+pub const USB_BLK_SHM_VERSION: u32  = 1
+pub const USB_BLK_SHM_PAGES: int    = 17
+pub const USB_BLK_DATA_MAX: int     = 16 * 4096
+pub const SYS_LEXELL_USB_BLK_ATTACH: u64 = 476
+pub const SYS_LEXELL_USB_BLK_KICK: u64   = 477
+pub const SYS_LEXELL_TTY_INJECT: u64     = 478
+
+pub const USB_BLK_OP_NONE: u32  = 0
+pub const USB_BLK_OP_READ: u32  = 1
+pub const USB_BLK_OP_WRITE: u32 = 2
+
+// Page 0 of the 17-page SHM region (shared ABI with userspace/xhci_drv.c).
+// Pages 1..16 hold a 64 KiB data window used for read/write payloads.
+pub type UsbBlkShmHdr = extern value record {
+    pub magic: u32         // +0
+    pub version: u32       // +4
+    pub reqSeq: u32        // +8
+    pub respSeq: u32       // +12
+    pub op: u32            // +16
+    pub status: i32        // +20
+    pub offset: u64        // +24
+    pub length: u32        // +32
+    pub sectorSize: u32    // +36
+    pub capacityBytes: u64 // +40
+    pub pad0: u32          // +48
+    pub pad1: u32          // +52
+}
+
+pub type CoreUsbBlk = value record {
+    pub attached: bool
+    pub ownerTcbIdx: byte
+    pub ownerGen: u16
+    pub busy: bool
+    pub waiterTcbIdx: byte
+    pub waiterGen: u16
+    pub isWrite: bool
+    pub updateOffset: bool
+    pub useRmW: bool
+    pub fd: u16
+    pub phase: byte
+    pub pad0: byte
+    pub userVa: u64
+    pub offset: u64
+    pub count: u64
+    pub done: u64
+    pub reqSeq: u32
+    pub chunkOff: u64
+    pub chunkLen: u32
+    pub chunkDelta: u32
+    pub chunkUserLen: u32
+    pub pad1: u32
+    pub shmPhys: [17]u64
+}
+
+pub fn (CoreUsbBlk) empty(): CoreUsbBlk {
+    return CoreUsbBlk{
+        attached: false, ownerTcbIdx: 0, ownerGen: 0, busy: false,
+        waiterTcbIdx: 0, waiterGen: 0, isWrite: false, updateOffset: false,
+        useRmW: false, fd: 0, phase: 0, pad0: 0, userVa: 0, offset: 0,
+        count: 0, done: 0, reqSeq: 0, chunkOff: 0, chunkLen: 0, chunkDelta: 0,
+        chunkUserLen: 0, pad1: 0, shmPhys: [0; 17]
+    }
+}
+
+pub fn (b: &CoreUsbBlk) sectorSize(pm: arch.PhysMapper): u32 {
+    if !b.attached || b.shmPhys[0] == 0 { return 512 }
+    let hdr = pm.sliceMut[UsbBlkShmHdr](b.shmPhys[0], 1)
+    let ss = hdr[0].sectorSize
+    if ss == 512 || ss == 1024 || ss == 2048 || ss == 4096 { return ss }
+    return 512
+}
+
+pub fn (b: &CoreUsbBlk) capacity(pm: arch.PhysMapper): u64 {
+    if !b.attached || b.shmPhys[0] == 0 { return 0 }
+    let hdr = pm.sliceMut[UsbBlkShmHdr](b.shmPhys[0], 1)
+    return hdr[0].capacityBytes
+}
+
+pub fn (b: mut &CoreUsbBlk) pinShmPages(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    shmVa: u64
+): bool {
+    if shmVa == 0 || (shmVa & 0xfff) != 0 || shmVa >= uaccess.USER_STACK_TOP { return false }
+    if (uaccess.USER_STACK_TOP - shmVa) < u64(USB_BLK_SHM_PAGES * 4096) { return false }
+    var physArr: [17]u64 = [0; 17]
+    for p in 0..USB_BLK_SHM_PAGES {
+        let va = shmVa + u64(p * 4096)
+        let _d = vm.resolveDemandPage(pool, pm, cr3, va, true, false)
+        let _c = vm.resolveCowPage(pool, pm, cr3, va)
+        match vm.lookupUserPte(pm, cr3, va) {
+            Some(pte) {
+                if (pte & vm.PTE_MMIO) != 0 || (pte & vm.PTE_WRITABLE) == 0 { return false }
+                physArr[p] = pte & vm.PTE_ADDR_MASK
+            }
+            None { return false }
+        }
+    }
+    for p in 0..USB_BLK_SHM_PAGES {
+        pool.incRef(pm, physArr[p])
+        b.shmPhys[p] = physArr[p]
+    }
+    return true
+}
+
+pub fn (b: mut &CoreUsbBlk) unpinShmPages(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    for p in 0..USB_BLK_SHM_PAGES {
+        if b.shmPhys[p] != 0 {
+            pool.freeFrame(pm, b.shmPhys[p])
+            b.shmPhys[p] = 0
+        }
+    }
+}
+
+pub fn (b: &CoreUsbBlk) copyUserToShm(
+    pm: arch.PhysMapper,
+    cr3: u64,
+    shmOff: int,
+    userVa: u64,
+    n: int
+): bool {
+    if shmOff < 0 || n < 0 || shmOff + n > USB_BLK_DATA_MAX { return false }
+    var done = 0
+    while done < n {
+        let off  = shmOff + done
+        let pIdx = 1 + (off >> 12)
+        let pOff = off & 0xfff
+        let rem  = n - done
+        let avail = 4096 - pOff
+        let step = if rem < avail { rem } else { avail }
+        let page = pm.sliceMut[byte](b.shmPhys[pIdx], 4096)
+        if !uaccess.copyFromUser(pm, cr3, userVa + u64(done), mut &page[pOff..(pOff + step)]) {
+            return false
+        }
+        done += step
+    }
+    return true
+}
+
+pub fn (b: &CoreUsbBlk) copyShmToUser(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    shmOff: int,
+    userVa: u64,
+    n: int
+): bool {
+    if shmOff < 0 || n < 0 || shmOff + n > USB_BLK_DATA_MAX { return false }
+    var done = 0
+    while done < n {
+        let off  = shmOff + done
+        let pIdx = 1 + (off >> 12)
+        let pOff = off & 0xfff
+        let rem  = n - done
+        let avail = 4096 - pOff
+        let step = if rem < avail { rem } else { avail }
+        let page = pm.sliceMut[byte](b.shmPhys[pIdx], 4096)
+        if !uaccess.copyToUser(pool, pm, cr3, userVa + u64(done), &page[pOff..(pOff + step)]) {
+            return false
+        }
+        done += step
+    }
+    return true
+}
