@@ -9,7 +9,7 @@ Roughly 70% of the bare-metal foundation is already built and verified in the co
 * VT-d and AMD-Vi IOMMU page tables
 * Ring-0 NVMe driver + Ring-3 `LexVFIO` drivers (`e1000e`, `xHCI` USB 3.x)
 
-However, Gates 47–52 currently rely on QEMU `virtio-net`, `virtio-blk` (`/dev/vda`, `/dev/vdb`), KVM `pvclock`, and PCI Bus 0 topology. Below are the **six concrete codebase gaps** required to boot a live `LexPlex` cluster across physical servers, keeping total Ring-0 additions around `~580` LOC (well within the `< 35,000` Ring-0 LOC budget).
+However, Gates 47–52 currently rely on QEMU `virtio-net`, `virtio-blk` (`/dev/vda`, `/dev/vdb`), KVM `pvclock`, and PCI Bus 0 topology. Below are the **six concrete codebase gaps** required to boot a live `LexPlex` cluster across physical servers, keeping total Ring-0 additions around `~580` LOC (within the revised `< 37,000` Ring-0 LOC budget).
 
 ---
 
@@ -70,7 +70,7 @@ However, Gates 47–52 currently rely on QEMU `virtio-net`, `virtio-blk` (`/dev/
 | **IOMMU `RMRR`/`IVMD`, Multi-Unit & `u32` x2APIC** | Ring 0 | `+90` LOC | `kernel/iommu.lxl`, `kernel/acpi.lxl`, `kernel/tcb.lxl`, `lib/arch.lxl` |
 | **CMOS/UEFI Wall Clock & SNTP Sync** | Ring 0 + Ring 3 | `+50` LOC | `kernel/syscall.lxl`, `kernel/boot.lxl`, `user/lexplex*.lxl` |
 | **Production `lexinit`, iPXE & Ingress GARP** | Ring 3 | `0` LOC | `userspace/lexinit.c`, `scripts/build_uefi_disk.sh`, `user/lexplex_ingress.lxl` |
-| **Total Estimated Ring-0 Impact** | | **`+580` LOC** | Fits comfortably inside `< 35,000` Ring-0 LOC ceiling |
+| **Total Estimated Ring-0 Impact** | | **`+580` LOC** | Fits inside the revised `< 37,000` Ring-0 LOC ceiling |
 
 ---
 

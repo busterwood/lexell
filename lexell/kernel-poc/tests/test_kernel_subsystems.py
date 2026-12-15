@@ -43,6 +43,8 @@ import "./fdops"
 import "./syscall_net"
 import "./pty"
 import "./vm_ept"
+import "./blk3"
+import "./blk3_ops"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -267,7 +269,157 @@ fn runStep10(
     return 0
 }
 
-pub fn bspMain(
+pub fn runStep17Blk3(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    fsPool: mut &pmm.FramePool,
+    shmBase: u64,
+    cr3Phys: u64
+): i32 {
+    // USB-block / generic Ring-3 block frontend SHM contract regressions
+    // (exercise core.blk3.pinShm directly, not the LexFS pin helper).
+    core0.blk3.resetEmpty()
+    let cr3Blk = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1730 } }
+    for p in 0..blk3.BLK3_SHM_PAGES {
+        let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1731 } }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Blk, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+            Ok(_) {}
+            Err(_) { return 1732 }
+        }
+    }
+    if !core0.blk3.pinShm(mut &fsPool, pm, cr3Blk, shmBase) { return 1733 }
+    if core0.blk3.shmPhys[0] == 0 { return 1734 }
+    core0.blk3.unpinShm(mut &fsPool, pm)
+    let _f4 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Blk)
+
+    let cr3BlkPriv = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1735 } }
+    for p in 0..blk3.BLK3_SHM_PAGES {
+        let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1736 } }
+        match vm.mapUserPage(mut &fsPool, pm, cr3BlkPriv, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_) {}
+            Err(_) { return 1737 }
+        }
+    }
+    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkPriv, shmBase) { return 1738 }
+    let _f5 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkPriv)
+
+    let cr3BlkHuge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1739 } }
+    let hugeB = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1740 } }
+    match vm.mapUserHugePage2M(mut &fsPool, pm, cr3BlkHuge, shmBase, hugeB, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+        Ok(_) {}
+        Err(_) { return 1741 }
+    }
+    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkHuge, shmBase) { return 1742 }
+    let _f6 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkHuge)
+
+    let cr3BlkAlias = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1743 } }
+    var blkFirst: u64 = 0
+    for p in 0..blk3.BLK3_SHM_PAGES {
+        var pagePhys: u64 = 0
+        if p == 0 {
+            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1744 } }
+            blkFirst = pagePhys
+        } else if p == 16 {
+            pagePhys = blkFirst
+            fsPool.incRef(pm, pagePhys)
+        } else {
+            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1745 } }
+        }
+        match vm.mapUserPage(mut &fsPool, pm, cr3BlkAlias, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+            Ok(_) {}
+            Err(_) { return 1746 }
+        }
+    }
+    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkAlias, shmBase) { return 1747 }
+    let _f7 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkAlias)
+    let lres = runStep17Blk3Lifecycle(core0, pm, mut &fsPool, cr3Phys)
+    if lres != 0 { return lres }
+    return 0
+}
+
+fn runStep17Blk3Lifecycle(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    fsPool: mut &pmm.FramePool,
+    cr3Phys: u64
+): i32 {
+    let _ = cr3Phys
+    let shmBase: u64 = 0x0000_0040_0000
+    let cr3Win = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1748 } }
+    for p in 0..blk3.BLK3_SHM_PAGES {
+        let phys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1749 } }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Win, shmBase + u64(p * 4096), phys,
+                             vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+            Ok(_) {}
+            Err(_) { return 1750 }
+        }
+    }
+    core0.blk3.resetEmpty()
+    if !core0.blk3.pinShm(mut &fsPool, pm, cr3Win, shmBase) { return 1751 }
+    core0.blk3.attached = true
+    core0.blk3.shmVa = shmBase
+    core0.blk3.shmCr3 = cr3Win
+    let tO = 249
+    let tA = 250
+    let tB = 251
+    core0.blk3.ownerTcbIdx = byte(tO)
+    core0.blk3.ownerGen = u16(9)
+    core0.tcbs()[tO].generation = u16(9)
+    core0.tcbs()[tO].state = tcb.TaskState.Running
+    core0.tcbs()[tO].regs.cr3 = cr3Win
+    let bhdr = pm.sliceMut[blk3.Blk3ShmHdr](core0.blk3.shmPhys[0], 1)
+    bhdr[0].magic = blk3.BLK3_SHM_MAGIC
+    bhdr[0].version = blk3.BLK3_SHM_VERSION
+    bhdr[0].sectorSize = 512
+    bhdr[0].capacityBytes = 0x2_0000_0000
+    core0.tcbs()[tA].generation = u16(7)
+    core0.tcbs()[tA].state = tcb.TaskState.Waiting
+    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
+    core0.tcbs()[tA].regs.cr3 = cr3Win
+    core0.tcbs()[tA].fds[3] = tcb.FdEntry{kind: tcb.FD_BLK3, flags: 0, targetIdx: u16(1), offset: 0xffff_fe00}
+    core0.tcbs()[tB].generation = u16(8)
+    core0.tcbs()[tB].state = tcb.TaskState.Waiting
+    core0.tcbs()[tB].cont = tcb.SyscallCont.WaitBlk3
+    core0.tcbs()[tB].regs.cr3 = cr3Win
+    core0.tcbs()[tB].fds[3] = tcb.FdEntry{kind: tcb.FD_BLK3, flags: 0, targetIdx: u16(2), offset: 0}
+    var reqB = blk3.emptyReq()
+    reqB.waiterTcbIdx = byte(tA); reqB.waiterGen = u16(7); reqB.sequential = true
+    reqB.fdToken = u16(1); reqB.fd = u16(3); reqB.count = 512; reqB.cr3 = cr3Win
+    if !blk3_ops.enqueueReq(core0, reqB) { return 1752 }
+    if blk3_ops.tryStartNext(core0, pm) { return 1753 }
+    if core0.tcbs()[tA].regs.rax != ~u64(26) { return 1754 }
+    core0.tcbs()[tA].state = tcb.TaskState.Waiting
+    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
+    reqB.count = 511
+    if !blk3_ops.enqueueReq(core0, reqB) { return 1755 }
+    if !blk3_ops.tryStartNext(core0, pm) { return 1756 }
+    if core0.blk3.phase != blk3.BLK3_PHASE_WAIT || core0.blk3.active.waiterTcbIdx != byte(tA) { return 1757 }
+    if bhdr[0].length != 511 || bhdr[0].offset != 0xffff_fe00 { return 1758 }
+    core0.blk3.phase = blk3.BLK3_PHASE_IDLE
+    core0.blk3.active = blk3.emptyReq()
+    core0.tcbs()[tA].state = tcb.TaskState.Waiting
+    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
+    var r1 = blk3.emptyReq()
+    r1.waiterTcbIdx = byte(tA); r1.waiterGen = u16(7); r1.fdToken = u16(1); r1.fd = u16(3); r1.count = 512; r1.cr3 = cr3Win
+    var r2 = blk3.emptyReq()
+    r2.waiterTcbIdx = byte(tB); r2.waiterGen = u16(8); r2.fdToken = u16(2); r2.fd = u16(3); r2.count = 512; r2.offset = 512; r2.cr3 = cr3Win
+    if !blk3_ops.enqueueReq(core0, r1) || !blk3_ops.enqueueReq(core0, r2) { return 1759 }
+    if !blk3_ops.tryStartNext(core0, pm) { return 1760 }
+    if core0.blk3.active.waiterTcbIdx != byte(tA) { return 1761 }
+    core0.blk3.unpinShm(mut &fsPool, pm)
+    core0.blk3.resetEmpty()
+    let _f8 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Win)
+    core0.tcbs()[tO].state = tcb.TaskState.Free
+    core0.tcbs()[tA].state = tcb.TaskState.Free
+    core0.tcbs()[tA].cont = tcb.SyscallCont.None
+    core0.tcbs()[tA].fds[3] = fdops.emptyFd()
+    core0.tcbs()[tB].state = tcb.TaskState.Free
+    core0.tcbs()[tB].cont = tcb.SyscallCont.None
+    core0.tcbs()[tB].fds[3] = fdops.emptyFd()
+    return 0
+}
+
+fn bspMain(
     step: u32,
     core0: mut &tcb.CoreLocal,
     core1: mut &tcb.CoreLocal,
@@ -1658,7 +1810,7 @@ pub fn bspMain(
 
         let cr3Huge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1715 } }
         let hugePhys = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1716 } }
-        match vm.mapUserHugePage2M(mut &fsPool, pm, cr3Huge, shmBase, hugePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        match vm.mapUserHugePage2M(mut &fsPool, pm, cr3Huge, shmBase, hugePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
             Ok(_) {}
             Err(_) { return 1717 }
         }
@@ -1686,6 +1838,9 @@ pub fn bspMain(
         }
         if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Alias, shmBase) { return 1724 }
         let _f3 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Alias)
+
+        let bres = runStep17Blk3(core0, pm, mut &fsPool, shmBase, cr3Phys)
+        if bres != 0 { return bres }
 
         // TTY input capacity policy: printable input is bounded at 255 bytes,
         // while editing (backspace) still works when the ring is full.

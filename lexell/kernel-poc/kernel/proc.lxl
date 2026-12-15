@@ -20,7 +20,7 @@ import "./lexvm"
 import "./shm"
 import "./timerfd"
 import "./memfd"
-import "./usbblk"
+import "./blk3_ops"
 
 const SYS_CLONE: u64            = 56
 const CLONE_THREAD: u64         = 0x0001_0000
@@ -307,71 +307,45 @@ pub fn cleanupLexFsClient(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
 }
 
 
-fn usbBlkWakeTaskEio(core: mut &tcb.CoreLocal, tIdx: int, tGen: u16) {
-    let wIdx = tIdx & tcb.TCB_MASK
-    if core.tcbsRo()[wIdx].generation != tGen { return }
-    match core.tcbsRo()[wIdx].state {
-        tcb.TaskState.Waiting {}
-        else { return }
-    }
-    match core.tcbsRo()[wIdx].cont {
-        tcb.SyscallCont.WaitUsbBlk {
-            core.tcbs()[wIdx].cont = tcb.SyscallCont.None
-            core.tcbs()[wIdx].regs.rax = ~u64(4) // -EIO
-            core.enqueueReady(byte(wIdx))
-        }
-        else {}
-    }
+pub fn releaseTaskBlk3(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    blk3_ops.releaseTask(core, pm, idx)
+    if !core.blk3.attached { invalidateLexFsForStaleBlock(core, pm) }
 }
 
-// Clean up both owner departure and client (waiter / queued) departure. A
-// client that exits or execs while a request is outstanding is moved to DRAIN
-// so its freed address space is never touched when the response arrives.
-pub fn releaseTaskUsbBlk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
-    let tGen = core.tcbs()[idx].generation
-    // Drop any queued requests belonging to this task.
-    for s in 0..usbblk.USB_BLK_MAX_PENDING {
-        if core.usbBlk.pending[s].used &&
-           int(core.usbBlk.pending[s].waiterTcbIdx) == (idx & tcb.TCB_MASK) &&
-           core.usbBlk.pending[s].waiterGen == tGen {
-            core.usbBlk.pending[s].used = false
+// A mounted Ring-3 filesystem whose backing block descriptor was retired by an
+// attachment detach/replace is invalidated immediately: pending requests fail,
+// the mount is torn down, and the parked server is woken with ESTALE.
+pub fn invalidateLexFsForStaleBlock(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coreId != 0 || core.lexfs.mounted == 0 { return }
+    let sIdx = int(core.lexfs.serverTcbIdx) & tcb.TCB_MASK
+    if core.tcbsRo()[sIdx].generation != core.lexfs.serverGen { return }
+    var stale = false
+    let owner = core.fdOwner(sIdx)
+    let limit = if core.tcbsRo()[owner].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
+    for f in 0..limit {
+        let fe = core.getFd(pm, sIdx, f)
+        if fe.kind == tcb.FD_BLK3 && !blk3_ops.fdLive(core, fe) {
+            stale = true
+            break
         }
     }
-    if !core.usbBlk.attached { return }
-    let isOwner = core.usbBlk.ownerTcbIdx == byte(idx) && core.usbBlk.ownerGen == tGen
-    if !isOwner {
-        if core.usbBlk.busy && int(core.usbBlk.waiterTcbIdx) == (idx & tcb.TCB_MASK) &&
-           core.usbBlk.waiterGen == tGen {
-            core.usbBlk.phase = usbblk.USB_BLK_PHASE_DRAIN
-            core.usbBlk.deadlineTick = 0
-            core.usbBlk.waiterTcbIdx = 0xff
-            core.usbBlk.waiterGen = 0
-        }
-        return
-    }
-    if core.usbBlk.busy {
-        usbBlkWakeTaskEio(core, int(core.usbBlk.waiterTcbIdx), core.usbBlk.waiterGen)
-        core.usbBlk.busy = false
-        core.usbBlk.phase = 0
-        core.usbBlk.useRmW = false
-        core.usbBlk.isFlush = false
-        core.usbBlk.deadlineTick = 0
-        core.usbBlk.waiterTcbIdx = 0xff
-        core.usbBlk.waiterGen = 0
-    }
-    for s in 0..usbblk.USB_BLK_MAX_PENDING {
-        if core.usbBlk.pending[s].used {
-            usbBlkWakeTaskEio(core, int(core.usbBlk.pending[s].waiterTcbIdx), core.usbBlk.pending[s].waiterGen)
-            core.usbBlk.pending[s].used = false
+    if !stale { return }
+    cleanupLexFsServer(core, pm, sIdx)
+    if core.tcbs()[sIdx].generation == core.lexfs.serverGen {
+        match core.tcbs()[sIdx].state {
+            tcb.TaskState.Waiting {
+                match core.tcbs()[sIdx].cont {
+                    tcb.SyscallCont.LexFsServerWait {
+                        core.tcbs()[sIdx].cont = tcb.SyscallCont.None
+                        core.tcbs()[sIdx].regs.rax = ~u64(115) // -ESTALE
+                        core.enqueueReady(byte(sIdx))
+                    }
+                    else {}
+                }
+            }
+            else {}
         }
     }
-    core.usbBlk.unpinShmPages(mut &core.pool, pm)
-    core.usbBlk.attached = false
-    core.usbBlk.ownerTcbIdx = 0
-    core.usbBlk.ownerGen = 0
-    core.usbBlk.reqSeq = 0
-    core.usbBlk.gen = core.usbBlk.gen +% 1
-    if core.usbBlk.gen == 0 { core.usbBlk.gen = 1 }
 }
 
 pub fn releaseTaskNetBridge(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
@@ -620,6 +594,10 @@ pub fn onVfioIrqForSlot(core: mut &tcb.CoreLocal, srcCore: byte, slot: int) {
     let pm = arch.PhysMapper.new(core.hhdmBase)
     core.vfio.devs[slot].irqCount += 1
     if core.nativeRing.active && core.vfio.devs[slot].ownerTcbIdx == core.nativeRing.ownerTcbIdx {
+        if !lexring.nativeCqHasSpace(&core.nativeRing, pm) {
+            if core.coreId == 0 { core.vfioIrqPending |= (byte(1) << slot) }
+            return
+        }
         let handle = i32(u32(slot) | (u32(core.vfio.devs[slot].generation) << 16))
         let _ = lexring.postNativeCqWithFlags(
             &core.nativeRing, pm, core.vfio.devs[slot].irqCookie, handle, lexring.LXL_CQE_F_IRQ
@@ -1163,13 +1141,35 @@ pub fn drainUrgentTlb(core: mut &tcb.CoreLocal) {
                 if core.hasPcid != 0 {
                     for t in 0..tcb.MAX_TCBS { core.tcbs()[t].pcidValid = byte(0) }
                 }
-                if core.activeIdx != 0xff {
+                if core.kernelCr3 != 0 && core.hhdmBase != 0 {
+                    let km = arch.PhysMapper.new(core.hhdmBase)
+                    let kPhys = arch.cr3Phys(core.kernelCr3)
+                    // Sync only this core's own TCB roots and active root.
+                    for t in 0..tcb.MAX_TCBS {
+                        if byte(t) == core.activeIdx { continue }
+                        match core.tcbsRo()[t].state {
+                            tcb.TaskState.Free, tcb.TaskState.Zombie {}
+                            else {
+                                let tcr3 = core.tcbsRo()[t].regs.cr3
+                                if tcr3 != 0 && tcr3 != core.kernelCr3 {
+                                    vm.syncUserKernelEntries(km, kPhys, arch.cr3Phys(tcr3))
+                                }
+                            }
+                        }
+                    }
+                    if core.activeIdx != 0xff {
+                        let acr3 = core.tcbsRo()[int(core.activeIdx) & tcb.TCB_MASK].regs.cr3
+                        if acr3 != 0 {
+                            vm.syncUserKernelEntries(km, kPhys, arch.cr3Phys(acr3))
+                            arch.writeCr3(acr3)
+                        }
+                    } else {
+                        arch.writeCr3(core.kernelCr3)
+                        core.activeCr3 = core.kernelCr3
+                    }
+                } else if core.activeIdx != 0xff {
                     let acr3 = core.tcbs()[int(core.activeIdx) & tcb.TCB_MASK].regs.cr3
                     if acr3 != 0 { arch.writeCr3(acr3) }
-                    else if core.kernelCr3 != 0 { arch.writeCr3(core.kernelCr3); core.activeCr3 = core.kernelCr3 }
-                } else if core.kernelCr3 != 0 {
-                    arch.writeCr3(core.kernelCr3)
-                    core.activeCr3 = core.kernelCr3
                 } else if core.activeCr3 != 0 {
                     arch.writeCr3(core.activeCr3)
                 }
@@ -1284,50 +1284,32 @@ fn broadcastTlbFlushAll(
     core.tlbShootdowns += 1
 }
 
-// Propagate newly created upper-half kernel PML4 entries to every existing
-// user address space (including processes created before the mapping) and
-// flush stale paging-structure caches on all cores. Lower-level kernel tables
-// are shared by reference with user PML4s, so new PML4 entries are the only
-// hierarchy level that needs propagation.
+// Synchronize kernel MMIO mapping changes without touching remote TCB state or
+// remote page tables: all address spaces share pre-established upper-half PML4
+// roots, so only the local active root needs entry sync and every core needs a
+// TLB/paging-structure invalidation before using the new mapping.
 pub fn syncKernelMappings(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper
 ) {
-    if core.kernelCr3 == 0 || core.dynArenaBase == 0 { return }
+    if core.kernelCr3 == 0 { return }
     let kPhys = arch.cr3Phys(core.kernelCr3)
-    let kp = pm.sliceMut[u64](kPhys, 512)
-    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
-    var changedAny = false
-    for c in 0..nCpus {
-        let other = arch.virtSliceMut[tcb.CoreLocal](core.dynArenaBase + u64(c) * 262144, 1)
-        let tcbs = arch.virtSliceMut[tcb.Tcb](other[0].hhdmBase + other[0].tcbsPhys, tcb.MAX_TCBS)
-        for t in 0..tcb.MAX_TCBS {
-            let cr3 = arch.cr3Phys(tcbs[t].regs.cr3)
-            if cr3 == 0 || cr3 == kPhys { continue }
-            let up = pm.sliceMut[u64](cr3, 512)
-            var changed = false
-            for i in 256..512 {
-                if (up[i] & vm.PTE_PRESENT) == 0 && (kp[i] & vm.PTE_PRESENT) != 0 {
-                    up[i] = kp[i]
-                    changed = true
-                }
-            }
-            if changed { changedAny = true }
-        }
-    }
     if core.hasPcid != 0 {
         for t in 0..tcb.MAX_TCBS { core.tcbs()[t].pcidValid = byte(0) }
     }
     if core.activeIdx != 0xff {
-        let acr3 = core.tcbs()[int(core.activeIdx) & tcb.TCB_MASK].regs.cr3
-        if acr3 != 0 { arch.writeCr3(acr3) }
+        let acr3 = core.tcbsRo()[int(core.activeIdx) & tcb.TCB_MASK].regs.cr3
+        if acr3 != 0 {
+            vm.syncUserKernelEntries(pm, kPhys, arch.cr3Phys(acr3))
+            arch.writeCr3(acr3)
+        }
     } else if core.kernelCr3 != 0 {
         arch.writeCr3(core.kernelCr3)
         core.activeCr3 = core.kernelCr3
     }
-    if changedAny { broadcastTlbFlushAll(core, txPeer, rxPeer, pm) }
+    broadcastTlbFlushAll(core, txPeer, rxPeer, pm)
 }
 
 pub fn resumeActiveSlotDirect(core: mut &tcb.CoreLocal, masked: int): never {
@@ -1887,6 +1869,7 @@ pub fn loadElfImageForExecve(
 pub fn finishExecveSwap(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
     idx: int,
     loaded: elf.LoadedElf,
@@ -1899,7 +1882,7 @@ pub fn finishExecveSwap(
         core.nativeRing.reset()
     }
     releaseTaskNetBridge(core, pm, idx)
-    releaseTaskUsbBlk(core, pm, idx)
+    releaseTaskBlk3(core, pm, idx)
     vfio.releaseAllForTcb(
         mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, core.tcbs()[idx].regs.cr3, byte(idx)
     )
@@ -1911,6 +1894,10 @@ pub fn finishExecveSwap(
 
     let oldCr3 = core.tcbs()[idx].regs.cr3
     if oldCr3 != 0 && oldCr3 != core.kernelCr3 {
+        if core.coreId == 0 && !core.tcbs()[idx].isThread {
+            cleanupSiblingThreads(core, txPeer, rxPeer, pm, idx, oldCr3)
+        }
+        blk3_ops.cancelForCr3(core, oldCr3, core.ticks)
         if arch.cr3Phys(core.activeCr3) == oldCr3 && core.kernelCr3 != 0 {
             arch.writeCr3(core.kernelCr3)
             core.activeCr3 = core.kernelCr3
@@ -2055,8 +2042,8 @@ pub type ExecArgsScratch = value record {
 }
 
 pub fn handleExecveSync(
-    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
-    idx: int, pSlice: &[byte], a2: u64, a3: u64
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, pSlice: &[byte], a2: u64, a3: u64
 ) {
     let cr3 = core.tcbs()[idx].regs.cr3
     var scPhys: u64 = 0
@@ -2106,7 +2093,7 @@ pub fn handleExecveSync(
     }
     core.pool.freeFrame(pm, scPhys)
     if !loadOk { core.tcbs()[idx].regs.rax = loadErr; return }
-    finishExecveSwap(core, txPeer, pm, idx, loaded, &execPathBuf[0..execPathLen])
+    finishExecveSwap(core, txPeer, rxPeer, pm, idx, loaded, &execPathBuf[0..execPathLen])
 }
 
 fn reparentOrphanChildren(core: mut &tcb.CoreLocal, idx: int) {
@@ -2171,6 +2158,7 @@ fn cleanupSiblingThreads(
     idx: int,
     sharedCr3: u64
 ) {
+    blk3_ops.cancelForCr3(core, sharedCr3, core.ticks)
     while core.remoteLiveThreads > 0 {
         drainInboundSpsc(core, txPeer, rxPeer, pm)
         arch.spinHint()
@@ -2183,7 +2171,7 @@ fn cleanupSiblingThreads(
             let tPtr = arch.addrOf[tcb.Tcb](&core.tcbs()[t])
             if core.lastFpuTcbPtr == tPtr { core.lastFpuTcbPtr = 0 }
             releaseTaskNetBridge(core, pm, t)
-    releaseTaskUsbBlk(core, pm, t)
+    releaseTaskBlk3(core, pm, t)
             vfio.releaseAllForTcb(
                 mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, sharedCr3, byte(t)
             )
@@ -2221,7 +2209,7 @@ pub fn terminateTask(
     }
     releaseTaskLexFs(core, pm, idx)
     releaseTaskNetBridge(core, pm, idx)
-    releaseTaskUsbBlk(core, pm, idx)
+    releaseTaskBlk3(core, pm, idx)
     vfio.releaseAllForTcb(
         mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, core.tcbs()[idx].regs.cr3, byte(idx)
     )
@@ -2247,6 +2235,7 @@ pub fn terminateTask(
 
     let taskCr3 = core.tcbs()[idx].regs.cr3
     if taskCr3 != 0 && taskCr3 != core.kernelCr3 {
+        blk3_ops.cancelForCr3(core, taskCr3, core.ticks)
         if arch.cr3Phys(core.activeCr3) == taskCr3 && core.kernelCr3 != 0 {
             arch.writeCr3(core.kernelCr3)
             core.activeCr3 = core.kernelCr3
@@ -2302,6 +2291,12 @@ pub fn finishTaskOnly(
     exitCode: u64,
     termSig: u64
 ) {
+    if core.coreId == 0 && !core.tcbs()[idx].isThread {
+        let sharedCr3 = core.tcbs()[idx].regs.cr3
+        if sharedCr3 != 0 && sharedCr3 != core.kernelCr3 {
+            cleanupSiblingThreads(core, txPeer, rxPeer, pm, idx, sharedCr3)
+        }
+    }
     terminateTask(core, txPeer, pm, idx, exitCode, termSig)
     checkDaemonShutdown(core, pm)
 
@@ -2504,7 +2499,7 @@ pub fn exitThreadOnly(
     }
 
     releaseTaskNetBridge(core, pm, idx)
-    releaseTaskUsbBlk(core, pm, idx)
+    releaseTaskBlk3(core, pm, idx)
     vfio.releaseAllForTcb(
         mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, cr3, byte(idx)
     )
@@ -2598,7 +2593,7 @@ pub fn killAndCleanupFaultedTcb(
     }
     releaseTaskLexFs(core, pm, idx)
     releaseTaskNetBridge(core, pm, idx)
-    releaseTaskUsbBlk(core, pm, idx)
+    releaseTaskBlk3(core, pm, idx)
     vfio.releaseAllForTcb(
         mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, core.tcbs()[idx].regs.cr3, byte(idx)
     )
@@ -2637,16 +2632,17 @@ pub fn killAndCleanupFaultedTcb(
     }
 
     let taskCr3 = core.tcbs()[idx].regs.cr3
-    if !core.tcbs()[idx].isThread && core.coreId == 0 && core.sharedCr3Mask != 0 && taskCr3 != 0 {
+    if !core.tcbs()[idx].isThread && core.coreId == 0 && taskCr3 != 0 && taskCr3 != core.kernelCr3 {
         cleanupSiblingThreads(core, txPeer, rxPeer, pm, idx, taskCr3)
+        core.sharedCr3Mask = 0
     }
-
     if taskCr3 != 0 && taskCr3 != core.kernelCr3 {
+        blk3_ops.cancelForCr3(core, taskCr3, core.ticks)
         if arch.cr3Phys(core.activeCr3) == taskCr3 && core.kernelCr3 != 0 {
             arch.writeCr3(core.kernelCr3)
             core.activeCr3 = core.kernelCr3
         }
-        if !core.tcbs()[idx].isThread && core.sharedCr3Mask == 0 {
+        if !core.tcbs()[idx].isThread {
             let _freed = vm.freeUserAddressSpace(mut &core.pool, pm, taskCr3)
         }
     }

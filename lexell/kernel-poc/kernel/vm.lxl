@@ -607,7 +607,12 @@ pub fn cloneUserAddressSpace(
                     } else if (e2 & PTE_SHARED) != 0 && useCow && pool.ownsFrame(phys2M) {
                         let sharedFlags = e2 & (PTE_WRITABLE | PTE_NX | PTE_SHARED)
                         match mapUserHugePage2M(pool, pm, dstCr3, vaddr2M, phys2M, sharedFlags) {
-                            Ok(_) { pool.incRef(pm, phys2M) }
+                            Ok(_) {
+                                if !pool.tryIncRef(pm, phys2M) {
+                                    let _ = freeUserAddressSpace(pool, pm, dstCr3)
+                                    return Err("shared huge page reference saturation")
+                                }
+                            }
                             Err(_) {
                                 let _ = freeUserAddressSpace(pool, pm, dstCr3)
                                 return Err("OOM mapping shared huge page")
@@ -620,7 +625,12 @@ pub fn cloneUserAddressSpace(
                             pd[i2] = phys2M | newFlags | PTE_PRESENT | PTE_USER | PTE_HUGE
                         }
                         match mapUserHugePage2M(pool, pm, dstCr3, vaddr2M, phys2M, newFlags) {
-                            Ok(_) { pool.incRef(pm, phys2M) }
+                            Ok(_) {
+                                if !pool.tryIncRef(pm, phys2M) {
+                                    let _ = freeUserAddressSpace(pool, pm, dstCr3)
+                                    return Err("COW huge page reference saturation")
+                                }
+                            }
                             Err(_) {
                                 let _ = freeUserAddressSpace(pool, pm, dstCr3)
                                 return Err("OOM mapping COW huge page")
@@ -668,18 +678,19 @@ pub fn cloneUserAddressSpace(
                             }
                         } else if (e1 & PTE_SHARED) != 0 && useCow && pool.ownsFrame(phys) {
                             let sharedFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_SHARED)
+                            if !pool.tryIncRef(pm, phys) {
+                                let _ = freeUserAddressSpace(pool, pm, dstCr3)
+                                return Err("shared page reference saturation")
+                            }
                             if fastPtPhys != 0 {
                                 let dstPt = pm.sliceMut[u64](fastPtPhys, 512)
                                 dstPt[i1] = phys | sharedFlags | PTE_PRESENT | PTE_USER
-                                pool.incRef(pm, phys)
                             } else {
                                 let vaddr = (u64(i4) << 39) | (u64(i3) << 30) | (u64(i2) << 21) | (u64(i1) << 12)
                                 match mapUserPageFast(pool, pm, dstCr3, vaddr, phys, sharedFlags, mut &lastPdKey, mut &lastPtPhys) {
-                                    Ok(_) {
-                                        fastPtPhys = lastPtPhys
-                                        pool.incRef(pm, phys)
-                                    }
+                                    Ok(_) { fastPtPhys = lastPtPhys }
                                     Err(_) {
+                                        pool.freeFrame(pm, phys)
                                         let _ = freeUserAddressSpace(pool, pm, dstCr3)
                                         return Err("OOM mapping shared user page")
                                     }
@@ -691,18 +702,19 @@ pub fn cloneUserAddressSpace(
                                 newFlags = (newFlags & ~PTE_WRITABLE) | PTE_COW
                                 pt[i1] = phys | newFlags | PTE_PRESENT | PTE_USER
                             }
+                            if !pool.tryIncRef(pm, phys) {
+                                let _ = freeUserAddressSpace(pool, pm, dstCr3)
+                                return Err("COW page reference saturation")
+                            }
                             if fastPtPhys != 0 {
                                 let dstPt = pm.sliceMut[u64](fastPtPhys, 512)
                                 dstPt[i1] = phys | newFlags | PTE_PRESENT | PTE_USER
-                                pool.incRef(pm, phys)
                             } else {
                                 let vaddr = (u64(i4) << 39) | (u64(i3) << 30) | (u64(i2) << 21) | (u64(i1) << 12)
                                 match mapUserPageFast(pool, pm, dstCr3, vaddr, phys, newFlags, mut &lastPdKey, mut &lastPtPhys) {
-                                    Ok(_) {
-                                        fastPtPhys = lastPtPhys
-                                        pool.incRef(pm, phys)
-                                    }
+                                    Ok(_) { fastPtPhys = lastPtPhys }
                                     Err(_) {
+                                        pool.freeFrame(pm, phys)
                                         let _ = freeUserAddressSpace(pool, pm, dstCr3)
                                         return Err("OOM mapping COW user page")
                                     }
@@ -811,8 +823,10 @@ fn mapOneKernelMmioPage(
     }
 
     let pt = pm.sliceMut[u64](ptPhys, 512)
-    pt[ptIdx & 511] = (pagePhys & PTE_ADDR_MASK) | mmioFlags
-    return Ok(true)
+    let newPte = (pagePhys & PTE_ADDR_MASK) | mmioFlags
+    let changed = pt[ptIdx & 511] != newPte
+    pt[ptIdx & 511] = newPte
+    return Ok(changed)
 }
 
 fn mapOneKernelMmioHuge2M(
@@ -841,11 +855,55 @@ fn mapOneKernelMmioHuge2M(
     }
     let pd = pm.sliceMut[u64](pdPhys, 512)
     let existing = pd[pdIdx & 511]
-    if (existing & PTE_PRESENT) != 0 && (existing & PTE_HUGE) == 0 {
+    if (existing & PTE_PRESENT) != 0 {
+        if (existing & PTE_HUGE) == 0 {
+            return Ok(false)
+        }
+        let newHuge = (pagePhys & HUGE_PAGE_MASK) | mmioFlags | PTE_HUGE
+        if existing != newHuge {
+            return Err("MMIO range overlaps incompatible huge mapping")
+        }
         return Ok(false)
     }
     pd[pdIdx & 511] = (pagePhys & HUGE_PAGE_MASK) | mmioFlags | PTE_HUGE
     return Ok(true)
+}
+
+// Copy missing upper-half kernel PML4 entries into a user page table root.
+// Safe for the owning core (or the current active root) only; no remote TCB or
+// remote page-table writes are performed.
+pub fn syncUserKernelEntries(pm: arch.PhysMapper, kernelPml4Phys: u64, userPml4Phys: u64) {
+    let kPhys = kernelPml4Phys & PTE_ADDR_MASK
+    let uPhys = userPml4Phys & PTE_ADDR_MASK
+    if kPhys == 0 || uPhys == 0 || kPhys == uPhys { return }
+    let kp = pm.sliceMut[u64](kPhys, 512)
+    let up = pm.sliceMut[u64](uPhys, 512)
+    for i in 256..512 {
+        if (up[i] & PTE_PRESENT) == 0 && (kp[i] & PTE_PRESENT) != 0 {
+            up[i] = kp[i]
+        }
+    }
+}
+
+// Pre-establish shared upper-half HHDM PML4 roots at boot so dynamic kernel
+// MMIO mappings only mutate shared lower-level tables and never require
+// creating a new PML4 entry in already-running address spaces.
+pub fn ensureKernelHhdmRoots(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelPml4Phys: u64,
+    hhdmBase: u64
+) {
+    let kPhys = kernelPml4Phys & PTE_ADDR_MASK
+    if kPhys == 0 { return }
+    let kp = pm.sliceMut[u64](kPhys, 512)
+    for span in 0..4 {
+        let va = hhdmBase + u64(span) * 0x1_0000_0000
+        let idx = int((va >> 39) & 511)
+        if idx < 256 || (kp[idx] & PTE_PRESENT) != 0 { continue }
+        let child = match pool.allocZeroed(pm) { Some(p) { p } None { continue } }
+        kp[idx] = child | PTE_PRESENT | PTE_WRITABLE
+    }
 }
 
 pub fn mapKernelMmioRange(
@@ -861,38 +919,31 @@ pub fn mapKernelMmioRange(
     let startPage = physBase & pmm.PAGE_MASK
     let endPage   = (physBase + byteLen + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
     let mmioFlags = PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_NX
-
     var pagePhys = startPage
+    var changedAny = false
     while pagePhys < endPage {
         if (pagePhys & 0x001f_ffff) == 0 && (pagePhys + 0x0020_0000) <= endPage {
             let mapped2M = try mapOneKernelMmioHuge2M(pool, pm, kernelPml4Phys, pagePhys, mmioFlags)
             if mapped2M {
+                changedAny = true
                 pagePhys += 0x0020_0000
                 continue
             }
         }
-        let _ = try mapOneKernelMmioPage(pool, pm, kernelPml4Phys, pagePhys, mmioFlags)
+        let ch = try mapOneKernelMmioPage(pool, pm, kernelPml4Phys, pagePhys, mmioFlags)
+        if ch { changedAny = true }
         pagePhys += pmm.PAGE_SIZE
     }
 
     let curCr3 = arch.readCr3()
     if curCr3 != 0 {
         let curPhys = arch.cr3Phys(curCr3) & PTE_ADDR_MASK
-        let kernPhys = kernelPml4Phys & PTE_ADDR_MASK
-        if kernPhys != 0 && curPhys != kernPhys {
-            let srcPml4 = pm.sliceMut[u64](kernPhys, 512)
-            let dstPml4 = pm.sliceMut[u64](curPhys, 512)
-            for i in 256..512 {
-                if (dstPml4[i] & PTE_PRESENT) == 0 && (srcPml4[i] & PTE_PRESENT) != 0 {
-                    dstPml4[i] = srcPml4[i]
-                }
-            }
-        }
+        syncUserKernelEntries(pm, kernelPml4Phys, curPhys)
         arch.writeCr3(curCr3)
     } else {
         arch.writeCr3(kernelPml4Phys)
     }
-    return Ok(true)
+    return Ok(changedAny)
 }
 
 pub fn isKernelPhysMapped(pm: arch.PhysMapper, kernelCr3: u64, phys: u64): bool {

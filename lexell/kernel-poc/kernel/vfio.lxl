@@ -258,7 +258,7 @@ fn probeBar0Size(
     bar0Hi: u32
 ): u64 {
     let cmd = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
-    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd & ~u32(0x03))
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd & ~u32(0x07))
 
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x10, 0xffff_ffff)
     let maskLo = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x10)
@@ -271,7 +271,7 @@ fn probeBar0Size(
         acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x14, bar0Hi)
     }
 
-    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd)
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd & ~u32(0x04))
 
     let loBits = u64(maskLo & 0xffff_fff0)
     if loBits == 0 {
@@ -355,6 +355,10 @@ pub fn (vf: mut &CoreVfio) claimDevice(
     if vf.isRing0ClaimedBdf(bus, dev, func) || findVfioSlotByBdf(vf, bus, dev, func) >= 0 {
         return -16 // -EBUSY
     }
+    // Bus mastering stays disabled throughout domain construction and is
+    // enabled only after a validated IOMMU attachment.
+    let cmd0 = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd0 & ~u32(0x04))
 
     var slotIdx = -1
     for s in 0..MAX_VFIO_DEVS {
@@ -443,7 +447,9 @@ pub fn (vf: mut &CoreVfio) claimDevice(
             let matches = (sc == 0) || (sc == 1 && ac.rmrrBdfStart[r] == devSid) ||
                           (sc == 2 && devSid >= ac.rmrrBdfStart[r] && devSid <= ac.rmrrBdfEnd[r])
             if matches && (ac.rmrrLimit[r] < dmaIova || ac.rmrrBase[r] >= dmaEnd) {
-                let _ = iom.mapIdentityRange(pool, pm, slptRootPhys, ac.rmrrBase[r], ac.rmrrLimit[r])
+                if !iom.mapIdentityRange(pool, pm, slptRootPhys, ac.rmrrBase[r], ac.rmrrLimit[r]) {
+                    ok = false
+                }
             }
         }
         if iom.attachDeviceSlpt(pool, pm, bus, dev, func, domainId, slptRootPhys) == false {
@@ -451,6 +457,8 @@ pub fn (vf: mut &CoreVfio) claimDevice(
         }
     }
     if !ok {
+        let cmdFail = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
+        acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmdFail & ~u32(0x04))
         if barMapped {
             var boff: u64 = 0
             while boff < mapBarSize {
@@ -604,15 +612,42 @@ pub fn (vf: mut &CoreVfio) bindIrq(
         Err(_) { return -12 }
     }
 
-    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), msixCtrl | 0xc000_0000)
-    let slotVec = byte(int(VFIO_MSIX_VECTOR) + s)
-    arch.programMsixVector(hhdmBase, msixTablePhys, u16(msixEntryIdx), targetApicId, slotVec)
-    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), (msixCtrl | 0x8000_0000) & ~u32(0x4000_0000))
-
-    vf.devs[s].msixTablePhys = msixTablePhys
+    vf.devs[s].msixTablePhys = msixTablePhys + msixEntryIdx * 16
     vf.devs[s].irqCookie     = irqCookie
     vf.devs[s].targetCore    = targetCore
-    vf.devs[s].msixEnabled   = true
+    vf.devs[s].msixEnabled   = false
+    return 0
+}
+
+// Program the MSI-X table only after the caller has synchronized the new
+// kernel MMIO mapping across all cores.
+pub fn (vf: mut &CoreVfio) programIrq(
+    ac: mut &acpi.AcpiInfo,
+    hhdmBase: u64,
+    tcbIdx: byte,
+    handle: u64
+): i32 {
+    let s = validateHandle(vf, handle, tcbIdx)
+    if s < 0 { return i32(s) }
+    if !vf.devs[s].hasMsix || vf.devs[s].msixCapOff == 0 || vf.devs[s].msixTablePhys == 0 {
+        return -19
+    }
+    let bus = vf.devs[s].bus
+    let dev = vf.devs[s].dev
+    let func = vf.devs[s].func
+    let cap = vf.devs[s].msixCapOff
+    let msixCtrl = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(cap))
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), msixCtrl | 0xc000_0000)
+    let slotVec = byte(int(VFIO_MSIX_VECTOR) + s)
+    let targetCore = vf.devs[s].targetCore
+    let apicId = if targetCore == 0 && vf.apicIds[0] == 0 {
+        vf.bspApicId
+    } else {
+        vf.apicIds[int(targetCore)]
+    }
+    arch.programMsixVector(hhdmBase, vf.devs[s].msixTablePhys, 0, apicId, slotVec)
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), (msixCtrl | 0x8000_0000) & ~u32(0x4000_0000))
+    vf.devs[s].msixEnabled = true
     return 0
 }
 
@@ -625,13 +660,21 @@ fn releaseSlot(
     hhdmBase: u64,
     userCr3: u64,
     s: int
-) {
+): bool {
     if !vf.devs[s].inUse {
-        return
+        return true
     }
+    // Quiesce the device before relaxing its translation: disable bus
+    // mastering first, then detach with confirmed invalidations, then FLR.
+    let cmd = acpi.pciCfgRead32(ac, hhdmBase, vf.devs[s].bus, vf.devs[s].dev, vf.devs[s].func, 0x04)
+    acpi.pciCfgWrite32(ac, hhdmBase, vf.devs[s].bus, vf.devs[s].dev, vf.devs[s].func, 0x04, cmd & ~u32(0x04))
     iom.pollFaults()
-    iom.detachDevice(pm, vf.devs[s].bus, vf.devs[s].dev, vf.devs[s].func)
+    let detached = iom.detachDevice(pm, vf.devs[s].bus, vf.devs[s].dev, vf.devs[s].func)
     performFlr(vf, ac, hhdmBase, s)
+    if !detached {
+        vf.devs[s].msixEnabled = false
+        return false
+    }
 
     if userCr3 != 0 {
         var off: u64 = 0
@@ -667,6 +710,7 @@ fn releaseSlot(
         nextGen = 1
     }
     resetSlot(mut &vf.devs[s], nextGen)
+    return true
 }
 
 pub fn (vf: mut &CoreVfio) releaseByHandle(
@@ -685,7 +729,9 @@ pub fn (vf: mut &CoreVfio) releaseByHandle(
         return i32(s)
     }
     outIrqCount = vf.devs[s].irqCount
-    releaseSlot(vf, iom, pool, pm, ac, hhdmBase, userCr3, s)
+    if !releaseSlot(vf, iom, pool, pm, ac, hhdmBase, userCr3, s) {
+        return -5 // -EIO: DMA isolation could not be confirmed detached
+    }
     return 0
 }
 
@@ -701,7 +747,7 @@ pub fn releaseAllForTcb(
 ) {
     for s in 0..MAX_VFIO_DEVS {
         if vf.devs[s].inUse && vf.devs[s].ownerTcbIdx == tcbIdx {
-            releaseSlot(vf, iom, pool, pm, ac, hhdmBase, userCr3, s)
+            let _ = releaseSlot(vf, iom, pool, pm, ac, hhdmBase, userCr3, s)
         }
     }
 }

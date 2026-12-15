@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
         char rfd[16], sfd[16];
         snprintf(rfd, sizeof(rfd), "%d", x_ready[1]);
         snprintf(sfd, sizeof(sfd), "%d", x_stop[0]);
-        char *const xargv[] = { "/bin/xhci_drv", rfd, sfd, NULL };
+        char *const xargv[] = { "/bin/xhci_drv", rfd, sfd, "--require-boot-id", NULL };
         execve("/bin/xhci_drv", xargv, empty_env);
         printf("[usb_init] FAIL: execve(/bin/xhci_drv) errno=%d\n", errno);
         _exit(127);
@@ -145,6 +145,8 @@ int main(int argc, char **argv) {
 
     /* 3. Run a configured program or an interactive shell on the inherited TTY. */
     int child_status = 1;
+    int have_child_status = 0;
+    int launch_failed = 0;
     pid_t run_pid = -1;
     if (mounted) {
         char exec_path[128];
@@ -160,6 +162,7 @@ int main(int argc, char **argv) {
                 printf("[usb_init] FAIL: execve(%s) errno=%d\n", exec_path, errno);
                 _exit(127);
             }
+            if (run_pid < 0) launch_failed = 1;
         } else if (access("/mnt/bin/busybox", X_OK) == 0) {
             run_pid = fork();
             if (run_pid == 0) {
@@ -170,6 +173,7 @@ int main(int argc, char **argv) {
                 printf("[usb_init] FAIL: execve(/mnt/bin/busybox) errno=%d\n", errno);
                 _exit(127);
             }
+            if (run_pid < 0) launch_failed = 1;
         } else if (access("/bin/mini_sh", X_OK) == 0) {
             run_pid = fork();
             if (run_pid == 0) {
@@ -178,13 +182,20 @@ int main(int argc, char **argv) {
                 execve("/bin/mini_sh", sargv, empty_env);
                 _exit(127);
             }
+            if (run_pid < 0) launch_failed = 1;
+        } else {
+            launch_failed = 1;
         }
     }
     if (run_pid > 0) {
-        (void)waitpid(run_pid, &child_status, 0);
-    } else if (mounted) {
-        printf("[usb_init] FAIL: no shell found (expected /mnt/bin/busybox or /bin/mini_sh)\n");
-        child_status = 1;
+        pid_t wr = waitpid(run_pid, &child_status, 0);
+        if (wr == run_pid) have_child_status = 1;
+        else launch_failed = 1;
+    } else if (mounted && !launch_failed) {
+        launch_failed = 1;
+    }
+    if (mounted && launch_failed) {
+        printf("[usb_init] FAIL: no usable foreground program/shell could be launched\n");
     }
 
     /* 4. Explicit shutdown ordering: stop and reap lexfsd while the block
@@ -192,9 +203,12 @@ int main(int argc, char **argv) {
      * stop-pipe writer to ask xhci_drv to release controllers, and reap it. */
     int exit_rc = 0;
     if (!mounted) exit_rc = 1;
-    if (run_pid > 0) {
-        if (!WIFEXITED(child_status)) exit_rc = 1;
-        else if (WEXITSTATUS(child_status) != 0) exit_rc = WEXITSTATUS(child_status);
+    if (launch_failed || !have_child_status) {
+        exit_rc = 1;
+    } else if (!WIFEXITED(child_status)) {
+        exit_rc = 1;
+    } else if (WEXITSTATUS(child_status) != 0) {
+        exit_rc = WEXITSTATUS(child_status);
     }
     if (fs_pid > 0) {
         (void)kill(fs_pid, SIGTERM);

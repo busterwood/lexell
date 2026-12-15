@@ -21,7 +21,8 @@ import "./lexvm"
 import "./shm"
 import "./timerfd"
 import "./memfd"
-import "./usbblk"
+import "./blk3"
+import "./blk3_ops"
 
 // Linux x86_64 Syscall ABI numbers
 const SYS_READ: u64            = 0
@@ -329,7 +330,7 @@ fn normalizeLexFsDirRel(
     return i32(copySliceIntoReqPath(lexfs.relPath(normSlice), outRel))
 }
 
-fn finalizeLexFsExecve(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, cIdx: int) {
+fn finalizeLexFsExecve(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, cIdx: int) {
     let bufPhys = core.lexfs.active.arg1
     let pages   = int(core.lexfs.active.arg2)
     let isize   = int(core.lexfs.active.length)
@@ -370,7 +371,7 @@ fn finalizeLexFsExecve(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
     core.lexfs.active.arg1 = 0
     core.lexfs.active.arg2 = 0
     if !loadOk { proc.wakeLexFsClient(core, cIdx, loadErr); return }
-    proc.finishExecveSwap(core, txPeer, pm, cIdx, loaded, &execPathBuf[0..execPathLen])
+    proc.finishExecveSwap(core, txPeer, rxPeer, pm, cIdx, loaded, &execPathBuf[0..execPathLen])
     core.enqueueReady(byte(cIdx))
 }
 
@@ -388,7 +389,7 @@ fn statusToU64(st: int): u64 {
     return u64(st)
 }
 
-fn completeOrAdvanceLexFsClient(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper) {
+fn completeOrAdvanceLexFsClient(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper) {
     if core.lexfs.inFlight == 0 { return }
     let hdr = pm.sliceMut[lexfs.LexFsShmHdr](core.lexfs.shmPhys[0], 1)
     let respStatus  = hdr[0].respStatus
@@ -465,7 +466,7 @@ fn completeOrAdvanceLexFsClient(core: mut &tcb.CoreLocal, txPeer: mut &ring.Spsc
             let _ = sched.prepareActiveLexFsShm(core, pm)
             return
         }
-        finalizeLexFsExecve(core, txPeer, pm, cIdx)
+        finalizeLexFsExecve(core, txPeer, rxPeer, pm, cIdx)
         core.lexfs.inFlight = 0
         core.lexfs.active.used = false
         return
@@ -710,54 +711,62 @@ fn completeOrAdvanceLexFsClient(core: mut &tcb.CoreLocal, txPeer: mut &ring.Spsc
 }
 
 
-fn handleUsbBlkAttach(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, shmVa: u64, flags: u64): u64 {
-    if (core.tcbs()[idx].caps & tcb.CAP_HW_VFIO) == 0 || core.tcbs()[idx].uid != 0 {
+fn handleBlk3Attach(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, shmVa: u64, flags: u64): u64 {
+    if (core.tcbs()[idx].caps & tcb.CAP_HW_VFIO) == 0 || core.tcbs()[idx].euid != 0 {
         return ~u64(0) // -EPERM
     }
     if core.coreId != 0 { return ~u64(37) } // -ENOSYS
     if flags == 1 {
-        if core.usbBlk.attached && core.usbBlk.ownerTcbIdx == byte(idx) &&
-           core.usbBlk.ownerGen == core.tcbs()[idx].generation {
-            proc.releaseTaskUsbBlk(core, pm, idx)
+        if core.blk3.attached && core.blk3.ownerTcbIdx == byte(idx) &&
+           core.blk3.ownerGen == core.tcbs()[idx].generation {
+            proc.releaseTaskBlk3(core, pm, idx)
         }
+        proc.invalidateLexFsForStaleBlock(core, pm)
         return 0
     }
     if flags != 0 { return ~u64(21) }
-    if core.usbBlk.attached { return ~u64(15) } // -EBUSY
+    if core.blk3.attached { return ~u64(15) } // -EBUSY
     let cr3 = core.tcbs()[idx].regs.cr3
     core.inCommitSection = 1
-    if !core.usbBlk.pinShmPages(mut &core.pool, pm, cr3, shmVa) {
+    if !core.blk3.pinShm(mut &core.pool, pm, cr3, shmVa) {
         core.inCommitSection = 0
         return ~u64(13) // -EFAULT
     }
-    let hdr = pm.sliceMut[usbblk.UsbBlkShmHdr](core.usbBlk.shmPhys[0], 1)
-    hdr[0].magic = usbblk.USB_BLK_SHM_MAGIC
-    hdr[0].version = usbblk.USB_BLK_SHM_VERSION
-    hdr[0].op = usbblk.USB_BLK_OP_NONE
+    let hdr = pm.sliceMut[blk3.Blk3ShmHdr](core.blk3.shmPhys[0], 1)
+    if hdr[0].magic != blk3.BLK3_SHM_MAGIC || hdr[0].version != blk3.BLK3_SHM_VERSION ||
+       hdr[0].sectorSize == 0 || hdr[0].capacityBytes == 0 {
+        core.blk3.unpinShm(mut &core.pool, pm)
+        core.inCommitSection = 0
+        return ~u64(21) // -EINVAL
+    }
+    blk3_ops.retireFds(core, pm)
+    hdr[0].op = blk3.BLK3_OP_NONE
     hdr[0].status = 0
     hdr[0].reqSeq = 0
     hdr[0].respSeq = 0
-    core.usbBlk.attached = true
-    core.usbBlk.gen = core.usbBlk.gen +% 1
-    if core.usbBlk.gen == 0 { core.usbBlk.gen = 1 }
-    core.usbBlk.ownerTcbIdx = byte(idx)
-    core.usbBlk.ownerGen = core.tcbs()[idx].generation
-    core.usbBlk.busy = false
-    core.usbBlk.isFlush = false
-    core.usbBlk.done = 0
-    core.usbBlk.phase = 0
-    core.usbBlk.useRmW = false
-    core.usbBlk.reqSeq = 0
-    core.usbBlk.deadlineTick = 0
-    core.usbBlk.waiterTcbIdx = 0xff
-    core.usbBlk.waiterGen = 0
-    for ps in 0..usbblk.USB_BLK_MAX_PENDING { core.usbBlk.pending[ps].used = false }
+    core.blk3.attached = true
+    core.blk3.gen = core.blk3.gen +% 1
+    if core.blk3.gen == 0 { core.blk3.gen = 1 }
+    core.blk3.ownerTcbIdx = byte(idx)
+    core.blk3.ownerGen = core.tcbs()[idx].generation
+    core.blk3.shmVa = shmVa
+    core.blk3.shmCr3 = cr3
+    core.blk3.phase = blk3.BLK3_PHASE_IDLE
+    core.blk3.done = 0
+    core.blk3.chunkLen = 0
+    core.blk3.reqSeq = 0
+    core.blk3.qCount = 0
+    core.blk3.deadlineTick = 0
+    core.blk3.drainDeadlineTick = 0
+    core.blk3.active = blk3.emptyReq()
+    for q in 0..blk3.BLK3_MAX_QUEUE { core.blk3.queue[q] = blk3.emptyReq() }
     core.inCommitSection = 0
+    proc.invalidateLexFsForStaleBlock(core, pm)
     proc.flushLocalCr3(core, cr3)
     return 0
 }
 
-fn handleLexFsMount(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, mountPathVa: u64, shmVa: u64): u64 {
+fn handleLexFsMount(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, mountPathVa: u64, shmVa: u64, flags: u64): u64 {
     if (core.tcbs()[idx].caps & tcb.CAP_SYS_MOUNT) == 0 { return ~u64(0) } // -EPERM
     if core.coreId != 0 { return ~u64(37) }
     if mountPathVa == 0 { return ~u64(13) }
@@ -766,12 +775,13 @@ fn handleLexFsMount(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, mou
     if mLen <= 0 || !uaccess.bytesEqStr(&mntBuf[0..mLen], "/mnt") { return ~u64(21) }
     if core.lexfs.mounted != 0 { return ~u64(15) }
     core.inCommitSection = 1
-    if !core.lexfs.pinShmPages(mut &core.pool, pm, core.tcbs()[idx].regs.cr3, shmVa) {
+    if !core.lexfs.pinShmPagesV(mut &core.pool, pm, core.tcbs()[idx].regs.cr3, shmVa, flags) {
         core.inCommitSection = 0
         return ~u64(13)
     }
     let hdr = pm.sliceMut[lexfs.LexFsShmHdr](core.lexfs.shmPhys[0], 1)
-    hdr[0].magic = lexfs.LEXFS_SHM_MAGIC; hdr[0].version = lexfs.LEXFS_SHM_VERSION
+    let shmVer: u32 = if flags == lexfs.LEXFS_MOUNT_V2 { lexfs.LEXFS_SHM_VERSION } else { 1 }
+    hdr[0].magic = lexfs.LEXFS_SHM_MAGIC; hdr[0].version = shmVer
     hdr[0].reqSeq = 0; hdr[0].op = 0; hdr[0].respStatus = 0
     core.lexfs.mounted = 1; core.lexfs.starting = 0; core.lexfs.wasMounted = 1
     core.lexfs.shuttingDown = 0; core.lexfs.shutdownSent = 0; core.lexfs.inFlight = 0
@@ -793,7 +803,7 @@ fn handleLexFsPoll(
         proc.resumeActiveSlot(core, idx)
     }
     if mode == 1 && core.lexfs.inFlight != 0 {
-        completeOrAdvanceLexFsClient(core, txPeer, pm)
+        completeOrAdvanceLexFsClient(core, txPeer, rxPeer, pm)
         if core.lexfs.inFlight != 0 { core.tcbs()[idx].regs.rax = u64(1); proc.resumeActiveSlot(core, idx) }
     }
     if sched.pumpLexFsQueue(core, pm) { core.tcbs()[idx].regs.rax = u64(1); proc.resumeActiveSlot(core, idx) }
@@ -1057,7 +1067,7 @@ fn handleExecve(
     if fdops.isLexFsRoute(core, pSlice) {
         sched.submitLexFsPath(core, txPeer, rxPeer, pm, idx, lexfs.REQ_EXECVE, lexfs.OP_STAT, lexfs.relPath(pSlice))
     }
-    proc.handleExecveSync(core, txPeer, pm, idx, pSlice, a2, a3)
+    proc.handleExecveSync(core, txPeer, rxPeer, pm, idx, pSlice, a2, a3)
     proc.resumeActiveSlot(core, idx)
 }
 
@@ -1689,7 +1699,7 @@ fn handleMmap(
             let fPageIdx = int((a6 + (pageVa - baseVa)) >> 12)
             let mfPhys = memfd.getFrameForMmap(core, pm, mIdx, fPageIdx)
             if mfPhys == 0 { mOk = false; break }
-            core.pool.incRef(pm, mfPhys)
+            if !core.pool.tryIncRef(pm, mfPhys) { mOk = false; break }
             match vm.mapUserPageFast(mut &core.pool, pm, cr3, pageVa, mfPhys, mapFlags, mut &lastPdKey, mut &lastPtPhys) {
                 Ok(_)  { pageVa += pmm.PAGE_SIZE }
                 Err(_) { core.pool.freeFrame(pm, mfPhys); mOk = false; break }
@@ -2464,24 +2474,39 @@ pub fn onSyscallTrap(
         }
         SYS_FSYNC {
             tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_FSYNC)
-            if a1 < u64(tcb.MAX_FDS) && core.getFd(pm, idx, int(a1)).kind == tcb.FD_USB_BLK {
-                sched.submitUsbBlkFlush(core, txPeer, rxPeer, pm, idx, a1)
+            if a1 < u64(tcb.MAX_FDS) && core.getFd(pm, idx, int(a1)).kind == tcb.FD_BLK3 {
+                let frc = sched.enqueueBlk3Flush(core, pm, idx, a1)
+                if frc != 0 {
+                    core.tcbs()[idx].regs.rax = frc
+                    proc.resumeActiveSlot(core, idx)
+                }
+                sched.scheduleNext(core, txPeer, rxPeer)
             }
             core.tcbs()[idx].regs.rax = if a1 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(a1)).kind == tcb.FD_NONE { ~u64(8) } else { 0 }
             proc.resumeActiveSlot(core, idx)
         }
         SYS_FDATASYNC {
             tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_FDATASYNC)
-            if a1 < u64(tcb.MAX_FDS) && core.getFd(pm, idx, int(a1)).kind == tcb.FD_USB_BLK {
-                sched.submitUsbBlkFlush(core, txPeer, rxPeer, pm, idx, a1)
+            if a1 < u64(tcb.MAX_FDS) && core.getFd(pm, idx, int(a1)).kind == tcb.FD_BLK3 {
+                let frc = sched.enqueueBlk3Flush(core, pm, idx, a1)
+                if frc != 0 {
+                    core.tcbs()[idx].regs.rax = frc
+                    proc.resumeActiveSlot(core, idx)
+                }
+                sched.scheduleNext(core, txPeer, rxPeer)
             }
             core.tcbs()[idx].regs.rax = if a1 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(a1)).kind == tcb.FD_NONE { ~u64(8) } else { 0 }
             proc.resumeActiveSlot(core, idx)
         }
         SYS_SYNC_FILE_RANGE {
             tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_FSYNC)
-            if a1 < u64(tcb.MAX_FDS) && core.getFd(pm, idx, int(a1)).kind == tcb.FD_USB_BLK {
-                sched.submitUsbBlkFlush(core, txPeer, rxPeer, pm, idx, a1)
+            if a1 < u64(tcb.MAX_FDS) && core.getFd(pm, idx, int(a1)).kind == tcb.FD_BLK3 {
+                let frc = sched.enqueueBlk3Flush(core, pm, idx, a1)
+                if frc != 0 {
+                    core.tcbs()[idx].regs.rax = frc
+                    proc.resumeActiveSlot(core, idx)
+                }
+                sched.scheduleNext(core, txPeer, rxPeer)
             }
             core.tcbs()[idx].regs.rax = if a1 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(a1)).kind == tcb.FD_NONE { ~u64(8) } else { 0 }
             proc.resumeActiveSlot(core, idx)
@@ -3026,6 +3051,10 @@ pub fn onSyscallTrap(
             if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
                 core.tcbs()[idx].regs.rax = lexring.USER_RING_VADDR
             } else {
+                // The shared native ring remains replaceable per core: an
+                // existing owner keeps its separate userspace mapping and polls
+                // hardware directly, while the new owner gets the kernel-side
+                // completion/wakeup ring. (Gate 60 relies on this hand-off.)
                 match lexring.setupRingsForTask(
                     mut &core.pool, pm, core.tcbs()[idx].regs.cr3, byte(idx), core.defaultPipeHandle
                 ) {
@@ -3122,12 +3151,12 @@ pub fn onSyscallTrap(
             core.tcbs()[idx].regs.rax = sched.handleTestSoftTrap(core, a1, a2)
             proc.resumeActiveSlot(core, idx)
         }
-        lexfs.SYS_LEXELL_FS_MOUNT { core.tcbs()[idx].regs.rax = handleLexFsMount(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
+        lexfs.SYS_LEXELL_FS_MOUNT { core.tcbs()[idx].regs.rax = handleLexFsMount(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
         lexfs.SYS_LEXELL_FS_POLL  { handleLexFsPoll(core, txPeer, rxPeer, pm, idx, a1, a2) }
-        usbblk.SYS_LEXELL_USB_BLK_ATTACH { core.tcbs()[idx].regs.rax = handleUsbBlkAttach(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
-        usbblk.SYS_LEXELL_USB_BLK_KICK { sched.pollUsbBlk(core, txPeer, rxPeer, pm); core.tcbs()[idx].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
-        usbblk.SYS_LEXELL_TTY_INJECT {
-            if (core.tcbs()[idx].caps & tcb.CAP_HW_VFIO) == 0 || core.tcbs()[idx].uid != 0 {
+        blk3.SYS_LEXELL_BLK3_ATTACH { core.tcbs()[idx].regs.rax = handleBlk3Attach(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
+        blk3.SYS_LEXELL_BLK3_KICK { sched.pollBlk3(core, txPeer, rxPeer, pm); core.tcbs()[idx].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
+        sched.SYS_LEXELL_TTY_INJECT {
+            if (core.tcbs()[idx].caps & tcb.CAP_HW_VFIO) == 0 || core.tcbs()[idx].euid != 0 {
                 core.tcbs()[idx].regs.rax = ~u64(0)
             } else if a1 > 255 {
                 core.tcbs()[idx].regs.rax = ~u64(21)
@@ -3142,9 +3171,14 @@ pub fn onSyscallTrap(
         vfio.SYS_LEXELL_VFIO_BIND_IRQ {
             if core.coreId != 0 || !core.iommu.enabled { core.tcbs()[idx].regs.rax = ~u64(18) }
             else {
-                let res = core.vfio.bindIrq(mut &core.pool, pm, mut &core.acpi, core.kernelCr3, core.hhdmBase, byte(idx), a1, a2, a3)
+                var res = core.vfio.bindIrq(mut &core.pool, pm, mut &core.acpi, core.kernelCr3, core.hhdmBase, byte(idx), a1, a2, a3)
                 if res >= 0 {
                     proc.syncKernelMappings(core, txPeer, rxPeer, pm)
+                    res = core.vfio.programIrq(mut &core.acpi, core.hhdmBase, byte(idx), a1)
+                    if res < 0 {
+                        var dummyIrq: u64 = 0
+                        let _ = core.vfio.releaseByHandle(mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, core.tcbs()[idx].regs.cr3, byte(idx), a1, mut &dummyIrq)
+                    }
                 }
                 core.tcbs()[idx].regs.rax = if res < 0 { 0 -% u64(-int(res)) } else { u64(res) }
             }

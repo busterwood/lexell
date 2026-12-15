@@ -9,7 +9,7 @@
  *   - USB HID boot keyboard -> kernel TTY byte injection (SYS_LEXELL_TTY_INJECT)
  *     using the interrupt-IN endpoint when available (GET_REPORT fallback).
  *   - USB BOT mass storage -> kernel /dev/sda block device via shared memory
- *     (SYS_LEXELL_USB_BLK_ATTACH / SYS_LEXELL_USB_BLK_KICK), with READ/WRITE(16),
+ *     (SYS_LEXELL_BLK3_ATTACH / SYS_LEXELL_BLK3_KICK) generic Ring-3 block ABI, with READ/WRITE(16),
  *     short-transfer/residue validation, reset recovery, and SYNCHRONIZE CACHE.
  *   - Multi-controller discovery with per-controller candidates; a boot-root
  *     identity in /etc/usb_root_id (GPT partition unique GUID) selects the disk
@@ -29,14 +29,15 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include "scsi_cdb.h"
 
 #define SYS_LEXELL_SETUP_RINGS      450L
 #define SYS_LEXELL_PARK             451L
 #define SYS_LEXELL_VFIO_CLAIM       460L
 #define SYS_LEXELL_VFIO_BIND_IRQ    461L
 #define SYS_LEXELL_VFIO_RELEASE     462L
-#define SYS_LEXELL_USB_BLK_ATTACH   476L
-#define SYS_LEXELL_USB_BLK_KICK     477L
+#define SYS_LEXELL_BLK3_ATTACH      476L
+#define SYS_LEXELL_BLK3_KICK        477L
 #define SYS_LEXELL_TTY_INJECT       478L
 
 #define LXL_CQE_F_IRQ               (1U << 0)
@@ -83,7 +84,8 @@
 #define TRB_TYPE_CONFIG_EP          12U
 #define TRB_TYPE_EVAL_CONTEXT       13U
 #define TRB_TYPE_RESET_ENDPOINT     14U
-#define TRB_TYPE_SET_TR_DEQUEUE     15U
+#define TRB_TYPE_STOP_ENDPOINT      15U
+#define TRB_TYPE_SET_TR_DEQUEUE     16U
 #define TRB_TYPE_NOOP_CMD           23U
 #define TRB_TYPE_TRANSFER_EVENT     32U
 #define TRB_TYPE_CMD_COMPLETION     33U
@@ -114,21 +116,23 @@
 #define MAX_TR_RINGS                16U
 #define MAX_HUBS                    8
 #define MAX_HUB_PORTS               15
+#define MAX_OWNED_DEVS              8
+#define BLK3_MAX_REQUEST            65536U
 
-#define USB_BLK_SHM_MAGIC           0x4C585542U
-#define USB_BLK_SHM_VERSION         1U
-#define USB_BLK_SHM_PAGES           17
-#define USB_BLK_DATA_MAX            (16U * 4096U)
-#define USB_BLK_OP_NONE             0U
-#define USB_BLK_OP_READ             1U
-#define USB_BLK_OP_WRITE            2U
-#define USB_BLK_OP_FLUSH            3U
+#define BLK3_SHM_MAGIC              0x4C584242U
+#define BLK3_SHM_VERSION            2U
+#define BLK3_SHM_PAGES              17
+#define BLK3_DATA_MAX               (16U * 4096U)
+#define BLK3_OP_NONE                0U
+#define BLK3_OP_READ                1U
+#define BLK3_OP_WRITE               2U
+#define BLK3_OP_FLUSH               3U
 
 #define XFER_TIMEOUT_MS             5000L
 #define CTRL_TIMEOUT_MS             2000L
 #define HUB_TIMEOUT_MS              1000L
 
-struct UsbBlkShmHdr {
+struct Blk3ShmHdr {
     uint32_t magic;
     uint32_t version;
     volatile uint32_t reqSeq;
@@ -245,6 +249,7 @@ struct xhci_ctrl {
     uint32_t tr_ring_used;
     uint64_t irq_seen;
     uint64_t eint_seen;
+    int fatal;
 };
 
 struct usb_dev_info {
@@ -261,6 +266,10 @@ struct usb_dev_info {
     uint8_t  hub_ports;
     uint8_t  hub_ss;
     uint8_t  tt_think;
+    uint8_t  dev_protocol;
+    uint8_t  mtt;
+    uint8_t  io_failed;
+    uint8_t  pad_dev;
     uint32_t route;
     uint16_t ep0_mps;
     struct xhci_ring ep0_ring;
@@ -270,6 +279,7 @@ struct usb_dev_info {
     uint16_t hid_mps;
     uint8_t  hid_interval;
     uint8_t  hid_ep_configured;
+    uint64_t hid_trb_iova;
     struct xhci_ring hid_ring;
     int      has_msc;
     uint8_t  msc_iface;
@@ -279,24 +289,34 @@ struct usb_dev_info {
     uint16_t bulk_out_mps;
     uint8_t  bulk_in_burst;
     uint8_t  bulk_out_burst;
+    uint8_t  msc_configured;
     struct xhci_ring bulk_in_ring;
     struct xhci_ring bulk_out_ring;
     uint32_t sector_size;
     uint64_t capacity_bytes;
+    uint64_t part_lba;
+    uint64_t part_sectors;
 };
 
-static struct usb_dev_info g_kbd;
-static struct usb_dev_info g_msc;
+static struct usb_dev_info g_dev_pool[MAX_OWNED_DEVS];
+static int g_dev_pool_n = 0;
+static struct usb_dev_info *g_kbd = NULL;
+static struct usb_dev_info *g_msc = NULL;
 static int g_has_kbd = 0;
 static int g_has_msc = 0;
+static int g_require_boot_id = 0;
 static uint32_t g_scsi_tag = 1U;
 static uint8_t g_prev_report[8];
 static int g_stop_requested = 0;
 static int g_stop_rd_fd = -1;
 static uint8_t g_boot_id[16];
 static int g_has_boot_id = 0;
+static int g_boot_part = 2;
 static int g_ambiguous_msc = 0;
+static int g_duplicate_msc = 0;
+static int g_msc_match_count = 0;
 static struct usb_dev_info *g_hid = NULL;
+static uint8_t g_bounce[DMA_BULK_MAX];
 
 static inline uint8_t mmio_r8(uint64_t addr) { return *(volatile uint8_t *)(uintptr_t)addr; }
 static inline uint32_t mmio_r32(uint64_t addr) { return *(volatile uint32_t *)(uintptr_t)addr; }
@@ -312,34 +332,48 @@ static inline uint32_t be32(const uint8_t *p) {
 static int collect_free_xhci(uint32_t *bdfs, uint16_t *sids, int max) {
     int fd = open("/proc/pci", O_RDONLY);
     if (fd < 0) return -1;
-    const size_t cap = 262144U;
+    size_t cap = 65536U;
+    size_t used = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) { close(fd); return -1; }
-    size_t used = 0;
-    while (used + 1U < cap) {
+    for (;;) {
+        if (used + 1U >= cap) {
+            size_t ncap = cap * 2U;
+            if (ncap > (4U * 1024U * 1024U)) { free(buf); close(fd); return -1; }
+            char *nb = (char *)realloc(buf, ncap);
+            if (!nb) { free(buf); close(fd); return -1; }
+            buf = nb;
+            cap = ncap;
+        }
         ssize_t n = read(fd, buf + used, cap - 1U - used);
-        if (n < 0) { break; }
+        if (n < 0) { free(buf); close(fd); return -1; }
         if (n == 0) break;
         used += (size_t)n;
     }
     close(fd);
     buf[used] = '\0';
     int count = 0;
+    int overflow = 0;
     char *line = buf;
-    while (line && *line && count < max) {
+    while (line && *line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
         if (strstr(line, "class=0x0c0330") && strstr(line, "owner=free") && strstr(line, "msix=1")) {
             unsigned int bus = 0, dev = 0, func = 0;
             if (sscanf(line, "bdf=%x:%x.%x", &bus, &dev, &func) == 3) {
-                bdfs[count] = ((bus & 0xffU) << 16) | ((dev & 0xffU) << 8) | (func & 0xffU);
-                sids[count] = (uint16_t)(((bus & 0xffU) << 8) | ((dev & 0x1fU) << 3) | (func & 0x07U));
-                count++;
+                if (count < max) {
+                    bdfs[count] = ((bus & 0xffU) << 16) | ((dev & 0xffU) << 8) | (func & 0xffU);
+                    sids[count] = (uint16_t)(((bus & 0xffU) << 8) | ((dev & 0x1fU) << 3) | (func & 0x07U));
+                    count++;
+                } else {
+                    overflow = 1;
+                }
             }
         }
         line = nl ? (nl + 1) : NULL;
     }
     free(buf);
+    if (overflow) return -2;
     return count;
 }
 
@@ -386,8 +420,9 @@ static void free_device_rings(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     free_transfer_ring(xc, &dev->hid_ring);
 }
 
-static void ring_push_trb(struct xhci_ring *r, uint64_t param, uint32_t status, uint32_t control_no_cycle) {
+static uint64_t ring_push_trb(struct xhci_ring *r, uint64_t param, uint32_t status, uint32_t control_no_cycle) {
     uint32_t idx = r->enq;
+    uint64_t trb_iova = r->iova + (uint64_t)idx * 16ULL;
     r->trbs[idx].param  = param;
     r->trbs[idx].status = status;
     __atomic_store_n(&r->trbs[idx].control, control_no_cycle | r->pcs, __ATOMIC_RELEASE);
@@ -402,6 +437,7 @@ static void ring_push_trb(struct xhci_ring *r, uint64_t param, uint32_t status, 
         r->pcs ^= 1U;
     }
     r->enq = idx;
+    return trb_iova;
 }
 
 static void ring_doorbell(struct xhci_ctrl *xc, uint32_t slot_id, uint32_t target) {
@@ -495,14 +531,19 @@ static int wait_xhci_event(struct xhci_ctrl *xc, long timeout_ms, struct xhci_tr
 
 static int xhci_run_cmd(struct xhci_ctrl *xc, uint64_t param, uint32_t status, uint32_t control,
                         int require_irq_cqe, struct xhci_trb *ev_out) {
-    ring_push_trb(&xc->cmd_ring, param, status, control);
+    if (xc->fatal) return -1;
+    uint64_t cmd_iova = ring_push_trb(&xc->cmd_ring, param, status, control);
     ring_doorbell(xc, 0U, 0U);
     uint64_t deadline = mono_ms() + (uint64_t)XFER_TIMEOUT_MS;
     for (;;) {
         long remain = (long)(deadline > mono_ms() ? deadline - mono_ms() : 1);
-        if (wait_xhci_event(xc, remain, ev_out) != 0) return -1;
+        if (wait_xhci_event(xc, remain, ev_out) != 0) {
+            xc->fatal = 1;
+            return -1;
+        }
         uint32_t ev_type = (ev_out->control >> 10) & 0x3fU;
         if (ev_type == TRB_TYPE_CMD_COMPLETION) {
+            if (ev_out->param != cmd_iova) continue; /* stale/delayed completion */
             uint32_t cc = (ev_out->status >> 24) & 0xffU;
             if (cc != TRB_CC_SUCCESS) return -1;
             if (require_irq_cqe && xc->irq_seen == 0 && xc->eint_seen == 0) return -1;
@@ -511,21 +552,27 @@ static int xhci_run_cmd(struct xhci_ctrl *xc, uint64_t param, uint32_t status, u
     }
 }
 
-static void disable_slot(struct xhci_ctrl *xc, uint8_t slot_id) {
-    if (slot_id == 0U) return;
+static int disable_slot(struct xhci_ctrl *xc, uint8_t slot_id) {
+    if (slot_id == 0U) return 0;
     struct xhci_trb ev;
-    (void)xhci_run_cmd(xc, 0ULL, 0U,
-                       ((uint32_t)slot_id << 24) | (TRB_TYPE_DISABLE_SLOT << 10),
-                       0, &ev);
+    if (xhci_run_cmd(xc, 0ULL, 0U,
+                     ((uint32_t)slot_id << 24) | (TRB_TYPE_DISABLE_SLOT << 10),
+                     0, &ev) != 0) {
+        // Hardware may still own this slot/rings; fail closed and never reuse.
+        xc->fatal = 1;
+        return -1;
+    }
     volatile uint64_t *dcbaa = (volatile uint64_t *)(uintptr_t)(xc->info.dma_va + DMA_OFF_DCBAA);
     dcbaa[slot_id] = 0ULL;
+    return 0;
 }
 
 static void release_device_slot(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
+    int ok = 1;
     if (dev->slot_id != 0U) {
-        disable_slot(xc, dev->slot_id);
+        ok = (disable_slot(xc, dev->slot_id) == 0);
     }
-    free_device_rings(xc, dev);
+    if (ok) free_device_rings(xc, dev);
     dev->slot_id = 0U;
     dev->ctrl = NULL;
 }
@@ -657,7 +704,7 @@ static int xhci_hw_init(struct xhci_ctrl *xc) {
 }
 
 static int xhci_wait_xfer_event(struct xhci_ctrl *xc, uint8_t slot_id, uint8_t ep_dci,
-                                uint32_t req_len, long timeout_ms,
+                                uint64_t expected_trb, uint32_t req_len, long timeout_ms,
                                 uint32_t *actual_out, uint32_t *cc_out) {
     struct xhci_trb ev;
     uint64_t deadline = mono_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1);
@@ -670,7 +717,7 @@ static int xhci_wait_xfer_event(struct xhci_ctrl *xc, uint8_t slot_id, uint8_t e
             uint8_t ev_ep   = (uint8_t)((ev.control >> 16) & 0x1fU);
             uint32_t cc     = (ev.status >> 24) & 0xffU;
             uint32_t resid  = ev.status & 0x00ffffffU;
-            if (ev_slot == slot_id && ev_ep == ep_dci) {
+            if (ev_slot == slot_id && ev_ep == ep_dci && ev.param == expected_trb) {
                 if (cc_out) *cc_out = cc;
                 if (actual_out) *actual_out = (resid <= req_len) ? (req_len - resid) : 0U;
                 return (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) ? 0 : -1;
@@ -683,6 +730,7 @@ static int xhci_wait_xfer_event(struct xhci_ctrl *xc, uint8_t slot_id, uint8_t e
  * data-stage short-packet event first. Returns the IN data byte count in
  * data_actual_out. */
 static int xhci_wait_control_complete(struct xhci_ctrl *xc, uint8_t slot_id,
+                                      uint64_t expected_status_trb,
                                       uint32_t wLength, uint32_t *data_actual_out) {
     struct xhci_trb ev;
     uint64_t deadline = mono_ms() + (uint64_t)CTRL_TIMEOUT_MS;
@@ -699,11 +747,13 @@ static int xhci_wait_control_complete(struct xhci_ctrl *xc, uint8_t slot_id,
         uint32_t resid  = ev.status & 0x00ffffffU;
         if (ev_slot != slot_id || ev_ep != 1U) continue;
         if (cc == TRB_CC_SHORT_PACKET) {
+            if (saw_short) continue;
             saw_short = 1;
             data_actual = (resid <= wLength) ? (wLength - resid) : 0U;
             continue;
         }
         if (cc == TRB_CC_SUCCESS) {
+            if (ev.param != expected_status_trb) continue;
             if (data_actual_out) *data_actual_out = saw_short ? data_actual : wLength;
             return 0;
         }
@@ -711,9 +761,11 @@ static int xhci_wait_control_complete(struct xhci_ctrl *xc, uint8_t slot_id,
     }
 }
 
-static int usb_control_xfer(struct xhci_ctrl *xc, struct usb_dev_info *dev,
-                            uint8_t bmRequestType, uint8_t bRequest,
-                            uint16_t wValue, uint16_t wIndex, uint16_t wLength, void *data_buf) {
+static int usb_control_xfer_ex(struct xhci_ctrl *xc, struct usb_dev_info *dev,
+                               uint8_t bmRequestType, uint8_t bRequest,
+                               uint16_t wValue, uint16_t wIndex, uint16_t wLength, void *data_buf,
+                               uint32_t *actual_out) {
+    if (xc->fatal) return -1;
     uint64_t setup_pkt =
         (uint64_t)bmRequestType | ((uint64_t)bRequest << 8) |
         ((uint64_t)wValue << 16) | ((uint64_t)wIndex << 32) | ((uint64_t)wLength << 48);
@@ -727,23 +779,30 @@ static int usb_control_xfer(struct xhci_ctrl *xc, struct usb_dev_info *dev,
         memset((void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_CTRL_BUF), 0, wLength);
     }
 
-    ring_push_trb(&dev->ep0_ring, setup_pkt, 8U,
+    (void)ring_push_trb(&dev->ep0_ring, setup_pkt, 8U,
                   (TRB_TYPE_SETUP_STAGE << 10) | (1U << 6) | (trt << 16));
     if (wLength > 0U) {
-        ring_push_trb(&dev->ep0_ring, xc->info.dma_iova + DMA_OFF_CTRL_BUF, wLength,
+        (void)ring_push_trb(&dev->ep0_ring, xc->info.dma_iova + DMA_OFF_CTRL_BUF, wLength,
                       (TRB_TYPE_DATA_STAGE << 10) | (is_in ? ((1U << 16) | (1U << 2)) : 0U));
     }
     uint32_t status_dir = (wLength > 0U && is_in) ? 0U : (1U << 16);
-    ring_push_trb(&dev->ep0_ring, 0ULL, 0U, (TRB_TYPE_STATUS_STAGE << 10) | (1U << 5) | status_dir);
+    uint64_t status_trb = ring_push_trb(&dev->ep0_ring, 0ULL, 0U, (TRB_TYPE_STATUS_STAGE << 10) | (1U << 5) | status_dir);
     ring_doorbell(xc, dev->slot_id, 1U);
 
     uint32_t actual = 0U;
-    if (xhci_wait_control_complete(xc, dev->slot_id, wLength, &actual) != 0) return -1;
+    if (xhci_wait_control_complete(xc, dev->slot_id, status_trb, wLength, &actual) != 0) return -1;
     if (wLength > 0U && is_in && data_buf != NULL) {
         uint32_t copyLen = actual < wLength ? actual : wLength;
         memcpy(data_buf, (const void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_CTRL_BUF), copyLen);
     }
+    if (actual_out) *actual_out = actual;
     return 0;
+}
+
+static int usb_control_xfer(struct xhci_ctrl *xc, struct usb_dev_info *dev,
+                            uint8_t bmRequestType, uint8_t bRequest,
+                            uint16_t wValue, uint16_t wIndex, uint16_t wLength, void *data_buf) {
+    return usb_control_xfer_ex(xc, dev, bmRequestType, bRequest, wValue, wIndex, wLength, data_buf, NULL);
 }
 
 static inline uint32_t *input_ctx_dw(struct xhci_ctrl *xc, uint32_t ctx_idx) {
@@ -752,13 +811,24 @@ static inline uint32_t *input_ctx_dw(struct xhci_ctrl *xc, uint32_t ctx_idx) {
 
 static void write_slot_ctx_ex(uint32_t *dw, const struct usb_dev_info *dev, uint8_t ctx_entries) {
     uint32_t hubBit = dev->is_hub ? (1U << 26) : 0U;
+    uint32_t mttBit = (dev->is_hub && dev->mtt) ? (1U << 25) : 0U;
     uint32_t ports = dev->is_hub ? ((uint32_t)(dev->hub_ports & 0xffU) << 24) : 0U;
-    dw[0] = ((uint32_t)ctx_entries << 27) | hubBit | ((uint32_t)(dev->speed & 0xfU) << 20) |
+    uint32_t think = dev->is_hub ? ((uint32_t)(dev->tt_think & 3U) << 16) : 0U;
+    dw[0] = ((uint32_t)ctx_entries << 27) | hubBit | mttBit | ((uint32_t)(dev->speed & 0xfU) << 20) |
             (dev->route & 0xfffffU);
     dw[1] = ports | ((uint32_t)(dev->root_port & 0xffU) << 16);
-    dw[2] = ((uint32_t)dev->tt_port << 8) | (uint32_t)dev->tt_hub_slot |
-            ((uint32_t)(dev->tt_think & 3U) << 16);
+    dw[2] = ((uint32_t)dev->tt_port << 8) | (uint32_t)dev->tt_hub_slot | think;
     dw[3] = 0U;
+}
+
+static uint8_t dev_max_dci(const struct usb_dev_info *dev) {
+    uint8_t m = 1U;
+    if (dev->hid_ep_configured && dev->hid_ep_dci > m) m = dev->hid_ep_dci;
+    if (dev->msc_configured) {
+        if (dev->bulk_in_dci > m) m = dev->bulk_in_dci;
+        if (dev->bulk_out_dci > m) m = dev->bulk_out_dci;
+    }
+    return m;
 }
 
 static void write_ep_ctx(uint32_t *dw, uint8_t ep_type, uint16_t mps, uint8_t max_burst,
@@ -776,7 +846,7 @@ static int update_slot_context(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     write_slot_ctx_ex(input_ctx_dw(xc, 1U), dev, 1U);
     struct xhci_trb ev;
     return xhci_run_cmd(xc, xc->info.dma_iova + DMA_OFF_INPUT_CTX, 0U,
-                        ((uint32_t)dev->slot_id << 24) | (TRB_TYPE_EVAL_CONTEXT << 10), 0, &ev);
+                        ((uint32_t)dev->slot_id << 24) | (TRB_TYPE_CONFIG_EP << 10), 0, &ev);
 }
 
 static uint32_t make_child_route(const struct usb_dev_info *hub, uint8_t port) {
@@ -886,6 +956,8 @@ static int address_usb_device(
         release_device_slot(xc, out_dev);
         return -1;
     }
+    out_dev->dev_protocol = dev_desc[6];
+    out_dev->mtt = (speed == 3U && dev_desc[6] == 2U) ? 1U : 0U;
 
     uint8_t cfg_hdr[9];
     memset(cfg_hdr, 0, sizeof(cfg_hdr));
@@ -958,6 +1030,19 @@ static int address_usb_device(
     return 0;
 }
 
+static uint8_t hid_interval_to_xhci(uint8_t speed, uint8_t bInterval) {
+    uint32_t bi = bInterval ? (uint32_t)bInterval : 1U;
+    if (speed >= 3U) {
+        if (bi > 16U) bi = 16U;
+        return (uint8_t)bi;
+    }
+    uint32_t uframes = bi * 8U;
+    uint32_t exp = 1U;
+    uint32_t period = 1U;
+    while (period < uframes && exp < 16U) { period <<= 1; exp++; }
+    return (uint8_t)exp;
+}
+
 static int hid_kbd_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     if (usb_control_xfer(xc, dev, 0x21U, 0x0bU, 0U, dev->hid_iface, 0U, NULL) != 0) return -1;
     (void)usb_control_xfer(xc, dev, 0x21U, 0x0aU, 0U, dev->hid_iface, 0U, NULL); /* SET_IDLE */
@@ -967,23 +1052,26 @@ static int hid_kbd_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
             printf("[xhci_drv] WARN: HID interrupt ring exhausted slot=%u; using GET_REPORT\n", dev->slot_id);
             dev->hid_ep_dci = 0U;
         } else {
-            uint8_t max_dci = dev->hid_ep_dci;
+            uint8_t max_dci = dev_max_dci(dev);
+            if (dev->hid_ep_dci > max_dci) max_dci = dev->hid_ep_dci;
+            uint8_t interval = hid_interval_to_xhci(dev->speed, dev->hid_interval);
             memset((void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_INPUT_CTX), 0, 33U * xc->ctx_stride);
             input_ctx_dw(xc, 0U)[1] = (1U << 0) | (1U << dev->hid_ep_dci);
             write_slot_ctx_ex(input_ctx_dw(xc, 1U), dev, max_dci);
             write_ep_ctx(input_ctx_dw(xc, 1U + dev->hid_ep_dci), 7U, dev->hid_mps,
                          0U, dev->hid_ring.iova, dev->hid_mps);
-            input_ctx_dw(xc, 1U + dev->hid_ep_dci)[0] =
-                ((uint32_t)(dev->hid_interval & 0xffU)) << 16;
+            input_ctx_dw(xc, 1U + dev->hid_ep_dci)[0] = ((uint32_t)interval) << 16;
+            input_ctx_dw(xc, 1U + dev->hid_ep_dci)[4] = ((uint32_t)dev->hid_mps << 16) | (uint32_t)dev->hid_mps;
             struct xhci_trb ev;
             if (xhci_run_cmd(xc, xc->info.dma_iova + DMA_OFF_INPUT_CTX, 0U,
                              ((uint32_t)dev->slot_id << 24) | (TRB_TYPE_CONFIG_EP << 10), 0, &ev) != 0) {
                 printf("[xhci_drv] WARN: HID interrupt endpoint config failed slot=%u; using GET_REPORT\n", dev->slot_id);
-                free_transfer_ring(xc, &dev->hid_ring);
+                if (!xc->fatal) free_transfer_ring(xc, &dev->hid_ring);
                 dev->hid_ep_dci = 0U;
+                dev->hid_ep_configured = 0U;
             } else {
                 memset((void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_HID_BUF), 0, 8U);
-                ring_push_trb(&dev->hid_ring, xc->info.dma_iova + DMA_OFF_HID_BUF, 8U,
+                dev->hid_trb_iova = ring_push_trb(&dev->hid_ring, xc->info.dma_iova + DMA_OFF_HID_BUF, 8U,
                               (TRB_TYPE_NORMAL << 10) | (1U << 5) | (1U << 2));
                 ring_doorbell(xc, dev->slot_id, dev->hid_ep_dci);
                 dev->hid_ep_configured = 1U;
@@ -996,40 +1084,59 @@ static int hid_kbd_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
 static int xhci_bulk_xfer(struct xhci_ctrl *xc, struct usb_dev_info *dev,
                           struct xhci_ring *ring, uint8_t dci, uint64_t buf_iova, uint32_t len,
                           uint32_t *actual_out, uint32_t *cc_out) {
-    ring_push_trb(ring, buf_iova, len, (TRB_TYPE_NORMAL << 10) | (1U << 5) | (1U << 2));
+    if (xc->fatal) return -1;
+    uint64_t trb = ring_push_trb(ring, buf_iova, len, (TRB_TYPE_NORMAL << 10) | (1U << 5) | (1U << 2));
     ring_doorbell(xc, dev->slot_id, dci);
-    return xhci_wait_xfer_event(xc, dev->slot_id, dci, len, XFER_TIMEOUT_MS, actual_out, cc_out);
+    return xhci_wait_xfer_event(xc, dev->slot_id, dci, trb, len, XFER_TIMEOUT_MS, actual_out, cc_out);
 }
 
-static void bot_reinit_ring(struct xhci_ctrl *xc, struct xhci_ring *ring, uint8_t slot_id, uint8_t dci) {
+static int bot_reinit_ring(struct xhci_ctrl *xc, struct xhci_ring *ring, uint8_t slot_id, uint8_t dci) {
+    struct xhci_trb ev;
+    uint32_t ctl_base = ((uint32_t)slot_id << 24) | ((uint32_t)dci << 16);
+    int stopped = (xhci_run_cmd(xc, 0ULL, 0U, ctl_base | (TRB_TYPE_RESET_ENDPOINT << 10), 0, &ev) == 0);
+    if (!stopped) {
+        if (xc->fatal) return -1;
+        if (xhci_run_cmd(xc, 0ULL, 0U, ctl_base | (TRB_TYPE_STOP_ENDPOINT << 10), 0, &ev) != 0) return -1;
+    }
+    if (xhci_run_cmd(xc, ring->iova | 1ULL, 0U, ctl_base | (TRB_TYPE_SET_TR_DEQUEUE << 10), 0, &ev) != 0) {
+        return -1;
+    }
+    // Controller confirmed the endpoint is stopped and its dequeue pointer is
+    // reset; only now is it safe to clear and reinitialize the software ring.
     if (ring->ring_idx >= 0 && ring->iova >= xc->info.dma_iova) {
         uint32_t off = (uint32_t)(ring->iova - xc->info.dma_iova);
         init_ring(xc, ring, off);
     }
-    struct xhci_trb ev;
-    (void)xhci_run_cmd(xc, 0ULL, 0U,
-                       ((uint32_t)slot_id << 24) | ((uint32_t)dci << 16) | (TRB_TYPE_RESET_ENDPOINT << 10),
-                       0, &ev);
-    (void)xhci_run_cmd(xc, ring->iova | 1ULL, 0U,
-                       ((uint32_t)slot_id << 24) | ((uint32_t)dci << 16) | (TRB_TYPE_SET_TR_DEQUEUE << 10),
-                       0, &ev);
+    return 0;
 }
 
 static void bot_reset_recovery(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
-    if (dev->has_msc == 0 || dev->bulk_in_dci == 0U || dev->bulk_out_dci == 0U) return;
-    (void)usb_control_xfer(xc, dev, 0x21U, 0xffU, 0U, dev->msc_iface, 0U, NULL); /* BOT reset */
+    if (dev->has_msc == 0 || dev->bulk_in_dci == 0U || dev->bulk_out_dci == 0U) {
+        dev->io_failed = 1U;
+        return;
+    }
+    if (usb_control_xfer(xc, dev, 0x21U, 0xffU, 0U, dev->msc_iface, 0U, NULL) != 0) {
+        dev->io_failed = 1U;
+        return;
+    }
     sleep_us(10000);
     uint16_t outAddr = (uint16_t)((dev->bulk_out_dci / 2U) & 0x0fU);
     uint16_t inAddr = (uint16_t)(0x80U | ((dev->bulk_in_dci / 2U) & 0x0fU));
-    (void)usb_control_xfer(xc, dev, 0x02U, 0x01U, 0U, outAddr, 0U, NULL);
-    (void)usb_control_xfer(xc, dev, 0x02U, 0x01U, 0U, inAddr, 0U, NULL);
-    bot_reinit_ring(xc, &dev->bulk_out_ring, dev->slot_id, dev->bulk_out_dci);
-    bot_reinit_ring(xc, &dev->bulk_in_ring, dev->slot_id, dev->bulk_in_dci);
+    if (usb_control_xfer(xc, dev, 0x02U, 0x01U, 0U, outAddr, 0U, NULL) != 0 ||
+        usb_control_xfer(xc, dev, 0x02U, 0x01U, 0U, inAddr, 0U, NULL) != 0) {
+        dev->io_failed = 1U;
+        return;
+    }
+    if (bot_reinit_ring(xc, &dev->bulk_out_ring, dev->slot_id, dev->bulk_out_dci) != 0 ||
+        bot_reinit_ring(xc, &dev->bulk_in_ring, dev->slot_id, dev->bulk_in_dci) != 0) {
+        dev->io_failed = 1U;
+    }
 }
 
 static int bot_scsi_cmd(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint32_t tag,
                         const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len,
                         int data_in, void *data_buf, uint8_t *csw_status_out) {
+    if (dev->io_failed || xc->fatal) return -1;
     struct bot_cbw cbw;
     memset(&cbw, 0, sizeof(cbw));
     cbw.dCBWSignature = 0x43425355U;
@@ -1097,13 +1204,32 @@ static int bot_scsi_cmd(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint32_t
 
 static int msc_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     if (dev->bulk_in_dci == 0U || dev->bulk_out_dci == 0U) return -1;
-    if (alloc_transfer_ring(xc, &dev->bulk_out_ring) != 0 ||
-        alloc_transfer_ring(xc, &dev->bulk_in_ring) != 0) return -1;
+    if (alloc_transfer_ring(xc, &dev->bulk_out_ring) != 0) return -1;
+    if (alloc_transfer_ring(xc, &dev->bulk_in_ring) != 0) {
+        free_transfer_ring(xc, &dev->bulk_out_ring);
+        return -1;
+    }
 
-    uint8_t max_dci = (dev->bulk_in_dci > dev->bulk_out_dci) ? dev->bulk_in_dci : dev->bulk_out_dci;
+    uint8_t max_dci = dev_max_dci(dev);
+    if (dev->bulk_in_dci > max_dci) max_dci = dev->bulk_in_dci;
+    if (dev->bulk_out_dci > max_dci) max_dci = dev->bulk_out_dci;
     memset((void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_INPUT_CTX), 0, 33U * xc->ctx_stride);
-    input_ctx_dw(xc, 0U)[1] = (1U << 0) | (1U << dev->bulk_out_dci) | (1U << dev->bulk_in_dci);
+    uint32_t addFlags = (1U << 0) | (1U << dev->bulk_out_dci) | (1U << dev->bulk_in_dci);
+    if (dev->hid_ep_configured && dev->hid_ep_dci != 0U) {
+        addFlags |= (1U << dev->hid_ep_dci);
+    }
+    input_ctx_dw(xc, 0U)[1] = addFlags;
     write_slot_ctx_ex(input_ctx_dw(xc, 1U), dev, max_dci);
+    if (dev->hid_ep_configured && dev->hid_ep_dci != 0U) {
+        /* Composite HID+MSC device: preserve/re-add the HID interrupt
+         * endpoint context in the same Configure Endpoint command. */
+        uint8_t interval = hid_interval_to_xhci(dev->speed, dev->hid_interval);
+        write_ep_ctx(input_ctx_dw(xc, 1U + dev->hid_ep_dci), 7U, dev->hid_mps,
+                     0U, dev->hid_ring.iova, dev->hid_mps);
+        input_ctx_dw(xc, 1U + dev->hid_ep_dci)[0] = ((uint32_t)interval) << 16;
+        input_ctx_dw(xc, 1U + dev->hid_ep_dci)[4] =
+            ((uint32_t)dev->hid_mps << 16) | (uint32_t)dev->hid_mps;
+    }
     write_ep_ctx(input_ctx_dw(xc, 1U + dev->bulk_out_dci), 2U, dev->bulk_out_mps,
                  dev->bulk_out_burst, dev->bulk_out_ring.iova, 512U);
     write_ep_ctx(input_ctx_dw(xc, 1U + dev->bulk_in_dci), 6U, dev->bulk_in_mps,
@@ -1111,7 +1237,14 @@ static int msc_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
 
     struct xhci_trb ev;
     if (xhci_run_cmd(xc, xc->info.dma_iova + DMA_OFF_INPUT_CTX, 0U,
-                     ((uint32_t)dev->slot_id << 24) | (TRB_TYPE_CONFIG_EP << 10), 0, &ev) != 0) return -1;
+                     ((uint32_t)dev->slot_id << 24) | (TRB_TYPE_CONFIG_EP << 10), 0, &ev) != 0) {
+        if (!xc->fatal) {
+            free_transfer_ring(xc, &dev->bulk_out_ring);
+            free_transfer_ring(xc, &dev->bulk_in_ring);
+        }
+        return -1;
+    }
+    dev->msc_configured = 1U;
 
     uint8_t tur_cdb[6] = { 0x00U, 0U, 0U, 0U, 0U, 0U };
     uint8_t csw = 0xffU;
@@ -1147,8 +1280,45 @@ static int msc_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     return 0;
 }
 
+static uint32_t crc32_ieee_update(uint32_t crc, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
+        }
+    }
+    return crc;
+}
+static uint32_t crc32_ieee(const uint8_t *p, size_t n) {
+    return crc32_ieee_update(0xffffffffU, p, n) ^ 0xffffffffU;
+}
+
+static int msc_do_blocks(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint32_t op,
+                         uint64_t lba64, uint32_t blocks, void *buf) {
+    if (dev->sector_size == 0U || blocks == 0U) return -22;
+    uint64_t bytes = (uint64_t)blocks * (uint64_t)dev->sector_size;
+    if (bytes > DMA_BULK_MAX) return -22;
+    uint32_t data_in = (op == BLK3_OP_WRITE) ? 0U : 1U;
+    uint8_t csw = 0xffU;
+    uint8_t cdb[16];
+    uint8_t cdb_len = scsi_build_rw_cdb((op != BLK3_OP_WRITE) ? 1U : 0U, lba64, blocks, dev->sector_size, cdb);
+    int rc = bot_scsi_cmd(xc, dev, g_scsi_tag++, cdb, cdb_len, (uint32_t)bytes, (int)data_in, buf, &csw);
+    if (rc != 0 || csw != 0U) return -5;
+    return 0;
+}
+
 static int msc_read_lba(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint64_t lba, uint8_t *buf) {
     if (dev->sector_size == 0U || dev->sector_size > 4096U) return -1;
+    if (lba > 0xffffffffULL) {
+        uint8_t cdb[16];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x88U; /* READ(16) */
+        for (int b = 0; b < 8; b++) cdb[2 + b] = (uint8_t)((lba >> (56 - b * 8)) & 0xffU);
+        cdb[13] = 1U;
+        uint8_t csw = 0xffU;
+        if (bot_scsi_cmd(xc, dev, g_scsi_tag++, cdb, 16U, dev->sector_size, 1, buf, &csw) != 0) return -1;
+        return (csw == 0U) ? 0 : -1;
+    }
     uint8_t cdb[10];
     memset(cdb, 0, sizeof(cdb));
     uint32_t l = (uint32_t)lba;
@@ -1171,72 +1341,149 @@ static uint32_t le32at(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static int msc_matches_boot_id(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
+// Validate the GPT header + entry-array CRC and require the configured boot
+// identity to name exactly the configured partition entry on this disk.
+// Returns 1 for an exact unique match, 0 for no match, -1 for invalid/ambiguous.
+static int msc_match_boot_identity(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     if (!g_has_boot_id) return 1;
+    uint32_t ss = dev->sector_size;
+    if (ss < 512U || ss > 4096U) return -1;
     uint8_t sec[4096];
     memset(sec, 0, sizeof(sec));
-    if (msc_read_lba(xc, dev, 1ULL, sec) != 0) return 0;
+    if (msc_read_lba(xc, dev, 1ULL, sec) != 0) return -1;
     if (memcmp(sec, "EFI PART", 8) != 0) return 0;
-    uint64_t pe_lba = le64at(sec + 72);
-    uint32_t num = le32at(sec + 80);
-    uint32_t esz = le32at(sec + 84);
-    if (pe_lba == 0ULL || num == 0U || num > 256U || esz < 128U || esz > 512U) return 0;
-    for (uint32_t i = 0U; i < num; i++) {
-        uint64_t byte_off = pe_lba * (uint64_t)dev->sector_size + (uint64_t)i * (uint64_t)esz;
-        uint64_t lba = byte_off / (uint64_t)dev->sector_size;
-        uint32_t off = (uint32_t)(byte_off % (uint64_t)dev->sector_size);
-        if (off + esz > dev->sector_size) { i = (uint32_t)((lba + 1ULL) * (uint64_t)dev->sector_size / (uint64_t)esz) - 1U; continue; }
-        if (msc_read_lba(xc, dev, lba, sec) != 0) return 0;
-        if (memcmp(sec + off + 16, g_boot_id, 16) == 0) return 1;
+    uint32_t hsz = le32at(sec + 12);
+    if (hsz < 92U || hsz > 512U || hsz > ss) return -1;
+    if (le32at(sec + 8) != 0x00010000U) return -1;
+    if (le64at(sec + 24) != 1ULL) return -1;
+    uint32_t hdrCrcStored = le32at(sec + 16);
+    uint8_t hdr[512];
+    memcpy(hdr, sec, hsz);
+    hdr[16] = hdr[17] = hdr[18] = hdr[19] = 0;
+    if (crc32_ieee(hdr, hsz) != hdrCrcStored) return -1;
+    uint64_t firstUsable = le64at(sec + 40);
+    uint64_t lastUsable  = le64at(sec + 48);
+    uint64_t entryLba    = le64at(sec + 72);
+    uint32_t numEntries  = le32at(sec + 80);
+    uint32_t entrySize   = le32at(sec + 84);
+    uint32_t entryCrc    = le32at(sec + 88);
+    if (firstUsable > lastUsable || entryLba == 0ULL || numEntries == 0U ||
+        numEntries > 128U || entrySize < 128U || entrySize > 512U || (entrySize & 7U) != 0U) {
+        return -1;
     }
-    return 0;
+    uint64_t entryBytes = (uint64_t)numEntries * (uint64_t)entrySize;
+    if (entryLba > dev->capacity_bytes / (uint64_t)ss) return -1;
+    uint64_t entryStart = entryLba * (uint64_t)ss;
+    if (entryStart > dev->capacity_bytes || entryBytes > dev->capacity_bytes - entryStart) return -1;
+
+    uint32_t crc = 0xffffffffU;
+    uint64_t cachedLba = ~0ULL;
+    for (uint64_t off = 0; off < entryBytes;) {
+        uint64_t lba = entryLba + off / (uint64_t)ss;
+        uint32_t soff = (uint32_t)(off % (uint64_t)ss);
+        if (lba != cachedLba) {
+            if (msc_read_lba(xc, dev, lba, sec) != 0) return -1;
+            cachedLba = lba;
+        }
+        uint32_t take = (uint32_t)(entryBytes - off);
+        if (take > (uint32_t)(ss - soff)) take = (uint32_t)(ss - soff);
+        crc = crc32_ieee_update(crc, sec + soff, take);
+        off += take;
+    }
+    if ((crc ^ 0xffffffffU) != entryCrc) return -1;
+
+    cachedLba = ~0ULL;
+    int matches = 0;
+    uint64_t matchedLba = 0, matchedLast = 0;
+    uint8_t zeroGuid[16];
+    memset(zeroGuid, 0, sizeof(zeroGuid));
+    for (uint32_t i = 0U; i < numEntries; i++) {
+        uint8_t ent[512];
+        uint64_t off = (uint64_t)i * (uint64_t)entrySize;
+        uint32_t copied = 0U;
+        while (copied < entrySize) {
+            uint64_t lba = entryLba + (off + copied) / (uint64_t)ss;
+            uint32_t soff = (uint32_t)((off + copied) % (uint64_t)ss);
+            if (lba != cachedLba) {
+                if (msc_read_lba(xc, dev, lba, sec) != 0) return -1;
+                cachedLba = lba;
+            }
+            uint32_t take = entrySize - copied;
+            if (take > (uint32_t)(ss - soff)) take = (uint32_t)(ss - soff);
+            memcpy(ent + copied, sec + soff, take);
+            copied += take;
+        }
+        int guidMatch = (memcmp(ent + 16, g_boot_id, 16) == 0);
+        int isExpected = ((int)(i + 1U) == g_boot_part);
+        if (guidMatch && !isExpected) return -1; /* identity bound to another entry */
+        if (isExpected && guidMatch) {
+            if (memcmp(ent, zeroGuid, 16) == 0) return -1; /* unused entry */
+            uint64_t firstLba = le64at(ent + 32);
+            uint64_t lastLba  = le64at(ent + 40);
+            if (firstLba < firstUsable || lastLba > lastUsable || lastLba < firstLba) return -1;
+            matchedLba = firstLba;
+            matchedLast = lastLba;
+            matches++;
+        }
+    }
+    if (matches != 1) return (matches == 0) ? 0 : -1;
+    dev->part_lba = matchedLba;
+    dev->part_sectors = matchedLast - matchedLba + 1ULL;
+    return 1;
 }
 
+// Generic byte-granular block service: the Ring-3 backend owns alignment and
+// read-modify-write policy for partial-sector writes.
 static int msc_rw(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint32_t op,
                   uint64_t offset, uint32_t len, uint8_t *shm_data) {
-    if (dev->sector_size == 0U || len == 0U || len > USB_BLK_DATA_MAX) return -22;
-    if ((offset % dev->sector_size) != 0 || (len % dev->sector_size) != 0) return -22;
-    if (offset >= dev->capacity_bytes || (dev->capacity_bytes - offset) < (uint64_t)len) return -22;
-    uint32_t max_bytes = (DMA_BULK_MAX / dev->sector_size) * dev->sector_size;
-    if (max_bytes == 0U) return -22;
-    uint32_t done = 0U;
-    while (done < len) {
-        uint32_t step = len - done;
-        if (step > max_bytes) step = max_bytes;
-        uint64_t lba64 = (offset + (uint64_t)done) / (uint64_t)dev->sector_size;
-        uint32_t blocks = step / dev->sector_size;
+    uint32_t ss = dev->sector_size;
+    if (ss == 0U || len == 0U || len > BLK3_DATA_MAX) return -22;
+    if (offset >= dev->capacity_bytes || (uint64_t)len > (dev->capacity_bytes - offset)) return -22;
+    if (op != BLK3_OP_READ && op != BLK3_OP_WRITE) return -22;
+    uint32_t max_blocks = DMA_BULK_MAX / ss;
+    if (max_blocks == 0U) return -22;
+    uint64_t reqStart = offset;
+    uint64_t reqEnd = offset + (uint64_t)len;
+    if (reqEnd < reqStart) return -22;
+    uint64_t aStart = reqStart - (reqStart % (uint64_t)ss);
+    uint64_t aEnd = ((reqEnd + (uint64_t)ss - 1ULL) / (uint64_t)ss) * (uint64_t)ss;
+    if (aEnd < reqEnd || aEnd > dev->capacity_bytes + (uint64_t)ss) return -22;
+    if (aEnd > dev->capacity_bytes) aEnd = ((dev->capacity_bytes + ss - 1ULL) / ss) * ss;
+    uint64_t cur = aStart;
+    while (cur < aEnd) {
+        uint64_t blocks = (aEnd - cur) / (uint64_t)ss;
+        if (blocks > (uint64_t)max_blocks) blocks = max_blocks;
         if (blocks == 0U) return -5;
-        int data_in = (op == USB_BLK_OP_WRITE) ? 0 : 1;
-        uint8_t csw = 0xffU;
-        int rc = 0;
-        if (lba64 <= 0xffffffffULL && blocks <= 0xffffU) {
-            uint8_t cdb[10];
-            memset(cdb, 0, sizeof(cdb));
-            uint32_t lba = (uint32_t)lba64;
-            cdb[0] = (op == USB_BLK_OP_WRITE) ? 0x2aU : 0x28U;
-            cdb[2] = (uint8_t)((lba >> 24) & 0xffU);
-            cdb[3] = (uint8_t)((lba >> 16) & 0xffU);
-            cdb[4] = (uint8_t)((lba >> 8) & 0xffU);
-            cdb[5] = (uint8_t)(lba & 0xffU);
-            cdb[7] = (uint8_t)((blocks >> 8) & 0xffU);
-            cdb[8] = (uint8_t)(blocks & 0xffU);
-            rc = bot_scsi_cmd(xc, dev, g_scsi_tag++, cdb, 10U, step, data_in, shm_data + done, &csw);
+        uint64_t chunkStart = cur;
+        uint64_t chunkEnd = cur + blocks * (uint64_t)ss;
+        uint64_t lba = cur / (uint64_t)ss;
+        int full = (chunkStart >= reqStart && chunkEnd <= reqEnd);
+        if (op == BLK3_OP_READ) {
+            if (msc_do_blocks(xc, dev, BLK3_OP_READ, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
+            uint64_t cs = (reqStart > chunkStart) ? reqStart : chunkStart;
+            uint64_t ce = (reqEnd < chunkEnd) ? reqEnd : chunkEnd;
+            if (ce > cs) {
+                memcpy(shm_data + (size_t)(cs - reqStart), g_bounce + (size_t)(cs - chunkStart), (size_t)(ce - cs));
+            }
+        } else if (full) {
+            uint8_t *wptr = shm_data + (size_t)(chunkStart - reqStart);
+            if (msc_do_blocks(xc, dev, BLK3_OP_WRITE, lba, (uint32_t)blocks, wptr) != 0) return -5;
         } else {
-            uint8_t cdb[16];
-            memset(cdb, 0, sizeof(cdb));
-            cdb[0] = (op == USB_BLK_OP_WRITE) ? 0x8aU : 0x88U; /* WRITE(16)/READ(16) */
-            for (int b = 0; b < 8; b++) cdb[2 + b] = (uint8_t)((lba64 >> (56 - b * 8)) & 0xffU);
-            for (int b = 0; b < 4; b++) cdb[10 + b] = (uint8_t)(((uint64_t)blocks >> (24 - b * 8)) & 0xffU);
-            rc = bot_scsi_cmd(xc, dev, g_scsi_tag++, cdb, 16U, step, data_in, shm_data + done, &csw);
+            if (msc_do_blocks(xc, dev, BLK3_OP_READ, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
+            uint64_t cs = (reqStart > chunkStart) ? reqStart : chunkStart;
+            uint64_t ce = (reqEnd < chunkEnd) ? reqEnd : chunkEnd;
+            if (ce > cs) {
+                memcpy(g_bounce + (size_t)(cs - chunkStart), shm_data + (size_t)(cs - reqStart), (size_t)(ce - cs));
+            }
+            if (msc_do_blocks(xc, dev, BLK3_OP_WRITE, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
         }
-        if (rc != 0 || csw != 0U) return -5;
-        done += step;
+        cur = chunkEnd;
     }
     return 0;
 }
 
 static int msc_flush(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
-    if (dev->sector_size == 0U) return -22;
+    if (dev->sector_size == 0U || dev->io_failed || xc->fatal) return -22;
     uint8_t cdb[10];
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x35U; /* SYNCHRONIZE CACHE(10) */
@@ -1279,8 +1526,8 @@ static uint8_t hid_usage_to_ascii(uint8_t code, int shift) {
 }
 
 static void hid_process_report(const uint8_t *report, int len) {
-    if (len < 2) return;
-    int n = len < 8 ? len : 8;
+    if (len < 8) return; /* short report cannot prove key releases */
+    int n = 8;
     /* ErrorRollOver / POSTFail / ErrorUndefined make the whole report invalid;
      * do not replace the last valid key state (avoids duplicate keypresses
      * when a held key reappears after rollover). */
@@ -1312,8 +1559,10 @@ static void hid_process_report(const uint8_t *report, int len) {
 static void hid_poll_and_inject(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     if (dev->hid_ep_configured) return;
     uint8_t report[8];
+    uint32_t actual = 0U;
     memset(report, 0, sizeof(report));
-    if (usb_control_xfer(xc, dev, 0xa1U, 0x01U, 0x0100U, dev->hid_iface, 8U, report) != 0) return;
+    if (usb_control_xfer_ex(xc, dev, 0xa1U, 0x01U, 0x0100U, dev->hid_iface, 8U, report, &actual) != 0) return;
+    if (actual != 8U) return;
     hid_process_report(report, 8);
 }
 
@@ -1324,17 +1573,18 @@ static int hid_dispatch_event(struct xhci_ctrl *xc, const struct xhci_trb *ev) {
     uint8_t ev_slot = (uint8_t)((ev->control >> 24) & 0xffU);
     uint8_t ev_ep   = (uint8_t)((ev->control >> 16) & 0x1fU);
     if (ev_slot != g_hid->slot_id || ev_ep != g_hid->hid_ep_dci) return 0;
+    if (g_hid->hid_trb_iova != 0ULL && ev->param != g_hid->hid_trb_iova) return 0;
     uint32_t cc = (ev->status >> 24) & 0xffU;
     uint32_t resid = ev->status & 0x00ffffffU;
     if (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) {
         uint32_t actual = resid <= 8U ? (8U - resid) : 0U;
         uint8_t report[8];
         memset(report, 0, sizeof(report));
-        if (actual > 0U) {
+        if (actual == 8U) {
             memcpy(report, (const void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_HID_BUF), actual);
-            hid_process_report(report, (int)actual);
+            hid_process_report(report, 8);
         }
-        ring_push_trb(&g_hid->hid_ring, xc->info.dma_iova + DMA_OFF_HID_BUF, 8U,
+        g_hid->hid_trb_iova = ring_push_trb(&g_hid->hid_ring, xc->info.dma_iova + DMA_OFF_HID_BUF, 8U,
                       (TRB_TYPE_NORMAL << 10) | (1U << 5) | (1U << 2));
         ring_doorbell(xc, g_hid->slot_id, g_hid->hid_ep_dci);
     } else {
@@ -1396,7 +1646,7 @@ static int read_hub_descriptor(struct xhci_ctrl *xc, struct usb_dev_info *hub,
         pwr_good = hd[5];
         /* USB 2 hub descriptor: DeviceRemovable and PortPwrCtrlMask are
          * bitmaps (one bit per port), not one byte per port. */
-        uint16_t len = (uint16_t)(7U + 2U * ((ports + 7U) / 8U));
+        uint16_t len = (uint16_t)(7U + 2U * (((uint16_t)ports + 8U) / 8U));
         if (len > sizeof(hd)) len = (uint16_t)sizeof(hd);
         memset(hd, 0, sizeof(hd));
         if (usb_control_xfer(xc, hub, 0xA0U, 0x06U, 0x2900U, 0U, len, hd) != 0) return -1;
@@ -1414,22 +1664,26 @@ static int read_hub_descriptor(struct xhci_ctrl *xc, struct usb_dev_info *hub,
 static int hub_wait_connected(struct xhci_ctrl *xc, struct usb_dev_info *hub, uint8_t p,
                               uint64_t timeout_ms, uint16_t *st_out, uint16_t *chg_out) {
     uint16_t st = 0, chg = 0;
-    if (hub_port_status(xc, hub, p, &st, &chg) != 0) return -1;
-    if ((st & 0x0001U) == 0U) return -1; /* empty port: no need to wait */
     uint64_t deadline = mono_ms() + timeout_ms;
-    for (;;) {
-        /* Debounce: require the connection bit to remain stable. */
-        sleep_us(20000);
+    if (hub_port_status(xc, hub, p, &st, &chg) != 0) return -1;
+    if ((st & 0x0001U) == 0U) {
+        sleep_us(100000); /* debounce before declaring an empty port */
         if (hub_port_status(xc, hub, p, &st, &chg) != 0) return -1;
-        if ((st & 0x0001U) != 0U) {
+        if ((st & 0x0001U) == 0U) return -1;
+    }
+    uint64_t stableSince = mono_ms();
+    for (;;) {
+        if (hub_port_status(xc, hub, p, &st, &chg) != 0) return -1;
+        if ((st & 0x0001U) == 0U) {
+            stableSince = 0;
+        } else if (stableSince == 0) {
+            stableSince = mono_ms();
+        } else if (mono_ms() - stableSince >= 100ULL) {
             *st_out = st; *chg_out = chg;
             return 0;
         }
         if (mono_ms() >= deadline) return -1;
-        /* Connection may re-appear during debounce; poll briefly. */
-        sleep_us(5000);
-        if (hub_port_status(xc, hub, p, &st, &chg) != 0) return -1;
-        if ((st & 0x0001U) == 0U && mono_ms() >= deadline) return -1;
+        sleep_us(10000);
     }
 }
 
@@ -1441,10 +1695,10 @@ static int hub_reset_port(struct xhci_ctrl *xc, struct usb_dev_info *hub, uint8_
         uint16_t st = 0, chg = 0;
         if (hub_port_status(xc, hub, p, &st, &chg) != 0) return -1;
         uint32_t enabled = (st & 0x0001U) != 0U && (st & 0x0002U) != 0U && (st & 0x0010U) == 0U;
-        if (enabled) {
-            /* Reset completed and port enabled: clear C_PORT_RESET only now. */
-            (void)hub_clear_feature(xc, hub, 20U, p);
-            sleep_us(2000);
+        uint32_t resetChange = (chg & 0x0010U) != 0U;
+        if (enabled && resetChange) {
+            if (hub_clear_feature(xc, hub, 20U, p) != 0) return -1; /* C_PORT_RESET */
+            sleep_us(10000);
             if (hub_port_status(xc, hub, p, &st, &chg) != 0) return -1;
             if ((st & 0x0001U) != 0U && (st & 0x0002U) != 0U) {
                 *st_out = st;
@@ -1457,42 +1711,75 @@ static int hub_reset_port(struct xhci_ctrl *xc, struct usb_dev_info *hub, uint8_
     }
 }
 
-static void adopt_child_device(
-    struct xhci_ctrl *xc,
-    struct usb_dev_info *dev,
-    struct usb_dev_info *kbd_out, int *has_kbd, int want_kbd,
-    struct usb_dev_info *msc_out, int *has_msc, int want_msc
-) {
+static struct usb_dev_info *store_adopted(struct usb_dev_info *dev) {
+    if (g_dev_pool_n >= MAX_OWNED_DEVS) return NULL;
+    g_dev_pool[g_dev_pool_n] = *dev;
+    return &g_dev_pool[g_dev_pool_n++];
+}
+
+static void adopt_child_device(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     int keep = dev->is_hub ? 1 : 0;
-    if (dev->has_msc && !g_has_boot_id && (*has_msc || g_has_msc)) {
-        g_ambiguous_msc = 1;
-    }
-    if (dev->has_hid_kbd && want_kbd && !*has_kbd) {
+    int kbd_ok = 0, msc_ok = 0;
+    if (dev->has_hid_kbd && !g_has_kbd) {
         if (hid_kbd_init(xc, dev) == 0) {
-            *kbd_out = *dev;
-            g_hid = kbd_out;
-            *has_kbd = 1;
-            keep = 1;
-            printf("[xhci_drv] HID keyboard slot=%u rootport=%u route=0x%x irq_ep=%u\n",
-                   dev->slot_id, dev->root_port, dev->route, dev->hid_ep_configured);
+            kbd_ok = 1;
         } else {
             printf("[xhci_drv] WARN: HID init failed slot=%u\n", dev->slot_id);
         }
     }
-    if (dev->has_msc && want_msc && !*has_msc) {
+    if (dev->has_msc) {
         if (msc_init(xc, dev) == 0) {
-            if (msc_matches_boot_id(xc, dev)) {
-                *msc_out = *dev;
-                *has_msc = 1;
-                keep = 1;
-                printf("[xhci_drv] BOT mass storage slot=%u rootport=%u route=0x%x sectors=%u bytes=%llu\n",
-                       dev->slot_id, dev->root_port, dev->route, dev->sector_size,
-                       (unsigned long long)dev->capacity_bytes);
+            if (g_has_boot_id) {
+                int match = msc_match_boot_identity(xc, dev);
+                if (match == 1) {
+                    g_msc_match_count++;
+                    if (g_msc_match_count == 1) {
+                        msc_ok = 1;
+                        printf("[xhci_drv] BOT mass storage slot=%u rootport=%u route=0x%x sectors=%u bytes=%llu part=%llu\n",
+                               dev->slot_id, dev->root_port, dev->route, dev->sector_size,
+                               (unsigned long long)dev->capacity_bytes, (unsigned long long)dev->part_lba);
+                    } else {
+                        g_duplicate_msc = 1;
+                        printf("[xhci_drv] WARN: duplicate USB boot identity slot=%u\n", dev->slot_id);
+                    }
+                } else if (match < 0) {
+                    printf("[xhci_drv] WARN: ignoring USB disk slot=%u: invalid/ambiguous GPT identity\n", dev->slot_id);
+                } else {
+                    printf("[xhci_drv] WARN: ignoring USB disk slot=%u: boot identity mismatch\n", dev->slot_id);
+                }
             } else {
-                printf("[xhci_drv] WARN: ignoring USB disk slot=%u: boot identity mismatch\n", dev->slot_id);
+                if (g_has_msc || msc_ok) {
+                    g_ambiguous_msc = 1;
+                } else {
+                    msc_ok = 1;
+                    printf("[xhci_drv] BOT mass storage slot=%u rootport=%u route=0x%x sectors=%u bytes=%llu\n",
+                           dev->slot_id, dev->root_port, dev->route, dev->sector_size,
+                           (unsigned long long)dev->capacity_bytes);
+                }
             }
         } else {
             printf("[xhci_drv] WARN: BOT MSC init failed slot=%u\n", dev->slot_id);
+        }
+    }
+    if (kbd_ok || msc_ok) {
+        struct usb_dev_info *canon = store_adopted(dev);
+        if (canon == NULL) {
+            printf("[xhci_drv] WARN: device table full; dropping slot=%u\n", dev->slot_id);
+            release_device_slot(xc, dev);
+            return;
+        }
+        if (kbd_ok) {
+            g_kbd = canon;
+            g_hid = canon;
+            g_has_kbd = 1;
+            keep = 1;
+            printf("[xhci_drv] HID keyboard slot=%u rootport=%u route=0x%x irq_ep=%u\n",
+                   canon->slot_id, canon->root_port, canon->route, canon->hid_ep_configured);
+        }
+        if (msc_ok) {
+            g_msc = canon;
+            g_has_msc = 1;
+            keep = 1;
         }
     }
     if (!keep) {
@@ -1500,11 +1787,7 @@ static void adopt_child_device(
     }
 }
 
-static int enumerate_hub_children(
-    struct xhci_ctrl *xc, struct usb_dev_info *hub,
-    struct usb_dev_info *kbd_out, int *has_kbd, int want_kbd,
-    struct usb_dev_info *msc_out, int *has_msc, int want_msc
-) {
+static int enumerate_hub_children(struct xhci_ctrl *xc, struct usb_dev_info *hub) {
     if (hub->tier > 4U) {
         printf("[xhci_drv] WARN: hub slot=%u at route-depth limit tier=%u\n", hub->slot_id, hub->tier);
         return -1;
@@ -1517,18 +1800,21 @@ static int enumerate_hub_children(
     hub->is_hub = 1U;
     hub->hub_ports = ports;
     hub->hub_ss = is_ss;
-    /* Only a high-speed hub owns a TT; full/low-speed hubs behind one keep the
-     * inherited upstream TT think time. */
     if (hub->speed == 3U) hub->tt_think = desc_tt;
     if (update_slot_context(xc, hub) != 0) {
         printf("[xhci_drv] WARN: hub slot context update failed slot=%u\n", hub->slot_id);
+        return -1;
     }
     if (hub->speed >= 4U) {
-        /* USB3 hubs require SET_HUB_DEPTH before downstream enumeration. */
-        (void)usb_control_xfer(xc, hub, 0x20U, 0x0CU, (uint16_t)hub->tier, 0U, 0U, NULL);
+        if (usb_control_xfer(xc, hub, 0x20U, 0x0CU, (uint16_t)hub->tier, 0U, 0U, NULL) != 0) {
+            printf("[xhci_drv] WARN: SET_HUB_DEPTH failed slot=%u\n", hub->slot_id);
+            return -1;
+        }
     }
+    uint8_t pwr_fail[MAX_HUB_PORTS + 1];
+    memset(pwr_fail, 0, sizeof(pwr_fail));
     for (uint8_t p = 1U; p <= ports; p++) {
-        if (hub_set_feature(xc, hub, 8U, p) != 0) continue; /* PORT_POWER */
+        if (hub_set_feature(xc, hub, 8U, p) != 0) pwr_fail[p] = 1U; /* PORT_POWER */
     }
     uint64_t pwr_ms = (uint64_t)pwr_good * 2ULL;
     if (pwr_ms < 20ULL) pwr_ms = 20ULL;
@@ -1536,9 +1822,13 @@ static int enumerate_hub_children(
     sleep_us((long)pwr_ms * 1000L);
 
     for (uint8_t p = 1U; p <= ports; p++) {
+        if (pwr_fail[p]) continue;
         uint16_t st = 0, chg = 0;
         if (hub_wait_connected(xc, hub, p, 1000ULL, &st, &chg) != 0) continue;
-        (void)hub_clear_feature(xc, hub, 16U, p); /* C_PORT_CONNECTION */
+        if (hub_clear_feature(xc, hub, 16U, p) != 0) { /* C_PORT_CONNECTION */
+            printf("[xhci_drv] WARN: hub slot=%u port=%u clear connection failed\n", hub->slot_id, p);
+            continue;
+        }
         if (hub_reset_port(xc, hub, p, &st) != 0) {
             printf("[xhci_drv] WARN: hub slot=%u port=%u reset timeout\n", hub->slot_id, p);
             continue;
@@ -1555,24 +1845,20 @@ static int enumerate_hub_children(
         }
         uint8_t child_tier = (uint8_t)(hub->tier + 1U);
         if (child_tier > 5U) continue;
-        uint8_t tt_slot = 0U, tt_port = 0U, child_tt_think = 0U;
+        uint8_t tt_slot = 0U, tt_port = 0U;
         if (child_speed < 3U) {
             if (hub->speed == 3U) {
                 tt_slot = hub->slot_id;
                 tt_port = p;
-                child_tt_think = hub->tt_think;
             } else if (hub->tt_hub_slot != 0U) {
-                /* A full/low-speed hub behind a high-speed hub inherits the
-                 * nearest upstream TT for all of its children. */
                 tt_slot = hub->tt_hub_slot;
                 tt_port = hub->tt_port;
-                child_tt_think = hub->tt_think;
             }
         }
         uint32_t route = make_child_route(hub, p);
         struct usb_dev_info child;
         if (address_usb_device(xc, child_speed, hub->root_port, hub->slot_id, p,
-                               child_tier, route, tt_slot, tt_port, child_tt_think, &child) != 0 ||
+                               child_tier, route, tt_slot, tt_port, 0U, &child) != 0 ||
             child.slot_id == 0U) {
             release_device_slot(xc, &child);
             printf("[xhci_drv] WARN: hub slot=%u port=%u enum failed speed=%u route=0x%x\n",
@@ -1582,11 +1868,10 @@ static int enumerate_hub_children(
         printf("[xhci_drv] hub slot=%u port=%u -> slot=%u speed=%u route=0x%x hub=%d kbd=%d msc=%d\n",
                hub->slot_id, p, child.slot_id, child.speed, child.route,
                child.is_hub, child.has_hid_kbd, child.has_msc);
-        adopt_child_device(xc, &child, kbd_out, has_kbd, want_kbd, msc_out, has_msc, want_msc);
+        adopt_child_device(xc, &child);
         if (child.is_hub && child.slot_id != 0U) {
             if (child.tier < 5U) {
-                if (enumerate_hub_children(xc, &child, kbd_out, has_kbd, want_kbd,
-                                           msc_out, has_msc, want_msc) != 0) {
+                if (enumerate_hub_children(xc, &child) != 0) {
                     printf("[xhci_drv] WARN: nested hub enumerate failed slot=%u\n", child.slot_id);
                     release_device_slot(xc, &child);
                 }
@@ -1595,16 +1880,14 @@ static int enumerate_hub_children(
                 release_device_slot(xc, &child);
             }
         }
+        if (xc->fatal) break;
     }
-    return 0;
+    return xc->fatal ? -1 : 0;
 }
 
-static void scan_controller_devices(
-    struct xhci_ctrl *xc,
-    struct usb_dev_info *kbd_out, int *has_kbd, int want_kbd,
-    struct usb_dev_info *msc_out, int *has_msc, int want_msc
-) {
+static void scan_controller_devices(struct xhci_ctrl *xc) {
     for (uint8_t p = 1U; p <= xc->max_ports; p++) {
+        if (xc->fatal) break;
         uint32_t portsc_reg = XHCI_OP_PORTSC(p);
         uint32_t portsc = mmio_r32(xc->op_base + portsc_reg);
         if ((portsc & XHCI_PORTSC_CCS) == 0U) continue;
@@ -1632,10 +1915,9 @@ static void scan_controller_devices(
         }
         printf("[xhci_drv] root port %u -> slot=%u speed=%u hub=%d kbd=%d msc=%d\n",
                p, dev.slot_id, dev.speed, dev.is_hub, dev.has_hid_kbd, dev.has_msc);
-        adopt_child_device(xc, &dev, kbd_out, has_kbd, want_kbd, msc_out, has_msc, want_msc);
+        adopt_child_device(xc, &dev);
         if (dev.is_hub && dev.slot_id != 0U) {
-            if (enumerate_hub_children(xc, &dev, kbd_out, has_kbd, want_kbd,
-                                       msc_out, has_msc, want_msc) != 0) {
+            if (enumerate_hub_children(xc, &dev) != 0) {
                 printf("[xhci_drv] WARN: hub enumerate failed slot=%u\n", dev.slot_id);
                 release_device_slot(xc, &dev);
             }
@@ -1644,39 +1926,58 @@ static void scan_controller_devices(
 }
 
 static void reset_device_globals(void) {
-    memset(&g_kbd, 0, sizeof(g_kbd));
-    memset(&g_msc, 0, sizeof(g_msc));
+    g_dev_pool_n = 0;
+    memset(g_dev_pool, 0, sizeof(g_dev_pool));
+    g_kbd = NULL;
+    g_msc = NULL;
+    g_hid = NULL;
     memset(g_prev_report, 0, sizeof(g_prev_report));
     g_has_kbd = 0;
     g_has_msc = 0;
     g_ambiguous_msc = 0;
+    g_duplicate_msc = 0;
+    g_msc_match_count = 0;
 }
 
-static void release_controller(struct xhci_ctrl *xc) {
-    if (xc->info.handle == 0U) return;
+static int release_controller(struct xhci_ctrl *xc) {
+    if (xc->info.handle == 0U) return 1;
+    int ok = 1;
     if (xc->op_base != 0ULL) {
         mmio_w32(xc->op_base + XHCI_OP_USBCMD, 0U);
-        for (int i = 0; i < 100000; i++) {
-            if ((mmio_r32(xc->op_base + XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0) break;
+        int halted = 0;
+        for (int i = 0; i < 500000; i++) {
+            if ((mmio_r32(xc->op_base + XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0) { halted = 1; break; }
             __builtin_ia32_pause();
+        }
+        if (!halted) {
+            printf("[xhci_drv] WARN: controller halt timeout handle=0x%x\n", xc->info.handle);
+            ok = 0;
         }
     }
     struct VfioFaultInfo fi;
     memset(&fi, 0, sizeof(fi));
-    (void)syscall(SYS_LEXELL_VFIO_RELEASE, (long)xc->info.handle, (long)&fi);
+    if (syscall(SYS_LEXELL_VFIO_RELEASE, (long)xc->info.handle, (long)&fi) != 0 || fi.fault_count != 0) {
+        printf("[xhci_drv] WARN: VFIO release failed handle=0x%x faults=%llu\n",
+               xc->info.handle, (unsigned long long)fi.fault_count);
+        ok = 0;
+    }
     xc->info.handle = 0U;
+    return ok;
 }
 
 static int init_controller(
-    struct xhci_ctrl *xc, uint32_t bdf, uint16_t sid, long ring_va,
-    struct usb_dev_info *kbd_out, int *has_kbd, int want_kbd,
-    struct usb_dev_info *msc_out, int *has_msc, int want_msc
+    struct xhci_ctrl *xc, uint32_t bdf, uint16_t sid, long ring_va
 ) {
     memset(xc, 0, sizeof(*xc));
     long claim_rc = syscall(SYS_LEXELL_VFIO_CLAIM, (long)bdf, (long)&xc->info, 0L);
-    if (claim_rc < 0 || xc->info.bdf != sid || xc->info.class_code != 0x0c0330U || xc->info.has_msix != 1) {
-        printf("[xhci_drv] WARN: claim failed bdf=%04x rc=%ld errno=%d info.bdf=%04x cls=%x msix=%u\n",
-               sid, claim_rc, errno, xc->info.bdf, xc->info.class_code, xc->info.has_msix);
+    if (claim_rc < 0) {
+        printf("[xhci_drv] WARN: claim failed bdf=%04x rc=%ld errno=%d\n", sid, claim_rc, errno);
+        return -1;
+    }
+    if (xc->info.bdf != sid || xc->info.class_code != 0x0c0330U || xc->info.has_msix != 1) {
+        printf("[xhci_drv] WARN: claim metadata mismatch bdf=%04x info.bdf=%04x cls=%x msix=%u\n",
+               sid, xc->info.bdf, xc->info.class_code, xc->info.has_msix);
+        (void)release_controller(xc);
         return -1;
     }
     xc->ring_ctrl = (struct RingCtrlPage *)(uintptr_t)ring_va;
@@ -1684,16 +1985,21 @@ static int init_controller(
     long bind_rc = syscall(SYS_LEXELL_VFIO_BIND_IRQ, (long)xc->info.handle, 0L, (long)XHCI_IRQ_COOKIE);
     if (bind_rc != 0) {
         printf("[xhci_drv] WARN: bind irq failed bdf=%04x rc=%ld errno=%d\n", sid, bind_rc, errno);
-        release_controller(xc);
+        (void)release_controller(xc);
         return -1;
     }
     if (xhci_hw_init(xc) != 0) {
         printf("[xhci_drv] WARN: hw init failed bdf=%04x handle=0x%x\n", sid, xc->info.handle);
-        release_controller(xc);
+        (void)release_controller(xc);
         return -1;
     }
     printf("[xhci_drv] controller %04x handle=0x%x ready\n", sid, xc->info.handle);
-    scan_controller_devices(xc, kbd_out, has_kbd, want_kbd, msc_out, has_msc, want_msc);
+    scan_controller_devices(xc);
+    if (xc->fatal) {
+        printf("[xhci_drv] WARN: controller %04x entered fatal state during enumeration\n", sid);
+        (void)release_controller(xc);
+        return -1;
+    }
     return 0;
 }
 
@@ -1704,38 +2010,83 @@ static int hex_nibble(char c) {
     return -1;
 }
 
+// /etc/usb_root_id format:
+//   part=<1-based GPT entry index>
+//   guid=<32 hex digits of the on-disk partition unique GUID>
+// Returns 1 valid, 0 absent, -1 malformed.
 static int read_boot_identity(const char *path) {
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[64];
+    if (fd < 0) return (errno == ENOENT) ? 0 : -1;
+    char buf[256];
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
-    if (n <= 0) return 0;
+    if (n <= 0) return -1;
     buf[n] = '\0';
-    int pos = 0;
-    for (int i = 0; i < 16; i++) {
-        int hi = -1, lo = -1;
-        while (pos < (int)n && (buf[pos] == ' ' || buf[pos] == '\n' || buf[pos] == '\r' || buf[pos] == '\t')) pos++;
-        if (pos >= (int)n) return 0;
-        hi = hex_nibble(buf[pos++]);
-        if (pos >= (int)n) return 0;
-        lo = hex_nibble(buf[pos++]);
-        if (hi < 0 || lo < 0) return 0;
-        g_boot_id[i] = (uint8_t)((hi << 4) | lo);
+    int gotPart = 0, gotGuid = 0, part = 0;
+    char *p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        if (strncmp(p, "part=", 5) == 0) {
+            p += 5;
+            if (*p < '0' || *p > '9') return -1;
+            part = 0;
+            int digits = 0;
+            while (*p >= '0' && *p <= '9') {
+                part = part * 10 + (*p - '0');
+                if (++digits > 4) return -1;
+                p++;
+            }
+            if (part < 1 || part > 128) return -1;
+            gotPart = 1;
+        } else if (strncmp(p, "guid=", 5) == 0) {
+            p += 5;
+            for (int i = 0; i < 16; i++) {
+                int hi = hex_nibble(p[0]);
+                int lo = hex_nibble(p[1]);
+                if (hi < 0 || lo < 0) return -1;
+                g_boot_id[i] = (uint8_t)((hi << 4) | lo);
+                p += 2;
+            }
+            if (*p != '\0' && *p != '\r' && *p != '\n' && *p != ' ' && *p != '\t') return -1;
+            gotGuid = 1;
+        } else {
+            return -1;
+        }
+        while (*p && *p != '\n') p++;
     }
+    if (!gotPart || !gotGuid) return -1;
+    g_boot_part = part;
     g_has_boot_id = 1;
     return 1;
 }
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    int ready_wr_fd = (argc >= 2) ? atoi(argv[1]) : -1;
-    int stop_rd_fd  = (argc >= 3) ? atoi(argv[2]) : -1;
+    int ready_wr_fd = -1, stop_rd_fd = -1, numArgs = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--require-boot-id") == 0) {
+            g_require_boot_id = 1;
+        } else if (argv[i][0] >= '0' && argv[i][0] <= '9' && numArgs < 2) {
+            if (numArgs == 0) ready_wr_fd = atoi(argv[i]);
+            else stop_rd_fd = atoi(argv[i]);
+            numArgs++;
+        }
+    }
     g_stop_rd_fd = stop_rd_fd;
     if (stop_rd_fd >= 0) {
         (void)fcntl(stop_rd_fd, F_SETFL, fcntl(stop_rd_fd, F_GETFL, 0) | O_NONBLOCK);
     }
-    (void)read_boot_identity("/etc/usb_root_id");
+    int idres = read_boot_identity("/etc/usb_root_id");
+    if (g_require_boot_id) {
+        if (idres != 1) {
+            printf("[xhci_drv] FAIL: missing or malformed boot identity (/etc/usb_root_id)\n");
+            return 1;
+        }
+    } else if (idres < 0) {
+        printf("[xhci_drv] FAIL: malformed boot identity (/etc/usb_root_id)\n");
+        return 1;
+    }
 
     long ring_va = syscall(SYS_LEXELL_SETUP_RINGS);
     if (ring_va < 0) {
@@ -1745,52 +2096,52 @@ int main(int argc, char **argv) {
     uint32_t bdfs[16];
     uint16_t sids[16];
     int n_ctrl = collect_free_xhci(bdfs, sids, 16);
+    if (n_ctrl == -2) {
+        printf("[xhci_drv] FAIL: /proc/pci listing exceeded controller cap\n");
+        return 1;
+    }
     if (n_ctrl <= 0) {
         printf("[xhci_drv] FAIL: no free xHCI in /proc/pci\n");
         return 1;
     }
 
-    struct xhci_ctrl ctrls[4];
+    struct xhci_ctrl ctrls[16];
     int kept = 0;
     g_ctrls = ctrls;
     g_ctrl_count = 0;
     reset_device_globals();
-    for (int i = 0; i < n_ctrl && kept < 4; i++) {
-        int want_kbd = g_has_kbd ? 0 : 1;
-        int want_msc = g_has_msc ? 0 : 1;
-        struct usb_dev_info kbd_c, msc_c;
-        memset(&kbd_c, 0, sizeof(kbd_c));
-        memset(&msc_c, 0, sizeof(msc_c));
-        int has_k = 0, has_m = 0;
+    for (int i = 0; i < n_ctrl && kept < 16; i++) {
+        int before_kbd = (g_kbd != NULL);
+        int before_msc = (g_msc != NULL);
         struct xhci_ctrl *slot = &ctrls[kept];
         g_ctrl_count = kept + 1;
-        if (init_controller(slot, bdfs[i], sids[i], ring_va,
-                            &kbd_c, &has_k, want_kbd, &msc_c, &has_m, want_msc) != 0) {
+        if (init_controller(slot, bdfs[i], sids[i], ring_va) != 0) {
             printf("[xhci_drv] WARN: controller %02x:%02x.%x init failed\n",
                    (bdfs[i] >> 16) & 0xff, (bdfs[i] >> 8) & 0xff, bdfs[i] & 0xff);
             g_ctrl_count = kept;
             continue;
         }
-        int gained = ((want_kbd && has_k) || (want_msc && has_m));
+        int gained = ((!before_kbd && g_kbd != NULL) || (!before_msc && g_msc != NULL));
         if (!gained) {
-            release_controller(slot);
+            if (!release_controller(slot)) {
+                printf("[xhci_drv] WARN: rejected controller release incomplete\n");
+            }
             g_ctrl_count = kept;
             continue;
         }
-        if (want_kbd && has_k) {
-            g_kbd = kbd_c;
-            g_hid = &g_kbd;
-            g_has_kbd = 1;
-        }
-        if (want_msc && has_m) {
-            g_msc = msc_c;
-            g_has_msc = 1;
-        }
         kept++;
-        if (g_has_kbd && g_has_msc && (g_has_boot_id || i + 1 >= n_ctrl)) break;
+    }
+    g_ctrl_count = kept;
+    if (g_duplicate_msc) {
+        printf("[xhci_drv] FAIL: duplicate USB boot identity on multiple disks\n");
+        return 1;
     }
     if (g_ambiguous_msc) {
         printf("[xhci_drv] FAIL: ambiguous USB disks without boot identity (/etc/usb_root_id)\n");
+        return 1;
+    }
+    if (g_require_boot_id && !g_has_msc) {
+        printf("[xhci_drv] FAIL: required boot storage not found (kbd=%d msc=%d)\n", g_has_kbd, g_has_msc);
         return 1;
     }
     if (!g_has_kbd && !g_has_msc) {
@@ -1799,23 +2150,23 @@ int main(int argc, char **argv) {
     }
 
     void *blk_shm = NULL;
-    struct UsbBlkShmHdr *blk_hdr = NULL;
+    struct Blk3ShmHdr *blk_hdr = NULL;
     if (g_has_msc) {
-        blk_shm = mmap(NULL, (size_t)USB_BLK_SHM_PAGES * 4096U, PROT_READ | PROT_WRITE,
+        blk_shm = mmap(NULL, (size_t)BLK3_SHM_PAGES * 4096U, PROT_READ | PROT_WRITE,
                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (blk_shm == MAP_FAILED) {
             printf("[xhci_drv] FAIL: block shm mmap errno=%d\n", errno);
             return 1;
         }
-        memset(blk_shm, 0, (size_t)USB_BLK_SHM_PAGES * 4096U);
-        blk_hdr = (struct UsbBlkShmHdr *)blk_shm;
-        blk_hdr->magic = USB_BLK_SHM_MAGIC;
-        blk_hdr->version = USB_BLK_SHM_VERSION;
-        blk_hdr->op = USB_BLK_OP_NONE;
-        blk_hdr->sectorSize = g_msc.sector_size;
-        blk_hdr->capacityBytes = g_msc.capacity_bytes;
-        if (syscall(SYS_LEXELL_USB_BLK_ATTACH, (long)blk_shm, 0L) != 0) {
-            printf("[xhci_drv] FAIL: USB_BLK_ATTACH errno=%d\n", errno);
+        memset(blk_shm, 0, (size_t)BLK3_SHM_PAGES * 4096U);
+        blk_hdr = (struct Blk3ShmHdr *)blk_shm;
+        blk_hdr->magic = BLK3_SHM_MAGIC;
+        blk_hdr->version = BLK3_SHM_VERSION;
+        blk_hdr->op = BLK3_OP_NONE;
+        blk_hdr->sectorSize = g_msc->sector_size;
+        blk_hdr->capacityBytes = g_msc->capacity_bytes;
+        if (syscall(SYS_LEXELL_BLK3_ATTACH, (long)blk_shm, 0L) != 0) {
+            printf("[xhci_drv] FAIL: BLK3_ATTACH errno=%d\n", errno);
             blk_shm = NULL;
             return 1;
         }
@@ -1833,9 +2184,13 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
     next_kbd_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
     int stop_now = 0;
+    int storage_failed = 0;
     while (!stop_now) {
         int did_work = 0;
         if (stop_requested()) { stop_now = 1; break; }
+        for (int ci = 0; ci < g_ctrl_count; ci++) {
+            if (g_ctrls[ci].ring_ctrl != NULL) drain_lexring_cqs(&g_ctrls[ci]);
+        }
         poll_hid_events_other(NULL);
         if (blk_hdr != NULL) {
             uint32_t seq = __atomic_load_n(&blk_hdr->reqSeq, __ATOMIC_ACQUIRE);
@@ -1844,25 +2199,33 @@ int main(int argc, char **argv) {
                 uint64_t off = blk_hdr->offset;
                 uint32_t len = blk_hdr->length;
                 int32_t status = 0;
-                if (op == USB_BLK_OP_READ || op == USB_BLK_OP_WRITE) {
-                    status = msc_rw(g_msc.ctrl, &g_msc, op, off, len, (uint8_t *)blk_shm + 4096U);
-                } else if (op == USB_BLK_OP_FLUSH) {
-                    status = msc_flush(g_msc.ctrl, &g_msc);
-                } else if (op != USB_BLK_OP_NONE) {
+                if (g_msc->io_failed) status = -5;
+                else if (op == BLK3_OP_READ || op == BLK3_OP_WRITE) {
+                    status = msc_rw(g_msc->ctrl, g_msc, op, off, len, (uint8_t *)blk_shm + 4096U);
+                } else if (op == BLK3_OP_FLUSH) {
+                    status = msc_flush(g_msc->ctrl, g_msc);
+                } else if (op != BLK3_OP_NONE) {
                     status = -22;
                 }
                 blk_hdr->status = status;
                 last_req = seq;
                 __atomic_store_n(&blk_hdr->respSeq, seq, __ATOMIC_RELEASE);
-                (void)syscall(SYS_LEXELL_USB_BLK_KICK);
+                (void)syscall(SYS_LEXELL_BLK3_KICK);
                 did_work = 1;
+                if (g_msc->io_failed) {
+                    printf("[xhci_drv] FAIL: storage recovery failed; detaching block backend\n");
+                    (void)syscall(SYS_LEXELL_BLK3_ATTACH, (long)blk_shm, 1L);
+                    blk_hdr = NULL;
+                    storage_failed = 1;
+                    stop_now = 1;
+                }
             }
         }
-        if (g_has_kbd && !g_kbd.hid_ep_configured) {
+        if (g_has_kbd && !g_kbd->hid_ep_configured) {
             clock_gettime(CLOCK_MONOTONIC, &now_ts);
             uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
             if (now_ns >= next_kbd_ns) {
-                hid_poll_and_inject(g_kbd.ctrl, &g_kbd);
+                hid_poll_and_inject(g_kbd->ctrl, g_kbd);
                 next_kbd_ns = now_ns + 10000000ULL; /* 10 ms fallback poll */
                 did_work = 1;
             }
@@ -1873,29 +2236,32 @@ int main(int argc, char **argv) {
     }
 
     if (blk_hdr != NULL) {
-        (void)syscall(SYS_LEXELL_USB_BLK_ATTACH, (long)blk_shm, 1L);
+        (void)syscall(SYS_LEXELL_BLK3_ATTACH, (long)blk_shm, 1L);
         blk_hdr = NULL;
     }
     if (stop_rd_fd >= 0) close(stop_rd_fd);
 
+    int release_ok = 1;
     for (int c = 0; c < kept; c++) {
         struct xhci_ctrl *cx = &ctrls[c];
+        int halted = 0;
         mmio_w32(cx->op_base + XHCI_OP_USBCMD, 0U);
-        for (int i = 0; i < 100000; i++) {
-            if ((mmio_r32(cx->op_base + XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0) break;
+        for (int i = 0; i < 500000; i++) {
+            if ((mmio_r32(cx->op_base + XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0) { halted = 1; break; }
             __builtin_ia32_pause();
         }
         struct VfioFaultInfo fi;
         memset(&fi, 0, sizeof(fi));
         int seen_ok = (cx->irq_seen > 0ULL || cx->eint_seen > 0ULL);
         if (syscall(SYS_LEXELL_VFIO_RELEASE, (long)cx->info.handle, (long)&fi) != 0 ||
-            fi.fault_count != 0 || fi.irq_count == 0 || !seen_ok) {
-            printf("[xhci_drv] FAIL: release ci=%d faults=%llu irq=%llu seen=%llu eint=%llu\n", c,
-                   (unsigned long long)fi.fault_count, (unsigned long long)fi.irq_count,
+            fi.fault_count != 0 || fi.irq_count == 0 || !halted || !seen_ok) {
+            printf("[xhci_drv] FAIL: release ci=%d halt=%d faults=%llu irq=%llu seen=%llu eint=%llu\n", c,
+                   halted, (unsigned long long)fi.fault_count, (unsigned long long)fi.irq_count,
                    (unsigned long long)cx->irq_seen, (unsigned long long)cx->eint_seen);
-            return 1;
+            release_ok = 0;
         }
     }
+    if (!release_ok || storage_failed) return 1;
     printf("[xhci_drv] release ok controllers=%d\n", kept);
     return 0;
 }

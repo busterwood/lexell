@@ -25,9 +25,12 @@
 #ifndef BLKGETSIZE64
 #define BLKGETSIZE64 0x80081272ULL
 #endif
+#ifndef BLKSSZGET
+#define BLKSSZGET 0x1268
+#endif
 
 #define LEXFS_SHM_MAGIC   0x4C584653U
-#define LEXFS_SHM_VERSION 1U
+#define LEXFS_SHM_VERSION 2U
 #define LEXFS_SHM_PAGES   17
 #define LEXFS_SHM_SIZE    (LEXFS_SHM_PAGES * 4096)
 #define LEXFS_DATA_MAX    (16 * 4096)
@@ -2731,11 +2734,187 @@ static void handle_request_inner(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
 }
 
 static void handle_request(struct lexfs_shm_hdr *hdr, uint8_t *data_buf) {
+    if (G.dev_stale) {
+        hdr->resp_status = -ESTALE;
+        hdr->resp_data_len = 0;
+        return;
+    }
     handle_request_inner(hdr, data_buf);
+    if (G.dev_stale) hdr->resp_status = -ESTALE;
     hdr->cache_bytes = (uint64_t)G.valid_slots * 4096ULL;
     hdr->cache_hits = G.cache_hits;
     hdr->cache_misses = G.cache_misses;
     hdr->pinned_ro_pages = G.pinned_ro_pages;
+}
+
+static int lx_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Returns 1 valid, 0 absent, -1 malformed. */
+static int read_root_identity(int *part_out, uint8_t guid_out[16]) {
+    int fd = open("/etc/usb_root_id", O_RDONLY);
+    if (fd < 0) return (errno == ENOENT) ? 0 : -1;
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    int gotPart = 0, gotGuid = 0, part = 0;
+    char *p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        if (strncmp(p, "part=", 5) == 0) {
+            p += 5;
+            if (*p < '0' || *p > '9') return -1;
+            part = 0;
+            int digits = 0;
+            while (*p >= '0' && *p <= '9') {
+                part = part * 10 + (*p - '0');
+                if (++digits > 4) return -1;
+                p++;
+            }
+            if (part < 1 || part > 128) return -1;
+            gotPart = 1;
+        } else if (strncmp(p, "guid=", 5) == 0) {
+            p += 5;
+            for (int i = 0; i < 16; i++) {
+                int hi = lx_hex_nibble(p[0]);
+                int lo = lx_hex_nibble(p[1]);
+                if (hi < 0 || lo < 0) return -1;
+                guid_out[i] = (uint8_t)((hi << 4) | lo);
+                p += 2;
+            }
+            if (*p != '\0' && *p != '\r' && *p != '\n' && *p != ' ' && *p != '\t') return -1;
+            gotGuid = 1;
+        } else {
+            return -1;
+        }
+        while (*p && *p != '\n') p++;
+    }
+    if (!gotPart || !gotGuid) return -1;
+    *part_out = part;
+    return 1;
+}
+
+static uint32_t lx_crc32_update(uint32_t crc, const uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)buf[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
+        }
+    }
+    return crc;
+}
+
+/* Validate GPT header/entry CRC and locate the exact partition.  Returns 1 on
+ * success, 0 when no GPT is present (legacy raw-filesystem allow only when
+ * require_guid==0), and -1 on malformed/ambiguous/mismatched identity. */
+static int locate_gpt_partition(uint32_t sec_sz, uint64_t dev_bytes, int want_part,
+                                const uint8_t *want_guid, int require_guid,
+                                uint64_t *lba_out, uint64_t *sectors_out) {
+    if (sec_sz < 512U || sec_sz > 4096U) return -1;
+    uint8_t sec[4096];
+    memset(sec, 0, sizeof(sec));
+    if (raw_pread((uint64_t)sec_sz, sec, sec_sz) != 0) return -1;
+    if (memcmp(sec, "EFI PART", 8) != 0) {
+        return require_guid ? -1 : 0;
+    }
+    if (require_guid && want_part <= 0) return -1;
+    uint32_t hsz = get32(sec, 12);
+    if (hsz < 92U || hsz > 512U || hsz > sec_sz) return -1;
+    if (get32(sec, 8) != 0x00010000U) return -1;
+    if (get64(sec, 24) != 1ULL) return -1;
+    uint32_t hdrCrc = get32(sec, 16);
+    uint8_t hdr[512];
+    memcpy(hdr, sec, hsz);
+    hdr[16] = hdr[17] = hdr[18] = hdr[19] = 0;
+    uint32_t calc = lx_crc32_update(0xffffffffU, hdr, hsz) ^ 0xffffffffU;
+    if (calc != hdrCrc) return -1;
+    uint64_t firstUsable = get64(sec, 40);
+    uint64_t lastUsable  = get64(sec, 48);
+    uint64_t entryLba    = get64(sec, 72);
+    uint32_t numEntries  = get32(sec, 80);
+    uint32_t entrySize   = get32(sec, 84);
+    uint32_t entryCrc    = get32(sec, 88);
+    if (firstUsable > lastUsable || entryLba == 0ULL || numEntries == 0U ||
+        numEntries > 128U || entrySize < 128U || entrySize > 512U || (entrySize & 7U) != 0U) {
+        return -1;
+    }
+    uint64_t entryBytes = (uint64_t)numEntries * (uint64_t)entrySize;
+    if (entryLba > dev_bytes / (uint64_t)sec_sz) return -1;
+    uint64_t entryStart = entryLba * (uint64_t)sec_sz;
+    if (entryStart > dev_bytes || entryBytes > dev_bytes - entryStart) return -1;
+
+    uint32_t crc = 0xffffffffU;
+    uint64_t cached = ~0ULL;
+    for (uint64_t off = 0; off < entryBytes;) {
+        uint64_t lba = entryLba + off / (uint64_t)sec_sz;
+        uint32_t soff = (uint32_t)(off % (uint64_t)sec_sz);
+        if (lba != cached) {
+            if (raw_pread(lba * (uint64_t)sec_sz, sec, sec_sz) != 0) return -1;
+            cached = lba;
+        }
+        uint32_t take = (uint32_t)(entryBytes - off);
+        if (take > (uint32_t)(sec_sz - soff)) take = (uint32_t)(sec_sz - soff);
+        crc = lx_crc32_update(crc, sec + soff, take);
+        off += take;
+    }
+    if ((crc ^ 0xffffffffU) != entryCrc) return -1;
+
+    cached = ~0ULL;
+    int matches = 0;
+    uint64_t mFirst = 0, mLast = 0;
+    uint8_t zeroGuid[16];
+    memset(zeroGuid, 0, sizeof(zeroGuid));
+    int legacyPart = require_guid ? want_part : 2;
+    for (uint32_t i = 0U; i < numEntries; i++) {
+        uint8_t ent[512];
+        uint64_t off = (uint64_t)i * (uint64_t)entrySize;
+        uint32_t copied = 0U;
+        while (copied < entrySize) {
+            uint64_t lba = entryLba + (off + copied) / (uint64_t)sec_sz;
+            uint32_t soff = (uint32_t)((off + copied) % (uint64_t)sec_sz);
+            if (lba != cached) {
+                if (raw_pread(lba * (uint64_t)sec_sz, sec, sec_sz) != 0) return -1;
+                cached = lba;
+            }
+            uint32_t take = entrySize - copied;
+            if (take > (uint32_t)(sec_sz - soff)) take = (uint32_t)(sec_sz - soff);
+            memcpy(ent + copied, sec + soff, take);
+            copied += take;
+        }
+        int isTarget = ((int)(i + 1U) == legacyPart);
+        if (require_guid) {
+            int guidMatch = (memcmp(ent + 16, want_guid, 16) == 0);
+            if (guidMatch && !isTarget) return -1;
+            if (isTarget && guidMatch) {
+                if (memcmp(ent, zeroGuid, 16) == 0) return -1;
+                uint64_t firstLba = get64(ent, 32);
+                uint64_t lastLba  = get64(ent, 40);
+                if (firstLba < firstUsable || lastLba > lastUsable || lastLba < firstLba) return -1;
+                mFirst = firstLba; mLast = lastLba; matches++;
+            }
+        } else if (isTarget) {
+            if (memcmp(ent, zeroGuid, 16) == 0) return 0;
+            uint64_t firstLba = get64(ent, 32);
+            uint64_t lastLba  = get64(ent, 40);
+            if (firstLba < firstUsable || lastLba > lastUsable || lastLba < firstLba) return -1;
+            mFirst = firstLba; mLast = lastLba; matches = 1;
+        }
+    }
+    if (require_guid) {
+        if (matches != 1) return -1;
+    } else if (matches != 1) {
+        return 0;
+    }
+    *lba_out = mFirst;
+    *sectors_out = mLast - mFirst + 1ULL;
+    return 1;
 }
 
 static int mount_filesystem(const char *dev_path) {
@@ -2755,25 +2934,33 @@ static int mount_filesystem(const char *dev_path) {
         if (fstat(G.dev_fd, &st) == 0 && st.st_size > 0) G.dev_bytes = (uint64_t)st.st_size;
     }
 
-    uint8_t sec[512];
-    if (raw_pread(512, sec, 512) == 0 && memcmp(sec, "EFI PART", 8) == 0) {
-        uint64_t pe_lba = get64(sec, 72);
-        uint32_t pe_sz = get32(sec, 84);
-        if (pe_lba > 0 && pe_sz >= 128 && pe_sz <= 512) {
-            uint8_t p2[512];
-            if (raw_pread(pe_lba * 512ULL + pe_sz, p2, pe_sz) == 0) {
-                uint64_t first_lba = get64(p2, 32);
-                uint64_t last_lba = get64(p2, 40);
-                if (first_lba > 0 && last_lba >= first_lba) {
-                    uint8_t sb_probe[2048];
-                    if (raw_pread(first_lba * 512ULL, sb_probe, 2048) == 0 &&
-                        get16(sb_probe + 1024, 0x38) == EXT2_SUPER_MAGIC) {
-                        G.part_offset = first_lba * 512ULL;
-                        printf("[lexfsd] detected GPT partition 2 at LBA %llu\n", (unsigned long long)first_lba);
-                        fflush(stdout);
-                    }
-                }
-            }
+    uint32_t sec_sz = 512U;
+    int io_ss = 0;
+    if (ioctl(G.dev_fd, BLKSSZGET, &io_ss) == 0 && io_ss >= 512 && io_ss <= 4096) sec_sz = (uint32_t)io_ss;
+    int id_part = 0;
+    uint8_t id_guid[16];
+    memset(id_guid, 0, sizeof(id_guid));
+    int id_res = read_root_identity(&id_part, id_guid);
+    if (id_res < 0) return -EINVAL;
+    uint64_t part_lba = 0, part_sectors = 0;
+    int gpt_res = locate_gpt_partition(sec_sz, G.dev_bytes, id_part, id_guid, id_res == 1, &part_lba, &part_sectors);
+    if (id_res == 1) {
+        if (gpt_res != 1) {
+            printf("[lexfsd] FAIL: boot identity partition %d not found/unique/valid in GPT\n", id_part);
+            return -EINVAL;
+        }
+        G.part_offset = part_lba * (uint64_t)sec_sz;
+        printf("[lexfsd] detected GPT partition %d at LBA %llu\n", id_part, (unsigned long long)part_lba);
+        fflush(stdout);
+    } else if (gpt_res < 0) {
+        return -EINVAL;
+    } else if (gpt_res == 1) {
+        uint8_t sb_probe[2048];
+        if (raw_pread(part_lba * (uint64_t)sec_sz, sb_probe, 2048) == 0 &&
+            get16(sb_probe + 1024, 0x38) == EXT2_SUPER_MAGIC) {
+            G.part_offset = part_lba * (uint64_t)sec_sz;
+            printf("[lexfsd] detected GPT partition 2 at LBA %llu\n", (unsigned long long)part_lba);
+            fflush(stdout);
         }
     }
 
@@ -2859,7 +3046,7 @@ int main(int argc, char **argv) {
     if (shm == MAP_FAILED) return 1;
     memset(shm, 0, LEXFS_SHM_SIZE);
 
-    long handle = syscall(SYS_LEXELL_FS_MOUNT, "/mnt", shm, 0L);
+    long handle = syscall(SYS_LEXELL_FS_MOUNT, "/mnt", shm, 2L);
     if (handle < 0) return 1;
 
     struct lexfs_shm_hdr *hdr = (struct lexfs_shm_hdr *)shm;
@@ -2876,8 +3063,10 @@ int main(int argc, char **argv) {
             break;
         }
         handle_request(hdr, data_buf);
+        if (G.dev_stale) break;
         rc = syscall(SYS_LEXELL_FS_POLL, handle, 1L);
     }
+    if (rc < 0 && errno == ESTALE) G.dev_stale = 1;
 
     if (G.dev_stale) {
         printf("[lexfsd] FAIL: backing block device detached or replaced (stale); unmounting\n");

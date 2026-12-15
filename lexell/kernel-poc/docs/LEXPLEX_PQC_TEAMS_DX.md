@@ -2,7 +2,7 @@
 
 **Target Subsystems:** `lexell/lib/crypto_pq.lxl`, `lexell/lib/crypto_hybrid.lxl`, `lexell/lib/lexkernel.lxl`, `lexell/cmd/lexctl.lxl`, `lexell/kernel-poc/user/lexplex*.lxl`, `lexell/kernel-poc/user/lexdb_repl_net.lxl`, `lexell/kernel-poc/kernel/tcb.lxl`, `lexell/kernel-poc/kernel/net.lxl`, `lexell/kernel-poc/kernel/syscall.lxl`, `lexell/kernel-poc/kernel/syscall_net.lxl`
 **Terminology Note:** The cluster platform is **`LexPlex`**, the WLM-aware L4 ingress router is **`LexIngress`**, the hypervisor is **`LexVM`**, and the zero-copy cross-VM memory channel is **`LexLink`**. Use `lexplex_*` for all Prometheus metrics, config schemas, and module names, and `cluster` (not `cell`) for the 3–16 server unit.
-**Ring-0 LOC Impact:** `~75` Ring-0 LOC total (`0` lines of Ring-0 cryptography; all PQC lattice math runs in Ring-3 `lexplex` and `lexell/lib/`). Total Ring-0 LOC must remain strictly `< 35,000`.
+**Ring-0 LOC Impact:** `~75` Ring-0 LOC total (`0` lines of Ring-0 cryptography; all PQC lattice math runs in Ring-3 `lexplex` and `lexell/lib/`). Total Ring-0 LOC must remain strictly `< 37,000` (revised ceiling).
 
 ---
 

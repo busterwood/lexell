@@ -25,6 +25,9 @@ set -euo pipefail
 #   KERNEL_ELF=...          reuse a built kernel.elf
 #   BUSYBOX_BIN=...         BusyBox binary for the rootfs /bin/busybox
 #   LIMINE_EFI=...          Limine BOOTX64.EFI path (auto-detected if unset)
+#   USB_ROOT_ID_BIND_PART=2 GPT entry index bound into /etc/usb_root_id (tests)
+#   USB_SKIP_ROOT_ID=1      omit /etc/usb_root_id (fail-closed boot test)
+#   USB_ROOT_ID_BAD=1       write a malformed /etc/usb_root_id (test)
 
 OUT_IMG="${1:-lexell-usb.img}"
 DISK_MB="${DISK_MB:-128}"
@@ -209,7 +212,14 @@ raw = b[0:4][::-1] + b[4:6][::-1] + b[6:8][::-1] + b[8:16]
 print(raw.hex())
 PYGUID
 )
-printf '%s\n' "${ROOT_PART_GUID_RAW}" > "${INITRD_ROOT}/etc/usb_root_id"
+BIND_PART="${USB_ROOT_ID_BIND_PART:-2}"
+if [ "${USB_SKIP_ROOT_ID:-0}" = "1" ]; then
+    rm -f "${INITRD_ROOT}/etc/usb_root_id"
+elif [ "${USB_ROOT_ID_BAD:-0}" = "1" ]; then
+    printf 'part=2\nguid=not-a-valid-guid\n' > "${INITRD_ROOT}/etc/usb_root_id"
+else
+    printf 'part=%s\nguid=%s\n' "${BIND_PART}" "${ROOT_PART_GUID_RAW}" > "${INITRD_ROOT}/etc/usb_root_id"
+fi
 
 python3 - "${INITRD_ROOT}" "${ESP_ROOT}/boot/initrd.tar" <<'PY'
 import io

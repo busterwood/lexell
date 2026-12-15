@@ -1,0 +1,126 @@
+// kernel/blk3.lxl -- Generic Ring-3 block-backend bridge ABI & SHM helpers.
+// Protocol-agnostic: any Ring-3 storage server can attach a 17-page shared
+// window and serve READ/WRITE/FLUSH requests.
+import "arch"
+import "./pmm"
+import "./vm"
+import "./uaccess"
+import "./shmpin"
+
+pub const BLK3_SHM_MAGIC: u32    = 0x4C584242 // "LXBB"
+pub const BLK3_SHM_VERSION: u32  = 2
+pub const BLK3_SHM_PAGES: int    = 17
+pub const BLK3_DATA_MAX: int     = 16 * 4096
+pub const SYS_LEXELL_BLK3_ATTACH: u64 = 476
+pub const SYS_LEXELL_BLK3_KICK: u64   = 477
+pub const BLK3_OP_NONE: u32  = 0
+pub const BLK3_OP_READ: u32  = 1
+pub const BLK3_OP_WRITE: u32 = 2
+pub const BLK3_OP_FLUSH: u32 = 3
+pub const BLK3_PHASE_IDLE: byte  = 0
+pub const BLK3_PHASE_WAIT: byte  = 1
+pub const BLK3_PHASE_DRAIN: byte = 2
+pub const BLK3_MAX_QUEUE: int    = 8
+pub const BLK3_TIMEOUT_MS: u64   = 30000
+pub const BLK3_DRAIN_TIMEOUT_MS: u64 = 5000
+
+pub type Blk3ShmHdr = extern value record {
+    pub magic: u32; pub version: u32; pub reqSeq: u32; pub respSeq: u32
+    pub op: u32; pub status: i32; pub offset: u64; pub length: u32
+    pub sectorSize: u32; pub capacityBytes: u64; pub pad0: u32; pub pad1: u32
+}
+
+pub type Blk3Req = value record {
+    pub waiterTcbIdx: byte; pub isWrite: bool; pub isFlush: bool; pub sequential: bool
+    pub pad0: byte; pub waiterGen: u16; pub fdToken: u16; pub fd: u16; pub pad1: u16
+    pub userVa: u64; pub offset: u64; pub count: u64; pub cr3: u64
+}
+
+pub fn emptyReq(): Blk3Req {
+    return Blk3Req{waiterTcbIdx: 0, isWrite: false, isFlush: false, sequential: false,
+        pad0: 0, waiterGen: 0, fdToken: 0, fd: 0, pad1: 0, userVa: 0, offset: 0, count: 0, cr3: 0}
+}
+
+pub type CoreBlk3 = value record {
+    pub attached: bool; pub phase: byte; pub pad0: byte; pub ownerTcbIdx: byte
+    pub gen: u16; pub ownerGen: u16; pub nextFdToken: u16; pub qCount: u16
+    pub reqSeq: u32; pub chunkLen: u32; pub done: u64; pub deadlineTick: u64
+    pub drainDeadlineTick: u64; pub shmVa: u64; pub shmCr3: u64
+    pub active: Blk3Req; pub queue: [8]Blk3Req; pub shmPhys: [17]u64
+}
+
+pub fn (CoreBlk3) empty(): CoreBlk3 {
+    let r = emptyReq()
+    return CoreBlk3{attached: false, phase: BLK3_PHASE_IDLE, pad0: 0, ownerTcbIdx: 0,
+        gen: 0, ownerGen: 0, nextFdToken: 0, qCount: 0, reqSeq: 0, chunkLen: 0, done: 0,
+        deadlineTick: 0, drainDeadlineTick: 0, shmVa: 0, shmCr3: 0,
+        active: r, queue: [r; 8], shmPhys: [0; 17]}
+}
+
+pub fn (b: mut &CoreBlk3) resetEmpty() {
+    b.attached = false; b.phase = BLK3_PHASE_IDLE; b.pad0 = 0; b.ownerTcbIdx = 0
+    b.gen = 0; b.ownerGen = 0; b.nextFdToken = 0; b.qCount = 0; b.reqSeq = 0
+    b.chunkLen = 0; b.done = 0; b.deadlineTick = 0; b.drainDeadlineTick = 0
+    b.shmVa = 0; b.shmCr3 = 0; b.active = emptyReq()
+    for i in 0..8 { b.queue[i] = emptyReq() }
+    for i in 0..17 { b.shmPhys[i] = 0 }
+}
+
+pub fn (b: &CoreBlk3) sectorSize(pm: arch.PhysMapper): u32 {
+    if !b.attached || b.shmPhys[0] == 0 { return 512 }
+    let ss = pm.sliceMut[Blk3ShmHdr](b.shmPhys[0], 1)[0].sectorSize
+    return if ss == 512 || ss == 1024 || ss == 2048 || ss == 4096 { ss } else { 512 }
+}
+
+pub fn (b: &CoreBlk3) capacity(pm: arch.PhysMapper): u64 {
+    if !b.attached || b.shmPhys[0] == 0 { return 0 }
+    return pm.sliceMut[Blk3ShmHdr](b.shmPhys[0], 1)[0].capacityBytes
+}
+
+pub fn (b: mut &CoreBlk3) pinShm(pool: mut &pmm.FramePool, pm: arch.PhysMapper, cr3: u64, shmVa: u64): bool {
+    var physArr: [17]u64 = [0; 17]
+    if !shmpin.pinSharedPages(pool, pm, cr3, shmVa, BLK3_SHM_PAGES, mut &physArr) { return false }
+    for p in 0..BLK3_SHM_PAGES { b.shmPhys[p] = physArr[p] }
+    return true
+}
+
+pub fn (b: mut &CoreBlk3) unpinShm(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    var physArr: [17]u64 = [0; 17]
+    for p in 0..BLK3_SHM_PAGES { physArr[p] = b.shmPhys[p] }
+    shmpin.unpinSharedPages(pool, pm, mut &physArr, BLK3_SHM_PAGES)
+    for p in 0..BLK3_SHM_PAGES { b.shmPhys[p] = 0 }
+}
+
+pub fn (b: &CoreBlk3) copyUserToShm(pm: arch.PhysMapper, cr3: u64, userVa: u64, n: int): bool {
+    if n < 0 || n > BLK3_DATA_MAX { return false }
+    var done = 0
+    while done < n {
+        let pIdx = 1 + (done >> 12); let pOff = done & 0xfff
+        let step = if (n - done) < (4096 - pOff) { n - done } else { 4096 - pOff }
+        let page = pm.sliceMut[byte](b.shmPhys[pIdx], 4096)
+        if !uaccess.copyFromUser(pm, cr3, userVa + u64(done), mut &page[pOff..(pOff + step)]) { return false }
+        done += step
+    }
+    return true
+}
+
+pub fn (b: &CoreBlk3) copyShmToUser(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, cr3: u64,
+    userVa: u64, n: int, cowOut: mut &bool
+): bool {
+    if n < 0 || n > BLK3_DATA_MAX { return false }
+    var done = 0; var cow = false
+    while done < n {
+        let pIdx = 1 + (done >> 12); let pOff = done & 0xfff
+        let step = if (n - done) < (4096 - pOff) { n - done } else { 4096 - pOff }
+        let page = pm.sliceMut[byte](b.shmPhys[pIdx], 4096)
+        var cw = false
+        if !uaccess.copyToUserAsync(pool, pm, cr3, userVa + u64(done), &page[pOff..(pOff + step)], mut &cw) {
+            cowOut = cow; return false
+        }
+        if cw { cow = true }
+        done += step
+    }
+    cowOut = cow
+    return true
+}

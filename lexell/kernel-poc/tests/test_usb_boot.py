@@ -57,20 +57,37 @@ def find_ovmf() -> tuple[Path, Path]:
         if not code.exists() or not vars_.exists():
             raise RuntimeError(f"OVMF_CODE/OVMF_VARS not found: {code}, {vars_}")
         return code, vars_
-    code = next((Path(p) for p in OVMF_CODE_CANDIDATES if Path(p).exists()), None)
-    vars_ = next((Path(p) for p in OVMF_VARS_CANDIDATES if Path(p).exists()), None)
-    if code is None or vars_ is None:
-        raise RuntimeError(
-            "Missing OVMF firmware; set OVMF_CODE and OVMF_VARS (searched: "
-            + ", ".join(OVMF_CODE_CANDIDATES) + ")"
-        )
-    return code, vars_
+    pairs = [
+        ("/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
+        ("/usr/share/edk2/x64/OVMF_CODE.fd", "/usr/share/edk2/x64/OVMF_VARS.fd"),
+        ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+        ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
+        ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
+    ]
+    for code_s, vars_s in pairs:
+        if Path(code_s).exists() and Path(vars_s).exists():
+            return Path(code_s), Path(vars_s)
+    for code_s in OVMF_CODE_CANDIDATES:
+        for vars_s in OVMF_VARS_CANDIDATES:
+            if Path(code_s).exists() and Path(vars_s).exists():
+                return Path(code_s), Path(vars_s)
+    raise RuntimeError(
+        "Missing OVMF firmware; set OVMF_CODE and OVMF_VARS (searched: "
+        + ", ".join(OVMF_CODE_CANDIDATES) + ")"
+    )
 
 
 def qemu_accel_args() -> list[str]:
     accel = os.environ.get("QEMU_ACCEL")
     if not accel:
-        accel = "kvm" if Path("/dev/kvm").exists() else "tcg"
+        kvm_ok = False
+        try:
+            fd = os.open("/dev/kvm", os.O_RDWR)
+            os.close(fd)
+            kvm_ok = True
+        except OSError:
+            kvm_ok = False
+        accel = "kvm" if kvm_ok else "tcg"
     if accel == "kvm":
         return ["-accel", "kvm", "-cpu", "host"]
     if accel == "tcg":
@@ -142,7 +159,7 @@ int main(void) {
     if (br != 512 || memcmp(sec, "EFI PART", 8) != 0) return fail("GPT header read");
     printf("[usb_probe] blockdev=ok size=%lld gpt=ok\n", (long long)st.st_size);
 
-    /* Explicit block flush path (SYS_FSYNC -> USB_BLK_OP_FLUSH). */
+    /* Explicit block flush path (SYS_FSYNC -> BLK3_OP_FLUSH). */
     if (fsync(bfd) != 0) return fail("raw fsync/flush");
 
     uint64_t total_sectors = (uint64_t)st.st_size / 512ULL;
@@ -209,22 +226,41 @@ int main(void) {
     printf("[usb_probe] concurrent=ok\n");
 
     /* A killed client with an outstanding USB block request must not wedge others. */
+    int kp[2];
+    if (pipe(kp) != 0) return fail("killed waiter pipe");
     pid_t kc = fork();
     if (kc == 0) {
+        close(kp[0]);
         int kfd = open("/dev/sda", O_RDONLY);
         if (kfd < 0) _exit(20);
         uint8_t *tmp = (uint8_t *)malloc(1024U * 1024U);
         if (!tmp) _exit(21);
-        for (int i = 0; i < 1000; i++) {
+        char go = 'S';
+        if (write(kp[1], &go, 1) != 1) _exit(22);
+        close(kp[1]);
+        for (int i = 0; i < 100000; i++) {
             (void)pread(kfd, tmp, 65536, (off_t)(big_lba * 512ULL));
         }
         _exit(0);
     }
+    close(kp[1]);
     if (kc < 0) return fail("fork killed waiter");
-    msleep(20);
-    (void)kill(kc, SIGKILL);
+    char go = 0;
+    if (read(kp[0], &go, 1) != 1 || go != 'S') return fail("killed waiter sync");
+    close(kp[0]);
+    msleep(30);
     int stk = 0;
-    (void)waitpid(kc, &stk, 0);
+    int wq = waitpid(kc, &stk, WNOHANG);
+    if (wq != 0) return fail("killed waiter exited before kill");
+    if (kill(kc, SIGKILL) != 0) return fail("kill waiter");
+    if (waitpid(kc, &stk, 0) != kc || !WIFSIGNALED(stk) || WTERMSIG(stk) != SIGKILL)
+        return fail("waiter not killed by SIGKILL");
+    /* Force TCB reuse and confirm subsequent clients remain correct. */
+    for (int i = 0; i < 3; i++) {
+        pid_t rc = fork();
+        if (rc == 0) _exit(0);
+        if (rc > 0) { int st = 0; if (waitpid(rc, &st, 0) != rc) return fail("reuse child"); }
+    }
     memset(sec, 0, sizeof(sec));
     if (pread(bfd, sec, 512, 512) != 512 || memcmp(sec, "EFI PART", 8) != 0)
         return fail("read after killed waiter");
@@ -264,11 +300,68 @@ def run_checked(cmd, env=None, timeout=240):
     return res
 
 
-def run_builder_checks(tmp: Path, kernel_elf: Path) -> None:
+def boot_fallback_shell(ovmf_code: Path, ovmf_vars: Path, tmp: Path, img: Path) -> str:
+    ovmf_vars_copy = tmp / "OVMF_VARS_fallback.fd"
+    shutil.copy2(ovmf_vars, ovmf_vars_copy)
+    cmd = [
+        QEMU, *qemu_accel_args(), "-smp", "2", "-m", "512M",
+        "-machine", "q35,kernel-irqchip=split",
+        "-device", "intel-iommu,intremap=on",
+        "-nodefaults",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        "-drive", f"if=pflash,format=raw,file={ovmf_vars_copy}",
+        "-device", "qemu-xhci,id=xhci0",
+        "-drive", f"file={img},format=raw,if=none,id=usbdisk0",
+        "-device", "usb-storage,bus=xhci0.0,drive=usbdisk0,bootindex=1",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-serial", "stdio", "-display", "none", "-no-reboot",
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    lines: list[str] = []
+    prompt_ev = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            clean = ln.replace("\r", "")
+            lines.append(clean)
+            # mini_sh writes the prompt without a trailing newline, so Python's
+            # line-buffered pipe reader does not release it until more output
+            # arrives. The newline-terminated banner is the readiness signal.
+            if "lexell# " in clean or "LexellKernel interactive shell" in clean:
+                prompt_ev.set()
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    try:
+        if not prompt_ev.wait(timeout=45.0):
+            raise RuntimeError("Fallback mini_sh prompt not reached:\n" + "".join(lines))
+        assert proc.stdin is not None
+        proc.stdin.write("echo FALLBACK_BOOT_OK\nexit\n")
+        proc.stdin.flush()
+        try:
+            rc = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Fallback shell did not exit:\n" + "".join(lines))
+        th.join(timeout=3.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            th.join(timeout=2.0)
+    log = "".join(lines)
+    if rc != 33 or "FALLBACK_BOOT_OK" not in log:
+        raise RuntimeError(f"Fallback mini_sh boot failed (rc={rc}):\n{log}")
+    return log
+
+
+def run_builder_checks(tmp: Path, kernel_elf: Path, ovmf_code: Path, ovmf_vars: Path) -> None:
     """Validate the standalone builder, including the no-BusyBox fallback and
     the builder's own kernel compile/link branch (no KERNEL_ELF override)."""
     env = os.environ.copy()
     env.pop("BUSYBOX_BIN", None)
+    env.pop("KERNEL_ELF", None)
     env["USB_FORCE_MINI_SH"] = "1"
     env["DISK_MB"] = "64"
     out_fb = tmp / "fallback.img"
@@ -286,7 +379,142 @@ def run_builder_checks(tmp: Path, kernel_elf: Path) -> None:
         raise RuntimeError(f"Builder standalone compile/link branch did not complete:\n{res2.stdout}\n{res2.stderr}")
     if not out_builder.exists():
         raise RuntimeError("Builder standalone image missing")
-    print("[usb_boot] builder checks (compile/link + no-BusyBox fallback): ok")
+    cdb_c = tmp / "cdb_test.c"
+    cdb_c.write_text(r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include "scsi_cdb.h"
+static uint64_t g64(const uint8_t *p) {
+    uint64_t v = 0; for (int i = 0; i < 8; i++) v = (v << 8) | p[2 + i]; return v;
+}
+static uint32_t g32(const uint8_t *p) {
+    uint32_t v = 0; for (int i = 0; i < 4; i++) v = (v << 8) | p[10 + i]; return v;
+}
+int main(void) {
+    uint8_t c[16];
+    if (scsi_build_rw_cdb(1, 0xfffffffeULL, 2, 512, c) != 10 || c[0] != 0x28) return 1;
+    if (scsi_build_rw_cdb(0, 0xfffffffeULL, 2, 512, c) != 10 || c[0] != 0x2a) return 2;
+    if (scsi_build_rw_cdb(1, 0xfffffffeULL, 3, 512, c) != 16 || c[0] != 0x88) return 3;
+    if (g64(c) != 0xfffffffeULL || g32(c) != 3) return 4;
+    if (scsi_build_rw_cdb(0, 0xffffffffULL, 2, 512, c) != 16 || c[0] != 0x8a) return 5;
+    if (scsi_build_rw_cdb(1, 0x100000000ULL, 1, 512, c) != 16 || g64(c) != 0x100000000ULL) return 6;
+    if (scsi_build_rw_cdb(1, 0, 0x10000, 512, c) != 16 || g32(c) != 0x10000) return 7;
+    return 0;
+}
+""")
+    cdb_bin = tmp / "cdb_test"
+    run_checked(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(KERNEL_POC / "userspace"), str(cdb_c), "-o", str(cdb_bin)])
+    run_checked([str(cdb_bin)])
+    boot_fallback_shell(ovmf_code, ovmf_vars, tmp, out_fb)
+    print("[usb_boot] builder checks (compile/link + no-BusyBox fallback boot + SCSI CDB boundary): ok")
+
+
+
+def _crc32_ieee(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0xEDB88320 if (crc & 1) else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def make_gpt_ext4_disk(path: Path, part_guid_raw: bytes, hostname: str) -> None:
+    """Create a valid GPT disk with an ext4 root in partition 2 (different identity)."""
+    assert len(part_guid_raw) == 16
+    root = path.parent / (path.name + ".root")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "etc").mkdir(exist_ok=True)
+    (root / "etc" / "hostname").write_text(hostname + "\n")
+    part_img = path.parent / (path.name + ".part")
+    part_mb = 8
+    subprocess.run([
+        "mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", str(root),
+        str(part_img), f"{part_mb}M",
+    ], check=True)
+    part_bytes = part_img.read_bytes()
+    part_sectors = len(part_bytes) // 512
+    total_mb = 16
+    total_sectors = total_mb * 2048
+    first_lba = 2048
+    last_lba = first_lba + part_sectors - 1
+    img = bytearray(total_mb * 1024 * 1024)
+    # Protective MBR
+    img[510:512] = b"\x55\xaa"
+    img[446 + 4] = 0xEE
+    struct.pack_into("<II", img, 446 + 8, 1, min(total_sectors - 1, 0xFFFFFFFF))
+    entries = bytearray(128 * 128)
+    linux_type = bytes.fromhex("af3dc60f838472478e793d69d8477de4")
+    ent = bytearray(128)
+    ent[0:16] = linux_type
+    ent[16:32] = part_guid_raw
+    struct.pack_into("<QQ", ent, 32, first_lba, last_lba)
+    ent[56:72] = "OtherRootPart\0\0\0".encode()
+    entries[128:256] = ent
+    entries_crc = _crc32_ieee(bytes(entries))
+    hdr = bytearray(92)
+    hdr[0:8] = b"EFI PART"
+    struct.pack_into("<I", hdr, 8, 0x00010000)
+    struct.pack_into("<I", hdr, 12, 92)
+    struct.pack_into("<Q", hdr, 24, 1)
+    struct.pack_into("<Q", hdr, 32, total_sectors - 1)
+    struct.pack_into("<Q", hdr, 40, 34)
+    struct.pack_into("<Q", hdr, 48, total_sectors - 34)
+    hdr[56:72] = bytes.fromhex("00112233445566778899aabbccddeeff")
+    struct.pack_into("<Q", hdr, 72, 2)
+    struct.pack_into("<I", hdr, 80, 128)
+    struct.pack_into("<I", hdr, 84, 128)
+    struct.pack_into("<I", hdr, 88, entries_crc)
+    struct.pack_into("<I", hdr, 16, _crc32_ieee(bytes(hdr)))
+    img[512:512 + 92] = hdr
+    img[1024:1024 + len(entries)] = entries
+    img[first_lba * 512:first_lba * 512 + len(part_bytes)] = part_bytes
+    # Valid backup GPT header/entry array (avoids firmware repairing the disk).
+    backup_entries_lba = total_sectors - 33
+    img[backup_entries_lba * 512:backup_entries_lba * 512 + len(entries)] = entries
+    bhdr = bytearray(hdr)
+    struct.pack_into("<Q", bhdr, 24, total_sectors - 1)
+    struct.pack_into("<Q", bhdr, 32, 1)
+    struct.pack_into("<Q", bhdr, 72, backup_entries_lba)
+    struct.pack_into("<I", bhdr, 16, 0)
+    struct.pack_into("<I", bhdr, 16, _crc32_ieee(bytes(bhdr)))
+    img[(total_sectors - 1) * 512:(total_sectors - 1) * 512 + 92] = bhdr
+    path.write_bytes(bytes(img))
+
+
+def boot_qemu_failure(ovmf_code: Path, ovmf_vars: Path, tmp: Path, img: Path,
+                      extra_drive: Path | None = None) -> tuple[int, str]:
+    ovmf_vars_copy = tmp / f"OVMF_FAIL_{img.stem}.fd"
+    shutil.copy2(ovmf_vars, ovmf_vars_copy)
+    cmd = [
+        QEMU, *qemu_accel_args(), "-smp", "2", "-m", "512M",
+        "-machine", "q35,kernel-irqchip=split",
+        "-device", "intel-iommu,intremap=on",
+        "-nodefaults",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        "-drive", f"if=pflash,format=raw,file={ovmf_vars_copy}",
+        "-device", "qemu-xhci,id=xhci0",
+        "-drive", f"file={img},format=raw,if=none,id=usbdisk0",
+        "-device", "usb-storage,bus=xhci0.0,drive=usbdisk0,bootindex=1",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-serial", "stdio", "-display", "none", "-no-reboot",
+    ]
+    if extra_drive is not None:
+        cmd += [
+            "-device", "qemu-xhci,id=xhci1",
+            "-drive", f"file={extra_drive},format=raw,if=none,id=usbdisk1",
+            "-device", "usb-storage,bus=xhci1.0,drive=usbdisk1",
+        ]
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             timeout=30, check=False)
+        return res.returncode, (res.stdout or "") + (res.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode(errors="replace")
+        return -999, out
 
 
 def main() -> int:
@@ -298,7 +526,7 @@ def main() -> int:
         build_env["BUILD_DIR"] = str(kbuild)
         run_checked([str(KERNEL_POC / "scripts" / "build_and_run_qemu.sh"), "--link-only", "--emit-obj"], env=build_env)
         kernel_elf = kbuild / "iso_root" / "boot" / "kernel.elf"
-        run_builder_checks(tmp, kernel_elf)
+        run_builder_checks(tmp, kernel_elf, ovmf_code, ovmf_vars)
 
         extra = tmp / "extra_rootfs"
         (extra / "bin").mkdir(parents=True)
@@ -328,7 +556,8 @@ def main() -> int:
         p2_first_lba, p2_last_lba = struct.unpack_from("<QQ", img_bytes, pe_off + 32)
 
         other_img = tmp / "other-disk.img"
-        other_img.write_bytes(b"\0" * (8 * 1024 * 1024))
+        make_gpt_ext4_disk(other_img, b"OTHERBOOTID00001", "other-root")
+        other_before = other_img.read_bytes()
 
         ovmf_vars_copy = tmp / "OVMF_VARS.fd"
         shutil.copy2(ovmf_vars, ovmf_vars_copy)
@@ -449,6 +678,41 @@ def main() -> int:
         )
         if dbg.returncode != 0 or dbg.stdout != "PROBE_PERSIST_OK\n":
             raise RuntimeError(f"Persistent probe file missing/bad:\n{dbg.stdout}\n{dbg.stderr}")
+        other_after = other_img.read_bytes()
+        if other_after != other_before:
+            for off in range(min(len(other_before), len(other_after))):
+                if other_before[off] != other_after[off]:
+                    raise RuntimeError(f"Unrelated USB disk contents modified at offset {off}: {other_before[off]:02x}->{other_after[off]:02x} around {other_after[max(0,off-8):off+24]!r}")
+
+        # T3: boot identity fail-closed / bound-partition / duplicate-identity cases.
+        def build_variant(name: str, extra_env: dict[str, str]) -> Path:
+            out = tmp / f"{name}.img"
+            venv = os.environ.copy()
+            venv.update({"KERNEL_ELF": str(kernel_elf), "DISK_MB": "64"})
+            venv.update(extra_env)
+            run_checked(["bash", str(KERNEL_POC / "scripts" / "build_usb_image.sh"), str(out)], env=venv)
+            return out
+
+        missing_img = build_variant("no_id", {"USB_SKIP_ROOT_ID": "1"})
+        rc_m, log_m = boot_qemu_failure(ovmf_code, ovmf_vars, tmp, missing_img)
+        if rc_m == 33 or "[xhci_drv] FAIL: missing or malformed boot identity" not in log_m:
+            raise RuntimeError(f"Missing boot identity was not fail-closed (rc={rc_m}):\n{log_m}")
+
+        bad_img = build_variant("bad_id", {"USB_ROOT_ID_BAD": "1"})
+        rc_b, log_b = boot_qemu_failure(ovmf_code, ovmf_vars, tmp, bad_img)
+        if rc_b == 33 or "[xhci_drv] FAIL: missing or malformed boot identity" not in log_b:
+            raise RuntimeError(f"Malformed boot identity was not fail-closed (rc={rc_b}):\n{log_b}")
+
+        wrongpart_img = build_variant("wrong_part", {"USB_ROOT_ID_BIND_PART": "3"})
+        rc_w, log_w = boot_qemu_failure(ovmf_code, ovmf_vars, tmp, wrongpart_img)
+        if rc_w == 33 or "[xhci_drv] FAIL:" not in log_w or "invalid/ambiguous GPT identity" not in log_w:
+            raise RuntimeError(f"Boot identity bound to wrong GPT entry was not rejected (rc={rc_w}):\n{log_w}")
+
+        dup_img = tmp / "dup_usb.img"
+        shutil.copy2(usb_img, dup_img)
+        rc_d, log_d = boot_qemu_failure(ovmf_code, ovmf_vars, tmp, usb_img, extra_drive=dup_img)
+        if rc_d == 33 or "[xhci_drv] FAIL: duplicate USB boot identity" not in log_d:
+            raise RuntimeError(f"Duplicate boot identity was not rejected (rc={rc_d}):\n{log_d}")
 
         print("PASS: UEFI multi-controller USB boot (OVMF) + nested hubs + duplicate-controller reclaim + boot identity + HID->TTY + BOT /dev/sda edge cases + ext4 persistence")
         return 0
