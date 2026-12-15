@@ -119,6 +119,8 @@ def build_wave2_rootfs(
     tls_bundle: TlsBundle | None = None,
     extra_files: dict[str, tuple[bytes, int]] | None = None,
     extra_dirs: tuple[str, ...] = ("mnt/data",),
+    extra_ldd_bins: list[Path] | None = None,
+    extra_trees: dict[str, Path] | None = None,
     cas_dir: Path | None = None,
     entry: str | None = None,
 ) -> tuple[dict[str, Path], Path, dict | None]:
@@ -129,7 +131,7 @@ def build_wave2_rootfs(
         (rootfs_dir / d).mkdir(parents=True, exist_ok=True)
     os.chmod(rootfs_dir / "tmp", 0o1777)
 
-    bins_list = list(app_bins.values())
+    bins_list = list(app_bins.values()) + list(extra_ldd_bins or [])
     host_libs = e2e.collect_host_ldd_libs(bins_list)
 
     for rel_dst, src_path in app_bins.items():
@@ -174,6 +176,12 @@ def build_wave2_rootfs(
         os.chmod(ca_p, 0o644)
         os.chmod(crt_p, 0o644)
         os.chmod(key_p, 0o600)
+
+    if extra_trees:
+        for rel_path, src_dir in extra_trees.items():
+            dst_dir = rootfs_dir / rel_path.lstrip("/")
+            dst_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src_dir, dst_dir, symlinks=True, dirs_exist_ok=True)
 
     if extra_files:
         for rel_path, (data, mode) in extra_files.items():
@@ -578,23 +586,344 @@ def test_gate64_rust_tokio_axum_rustls(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+GATE65A_LAUNCHER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SYS_LEXELL_SET_SERVICE_CTX
+#define SYS_LEXELL_SET_SERVICE_CTX 474
+#endif
+#define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
+#define SVC_ISO_PROC   1
+#define SVC_ISO_SIGNAL 2
+#define SVC_ISO_NET    4
+
+struct lexell_svc_ctx_ext {
+    uint32_t service_id;
+    uint32_t service_gen;
+    uint32_t virtual_ip;
+    uint16_t wire_port;
+    uint16_t logical_port;
+    uint32_t mem_limit_pages;
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t max_tasks;
+    uint16_t isolation_flags;
+    uint16_t aux_port;
+    uint16_t team_id;
+};
+
+static char *const RUBY_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/usr/lib:/lib",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+    "RUBY_WORKERS=8",
+    "RUBY_CLIENT_CONCURRENCY=10",
+    NULL
+};
+
+static int read_live_pages(long *out_pages) {
+    int fd = open("/proc/lexkernel", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "live_pages=");
+    if (!p) return -1;
+    *out_pages = strtol(p + 11, NULL, 10);
+    return 0;
+}
+
+static int apply_svc_ctx(uint32_t service_id, uint32_t uid, uint16_t team_id,
+                         uint16_t wire_port, uint16_t logical_port, const char *root_dir) {
+    struct lexell_svc_ctx_ext ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.service_id = service_id;
+    ext.service_gen = 1;
+    ext.wire_port = wire_port;
+    ext.logical_port = logical_port;
+    ext.mem_limit_pages = 65536; /* 256 MiB */
+    ext.uid = uid;
+    ext.gid = uid;
+    ext.max_tasks = 96;
+    ext.isolation_flags = SVC_ISO_PROC | SVC_ISO_SIGNAL | SVC_ISO_NET;
+    ext.team_id = team_id;
+    if (syscall(SYS_LEXELL_SET_SERVICE_CTX, SVC_CTX_EXT_MAGIC, &ext, sizeof(ext), 0, 0) != 0) {
+        fprintf(stderr, "[gate65a] SYS_LEXELL_SET_SERVICE_CTX(svc=%u) failed errno=%d\n", service_id, errno);
+        return -1;
+    }
+    if (chroot(root_dir) != 0) {
+        fprintf(stderr, "[gate65a] chroot(%s) failed errno=%d\n", root_dir, errno);
+        return -1;
+    }
+    if (chdir("/") != 0) {
+        fprintf(stderr, "[gate65a] chdir(/) failed errno=%d\n", errno);
+        return -1;
+    }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    struct stat st;
+    int mounted = 0;
+    for (int i = 0; i < 400; i++) {
+        if (stat("/mnt/lost+found", &st) == 0 &&
+            stat("/mnt/svc_ruby/usr/bin/ruby", &st) == 0 &&
+            stat("/mnt/svc_ruby/app/app.rb", &st) == 0) {
+            mounted = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!mounted) {
+        fprintf(stderr, "[gate65a] timeout waiting for /mnt/svc_ruby/usr/bin/ruby\n");
+        return 1;
+    }
+
+    long live_before = -1;
+    (void)read_live_pages(&live_before);
+
+    printf("[gate65a @ core 0] launching ServiceCtx(6501, uid=1000, chroot=/mnt/svc_ruby) /usr/bin/ruby --yjit\n");
+    pid_t srv_pid = fork();
+    if (srv_pid < 0) return 2;
+    if (srv_pid == 0) {
+        if (apply_svc_ctx(6501, 1000, 1, 8081, 8444, "/mnt/svc_ruby") != 0) _exit(125);
+        char *const argv[] = {
+            "/usr/bin/ruby", "--yjit", "--yjit-call-threshold=5", "--yjit-stats=quiet", "/app/app.rb", NULL
+        };
+        execve("/usr/bin/ruby", argv, RUBY_ENVP);
+        fprintf(stderr, "[gate65a] execve /usr/bin/ruby server failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    printf("[gate65a @ core 0] launching ServiceCtx(6502, uid=1001, chroot=/mnt/svc_ruby) /usr/bin/ruby --yjit --client\n");
+    pid_t cli_pid = fork();
+    if (cli_pid < 0) return 3;
+    if (cli_pid == 0) {
+        if (apply_svc_ctx(6502, 1001, 2, 0, 0, "/mnt/svc_ruby") != 0) _exit(125);
+        char *const argv[] = {
+            "/usr/bin/ruby", "--yjit", "--yjit-call-threshold=5", "--yjit-stats=quiet", "/app/app.rb", "--client", NULL
+        };
+        execve("/usr/bin/ruby", argv, RUBY_ENVP);
+        fprintf(stderr, "[gate65a] execve /usr/bin/ruby --client failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    int wst_cli = 0;
+    if (waitpid(cli_pid, &wst_cli, 0) != cli_pid || !WIFEXITED(wst_cli) || WEXITSTATUS(wst_cli) != 0) {
+        fprintf(stderr, "[gate65a] ruby_yjit_srv --client failed: 0x%x\n", wst_cli);
+        kill(srv_pid, SIGKILL);
+        return 4;
+    }
+
+    int wst_srv = 0;
+    if (waitpid(srv_pid, &wst_srv, 0) != srv_pid || !WIFEXITED(wst_srv) || WEXITSTATUS(wst_srv) != 0) {
+        fprintf(stderr, "[gate65a] ruby_yjit_srv server failed: 0x%x\n", wst_srv);
+        return 5;
+    }
+
+    long live_after = -1;
+    (void)read_live_pages(&live_after);
+    printf("[gate65a @ core 0] live_before=%ld live_after=%ld\n", live_before, live_after);
+    printf("[gate65a @ core 0] ALL GATE 65A CHECKS PASSED!\n");
+    return 0;
+}
+"""
+
+
+def test_gate65a_ruby_yjit_openssl(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 65a] Booting unmodified Ruby 3.4.13 (--yjit) + OpenSSL TLS 1.3 + ext4 flock inside ServiceCtx...")
+    g65a_dir = tmpdir / "gate65a_ruby_yjit"
+    iso_root = g65a_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    ext4_root = g65a_dir / "ext4_root"
+    svc_ruby_root = ext4_root / "svc_ruby"
+    tls_dir = g65a_dir / "tls"
+    cas_dir = g65a_dir / "lexcas"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    ext4_root.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    ruby_bin = Path("/usr/bin/ruby")
+    if not ruby_bin.exists():
+        raise RuntimeError(f"Missing host Ruby binary: {ruby_bin}")
+    ruby_stdlib = Path("/usr/lib/ruby/3.4.0")
+    if not ruby_stdlib.exists():
+        raise RuntimeError(f"Missing host Ruby 3.4 stdlib: {ruby_stdlib}")
+    ruby_ext_sos = sorted(ruby_stdlib.glob("x86_64-linux/**/*.so"))
+    if not ruby_ext_sos:
+        raise RuntimeError(f"No Ruby .so extensions found under {ruby_stdlib}")
+
+    app_rb_src = LANG_APPS_DIR / "ruby_yjit_srv" / "app.rb"
+    tls_bundle = generate_tls13_bundle(tls_dir, common_name="localhost")
+    ruby_libs, ld_linux_real, pack_info = build_wave2_rootfs(
+        svc_ruby_root,
+        app_bins={"usr/bin/ruby": ruby_bin},
+        tls_bundle=tls_bundle,
+        extra_files={"app/app.rb": (app_rb_src.read_bytes(), 0o755)},
+        extra_dirs=("mnt/data", "usr/lib/ruby/site_ruby/3.4.0", "usr/lib/ruby/vendor_ruby/3.4.0"),
+        extra_ldd_bins=ruby_ext_sos,
+        extra_trees={"usr/lib/ruby/3.4.0": ruby_stdlib},
+        cas_dir=cas_dir,
+        entry="/usr/bin/ruby",
+    )
+    print(
+        f"  [Gate 65a] Wave-2 rootfs + Ruby 3.4 stdlib ({len(ruby_ext_sos)} .so exts) + TLS 1.3 CA bundle via lexpack: "
+        f"libs={sorted(ruby_libs.keys())} manifest={pack_info['manifest_hash'][:12]}... "
+        f"files={pack_info['files']} chunks={pack_info['total_chunks']}"
+    )
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", ld_linux_real.read_bytes(), 0o755)
+        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+
+    launcher_c = g65a_dir / "gate65a_launcher.c"
+    launcher_c.write_text(GATE65A_LAUNCHER_C)
+    launcher_elf = boot_dir / "gate65a_launcher.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(launcher_c), "-o", str(launcher_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/gate65a_launcher.elf\n"
+        "    module_cmdline: gate65a_launcher\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g65a_dir / "ext4_128m.img"
+    build_ext4_image_from_dir(ext4_root, ext4_img, size_mb=128, label="gate65a")
+
+    iso_path = g65a_dir / "kernel.iso"
+    e2e.build_limine_iso(iso_root, iso_path)
+
+    cmd = [
+        e2e.QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "8",
+        "-m", "1024M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={ext4_img},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+
+    t0 = time.monotonic()
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")).replace("\r", "")
+        err_s = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")).replace("\r", "")
+        raise RuntimeError(f"Gate 65a QEMU timed out after 60s:\n{out_s}\n[qemu stderr]\n{err_s}") from exc
+    elapsed = time.monotonic() - t0
+    log = res.stdout.replace("\r", "")
+    if res.stderr.strip():
+        log += "\n[qemu stderr]\n" + res.stderr.replace("\r", "")
+
+    if res.returncode != 33:
+        raise RuntimeError(f"Gate 65a QEMU exited with {res.returncode} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 8 x 16 KiB stacks, 0 kworkers)",
+        "[ruby_yjit_srv] listening http=127.0.0.1:8081 https=127.0.0.1:8444 yjit=true",
+        "[ruby_yjit_client] GATE65A_RUBY_CLIENT_PASS total=200 ok=200 http=100 https_tls13=100 flock=50 yjit_enabled=true",
+        "[ruby_yjit_srv] clean shutdown",
+        "[gate65a @ core 0] ALL GATE 65A CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing Gate 65a marker {marker!r}:\n{log}")
+
+    pass_m = re.search(
+        r"GATE65A_RUBY_CLIENT_PASS\s+total=200\s+ok=200\s+http=100\s+https_tls13=100\s+flock=50\s+"
+        r"yjit_enabled=true\s+compiled_iseq=(\d+)\s+compiled_block=(\d+)\s+inline_code_size=(\d+)\s+"
+        r"yjit_insns=(\d+)\s+distinct_tids=(\d+)",
+        log,
+    )
+    if not pass_m:
+        raise RuntimeError(f"Missing or malformed YJIT pass stats in Gate 65a log:\n{log}")
+    c_iseq, c_blk, c_size, c_insns, d_tids = (int(pass_m.group(i)) for i in range(1, 6))
+    if c_iseq <= 0 or c_blk <= 0 or c_size <= 0 or c_insns <= 0 or d_tids < 2:
+        raise RuntimeError(
+            f"Expected all YJIT stats > 0 and distinct_tids >= 2, got iseq={c_iseq} block={c_blk} inline={c_size} insns={c_insns} tids={d_tids}"
+        )
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 65a log:\n{log}")
+    live_pages = int(tel_m.group(5))
+    if live_pages > 64:
+        raise RuntimeError(f"Gate 65a leaked physical frames! live_pages={live_pages}\n{log}")
+
+    fsck_out = run_e2fsck(ext4_img, "Gate 65a")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [Gate 65a e2fsck -fn] {fsck_out}")
+    print(
+        f"  PASS Gate 65a (Unmodified Ruby 3.4.13 --yjit + OpenSSL TLS 1.3 + ext4 flock): "
+        f"200/200 reqs, compiled_iseq={c_iseq}, compiled_block={c_blk}, inline_code_size={c_size}, "
+        f"yjit_insns={c_insns}, live_pages={live_pages}, e2fsck=0, elapsed={elapsed:.2f}s"
+    )
+
+
 GATES = {
-    64: test_gate64_rust_tokio_axum_rustls,
+    "64": test_gate64_rust_tokio_axum_rustls,
+    "65a": test_gate65a_ruby_yjit_openssl,
 }
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="LexellKernel Wave-2 Language & Ecosystem Gates")
-    ap.add_argument("--gate", type=int, default=None, help="Specific gate number to run (e.g. 64)")
+    ap.add_argument("--gate", type=str, default=None, help="Specific gate to run (e.g. 64, 65a, 65)")
     args = ap.parse_args()
 
     if args.gate is not None:
-        if args.gate not in GATES:
+        g = args.gate.strip().lower()
+        if g == "65":
+            g = "65a"
+        if g not in GATES:
             print(f"ERROR: gate {args.gate} not implemented in test_languages.py (available: {sorted(GATES.keys())})", file=sys.stderr)
             return 2
-        selected = [args.gate]
+        selected = [g]
     else:
-        selected = sorted(GATES.keys())
+        selected = ["64", "65a"]
 
     with tempfile.TemporaryDirectory(prefix="lexell-lang-test-") as td:
         tmpdir = Path(td)

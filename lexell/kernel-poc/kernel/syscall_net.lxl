@@ -1997,6 +1997,431 @@ fn tryCompletePoll(
     return readyCount
 }
 
+pub type PollProxyState = value record {
+    pub isSelect: byte
+    pub isImm: byte
+    pub timedOut: byte
+    pub hasReady: byte
+    pub nfds: u32
+    pub userVa0: u64
+    pub userVa1: u64
+    pub userVa2: u64
+    pub deadlineTick: u64
+    pub baseEntry: u32
+    pub chunkLen: u16
+    pub batchCount: u16
+    pub batchSlots: [4]u16
+    pub readyCount: i32
+    pub pad0: u32
+    pub fds: [256]i32
+    pub reqEvs: [256]u16
+    pub revents: [256]u16
+    pub meta: [256]u32
+    pub selectBits: [768]byte
+}
+
+fn getTaskL0Phys(core: &tcb.CoreLocal, idx: int): u64 {
+    let owner = core.fdOwner(idx)
+    var l0Phys = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    if l0Phys == 0 && owner != idx {
+        l0Phys = core.tcbPtrRo(owner)[0].fdTableL0Phys
+    }
+    return l0Phys
+}
+
+fn checkRemoteFdTarget(core: &tcb.CoreLocal, pm: arch.PhysMapper, l0Phys: u64, fd: int, outMeta: mut &u32): bool {
+    if l0Phys == 0 || fd < 0 || fd >= tcb.MAX_FDS {
+        outMeta = 0
+        return false
+    }
+    let tw = tcb.readTgidFdTargetAcquire(pm, l0Phys, fd)
+    if tw == 0 {
+        outMeta = 0
+        return false
+    }
+    let oc = ring.fdTargetCore(tw)
+    let rk = ring.fdTargetKind(tw)
+    if oc == core.coreId || rk == tcb.FD_SIGNALFD {
+        outMeta = 0
+        return false
+    }
+    let rid = u16(ring.fdTargetResId(tw))
+    outMeta = (u32(oc + 1) << 24) | (u32(rk) << 16) | u32(rid)
+    return true
+}
+
+fn hasRemotePollFds(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fdsVa: u64, nfds: u32): bool {
+    if nfds == 0 { return false }
+    let l0Phys = getTaskL0Phys(core, idx)
+    if l0Phys == 0 { return false }
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    let n = int(nfds)
+    var buf: [256]byte = [0; 256]
+    var baseIdx: int = 0
+    while baseIdx < n {
+        let rem = n - baseIdx
+        let chunk = if rem > 32 { 32 } else { rem }
+        let bytes = chunk * 8
+        if !uaccess.copyFromUser(pm, cr3, fdsVa + u64(baseIdx * 8), mut &buf[0..bytes]) {
+            return false
+        }
+        for i in 0..chunk {
+            let fd = ring.getI32LE(&buf, i * 8)
+            var m: u32 = 0
+            if fd >= 0 && checkRemoteFdTarget(core, pm, l0Phys, int(fd), mut &m) {
+                return true
+            }
+        }
+        baseIdx += chunk
+    }
+    return false
+}
+
+fn hasRemoteSelectFds(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, nfds: u32, rVa: u64, wVa: u64, eVa: u64): bool {
+    if nfds == 0 { return false }
+    let l0Phys = getTaskL0Phys(core, idx)
+    if l0Phys == 0 { return false }
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    let n = if nfds > u32(tcb.MAX_FDS) { tcb.MAX_FDS } else { int(nfds) }
+    let nBytes = ((n + 31) / 32) * 4
+    var inR: [128]byte = [0; 128]
+    var inW: [128]byte = [0; 128]
+    var inE: [128]byte = [0; 128]
+    if nBytes > 128 { return false }
+    if rVa != 0 && !uaccess.copyFromUser(pm, cr3, rVa, mut &inR[0..nBytes]) { return false }
+    if wVa != 0 && !uaccess.copyFromUser(pm, cr3, wVa, mut &inW[0..nBytes]) { return false }
+    if eVa != 0 && !uaccess.copyFromUser(pm, cr3, eVa, mut &inE[0..nBytes]) { return false }
+    for fd in 0..n {
+        let bIdx = fd >> 3
+        let mask = byte(1 << (fd & 7))
+        if ((inR[bIdx] | inW[bIdx] | inE[bIdx]) & mask) != 0 {
+            var m: u32 = 0
+            if checkRemoteFdTarget(core, pm, l0Phys, fd, mut &m) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn initPollProxyChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ps: mut &PollProxyState, baseEntry: u32): int {
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    let l0Phys = getTaskL0Phys(core, idx)
+    let rem = int(ps.nfds) - int(baseEntry)
+    let chunk = if rem > 256 { 256 } else { rem }
+    ps.baseEntry = baseEntry
+    ps.chunkLen = u16(chunk)
+    var buf: [256]byte = [0; 256]
+    var sub: int = 0
+    while sub < chunk {
+        let sRem = chunk - sub
+        let sCnt = if sRem > 32 { 32 } else { sRem }
+        let bytes = sCnt * 8
+        let va = ps.userVa0 + u64(int(baseEntry) + sub) * 8
+        if !uaccess.copyFromUser(pm, cr3, va, mut &buf[0..bytes]) {
+            return -14
+        }
+        for i in 0..sCnt {
+            let slot = sub + i
+            let off = i * 8
+            let fd = ring.getI32LE(&buf, off)
+            let reqEv = u16(u32(buf[off + 4]) | (u32(buf[off + 5]) << 8))
+            ps.fds[slot] = fd
+            ps.reqEvs[slot] = reqEv
+            ps.revents[slot] = u16(0)
+            ps.meta[slot] = u32(0)
+            if fd >= 0 {
+                var m: u32 = 0
+                if checkRemoteFdTarget(core, pm, l0Phys, int(fd), mut &m) {
+                    ps.meta[slot] = m
+                } else {
+                    let ev = fdops.fdPollEvents(core, pm, idx, fd)
+                    ps.revents[slot] = u16(ev & (u32(reqEv) | fdops.POLLERR | fdops.POLLHUP | fdops.POLLNVAL))
+                }
+            }
+        }
+        sub += sCnt
+    }
+    return 0
+}
+
+fn initSelectProxyChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ps: mut &PollProxyState, baseFd: u32): int {
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    let l0Phys = getTaskL0Phys(core, idx)
+    let n = int(ps.nfds)
+    let nBytes = if n == 0 { 0 } else { ((n + 31) / 32) * 4 }
+    if nBytes > 128 { return -22 }
+    if baseFd == 0 {
+        if nBytes > 0 {
+            if ps.userVa0 != 0 && !uaccess.copyFromUser(pm, cr3, ps.userVa0, mut &ps.selectBits[0..nBytes]) { return -14 }
+            if ps.userVa1 != 0 && !uaccess.copyFromUser(pm, cr3, ps.userVa1, mut &ps.selectBits[128..(128 + nBytes)]) { return -14 }
+            if ps.userVa2 != 0 && !uaccess.copyFromUser(pm, cr3, ps.userVa2, mut &ps.selectBits[256..(256 + nBytes)]) { return -14 }
+        }
+        for z in 384..768 { ps.selectBits[z] = byte(0) }
+    }
+    var count: int = 0
+    var nextFd: int = n
+    var fd = int(baseFd)
+    while fd < n {
+        let bIdx = fd >> 3
+        let mask = byte(1 << (fd & 7))
+        let hasR = (ps.selectBits[bIdx] & mask) != 0
+        let hasW = (ps.selectBits[128 + bIdx] & mask) != 0
+        let hasE = (ps.selectBits[256 + bIdx] & mask) != 0
+        if hasR || hasW || hasE {
+            if count >= 256 {
+                nextFd = fd
+                break
+            }
+            var reqM: u16 = 0
+            if hasR { reqM |= u16(1) }
+            if hasW { reqM |= u16(2) }
+            if hasE { reqM |= u16(4) }
+            ps.fds[count] = i32(fd)
+            ps.reqEvs[count] = reqM
+            ps.revents[count] = u16(0)
+            ps.meta[count] = u32(0)
+            var m: u32 = 0
+            if checkRemoteFdTarget(core, pm, l0Phys, fd, mut &m) {
+                ps.meta[count] = m
+            } else {
+                let ev = fdops.fdPollEvents(core, pm, idx, i32(fd))
+                if (ev & fdops.POLLNVAL) != 0 { return -9 }
+                ps.revents[count] = u16(ev)
+            }
+            count += 1
+        }
+        fd += 1
+    }
+    ps.baseEntry = u32(nextFd)
+    ps.chunkLen = u16(count)
+    return 0
+}
+
+pub fn nextPollBatch(ps: mut &PollProxyState, outCore: mut &byte, outCount: mut &u16, outA1: mut &u64, outA2: mut &u64): bool {
+    let n = int(ps.chunkLen)
+    var targetCorePlus1: u32 = 0
+    for i in 0..n {
+        let m = ps.meta[i]
+        if (m >> 24) != 0 {
+            targetCorePlus1 = m >> 24
+            break
+        }
+    }
+    if targetCorePlus1 == 0 { return false }
+    outCore = byte(targetCorePlus1 - 1)
+    var cnt: int = 0
+    var a1: u64 = 0
+    var a2: u64 = 0
+    for i in 0..n {
+        let m = ps.meta[i]
+        if (m >> 24) == targetCorePlus1 {
+            ps.batchSlots[cnt] = u16(i)
+            let w = u64(m & 0x00ff_ffff)
+            if cnt == 0 { a1 |= w }
+            else if cnt == 1 { a1 |= (w << 32) }
+            else if cnt == 2 { a2 |= w }
+            else { a2 |= (w << 32) }
+            ps.meta[i] = u32(0)
+            cnt += 1
+            if cnt == 4 { break }
+        }
+    }
+    outCount = u16(cnt)
+    outA1 = a1
+    outA2 = a2
+    ps.batchCount = u16(cnt)
+    return true
+}
+
+pub fn applyPollBatchAck(ps: mut &PollProxyState, packedRev: u64) {
+    let cnt = int(ps.batchCount)
+    for k in 0..cnt {
+        let slot = int(ps.batchSlots[k])
+        let rawRev = u16((packedRev >> (k * 16)) & 0xffff)
+        if ps.isSelect == 0 {
+            let reqMask = u32(ps.reqEvs[slot]) | fdops.POLLERR | fdops.POLLHUP | fdops.POLLNVAL
+            ps.revents[slot] = u16(u32(rawRev) & reqMask)
+        } else {
+            ps.revents[slot] = rawRev
+        }
+    }
+}
+
+pub fn finishPollChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ps: mut &PollProxyState): int {
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    let writeZero = (ps.isImm != 0) || (ps.timedOut != 0)
+    if ps.isSelect == 0 {
+        let chunk = int(ps.chunkLen)
+        var chunkReady = false
+        for i in 0..chunk {
+            if ps.fds[i] >= 0 && ps.revents[i] != 0 {
+                ps.readyCount += 1
+                chunkReady = true
+            }
+        }
+        if chunkReady || writeZero {
+            var buf: [256]byte = [0; 256]
+            var sub: int = 0
+            while sub < chunk {
+                let sRem = chunk - sub
+                let sCnt = if sRem > 32 { 32 } else { sRem }
+                let bytes = sCnt * 8
+                for i in 0..sCnt {
+                    let slot = sub + i
+                    let off = i * 8
+                    ring.putU32LE(mut &buf, off, u32(ps.fds[slot]))
+                    buf[off + 4] = byte(ps.reqEvs[slot] & 0xff)
+                    buf[off + 5] = byte((ps.reqEvs[slot] >> 8) & 0xff)
+                    buf[off + 6] = byte(ps.revents[slot] & 0xff)
+                    buf[off + 7] = byte((ps.revents[slot] >> 8) & 0xff)
+                }
+                let va = ps.userVa0 + u64(int(ps.baseEntry) + sub) * 8
+                if !uaccess.copyToUser(mut &core.pool, pm, cr3, va, &buf[0..bytes]) {
+                    return -14
+                }
+                sub += sCnt
+            }
+        }
+        let nextBase = ps.baseEntry + u32(chunk)
+        if nextBase < ps.nfds {
+            let irc = initPollProxyChunk(core, pm, idx, ps, nextBase)
+            if irc < 0 { return irc }
+            return 1
+        }
+        return 0
+    }
+    let chunk = int(ps.chunkLen)
+    for i in 0..chunk {
+        let fd = int(ps.fds[i])
+        let reqM = ps.reqEvs[i]
+        let ev = u32(ps.revents[i])
+        if (ev & fdops.POLLNVAL) != 0 { return -9 }
+        let bIdx = fd >> 3
+        let mask = byte(1 << (fd & 7))
+        if (reqM & 1) != 0 && (ev & (fdops.POLLIN | fdops.POLLHUP | fdops.POLLERR)) != 0 {
+            ps.selectBits[384 + bIdx] |= mask
+            ps.readyCount += 1
+        }
+        if (reqM & 2) != 0 && (ev & (fdops.POLLOUT | fdops.POLLERR)) != 0 {
+            ps.selectBits[512 + bIdx] |= mask
+            ps.readyCount += 1
+        }
+    }
+    if ps.baseEntry < ps.nfds {
+        let irc = initSelectProxyChunk(core, pm, idx, ps, ps.baseEntry)
+        if irc < 0 { return irc }
+        return 1
+    }
+    let nBytes = if ps.nfds == 0 { 0 } else { ((int(ps.nfds) + 31) / 32) * 4 }
+    if nBytes > 0 && (ps.readyCount > 0 || writeZero) {
+        if ps.userVa0 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, ps.userVa0, &ps.selectBits[384..(384 + nBytes)]) { return -14 }
+        if ps.userVa1 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, ps.userVa1, &ps.selectBits[512..(512 + nBytes)]) { return -14 }
+        if ps.userVa2 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, ps.userVa2, &ps.selectBits[640..(640 + nBytes)]) { return -14 }
+    }
+    return 0
+}
+
+fn prepareRemotePollState(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    isSelect: bool, isImm: bool, timedOut: bool, nfds: u32, u0: u64, u1: u64, u2: u64, deadline: u64
+): int {
+    var sPhys: u64 = 0
+    match core.pool.allocZeroed(pm) {
+        Some(p) { sPhys = p }
+        None    { return -12 }
+    }
+    let ps = pm.sliceMut[PollProxyState](sPhys, 1)
+    ps[0].isSelect = if isSelect { byte(1) } else { byte(0) }
+    ps[0].isImm = if isImm { byte(1) } else { byte(0) }
+    ps[0].timedOut = if timedOut { byte(1) } else { byte(0) }
+    ps[0].nfds = nfds
+    ps[0].userVa0 = u0
+    ps[0].userVa1 = u1
+    ps[0].userVa2 = u2
+    ps[0].deadlineTick = deadline
+    let irc = if isSelect {
+        initSelectProxyChunk(core, pm, idx, mut &ps[0], u32(0))
+    } else {
+        initPollProxyChunk(core, pm, idx, mut &ps[0], u32(0))
+    }
+    if irc < 0 {
+        core.pool.freeFrame(pm, sPhys)
+        return irc
+    }
+    core.tcbPtr(idx)[0].proxyBouncePhys = sPhys
+    return 0
+}
+
+fn sysPollWithDeadlineOrRemote(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    fdsVa: u64, nfdsU64: u64, isImmediate: bool, deadlineTick: u64, outIsRemote: mut &bool
+): Option[u64] {
+    outIsRemote = false
+    if nfdsU64 > u64(tcb.MAX_FDS) { return Some(~u64(21)) }
+    if nfdsU64 > 0 && fdsVa == 0 { return Some(~u64(13)) }
+    if core.net.ready { let _u24 = core.net.poll(mut &core.pool, pm) }
+    let nfds = u32(nfdsU64)
+    if hasRemotePollFds(core, pm, idx, fdsVa, nfds) {
+        let rc = prepareRemotePollState(core, pm, idx, false, isImmediate, false, nfds, fdsVa, 0, 0, deadlineTick)
+        if rc < 0 { return Some(0 -% u64(-rc)) }
+        outIsRemote = true
+        return None
+    }
+    return sysPollWithDeadline(core, pm, idx, fdsVa, nfdsU64, isImmediate, deadlineTick)
+}
+
+pub fn tryPollOrRemote(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    fdsVa: u64, nfdsU64: u64, timeoutU64: u64, outIsRemote: mut &bool
+): Option[u64] {
+    outIsRemote = false
+    let t32 = u32(timeoutU64 & 0xffff_ffff)
+    var isImm = false
+    var deadline: u64 = 0
+    if (t32 & 0x8000_0000) == 0 {
+        if t32 == 0 {
+            isImm = true
+        } else {
+            let now = arch.loadAcquireU64(&core.ticks)
+            deadline = now +% u64(t32)
+            if deadline == 0 { deadline = 1 }
+        }
+    }
+    return sysPollWithDeadlineOrRemote(core, pm, idx, fdsVa, nfdsU64, isImm, deadline, mut &outIsRemote)
+}
+
+pub fn tryPpollOrRemote(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    fdsVa: u64, nfdsU64: u64, tsVa: u64, outIsRemote: mut &bool
+): Option[u64] {
+    outIsRemote = false
+    var isImm = false
+    var deadline: u64 = 0
+    if tsVa != 0 {
+        var tsBuf: [16]byte = [0; 16]
+        if !uaccess.copyFromUser(pm, core.tcbPtr(idx)[0].regs.cr3, tsVa, mut &tsBuf) {
+            return Some(~u64(13))
+        }
+        let sec  = ring.getU64LE(&tsBuf, 0)
+        let nsec = ring.getU64LE(&tsBuf, 8)
+        if (sec >> 63) != 0 || (nsec >> 63) != 0 || nsec >= 1_000_000_000 {
+            return Some(~u64(21))
+        }
+        if sec == 0 && nsec == 0 {
+            isImm = true
+        } else {
+            let secC = if sec > 1_000_000_000 { u64(1_000_000_000) } else { sec }
+            var ms = secC * 1000 + (nsec + 999_999) / 1_000_000
+            if ms == 0 { ms = 1 }
+            let now = arch.loadAcquireU64(&core.ticks)
+            deadline = now +% ms
+            if deadline == 0 { deadline = 1 }
+        }
+    }
+    return sysPollWithDeadlineOrRemote(core, pm, idx, fdsVa, nfdsU64, isImm, deadline, mut &outIsRemote)
+}
+
 fn sysPollWithDeadline(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -2149,7 +2574,7 @@ fn tryCompleteSelect(
     return totalBits
 }
 
-pub fn sysSelect(
+pub fn trySelectOrRemote(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
     idx: int,
@@ -2158,8 +2583,10 @@ pub fn sysSelect(
     wVa: u64,
     eVa: u64,
     tmoVa: u64,
-    isNsec: bool
+    isNsec: bool,
+    outIsRemote: mut &bool
 ): Option[u64] {
+    outIsRemote = false
     if (nfdsU64 >> 31) != 0 || nfdsU64 > 1024 {
         return Some(~u64(21)) // -EINVAL
     }
@@ -2194,12 +2621,33 @@ pub fn sysSelect(
 
     if core.net.ready { let _u25 = core.net.poll(mut &core.pool, pm) }
     let nfds = if nfdsU64 > u64(tcb.MAX_FDS) { u32(tcb.MAX_FDS) } else { u32(nfdsU64) }
+    if hasRemoteSelectFds(core, pm, idx, nfds, rVa, wVa, eVa) {
+        let rc = prepareRemotePollState(core, pm, idx, true, isImm, false, nfds, rVa, wVa, eVa, deadline)
+        if rc < 0 { return Some(0 -% u64(-rc)) }
+        outIsRemote = true
+        return None
+    }
     let res  = tryCompleteSelect(core, pm, idx, nfds, rVa, wVa, eVa, isImm)
     if res < 0 { return Some(0 -% u64(-res)) }
     if res > 0 || isImm { return Some(u64(res)) }
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
     core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitSelect{nfds: nfds, readFdsVa: rVa, writeFdsVa: wVa, exceptFdsVa: eVa, deadlineTick: deadline}
     return None
+}
+
+pub fn sysSelect(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    nfdsU64: u64,
+    rVa: u64,
+    wVa: u64,
+    eVa: u64,
+    tmoVa: u64,
+    isNsec: bool
+): Option[u64] {
+    var unused = false
+    return trySelectOrRemote(core, pm, idx, nfdsU64, rVa, wVa, eVa, tmoVa, isNsec, mut &unused)
 }
 
 pub fn sysEpollCreate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, flags: u64): u64 {
@@ -2749,51 +3197,77 @@ pub fn serviceEventFdWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, targ
     }
 }
 
+pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, now: u64, outIsRemote: mut &bool) {
+    outIsRemote = false
+    var isWaiting = false
+    match core.tcbPtr(t)[0].state {
+        tcb.TaskState.Waiting { isWaiting = true }
+        else {}
+    }
+    if !isWaiting { return }
+    match core.tcbPtr(t)[0].cont {
+        tcb.SyscallCont.WaitPoll(fdsVa, nfds, deadlineTick) {
+            let timedOut = (deadlineTick != 0 && now >= deadlineTick)
+            if hasRemotePollFds(core, pm, t, fdsVa, nfds) {
+                let rc = prepareRemotePollState(core, pm, t, false, false, timedOut, nfds, fdsVa, 0, 0, deadlineTick)
+                if rc < 0 {
+                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
+                    core.tcbPtr(t)[0].regs.rax = 0 -% u64(-rc)
+                    core.enqueueReadySlot(u16(t))
+                    return
+                }
+                outIsRemote = true
+                return
+            }
+            let res = tryCompletePoll(core, pm, t, fdsVa, nfds, timedOut)
+            if res != 0 || timedOut {
+                core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
+                core.tcbPtr(t)[0].regs.rax = if res < 0 { 0 -% u64(-res) } else { u64(res) }
+                core.enqueueReadySlot(u16(t))
+            }
+        }
+        tcb.SyscallCont.WaitSelect(nfds, rVa, wVa, eVa, deadlineTick) {
+            let timedOut = (deadlineTick != 0 && now >= deadlineTick)
+            if hasRemoteSelectFds(core, pm, t, nfds, rVa, wVa, eVa) {
+                let rc = prepareRemotePollState(core, pm, t, true, false, timedOut, nfds, rVa, wVa, eVa, deadlineTick)
+                if rc < 0 {
+                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
+                    core.tcbPtr(t)[0].regs.rax = 0 -% u64(-rc)
+                    core.enqueueReadySlot(u16(t))
+                    return
+                }
+                outIsRemote = true
+                return
+            }
+            let res = tryCompleteSelect(core, pm, t, nfds, rVa, wVa, eVa, timedOut)
+            if res != 0 || timedOut {
+                core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
+                core.tcbPtr(t)[0].regs.rax = if res < 0 { 0 -% u64(-res) } else { u64(res) }
+                core.enqueueReadySlot(u16(t))
+            }
+        }
+        tcb.SyscallCont.WaitEpoll(epollIdx, eventsVa, maxEvents, deadlineTick) {
+            let timedOut = (deadlineTick != 0 && now >= deadlineTick)
+            let eIdx     = int(epollIdx)
+            let res      = tryCompleteEpollWait(core, pm, t, eIdx, eventsVa, maxEvents)
+            if res != 0 || timedOut {
+                core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
+                core.tcbPtr(t)[0].regs.rax = if res < 0 { 0 -% u64(-res) } else { u64(res) }
+                core.enqueueReadySlot(u16(t))
+            }
+        }
+        tcb.SyscallCont.WaitEventFd(efdIdx, userBufVa) {
+            let eIdx = int(efdIdx) & tcb.EVENTFD_MASK
+            completeEventFdWaiter(core, pm, t, eIdx, userBufVa)
+        }
+        else {}
+    }
+}
+
 pub fn serviceMuxWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64) {
     for t in 0..core.tcbLoopEnd() {
-        var isWaiting = false
-        match core.tcbPtr(t)[0].state {
-            tcb.TaskState.Waiting { isWaiting = true }
-            else {}
-        }
-        if !isWaiting {
-            continue
-        }
-        match core.tcbPtr(t)[0].cont {
-            tcb.SyscallCont.WaitPoll(fdsVa, nfds, deadlineTick) {
-                let timedOut = (deadlineTick != 0 && now >= deadlineTick)
-                let res = tryCompletePoll(core, pm, t, fdsVa, nfds, timedOut)
-                if res != 0 || timedOut {
-                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-                    core.tcbPtr(t)[0].regs.rax = if res < 0 { 0 -% u64(-res) } else { u64(res) }
-                    core.enqueueReadySlot(u16(t))
-                }
-            }
-            tcb.SyscallCont.WaitSelect(nfds, rVa, wVa, eVa, deadlineTick) {
-                let timedOut = (deadlineTick != 0 && now >= deadlineTick)
-                let res = tryCompleteSelect(core, pm, t, nfds, rVa, wVa, eVa, timedOut)
-                if res != 0 || timedOut {
-                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-                    core.tcbPtr(t)[0].regs.rax = if res < 0 { 0 -% u64(-res) } else { u64(res) }
-                    core.enqueueReadySlot(u16(t))
-                }
-            }
-            tcb.SyscallCont.WaitEpoll(epollIdx, eventsVa, maxEvents, deadlineTick) {
-                let timedOut = (deadlineTick != 0 && now >= deadlineTick)
-                let eIdx     = int(epollIdx)
-                let res      = tryCompleteEpollWait(core, pm, t, eIdx, eventsVa, maxEvents)
-                if res != 0 || timedOut {
-                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-                    core.tcbPtr(t)[0].regs.rax = if res < 0 { 0 -% u64(-res) } else { u64(res) }
-                    core.enqueueReadySlot(u16(t))
-                }
-            }
-            tcb.SyscallCont.WaitEventFd(efdIdx, userBufVa) {
-                let eIdx = int(efdIdx) & tcb.EVENTFD_MASK
-                completeEventFdWaiter(core, pm, t, eIdx, userBufVa)
-            }
-            else {}
-        }
+        var unused = false
+        checkWaitMuxTask(core, pm, t, now, mut &unused)
     }
 }
 

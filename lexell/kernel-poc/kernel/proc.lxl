@@ -645,6 +645,11 @@ fn releaseTaskLexFs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
     cleanupLexFsServer(core, pm, idx)
     cleanupLexFsClient(core, pm, idx)
     core.freeTcbCwd(pm, idx)
+    let bp = core.tcbPtrRo(idx)[0].proxyBouncePhys
+    if bp != 0 {
+        core.pool.freeFrame(pm, bp)
+        core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
+    }
     if core.tcbPtr(idx)[0].isDaemon {
         core.tcbPtr(idx)[0].isDaemon = false
         if core.daemonTaskCount > 0 { core.daemonTaskCount -= 1 }
@@ -2444,6 +2449,22 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         handleFdProxyDatagramOp(core, txPeer, pm, senderCore, callerSlot, seq, fdOp, slaClass, fdOrResId, lenOrFlags, cr3, arg1, arg2, arg3)
         return
     }
+    if fdOp == ring.FD_OP_POLL {
+        var packed: u64 = 0
+        let cnt = if lenOrFlags > 4 { 4 } else { int(lenOrFlags) }
+        for k in 0..cnt {
+            let word = if k == 0 { u32(arg1 & 0xffff_ffff) }
+                       else if k == 1 { u32(arg1 >> 32) }
+                       else if k == 2 { u32(arg2 & 0xffff_ffff) }
+                       else { u32(arg2 >> 32) }
+            let rk = byte((word >> 16) & 0xff)
+            let rid = u16(word & 0xffff)
+            let rev = fdops.fdPollEventsByRes(core, pm, 0, rk, rid, u32(0))
+            packed |= u64(rev & 0xffff) << (k * 16)
+        }
+        sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, packed, 0)
+        return
+    }
     if fdOp == ring.FD_OP_EPOLL_CTL || fdOp == ring.FD_OP_EPOLL_WAIT || fdOp == ring.FD_OP_BIND ||
        fdOp == ring.FD_OP_LISTEN || fdOp == ring.FD_OP_CONNECT || fdOp == ring.FD_OP_RELOC_CONNECT ||
        fdOp == ring.FD_OP_ACCEPT || fdOp == ring.FD_OP_SETSOCKOPT || fdOp == ring.FD_OP_GETSOCKOPT ||
@@ -2821,7 +2842,117 @@ fn handleVfioProxyAckMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
     core.enqueueReadySlot(u16(callerSlot))
 }
 
-fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: ring.KernelMsg) {
+fn advanceRemotePollOrFinish(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int, fromAck: bool
+): Option[u64] {
+    let bPhys = core.tcbPtrRo(idx)[0].proxyBouncePhys
+    if bPhys == 0 {
+        core.tcbPtr(idx)[0].cont = tcb.SyscallCont.None
+        if fromAck {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(13)
+            core.enqueueReadySlot(u16(idx))
+            return None
+        }
+        return Some(~u64(13))
+    }
+    let ps = pm.sliceMut[syscall_net.PollProxyState](bPhys, 1)
+    while true {
+        var tc: byte = 0
+        var cnt: u16 = 0
+        var a1: u64 = 0
+        var a2: u64 = 0
+        if syscall_net.nextPollBatch(mut &ps[0], mut &tc, mut &cnt, mut &a1, mut &a2) {
+            let seq = core.fdProxySeq
+            core.fdProxySeq = seq +% 1
+            core.tcbPtr(idx)[0].proxyReqSeq   = seq
+            core.tcbPtr(idx)[0].proxyWaitCore = tc
+            core.tcbPtr(idx)[0].proxyOp       = ring.FD_OP_POLL
+            core.tcbPtr(idx)[0].cont          = tcb.SyscallCont.WaitFdProxy {
+                userBufVa: bPhys, userBufVa2: 0, reqOp: ring.FD_OP_POLL, outLen: 0, dirWriteToUser: false
+            }
+            core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+            var p: [48]byte = [0; 48]
+            ring.putU32LE(mut &p, 0, seq)
+            ring.putU16LE(mut &p, 4, u16(idx))
+            ring.putU16LE(mut &p, 6, ring.FD_OP_POLL)
+            ring.putU32LE(mut &p, 12, u32(cnt))
+            ring.putU64LE(mut &p, 24, a1)
+            ring.putU64LE(mut &p, 32, a2)
+            sendToCore(core, txPeer, tc, ring.msgWithPayload(ring.OP_FD_PROXY_REQ, core.coreId, byte(48), p))
+            return None
+        }
+        let fc = syscall_net.finishPollChunk(core, pm, idx, mut &ps[0])
+        if fc == 1 { continue }
+        let res = if fc < 0 { fc } else { int(ps[0].readyCount) }
+        let isDone = (res != 0) || (ps[0].isImm != 0) || (ps[0].timedOut != 0)
+        let isSel = ps[0].isSelect != 0
+        let nfd = ps[0].nfds
+        let u0 = ps[0].userVa0
+        let u1 = ps[0].userVa1
+        let u2 = ps[0].userVa2
+        let dl = ps[0].deadlineTick
+        core.pool.freeFrame(pm, bPhys)
+        core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
+        if isDone {
+            let retVal = if res < 0 { 0 -% u64(-res) } else { u64(res) }
+            core.tcbPtr(idx)[0].cont = tcb.SyscallCont.None
+            if fromAck {
+                core.tcbPtr(idx)[0].regs.rax = retVal
+                core.enqueueReadySlot(u16(idx))
+                return None
+            }
+            return Some(retVal)
+        }
+        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+        core.tcbPtr(idx)[0].cont = if isSel {
+            tcb.SyscallCont.WaitSelect{nfds: nfd, readFdsVa: u0, writeFdsVa: u1, exceptFdsVa: u2, deadlineTick: dl}
+        } else {
+            tcb.SyscallCont.WaitPoll{fdsUserVa: u0, nfds: nfd, deadlineTick: dl}
+        }
+        return None
+    }
+    return None
+}
+
+pub fn sysPollOption(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int,
+    fdsVa: u64, nfdsU64: u64, tmoOrTsVa: u64, isPpoll: bool
+): Option[u64] {
+    var isRemote = false
+    let res = if isPpoll {
+        syscall_net.tryPpollOrRemote(core, pm, idx, fdsVa, nfdsU64, tmoOrTsVa, mut &isRemote)
+    } else {
+        syscall_net.tryPollOrRemote(core, pm, idx, fdsVa, nfdsU64, tmoOrTsVa, mut &isRemote)
+    }
+    if isRemote {
+        return advanceRemotePollOrFinish(core, txPeer, pm, idx, false)
+    }
+    return res
+}
+
+pub fn sysSelectOption(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int,
+    nfdsU64: u64, rVa: u64, wVa: u64, eVa: u64, tmoVa: u64, isNsec: bool
+): Option[u64] {
+    var isRemote = false
+    let res = syscall_net.trySelectOrRemote(core, pm, idx, nfdsU64, rVa, wVa, eVa, tmoVa, isNsec, mut &isRemote)
+    if isRemote {
+        return advanceRemotePollOrFinish(core, txPeer, pm, idx, false)
+    }
+    return res
+}
+
+pub fn serviceAllMuxWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, now: u64) {
+    for t in 0..core.tcbLoopEnd() {
+        var isRemote = false
+        syscall_net.checkWaitMuxTask(core, pm, t, now, mut &isRemote)
+        if isRemote {
+            let _u = advanceRemotePollOrFinish(core, txPeer, pm, t, true)
+        }
+    }
+}
+
+fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
     let reqSeq     = ring.getU32LE(&msg.payload, 0)
     let callerSlot = int(ring.getU16LE(&msg.payload, 4))
     let retRax     = ring.getU64LE(&msg.payload, 8)
@@ -2844,6 +2975,18 @@ fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: ring.
     }
     if !matched { return }
     let bPhys = core.tcbPtrRo(callerSlot)[0].proxyBouncePhys
+    if rOp == ring.FD_OP_POLL {
+        if bPhys == 0 {
+            core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+            core.tcbPtr(callerSlot)[0].regs.rax = ~u64(13)
+            core.enqueueReadySlot(u16(callerSlot))
+            return
+        }
+        let ps = pm.sliceMut[syscall_net.PollProxyState](bPhys, 1)
+        syscall_net.applyPollBatchAck(mut &ps[0], retRax)
+        let _u = advanceRemotePollOrFinish(core, txPeer, pm, callerSlot, true)
+        return
+    }
     if bPhys != 0 {
         if rOp != ring.FD_OP_LEXFS_REQ {
             core.pool.freeFrame(pm, bPhys)
@@ -3560,7 +3703,7 @@ pub fn handleInboundMsg(
         ring.OP_VFIO_PROXY_REQ  { handleVfioProxyReqMsg(core, txPeer, pm, msg) }
         ring.OP_VFIO_PROXY_ACK  { handleVfioProxyAckMsg(core, txPeer, pm, msg) }
         ring.OP_FD_PROXY_REQ    { handleFdProxyReq(core, txPeer, pm, msg.senderCore, msg) }
-        ring.OP_FD_PROXY_ACK    { handleFdProxyAckMsg(core, pm, msg) }
+        ring.OP_FD_PROXY_ACK    { handleFdProxyAckMsg(core, txPeer, pm, msg) }
         ring.OP_MOUNT_REG {
             if core.coreId == 0 {
                 let sCore    = msg.payload[0]
@@ -5252,6 +5395,11 @@ fn cleanupSiblingThreads(
             if core.lastFpuTcbPtr == tPtr { core.lastFpuTcbPtr = 0 }
             freeDynFpuIfNeeded(core, pm, t)
             core.freeTcbCwd(pm, t)
+            let bp = core.tcbPtrRo(t)[0].proxyBouncePhys
+            if bp != 0 {
+                core.pool.freeFrame(pm, bp)
+                core.tcbPtr(t)[0].proxyBouncePhys = u64(0)
+            }
             releaseTaskNetBridge(core, pm, t)
             releaseTaskBlk3(core, pm, t)
             vfio.releaseAllForTcb(
@@ -5813,6 +5961,11 @@ pub fn exitThreadOnly(
     exitRobustList(core, txPeer, pm, idx)
 
     core.freeTcbCwd(pm, idx)
+    let bp = core.tcbPtrRo(idx)[0].proxyBouncePhys
+    if bp != 0 {
+        core.pool.freeFrame(pm, bp)
+        core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
+    }
     releaseTaskNetBridge(core, pm, idx)
     releaseTaskBlk3(core, pm, idx)
     if core.coreId != 0 {
