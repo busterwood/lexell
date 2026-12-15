@@ -40,6 +40,7 @@ import "./acpi"
 import "./lexfs"
 import "./procfs"
 import "./fdops"
+import "./net"
 import "./syscall_net"
 import "./pty"
 import "./vm_ept"
@@ -1752,6 +1753,7 @@ pub fn bspMain(
     if step == 24 { return runStep24(core0, pm) }
     if step == 25 { return runStep25(core0, pm) }
     if step == 26 { return runStep26(core0, pm, mut &r01) }
+    if step == 27 { return runStep27(core0, pm) }
 
     return 999
 }
@@ -2238,6 +2240,90 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     if !apicOk { return 2614 }
     return 0
 }
+
+fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let baseLive = core0.pool.livePages()
+    let kCr3 = match vm.newUserPml4(mut &core0.pool, pm, core0.kernelCr3) {
+        Ok(c) { c } Err(_) { return 2701 }
+    }
+    let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, kCr3) {
+        Ok(c) { c } Err(_) { return 2702 }
+    }
+    let uPg = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2703 } }
+    let _m0 = match vm.mapUserPage(mut &core0.pool, pm, uCr3, 0x0040_0000, uPg, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) { true } Err(_) { return 2704 }
+    }
+    let uBytes = pm.sliceMut[byte](uPg, 4096)
+
+    // Entry 0: 100.64.0.10:5432, ownerTeamId=1, allowedTeamsMask=(1<<0)|(1<<1)=0x3
+    ring.putU32LE(mut &uBytes, 0, 0x6440_000a); ring.putU16LE(mut &uBytes, 4, 5432)
+    ring.putU32LE(mut &uBytes, 8, 0x0a2a_000c); ring.putU16LE(mut &uBytes, 12, 15432)
+    ring.putU32LE(mut &uBytes, 16, 1001); ring.putU32LE(mut &uBytes, 20, 1)
+    ring.putU16LE(mut &uBytes, 24, 1000); ring.putU16LE(mut &uBytes, 26, 1)
+    ring.putU64LE(mut &uBytes, 32, u64(0x3))
+
+    // Entry 1: 100.64.0.11:8080, ownerTeamId=1, allowedTeamsMask=(1<<0)|(1<<1)|(1<<2)=0x7
+    ring.putU32LE(mut &uBytes, 40, 0x6440_000b); ring.putU16LE(mut &uBytes, 44, 8080)
+    ring.putU32LE(mut &uBytes, 48, 0x0a2a_000c); ring.putU16LE(mut &uBytes, 52, 18080)
+    ring.putU32LE(mut &uBytes, 56, 1002); ring.putU32LE(mut &uBytes, 60, 1)
+    ring.putU16LE(mut &uBytes, 64, 1000); ring.putU16LE(mut &uBytes, 66, 1)
+    ring.putU64LE(mut &uBytes, 72, u64(0x7))
+
+    // Entry 2: 100.64.0.12:9090, ownerTeamId=1, allowedTeamsMask=0 (fail-closed)
+    ring.putU32LE(mut &uBytes, 80, 0x6440_000c); ring.putU16LE(mut &uBytes, 84, 9090)
+    ring.putU32LE(mut &uBytes, 88, 0x0a2a_000c); ring.putU16LE(mut &uBytes, 92, 19090)
+    ring.putU32LE(mut &uBytes, 96, 1003); ring.putU32LE(mut &uBytes, 100, 1)
+    ring.putU16LE(mut &uBytes, 104, 1000); ring.putU16LE(mut &uBytes, 106, 1)
+    ring.putU64LE(mut &uBytes, 112, u64(0))
+
+    core0.tcbs()[0].caps = tcb.CAP_ALL
+    core0.tcbs()[0].regs.cr3 = uCr3
+    let oldPool = core0.net.vipTablePhys
+    if syscall_net.sysSetVipTable(core0, pm, 0, 0x0040_0000, 3) != 0 { return 2705 }
+    let _ = oldPool
+    if core0.net.vipTablePhys == 0 || core0.net.vipCount != 3 { return 2706 }
+
+    var sc0 = tcb.zeroServiceCtx(); sc0.teamId = 0
+    var sc1 = tcb.zeroServiceCtx(); sc1.teamId = 1; sc1.serviceId = 1001
+    var sc2 = tcb.zeroServiceCtx(); sc2.teamId = 2; sc2.serviceId = 2001
+    var scBad = tcb.zeroServiceCtx(); scBad.teamId = 64; scBad.serviceId = 9999
+    if !core0.setServiceCtx(pm, 0, sc0) { return 2707 }
+    if !core0.setServiceCtx(pm, 1, sc1) { return 2708 }
+    if !core0.setServiceCtx(pm, 2, sc2) { return 2709 }
+    if !core0.setServiceCtx(pm, 3, scBad) { return 2710 }
+
+    var ve = net.zeroVipRoute()
+    if !core0.net.lookupVip(pm, 0x6440_000a, 5432, mut &ve) { return 2711 }
+    if !syscall_net.isVipAllowedForCaller(core0, pm, 0, &ve) { return 2712 }
+    if !syscall_net.isVipAllowedForCaller(core0, pm, 1, &ve) { return 2713 }
+    if syscall_net.isVipAllowedForCaller(core0, pm, 2, &ve) { return 2714 }
+    if syscall_net.isVipAllowedForCaller(core0, pm, 3, &ve) { return 2715 }
+
+    if !core0.net.lookupVip(pm, 0x6440_000b, 8080, mut &ve) { return 2716 }
+    if !syscall_net.isVipAllowedForCaller(core0, pm, 2, &ve) { return 2717 }
+
+    if !core0.net.lookupVip(pm, 0x6440_000c, 9090, mut &ve) { return 2718 }
+    if syscall_net.isVipAllowedForCaller(core0, pm, 0, &ve) { return 2719 }
+    if syscall_net.isVipAllowedForCaller(core0, pm, 1, &ve) { return 2720 }
+    if syscall_net.isVipAllowedForCaller(core0, pm, 2, &ve) { return 2721 }
+
+    // Underlay port fencing checks (9440..9442 and 30000..39999)
+    if syscall_net.isTenantUnderlayPortBlocked(core0, pm, 0, 9440) { return 2722 }
+    if syscall_net.isTenantUnderlayPortBlocked(core0, pm, 0, 30001) { return 2723 }
+    if !syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 9440) { return 2724 }
+    if !syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 9442) { return 2725 }
+    if !syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 30000) { return 2726 }
+    if !syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 39999) { return 2727 }
+    if syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 8080) { return 2728 }
+
+    if syscall_net.sysSetVipTable(core0, pm, 0, 0, 0) != 0 { return 2729 }
+    core0.freeServiceCtx(pm)
+    let _f1 = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
+    let _f2 = vm.freeUserAddressSpace(mut &core0.pool, pm, kCr3)
+    core0.tcbs()[0].regs.cr3 = u64(0)
+    if core0.pool.livePages() != baseLive { return 2730 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -2703,6 +2789,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 26 (BM1 Multi-DRHD/RMRR/IVMD/x2APIC) failed rc=%d\\n", rc); return 1; }
     printf("PASS BM1 Host: Multi-DRHD scope, DMAR RMRR + IVRS IVMD, 1:1 mapIdentityRange (0 leaked frames) & u32 x2APIC > 255\\n");
+
+    /* ---- Step 27: Gate 62a Host VipRouteEntry (40B/order-5) + Fail-Closed Team Fencing ---- */
+    rc = bspMain(27, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 27 (Gate 62a VipRouteEntry/Team Fencing) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Gate 62a Host: VipRouteEntry 40B order-5 slab, fail-closed ACL bitmask & underlay port fencing (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

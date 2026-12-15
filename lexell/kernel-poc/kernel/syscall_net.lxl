@@ -322,10 +322,34 @@ pub fn sysBind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64,
     return 0
 }
 
-fn isTenantMgmtPortBlocked(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dstPort: u16): bool {
-    if dstPort < 9440 || dstPort > 9442 { return false }
+fn isTenantTask(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
     if core.serviceCtxPhys == 0 { return false }
-    return core.getServiceCtx(pm, idx).serviceId != 0
+    let s = core.getServiceCtx(pm, idx)
+    return s.serviceId != 0 || s.teamId != 0
+}
+fn isTenantMgmtPortBlocked(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dstPort: u16): bool {
+    return dstPort >= 9440 && dstPort <= 9442 && isTenantTask(core, pm, idx)
+}
+pub fn isTenantUnderlayPortBlocked(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dstPort: u16): bool {
+    return ((dstPort >= 9440 && dstPort <= 9442) || (dstPort >= 30000 && dstPort <= 39999)) && isTenantTask(core, pm, idx)
+}
+pub fn isVipAllowedForCaller(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ve: &net.VipRouteEntry): bool {
+    let callerTeam = core.getServiceCtx(pm, idx).teamId
+    if callerTeam > 63 { return false }
+    return (ve.allowedTeamsMask & (u64(1) << int(callerTeam))) != 0
+}
+fn resolveTenantDst(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dstIp: mut &u32, dstPort: mut &u16, veOut: mut &net.VipRouteEntry, isVip: mut &bool): u64 {
+    if (dstIp & 0xffc0_0000) == 0x6440_0000 {
+        isVip = true
+        if !core.net.lookupVip(pm, dstIp, dstPort, veOut) { return ~u64(110) }
+        if !isVipAllowedForCaller(core, pm, idx, veOut) { return ~u64(12) }
+        if isTenantMgmtPortBlocked(core, pm, idx, dstPort) || isTenantMgmtPortBlocked(core, pm, idx, veOut.targetPort) { return ~u64(12) }
+        dstIp = veOut.targetIp; dstPort = veOut.targetPort
+        return 0
+    }
+    isVip = false
+    if isTenantUnderlayPortBlocked(core, pm, idx, dstPort) { return ~u64(12) }
+    return 0
 }
 
 pub fn sysConnect(
@@ -370,23 +394,17 @@ pub fn sysConnect(
     if dstIp == 0 {
         dstIp = net.LOOPBACK_IP
     }
-    if isTenantMgmtPortBlocked(core, pm, idx, dstPort) {
-        return Some(~u64(12)) // -EACCES (-13)
-    }
-    if (dstIp & 0xffc0_0000) == 0x6440_0000 {
-        var ve = net.VipRouteEntry{ vipIp: 0, vipPort: 0, flags: 0, targetIp: 0, targetPort: 0, qosClass: 0, enclaveId: 0, serviceId: 0, generation: 0, weight: 0, rsv: 0 }
-        if !core.net.lookupVip(pm, dstIp, dstPort, mut &ve) {
-            return Some(~u64(110)) // -ECONNREFUSED
-        }
-        if isTenantMgmtPortBlocked(core, pm, idx, ve.targetPort) {
-            return Some(~u64(12)) // -EACCES (-13)
-        }
+    let origIp = dstIp
+    let origPort = dstPort
+    var ve = net.zeroVipRoute()
+    var isVip = false
+    let trc = resolveTenantDst(core, pm, idx, mut &dstIp, mut &dstPort, mut &ve, mut &isVip)
+    if trc != 0 { return Some(trc) }
+    if isVip {
         let _ = core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
             lwEnabled: 1, lwStale: 0, lwQos: ve.qosClass, ownerTcb: byte(idx),
-            lwEnclaveId: u16(ve.enclaveId), logicalPort: dstPort, lwServiceId: ve.serviceId, lwGen: ve.generation, logicalIp: dstIp
+            lwEnclaveId: u16(ve.enclaveId), logicalPort: origPort, lwServiceId: ve.serviceId, lwGen: ve.generation, logicalIp: origIp
         })
-        dstIp   = ve.targetIp
-        dstPort = ve.targetPort
     } else {
         core.net.clearSockLw(pm, sIdx)
     }
@@ -1070,7 +1088,10 @@ fn sendToUdpFromUser(
         if pr < 0 { return 0 -% u64(-pr) }
         if dstIp == 0 { dstIp = net.LOOPBACK_IP }
     } else if dstIp == 0 || dstPort == 0 { return ~u64(106) }
-    if isTenantMgmtPortBlocked(core, pm, idx, dstPort) { return ~u64(12) } // -EACCES (-13)
+    var ve = net.zeroVipRoute()
+    var isVip = false
+    let trc = resolveTenantDst(core, pm, idx, mut &dstIp, mut &dstPort, mut &ve, mut &isVip)
+    if trc != 0 { return trc }
     if count > 1472 { return ~u64(89) }
     var ubuf: [1472]byte = [0; 1472]
     if count > 0 && !uaccess.copyFromUser(pm, cr3, bufVa, mut &ubuf[0..int(count)]) { return ~u64(13) }
@@ -1085,13 +1106,17 @@ pub fn sysSendTo(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u6
     let sIdx = int(sRes)
     let nonBlock = ((fe.flags & tcb.FD_FLAG_NONBLOCK) != 0) || ((flags & 0x40) != 0)
     if core.net.sockets()[sIdx].sockKind == net.SOCK_KIND_UDP { return Some(sendToUdpFromUser(core, pm, idx, sIdx, bufVa, count, addrVa, addrLen)) }
-    if isTenantMgmtPortBlocked(core, pm, idx, core.net.sockets()[sIdx].remotePort) { return Some(~u64(12)) }
+    let rPort = core.net.sockets()[sIdx].remotePort
+    let tcpBlocked = if core.net.isLwEnabled(pm, sIdx) { isTenantMgmtPortBlocked(core, pm, idx, rPort) } else { isTenantUnderlayPortBlocked(core, pm, idx, rPort) }
+    if tcpBlocked { return Some(~u64(12)) }
     if addrVa != 0 {
         var dstIp: u32 = 0
         var dstPort: u16 = 0
-        if parseSockAddrIn(pm, core.tcbs()[idx].regs.cr3, addrVa, addrLen, mut &dstIp, mut &dstPort) == 0 &&
-           isTenantMgmtPortBlocked(core, pm, idx, dstPort) {
-            return Some(~u64(12))
+        if parseSockAddrIn(pm, core.tcbs()[idx].regs.cr3, addrVa, addrLen, mut &dstIp, mut &dstPort) == 0 {
+            var ve = net.zeroVipRoute()
+            var isVip = false
+            let trc = resolveTenantDst(core, pm, idx, mut &dstIp, mut &dstPort, mut &ve, mut &isVip)
+            if trc != 0 { return Some(trc) }
         }
     }
     let wr = trySocketWriteOrPark(core, pm, idx, sIdx, bufVa, count, !nonBlock)
@@ -1167,9 +1192,10 @@ fn sendMsgUdpFromUser(
     } else if dstIp == 0 || dstPort == 0 {
         return ~u64(106) // -ENOTCONN
     }
-    if isTenantMgmtPortBlocked(core, pm, idx, dstPort) {
-        return ~u64(12) // -EACCES (-13)
-    }
+    var ve = net.zeroVipRoute()
+    var isVip = false
+    let trc = resolveTenantDst(core, pm, idx, mut &dstIp, mut &dstPort, mut &ve, mut &isVip)
+    if trc != 0 { return trc }
     var ubuf: [1472]byte = [0; 1472]
     var uoff = 0
     for i in 0..int(msgIovLen) {
@@ -1299,15 +1325,17 @@ pub fn sysSendMsg(
     if core.net.sockets()[sIdx].sockKind == net.SOCK_KIND_UDP {
         return sendMsgUdpFromUser(core, pm, idx, cr3, sIdx, msgName, msgNameLen, msgIov, msgIovLen)
     }
-    if isTenantMgmtPortBlocked(core, pm, idx, core.net.sockets()[sIdx].remotePort) {
-        return ~u64(12) // -EACCES (-13)
-    }
+    let rPort = core.net.sockets()[sIdx].remotePort
+    let tcpBlocked = if core.net.isLwEnabled(pm, sIdx) { isTenantMgmtPortBlocked(core, pm, idx, rPort) } else { isTenantUnderlayPortBlocked(core, pm, idx, rPort) }
+    if tcpBlocked { return ~u64(12) }
     if msgName != 0 {
         var dstIp: u32 = 0
         var dstPort: u16 = 0
-        if parseSockAddrIn(pm, cr3, msgName, msgNameLen, mut &dstIp, mut &dstPort) == 0 &&
-           isTenantMgmtPortBlocked(core, pm, idx, dstPort) {
-            return ~u64(12) // -EACCES (-13)
+        if parseSockAddrIn(pm, cr3, msgName, msgNameLen, mut &dstIp, mut &dstPort) == 0 {
+            var ve = net.zeroVipRoute()
+            var isVip = false
+            let trc = resolveTenantDst(core, pm, idx, mut &dstIp, mut &dstPort, mut &ve, mut &isVip)
+            if trc != 0 { return trc }
         }
     }
     return sendMsgTcpFromUser(core, pm, cr3, sIdx, msgIov, msgIovLen)
@@ -2171,30 +2199,28 @@ pub fn sysSetVipTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, u
     if (core.tcbs()[idx].caps & tcb.CAP_NET_PRIV) == 0 { return ~u64(0) }
     if count > u64(net.VIP_MAX_ENTRIES) { return ~u64(21) }
     if count == 0 {
-        if core.net.vipTablePhys != 0 { core.pool.freeOrder(pm, core.net.vipTablePhys, 4); core.net.vipTablePhys = 0 }
+        if core.net.vipTablePhys != 0 { core.pool.freeOrder(pm, core.net.vipTablePhys, 5); core.net.vipTablePhys = 0 }
         core.net.vipCount = 0
         return 0
     }
     if userBufVa == 0 { return ~u64(13) }
-    let newPhys = match core.pool.allocOrder(pm, 4) {
+    let newPhys = match core.pool.allocOrderZeroed(pm, 5) {
         Some(p) { p }
         None    { return ~u64(11) }
     }
-    let zw = pm.sliceMut[u64](newPhys, 8192)
-    for z in 0..8192 { zw[z] = 0 }
     let tbl = pm.sliceMut[net.VipRouteEntry](newPhys, net.VIP_HASH_SLOTS)
     let cr3 = core.tcbs()[idx].regs.cr3
-    var batch: [512]byte = [0; 512]
+    var batch: [640]byte = [0; 640]
     var done: int = 0
     let total = int(count)
     while done < total {
         let step = if (total - done) > 16 { 16 } else { total - done }
-        if !uaccess.copyFromUser(pm, cr3, userBufVa + u64(done) * 32, mut &batch[0..(step * 32)]) {
-            core.pool.freeOrder(pm, newPhys, 4)
+        if !uaccess.copyFromUser(pm, cr3, userBufVa + u64(done) * 40, mut &batch[0..(step * 40)]) {
+            core.pool.freeOrder(pm, newPhys, 5)
             return ~u64(13)
         }
         for i in 0..step {
-            let off = i * 32
+            let off = i * 40
             let vipIp = ring.getU32LE(&batch, off + 0)
             if vipIp == 0 { continue }
             let ve = net.VipRouteEntry{
@@ -2207,8 +2233,10 @@ pub fn sysSetVipTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, u
                 enclaveId: batch[off + 15],
                 serviceId: ring.getU32LE(&batch, off + 16),
                 generation: ring.getU32LE(&batch, off + 20),
-                weight: ring.getU32LE(&batch, off + 24),
-                rsv: ring.getU32LE(&batch, off + 28)
+                weight: ring.getU16LE(&batch, off + 24),
+                ownerTeamId: ring.getU16LE(&batch, off + 26),
+                rsv: ring.getU32LE(&batch, off + 28),
+                allowedTeamsMask: ring.getU64LE(&batch, off + 32)
             }
             var slot = net.vipHash(ve.vipIp, ve.vipPort)
             for _p in 0..net.VIP_HASH_SLOTS {
@@ -2224,7 +2252,7 @@ pub fn sysSetVipTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, u
     let oldPhys = core.net.vipTablePhys
     core.net.vipTablePhys = newPhys
     core.net.vipCount = u16(count)
-    if oldPhys != 0 { core.pool.freeOrder(pm, oldPhys, 4) }
+    if oldPhys != 0 { core.pool.freeOrder(pm, oldPhys, 5) }
     return 0
 }
 

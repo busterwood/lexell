@@ -3426,6 +3426,499 @@ def test_gate61_hybrid_pqc_and_cnsa2(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate62a_multi_team_enclaves(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 62a] Verifying Multi-Team Enclaves, Encrypted Team Secrets, Scoped DNS & Ring-0 Team Fencing...")
+    g62_dir = tmpdir / "gate62a_lexplex"
+    g62_dir.mkdir(parents=True, exist_ok=True)
+    lexplex_bin, probe_bin = compile_lexplex_bins(g62_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
+
+    init_elf = g62_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"), "-o", str(init_elf),
+    ])
+
+    auth_src = r"""
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void read_text(const char *path, char *buf, size_t cap) {
+    buf[0] = '\0';
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    size_t n = fread(buf, 1, cap - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    int port = (argc > 1) ? atoi(argv[1]) : 18080;
+
+    struct stat st;
+    int mode = 0;
+    if (stat("/run/team-secrets/LEDGER_TOKEN", &st) == 0) {
+        mode = (int)(st.st_mode & 0777);
+    }
+    char secret[128] = "";
+    read_text("/run/team-secrets/LEDGER_TOKEN", secret, sizeof(secret));
+    char resolv[256] = "";
+    read_text("/etc/resolv.conf", resolv, sizeof(resolv));
+    unsigned uid = (unsigned)getuid();
+    int resolv_ok = (strstr(resolv, "search payments.lex svc.lex") != NULL);
+
+    printf("PAYMENTS_AUTHORIZER_READY uid=%u mode=%o resolv_ok=%d\n", uid, mode, resolv_ok);
+    fflush(stdout);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 1;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 2;
+    if (listen(srv, 16) != 0) return 3;
+
+    char body[512];
+    int blen = snprintf(body, sizeof(body), "AUTH_OK uid=%u mode=%o resolv_ok=%d secret=%s\n",
+                        uid, mode, resolv_ok, secret);
+    char resp[768];
+    int rlen = snprintf(resp, sizeof(resp),
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                        blen, body);
+    while (1) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) continue;
+        char req[256];
+        (void)read(c, req, sizeof(req));
+        size_t off = 0;
+        while (off < (size_t)rlen) {
+            ssize_t w = write(c, resp + off, (size_t)rlen - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(c);
+    }
+    return 0;
+}
+"""
+    exec_check_src = r"""
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(void) {
+    char secret[128] = "";
+    FILE *f = fopen("/run/team-secrets/LEDGER_TOKEN", "r");
+    if (f) {
+        size_t n = fread(secret, 1, sizeof(secret) - 1, f);
+        secret[n] = '\0';
+        fclose(f);
+    }
+    char resolv[256] = "";
+    FILE *rf = fopen("/etc/resolv.conf", "r");
+    if (rf) {
+        size_t n = fread(resolv, 1, sizeof(resolv) - 1, rf);
+        resolv[n] = '\0';
+        fclose(rf);
+    }
+    int r_ok = (strstr(resolv, "search payments.lex svc.lex") != NULL);
+    printf("EXEC_OK uid=%u resolv_ok=%d secret=%s\n", (unsigned)getuid(), r_ok, secret);
+    return 0;
+}
+"""
+    ledger_src = r"""
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 15432;
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 1;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 2;
+    if (listen(srv, 16) != 0) return 3;
+    while (1) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) continue;
+        const char *msg = "LEDGER_PRIVATE_DATA\n";
+        (void)write(c, msg, strlen(msg));
+        close(c);
+    }
+    return 0;
+}
+"""
+    cli_src = r"""
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static int resolve_v4(const char *host, const char *port, struct sockaddr_in *out) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo(host, port, &hints, &res);
+    if (rc != 0 || !res) return -1;
+    memcpy(out, res->ai_addr, sizeof(*out));
+    freeaddrinfo(res);
+    return 0;
+}
+
+static int expect_eacces_tcp(const struct sockaddr_in *sa) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return 0;
+    int rc = connect(s, (const struct sockaddr *)sa, sizeof(*sa));
+    int err = errno;
+    close(s);
+    return (rc != 0 && err == EACCES) ? 1 : 0;
+}
+
+static int expect_eacces_udp(const struct sockaddr_in *sa) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return 0;
+    const char msg[] = "PING";
+    ssize_t rc = sendto(s, msg, 4, 0, (const struct sockaddr *)sa, sizeof(*sa));
+    int err = errno;
+    close(s);
+    return (rc < 0 && err == EACCES) ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stderr, NULL, _IONBF, 0);
+    int http_port = (argc > 1) ? atoi(argv[1]) : 18082;
+    const char *n1_ip = (argc > 2) ? argv[2] : "10.42.0.12";
+    const char *n2_ip = (argc > 3) ? argv[3] : "10.42.0.13";
+    fprintf(stderr, "CLI_START port=%d n1=%s n2=%s\n", http_port, n1_ip, n2_ip);
+
+    char resolv[256] = "";
+    FILE *rf = fopen("/etc/resolv.conf", "r");
+    if (rf) {
+        size_t n = fread(resolv, 1, sizeof(resolv) - 1, rf);
+        resolv[n] = '\0';
+        fclose(rf);
+    }
+    int resolv_ok = (strstr(resolv, "search checkout.lex svc.lex") != NULL && strstr(resolv, n2_ip) != NULL);
+    int no_pay_secret = (access("/run/team-secrets/LEDGER_TOKEN", F_OK) != 0) ? 1 : 0;
+
+    struct sockaddr_in auth_sa, led_sa;
+    int dns_auth_ok = (resolve_v4("authorizer.payments.lex", "8080", &auth_sa) == 0) ? 1 : 0;
+    int dns_led_ok = (resolve_v4("ledger-db.payments.lex", "5432", &led_sa) == 0) ? 1 : 0;
+    fprintf(stderr, "CLI_DNS auth=%d led=%d\n", dns_auth_ok, dns_led_ok);
+
+    int auth_ok = 0;
+    char auth_body[512] = "";
+    if (dns_auth_ok) {
+        for (int attempt = 0; attempt < 25; attempt++) {
+            int s = socket(AF_INET, SOCK_STREAM, 0);
+            if (s >= 0) {
+                if (connect(s, (struct sockaddr *)&auth_sa, sizeof(auth_sa)) == 0) {
+                    const char *req = "GET / HTTP/1.1\r\nHost: authorizer.payments.lex\r\nConnection: close\r\n\r\n";
+                    (void)write(s, req, strlen(req));
+                    size_t tot = 0;
+                    while (tot + 1 < sizeof(auth_body)) {
+                        ssize_t r = read(s, auth_body + tot, sizeof(auth_body) - 1 - tot);
+                        if (r <= 0) break;
+                        tot += (size_t)r;
+                    }
+                    auth_body[tot] = '\0';
+                    close(s);
+                    if (strstr(auth_body, "200 OK") && strstr(auth_body, "AUTH_OK") &&
+                        strstr(auth_body, "mode=400") && strstr(auth_body, "pay-secret-9981")) {
+                        auth_ok = 1;
+                    }
+                    break;
+                }
+                close(s);
+            }
+            usleep(10000);
+        }
+    }
+
+    int led_tcp_eacces = dns_led_ok ? expect_eacces_tcp(&led_sa) : 0;
+    int led_udp_eacces = dns_led_ok ? expect_eacces_udp(&led_sa) : 0;
+
+    struct sockaddr_in raw_sa;
+    memset(&raw_sa, 0, sizeof(raw_sa));
+    raw_sa.sin_family = AF_INET;
+    inet_pton(AF_INET, n1_ip, &raw_sa.sin_addr);
+    raw_sa.sin_port = htons(9440);
+    int raw_9440 = expect_eacces_tcp(&raw_sa);
+    int raw_9440_udp = expect_eacces_udp(&raw_sa);
+    raw_sa.sin_port = htons(9442);
+    int raw_9442 = expect_eacces_tcp(&raw_sa);
+    raw_sa.sin_port = htons(30001);
+    int raw_30001 = expect_eacces_tcp(&raw_sa);
+    int raw_30001_udp = expect_eacces_udp(&raw_sa);
+    raw_sa.sin_port = htons(39999);
+    int raw_39999 = expect_eacces_tcp(&raw_sa);
+
+    int all_ok = resolv_ok && no_pay_secret && dns_auth_ok && dns_led_ok && auth_ok &&
+                 led_tcp_eacces && led_udp_eacces && raw_9440 && raw_9440_udp &&
+                 raw_9442 && raw_30001 && raw_30001_udp && raw_39999;
+
+    char result_line[512];
+    int rlen = snprintf(
+        result_line, sizeof(result_line),
+        "%s resolv_ok=%d no_pay_secret=%d dns_ok=%d/%d auth_ok=%d led_eacces=%d/%d raw_eacces=%d/%d/%d/%d/%d/%d\n",
+        all_ok ? "GATE62A_CLIENT_PASS" : "GATE62A_CLIENT_FAIL",
+        resolv_ok, no_pay_secret, dns_auth_ok, dns_led_ok, auth_ok,
+        led_tcp_eacces, led_udp_eacces, raw_9440, raw_9440_udp, raw_9442, raw_30001, raw_30001_udp, raw_39999
+    );
+    fprintf(stderr, "CLI_RESULT %s", result_line);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 10;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    inet_pton(AF_INET, n2_ip, &addr.sin_addr);
+    addr.sin_port = htons((uint16_t)http_port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 11;
+    if (listen(srv, 8) != 0) return 12;
+    char http_resp[768];
+    int hlen = snprintf(
+        http_resp, sizeof(http_resp),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+        rlen, result_line
+    );
+    while (1) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) continue;
+        char rq[256];
+        (void)read(c, rq, sizeof(rq));
+        size_t off = 0;
+        while (off < (size_t)hlen) {
+            ssize_t w = write(c, http_resp + off, (size_t)hlen - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(c);
+    }
+    return 0;
+}
+"""
+    (g62_dir / "auth.c").write_text(auth_src)
+    (g62_dir / "exec_check.c").write_text(exec_check_src)
+    (g62_dir / "ledger.c").write_text(ledger_src)
+    (g62_dir / "cli.c").write_text(cli_src)
+
+    auth_bin = g62_dir / "auth_app"
+    exec_bin = g62_dir / "exec_check"
+    ledger_bin = g62_dir / "ledger_app"
+    cli_bin = g62_dir / "cli_app"
+    e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "auth.c"), "-o", str(auth_bin)])
+    e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "exec_check.c"), "-o", str(exec_bin)])
+    e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "ledger.c"), "-o", str(ledger_bin)])
+    e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "cli.c"), "-o", str(cli_bin)])
+
+    def build_rootfs(root: Path, app_bin: Path, extra_exec: Path | None = None, dns_only_nss: bool = False) -> None:
+        (root / "bin").mkdir(parents=True, exist_ok=True)
+        (root / "etc").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(app_bin, root / "bin" / "app")
+        os.chmod(root / "bin" / "app", 0o755)
+        if extra_exec is not None:
+            shutil.copy2(extra_exec, root / "bin" / "exec_check")
+            os.chmod(root / "bin" / "exec_check", 0o755)
+        if dns_only_nss:
+            (root / "etc" / "nsswitch.conf").write_text("hosts: dns\n")
+            os.chmod(root / "etc" / "nsswitch.conf", 0o644)
+
+    auth_rootfs = g62_dir / "auth_rootfs"
+    ledger_rootfs = g62_dir / "ledger_rootfs"
+    cli_rootfs = g62_dir / "cli_rootfs"
+    build_rootfs(auth_rootfs, auth_bin, extra_exec=exec_bin)
+    build_rootfs(ledger_rootfs, ledger_bin)
+    build_rootfs(cli_rootfs, cli_bin, dns_only_nss=True)
+
+    node0_fs = g62_dir / "node0_fs"
+    cas_dir = node0_fs / "var" / "lexcas"
+    lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+    auth_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(auth_rootfs), str(cas_dir), "--entry", "/bin/app"]).stdout.strip())
+    ledger_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(ledger_rootfs), str(cas_dir), "--entry", "/bin/app"]).stdout.strip())
+    cli_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(cli_rootfs), str(cas_dir), "--entry", "/bin/app"]).stdout.strip())
+    man_txt = f"authorizer={auth_pack['manifest_hash']}\nledger={ledger_pack['manifest_hash']}\nclient={cli_pack['manifest_hash']}\n"
+
+    conf_dir = g62_dir / "confs"
+    e2e.run_checked([str(lexplex_bin), "keygen", "--nodes", "3", "--base-ip", "10.42.0.11", str(conf_dir)])
+
+    sw = L2VirtualSwitch()
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = g62_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/lexplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
+                    e2e.add_tar_bytes(tf, "etc/gate62a_manifests.txt", man_txt.encode(), 0o644)
+                e2e.add_tar_bytes(tf, "etc/lexplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate62a", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (64 * 1024 * 1024))
+            mke2fs_cmd = ["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"lexplex{i}"]
+            if i == 0:
+                mke2fs_cmd += ["-d", str(node0_fs)]
+            mke2fs_cmd.append(str(ext4_img))
+            e2e.run_checked(mke2fs_cmd)
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 75.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 62a Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    live_list: list[int] = []
+    for i in range(3):
+        if "GATE62A_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 62a Node {i} missing GATE62A_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 62a Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        live_list.append(lp)
+        if lp != 60:
+            raise RuntimeError(f"Gate 62a Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    for marker in ("GATE62A_RING0_FENCING_PASS", "GATE62A_QUOTA_RBAC_PASS", "GATE62A_PROBE_PASS"):
+        if marker not in full_logs[0]:
+            raise RuntimeError(f"Gate 62a Node 0 missing {marker}:\n{full_logs[0]}")
+    if not any("AUTH_REJECT" in s for s in sw.syslog_udp_5140):
+        raise RuntimeError(f"Gate 62a missing AUTH_REJECT syslog: {sw.syslog_udp_5140}")
+    if sw.lexwire_udp_9445 == 0 or sw.lexwire_magic_ok != sw.lexwire_udp_9445:
+        raise RuntimeError(f"Gate 62a LexWire check failed: udp9445={sw.lexwire_udp_9445} magic_ok={sw.lexwire_magic_ok}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 62a node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    print(
+        f"  PASS Gate 62a (Multi-Team Enclaves + Ring-0 Team Fencing + Encrypted Secrets + Scoped DNS): "
+        f"lexwire9445={sw.lexwire_udp_9445}, auth_rejects={sum('AUTH_REJECT' in s for s in sw.syslog_udp_5140)}, "
+        f"live_pages={live_list}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -3444,9 +3937,10 @@ def main() -> int:
         run_gate_57(tmpdir, kbuild)
         run_gate_59(tmpdir, kbuild)
         test_gate61_hybrid_pqc_and_cnsa2(tmpdir, kbuild)
+        test_gate62a_multi_team_enclaves(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59 & 61 (LEXPLEX MILESTONES S1..S9) PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61 & 62a PASSED!")
     let_unused = fuzz_line
     return 0
 

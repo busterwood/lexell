@@ -1191,8 +1191,10 @@ struct vip_entry {
     uint8_t  enclave_id;
     uint32_t service_id;
     uint32_t generation;
-    uint32_t weight;
+    uint16_t weight;
+    uint16_t owner_team_id;
     uint32_t rsv;
+    uint64_t allowed_teams_mask;
 };
 
 int main(void) {
@@ -1256,8 +1258,9 @@ int main(void) {
         vips[i].target_ip   = 0x0a000202u;
         vips[i].target_port = 9999;
         vips[i].service_id  = (uint32_t)(1000 + i);
-        vips[i].generation  = 1;
-        vips[i].weight      = 100;
+        vips[i].generation         = 1;
+        vips[i].weight             = 100;
+        vips[i].allowed_teams_mask = 1ULL;
     }
     /* Replica A (low weight=10 -> wrong port 9001) */
     vips[510].vip_ip      = 0x64406363u; /* 100.64.99.99 */
@@ -1269,6 +1272,7 @@ int main(void) {
     vips[510].service_id  = 77;
     vips[510].generation  = 3;
     vips[510].weight      = 10;
+    vips[510].allowed_teams_mask = 1ULL;
     /* Replica B (high weight=900 -> target port 9000) */
     vips[511].vip_ip      = 0x64406363u;
     vips[511].vip_port    = 9000;
@@ -1279,6 +1283,7 @@ int main(void) {
     vips[511].service_id  = 77;
     vips[511].generation  = 3;
     vips[511].weight      = 900;
+    vips[511].allowed_teams_mask = 1ULL;
 
     if (syscall(SYS_LEXELL_SET_VIP_TABLE, (long)vips, 512L) != 0) {
         fprintf(stderr, "SYS_LEXELL_SET_VIP_TABLE(512) failed errno=%d\n", errno);

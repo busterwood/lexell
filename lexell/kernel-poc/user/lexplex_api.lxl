@@ -419,19 +419,49 @@ fn handleGetClusterNodes(
     conf.httpReply(c, "200 OK", &js)
 }
 
+type AuthCaller = record {
+    ok: bool
+    role: str
+    teamName: str
+    teamId: int
+    grant: Option[conf.TeamGrant]
+}
+
+fn emptyCaller(): AuthCaller {
+    return AuthCaller{ok: false, role: "", teamName: "", teamId: 0, grant: None}
+}
+
 fn syncVipRoutesToNode(cfg: &conf.LexPlexConf, rtSt: &task.Shared[rt.RuntimeState], peerIp: &str, httpPort: int) {
     var routes: []rt.VipEntry = []
     var namesBySvcId: FastMap[int, str] = newFastMap()
+    var metaBySvcId: FastMap[int, rt.VipAclMeta] = newFastMap()
     rtSt.with(fn(r: mut &rt.RuntimeState) {
         for x in &r.vipRoutes { append(mut &routes, x) }
         for k in r.vipSvcNames.keys() {
             let sid = r.vipSvcNames.getOr(&k, -1)
             if sid >= 0 { namesBySvcId.put(sid, k.clone()) }
         }
+        for k in r.vipAclMeta.keys() {
+            match r.vipAclMeta.get(&k) {
+                Some(m) { metaBySvcId.put(m.serviceId, m) }
+                None {}
+            }
+        }
     })
     let pAddr = peerIp + ":" + httpPort.toStr()
     for ve in &routes {
         let svcName = namesBySvcId.getOr(&ve.serviceId, "")
+        var visOpt: Option[[]str] = None
+        var ownerTeamNameOpt: Option[str] = None
+        match metaBySvcId.get(&ve.serviceId) {
+            Some(m) {
+                ownerTeamNameOpt = Some(m.ownerTeamName.clone())
+                var vc: []str = []
+                for v in &m.visibility { append(mut &vc, v.clone()) }
+                visOpt = Some(vc)
+            }
+            None {}
+        }
         let vObj = conf.VipSyncReq{
             name: Some(svcName),
             vipIp: conf.formatIpv4U32(ve.vipIp),
@@ -442,7 +472,11 @@ fn syncVipRoutesToNode(cfg: &conf.LexPlexConf, rtSt: &task.Shared[rt.RuntimeStat
             qosClass: Some(ve.qosClass),
             enclaveId: Some(ve.enclaveId),
             serviceId: Some(ve.serviceId),
-            generation: Some(ve.generation)
+            generation: Some(ve.generation),
+            ownerTeamId: Some(int(ve.ownerTeamId)),
+            ownerTeamName: ownerTeamNameOpt,
+            visibility: visOpt,
+            allowedTeamsMaskHex: Some(conf.u64ToHex(ve.allowedTeamsMask))
         }
         let vBody = json.encode(&vObj)
         let _vr = conf.signedPostJson(&pAddr, "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSigningKey)
@@ -940,6 +974,59 @@ fn handleKernelRollout(
                                   canaryKexecUs.toStr() + ",\"raftIndex\":" + rIdx.toStr() + "}\n"))
 }
 
+fn extractSpecInt(spec: &str, key: &str, dflt: int): int {
+    let pfx = key + "="
+    for part in strings.splitByte(spec, byte(',')) {
+        if strings.startsWith(&part, &pfx) {
+            return strings.parseIntOpt(&part[len(pfx)..len(part)]).unwrapOr(dflt)
+        }
+    }
+    return dflt
+}
+
+fn extractSpecStr(spec: &str, key: &str): str {
+    let pfx = key + "="
+    for part in strings.splitByte(spec, byte(',')) {
+        if strings.startsWith(&part, &pfx) {
+            return part[len(pfx)..len(part)].toStr()
+        }
+    }
+    return ""
+}
+
+fn parseVisibilityFromJson(bodyStr: &str): Result[[]str, str] {
+    let j = match json.parse(bodyStr) {
+        Ok(x) { x }
+        Err(e) { return Err(e.toStr()) }
+    }
+    let vf = j.field("visibility")
+    if vf.isNull() { return Ok([]) }
+    match vf.asStr() {
+        Some(s) {
+            if s == "private" || len(s) == 0 { return Ok([]) }
+            if s == "public" || s == "*" { return Ok([s]) }
+            return Err("invalid visibility string")
+        }
+        None {}
+    }
+    if vf.kind() == json.Kind.Array {
+        var out: []str = []
+        for item in vf.items() {
+            match item.asStr() {
+                Some(ts) { if len(ts) > 0 { append(mut &out, ts) } }
+                None { return Err("visibility array elements must be strings") }
+            }
+        }
+        return Ok(out)
+    }
+    return Err("invalid visibility field")
+}
+
+fn intInList(xs: &[]int, v: int): bool {
+    for x in xs { if x == v { return true } }
+    return false
+}
+
 fn handleDeploy(
     c: &net.Conn,
     cfg: &conf.LexPlexConf,
@@ -947,14 +1034,15 @@ fn handleDeploy(
     mbox: &task.Shared[rt.Mailbox],
     dnsSt: &task.Shared[dns.DnsState],
     rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
     bodyStr: &str
 ) {
     let reqOpt = decodeBody[conf.DeployReq](c, bodyStr)
     if reqOpt.isNone() { return }
     let req = reqOpt.unwrap()
-    let name = req.name.clone()
+    let rawName = req.name.clone()
     let mhash = req.manifestHash.clone()
-    if len(name) == 0 || !cas.isValidHash(&mhash) {
+    if len(rawName) == 0 || !cas.isValidHash(&mhash) {
         conf.httpReply(c, "400 Bad Request", "{\"error\":\"invalid name or manifestHash\"}\n")
         return
     }
@@ -962,6 +1050,13 @@ fn handleDeploy(
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
         return
     }
+    let visRes = parseVisibilityFromJson(bodyStr)
+    if visRes.isErr() {
+        conf.httpReply(c, "400 Bad Request", &("{\"error\":\"" + conf.jsonEscape(&visRes.unwrapErr()) + "\"}\n"))
+        return
+    }
+    let visTeams = visRes.unwrap()
+
     let vipStrRaw = conf.optStr(&req.vipIp)
     let tgtNode = req.targetNode
     let vipPort = conf.optInt(&req.vipPort, 0)
@@ -970,11 +1065,11 @@ fn handleDeploy(
         conf.httpReply(c, "400 Bad Request", "{\"error\":\"port out of range\"}\n")
         return
     }
-    let qosClass = conf.optInt(&req.qosClass, 0)
-    let capsMask = conf.optInt(&req.capsMask, 0)
-    let memLimit = conf.optInt(&req.memLimitPages, 0)
-    let svcId = conf.optInt(&req.serviceId, 0)
-    let gen = conf.optInt(&req.generation, 0)
+    var qosClass = conf.optInt(&req.qosClass, 0)
+    var capsMask = conf.optInt(&req.capsMask, 0)
+    var memLimit = conf.optInt(&req.memLimitPages, 0)
+    var svcId = conf.optInt(&req.serviceId, 0)
+    let gen = conf.optInt(&req.generation, 1)
     let polR = conf.optInt(&req.partitionPolicy, 0)
     let pol = if polR >= 0 { polR } else { 0 }
     let detPair = if conf.optInt(&req.deterministicPair, 0) > 0 { 1 } else { 0 }
@@ -996,20 +1091,176 @@ fn handleDeploy(
     let arg5 = conf.optStr(&req.arg5)
     let arg6 = conf.optStr(&req.arg6)
 
+    var name = rawName.clone()
+    var shortName = rawName.clone()
+    var effTeamId = 0
+    var effTeamName = ""
+    var effUidOpt = req.uid
+    var effGidOpt = req.gid
+    var effMaxTasksOpt = req.maxTasks
+    var effIsoFlagsOpt = req.isolationFlags
+    var prevActiveHash = ""
+
+    if caller.role == "team" {
+        var grantOpt: Option[conf.TeamGrant] = None
+        match &caller.grant {
+            Some(g) { grantOpt = Some(g.clone()) }
+            None {}
+        }
+        if grantOpt.isNone() {
+            recordAuthRejection(cfg, rtSt, "MISSING_TEAM_GRANT", "POST", "/deploy")
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"MISSING_TEAM_GRANT\"}\n")
+            return
+        }
+        let grant = grantOpt.unwrap()
+        effTeamId = grant.teamId
+        effTeamName = grant.teamName.clone()
+
+        // Reject cross-team *.otherteam.lex or otherteam/foo deploys
+        if strings.indexOf(&rawName, ".lex", 0) >= 0 {
+            let ownDom1 = "." + effTeamName + ".lex"
+            let ownDom2 = "." + effTeamName + ".svc.lex"
+            if !strings.endsWith(&rawName, &ownDom1) && !strings.endsWith(&rawName, &ownDom2) {
+                recordAuthRejection(cfg, rtSt, "CROSS_TEAM_DEPLOY", "POST", "/deploy")
+                conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_TEAM_DEPLOY\"}\n")
+                return
+            }
+            let dot = strings.indexOf(&rawName, ".", 0)
+            shortName = if dot > 0 { rawName[0..dot].toStr() } else { "" }
+        } else {
+            let sl = strings.indexOf(&rawName, "/", 0)
+            if sl >= 0 {
+                let pfx = rawName[0..sl].toStr()
+                if pfx != effTeamName {
+                    recordAuthRejection(cfg, rtSt, "CROSS_TEAM_DEPLOY", "POST", "/deploy")
+                    conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_TEAM_DEPLOY\"}\n")
+                    return
+                }
+                shortName = rawName[(sl + 1)..len(rawName)].toStr()
+            }
+        }
+        if !conf.isSafeName(&shortName) {
+            conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid service name\"}\n")
+            return
+        }
+        name = effTeamName + "/" + shortName
+
+        if req.qosClass.isNone() { qosClass = grant.maxQosClass }
+        if qosClass < grant.maxQosClass || qosClass < 0 || qosClass > 3 {
+            recordAuthRejection(cfg, rtSt, "QOS_DENIED", "POST", "/deploy")
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"QOS_DENIED\"}\n")
+            return
+        }
+
+        let effMaxTasks = conf.optInt(&req.maxTasks, grant.maxTasksPerService)
+        if grant.maxTasksPerService > 0 && (effMaxTasks <= 0 || effMaxTasks > grant.maxTasksPerService) {
+            recordAuthRejection(cfg, rtSt, "QUOTA_MAX_TASKS", "POST", "/deploy")
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"QUOTA_MAX_TASKS\"}\n")
+            return
+        }
+        effMaxTasksOpt = Some(effMaxTasks)
+
+        // Check allowedIngressPorts if North-South ingress ports requested
+        match req.ingressPort {
+            Some(ipPort) {
+                if ipPort > 0 && !intInList(&grant.allowedIngressPorts, ipPort) {
+                    recordAuthRejection(cfg, rtSt, "INGRESS_PORT_DENIED", "POST", "/deploy")
+                    conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"INGRESS_PORT_DENIED\"}\n")
+                    return
+                }
+            }
+            None {}
+        }
+        match &req.ingressPorts {
+            Some(iPorts) {
+                for p in iPorts {
+                    if !intInList(&grant.allowedIngressPorts, p) {
+                        recordAuthRejection(cfg, rtSt, "INGRESS_PORT_DENIED", "POST", "/deploy")
+                        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"INGRESS_PORT_DENIED\"}\n")
+                        return
+                    }
+                }
+            }
+            None {}
+        }
+        if conf.optBool(&req.exposeIngress, false) && vipPort > 0 && !intInList(&grant.allowedIngressPorts, vipPort) {
+            recordAuthRejection(cfg, rtSt, "INGRESS_PORT_DENIED", "POST", "/deploy")
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"INGRESS_PORT_DENIED\"}\n")
+            return
+        }
+
+        // Compute current team quota consumption from Raft CAT_SERVICES
+        var otherMem = 0
+        var otherReps = 0
+        var existingSvcId = 0
+        var usedSlots: FastMap[int, bool] = newFastMap()
+        let task.Handoff{promise: pQs, future: fQs} = task.promise[[]raft.CatalogKV]()
+        rt.postCmd(mbox, rt.RaftCmd.GetServices{done: pQs})
+        match fQs.waitFor(2000) {
+            Ok(rows) {
+                let tPfx = effTeamName + "/"
+                for kv in &rows {
+                    if strings.startsWith(&kv.key, "deploy/") || strings.startsWith(&kv.key, "vip/") { continue }
+                    if strings.startsWith(&kv.key, &tPfx) {
+                        let kSvc = extractSpecInt(&kv.val, "svc", 0)
+                        if kSvc >= effTeamId * 1000 && kSvc < (effTeamId + 1) * 1000 {
+                            usedSlots.put(kSvc - effTeamId * 1000, true)
+                        }
+                        if kv.key == name {
+                            existingSvcId = kSvc
+                            prevActiveHash = extractSpecStr(&kv.val, "hash")
+                        } else {
+                            let mP = extractSpecInt(&kv.val, "memPages", 0)
+                            let rP = extractSpecInt(&kv.val, "replicas", 1)
+                            otherReps += rP
+                            otherMem += mP * rP
+                        }
+                    }
+                }
+            }
+            Err(_) {}
+        }
+
+        if grant.maxReplicasTotal > 0 && (otherReps + spawnCount) > grant.maxReplicasTotal {
+            recordAuthRejection(cfg, rtSt, "QUOTA_MAX_REPLICAS", "POST", "/deploy")
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"QUOTA_MAX_REPLICAS\"}\n")
+            return
+        }
+        if memLimit <= 0 && grant.maxMemoryPages > 0 { memLimit = 64 }
+        if grant.maxMemoryPages > 0 && (otherMem + memLimit * spawnCount) > grant.maxMemoryPages {
+            recordAuthRejection(cfg, rtSt, "QUOTA_MAX_MEMORY", "POST", "/deploy")
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"QUOTA_MAX_MEMORY\"}\n")
+            return
+        }
+
+        var svcIdx = 1
+        if existingSvcId >= effTeamId * 1000 && existingSvcId < (effTeamId + 1) * 1000 {
+            svcIdx = existingSvcId - effTeamId * 1000
+        } else {
+            while usedSlots.getOr(&svcIdx, false) && svcIdx < 999 { svcIdx += 1 }
+        }
+        svcId = effTeamId * 1000 + svcIdx
+        effUidOpt = Some(grant.uidBase + svcIdx)
+        effGidOpt = Some(grant.uidBase + svcIdx)
+        capsMask = 0
+        effIsoFlagsOpt = Some(conf.SVC_ISO_ALL)
+    }
+
     let tgtIpOpt = rt.findClusterPeerIp(cp, tgtNode)
     if tgtIpOpt.isNone() {
         conf.httpReply(c, "400 Bad Request", "{\"error\":\"bad targetNode\"}\n"); return
     }
     let tgtIp = tgtIpOpt.unwrap()
 
+    let dnsKey = dns.svcKeyToDnsKey(&name)
     var vipStr = vipStrRaw.clone()
     let wantsAutoVip = (len(vipStr) == 0 && vipPort > 0) || (vipStr == "auto" && (vipPort > 0 || tgtPort > 0))
     let effVipPort = if vipPort > 0 { vipPort } else if wantsAutoVip { tgtPort } else { 0 }
     if wantsAutoVip {
         var allocIp: u32 = u32(0)
-        if len(name) > 0 {
+        if len(dnsKey) > 0 {
             dnsSt.with(fn(d: mut &dns.DnsState) {
-                match d.dnsMap.get(&name) {
+                match d.dnsMap.get(&dnsKey) {
                     Some(existing) {
                         if (existing & u32(0xffc00000)) == u32(0x64400000) { allocIp = existing }
                     }
@@ -1037,9 +1288,9 @@ fn handleDeploy(
                     if !used { allocIp = cand; break }
                 }
             })
-            if len(name) > 0 {
+            if len(dnsKey) > 0 {
                 dnsSt.with(fn(d: mut &dns.DnsState) {
-                    d.dnsMap.put(name.clone(), allocIp)
+                    d.dnsMap.put(dnsKey.clone(), allocIp)
                     d.dnsVersion += 1
                 })
             }
@@ -1058,10 +1309,12 @@ fn handleDeploy(
         role: Some(effRole.clone()),
         serviceId: Some(svcId),
         generation: Some(gen),
-        uid: req.uid,
-        gid: req.gid,
-        maxTasks: req.maxTasks,
-        isolationFlags: req.isolationFlags,
+        teamId: Some(effTeamId),
+        teamName: Some(effTeamName.clone()),
+        uid: effUidOpt,
+        gid: effGidOpt,
+        maxTasks: effMaxTasksOpt,
+        isolationFlags: effIsoFlagsOpt,
         vipPort: Some(effVipPort),
         targetPort: Some(tgtPort),
         qosClass: Some(qosClass),
@@ -1096,9 +1349,14 @@ fn handleDeploy(
 
     let nowMs = time.monotonicNs() / 1000000
     let leaseExp = nowMs + 250
+    let prevPart = if len(prevActiveHash) > 0 && prevActiveHash != mhash { ",prevHash=" + prevActiveHash } else { "" }
+    let teamPart = if len(effTeamName) > 0 { ",team=" + effTeamName } else { "" }
     var ops = [
         raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: name.clone(),
-                       val: "hash=" + mhash + ",vip=" + vipStr + ":" + effVipPort.toStr() + ",qos=" + qosClass.toStr() + ",policy=" + pol.toStr() + ",detPair=" + detPair.toStr()},
+                       val: "hash=" + mhash + prevPart + ",vip=" + vipStr + ":" + effVipPort.toStr() +
+                            ",qos=" + qosClass.toStr() + ",policy=" + pol.toStr() + ",detPair=" + detPair.toStr() +
+                            ",memPages=" + memLimit.toStr() + ",replicas=" + spawnCount.toStr() +
+                            ",svc=" + svcId.toStr() + teamPart},
         raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: name.clone() + ":" + effRole,
                        val: "node=" + tgtNode.toStr() + ",target=" + tgtIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + gen.toStr() + ",role=" + effRole + ",leaseExpiryMs=" + leaseExp.toStr()}
     ]
@@ -1122,6 +1380,10 @@ fn handleDeploy(
 
     let peers = rt.snapshotClusterPeers(cp)
     if effRole != "HotStandby" && len(vipStr) > 0 && effVipPort > 0 {
+        var allowedMask: u64 = u64(1)
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            allowedMask = rt.computeAllowedTeamsMask(&r.teams, effTeamId, &effTeamName, &shortName, &visTeams)
+        })
         let vReqObj = conf.VipSyncReq{
             name: Some(name.clone()),
             vipIp: vipStr.clone(),
@@ -1132,7 +1394,11 @@ fn handleDeploy(
             qosClass: Some(qosClass),
             enclaveId: Some(1),
             serviceId: Some(svcId),
-            generation: Some(gen)
+            generation: Some(gen),
+            ownerTeamId: Some(effTeamId),
+            ownerTeamName: Some(effTeamName.clone()),
+            visibility: Some(visTeams),
+            allowedTeamsMaskHex: Some(conf.u64ToHex(allowedMask))
         }
         let vBody = json.encode(&vReqObj)
         for peer in &peers {
@@ -1227,35 +1493,55 @@ fn nonceToSlot(nonce: &str): rt.NonceSlot {
 fn verifySessionToken(
     rtSt: &task.Shared[rt.RuntimeState],
     token: &str
-): bool {
+): AuthCaller {
     let dot = strings.indexOf(token, ".", 0)
-    if dot <= 0 || dot + 1 >= len(token) { return false }
+    if dot <= 0 || dot + 1 >= len(token) { return emptyCaller() }
     let payB64 = token[0..dot].toStr()
     let tagHex = token[(dot + 1)..len(token)].toStr()
     let tagBytes = match conf.parseHex(&tagHex) {
         Ok(b) { b }
-        Err(_) { return false }
+        Err(_) { return emptyCaller() }
     }
-    if len(tagBytes) != 32 { return false }
+    if len(tagBytes) != 32 { return emptyCaller() }
     let payStr = match b64.decodeStrict(&payB64) {
         Some(s) { s }
-        None { return false }
+        None { return emptyCaller() }
     }
     var sessKey: []byte = []
     rtSt.with(fn(r: mut &rt.RuntimeState) {
         sessKey = conf.cloneBytes(&r.sessionHmacKey)
     })
-    if len(sessKey) != 32 { return false }
+    if len(sessKey) != 32 { return emptyCaller() }
     let expected = ch.hmac(ch.HashAlg.Sha384, &sessKey, payStr.bytes())
-    if !ch.constantTimeEq(&expected[0..32], &tagBytes) { return false }
+    if !ch.constantTimeEq(&expected[0..32], &tagBytes) { return emptyCaller() }
     let parts = strings.splitByte(&payStr, byte(':'))
-    if len(parts) != 4 { return false }
-    let expSec = match strings.parseIntOpt(&parts[2]) {
+    if len(parts) != 5 { return emptyCaller() }
+    let sRole = parts[0].clone()
+    let sTeam = parts[2].clone()
+    let expSec = match strings.parseIntOpt(&parts[3]) {
         Some(v) { v }
-        None { return false }
+        None { return emptyCaller() }
     }
-    if time.unixSeconds() > expSec { return false }
-    return true
+    let nowSec = time.unixSeconds()
+    if nowSec > expSec { return emptyCaller() }
+    if sRole == "team" {
+        var foundGrant: Option[conf.TeamGrant] = None
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            match r.teams.get(&sTeam) {
+                Some(g) {
+                    if conf.isTeamGrantActive(&g, nowSec) { foundGrant = Some(g.clone()) }
+                }
+                None {}
+            }
+        })
+        match foundGrant {
+            Some(g) {
+                return AuthCaller{ok: true, role: "team", teamName: g.teamName.clone(), teamId: g.teamId, grant: Some(g)}
+            }
+            None { return emptyCaller() }
+        }
+    }
+    return AuthCaller{ok: true, role: sRole, teamName: "", teamId: 0, grant: None}
 }
 
 fn verifyControlAuth(
@@ -1264,29 +1550,31 @@ fn verifyControlAuth(
     auth: &task.Shared[raft.AuthConfig],
     rtSt: &task.Shared[rt.RuntimeState],
     req: &conf.HttpRequest
-): bool {
+): AuthCaller {
     let isSessionMint = req.method == "POST" && req.path == "/auth/session"
     if !isSessionMint && len(req.authSession) > 0 {
-        if verifySessionToken(rtSt, &req.authSession) {
-            return true
-        }
+        let sc = verifySessionToken(rtSt, &req.authSession)
+        if sc.ok { return sc }
         recordAuthRejection(cfg, rtSt, "SESSION_INVALID", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SESSION_INVALID\"}\n")
-        return false
+        return emptyCaller()
     }
 
     if len(req.authRole) == 0 || len(req.authTimestamp) == 0 || len(req.authNonce) == 0 || len(req.authSignature) == 0 {
         recordAuthRejection(cfg, rtSt, "MISSING_AUTH", &req.method, &req.path)
         conf.httpReply(c, "401 Unauthorized", "{\"ok\":false,\"error\":\"UNAUTHORIZED\"}\n")
-        return false
+        return emptyCaller()
     }
     if req.authRole == "peer" && len(req.authNode) == 0 {
         recordAuthRejection(cfg, rtSt, "MISSING_PEER_NODE", &req.method, &req.path)
         conf.httpReply(c, "401 Unauthorized", "{\"ok\":false,\"error\":\"UNAUTHORIZED\"}\n")
-        return false
+        return emptyCaller()
     }
 
     var pubKey: []byte = []
+    var teamGrantOpt: Option[conf.TeamGrant] = None
+    var callerTeamId = 0
+    var callerTeamName = ""
     if req.authRole == "operator" {
         rtSt.with(fn(r: mut &rt.RuntimeState) {
             pubKey = conf.cloneBytes(&r.operatorRootPub)
@@ -1298,7 +1586,7 @@ fn verifyControlAuth(
             None {
                 recordAuthRejection(cfg, rtSt, "UNKNOWN_PEER", &req.method, &req.path)
                 conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"UNKNOWN_PEER\"}\n")
-                return false
+                return emptyCaller()
             }
         }
         auth.with(fn(a: mut &raft.AuthConfig) {
@@ -1309,12 +1597,56 @@ fn verifyControlAuth(
         if len(pubKey) < 1 || !cfg.cryptoProfile.allowsSigSuite(pubKey[0]) || len(pubKey) != hyb.expectedPkSize(pubKey[0]) {
             recordAuthRejection(cfg, rtSt, "UNKNOWN_PEER", &req.method, &req.path)
             conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"UNKNOWN_PEER\"}\n")
-            return false
+            return emptyCaller()
         }
+    } else if req.authRole == "team" {
+        if len(req.authTeam) == 0 {
+            recordAuthRejection(cfg, rtSt, "MISSING_TEAM", &req.method, &req.path)
+            conf.httpReply(c, "401 Unauthorized", "{\"ok\":false,\"error\":\"MISSING_TEAM\"}\n")
+            return emptyCaller()
+        }
+        var foundG: Option[conf.TeamGrant] = None
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            match r.teams.get(&req.authTeam) {
+                Some(g) { foundG = Some(g.clone()) }
+                None {}
+            }
+        })
+        if foundG.isNone() {
+            recordAuthRejection(cfg, rtSt, "UNKNOWN_TEAM", &req.method, &req.path)
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"UNKNOWN_TEAM\"}\n")
+            return emptyCaller()
+        }
+        let g = foundG.unwrap()
+        if conf.optBool(&g.revoked, false) {
+            recordAuthRejection(cfg, rtSt, "TEAM_REVOKED", &req.method, &req.path)
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"TEAM_REVOKED\"}\n")
+            return emptyCaller()
+        }
+        if g.expiresAtUnix <= 0 || time.unixSeconds() >= g.expiresAtUnix {
+            recordAuthRejection(cfg, rtSt, "TEAM_EXPIRED", &req.method, &req.path)
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"TEAM_EXPIRED\"}\n")
+            return emptyCaller()
+        }
+        let pkR = hyb.decodeBase64OrHex(&g.teamPubKey)
+        if pkR.isErr() {
+            recordAuthRejection(cfg, rtSt, "BAD_TEAM_KEY", &req.method, &req.path)
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"BAD_TEAM_KEY\"}\n")
+            return emptyCaller()
+        }
+        pubKey = pkR.unwrap()
+        if len(pubKey) < 1 || !cfg.cryptoProfile.allowsSigSuite(pubKey[0]) || len(pubKey) != hyb.expectedPkSize(pubKey[0]) {
+            recordAuthRejection(cfg, rtSt, "BAD_TEAM_KEY", &req.method, &req.path)
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"BAD_TEAM_KEY\"}\n")
+            return emptyCaller()
+        }
+        callerTeamId = g.teamId
+        callerTeamName = g.teamName.clone()
+        teamGrantOpt = Some(g)
     } else {
         recordAuthRejection(cfg, rtSt, "BAD_ROLE", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"BAD_ROLE\"}\n")
-        return false
+        return emptyCaller()
     }
 
     var tsMs = 0
@@ -1323,7 +1655,7 @@ fn verifyControlAuth(
         None {
             recordAuthRejection(cfg, rtSt, "BAD_TIMESTAMP", &req.method, &req.path)
             conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"BAD_TIMESTAMP\"}\n")
-            return false
+            return emptyCaller()
         }
     }
     let nowMs = time.unixMillis()
@@ -1331,13 +1663,13 @@ fn verifyControlAuth(
     if diffMs > AUTH_CLOCK_SKEW_MS || diffMs < -AUTH_CLOCK_SKEW_MS {
         recordAuthRejection(cfg, rtSt, "TIMESTAMP_EXPIRED", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"TIMESTAMP_EXPIRED\"}\n")
-        return false
+        return emptyCaller()
     }
 
     if len(req.authNonce) > 128 {
         recordAuthRejection(cfg, rtSt, "BAD_NONCE", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"BAD_NONCE\"}\n")
-        return false
+        return emptyCaller()
     }
     let ns = nonceToSlot(&req.authNonce)
     var seenNonce = false
@@ -1350,27 +1682,27 @@ fn verifyControlAuth(
     if seenNonce {
         recordAuthRejection(cfg, rtSt, "REPLAY_NONCE", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"REPLAY_NONCE\"}\n")
-        return false
+        return emptyCaller()
     }
 
     let sigR = hyb.decodeBase64OrHex(&req.authSignature)
     if sigR.isErr() {
         recordAuthRejection(cfg, rtSt, "SIGNATURE_INVALID", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\"}\n")
-        return false
+        return emptyCaller()
     }
     let sigBytes = sigR.unwrap()
     if len(sigBytes) < 1 || !cfg.cryptoProfile.allowsSigSuite(sigBytes[0]) {
         recordAuthRejection(cfg, rtSt, "SUITE_REJECTED", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SUITE_REJECTED\"}\n")
-        return false
+        return emptyCaller()
     }
     let canonical = conf.canonicalSignPayload(&req.method, &req.path, &req.authTimestamp, &req.authNonce, &req.body)
     let sigValid = hyb.hybridVerify(cfg.cryptoProfile, &pubKey, canonical.bytes(), &sigBytes, hyb.CTX_API)
     if !sigValid {
         recordAuthRejection(cfg, rtSt, "SIGNATURE_INVALID", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\"}\n")
-        return false
+        return emptyCaller()
     }
 
     var racedReplay = false
@@ -1393,9 +1725,12 @@ fn verifyControlAuth(
     if racedReplay {
         recordAuthRejection(cfg, rtSt, "REPLAY_NONCE", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"REPLAY_NONCE\"}\n")
-        return false
+        return emptyCaller()
     }
-    return true
+    return AuthCaller{
+        ok: true, role: req.authRole.clone(), teamName: callerTeamName,
+        teamId: callerTeamId, grant: teamGrantOpt
+    }
 }
 
 fn extractRaftManifestHash(spec: &str): str {
@@ -1474,6 +1809,540 @@ fn handlePostCasGc(
     conf.httpReply(c, "200 OK", &out)
 }
 
+fn resolveTeamScopedSvcKey(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    method: &str,
+    path: &str,
+    tail: &str
+): Option[str] {
+    if len(tail) == 0 {
+        conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"missing service name\"}\n")
+        return None
+    }
+    let sl = strings.indexOf(tail, "/", 0)
+    if caller.role == "team" {
+        if sl >= 0 {
+            let pTeam = tail[0..sl].toStr()
+            let pSvc = tail[(sl + 1)..len(tail)].toStr()
+            if pTeam != caller.teamName {
+                recordAuthRejection(cfg, rtSt, "CROSS_TEAM_ACCESS", method, path)
+                conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_TEAM_ACCESS\"}\n")
+                return None
+            }
+            if len(pSvc) == 0 {
+                conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"missing service name\"}\n")
+                return None
+            }
+            return Some(caller.teamName + "/" + pSvc)
+        }
+        return Some(caller.teamName + "/" + tail)
+    }
+    return Some(tail.clone())
+}
+
+fn findServiceNode(mbox: &task.Shared[rt.Mailbox], svcKey: &str): Option[int] {
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetCatalog{kind: raft.CAT_PLACEMENTS, done: p})
+    let pfx = svcKey + ":"
+    match f.waitFor(2000) {
+        Ok(rows) {
+            for kv in &rows {
+                if strings.startsWith(&kv.key, &pfx) {
+                    let nid = extractSpecInt(&kv.val, "node", -1)
+                    if nid >= 0 { return Some(nid) }
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return None
+}
+
+fn handlePostTeamsGrant(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    mbox: &task.Shared[rt.Mailbox],
+    gossipSt: &task.Shared[gossip.GossipState],
+    rtSt: &task.Shared[rt.RuntimeState],
+    bodyStr: &str
+) {
+    let reqOpt = decodeBody[conf.TeamGrant](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let g = reqOpt.unwrap()
+    if conf.optBool(&g.revoked, false) {
+        conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"cannot grant revoked team\"}\n")
+        return
+    }
+    var opPub: []byte = []
+    rtSt.with(fn(r: mut &rt.RuntimeState) { opPub = conf.cloneBytes(&r.operatorRootPub) })
+    if !conf.verifyTeamGrantSig(cfg.cryptoProfile, &opPub, &g) {
+        recordAuthRejection(cfg, rtSt, "TEAM_GRANT_SIG_INVALID", "POST", "/teams/grant")
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"TEAM_GRANT_SIG_INVALID\"}\n")
+        return
+    }
+    var idCollision = false
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        for k in r.teams.keys() {
+            if k == g.teamName { continue }
+            match r.teams.get(&k) {
+                Some(ex) {
+                    if !conf.optBool(&ex.revoked, false) && ex.teamId == g.teamId {
+                        idCollision = true; break
+                    }
+                }
+                None {}
+            }
+        }
+    })
+    if idCollision {
+        conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"teamId already assigned\"}\n")
+        return
+    }
+    let gJson = json.encode(&g)
+    let ops = rt.teamGrantPutOps(&g.teamName, &gJson)
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
+    match f.waitFor(3000) {
+        Ok(res) {
+            match res {
+                Ok(idx) {
+                    rtSt.with(fn(r: mut &rt.RuntimeState) { r.teams.put(g.teamName.clone(), g.clone()) })
+                    rt.recomputeVipMasksAndApply(rtSt, gossipSt)
+                    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"teamName\":\"" + conf.jsonEscape(&g.teamName) +
+                                                  "\",\"teamId\":" + g.teamId.toStr() + ",\"raftIndex\":" + idx.toStr() + "}\n"))
+                }
+                Err(e) { conf.httpReply(c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
+            }
+        }
+        Err(_) { conf.httpReply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n") }
+    }
+}
+
+fn handlePostTeamsRevoke(
+    c: &net.Conn,
+    mbox: &task.Shared[rt.Mailbox],
+    gossipSt: &task.Shared[gossip.GossipState],
+    rtSt: &task.Shared[rt.RuntimeState],
+    bodyStr: &str
+) {
+    let reqOpt = decodeBody[conf.TeamRevokeReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    var foundOpt: Option[conf.TeamGrant] = None
+    let task.Handoff{promise: pg, future: fg} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetCatalog{kind: raft.CAT_TEAMS, done: pg})
+    match fg.waitFor(2000) {
+        Ok(rows) {
+            for g in rt.decodeTeamsFromCatalog(&rows) {
+                if g.teamName == req.teamName { foundOpt = Some(g); break }
+            }
+        }
+        Err(_) {}
+    }
+    if foundOpt.isNone() {
+        conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"team not found\"}\n")
+        return
+    }
+    var g = foundOpt.unwrap()
+    g.revokedGen += 1
+    g.revoked = Some(true)
+    let ops = [raft.CatalogOp{treeKind: raft.CAT_TEAMS, isDel: false, key: "revoked/" + g.teamName, val: g.revokedGen.toStr()}]
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
+    match f.waitFor(3000) {
+        Ok(res) {
+            match res {
+                Ok(idx) {
+                    rtSt.with(fn(r: mut &rt.RuntimeState) { r.teams.put(g.teamName.clone(), g.clone()) })
+                    rt.recomputeVipMasksAndApply(rtSt, gossipSt)
+                    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"teamName\":\"" + conf.jsonEscape(&g.teamName) +
+                                                  "\",\"revokedGen\":" + g.revokedGen.toStr() + ",\"raftIndex\":" + idx.toStr() + "}\n"))
+                }
+                Err(e) { conf.httpReply(c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
+            }
+        }
+        Err(_) { conf.httpReply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n") }
+    }
+}
+
+fn handleGetTeams(c: &net.Conn, mbox: &task.Shared[rt.Mailbox]) {
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetCatalog{kind: raft.CAT_TEAMS, done: p})
+    match f.waitFor(2000) {
+        Ok(rows) {
+            let grants = rt.decodeTeamsFromCatalog(&rows)
+            var js = "{\"ok\":true,\"teams\":["
+            var first = true
+            for g in &grants {
+                if conf.optBool(&g.revoked, false) { continue }
+                if !first { js += "," }
+                first = false
+                js += "{\"teamId\":" + g.teamId.toStr() + ",\"teamName\":\"" + conf.jsonEscape(&g.teamName) +
+                      "\",\"expiresAtUnix\":" + g.expiresAtUnix.toStr() + ",\"revokedGen\":" + g.revokedGen.toStr() +
+                      ",\"maxMemoryPages\":" + g.maxMemoryPages.toStr() + ",\"maxReplicasTotal\":" + g.maxReplicasTotal.toStr() +
+                      ",\"maxQosClass\":" + g.maxQosClass.toStr() + ",\"uidBase\":" + g.uidBase.toStr() + "}"
+            }
+            js += "]}\n"
+            conf.httpReply(c, "200 OK", &js)
+        }
+        Err(_) { conf.httpReply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"timeout\"}\n") }
+    }
+}
+
+fn handlePostSecrets(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    mbox: &task.Shared[rt.Mailbox],
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    bodyStr: &str
+) {
+    let reqOpt = decodeBody[conf.SecretSetReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    let reqTeam = conf.optStr(&req.team)
+    var teamName = reqTeam.clone()
+    if caller.role == "team" {
+        if len(reqTeam) > 0 && reqTeam != caller.teamName {
+            recordAuthRejection(cfg, rtSt, "CROSS_TEAM_SECRET", "POST", "/secrets")
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_TEAM_SECRET\"}\n")
+            return
+        }
+        teamName = caller.teamName.clone()
+    }
+    if !conf.isSafeName(&teamName) || !conf.isSafeName(&req.key) {
+        conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid team or secret key\"}\n")
+        return
+    }
+    var mKey: []byte = []
+    rtSt.with(fn(r: mut &rt.RuntimeState) { mKey = conf.cloneBytes(&r.teamMasterKey) })
+    var ops: []raft.CatalogOp = []
+    if len(mKey) != 32 {
+        match ch.randomBytes(32) {
+            Ok(mk) {
+                mKey = mk
+                append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: "team_master_key", val: conf.toHex(&mKey)})
+            }
+            Err(_) {
+                conf.httpReply(c, "500 Internal Server Error", "{\"ok\":false,\"error\":\"rng failed\"}\n")
+                return
+            }
+        }
+    }
+    let sealedR = rt.encryptTeamSecret(&mKey, &teamName, &req.key, &req.value)
+    if sealedR.isErr() {
+        conf.httpReply(c, "500 Internal Server Error", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&sealedR.unwrapErr()) + "\"}\n"))
+        return
+    }
+    let sealedVal = sealedR.unwrap()
+    let catKey = teamName + "/" + req.key
+    append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SECRETS, isDel: false, key: catKey.clone(), val: sealedVal.clone()})
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
+    match f.waitFor(3000) {
+        Ok(res) {
+            match res {
+                Ok(idx) {
+                    rtSt.with(fn(r: mut &rt.RuntimeState) {
+                        if len(r.teamMasterKey) != 32 { r.teamMasterKey = conf.cloneBytes(&mKey) }
+                        r.teamSecrets.put(catKey.clone(), sealedVal.clone())
+                    })
+                    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"team\":\"" + conf.jsonEscape(&teamName) +
+                                                  "\",\"key\":\"" + conf.jsonEscape(&req.key) + "\",\"raftIndex\":" + idx.toStr() + "}\n"))
+                }
+                Err(e) { conf.httpReply(c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
+            }
+        }
+        Err(_) { conf.httpReply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n") }
+    }
+}
+
+fn handleGetSecrets(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    mbox: &task.Shared[rt.Mailbox],
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    path: &str
+) {
+    var targetTeam = if caller.role == "team" { caller.teamName.clone() } else { "" }
+    var targetKey = ""
+    if len(path) > 9 && strings.startsWith(path, "/secrets/") {
+        let rest = path[9..len(path)].toStr()
+        let sl = strings.indexOf(&rest, "/", 0)
+        if sl >= 0 {
+            targetTeam = rest[0..sl].toStr()
+            targetKey = rest[(sl + 1)..len(rest)].toStr()
+        } else {
+            targetTeam = rest
+        }
+    }
+    if caller.role == "team" && targetTeam != caller.teamName {
+        recordAuthRejection(cfg, rtSt, "CROSS_TEAM_SECRET", "GET", path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_TEAM_SECRET\"}\n")
+        return
+    }
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetCatalog{kind: raft.CAT_SECRETS, done: p})
+    match f.waitFor(2000) {
+        Ok(rows) {
+            if len(targetKey) > 0 {
+                let wantKey = targetTeam + "/" + targetKey
+                var encVal = ""
+                var found = false
+                for kv in &rows {
+                    if kv.key == wantKey { encVal = kv.val.clone(); found = true; break }
+                }
+                if !found {
+                    conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"secret not found\"}\n")
+                    return
+                }
+                var mKey: []byte = []
+                rtSt.with(fn(r: mut &rt.RuntimeState) { mKey = conf.cloneBytes(&r.teamMasterKey) })
+                match rt.decryptTeamSecret(&mKey, &targetTeam, &targetKey, &encVal) {
+                    Ok(plain) {
+                        conf.httpReply(c, "200 OK", &("{\"ok\":true,\"team\":\"" + conf.jsonEscape(&targetTeam) +
+                                                      "\",\"key\":\"" + conf.jsonEscape(&targetKey) +
+                                                      "\",\"value\":\"" + conf.jsonEscape(&plain) + "\"}\n"))
+                    }
+                    Err(e) {
+                        conf.httpReply(c, "500 Internal Server Error", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n"))
+                    }
+                }
+                return
+            }
+            let pfx = if len(targetTeam) > 0 { targetTeam + "/" } else { "" }
+            var js = "{\"ok\":true,\"keys\":["
+            var first = true
+            for kv in &rows {
+                if len(pfx) > 0 && !strings.startsWith(&kv.key, &pfx) { continue }
+                if !first { js += "," }
+                first = false
+                let showKey = if len(pfx) > 0 { kv.key[len(pfx)..len(kv.key)].toStr() } else { kv.key.clone() }
+                js += "\"" + conf.jsonEscape(&showKey) + "\""
+            }
+            js += "]}\n"
+            conf.httpReply(c, "200 OK", &js)
+        }
+        Err(_) { conf.httpReply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"timeout\"}\n") }
+    }
+}
+
+fn handleGetLogs(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    cp: &task.Shared[rt.ClusterPeers],
+    mbox: &task.Shared[rt.Mailbox],
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    path: &str
+) {
+    let tail = path[6..len(path)].toStr()
+    let svcKeyOpt = resolveTeamScopedSvcKey(c, cfg, rtSt, caller, "GET", path, &tail)
+    if svcKeyOpt.isNone() { return }
+    let svcKey = svcKeyOpt.unwrap()
+    let lr = rt.getServiceLogs(rtSt, &svcKey)
+    if lr.found {
+        conf.httpReply(c, "200 OK", &("{\"ok\":true,\"service\":\"" + conf.jsonEscape(&svcKey) +
+                                      "\",\"bytes\":" + lr.totalBytes.toStr() +
+                                      ",\"logs\":\"" + conf.jsonEscape(&lr.logs) + "\"}\n"))
+        return
+    }
+    if caller.role != "peer" {
+        match findServiceNode(mbox, &svcKey) {
+            Some(nid) {
+                if nid != cfg.nodeId {
+                    match rt.findClusterPeerIp(cp, nid) {
+                        Some(pip) {
+                            let addr = pip + ":" + cfg.httpPort.toStr()
+                            match conf.signedGet(&addr, &("/logs/" + svcKey), "peer", cfg.nodeId, &cfg.nodeSigningKey) {
+                                Ok(raw) {
+                                    let body = conf.httpBody(&raw)
+                                    let st = if strings.indexOf(&raw, "404 Not Found", 0) >= 0 { "404 Not Found" } else { "200 OK" }
+                                    conf.httpReply(c, st, &body)
+                                    return
+                                }
+                                Err(_) {}
+                            }
+                        }
+                        None {}
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"logs not found\"}\n")
+}
+
+fn handleGetQuota(
+    c: &net.Conn,
+    mbox: &task.Shared[rt.Mailbox],
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller
+) {
+    var grantOpt: Option[conf.TeamGrant] = None
+    match &caller.grant {
+        Some(gx) { grantOpt = Some(gx.clone()) }
+        None {}
+    }
+    if caller.role != "team" || grantOpt.isNone() {
+        conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"team auth required\"}\n")
+        return
+    }
+    let g = grantOpt.unwrap()
+    var usedMem = 0
+    var usedReps = 0
+    var svcCount = 0
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetServices{done: p})
+    match f.waitFor(2000) {
+        Ok(rows) {
+            let pfx = g.teamName + "/"
+            for kv in &rows {
+                if strings.startsWith(&kv.key, "deploy/") || strings.startsWith(&kv.key, "vip/") { continue }
+                if strings.startsWith(&kv.key, &pfx) {
+                    let mP = extractSpecInt(&kv.val, "memPages", 0)
+                    let rP = extractSpecInt(&kv.val, "replicas", 1)
+                    usedReps += rP
+                    usedMem += mP * rP
+                    svcCount += 1
+                }
+            }
+        }
+        Err(_) {}
+    }
+    let js = "{\"ok\":true,\"teamName\":\"" + conf.jsonEscape(&g.teamName) +
+             "\",\"teamId\":" + g.teamId.toStr() +
+             ",\"maxMemoryPages\":" + g.maxMemoryPages.toStr() + ",\"usedMemoryPages\":" + usedMem.toStr() +
+             ",\"maxReplicasTotal\":" + g.maxReplicasTotal.toStr() + ",\"usedReplicas\":" + usedReps.toStr() +
+             ",\"maxTasksPerService\":" + g.maxTasksPerService.toStr() +
+             ",\"maxQosClass\":" + g.maxQosClass.toStr() +
+             ",\"uidBase\":" + g.uidBase.toStr() +
+             ",\"serviceCount\":" + svcCount.toStr() + "}\n"
+    conf.httpReply(c, "200 OK", &js)
+}
+
+fn handlePostRollback(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    cp: &task.Shared[rt.ClusterPeers],
+    mbox: &task.Shared[rt.Mailbox],
+    dnsSt: &task.Shared[dns.DnsState],
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    path: &str
+) {
+    let tail = path[10..len(path)].toStr()
+    let svcKeyOpt = resolveTeamScopedSvcKey(c, cfg, rtSt, caller, "POST", path, &tail)
+    if svcKeyOpt.isNone() { return }
+    let svcKey = svcKeyOpt.unwrap()
+    var svcVal = ""
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetServices{done: p})
+    match f.waitFor(2000) {
+        Ok(rows) {
+            for kv in &rows { if kv.key == svcKey { svcVal = kv.val.clone(); break } }
+        }
+        Err(_) {}
+    }
+    if len(svcVal) == 0 {
+        conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"service not found\"}\n")
+        return
+    }
+    let prevH = extractSpecStr(&svcVal, "prevHash")
+    if !cas.isValidHash(&prevH) {
+        conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"no rollback manifest\"}\n")
+        return
+    }
+    let tgtNode = findServiceNode(mbox, &svcKey).unwrapOr(cfg.nodeId)
+    let qosVal = extractSpecInt(&svcVal, "qos", 1)
+    let memVal = extractSpecInt(&svcVal, "memPages", 64)
+    let repVal = extractSpecInt(&svcVal, "replicas", 1)
+    let vipAndPort = extractSpecStr(&svcVal, "vip")
+    var vipIp = ""
+    var vipPort = 0
+    let col = strings.indexOf(&vipAndPort, ":", 0)
+    if col > 0 {
+        vipIp = vipAndPort[0..col].toStr()
+        vipPort = strings.parseIntOpt(&vipAndPort[(col + 1)..len(vipAndPort)]).unwrapOr(0)
+    }
+    let depObj = conf.DeployReq{
+        name: svcKey, manifestHash: prevH, sourceIp: Some(cfg.ip.clone()),
+        vipIp: if len(vipIp) > 0 { Some(vipIp) } else { None },
+        vipPort: if vipPort > 0 { Some(vipPort) } else { None },
+        targetNode: tgtNode, targetPort: if vipPort > 0 { Some(vipPort + 10000) } else { None },
+        qosClass: Some(qosVal), capsMask: Some(0), memLimitPages: Some(memVal),
+        serviceId: None, generation: Some(2), uid: None, gid: None, maxTasks: None,
+        isolationFlags: None, partitionPolicy: None, deterministicPair: None, role: None,
+        standbyNode: None, standbyReplPort: None, witnessNode: None, rootfs: Some(true),
+        trackManifest: Some(true), count: Some(repVal), ingressPort: None, ingressPorts: None,
+        exposeIngress: None, arg1: None, arg2: None, arg3: None, arg4: None, arg5: None, arg6: None
+    }
+    let depBody = json.encode(&depObj)
+    let _ = cp
+    handleDeploy(c, cfg, cp, mbox, dnsSt, rtSt, caller, &depBody)
+}
+
+fn handlePostExec(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    cp: &task.Shared[rt.ClusterPeers],
+    mbox: &task.Shared[rt.Mailbox],
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    path: &str,
+    bodyStr: &str
+) {
+    let tail = path[6..len(path)].toStr()
+    let svcKeyOpt = resolveTeamScopedSvcKey(c, cfg, rtSt, caller, "POST", path, &tail)
+    if svcKeyOpt.isNone() { return }
+    let svcKey = svcKeyOpt.unwrap()
+    let reqOpt = decodeBody[conf.ExecReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    var args: []str = []
+    match &req.args {
+        Some(xs) { for x in xs { append(mut &args, x.clone()) } }
+        None {}
+    }
+    match rt.execInService(rtSt, &svcKey, &req.cmd, &args) {
+        Ok(res) {
+            conf.httpReply(c, "200 OK", &("{\"ok\":true,\"service\":\"" + conf.jsonEscape(&svcKey) +
+                                          "\",\"exitCode\":" + res.exitCode.toStr() +
+                                          ",\"output\":\"" + conf.jsonEscape(&res.output) + "\"}\n"))
+            return
+        }
+        Err(_) {}
+    }
+    if caller.role != "peer" {
+        match findServiceNode(mbox, &svcKey) {
+            Some(nid) {
+                if nid != cfg.nodeId {
+                    match rt.findClusterPeerIp(cp, nid) {
+                        Some(pip) {
+                            let addr = pip + ":" + cfg.httpPort.toStr()
+                            match conf.signedPostJson(&addr, &("/exec/" + svcKey), bodyStr, "peer", cfg.nodeId, &cfg.nodeSigningKey) {
+                                Ok(b) {
+                                    conf.httpReply(c, "200 OK", &b)
+                                    return
+                                }
+                                Err(_) {}
+                            }
+                        }
+                        None {}
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"service not running\"}\n")
+}
+
 fn handleHttpClient(arg: HttpConnArg): int {
     let HttpConnArg{c: c, cfg: cfg, clusterPeers: cp, auth: auth, mbox: mbox, gossip: gossipSt, dns: dnsSt, stopFlag: stopFlag, peerBoxes: peerBoxes, rt: rtSt} = move(arg)
     let reqOpt = conf.readHttpRequestEx(&c)
@@ -1489,8 +2358,10 @@ fn handleHttpClient(arg: HttpConnArg): int {
         strings.startsWith(&path, "/cas/manifest/") ||
         strings.startsWith(&path, "/cas/chunk/")
     )
+    var caller = AuthCaller{ok: true, role: "public", teamName: "", teamId: 0, grant: None}
     if !isPublic {
-        if !verifyControlAuth(&c, &cfg, &auth, &rtSt, &req) { return 0 }
+        caller = verifyControlAuth(&c, &cfg, &auth, &rtSt, &req)
+        if !caller.ok { return 0 }
     }
 
     if method == "POST" && path == "/auth/session" {
@@ -1501,10 +2372,66 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let expSec = time.unixSeconds() + 300
         let rnd = ch.randomBytes(8).unwrapOr([byte(0)])
         let nodeStr = if len(req.authNode) > 0 { req.authNode.clone() } else { "0" }
-        let payload = req.authRole + ":" + nodeStr + ":" + expSec.toStr() + ":" + conf.toHex(&rnd)
+        let payload = caller.role + ":" + nodeStr + ":" + caller.teamName + ":" + expSec.toStr() + ":" + conf.toHex(&rnd)
         let mac = ch.hmac(ch.HashAlg.Sha384, &sessKey, payload.bytes())
         let token = b64.encode(&payload) + "." + conf.toHex(&mac[0..32])
         conf.httpReply(&c, "200 OK", &("{\"ok\":true,\"token\":\"" + token + "\",\"expires_in\":300}\n"))
+        return 0
+    }
+
+    let isTeam = caller.role == "team"
+    let isOp = caller.role == "operator"
+    let isAdminRoute = (path == "/teams/grant" || path == "/teams/revoke" || path == "/teams" ||
+                        path == "/cluster/nodes" || path == "/kernel/apply" || path == "/kernel/rollout" ||
+                        path == "/compact" || path == "/cas/gc" || path == "/containers/stop" ||
+                        path == "/shutdown" || path == "/local/spawn" || path == "/vip/sync" ||
+                        path == "/lease/init" || path == "/lease/renew" || path == "/witness" ||
+                        path == "/syslog" || path == "/proc-mem" || path == "/service")
+    if isTeam && isAdminRoute {
+        recordAuthRejection(&cfg, &rtSt, "TEAM_FORBIDDEN", &method, &path)
+        conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"TEAM_FORBIDDEN\"}\n")
+        return 0
+    }
+    if !isOp && (path == "/teams/grant" || path == "/teams/revoke" || path == "/teams") {
+        recordAuthRejection(&cfg, &rtSt, "OPERATOR_ONLY", &method, &path)
+        conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"OPERATOR_ONLY\"}\n")
+        return 0
+    }
+
+    if method == "POST" && path == "/teams/grant" {
+        handlePostTeamsGrant(&c, &cfg, &mbox, &gossipSt, &rtSt, &bodyStr)
+        return 0
+    }
+    if method == "POST" && path == "/teams/revoke" {
+        handlePostTeamsRevoke(&c, &mbox, &gossipSt, &rtSt, &bodyStr)
+        return 0
+    }
+    if method == "GET" && path == "/teams" {
+        handleGetTeams(&c, &mbox)
+        return 0
+    }
+    if method == "POST" && path == "/secrets" {
+        handlePostSecrets(&c, &cfg, &mbox, &rtSt, &caller, &bodyStr)
+        return 0
+    }
+    if method == "GET" && (path == "/secrets" || strings.startsWith(&path, "/secrets/")) {
+        handleGetSecrets(&c, &cfg, &mbox, &rtSt, &caller, &path)
+        return 0
+    }
+    if method == "GET" && strings.startsWith(&path, "/logs/") {
+        handleGetLogs(&c, &cfg, &cp, &mbox, &rtSt, &caller, &path)
+        return 0
+    }
+    if method == "GET" && path == "/quota" {
+        handleGetQuota(&c, &mbox, &rtSt, &caller)
+        return 0
+    }
+    if method == "POST" && strings.startsWith(&path, "/rollback/") {
+        handlePostRollback(&c, &cfg, &cp, &mbox, &dnsSt, &rtSt, &caller, &path)
+        return 0
+    }
+    if method == "POST" && strings.startsWith(&path, "/exec/") {
+        handlePostExec(&c, &cfg, &cp, &mbox, &rtSt, &caller, &path, &bodyStr)
         return 0
     }
 
@@ -1564,7 +2491,12 @@ fn handleHttpClient(arg: HttpConnArg): int {
             }
         })
         dnsSt.with(fn(d: mut &dns.DnsState) { d.activeRootfs = [] })
+        rt.closeAllLogPipes(&rtSt)
         for p in pids { rt.stopPid(p) }
+        if len(pids) > 0 {
+            let _ws = fs.writeAtomic("/mnt/.stop_sync", "")
+            let _rs = fs.remove("/mnt/.stop_sync")
+        }
         conf.httpReply(&c, "200 OK", &("{\"ok\":true,\"stopped\":" + len(pids).toStr() + "}\n"))
         return 0
     }
@@ -1591,10 +2523,14 @@ fn handleHttpClient(arg: HttpConnArg): int {
         rt.postCmd(&mbox, rt.RaftCmd.GetServices{done: p})
         match f.waitFor(2000) {
             Ok(rows) {
+                let tPfx = if isTeam { caller.teamName + "/" } else { "" }
                 var js = "{\"services\":["
+                var first = true
                 for i in 0..len(rows) {
-                    if i > 0 { js += "," }
-                    js += "{\"name\":\"" + rows[i].key + "\",\"spec\":\"" + rows[i].val + "\"}"
+                    if isTeam && !strings.startsWith(&rows[i].key, &tPfx) { continue }
+                    if !first { js += "," }
+                    first = false
+                    js += "{\"name\":\"" + conf.jsonEscape(&rows[i].key) + "\",\"spec\":\"" + conf.jsonEscape(&rows[i].val) + "\"}"
                 }
                 js += "]}\n"
                 conf.httpReply(&c, "200 OK", &js)
@@ -1858,11 +2794,38 @@ fn handleHttpClient(arg: HttpConnArg): int {
             return 0
         }
         let svcName = conf.optStr(&vReq.name)
+        let ownerTid = conf.optInt(&vReq.ownerTeamId, 0)
+        let ownerTName = conf.optStr(&vReq.ownerTeamName)
+        let svcIdVal = conf.optInt(&vReq.serviceId, 0)
+        var visCopy: []str = []
+        match &vReq.visibility {
+            Some(vs) { for x in vs { append(mut &visCopy, x.clone()) } }
+            None {}
+        }
+        var allowedMask: u64 = match &vReq.allowedTeamsMaskHex {
+            Some(hx) { conf.hexToU64(hx).unwrapOr(u64(1)) }
+            None { u64(1) }
+        }
+        if ownerTid > 0 {
+            let shortN = rt.shortServiceName(&svcName)
+            rtSt.with(fn(r: mut &rt.RuntimeState) {
+                if len(r.teams.keys()) > 0 {
+                    allowedMask = rt.computeAllowedTeamsMask(&r.teams, ownerTid, &ownerTName, &shortN, &visCopy)
+                }
+                var vc: []str = []
+                for x in &visCopy { append(mut &vc, x.clone()) }
+                r.vipAclMeta.put(svcIdVal.toStr(), rt.VipAclMeta{
+                    serviceId: svcIdVal, ownerTeamId: ownerTid, ownerTeamName: ownerTName.clone(),
+                    shortSvcName: shortN.clone(), visibility: vc
+                })
+            })
+        }
         let entry = rt.VipEntry{
             vipIp: conf.parseIpv4U32(&vReq.vipIp), vipPort: u16(vReq.vipPort),
             targetNode: vReq.targetNode, targetIp: conf.parseIpv4U32(&vReq.targetIp), targetPort: u16(vReq.targetPort),
             qosClass: conf.optInt(&vReq.qosClass, 1), enclaveId: conf.optInt(&vReq.enclaveId, 1),
-            serviceId: conf.optInt(&vReq.serviceId, 0), generation: conf.optInt(&vReq.generation, 1)
+            serviceId: svcIdVal, generation: conf.optInt(&vReq.generation, 1),
+            ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask
         }
         rt.upsertVipRoute(&rtSt, &dnsSt, &svcName, entry)
         let rc = rt.applyVipTable(&rtSt, &gossipSt)
@@ -1874,7 +2837,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
     if method == "POST" && path == "/deploy" {
-        handleDeploy(&c, &cfg, &cp, &mbox, &dnsSt, &rtSt, &bodyStr)
+        handleDeploy(&c, &cfg, &cp, &mbox, &dnsSt, &rtSt, &caller, &bodyStr)
         return 0
     }
     if method == "POST" && path == "/shutdown" {
@@ -1888,6 +2851,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
             r.managed = []
             r.vipPool = []
         })
+        rt.closeAllLogPipes(&rtSt)
         rt.stopPid(sdSvc)
         for mp in sdManaged { rt.stopPid(mp) }
         let _vt = conf.sysCall(conf.SYS_LEXELL_SET_VIP_TABLE, 0, 0, 0, 0, 0)

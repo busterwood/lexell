@@ -64,6 +64,7 @@ pub fn bspMain(
     w: &lexvm.LexVmSlot,
     x2: &lexvm.LexVmTable,
     y2: &net.TcpSocket,
+    y3: &net.VipRouteEntry,
     z2: &vfs.VfsNode,
     sc: &tcb.ServiceCtx
 ): u64 {
@@ -73,7 +74,7 @@ pub fn bspMain(
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
-        v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(z2.size) + u64(sc.serviceId)
+        v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId)
 }
 """
 
@@ -196,7 +197,7 @@ ABI_SPECS = [
         "f_pcid": 202,
     }),
     ("FdEntry", "tcb_FdEntry", 8, None, {}),
-    ("ServiceCtx", "tcb_ServiceCtx", 80, 128, {
+    ("ServiceCtx", "tcb_ServiceCtx", 84, 128, {
         "f_serviceId": 0,
         "f_serviceGen": 4,
         "f_virtualIp": 8,
@@ -208,6 +209,23 @@ ABI_SPECS = [
         "f_isolationFlags": 74,
         "f_logicalPort": 76,
         "f_auxPort": 78,
+        "f_teamId": 80,
+        "f_padTeam": 82,
+    }),
+    ("VipRouteEntry", "net_VipRouteEntry", 40, None, {
+        "f_vipIp": 0,
+        "f_vipPort": 4,
+        "f_flags": 6,
+        "f_targetIp": 8,
+        "f_targetPort": 12,
+        "f_qosClass": 14,
+        "f_enclaveId": 15,
+        "f_serviceId": 16,
+        "f_generation": 20,
+        "f_weight": 24,
+        "f_ownerTeamId": 26,
+        "f_rsv": 28,
+        "f_allowedTeamsMask": 32,
     }),
     ("EpollWatch", "tcb_EpollWatch", 16, None, {}),
     ("EpollInst", "tcb_EpollInst", 16, None, {}),
@@ -542,6 +560,10 @@ def main() -> int:
         assertions.append(
             f'_Static_assert(256 * sizeof(struct {cname_map["ServiceCtx"]}) <= 32768, '
             f'"ServiceCtx 256-slot slab exceeds order-3 32 KiB allocation");'
+        )
+        assertions.append(
+            f'_Static_assert(2048 * sizeof(struct {cname_map["VipRouteEntry"]}) <= 131072, '
+            f'"VipRouteEntry 2048-slot slab exceeds order-5 128 KiB allocation");'
         )
         assertions.append(
             f'_Static_assert(512 * sizeof(struct {cname_map["TcpSocket"]}) <= 0x10000, '
