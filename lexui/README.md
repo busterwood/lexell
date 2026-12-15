@@ -53,7 +53,10 @@ The browser-facing companion to the native remote protocol is built into
 `lexui-host`: `--listen HOST:PORT` serves an embedded HTML/WebGL2 client over
 HTTP/3 (with HTTP/2 and HTTP/1.1 fallback), streaming the host's exact SDF quad
 list and glyph atlas (`host/web_proto.lxl`, `web_frame.lxl`, `web_hub.lxl`,
-`web_server.lxl`, assets in `web/`). Taskman exposes it as a read-only mode:
+`web_server.lxl`, assets in `web/`). The browser sends its viewport size and
+device pixel ratio so the host reflows and redraws at the current window size
+rather than scaling a fixed frame. Taskman exposes it as a read-only headless
+mode:
 
 ```sh
 ./lexui/out/taskman --listen 127.0.0.1:8443   # open https://127.0.0.1:8443/
