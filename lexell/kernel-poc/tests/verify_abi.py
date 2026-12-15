@@ -290,6 +290,8 @@ ABI_SPECS = [
         "f_fastClkLastNs": 44992,
         "f_sigFpuHva0": 45024,
         "f_sigFpuHva1": 45032,
+        "f_inputIrqPending": 45720,
+        "f_input": 49152,
     }),
     ("TcpSocket", "net_TcpSocket", None, 128, {}),
     ("VfsNode", "vfs_VfsNode", None, 128, {}),

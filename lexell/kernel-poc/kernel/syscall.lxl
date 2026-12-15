@@ -23,6 +23,7 @@ import "./timerfd"
 import "./memfd"
 import "./blk3"
 import "./blk3_ops"
+import "./input"
 
 // Linux x86_64 Syscall ABI numbers
 const SYS_READ: u64            = 0
@@ -1484,12 +1485,63 @@ fn handleMmap(
         let rawFd = a5 & 0xffff_ffff
         if rawFd >= u64(tcb.MAX_FDS) { core.tcbs()[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
         fe = core.getFd(pm, idx, int(rawFd))
-        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_DEV_FB0 && fe.kind != tcb.FD_MEMFD {
+        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_DEV_FB0 && fe.kind != tcb.FD_MEMFD && fe.kind != tcb.FD_INPUT_DEV {
             core.tcbs()[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx)
         }
         if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
             core.tcbs()[idx].regs.rax = ~u64(12); proc.resumeActiveSlot(core, idx)
         }
+    }
+
+    if !isAnon && fe.kind == tcb.FD_INPUT_DEV {
+        if !isShared || (a3 & PROT_WRITE) != 0 { core.tcbs()[idx].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
+        if a6 != 0 { core.tcbs()[idx].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+        let avail = input.INPUT_MAP_BYTES
+        let reqAligned = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let mapLen = if reqAligned < avail { reqAligned } else { avail }
+        let ringVa = tcb.coreInputPtr(core)
+        if ringVa < core.hhdmBase { core.tcbs()[idx].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx) }
+        let ringPhys = ringVa - core.hhdmBase
+        if (ringPhys & 0xfff) != 0 { core.tcbs()[idx].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx) }
+        var inBaseVa: u64 = 0
+        if isFixed {
+            if (a1 & 0xfff) != 0 || a1 >= 0x0000_7fff_0000_0000 || mapLen > (0x0000_7fff_0000_0000 - a1) {
+                core.tcbs()[idx].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            inBaseVa = a1
+        } else {
+            inBaseVa = core.tcbs()[idx].mmapNext
+            if inBaseVa == 0 { inBaseVa = uaccess.USER_MMAP_BASE }
+            if inBaseVa >= 0x0000_7fff_0000_0000 || mapLen >= (0x0000_7fff_0000_0000 - inBaseVa) {
+                core.tcbs()[idx].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx)
+            }
+            core.tcbs()[idx].mmapNext = inBaseVa + mapLen
+        }
+        core.inCommitSection = 1
+        let cr3 = core.tcbs()[idx].regs.cr3
+        let flags = vm.PTE_NX | vm.PTE_SHARED | vm.PTE_MMIO
+        var off: u64 = 0
+        var ok = true
+        while off < mapLen {
+            match vm.mapUserPage(mut &core.pool, pm, cr3, inBaseVa + off, ringPhys + off, flags) {
+                Ok(_) { off += pmm.PAGE_SIZE }
+                Err(_) { ok = false; break }
+            }
+        }
+        if ok {
+            if isFixed { proc.flushLocalCr3(core, cr3) }
+            core.tcbs()[idx].regs.rax = inBaseVa
+        } else {
+            var undo: u64 = 0
+            while undo < off {
+                let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, inBaseVa + undo)
+                undo += pmm.PAGE_SIZE
+            }
+            if !isFixed { core.tcbs()[idx].mmapNext = inBaseVa }
+            core.tcbs()[idx].regs.rax = ~u64(11)
+        }
+        core.inCommitSection = 0
+        proc.resumeActiveSlot(core, idx)
     }
 
     if !isAnon && fe.kind == tcb.FD_DEV_FB0 {
@@ -1518,7 +1570,13 @@ fn handleMmap(
         core.inCommitSection = 1
         let cr3 = core.tcbs()[idx].regs.cr3
         match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, fbBaseVa, fbPhys + a6, mapLen, true) {
-            Ok(_)  { if isFixed { proc.flushLocalCr3(core, cr3) }; core.tcbs()[idx].regs.rax = fbBaseVa }
+            Ok(_)  {
+                if isFixed { proc.flushLocalCr3(core, cr3) }
+                // A display server now owns /dev/fb0: stop kernel text-console
+                // mirroring from scribbling over composited pixels.
+                core.fb.consoleOwned = 1
+                core.tcbs()[idx].regs.rax = fbBaseVa
+            }
             Err(e) { if !isFixed { core.tcbs()[idx].mmapNext = fbBaseVa }; core.tcbs()[idx].regs.rax = u64(0) -% u64(-e) }
         }
         core.inCommitSection = 0
@@ -3169,6 +3227,10 @@ pub fn onSyscallTrap(
                 sched.injectTtyByte(core, pm, byte(a1))
                 core.tcbs()[idx].regs.rax = u64(0)
             }
+            proc.resumeActiveSlot(core, idx)
+        }
+        input.SYS_LEXELL_INPUT_PUSH {
+            core.tcbs()[idx].regs.rax = sched.sysInputPush(core, pm, idx, a1, a2)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_LEXELL_BLK_BATCH      { core.tcbs()[idx].regs.rax = sched.sysBlkBatch(core, txPeer, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }

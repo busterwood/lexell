@@ -1,0 +1,667 @@
+// fb_raster: Pure-Lexell dirty-tile SDF software rasterizer for /dev/fb0.
+// Consumes the exact 64-byte GpuQuadInstance stream, clip list, glyph atlas
+// uploads and RGBA image uploads produced by vk_quads.  Frames are bin'd into
+// 32x32 tiles; a tile whose intersecting quad list hash is unchanged is left
+// untouched (zero math and zero framebuffer writes).
+
+import "math"
+import "./vk_quads"
+
+pub const TILE: int = 32
+pub const TILE_BYTES: int = 4096
+pub const ATLAS_SIZE: int = 2048
+
+pub type RasterState = record {
+    pub width: int
+    pub height: int
+    pub tileCols: int
+    pub tileRows: int
+    pub pixels: []u32
+    pub hashes: []u64
+    pub dirty: []int
+    pub atlas: []byte
+    pub images: []ImageBuf
+    pub dirtyCount: int
+}
+
+pub type ImageBuf = record {
+    pub idx: int
+    pub w: int
+    pub h: int
+    pub rgba: []byte
+}
+
+pub fn newRasterState(w: int, h: int): RasterState {
+    let ww = max(1, w)
+    let hh = max(1, h)
+    let tc = (ww + TILE - 1) / TILE
+    let tr = (hh + TILE - 1) / TILE
+    return RasterState{
+        width: ww, height: hh, tileCols: tc, tileRows: tr,
+        pixels: array(ww * hh, u32(0)),
+        hashes: array(tc * tr, u64(0)),
+        dirty: [],
+        atlas: array(ATLAS_SIZE * ATLAS_SIZE * 4, byte(0)),
+        images: [],
+        dirtyCount: 0
+    }
+}
+
+pub fn resize(rs: mut &RasterState, w: int, h: int) {
+    if rs.width == w && rs.height == h { return }
+    let ww = max(1, w)
+    let hh = max(1, h)
+    rs.width = ww
+    rs.height = hh
+    rs.tileCols = (ww + TILE - 1) / TILE
+    rs.tileRows = (hh + TILE - 1) / TILE
+    rs.pixels = array(ww * hh, u32(0))
+    rs.hashes = array(rs.tileCols * rs.tileRows, u64(0))
+    rs.dirty = []
+}
+
+pub fn uploadAtlas(rs: mut &RasterState, pending: &[]vk_quads.AtlasUpload) {
+    for i in 0..len(pending) {
+        let u = &pending[i]
+        let cols = min(u.w, ATLAS_SIZE - u.x)
+        let rows = min(u.h, ATLAS_SIZE - u.y)
+        for row in 0..rows {
+            let dst = (u.y + row) * ATLAS_SIZE * 4 + u.x * 4
+            let src = row * u.w * 4
+            for k in 0..(cols * 4) {
+                rs.atlas[dst + k] = u.rgba[src + k]
+            }
+        }
+    }
+}
+
+pub fn uploadImages(rs: mut &RasterState, pending: &[]vk_quads.PendingImage) {
+    for i in 0..len(pending) {
+        let im = &pending[i]
+        var at = -1
+        for j in 0..len(rs.images) {
+            if rs.images[j].idx == im.idx { at = j; break }
+        }
+        var copy: []byte = array(len(im.rgba), byte(0))
+        for k in 0..len(im.rgba) { copy[k] = im.rgba[k] }
+        if at >= 0 {
+            rs.images[at] = ImageBuf{idx: im.idx, w: im.w, h: im.h, rgba: copy}
+        } else {
+            append(mut &rs.images, ImageBuf{idx: im.idx, w: im.w, h: im.h, rgba: copy})
+        }
+    }
+}
+
+fn rgbToFb(r: int, g: int, b: int): u32 {
+    return (u32(r & 255) << 16) | (u32(g & 255) << 8) | u32(b & 255)
+}
+
+// Packed RGBA from vk_quads.packRgb (r | g<<8 | b<<16 | a<<24) -> BGRX u32.
+fn packedRgbFb(p: u32): u32 {
+    let r = int(p & u32(0xff))
+    let g = int((p >> 8) & u32(0xff))
+    let b = int((p >> 16) & u32(0xff))
+    return rgbToFb(r, g, b)
+}
+
+fn clampByte(v: int): int {
+    if v < 0 { return 0 }
+    if v > 255 { return 255 }
+    return v
+}
+
+fn blendStraight(dst: u32, sr: int, sg: int, sb: int, a: int): u32 {
+    if a <= 0 { return dst }
+    if a >= 255 { return rgbToFb(sr, sg, sb) }
+    let dr = int((dst >> 16) & u32(0xff))
+    let dg = int((dst >> 8) & u32(0xff))
+    let db = int(dst & u32(0xff))
+    let ia = 255 - a
+    let or = (sr * a + dr * ia + 127) / 255
+    let og = (sg * a + dg * ia + 127) / 255
+    let ob = (sb * a + db * ia + 127) / 255
+    return rgbToFb(or, og, ob)
+}
+
+fn blendPremul(dst: u32, pr: int, pg: int, pb: int, a: int): u32 {
+    if a <= 0 { return dst }
+    let dr = int((dst >> 16) & u32(0xff))
+    let dg = int((dst >> 8) & u32(0xff))
+    let db = int(dst & u32(0xff))
+    let ia = 255 - a
+    let or = clampByte(pr + (dr * ia + 127) / 255)
+    let og = clampByte(pg + (dg * ia + 127) / 255)
+    let ob = clampByte(pb + (db * ia + 127) / 255)
+    return rgbToFb(or, og, ob)
+}
+
+fn sdRoundBox(px: float, py: float, cx: float, cy: float, hw: float, hh: float, r: float): float {
+    var rr = r
+    let lim = if hw < hh { hw } else { hh }
+    if rr > lim { rr = lim }
+    if rr < 0.0f { rr = 0.0f }
+    let qx = if px - cx < 0.0f { -(px - cx) } else { px - cx } - hw + rr
+    let qy = if py - cy < 0.0f { -(py - cy) } else { py - cy } - hh + rr
+    let mx = if qx > 0.0f { qx } else { 0.0f }
+    let my = if qy > 0.0f { qy } else { 0.0f }
+    let outside = (mx * mx + my * my).sqrt()
+    let inside = if qx > qy { qx } else { qy }
+    let ins = if inside < 0.0f { inside } else { 0.0f }
+    return outside + ins - rr
+}
+
+fn quadFf(i: i32): float { return math.fromBits32(i) }
+
+type QuadBox = value record {
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    has: bool
+    kind: int // 0 rect, 1 segment, 2 triangle
+}
+
+fn quadBox(q: &vk_quads.GpuQuadInstance, texSlot: int, flags: u32): QuadBox {
+    if texSlot == 0 && (flags & u32(vk_quads.QUAD_FLAG_SDF_SEGMENT)) != u32(0) {
+        let ax = quadFf(q.u0)
+        let ay = quadFf(q.v0)
+        let bx = quadFf(q.u1)
+        let by = quadFf(q.v1)
+        let w = max(quadFf(q.cornerRadPx), 1.0f)
+        let pad = w * 0.5f + 1.0f
+        return QuadBox{
+            x0: min(ax, bx) - pad, y0: min(ay, by) - pad,
+            x1: max(ax, bx) + pad, y1: max(ay, by) + pad,
+            has: true, kind: 1
+        }
+    }
+    if texSlot == 0 && (flags & u32(vk_quads.QUAD_FLAG_SDF_TRIANGLE)) != u32(0) {
+        let ax = quadFf(q.u0)
+        let ay = quadFf(q.v0)
+        let bx = quadFf(q.u1)
+        let by = quadFf(q.v1)
+        let cx = quadFf(q.cornerRadPx)
+        let cy = quadFf(q.borderWPx)
+        return QuadBox{
+            x0: min(ax, min(bx, cx)) - 1.0f, y0: min(ay, min(by, cy)) - 1.0f,
+            x1: max(ax, max(bx, cx)) + 1.0f, y1: max(ay, max(by, cy)) + 1.0f,
+            has: true, kind: 2
+        }
+    }
+    let x = quadFf(q.posX)
+    let y = quadFf(q.posY)
+    let w = quadFf(q.sizeW)
+    let h = quadFf(q.sizeH)
+    if w <= 0.0f || h <= 0.0f { return QuadBox{x0: 0.0f, y0: 0.0f, x1: 0.0f, y1: 0.0f, has: false, kind: 0} }
+    return QuadBox{x0: x, y0: y, x1: x + w, y1: y + h, has: true, kind: 0}
+}
+
+fn clipBox(fb: &vk_quads.VkFrameBuilder, q: &vk_quads.GpuQuadInstance): QuadBox {
+    let ci = int(q.clipTexSlot & u32(0xffff))
+    if ci < 0 || ci >= len(fb.clips) {
+        return QuadBox{x0: 0.0f, y0: 0.0f, x1: 100000.0f, y1: 100000.0f, has: true, kind: 0}
+    }
+    let c = fb.clips[ci]
+    return QuadBox{x0: c.minX, y0: c.minY, x1: c.maxX, y1: c.maxY, has: true, kind: 0}
+}
+
+fn mixHash(h: u64, v: u64): u64 {
+    var x = h ^ (v +% 0x9e3779b97f4a7c15)
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb
+    return x ^ (x >> 31)
+}
+
+fn hashQuad(h: u64, q: &vk_quads.GpuQuadInstance): u64 {
+    var x = h
+    x = mixHash(x, u64(u32(q.posX)))
+    x = mixHash(x, u64(u32(q.posY)))
+    x = mixHash(x, u64(u32(q.sizeW)))
+    x = mixHash(x, u64(u32(q.sizeH)))
+    x = mixHash(x, u64(u32(q.u0)))
+    x = mixHash(x, u64(u32(q.v0)))
+    x = mixHash(x, u64(u32(q.u1)))
+    x = mixHash(x, u64(u32(q.v1)))
+    x = mixHash(x, u64(q.bgRgba))
+    x = mixHash(x, u64(q.borderRgba))
+    x = mixHash(x, u64(u32(q.cornerRadPx)))
+    x = mixHash(x, u64(u32(q.borderWPx)))
+    x = mixHash(x, u64(q.clipTexSlot))
+    x = mixHash(x, u64(q.flags))
+    x = mixHash(x, u64(q.pad0))
+    return x
+}
+
+fn tileHash(fb: &vk_quads.VkFrameBuilder, tx: int, ty: int, bg: u32): u64 {
+    let tx0 = float(tx * TILE)
+    let ty0 = float(ty * TILE)
+    let tx1 = tx0 + float(TILE)
+    let ty1 = ty0 + float(TILE)
+    var h = mixHash(u64(0x123456789abcdef), u64(bg))
+    for i in 0..len(fb.instances) {
+        let q = &fb.instances[i]
+        let ts = int((q.clipTexSlot >> 16) & u32(0xffff))
+        let flags = q.flags
+        let b = quadBox(q, ts, flags)
+        if !b.has { continue }
+        let clip = clipBox(fb, q)
+        let x0 = max(b.x0, clip.x0)
+        let y0 = max(b.y0, clip.y0)
+        let x1 = min(b.x1, clip.x1)
+        let y1 = min(b.y1, clip.y1)
+        if x1 <= tx0 || x0 >= tx1 || y1 <= ty0 || y0 >= ty1 { continue }
+        h = hashQuad(h, q)
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+fn screenPixel(rs: &RasterState, x: int, y: int): u32 {
+    return rs.pixels[y * rs.width + x]
+}
+
+fn atlasAlpha(rs: &RasterState, u: float, v: float): int {
+    var ix = int(u * float(ATLAS_SIZE))
+    var iy = int(v * float(ATLAS_SIZE))
+    if ix < 0 { ix = 0 }
+    if iy < 0 { iy = 0 }
+    if ix >= ATLAS_SIZE { ix = ATLAS_SIZE - 1 }
+    if iy >= ATLAS_SIZE { iy = ATLAS_SIZE - 1 }
+    return int(rs.atlas[(iy * ATLAS_SIZE + ix) * 4 + 3])
+}
+
+fn atlasPixel(rs: &RasterState, u: float, v: float): []int {
+    var ix = int(u * float(ATLAS_SIZE))
+    var iy = int(v * float(ATLAS_SIZE))
+    if ix < 0 { ix = 0 }
+    if iy < 0 { iy = 0 }
+    if ix >= ATLAS_SIZE { ix = ATLAS_SIZE - 1 }
+    if iy >= ATLAS_SIZE { iy = ATLAS_SIZE - 1 }
+    let off = (iy * ATLAS_SIZE + ix) * 4
+    return [int(rs.atlas[off]), int(rs.atlas[off + 1]), int(rs.atlas[off + 2]), int(rs.atlas[off + 3])]
+}
+
+fn findImage(rs: &RasterState, idx: int): int {
+    for i in 0..len(rs.images) {
+        if rs.images[i].idx == idx { return i }
+    }
+    return -1
+}
+
+fn imagePixel(imw: int, imh: int, rgba: &[byte], u: float, v: float): []int {
+    var ix = int(u * float(imw))
+    var iy = int(v * float(imh))
+    if ix < 0 { ix = 0 }
+    if iy < 0 { iy = 0 }
+    if ix >= imw { ix = imw - 1 }
+    if iy >= imh { iy = imh - 1 }
+    let off = (iy * imw + ix) * 4
+    if off + 3 >= len(rgba) { return [0, 0, 0, 0] }
+    return [int(rgba[off]), int(rgba[off + 1]), int(rgba[off + 2]), int(rgba[off + 3])]
+}
+
+fn writePixel(rs: mut &RasterState, x: int, y: int, v: u32) {
+    if x < 0 || y < 0 || x >= rs.width || y >= rs.height { return }
+    rs.pixels[y * rs.width + x] = v
+}
+
+fn drawRectQuad(rs: mut &RasterState, q: &vk_quads.GpuQuadInstance,
+                x0: int, y0: int, x1: int, y1: int) {
+    let qx = quadFf(q.posX)
+    let qy = quadFf(q.posY)
+    let qw = quadFf(q.sizeW)
+    let qh = quadFf(q.sizeH)
+    let cx = qx + qw * 0.5f
+    let cy = qy + qh * 0.5f
+    let hw = qw * 0.5f
+    let hh = qh * 0.5f
+    let rad = quadFf(q.cornerRadPx)
+    let bw = quadFf(q.borderWPx)
+    let bg = q.bgRgba
+    let bd = q.borderRgba
+    let bg2 = q.pad0
+    let flags = q.flags
+    let br = int(bg & u32(0xff))
+    let bgG = int((bg >> 8) & u32(0xff))
+    let bb = int((bg >> 16) & u32(0xff))
+    let ba = int((bg >> 24) & u32(0xff))
+    let br2 = int(bd & u32(0xff))
+    let bg2c = int((bd >> 8) & u32(0xff))
+    let bb2 = int((bd >> 16) & u32(0xff))
+    let ba2 = int((bd >> 24) & u32(0xff))
+    let g2r = int(bg2 & u32(0xff))
+    let g2g = int((bg2 >> 8) & u32(0xff))
+    let g2b = int((bg2 >> 16) & u32(0xff))
+    let isGrad = (flags & u32(vk_quads.QUAD_FLAG_GRADIENT)) != u32(0)
+    let isShadow = (flags & u32(vk_quads.QUAD_FLAG_SHADOW)) != u32(0)
+    let radiusZero = rad <= 0.0f
+    var py = max(y0, int((qy)))
+    var limitY = min(y1, int((qy + qh).ceil()))
+    while py < limitY {
+        let pcY = float(py) + 0.5f
+        var px = max(x0, int((qx)))
+        let limitX = min(x1, int((qx + qw).ceil()))
+        while px < limitX {
+            let pcX = float(px) + 0.5f
+            if isShadow {
+                let cov = if pcX >= qx && pcX <= qx + qw && pcY >= qy && pcY <= qy + qh { 0.35f } else { 0.0f }
+                let a = int(float(ba) * cov)
+                if a > 0 {
+                    let old = rs.pixels[py * rs.width + px]
+                    rs.pixels[py * rs.width + px] = blendStraight(old, br, bgG, bb, a)
+                }
+                px += 1
+                continue
+            }
+            if radiusZero {
+                var r = br
+                var g = bgG
+                var b = bb
+                var a = ba
+                if isGrad {
+                    let gt = (pcY - qy) / max(qh, 1.0f)
+                    r = int(float(br) * (1.0f - gt) + float(g2r) * gt)
+                    g = int(float(bgG) * (1.0f - gt) + float(g2g) * gt)
+                    b = int(float(bb) * (1.0f - gt) + float(g2b) * gt)
+                }
+                if bw > 0.0f {
+                    let ix0 = qx + bw
+                    let iy0 = qy + bw
+                    let ix1 = qx + qw - bw
+                    let iy1 = qy + qh - bw
+                    if !(pcX >= ix0 && pcX <= ix1 && pcY >= iy0 && pcY <= iy1) {
+                        r = br2; g = bg2c; b = bb2; a = ba2
+                    }
+                }
+                if a > 0 {
+                    let old = rs.pixels[py * rs.width + px]
+                    let nv = if a >= 255 { rgbToFb(r, g, b) } else { blendStraight(old, r, g, b, a) }
+                    rs.pixels[py * rs.width + px] = nv
+                }
+            } else {
+                let dOut = sdRoundBox(pcX, pcY, cx, cy, hw, hh, rad)
+                let cov = clampByte(int((0.5f - dOut) * 255.0f))
+                if cov > 0 {
+                    var r = br
+                    var g = bgG
+                    var b = bb
+                    var a = ba
+                    if isGrad {
+                        let gt = (pcY - qy) / max(qh, 1.0f)
+                        r = int(float(br) * (1.0f - gt) + float(g2r) * gt)
+                        g = int(float(bgG) * (1.0f - gt) + float(g2g) * gt)
+                        b = int(float(bb) * (1.0f - gt) + float(g2b) * gt)
+                    }
+                    if bw > 0.0f {
+                        let ihw = max(hw - bw, 0.0f)
+                        let ihh = max(hh - bw, 0.0f)
+                        let irad = max(rad - bw, 0.0f)
+                        let dIn = sdRoundBox(pcX, pcY, cx, cy, ihw, ihh, irad)
+                        let icov = clampByte(int((0.5f - dIn) * 255.0f))
+                        r = (r * icov + br2 * (255 - icov)) / 255
+                        g = (g * icov + bg2c * (255 - icov)) / 255
+                        b = (b * icov + bb2 * (255 - icov)) / 255
+                        a = (a * icov + ba2 * (255 - icov)) / 255
+                    }
+                    let effA = (a * cov) / 255
+                    if effA > 0 {
+                        let old = rs.pixels[py * rs.width + px]
+                        rs.pixels[py * rs.width + px] = blendStraight(old, r, g, b, effA)
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+fn drawSegmentQuad(rs: mut &RasterState, q: &vk_quads.GpuQuadInstance, x0: int, y0: int, x1: int, y1: int) {
+    let ax = quadFf(q.u0)
+    let ay = quadFf(q.v0)
+    let bx = quadFf(q.u1)
+    let by = quadFf(q.v1)
+    let w = max(quadFf(q.cornerRadPx), 1.0f)
+    let bg = q.bgRgba
+    let r = int(bg & u32(0xff))
+    let g = int((bg >> 8) & u32(0xff))
+    let b = int((bg >> 16) & u32(0xff))
+    let a = int((bg >> 24) & u32(0xff))
+    let vx = bx - ax
+    let vy = by - ay
+    let vv = vx * vx + vy * vy
+    var py = y0
+    while py < y1 {
+        var px = x0
+        while px < x1 {
+            let fx = float(px) + 0.5f
+            let fy = float(py) + 0.5f
+            var t = 0.0f
+            if vv > 1e-8f { t = ((fx - ax) * vx + (fy - ay) * vy) / vv }
+            if t < 0.0f { t = 0.0f }
+            if t > 1.0f { t = 1.0f }
+            let dx = fx - (ax + vx * t)
+            let dy = fy - (ay + vy * t)
+            let d = (dx * dx + dy * dy).sqrt() - w * 0.5f
+            let cov = clampByte(int((0.5f - d) * 255.0f))
+            if cov > 0 {
+                let effA = (a * cov) / 255
+                let old = rs.pixels[py * rs.width + px]
+                rs.pixels[py * rs.width + px] = blendStraight(old, r, g, b, effA)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+fn drawGlyphQuad(rs: mut &RasterState, q: &vk_quads.GpuQuadInstance, x0: int, y0: int, x1: int, y1: int) {
+    let qx = quadFf(q.posX)
+    let qy = quadFf(q.posY)
+    let qw = quadFf(q.sizeW)
+    let qh = quadFf(q.sizeH)
+    let u0 = quadFf(q.u0)
+    let v0 = quadFf(q.v0)
+    let u1 = quadFf(q.u1)
+    let v1 = quadFf(q.v1)
+    let bg = q.bgRgba
+    let fr = int(bg & u32(0xff))
+    let fg = int((bg >> 8) & u32(0xff))
+    let fb = int((bg >> 16) & u32(0xff))
+    let fa = int((bg >> 24) & u32(0xff))
+    let isColor = (q.flags & u32(vk_quads.QUAD_FLAG_COLOR_GLYPH)) != u32(0)
+    var py = y0
+    while py < y1 {
+        let tv = (float(py) + 0.5f - qy) / max(qh, 1e-4f)
+        var px = x0
+        while px < x1 {
+            if tv >= 0.0f && tv <= 1.0f {
+                let tu = (float(px) + 0.5f - qx) / max(qw, 1e-4f)
+                if tu >= 0.0f && tu <= 1.0f {
+                    let u = u0 + (u1 - u0) * tu
+                    let v = v0 + (v1 - v0) * tv
+                    if isColor {
+                        let s = atlasPixel(rs, u, v)
+                        if s[3] > 0 {
+                            let old = rs.pixels[py * rs.width + px]
+                            rs.pixels[py * rs.width + px] = blendPremul(old, s[0], s[1], s[2], s[3])
+                        }
+                    } else {
+                        let ca = atlasAlpha(rs, u, v)
+                        if ca > 0 {
+                            let a = (ca * fa) / 255
+                            if a > 0 {
+                                let old = rs.pixels[py * rs.width + px]
+                                rs.pixels[py * rs.width + px] = blendStraight(old, fr, fg, fb, a)
+                            }
+                        }
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+fn drawImageQuad(rs: mut &RasterState, q: &vk_quads.GpuQuadInstance,
+                 imw: int, imh: int, rgba: []byte,
+                 x0: int, y0: int, x1: int, y1: int) {
+    let qx = quadFf(q.posX)
+    let qy = quadFf(q.posY)
+    let qw = quadFf(q.sizeW)
+    let qh = quadFf(q.sizeH)
+    let u0 = quadFf(q.u0)
+    let v0 = quadFf(q.v0)
+    let u1 = quadFf(q.u1)
+    let v1 = quadFf(q.v1)
+    let bg = q.bgRgba
+    let tr = int(bg & u32(0xff))
+    let tg = int((bg >> 8) & u32(0xff))
+    let tb = int((bg >> 16) & u32(0xff))
+    let ta = int((bg >> 24) & u32(0xff))
+    let premul = (q.flags & u32(vk_quads.QUAD_FLAG_PREMUL_IMAGE)) != u32(0)
+    var py = y0
+    while py < y1 {
+        let tv = (float(py) + 0.5f - qy) / max(qh, 1e-4f)
+        var px = x0
+        while px < x1 {
+            let tu = (float(px) + 0.5f - qx) / max(qw, 1e-4f)
+            if tu >= 0.0f && tu <= 1.0f && tv >= 0.0f && tv <= 1.0f {
+                let u = u0 + (u1 - u0) * tu
+                let v = v0 + (v1 - v0) * tv
+                let s = imagePixel(imw, imh, &rgba, u, v)
+                if s[3] > 0 {
+                    var pr = s[0]
+                    var pg = s[1]
+                    var pb = s[2]
+                    if !premul {
+                        pr = (pr * s[3]) / 255
+                        pg = (pg * s[3]) / 255
+                        pb = (pb * s[3]) / 255
+                    }
+                    // Tint with the quad colour (usually white).
+                    pr = (pr * tr * ta) / (255 * 255)
+                    pg = (pg * tg * ta) / (255 * 255)
+                    pb = (pb * tb * ta) / (255 * 255)
+                    let a = (s[3] * ta) / 255
+                    let old = rs.pixels[py * rs.width + px]
+                    rs.pixels[py * rs.width + px] = blendPremul(old, pr, pg, pb, a)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+fn drawQuad(rs: mut &RasterState, fb: &vk_quads.VkFrameBuilder, q: &vk_quads.GpuQuadInstance,
+            tx0: int, ty0: int, tx1: int, ty1: int) {
+    let ts = int((q.clipTexSlot >> 16) & u32(0xffff))
+    let flags = q.flags
+    let b = quadBox(q, ts, flags)
+    if !b.has { return }
+    let clip = clipBox(fb, q)
+    let bx0 = max(tx0, int((b.x0)))
+    let bx1 = min(tx1, int((b.x1).ceil()))
+    let by0 = max(ty0, int((b.y0)))
+    let by1 = min(ty1, int((b.y1).ceil()))
+    let cx0 = max(bx0, int((clip.x0)))
+    let cx1 = min(bx1, int((clip.x1).ceil()))
+    let cy0 = max(by0, int((clip.y0)))
+    let cy1 = min(by1, int((clip.y1).ceil()))
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+    if ts == 0 {
+        if (flags & u32(vk_quads.QUAD_FLAG_SDF_SEGMENT)) != u32(0) {
+            drawSegmentQuad(rs, q, cx0, cy0, cx1, cy1)
+        } else if (flags & u32(vk_quads.QUAD_FLAG_SDF_TRIANGLE)) != u32(0) {
+            drawRectQuad(rs, q, cx0, cy0, cx1, cy1)
+        } else {
+            drawRectQuad(rs, q, cx0, cy0, cx1, cy1)
+        }
+    } else if ts == 1 {
+        drawGlyphQuad(rs, q, cx0, cy0, cx1, cy1)
+    } else {
+        let imgIdx = findImage(rs, ts - 2)
+        if imgIdx >= 0 {
+            let imw = rs.images[imgIdx].w
+            let imh = rs.images[imgIdx].h
+            let rgbaCopy = rs.images[imgIdx].rgba.clone()
+            drawImageQuad(rs, q, imw, imh, rgbaCopy, cx0, cy0, cx1, cy1)
+        }
+    }
+}
+
+fn clearTile(rs: mut &RasterState, tx: int, ty: int, bg: u32) {
+    let x0 = tx * TILE
+    let y0 = ty * TILE
+    let x1 = min(x0 + TILE, rs.width)
+    let y1 = min(y0 + TILE, rs.height)
+    var y = y0
+    while y < y1 {
+        var x = x0
+        let row = y * rs.width
+        while x < x1 {
+            rs.pixels[row + x] = bg
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn drawTile(rs: mut &RasterState, fb: &vk_quads.VkFrameBuilder, tx: int, ty: int, bg: u32) {
+    let tx0 = tx * TILE
+    let ty0 = ty * TILE
+    let tx1 = min(tx0 + TILE, rs.width)
+    let ty1 = min(ty0 + TILE, rs.height)
+    clearTile(rs, tx, ty, bg)
+    for i in 0..len(fb.instances) {
+        let q = &fb.instances[i]
+        let ts = int((q.clipTexSlot >> 16) & u32(0xffff))
+        let flags = q.flags
+        let b = quadBox(q, ts, flags)
+        if !b.has { continue }
+        let clip = clipBox(fb, q)
+        let x0 = max(b.x0, clip.x0)
+        let y0 = max(b.y0, clip.y0)
+        let x1 = min(b.x1, clip.x1)
+        let y1 = min(b.y1, clip.y1)
+        if x1 <= float(tx0) || x0 >= float(tx1) || y1 <= float(ty0) || y0 >= float(ty1) { continue }
+        drawQuad(rs, fb, q, tx0, ty0, tx1, ty1)
+    }
+}
+
+pub fn renderFrame(rs: mut &RasterState, fb: &vk_quads.VkFrameBuilder, bgRgb: int): int {
+    let bg = u32(bgRgb) & u32(0x00ffffff)
+    rs.dirty = []
+    rs.dirtyCount = 0
+    var ty = 0
+    while ty < rs.tileRows {
+        var tx = 0
+        while tx < rs.tileCols {
+            let idx = ty * rs.tileCols + tx
+            let h = tileHash(fb, tx, ty, bg)
+            if idx >= len(rs.hashes) || rs.hashes[idx] != h {
+                rs.hashes[idx] = h
+                drawTile(rs, fb, tx, ty, bg)
+                append(mut &rs.dirty, idx)
+                rs.dirtyCount += 1
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+    return rs.dirtyCount
+}
+
+// Fast solid-row fill used for opaque interior splats.
+pub fn splatRow(rs: mut &RasterState, y: int, x0: int, x1: int, bgr: u32) {
+    if y < 0 || y >= rs.height { return }
+    var x = x0
+    let row = y * rs.width
+    let v = i32(bgr)
+    while x < x1 {
+        rs.pixels[row + x] = u32(v)
+        x += 1
+    }
+}

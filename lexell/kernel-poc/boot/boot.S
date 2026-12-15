@@ -11,6 +11,7 @@
 .extern isr_vfio_irq1
 .extern isr_vfio_irq2
 .extern isr_vfio_irq3
+.extern isr_i8042
 .extern onUserFault
 
 /* CoreLocal & SavedRegs/Tcb offsets for Ring-3 exception isolation (must match trap.S & tcb.lxl) */
@@ -553,6 +554,15 @@ _start_bsp:
 
     mov rdi, 0x38
     lea rsi, [rip + isr_vfio_irq3]
+    call set_idt_gate
+
+    /* i8042 PS/2 keyboard (IRQ1) + mouse (IRQ12) -> vectors 0x3a / 0x39 */
+    mov rdi, 0x39
+    lea rsi, [rip + isr_i8042]
+    call set_idt_gate
+
+    mov rdi, 0x3a
+    lea rsi, [rip + isr_i8042]
     call set_idt_gate
 
     /* Extract Limine responses into KernelBootInfo (+0..+159) */

@@ -170,6 +170,12 @@ bash lexell/kernel-poc/scripts/run_interactive.sh
 # USB hub/HID keyboard + xHCI BOT mass-storage /dev/sda) and test it in OVMF
 bash lexell/kernel-poc/scripts/build_usb_image.sh /tmp/lexell-usb.img
 python3 lexell/kernel-poc/tests/test_usb_boot.py
+
+# Build and validate a bootable LexOS desktop image (LexDesk native /dev/fb0 + /dev/input0)
+bash lexell/kernel-poc/scripts/build_lexos_image.sh \
+  --size 512M --mode desktop --resolution 1280x800x32 --out /tmp/lexos.img
+bash lexell/kernel-poc/scripts/build_lexos_image.sh --check --out /tmp/lexos.img
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
 ```
 
 ---
@@ -184,3 +190,4 @@ python3 lexell/kernel-poc/tests/test_usb_boot.py
 6. **[Linux Binary Compatibility (194 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization](lexell/docs/lexkernel/power-cloud-and-vm.md)**
 8. **[Full Verification & Live KVM Gate Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
+9. **[LexOS & LexDesk: Native Desktop on LexellKernel](lexell/kernel-poc/docs/LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` PID 1, `lexpkg`/LexCAS, `/dev/fb0` + `/dev/input0`, and `--desk` keybindings.

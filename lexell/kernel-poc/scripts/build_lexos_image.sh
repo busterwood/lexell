@@ -1,0 +1,855 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# build_lexos_image.sh -- Build a rootless, UEFI/GPT LexOS desktop/server image.
+#
+# Layout (GPT, 1 MiB aligned):
+#   Partition 1  64 MiB  FAT32 ESP      EFI/BOOT/BOOTX64.EFI (Limine),
+#                                       boot/{limine.conf,kernel.elf,lexinit.elf,
+#                                             lexfsd.elf,initrd.tar}
+#                                       initrd.tar = ldd closure of lexinit + apps
+#   Partition 2  rest    ext4 4 KiB     /usr/bin (+ /bin links), /usr/lib/lexell/lib,
+#                         journaled   /etc/lexos.yaml, /home/lex, fonts, /var/lexcas
+#   Partition 3  16 MiB  FAT32 LEXCFG   editable config files (lexos.conf / lexplex.conf)
+#
+# Limine entries: LexOS Desktop, LexOS Headless Server, LexOS Recovery Shell.
+# The first module is lexinit.elf (mod0); lexfsd.elf carries cmdline "lexfsd"
+# so boot.S assigns it mod3; the auto-generated initrd.tar gets cmdline
+# "initrd" (mod2) and carries the dynamic-loader closure for mod0 lexinit.
+#
+# Usage:
+#   scripts/build_lexos_image.sh [options]
+#
+# Options:
+#   --size SIZE            total image size, 512M..2G (default 1024M; suffix M or G)
+#   --mode auto|desktop|server   default auto (desktop if lexui-host is present)
+#   --out PATH             output image (default <kernel-poc>/build/lexos.img)
+#   --resolution WxHxB     Limine resolution for desktop/server (default 1920x1080x32)
+#   --kernel-elf PATH      reuse a built kernel.elf instead of building it
+#   --lexfsd-elf PATH      reuse a built lexfsd.elf
+#   --lexinit-elf PATH     reuse a built lexinit.elf (default: compile
+#                          userspace/lexinit.lxl with lxlc --native when present,
+#                          else fall back to userspace/lexinit.c via musl-gcc)
+#   --initrd PATH          extra tar entries merged into the generated initrd.tar
+#   --rootfs-dir DIR       overlay a rootfs directory onto the generated ext4 tree
+#   --lexcfg-conffile PATH content for the LEXCFG FAT partition config files
+#   --check                validate an existing --out image and exit
+#   -h, --help             show this help
+#
+# Environment overrides:
+#   LEXELLC       lxlc binary (default: <repo>/lexell/compiler/out/lxlc, else
+#                 the main worktree's compiler/out/lxlc)
+#   LXL_LIB       stdlib directory (default: <repo>/lexell/lib)
+#   MUSL_GCC      musl-gcc (default: musl-gcc)
+#   LIMINE_EFI    Limine BOOTX64.EFI (default: /usr/share/limine/BOOTX64.EFI)
+#   BUSYBOX_BIN   BusyBox binary for /usr/bin/busybox
+#   KERNEL_ELF / LEXFSD_ELF / LEXINIT_ELF alternative to the matching flags
+#   LEXOS_ARTIFACT_DIRS  colon-separated extra directories searched for app binaries
+#   SKIP_DEPS=1   do not copy host dynamic-library dependencies into the rootfs
+#
+# Rootless: builds FAT partitions with make_fat32_esp.py and ext4 with
+# mke2fs -d (no loop mounts, no root). Validation uses sfdisk --verify,
+# e2fsck -fn on the extracted root partition, fsck.fat -n on both FAT
+# partitions, and debugfs presence checks.
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+KERNEL_POC=$(cd -- "${SCRIPT_DIR}/.." && pwd)
+REPO_ROOT=$(cd -- "${KERNEL_POC}/../.." && pwd)
+
+SIZE="1024M"
+MODE="auto"
+OUT_IMG="${KERNEL_POC}/build/lexos.img"
+RESOLUTION="1920x1080x32"
+KERNEL_ELF="${KERNEL_ELF:-}"
+LEXFSD_ELF="${LEXFSD_ELF:-}"
+LEXINIT_ELF="${LEXINIT_ELF:-}"
+INITRD="${INITRD:-}"
+ROOTFS_EXTRA=""
+LEXCFG_CONFFILE=""
+CHECK_ONLY=0
+SKIPPED=()
+
+usage() { sed -n '4,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+log() { echo "[lexos] $*"; }
+die() { echo "[lexos] ERROR: $*" >&2; exit 1; }
+skip_item() {
+    SKIPPED+=("$1")
+    log "SKIP $1: $2"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --size) [ $# -ge 2 ] || die "--size needs a value"; SIZE="$2"; shift 2 ;;
+        --size=*) SIZE="${1#*=}"; shift ;;
+        --mode) [ $# -ge 2 ] || die "--mode needs a value"; MODE="$2"; shift 2 ;;
+        --mode=*) MODE="${1#*=}"; shift ;;
+        --out) [ $# -ge 2 ] || die "--out needs a value"; OUT_IMG="$2"; shift 2 ;;
+        --out=*) OUT_IMG="${1#*=}"; shift ;;
+        --resolution) [ $# -ge 2 ] || die "--resolution needs a value"; RESOLUTION="$2"; shift 2 ;;
+        --resolution=*) RESOLUTION="${1#*=}"; shift ;;
+        --kernel-elf) [ $# -ge 2 ] || die "--kernel-elf needs a value"; KERNEL_ELF="$2"; shift 2 ;;
+        --kernel-elf=*) KERNEL_ELF="${1#*=}"; shift ;;
+        --lexfsd-elf) [ $# -ge 2 ] || die "--lexfsd-elf needs a value"; LEXFSD_ELF="$2"; shift 2 ;;
+        --lexfsd-elf=*) LEXFSD_ELF="${1#*=}"; shift ;;
+        --lexinit-elf) [ $# -ge 2 ] || die "--lexinit-elf needs a value"; LEXINIT_ELF="$2"; shift 2 ;;
+        --lexinit-elf=*) LEXINIT_ELF="${1#*=}"; shift ;;
+        --initrd) [ $# -ge 2 ] || die "--initrd needs a value"; INITRD="$2"; shift 2 ;;
+        --initrd=*) INITRD="${1#*=}"; shift ;;
+        --rootfs-dir) [ $# -ge 2 ] || die "--rootfs-dir needs a value"; ROOTFS_EXTRA="$2"; shift 2 ;;
+        --rootfs-dir=*) ROOTFS_EXTRA="${1#*=}"; shift ;;
+        --lexcfg-conffile) [ $# -ge 2 ] || die "--lexcfg-conffile needs a value"; LEXCFG_CONFFILE="$2"; shift 2 ;;
+        --lexcfg-conffile=*) LEXCFG_CONFFILE="${1#*=}"; shift ;;
+        --check) CHECK_ONLY=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1 (try --help)" ;;
+    esac
+done
+
+if [[ ! "$SIZE" =~ ^([0-9]+)([MmGg])$ ]]; then
+    die "invalid --size '$SIZE' (expected e.g. 512M, 1024M, 2G)"
+fi
+SIZE_NUM="${BASH_REMATCH[1]}"
+if [[ "${BASH_REMATCH[2]}" == [Gg] ]]; then
+    TOTAL_MB=$((10#$SIZE_NUM * 1024))
+else
+    TOTAL_MB=$((10#$SIZE_NUM))
+fi
+[ "$TOTAL_MB" -ge 512 ] && [ "$TOTAL_MB" -le 2048 ] || die "--size must be between 512M and 2G (got ${TOTAL_MB}M)"
+case "$MODE" in auto|desktop|server) ;; *) die "invalid --mode '$MODE' (expected auto|desktop|server)" ;; esac
+if [[ ! "$RESOLUTION" =~ ^[0-9]+x[0-9]+x[0-9]+$ ]]; then
+    die "invalid --resolution '$RESOLUTION' (expected WxHxB, e.g. 1920x1080x32)"
+fi
+
+export LXL_LIB="${LXL_LIB:-${REPO_ROOT}/lexell/lib}"
+export LEXELLC="${LEXELLC:-${REPO_ROOT}/lexell/compiler/out/lxlc}"
+GIT_COMMON="$(git -C "${REPO_ROOT}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+MAIN_ROOT=""
+if [ -n "${GIT_COMMON}" ]; then MAIN_ROOT="$(dirname -- "${GIT_COMMON}")"; fi
+if [ ! -x "${LEXELLC}" ] && [ -n "${MAIN_ROOT}" ] && [ -x "${MAIN_ROOT}/lexell/compiler/out/lxlc" ]; then
+    export LEXELLC="${MAIN_ROOT}/lexell/compiler/out/lxlc"
+fi
+if [ ! -x "${LEXELLC}" ] && command -v lxlc >/dev/null 2>&1; then
+    export LEXELLC="$(command -v lxlc)"
+fi
+AS="${AS:-as}"
+LD="${LD:-ld}"
+MUSL_GCC="${MUSL_GCC:-musl-gcc}"
+LIMINE_EFI="${LIMINE_EFI:-}"
+if [ -z "${LIMINE_EFI}" ]; then
+    for cand in \
+        /usr/share/limine/BOOTX64.EFI \
+        /usr/share/limine/BOOTX64.EFI.efi \
+        /usr/lib/limine/BOOTX64.EFI \
+        /usr/local/share/limine/BOOTX64.EFI; do
+        if [ -f "${cand}" ]; then LIMINE_EFI="${cand}"; break; fi
+    done
+fi
+
+WORK_DIR="$(mktemp -d -t lexos-image-XXXXXX)"
+cleanup() { rm -rf "${WORK_DIR}"; }
+trap cleanup EXIT INT TERM
+
+validate_image() {
+    local img="$1"
+    local vdir="${WORK_DIR}/verify"
+    [ -f "${img}" ] || die "image not found: ${img}"
+    mkdir -p "${vdir}"
+    log "validating ${img}"
+    sfdisk --verify "${img}" >/dev/null || die "sfdisk --verify failed for ${img}"
+    local dump
+    dump="$(sfdisk -d "${img}")"
+    grep -q 'name="EFI System"' <<<"${dump}" || die "GPT missing EFI System partition"
+    grep -q 'name="LexOSRoot"' <<<"${dump}" || die "GPT missing LexOSRoot partition"
+    grep -q 'name="LEXCFG"' <<<"${dump}" || die "GPT missing LEXCFG partition"
+
+    local p1_line p2_line p3_line
+    p1_line="$(grep 'name="EFI System"' <<<"${dump}")"
+    p2_line="$(grep 'name="LexOSRoot"' <<<"${dump}")"
+    p3_line="$(grep 'name="LEXCFG"' <<<"${dump}")"
+    local p1_start p1_size p2_start p2_size p3_start p3_size
+    p1_start="$(sed -n 's/.*start=[[:space:]]*\([0-9]*\).*/\1/p' <<<"${p1_line}")"
+    p1_size="$(sed -n 's/.*size=[[:space:]]*\([0-9]*\).*/\1/p' <<<"${p1_line}")"
+    p2_start="$(sed -n 's/.*start=[[:space:]]*\([0-9]*\).*/\1/p' <<<"${p2_line}")"
+    p2_size="$(sed -n 's/.*size=[[:space:]]*\([0-9]*\).*/\1/p' <<<"${p2_line}")"
+    p3_start="$(sed -n 's/.*start=[[:space:]]*\([0-9]*\).*/\1/p' <<<"${p3_line}")"
+    p3_size="$(sed -n 's/.*size=[[:space:]]*\([0-9]*\).*/\1/p' <<<"${p3_line}")"
+    [ -n "${p1_start}" ] && [ -n "${p2_start}" ] && [ -n "${p3_start}" ] || die "cannot parse GPT partition table"
+
+    dd if="${img}" of="${vdir}/part1.img" bs=512 skip="${p1_start}" count="${p1_size}" conv=sparse status=none
+    dd if="${img}" of="${vdir}/part2.img" bs=512 skip="${p2_start}" count="${p2_size}" conv=sparse status=none
+    dd if="${img}" of="${vdir}/part3.img" bs=512 skip="${p3_start}" count="${p3_size}" conv=sparse status=none
+
+    if e2fsck -fn "${vdir}/part2.img" >"${vdir}/e2fsck.log" 2>&1; then
+        log "e2fsck -fn part2: clean (exit 0)"
+    else
+        local rc=$?
+        cat "${vdir}/e2fsck.log" >&2
+        die "e2fsck -fn failed (exit ${rc})"
+    fi
+    if command -v fsck.fat >/dev/null 2>&1; then
+        local fat
+        for fat in part1 part3; do
+            if fsck.fat -n "${vdir}/${fat}.img" >"${vdir}/fsck_${fat}.log" 2>&1; then
+                log "fsck.fat -n ${fat}: clean"
+            else
+                cat "${vdir}/fsck_${fat}.log" >&2
+                die "fsck.fat failed on ${fat}"
+            fi
+        done
+    fi
+    for req in /etc/lexos.yaml /usr/bin/lxlc /usr/lib/lexell/lib/fs.lxl \
+               /home/lex/.config/lexdesk/config.yaml /var/lexcas; do
+        debugfs -R "stat ${req}" "${vdir}/part2.img" >/dev/null 2>&1 \
+            || die "rootfs missing ${req}"
+    done
+    debugfs -R "ls -l /usr/bin" "${vdir}/part2.img" >"${vdir}/usrbin.ls" 2>/dev/null
+    log "rootfs files in /usr/bin: $(wc -l <"${vdir}/usrbin.ls") entries"
+    echo "  partitions: p1=${p1_start}+${p1_size} (ESP, FAT32) p2=${p2_start}+${p2_size} (ext4 4K) p3=${p3_start}+${p3_size} (LEXCFG, FAT32)"
+    echo "  e2fsck -fn: exit 0"
+}
+
+if [ "${CHECK_ONLY}" -eq 1 ]; then
+    validate_image "${OUT_IMG}"
+    exit 0
+fi
+
+[ -f "${LIMINE_EFI}" ] || die "missing Limine UEFI bootloader at ${LIMINE_EFI} (set LIMINE_EFI)"
+if [ -n "${KERNEL_ELF}" ] && [ ! -f "${KERNEL_ELF}" ]; then die "--kernel-elf not found: ${KERNEL_ELF}"; fi
+if [ -n "${LEXFSD_ELF}" ] && [ ! -f "${LEXFSD_ELF}" ]; then die "--lexfsd-elf not found: ${LEXFSD_ELF}"; fi
+if [ -n "${LEXINIT_ELF}" ] && [ ! -f "${LEXINIT_ELF}" ]; then die "--lexinit-elf not found: ${LEXINIT_ELF}"; fi
+if [ -n "${INITRD}" ] && [ ! -f "${INITRD}" ]; then die "--initrd not found: ${INITRD}"; fi
+if [ -n "${ROOTFS_EXTRA}" ] && [ ! -d "${ROOTFS_EXTRA}" ]; then die "--rootfs-dir not a directory: ${ROOTFS_EXTRA}"; fi
+if [ -n "${LEXCFG_CONFFILE}" ] && [ ! -f "${LEXCFG_CONFFILE}" ]; then die "--lexcfg-conffile not found: ${LEXCFG_CONFFILE}"; fi
+
+ESP_ROOT="${WORK_DIR}/esp"
+PART2_ROOT="${WORK_DIR}/rootfs"
+LEXCFG_ROOT="${WORK_DIR}/lexcfg"
+mkdir -p "${ESP_ROOT}/EFI/BOOT" "${ESP_ROOT}/boot" "${LEXCFG_ROOT}"
+mkdir -p \
+    "${PART2_ROOT}/bin" "${PART2_ROOT}/usr/bin" "${PART2_ROOT}/usr/lib/lexell/lib" \
+    "${PART2_ROOT}/etc" "${PART2_ROOT}/home/lex/.config/lexdesk" \
+    "${PART2_ROOT}/usr/share/fonts" \
+    "${PART2_ROOT}/var/lexcas/chunks" "${PART2_ROOT}/var/lexcas/manifests" \
+    "${PART2_ROOT}/var/lexcas/bin" "${PART2_ROOT}/var/lexcas/r" \
+    "${PART2_ROOT}/var/lexcas/files" "${PART2_ROOT}/var/lexcas/pkgs" \
+    "${PART2_ROOT}/tmp" "${PART2_ROOT}/proc" "${PART2_ROOT}/sys" "${PART2_ROOT}/dev" \
+    "${PART2_ROOT}/run" "${PART2_ROOT}/root" "${PART2_ROOT}/var/log" "${PART2_ROOT}/opt"
+
+# ---- ESP: Limine + kernel/lexinit/lexfsd modules ---------------------------
+cp "${LIMINE_EFI}" "${ESP_ROOT}/EFI/BOOT/BOOTX64.EFI"
+
+if [ -n "${KERNEL_ELF}" ]; then
+    cp "${KERNEL_ELF}" "${ESP_ROOT}/boot/kernel.elf"
+    KERNEL_SOURCE="${KERNEL_ELF}"
+    log "kernel.elf <- ${KERNEL_ELF}"
+else
+    [ -x "${LEXELLC}" ] || die "lxlc not found for kernel build (set LEXELLC or --kernel-elf)"
+    log "building kernel with scripts/build_and_run_qemu.sh --link-only --emit-obj"
+    if ! (cd "${KERNEL_POC}" && LEXELLC="${LEXELLC}" LXL_LIB="${LXL_LIB}" \
+            bash scripts/build_and_run_qemu.sh --link-only --emit-obj >"${WORK_DIR}/kernel_build.log" 2>&1); then
+        tail -40 "${WORK_DIR}/kernel_build.log" >&2
+        die "kernel build failed (log above)"
+    fi
+    KBUILD_DIR="${BUILD_DIR:-${KERNEL_POC}/build}"
+    [ -f "${KBUILD_DIR}/iso_root/boot/kernel.elf" ] || die "kernel build produced no ${KBUILD_DIR}/iso_root/boot/kernel.elf"
+    cp "${KBUILD_DIR}/iso_root/boot/kernel.elf" "${ESP_ROOT}/boot/kernel.elf"
+    KERNEL_SOURCE="build_and_run_qemu.sh --link-only --emit-obj"
+    log "kernel.elf built ($(stat -c%s "${ESP_ROOT}/boot/kernel.elf") bytes)"
+fi
+
+if [ -n "${LEXFSD_ELF}" ]; then
+    cp "${LEXFSD_ELF}" "${ESP_ROOT}/boot/lexfsd.elf"
+    log "lexfsd.elf <- ${LEXFSD_ELF}"
+else
+    log "compiling lexfsd.elf (musl-gcc -static)"
+    "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexfsd.c" -o "${ESP_ROOT}/boot/lexfsd.elf" \
+        || die "lexfsd.c build failed"
+fi
+chmod 0755 "${ESP_ROOT}/boot/lexfsd.elf"
+
+if [ -n "${LEXINIT_ELF}" ]; then
+    cp "${LEXINIT_ELF}" "${ESP_ROOT}/boot/lexinit.elf"
+    LEXINIT_SOURCE="${LEXINIT_ELF}"
+    log "lexinit.elf <- ${LEXINIT_ELF}"
+elif [ -f "${KERNEL_POC}/userspace/lexinit.lxl" ] && [ -x "${LEXELLC}" ]; then
+    if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${KERNEL_POC}/userspace/lexinit.lxl" \
+            --native -O -L "${LXL_LIB}" -o "${ESP_ROOT}/boot/lexinit.elf" \
+            >"${WORK_DIR}/lexinit_build.log" 2>&1; then
+        LEXINIT_SOURCE="userspace/lexinit.lxl (lxlc --native)"
+        log "lexinit.elf compiled from userspace/lexinit.lxl"
+    else
+        echo "[lexos] WARN: userspace/lexinit.lxl did not compile; falling back to lexinit.c" >&2
+        tail -10 "${WORK_DIR}/lexinit_build.log" >&2 || true
+        "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexinit.c" -o "${ESP_ROOT}/boot/lexinit.elf" \
+            || die "lexinit.c fallback build failed"
+        LEXINIT_SOURCE="userspace/lexinit.c (fallback; lexinit.lxl compile failed)"
+    fi
+else
+    log "userspace/lexinit.lxl not present; compiling lexinit.c fallback"
+    "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexinit.c" -o "${ESP_ROOT}/boot/lexinit.elf" \
+        || die "lexinit.c build failed"
+    LEXINIT_SOURCE="userspace/lexinit.c"
+fi
+chmod 0755 "${ESP_ROOT}/boot/lexinit.elf"
+
+# ---- LEXCFG partition 3 (16 MiB FAT32, GPT name LEXCFG) ---------------------
+if [ -n "${LEXCFG_CONFFILE}" ]; then
+    cp "${LEXCFG_CONFFILE}" "${LEXCFG_ROOT}/lexos.conf"
+    cp "${LEXCFG_CONFFILE}" "${LEXCFG_ROOT}/lexplex.conf"
+else
+    : > "${LEXCFG_ROOT}/lexos.conf"
+    : > "${LEXCFG_ROOT}/lexplex.conf"
+fi
+printf 'LexOS LEXCFG config partition (GPT name LEXCFG).\n' > "${LEXCFG_ROOT}/README.txt"
+
+# ---- Rootfs: binaries -------------------------------------------------------
+declare -a ARTIFACT_DIRS=()
+ARTIFACT_DIRS+=("${REPO_ROOT}/lexell/cmd/out" "${REPO_ROOT}/lexui/out" "${REPO_ROOT}/sqlstudio")
+if [ -n "${MAIN_ROOT}" ] && [ "${MAIN_ROOT}" != "${REPO_ROOT}" ]; then
+    ARTIFACT_DIRS+=("${MAIN_ROOT}/lexell/cmd/out" "${MAIN_ROOT}/lexui/out" "${MAIN_ROOT}/sqlstudio")
+fi
+if [ -n "${LEXOS_ARTIFACT_DIRS:-}" ]; then
+    IFS=':' read -r -a EXTRA_ART <<<"${LEXOS_ARTIFACT_DIRS}"
+    ARTIFACT_DIRS+=("${EXTRA_ART[@]}")
+fi
+
+install_exe() {
+    local name="$1"; shift
+    local cand
+    for cand in "$@"; do
+        if [ -n "${cand}" ] && [ -f "${cand}" ] && [ -x "${cand}" ]; then
+            cp -L "${cand}" "${PART2_ROOT}/usr/bin/${name}"
+            chmod 0755 "${PART2_ROOT}/usr/bin/${name}"
+            log "+ /usr/bin/${name} (${cand})"
+            return 0
+        fi
+    done
+    return 1
+}
+
+artifact_candidate() {
+    local names=("$@")
+    local d nm
+    for nm in "${names[@]}"; do
+        for d in "${ARTIFACT_DIRS[@]}"; do
+            if [ -f "${d}/${nm}" ] && [ -x "${d}/${nm}" ]; then
+                printf '%s\n' "${d}/${nm}"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+install_app() {
+    local outname="$1"; shift
+    local cand
+    if cand="$(artifact_candidate "$@")"; then
+        install_exe "${outname}" "${cand}"
+    else
+        skip_item "${outname}" "binary not found in lexell/cmd/out, lexui/out, or sqlstudio"
+    fi
+}
+
+# Self-hosted lxlc + Lexell stdlib closure.
+if [ -x "${LEXELLC}" ]; then
+    install_exe lxlc "${LEXELLC}" || skip_item "lxlc" "lxlc binary missing"
+else
+    skip_item "lxlc" "lxlc binary missing"
+fi
+if [ -d "${REPO_ROOT}/lexell/lib" ]; then
+    cp -a "${REPO_ROOT}/lexell/lib/"*.lxl "${PART2_ROOT}/usr/lib/lexell/lib/" 2>/dev/null || true
+    log "+ /usr/lib/lexell/lib ($(find "${PART2_ROOT}/usr/lib/lexell/lib" -maxdepth 1 -name '*.lxl' | wc -l) stdlib modules)"
+else
+    skip_item "lexell/lib" "stdlib directory missing"
+fi
+
+# lexpkg: compile the Track 2.2 source with lxlc when available.
+LEXPkg_SRC="${REPO_ROOT}/lexell/cmd/lexpkg.lxl"
+if [ -f "${LEXPkg_SRC}" ] && [ -x "${LEXELLC}" ]; then
+    if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${LEXPkg_SRC}" -L "${LXL_LIB}" -O -o "${WORK_DIR}/lexpkg.bin" \
+            >"${WORK_DIR}/lexpkg_build.log" 2>&1; then
+        install_exe lexpkg "${WORK_DIR}/lexpkg.bin"
+    else
+        echo "[lexos] WARN: lexpkg.lxl compile failed" >&2
+        tail -5 "${WORK_DIR}/lexpkg_build.log" >&2 || true
+        if cand="$(artifact_candidate lexpkg)"; then install_exe lexpkg "${cand}"; else skip_item "lexpkg" "compile failed and no prebuilt binary"; fi
+    fi
+else
+    if cand="$(artifact_candidate lexpkg)"; then install_exe lexpkg "${cand}"; else skip_item "lexpkg" "source/compiler missing"; fi
+fi
+
+# Lexell command binaries.
+for app in lxa lexdb sqlsh psql httpd eza zoxide jq cmark lexplex lexctl lexrun; do
+    install_app "${app}" "${app}"
+done
+
+# LexUI apps (build.sh names the taskman executable "taskman").
+install_app lexui-host lexui-host-lexkernel lexui-host
+install_app lexui_taskman taskman-lexkernel lexui_taskman taskman
+install_app lexui_lxa lxa-lexkernel lexui_lxa
+install_app lexui_htop htop-lexkernel lexui_htop
+install_app sqlstudio sqlstudio
+
+# Ring-3 drivers + lexfsd userspace copy (boot module already in ESP).
+if [ -x "${MUSL_GCC}" ] || command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+    if install_exe lexfsd "${ESP_ROOT}/boot/lexfsd.elf"; then :; else skip_item "lexfsd" "binary missing"; fi
+    for drv in xhci_drv e1000e_drv igc_drv; do
+        src="${KERNEL_POC}/userspace/${drv}.c"
+        if [ -f "${src}" ]; then
+            if "${MUSL_GCC}" -static -O2 "${src}" -o "${WORK_DIR}/${drv}" >"${WORK_DIR}/${drv}_build.log" 2>&1; then
+                install_exe "${drv}" "${WORK_DIR}/${drv}"
+            else
+                tail -5 "${WORK_DIR}/${drv}_build.log" >&2 || true
+                skip_item "${drv}" "compile failed"
+            fi
+        else
+            skip_item "${drv}" "source missing"
+        fi
+    done
+else
+    for drv in lexfsd xhci_drv e1000e_drv igc_drv; do skip_item "${drv}" "musl-gcc missing"; done
+fi
+
+# Static minimal shell fallback (works on early LexKernel without dynamic loader quirks).
+if [ -f "${KERNEL_POC}/userspace/mini_sh.c" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+    if "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/mini_sh.c" -o "${PART2_ROOT}/bin/mini_sh" >"${WORK_DIR}/mini_sh_build.log" 2>&1; then
+        chmod 0755 "${PART2_ROOT}/bin/mini_sh"
+        log "+ /bin/mini_sh (static)"
+    else
+        skip_item "mini_sh" "compile failed"
+    fi
+else
+    skip_item "mini_sh" "mini_sh.c or musl-gcc missing"
+fi
+
+# Static ACPI S5 poweroff helper for lexinit.
+if [ -f "${KERNEL_POC}/userspace/lexpoweroff.c" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+    if "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexpoweroff.c" -o "${PART2_ROOT}/bin/lexpoweroff" >"${WORK_DIR}/lexpoweroff_build.log" 2>&1; then
+        chmod 0755 "${PART2_ROOT}/bin/lexpoweroff"
+        log "+ /bin/lexpoweroff (static)"
+    else
+        skip_item "lexpoweroff" "compile failed"
+    fi
+fi
+
+# BusyBox + all applet symlinks.
+BUSYBOX_BIN="${BUSYBOX_BIN:-}"
+if [ -z "${BUSYBOX_BIN}" ]; then
+    BB_HOST="$(command -v busybox 2>/dev/null || true)"
+    for cand in "${BB_HOST}" "${REPO_ROOT}/../ref/busybox-dl/busybox/busybox" \
+                "${REPO_ROOT}/../ref/busybox-dl/busybox/_install/bin/busybox" \
+                "${MAIN_ROOT:+${MAIN_ROOT}/../ref/busybox-dl/busybox/busybox}"; do
+        if [ -n "${cand}" ] && [ -x "${cand}" ] && [ -f "${cand}" ]; then BUSYBOX_BIN="${cand}"; break; fi
+    done
+fi
+if [ -n "${BUSYBOX_BIN}" ] && [ -x "${BUSYBOX_BIN}" ]; then
+    cp -L "${BUSYBOX_BIN}" "${PART2_ROOT}/usr/bin/busybox"
+    cp -L "${BUSYBOX_BIN}" "${PART2_ROOT}/bin/busybox"
+    chmod 0755 "${PART2_ROOT}/usr/bin/busybox" "${PART2_ROOT}/bin/busybox"
+    for app in sh ash ls cat echo printf cp mv rm mkdir rmdir ln touch chmod chown \
+               find grep egrep fgrep sed awk cut sort uniq head tail wc tee tr xargs \
+               tar gzip gunzip zcat bzip2 bunzip2 xz unxz unzip vi less more ps kill \
+               killall sleep date uname hostname id whoami pwd env which basename \
+               dirname realpath readlink stat df du free uptime dmesg mount umount \
+               ip ifconfig route ping nc wget httpd telnet hexdump xxd od dd md5sum \
+               sha256sum base64 diff cmp test "[" true false yes seq expr bc dc \
+               mktemp nohup timeout top watch chgrp install mkfifo sync taskset lsof \
+               lsblk lsmod lspci lsscsi lsusb blkid fdisk sfdisk; do
+        [ -e "${PART2_ROOT}/usr/bin/${app}" ] || ln -s busybox "${PART2_ROOT}/usr/bin/${app}"
+        [ -e "${PART2_ROOT}/bin/${app}" ] || ln -s busybox "${PART2_ROOT}/bin/${app}"
+    done
+    log "+ busybox ($(basename "${BUSYBOX_BIN}") -> /usr/bin/busybox, applet symlinks)"
+else
+    skip_item "busybox" "no host busybox or static busybox found"
+fi
+
+# Cross-link /bin to every /usr/bin entry (binaries are real in /usr/bin).
+for f in "${PART2_ROOT}/usr/bin"/*; do
+    [ -e "${f}" ] || continue
+    nm="$(basename -- "${f}")"
+    if [ ! -e "${PART2_ROOT}/bin/${nm}" ] && [ ! -L "${PART2_ROOT}/bin/${nm}" ]; then
+        ln -s "../usr/bin/${nm}" "${PART2_ROOT}/bin/${nm}"
+    fi
+done
+
+# Copy host dynamic-library dependencies for installed ELF executables (rootless).
+if [ "${SKIP_DEPS:-0}" != "1" ]; then
+    python3 - "${PART2_ROOT}" <<'PY' || true
+import shutil, subprocess, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+seen = set(); copied = 0; missing = []
+bindir = root / "usr/bin"
+for p in sorted(bindir.iterdir()):
+    if p.is_symlink() or not p.is_file():
+        continue
+    try:
+        res = subprocess.run(["ldd", str(p)], capture_output=True, text=True, timeout=10)
+    except Exception:
+        continue
+    out = res.stdout or ""
+    err = res.stderr or ""
+    if res.returncode != 0 and "not a dynamic executable" not in (out + err) and "statically linked" not in (out + err):
+        continue
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or "linux-vdso" in line:
+            continue
+        if "not found" in line:
+            missing.append(line)
+            continue
+        if "=>" in line:
+            path_s = line.split("=>", 1)[1].strip().split(" (", 1)[0].strip()
+        elif line.startswith("/"):
+            path_s = line.split(" (", 1)[0].strip()
+        else:
+            continue
+        if not path_s.startswith("/") or path_s in seen:
+            continue
+        src = Path(path_s)
+        if not src.exists():
+            continue
+        seen.add(path_s)
+        dst = root / path_s.lstrip("/")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not dst.exists():
+            shutil.copy2(src.resolve(), dst)
+            copied += 1
+# Ensure the ELF interpreter path exists verbatim (e.g. /lib64/ld-linux-x86-64.so.2).
+for interp in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"):
+    src = Path(interp)
+    if not src.exists():
+        continue
+    dst = root / interp.lstrip("/")
+    if not dst.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src.resolve(), dst)
+        copied += 1
+if missing:
+    print("[lexos] WARN: unresolved library deps: " + "; ".join(missing), file=sys.stderr)
+print(f"[lexos] + dynamic libraries: {copied} copied ({len(seen)} dependencies seen, interpreter paths ensured)")
+PY
+fi
+
+# ---- ESP initrd (mod2): dynamic-loader closure for lexinit/apps ------------
+log "generating initrd.tar (ldd closure of lexinit.elf + installed binaries)"
+python3 - "${ESP_ROOT}/boot/initrd.tar" "${PART2_ROOT}" "${ESP_ROOT}/boot/lexinit.elf" "${INITRD}" <<'PYINITRD'
+import io
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+out_path = Path(sys.argv[1])
+root = Path(sys.argv[2])
+lexinit = Path(sys.argv[3])
+user_tar = sys.argv[4] if len(sys.argv) > 4 else ""
+
+targets = []
+if lexinit.is_file():
+    targets.append(lexinit)
+bindir = root / "usr/bin"
+if bindir.is_dir():
+    for p in sorted(bindir.iterdir()):
+        if p.is_file() and not p.is_symlink():
+            targets.append(p)
+
+deps = {}
+missing = []
+for p in targets:
+    try:
+        res = subprocess.run(["ldd", str(p)], capture_output=True, text=True, timeout=10)
+    except Exception:
+        continue
+    out = res.stdout or ""
+    err = res.stderr or ""
+    if res.returncode != 0 and "not a dynamic executable" not in (out + err) and "statically linked" not in (out + err):
+        continue
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or "linux-vdso" in line:
+            continue
+        if "not found" in line:
+            missing.append(line)
+            continue
+        if "=>" in line:
+            path_s = line.split("=>", 1)[1].strip().split(" (", 1)[0].strip()
+        elif line.startswith("/"):
+            path_s = line.split(" (", 1)[0].strip()
+        else:
+            continue
+        if not path_s.startswith("/"):
+            continue
+        rel = path_s.lstrip("/")
+        if rel.startswith("usr/lib64/"):
+            rel = "usr/lib/" + rel[len("usr/lib64/"):]
+        deps[rel] = path_s
+
+ld_host = Path("/usr/lib/ld-linux-x86-64.so.2")
+if not ld_host.exists():
+    ld_host = Path("/lib64/ld-linux-x86-64.so.2")
+if ld_host.exists():
+    deps["usr/lib/ld-linux-x86-64.so.2"] = str(ld_host)
+
+def add_bytes(tf: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
+    ti = tarfile.TarInfo(name=name)
+    ti.size = len(data)
+    ti.mode = mode
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.mtime = 0
+    tf.addfile(ti, io.BytesIO(data))
+
+with tarfile.open(out_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+    for rel, src_s in sorted(deps.items()):
+        src = Path(src_s)
+        if not src.is_file():
+            continue
+        add_bytes(tf, rel, src.read_bytes(), 0o755)
+    if "usr/lib/ld-linux-x86-64.so.2" in deps:
+        ti = tarfile.TarInfo(name="lib64/ld-linux-x86-64.so.2")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = "/usr/lib/ld-linux-x86-64.so.2"
+        ti.mode = 0o777
+        ti.uid = 0
+        ti.gid = 0
+        ti.mtime = 0
+        tf.addfile(ti)
+    if user_tar and Path(user_tar).is_file():
+        with tarfile.open(user_tar, "r:*") as uf:
+            for m in uf.getmembers():
+                name = m.name.lstrip("/")
+                if not name:
+                    continue
+                if m.issym():
+                    ti = tarfile.TarInfo(name=name)
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = m.linkname
+                    ti.mode = 0o777
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.mtime = 0
+                    tf.addfile(ti)
+                elif m.isfile():
+                    data = uf.extractfile(m).read()
+                    add_bytes(tf, name, data, (m.mode & 0o777) or 0o755)
+
+if missing:
+    print("[lexos] WARN: initrd unresolved deps: " + "; ".join(missing), file=sys.stderr)
+print(f"[lexos] + /boot/initrd.tar ({len(deps)} dependency files + /lib64/ld-linux symlink" + (", merged user initrd" if user_tar else "") + ")")
+PYINITRD
+HAS_INITRD=1
+
+emit_limine_entry() {
+    local title="$1" res="$2" init_cmd="$3"
+    echo "/${title}"
+    echo "    protocol: limine"
+    if [ -n "${res}" ]; then echo "    resolution: ${res}"; fi
+    echo "    path: boot():/boot/kernel.elf"
+    echo "    module_path: boot():/boot/lexinit.elf"
+    echo "    module_cmdline: ${init_cmd}"
+    echo "    module_path: boot():/boot/lexfsd.elf"
+    echo "    module_cmdline: lexfsd"
+    if [ "${HAS_INITRD}" -eq 1 ]; then
+        echo "    module_path: boot():/boot/initrd.tar"
+        echo "    module_cmdline: initrd"
+    fi
+    echo
+}
+{
+    echo "timeout: 1"
+    echo "serial: yes"
+    echo
+    emit_limine_entry "LexOS Desktop" "${RESOLUTION}" "lexinit desktop"
+    emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
+    emit_limine_entry "LexOS Recovery Shell" "" "lexinit recovery"
+} > "${ESP_ROOT}/boot/limine.conf"
+
+# ---- Rootfs: fonts ----------------------------------------------------------
+FONT_PATH=""
+copy_fonts_matching() {
+    local pattern="$1" subdir="$2"
+    local dest="${PART2_ROOT}/usr/share/fonts/${subdir}"
+    local rel="/usr/share/fonts/${subdir}"
+    local first="" n=0 f base
+    while IFS= read -r f; do
+        [ -z "${f}" ] && continue
+        mkdir -p "${dest}"
+        base="$(basename -- "${f}")"
+        cp -L "${f}" "${dest}/${base}"
+        [ -n "${first}" ] || first="${rel}/${base}"
+        n=$((n + 1))
+    done < <(find /usr/share/fonts /usr/local/share/fonts "${HOME}/.local/share/fonts" \
+                -type f -iname "${pattern}" 2>/dev/null | sort || true)
+    [ "${n}" -gt 0 ] || return 1
+    for f in "${dest}"/*; do
+        [ -f "${f}" ] || continue
+        base="$(basename -- "${f}")"
+        if [[ "${base}" == *Regular* ]]; then first="${rel}/${base}"; break; fi
+    done
+    FONT_PATH="${first}"
+    log "+ /usr/share/fonts/${subdir} (${n} file(s), font=${FONT_PATH})"
+    return 0
+}
+if ! copy_fonts_matching 'JetBrainsMono*.ttf' JetBrainsMono; then
+    if ! copy_fonts_matching 'Inter*.ttf' Inter && ! copy_fonts_matching 'Inter*.otf' Inter; then
+        if ! copy_fonts_matching 'DejaVuSans*.ttf' DejaVu; then
+            if ! copy_fonts_matching 'LiberationSans-Regular.ttf' Liberation; then
+                if ! copy_fonts_matching 'AdwaitaSans-Regular.ttf' Adwaita; then
+                    skip_item "fonts" "no JetBrainsMono/Inter/DejaVu/Liberation/Adwaita font found"
+                    FONT_PATH="/usr/share/fonts/DejaVu/DejaVuSans.ttf"
+                fi
+            fi
+        fi
+    fi
+fi
+
+# Ensure the lexterm_font built-in fallback paths resolve inside LexOS too.
+if [ -n "${FONT_PATH}" ] && [ -f "${PART2_ROOT}${FONT_PATH}" ]; then
+    mkdir -p "${PART2_ROOT}/usr/share/fonts/TTF"
+    cp -f "${PART2_ROOT}${FONT_PATH}" "${PART2_ROOT}/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf"
+    cp -f "${PART2_ROOT}${FONT_PATH}" "${PART2_ROOT}/usr/share/fonts/TTF/DejaVuSansMono.ttf"
+fi
+
+# ---- Rootfs: /etc, /home/lex, /var/lexcas -----------------------------------
+if [ "${MODE}" = "auto" ]; then
+    if [ -f "${PART2_ROOT}/usr/bin/lexui-host" ]; then RESOLVED_MODE="desktop"; else RESOLVED_MODE="server"; fi
+else
+    RESOLVED_MODE="${MODE}"
+fi
+
+cat > "${PART2_ROOT}/etc/lexos.yaml" <<EOF
+# LexOS system configuration (consumed by lexinit and the desktop session)
+hostname: lexos
+mode: ${RESOLVED_MODE}
+keymap: us
+font: ${FONT_PATH}
+font_size_px: 16
+network:
+  dhcp: true
+services:
+  - name: lexfsd
+    critical: true
+    cmd: /usr/bin/lexfsd
+    respawn: true
+    qos: critical
+  - name: xhci_drv
+    cmd: /usr/bin/xhci_drv
+    pci_class: "0x0c0330"
+    respawn: true
+    qos: latency-sla
+  - name: e1000e_drv
+    cmd: /usr/bin/e1000e_drv
+    pci_vendor_device: "0x8086:0x10d3"
+    respawn: true
+    qos: latency-sla
+  - name: igc_drv
+    cmd: /usr/bin/igc_drv
+    pci_vendor_device: "0x8086:0x15f2"
+    respawn: true
+    qos: latency-sla
+  - name: lexplex
+    cmd: /usr/bin/lexplex
+    respawn: true
+    qos: critical
+    enabled_in:
+      - desktop
+      - server
+  - name: lexdesk
+    cmd: /usr/bin/lexui-host --desk
+    critical: true
+    respawn: true
+    qos: latency-sla
+    enabled_in:
+      - desktop
+EOF
+
+printf 'lexos\n' > "${PART2_ROOT}/etc/hostname"
+printf 'root:x:0:0:root:/root:/bin/sh\nlex:x:1000:1000:Lex:/home/lex:/bin/sh\n' > "${PART2_ROOT}/etc/passwd"
+printf 'root:x:0:\nlex:x:1000:\n' > "${PART2_ROOT}/etc/group"
+printf 'NAME="LexOS"\nID=lexos\nPRETTY_NAME="LexOS (LexellKernel + LexDesk)"\n' > "${PART2_ROOT}/etc/os-release"
+printf '{"packages":[]}\n' > "${PART2_ROOT}/var/lexcas/installed.json"
+
+cat > "${PART2_ROOT}/home/lex/welcome.txt" <<EOF
+Welcome to LexOS!
+Mode: ${RESOLVED_MODE}
+Your desktop configuration is at ~/.config/lexdesk/config.yaml.
+Packages live in /var/lexcas (use: lexpkg --bindir /usr/local/bin ...).
+EOF
+if [ -f "${KERNEL_POC}/userspace/hello_lexell.lxl" ]; then
+    cp "${KERNEL_POC}/userspace/hello_lexell.lxl" "${PART2_ROOT}/home/lex/hello.lxl"
+fi
+cat > "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml" <<EOF
+# LexDesk user configuration
+theme: dark
+mode: ${RESOLVED_MODE}
+font: ${FONT_PATH}
+fontSize: 16
+shell: /bin/sh
+EOF
+chmod 0644 "${PART2_ROOT}/etc/lexos.yaml" "${PART2_ROOT}/etc/hostname" \
+    "${PART2_ROOT}/etc/passwd" "${PART2_ROOT}/etc/group" "${PART2_ROOT}/etc/os-release" \
+    "${PART2_ROOT}/var/lexcas/installed.json" "${PART2_ROOT}/home/lex/welcome.txt" \
+    "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml"
+
+if [ -n "${ROOTFS_EXTRA}" ]; then
+    cp -a "${ROOTFS_EXTRA}/." "${PART2_ROOT}/"
+    log "overlay rootfs: ${ROOTFS_EXTRA}"
+fi
+
+find "${PART2_ROOT}" -type d -exec chmod 0755 {} +
+chmod 1777 "${PART2_ROOT}/tmp"
+find "${PART2_ROOT}/usr/bin" "${PART2_ROOT}/bin" -maxdepth 1 -type f -exec chmod 0755 {} +
+find "${PART2_ROOT}/etc" "${PART2_ROOT}/home" "${PART2_ROOT}/usr/share" "${PART2_ROOT}/var/lexcas" \
+    -type f -exec chmod 0644 {} + 2>/dev/null || true
+
+# ---- Build partitions and GPT image -----------------------------------------
+PART1_MB=64
+PART3_MB=16
+PART2_MB=$((TOTAL_MB - PART1_MB - PART3_MB - 2))  # 1 MiB head + 1 MiB tail for GPT
+[ "${PART2_MB}" -ge 64 ] || die "image too small for rootfs (${PART2_MB} MiB)"
+PART1_START=2048
+PART1_SECTORS=$((PART1_MB * 2048))
+PART2_START=$((PART1_START + PART1_SECTORS))
+PART2_SECTORS=$((PART2_MB * 2048))
+PART3_START=$((PART2_START + PART2_SECTORS))
+PART3_SECTORS=$((PART3_MB * 2048))
+
+log "building ESP (${PART1_MB} MiB FAT32)"
+python3 "${SCRIPT_DIR}/make_fat32_esp.py" "${WORK_DIR}/part1.img" "${PART1_MB}" "${ESP_ROOT}" "LEXOS ESP"
+log "building rootfs (${PART2_MB} MiB ext4 4 KiB journaled)"
+mke2fs -q -t ext4 -b 4096 -L LexOSRoot -d "${PART2_ROOT}" "${WORK_DIR}/part2.img" "${PART2_MB}M"
+truncate -s "${PART2_MB}M" "${WORK_DIR}/part2.img"
+log "building LEXCFG (${PART3_MB} MiB FAT32, GPT name LEXCFG)"
+python3 "${SCRIPT_DIR}/make_fat32_esp.py" "${WORK_DIR}/part3.img" "${PART3_MB}" "${LEXCFG_ROOT}" allow-small "LEXCFG" \
+    2>/dev/null
+
+mkdir -p "$(dirname -- "${OUT_IMG}")"
+truncate -s "${TOTAL_MB}M" "${OUT_IMG}"
+sfdisk -q "${OUT_IMG}" <<EOF
+label: gpt
+start=${PART1_START}, size=${PART1_SECTORS}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
+start=${PART2_START}, size=${PART2_SECTORS}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="LexOSRoot"
+start=${PART3_START}, size=${PART3_SECTORS}, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="LEXCFG"
+EOF
+dd if="${WORK_DIR}/part1.img" of="${OUT_IMG}" bs=512 seek="${PART1_START}" conv=notrunc status=none
+dd if="${WORK_DIR}/part2.img" of="${OUT_IMG}" bs=512 seek="${PART2_START}" conv=notrunc status=none
+dd if="${WORK_DIR}/part3.img" of="${OUT_IMG}" bs=512 seek="${PART3_START}" conv=notrunc status=none
+
+validate_image "${OUT_IMG}"
+
+echo "[lexos] Built ${OUT_IMG} (${TOTAL_MB} MiB)"
+echo "  sha256: $(sha256sum "${OUT_IMG}" | awk '{print $1}')"
+echo "  mode: ${RESOLVED_MODE} (requested ${MODE}), resolution: ${RESOLUTION}"
+echo "  kernel: ${KERNEL_SOURCE}"
+echo "  lexinit: ${LEXINIT_SOURCE}"
+echo "  lexfsd: ${LEXFSD_ELF:-userspace/lexfsd.c (musl-gcc -static)}"
+echo "  fonts: ${FONT_PATH}"
+if [ "${#SKIPPED[@]}" -gt 0 ]; then
+    echo "  SKIPPED (${#SKIPPED[@]}): ${SKIPPED[*]}"
+else
+    echo "  SKIPPED: none"
+fi

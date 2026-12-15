@@ -25,6 +25,7 @@ import "./timerfd"
 import "./memfd"
 import "./blk3"
 import "./blk3_ops"
+import "./input"
 
 pub const SYS_LEXELL_TTY_INJECT: u64 = 478
 
@@ -749,6 +750,17 @@ pub fn readFromFd(
     let cr3        = core.tcbs()[idx].regs.cr3
     let isNonBlock = (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
 
+    if fe.kind == tcb.FD_INPUT_DEV {
+        let got = inputReadToUser(core, pm, idx, userVa, count)
+        if got != 0 { return got }
+        if isNonBlock { return ~u64(10) }
+        if !canPark { return 0 }
+        let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
+        core.tcbs()[idx].state = tcb.TaskState.Waiting
+        core.tcbs()[idx].cont  = tcb.SyscallCont.WaitInputRead{userBufVa: userVa, maxLen: clamped}
+        scheduleNext(core, txPeer, rxPeer)
+    }
+
     if fe.kind == tcb.FD_SERIAL {
         if core.ttyLineCount > 0 {
             return fdops.consumeSerialLine(core, pm, cr3, userVa, count)
@@ -991,6 +1003,10 @@ pub fn writeToFd(
 
     let cr3        = core.tcbs()[idx].regs.cr3
     let isNonBlock = (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
+
+    if fe.kind == tcb.FD_INPUT_DEV {
+        return sysInputPush(core, pm, idx, userVa, count)
+    }
 
     if fe.kind == tcb.FD_SERIAL {
         return writeUserBufToConsole(core, txPeer, pm, cr3, userVa, count)
@@ -1907,17 +1923,73 @@ pub fn injectTtyByte(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ch: byte) {
     wakeTtyReaders(core, pm)
 }
 
+fn drainPs2Input(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coreId != 0 { return }
+    let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
+    var asciiBuf: [16]byte = [0; 16]
+    let msec = u32(core.syncTicksFromTsc() & 0xffff_ffff)
+    let n = input.pollPs2(mut &ring[0], mut &core.kbd, msec, mut &asciiBuf)
+    for i in 0..n {
+        processTtyInputByte(core, asciiBuf[i])
+    }
+    if n > 0 {
+        wakeTtyReaders(core, pm)
+    }
+}
+
 fn pollSerialRx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     if !core.hasSerial { return }
     while core.serial.hasRxByte() {
         processTtyInputByte(core, core.serial.readByte())
     }
-    while true {
-        let kch = core.kbd.pollAscii()
-        if kch == 0 { break }
-        processTtyInputByte(core, kch)
-    }
+    drainPs2Input(core, pm)
     wakeTtyReaders(core, pm)
+}
+
+pub fn sysInputPush(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+                    userVa: u64, count: u64): u64 {
+    if (core.tcbs()[idx].caps & tcb.CAP_HW_VFIO) == 0 || core.tcbs()[idx].euid != 0 {
+        return ~u64(0) // -EPERM
+    }
+    if count == 0 { return 0 }
+    if (count & 15) != 0 || count > u64(4096) { return ~u64(21) } // -EINVAL
+    let cr3 = core.tcbs()[idx].regs.cr3
+    let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
+    let n = int(count / 16)
+    var buf: [16]byte = [0; 16]
+    for i in 0..n {
+        if !uaccess.copyFromUser(pm, cr3, userVa + u64(i * 16), mut &buf) {
+            return ~u64(13) // -EFAULT
+        }
+        let ev = input.eventFromBytes(&buf)
+        if ev.kind < input.INPUT_KEY_DOWN || ev.kind > input.INPUT_WHEEL {
+            return ~u64(21)
+        }
+        input.pushEvent(mut &ring[0], ev)
+    }
+    return count
+}
+
+fn inputReadToUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+                   userVa: u64, count: u64): u64 {
+    if count < u64(input.INPUT_EVENT_BYTES) { return ~u64(21) }
+    let cr3 = core.tcbs()[idx].regs.cr3
+    let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
+    var done: u64 = 0
+    var buf: [16]byte = [0; 16]
+    while done + u64(input.INPUT_EVENT_BYTES) <= count {
+        match input.popEvent(mut &ring[0]) {
+            None { break }
+            Some(ev) {
+                input.eventToBytes(ev, mut &buf)
+                if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done, &buf) {
+                    return ~u64(13)
+                }
+                done += u64(input.INPUT_EVENT_BYTES)
+            }
+        }
+    }
+    return done
 }
 
 fn serviceEventWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64) {
@@ -1934,6 +2006,14 @@ fn serviceEventWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64) 
                 if deadlineTick != 0 && now >= deadlineTick {
                     core.tcbs()[t].cont     = tcb.SyscallCont.None
                     core.tcbs()[t].regs.rax = ~u64(109) // -ETIMEDOUT (-110)
+                    core.enqueueReady(byte(t))
+                }
+            }
+            tcb.SyscallCont.WaitInputRead(userBufVa, maxLen) {
+                let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
+                if ring[0].head != ring[0].tail {
+                    core.tcbs()[t].cont = tcb.SyscallCont.None
+                    core.tcbs()[t].regs.rax = inputReadToUser(core, pm, t, userBufVa, u64(maxLen))
                     core.enqueueReady(byte(t))
                 }
             }
@@ -2060,6 +2140,26 @@ fn programIdleTimer(core: mut &tcb.CoreLocal, curTick: u64, earliestMs: u64) {
     }
 }
 
+fn servicePowerButton(core: mut &tcb.CoreLocal) {
+    if core.coreId != 0 || !core.acpi.pollPowerButton() { return }
+    core.serial.writeStr("[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)\n")
+    var pid1Slot: int = -1
+    for t in 0..tcb.MAX_TCBS {
+        match core.tcbs()[t].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie {}
+            else {
+                if core.tcbs()[t].id == 1 && !core.tcbs()[t].isThread {
+                    pid1Slot = t
+                    break
+                }
+            }
+        }
+    }
+    if pid1Slot >= 0 {
+        signals.queueSignal(core, pid1Slot, 15)
+    }
+}
+
 // Single-stack per-core dispatch loop
 pub fn scheduleNext(
     core: mut &tcb.CoreLocal,
@@ -2092,6 +2192,10 @@ pub fn scheduleNext(
             core.vfioIrqPending = 0
             onVfioIrqMasked(core, txPeer, pendingMask)
         }
+        if core.inputIrqPending != 0 {
+            core.inputIrqPending = 0
+            drainPs2Input(core, pm)
+        }
         let curTick = core.syncTicksFromTsc()
         let prevMaint = core.lastMaintTick
         let tickChanged = (curTick != prevMaint)
@@ -2101,24 +2205,7 @@ pub fn scheduleNext(
                 if core.hasSerial {
                     pollSerialRx(core, pm)
                 }
-                if core.coreId == 0 && core.acpi.pollPowerButton() {
-                    core.serial.writeStr("[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)\n")
-                    var pid1Slot: int = -1
-                    for t in 0..tcb.MAX_TCBS {
-                        match core.tcbs()[t].state {
-                            tcb.TaskState.Free, tcb.TaskState.Zombie {}
-                            else {
-                                if core.tcbs()[t].id == 1 && !core.tcbs()[t].isThread {
-                                    pid1Slot = t
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if pid1Slot >= 0 {
-                        signals.queueSignal(core, pid1Slot, 15)
-                    }
-                }
+                servicePowerButton(core)
             }
         }
         if core.net.ready && (core.net.activeCount > 0 || core.net.hasRxPending(pm)) {

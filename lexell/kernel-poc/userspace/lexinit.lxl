@@ -1,0 +1,1031 @@
+// userspace/lexinit.lxl -- Pure-Lexell PID 1 supervisor for LexOS (Track 2.1).
+//
+// Reads /mnt/etc/lexos.yaml (or /etc/lexos.yaml), resolves desktop vs server
+// from /dev/fb0 (and optional lexos.mode= in /proc/cmdline), writes
+// /run/lexos.mode, scans /proc/pci for driver services, and supervises the
+// configured services with reaping and exponential-backoff respawn.
+//
+// Build:
+//   LXL_LIB=.../lexell/lib lxlc lexell/kernel-poc/userspace/lexinit.lxl --native -o lexinit
+// Host self-test (no spawning, no side effects):
+//   LEXINIT_ROOT=/tmp/root LEXINIT_CONFIG=/tmp/lexos.yaml LEXINIT_FB=/tmp/fb ./lexinit --test
+
+import "yaml"
+import "io"
+import "os"
+import "strings"
+import "time"
+import "task"
+import "proc"
+import "lexkernel" as lk
+
+// Static-runtime helpers (lxlc's native runtime; no libc or dynamic linking).
+extern "c" fn statInto(path: &str, follow: int, out: mut &[int]): int as "lxllib_stat_into"
+extern "c" fn dirOpen(path: &str): int as "lxllib_dir_open"
+extern "c" fn dirRead(fd: int, buf: mut &[byte], n: int): int as "lxllib_dir_read"
+extern "c" fn closeFd(fd: i32): i32 as "close"
+extern "c" fn pathOp(op: int, a: &str, b: &str, mode: int): int as "lxllib_path_op"
+extern "c" fn procReap(pid: int, block: int, status: mut &int): int as "lxllib_proc_reap"
+extern "c" fn procKill(pid: int, sig: int): int as "lxllib_proc_kill"
+
+const SIGTERM: int = 15
+const SIGINT: int = 2
+const SIGKILL: int = 9
+
+// ---------------------------------------------------------------- config types
+
+type Service = value record {
+    pub name: str
+    pub critical: bool
+    pub cmd: []str
+    pub pciClass: str
+    pub pciVendorDevice: str
+    pub enabledIn: []str
+    pub qos: lk.QoS
+    pub respawn: bool
+}
+
+type Config = value record {
+    pub hostname: str
+    pub mode: str
+    pub keymap: str
+    pub font: str
+    pub fontSizePx: int
+    pub netDhcp: bool
+    pub netStatic: str
+    pub services: []Service
+    pub source: str
+    pub loaded: bool
+    pub error: str
+}
+
+type Args = value record {
+    pub test: bool
+    pub root: str
+    pub config: str
+    pub fb: str
+}
+
+type PciDev = value record {
+    pub bdf: str
+    pub vendor: str
+    pub device: str
+    pub classCode: str
+    pub owner: str
+}
+
+type Slot = value record {
+    pub name: str
+    pub program: str
+    pub args: []str
+    pub qos: lk.QoS
+    pub respawn: bool
+    pub critical: bool
+    pub isDesk: bool
+    pub pid: int
+    pub startedMs: int
+    pub nextStartMs: int
+    pub backoffMs: int
+    pub done: bool
+    pub spawned: bool
+}
+
+// ---------------------------------------------------------------- small helpers
+
+fn boolStr(b: bool): str { return if b { "true" } else { "false" } }
+
+fn trimStr(s: &str): str { return strings.trim(s) }
+
+fn joinRoot(root: &str, abs: &str): str {
+    if len(root) == 0 || root == "/" { return abs.clone() }
+    if strings.startsWith(abs, root) { return abs.clone() }
+    if len(abs) > 0 && abs[0] == '/' { return root + abs }
+    return root + "/" + abs
+}
+
+fn isDirPath(path: &str): bool {
+    var f = array(12, 0)
+    let r = statInto(path, 1, mut &f)
+    if r != 0 { return false }
+    return (f[1] & 0xF000) == 0x4000
+}
+
+fn filePresent(path: &str): bool {
+    var f = array(12, 0)
+    let r = statInto(path, 1, mut &f)
+    if r != 0 { return false }
+    return (f[1] & 0xF000) != 0x4000
+}
+
+fn dirHasEntries(path: &str): bool {
+    let fd = dirOpen(path)
+    if fd < 0 { return false }
+    var buf = array(4096, byte(0))
+    var found = false
+    while !found {
+        let n = dirRead(fd, mut &buf, len(buf))
+        if n <= 0 { break }
+        var at = 0
+        while at + 19 < n {
+            let reclen = int(buf[at + 16]) | (int(buf[at + 17]) << 8)
+            if reclen <= 0 || at + reclen > n { break }
+            let maxName = reclen - 19
+            var nl = 0
+            while nl < maxName && buf[at + 19 + nl] != 0 { nl += 1 }
+            if nl > 0 {
+                let c0 = buf[at + 19]
+                let c1 = if nl > 1 { buf[at + 20] } else { byte(0) }
+                let c2 = if nl > 2 { buf[at + 21] } else { byte(0) }
+                let dot = nl == 1 && c0 == byte('.')
+                let dotdot = nl == 2 && c0 == byte('.') && c1 == byte('.')
+                if !dot && !dotdot && !(nl == 3 && c0 == byte('.') && c1 == byte('.') && c2 == byte(0)) {
+                    found = true
+                    break
+                }
+            }
+            at += reclen
+        }
+    }
+    let _cl = closeFd(i32(fd))
+    return found
+}
+
+fn ensureDir(path: &str, perm: int) {
+    if !isDirPath(path) {
+        let _mk = pathOp(0, path, "", 0x1FF)
+    }
+    if isDirPath(path) && perm >= 0 {
+        let _ch = pathOp(5, path, "", perm)
+    }
+}
+
+fn logLine(logPath: &str, msg: &str) {
+    println(msg)
+    if len(logPath) > 0 {
+        let _fl = io.flushStdout()
+        let _ap = io.appendTo(logPath, msg + "\n")
+    }
+}
+
+
+// ---------------------------------------------------------------- YAML helpers
+
+fn nodeText(n: &yaml.Node, dflt: &str): str {
+    if n.isSeq() {
+        var parts: []str = []
+        for it in n.items() {
+            let s = nodeText(&it, "")
+            if len(s) > 0 { append(mut &parts, s) }
+        }
+        return joinParts(&parts, " ")
+    }
+    if n.isMap() {
+        var parts: []str = []
+        for e in n.entries() {
+            let k = nodeText(&e.key, "")
+            let v = nodeText(&e.value, "")
+            if len(k) > 0 {
+                if len(v) > 0 { append(mut &parts, k + "=" + v) } else { append(mut &parts, k) }
+            }
+        }
+        return joinParts(&parts, " ")
+    }
+    if n.isStr() {
+        match n.asStr() {
+            Some(s) { return s }
+            None { return dflt.clone() }
+        }
+    }
+    if n.isInt() {
+        match n.asInt() {
+            Some(v) { return v.toStr() }
+            None { return dflt.clone() }
+        }
+    }
+    if n.isBool() {
+        match n.asBool() {
+            Some(b) { return boolStr(b) }
+            None { return dflt.clone() }
+        }
+    }
+    return dflt.clone()
+}
+
+fn joinParts(parts: &[]str, sep: &str): str {
+    var out = ""
+    for i in 0..len(parts) {
+        if i > 0 { out += sep }
+        out += parts[i]
+    }
+    return out
+}
+
+fn nodeBool(n: &yaml.Node, dflt: bool): bool {
+    if n.isBool() {
+        match n.asBool() {
+            Some(b) { return b }
+            None { return dflt }
+        }
+    }
+    if n.isInt() {
+        match n.asInt() {
+            Some(v) { return v != 0 }
+            None { return dflt }
+        }
+    }
+    let s = strings.toLowerAscii(&trimStr(&nodeText(n, "")))
+    if s == "true" || s == "yes" || s == "on" || s == "1" { return true }
+    if s == "false" || s == "no" || s == "off" || s == "0" { return false }
+    return dflt
+}
+
+fn nodeInt(n: &yaml.Node, dflt: int): int {
+    if n.isInt() {
+        match n.asInt() {
+            Some(v) { return v }
+            None { return dflt }
+        }
+    }
+    let s = trimStr(&nodeText(n, ""))
+    return strings.parseIntOpt(&s).unwrapOr(dflt)
+}
+
+fn parseQos(s: &str): lk.QoS {
+    let t = strings.toLowerAscii(&trimStr(s))
+    if t == "critical" || t == "critical-sys" { return lk.QoS.CriticalSys }
+    if t == "latency-sla" || t == "sla" { return lk.QoS.LatencySla }
+    if t == "batch" || t == "batch-bg" || t == "background" { return lk.QoS.BatchBg }
+    return lk.QoS.Interactive
+}
+
+fn parseEnabledIn(n: &yaml.Node): []str {
+    var out: []str = []
+    if n.isSeq() {
+        for it in n.items() {
+            let raw = nodeText(&it, "")
+            appendModeNames(mut &out, &raw)
+        }
+    } else {
+        let raw = nodeText(n, "")
+        appendModeNames(mut &out, &raw)
+    }
+    return out
+}
+
+fn appendModeNames(out: mut &[]str, raw: &str) {
+    let cleaned = strings.replaceAll(&trimStr(raw), ",", " ")
+    for w in strings.fields(&cleaned) {
+        let t = strings.toLowerAscii(&w)
+        if len(t) > 0 { append(out, t) }
+    }
+}
+
+fn parseCmdNode(n: &yaml.Node): []str {
+    var out: []str = []
+    if n.isSeq() {
+        for it in n.items() {
+            let s = nodeText(&it, "")
+            if len(s) > 0 { append(mut &out, s) }
+        }
+    } else {
+        let raw = nodeText(n, "")
+        for w in strings.fields(&raw) { append(mut &out, w.clone()) }
+    }
+    return out
+}
+
+fn defaultConfig(): Config {
+    return Config{
+        hostname: "lexos", mode: "auto", keymap: "", font: "", fontSizePx: 0,
+        netDhcp: true, netStatic: "", services: [], source: "", loaded: false, error: ""
+    }
+}
+
+fn nodeHexText(n: &yaml.Node, dflt: &str): str {
+    if n.isInt() {
+        match n.asInt() {
+            Some(v) { return strings.hex(v) }
+            None {}
+        }
+    }
+    return nodeText(n, dflt)
+}
+
+fn parseServiceNode(n: &yaml.Node): Service {
+    var s = Service{
+        name: "", critical: false, cmd: [], pciClass: "", pciVendorDevice: "",
+        enabledIn: [], qos: lk.QoS.Interactive, respawn: false
+    }
+    match n.get("name") {
+        Some(v) { s.name = trimStr(&nodeText(v, "")) }
+        None {}
+    }
+    match n.get("critical") {
+        Some(v) { s.critical = nodeBool(v, false) }
+        None {}
+    }
+    match n.get("cmd") {
+        Some(v) { s.cmd = parseCmdNode(v) }
+        None {}
+    }
+    match n.get("pci_class") {
+        Some(v) { s.pciClass = trimStr(&nodeHexText(v, "")) }
+        None {}
+    }
+    match n.get("pci_vendor_device") {
+        Some(v) { s.pciVendorDevice = trimStr(&nodeHexText(v, "")) }
+        None {}
+    }
+    match n.get("enabled_in") {
+        Some(v) { s.enabledIn = parseEnabledIn(v) }
+        None {}
+    }
+    match n.get("qos") {
+        Some(v) { s.qos = parseQos(&nodeText(v, "interactive")) }
+        None {}
+    }
+    match n.get("respawn") {
+        Some(v) { s.respawn = nodeBool(v, false) }
+        None {}
+    }
+    return s
+}
+
+fn parseConfigText(text: &str, source: &str): Config {
+    var cfg = defaultConfig()
+    cfg.source = source.clone()
+    match yaml.parse(text) {
+        Err(e) {
+            cfg.error = e.toStr()
+            return cfg
+        }
+        Ok(root) {
+            if !root.isMap() { return cfg }
+            cfg.loaded = true
+            match root.get("hostname") {
+                Some(v) {
+                    let h = trimStr(&nodeText(v, "lexos"))
+                    if len(h) > 0 { cfg.hostname = h }
+                }
+                None {}
+            }
+            match root.get("mode") {
+                Some(v) {
+                    let m = strings.toLowerAscii(&trimStr(&nodeText(v, "auto")))
+                    if m == "auto" || m == "desktop" || m == "server" { cfg.mode = m }
+                }
+                None {}
+            }
+            match root.get("keymap") {
+                Some(v) { cfg.keymap = trimStr(&nodeText(v, "")) }
+                None {}
+            }
+            match root.get("font") {
+                Some(v) { cfg.font = trimStr(&nodeText(v, "")) }
+                None {}
+            }
+            match root.get("font_size_px") {
+                Some(v) { cfg.fontSizePx = nodeInt(v, 0) }
+                None {}
+            }
+            var hasDhcpKey = false
+            match root.get("network") {
+                Some(nn) {
+                    if nn.isMap() {
+                        match nn.get("dhcp") {
+                            Some(d) { hasDhcpKey = true; cfg.netDhcp = nodeBool(d, true) }
+                            None {}
+                        }
+                        match nn.get("static") {
+                            Some(st) { cfg.netStatic = nodeText(st, "") }
+                            None {}
+                        }
+                    }
+                }
+                None {}
+            }
+            if !hasDhcpKey && len(cfg.netStatic) > 0 { cfg.netDhcp = false }
+            match root.get("services") {
+                Some(sv) {
+                    if sv.isSeq() {
+                        for it in sv.items() {
+                            if it.isMap() {
+                                let svc = parseServiceNode(&it)
+                                if len(svc.name) > 0 { append(mut &cfg.services, svc) }
+                            }
+                        }
+                    }
+                }
+                None {}
+            }
+        }
+    }
+    return cfg
+}
+
+fn loadConfig(args: &Args, root: &str): Config {
+    let explicit = if len(args.config) > 0 {
+        args.config.clone()
+    } else {
+        os.envOr("LEXINIT_CONFIG", "")
+    }
+    var candidates: []str = []
+    if len(explicit) > 0 {
+        append(mut &candidates, explicit)
+    } else if root == "/mnt" {
+        append(mut &candidates, "/mnt/etc/lexos.yaml")
+        append(mut &candidates, "/etc/lexos.yaml")
+    } else {
+        append(mut &candidates, joinRoot(root, "/etc/lexos.yaml"))
+    }
+    for i in 0..len(candidates) {
+        let p = &candidates[i]
+        match io.read(p) {
+            Ok(text) { return parseConfigText(&text, p) }
+            Err(_) {}
+        }
+    }
+    var cfg = defaultConfig()
+    cfg.source = if len(candidates) > 0 { candidates[0].clone() } else { "" }
+    return cfg
+}
+
+// ---------------------------------------------------------------- args/root/mode
+
+fn parseArgs(raw: &[]str): Args {
+    var a = Args{test: false, root: "", config: "", fb: ""}
+    var i = 0
+    while i < len(raw) {
+        let s = &raw[i]
+        if s == "--test" {
+            a.test = true
+            i += 1
+        } else if s == "--root" && i + 1 < len(raw) {
+            a.root = raw[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(s, "--root=") {
+            a.root = strings.substr(s, 7, len(s))
+            i += 1
+        } else if s == "--config" && i + 1 < len(raw) {
+            a.config = raw[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(s, "--config=") {
+            a.config = strings.substr(s, 9, len(s))
+            i += 1
+        } else if s == "--fb" && i + 1 < len(raw) {
+            a.fb = raw[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(s, "--fb=") {
+            a.fb = strings.substr(s, 5, len(s))
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    return a
+}
+
+fn detectRoot(args: &Args, waitForLexfs: bool): str {
+    let envRoot = os.envOr("LEXINIT_ROOT", "")
+    if len(envRoot) > 0 { return envRoot }
+    if len(args.root) > 0 { return args.root.clone() }
+    if waitForLexfs && (filePresent("/dev/nvme0n1") || filePresent("/dev/vda")) {
+        var tries = 0
+        while tries < 400 && !dirHasEntries("/mnt") {
+            time.sleepMs(10)
+            tries += 1
+        }
+    }
+    if isDirPath("/mnt") && dirHasEntries("/mnt") { return "/mnt" }
+    return "/"
+}
+
+fn readCmdlineMode(): str {
+    let envCmd = os.envOr("LEXINIT_CMDLINE", "")
+    if len(envCmd) > 0 { return cmdlineModeFrom(&envCmd) }
+    match io.read("/proc/cmdline") {
+        Ok(text) { return cmdlineModeFrom(&text) }
+        Err(_) { return "" }
+    }
+}
+
+fn cmdlineModeFrom(text: &str): str {
+    for w in strings.fields(text) {
+        if strings.startsWith(&w, "lexos.mode=") {
+            let v = strings.toLowerAscii(&strings.substr(&w, 11, len(&w)))
+            if v == "server" || v == "desktop" { return v }
+        }
+    }
+    return ""
+}
+
+fn fbPath(args: &Args, root: &str): str {
+    let envFb = os.envOr("LEXINIT_FB", "")
+    if len(envFb) > 0 { return envFb }
+    if len(args.fb) > 0 { return args.fb.clone() }
+    if root != "/" {
+        let prefixed = joinRoot(root, "/dev/fb0")
+        if filePresent(&prefixed) { return prefixed }
+    }
+    return "/dev/fb0"
+}
+
+fn resolveMode(cfg: &Config, args: &Args, root: &str): str {
+    if cfg.mode == "desktop" || cfg.mode == "server" { return cfg.mode.clone() }
+    let cmdMode = readCmdlineMode()
+    if len(cmdMode) > 0 { return cmdMode }
+    let fb = fbPath(args, root)
+    if filePresent(&fb) { return "desktop" }
+    return "server"
+}
+
+// ---------------------------------------------------------------- PCI matching
+
+fn normHex(s: &str): str {
+    var t = strings.toLowerAscii(&trimStr(s))
+    if strings.startsWith(&t, "0x") { t = strings.substr(&t, 2, len(&t)) }
+    var i = 0
+    while i + 1 < len(t) && t[i] == '0' { i += 1 }
+    return strings.substr(&t, i, len(&t))
+}
+
+fn normVendorDevice(s: &str): str {
+    let t = strings.toLowerAscii(&trimStr(s))
+    let parts = strings.split(&t, ":")
+    if len(parts) == 2 { return normHex(&parts[0]) + ":" + normHex(&parts[1]) }
+    return normHex(&t)
+}
+
+fn readPciDevs(): []PciDev {
+    let envPath = os.envOr("LEXINIT_PROC_PCI", "")
+    let path = if len(envPath) > 0 { envPath } else { "/proc/pci" }
+    match io.read(&path) {
+        Ok(text) { return parsePciText(&text) }
+        Err(_) { return [] }
+    }
+}
+
+fn parsePciText(text: &str): []PciDev {
+    var out: []PciDev = []
+    let lines = io.splitLines(text)
+    for li in 0..len(lines) {
+        let line = &lines[li]
+        if len(trimStr(line)) == 0 { continue }
+        var d = PciDev{bdf: "", vendor: "", device: "", classCode: "", owner: ""}
+        for tok in strings.fields(line) {
+            if strings.startsWith(&tok, "bdf=") {
+                d.bdf = strings.substr(&tok, 4, len(&tok))
+            } else if strings.startsWith(&tok, "vendor=") {
+                d.vendor = normHex(&strings.substr(&tok, 7, len(&tok)))
+            } else if strings.startsWith(&tok, "device=") {
+                d.device = normHex(&strings.substr(&tok, 7, len(&tok)))
+            } else if strings.startsWith(&tok, "class=") {
+                d.classCode = normHex(&strings.substr(&tok, 6, len(&tok)))
+            } else if strings.startsWith(&tok, "owner=") {
+                d.owner = strings.substr(&tok, 6, len(&tok))
+            }
+        }
+        if len(d.bdf) > 0 { append(mut &out, d) }
+    }
+    return out
+}
+
+fn servicePciMatched(s: &Service, devs: &[]PciDev): bool {
+    let wantClass = normHex(&s.pciClass)
+    let wantVd = normVendorDevice(&s.pciVendorDevice)
+    for i in 0..len(devs) {
+        let d = &devs[i]
+        var ok = true
+        if len(wantClass) > 0 {
+            if !(d.classCode == wantClass || strings.startsWith(&d.classCode, &wantClass)) { ok = false }
+        }
+        if len(wantVd) > 0 {
+            let pair = d.vendor + ":" + d.device
+            if pair != wantVd { ok = false }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- service plan
+
+fn serviceEnabledIn(s: &Service, mode: &str): bool {
+    if len(s.enabledIn) == 0 { return true }
+    for i in 0..len(s.enabledIn) {
+        let e = &s.enabledIn[i]
+        if e == "all" || e == "any" || e == "auto" || e == mode { return true }
+    }
+    return false
+}
+
+fn findInBin(root: &str, name: &str): str {
+    let p1 = joinRoot(root, "/bin/" + name)
+    if filePresent(&p1) { return p1 }
+    let p2 = joinRoot(root, "/usr/bin/" + name)
+    if filePresent(&p2) { return p2 }
+    return p1
+}
+
+fn resolveProgram(root: &str, raw: &str): str {
+    if len(raw) == 0 { return "" }
+    if raw[0] == '/' { return joinRoot(root, raw) }
+    return findInBin(root, raw)
+}
+
+fn serviceToSlot(root: &str, s: &Service, mode: &str, isDriver: bool): Slot {
+    var program = ""
+    var args: []str = []
+    if len(s.cmd) > 0 {
+        program = resolveProgram(root, &s.cmd[0])
+        for i in 1..len(s.cmd) { append(mut &args, s.cmd[i].clone()) }
+    } else {
+        program = findInBin(root, &s.name)
+    }
+    let isDesk = mode == "desktop" && (s.name == "lexdesk" || s.name == "lexui-host" ||
+                  strings.contains(&program, "lexui-host") || strings.contains(&program, "lexdesk"))
+    return Slot{
+        name: s.name.clone(), program: program, args: args, qos: s.qos,
+        respawn: s.respawn || isDriver, critical: s.critical, isDesk: isDesk,
+        pid: 0, startedMs: 0, nextStartMs: 0, backoffMs: 0, done: false, spawned: false
+    }
+}
+
+fn hasConfiguredDesk(cfg: &Config, mode: &str): bool {
+    for i in 0..len(cfg.services) {
+        let s = &cfg.services[i]
+        if !serviceEnabledIn(s, mode) { continue }
+        if s.name == "lexdesk" || s.name == "lexui-host" { return true }
+        for j in 0..len(s.cmd) {
+            if strings.contains(&s.cmd[j], "lexui-host") || strings.contains(&s.cmd[j], "lexdesk") { return true }
+        }
+    }
+    return false
+}
+
+fn hasConfiguredPlex(cfg: &Config, mode: &str): bool {
+    for i in 0..len(cfg.services) {
+        let s = &cfg.services[i]
+        if !serviceEnabledIn(s, mode) { continue }
+        if s.name == "lexplex" { return true }
+        for j in 0..len(s.cmd) {
+            if strings.contains(&s.cmd[j], "lexplex") { return true }
+        }
+    }
+    return false
+}
+
+fn builtinSlot(root: &str, name: &str, program: &str, arg0: &str, mode: &str, critical: bool): Slot {
+    var args: []str = []
+    if len(arg0) > 0 { append(mut &args, arg0.clone()) }
+    return Slot{
+        name: name.clone(), program: resolveProgram(root, program), args: args,
+        qos: lk.QoS.Interactive, respawn: true, critical: critical,
+        isDesk: mode == "desktop" && (name == "lexdesk" || name == "lexui-host"),
+        pid: 0, startedMs: 0, nextStartMs: 0, backoffMs: 0, done: false, spawned: false
+    }
+}
+
+fn isLexfsdService(s: &Service): bool {
+    let nm = strings.toLowerAscii(&trimStr(&s.name))
+    if nm == "lexfsd" || nm == "lexfsd.service" { return true }
+    for i in 0..len(s.cmd) {
+        let c = strings.toLowerAscii(&trimStr(&s.cmd[i]))
+        if c == "lexfsd" || strings.endsWith(&c, "/lexfsd") { return true }
+    }
+    return false
+}
+
+fn hasLexfsdService(cfg: &Config): bool {
+    for i in 0..len(cfg.services) {
+        if isLexfsdService(&cfg.services[i]) { return true }
+    }
+    return false
+}
+
+fn buildSlots(root: &str, cfg: &Config, mode: &str, devs: &[]PciDev): []Slot {
+    var slots: []Slot = []
+    for i in 0..len(cfg.services) {
+        let s = &cfg.services[i]
+        // The kernel boots the ext4 LexFS daemon as mod3 before PID 1 runs;
+        // spawning the configured service again creates a second mount owner.
+        if isLexfsdService(s) { continue }
+        if !serviceEnabledIn(s, mode) { continue }
+        let hasPci = len(s.pciClass) > 0 || len(s.pciVendorDevice) > 0
+        var pciOk = true
+        if hasPci { pciOk = servicePciMatched(s, devs) }
+        if pciOk { append(mut &slots, serviceToSlot(root, s, mode, hasPci)) }
+    }
+    if mode == "desktop" && !hasConfiguredDesk(cfg, mode) {
+        append(mut &slots, builtinSlot(root, "lexdesk", "/usr/bin/lexui-host", "--desk", mode, true))
+    }
+    if mode == "server" && !hasConfiguredPlex(cfg, mode) {
+        let plexPath = findInBin(root, "lexplex")
+        if filePresent(&plexPath) {
+            append(mut &slots, builtinSlot(root, "lexplex", "/usr/bin/lexplex", "", mode, false))
+        }
+    }
+    return slots
+}
+
+// ---------------------------------------------------------------- process control
+
+fn spawnSlot(s: mut &Slot): int {
+    let _fl = io.flushStdout()
+    var args: []str = []
+    for i in 0..len(s.args) { append(mut &args, s.args[i].clone()) }
+    var cmd = proc.command(&s.program, args)
+    var child = match proc.start(&cmd) {
+        Ok(c) { c }
+        Err(e) { return -e.errno }
+    }
+    return child.release()
+}
+
+fn scheduleBackoff(s: mut &Slot, nowMs: int) {
+    let lived = if s.startedMs > 0 { nowMs - s.startedMs } else { 0 }
+    if lived >= 5000 || s.backoffMs < 1000 {
+        s.backoffMs = 1000
+    } else {
+        var nb = s.backoffMs * 2
+        if nb > 60000 { nb = 60000 }
+        s.backoffMs = nb
+    }
+    s.nextStartMs = nowMs + s.backoffMs
+}
+
+fn launchSlot(s: mut &Slot, logPath: &str, mode: &str): bool {
+    if !filePresent(&s.program) {
+        logLine(logPath, "[lexinit] service " + s.name + " missing " + s.program)
+        if s.respawn && !s.done {
+            scheduleBackoff(s, time.monotonicNs() / 1000000)
+        } else {
+            s.done = true
+        }
+        return false
+    }
+    let pid = spawnSlot(s)
+    if pid <= 0 {
+        logLine(logPath, "[lexinit] spawn failed for " + s.name + " (" + s.program + ") err=" + intToStr(pid))
+        if s.respawn {
+            scheduleBackoff(s, time.monotonicNs() / 1000000)
+        } else {
+            s.done = true
+        }
+        return false
+    }
+    s.pid = pid
+    s.startedMs = time.monotonicNs() / 1000000
+    s.nextStartMs = 0
+    s.spawned = true
+    logLine(logPath, "[lexinit] spawned " + s.name + " pid=" + intToStr(pid) + " path=" + s.program +
+                     " qos=" + s.qos.toStr())
+    if s.isDesk && mode == "desktop" {
+        logLine(logPath, "[lexinit] LEXDESK_READY")
+    }
+    return true
+}
+
+fn waitStatusText(st: int): str {
+    let code = st
+    if (code & 0x7f) == 0 { return "exit=" + intToStr((code >> 8) & 0xff) }
+    return "signal=" + intToStr(code & 0x7f)
+}
+
+fn reapAndRespawn(slots: mut &[]Slot, logPath: &str, shuttingDown: bool, mode: &str) {
+    let nowMs = time.monotonicNs() / 1000000
+    for i in 0..len(slots) {
+        if slots[i].pid > 0 {
+            var st = 0
+            let r = procReap(slots[i].pid, 0, mut &st)
+            if r == slots[i].pid {
+                let oldPid = slots[i].pid
+                slots[i].pid = 0
+                let desc = waitStatusText(st)
+                logLine(logPath, "[lexinit] " + slots[i].name + " exited pid=" + intToStr(oldPid) + " " + desc)
+                if shuttingDown {
+                    slots[i].done = true
+                } else if slots[i].respawn && !slots[i].done {
+                    scheduleBackoff(mut &slots[i], nowMs)
+                    logLine(logPath, "[lexinit] respawn " + slots[i].name + " scheduled in " +
+                                     intToStr(slots[i].backoffMs) + "ms")
+                } else {
+                    slots[i].done = true
+                    if slots[i].critical {
+                        logLine(logPath, "[lexinit] critical service " + slots[i].name + " stopped (not respawning)")
+                    }
+                }
+            }
+        }
+        if !shuttingDown && slots[i].pid == 0 && !slots[i].done {
+            if slots[i].nextStartMs <= nowMs {
+                let _ls = launchSlot(mut &slots[i], logPath, mode)
+            }
+        }
+    }
+}
+
+fn shutdownChildren(slots: mut &[]Slot, logPath: &str) {
+    var live = 0
+    for i in 0..len(slots) {
+        if slots[i].pid > 0 {
+            live += 1
+            let _k1 = procKill(slots[i].pid, SIGTERM)
+        }
+    }
+    logLine(logPath, "[lexinit] shutdown: signalling " + intToStr(live) + " service(s) with SIGTERM")
+    let deadline = time.monotonicNs() / 1000000 + 2000
+    while time.monotonicNs() / 1000000 < deadline {
+        var any = false
+        for i in 0..len(slots) {
+            if slots[i].pid > 0 {
+                var st = 0
+                let r = procReap(slots[i].pid, 0, mut &st)
+                if r == slots[i].pid {
+                    logLine(logPath, "[lexinit] " + slots[i].name + " stopped pid=" + intToStr(slots[i].pid) + " " + waitStatusText(st))
+                    slots[i].pid = 0
+                    slots[i].done = true
+                } else {
+                    any = true
+                }
+            }
+        }
+        if !any { return }
+        time.sleepMs(25)
+    }
+    for i in 0..len(slots) {
+        if slots[i].pid > 0 {
+            let _k2 = procKill(slots[i].pid, SIGKILL)
+            var st = 0
+            let _wp = procReap(slots[i].pid, 1, mut &st)
+            logLine(logPath, "[lexinit] " + slots[i].name + " killed pid=" + intToStr(slots[i].pid) + " " + waitStatusText(st))
+            slots[i].pid = 0
+            slots[i].done = true
+        }
+    }
+}
+
+fn powerOff(logPath: &str) {
+    logLine(logPath, "[lexinit] shutdown complete; invoking ACPI S5 poweroff")
+    let path = if filePresent("/mnt/bin/lexpoweroff") { "/mnt/bin/lexpoweroff" } else { "/bin/lexpoweroff" }
+    if filePresent(&path) {
+        let cmd = proc.command(&path, [])
+        match proc.start(&cmd) {
+            Ok(ch0) {
+                var ch = ch0
+                let _p = ch.release()
+            }
+            Err(_) {}
+        }
+        var n = 0
+        while n < 300 {
+            time.sleepMs(10)
+            n += 1
+        }
+    }
+    os.quit(0)
+}
+
+// ---------------------------------------------------------------- self-test output
+
+fn printPlanTest(root: &str, cfg: &Config, args: &Args, mode: &str, devs: &[]PciDev, slots: &[]Slot) {
+    let cfgPath = if len(cfg.source) > 0 { cfg.source.clone() } else { "(none)" }
+    println("[lexinit] root=" + root)
+    println("[lexinit] config=" + cfgPath + " loaded=" + boolStr(cfg.loaded))
+    if len(cfg.error) > 0 { println("[lexinit] config_error=" + cfg.error) }
+    println("[lexinit] hostname=" + cfg.hostname + " mode=" + cfg.mode + " resolved_mode=" + mode)
+    println("[lexinit] keymap=" + cfg.keymap + " font=" + cfg.font + " font_size_px=" + intToStr(cfg.fontSizePx))
+    println("[lexinit] network dhcp=" + boolStr(cfg.netDhcp) + " static=" + cfg.netStatic)
+    let fb = fbPath(args, root)
+    println("[lexinit] fb0=" + (if filePresent(&fb) { "present" } else { "absent" }) + " path=" + fb)
+    if hasLexfsdService(cfg) { println("[lexinit] skip lexfsd (kernel mod3 provides it)") }
+    for i in 0..len(cfg.services) {
+        let s = &cfg.services[i]
+        let enabled = serviceEnabledIn(s, mode)
+        let hasPci = len(s.pciClass) > 0 || len(s.pciVendorDevice) > 0
+        let matched = if hasPci { servicePciMatched(s, devs) } else { true }
+        let prog = if len(s.cmd) > 0 { resolveProgram(root, &s.cmd[0]) } else { findInBin(root, &s.name) }
+        println("[lexinit] service " + s.name + " enabled=" + boolStr(enabled) +
+                " pci=" + (if hasPci { "yes" } else { "no" }) +
+                " pci_match=" + (if hasPci { boolStr(matched) } else { "n/a" }) +
+                " cmd=" + prog + " respawn=" + boolStr(s.respawn) +
+                " critical=" + boolStr(s.critical) + " qos=" + s.qos.toStr())
+    }
+    for i in 0..len(slots) {
+        let sl = &slots[i]
+        println("[lexinit] plan " + sl.name + " program=" + sl.program + " args=" + intToStr(len(sl.args)) +
+                " respawn=" + boolStr(sl.respawn) + " qos=" + sl.qos.toStr())
+    }
+    if mode == "desktop" {
+        println("[lexinit] mode_action=desktop spawn lexui-host --desk")
+    } else {
+        let plex = findInBin(root, "lexplex")
+        println("[lexinit] mode_action=server lexplex=" + (if filePresent(&plex) { "present" } else { "absent" }))
+        println("[lexinit] serial/console fallback ready")
+    }
+    println("[lexinit] test OK")
+}
+
+// ---------------------------------------------------------------- mode file/log setup
+
+fn runtimeDir(): str {
+    let over = os.envOr("LEXINIT_RUN_DIR", "")
+    if len(over) > 0 { return over }
+    return "/run"
+}
+
+fn writeRuntimeMode(root: &str, mode: &str, hostname: &str, logPath: &str) {
+    let rd = runtimeDir()
+    ensureDir(&rd, 0x1ED)                // 0755
+    ensureDir(&(rd + "/secrets"), 0x1C0) // 0700
+    let modePath = rd + "/lexos.mode"
+    let modeData = "mode=" + mode + "\nhostname=" + hostname + "\n"
+    match io.write(&modePath, &modeData) {
+        Ok(_) {
+            let _ch = pathOp(5, &modePath, "", 0x1A4) // 0644
+        }
+        Err(e) {
+            logLine(logPath, "[lexinit] warn: write " + modePath + " failed: " + e.toStr())
+        }
+    }
+    if root != "/" {
+        ensureDir(&(root + "/run"), 0x1ED)
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+fn runSupervisor(root: &str, cfg: &Config, args: &Args, mode: &str, devs: &[]PciDev) {
+    // LexKernel has no pidfd_open (434); proc.start then polls wait4 instead of
+    // emitting a kernel -ENOSYS line for it.
+    let _novpid = os.setEnv("LXL_NO_PIDFD", "1")
+    let logPath = joinRoot(root, "/var/log/lexinit.log")
+    ensureDir(&joinRoot(root, "/var"), 0x1ED)
+    ensureDir(&joinRoot(root, "/var/log"), 0x1ED)
+    writeRuntimeMode(root, mode, &cfg.hostname, &logPath)
+    logLine(&logPath, "[lexinit] starting root=" + root + " hostname=" + cfg.hostname +
+                     " mode=" + mode + " config=" + (if len(cfg.source) > 0 { cfg.source.clone() } else { "(none)" }))
+    logLine(&logPath, "[lexinit] network dhcp=" + boolStr(cfg.netDhcp) + " static=" + cfg.netStatic +
+                     " keymap=" + cfg.keymap + " font=" + cfg.font + " font_size_px=" + intToStr(cfg.fontSizePx))
+    if hasLexfsdService(cfg) {
+        logLine(&logPath, "[lexinit] kernel mod3 provides lexfsd; skipping configured lexfsd service")
+    }
+
+    var inbox: Option[task.Signals] = None
+    match task.trySignals(&[task.SIGTERM, task.SIGINT]) {
+        Ok(s) { inbox = Some(s) }
+        Err(e) {
+            logLine(&logPath, "[lexinit] warn: signal inbox unavailable: " + e.toStr())
+        }
+    }
+
+    var slots = buildSlots(root, cfg, mode, devs)
+    if mode == "server" {
+        logLine(&logPath, "[lexinit] server mode: serial/console fallback ready")
+    }
+    for i in 0..len(slots) {
+        let _ls = launchSlot(mut &slots[i], &logPath, mode)
+    }
+    logLine(&logPath, "[lexinit] supervisor loop running services=" + intToStr(len(slots)))
+
+    var stopSignal = 0
+    while stopSignal == 0 {
+        let sig = pollSignal(&inbox)
+        if sig != 0 {
+            stopSignal = sig
+            logLine(&logPath, "[lexinit] received signal " + intToStr(sig) + "; shutting down")
+            break
+        }
+        reapAndRespawn(mut &slots, &logPath, false, mode)
+        time.sleepMs(100)
+    }
+    shutdownChildren(mut &slots, &logPath)
+    powerOff(&logPath)
+}
+
+fn pollSignal(inbox: &Option[task.Signals]): int {
+    match inbox {
+        Some(s) {
+            match s.tryRecv() {
+                Some(sig) { return sig }
+                None { return 0 }
+            }
+        }
+        None { return 0 }
+    }
+}
+
+fn main() {
+    let rawArgs = os.arguments()
+    let args = parseArgs(&rawArgs)
+    let root = detectRoot(&args, !args.test)
+    let cfg = loadConfig(&args, &root)
+    let mode = resolveMode(&cfg, &args, &root)
+    let devs = readPciDevs()
+    let slots = buildSlots(&root, &cfg, &mode, &devs)
+    if args.test {
+        printPlanTest(&root, &cfg, &args, &mode, &devs, &slots)
+        return
+    }
+    runSupervisor(&root, &cfg, &args, &mode, &devs)
+}

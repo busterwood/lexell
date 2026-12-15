@@ -9,6 +9,7 @@ mkdir -p lexui/out
 python3 lexui/tools/gen_web_assets.py
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/host/main.lxl -O -o lexui/out/lexui-host
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/host/main.lxl -O -o lexui/out/lexui-host-headless
+./lexell/compiler/out/lxlc -L lexui/host/plat_lexkernel lexui/host/main.lxl -O -o lexui/out/lexui-host-lexkernel
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/host/main.lxl --target win64 -O -o lexui/out/lexui-host.exe
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tools/lexui_ctl.lxl -O -o lexui/out/lexui-ctl
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/tools/lexui_ctl.lxl --target win64 -O -o lexui/out/lexui-ctl.exe
@@ -26,6 +27,10 @@ python3 lexui/tools/gen_web_assets.py
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/apps/lexui_lxa.lxl -O -o lexui/out/lexui_lxa
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/apps/lexui_taskman.lxl -O -o lexui/out/taskman
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/apps/lexui_workbench.lxl --target win64 -O -o lexui/out/lexui_workbench.exe
+./lexell/compiler/out/lxlc -L lexui/host/plat_lexkernel lexui/apps/lexui_taskman.lxl -O -o lexui/out/taskman-lexkernel
+./lexell/compiler/out/lxlc -L lexui/host/plat_lexkernel lexui/apps/lexui_htop.lxl -O -o lexui/out/htop-lexkernel
+./lexell/compiler/out/lxlc -L lexui/host/plat_lexkernel lexui/apps/lexui_lxa.lxl -O -o lexui/out/lxa-lexkernel
+./lexell/compiler/out/lxlc -L lexui/host/plat_headless -L lexui/host lexell/tests/lexdesk_raster_test.lxl -O -o lexui/out/lexdesk_raster_test
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/phase6_workbench_headless.lxl -O -o lexui/out/phase6_workbench_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec04_grid_headless.lxl -O -o lexui/out/spec04_grid_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/htop_ui_headless.lxl -O -o lexui/out/htop_ui_headless

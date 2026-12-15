@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Rootless FAT32 EFI System Partition image builder (zero external tools).
 
-Usage: make_fat32_esp.py <esp.img> <size_mb> <src_dir>
+Usage: make_fat32_esp.py <esp.img> <size_mb> <src_dir> [allow-small] [label]
+
+`allow-small` permits a FAT32 volume below the usual 65,525-cluster minimum
+(needed for small config partitions such as a 16 MiB LEXCFG volume).
 """
 
 from __future__ import annotations
@@ -118,9 +121,10 @@ def encode_short_entry(short11: bytes, attr: int, first_cluster: int, size: int)
 
 
 class Fat32Image:
-    def __init__(self, total_sectors: int, spc: int) -> None:
+    def __init__(self, total_sectors: int, spc: int, allow_small: bool = False, label: str = "LEXELL ESP ") -> None:
         self.total_sectors = total_sectors
         self.spc = spc
+        self.label = label.encode("ascii", "replace")[:11].ljust(11, b" ")
         self.cluster_size = SECTOR_SIZE * spc
         fat_sec = 1
         while True:
@@ -134,9 +138,11 @@ class Fat32Image:
         self.data_start_sector = RESERVED_SECTORS + NUM_FATS * fat_sec
         self.num_clusters = (total_sectors - self.data_start_sector) // self.spc
         if self.num_clusters < 65525:
-            raise RuntimeError(
-                f"FAT32 requires >= 65525 clusters (got {self.num_clusters}); use >= 34 MiB"
-            )
+            if not allow_small:
+                raise RuntimeError(
+                    f"FAT32 requires >= 65525 clusters (got {self.num_clusters}); use >= 34 MiB"
+                )
+            print(f"make_fat32_esp: warning: small FAT32 volume ({self.num_clusters} clusters)", file=sys.stderr)
         self.img = bytearray(total_sectors * SECTOR_SIZE)
         self.fat = [0] * (self.num_clusters + 2)
         self.fat[0] = 0x0FFFFFF8
@@ -192,6 +198,10 @@ class Fat32Image:
             entries.extend(encode_short_entry(b"..         ", 0x10, dot_parent, 0))
 
         used_names: set[bytes] = {b".          ", b"..         "}
+        if parent_clus is None:
+            # Volume label entry in the root directory (matches the boot sector label).
+            entries.extend(encode_short_entry(self.label, 0x08, 0, 0))
+            used_names.add(self.label)
         for child in sorted(dir_path.iterdir(), key=lambda p: p.name):
             short11, needs_lfn = make_short_name(child.name, used_names)
             if needs_lfn:
@@ -217,7 +227,7 @@ class Fat32Image:
         boot[64] = 0x80
         boot[66] = 0x29
         struct.pack_into("<I", boot, 67, 0x4C584C31)
-        boot[71:82] = b"LEXELL ESP "
+        boot[71:82] = self.label
         boot[82:90] = b"FAT32   "
         boot[510] = 0x55
         boot[511] = 0xAA
@@ -243,18 +253,20 @@ class Fat32Image:
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
-        print(f"Usage: {sys.argv[0]} <esp.img> <size_mb> <src_dir>", file=sys.stderr)
+    if len(sys.argv) < 4 or len(sys.argv) > 6:
+        print(f"Usage: {sys.argv[0]} <esp.img> <size_mb> <src_dir> [allow-small] [label]", file=sys.stderr)
         return 2
     out_img = Path(sys.argv[1])
     size_mb = int(sys.argv[2])
     src_dir = Path(sys.argv[3])
+    allow_small = len(sys.argv) >= 5 and sys.argv[4] in ("allow-small", "--allow-small")
+    label = sys.argv[5] if len(sys.argv) >= 6 else (sys.argv[4] if len(sys.argv) == 5 and not allow_small else "LEXELL ESP ")
     if size_mb < 1 or not src_dir.is_dir():
         print("Invalid size_mb or src_dir", file=sys.stderr)
         return 2
 
     spc = 8 if size_mb >= 264 else (4 if size_mb >= 132 else (2 if size_mb >= 66 else 1))
-    img = Fat32Image(size_mb * 2048, spc)
+    img = Fat32Image(size_mb * 2048, spc, allow_small, label)
     img.populate_dir(src_dir, img.root_cluster, None)
     out_img.write_bytes(img.finalize())
     return 0

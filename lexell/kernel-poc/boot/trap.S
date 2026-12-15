@@ -52,6 +52,7 @@
 .equ CL_FAST_CLK_LAST_NS,    44992
 .equ CL_SIG_FPU_HVA0,        45024
 .equ CL_SIG_FPU_HVA1,        45032
+.equ CL_INPUT_IRQ_PENDING,  45720
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -471,6 +472,27 @@ VFIO_ISR_STUB 0x35, isr_vfio_irq
 VFIO_ISR_STUB 0x36, isr_vfio_irq1
 VFIO_ISR_STUB 0x37, isr_vfio_irq2
 VFIO_ISR_STUB 0x38, isr_vfio_irq3
+
+/* =========================================================================
+ * 3D. VECTORS 0x39/0x3a: i8042 PS/2 keyboard + mouse IRQ pending latch.
+ * The scheduler drains the i8042 output buffer on Core 0 after EOI.
+ * ========================================================================= */
+.global isr_i8042
+.align 16
+isr_i8042:
+    test byte ptr [rsp + 8], 3
+    jnz .Li8042_user
+    push rax; push rcx; push rdx
+    mov byte ptr gs:[CL_INPUT_IRQ_PENDING], 1
+    EOI_X2APIC
+    pop rdx; pop rcx; pop rax
+    iretq
+.Li8042_user:
+    swapgs
+    mov byte ptr gs:[CL_INPUT_IRQ_PENDING], 1
+    EOI_X2APIC
+    swapgs
+    iretq
 
 /* =========================================================================
  * 4. RESUME TCB: lxl_resume_tcb(rdi = &CoreLocal, rsi = &Tcb): never
