@@ -113,8 +113,10 @@ pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.Loade
     core.tcbPtr(idx)[0].euid          = u32(0)
     core.tcbPtr(idx)[0].gid           = u32(0)
     core.tcbPtr(idx)[0].egid          = u32(0)
-    core.tcbPtr(idx)[0].isThread      = false
-    core.tcbPtr(idx)[0].isDaemon      = false
+    core.tcbPtr(idx)[0].isThread         = false
+    core.tcbPtr(idx)[0].isDaemon         = false
+    core.tcbPtr(idx)[0].hasLexFsLocks    = byte(0)
+    core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
     core.tcbPtr(idx)[0].fdOwnerIdx    = byte(0xff)
     core.tcbPtr(idx)[0].clearChildTid  = u64(0)
     core.tcbPtr(idx)[0].robustListHead = u64(0)
@@ -151,8 +153,9 @@ pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.Loade
     core.tcbPtr(idx)[0].fds[2] = tcb.FdEntry{kind: tcb.FD_SERIAL, flags: 1, targetIdx: 0, offset: 0}
     core.tcbPtr(idx)[0].fds[3] = tcb.FdEntry{kind: tcb.FD_BLKDEV, flags: 2, targetIdx: 0, offset: 0}
     core.tcbPtr(idx)[0].cwdLen      = u16(1)
-    core.tcbPtr(idx)[0].cwd         = [byte(0); 64]
+    core.tcbPtr(idx)[0].cwd         = [byte(0); 56]
     core.tcbPtr(idx)[0].cwd[0]      = byte('/')
+    core.tcbPtr(idx)[0].cwdPagePhys = u64(0)
     core.tcbPtr(idx)[0].execPathLen = u16(9)
     core.tcbPtr(idx)[0].execPath    = [byte(0); 64]
     core.tcbPtr(idx)[0].utimeTicks  = u32(0)
@@ -207,12 +210,13 @@ pub fn sendToCore(
 }
 
 pub fn wakeLexFsClient(core: mut &tcb.CoreLocal, cIdx: int, raxVal: u64) {
-    core.tcbPtr(cIdx)[0].cont     = tcb.SyscallCont.None
-    core.tcbPtr(cIdx)[0].regs.rax = raxVal
+    core.tcbPtr(cIdx)[0].lexFsLockWaiting = byte(0)
+    core.tcbPtr(cIdx)[0].cont             = tcb.SyscallCont.None
+    core.tcbPtr(cIdx)[0].regs.rax         = raxVal
     core.enqueueReadySlot(u16(cIdx))
 }
 
-fn ackRemoteLexFs(core: mut &tcb.CoreLocal, proxyCoreP1: byte, proxyMeta: u64, raxVal: u64) {
+pub fn ackRemoteLexFs(core: mut &tcb.CoreLocal, proxyCoreP1: byte, proxyMeta: u64, raxVal: u64, auxVal: u64) {
     let dstCore = proxyCoreP1 - 1
     let pSeq    = u32((proxyMeta >> 32) & 0xffff_ffff)
     let pSlot   = u16((proxyMeta >> 16) & 0xffff)
@@ -220,24 +224,76 @@ fn ackRemoteLexFs(core: mut &tcb.CoreLocal, proxyCoreP1: byte, proxyMeta: u64, r
     ring.putU32LE(mut &ap, 0, pSeq)
     ring.putU16LE(mut &ap, 4, pSlot)
     ring.putU64LE(mut &ap, 8, raxVal)
-    ring.putU64LE(mut &ap, 16, 0)
+    ring.putU64LE(mut &ap, 16, auxVal)
     let _ = core.pushPeerMsg(dstCore, ring.msgWithPayload(ring.OP_FD_PROXY_ACK, core.coreId, byte(24), ap))
 }
 
-pub fn finishLexFsClient(core: mut &tcb.CoreLocal, cIdx: int, raxVal: u64) {
-    if core.lexfs.active.proxyCorePlus1 != 0 {
-        ackRemoteLexFs(core, core.lexfs.active.proxyCorePlus1, core.lexfs.activeProxy, raxVal)
-    } else {
-        wakeLexFsClient(core, cIdx, raxVal)
+pub fn unmapBulkWrSlot(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, bulkWrVa: u64, serverCr3: u64, cSlot: int, nPages: int) {
+    if nPages <= 0 || bulkWrVa == 0 || serverCr3 == 0 { return }
+    let baseVa = bulkWrVa + u64(cSlot) * lexfs.LEXFS_BULK_SLOT_SPAN
+    let dem = vm.PTE_DEMAND | vm.PTE_DEMAND_W | vm.PTE_DEMAND_NX
+    for p in 0..nPages {
+        let va = baseVa + u64(p) * pmm.PAGE_SIZE
+        let _u = vm.unmapUserPage(mut &core.pool, pm, serverCr3, va)
+        let _d = vm.mapDemandPage(mut &core.pool, pm, serverCr3, va, dem)
     }
-    core.lexfs.inFlight = 0
-    core.lexfs.active.used = false
-    core.lexfs.active.proxyCorePlus1 = 0
-    core.lexfs.activeProxy = 0
+    flushLocalCr3(core, serverCr3)
 }
 
-pub fn isLexFsClientWaiting(core: &tcb.CoreLocal, cIdx: int, gen: u16): bool {
-    if core.lexfs.active.proxyCorePlus1 != 0 { return true }
+pub fn finishLexFsSlotWithAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, slot: int, cSlot: int, raxVal: u64, auxVal: u64) {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let isV4 = fss[0].isV4()
+    if !isV4 {
+        let fs = mut &fss[0]
+        if fs.active.proxyCorePlus1 != 0 {
+            ackRemoteLexFs(core, fs.active.proxyCorePlus1, fs.activeProxy, raxVal, auxVal)
+        } else if fs.active.tcbIdx != 0xff {
+            wakeLexFsClient(core, cIdx, raxVal)
+        }
+        lexfs.freeReqPaths(mut &core.pool, pm, mut &fs.active)
+        fs.inFlight = 0
+        fs.active.used = false
+        fs.active.proxyCorePlus1 = 0
+        fs.activeProxy = 0
+        return
+    }
+    let csPhys = fss[0].chanPagesPhys
+    let bWrVa = fss[0].bulkWrVa
+    let sIdx = int(fss[0].serverTcbIdx)
+    let serverCr3 = core.tcbPtrRo(sIdx)[0].regs.cr3
+    let cs = pm.sliceMut[lexfs.LexFsChanState](csPhys, 1)
+    let nBulk = int(cs[0].slotBulkPages[cSlot])
+    let bKind = cs[0].slotBulkKind[cSlot]
+    let pCp1 = cs[0].slots[cSlot].proxyCorePlus1
+    let tIdx = cs[0].slots[cSlot].tcbIdx
+    let pMeta = cs[0].slotProxies[cSlot]
+    cs[0].slotBulkPages[cSlot] = 0
+    cs[0].slotBulkKind[cSlot] = 0
+    if nBulk > 0 && (bKind == 1 || bKind == 2) {
+        unmapBulkWrSlot(core, pm, bWrVa, serverCr3, cSlot, nBulk)
+    }
+    if pCp1 != 0 {
+        ackRemoteLexFs(core, pCp1, pMeta, raxVal, auxVal)
+    } else if tIdx != 0xff {
+        wakeLexFsClient(core, cIdx, raxVal)
+    }
+    lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].slots[cSlot])
+    cs[0].slots[cSlot].used = false
+    cs[0].slots[cSlot].proxyCorePlus1 = 0
+    cs[0].slotProxies[cSlot] = 0
+    let fss2 = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    fss2[0].freeChanSlot(cSlot)
+}
+
+pub fn finishLexFsClientWithAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, slot: int, raxVal: u64, auxVal: u64) {
+    finishLexFsSlotWithAux(core, pm, cIdx, slot, 0, raxVal, auxVal)
+}
+
+pub fn finishLexFsClient(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, slot: int, raxVal: u64) {
+    finishLexFsSlotWithAux(core, pm, cIdx, slot, 0, raxVal, 0)
+}
+
+pub fn isLexFsTcbWaiting(core: &tcb.CoreLocal, cIdx: int, gen: u16): bool {
     if core.tcbPtrRo(cIdx)[0].generation != gen { return false }
     match core.tcbPtrRo(cIdx)[0].state {
         tcb.TaskState.Waiting {
@@ -250,10 +306,29 @@ pub fn isLexFsClientWaiting(core: &tcb.CoreLocal, cIdx: int, gen: u16): bool {
     }
 }
 
-pub fn wakeLexFsServerIfParked(core: mut &tcb.CoreLocal) {
-    if core.lexfs.mounted == 0 { return }
-    let sIdx = int(core.lexfs.serverTcbIdx)
-    if core.tcbPtr(sIdx)[0].generation != core.lexfs.serverGen { return }
+pub fn isLexFsSlotClientWaiting(core: &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, gen: u16, slot: int, cSlot: int): bool {
+    let fs = core.lexfsPtrRo(slot)
+    let req = fs.slotReqRo(pm, cSlot)
+    if req.proxyCorePlus1 != 0 { return true }
+    if req.tcbIdx == 0xff { return true }
+    return isLexFsTcbWaiting(core, cIdx, gen)
+}
+
+pub fn isLexFsClientWaiting(core: &tcb.CoreLocal, cIdx: int, gen: u16, slot: int): bool {
+    let fs = core.lexfsPtrRo(slot)
+    if !fs.isV4() {
+        if fs.active.proxyCorePlus1 != 0 { return true }
+        if fs.active.tcbIdx == 0xff { return true }
+    }
+    return isLexFsTcbWaiting(core, cIdx, gen)
+}
+
+pub fn wakeLexFsServerIfParked(core: mut &tcb.CoreLocal, slot: int) {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let fs = mut &fss[0]
+    if fs.mounted == 0 { return }
+    let sIdx = int(fs.serverTcbIdx)
+    if core.tcbPtr(sIdx)[0].generation != fs.serverGen { return }
     match core.tcbPtr(sIdx)[0].state {
         tcb.TaskState.Waiting {
             match core.tcbPtr(sIdx)[0].cont {
@@ -269,23 +344,43 @@ pub fn wakeLexFsServerIfParked(core: mut &tcb.CoreLocal) {
     }
 }
 
-pub fn freeActiveExecBuf(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
-    if core.lexfs.active.reqKind == lexfs.REQ_EXECVE && core.lexfs.active.phase == 1 && core.lexfs.active.arg1 != 0 {
-        let pages = int(core.lexfs.active.arg2)
-        for p in 0..pages {
-            core.pool.freeFrame(pm, core.lexfs.active.arg1 + u64(p) * pmm.PAGE_SIZE)
+pub fn freeSlotExecBuf(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, cSlot: int) {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let isV4 = fss[0].isV4()
+    if !isV4 {
+        let fs = mut &fss[0]
+        if fs.active.reqKind == lexfs.REQ_EXECVE && fs.active.phase == 1 && fs.active.arg1 != 0 {
+            let pages = int(fs.active.arg2)
+            for p in 0..pages {
+                core.pool.freeFrame(pm, fs.active.arg1 + u64(p) * pmm.PAGE_SIZE)
+            }
+            fs.active.arg1 = 0
+            fs.active.arg2 = 0
         }
-        core.lexfs.active.arg1 = 0
-        core.lexfs.active.arg2 = 0
+        return
+    }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)
+    if cs[0].slots[cSlot].reqKind == lexfs.REQ_EXECVE && cs[0].slots[cSlot].phase == 1 && cs[0].slots[cSlot].arg1 != 0 {
+        let pages = int(cs[0].slots[cSlot].arg2)
+        for p in 0..pages {
+            core.pool.freeFrame(pm, cs[0].slots[cSlot].arg1 + u64(p) * pmm.PAGE_SIZE)
+        }
+        cs[0].slots[cSlot].arg1 = 0
+        cs[0].slots[cSlot].arg2 = 0
     }
 }
 
-pub fn failLexFsReq(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.LexFsReq, proxyMeta: u64, errCode: u64) {
+pub fn freeActiveExecBuf(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
+    freeSlotExecBuf(core, pm, slot, 0)
+}
+
+pub fn failLexFsReq(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.LexFsReq, proxyMeta: u64, slot: int, errCode: u64) {
     if !req.used { return }
+    if req.tcbIdx == 0xff && req.proxyCorePlus1 == 0 { return }
     let cIdx = if req.proxyCorePlus1 != 0 { int(proxyMeta & 0xffff) } else { int(req.tcbIdx) }
-    if req.proxyCorePlus1 != 0 || isLexFsClientWaiting(core, cIdx, req.clientGen) {
+    if req.proxyCorePlus1 != 0 || isLexFsTcbWaiting(core, cIdx, req.clientGen) {
         if req.reqKind == lexfs.REQ_MMAP || req.reqKind == lexfs.REQ_MMAP_SHARE_RO {
-            let cr3 = core.tcbPtr(cIdx)[0].regs.cr3
+            let cr3 = if req.callerCr3 != 0 { req.callerCr3 } else { core.tcbPtr(cIdx)[0].regs.cr3 }
             var va = req.userVa
             let endVa = va + req.arg0
             while va < endVa {
@@ -294,7 +389,7 @@ pub fn failLexFsReq(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.L
             }
         }
         if req.proxyCorePlus1 != 0 {
-            ackRemoteLexFs(core, req.proxyCorePlus1, proxyMeta, errCode)
+            ackRemoteLexFs(core, req.proxyCorePlus1, proxyMeta, errCode, 0)
         } else {
             wakeLexFsClient(core, cIdx, errCode)
         }
@@ -302,49 +397,144 @@ pub fn failLexFsReq(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.L
 }
 
 pub fn cleanupLexFsServer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
-    if core.coreId != 0 { return }
-    var w = core.lexfs.active
-    var wProxy: u64 = 0
-    if core.lexfs.starting != 0 && core.lexfs.mounted == 0 && core.tcbPtr(idx)[0].isDaemon {
-        core.lexfs.starting = 0
-        while core.lexfs.popWaiterInto(mut &w, mut &wProxy) {
-            failLexFsReq(core, pm, &w, wProxy, ~u64(1))
+    for slot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+        if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { continue }
+        let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let fs = mut &fss[0]
+        var w = lexfs.emptyReq()
+        var wProxy: u64 = 0
+        if slot == 0 && core.coreId == 0 && fs.starting != 0 && fs.mounted == 0 && core.tcbPtr(idx)[0].isDaemon {
+            fs.starting = 0
+            let mtPhys = core.getMountTablePhys()
+            if mtPhys != 0 { vfs.mountUnregisterLexFs(mtPhys, pm, 0, false) }
+            while fs.popWaiterInto(mut &w, mut &wProxy) {
+                failLexFsReq(core, pm, &w, wProxy, slot, ~u64(1))
+                lexfs.freeReqPaths(mut &core.pool, pm, mut &w)
+            }
+            continue
         }
-        return
-    }
-    if core.lexfs.mounted != 0 && byte(idx) == core.lexfs.serverTcbIdx {
-        core.inCommitSection = 1
-        core.lexfs.unpinShmPages(mut &core.pool, pm)
-        core.lexfs.mounted = 0
-        core.lexfs.starting = 0
-        core.lexfs.shuttingDown = 0
-        core.lexfs.shutdownSent = 0
-        core.lexfs.generation = core.lexfs.generation +% 1
-        if core.lexfs.inFlight != 0 {
-            freeActiveExecBuf(core, pm)
-            w = core.lexfs.active
-            failLexFsReq(core, pm, &w, core.lexfs.activeProxy, ~u64(4))
-            core.lexfs.inFlight = 0
-            core.lexfs.active.used = false
-            core.lexfs.active.proxyCorePlus1 = 0
-            core.lexfs.activeProxy = 0
+        if fs.mounted != 0 && byte(idx) == fs.serverTcbIdx {
+            core.inCommitSection = 1
+            let lid = fs.lexfsId
+            let keepWas = (fs.wasMounted != 0 && fs.shuttingDown == 0)
+            let isV4 = fs.isV4()
+            let csPhys = fs.chanPagesPhys
+            let bWrVa = fs.bulkWrVa
+            let srvCr3 = core.tcbPtrRo(idx)[0].regs.cr3
+            let aMask = fs.activeMask
+            if isV4 {
+                let cs = pm.sliceMut[lexfs.LexFsChanState](csPhys, 1)
+                for cSlot in 0..lexfs.LEXFS_CHAN_SLOTS {
+                    if (aMask & (u32(1) << cSlot)) != 0 {
+                        let nb = int(cs[0].slotBulkPages[cSlot])
+                        let bk = cs[0].slotBulkKind[cSlot]
+                        cs[0].slotBulkPages[cSlot] = 0
+                        cs[0].slotBulkKind[cSlot] = 0
+                        if nb > 0 && (bk == 1 || bk == 2) {
+                            unmapBulkWrSlot(core, pm, bWrVa, srvCr3, cSlot, nb)
+                        }
+                        freeSlotExecBuf(core, pm, slot, cSlot)
+                        w = cs[0].slots[cSlot]
+                        failLexFsReq(core, pm, &w, cs[0].slotProxies[cSlot], slot, ~u64(4))
+                        lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].slots[cSlot])
+                        cs[0].slots[cSlot].used = false
+                        cs[0].slotProxies[cSlot] = 0
+                    }
+                }
+                for lw in 0..lexfs.LEXFS_CHAN_LOCK_WAITERS {
+                    if cs[0].lockWaiterTokens[lw] != 0 {
+                        w = cs[0].lockWaiters[lw]
+                        failLexFsReq(core, pm, &w, cs[0].lockWaiterProxies[lw], slot, ~u64(4))
+                        lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].lockWaiters[lw])
+                        cs[0].lockWaiters[lw].used = false
+                        cs[0].lockWaiterProxies[lw] = 0
+                        cs[0].lockWaiterTokens[lw] = 0
+                    }
+                }
+            }
+            let fss2 = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+            let fs2 = mut &fss2[0]
+            while fs2.popWaiter32(pm, mut &w, mut &wProxy) {
+                failLexFsReq(core, pm, &w, wProxy, slot, ~u64(4))
+                lexfs.freeReqPaths(mut &core.pool, pm, mut &w)
+            }
+            if isV4 { fs2.freeChanState(mut &core.pool, pm) }
+            fs2.unpinShmPages(mut &core.pool, pm)
+            fs2.mounted = 0
+            fs2.starting = 0
+            fs2.shuttingDown = 0
+            fs2.shutdownSent = 0
+            fs2.generation = fs2.generation +% 1
+            if core.coreId == 0 {
+                let mtPhys = core.getMountTablePhys()
+                if mtPhys != 0 { vfs.mountUnregisterLexFs(mtPhys, pm, lid, keepWas) }
+            } else {
+                var up: [48]byte = [0; 48]
+                up[0] = lid
+                up[1] = if keepWas { byte(1) } else { byte(0) }
+                let _ = core.pushPeerMsg(0, ring.msgWithPayload(ring.OP_MOUNT_UNREG, core.coreId, byte(2), up))
+            }
+            if !isV4 && fs2.inFlight != 0 {
+                freeActiveExecBuf(core, pm, slot)
+                w = fs2.active
+                failLexFsReq(core, pm, &w, fs2.activeProxy, slot, ~u64(4))
+                lexfs.freeReqPaths(mut &core.pool, pm, mut &fs2.active)
+                fs2.inFlight = 0
+                fs2.active.used = false
+                fs2.active.proxyCorePlus1 = 0
+                fs2.activeProxy = 0
+            }
+            while fs2.popWaiterInto(mut &w, mut &wProxy) {
+                failLexFsReq(core, pm, &w, wProxy, slot, ~u64(4))
+                lexfs.freeReqPaths(mut &core.pool, pm, mut &w)
+            }
+            core.inCommitSection = 0
         }
-        while core.lexfs.popWaiterInto(mut &w, mut &wProxy) {
-            failLexFsReq(core, pm, &w, wProxy, ~u64(4))
-        }
-        core.inCommitSection = 0
     }
 }
 
 pub fn cleanupLexFsClient(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
-    if core.coreId != 0 { return }
-    if core.lexfs.inFlight != 0 && core.lexfs.active.tcbIdx == byte(idx) {
-        freeActiveExecBuf(core, pm)
-        core.lexfs.active.used = false
-    }
-    for w in 0..lexfs.MAX_WAITERS {
-        if core.lexfs.waiters[w].used && core.lexfs.waiters[w].tcbIdx == byte(idx) {
-            core.lexfs.waiters[w].used = false
+    for slot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+        if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { continue }
+        let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let isV4 = fss[0].isV4()
+        let csPhys = fss[0].chanPagesPhys
+        let aMask = fss[0].activeMask
+        if !isV4 {
+            let fs = mut &fss[0]
+            if fs.inFlight != 0 && fs.active.tcbIdx == byte(idx) && fs.active.proxyCorePlus1 == 0 {
+                freeActiveExecBuf(core, pm, slot)
+                lexfs.freeReqPaths(mut &core.pool, pm, mut &fs.active)
+                fs.active.used = false
+            }
+            for w in 0..lexfs.MAX_WAITERS {
+                if fs.waiters[w].used && fs.waiters[w].tcbIdx == byte(idx) && fs.waiters[w].proxyCorePlus1 == 0 {
+                    lexfs.freeReqPaths(mut &core.pool, pm, mut &fs.waiters[w])
+                    fs.waiters[w].used = false
+                }
+            }
+        } else if csPhys != 0 {
+            let cs = pm.sliceMut[lexfs.LexFsChanState](csPhys, 1)
+            for cSlot in 0..lexfs.LEXFS_CHAN_SLOTS {
+                if (aMask & (u32(1) << cSlot)) != 0 && cs[0].slots[cSlot].used && cs[0].slots[cSlot].tcbIdx == byte(idx) && cs[0].slots[cSlot].proxyCorePlus1 == 0 {
+                    freeSlotExecBuf(core, pm, slot, cSlot)
+                    lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].slots[cSlot])
+                    cs[0].slots[cSlot].used = false
+                }
+            }
+            for w in 0..lexfs.LEXFS_CHAN_WAITERS {
+                if cs[0].waiters[w].used && cs[0].waiters[w].tcbIdx == byte(idx) && cs[0].waiters[w].proxyCorePlus1 == 0 {
+                    lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].waiters[w])
+                    cs[0].waiters[w].used = false
+                }
+            }
+            for lw in 0..lexfs.LEXFS_CHAN_LOCK_WAITERS {
+                if cs[0].lockWaiterTokens[lw] != 0 && cs[0].lockWaiters[lw].used && cs[0].lockWaiters[lw].tcbIdx == byte(idx) && cs[0].lockWaiters[lw].proxyCorePlus1 == 0 {
+                    lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].lockWaiters[lw])
+                    cs[0].lockWaiters[lw].used = false
+                    cs[0].lockWaiterTokens[lw] = 0
+                }
+            }
         }
     }
 }
@@ -359,34 +549,41 @@ pub fn releaseTaskBlk3(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) 
 // attachment detach/replace is invalidated immediately: pending requests fail,
 // the mount is torn down, and the parked server is woken with ESTALE.
 pub fn invalidateLexFsForStaleBlock(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
-    if core.coreId != 0 || core.lexfs.mounted == 0 { return }
-    let sIdx = int(core.lexfs.serverTcbIdx)
-    if core.tcbPtrRo(sIdx)[0].generation != core.lexfs.serverGen { return }
-    var stale = false
-    let owner = core.fdOwner(sIdx)
-    let limit = if core.tcbPtrRo(owner)[0].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
-    for f in 0..limit {
-        let fe = core.getFd(pm, sIdx, f)
-        if fe.kind == tcb.FD_BLK3 && !blk3_ops.fdLive(core, fe) {
-            stale = true
-            break
-        }
-    }
-    if !stale { return }
-    cleanupLexFsServer(core, pm, sIdx)
-    if core.tcbPtr(sIdx)[0].generation == core.lexfs.serverGen {
-        match core.tcbPtr(sIdx)[0].state {
-            tcb.TaskState.Waiting {
-                match core.tcbPtr(sIdx)[0].cont {
-                    tcb.SyscallCont.LexFsServerWait {
-                        core.tcbPtr(sIdx)[0].cont = tcb.SyscallCont.None
-                        core.tcbPtr(sIdx)[0].regs.rax = ~u64(115) // -ESTALE
-                        core.enqueueReadySlot(u16(sIdx))
-                    }
-                    else {}
-                }
+    if core.coreId != 0 { return }
+    for slot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+        if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { continue }
+        let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let fs = mut &fss[0]
+        if fs.mounted == 0 { continue }
+        let sIdx = int(fs.serverTcbIdx)
+        if core.tcbPtrRo(sIdx)[0].generation != fs.serverGen { continue }
+        var stale = false
+        let owner = core.fdOwner(sIdx)
+        let limit = if core.tcbPtrRo(owner)[0].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
+        for f in 0..limit {
+            let fe = core.getFd(pm, sIdx, f)
+            if fe.kind == tcb.FD_BLK3 && !blk3_ops.fdLive(core, fe) {
+                stale = true
+                break
             }
-            else {}
+        }
+        if !stale { continue }
+        let sGen = fs.serverGen
+        cleanupLexFsServer(core, pm, sIdx)
+        if core.tcbPtr(sIdx)[0].generation == sGen {
+            match core.tcbPtr(sIdx)[0].state {
+                tcb.TaskState.Waiting {
+                    match core.tcbPtr(sIdx)[0].cont {
+                        tcb.SyscallCont.LexFsServerWait {
+                            core.tcbPtr(sIdx)[0].cont = tcb.SyscallCont.None
+                            core.tcbPtr(sIdx)[0].regs.rax = ~u64(115) // -ESTALE
+                            core.enqueueReadySlot(u16(sIdx))
+                        }
+                        else {}
+                    }
+                }
+                else {}
+            }
         }
     }
 }
@@ -398,9 +595,56 @@ pub fn releaseTaskNetBridge(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: 
     }
 }
 
+pub fn enqueueProcExitLocal(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, pid: u32) {
+    if slot < 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS { return }
+    if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { return }
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    if fss[0].mounted == 0 { return }
+    var req = lexfs.emptyReq()
+    req.reqKind = lexfs.REQ_PROC_EXIT
+    req.op = lexfs.OP_FS_PROC_EXIT
+    req.ino = pid
+    req.arg0 = u64(pid)
+    req.ownerCore = core.coreId
+    req.ownerSlot = byte(slot)
+    req.lexfsId = fss[0].lexfsId
+    let _ = fss[0].enqueueWaiter32(pm, &req, 0xff, 0, 0)
+}
+
+pub fn notifyLexFsProcExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pid: u32) {
+    if pid == 0 { return }
+    let mtPhys = core.getMountTablePhys()
+    if mtPhys == 0 { return }
+    var me = vfs.emptyMountEntry()
+    for mIdx in 0..vfs.MAX_MOUNTS {
+        if vfs.mountReadEntry(mtPhys, pm, mIdx, mut &me) {
+            if me.active == vfs.MOUNT_ACTIVE && me.kind == vfs.MOUNT_LEXFS {
+                if me.ownerCore == core.coreId {
+                    enqueueProcExitLocal(core, pm, int(me.ownerSlot), pid)
+                } else if core.cpuCount > 1 {
+                    var pp: [48]byte = [0; 48]
+                    pp[0] = me.ownerSlot
+                    ring.putU32LE(mut &pp, 4, pid)
+                    let _ = core.pushPeerMsg(me.ownerCore, ring.msgWithPayload(ring.OP_LEXFS_PROC_EXIT, core.coreId, byte(8), pp))
+                }
+            }
+        }
+    }
+}
+
 fn releaseTaskLexFs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.tcbPtrRo(idx)[0].hasLexFsLocks != 0 || core.tcbPtrRo(idx)[0].lexFsLockWaiting != 0 {
+        let isThr = core.tcbPtrRo(idx)[0].isThread
+        let pid = if core.tcbPtrRo(idx)[0].tgid != 0 { u32(core.tcbPtrRo(idx)[0].tgid) } else { u32(core.tcbPtrRo(idx)[0].id) }
+        core.tcbPtr(idx)[0].hasLexFsLocks = byte(0)
+        core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+        if !isThr {
+            notifyLexFsProcExit(core, pm, pid)
+        }
+    }
     cleanupLexFsServer(core, pm, idx)
     cleanupLexFsClient(core, pm, idx)
+    core.freeTcbCwd(pm, idx)
     if core.tcbPtr(idx)[0].isDaemon {
         core.tcbPtr(idx)[0].isDaemon = false
         if core.daemonTaskCount > 0 { core.daemonTaskCount -= 1 }
@@ -409,24 +653,48 @@ fn releaseTaskLexFs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
 
 pub fn checkDaemonShutdown(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     if core.coreId == 0 && core.activeTaskCount > 0 && core.activeTaskCount == u32(core.daemonTaskCount) {
-        if core.lexfs.mounted != 0 && core.lexfs.shuttingDown == 0 {
-            core.lexfs.shuttingDown = 1
-            let sIdx = int(core.lexfs.serverTcbIdx)
-            if core.tcbPtr(sIdx)[0].generation == core.lexfs.serverGen {
-                match core.tcbPtr(sIdx)[0].state {
-                    tcb.TaskState.Waiting {
-                        match core.tcbPtr(sIdx)[0].cont {
-                            tcb.SyscallCont.LexFsServerWait {
-                                lexfs.writeActiveReqToShm(mut &core.lexfs, pm, lexfs.OP_SHUTDOWN, 0, 0, 0, 0, 0, false)
-                                core.lexfs.shutdownSent = 1
-                                core.tcbPtr(sIdx)[0].cont     = tcb.SyscallCont.None
-                                core.tcbPtr(sIdx)[0].regs.rax = u64(1)
-                                core.enqueueReadySlot(u16(sIdx))
+        for slot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+            if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { continue }
+            let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+            let fs = mut &fss[0]
+            if fs.mounted != 0 && fs.shuttingDown == 0 {
+                fs.shuttingDown = 1
+                let isV4 = fs.isV4()
+                let sIdx = int(fs.serverTcbIdx)
+                let sGen = fs.serverGen
+                if isV4 {
+                    let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fs.shmPhys[0] + 640, 1)
+                    ctrl[0].shutdownFlag = 1
+                }
+                if core.tcbPtr(sIdx)[0].generation == sGen {
+                    match core.tcbPtr(sIdx)[0].state {
+                        tcb.TaskState.Waiting {
+                            match core.tcbPtr(sIdx)[0].cont {
+                                tcb.SyscallCont.LexFsServerWait {
+                                    if !isV4 {
+                                        lexfs.writeActiveReqToShm(fs, pm, lexfs.OP_SHUTDOWN, 0, 0, 0, 0, 0, false)
+                                        fs.shutdownSent = 1
+                                    } else {
+                                        let cs = fs.allocChanSlot()
+                                        if cs >= 0 {
+                                            let srvCr3 = core.tcbPtrRo(sIdx)[0].regs.cr3
+                                            let _ = lexfs.writeSlotReqToShm(fs, mut &core.pool, pm, cs, srvCr3, lexfs.OP_SHUTDOWN, 0, 0, 0, 0, 0, false, 0, 0, 0, 0)
+                                            let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fs.shmPhys[0] + 640, 1)
+                                            let t = ctrl[0].reqTail
+                                            ctrl[0].reqRing[int(t) & 31] = u32(cs)
+                                            ctrl[0].reqTail = t +% 1
+                                            fs.shutdownSent = 1
+                                        }
+                                    }
+                                    core.tcbPtr(sIdx)[0].cont     = tcb.SyscallCont.None
+                                    core.tcbPtr(sIdx)[0].regs.rax = u64(1)
+                                    core.enqueueReadySlot(u16(sIdx))
+                                }
+                                else {}
                             }
-                            else {}
                         }
+                        else {}
                     }
-                    else {}
                 }
             }
         }
@@ -1059,9 +1327,10 @@ fn handleSpawnThreadC(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: 
             tp[0].waitStatus    = u32(0)
             tp[0].enclave       = ps.enclave
             tp[0].umask         = u32(0x12)
-            tp[0].cwd           = [byte(0); 64]
+            tp[0].cwd           = [byte(0); 56]
             tp[0].cwd[0]        = byte('/')
             tp[0].cwdLen        = u16(1)
+            tp[0].cwdPagePhys   = u64(0)
             for f in 0..tcb.INLINE_FDS { tp[0].fds[f] = fdops.emptyFd() }
             tp[0].extraFdsPhys  = u64(0)
             tp[0].fds[0] = tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0}
@@ -1632,6 +1901,43 @@ fn handleFdProxyInsertOp(
     sendFdProxyAck(core, txPeer, realDst, seq, callerSlot, u64(fd), 0)
 }
 
+fn proxyCloseLexFsLocks(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    senderCore: byte, callerSlot: u16, seq: u32, lSlot: int, fdInt: int, closeIno: u32, closeLid: byte
+): bool {
+    let mtPhys = core.getMountTablePhys()
+    var me = vfs.emptyMountEntry()
+    if mtPhys == 0 || !vfs.mountLookupLexFsById(mtPhys, pm, closeLid, mut &me) || me.ownerCore != core.coreId {
+        return false
+    }
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(int(me.ownerSlot)), 1)
+    if fss[0].mounted == 0 { return false }
+    var req = lexfs.emptyReq()
+    req.reqKind = lexfs.REQ_CLOSE_INODE
+    req.op = lexfs.OP_CLOSE_INODE
+    req.ino = closeIno
+    req.fd = u16(fdInt)
+    req.lexfsId = closeLid
+    req.ownerCore = me.ownerCore
+    req.ownerSlot = me.ownerSlot
+    req.proxyCorePlus1 = senderCore + 1
+    let pid = if core.tcbPtrRo(lSlot)[0].tgid != 0 { u64(core.tcbPtrRo(lSlot)[0].tgid) } else { u64(core.tcbPtrRo(lSlot)[0].id) }
+    req.arg0 = pid
+    var hasOtherFd = false
+    let owner = core.fdOwner(lSlot)
+    let limit = if core.tcbPtrRo(owner)[0].extraFdsPhys == 0 && core.tcbPtrRo(owner)[0].fdTableL0Phys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
+    for f in 0..limit {
+        let feO = core.getFd(pm, lSlot, f)
+        if (feO.kind == tcb.FD_LEXFS_FILE || feO.kind == tcb.FD_LEXFS_DIR) && u32(feO.targetIdx) == closeIno && ((feO.flags >> 5) & 7) == closeLid {
+            hasOtherFd = true
+            break
+        }
+    }
+    req.flags = if hasOtherFd { 1 } else { 0 }
+    let pMeta = (u64(seq) << 32) | (u64(callerSlot) << 16) | u64(lSlot)
+    return fss[0].enqueueWaiterRemotePm(pm, &req, u16(lSlot), pMeta)
+}
+
 fn handleFdProxyLeaderOp(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     senderCore: byte, callerSlot: u16, seq: u32, fdOp: u16, fdOrResId: u32, lenOrFlags: u32, arg1: u64, arg2: u64, arg3: u64
@@ -1643,7 +1949,22 @@ fn handleFdProxyLeaderOp(
         return
     }
     if fdOp == ring.FD_OP_CLOSE {
-        let res = fdops.closeFd(core, pm, lSlot, int(fdOrResId))
+        let fdInt = int(fdOrResId)
+        var closeIno: u32 = 0
+        var closeLid: byte = 0
+        var needLockRel = false
+        if core.tcbPtrRo(lSlot)[0].hasLexFsLocks != 0 && fdInt >= 0 && fdInt < tcb.MAX_FDS {
+            let fePre = core.getFd(pm, lSlot, fdInt)
+            if fePre.kind == tcb.FD_LEXFS_FILE || fePre.kind == tcb.FD_LEXFS_DIR {
+                needLockRel = true
+                closeIno = u32(fePre.targetIdx)
+                closeLid = (fePre.flags >> 5) & 7
+            }
+        }
+        let res = fdops.closeFd(core, pm, lSlot, fdInt)
+        if res == 0 && needLockRel && proxyCloseLexFsLocks(core, pm, senderCore, callerSlot, seq, lSlot, fdInt, closeIno, closeLid) {
+            return
+        }
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, if res < 0 { 0 -% u64(-res) } else { u64(0) }, 0)
         return
     }
@@ -1948,62 +2269,106 @@ fn handleFdProxyMmOp(
 
 fn handleFdProxyLexFsReq(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
-    senderCore: byte, callerSlot: u16, seq: u32, lSlot: u16, bouncePhys: u64
+    senderCore: byte, callerSlot: u16, seq: u32, lSlot: u16, isRemoteFlag: u32, bouncePhys: u64
 ) {
     if bouncePhys == 0 {
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(21), 0)
         return
     }
     let reqArr = pm.sliceMut[lexfs.LexFsReq](bouncePhys, 1)
-    if core.lexfs.mounted == 0 && core.lexfs.starting == 0 {
-        core.pool.freeFrame(pm, bouncePhys)
-        sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, if core.lexfs.wasMounted != 0 { ~u64(4) } else { ~u64(1) }, 0)
+    let oSlot = int(reqArr[0].ownerSlot)
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(oSlot), 1)
+    let fs = mut &fss[0]
+    if fs.mounted == 0 && fs.starting == 0 {
+        sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, if fs.wasMounted != 0 { ~u64(4) } else { ~u64(1) }, 0)
         return
     }
-    let li = int(lSlot)
-    let rk = reqArr[0].reqKind
-    if rk == lexfs.REQ_READ || rk == lexfs.REQ_WRITE {
-        let fe = core.getFd(pm, li, int(reqArr[0].fd))
-        if fe.kind != tcb.FD_LEXFS_FILE {
-            core.pool.freeFrame(pm, bouncePhys)
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
-            return
+    var localReq = reqArr[0]
+    localReq.isRemoteProc = if isRemoteFlag != 0 { byte(1) } else { byte(0) }
+    if isRemoteFlag == 0 {
+        let li = int(lSlot)
+        let rk = localReq.reqKind
+        if rk == lexfs.REQ_READ || rk == lexfs.REQ_WRITE {
+            let fe = core.getFd(pm, li, int(localReq.fd))
+            if fe.kind != tcb.FD_LEXFS_FILE {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
+                return
+            }
+            if rk == lexfs.REQ_READ && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
+                return
+            }
+            if rk == lexfs.REQ_WRITE && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
+                return
+            }
+            localReq.ino = u32(fe.targetIdx)
+            if localReq.updateOff != 0 {
+                localReq.offset = u64(fe.offset)
+                if rk == lexfs.REQ_WRITE && (fe.flags & tcb.FD_FLAG_APPEND) != 0 { localReq.flags = u32(1) }
+            }
+        } else if rk == lexfs.REQ_GETDENTS {
+            let fe = core.getFd(pm, li, int(localReq.fd))
+            localReq.offset = u64(fe.offset)
+        } else if rk == lexfs.REQ_TRUNCATE && localReq.pathLen == 0 {
+            let fe = core.getFd(pm, li, int(localReq.fd))
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(21), 0)
+                return
+            }
+        } else if rk == lexfs.REQ_OPEN {
+            localReq.mode = if localReq.mode == 0 { u32(0x1a4) } else { localReq.mode & ~core.tcbPtrRo(li)[0].umask }
+        } else if rk == lexfs.REQ_MKDIR {
+            localReq.mode = if localReq.mode == 0 { u32(0x1ed) } else { localReq.mode & ~core.tcbPtrRo(li)[0].umask }
+        } else if rk == lexfs.REQ_FCNTL_LK || rk == lexfs.REQ_FLOCK {
+            let fe = core.getFd(pm, li, int(localReq.fd))
+            if fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_LEXFS_DIR {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
+                return
+            }
+            localReq.ino = u32(fe.targetIdx)
+            if rk == lexfs.REQ_FCNTL_LK {
+                let lType = u32(localReq.mode & 0xffff)
+                let acc = fe.flags & tcb.FD_FLAG_ACCMODE_MASK
+                if (localReq.flags == 6 || localReq.flags == 7) && ((lType == 0 && acc == 1) || (lType == 1 && acc == 0)) {
+                    sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
+                    return
+                }
+                localReq.arg2 = u64(fe.offset)
+            }
+            core.tcbPtr(li)[0].hasLexFsLocks = byte(1)
         }
-        if rk == lexfs.REQ_READ && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
-            core.pool.freeFrame(pm, bouncePhys)
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
-            return
-        }
-        if rk == lexfs.REQ_WRITE && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
-            core.pool.freeFrame(pm, bouncePhys)
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
-            return
-        }
-        reqArr[0].ino = u32(fe.targetIdx)
-        if reqArr[0].updateOff != 0 {
-            reqArr[0].offset = u64(fe.offset)
-            if rk == lexfs.REQ_WRITE && (fe.flags & tcb.FD_FLAG_APPEND) != 0 { reqArr[0].flags = u32(1) }
-        }
-    } else if rk == lexfs.REQ_GETDENTS {
-        let fe = core.getFd(pm, li, int(reqArr[0].fd))
-        reqArr[0].offset = u64(fe.offset)
-    } else if rk == lexfs.REQ_TRUNCATE && reqArr[0].pathLen == 0 {
-        let fe = core.getFd(pm, li, int(reqArr[0].fd))
-        if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
-            core.pool.freeFrame(pm, bouncePhys)
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(21), 0)
-            return
-        }
-    } else if rk == lexfs.REQ_OPEN {
-        reqArr[0].mode = if reqArr[0].mode == 0 { u32(0x1a4) } else { reqArr[0].mode & ~core.tcbPtrRo(li)[0].umask }
-    } else if rk == lexfs.REQ_MKDIR {
-        reqArr[0].mode = if reqArr[0].mode == 0 { u32(0x1ed) } else { reqArr[0].mode & ~core.tcbPtrRo(li)[0].umask }
+    } else if localReq.reqKind == lexfs.REQ_CHDIR || localReq.reqKind == lexfs.REQ_FCHDIR {
+        localReq.arg1 = bouncePhys
     }
-    reqArr[0].proxyCorePlus1 = senderCore + 1
+    if localReq.pathPagePhys != 0 {
+        let s1 = pm.sliceMut[byte](localReq.pathPagePhys, 4096)
+        let n1 = int(localReq.pathLen)
+        let sc1 = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+        for i in 0..n1 { sc1[i] = s1[i] }
+        localReq.pathPagePhys = 0
+        if !lexfs.setReqPath(mut &core.pool, pm, mut &localReq, false, &sc1[0..n1]) {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(11), 0)
+            return
+        }
+    }
+    if localReq.path2PagePhys != 0 {
+        let s2 = pm.sliceMut[byte](localReq.path2PagePhys, 4096)
+        let n2 = int(localReq.path2Len)
+        let sc2 = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+        for i in 0..n2 { sc2[i] = s2[i] }
+        localReq.path2PagePhys = 0
+        if !lexfs.setReqPath(mut &core.pool, pm, mut &localReq, true, &sc2[0..n2]) {
+            lexfs.freeReqPaths(mut &core.pool, pm, mut &localReq)
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(11), 0)
+            return
+        }
+    }
+    localReq.proxyCorePlus1 = senderCore + 1
     let pMeta = (u64(seq) << 32) | (u64(callerSlot) << 16) | u64(lSlot)
-    let ok = core.lexfs.enqueueWaiterRemote(&reqArr[0], lSlot, pMeta)
-    core.pool.freeFrame(pm, bouncePhys)
+    let ok = fs.enqueueWaiterRemotePm(pm, &localReq, lSlot, pMeta)
     if !ok {
+        lexfs.freeReqPaths(mut &core.pool, pm, mut &localReq)
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(10), 0)
     }
 }
@@ -2020,7 +2385,7 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
     let arg3       = ring.getU64LE(&msg.payload, 40)
 
     if fdOp == ring.FD_OP_LEXFS_REQ {
-        handleFdProxyLexFsReq(core, txPeer, pm, senderCore, callerSlot, seq, u16(fdOrResId & 0xffff), arg1)
+        handleFdProxyLexFsReq(core, txPeer, pm, senderCore, callerSlot, seq, u16(fdOrResId & 0xffff), lenOrFlags, arg1)
         return
     }
     if (fdOp >= ring.FD_OP_MMAP && fdOp <= ring.FD_OP_MM_FAULT) || fdOp == ring.FD_OP_MEMBARRIER {
@@ -2462,8 +2827,10 @@ fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: ring.
     if !matched { return }
     let bPhys = core.tcbPtrRo(callerSlot)[0].proxyBouncePhys
     if bPhys != 0 {
-        core.pool.freeFrame(pm, bPhys)
-        core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+        if rOp != ring.FD_OP_LEXFS_REQ {
+            core.pool.freeFrame(pm, bPhys)
+            core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+        }
     }
     if rOp == ring.FD_OP_MM_FAULT {
         core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
@@ -2485,6 +2852,38 @@ fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: ring.
         return
     }
     var finalRax = retRax
+    if rOp == ring.FD_OP_LEXFS_REQ {
+        core.tcbPtr(callerSlot)[0].lexFsLockWaiting = byte(0)
+        if uVa1 != 0 { core.pool.freeFrame(pm, uVa1) }
+        if uVa2 != 0 { core.pool.freeFrame(pm, uVa2) }
+        let auxTag = (auxVal >> 60) & 0x0f
+        if auxTag == 1 && (retRax >> 63) == 0 {
+            let ino = u16(auxVal & 0xffff)
+            let isDir = ((auxVal >> 16) & 1) != 0
+            let lid = byte((auxVal >> 20) & 7)
+            let fl = byte((auxVal >> 24) & 0x1f) | (lid << 5)
+            let newFd = fdops.allocAndSetFd(core, pm, callerSlot, 0, tcb.FdEntry{
+                kind: if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
+                flags: fl, targetIdx: ino, offset: 0
+            })
+            finalRax = if newFd < 0 { 0 -% u64(-newFd) } else { u64(newFd) }
+        } else if auxTag == 2 && bPhys != 0 && (retRax >> 63) == 0 {
+            let cwdLen = int(auxVal & 0xfff)
+            if cwdLen > 0 && cwdLen < 4096 {
+                let cSlice = pm.sliceMut[byte](bPhys, cwdLen)
+                let _ok = core.setTcbCwd(pm, callerSlot, cSlice)
+            }
+        } else if auxTag == 3 {
+            let uFd = int((auxVal >> 32) & 0xffff)
+            let nOff = u32(auxVal & 0xffff_ffff)
+            fdops.setFdOffset(core, pm, callerSlot, uFd, nOff)
+        }
+    }
+    let bPhys2 = core.tcbPtrRo(callerSlot)[0].proxyBouncePhys
+    if bPhys2 != 0 {
+        core.pool.freeFrame(pm, bPhys2)
+        core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+    }
     if rOp == ring.FD_OP_INSERT && uVa1 != 0 && (retRax >> 63) == 0 {
         var pairBuf: [8]byte = [0; 8]
         ring.putU32LE(mut &pairBuf, 0, u32(retRax & 0xffff_ffff))
@@ -3108,6 +3507,92 @@ pub fn handleInboundMsg(
         ring.OP_VFIO_PROXY_ACK  { handleVfioProxyAckMsg(core, txPeer, pm, msg) }
         ring.OP_FD_PROXY_REQ    { handleFdProxyReq(core, txPeer, pm, msg.senderCore, msg) }
         ring.OP_FD_PROXY_ACK    { handleFdProxyAckMsg(core, pm, msg) }
+        ring.OP_MOUNT_REG {
+            if core.coreId == 0 {
+                let sCore    = msg.payload[0]
+                let oSlot    = msg.payload[1]
+                let cSlot    = ring.getU16LE(&msg.payload, 2)
+                let mGen     = ring.getU32LE(&msg.payload, 4)
+                let pLen     = int(ring.getU32LE(&msg.payload, 8))
+                let mFlags   = ring.getU32LE(&msg.payload, 12)
+                let pPhys    = ring.getU64LE(&msg.payload, 16)
+                var regRes: i32 = -22
+                if pPhys != 0 && pLen > 0 && pLen < vfs.MOUNT_PATH_MAX {
+                    let ps = pm.sliceMut[byte](pPhys, pLen)
+                    regRes = vfs.mountRegisterLexFs(core.getMountTablePhys(), pm, ps, sCore, oSlot, mGen, mFlags)
+                }
+                var ap: [48]byte = [0; 48]
+                ring.putU16LE(mut &ap, 0, cSlot)
+                ring.putU16LE(mut &ap, 2, u16(oSlot))
+                ring.putI32LE(mut &ap, 4, regRes)
+                sendToCore(core, txPeer, sCore, ring.msgWithPayload(ring.OP_MOUNT_ACK, core.coreId, byte(8), ap))
+            }
+        }
+        ring.OP_MOUNT_ACK {
+            let cSlot = int(ring.getU16LE(&msg.payload, 0))
+            let oSlot = int(ring.getU16LE(&msg.payload, 2))
+            let regRes = ring.getI32LE(&msg.payload, 4)
+            if cSlot < int(core.tcbCap) {
+                let bPhys = core.tcbPtrRo(cSlot)[0].proxyBouncePhys
+                if bPhys != 0 {
+                    core.pool.freeFrame(pm, bPhys)
+                    core.tcbPtr(cSlot)[0].proxyBouncePhys = u64(0)
+                }
+                let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(oSlot), 1)
+                let fs = mut &fss[0]
+                if regRes < 0 {
+                    if fs.isV4() { fs.freeChanState(mut &core.pool, pm) }
+                    fs.unpinShmPages(mut &core.pool, pm)
+                    fs.mounted = 0
+                    core.tcbPtr(cSlot)[0].regs.rax = 0 -% u64(-int(regRes))
+                } else {
+                    fs.lexfsId = byte(regRes)
+                    fs.mounted = 1; fs.starting = 0; fs.wasMounted = 1
+                    fs.shuttingDown = 0; fs.shutdownSent = 0; fs.inFlight = 0
+                    fs.serverTcbIdx = byte(cSlot); fs.serverGen = core.tcbPtr(cSlot)[0].generation
+                    fs.generation = fs.generation +% 1; fs.reqSeq = 0
+                    core.tcbPtr(cSlot)[0].regs.rax = (u64(fs.generation) << 16) | u64(oSlot + 1)
+                }
+                core.tcbPtr(cSlot)[0].cont = tcb.SyscallCont.None
+                core.enqueueReadySlot(u16(cSlot))
+            }
+        }
+        ring.OP_MOUNT_UNREG {
+            if core.coreId == 0 {
+                let mtPhys = core.getMountTablePhys()
+                if mtPhys != 0 { vfs.mountUnregisterLexFs(mtPhys, pm, msg.payload[0], msg.payload[1] != 0) }
+            }
+        }
+        ring.OP_LEXFS_PROC_EXIT {
+            let slot = int(msg.payload[0])
+            let pid = ring.getU32LE(&msg.payload, 4)
+            enqueueProcExitLocal(core, pm, slot, pid)
+        }
+        ring.OP_LEXFS_CANCEL {
+            let sCore = msg.payload[0]
+            let cSlot = ring.getU16LE(&msg.payload, 2)
+            let seq   = ring.getU32LE(&msg.payload, 4)
+            let pid   = ring.getU32LE(&msg.payload, 8)
+            for lxSlot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+                if lxSlot > 0 && core.extraLexFsSlots[lxSlot - 1] == 0 { continue }
+                let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(lxSlot), 1)
+                if fss[0].mounted == 0 || !fss[0].isV4() { continue }
+                let cs = pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)
+                for lw in 0..lexfs.LEXFS_CHAN_LOCK_WAITERS {
+                    if cs[0].lockWaiterTokens[lw] != 0 && cs[0].lockWaiters[lw].proxyCorePlus1 == sCore + 1 {
+                        let pMeta = cs[0].lockWaiterProxies[lw]
+                        if u32((pMeta >> 32) & 0xffff_ffff) == seq && u16((pMeta >> 16) & 0xffff) == cSlot {
+                            ackRemoteLexFs(core, sCore + 1, pMeta, ~u64(3), 0)
+                            lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].lockWaiters[lw])
+                            cs[0].lockWaiters[lw].used = false
+                            cs[0].lockWaiterProxies[lw] = 0
+                            cs[0].lockWaiterTokens[lw] = 0
+                        }
+                    }
+                }
+                enqueueProcExitLocal(core, pm, lxSlot, pid)
+            }
+        }
         ring.OP_REUSEPORT_REG {
             let act = msg.payload[0] != 0
             let oc  = msg.payload[1]
@@ -3632,7 +4117,7 @@ fn writeCloneTids(
     }
 }
 
-fn copyTemplateFields(core: mut &tcb.CoreLocal, dstIdx: int, srcIdx: int) {
+fn copyTemplateFields(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, dstIdx: int, srcIdx: int) {
     core.tcbPtr(dstIdx)[0].caps          = core.tcbPtrRo(srcIdx)[0].caps
     core.tcbPtr(dstIdx)[0].pgid          = core.tcbPtrRo(srcIdx)[0].pgid
     core.tcbPtr(dstIdx)[0].sid           = core.tcbPtrRo(srcIdx)[0].sid
@@ -3644,8 +4129,7 @@ fn copyTemplateFields(core: mut &tcb.CoreLocal, dstIdx: int, srcIdx: int) {
     core.tcbPtr(dstIdx)[0].brkCurrent    = core.tcbPtrRo(srcIdx)[0].brkCurrent
     core.tcbPtr(dstIdx)[0].umask         = core.tcbPtrRo(srcIdx)[0].umask
     core.tcbPtr(dstIdx)[0].memLimitPages = core.tcbPtrRo(srcIdx)[0].memLimitPages
-    core.tcbPtr(dstIdx)[0].cwdLen        = core.tcbPtrRo(srcIdx)[0].cwdLen
-    core.tcbPtr(dstIdx)[0].cwd           = core.tcbPtrRo(srcIdx)[0].cwd
+    core.cloneTcbCwd(pm, dstIdx, srcIdx)
     core.tcbPtr(dstIdx)[0].execPathLen   = core.tcbPtrRo(srcIdx)[0].execPathLen
     core.tcbPtr(dstIdx)[0].execPath      = core.tcbPtrRo(srcIdx)[0].execPath
 }
@@ -3703,8 +4187,10 @@ fn fillLocalThreadSlot(
         tcbs[0].pcid          = if hasPcid != 0 { byte((childIdx + 1) & 255) } else { byte(0) }
         tcbs[0].id            = tid
         tcbs[0].tgid          = parentTgid
-        tcbs[0].isThread      = true
-        tcbs[0].isDaemon      = false
+        tcbs[0].isThread         = true
+        tcbs[0].isDaemon         = false
+        tcbs[0].hasLexFsLocks    = byte(0)
+        tcbs[0].lexFsLockWaiting = byte(0)
         tcbs[0].fdOwnerIdx    = if leaderIdx >= 0 { byte(leaderIdx & 0xff) } else { byte(0xff) }
         tcbs[0].fdTableL0Phys = fdL0
         tcbs[0].leaderCore    = lCore
@@ -3733,7 +4219,7 @@ fn fillLocalThreadSlot(
         }
     }
     if templateIdx >= 0 {
-        copyTemplateFields(core, childIdx, templateIdx)
+        copyTemplateFields(core, pm, childIdx, templateIdx)
         let mup = core.tcbPtrRo(templateIdx)[0].memUsedPages
         core.tcbPtr(childIdx)[0].memUsedPages = mup
         if core.serviceCtxPhys != 0 { let _u23 = core.setServiceCtx(pm, childIdx, core.getServiceCtx(pm, templateIdx)) }
@@ -4022,13 +4508,15 @@ fn forkChildProcess(
         core.tcbPtr(childIdx)[0].fpuUsed       = byte(0)
         core.tcbPtr(childIdx)[0].pcidValid     = byte(0)
         core.tcbPtr(childIdx)[0].pcid          = if hasPcid != 0 { byte((childIdx + 1) & 255) } else { byte(0) }
-        copyTemplateFields(core, childIdx, idx)
+        copyTemplateFields(core, pm, childIdx, idx)
         core.tcbPtr(childIdx)[0].id            = childId
         core.tcbPtr(childIdx)[0].pgid          = if core.tcbPtrRo(idx)[0].pgid != 0 { core.tcbPtrRo(idx)[0].pgid } else { core.tcbPtrRo(idx)[0].id }
         core.tcbPtr(childIdx)[0].tgid          = childId
         core.tcbPtr(childIdx)[0].sid           = if core.tcbPtrRo(idx)[0].sid != 0 { core.tcbPtrRo(idx)[0].sid } else { core.tcbPtrRo(idx)[0].id }
-        core.tcbPtr(childIdx)[0].isThread      = false
-        core.tcbPtr(childIdx)[0].isDaemon      = false
+        core.tcbPtr(childIdx)[0].isThread         = false
+        core.tcbPtr(childIdx)[0].isDaemon         = false
+        core.tcbPtr(childIdx)[0].hasLexFsLocks    = byte(0)
+        core.tcbPtr(childIdx)[0].lexFsLockWaiting = byte(0)
         core.tcbPtr(childIdx)[0].fdOwnerIdx    = byte(0xff)
         core.tcbPtr(childIdx)[0].fdTableL0Phys = u64(0)
         core.tcbPtr(childIdx)[0].fdMetaL0Phys  = u64(0)
@@ -4238,7 +4726,7 @@ pub fn loadElfImageForExecve(
     let nlen = vfs.CoreVfs.normalizePath(rootStr.bytes(), &interpBuf[0..ilen], mut &normInterp)
     if nlen <= 0 { outErr = ~u64(1); return false }
     var resInterp: [64]byte = [byte(0); 64]
-    let rlen = core.vfs.resolvePath(pm, &normInterp[0..nlen], true, false, mut &resInterp)
+    let rlen = core.vfs.resolvePath(pm, core.pathScratchPhys, &normInterp[0..nlen], true, false, core.getMountTablePhys(), mut &resInterp)
     if rlen <= 0 { outErr = ~u64(1); return false }
     let iIdx = core.vfs.find(&resInterp[0..int(rlen)])
     if iIdx < 0 { outErr = ~u64(1); return false }
@@ -4252,6 +4740,25 @@ pub fn loadElfImageForExecve(
         ) {
             Ok(l)  { outLoaded = l; return true }
             Err(_) { outErr = ~u64(7); return false }
+        }
+    } else if core.vfs.nodes()[iIdx].isPaged {
+        let isz = int(core.vfs.nodes()[iIdx].size)
+        let ipages = (isz + 4095) / 4096
+        match core.pool.allocContiguousZeroed(pm, ipages) {
+            Some(tmpP) {
+                let interpImg = pm.sliceMut[byte](tmpP, isz)
+                let _r = core.vfs.readFile(pm, iIdx, 0, interpImg)
+                var ok = false
+                match elf.loadDynamicElfArgvEnvpCached(
+                    mut &core.pool, pm, core.kernelCr3, img, interpImg, argvBuf, argvLens, argc, envpBuf, envpLens, envc, seed, mut &core.execCachePhys
+                ) {
+                    Ok(l)  { outLoaded = l; ok = true }
+                    Err(_) { outErr = ~u64(7) }
+                }
+                for p in 0..ipages { core.pool.freeFrame(pm, tmpP + u64(p) * pmm.PAGE_SIZE) }
+                return ok
+            }
+            None { outErr = ~u64(11); return false }
         }
     } else {
         let interpImg = pm.sliceMut[byte](core.vfs.nodes()[iIdx].dataAddr, int(core.vfs.nodes()[iIdx].size))
@@ -4323,8 +4830,10 @@ pub fn finishExecveSwap(
         ts[0].fpuUsed       = byte(0)
         ts[0].pcidValid     = byte(0)
         ts[0].pcid          = pcidVal
-        ts[0].isThread      = false
-        ts[0].isDaemon      = false
+        ts[0].isThread         = false
+        ts[0].isDaemon         = false
+        ts[0].hasLexFsLocks    = byte(0)
+        ts[0].lexFsLockWaiting = byte(0)
         ts[0].fdOwnerIdx    = byte(0xff)
         ts[0].clearChildTid  = u64(0)
         ts[0].robustListHead = u64(0)
@@ -4419,7 +4928,7 @@ pub fn loadExecImageOrShebang(
         let nlen = vfs.CoreVfs.normalizePath(rootStr.bytes(), &img[iStart..iEnd], mut &normInterp)
         if nlen <= 0 { outErr = ~u64(1); return false }
         var resInterp: [64]byte = [byte(0); 64]
-        let rlen = core.vfs.resolvePath(pm, &normInterp[0..nlen], true, false, mut &resInterp)
+        let rlen = core.vfs.resolvePath(pm, core.pathScratchPhys, &normInterp[0..nlen], true, false, core.getMountTablePhys(), mut &resInterp)
         if rlen <= 0 { outErr = ~u64(1); return false }
         let iIdx = core.vfs.find(&resInterp[0..int(rlen)])
         if iIdx < 0 || core.vfs.nodes()[iIdx].isDir || core.vfs.nodes()[iIdx].size == 0 || core.vfs.nodes()[iIdx].dataAddr == 0 {
@@ -4431,6 +4940,18 @@ pub fn loadExecImageOrShebang(
         if core.vfs.nodes()[iIdx].isInitrd {
             let iImg = arch.bootModuleSlice(core.vfs.nodes()[iIdx].dataAddr, u64(core.vfs.nodes()[iIdx].size))
             ok = loadElfImageForExecve(core, pm, iImg, argvBuf, argvLens, argc, envpBuf, envpLens, envc, outLoaded, outErr)
+        } else if core.vfs.nodes()[iIdx].isPaged {
+            let isz = int(core.vfs.nodes()[iIdx].size)
+            let ipages = (isz + 4095) / 4096
+            match core.pool.allocContiguousZeroed(pm, ipages) {
+                Some(tmpP) {
+                    let iImg = pm.sliceMut[byte](tmpP, isz)
+                    let _r = core.vfs.readFile(pm, iIdx, 0, iImg)
+                    ok = loadElfImageForExecve(core, pm, iImg, argvBuf, argvLens, argc, envpBuf, envpLens, envc, outLoaded, outErr)
+                    for p in 0..ipages { core.pool.freeFrame(pm, tmpP + u64(p) * pmm.PAGE_SIZE) }
+                }
+                None { outErr = ~u64(11); return false }
+            }
         } else {
             let iImg = pm.sliceMut[byte](core.vfs.nodes()[iIdx].dataAddr, int(core.vfs.nodes()[iIdx].size))
             ok = loadElfImageForExecve(core, pm, iImg, argvBuf, argvLens, argc, envpBuf, envpLens, envc, outLoaded, outErr)
@@ -4492,6 +5013,18 @@ fn prepareExecveSync(
         else if core.vfs.nodes()[vIdx].isInitrd {
             let img = arch.bootModuleSlice(core.vfs.nodes()[vIdx].dataAddr, u64(core.vfs.nodes()[vIdx].size))
             loadOk = loadExecImageOrShebang(core, pm, img, pSlice, mut &sc[0].argvBuf, mut &sc[0].argvLens, mut &argc, &sc[0].envpBuf, &sc[0].envpLens, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
+        } else if core.vfs.nodes()[vIdx].isPaged {
+            let vsz = int(core.vfs.nodes()[vIdx].size)
+            let vpages = (vsz + 4095) / 4096
+            match core.pool.allocContiguousZeroed(pm, vpages) {
+                Some(tmpP) {
+                    let img = pm.sliceMut[byte](tmpP, vsz)
+                    let _r = core.vfs.readFile(pm, vIdx, 0, img)
+                    loadOk = loadExecImageOrShebang(core, pm, img, pSlice, mut &sc[0].argvBuf, mut &sc[0].argvLens, mut &argc, &sc[0].envpBuf, &sc[0].envpLens, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
+                    for p in 0..vpages { core.pool.freeFrame(pm, tmpP + u64(p) * pmm.PAGE_SIZE) }
+                }
+                None { loadErr = ~u64(11) }
+            }
         } else {
             let img = pm.sliceMut[byte](core.vfs.nodes()[vIdx].dataAddr, int(core.vfs.nodes()[vIdx].size))
             loadOk = loadExecImageOrShebang(core, pm, img, pSlice, mut &sc[0].argvBuf, mut &sc[0].argvLens, mut &argc, &sc[0].envpBuf, &sc[0].envpLens, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
@@ -4633,6 +5166,7 @@ fn cleanupSiblingThreads(
             let tPtr = arch.addrOf[tcb.Tcb](&core.tcbPtr(t)[0])
             if core.lastFpuTcbPtr == tPtr { core.lastFpuTcbPtr = 0 }
             freeDynFpuIfNeeded(core, pm, t)
+            core.freeTcbCwd(pm, t)
             releaseTaskNetBridge(core, pm, t)
             releaseTaskBlk3(core, pm, t)
             vfio.releaseAllForTcb(
@@ -5193,6 +5727,7 @@ pub fn exitThreadOnly(
     }
     exitRobustList(core, txPeer, pm, idx)
 
+    core.freeTcbCwd(pm, idx)
     releaseTaskNetBridge(core, pm, idx)
     releaseTaskBlk3(core, pm, idx)
     if core.coreId != 0 {
@@ -5275,6 +5810,10 @@ fn transferLeaderToThread(core: mut &tcb.CoreLocal, idx: int, sharedCr3: u64) {
         core.tcbPtr(owner)[0].parentIdx = byte(0xff)
         core.tcbPtr(idx)[0].isDaemon = core.tcbPtr(owner)[0].isDaemon
         core.tcbPtr(owner)[0].isDaemon = false
+        if core.tcbPtr(owner)[0].hasLexFsLocks != 0 {
+            core.tcbPtr(idx)[0].hasLexFsLocks = byte(1)
+            core.tcbPtr(owner)[0].hasLexFsLocks = byte(0)
+        }
         if core.tcbPtr(owner)[0].mmapNext > core.tcbPtr(idx)[0].mmapNext {
             core.tcbPtr(idx)[0].mmapNext = core.tcbPtr(owner)[0].mmapNext
         }

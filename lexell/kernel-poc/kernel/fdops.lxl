@@ -46,11 +46,11 @@ const F_GETFD: u64                 = 1
 const F_SETFD: u64                 = 2
 const F_GETFL: u64                 = 3
 const F_SETFL: u64                 = 4
-const F_GETLK: u64                 = 5
-const F_SETLK: u64                 = 6
-const F_SETLKW: u64                = 7
+pub const F_GETLK: u64                 = 5
+pub const F_SETLK: u64                 = 6
+pub const F_SETLKW: u64                = 7
 const F_DUPFD_CLOEXEC: u64         = 1030
-const F_UNLCK: u16                 = 2
+pub const F_UNLCK: u16                 = 2
 
 const DT_DIR: byte                 = 4
 const DT_REG: byte                 = 8
@@ -577,10 +577,11 @@ pub fn applyChroot(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, nlen: in
     if (nlen == 5 && uaccess.bytesEqStr(s, "/proc")) || (nlen > 5 && uaccess.bytesEqStr(&s[0..6], "/proc/")) ||
        (nlen == 4 && uaccess.bytesEqStr(s, "/dev"))  || (nlen > 4 && uaccess.bytesEqStr(&s[0..5], "/dev/")) { return i32(nlen) }
     let add = if nlen == 1 && s[0] == byte('/') { 0 } else { nlen }
-    if rlen + add > len(out) { return -36 }
+    if rlen + add >= len(out) { return -36 }
     var i = add - 1
     while i >= 0 { out[rlen + i] = out[i]; i -= 1 }
     for k in 0..rlen { out[k] = sctx.rootDir[k] }
+    out[rlen + add] = 0
     return i32(rlen + add)
 }
 
@@ -595,23 +596,31 @@ pub fn resolveUserPath(
     if userPathVa == 0 {
         return -14 // -EFAULT
     }
-    var rawBuf: [256]byte = [0; 256]
-    let rawLen = uaccess.copyCStringFromUser(pm, core.tcbPtr(idx)[0].regs.cr3, userPathVa, mut &rawBuf)
+    let rawBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
+    let rawLen = uaccess.copyCStringFromUser(pm, core.tcbPtr(idx)[0].regs.cr3, userPathVa, rawBuf)
     if rawLen < 0 {
         return -14 // -EFAULT
     }
     if rawLen == 0 {
         return -2 // -ENOENT
     }
+    if rawLen >= vfs.PATH_MAX {
+        return -36 // -ENAMETOOLONG
+    }
+    core.lastRawPathLen = u32(rawLen)
     let rawSlice = &rawBuf[0..rawLen]
     if rawSlice[0] == byte('/') {
-        let nlen = vfs.CoreVfs.normalizePath(&core.tcbPtr(idx)[0].cwd[0..1], rawSlice, out)
+        let rootStr: &str = "/"
+        let nlen = vfs.CoreVfs.normalizePath(rootStr.bytes(), rawSlice, out)
+        if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
         return applyChroot(core, pm, idx, nlen, out)
     }
 
     if (dirfdU64 & 0xffff_ffff) == 0xffff_ff9c {
-        let clen = int(core.tcbPtr(idx)[0].cwdLen)
-        let nlen = vfs.CoreVfs.normalizePath(&core.tcbPtr(idx)[0].cwd[0..clen], rawSlice, out)
+        let cwdBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(4) * 4096, 4096)
+        let clen = core.getTcbCwd(pm, idx, cwdBuf)
+        let nlen = vfs.CoreVfs.normalizePath(&cwdBuf[0..clen], rawSlice, out)
+        if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
         return applyChroot(core, pm, idx, nlen, out)
     }
     let dirFe = core.getFd(pm, idx, int(dirfdU64))
@@ -633,7 +642,7 @@ pub fn resolveUserPath(
             procfs.appendU64(mut &pBase, mut &pLen, u64(pid))
         }
         let nlen = vfs.CoreVfs.normalizePath(&pBase[0..pLen], rawSlice, out)
-        return if nlen < 0 { -36 } else { i32(nlen) }
+        return if nlen < 0 || nlen >= vfs.PATH_MAX { -36 } else { i32(nlen) }
     }
     if dirFe.kind == tcb.FD_SYS_DIR {
         var sBase: [24]byte = [0; 24]
@@ -643,7 +652,7 @@ pub fn resolveUserPath(
         let sb = sStr.bytes()
         for k in 0..len(sb) { sBase[k] = sb[k]; sLen += 1 }
         let nlen = vfs.CoreVfs.normalizePath(&sBase[0..sLen], rawSlice, out)
-        return if nlen < 0 { -36 } else { i32(nlen) }
+        return if nlen < 0 || nlen >= vfs.PATH_MAX { -36 } else { i32(nlen) }
     }
     if dirFe.kind != tcb.FD_VFS_DIR {
         return -20 // -ENOTDIR
@@ -651,16 +660,43 @@ pub fn resolveUserPath(
     let dirNode = int(dirFe.targetIdx)
     let dlen = int(core.vfs.nodes()[dirNode].pathLen)
     let nlen = vfs.CoreVfs.normalizePath(&core.vfs.nodes()[dirNode].path[0..dlen], rawSlice, out)
-    return if nlen < 0 { -36 } else { i32(nlen) }
+    return if nlen < 0 || nlen >= vfs.PATH_MAX { -36 } else { i32(nlen) }
 }
 
-pub fn isLexFsRoute(core: &tcb.CoreLocal, normPath: &[byte]): bool {
-    let active = core.lexfs.mounted != 0 || core.lexfs.starting != 0 || core.lexfs.wasMounted != 0 ||
-        (core.coreId != 0 && core.mod3Size > 0)
-    if !active {
+pub fn lookupLexFsMount(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    normPath: &[byte],
+    outMount: mut &vfs.MountEntry
+): bool {
+    let mtPhys = core.getMountTablePhys()
+    if mtPhys != 0 {
+        if vfs.mountLookupLongest(mtPhys, pm, normPath, outMount) && outMount.kind == vfs.MOUNT_LEXFS {
+            return true
+        }
         return false
     }
-    return lexfs.isMountPath(normPath)
+    let active = core.lexfs.mounted != 0 || core.lexfs.starting != 0 || core.lexfs.wasMounted != 0 ||
+        (core.coreId != 0 && core.mod3Size > 0)
+    if active && lexfs.isMountPath(normPath) {
+        outMount = vfs.emptyMountEntry()
+        outMount.active = vfs.MOUNT_ACTIVE
+        outMount.kind = vfs.MOUNT_LEXFS
+        outMount.ownerCore = 0
+        outMount.ownerSlot = 0
+        outMount.lexfsId = 0
+        outMount.pathLen = 4
+        let mnt: &str = "/mnt"
+        let mb = mnt.bytes()
+        for i in 0..4 { outMount.path[i] = mb[i] }
+        return true
+    }
+    return false
+}
+
+pub fn isLexFsRoute(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, normPath: &[byte]): bool {
+    var me = vfs.emptyMountEntry()
+    return lookupLexFsMount(core, pm, normPath, mut &me)
 }
 
 pub fn resolveUserPathEx(
@@ -672,19 +708,21 @@ pub fn resolveUserPathEx(
     followLast: bool,
     out: mut &[byte]
 ): i32 {
-    var rawNorm: [256]byte = [0; 256]
-    let nlen = resolveUserPath(core, pm, idx, dirfdU64, userPathVa, mut &rawNorm)
+    let rawNorm = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(3) * 4096, 4096)
+    let nlen = resolveUserPath(core, pm, idx, dirfdU64, userPathVa, rawNorm)
     if nlen < 0 {
         return nlen
     }
-    let stopAtMnt = core.lexfs.mounted != 0 || core.lexfs.starting != 0 || core.lexfs.wasMounted != 0
-    let rlen = core.vfs.resolvePath(pm, &rawNorm[0..int(nlen)], followLast, stopAtMnt, out)
+    let mtPhys = core.getMountTablePhys()
+    let stopAtMnt = mtPhys != 0 || core.lexfs.mounted != 0 || core.lexfs.starting != 0 || core.lexfs.wasMounted != 0
+    let rlen = core.vfs.resolvePath(pm, core.pathScratchPhys, &rawNorm[0..int(nlen)], followLast, stopAtMnt, mtPhys, out)
     if rlen > 0 {
         var expBuf: [64]byte = [byte(0); 64]
         let elen = procfs.expandSelfPath(core.tcbPtr(idx)[0].id, &out[0..int(rlen)], mut &expBuf, followLast)
         if elen > 0 {
-            if elen > len(out) { return -36 }
+            if elen >= len(out) { return -36 }
             for k in 0..elen { out[k] = expBuf[k] }
+            out[elen] = 0
             return i32(elen)
         }
     }
@@ -1007,8 +1045,8 @@ fn fillStatForPath(
     followLast: bool,
     st: mut &[byte]
 ): i32 {
-    var normBuf: [256]byte = [0; 256]
-    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, normBuf)
     if nlen < 0 {
         return nlen
     }
@@ -1112,9 +1150,9 @@ pub fn sysOpen(
     flags: u64,
     mode: u64
 ): u64 {
-    var normBuf: [64]byte = [byte(0); 64]
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
     let followLast = (flags & O_NOFOLLOW) == 0
-    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, mut &normBuf)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
@@ -1388,8 +1426,8 @@ pub fn sysUtimensat(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dir
         }
         return 0
     }
-    var normBuf: [128]byte = [0; 128]
-    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, (flags & AT_SYMLINK_NOFOLLOW) == 0, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, (flags & AT_SYMLINK_NOFOLLOW) == 0, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
@@ -1702,13 +1740,10 @@ pub fn sysGetcwd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, bufVa:
     if bufVa == 0 {
         return ~u64(13) // -EFAULT
     }
-    let clen = int(core.tcbPtr(idx)[0].cwdLen)
+    let cbuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let clen = core.getTcbCwd(pm, idx, cbuf)
     if size < u64(clen + 1) {
         return ~u64(33) // -ERANGE (-34)
-    }
-    var cbuf: [65]byte = [0; 65]
-    for i in 0..clen {
-        cbuf[i] = core.tcbPtr(idx)[0].cwd[i]
     }
     cbuf[clen] = 0
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, bufVa, &cbuf[0..(clen + 1)]) {
@@ -1729,61 +1764,47 @@ pub fn sysFchdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u6
             return ~u64(19) // -ENOTDIR
         }
         let plen = int(core.vfs.nodes()[nodeIdx].pathLen)
-        core.tcbPtr(idx)[0].cwdLen = u16(plen)
-        core.tcbPtr(idx)[0].cwd    = [byte(0); 64]
-        for i in 0..plen {
-            core.tcbPtr(idx)[0].cwd[i] = core.vfs.nodes()[nodeIdx].path[i]
-        }
+        let cbuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys, 4096)
+        for k in 0..plen { cbuf[k] = core.vfs.nodes()[nodeIdx].path[k] }
+        let _ok = core.setTcbCwd(pm, idx, &cbuf[0..plen])
         return 0
     }
     if fe.kind == tcb.FD_PROC_DIR {
+        var pBuf: [32]byte = [0; 32]
         var pLen = 0
-        core.tcbPtr(idx)[0].cwd = [byte(0); 64]
         let pStr: &str = "/proc"
         let ps = pStr.bytes()
-        for k in 0..len(ps) { core.tcbPtr(idx)[0].cwd[k] = ps[k]; pLen += 1 }
+        for k in 0..len(ps) { pBuf[k] = ps[k]; pLen += 1 }
         if fe.targetIdx > 0 {
-            core.tcbPtr(idx)[0].cwd[pLen] = byte('/'); pLen += 1
-            var pidBuf: [16]byte = [0; 16]
-            var n = 0
-            procfs.appendU64(mut &pidBuf, mut &n, u64(fe.targetIdx))
-            for k in 0..n { core.tcbPtr(idx)[0].cwd[pLen + k] = pidBuf[k] }
-            pLen += n
+            pBuf[pLen] = byte('/'); pLen += 1
+            procfs.appendU64(mut &pBuf, mut &pLen, u64(fe.targetIdx))
         }
-        core.tcbPtr(idx)[0].cwdLen = u16(pLen)
+        let _ok = core.setTcbCwd(pm, idx, &pBuf[0..pLen])
         return 0
     }
     if fe.kind == tcb.FD_SYS_DIR {
-        var sLen = 0
-        core.tcbPtr(idx)[0].cwd = [byte(0); 64]
         let sStr: &str = if fe.targetIdx == procfs.SYS_DIR_SYS { "/sys" } else if fe.targetIdx == procfs.SYS_DIR_FS { "/sys/fs" } else { "/sys/fs/cgroup" }
-        let sb = sStr.bytes()
-        for k in 0..len(sb) { core.tcbPtr(idx)[0].cwd[k] = sb[k]; sLen += 1 }
-        core.tcbPtr(idx)[0].cwdLen = u16(sLen)
+        let _ok = core.setTcbCwd(pm, idx, sStr.bytes())
         return 0
     }
     return ~u64(19) // -ENOTDIR
 }
 
 pub fn sysChdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa: u64): u64 {
-    var normBuf: [64]byte = [byte(0); 64]
-    let nlen = resolveUserPathEx(core, pm, idx, ~u64(99), pathVa, true, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, ~u64(99), pathVa, true, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
     let normSlice = &normBuf[0..int(nlen)]
     let pmRes = procfs.lookupPath(core, idx, normSlice)
     if pmRes.kind == procfs.PROC_MATCH_ROOT || pmRes.kind == procfs.PROC_MATCH_PID_DIR {
-        core.tcbPtr(idx)[0].cwdLen = u16(nlen)
-        for i in 0..int(nlen) { core.tcbPtr(idx)[0].cwd[i] = normBuf[i] }
-        return 0
+        return if core.setTcbCwd(pm, idx, normSlice) { 0 } else { ~u64(11) }
     }
     if pmRes.kind != procfs.PROC_MATCH_NONE { return ~u64(19) }
     let smRes = procfs.lookupSysPath(normSlice)
     if smRes.kind == procfs.SYS_MATCH_DIR {
-        core.tcbPtr(idx)[0].cwdLen = u16(nlen)
-        for i in 0..int(nlen) { core.tcbPtr(idx)[0].cwd[i] = normBuf[i] }
-        return 0
+        return if core.setTcbCwd(pm, idx, normSlice) { 0 } else { ~u64(11) }
     }
     if smRes.kind != procfs.SYS_MATCH_NONE { return ~u64(19) }
     let nodeIdx = core.vfs.find(normSlice)
@@ -1793,16 +1814,12 @@ pub fn sysChdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa:
     if !core.vfs.nodes()[nodeIdx].isDir {
         return ~u64(19) // -ENOTDIR
     }
-    core.tcbPtr(idx)[0].cwdLen = u16(nlen)
-    for i in 0..int(nlen) {
-        core.tcbPtr(idx)[0].cwd[i] = normBuf[i]
-    }
-    return 0
+    return if core.setTcbCwd(pm, idx, normSlice) { 0 } else { ~u64(11) }
 }
 
 pub fn sysMkdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, mode: u64): u64 {
-    var normBuf: [128]byte = [0; 128]
-    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, false, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, false, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
@@ -1815,8 +1832,8 @@ pub fn sysMkdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU6
 }
 
 pub fn sysChmod(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, mode: u64): u64 {
-    var normBuf: [64]byte = [byte(0); 64]
-    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, true, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, true, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
@@ -1844,8 +1861,8 @@ pub fn sysTruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, path
     if (length >> 63) != 0 || length > u64(vfs.TMPFS_MAX_BYTES) {
         return ~u64(21) // -EINVAL
     }
-    var normBuf: [64]byte = [byte(0); 64]
-    let nlen = resolveUserPathEx(core, pm, idx, ~u64(99), pathVa, true, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, ~u64(99), pathVa, true, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
@@ -1898,19 +1915,19 @@ pub fn sysRename(
     newPathVa: u64,
     flags: u64
 ): u64 {
-    var oldBuf: [64]byte = [byte(0); 64]
-    let oldLen = resolveUserPathEx(core, pm, idx, oldDirfd, oldPathVa, false, mut &oldBuf)
+    let oldBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let oldLen = resolveUserPathEx(core, pm, idx, oldDirfd, oldPathVa, false, oldBuf)
     if oldLen < 0 {
         return 0 -% u64(-oldLen)
     }
-    var newBuf: [64]byte = [byte(0); 64]
-    let newLen = resolveUserPathEx(core, pm, idx, newDirfd, newPathVa, false, mut &newBuf)
+    let newBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+    let newLen = resolveUserPathEx(core, pm, idx, newDirfd, newPathVa, false, newBuf)
     if newLen < 0 {
         return 0 -% u64(-newLen)
     }
     let oldSlice = &oldBuf[0..int(oldLen)]
     let newSlice = &newBuf[0..int(newLen)]
-    if isLexFsRoute(core, oldSlice) || isLexFsRoute(core, newSlice) {
+    if isLexFsRoute(core, pm, oldSlice) || isLexFsRoute(core, pm, newSlice) {
         return ~u64(17) // -EXDEV
     }
     if (flags & 1) != 0 && core.vfs.find(newSlice) >= 0 {
@@ -1939,8 +1956,8 @@ pub fn sysReadlink(
     if bufSiz == 0 {
         return ~u64(21) // -EINVAL
     }
-    var normBuf: [128]byte = [0; 128]
-    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, false, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, false, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
@@ -1983,8 +2000,8 @@ pub fn sysReadlink(
         }
         let tlen = int(core.vfs.nodes()[nodeIdx].size)
         let copyLen = if bufSiz < u64(tlen) { int(bufSiz) } else { tlen }
-        var tgtBuf: [128]byte = [0; 128]
-        let step = if copyLen > 128 { 128 } else { copyLen }
+        let tgtBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+        let step = if copyLen > 4096 { 4096 } else { copyLen }
         let got = int(core.vfs.readFile(pm, nodeIdx, 0, mut &tgtBuf[0..step]))
         return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, bufVa, &tgtBuf[0..got]) {
             u64(got)
@@ -2154,8 +2171,8 @@ pub fn sysIoctl(
 }
 
 pub fn sysUnlink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, flags: u64): u64 {
-    var normBuf: [128]byte = [0; 128]
-    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, false, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, false, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
@@ -2171,8 +2188,8 @@ pub fn sysUnlink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
 }
 
 pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, flags: u64): u64 {
-    var normBuf: [128]byte = [0; 128]
-    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, (flags & AT_SYMLINK_NOFOLLOW) == 0, mut &normBuf)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, (flags & AT_SYMLINK_NOFOLLOW) == 0, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
@@ -2760,7 +2777,43 @@ pub fn vfsReadToUser(
                 }
                 outNewOff = startOff + u32(want)
                 return want
-            } else if !core.vfs.nodes()[nodeIdx].isSymlink && core.vfs.nodes()[nodeIdx].dataAddr != 0 {
+            } else if !core.vfs.nodes()[nodeIdx].isSymlink && core.vfs.nodes()[nodeIdx].isPaged {
+                var done: u64 = 0
+                var off = startOff
+                let zbuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(7) * 4096, 4096)
+                for k in 0..512 { zbuf[k] = byte(0) }
+                while done < want {
+                    let pIdx = int(off >> 12)
+                    let pOff = int(off & u32(0xfff))
+                    let rem  = want - done
+                    let availP = u64(4096 - pOff)
+                    let step = if rem < availP { int(rem) } else { int(availP) }
+                    let framePhys = core.vfs.getPagedFrame(pm, nodeIdx, pIdx)
+                    if framePhys == 0 {
+                        var zDone = 0
+                        while zDone < step {
+                            let zStep = if (step - zDone) > 512 { 512 } else { step - zDone }
+                            if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done + u64(zDone), &zbuf[0..zStep]) {
+                                outNewOff = off + u32(zDone)
+                                if done + u64(zDone) > 0 { return done + u64(zDone) }
+                                return ~u64(13) // -EFAULT
+                            }
+                            zDone += zStep
+                        }
+                    } else {
+                        let page = pm.sliceMut[byte](framePhys, 4096)
+                        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done, &page[pOff..(pOff + step)]) {
+                            outNewOff = off
+                            if done > 0 { return done }
+                            return ~u64(13) // -EFAULT
+                        }
+                    }
+                    off  += u32(step)
+                    done += u64(step)
+                }
+                outNewOff = off
+                return done
+            } else if !core.vfs.nodes()[nodeIdx].isSymlink && !core.vfs.nodes()[nodeIdx].isPaged && core.vfs.nodes()[nodeIdx].dataAddr != 0 {
                 let src = pm.sliceMut[byte](core.vfs.nodes()[nodeIdx].dataAddr + u64(startOff), int(want))
                 if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, src) {
                     outNewOff = startOff
@@ -2771,12 +2824,12 @@ pub fn vfsReadToUser(
             }
         }
     }
-    var kbuf: [512]byte = [0; 512]
+    let kbuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(7) * 4096, 4096)
     var done: u64 = 0
     var off = startOff
     while done < count {
         let rem  = count - done
-        let step = if rem > 512 { 512 } else { int(rem) }
+        let step = if rem > 4096 { 4096 } else { int(rem) }
         let got = core.vfs.readFile(pm, nodeIdx, off, mut &kbuf[0..step])
         if got == 0 {
             break
@@ -2806,12 +2859,100 @@ pub fn vfsWriteFromUser(
     count: u64,
     outNewOff: mut &u32
 ): u64 {
-    var kbuf: [512]byte = [0; 512]
+    if nodeIdx < 0 || nodeIdx >= vfs.VFS_MAX_NODES || !core.vfs.nodes()[nodeIdx].used {
+        outNewOff = startOff
+        return ~u64(8) // -EBADF
+    }
+    if core.vfs.nodes()[nodeIdx].isDir {
+        outNewOff = startOff
+        return ~u64(20) // -EISDIR
+    }
+    if core.vfs.nodes()[nodeIdx].isInitrd {
+        outNewOff = startOff
+        return ~u64(29) // -EROFS
+    }
+    if count == 0 {
+        outNewOff = startOff
+        return 0
+    }
+    let endPos = u64(startOff) + count
+    if endPos > u64(vfs.TMPFS_MAX_BYTES) {
+        outNewOff = startOff
+        return ~u64(27) // -ENOSPC
+    }
+    let curSlot = core.activeSlot()
+    if curSlot >= 0 {
+        let mmIdx = core.fdOwner(curSlot)
+        let mLim = core.tcbPtrRo(mmIdx)[0].memLimitPages
+        if mLim > 0 {
+            let endPages = (endPos + 4095) / 4096
+            let oldPages = u64(core.vfs.nodes()[nodeIdx].capBytes) / 4096
+            if endPages > oldPages {
+                let need = endPages - oldPages
+                if u64(core.tcbPtrRo(mmIdx)[0].memUsedPages) + need > u64(mLim) {
+                    outNewOff = startOff
+                    return ~u64(27) // -ENOSPC
+                }
+            }
+        }
+    }
+    if core.vfs.nodes()[nodeIdx].isPaged || endPos > u64(vfs.TMPFS_CONTIG_LIMIT) {
+        if !core.vfs.nodes()[nodeIdx].isPaged {
+            let up = core.vfs.upgradeToPaged(mut &core.pool, pm, nodeIdx)
+            if up < 0 {
+                outNewOff = startOff
+                return 0 -% u64(-up)
+            }
+        }
+        var done: u64 = 0
+        var writeOff = startOff
+        while done < count {
+            let pIdx = int(writeOff >> 12)
+            let pOff = int(writeOff & u32(0xfff))
+            let rem  = count - done
+            let availP = u64(4096 - pOff)
+            let step = if rem < availP { int(rem) } else { int(availP) }
+            let framePhys = core.vfs.getOrAllocPagedFrame(mut &core.pool, pm, nodeIdx, pIdx)
+            if framePhys == 0 {
+                outNewOff = writeOff
+                if done > 0 {
+                    if writeOff > core.vfs.nodes()[nodeIdx].size { core.vfs.nodes()[nodeIdx].size = writeOff }
+                    let capAligned = (writeOff + u32(4095)) & ~u32(4095)
+                    if capAligned > core.vfs.nodes()[nodeIdx].capBytes { core.vfs.nodes()[nodeIdx].capBytes = capAligned }
+                    return done
+                }
+                return ~u64(27) // -ENOSPC
+            }
+            let dstPage = pm.sliceMut[byte](framePhys, 4096)
+            if !uaccess.copyFromUser(pm, cr3, userVa + done, mut &dstPage[pOff..(pOff + step)]) {
+                outNewOff = writeOff
+                if done > 0 {
+                    if writeOff > core.vfs.nodes()[nodeIdx].size { core.vfs.nodes()[nodeIdx].size = writeOff }
+                    return done
+                }
+                return ~u64(13) // -EFAULT
+            }
+            writeOff += u32(step)
+            done     += u64(step)
+        }
+        if writeOff > core.vfs.nodes()[nodeIdx].size {
+            core.vfs.nodes()[nodeIdx].size = writeOff
+        }
+        let capAligned = (writeOff + u32(4095)) & ~u32(4095)
+        if capAligned > core.vfs.nodes()[nodeIdx].capBytes {
+            core.vfs.nodes()[nodeIdx].capBytes = capAligned
+        }
+        if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
+        if core.vfsRoCachePhys != 0 { elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys) }
+        outNewOff = writeOff
+        return done
+    }
+    let kbuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(7) * 4096, 4096)
     var done: u64 = 0
     var writeOff = startOff
     while done < count {
         let rem  = count - done
-        let step = if rem > 512 { 512 } else { int(rem) }
+        let step = if rem > 4096 { 4096 } else { int(rem) }
         if !uaccess.copyFromUser(pm, cr3, userVa + done, mut &kbuf[0..step]) {
             outNewOff = writeOff
             if done > 0 { return done }
@@ -2989,13 +3130,13 @@ pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOr
         let k = fe.kind
         isExt4 = (k == tcb.FD_LEXFS_FILE || k == tcb.FD_LEXFS_DIR)
     } else {
-        var normBuf: [128]byte = [0; 128]
-        let nlen = resolveUserPathEx(core, pm, idx, ~u64(99), pathOrFd, true, mut &normBuf)
+        let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+        let nlen = resolveUserPathEx(core, pm, idx, ~u64(99), pathOrFd, true, normBuf)
         if nlen < 0 {
             return 0 -% u64(-nlen)
         }
         let normSlice = &normBuf[0..int(nlen)]
-        if isLexFsRoute(core, normSlice) {
+        if isLexFsRoute(core, pm, normSlice) {
             isExt4 = true
         } else if isDevPath(normSlice) == tcb.FD_NONE && core.vfs.find(normSlice) < 0 {
             return ~u64(1) // -ENOENT

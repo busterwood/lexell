@@ -223,6 +223,7 @@ pub type SyscallCont = value closed {
     WaitVfioProxy { userArgVa: u64; subOp: u16; handleOrBdf: u64; auxPhys: u64 }
     WaitSignalProxy
     WaitRemoteExit { exitCode: u64; termSig: u64 }
+    WaitMountReg
 }
 
 pub type EpollWatchNode = value record {
@@ -391,7 +392,7 @@ pub type Tcb = extern value record {
     pub umask: u32
     pub fds: [32]FdEntry
     pub cwdLen: u16
-    pub cwd: [64]byte
+    pub cwd: [56]byte
     pub execPathLen: u16
     pub execPath: [64]byte
     pub sid: u16
@@ -449,11 +450,14 @@ pub type Tcb = extern value record {
     pub faultTrapNo: u32
     pub faultSig: byte
     pub membarrierReg: byte
-    pub padFault: [6]byte
+    pub hasLexFsLocks: byte
+    pub lexFsLockWaiting: byte
+    pub padFault: [4]byte
     pub protNoneStart: [2]u64
     pub protNoneEnd: [2]u64
     pub robustListHead: u64
     pub robustListLen: u64
+    pub cwdPagePhys: u64
 }
 
 pub const SVC_ISO_PROC: u16   = 1
@@ -723,6 +727,11 @@ pub type CoreLocal = extern value record {
     pub futexSeq: u32
     pub padFutexSeq: u32
     pub futexWaiterSeqs: [256]u32
+    pub mountTablePhys: u64
+    pub pathScratchPhys: u64
+    pub lastRawPathLen: u32
+    pub padMount: u32
+    pub extraLexFsSlots: [7]u64
 }
 
 pub fn (c: mut &CoreLocal) tcbs(): mut &[Tcb] {
@@ -1723,4 +1732,137 @@ pub fn (c: mut &CoreLocal) cloneExtraFds(pm: arch.PhysMapper, dstIdx: int, srcId
         dstExtra[i] = srcExtra[i]
     }
     return true
+}
+
+pub fn (c: mut &CoreLocal) pathScratch(slot: int): mut &[byte] {
+    return arch.virtSliceMut[byte](c.hhdmBase + c.pathScratchPhys + u64(slot) * pmm.PAGE_SIZE, 4096)
+}
+
+pub fn (c: mut &CoreLocal) getMountTablePhys(): u64 {
+    if c.mountTablePhys != 0 { return c.mountTablePhys }
+    if c.coreId != 0 && c.dynArenaBase != 0 {
+        let bsp = arch.virtSliceMut[CoreLocal](c.dynArenaBase, 1)
+        let p = arch.loadAcquireU64(&bsp[0].mountTablePhys)
+        if p != 0 { c.mountTablePhys = p }
+        return p
+    }
+    return 0
+}
+
+pub fn (c: &CoreLocal) lexfsSlotVa(slot: int): u64 {
+    if slot <= 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS || c.extraLexFsSlots[slot - 1] == 0 {
+        return arch.addrOf[lexfs.CoreLexFs](&c.lexfs)
+    }
+    return c.hhdmBase + c.extraLexFsSlots[slot - 1]
+}
+
+pub fn (c: mut &CoreLocal) lexfsPtr(slot: int): mut &lexfs.CoreLexFs {
+    if slot <= 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS || c.extraLexFsSlots[slot - 1] == 0 {
+        return mut &c.lexfs
+    }
+    return mut &arch.virtSliceMut[lexfs.CoreLexFs](c.hhdmBase + c.extraLexFsSlots[slot - 1], 1)[0]
+}
+
+pub fn (c: &CoreLocal) lexfsPtrRo(slot: int): &lexfs.CoreLexFs {
+    if slot <= 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS || c.extraLexFsSlots[slot - 1] == 0 {
+        return &c.lexfs
+    }
+    return &arch.virtSliceMut[lexfs.CoreLexFs](c.hhdmBase + c.extraLexFsSlots[slot - 1], 1)[0]
+}
+
+pub fn (c: mut &CoreLocal) ensureLexFsSlot(pm: arch.PhysMapper, slot: int): bool {
+    if slot == 0 { return true }
+    if slot < 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS { return false }
+    if c.extraLexFsSlots[slot - 1] != 0 { return true }
+    match c.pool.allocOrderZeroed(pm, 1) {
+        Some(p) {
+            c.extraLexFsSlots[slot - 1] = p
+            return true
+        }
+        None { return false }
+    }
+}
+
+pub fn (c: mut &CoreLocal) freeExtraLexFsSlot(pm: arch.PhysMapper, slot: int) {
+    if slot <= 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS { return }
+    let p = c.extraLexFsSlots[slot - 1]
+    if p != 0 {
+        c.pool.freeOrder(pm, p, 1)
+        c.extraLexFsSlots[slot - 1] = 0
+    }
+}
+
+pub fn (c: &CoreLocal) getTcbCwd(pm: arch.PhysMapper, idx: int, out: mut &[byte]): int {
+    let clen = int(c.tcbPtrRo(idx)[0].cwdLen)
+    let page = c.tcbPtrRo(idx)[0].cwdPagePhys
+    let n = if clen > len(out) { len(out) } else { clen }
+    if n <= 0 {
+        if len(out) > 0 { out[0] = byte('/') }
+        return 1
+    }
+    if page != 0 {
+        let src = pm.sliceMut[byte](page, 4096)
+        for i in 0..n { out[i] = src[i] }
+        return n
+    }
+    let take = if n > 56 { 56 } else { n }
+    for i in 0..take { out[i] = c.tcbPtrRo(idx)[0].cwd[i] }
+    return take
+}
+
+pub fn (c: mut &CoreLocal) freeTcbCwd(pm: arch.PhysMapper, idx: int) {
+    let p = c.tcbPtrRo(idx)[0].cwdPagePhys
+    if p != 0 {
+        c.pool.freeFrame(pm, p)
+        c.tcbPtr(idx)[0].cwdPagePhys = u64(0)
+    }
+}
+
+pub fn (c: mut &CoreLocal) setTcbCwd(pm: arch.PhysMapper, idx: int, src: &[byte]): bool {
+    let n = len(src)
+    if n <= 0 || n >= 4096 { return false }
+    if n <= 56 {
+        c.freeTcbCwd(pm, idx)
+        c.tcbPtr(idx)[0].cwd = [byte(0); 56]
+        for i in 0..n { c.tcbPtr(idx)[0].cwd[i] = src[i] }
+        c.tcbPtr(idx)[0].cwdLen = u16(n)
+        return true
+    }
+    var p = c.tcbPtrRo(idx)[0].cwdPagePhys
+    if p == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(np) {
+                p = np
+                c.tcbPtr(idx)[0].cwdPagePhys = np
+            }
+            None { return false }
+        }
+    }
+    let dst = pm.sliceMut[byte](p, 4096)
+    for i in 0..n { dst[i] = src[i] }
+    dst[n] = byte(0)
+    c.tcbPtr(idx)[0].cwdLen = u16(n)
+    return true
+}
+
+pub fn (c: mut &CoreLocal) cloneTcbCwd(pm: arch.PhysMapper, dstIdx: int, srcIdx: int) {
+    c.tcbPtr(dstIdx)[0].cwdLen = c.tcbPtrRo(srcIdx)[0].cwdLen
+    c.tcbPtr(dstIdx)[0].cwd    = c.tcbPtrRo(srcIdx)[0].cwd
+    c.tcbPtr(dstIdx)[0].cwdPagePhys = u64(0)
+    let srcPage = c.tcbPtrRo(srcIdx)[0].cwdPagePhys
+    if srcPage != 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(np) {
+                let s = pm.sliceMut[byte](srcPage, 4096)
+                let d = pm.sliceMut[byte](np, 4096)
+                for i in 0..4096 { d[i] = s[i] }
+                c.tcbPtr(dstIdx)[0].cwdPagePhys = np
+            }
+            None {
+                c.tcbPtr(dstIdx)[0].cwdLen = u16(1)
+                c.tcbPtr(dstIdx)[0].cwd = [byte(0); 56]
+                c.tcbPtr(dstIdx)[0].cwd[0] = byte('/')
+            }
+        }
+    }
 }

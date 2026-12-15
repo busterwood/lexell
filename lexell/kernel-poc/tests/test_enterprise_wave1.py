@@ -2363,10 +2363,1353 @@ def test_gate62(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+GATE63A_INIT_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int read_live_pages(long *out_pages) {
+    int fd = open("/proc/lexkernel", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "live_pages=");
+    if (!p) return -1;
+    *out_pages = strtol(p + 11, NULL, 10);
+    return 0;
+}
+
+static int mountinfo_has(const char *needle) {
+    int fd = open("/proc/self/mountinfo", O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+static int wait_for_mount(const char *needle, int max_ms) {
+    for (int i = 0; i < max_ms; i += 10) {
+        if (mountinfo_has(needle)) return 0;
+        usleep(10000);
+    }
+    return -1;
+}
+
+static int run_worker(void) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        char *const argv[] = { "/bin/gate63a_worker", NULL };
+        char *const envp[] = { "PATH=/bin:/usr/bin", "HOME=/tmp", NULL };
+        execve("/bin/gate63a_worker", argv, envp);
+        _exit(127);
+    }
+    int wst = 0;
+    if (waitpid(pid, &wst, 0) != pid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate63a_init] worker failed wst=0x%x\n", wst);
+        return -1;
+    }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (wait_for_mount(" /mnt ", 5000) != 0) {
+        fprintf(stderr, "[gate63a_init] /mnt never appeared in mountinfo\n");
+        return 1;
+    }
+
+    pid_t vdb_pid = fork();
+    if (vdb_pid < 0) return 1;
+    if (vdb_pid == 0) {
+        char *const argv[] = { "/bin/lexfsd", "--mount", "/var/data", "/dev/vdb", NULL };
+        char *const envp[] = { "PATH=/bin:/usr/bin", NULL };
+        execve("/bin/lexfsd", argv, envp);
+        _exit(127);
+    }
+    if (wait_for_mount(" /var/data ", 5000) != 0) {
+        fprintf(stderr, "[gate63a_init] /var/data never appeared in mountinfo\n");
+        kill(vdb_pid, SIGTERM);
+        waitpid(vdb_pid, NULL, 0);
+        return 1;
+    }
+
+    long live_before = 0, live_run1 = 0, live_run2 = 0;
+    if (read_live_pages(&live_before) != 0) return 1;
+    printf("[gate63a_init @ core 0] live_before=%ld\n", live_before);
+
+    if (run_worker() != 0) { kill(vdb_pid, SIGTERM); waitpid(vdb_pid, NULL, 0); return 1; }
+    if (read_live_pages(&live_run1) != 0) { kill(vdb_pid, SIGTERM); waitpid(vdb_pid, NULL, 0); return 1; }
+
+    if (run_worker() != 0) { kill(vdb_pid, SIGTERM); waitpid(vdb_pid, NULL, 0); return 1; }
+    if (read_live_pages(&live_run2) != 0) { kill(vdb_pid, SIGTERM); waitpid(vdb_pid, NULL, 0); return 1; }
+
+    long delta = live_run2 - live_run1;
+    printf("[gate63a_init @ core 0] live_run1=%ld live_run2=%ld (delta=%ld)\n",
+           live_run1, live_run2, delta);
+    if (delta != 0) return 1;
+
+    kill(vdb_pid, SIGTERM);
+    int wst = 0;
+    if (waitpid(vdb_pid, &wst, 0) != vdb_pid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate63a_init] /var/data lexfsd exited wst=0x%x\n", wst);
+        return 1;
+    }
+    printf("GATE63A_VFS_PATH_TMPFS_PASS\n");
+    return 0;
+}
+"""
+
+GATE63A_WORKER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define SYS_LEXELL_FS_MOUNT 465
+
+/* Compact standalone FIPS 180-4 SHA-256 */
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t  data[64];
+    size_t   datalen;
+} Sha256;
+
+static const uint32_t K256[64] = {
+    0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+    0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+    0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+    0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+    0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+    0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+    0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+    0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
+};
+
+static inline uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_transform(Sha256 *ctx, const uint8_t data[64]) {
+    uint32_t m[64];
+    for (int i = 0, j = 0; i < 16; i++, j += 4)
+        m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j+1] << 16) | ((uint32_t)data[j+2] << 8) | data[j+3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rotr32(m[i-15], 7) ^ rotr32(m[i-15], 18) ^ (m[i-15] >> 3);
+        uint32_t s1 = rotr32(m[i-2], 17) ^ rotr32(m[i-2], 19) ^ (m[i-2] >> 10);
+        m[i] = m[i-16] + s0 + m[i-7] + s1;
+    }
+    uint32_t a=ctx->state[0], b=ctx->state[1], c=ctx->state[2], d=ctx->state[3];
+    uint32_t e=ctx->state[4], f=ctx->state[5], g=ctx->state[6], h=ctx->state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + K256[i] + m[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0]+=a; ctx->state[1]+=b; ctx->state[2]+=c; ctx->state[3]+=d;
+    ctx->state[4]+=e; ctx->state[5]+=f; ctx->state[6]+=g; ctx->state[7]+=h;
+}
+
+static void sha256_init(Sha256 *ctx) {
+    ctx->datalen = 0; ctx->bitlen = 0;
+    ctx->state[0]=0x6a09e667U; ctx->state[1]=0xbb67ae85U; ctx->state[2]=0x3c6ef372U; ctx->state[3]=0xa54ff53aU;
+    ctx->state[4]=0x510e527fU; ctx->state[5]=0x9b05688cU; ctx->state[6]=0x1f83d9abU; ctx->state[7]=0x5be0cd19U;
+}
+
+static void sha256_update(Sha256 *ctx, const uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        ctx->data[ctx->datalen++] = buf[i];
+        if (ctx->datalen == 64) {
+            sha256_transform(ctx, ctx->data);
+            ctx->bitlen += 512;
+            ctx->datalen = 0;
+        }
+    }
+}
+
+static void sha256_final(Sha256 *ctx, uint8_t hash[32]) {
+    size_t i = ctx->datalen;
+    if (ctx->datalen < 56) {
+        ctx->data[i++] = 0x80;
+        while (i < 56) ctx->data[i++] = 0;
+    } else {
+        ctx->data[i++] = 0x80;
+        while (i < 64) ctx->data[i++] = 0;
+        sha256_transform(ctx, ctx->data);
+        memset(ctx->data, 0, 56);
+    }
+    ctx->bitlen += (uint64_t)ctx->datalen * 8ULL;
+    for (int k = 0; k < 8; k++) ctx->data[63 - k] = (uint8_t)(ctx->bitlen >> (k * 8));
+    sha256_transform(ctx, ctx->data);
+    for (int k = 0; k < 8; k++) {
+        hash[k*4+0] = (uint8_t)(ctx->state[k] >> 24);
+        hash[k*4+1] = (uint8_t)(ctx->state[k] >> 16);
+        hash[k*4+2] = (uint8_t)(ctx->state[k] >> 8);
+        hash[k*4+3] = (uint8_t)(ctx->state[k]);
+    }
+}
+
+static int read_mountinfo(char *buf, size_t cap) {
+    int fd = open("/proc/self/mountinfo", O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    return 0;
+}
+
+static int test_multi_mount_and_ap(void) {
+    char mi[4096];
+    if (read_mountinfo(mi, sizeof(mi)) != 0) return -1;
+    const char *req[] = { " / ", " /tmp ", " /run ", " /proc ", " /sys ", " /sys/fs/cgroup ", " /dev ", " /mnt ", " /var/data " };
+    for (size_t i = 0; i < sizeof(req)/sizeof(req[0]); i++) {
+        if (!strstr(mi, req[i])) {
+            fprintf(stderr, "[gate63a] mountinfo missing %s:\n%s\n", req[i], mi);
+            return -1;
+        }
+    }
+
+    int wfd1 = open("/mnt/g63a_vda.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    int wfd2 = open("/var/data/g63a_vdb.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (wfd1 < 0 || wfd2 < 0) return -1;
+    const char *msg1 = "VDA_EXT4_MNT_OK";
+    const char *msg2 = "VDB_EXT4_VAR_DATA_OK";
+    if (write(wfd1, msg1, strlen(msg1)) != (ssize_t)strlen(msg1)) return -1;
+    if (write(wfd2, msg2, strlen(msg2)) != (ssize_t)strlen(msg2)) return -1;
+    close(wfd1);
+    close(wfd2);
+
+    if (rename("/mnt/g63a_vda.txt", "/var/data/nope.txt") == 0 || errno != EXDEV) {
+        fprintf(stderr, "[gate63a] cross-mount rename expected EXDEV got errno=%d\n", errno);
+        return -1;
+    }
+
+    /* Non-Core-0 mount registration + cross-core ext4 reads */
+    int p_up[2], p_dn[2];
+    if (pipe(p_up) != 0 || pipe(p_dn) != 0) return -1;
+    pid_t ch = fork();
+    if (ch < 0) return -1;
+    if (ch == 0) {
+        close(p_up[0]); close(p_dn[1]);
+        cpu_set_t set; CPU_ZERO(&set); CPU_SET(1, &set);
+        if (sched_setaffinity(0, sizeof(set), &set) != 0) _exit(10);
+        uint8_t *shm = mmap(NULL, 19 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shm == MAP_FAILED) _exit(11);
+        memset(shm, 0, 19 * 4096);
+        long h = syscall(SYS_LEXELL_FS_MOUNT, "/var/ap_mnt", shm, 3L);
+        if (h <= 0) {
+            fprintf(stderr, "[gate63a @ ap1] SYS_LEXELL_FS_MOUNT failed h=%ld errno=%d\n", h, errno);
+            _exit(12);
+        }
+        char ap_mi[4096];
+        if (read_mountinfo(ap_mi, sizeof(ap_mi)) != 0 || !strstr(ap_mi, " /var/ap_mnt ")) _exit(13);
+
+        char rb[64];
+        int r1 = open("/mnt/g63a_vda.txt", O_RDONLY);
+        int r2 = open("/var/data/g63a_vdb.txt", O_RDONLY);
+        if (r1 < 0 || r2 < 0) _exit(14);
+        ssize_t n1 = read(r1, rb, sizeof(rb) - 1); close(r1);
+        if (n1 != (ssize_t)strlen(msg1) || memcmp(rb, msg1, (size_t)n1) != 0) _exit(15);
+        ssize_t n2 = read(r2, rb, sizeof(rb) - 1); close(r2);
+        if (n2 != (ssize_t)strlen(msg2) || memcmp(rb, msg2, (size_t)n2) != 0) _exit(16);
+
+        char ok = '1';
+        if (write(p_up[1], &ok, 1) != 1) _exit(17);
+        char waitb = 0;
+        (void)read(p_dn[0], &waitb, 1);
+        _exit(0);
+    }
+    close(p_up[1]); close(p_dn[0]);
+    char sig = 0;
+    if (read(p_up[0], &sig, 1) != 1 || sig != '1') return -1;
+    close(p_up[0]);
+
+    if (read_mountinfo(mi, sizeof(mi)) != 0 || !strstr(mi, " /var/ap_mnt ")) {
+        fprintf(stderr, "[gate63a] Core 0 did not observe AP mount /var/ap_mnt:\n%s\n", mi);
+        close(p_dn[1]);
+        waitpid(ch, NULL, 0);
+        return -1;
+    }
+    close(p_dn[1]);
+    int wst = 0;
+    if (waitpid(ch, &wst, 0) != ch || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate63a] AP child failed wst=0x%x\n", wst);
+        return -1;
+    }
+    if (read_mountinfo(mi, sizeof(mi)) != 0 || strstr(mi, " /var/ap_mnt ")) {
+        fprintf(stderr, "[gate63a] /var/ap_mnt persisted after unmount:\n%s\n", mi);
+        return -1;
+    }
+    unlink("/mnt/g63a_vda.txt");
+    unlink("/var/data/g63a_vdb.txt");
+    printf("[gate63a] multi_mount_ap PASS\n");
+    return 0;
+}
+
+static int test_deep_path_mount(const char *root) {
+    static char cur[4096];
+    static char dirs[110][4096];
+    int depth = 0;
+    snprintf(cur, sizeof(cur), "%s/deep63a", root);
+    if (mkdir(cur, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[gate63a] mkdir root %s errno=%d\n", cur, errno);
+        return -1;
+    }
+    strcpy(dirs[depth++], cur);
+
+    while (strlen(cur) + 45 < 3850 && depth < 105) {
+        char seg[64];
+        snprintf(seg, sizeof(seg), "/d%03d_long_enterprise_path_component_xy", depth);
+        if (strlen(cur) + strlen(seg) >= sizeof(cur)) break;
+        strcat(cur, seg);
+        if (mkdir(cur, 0755) != 0 && errno != EEXIST) {
+            fprintf(stderr, "[gate63a] mkdir depth=%d len=%zu errno=%d\n", depth, strlen(cur), errno);
+            return -1;
+        }
+        strcpy(dirs[depth++], cur);
+    }
+    size_t dlen = strlen(cur);
+    if (dlen < 3750) {
+        fprintf(stderr, "[gate63a] deep dir too short: %zu\n", dlen);
+        return -1;
+    }
+
+    static char f1[4096], f2[4096], sym[4096], hlnk[4096], rlink[4096], cwd[4096];
+    snprintf(f1, sizeof(f1), "%s/payload_alpha.txt", cur);
+    snprintf(f2, sizeof(f2), "%s/payload_beta.txt", cur);
+    snprintf(sym, sizeof(sym), "%s/payload_sym", cur);
+    snprintf(hlnk, sizeof(hlnk), "%s/payload_hard", cur);
+
+    const char *body = "PATH_MAX_4096_EXT4_VERIFIED_CONTENT";
+    int fd = open(f1, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) { fprintf(stderr, "[gate63a] open deep f1 len=%zu errno=%d\n", strlen(f1), errno); return -1; }
+    if (write(fd, body, strlen(body)) != (ssize_t)strlen(body)) return -1;
+    close(fd);
+
+    if (chdir(cur) != 0) { fprintf(stderr, "[gate63a] chdir deep errno=%d\n", errno); return -1; }
+    if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, cur) != 0) {
+        fprintf(stderr, "[gate63a] getcwd mismatch len=%zu vs %zu\n", cwd[0] ? strlen(cwd) : 0, strlen(cur));
+        return -1;
+    }
+    if (chdir("/") != 0) return -1;
+
+    struct stat st;
+    if (stat(f1, &st) != 0 || (size_t)st.st_size != strlen(body)) {
+        fprintf(stderr, "[gate63a] stat deep f1 failed errno=%d\n", errno);
+        return -1;
+    }
+    if (rename(f1, f2) != 0) { fprintf(stderr, "[gate63a] rename deep failed errno=%d\n", errno); return -1; }
+    if (link(f2, hlnk) != 0) { fprintf(stderr, "[gate63a] link deep failed errno=%d\n", errno); return -1; }
+    if (symlink(f2, sym) != 0) { fprintf(stderr, "[gate63a] (%s) symlink deep failed len=%zu errno=%d\n", root, strlen(f2), errno); return -1; }
+    ssize_t rl = readlink(sym, rlink, sizeof(rlink) - 1);
+    if (rl != (ssize_t)strlen(f2)) { fprintf(stderr, "[gate63a] readlink rl=%ld vs %zu\n", (long)rl, strlen(f2)); return -1; }
+    rlink[rl] = '\0';
+    if (strcmp(rlink, f2) != 0) return -1;
+
+    int rfd = open(sym, O_RDONLY);
+    if (rfd < 0) { fprintf(stderr, "[gate63a] open deep symlink errno=%d\n", errno); return -1; }
+    char rbuf[64];
+    ssize_t rn = read(rfd, rbuf, sizeof(rbuf));
+    close(rfd);
+    if (rn != (ssize_t)strlen(body) || memcmp(rbuf, body, (size_t)rn) != 0) return -1;
+
+    unlink(sym);
+    unlink(hlnk);
+    unlink(f2);
+    for (int i = depth - 1; i >= 0; i--) {
+        if (rmdir(dirs[i]) != 0) {
+            fprintf(stderr, "[gate63a] rmdir[%d] errno=%d\n", i, errno);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int test_tmpfs_24mb(void) {
+    const size_t total = 24U * 1024U * 1024U;
+    const size_t chunk = 65536U;
+    uint8_t *wbuf = malloc(chunk);
+    uint8_t *rbuf = malloc(chunk);
+    if (!wbuf || !rbuf) return -1;
+
+    int fd = open("/tmp/big24m.bin", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) { free(wbuf); free(rbuf); return -1; }
+
+    Sha256 sw, sr;
+    sha256_init(&sw);
+    sha256_init(&sr);
+
+    uint32_t state = 0x13579bdfU;
+    for (size_t off = 0; off < total; off += chunk) {
+        for (size_t i = 0; i < chunk; i += 4) {
+            state = state * 1664525U + 1013904223U;
+            wbuf[i+0] = (uint8_t)(state >> 24);
+            wbuf[i+1] = (uint8_t)(state >> 16);
+            wbuf[i+2] = (uint8_t)(state >> 8);
+            wbuf[i+3] = (uint8_t)(state);
+        }
+        sha256_update(&sw, wbuf, chunk);
+        ssize_t wn = write(fd, wbuf, chunk);
+        if (wn != (ssize_t)chunk) {
+            fprintf(stderr, "[gate63a] tmpfs write off=%zu wn=%ld errno=%d\n", off, (long)wn, errno);
+            close(fd); unlink("/tmp/big24m.bin"); free(wbuf); free(rbuf); return -1;
+        }
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size != total) {
+        fprintf(stderr, "[gate63a] tmpfs 24M fstat size=%lld\n", (long long)st.st_size);
+        close(fd); unlink("/tmp/big24m.bin"); free(wbuf); free(rbuf); return -1;
+    }
+
+    if (lseek(fd, 0, SEEK_SET) != 0) { close(fd); unlink("/tmp/big24m.bin"); free(wbuf); free(rbuf); return -1; }
+    size_t got_total = 0;
+    while (got_total < total) {
+        ssize_t rn = read(fd, rbuf, chunk);
+        if (rn <= 0) {
+            fprintf(stderr, "[gate63a] tmpfs readback EOF/err at %zu rn=%ld errno=%d\n", got_total, (long)rn, errno);
+            close(fd); unlink("/tmp/big24m.bin"); free(wbuf); free(rbuf); return -1;
+        }
+        sha256_update(&sr, rbuf, (size_t)rn);
+        got_total += (size_t)rn;
+    }
+
+    uint8_t hw[32], hr[32];
+    sha256_final(&sw, hw);
+    sha256_final(&sr, hr);
+    if (memcmp(hw, hr, 32) != 0) {
+        fprintf(stderr, "[gate63a] tmpfs 24M SHA-256 mismatch!\n");
+        close(fd); unlink("/tmp/big24m.bin"); free(wbuf); free(rbuf); return -1;
+    }
+
+    if (ftruncate(fd, 4 * 1024 * 1024) != 0 || fstat(fd, &st) != 0 || st.st_size != 4 * 1024 * 1024) {
+        fprintf(stderr, "[gate63a] tmpfs ftruncate 4M failed\n");
+        close(fd); unlink("/tmp/big24m.bin"); free(wbuf); free(rbuf); return -1;
+    }
+    close(fd);
+    if (unlink("/tmp/big24m.bin") != 0) { free(wbuf); free(rbuf); return -1; }
+
+    int rfd = open("/run/g63a.pid", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (rfd < 0 || write(rfd, "42\n", 3) != 3) { free(wbuf); free(rbuf); return -1; }
+    close(rfd);
+    unlink("/run/g63a.pid");
+
+    free(wbuf);
+    free(rbuf);
+    printf("[gate63a] tmpfs_24mb_sha256 PASS\n");
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (test_multi_mount_and_ap() != 0) return 1;
+    if (test_deep_path_mount("/mnt") != 0) return 1;
+    if (test_deep_path_mount("/var/data") != 0) return 1;
+    printf("[gate63a] deep_path_3800 PASS\n");
+    if (test_tmpfs_24mb() != 0) return 1;
+    return 0;
+}
+"""
+
+
+def test_gate63a(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 63a] Running multi-mount seqlock VFS, PATH_MAX=4096 ext4, and >16 MiB tmpfs (-smp 4)...")
+    g63_dir = tmpdir / "gate63a"
+    iso_root = g63_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    init_src_p = g63_dir / "gate63a_init.c"
+    worker_src_p = g63_dir / "gate63a_worker.c"
+    init_elf = boot_dir / "gate63a_init.elf"
+    worker_elf = g63_dir / "gate63a_worker.elf"
+    init_src_p.write_text(GATE63A_INIT_C)
+    worker_src_p.write_text(GATE63A_WORKER_C)
+
+    e2e.run_checked([str(e2e.MUSL_GCC), "-static", "-O2", str(init_src_p), "-o", str(init_elf)])
+    e2e.run_checked([str(e2e.MUSL_GCC), "-static", "-O2", str(worker_src_p), "-o", str(worker_elf)])
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "bin/gate63a_worker", worker_elf.read_bytes(), 0o755)
+        e2e.add_tar_bytes(tf, "bin/lexfsd", (boot_dir / "lexfsd.elf").read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd --mount /mnt /dev/vda\n"
+        "    module_path: boot():/boot/gate63a_init.elf\n"
+        "    module_cmdline: gate63a_init\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    vda_img = g63_dir / "vda.ext4"
+    vdb_img = g63_dir / "vdb.ext4"
+    vda_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+    vdb_img.write_bytes(b"\0" * (24 * 1024 * 1024))
+    e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "lxl_vda", str(vda_img)])
+    e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "lxl_vdb", str(vdb_img)])
+
+    iso_path = g63_dir / "kernel.iso"
+    e2e.build_limine_iso(iso_root, iso_path)
+
+    t0 = time.monotonic()
+    try:
+        rc, log = e2e.run_qemu_iso(
+            iso_path,
+            vda_img,
+            timeout=25,
+            smp=4,
+            extra_args=[
+                "-drive", f"file={vdb_img},if=none,id=vdb,format=raw",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+            ],
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")).replace("\r", "")
+        err_s = (exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")).replace("\r", "")
+        raise RuntimeError(f"Gate 63a QEMU timed out:\n--- stdout ---\n{out_s}\n--- stderr ---\n{err_s}") from exc
+    elapsed = time.monotonic() - t0
+    if rc != 33:
+        raise RuntimeError(f"Gate 63a QEMU exited with {rc} (expected 33)\n{log}")
+
+    markers = (
+        "[core 0] LexellKernel booting (shared-nothing, 4 x 16 KiB stacks, 0 kworkers)",
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[lexfsd] mounted persistent ext4 filesystem at /var/data",
+        "[gate63a] multi_mount_ap PASS",
+        "[gate63a] deep_path_3800 PASS",
+        "[gate63a] tmpfs_24mb_sha256 PASS",
+        "[gate63a_init @ core 0] live_run1=",
+        "GATE63A_VFS_PATH_TMPFS_PASS",
+        "[core 0] process exited cleanly with status 0",
+    )
+    for m in markers:
+        if m not in log:
+            raise RuntimeError(f"Missing Gate 63a marker {m!r}:\n{log}")
+
+    dm = re.search(r"live_run1=(\d+) live_run2=(\d+) \(delta=(-?\d+)\)", log)
+    if not dm or int(dm.group(3)) != 0:
+        raise RuntimeError(f"Gate 63a physical frame leak detected:\n{log}")
+
+    tm = re.search(r"\[core 0\] telemetry:.* live_pages=(\d+)", log)
+    if not tm or int(tm.group(1)) > 64:
+        raise RuntimeError(f"Unexpected non-zero live_pages at Gate 63a shutdown:\n{log}")
+
+    e2e.run_checked(["e2fsck", "-fn", str(vda_img)])
+    e2e.run_checked(["e2fsck", "-fn", str(vdb_img)])
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 63a (Wave 1 Enterprise): 32-entry seqlock MountTable (/mnt+/var/data+AP mount), "
+        f"PATH_MAX=4096 (3800B ext4 dirs), 24 MiB tmpfs SHA-256, e2fsck=0 on vda+vdb, "
+        f"live_pages_delta=0, elapsed={elapsed:.2f}s"
+    )
+
+
+GATE63_INIT_C = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int read_live_pages(long *out_pages) {
+    int fd = open("/proc/lexkernel", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "live_pages=");
+    if (!p) return -1;
+    *out_pages = strtol(p + 11, NULL, 10);
+    return 0;
+}
+
+static int mountinfo_has(const char *needle) {
+    int fd = open("/proc/self/mountinfo", O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+static int wait_for_mount(const char *needle, int max_ms) {
+    for (int i = 0; i < max_ms; i += 10) {
+        if (mountinfo_has(needle)) return 0;
+        usleep(10000);
+    }
+    return -1;
+}
+
+static int run_worker(void) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        char *const argv[] = { "/bin/gate63_worker", NULL };
+        char *const envp[] = { "PATH=/bin:/usr/bin", "HOME=/tmp", NULL };
+        execve("/bin/gate63_worker", argv, envp);
+        _exit(127);
+    }
+    int wst = 0;
+    if (waitpid(pid, &wst, 0) != pid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate63_init] worker failed wst=0x%x\n", wst);
+        return -1;
+    }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (wait_for_mount(" /mnt ", 5000) != 0) {
+        fprintf(stderr, "[gate63_init] /mnt never appeared in mountinfo\n");
+        return 1;
+    }
+
+    pid_t vdb_pid = fork();
+    if (vdb_pid < 0) return 1;
+    if (vdb_pid == 0) {
+        char *const argv[] = { "/bin/lexfsd", "--mount", "/var/data", "/dev/vdb", NULL };
+        char *const envp[] = { "PATH=/bin:/usr/bin", NULL };
+        execve("/bin/lexfsd", argv, envp);
+        _exit(127);
+    }
+    if (wait_for_mount(" /var/data ", 5000) != 0) {
+        fprintf(stderr, "[gate63_init] /var/data never appeared in mountinfo\n");
+        kill(vdb_pid, SIGTERM);
+        waitpid(vdb_pid, NULL, 0);
+        return 1;
+    }
+
+    long live_before = 0, live_run1 = 0, live_run2 = 0;
+    if (read_live_pages(&live_before) != 0) return 1;
+    printf("[gate63_init @ core 0] live_before=%ld\n", live_before);
+
+    if (run_worker() != 0) { kill(vdb_pid, SIGTERM); waitpid(vdb_pid, NULL, 0); return 1; }
+    if (read_live_pages(&live_run1) != 0) { kill(vdb_pid, SIGTERM); waitpid(vdb_pid, NULL, 0); return 1; }
+
+    if (run_worker() != 0) { kill(vdb_pid, SIGTERM); waitpid(vdb_pid, NULL, 0); return 1; }
+    if (read_live_pages(&live_run2) != 0) { kill(vdb_pid, SIGTERM); waitpid(vdb_pid, NULL, 0); return 1; }
+
+    long delta = live_run2 - live_run1;
+    printf("[gate63_init @ core 0] live_run1=%ld live_run2=%ld (delta=%ld)\n",
+           live_run1, live_run2, delta);
+    if (delta != 0) return 1;
+
+    kill(vdb_pid, SIGTERM);
+    int wst = 0;
+    if (waitpid(vdb_pid, &wst, 0) != vdb_pid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate63_init] /var/data lexfsd exited wst=0x%x\n", wst);
+        return 1;
+    }
+    printf("GATE63_FULL_ENTERPRISE_FS_PASS\n");
+    return 0;
+}
+"""
+
+
+GATE63_WORKER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t  data[64];
+    size_t   datalen;
+} Sha256;
+
+static const uint32_t K256[64] = {
+    0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+    0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+    0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+    0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+    0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+    0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+    0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+    0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
+};
+
+static inline uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_transform(Sha256 *ctx, const uint8_t data[64]) {
+    uint32_t m[64];
+    for (int i = 0, j = 0; i < 16; i++, j += 4)
+        m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j+1] << 16) | ((uint32_t)data[j+2] << 8) | data[j+3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rotr32(m[i-15], 7) ^ rotr32(m[i-15], 18) ^ (m[i-15] >> 3);
+        uint32_t s1 = rotr32(m[i-2], 17) ^ rotr32(m[i-2], 19) ^ (m[i-2] >> 10);
+        m[i] = m[i-16] + s0 + m[i-7] + s1;
+    }
+    uint32_t a=ctx->state[0], b=ctx->state[1], c=ctx->state[2], d=ctx->state[3];
+    uint32_t e=ctx->state[4], f=ctx->state[5], g=ctx->state[6], h=ctx->state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + K256[i] + m[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0]+=a; ctx->state[1]+=b; ctx->state[2]+=c; ctx->state[3]+=d;
+    ctx->state[4]+=e; ctx->state[5]+=f; ctx->state[6]+=g; ctx->state[7]+=h;
+}
+
+static void sha256_init(Sha256 *ctx) {
+    ctx->datalen = 0; ctx->bitlen = 0;
+    ctx->state[0]=0x6a09e667U; ctx->state[1]=0xbb67ae85U; ctx->state[2]=0x3c6ef372U; ctx->state[3]=0xa54ff53aU;
+    ctx->state[4]=0x510e527fU; ctx->state[5]=0x9b05688cU; ctx->state[6]=0x1f83d9abU; ctx->state[7]=0x5be0cd19U;
+}
+
+static void sha256_update(Sha256 *ctx, const uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        ctx->data[ctx->datalen++] = buf[i];
+        if (ctx->datalen == 64) {
+            sha256_transform(ctx, ctx->data);
+            ctx->bitlen += 512;
+            ctx->datalen = 0;
+        }
+    }
+}
+
+static void sha256_final(Sha256 *ctx, uint8_t hash[32]) {
+    size_t i = ctx->datalen;
+    if (ctx->datalen < 56) {
+        ctx->data[i++] = 0x80;
+        while (i < 56) ctx->data[i++] = 0;
+    } else {
+        ctx->data[i++] = 0x80;
+        while (i < 64) ctx->data[i++] = 0;
+        sha256_transform(ctx, ctx->data);
+        memset(ctx->data, 0, 56);
+    }
+    ctx->bitlen += (uint64_t)ctx->datalen * 8ULL;
+    for (int k = 0; k < 8; k++) ctx->data[63 - k] = (uint8_t)(ctx->bitlen >> (k * 8));
+    sha256_transform(ctx, ctx->data);
+    for (int k = 0; k < 8; k++) {
+        hash[k*4+0] = (uint8_t)(ctx->state[k] >> 24);
+        hash[k*4+1] = (uint8_t)(ctx->state[k] >> 16);
+        hash[k*4+2] = (uint8_t)(ctx->state[k] >> 8);
+        hash[k*4+3] = (uint8_t)(ctx->state[k]);
+    }
+}
+
+static int test_mounts(void) {
+    int fd = open("/proc/self/mountinfo", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    if (!strstr(buf, " /mnt ") || !strstr(buf, " /var/data ") ||
+        !strstr(buf, " /tmp ") || !strstr(buf, " /run ")) {
+        fprintf(stderr, "[gate63] mountinfo missing expected mounts:\n%s\n", buf);
+        return -1;
+    }
+    const char *probes[4] = { "/mnt/mprobe.txt", "/var/data/mprobe.txt", "/tmp/mprobe.txt", "/run/mprobe.txt" };
+    for (int i = 0; i < 4; i++) {
+        int pfd = open(probes[i], O_CREAT | O_RDWR | O_TRUNC, 0644);
+        if (pfd < 0 || write(pfd, "ok", 2) != 2) {
+            fprintf(stderr, "[gate63] probe write %s failed errno=%d\n", probes[i], errno);
+            if (pfd >= 0) close(pfd);
+            return -1;
+        }
+        close(pfd);
+        unlink(probes[i]);
+    }
+    printf("[gate63] multi_mountinfo PASS\n");
+    return 0;
+}
+
+static int deep_rw_core(int cpu_id) {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(cpu_id, &cs);
+    if (sched_setaffinity(0, sizeof(cs), &cs) != 0) return -1;
+
+    static char dirs[24][4096];
+    char cur[4096];
+    snprintf(cur, sizeof(cur), "/mnt/d8_c%d", cpu_id);
+    if (mkdir(cur, 0755) != 0 && errno != EEXIST) return -1;
+
+    int depth = 0;
+    char seg[200];
+    memset(seg, 'a' + cpu_id, 180);
+    seg[180] = '\0';
+    while (strlen(cur) < 3790 && depth < 23) {
+        char next[4096];
+        int pn = snprintf(next, sizeof(next), "%s/%02d_%s", cur, depth, seg);
+        if (pn < 0 || (size_t)pn >= sizeof(next)) break;
+        if (mkdir(next, 0755) != 0) return -1;
+        strcpy(dirs[depth], next);
+        strcpy(cur, next);
+        depth++;
+    }
+    if (strlen(cur) < 3780) return -1;
+
+    char fpath[4096];
+    int fn = snprintf(fpath, sizeof(fpath), "%s/leaf.txt", cur);
+    if (fn < 3800 || fn >= 4096) return -1;
+
+    char payload[64];
+    int plen = snprintf(payload, sizeof(payload), "core=%d;len=%d", cpu_id, fn);
+    int fd = open(fpath, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, payload, (size_t)plen) != plen) return -1;
+    close(fd);
+
+    char rbuf[64];
+    fd = open(fpath, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t rn = read(fd, rbuf, sizeof(rbuf) - 1);
+    close(fd);
+    if (rn != plen || memcmp(rbuf, payload, (size_t)plen) != 0) return -1;
+
+    if (unlink(fpath) != 0) return -1;
+    for (int i = depth - 1; i >= 0; i--) {
+        if (rmdir(dirs[i]) != 0) return -1;
+    }
+    snprintf(cur, sizeof(cur), "/mnt/d8_c%d", cpu_id);
+    if (rmdir(cur) != 0) return -1;
+    return 0;
+}
+
+static int test_8core_deep_paths(void) {
+    pid_t pids[8];
+    for (int c = 0; c < 8; c++) {
+        pid_t p = fork();
+        if (p < 0) return -1;
+        if (p == 0) {
+            int rc = deep_rw_core(c);
+            _exit(rc == 0 ? 0 : 1);
+        }
+        pids[c] = p;
+    }
+    for (int c = 0; c < 8; c++) {
+        int wst = 0;
+        if (waitpid(pids[c], &wst, 0) != pids[c] || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+            fprintf(stderr, "[gate63] 8core deep_path worker %d failed wst=0x%x\n", c, wst);
+            return -1;
+        }
+    }
+    printf("[gate63] deep_path_3800_8core PASS\n");
+    return 0;
+}
+
+static int test_stream_128mb(void) {
+    const size_t chunk = 2U * 1024U * 1024U;
+    const size_t total = 128U * 1024U * 1024U;
+    uint8_t *wbuf = mmap(NULL, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *rbuf = mmap(NULL, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (wbuf == MAP_FAILED || rbuf == MAP_FAILED) return -1;
+
+    const char *path = "/mnt/stream_128m.bin";
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) { munmap(wbuf, chunk); munmap(rbuf, chunk); return -1; }
+
+    Sha256 sw, sr;
+    sha256_init(&sw);
+    sha256_init(&sr);
+
+    uint32_t st_prng = 0x2468ace0U;
+    for (size_t off = 0; off < total; off += chunk) {
+        for (size_t i = 0; i < chunk; i += 4) {
+            st_prng = st_prng * 1664525U + 1013904223U;
+            wbuf[i+0] = (uint8_t)(st_prng >> 24);
+            wbuf[i+1] = (uint8_t)(st_prng >> 16);
+            wbuf[i+2] = (uint8_t)(st_prng >> 8);
+            wbuf[i+3] = (uint8_t)(st_prng);
+        }
+        sha256_update(&sw, wbuf, chunk);
+        size_t wd = 0;
+        while (wd < chunk) {
+            ssize_t wn = write(fd, wbuf + wd, chunk - wd);
+            if (wn <= 0) {
+                fprintf(stderr, "[gate63] 128M write failed off=%zu errno=%d\n", off + wd, errno);
+                close(fd); unlink(path); munmap(wbuf, chunk); munmap(rbuf, chunk); return -1;
+            }
+            wd += (size_t)wn;
+        }
+    }
+    fsync(fd);
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size != total) {
+        fprintf(stderr, "[gate63] 128M fstat mismatch %lld\n", (long long)st.st_size);
+        close(fd); unlink(path); munmap(wbuf, chunk); munmap(rbuf, chunk); return -1;
+    }
+
+    if (lseek(fd, 0, SEEK_SET) != 0) { close(fd); unlink(path); munmap(wbuf, chunk); munmap(rbuf, chunk); return -1; }
+    size_t got = 0;
+    while (got < total) {
+        ssize_t rn = read(fd, rbuf, chunk);
+        if (rn <= 0) {
+            fprintf(stderr, "[gate63] 128M read failed got=%zu errno=%d\n", got, errno);
+            close(fd); unlink(path); munmap(wbuf, chunk); munmap(rbuf, chunk); return -1;
+        }
+        sha256_update(&sr, rbuf, (size_t)rn);
+        got += (size_t)rn;
+    }
+    uint8_t hw[32], hr[32];
+    sha256_final(&sw, hw);
+    sha256_final(&sr, hr);
+    close(fd);
+    unlink(path);
+    munmap(wbuf, chunk);
+    munmap(rbuf, chunk);
+
+    if (memcmp(hw, hr, 32) != 0) {
+        fprintf(stderr, "[gate63] 128M SHA-256 mismatch!\n");
+        return -1;
+    }
+    printf("[gate63] stream_128mb_sha256 PASS\n");
+    return 0;
+}
+
+static int test_locks_and_crash_cleanup(void) {
+    const char *lp = "/mnt/locktest.dat";
+    int fd = open(lp, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    uint8_t zeros[512];
+    memset(zeros, 0, sizeof(zeros));
+    if (write(fd, zeros, sizeof(zeros)) != sizeof(zeros)) { close(fd); return -1; }
+    close(fd);
+
+    int ph[2], pw[2];
+    if (pipe(ph) != 0 || pipe(pw) != 0) return -1;
+
+    pid_t holder = fork();
+    if (holder < 0) return -1;
+    if (holder == 0) {
+        close(ph[0]); close(pw[0]); close(pw[1]);
+        int hfd = open(lp, O_RDWR);
+        if (hfd < 0) _exit(2);
+        struct flock fl;
+        memset(&fl, 0, sizeof(fl));
+        fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 100; fl.l_len = 100;
+        if (fcntl(hfd, F_SETLK, &fl) != 0) _exit(3);
+        /* Split interval test: lock [300,399] then unlock [330,359] */
+        fl.l_type = F_WRLCK; fl.l_start = 300; fl.l_len = 100;
+        if (fcntl(hfd, F_SETLK, &fl) != 0) _exit(4);
+        fl.l_type = F_UNLCK; fl.l_start = 330; fl.l_len = 30;
+        if (fcntl(hfd, F_SETLK, &fl) != 0) _exit(5);
+        char c = 'H';
+        if (write(ph[1], &c, 1) != 1) _exit(6);
+        close(ph[1]);
+        for (;;) sleep(1);
+        _exit(0);
+    }
+    close(ph[1]);
+    char ch = 0;
+    if (read(ph[0], &ch, 1) != 1 || ch != 'H') return -1;
+    close(ph[0]);
+
+    /* Verify F_GETLK sees holder pid and interval split */
+    int pfd = open(lp, O_RDWR);
+    if (pfd < 0) return -1;
+    struct flock gf;
+    memset(&gf, 0, sizeof(gf));
+    gf.l_type = F_WRLCK; gf.l_whence = SEEK_SET; gf.l_start = 120; gf.l_len = 20;
+    if (fcntl(pfd, F_GETLK, &gf) != 0 || gf.l_type != F_WRLCK || gf.l_pid != holder || gf.l_start != 100 || gf.l_len != 100) {
+        fprintf(stderr, "[gate63] F_GETLK [120,140) mismatch type=%d pid=%d (exp %d) s=%lld l=%lld\n",
+                gf.l_type, (int)gf.l_pid, (int)holder, (long long)gf.l_start, (long long)gf.l_len);
+        kill(holder, SIGKILL); waitpid(holder, NULL, 0); close(pfd); return -1;
+    }
+    memset(&gf, 0, sizeof(gf));
+    gf.l_type = F_WRLCK; gf.l_whence = SEEK_SET; gf.l_start = 335; gf.l_len = 10;
+    if (fcntl(pfd, F_GETLK, &gf) != 0 || gf.l_type != F_UNLCK) {
+        fprintf(stderr, "[gate63] F_GETLK unlocked hole [335,345) failed type=%d\n", gf.l_type);
+        kill(holder, SIGKILL); waitpid(holder, NULL, 0); close(pfd); return -1;
+    }
+    memset(&gf, 0, sizeof(gf));
+    gf.l_type = F_RDLCK; gf.l_whence = SEEK_SET; gf.l_start = 365; gf.l_len = 10;
+    if (fcntl(pfd, F_GETLK, &gf) != 0 || gf.l_type != F_WRLCK || gf.l_pid != holder) {
+        fprintf(stderr, "[gate63] F_GETLK split right [365,375) failed type=%d pid=%d\n", gf.l_type, (int)gf.l_pid);
+        kill(holder, SIGKILL); waitpid(holder, NULL, 0); close(pfd); return -1;
+    }
+    close(pfd);
+
+    pid_t waiter = fork();
+    if (waiter < 0) { kill(holder, SIGKILL); waitpid(holder, NULL, 0); return -1; }
+    if (waiter == 0) {
+        close(pw[0]);
+        int wfd = open(lp, O_RDWR);
+        if (wfd < 0) _exit(2);
+        struct flock wf;
+        memset(&wf, 0, sizeof(wf));
+        wf.l_type = F_WRLCK; wf.l_whence = SEEK_SET; wf.l_start = 100; wf.l_len = 50;
+        if (fcntl(wfd, F_SETLK, &wf) == 0 || (errno != EAGAIN && errno != EACCES)) _exit(3);
+        char b = 'W';
+        if (write(pw[1], &b, 1) != 1) _exit(4);
+        if (fcntl(wfd, F_SETLKW, &wf) != 0) _exit(5);
+        b = 'A';
+        if (write(pw[1], &b, 1) != 1) _exit(6);
+        close(pw[1]);
+        close(wfd);
+        _exit(0);
+    }
+    close(pw[1]);
+    char cw = 0;
+    if (read(pw[0], &cw, 1) != 1 || cw != 'W') { kill(holder, SIGKILL); kill(waiter, SIGKILL); return -1; }
+    usleep(50000);
+    int wst = 0;
+    if (waitpid(waiter, &wst, WNOHANG) != 0) {
+        fprintf(stderr, "[gate63] F_SETLKW waiter did not block!\n");
+        kill(holder, SIGKILL); waitpid(holder, NULL, 0); return -1;
+    }
+
+    /* Kill holder -> waiter MUST wake and acquire immediately */
+    kill(holder, SIGKILL);
+    waitpid(holder, NULL, 0);
+
+    char ca = 0;
+    if (read(pw[0], &ca, 1) != 1 || ca != 'A') {
+        fprintf(stderr, "[gate63] F_SETLKW waiter did not wake after holder SIGKILL\n");
+        kill(waiter, SIGKILL); waitpid(waiter, NULL, 0); close(pw[0]); return -1;
+    }
+    close(pw[0]);
+    if (waitpid(waiter, &wst, 0) != waiter || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate63] F_SETLKW waiter exited wst=0x%x\n", wst);
+        return -1;
+    }
+    unlink(lp);
+
+    /* Part 4b: flock() LOCK_EX | LOCK_NB + blocking LOCK_EX + SIGKILL */
+    const char *fp = "/mnt/flocktest.dat";
+    int ffd = open(fp, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (ffd < 0) return -1;
+    close(ffd);
+
+    int pf[2];
+    if (pipe(pf) != 0) return -1;
+    pid_t fh = fork();
+    if (fh < 0) return -1;
+    if (fh == 0) {
+        close(pf[0]);
+        int hfd = open(fp, O_RDWR);
+        if (hfd < 0 || flock(hfd, LOCK_EX) != 0) _exit(2);
+        char b = 'F';
+        if (write(pf[1], &b, 1) != 1) _exit(3);
+        close(pf[1]);
+        for (;;) sleep(1);
+        _exit(0);
+    }
+    close(pf[1]);
+    char cf = 0;
+    if (read(pf[0], &cf, 1) != 1 || cf != 'F') return -1;
+    close(pf[0]);
+
+    int chk_fd = open(fp, O_RDWR);
+    if (chk_fd < 0) return -1;
+    if (flock(chk_fd, LOCK_EX | LOCK_NB) == 0 || (errno != EWOULDBLOCK && errno != EAGAIN)) {
+        fprintf(stderr, "[gate63] flock LOCK_EX|LOCK_NB succeeded unexpectedly\n");
+        kill(fh, SIGKILL); waitpid(fh, NULL, 0); close(chk_fd); return -1;
+    }
+    close(chk_fd);
+
+    pid_t fw = fork();
+    if (fw < 0) { kill(fh, SIGKILL); waitpid(fh, NULL, 0); return -1; }
+    if (fw == 0) {
+        int wfd = open(fp, O_RDWR);
+        if (wfd < 0 || flock(wfd, LOCK_EX) != 0) _exit(2);
+        flock(wfd, LOCK_UN);
+        close(wfd);
+        _exit(0);
+    }
+    usleep(50000);
+    if (waitpid(fw, &wst, WNOHANG) != 0) {
+        fprintf(stderr, "[gate63] blocking flock waiter did not block!\n");
+        kill(fh, SIGKILL); waitpid(fh, NULL, 0); return -1;
+    }
+    kill(fh, SIGKILL);
+    waitpid(fh, NULL, 0);
+    if (waitpid(fw, &wst, 0) != fw || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate63] blocking flock waiter failed wst=0x%x\n", wst);
+        return -1;
+    }
+    unlink(fp);
+    printf("[gate63] fcntl_flock_sigkill_cleanup PASS\n");
+    return 0;
+}
+
+static int test_xattrs(void) {
+    const char *xp = "/mnt/xattr_persist.dat";
+    const char *xd = "/mnt/xattr_dir";
+    unlink(xp);
+    rmdir(xd);
+
+    int fd = open(xp, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, "xattr-payload", 13) != 13) return -1;
+    if (mkdir(xd, 0755) != 0) { close(fd); return -1; }
+
+    if (setxattr(xp, "user.alpha", "hello-lexell", 12, XATTR_CREATE) != 0) { close(fd); return -1; }
+    if (setxattr(xp, "user.alpha", "dup", 3, XATTR_CREATE) == 0 || errno != EEXIST) { close(fd); return -1; }
+    if (setxattr(xp, "user.missing", "x", 1, XATTR_REPLACE) == 0 || errno != ENODATA) { close(fd); return -1; }
+    if (setxattr(xp, "user.alpha", "updated-val", 11, XATTR_REPLACE) != 0) { close(fd); return -1; }
+    if (setxattr(xp, "security.sel", "s0", 2, 0) != 0) { close(fd); return -1; }
+    if (setxattr(xp, "user.temp", "bye", 3, 0) != 0) { close(fd); return -1; }
+
+    char buf[256];
+    if (getxattr(xp, "user.missing", buf, sizeof(buf)) >= 0 || errno != ENODATA) { close(fd); return -1; }
+    ssize_t plen = getxattr(xp, "user.alpha", NULL, 0);
+    if (plen != 11) { fprintf(stderr, "[gate63] getxattr probe=%ld\n", (long)plen); close(fd); return -1; }
+    if (getxattr(xp, "user.alpha", buf, 4) >= 0 || errno != ERANGE) { close(fd); return -1; }
+
+    ssize_t gn = fgetxattr(fd, "user.alpha", buf, sizeof(buf));
+    if (gn != 11 || memcmp(buf, "updated-val", 11) != 0) { close(fd); return -1; }
+
+    ssize_t llen = listxattr(xp, NULL, 0);
+    ssize_t ln = listxattr(xp, buf, sizeof(buf));
+    if (llen <= 0 || ln != llen) { close(fd); return -1; }
+    int found_a = 0, found_s = 0, found_t = 0;
+    for (ssize_t off = 0; off < ln; ) {
+        const char *nm = buf + off;
+        if (strcmp(nm, "user.alpha") == 0) found_a = 1;
+        else if (strcmp(nm, "security.sel") == 0) found_s = 1;
+        else if (strcmp(nm, "user.temp") == 0) found_t = 1;
+        off += (ssize_t)strlen(nm) + 1;
+    }
+    if (!found_a || !found_s || !found_t) { close(fd); return -1; }
+
+    if (removexattr(xp, "user.temp") != 0) { close(fd); return -1; }
+    if (getxattr(xp, "user.temp", buf, sizeof(buf)) >= 0 || errno != ENODATA) { close(fd); return -1; }
+    close(fd);
+
+    int dfd = open(xd, O_RDONLY);
+    if (dfd < 0) return -1;
+    if (fsetxattr(dfd, "user.dirtag", "dir-v1", 6, XATTR_CREATE) != 0) { close(dfd); return -1; }
+    close(dfd);
+    ssize_t dn = lgetxattr(xd, "user.dirtag", buf, sizeof(buf));
+    if (dn != 6 || memcmp(buf, "dir-v1", 6) != 0) return -1;
+
+    printf("[gate63] ext4_xattr_roundtrip PASS\n");
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (test_mounts() != 0) return 1;
+    if (test_8core_deep_paths() != 0) return 1;
+    if (test_stream_128mb() != 0) return 1;
+    if (test_locks_and_crash_cleanup() != 0) return 1;
+    if (test_xattrs() != 0) return 1;
+    return 0;
+}
+"""
+
+
+def run_qemu_iso_mem(
+    iso_path: Path,
+    disk_path: Path,
+    *,
+    timeout: int = 90,
+    smp: int = 8,
+    mem: str = "1024M",
+    extra_args: tuple[str, ...] | list[str] = (),
+) -> tuple[int, str]:
+    cmd = [
+        e2e.QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", str(smp),
+        "-m", mem,
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={disk_path},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        *extra_args,
+        "-cdrom", str(iso_path),
+    ]
+    res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    clean_log = res.stdout.replace("\r", "")
+    if res.stderr.strip():
+        clean_log += "\n[qemu stderr]\n" + res.stderr.replace("\r", "")
+    return res.returncode, clean_log
+
+
+def test_gate63(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 63] Running full Wave 1 Gate 63 (-smp 8, 1024M, 32-slot zero-copy LexFs, 128 MiB streaming, 8-core 3800B dirs, flock/fcntl+SIGKILL, ext4 xattr)...")
+    g63_dir = tmpdir / "gate63"
+    iso_root = g63_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    init_src_p = g63_dir / "gate63_init.c"
+    worker_src_p = g63_dir / "gate63_worker.c"
+    init_elf = boot_dir / "gate63_init.elf"
+    worker_elf = g63_dir / "gate63_worker.elf"
+    init_src_p.write_text(GATE63_INIT_C)
+    worker_src_p.write_text(GATE63_WORKER_C)
+
+    e2e.run_checked([str(e2e.MUSL_GCC), "-static", "-O2", str(init_src_p), "-o", str(init_elf)])
+    e2e.run_checked([str(e2e.MUSL_GCC), "-static", "-O2", str(worker_src_p), "-o", str(worker_elf)])
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "bin/gate63_worker", worker_elf.read_bytes(), 0o755)
+        e2e.add_tar_bytes(tf, "bin/lexfsd", (boot_dir / "lexfsd.elf").read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd --mount /mnt /dev/vda\n"
+        "    module_path: boot():/boot/gate63_init.elf\n"
+        "    module_cmdline: gate63_init\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    vda_img = g63_dir / "vda.ext4"
+    vdb_img = g63_dir / "vdb.ext4"
+    vda_img.write_bytes(b"\0" * (384 * 1024 * 1024))
+    vdb_img.write_bytes(b"\0" * (24 * 1024 * 1024))
+    e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "lxl_vda", str(vda_img)])
+    e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "lxl_vdb", str(vdb_img)])
+
+    iso_path = g63_dir / "kernel.iso"
+    e2e.build_limine_iso(iso_root, iso_path)
+
+    t0 = time.monotonic()
+    try:
+        rc, log = run_qemu_iso_mem(
+            iso_path,
+            vda_img,
+            timeout=90,
+            smp=8,
+            mem="1024M",
+            extra_args=[
+                "-drive", f"file={vdb_img},if=none,id=vdb,format=raw",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+            ],
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")).replace("\r", "")
+        err_s = (exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")).replace("\r", "")
+        raise RuntimeError(f"Gate 63 QEMU timed out:\n--- stdout ---\n{out_s}\n--- stderr ---\n{err_s}") from exc
+    elapsed = time.monotonic() - t0
+    if rc != 33:
+        raise RuntimeError(f"Gate 63 QEMU exited with {rc} (expected 33)\n{log}")
+
+    markers = (
+        "[core 0] LexellKernel booting (shared-nothing, 8 x 16 KiB stacks, 0 kworkers)",
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[lexfsd] mounted persistent ext4 filesystem at /var/data",
+        "[gate63] multi_mountinfo PASS",
+        "[gate63] deep_path_3800_8core PASS",
+        "[gate63] stream_128mb_sha256 PASS",
+        "[gate63] fcntl_flock_sigkill_cleanup PASS",
+        "[gate63] ext4_xattr_roundtrip PASS",
+        "[gate63_init @ core 0] live_run1=",
+        "GATE63_FULL_ENTERPRISE_FS_PASS",
+        "[core 0] process exited cleanly with status 0",
+    )
+    for m in markers:
+        if m not in log:
+            raise RuntimeError(f"Missing Gate 63 marker {m!r}:\n{log}")
+
+    dm = re.search(r"live_run1=(\d+) live_run2=(\d+) \(delta=(-?\d+)\)", log)
+    if not dm or int(dm.group(3)) != 0:
+        raise RuntimeError(f"Gate 63 physical frame leak detected:\n{log}")
+
+    tm = re.search(r"\[core 0\] telemetry:.* live_pages=(\d+)", log)
+    if not tm or int(tm.group(1)) > 64:
+        raise RuntimeError(f"Unexpected non-zero live_pages at Gate 63 shutdown:\n{log}")
+
+    e2e.run_checked(["e2fsck", "-fn", str(vda_img)])
+    e2e.run_checked(["e2fsck", "-fn", str(vdb_img)])
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(
+        f"  PASS Gate 63 (Wave 1 Enterprise): 32-slot zero-copy LexFs (-smp 8, 1024M), "
+        f"8-core 3800B dirs, 128 MiB SHA-256 streaming, fcntl/flock+SIGKILL, ext4 xattr + e2fsck=0, "
+        f"live_pages_delta=0, elapsed={elapsed:.2f}s"
+    )
+
+
 GATES = {
     "61": test_gate61,
     "62a": test_gate62a,
     "62": test_gate62,
+    "63a": test_gate63a,
+    "63": test_gate63,
 }
 
 
