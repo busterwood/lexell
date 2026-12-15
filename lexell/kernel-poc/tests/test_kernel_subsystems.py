@@ -549,6 +549,10 @@ fn bspMain(
 
         // Verify spawnLoadedElf initializes TCB slot 0 properly
         sched.spawnLoadedElf(core0, 0, loaded)
+        sched.setExecPath(core0, 0, "/usr/bin/lexinit")
+        if core0.tcbs()[0].execPathLen != u16(16) { return 120 }
+        if !uaccess.bytesEqStr(&core0.tcbs()[0].execPath[0..16], "/usr/bin/lexinit") { return 121 }
+        if core0.tcbs()[0].execPath[16] != byte(0) { return 122 }
         if core0.tcbs()[0].regs.rip != loaded.entryRip { return 114 }
         if core0.tcbs()[0].regs.rsp != loaded.initialRsp { return 115 }
         if core0.tcbs()[0].regs.cr3 != loaded.cr3 { return 116 }

@@ -303,6 +303,8 @@ else
     LEXINIT_SOURCE="userspace/lexinit.c"
 fi
 chmod 0755 "${ESP_ROOT}/boot/lexinit.elf"
+cp "${ESP_ROOT}/boot/lexinit.elf" "${PART2_ROOT}/usr/bin/lexinit"
+log "+ /usr/bin/lexinit (boot module copy)"
 
 # ---- LEXCFG partition 3 (16 MiB FAT32, GPT name LEXCFG) ---------------------
 if [ -n "${LEXCFG_CONFFILE}" ]; then
@@ -363,27 +365,25 @@ install_app() {
     fi
 }
 
-# Lexell command: use a prebuilt artifact if present, otherwise compile its
-# .lxl source (relative to the repo root) with lxlc.
+# Lexell command: compile the worktree's own source first so the image matches
+# this branch, falling back to a prebuilt artifact if compilation is unavailable.
 install_lxl_cmd() {
     local outname="$1" relsrc="$2"; shift 2
     local cand srcpath
-    if cand="$(artifact_candidate "$@")"; then
-        install_exe "${outname}" "${cand}"
-        return
-    fi
     srcpath="${REPO_ROOT}/${relsrc}"
     if [ -f "${srcpath}" ] && [ -x "${LEXELLC}" ]; then
         if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${srcpath}" -L "${LXL_LIB}" -O \
                 -o "${WORK_DIR}/cmd_${outname}" >"${WORK_DIR}/${outname}_build.log" 2>&1; then
             install_exe "${outname}" "${WORK_DIR}/cmd_${outname}"
-        else
-            echo "[lexos] WARN: ${relsrc} compile failed" >&2
-            tail -5 "${WORK_DIR}/${outname}_build.log" >&2 || true
-            skip_item "${outname}" "compile failed and no prebuilt binary"
+            return
         fi
+        echo "[lexos] WARN: ${relsrc} compile failed; trying prebuilt artifact" >&2
+        tail -5 "${WORK_DIR}/${outname}_build.log" >&2 || true
+    fi
+    if cand="$(artifact_candidate "$@")"; then
+        install_exe "${outname}" "${cand}"
     else
-        skip_item "${outname}" "binary not found and source/compiler unavailable"
+        skip_item "${outname}" "compile failed/unavailable and no prebuilt binary"
     fi
 }
 

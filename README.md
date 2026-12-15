@@ -228,7 +228,7 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 ## LexDesk
 
-[LexDesk](LEXDESK.md) is the native tiling desktop for [LexellKernel](LEXKERNEL.md) and the bootable **LexOS** image, with no SDL, Vulkan, X11 or Wayland. It renders a 28 px LexBar and workspaces `1–9` directly to `/dev/fb0`, runs PTY terminals (Lexell BusyBox ash) and native LexUI apps such as Taskman, LXA, SQL Studio and Htop, and supports multi-head UEFI GOP and DP MST hot-attach. [LEXDESK.md](LEXDESK.md) has screenshots, keybindings and build/boot instructions.
+[LexDesk](LEXDESK.md) is an **experimental** native tiling desktop for [LexellKernel](LEXKERNEL.md) and the bootable **LexOS** image, with no SDL, Vulkan, X11 or Wayland. (It currently runs as a single root session with no user separation or security boundary.) It renders a 28 px LexBar and workspaces `1–9` directly to `/dev/fb0`, runs PTY terminals (Lexell BusyBox ash) and native LexUI apps such as Taskman, LXA, SQL Studio and Htop, and supports multi-head UEFI GOP and DP MST hot-attach. [LEXDESK.md](LEXDESK.md) has screenshots, keybindings and build/boot instructions.
 
 ## LexPlex
 

@@ -1,5 +1,11 @@
 # LexDesk
 
+> **Experimental preview.** LexDesk/LexOS is not ready for multi-user or
+> untrusted workloads. The desktop, terminal, LexUI apps and services all run
+> in a single root session (UID 0) with no login manager, user separation,
+> sandboxing or display security boundary. Treat the whole session as one
+> trusted kiosk; see [Limitations and security](#limitations-and-security).
+
 **A native tiling desktop for LexellKernel — no SDL, Vulkan, X11 or Wayland.**
 
 LexDesk is the desktop environment in [LexOS](#lexos), the bootable
@@ -19,8 +25,8 @@ Studio, Htop) rendered through the same pure-Lexell SDF rasterizer.
   SDF rasterizer (`lexui/host/fb_raster.lxl`). There is no SDL, Vulkan, X11 or
   Wayland layer.
 - **LexBar.** The 28 px top bar shows workspace pills `1..9`, the focused
-  title, an `SLA` QoS badge, live status (`LEXDESK CPU -- RAM -- 10.0.2.15`)
-  and a clock. Each monitor head renders its own LexBar.
+  title, an `SLA` QoS badge, live status (`LEXDESK <N> CPUs  <size> RAM`) and
+  a `HH:MM:SS` clock. Each monitor head renders its own LexBar.
 - **Tiled terminals.** The shell is `/bin/sh`, the Lexell BusyBox port of
   **ash**, with all 334 BusyBox applets hard-linked to `/bin/busybox`. Split
   panes, tabs, mouse focus, scrollback and font zoom work in the terminal
@@ -197,8 +203,9 @@ flowchart LR
 
 ## Limitations and security
 
-- **Single-user kiosk session.** `lexinit`, the desktop and applications run in
-  one root session with no login manager, sandbox or display-server
+- **Single-user root session.** `lexinit`, the desktop, services and
+  applications all run as root (UID 0) in one session with no login manager,
+  user accounts, per-user file permissions, sandbox or display-server
   authentication. Any process that can connect to `/run/lexui.sock` can drive
   the desktop; run only trusted software.
 - **Full-screen app workspaces.** LexUI apps open as full-screen workspaces
