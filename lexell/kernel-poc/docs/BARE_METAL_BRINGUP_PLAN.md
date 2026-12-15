@@ -1,4 +1,4 @@
-# Bare-Metal LexSysplex Bring-Up Plan (Milestone BM1)
+# Bare-Metal LexPlex Bring-Up Plan (Milestone BM1)
 
 ## Overview & Current Readiness
 Roughly 70% of the bare-metal foundation is already built and verified in the codebase:
@@ -9,7 +9,7 @@ Roughly 70% of the bare-metal foundation is already built and verified in the co
 * VT-d and AMD-Vi IOMMU page tables
 * Ring-0 NVMe driver + Ring-3 `LexVFIO` drivers (`e1000e`, `xHCI` USB 3.x)
 
-However, Gates 47–52 currently rely on QEMU `virtio-net`, `virtio-blk` (`/dev/vda`, `/dev/vdb`), KVM `pvclock`, and PCI Bus 0 topology. Below are the **six concrete codebase gaps** required to boot a live `LexSysplex` cell across physical servers, keeping total Ring-0 additions around `~580` LOC (well within the `< 35,000` Ring-0 LOC budget).
+However, Gates 47–52 currently rely on QEMU `virtio-net`, `virtio-blk` (`/dev/vda`, `/dev/vdb`), KVM `pvclock`, and PCI Bus 0 topology. Below are the **six concrete codebase gaps** required to boot a live `LexPlex` cluster across physical servers, keeping total Ring-0 additions around `~580` LOC (well within the `< 35,000` Ring-0 LOC budget).
 
 ---
 
@@ -54,9 +54,9 @@ However, Gates 47–52 currently rely on QEMU `virtio-net`, `virtio-blk` (`/dev/
 * **Problem:** `gate47_init.c` reads node identity/keys from QEMU's `/dev/vdb` `config-2` drive and embeds Gate 48–52 test logic. Physical Top-of-Rack switches also take 1–3 seconds for link training / STP forwarding and cache L2 MACs for external VIPs.
 * **Fix (`0` Ring-0 LOC — Ring-3 `lexinit` & `lexplex`):**
   * Replace `gate47_init.c` with production `lexinit` probing config sources in order:
-    1. **iPXE / UEFI HTTP Boot Initrd:** BMC/PXE loads `kernel.elf`, `lexfsd.elf`, `lexinit.elf`, and node identity into RAM; `lexinit` mounts local NVMe `ext4` for `/var/lexcas` and `/mnt/sysplex.db` while keeping `/run/secrets` strictly in `tmpfs`.
+    1. **iPXE / UEFI HTTP Boot Initrd:** BMC/PXE loads `kernel.elf`, `lexfsd.elf`, `lexinit.elf`, and node identity into RAM; `lexinit` mounts local NVMe `ext4` for `/var/lexcas` and `/mnt/lexplex.db` while keeping `/run/secrets` strictly in `tmpfs`.
     2. **GPT Partition 3 (`LEXCFG`) or USB Flash Drive (`cidata` label via `xhci_drv`)** for standalone appliance deployments.
-  * Emit Gratuitous ARP (`GARP`) announcements from `Sysplex Distributor` whenever an external North-South ingress VIP fails over between physical servers (east-west `100.64.0.0/10` VIPs already route over `LexWire` node IPs without L2 ARP movement).
+  * Emit Gratuitous ARP (`GARP`) announcements from `LexIngress` whenever an external North-South ingress VIP fails over between physical servers (east-west `100.64.0.0/10` VIPs already route over `LexWire` node IPs without L2 ARP movement).
 
 ---
 

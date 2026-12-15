@@ -2,7 +2,7 @@
 
 **Target Audience:** Autonomous Coding Agent & Systems Engineers  
 **Hardware Baseline:** x86-64-v3 (Intel Haswell 2013+ / AMD Excavator 2015+), Pure 64-bit UEFI, PCIe Gen3+, MSI-X, and IOMMU (Intel VT-d / AMD-Vi)  
-**Core Mandate:** Never recreate Linux's 30-million-line Ring-0 `drivers/` monolith. Keep the Ring-0 Lexell kernel permanently under **`35,000` LOC** (verified at **`34,768` LOC** with 203 Linux syscalls, 64-core SMP, `LexLPAR`, `LexWire`, all four Driver Milestones M1–M4, and full Bare-Metal Bring-Up **BM1** live on KVM!) by targeting standardized modern ring-buffer silicon natively and running complex vendor drivers as **IOMMU-fenced Ring-3 user-space processes** over zero-syscall `lexring` SPSC queues, `LXL_OP_GRANT_PAGES` zero-copy page transfers, and `SYS_LEXELL_NETDEV_ATTACH` L2 Ethernet bridging.
+**Core Mandate:** Never recreate Linux's 30-million-line Ring-0 `drivers/` monolith. Keep the Ring-0 Lexell kernel permanently under **`35,000` LOC** (verified at **`34,768` LOC** with 203 Linux syscalls, 64-core SMP, `LexVM`, `LexWire`, all four Driver Milestones M1–M4, and full Bare-Metal Bring-Up **BM1** live on KVM!) by targeting standardized modern ring-buffer silicon natively and running complex vendor drivers as **IOMMU-fenced Ring-3 user-space processes** over zero-syscall `lexring` SPSC queues, `LXL_OP_GRANT_PAGES` zero-copy page transfers, and `SYS_LEXELL_NETDEV_ATTACH` L2 Ethernet bridging.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-vfio-iommu-dark.svg">

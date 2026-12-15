@@ -1,15 +1,15 @@
-# LexSysplex: Mainframe Clustering Without Kubernetes
+# LexPlex: Mainframe Clustering Without Kubernetes
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md)*
 
 Running an app reliably across 3 to 16 servers today usually means adopting a massive stack — Docker, `containerd`, Kubernetes, `etcd`, virtual overlay networks, `iptables`, and Envoy sidecar proxies. That plumbing adds **millions of lines of code** and burns gigabytes of memory on every server just to ship files, route traffic, and restart failed apps.
 
-**LexSysplex** replaces that entire stack with a **single tiny daemon (`652 KiB` of memory)** plus a small built-in routing table inside LexKernel. You get fast deployments, priority-aware networking, millisecond automatic failover when a server dies, and zero-reboot kernel upgrades — without needing a dedicated platform team to babysit Kubernetes.
+Inspired by five decades of fault-tolerant mainframe engineering (such as Tandem NonStop process pairs and classic multi-node clustering), **LexPlex** brings sub-millisecond failover and WLM-style end-to-end SLA scheduling to commodity x86-64 servers. **LexPlex** replaces that entire stack with a **single tiny daemon (`652 KiB` of memory)** plus a small built-in routing table inside LexKernel. You get fast deployments, priority-aware networking, millisecond automatic failover when a server dies, and zero-reboot kernel upgrades — without needing a dedicated platform team to babysit Kubernetes.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-light.svg">
-  <img alt="LexSysplex 3-node architecture overview showing 652 KiB control plane, 5 ms deploys, zero-overlay VIP routing, 2-4 ms failover, and 1.6 ms signed canary kernel hot-swaps" src="../../docs/charts/lexkernel-sysplex-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-light.svg">
+  <img alt="LexPlex 3-node architecture overview showing 652 KiB control plane, 5 ms deploys, zero-overlay VIP routing, 2-4 ms failover, and 1.6 ms signed canary kernel hot-swaps" src="../../docs/charts/lexkernel-plex-light.svg">
 </picture>
 
 ---
@@ -23,9 +23,9 @@ The `3–16` server range is an **intentional safety boundary**, not a limit on 
 - **How you scale to hundreds or thousands of servers:** You don't stretch one cluster bigger — you run **multiple independent cells** side by side behind a standard load balancer. Because cells share zero control-plane state, an outage or bad rollout in Cell A can never touch Cell B.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-cells-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-cells-light.svg">
-  <img alt="Side-by-side diagram contrasting a giant 500-node monolithic Kubernetes cluster with shared fate against independent 3 to 16 server LexSysplex cells behind a standard external load balancer" src="../../docs/charts/lexkernel-sysplex-cells-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-cells-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-cells-light.svg">
+  <img alt="Side-by-side diagram contrasting a giant 500-node monolithic Kubernetes cluster with shared fate against independent 3 to 16 server LexPlex cells behind a standard external load balancer" src="../../docs/charts/lexkernel-plex-cells-light.svg">
 </picture>
 
 ---
@@ -33,12 +33,12 @@ The `3–16` server range is an **intentional safety boundary**, not a limit on 
 ## How the five pieces fit together
 
 ### 1. A tiny cluster brain that doesn't hammer your disks
-Traditional cluster databases like `etcd` burn gigabytes of RAM and constantly write heartbeats and status churn to disk. LexSysplex splits the job in two:
+Traditional cluster databases like `etcd` burn gigabytes of RAM and constantly write heartbeats and status churn to disk. LexPlex splits the job in two:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-raft-compare-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-raft-compare-light.svg">
-  <img alt="Comparison and bar charts contrasting Kubernetes + etcd (~1.2-1.5 GiB RAM, 1,000-3,000 ms elections) and K3s/Nomad (~300-500 MiB) against LexSysplex's embedded Raft control plane (652 KiB RAM, 7-8 ms election, 0 idle disk writes)" src="../../docs/charts/lexkernel-sysplex-raft-compare-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-raft-compare-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-raft-compare-light.svg">
+  <img alt="Comparison and bar charts contrasting Kubernetes + etcd (~1.2-1.5 GiB RAM, 1,000-3,000 ms elections) and K3s/Nomad (~300-500 MiB) against LexPlex's embedded Raft control plane (652 KiB RAM, 7-8 ms election, 0 idle disk writes)" src="../../docs/charts/lexkernel-plex-raft-compare-light.svg">
 </picture>
 
 - **Cluster state (saved safely across 3–5 voters + up to 11 learners):** Only real changes — which services should run, where they are placed, cluster membership, and approved kernel versions — are written to disk, protected by cryptographic server-to-server authentication. Cells grow dynamically from **3 to 16 servers** via single-step `Voter` + `Learner` joins (`POST /cluster/nodes`): keeping 3–5 voters preserves **`7–8 ms` elections** and sub-millisecond commits while additional servers join as authenticated learners with automatic promotion if a voter is decommissioned (**`652 KiB` RAM**, verified across **1,000 simulated crash & network-split runs** with zero corruption).
@@ -54,9 +54,9 @@ Traditional containers bundle whole Linux filesystems into `100–500 MiB` compr
 **LexCAS gets rid of tarballs, unzipping, and layered filesystems** while still running both native binaries and your existing Linux apps:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-oci-vs-lexcas-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-oci-vs-lexcas-light.svg">
-  <img alt="Side-by-side comparison and bar charts contrasting Traditional Docker/OCI containers against LexCAS + Zero-Copy RAM Sharing across cold deploy time (5-7 ms vs 2,000-10,000 ms) and 30-service shared RAM deduplication" src="../../docs/charts/lexkernel-sysplex-oci-vs-lexcas-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-oci-vs-lexcas-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-oci-vs-lexcas-light.svg">
+  <img alt="Side-by-side comparison and bar charts contrasting Traditional Docker/OCI containers against LexCAS + Zero-Copy RAM Sharing across cold deploy time (5-7 ms vs 2,000-10,000 ms) and 30-service shared RAM deduplication" src="../../docs/charts/lexkernel-plex-oci-vs-lexcas-light.svg">
 </picture>
 
 - **Store shared libraries once, not 30 times:** Any app or unpacked Linux container directory is automatically split into small 64 KiB content-addressed pieces. Proven live with two distinct `3.8 MiB` dynamically-linked Linux (`glibc`) container trees (`oci-web` and `oci-worker`): **`99.5%` of bytes (`59` of `61` chunks)** were deduplicated and hardlinked directly on disk — only `17 KiB` of unique files crossed the network for the second container!
@@ -73,7 +73,7 @@ Kubernetes networking usually layers CoreDNS pods, virtual Ethernet pairs, softw
 
 > Suppose your **Web Frontend** on Server 2 needs to call your **Payments Service**.
 >
-> 1. When you deploy `payments`, LexSysplex **automatically assigns it a permanent cluster IP** (like `100.64.0.10`, saved in Raft so re-deploys keep the exact same address) and registers `payments.lex` in every server's built-in DNS.
+> 1. When you deploy `payments`, LexPlex **automatically assigns it a permanent cluster IP** (like `100.64.0.10`, saved in Raft so re-deploys keep the exact same address) and registers `payments.lex` in every server's built-in DNS.
 > 2. Your frontend code simply connects to **`payments.lex:8080`** (or `payments.svc.lex` / `payments`) using standard Linux DNS & sockets — **zero hardcoded IPs, zero CoreDNS cluster, zero sidecar proxies, zero firewall rules**. `lexplex`'s local UDP `:53` responder answers from memory in **`~1.7 ms`**.
 > 3. LexKernel looks up `100.64.0.10:8080` in a built-in O(1) kernel routing table (supporting up to **1,024 cluster VIPs**) and automatically picks the healthiest, least-busy copy of Payments (say, on Server 1). On bare-metal switches, external North-South VIP failovers also broadcast Gratuitous ARP (`GARP`) announcements automatically so physical switches re-learn MACs immediately.
 > 4. Before the packet leaves Server 2, LexKernel stamps a **16-byte tag** onto it carrying two things: the request's **priority level** (for example, *Latency-Sensitive*) and the **exact version number** of the Payments instance it expects to reach — sized to travel cleanly across cloud networks like OpenStack with zero packet fragmentation.
@@ -82,9 +82,9 @@ Kubernetes networking usually layers CoreDNS pods, virtual Ethernet pairs, softw
 >    - **Zero cross-tenant leaks:** If Payments on Server 1 just crashed and its port was recycled by another app, the version tag won't match — Server 1 immediately rejects the stale packet in microseconds and Server 2 transparently retries the new healthy instance.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-lexwire-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-lexwire-light.svg">
-  <img alt="Diagram illustrating the Web Frontend on Server 2 connecting to Payments Service on Server 1 via LexWire: built-in 4 KiB routing table, 16-byte priority and version tag, OpenStack-safe packet sizing, and instant stale-version rejection" src="../../docs/charts/lexkernel-sysplex-lexwire-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-lexwire-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-lexwire-light.svg">
+  <img alt="Diagram illustrating the Web Frontend on Server 2 connecting to Payments Service on Server 1 via LexWire: built-in 4 KiB routing table, 16-byte priority and version tag, OpenStack-safe packet sizing, and instant stale-version rejection" src="../../docs/charts/lexkernel-plex-lexwire-light.svg">
 </picture>
 
 ---
@@ -93,14 +93,14 @@ Kubernetes networking usually layers CoreDNS pods, virtual Ethernet pairs, softw
 
 Most orchestrators treat every app the same way during a network hiccup — either killing healthy stateless services unnecessarily, or worse, accidentally starting a second database primary while the old one is still writing ("split-brain").
 
-LexSysplex asks you to pick one of **two clear rules per service**:
+LexPlex asks you to pick one of **two clear rules per service**:
 - **Keep serving (`Survive`) — for stateless web apps and caches:** If a server temporarily loses contact with the rest of the cluster, its stateless apps **stay up and keep serving** instead of being needlessly killed.
 - **Strict single-writer (`FenceOnLeaseExpiry`) — for databases and ledgers:** The active primary mirrors every write to a hot standby on another server before saying "OK" to the caller, and holds a short 250 ms lease renewed by the cluster every 50 ms.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-failover-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-failover-light.svg">
-  <img alt="Timeline diagram showing zero-split-brain hard failover after killing Server 1: 250 ms lease + 20 ms guard band followed by 2-4 ms in-memory promotion on Server 2 with 0 lost commits" src="../../docs/charts/lexkernel-sysplex-failover-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-failover-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-failover-light.svg">
+  <img alt="Timeline diagram showing zero-split-brain hard failover after killing Server 1: 250 ms lease + 20 ms guard band followed by 2-4 ms in-memory promotion on Server 2 with 0 lost commits" src="../../docs/charts/lexkernel-plex-failover-light.svg">
 </picture>
 
 - **Zero split-brain guaranteed:** If the primary gets cut off from the cluster, it stops itself *before* its lease expires. The surviving servers wait out the remaining lease plus a 20 ms safety buffer, then promote the hot standby in **2 to 4 milliseconds** — with its memory already warm.
@@ -113,28 +113,28 @@ LexSysplex asks you to pick one of **two clear rules per service**:
 
 Patching a Linux fleet normally means draining traffic off one machine at a time, rebooting it, waiting minutes for it to come back, and hoping nothing breaks.
 
-LexSysplex rolls out kernel security updates across the cell **without rebooting a single server or dropping a single connection**:
+LexPlex rolls out kernel security updates across the cell **without rebooting a single server or dropping a single connection**:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-canary-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-canary-light.svg">
-  <img alt="Flowchart showing cryptographic signature verification, 1.7 ms live canary hot-swap on Server 1, healthy fleet rollout across remaining servers, or automatic 1.6 ms rollback and rollout abort on fault detection" src="../../docs/charts/lexkernel-sysplex-canary-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-canary-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-canary-light.svg">
+  <img alt="Flowchart showing cryptographic signature verification, 1.7 ms live canary hot-swap on Server 1, healthy fleet rollout across remaining servers, or automatic 1.6 ms rollback and rollout abort on fault detection" src="../../docs/charts/lexkernel-plex-canary-light.svg">
 </picture>
 
 - **Cryptographically signed updates only:** Every kernel upgrade must carry a valid operator signature verified against root keys kept strictly in memory (never written to disk). Unsigned or tampered images are rejected immediately with `403 Forbidden`.
-- **One canary server first:** LexSysplex live-upgrades **Server 1 first** in **~1.7 milliseconds** while active traffic keeps flowing (**zero dropped requests, zero app restarts**).
-- **Automatic rollback if anything goes wrong:** After the canary swaps, LexSysplex watches its built-in fault recorder. If the new kernel triggers an error, Server 1 **automatically reverts to the previous kernel in ~1.6 ms** and cancels the rollout — so the rest of the cluster is never even touched.
+- **One canary server first:** LexPlex live-upgrades **Server 1 first** in **~1.7 milliseconds** while active traffic keeps flowing (**zero dropped requests, zero app restarts**).
+- **Automatic rollback if anything goes wrong:** After the canary swaps, LexPlex watches its built-in fault recorder. If the new kernel triggers an error, Server 1 **automatically reverts to the previous kernel in ~1.6 ms** and cancels the rollout — so the rest of the cluster is never even touched.
 
 ---
 
 ## Metrics, Audit Trails & Enterprise Monitoring
 
-Instead of installing separate metrics exporters, log shippers, and security agents on every server, LexSysplex plugs straight into the monitoring tools you already run — with **zero extra agents and zero disk overhead**:
+Instead of installing separate metrics exporters, log shippers, and security agents on every server, LexPlex plugs straight into the monitoring tools you already run — with **zero extra agents and zero disk overhead**:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-sysplex-observability-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-sysplex-observability-light.svg">
-  <img alt="Diagram showing live kernel counters, fault snapshots, and cluster state flowing directly through lexplex into Prometheus/Grafana and Splunk/Datadog/Elastic with zero sidecar agents" src="../../docs/charts/lexkernel-sysplex-observability-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-observability-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-observability-light.svg">
+  <img alt="Diagram showing live kernel counters, fault snapshots, and cluster state flowing directly through lexplex into Prometheus/Grafana and Splunk/Datadog/Elastic with zero sidecar agents" src="../../docs/charts/lexkernel-plex-observability-light.svg">
 </picture>
 
 - **Prometheus & Grafana (`GET /metrics`):** Every server exposes standard metrics out of the box — live CPU load, zero idle wakeups, fault counts, cluster consensus health, DNS queries/hits, `LexCAS` chunks & GC savings, auth rejections, and kernel upgrade/rollback totals.
@@ -146,11 +146,11 @@ Instead of installing separate metrics exporters, log shippers, and security age
 ## Try it yourself
 
 ```bash
-# Run all 9 live multi-VM LexSysplex cluster tests + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59)
-python3 lexell/kernel-poc/tests/test_sysplex_3node.py
+# Run all 9 live multi-VM LexPlex cluster tests + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59)
+python3 lexell/kernel-poc/tests/test_lexplex_3node.py
 
 # Run zero-virtio bare-metal NVMe + IOMMU e1000e L2 bridge + GARP + SNTP test (Gate 60)
 python3 lexell/kernel-poc/tests/test_bare_metal.py
 ```
 
-*Want the full low-level protocol, byte layout, and bare-metal plan? See [LexSysplex Engineering Specification](LEXSYSPLEX_PLAN.md) · [Bare-Metal Bring-Up Plan](BARE_METAL_BRINGUP_PLAN.md) · [Zero-Downtime Reliability & Live Hot-Swap](RELIABILITY_AND_HOTSWAP.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*
+*Want the full low-level protocol, byte layout, and bare-metal plan? See [LexPlex Engineering Specification](LEXPLEX_PLAN.md) · [Bare-Metal Bring-Up Plan](BARE_METAL_BRINGUP_PLAN.md) · [Zero-Downtime Reliability & Live Hot-Swap](RELIABILITY_AND_HOTSWAP.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*

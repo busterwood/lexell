@@ -11,10 +11,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_LPAR_CREATE  469
-#define SYS_LEXELL_LPAR_MAP_MEM 470
-#define SYS_LEXELL_LPAR_RUN     471
-#define SYS_LEXELL_LPAR_DESTROY 472
+#define SYS_LEXELL_VM_CREATE  469
+#define SYS_LEXELL_VM_MAP_MEM 470
+#define SYS_LEXELL_VM_RUN     471
+#define SYS_LEXELL_VM_DESTROY 472
 
 #define VMEXIT_INTR     0x060ULL
 #define VMEXIT_HLT      0x078ULL
@@ -34,7 +34,7 @@
 #define GUEST_RSP_GPA   0x80000ULL
 #define GUEST_FAULT_GPA 0x20000000ULL
 
-struct LparRunState {
+struct LexVmRunState {
     uint64_t rax;
     uint64_t rbx;
     uint64_t rcx;
@@ -60,7 +60,7 @@ struct LparRunState {
     uint64_t nRip;
 };
 
-struct HiperSocketRing {
+struct LexLinkRing {
     volatile uint32_t req_seq;
     volatile uint32_t resp_seq;
     volatile uint64_t req_payload;
@@ -79,20 +79,20 @@ static long raw_syscall4(long nr, long a1, long a2, long a3, long a4) {
     return ret;
 }
 
-static long lpar_create(void) {
-    return raw_syscall4(SYS_LEXELL_LPAR_CREATE, 0, 0, 0, 0);
+static long lexvm_create(void) {
+    return raw_syscall4(SYS_LEXELL_VM_CREATE, 0, 0, 0, 0);
 }
 
-static long lpar_map_mem(long vm_id, uint64_t user_va, uint64_t gpa, uint64_t page_count) {
-    return raw_syscall4(SYS_LEXELL_LPAR_MAP_MEM, vm_id, (long)user_va, (long)gpa, (long)page_count);
+static long lexvm_map_mem(long vm_id, uint64_t user_va, uint64_t gpa, uint64_t page_count) {
+    return raw_syscall4(SYS_LEXELL_VM_MAP_MEM, vm_id, (long)user_va, (long)gpa, (long)page_count);
 }
 
-static long lpar_run(long vm_id, struct LparRunState *st) {
-    return raw_syscall4(SYS_LEXELL_LPAR_RUN, vm_id, (long)(uintptr_t)st, 0, 0);
+static long lexvm_run(long vm_id, struct LexVmRunState *st) {
+    return raw_syscall4(SYS_LEXELL_VM_RUN, vm_id, (long)(uintptr_t)st, 0, 0);
 }
 
-static long lpar_destroy(long vm_id) {
-    return raw_syscall4(SYS_LEXELL_LPAR_DESTROY, vm_id, 0, 0, 0);
+static long lexvm_destroy(long vm_id) {
+    return raw_syscall4(SYS_LEXELL_VM_DESTROY, vm_id, 0, 0, 0);
 }
 
 static uint64_t now_ns(void) {
@@ -111,7 +111,7 @@ static int cmp_u64(const void *a, const void *b) {
 
 static const uint8_t GUEST_MICROKERNEL[] = {
     0xbe, 0x00, 0x80, 0x01, 0x00,
-    0xb9, 0x14, 0x00, 0x00, 0x00,
+    0xb9, 0x12, 0x00, 0x00, 0x00,
     0x66, 0xba, 0xf8, 0x03,
     0xac,
     0xee,
@@ -166,43 +166,43 @@ int main(void) {
     pd[0]   = 0x00000000ULL | 0x83ULL;
     pd[256] = GUEST_FAULT_GPA | 0x83ULL;
 
-    const char *hello = "LEXLPAR_GUEST_HELLO\n";
+    const char *hello = "LEXVM_GUEST_HELLO\n";
     memcpy(ram + GUEST_MSG_GPA, hello, strlen(hello));
     memcpy(ram + GUEST_CODE_GPA, GUEST_MICROKERNEL, sizeof(GUEST_MICROKERNEL));
 
-    long vm_id = lpar_create();
+    long vm_id = lexvm_create();
     if (vm_id < 0) {
-        fprintf(stderr, "lexvmm: lpar_create failed rc=%ld\n", vm_id);
+        fprintf(stderr, "lexvmm: lexvm_create failed rc=%ld\n", vm_id);
         return 1;
     }
-    long mrc = lpar_map_mem(vm_id, (uint64_t)(uintptr_t)ram, 0, GUEST_RAM_BYTES / 4096);
+    long mrc = lexvm_map_mem(vm_id, (uint64_t)(uintptr_t)ram, 0, GUEST_RAM_BYTES / 4096);
     if (mrc != 0) {
-        fprintf(stderr, "lexvmm: lpar_map_mem failed rc=%ld\n", mrc);
+        fprintf(stderr, "lexvmm: lexvm_map_mem failed rc=%ld\n", mrc);
         return 1;
     }
 
-    struct LparRunState st;
+    struct LexVmRunState st;
     memset(&st, 0, sizeof(st));
     st.rip = GUEST_CODE_GPA;
     st.rsp = GUEST_RSP_GPA;
     st.rflags = 0x2;
     st.cr3 = GUEST_PML4_GPA;
 
-    struct HiperSocketRing *hs = (struct HiperSocketRing *)(ram + GUEST_RING_GPA);
+    struct LexLinkRing *ll = (struct LexLinkRing *)(ram + GUEST_RING_GPA);
     char serial_buf[128];
     size_t serial_len = 0;
-    uint64_t hs_ops = 0;
-    uint64_t hs_lat_ns[100];
+    uint64_t ll_ops = 0;
+    uint64_t ll_lat_ns[100];
     uint64_t npf_caught = 0;
     uint64_t vmexits = 0;
     int halted = 0;
 
     for (int iter = 0; iter < 512 && !halted; iter++) {
         uint64_t t0 = now_ns();
-        long rrc = lpar_run(vm_id, &st);
+        long rrc = lexvm_run(vm_id, &st);
         uint64_t dt = now_ns() - t0;
         if (rrc != 0) {
-            fprintf(stderr, "lexvmm: lpar_run failed rc=%ld\n", rrc);
+            fprintf(stderr, "lexvmm: lexvm_run failed rc=%ld\n", rrc);
             return 1;
         }
         vmexits++;
@@ -221,15 +221,15 @@ int main(void) {
             }
             st.rip = (st.nRip > st.rip) ? st.nRip : (st.rip + 1);
         } else if (st.exitCode == VMEXIT_VMMCALL) {
-            uint32_t seq = hs->req_seq;
-            uint64_t payload = hs->req_payload;
-            hs->resp_checksum = (payload ^ 0xa5a55a5a00000000ULL) + (uint64_t)seq;
+            uint32_t seq = ll->req_seq;
+            uint64_t payload = ll->req_payload;
+            ll->resp_checksum = (payload ^ 0xa5a55a5a00000000ULL) + (uint64_t)seq;
             __asm__ volatile("" ::: "memory");
-            hs->resp_seq = seq;
-            if (hs_ops < 100) {
-                hs_lat_ns[hs_ops] = dt;
+            ll->resp_seq = seq;
+            if (ll_ops < 100) {
+                ll_lat_ns[ll_ops] = dt;
             }
-            hs_ops++;
+            ll_ops++;
             st.rip = (st.nRip > st.rip) ? st.nRip : (st.rip + 3);
         } else if (st.exitCode == VMEXIT_NPF) {
             if (st.exitInfo2 != GUEST_FAULT_GPA) {
@@ -256,22 +256,22 @@ int main(void) {
         }
     }
 
-    if (!halted || strcmp(serial_buf, "LEXLPAR_GUEST_HELLO") != 0 || hs_ops != 100 || npf_caught != 1) {
-        fprintf(stderr, "lexvmm: verification failed halted=%d serial='%s' hs_ops=%llu npf=%llu\n",
-                halted, serial_buf, (unsigned long long)hs_ops, (unsigned long long)npf_caught);
+    if (!halted || strcmp(serial_buf, "LEXVM_GUEST_HELLO") != 0 || ll_ops != 100 || npf_caught != 1) {
+        fprintf(stderr, "lexvmm: verification failed halted=%d serial='%s' ll_ops=%llu npf=%llu\n",
+                halted, serial_buf, (unsigned long long)ll_ops, (unsigned long long)npf_caught);
         return 1;
     }
 
-    if (lpar_destroy(vm_id) != 0) {
-        fprintf(stderr, "lexvmm: lpar_destroy failed\n");
+    if (lexvm_destroy(vm_id) != 0) {
+        fprintf(stderr, "lexvmm: lexvm_destroy failed\n");
         return 1;
     }
     munmap(ram, GUEST_RAM_BYTES);
 
-    qsort(hs_lat_ns, 100, sizeof(uint64_t), cmp_u64);
+    qsort(ll_lat_ns, 100, sizeof(uint64_t), cmp_u64);
     uint64_t sum_ns = 0;
-    for (int i = 0; i < 100; i++) sum_ns += hs_lat_ns[i];
-    uint64_t p50_us = hs_lat_ns[50] / 1000ULL;
+    for (int i = 0; i < 100; i++) sum_ns += ll_lat_ns[i];
+    uint64_t p50_us = ll_lat_ns[50] / 1000ULL;
     uint64_t avg_us = (sum_ns / 100ULL) / 1000ULL;
 
     int pfd[2];
@@ -289,9 +289,9 @@ int main(void) {
         uint8_t *cram = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (cram == MAP_FAILED) _exit(2);
         for (size_t off = 0; off < 65536; off += 4096) cram[off] = 0x5a;
-        long cvm = lpar_create();
+        long cvm = lexvm_create();
         if (cvm < 0) _exit(3);
-        if (lpar_map_mem(cvm, (uint64_t)(uintptr_t)cram, 0, 16) != 0) _exit(4);
+        if (lexvm_map_mem(cvm, (uint64_t)(uintptr_t)cram, 0, 16) != 0) _exit(4);
         char b = 'R';
         if (write(pfd[1], &b, 1) != 1) _exit(5);
         for (;;) sleep(10);
@@ -326,9 +326,9 @@ int main(void) {
         }
     }
 
-    printf("LEXLPAR_PASS guest_serial=\"%s\" hipersockets_ops=%llu p50_us=%llu avg_us=%llu npf_caught=%llu vmexits=%llu kill_reclaim=1\n",
+    printf("LEXVM_PASS guest_serial=\"%s\" lexlink_ops=%llu p50_us=%llu avg_us=%llu npf_caught=%llu vmexits=%llu kill_reclaim=1\n",
            serial_buf,
-           (unsigned long long)hs_ops,
+           (unsigned long long)ll_ops,
            (unsigned long long)p50_us,
            (unsigned long long)avg_us,
            (unsigned long long)npf_caught,

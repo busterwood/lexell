@@ -2612,7 +2612,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lpar_active=0 lpar_vmexits=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;

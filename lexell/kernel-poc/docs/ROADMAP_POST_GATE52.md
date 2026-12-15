@@ -1,9 +1,9 @@
-# LexKernel & LexSysplex: Post-Gate-52 Architectural Review & Agent Implementation Plan
+# LexKernel & LexPlex: Post-Gate-52 Architectural Review & Agent Implementation Plan
 
 **Recorded:** 2026-12-14 (actively executing alongside Gates 53–55 server-runtime push)
 **Current Live Baseline:** Gates 0–54 passing on `main` (`99db9e4d`) — 55 live QEMU/KVM gates (`0` leaked frames, `0 LOCK`, `0` kernel SIMD, `< 12 KiB` static stack depth):
-- Gates 0–46: Single-node LexKernel + Ring-3 `ext4` + `LexVFIO` + `LexLPAR`
-- Gates 47–52: 3-node live KVM `LexSysplex` cluster (`Raft`, `LexCAS`, `LexWire`, NonStop failover, canary `kexec_core`, multi-file OCI dedup, auto-VIP + embedded UDP-53 DNS)
+- Gates 0–46: Single-node LexKernel + Ring-3 `ext4` + `LexVFIO` + `LexVM`
+- Gates 47–52: 3-node live KVM `LexPlex` cluster (`Raft`, `LexCAS`, `LexWire`, sub-millisecond failover, canary `kexec_core`, multi-file OCI dedup, auto-VIP + embedded UDP-53 DNS)
 - Gate 53 (`6c24ddf0`): Unmodified **Go 1.27.4** multi-goroutine `net/http` + JSON server (`0.60 s`, `live_pages=58`)
 - Gate 54 (`99db9e4d`): Unmodified **PostgreSQL 18.7** (`initdb` + multi-process `postgres` + `psql` TCP ACID SQL, `4.66 s`, `192,597` syscalls, `e2fsck=0`, `live_pages=58`)
 - Gate 55 (in progress): Unmodified **Node.js 26.14** (V8 JIT + `libuv` + `http.createServer` + `crypto` + `fs.promises`, `200+` Linux syscalls)
@@ -39,13 +39,13 @@
 ## 3. Queued Engineering Tracks (Executed Immediately After Gate 55 Node.js)
 
 ### Track 1 (Milestone S7A): De-Monolith `user/lexplex.lxl` & Dynamic `3..16`-Node Cell Membership
-- Extract `runProbe..runProbe52` and `persistentVipLoadLoop` (`L3421..4745`) out of `user/lexplex.lxl` into `user/sysplex_probe.lxl` (test-only driver); remove debug routes `POST /saturate` and `POST /run-client` from production `lexplex`.
+- Extract `runProbe..runProbe52` and `persistentVipLoadLoop` (`L3421..4745`) out of `user/lexplex.lxl` into `user/lexplex_probe.lxl` (test-only driver); remove debug routes `POST /saturate` and `POST /run-client` from production `lexplex`.
 - Split `user/lexplex.lxl` (`4,982` LOC) into 7 focused modules: `lexplex.lxl`, `lexplex_conf.lxl`, `lexplex_gossip.lxl`, `lexplex_dns.lxl`, `lexplex_runtime.lxl`, `lexplex_ingress.lxl`, `lexplex_api.lxl`.
 - Parameterize `lexplex keygen --nodes N --base-ip <cidr>` ($3 \le N \le 16$) and implement single-step Raft `ConfChange` (`POST /cluster/nodes` -> `TREE_NODES`) with `3`- or `5`-node `Voter` quorum + authenticated `Learner` replicas for nodes `6..16` (with automatic promotion on voter decommission).
-- Acceptance: `lexplex` max RSS `<= 652 KiB`; Gates 47–52 pass via `sysplex_probe.lxl` + live dynamic join/eviction gate.
+- Acceptance: `lexplex` max RSS `<= 652 KiB`; Gates 47–52 pass via `lexplex_probe.lxl` + live dynamic join/eviction gate.
 
 ### Track 2 (Milestone S7B): Lock Down Control HTTP API (`:9442`), Tenant Management-Plane Fencing & Typed JSON
-- Require Ed25519 request signing (`X-Lex-Auth-Role`, `X-Lex-Timestamp` `+/- 60 s`, `X-Lex-Nonce` `4,096`-slot replay ring, `X-Lex-Signature`) on `:9442`, add signed `lexplex ctl` subcommands, bump `lexsysplex_auth_failures_total`, emit RFC 5424 `MSGID=AUTH_REJECT`.
+- Require Ed25519 request signing (`X-Lex-Auth-Role`, `X-Lex-Timestamp` `+/- 60 s`, `X-Lex-Nonce` `4,096`-slot replay ring, `X-Lex-Signature`) on `:9442`, add signed `lexplex ctl` subcommands, bump `lexplex_auth_failures_total`, emit RFC 5424 `MSGID=AUTH_REJECT`.
 - Bind `:9440` and `:9442` strictly to `cfg.ip` and reject tenant (`ServiceCtx.serviceId != 0`) `connect`/`sendto`/`sendmsg` to management ports `9440..9442` in Ring-0 `kernel/syscall_net.lxl` with `-EACCES`.
 - Replace ad-hoc substring JSON parsers (`parseJsonField`/`parseJsonInt`/etc.) in `lexplex*.lxl` and `lexcas.lxl` with derived Lexell `Serialize`/`Deserialize` records.
 

@@ -218,9 +218,9 @@ int main(void) {
         return 1;
     }
     struct stat st;
-    if (stat("/mnt/lost+found", &st) != 0 || stat("/mnt/etc/sysplex.conf", &st) != 0 ||
+    if (stat("/mnt/lost+found", &st) != 0 || stat("/mnt/etc/lexplex.conf", &st) != 0 ||
         stat("/mnt/bin/igc_drv", &st) != 0 || stat("/run/secrets", &st) != 0) {
-        printf("[gate60] FAIL missing NVMe ext4 mount, LEXCFG sysplex.conf, igc_drv, or /run/secrets\n");
+        printf("[gate60] FAIL missing NVMe ext4 mount, LEXCFG lexplex.conf, igc_drv, or /run/secrets\n");
         return 1;
     }
     int wfd = open("/mnt/bm1_nvme_ok.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
@@ -684,10 +684,10 @@ def main() -> int:
         print("PASS BM1 Compile: userspace/igc_drv.c built cleanly with -Wall -Wextra -Werror (gcc & musl)")
 
         # 2. Build UEFI GPT ext4 + LEXCFG NVMe disk image using build_uefi_disk.sh
-        lexcfg = tmpdir / "sysplex.conf"
+        lexcfg = tmpdir / "lexplex.conf"
         lexcfg.write_text(
             "node_id=0\nnode_role=voter\nip=10.42.0.11\nnetmask=255.255.255.0\n"
-            "gateway=10.42.0.1\nbcast=10.42.0.255\ndb_dir=/mnt/sysplex.db\n"
+            "gateway=10.42.0.1\nbcast=10.42.0.255\ndb_dir=/mnt/lexplex.db\n"
         )
         nvme_img = tmpdir / "nvme_bm1.img"
         e2e.run_checked(
@@ -826,7 +826,7 @@ def main() -> int:
             "[core 0] iommu: vt-d enabled",
             "[core 0] nvme-pci online (",
             "queues=2, msix=1)",
-            "[lexinit] provision source=gpt-LEXCFG -> /mnt/etc/sysplex.conf",
+            "[lexinit] provision source=gpt-LEXCFG -> /mnt/etc/lexplex.conf",
             "[lexinit] attached L2 bridge /bin/e1000e_drv (",
             "[gate60] secondary_pci_ok ",
             "[gate60] lexfsd_nvme_ext4_ok=1",

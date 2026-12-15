@@ -44,9 +44,9 @@
 .equ CL_MWAIT_EXPECTED,      300
 .equ CL_ARMED_DEADLINE_TSC,  304
 .equ CL_HHDM_BASE,           112
-.equ CL_LPAR_TABLE_PHYS,     44936
-.equ CL_LPAR_VMEXITS,        44944
-.equ CL_LPAR_PENDING_EXIT,   44958
+.equ CL_LEXVM_TABLE_PHYS,    44936
+.equ CL_LEXVM_VMEXITS,       44944
+.equ CL_LEXVM_PENDING_EXIT,  44958
 .equ CL_FAST_CLK_VCPU_VA,    44976
 .equ CL_FAST_CLK_BOOT_NS,    44984
 .equ CL_FAST_CLK_LAST_NS,    44992
@@ -796,7 +796,7 @@ lxl_do_svm_vmrun:
 .Lsvm_fpu_clean:
 
     mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
-    mov r15, qword ptr [rdi + CL_LPAR_TABLE_PHYS]
+    mov r15, qword ptr [rdi + CL_LEXVM_TABLE_PHYS]
     add r15, qword ptr [rdi + CL_HHDM_BASE]
     mov rbx, qword ptr [r15 + 0]
     mov rcx, qword ptr [r15 + 8]
@@ -856,8 +856,8 @@ lxl_do_svm_vmrun:
 
     add rsp, 16
     pop rdi
-    inc qword ptr [rdi + CL_LPAR_VMEXITS]
-    mov byte ptr [rdi + CL_LPAR_PENDING_EXIT], 1
+    inc qword ptr [rdi + CL_LEXVM_VMEXITS]
+    mov byte ptr [rdi + CL_LEXVM_PENDING_EXIT], 1
     rdtsc
     shl rdx, 32
     or  rax, rdx

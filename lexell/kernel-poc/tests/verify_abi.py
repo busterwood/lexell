@@ -34,7 +34,7 @@ import "./ffdc"
 import "./vfio"
 import "./lexfs"
 import "./pty"
-import "./lpar"
+import "./lexvm"
 import "./net"
 import "./vfs"
 
@@ -60,9 +60,9 @@ pub fn bspMain(
     s: &lexfs.LexFsShmHdr,
     t: &tcb.EpollWatch,
     u: &pty.PtySlot,
-    v: &lpar.LparRunState,
-    w: &lpar.LparSlot,
-    x2: &lpar.LparTable,
+    v: &lexvm.LexVmRunState,
+    w: &lexvm.LexVmSlot,
+    x2: &lexvm.LexVmTable,
     y2: &net.TcpSocket,
     z2: &vfs.VfsNode,
     sc: &tcb.ServiceCtx
@@ -257,16 +257,16 @@ ABI_SPECS = [
         "f_hhdmBase": 112,
         "f_apicIds": 41296,
         "f_ptyTablePhys": 44920,
-        "f_lparHsavePhys": 44928,
-        "f_lparTablePhys": 44936,
-        "f_lparVmExits": 44944,
+        "f_lexVmHsavePhys": 44928,
+        "f_lexVmTablePhys": 44936,
+        "f_lexVmExits": 44944,
         "f_svmCapable": 44952,
         "f_vmxCapable": 44953,
         "f_catCapable": 44954,
         "f_catCosCount": 44955,
-        "f_lparActiveCount": 44956,
-        "f_lparPendingExit": 44958,
-        "f_lparCurCos": 44959,
+        "f_lexVmActiveCount": 44956,
+        "f_lexVmPendingExit": 44958,
+        "f_lexVmCurCos": 44959,
         "f_fastClkVcpuVa": 44976,
         "f_fastClkBootNs": 44984,
         "f_fastClkLastNs": 44992,
@@ -276,7 +276,7 @@ ABI_SPECS = [
     ("TcpSocket", "net_TcpSocket", None, 128, {}),
     ("VfsNode", "vfs_VfsNode", None, 128, {}),
     ("PtySlot", "pty_PtySlot", None, 256, {}),
-    ("LparRunState", "lpar_LparRunState", 184, None, {
+    ("LexVmRunState", "lexvm_LexVmRunState", 184, None, {
         "f_rax": 0,
         "f_rip": 120,
         "f_rsp": 128,
@@ -287,7 +287,7 @@ ABI_SPECS = [
         "f_exitInfo2": 168,
         "f_nRip": 176,
     }),
-    ("LparSlot", "lpar_LparSlot", 160, None, {
+    ("LexVmSlot", "lexvm_LexVmSlot", 160, None, {
         "f_gprs": 0,
         "f_vmcbPhys": 128,
         "f_iopmPhys": 136,
@@ -296,7 +296,7 @@ ABI_SPECS = [
         "f_ownerTcbIdx": 154,
         "f_used": 155,
     }),
-    ("LparTable", "lpar_LparTable", 672, None, {
+    ("LexVmTable", "lexvm_LexVmTable", 672, None, {
         "f_activeVmcbPhys": 0,
         "f_activeGprsVa": 8,
         "f_hostVmcbPhys": 16,
@@ -422,8 +422,8 @@ def verify_assembly_constants() -> None:
         "CL_NVME_IRQS": 240, "CL_VFIO_IRQ_PENDING": 254, "CL_HAS_PCID": 255, "CL_VFIO_IRQS": 264,
         "CL_LAST_TSC": 272, "CL_NEXT_QUANTUM_TSC": 280, "CL_MWAIT_ADDR": 288,
         "CL_MWAIT_HINT": 296, "CL_MWAIT_EXPECTED": 300, "CL_ARMED_DEADLINE_TSC": 304,
-        "CL_HHDM_BASE": 112, "CL_LPAR_TABLE_PHYS": 44936,
-        "CL_LPAR_VMEXITS": 44944, "CL_LPAR_PENDING_EXIT": 44958,
+        "CL_HHDM_BASE": 112, "CL_LEXVM_TABLE_PHYS": 44936,
+        "CL_LEXVM_VMEXITS": 44944, "CL_LEXVM_PENDING_EXIT": 44958,
         "CL_FAST_CLK_VCPU_VA": 44976, "CL_FAST_CLK_BOOT_NS": 44984,
         "CL_FAST_CLK_LAST_NS": 44992,
         "CL_SIG_FPU_HVA0": 45024, "CL_SIG_FPU_HVA1": 45032,

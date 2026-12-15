@@ -45,15 +45,15 @@ Verified live in **Gate 42** without adding a single `LOCK` instruction or kerne
 
 ---
 
-## 4. Built-In Mainframe Hypervisor (`LexLPAR` & `HiperSockets`)
+## 4. Built-In Bare-Metal Hypervisor (`LexVM` & `LexLink`)
 
 Verified live under nested AMD-V KVM (`-cpu host,+svm`) in **Gate 46**, LexKernel adds hardware virtualization in just **`+850` lines of Ring-0 code** (zero legacy device emulation in Ring 0):
 
 - **Single-stack hardware `VMRUN` + 4-level `NPT` / `EPT`:** Runs 64-bit guest micro-kernels directly on hardware virtualization with zero sleeping kernel stacks and strict 4-level nested page-table memory isolation (`EXIT_NPF` trapped cleanly on out-of-bounds guest access).
 - **Firecracker-style Ring-3 VMM (`lexvmm`):** All virtual consoles, storage, and networking live safely in Ring 3 — if `lexvmm` crashes or receives `SIGKILL`, Ring 0 automatically reclaims all VMCB, IOPM, and 4-level NPT frames with zero leaks (`live_pages == 22`).
-- **`9–13 µs` zero-copy `HiperSockets` IPC:** Guests share zero-copy ring memory with `lexvmm` via `vmmcall`, achieving **`9–13 µs`** guest-to-host round-trips even under nested virtualization.
+- **`9–13 µs` zero-copy `LexLink` IPC:** Guests share zero-copy ring memory with `lexvmm` via `vmmcall`, achieving **`9–13 µs`** guest-to-host round-trips even under nested virtualization.
 - **Hardware L3 Cache Isolation (`CAT` / `PQoS`):** Probes CPUID leaf `0x10` and partitions L3 cache ways by `EnclaveTag` on bare-metal silicon that exposes `RDT-A` MSRs.
 
 ---
 
-*See also: [Tickless Power Management Design](POWER_MANAGEMENT.md) · [Enterprise Guest & LexLPAR Virtualization Plan](VIRTUALIZATION_AND_LPAR.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*
+*See also: [Tickless Power Management Design](POWER_MANAGEMENT.md) · [Enterprise Guest & LexVM Virtualization Plan](VIRTUALIZATION_AND_LEXVM.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*

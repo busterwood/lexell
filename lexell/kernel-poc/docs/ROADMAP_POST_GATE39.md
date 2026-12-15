@@ -1,7 +1,7 @@
 # LexKernel Master Roadmap (Post-Gate-39)
 
 **Agreed Ring-0 Guardrails (User-Approved):**
-- **Ring-0 LOC Ceiling:** **`< 30,000` LOC** (`< 27,500` core OS + `< 2,500` `LexLPAR` hypervisor), paired with a **strict Ring-0 Privilege Rule**:
+- **Ring-0 LOC Ceiling:** **`< 30,000` LOC** (`< 27,500` core OS + `< 2,500` `LexVM` hypervisor), paired with a **strict Ring-0 Privilege Rule**:
   - *Allowed in Ring 0:* hardware-privileged mechanisms only (MMU/EPT/NPT, IOMMU VT-d/AMD-Vi, APIC/MSI-X/TSC/HWP/pvclock, `VMX`/`SVM`, minimal Tier-1 VirtIO/NVMe rings, single-stack scheduler, POSIX syscall bridges).
   - *Permanently Ring 3:* vendor NIC/USB/GPU drivers, on-disk filesystems (`ext2`/`ext4`), page caches, ACPI AML, `cloud-init`, VM device models. *(Optional future LOC valve: moving `net.lxl`+`syscall_net.lxl` `~3,078` LOC to Ring-3 `lexnetd`.)*
 - **Non-Negotiable Binary Invariants (Checked Every Gate):** `0` `LOCK` instructions, `0` kernel `XMM/YMM/ZMM`, `0` raw function pointers in state structs, static acyclic `< 12 KiB` stack proof (post-`-O`), `0` leaked physical frames, fixed **3.8 GHz (`LXL_BOOST=off`)** KVM benchmarks.
@@ -33,11 +33,11 @@
    - Order-9 Buddy PMM (`4 KiB..2 MiB`, dynamic COW refcounts), `2 MiB` `PTE_HUGE`, `CR4.PCID` + `PTE_GLOBAL`.
    - `256` FDs/process, `256` `epoll` watches, `64 KiB` sliding-window TCP (`64` sockets).
 4. **Milestone C1 (Phase 1 Virtualization) — Enterprise Cloud Guest Readiness (Gate 43):**
-   - Full spec: [VIRTUALIZATION_AND_LPAR.md](VIRTUALIZATION_AND_LPAR.md) (Phase 1).
+   - Full spec: [VIRTUALIZATION_AND_LEXVM.md](VIRTUALIZATION_AND_LEXVM.md) (Phase 1).
    - `CPUID 0x40000000` + KVM `pvclock`, multi-queue `virtio-net` (`VIRTIO_NET_F_MQ`), `virtio-rng`, ACPI power-button SCI clean shutdown, and zero-Python OpenStack `config-2` provisioning in `lexinit`.
 5. **Milestone G2 (Wave C) — `/dev/ptmx` PTYs & Native `LexUI` Graphical Task Manager on `/dev/fb0` (Gate 44):**
    - Full spec: [PRODUCTION_HARDENING_AND_GUI.md](PRODUCTION_HARDENING_AND_GUI.md) (Wave C).
    - `/dev/ptmx` + `/dev/pts/N` (`TIOCGWINSZ`/`SIGWINCH`, `Ctrl+C`), plus double-buffered Ring-3 `LexUI` Graphical Task Manager on `/dev/fb0` with live per-core bars, `0` kernel threads, `0` idle wakeups/s, WLM headroom, driver health, and embedded shell pane.
-6. **Milestone V1 (Phase 2 Virtualization, Post-G2) — `LexLPAR` Mainframe `PR/SM` Host & `HiperSockets` (Gate 45):**
-   - Full spec: [VIRTUALIZATION_AND_LPAR.md](VIRTUALIZATION_AND_LPAR.md) (Phase 2).
-   - `Intel VMX`/`AMD SVM` + `EPT`/`NPT` + `HiperSockets` (`virtio` over `SpscRing` + `SHARE_RO`) + `Intel CAT`/`AMD PQoS` + Ring-3 `lexvmm`.
+6. **Milestone V1 (Phase 2 Virtualization, Post-G2) — `LexVM` Hardware Partitioning Host & `LexLink` (Gate 45):**
+   - Full spec: [VIRTUALIZATION_AND_LEXVM.md](VIRTUALIZATION_AND_LEXVM.md) (Phase 2).
+   - `Intel VMX`/`AMD SVM` + `EPT`/`NPT` + `LexLink` (`virtio` over `SpscRing` + `SHARE_RO`) + `Intel CAT`/`AMD PQoS` + Ring-3 `lexvmm`.

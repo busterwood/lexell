@@ -1,4 +1,4 @@
-# LexKernel Virtualization Spec: Enterprise Guest Readiness (OpenStack/ESXi/Nitro) & `LexLPAR` Host Engine
+# LexKernel Virtualization Spec: Enterprise Guest Readiness (OpenStack/ESXi/Nitro) & `LexVM` Host Engine
 
 **Hardware Baseline:** `x86-64-v3` (Pure 64-bit UEFI, `Intel VT-x`/`EPT` + `VT-d`, `AMD-V`/`NPT` + `AMD-Vi`)  
 **Status Note:** AMD-Vi `IVRS` IOMMU (`Gate 35`), `CPUID 0x40000010` probing (`Gate 39`), and static `FADT`/`_S5_` soft power-off (`Gate 39`) are already implemented and live-verified on `main`.
@@ -24,9 +24,9 @@
 
 ---
 
-## Phase 2: `LexLPAR` Mainframe `PR/SM` Hardware Partitioning Host (Milestone V1 — Post-G2)
+## Phase 2: `LexVM` Bare-Metal Hypervisor & Hardware Partitioning Host (Milestone V1 — Post-G2)
 
 - **Core Principle:** Ring 0 provides **only** CPU virtualization containers (`Intel VMX` `VMCS` / `AMD SVM` `VMCB`), 4-level `EPT`/`NPT` nested page tables (`kernel/vm_ept.lxl`), and `iommu.lxl` VF passthrough (`~2,000–2,500 LOC`). Zero legacy device emulation in Ring 0; all virtual devices (`virtio-console`, `virtio-blk`, `virtio-net`) live in Firecracker-style Ring-3 `lexvmm`.
 - **Single-Stack vCPU Dispatch (`EntryMode.GuestVcpu`):** `VMCS.HOST_RSP = core.kernelRsp`; on any `VM-Exit`, hardware restores Core $K$'s empty 16 KiB stack, handles native IRQs directly, or forwards MMIO/PIO exits to Ring-3 `lexvmm` with zero sleeping kernel stacks and zero locks.
-- **`HiperSockets` Zero-Copy VM-to-Host IPC:** `lexvmm` backs the guest's `virtio-net`/`virtio-vsock` rings directly with `LexKernel` `SpscRing` + `LXL_OP_GRANT_PAGES` (`SHARE_RO`/`MOVE`) for `< 30 µs` memory-speed guest-to-`LexDB` IPC.
-- **Hardware L3 Cache Isolation (`Intel CAT` / `AMD PQoS`):** Program `IA32_L3_MASK_0..2` (`0xC90..0xC92`) and switch `MSR_IA32_PQR_ASSOC (0xC8F)` by `EnclaveTag` so noisy LPAR guests or batch jobs cannot evict `LexDB`'s hot L3 cache ways.
+- **`LexLink` Zero-Copy VM-to-Host IPC:** `lexvmm` backs the guest's `virtio-net`/`virtio-vsock` rings directly with `LexKernel` `SpscRing` + `LXL_OP_GRANT_PAGES` (`SHARE_RO`/`MOVE`) for `< 30 µs` memory-speed guest-to-`LexDB` IPC.
+- **Hardware L3 Cache Isolation (`Intel CAT` / `AMD PQoS`):** Program `IA32_L3_MASK_0..2` (`0xC90..0xC92`) and switch `MSR_IA32_PQR_ASSOC (0xC8F)` by `EnclaveTag` so noisy `LexVM` guests or batch jobs cannot evict `LexDB`'s hot L3 cache ways.

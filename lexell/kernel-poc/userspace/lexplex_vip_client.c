@@ -1,4 +1,4 @@
-/* userspace/sysplex_vip_client.c -- Gate 48: Standard POSIX client connecting to 100.64.0.10:8080 VIP */
+/* userspace/lexplex_vip_client.c -- Gate 48: Standard POSIX client connecting to 100.64.0.10:8080 VIP */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>

@@ -1,4 +1,4 @@
-/* userspace/sysplex_echo_svc.c -- Gate 48: Unmodified POSIX TCP service behind VIP + LexWire + memLimitPages */
+/* userspace/lexplex_echo_svc.c -- Gate 48: Unmodified POSIX TCP service behind VIP + LexWire + memLimitPages */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>

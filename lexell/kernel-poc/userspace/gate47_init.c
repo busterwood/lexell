@@ -1,4 +1,4 @@
-/* userspace/gate47_init.c -- Gate 47: 3-VM LexSysplex Init & OpenStack config-2 Bootstrap */
+/* userspace/gate47_init.c -- Gate 47: 3-VM LexPlex Init & OpenStack config-2 Bootstrap */
 #include "config2_probe.h"
 #include <stdlib.h>
 #include <sys/wait.h>
@@ -63,7 +63,7 @@ int main(void) {
     }
 
     (void)mkdir("/mnt/etc", 0755);
-    (void)mkdir("/mnt/sysplex.db", 0755);
+    (void)mkdir("/mnt/lexplex.db", 0755);
 
     struct config2_result cfg;
     if (cfg2_apply("/dev/vdb", "/mnt/etc/cloud_provisioned.txt", &cfg) != 0) {
@@ -73,8 +73,8 @@ int main(void) {
     printf("[gate47_init] %s provisioned ip=%s netmask=%s gw=%s in %ld us\n",
            cfg.hostname, cfg.ip, cfg.netmask, cfg.gateway, cfg.provision_us);
 
-    if (copy_file_sync("/etc/sysplex.conf", "/mnt/etc/sysplex.conf") != 0) {
-        fprintf(stderr, "[gate47_init] failed to copy /etc/sysplex.conf\n");
+    if (copy_file_sync("/etc/lexplex.conf", "/mnt/etc/lexplex.conf") != 0) {
+        fprintf(stderr, "[gate47_init] failed to copy /etc/lexplex.conf\n");
         return 3;
     }
     int is_gate48 = (stat("/etc/gate48", &st) == 0);
@@ -120,22 +120,22 @@ int main(void) {
     pid_t daemon_pid = fork();
     if (daemon_pid < 0) return 4;
     if (daemon_pid == 0) {
-        char *const argv[] = { "/bin/lexplex", "--conf", "/mnt/etc/sysplex.conf", NULL };
+        char *const argv[] = { "/bin/lexplex", "--conf", "/mnt/etc/lexplex.conf", NULL };
         execve("/bin/lexplex", argv, LEXPLEX_ENVP);
         fprintf(stderr, "[gate47_init] execve /bin/lexplex failed errno=%d\n", errno);
         _exit(127);
     }
 
     pid_t probe_pid = -1;
-    if (strcmp(cfg.hostname, "sysplex-node0") == 0) {
+    if (strcmp(cfg.hostname, "lexplex-node0") == 0) {
         usleep(150000);
         probe_pid = fork();
         if (probe_pid < 0) return 5;
         if (probe_pid == 0) {
             char *probe_flag = is_gate59 ? "--probe59" : (is_gate57 ? "--probe57" : (is_gate56 ? "--probe56" : (is_gate52 ? "--probe52" : (is_gate51 ? "--probe51" : (is_gate50 ? "--probe50" : (is_gate49 ? "--probe49" : (is_gate48 ? "--probe48" : "--probe")))))));
-            char *const argv[] = { "/bin/sysplex_probe", probe_flag, "--conf", "/mnt/etc/sysplex.conf", NULL };
-            execve("/bin/sysplex_probe", argv, LEXPLEX_ENVP);
-            fprintf(stderr, "[gate47_init] execve /bin/sysplex_probe %s failed errno=%d\n", probe_flag, errno);
+            char *const argv[] = { "/bin/lexplex_probe", probe_flag, "--conf", "/mnt/etc/lexplex.conf", NULL };
+            execve("/bin/lexplex_probe", argv, LEXPLEX_ENVP);
+            fprintf(stderr, "[gate47_init] execve /bin/lexplex_probe %s failed errno=%d\n", probe_flag, errno);
             _exit(127);
         }
         int pst = 0;

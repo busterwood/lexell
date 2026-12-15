@@ -5784,9 +5784,9 @@ def test_gate45_pty_and_lextaskman(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
-def test_gate46_lexlpar_nested_svm_hipersockets(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 46] Running LexLPAR Nested AMD-V SVM + 4-level NPT + Ring-3 lexvmm + HiperSockets + SIGKILL reclaim...")
-    g46_dir = tmpdir / "gate46_lexlpar"
+def test_gate46_lexvm_nested_svm_lexlink(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 46] Running LexVM Nested AMD-V SVM + 4-level NPT + Ring-3 lexvmm + LexLink + SIGKILL reclaim...")
+    g46_dir = tmpdir / "gate46_lexvm"
     boot_dir = g46_dir / "iso_root" / "boot"
     boot_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
@@ -5818,35 +5818,35 @@ def test_gate46_lexlpar_nested_svm_hipersockets(tmpdir: Path, kbuild: Path) -> N
 
     for marker in (
         "[core 0] virt: svm=1",
-        'guest_serial="LEXLPAR_GUEST_HELLO"',
-        "hipersockets_ops=100",
+        'guest_serial="LEXVM_GUEST_HELLO"',
+        "lexlink_ops=100",
         "npf_caught=1",
         "kill_reclaim=1",
         "svm=1",
-        "lpar_active=0",
+        "lexvm_active=0",
         "[core 0] process exited cleanly with status 0",
     ):
         if marker not in log:
             raise RuntimeError(f"Missing marker {marker!r} in Gate 46 log:\n{log}")
 
     vm_m = re.search(
-        r'LEXLPAR_PASS\s+guest_serial="LEXLPAR_GUEST_HELLO"\s+hipersockets_ops=(\d+)\s+'
+        r'LEXVM_PASS\s+guest_serial="LEXVM_GUEST_HELLO"\s+lexlink_ops=(\d+)\s+'
         r"p50_us=(\d+)\s+avg_us=(\d+)\s+npf_caught=(\d+)\s+vmexits=(\d+)\s+kill_reclaim=(\d+)",
         log,
     )
     if not vm_m:
-        raise RuntimeError(f"Could not parse LEXLPAR_PASS line in Gate 46 log:\n{log}")
-    hs_ops, p50_us, avg_us, npf_caught, vmexits, kill_reclaim = (int(x) for x in vm_m.groups())
-    if hs_ops != 100 or npf_caught != 1 or vmexits <= 100 or kill_reclaim != 1:
+        raise RuntimeError(f"Could not parse LEXVM_PASS line in Gate 46 log:\n{log}")
+    ll_ops, p50_us, avg_us, npf_caught, vmexits, kill_reclaim = (int(x) for x in vm_m.groups())
+    if ll_ops != 100 or npf_caught != 1 or vmexits <= 100 or kill_reclaim != 1:
         raise RuntimeError(
-            f"Gate 46 invalid LEXLPAR metrics: ops={hs_ops} npf={npf_caught} vmexits={vmexits} kill={kill_reclaim}\n{log}"
+            f"Gate 46 invalid LEXVM metrics: ops={ll_ops} npf={npf_caught} vmexits={vmexits} kill={kill_reclaim}\n{log}"
         )
     if p50_us >= 100:
-        raise RuntimeError(f"Gate 46 HiperSockets P50 latency >= 100 us: p50_us={p50_us}\n{log}")
+        raise RuntimeError(f"Gate 46 LexLink P50 latency >= 100 us: p50_us={p50_us}\n{log}")
 
-    pk_m = re.search(r"\[lexvmm\] proc_lexkernel:.*\blpar_vmexits=(\d+)\b", log)
+    pk_m = re.search(r"\[lexvmm\] proc_lexkernel:.*\blexvm_vmexits=(\d+)\b", log)
     if not pk_m or int(pk_m.group(1)) <= 100:
-        raise RuntimeError(f"Gate 46 /proc/lexkernel lpar_vmexits <= 100 or missing:\n{log}")
+        raise RuntimeError(f"Gate 46 /proc/lexkernel lexvm_vmexits <= 100 or missing:\n{log}")
     proc_vmexits = int(pk_m.group(1))
 
     tel_m = re.search(
@@ -5864,8 +5864,8 @@ def test_gate46_lexlpar_nested_svm_hipersockets(tmpdir: Path, kbuild: Path) -> N
         if line.strip():
             print(f"  {line}")
     print(
-        f"  PASS Gate 46 (LexLPAR Nested AMD-V SVM + 4-level NPT + HiperSockets + CAT): "
-        f"vmexits={vmexits} (proc={proc_vmexits}), hs_ops={hs_ops}, p50={p50_us}us, avg={avg_us}us, "
+        f"  PASS Gate 46 (LexVM Nested AMD-V SVM + 4-level NPT + LexLink + CAT): "
+        f"vmexits={vmexits} (proc={proc_vmexits}), ll_ops={ll_ops}, p50={p50_us}us, avg={avg_us}us, "
         f"npf_caught={npf_caught}, kill_reclaim={kill_reclaim}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
     )
 
@@ -5917,7 +5917,7 @@ def main() -> int:
         test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
         test_gate44_cloud_guest_openstack(tmpdir, kbuild)
         test_gate45_pty_and_lextaskman(tmpdir, kbuild)
-        test_gate46_lexlpar_nested_svm_hipersockets(tmpdir, kbuild)
+        test_gate46_lexvm_nested_svm_lexlink(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")

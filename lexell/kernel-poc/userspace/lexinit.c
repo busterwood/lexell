@@ -180,7 +180,7 @@ static int read_exact_line(int fd, char *out, size_t max_len) {
     return (pos > 0) ? 0 : -1;
 }
 
-static int run_bare_metal_sysplex(int argc, char **argv) {
+static int run_bare_metal_lexplex(int argc, char **argv) {
     struct stat st;
     int has_blk = (access("/dev/nvme0n1", F_OK) == 0 || access("/dev/vda", F_OK) == 0);
     if (has_blk) {
@@ -193,15 +193,15 @@ static int run_bare_metal_sysplex(int argc, char **argv) {
     (void)mkdir("/run/secrets", 0700);
     if (access("/mnt", W_OK) == 0) {
         (void)mkdir("/mnt/etc", 0755);
-        (void)mkdir("/mnt/sysplex.db", 0755);
+        (void)mkdir("/mnt/lexplex.db", 0755);
     }
 
     const char *active_conf = NULL;
-    const char *dst_conf = (access("/mnt", W_OK) == 0) ? "/mnt/etc/sysplex.conf" : "/tmp/sysplex.conf";
-    if (access("/etc/sysplex.conf", R_OK) == 0) {
-        printf("[lexinit] provision source=initrd (/etc/sysplex.conf, /run/secrets tmpfs)\n");
-        if (access("/mnt", W_OK) == 0) (void)copy_file_sync("/etc/sysplex.conf", "/mnt/etc/sysplex.conf");
-        active_conf = (access("/mnt/etc/sysplex.conf", R_OK) == 0) ? "/mnt/etc/sysplex.conf" : "/etc/sysplex.conf";
+    const char *dst_conf = (access("/mnt", W_OK) == 0) ? "/mnt/etc/lexplex.conf" : "/tmp/lexplex.conf";
+    if (access("/etc/lexplex.conf", R_OK) == 0) {
+        printf("[lexinit] provision source=initrd (/etc/lexplex.conf, /run/secrets tmpfs)\n");
+        if (access("/mnt", W_OK) == 0) (void)copy_file_sync("/etc/lexplex.conf", "/mnt/etc/lexplex.conf");
+        active_conf = (access("/mnt/etc/lexplex.conf", R_OK) == 0) ? "/mnt/etc/lexplex.conf" : "/etc/lexplex.conf";
     } else if (probe_gpt_lexcfg("/dev/nvme0n1", dst_conf) == 0 ||
                probe_gpt_lexcfg("/dev/vda", dst_conf) == 0) {
         printf("[lexinit] provision source=gpt-LEXCFG -> %s\n", dst_conf);
@@ -420,10 +420,10 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
     if ((argc > 1 && strcmp(argv[1], "--bare-metal") == 0) ||
-        access("/etc/sysplex.conf", R_OK) == 0 ||
+        access("/etc/lexplex.conf", R_OK) == 0 ||
         access("/etc/lexinit.baremetal", F_OK) == 0 ||
         access("/bin/lexplex", X_OK) == 0) {
-        return run_bare_metal_sysplex(argc, argv);
+        return run_bare_metal_lexplex(argc, argv);
     }
 
     if (access("/dev/vdb", R_OK) == 0) {
