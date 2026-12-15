@@ -1,0 +1,63 @@
+# Verification & Live KVM Gate Matrix (Gates 0–60)
+
+*[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
+
+Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gcc`** in the kernel build) and runs **61 live QEMU/KVM virtual-machine gates**, **`294` ABI static assertions**, and **`1,000` randomized Raft crash/partition fuzz runs**.
+
+---
+
+## 1. Hard Binary & Compile-Time Invariants (Checked Every Build)
+
+| Invariant | Verified Value | How It Is Enforced |
+|---|---|---|
+| **Ring-0 Kernel Size** | **`34,768` LOC** (`< 35,000` ceiling) | Includes 203 Linux syscalls, 64-core SMP, NVMe, `LexVFIO`, `LexVM`, and `LexWire` |
+| **Atomic CPU Locks in `kernel.elf`** | **`0` `LOCK` instructions** | `objdump` disassembly gate fails build on any `LOCK` prefix |
+| **Ring-0 SIMD / FPU Clobber** | **`0` `XMM/YMM/ZMM` instructions** | Pure-GPR `--kernel` codegen (`512B FXSAVE` strictly for Ring-3 tasks) |
+| **Kernel Call-Graph & Stack Depth** | **Acyclic, `< 12 KiB` worst-case** | Compiler static call-graph proof against the single `16 KiB` core stack |
+| **`CoreLocal` Hot-Swap ABI** | **`45,088 B <= 64 KiB`** (`CORE_SCHEMA_V2`) | `0` raw function pointers; `294` `_Static_assert`s (`verify_abi.py`) |
+| **Physical Memory & Disk Integrity** | **`0` leaked frames, `e2fsck -fn = 0`** | Checked across every single-VM, multi-VM, and `SIGKILL` recovery gate |
+
+---
+
+## 2. Highlight Gates Across LexKernel & LexPlex
+
+| Gate(s) | Subsystem | Live KVM Proof & Measured Result |
+|---|---|---|
+| **15, 19A, 33** | Fault Isolation & Shadow Pairs | Ring-0 bounds/panic traps write `/proc/ffdc` and kill **only 1 task** (`0` leaked frames); mid-commit traps fence core (`[FFDC TAINTED]`); Tandem shadow pair fails over in **`0 ms` tick delta**. |
+| **19B, 23, 24** | Millisecond Live Hot-Swap | `v1 → v2` kernel swap streams 64 pipe chunks and **`50/50` HTTP `200 OK`** with `0` dropped bytes; self-compiles + live-swaps inside itself in **`225 ms`**. |
+| **17, 18, 30** | WLM SLA, Chained I/O & Grants | `56 µs` saturated SLA P99 (`25%` reserved DMA slots); `44 µs` Disk→`CRC32Q`→TCP (`0` syscalls, bit-rot aborted with `-EBADMSG`); `3 µs` zero-copy `SHARE_RO` (**5.3× Linux**). |
+| **34–46** | `lexfsd`, `LexVFIO`, Cloud & `LexVM` | `SIGKILL`-resilient Ring-3 `ext4` beating Linux on `4K+fsync` & reads; `0` idle wakeups; `0.62 ms` cloud `config-2` boot; `9–13 µs` nested `LexVM` guest IPC; live `LexDB` WAL replay. |
+| **47, 56, 57** | `LexPlex` Raft, Scaling & Auth | `1,000`-run `SimNet` fuzz (`0` split-brain); `7–8 ms` 3-VM election at **`652 KiB` RSS**; live 4-VM online learner join & `73–95 ms` auto-promotion; Ed25519 `:9442` replay ring + Ring-0 `9440..9442` `-EACCES` fence. |
+| **48, 51, 59** | `LexCAS` Linux Containers & GC | `99.5%` dynamic `glibc` chunk dedup (**`4 ms` warm deploy**, `17 KiB` delta); **`636 KiB` RAM/extra container** across 8 concurrent containers; `uid 10000+` / `/proc` / signal / bind / fork-bomb fencing + `POST /cas/gc`. |
+| **49, 50, 52** | `2–4 ms` Failover, Canary & DNS | Hard `kill -9` on Primary VM promotes hot standby in **`2–4 ms`** (`25/25` ledger txns, **`0` lost commits**); `~1.7 ms` signed canary kernel rollout & **`~1.6 ms` FFDC auto-rollback**; `1.71 ms` `payments.lex` UDP `:53` DNS. |
+| **53, 54, 55** | Unmodified Go, Postgres & Node | Unmodified **Go `1.27.4`** (`0.60 s`), **PostgreSQL `18.7`** (`initdb` + `postgres` + `psql` ACID TCP, `4.74 s`), and **Node.js `v26.14.0`** (`145 MiB` V8 JIT + `libuv`, `1.46 s`). |
+| **58A, 58B, 60** | 16–64 Core Scale & Bare Metal | Boot-carved 64-core slabs live on **`-smp 16`** running **`331` sockets + `512` `LexWire` VIPs** (`0.87 s`); **zero-virtio** `q35` + PCIe NVMe + VT-d Ring-3 `e1000e` + `GARP` + SNTP (`0.67 s`). |
+
+*(For the exhaustive per-gate engineering log and low-level specifications, see [`lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md`](../../kernel-poc/docs/VERIFICATION_AND_GATES.md).)*
+
+---
+
+## 3. Reproduce the Entire Verification Suite Locally
+
+```bash
+# 1. Verify kernel struct ABI offsets, sizes & 294 static assertions
+python3 lexell/kernel-poc/tests/verify_abi.py
+
+# 2. Run host-side subsystem unit tests (IOMMU RMRR/IVMD, x2APIC, lexfsd)
+python3 lexell/kernel-poc/tests/test_kernel_subsystems.py
+
+# 3. Run all 47 single-server live QEMU/KVM gates (Gates 0–46)
+python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+
+# 4. Run all 9 LexPlex multi-VM cluster gates + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59)
+python3 lexell/kernel-poc/tests/test_lexplex_3node.py
+
+# 5. Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-vCPU gates (Gates 53–55, 58)
+python3 lexell/kernel-poc/tests/test_server_software.py
+
+# 6. Run zero-virtio bare-metal PCIe NVMe + VT-d e1000e + GARP + SNTP gate (Gate 60)
+python3 lexell/kernel-poc/tests/test_bare_metal.py
+
+# 7. Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites (fixed 3.8 GHz)
+python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
+```

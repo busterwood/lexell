@@ -1,6 +1,6 @@
 # LexPlex: Mainframe Clustering Without Kubernetes
 
-*[← Back to LexKernel Overview](../../../LEXKERNEL.md)*
+*[← Back to LexPlex Overview](../../../LEXPLEX.md) · [LexKernel Overview](../../../LEXKERNEL.md)*
 
 Running an app reliably across 3 to 16 servers today usually means adopting a massive stack — Docker, `containerd`, Kubernetes, `etcd`, virtual overlay networks, `iptables`, and Envoy sidecar proxies. That plumbing adds **millions of lines of code** and burns gigabytes of memory on every server just to ship files, route traffic, and restart failed apps.
 

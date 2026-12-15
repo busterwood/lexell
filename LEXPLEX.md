@@ -1,0 +1,164 @@
+# LexPlex
+
+**Mainframe-grade zero downtime across 3 to 16 servers — without Kubernetes, Docker, or a dedicated platform team.**
+
+Most teams move from one server to a cluster for one simple reason: **they want their business to stay online when hardware fails or software needs updating.**
+
+Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual networks, and sidecar proxy servers — charges an enormous operational tax and *still* falls short of true zero downtime:
+
+- **Server crashes still cause visible outages** — when a machine loses power, users wait **10 to 45 seconds** while the cluster notices and cold-boots replacement containers elsewhere.
+- **OS security updates still require maintenance windows** — patching a server's operating system means draining traffic, rebooting, and waiting minutes per machine.
+- **The management stack eats your servers** — burning **1.5 GB or more of memory on every machine** and wearing out solid-state drives with constant heartbeat writes before you run a single line of business code.
+- **One bad cluster update can take down everything** — putting hundreds of servers under one giant cluster control plane means a single bad configuration push can trigger a company-wide outage.
+
+**LexPlex** replaces that entire stack with **one tiny program using under 1 MB of memory** (`652 KB`), built to pair with [LexKernel](LEXKERNEL.md). Inspired by five decades of fault-tolerant mainframe engineering, it delivers **2-to-4-millisecond failover when a server loses power**, **zero-reboot OS security updates across your fleet**, and **4-millisecond app deployments** — while running your existing Linux software (Go, PostgreSQL, Node.js, Python, C/C++) unchanged.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-light.svg">
+  <img alt="LexPlex cluster overview: 2-4 ms zero-loss failover, 1.7 ms zero-reboot OS updates, 4 ms deduplicated deploys, built-in DNS and priority routing, in a 652 KB control plane" src="lexell/docs/charts/lexkernel-plex-light.svg">
+</picture>
+
+---
+
+## 1. Zero downtime when a server loses power (2–4 ms recovery, zero lost data)
+
+**The problem today:** When a server abruptly loses power or a network cable fails, conventional orchestrators take 10 to 45 seconds to detect the failure and restart containers on another machine. Worse, during a network hiccup, two servers can accidentally both act as the active database ("split-brain") and corrupt customer records — or the cluster overreacts and kills healthy stateless web servers unnecessarily.
+
+**How LexPlex solves it:** Every service follows one of two clear rules:
+- **Databases and ledgers keep a live hot standby** synchronized on a second server under a strict 250-millisecond safety lease. If the primary server dies — even from an instant power cut — the backup server is already warm in memory and takes over in **2 to 4 milliseconds**, with **zero lost acknowledged transactions** and zero chance of two primaries writing at once.
+- **Stateless websites and APIs stay online** and keep serving requests even if their server temporarily loses contact with the rest of the cluster.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-failover-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-failover-light.svg">
+  <img alt="Timeline of an abrupt server power loss: short safety lease expires, warm backup server takes over in 2-4 ms with zero lost transactions" src="lexell/docs/charts/lexkernel-plex-failover-light.svg">
+</picture>
+
+→ *How it works under the hood:* **[Millisecond Hot-Standby Failover, Safety Leases & Network Split Policies](lexell/docs/lexplex/failover-and-partitions.md)**
+
+---
+
+## 2. Security-patch your entire fleet without rebooting (with automatic rollback)
+
+**The problem today:** Applying an operating-system security patch across a cluster normally means draining live users off one machine at a time, rebooting it, waiting minutes for databases and caches to warm back up, and hoping the update doesn't break anything in production.
+
+**How LexPlex solves it:** Together with [LexKernel](LEXKERNEL.md), LexPlex applies cryptographically signed OS kernel updates **live, in ~1.7 milliseconds, with zero reboots and zero dropped user connections**. It upgrades **one "canary" server first** while live traffic keeps flowing, and watches the built-in fault recorder: if the new OS version triggers even a single isolated error, that canary server **automatically reverts to the previous OS in ~1.6 milliseconds** and cancels the rollout before any other server in your cluster is touched.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-canary-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-canary-light.svg">
+  <img alt="Canary OS rollout: verify operator signature, live-upgrade Server 1 in 1.7 ms with zero dropped traffic, continue across cluster or auto-revert in 1.6 ms on fault" src="lexell/docs/charts/lexkernel-plex-canary-light.svg">
+</picture>
+
+→ *How it works under the hood:* **[Zero-Reboot Canary OS Rollouts, CLI & Agentless Monitoring](lexell/docs/lexplex/fleet-upgrades-and-ops.md)**
+
+---
+
+## 3. Deploy apps in 4 milliseconds — without bloated Docker images
+
+**The problem today:** Docker packages every app together with a full copy of its Linux system libraries into a `100–500 MB` compressed archive. Even when 30 services on the same machine use the exact same standard libraries, each container downloads, unpacks, and loads duplicate copies into memory — turning small updates into slow deployments and wasted RAM.
+
+**How LexPlex solves it:** LexPlex splits applications and standard Linux containers into small, reusable 64 KB building blocks. Shared libraries are stored on disk and loaded into memory **once**, then safely shared read-only across every container that uses them. In live tests with standard Linux applications, **99.5% of files were already shared**: deploying a second service transferred just **17 KB**, started in **4 milliseconds**, and each extra running Linux container added only **`636 KB` of memory** — while keeping every app strictly isolated from its neighbors. Old versions are cleaned up automatically while preserving rollback history.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-oci-vs-lexcas-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-oci-vs-lexcas-light.svg">
+</picture>
+
+→ *How it works under the hood:* **[Deduplicated Linux Containers, Memory Sharing & Multi-Tenant Isolation (`LexCAS`)](lexell/docs/lexplex/containers-and-lexcas.md)**
+
+---
+
+## 4. Automatic service discovery & fast user responses under heavy load
+
+**The problem today:** Letting one microservice talk to another in Kubernetes drags in extra DNS clusters, virtual network overlays, thousands of firewall rules, and "sidecar" proxy servers attached to every app. Worse, when an urgent customer checkout call lands on a server that is busy running a background batch report, the urgent request gets stuck waiting in line.
+
+**How LexPlex solves it:** Service discovery and routing are built straight in. Deploy a service named `payments`, and every app in the cluster can immediately connect to **`payments.lex`** using standard network code — resolved locally in **~1.7 milliseconds** with **zero proxy sidecars or virtual network layers**. LexPlex automatically steers each connection to the healthiest, least-busy server and tags network packets with their **priority level**, so urgent user requests jump ahead of background batch work even across different machines.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-lexwire-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-lexwire-light.svg">
+  <img alt="Web Frontend on Server 2 calling payments.lex on Server 1: built-in DNS, automatic least-loaded routing, and cross-server priority preservation" src="lexell/docs/charts/lexkernel-plex-lexwire-light.svg">
+</picture>
+
+→ *How it works under the hood:* **[Built-In DNS, Zero-Overlay Routing & Cross-Server Priority (`LexWire`)](lexell/docs/lexplex/networking-and-lexwire.md)**
+
+---
+
+## 5. Under 1 MB of cluster overhead — and zero background disk wear
+
+**The problem today:** Cluster databases like `etcd` and Kubernetes agents consume over a gigabyte of RAM per machine and constantly write "I'm still alive" heartbeats to your solid-state drives — wearing out hardware and taking full seconds to elect a new leader when a node drops.
+
+**How LexPlex solves it:** LexPlex separates **permanent cluster settings** from **live health metrics**. Only real changes — like deploying an app or adding a server — are written to disk. Live CPU load and disk headroom are broadcast purely in memory every 10 milliseconds (**zero idle disk writes**). If the lead server fails, remaining servers elect a new leader in **7 to 8 milliseconds**, clusters grow or shrink online from 3 to 16 servers without downtime, and every administrative request is cryptographically signed so tenant apps can never reach cluster management ports.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-raft-compare-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-raft-compare-light.svg">
+  <img alt="Comparing Kubernetes + etcd (1.2-1.5 GB RAM, 1-3 second elections) against LexPlex (652 KB RAM, 7-8 ms election, zero idle disk writes)" src="lexell/docs/charts/lexkernel-plex-raft-compare-light.svg">
+</picture>
+
+→ *How it works under the hood:* **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Zero-Trust Security](lexell/docs/lexplex/control-plane-and-security.md)**
+
+---
+
+## 6. Contained blast radius: scale safely with independent 3-to-16-server cells
+
+**The problem today:** Many organizations put hundreds of machines into one giant cluster because creating and managing clusters is painful. When that single shared control plane hits a bug or receives a bad configuration push, the entire fleet fails together.
+
+**How LexPlex solves it:** LexPlex groups servers into **independent cells of 3 to 16 servers**. Modern hardware is remarkably dense — 16 two-socket servers pack **2,000 to 4,000+ CPU cores and tens of terabytes of RAM**, and because [LexKernel](LEXKERNEL.md) runs safely at high CPU utilization, one 16-server cell handles workloads that often take twice as many Linux machines. When you outgrow 16 servers, you run **multiple independent LexPlex cells** side by side behind a standard load balancer: because cells share zero management state, a problem in Cell A can never touch Cell B.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-clusters-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-clusters-light.svg">
+  <img alt="Contrasting a 500-server monolithic Kubernetes cluster with shared fate against independent 3-to-16-server LexPlex cells behind a standard load balancer" src="lexell/docs/charts/lexkernel-plex-clusters-light.svg">
+</picture>
+
+→ *How it works under the hood:* **[Blast-Radius Cell Sizing & Horizontal Multi-Cell Scaling](lexell/docs/lexplex/blast-radius-cells.md)**
+
+---
+
+## At a glance: Kubernetes Stack vs. LexPlex
+
+| What matters in production | Kubernetes + Docker + `etcd` + Envoy | LexPlex (on [LexKernel](LEXKERNEL.md)) |
+|---|---|---|
+| **Recovery when a server loses power** | 10 – 45 seconds | **2 – 4 milliseconds** (`0` lost committed transactions) |
+| **OS kernel security updates** | Drain traffic & reboot every server | **~1.7 ms live update** (`0` dropped connections, `~1.6 ms` auto-rollback) |
+| **Deploying a service update** | Multi-second tarball pull & unpack | **4 milliseconds** (`99.5%` shared-library deduplication) |
+| **Extra memory per Linux container** | Tens of MBs of duplicated library RAM | **`636 KB` per extra running container** |
+| **Service discovery & routing** | Extra DNS pods, virtual networks & proxies | **Built-in `~1.7 ms` DNS (`*.lex`)** & direct priority routing |
+| **Control-plane memory per server** | ~1.2 – 1.5 GB before running any apps | **Under 1 MB (`652 KB`)** |
+| **Idle background SSD wear** | Continuous heartbeat writes to disk | **Zero idle disk writes** |
+| **Monitoring & security audit logs** | Extra exporter & log-shipping agents | **Built-in Prometheus `/metrics` & Syslog** (`0` extra agents) |
+| **Existing Linux applications** | Native | **Unmodified Linux binaries** (Go, PostgreSQL, Node.js, Python) |
+
+---
+
+## Try it yourself
+
+Every commit automatically tests LexPlex across **1,000 simulated crash and network-split runs** plus **live multi-server virtual machines**:
+
+```bash
+# Run all 9 live multi-server LexPlex cluster tests + 1,000-run fault simulation
+python3 lexell/kernel-poc/tests/test_lexplex_3node.py
+
+# Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-core routing tests
+python3 lexell/kernel-poc/tests/test_server_software.py
+
+# Run bare-metal hardware driver & physical switch failover tests
+python3 lexell/kernel-poc/tests/test_bare_metal.py
+```
+
+---
+
+## Engineering Deep Dives (Level 2)
+
+For systems and infrastructure engineers who want wire layouts, consensus invariants, multi-tenant isolation rules, and benchmark proofs:
+
+1. **[Millisecond Failover, Safety Leases & Network Split Policies](lexell/docs/lexplex/failover-and-partitions.md)**
+2. **[Zero-Reboot Canary OS Rollouts, CLI & Agentless Monitoring](lexell/docs/lexplex/fleet-upgrades-and-ops.md)**
+3. **[Deduplicated Linux Containers, Memory Sharing & Multi-Tenant Isolation (`LexCAS`)](lexell/docs/lexplex/containers-and-lexcas.md)**
+4. **[Built-In DNS, Zero-Overlay Routing & Cross-Server Priority (`LexWire`)](lexell/docs/lexplex/networking-and-lexwire.md)**
+5. **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Zero-Trust Security](lexell/docs/lexplex/control-plane-and-security.md)**
+6. **[Blast-Radius Cell Sizing & Horizontal Multi-Cell Scaling](lexell/docs/lexplex/blast-radius-cells.md)**
+7. **[LexKernel Overview](LEXKERNEL.md)** & **[Full Verification Matrix (Gates 0–60)](lexell/docs/lexkernel/verification-and-gates.md)**

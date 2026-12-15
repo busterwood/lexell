@@ -1,0 +1,61 @@
+# Linux Binary Compatibility (203 Syscalls) & Native Execution Tiers
+
+*[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
+
+Clean-slate operating systems almost always stall on an adoption cliff: teams cannot rewrite PostgreSQL, Node.js, Go microservices, Python scripts, and CLI tooling just to deploy on a safer kernel.
+
+LexKernel implements **two execution tiers inside the same `< 35,000`-LOC kernel** — running **unmodified Linux x86-64 ELF binaries** (`glibc` dynamic and `musl`/Go static) side by side with **zero-syscall native Lexell services**.
+
+```mermaid
+flowchart TB
+    subgraph user["User Space (SSE / AVX2 Enabled with Lazy Per-Task 512B FXSAVE FPU)"]
+        lin["Unmodified Linux x86-64 Binaries<br/>(Go 1.27 • PostgreSQL 18.7 • Node.js v26 • Python 3.14 • Bash • curl • SQLite)"]
+        nat["Native Lexell Services (lxlc --native)<br/>(LexDB on LexRing • lexplex • httpd.lxl • BusyBox • Taskman)"]
+    end
+
+    lin -->|"203 Linux x86-64 syscalls<br/>(syscall / sysretq • 81 ns getpid)"| k
+    nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 I/O syscalls under load + Chained Pipelines)"| k
+
+    k["LexKernel (34,768 LOC • Shared-Nothing 64-Core • 0 Locks • 16 KiB Stack/Core)"]
+
+    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cGreen fill:#1a7f37,stroke:#116329,color:#ffffff
+    class lin cBlue
+    class nat cPurple
+    class k cGreen
+    style user fill:none,stroke:#64748b,stroke-width:1.5px
+```
+
+---
+
+## 1. Production Linux Runtimes Proven Live on Every Commit
+
+With **203 Linux x86-64 `SYS_*` calls** — including `clone3` multi-threading across cores, shared `CLONE_FILES`, `futex` timeouts, `sigaltstack` + full 512-byte `FXSAVE`/`FXRSTOR` signal frames, `PTE_SHARED` zero-copy cross-`fork()` memory, SysV `shmget`/`shmat`, `AF_UNIX` stream sockets, `epoll` (`EPOLLET`), `timerfd_*`, `memfd_create`, `64 GiB` `PROT_NONE` V8 JIT cages, `MADV_DONTNEED`, dynamic `PT_INTERP` (`ld-linux-x86-64.so.2`), real `uid`/`gid` credentials, and a rich `/proc` tree — unmodified production runtimes boot and pass automated end-to-end workloads:
+
+| Unmodified Software | Packaging | Automated Live KVM Verification |
+|---|---|---|
+| **Go `1.27.4` (`net/http` + JSON)** | `10.05 MiB` static ELF64 (`GOMAXPROCS=2`) | `clone3` threads, `12` parallel goroutine `/compute` requests, SHA-256 `/echo`, graceful shutdown on `ext4` in **`0.60 s`** (**Gate 53**) |
+| **PostgreSQL `18.7` (`initdb` + `postgres` + `psql`)** | Dynamic `glibc` (`37` `.so` libraries) | Non-root `uid=1000` `initdb` bootstrap (`1,458` `ext4` files), multi-process `postgres` (`SysV shm` + `PTE_SHARED`), `psql` TCP `:5432` ACID transaction (`BEGIN/UPDATE/COMMIT`), clean `SIGTERM` checkpoint in **`4.74 s`** (`192,632` syscalls, `e2fsck=0`, **Gate 54**) |
+| **Node.js `v26.14.0` (V8 JIT + `libuv`)** | `145 MiB` dynamic `glibc` ELF64 (`8` `.so` libs) | `64 GiB` `PROT_NONE` cage + RWX V8 JIT compilation (`9× /jit` prime sieve), `libuv` `epoll` + async `fs.promises` worker threads + `crypto` SHA-256 in **`1.46 s`** (**Gate 55**) |
+| **[LexDB](../../../LEXDB.md) (`lexdb.lxl`)** | Native Lexell (`LXL_LEXRING=1`) | PostgreSQL `pgwire` TCP SQL + crash WAL replay (**Gate 40**); **`46,468 QPS`** OLTP (**+22% faster than Linux 7.3.6**, **Suite 7A**) |
+| **Arch Linux Userland & Lexell CLI/GUI** | Dynamic `glibc` + native Lexell | `bash`, `python3` (`3.14`), `curl` (`27` `.so` libs + OpenSSL), `lua`, `sqlite3`, 334-applet Lexell `busybox`, `httpd.lxl`, and graphical `/dev/fb0` `lextaskman` (**Gates 35–45**) |
+
+---
+
+## 2. Progressive Adoption Path
+
+1. **Day 1 — Lift and shift:** Package existing Go, Node.js, Python, or PostgreSQL Linux services straight into [LexPlex `LexCAS` containers](../lexplex/containers-and-lexcas.md) (`4 ms` deduplicated deploys, `2–4 ms` failover, zero-reboot host patching) with **zero source-code changes**.
+2. **Day 2 — Opt hot paths into native Lexell:** Drop in [LexDB](../../../LEXDB.md) (speaking PostgreSQL, SQL Server, and Oracle wire protocols simultaneously) or write latency-critical services in [Lexell](../../../README.md) to unlock `0`-syscall `LexRing` I/O, chained hardware-CRC pipelines, and `SHARE_RO` zero-copy IPC.
+
+---
+
+## 3. Trade-Offs & Boundaries
+
+- **Targeted server syscall surface (203 syscalls, not desktop legacy):** LexKernel implements the modern x86-64 server ABI needed by Go, JVM/V8-style JITs, PostgreSQL, Python, and POSIX tools — intentionally omitting legacy 32-bit `ia32` emulation, `io_uring` kernel complexity (native apps use simpler, lock-free `LexRing`), and Linux-specific `ebpf`/netfilter subsystems.
+
+```bash
+python3 lexell/kernel-poc/tests/test_server_software.py
+```
+
+*Next: [Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization →](power-cloud-and-vm.md)*
