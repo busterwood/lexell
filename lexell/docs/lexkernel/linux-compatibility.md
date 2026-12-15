@@ -8,15 +8,15 @@ LexKernel implements **two execution tiers inside the same `< 35,000`-LOC kernel
 
 ```mermaid
 flowchart TB
-    subgraph user["User Space (SSE / AVX2 Enabled with Lazy Per-Task 512B FXSAVE FPU)"]
+    subgraph user["User Space (SSE / AVX2 Enabled with Lazy Per-Task 1024B XSAVE64/XRSTOR64)"]
         lin["Unmodified Linux x86-64 Binaries<br/>(Go 1.27 • PostgreSQL 18.7 • Node.js v26 • Python 3.14 • Bash • curl • SQLite)"]
-        nat["Native Lexell Services (lxlc --native)<br/>(LexDB on LexRing • lexplex • httpd.lxl • BusyBox • Taskman)"]
+        nat["Native Lexell Services (import lexkernel)<br/>(LexDB on LexRing • lexplex • lexctl • httpd.lxl • BusyBox • Taskman)"]
     end
 
-    lin -->|"203 Linux x86-64 syscalls<br/>(syscall / sysretq • 81 ns getpid)"| k
+    lin -->|"203 Linux x86-64 syscalls + lexrun WLM wrapper<br/>(syscall / sysretq • 81 ns getpid)"| k
     nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 I/O syscalls under load + Chained Pipelines)"| k
 
-    k["LexKernel (34,768 LOC • Shared-Nothing 64-Core • 0 Locks • 16 KiB Stack/Core)"]
+    k["LexKernel (34,824 LOC • Shared-Nothing 64-Core • 0 Locks • 16 KiB Stack/Core)"]
 
     classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
     classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
@@ -31,7 +31,7 @@ flowchart TB
 
 ## 1. Production Linux Runtimes Proven Live on Every Commit
 
-With **203 Linux x86-64 `SYS_*` calls** — including `clone3` multi-threading across cores, shared `CLONE_FILES`, `futex` timeouts, `sigaltstack` + full 512-byte `FXSAVE`/`FXRSTOR` signal frames, `PTE_SHARED` zero-copy cross-`fork()` memory, SysV `shmget`/`shmat`, `AF_UNIX` stream sockets, `epoll` (`EPOLLET`), `timerfd_*`, `memfd_create`, `64 GiB` `PROT_NONE` V8 JIT cages, `MADV_DONTNEED`, dynamic `PT_INTERP` (`ld-linux-x86-64.so.2`), real `uid`/`gid` credentials, and a rich `/proc` tree — unmodified production runtimes boot and pass automated end-to-end workloads:
+With **203 Linux x86-64 `SYS_*` calls** — including `clone3` multi-threading across cores, shared `CLONE_FILES`, `futex` timeouts, demand-paged `sigaltstack` + full `1024 B` `XSAVE64`/`XRSTOR64` AVX2 YMM signal & context-switch preservation, `PTE_SHARED` zero-copy cross-`fork()` memory, SysV `shmget`/`shmat`, `AF_UNIX` stream sockets, `epoll` (`EPOLLET`), `timerfd_*`, `memfd_create`, `64 GiB` `PROT_NONE` V8 JIT cages, `MADV_DONTNEED`, dynamic `PT_INTERP` (`ld-linux-x86-64.so.2`), real `uid`/`gid` credentials, and a rich `/proc` tree — unmodified production runtimes boot and pass automated end-to-end workloads:
 
 | Unmodified Software | Packaging | Automated Live KVM Verification |
 |---|---|---|
@@ -43,10 +43,16 @@ With **203 Linux x86-64 `SYS_*` calls** — including `clone3` multi-threading a
 
 ---
 
-## 2. Progressive Adoption Path
+## 2. Three Progressive Developer Rungs
 
-1. **Day 1 — Lift and shift:** Package existing Go, Node.js, Python, or PostgreSQL Linux services straight into [LexPlex `LexCAS` containers](../lexplex/containers-and-lexcas.md) (`4 ms` deduplicated deploys, `2–4 ms` failover, zero-reboot host patching) with **zero source-code changes**.
-2. **Day 2 — Opt hot paths into native Lexell:** Drop in [LexDB](../../../LEXDB.md) (speaking PostgreSQL, SQL Server, and Oracle wire protocols simultaneously) or write latency-critical services in [Lexell](../../../README.md) to unlock `0`-syscall `LexRing` I/O, chained hardware-CRC pipelines, and `SHARE_RO` zero-copy IPC.
+1. **Rung 1 — Unmodified Linux binaries (Day 1):** Package existing Go, Node.js, Python, or PostgreSQL Linux services straight via **`lexctl up`** or **`lexctl import oci`** (`4 ms` deduplicated deploys, `2–4 ms` failover, zero-reboot host patching) with **zero source-code changes**.
+2. **Rung 2 — Zero-code WLM & sandbox opt-in (`lexrun`):** Wrap any unmodified Linux binary with **`lexrun`** to attach a WLM SLA enclave, memory cap, and dropped kernel capabilities without touching source code:
+   ```bash
+   lexrun --qos latency-sla --deadline-us 5000 --mem 512M --drop-caps -- /usr/bin/node app.js
+   ```
+3. **Rung 3 — Native Lexell SDK (`import "lexkernel"` with automatic POSIX fallback):** Drop in [LexDB](../../../LEXDB.md) or write latency-critical services in [Lexell](../../../README.md) using `lexell/lib/lexkernel.lxl` (`setEnclave`, `dropCaps`, `openRing` with `readVerifiedBlock` / `sendVerifiedFilePage`, `shareReadOnly`, `LexLink`). The exact same source code runs natively over `LexRing` on LexKernel and falls back automatically to standard POSIX I/O on Linux/macOS developer laptops.
+
+→ *Full multi-team `lex.yaml` & `lexctl` walkthrough:* **[Developer Experience, `lexctl` & Multi-Team Enclaves](../lexplex/developer-experience-and-teams.md)**
 
 ---
 

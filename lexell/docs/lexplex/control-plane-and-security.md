@@ -1,10 +1,10 @@
-# Embedded Raft Control Plane, Dynamic 3..16 Scaling & Zero-Trust Security
+# Embedded Raft Control Plane, Dynamic 3..16 Scaling & Post-Quantum Security
 
 *[← Back to LexPlex Overview](../../../LEXPLEX.md) · [LexKernel Overview](../../../LEXKERNEL.md)*
 
 A standard Kubernetes control plane (`kube-apiserver`, `etcd`, `kube-controller-manager`, `kube-scheduler`, `kubelet`) consumes **1.2–1.5 GiB of RAM** and writes continuous lease/heartbeat WAL churn to SSDs even when nothing in your cluster has changed. Lighter alternatives like K3s or Nomad still burn `300–500 MiB` and take seconds to elect a new leader on failure.
 
-LexPlex embeds its entire Raft consensus engine, gossip scheduler, DNS server, `LexCAS` distributor, and signed HTTP control API inside **7 modular Lexell files running in `652 KiB` max RSS** — with **`0` idle disk writes** and **`7–8 ms` leader elections**.
+LexPlex embeds its entire Raft consensus engine, gossip scheduler, DNS server, `LexCAS` distributor, and post-quantum signed HTTP control API inside **7 modular Lexell files running in `652 KiB` max RSS** — with **`0` idle disk writes** and **`7–8 ms` leader elections**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-plex-raft-compare-dark.svg">
@@ -21,7 +21,8 @@ LexPlex eliminates control-plane SSD wear and memory bloat through two architect
 1. **Embed `lexdb_store` (`29.7K` LOC closure), not a full SQL server:** `lexplex` links LexDB's pure-Lexell copy-on-write B+tree page store (`lexdb_store.lxl`, `lexdb_page.lxl`, `lexdb_disk.lxl`, `lexdb_repl_net.lxl`) directly in-process, pinned to `QOS_CRITICAL_SYS`.
    - **Raft writes *only* declarative changes:** `nodes`, `services`, `placements`, `cas_manifests`, `vip_routes`, `secrets_meta`, and `kernel_releases`. Zero heartbeats or metrics ever enter the Raft log.
    - **Zero-stall CoW snapshot catch-up:** Joining or lagging nodes receive a pinned CoW B+tree checkpoint (`Store.hold(ckpt)`, `0` write stalls on the leader), streamed as `CRC32C`-verified 4 KiB pages into `lexplex.db.tmp` and atomically renamed before switching seamlessly to live 24-byte-header Raft WAL frames.
-2. **10 ms lock-free UDP gossip (`0` disk I/O):** Every 10 ms, nodes broadcast 64-byte in-memory SWIM/UDP packets carrying node liveness, per-core `busyTscTotal` CPU load, WLM queue depths, and free NVMe/VirtIO DMA slots — feeding `LexWire` routing weights with zero disk touches.
+- **Mandatory post-quantum peer encryption & authentication:** Every Raft `:9440` link performs mutual `HYBRID_DSA87` (`Ed25519 + ML-DSA-87`) `NodeCert` authentication bound to an ephemeral `HYBRID_KEM1024` (`X25519 + ML-KEM-1024`) handshake, then encrypts all subsequent 24-byte WAL frames, CoW snapshots, and team secrets with `AES-256-GCM` (`0` plaintext frames on the wire).
+- **10 ms authenticated UDP gossip (`0` disk I/O):** Every 10 ms, nodes broadcast `84 B` in-memory SWIM/UDP packets carrying node liveness, per-core `busyTscTotal` CPU load, WLM queue depths, free NVMe/VirtIO DMA slots, a monotonic key epoch, and a 16-byte truncated `HMAC-SHA-384` tag derived from a leader-rotated 256-bit `gossipMacKey` distributed over the encrypted Raft channel. Forged or legacy packets are dropped and counted in `lexplex_gossip_auth_failures_total`.
 
 ---
 
@@ -36,13 +37,20 @@ LexPlex uses an asymmetrical **`Voter` + `Learner` topology** via single-step `C
 
 ---
 
-## 3. Zero-Trust Control Plane & Ring-0 Management Fencing
+## 3. Mandatory Post-Quantum Control Plane & Fail-Closed Ring-0 Fencing
 
-LexPlex assumes multi-tenant workloads running inside the cluster are untrusted:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-plex-pqc-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexkernel-plex-pqc-light.svg">
+  <img alt="Three-tier mandatory Post-Quantum Security architecture: HYBRID_DSA87 + HYBRID_KEM1024 + AES-256-GCM on trust roots and Raft, 5-min HMAC-SHA-384 sessions and 84 B gossip tags, and zero lattice overhead on LexWire/LexLink hot paths" src="../charts/lexkernel-plex-pqc-light.svg">
+</picture>
 
-- **Ed25519 request signing + `4,096`-slot replay ring:** Every request to `:9442` must carry a valid Ed25519 signature over `(method, path, timestamp, nonce, body)` within a `±60 s` window. Unsigned requests return `401 Unauthorized`; tampered, stale, or replayed nonces return `403 Forbidden`, log `AUTH_REJECT` to RFC 5424 Syslog, and increment `lexplex_auth_failures_total`.
-- **Strict typed JSON decoding:** All API payloads decode into statically typed Lexell records (`Serialize`/`Deserialize`), rejecting malformed or fuzzy JSON inputs cleanly (`400 Bad Request`) with zero memory-unsafety risk.
-- **Ring-0 management-port firewall (`9440..9442`):** Inside `kernel/syscall_net.lxl`, any non-privileged tenant process attempting TCP or UDP `connect()`/`sendto()`/`bind()` against cluster Raft, gossip, or control API ports (`9440..9442`) is blocked immediately in Ring 0 with `-EACCES` (`errno = 13`).
+LexPlex enforces post-quantum security **by default with zero legacy opt-in**:
+
+- **Mandatory Hybrid PQC + one-switch CNSA 2.0 (`cnsa2-strict`):** All trust roots (`operator_root`, `NodeCert`, `TeamGrant`, kernel hot-swap ELF signatures, and `:9442` API requests) use versioned envelopes defaulting to **`HYBRID_DSA87` (`0x03`, `Ed25519 + ML-DSA-87` — both halves must verify)** and **`HYBRID_KEM1024` (`0x11`, `X25519 + ML-KEM-1024`)**, with `--crypto-profile=cnsa2-strict` enforcing pure CNSA 2.0 (`CNSA2_MLDSA87` `0x04` + `CNSA2_MLKEM1024` `0x12` + `SHA-384` `LexCAS` + `AES-256-GCM`). Classical-only `0x01` Ed25519 is unconditionally rejected.
+- **Fast `POST /auth/session` tokens & `4,096`-slot replay ring:** Every `:9442` call carries either a domain-separated `X-Lex-Signature` (`ctx = "lexplex.api.v1"`, `±60 s` window + `4,096`-slot replay protection) or a 5-minute `HMAC-SHA-384` `X-Lex-Session` token (`< 200 B` header) issued after one signed challenge. Unsigned requests return `401 Unauthorized`; tampered, downgraded, or replayed requests return `403 Forbidden`, log `AUTH_REJECT` to RFC 5424 Syslog, and increment `lexplex_auth_failures_total`.
+- **Fail-closed Ring-0 team & underlay fencing (`kernel/syscall_net.lxl`):** Every `VipRouteEntry` (`40 B`, order-5 `128 KiB` slab) carries an explicit `allowedTeamsMask: u64`; Ring 0 unconditionally returns `-EACCES` unless the caller's `ServiceCtx.teamId` bit is set, and rejects raw non-VIP tenant TCP/UDP traffic to host management ports (`9440..9442`) and underlay `wirePort`s (`30000..39999`).
+- **Strict typed JSON decoding:** All API payloads decode into statically typed Lexell records (`Serialize`/`Deserialize`), rejecting malformed JSON cleanly (`400 Bad Request`).
 
 ---
 
@@ -52,14 +60,15 @@ LexPlex assumes multi-tenant workloads running inside the cluster are untrusted:
 
 ---
 
-## 5. Verified Live Telemetry (Gates 47, 56 & 57)
+## 5. Verified Live Telemetry (Gates 47, 56, 57 & 61)
 
 - **`1,000`-run `SimNet` + `Fs.Sim` fuzz verification (Gate 47):** Randomized leader kills, asymmetric network partitions, packet drops, and torn-sector disk crashes produced **`0` split-brain commits** and **`0` B+tree CRC errors** across `1,798` CoW snapshot transfers; 3-VM live KVM election completed in **`7–8 ms`** at **`652 KiB` max RSS**.
 - **Dynamic 4-VM online scaling (Gate 56):** Modular 7-file `lexplex` (`0` borrow warnings, `652 KiB` RSS) dynamically joined Learner Node 3 online and evicted Voter Node 2 with automatic Learner→Voter promotion in **`73–95 ms`** (`0` lost commits).
-- **Cryptographic & Ring-0 fencing audit (Gate 57):** Verified `401`/`403` Ed25519 replay rejection, `10/10` malformed JSON fuzz payloads rejected (`400`), and `10/10` tenant TCP/UDP probes against `9440..9442` blocked in Ring 0 (`-EACCES`).
+- **Mandatory Hybrid PQC, CNSA 2.0 & Ring-0 fencing audit (Gates 57 & 61):** Verified 20/20 official NIST ACVP FIPS 204 `ML-DSA-65`/`87` KATs (`LXL_CHECK=1`, `0` leaks), live 3-VM encrypted Raft (`0` plaintext frames), `84 B` `HMAC-SHA-384` gossip dropping forged packets, `POST /auth/session`, tampering either `Ed25519` or `ML-DSA-87` rejected (`403` + `AUTH_REJECT`), `0x01` legacy rejected in both profiles, `cnsa2-strict` enforcing `ML-DSA-87` + `ML-KEM-1024` + `SHA-384` `LexCAS`, and Ring-0 `-EACCES` fencing on `9440..9442` & `30000..39999`.
 
 ```bash
+LXL_CHECK=1 LXL_LIB=$PWD/lexell/lib lexell/compiler/out/lxlc lexell/tests/crypto_pq_mldsa_test.lxl -O --run
 python3 lexell/kernel-poc/tests/test_lexplex_3node.py
 ```
 
-*Next: [Blast-Radius Cell Sizing & Horizontal Multi-Cell Scaling →](blast-radius-cells.md)*
+*Next: [Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling →](blast-radius-clusters.md)*

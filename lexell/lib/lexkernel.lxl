@@ -1,0 +1,541 @@
+// lexkernel: Native LexellKernel SDK (syscalls 450..475) with automatic POSIX fallback.
+//
+// Detects LexellKernel at runtime via /proc/lexkernel. On Linux/macOS, every
+// primitive falls back cleanly to standard POSIX operations (pread/write +
+// software Castagnoli CRC32C, capability/enclave no-ops, in-memory LexLink ring)
+// so applications can be developed and tested on the host with LXL_CHECK=1.
+
+import "ffi"
+import "io"
+import "os"
+import "binary"
+
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+
+const SYS_WRITE: int   = 1
+const SYS_FSTAT: int   = 5
+const SYS_PREAD64: int = 17
+
+// Syscall numbers (LexellKernel ABI 450..475)
+pub const SYS_LEXELL_SETUP_RINGS: int     = 450
+pub const SYS_LEXELL_PARK: int            = 451
+pub const SYS_LEXELL_SET_ENCLAVE: int     = 452
+pub const SYS_LEXELL_RECV_GRANT: int      = 453
+pub const SYS_LEXELL_RELEASE_GRANT: int   = 454
+pub const SYS_LEXELL_SHADOW_RECV: int     = 455
+pub const SYS_LEXELL_KEXEC_CORE: int      = 456
+pub const SYS_LEXELL_KICK: int            = 457
+pub const SYS_LEXELL_DROP_CAPS: int       = 468
+pub const SYS_LEXELL_VM_CREATE: int       = 469
+pub const SYS_LEXELL_VM_MAP_MEM: int      = 470
+pub const SYS_LEXELL_VM_RUN: int          = 471
+pub const SYS_LEXELL_VM_DESTROY: int      = 472
+pub const SYS_LEXELL_SET_VIP_TABLE: int   = 473
+pub const SYS_LEXELL_SET_SERVICE_CTX: int = 474
+
+// Capabilities (Tcb.caps)
+pub const CAP_SYS_HOTSWAP: u64 = 1
+pub const CAP_HW_VFIO: u64     = 2
+pub const CAP_SYS_MOUNT: u64   = 4
+pub const CAP_NET_PRIV: u64    = 8
+pub const CAP_WLM_ADMIN: u64   = 16
+pub const CAP_ALL: u64         = 0xffffffffffffffff
+
+// Ring layout & opcodes
+pub const PAGE_SIZE: int             = 4096
+pub const ARENA_SLOTS: int           = 512
+pub const ARENA_BYTES: int           = 2097152
+pub const USER_RING_VADDR: u64       = 0x0000600000000000
+pub const USER_ARENA_VADDR: u64      = 0x0000600000200000
+pub const USER_GRANT_RX_VADDR: u64   = 0x0000610000000000
+
+const SQ_RING_SIZE: u32        = 64
+const SQ_RING_MASK: u32        = 63
+const CQ_RING_SIZE: u32        = 256
+const CQ_RING_MASK: u32        = 255
+
+const LXL_OP_BLK_READ_4K: u32   = 1
+const LXL_OP_VERIFY_CRC32C: u32 = 5
+const LXL_OP_GRANT_PAGES: u32   = 6
+const LXL_OP_NET_SEND: u32      = 8
+
+const GRANT_MODE_SHARE_RO: u32  = 0
+const SQE_F_IO_LINK: u32        = 1
+const SQE_F_PASS_LEN: u32       = 2
+const LXL_KICK_F_WAIT_ONE: int  = 1
+
+const EINVAL: int  = 22
+const EBADF: int   = 9
+const EBADMSG: int = 74
+const EIO: int     = 5
+const EAGAIN: int  = 11
+
+// WLM Quality-of-Service classes
+pub type QoS = value closed {
+    CriticalSys
+    LatencySla
+    Interactive
+    BatchBg
+}
+
+pub fn (q: QoS) code(): int {
+    return match q {
+        QoS.CriticalSys { 0 }
+        QoS.LatencySla  { 1 }
+        QoS.Interactive { 2 }
+        QoS.BatchBg     { 3 }
+    }
+}
+
+pub fn (q: QoS) toStr(): str {
+    return match q {
+        QoS.CriticalSys { "critical" }
+        QoS.LatencySla  { "latency-sla" }
+        QoS.Interactive { "interactive" }
+        QoS.BatchBg     { "batch" }
+    }
+}
+
+fn syscallErr(rc: int): int {
+    if rc == -1 {
+        let e = io.lastErrno()
+        return if e > 0 { e } else { 1 }
+    }
+    return if rc < 0 { -rc } else { 0 }
+}
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v |= (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+fn intToPtr(v: u64): ptr {
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+    return box.getPtr(0)
+}
+
+/// Detects whether the current process is running on LexellKernel via /proc/lexkernel.
+pub fn isLexellKernel(): bool {
+    match io.read("/proc/lexkernel") {
+        Ok(txt) { return len(txt) > 0 }
+        Err(_) { return false }
+    }
+}
+
+/// Sets the calling task's WLM QoS class and optional latency deadline (in microseconds).
+/// On POSIX hosts, returns Ok cleanly.
+pub fn setEnclave(qos: QoS, deadlineUs: u32): Result[Unit, int] {
+    if !isLexellKernel() {
+        return Ok(Unit{})
+    }
+    var ticks = 0
+    if deadlineUs != u32(0) {
+        ticks = (int(deadlineUs) + 999) / 1000
+        if ticks > 65535 { ticks = 65535 }
+    }
+    let rc = cSyscall(SYS_LEXELL_SET_ENCLAVE, qos.code(), ticks, 0, 0, 0)
+    if rc < 0 { return Err(syscallErr(rc)) }
+    return Ok(Unit{})
+}
+
+/// Restricts the calling task's capability bitmask to `keepMask` (irreversibly
+/// dropping all capability bits not present in `keepMask`). Pass `0` to drop all
+/// capabilities. On POSIX hosts, returns Ok cleanly.
+pub fn dropCaps(keepMask: u64): Result[Unit, int] {
+    if !isLexellKernel() {
+        return Ok(Unit{})
+    }
+    let dropBits = ~keepMask
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((dropBits >> (b * 8)) & u64(0xff)))
+    }
+    var arg = 0
+    for b in 0..8 {
+        arg |= (int(box.get(b)) << (b * 8))
+    }
+    let rc = cSyscall(SYS_LEXELL_DROP_CAPS, arg, 0, 0, 0, 0)
+    if rc < 0 { return Err(syscallErr(rc)) }
+    return Ok(Unit{})
+}
+
+/// Software Castagnoli CRC32C (polynomial 0x82F63B78), matching hardware SSE4.2 CRC32C.
+pub fn crc32c(data: &[byte]): u32 {
+    var crc: u32 = u32(0xffffffff)
+    let poly: u32 = u32(0x82f63b78)
+    for b in data {
+        crc ^= u32(b)
+        for _ in 0..8 {
+            if (crc & u32(1)) != u32(0) {
+                crc = (crc >> 1) ^ poly
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    return crc ^ u32(0xffffffff)
+}
+
+fn readAllPread(fd: int, lba4k: u64): Result[[]byte, int] {
+    if fd < 0 { return Err(EBADF) }
+    var mem = ffi.alloc(PAGE_SIZE)
+    let off = int(lba4k) * PAGE_SIZE
+    var got = 0
+    while got < PAGE_SIZE {
+        let nr = cSyscall(SYS_PREAD64, fd, ptrToInt(mem.ptr()) + got, PAGE_SIZE - got, off + got, 0)
+        if nr < 0 {
+            let e = syscallErr(nr)
+            if e == 4 { continue } // EINTR
+            return Err(e)
+        }
+        if nr == 0 {
+            return Err(EIO)
+        }
+        got += nr
+    }
+    var buf = array(PAGE_SIZE, byte(0))
+    for i in 0..PAGE_SIZE { buf[i] = mem.get(i) }
+    return Ok(buf)
+}
+
+fn writeAllFd(fd: int, data: &[byte]): Result[Unit, int] {
+    if fd < 0 { return Err(EBADF) }
+    let total = len(data)
+    var mem = ffi.alloc(total)
+    for i in 0..total { mem.set(i, data[i]) }
+    var sent = 0
+    while sent < total {
+        let nw = cSyscall(SYS_WRITE, fd, ptrToInt(mem.ptr()) + sent, total - sent, 0, 0)
+        if nw < 0 {
+            let e = syscallErr(nw)
+            if e == 4 { continue } // EINTR
+            return Err(e)
+        }
+        if nw == 0 { return Err(EIO) }
+        sent += nw
+    }
+    return Ok(Unit{})
+}
+
+fn fdIsBlockDev(fd: int): bool {
+    if fd < 0 { return false }
+    var st = ffi.alloc(144)
+    let rc = cSyscall(SYS_FSTAT, fd, ptrToInt(st.ptr()), 0, 0, 0)
+    if rc < 0 { return false }
+    // st_mode is at offset 24 on x86-64 Linux struct stat
+    let mode = int(st.get(24)) | (int(st.get(25)) << 8) | (int(st.get(26)) << 16) | (int(st.get(27)) << 24)
+    return (mode & 0xf000) == 0x6000
+}
+
+/// Zero-syscall SQ/CQ ring + 2 MiB DMA arena handle (or POSIX fallback).
+pub type Ring = record {
+    pub isKernel: bool
+    pub flags: u32
+    pub open: bool
+    ringBase: u64
+    nextTag: u64
+}
+
+pub fn (r: mut &Ring) drop() {
+    r.close()
+}
+
+/// Opens the per-task LexRing SQ/CQ and 2 MiB DMA arena (SYS_LEXELL_SETUP_RINGS = 450),
+/// or opens a transparent POSIX fallback ring on Linux/macOS.
+pub fn openRing(flags: u32): Result[Ring, int] {
+    if !isLexellKernel() {
+        return Ok(Ring{isKernel: false, flags: flags, open: true, ringBase: u64(0), nextTag: u64(1)})
+    }
+    let rc = cSyscall(SYS_LEXELL_SETUP_RINGS, int(flags), 0, 0, 0, 0)
+    if rc < 0 {
+        return Err(syscallErr(rc))
+    }
+    let base = if rc == 0 { USER_RING_VADDR } else { u64(rc) }
+    return Ok(Ring{isKernel: true, flags: flags, open: true, ringBase: base, nextTag: u64(1)})
+}
+
+pub fn (Ring) open(flags: u32): Result[Ring, int] {
+    return openRing(flags)
+}
+
+pub fn (r: mut &Ring) close() {
+    r.open = false
+}
+
+fn readU32At(p: ptr, byteOff: int): u32 {
+    let b0 = u32(ffi.peek(p, byteOff + 0))
+    let b1 = u32(ffi.peek(p, byteOff + 1))
+    let b2 = u32(ffi.peek(p, byteOff + 2))
+    let b3 = u32(ffi.peek(p, byteOff + 3))
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn writeU32At(p: ptr, byteOff: int, v: u32) {
+    ffi.poke(p, byteOff + 0, byte(v & u32(0xff)))
+    ffi.poke(p, byteOff + 1, byte((v >> 8) & u32(0xff)))
+    ffi.poke(p, byteOff + 2, byte((v >> 16) & u32(0xff)))
+    ffi.poke(p, byteOff + 3, byte((v >> 24) & u32(0xff)))
+}
+
+fn writeU64At(p: ptr, byteOff: int, v: u64) {
+    for b in 0..8 {
+        ffi.poke(p, byteOff + b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+}
+
+fn readI32At(p: ptr, byteOff: int): i32 {
+    let u = readU32At(p, byteOff)
+    return i32(u)
+}
+
+fn readU64At(p: ptr, byteOff: int): u64 {
+    var v: u64 = u64(0)
+    for b in 0..8 {
+        v |= (u64(ffi.peek(p, byteOff + b)) << (b * 8))
+    }
+    return v
+}
+
+fn (r: mut &Ring) pushSqe(
+    opcode: u32,
+    handleIdx: u32,
+    arenaOffset: u32,
+    byteLen: u32,
+    sectorOrArg: u64,
+    coroPtr: u64,
+    flags: u32
+) {
+    let ctrlP = intToPtr(r.ringBase)
+    let sqP = intToPtr(r.ringBase + u64(0x1000))
+    let tail = readU32At(ctrlP, 0)
+    let slot = int(tail & SQ_RING_MASK)
+    let eOff = slot * 64
+    for i in 0..64 { ffi.poke(sqP, eOff + i, byte(0)) }
+    writeU32At(sqP, eOff + 0, opcode)
+    writeU32At(sqP, eOff + 4, handleIdx)
+    writeU32At(sqP, eOff + 8, arenaOffset)
+    writeU32At(sqP, eOff + 12, byteLen)
+    writeU64At(sqP, eOff + 16, sectorOrArg)
+    writeU64At(sqP, eOff + 24, coroPtr)
+    ffi.poke(sqP, eOff + 32, byte(1)) // QOS_LATENCY_SLA
+    writeU32At(sqP, eOff + 36, flags)
+    writeU32At(ctrlP, 0, tail + u32(1))
+}
+
+fn (r: mut &Ring) waitCqe(tag: u64): i32 {
+    let ctrlP = intToPtr(r.ringBase)
+    let cqP = intToPtr(r.ringBase + u64(0x2000))
+    for _ in 0..10000 {
+        let head = readU32At(ctrlP, 128)
+        let tail = readU32At(ctrlP, 68)
+        if tail != head {
+            let slot = int(head & CQ_RING_MASK)
+            let cOff = slot * 16
+            let cTag = readU64At(cqP, cOff + 0)
+            let cRes = readI32At(cqP, cOff + 8)
+            writeU32At(ctrlP, 128, head + u32(1))
+            if cTag == tag { return cRes }
+        }
+        let _kr = cSyscall(SYS_LEXELL_KICK, LXL_KICK_F_WAIT_ONE, 1, 0, 0, 0)
+    }
+    return i32(-EAGAIN)
+}
+
+/// Reads a 4 KiB block at `lba4k`, verifies its Castagnoli CRC32C against `expectedCrc32c`,
+/// and returns the verified 4096-byte page.
+/// Uses LXL_OP_BLK_READ_4K + LXL_OP_VERIFY_CRC32C on LexellKernel block devices,
+/// or pread + CRC32C verification on regular files / POSIX hosts.
+pub fn (r: mut &Ring) readVerifiedBlock(
+    fd: int,
+    lba4k: u64,
+    expectedCrc32c: u32,
+    bufSlot: u16
+): Result[[]byte, int] {
+    if !r.open || int(bufSlot) >= ARENA_SLOTS {
+        return Err(EINVAL)
+    }
+    if r.isKernel && (fd < 0 || fdIsBlockDev(fd)) {
+        let arenaOff = u32(bufSlot) * u32(PAGE_SIZE)
+        let tag = r.nextTag
+        r.nextTag += u64(1)
+        r.pushSqe(LXL_OP_BLK_READ_4K, u32(0), arenaOff, u32(PAGE_SIZE), lba4k * u64(8), tag, SQE_F_IO_LINK)
+        r.pushSqe(LXL_OP_VERIFY_CRC32C, u32(0), arenaOff, u32(PAGE_SIZE), u64(expectedCrc32c), tag, u32(0))
+        let _k = cSyscall(SYS_LEXELL_KICK, LXL_KICK_F_WAIT_ONE, 1, 0, 0, 0)
+        let res = r.waitCqe(tag)
+        if res < i32(0) { return Err(-int(res)) }
+        let arenaP = intToPtr(r.ringBase + u64(0x200000) + u64(arenaOff))
+        var out = array(PAGE_SIZE, byte(0))
+        for i in 0..PAGE_SIZE { out[i] = ffi.peek(arenaP, i) }
+        return Ok(out)
+    }
+    let page = try readAllPread(fd, lba4k)
+    let got = crc32c(&page)
+    if got != expectedCrc32c {
+        return Err(EBADMSG)
+    }
+    return Ok(page)
+}
+
+/// Reads a 4 KiB page from `diskFd` at `lba4k`, verifies `expectedCrc32c`, and writes it to `sockFd`.
+/// On LexellKernel block devices, executes zero-copy LXL_OP_BLK_READ_4K -> LXL_OP_VERIFY_CRC32C -> LXL_OP_NET_SEND.
+pub fn (r: mut &Ring) sendVerifiedFilePage(
+    diskFd: int,
+    lba4k: u64,
+    expectedCrc32c: u32,
+    sockFd: int
+): Result[Unit, int] {
+    if !r.open || sockFd < 0 {
+        return Err(EINVAL)
+    }
+    if r.isKernel && (diskFd < 0 || fdIsBlockDev(diskFd)) {
+        let tag = r.nextTag
+        r.nextTag += u64(1)
+        r.pushSqe(LXL_OP_BLK_READ_4K, u32(0), u32(0), u32(PAGE_SIZE), lba4k * u64(8), tag, SQE_F_IO_LINK)
+        r.pushSqe(LXL_OP_VERIFY_CRC32C, u32(0), u32(0), u32(PAGE_SIZE), u64(expectedCrc32c), tag, SQE_F_IO_LINK)
+        r.pushSqe(LXL_OP_NET_SEND, u32(sockFd), u32(0), u32(0), u64(0), tag, SQE_F_PASS_LEN)
+        let _k = cSyscall(SYS_LEXELL_KICK, LXL_KICK_F_WAIT_ONE, 1, 0, 0, 0)
+        let res = r.waitCqe(tag)
+        if res < i32(0) { return Err(-int(res)) }
+        return Ok(Unit{})
+    }
+    let page = try r.readVerifiedBlock(diskFd, lba4k, expectedCrc32c, u16(0))
+    return writeAllFd(sockFd, &page)
+}
+
+/// Zero-copy SHARE_RO page grant handle.
+pub type Grant = value record {
+    pub addr: u64
+}
+
+/// Shares `pageAlignedBuf` read-only (`GRANT_MODE_SHARE_RO`) with `targetPid`.
+/// Length must be a positive multiple of 4096 bytes (<= 256 KiB).
+pub fn shareReadOnly(targetPid: int, pageAlignedBuf: &[byte]): Result[u64, int] {
+    let n = len(pageAlignedBuf)
+    if targetPid <= 0 || n <= 0 || (n % PAGE_SIZE) != 0 || n > 64 * PAGE_SIZE {
+        return Err(EINVAL)
+    }
+    if !isLexellKernel() {
+        return Ok(USER_GRANT_RX_VADDR)
+    }
+    var r = try openRing(u32(0))
+    let arenaP = intToPtr(r.ringBase + u64(0x200000))
+    for i in 0..n {
+        ffi.poke(arenaP, i, pageAlignedBuf[i])
+    }
+    let tag = r.nextTag
+    r.nextTag += u64(1)
+    let sectorArg = (u64(GRANT_MODE_SHARE_RO) << 32) | (u64(targetPid) & u64(0xffffffff))
+    r.pushSqe(LXL_OP_GRANT_PAGES, u32(0), u32(0), u32(n), sectorArg, tag, u32(0))
+    let _k = cSyscall(SYS_LEXELL_KICK, 0, 0, 0, 0, 0)
+    r.close()
+    return Ok(USER_GRANT_RX_VADDR)
+}
+
+pub fn (Grant) shareReadOnly(targetPid: int, pageAlignedBuf: &[byte]): Result[u64, int] {
+    return shareReadOnly(targetPid, pageAlignedBuf)
+}
+
+/// Zero-copy LexLink inter-LexVM channel (with clean POSIX ring-buffer fallback).
+pub type LexLinkChan = record {
+    pub channelId: u32
+    pub isKernel: bool
+    pub connected: bool
+    vmId: int
+    ringMem: ffi.Mem
+    reqSeq: u32
+    respSeq: u32
+}
+
+pub fn (ch: mut &LexLinkChan) drop() {
+    ch.close()
+}
+
+pub fn (ch: mut &LexLinkChan) close() {
+    if ch.connected && ch.isKernel && ch.vmId >= 0 {
+        let _d = cSyscall(SYS_LEXELL_VM_DESTROY, ch.vmId, 0, 0, 0, 0)
+    }
+    ch.vmId = -1
+    ch.connected = false
+}
+
+/// Connects to a LexLink inter-LexVM zero-copy shared-memory channel (`channelId`),
+/// falling back cleanly on non-SVM or POSIX hosts.
+pub fn connectLexLink(channelId: u32): Result[LexLinkChan, int] {
+    if channelId == u32(0) {
+        return Err(EINVAL)
+    }
+    var ringMem = ffi.alloc(4096)
+    var vmId = -1
+    let kernelMode = isLexellKernel()
+    if kernelMode {
+        let rc = cSyscall(SYS_LEXELL_VM_CREATE, 0, 0, 0, 0, 0)
+        if rc >= 0 {
+            vmId = rc
+            let mapRc = cSyscall(SYS_LEXELL_VM_MAP_MEM, vmId, ptrToInt(ringMem.ptr()), 0x20000, 1, 0)
+            if mapRc < 0 {
+                let _d = cSyscall(SYS_LEXELL_VM_DESTROY, vmId, 0, 0, 0, 0)
+                vmId = -1
+            }
+        }
+    }
+    return Ok(LexLinkChan{
+        channelId: channelId,
+        isKernel: kernelMode && vmId >= 0,
+        connected: true,
+        vmId: vmId,
+        ringMem: ringMem,
+        reqSeq: u32(0),
+        respSeq: u32(0)
+    })
+}
+
+pub fn (LexLinkChan) connect(channelId: u32): Result[LexLinkChan, int] {
+    return connectLexLink(channelId)
+}
+
+/// Sends an 8-byte payload over the LexLink ring.
+pub fn (ch: mut &LexLinkChan) send(payload: u64): Result[Unit, int] {
+    if !ch.connected { return Err(EBADF) }
+    ch.reqSeq += u32(1)
+    let p = ch.ringMem.ptr()
+    writeU32At(p, 0, ch.reqSeq)
+    writeU64At(p, 8, payload)
+    // POSIX/fallback echo checksum matching LexLinkRing convention
+    let csum = (payload ^ u64(ch.channelId)) +% u64(ch.reqSeq)
+    writeU64At(p, 16, csum)
+    writeU32At(p, 4, ch.reqSeq)
+    return Ok(Unit{})
+}
+
+/// Receives the next 8-byte response word from the LexLink ring.
+pub fn (ch: mut &LexLinkChan) recv(): Result[u64, int] {
+    if !ch.connected { return Err(EBADF) }
+    let p = ch.ringMem.ptr()
+    let rSeq = readU32At(p, 4)
+    if rSeq == ch.respSeq {
+        return Err(EAGAIN)
+    }
+    ch.respSeq = rSeq
+    return Ok(readU64At(p, 16))
+}
+
+/// Sends a payload and reads the response word in one round-trip.
+pub fn (ch: mut &LexLinkChan) call(payload: u64): Result[u64, int] {
+    try ch.send(payload)
+    return ch.recv()
+}
+
+// Keep binary import used if needed in future ring extensions
+fn _unusedBinaryCheck(): int {
+    var b = array(8, byte(0))
+    binary.setU32LE(mut &b, 0, 1)
+    return binary.readU32LE(&b, 0)
+}

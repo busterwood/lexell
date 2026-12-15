@@ -11,6 +11,8 @@ import "time"
 import "ffi"
 import "json"
 import "crypto_hash" as ch
+import "crypto_pq" as pq
+import "crypto_sym" as sym
 import "./lexplex_conf" as conf
 import "./lexplex_gossip" as gossip
 import "./lexplex_dns" as dns
@@ -75,6 +77,7 @@ pub type RaftCmd = value closed {
     Compact { done: task.Promise[Result[u64, str]] }
     GetStatus { done: task.Promise[NodeStatus] }
     GetServices { done: task.Promise[[]raft.CatalogKV] }
+    GetCatalog { kind: int; done: task.Promise[[]raft.CatalogKV] }
     Stop
 }
 
@@ -429,6 +432,7 @@ pub type ActorArg = record {
     pub auth: task.Shared[raft.AuthConfig]
     pub peerBoxes: []task.Shared[PeerOutbox]
     pub stopFlag: task.Shared[conf.StopBox]
+    pub rt: task.Shared[RuntimeState]
 }
 
 fn pushPeerOutbox(peerBoxes: &[]task.Shared[PeerOutbox], node: mut &raft.RaftNode) {
@@ -571,8 +575,103 @@ fn syncGossipKeyFromStore(node: &raft.RaftNode, gossipSt: &task.Shared[gossip.Go
     }
 }
 
+pub fn teamGrantPutOps(teamName: &str, gJson: &str): []raft.CatalogOp {
+    let chunkSz = 900
+    let total = len(gJson)
+    let nChunks = if total == 0 { 1 } else { (total + chunkSz - 1) / chunkSz }
+    var ops: []raft.CatalogOp = [
+        raft.CatalogOp{treeKind: raft.CAT_TEAMS, isDel: true, key: "revoked/" + teamName, val: ""},
+        raft.CatalogOp{treeKind: raft.CAT_TEAMS, isDel: false, key: "meta/" + teamName, val: nChunks.toStr()}
+    ]
+    for ci in 0..nChunks {
+        let lo = ci * chunkSz
+        let hi = if lo + chunkSz > total { total } else { lo + chunkSz }
+        let part = if lo < hi { gJson[lo..hi].toStr() } else { "" }
+        let idxTag = if ci < 10 { "0" + ci.toStr() } else { ci.toStr() }
+        append(mut &ops, raft.CatalogOp{
+            treeKind: raft.CAT_TEAMS, isDel: false, key: "grant/" + teamName + "/" + idxTag, val: part
+        })
+    }
+    return ops
+}
+
+pub fn decodeTeamsFromCatalog(rows: &[]raft.CatalogKV): []conf.TeamGrant {
+    var metaMap: FastMap[str, int] = newFastMap()
+    var chunkMap: FastMap[str, str] = newFastMap()
+    var revMap: FastMap[str, int] = newFastMap()
+    for kv in rows {
+        if strings.startsWith(&kv.key, "meta/") {
+            let tn = kv.key[5..len(kv.key)].toStr()
+            metaMap.put(tn, strings.parseIntOpt(&kv.val).unwrapOr(0))
+        } else if strings.startsWith(&kv.key, "grant/") {
+            chunkMap.put(kv.key[6..len(kv.key)].toStr(), kv.val.clone())
+        } else if strings.startsWith(&kv.key, "revoked/") {
+            let tn = kv.key[8..len(kv.key)].toStr()
+            revMap.put(tn, strings.parseIntOpt(&kv.val).unwrapOr(1))
+        }
+    }
+    var out: []conf.TeamGrant = []
+    for tn in metaMap.keys() {
+        let nc = metaMap.getOr(&tn, 0)
+        if nc <= 0 { continue }
+        var full = ""
+        var ok = true
+        for ci in 0..nc {
+            let idxTag = if ci < 10 { "0" + ci.toStr() } else { ci.toStr() }
+            match chunkMap.get(&(tn + "/" + idxTag)) {
+                Some(part) { full += part }
+                None { ok = false; break }
+            }
+        }
+        if !ok { continue }
+        match json.decode[conf.TeamGrant](&full) {
+            Ok(gDecoded) {
+                var g = gDecoded
+                match revMap.get(&tn) {
+                    Some(rg) {
+                        g.revokedGen = rg
+                        g.revoked = Some(true)
+                    }
+                    None {}
+                }
+                append(mut &out, g)
+            }
+            Err(_) {}
+        }
+    }
+    return out
+}
+
+fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]) {
+    var masterKey: []byte = []
+    match node.getCatalog(raft.CAT_META, "team_master_key") {
+        Some(mkHex) {
+            match conf.parseHex(&mkHex) {
+                Ok(kb) { if len(kb) == 32 { masterKey = kb } }
+                Err(_) {}
+            }
+        }
+        None {}
+    }
+    let teamRows = node.listCatalog(raft.CAT_TEAMS).unwrapOr([])
+    let decodedTeams = decodeTeamsFromCatalog(&teamRows)
+    let secRows = node.listCatalog(raft.CAT_SECRETS).unwrapOr([])
+    rtSt.with(fn(r: mut &RuntimeState) {
+        if len(masterKey) == 32 { r.teamMasterKey = conf.cloneBytes(&masterKey) }
+        r.teams = newFastMap()
+        for g in &decodedTeams {
+            r.teams.put(g.teamName.clone(), g.clone())
+        }
+        r.teamSecrets = newFastMap()
+        for kv in &secRows {
+            r.teamSecrets.put(kv.key.clone(), kv.val.clone())
+        }
+    })
+    recomputeVipMasksAndApply(rtSt, gossipSt)
+}
+
 pub fn raftActorLoop(arg: ActorArg): int {
-    let ActorArg{cfg: cfg, host: host, mbox: mbox, gossip: gossipSt, dns: dnsSt, clusterPeers: cp, auth: auth, peerBoxes: peerBoxes, stopFlag: stopFlag} = move(arg)
+    let ActorArg{cfg: cfg, host: host, mbox: mbox, gossip: gossipSt, dns: dnsSt, clusterPeers: cp, auth: auth, peerBoxes: peerBoxes, stopFlag: stopFlag, rt: rtSt} = move(arg)
     let startMs = time.monotonicNs() / 1000000
     let nodeR = raft.openRaftNode(cfg.nodeId, len(cfg.peers), raft.raftFsReal(&cfg.dbDir), host, 0, cfg.walCompact)
     if nodeR.isErr() {
@@ -588,15 +687,17 @@ pub fn raftActorLoop(arg: ActorArg): int {
         append(mut &initMetas, raft.PeerMeta{id: p.id, ip: p.ip.clone(), pubHex: p.pubHex.clone(), role: rr})
     }
     node.configureInitialPeers(&initMetas, initVoters)
-    node.electionTimeoutMs = 70 + cfg.nodeId * 25
-    node.heartbeatMs = 15
+    node.electionTimeoutMs = 180 + cfg.nodeId * 45
+    node.heartbeatMs = 20
 
     var lastSyncedConfVer = node.confVersion
     var lastSyncedApplied = u64(0)
     var lastGossipRotateMs = 0
     var gossipPropAtMs = -1
+    var masterKeyPropAtMs = -1
     syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
     syncGossipKeyFromStore(&node, &gossipSt)
+    syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt)
 
     var pending: []PendingProp = []
     while !conf.isStopping(&stopFlag) {
@@ -664,6 +765,10 @@ pub fn raftActorLoop(arg: ActorArg): int {
                     let svcs = node.listCatalog(raft.CAT_SERVICES).unwrapOr([])
                     done.complete(svcs)
                 }
+                RaftCmd.GetCatalog(kind, done) {
+                    let rows = node.listCatalog(kind).unwrapOr([])
+                    done.complete(rows)
+                }
                 RaftCmd.Stop {
                     break
                 }
@@ -677,9 +782,25 @@ pub fn raftActorLoop(arg: ActorArg): int {
         }
         if node.lastApplied > lastSyncedApplied {
             syncGossipKeyFromStore(&node, &gossipSt)
+            syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt)
             lastSyncedApplied = node.lastApplied
         }
         if node.role == raft.ROLE_LEADER {
+            var hasMasterKey = false
+            rtSt.with(fn(r: mut &RuntimeState) { hasMasterKey = len(r.teamMasterKey) == 32 })
+            if !hasMasterKey && node.getCatalog(raft.CAT_META, "team_master_key").isNone() &&
+               (masterKeyPropAtMs < 0 || (nowMs - masterKeyPropAtMs) >= 500) {
+                match ch.randomBytes(32) {
+                    Ok(mk) {
+                        let mOps = [raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: "team_master_key", val: conf.toHex(&mk)}]
+                        if node.propose(&mOps, nowMs).isOk() {
+                            masterKeyPropAtMs = nowMs
+                            pushPeerOutbox(&peerBoxes, mut &node)
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
             var curEp: u32 = u32(0)
             gossipSt.with(fn(g: mut &gossip.GossipState) { curEp = g.keyEpoch })
             let needInitial = curEp == u32(0)
@@ -752,6 +873,35 @@ pub type VipEntry = value record {
     pub enclaveId: int
     pub serviceId: int
     pub generation: int
+    pub ownerTeamId: u16
+    pub allowedTeamsMask: u64
+}
+
+pub type VipAclMeta = record {
+    pub serviceId: int
+    pub ownerTeamId: int
+    pub ownerTeamName: str
+    pub shortSvcName: str
+    pub visibility: []str
+}
+
+pub const SVC_LOG_RING_CAP: int = 262144
+
+pub type ServiceLogRing = record {
+    pub buf: []byte
+    pub head: int
+    pub totalBytes: int
+}
+
+pub type ServiceLogPipe = record {
+    pub svcKey: str
+    pub fd: i32
+    pub pid: i32
+}
+
+pub type ExecResult = record {
+    pub exitCode: int
+    pub output: str
 }
 
 pub type ManagedSvc = record {
@@ -759,6 +909,17 @@ pub type ManagedSvc = record {
     pub pid: i32
     pub serviceId: int
     pub generation: int
+    pub teamId: int
+    pub teamName: str
+    pub rootDir: str
+    pub uid: int
+    pub gid: int
+    pub capsMask: int
+    pub memLimitPages: int
+    pub maxTasks: int
+    pub isolationFlags: int
+    pub logicalPort: int
+    pub vipU32: u32
     pub vipIp: str
     pub vipPort: int
     pub targetNode: int
@@ -848,6 +1009,14 @@ pub type RuntimeState = record {
     pub casGcChunksRemovedTotal: int
     pub casGcBytesFreedTotal: int
     pub sessionHmacKey: []byte
+    pub nodeIp: str
+    pub teams: FastMap[str, conf.TeamGrant]
+    pub teamMasterKey: []byte
+    pub teamSecrets: FastMap[str, str]
+    pub vipAclMeta: FastMap[str, VipAclMeta]
+    pub serviceLogs: FastMap[str, ServiceLogRing]
+    pub logPipes: []ServiceLogPipe
+    pub drainedNodes: FastMap[int, bool]
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -857,6 +1026,108 @@ pub fn emptyClusterLease(): ClusterLease {
         partitionPolicy: 0, leaseMs: 250, guardMs: 20, leaseIssuedMs: 0, leaseExpiryMs: 0,
         promoted: false, promotionMs: -1, guardWaitMs: 0
     }
+}
+
+pub fn deriveTeamSecretKey(masterKey: &[byte], teamName: &str): []byte {
+    var sp = pq.newShake256()
+    sp.write("LEXPLEX-TEAM-SECRET-V1".bytes())
+    sp.write(masterKey)
+    sp.write(teamName.bytes())
+    var out = array(32, byte(0))
+    sp.read(mut &out)
+    return out
+}
+
+pub fn encryptTeamSecret(masterKey: &[byte], teamName: &str, keyName: &str, val: &str): Result[str, str] {
+    if len(masterKey) != 32 { return Err("team master key uninitialized") }
+    let tKey = deriveTeamSecretKey(masterKey, teamName)
+    let nonce = try ch.randomBytes(12)
+    let aad = teamName + "/" + keyName
+    let sealed = try sym.aesGcmSeal(&tKey, &nonce, aad.bytes(), val.bytes())
+    return Ok(conf.toHex(&nonce) + ":" + conf.toHex(&sealed))
+}
+
+pub fn decryptTeamSecret(masterKey: &[byte], teamName: &str, keyName: &str, stored: &str): Result[str, str] {
+    if len(masterKey) != 32 { return Err("team master key uninitialized") }
+    let col = strings.indexOf(stored, ":", 0)
+    if col <= 0 || col + 1 >= len(stored) { return Err("corrupt secret record") }
+    let nonce = try conf.parseHex(&stored[0..col].toStr())
+    let sealed = try conf.parseHex(&stored[(col + 1)..len(stored)].toStr())
+    let tKey = deriveTeamSecretKey(masterKey, teamName)
+    let aad = teamName + "/" + keyName
+    let pt = try sym.aesGcmOpen(&tKey, &nonce, aad.bytes(), &sealed)
+    return Ok(strFromBytes(&pt))
+}
+
+pub fn shortServiceName(fullName: &str): str {
+    let sl = strings.indexOf(fullName, "/", 0)
+    if sl >= 0 && sl + 1 < len(fullName) {
+        return fullName[(sl + 1)..len(fullName)].toStr()
+    }
+    return fullName.clone()
+}
+
+fn egressPermitsService(egressList: &[]str, shortSvc: &str, ownerTeam: &str): bool {
+    let exact1 = shortSvc + "." + ownerTeam + ".lex"
+    let exact2 = shortSvc + "." + ownerTeam + ".svc.lex"
+    let wild1 = "*." + ownerTeam + ".lex"
+    let wild2 = "*." + ownerTeam + ".svc.lex"
+    for e in egressList {
+        if e == exact1 || e == exact2 || e == wild1 || e == wild2 { return true }
+    }
+    return false
+}
+
+pub fn computeAllowedTeamsMask(
+    teams: &FastMap[str, conf.TeamGrant],
+    ownerTeamId: int,
+    ownerTeamName: &str,
+    shortSvcName: &str,
+    visibility: &[]str
+): u64 {
+    var mask: u64 = u64(1) // Always permit system team 0
+    if ownerTeamId >= 1 && ownerTeamId <= 63 {
+        mask |= (u64(1) << ownerTeamId)
+    }
+    let nowSec = time.unixSeconds()
+    for vis in visibility {
+        if vis == "public" || vis == "*" {
+            if ownerTeamId == 0 { return ~u64(0) }
+            continue
+        }
+        match teams.get(vis) {
+            Some(cg) {
+                if conf.isTeamGrantActive(&cg, nowSec) && cg.teamId >= 1 && cg.teamId <= 63 {
+                    if ownerTeamId == 0 || egressPermitsService(&cg.allowedCrossTeamEgress, shortSvcName, ownerTeamName) {
+                        mask |= (u64(1) << cg.teamId)
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    return mask
+}
+
+pub fn recomputeVipMasksAndApply(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]) {
+    var changed = false
+    rt.with(fn(r: mut &RuntimeState) {
+        for i in 0..len(r.vipRoutes) {
+            let k = r.vipRoutes[i].serviceId.toStr()
+            match r.vipAclMeta.get(&k) {
+                Some(meta) {
+                    let nextMask = computeAllowedTeamsMask(&r.teams, meta.ownerTeamId, &meta.ownerTeamName, &meta.shortSvcName, &meta.visibility)
+                    if r.vipRoutes[i].allowedTeamsMask != nextMask || int(r.vipRoutes[i].ownerTeamId) != meta.ownerTeamId {
+                        r.vipRoutes[i].ownerTeamId = u16(meta.ownerTeamId)
+                        r.vipRoutes[i].allowedTeamsMask = nextMask
+                        changed = true
+                    }
+                }
+                None {}
+            }
+        }
+    })
+    if changed { let _ = applyVipTable(rt, gossipSt) }
 }
 
 pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]): int {
@@ -880,13 +1151,14 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
                     if w < 10 { w = 10 }
                 }
             }
+            if w > 65535 { w = 65535 }
             append(mut &weights, w)
         }
     })
-    var buf = array(n * 32, byte(0))
+    var buf = array(n * 40, byte(0))
     for i in 0..n {
         let r = routes[i]
-        let off = i * 32
+        let off = i * 40
         binary.setU32LE(mut &buf, off + 0, int(r.vipIp))
         binary.setU16LE(mut &buf, off + 4, int(r.vipPort))
         binary.setU32LE(mut &buf, off + 8, int(r.targetIp))
@@ -895,10 +1167,16 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
         buf[off + 15] = byte(r.enclaveId & 0xff)
         binary.setU32LE(mut &buf, off + 16, r.serviceId)
         binary.setU32LE(mut &buf, off + 20, r.generation)
-        binary.setU32LE(mut &buf, off + 24, weights[i])
+        binary.setU16LE(mut &buf, off + 24, weights[i])
+        binary.setU16LE(mut &buf, off + 26, int(r.ownerTeamId))
+        binary.setU32LE(mut &buf, off + 28, 0)
+        let effMask = if r.allowedTeamsMask != u64(0) { r.allowedTeamsMask } else { u64(1) }
+        for b in 0..8 {
+            buf[off + 32 + b] = byte((effMask >> (b * 8)) & u64(0xff))
+        }
     }
-    var m = ffi.alloc(n * 32)
-    for j in 0..(n * 32) { m.set(j, buf[j]) }
+    var m = ffi.alloc(n * 40)
+    for j in 0..(n * 40) { m.set(j, buf[j]) }
     var pBox = ffi.alloc(8)
     pBox.setPtr(0, m.ptr())
     var ptrInt = 0
@@ -913,8 +1191,9 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
 pub fn upsertVipRoute(rt: &task.Shared[RuntimeState], dnsSt: &task.Shared[dns.DnsState], svcName: &str, entry: VipEntry) {
     var dnsChanged = false
     if len(svcName) > 0 && entry.vipIp != u32(0) {
+        let dnsKey = dns.svcKeyToDnsKey(svcName)
         dnsSt.with(fn(d: mut &dns.DnsState) {
-            d.dnsMap.put(svcName.clone(), entry.vipIp)
+            d.dnsMap.put(dnsKey.clone(), entry.vipIp)
             d.dnsVersion += 1
             dnsChanged = true
         })
@@ -958,6 +1237,246 @@ pub fn stopPid(pid: i32) {
     }
 }
 
+fn appendRingBytes(ring: mut &ServiceLogRing, data: &[byte]) {
+    for b in data {
+        if len(ring.buf) < SVC_LOG_RING_CAP {
+            append(mut &ring.buf, b)
+        } else {
+            ring.buf[ring.head] = b
+            ring.head = (ring.head + 1) % SVC_LOG_RING_CAP
+        }
+        ring.totalBytes += 1
+    }
+}
+
+fn readRingString(ring: &ServiceLogRing): str {
+    let n = len(ring.buf)
+    if n == 0 { return "" }
+    var out = array(n, byte(0))
+    if n < SVC_LOG_RING_CAP || ring.head == 0 {
+        for i in 0..n { out[i] = ring.buf[i] }
+    } else {
+        let tail = SVC_LOG_RING_CAP - ring.head
+        for i in 0..tail { out[i] = ring.buf[ring.head + i] }
+        for i in 0..ring.head { out[tail + i] = ring.buf[i] }
+    }
+    return strFromBytes(&out)
+}
+
+pub fn drainServiceLogs(rt: &task.Shared[RuntimeState]) {
+    var pipes: []ServiceLogPipe = []
+    rt.with(fn(r: mut &RuntimeState) {
+        pipes = replace(mut &r.logPipes, [])
+    })
+    if len(pipes) == 0 { return }
+    var keep: []ServiceLogPipe = []
+    var buf = array(4096, byte(0))
+    for p in &pipes {
+        var eof = false
+        var chunks: [][]byte = []
+        for _ in 0..16 {
+            let nr = conf.fdRead(p.fd, mut &buf, len(buf))
+            if nr > 0 {
+                append(mut &chunks, conf.cloneBytes(&buf[0..nr]))
+            } else if nr == 0 {
+                eof = true
+                break
+            } else {
+                break
+            }
+        }
+        if len(chunks) > 0 {
+            rt.with(fn(r: mut &RuntimeState) {
+                var ring = match r.serviceLogs.get(&p.svcKey) {
+                    Some(x) { x }
+                    None { ServiceLogRing{buf: [], head: 0, totalBytes: 0} }
+                }
+                for chb in &chunks { appendRingBytes(mut &ring, chb) }
+                r.serviceLogs.put(p.svcKey.clone(), ring)
+            })
+        }
+        if eof {
+            let _cl = conf.fdClose(p.fd)
+        } else {
+            append(mut &keep, ServiceLogPipe{svcKey: p.svcKey.clone(), fd: p.fd, pid: p.pid})
+        }
+    }
+    if len(keep) > 0 {
+        rt.with(fn(r: mut &RuntimeState) {
+            for k in &keep { append(mut &r.logPipes, ServiceLogPipe{svcKey: k.svcKey.clone(), fd: k.fd, pid: k.pid}) }
+        })
+    }
+}
+
+pub type ServiceLogsRes = record {
+    pub found: bool
+    pub totalBytes: int
+    pub logs: str
+}
+
+pub fn getServiceLogs(rt: &task.Shared[RuntimeState], svcKey: &str): ServiceLogsRes {
+    drainServiceLogs(rt)
+    var found = false
+    var total = 0
+    var txt = ""
+    rt.with(fn(r: mut &RuntimeState) {
+        match r.serviceLogs.get(svcKey) {
+            Some(ring) {
+                found = true
+                total = ring.totalBytes
+                txt = readRingString(&ring)
+            }
+            None {
+                for m in &r.managed {
+                    if m.name == svcKey { found = true; break }
+                }
+            }
+        }
+    })
+    return ServiceLogsRes{found: found, totalBytes: total, logs: txt}
+}
+
+pub fn closeAllLogPipes(rt: &task.Shared[RuntimeState]) {
+    drainServiceLogs(rt)
+    var pipes: []ServiceLogPipe = []
+    rt.with(fn(r: mut &RuntimeState) {
+        pipes = replace(mut &r.logPipes, [])
+    })
+    for p in &pipes { let _cl = conf.fdClose(p.fd) }
+}
+
+fn materializeTeamSecrets(rt: &task.Shared[RuntimeState], rootDir: &str, teamName: &str, uidVal: int, gidVal: int) {
+    if len(rootDir) == 0 || len(teamName) == 0 { return }
+    let secDir = rootDir + "/run/team-secrets"
+    let _mkRun = fs.mkdirAll(&(rootDir + "/run"))
+    let _rmOld = fs.removeAll(&secDir)
+    let _mkSec = fs.mkdirAll(&secDir)
+    let _cmDir = fs.chmod(&secDir, 0x1ed)
+    let _coDir = conf.procChown(&secDir, u32(uidVal), u32(gidVal))
+
+    var mKey: []byte = []
+    var entries: []raft.CatalogKV = []
+    let prefix = teamName + "/"
+    rt.with(fn(r: mut &RuntimeState) {
+        mKey = conf.cloneBytes(&r.teamMasterKey)
+        for k in r.teamSecrets.keys() {
+            if strings.startsWith(&k, &prefix) {
+                let sKey = k[len(prefix)..len(k)].toStr()
+                let sVal = r.teamSecrets.getOr(&k, "")
+                append(mut &entries, raft.CatalogKV{key: sKey, val: sVal})
+            }
+        }
+    })
+    if len(mKey) != 32 { return }
+    for kv in &entries {
+        match decryptTeamSecret(&mKey, teamName, &kv.key, &kv.val) {
+            Ok(plain) {
+                let p = secDir + "/" + kv.key
+                if fs.writeAtomic(&p, &plain).isOk() {
+                    let _cm = fs.chmod(&p, 0x100) // 0400
+                    let _co = conf.procChown(&p, u32(uidVal), u32(gidVal))
+                }
+            }
+            Err(_) {}
+        }
+    }
+}
+
+pub fn execInService(rt: &task.Shared[RuntimeState], svcName: &str, cmd: &str, args: &[]str): Result[ExecResult, str] {
+    if len(cmd) == 0 { return Err("missing command") }
+    var found = false
+    var target = ManagedSvc{
+        name: "", pid: i32(0), serviceId: 0, generation: 0, teamId: 0, teamName: "", rootDir: "",
+        uid: 0, gid: 0, capsMask: 0, memLimitPages: 0, maxTasks: 0, isolationFlags: 0, logicalPort: 0, vipU32: u32(0),
+        vipIp: "", vipPort: 0, targetNode: 0, targetPort: 0, standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
+        qosClass: 1, partitionPolicy: 0, deterministicPair: false, role: "", fenced: false,
+        leaseExpiryMs: 0, lastRenewMs: 0, surviveKeptAlive: 0, surviveVerified: false
+    }
+    rt.with(fn(r: mut &RuntimeState) {
+        for m in &r.managed {
+            if m.name == svcName {
+                found = true
+                target = ManagedSvc{
+                    name: m.name.clone(), pid: m.pid, serviceId: m.serviceId, generation: m.generation,
+                    teamId: m.teamId, teamName: m.teamName.clone(), rootDir: m.rootDir.clone(),
+                    uid: m.uid, gid: m.gid, capsMask: m.capsMask, memLimitPages: m.memLimitPages,
+                    maxTasks: m.maxTasks, isolationFlags: m.isolationFlags, logicalPort: m.logicalPort, vipU32: m.vipU32,
+                    vipIp: m.vipIp.clone(), vipPort: m.vipPort, targetNode: m.targetNode, targetPort: m.targetPort,
+                    standbyNode: m.standbyNode, standbyReplPort: m.standbyReplPort, witnessNode: m.witnessNode,
+                    qosClass: m.qosClass, partitionPolicy: m.partitionPolicy, deterministicPair: m.deterministicPair,
+                    role: m.role.clone(), fenced: m.fenced, leaseExpiryMs: m.leaseExpiryMs, lastRenewMs: m.lastRenewMs,
+                    surviveKeptAlive: m.surviveKeptAlive, surviveVerified: m.surviveVerified
+                }
+                break
+            }
+        }
+    })
+    if !found { return Err("service not running locally: " + svcName) }
+
+    var fds = array(2, i32(0))
+    if conf.fdPipe(mut &fds) != i32(0) { return Err("pipe failed") }
+    let pid = conf.procFork()
+    if pid < i32(0) {
+        let _c0 = conf.fdClose(fds[0]); let _c1 = conf.fdClose(fds[1])
+        return Err("fork failed")
+    }
+    if pid == i32(0) {
+        let _c0 = conf.fdClose(fds[0])
+        let _d1 = conf.fdDup2(fds[1], i32(1))
+        let _d2 = conf.fdDup2(fds[1], i32(2))
+        let _c1 = conf.fdClose(fds[1])
+        let _e = conf.sysCall(conf.SYS_LEXELL_SET_ENCLAVE, target.qosClass, 0, 0, 0, 0)
+        var scMem = ffi.alloc(36)
+        let vipVal = int(target.vipU32)
+        for b in 0..4 { scMem.set(0 + b, byte((target.serviceId >> (b * 8)) & 0xff)) }
+        for b in 0..4 { scMem.set(4 + b, byte((target.generation >> (b * 8)) & 0xff)) }
+        for b in 0..4 { scMem.set(8 + b, byte((vipVal >> (b * 8)) & 0xff)) }
+        scMem.set(12, byte(0)); scMem.set(13, byte(0))
+        scMem.set(14, byte(target.logicalPort & 0xff)); scMem.set(15, byte((target.logicalPort >> 8) & 0xff))
+        for b in 0..4 { scMem.set(16 + b, byte((target.memLimitPages >> (b * 8)) & 0xff)) }
+        for b in 0..4 { scMem.set(20 + b, byte((target.uid >> (b * 8)) & 0xff)) }
+        for b in 0..4 { scMem.set(24 + b, byte((target.gid >> (b * 8)) & 0xff)) }
+        scMem.set(28, byte(target.maxTasks & 0xff)); scMem.set(29, byte((target.maxTasks >> 8) & 0xff))
+        scMem.set(30, byte(target.isolationFlags & 0xff)); scMem.set(31, byte((target.isolationFlags >> 8) & 0xff))
+        scMem.set(32, byte(0)); scMem.set(33, byte(0))
+        scMem.set(34, byte(target.teamId & 0xff)); scMem.set(35, byte((target.teamId >> 8) & 0xff))
+        let _s = conf.sysCallPtr(conf.SYS_LEXELL_SET_SERVICE_CTX, conf.SVC_CTX_EXT_MAGIC, scMem.ptr(), 36, 0, 0)
+        if len(target.rootDir) > 0 {
+            let rBytes = conf.cStrBytes(&target.rootDir)
+            if conf.procChroot(&rBytes) != i32(0) { conf.procExit(i32(125)) }
+            if conf.procChdir("/") != i32(0) { conf.procExit(i32(124)) }
+        }
+        let _d = conf.sysCall(conf.SYS_LEXELL_DROP_CAPS, ~target.capsMask, 0, 0, 0, 0)
+        let pBytes = conf.cStrBytes(cmd)
+        var keepMems: []ffi.Mem = []
+        let m0 = ffi.cstr(cmd)
+        var argv: []ptr = [m0.ptr()]
+        append(mut &keepMems, m0)
+        for a in args {
+            let ma = ffi.cstr(a)
+            append(mut &argv, ma.ptr())
+            append(mut &keepMems, ma)
+        }
+        let mNull = ffi.alloc(8)
+        append(mut &argv, mNull.getPtr(0))
+        let _xv = conf.procExecv(&pBytes, &argv)
+        conf.procExit(i32(127))
+    }
+    let _c1 = conf.fdClose(fds[1])
+    var outStr = ""
+    var obuf = array(4096, byte(0))
+    while len(outStr) < 65536 {
+        let nr = conf.fdRead(fds[0], mut &obuf, len(obuf))
+        if nr <= 0 { break }
+        outStr += strFromBytes(&obuf[0..nr])
+    }
+    let _c0 = conf.fdClose(fds[0])
+    var st: i32 = 0
+    let _wp = conf.procWaitpid(pid, mut &st, i32(0))
+    let exitCode = (int(st) >> 8) & 0xff
+    return Ok(ExecResult{exitCode: exitCode, output: outStr})
+}
+
 pub fn spawnLocalService(
     myNodeId: int,
     httpPort: int,
@@ -973,6 +1492,8 @@ pub fn spawnLocalService(
     let roleStr = conf.optStr(&req.role)
     let svcId = conf.optInt(&req.serviceId, 0)
     let gen = conf.optInt(&req.generation, 0)
+    let teamId = conf.optInt(&req.teamId, 0)
+    let teamName = conf.optStr(&req.teamName)
     let uidVal = if svcId > 0 { conf.optInt(&req.uid, 10000 + svcId) } else { conf.optInt(&req.uid, 0) }
     let gidVal = if svcId > 0 { conf.optInt(&req.gid, 10000 + svcId) } else { conf.optInt(&req.gid, 0) }
     let maxTasksVal = if svcId > 0 { conf.optInt(&req.maxTasks, 64) } else { conf.optInt(&req.maxTasks, 0) }
@@ -1010,8 +1531,10 @@ pub fn spawnLocalService(
     var chunksFetched = 0
     var bytesReused = 0
     var bytesFetched = 0
+    let svcDig = conf.toHex(&ch.sha256(svcName.bytes()))
+    let rootTag = if len(teamName) > 0 { "t" + teamId.toStr() + "-" + svcDig[0..6].toStr() } else { "" }
     if isRootfs {
-        let rres = try cas.materializeRootfs("/mnt/var/lexcas", &mhash, &peerAddrs)
+        let rres = try cas.materializeRootfsNamed("/mnt/var/lexcas", &mhash, &peerAddrs, &rootTag)
         rootDir = rres.rootDir.clone()
         execPath = rres.entryPath.clone()
         filesTotal = rres.filesTotal
@@ -1049,7 +1572,13 @@ pub fn spawnLocalService(
                 if r.manifestHistory[idxMt].name == svcName {
                     if r.manifestHistory[idxMt].activeHash != mhash {
                         let prevH = r.manifestHistory[idxMt].activeHash.clone()
-                        if len(prevH) >= 16 { retiredRoot = "/mnt/var/lexcas/r/" + prevH[0..16].toStr() }
+                        if len(prevH) >= 16 {
+                            retiredRoot = if len(rootTag) > 0 {
+                                "/mnt/var/lexcas/r/" + rootTag + "-" + prevH[0..12].toStr()
+                            } else {
+                                "/mnt/var/lexcas/r/" + prevH[0..16].toStr()
+                            }
+                        }
                         r.manifestHistory[idxMt].rollbackHash = prevH
                         r.manifestHistory[idxMt].activeHash = mhash.clone()
                     }
@@ -1092,6 +1621,17 @@ pub fn spawnLocalService(
     })
     let effLogicalPort = inheritedLogicalPort
     for opid in oldPids { stopPid(opid) }
+    if len(svcName) > 0 {
+        drainServiceLogs(rt)
+        rt.with(fn(r: mut &RuntimeState) {
+            var keepP: []ServiceLogPipe = []
+            for lp in &r.logPipes {
+                if lp.svcKey == svcName { let _cl = conf.fdClose(lp.fd) }
+                else { append(mut &keepP, ServiceLogPipe{svcKey: lp.svcKey.clone(), fd: lp.fd, pid: lp.pid}) }
+            }
+            r.logPipes = keepP
+        })
+    }
 
     var auxPortVal = 0
     if roleStr == "HotStandby" && len(arg3) > 0 {
@@ -1105,11 +1645,14 @@ pub fn spawnLocalService(
     let zArg = conf.cStrBytes("")
     let vipU32 = int(conf.parseIpv4U32(&vipStr))
     if len(svcName) > 0 && vipU32 != 0 {
+        let dnsKey = dns.svcKeyToDnsKey(&svcName)
         dnsSt.with(fn(d: mut &dns.DnsState) {
-            d.dnsMap.put(svcName.clone(), u32(vipU32))
+            d.dnsMap.put(dnsKey.clone(), u32(vipU32))
             d.dnsVersion += 1
         })
     }
+    var myNodeIp = ""
+    rt.with(fn(r: mut &RuntimeState) { myNodeIp = r.nodeIp.clone() })
     if len(rootDir) > 0 || len(retiredRoot) > 0 {
         dnsSt.with(fn(d: mut &dns.DnsState) {
             if len(retiredRoot) > 0 {
@@ -1127,16 +1670,34 @@ pub fn spawnLocalService(
                 if !exists { append(mut &d.activeRootfs, rootDir.clone()) }
             }
         })
-        if len(rootDir) > 0 { dns.injectContainerEtc(&rootDir, dnsSt) }
+        if len(rootDir) > 0 {
+            let tmpDir = rootDir + "/tmp"
+            let _mkTmp = fs.mkdirAll(&tmpDir)
+            let _cmTmp = fs.chmod(&tmpDir, 0x3ff)
+            let _coTmp = conf.procChown(&tmpDir, u32(uidVal), u32(gidVal))
+            dns.injectContainerEtcFor(&rootDir, dnsSt, &teamName, &myNodeIp)
+            materializeTeamSecrets(rt, &rootDir, &teamName, uidVal, gidVal)
+        }
     }
     let dropMask = ~capsMask
     var lastPid: i32 = i32(0)
     for instIdx in 0..spawnCount {
         let instName = if spawnCount == 1 { svcName.clone() } else { svcName + "-" + instIdx.toStr() }
         let instPort = if targetPort > 0 { targetPort + instIdx } else { 0 }
+        var logPipe = array(2, i32(-1))
+        let useLogPipe = len(svcName) > 0 && conf.fdPipe(mut &logPipe) == i32(0)
         let pid = conf.procFork()
-        if pid < i32(0) { return Err("fork failed") }
+        if pid < i32(0) {
+            if useLogPipe { let _c0 = conf.fdClose(logPipe[0]); let _c1 = conf.fdClose(logPipe[1]) }
+            return Err("fork failed")
+        }
         if pid == i32(0) {
+            if useLogPipe {
+                let _c0 = conf.fdClose(logPipe[0])
+                let _d1 = conf.fdDup2(logPipe[1], i32(1))
+                let _d2 = conf.fdDup2(logPipe[1], i32(2))
+                if logPipe[1] > i32(2) { let _c1 = conf.fdClose(logPipe[1]) }
+            }
             let _e = conf.sysCall(conf.SYS_LEXELL_SET_ENCLAVE, qosClass, 0, 0, 0, 0)
             var scMem = ffi.alloc(36)
             for b in 0..4 { scMem.set(0 + b, byte((svcId >> (b * 8)) & 0xff)) }
@@ -1150,7 +1711,7 @@ pub fn spawnLocalService(
             scMem.set(28, byte(maxTasksVal & 0xff)); scMem.set(29, byte((maxTasksVal >> 8) & 0xff))
             scMem.set(30, byte(isoFlagsVal & 0xff)); scMem.set(31, byte((isoFlagsVal >> 8) & 0xff))
             scMem.set(32, byte(auxPortVal & 0xff)); scMem.set(33, byte((auxPortVal >> 8) & 0xff))
-            scMem.set(34, byte(0)); scMem.set(35, byte(0))
+            scMem.set(34, byte(teamId & 0xff)); scMem.set(35, byte((teamId >> 8) & 0xff))
             let _s = conf.sysCallPtr(conf.SYS_LEXELL_SET_SERVICE_CTX, conf.SVC_CTX_EXT_MAGIC, scMem.ptr(), 36, 0, 0)
             if len(rootDir) > 0 {
                 let rBytes = conf.cStrBytes(&rootDir)
@@ -1175,6 +1736,16 @@ pub fn spawnLocalService(
             }
             conf.procExit(i32(127))
         }
+        if useLogPipe {
+            let _c1 = conf.fdClose(logPipe[1])
+            let _nb = conf.sysCall(72, int(logPipe[0]), 4, 0x800, 0, 0)
+            rt.with(fn(r: mut &RuntimeState) {
+                append(mut &r.logPipes, ServiceLogPipe{svcKey: instName.clone(), fd: logPipe[0], pid: pid})
+                if r.serviceLogs.get(&instName).isNone() {
+                    r.serviceLogs.put(instName.clone(), ServiceLogRing{buf: [], head: 0, totalBytes: 0})
+                }
+            })
+        }
         lastPid = pid
         let nowMs = time.monotonicNs() / 1000000
         if len(svcName) == 0 {
@@ -1184,7 +1755,10 @@ pub fn spawnLocalService(
             rt.with(fn(r: mut &RuntimeState) {
                 append(mut &r.managed, ManagedSvc{
                     name: instName.clone(), pid: pid, serviceId: svcId, generation: gen,
-                    vipIp: vipStr.clone(), vipPort: vipPort, targetNode: myNodeId, targetPort: instPort,
+                    teamId: teamId, teamName: teamName.clone(), rootDir: rootDir.clone(),
+                    uid: uidVal, gid: gidVal, capsMask: capsMask, memLimitPages: memLimit,
+                    maxTasks: maxTasksVal, isolationFlags: isoFlagsVal, logicalPort: effLogicalPort,
+                    vipU32: u32(vipU32), vipIp: vipStr.clone(), vipPort: vipPort, targetNode: myNodeId, targetPort: instPort,
                     standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
                     qosClass: qosClass, partitionPolicy: pol, deterministicPair: detPair,
                     role: effRole.clone(), fenced: false, leaseExpiryMs: nowMs + 250, lastRenewMs: nowMs,
@@ -1450,7 +2024,11 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                             qosClass: Some(qosClass),
                             enclaveId: Some(1),
                             serviceId: Some(svcId),
-                            generation: Some(newGen)
+                            generation: Some(newGen),
+                            ownerTeamId: None,
+                            ownerTeamName: None,
+                            visibility: None,
+                            allowedTeamsMaskHex: None
                         }
                         let vBody = json.encode(&vReqObj)
                         let peers = snapshotClusterPeers(&cp)
@@ -1460,7 +2038,8 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                                 let entry = VipEntry{
                                     vipIp: conf.parseIpv4U32(&vipIp), vipPort: u16(vipPort),
                                     targetNode: stbNode, targetIp: conf.parseIpv4U32(&stbIp), targetPort: u16(tgtPort),
-                                    qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen
+                                    qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen,
+                                    ownerTeamId: u16(0), allowedTeamsMask: u64(1)
                                 }
                                 upsertVipRoute(&rt, &dnsSt, &svcName, entry)
                                 let _av2 = applyVipTable(&rt, &gossipSt)
@@ -1501,6 +2080,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
             }
         }
 
+        drainServiceLogs(&rt)
         let _sl = task.sleep(if leaseActive && !leasePromoted { 2 } else { 5 })
     }
     return 0

@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 CHUNK_SIZE = 65536
-MANIFEST_MAX_BYTES = 262144
+MANIFEST_MAX_BYTES = 2097152
 
 
 def pack_path(input_path: Path, out_cas_dir: Path, entry: str | None = None, hash_alg: str = "sha256") -> dict:

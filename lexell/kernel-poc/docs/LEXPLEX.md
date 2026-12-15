@@ -43,7 +43,8 @@ Traditional cluster databases like `etcd` burn gigabytes of RAM and constantly w
 
 - **Cluster state (saved safely across 3–5 voters + up to 11 learners):** Only real changes — which services should run, where they are placed, cluster membership, and approved kernel versions — are written to disk, protected by cryptographic server-to-server authentication. Clusters grow dynamically from **3 to 16 servers** via single-step `Voter` + `Learner` joins (`POST /cluster/nodes`): keeping 3–5 voters preserves **`7–8 ms` elections** and sub-millisecond commits while additional servers join as authenticated learners with automatic promotion if a voter is decommissioned (**`652 KiB` RAM**, verified across **1,000 simulated crash & network-split runs** with zero corruption).
 - **Live health & load (memory only):** Every 10 milliseconds, servers broadcast tiny health packets with their current CPU load and disk queue headroom — **zero disk writes** while running.
-- **Zero-trust control plane:** Every admin and peer control request on `:9442` must carry a fresh Ed25519 signature (`+/- 60 s` window + `4,096`-slot replay protection, parsed with strict typed JSON schemas), while Ring 0 blocks tenant containers from ever connecting to cluster management ports (`9440..9442` → `-EACCES`).
+- **Mandatory Post-Quantum Zero-Trust Control Plane:** Every node, kernel hot-swap image, `TeamGrant`, and `:9442` control request uses mandatory **Hybrid PQC (`Ed25519 + ML-DSA-87`)** signatures (`+/- 60 s` window + `4,096`-slot replay protection + 5-minute `HMAC-SHA-384` `POST /auth/session` tokens), server-to-server Raft `:9440` traffic is encrypted with **`X25519 + ML-KEM-1024` + `AES-256-GCM`**, and `10 ms` UDP `:9441` gossip carries rotating `HMAC-SHA-384` tags (`84 B` datagrams). A single `--crypto-profile=cnsa2-strict` switch enforces pure CNSA 2.0 (`ML-DSA-87` + `ML-KEM-1024` + `SHA-384` + `AES-256-GCM`). Classical-only `0x01` Ed25519 is unconditionally rejected.
+- **Multi-Team Enclaves & `lexctl`:** Central IT signs `TeamGrant` records giving teams (`payments`, `checkout`, etc.) scoped `<service>.<team>.lex` DNS, encrypted `/run/team-secrets`, hard quotas, and fail-closed Ring-0 O(1) VIP bitmask fencing (`-EACCES` on unauthorized cross-team or underlay `9440..9442`/`30000..39999` traffic). Teams deploy unmodified Go, PostgreSQL, Node.js, and native Lexell workloads via `lexctl up`, `lexctl import oci`, `lexctl status`/`top`, `lexctl logs`, `lexctl exec`, and `lexrun`.
 
 ---
 
@@ -146,11 +147,11 @@ Instead of installing separate metrics exporters, log shippers, and security age
 ## Try it yourself
 
 ```bash
-# Run all 9 live multi-VM LexPlex cluster tests + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59)
+# Run all 12 live multi-VM LexPlex cluster tests + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59, 61–62)
 python3 lexell/kernel-poc/tests/test_lexplex_3node.py
 
 # Run zero-virtio bare-metal NVMe + IOMMU e1000e L2 bridge + GARP + SNTP test (Gate 60)
 python3 lexell/kernel-poc/tests/test_bare_metal.py
 ```
 
-*Want the full low-level protocol, byte layout, and bare-metal plan? See [LexPlex Engineering Specification](LEXPLEX_PLAN.md) · [Bare-Metal Bring-Up Plan](BARE_METAL_BRINGUP_PLAN.md) · [Zero-Downtime Reliability & Live Hot-Swap](RELIABILITY_AND_HOTSWAP.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*
+*Want the full low-level protocol, byte layout, PQC/multi-team spec, and bare-metal plan? See [LexPlex Engineering Specification](LEXPLEX_PLAN.md) · [Hybrid PQC, Multi-Team Enclaves & `lexctl` Spec](LEXPLEX_PQC_TEAMS_DX.md) · [Bare-Metal Bring-Up Plan](BARE_METAL_BRINGUP_PLAN.md) · [Zero-Downtime Reliability & Live Hot-Swap](RELIABILITY_AND_HOTSWAP.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*
