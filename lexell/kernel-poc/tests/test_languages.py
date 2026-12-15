@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -69,6 +70,8 @@ def generate_tls13_bundle(out_dir: Path, common_name: str = "localhost") -> TlsB
         "basicConstraints = CA:FALSE\n"
         "keyUsage = critical,digitalSignature,keyEncipherment\n"
         "extendedKeyUsage = serverAuth\n"
+        "subjectKeyIdentifier = hash\n"
+        "authorityKeyIdentifier = keyid,issuer\n"
         f"subjectAltName = DNS:{common_name},IP:127.0.0.1\n"
     )
 
@@ -121,6 +124,7 @@ def build_wave2_rootfs(
     extra_dirs: tuple[str, ...] = ("mnt/data",),
     extra_ldd_bins: list[Path] | None = None,
     extra_trees: dict[str, Path] | None = None,
+    extra_tree_ignores: dict[str, object] | None = None,
     cas_dir: Path | None = None,
     entry: str | None = None,
 ) -> tuple[dict[str, Path], Path, dict | None]:
@@ -181,7 +185,8 @@ def build_wave2_rootfs(
         for rel_path, src_dir in extra_trees.items():
             dst_dir = rootfs_dir / rel_path.lstrip("/")
             dst_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src_dir, dst_dir, symlinks=True, dirs_exist_ok=True)
+            ign = extra_tree_ignores.get(rel_path) if extra_tree_ignores else None
+            shutil.copytree(src_dir, dst_dir, symlinks=True, ignore=ign, dirs_exist_ok=True)
 
     if extra_files:
         for rel_path, (data, mode) in extra_files.items():
@@ -761,31 +766,12 @@ def test_gate65a_ruby_yjit_openssl(tmpdir: Path, kbuild: Path) -> None:
     shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
     shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
 
-    ruby_bin = Path("/usr/bin/ruby")
-    if not ruby_bin.exists():
-        raise RuntimeError(f"Missing host Ruby binary: {ruby_bin}")
-    ruby_stdlib = Path("/usr/lib/ruby/3.4.0")
-    if not ruby_stdlib.exists():
-        raise RuntimeError(f"Missing host Ruby 3.4 stdlib: {ruby_stdlib}")
-    ruby_ext_sos = sorted(ruby_stdlib.glob("x86_64-linux/**/*.so"))
-    if not ruby_ext_sos:
-        raise RuntimeError(f"No Ruby .so extensions found under {ruby_stdlib}")
-
-    app_rb_src = LANG_APPS_DIR / "ruby_yjit_srv" / "app.rb"
     tls_bundle = generate_tls13_bundle(tls_dir, common_name="localhost")
-    ruby_libs, ld_linux_real, pack_info = build_wave2_rootfs(
-        svc_ruby_root,
-        app_bins={"usr/bin/ruby": ruby_bin},
-        tls_bundle=tls_bundle,
-        extra_files={"app/app.rb": (app_rb_src.read_bytes(), 0o755)},
-        extra_dirs=("mnt/data", "usr/lib/ruby/site_ruby/3.4.0", "usr/lib/ruby/vendor_ruby/3.4.0"),
-        extra_ldd_bins=ruby_ext_sos,
-        extra_trees={"usr/lib/ruby/3.4.0": ruby_stdlib},
-        cas_dir=cas_dir,
-        entry="/usr/bin/ruby",
+    ruby_libs, ld_linux_real, pack_info, ruby_ext_cnt = prepare_ruby_rootfs(
+        svc_ruby_root, tls_bundle=tls_bundle, cas_dir=cas_dir
     )
     print(
-        f"  [Gate 65a] Wave-2 rootfs + Ruby 3.4 stdlib ({len(ruby_ext_sos)} .so exts) + TLS 1.3 CA bundle via lexpack: "
+        f"  [Gate 65a] Wave-2 rootfs + Ruby 3.4 stdlib ({ruby_ext_cnt} .so exts) + TLS 1.3 CA bundle via lexpack: "
         f"libs={sorted(ruby_libs.keys())} manifest={pack_info['manifest_hash'][:12]}... "
         f"files={pack_info['files']} chunks={pack_info['total_chunks']}"
     )
@@ -903,27 +889,800 @@ def test_gate65a_ruby_yjit_openssl(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def prepare_ruby_rootfs(
+    svc_ruby_root: Path,
+    tls_bundle: TlsBundle,
+    cas_dir: Path | None = None,
+) -> tuple[dict[str, Path], Path, dict | None, int]:
+    ruby_bin = Path("/usr/bin/ruby")
+    if not ruby_bin.exists():
+        raise RuntimeError(f"Missing host Ruby binary: {ruby_bin}")
+    ruby_stdlib = Path("/usr/lib/ruby/3.4.0")
+    if not ruby_stdlib.exists():
+        raise RuntimeError(f"Missing host Ruby 3.4 stdlib: {ruby_stdlib}")
+    ruby_ext_sos = sorted(ruby_stdlib.glob("x86_64-linux/**/*.so"))
+    if not ruby_ext_sos:
+        raise RuntimeError(f"No Ruby .so extensions found under {ruby_stdlib}")
+
+    app_rb_src = LANG_APPS_DIR / "ruby_yjit_srv" / "app.rb"
+    ruby_libs, ld_linux_real, pack_info = build_wave2_rootfs(
+        svc_ruby_root,
+        app_bins={"usr/bin/ruby": ruby_bin},
+        tls_bundle=tls_bundle,
+        extra_files={"app/app.rb": (app_rb_src.read_bytes(), 0o755)},
+        extra_dirs=("mnt/data", "usr/lib/ruby/site_ruby/3.4.0", "usr/lib/ruby/vendor_ruby/3.4.0"),
+        extra_ldd_bins=ruby_ext_sos,
+        extra_trees={"usr/lib/ruby/3.4.0": ruby_stdlib},
+        cas_dir=cas_dir,
+        entry="/usr/bin/ruby",
+    )
+    return ruby_libs, ld_linux_real, pack_info, len(ruby_ext_sos)
+
+
+def prepare_python314_rootfs(
+    svc_py_root: Path,
+    tls_bundle: TlsBundle,
+    cas_dir: Path | None = None,
+) -> tuple[dict[str, Path], Path, dict | None, int]:
+    python_bin = Path("/usr/bin/python3")
+    if not python_bin.exists():
+        raise RuntimeError(f"Missing host Python binary: {python_bin}")
+    python_real = python_bin.resolve()
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    py_stdlib = Path(f"/usr/lib/python{py_ver}")
+    if not py_stdlib.exists():
+        raise RuntimeError(f"Missing host Python stdlib: {py_stdlib}")
+    dynload_dir = py_stdlib / "lib-dynload"
+    py_ext_sos = sorted(
+        so for so in dynload_dir.glob("*.so")
+        if "_tkinter" not in so.name and not so.name.startswith("xx")
+    )
+    for req_mod in ("_ssl", "_sqlite3", "_asyncio"):
+        if not any(so.name.startswith(req_mod + ".") for so in py_ext_sos):
+            raise RuntimeError(f"Required Python C extension {req_mod} missing in {dynload_dir}")
+
+    app_py_src = LANG_APPS_DIR / "python314_srv" / "app.py"
+    stdlib_ignore = shutil.ignore_patterns(
+        "site-packages",
+        f"config-{py_ver}-*",
+        "idlelib",
+        "tkinter",
+        "turtledemo",
+        "ensurepip",
+        "pydoc_data",
+        "test",
+        "unittest",
+        "__phello__",
+        "_tkinter*",
+    )
+    py_libs, ld_linux_real, pack_info = build_wave2_rootfs(
+        svc_py_root,
+        app_bins={"usr/bin/python3": python_real},
+        tls_bundle=tls_bundle,
+        extra_files={"app/app.py": (app_py_src.read_bytes(), 0o755)},
+        extra_dirs=("mnt/data", f"usr/lib/python{py_ver}/site-packages"),
+        extra_ldd_bins=py_ext_sos,
+        extra_trees={f"usr/lib/python{py_ver}": py_stdlib},
+        extra_tree_ignores={f"usr/lib/python{py_ver}": stdlib_ignore},
+        cas_dir=cas_dir,
+        entry="/usr/bin/python3",
+    )
+    return py_libs, ld_linux_real, pack_info, len(py_ext_sos)
+
+
+def dedup_roots_into_lexcas(roots: list[Path], lexcas_dir: Path) -> dict:
+    """Store unique regular files once in lexcas_dir/files/<sha256> and hardlink across roots."""
+    files_dir = lexcas_dir / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
+
+    seen_roots_by_hash: dict[str, set[int]] = {}
+    total_files = 0
+    unique_files = 0
+    dedup_files = 0
+    total_bytes = 0
+    dedup_saved_bytes = 0
+    shared_rel_paths: set[str] = set()
+
+    for root_idx, root in enumerate(roots):
+        for p in sorted(root.rglob("*")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel = str(p.relative_to(root)).replace("\\", "/")
+            data = p.read_bytes()
+            mode = p.stat().st_mode & 0o777
+            sha = hashlib.sha256(data).hexdigest()
+            store_path = files_dir / sha
+            total_files += 1
+            total_bytes += len(data)
+
+            if not store_path.exists():
+                store_path.write_bytes(data)
+                os.chmod(store_path, mode)
+                unique_files += 1
+            else:
+                cur_mode = store_path.stat().st_mode & 0o777
+                if (mode & 0o111) != 0 and (cur_mode & 0o111) == 0:
+                    os.chmod(store_path, cur_mode | (mode & 0o111))
+                dedup_files += 1
+                dedup_saved_bytes += len(data)
+
+            p.unlink()
+            os.link(store_path, p)
+
+            rset = seen_roots_by_hash.setdefault(sha, set())
+            rset.add(root_idx)
+            if len(rset) > 1:
+                shared_rel_paths.add(rel)
+
+    return {
+        "total_files": total_files,
+        "unique_files": unique_files,
+        "dedup_files": dedup_files,
+        "hardlinked_shared_files": len(shared_rel_paths),
+        "total_bytes": total_bytes,
+        "dedup_saved_bytes": dedup_saved_bytes,
+        "shared_sample": sorted(shared_rel_paths)[:12],
+    }
+
+
+def run_wave2_qemu(iso_path: Path, ext4_img: Path, label: str, timeout: int = 60) -> tuple[str, float, int, str]:
+    cmd = [
+        e2e.QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "8",
+        "-m", "1024M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={ext4_img},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+    t0 = time.monotonic()
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")).replace("\r", "")
+        err_s = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")).replace("\r", "")
+        raise RuntimeError(f"{label} QEMU timed out after {timeout}s:\n{out_s}\n[qemu stderr]\n{err_s}") from exc
+    elapsed = time.monotonic() - t0
+    log = res.stdout.replace("\r", "")
+    if res.stderr.strip():
+        log += "\n[qemu stderr]\n" + res.stderr.replace("\r", "")
+
+    if res.returncode != 33:
+        raise RuntimeError(f"{label} QEMU exited with {res.returncode} (expected 33)\n{log}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in {label} log:\n{log}")
+    live_pages = int(tel_m.group(5))
+    if live_pages > 64:
+        raise RuntimeError(f"{label} leaked physical frames! live_pages={live_pages}\n{log}")
+
+    fsck_out = run_e2fsck(ext4_img, label)
+    return log, elapsed, live_pages, fsck_out
+
+
+GATE65B_LAUNCHER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SYS_LEXELL_SET_SERVICE_CTX
+#define SYS_LEXELL_SET_SERVICE_CTX 474
+#endif
+#define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
+#define SVC_ISO_PROC   1
+#define SVC_ISO_SIGNAL 2
+#define SVC_ISO_NET    4
+
+struct lexell_svc_ctx_ext {
+    uint32_t service_id;
+    uint32_t service_gen;
+    uint32_t virtual_ip;
+    uint16_t wire_port;
+    uint16_t logical_port;
+    uint32_t mem_limit_pages;
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t max_tasks;
+    uint16_t isolation_flags;
+    uint16_t aux_port;
+    uint16_t team_id;
+};
+
+static char *const PY_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/usr/lib:/lib",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+    "PY_WORKERS=8",
+    "PY_CLIENT_CONCURRENCY=12",
+    NULL
+};
+
+static int read_live_pages(long *out_pages) {
+    int fd = open("/proc/lexkernel", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "live_pages=");
+    if (!p) return -1;
+    *out_pages = strtol(p + 11, NULL, 10);
+    return 0;
+}
+
+static int apply_svc_ctx(uint32_t service_id, uint32_t uid, uint16_t team_id,
+                         uint16_t wire_port, uint16_t logical_port, const char *root_dir) {
+    struct lexell_svc_ctx_ext ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.service_id = service_id;
+    ext.service_gen = 1;
+    ext.wire_port = wire_port;
+    ext.logical_port = logical_port;
+    ext.mem_limit_pages = 65536; /* 256 MiB */
+    ext.uid = uid;
+    ext.gid = uid;
+    ext.max_tasks = 96;
+    ext.isolation_flags = SVC_ISO_PROC | SVC_ISO_SIGNAL | SVC_ISO_NET;
+    ext.team_id = team_id;
+    if (syscall(SYS_LEXELL_SET_SERVICE_CTX, SVC_CTX_EXT_MAGIC, &ext, sizeof(ext), 0, 0) != 0) {
+        fprintf(stderr, "[gate65b] SYS_LEXELL_SET_SERVICE_CTX(svc=%u) failed errno=%d\n", service_id, errno);
+        return -1;
+    }
+    if (chroot(root_dir) != 0) {
+        fprintf(stderr, "[gate65b] chroot(%s) failed errno=%d\n", root_dir, errno);
+        return -1;
+    }
+    if (chdir("/") != 0) {
+        fprintf(stderr, "[gate65b] chdir(/) failed errno=%d\n", errno);
+        return -1;
+    }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    struct stat st;
+    int mounted = 0;
+    for (int i = 0; i < 400; i++) {
+        if (stat("/mnt/lost+found", &st) == 0 &&
+            stat("/mnt/svc_py314/usr/bin/python3", &st) == 0 &&
+            stat("/mnt/svc_py314/app/app.py", &st) == 0) {
+            mounted = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!mounted) {
+        fprintf(stderr, "[gate65b] timeout waiting for /mnt/svc_py314/usr/bin/python3\n");
+        return 1;
+    }
+
+    long live_before = -1;
+    (void)read_live_pages(&live_before);
+
+    printf("[gate65b @ core 0] launching ServiceCtx(6511, uid=1000, chroot=/mnt/svc_py314) /usr/bin/python3 /app/app.py\n");
+    pid_t srv_pid = fork();
+    if (srv_pid < 0) return 2;
+    if (srv_pid == 0) {
+        if (apply_svc_ctx(6511, 1000, 1, 8082, 8445, "/mnt/svc_py314") != 0) _exit(125);
+        char *const argv[] = { "/usr/bin/python3", "-u", "/app/app.py", NULL };
+        execve("/usr/bin/python3", argv, PY_ENVP);
+        fprintf(stderr, "[gate65b] execve /usr/bin/python3 server failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    printf("[gate65b @ core 0] launching ServiceCtx(6512, uid=1001, chroot=/mnt/svc_py314) /usr/bin/python3 /app/app.py --client\n");
+    pid_t cli_pid = fork();
+    if (cli_pid < 0) return 3;
+    if (cli_pid == 0) {
+        if (apply_svc_ctx(6512, 1001, 2, 0, 0, "/mnt/svc_py314") != 0) _exit(125);
+        char *const argv[] = { "/usr/bin/python3", "-u", "/app/app.py", "--client", NULL };
+        execve("/usr/bin/python3", argv, PY_ENVP);
+        fprintf(stderr, "[gate65b] execve /usr/bin/python3 --client failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    int wst_cli = 0;
+    if (waitpid(cli_pid, &wst_cli, 0) != cli_pid || !WIFEXITED(wst_cli) || WEXITSTATUS(wst_cli) != 0) {
+        fprintf(stderr, "[gate65b] python314_srv --client failed: 0x%x\n", wst_cli);
+        kill(srv_pid, SIGKILL);
+        return 4;
+    }
+
+    int wst_srv = 0;
+    if (waitpid(srv_pid, &wst_srv, 0) != srv_pid || !WIFEXITED(wst_srv) || WEXITSTATUS(wst_srv) != 0) {
+        fprintf(stderr, "[gate65b] python314_srv server failed: 0x%x\n", wst_srv);
+        return 5;
+    }
+
+    long live_after = -1;
+    (void)read_live_pages(&live_after);
+    printf("[gate65b @ core 0] live_before=%ld live_after=%ld\n", live_before, live_after);
+    printf("[gate65b @ core 0] ALL GATE 65B CHECKS PASSED!\n");
+    return 0;
+}
+"""
+
+
+def test_gate65b_python314_asyncio_sqlite(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 65b] Booting unmodified Python 3.14.10 (asyncio + TLS 1.3 + sqlite3 + ext4 flock) inside ServiceCtx...")
+    g65b_dir = tmpdir / "gate65b_py314"
+    iso_root = g65b_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    ext4_root = g65b_dir / "ext4_root"
+    svc_py_root = ext4_root / "svc_py314"
+    tls_dir = g65b_dir / "tls"
+    cas_dir = g65b_dir / "lexcas"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    ext4_root.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    tls_bundle = generate_tls13_bundle(tls_dir, common_name="localhost")
+    py_libs, ld_linux_real, pack_info, ext_count = prepare_python314_rootfs(
+        svc_py_root, tls_bundle=tls_bundle, cas_dir=cas_dir
+    )
+    print(
+        f"  [Gate 65b] Wave-2 rootfs + Python 3.14 stdlib ({ext_count} .so exts) + TLS 1.3 CA bundle via lexpack: "
+        f"libs={sorted(py_libs.keys())} manifest={pack_info['manifest_hash'][:12]}... "
+        f"files={pack_info['files']} chunks={pack_info['total_chunks']}"
+    )
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", ld_linux_real.read_bytes(), 0o755)
+        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+
+    launcher_c = g65b_dir / "gate65b_launcher.c"
+    launcher_c.write_text(GATE65B_LAUNCHER_C)
+    launcher_elf = boot_dir / "gate65b_launcher.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(launcher_c), "-o", str(launcher_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/gate65b_launcher.elf\n"
+        "    module_cmdline: gate65b_launcher\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g65b_dir / "ext4_160m.img"
+    build_ext4_image_from_dir(ext4_root, ext4_img, size_mb=160, label="gate65b")
+
+    iso_path = g65b_dir / "kernel.iso"
+    e2e.build_limine_iso(iso_root, iso_path)
+
+    log, elapsed, live_pages, fsck_out = run_wave2_qemu(iso_path, ext4_img, "Gate 65b", timeout=60)
+
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 8 x 16 KiB stacks, 0 kworkers)",
+        "[python314_srv] listening http=127.0.0.1:8082 https=127.0.0.1:8445 python=3.14.",
+        "[python314_client] GATE65B_PYTHON_CLIENT_PASS total=200 ok=200 http=100 https_tls13=100 db_rows=50 python_version=3.14.",
+        "tls_version=TLSv1.3",
+        "[python314_srv] clean shutdown",
+        "[gate65b @ core 0] ALL GATE 65B CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing Gate 65b marker {marker!r}:\n{log}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [Gate 65b e2fsck -fn] {fsck_out}")
+    print(
+        f"  PASS Gate 65b (Unmodified Python 3.14.10 asyncio + TLS 1.3 + SQLite + ext4 flock): "
+        f"200/200 reqs, 50/50 SQLite rows, live_pages={live_pages}, e2fsck=0, elapsed={elapsed:.2f}s"
+    )
+
+
+GATE65_LAUNCHER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SYS_LEXELL_SET_SERVICE_CTX
+#define SYS_LEXELL_SET_SERVICE_CTX 474
+#endif
+#define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
+#define SVC_ISO_PROC   1
+#define SVC_ISO_SIGNAL 2
+#define SVC_ISO_NET    4
+
+struct lexell_svc_ctx_ext {
+    uint32_t service_id;
+    uint32_t service_gen;
+    uint32_t virtual_ip;
+    uint16_t wire_port;
+    uint16_t logical_port;
+    uint32_t mem_limit_pages;
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t max_tasks;
+    uint16_t isolation_flags;
+    uint16_t aux_port;
+    uint16_t team_id;
+};
+
+static char *const RUBY_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/usr/lib:/lib",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+    "RUBY_WORKERS=6",
+    "RUBY_CLIENT_CONCURRENCY=10",
+    NULL
+};
+
+static char *const PY_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/usr/lib:/lib",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+    "PY_WORKERS=6",
+    "PY_CLIENT_CONCURRENCY=10",
+    NULL
+};
+
+static int read_live_pages(long *out_pages) {
+    int fd = open("/proc/lexkernel", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "live_pages=");
+    if (!p) return -1;
+    *out_pages = strtol(p + 11, NULL, 10);
+    return 0;
+}
+
+static int apply_svc_ctx(uint32_t service_id, uint32_t uid, uint16_t team_id,
+                         uint16_t wire_port, uint16_t logical_port, const char *root_dir) {
+    struct lexell_svc_ctx_ext ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.service_id = service_id;
+    ext.service_gen = 1;
+    ext.wire_port = wire_port;
+    ext.logical_port = logical_port;
+    ext.mem_limit_pages = 65536; /* 256 MiB */
+    ext.uid = uid;
+    ext.gid = uid;
+    ext.max_tasks = 96;
+    ext.isolation_flags = SVC_ISO_PROC | SVC_ISO_SIGNAL | SVC_ISO_NET;
+    ext.team_id = team_id;
+    if (syscall(SYS_LEXELL_SET_SERVICE_CTX, SVC_CTX_EXT_MAGIC, &ext, sizeof(ext), 0, 0) != 0) {
+        fprintf(stderr, "[gate65] SYS_LEXELL_SET_SERVICE_CTX(svc=%u) failed errno=%d\n", service_id, errno);
+        return -1;
+    }
+    if (chroot(root_dir) != 0) {
+        fprintf(stderr, "[gate65] chroot(%s) failed errno=%d\n", root_dir, errno);
+        return -1;
+    }
+    if (chdir("/") != 0) {
+        fprintf(stderr, "[gate65] chdir(/) failed errno=%d\n", errno);
+        return -1;
+    }
+    return 0;
+}
+
+static int verify_shared_inode(const char *rel_path) {
+    char p_ruby[256], p_py[256];
+    struct stat st_r, st_p;
+    snprintf(p_ruby, sizeof(p_ruby), "/mnt/svc_ruby/%s", rel_path);
+    snprintf(p_py, sizeof(p_py), "/mnt/svc_py314/%s", rel_path);
+    if (stat(p_ruby, &st_r) != 0) {
+        fprintf(stderr, "[gate65] stat(%s) failed errno=%d\n", p_ruby, errno);
+        return -1;
+    }
+    if (stat(p_py, &st_p) != 0) {
+        fprintf(stderr, "[gate65] stat(%s) failed errno=%d\n", p_py, errno);
+        return -1;
+    }
+    if (st_r.st_ino != st_p.st_ino || st_r.st_nlink < 3) {
+        fprintf(stderr, "[gate65] hardlink mismatch for %s: ruby_ino=%lu (nlink=%lu) py_ino=%lu (nlink=%lu)\n",
+                rel_path, (unsigned long)st_r.st_ino, (unsigned long)st_r.st_nlink,
+                (unsigned long)st_p.st_ino, (unsigned long)st_p.st_nlink);
+        return -1;
+    }
+    printf("[gate65 @ core 0] LexCAS hardlink verified: %s ino=%lu nlink=%lu\n",
+           rel_path, (unsigned long)st_r.st_ino, (unsigned long)st_r.st_nlink);
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    struct stat st;
+    int mounted = 0;
+    for (int i = 0; i < 400; i++) {
+        if (stat("/mnt/lost+found", &st) == 0 &&
+            stat("/mnt/var/lexcas/files", &st) == 0 &&
+            stat("/mnt/svc_ruby/usr/bin/ruby", &st) == 0 &&
+            stat("/mnt/svc_py314/usr/bin/python3", &st) == 0) {
+            mounted = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!mounted) {
+        fprintf(stderr, "[gate65] timeout waiting for /mnt/svc_ruby, /mnt/svc_py314, /mnt/var/lexcas/files\n");
+        return 1;
+    }
+
+    const char *shared_paths[] = {
+        "usr/lib/libc.so.6",
+        "usr/lib/libm.so.6",
+        "usr/lib/libz.so.1",
+        "usr/lib/ld-linux-x86-64.so.2",
+        "etc/ssl/certs/ca-certificates.crt",
+    };
+    for (size_t i = 0; i < sizeof(shared_paths) / sizeof(shared_paths[0]); i++) {
+        if (verify_shared_inode(shared_paths[i]) != 0) return 2;
+    }
+
+    long live_before = -1;
+    (void)read_live_pages(&live_before);
+
+    printf("[gate65 @ core 0] launching Ruby --yjit (svc=6501) + Python 3.14 (svc=6511) concurrently\n");
+    pid_t ruby_srv = fork();
+    if (ruby_srv < 0) return 3;
+    if (ruby_srv == 0) {
+        if (apply_svc_ctx(6501, 1000, 1, 8081, 8444, "/mnt/svc_ruby") != 0) _exit(125);
+        char *const argv[] = {
+            "/usr/bin/ruby", "--yjit", "--yjit-call-threshold=5", "--yjit-stats=quiet", "/app/app.rb", NULL
+        };
+        execve("/usr/bin/ruby", argv, RUBY_ENVP);
+        _exit(127);
+    }
+
+    pid_t py_srv = fork();
+    if (py_srv < 0) { kill(ruby_srv, SIGKILL); return 4; }
+    if (py_srv == 0) {
+        if (apply_svc_ctx(6511, 1002, 2, 8082, 8445, "/mnt/svc_py314") != 0) _exit(125);
+        char *const argv[] = { "/usr/bin/python3", "-u", "/app/app.py", NULL };
+        execve("/usr/bin/python3", argv, PY_ENVP);
+        _exit(127);
+    }
+
+    pid_t ruby_cli = fork();
+    if (ruby_cli < 0) { kill(ruby_srv, SIGKILL); kill(py_srv, SIGKILL); return 5; }
+    if (ruby_cli == 0) {
+        if (apply_svc_ctx(6502, 1001, 3, 0, 0, "/mnt/svc_ruby") != 0) _exit(125);
+        char *const argv[] = {
+            "/usr/bin/ruby", "--yjit", "--yjit-call-threshold=5", "--yjit-stats=quiet", "/app/app.rb", "--client", NULL
+        };
+        execve("/usr/bin/ruby", argv, RUBY_ENVP);
+        _exit(127);
+    }
+
+    pid_t py_cli = fork();
+    if (py_cli < 0) { kill(ruby_srv, SIGKILL); kill(py_srv, SIGKILL); kill(ruby_cli, SIGKILL); return 6; }
+    if (py_cli == 0) {
+        if (apply_svc_ctx(6512, 1003, 4, 0, 0, "/mnt/svc_py314") != 0) _exit(125);
+        char *const argv[] = { "/usr/bin/python3", "-u", "/app/app.py", "--client", NULL };
+        execve("/usr/bin/python3", argv, PY_ENVP);
+        _exit(127);
+    }
+
+    int wst = 0;
+    if (waitpid(ruby_cli, &wst, 0) != ruby_cli || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate65] ruby_cli failed: 0x%x\n", wst);
+        kill(ruby_srv, SIGKILL); kill(py_srv, SIGKILL); kill(py_cli, SIGKILL);
+        return 7;
+    }
+    if (waitpid(py_cli, &wst, 0) != py_cli || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate65] py_cli failed: 0x%x\n", wst);
+        kill(ruby_srv, SIGKILL); kill(py_srv, SIGKILL);
+        return 8;
+    }
+    if (waitpid(ruby_srv, &wst, 0) != ruby_srv || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate65] ruby_srv failed: 0x%x\n", wst);
+        kill(py_srv, SIGKILL);
+        return 9;
+    }
+    if (waitpid(py_srv, &wst, 0) != py_srv || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "[gate65] py_srv failed: 0x%x\n", wst);
+        return 10;
+    }
+
+    long live_after = -1;
+    (void)read_live_pages(&live_after);
+    printf("[gate65 @ core 0] live_before=%ld live_after=%ld\n", live_before, live_after);
+    printf("[gate65 @ core 0] ALL GATE 65 CHECKS PASSED!\n");
+    return 0;
+}
+"""
+
+
+def test_gate65_ruby_and_python_lexcas(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 65] Booting Ruby 3.4 (--yjit) + Python 3.14 side-by-side with LexCAS hardlink sharing...")
+    g65_dir = tmpdir / "gate65_ruby_python_lexcas"
+    iso_root = g65_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    ext4_root = g65_dir / "ext4_root"
+    svc_ruby_root = ext4_root / "svc_ruby"
+    svc_py_root = ext4_root / "svc_py314"
+    lexcas_ext4_dir = ext4_root / "var" / "lexcas"
+    lexcas_pack_dir = g65_dir / "lexcas_pack"
+    tls_dir = g65_dir / "tls"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    ext4_root.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    tls_bundle = generate_tls13_bundle(tls_dir, common_name="localhost")
+    ruby_libs, ld_linux_real, ruby_pack, ruby_ext_cnt = prepare_ruby_rootfs(
+        svc_ruby_root, tls_bundle=tls_bundle, cas_dir=lexcas_pack_dir
+    )
+    py_libs, _, py_pack, py_ext_cnt = prepare_python314_rootfs(
+        svc_py_root, tls_bundle=tls_bundle, cas_dir=lexcas_pack_dir
+    )
+    dedup_stats = dedup_roots_into_lexcas([svc_ruby_root, svc_py_root], lexcas_ext4_dir)
+    if dedup_stats["hardlinked_shared_files"] <= 0 or dedup_stats["dedup_saved_bytes"] <= 0:
+        raise RuntimeError(f"Expected LexCAS hardlink dedup across Ruby+Python, got {dedup_stats}")
+    for must_share in (
+        "usr/lib/libc.so.6",
+        "usr/lib/libm.so.6",
+        "usr/lib/libz.so.1",
+        "usr/lib/ld-linux-x86-64.so.2",
+        "etc/ssl/certs/ca-certificates.crt",
+    ):
+        r_stat = (svc_ruby_root / must_share).stat()
+        p_stat = (svc_py_root / must_share).stat()
+        if r_stat.st_ino != p_stat.st_ino or r_stat.st_nlink < 3:
+            raise RuntimeError(
+                f"Host hardlink verification failed for {must_share}: ruby={r_stat} py={p_stat}"
+            )
+    print(
+        f"  [Gate 65 LexCAS] ruby_exts={ruby_ext_cnt} py_exts={py_ext_cnt} "
+        f"hardlinked_shared_files={dedup_stats['hardlinked_shared_files']} "
+        f"dedup_files={dedup_stats['dedup_files']} dedup_saved_bytes={dedup_stats['dedup_saved_bytes']} "
+        f"lexpack_py_dedup_bytes={py_pack['dedup_saved_bytes']} sample={dedup_stats['shared_sample'][:6]}"
+    )
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", ld_linux_real.read_bytes(), 0o755)
+        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+
+    launcher_c = g65_dir / "gate65_launcher.c"
+    launcher_c.write_text(GATE65_LAUNCHER_C)
+    launcher_elf = boot_dir / "gate65_launcher.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(launcher_c), "-o", str(launcher_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/gate65_launcher.elf\n"
+        "    module_cmdline: gate65_launcher\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g65_dir / "ext4_256m.img"
+    build_ext4_image_from_dir(ext4_root, ext4_img, size_mb=256, label="gate65")
+
+    iso_path = g65_dir / "kernel.iso"
+    e2e.build_limine_iso(iso_root, iso_path)
+
+    log, elapsed, live_pages, fsck_out = run_wave2_qemu(iso_path, ext4_img, "Gate 65", timeout=90)
+
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 8 x 16 KiB stacks, 0 kworkers)",
+        "[gate65 @ core 0] LexCAS hardlink verified: usr/lib/libc.so.6",
+        "[gate65 @ core 0] LexCAS hardlink verified: etc/ssl/certs/ca-certificates.crt",
+        "[ruby_yjit_srv] listening http=127.0.0.1:8081 https=127.0.0.1:8444 yjit=true",
+        "[python314_srv] listening http=127.0.0.1:8082 https=127.0.0.1:8445 python=3.14.",
+        "[ruby_yjit_client] GATE65A_RUBY_CLIENT_PASS total=200 ok=200 http=100 https_tls13=100 flock=50 yjit_enabled=true",
+        "[python314_client] GATE65B_PYTHON_CLIENT_PASS total=200 ok=200 http=100 https_tls13=100 db_rows=50 python_version=3.14.",
+        "tls_version=TLSv1.3",
+        "[ruby_yjit_srv] clean shutdown",
+        "[python314_srv] clean shutdown",
+        "[gate65 @ core 0] ALL GATE 65 CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing Gate 65 marker {marker!r}:\n{log}")
+
+    pass_m = re.search(
+        r"GATE65A_RUBY_CLIENT_PASS\s+total=200\s+ok=200\s+http=100\s+https_tls13=100\s+flock=50\s+"
+        r"yjit_enabled=true\s+compiled_iseq=(\d+)\s+compiled_block=(\d+)\s+inline_code_size=(\d+)\s+"
+        r"yjit_insns=(\d+)\s+distinct_tids=(\d+)",
+        log,
+    )
+    if not pass_m:
+        raise RuntimeError(f"Missing or malformed YJIT pass stats in Gate 65 log:\n{log}")
+    c_iseq, c_blk, c_size, c_insns, d_tids = (int(pass_m.group(i)) for i in range(1, 6))
+    if c_iseq <= 0 or c_blk <= 0 or c_size <= 0 or c_insns <= 0 or d_tids < 2:
+        raise RuntimeError(f"Expected non-zero YJIT stats and distinct_tids >= 2 in Gate 65, got {pass_m.groups()}")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [Gate 65 e2fsck -fn] {fsck_out}")
+    print(
+        f"  PASS Gate 65 (Ruby 3.4 --yjit + Python 3.14.10 side-by-side + LexCAS hardlinks): "
+        f"hardlinked_shared={dedup_stats['hardlinked_shared_files']}, dedup_saved={dedup_stats['dedup_saved_bytes']}B, "
+        f"ruby=200/200 (yjit_insns={c_insns}), py314=200/200 (sqlite=50/50), "
+        f"live_pages={live_pages}, e2fsck=0, elapsed={elapsed:.2f}s"
+    )
+
+
 GATES = {
     "64": test_gate64_rust_tokio_axum_rustls,
     "65a": test_gate65a_ruby_yjit_openssl,
+    "65b": test_gate65b_python314_asyncio_sqlite,
+    "65": test_gate65_ruby_and_python_lexcas,
 }
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="LexellKernel Wave-2 Language & Ecosystem Gates")
-    ap.add_argument("--gate", type=str, default=None, help="Specific gate to run (e.g. 64, 65a, 65)")
+    ap.add_argument("--gate", type=str, default=None, help="Specific gate to run (e.g. 64, 65a, 65b, 65)")
     args = ap.parse_args()
 
     if args.gate is not None:
         g = args.gate.strip().lower()
-        if g == "65":
-            g = "65a"
         if g not in GATES:
             print(f"ERROR: gate {args.gate} not implemented in test_languages.py (available: {sorted(GATES.keys())})", file=sys.stderr)
             return 2
         selected = [g]
     else:
-        selected = ["64", "65a"]
+        selected = ["64", "65a", "65b", "65"]
 
     with tempfile.TemporaryDirectory(prefix="lexell-lang-test-") as td:
         tmpdir = Path(td)
