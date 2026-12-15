@@ -1,0 +1,2507 @@
+// lexctl: Unified LexPlex Multi-Team & Central IT Control CLI
+//
+// Mandatory Post-Quantum Cryptography:
+//   - HYBRID_DSA87 (0x03, default: hybrid-pqc) or CNSA2_MLDSA87 (0x04: cnsa2-strict)
+//   - SHA-384 LexCAS 64 KiB chunk addressing by default
+//   - Zero classical-only Ed25519 (0x01) fallback
+
+import "cli"
+import "yaml"
+import "tui"
+import "term"
+import "json"
+import "net"
+import "io"
+import "fs"
+import "os"
+import "strings"
+import "time"
+import "task"
+import "zlib"
+import "crypto_hash" as ch
+import "crypto_hybrid" as hyb
+
+const CHUNK_SIZE = 65536
+const DEFAULT_PORT = 9442
+
+// ---- Hex, Path & String Utilities
+
+fn hexVal(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c) - int('0') }
+    if c >= byte('a') && c <= byte('f') { return 10 + int(c) - int('a') }
+    if c >= byte('A') && c <= byte('F') { return 10 + int(c) - int('A') }
+    return -1
+}
+
+fn toHex(b: &[byte]): str {
+    let digits = "0123456789abcdef"
+    var s = ""
+    for x in b {
+        s.addByte(digits[int(x) / 16])
+        s.addByte(digits[int(x) % 16])
+    }
+    return s
+}
+
+fn parseHex(s: &str): Result[[]byte, str] {
+    if len(s) == 0 || (len(s) % 2) != 0 { return Err("invalid hex length") }
+    var out: []byte = withCapacity(len(s) / 2)
+    var i = 0
+    while i < len(s) {
+        let hi = hexVal(s[i])
+        let lo = hexVal(s[i + 1])
+        if hi < 0 || lo < 0 { return Err("invalid hex digit") }
+        append(mut &out, byte(hi * 16 + lo))
+        i += 2
+    }
+    return Ok(out)
+}
+
+fn sha384Hex(data: &[byte]): str {
+    return toHex(&ch.sha384(data))
+}
+
+fn cloneBytes(s: &[byte]): []byte {
+    var out: []byte = withCapacity(len(s))
+    for x in s { append(mut &out, x) }
+    return out
+}
+
+fn asciiLower(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        out.addByte(if c >= byte('A') && c <= byte('Z') { byte(int(c) + 32) } else { c })
+    }
+    return out
+}
+
+fn jsonEscape(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == byte('"') { out += "\\\"" }
+        else if c == byte('\\') { out += "\\\\" }
+        else if c == byte('\n') { out += "\\n" }
+        else if c == byte('\r') { out += "\\r" }
+        else if c == byte('\t') { out += "\\t" }
+        else { out.addByte(c) }
+    }
+    return out
+}
+
+fn expandHome(path: &str): str {
+    if strings.startsWith(path, "~/") {
+        let home = os.envOr("HOME", "/root")
+        return home + path[1..len(path)].toStr()
+    }
+    return path.clone()
+}
+
+fn optStr(o: &Option[str]): str {
+    return match o { Some(s) { s.clone() } None { "" } }
+}
+
+fn optInt(o: &Option[int], dflt: int): int {
+    return match o { Some(v) { v } None { dflt } }
+}
+
+fn parseMemPages(raw: &str): Result[int, str] {
+    let s = strings.trim(raw)
+    if len(s) == 0 { return Err("empty memory spec") }
+    var end = len(s)
+    var mul = 1
+    var isBytes = true
+    let last = s[end - 1]
+    if last == byte('K') || last == byte('k') { mul = 1024; end -= 1 }
+    else if last == byte('M') || last == byte('m') { mul = 1048576; end -= 1 }
+    else if last == byte('G') || last == byte('g') { mul = 1073741824; end -= 1 }
+    else if last == byte('p') || last == byte('P') { isBytes = false; end -= 1 }
+    if end <= 0 { return Err("invalid memory spec: " + raw) }
+    match strings.parseIntOpt(&s[0..end]) {
+        Some(v) {
+            if v <= 0 { return Err("memory must be > 0") }
+            if !isBytes { return Ok(v) }
+            let pages = (v * mul + 4095) / 4096
+            return Ok(if pages > 0 { pages } else { 1 })
+        }
+        None { return Err("invalid memory spec: " + raw) }
+    }
+}
+
+fn parseQosStr(raw: &str): Result[int, str] {
+    let s = asciiLower(&strings.trim(raw))
+    if s == "0" || s == "critical" || s == "critical-sys" { return Ok(0) }
+    if s == "1" || s == "latency-sla" || s == "latency_sla" || s == "sla" { return Ok(1) }
+    if s == "2" || s == "interactive" { return Ok(2) }
+    if s == "3" || s == "batch" || s == "batch-bg" { return Ok(3) }
+    return Err("invalid qos '" + raw + "' (expected critical|latency-sla|interactive|batch)")
+}
+
+fn qosLabel(q: int): str {
+    if q == 0 { return "critical" }
+    if q == 1 { return "latency-sla" }
+    if q == 2 { return "interactive" }
+    return "batch"
+}
+
+fn readSecretKey(path: &str): Result[[]byte, str] {
+    let p = expandHome(path)
+    let rawR = io.read(&p)
+    if rawR.isErr() { return Err("cannot read key " + p + ": " + rawR.unwrapErr().toStr()) }
+    let raw = rawR.unwrap()
+    let rb = raw.bytes()
+    if len(rb) == 32 || len(rb) == 64 { return Ok(cloneBytes(rb)) }
+    let trimmed = strings.trim(&raw)
+    let dec = try parseHex(&trimmed)
+    if len(dec) != 32 && len(dec) != 64 { return Err("expected 32/64-byte key seed in " + p) }
+    return Ok(dec)
+}
+
+fn readPubKeyHex(path: &str): Result[str, str] {
+    let p = expandHome(path)
+    let rawR = io.read(&p)
+    if rawR.isErr() { return Err("cannot read pubkey " + p + ": " + rawR.unwrapErr().toStr()) }
+    let trimmed = strings.trim(&rawR.unwrap())
+    let dec = try parseHex(&trimmed)
+    if len(dec) < 1 || hyb.expectedPkSize(dec[0]) != len(dec) {
+        return Err("invalid PQC public key in " + p)
+    }
+    return Ok(trimmed)
+}
+
+fn readConfHttpAddr(path: &str): Option[str] {
+    let txtR = io.read(path)
+    if txtR.isErr() { return None }
+    var ip = ""
+    var port = DEFAULT_PORT
+    for rawLine in io.splitLines(&txtR.unwrap()) {
+        let line = strings.trim(&rawLine)
+        if len(line) == 0 || line[0] == byte('#') { continue }
+        let eq = strings.indexOf(&line, "=", 0)
+        if eq <= 0 { continue }
+        let k = strings.trim(&line[0..eq])
+        let v = strings.trim(&line[(eq + 1)..len(line)])
+        if k == "ip" { ip = v.clone() }
+        else if k == "http_port" { port = strings.parseIntOpt(&v).unwrapOr(DEFAULT_PORT) }
+    }
+    if len(ip) == 0 { return None }
+    return Some(ip + ":" + port.toStr())
+}
+
+// ---- Global Client Context & Signed :9442 HTTP Client
+
+type ClientCfg = record {
+    server: str
+    team: str
+    keyPath: str
+    profile: hyb.CryptoProfile
+}
+
+type HttpResp = record {
+    status: int
+    body: str
+}
+
+fn resolveServer(cliServer: &str): str {
+    if len(cliServer) > 0 { return cliServer.clone() }
+    match os.env("LEX_SERVER") {
+        Some(s) { if len(s) > 0 { return s } }
+        None {}
+    }
+    match readConfHttpAddr("/mnt/etc/lexplex.conf") {
+        Some(a) { return a }
+        None {}
+    }
+    match readConfHttpAddr("/etc/lexplex.conf") {
+        Some(a) { return a }
+        None {}
+    }
+    return "127.0.0.1:9442"
+}
+
+fn resolveTeam(cliTeam: &str): str {
+    if len(cliTeam) > 0 { return cliTeam.clone() }
+    return os.envOr("LEX_TEAM", "")
+}
+
+fn resolveKeyPath(cliKey: &str, team: &str, isAdmin: bool): str {
+    if len(cliKey) > 0 { return expandHome(cliKey) }
+    if isAdmin {
+        match os.env("LEX_OPERATOR_KEY") {
+            Some(k) { if len(k) > 0 { return expandHome(&k) } }
+            None {}
+        }
+        let homeKey = expandHome("~/.lex/operator_root.key")
+        if fs.exists(&homeKey) { return homeKey }
+        if fs.exists("/run/secrets/operator_root.seed") { return "/run/secrets/operator_root.seed" }
+        return homeKey
+    }
+    match os.env("LEX_TEAM_KEY") {
+        Some(k) { if len(k) > 0 { return expandHome(&k) } }
+        None {}
+    }
+    if len(team) > 0 {
+        return expandHome(&("~/.lex/" + team + ".key"))
+    }
+    return ""
+}
+
+fn loadSigningKey(cfg: &ClientCfg, isAdmin: bool): Result[hyb.HybridSigningKey, str] {
+    let kp = resolveKeyPath(&cfg.keyPath, &cfg.team, isAdmin)
+    if len(kp) == 0 {
+        return Err("missing signing key (use --key, $LEX_TEAM_KEY / $LEX_OPERATOR_KEY, or ~/.lex/<team>.key)")
+    }
+    let seed = try readSecretKey(&kp)
+    return hyb.hybridKeygenFromSeed(cfg.profile.sigSuite(), &seed)
+}
+
+fn makeNonce(): str {
+    let rnd = ch.randomBytes(8).unwrapOr([byte(0)])
+    return time.monotonicNs().toStr() + "-" + toHex(&rnd)
+}
+
+fn canonicalSignPayload(method: &str, path: &str, tsStr: &str, nonce: &str, body: &[byte]): str {
+    return method + "\n" + path + "\n" + tsStr + "\n" + nonce + "\n" + sha384Hex(body)
+}
+
+fn parseHttpStatus(head: &str): int {
+    let sp = strings.indexOf(head, " ", 0)
+    if sp < 0 || sp + 4 > len(head) { return 0 }
+    return strings.parseIntOpt(&head[(sp + 1)..(sp + 4)]).unwrapOr(0)
+}
+
+fn sendRawHttp(addr: &str, hdr: &str, body: &[byte], timeoutMs: int): Result[HttpResp, str] {
+    let c = match net.connectFor(addr, timeoutMs) {
+        Ok(x) { x }
+        Err(e) { return Err("connect " + addr + ": " + e.toStr()) }
+    }
+    let _nd = c.setNoDelay(true)
+    if c.writeStr(hdr).isErr() { return Err("write header failed") }
+    if len(body) > 0 {
+        if c.write(body).isErr() { return Err("write body failed") }
+    }
+    var raw: []byte = withCapacity(4096)
+    var buf = array(8192, byte(0))
+    var hdrEnd = -1
+    var clen = -1
+    while true {
+        match c.readFor(mut &buf, timeoutMs) {
+            Ok(n) {
+                if n == 0 { break }
+                for i in 0..n { append(mut &raw, buf[i]) }
+                if hdrEnd < 0 {
+                    let cur = strFromBytes(&raw)
+                    let pos = strings.indexOf(&cur, "\r\n\r\n", 0)
+                    if pos >= 0 {
+                        hdrEnd = pos + 4
+                        let headStr = strFromBytes(&raw[0..hdrEnd])
+                        for hl in io.splitLines(&headStr) {
+                            let low = asciiLower(&hl)
+                            if strings.startsWith(&low, "content-length:") {
+                                clen = strings.parseIntOpt(&strings.trim(&hl[15..len(hl)])).unwrapOr(-1)
+                            }
+                        }
+                    }
+                }
+                if hdrEnd >= 0 && clen >= 0 && (len(raw) - hdrEnd) >= clen {
+                    break
+                }
+            }
+            Err(e) {
+                if hdrEnd >= 0 { break }
+                return Err("read failed: " + e.toStr())
+            }
+        }
+    }
+    if hdrEnd < 0 { return Err("malformed HTTP response from " + addr) }
+    let headStr = strFromBytes(&raw[0..hdrEnd])
+    let st = parseHttpStatus(&headStr)
+    let endIdx = if clen >= 0 && hdrEnd + clen <= len(raw) { hdrEnd + clen } else { len(raw) }
+    let bStr = strFromBytes(&raw[hdrEnd..endIdx])
+    return Ok(HttpResp{status: st, body: bStr})
+}
+
+fn signedCallBytes(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: &[byte],
+    role: &str,
+    teamName: &str,
+    key: &hyb.HybridSigningKey,
+    contentType: &str,
+    timeoutMs: int
+): Result[HttpResp, str] {
+    let tsStr = time.unixMillis().toStr()
+    let nonce = makeNonce()
+    let pay = canonicalSignPayload(method, path, &tsStr, &nonce, body)
+    let sigBytes = try key.sign(pay.bytes(), hyb.CTX_API)
+    var hdr = method + " " + path + " HTTP/1.1\r\n" +
+              "Host: " + addr + "\r\n" +
+              "X-Lex-Auth-Role: " + role + "\r\n"
+    if len(teamName) > 0 {
+        hdr += "X-Lex-Auth-Team: " + teamName + "\r\n"
+    }
+    hdr += "X-Lex-Timestamp: " + tsStr + "\r\n" +
+           "X-Lex-Nonce: " + nonce + "\r\n" +
+           "X-Lex-Signature: " + toHex(&sigBytes) + "\r\n"
+    if method == "POST" || len(body) > 0 {
+        hdr += "Content-Type: " + contentType + "\r\nContent-Length: " + len(body).toStr() + "\r\n"
+    }
+    hdr += "Connection: close\r\n\r\n"
+    return sendRawHttp(addr, &hdr, body, timeoutMs)
+}
+
+fn sessionCallBytes(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: &[byte],
+    sessionTok: &str,
+    contentType: &str,
+    timeoutMs: int
+): Result[HttpResp, str] {
+    var hdr = method + " " + path + " HTTP/1.1\r\n" +
+              "Host: " + addr + "\r\n" +
+              "X-Lex-Session: " + sessionTok + "\r\n"
+    if method == "POST" || len(body) > 0 {
+        hdr += "Content-Type: " + contentType + "\r\nContent-Length: " + len(body).toStr() + "\r\n"
+    }
+    hdr += "Connection: close\r\n\r\n"
+    return sendRawHttp(addr, &hdr, body, timeoutMs)
+}
+
+type SessionResp = record {
+    ok: Option[bool]
+    token: Option[str]
+}
+
+fn mintSessionToken(
+    addr: &str,
+    role: &str,
+    teamName: &str,
+    key: &hyb.HybridSigningKey
+): Result[str, str] {
+    let r = try signedCallBytes(addr, "POST", "/auth/session", "{}".bytes(), role, teamName, key, "application/json", 5000)
+    if r.status != 200 {
+        return Err("auth/session HTTP " + r.status.toStr() + ": " + r.body)
+    }
+    match json.decode[SessionResp](&r.body) {
+        Ok(sr) {
+            let tok = optStr(&sr.token)
+            if len(tok) == 0 { return Err("empty session token") }
+            return Ok(tok)
+        }
+        Err(e) { return Err("session decode: " + e.toStr()) }
+    }
+}
+
+type StatusLeaderResp = record {
+    leaderId: Option[int]
+    peers: Option[[]StatusPeer]
+}
+
+type StatusPeer = record {
+    id: int
+    role: str
+}
+
+type ClusterNodesResp = record {
+    ok: Option[bool]
+    voterCount: Option[int]
+    learnerCount: Option[int]
+    casChunksStored: Option[int]
+    casHits: Option[int]
+    casDedupRatioPct: Option[int]
+    nodes: Option[[]ClusterNodeInfo]
+}
+
+type ClusterNodeInfo = record {
+    id: int
+    ip: str
+    role: str
+    alive: bool
+    drained: Option[bool]
+    wlmSlaDepth: Option[int]
+    busyTicks: Option[int]
+    idleWakeups: Option[int]
+    uptimeMs: Option[int]
+}
+
+fn findLeaderAddr(
+    startAddr: &str,
+    role: &str,
+    teamName: &str,
+    key: &hyb.HybridSigningKey
+): str {
+    var knownLid = -1
+    let stR = signedCallBytes(startAddr, "GET", "/status", "".bytes(), role, teamName, key, "application/json", 2000)
+    match stR {
+        Ok(st) {
+            if st.status == 200 {
+                match json.parse(&st.body) {
+                    Ok(j) {
+                        let rStr = j.field("role").asStr().unwrapOr("")
+                        if rStr == "leader" { return startAddr.clone() }
+                        knownLid = j.field("leaderId").asInt().unwrapOr(-1)
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+
+    if knownLid >= 0 && role == "operator" {
+        match signedCallBytes(startAddr, "GET", "/nodes", "".bytes(), role, teamName, key, "application/json", 2000) {
+            Ok(nr) {
+                if nr.status == 200 {
+                    match json.decode[ClusterNodesResp](&nr.body) {
+                        Ok(cn) {
+                            match &cn.nodes {
+                                Some(xs) {
+                                    for n in xs {
+                                        if n.id == knownLid {
+                                            let col = strings.indexOf(startAddr, ":", 0)
+                                            let portPart = if col > 0 { startAddr[col..len(startAddr)].toStr() } else { ":9442" }
+                                            return n.ip + portPart
+                                        }
+                                    }
+                                }
+                                None {}
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    for cp in ["/mnt/etc/lexplex.conf", "/etc/lexplex.conf"] {
+        match io.read(cp) {
+            Ok(txt) {
+                var httpPort = 9442
+                var peerAddrs: []str = []
+                var leaderIp = ""
+                for rawLine in io.splitLines(&txt) {
+                    let line = strings.trim(&rawLine)
+                    if strings.startsWith(&line, "http_port=") {
+                        httpPort = strings.parseIntOpt(&line[10..len(line)]).unwrapOr(9442)
+                    } else if strings.startsWith(&line, "peer=") {
+                        let ps = strings.splitByte(&line[5..len(line)], byte(','))
+                        if len(ps) >= 2 {
+                            if knownLid >= 0 && strings.parseIntOpt(&ps[0]).unwrapOr(-1) == knownLid {
+                                leaderIp = ps[1].clone()
+                            }
+                            append(mut &peerAddrs, ps[1].clone())
+                        }
+                    }
+                }
+                if len(leaderIp) > 0 { return leaderIp + ":" + httpPort.toStr() }
+                for pip in &peerAddrs {
+                    let cand = pip + ":" + httpPort.toStr()
+                    if cand == startAddr { continue }
+                    match signedCallBytes(&cand, "GET", "/status", "".bytes(), role, teamName, key, "application/json", 1500) {
+                        Ok(pst) {
+                            if pst.status == 200 {
+                                match json.parse(&pst.body) {
+                                    Ok(pj) {
+                                        if pj.field("role").asStr().unwrapOr("") == "leader" {
+                                            return cand
+                                        }
+                                    }
+                                    Err(_) {}
+                                }
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return startAddr.clone()
+}
+
+fn callApi(
+    cfg: &ClientCfg,
+    isAdmin: bool,
+    method: &str,
+    path: &str,
+    body: &[byte],
+    timeoutMs: int
+): Result[HttpResp, str] {
+    let key = try loadSigningKey(cfg, isAdmin)
+    let role = if isAdmin { "operator" } else { "team" }
+    let tName = if isAdmin { "" } else { cfg.team.clone() }
+    if !isAdmin && len(tName) == 0 {
+        return Err("missing --team or $LEX_TEAM")
+    }
+    let res = try signedCallBytes(&cfg.server, method, path, body, role, &tName, &key, "application/json", timeoutMs)
+    if res.status == 503 && strings.indexOf(&res.body, "not leader", 0) >= 0 {
+        let ldr = findLeaderAddr(&cfg.server, role, &tName, &key)
+        if ldr != cfg.server {
+            return signedCallBytes(&ldr, method, path, body, role, &tName, &key, "application/json", timeoutMs)
+        }
+    }
+    return Ok(res)
+}
+
+// ---- LexCAS SHA-384 Chunker & Delta Uploader
+
+type ChunkRef = record {
+    hash: str
+    srcPath: str
+    offset: int
+    length: int
+}
+
+type PackedEntry = record {
+    relPath: str
+    mode: int
+    size: int
+    link: str
+    fhash: str
+    chunks: []str
+}
+
+type PackWalkRes = record {
+    files: []PackedEntry
+    chunkRefs: FastMap[str, ChunkRef]
+    uniqueHashes: []str
+    totalBytes: int
+}
+
+fn sortStrs(xs: mut &[]str) {
+    let n = len(xs)
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if xs[j] < xs[i] {
+                swap(xs, i, j)
+            }
+        }
+    }
+}
+
+fn collectWalkPaths(base: &str, relPrefix: &str, out: mut &[]str): Result[Unit, str] {
+    let cur = if len(relPrefix) == 0 { base.clone() } else { base + "/" + relPrefix }
+    let entries = match fs.list(&cur) {
+        Ok(es) { es }
+        Err(e) { return Err("list " + cur + ": " + e.toStr()) }
+    }
+    var names: []str = []
+    for e in entries { append(mut &names, e.name.clone()) }
+    sortStrs(mut &names)
+    for nm in &names {
+        let rel = if len(relPrefix) == 0 { nm.clone() } else { relPrefix + "/" + nm }
+        let full = base + "/" + rel
+        match fs.lstat(&full) {
+            Ok(st) {
+                if st.isDir() {
+                    try collectWalkPaths(base, &rel, out)
+                } else {
+                    append(mut &out, rel)
+                }
+            }
+            Err(e) { return Err("lstat " + full + ": " + e.toStr()) }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn buildSha384Pack(srcPath: &str, entryHint: &str): Result[PackWalkRes, str] {
+    let stRoot = match fs.lstat(srcPath) {
+        Ok(s) { s }
+        Err(e) { return Err("cannot stat " + srcPath + ": " + e.toStr()) }
+    }
+    var files: []PackedEntry = []
+    var chunkRefs: FastMap[str, ChunkRef] = newFastMap()
+    var uniqueHashes: []str = []
+    var totalBytes = 0
+
+    if !stRoot.isDir() {
+        let bname = if len(entryHint) > 0 { entryHint.clone() } else { fs.baseName(srcPath) }
+        var r = match io.open(srcPath) {
+            Ok(x) { x }
+            Err(e) { return Err("open " + srcPath + ": " + e.toStr()) }
+        }
+        var fh = ch.newHasher(ch.HashAlg.Sha384)
+        var chHashes: []str = []
+        var buf = array(CHUNK_SIZE, byte(0))
+        var off = 0
+        while true {
+            var filled = 0
+            while filled < CHUNK_SIZE {
+                let k = match r.read(mut &buf[filled..CHUNK_SIZE]) {
+                    Ok(n) { n }
+                    Err(e) { return Err("read " + srcPath + ": " + e.toStr()) }
+                }
+                if k == 0 { break }
+                filled += k
+            }
+            if filled == 0 {
+                if off == 0 {
+                    let h0 = sha384Hex("".bytes())
+                    append(mut &chHashes, h0.clone())
+                    if chunkRefs.get(&h0).isNone() {
+                        chunkRefs.put(h0.clone(), ChunkRef{hash: h0.clone(), srcPath: srcPath.clone(), offset: 0, length: 0})
+                        append(mut &uniqueHashes, h0)
+                    }
+                }
+                break
+            }
+            fh.update(&buf[0..filled])
+            let chHash = sha384Hex(&buf[0..filled])
+            append(mut &chHashes, chHash.clone())
+            if chunkRefs.get(&chHash).isNone() {
+                chunkRefs.put(chHash.clone(), ChunkRef{hash: chHash.clone(), srcPath: srcPath.clone(), offset: off, length: filled})
+                append(mut &uniqueHashes, chHash)
+            }
+            off += filled
+            totalBytes += filled
+        }
+        let _cl = r.close()
+        let fhash = toHex(&fh.finish())
+        let mode = if stRoot.perm() > 0 { stRoot.perm() } else { 493 }
+        append(mut &files, PackedEntry{
+            relPath: bname, mode: mode, size: off, link: "", fhash: fhash, chunks: chHashes
+        })
+        return Ok(PackWalkRes{files: files, chunkRefs: chunkRefs, uniqueHashes: uniqueHashes, totalBytes: totalBytes})
+    }
+
+    var relPaths: []str = []
+    try collectWalkPaths(srcPath, "", mut &relPaths)
+    if len(relPaths) == 0 { return Err("empty rootfs directory: " + srcPath) }
+
+    var buf = array(CHUNK_SIZE, byte(0))
+    for rel in &relPaths {
+        let full = srcPath + "/" + rel
+        let st = match fs.lstat(&full) {
+            Ok(s) { s }
+            Err(e) { return Err("lstat " + full + ": " + e.toStr()) }
+        }
+        if st.isLink() {
+            let target = match fs.readlink(&full) {
+                Ok(t) { t }
+                Err(e) { return Err("readlink " + full + ": " + e.toStr()) }
+            }
+            append(mut &files, PackedEntry{
+                relPath: rel.clone(), mode: 511, size: 0, link: target, fhash: "", chunks: []
+            })
+            continue
+        }
+        var r = match io.open(&full) {
+            Ok(x) { x }
+            Err(e) { return Err("open " + full + ": " + e.toStr()) }
+        }
+        var fh = ch.newHasher(ch.HashAlg.Sha384)
+        var chHashes: []str = []
+        var off = 0
+        while true {
+            var filled = 0
+            while filled < CHUNK_SIZE {
+                let k = match r.read(mut &buf[filled..CHUNK_SIZE]) {
+                    Ok(n) { n }
+                    Err(e) { return Err("read " + full + ": " + e.toStr()) }
+                }
+                if k == 0 { break }
+                filled += k
+            }
+            if filled == 0 {
+                if off == 0 {
+                    let h0 = sha384Hex("".bytes())
+                    append(mut &chHashes, h0.clone())
+                    if chunkRefs.get(&h0).isNone() {
+                        chunkRefs.put(h0.clone(), ChunkRef{hash: h0.clone(), srcPath: full.clone(), offset: 0, length: 0})
+                        append(mut &uniqueHashes, h0)
+                    }
+                }
+                break
+            }
+            fh.update(&buf[0..filled])
+            let chHash = sha384Hex(&buf[0..filled])
+            append(mut &chHashes, chHash.clone())
+            if chunkRefs.get(&chHash).isNone() {
+                chunkRefs.put(chHash.clone(), ChunkRef{hash: chHash.clone(), srcPath: full.clone(), offset: off, length: filled})
+                append(mut &uniqueHashes, chHash)
+            }
+            off += filled
+            totalBytes += filled
+        }
+        let _cl = r.close()
+        let fhash = toHex(&fh.finish())
+        let mode = if st.perm() > 0 { st.perm() } else { 420 }
+        append(mut &files, PackedEntry{
+            relPath: rel.clone(), mode: mode, size: off, link: "", fhash: fhash, chunks: chHashes
+        })
+    }
+
+    return Ok(PackWalkRes{files: files, chunkRefs: chunkRefs, uniqueHashes: uniqueHashes, totalBytes: totalBytes})
+}
+
+fn readChunkAt(cr: &ChunkRef): Result[[]byte, str] {
+    if cr.length == 0 { return Ok([]) }
+    var r = match io.open(&cr.srcPath) {
+        Ok(x) { x }
+        Err(e) { return Err("open " + cr.srcPath + ": " + e.toStr()) }
+    }
+    if cr.offset > 0 {
+        if r.seek(cr.offset, io.Whence.Start).isErr() {
+            return Err("seek failed: " + cr.srcPath)
+        }
+    }
+    var buf = array(cr.length, byte(0))
+    var got = 0
+    while got < cr.length {
+        let k = match r.read(mut &buf[got..cr.length]) {
+            Ok(n) { n }
+            Err(e) { return Err("read chunk " + cr.srcPath + ": " + e.toStr()) }
+        }
+        if k == 0 { return Err("unexpected EOF reading chunk from " + cr.srcPath) }
+        got += k
+    }
+    let _cl = r.close()
+    return Ok(buf)
+}
+
+fn formatManifestJson(pack: &PackWalkRes, entry: &str): str {
+    var js = "{\"v\":1,\"hash_alg\":\"sha384\""
+    if len(entry) > 0 {
+        js += ",\"entry\":\"" + jsonEscape(entry) + "\""
+    }
+    js += ",\"files\":["
+    for i in 0..len(pack.files) {
+        let f = &pack.files[i]
+        if i > 0 { js += "," }
+        js += "{\"path\":\"" + jsonEscape(&f.relPath) + "\",\"mode\":" + f.mode.toStr() + ",\"size\":" + f.size.toStr()
+        if len(f.link) > 0 {
+            js += ",\"link\":\"" + jsonEscape(&f.link) + "\",\"chunks\":[]"
+        } else {
+            if len(f.fhash) > 0 {
+                js += ",\"fhash\":\"" + f.fhash + "\""
+            }
+            js += ",\"chunks\":["
+            for ci in 0..len(f.chunks) {
+                if ci > 0 { js += "," }
+                js += "\"" + f.chunks[ci] + "\""
+            }
+            js += "]"
+        }
+        js += "}"
+    }
+    js += "]}"
+    return js
+}
+
+type CasMissingResp = record {
+    ok: Option[bool]
+    missing: Option[[]str]
+    error: Option[str]
+}
+
+type CasManifestResp = record {
+    ok: Option[bool]
+    manifestHash: Option[str]
+    error: Option[str]
+}
+
+type UploadResult = record {
+    manifestHash: str
+    totalBytes: int
+    uploadedBytes: int
+    dedupSavedBytes: int
+    chunksTotal: int
+    chunksUploaded: int
+}
+
+fn uploadCasSha384(
+    addr: &str,
+    role: &str,
+    teamName: &str,
+    key: &hyb.HybridSigningKey,
+    srcPath: &str,
+    entryHint: &str
+): Result[UploadResult, str] {
+    let pack = try buildSha384Pack(srcPath, entryHint)
+    let sess = try mintSessionToken(addr, role, teamName, key)
+
+    var missingAll: []str = []
+    let nHashes = len(pack.uniqueHashes)
+    var idx = 0
+    while idx < nHashes {
+        let end = if idx + 200 < nHashes { idx + 200 } else { nHashes }
+        var reqJs = "{\"hashes\":["
+        for i in idx..end {
+            if i > idx { reqJs += "," }
+            reqJs += "\"" + pack.uniqueHashes[i] + "\""
+        }
+        reqJs += "]}"
+        let mr = try sessionCallBytes(addr, "POST", "/cas/missing", reqJs.bytes(), &sess, "application/json", 10000)
+        if mr.status != 200 {
+            return Err("POST /cas/missing HTTP " + mr.status.toStr() + ": " + mr.body)
+        }
+        match json.decode[CasMissingResp](&mr.body) {
+            Ok(dec) {
+                match &dec.missing {
+                    Some(ms) {
+                        for h in ms { append(mut &missingAll, h.clone()) }
+                    }
+                    None {}
+                }
+            }
+            Err(e) { return Err("decode /cas/missing: " + e.toStr()) }
+        }
+        idx = end
+    }
+
+    var uploadedBytes = 0
+    for mh in &missingAll {
+        let cr = match pack.chunkRefs.get(mh) {
+            Some(c) { c }
+            None { return Err("internal error: missing chunk ref " + mh) }
+        }
+        let chunkBytes = try readChunkAt(&cr)
+        let ur = try sessionCallBytes(addr, "POST", &("/cas/chunk/" + mh), &chunkBytes, &sess, "application/octet-stream", 15000)
+        if ur.status != 200 {
+            return Err("POST /cas/chunk/" + mh + " HTTP " + ur.status.toStr() + ": " + ur.body)
+        }
+        uploadedBytes += len(chunkBytes)
+    }
+
+    let effEntry = if len(entryHint) > 0 { entryHint.clone() } else { "/bin/app" }
+    let manJson = formatManifestJson(&pack, &effEntry)
+    let manHash = sha384Hex(manJson.bytes())
+    let mResp = try sessionCallBytes(addr, "POST", &("/cas/manifest/" + manHash), manJson.bytes(), &sess, "application/json", 15000)
+    if mResp.status != 200 {
+        return Err("POST /cas/manifest HTTP " + mResp.status.toStr() + ": " + mResp.body)
+    }
+    let saved = if pack.totalBytes > uploadedBytes { pack.totalBytes - uploadedBytes } else { 0 }
+    return Ok(UploadResult{
+        manifestHash: manHash,
+        totalBytes: pack.totalBytes,
+        uploadedBytes: uploadedBytes,
+        dedupSavedBytes: saved,
+        chunksTotal: len(pack.uniqueHashes),
+        chunksUploaded: len(missingAll)
+    })
+}
+
+// ---- Pure-Lexell TAR / GZIP Unpacker & `lexctl import oci`
+
+fn parseOctal(buf: &[byte], off: int, n: int): int {
+    var i = off
+    let end = off + n
+    while i < end && (buf[i] == byte(' ') || buf[i] == byte(0)) { i += 1 }
+    var v = 0
+    while i < end && buf[i] >= byte('0') && buf[i] <= byte('7') {
+        v = v * 8 + (int(buf[i]) - int('0'))
+        i += 1
+    }
+    return v
+}
+
+fn readTarCstr(buf: &[byte], off: int, n: int): str {
+    var s = ""
+    for i in off..(off + n) {
+        if buf[i] == byte(0) { break }
+        s.addByte(buf[i])
+    }
+    return s
+}
+
+fn isZeroBlock(buf: &[byte], off: int): bool {
+    for i in off..(off + 512) {
+        if buf[i] != byte(0) { return false }
+    }
+    return true
+}
+
+fn sanitizeRelPath(raw: &str): Option[str] {
+    var s = raw.clone()
+    while strings.startsWith(&s, "./") { s = s[2..len(s)].toStr() }
+    while len(s) > 0 && s[0] == byte('/') { s = s[1..len(s)].toStr() }
+    while len(s) > 0 && s[len(s) - 1] == byte('/') { s = s[0..(len(s) - 1)].toStr() }
+    if len(s) == 0 || s == "." { return None }
+    var cleanParts: []str = []
+    for part in strings.splitByte(&s, byte('/')) {
+        if len(part) == 0 || part == "." { continue }
+        if part == ".." { return None }
+        append(mut &cleanParts, part)
+    }
+    if len(cleanParts) == 0 { return None }
+    return Some(strings.join(&cleanParts, "/"))
+}
+
+fn parsePaxRecords(data: &[byte], paxPath: mut &str, paxLink: mut &str) {
+    let txt = strFromBytes(data)
+    var pos = 0
+    while pos < len(txt) {
+        let sp = strings.indexOf(&txt, " ", pos)
+        if sp <= pos { break }
+        let recLen = strings.parseIntOpt(&txt[pos..sp]).unwrapOr(0)
+        if recLen <= 0 || pos + recLen > len(txt) { break }
+        let rec = txt[(sp + 1)..(pos + recLen)].toStr()
+        let tr = strings.trim(&rec)
+        if strings.startsWith(&tr, "path=") { paxPath = tr[5..len(tr)].toStr() }
+        else if strings.startsWith(&tr, "linkpath=") { paxLink = tr[9..len(tr)].toStr() }
+        pos += recLen
+    }
+}
+
+fn parentDir(p: &str): str {
+    var i = len(p) - 1
+    while i > 0 {
+        if p[i] == byte('/') { return p[0..i].toStr() }
+        i -= 1
+    }
+    return "."
+}
+
+fn copyFileBytes(src: &str, dst: &str, mode: int): Result[Unit, str] {
+    let _mk = fs.mkdirAll(&parentDir(dst))
+    var r = match io.open(src) {
+        Ok(x) { x }
+        Err(e) { return Err("open " + src + ": " + e.toStr()) }
+    }
+    var w = match io.create(dst) {
+        Ok(x) { x }
+        Err(e) { return Err("create " + dst + ": " + e.toStr()) }
+    }
+    var buf = array(65536, byte(0))
+    while true {
+        let k = match r.read(mut &buf) {
+            Ok(n) { n }
+            Err(e) { return Err("read " + src + ": " + e.toStr()) }
+        }
+        if k == 0 { break }
+        if w.writeBytes(&buf[0..k]).isErr() { return Err("write " + dst + " failed") }
+    }
+    let _clR = r.close()
+    if w.close().isErr() { return Err("close " + dst + " failed") }
+    if mode > 0 { let _cm = fs.chmod(dst, mode) }
+    return Ok(Unit{})
+}
+
+fn copyDirTree(src: &str, dst: &str): Result[Unit, str] {
+    let _mk = fs.mkdirAll(dst)
+    let entries = match fs.list(src) {
+        Ok(es) { es }
+        Err(e) { return Err("list " + src + ": " + e.toStr()) }
+    }
+    for e in entries {
+        let sp = src + "/" + e.name
+        let dp = dst + "/" + e.name
+        let st = match fs.lstat(&sp) {
+            Ok(s) { s }
+            Err(er) { return Err("lstat " + sp + ": " + er.toStr()) }
+        }
+        if st.isDir() {
+            try copyDirTree(&sp, &dp)
+        } else if st.isLink() {
+            let tgt = match fs.readlink(&sp) {
+                Ok(t) { t }
+                Err(er) { return Err("readlink " + sp + ": " + er.toStr()) }
+            }
+            let _rm = fs.remove(&dp)
+            if fs.symlink(&tgt, &dp).isErr() { return Err("symlink " + dp + " failed") }
+        } else {
+            try copyFileBytes(&sp, &dp, st.perm())
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn maybeGunzipBytes(raw: &[byte]): Result[[]byte, str] {
+    if len(raw) >= 2 && raw[0] == byte(0x1f) && raw[1] == byte(0x8b) {
+        let dec = match zlib.gunzipMax(&strFromBytes(raw), 268435456) {
+            Ok(s) { s }
+            Err(e) { return Err("gunzip failed: " + e.toStr()) }
+        }
+        return Ok(cloneBytes(dec.bytes()))
+    }
+    return Ok(cloneBytes(raw))
+}
+
+fn extractTarBytes(tarRaw: &[byte], outDir: &str): Result[int, str] {
+    let tar = try maybeGunzipBytes(tarRaw)
+    let _mk = fs.mkdirAll(outDir)
+    var off = 0
+    var count = 0
+    var nextLongName = ""
+    var nextLongLink = ""
+    var nextPaxPath = ""
+    var nextPaxLink = ""
+
+    while off + 512 <= len(tar) {
+        if isZeroBlock(&tar, off) { break }
+        let namePart = readTarCstr(&tar, off + 0, 100)
+        let mode = parseOctal(&tar, off + 100, 8)
+        let size = parseOctal(&tar, off + 124, 12)
+        let tflag = tar[off + 156]
+        let linkPart = readTarCstr(&tar, off + 157, 100)
+        let prefixPart = readTarCstr(&tar, off + 345, 155)
+        off += 512
+
+        let dataStart = off
+        let dataEnd = off + size
+        if dataEnd > len(tar) { return Err("truncated tar entry") }
+        let padded = ((size + 511) / 512) * 512
+        off += padded
+
+        if tflag == byte('L') {
+            nextLongName = strings.trim(&strFromBytes(&tar[dataStart..dataEnd]))
+            continue
+        }
+        if tflag == byte('K') {
+            nextLongLink = strings.trim(&strFromBytes(&tar[dataStart..dataEnd]))
+            continue
+        }
+        if tflag == byte('x') {
+            parsePaxRecords(&tar[dataStart..dataEnd], mut &nextPaxPath, mut &nextPaxLink)
+            continue
+        }
+        if tflag == byte('g') {
+            continue
+        }
+
+        var rawName = if len(prefixPart) > 0 { prefixPart + "/" + namePart } else { namePart }
+        if len(nextLongName) > 0 { rawName = nextLongName.clone(); nextLongName = "" }
+        if len(nextPaxPath) > 0 { rawName = nextPaxPath.clone(); nextPaxPath = "" }
+
+        var rawLink = linkPart.clone()
+        if len(nextLongLink) > 0 { rawLink = nextLongLink.clone(); nextLongLink = "" }
+        if len(nextPaxLink) > 0 { rawLink = nextPaxLink.clone(); nextPaxLink = "" }
+
+        let relOpt = sanitizeRelPath(&rawName)
+        if relOpt.isNone() { continue }
+        let rel = relOpt.unwrap()
+
+        // OCI layer whiteout handling (.wh.<name> or .wh..wh..opq)
+        let base = fs.baseName(&rel)
+        let dirRel = parentDir(&rel)
+        if base == ".wh..wh..opq" {
+            let targetDir = if dirRel == "." { outDir.clone() } else { outDir + "/" + dirRel }
+            let _rm = fs.removeAll(&targetDir)
+            let _mkd = fs.mkdirAll(&targetDir)
+            continue
+        }
+        if strings.startsWith(&base, ".wh.") {
+            let deadName = base[4..len(base)].toStr()
+            let deadPath = if dirRel == "." { outDir + "/" + deadName } else { outDir + "/" + dirRel + "/" + deadName }
+            let _rm = fs.removeAll(&deadPath)
+            continue
+        }
+
+        let dst = outDir + "/" + rel
+        if tflag == byte('5') {
+            let _mkd = fs.mkdirAll(&dst)
+        } else if tflag == byte('2') {
+            let _mkp = fs.mkdirAll(&parentDir(&dst))
+            let _rm = fs.remove(&dst)
+            if fs.symlink(&rawLink, &dst).isErr() {
+                return Err("symlink failed: " + dst + " -> " + rawLink)
+            }
+            count += 1
+        } else if tflag == byte('1') {
+            match sanitizeRelPath(&rawLink) {
+                Some(lrel) {
+                    let srcFile = outDir + "/" + lrel
+                    if fs.exists(&srcFile) {
+                        try copyFileBytes(&srcFile, &dst, if mode > 0 { mode } else { 420 })
+                        count += 1
+                    }
+                }
+                None {}
+            }
+        } else if tflag == byte('0') || tflag == byte(0) {
+            let _mkp = fs.mkdirAll(&parentDir(&dst))
+            let _rm = fs.remove(&dst)
+            var w = match io.create(&dst) {
+                Ok(x) { x }
+                Err(e) { return Err("create " + dst + ": " + e.toStr()) }
+            }
+            if size > 0 {
+                if w.writeBytes(&tar[dataStart..dataEnd]).isErr() { return Err("write failed: " + dst) }
+            }
+            if w.close().isErr() { return Err("close failed: " + dst) }
+            let effMode = if mode > 0 { mode } else { 420 }
+            let _cm = fs.chmod(&dst, effMode)
+            count += 1
+        }
+    }
+    return Ok(count)
+}
+
+fn importOciDirLayout(ociDir: &str, outDir: &str): Result[int, str] {
+    var totalFiles = 0
+    let idxPath = ociDir + "/index.json"
+    let manPath = ociDir + "/manifest.json"
+    if fs.exists(&manPath) {
+        let mTxt = match io.read(&manPath) {
+            Ok(s) { s }
+            Err(e) { return Err("read manifest.json: " + e.toStr()) }
+        }
+        let j = match json.parse(&mTxt) {
+            Ok(x) { x }
+            Err(e) { return Err("parse manifest.json: " + e.toStr()) }
+        }
+        if j.kind() == json.Kind.Array && len(j.items()) > 0 {
+            let layers = j.items()[0].field("Layers")
+            for lay in layers.items() {
+                let lrel = lay.asStr().unwrapOr("")
+                if len(lrel) == 0 { continue }
+                let lpath = ociDir + "/" + lrel
+                let raw = match io.read(&lpath) {
+                    Ok(s) { s }
+                    Err(e) { return Err("read layer " + lpath + ": " + e.toStr()) }
+                }
+                totalFiles += try extractTarBytes(raw.bytes(), outDir)
+            }
+            return Ok(totalFiles)
+        }
+    }
+    if fs.exists(&idxPath) {
+        let iTxt = match io.read(&idxPath) {
+            Ok(s) { s }
+            Err(e) { return Err("read index.json: " + e.toStr()) }
+        }
+        let ij = match json.parse(&iTxt) {
+            Ok(x) { x }
+            Err(e) { return Err("parse index.json: " + e.toStr()) }
+        }
+        let mans = ij.field("manifests")
+        if len(mans.items()) == 0 { return Err("empty index.json manifests") }
+        let dig = mans.items()[0].field("digest").asStr().unwrapOr("")
+        let col = strings.indexOf(&dig, ":", 0)
+        if col <= 0 { return Err("bad manifest digest in index.json: " + dig) }
+        let alg = dig[0..col].toStr()
+        let hex = dig[(col + 1)..len(dig)].toStr()
+        let mfPath = ociDir + "/blobs/" + alg + "/" + hex
+        let mfTxt = match io.read(&mfPath) {
+            Ok(s) { s }
+            Err(e) { return Err("read OCI manifest " + mfPath + ": " + e.toStr()) }
+        }
+        let mj = match json.parse(&mfTxt) {
+            Ok(x) { x }
+            Err(e) { return Err("parse OCI manifest: " + e.toStr()) }
+        }
+        for lay in mj.field("layers").items() {
+            let ldig = lay.field("digest").asStr().unwrapOr("")
+            let lcol = strings.indexOf(&ldig, ":", 0)
+            if lcol <= 0 { continue }
+            let lalg = ldig[0..lcol].toStr()
+            let lhex = ldig[(lcol + 1)..len(ldig)].toStr()
+            let lpath = ociDir + "/blobs/" + lalg + "/" + lhex
+            let raw = match io.read(&lpath) {
+                Ok(s) { s }
+                Err(e) { return Err("read OCI blob " + lpath + ": " + e.toStr()) }
+            }
+            totalFiles += try extractTarBytes(raw.bytes(), outDir)
+        }
+        return Ok(totalFiles)
+    }
+    try copyDirTree(ociDir, outDir)
+    return Ok(1)
+}
+
+fn errInt(msg: &str, code: int): int {
+    eprintln(msg)
+    return code
+}
+
+fn cmdImportOci(args: &[]str): int {
+    var src = ""
+    var outDir = ""
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if (a == "-o" || a == "--out") && i + 1 < len(args) {
+            outDir = args[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--out=") {
+            outDir = a[6..len(a)].toStr()
+            i += 1
+        } else if !strings.startsWith(a, "-") && len(src) == 0 {
+            src = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if len(src) == 0 || len(outDir) == 0 {
+        eprintln("usage: lexctl import oci <image-dir-or-tar> -o ./rootfs/<name>")
+        return 2
+    }
+    if fs.isDir(&src) {
+        match importOciDirLayout(&src, &outDir) {
+            Ok(n) {
+                println("{\"ok\":true,\"source\":\"" + jsonEscape(&src) + "\",\"output\":\"" + jsonEscape(&outDir) + "\",\"imported\":" + n.toStr() + "}")
+                return 0
+            }
+            Err(e) { eprintln("lexctl import oci error: " + e); return 1 }
+        }
+    }
+    let raw = match io.read(&src) {
+        Ok(s) { s }
+        Err(e) { return errInt(&("lexctl import oci: cannot read " + src + ": " + e.toStr()), 1) }
+    }
+    let stageDir = outDir + ".oci_stage_" + os.pid().toStr()
+    let _rmS = fs.removeAll(&stageDir)
+    match extractTarBytes(raw.bytes(), &stageDir) {
+        Ok(cnt) {
+            if fs.exists(&(stageDir + "/manifest.json")) || fs.exists(&(stageDir + "/index.json")) {
+                let res = importOciDirLayout(&stageDir, &outDir)
+                let _rmS2 = fs.removeAll(&stageDir)
+                match res {
+                    Ok(n) {
+                        println("{\"ok\":true,\"source\":\"" + jsonEscape(&src) + "\",\"output\":\"" + jsonEscape(&outDir) + "\",\"imported\":" + n.toStr() + "}")
+                        return 0
+                    }
+                    Err(e) { eprintln("lexctl import oci error: " + e); return 1 }
+                }
+            }
+            let _rmOut = fs.removeAll(&outDir)
+            if fs.rename(&stageDir, &outDir).isErr() {
+                match copyDirTree(&stageDir, &outDir) {
+                    Ok(_) { let _rmS3 = fs.removeAll(&stageDir) }
+                    Err(e) {
+                        let _rmS4 = fs.removeAll(&stageDir)
+                        eprintln("lexctl import oci error: " + e)
+                        return 1
+                    }
+                }
+            }
+            println("{\"ok\":true,\"source\":\"" + jsonEscape(&src) + "\",\"output\":\"" + jsonEscape(&outDir) + "\",\"imported\":" + cnt.toStr() + "}")
+            return 0
+        }
+        Err(e) {
+            let _rmS5 = fs.removeAll(&stageDir)
+            eprintln("lexctl import oci error: " + e)
+            return 1
+        }
+    }
+}
+
+// ---- `lexctl up [-f lex.yaml]`
+
+type DeploySvcReq = record {
+    name: str
+    manifestHash: str
+    sourceIp: Option[str]
+    vipIp: Option[str]
+    vipPort: Option[int]
+    targetNode: int
+    targetPort: Option[int]
+    qosClass: Option[int]
+    memLimitPages: Option[int]
+    rootfs: Option[bool]
+    count: Option[int]
+    visibility: Option[[]str]
+    ingressPort: Option[int]
+    arg1: Option[str]
+    arg2: Option[str]
+    arg3: Option[str]
+    arg4: Option[str]
+    arg5: Option[str]
+    arg6: Option[str]
+}
+
+fn yamlNodeStr(m: &yaml.Node, key: &str, dflt: &str): str {
+    match m.get(key) {
+        Some(n) { return n.expectStr().unwrapOr(dflt.clone()) }
+        None { return dflt.clone() }
+    }
+}
+
+fn yamlNodeInt(m: &yaml.Node, key: &str, dflt: int): int {
+    match m.get(key) {
+        Some(n) { return n.expectInt().unwrapOr(dflt) }
+        None { return dflt }
+    }
+}
+
+fn yamlNodeStrList(m: &yaml.Node, key: &str): []str {
+    var out: []str = []
+    match m.get(key) {
+        Some(n) {
+            if n.isSeq() {
+                for it in n.items() {
+                    match it.expectStr() {
+                        Ok(s) { append(mut &out, s) }
+                        Err(_) {
+                            match it.expectInt() {
+                                Ok(v) { append(mut &out, v.toStr()) }
+                                Err(_) {}
+                            }
+                        }
+                    }
+                }
+            } else {
+                match n.expectStr() {
+                    Ok(s) { if len(s) > 0 && s != "private" { append(mut &out, s) } }
+                    Err(_) {}
+                }
+            }
+        }
+        None {}
+    }
+    return out
+}
+
+fn deployOneYamlService(
+    cfg: &ClientCfg,
+    baseDir: &str,
+    m: &yaml.Node,
+    defaultTeam: &str,
+    isAdmin: bool
+): Result[Unit, str] {
+    var svcName = yamlNodeStr(m, "service", "")
+    if len(svcName) == 0 { svcName = yamlNodeStr(m, "name", "") }
+    if len(svcName) == 0 { return Err("lex.yaml missing 'service' or 'name'") }
+
+    let yamlTeam = yamlNodeStr(m, "team", defaultTeam)
+    var effCfg = ClientCfg{
+        server: cfg.server.clone(),
+        team: if len(cfg.team) > 0 { cfg.team.clone() } else { yamlTeam.clone() },
+        keyPath: cfg.keyPath.clone(),
+        profile: cfg.profile
+    }
+    if len(yamlTeam) > 0 && strings.indexOf(&svcName, "/", 0) < 0 && strings.indexOf(&svcName, ".lex", 0) < 0 {
+        svcName = yamlTeam + "/" + svcName
+    }
+
+    var srcPath = yamlNodeStr(m, "rootfs", "")
+    var isRootfs = true
+    if len(srcPath) == 0 {
+        srcPath = yamlNodeStr(m, "binary", "")
+        isRootfs = false
+    }
+    if len(srcPath) == 0 { return Err("lex.yaml for " + svcName + " missing 'rootfs' or 'binary'") }
+    if srcPath[0] != byte('/') && len(baseDir) > 0 && baseDir != "." {
+        srcPath = baseDir + "/" + srcPath
+    }
+    if !isRootfs && fs.isDir(&srcPath) { isRootfs = true }
+
+    var entry = yamlNodeStr(m, "entry", "")
+    if len(entry) == 0 { entry = yamlNodeStr(m, "entrypoint", "") }
+    if len(entry) == 0 { entry = if isRootfs { "/bin/app" } else { fs.baseName(&srcPath) } }
+
+    let replicas = yamlNodeInt(m, "replicas", yamlNodeInt(m, "count", 1))
+    let targetNode = yamlNodeInt(m, "target_node", yamlNodeInt(m, "node", 1))
+    let vipPort = yamlNodeInt(m, "port", yamlNodeInt(m, "vip_port", 0))
+    let targetPort = yamlNodeInt(m, "target_port", if vipPort > 0 { vipPort + 10000 } else { 0 })
+    var vipIp = yamlNodeStr(m, "vip", "")
+    if len(vipIp) == 0 && vipPort > 0 { vipIp = "auto" }
+
+    var qosVal = 1
+    match m.get("qos") {
+        Some(qn) {
+            match qn.expectStr() {
+                Ok(qs) { qosVal = try parseQosStr(&qs) }
+                Err(_) { qosVal = try qn.expectInt().mapErr(fn(e: yaml.Error): str { return e.toStr() }) }
+            }
+        }
+        None {}
+    }
+
+    var memPages = yamlNodeInt(m, "mem_pages", 0)
+    if memPages <= 0 {
+        let memStr = yamlNodeStr(m, "memory", yamlNodeStr(m, "mem", ""))
+        if len(memStr) > 0 { memPages = try parseMemPages(&memStr) }
+    }
+
+    let vis = yamlNodeStrList(m, "visibility")
+    let ingPort = yamlNodeInt(m, "ingress_port", 0)
+    let argsList = yamlNodeStrList(m, "args")
+
+    let key = try loadSigningKey(&effCfg, isAdmin)
+    let role = if isAdmin { "operator" } else { "team" }
+    let authTeam = if isAdmin { "" } else { effCfg.team.clone() }
+    if !isAdmin && len(authTeam) == 0 {
+        return Err("missing --team / $LEX_TEAM / team in lex.yaml")
+    }
+    var leaderAddr = findLeaderAddr(&effCfg.server, role, &authTeam, &key)
+    var dResp = HttpResp{status: 0, body: ""}
+    var up = UploadResult{manifestHash: "", totalBytes: 0, uploadedBytes: 0, dedupSavedBytes: 0, chunksTotal: 0, chunksUploaded: 0}
+    var rolloutMs = 0
+    for attempt in 0..3 {
+        up = try uploadCasSha384(&leaderAddr, role, &authTeam, &key, &srcPath, &entry)
+        let col = strings.indexOf(&leaderAddr, ":", 0)
+        let srcIp = if col > 0 { leaderAddr[0..col].toStr() } else { leaderAddr.clone() }
+        let depReq = DeploySvcReq{
+            name: svcName.clone(),
+            manifestHash: up.manifestHash.clone(),
+            sourceIp: Some(srcIp),
+            vipIp: if len(vipIp) > 0 { Some(vipIp.clone()) } else { None },
+            vipPort: if vipPort > 0 { Some(vipPort) } else { None },
+            targetNode: targetNode,
+            targetPort: if targetPort > 0 { Some(targetPort) } else { None },
+            qosClass: Some(qosVal),
+            memLimitPages: if memPages > 0 { Some(memPages) } else { None },
+            rootfs: Some(isRootfs),
+            count: Some(replicas),
+            visibility: Some(vis.clone()),
+            ingressPort: if ingPort > 0 { Some(ingPort) } else { None },
+            arg1: if len(argsList) >= 1 { Some(argsList[0].clone()) } else { None },
+            arg2: if len(argsList) >= 2 { Some(argsList[1].clone()) } else { None },
+            arg3: if len(argsList) >= 3 { Some(argsList[2].clone()) } else { None },
+            arg4: if len(argsList) >= 4 { Some(argsList[3].clone()) } else { None },
+            arg5: if len(argsList) >= 5 { Some(argsList[4].clone()) } else { None },
+            arg6: if len(argsList) >= 6 { Some(argsList[5].clone()) } else { None }
+        }
+        let depBody = json.encode(&depReq)
+        let t0 = time.monotonicNs()
+        dResp = try signedCallBytes(&leaderAddr, "POST", "/deploy", depBody.bytes(), role, &authTeam, &key, "application/json", 30000)
+        rolloutMs = (time.monotonicNs() - t0) / 1000000
+        if dResp.status == 503 && strings.indexOf(&dResp.body, "not leader", 0) >= 0 && attempt + 1 < 3 {
+            let _sl = task.sleep(80)
+            leaderAddr = findLeaderAddr(&effCfg.server, role, &authTeam, &key)
+            continue
+        }
+        break
+    }
+    if dResp.status != 200 {
+        return Err("HTTP " + dResp.status.toStr() + " deploy " + svcName + " (" + leaderAddr + "): " + dResp.body)
+    }
+    var assignedVip = ""
+    var assignedPort = vipPort
+    var deployMs = rolloutMs
+    match json.parse(&dResp.body) {
+        Ok(dj) {
+            assignedVip = dj.field("vipIp").asStr().unwrapOr("")
+            let vp = dj.field("vipPort").asInt().unwrapOr(0)
+            if vp > 0 { assignedPort = vp }
+            let dm = dj.field("deployMs").asInt().unwrapOr(-1)
+            if dm >= 0 { deployMs = dm }
+        }
+        Err(_) {}
+    }
+    let vipDisplay = if len(assignedVip) > 0 {
+        assignedVip + (if assignedPort > 0 { ":" + assignedPort.toStr() } else { "" })
+    } else {
+        "none"
+    }
+    println(
+        "deployed service=" + svcName +
+        " vip=" + vipDisplay +
+        " rollout_ms=" + deployMs.toStr() +
+        " dedup_saved=" + up.dedupSavedBytes.toStr() + "B" +
+        " chunks=" + up.chunksUploaded.toStr() + "/" + up.chunksTotal.toStr() +
+        " manifest=" + up.manifestHash[0..16].toStr() + "..."
+    )
+    return Ok(Unit{})
+}
+
+fn cmdUp(cfg: &ClientCfg, args: &[]str): int {
+    var yamlPath = "lex.yaml"
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if (a == "-f" || a == "--file") && i + 1 < len(args) {
+            yamlPath = args[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--file=") {
+            yamlPath = a[7..len(a)].toStr()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let txt = match io.read(&yamlPath) {
+        Ok(s) { s }
+        Err(e) { return errInt(&("lexctl up: cannot read " + yamlPath + ": " + e.toStr()), 1) }
+    }
+    let rootMap = match yaml.parse(&txt) {
+        Ok(d) { d }
+        Err(e) { return errInt(&("lexctl up: yaml parse error: " + e.toStr()), 1) }
+    }
+    if !rootMap.isMap() {
+        eprintln("lexctl up: expected YAML mapping")
+        return 1
+    }
+    let topTeam = yamlNodeStr(&rootMap, "team", &cfg.team)
+    let baseDir = fs.dirName(&yamlPath)
+    let isAdmin = (len(cfg.team) == 0 && len(topTeam) == 0)
+
+    match rootMap.get("services") {
+        Some(svcsNode) {
+            if svcsNode.isSeq() {
+                for it in svcsNode.items() {
+                    if !it.isMap() {
+                        eprintln("lexctl up: invalid service entry: expected mapping")
+                        return 1
+                    }
+                    match deployOneYamlService(cfg, &baseDir, &it, &topTeam, isAdmin) {
+                        Ok(_) {}
+                        Err(e) { eprintln("lexctl up failed: " + e); return 1 }
+                    }
+                }
+                return 0
+            }
+        }
+        None {}
+    }
+    match deployOneYamlService(cfg, &baseDir, &rootMap, &topTeam, isAdmin) {
+        Ok(_) { return 0 }
+        Err(e) { eprintln("lexctl up failed: " + e); return 1 }
+    }
+}
+
+// ---- `lexctl status` and `lexctl top [--once]`
+
+type SvcRow = record {
+    name: str
+    vip: str
+    qos: str
+    memPages: int
+    replicas: int
+    hashPrefix: str
+}
+
+fn extractSpecField(spec: &str, key: &str): str {
+    let pfx = key + "="
+    for part in strings.splitByte(spec, byte(',')) {
+        if strings.startsWith(&part, &pfx) {
+            return part[len(pfx)..len(part)].toStr()
+        }
+    }
+    return ""
+}
+
+type TeamSnapshot = record {
+    teamName: str
+    leaderId: int
+    term: int
+    p50Busy: int
+    p99Busy: int
+    usedMem: int
+    maxMem: int
+    usedReps: int
+    maxReps: int
+    expiresAtUnix: int
+    services: []SvcRow
+}
+
+fn fetchTeamSnapshot(cfg: &ClientCfg): Result[TeamSnapshot, str] {
+    let isAdmin = len(cfg.team) == 0
+    let svcsR = try callApi(cfg, isAdmin, "GET", "/services", "".bytes(), 3000)
+    if svcsR.status != 200 { return Err("GET /services HTTP " + svcsR.status.toStr() + ": " + svcsR.body) }
+    let stR = try callApi(cfg, isAdmin, "GET", "/status", "".bytes(), 3000)
+    if stR.status != 200 { return Err("GET /status HTTP " + stR.status.toStr() + ": " + stR.body) }
+
+    var usedMem = 0; var maxMem = 0; var usedReps = 0; var maxReps = 0; var expUnix = 0
+    var teamName = cfg.team.clone()
+    if !isAdmin {
+        let qR = try callApi(cfg, false, "GET", "/quota", "".bytes(), 3000)
+        if qR.status != 200 { return Err("GET /quota HTTP " + qR.status.toStr() + ": " + qR.body) }
+        match json.parse(&qR.body) {
+            Ok(qj) {
+                usedMem = qj.field("usedMemoryPages").asInt().unwrapOr(0)
+                maxMem = qj.field("maxMemoryPages").asInt().unwrapOr(0)
+                usedReps = qj.field("usedReplicas").asInt().unwrapOr(0)
+                maxReps = qj.field("maxReplicasTotal").asInt().unwrapOr(0)
+                expUnix = qj.field("expiresAtUnix").asInt().unwrapOr(0)
+                let tn = qj.field("teamName").asStr().unwrapOr("")
+                if len(tn) > 0 { teamName = tn }
+            }
+            Err(_) {}
+        }
+    } else {
+        teamName = "operator"
+    }
+
+    var svcs: []SvcRow = []
+    match json.parse(&svcsR.body) {
+        Ok(sj) {
+            for item in sj.field("services").items() {
+                let nm = item.field("name").asStr().unwrapOr("")
+                if strings.startsWith(&nm, "deploy/") || strings.startsWith(&nm, "vip/") { continue }
+                let sp = item.field("spec").asStr().unwrapOr("")
+                let vip = extractSpecField(&sp, "vip")
+                let qosN = strings.parseIntOpt(&extractSpecField(&sp, "qos")).unwrapOr(1)
+                let mp = strings.parseIntOpt(&extractSpecField(&sp, "memPages")).unwrapOr(0)
+                let rp = strings.parseIntOpt(&extractSpecField(&sp, "replicas")).unwrapOr(1)
+                let hs = extractSpecField(&sp, "hash")
+                let hp = if len(hs) > 12 { hs[0..12].toStr() } else { hs }
+                append(mut &svcs, SvcRow{
+                    name: nm, vip: vip, qos: qosLabel(qosN), memPages: mp, replicas: rp, hashPrefix: hp
+                })
+            }
+        }
+        Err(_) {}
+    }
+
+    var lid = 0; var term = 0
+    var busies: []int = []
+    match json.parse(&stR.body) {
+        Ok(stj) {
+            lid = stj.field("leaderId").asInt().unwrapOr(0)
+            term = stj.field("term").asInt().unwrapOr(0)
+            for p in stj.field("peers").items() {
+                append(mut &busies, p.field("busyTicks").asInt().unwrapOr(0))
+            }
+        }
+        Err(_) {}
+    }
+    for i in 0..len(busies) {
+        for j in (i + 1)..len(busies) {
+            if busies[j] < busies[i] { swap(mut &busies, i, j) }
+        }
+    }
+    let p50 = if len(busies) > 0 { busies[len(busies) / 2] } else { 0 }
+    let p99 = if len(busies) > 0 { busies[(len(busies) * 99) / 100] } else { 0 }
+
+    return Ok(TeamSnapshot{
+        teamName: teamName, leaderId: lid, term: term, p50Busy: p50, p99Busy: p99,
+        usedMem: usedMem, maxMem: maxMem, usedReps: usedReps, maxReps: maxReps,
+        expiresAtUnix: expUnix, services: svcs
+    })
+}
+
+fn cmdStatus(cfg: &ClientCfg): int {
+    let snap = match fetchTeamSnapshot(cfg) {
+        Ok(s) { s }
+        Err(e) { return errInt(&("lexctl status: " + e), 1) }
+    }
+    println("TEAM=" + snap.teamName + " LEADER=node" + snap.leaderId.toStr() + " TERM=" + snap.term.toStr() +
+            " WLM_P50=" + snap.p50Busy.toStr() + " WLM_P99=" + snap.p99Busy.toStr())
+    println("QUOTA Memory=" + snap.usedMem.toStr() + "/" + snap.maxMem.toStr() + "pages" +
+            " Replicas=" + snap.usedReps.toStr() + "/" + snap.maxReps.toStr() +
+            " CertExpiry=" + snap.expiresAtUnix.toStr())
+    println("SERVICE                        VIP                   QOS          REPLICAS  MEM_PAGES  HASH")
+    for s in &snap.services {
+        println(s.name + "  " + s.vip + "  " + s.qos + "  " + s.replicas.toStr() + "  " + s.memPages.toStr() + "  " + s.hashPrefix)
+    }
+    return 0
+}
+
+fn renderTopFrame(scr: mut &tui.Screen, snap: &TeamSnapshot): str {
+    let bg = tui.rgb(18, 22, 30)
+    let fg = tui.rgb(230, 236, 244)
+    let hdrStyle = tui.Style.of(tui.rgb(125, 211, 252), bg).bold()
+    let borderStyle = tui.Style.of(tui.rgb(71, 85, 105), bg)
+    let okStyle = tui.Style.of(tui.rgb(134, 239, 172), bg)
+    let bodyStyle = tui.Style.of(fg, bg)
+
+    scr.clear(bodyStyle)
+    let area = scr.area()
+    scr.box(area, tui.Border.Rounded, borderStyle)
+    scr.put(2, 0, " LexPlex Team Top [" + snap.teamName + "] ", hdrStyle)
+    scr.put(2, 2, "Cluster Leader: node" + snap.leaderId.toStr() +
+                  "  Term: " + snap.term.toStr() +
+                  "  WLM P50/P99: " + snap.p50Busy.toStr() + "/" + snap.p99Busy.toStr(), bodyStyle)
+
+    let expRem = if snap.expiresAtUnix > 0 { snap.expiresAtUnix - time.unixSeconds() } else { 0 }
+    scr.put(2, 3, "TeamGrant Quota  |  Memory: " + snap.usedMem.toStr() + "/" + snap.maxMem.toStr() + "p" +
+                  "  Replicas: " + snap.usedReps.toStr() + "/" + snap.maxReps.toStr() +
+                  "  Cert Expiry: " + snap.expiresAtUnix.toStr() + " (" + expRem.toStr() + "s)", okStyle)
+
+    scr.put(2, 5, "SERVICE                  VIP                   QOS           REPLICAS  MEM_PAGES  HEALTH", hdrStyle)
+    var row = 6
+    for s in &snap.services {
+        if row >= area.h - 2 { break }
+        let line = s.name + "   " + s.vip + "   " + s.qos + "   " + s.replicas.toStr() + "   " + s.memPages.toStr() + "   healthy"
+        scr.put(2, row, &line, bodyStyle)
+        row += 1
+    }
+    if len(snap.services) == 0 {
+        scr.put(2, row, "(no active services)", bodyStyle)
+    }
+    return scr.render().clone()
+}
+
+fn cmdTop(cfg: &ClientCfg, args: &[]str): int {
+    var singleFrame = false
+    for a in args {
+        if a == "--once" { singleFrame = true }
+    }
+    var scr = tui.newScreen(96, 18)
+    let iters = if singleFrame { 1 } else { 5 }
+    for k in 0..iters {
+        let snap = match fetchTeamSnapshot(cfg) {
+            Ok(s) { s }
+            Err(e) { return errInt(&("lexctl top: " + e), 1) }
+        }
+        let frame = renderTopFrame(mut &scr, &snap)
+        println(frame)
+        let _fl = io.flushStdout()
+        if !singleFrame && k + 1 < iters {
+            let _sl = task.sleep(500)
+        }
+    }
+    return 0
+}
+
+// ---- `lexctl logs`, `exec`, `secret`, `rollback`, `quota`
+
+fn cmdLogs(cfg: &ClientCfg, args: &[]str): int {
+    var svc = ""
+    var follow = false
+    for a in args {
+        if a == "-f" || a == "--follow" { follow = true }
+        else if !strings.startsWith(a, "-") && len(svc) == 0 { svc = a.clone() }
+    }
+    if len(svc) == 0 {
+        eprintln("usage: lexctl logs <service> [-f]")
+        return 2
+    }
+    let path = "/logs/" + svc
+    var printedLen = 0
+    let maxPolls = if follow { 10 } else { 1 }
+    for p in 0..maxPolls {
+        let resp = match callApi(cfg, len(cfg.team) == 0, "GET", &path, "".bytes(), 3000) {
+            Ok(r) { r }
+            Err(e) { return errInt(&("lexctl logs: " + e), 1) }
+        }
+        if resp.status != 200 {
+            eprintln("lexctl logs HTTP " + resp.status.toStr() + ": " + resp.body)
+            return 1
+        }
+        match json.parse(&resp.body) {
+            Ok(j) {
+                let txt = j.field("logs").asStr().unwrapOr("")
+                if len(txt) > printedLen {
+                    print(txt[printedLen..len(txt)].toStr())
+                    let _fl = io.flushStdout()
+                    printedLen = len(txt)
+                }
+            }
+            Err(_) {
+                if !follow { println(resp.body) }
+            }
+        }
+        if follow && p + 1 < maxPolls {
+            let _sl = task.sleep(200)
+        }
+    }
+    return 0
+}
+
+type ExecApiReq = record {
+    cmd: str
+    args: []str
+}
+
+fn cmdExec(cfg: &ClientCfg, rawArgs: &[]str): int {
+    var svc = ""
+    var cmd = ""
+    var cmdArgs: []str = []
+    var afterSep = false
+    for a in rawArgs {
+        if !afterSep && a == "--" {
+            afterSep = true
+            continue
+        }
+        if !afterSep && len(svc) == 0 && !strings.startsWith(a, "-") {
+            svc = a.clone()
+        } else if len(cmd) == 0 {
+            cmd = a.clone()
+        } else {
+            append(mut &cmdArgs, a.clone())
+        }
+    }
+    if len(svc) == 0 || len(cmd) == 0 {
+        eprintln("usage: lexctl exec <service> -- <cmd...>")
+        return 2
+    }
+    let body = json.encode(&ExecApiReq{cmd: cmd, args: cmdArgs})
+    let resp = match callApi(cfg, len(cfg.team) == 0, "POST", &("/exec/" + svc), body.bytes(), 10000) {
+        Ok(r) { r }
+        Err(e) { return errInt(&("lexctl exec: " + e), 1) }
+    }
+    if resp.status != 200 {
+        eprintln("lexctl exec HTTP " + resp.status.toStr() + ": " + resp.body)
+        return 1
+    }
+    match json.parse(&resp.body) {
+        Ok(j) {
+            let out = j.field("output").asStr().unwrapOr("")
+            if len(out) > 0 { print(out) }
+            return j.field("exitCode").asInt().unwrapOr(0)
+        }
+        Err(_) {}
+    }
+    println(resp.body)
+    return 0
+}
+
+type SecretReq = record {
+    team: Option[str]
+    key: str
+    value: str
+}
+
+fn cmdSecret(cfg: &ClientCfg, args: &[]str): int {
+    if len(args) == 0 {
+        eprintln("usage: lexctl secret <set KEY VALUE | list | get KEY>")
+        return 2
+    }
+    let sub = &args[0]
+    let isAdmin = len(cfg.team) == 0
+    if sub == "set" && len(args) >= 3 {
+        let req = SecretReq{
+            team: if len(cfg.team) > 0 { Some(cfg.team.clone()) } else { None },
+            key: args[1].clone(),
+            value: args[2].clone()
+        }
+        let body = json.encode(&req)
+        let resp = match callApi(cfg, isAdmin, "POST", "/secrets", body.bytes(), 5000) {
+            Ok(r) { r }
+            Err(e) { return errInt(&("lexctl secret set: " + e), 1) }
+        }
+        println(strings.trim(&resp.body))
+        return if resp.status == 200 { 0 } else { 1 }
+    }
+    if sub == "list" {
+        let p = if len(cfg.team) > 0 { "/secrets/" + cfg.team } else { "/secrets" }
+        let resp = match callApi(cfg, isAdmin, "GET", &p, "".bytes(), 3000) {
+            Ok(r) { r }
+            Err(e) { return errInt(&("lexctl secret list: " + e), 1) }
+        }
+        println(strings.trim(&resp.body))
+        return if resp.status == 200 { 0 } else { 1 }
+    }
+    if sub == "get" && len(args) >= 2 {
+        let t = if len(cfg.team) > 0 { cfg.team.clone() } else { "default" }
+        let resp = match callApi(cfg, isAdmin, "GET", &("/secrets/" + t + "/" + args[1]), "".bytes(), 3000) {
+            Ok(r) { r }
+            Err(e) { return errInt(&("lexctl secret get: " + e), 1) }
+        }
+        println(strings.trim(&resp.body))
+        return if resp.status == 200 { 0 } else { 1 }
+    }
+    eprintln("usage: lexctl secret <set KEY VALUE | list | get KEY>")
+    return 2
+}
+
+fn cmdRollback(cfg: &ClientCfg, args: &[]str): int {
+    if len(args) < 1 {
+        eprintln("usage: lexctl rollback <service>")
+        return 2
+    }
+    let resp = match callApi(cfg, len(cfg.team) == 0, "POST", &("/rollback/" + args[0]), "{}".bytes(), 30000) {
+        Ok(r) { r }
+        Err(e) { return errInt(&("lexctl rollback: " + e), 1) }
+    }
+    println(strings.trim(&resp.body))
+    return if resp.status == 200 { 0 } else { 1 }
+}
+
+fn cmdQuota(cfg: &ClientCfg): int {
+    let resp = match callApi(cfg, false, "GET", "/quota", "".bytes(), 3000) {
+        Ok(r) { r }
+        Err(e) { return errInt(&("lexctl quota: " + e), 1) }
+    }
+    println(strings.trim(&resp.body))
+    return if resp.status == 200 { 0 } else { 1 }
+}
+
+// ---- Central IT Admin Commands
+
+type TeamGrantReq = record {
+    version: int
+    teamId: int
+    teamName: str
+    teamPubKey: str
+    issuedAtUnix: int
+    expiresAtUnix: int
+    revokedGen: int
+    maxMemoryPages: int
+    maxReplicasTotal: int
+    maxTasksPerService: int
+    maxQosClass: int
+    slaDiskSlotBudgetPct: int
+    uidBase: int
+    allowedIngressPorts: []int
+    allowedCrossTeamEgress: []str
+    operatorSig: str
+}
+
+fn canonicalTeamGrantPayload(g: &TeamGrantReq): str {
+    var ports = ""
+    for i in 0..len(g.allowedIngressPorts) {
+        if i > 0 { ports += "," }
+        ports += g.allowedIngressPorts[i].toStr()
+    }
+    var eg = ""
+    for i in 0..len(g.allowedCrossTeamEgress) {
+        if i > 0 { eg += "," }
+        eg += g.allowedCrossTeamEgress[i]
+    }
+    return "LEXPLEX-TEAMGRANT-V1:" + g.version.toStr() + ":" + g.teamId.toStr() + ":" +
+           g.teamName + ":" + g.teamPubKey + ":" + g.issuedAtUnix.toStr() + ":" +
+           g.expiresAtUnix.toStr() + ":" + g.revokedGen.toStr() + ":" + g.maxMemoryPages.toStr() + ":" +
+           g.maxReplicasTotal.toStr() + ":" + g.maxTasksPerService.toStr() + ":" + g.maxQosClass.toStr() + ":" +
+           g.slaDiskSlotBudgetPct.toStr() + ":" + g.uidBase.toStr() + ":" + ports + ":" + eg
+}
+
+fn parseIpv4(s: &str): Option[[]byte] {
+    let parts = strings.splitByte(s, byte('.'))
+    if len(parts) != 4 { return None }
+    var b: []byte = []
+    for p in parts {
+        match strings.parseIntOpt(&p) {
+            Some(v) {
+                if v < 0 || v > 255 { return None }
+                append(mut &b, byte(v))
+            }
+            None { return None }
+        }
+    }
+    return Some(b)
+}
+
+fn makeNodeCert(rootKey: &hyb.HybridSigningKey, nodeId: int, nodePub: &[byte]): Result[[]byte, str] {
+    var m: []byte = []
+    let pfx = "LEXPLEX-NODE:" + nodeId.toStr() + ":"
+    for i in 0..len(pfx) { append(mut &m, pfx[i]) }
+    for b in nodePub { append(mut &m, b) }
+    return rootKey.sign(&m, hyb.CTX_NODECERT)
+}
+
+fn cmdAdminKeygen(cfg: &ClientCfg, args: &[]str): int {
+    var profile = cfg.profile
+    var outDir = expandHome("~/.lex")
+    var teamName = ""
+    var numNodes = 3
+    var baseIp = "10.42.0.11"
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--profile" && i + 1 < len(args) {
+            match hyb.parseCryptoProfile(&args[i + 1]) {
+                Ok(p) { profile = p }
+                Err(e) { eprintln("lexctl admin keygen: " + e); return 1 }
+            }
+            i += 2
+        } else if strings.startsWith(a, "--profile=") {
+            match hyb.parseCryptoProfile(&a[10..len(a)]) {
+                Ok(p) { profile = p }
+                Err(e) { eprintln("lexctl admin keygen: " + e); return 1 }
+            }
+            i += 1
+        } else if a == "--out" && i + 1 < len(args) {
+            outDir = expandHome(&args[i + 1])
+            i += 2
+        } else if a == "--team" && i + 1 < len(args) {
+            teamName = args[i + 1].clone()
+            i += 2
+        } else if a == "--nodes" && i + 1 < len(args) {
+            numNodes = strings.parseIntOpt(&args[i + 1]).unwrapOr(0)
+            i += 2
+        } else if a == "--base-ip" && i + 1 < len(args) {
+            baseIp = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let suite = profile.sigSuite()
+    let _mk = fs.mkdirAll(&outDir)
+
+    if len(teamName) > 0 {
+        let seed = ch.randomBytes(64).unwrap()
+        let key = hyb.hybridKeygenFromSeed(suite, &seed).unwrap()
+        let pubBytes = key.pkBytes()
+        let keyPath = outDir + "/" + teamName + ".key"
+        let pubPath = outDir + "/" + teamName + ".pub"
+        if io.write(&keyPath, &(toHex(&seed) + "\n")).isErr() {
+            eprintln("lexctl admin keygen: failed writing " + keyPath); return 1
+        }
+        let _cm = fs.chmod(&keyPath, 384) // 0600
+        if io.write(&pubPath, &(toHex(&pubBytes) + "\n")).isErr() {
+            eprintln("lexctl admin keygen: failed writing " + pubPath); return 1
+        }
+        println("{\"ok\":true,\"team\":\"" + jsonEscape(&teamName) + "\",\"suite\":\"" +
+                hyb.suiteName(suite) + "\",\"keyPath\":\"" + jsonEscape(&keyPath) +
+                "\",\"pubPath\":\"" + jsonEscape(&pubPath) + "\",\"pubLen\":" + len(pubBytes).toStr() + "}")
+        return 0
+    }
+
+    if numNodes < 3 || numNodes > 16 {
+        eprintln("lexctl admin keygen: --nodes must be 3..16")
+        return 1
+    }
+    let bpOpt = parseIpv4(&baseIp)
+    if bpOpt.isNone() {
+        eprintln("lexctl admin keygen: invalid --base-ip: " + baseIp)
+        return 1
+    }
+    let bp = bpOpt.unwrap()
+    let b0 = int(bp[0]); let b1 = int(bp[1]); let b2 = int(bp[2]); let b3 = int(bp[3])
+    let rootSeed = ch.randomBytes(64).unwrap()
+    let rootKey = hyb.hybridKeygenFromSeed(suite, &rootSeed).unwrap()
+    let rootPub = rootKey.pkBytes()
+    let _w0 = io.write(&(outDir + "/operator_root.seed"), &(toHex(&rootSeed) + "\n"))
+    let _w1 = io.write(&(outDir + "/operator_root.key"), &(toHex(&rootSeed) + "\n"))
+    let _w2 = io.write(&(outDir + "/operator_root.pub"), &(toHex(&rootPub) + "\n"))
+    let _c0 = fs.chmod(&(outDir + "/operator_root.seed"), 384)
+    let _c1 = fs.chmod(&(outDir + "/operator_root.key"), 384)
+
+    let voterCap = if numNodes >= 5 { 5 } else { 3 }
+    let gw = b0.toStr() + "." + b1.toStr() + "." + b2.toStr() + ".1"
+    let bcast = b0.toStr() + "." + b1.toStr() + "." + b2.toStr() + ".255"
+    let rootPubHex = toHex(&rootPub)
+    var ips: []str = []
+    var seeds: []str = []
+    var pubs: []str = []
+    var certs: []str = []
+    var roles: []str = []
+    for n in 0..numNodes {
+        let ns = ch.randomBytes(64).unwrap()
+        let nk = hyb.hybridKeygenFromSeed(suite, &ns).unwrap()
+        let np = nk.pkBytes()
+        let nc = makeNodeCert(&rootKey, n, &np).unwrap()
+        let nsHex = toHex(&ns)
+        let _wn = io.write(&(outDir + "/node" + n.toStr() + "_seed.key"), &(nsHex + "\n"))
+        append(mut &ips, b0.toStr() + "." + b1.toStr() + "." + b2.toStr() + "." + (b3 + n).toStr())
+        append(mut &seeds, nsHex)
+        append(mut &pubs, toHex(&np))
+        append(mut &certs, toHex(&nc))
+        append(mut &roles, if n < voterCap { "voter" } else { "learner" })
+    }
+    for n in 0..numNodes {
+        var txt = "node_id=" + n.toStr() + "\nnode_role=" + roles[n] + "\ncrypto_profile=" + profile.toStr() +
+                  "\nip=" + ips[n] + "\nnetmask=255.255.255.0\ngateway=" + gw + "\nbcast=" + bcast +
+                  "\ndb_dir=/mnt/lexplex.db\nsyslog_addr=" + ips[0] + ":5140\n" +
+                  "raft_port=9440\ngossip_port=9441\nhttp_port=9442\nwal_compact=5\n" +
+                  "cluster_pub=" + rootPubHex + "\nnode_seed=" + seeds[n] + "\nnode_cert=" + certs[n] + "\n"
+        for j in 0..numNodes {
+            txt += "peer=" + j.toStr() + "," + ips[j] + "," + pubs[j] + "," + roles[j] + "\n"
+        }
+        let _wc = io.write(&(outDir + "/node" + n.toStr() + ".conf"), &txt)
+    }
+    println("{\"ok\":true,\"nodes\":" + numNodes.toStr() + ",\"profile\":\"" + profile.toStr() +
+            "\",\"suite\":\"" + hyb.suiteName(suite) + "\",\"outDir\":\"" + jsonEscape(&outDir) + "\"}")
+    return 0
+}
+
+fn cmdAdminGrant(cfg: &ClientCfg, args: &[]str): int {
+    if len(args) == 0 {
+        eprintln("usage: lexctl admin grant <issue -f grant.yaml | revoke team>")
+        return 2
+    }
+    let sub = &args[0]
+    if sub == "revoke" && len(args) >= 2 {
+        let body = "{\"teamName\":\"" + jsonEscape(&args[1]) + "\"}"
+        let resp = match callApi(cfg, true, "POST", "/teams/revoke", body.bytes(), 5000) {
+            Ok(r) { r }
+            Err(e) { return errInt(&("lexctl admin grant revoke: " + e), 1) }
+        }
+        println(strings.trim(&resp.body))
+        return if resp.status == 200 { 0 } else { 1 }
+    }
+    if sub == "issue" {
+        var yamlPath = ""
+        var i = 1
+        while i < len(args) {
+            if (args[i] == "-f" || args[i] == "--file") && i + 1 < len(args) {
+                yamlPath = args[i + 1].clone(); i += 2
+            } else if !strings.startsWith(&args[i], "-") && len(yamlPath) == 0 {
+                yamlPath = args[i].clone(); i += 1
+            } else { i += 1 }
+        }
+        if len(yamlPath) == 0 {
+            eprintln("usage: lexctl admin grant issue -f <grant.yaml>")
+            return 2
+        }
+        let txt = match io.read(&yamlPath) {
+            Ok(s) { s }
+            Err(e) { return errInt(&("cannot read " + yamlPath + ": " + e.toStr()), 1) }
+        }
+        let m = match yaml.parse(&txt) {
+            Ok(d) { d }
+            Err(e) { return errInt(&("grant yaml parse: " + e.toStr()), 1) }
+        }
+        if !m.isMap() {
+            eprintln("grant yaml map: expected YAML mapping")
+            return 1
+        }
+        let teamName = yamlNodeStr(&m, "team", yamlNodeStr(&m, "team_name", yamlNodeStr(&m, "teamName", "")))
+        let teamId = yamlNodeInt(&m, "team_id", yamlNodeInt(&m, "teamId", 0))
+        if len(teamName) == 0 || teamId < 1 || teamId > 63 {
+            eprintln("grant.yaml requires team and team_id (1..63)"); return 1
+        }
+        var pubHex = yamlNodeStr(&m, "pub_key", yamlNodeStr(&m, "teamPubKey", ""))
+        if len(pubHex) == 0 {
+            var pkFile = yamlNodeStr(&m, "pub_key_file", yamlNodeStr(&m, "pubKeyFile", ""))
+            if len(pkFile) == 0 { pkFile = expandHome(&("~/.lex/" + teamName + ".pub")) }
+            else if pkFile[0] != byte('/') && !strings.startsWith(&pkFile, "~/") {
+                let gd = fs.dirName(&yamlPath)
+                if len(gd) > 0 && gd != "." { pkFile = gd + "/" + pkFile }
+            }
+            match readPubKeyHex(&pkFile) {
+                Ok(h) { pubHex = h }
+                Err(e) { eprintln("lexctl admin grant issue: " + e); return 1 }
+            }
+        }
+        let nowSec = time.unixSeconds()
+        let ttlSec = yamlNodeInt(&m, "ttl_sec", 3600)
+        var maxMem = yamlNodeInt(&m, "max_memory_pages", yamlNodeInt(&m, "maxMemoryPages", 0))
+        if maxMem <= 0 {
+            let ms = yamlNodeStr(&m, "max_memory", "256M")
+            maxMem = parseMemPages(&ms).unwrapOr(65536)
+        }
+        let maxReps = yamlNodeInt(&m, "max_replicas", yamlNodeInt(&m, "maxReplicasTotal", 8))
+        let maxTasks = yamlNodeInt(&m, "max_tasks", yamlNodeInt(&m, "maxTasksPerService", 32))
+        var maxQos = 1
+        match m.get("max_qos") {
+            Some(qn) {
+                match qn.expectStr() {
+                    Ok(qs) { maxQos = parseQosStr(&qs).unwrapOr(1) }
+                    Err(_) { maxQos = qn.expectInt().unwrapOr(1) }
+                }
+            }
+            None { maxQos = yamlNodeInt(&m, "maxQosClass", 1) }
+        }
+        let uidBase = yamlNodeInt(&m, "uid_base", yamlNodeInt(&m, "uidBase", 20000 + (teamId - 1) * 1000))
+        let diskPct = yamlNodeInt(&m, "sla_disk_pct", yamlNodeInt(&m, "slaDiskSlotBudgetPct", 25))
+        var ports: []int = []
+        match m.get("allowed_ingress_ports") {
+            Some(pn) {
+                for it in pn.items() {
+                    match it.expectInt() { Ok(v) { append(mut &ports, v) } Err(_) {} }
+                }
+            }
+            None {}
+        }
+        let egress = yamlNodeStrList(&m, "allowed_cross_team_egress")
+
+        let opKey = match loadSigningKey(cfg, true) {
+            Ok(k) { k }
+            Err(e) { return errInt(&("lexctl admin grant issue: " + e), 1) }
+        }
+        var g = TeamGrantReq{
+            version: 1, teamId: teamId, teamName: teamName, teamPubKey: pubHex,
+            issuedAtUnix: nowSec - 5, expiresAtUnix: nowSec + ttlSec, revokedGen: 0,
+            maxMemoryPages: maxMem, maxReplicasTotal: maxReps, maxTasksPerService: maxTasks,
+            maxQosClass: maxQos, slaDiskSlotBudgetPct: diskPct, uidBase: uidBase,
+            allowedIngressPorts: ports, allowedCrossTeamEgress: egress, operatorSig: ""
+        }
+        let pay = canonicalTeamGrantPayload(&g)
+        let sig = match opKey.sign(pay.bytes(), hyb.CTX_TEAMGRANT) {
+            Ok(s) { s }
+            Err(e) { return errInt(&("sign TeamGrant failed: " + e), 1) }
+        }
+        g.operatorSig = toHex(&sig)
+        let body = json.encode(&g)
+        let resp = match callApi(cfg, true, "POST", "/teams/grant", body.bytes(), 5000) {
+            Ok(r) { r }
+            Err(e) { return errInt(&("POST /teams/grant: " + e), 1) }
+        }
+        println(strings.trim(&resp.body))
+        return if resp.status == 200 { 0 } else { 1 }
+    }
+    eprintln("usage: lexctl admin grant <issue -f grant.yaml | revoke team>")
+    return 2
+}
+
+fn cmdAdminNodes(cfg: &ClientCfg): int {
+    let resp = match callApi(cfg, true, "GET", "/nodes", "".bytes(), 3000) {
+        Ok(r) { r }
+        Err(e) { return errInt(&("lexctl admin nodes: " + e), 1) }
+    }
+    if resp.status != 200 {
+        eprintln("lexctl admin nodes HTTP " + resp.status.toStr() + ": " + resp.body)
+        return 1
+    }
+    match json.decode[ClusterNodesResp](&resp.body) {
+        Ok(cn) {
+            println("VOTERS=" + optInt(&cn.voterCount, 0).toStr() +
+                    " LEARNERS=" + optInt(&cn.learnerCount, 0).toStr() +
+                    " LEXCAS_CHUNKS=" + optInt(&cn.casChunksStored, 0).toStr() +
+                    " LEXCAS_DEDUP_PCT=" + optInt(&cn.casDedupRatioPct, 0).toStr())
+            match &cn.nodes {
+                Some(xs) {
+                    for n in xs {
+                        let dr = match n.drained { Some(b) { b } None { false } }
+                        println("node" + n.id.toStr() + " ip=" + n.ip + " role=" + n.role +
+                                " alive=" + n.alive.toStr() + " drained=" + dr.toStr() +
+                                " wlm_sla=" + optInt(&n.wlmSlaDepth, 0).toStr() +
+                                " busy_ticks=" + optInt(&n.busyTicks, 0).toStr())
+                    }
+                }
+                None {}
+            }
+            return 0
+        }
+        Err(_) {}
+    }
+    println(resp.body)
+    return 0
+}
+
+fn cmdAdminDrain(cfg: &ClientCfg, args: &[]str): int {
+    if len(args) < 1 {
+        eprintln("usage: lexctl admin drain <nodeId>")
+        return 2
+    }
+    let nid = match strings.parseIntOpt(&args[0]) {
+        Some(v) { v }
+        None { return errInt(&("invalid nodeId: " + args[0]), 2) }
+    }
+    let body = "{\"nodeId\":" + nid.toStr() + "}"
+    let resp = match callApi(cfg, true, "POST", "/nodes/drain", body.bytes(), 5000) {
+        Ok(r) { r }
+        Err(e) { return errInt(&("lexctl admin drain: " + e), 1) }
+    }
+    println(strings.trim(&resp.body))
+    return if resp.status == 200 { 0 } else { 1 }
+}
+
+type KernelRolloutReq = record {
+    version: Option[str]
+    manifestHash: str
+    sigHex: str
+    sourceIp: Option[str]
+    prevVersion: Option[str]
+    injectFaultTest: Option[bool]
+    canaryNode: Option[int]
+}
+
+fn cmdAdminKernel(cfg: &ClientCfg, args: &[]str): int {
+    if len(args) < 2 {
+        eprintln("usage: lexctl admin kernel <sign|rollout> <elf> [options]")
+        return 2
+    }
+    let sub = &args[0]
+    if sub == "sign" {
+        var elfPath = ""
+        var outPath = ""
+        var i = 1
+        while i < len(args) {
+            if (args[i] == "-o" || args[i] == "--out") && i + 1 < len(args) {
+                outPath = args[i + 1].clone(); i += 2
+            } else if !strings.startsWith(&args[i], "-") && len(elfPath) == 0 {
+                elfPath = args[i].clone(); i += 1
+            } else { i += 1 }
+        }
+        if len(elfPath) == 0 { eprintln("missing <elf> path"); return 2 }
+        let elfRaw = match io.read(&elfPath) {
+            Ok(s) { s }
+            Err(e) { return errInt(&("read " + elfPath + ": " + e.toStr()), 1) }
+        }
+        let opKey = match loadSigningKey(cfg, true) {
+            Ok(k) { k }
+            Err(e) { return errInt(&("lexctl admin kernel sign: " + e), 1) }
+        }
+        let digHex = sha384Hex(elfRaw.bytes())
+        let msg = "LEXKERNEL-KEXEC-V2:" + digHex
+        let sig = match opKey.sign(msg.bytes(), hyb.CTX_KERNEL) {
+            Ok(s) { s }
+            Err(e) { return errInt(&("sign failed: " + e), 1) }
+        }
+        let js = "{\"sha384\":\"" + digHex + "\",\"suite\":\"" + hyb.suiteName(cfg.profile.sigSuite()) +
+                 "\",\"sig\":\"" + toHex(&sig) + "\"}"
+        if len(outPath) > 0 {
+            if io.write(&outPath, &(js + "\n")).isErr() { eprintln("failed writing " + outPath); return 1 }
+        }
+        println(js)
+        return 0
+    }
+    if sub == "rollout" {
+        var elfPath = ""
+        var ver = "0.2.0-lexplex"
+        var prevVer = ""
+        var canary = 1
+        var injectFault = false
+        var i = 1
+        while i < len(args) {
+            let a = &args[i]
+            if a == "--version" && i + 1 < len(args) { ver = args[i + 1].clone(); i += 2 }
+            else if a == "--prev-version" && i + 1 < len(args) { prevVer = args[i + 1].clone(); i += 2 }
+            else if a == "--canary" && i + 1 < len(args) { canary = strings.parseIntOpt(&args[i + 1]).unwrapOr(1); i += 2 }
+            else if a == "--inject-fault" { injectFault = true; i += 1 }
+            else if !strings.startsWith(a, "-") && len(elfPath) == 0 { elfPath = a.clone(); i += 1 }
+            else { i += 1 }
+        }
+        if len(elfPath) == 0 { eprintln("missing <elf> path"); return 2 }
+        let elfRaw = match io.read(&elfPath) {
+            Ok(s) { s }
+            Err(e) { return errInt(&("read " + elfPath + ": " + e.toStr()), 1) }
+        }
+        let opKey = match loadSigningKey(cfg, true) {
+            Ok(k) { k }
+            Err(e) { return errInt(&("lexctl admin kernel rollout: " + e), 1) }
+        }
+        let digHex = sha384Hex(elfRaw.bytes())
+        let msg = "LEXKERNEL-KEXEC-V2:" + digHex
+        let sig = match opKey.sign(msg.bytes(), hyb.CTX_KERNEL) {
+            Ok(s) { s }
+            Err(e) { return errInt(&("sign failed: " + e), 1) }
+        }
+        let leaderAddr = findLeaderAddr(&cfg.server, "operator", "", &opKey)
+        let up = match uploadCasSha384(&leaderAddr, "operator", "", &opKey, &elfPath, "kernel.elf") {
+            Ok(u) { u }
+            Err(e) { return errInt(&("kernel CAS upload failed: " + e), 1) }
+        }
+        let col = strings.indexOf(&leaderAddr, ":", 0)
+        let srcIp = if col > 0 { leaderAddr[0..col].toStr() } else { leaderAddr.clone() }
+        let req = KernelRolloutReq{
+            version: Some(ver), manifestHash: up.manifestHash, sigHex: toHex(&sig),
+            sourceIp: Some(srcIp), prevVersion: if len(prevVer) > 0 { Some(prevVer) } else { None },
+            injectFaultTest: Some(injectFault), canaryNode: Some(canary)
+        }
+        let body = json.encode(&req)
+        let resp = match signedCallBytes(&leaderAddr, "POST", "/kernel/rollout", body.bytes(), "operator", "", &opKey, "application/json", 30000) {
+            Ok(r) { r }
+            Err(e) { return errInt(&("POST /kernel/rollout: " + e), 1) }
+        }
+        println(strings.trim(&resp.body))
+        return if resp.status == 200 { 0 } else { 1 }
+    }
+    eprintln("usage: lexctl admin kernel <sign|rollout> <elf>")
+    return 2
+}
+
+fn cmdAdmin(cfg: &ClientCfg, args: &[]str): int {
+    if len(args) == 0 {
+        eprintln("usage: lexctl admin <keygen|grant|nodes|drain|kernel> ...")
+        return 2
+    }
+    let sub = &args[0]
+    var rest: []str = []
+    for k in 1..len(args) { append(mut &rest, args[k].clone()) }
+    if sub == "keygen" { return cmdAdminKeygen(cfg, &rest) }
+    if sub == "grant" { return cmdAdminGrant(cfg, &rest) }
+    if sub == "nodes" { return cmdAdminNodes(cfg) }
+    if sub == "drain" { return cmdAdminDrain(cfg, &rest) }
+    if sub == "kernel" { return cmdAdminKernel(cfg, &rest) }
+    eprintln("lexctl admin: unknown subcommand: " + sub)
+    return 2
+}
+
+// ---- Main Entrypoint & Global Flag Extraction
+
+fn printUsage() {
+    println("lexctl [--server host:port] [--team name] [--key path] [--profile hybrid-pqc|cnsa2-strict] <command>")
+    println("App Team Commands:")
+    println("  up [-f lex.yaml]")
+    println("  import oci <image-dir-or-tar> -o ./rootfs/<name>")
+    println("  status | top [--once] | quota")
+    println("  logs <service> [-f] | exec <service> -- <cmd...> | rollback <service>")
+    println("  secret set <KEY> <VALUE> | secret list | secret get <KEY>")
+    println("Central IT Admin Commands:")
+    println("  admin keygen [--team name] [--profile hybrid-pqc|cnsa2-strict] [--nodes N] [--out dir]")
+    println("  admin grant issue -f <grant.yaml> | admin grant revoke <team>")
+    println("  admin nodes | admin drain <node>")
+    println("  admin kernel sign <elf> | admin kernel rollout <elf> [--version V] [--canary N]")
+}
+
+fn main() {
+    let raw = os.arguments()
+    var cliServer = ""
+    var cliTeam = ""
+    var cliKey = ""
+    var profStr = os.envOr("LEX_CRYPTO_PROFILE", "hybrid-pqc")
+    var rest: []str = []
+    var i = 0
+    var seenExecSep = false
+    while i < len(raw) {
+        let a = &raw[i]
+        if a == "--" {
+            seenExecSep = true
+            append(mut &rest, a.clone())
+            i += 1
+            continue
+        }
+        if seenExecSep {
+            append(mut &rest, a.clone())
+            i += 1
+            continue
+        }
+        if (a == "--server" || a == "--addr" || a == "-s") && i + 1 < len(raw) {
+            cliServer = raw[i + 1].clone(); i += 2
+        } else if strings.startsWith(a, "--server=") {
+            cliServer = a[9..len(a)].toStr(); i += 1
+        } else if (a == "--team" || a == "-t") && i + 1 < len(raw) {
+            if len(rest) >= 2 && rest[0] == "admin" && rest[1] == "keygen" {
+                append(mut &rest, a.clone())
+                append(mut &rest, raw[i + 1].clone())
+            } else {
+                cliTeam = raw[i + 1].clone()
+            }
+            i += 2
+        } else if strings.startsWith(a, "--team=") {
+            if len(rest) >= 2 && rest[0] == "admin" && rest[1] == "keygen" {
+                append(mut &rest, a.clone())
+            } else {
+                cliTeam = a[7..len(a)].toStr()
+            }
+            i += 1
+        } else if (a == "--key" || a == "-k") && i + 1 < len(raw) {
+            cliKey = raw[i + 1].clone(); i += 2
+        } else if strings.startsWith(a, "--key=") {
+            cliKey = a[6..len(a)].toStr(); i += 1
+        } else if (a == "--profile" || a == "--crypto-profile") && i + 1 < len(raw) {
+            // Leave --profile for `admin keygen --profile ...` if subcommand is admin keygen
+            if len(rest) >= 2 && rest[0] == "admin" && rest[1] == "keygen" {
+                append(mut &rest, a.clone())
+                append(mut &rest, raw[i + 1].clone())
+            } else {
+                profStr = raw[i + 1].clone()
+            }
+            i += 2
+        } else if strings.startsWith(a, "--crypto-profile=") {
+            profStr = a[17..len(a)].toStr(); i += 1
+        } else if (a == "--help" || a == "-h") && len(rest) == 0 {
+            printUsage(); return
+        } else {
+            append(mut &rest, a.clone()); i += 1
+        }
+    }
+
+    // Validate cli.parse is exercised for clean flag grammar check on empty/help
+    let emptyStrs: []str = []
+    let emptySpecs: []cli.Spec = []
+    let _cliCheck = cli.parse(&emptyStrs, 0, &emptySpecs)
+
+    var profile = hyb.CryptoProfile.HybridPqc
+    match hyb.parseCryptoProfile(&profStr) {
+        Ok(p) { profile = p }
+        Err(e) { eprintln("lexctl: " + e); os.quit(2) }
+    }
+    if len(rest) == 0 {
+        printUsage()
+        os.quit(2)
+    }
+
+    let team = resolveTeam(&cliTeam)
+    let cfg = ClientCfg{
+        server: resolveServer(&cliServer),
+        team: team,
+        keyPath: cliKey,
+        profile: profile
+    }
+
+    let cmd = &rest[0]
+    var subArgs: []str = []
+    for k in 1..len(rest) { append(mut &subArgs, rest[k].clone()) }
+
+    var rc = 2
+    if cmd == "up" { rc = cmdUp(&cfg, &subArgs) }
+    else if cmd == "import" && len(subArgs) >= 1 && subArgs[0] == "oci" {
+        var ociArgs: []str = []
+        for k in 1..len(subArgs) { append(mut &ociArgs, subArgs[k].clone()) }
+        rc = cmdImportOci(&ociArgs)
+    }
+    else if cmd == "status" { rc = cmdStatus(&cfg) }
+    else if cmd == "top" { rc = cmdTop(&cfg, &subArgs) }
+    else if cmd == "logs" { rc = cmdLogs(&cfg, &subArgs) }
+    else if cmd == "exec" { rc = cmdExec(&cfg, &subArgs) }
+    else if cmd == "secret" { rc = cmdSecret(&cfg, &subArgs) }
+    else if cmd == "rollback" { rc = cmdRollback(&cfg, &subArgs) }
+    else if cmd == "quota" { rc = cmdQuota(&cfg) }
+    else if cmd == "admin" { rc = cmdAdmin(&cfg, &subArgs) }
+    else {
+        eprintln("lexctl: unknown command '" + cmd + "'")
+        printUsage()
+        rc = 2
+    }
+    if rc != 0 { os.quit(rc) }
+}

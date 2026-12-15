@@ -90,7 +90,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 **The problem today:** Cluster databases like `etcd` and Kubernetes agents consume over a gigabyte of RAM per machine and constantly write "I'm still alive" heartbeats to your solid-state drives — wearing out hardware and taking full seconds to elect a new leader when a node drops.
 
-**How LexPlex solves it:** LexPlex separates **permanent cluster settings** from **live health metrics**. Only real changes — like deploying an app or adding a server — are written to disk. Live CPU load and disk headroom are broadcast purely in memory every 10 milliseconds (**zero idle disk writes**). If the lead server fails, remaining servers elect a new leader in **7 to 8 milliseconds**, clusters grow or shrink online from 3 to 16 servers without downtime, and every administrative request is cryptographically signed so tenant apps can never reach cluster management ports.
+**How LexPlex solves it:** LexPlex separates **permanent cluster settings** from **live health metrics**. Only real changes — like deploying an app or adding a server — are written to disk. Live CPU load and disk headroom are broadcast purely in memory every 10 milliseconds (**zero idle disk writes**, authenticated with rotating `HMAC-SHA-384` tags). If the lead server fails, remaining servers elect a new leader in **7 to 8 milliseconds**, clusters grow or shrink online from 3 to 16 servers without downtime, and **mandatory post-quantum cryptography** (`Ed25519 + ML-DSA-87` signatures, `X25519 + ML-KEM-1024` + `AES-256-GCM` server-to-server transport, plus a one-switch `cnsa2-strict` CNSA 2.0 mode) protects every node, kernel rollout, and API call.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-raft-compare-dark.svg">
@@ -102,19 +102,32 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 ---
 
-## 6. Contained blast radius: scale safely with independent 3-to-16-server cells
+## 6. Contained blast radius: scale safely with independent 3-to-16-server clusters
 
 **The problem today:** Many organizations put hundreds of machines into one giant cluster because creating and managing clusters is painful. When that single shared control plane hits a bug or receives a bad configuration push, the entire fleet fails together.
 
-**How LexPlex solves it:** LexPlex groups servers into **independent cells of 3 to 16 servers**. Modern hardware is remarkably dense — 16 two-socket servers pack **2,000 to 4,000+ CPU cores and tens of terabytes of RAM**, and because [LexKernel](LEXKERNEL.md) runs safely at high CPU utilization, one 16-server cell handles workloads that often take twice as many Linux machines. When you outgrow 16 servers, you run **multiple independent LexPlex cells** side by side behind a standard load balancer: because cells share zero management state, a problem in Cell A can never touch Cell B.
+**How LexPlex solves it:** LexPlex groups servers into **independent clusters of 3 to 16 servers**. Modern hardware is remarkably dense — 16 two-socket servers pack **2,000 to 4,000+ CPU cores and tens of terabytes of RAM**, and because [LexKernel](LEXKERNEL.md) runs safely at high CPU utilization, one 16-server cluster handles workloads that often take twice as many Linux machines. When you outgrow 16 servers, you run **multiple independent LexPlex clusters** side by side behind a standard load balancer: because clusters share zero management state, a problem in Cluster A can never touch Cluster B.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-clusters-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-clusters-light.svg">
-  <img alt="Contrasting a 500-server monolithic Kubernetes cluster with shared fate against independent 3-to-16-server LexPlex cells behind a standard load balancer" src="lexell/docs/charts/lexkernel-plex-clusters-light.svg">
+  <img alt="Contrasting a 500-server monolithic Kubernetes cluster with shared fate against independent 3-to-16-server LexPlex clusters behind a standard load balancer" src="lexell/docs/charts/lexkernel-plex-clusters-light.svg">
 </picture>
 
-→ *How it works under the hood:* **[Blast-Radius Cell Sizing & Horizontal Multi-Cell Scaling](lexell/docs/lexplex/blast-radius-cells.md)**
+→ *How it works under the hood:* **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-cells.md)**
+
+---
+
+## 7. Multi-team autonomy & `lexctl` — without sidecars or `iptables`
+
+**The problem today:** Letting multiple product teams (`payments`, `checkout`, `risk`) share a cluster safely usually requires bolting on RBAC controllers, OIDC proxies, `iptables` NetworkPolicies, Vault sidecars, and separate CLI pipelines — and a misconfigured firewall rule can still expose an internal database.
+
+**How LexPlex solves it:** Central IT signs a quantum-safe **`TeamGrant`** giving each team its own memory cap, replica limit, QoS ceiling, and allowed cross-team connections. Teams deploy autonomously with **`lexctl up`** and a simple `lex.yaml` file (or import OCI tarballs with `lexctl import oci`):
+- **Fail-closed kernel isolation:** Every team service gets scoped DNS (`ledger-db.payments.lex`, `authorizer.payments.lex`) and Ring-0 O(1) bitmask checks. Unless both teams explicitly allow the connection, cross-team traffic fails immediately in the kernel with `-EACCES` — with **zero sidecars and zero firewall rules**.
+- **Shared RAM, private secrets:** Teams still share read-only runtime libraries in RAM (`444 KB` incremental RAM per extra container across teams) while per-team secrets stay AES-256-GCM encrypted in Raft and mounted read-only (`0400`) exclusively into the owning team's containers.
+- **Native developer SDK & CLI:** `lexctl` provides `up`, `status`, `top`, `logs`, `exec`, `secret`, `rollback`, `quota`, and `admin` workflows, while `import "lexkernel"` and `lexrun` expose WLM enclaves, verified chained I/O, and zero-copy grants with automatic POSIX fallback on developer laptops.
+
+→ *Full specification:* **[Hybrid Post-Quantum Security, Multi-Team Enclaves & `lexctl` DX](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)**
 
 ---
 
@@ -130,6 +143,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 | **Control-plane memory per server** | ~1.2 – 1.5 GB before running any apps | **Under 1 MB (`652 KB`)** |
 | **Idle background SSD wear** | Continuous heartbeat writes to disk | **Zero idle disk writes** |
 | **Monitoring & security audit logs** | Extra exporter & log-shipping agents | **Built-in Prometheus `/metrics` & Syslog** (`0` extra agents) |
+| **Multi-team isolation & PQC** | RBAC + `iptables` + Vault + classical TLS | **Fail-closed Ring-0 VIP ACLs & mandatory `ML-DSA-87` + `ML-KEM-1024`** |
 | **Existing Linux applications** | Native | **Unmodified Linux binaries** (Go, PostgreSQL, Node.js, Python) |
 
 ---
@@ -139,7 +153,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 Every commit automatically tests LexPlex across **1,000 simulated crash and network-split runs** plus **live multi-server virtual machines**:
 
 ```bash
-# Run all 9 live multi-server LexPlex cluster tests + 1,000-run fault simulation
+# Run all 12 live multi-server LexPlex cluster tests + 1,000-run fault simulation (Gates 47–52, 56–57, 59, 61–62)
 python3 lexell/kernel-poc/tests/test_lexplex_3node.py
 
 # Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-core routing tests
@@ -160,5 +174,6 @@ For systems and infrastructure engineers who want wire layouts, consensus invari
 3. **[Deduplicated Linux Containers, Memory Sharing & Multi-Tenant Isolation (`LexCAS`)](lexell/docs/lexplex/containers-and-lexcas.md)**
 4. **[Built-In DNS, Zero-Overlay Routing & Cross-Server Priority (`LexWire`)](lexell/docs/lexplex/networking-and-lexwire.md)**
 5. **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Zero-Trust Security](lexell/docs/lexplex/control-plane-and-security.md)**
-6. **[Blast-Radius Cell Sizing & Horizontal Multi-Cell Scaling](lexell/docs/lexplex/blast-radius-cells.md)**
-7. **[LexKernel Overview](LEXKERNEL.md)** & **[Full Verification Matrix (Gates 0–60)](lexell/docs/lexkernel/verification-and-gates.md)**
+6. **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-cells.md)**
+7. **[Hybrid Post-Quantum Security, Multi-Team Enclaves & `lexctl` DX](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)**
+8. **[LexKernel Overview](LEXKERNEL.md)** & **[Full Verification Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)**

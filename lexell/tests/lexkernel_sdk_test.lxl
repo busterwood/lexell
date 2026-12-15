@@ -1,0 +1,122 @@
+// lexkernel_sdk_test.lxl -- Unit & leak-check tests for lexell/lib/lexkernel.lxl
+
+import "lexkernel" as lk
+import "fs"
+import "io"
+import "os"
+import "ffi"
+
+extern "c" fn cOpen(path: &[byte], flags: i32, mode: i32): i32 as "open"
+extern "c" fn cRead(fd: i32, buf: mut &[byte], n: int): int as "read"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cPipe(fds: mut &[i32]): i32 as "pipe"
+
+fn cStr(s: &str): []byte {
+    var out: []byte = withCapacity(len(s) + 1)
+    for b in s.bytes() { append(mut &out, b) }
+    append(mut &out, byte(0))
+    return out
+}
+
+fn check(cond: bool, msg: &str) {
+    if !cond {
+        eprintln("FAIL: " + msg)
+        os.quit(1)
+    }
+}
+
+fn main() {
+    let onKernel = lk.isLexellKernel()
+    println("lexkernel.isLexellKernel=" + onKernel.toStr())
+
+    // 1. Castagnoli CRC32C standard test vector: crc32c("123456789") == 0xE3069283
+    let tv = "123456789"
+    let tvCrc = lk.crc32c(tv.bytes())
+    check(tvCrc == u32(0xe3069283), "crc32c vector mismatch: got " + int(tvCrc).toStr())
+
+    // 2. setEnclave & dropCaps (on POSIX fallback both return Ok; on kernel Interactive/BatchBg return Ok)
+    check(lk.setEnclave(lk.QoS.Interactive, u32(5000)).isOk(), "setEnclave(Interactive) failed")
+    check(lk.setEnclave(lk.QoS.BatchBg, u32(0)).isOk(), "setEnclave(BatchBg) failed")
+    if !onKernel {
+        check(lk.setEnclave(lk.QoS.CriticalSys, u32(100)).isOk(), "POSIX fallback CriticalSys failed")
+        check(lk.dropCaps(u64(0)).isOk(), "POSIX fallback dropCaps(0) failed")
+    }
+
+    // 3. Ring.open + readVerifiedBlock + sendVerifiedFilePage + close
+    let tmpDir = os.tempDir()
+    let tmpFile = tmpDir + "/lexkernel_sdk_test_" + os.pid().toStr() + ".bin"
+    var block = array(8192, byte(0))
+    for i in 0..4096 {
+        block[i] = byte((i * 7 + 3) & 0xff)
+        block[4096 + i] = byte((i * 13 + 9) & 0xff)
+    }
+    let crc0 = lk.crc32c(&block[0..4096])
+    let crc1 = lk.crc32c(&block[4096..8192])
+    check(io.write(&tmpFile, &strFromBytes(&block)).isOk(), "write temp block file failed")
+
+    let rfd = int(cOpen(&cStr(&tmpFile), i32(0), i32(0)))
+    check(rfd >= 0, "open temp block file failed")
+
+    var ring = lk.Ring.open(u32(0)).expect("Ring.open")
+    let p0 = ring.readVerifiedBlock(rfd, u64(0), crc0, u16(0)).expect("readVerifiedBlock 0")
+    check(len(p0) == 4096 && p0[0] == block[0] && p0[4095] == block[4095], "block 0 contents mismatch")
+
+    let p1 = ring.readVerifiedBlock(rfd, u64(1), crc1, u16(1)).expect("readVerifiedBlock 1")
+    check(len(p1) == 4096 && p1[0] == block[4096] && p1[4095] == block[8191], "block 1 contents mismatch")
+
+    // Corrupted CRC must fail with EBADMSG (74)
+    let badRes = ring.readVerifiedBlock(rfd, u64(0), crc0 ^ u32(1), u16(0))
+    check(badRes.isErr(), "expected Err on CRC mismatch")
+    check(badRes.unwrapErr() == 74, "expected EBADMSG on CRC mismatch")
+
+    // Out-of-bounds slot must fail with EINVAL (22)
+    let badSlot = ring.readVerifiedBlock(rfd, u64(0), crc0, u16(512))
+    check(badSlot.isErr(), "expected Err on bad bufSlot")
+    check(badSlot.unwrapErr() == 22, "expected EINVAL on bad bufSlot")
+
+    // sendVerifiedFilePage over pipe fd
+    var pfd = array(2, i32(-1))
+    check(cPipe(mut &pfd) == i32(0), "pipe failed")
+    check(ring.sendVerifiedFilePage(rfd, u64(1), crc1, int(pfd[1])).isOk(), "sendVerifiedFilePage failed")
+    var recvBuf = array(4096, byte(0))
+    var got = 0
+    let _clW = cClose(pfd[1])
+    while got < 4096 {
+        let nr = cRead(pfd[0], mut &recvBuf[got..4096], 4096 - got)
+        check(nr > 0, "pipe read failed")
+        got += nr
+    }
+    check(got == 4096 && recvBuf[0] == block[4096] && recvBuf[4095] == block[8191], "sendVerifiedFilePage pipe mismatch")
+    let nr = lk.openRing(u32(0)) // also verify openRing alias
+    check(nr.isOk(), "openRing(0) failed")
+    var nrVal = nr.unwrap()
+    nrVal.close()
+    let _clR = cClose(pfd[0])
+    let _clF = cClose(i32(rfd))
+    ring.close()
+    let _rm = fs.remove(&tmpFile)
+
+    // 4. Grant.shareReadOnly & shareReadOnly
+    let pageBuf = array(8192, byte(0x5a))
+    let g1 = lk.shareReadOnly(os.pid() + 1, &pageBuf).expect("shareReadOnly")
+    let g2 = lk.Grant.shareReadOnly(os.pid() + 1, &pageBuf).expect("Grant.shareReadOnly")
+    check(g1 == lk.USER_GRANT_RX_VADDR && g2 == lk.USER_GRANT_RX_VADDR, "shareReadOnly addr mismatch")
+    let unaligned = array(100, byte(1))
+    check(lk.shareReadOnly(os.pid() + 1, &unaligned).isErr(), "unaligned shareReadOnly must fail")
+
+    // 5. LexLinkChan + connectLexLink
+    var ch = lk.connectLexLink(u32(7)).expect("connectLexLink")
+    let payload = (u64(0xdeadbeef) << 32) | u64(0xcafe1234)
+    let resp = ch.call(payload).expect("LexLinkChan.call")
+    let expectedResp = (payload ^ u64(7)) +% u64(1)
+    check(resp == expectedResp, "LexLinkChan.call response mismatch")
+    ch.close()
+    check(ch.send(u64(1)).isErr(), "closed LexLinkChan.send must fail")
+
+    var ch2 = lk.LexLinkChan.connect(u32(9)).expect("LexLinkChan.connect")
+    check(ch2.send(u64(42)).isOk(), "LexLinkChan.send")
+    check(ch2.recv().isOk(), "LexLinkChan.recv")
+    ch2.close()
+
+    println("LEXKERNEL_SDK_TEST_PASS")
+}

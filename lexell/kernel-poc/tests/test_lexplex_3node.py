@@ -3919,6 +3919,1006 @@ int main(int argc, char **argv) {
     )
 
 
+def _find_host_node_bin() -> tuple[Path, str]:
+    node_path: Path | None = None
+    mise_bin = shutil.which("mise") or str(Path.home() / ".local" / "bin" / "mise")
+    if mise_bin and Path(mise_bin).exists():
+        res = subprocess.run([mise_bin, "which", "node"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            cand = Path(res.stdout.strip()).resolve()
+            if cand.exists():
+                node_path = cand
+    if node_path is None:
+        wn = shutil.which("node")
+        if wn and Path(wn).resolve().exists():
+            node_path = Path(wn).resolve()
+    if node_path is None:
+        raise RuntimeError("Could not locate host Node.js binary")
+    ver = e2e.run_checked([str(node_path), "--version"]).stdout.strip()
+    if not ver.startswith("v26."):
+        raise RuntimeError(f"Expected Node.js v26.x, found {ver!r}")
+    return node_path, ver
+
+
+def test_gate62b_lexctl_polyglot_teams(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 62b] Live 3-VM LexPlex Polyglot Teams via lexctl + lexrun (PostgreSQL 18.7 + Go 1.27 + Node.js 26.14 + SHARE_RO)...")
+    g62b_dir = tmpdir / "gate62b_lexplex"
+    bins_dir = g62b_dir / "bins"
+    bins_dir.mkdir(parents=True, exist_ok=True)
+    lexplex_bin, probe_bin = compile_lexplex_bins(bins_dir)
+
+    lexctl_bin = e2e._compile_cached_lxl_bin(
+        e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl",
+        "lexctl",
+        bins_dir / "lexctl",
+        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl", e2e.LXLC],
+    )
+    lexrun_bin = e2e._compile_cached_lxl_bin(
+        e2e.REPO_ROOT / "lexell" / "cmd" / "lexrun.lxl",
+        "lexrun",
+        bins_dir / "lexrun",
+        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexrun.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "lexkernel.lxl", e2e.LXLC],
+    )
+    bb_bin = e2e._compile_cached_lxl_bin(
+        e2e.REPO_ROOT / "lexell" / "busybox" / "busybox.lxl",
+        "lexell_busybox",
+        bins_dir / "lexell_busybox",
+        [e2e.REPO_ROOT / "lexell" / "busybox" / "busybox.lxl", e2e.LXLC],
+    )
+
+    init_elf = g62b_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
+        "-o", str(init_elf),
+    ])
+
+    go_bin = os.environ.get("GO") or "/usr/bin/go"
+    pg_bins = [Path("/usr/bin/initdb"), Path("/usr/bin/postgres"), Path("/usr/bin/psql")]
+    for b in pg_bins + [Path(go_bin)]:
+        if not b.exists():
+            raise RuntimeError(f"Missing required host toolchain/binary: {b}")
+    node_bin, node_ver = _find_host_node_bin()
+
+    # Build app artifacts
+    apps_dir = g62b_dir / "apps"
+
+    # 1) PostgreSQL 18.7 rootfs (payments/ledger-db on Node 1)
+    pg_rootfs = apps_dir / "ledger_db"
+    (pg_rootfs / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+    (pg_rootfs / "usr" / "lib").mkdir(parents=True, exist_ok=True)
+    (pg_rootfs / "usr" / "share").mkdir(parents=True, exist_ok=True)
+    (pg_rootfs / "lib64").mkdir(parents=True, exist_ok=True)
+    (pg_rootfs / "bin").mkdir(parents=True, exist_ok=True)
+    (pg_rootfs / "etc").mkdir(parents=True, exist_ok=True)
+    for b in pg_bins:
+        dst = pg_rootfs / "usr" / "bin" / b.name
+        shutil.copy2(b, dst)
+        os.chmod(dst, 0o755)
+    shutil.copy2(bb_bin, pg_rootfs / "bin" / "sh")
+    os.chmod(pg_rootfs / "bin" / "sh", 0o755)
+    shutil.copytree(Path("/usr/share/postgresql"), pg_rootfs / "usr" / "share" / "postgresql", symlinks=False)
+    pg_lib_dir = pg_rootfs / "usr" / "lib" / "postgresql"
+    pg_lib_dir.mkdir(parents=True, exist_ok=True)
+    for so_path in Path("/usr/lib/postgresql").glob("*.so"):
+        shutil.copy2(so_path, pg_lib_dir / so_path.name)
+        os.chmod(pg_lib_dir / so_path.name, 0o755)
+    pg_libs = e2e.collect_host_ldd_libs(pg_bins + [bb_bin])
+    for arcname, real_path in sorted(pg_libs.items()):
+        dst = pg_rootfs / ("usr/lib/ld-linux-x86-64.so.2" if arcname.endswith("ld-linux-x86-64.so.2") else arcname)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_path, dst)
+        os.chmod(dst, 0o755)
+        if not arcname.startswith("usr/") and not (pg_rootfs / "usr" / "lib" / real_path.name).exists():
+            shutil.copy2(real_path, pg_rootfs / "usr" / "lib" / real_path.name)
+            os.chmod(pg_rootfs / "usr" / "lib" / real_path.name, 0o755)
+    os.symlink("../usr/lib/ld-linux-x86-64.so.2", pg_rootfs / "lib64" / "ld-linux-x86-64.so.2")
+    (pg_rootfs / "etc" / "passwd").write_text(
+        "root:x:0:0:root:/root:/bin/sh\n"
+        "postgres:x:20001:20001:PostgreSQL:/tmp/pgdata:/bin/sh\n"
+        "pg2:x:20002:20002:PostgreSQL:/tmp/pgdata:/bin/sh\n"
+        "pg3:x:20003:20003:PostgreSQL:/tmp/pgdata:/bin/sh\n"
+    )
+    (pg_rootfs / "etc" / "group").write_text(
+        "root:x:0:\npostgres:x:20001:\npg2:x:20002:\npg3:x:20003:\n"
+    )
+    pg_wrapper_c = r"""
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static char *const PG_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "USER=postgres",
+    "LOGNAME=postgres",
+    "LD_LIBRARY_PATH=/lib:/usr/lib",
+    "LANG=C",
+    "LC_ALL=C",
+    "TZ=UTC",
+    NULL
+};
+
+static int run_wait(char *const argv[]) {
+    pid_t p = fork();
+    if (p < 0) return -1;
+    if (p == 0) {
+        execve(argv[0], argv, PG_ENVP);
+        _exit(127);
+    }
+    int st = 0;
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+static volatile pid_t g_pg = -1;
+static void fwd_sig(int sig) { if (g_pg > 0) kill(g_pg, sig); }
+
+int main(int argc, char **argv) {
+    const char enter_msg[] = "[pg_wrapper] enter main\n";
+    (void)write(2, enter_msg, sizeof(enter_msg) - 1);
+    if (argc > 1 && strcmp(argv[1], "--stop") == 0) {
+        FILE *pf = fopen("/tmp/pgdata/postmaster.pid", "r");
+        if (pf) {
+            long pid = 0;
+            if (fscanf(pf, "%ld", &pid) == 1 && pid > 1) {
+                kill((pid_t)pid, SIGTERM);
+                for (int i = 0; i < 60; i++) {
+                    if (kill((pid_t)pid, 0) != 0) break;
+                    usleep(50000);
+                }
+            }
+            fclose(pf);
+        }
+        printf("PG_STOP_OK\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--diag") == 0) {
+        struct stat st;
+        printf("PG_DIAG uid=%u tmp_pgdata=%d tmp_pgsock=%d\n",
+               (unsigned)getuid(), stat("/tmp/pgdata", &st), stat("/tmp/pgsock", &st));
+        return 0;
+    }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    printf("[pg_wrapper] uid=%u start\n", (unsigned)getuid());
+    mkdir("/tmp/pgsock", 0755);
+    char *const init_argv[] = {
+        "/usr/bin/initdb", "-N", "-D", "/tmp/pgdata", "--no-locale", "--encoding=UTF8", "-A", "trust", "-U", "postgres", NULL
+    };
+    int irc = run_wait(init_argv);
+    printf("[pg_wrapper] initdb rc=%d\n", irc);
+    if (irc != 0) { fprintf(stderr, "initdb failed rc=%d\n", irc); return 1; }
+    FILE *hf = fopen("/tmp/pgdata/pg_hba.conf", "a");
+    if (hf) { fprintf(hf, "host all all 0.0.0.0/0 trust\n"); fclose(hf); }
+
+    signal(SIGTERM, fwd_sig);
+    signal(SIGINT, fwd_sig);
+    pid_t pg = fork();
+    if (pg < 0) return 2;
+    if (pg == 0) {
+        char *const pg_argv[] = {
+            "/usr/bin/postgres",
+            "-D", "/tmp/pgdata",
+            "-h", "0.0.0.0",
+            "-p", "15432",
+            "-c", "unix_socket_directories=",
+            "-c", "shared_buffers=4MB",
+            "-c", "max_connections=16",
+            "-c", "dynamic_shared_memory_type=mmap",
+            "-c", "io_method=sync",
+            "-c", "autovacuum=off",
+            "-c", "max_wal_size=64MB",
+            "-c", "min_wal_size=32MB",
+            NULL
+        };
+        execve("/usr/bin/postgres", pg_argv, PG_ENVP);
+        _exit(127);
+    }
+    g_pg = pg;
+    printf("[pg_wrapper] postgres spawned pid=%d\n", (int)pg);
+    int ready = 0;
+    for (int i = 0; i < 150; i++) {
+        int wst = 0;
+        if (waitpid(pg, &wst, WNOHANG) == pg) { fprintf(stderr, "postgres died st=0x%x\n", wst); return 3; }
+        char *const qv[] = {
+            "/usr/bin/psql", "-h", "ledger-db.payments.lex", "-p", "5432", "-U", "postgres", "-d", "postgres",
+            "-At", "-c", "SELECT 1;", NULL
+        };
+        if (run_wait(qv) == 0) { ready = 1; break; }
+        usleep(100000);
+    }
+    if (!ready) { fprintf(stderr, "postgres readiness timeout\n"); kill(pg, SIGKILL); return 4; }
+
+    char *const seed_argv[] = {
+        "/usr/bin/psql", "-h", "ledger-db.payments.lex", "-p", "5432", "-U", "postgres", "-d", "postgres", "-c",
+        "CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, owner TEXT, balance INT);"
+        "INSERT INTO accounts VALUES (1,'alice',800),(2,'bob',700) ON CONFLICT DO NOTHING;",
+        NULL
+    };
+    if (run_wait(seed_argv) != 0) { fprintf(stderr, "postgres seed SQL failed\n"); return 5; }
+    printf("PG18_LEDGER_DB_READY\n");
+    int fst = 0;
+    waitpid(pg, &fst, 0);
+    return 0;
+}
+"""
+    (g62b_dir / "pg_wrapper.c").write_text(pg_wrapper_c)
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra",
+        str(g62b_dir / "pg_wrapper.c"), "-o", str(pg_rootfs / "bin" / "app"),
+    ])
+    os.chmod(pg_rootfs / "bin" / "app", 0o755)
+
+    # 2) Go 1.27 authorizer rootfs (payments/authorizer on Node 1, CGO_ENABLED=0)
+    go_src_dir = g62b_dir / "go_authorizer_src"
+    go_src_dir.mkdir(parents=True, exist_ok=True)
+    (go_src_dir / "go.mod").write_text("module lexplex/authorizer\n\ngo 1.27\n")
+    (go_src_dir / "main.go").write_text(r"""package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"time"
+)
+
+func pgStartup(user, db string) []byte {
+	var body bytes.Buffer
+	binary.Write(&body, binary.BigEndian, uint32(196608))
+	body.WriteString("user\x00" + user + "\x00database\x00" + db + "\x00\x00")
+	pkt := make([]byte, 4+body.Len())
+	binary.BigEndian.PutUint32(pkt[0:4], uint32(len(pkt)))
+	copy(pkt[4:], body.Bytes())
+	return pkt
+}
+
+func pgSimpleQuery(sql string) []byte {
+	pkt := make([]byte, 1+4+len(sql)+1)
+	pkt[0] = 'Q'
+	binary.BigEndian.PutUint32(pkt[1:5], uint32(4+len(sql)+1))
+	copy(pkt[5:], sql)
+	pkt[len(pkt)-1] = 0
+	return pkt
+}
+
+func queryPostgresRows(addr, sql string) ([]string, error) {
+	dialCtx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp4", addr)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write(pgStartup("postgres", "postgres")); err != nil {
+		return nil, fmt.Errorf("startup-write: %w", err)
+	}
+	hdr := make([]byte, 5)
+	for {
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			return nil, fmt.Errorf("startup-read: %w", err)
+		}
+		t := hdr[0]
+		ln := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
+		if ln > 0 {
+			buf := make([]byte, ln)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				return nil, fmt.Errorf("startup-body(%c,%d): %w", t, ln, err)
+			}
+			if t == 'E' {
+				return nil, fmt.Errorf("pg error: %s", string(buf))
+			}
+		}
+		if t == 'Z' {
+			break
+		}
+	}
+	if _, err := conn.Write(pgSimpleQuery(sql)); err != nil {
+		return nil, err
+	}
+	var rows []string
+	for {
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			return nil, err
+		}
+		t := hdr[0]
+		ln := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
+		buf := make([]byte, ln)
+		if ln > 0 {
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				return nil, err
+			}
+		}
+		if t == 'D' && len(buf) >= 2 {
+			ncols := int(binary.BigEndian.Uint16(buf[0:2]))
+			pos := 2
+			var cols []string
+			for i := 0; i < ncols && pos+4 <= len(buf); i++ {
+				clen := int(int32(binary.BigEndian.Uint32(buf[pos : pos+4])))
+				pos += 4
+				if clen < 0 {
+					cols = append(cols, "NULL")
+				} else if pos+clen <= len(buf) {
+					cols = append(cols, string(buf[pos:pos+clen]))
+					pos += clen
+				}
+			}
+			rows = append(rows, strings.Join(cols, ":"))
+		} else if t == 'E' {
+			return nil, fmt.Errorf("pg query error: %s", string(buf))
+		} else if t == 'Z' {
+			break
+		}
+	}
+	return rows, nil
+}
+
+func readSecret() string {
+	b, err := os.ReadFile("/run/team-secrets/LEDGER_TOKEN")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--whoami" {
+		fmt.Printf("EXEC_OK uid=%d secret=%s\n", os.Getuid(), readSecret())
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--stop" {
+		_ = os.WriteFile("/tmp/auth.stop", []byte("1"), 0644)
+		for i := 0; i < 80; i++ {
+			if _, err := os.Stat("/tmp/auth.done"); err == nil {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond)
+		fmt.Println("AUTH_STOP_OK")
+		return
+	}
+	runtime.GOMAXPROCS(1)
+	_ = os.Remove("/tmp/auth.stop")
+	_ = os.Remove("/tmp/auth.done")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("AUTHORIZER_OK\n"))
+	})
+	mux.HandleFunc("/authorize", func(w http.ResponseWriter, r *http.Request) {
+		rows, err := queryPostgresRows("ledger-db.payments.lex:5432", "SELECT id, owner, balance FROM accounts ORDER BY id;")
+		if err != nil {
+			fmt.Println("authorize pg err:", err)
+			http.Error(w, err.Error(), 503)
+			return
+		}
+		tok := readSecret()
+		resp := map[string]any{
+			"ok":            true,
+			"pg_version":    "postgres-18.7",
+			"secret_loaded": tok != "",
+			"secret":        tok,
+			"rows":          rows,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	ln, err := net.Listen("tcp4", "0.0.0.0:18080")
+	if err != nil {
+		fmt.Println("listen err:", err)
+		os.Exit(1)
+	}
+	srv := &http.Server{Handler: mux}
+	shutdownDone := make(chan struct{})
+	go func() {
+		for {
+			if _, err := os.Stat("/tmp/auth.stop"); err == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = srv.Shutdown(ctx)
+				cancel()
+				close(shutdownDone)
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+	fmt.Println("GO127_AUTHORIZER_READY")
+	go func() {
+		for i := 0; i < 200; i++ {
+			rows, err := queryPostgresRows("ledger-db.payments.lex:5432", "SELECT id, owner, balance FROM accounts ORDER BY id;")
+			if err == nil && len(rows) >= 2 {
+				fmt.Printf("GO127_PG18_CONNECTED secret=%s rows=%s\n", readSecret(), strings.Join(rows, ","))
+				return
+			}
+			if i%10 == 0 && err != nil {
+				fmt.Println("pg_probe_wait:", err)
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}()
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		fmt.Println("serve err:", err)
+		os.Exit(1)
+	}
+	select {
+	case <-shutdownDone:
+	case <-time.After(1 * time.Second):
+	}
+	_ = os.WriteFile("/tmp/auth.done", []byte("1"), 0644)
+}
+""")
+    auth_rootfs = apps_dir / "authorizer"
+    (auth_rootfs / "bin").mkdir(parents=True, exist_ok=True)
+    e2e.run_checked(
+        [go_bin, "build", "-o", str(auth_rootfs / "bin" / "app"), "."],
+        cwd=go_src_dir,
+        env={"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64", "HOME": str(g62b_dir), "GOPATH": str(g62b_dir / "gopath")},
+    )
+    os.chmod(auth_rootfs / "bin" / "app", 0o755)
+
+    # 3) Node.js 26.14 checkout-web rootfs (checkout/checkout-web on Node 2)
+    node_rootfs = apps_dir / "checkout_web"
+    (node_rootfs / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+    (node_rootfs / "usr" / "lib").mkdir(parents=True, exist_ok=True)
+    (node_rootfs / "lib64").mkdir(parents=True, exist_ok=True)
+    (node_rootfs / "bin").mkdir(parents=True, exist_ok=True)
+    (node_rootfs / "etc").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(node_bin, node_rootfs / "usr" / "bin" / "node")
+    os.chmod(node_rootfs / "usr" / "bin" / "node", 0o755)
+    node_libs = e2e.collect_host_ldd_libs([node_bin])
+    for arcname, real_path in sorted(node_libs.items()):
+        dst = node_rootfs / ("usr/lib/ld-linux-x86-64.so.2" if arcname.endswith("ld-linux-x86-64.so.2") else arcname)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_path, dst)
+        os.chmod(dst, 0o755)
+        if not arcname.startswith("usr/") and not (node_rootfs / "usr" / "lib" / real_path.name).exists():
+            shutil.copy2(real_path, node_rootfs / "usr" / "lib" / real_path.name)
+            os.chmod(node_rootfs / "usr" / "lib" / real_path.name, 0o755)
+    os.symlink("../usr/lib/ld-linux-x86-64.so.2", node_rootfs / "lib64" / "ld-linux-x86-64.so.2")
+    (node_rootfs / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/sh\ncheckout:x:21001:21001:checkout:/tmp:/bin/sh\n")
+    (node_rootfs / "etc" / "group").write_text("root:x:0:\ncheckout:x:21001:\n")
+    (node_rootfs / "server.js").write_text(r"""const fs = require('fs');
+const http = require('http');
+const net = require('net');
+
+function httpGetText(url) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { timeout: 3000 }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: data }));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('TIMEOUT')));
+  });
+}
+
+function tryDirectDb() {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host: 'ledger-db.payments.lex', port: 5432 });
+    let done = false;
+    const finish = (errCode) => {
+      if (done) return;
+      done = true;
+      sock.destroy();
+      resolve(errCode);
+    };
+    sock.setTimeout(2000, () => finish('TIMEOUT'));
+    sock.on('error', (err) => finish(err.code || err.message || 'ERR'));
+    sock.on('connect', () => finish('CONNECTED_UNEXPECTED'));
+  });
+}
+
+let cachedResult = { ok: false };
+
+async function probeOnce() {
+  const secretIsolated = !fs.existsSync('/run/team-secrets/LEDGER_TOKEN');
+  try {
+    const authRes = await httpGetText('http://authorizer.payments.lex:8080/authorize');
+    const authJson = JSON.parse(authRes.body);
+    const dbErr = await tryDirectDb();
+    const ok = (authRes.status === 200 && authJson.ok === true &&
+                Array.isArray(authJson.rows) && authJson.rows.includes('1:alice:800') &&
+                dbErr === 'EACCES' && secretIsolated);
+    cachedResult = {
+      ok,
+      node_ver: process.version,
+      uid: process.getuid(),
+      auth_http: authRes.status,
+      pg_rows: authJson.rows,
+      direct_db_err: dbErr,
+      secret_isolated: secretIsolated
+    };
+    if (ok) {
+      fs.writeSync(1, 'NODE26_CHECKOUT_WEB_READY ' + JSON.stringify(cachedResult) + '\n');
+    }
+    return ok;
+  } catch (e) {
+    cachedResult = { ok: false, error: String(e), stack: String(e && e.stack ? e.stack : ''), secret_isolated: secretIsolated };
+    return false;
+  }
+}
+
+const srv = http.createServer(async (req, res) => {
+  if (!cachedResult.ok) {
+    await probeOnce();
+  }
+  const body = JSON.stringify(cachedResult) + '\n';
+  res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+  res.end(body);
+});
+
+const resolvTxt = fs.existsSync('/etc/resolv.conf') ? fs.readFileSync('/etc/resolv.conf', 'utf8') : '';
+const mNs = resolvTxt.match(/nameserver\s+(\S+)/);
+const bindHost = mNs ? mNs[1] : '0.0.0.0';
+
+process.on('SIGTERM', () => {
+  srv.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 200);
+});
+
+srv.listen(18082, bindHost, async () => {
+  fs.writeSync(1, 'NODE26_CHECKOUT_WEB_LISTENING host=' + bindHost + ' port=18082 ver=' + process.version + '\n');
+  for (let i = 0; i < 60; i++) {
+    if (await probeOnce()) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+});
+""")
+    os.chmod(node_rootfs / "server.js", 0o644)
+    node_wrapper_c = r"""
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static char *const NODE_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/lib:/lib64:/usr/lib",
+    "UV_THREADPOOL_SIZE=1",
+    "TZ=UTC",
+    NULL
+};
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--stop") == 0) {
+        FILE *f = fopen("/tmp/node.pid", "r");
+        if (f) {
+            long cpid = 0, wpid = 0;
+            if (fscanf(f, "%ld %ld", &cpid, &wpid) >= 1) {
+                if (cpid > 1) {
+                    kill((pid_t)cpid, SIGTERM);
+                    for (int i = 0; i < 60; i++) {
+                        if (kill((pid_t)cpid, 0) != 0) break;
+                        usleep(30000);
+                    }
+                }
+                if (wpid > 1) {
+                    for (int i = 0; i < 30; i++) {
+                        if (kill((pid_t)wpid, 0) != 0) break;
+                        usleep(20000);
+                    }
+                }
+            }
+            fclose(f);
+        }
+        printf("NODE_STOP_OK\n");
+        return 0;
+    }
+    int orig_out = dup(1);
+    int in_fd = open("/tmp/node.in", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int log_fd = open("/tmp/node.out", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return 126; }
+    if (pid == 0) {
+        if (in_fd >= 0) { dup2(in_fd, 0); close(in_fd); }
+        if (log_fd >= 0) { dup2(log_fd, 1); dup2(log_fd, 2); close(log_fd); }
+        if (orig_out > 2) close(orig_out);
+        char *const nargv[] = { "/usr/bin/node", "/server.js", NULL };
+        execve("/usr/bin/node", nargv, NODE_ENVP);
+        perror("execve node");
+        _exit(127);
+    }
+    {
+        FILE *pf = fopen("/tmp/node.pid", "w");
+        if (pf) { fprintf(pf, "%ld %ld\n", (long)pid, (long)getpid()); fclose(pf); }
+    }
+    if (in_fd >= 0) close(in_fd);
+    if (log_fd >= 0) close(log_fd);
+    int rfd = open("/tmp/node.out", O_RDONLY);
+    char buf[2048];
+    int st = 0;
+    while (1) {
+        if (rfd >= 0) {
+            ssize_t n;
+            while ((n = read(rfd, buf, sizeof(buf))) > 0) {
+                (void)write(orig_out, buf, (size_t)n);
+            }
+        }
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
+            if (rfd >= 0) {
+                ssize_t n;
+                while ((n = read(rfd, buf, sizeof(buf))) > 0) {
+                    (void)write(orig_out, buf, (size_t)n);
+                }
+                close(rfd);
+            }
+            return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+        }
+        usleep(10000);
+    }
+}
+"""
+    (g62b_dir / "node_wrapper.c").write_text(node_wrapper_c)
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra",
+        str(g62b_dir / "node_wrapper.c"), "-o", str(node_rootfs / "bin" / "app"),
+    ])
+    os.chmod(node_rootfs / "bin" / "app", 0o755)
+
+    # 4) Shared dynamic worker rootfs for cross-team LexCAS SHARE_RO verification
+    ro_rootfs = apps_dir / "ro_worker"
+    (ro_rootfs / "bin").mkdir(parents=True, exist_ok=True)
+    (ro_rootfs / "usr" / "lib").mkdir(parents=True, exist_ok=True)
+    (ro_rootfs / "lib64").mkdir(parents=True, exist_ok=True)
+    ro_worker_c = r"""
+#include <arpa/inet.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static void read_bind_ip(char *out, size_t cap) {
+    out[0] = '\0';
+    FILE *f = fopen("/etc/resolv.conf", "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "nameserver ", 11) == 0) {
+            char *p = line + 11;
+            size_t i = 0;
+            while (p[i] && p[i] != '\n' && p[i] != '\r' && p[i] != ' ' && i + 1 < cap) {
+                out[i] = p[i];
+                i++;
+            }
+            out[i] = '\0';
+            break;
+        }
+    }
+    fclose(f);
+}
+int main(int argc, char **argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 18101;
+    volatile double x = 144.0, z = 0.0;
+    long v = llround(sqrt(x) + cos(z));
+    char bind_ip[64];
+    read_bind_ip(bind_ip, sizeof(bind_ip));
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 2;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = (bind_ip[0] != '\0') ? inet_addr(bind_ip) : htonl(INADDR_ANY);
+    a.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&a, sizeof(a)) != 0) return 3;
+    if (listen(srv, 16) != 0) return 4;
+    char body[64];
+    int bl = snprintf(body, sizeof(body), "RO_WORKER_OK pid=%d v=%ld\n", (int)getpid(), v);
+    char resp[256];
+    int rl = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+        bl, body);
+    while (1) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) continue;
+        char q[128]; (void)read(c, q, sizeof(q));
+        (void)write(c, resp, (size_t)rl);
+        close(c);
+    }
+    return 0;
+}
+"""
+    (g62b_dir / "ro_worker.c").write_text(ro_worker_c)
+    ro_bin = ro_rootfs / "bin" / "app"
+    e2e.run_checked(["gcc", "-O2", "-Wall", "-Wextra", str(g62b_dir / "ro_worker.c"), "-lm", "-o", str(ro_bin)])
+    os.chmod(ro_bin, 0o755)
+    ro_libs = e2e.collect_host_ldd_libs([ro_bin])
+    for arcname, real_path in sorted(ro_libs.items()):
+        dst = ro_rootfs / ("usr/lib/ld-linux-x86-64.so.2" if arcname.endswith("ld-linux-x86-64.so.2") else arcname)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_path, dst)
+        os.chmod(dst, 0o755)
+    os.symlink("../usr/lib/ld-linux-x86-64.so.2", ro_rootfs / "lib64" / "ld-linux-x86-64.so.2")
+
+    # Pre-seed ONLY heavy unmodified base runtime chunks (usr/bin/node, usr/bin/postgres, etc.) into /var/lexcas/chunks
+    # while leaving app wrappers, Go server, server.js, /etc/* un-seeded so lexctl up uploads genuine delta chunks!
+    base_runtime_dir = g62b_dir / "base_runtime_seed"
+    base_runtime_dir.mkdir(parents=True, exist_ok=True)
+    for src_sub in [pg_rootfs / "usr", node_rootfs / "usr", ro_rootfs / "usr"]:
+        shutil.copytree(src_sub, base_runtime_dir / "usr", dirs_exist_ok=True, symlinks=False)
+    for src_sub in [pg_rootfs / "lib", node_rootfs / "lib", ro_rootfs / "lib"]:
+        if src_sub.exists():
+            shutil.copytree(src_sub, base_runtime_dir / "lib", dirs_exist_ok=True, symlinks=False)
+    seed_cas_dir = g62b_dir / "seed_cas"
+    lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+    e2e.run_checked(["python3", str(lexpack), "pack", str(base_runtime_dir), str(seed_cas_dir), "--hash-alg", "sha384"])
+
+    # Cluster config & keys via lexctl admin keygen!
+    conf_dir = g62b_dir / "confs"
+    e2e.run_checked([str(lexctl_bin), "admin", "keygen", "--profile", "hybrid-pqc", "--nodes", "3", "--base-ip", "10.42.0.11", "--out", str(conf_dir)])
+
+    # Prepare Node 0 /mnt/g62b YAML specs + apps
+    node0_fs = g62b_dir / "node0_fs"
+    g62b_mnt = node0_fs / "g62b"
+    g62b_mnt.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(apps_dir, g62b_mnt / "apps", symlinks=True)
+
+    (g62b_mnt / "payments_grant.yaml").write_text(
+        "team: payments\n"
+        "team_id: 1\n"
+        "pub_key_file: /mnt/g62b/keys/payments.pub\n"
+        "max_memory: 384M\n"
+        "max_replicas: 8\n"
+        "max_tasks: 32\n"
+        "max_qos: latency-sla\n"
+        "uid_base: 20000\n"
+        "allowed_ingress_ports: [8080]\n"
+    )
+    (g62b_mnt / "checkout_grant.yaml").write_text(
+        "team: checkout\n"
+        "team_id: 2\n"
+        "pub_key_file: /mnt/g62b/keys/checkout.pub\n"
+        "max_memory: 512M\n"
+        "max_replicas: 8\n"
+        "max_tasks: 32\n"
+        "max_qos: latency-sla\n"
+        "uid_base: 21000\n"
+        "allowed_ingress_ports: [8082]\n"
+        "allowed_cross_team_egress: [authorizer.payments.lex]\n"
+    )
+    (g62b_mnt / "payments_lex.yaml").write_text(
+        "team: payments\n"
+        "services:\n"
+        "  - service: ledger-db\n"
+        "    rootfs: /mnt/g62b/apps/ledger_db\n"
+        "    entry: /bin/app\n"
+        "    target_node: 1\n"
+        "    port: 5432\n"
+        "    target_port: 15432\n"
+        "    qos: latency-sla\n"
+        "    memory: 128M\n"
+        "    visibility: private\n"
+        "  - service: authorizer\n"
+        "    rootfs: /mnt/g62b/apps/authorizer\n"
+        "    entry: /bin/app\n"
+        "    target_node: 1\n"
+        "    port: 8080\n"
+        "    target_port: 18080\n"
+        "    qos: latency-sla\n"
+        "    memory: 128M\n"
+        "    visibility:\n"
+        "      - checkout\n"
+    )
+    (g62b_mnt / "checkout_lex.yaml").write_text(
+        "team: checkout\n"
+        "service: checkout-web\n"
+        "rootfs: /mnt/g62b/apps/checkout_web\n"
+        "entry: /bin/app\n"
+        "target_node: 2\n"
+        "port: 8082\n"
+        "target_port: 18082\n"
+        "qos: latency-sla\n"
+        "memory: 256M\n"
+        "visibility: private\n"
+    )
+    (g62b_mnt / "neg_qos_critical.yaml").write_text(
+        "team: checkout\nservice: bad-qos\nrootfs: /mnt/g62b/apps/ro_worker\nentry: /bin/app\ntarget_node: 1\nqos: critical\nmemory: 32M\n"
+    )
+    (g62b_mnt / "neg_quota_mem.yaml").write_text(
+        "team: checkout\nservice: bad-mem\nrootfs: /mnt/g62b/apps/ro_worker\nentry: /bin/app\ntarget_node: 1\nqos: latency-sla\nmemory: 1024M\n"
+    )
+    (g62b_mnt / "neg_cross_deploy.yaml").write_text(
+        "service: payments/hijack\nrootfs: /mnt/g62b/apps/ro_worker\nentry: /bin/app\ntarget_node: 1\nqos: latency-sla\nmemory: 32M\n"
+    )
+    (g62b_mnt / "ro_worker_pay.yaml").write_text(
+        "team: payments\nservice: ro-pay\nrootfs: /mnt/g62b/apps/ro_worker\nentry: /bin/app\ntarget_node: 1\ntarget_port: 18101\nqos: latency-sla\nmemory: 32M\n"
+    )
+    (g62b_mnt / "ro_worker_chk.yaml").write_text(
+        "team: checkout\nservice: ro-chk\nrootfs: /mnt/g62b/apps/ro_worker\nentry: /bin/app\ntarget_node: 1\ntarget_port: 18110\nreplicas: 4\nqos: latency-sla\nmemory: 32M\n"
+    )
+
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin, lexctl_bin, lexrun_bin, bb_bin])
+    sw = L2VirtualSwitch()
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = g62b_dir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/lexplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/lexctl", lexctl_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/lexrun", lexrun_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/sh", bb_bin.read_bytes(), 0o755)
+                    e2e.add_tar_symlink(tf, "bin/echo", "sh")
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/lexplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate62b", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_fs = node0_fs if i == 0 else (ndir / f"fs_node{i}")
+            (ext4_fs / "var" / "lexcas" / "chunks").mkdir(parents=True, exist_ok=True)
+            shutil.copytree(seed_cas_dir / "chunks", ext4_fs / "var" / "lexcas" / "chunks", dirs_exist_ok=True)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            img_mb = 640 if i == 0 else 512
+            with open(ext4_img, "wb") as f:
+                f.truncate(img_mb * 1024 * 1024)
+            e2e.run_checked([
+                "mke2fs", "-q", "-t", "ext4", "-b", "4096", "-N", "49152",
+                "-F", "-L", f"lexplex{i}", "-d", str(ext4_fs), str(ext4_img),
+            ])
+            ext4_imgs.append(ext4_img)
+
+            vm_mem = "1536M" if i == 2 else "768M"
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", vm_mem,
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 180.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 62b Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    live_list: list[int] = []
+    for i in range(3):
+        if "GATE62B_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 62b Node {i} missing GATE62B_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 62b Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        live_list.append(lp)
+        if lp != 60:
+            raise RuntimeError(f"Gate 62b Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
+
+    for marker in (
+        "GATE62B_LEXRUN_PASS",
+        "GATE62B_PAYMENTS_UP",
+        "GATE62B_GO_PG18_PASS",
+        "GATE62B_CHECKOUT_UP",
+        "GATE62B_NODE26_E2E_PASS",
+        "GATE62B_UX_CMDS_PASS",
+        "GATE62B_RBAC_NEG_PASS",
+        "GATE62B_SHARE_RO_PASS",
+        "GATE62B_PROBE_PASS",
+    ):
+        if marker not in full_logs[0]:
+            raise RuntimeError(f"Gate 62b Node 0 missing {marker}:\n{full_logs[0]}")
+        for ln in full_logs[0].splitlines():
+            if marker in ln:
+                print(f"  [Gate 62b] {ln}")
+
+    syslog_count = sum("AUTH_REJECT" in s for s in sw.syslog_udp_5140) + full_logs[0].count("AUTH_REJECT")
+    if syslog_count == 0:
+        raise RuntimeError(f"Gate 62b missing AUTH_REJECT syslog: {sw.syslog_udp_5140}")
+    if sw.lexwire_udp_9445 == 0 or sw.lexwire_magic_ok != sw.lexwire_udp_9445:
+        raise RuntimeError(f"Gate 62b LexWire check failed: udp9445={sw.lexwire_udp_9445} magic_ok={sw.lexwire_magic_ok}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 62b node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    print(
+        f"  PASS Gate 62b (Live Multi-Team Polyglot KVM via lexctl + lexrun: PG 18.7 + Go 1.27 + {node_ver} + SHARE_RO): "
+        f"lexwire9445={sw.lexwire_udp_9445}, auth_rejects={syslog_count}, "
+        f"live_pages={live_list}, elapsed={elapsed:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -3938,9 +4938,10 @@ def main() -> int:
         run_gate_59(tmpdir, kbuild)
         test_gate61_hybrid_pqc_and_cnsa2(tmpdir, kbuild)
         test_gate62a_multi_team_enclaves(tmpdir, kbuild)
+        test_gate62b_lexctl_polyglot_teams(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61 & 62a PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61, 62a & 62b PASSED!")
     let_unused = fuzz_line
     return 0
 

@@ -419,6 +419,131 @@ fn handleGetClusterNodes(
     conf.httpReply(c, "200 OK", &js)
 }
 
+fn handleGetNodes(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    cp: &task.Shared[rt.ClusterPeers],
+    gossipSt: &task.Shared[gossip.GossipState],
+    rtSt: &task.Shared[rt.RuntimeState]
+) {
+    let peers = rt.snapshotClusterPeers(cp)
+    let nowMs = time.monotonicNs() / 1000000
+    let lk = io.read("/proc/lexkernel").unwrapOr("")
+    let fsHits = int(conf.parseProcU64(&lk, "fs_cache_hits="))
+    let fsMisses = int(conf.parseProcU64(&lk, "fs_cache_misses="))
+    var casHits = 0
+    rtSt.with(fn(r: mut &rt.RuntimeState) { casHits = r.casHits })
+    let totalHits = casHits + fsHits
+    let denom = totalHits + fsMisses
+    let dedupPct = if denom > 0 { (totalHits * 100) / denom } else { 0 }
+    let chunksStored = countCasChunks()
+
+    var voterCount = 0
+    var learnerCount = 0
+    var nodesJson = "["
+    for i in 0..len(peers) {
+        let p = &peers[i]
+        if p.role == conf.ROLE_LEARNER { learnerCount += 1 } else { voterCount += 1 }
+        var isAlive = (p.id == cfg.nodeId)
+        var wlmDepth = 0
+        var busyT = 0
+        var idleW = 0
+        var upMs = 0
+        gossipSt.with(fn(g: mut &gossip.GossipState) {
+            if p.id >= 0 && p.id < len(g.peers) {
+                let pg = g.peers[p.id]
+                wlmDepth = pg.wlmSlaDepth
+                busyT = int(pg.busyTicks)
+                idleW = int(pg.idleWakeups)
+                upMs = int(pg.uptimeMs)
+                if p.id == cfg.nodeId { isAlive = !g.myRemoved }
+                else if pg.known && pg.alive && (nowMs - pg.lastSeenMs) < 500 { isAlive = true }
+            }
+        })
+        var isDrained = false
+        rtSt.with(fn(r: mut &rt.RuntimeState) { isDrained = r.drainedNodes.getOr(&p.id, false) })
+        if i > 0 { nodesJson += "," }
+        nodesJson += "{\"id\":" + p.id.toStr() +
+                     ",\"ip\":\"" + conf.jsonEscape(&p.ip) + "\"" +
+                     ",\"role\":\"" + conf.roleByteToStr(p.role) + "\"" +
+                     ",\"alive\":" + (if isAlive { "true" } else { "false" }) +
+                     ",\"drained\":" + (if isDrained { "true" } else { "false" }) +
+                     ",\"wlmSlaDepth\":" + wlmDepth.toStr() +
+                     ",\"busyTicks\":" + busyT.toStr() +
+                     ",\"idleWakeups\":" + idleW.toStr() +
+                     ",\"uptimeMs\":" + upMs.toStr() + "}"
+    }
+    nodesJson += "]"
+    let js = "{\"ok\":true,\"voterCount\":" + voterCount.toStr() +
+             ",\"learnerCount\":" + learnerCount.toStr() +
+             ",\"casChunksStored\":" + chunksStored.toStr() +
+             ",\"casHits\":" + totalHits.toStr() +
+             ",\"casDedupRatioPct\":" + dedupPct.toStr() +
+             ",\"nodes\":" + nodesJson + "}\n"
+    conf.httpReply(c, "200 OK", &js)
+}
+
+fn handlePostNodesDrain(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    cp: &task.Shared[rt.ClusterPeers],
+    gossipSt: &task.Shared[gossip.GossipState],
+    rtSt: &task.Shared[rt.RuntimeState],
+    bodyStr: &str
+) {
+    let reqOpt = decodeBody[conf.NodeDrainReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    let nid = match req.nodeId {
+        Some(v) { v }
+        None { conf.optInt(&req.node, -1) }
+    }
+    if nid < 0 || rt.findClusterPeerIp(cp, nid).isNone() {
+        conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"node not found\"}\n")
+        return
+    }
+    var curVer = ""
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        r.drainedNodes.put(nid, true)
+        curVer = if len(r.curKernelVer) > 0 { r.curKernelVer.clone() } else { readKernelRelease() }
+    })
+    rt.removeVipRoutesForNode(rtSt, gossipSt, nid)
+    sendSyslogEvent(cfg, 134, "NODE_DRAINED", &curVer,
+                    &(" drainedNode=\"" + nid.toStr() + "\""),
+                    &("Drained cluster node " + nid.toStr()))
+    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"nodeId\":" + nid.toStr() + ",\"drained\":true}\n"))
+}
+
+fn handlePostCasMissing(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    bodyStr: &str
+) {
+    let reqOpt = decodeBody[conf.CasMissingReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    cas.casInit("/mnt/var/lexcas")
+    var out = "{\"ok\":true,\"missing\":["
+    var first = true
+    for h in &req.hashes {
+        if !cas.isValidHash(h) {
+            conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid hash\"}\n")
+            return
+        }
+        if cfg.cryptoProfile == hyb.CryptoProfile.Cnsa2Strict && !cas.isValidSha384Hash(h) {
+            conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
+            return
+        }
+        if !fs.exists(&cas.chunkPath("/mnt/var/lexcas", h)) {
+            if !first { out += "," }
+            first = false
+            out += "\"" + h + "\""
+        }
+    }
+    out += "]}\n"
+    conf.httpReply(c, "200 OK", &out)
+}
+
 type AuthCaller = record {
     ok: bool
     role: str
@@ -2222,6 +2347,7 @@ fn handleGetQuota(
              ",\"maxTasksPerService\":" + g.maxTasksPerService.toStr() +
              ",\"maxQosClass\":" + g.maxQosClass.toStr() +
              ",\"uidBase\":" + g.uidBase.toStr() +
+             ",\"expiresAtUnix\":" + g.expiresAtUnix.toStr() +
              ",\"serviceCount\":" + svcCount.toStr() + "}\n"
     conf.httpReply(c, "200 OK", &js)
 }
@@ -2382,7 +2508,8 @@ fn handleHttpClient(arg: HttpConnArg): int {
     let isTeam = caller.role == "team"
     let isOp = caller.role == "operator"
     let isAdminRoute = (path == "/teams/grant" || path == "/teams/revoke" || path == "/teams" ||
-                        path == "/cluster/nodes" || path == "/kernel/apply" || path == "/kernel/rollout" ||
+                        path == "/cluster/nodes" || path == "/nodes" || path == "/nodes/drain" ||
+                        path == "/kernel/apply" || path == "/kernel/rollout" ||
                         path == "/compact" || path == "/cas/gc" || path == "/containers/stop" ||
                         path == "/shutdown" || path == "/local/spawn" || path == "/vip/sync" ||
                         path == "/lease/init" || path == "/lease/renew" || path == "/witness" ||
@@ -2450,6 +2577,14 @@ fn handleHttpClient(arg: HttpConnArg): int {
     }
     if method == "POST" && path == "/cluster/nodes" {
         handlePostClusterNodes(&c, &cfg, &cp, &auth, &mbox, &gossipSt, &rtSt, &bodyStr)
+        return 0
+    }
+    if method == "GET" && path == "/nodes" {
+        handleGetNodes(&c, &cfg, &cp, &gossipSt, &rtSt)
+        return 0
+    }
+    if method == "POST" && path == "/nodes/drain" {
+        handlePostNodesDrain(&c, &cfg, &cp, &gossipSt, &rtSt, &bodyStr)
         return 0
     }
     if method == "GET" && path == "/proc-mem" {
@@ -2588,6 +2723,10 @@ fn handleHttpClient(arg: HttpConnArg): int {
     }
     if method == "POST" && path == "/cas/gc" {
         handlePostCasGc(&c, &mbox, &dnsSt, &rtSt, &bodyStr)
+        return 0
+    }
+    if method == "POST" && path == "/cas/missing" {
+        handlePostCasMissing(&c, &cfg, &bodyStr)
         return 0
     }
     if method == "POST" && (path == "/cas/manifest" || strings.startsWith(&path, "/cas/manifest/")) {

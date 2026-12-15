@@ -145,7 +145,7 @@ When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPle
 
 ## Try it yourself
 
-Every commit compiles directly with Lexell (`0` GCC required for the kernel) and runs **61 live virtual-machine verification tests** plus **8 head-to-head benchmark suites against Linux 7.3.6**:
+Every commit compiles directly with Lexell (`0` GCC required for the kernel) and runs **63 live virtual-machine verification tests** plus **8 head-to-head benchmark suites against Linux 7.3.6**:
 
 ```bash
 # Run all 47 single-server live QEMU/KVM verification gates (Gates 0–46)
@@ -176,4 +176,4 @@ bash lexell/kernel-poc/scripts/run_interactive.sh
 5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`) & Crash-Safe `ext4` Storage (`lexfsd`)](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
 6. **[Linux Binary Compatibility (203 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization](lexell/docs/lexkernel/power-cloud-and-vm.md)**
-8. **[Full Verification & Live KVM Gate Matrix (Gates 0–60)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)**
+8. **[Full Verification & Live KVM Gate Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Hybrid PQC, Multi-Team Enclaves & `lexctl` Spec](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)**

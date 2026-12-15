@@ -1,8 +1,8 @@
-# Verification & Live KVM Gate Matrix (Gates 0–60)
+# Verification & Live KVM Gate Matrix (Gates 0–62)
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
 
-Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gcc`** in the kernel build) and runs **61 live QEMU/KVM virtual-machine gates**, **`294` ABI static assertions**, and **`1,000` randomized Raft crash/partition fuzz runs**.
+Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gcc`** in the kernel build) and runs **63 live QEMU/KVM virtual-machine gates**, **`310` ABI static assertions**, **20 official NIST ACVP FIPS 204 `ML-DSA` KAT vectors**, and **`1,000` randomized Raft crash/partition fuzz runs**.
 
 ---
 
@@ -10,11 +10,11 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 
 | Invariant | Verified Value | How It Is Enforced |
 |---|---|---|
-| **Ring-0 Kernel Size** | **`34,768` LOC** (`< 35,000` ceiling) | Includes 203 Linux syscalls, 64-core SMP, NVMe, `LexVFIO`, `LexVM`, and `LexWire` |
+| **Ring-0 Kernel Size** | **`34,824` LOC** (`< 35,000` ceiling) | Includes 203 Linux syscalls, 64-core SMP, NVMe, `LexVFIO`, `LexVM`, `LexWire` & Ring-0 team ACLs |
 | **Atomic CPU Locks in `kernel.elf`** | **`0` `LOCK` instructions** | `objdump` disassembly gate fails build on any `LOCK` prefix |
-| **Ring-0 SIMD / FPU Clobber** | **`0` `XMM/YMM/ZMM` instructions** | Pure-GPR `--kernel` codegen (`512B FXSAVE` strictly for Ring-3 tasks) |
+| **Ring-0 SIMD / FPU Clobber** | **`0` `XMM/YMM/ZMM` instructions** | Pure-GPR `--kernel` codegen (`1024B XSAVE64`/`XRSTOR64` strictly for Ring-3 tasks) |
 | **Kernel Call-Graph & Stack Depth** | **Acyclic, `< 12 KiB` worst-case** | Compiler static call-graph proof against the single `16 KiB` core stack |
-| **`CoreLocal` Hot-Swap ABI** | **`45,088 B <= 64 KiB`** (`CORE_SCHEMA_V2`) | `0` raw function pointers; `294` `_Static_assert`s (`verify_abi.py`) |
+| **`CoreLocal` Hot-Swap ABI** | **`45,088 B <= 64 KiB`** (`CORE_SCHEMA_V2`) | `0` raw function pointers; `310` `_Static_assert`s (`verify_abi.py`) |
 | **Physical Memory & Disk Integrity** | **`0` leaked frames, `e2fsck -fn = 0`** | Checked across every single-VM, multi-VM, and `SIGKILL` recovery gate |
 
 ---
@@ -32,6 +32,8 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 | **49, 50, 52** | `2–4 ms` Failover, Canary & DNS | Hard `kill -9` on Primary VM promotes hot standby in **`2–4 ms`** (`25/25` ledger txns, **`0` lost commits**); `~1.7 ms` signed canary kernel rollout & **`~1.6 ms` FFDC auto-rollback**; `1.71 ms` `payments.lex` UDP `:53` DNS. |
 | **53, 54, 55** | Unmodified Go, Postgres & Node | Unmodified **Go `1.27.4`** (`0.60 s`), **PostgreSQL `18.7`** (`initdb` + `postgres` + `psql` ACID TCP, `4.74 s`), and **Node.js `v26.14.0`** (`145 MiB` V8 JIT + `libuv`, `1.46 s`). |
 | **58A, 58B, 60** | 16–64 Core Scale & Bare Metal | Boot-carved 64-core slabs live on **`-smp 16`** running **`331` sockets + `512` `LexWire` VIPs** (`0.87 s`); **zero-virtio** `q35` + PCIe NVMe + VT-d Ring-3 `e1000e` + `GARP` + SNTP (`0.67 s`). |
+| **61** | Mandatory Hybrid PQC & CNSA 2.0 | 20/20 NIST ACVP `ML-DSA-65`/`87` KATs (`LXL_CHECK=1`, `0` leaks); live 3-VM `HYBRID_DSA87` + `HYBRID_KEM1024` + `AES-256-GCM` `:9440` (`0` plaintext frames), `84 B` `HMAC-SHA-384` `:9441` gossip, `POST /auth/session`, and `cnsa2-strict` rejecting `0x01`/`sha256`. |
+| **62a, 62b** | Multi-Team Enclaves & `lexctl` UX | `HYBRID_DSA87`-signed `TeamGrant`s (`payments` + `checkout`), `lexctl up` deploying live **PostgreSQL 18.7 + Go 1.27 + Node.js v26.14** across 3 KVM VMs, Ring-0 fail-closed `-EACCES` on unauthorized VIP/underlay traffic, encrypted `/run/team-secrets`, `lexrun`, `lexctl status`/`top`/`logs`/`exec`/`quota`, and **`444 KiB`/extra container** cross-team `SHARE_RO` (`0` leaked frames). |
 
 *(For the exhaustive per-gate engineering log and low-level specifications, see [`lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md`](../../kernel-poc/docs/VERIFICATION_AND_GATES.md).)*
 
@@ -40,24 +42,28 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 ## 3. Reproduce the Entire Verification Suite Locally
 
 ```bash
-# 1. Verify kernel struct ABI offsets, sizes & 294 static assertions
+# 1. Verify kernel struct ABI offsets, sizes & 310 static assertions
 python3 lexell/kernel-poc/tests/verify_abi.py
 
-# 2. Run host-side subsystem unit tests (IOMMU RMRR/IVMD, x2APIC, lexfsd)
+# 2. Run FIPS 204 ML-DSA KATs, Hybrid PQC envelope & LexKernel SDK tests (0 leaks)
+LXL_CHECK=1 LXL_LIB=$PWD/lexell/lib lexell/compiler/out/lxlc lexell/tests/crypto_pq_mldsa_test.lxl -O --run
+LXL_CHECK=1 LXL_LIB=$PWD/lexell/lib lexell/compiler/out/lxlc lexell/tests/lexkernel_sdk_test.lxl -O --run
+
+# 3. Run host-side subsystem unit tests (IOMMU RMRR/IVMD, x2APIC, lexfsd, Ring-0 VIP ACLs)
 python3 lexell/kernel-poc/tests/test_kernel_subsystems.py
 
-# 3. Run all 47 single-server live QEMU/KVM gates (Gates 0–46)
+# 4. Run all 47 single-server live QEMU/KVM gates (Gates 0–46)
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 
-# 4. Run all 9 LexPlex multi-VM cluster gates + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59)
+# 5. Run all 12 LexPlex multi-VM cluster gates + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59, 61–62)
 python3 lexell/kernel-poc/tests/test_lexplex_3node.py
 
-# 5. Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-vCPU gates (Gates 53–55, 58)
+# 6. Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-vCPU gates (Gates 53–55, 58)
 python3 lexell/kernel-poc/tests/test_server_software.py
 
-# 6. Run zero-virtio bare-metal PCIe NVMe + VT-d e1000e + GARP + SNTP gate (Gate 60)
+# 7. Run zero-virtio bare-metal PCIe NVMe + VT-d e1000e + GARP + SNTP gate (Gate 60)
 python3 lexell/kernel-poc/tests/test_bare_metal.py
 
-# 7. Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites (fixed 3.8 GHz)
+# 8. Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites (fixed 3.8 GHz)
 python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
 ```
