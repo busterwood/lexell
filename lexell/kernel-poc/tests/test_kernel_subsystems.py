@@ -1642,7 +1642,9 @@ fn bspMain(
         var sbuf: [128]byte = [0; 128]
         let slen = fbInst.formatStatus(mut &sbuf)
         core0.pool.freeFrame(pm, fbPhys)
-        if !uaccess.bytesEqStr(&sbuf[0..slen], "width=32 height=20 bpp=32 pitch=128 chars=1\\n") {
+        if slen != 81 ||
+           !uaccess.bytesEqStr(&sbuf[0..56], "width=32 height=20 bpp=32 pitch=128 r=16 g=8 b=0 smem=0x") ||
+           !uaccess.bytesEqStr(&sbuf[73..81], "chars=1\\n") {
             return 1428
         }
         return 0
@@ -1971,7 +1973,11 @@ fn bspMain(
     if step == 23 { return runStep23(core0, pm, KERNEL_CR3_PHYS) }
     if step == 24 { return runStep24(core0, pm) }
     if step == 25 { return runStep25(core0, pm) }
-    if step == 26 { return runStep26(core0, pm, mut &r01) }
+    if step == 26 {
+        let drhdRc = checkDrhdParserHost()
+        if drhdRc != 0 { return drhdRc }
+        return runStep26(core0, pm, mut &r01)
+    }
     if step == 27 { return runStep27(core0, pm) }
 
     return 999
@@ -2198,19 +2204,29 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     uBytes[0] = byte('h'); uBytes[1] = byte('i'); uBytes[2] = 10
     var wr: u32 = 0
     if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 3, mut &wr) != 3 { return 2309 }
-    // Master reads echoed hi
-    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 32) != 3 { return 2310 }
-    if uBytes[64] != byte('h') || uBytes[65] != byte('i') || uBytes[66] != 10 { return 2311 }
+    // Master reads echoed hi with ONLCR newline translation
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 32) != 4 { return 2310 }
+    if uBytes[64] != byte('h') || uBytes[65] != byte('i') || uBytes[66] != 13 || uBytes[67] != 10 { return 2311 }
     // Slave reads hi from m2s
     if pty.tryReadUser(mut &core0, pm, uCr3, 0, false, 0x0040_0080, 32) != 3 { return 2312 }
     if uBytes[128] != byte('h') || uBytes[129] != byte('i') || uBytes[130] != 10 { return 2313 }
+
+    // Canonical erase (Backspace 0x7f): removes last buffered char and echoes BS-space-BS.
+    uBytes[0] = byte('a'); uBytes[1] = byte('b'); uBytes[2] = 0x7f; uBytes[3] = 10
+    wr = 0
+    if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 4, mut &wr) != 4 { return 2328 }
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 32) != 7 { return 2329 }
+    if uBytes[64] != byte('a') || uBytes[65] != byte('b') || uBytes[66] != 8 ||
+       uBytes[67] != byte(' ') || uBytes[68] != 8 || uBytes[69] != 13 || uBytes[70] != 10 { return 2331 }
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, false, 0x0040_0080, 32) != 2 { return 2332 }
+    if uBytes[128] != byte('a') || uBytes[129] != 10 { return 2333 }
 
     // Slave writes ok -> Master reads ok from s2m
     uBytes[0] = byte('o'); uBytes[1] = byte('k'); uBytes[2] = 10
     wr = 0
     if pty.tryWriteUser(mut &core0, pm, 1, 0, false, 0x0040_0000, 3, mut &wr) != 3 { return 2314 }
-    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_00c0, 32) != 3 { return 2315 }
-    if uBytes[192] != byte('o') || uBytes[193] != byte('k') { return 2316 }
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_00c0, 32) != 4 { return 2315 }
+    if uBytes[192] != byte('o') || uBytes[193] != byte('k') || uBytes[194] != 13 || uBytes[195] != 10 { return 2316 }
 
     // TIOCSWINSZ -> 30x68 + SIGWINCH(28) queued on slave
     ring.putU16LE(mut &uBytes, 0, 30); ring.putU16LE(mut &uBytes, 2, 68)
@@ -2223,8 +2239,8 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     uBytes[0] = 0x03; wr = 0
     if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 1, mut &wr) != 1 { return 2321 }
     if (core0.tcbs()[1].sigPending & (u64(1) << 1)) == 0 { return 2322 }
-    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 16) != 3 { return 2323 }
-    if uBytes[64] != byte('^') || uBytes[65] != byte('C') { return 2324 }
+    if pty.tryReadUser(mut &core0, pm, uCr3, 0, true, 0x0040_0040, 16) != 4 { return 2323 }
+    if uBytes[64] != byte('^') || uBytes[65] != byte('C') || uBytes[66] != 13 || uBytes[67] != 10 { return 2324 }
 
     // Ctrl+D (0x04) -> slave read returns 0 (EOF)
     uBytes[0] = 0x04; wr = 0
@@ -2361,11 +2377,59 @@ fn runStep25(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     return 0
 }
 
+fn runStep26BigRmrrt(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, baseLive: u64): i32 {
+    // RMRR/IVMD ranges larger than 16 MiB must map completely (4097 pages),
+    // rather than being silently truncated to 4096 pages.
+    core0.iommu.resetEmpty()
+    core0.iommu.kind = iommu.IOMMU_VTD
+    core0.iommu.aw = 2
+    let bigRoot = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2614 } }
+    let bigBase: u64 = 0x0100_0000
+    let bigLimit: u64 = bigBase + u64(4097) * 4096 - 1
+    if !core0.iommu.mapIdentityRange(mut &core0.pool, pm, bigRoot, bigBase, bigLimit) { return 2615 }
+    let leafMask: u64 = 0x000f_ffff_ffff_f000
+    let bPml4 = pm.sliceMut[u64](bigRoot, 512)
+    let bPdpt = pm.sliceMut[u64](bPml4[0] & leafMask, 512)
+    let bPd   = pm.sliceMut[u64](bPdpt[0] & leafMask, 512)
+    let bFirstPt = pm.sliceMut[u64](bPd[8] & leafMask, 512)
+    let bLastPt  = pm.sliceMut[u64](bPd[16] & leafMask, 512)
+    if (bFirstPt[0] & leafMask) != 0x0100_0000 || (bFirstPt[0] & 3) != 3 { return 2616 }
+    if (bLastPt[0] & leafMask) != 0x0200_0000 || (bLastPt[0] & 3) != 3 { return 2617 }
+    core0.iommu.freeSlptTables(mut &core0.pool, pm, bigRoot)
+    core0.iommu.resetEmpty()
+    if core0.pool.livePages() != baseLive { return 2618 }
+    return 0
+}
+
+fn checkDrhdParserHost(): i32 {
+    // Multiple DRHDs: iGPU DRHD owns only 00:02.0, include-all PCH DRHD owns 00:14.0.
+    var dmar: [88]byte = [0; 88]
+    copyLit(mut &dmar, 0, "DMAR")
+    ring.putU32LE(mut &dmar, 4, 88)
+    dmar[36] = 47
+    ring.putU16LE(mut &dmar, 48, 0); ring.putU16LE(mut &dmar, 50, 24)
+    ring.putU64LE(mut &dmar, 56, 0xfed92000)
+    dmar[64] = 1; dmar[65] = 8; dmar[69] = 0x00; dmar[70] = 0x02; dmar[71] = 0x00
+    ring.putU16LE(mut &dmar, 72, 0); ring.putU16LE(mut &dmar, 74, 16)
+    dmar[76] = 1; ring.putU64LE(mut &dmar, 80, 0xfed93000)
+    var dsum: u32 = 0
+    for i in 0..88 { dsum = dsum +% u32(dmar[i]) }
+    dmar[9] = byte((256 - (dsum & 0xff)) & 0xff)
+    var ac = acpi.AcpiInfo.empty()
+    acpi.parseDmar(mut &ac, &dmar)
+    if ac.drhdCount != 2 || (ac.drhdFlags[0] & 0x80) == 0 ||
+       ac.drhdStartBus[0] != 0 || ac.drhdEndBus[0] != 0x10 { return 2606 }
+    if ac.findDrhdForDevice(0, 0, 0x02, 0) != 0 ||
+       ac.findDrhdForDevice(0, 0, 0x14, 0) != 1 ||
+       ac.findDrhdForDevice(0, 0, 0x14, 1) != 1 { return 2607 }
+    return 0
+}
+
 fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.SpscRing): i32 {
     // BM1 Host: Multi-DRHD scope, DMAR RMRR + IVRS IVMD parsing, 1:1 mapIdentityRange zero-leak, u32 x2APIC IDs > 255
     let baseLive = core0.pool.livePages()
 
-    // 1. DMAR with DRHD #0 (scoped bus 0x01) + DRHD #1 (INCLUDE_ALL) + RMRR (type 1, bus 0x02)
+    // 1. DMAR with DRHD #0 (exact endpoint 01:00.0) + DRHD #1 (INCLUDE_ALL) + RMRR (type 1, bus 0x02)
     // Header=48B + DRHD#0(16+8=24B @48) + DRHD#1(16B @72) + RMRR(24+8=32B @88) = 120B
     var dmar: [120]byte = [0; 120]
     copyLit(mut &dmar, 0, "DMAR")
@@ -2377,7 +2441,7 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     dmar[52] = 0
     ring.putU16LE(mut &dmar, 54, 0)
     ring.putU64LE(mut &dmar, 56, 0xfed9_0000)
-    // Device scope @ 64: type=1, len=8, startBus=0x01, path=(0x00, 0x00)
+    // Device scope @ 64: ACPI type=1 endpoint, len=8, startBus=0x01, dev=0 func=0
     dmar[64] = 1; dmar[65] = 8; dmar[69] = 0x01; dmar[70] = 0; dmar[71] = 0
     // DRHD #1 @ 72: type=0, len=16, flags=1 (INCLUDE_ALL), seg=0, base=0xfed9_1000
     ring.putU16LE(mut &dmar, 72, 0)
@@ -2420,6 +2484,8 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     core0.iommu.freeSlptTables(mut &core0.pool, pm, slptRoot)
     core0.iommu.resetEmpty()
     if core0.pool.livePages() != baseLive { return 2613 }
+
+    if runStep26BigRmrrt(core0, pm, baseLive) != 0 { return 2615 }
 
     // 3. IVRS with IVHD(0x10, 24B @48) + IVMD All(0x20, 32B @72) + IVMD Range(0x22, 32B @104) = 136B
     var ivrs: [136]byte = [0; 136]

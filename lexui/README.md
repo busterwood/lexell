@@ -11,8 +11,9 @@ launcher) in `host/desk.lxl`, and writes dirty tiles through a write-combining
 `/dev/fb0` mapping. No SDL, Vulkan, X11 or Wayland is required.
 
 Key bindings: `Super+Enter` splits the active terminal, `Super+Space` opens the
-launcher, `Super+T` launches Taskman over `/run/lexui.sock`, `Super+Q` closes
-the focused tile, `Super+H/J/K/L` changes focus, and `Super+1..9` switches
+launcher, `Super+T` launches Taskman over `/run/lexui.sock`, `Super+W` quits
+the active full-screen app (or closes the focused tile), `Super+Q` closes the
+focused tile, `Super+H/J/K/L` changes focus, and `Super+1..9` switches
 workspaces. `Alt+Shift` acts as the Super modifier. LexUI app clients currently
 open as full-screen workspaces over the LexBar.
 

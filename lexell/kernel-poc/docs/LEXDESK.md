@@ -192,6 +192,38 @@ manifests and restores bin links swept by LexCAS GC.
   `0x100`, super `0x400`) and emits key/pointer/IME-commit events; printable
   shifted characters are committed as text.
 
+### USB desktop input
+
+On desktop USB images the initrd contains `/etc/desktop_input`. `lexinit`
+starts `xhci_drv --require-boot-id --desktop-input` before mounting the USB
+root. The driver sends key transitions and mouse events to `/dev/input0`
+instead of duplicating keystrokes on the console. Without `--desktop-input`
+the driver retains keyboard-to-TTY behavior.
+
+Connect one USB HID boot keyboard and a separate USB HID boot mouse before
+booting. They can share a controller with the boot stick. The driver handles
+relative motion, three buttons and an optional fourth wheel byte. xHCI
+controllers without MSI-X use event-ring polling so Intel PCH controllers
+remain usable. The visible
+pointer is drawn on the focused framebuffer. Bluetooth, hot-plug discovery,
+report-only HID devices and simultaneous keyboard and mouse interfaces on a
+single composite device are not covered by this path.
+
+From `lexell/kernel-poc`, run `python3 tests/test_kvm_lexdesk_usb_input.py
+/path/to/desktop.img` to verify workspace switching and pointer movement from
+framebuffer pixels with PS/2 disabled. The test uses a snapshot of the image.
+
+### Diagnostic desktop boot
+
+`build_lexos_image.sh --diag-pause` adds `/etc/diag_pause` to the initrd and
+three Limine desktop entries: the requested resolution, the firmware-native
+video mode and 1024x768. After `lexinit` launches non-desktop services and prints its
+diagnostics, it pauses before spawning `lexui-host`. When the boot is clean
+(USB xHCI driver reported no warnings/failures via `/tmp/xhci_diag` and lexinit
+has no config error), it launches LexDesk immediately without waiting. If
+warnings/errors were reported, it waits indefinitely for a key so the log remains
+visible for inspection. Normal builds omit this option and launch directly.
+
 ## LexDesk (`lexui-host --desk`)
 
 Starting `lexui-host --desk` (as `lexinit` does in desktop mode) prints
@@ -208,6 +240,7 @@ Keybindings (Super is either `Super`/`Meta` or `Alt+Shift`):
 | `Super+Space` | Toggle launcher palette (`Enter` new terminal, `T` Taskman, `A` LXA, `S` SQL Studio, `H` Htop, `Esc` close) |
 | `Super+T` | Launch `lexui_taskman` via the Unix socket (`/run/lexui.sock`) |
 | `Super+A` | Launch `lexui_lxa` |
+| `Super+W` | Quit the active full-screen app, or close the focused tile when no app is visible |
 | `Super+Q` | Close the focused tile (if the last tile closes, a fresh terminal spawns) |
 | `Super+H/L/K/J` | Focus previous/next tile (also arrow keys) |
 | `Super+1..9` | Switch the focused monitor's workspace/tab, spawning a terminal if that workspace is empty |

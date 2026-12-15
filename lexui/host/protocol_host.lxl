@@ -33,10 +33,17 @@ pub type ClientConn = record {
     pub id: plat_types.ClientId
     pub isControl: bool
     pub open: bool
+    pub workspace: int
     pub rxBuf: []byte
     pub rxPos: int
     pub txBuf: []byte
     pub ownedPtyIds: []plat_types.PtyId
+}
+
+pub type AppRootBinding = value record {
+    pub workspace: int
+    pub rootId: u32
+    pub clientId: plat_types.ClientId
 }
 
 pub type PendingBarrier = value record {
@@ -74,6 +81,9 @@ pub type ProtoHostState = record {
     pub vrCommits: []PendingVrCommit
     pub appRootId: u32
     pub activeAppClientId: u32
+    pub activeWorkspace: int
+    pub appRoots: []AppRootBinding
+    pub pendingAppWorkspaces: []int
     pub windows: []HostWindow
     pub openedWindowIds: []int
     pub closedWindowIds: []int
@@ -115,6 +125,9 @@ pub fn newProtoHostState(): ProtoHostState {
         vrCommits: [],
         appRootId: u32(0),
         activeAppClientId: plat_types.NULL_ID,
+        activeWorkspace: 1,
+        appRoots: [],
+        pendingAppWorkspaces: [],
         windows: [],
         openedWindowIds: [],
         closedWindowIds: [],
@@ -435,13 +448,44 @@ pub fn sendWindowCloseReqUpOp(st: mut &ProtoHostState, host: mut &platform.PlatH
 
 pub fn onClientConnected(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                          cid: plat_types.ClientId, isControl: bool, m: plat_types.SurfaceMetrics) {
+    var ws = st.activeWorkspace
+    if !isControl && len(st.pendingAppWorkspaces) > 0 {
+        ws = st.pendingAppWorkspaces[0]
+        var rest: []int = []
+        for i in 1..len(st.pendingAppWorkspaces) {
+            append(mut &rest, st.pendingAppWorkspaces[i])
+        }
+        st.pendingAppWorkspaces = rest
+    }
     append(mut &st.clients, ClientConn{
-        id: cid, isControl: isControl, open: true, rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: []
+        id: cid, isControl: isControl, open: true, workspace: ws,
+        rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: []
     })
     if !isControl {
-        st.activeAppClientId = cid
+        if ws == st.activeWorkspace { st.activeAppClientId = cid }
         sendSurfaceInfo(st, host, cid, m)
     }
+}
+
+pub fn setActiveWorkspace(st: mut &ProtoHostState, ws: int) {
+    st.activeWorkspace = ws
+    var foundRoot = u32(0)
+    var foundClient = plat_types.NULL_ID
+    for b in st.appRoots {
+        if b.workspace == ws {
+            for i in 0..len(st.clients) {
+                if st.clients[i].open && st.clients[i].id == b.clientId {
+                    foundRoot = b.rootId
+                    foundClient = b.clientId
+                    break
+                }
+            }
+        }
+    }
+    st.appRootId = foundRoot
+    st.activeAppClientId = foundClient
+    st.needLayout = true
+    st.needRender = true
 }
 
 pub fn onClientClosed(st: mut &ProtoHostState, host: mut &platform.PlatHost, cid: plat_types.ClientId) {
@@ -453,23 +497,49 @@ pub fn onClientClosed(st: mut &ProtoHostState, host: mut &platform.PlatHost, cid
         }
         st.clients[ci].ownedPtyIds = []
     }
-    if st.activeAppClientId == cid {
-        st.activeAppClientId = plat_types.NULL_ID
-        for i in 0..len(st.clients) {
-            if st.clients[i].open && !st.clients[i].isControl {
-                st.activeAppClientId = st.clients[i].id
-                break
-            }
+    var removedRoot = u32(0)
+    var keptRoots: []AppRootBinding = []
+    for b in st.appRoots {
+        if b.clientId == cid {
+            if b.workspace == st.activeWorkspace { removedRoot = b.rootId }
+        } else {
+            append(mut &keptRoots, b)
         }
-        if st.activeAppClientId == plat_types.NULL_ID {
-            st.vrCommits = []
-            for wi in 0..len(st.windows) {
-                if st.windows[wi].active {
-                    st.windows[wi].active = false
-                    append(mut &st.closedWindowIds, st.windows[wi].winId)
+    }
+    st.appRoots = keptRoots
+    let wasActive = st.activeAppClientId == cid
+    if wasActive {
+        st.activeAppClientId = plat_types.NULL_ID
+        for b in st.appRoots {
+            if b.workspace == st.activeWorkspace {
+                for i in 0..len(st.clients) {
+                    if st.clients[i].open && st.clients[i].id == b.clientId {
+                        st.activeAppClientId = b.clientId
+                        st.appRootId = b.rootId
+                        break
+                    }
                 }
             }
         }
+    }
+    if removedRoot != 0 && st.appRootId == removedRoot {
+        st.appRootId = u32(0)
+        st.needLayout = true
+        st.needRender = true
+    }
+    if wasActive && st.activeAppClientId == plat_types.NULL_ID {
+        st.vrCommits = []
+        for wi in 0..len(st.windows) {
+            if st.windows[wi].active {
+                st.windows[wi].active = false
+                append(mut &st.closedWindowIds, st.windows[wi].winId)
+            }
+        }
+        if st.appRootId != u32(0) {
+            st.appRootId = u32(0)
+        }
+        st.needLayout = true
+        st.needRender = true
     }
     platform.plat_client_close(host, cid)
 }
@@ -1045,13 +1115,24 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             let sy = rd.axisSpec()
             let _idx = ar.mount(id, parentId, prevSibId, kind, flags, styleId, pad, gap, sx, sy)
             if parentId == u32(0) && kind != arena.KIND_OVERLAY && !isSecondaryWindowRoot(st, id) {
-                st.appRootId = id
+                let ciMount = findClientIdx(st, cid)
+                let cws = if ciMount >= 0 { st.clients[ciMount].workspace } else { st.activeWorkspace }
+                var kept: []AppRootBinding = []
+                for b in st.appRoots {
+                    if b.workspace != cws && b.clientId != cid { append(mut &kept, b) }
+                }
+                append(mut &kept, AppRootBinding{workspace: cws, rootId: id, clientId: cid})
+                st.appRoots = kept
+                if cws == st.activeWorkspace { st.appRootId = id }
             }
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_UNMOUNT {
             let id = rd.u32()
             ar.unmount(id)
+            var kept: []AppRootBinding = []
+            for b in st.appRoots { if b.rootId != id { append(mut &kept, b) } }
+            st.appRoots = kept
             if st.appRootId == id { st.appRootId = u32(0) }
             st.needLayout = true
             st.needRender = true

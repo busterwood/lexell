@@ -6,7 +6,7 @@
  *     inheritance; USB 3.x hubs use the SuperSpeed hub descriptor (0x2A),
  *     SET_HUB_DEPTH, and slot-context Hub/ports fields (physical USB3 hub
  *     topologies remain less exercised than the QEMU USB2 gate).
- *   - USB HID boot keyboard -> kernel TTY byte injection (SYS_LEXELL_TTY_INJECT)
+ *   - USB boot keyboard + mouse -> /dev/input0, or keyboard -> TTY in console mode
  *     using the interrupt-IN endpoint when available (GET_REPORT fallback).
  *   - USB BOT mass storage -> kernel /dev/sda block device via shared memory
  *     (SYS_LEXELL_BLK3_ATTACH / SYS_LEXELL_BLK3_KICK) generic Ring-3 block ABI, with READ/WRITE(16),
@@ -31,14 +31,33 @@
 #include <sys/stat.h>
 #include "scsi_cdb.h"
 
+static int g_diag_issues = 0;
+#define DIAG_WARN(...) do { g_diag_issues++; printf(__VA_ARGS__); } while (0)
+#define DIAG_FAIL(...) do { g_diag_issues++; printf(__VA_ARGS__); } while (0)
+
+static void write_boot_diag_status(void) {
+    int fd = open("/tmp/xhci_diag", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    char buf[32];
+    if (g_diag_issues == 0) {
+        (void)write(fd, "clean\n", 6);
+    } else {
+        int n = snprintf(buf, sizeof(buf), "issues=%d\n", g_diag_issues);
+        if (n > 0) (void)write(fd, buf, (size_t)n);
+    }
+    close(fd);
+}
+
 #define SYS_LEXELL_SETUP_RINGS      450L
 #define SYS_LEXELL_PARK             451L
 #define SYS_LEXELL_VFIO_CLAIM       460L
 #define SYS_LEXELL_VFIO_BIND_IRQ    461L
 #define SYS_LEXELL_VFIO_RELEASE     462L
+#define SYS_LEXELL_VFIO_POLL_FAULTS 463L
 #define SYS_LEXELL_BLK3_ATTACH      476L
 #define SYS_LEXELL_BLK3_KICK        477L
 #define SYS_LEXELL_TTY_INJECT       478L
+#define SYS_LEXELL_INPUT_PUSH       479L
 
 #define LXL_CQE_F_IRQ               (1U << 0)
 #define CQ_RING_MASK                255U
@@ -54,10 +73,14 @@
 
 #define XHCI_CMD_RS                 (1U << 0)
 #define XHCI_CMD_HCRST              (1U << 1)
-#define XHCI_CMD_INTE               (1U << 2)
+#define XHCI_CMD_EIE                (1U << 2)
+#define XHCI_CMD_HSEIE              (1U << 3)
 #define XHCI_STS_HCH                (1U << 0)
+#define XHCI_STS_HSE                (1U << 2)
 #define XHCI_STS_EINT               (1U << 3)
+#define XHCI_STS_PCD                (1U << 4)
 #define XHCI_STS_CNR                (1U << 11)
+#define XHCI_STS_RW1C_ERR           (XHCI_STS_HSE | XHCI_STS_EINT | XHCI_STS_PCD)
 
 #define XHCI_PORTSC_CCS             (1U << 0)
 #define XHCI_PORTSC_PED             (1U << 1)
@@ -68,6 +91,8 @@
 #define XHCI_PORTSC_W1C_MASK        0x00FE0000U
 
 #define XHCI_INTR_IMAN              0x00U
+#define XHCI_INTR_IMAN_IP           (1U << 0)
+#define XHCI_INTR_IMAN_IE           (1U << 1)
 #define XHCI_INTR_IMOD              0x04U
 #define XHCI_INTR_ERSTSZ            0x08U
 #define XHCI_INTR_ERSTBA            0x10U
@@ -94,7 +119,11 @@
 #define TRB_CC_SHORT_PACKET         13U
 #define TRB_CC_STALL                6U
 
-/* DMA layout within the 64 KiB LexVFIO DMA arena */
+#define XHCI_LEGACY_CONTROL_OFFSET  0x04U
+#define XHCI_LEGACY_DISABLE_SMI     ((0x7U << 1) | (0xffU << 5) | (0x7U << 17))
+#define XHCI_LEGACY_SMI_EVENTS      (0x7U << 29)
+
+/* Fixed 64 KiB control layout at the start of the 512 KiB LexVFIO DMA arena */
 #define DMA_OFF_DCBAA               0x0000U
 #define DMA_OFF_INPUT_CTX           0x1000U
 #define DMA_OFF_CMD_RING            0x2000U
@@ -110,6 +139,8 @@
 #define DMA_OFF_HID_BUF             0xD480U
 #define DMA_OFF_BULK_BUF            0xE000U
 #define DMA_BULK_MAX                0x2000U
+#define DMA_OFF_SP_BASE             0x10000U
+#define MAX_SP_SUPPORTED            112U
 
 #define RING_TRB_COUNT              64U
 #define MAX_SLOTS_SUPPORTED         12U
@@ -274,6 +305,7 @@ struct usb_dev_info {
     uint16_t ep0_mps;
     struct xhci_ring ep0_ring;
     int      has_hid_kbd;
+    int      has_hid_mouse;
     uint8_t  hid_iface;
     uint8_t  hid_ep_dci;
     uint16_t hid_mps;
@@ -315,15 +347,32 @@ static int g_boot_part = 2;
 static int g_ambiguous_msc = 0;
 static int g_duplicate_msc = 0;
 static int g_msc_match_count = 0;
-static struct usb_dev_info *g_hid = NULL;
+static struct usb_dev_info *g_mouse = NULL;
+static uint8_t g_mouse_buttons;
+static int g_desktop_input;
 static uint8_t g_bounce[DMA_BULK_MAX];
 
+static inline void clflush_range(const void *p, size_t len) {
+    const uintptr_t start = (uintptr_t)p & ~(uintptr_t)63U;
+    const uintptr_t end = (uintptr_t)p + len;
+    for (uintptr_t a = start; a < end; a += 64U)
+        __builtin_ia32_clflush((const void *)a);
+    __sync_synchronize();
+}
 static inline uint8_t mmio_r8(uint64_t addr) { return *(volatile uint8_t *)(uintptr_t)addr; }
 static inline uint32_t mmio_r32(uint64_t addr) { return *(volatile uint32_t *)(uintptr_t)addr; }
 static inline void mmio_w32(uint64_t addr, uint32_t v) { *(volatile uint32_t *)(uintptr_t)addr = v; }
+static inline uint64_t mmio_r64(uint64_t addr) {
+    /* Match Linux's lo/hi access style for xHCI 64-bit registers; some PCIe
+     * root complexes do not preserve semantics for a single 8-byte MMIO TLP. */
+    uint32_t lo = mmio_r32(addr);
+    uint32_t hi = mmio_r32(addr + 4U);
+    return (uint64_t)lo | ((uint64_t)hi << 32);
+}
 static inline void mmio_w64(uint64_t addr, uint64_t v) {
-    mmio_w32(addr, (uint32_t)(v & 0xffffffffULL));
-    mmio_w32(addr + 4ULL, (uint32_t)(v >> 32));
+    mmio_w32(addr, (uint32_t)v);
+    mmio_w32(addr + 4U, (uint32_t)(v >> 32));
+    __sync_synchronize();
 }
 static inline uint32_t be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
@@ -354,23 +403,42 @@ static int collect_free_xhci(uint32_t *bdfs, uint16_t *sids, int max) {
     buf[used] = '\0';
     int count = 0;
     int overflow = 0;
+    int pci_lines = 0;
+    int xhci_lines = 0;
+    char first_line[160];
+    first_line[0] = '\0';
     char *line = buf;
     while (line && *line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
-        if (strstr(line, "class=0x0c0330") && strstr(line, "owner=free") && strstr(line, "msix=1")) {
-            unsigned int bus = 0, dev = 0, func = 0;
-            if (sscanf(line, "bdf=%x:%x.%x", &bus, &dev, &func) == 3) {
-                if (count < max) {
-                    bdfs[count] = ((bus & 0xffU) << 16) | ((dev & 0xffU) << 8) | (func & 0xffU);
-                    sids[count] = (uint16_t)(((bus & 0xffU) << 8) | ((dev & 0x1fU) << 3) | (func & 0x07U));
-                    count++;
+        if (*line != '\0') {
+            pci_lines++;
+            if (first_line[0] == '\0') (void)snprintf(first_line, sizeof(first_line), "%s", line);
+        }
+        if (strstr(line, "class=0x0c0330")) {
+            xhci_lines++;
+            if (!strstr(line, "owner=free")) {
+                DIAG_WARN("[xhci_drv] WARN: xHCI not free: %s\n", line);
+            } else {
+                unsigned int bus = 0, dev = 0, func = 0;
+                if (sscanf(line, "bdf=%x:%x.%x", &bus, &dev, &func) == 3) {
+                    if (count < max) {
+                        bdfs[count] = ((bus & 0xffU) << 16) | ((dev & 0xffU) << 8) | (func & 0xffU);
+                        sids[count] = (uint16_t)(((bus & 0xffU) << 8) | ((dev & 0x1fU) << 3) | (func & 0x07U));
+                        count++;
+                    } else {
+                        overflow = 1;
+                    }
                 } else {
-                    overflow = 1;
+                    DIAG_WARN("[xhci_drv] WARN: malformed xHCI line: %s\n", line);
                 }
             }
         }
         line = nl ? (nl + 1) : NULL;
+    }
+    if (count == 0) {
+        printf("[xhci_drv] INFO: /proc/pci lines=%d xhci_lines=%d first=%s\n",
+               pci_lines, xhci_lines, first_line[0] ? first_line : "(empty)");
     }
     free(buf);
     if (overflow) return -2;
@@ -442,11 +510,14 @@ static uint64_t ring_push_trb(struct xhci_ring *r, uint64_t param, uint32_t stat
 
 static void ring_doorbell(struct xhci_ctrl *xc, uint32_t slot_id, uint32_t target) {
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    mmio_w32(xc->db_base + (uint64_t)slot_id * 4ULL, target);
+    uint64_t db = xc->db_base + (uint64_t)slot_id * 4ULL;
+    mmio_w32(db, target);
+    (void)mmio_r32(db); /* flush posted doorbell write */
 }
 
 static struct xhci_ctrl *g_ctrls = NULL;
 static int g_ctrl_count = 0;
+static int g_doorbell_log = 1;
 
 static void drain_lexring_cqs(struct xhci_ctrl *xc) {
     (void)xc;
@@ -510,14 +581,16 @@ static int wait_xhci_event(struct xhci_ctrl *xc, long timeout_ms, struct xhci_tr
                     xc->ev_deq = 0U;
                     xc->ev_ccs ^= 1U;
                 }
-                uint64_t new_erdp = xc->info.dma_iova + DMA_OFF_EVENT_RING + (uint64_t)xc->ev_deq * 16ULL;
-                mmio_w64(xc->intr0_base + XHCI_INTR_ERDP, new_erdp | (1ULL << 3));
-                mmio_w32(xc->intr0_base + XHCI_INTR_IMAN, 0x3U);
                 uint32_t sts = mmio_r32(xc->op_base + XHCI_OP_USBSTS);
                 if ((sts & XHCI_STS_EINT) != 0) {
                     xc->eint_seen++;
                     mmio_w32(xc->op_base + XHCI_OP_USBSTS, XHCI_STS_EINT);
                 }
+                uint64_t new_erdp = xc->info.dma_iova + DMA_OFF_EVENT_RING + (uint64_t)xc->ev_deq * 16ULL;
+                mmio_w64(xc->intr0_base + XHCI_INTR_ERDP, new_erdp | (1ULL << 3));
+                uint32_t iman = mmio_r32(xc->intr0_base + XHCI_INTR_IMAN);
+                mmio_w32(xc->intr0_base + XHCI_INTR_IMAN,
+                         iman | XHCI_INTR_IMAN_IP | XHCI_INTR_IMAN_IE);
                 if (hid_dispatch_event(xc, ev_out)) continue;
                 return 0;
             }
@@ -533,7 +606,19 @@ static int xhci_run_cmd(struct xhci_ctrl *xc, uint64_t param, uint32_t status, u
                         int require_irq_cqe, struct xhci_trb *ev_out) {
     if (xc->fatal) return -1;
     uint64_t cmd_iova = ring_push_trb(&xc->cmd_ring, param, status, control);
+    __sync_synchronize();
+    clflush_range((const void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_CMD_RING),
+                  RING_TRB_COUNT * sizeof(struct xhci_trb));
+    clflush_range((const void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_EVENT_RING),
+                  RING_TRB_COUNT * sizeof(struct xhci_trb));
     ring_doorbell(xc, 0U, 0U);
+    if (g_doorbell_log) {
+        g_doorbell_log = 0;
+        printf("[xhci_drv] doorbell db_off=%llx sts=%x crcr=%llx\n",
+               (unsigned long long)(xc->db_base - xc->cap_base),
+               mmio_r32(xc->op_base + XHCI_OP_USBSTS),
+               (unsigned long long)mmio_r64(xc->op_base + XHCI_OP_CRCR));
+    }
     uint64_t deadline = mono_ms() + (uint64_t)XFER_TIMEOUT_MS;
     for (;;) {
         long remain = (long)(deadline > mono_ms() ? deadline - mono_ms() : 1);
@@ -577,11 +662,159 @@ static void release_device_slot(struct xhci_ctrl *xc, struct usb_dev_info *dev) 
     dev->ctrl = NULL;
 }
 
+/* HCSPARAMS2: Max Scratchpad Buffers Lo is bits 31:27, Hi is 25:21.
+ * Bit 26 is Scratchpad Restore, not part of the count. */
+static uint32_t scratchpad_count(uint32_t hcs2) {
+    return (hcs2 >> 27) | (((hcs2 >> 21) & 31U) << 5);
+}
+
+/* Historical decoding used before the HCSPARAMS2 field order was corrected.
+ * Keep it only to over-provision the pointer array on unknown firmware. */
+static uint32_t scratchpad_count_legacy(uint32_t hcs2) {
+    return ((hcs2 >> 21) & 31U) | (((hcs2 >> 27) & 31U) << 5);
+}
+
+/* Scratchpad buffers live in the enlarged VFIO DMA arena after the fixed
+ * control/ring/context region (64 KiB). The pointer array fits in page 0
+ * after the DCBAA. All addresses consumed by the controller are IOVAs. */
+#define DMA_OFF_SP_ARRAY 0x800U
+#define SP_PAGE_BYTES 4096U
+_Static_assert((MAX_SLOTS_SUPPORTED + 1) * sizeof(uint64_t) <= DMA_OFF_SP_ARRAY,
+               "DCBAA overlaps scratchpad array");
+_Static_assert(DMA_OFF_SP_ARRAY + MAX_SP_SUPPORTED * sizeof(uint64_t) <= DMA_OFF_INPUT_CTX,
+               "scratchpad array overlaps input context");
+_Static_assert(DMA_OFF_BULK_BUF + DMA_BULK_MAX <= DMA_OFF_SP_BASE,
+               "scratchpads overlap fixed DMA buffers");
+_Static_assert(DMA_OFF_SP_BASE % SP_PAGE_BYTES == 0, "scratchpad alignment");
+
+static int setup_scratchpads(struct xhci_ctrl *xc, uint32_t count, uint32_t pages) {
+    if (!count) return 0;
+    const uint32_t capacity = xc->info.dma_size > DMA_OFF_SP_BASE
+        ? (xc->info.dma_size - DMA_OFF_SP_BASE) / SP_PAGE_BYTES : 0U;
+    if (!(pages & 1U) || count > capacity || count > MAX_SP_SUPPORTED ||
+        (xc->info.dma_iova & (SP_PAGE_BYTES - 1U)) ||
+        (xc->info.dma_va & (SP_PAGE_BYTES - 1U))) {
+        DIAG_WARN("[xhci_drv] WARN: scratchpads=%u capacity=%u PAGESIZE=0x%x dma=%u\n",
+               count, capacity, pages, xc->info.dma_size);
+        return -1;
+    }
+    volatile uint64_t *array = (volatile uint64_t *)(uintptr_t)(xc->info.dma_va + DMA_OFF_SP_ARRAY);
+    volatile uint64_t *dcbaa = (volatile uint64_t *)(uintptr_t)(xc->info.dma_va + DMA_OFF_DCBAA);
+    for (uint32_t i = 0; i < count; i++)
+        array[i] = xc->info.dma_iova + DMA_OFF_SP_BASE + i * SP_PAGE_BYTES;
+    dcbaa[0] = xc->info.dma_iova + DMA_OFF_SP_ARRAY;
+    printf("[xhci_drv] scratchpads=%u page=4096 slots=%u\n", count, xc->max_slots);
+    return 0;
+}
+
+static void xhci_legacy_handoff(struct xhci_ctrl *xc, uint32_t hccparams1, uint64_t barMap) {
+    uint32_t xecp = (hccparams1 >> 16) & 0xffffU;
+    if (xecp == 0U) {
+        printf("[xhci_drv] legacy=none\n");
+        return;
+    }
+    uint64_t end = xc->cap_base + barMap;
+    uint64_t p = xc->cap_base + (uint64_t)xecp * 4ULL;
+    for (int i = 0; i < 64; i++) {
+        if (p + 8ULL > end) break;
+        uint32_t v = mmio_r32(p);
+        uint32_t id = v & 0xffU;
+        uint32_t next = (v >> 8) & 0xffU;
+        if (id == 0U) break;
+        if (id == 1U) {
+            uint32_t ctlsts = mmio_r32(p + 4ULL);
+            printf("[xhci_drv] legacy usblegsup=%08x ctlsts=%08x\n", v, ctlsts);
+            if ((v & (1U << 24)) == 0U) {
+                mmio_w32(p, v | (1U << 24));
+                uint64_t deadline = mono_ms() + 100ULL;
+                while ((mmio_r32(p) & (1U << 16)) != 0U && mono_ms() < deadline) {
+                    sleep_us(100);
+                }
+            }
+            uint32_t after = mmio_r32(p);
+            uint32_t ctl = mmio_r32(p + XHCI_LEGACY_CONTROL_OFFSET);
+            ctl &= XHCI_LEGACY_DISABLE_SMI;
+            ctl |= XHCI_LEGACY_SMI_EVENTS;
+            mmio_w32(p + XHCI_LEGACY_CONTROL_OFFSET, ctl);
+            uint32_t ctl_after = mmio_r32(p + XHCI_LEGACY_CONTROL_OFFSET);
+            printf("[xhci_drv] legacy bios=%u os=%u ctlsts=%08x->%08x\n",
+                   (after >> 16) & 1U, (after >> 24) & 1U, ctlsts, ctl_after);
+            if ((after & (1U << 16)) != 0U) {
+                DIAG_WARN("[xhci_drv] WARN: BIOS still owns xHCI usblegsup=%08x\n", after);
+            }
+            return;
+        }
+        if (next == 0U) break;
+        p += (uint64_t)next * 4ULL;
+    }
+    printf("[xhci_drv] legacy=none\n");
+}
+
+static void print_wrapped(const char *prefix, const char *text) {
+    size_t col = 13U + strlen(prefix);
+    printf("[xhci_drv] %s", prefix);
+    const char *p = text;
+    while (p && *p) {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p && *p != ' ') p++;
+        size_t len = (size_t)(p - start);
+        if (col + 1U + len > 86U) {
+            printf("\n[xhci_drv] %s ", prefix);
+            col = 14U + strlen(prefix);
+        } else {
+            putchar(' ');
+            col++;
+        }
+        fwrite(start, 1U, len, stdout);
+        col += len;
+    }
+    putchar('\n');
+}
+
+static void print_pci_state(const char *tag) {
+    int fd = open("/proc/pci", O_RDONLY);
+    if (fd < 0) return;
+    size_t cap = 65536U;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { close(fd); return; }
+    size_t used = 0;
+    while (used + 1U < cap) {
+        ssize_t n = read(fd, buf + used, cap - 1U - used);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strstr(line, "class=0x0c0330") && strstr(line, "owner=vfio"))
+            print_wrapped(tag, line);
+        line = nl ? (nl + 1) : NULL;
+    }
+    free(buf);
+}
+
+static void print_vfio_faults(const char *tag) {
+    struct VfioFaultInfo fi;
+    memset(&fi, 0, sizeof(fi));
+    if (syscall(SYS_LEXELL_VFIO_POLL_FAULTS, (long)&fi) != 0) {
+        printf("[xhci_drv] %s poll_faults rc failed errno=%d\n", tag, errno);
+        return;
+    }
+    printf("[xhci_drv] %s iommu_faults=%llu sid=%04x reason=%u addr=%llx\n", tag,
+           (unsigned long long)fi.fault_count, fi.last_fault_sid, fi.last_fault_reason,
+           (unsigned long long)fi.last_fault_addr);
+}
+
 static int xhci_hw_init(struct xhci_ctrl *xc) {
     uint64_t cap = xc->info.bar0_va;
     uint64_t barMap = xc->info.bar0_mapped;
     if (xc->info.dma_size < 0x10000U || barMap < 0x40ULL) {
-        printf("[xhci_drv] WARN: controller DMA/BAR window too small (dma=%u bar=%llu)\n",
+        DIAG_WARN("[xhci_drv] WARN: controller DMA/BAR window too small (dma=%u bar=%llu)\n",
                xc->info.dma_size, (unsigned long long)barMap);
         return -1;
     }
@@ -592,20 +825,12 @@ static int xhci_hw_init(struct xhci_ctrl *xc) {
     uint32_t dboff = mmio_r32(cap + 0x14ULL) & ~0x3U;
     uint32_t rtsoff = mmio_r32(cap + 0x18ULL) & ~0x1fU;
 
-    /* Controllers that require scratchpad buffers are not supported with the
-     * fixed 64 KiB VFIO DMA arena; fail this controller explicitly instead of
-     * starting it with an empty DCBAA[0]. */
-    uint32_t spbLo = (hcsparams2 >> 21) & 0x1fU;
-    uint32_t spbHi = (hcsparams2 >> 27) & 0x1fU;
-    uint32_t scratchpads = spbLo | (spbHi << 5);
-    if (scratchpads != 0U) {
-        printf("[xhci_drv] WARN: controller requires %u scratchpad buffers (unsupported)\n", scratchpads);
-        return -1;
-    }
+    uint32_t scratchpads = scratchpad_count(hcsparams2);
+    uint32_t scratchpadsLegacy = scratchpad_count_legacy(hcsparams2);
     uint32_t max_slots = hcsparams1 & 0xffU;
     uint32_t max_ports = (hcsparams1 >> 24) & 0xffU;
     if (caplen < 0x1cU || (uint64_t)caplen > barMap || max_slots == 0U || max_ports == 0U) {
-        printf("[xhci_drv] WARN: invalid capability header (caplen=%u slots=%u ports=%u)\n",
+        DIAG_WARN("[xhci_drv] WARN: invalid capability header (caplen=%u slots=%u ports=%u)\n",
                caplen, max_slots, max_ports);
         return -1;
     }
@@ -614,7 +839,7 @@ static int xhci_hw_init(struct xhci_ctrl *xc) {
     uint64_t dbEnd = (uint64_t)dboff + (uint64_t)(dbSlots + 1U) * 4ULL;
     uint64_t rtEnd = (uint64_t)rtsoff + 0x20ULL + 0x20ULL;
     if (opEnd > barMap || dbEnd > barMap || rtEnd > barMap) {
-        printf("[xhci_drv] WARN: controller register offsets exceed mapped BAR (op=%llu db=%llu rt=%llu bar=%llu)\n",
+        DIAG_WARN("[xhci_drv] WARN: controller register offsets exceed mapped BAR (op=%llu db=%llu rt=%llu bar=%llu)\n",
                (unsigned long long)opEnd, (unsigned long long)dbEnd,
                (unsigned long long)rtEnd, (unsigned long long)barMap);
         return -1;
@@ -625,42 +850,72 @@ static int xhci_hw_init(struct xhci_ctrl *xc) {
     xc->db_base    = cap + dboff;
     xc->rts_base   = cap + rtsoff;
     xc->intr0_base = xc->rts_base + 0x20ULL;
-    xc->max_slots  = max_slots;
+    xc->max_slots  = dbSlots;
     xc->max_ports  = max_ports;
     xc->ctx_stride = ((hccparams1 >> 2) & 1U) ? 64U : 32U;
     xc->tr_ring_used = 0U;
     xc->irq_seen = 0ULL;
     xc->eint_seen = 0ULL;
 
+    printf("[xhci_drv] caps caplen=%u slots=%u ports=%u hcs2=%08x sp=%u/%u\n",
+           caplen, max_slots, max_ports, hcsparams2, scratchpads, scratchpadsLegacy);
+    printf("[xhci_drv] layout bar=%llx dboff=%x rtsoff=%x hcc1=%08x\n",
+           (unsigned long long)barMap, dboff, rtsoff, hccparams1);
+    xhci_legacy_handoff(xc, hccparams1, barMap);
+
     uint32_t cmd = mmio_r32(xc->op_base + XHCI_OP_USBCMD);
     mmio_w32(xc->op_base + XHCI_OP_USBCMD, cmd & ~XHCI_CMD_RS);
+    uint64_t deadline = mono_ms() + 100ULL;
     int halted = 0;
-    for (int i = 0; i < 1000000; i++) {
+    while (mono_ms() < deadline) {
         if ((mmio_r32(xc->op_base + XHCI_OP_USBSTS) & XHCI_STS_HCH) != 0) { halted = 1; break; }
         __builtin_ia32_pause();
     }
-    if (!halted) return -1;
+    if (!halted) {
+        DIAG_WARN("[xhci_drv] WARN: halt timeout cmd=%08x sts=%08x\n",
+               mmio_r32(xc->op_base + XHCI_OP_USBCMD),
+               mmio_r32(xc->op_base + XHCI_OP_USBSTS));
+        return -1;
+    }
 
     mmio_w32(xc->op_base + XHCI_OP_USBCMD, XHCI_CMD_HCRST);
+    /* Intel PCH xHCI needs a short no-MMIO delay after asserting HCRST. */
+    sleep_us(1000);
+    deadline = mono_ms() + 1000ULL;
     int ready = 0;
-    for (int i = 0; i < 5000000; i++) {
-        if ((mmio_r32(xc->op_base + XHCI_OP_USBCMD) & XHCI_CMD_HCRST) == 0 &&
-            (mmio_r32(xc->op_base + XHCI_OP_USBSTS) & XHCI_STS_CNR) == 0) {
+    while (mono_ms() < deadline) {
+        uint32_t c = mmio_r32(xc->op_base + XHCI_OP_USBCMD);
+        uint32_t s = mmio_r32(xc->op_base + XHCI_OP_USBSTS);
+        if ((c & XHCI_CMD_HCRST) == 0U && (s & XHCI_STS_CNR) == 0U) {
             ready = 1;
             break;
         }
-        __builtin_ia32_pause();
+        sleep_us(100);
     }
-    if (!ready) return -1;
+    if (!ready) {
+        DIAG_WARN("[xhci_drv] WARN: reset timeout cmd=%08x sts=%08x\n",
+               mmio_r32(xc->op_base + XHCI_OP_USBCMD),
+               mmio_r32(xc->op_base + XHCI_OP_USBSTS));
+        return -1;
+    }
+    mmio_w32(xc->op_base + XHCI_OP_USBSTS, XHCI_STS_RW1C_ERR);
+    printf("[xhci_drv] post_reset cmd=%08x sts=%08x\n",
+           mmio_r32(xc->op_base + XHCI_OP_USBCMD),
+           mmio_r32(xc->op_base + XHCI_OP_USBSTS));
 
+    uint32_t pagesize = mmio_r32(xc->op_base + 0x08U);
     memset((void *)(uintptr_t)xc->info.dma_va, 0, xc->info.dma_size);
-    uint32_t slots_en = (xc->max_slots < MAX_SLOTS_SUPPORTED) ? xc->max_slots : MAX_SLOTS_SUPPORTED;
-    mmio_w32(xc->op_base + XHCI_OP_CONFIG, slots_en);
+    uint32_t spAlloc = scratchpads > scratchpadsLegacy ? scratchpads : scratchpadsLegacy;
+    if (setup_scratchpads(xc, spAlloc, pagesize) != 0) return -1;
+    mmio_w32(xc->op_base + XHCI_OP_CONFIG, xc->max_slots);
     mmio_w32(xc->op_base + XHCI_OP_DNCTRL, 0U);
-    mmio_w64(xc->op_base + XHCI_OP_DCBAAP, xc->info.dma_iova + DMA_OFF_DCBAA);
-
     init_ring(xc, &xc->cmd_ring, DMA_OFF_CMD_RING);
     mmio_w64(xc->op_base + XHCI_OP_CRCR, (xc->info.dma_iova + DMA_OFF_CMD_RING) | 1ULL);
+    mmio_w64(xc->op_base + XHCI_OP_DCBAAP, xc->info.dma_iova + DMA_OFF_DCBAA);
+    __sync_synchronize();
+    uint32_t cfg_rb = mmio_r32(xc->op_base + XHCI_OP_CONFIG);
+    uint64_t dcbaa_rb = mmio_r64(xc->op_base + XHCI_OP_DCBAAP);
+    uint64_t crcr_rb = mmio_r64(xc->op_base + XHCI_OP_CRCR);
 
     xc->ev_ring = (volatile struct xhci_trb *)(uintptr_t)(xc->info.dma_va + DMA_OFF_EVENT_RING);
     xc->ev_deq  = 0U;
@@ -670,20 +925,63 @@ static int xhci_hw_init(struct xhci_ctrl *xc) {
     erst[0].seg_addr = xc->info.dma_iova + DMA_OFF_EVENT_RING;
     erst[0].seg_size = RING_TRB_COUNT;
     erst[0].rsvd     = 0U;
+    __sync_synchronize();
 
     mmio_w32(xc->intr0_base + XHCI_INTR_IMOD, 0U);
     mmio_w32(xc->intr0_base + XHCI_INTR_ERSTSZ, 1U);
-    mmio_w64(xc->intr0_base + XHCI_INTR_ERDP, xc->info.dma_iova + DMA_OFF_EVENT_RING);
     mmio_w64(xc->intr0_base + XHCI_INTR_ERSTBA, xc->info.dma_iova + DMA_OFF_ERST);
-    mmio_w32(xc->intr0_base + XHCI_INTR_IMAN, 0x3U);
+    mmio_w64(xc->intr0_base + XHCI_INTR_ERDP, xc->info.dma_iova + DMA_OFF_EVENT_RING);
+    uint32_t iman_init = mmio_r32(xc->intr0_base + XHCI_INTR_IMAN);
+    mmio_w32(xc->intr0_base + XHCI_INTR_IMAN, iman_init | XHCI_INTR_IMAN_IE);
+    __sync_synchronize();
+    clflush_range((const void *)(uintptr_t)xc->info.dma_va, 0x3000U);
+    printf("[xhci_drv] rings cfg=%x dcbaap=%llx crcr=%llx\n",
+           cfg_rb, (unsigned long long)dcbaa_rb, (unsigned long long)crcr_rb);
+    printf("[xhci_drv] regs erstsz=%x sts=%x iman=%x\n",
+           mmio_r32(xc->intr0_base + XHCI_INTR_ERSTSZ),
+           mmio_r32(xc->op_base + XHCI_OP_USBSTS),
+           mmio_r32(xc->intr0_base + XHCI_INTR_IMAN));
+    printf("[xhci_drv] intr erstba=%llx erdp=%llx\n",
+           (unsigned long long)mmio_r64(xc->intr0_base + XHCI_INTR_ERSTBA),
+           (unsigned long long)mmio_r64(xc->intr0_base + XHCI_INTR_ERDP));
+    printf("[xhci_drv] erst0=%llx segs=%x\n",
+           (unsigned long long)erst[0].seg_addr, erst[0].seg_size);
 
-    mmio_w32(xc->op_base + XHCI_OP_USBCMD, XHCI_CMD_RS | XHCI_CMD_INTE);
+    mmio_w32(xc->op_base + XHCI_OP_USBCMD, XHCI_CMD_RS | XHCI_CMD_EIE);
+    uint64_t t0 = mono_ms();
     int running = 0;
-    for (int i = 0; i < 1000000; i++) {
-        if ((mmio_r32(xc->op_base + XHCI_OP_USBSTS) & XHCI_STS_HCH) == 0) { running = 1; break; }
-        __builtin_ia32_pause();
+    int preFail = 0;
+    for (;;) {
+        uint32_t sts = mmio_r32(xc->op_base + XHCI_OP_USBSTS);
+        uint64_t elapsed = mono_ms() - t0;
+        if ((sts & XHCI_STS_HSE) != 0U) {
+            DIAG_WARN("[xhci_drv] WARN: HSE before doorbell sts=%x ms=%llu\n",
+                   sts, (unsigned long long)elapsed);
+            print_vfio_faults("pre-doorbell");
+            preFail = 1;
+            break;
+        }
+        if ((sts & XHCI_STS_HCH) == 0U) {
+            running = 1;
+            if (elapsed >= 100ULL) break;
+        } else if (running) {
+            DIAG_WARN("[xhci_drv] WARN: controller stopped sts=%x ms=%llu\n",
+                   sts, (unsigned long long)elapsed);
+            print_vfio_faults("stopped");
+            preFail = 1;
+            break;
+        } else if (elapsed >= 1000ULL) {
+            break;
+        }
+        sleep_us(200);
     }
-    if (!running) return -1;
+    if (preFail) return -1;
+    if (!running) {
+        DIAG_WARN("[xhci_drv] WARN: start timeout sts=%x\n", mmio_r32(xc->op_base + XHCI_OP_USBSTS));
+        print_vfio_faults("start-timeout");
+        return -1;
+    }
+    printf("[xhci_drv] running sts=%x\n", mmio_r32(xc->op_base + XHCI_OP_USBSTS));
 
     /* Drain any pending shared-ring CQEs instead of discarding them (another
      * already-initialized controller may own earlier notifications). */
@@ -694,10 +992,34 @@ static int xhci_hw_init(struct xhci_ctrl *xc) {
         drain_lexring_cqs(xc);
     }
 
-    struct xhci_trb ev;
-    if (xhci_run_cmd(xc, 0ULL, 0U, (TRB_TYPE_NOOP_CMD << 10), 1, &ev) != 0) {
-        printf("[xhci_drv] WARN: NOOP handshake failed handle=0x%x irq_seen=%llu eint=%llu\n",
-               xc->info.handle, (unsigned long long)xc->irq_seen, (unsigned long long)xc->eint_seen);
+    struct xhci_trb ev = {0};
+    if (xhci_run_cmd(xc, 0ULL, 0U, (TRB_TYPE_NOOP_CMD << 10),
+                     xc->info.has_msix ? 1 : 0, &ev) != 0) {
+        DIAG_WARN("[xhci_drv] WARN: NOOP handshake failed\n");
+        printf("[xhci_drv] handle=0x%x irq_seen=%llu eint=%llu\n",
+               xc->info.handle, (unsigned long long)xc->irq_seen,
+               (unsigned long long)xc->eint_seen);
+        printf("[xhci_drv] sts=%x crcr=%llx dcbaap=%llx\n",
+               mmio_r32(xc->op_base + XHCI_OP_USBSTS),
+               (unsigned long long)mmio_r64(xc->op_base + XHCI_OP_CRCR),
+               (unsigned long long)mmio_r64(xc->op_base + XHCI_OP_DCBAAP));
+        printf("[xhci_drv] event=%x cc=%u cmd_iova=%llx\n",
+               ev.control, ev.status >> 24, (unsigned long long)xc->info.dma_iova + DMA_OFF_CMD_RING);
+        if (xc->ev_ring != NULL) {
+            clflush_range((const void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_EVENT_RING),
+                          RING_TRB_COUNT * sizeof(struct xhci_trb));
+            printf("[xhci_drv] ev0=%llx/%x/%x iman=%x erdp=%llx\n",
+                   (unsigned long long)xc->ev_ring[0].param, xc->ev_ring[0].status,
+                   xc->ev_ring[0].control, mmio_r32(xc->intr0_base + XHCI_INTR_IMAN),
+                   (unsigned long long)mmio_r64(xc->intr0_base + XHCI_INTR_ERDP));
+            printf("[xhci_drv] ev1=%llx/%x/%x cmd0=%llx/%x/%x\n",
+                   (unsigned long long)xc->ev_ring[1].param, xc->ev_ring[1].status,
+                   xc->ev_ring[1].control,
+                   (unsigned long long)xc->cmd_ring.trbs[0].param, xc->cmd_ring.trbs[0].status,
+                   xc->cmd_ring.trbs[0].control);
+        }
+        print_pci_state("pci-fail");
+        print_vfio_faults("noop");
         return -1;
     }
     return 0;
@@ -908,7 +1230,7 @@ static int address_usb_device(
     if (xhci_run_cmd(xc, 0ULL, 0U, (TRB_TYPE_ENABLE_SLOT << 10), 0, &ev) != 0) return -1;
     uint8_t slot_id = (uint8_t)((ev.control >> 24) & 0xffU);
     if (slot_id == 0U) return -1;
-    if (slot_id > MAX_SLOTS_SUPPORTED) {
+    if (slot_id > xc->max_slots) {
         disable_slot(xc, slot_id);
         return -1;
     }
@@ -988,8 +1310,12 @@ static int address_usb_device(
             cur_iface = cfg_buf[off + 2U]; cur_cls = cfg_buf[off + 5U];
             cur_sub = cfg_buf[off + 6U]; cur_proto = cfg_buf[off + 7U];
             last_ep_was_bulk = 0;
-            if (cur_cls == 0x03U && cur_sub == 0x01U && cur_proto == 0x01U) {
-                out_dev->has_hid_kbd = 1; out_dev->hid_iface = cur_iface;
+            if (cfg_buf[off + 3U] != 0U) { cur_cls = 0; } /* alternate setting */
+            if (cur_cls == 3U && cur_sub == 1U && !out_dev->has_hid_kbd && !out_dev->has_hid_mouse &&
+                ((cur_proto == 1U && !g_kbd) || (cur_proto == 2U && g_desktop_input && !g_mouse))) {
+                out_dev->has_hid_kbd = cur_proto == 1U;
+                out_dev->has_hid_mouse = cur_proto == 2U;
+                out_dev->hid_iface = cur_iface;
             } else if (cur_cls == 0x08U && cur_sub == 0x06U && cur_proto == 0x50U) {
                 out_dev->has_msc = 1; out_dev->msc_iface = cur_iface;
             } else if (cur_cls == 0x09U) {
@@ -1007,10 +1333,11 @@ static int address_usb_device(
                 } else if (!last_ep_is_in && out_dev->bulk_out_dci == 0U) {
                     out_dev->bulk_out_dci = (uint8_t)(ep_num * 2U); out_dev->bulk_out_mps = ep_mps;
                 }
-            } else if (cur_cls == 0x03U && cur_sub == 0x01U && cur_proto == 0x01U &&
+            } else if (cur_cls == 3U && cur_iface == out_dev->hid_iface &&
+                       (out_dev->has_hid_kbd || out_dev->has_hid_mouse) && ep_num &&
                        bm_attr == 3U && last_ep_is_in && out_dev->hid_ep_dci == 0U) {
                 out_dev->hid_ep_dci = (uint8_t)(ep_num * 2U + 1U);
-                out_dev->hid_mps = ep_mps;
+                out_dev->hid_mps = ep_mps & 0x7ffU;
                 out_dev->hid_interval = cfg_buf[off + 6U];
                 last_ep_was_bulk = 0;
             } else {
@@ -1034,22 +1361,39 @@ static uint8_t hid_interval_to_xhci(uint8_t speed, uint8_t bInterval) {
     uint32_t bi = bInterval ? (uint32_t)bInterval : 1U;
     if (speed >= 3U) {
         if (bi > 16U) bi = 16U;
-        return (uint8_t)bi;
+        return (uint8_t)(bi - 1U); /* xHCI interval is log2(microframes) */
     }
-    uint32_t uframes = bi * 8U;
-    uint32_t exp = 1U;
-    uint32_t period = 1U;
-    while (period < uframes && exp < 16U) { period <<= 1; exp++; }
-    return (uint8_t)exp;
+    uint8_t exp = 3U;
+    while (bi > 1U) { bi >>= 1; exp++; }
+    return exp;
 }
 
-static int hid_kbd_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
+/* One boot device of each type. Separate cache lines even on a shared xHC. */
+static uint32_t hid_offset(const struct usb_dev_info *dev) {
+    return DMA_OFF_HID_BUF + (dev->has_hid_mouse ? 64U : 0U);
+}
+_Static_assert(DMA_OFF_HID_BUF + 128U <= DMA_OFF_BULK_BUF, "HID overlaps storage");
+
+static uint32_t hid_length(const struct usb_dev_info *dev) {
+    return dev->has_hid_mouse && dev->hid_mps < 8U ? dev->hid_mps : 8U;
+}
+
+static void hid_submit(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
+    dev->hid_trb_iova = ring_push_trb(&dev->hid_ring, xc->info.dma_iova + hid_offset(dev),
+                                     hid_length(dev), (TRB_TYPE_NORMAL << 10) | (1U << 5) | (1U << 2));
+    ring_doorbell(xc, dev->slot_id, dev->hid_ep_dci);
+}
+
+static int hid_boot_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
+    if (dev->has_hid_mouse && dev->hid_mps < 3U) return -1;
     if (usb_control_xfer(xc, dev, 0x21U, 0x0bU, 0U, dev->hid_iface, 0U, NULL) != 0) return -1;
-    (void)usb_control_xfer(xc, dev, 0x21U, 0x0aU, 0U, dev->hid_iface, 0U, NULL); /* SET_IDLE */
-    memset(g_prev_report, 0, sizeof(g_prev_report));
+    if (dev->has_hid_kbd) {
+        (void)usb_control_xfer(xc, dev, 0x21U, 0x0aU, 0U, dev->hid_iface, 0U, NULL); /* SET_IDLE */
+        memset(g_prev_report, 0, sizeof(g_prev_report));
+    }
     if (dev->hid_ep_dci != 0U && dev->hid_mps != 0U) {
         if (alloc_transfer_ring(xc, &dev->hid_ring) != 0) {
-            printf("[xhci_drv] WARN: HID interrupt ring exhausted slot=%u; using GET_REPORT\n", dev->slot_id);
+            DIAG_WARN("[xhci_drv] WARN: HID interrupt ring exhausted slot=%u\n", dev->slot_id);
             dev->hid_ep_dci = 0U;
         } else {
             uint8_t max_dci = dev_max_dci(dev);
@@ -1065,20 +1409,18 @@ static int hid_kbd_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
             struct xhci_trb ev;
             if (xhci_run_cmd(xc, xc->info.dma_iova + DMA_OFF_INPUT_CTX, 0U,
                              ((uint32_t)dev->slot_id << 24) | (TRB_TYPE_CONFIG_EP << 10), 0, &ev) != 0) {
-                printf("[xhci_drv] WARN: HID interrupt endpoint config failed slot=%u; using GET_REPORT\n", dev->slot_id);
+                DIAG_WARN("[xhci_drv] WARN: HID interrupt endpoint config failed slot=%u\n", dev->slot_id);
                 if (!xc->fatal) free_transfer_ring(xc, &dev->hid_ring);
                 dev->hid_ep_dci = 0U;
                 dev->hid_ep_configured = 0U;
             } else {
-                memset((void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_HID_BUF), 0, 8U);
-                dev->hid_trb_iova = ring_push_trb(&dev->hid_ring, xc->info.dma_iova + DMA_OFF_HID_BUF, 8U,
-                              (TRB_TYPE_NORMAL << 10) | (1U << 5) | (1U << 2));
-                ring_doorbell(xc, dev->slot_id, dev->hid_ep_dci);
+                hid_submit(xc, dev);
                 dev->hid_ep_configured = 1U;
             }
         }
     }
-    return 0;
+    /* Never replay relative motion via GET_REPORT. */
+    return dev->has_hid_mouse && !dev->hid_ep_configured ? -1 : 0;
 }
 
 static int xhci_bulk_xfer(struct xhci_ctrl *xc, struct usb_dev_info *dev,
@@ -1525,6 +1867,78 @@ static uint8_t hid_usage_to_ascii(uint8_t code, int shift) {
     }
 }
 
+/* kernel/input.lxl: 16-byte LexInputEvent, evdev key codes. */
+struct input_event {
+    uint8_t kind, mods;
+    uint16_t code;
+    int32_t x, y;
+    uint32_t msec;
+};
+_Static_assert(sizeof(struct input_event) == 16, "input ABI");
+enum { KEY_DOWN = 1, KEY_UP = 2, MOUSE_REL = 3, MOUSE_BTN = 5, WHEEL = 6 };
+
+static uint8_t hid_mods(uint8_t raw) {
+    return ((raw & 0x22) ? 1 : 0) | ((raw & 0x11) ? 2 : 0) |
+           ((raw & 0x44) ? 4 : 0) | ((raw & 0x88) ? 8 : 0);
+}
+
+static void input_push(struct input_event *events, size_t n) {
+    if (!n) return;
+    uint32_t now = (uint32_t)mono_ms();
+    for (size_t i = 0; i < n; i++) events[i].msec = now;
+    static int warned;
+    if (syscall(SYS_LEXELL_INPUT_PUSH, events, n * sizeof(*events)) < 0 && !warned) {
+        DIAG_WARN("[xhci_drv] WARN: desktop input push failed errno=%d\n", errno);
+        warned = 1;
+    }
+}
+
+static void hid_mouse_report(const uint8_t *r, unsigned len) {
+    if (len < 3) return;
+    uint8_t mods = hid_mods(g_prev_report[0]), buttons = r[0] & 7U;
+    struct input_event events[3];
+    size_t n = 0;
+    if (r[1] || r[2]) events[n++] = (struct input_event){MOUSE_REL, mods, 0, (int8_t)r[1], (int8_t)r[2], 0};
+    if (buttons != g_mouse_buttons) {
+        events[n++] = (struct input_event){MOUSE_BTN, mods, buttons, 0, 0, 0};
+        g_mouse_buttons = buttons;
+    }
+    /* Some boot mice append a wheel byte. Positive HID wheel is scroll up. */
+    if (len == 4 && r[3]) events[n++] = (struct input_event){WHEEL, mods, 0, 0, -(int8_t)r[3], 0};
+    input_push(events, n);
+}
+
+static void hid_desktop_keys(const uint8_t *report) {
+    static const uint8_t keys[0x68] = {
+        [0x04] = 30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,31,20,22,47,17,45,21,44,
+        [0x1e] = 2,3,4,5,6,7,8,9,10,11,
+        [0x28] = 28,1,14,15,57,12,13,26,27,43,43,39,40,41,51,52,53,58,
+        [0x3a] = 59,60,61,62,63,64,65,66,67,68,87,88,
+        [0x46] = 99,70,119,110,102,104,111,107,109,106,105,108,103,
+        [0x53] = 69,98,55,74,78,96,79,80,81,75,76,77,71,72,73,82,83,86,127,116,117
+    };
+    static const uint8_t modifiers[] = {29,42,56,125,97,54,100,126};
+    uint8_t mods = hid_mods(report[0]);
+    struct input_event events[8 + 6 + 6];
+    size_t n = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        unsigned mask = 1U << i;
+        if ((report[0] ^ g_prev_report[0]) & mask)
+            events[n++] = (struct input_event){report[0] & mask ? KEY_DOWN : KEY_UP, mods, modifiers[i], 0, 0, 0};
+    }
+    /* Six-key arrays are unordered. Emit releases before new presses. */
+    for (int down = 0; down <= 1; down++) {
+        const uint8_t *src = down ? report : g_prev_report;
+        const uint8_t *other = down ? g_prev_report : report;
+        for (int i = 2; i < 8; i++) {
+            uint8_t u = src[i];
+            if (u >= sizeof(keys) || !keys[u] || memchr(other + 2, u, 6) || memchr(src + 2, u, i - 2)) continue;
+            events[n++] = (struct input_event){down ? KEY_DOWN : KEY_UP, mods, keys[u], 0, 0, 0};
+        }
+    }
+    input_push(events, n);
+}
+
 static void hid_process_report(const uint8_t *report, int len) {
     if (len < 8) return; /* short report cannot prove key releases */
     int n = 8;
@@ -1533,6 +1947,11 @@ static void hid_process_report(const uint8_t *report, int len) {
      * when a held key reappears after rollover). */
     for (int i = 2; i < n; i++) {
         if (report[i] >= 0x01U && report[i] <= 0x03U) return;
+    }
+    if (g_desktop_input) {
+        hid_desktop_keys(report);
+        memcpy(g_prev_report, report, 8);
+        return;
     }
     int shift = ((report[0] & 0x22U) != 0);
     int ctrl  = ((report[0] & 0x11U) != 0);
@@ -1567,38 +1986,34 @@ static void hid_poll_and_inject(struct xhci_ctrl *xc, struct usb_dev_info *dev) 
 }
 
 static int hid_dispatch_event(struct xhci_ctrl *xc, const struct xhci_trb *ev) {
-    if (g_hid == NULL || !g_hid->hid_ep_configured || g_hid->ctrl != xc) return 0;
-    uint32_t ev_type = (ev->control >> 10) & 0x3fU;
-    if (ev_type != TRB_TYPE_TRANSFER_EVENT) return 0;
-    uint8_t ev_slot = (uint8_t)((ev->control >> 24) & 0xffU);
-    uint8_t ev_ep   = (uint8_t)((ev->control >> 16) & 0x1fU);
-    if (ev_slot != g_hid->slot_id || ev_ep != g_hid->hid_ep_dci) return 0;
-    if (g_hid->hid_trb_iova != 0ULL && ev->param != g_hid->hid_trb_iova) return 0;
-    uint32_t cc = (ev->status >> 24) & 0xffU;
-    uint32_t resid = ev->status & 0x00ffffffU;
+    if (((ev->control >> 10) & 0x3fU) != TRB_TYPE_TRANSFER_EVENT) return 0;
+    uint8_t slot = ev->control >> 24;
+    struct usb_dev_info *dev = g_kbd && g_kbd->ctrl == xc && g_kbd->slot_id == slot ? g_kbd : g_mouse;
+    if (!dev || !dev->hid_ep_configured || dev->ctrl != xc || dev->slot_id != slot ||
+        ((ev->control >> 16) & 31U) != dev->hid_ep_dci || ev->param != dev->hid_trb_iova) return 0;
+    uint32_t cc = ev->status >> 24, resid = ev->status & 0xffffffU;
     if (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) {
-        uint32_t actual = resid <= 8U ? (8U - resid) : 0U;
-        uint8_t report[8];
-        memset(report, 0, sizeof(report));
-        if (actual == 8U) {
-            memcpy(report, (const void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_HID_BUF), actual);
-            hid_process_report(report, 8);
+        uint32_t len = hid_length(dev);
+        const uint8_t *report = (const uint8_t *)(uintptr_t)(xc->info.dma_va + hid_offset(dev));
+        if (resid <= len) {
+            if (dev->has_hid_mouse) hid_mouse_report(report, len - resid);
+            else hid_process_report(report, len - resid);
         }
-        g_hid->hid_trb_iova = ring_push_trb(&g_hid->hid_ring, xc->info.dma_iova + DMA_OFF_HID_BUF, 8U,
-                      (TRB_TYPE_NORMAL << 10) | (1U << 5) | (1U << 2));
-        ring_doorbell(xc, g_hid->slot_id, g_hid->hid_ep_dci);
+        hid_submit(xc, dev);
     } else {
-        printf("[xhci_drv] WARN: HID interrupt transfer error slot=%u cc=%u\n", g_hid->slot_id, cc);
-        g_hid->hid_ep_configured = 0U;
+        DIAG_WARN("[xhci_drv] WARN: HID interrupt transfer error slot=%u cc=%u\n", slot, cc);
+        dev->hid_ep_configured = 0U;
     }
     return 1;
 }
 
 static void poll_hid_events_other(struct xhci_ctrl *skip) {
-    if (g_hid == NULL || !g_hid->hid_ep_configured || g_ctrls == NULL) return;
+    if (g_ctrls == NULL) return;
     for (int i = 0; i < g_ctrl_count; i++) {
         struct xhci_ctrl *xc = &g_ctrls[i];
-        if (xc == skip || xc != g_hid->ctrl || g_hid->ctrl == NULL) continue;
+        if (xc == skip) continue;
+        if (!(g_kbd && g_kbd->ctrl == xc && g_kbd->hid_ep_configured) &&
+            !(g_mouse && g_mouse->ctrl == xc && g_mouse->hid_ep_configured)) continue;
         if (xc->ev_ring == NULL) continue;
         for (;;) {
         uint32_t ctrl = __atomic_load_n(&xc->ev_ring[xc->ev_deq].control, __ATOMIC_ACQUIRE);
@@ -1607,17 +2022,19 @@ static void poll_hid_events_other(struct xhci_ctrl *skip) {
         ev.param = xc->ev_ring[xc->ev_deq].param;
         ev.status = xc->ev_ring[xc->ev_deq].status;
         ev.control = ctrl;
-        (void)hid_dispatch_event(xc, &ev);
+        if (!hid_dispatch_event(xc, &ev) && ((ctrl >> 10) & 63U) != 34U) break;
         xc->ev_deq++;
         if (xc->ev_deq >= RING_TRB_COUNT) { xc->ev_deq = 0U; xc->ev_ccs ^= 1U; }
-        uint64_t new_erdp = xc->info.dma_iova + DMA_OFF_EVENT_RING + (uint64_t)xc->ev_deq * 16ULL;
-        mmio_w64(xc->intr0_base + XHCI_INTR_ERDP, new_erdp | (1ULL << 3));
-        mmio_w32(xc->intr0_base + XHCI_INTR_IMAN, 0x3U);
         uint32_t sts = mmio_r32(xc->op_base + XHCI_OP_USBSTS);
         if ((sts & XHCI_STS_EINT) != 0) {
             xc->eint_seen++;
             mmio_w32(xc->op_base + XHCI_OP_USBSTS, XHCI_STS_EINT);
         }
+        uint64_t new_erdp = xc->info.dma_iova + DMA_OFF_EVENT_RING + (uint64_t)xc->ev_deq * 16ULL;
+        mmio_w64(xc->intr0_base + XHCI_INTR_ERDP, new_erdp | (1ULL << 3));
+        uint32_t iman = mmio_r32(xc->intr0_base + XHCI_INTR_IMAN);
+        mmio_w32(xc->intr0_base + XHCI_INTR_IMAN,
+                 iman | XHCI_INTR_IMAN_IP | XHCI_INTR_IMAN_IE);
         }
     }
 }
@@ -1719,12 +2136,12 @@ static struct usb_dev_info *store_adopted(struct usb_dev_info *dev) {
 
 static void adopt_child_device(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     int keep = dev->is_hub ? 1 : 0;
-    int kbd_ok = 0, msc_ok = 0;
-    if (dev->has_hid_kbd && !g_has_kbd) {
-        if (hid_kbd_init(xc, dev) == 0) {
-            kbd_ok = 1;
+    int hid_ok = 0, msc_ok = 0;
+    if ((dev->has_hid_kbd && !g_kbd) || (dev->has_hid_mouse && !g_mouse)) {
+        if (hid_boot_init(xc, dev) == 0) {
+            hid_ok = 1;
         } else {
-            printf("[xhci_drv] WARN: HID init failed slot=%u\n", dev->slot_id);
+            DIAG_WARN("[xhci_drv] WARN: HID init failed slot=%u\n", dev->slot_id);
         }
     }
     if (dev->has_msc) {
@@ -1740,12 +2157,12 @@ static void adopt_child_device(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
                                (unsigned long long)dev->capacity_bytes, (unsigned long long)dev->part_lba);
                     } else {
                         g_duplicate_msc = 1;
-                        printf("[xhci_drv] WARN: duplicate USB boot identity slot=%u\n", dev->slot_id);
+                        DIAG_WARN("[xhci_drv] WARN: duplicate USB boot identity slot=%u\n", dev->slot_id);
                     }
                 } else if (match < 0) {
-                    printf("[xhci_drv] WARN: ignoring USB disk slot=%u: invalid/ambiguous GPT identity\n", dev->slot_id);
+                    DIAG_WARN("[xhci_drv] WARN: ignoring USB disk slot=%u: invalid/ambiguous GPT identity\n", dev->slot_id);
                 } else {
-                    printf("[xhci_drv] WARN: ignoring USB disk slot=%u: boot identity mismatch\n", dev->slot_id);
+                    DIAG_WARN("[xhci_drv] WARN: ignoring USB disk slot=%u: boot identity mismatch\n", dev->slot_id);
                 }
             } else {
                 if (g_has_msc || msc_ok) {
@@ -1758,22 +2175,22 @@ static void adopt_child_device(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
                 }
             }
         } else {
-            printf("[xhci_drv] WARN: BOT MSC init failed slot=%u\n", dev->slot_id);
+            DIAG_WARN("[xhci_drv] WARN: BOT MSC init failed slot=%u\n", dev->slot_id);
         }
     }
-    if (kbd_ok || msc_ok) {
+    if (hid_ok || msc_ok) {
         struct usb_dev_info *canon = store_adopted(dev);
         if (canon == NULL) {
-            printf("[xhci_drv] WARN: device table full; dropping slot=%u\n", dev->slot_id);
+            DIAG_WARN("[xhci_drv] WARN: device table full; dropping slot=%u\n", dev->slot_id);
             release_device_slot(xc, dev);
             return;
         }
-        if (kbd_ok) {
-            g_kbd = canon;
-            g_hid = canon;
-            g_has_kbd = 1;
+        if (hid_ok) {
+            if (canon->has_hid_mouse) g_mouse = canon;
+            else { g_kbd = canon; g_has_kbd = 1; }
             keep = 1;
-            printf("[xhci_drv] HID keyboard slot=%u rootport=%u route=0x%x irq_ep=%u\n",
+            printf("[xhci_drv] HID %s slot=%u rootport=%u route=0x%x irq_ep=%u\n",
+                   canon->has_hid_mouse ? "mouse" : "keyboard",
                    canon->slot_id, canon->root_port, canon->route, canon->hid_ep_configured);
         }
         if (msc_ok) {
@@ -1789,12 +2206,12 @@ static void adopt_child_device(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
 
 static int enumerate_hub_children(struct xhci_ctrl *xc, struct usb_dev_info *hub) {
     if (hub->tier > 4U) {
-        printf("[xhci_drv] WARN: hub slot=%u at route-depth limit tier=%u\n", hub->slot_id, hub->tier);
+        DIAG_WARN("[xhci_drv] WARN: hub slot=%u at route-depth limit tier=%u\n", hub->slot_id, hub->tier);
         return -1;
     }
     uint8_t ports = 0U, pwr_good = 0U, desc_tt = 0U, is_ss = 0U;
     if (read_hub_descriptor(xc, hub, &ports, &pwr_good, &desc_tt, &is_ss) != 0) {
-        printf("[xhci_drv] WARN: hub descriptor failed slot=%u\n", hub->slot_id);
+        DIAG_WARN("[xhci_drv] WARN: hub descriptor failed slot=%u\n", hub->slot_id);
         return -1;
     }
     hub->is_hub = 1U;
@@ -1802,12 +2219,12 @@ static int enumerate_hub_children(struct xhci_ctrl *xc, struct usb_dev_info *hub
     hub->hub_ss = is_ss;
     if (hub->speed == 3U) hub->tt_think = desc_tt;
     if (update_slot_context(xc, hub) != 0) {
-        printf("[xhci_drv] WARN: hub slot context update failed slot=%u\n", hub->slot_id);
+        DIAG_WARN("[xhci_drv] WARN: hub slot context update failed slot=%u\n", hub->slot_id);
         return -1;
     }
     if (hub->speed >= 4U) {
         if (usb_control_xfer(xc, hub, 0x20U, 0x0CU, (uint16_t)hub->tier, 0U, 0U, NULL) != 0) {
-            printf("[xhci_drv] WARN: SET_HUB_DEPTH failed slot=%u\n", hub->slot_id);
+            DIAG_WARN("[xhci_drv] WARN: SET_HUB_DEPTH failed slot=%u\n", hub->slot_id);
             return -1;
         }
     }
@@ -1826,11 +2243,11 @@ static int enumerate_hub_children(struct xhci_ctrl *xc, struct usb_dev_info *hub
         uint16_t st = 0, chg = 0;
         if (hub_wait_connected(xc, hub, p, 1000ULL, &st, &chg) != 0) continue;
         if (hub_clear_feature(xc, hub, 16U, p) != 0) { /* C_PORT_CONNECTION */
-            printf("[xhci_drv] WARN: hub slot=%u port=%u clear connection failed\n", hub->slot_id, p);
+            DIAG_WARN("[xhci_drv] WARN: hub slot=%u port=%u clear connection failed\n", hub->slot_id, p);
             continue;
         }
         if (hub_reset_port(xc, hub, p, &st) != 0) {
-            printf("[xhci_drv] WARN: hub slot=%u port=%u reset timeout\n", hub->slot_id, p);
+            DIAG_WARN("[xhci_drv] WARN: hub slot=%u port=%u reset timeout\n", hub->slot_id, p);
             continue;
         }
         uint8_t child_speed = 1U;
@@ -1861,7 +2278,7 @@ static int enumerate_hub_children(struct xhci_ctrl *xc, struct usb_dev_info *hub
                                child_tier, route, tt_slot, tt_port, 0U, &child) != 0 ||
             child.slot_id == 0U) {
             release_device_slot(xc, &child);
-            printf("[xhci_drv] WARN: hub slot=%u port=%u enum failed speed=%u route=0x%x\n",
+            DIAG_WARN("[xhci_drv] WARN: hub slot=%u port=%u enum failed speed=%u route=0x%x\n",
                    hub->slot_id, p, child_speed, route);
             continue;
         }
@@ -1872,11 +2289,11 @@ static int enumerate_hub_children(struct xhci_ctrl *xc, struct usb_dev_info *hub
         if (child.is_hub && child.slot_id != 0U) {
             if (child.tier < 5U) {
                 if (enumerate_hub_children(xc, &child) != 0) {
-                    printf("[xhci_drv] WARN: nested hub enumerate failed slot=%u\n", child.slot_id);
+                    DIAG_WARN("[xhci_drv] WARN: nested hub enumerate failed slot=%u\n", child.slot_id);
                     release_device_slot(xc, &child);
                 }
             } else {
-                printf("[xhci_drv] WARN: hub slot=%u beyond five-nibble route limit\n", child.slot_id);
+                DIAG_WARN("[xhci_drv] WARN: hub slot=%u beyond five-nibble route limit\n", child.slot_id);
                 release_device_slot(xc, &child);
             }
         }
@@ -1901,7 +2318,7 @@ static void scan_controller_devices(struct xhci_ctrl *xc) {
                 if ((portsc & XHCI_PORTSC_PR) == 0 && (portsc & XHCI_PORTSC_PED) != 0) { enabled = 1; break; }
                 __builtin_ia32_pause();
             }
-            if (!enabled) { printf("[xhci_drv] WARN: root port %u reset timeout\n", p); continue; }
+            if (!enabled) { DIAG_WARN("[xhci_drv] WARN: root port %u reset timeout\n", p); continue; }
             mmio_w32(xc->op_base + portsc_reg,
                      (portsc & ~(XHCI_PORTSC_PED | XHCI_PORTSC_W1C_MASK)) | XHCI_PORTSC_PRC);
         }
@@ -1910,7 +2327,7 @@ static void scan_controller_devices(struct xhci_ctrl *xc) {
         struct usb_dev_info dev;
         if (address_usb_device(xc, speed, p, 0U, 0U, 0U, 0U, 0U, 0U, 0U, &dev) != 0 || dev.slot_id == 0U) {
             release_device_slot(xc, &dev);
-            printf("[xhci_drv] WARN: root port %u enum failed speed=%u\n", p, speed);
+            DIAG_WARN("[xhci_drv] WARN: root port %u enum failed speed=%u\n", p, speed);
             continue;
         }
         printf("[xhci_drv] root port %u -> slot=%u speed=%u hub=%d kbd=%d msc=%d\n",
@@ -1918,7 +2335,7 @@ static void scan_controller_devices(struct xhci_ctrl *xc) {
         adopt_child_device(xc, &dev);
         if (dev.is_hub && dev.slot_id != 0U) {
             if (enumerate_hub_children(xc, &dev) != 0) {
-                printf("[xhci_drv] WARN: hub enumerate failed slot=%u\n", dev.slot_id);
+                DIAG_WARN("[xhci_drv] WARN: hub enumerate failed slot=%u\n", dev.slot_id);
                 release_device_slot(xc, &dev);
             }
         }
@@ -1930,7 +2347,8 @@ static void reset_device_globals(void) {
     memset(g_dev_pool, 0, sizeof(g_dev_pool));
     g_kbd = NULL;
     g_msc = NULL;
-    g_hid = NULL;
+    g_mouse = NULL;
+    g_mouse_buttons = 0;
     memset(g_prev_report, 0, sizeof(g_prev_report));
     g_has_kbd = 0;
     g_has_msc = 0;
@@ -1950,15 +2368,20 @@ static int release_controller(struct xhci_ctrl *xc) {
             __builtin_ia32_pause();
         }
         if (!halted) {
-            printf("[xhci_drv] WARN: controller halt timeout handle=0x%x\n", xc->info.handle);
+            DIAG_WARN("[xhci_drv] WARN: controller halt timeout handle=0x%x\n", xc->info.handle);
             ok = 0;
         }
     }
     struct VfioFaultInfo fi;
     memset(&fi, 0, sizeof(fi));
-    if (syscall(SYS_LEXELL_VFIO_RELEASE, (long)xc->info.handle, (long)&fi) != 0 || fi.fault_count != 0) {
-        printf("[xhci_drv] WARN: VFIO release failed handle=0x%x faults=%llu\n",
-               xc->info.handle, (unsigned long long)fi.fault_count);
+    if (syscall(SYS_LEXELL_VFIO_RELEASE, (long)xc->info.handle, (long)&fi) != 0) {
+        DIAG_WARN("[xhci_drv] WARN: VFIO release failed handle=0x%x errno=%d\n", xc->info.handle, errno);
+        ok = 0;
+    }
+    if (fi.fault_count != 0) {
+        printf("[xhci_drv] IOMMU total=%llu last_sid=%04x reason=%u addr=%llx\n",
+               (unsigned long long)fi.fault_count, fi.last_fault_sid, fi.last_fault_reason,
+               (unsigned long long)fi.last_fault_addr);
         ok = 0;
     }
     xc->info.handle = 0U;
@@ -1971,32 +2394,37 @@ static int init_controller(
     memset(xc, 0, sizeof(*xc));
     long claim_rc = syscall(SYS_LEXELL_VFIO_CLAIM, (long)bdf, (long)&xc->info, 0L);
     if (claim_rc < 0) {
-        printf("[xhci_drv] WARN: claim failed bdf=%04x rc=%ld errno=%d\n", sid, claim_rc, errno);
+        DIAG_WARN("[xhci_drv] WARN: claim failed bdf=%04x rc=%ld errno=%d\n", sid, claim_rc, errno);
         return -1;
     }
-    if (xc->info.bdf != sid || xc->info.class_code != 0x0c0330U || xc->info.has_msix != 1) {
-        printf("[xhci_drv] WARN: claim metadata mismatch bdf=%04x info.bdf=%04x cls=%x msix=%u\n",
+    if (xc->info.bdf != sid || xc->info.class_code != 0x0c0330U) {
+        DIAG_WARN("[xhci_drv] WARN: claim metadata mismatch bdf=%04x info.bdf=%04x cls=%x msix=%u\n",
                sid, xc->info.bdf, xc->info.class_code, xc->info.has_msix);
         (void)release_controller(xc);
         return -1;
     }
+    print_pci_state("pci-claimed");
     xc->ring_ctrl = (struct RingCtrlPage *)(uintptr_t)ring_va;
     xc->cq_ring   = (struct CqEntry *)(uintptr_t)(ring_va + 0x2000UL);
-    long bind_rc = syscall(SYS_LEXELL_VFIO_BIND_IRQ, (long)xc->info.handle, 0L, (long)XHCI_IRQ_COOKIE);
-    if (bind_rc != 0) {
-        printf("[xhci_drv] WARN: bind irq failed bdf=%04x rc=%ld errno=%d\n", sid, bind_rc, errno);
-        (void)release_controller(xc);
-        return -1;
+    if (xc->info.has_msix) {
+        long bind_rc = syscall(SYS_LEXELL_VFIO_BIND_IRQ, (long)xc->info.handle, 0L, (long)XHCI_IRQ_COOKIE);
+        if (bind_rc != 0) {
+            DIAG_WARN("[xhci_drv] WARN: bind irq failed bdf=%04x rc=%ld errno=%d\n", sid, bind_rc, errno);
+            (void)release_controller(xc);
+            return -1;
+        }
+    } else {
+        printf("[xhci_drv] INFO: controller %04x has no MSI-X; using event-ring polling\n", sid);
     }
     if (xhci_hw_init(xc) != 0) {
-        printf("[xhci_drv] WARN: hw init failed bdf=%04x handle=0x%x\n", sid, xc->info.handle);
+        DIAG_WARN("[xhci_drv] WARN: hw init failed bdf=%04x handle=0x%x\n", sid, xc->info.handle);
         (void)release_controller(xc);
         return -1;
     }
     printf("[xhci_drv] controller %04x handle=0x%x ready\n", sid, xc->info.handle);
     scan_controller_devices(xc);
     if (xc->fatal) {
-        printf("[xhci_drv] WARN: controller %04x entered fatal state during enumeration\n", sid);
+        DIAG_WARN("[xhci_drv] WARN: controller %04x entered fatal state during enumeration\n", sid);
         (void)release_controller(xc);
         return -1;
     }
@@ -2067,6 +2495,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--require-boot-id") == 0) {
             g_require_boot_id = 1;
+        } else if (strcmp(argv[i], "--desktop-input") == 0) {
+            g_desktop_input = 1;
         } else if (argv[i][0] >= '0' && argv[i][0] <= '9' && numArgs < 2) {
             if (numArgs == 0) ready_wr_fd = atoi(argv[i]);
             else stop_rd_fd = atoi(argv[i]);
@@ -2080,28 +2510,32 @@ int main(int argc, char **argv) {
     int idres = read_boot_identity("/etc/usb_root_id");
     if (g_require_boot_id) {
         if (idres != 1) {
-            printf("[xhci_drv] FAIL: missing or malformed boot identity (/etc/usb_root_id)\n");
+            DIAG_FAIL("[xhci_drv] FAIL: missing or malformed boot identity (/etc/usb_root_id)\n");
             return 1;
         }
     } else if (idres < 0) {
-        printf("[xhci_drv] FAIL: malformed boot identity (/etc/usb_root_id)\n");
+        DIAG_FAIL("[xhci_drv] FAIL: malformed boot identity (/etc/usb_root_id)\n");
         return 1;
     }
 
     long ring_va = syscall(SYS_LEXELL_SETUP_RINGS);
     if (ring_va < 0) {
-        printf("[xhci_drv] FAIL: SETUP_RINGS errno=%d\n", errno);
+        DIAG_FAIL("[xhci_drv] FAIL: SETUP_RINGS errno=%d\n", errno);
         return 1;
     }
     uint32_t bdfs[16];
     uint16_t sids[16];
     int n_ctrl = collect_free_xhci(bdfs, sids, 16);
     if (n_ctrl == -2) {
-        printf("[xhci_drv] FAIL: /proc/pci listing exceeded controller cap\n");
+        DIAG_FAIL("[xhci_drv] FAIL: /proc/pci listing exceeded controller cap\n");
         return 1;
     }
-    if (n_ctrl <= 0) {
-        printf("[xhci_drv] FAIL: no free xHCI in /proc/pci\n");
+    if (n_ctrl < 0) {
+        DIAG_FAIL("[xhci_drv] FAIL: /proc/pci read error errno=%d\n", errno);
+        return 1;
+    }
+    if (n_ctrl == 0) {
+        DIAG_FAIL("[xhci_drv] FAIL: no free xHCI in /proc/pci\n");
         return 1;
     }
 
@@ -2111,20 +2545,21 @@ int main(int argc, char **argv) {
     g_ctrl_count = 0;
     reset_device_globals();
     for (int i = 0; i < n_ctrl && kept < 16; i++) {
+        int before_mouse = (g_mouse != NULL);
         int before_kbd = (g_kbd != NULL);
         int before_msc = (g_msc != NULL);
         struct xhci_ctrl *slot = &ctrls[kept];
         g_ctrl_count = kept + 1;
         if (init_controller(slot, bdfs[i], sids[i], ring_va) != 0) {
-            printf("[xhci_drv] WARN: controller %02x:%02x.%x init failed\n",
+            DIAG_WARN("[xhci_drv] WARN: controller %02x:%02x.%x init failed\n",
                    (bdfs[i] >> 16) & 0xff, (bdfs[i] >> 8) & 0xff, bdfs[i] & 0xff);
             g_ctrl_count = kept;
             continue;
         }
-        int gained = ((!before_kbd && g_kbd != NULL) || (!before_msc && g_msc != NULL));
+        int gained = ((!before_mouse && g_mouse) || (!before_kbd && g_kbd != NULL) || (!before_msc && g_msc != NULL));
         if (!gained) {
             if (!release_controller(slot)) {
-                printf("[xhci_drv] WARN: rejected controller release incomplete\n");
+                DIAG_WARN("[xhci_drv] WARN: rejected controller release incomplete\n");
             }
             g_ctrl_count = kept;
             continue;
@@ -2133,19 +2568,19 @@ int main(int argc, char **argv) {
     }
     g_ctrl_count = kept;
     if (g_duplicate_msc) {
-        printf("[xhci_drv] FAIL: duplicate USB boot identity on multiple disks\n");
+        DIAG_FAIL("[xhci_drv] FAIL: duplicate USB boot identity on multiple disks\n");
         return 1;
     }
     if (g_ambiguous_msc) {
-        printf("[xhci_drv] FAIL: ambiguous USB disks without boot identity (/etc/usb_root_id)\n");
+        DIAG_FAIL("[xhci_drv] FAIL: ambiguous USB disks without boot identity (/etc/usb_root_id)\n");
         return 1;
     }
     if (g_require_boot_id && !g_has_msc) {
-        printf("[xhci_drv] FAIL: required boot storage not found (kbd=%d msc=%d)\n", g_has_kbd, g_has_msc);
+        DIAG_FAIL("[xhci_drv] FAIL: required boot storage not found (kbd=%d msc=%d)\n", g_has_kbd, g_has_msc);
         return 1;
     }
-    if (!g_has_kbd && !g_has_msc) {
-        printf("[xhci_drv] FAIL: missing device (kbd=%d msc=%d)\n", g_has_kbd, g_has_msc);
+    if (!g_has_kbd && !g_mouse && !g_has_msc) {
+        DIAG_FAIL("[xhci_drv] FAIL: missing device (kbd=%d msc=%d)\n", g_has_kbd, g_has_msc);
         return 1;
     }
 
@@ -2155,7 +2590,7 @@ int main(int argc, char **argv) {
         blk_shm = mmap(NULL, (size_t)BLK3_SHM_PAGES * 4096U, PROT_READ | PROT_WRITE,
                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (blk_shm == MAP_FAILED) {
-            printf("[xhci_drv] FAIL: block shm mmap errno=%d\n", errno);
+            DIAG_FAIL("[xhci_drv] FAIL: block shm mmap errno=%d\n", errno);
             return 1;
         }
         memset(blk_shm, 0, (size_t)BLK3_SHM_PAGES * 4096U);
@@ -2166,12 +2601,13 @@ int main(int argc, char **argv) {
         blk_hdr->sectorSize = g_msc->sector_size;
         blk_hdr->capacityBytes = g_msc->capacity_bytes;
         if (syscall(SYS_LEXELL_BLK3_ATTACH, (long)blk_shm, 0L) != 0) {
-            printf("[xhci_drv] FAIL: BLK3_ATTACH errno=%d\n", errno);
+            DIAG_FAIL("[xhci_drv] FAIL: BLK3_ATTACH errno=%d\n", errno);
             blk_shm = NULL;
             return 1;
         }
     }
 
+    write_boot_diag_status();
     printf("[xhci_drv] READY hid=%d storage=%d\n", g_has_kbd ? 1 : 0, g_has_msc ? 1 : 0);
     if (ready_wr_fd >= 0) {
         (void)write(ready_wr_fd, "READY\n", 6);
@@ -2213,7 +2649,7 @@ int main(int argc, char **argv) {
                 (void)syscall(SYS_LEXELL_BLK3_KICK);
                 did_work = 1;
                 if (g_msc->io_failed) {
-                    printf("[xhci_drv] FAIL: storage recovery failed; detaching block backend\n");
+                    DIAG_FAIL("[xhci_drv] FAIL: storage recovery failed; detaching block backend\n");
                     (void)syscall(SYS_LEXELL_BLK3_ATTACH, (long)blk_shm, 1L);
                     blk_hdr = NULL;
                     storage_failed = 1;
@@ -2252,10 +2688,11 @@ int main(int argc, char **argv) {
         }
         struct VfioFaultInfo fi;
         memset(&fi, 0, sizeof(fi));
+        int need_irq = cx->info.has_msix != 0U;
         int seen_ok = (cx->irq_seen > 0ULL || cx->eint_seen > 0ULL);
         if (syscall(SYS_LEXELL_VFIO_RELEASE, (long)cx->info.handle, (long)&fi) != 0 ||
-            fi.fault_count != 0 || fi.irq_count == 0 || !halted || !seen_ok) {
-            printf("[xhci_drv] FAIL: release ci=%d halt=%d faults=%llu irq=%llu seen=%llu eint=%llu\n", c,
+            fi.fault_count != 0 || (need_irq && (fi.irq_count == 0 || !seen_ok)) || !halted) {
+            DIAG_FAIL("[xhci_drv] FAIL: release ci=%d halt=%d faults=%llu irq=%llu seen=%llu eint=%llu\n", c,
                    halted, (unsigned long long)fi.fault_count, (unsigned long long)fi.irq_count,
                    (unsigned long long)cx->irq_seen, (unsigned long long)cx->eint_seen);
             release_ok = 0;

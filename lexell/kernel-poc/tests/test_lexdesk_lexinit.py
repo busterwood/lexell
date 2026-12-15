@@ -229,7 +229,7 @@ def test_self_tests(exe: Path, td: Path) -> None:
     pci_igpu = td / "pci_igpu.txt"
     pci_igpu.write_text(
         "bdf=00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 owner=free\n"
-        "bdf=03:00.0 vendor=0x1002 device=0x15bf class=0x038000 owner=free\n"
+        "bdf=03:00.0 vendor=0x1002 device=0x15bf class=0x030000 owner=free\n"
     )
     cfg3 = td / "mst.yaml"
     cfg3.write_text(

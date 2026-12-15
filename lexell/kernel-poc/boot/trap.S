@@ -489,8 +489,10 @@ isr_i8042:
     iretq
 .Li8042_user:
     swapgs
+    push rax; push rcx; push rdx
     mov byte ptr gs:[CL_INPUT_IRQ_PENDING], 1
     EOI_X2APIC
+    pop rdx; pop rcx; pop rax
     swapgs
     iretq
 

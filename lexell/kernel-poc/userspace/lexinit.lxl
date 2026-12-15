@@ -56,6 +56,7 @@ type Config = value record {
     pub mstKernel: str
     pub mstInitrd: str
     pub mstVfioBdf: str
+    pub usbXhci: bool
     pub services: []Service
     pub source: str
     pub loaded: bool
@@ -301,7 +302,7 @@ fn defaultConfig(): Config {
     return Config{
         hostname: "lexos", mode: "auto", keymap: "", font: "", fontSizePx: 0,
         netDhcp: true, netStatic: "", mstKernel: "", mstInitrd: "", mstVfioBdf: "",
-        services: [], source: "", loaded: false, error: ""
+        usbXhci: false, services: [], source: "", loaded: false, error: ""
     }
 }
 
@@ -712,6 +713,16 @@ fn isLexfsdService(s: &Service): bool {
     return false
 }
 
+fn isXhciService(s: &Service): bool {
+    let nm = strings.toLowerAscii(&trimStr(&s.name))
+    if nm == "xhci_drv" || nm == "xhci_drv.service" { return true }
+    for i in 0..len(s.cmd) {
+        let c = strings.toLowerAscii(&trimStr(&s.cmd[i]))
+        if c == "xhci_drv" || strings.endsWith(&c, "/xhci_drv") { return true }
+    }
+    return false
+}
+
 fn hasLexfsdService(cfg: &Config): bool {
     for i in 0..len(cfg.services) {
         if isLexfsdService(&cfg.services[i]) { return true }
@@ -726,6 +737,7 @@ fn buildSlots(root: &str, cfg: &Config, mode: &str, devs: &[]PciDev): []Slot {
         // The kernel boots the ext4 LexFS daemon as mod3 before PID 1 runs;
         // spawning the configured service again creates a second mount owner.
         if isLexfsdService(s) { continue }
+        if cfg.usbXhci && isXhciService(s) { continue }
         if !serviceEnabledIn(s, mode) { continue }
         let hasPci = len(s.pciClass) > 0 || len(s.pciVendorDevice) > 0
         var pciOk = true
@@ -753,7 +765,8 @@ fn buildSlots(root: &str, cfg: &Config, mode: &str, devs: &[]PciDev): []Slot {
             if len(bdf) == 0 {
                 for di in 0..len(devs) {
                     let d = &devs[di]
-                    if strings.startsWith(&d.classCode, "0300") && d.vendor == "1002" {
+                    if d.vendor == "1002" &&
+                       (strings.startsWith(&d.classCode, "30") || strings.startsWith(&d.classCode, "38")) {
                         bdf = d.bdf.clone()
                         break
                     }
@@ -1031,7 +1044,19 @@ fn runSupervisor(root: &str, cfg: &Config, args: &Args, mode: &str, devs: &[]Pci
         logLine(&logPath, "[lexinit] server mode: serial/console fallback ready")
     }
     for i in 0..len(slots) {
-        let _ls = launchSlot(mut &slots[i], &logPath, mode)
+        if !slots[i].isDesk {
+            let _ls = launchSlot(mut &slots[i], &logPath, mode)
+        }
+    }
+    if mode == "desktop" {
+        if filePresent("/etc/diag_pause") {
+            waitForDiagKey(&logPath, diagBootClean(cfg))
+        }
+        for i in 0..len(slots) {
+            if slots[i].isDesk {
+                let _ls = launchSlot(mut &slots[i], &logPath, mode)
+            }
+        }
     }
     logLine(&logPath, "[lexinit] supervisor loop running services=" + intToStr(len(slots)))
 
@@ -1062,11 +1087,99 @@ fn pollSignal(inbox: &Option[task.Signals]): int {
     }
 }
 
+fn usbXhciBootstrap(): bool {
+    if len(os.envOr("LEXINIT_ROOT", "")) > 0 { return false }
+    // Check initramfs-only paths first: touching /mnt before xhci_drv starts
+    // would park PID 1 on the lexfs client wait queue while lexfsd waits for
+    // the very block device xhci_drv is supposed to expose.
+    if !filePresent("/bin/xhci_drv") { return false }
+    if !filePresent("/etc/usb_root_id") { return false }
+    if filePresent("/dev/vda") { return false }
+    println("[lexinit] usb boot: starting /bin/xhci_drv --require-boot-id")
+    var xargs: []str = ["--require-boot-id"]
+    if filePresent("/etc/desktop_input") { append(mut &xargs, "--desktop-input") }
+    var cmd = proc.command("/bin/xhci_drv", xargs)
+    match proc.start(&cmd) {
+        Ok(c) {
+            var ch = c
+            let _pid = ch.release()
+        }
+        Err(e) {
+            println("[lexinit] usb boot: xhci_drv spawn failed errno=" + intToStr(e.errno))
+            return false
+        }
+    }
+    var tries = 0
+    while tries < 800 && !filePresent("/mnt/etc/hostname") {
+        time.sleepMs(10)
+        tries += 1
+    }
+    if filePresent("/mnt/etc/hostname") {
+        println("[lexinit] usb boot: root filesystem mounted at /mnt")
+        return true
+    }
+    return false
+}
+
+fn diagBootClean(cfg: &Config): bool {
+    if len(cfg.error) > 0 { return false }
+    if cfg.usbXhci {
+        match io.read("/tmp/xhci_diag") {
+            Ok(s) { return s == "clean\n" }
+            Err(_) { return false }
+        }
+    }
+    return true
+}
+
+fn waitForDiagKey(logPath: &str, autoResume: bool) {
+    if autoResume {
+        logLine(logPath, "[lexinit] DIAGNOSTICS CLEAN: launching LexDesk")
+        return
+    }
+    logLine(logPath, "[lexinit] DIAGNOSTICS PAUSED: press a key to launch LexDesk")
+    match io.open("/dev/input0") {
+        Ok(r) {
+            var reader = r
+            var buf = array(16, byte(0))
+            while true {
+                var fds: []io.PollFd = [io.pollFd(reader.rawFd(), io.POLLIN)]
+                match io.poll(mut &fds, 100, 0) {
+                    Ok(p) {
+                        if p.ready > 0 {
+                            match reader.read(mut &buf) {
+                                Ok(n) {
+                                    if n >= 16 && buf[0] == byte(1) {
+                                        logLine(logPath, "[lexinit] DIAGNOSTICS RESUMED: launching LexDesk")
+                                        return
+                                    }
+                                }
+                                Err(_) {}
+                            }
+                        }
+                    }
+                    Err(_) { time.sleepMs(20) }
+                }
+            }
+        }
+        Err(e) {
+            logLine(logPath, "[lexinit] diag: input unavailable: " + e.toStr())
+            time.sleepMs(30000)
+        }
+    }
+}
+
 fn main() {
     let rawArgs = os.arguments()
     let args = parseArgs(&rawArgs)
+    var usbBooted = false
+    if !args.test { usbBooted = usbXhciBootstrap() }
     let root = detectRoot(&args, !args.test)
-    let cfg = loadConfig(&args, &root)
+    var cfg = loadConfig(&args, &root)
+    cfg.usbXhci = usbBooted
+    if usbBooted {
+        println("[lexinit] usb boot: xHCI driver owns /dev/sda; skipping duplicate xhci_drv service")
+    }
     let mode = resolveMode(&cfg, &args, &root)
     let devs = readPciDevs()
     let slots = buildSlots(&root, &cfg, &mode, &devs)

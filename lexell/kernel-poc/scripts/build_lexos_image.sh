@@ -21,7 +21,7 @@ set -euo pipefail
 #   scripts/build_lexos_image.sh [options]
 #
 # Options:
-#   --size SIZE            total image size, 512M..2G (default 1024M; suffix M or G)
+#   --size SIZE            total image size, 256M..2G (default 256M; suffix M or G)
 #   --mode auto|desktop|server   default auto (desktop if lexui-host is present)
 #   --out PATH             output image (default <kernel-poc>/build/lexos.img)
 #   --resolution WxHxB     Limine resolution for desktop/server (default 1920x1080x32)
@@ -34,6 +34,7 @@ set -euo pipefail
 #   --rootfs-dir DIR       overlay a rootfs directory onto the generated ext4 tree
 #   --lexcfg-conffile PATH content for the LEXCFG FAT partition config files
 #   --fbsim                add a test-only fbsim module (simulated 2nd GOP head)
+#   --diag-pause           pause before LexDesk until a key is pressed; add native-video diagnostic entry
 #   --check                validate an existing --out image and exit
 #   -h, --help             show this help
 #
@@ -57,7 +58,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 KERNEL_POC=$(cd -- "${SCRIPT_DIR}/.." && pwd)
 REPO_ROOT=$(cd -- "${KERNEL_POC}/../.." && pwd)
 
-SIZE="1024M"
+SIZE="256M"
 MODE="auto"
 OUT_IMG="${KERNEL_POC}/build/lexos.img"
 RESOLUTION="1920x1080x32"
@@ -69,6 +70,7 @@ ROOTFS_EXTRA=""
 LEXCFG_CONFFILE=""
 CHECK_ONLY=0
 FBSIM=0
+DIAG_PAUSE=0
 SKIPPED=()
 
 usage() { sed -n '4,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
@@ -102,6 +104,7 @@ while [ $# -gt 0 ]; do
         --lexcfg-conffile) [ $# -ge 2 ] || die "--lexcfg-conffile needs a value"; LEXCFG_CONFFILE="$2"; shift 2 ;;
         --lexcfg-conffile=*) LEXCFG_CONFFILE="${1#*=}"; shift ;;
         --fbsim) FBSIM=1; shift ;;
+        --diag-pause) DIAG_PAUSE=1; shift ;;
         --check) CHECK_ONLY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
@@ -109,7 +112,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [[ ! "$SIZE" =~ ^([0-9]+)([MmGg])$ ]]; then
-    die "invalid --size '$SIZE' (expected e.g. 512M, 1024M, 2G)"
+    die "invalid --size '$SIZE' (expected e.g. 256M, 512M, 2G)"
 fi
 SIZE_NUM="${BASH_REMATCH[1]}"
 if [[ "${BASH_REMATCH[2]}" == [Gg] ]]; then
@@ -117,7 +120,7 @@ if [[ "${BASH_REMATCH[2]}" == [Gg] ]]; then
 else
     TOTAL_MB=$((10#$SIZE_NUM))
 fi
-[ "$TOTAL_MB" -ge 512 ] && [ "$TOTAL_MB" -le 2048 ] || die "--size must be between 512M and 2G (got ${TOTAL_MB}M)"
+[ "$TOTAL_MB" -ge 256 ] && [ "$TOTAL_MB" -le 2048 ] || die "--size must be between 256M and 2G (got ${TOTAL_MB}M)"
 case "$MODE" in auto|desktop|server) ;; *) die "invalid --mode '$MODE' (expected auto|desktop|server)" ;; esac
 if [[ ! "$RESOLUTION" =~ ^[0-9]+x[0-9]+x[0-9]+$ ]]; then
     die "invalid --resolution '$RESOLUTION' (expected WxHxB, e.g. 1920x1080x32)"
@@ -564,9 +567,27 @@ print(f"[lexos] + dynamic libraries: {copied} copied ({len(seen)} dependencies s
 PY
 fi
 
+# USB boot identity: bind xhci_drv/lexfsd to partition 2 of THIS image only.
+ROOT_PART_GUID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+ROOT_PART_GUID_RAW=$(python3 - "${ROOT_PART_GUID}" <<'PYGUID'
+import sys, uuid
+u = uuid.UUID(sys.argv[1])
+b = u.bytes
+raw = b[0:4][::-1] + b[4:6][::-1] + b[6:8][::-1] + b[8:16]
+print(raw.hex())
+PYGUID
+)
+printf 'part=2\nguid=%s\n' "${ROOT_PART_GUID_RAW}" > "${PART2_ROOT}/etc/usb_root_id"
+
 # ---- ESP initrd (mod2): dynamic-loader closure for lexinit/apps ------------
+if [ "${MODE}" = "auto" ]; then
+    if [ -f "${PART2_ROOT}/usr/bin/lexui-host" ]; then RESOLVED_MODE="desktop"; else RESOLVED_MODE="server"; fi
+else
+    RESOLVED_MODE="${MODE}"
+fi
+
 log "generating initrd.tar (ldd closure of lexinit.elf + installed binaries)"
-python3 - "${ESP_ROOT}/boot/initrd.tar" "${PART2_ROOT}" "${ESP_ROOT}/boot/lexinit.elf" "${INITRD}" <<'PYINITRD'
+python3 - "${ESP_ROOT}/boot/initrd.tar" "${PART2_ROOT}" "${ESP_ROOT}/boot/lexinit.elf" "${INITRD}" "${PART2_ROOT}/usr/bin/xhci_drv" "${ESP_ROOT}/boot/lexfsd.elf" "${PART2_ROOT}/etc/usb_root_id" "${RESOLVED_MODE}" "${DIAG_PAUSE}" <<'PYINITRD'
 import io
 import subprocess
 import sys
@@ -577,6 +598,9 @@ out_path = Path(sys.argv[1])
 root = Path(sys.argv[2])
 lexinit = Path(sys.argv[3])
 user_tar = sys.argv[4] if len(sys.argv) > 4 else ""
+xhci_src = sys.argv[5] if len(sys.argv) > 5 else ""
+lexfsd_src = sys.argv[6] if len(sys.argv) > 6 else ""
+rootid_src = sys.argv[7] if len(sys.argv) > 7 else ""
 
 targets = []
 if lexinit.is_file():
@@ -668,6 +692,18 @@ with tarfile.open(out_path, "w", format=tarfile.USTAR_FORMAT) as tf:
                 elif m.isfile():
                     data = uf.extractfile(m).read()
                     add_bytes(tf, name, data, (m.mode & 0o777) or 0o755)
+    if sys.argv[8] == "desktop":
+        add_bytes(tf, "etc/desktop_input", b"1\n", 0o644)
+    if sys.argv[9] == "1":
+        add_bytes(tf, "etc/diag_pause", b"1\n", 0o644)
+    for name, src_s, mode in (
+        ("bin/xhci_drv", xhci_src, 0o755),
+        ("bin/lexfsd", lexfsd_src, 0o755),
+        ("etc/usb_root_id", rootid_src, 0o644),
+    ):
+        src = Path(src_s)
+        if src_s and src.is_file():
+            add_bytes(tf, name, src.read_bytes(), mode)
 
 if missing:
     print("[lexos] WARN: initrd unresolved deps: " + "; ".join(missing), file=sys.stderr)
@@ -696,10 +732,20 @@ emit_limine_entry() {
     echo
 }
 {
-    echo "timeout: 1"
+    if [ "${DIAG_PAUSE}" = "1" ]; then
+        echo "timeout: 15"
+    else
+        echo "timeout: 1"
+    fi
     echo "serial: yes"
     echo
-    emit_limine_entry "LexOS Desktop" "${RESOLUTION}" "lexinit desktop"
+    if [ "${DIAG_PAUSE}" = "1" ]; then
+        emit_limine_entry "LexOS Diagnostics (1920x1080)" "${RESOLUTION}" "lexinit desktop"
+        emit_limine_entry "LexOS Diagnostics (native video)" "" "lexinit desktop"
+        emit_limine_entry "LexOS Diagnostics (1024x768)" "1024x768x32" "lexinit desktop"
+    else
+        emit_limine_entry "LexOS Desktop" "${RESOLUTION}" "lexinit desktop"
+    fi
     emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
     emit_limine_entry "LexOS Recovery Shell" "" "lexinit recovery"
 } > "${ESP_ROOT}/boot/limine.conf"
@@ -751,12 +797,6 @@ if [ -n "${FONT_PATH}" ] && [ -f "${PART2_ROOT}${FONT_PATH}" ]; then
 fi
 
 # ---- Rootfs: /etc, /home/lex, /var/lexcas -----------------------------------
-if [ "${MODE}" = "auto" ]; then
-    if [ -f "${PART2_ROOT}/usr/bin/lexui-host" ]; then RESOLVED_MODE="desktop"; else RESOLVED_MODE="server"; fi
-else
-    RESOLVED_MODE="${MODE}"
-fi
-
 cat > "${PART2_ROOT}/etc/lexos.yaml" <<EOF
 # LexOS system configuration (consumed by lexinit and the desktop session)
 hostname: lexos
@@ -826,7 +866,7 @@ font: ${FONT_PATH}
 fontSize: 16
 shell: /bin/sh
 EOF
-chmod 0644 "${PART2_ROOT}/etc/lexos.yaml" "${PART2_ROOT}/etc/hostname" \
+chmod 0644 "${PART2_ROOT}/etc/lexos.yaml" "${PART2_ROOT}/etc/usb_root_id" "${PART2_ROOT}/etc/hostname" \
     "${PART2_ROOT}/etc/passwd" "${PART2_ROOT}/etc/group" "${PART2_ROOT}/etc/os-release" \
     "${PART2_ROOT}/var/lexcas/installed.json" "${PART2_ROOT}/home/lex/welcome.txt" \
     "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml"
@@ -868,7 +908,7 @@ truncate -s "${TOTAL_MB}M" "${OUT_IMG}"
 sfdisk -q "${OUT_IMG}" <<EOF
 label: gpt
 start=${PART1_START}, size=${PART1_SECTORS}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
-start=${PART2_START}, size=${PART2_SECTORS}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="LexOSRoot"
+start=${PART2_START}, size=${PART2_SECTORS}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="LexOSRoot", uuid=${ROOT_PART_GUID}
 start=${PART3_START}, size=${PART3_SECTORS}, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="LEXCFG"
 EOF
 dd if="${WORK_DIR}/part1.img" of="${OUT_IMG}" bs=512 seek="${PART1_START}" conv=notrunc status=none
