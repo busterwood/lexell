@@ -15,6 +15,8 @@ pub const PTE_SHARED:    u64 = 1 << 11 // free when PTE_PRESENT == 1
 pub const PTE_DEMAND:    u64 = 1 << 9
 pub const PTE_DEMAND_W:  u64 = 1 << 10
 pub const PTE_DEMAND_NX: u64 = 1 << 11
+pub const PTE_PROT_NONE: u64   = 1 << 52
+pub const PTE_PROT_BACKED: u64 = 1 << 53
 pub const PTE_NX:        u64 = 1 << 63
 pub const PTE_WC:       u64 = PTE_PWT
 pub const PTE_UC:       u64 = PTE_PCD | PTE_PWT
@@ -43,8 +45,36 @@ fn walkOrAllocNext(pool: mut &pmm.FramePool, pm: arch.PhysMapper, tablePhys: u64
         Some(p) { p }
         None    { return Err("out of physical frames in page-table walk") }
     }
+    if (entry & PTE_DEMAND) != 0 {
+        let pt = pm.sliceMut[u64](childPhys, 512)
+        for k in 0..512 { pt[k] = entry }
+    }
     table[idx & 511] = childPhys | INTERMEDIATE_FLAGS
     return Ok(childPhys)
+}
+
+fn splitDemandPd(pool: mut &pmm.FramePool, pm: arch.PhysMapper, pdPhys: u64, pdIdx: int, e2: u64): Result[u64, &str] {
+    let ptPhys = match pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return Err("out of physical frames splitting demand PD") }
+    }
+    let pt = pm.sliceMut[u64](ptPhys, 512)
+    for k in 0..512 { pt[k] = e2 }
+    let pd = pm.sliceMut[u64](pdPhys, 512)
+    pd[pdIdx & 511] = ptPhys | INTERMEDIATE_FLAGS
+    return Ok(ptPhys)
+}
+
+pub fn mapDemandPd2M(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, pml4Phys: u64, vaddr2M: u64, demandFlags: u64
+): Result[bool, &str] {
+    let pml4Idx = int((vaddr2M >> 39) & 511)
+    if pml4Idx >= 256 { return Err("refusing to map user page into higher-half kernel space") }
+    let pdptPhys = try walkOrAllocNext(pool, pm, pml4Phys, pml4Idx)
+    let pdPhys   = try walkOrAllocNext(pool, pm, pdptPhys, int((vaddr2M >> 30) & 511))
+    let pd = pm.sliceMut[u64](pdPhys, 512)
+    pd[int((vaddr2M >> 21) & 511)] = demandFlags
+    return Ok(true)
 }
 
 pub fn mapUserPage(
@@ -172,13 +202,17 @@ pub fn lookupUserPteRaw(pm: arch.PhysMapper, pml4Phys: u64, vaddr: u64): Option[
 
     let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
     let e2 = pd[int((vaddr >> 21) & 511)]
-    if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_USER) == 0 { return None }
+    if (e2 & PTE_PRESENT) == 0 {
+        if (e2 & PTE_DEMAND) != 0 { return Some(e2) }
+        return None
+    }
+    if (e2 & PTE_USER) == 0 { return None }
     if (e2 & PTE_HUGE) != 0 { return Some(e2) }
 
     let pt = pm.sliceMut[u64](e2 & PTE_ADDR_MASK, 512)
     let e1 = pt[int((vaddr >> 12) & 511)]
     if ((e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0) ||
-       ((e1 & PTE_PRESENT) == 0 && (e1 & PTE_DEMAND) != 0) {
+       ((e1 & PTE_PRESENT) == 0 && ((e1 & PTE_DEMAND) != 0 || (e1 & PTE_PROT_NONE) != 0)) {
         return Some(e1)
     }
     return None
@@ -195,7 +229,11 @@ pub fn lookupUserPte(pm: arch.PhysMapper, pml4Phys: u64, vaddr: u64): Option[u64
     if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 { return None }
     let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
     let e2 = pd[int((vaddr >> 21) & 511)]
-    if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_USER) == 0 { return None }
+    if (e2 & PTE_PRESENT) == 0 {
+        if (e2 & PTE_DEMAND) != 0 { return Some(e2) }
+        return None
+    }
+    if (e2 & PTE_USER) == 0 { return None }
     if (e2 & PTE_HUGE) != 0 { return Some(e2) }
     let pt = pm.sliceMut[u64](e2 & PTE_ADDR_MASK, 512)
     let e1 = pt[int((vaddr >> 12) & 511)]
@@ -219,9 +257,21 @@ pub fn resolveDemandPage(
     let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
     let e3 = pdpt[int((vaddr >> 30) & 511)]
     if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 { return false }
-    let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
-    let e2 = pd[int((vaddr >> 21) & 511)]
-    if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_USER) == 0 || (e2 & PTE_HUGE) != 0 { return false }
+    let pdPhys = e3 & PTE_ADDR_MASK
+    let pdIdx = int((vaddr >> 21) & 511)
+    let pd = pm.sliceMut[u64](pdPhys, 512)
+    var e2 = pd[pdIdx]
+    if (e2 & PTE_PRESENT) == 0 {
+        if (e2 & PTE_DEMAND) == 0 { return false }
+        if needWrite && (e2 & PTE_DEMAND_W) == 0 { return false }
+        if needExec && (e2 & PTE_DEMAND_NX) != 0 { return false }
+        match splitDemandPd(pool, pm, pdPhys, pdIdx, e2) {
+            Ok(ptPhys) { e2 = ptPhys | INTERMEDIATE_FLAGS }
+            Err(_)     { return false }
+        }
+    } else if (e2 & PTE_USER) == 0 || (e2 & PTE_HUGE) != 0 {
+        return false
+    }
     let ptIdx = int((vaddr >> 12) & 511)
     let pt = pm.sliceMut[u64](e2 & PTE_ADDR_MASK, 512)
     let e1 = pt[ptIdx]
@@ -338,16 +388,19 @@ pub fn detachUserPage(
     let e1 = pt[ptIdx]
     let isPresentUser = (e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0
     let isDemand      = (e1 & PTE_PRESENT) == 0 && (e1 & PTE_DEMAND) != 0
-    if !isPresentUser && !isDemand { return None }
+    let isProtNone    = (e1 & PTE_PRESENT) == 0 && (e1 & PTE_PROT_NONE) != 0
+    if !isPresentUser && !isDemand && !isProtNone { return None }
 
     pt[ptIdx] = 0
     return Some(e1)
 }
 
-pub fn detachUserStep(
+pub fn detachUserStepEnd(
+    pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     pml4Phys: u64,
     vaddr: u64,
+    endVa: u64,
     replaceWithDemand: bool,
     outEntry: mut &u64
 ): u64 {
@@ -366,10 +419,27 @@ pub fn detachUserStep(
     if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 {
         return ((vaddr >> 30) + 1) << 30
     }
-    let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
+    let pdPhys = e3 & PTE_ADDR_MASK
+    let pd = pm.sliceMut[u64](pdPhys, 512)
     let pdIdx = int((vaddr >> 21) & 511)
-    let e2 = pd[pdIdx]
-    if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_USER) == 0 {
+    var e2 = pd[pdIdx]
+    if (e2 & PTE_PRESENT) == 0 {
+        if (e2 & PTE_DEMAND) != 0 {
+            if replaceWithDemand {
+                return ((vaddr >> 21) + 1) << 21
+            }
+            if (vaddr & (HUGE_PAGE_SIZE - 1)) == 0 && endVa >= vaddr + HUGE_PAGE_SIZE {
+                pd[pdIdx] = 0
+                return ((vaddr >> 21) + 1) << 21
+            }
+            match splitDemandPd(pool, pm, pdPhys, pdIdx, e2) {
+                Ok(ptPhys) { e2 = ptPhys | INTERMEDIATE_FLAGS }
+                Err(_)     { return ((vaddr >> 21) + 1) << 21 }
+            }
+        } else {
+            return ((vaddr >> 21) + 1) << 21
+        }
+    } else if (e2 & PTE_USER) == 0 {
         return ((vaddr >> 21) + 1) << 21
     }
     if (e2 & PTE_HUGE) != 0 {
@@ -389,9 +459,12 @@ pub fn detachUserStep(
             if (e1 & PTE_NX) != 0 { df |= PTE_DEMAND_NX }
             pt[ptIdx] = df
             outEntry = e1
+        } else if (e1 & PTE_PRESENT) == 0 && (e1 & PTE_PROT_NONE) != 0 && (e1 & PTE_PROT_BACKED) != 0 {
+            pt[ptIdx] = PTE_PROT_NONE
+            outEntry = (e1 & PTE_ADDR_MASK) | PTE_PRESENT | (e1 & PTE_COW)
         }
     } else if ((e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0) ||
-              ((e1 & PTE_PRESENT) == 0 && (e1 & PTE_DEMAND) != 0) {
+              ((e1 & PTE_PRESENT) == 0 && ((e1 & PTE_DEMAND) != 0 || (e1 & PTE_PROT_NONE) != 0)) {
         pt[ptIdx] = 0
         outEntry = e1
     }
@@ -417,7 +490,12 @@ pub fn isUserRangeUnmapped(pm: arch.PhysMapper, pml4Phys: u64, startVa: u64, end
         }
         let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
         let e2 = pd[int((va >> 21) & 511)]
-        if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_USER) == 0 {
+        if (e2 & PTE_PRESENT) == 0 {
+            if (e2 & PTE_DEMAND) != 0 { return false }
+            va = ((va >> 21) + 1) << 21
+            continue
+        }
+        if (e2 & PTE_USER) == 0 {
             va = ((va >> 21) + 1) << 21
             continue
         }
@@ -425,7 +503,7 @@ pub fn isUserRangeUnmapped(pm: arch.PhysMapper, pml4Phys: u64, startVa: u64, end
         let pt = pm.sliceMut[u64](e2 & PTE_ADDR_MASK, 512)
         let e1 = pt[int((va >> 12) & 511)]
         if ((e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0) ||
-           ((e1 & PTE_PRESENT) == 0 && (e1 & PTE_DEMAND) != 0) {
+           ((e1 & PTE_PRESENT) == 0 && ((e1 & PTE_DEMAND) != 0 || (e1 & PTE_PROT_NONE) != 0)) {
             return false
         }
         va += pmm.PAGE_SIZE
@@ -456,7 +534,8 @@ pub fn unmapUserPage(
 ): bool {
     match detachUserPage(pm, pml4Phys, vaddr) {
         Some(entry) {
-            if (entry & PTE_PRESENT) != 0 && (entry & PTE_MMIO) == 0 {
+            if ((entry & PTE_PRESENT) != 0 && (entry & PTE_MMIO) == 0) ||
+               ((entry & PTE_PRESENT) == 0 && (entry & PTE_PROT_NONE) != 0 && (entry & PTE_PROT_BACKED) != 0) {
                 if (entry & PTE_HUGE) != 0 {
                     pool.freeOrder(pm, entry & HUGE_PAGE_MASK, 9)
                 } else {
@@ -541,7 +620,8 @@ pub fn freeUserAddressSpace(
                 for i1 in 0..512 {
                     let e1 = pt[i1]
                     if e1 == 0 { continue }
-                    if (e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0 && (e1 & PTE_MMIO) == 0 {
+                    if ((e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0 && (e1 & PTE_MMIO) == 0) ||
+                       ((e1 & PTE_PRESENT) == 0 && (e1 & PTE_PROT_NONE) != 0 && (e1 & PTE_PROT_BACKED) != 0) {
                         let e1Phys = e1 & PTE_ADDR_MASK
                         if pool.refBase == 0 || pool.ownsFrame(e1Phys) {
                             pool.freeFrame(pm, e1Phys)
@@ -591,7 +671,17 @@ pub fn cloneUserAddressSpace(
             let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
             for i2 in 0..512 {
                 let e2 = pd[i2]
-                if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_USER) == 0 { continue }
+                if (e2 & PTE_PRESENT) == 0 {
+                    if (e2 & PTE_DEMAND) != 0 {
+                        let vaddr2M = (u64(i4) << 39) | (u64(i3) << 30) | (u64(i2) << 21)
+                        match mapDemandPd2M(pool, pm, dstCr3, vaddr2M, e2) {
+                            Ok(_)  {}
+                            Err(_) { let _ = freeUserAddressSpace(pool, pm, dstCr3); return Err("OOM mapping demand PD") }
+                        }
+                    }
+                    continue
+                }
+                if (e2 & PTE_USER) == 0 { continue }
                 if (e2 & PTE_HUGE) != 0 {
                     let phys2M  = e2 & HUGE_PAGE_MASK
                     let vaddr2M = (u64(i4) << 39) | (u64(i3) << 30) | (u64(i2) << 21)
@@ -755,6 +845,47 @@ pub fn cloneUserAddressSpace(
                                 Err(_) {
                                     let _ = freeUserAddressSpace(pool, pm, dstCr3)
                                     return Err("OOM mapping demand user page")
+                                }
+                            }
+                        }
+                    } else if (e1 & PTE_PRESENT) == 0 && (e1 & PTE_PROT_NONE) != 0 {
+                        var childEntry: u64 = PTE_PROT_NONE
+                        if (e1 & PTE_PROT_BACKED) != 0 {
+                            let phys = e1 & PTE_ADDR_MASK
+                            if useCow && pool.ownsFrame(phys) {
+                                let cowEntry = e1 | PTE_COW
+                                pt[i1] = cowEntry
+                                if !pool.tryIncRef(pm, phys) {
+                                    let _ = freeUserAddressSpace(pool, pm, dstCr3)
+                                    return Err("COW prot_none page reference saturation")
+                                }
+                                childEntry = cowEntry
+                            } else {
+                                var dstPhys: u64 = 0
+                                match pool.allocZeroed(pm) {
+                                    Some(p) { dstPhys = p }
+                                    None {
+                                        let _ = freeUserAddressSpace(pool, pm, dstCr3)
+                                        return Err("OOM cloning prot_none user page")
+                                    }
+                                }
+                                let srcWords = pm.sliceMut[u64](phys, 512)
+                                let dstWords = pm.sliceMut[u64](dstPhys, 512)
+                                for w in 0..512 { dstWords[w] = srcWords[w] }
+                                childEntry = (dstPhys & PTE_ADDR_MASK) | (e1 & (PTE_WRITABLE | PTE_NX)) | PTE_PROT_NONE | PTE_PROT_BACKED
+                            }
+                        }
+                        if fastPtPhys != 0 {
+                            let dstPt = pm.sliceMut[u64](fastPtPhys, 512)
+                            dstPt[i1] = childEntry
+                        } else {
+                            let vaddr = (u64(i4) << 39) | (u64(i3) << 30) | (u64(i2) << 21) | (u64(i1) << 12)
+                            match mapDemandPageFast(pool, pm, dstCr3, vaddr, childEntry, mut &lastPdKey, mut &lastPtPhys) {
+                                Ok(_) { fastPtPhys = lastPtPhys }
+                                Err(_) {
+                                    if (childEntry & PTE_PROT_BACKED) != 0 { pool.freeFrame(pm, childEntry & PTE_ADDR_MASK) }
+                                    let _ = freeUserAddressSpace(pool, pm, dstCr3)
+                                    return Err("OOM mapping prot_none user page")
                                 }
                             }
                         }

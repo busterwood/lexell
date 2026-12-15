@@ -522,47 +522,75 @@ lxl_resume_tcb:
     wrfsbase rax
 .Lsame_fs:
 
-    /* Save live FPU/XMM state into user rt_sigframe if a signal handler is being entered */
+    /* Save live FPU/XMM/AVX XSAVE state into user rt_sigframe if a signal handler is being entered */
     mov r8, qword ptr [rdi + CL_SIG_FPU_HVA0]
     test r8, r8
     jz .Lno_sig_fpu
     mov qword ptr [rdi + CL_SIG_FPU_HVA0], 0
     mov r9, qword ptr [rdi + CL_SIG_FPU_HVA1]
     mov qword ptr [rdi + CL_SIG_FPU_HVA1], 0
-    mov rcx, qword ptr [rsi + TCB_FPU_PTR]
-    test rcx, rcx
+    mov r11, qword ptr [rsi + TCB_FPU_PTR]
+    test r11, r11
     jz .Lno_sig_fpu
-    mov eax, 7
-    xor edx, edx
-    xsave64 [rcx]
-    mov rdx, rcx
     cld
     push rdi
     push rsi
-    mov r10, r8
-    and r10, 0xfff
+    lea rdi, [r11 + 512]
+    xor eax, eax
+    mov ecx, 40
+    rep stosq
+    stosd
+    mov eax, 7
+    xor edx, edx
+    xsave64 [r11]
+    lea rdi, [r11 + 464]
+    xor eax, eax
+    mov ecx, 6
+    rep stosq
+    xor ecx, ecx
+    xgetbv
+    and eax, 7
+    mov dword ptr [r11 + 464], 0x46505853
+    test eax, 4
+    jz .Lsig_fpu_no_avx
+    mov dword ptr [r11 + 468], 836
+    mov qword ptr [r11 + 472], 7
+    mov dword ptr [r11 + 480], 832
+    mov dword ptr [r11 + 832], 0x46505845
+    mov r10d, 836
+    jmp .Lsig_fpu_copy
+.Lsig_fpu_no_avx:
+    mov dword ptr [r11 + 468], 580
+    mov qword ptr [r11 + 472], 3
+    mov dword ptr [r11 + 480], 576
+    mov dword ptr [r11 + 576], 0x46505845
+    mov r10d, 580
+.Lsig_fpu_copy:
+    mov rax, r8
+    and rax, 0xfff
     mov rcx, 4096
-    sub rcx, r10
-    cmp rcx, 512
+    sub rcx, rax
+    cmp rcx, r10
     jb .Lsig_fpu_split
     mov rdi, r8
-    mov rsi, rdx
-    mov rcx, 64
-    rep movsq
+    mov rsi, r11
+    mov rcx, r10
+    shr rcx, 2
+    rep movsd
     jmp .Lsig_fpu_copied
 .Lsig_fpu_split:
-    mov r11, rcx
-    shr rcx, 3
+    mov rdx, rcx
+    shr rcx, 2
     mov rdi, r8
-    mov rsi, rdx
-    rep movsq
+    mov rsi, r11
+    rep movsd
     test r9, r9
     jz .Lsig_fpu_copied
-    mov rcx, 512
-    sub rcx, r11
-    shr rcx, 3
+    mov rcx, r10
+    sub rcx, rdx
+    shr rcx, 2
     mov rdi, r9
-    rep movsq
+    rep movsd
 .Lsig_fpu_copied:
     pop rsi
     pop rdi
@@ -590,6 +618,16 @@ lxl_resume_tcb:
     jz .Ldone_fpu
     cmp byte ptr [rsi + TCB_FPU_USED], 0
     je .Linit_new_fpu
+    mov rax, qword ptr [rcx + 512]
+    test rax, -4
+    jz .Lxrstor_ready
+    push rcx
+    xor ecx, ecx
+    xgetbv
+    pop rcx
+    and eax, 7
+    and qword ptr [rcx + 512], rax
+.Lxrstor_ready:
     mov eax, 7
     xor edx, edx
     xrstor64 [rcx]
@@ -892,4 +930,4 @@ default_mxcsr:
     .long 0x1f80
 .align 64
 default_xsave_zero:
-    .zero 576
+    .zero 832

@@ -719,6 +719,15 @@ pub fn submitPosixBlkIo(
             submitLexFsRead(core, txPeer, rxPeer, pm, idx, fd, fe, offset, bufVa, count, false)
         }
     }
+    if fe.kind == tcb.FD_SYS_FILE {
+        if isWrite { core.tcbPtr(idx)[0].regs.rax = ~u64(29); proc.resumeActiveSlot(core, idx) }
+        core.tcbPtr(idx)[0].regs.rax = fdops.preadSysFile(core, pm, idx, int(fd), bufVa, count, offset)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_SYS_DIR {
+        if isWrite { core.tcbPtr(idx)[0].regs.rax = ~u64(29); proc.resumeActiveSlot(core, idx) }
+        core.tcbPtr(idx)[0].regs.rax = ~u64(20); proc.resumeActiveSlot(core, idx)
+    }
     if fe.kind == tcb.FD_NVME_DEV {
         let cr3 = core.tcbPtr(idx)[0].regs.cr3
         if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
@@ -935,6 +944,8 @@ pub fn readFromFd(
     if fe.kind == tcb.FD_PROC_ACPI { return fdops.readProcAcpi(core, pm, idx, int(fd), userVa, count) }
     if fe.kind == tcb.FD_PROC_PCI  { return fdops.readProcPci(core, pm, idx, int(fd), userVa, count) }
     if fe.kind == tcb.FD_PROC_FILE { return fdops.readProcFile(core, pm, idx, int(fd), userVa, count) }
+    if fe.kind == tcb.FD_SYS_FILE  { return fdops.readSysFile(core, pm, idx, int(fd), userVa, count) }
+    if fe.kind == tcb.FD_SYS_DIR || fe.kind == tcb.FD_PROC_DIR { return ~u64(20) }
 
     if fe.kind == tcb.FD_NVME_DEV {
         if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { return ~u64(8) }
@@ -1075,6 +1086,7 @@ pub fn writeToFd(
     let fe = core.getFd(pm, idx, int(fd))
     if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE { return ~u64(8) }
     if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_VFS_DIR || fe.kind == tcb.FD_LEXFS_DIR { return ~u64(8) }
+    if fe.kind == tcb.FD_SYS_FILE || fe.kind == tcb.FD_SYS_DIR { return ~u64(29) }
     let isRemoteLexFs = fe.kind == tcb.FD_LEXFS_FILE && canProxyLexFs(core, idx)
     if !isRemoteLexFs && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 && fe.kind != tcb.FD_SERIAL { return ~u64(8) }
     if count == 0 { return 0 }
@@ -1397,8 +1409,7 @@ fn onKernelSoftTrap(
     arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
-// Entry from boot.S `isr_exception_common` (Ring 3 fault) & trap.S FRR vectors
-pub fn onUserFault(
+fn handleRing3Exception(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing,
@@ -1406,12 +1417,6 @@ pub fn onUserFault(
     err: u64,
     cr2: u64
 ): never {
-    if vec == 0xff { scheduleNextFromRecovery(core, txPeer, rxPeer) }
-    if vec == 0xfe { onKernelSoftTrap(core, txPeer, rxPeer) }
-    if vec >= 0x35 && vec <= u64(vfio.VFIO_MSIX_VECTOR_MAX) {
-        onVfioIrqUserVec(core, txPeer, rxPeer, byte(vec))
-    }
-
     let pm  = arch.PhysMapper.new(core.hhdmBase)
     let idx = core.activeSlot()
 
@@ -1419,6 +1424,9 @@ pub fn onUserFault(
         let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
         let lCore = core.tcbPtrRo(idx)[0].leaderCore
         if l0 != 0 && core.coreId != lCore {
+            core.tcbPtr(idx)[0].faultAddr   = cr2
+            core.tcbPtr(idx)[0].faultErr    = err
+            core.tcbPtr(idx)[0].faultTrapNo = u32(14)
             let lSlot = u64(core.tcbPtrRo(idx)[0].fdLeaderIdx)
             let seq = core.fdProxySeq
             core.fdProxySeq = core.fdProxySeq +% 1
@@ -1444,6 +1452,51 @@ pub fn onUserFault(
         }
     }
 
+    var trapSig: int = 0
+    var trapCode: i32 = 0
+    var trapAddr: u64 = 0
+    if vec == 14 {
+        trapSig  = 11
+        trapCode = mm.classifySegvCode(core, pm, idx, err, cr2)
+        trapAddr = cr2
+    } else if vec == 0 {
+        trapSig  = 8
+        trapCode = 1
+        trapAddr = core.tcbPtrRo(idx)[0].regs.rip
+    } else if vec == 16 || vec == 19 {
+        trapSig  = 8
+        trapCode = 7
+        trapAddr = core.tcbPtrRo(idx)[0].regs.rip
+    } else if vec == 6 {
+        trapSig  = 4
+        trapCode = 1
+        trapAddr = core.tcbPtrRo(idx)[0].regs.rip
+    } else if vec == 12 || vec == 13 {
+        trapSig  = 11
+        trapCode = 128
+        trapAddr = u64(0)
+    } else if vec == 17 {
+        trapSig  = 7
+        trapCode = 1
+        trapAddr = cr2
+    }
+
+    if trapSig >= 1 && trapSig <= 64 {
+        let tSlot = trapSig - 1
+        let tH    = core.tcbPtrRo(idx)[0].sigHandlers[tSlot]
+        let tRest = core.tcbPtrRo(idx)[0].sigRestorers[tSlot]
+        let tMask = (core.tcbPtrRo(idx)[0].sigMask & (u64(1) << tSlot)) != 0
+        if tH > 1 && tRest != 0 && !tMask {
+            core.tcbPtr(idx)[0].faultSig    = byte(trapSig)
+            core.tcbPtr(idx)[0].faultCode   = trapCode
+            core.tcbPtr(idx)[0].faultTrapNo = u32(vec)
+            core.tcbPtr(idx)[0].faultErr    = err
+            core.tcbPtr(idx)[0].faultAddr   = trapAddr
+            core.tcbPtr(idx)[0].sigPending |= (u64(1) << tSlot)
+            proc.resumeActiveSlot(core, idx)
+        }
+    }
+
     core.userFaults += 1
     let whereStr: &str = "ring3_exception"
     let msgStr: &str = "user fault killed task"
@@ -1453,7 +1506,7 @@ pub fn onUserFault(
         core.lastSyscallNo, core.tcbPtr(idx)[0].regs.rip, core.tcbPtr(idx)[0].regs.rsp,
         vec, cr2, whereStr.bytes(), msgStr.bytes()
     )
-    let sig: u64 = if vec == 0 { 8 } else if vec == 6 { 4 } else { 11 }
+    let sig: u64 = if trapSig != 0 { u64(trapSig) } else { 11 }
 
     if core.coreId > 0 && (core.tcbPtr(idx)[0].enclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
         core.lastTsc = arch.rdtsc()
@@ -1496,6 +1549,23 @@ pub fn onUserFault(
     }
     proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, 0, sig)
     scheduleNext(core, txPeer, rxPeer)
+}
+
+// Entry from boot.S `isr_exception_common` (Ring 3 fault) & trap.S FRR vectors
+pub fn onUserFault(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    vec: u64,
+    err: u64,
+    cr2: u64
+): never {
+    if vec == 0xff { scheduleNextFromRecovery(core, txPeer, rxPeer) }
+    if vec == 0xfe { onKernelSoftTrap(core, txPeer, rxPeer) }
+    if vec >= 0x35 && vec <= u64(vfio.VFIO_MSIX_VECTOR_MAX) {
+        onVfioIrqUserVec(core, txPeer, rxPeer, byte(vec))
+    }
+    handleRing3Exception(core, txPeer, rxPeer, vec, err, cr2)
 }
 
 // Entry from trap.S `isr_apic_timer` (Ring 3 preemption)
@@ -1961,12 +2031,12 @@ fn wakeExpiredTimers(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, now: 
                     core.enqueueReadySlot(u16(i))
                 }
             }
-            tcb.SyscallCont.WaitFutex(_, deadlineTick) {
+            tcb.SyscallCont.WaitFutex(_, deadlineTick, ownerCore, waitSeq) {
                 if deadlineTick != 0 && now >= deadlineTick {
-                    if core.coreId == 0 {
-                        core.clearFutexWaiterForTcb(0, u16(i))
+                    if ownerCore == core.coreId {
+                        core.clearFutexWaiterForTcb(core.coreId, u16(i), waitSeq)
                     } else {
-                        proc.pushRingSpin(txPeer, ring.KernelMsg.futexCancel(core.coreId, u32(i)))
+                        proc.sendToCore(core, txPeer, ownerCore, ring.KernelMsg.futexCancel(core.coreId, u32(i), waitSeq))
                     }
                     core.tcbPtr(i)[0].cont     = tcb.SyscallCont.None
                     core.tcbPtr(i)[0].regs.rax = ~u64(109) // -ETIMEDOUT (-110)
@@ -2146,7 +2216,7 @@ fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64): u64 {
         var cand: u64 = 0
         match core.tcbPtrRo(i)[0].cont {
             tcb.SyscallCont.SleepUntil(wt) { cand = wt }
-            tcb.SyscallCont.WaitFutex(_, dt) { cand = dt }
+            tcb.SyscallCont.WaitFutex(_, dt, _, _) { cand = dt }
             tcb.SyscallCont.WaitPoll(_, _, dt) { cand = dt }
             tcb.SyscallCont.WaitEpoll(_, _, _, dt) { cand = dt }
             tcb.SyscallCont.WaitGrant(_, dt) { cand = dt }

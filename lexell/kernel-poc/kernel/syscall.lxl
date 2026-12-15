@@ -198,6 +198,7 @@ const SYS_FACCESSAT: u64       = 269
 const SYS_PSELECT6: u64        = 270
 const SYS_PPOLL: u64           = 271
 const SYS_SET_ROBUST_LIST: u64 = 273
+const SYS_GET_ROBUST_LIST: u64 = 274
 const SYS_SYNC_FILE_RANGE: u64 = 277
 const SYS_UTIMENSAT: u64       = 280
 const SYS_EPOLL_PWAIT: u64     = 281
@@ -1402,10 +1403,23 @@ fn handleSchedGetAffinity(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
     if cpusetsize < 8 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
     if maskVa == 0    { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
     let nCpus: int = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
-    let mask: u64 = (u64(1) << nCpus) - 1
+    let mask: u64 = if nCpus >= 64 { ~u64(0) } else { (u64(1) << nCpus) - 1 }
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
     var mbuf: [8]byte = [0; 8]
     ring.putU64LE(mut &mbuf, 0, mask)
-    core.tcbPtr(idx)[0].regs.rax = if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, maskVa, &mbuf) { 8 } else { ~u64(13) }
+    if !uaccess.copyToUser(mut &core.pool, pm, cr3, maskVa, &mbuf) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(13)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if cpusetsize > 8 {
+        let extra = if cpusetsize > 128 { 120 } else { int(cpusetsize - 8) }
+        var zbuf: [120]byte = [0; 120]
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, maskVa + 8, &zbuf[0..extra]) {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(13)
+            proc.resumeActiveSlot(core, idx)
+        }
+    }
+    core.tcbPtr(idx)[0].regs.rax = u64(8)
     proc.resumeActiveSlot(core, idx)
 }
 
@@ -2147,7 +2161,39 @@ pub fn onSyscallTrap(
         }
         SYS_GETTID { core.tcbPtr(idx)[0].regs.rax = u64(core.tcbPtr(idx)[0].id); proc.resumeActiveSlot(core, idx) }
         SYS_RT_SIGACTION {
-            core.tcbPtr(idx)[0].regs.rax = signals.rtSigaction(core, pm, idx, a1, a2, a3, a4)
+            let sr = signals.rtSigaction(core, pm, idx, a1, a2, a3, a4)
+            core.tcbPtr(idx)[0].regs.rax = sr
+            if sr == 0 && a2 != 0 && core.cpuCount > 1 &&
+               (core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].remoteLiveCount > 0) {
+                let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+                let sigSlot = int(a1) - 1
+                let seq = core.fdProxySeq
+                core.fdProxySeq = seq +% 1
+                core.tcbPtr(idx)[0].proxyReqSeq = seq
+                core.tcbPtr(idx)[0].proxyStatus = 0
+                core.tcbPtr(idx)[0].proxyAux    = u64(nCpus - 1)
+                core.tcbPtr(idx)[0].cont        = tcb.SyscallCont.WaitSignalProxy
+                core.tcbPtr(idx)[0].state       = tcb.TaskState.Waiting
+                var sp: [48]byte = [0; 48]
+                ring.putU32LE(mut &sp, 0, seq)
+                ring.putU16LE(mut &sp, 4, u16(idx))
+                sp[6] = core.coreId
+                sp[7] = if core.coreId == 0 { byte(0) } else { byte(1) }
+                sp[8] = byte(sigSlot)
+                sp[9] = core.tcbPtrRo(idx)[0].sigFlags[sigSlot]
+                ring.putU64LE(mut &sp, 16, core.tcbPtrRo(idx)[0].regs.cr3)
+                ring.putU64LE(mut &sp, 24, core.tcbPtrRo(idx)[0].sigHandlers[sigSlot])
+                ring.putU64LE(mut &sp, 32, core.tcbPtrRo(idx)[0].sigRestorers[sigSlot])
+                let sm = ring.msgWithPayload(ring.OP_SIGACTION_SYNC, core.coreId, byte(40), sp)
+                if core.coreId == 0 {
+                    for c in 1..nCpus {
+                        proc.sendToCore(core, txPeer, byte(c), sm)
+                    }
+                } else {
+                    proc.sendToCore(core, txPeer, 0, sm)
+                }
+                arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+            }
             proc.resumeActiveSlot(core, idx)
         }
         SYS_RT_SIGPROCMASK {
@@ -2160,7 +2206,7 @@ pub fn onSyscallTrap(
         }
         SYS_RT_SIGRETURN {
             if !signals.rtSigreturn(core, pm, idx) {
-                proc.finishTaskOnly(core, txPeer, rxPeer, pm, idx, 0, 11)
+                proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, 0, 11)
                 sched.scheduleNext(core, txPeer, rxPeer)
             }
             proc.resumeActiveSlot(core, idx)
@@ -2380,6 +2426,7 @@ pub fn onSyscallTrap(
         }
         SYS_GETDENTS64 {
             tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_GETDENTS64)
+            maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_GETDENTS64, a1, 0, a2, a3, 0)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysGetdents64(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
         }
         SYS_ACCESS {
@@ -2459,7 +2506,76 @@ pub fn onSyscallTrap(
             core.tcbPtr(idx)[0].umask = u32(a1 & 0x1ff)
             core.tcbPtr(idx)[0].regs.rax = u64(oldMask); proc.resumeActiveSlot(core, idx)
         }
-        SYS_SET_ROBUST_LIST { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
+        SYS_SET_ROBUST_LIST {
+            if a2 != 24 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+            } else {
+                core.tcbPtr(idx)[0].robustListHead = a1
+                core.tcbPtr(idx)[0].robustListLen  = a2
+                core.tcbPtr(idx)[0].regs.rax = u64(0)
+            }
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_GET_ROBUST_LIST {
+            if a2 == 0 || a3 == 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+                proc.resumeActiveSlot(core, idx)
+            }
+            let pid32 = a1 & 0xffff_ffff
+            if (pid32 >> 31) != 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+                proc.resumeActiveSlot(core, idx)
+            }
+            var targetIdx: int = -1
+            if pid32 == 0 {
+                targetIdx = idx
+            } else {
+                for t in 0..core.tcbLoopEnd() {
+                    match core.tcbPtrRo(t)[0].state {
+                        tcb.TaskState.Free {}
+                        else {
+                            if core.tcbPtrRo(t)[0].id == u16(pid32) {
+                                targetIdx = t
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if targetIdx >= 0 {
+                let callerTgid = core.tcbPtrRo(idx)[0].tgid
+                let targetTgid = core.tcbPtrRo(targetIdx)[0].tgid
+                if core.tcbPtrRo(idx)[0].euid != 0 && callerTgid != targetTgid {
+                    core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+                } else {
+                    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+                    var hBuf: [8]byte = [0; 8]
+                    var lBuf: [8]byte = [0; 8]
+                    ring.putU64LE(mut &hBuf, 0, core.tcbPtrRo(targetIdx)[0].robustListHead)
+                    ring.putU64LE(mut &lBuf, 0, core.tcbPtrRo(targetIdx)[0].robustListLen)
+                    if !uaccess.copyToUser(mut &core.pool, pm, cr3, a2, &hBuf) ||
+                       !uaccess.copyToUser(mut &core.pool, pm, cr3, a3, &lBuf) {
+                        core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+                    } else {
+                        core.tcbPtr(idx)[0].regs.rax = u64(0)
+                    }
+                }
+                proc.resumeActiveSlot(core, idx)
+            }
+            let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+            if nCpus > 1 {
+                let nextHop: byte = if core.coreId == 0 { 1 } else { 0 }
+                core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+                core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitRobustGet{headPtrVa: a2, lenPtrVa: a3}
+                proc.sendToCore(core, txPeer, nextHop, ring.KernelMsg.getRobustReq(
+                    core.coreId, u32(idx), u32(pid32), u32(core.tcbPtrRo(idx)[0].tgid),
+                    core.tcbPtrRo(idx)[0].euid, core.coreId, nextHop
+                ))
+                arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+            }
+            core.tcbPtr(idx)[0].regs.rax = ~u64(2) // -ESRCH
+            proc.resumeActiveSlot(core, idx)
+        }
         SYS_RSEQ    { core.tcbPtr(idx)[0].regs.rax = ~u64(37); proc.resumeActiveSlot(core, idx) }
         SYS_SETPGID {
             var target = idx
@@ -2681,7 +2797,14 @@ pub fn onSyscallTrap(
             proc.resumeActiveSlot(core, idx)
         }
         SYS_MEMBARRIER {
-            core.tcbPtr(idx)[0].regs.rax = if a1 == 0 { 0x19 } else if a1 == 1 || a1 == 8 || a1 == 16 { 0 } else { ~u64(21) }
+            if a1 != 0 {
+                let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+                let lCore = core.tcbPtrRo(idx)[0].leaderCore
+                if l0 != 0 && core.coreId != lCore {
+                    startFdProxyMmRaw(core, txPeer, idx, ring.FD_OP_MEMBARRIER, 0, 0, 0, a1, a2)
+                }
+            }
+            core.tcbPtr(idx)[0].regs.rax = mm.mmMembarrier(core, pm, idx, a1, a2)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_COPY_FILE_RANGE { core.tcbPtr(idx)[0].regs.rax = handleCopyFileRange(core, pm, idx, a1, a2, a3, a4, a5, a6); proc.resumeActiveSlot(core, idx) }
@@ -3071,7 +3194,7 @@ pub fn onSyscallTrap(
             core.tcbPtr(idx)[0].regs.rax = handleSetServiceCtx(core, pm, idx, a1, a2, a3, a4, a5)
             proc.resumeActiveSlot(core, idx)
         }
-        SYS_FUTEX       { sched.finishSyscallOption(core, txPeer, rxPeer, idx, proc.handleFutexOption(core, txPeer, pm, idx, a1, a2, a3, a4, a5)) }
+        SYS_FUTEX       { sched.finishSyscallOption(core, txPeer, rxPeer, idx, proc.handleFutexOption(core, txPeer, pm, idx, a1, a2, a3, a4, a5, a6)) }
         SYS_SOCKET {
             let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
             if l0 != 0 && core.coreId != core.tcbPtrRo(idx)[0].leaderCore {
