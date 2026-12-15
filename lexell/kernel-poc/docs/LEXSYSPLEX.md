@@ -41,8 +41,9 @@ Traditional cluster databases like `etcd` burn gigabytes of RAM and constantly w
   <img alt="Comparison and bar charts contrasting Kubernetes + etcd (~1.2-1.5 GiB RAM, 1,000-3,000 ms elections) and K3s/Nomad (~300-500 MiB) against LexSysplex's embedded Raft control plane (652 KiB RAM, 7-8 ms election, 0 idle disk writes)" src="../../docs/charts/lexkernel-sysplex-raft-compare-light.svg">
 </picture>
 
-- **Cluster state (saved safely across 3 servers):** Only real changes — which services should run, where they are placed, and approved kernel versions — are written to disk, protected by cryptographic server-to-server authentication. If a server falls behind or joins fresh, it catches up cleanly in the background without pausing live writes (**`7–8 ms` leader election**, **`652 KiB` RAM**, verified across **1,000 simulated crash & network-split runs** with zero corruption).
+- **Cluster state (saved safely across 3–5 voters + up to 11 learners):** Only real changes — which services should run, where they are placed, cluster membership, and approved kernel versions — are written to disk, protected by cryptographic server-to-server authentication. Cells grow dynamically from **3 to 16 servers** via single-step `Voter` + `Learner` joins (`POST /cluster/nodes`): keeping 3–5 voters preserves **`7–8 ms` elections** and sub-millisecond commits while additional servers join as authenticated learners with automatic promotion if a voter is decommissioned (**`652 KiB` RAM**, verified across **1,000 simulated crash & network-split runs** with zero corruption).
 - **Live health & load (memory only):** Every 10 milliseconds, servers broadcast tiny health packets with their current CPU load and disk queue headroom — **zero disk writes** while running.
+- **Zero-trust control plane:** Every admin and peer control request on `:9442` must carry a fresh Ed25519 signature (`+/- 60 s` window + `4,096`-slot replay protection, parsed with strict typed JSON schemas), while Ring 0 blocks tenant containers from ever connecting to cluster management ports (`9440..9442` → `-EACCES`).
 
 ---
 
@@ -60,7 +61,7 @@ Traditional containers bundle whole Linux filesystems into `100–500 MiB` compr
 
 - **Store shared libraries once, not 30 times:** Any app or unpacked Linux container directory is automatically split into small 64 KiB content-addressed pieces. Proven live with two distinct `3.8 MiB` dynamically-linked Linux (`glibc`) container trees (`oci-web` and `oci-worker`): **`99.5%` of bytes (`59` of `61` chunks)** were deduplicated and hardlinked directly on disk — only `17 KiB` of unique files crossed the network for the second container!
 - **4-millisecond deduplicated deploys:** Deploying the first full `3.8 MiB` container cold over the LAN took **`185 ms`**; deploying the second container sharing those libraries took just **`4 ms`**, with every piece verified locally before starting and each container isolated inside its own `chroot` root.
-- **636 KiB per extra running Linux container:** Running **8 concurrent isolated dynamic `glibc` containers** side by side (`4` web + `4` worker) pinned **`851` shared read-only pages (`3.4 MiB`)** once in RAM — adding just **`636 KiB` per extra full Linux container** (hardware write-protected, zero bytes copied) while enforcing hard per-app memory limits (`ENOMEM`) so a leaky app can never hurt the server.
+- **636 KiB per extra running Linux container & automated garbage collection:** Running **8 concurrent isolated dynamic `glibc` containers** side by side (`4` web + `4` worker) pinned **`851` shared read-only pages (`3.4 MiB`)** once in RAM — adding just **`636 KiB` per extra full Linux container** (hardware write-protected, zero bytes copied). Every tenant container runs non-root (`uid 10000+`) with isolated `/proc`, cross-service `kill` fencing, port-bind restrictions, fork-bomb caps (`-EAGAIN`), and hard memory limits (`-ENOMEM`). As you deploy new versions (`v1 → v2 → v3`), mark-and-sweep **`LexCAS` GC (`POST /cas/gc`)** retains your active version plus rollback history and automatically reclaims retired roots and unused chunks.
 
 ---
 
@@ -74,7 +75,7 @@ Kubernetes networking usually layers CoreDNS pods, virtual Ethernet pairs, softw
 >
 > 1. When you deploy `payments`, LexSysplex **automatically assigns it a permanent cluster IP** (like `100.64.0.10`, saved in Raft so re-deploys keep the exact same address) and registers `payments.lex` in every server's built-in DNS.
 > 2. Your frontend code simply connects to **`payments.lex:8080`** (or `payments.svc.lex` / `payments`) using standard Linux DNS & sockets — **zero hardcoded IPs, zero CoreDNS cluster, zero sidecar proxies, zero firewall rules**. `lexplex`'s local UDP `:53` responder answers from memory in **`~1.7 ms`**.
-> 3. LexKernel looks up `100.64.0.10:8080` in a tiny built-in routing table and automatically picks the healthiest, least-busy copy of Payments (say, on Server 1).
+> 3. LexKernel looks up `100.64.0.10:8080` in a built-in O(1) kernel routing table (supporting up to **1,024 cluster VIPs**) and automatically picks the healthiest, least-busy copy of Payments (say, on Server 1). On bare-metal switches, external North-South VIP failovers also broadcast Gratuitous ARP (`GARP`) announcements automatically so physical switches re-learn MACs immediately.
 > 4. Before the packet leaves Server 2, LexKernel stamps a **16-byte tag** onto it carrying two things: the request's **priority level** (for example, *Latency-Sensitive*) and the **exact version number** of the Payments instance it expects to reach — sized to travel cleanly across cloud networks like OpenStack with zero packet fragmentation.
 > 5. When Server 1 receives the packet, two great things happen automatically:
 >    - **Priority follows the request:** Even if Server 1 is busy running heavy background batch jobs, it immediately gives the Payments request priority on CPU and disk queues.
@@ -136,16 +137,20 @@ Instead of installing separate metrics exporters, log shippers, and security age
   <img alt="Diagram showing live kernel counters, fault snapshots, and cluster state flowing directly through lexplex into Prometheus/Grafana and Splunk/Datadog/Elastic with zero sidecar agents" src="../../docs/charts/lexkernel-sysplex-observability-light.svg">
 </picture>
 
-- **Prometheus & Grafana (`GET /metrics`):** Every server exposes standard metrics out of the box — live CPU load, zero idle wakeups, fault counts, cluster consensus health, cached chunks, and kernel upgrade/rollback totals.
-- **Enterprise security & audit logs (Syslog):** Streams structured alerts straight to Splunk, Datadog, or Elastic whenever an unsigned kernel is blocked, a live upgrade succeeds, or a faulty canary triggers an automatic rollback.
+- **Prometheus & Grafana (`GET /metrics`):** Every server exposes standard metrics out of the box — live CPU load, zero idle wakeups, fault counts, cluster consensus health, DNS queries/hits, `LexCAS` chunks & GC savings, auth rejections, and kernel upgrade/rollback totals.
+- **Enterprise security & audit logs (Syslog):** Streams structured alerts straight to Splunk, Datadog, or Elastic whenever an unsigned API call or kernel image is blocked (`AUTH_REJECT`), a live upgrade succeeds, or a faulty canary triggers an automatic rollback.
+- **Bare-metal ready out of the box:** Runs identically on physical servers over Intel `e1000e` / I225/I226 `igc` Ring-3 NIC drivers and per-core NVMe SSDs, with CMOS RTC + built-in SNTP clock discipline and zero-`virtio` provisioning (`lexinit`).
 
 ---
 
 ## Try it yourself
 
 ```bash
-# Run all 6 live 3-server KVM cluster tests + 1,000-run fault/partition fuzz test (Gates 47–52)
+# Run all 9 live multi-VM LexSysplex cluster tests + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59)
 python3 lexell/kernel-poc/tests/test_sysplex_3node.py
+
+# Run zero-virtio bare-metal NVMe + IOMMU e1000e L2 bridge + GARP + SNTP test (Gate 60)
+python3 lexell/kernel-poc/tests/test_bare_metal.py
 ```
 
-*Want the full low-level protocol, byte layout, and compiler spec? See [LexSysplex Engineering Specification](LEXSYSPLEX_PLAN.md) · [Zero-Downtime Reliability & Live Hot-Swap](RELIABILITY_AND_HOTSWAP.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*
+*Want the full low-level protocol, byte layout, and bare-metal plan? See [LexSysplex Engineering Specification](LEXSYSPLEX_PLAN.md) · [Bare-Metal Bring-Up Plan](BARE_METAL_BRINGUP_PLAN.md) · [Zero-Downtime Reliability & Live Hot-Swap](RELIABILITY_AND_HOTSWAP.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*

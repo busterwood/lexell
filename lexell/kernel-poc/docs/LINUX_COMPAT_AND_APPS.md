@@ -11,11 +11,11 @@ A new kernel only succeeds if you can run the software you already have on day o
 ```mermaid
 flowchart TB
     subgraph user["Ring 3 User Space (SSE / AVX Enabled with Lazy Per-TCB FPU)"]
-        lin["Unmodified Linux ELF64 Binaries<br/>(Static musl • Dynamic glibc • BusyBox • Python • SQLite • pthreads)"]
-        nat["Native Lexell Services (lxlc --native)<br/>(LexDB • httpd • htop • Zero-Syscall LexRing • Channel Programs)"]
+        lin["Unmodified Linux ELF64 Binaries<br/>(Go 1.27 • PostgreSQL 18.7 • Node.js 26 • BusyBox • Python • SQLite • pthreads)"]
+        nat["Native Lexell Services (lxlc --native)<br/>(LexDB on LexRing • httpd • htop • Zero-Syscall LexRing • Channel Programs)"]
     end
 
-    lin -->|"145+ Linux x86-64 syscalls<br/>(syscall / sysretq • 82 ns getpid)"| k
+    lin -->|"203 Linux x86-64 syscalls<br/>(syscall / sysretq • 81–90 ns getpid)"| k
     nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 syscalls under load)"| k
 
     k["LexKernel (Shared-Nothing • 0 Locks • 16 KiB Stack/Core • Acyclic < 12 KiB Verified)"]
@@ -33,22 +33,25 @@ flowchart TB
 
 ## What Linux & Lexell software already runs unmodified today?
 
-LexKernel implements **145+ Linux x86-64 syscalls**, static and dynamic (`PT_INTERP`) ELF64 loading, file-backed zero-copy `SHARE_RO` `mmap` and `2 MiB` `MAP_HUGETLB`, real symlinks + `#!/bin/sh` shebangs, full `/proc` virtual tree, `256` FDs per process, `256` `epoll` watches, `64` sockets with `64 KiB` sliding-window TCP, Ring-3 signal delivery (`rt_sigreturn`), 8-core `CLONE_THREAD` + lock-free `futex`, and crash-safe Ring-3 `ext4`/`ext2` (`lexfsd`).
+LexKernel implements **203 Linux x86-64 syscalls** (`clone3`, `timerfd_*`, `memfd_create`, SysV `shm*`, `PTE_SHARED` cross-`fork()` shared memory, `sigaltstack` + 512 B FXSAVE signal frames, `MADV_DONTNEED`, `TCP_NODELAY`/`SO_ERROR`, `capget`, `sysinfo`, `close_range`, `copy_file_range`, `256`-byte `LexFs` paths), static and dynamic (`PT_INTERP`) ELF64 loading up to `256 MiB`, `64 GiB` `PROT_NONE` virtual reservations + zero-copy `SHARE_RO` `mmap` and `2 MiB` `MAP_HUGETLB`, real per-TCB `uid`/`gid` credentials, full `/proc` virtual tree, **`64`-core SMP**, **`256` tasks & `512` sockets/core** (`32,768`/blade), **`544` FDs/process**, `256` `epoll` watches, `64 KiB` sliding-window TCP, `AF_UNIX` stream servers, and crash-safe Ring-3 `ext4`/`ext2` (`lexfsd`).
 
 Every item below is tested automatically on live QEMU/KVM on every build:
 
 | Workload | Binary Type | What It Exercises |
 |---|---|---|
-| **Real `LexDB` (`lexdb.lxl`)** | Native Lexell (`14.85 MiB` static ELF64) | Live PostgreSQL `pgwire` v3 TCP SQL (`CREATE TABLE`, `INSERT`, `SELECT`) backed by Ring-3 `ext4` with clean `SIGTERM` WAL checkpoint (**Gate 40**) |
-| **Real `httpd` (`httpd.lxl`)** | Native Lexell (`1.97 MiB` static ELF64) | Live HTTP/1.1 static file server reading `/mnt/www` from Ring-3 `ext4` (`11,131 req/s` in **Suite 8B**, **Gate 40**) |
+| **Unmodified Go 1.27 (`net/http` + JSON)** | Static `CGO_ENABLED=0` Go `1.27.4` (`10 MiB` ELF64) | `GOMAXPROCS=2`, `clone3`, shared `CLONE_FILES`, `futex` timeouts, `sigaltstack`, sparse `munmap`/`MADV_DONTNEED`, 12 parallel goroutine compute + SHA-256 `/echo` + graceful shutdown in **`0.60 s`** (**Gate 53**) |
+| **Unmodified PostgreSQL 18.7 (`initdb` + `postgres` + `psql`)** | Dynamic `glibc` (`37` shared libs + `/usr/share/postgresql`) | Non-root `uid=1000`, `initdb` catalog bootstrap on Ring-3 `ext4`, multi-process `postgres` with `PTE_SHARED` + SysV `shm*` + `AF_UNIX` + TCP `:5432`, `psql` ACID transaction (`BEGIN/CREATE/INSERT/UPDATE/COMMIT/SELECT`), `SIGTERM` checkpoint shutdown (`192,632` syscalls, `e2fsck=0`, **`4.74 s`**, **Gate 54**) |
+| **Unmodified Node.js v26.14.0 (V8 JIT + `libuv`)** | Dynamic `glibc` (`145 MiB` ELF64 + `8` shared libs) | `256 MiB` `REQ_EXECVE`, V8 `4 GiB+` `PROT_NONE` cage + RWX/W^X JIT `mprotect`, `libuv` `epoll` + async `fs.promises` worker pool, `crypto` SHA-256, `capget`/`sysinfo`/`/proc/cpuinfo`, `9×` JIT prime sieve + graceful shutdown in **`1.46 s`** (**Gate 55**) |
+| **Real `LexDB` (`lexdb.lxl`)** | Native Lexell (`LXL_LEXRING=1` native backend) | Live PostgreSQL `pgwire` v3 TCP SQL (`CREATE TABLE`, `INSERT`, `SELECT`) on Ring-3 `ext4` + raw `LexRing` `SIGKILL` WAL replay (**Gate 40**); **`46,468 QPS`** verified OLTP (**+22% over Linux 7.3.6**, **Suite 7**) |
+| **Real `httpd` (`httpd.lxl`)** | Native Lexell (`1.97 MiB` static ELF64) | Live HTTP/1.1 static file server reading `/mnt/www` from Ring-3 `ext4` (**Gate 40**, **Suite 8B**) |
 | **100%-Lexell `busybox` & unmodified C BusyBox** | Native Lexell (`334` applets) + static C BusyBox (`410` applets) | Real symlinks, `#!/bin/sh`, `tar`/`gzip`/`awk`/`bc`/`sha256sum` pipelines on Ring-3 `ext4` producing byte-for-byte identical output (**Gates 36–37**) |
-| **Native Lexell `htop --once` & `ps`/`free`/`uptime`** | Native Lexell + BusyBox | Full Linux `/proc/{stat,meminfo,loadavg,uptime,lexkernel,self,<pid>/*}` live inspection (**Gate 38**) |
+| **Native Lexell `htop --once` & `ps`/`free`/`uptime`** | Native Lexell + BusyBox | Full Linux `/proc/{stat,meminfo,loadavg,uptime,cpuinfo,lexkernel,self,<pid>/*}` live inspection (**Gate 38**) |
 | **Arch Linux `/usr/bin/bash`** | Unmodified dynamic `glibc` ELF | Loops, arithmetic, subshells, COW `fork()` + `execve` pipelines with `/bin/wc -l` |
 | **Arch Linux `/usr/bin/python3`** | Unmodified dynamic `glibc` ELF (`Python 3.14` + `libpython`) | `import json, math, os`, reading/writing persistent Ring-3 `ext4`/`ext2` |
 | **Arch Linux `/usr/bin/curl`** | Unmodified dynamic `glibc` ELF (**27 `.so` libs**, `libcurl` + `OpenSSL`) | Multi-segment HTTP download over `virtio-net-pci` MSI-X RX IRQs & sliding-window TCP (**23 ms**) |
 | **Arch Linux `/usr/bin/lua` & `/usr/bin/sqlite3`** | Unmodified dynamic `glibc` ELF | `PT_INTERP`, file-backed `mmap`, SSE/AVX math, SQLite DB transactions passing `e2fsck -fn` |
 | **Self-hosted `/bin/lxlc` + GNU `as`/`ld`** | Static `musl` + unmodified dynamic `glibc` | Compiles, assembles, links, and **live hot-swaps LexellKernel inside itself** in **225 ms total** (**Gate 23**) |
-| **8-core `pthreads`, high-FD `epoll` & `256 KiB` TCP** | Unmodified static `musl` C | 12 threads on 8 vCPUs (**Gate 25**), `200` open FDs + `150` epoll watches + `24` concurrent sockets + `256 KiB` bi-directional TCP in `4 ms` (**Gate 43**) |
+| **16-core `pthreads`, 331 sockets & 512 VIP routes** | Unmodified static `musl` C | 16 vCPUs online (`apReadyMask=0xffff`, **Gate 58A**), `331` concurrent TCP sockets + `512` O(1) VIP routes over `LexWire` (**Gate 58B**), `200` open FDs + `150` epoll watches + `256 KiB` TCP in `4 ms` (**Gate 43**) |
 
 ---
 
