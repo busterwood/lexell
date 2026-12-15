@@ -452,7 +452,7 @@ static uint32_t detect_cache_mb(void) {
     uint64_t target = total_mb / 4ULL; /* up to 25% of pool/guest RAM */
     if (free_mb > 8ULL && target > free_mb / 2ULL) target = free_mb / 2ULL;
     if (target < 4ULL) target = 4ULL;
-    if (target > 256ULL) target = 256ULL;
+    if (target > 64ULL) target = 64ULL;
     return (uint32_t)target;
 }
 

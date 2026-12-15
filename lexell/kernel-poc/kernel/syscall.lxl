@@ -23,6 +23,7 @@ import "./shm"
 import "./timerfd"
 import "./memfd"
 import "./blk3"
+import "./procfs"
 import "./blk3_ops"
 import "./mm"
 
@@ -408,7 +409,8 @@ fn prepareLexFsExecve(
     let relBuf  = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
     let rLen    = lexfs.readReqPath(pm, reqRo, false, relBuf)
     let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
-    let normLen = formatMountCwd(core, pm, fs.lexfsId, &relBuf[0..rLen], normBuf)
+    var normLen = formatMountCwd(core, pm, fs.lexfsId, &relBuf[0..rLen], normBuf)
+    normLen = fdops.stripChrootPrefix(core, pm, cIdx, normBuf, normLen)
     var loadOk = false
     var loadErr: u64 = ~u64(11)
     outPathLen = normLen
@@ -975,7 +977,10 @@ fn completeLexFsNonExecSlot(
             let _u12 = requeueSlotIfV4(core, pm, slot, cSlot)
             return
         }
-        if rArg2 != 0 { proc.flushLocalCr3(core, cr3) }
+        if rArg2 != 0 {
+            proc.flushLocalCr3(core, cr3)
+            if mm.getSharedCr3Mask(core) != 0 { mm.performTlbShootdown(core, cr3) }
+        }
         proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rUserVa, 0)
         return
     }
@@ -996,6 +1001,10 @@ fn completeLexFsNonExecSlot(
         let rDoneAfter = fs.slotReqRo(pm, cSlot).done
         if rDoneAfter < rArg0 && respDataLen == lexfs.LEXFS_DATA_MAX {
             let _u13 = requeueSlotIfV4(core, pm, slot, cSlot); return
+        }
+        if rArg2 != 0 {
+            proc.flushLocalCr3(core, cr3)
+            if mm.getSharedCr3Mask(core) != 0 { mm.performTlbShootdown(core, cr3) }
         }
         proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rUserVa, 0)
         return
@@ -2349,49 +2358,33 @@ fn handleMmap(
         if (a3 & PROT_EXEC) == 0  { pteFlags |= vm.PTE_NX }
         if isShared               { pteFlags |= vm.PTE_SHARED }
         let alignedLen = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
-        let cr3 = core.tcbPtr(idx)[0].regs.cr3
-        var baseVa: u64 = 0
-        var usedHint = false
-        if isFixed {
-            if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) {
+        let useShareRo = a3 != 0 && (a3 & PROT_WRITE) == 0 &&
+                         ((a4 & MAP_PRIVATE) != 0 || (isShared && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0)) &&
+                         (a6 & 0xfff) == 0
+        let fixArg: u64 = if isFixed { 1 } else { 0 }
+        if l0 != 0 && core.coreId != lCore {
+            if isFixed && ((a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1)) {
                 core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
             }
-            baseVa = a1
-        } else if a1 != 0 && (a1 & 0xfff) == 0 && a1 >= 0x10000 && a1 < USER_MMAP_LIMIT &&
-                  alignedLen <= (USER_MMAP_LIMIT - a1) &&
-                  (a1 < uaccess.USER_MMAP_BASE || a1 >= core.tcbPtr(mmIdx)[0].mmapNext) &&
-                  vm.isUserRangeUnmapped(pm, cr3, a1, a1 + alignedLen) {
-            baseVa = a1; usedHint = true
-        } else {
-            baseVa = core.tcbPtr(mmIdx)[0].mmapNext
-            if baseVa == 0 { baseVa = uaccess.USER_MMAP_BASE }
-            while baseVa < USER_MMAP_LIMIT && alignedLen < (USER_MMAP_LIMIT - baseVa) &&
-                  !vm.isUserRangeUnmapped(pm, cr3, baseVa, baseVa + alignedLen) {
-                baseVa += alignedLen
-            }
-            if baseVa >= USER_MMAP_LIMIT || alignedLen >= (USER_MMAP_LIMIT - baseVa) {
-                core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx)
-            }
-            core.tcbPtr(mmIdx)[0].mmapNext = baseVa + alignedLen
+            let packFlags = u32((a4 & 0x00ff_ffff) | ((a3 & 0xff) << 24))
+            let reqKind   = if useShareRo { lexfs.REQ_MMAP_SHARE_RO } else { lexfs.REQ_MMAP }
+            let reqOp     = if useShareRo { lexfs.OP_GET_CACHE_PAGES } else { lexfs.OP_READ }
+            let effFlags  = if useShareRo { pteFlags & ~vm.PTE_SHARED } else { pteFlags }
+            sched.submitLexFsMmapWithMeta(core, txPeer, rxPeer, pm, idx, fe, reqKind, reqOp, u32(fe.targetIdx), a6, alignedLen, a1, alignedLen, effFlags, fixArg, packFlags, 1)
         }
-        if a3 == 0 {
-            if isFixed { let _u24 = mm.mmMunmap(core, pm, idx, baseVa, alignedLen) }
+        var usedHint = false
+        let baseVa = mm.mmReserveFileMmapRange(core, pm, mmIdx, a1, alignedLen, a3, isFixed, mut &usedHint)
+        if (baseVa >> 63) != 0 || a3 == 0 {
             core.tcbPtr(idx)[0].regs.rax = baseVa
             proc.resumeActiveSlot(core, idx)
         }
-        let reqPages = u32(alignedLen >> 12)
-        let mLim     = core.tcbPtr(mmIdx)[0].memLimitPages
-        if mLim > 0 && (core.tcbPtr(mmIdx)[0].memUsedPages >= mLim || reqPages > mLim - core.tcbPtr(mmIdx)[0].memUsedPages) {
-            if !isFixed && !usedHint { core.tcbPtr(mmIdx)[0].mmapNext = baseVa }
-            core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx)
-        }
-        if !isShared && (a3 & PROT_WRITE) == 0 && (a4 & MAP_PRIVATE) != 0 && (a6 & 0xfff) == 0 {
-            let fixArg: u64 = if isFixed { 1 } else { 0 }
-            sched.submitLexFsMmap(core, txPeer, rxPeer, pm, idx, fe, lexfs.REQ_MMAP_SHARE_RO, lexfs.OP_GET_CACHE_PAGES, u32(fe.targetIdx), a6, alignedLen, baseVa, alignedLen, pteFlags, fixArg)
+        if useShareRo {
+            let roFlags = pteFlags & ~vm.PTE_SHARED
+            sched.submitLexFsMmap(core, txPeer, rxPeer, pm, idx, fe, lexfs.REQ_MMAP_SHARE_RO, lexfs.OP_GET_CACHE_PAGES, u32(fe.targetIdx), a6, alignedLen, baseVa, alignedLen, roFlags, fixArg)
         }
         let rPop = mm.mmMmapPopulatedSync(core, pm, mmIdx, a3, a4, a6, fe, false, isFixed, isShared, usedHint, baseVa, alignedLen, pteFlags)
         if rPop == baseVa {
-            sched.submitLexFsMmap(core, txPeer, rxPeer, pm, idx, fe, lexfs.REQ_MMAP, lexfs.OP_READ, u32(fe.targetIdx), a6, alignedLen, baseVa, alignedLen, a6, 0)
+            sched.submitLexFsMmap(core, txPeer, rxPeer, pm, idx, fe, lexfs.REQ_MMAP, lexfs.OP_READ, u32(fe.targetIdx), a6, alignedLen, baseVa, alignedLen, pteFlags, fixArg)
         }
         core.tcbPtr(idx)[0].regs.rax = rPop
         proc.resumeActiveSlot(core, idx)
@@ -2507,12 +2500,20 @@ fn handleGetrusage(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a2: 
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, a2, &ru) { 0 } else { ~u64(13) }
 }
 
+fn rlimitForResource(res: u64): u64 {
+    if res == 7 { return u64(tcb.MAX_FDS) }
+    if res == 3 { return 8 * 1024 * 1024 }
+    if res == 6 { return u64(tcb.MAX_USABLE_TCBS) }
+    return ~u64(0)
+}
+
 fn handleSysinfo(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64): u64 {
     if a1 == 0 { return ~u64(13) }
     var si: [112]byte = [0; 112]
     let ticksNow   = core.syncTicksFromTsc()
-    let freePages  = ((core.pool.bumpEnd - core.pool.bumpNext) >> 12) + core.pool.freeCount
-    let totalPages = freePages + core.pool.livePages()
+    var freePages: u64 = 0
+    var totalPages: u64 = 0
+    procfs.estimateGuestMemPages(core, mut &freePages, mut &totalPages)
     ring.putU64LE(mut &si, 0, ticksNow / 1000)
     ring.putU64LE(mut &si, 8, 6554); ring.putU64LE(mut &si, 16, 3277); ring.putU64LE(mut &si, 24, 1311)
     ring.putU64LE(mut &si, 32, totalPages * pmm.PAGE_SIZE); ring.putU64LE(mut &si, 40, freePages * pmm.PAGE_SIZE)
@@ -3060,7 +3061,8 @@ fn handleSysConnect(
             }
         }
     }
-    sched.finishSyscallOption(core, txPeer, rxPeer, idx, syscall_net.sysConnect(core, pm, idx, a1, a2, a3))
+    let coRes = syscall_net.sysConnect(core, pm, idx, a1, a2, a3)
+    sched.finishSyscallOption(core, txPeer, rxPeer, idx, coRes)
 }
 
 fn handleSysAccept(
@@ -3083,7 +3085,8 @@ fn handleSysAccept(
                     0, 0, true, byte(2) | clo | nb, tcb.FD_SOCKET, 0, core.coreId
                 )
             } else if cRes == -11 {
-                if (core.net.sockPtrRo(lIdx)[0].reuseGroupPad & byte(1)) != 0 || nb != 0 {
+                let feA = core.getFd(pm, idx, int(a1))
+                if (feA.flags & tcb.FD_FLAG_NONBLOCK) != 0 || (core.net.sockPtrRo(lIdx)[0].reuseGroupPad & byte(1)) != 0 || nb != 0 {
                     core.tcbPtr(idx)[0].regs.rax = ~u64(10); proc.resumeActiveSlot(core, idx)
                 }
                 var enc: u16 = u16(lIdx & 0x3fff)
@@ -3269,7 +3272,7 @@ pub fn onSyscallTrap(
         }
         SYS_GETRLIMIT {
             var rl: [16]byte = [0; 16]
-            let lim: u64 = if a1 == 7 { u64(tcb.MAX_FDS) } else { 8 * 1024 * 1024 }
+            let lim: u64 = rlimitForResource(a1)
             ring.putU64LE(mut &rl, 0, lim); ring.putU64LE(mut &rl, 8, lim)
             core.tcbPtr(idx)[0].regs.rax = if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, a2, &rl) { 0 } else { ~u64(13) }
             proc.resumeActiveSlot(core, idx)
@@ -3278,7 +3281,7 @@ pub fn onSyscallTrap(
         SYS_PRLIMIT64 {
             if a4 != 0 {
                 var rl: [16]byte = [0; 16]
-                let lim: u64 = if a2 == 7 { u64(tcb.MAX_FDS) } else { 8 * 1024 * 1024 }
+                let lim: u64 = rlimitForResource(a2)
                 ring.putU64LE(mut &rl, 0, lim); ring.putU64LE(mut &rl, 8, lim)
                 if !uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, a4, &rl) {
                     core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx)

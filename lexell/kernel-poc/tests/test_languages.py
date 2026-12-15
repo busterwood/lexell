@@ -146,6 +146,8 @@ def build_wave2_rootfs(
 
     ld_linux_real: Path | None = None
     for arcname, real_path in sorted(host_libs.items()):
+        if arcname.startswith("tmp/"):
+            continue
         if arcname.endswith("ld-linux-x86-64.so.2"):
             ld_linux_real = real_path
             dst = rootfs_dir / "usr" / "lib" / "ld-linux-x86-64.so.2"
@@ -1662,17 +1664,473 @@ def test_gate65_ruby_and_python_lexcas(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+GATE66_LAUNCHER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SYS_LEXELL_SET_SERVICE_CTX
+#define SYS_LEXELL_SET_SERVICE_CTX 474
+#endif
+#define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
+#define SVC_ISO_PROC   1
+#define SVC_ISO_SIGNAL 2
+#define SVC_ISO_NET    4
+
+struct lexell_svc_ctx_ext {
+    uint32_t service_id;
+    uint32_t service_gen;
+    uint32_t virtual_ip;
+    uint16_t wire_port;
+    uint16_t logical_port;
+    uint32_t mem_limit_pages;
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t max_tasks;
+    uint16_t isolation_flags;
+    uint16_t aux_port;
+    uint16_t team_id;
+};
+
+static char *const LEXDB_ENVP[] = {
+    "PATH=/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/lib:/usr/lib",
+    "LXL_URING=0",
+    "LXL_LEXRING=1",
+    "LXL_HELPERS=0",
+    "LEXDB_CACHE_MB=16",
+    "LEXDB_SEG_KB=512",
+    "LEXDB_CKPT_KB=256",
+    "LEXDB_AUTOANALYZE=off",
+    "LEXDB_MV_FOLD=off",
+    NULL
+};
+
+static char *const JAVA_ENVP[] = {
+    "PATH=/usr/lib/jvm/java-21-openjdk/bin:/bin:/usr/bin",
+    "HOME=/tmp",
+    "JAVA_HOME=/usr/lib/jvm/java-21-openjdk",
+    "LD_LIBRARY_PATH=/usr/lib/jvm/java-21-openjdk/lib:/usr/lib/jvm/java-21-openjdk/lib/server:/usr/lib:/lib",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+    NULL
+};
+
+static int read_live_pages(long *out_pages) {
+    int fd = open("/proc/lexkernel", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "live_pages=");
+    if (!p) return -1;
+    *out_pages = strtol(p + 11, NULL, 10);
+    return 0;
+}
+
+static int apply_svc_ctx(uint32_t service_id, uint32_t uid, uint16_t team_id,
+                         uint16_t wire_port, uint16_t logical_port, const char *root_dir) {
+    struct lexell_svc_ctx_ext ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.service_id = service_id;
+    ext.service_gen = 1;
+    ext.wire_port = wire_port;
+    ext.logical_port = logical_port;
+    ext.mem_limit_pages = 131072; /* 512 MiB */
+    ext.uid = uid;
+    ext.gid = uid;
+    ext.max_tasks = 160;
+    ext.isolation_flags = SVC_ISO_PROC | SVC_ISO_SIGNAL | SVC_ISO_NET;
+    ext.team_id = team_id;
+    if (syscall(SYS_LEXELL_SET_SERVICE_CTX, SVC_CTX_EXT_MAGIC, &ext, sizeof(ext), 0, 0) != 0) {
+        fprintf(stderr, "[gate66] SYS_LEXELL_SET_SERVICE_CTX(svc=%u) failed errno=%d\n", service_id, errno);
+        return -1;
+    }
+    if (chroot(root_dir) != 0) {
+        fprintf(stderr, "[gate66] chroot(%s) failed errno=%d\n", root_dir, errno);
+        return -1;
+    }
+    if (chdir("/") != 0) {
+        fprintf(stderr, "[gate66] chdir(/) failed errno=%d\n", errno);
+        return -1;
+    }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    struct stat st;
+    int mounted = 0;
+    for (int i = 0; i < 400; i++) {
+        if (stat("/mnt/lost+found", &st) == 0 &&
+            stat("/mnt/svc_java/usr/lib/jvm/java-21-openjdk/bin/java", &st) == 0 &&
+            stat("/mnt/svc_java/app/app.jar", &st) == 0) {
+            mounted = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!mounted) {
+        fprintf(stderr, "[gate66] timeout waiting for /mnt/svc_java\n");
+        return 1;
+    }
+
+    long live_before = -1;
+    (void)read_live_pages(&live_before);
+
+    if (mkdir("/mnt/db", 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[gate66] mkdir /mnt/db failed errno=%d\n", errno);
+        return 2;
+    }
+
+    printf("[gate66 @ core 0] launching /bin/lexdb /mnt/db 127.0.0.1:5432\n");
+    pid_t db_pid = fork();
+    if (db_pid < 0) return 3;
+    if (db_pid == 0) {
+        char *const argv[] = { "/bin/lexdb", "/mnt/db", "127.0.0.1:5432", NULL };
+        execve("/bin/lexdb", argv, LEXDB_ENVP);
+        fprintf(stderr, "[gate66] execve /bin/lexdb failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    usleep(200000);
+
+    printf("[gate66 @ core 0] launching ServiceCtx(6601, uid=1000, mem=512MiB, chroot=/mnt/svc_java) java App\n");
+    pid_t srv_pid = fork();
+    if (srv_pid < 0) return 4;
+    if (srv_pid == 0) {
+        if (apply_svc_ctx(6601, 1000, 1, 8083, 8446, "/mnt/svc_java") != 0) _exit(125);
+        char *const argv[] = {
+            "/usr/lib/jvm/java-21-openjdk/bin/java", "-XX:+ErrorFileToStderr", "-XX:+UseG1GC", "-cp", "/app/app.jar", "App", NULL
+        };
+        execve("/usr/lib/jvm/java-21-openjdk/bin/java", argv, JAVA_ENVP);
+        fprintf(stderr, "[gate66] execve java server failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    printf("[gate66 @ core 0] launching ServiceCtx(6602, uid=1001, mem=512MiB, chroot=/mnt/svc_java) java App --client\n");
+    pid_t cli_pid = fork();
+    if (cli_pid < 0) return 5;
+    if (cli_pid == 0) {
+        if (apply_svc_ctx(6602, 1001, 2, 0, 0, "/mnt/svc_java") != 0) _exit(125);
+        char *const argv[] = {
+            "/usr/lib/jvm/java-21-openjdk/bin/java", "-XX:+ErrorFileToStderr", "-XX:+UseG1GC", "-cp", "/app/app.jar", "App", "--client", NULL
+        };
+        execve("/usr/lib/jvm/java-21-openjdk/bin/java", argv, JAVA_ENVP);
+        fprintf(stderr, "[gate66] execve java client failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    int wst_cli = 0;
+    if (waitpid(cli_pid, &wst_cli, 0) != cli_pid || !WIFEXITED(wst_cli) || WEXITSTATUS(wst_cli) != 0) {
+        fprintf(stderr, "[gate66] openjdk21_srv --client failed: 0x%x\n", wst_cli);
+        int ffd = open("/proc/ffdc", O_RDONLY);
+        if (ffd >= 0) {
+            char fbuf[4096];
+            ssize_t fn = read(ffd, fbuf, sizeof(fbuf) - 1);
+            if (fn > 0) { fbuf[fn] = 0; fprintf(stderr, "[ffdc]\n%s\n", fbuf); }
+            close(ffd);
+        }
+        kill(srv_pid, SIGKILL);
+        kill(db_pid, SIGTERM);
+        return 6;
+    }
+
+    int wst_srv = 0;
+    if (waitpid(srv_pid, &wst_srv, 0) != srv_pid || !WIFEXITED(wst_srv) || WEXITSTATUS(wst_srv) != 0) {
+        fprintf(stderr, "[gate66] openjdk21_srv server failed: 0x%x\n", wst_srv);
+        kill(db_pid, SIGTERM);
+        return 7;
+    }
+
+    if (kill(db_pid, SIGTERM) != 0) {
+        fprintf(stderr, "[gate66] kill(lexdb, SIGTERM) failed errno=%d\n", errno);
+        return 8;
+    }
+    int wst_db = 0;
+    if (waitpid(db_pid, &wst_db, 0) != db_pid || !WIFEXITED(wst_db) || WEXITSTATUS(wst_db) != 0) {
+        fprintf(stderr, "[gate66] lexdb exited abnormally: 0x%x\n", wst_db);
+        return 9;
+    }
+
+    long live_after = -1;
+    (void)read_live_pages(&live_after);
+    printf("[gate66 @ core 0] live_before=%ld live_after=%ld\n", live_before, live_after);
+    printf("[gate66 @ core 0] ALL GATE 66 CHECKS PASSED!\n");
+    return 0;
+}
+"""
+
+
+def compile_openjdk21_app(out_dir: Path) -> Path:
+    java_home = Path("/usr/lib/jvm/java-21-openjdk")
+    javac_bin = java_home / "bin" / "javac"
+    jar_bin = java_home / "bin" / "jar"
+    if not javac_bin.exists() or not jar_bin.exists():
+        raise RuntimeError(f"Missing OpenJDK 21 javac/jar under {java_home}")
+    app_java = LANG_APPS_DIR / "openjdk21_srv" / "App.java"
+    classes_dir = out_dir / "classes"
+    classes_dir.mkdir(parents=True, exist_ok=True)
+    e2e.run_checked([str(javac_bin), "-d", str(classes_dir), str(app_java)])
+    jar_path = out_dir / "app.jar"
+    e2e.run_checked([str(jar_bin), "--create", "--file", str(jar_path), "-C", str(classes_dir), "."])
+    return jar_path
+
+
+def prepare_openjdk21_rootfs(
+    svc_java_root: Path,
+    work_dir: Path,
+    tls_bundle: TlsBundle,
+    tls_dir: Path,
+    jar_path: Path,
+    cas_dir: Path | None = None,
+) -> tuple[dict[str, Path], Path, dict | None]:
+    java_home = Path("/usr/lib/jvm/java-21-openjdk")
+    jlink_bin = java_home / "bin" / "jlink"
+    keytool_bin = java_home / "bin" / "keytool"
+    if not jlink_bin.exists() or not keytool_bin.exists():
+        raise RuntimeError(f"Missing OpenJDK 21 jlink/keytool under {java_home}")
+
+    jre_dir = work_dir / "jre21"
+    if jre_dir.exists():
+        shutil.rmtree(jre_dir)
+    e2e.run_checked([
+        str(jlink_bin),
+        "--strip-debug",
+        "--no-man-pages",
+        "--no-header-files",
+        "--add-modules",
+        "java.base,java.logging,java.management,java.naming,java.net.http,java.sql,jdk.httpserver,jdk.crypto.ec,jdk.management",
+        "--output", str(jre_dir),
+    ])
+
+    keystore_p12 = work_dir / "keystore.p12"
+    truststore_p12 = work_dir / "truststore.p12"
+    e2e.run_checked([
+        "openssl", "pkcs12", "-export",
+        "-in", str(tls_dir / "server.crt"),
+        "-inkey", str(tls_dir / "server.key"),
+        "-certfile", str(tls_dir / "ca.crt"),
+        "-out", str(keystore_p12),
+        "-passout", "pass:lexell",
+    ])
+    # Build PKCS12 truststore from jlink cacerts + Wave-2 ephemeral root CA
+    cacerts_src = jre_dir / "lib" / "security" / "cacerts"
+    if cacerts_src.exists():
+        shutil.copy2(cacerts_src, truststore_p12)
+        e2e.run_checked([
+            str(keytool_bin), "-storepasswd",
+            "-keystore", str(truststore_p12),
+            "-storepass", "changeit",
+            "-new", "lexell",
+        ])
+    e2e.run_checked([
+        str(keytool_bin), "-importcert", "-noprompt",
+        "-alias", "lexell-wave2-ca",
+        "-file", str(tls_dir / "ca.crt"),
+        "-keystore", str(truststore_p12),
+        "-storetype", "PKCS12",
+        "-storepass", "lexell",
+    ])
+
+    jre_sos = sorted(jre_dir.glob("lib/**/*.so"))
+    java_bin = jre_dir / "bin" / "java"
+    java_libs, ld_linux_real, pack_info = build_wave2_rootfs(
+        svc_java_root,
+        app_bins={"usr/lib/jvm/java-21-openjdk/bin/java": java_bin},
+        tls_bundle=tls_bundle,
+        extra_files={
+            "app/app.jar": (jar_path.read_bytes(), 0o644),
+            "etc/ssl/private/keystore.p12": (keystore_p12.read_bytes(), 0o600),
+            "etc/ssl/certs/truststore.p12": (truststore_p12.read_bytes(), 0o644),
+        },
+        extra_dirs=("mnt/data",),
+        extra_ldd_bins=jre_sos,
+        extra_trees={"usr/lib/jvm/java-21-openjdk": jre_dir},
+        cas_dir=cas_dir,
+        entry="/usr/lib/jvm/java-21-openjdk/bin/java",
+    )
+    return java_libs, ld_linux_real, pack_info
+
+
+def test_gate66_openjdk21_hotspot(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 66] Booting unmodified OpenJDK 21 LTS (C1/C2 JIT + G1GC + Virtual Threads + SIGSEGV NPE + cgroup + TLS 1.3 + LexDB)...")
+    g66_dir = tmpdir / "gate66_openjdk21"
+    iso_root = g66_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    ext4_root = g66_dir / "ext4_root"
+    svc_java_root = ext4_root / "svc_java"
+    tls_dir = g66_dir / "tls"
+    cas_dir = g66_dir / "lexcas"
+    work_dir = g66_dir / "java_build"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    ext4_root.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    lexdb_watch = list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl")) + [e2e.LXLC]
+    lexdb_bin = e2e._compile_cached_lxl_bin(
+        e2e.REPO_ROOT / "lexell" / "cmd" / "lexdb.lxl",
+        "lexdb",
+        g66_dir / "lexdb",
+        lexdb_watch,
+    )
+
+    jar_path = compile_openjdk21_app(work_dir)
+    tls_bundle = generate_tls13_bundle(tls_dir, common_name="localhost")
+    java_libs, ld_linux_real, pack_info = prepare_openjdk21_rootfs(
+        svc_java_root, work_dir, tls_bundle, tls_dir, jar_path, cas_dir=cas_dir
+    )
+    print(
+        f"  [Gate 66] OpenJDK 21 jlink rootfs + PKCS12 keystore/truststore packaged via lexpack: "
+        f"libs={sorted(java_libs.keys())} manifest={pack_info['manifest_hash'][:12]}... "
+        f"files={pack_info['files']} chunks={pack_info['total_chunks']}"
+    )
+
+    lexdb_libs = e2e.collect_host_ldd_libs([lexdb_bin])
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "bin/lexdb", lexdb_bin.read_bytes(), 0o755)
+        e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+        for arcname, real_path in sorted(lexdb_libs.items()):
+            if arcname.endswith("ld-linux-x86-64.so.2"):
+                continue
+            e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", ld_linux_real.read_bytes(), 0o755)
+        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+
+    launcher_c = g66_dir / "gate66_launcher.c"
+    launcher_c.write_text(GATE66_LAUNCHER_C)
+    launcher_elf = boot_dir / "gate66_launcher.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(launcher_c), "-o", str(launcher_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/gate66_launcher.elf\n"
+        "    module_cmdline: gate66_launcher\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g66_dir / "ext4_192m.img"
+    build_ext4_image_from_dir(ext4_root, ext4_img, size_mb=192, label="gate66")
+
+    iso_path = g66_dir / "kernel.iso"
+    e2e.build_limine_iso(iso_root, iso_path)
+
+    cmd = [
+        e2e.QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "8",
+        "-m", "2048M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={ext4_img},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+    t0 = time.monotonic()
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")).replace("\r", "")
+        err_s = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")).replace("\r", "")
+        raise RuntimeError(f"Gate 66 QEMU timed out after 120s:\n{out_s}\n[qemu stderr]\n{err_s}") from exc
+    elapsed = time.monotonic() - t0
+    log = res.stdout.replace("\r", "")
+    if res.stderr.strip():
+        log += "\n[qemu stderr]\n" + res.stderr.replace("\r", "")
+
+    if res.returncode != 33:
+        raise RuntimeError(f"Gate 66 QEMU exited with {res.returncode} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 8 x 16 KiB stacks, 0 kworkers)",
+        "lexdb: listening on 127.0.0.1:5432",
+        "[openjdk21_srv] listening http=127.0.0.1:8083 https=127.0.0.1:8446 java=21.0.",
+        "[openjdk21_client] GATE66_JAVA21_CLIENT_PASS total=1000 ok=1000 http=500 https_tls13=500",
+        "[openjdk21_srv] clean shutdown",
+        "lexdb: stopping",
+        "[gate66 @ core 0] ALL GATE 66 CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing Gate 66 marker {marker!r}:\n{log}")
+
+    pass_m = re.search(
+        r"GATE66_JAVA21_CLIENT_PASS\s+total=1000\s+ok=1000\s+http=500\s+https_tls13=500\s+"
+        r"npe_caught=(\d+)\s+gc_count=(\d+)\s+db_ops=61\s+db_final=61/610\s+"
+        r"cpus=(\d+)\s+max_mem=(\d+)\s+cgroup_mem_max=(\d+)\s+virtual_reqs=(\d+)",
+        log,
+    )
+    if not pass_m:
+        raise RuntimeError(f"Missing or malformed Gate 66 pass stats in log:\n{log}")
+    npe_caught, gc_count, cpus, max_mem, cg_max, virt_reqs = (int(pass_m.group(i)) for i in range(1, 7))
+    if npe_caught < 200 or gc_count <= 0 or cpus < 4 or max_mem <= 0 or max_mem > cg_max // 2 or virt_reqs < 1000:
+        raise RuntimeError(f"Gate 66 invariant failed: {pass_m.groups()}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 66 log:\n{log}")
+    live_pages = int(tel_m.group(5))
+    if live_pages > 64:
+        raise RuntimeError(f"Gate 66 leaked physical frames! live_pages={live_pages}\n{log}")
+
+    fsck_out = run_e2fsck(ext4_img, "Gate 66")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [Gate 66 e2fsck -fn] {fsck_out}")
+    print(
+        f"  PASS Gate 66 (Unmodified OpenJDK 21 LTS HotSpot C1/C2 + G1GC + Virtual Threads + SIGSEGV NPE + cgroup + TLS 1.3 + LexDB): "
+        f"1000/1000 reqs (500 HTTP + 500 TLS 1.3), npe_caught={npe_caught}, gc_count={gc_count}, "
+        f"max_mem={max_mem}/{cg_max}, cpus={cpus}, live_pages={live_pages}, e2fsck=0, elapsed={elapsed:.2f}s"
+    )
+
+
 GATES = {
     "64": test_gate64_rust_tokio_axum_rustls,
     "65a": test_gate65a_ruby_yjit_openssl,
     "65b": test_gate65b_python314_asyncio_sqlite,
     "65": test_gate65_ruby_and_python_lexcas,
+    "66": test_gate66_openjdk21_hotspot,
 }
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="LexellKernel Wave-2 Language & Ecosystem Gates")
-    ap.add_argument("--gate", type=str, default=None, help="Specific gate to run (e.g. 64, 65a, 65b, 65)")
+    ap.add_argument("--gate", type=str, default=None, help="Specific gate to run (e.g. 64, 65a, 65b, 65, 66)")
     args = ap.parse_args()
 
     if args.gate is not None:
@@ -1682,7 +2140,7 @@ def main() -> int:
             return 2
         selected = [g]
     else:
-        selected = ["64", "65a", "65b", "65"]
+        selected = ["64", "65a", "65b", "65", "66"]
 
     with tempfile.TemporaryDirectory(prefix="lexell-lang-test-") as td:
         tmpdir = Path(td)

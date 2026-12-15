@@ -1385,17 +1385,15 @@ fn wakeNetConnectWaiter(core: mut &tcb.CoreLocal, sockIdx: u16, resRax: u64) {
 fn wakeNetAcceptWaiter(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, listenIdx: int) {
     for t in 0..core.tcbLoopEnd() {
         var matched = false
+        var sEnc: u16 = 0
         var aVa: u64 = 0
         var lVa: u64 = 0
-        var fl: u64 = 0
         match core.tcbPtrRo(t)[0].state {
             tcb.TaskState.Waiting {
                 match core.tcbPtrRo(t)[0].cont {
-                    tcb.SyscallCont.WaitNetAccept(sEnc, va1, va2) {
-                        if int(sEnc & 0x3fff) == listenIdx {
-                            matched = true; aVa = va1; lVa = va2
-                            if (sEnc & 0x8000) != 0 { fl |= 0x80000 }
-                            if (sEnc & 0x4000) != 0 { fl |= 0x800 }
+                    tcb.SyscallCont.WaitNetAccept(enc, va1, va2) {
+                        if int(enc & 0x3fff) == listenIdx {
+                            matched = true; sEnc = enc; aVa = va1; lVa = va2
                         }
                     }
                     else {}
@@ -1403,16 +1401,8 @@ fn wakeNetAcceptWaiter(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, listenIdx:
             }
             else {}
         }
-        if matched {
-            match syscall_net.sysAccept(core, pm, t, 0, aVa, lVa, fl) {
-                Some(res) {
-                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-                    core.tcbPtr(t)[0].regs.rax = res
-                    core.enqueueReadySlot(u16(t))
-                    return
-                }
-                None {}
-            }
+        if matched && syscall_net.tryWakeAcceptSlot(core, pm, t, sEnc, aVa, lVa) {
+            return
         }
     }
 }
@@ -1496,6 +1486,49 @@ fn enqueueProxyWaiter(
     return false
 }
 
+fn completeLocalFdProxyAck(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    seq: u32,
+    callerSlot: u16,
+    resRax: u64,
+    auxVal: u64
+) {
+    let slot = int(callerSlot)
+    if slot >= int(core.tcbCap) || core.tcbPtrRo(slot)[0].proxyReqSeq != seq { return }
+    var matched = false
+    var uVa1: u64 = 0
+    var rOp: u16 = 0
+    match core.tcbPtrRo(slot)[0].state {
+        tcb.TaskState.Waiting {
+            match core.tcbPtrRo(slot)[0].cont {
+                tcb.SyscallCont.WaitFdProxy(v1, _, op, _, _) {
+                    matched = true; uVa1 = v1; rOp = op
+                }
+                else {}
+            }
+        }
+        else {}
+    }
+    if !matched { return }
+    let bPhys = core.tcbPtrRo(slot)[0].proxyBouncePhys
+    if bPhys != 0 {
+        core.pool.freeFrame(pm, bPhys)
+        core.tcbPtr(slot)[0].proxyBouncePhys = u64(0)
+    }
+    var finalRax = resRax
+    if rOp == ring.FD_OP_INSERT && uVa1 != 0 && (resRax >> 63) == 0 {
+        var pairBuf: [8]byte = [0; 8]
+        ring.putU32LE(mut &pairBuf, 0, u32(resRax & 0xffff_ffff))
+        ring.putU32LE(mut &pairBuf, 4, u32(auxVal & 0xffff_ffff))
+        let cr3 = core.tcbPtrRo(slot)[0].regs.cr3
+        finalRax = if uaccess.copyToUser(mut &core.pool, pm, cr3, uVa1, &pairBuf) { 0 } else { ~u64(13) }
+    }
+    core.tcbPtr(slot)[0].cont = tcb.SyscallCont.None
+    core.tcbPtr(slot)[0].regs.rax = finalRax
+    core.enqueueReadySlot(callerSlot)
+}
+
 fn sendFdProxyAck(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -1505,6 +1538,10 @@ fn sendFdProxyAck(
     resRax: u64,
     auxVal: u64
 ) {
+    if dstCore == core.coreId {
+        completeLocalFdProxyAck(core, arch.PhysMapper.new(core.hhdmBase), seq, callerSlot, resRax, auxVal)
+        return
+    }
     var ap: [48]byte = [0; 48]
     ring.putU32LE(mut &ap, 0, seq)
     ring.putU16LE(mut &ap, 4, callerSlot)
@@ -1610,7 +1647,7 @@ fn tryRunProxyWaiter(
             ring.putU32LE(mut &ip, 8, u32(childIdx))
             ring.putU32LE(mut &ip, 12, 0)
             ip[16] = fdFlags; ip[17] = tcb.FD_SOCKET; ip[18] = byte(0); ip[19] = core.coreId
-            ip[20] = w.senderCore
+            ip[20] = w.senderCore + 1
             ring.putU64LE(mut &ip, 40, u64(lSlot))
             sendToCore(core, txPeer, lCore, ring.msgWithPayload(ring.OP_FD_PROXY_REQ, core.coreId, byte(48), ip))
         }
@@ -1649,7 +1686,6 @@ fn proxyNonSockRead(
 ): u64 {
     let fe = core.getFd(pm, lSlot, int(fd))
     if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE { return ~u64(8) }
-    if fe.kind == tcb.FD_SYS_FILE || fe.kind == tcb.FD_SYS_DIR { return ~u64(29) }
     if count == 0 { return 0 }
     if fe.kind == tcb.FD_DEV_NULL { return 0 }
     if fe.kind == tcb.FD_DEV_ZERO {
@@ -1772,7 +1808,6 @@ fn proxyNonSockWrite(
 ): u64 {
     let fe = core.getFd(pm, lSlot, int(fd))
     if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE { return ~u64(8) }
-    if fe.kind == tcb.FD_SYS_FILE || fe.kind == tcb.FD_SYS_DIR { return ~u64(29) }
     if count == 0 { return 0 }
     if fe.kind == tcb.FD_SERIAL {
         let step = if count > 4096 { 4096 } else { int(count) }
@@ -1884,7 +1919,7 @@ fn handleFdProxyInsertOp(
     let rKind   = msg.payload[17]
     let isPair  = msg.payload[18] != 0
     let ownerC  = msg.payload[19]
-    let realDst = if ownerC != senderCore && msg.payload[20] != 0 { msg.payload[20] } else { senderCore }
+    let realDst = if msg.payload[20] != 0 { msg.payload[20] - 1 } else { senderCore }
     let lSlot   = int(arg3 & 0xffff)
     if isPair {
         let fd0 = fdops.allocFd(core, pm, lSlot, 0)
@@ -2360,6 +2395,28 @@ fn handleFdProxyLexFsReq(
                 localReq.arg2 = u64(fe.offset)
             }
             core.tcbPtr(li)[0].hasLexFsLocks = byte(1)
+        } else if (rk == lexfs.REQ_MMAP || rk == lexfs.REQ_MMAP_SHARE_RO) && localReq.mode == 1 {
+            let a3 = (u64(localReq.flags) >> 24) & 0xff
+            let a4 = u64(localReq.flags) & 0x00ff_ffff
+            let isFixed  = (a4 & mm.MAP_FIXED) != 0
+            let isShared = (a4 & mm.MAP_SHARED) != 0
+            var usedHint = false
+            let baseVa = mm.mmReserveFileMmapRange(core, pm, li, localReq.userVa, localReq.length, a3, isFixed, mut &usedHint)
+            if (baseVa >> 63) != 0 || a3 == 0 {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, baseVa, 0)
+                return
+            }
+            localReq.userVa = baseVa
+            localReq.mode   = u32(0)
+            localReq.flags  = u32(0)
+            if rk == lexfs.REQ_MMAP {
+                let feDummy = fdops.emptyFd()
+                let rPop = mm.mmMmapPopulatedSync(core, pm, li, a3, a4, localReq.offset, feDummy, false, isFixed, isShared, usedHint, baseVa, localReq.length, localReq.arg1)
+                if rPop != baseVa {
+                    sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, rPop, 0)
+                    return
+                }
+            }
         }
     } else if localReq.reqKind == lexfs.REQ_CHDIR || localReq.reqKind == lexfs.REQ_FCHDIR {
         localReq.arg1 = bouncePhys
@@ -3008,6 +3065,8 @@ fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
                 core.tcbPtr(callerSlot)[0].sigMask &= ~(u64(1) << 10)
                 core.tcbPtr(callerSlot)[0].sigPending |= (u64(1) << 10)
             }
+        } else {
+            flushLocalCr3(core, core.tcbPtrRo(callerSlot)[0].regs.cr3)
         }
         core.enqueueReadySlot(u16(callerSlot))
         return
