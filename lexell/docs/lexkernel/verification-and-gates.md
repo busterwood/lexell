@@ -1,8 +1,8 @@
-# Verification & Live KVM Gate Matrix (Gates 0–62)
+# Verification & Live KVM Gate Matrix (Gates 0–66 + LexDesk)
 
-*[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
+*[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md) · [LexDesk Overview](../../../LEXDESK.md)*
 
-Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gcc`** in the kernel build) and runs **63 live QEMU/KVM virtual-machine gates**, **`310` ABI static assertions**, **20 official NIST ACVP FIPS 204 `ML-DSA` KAT vectors**, and **`1,000` randomized Raft crash/partition fuzz runs**.
+Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gcc`** in the kernel build) and runs **67+ live QEMU/KVM virtual-machine gates** (plus LexDesk/USB/multi-head desktop gates), **`327` ABI static assertions**, **20 official NIST ACVP FIPS 204 `ML-DSA` KAT vectors**, and **`1,000` randomized Raft crash/partition fuzz runs**.
 
 ---
 
@@ -10,12 +10,12 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 
 | Invariant | Verified Value | How It Is Enforced |
 |---|---|---|
-| **Ring-0 Kernel Size** | **`36,280` LOC** (`< 37,000` ceiling) | Includes 194 Linux syscalls, 64-core SMP, NVMe, `LexVFIO`, `LexVM`, `LexWire` & Ring-0 team ACLs |
-| **Atomic CPU Locks in `kernel.elf`** | **`0` `LOCK` instructions** | `objdump` disassembly gate fails build on any `LOCK` prefix |
-| **Ring-0 SIMD / FPU Clobber** | **`0` `XMM/YMM/ZMM` instructions** | Pure-GPR `--kernel` codegen (`1024B XSAVE64`/`XRSTOR64` strictly for Ring-3 tasks) |
+| **Ring-0 Kernel Size** | **`47,727` LOC** (`< 50,000` ceiling) | Includes 209 Linux syscalls, 64-core `N×N` SPSC mesh, multi-core `CLONE_THREAD`, owner-core futex, 32-mount `lexfsd` V4, `LexVFIO`, `LexVM`, `LexWire`, `LexDesk` input/multi-head & team ACLs |
+| **Atomic CPU Locks in `kernel.elf`** | **`0` `LOCK`, `0` mem-`xchg`** | Hardened `objdump` verifier rejects `LOCK` and AT&T/Intel memory-operand `xchg` across `kernel.elf` & `kernel_v2.elf` |
+| **Ring-0 SIMD / FPU Clobber** | **`0` `XMM/YMM/ZMM` instructions** | Pure-GPR `--kernel` codegen (`1024B XSAVE64`/`XRSTOR64` + AVX2 `ucontext_t` `_xstate` strictly for Ring-3 tasks) |
 | **Kernel Call-Graph & Stack Depth** | **Acyclic, `< 12 KiB` worst-case** | Compiler static call-graph proof against the single `16 KiB` core stack |
-| **`CoreLocal` Hot-Swap ABI** | **`45,720 B <= 64 KiB`** (`CORE_SCHEMA_V2`) | `0` raw function pointers; `310` `_Static_assert`s (`verify_abi.py`) |
-| **Physical Memory & Disk Integrity** | **`0` leaked frames, `e2fsck -fn = 0`** | Checked across every single-VM, multi-VM, and `SIGKILL` recovery gate |
+| **`CoreLocal` Hot-Swap ABI** | **`53,592 B <= 64 KiB`** (`CORE_SCHEMA_V3`) | `0` raw function pointers; `327` `_Static_assert`s (`verify_abi.py`); `BootInfo = 512 B`, `Tcb = 2,048 B` |
+| **Physical Memory & Disk Integrity** | **`0` leaked frames, `e2fsck -fn = 0`** | Checked across every single-VM, multi-VM, language, LexDesk, and `SIGKILL` recovery gate |
 
 ---
 
@@ -34,6 +34,9 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 | **58A, 58B, 60** | 16–64 Core Scale & Bare Metal | Boot-carved 64-core slabs live on **`-smp 16`** running **`331` sockets + `512` `LexWire` VIPs** (`0.87 s`); **zero-virtio** `q35` + PCIe NVMe + VT-d Ring-3 `e1000e` + `GARP` + SNTP (`0.67 s`). |
 | **61** | Mandatory Hybrid PQC & CNSA 2.0 | 20/20 NIST ACVP `ML-DSA-65`/`87` KATs (`LXL_CHECK=1`, `0` leaks); live 3-VM `HYBRID_DSA87` + `HYBRID_KEM1024` + `AES-256-GCM` `:9440` (`0` plaintext frames), `84 B` `HMAC-SHA-384` `:9441` gossip, `POST /auth/session`, and `cnsa2-strict` rejecting `0x01`/`sha256`. |
 | **62a, 62b** | Multi-Team Enclaves & `lexctl` UX | `HYBRID_DSA87`-signed `TeamGrant`s (`payments` + `checkout`), `lexctl up` deploying live **PostgreSQL 18.7 + Go 1.27 + Node.js v26.14** across 3 KVM VMs, Ring-0 fail-closed `-EACCES` on unauthorized VIP/underlay traffic, encrypted `/run/team-secrets`, `lexrun`, `lexctl status`/`top`/`logs`/`exec`/`quota`, and **`444 KiB`/extra container** cross-team `SHARE_RO` (`0` leaked frames). |
+| **EW1: 61–63** | `N×N` SPSC Mesh, `ucontext` `SIGSEGV`, `futex`, Cgroups & V4 `lexfsd` | Hardened `xchg` verifier + `CORE_SCHEMA_V3` + 64 signals (`SIGRTMIN..SIGRTMAX`); `-smp 8` 16-thread `glibc` (`16,384` FDs, `8,192` epoll, `749–787%` CPU); `10,000` `SIGSEGV` `REG_RIP`/XMM/YMM rewrites; owner-core `futex` + `robust_list` `EOWNERDEAD`; `MAP_NORESERVE` / `/sys/fs/cgroup` v2; 32-mount `lexfsd` V4 (`PATH_MAX=4096`, `128 MiB` stream, `flock`/`fcntl` kill recovery, `xattr`, `e2fsck=0`). |
+| **EW2: 64–66** | Rust `tokio`, Ruby `3.4 --yjit`, Python `3.14` & OpenJDK `21` LTS | Unmodified **Rust** (`tokio`+`axum`+`rustls` `500/500` HTTP+TLS 1.3 + `LexDB`, `2.14 s`); side-by-side **Ruby `3.4 --yjit`** (`538k+` YJIT insns, `200/200`) + **Python `3.14`** (`asyncio` + OpenSSL 3.5 `TLSv1.3` + `sqlite3`, `200/200`, `18` `LexCAS` hardlinks `10.78 MiB` deduped, `2.34–2.45 s`); **OpenJDK `21` LTS** (`1,000/1,000` HTTP+TLS 1.3 Virtual Threads, `240` JIT NPE `SIGSEGV`, `30–34` G1GC, cgroup heap, `61` `LexDB` commits, `7.94–10.27 s`, `live_pages=22`). |
+| **LexDesk** | Native Desktop, Multi-Head & USB Boot | Bootable GPT/UEFI `LexOS` (`lexinit` PID 1 + `lexpkg`), `1280×800` Taskman/LexBar desktop (`2.72 s`), dual-head GOP + DP MST `LexLink` hot-attach, AMD-Vi USB HID/mouse (`5.13 s`), ACPI power-button `SIGTERM` shutdown (`e2fsck=0`). |
 
 *(For the exhaustive per-gate engineering log and low-level specifications, see [`lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md`](../../kernel-poc/docs/VERIFICATION_AND_GATES.md).)*
 
@@ -61,9 +64,19 @@ python3 lexell/kernel-poc/tests/test_lexplex_3node.py
 # 6. Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-vCPU gates (Gates 53–55, 58)
 python3 lexell/kernel-poc/tests/test_server_software.py
 
-# 7. Run zero-virtio bare-metal PCIe NVMe + VT-d e1000e + GARP + SNTP gate (Gate 60)
+# 7. Run Enterprise Wave 1 (SPSC mesh, ucontext SIGSEGV, futex, cgroups, V4 lexfsd; Gates 61–63)
+python3 lexell/kernel-poc/tests/test_enterprise_wave1.py
+
+# 8. Run Wave 2 Language Matrix (Rust tokio, Ruby 3.4 --yjit, Python 3.14, OpenJDK 21 LTS; Gates 64–66)
+python3 lexell/kernel-poc/tests/test_languages.py
+
+# 9. Run zero-virtio bare-metal PCIe NVMe + VT-d e1000e + GARP + SNTP gate (Gate 60)
 python3 lexell/kernel-poc/tests/test_bare_metal.py
 
-# 8. Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites (fixed 3.8 GHz)
+# 10. Run LexDesk native desktop, multi-head & USB gates
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_multihead.py
+
+# 11. Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites (fixed 3.8 GHz)
 python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
 ```

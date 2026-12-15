@@ -26,6 +26,9 @@ import "./blk3"
 import "./procfs"
 import "./blk3_ops"
 import "./mm"
+import "./input"
+import "./fb"
+import "./lpar"
 
 // Linux x86_64 Syscall ABI numbers
 const SYS_READ: u64            = 0
@@ -1401,7 +1404,7 @@ fn handleLexFsPoll(
     }
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
     core.tcbPtr(idx)[0].cont = tcb.SyscallCont.LexFsServerWait
-    sched.scheduleNext(core, txPeer, rxPeer)
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
 fn tryDispatchLexFsOpen(
@@ -1995,7 +1998,7 @@ fn handleVfioClaim(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer:
             core.tcbPtr(idx)[0].regs.rax = ~u64(11)
             proc.resumeActiveSlot(core, idx)
         }
-        let physArr = pm.sliceMut[u64](reqPage, 16)
+        let physArr = pm.sliceMut[u64](reqPage, vfio.VFIO_DMA_PAGES)
         var allocOk = true
         for p in 0..vfio.VFIO_DMA_PAGES {
             match core.pool.allocZeroed(pm) {
@@ -2306,24 +2309,79 @@ fn handleMmap(
         let rawFd = a5 & 0xffff_ffff
         if rawFd >= u64(tcb.MAX_FDS) { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
         fe = core.getFd(pm, idx, int(rawFd))
-        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_DEV_FB0 && fe.kind != tcb.FD_MEMFD {
+        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_DEV_FB0 && fe.kind != tcb.FD_MEMFD && fe.kind != tcb.FD_INPUT_DEV && fe.kind != tcb.FD_DEV_LEXLINK {
             core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx)
         }
         if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
             core.tcbPtr(idx)[0].regs.rax = ~u64(12); proc.resumeActiveSlot(core, idx)
         }
     }
-    if l0 != 0 && core.coreId != lCore && (isAnon || (fe.kind != tcb.FD_DEV_FB0 && fe.kind != tcb.FD_LEXFS_FILE)) {
+    if l0 != 0 && core.coreId != lCore && (isAnon || (fe.kind != tcb.FD_DEV_FB0 && fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_INPUT_DEV && fe.kind != tcb.FD_DEV_LEXLINK)) {
         let packFlags = u32((a4 & 0x00ff_ffff) | ((a3 & 0xff) << 24))
         startFdProxyMmRaw(core, txPeer, idx, ring.FD_OP_MMAP, u32(a5 & 0xffff_ffff), packFlags, a6, a1, a2)
     }
     let mmIdx = core.fdOwner(idx)
 
+    if !isAnon && fe.kind == tcb.FD_INPUT_DEV {
+        if !isShared || (a3 & PROT_WRITE) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
+        if a6 != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+        let avail = input.INPUT_MAP_BYTES
+        let reqAligned = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let mapLen = if reqAligned < avail { reqAligned } else { avail }
+        let ringVa = tcb.coreInputPtr(core)
+        if ringVa < core.hhdmBase { core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx) }
+        let ringPhys = ringVa - core.hhdmBase
+        if (ringPhys & 0xfff) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx) }
+        var inBaseVa: u64 = 0
+        if isFixed {
+            if (a1 & 0xfff) != 0 || a1 >= 0x0000_7fff_0000_0000 || mapLen > (0x0000_7fff_0000_0000 - a1) {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            inBaseVa = a1
+        } else {
+            inBaseVa = core.tcbPtr(mmIdx)[0].mmapNext
+            if inBaseVa == 0 { inBaseVa = uaccess.USER_MMAP_BASE }
+            if inBaseVa >= 0x0000_7fff_0000_0000 || mapLen >= (0x0000_7fff_0000_0000 - inBaseVa) {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx)
+            }
+            core.tcbPtr(mmIdx)[0].mmapNext = inBaseVa + mapLen
+        }
+        core.inCommitSection = 1
+        let cr3 = core.tcbPtr(idx)[0].regs.cr3
+        let flags = vm.PTE_NX | vm.PTE_SHARED | vm.PTE_MMIO
+        var off: u64 = 0
+        var ok = true
+        while off < mapLen {
+            match vm.mapUserPage(mut &core.pool, pm, cr3, inBaseVa + off, ringPhys + off, flags) {
+                Ok(_) { off += pmm.PAGE_SIZE }
+                Err(_) { ok = false; break }
+            }
+        }
+        if ok {
+            if isFixed { mm.flushLocalCr3(core, cr3) }
+            core.tcbPtr(idx)[0].regs.rax = inBaseVa
+        } else {
+            var undo: u64 = 0
+            while undo < off {
+                let _ = vm.unmapUserPage(mut &core.pool, pm, cr3, inBaseVa + undo)
+                undo += pmm.PAGE_SIZE
+            }
+            if !isFixed { core.tcbPtr(mmIdx)[0].mmapNext = inBaseVa }
+            core.tcbPtr(idx)[0].regs.rax = ~u64(11)
+        }
+        core.inCommitSection = 0
+        proc.resumeActiveSlot(core, idx)
+    }
+
     if !isAnon && fe.kind == tcb.FD_DEV_FB0 {
         if (core.tcbPtr(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
-        if !core.fb.ready { core.tcbPtr(idx)[0].regs.rax = ~u64(18); proc.resumeActiveSlot(core, idx) }
-        let fbSize = u64(core.fb.pitch) * u64(core.fb.height)
-        let fbPhys = if core.fb.addr >= core.hhdmBase { core.fb.addr - core.hhdmBase } else { core.fb.addr }
+        let hIdx = int(fe.targetIdx)
+        if hIdx < 0 || hIdx >= fb.MAX_FB_HEADS || hIdx >= int(core.fbCount) || !core.fbHeads[hIdx].ready {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(18); proc.resumeActiveSlot(core, idx)
+        }
+        let h = core.fbHeads[hIdx]
+        let fbSize = u64(h.pitch) * u64(h.height)
+        let fbPhys = if h.addr >= core.hhdmBase { h.addr - core.hhdmBase } else { h.addr }
         if a6 >= fbSize || (fbPhys & 0xfff) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
         let availAligned = ((fbSize - a6) + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
         let reqAligned   = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
@@ -2345,8 +2403,56 @@ fn handleMmap(
         core.inCommitSection = 1
         let cr3 = core.tcbPtr(idx)[0].regs.cr3
         match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, fbBaseVa, fbPhys + a6, mapLen, true) {
-            Ok(_)  { if isFixed { mm.flushLocalCr3(core, cr3) }; core.tcbPtr(idx)[0].regs.rax = fbBaseVa }
+            Ok(_)  {
+                if isFixed { mm.flushLocalCr3(core, cr3) }
+                // A display server now owns this GOP head: stop kernel text-console
+                // mirroring on head 0 from scribbling over composited pixels.
+                core.fbHeads[hIdx].consoleOwned = true
+                if hIdx == 0 { core.fb.consoleOwned = 1 }
+                core.tcbPtr(idx)[0].regs.rax = fbBaseVa
+            }
             Err(e) { if !isFixed { core.tcbPtr(mmIdx)[0].mmapNext = fbBaseVa }; core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-e) }
+        }
+        core.inCommitSection = 0
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    if !isAnon && fe.kind == tcb.FD_DEV_LEXLINK {
+        if (core.tcbPtr(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
+        if (a6 & 0xfff) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+        let slot = int(a6 >> 12)
+        if !core.lpar.headReady(slot) { core.tcbPtr(idx)[0].regs.rax = ~u64(18); proc.resumeActiveSlot(core, idx) }
+        let d = core.lpar.descs[slot]
+        let scanSize = u64(d.pitch) * u64(d.height)
+        let scanPhys = d.hostPhysBase
+        if (scanPhys & 0xfff) != 0 || a2 > scanSize + 4095 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+        }
+        let availAligned = (scanSize + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let reqAligned = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let mapLen = if reqAligned < availAligned { reqAligned } else { availAligned }
+        var mapBaseVa: u64 = 0
+        if isFixed {
+            if (a1 & 0xfff) != 0 || a1 >= 0x0000_7fff_0000_0000 || mapLen > (0x0000_7fff_0000_0000 - a1) {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            mapBaseVa = a1
+        } else {
+            mapBaseVa = core.tcbPtr(mmIdx)[0].mmapNext
+            if mapBaseVa == 0 { mapBaseVa = uaccess.USER_MMAP_BASE }
+            if mapBaseVa >= 0x0000_7fff_0000_0000 || mapLen >= (0x0000_7fff_0000_0000 - mapBaseVa) {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx)
+            }
+            core.tcbPtr(mmIdx)[0].mmapNext = mapBaseVa + mapLen
+        }
+        core.inCommitSection = 1
+        let cr3 = core.tcbPtr(idx)[0].regs.cr3
+        match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, mapBaseVa, scanPhys, mapLen, true) {
+            Ok(_) {
+                if isFixed { mm.flushLocalCr3(core, cr3) }
+                core.tcbPtr(idx)[0].regs.rax = mapBaseVa
+            }
+            Err(e) { if !isFixed { core.tcbPtr(mmIdx)[0].mmapNext = mapBaseVa }; core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-e) }
         }
         core.inCommitSection = 0
         proc.resumeActiveSlot(core, idx)
@@ -4100,6 +4206,10 @@ pub fn onSyscallTrap(
             }
             proc.resumeActiveSlot(core, idx)
         }
+        input.SYS_LEXELL_INPUT_PUSH {
+            core.tcbPtr(idx)[0].regs.rax = sched.sysInputPush(core, pm, idx, a1, a2)
+            proc.resumeActiveSlot(core, idx)
+        }
         SYS_LEXELL_BLK_BATCH      { core.tcbPtr(idx)[0].regs.rax = sched.sysBlkBatch(core, txPeer, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
         vfio.SYS_LEXELL_VFIO_CLAIM { handleVfioClaim(core, txPeer, rxPeer, pm, idx, a1, a2) }
         vfio.SYS_LEXELL_VFIO_BIND_IRQ {
@@ -4253,11 +4363,11 @@ pub fn onSyscallTrap(
         SYS_EXIT {
             if core.tcbPtr(idx)[0].isThread { proc.exitThreadOnly(core, txPeer, pm, idx) }
             else { proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, a1, 0) }
-            sched.scheduleNext(core, txPeer, rxPeer)
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
         SYS_EXIT_GROUP {
             proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, a1, 0)
-            sched.scheduleNext(core, txPeer, rxPeer)
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
         else {
             if core.hasSerial && sysno != 239 && sysno != 425 {

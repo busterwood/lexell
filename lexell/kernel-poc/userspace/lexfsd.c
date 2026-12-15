@@ -4029,6 +4029,24 @@ int main(int argc, char **argv) {
         if (probe >= 0) {
             close(probe);
             dev = "/dev/vda";
+        } else if (access("/etc/usb_root_id", R_OK) == 0) {
+            /* USB-booted LexOS: lexinit starts xhci_drv, which attaches the
+             * boot stick as /dev/sda (Ring-3 blk3 backend). Wait for it. */
+            printf("[lexfsd] waiting for USB boot block device /dev/sda\n");
+            fflush(stdout);
+            for (int i = 0; i < 800; i++) {
+                probe = open("/dev/sda", O_RDWR);
+                if (probe >= 0) {
+                    close(probe);
+                    dev = "/dev/sda";
+                    break;
+                }
+                usleep(10000);
+            }
+            if (!dev) {
+                fprintf(stderr, "[lexfsd] USB boot device timed out; refusing internal disk fallback\n");
+                return 1;
+            }
         } else {
             dev = "/dev/nvme0n1";
         }

@@ -684,7 +684,7 @@ static int run_driver_child(
     if (info.bdf != e1k_sid || info.vendor_id != 0x8086U || info.device_id != 0x10d3U ||
         info.bar0_va != 0x630000000000ULL || info.bar0_mapped < 131072ULL ||
         info.dma_va != 0x620000000000ULL || info.dma_iova != 0x10000000ULL ||
-        info.dma_size != 65536U || info.has_msix != 1) {
+        info.dma_size < 65536U || info.has_msix != 1) {
         printf("[driver_m3_e1000e] FAIL: unexpected VfioDeviceInfo (mapped=%llu dma=%u msix=%u flr=%u)\n",
                (unsigned long long)info.bar0_mapped, info.dma_size, info.has_msix, info.has_flr);
         return 2;

@@ -10,7 +10,7 @@
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
 - **Supported:** `209` (54.1%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
 - **Not supported:** `177` (45.9%) — no Linux ABI handler.
-- **Lexell-native syscalls:** `27` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
+- **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `21` (450, 451, 452, 453, 454, 455, 456, 457, 459, 460, 461, 462, 463, 465, 466, 467, 468, 469, 470, 471, 472).
 
 ## How to read the map
@@ -497,6 +497,7 @@ These numbers are LexellKernel's own ABI, not Linux syscalls. They are dispatche
 | 476 | `SYS_LEXELL_BLK3_ATTACH` | Attach a generic Ring-3 block backend to the Ring-3 block frontend. | — |
 | 477 | `SYS_LEXELL_BLK3_KICK` | Kick/poll the generic Ring-3 block frontend. | — |
 | 478 | `SYS_LEXELL_TTY_INJECT` | Inject a byte into the TTY (used by Ring-3 HID drivers). | — |
+| 479 | `SYS_LEXELL_INPUT_PUSH` | Push a batch of 16-byte input events into /dev/input0 (Ring-3 HID drivers). | — |
 
 ## Verification
 

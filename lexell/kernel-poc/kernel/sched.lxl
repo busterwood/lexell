@@ -26,6 +26,7 @@ import "./memfd"
 import "./blk3"
 import "./blk3_ops"
 import "./mm"
+import "./input"
 
 pub const SYS_LEXELL_TTY_INJECT: u64 = 478
 
@@ -39,6 +40,10 @@ pub fn kernelVersionStr(): &str {
 
 pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.LoadedElf) {
     proc.spawnLoadedElf(core, slotIdx, loaded)
+}
+
+pub fn setExecPath(core: mut &tcb.CoreLocal, idx: int, path: &str) {
+    proc.setExecPath(core, idx, path)
 }
 
 fn mapBulkWrShareRo(
@@ -1118,6 +1123,17 @@ pub fn readFromFd(
     let cr3        = core.tcbPtr(idx)[0].regs.cr3
     let isNonBlock = (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
 
+    if fe.kind == tcb.FD_INPUT_DEV {
+        let got = inputReadToUser(core, pm, idx, userVa, count)
+        if got != 0 { return got }
+        if isNonBlock { return ~u64(10) }
+        if !canPark { return 0 }
+        let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
+        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+        core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitInputRead{userBufVa: userVa, maxLen: clamped}
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+
     if fe.kind == tcb.FD_SERIAL {
         if core.ttyLineCount > 0 {
             return fdops.consumeSerialLine(core, pm, cr3, userVa, count)
@@ -1221,6 +1237,7 @@ pub fn readFromFd(
 
     if fe.kind == tcb.FD_PROC_FFDC { return fdops.readProcFfdc(core, pm, idx, int(fd), userVa, count) }
     if fe.kind == tcb.FD_PROC_FB   { return fdops.readProcFb(core, pm, idx, int(fd), userVa, count) }
+    if fe.kind == tcb.FD_DEV_LEXLINK { return fdops.readLexLink(core, pm, idx, int(fd), userVa, count) }
     if fe.kind == tcb.FD_PROC_ACPI { return fdops.readProcAcpi(core, pm, idx, int(fd), userVa, count) }
     if fe.kind == tcb.FD_PROC_PCI  { return fdops.readProcPci(core, pm, idx, int(fd), userVa, count) }
     if fe.kind == tcb.FD_PROC_FILE { return fdops.readProcFile(core, pm, idx, int(fd), userVa, count) }
@@ -1374,6 +1391,10 @@ pub fn writeToFd(
     let cr3        = core.tcbPtr(idx)[0].regs.cr3
     let isNonBlock = (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
 
+    if fe.kind == tcb.FD_INPUT_DEV {
+        return sysInputPush(core, pm, idx, userVa, count)
+    }
+
     if fe.kind == tcb.FD_SERIAL {
         return writeUserBufToConsole(core, txPeer, pm, cr3, userVa, count)
     }
@@ -1395,6 +1416,10 @@ pub fn writeToFd(
         }
         fdops.notifyEventFdEpoll(core, pm, eIdx)
         return 8
+    }
+
+    if fe.kind == tcb.FD_DEV_LEXLINK {
+        return fdops.writeLexLink(core, pm, idx, userVa, count)
     }
 
     if fe.kind == tcb.FD_DEV_NULL || fe.kind == tcb.FD_DEV_ZERO { return count }
@@ -1655,6 +1680,14 @@ fn onKernelSoftTrap(
         core.serial.writeByte('\n')
     } else {
         let _ = txPeer.tryPush(ring.KernelMsg.log(core.coreId, tick, "FFDC soft-trap recovered"))
+        let wn = if wlen > 48 { 48 } else { wlen }
+        var wp: [48]byte = [0; 48]
+        for i in 0..wn { wp[i] = whereBuf[i] }
+        proc.sendToCore(core, txPeer, 0, ring.msgWithPayload(ring.OP_LOG_LINE, core.coreId, byte(wn), wp))
+        let mn = if mlen > 48 { 48 } else { mlen }
+        var mp: [48]byte = [0; 48]
+        for i in 0..mn { mp[i] = msgBuf[i] }
+        proc.sendToCore(core, txPeer, 0, ring.msgWithPayload(ring.OP_LOG_LINE, core.coreId, byte(mn), mp))
     }
 
     if !hasActive || core.inCommitSection != 0 || wasInRecovery {
@@ -2430,17 +2463,75 @@ pub fn injectTtyByte(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ch: byte) {
     wakeTtyReaders(core, pm)
 }
 
+fn drainPs2Input(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coreId != 0 { return }
+    let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
+    var asciiBuf: [16]byte = [0; 16]
+    let msec = u32(core.syncTicksFromTsc() & 0xffff_ffff)
+    let n = input.pollPs2(mut &ring[0], mut &core.kbd, msec, mut &asciiBuf)
+    for i in 0..n {
+        processTtyInputByte(core, asciiBuf[i])
+    }
+    if n > 0 {
+        wakeTtyReaders(core, pm)
+    }
+}
+
 fn pollSerialRx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     if !core.hasSerial { return }
-    while core.serial.hasRxByte() {
+    var budget = 0
+    while budget < 256 && core.serial.hasRxByte() {
         processTtyInputByte(core, core.serial.readByte())
+        budget += 1
     }
-    while true {
-        let kch = core.kbd.pollAscii()
-        if kch == 0 { break }
-        processTtyInputByte(core, kch)
-    }
+    drainPs2Input(core, pm)
     wakeTtyReaders(core, pm)
+}
+
+pub fn sysInputPush(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+                    userVa: u64, count: u64): u64 {
+    if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 || core.tcbPtrRo(idx)[0].euid != 0 {
+        return ~u64(0) // -EPERM
+    }
+    if count == 0 { return 0 }
+    if (count & 15) != 0 || count > u64(4096) { return ~u64(21) } // -EINVAL
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
+    let n = int(count / 16)
+    var buf: [16]byte = [0; 16]
+    for i in 0..n {
+        if !uaccess.copyFromUser(pm, cr3, userVa + u64(i * 16), mut &buf) {
+            return ~u64(13) // -EFAULT
+        }
+        let ev = input.eventFromBytes(&buf)
+        if ev.kind < input.INPUT_KEY_DOWN || ev.kind > input.INPUT_WHEEL {
+            return ~u64(21)
+        }
+        input.pushEvent(mut &ring[0], ev)
+    }
+    return count
+}
+
+fn inputReadToUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+                   userVa: u64, count: u64): u64 {
+    if count < u64(input.INPUT_EVENT_BYTES) { return ~u64(21) }
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
+    var done: u64 = 0
+    var buf: [16]byte = [0; 16]
+    while done + u64(input.INPUT_EVENT_BYTES) <= count {
+        match input.popEvent(mut &ring[0]) {
+            None { break }
+            Some(ev) {
+                input.eventToBytes(ev, mut &buf)
+                if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done, &buf) {
+                    return ~u64(13)
+                }
+                done += u64(input.INPUT_EVENT_BYTES)
+            }
+        }
+    }
+    return done
 }
 
 fn serviceEventWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, now: u64) {
@@ -2457,6 +2548,14 @@ fn serviceEventWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
                 if deadlineTick != 0 && now >= deadlineTick {
                     core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
                     core.tcbPtr(t)[0].regs.rax = ~u64(109) // -ETIMEDOUT (-110)
+                    core.enqueueReadySlot(u16(t))
+                }
+            }
+            tcb.SyscallCont.WaitInputRead(userBufVa, maxLen) {
+                let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
+                if ring[0].head != ring[0].tail {
+                    core.tcbPtr(t)[0].cont = tcb.SyscallCont.None
+                    core.tcbPtr(t)[0].regs.rax = inputReadToUser(core, pm, t, userBufVa, u64(maxLen))
                     core.enqueueReadySlot(u16(t))
                 }
             }
@@ -2600,6 +2699,26 @@ fn programIdleTimer(core: mut &tcb.CoreLocal, curTick: u64, earliestMs: u64) {
     }
 }
 
+fn servicePowerButton(core: mut &tcb.CoreLocal) {
+    if core.coreId != 0 || !core.acpi.pollPowerButton() { return }
+    core.serial.writeStr("[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)\n")
+    var pid1Slot: int = -1
+    for t in 0..core.tcbLoopEnd() {
+        match core.tcbPtrRo(t)[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie {}
+            else {
+                if core.tcbPtrRo(t)[0].id == 1 && !core.tcbPtrRo(t)[0].isThread {
+                    pid1Slot = t
+                    break
+                }
+            }
+        }
+    }
+    if pid1Slot >= 0 {
+        signals.queueSignal(core, pid1Slot, 15)
+    }
+}
+
 // Single-stack per-core dispatch loop
 pub fn scheduleNext(
     core: mut &tcb.CoreLocal,
@@ -2633,6 +2752,10 @@ pub fn scheduleNext(
             core.vfioIrqPending = 0
             onVfioIrqMasked(core, txPeer, pendingMask)
         }
+        if core.inputIrqPending != 0 {
+            core.inputIrqPending = 0
+            drainPs2Input(core, pm)
+        }
         let curTick = core.syncTicksFromTsc()
         let prevMaint = core.lastMaintTick
         let tickChanged = (curTick != prevMaint)
@@ -2641,25 +2764,10 @@ pub fn scheduleNext(
             if (curTick >> 4) != (prevMaint >> 4) {
                 if core.hasSerial {
                     pollSerialRx(core, pm)
+                } else {
+                    drainPs2Input(core, pm)
                 }
-                if core.coreId == 0 && core.acpi.pollPowerButton() {
-                    core.serial.writeStr("[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)\n")
-                    var pid1Slot: int = -1
-                    for t in 0..core.tcbLoopEnd() {
-                        match core.tcbPtr(t)[0].state {
-                            tcb.TaskState.Free, tcb.TaskState.Zombie {}
-                            else {
-                                if core.tcbPtr(t)[0].id == 1 && !core.tcbPtr(t)[0].isThread {
-                                    pid1Slot = t
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if pid1Slot >= 0 {
-                        signals.queueSignal(core, pid1Slot, 15)
-                    }
-                }
+                servicePowerButton(core)
             }
         }
         if core.net.ready && (core.net.activeCount > 0 || core.net.hasRxPending(pm)) {

@@ -10,7 +10,7 @@ Those everyday workarounds carry a huge hidden cost:
 - **One OS or driver bug crashes the whole machine** — with 30+ million lines of device drivers, filesystems, and core OS code sharing one giant pool of memory, a single bug takes down every app and user on the host.
 - **You pay for twice the servers you actually need** — production Linux fleets routinely add new servers at **50%–60% CPU** because beyond that point, internal lock contention and background disk writes cause customer response times to spike unpredictably.
 
-Fifty years ago, mainframes solved these exact problems because **rebooting was unacceptable and leaving half your hardware idle was unthinkable**. **LexKernel** brings those proven ideas to ordinary x86-64 servers in a clean, memory-safe kernel written in [Lexell](README.md) (**under 37,000 lines of core code**), without mainframe prices and without forcing you to rewrite your existing Linux programs. *(And when you run multiple servers, LexKernel pairs directly with **[LexPlex](LEXPLEX.md)** to replace Kubernetes and Docker in under 1 MB of RAM.)*
+Fifty years ago, mainframes solved these exact problems because **rebooting was unacceptable and leaving half your hardware idle was unthinkable**. **LexKernel** brings those proven ideas to ordinary x86-64 servers in a clean, memory-safe kernel written in [Lexell](README.md) (**~48,000 lines of core code**, permanently capped under `50,000` LOC), without mainframe prices and without forcing you to rewrite your existing Linux programs. *(And when you run multiple servers, LexKernel pairs directly with **[LexPlex](LEXPLEX.md)** to replace Kubernetes and Docker in under 1 MB of RAM.)*
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-compare-dark.svg">
@@ -59,7 +59,7 @@ sequenceDiagram
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
-  <img alt="Hardware cards fenced by CPU memory protection talking to restartable user-space driver apps above a tiny under-37,000-line core kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+  <img alt="Hardware cards fenced by CPU memory protection talking to restartable user-space driver apps above a tiny under-50,000-line core kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
 </picture>
 
 → *How it works under the hood:* **[Task-Only Fault Recovery & Shadow Pairs](lexell/docs/lexkernel/fault-isolation.md)** · **[Hardware-Fenced User-Space Drivers & Crash-Safe `ext4` Storage](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
@@ -102,9 +102,9 @@ sequenceDiagram
 
 **The problem today:** Experimental operating systems almost always fail an obvious real-world test: nobody wants to throw away years of battle-tested applications, databases, and tools just to get a better kernel.
 
-**How LexKernel solves it:** LexKernel runs **unmodified Linux x86-64 programs** out of the box alongside native Lexell applications, while cleanly preserving full 256-bit AVX2 vector state (`XSAVE64`) per user task so workloads like V8, Go, and Lexell's native **post-quantum lattice cryptography (`ML-DSA-87` & `ML-KEM-1024`)** run at full vector speed without ever touching SIMD registers inside the kernel. Today, every automated build boots and verifies unmodified **Go 1.27** web servers, multi-process **PostgreSQL 18.7** (`initdb`, `postgres`, and `psql` ACID transactions), **Node.js v26** (V8 JavaScript engine), **Python 3**, `bash`, `curl`, `sqlite3`, BusyBox, and native [LexDB](LEXDB.md) — reading and writing standard Linux `ext4` disks that mount cleanly on both LexKernel and Linux.
+**How LexKernel solves it:** LexKernel runs **unmodified Linux x86-64 programs** out of the box alongside native Lexell applications, while cleanly preserving full 256-bit AVX2 vector state (`XSAVE64`) and Linux `ucontext_t` `SIGSEGV` register recovery per user task so workloads like **Rust (`tokio`/`axum`/`rustls`)**, **OpenJDK 21 LTS (HotSpot C1/C2 + G1GC + Virtual Threads)**, **Ruby 3.4 `--yjit`**, **Python 3.14 (`asyncio` + `sqlite3`)**, **Go 1.27**, multi-process **PostgreSQL 18.7**, **Node.js v26** (V8 JavaScript engine), `bash`, `curl`, `sqlite3`, BusyBox, and native [LexDB](LEXDB.md) run at full speed without touching SIMD registers inside the kernel — reading and writing standard Linux `ext4` disks (with `flock`/`fcntl` byte-range locks and `xattr`) that mount cleanly on both LexKernel and Linux.
 
-→ *How it works under the hood:* **[Linux Binary Compatibility (194 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Full Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
+→ *How it works under the hood:* **[Linux Binary Compatibility (209 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Full Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 
 ---
 
@@ -137,17 +137,17 @@ When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPle
 | **OS or driver bug blast radius** | Whole server panics & drops all users | **1 task stopped**; drivers & `ext4` restart in milliseconds |
 | **Safe server CPU utilization** | Often capped at 50–60% to protect tail latency | **High utilization** via end-to-end SLA priority + 25% reserved SSD slots |
 | **Multi-core internal locks** | Thousands of contended spinlocks & mutexes | **Zero locks** (automatically verified on every build) |
-| **Core kernel codebase size** | 30,000,000+ lines in privileged kernel mode | **Under 37,000 lines** (`36,280` LOC; drivers & filesystems in user space) |
+| **Core kernel codebase size** | 30,000,000+ lines in privileged kernel mode | **Under 50,000 lines** (`47,727` LOC; drivers & filesystems in user space) |
 | **Post-quantum security** | Manual opt-in; classical crypto by default | **Mandatory Hybrid PQC (`ML-DSA-87` + `ML-KEM-1024`, CNSA 2.0 ready)** + fail-closed Ring-0 ACLs |
 | **Idle CPU wakeups** | Hundreds of timer ticks per second | **Zero wakeups/sec** (true tickless idle) |
 | **Cloud VM provisioning** | 10 – 30 s Python `cloud-init` boot scripts | **0.62 ms** built-in cloud provisioning |
-| **Existing Linux applications** | Native | **Unmodified Linux x86-64 binaries** (Go, PostgreSQL, Node.js, Python) |
+| **Existing Linux applications** | Native | **Unmodified Linux x86-64 binaries** (Rust, Go, Ruby, Python, OpenJDK, PostgreSQL, Node.js) |
 
 ---
 
 ## Try it yourself
 
-Every commit compiles directly with Lexell (`0` GCC required for the kernel) and runs **63 live virtual-machine verification tests** plus **8 head-to-head benchmark suites against Linux 7.3.6**:
+Every commit compiles directly with Lexell (`0` GCC required for the kernel) and runs **67+ live virtual-machine verification gates** (plus native LexDesk/USB/multi-head gates) and **8 head-to-head benchmark suites against Linux 7.3.6**:
 
 ```bash
 # Run all 47 single-server live QEMU/KVM verification gates (Gates 0–46)
@@ -170,6 +170,12 @@ bash lexell/kernel-poc/scripts/run_interactive.sh
 # USB hub/HID keyboard + xHCI BOT mass-storage /dev/sda) and test it in OVMF
 bash lexell/kernel-poc/scripts/build_usb_image.sh /tmp/lexell-usb.img
 python3 lexell/kernel-poc/tests/test_usb_boot.py
+
+# Build and validate a bootable LexOS desktop image (LexDesk native /dev/fb0 + /dev/input0)
+bash lexell/kernel-poc/scripts/build_lexos_image.sh \
+  --size 512M --mode desktop --resolution 1280x800x32 --out /tmp/lexos.img
+bash lexell/kernel-poc/scripts/build_lexos_image.sh --check --out /tmp/lexos.img
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
 ```
 
 ---
@@ -181,6 +187,7 @@ python3 lexell/kernel-poc/tests/test_usb_boot.py
 3. **[End-to-End WLM SLA Priority & Reserved Hardware Disk Headroom](lexell/docs/lexkernel/sla-scheduling.md)**
 4. **[Zero-Lock Cores, Zero-Copy Page Grants, Chained I/O & Linux 7.3.6 Benchmarks](lexell/docs/lexkernel/zero-lock-io.md)**
 5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`) & Crash-Safe `ext4` Storage (`lexfsd`)](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
-6. **[Linux Binary Compatibility (194 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
+6. **[Linux Binary Compatibility (209 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization](lexell/docs/lexkernel/power-cloud-and-vm.md)**
-8. **[Full Verification & Live KVM Gate Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
+8. **[Full Verification & Live KVM Gate Matrix (Gates 0–66 + LexDesk)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
+9. **[LexDesk & LexOS: Native Desktop on LexellKernel](LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` PID 1, `lexpkg`/LexCAS, `/dev/fb0` + `/dev/input0`, multi-head GOP/DP MST and `--desk` keybindings ([technical reference](lexell/kernel-poc/docs/LEXDESK.md)).

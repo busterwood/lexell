@@ -1,0 +1,231 @@
+# LexDesk
+
+> **Experimental preview.** LexDesk/LexOS is not ready for multi-user or
+> untrusted workloads. The desktop, terminal, LexUI apps and services all run
+> in a single root session (UID 0) with no login manager, user separation,
+> sandboxing or display security boundary. Treat the whole session as one
+> trusted kiosk; see [Limitations and security](#limitations-and-security).
+
+**A native tiling desktop for LexellKernel — no SDL, Vulkan, X11 or Wayland.**
+
+LexDesk is the desktop environment in [LexOS](#lexos), the bootable
+UEFI/GPT distribution built from [LexellKernel](LEXKERNEL.md). It turns a
+framebuffer (`/dev/fb0` .. `/dev/fb3`) and `/dev/input0` into a working desktop:
+a 28 px **LexBar**, keyboard-driven **workspaces 1–9**, tiled PTY terminals,
+a launcher palette, and native **LexUI** applications (Taskman, LXA, SQL
+Studio, Htop) rendered through the same pure-Lexell SDF rasterizer.
+
+![LexDesk desktop with LexBar and a terminal running Lexell BusyBox ash, uname, and eza](lexell/docs/lexdesk/lexdesk-desktop.png)
+
+## What it does
+
+- **Native framebuffer desktop, zero display server.** `lexui-host --desk`
+  reads input from `/dev/input0` (PS/2 or USB HID via `xhci_drv`), maps
+  `/dev/fb0..3` write-combined, and paints through the pure-Lexell dirty-tile
+  SDF rasterizer (`lexui/host/fb_raster.lxl`). There is no SDL, Vulkan, X11 or
+  Wayland layer.
+- **LexBar.** The 28 px top bar shows workspace pills `1..9`, the focused
+  title, an `SLA` QoS badge, live status (`LEXDESK <N> CPUs  <size> RAM`) and
+  a `HH:MM:SS` clock. Each monitor head renders its own LexBar.
+- **Tiled terminals.** The shell is `/bin/sh`, the Lexell BusyBox port of
+  **ash**, with all 334 BusyBox applets hard-linked to `/bin/busybox`. Split
+  panes, tabs, mouse focus, scrollback and font zoom work in the terminal
+  grid; `lxlc`, `eza`, `htop`, `zoxide`, `lexctl`, `lexpkg` and the other
+  installed Lexell commands run inside it. Full-screen TUI programs such as
+  `htop` enter raw mode through the kernel termios2 ioctl path.
+- **Launcher palette.** `Super+Space` opens a keyboard launcher for a new
+  terminal, Taskman, LXA Agent, SQL Studio and Htop.
+- **Native LexUI apps as workspaces.** Taskman, LXA, SQL Studio and Htop are
+  LexUI clients that connect over `/run/lexui.sock` and render into the same
+  host SDF pipeline as the desktop, opening as full-screen workspaces over the
+  LexBar.
+- **Multi-head and hot-attach.** Up to four UEFI GOP framebuffers appear as
+  `/dev/fb0..3` with independent workspaces, and a DP 1.4 MST micro-VM can
+  publish two linear scanout buffers through the `LexLink` channel
+  (`/dev/lexlink0`) for zero-copy hot-attach beside the boot GOP head.
+
+## Screenshots
+
+All screenshots are framebuffer captures from a 512 MiB LexOS desktop image
+(1280×800×32) booted under QEMU/KVM with OVMF.
+
+### Desktop and terminal
+
+The initial workspace is a PTY-backed shell. Here Lexell BusyBox ash runs
+`echo`, `uname -a` and `eza`; the LexBar shows workspace 1 active, the `SLA`
+badge and desktop status.
+
+![LexDesk desktop showing workspace pills, SLA badge, status, and a terminal running echo, uname and eza](lexell/docs/lexdesk/lexdesk-desktop.png)
+
+### Launcher palette (`Super+Space`)
+
+The launcher overlays the workspace and lists the built-in apps: `Enter` opens
+a new terminal tile, `T` Taskman, `A` LXA Agent, `S` SQL Studio, `H` Htop and
+`Esc` closes it.
+
+![LexDesk launcher palette open over the terminal workspace](lexell/docs/lexdesk/lexdesk-launcher.png)
+
+### Taskman workspace (`Super+T`)
+
+Taskman opens through `/run/lexui.sock` as a full-screen LexUI workspace over
+the LexBar, with live CPU, memory and disk cards, process/service views and
+30-second vector graphs.
+
+![Taskman running as a LexDesk workspace, showing live overview cards and metrics](lexell/docs/lexdesk/lexdesk-taskman.png)
+
+### Split terminal panes and `htop` (`Super+Enter`)
+
+`Super+Enter` splits the active terminal vertically. The new pane runs the
+`htop` process viewer in raw mode inside the PTY, with the LexBar title
+tracking the focused pane.
+
+![LexDesk split terminal with htop running in the right pane](lexell/docs/lexdesk/lexdesk-split-htop.png)
+
+### LexUI Htop app (`Super+Space`, then `H`)
+
+The graphical LexUI Htop client runs as a LexDesk workspace with CPU core
+cards, memory/swap bars, load average and the process table.
+
+![LexUI Htop application running as a LexDesk workspace](lexell/docs/lexdesk/lexdesk-htop.png)
+
+## Build and boot
+
+From the repository root:
+
+```sh
+# Build the compiler if this checkout has no built lxlc yet
+./lexell/compiler/build.sh
+
+export LEXELLC="$PWD/lexell/compiler/out/lxlc"
+export LXL_LIB="$PWD/lexell/lib"
+
+# Build a 512 MiB LexOS desktop image (rootless: FAT32 via make_fat32_esp.py,
+# ext4 via mke2fs -d, GPT via sfdisk)
+bash lexell/kernel-poc/scripts/build_lexos_image.sh \
+  --size 512M --mode desktop --resolution 1280x800x32 \
+  --out /tmp/lexos.img
+bash lexell/kernel-poc/scripts/build_lexos_image.sh --check --out /tmp/lexos.img
+```
+
+Write the image to a USB stick (replace `/dev/sdX` with the whole stick, not a
+partition):
+
+```sh
+sudo dd if=/tmp/lexos.img of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+Boot a physical x86-64 UEFI machine or QEMU/OVMF from the stick. Limine offers
+three entries: **LexOS Desktop** (`lexinit desktop`), **LexOS Headless Server**
+(`lexinit server`) and **LexOS Recovery Shell** (`lexinit recovery`).
+
+The image builder compiles the kernel, `lexinit`, `lexfsd`, drivers, the Lexell
+BusyBox port, the Lexell commands and this branch's LexUI apps from source.
+`--check` verifies the GPT layout, `e2fsck -fn` on `LexOSRoot`, `fsck.fat -n`
+on both FAT partitions (`EFI System` and `LEXCFG`) and the required rootfs
+binaries.
+
+Run the live desktop gate from `lexell/kernel-poc`:
+
+```sh
+python3 tests/test_kvm_lexdesk.py          # boot, verification via OCR/pixels, clean ACPI poweroff
+python3 tests/test_kvm_lexdesk_multihead.py # dual GOP heads + LexLink MST hot-attach
+python3 tests/test_kvm_lexdesk_usb_input.py # USB HID keyboard/mouse path
+```
+
+## Keybindings
+
+`Super` is either the Meta/Super key or `Alt+Shift`.
+
+| Keys | Action |
+|---|---|
+| `Super+Enter` | Split the active terminal tile vertically |
+| `Super+Space` | Toggle the launcher palette (`Enter` terminal, `T` Taskman, `A` LXA, `S` SQL Studio, `H` Htop, `Esc` close) |
+| `Super+T` | Launch Taskman (`lexui_taskman`) via `/run/lexui.sock` |
+| `Super+A` | Launch LXA (`lexui_lxa`) |
+| `Super+W` | Quit the active full-screen app, or close the focused tile |
+| `Super+Q` | Close the focused tile (a fresh terminal spawns if it was the last) |
+| `Super+H/J/K/L` | Focus previous/next tile (arrow keys also work) |
+| `Super+1..9` | Switch the focused monitor's workspace/tab |
+| `Super+Comma` / `Super+Period` | Move monitor focus left/right across connected heads |
+| `Super+Shift+Comma` / `Super+Shift+Period` | Move the focused workspace/tile to the neighboring monitor |
+
+Terminal conveniences: `Ctrl+Shift+H/J` split, `Ctrl+Shift+N/P` focus,
+`Ctrl+Shift+T` new tab, `Ctrl+Shift+Q/W` close, `Ctrl+Tab` /
+`Ctrl+Shift+Tab` switch tabs, and `Ctrl+=` / `Ctrl+-` / `Ctrl+0` font size.
+
+## LexOS
+
+LexOS is the bootable image behind LexDesk:
+
+| Partition | Size | Filesystem | Contents |
+|---|---|---|---|
+| 1 `EFI System` | 64 MiB | FAT32 | Limine `BOOTX64.EFI`, `boot/{limine.conf,kernel.elf,lexinit.elf,lexfsd.elf,initrd.tar}` |
+| 2 `LexOSRoot` | rest of image (512 MiB image: 430 MiB) | ext4 4 KiB journaled | `/usr/bin`, `/bin`, `/usr/lib/lexell/lib`, `/etc/lexos.yaml`, `/home/lex`, fonts, `/var/lexcas` |
+| 3 `LEXCFG` | 16 MiB | FAT32 | editable `lexos.conf` / `lexplex.conf` config partition |
+
+`lexinit` is a pure-Lexell static PID 1. In desktop mode it starts the drivers,
+mounts `LexOSRoot`, starts `lexplex` and launches `lexui-host --desk`; on ACPI
+power-button press it signals children, runs `lexpoweroff`, and powers off via
+ACPI S5. `lexpkg` manages immutable LexCAS packages under `/var/lexcas`.
+
+The rootfs ships the Lexell BusyBox port (`/usr/bin/busybox` with `/bin`
+applets hard-linked), `lxlc`, the Lexell stdlib, Lexell commands including
+`eza`, `htop`, `zoxide`, `lxa`, `lexdb`, `sqlsh`, `psql`, `httpd`, `jq`,
+`cmark`, `lexctl`, `lexrun`, `lexplex` and `lexpkg`, plus LexUI apps
+`lexui-host`, `lexui_taskman`, `lexui_lxa`, `lexui_htop` and `sqlstudio`.
+
+```mermaid
+flowchart LR
+    input["/dev/input0<br/>PS/2 + USB HID"] --> desk["LexDesk<br/>lexui-host --desk"]
+    desk --> bar["28 px LexBar<br/>workspaces 1..9 / launcher"]
+    desk --> term["PTY terminals<br/>Lexell BusyBox ash"]
+    desk --> apps["LexUI apps<br/>Taskman · LXA · SQL Studio · Htop"]
+    desk --> fb0["/dev/fb0 .. /dev/fb3<br/>write-combined GOP heads"]
+    apps -. "/run/lexui.sock" .-> desk
+    mst["modeset_helper<br/>DP 1.4 MST micro-VM"] -. "/dev/lexlink0" .-> desk
+    fb0 --> screen["framebuffer<br/>dirty-tile SDF rasterizer"]
+```
+
+## Multi-head and DP MST
+
+- Each UEFI GOP head gets its own `/dev/fbN`, LexBar, dirty-tile raster state
+  and default workspace (`1` on `fb0`, `2` on `fb1`, …). `Super+Comma/Period`
+  moves focus between monitors; `Super+Shift+Comma/Period` moves the focused
+  workspace to the neighboring monitor.
+- For single-cable USB4 / DisplayPort MST hubs, `lexinit` can spawn a tiny
+  headless Linux `LexLPAR` appliance with the Radeon iGPU passed through via
+  LexVFIO. `modeset_helper` sets up both CRTCs, allocates linear scanout
+  buffers and publishes their host-physical addresses on `/dev/lexlink0`;
+  LexDesk maps them write-combined and hot-attaches the new heads without
+  restarting running terminals or apps. Ring 0 contains no GPU or modeset code.
+  The simulator (`modeset_helper --simulate --once`) is covered by the
+  multi-head KVM gate.
+
+## Limitations and security
+
+- **Single-user root session.** `lexinit`, the desktop, services and
+  applications all run as root (UID 0) in one session with no login manager,
+  user accounts, per-user file permissions, sandbox or display-server
+  authentication. Any process that can connect to `/run/lexui.sock` can drive
+  the desktop; run only trusted software.
+- **Full-screen app workspaces.** LexUI apps open as full-screen workspaces
+  over the LexBar rather than floating, decorated windows; there is no window
+  manager or multi-window compositor yet.
+- **Per-monitor layout.** Each head has its own LexBar and workspace, but tile
+  content is still driven by one shared LexUI arena; independent per-monitor
+  tile trees and runtime CRTC mode changes are not implemented in LexDesk yet.
+- **MST hardware artifacts.** The minimal `drm/amdgpu` Linux kernel and static
+  `modeset_helper` initrd are deployment artifacts outside this repository; the
+  in-repo path is verified with the UEFI GOP and `modeset_helper --simulate`.
+- **Dynamic apps.** Much of `/usr/bin` uses the host's dynamic loader closure
+  captured into `initrd.tar` / `LexOSRoot`; a static `/bin/mini_sh` fallback is
+  included in case the loader is mismatched.
+
+## More documentation
+
+- [LexOS & LexDesk technical reference](lexell/kernel-poc/docs/LEXDESK.md) —
+  image layout, `lexinit`, `lexpkg`/LexCAS, `/dev/fb0`/`/dev/input0`/`/dev/lexlink0`,
+  verification gates and implementation invariants.
+- [LexKernel](LEXKERNEL.md) — the shared-nothing kernel underneath.
+- [LexUI](lexui/README.md) — the native UI toolkit and app clients.
+- [Taskman](TASKMAN.md), [lxa](LXA.md), [LexTerm](LEXTERM.md), [sqlsh](SQLSH.md).

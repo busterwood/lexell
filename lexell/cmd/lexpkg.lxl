@@ -1,0 +1,489 @@
+// lexpkg: LexOS / LexCAS package manager.
+//
+// Bundle format: a directory (conventionally *.lpkg) containing `manifest.json`
+// with a LexCAS LexManifest schema:
+//
+//   {
+//     "v": 1,
+//     "name": "hello",              // optional; defaults to the directory name
+//     "version": "1.0.0",           // optional; defaults to "0.0.0"
+//     "hash_alg": "sha256",         // optional: "sha256" (default) or "sha384"
+//     "entry": "/bin/hello",        // optional; defaults to the first file
+//     "files": [
+//       { "path": "/bin/hello", "mode": 493 }   // mode is optional (0755)
+//     ]
+//   }
+//
+// File payloads live under the bundle directory at each `path` (a leading `/`
+// is ignored); symlink entries carry a non-empty `"link"` and no payload.
+// `lexpkg install` re-chunks every regular file into 64 KiB LexCAS chunks
+// (computing the canonical LexManifest and storing it in `<root>/manifests`),
+// materializes an immutable tree at `<root>/pkgs/<name>-<version>/`, and
+// updates `<bindir>/<name>` atomically (symlink, or hardlink fallback).
+// Installed packages are recorded in `<root>/installed.json`.
+//
+// Commands:
+//   lexpkg [--root DIR] [--bindir DIR] install <bundle-dir|manifest.json>
+//   lexpkg [--root DIR] [--bindir DIR] list
+//   lexpkg [--root DIR] [--bindir DIR] remove <name>
+//   lexpkg [--root DIR] [--bindir DIR] gc
+//
+// --root defaults to $LEXPKG_ROOT, else /var/lexcas. --bindir defaults to
+// <root>/bin (on a live LexOS image pass --bindir /usr/local/bin or /bin).
+// `gc` retains every installed package's manifest and re-links any package
+// symlinks that LexCAS's `<root>/bin` sweep removed.
+
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "json"
+import "time"
+import "../kernel-poc/user/lexcas" as cas
+
+extern "c" fn cLink(oldpath: &[byte], newpath: &[byte]): i32 as "link"
+
+const DEFAULT_ROOT = "/var/lexcas"
+const CHUNK_SIZE = 65536
+
+pub type InstalledPkg = record {
+    pub name: str
+    pub version: str
+    pub manifest: str
+    pub entry: str
+    pub tree: str
+    pub bin: str
+    pub files: int
+    pub installedAt: int
+}
+
+pub type InstalledDb = record {
+    pub packages: []InstalledPkg
+}
+
+type BundleFile = record {
+    path: str
+    mode: Option[int]
+    link: Option[str]
+    chunks: Option[[]str]
+}
+
+type BundleManifest = record {
+    v: Option[int]
+    name: Option[str]
+    version: Option[str]
+    hash_alg: Option[str]
+    entry: Option[str]
+    files: []BundleFile
+}
+
+fn usage() {
+    println("usage: lexpkg [--root DIR] [--bindir DIR] <install BUNDLE | list | remove NAME | gc>")
+}
+
+fn absPath(p: &str): str {
+    if fs.isAbs(p) { return fs.clean(p) }
+    let cwd = os.cwd()
+    if strings.endsWith(&cwd, "/") { return fs.clean(&(cwd + p)) }
+    return fs.clean(&(cwd + "/" + p))
+}
+
+fn lexists(p: &str): bool { return fs.lstat(p).isOk() }
+
+fn stripLeading(p: &str): str {
+    if len(p) > 0 && p[0] == byte('/') { return p[1..len(p)].toStr() }
+    return p.clone()
+}
+
+fn safeRelPath(p: &str): bool {
+    if len(p) == 0 { return false }
+    if len(stripLeading(p)) == 0 { return false }
+    for part in strings.splitByte(p, byte('/')) {
+        if part == ".." { return false }
+    }
+    return true
+}
+
+fn safeName(s: &str): bool {
+    if len(s) == 0 || s == "." || s == ".." { return false }
+    for i in 0..len(s) {
+        let c = s[i]
+        let ok = (c >= byte('a') && c <= byte('z')) || (c >= byte('A') && c <= byte('Z')) ||
+                 (c >= byte('0') && c <= byte('9')) || c == byte('.') || c == byte('_') ||
+                 c == byte('-') || c == byte('+')
+        if !ok { return false }
+    }
+    return true
+}
+
+fn jsonEsc(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == byte('"') { out += "\\\"" }
+        else if c == byte('\\') { out += "\\\\" }
+        else if c == byte('\n') { out += "\\n" }
+        else if c == byte('\r') { out += "\\r" }
+        else if c == byte('\t') { out += "\\t" }
+        else { out.addByte(c) }
+    }
+    return out
+}
+
+fn cStrBytes(s: &str): []byte {
+    var b: []byte = withCapacity(len(s) + 1)
+    for x in s.bytes() { append(mut &b, x) }
+    append(mut &b, byte(0))
+    return b
+}
+
+fn clonePkg(p: &InstalledPkg): InstalledPkg {
+    return InstalledPkg{
+        name: p.name.clone(), version: p.version.clone(), manifest: p.manifest.clone(),
+        entry: p.entry.clone(), tree: p.tree.clone(), bin: p.bin.clone(),
+        files: p.files, installedAt: p.installedAt
+    }
+}
+
+fn loadDb(root: &str): Result[InstalledDb, str] {
+    let path = root + "/installed.json"
+    if !lexists(&path) { return Ok(InstalledDb{packages: []}) }
+    let rd = io.read(&path)
+    if rd.isErr() { return Err("cannot read " + path + ": " + rd.unwrapErr().toStr()) }
+    let txt = rd.unwrap()
+    match json.decode[InstalledDb](&txt) {
+        Ok(db) { return Ok(db) }
+        Err(e) { return Err("cannot parse " + path + ": " + e.toStr()) }
+    }
+}
+
+fn saveDb(root: &str, packages: &[]InstalledPkg): Result[Unit, str] {
+    let txt = json.encodePretty(&InstalledDb{packages: packages.clone()})
+    let w = fs.writeAtomic(&(root + "/installed.json"), &txt)
+    if w.isErr() { return Err("cannot write installed.json: " + w.unwrapErr().toStr()) }
+    return Ok(Unit{})
+}
+
+// Build the canonical LexManifest from a bundle and its payloads, storing every
+// 64 KiB chunk in the CAS. Chunk lists in the input manifest are ignored and
+// recomputed so the stored manifest is always self-consistent.
+fn buildManifest(root: &str, baseDir: &str, raw: &BundleManifest, entry: &str, useSha384: bool): Result[str, str] {
+    var filesJs = ""
+    var idx = 0
+    for f in &raw.files {
+        if !safeRelPath(&f.path) { return Err("unsafe manifest path: " + f.path) }
+        let rel = stripLeading(&f.path)
+        let mode = match &f.mode { Some(v) { if v > 0 { v } else { 493 } } None { 493 } }
+        let link = match &f.link { Some(s) { s.clone() } None { "" } }
+        if idx > 0 { filesJs += "," }
+        if len(link) > 0 {
+            filesJs += "{\"path\":\"" + jsonEsc(&f.path) + "\",\"mode\":" + mode.toStr() +
+                       ",\"size\":0,\"link\":\"" + jsonEsc(&link) + "\",\"chunks\":[]}"
+        } else {
+            let src = baseDir + "/" + rel
+            let rd = io.read(&src)
+            if rd.isErr() { return Err("bundle missing payload: " + rel) }
+            let text = rd.unwrap()
+            let data = text.bytes()
+            let sz = len(data)
+            var chunksJs = "["
+            var off = 0
+            var ci = 0
+            while off < sz || (sz == 0 && off == 0) {
+                let end = if off + CHUNK_SIZE < sz { off + CHUNK_SIZE } else { sz }
+                let ch = try cas.putChunkWithAlg(root, &data[off..end], useSha384)
+                if ci > 0 { chunksJs += "," }
+                chunksJs += "\"" + ch + "\""
+                ci += 1
+                if sz == 0 { break }
+                off += CHUNK_SIZE
+            }
+            chunksJs += "]"
+            let fh = if useSha384 { cas.sha384Hex(data) } else { cas.sha256Hex(data) }
+            filesJs += "{\"path\":\"" + jsonEsc(&f.path) + "\",\"mode\":" + mode.toStr() +
+                       ",\"size\":" + sz.toStr() + ",\"fhash\":\"" + fh + "\",\"chunks\":" + chunksJs + "}"
+        }
+        idx += 1
+    }
+    let alg = if useSha384 { ",\"hash_alg\":\"sha384\"" } else { "" }
+    return Ok("{\"v\":1" + alg + ",\"entry\":\"" + jsonEsc(entry) + "\",\"files\":[" + filesJs + "]}")
+}
+
+fn moveReplace(tmp: &str, dst: &str): Result[Unit, str] {
+    match fs.rename(tmp, dst) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(_) {
+            if lexists(dst) { let _ = fs.remove(dst) }
+            match fs.rename(tmp, dst) {
+                Ok(_) { return Ok(Unit{}) }
+                Err(e) {
+                    let _ = fs.remove(tmp)
+                    return Err("cannot replace " + dst + ": " + e.toStr())
+                }
+            }
+        }
+    }
+}
+
+fn linkBin(bindir: &str, name: &str, entryFile: &str): Result[Unit, str] {
+    let mk = fs.mkdirAll(bindir)
+    if mk.isErr() { return Err("cannot create " + bindir + ": " + mk.unwrapErr().toStr()) }
+    let dst = bindir + "/" + name
+    let tmp = bindir + "/." + name + ".lexpkg-tmp-" + os.pid().toStr()
+    if lexists(&tmp) { let _ = fs.remove(&tmp) }
+    match fs.symlink(entryFile, &tmp) {
+        Ok(_) {
+            try moveReplace(&tmp, &dst)
+            return Ok(Unit{})
+        }
+        Err(_) {}
+    }
+    // Fallback for filesystems without symlink support: hardlink the entry.
+    if cLink(&cStrBytes(entryFile), &cStrBytes(&tmp)) != 0 {
+        return Err("cannot create symlink or hardlink: " + dst + " -> " + entryFile)
+    }
+    try moveReplace(&tmp, &dst)
+    return Ok(Unit{})
+}
+
+fn cmdInstall(root: &str, bindir: &str, bundle: &str): Result[str, str] {
+    if !fs.isDir(bundle) && !fs.isFile(bundle) { return Err("bundle not found: " + bundle) }
+    var baseDir = bundle.clone()
+    var manPath = bundle + "/manifest.json"
+    if fs.isFile(bundle) {
+        if !strings.endsWith(bundle, ".json") {
+            return Err("bundle must be a directory with manifest.json or a manifest .json file: " + bundle)
+        }
+        manPath = bundle.clone()
+        baseDir = fs.dirName(bundle)
+    }
+    let mrd = io.read(&manPath)
+    if mrd.isErr() { return Err("cannot read " + manPath + ": " + mrd.unwrapErr().toStr()) }
+    let mtxt = mrd.unwrap()
+    let raw = match json.decode[BundleManifest](&mtxt) {
+        Ok(m) { m }
+        Err(e) { return Err("manifest " + manPath + ": " + e.toStr()) }
+    }
+    if len(raw.files) == 0 { return Err("manifest has no files: " + manPath) }
+    let useSha384 = match &raw.hash_alg {
+        Some(a) {
+            if a == "sha384" { true }
+            else if a == "sha256" || len(a) == 0 { false }
+            else { return Err("unsupported hash_alg: " + a) }
+        }
+        None { false }
+    }
+    var name = match &raw.name { Some(s) { s.clone() } None { fs.baseName(&baseDir) } }
+    if strings.endsWith(&name, ".lpkg") && len(name) > 5 { name = name[0..len(name) - 5].toStr() }
+    if !safeName(&name) { return Err("invalid package name: " + name) }
+    let version = match &raw.version { Some(s) { if len(s) > 0 { s.clone() } else { "0.0.0" } } None { "0.0.0" } }
+    if !safeName(&version) { return Err("invalid package version: " + version) }
+    let entry = match &raw.entry {
+        Some(s) { if len(s) > 0 { s.clone() } else { raw.files[0].path.clone() } }
+        None { raw.files[0].path.clone() }
+    }
+    if !safeRelPath(&entry) { return Err("unsafe entry path: " + entry) }
+
+    cas.casInit(root)
+    let manStr = try buildManifest(root, &baseDir, &raw, &entry, useSha384)
+    match cas.parseManifest(&manStr) {
+        Ok(_) {}
+        Err(e) { return Err("internal manifest error: " + e) }
+    }
+    let mBytes = manStr.bytes()
+    let mHash = if useSha384 { cas.sha384Hex(mBytes) } else { cas.sha256Hex(mBytes) }
+    try cas.writeVerifiedManifest(root, &mHash, mBytes)
+
+    let tag = name + "-" + version
+    var noPeers: []str = []
+    let res = match cas.materializeRootfsNamed(root, &mHash, &noPeers, &tag) {
+        Ok(r) { r }
+        Err(e) { return Err("materialize failed: " + e) }
+    }
+    let newRoot = res.rootDir.clone()
+    let entryRel = stripLeading(&res.entryPath)
+    if !fs.isFile(&(newRoot + "/" + entryRel)) {
+        let _ = fs.removeAll(&newRoot)
+        return Err("entry not found in materialized tree: " + entryRel)
+    }
+
+    let pkgsDir = root + "/pkgs"
+    let _mk = fs.mkdirAll(&pkgsDir)
+    let target = pkgsDir + "/" + tag
+    var oldTmp = ""
+    if lexists(&target) {
+        oldTmp = pkgsDir + "/." + tag + ".old-" + os.pid().toStr()
+        if lexists(&oldTmp) { let _ = fs.removeAll(&oldTmp) }
+        match fs.rename(&target, &oldTmp) {
+            Ok(_) {}
+            Err(e) {
+                let _ = fs.removeAll(&newRoot)
+                return Err("cannot replace old tree " + target + ": " + e.toStr())
+            }
+        }
+    }
+    match fs.rename(&newRoot, &target) {
+        Ok(_) {}
+        Err(e) {
+            if len(oldTmp) > 0 { let _ = fs.rename(&oldTmp, &target) }
+            let _ = fs.removeAll(&newRoot)
+            return Err("cannot install tree " + target + ": " + e.toStr())
+        }
+    }
+    if len(oldTmp) > 0 { let _ = fs.removeAll(&oldTmp) }
+
+    let entryAbs = target + "/" + entryRel
+    try linkBin(bindir, &name, &entryAbs)
+
+    let db = try loadDb(root)
+    let newBin = bindir + "/" + name
+    var pkgs: []InstalledPkg = []
+    for p in &db.packages {
+        if p.name == name {
+            if p.bin != newBin && lexists(&p.bin) { let _ = fs.remove(&p.bin) }
+        } else {
+            append(mut &pkgs, clonePkg(p))
+        }
+    }
+    append(mut &pkgs, InstalledPkg{
+        name: name.clone(), version: version.clone(), manifest: mHash.clone(),
+        entry: "/" + entryRel, tree: target.clone(), bin: newBin.clone(),
+        files: len(raw.files), installedAt: time.unixSeconds()
+    })
+    try saveDb(root, &pkgs)
+    return Ok("installed " + name + " " + version + " (manifest " + mHash + ", " + len(raw.files).toStr() + " files)")
+}
+
+fn cmdList(root: &str): Result[str, str] {
+    let db = try loadDb(root)
+    if len(db.packages) == 0 { return Ok("") }
+    var out = ""
+    for p in &db.packages {
+        if len(out) > 0 { out += "\n" }
+        out += p.name + "\t" + p.version + "\t" + p.entry + "\t" + p.manifest
+    }
+    return Ok(out)
+}
+
+fn cmdRemove(root: &str, name: &str): Result[str, str] {
+    let db = try loadDb(root)
+    var found = false
+    var pkgs: []InstalledPkg = []
+    for p in &db.packages {
+        if p.name == name {
+            found = true
+            if lexists(&p.bin) {
+                match fs.remove(&p.bin) {
+                    Ok(_) {}
+                    Err(e) { return Err("cannot remove " + p.bin + ": " + e.toStr()) }
+                }
+            }
+            if lexists(&p.tree) {
+                match fs.removeAll(&p.tree) {
+                    Ok(_) {}
+                    Err(e) { return Err("cannot remove " + p.tree + ": " + e.toStr()) }
+                }
+            }
+        } else {
+            append(mut &pkgs, clonePkg(p))
+        }
+    }
+    if !found { return Err("package not installed: " + name) }
+    try saveDb(root, &pkgs)
+    return Ok("removed " + name)
+}
+
+fn cmdGc(root: &str): Result[str, str] {
+    let db = try loadDb(root)
+    var mans: []str = []
+    for p in &db.packages { append(mut &mans, p.manifest.clone()) }
+    var liveRoots: []str = []
+    let r = cas.casGc(root, &mans, &liveRoots, 0)
+    // casGc sweeps <root>/bin (the CAS hash-name store); restore our package links.
+    var relinked = 0
+    for p in &db.packages {
+        if !lexists(&p.bin) {
+            let entryAbs = p.tree + "/" + stripLeading(&p.entry)
+            match linkBin(fs.dirName(&p.bin), &p.name, &entryAbs) {
+                Ok(_) { relinked += 1 }
+                Err(_) {}
+            }
+        }
+    }
+    var msg = "gc: removed " + r.chunksRemoved.toStr() + " chunks, " + r.filesRemoved.toStr() +
+              " files, " + r.rootsRemoved.toStr() + " trees (" + r.bytesFreed.toStr() + " bytes freed)"
+    if relinked > 0 { msg += ", re-linked " + relinked.toStr() + " bin entries" }
+    return Ok(msg)
+}
+
+fn main() {
+    let argv = os.arguments()
+    var root = os.envOr("LEXPKG_ROOT", DEFAULT_ROOT)
+    var bindir = ""
+    var cmd = ""
+    var arg = ""
+    var i = 0
+    while i < len(argv) {
+        let a = &argv[i]
+        if a == "--root" || a == "-r" {
+            if i + 1 >= len(argv) { eprintln("lexpkg: missing value for " + a); os.quit(2) }
+            root = argv[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--root=") {
+            root = a[7..len(a)].toStr()
+            i += 1
+        } else if a == "--bindir" || a == "-b" {
+            if i + 1 >= len(argv) { eprintln("lexpkg: missing value for " + a); os.quit(2) }
+            bindir = argv[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--bindir=") {
+            bindir = a[9..len(a)].toStr()
+            i += 1
+        } else if a == "--help" || a == "-h" {
+            usage()
+            return
+        } else if strings.startsWith(a, "-") {
+            eprintln("lexpkg: unknown option: " + a)
+            usage()
+            os.quit(2)
+        } else if len(cmd) == 0 {
+            cmd = a.clone()
+            i += 1
+        } else if len(arg) == 0 {
+            arg = a.clone()
+            i += 1
+        } else {
+            eprintln("lexpkg: unexpected argument: " + a)
+            os.quit(2)
+        }
+    }
+    if len(cmd) == 0 {
+        usage()
+        os.quit(2)
+    }
+    root = absPath(&root)
+    if len(bindir) == 0 { bindir = root + "/bin" } else { bindir = absPath(&bindir) }
+
+    var res: Result[str, str] = Ok("")
+    if cmd == "install" {
+        if len(arg) == 0 { eprintln("lexpkg: install needs a bundle path"); os.quit(2) }
+        res = cmdInstall(&root, &bindir, &arg)
+    } else if cmd == "list" {
+        if len(arg) > 0 { eprintln("lexpkg: list takes no arguments"); os.quit(2) }
+        res = cmdList(&root)
+    } else if cmd == "remove" {
+        if len(arg) == 0 { eprintln("lexpkg: remove needs a package name"); os.quit(2) }
+        res = cmdRemove(&root, &arg)
+    } else if cmd == "gc" {
+        if len(arg) > 0 { eprintln("lexpkg: gc takes no arguments"); os.quit(2) }
+        res = cmdGc(&root)
+    } else {
+        eprintln("lexpkg: unknown command: " + cmd)
+        usage()
+        os.quit(2)
+    }
+    match res {
+        Ok(msg) { if len(msg) > 0 { println(&msg) } }
+        Err(e) { eprintln("lexpkg: error: " + e); os.quit(1) }
+    }
+}

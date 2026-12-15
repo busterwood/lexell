@@ -123,7 +123,7 @@ ABI_SPECS = [
         "f_consumerApicId": 76,
         "f_slots": 128,
     }),
-    ("BootInfo", "tcb_BootInfo", None, 256, {
+    ("BootInfo", "tcb_BootInfo", None, 512, {
         "f_hhdmBase": 0,
         "f_kernelCr3": 8,
         "f_usablePhysBase": 16,
@@ -162,6 +162,19 @@ ABI_SPECS = [
         "f_hasPge": 253,
         "f_svmCapable": 254,
         "f_catCosCount": 255,
+        "f_fbCount": 256,
+        "f_fbSimCount": 260,
+        "f_fbHeads": 264,
+    }),
+    ("FbHeadInfo", "fb_FbHeadInfo", 32, None, {
+        "f_physBase": 0,
+        "f_width": 8,
+        "f_height": 12,
+        "f_pitch": 16,
+        "f_bpp": 20,
+        "f_redShift": 22,
+        "f_greenShift": 23,
+        "f_blueShift": 24,
     }),
     ("SavedRegs", "tcb_SavedRegs", 160, None, {
         "f_rax": 0,
@@ -291,6 +304,11 @@ ABI_SPECS = [
         "f_fastClkLastNs": 45128,
         "f_sigFpuHva0": 45160,
         "f_sigFpuHva1": 45168,
+        "f_inputIrqPending": 47704,
+        "f_input": 49152,
+        "f_fbCount": 53280,
+        "f_fbHeads": 53288,
+        "f_lpar": 53416,
     }),
     ("TcpSocket", "net_TcpSocket", None, 128, {}),
     ("VfsNode", "vfs_VfsNode", None, 128, {}),
@@ -479,7 +497,7 @@ def verify_assembly_constants() -> None:
             raise RuntimeError(f"boot/boot.S {k}={boot_equs.get(k)} != expected {v}")
     for sym, expected_skip in [
         ("boot_stack_bottom", 4096),
-        ("KernelBootInfo", 256),
+        ("KernelBootInfo", 512),
     ]:
         m = re.search(rf"{sym}:\s*\n\s*\.skip\s+([0-9]+)", boot_s)
         if not m or int(m.group(1)) != expected_skip:

@@ -96,19 +96,20 @@ int main(void) {
     }
     fbbuf[fbn] = '\0';
 
-    unsigned long width = 0, height = 0, bpp = 0, pitch = 0, chars = 0;
-    if (sscanf(fbbuf, "width=%lu height=%lu bpp=%lu pitch=%lu chars=%lu",
-               &width, &height, &bpp, &pitch, &chars) != 5) {
+    unsigned long width = 0, height = 0, pitch = 0;
+    int head = -1;
+    if (sscanf(fbbuf, "%d LexGOP%*d %lux%lu pitch=%lu", &head, &width, &height, &pitch) != 4 ||
+        head != 0) {
         printf("[phase20_hw] FAIL: unexpected /proc/fb format: %s\n", fbbuf);
         return 1;
     }
-    if (width < 640 || height < 480 || bpp != 32 || chars == 0) {
+    if (width < 640 || height < 480 || pitch < width * 3) {
         printf("[phase20_hw] FAIL: invalid fb params: %s\n", fbbuf);
         return 1;
     }
 
-    printf("[phase20_hw @ core 0] nvme_4k_blocks=4 nvme_bytes=16384 fb=%lux%lux%lu chars=%lu\n",
-           width, height, bpp, chars);
+    printf("[phase20_hw @ core 0] nvme_4k_blocks=4 nvme_bytes=16384 fb=%lux%lux%lu pitch=%lu\n",
+           width, height, (unsigned long)32, pitch);
     printf("PHASE20_HW_PASS\n");
     fflush(stdout);
     return 0;

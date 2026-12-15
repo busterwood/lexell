@@ -1,0 +1,387 @@
+# LexOS & LexDesk: Native Desktop on LexellKernel
+
+> For a user-facing overview with screenshots, build/boot instructions and
+> keybindings, see the top-level [LEXDESK.md](../../../LEXDESK.md). This page is
+> the technical reference.
+
+LexOS is a bootable UEFI/GPT image built from LexellKernel, a pure-Lexell PID 1
+(`lexinit`), and the native `LexUI` desktop (`lexui-host --desk`, "LexDesk").
+The desktop path has **no SDL, Vulkan, X11 or Wayland dependency**: it reads
+`/dev/input0`, writes `/dev/fb0` .. `/dev/fb3` through write-combining mappings,
+and renders with the pure-Lexell tile-hash SDF rasterizer. Multi-head GOP
+surfaces are supported natively, and DP 1.4 MST hubs can be hot-attached
+through the `LexLink` display channel (`/dev/lexlink0` + `modeset_helper`).
+
+## Image layout and boot flow
+
+`lexell/kernel-poc/scripts/build_lexos_image.sh` builds the image completely
+rootless (FAT32 via `make_fat32_esp.py`, ext4 via `mke2fs -d`, GPT via
+`sfdisk`).
+
+| Partition | Size | FS | Contents |
+|---|---|---|---|
+| 1 `EFI System` | 64 MiB | FAT32 | `EFI/BOOT/BOOTX64.EFI` (Limine), `boot/{limine.conf,kernel.elf,lexinit.elf,lexfsd.elf,initrd.tar}` |
+| 2 `LexOSRoot` | rest (512 MiB image: LBA `133120`, `880640` sectors) | ext4 4 KiB journaled | `/usr/bin`, `/bin`, `/usr/lib/lexell/lib`, `/etc/lexos.yaml`, `/home/lex`, fonts, `/var/lexcas` |
+| 3 `LEXCFG` | 16 MiB | FAT32 | `lexos.conf`, `lexplex.conf`, `README.txt` |
+
+Limine entries: **LexOS Desktop** (`lexinit desktop`), **LexOS Headless
+Server** (`lexinit server`), **LexOS Recovery Shell** (`lexinit recovery`).
+Modules: `lexinit.elf` (mod0), `lexfsd.elf` with cmdline `lexfsd` (mod3), and
+the generated `initrd.tar` with cmdline `initrd` (mod2, dynamic-loader closure
+of `lexinit` and installed apps). The builder compiles the kernel with
+`build_and_run_qemu.sh --link-only --emit-obj` (zero `gcc`), `lexinit.lxl` with
+`lxlc --native` (fallback `lexinit.c` via `musl-gcc`), and `lexfsd`, drivers,
+`mini_sh`, and `lexpoweroff` as static musl binaries.
+
+### Build and validate
+
+```bash
+export LEXELLC=/home/chris/Work/lexell/lexell/compiler/out/lxlc
+export LXL_LIB=/home/chris/Work/lexell-lexdesk/lexell/lib
+
+bash lexell/kernel-poc/scripts/build_lexos_image.sh \
+  --size 512M --mode desktop --resolution 1280x800x32 \
+  --out /tmp/lexos.img
+
+bash lexell/kernel-poc/scripts/build_lexos_image.sh --check --out /tmp/lexos.img
+```
+
+Useful options and overrides (see `--help`): `--kernel-elf`, `--lexfsd-elf`,
+`--lexinit-elf`, `--initrd` (extra tar entries), `--rootfs-dir` (overlay),
+`--lexcfg-conffile`, `--fbsim` (test-only second GOP aperture), `LEXOS_ARTIFACT_DIRS`, `SKIP_DEPS=1`, `MUSL_GCC`,
+`LIMINE_EFI`, and `BUSYBOX_BIN`. `BUILD_DIR` can point at a temporary directory
+so kernel build intermediates do not land in `lexell/kernel-poc/build/`.
+`--check` verifies `sfdisk --verify`, GPT names, `e2fsck -fn` on partition 2,
+`fsck.fat -n` on both FAT partitions, and required rootfs paths.
+
+## PID 1: `lexinit`
+
+`lexell/kernel-poc/userspace/lexinit.lxl` compiles to a static ELF with
+`lxlc --native` (no `PT_INTERP`/`PT_DYNAMIC`). It reads `/etc/lexos.yaml`
+(overridable with `LEXINIT_*` env vars for host tests) and resolves the mode
+from `mode:` plus `lexos.mode=desktop|server` on the kernel cmdline (in `auto`,
+`/dev/fb0` presence selects desktop).
+
+```yaml
+hostname: lexos
+mode: desktop            # auto | desktop | server
+keymap: us
+font: /usr/share/fonts/JetBrainsMono/JetBrainsMonoNerdFont-Regular.ttf
+font_size_px: 16
+network:
+  dhcp: true
+services:
+  - name: lexdesk
+    cmd: /usr/bin/lexui-host --desk
+    critical: true
+    respawn: true
+    qos: latency-sla
+    enabled_in: [desktop]
+```
+
+- Optional `mst_kernel:`, `mst_initrd:` and `mst_vfio_bdf:` keys enable the
+  headless `LexLPAR` DP 1.4 MST appliance in desktop mode. When both image
+  paths exist and `/usr/bin/lexvmm` (or `/usr/bin/lexlpar`) is present,
+  `lexinit` schedules a `QOS_BATCH_BG` `lexlpar` slot with
+  `--lpar --qos batch-bg --kernel ... --initrd ... --vfio-bdf <bdf>`. The BDF is
+  taken from `mst_vfio_bdf` or auto-detected from `/proc/pci` as the AMD Radeon
+  (`vendor=1002`, class `0300xx`) iGPU; xHCI/USB4/NVMe/Ethernet are never
+  passed to the appliance. The tiny Linux `drm/amdgpu` kernel and static
+  `modeset_helper` initrd are deployment artifacts built outside this repo;
+  `lexinit` only spawns the appliance when they are provided.
+- Services can match PCI devices (`pci_class`, `pci_vendor_device`), be gated by
+  `enabled_in`, and are respawned with backoff unless `respawn: false`.
+- A configured `lexfsd` service is skipped because the kernel already boots
+  `lexfsd.elf` as mod3 owning `/mnt`; spawning another owner would duplicate the
+  mount.
+- `lexinit` sets `LXL_NO_PIDFD=1` (LexKernel has no `pidfd_open`) and writes
+  `/run/lexos.mode` plus `/run/secrets` (`0700`).
+- On ACPI power-button press, the kernel signals PID 1 with `SIGTERM`
+  (`[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)`).
+  `lexinit` logs the signal, sends `SIGTERM` (then `SIGKILL` after 2 s) to
+  children, and runs `/bin/lexpoweroff` (fallback `/mnt/bin/lexpoweroff`)
+  before exiting.
+- `userspace/lexpoweroff.c` is a small **static** helper that invokes
+  `SYS_REBOOT (169)` with `LINUX_REBOOT_MAGIC1/MAGIC2` and the poweroff/halt
+  command; the kernel requires `CAP_SYS_MOUNT` and issues an ACPI S5 write.
+  Static linking keeps the shutdown path independent of the dynamic initrd.
+
+## Package management: `lexpkg`
+
+`lexell/cmd/lexpkg.lxl` is the LexOS/LexCAS package manager (compiled by the
+image builder into `/usr/bin/lexpkg`):
+
+```bash
+lexpkg [--root DIR] [--bindir DIR] install <bundle-dir|manifest.json>
+lexpkg [--root DIR] [--bindir DIR] list
+lexpkg [--root DIR] [--bindir DIR] remove <name>
+lexpkg [--root DIR] [--bindir DIR] gc
+```
+
+A bundle directory contains `manifest.json` (`v: 1`, optional `name`,
+`version`, `hash_alg` `sha256`/`sha384`, `entry`, `files` with `path`, `mode`,
+optional `link`, optional chunks/hashes) and payload files. `install`
+re-chunks files into 64 KiB LexCAS chunks under `/var/lexcas`, materializes an
+immutable tree at `/var/lexcas/pkgs/<name>-<version>/`, records the package in
+`installed.json`, and links `<bindir>/<name>` atomically (symlink, hardlink
+fallback). `--root` defaults to `$LEXPKG_ROOT` or `/var/lexcas`; `--bindir`
+defaults to `<root>/bin` (on a live LexOS image pass `--bindir /usr/local/bin`
+or `/bin`). `remove` deletes the package tree/links; `gc` retains installed
+manifests and restores bin links swept by LexCAS GC.
+
+## Framebuffer and input interfaces
+
+### `/dev/fb0` .. `/dev/fb3` and `/proc/fb`
+
+- `boot/boot.S` iterates up to `MAX_FB_HEADS=4` Limine framebuffers into
+  `BootInfo.fbHeads[4]` (`FbHeadInfo`: 32 bytes each) plus `fbCount`; legacy
+  head-0 fields remain at their original offsets. The kernel mirrors each ready
+  head into `CoreLocal.fbHeads` and `CoreLocal.fbCount`.
+- Each active head is registered as `/dev/fb0` .. `/dev/fb3`; `FdEntry.targetIdx`
+  stores the minor head index. `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`,
+  `CAP_HW_VFIO`-gated WC `mmap`, and stats work identically on every ready head.
+  Mapping head 0 sets `CoreFb.consoleOwned=1` (and all heads mark
+  `FbHead.consoleOwned`) so kernel console text never scribbles over composited
+  pixels.
+- `/proc/fb` emits one line per active head:
+  `0 LexGOP0 1280x800 pitch=5120 phys=0x...`, `1 LexGOP1 640x400 pitch=2560 phys=0x...`.
+  The physical address is the Limine/HHDM address minus `hhdmBase`.
+- `lexui/host/plat_lexkernel/platform.lxl` probes `/dev/fb0..3` at startup,
+  builds `OutputHead` descriptors laid out left-to-right in virtual desktop
+  coordinates, tracks global cursor X across `0..sum(width_i)-1` (clamping Y to
+  the target head when crossing monitors), and exposes per-head geometry to the
+  backend.
+- `vk_backend.lxl` keeps one independent `fb_raster.RasterState` (32×32 dirty
+  tile hash grid, pixels, dirty list) and WC mapping per connected head, and
+  renders every head each frame with its own active workspace LexBar.
+
+### `/dev/fb0` metadata (legacy description)
+
+- Opened and mapped by `lexui/host/plat_lexkernel/vk_backend.lxl`. The kernel
+  exposes Limine's BGRX 32-bpp framebuffer metadata:
+  - `FBIOGET_VSCREENINFO` (`0x4600`, 160-byte buffer): `xres@0`, `yres@4`,
+    `bpp@24`, `red.offset@32`, `green.offset@44`, `blue.offset@56`,
+    `transp.offset@68`.
+  - `FBIOGET_FSCREENINFO` (`0x4602`, 80-byte buffer): id `LexellFB@0`,
+    physical `smem_start@16`, `smem_len@24`, `type@28`, `visual@36`,
+    `line_length@48`.
+- `mmap` requires `CAP_HW_VFIO` and maps the framebuffer into Ring 3 with a
+  write-combining 2 MiB hugepage mapping. On first successful `mmap` the kernel
+  sets `CoreFb.consoleOwned = 1` and stops mirroring kernel console text into
+  the framebuffer, so the desktop owns the pixels.
+- The rasterizer (`lexui/host/fb_raster.lxl`) bins 64-byte SDF quads into
+  32×32 tiles, hashes each tile's intersecting draw list, and skips unchanged
+  tiles with zero math and zero framebuffer writes. The host raster test shows
+  roughly 10 ms cold at 1920×1080, `0` dirty tiles for an identical repeat, and
+  `1` dirty tile for a cursor-sized edit.
+- `lexui/host/plat_lexkernel/vk_backend.lxl` writes only dirty tiles into the
+  mapped framebuffer; there is no GPU acceleration or vsync in this path.
+
+### `/dev/input0`
+
+- `kernel/input.lxl` exposes a 256-entry ring of 16-byte `LexInputEvent`
+  records (`kind`, `mods`, `code: u16`, `xOrCp: i32`, `yOrWheel: i32`, `msec:
+  u32`) in Core 0's `CoreLocal`. PS/2 IRQ1 (keyboard) and IRQ12 (mouse) are
+  routed through the IOAPIC; `/dev/input0` supports `read`, `write`, `epoll`,
+  and a read-only `MAP_SHARED` 8 KiB `mmap` of the ring.
+- Event kinds: `1` key down, `2` key up, `3` mouse relative motion, `4` mouse
+  absolute, `5` mouse buttons, `6` wheel. `code` is a Linux evdev key code for
+  keys or the button bitmask (1 left, 2 right, 4 middle) for kind 5. `mods`
+  bits: `1` shift, `2` ctrl, `4` alt, `8` super.
+- Ring-3 injection: `write(/dev/input0)` or `SYS_LEXELL_INPUT_PUSH (479)`
+  accepts batches of 16-byte events (multiple of 16, ≤ 4096 bytes, kind 1..6).
+  Both write access and the push syscall require `CAP_HW_VFIO` and `euid == 0`.
+- `plat_lexkernel/platform.lxl` converts evdev codes and modifier bits to the
+  SDL-compatible modifier mask used by LexUI (shift `0x1`, ctrl `0x40`, alt
+  `0x100`, super `0x400`) and emits key/pointer/IME-commit events; printable
+  shifted characters are committed as text.
+
+### USB desktop input
+
+On desktop USB images the initrd contains `/etc/desktop_input`. `lexinit`
+starts `xhci_drv --require-boot-id --desktop-input` before mounting the USB
+root. The driver sends key transitions and mouse events to `/dev/input0`
+instead of duplicating keystrokes on the console. Without `--desktop-input`
+the driver retains keyboard-to-TTY behavior.
+
+Connect one USB HID boot keyboard and a separate USB HID boot mouse before
+booting. They can share a controller with the boot stick. The driver handles
+relative motion, three buttons and an optional fourth wheel byte. xHCI
+controllers without MSI-X use event-ring polling so Intel PCH controllers
+remain usable. The visible
+pointer is drawn on the focused framebuffer. Bluetooth, hot-plug discovery,
+report-only HID devices and simultaneous keyboard and mouse interfaces on a
+single composite device are not covered by this path.
+
+From `lexell/kernel-poc`, run `python3 tests/test_kvm_lexdesk_usb_input.py
+/path/to/desktop.img` to verify workspace switching and pointer movement from
+framebuffer pixels with PS/2 disabled. The test uses a snapshot of the image.
+
+### Diagnostic desktop boot
+
+`build_lexos_image.sh --diag-pause` adds `/etc/diag_pause` to the initrd and
+three Limine desktop entries: the requested resolution, the firmware-native
+video mode and 1024x768. After `lexinit` launches non-desktop services and prints its
+diagnostics, it pauses before spawning `lexui-host`. When the boot is clean
+(USB xHCI driver reported no warnings/failures via `/tmp/xhci_diag` and lexinit
+has no config error), it launches LexDesk immediately without waiting. If
+warnings/errors were reported, it waits indefinitely for a key so the log remains
+visible for inspection. Normal builds omit this option and launch directly.
+
+## LexDesk (`lexui-host --desk`)
+
+Starting `lexui-host --desk` (as `lexinit` does in desktop mode) prints
+`[lexdesk] LEXDESK_READY`, selects a shell (`/mnt/bin/mini_sh`, `/mnt/bin/sh`,
+`/bin/sh`, ...), and opens a PTY-backed terminal workspace. The 28 px top bar
+(LexBar) shows workspace pills `1..9`, the focused title, an `SLA` QoS badge,
+`LEXDESK CPU -- RAM -- 10.0.2.15`, and a clock.
+
+Keybindings (Super is either `Super`/`Meta` or `Alt+Shift`):
+
+| Keys | Action |
+|---|---|
+| `Super+Enter` | Split the active terminal tile (vertical divider) |
+| `Super+Space` | Toggle launcher palette (`Enter` new terminal, `T` Taskman, `A` LXA, `S` SQL Studio, `H` Htop, `Esc` close) |
+| `Super+T` | Launch `lexui_taskman` via the Unix socket (`/run/lexui.sock`) |
+| `Super+A` | Launch `lexui_lxa` |
+| `Super+W` | Quit the active full-screen app, or close the focused tile when no app is visible |
+| `Super+Q` | Close the focused tile (if the last tile closes, a fresh terminal spawns) |
+| `Super+H/L/K/J` | Focus previous/next tile (also arrow keys) |
+| `Super+1..9` | Switch the focused monitor's workspace/tab, spawning a terminal if that workspace is empty |
+| `Super+Comma` / `Super+Period` | Move monitor focus left/right (cycles Monitor 0 ↔ Monitor 1, or more heads) |
+| `Super+Shift+Comma` / `Super+Shift+Period` | Move the focused workspace/tile to the left/right monitor (swaps the two monitors' workspace assignments and follows focus) |
+| `Super+F` / `Super+V` | Reserved monocle/floating toggles (no-op currently) |
+
+Per-monitor workspaces default to Workspace `1` on `fb0`, Workspace `2` on
+`fb1`, Workspace `3` on `fb2`, Workspace `4` on `fb3`. Each monitor renders its
+own 28 px LexBar with its active workspace pill; moving the mouse across a
+monitor boundary updates cursor focus and the focused workspace. Key transitions
+log `[lexdesk] focus monitor=N workspace=W` and
+`[lexdesk] moved workspace=W to monitor=N`; startup logs
+`[lexdesk] outputs=N` and `[lexdesk] output=N workspace=W`.
+
+Terminal conveniences retained from LexUI: `Ctrl+Shift+H/J` split, `Ctrl+Shift+N/P`
+focus, `Ctrl+Shift+T` new tab, `Ctrl+Shift+Q/W` close, `Ctrl+Tab`/`Ctrl+Shift+Tab`
+switch tabs, and `Ctrl+=`/`Ctrl+-`/`Ctrl+0` font size.
+
+Launching an app prints `[lexdesk] launched <name> pid=<pid>` (or an error).
+LexUI app clients connect to the host's Unix socket and render through the same
+host SDF pipeline; `--socket`/`LEXUI_SOCKET` can point a client at an existing
+host.
+
+### DP 1.4 MST LexLink hot-attach
+
+- `kernel/lpar.lxl` defines the `LparHeadDesc` wire record (32 bytes:
+  `headIdx,width,height,pitch,hostPhysBase,flags,seq`) and the tiny
+  `CoreLocal.lpar` descriptor table; Ring 0 contains **zero GPU/modeset code**.
+- `/dev/lexlink0` (new `FD_DEV_LEXLINK` device) exposes the channel:
+  - `write(fd, desc, 32)` publishes one descriptor (requires `CAP_HW_VFIO`).
+    `flags & 1` (`LEXLINK_FLAG_ALLOC`) is a simulation-only helper that
+    allocates/zeroes a 2 MiB order-9 linear scanout block from the kernel PMM
+    and fills `hostPhysBase`; production helpers pass the real contiguous
+    host-physical BAR/UMA address with `flags=0`.
+  - `read(fd, buf, n)` returns one text line per ready descriptor:
+    `head=1 width=640 height=400 pitch=2560 phys=0x... seq=...`.
+  - `mmap(fd, len, PROT_READ|PROT_WRITE, MAP_SHARED, offset=headIdx*4096)`
+    maps `hostPhysBase` write-combined (`PTE_WC`, `PTE_MMIO`) into Ring 3.
+- `userspace/modeset_helper.c` (installed static as
+  `/usr/bin/modeset_helper`) is the in-micro-VM helper: it enumerates DRM
+  connectors/CRTCs on `/dev/dri/card0`, allocates linear `DRM_FORMAT_XRGB8888`
+  dumb buffers, commits atomic MST KMS modesets (connector `CRTC_ID`, CRTC
+  `MODE_ID`/`ACTIVE`, primary-plane `FB_ID`/`CRTC_ID`/`SRC`/`CRTC`), resolves
+  the contiguous host-physical scanout base (pagemap PFN + optional
+  `LEXLPAR_HOST_PHYS_BASE` translation), publishes both descriptors to
+  `/dev/lexlink0`, then sleeps in `poll()` at 0% CPU waiting for hotplug.
+  `modeset_helper --simulate --once` publishes two synthetic heads through the
+  kernel `LEXLINK_FLAG_ALLOC` path for host E2E testing.
+- LexDesk polls `/dev/lexlink0` every 100 ms. On a new descriptor it adds an
+  `OutputHead`, logs `[lexdesk] hot-attach output=N workspace=W`, maps the
+  linear buffer WC in `syncOutputs`, and starts compositing dirty tiles into it
+  live—without restarting the desktop or dropping open PTYs/terminals,
+  Taskman, or LXA.
+- `lexinit` optionally spawns the headless LexLPAR appliance (`lexvmm --lpar`
+  with a minimal `drm/amdgpu` Linux kernel + static `modeset_helper` initrd,
+  `QOS_BATCH_BG`, one shared vCPU, only the Radeon iGPU BDF via LexVFIO/AMD-Vi)
+  when `mst_kernel`/`mst_initrd` are configured; see the PID 1 section above.
+  AMD-Vi `IVRS IVMD` unity ranges are already parsed into `AcpiInfo.rmrr*` and
+  1:1 mapped before `GCMD_TE` by `kernel/iommu.lxl`.
+
+## Verification
+
+```bash
+# Live kernel/desktop end-to-end gate (builds the image, boots OVMF/q35/KVM,
+# drives PS/2 input, OCRs screendumps, powers off, e2fsck -fn partition 2)
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
+
+# Multi-head Phase A + DP MST LexLink hot-attach Phase B gate (dual-head fbsim
+# image + single-head image running modeset_helper --simulate --once)
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_multihead.py
+
+# Kernel build invariants: 0 LOCK, 0 XMM/YMM/ZMM, required symbols, and the
+# compiler's post-opt <12 KiB stack-depth check (failure aborts the build)
+LEXELLC=/home/chris/Work/lexell/lexell/compiler/out/lxlc \
+  bash lexell/kernel-poc/scripts/build_and_run_qemu.sh --link-only
+
+# Struct ABI assertions
+LXLC=/home/chris/Work/lexell/lexell/compiler/out/lxlc \
+  python3 lexell/kernel-poc/tests/verify_abi.py
+
+# Rasterizer tile-dirty + timing test (LXL_CHECK=1 catches leaks)
+LXL_CHECK=1 ./lexui/out/lexdesk_raster_test
+
+# PID 1 host tests + lexpkg gate
+python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
+python3 lexell/cmd/lexpkg_gate.py
+
+# Platform builds
+LXLC=/home/chris/Work/lexell/lexell/compiler/out/lxlc \
+  bash -c 'for p in plat_linux plat_headless plat_lexkernel; do
+    $LXLC -L lexui/host/$p lexui/host/main.lxl -O -o /tmp/lexui-host-$p; done'
+```
+
+`test_kvm_lexdesk.py` requires `qemu-system-x86_64` with KVM, OVMF (`/usr/share/OVMF/x64` or
+`/usr/share/edk2/x64`), `musl-gcc`, `mke2fs`, `e2fsck`, `sfdisk`, and Limine
+`BOOTX64.EFI`. If `tesseract` (and ImageMagick) are installed it OCRs
+`screendump` PPMs to assert `LEXDESK`/workspace bar, `echo HELLO` output,
+interactive `lxlc hello.lxl -o hello` → `./hello` (`hello_lexell` /
+`fib(20)=6765`), and the Taskman UI; without OCR it falls back to framebuffer
+pixel-difference and color-signature checks.
+
+## Security notes and current limitations
+
+- **Single-user kiosk session:** `lexinit`, `lexdesk`, terminals and apps run
+  under the same root session with no login manager, account separation,
+  seccomp/namespace sandbox, or display-server authentication. Any process able
+  to connect to `/run/lexui.sock` can drive the desktop IPC; `/dev/fb0` mmap and
+  input injection require `CAP_HW_VFIO` + root, but read-only `/dev/input0` and
+  the framebuffer are shared by the session. Run only trusted applications.
+- **Package trust:** `lexpkg` verifies content hashes against the bundle
+  manifest (`sha256`/`sha384`) but does not enforce signed bundles, a trust
+  root, or repository authentication; `--root`/`--bindir` are caller-controlled.
+  Only install bundles from trusted sources.
+- **App clients are full-screen workspaces:** LexUI apps such as Taskman open
+  as a full-screen workspace over the LexBar (rendered through the host SDF
+  pipeline) instead of floating, decorated windows; there is no window
+  manager or multi-window compositor yet.
+- **Static poweroff path & initrd:** `/bin/lexpoweroff` is static musl to keep
+  shutdown independent of the dynamic loader, while `lexinit.elf` and many
+  /usr/bin apps depend on the `ldd` closure captured into `initrd.tar` (and
+  dynamic libraries copied into the rootfs). Rebuilding on a host with a
+  different glibc/loader can make dynamic apps fail; static `mini_sh` is
+  included as a shell fallback.
+- **Framebuffer resolution and multi-head:** each GOP head keeps its own
+  resolution and rasterizer surface, and per-monitor workspaces are active, but
+  the tile/workspace content layout is still driven by one shared LexUI arena
+  and the 28 px LexBar chrome; true per-monitor independent tile trees and
+  runtime CRTC mode changes are not implemented in LexDesk yet.
+- **DP MST appliance artifacts:** the C helper, LexLink descriptor
+  channel, hot-attach renderer and `lexinit` launcher hook are implemented, but
+  the minimal `drm/amdgpu` Linux kernel + static `modeset_helper` initrd image
+  is an external artifact not built by `build_lexos_image.sh`. Real-hardware
+  validation on Radeon 780M/DP 1.4 MST requires supplying those images plus a
+  LexVFIO iGPU BDF; the simulator path (`modeset_helper --simulate --once`) is
+  covered by the live KVM gate.
+- **Missing configured services:** if `/etc/lexos.yaml` lists a service whose
+  binary was skipped by the image builder (e.g. `lexplex` on a minimal image),
+  `lexinit` keeps retrying it with backoff and logs
+  `service <name> missing ...`; build or install the binary to silence it.

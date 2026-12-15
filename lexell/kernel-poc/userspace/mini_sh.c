@@ -21,6 +21,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern char **environ;
+
 #define MAX_TOKENS 16
 #define MAX_CMD_LEN 512
 
@@ -286,11 +288,15 @@ static void exec_cmd_in_child(struct cmd_spec *cmd) {
     if (is_builtin(cmd->argv[0])) {
         _exit(run_builtin(cmd, STDOUT_FILENO));
     }
-    execve(cmd->argv[0], cmd->argv, envp);
+    (void)envp;
+    execve(cmd->argv[0], cmd->argv, environ);
     if (!strchr(cmd->argv[0], '/')) {
+        static const char *dirs[] = {"/mnt/usr/bin", "/mnt/bin", "/usr/bin", "/bin"};
         char bin_path[256];
-        snprintf(bin_path, sizeof(bin_path), "/bin/%s", cmd->argv[0]);
-        execve(bin_path, cmd->argv, envp);
+        for (size_t di = 0; di < sizeof(dirs) / sizeof(dirs[0]); di++) {
+            snprintf(bin_path, sizeof(bin_path), "%s/%s", dirs[di], cmd->argv[0]);
+            execve(bin_path, cmd->argv, environ);
+        }
     }
     perror("mini_sh: execve");
     _exit(127);

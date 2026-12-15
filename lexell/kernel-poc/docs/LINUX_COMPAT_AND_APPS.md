@@ -15,7 +15,7 @@ flowchart TB
         nat["Native Lexell Services (lxlc --native)<br/>(LexDB on LexRing • httpd • htop • Zero-Syscall LexRing • Channel Programs)"]
     end
 
-    lin -->|"194 Linux x86-64 syscalls<br/>(syscall / sysretq • 81–90 ns getpid)"| k
+    lin -->|"209 Linux x86-64 syscalls<br/>(syscall / sysretq • 81–90 ns getpid)"| k
     nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 syscalls under load)"| k
 
     k["LexKernel (Shared-Nothing • 0 Locks • 16 KiB Stack/Core • Acyclic < 12 KiB Verified)"]
@@ -33,7 +33,7 @@ flowchart TB
 
 ## What Linux & Lexell software already runs unmodified today?
 
-LexKernel implements **194 Linux x86-64 syscalls** (`clone3`, `timerfd_*`, `memfd_create`, SysV `shm*`, `PTE_SHARED` cross-`fork()` shared memory, `sigaltstack` + 512 B FXSAVE signal frames, `MADV_DONTNEED`, `TCP_NODELAY`/`SO_ERROR`, `capget`, `sysinfo`, `close_range`, `copy_file_range`, `256`-byte `LexFs` paths), static and dynamic (`PT_INTERP`) ELF64 loading up to `256 MiB`, `64 GiB` `PROT_NONE` virtual reservations + zero-copy `SHARE_RO` `mmap` and `2 MiB` `MAP_HUGETLB`, real per-TCB `uid`/`gid` credentials, full `/proc` virtual tree, **`64`-core SMP**, **`256` tasks & `512` sockets/core** (`32,768`/blade), **`544` FDs/process**, `256` `epoll` watches, `64 KiB` sliding-window TCP, `AF_UNIX` stream servers, and crash-safe Ring-3 `ext4`/`ext2` (`lexfsd`).
+LexKernel implements **209 Linux x86-64 syscalls** (`clone3`, multi-core `CLONE_THREAD` + `65,536`-FD `TgidFdTable`, owner-core lock-free `futex`, `ucontext_t` + AVX2 `SIGSEGV`, `1..64` `SIGRTMIN..SIGRTMAX`, `sys_membarrier`, `timerfd_*`, `memfd_create`, SysV `shm*`, `PTE_SHARED` cross-`fork()` shared memory, `MAP_NORESERVE`/`MAP_32BIT`/`MADV_DONTNEED`, `TCP_NODELAY`/`SO_ERROR`/`SHUT_WR`, `capget`, `sysinfo`, `close_range`, `copy_file_range`, `flock`/`fcntl` byte-range locks, `ext4` `xattr`, `4,096`-byte `LexFs` paths), static and dynamic (`PT_INTERP`) ELF64 loading up to `256 MiB`, `64 GiB` `PROT_NONE` virtual reservations + zero-copy `SHARE_RO` `mmap` and `2 MiB` `MAP_HUGETLB`, real per-TCB `uid`/`gid` credentials, `/proc` + `/sys/fs/cgroup` v2 virtual trees, **`64`-core SMP** with `N×N` SPSC mesh, RAM-scaled slabs up to **`4,096` tasks & `16,384` sockets/core**, **`65,536` FDs/process**, **`65,536` `epoll` watches**, `64 KiB` sliding-window TCP, `AF_UNIX` stream servers, and crash-safe 32-mount Ring-3 `ext4`/`ext2` (`lexfsd`).
 
 For all 386 Linux x86-64 ABI calls — supported/unsupported status, `-ENOSYS` behavior, number collisions, and native alternatives — see the **[LexKernel Linux x86-64 Syscall Compatibility Map](../../docs/lexkernel/syscall-compatibility.md)**.
 
@@ -41,6 +41,9 @@ Every item below is tested automatically on live QEMU/KVM on every build:
 
 | Workload | Binary Type | What It Exercises |
 |---|---|---|
+| **Unmodified Rust (`tokio` `rt-multi-thread` + `axum` + `rustls`)** | Dynamic `glibc` ELF64 | `500/500` HTTP + TLS 1.3 requests (`114` CA roots) across `5–6` CPUs, `parking_lot`, async `ext4`, `51` `LexDB` `pgwire` queries in **`2.14 s`** (**Gate 64**) |
+| **Unmodified Ruby `3.4 --yjit` & Python `3.14`** | Dynamic `glibc` (`18` `LexCAS` hardlinks) | Ruby `--yjit` (`538k+` YJIT insns, `50/50` `ext4` `flock`, `200/200` HTTP+TLS 1.3) + Python `3.14` (`asyncio` + OpenSSL 3.5 `TLSv1.3` + `sqlite3` `50/50`, `200/200`) in **`2.34–2.45 s`** (**Gate 65**) |
+| **Unmodified OpenJDK `21` LTS (HotSpot C1/C2 + G1GC)** | Unmodified `java` + `libjvm.so` (`jlink`) | `/sys/fs/cgroup/memory.max` auto-sizing, `1,000/1,000` HTTP + TLS 1.3 Virtual Threads, `240` caught JIT NPE `SIGSEGV`, `30–34` G1GC, `61` `LexDB` commits in **`7.94–10.27 s`** (**Gate 66**) |
 | **Unmodified Go 1.27 (`net/http` + JSON)** | Static `CGO_ENABLED=0` Go `1.27.4` (`10 MiB` ELF64) | `GOMAXPROCS=2`, `clone3`, shared `CLONE_FILES`, `futex` timeouts, `sigaltstack`, sparse `munmap`/`MADV_DONTNEED`, 12 parallel goroutine compute + SHA-256 `/echo` + graceful shutdown in **`0.60 s`** (**Gate 53**) |
 | **Unmodified PostgreSQL 18.7 (`initdb` + `postgres` + `psql`)** | Dynamic `glibc` (`37` shared libs + `/usr/share/postgresql`) | Non-root `uid=1000`, `initdb` catalog bootstrap on Ring-3 `ext4`, multi-process `postgres` with `PTE_SHARED` + SysV `shm*` + `AF_UNIX` + TCP `:5432`, `psql` ACID transaction (`BEGIN/CREATE/INSERT/UPDATE/COMMIT/SELECT`), `SIGTERM` checkpoint shutdown (`192,632` syscalls, `e2fsck=0`, **`4.74 s`**, **Gate 54**) |
 | **Unmodified Node.js v26.14.0 (V8 JIT + `libuv`)** | Dynamic `glibc` (`145 MiB` ELF64 + `8` shared libs) | `256 MiB` `REQ_EXECVE`, V8 `4 GiB+` `PROT_NONE` cage + RWX/W^X JIT `mprotect`, `libuv` `epoll` + async `fs.promises` worker pool, `crypto` SHA-256, `capget`/`sysinfo`/`/proc/cpuinfo`, `9×` JIT prime sieve + graceful shutdown in **`1.46 s`** (**Gate 55**) |

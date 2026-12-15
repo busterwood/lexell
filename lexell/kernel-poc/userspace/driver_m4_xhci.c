@@ -1086,7 +1086,7 @@ int main(void) {
     }
     if (xc.info.bdf != xhci_sid || xc.info.class_code != 0x0c0330U ||
         xc.info.bar0_va != 0x630000000000ULL || xc.info.dma_va != 0x620000000000ULL ||
-        xc.info.dma_iova != 0x10000000ULL || xc.info.dma_size != 65536U ||
+        xc.info.dma_iova != 0x10000000ULL || xc.info.dma_size < 65536U ||
         xc.info.has_msix != 1) {
         printf("[driver_m4_xhci] FAIL: unexpected VfioDeviceInfo (class=0x%06x dma=%u msix=%u)\n",
                xc.info.class_code, xc.info.dma_size, xc.info.has_msix);

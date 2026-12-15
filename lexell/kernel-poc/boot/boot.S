@@ -11,6 +11,7 @@
 .extern isr_vfio_irq1
 .extern isr_vfio_irq2
 .extern isr_vfio_irq3
+.extern isr_i8042
 .extern onUserFault
 
 /* CoreLocal & SavedRegs/Tcb offsets for Ring-3 exception isolation (must match trap.S & tcb.lxl) */
@@ -166,7 +167,7 @@ boot_stack_top:
 .align 64
 .global KernelBootInfo
 KernelBootInfo:
-    .skip 256
+    .skip 512
 
 .align 4096
 idt_table:
@@ -555,6 +556,15 @@ _start_bsp:
     lea rsi, [rip + isr_vfio_irq3]
     call set_idt_gate
 
+    /* i8042 PS/2 keyboard (IRQ1) + mouse (IRQ12) -> vectors 0x3a / 0x39 */
+    mov rdi, 0x39
+    lea rsi, [rip + isr_i8042]
+    call set_idt_gate
+
+    mov rdi, 0x3a
+    lea rsi, [rip + isr_i8042]
+    call set_idt_gate
+
     /* Extract Limine responses into KernelBootInfo (+0..+159) */
     lea rbx, [rip + KernelBootInfo]
 
@@ -604,6 +614,7 @@ _start_bsp:
     mov qword ptr [rbx + 80], 0
     mov qword ptr [rbx + 160], 0
     mov qword ptr [rbx + 168], 0
+    mov dword ptr [rbx + 260], 0
 
     mov rax, qword ptr [rip + limine_module_resp]
     test rax, rax
@@ -619,6 +630,21 @@ _start_bsp:
     test rax, rax
     jz .Lmod_regular
 
+    /* Check "fbsim" -> BootInfo.fbSimCount (+260) */
+    cmp byte ptr [rax + 0], 'f'
+    jne .Lmod_chk_lexfsd
+    cmp byte ptr [rax + 1], 'b'
+    jne .Lmod_chk_lexfsd
+    cmp byte ptr [rax + 2], 's'
+    jne .Lmod_chk_lexfsd
+    cmp byte ptr [rax + 3], 'i'
+    jne .Lmod_chk_lexfsd
+    cmp byte ptr [rax + 4], 'm'
+    jne .Lmod_chk_lexfsd
+    mov dword ptr [rbx + 260], 1
+    jmp .Lmod_next
+
+.Lmod_chk_lexfsd:
     /* Check "lexfsd" -> mod3 (+160/+168) */
     cmp byte ptr [rax + 0], 'l'
     jne .Lmod_chk_initrd
@@ -703,26 +729,65 @@ _start_bsp:
     jmp .Lmod_loop
 .Ldone_mods:
 
-    /* Extract Limine linear framebuffer (first available framebuffer) */
+    /* Extract up to MAX_FB_HEADS=4 Limine linear framebuffers.
+     * Legacy head-0 fields stay at +112..132; multi-head metadata lives at
+     * +256 (fbCount), +264 (FbHeadInfo[4], 32 bytes each). */
+    mov dword ptr [rbx + 256], 0
     mov rax, qword ptr [rip + limine_fb_resp]
     test rax, rax
     jz .Ldone_fb
-    cmp qword ptr [rax + 8], 0          /* framebuffer_count */
-    je .Ldone_fb
+    mov rcx, qword ptr [rax + 8]        /* framebuffer_count */
+    test rcx, rcx
+    jz .Ldone_fb
+    cmp rcx, 4
+    jbe .Lfb_count_clamped
+    mov rcx, 4
+.Lfb_count_clamped:
     mov rsi, qword ptr [rax + 16]       /* framebuffers** */
-    mov rdi, qword ptr [rsi + 0]        /* fb = framebuffers[0] */
+    xor r8d, r8d
+.Lfb_head_loop:
+    cmp r8, rcx
+    jae .Ldone_fb
+    mov rdi, qword ptr [rsi + r8 * 8]
     test rdi, rdi
     jz .Ldone_fb
-    mov rax, qword ptr [rdi + 0]        /* fb->address */
+    mov r9, r8
+    shl r9, 5                           /* head * 32 */
+    lea r10, [rbx + 264]
+    add r10, r9
+    mov rax, qword ptr [rdi + 0]        /* address / physBase */
+    mov qword ptr [r10 + 0], rax
+    mov eax, dword ptr [rdi + 8]        /* width */
+    mov dword ptr [r10 + 8], eax
+    mov eax, dword ptr [rdi + 16]       /* height */
+    mov dword ptr [r10 + 12], eax
+    mov eax, dword ptr [rdi + 24]       /* pitch */
+    mov dword ptr [r10 + 16], eax
+    mov ax, word ptr [rdi + 32]         /* bpp */
+    mov word ptr [r10 + 20], ax
+    mov al, byte ptr [rdi + 36]         /* red_mask_shift */
+    mov byte ptr [r10 + 22], al
+    mov al, byte ptr [rdi + 38]         /* green_mask_shift */
+    mov byte ptr [r10 + 23], al
+    mov al, byte ptr [rdi + 40]         /* blue_mask_shift */
+    mov byte ptr [r10 + 24], al
+    test r8, r8
+    jnz .Lfb_not_head0
+    /* Legacy head 0 fields for console and existing ABI. */
+    mov rax, qword ptr [r10 + 0]
     mov qword ptr [rbx + 112], rax
-    mov eax, dword ptr [rdi + 8]        /* fb->width */
+    mov eax, dword ptr [r10 + 8]
     mov dword ptr [rbx + 120], eax
-    mov eax, dword ptr [rdi + 16]       /* fb->height */
+    mov eax, dword ptr [r10 + 12]
     mov dword ptr [rbx + 124], eax
-    mov eax, dword ptr [rdi + 24]       /* fb->pitch */
+    mov eax, dword ptr [r10 + 16]
     mov dword ptr [rbx + 128], eax
-    mov ax, word ptr [rdi + 32]         /* fb->bpp */
+    mov ax, word ptr [r10 + 20]
     mov word ptr [rbx + 132], ax
+.Lfb_not_head0:
+    inc r8
+    mov dword ptr [rbx + 256], r8d
+    jmp .Lfb_head_loop
 .Ldone_fb:
 
     /* Extract Limine RSDP physical address into KernelBootInfo + 152 */

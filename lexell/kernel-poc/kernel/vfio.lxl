@@ -13,7 +13,7 @@ pub const SYS_LEXELL_VFIO_POLL_FAULTS: u64 = 463
 pub const VFIO_DMA_USER_BASE: u64 = 0x0000_6200_0000_0000
 pub const VFIO_BAR_USER_BASE: u64 = 0x0000_6300_0000_0000
 pub const VFIO_DMA_IOVA_BASE: u64 = 0x0000_0000_1000_0000
-pub const VFIO_DMA_PAGES: int     = 16
+pub const VFIO_DMA_PAGES: int     = 128
 pub const VFIO_MAX_BAR_MAP: u64   = 262144
 pub const MAX_VFIO_DEVS: int      = 4
 pub const VFIO_MSIX_VECTOR: byte  = 0x35
@@ -90,7 +90,8 @@ pub type CoreVfio = value record {
     pub bspApicId: u32
     pub cpuCount: byte
     pub ring0ClaimedCount: byte
-    pub pad0: [2]byte
+    pub liveUsb: bool
+    pub pad0: byte
     pub apicIds: [64]u32
     pub ring0ClaimedBdfs: [16]u16
     pub devs: [4]VfioDevSlot
@@ -131,13 +132,33 @@ fn resetSlot(slot: mut &VfioDevSlot, gen: u16) {
     slot.msixTablePhys  = 0
 }
 
+// First 16 DMA frames are mirrored in VfioDevSlot for the historical ABI;
+// every frame is authoritative in the SLPT so larger arenas need no CoreLocal
+// layout change.
+fn slotDmaFrame(
+    vf: &CoreVfio,
+    iom: &iommu.CoreIommu,
+    pm: arch.PhysMapper,
+    s: int,
+    p: int
+): u64 {
+    let root = vf.devs[s].slptRootPhys
+    if root != 0 {
+        let f = iom.lookupSlptPage(pm, root, vf.devs[s].dmaIovaBase + u64(p) * pmm.PAGE_SIZE)
+        if f != 0 { return f }
+    }
+    if p < 16 { return vf.devs[s].dmaFramePhys[p] }
+    return 0
+}
+
 pub fn (vf: mut &CoreVfio) initEmpty() {
     vf.ring0ClaimedMask  = 0
     vf.flrCount          = 0
     vf.bspApicId         = 0
     vf.cpuCount          = 1
     vf.ring0ClaimedCount = 0
-    vf.pad0              = [0; 2]
+    vf.liveUsb           = false
+    vf.pad0              = 0
     for i in 0..64 {
         vf.apicIds[i] = 0
     }
@@ -353,6 +374,7 @@ pub fn (vf: mut &CoreVfio) claimDevice(
     }
     let classRev  = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x08)
     let classCode = classRev >> 8
+    if vf.liveUsb && (classCode >> 16) == 0x01 { return -1 } // PCI mass storage
     if (classCode >> 16) == 0x06 {
         return -1 // -EPERM (refuse PCI bridges)
     }
@@ -422,16 +444,23 @@ pub fn (vf: mut &CoreVfio) claimDevice(
             ok = false
             break
         }
-        vf.devs[slotIdx].dmaFramePhys[p] = fPhys
         match vm.mapUserPage(pool, pm, userCr3, dmaUserVa + u64(p) * pmm.PAGE_SIZE, fPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
             Ok(_)  {}
-            Err(_) { ok = false; break }
+            Err(_) {
+                pool.freeFrame(pm, fPhys)
+                ok = false
+                break
+            }
         }
-        mappedDma += 1
         if !iom.mapSlptPage(pool, pm, slptRootPhys, dmaIova + u64(p) * pmm.PAGE_SIZE, fPhys, true) {
+            let _ = vm.unmapUserPage(pool, pm, userCr3, dmaUserVa + u64(p) * pmm.PAGE_SIZE)
             ok = false
             break
         }
+        if p < 16 {
+            vf.devs[slotIdx].dmaFramePhys[p] = fPhys
+        }
+        mappedDma += 1
     }
     var barMapped = false
     if ok {
@@ -473,10 +502,12 @@ pub fn (vf: mut &CoreVfio) claimDevice(
         for p in 0..VFIO_DMA_PAGES {
             if p < mappedDma {
                 let _ = vm.unmapUserPage(pool, pm, userCr3, dmaUserVa + u64(p) * pmm.PAGE_SIZE)
-            } else if vf.devs[slotIdx].dmaFramePhys[p] != 0 {
+            } else if p < 16 && vf.devs[slotIdx].dmaFramePhys[p] != 0 {
                 pool.freeFrame(pm, vf.devs[slotIdx].dmaFramePhys[p])
             }
-            vf.devs[slotIdx].dmaFramePhys[p] = 0
+            if p < 16 {
+                vf.devs[slotIdx].dmaFramePhys[p] = 0
+            }
         }
         iom.freeSlptTables(pool, pm, slptRootPhys)
         if arch.readCr3() == userCr3 {
@@ -604,14 +635,15 @@ pub fn (vf: mut &CoreVfio) claimDeviceRemote(
     let bar0UserVa = VFIO_BAR_USER_BASE + u64(slotIdx) * 0x0010_0000
     let dmaUserVa  = VFIO_DMA_USER_BASE + u64(slotIdx) * 0x0010_0000
     let dmaIova    = VFIO_DMA_IOVA_BASE
-    let physArr = pm.sliceMut[u64](dmaPhysListPage, 16)
+    let physArr = pm.sliceMut[u64](dmaPhysListPage, VFIO_DMA_PAGES)
     var ok = true
     for p in 0..VFIO_DMA_PAGES {
-        vf.devs[slotIdx].dmaFramePhys[p] = 0
+        if p < 16 { vf.devs[slotIdx].dmaFramePhys[p] = 0 }
         if physArr[p] == 0 { ok = false; break }
         if !iom.mapSlptPage(pool, pm, slptRootPhys, dmaIova + u64(p) * pmm.PAGE_SIZE, physArr[p], true) {
             ok = false; break
         }
+        if p < 16 { vf.devs[slotIdx].dmaFramePhys[p] = physArr[p] }
     }
     let domainId = u16(2 + slotIdx)
     let dmaEnd = dmaIova + u64(VFIO_DMA_PAGES) * pmm.PAGE_SIZE
@@ -699,8 +731,8 @@ pub fn (vf: mut &CoreVfio) recordLocalShadowClaim(
     vf.devs[slotIdx].dmaIovaBase    = VFIO_DMA_IOVA_BASE
     vf.devs[slotIdx].dmaPages       = u16(VFIO_DMA_PAGES)
     vf.devs[slotIdx].slptRootPhys   = 0
-    let physArr = pm.sliceMut[u64](dmaPhysListPage, 16)
-    for p in 0..VFIO_DMA_PAGES {
+    let physArr = pm.sliceMut[u64](dmaPhysListPage, VFIO_DMA_PAGES)
+    for p in 0..16 {
         vf.devs[slotIdx].dmaFramePhys[p] = physArr[p]
     }
 }
@@ -716,14 +748,12 @@ pub fn (vf: mut &CoreVfio) releaseLocalShadowSlot(
             off += pmm.PAGE_SIZE
         }
         for p in 0..int(vf.devs[slotIdx].dmaPages) {
-            if vf.devs[slotIdx].dmaFramePhys[p] != 0 {
-                let _ = vm.unmapUserPage(pool, pm, userCr3, vf.devs[slotIdx].dmaUserVa + u64(p) * pmm.PAGE_SIZE)
-                vf.devs[slotIdx].dmaFramePhys[p] = 0
-            }
+            let _ = vm.unmapUserPage(pool, pm, userCr3, vf.devs[slotIdx].dmaUserVa + u64(p) * pmm.PAGE_SIZE)
+            if p < 16 { vf.devs[slotIdx].dmaFramePhys[p] = 0 }
         }
         if arch.readCr3() == userCr3 { arch.writeCr3(userCr3) }
     } else {
-        for p in 0..int(vf.devs[slotIdx].dmaPages) {
+        for p in 0..16 {
             if vf.devs[slotIdx].dmaFramePhys[p] != 0 {
                 pool.freeFrame(pm, vf.devs[slotIdx].dmaFramePhys[p])
                 vf.devs[slotIdx].dmaFramePhys[p] = 0
@@ -968,19 +998,20 @@ fn releaseSlot(
             off += pmm.PAGE_SIZE
         }
         for p in 0..int(vf.devs[s].dmaPages) {
-            if vf.devs[s].dmaFramePhys[p] != 0 {
+            if slotDmaFrame(vf, iom, pm, s, p) != 0 {
                 let _ = vm.unmapUserPage(pool, pm, userCr3, vf.devs[s].dmaUserVa + u64(p) * pmm.PAGE_SIZE)
-                vf.devs[s].dmaFramePhys[p] = 0
+                if p < 16 { vf.devs[s].dmaFramePhys[p] = 0 }
             }
         }
         if arch.readCr3() == userCr3 {
             arch.writeCr3(userCr3)
         }
-    } else {
+    } else if !vf.devs[s].remoteOwned {
         for p in 0..int(vf.devs[s].dmaPages) {
-            if vf.devs[s].dmaFramePhys[p] != 0 {
-                pool.freeFrame(pm, vf.devs[s].dmaFramePhys[p])
-                vf.devs[s].dmaFramePhys[p] = 0
+            let f = slotDmaFrame(vf, iom, pm, s, p)
+            if f != 0 {
+                pool.freeFrame(pm, f)
+                if p < 16 { vf.devs[s].dmaFramePhys[p] = 0 }
             }
         }
     }
@@ -1048,23 +1079,33 @@ pub fn revokeDmaFrameIfOwned(
         if vf.devs[s].inUse && vf.devs[s].ownerTcbIdx == tcbIdx && vf.devs[s].slptRootPhys != 0 {
             let n = int(vf.devs[s].dmaPages)
             for p in 0..n {
-                if vf.devs[s].dmaFramePhys[p] == framePhys {
+                if slotDmaFrame(vf, iom, pm, s, p) == framePhys {
                     let iova = vf.devs[s].dmaIovaBase + u64(p) * pmm.PAGE_SIZE
                     let _    = iom.unmapSlptPage(pm, vf.devs[s].slptRootPhys, iova)
-                    vf.devs[s].dmaFramePhys[p] = 0
+                    if p < 16 { vf.devs[s].dmaFramePhys[p] = 0 }
                 }
             }
         }
     }
 }
 
-pub fn resolveDmaPagePhys(vf: &CoreVfio, tcbIdx: byte, offset: u32, userVaOut: mut &u64): u64 {
+pub fn resolveDmaPagePhys(
+    vf: &CoreVfio,
+    iom: &iommu.CoreIommu,
+    pm: arch.PhysMapper,
+    tcbIdx: byte,
+    offset: u32,
+    userVaOut: mut &u64
+): u64 {
     let pageIdx = int(offset >> 12)
     for s in 0..MAX_VFIO_DEVS {
         if vf.devs[s].inUse && vf.devs[s].ownerTcbIdx == tcbIdx {
-            if pageIdx >= 0 && pageIdx < int(vf.devs[s].dmaPages) && vf.devs[s].dmaFramePhys[pageIdx] != 0 {
-                userVaOut = vf.devs[s].dmaUserVa + u64(offset)
-                return vf.devs[s].dmaFramePhys[pageIdx]
+            if pageIdx >= 0 && pageIdx < int(vf.devs[s].dmaPages) {
+                let f = slotDmaFrame(vf, iom, pm, s, pageIdx)
+                if f != 0 {
+                    userVaOut = vf.devs[s].dmaUserVa + u64(offset)
+                    return f
+                }
             }
         }
     }
@@ -1073,6 +1114,7 @@ pub fn resolveDmaPagePhys(vf: &CoreVfio, tcbIdx: byte, offset: u32, userVaOut: m
 
 pub fn restoreDmaUserRwIfOwned(
     vf: &CoreVfio,
+    iom: &iommu.CoreIommu,
     pm: arch.PhysMapper,
     cr3: u64,
     tcbIdx: byte,
@@ -1085,7 +1127,8 @@ pub fn restoreDmaUserRwIfOwned(
     let pageIdx = int(offset >> 12)
     for s in 0..MAX_VFIO_DEVS {
         if vf.devs[s].inUse && vf.devs[s].ownerTcbIdx == tcbIdx {
-            if pageIdx >= 0 && pageIdx < int(vf.devs[s].dmaPages) && vf.devs[s].dmaFramePhys[pageIdx] == phys {
+            if pageIdx >= 0 && pageIdx < int(vf.devs[s].dmaPages) &&
+               slotDmaFrame(vf, iom, pm, s, pageIdx) == phys {
                 let va = vf.devs[s].dmaUserVa + u64(offset)
                 let _  = vm.setUserPageFlags(pm, cr3, va, phys, vm.PTE_WRITABLE | vm.PTE_NX)
                 if arch.readCr3() == cr3 {
@@ -1208,9 +1251,10 @@ pub fn (vf: &CoreVfio) formatProcPciRange(
                 var hasFlr        = false
                 findPciCaps(ac, hhdmBase, byte(bus), byte(slot), byte(func), mut &pcieOff, mut &msixOff, mut &hasFlr)
 
+                let vfSlot = findVfioSlotByBdf(vf, byte(bus), byte(slot), byte(func))
                 let ownerStr: &str = if vf.isRing0ClaimedBdf(byte(bus), byte(slot), byte(func)) {
                     "ring0"
-                } else if findVfioSlotByBdf(vf, byte(bus), byte(slot), byte(func)) >= 0 {
+                } else if vfSlot >= 0 {
                     "vfio"
                 } else {
                     "free"
@@ -1234,8 +1278,21 @@ pub fn (vf: &CoreVfio) formatProcPciRange(
                 lp = appendHexVar(mut &line, lp, bar0)
                 lp = appendStr(mut &line, lp, if msixOff != 0 { " msix=1" } else { " msix=0" })
                 lp = appendStr(mut &line, lp, if hasFlr { " flr=1" } else { " flr=0" })
+                let pciCmdSts = acpi.pciCfgRead32(ac, hhdmBase, byte(bus), byte(slot), byte(func), 0x04)
+                lp = appendStr(mut &line, lp, " cmd=0x")
+                lp = appendHexFixed(mut &line, lp, u64(pciCmdSts & 0xffff), 4)
+                lp = appendStr(mut &line, lp, " sts=0x")
+                lp = appendHexFixed(mut &line, lp, u64((pciCmdSts >> 16) & 0xffff), 4)
                 lp = appendStr(mut &line, lp, " owner=")
                 lp = appendStr(mut &line, lp, ownerStr)
+                if vfSlot >= 0 {
+                    lp = appendStr(mut &line, lp, " dma0=")
+                    lp = appendHexVar(mut &line, lp, vf.devs[vfSlot].dmaFramePhys[0])
+                    lp = appendStr(mut &line, lp, " dma2=")
+                    lp = appendHexVar(mut &line, lp, vf.devs[vfSlot].dmaFramePhys[2])
+                    lp = appendStr(mut &line, lp, " slpt=")
+                    lp = appendHexVar(mut &line, lp, vf.devs[vfSlot].slptRootPhys)
+                }
                 if lp < len(line) {
                     line[lp] = byte('\n')
                     lp += 1
