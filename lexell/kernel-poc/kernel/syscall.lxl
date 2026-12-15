@@ -24,6 +24,8 @@ import "./memfd"
 import "./blk3"
 import "./blk3_ops"
 import "./input"
+import "./fb"
+import "./lpar"
 
 // Linux x86_64 Syscall ABI numbers
 const SYS_READ: u64            = 0
@@ -1485,7 +1487,7 @@ fn handleMmap(
         let rawFd = a5 & 0xffff_ffff
         if rawFd >= u64(tcb.MAX_FDS) { core.tcbs()[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
         fe = core.getFd(pm, idx, int(rawFd))
-        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_DEV_FB0 && fe.kind != tcb.FD_MEMFD && fe.kind != tcb.FD_INPUT_DEV {
+        if fe.kind != tcb.FD_VFS_FILE && fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_DEV_FB0 && fe.kind != tcb.FD_MEMFD && fe.kind != tcb.FD_INPUT_DEV && fe.kind != tcb.FD_DEV_LEXLINK {
             core.tcbs()[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx)
         }
         if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
@@ -1546,9 +1548,13 @@ fn handleMmap(
 
     if !isAnon && fe.kind == tcb.FD_DEV_FB0 {
         if (core.tcbs()[idx].caps & tcb.CAP_HW_VFIO) == 0 { core.tcbs()[idx].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
-        if !core.fb.ready { core.tcbs()[idx].regs.rax = ~u64(18); proc.resumeActiveSlot(core, idx) }
-        let fbSize = u64(core.fb.pitch) * u64(core.fb.height)
-        let fbPhys = if core.fb.addr >= core.hhdmBase { core.fb.addr - core.hhdmBase } else { core.fb.addr }
+        let hIdx = int(fe.targetIdx)
+        if hIdx < 0 || hIdx >= fb.MAX_FB_HEADS || hIdx >= int(core.fbCount) || !core.fbHeads[hIdx].ready {
+            core.tcbs()[idx].regs.rax = ~u64(18); proc.resumeActiveSlot(core, idx)
+        }
+        let h = core.fbHeads[hIdx]
+        let fbSize = u64(h.pitch) * u64(h.height)
+        let fbPhys = if h.addr >= core.hhdmBase { h.addr - core.hhdmBase } else { h.addr }
         if a6 >= fbSize || (fbPhys & 0xfff) != 0 { core.tcbs()[idx].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
         let availAligned = ((fbSize - a6) + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
         let reqAligned   = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
@@ -1572,12 +1578,54 @@ fn handleMmap(
         match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, fbBaseVa, fbPhys + a6, mapLen, true) {
             Ok(_)  {
                 if isFixed { proc.flushLocalCr3(core, cr3) }
-                // A display server now owns /dev/fb0: stop kernel text-console
-                // mirroring from scribbling over composited pixels.
-                core.fb.consoleOwned = 1
+                // A display server now owns this GOP head: stop kernel text-console
+                // mirroring on head 0 from scribbling over composited pixels.
+                core.fbHeads[hIdx].consoleOwned = true
+                if hIdx == 0 { core.fb.consoleOwned = 1 }
                 core.tcbs()[idx].regs.rax = fbBaseVa
             }
             Err(e) { if !isFixed { core.tcbs()[idx].mmapNext = fbBaseVa }; core.tcbs()[idx].regs.rax = u64(0) -% u64(-e) }
+        }
+        core.inCommitSection = 0
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    if !isAnon && fe.kind == tcb.FD_DEV_LEXLINK {
+        if (core.tcbs()[idx].caps & tcb.CAP_HW_VFIO) == 0 { core.tcbs()[idx].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
+        if (a6 & 0xfff) != 0 { core.tcbs()[idx].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+        let slot = int(a6 >> 12)
+        if !core.lpar.headReady(slot) { core.tcbs()[idx].regs.rax = ~u64(18); proc.resumeActiveSlot(core, idx) }
+        let d = core.lpar.descs[slot]
+        let scanSize = u64(d.pitch) * u64(d.height)
+        let scanPhys = d.hostPhysBase
+        if (scanPhys & 0xfff) != 0 || a2 > scanSize + 4095 {
+            core.tcbs()[idx].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+        }
+        let availAligned = (scanSize + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let reqAligned = (a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let mapLen = if reqAligned < availAligned { reqAligned } else { availAligned }
+        var mapBaseVa: u64 = 0
+        if isFixed {
+            if (a1 & 0xfff) != 0 || a1 >= 0x0000_7fff_0000_0000 || mapLen > (0x0000_7fff_0000_0000 - a1) {
+                core.tcbs()[idx].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            mapBaseVa = a1
+        } else {
+            mapBaseVa = core.tcbs()[idx].mmapNext
+            if mapBaseVa == 0 { mapBaseVa = uaccess.USER_MMAP_BASE }
+            if mapBaseVa >= 0x0000_7fff_0000_0000 || mapLen >= (0x0000_7fff_0000_0000 - mapBaseVa) {
+                core.tcbs()[idx].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx)
+            }
+            core.tcbs()[idx].mmapNext = mapBaseVa + mapLen
+        }
+        core.inCommitSection = 1
+        let cr3 = core.tcbs()[idx].regs.cr3
+        match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, mapBaseVa, scanPhys, mapLen, true) {
+            Ok(_) {
+                if isFixed { proc.flushLocalCr3(core, cr3) }
+                core.tcbs()[idx].regs.rax = mapBaseVa
+            }
+            Err(e) { if !isFixed { core.tcbs()[idx].mmapNext = mapBaseVa }; core.tcbs()[idx].regs.rax = u64(0) -% u64(-e) }
         }
         core.inCommitSection = 0
         proc.resumeActiveSlot(core, idx)

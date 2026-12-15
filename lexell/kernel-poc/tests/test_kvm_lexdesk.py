@@ -358,7 +358,7 @@ def wait_screen_ocr(mon: HmpMonitor, tmpdir: Path, tag: str, predicate,
     )
 
 
-def build_image(tmpdir: Path) -> Path:
+def build_image(tmpdir: Path, fbsim: bool = False) -> Path:
     img = tmpdir / "lexos.img"
     kbuild = tmpdir / "kbuild"
     env = os.environ.copy()
@@ -366,12 +366,15 @@ def build_image(tmpdir: Path) -> Path:
     env["LXL_LIB"] = str(LXL_LIB)
     env["BUILD_DIR"] = str(kbuild)
     log = tmpdir / "image_build.log"
+    args = [
+        "bash", str(KERNEL_POC / "scripts" / "build_lexos_image.sh"),
+        "--size", "512M", "--mode", "desktop", "--resolution", "1280x800x32",
+        "--out", str(img),
+    ]
+    if fbsim:
+        args.append("--fbsim")
     res = subprocess.run(
-        [
-            "bash", str(KERNEL_POC / "scripts" / "build_lexos_image.sh"),
-            "--size", "512M", "--mode", "desktop", "--resolution", "1280x800x32",
-            "--out", str(img),
-        ],
+        args,
         cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL,
         capture_output=True, text=True, timeout=300, check=False,
     )

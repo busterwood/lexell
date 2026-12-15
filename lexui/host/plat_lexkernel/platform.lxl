@@ -4,6 +4,7 @@
 // Vulkan, X11 or Wayland dependencies.
 
 import "ffi"
+import "io"
 import "os"
 import "strings"
 import "../plat_types"
@@ -75,6 +76,7 @@ const F_SETFL: i32 = 4
 const TIOCSWINSZ: u64 = 0x5414
 const WNOHANG: i32 = 1
 const FBIOGET_VSCREENINFO: u64 = 0x4600
+const FBIOGET_FSCREENINFO: u64 = 0x4602
 
 const TAG_WAKE = 1
 const TAG_LISTEN = 2
@@ -114,6 +116,20 @@ type LexShm = record {
     mapped: bool
 }
 
+pub type OutputHead = record {
+    pub idx: int
+    pub fd: i32
+    pub w: int
+    pub h: int
+    pub pitch: int
+    pub x0: int
+    pub path: str
+    pub mmapOff: int
+    pub fromLink: bool
+    pub seq: int
+    pub ready: bool
+}
+
 pub type PlatHost = record {
     epfd: i32
     wakeFd: i32
@@ -126,6 +142,9 @@ pub type PlatHost = record {
     fbW: int
     fbH: int
     fbPitch: int
+    heads: []OutputHead
+    focusHead: int
+    totalW: int
     windows: []LexWindow
     ptys: []LexPty
     clients: []LexClient
@@ -191,19 +210,40 @@ fn bindUnixListener(path: &str): Result[i32, str] {
     return Ok(fd)
 }
 
-fn fbMetrics(): []int {
-    let fd = openPath(&"/dev/fb0", O_RDWR, 0)
-    if fd < 0 { return [1280, 800, 1280 * 4, -1] }
-    var viBuf: []byte = array(160, 0)
-    if ioctlWinsize(fd, int(FBIOGET_VSCREENINFO), mut &viBuf) != 0 {
-        let _k6 = cClose(fd)
-        return [1280, 800, 1280 * 4, -1]
+fn probeHeads(): []OutputHead {
+    var out: []OutputHead = []
+    for idx in 0..4 {
+        let path = "/dev/fb" + idx.toStr()
+        let fd = openPath(&path, O_RDWR, 0)
+        if fd < 0 { continue }
+        var viBuf: []byte = array(160, 0)
+        if ioctlWinsize(fd, int(FBIOGET_VSCREENINFO), mut &viBuf) != 0 {
+            let _k6 = cClose(fd)
+            continue
+        }
+        let w = int(viBuf[0]) | (int(viBuf[1]) << 8) | (int(viBuf[2]) << 16) | (int(viBuf[3]) << 24)
+        let h = int(viBuf[4]) | (int(viBuf[5]) << 8) | (int(viBuf[6]) << 16) | (int(viBuf[7]) << 24)
+        if w <= 0 || h <= 0 {
+            let _k6 = cClose(fd)
+            continue
+        }
+        var pitch = w * 4
+        var fiBuf: []byte = array(80, 0)
+        if ioctlWinsize(fd, int(FBIOGET_FSCREENINFO), mut &fiBuf) == 0 {
+            let pl = int(fiBuf[48]) | (int(fiBuf[49]) << 8) | (int(fiBuf[50]) << 16) | (int(fiBuf[51]) << 24)
+            if pl >= w * 3 { pitch = pl }
+        }
+        append(mut &out, OutputHead{
+            idx: idx, fd: fd, w: w, h: h, pitch: pitch, x0: 0,
+            path: path, mmapOff: 0, fromLink: false, seq: 0, ready: true
+        })
     }
-    let w = int(viBuf[0]) | (int(viBuf[1]) << 8) | (int(viBuf[2]) << 16) | (int(viBuf[3]) << 24)
-    let h = int(viBuf[4]) | (int(viBuf[5]) << 8) | (int(viBuf[6]) << 16) | (int(viBuf[7]) << 24)
-    let ww = if w > 0 { w } else { 1280 }
-    let hh = if h > 0 { h } else { 800 }
-    return [ww, hh, ww * 4, int(fd)]
+    var x = 0
+    for i in 0..len(out) {
+        out[i].x0 = x
+        x += out[i].w
+    }
+    return out
 }
 
 pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
@@ -212,11 +252,13 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
     let wakeFd = eventfd(0, 0x800 | 0x80000)
     if wakeFd < 0 { let _c = cClose(epfd); return Err("eventfd failed") }
     let inputFd = openPath(&"/dev/input0", O_RDONLY | O_NONBLOCK, 0)
-    let fbi = fbMetrics()
-    let fbW = fbi[0]
-    let fbH = fbi[1]
-    let fbPitch = fbi[2]
-    let fbFd = i32(fbi[3])
+    let heads = probeHeads()
+    var totalW = 0
+    for hi in 0..len(heads) { totalW += heads[hi].w }
+    let fbW = if len(heads) > 0 { heads[0].w } else { 1280 }
+    let fbH = if len(heads) > 0 { heads[0].h } else { 800 }
+    let fbPitch = if len(heads) > 0 { heads[0].pitch } else { fbW * 4 }
+    let fbFd = if len(heads) > 0 { heads[0].fd } else { i32(-1) }
 
     var listenFd: i32 = -1
     match bindUnixListener(&cfg.socketPath) {
@@ -260,6 +302,7 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
         listenFd: listenFd, ctrlFd: ctrlFd,
         socketPath: cfg.socketPath.clone(), controlSocket: cfg.controlSocket.clone(),
         fbW: fbW, fbH: fbH, fbPitch: fbPitchVal,
+        heads: heads, focusHead: 0, totalW: if totalW > 0 { totalW } else { fbW },
         windows: wins, ptys: [], clients: [], shms: [],
         mouseX: fbW / 2, mouseY: fbH / 2, mouseButtons: 0, mods: 0,
         cursorShape: plat_types.CursorShape.Default,
@@ -309,7 +352,14 @@ pub fn plat_shutdown(host: mut &PlatHost) {
         host.ctrlFd = -1
     }
     if host.inputFd >= 0 { let _c = cClose(host.inputFd); host.inputFd = -1 }
-    if host.fbFd >= 0 { let _c = cClose(host.fbFd); host.fbFd = -1 }
+    for hi in 0..len(host.heads) {
+        if host.heads[hi].fd >= 0 {
+            let _c = cClose(host.heads[hi].fd)
+            host.heads[hi].fd = -1
+        }
+    }
+    if len(host.heads) == 0 && host.fbFd >= 0 { let _c = cClose(host.fbFd) }
+    host.fbFd = -1
     if host.wakeFd >= 0 { let _c = cClose(host.wakeFd); host.wakeFd = -1 }
     let _k17 = cClose(host.epfd)
 }
@@ -364,6 +414,131 @@ pub fn plat_window_metrics(host: &PlatHost, winId: plat_types.WindowId): plat_ty
         widthPt: host.fbW, heightPt: host.fbH, scaleQ16: u32(65536),
         darkMode: true, themeId: 0
     }
+}
+
+pub fn plat_output_count(host: &PlatHost): int {
+    if len(host.heads) > 0 { return len(host.heads) }
+    return 1
+}
+
+pub fn plat_output_focus(host: &PlatHost): int {
+    return host.focusHead
+}
+
+pub fn plat_output_set_focus(host: mut &PlatHost, idx: int) {
+    if idx >= 0 && idx < plat_output_count(host) {
+        host.focusHead = idx
+    }
+}
+
+pub fn plat_output_geometry(host: &PlatHost, idx: int): []int {
+    if idx >= 0 && idx < len(host.heads) {
+        let h = &host.heads[idx]
+        return [h.idx, h.x0, h.w, h.h, h.pitch]
+    }
+    return [0, 0, host.fbW, host.fbH, host.fbPitch]
+}
+
+pub fn plat_output_buffer_path(host: &PlatHost, idx: int): str {
+    if idx >= 0 && idx < len(host.heads) { return host.heads[idx].path.clone() }
+    return "/dev/fb0"
+}
+
+pub fn plat_output_mmap_offset(host: &PlatHost, idx: int): int {
+    if idx >= 0 && idx < len(host.heads) { return host.heads[idx].mmapOff }
+    return 0
+}
+
+
+pub fn plat_poll_output_links(host: mut &PlatHost): bool {
+    match io.read("/dev/lexlink0") {
+        Err(_) { return false }
+        Ok(text) {
+            var added = false
+            let lines = io.splitLines(&text)
+            for li in 0..len(lines) {
+                let line = &lines[li]
+                if len(strings.trim(line)) == 0 { continue }
+                var hIdx = -1
+                var w = 0
+                var h = 0
+                var pitch = 0
+                var seq = 0
+                for tok in strings.fields(line) {
+                    if strings.startsWith(&tok, "head=") {
+                        hIdx = strings.parseIntOpt(&strings.substr(&tok, 5, len(&tok))).unwrapOr(-1)
+                    } else if strings.startsWith(&tok, "width=") {
+                        w = strings.parseIntOpt(&strings.substr(&tok, 6, len(&tok))).unwrapOr(0)
+                    } else if strings.startsWith(&tok, "height=") {
+                        h = strings.parseIntOpt(&strings.substr(&tok, 7, len(&tok))).unwrapOr(0)
+                    } else if strings.startsWith(&tok, "pitch=") {
+                        pitch = strings.parseIntOpt(&strings.substr(&tok, 6, len(&tok))).unwrapOr(0)
+                    } else if strings.startsWith(&tok, "seq=") {
+                        seq = strings.parseIntOpt(&strings.substr(&tok, 4, len(&tok))).unwrapOr(0)
+                    }
+                }
+                if hIdx < 0 || w <= 0 || h <= 0 || pitch < w * 4 { continue }
+                var exists = false
+                for ei in 0..len(host.heads) {
+                    if host.heads[ei].fromLink && host.heads[ei].idx == hIdx {
+                        host.heads[ei].seq = seq
+                        exists = true
+                        break
+                    }
+                }
+                if exists { continue }
+                append(mut &host.heads, OutputHead{
+                    idx: hIdx, fd: i32(-1), w: w, h: h, pitch: pitch, x0: host.totalW,
+                    path: "/dev/lexlink0", mmapOff: hIdx * 4096,
+                    fromLink: true, seq: seq, ready: true
+                })
+                host.totalW += w
+                added = true
+            }
+            return added
+        }
+    }
+}
+
+pub fn plat_output_metrics(host: &PlatHost, idx: int): plat_types.SurfaceMetrics {
+    if idx >= 0 && idx < len(host.heads) {
+        let h = &host.heads[idx]
+        return plat_types.SurfaceMetrics{
+            winId: u32(0), widthPx: h.w, heightPx: h.h,
+            widthPt: h.w, heightPt: h.h, scaleQ16: u32(65536),
+            darkMode: true, themeId: 0
+        }
+    }
+    return plat_types.SurfaceMetrics{
+        winId: u32(0), widthPx: host.fbW, heightPx: host.fbH,
+        widthPt: host.fbW, heightPt: host.fbH, scaleQ16: u32(65536),
+        darkMode: true, themeId: 0
+    }
+}
+
+fn outputAtX(host: &PlatHost, gx: int): int {
+    for i in 0..len(host.heads) {
+        let h = &host.heads[i]
+        if gx >= h.x0 && gx < h.x0 + h.w { return i }
+    }
+    return 0
+}
+
+fn clampMouse(host: mut &PlatHost) {
+    if len(host.heads) == 0 {
+        if host.mouseX < 0 { host.mouseX = 0 }
+        if host.mouseY < 0 { host.mouseY = 0 }
+        if host.mouseX >= host.fbW { host.mouseX = host.fbW - 1 }
+        if host.mouseY >= host.fbH { host.mouseY = host.fbH - 1 }
+        return
+    }
+    if host.mouseX < 0 { host.mouseX = 0 }
+    if host.mouseX >= host.totalW { host.mouseX = host.totalW - 1 }
+    let hi = outputAtX(host, host.mouseX)
+    host.focusHead = hi
+    let hh = host.heads[hi].h
+    if host.mouseY < 0 { host.mouseY = 0 }
+    if host.mouseY >= hh { host.mouseY = hh - 1 }
 }
 
 pub fn plat_cell_metrics_hint(host: &PlatHost): []int { return [] }
@@ -450,9 +625,15 @@ fn evdevKey(code: int): int {
 }
 
 fn emitPointerMove(host: &PlatHost, out: mut &[]plat_types.PlatformEvent) {
+    var lx = host.mouseX
+    var ly = host.mouseY
+    if len(host.heads) > 0 && host.focusHead >= 0 && host.focusHead < len(host.heads) {
+        lx = host.mouseX - host.heads[host.focusHead].x0
+        if lx < 0 { lx = 0 }
+    }
     append(out, plat_types.PlatformEvent{
         kind: plat_types.PlatformEventKind.PointerMove, id: u32(0),
-        a: i32(host.mouseX), b: i32(host.mouseY), c: u32(host.mods)
+        a: i32(lx), b: i32(ly), c: u32(host.mods)
     })
 }
 
@@ -549,10 +730,7 @@ fn drainInputEvents(host: mut &PlatHost, out: mut &[]plat_types.PlatformEvent, t
         } else if kind == 3 {
             host.mouseX += x
             host.mouseY += y
-            if host.mouseX < 0 { host.mouseX = 0 }
-            if host.mouseY < 0 { host.mouseY = 0 }
-            if host.mouseX >= host.fbW { host.mouseX = host.fbW - 1 }
-            if host.mouseY >= host.fbH { host.mouseY = host.fbH - 1 }
+            clampMouse(host)
             if x != 0 || y != 0 { emitPointerMove(host, out) }
         } else if kind == 5 {
             let oldB = host.mouseButtons

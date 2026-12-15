@@ -33,6 +33,7 @@ set -euo pipefail
 #   --initrd PATH          extra tar entries merged into the generated initrd.tar
 #   --rootfs-dir DIR       overlay a rootfs directory onto the generated ext4 tree
 #   --lexcfg-conffile PATH content for the LEXCFG FAT partition config files
+#   --fbsim                add a test-only fbsim module (simulated 2nd GOP head)
 #   --check                validate an existing --out image and exit
 #   -h, --help             show this help
 #
@@ -67,6 +68,7 @@ INITRD="${INITRD:-}"
 ROOTFS_EXTRA=""
 LEXCFG_CONFFILE=""
 CHECK_ONLY=0
+FBSIM=0
 SKIPPED=()
 
 usage() { sed -n '4,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
@@ -99,6 +101,7 @@ while [ $# -gt 0 ]; do
         --rootfs-dir=*) ROOTFS_EXTRA="${1#*=}"; shift ;;
         --lexcfg-conffile) [ $# -ge 2 ] || die "--lexcfg-conffile needs a value"; LEXCFG_CONFFILE="$2"; shift 2 ;;
         --lexcfg-conffile=*) LEXCFG_CONFFILE="${1#*=}"; shift ;;
+        --fbsim) FBSIM=1; shift ;;
         --check) CHECK_ONLY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
@@ -237,6 +240,9 @@ mkdir -p \
 
 # ---- ESP: Limine + kernel/lexinit/lexfsd modules ---------------------------
 cp "${LIMINE_EFI}" "${ESP_ROOT}/EFI/BOOT/BOOTX64.EFI"
+if [ "${FBSIM}" -eq 1 ]; then
+    printf 'LexOS fbsim test hook\0' > "${ESP_ROOT}/boot/fbsim.bin"
+fi
 
 if [ -n "${KERNEL_ELF}" ]; then
     cp "${KERNEL_ELF}" "${ESP_ROOT}/boot/kernel.elf"
@@ -421,6 +427,32 @@ if [ -f "${KERNEL_POC}/userspace/mini_sh.c" ] && command -v "${MUSL_GCC}" >/dev/
     fi
 else
     skip_item "mini_sh" "mini_sh.c or musl-gcc missing"
+fi
+
+# DP 1.4 MST modeset helper (also runs --simulate on LexOS for hot-attach tests).
+if [ -f "${KERNEL_POC}/userspace/modeset_helper.c" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+    if "${MUSL_GCC}" -static -O2 -I"${KERNEL_POC}/userspace" "${KERNEL_POC}/userspace/modeset_helper.c" \
+            -o "${PART2_ROOT}/usr/bin/modeset_helper" >"${WORK_DIR}/modeset_helper_build.log" 2>&1; then
+        chmod 0755 "${PART2_ROOT}/usr/bin/modeset_helper"
+        log "+ /usr/bin/modeset_helper (static)"
+    else
+        skip_item "modeset_helper" "compile failed"
+    fi
+else
+    skip_item "modeset_helper" "modeset_helper.c or musl-gcc missing"
+fi
+
+# LexLPAR VMM launcher (optional MST micro-VM; only iGPU BDF passes via LexVFIO).
+if [ -f "${KERNEL_POC}/userspace/lexvmm.c" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+    if "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexvmm.c" -o "${PART2_ROOT}/usr/bin/lexvmm" \
+            >"${WORK_DIR}/lexvmm_build.log" 2>&1; then
+        chmod 0755 "${PART2_ROOT}/usr/bin/lexvmm"
+        log "+ /usr/bin/lexvmm (static)"
+    else
+        skip_item "lexvmm" "compile failed"
+    fi
+else
+    skip_item "lexvmm" "lexvmm.c or musl-gcc missing"
 fi
 
 # Static ACPI S5 poweroff helper for lexinit.
@@ -656,6 +688,10 @@ emit_limine_entry() {
     if [ "${HAS_INITRD}" -eq 1 ]; then
         echo "    module_path: boot():/boot/initrd.tar"
         echo "    module_cmdline: initrd"
+    fi
+    if [ "${FBSIM}" -eq 1 ]; then
+        echo "    module_path: boot():/boot/fbsim.bin"
+        echo "    module_cmdline: fbsim"
     fi
     echo
 }

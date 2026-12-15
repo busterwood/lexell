@@ -221,6 +221,39 @@ def test_self_tests(exe: Path, td: Path) -> None:
     check("[lexinit] hostname=lexos mode=auto resolved_mode=server" in out, out)
     check("[lexinit] test OK" in out, out)
 
+    # 5. Optional headless LexLPAR DP MST appliance: batch QoS + only iGPU BDF.
+    write_exec(root / "usr" / "bin" / "lexvmm", "#!/bin/sh\nexit 0\n")
+    (root / "usr" / "lib" / "lexos" / "lpar").mkdir(parents=True, exist_ok=True)
+    (root / "usr" / "lib" / "lexos" / "lpar" / "vmlinuz").write_bytes(b"lpar-kernel")
+    (root / "usr" / "lib" / "lexos" / "lpar" / "initrd").write_bytes(b"lpar-initrd")
+    pci_igpu = td / "pci_igpu.txt"
+    pci_igpu.write_text(
+        "bdf=00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 owner=free\n"
+        "bdf=03:00.0 vendor=0x1002 device=0x15bf class=0x038000 owner=free\n"
+    )
+    cfg3 = td / "mst.yaml"
+    cfg3.write_text(
+        "hostname: msttest\n"
+        "mode: desktop\n"
+        "mst_kernel: /usr/lib/lexos/lpar/vmlinuz\n"
+        "mst_initrd: /usr/lib/lexos/lpar/initrd\n"
+        "services:\n"
+        "  - name: lexdesk\n"
+        "    cmd: [\"/usr/bin/lexui-host\", \"--desk\"]\n"
+        "    enabled_in: desktop\n"
+    )
+    out = run_test(
+        exe,
+        LEXINIT_ROOT=str(root),
+        LEXINIT_CONFIG=str(cfg3),
+        LEXINIT_FB=str(fb),
+        LEXINIT_PROC_PCI=str(pci_igpu),
+        LEXINIT_CMDLINE="console=ttyS0",
+    )
+    check("plan lexlpar program=" + str(root / "usr" / "bin" / "lexvmm") +
+          " args=9 respawn=true qos=batch" in out, out)
+    check("[lexinit] mst kernel=/usr/lib/lexos/lpar/vmlinuz initrd=/usr/lib/lexos/lpar/initrd vfio_bdf=" in out, out)
+
 
 def test_live_supervisor(exe: Path, td: Path) -> None:
     root = td / "live_root"
