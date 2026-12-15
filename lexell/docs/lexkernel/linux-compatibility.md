@@ -4,7 +4,7 @@
 
 Clean-slate operating systems almost always stall on an adoption cliff: teams cannot rewrite PostgreSQL, Node.js, Go microservices, Python scripts, and CLI tooling just to deploy on a safer kernel.
 
-LexKernel implements **two execution tiers inside the same `< 35,000`-LOC kernel** — running **unmodified Linux x86-64 ELF binaries** (`glibc` dynamic and `musl`/Go static) side by side with **zero-syscall native Lexell services**.
+LexKernel implements **two execution tiers inside the same `< 37,000`-LOC kernel** — running **unmodified Linux x86-64 ELF binaries** (`glibc` dynamic and `musl`/Go static) side by side with **zero-syscall native Lexell services**.
 
 ```mermaid
 flowchart TB
@@ -16,7 +16,7 @@ flowchart TB
     lin -->|"203 Linux x86-64 syscalls + lexrun WLM wrapper<br/>(syscall / sysretq • 81 ns getpid)"| k
     nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 I/O syscalls under load + Chained Pipelines)"| k
 
-    k["LexKernel (34,824 LOC • Shared-Nothing 64-Core • 0 Locks • 16 KiB Stack/Core)"]
+    k["LexKernel (36,280 LOC • Shared-Nothing 64-Core • 0 Locks • 16 KiB Stack/Core)"]
 
     classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
     classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff

@@ -4,7 +4,7 @@
 
 Over 70% of the Linux kernel source tree — **more than 30 million lines of privileged C** — consists of vendor device drivers and complex filesystem parsers running in Ring 0 with unrestricted access to all physical RAM. A single memory corruption bug in a NIC driver or malformed `ext4` metadata block panics the whole host, while Linux's unbounded global page cache can silently consume server memory and trigger background reclaim stalls.
 
-LexKernel keeps its Ring-0 core permanently **under 35,000 lines of code (`34,768` LOC)** by targeting clean ring-buffer standards (VirtIO 1.1+, per-core NVMe 1.4+, UEFI GOP) and running vendor PCIe drivers and persistent `ext4` filesystems as **isolated, restartable Ring-3 user-space applications**.
+LexKernel keeps its Ring-0 core permanently **under 37,000 lines of code (`36,280` LOC)** by targeting clean ring-buffer standards (VirtIO 1.1+, per-core NVMe 1.4+, UEFI GOP) and running vendor PCIe drivers and persistent `ext4` filesystems as **isolated, restartable Ring-3 user-space applications**.
 
 ---
 
@@ -21,6 +21,8 @@ How does a network card or USB controller driver run as an ordinary unprivileged
 1. **Hardware DMA Fencing (Intel VT-d / AMD-Vi IOMMU):** Across all PCIe buses (`0..255` ECAM, supporting multi-IOMMU sockets and firmware `DMAR RMRR` / `IVRS IVMD` identity regions), Ring 0 programs second-level IOMMU page tables for the PCIe device (`bus:slot.func`). The physical PCIe card can DMA **only** into that driver process's pre-pinned physical DMA arena — rogue hardware or a buggy C driver is physically blocked by CPU silicon from touching kernel or tenant RAM.
 2. **Zero-Syscall MSI-X Interrupts & Lock-Free L2 TCP Bridge:** Hardware MSI-X interrupts deliver `LXL_CQE_IRQ` directly into the driver's shared `lexring` completion queue, and `SYS_LEXELL_NETDEV_ATTACH (475)` wires user-space Ethernet drivers (Intel `e1000e` 1GbE, Intel I225/I226 `igc` 2.5GbE, USB 3.x `xHCI`) straight into LexKernel's Ring-0 TCP/IP and `LexWire` stack via lock-free L2 rings.
 3. **PCIe FLR Self-Healing:** If a user-space driver crashes, Ring 0 automatically triggers a PCIe Function-Level Reset (`FLR`), clears IOMMU mappings with zero leaked frames, and lets `lexinit` respawn the driver in milliseconds.
+
+The USB subsystem follows the same boundary: `xhci_drv` owns xHCI, hub enumeration, HID input, BOT/SCSI mass storage, and fail-closed GPT boot identity in Ring 3. For `/dev/sda`, Ring 0 contains only a protocol-agnostic Ring-3 block frontend (`kernel/blk3.lxl`, `kernel/blk3_ops.lxl`, `kernel/shmpin.lxl`) shared with `lexfsd`'s `ext4` path — no USB-specific block state or USB protocol logic.
 
 ---
 

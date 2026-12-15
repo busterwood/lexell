@@ -224,7 +224,7 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 ## LexKernel
 
-[LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell in under 35,000 lines of code, with zero locks and zero background kernel threads. It applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (Go, PostgreSQL, Node.js, Python) alongside zero-syscall native Lexell services.
+[LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell in under 37,000 lines of code, with zero locks and zero background kernel threads. It applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (Go, PostgreSQL, Node.js, Python) alongside zero-syscall native Lexell services.
 
 ## LexPlex
 

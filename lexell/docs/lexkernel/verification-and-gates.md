@@ -10,11 +10,11 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 
 | Invariant | Verified Value | How It Is Enforced |
 |---|---|---|
-| **Ring-0 Kernel Size** | **`34,824` LOC** (`< 35,000` ceiling) | Includes 203 Linux syscalls, 64-core SMP, NVMe, `LexVFIO`, `LexVM`, `LexWire` & Ring-0 team ACLs |
+| **Ring-0 Kernel Size** | **`36,280` LOC** (`< 37,000` ceiling) | Includes 203 Linux syscalls, 64-core SMP, NVMe, `LexVFIO`, `LexVM`, `LexWire` & Ring-0 team ACLs |
 | **Atomic CPU Locks in `kernel.elf`** | **`0` `LOCK` instructions** | `objdump` disassembly gate fails build on any `LOCK` prefix |
 | **Ring-0 SIMD / FPU Clobber** | **`0` `XMM/YMM/ZMM` instructions** | Pure-GPR `--kernel` codegen (`1024B XSAVE64`/`XRSTOR64` strictly for Ring-3 tasks) |
 | **Kernel Call-Graph & Stack Depth** | **Acyclic, `< 12 KiB` worst-case** | Compiler static call-graph proof against the single `16 KiB` core stack |
-| **`CoreLocal` Hot-Swap ABI** | **`45,088 B <= 64 KiB`** (`CORE_SCHEMA_V2`) | `0` raw function pointers; `310` `_Static_assert`s (`verify_abi.py`) |
+| **`CoreLocal` Hot-Swap ABI** | **`45,720 B <= 64 KiB`** (`CORE_SCHEMA_V2`) | `0` raw function pointers; `310` `_Static_assert`s (`verify_abi.py`) |
 | **Physical Memory & Disk Integrity** | **`0` leaked frames, `e2fsck -fn = 0`** | Checked across every single-VM, multi-VM, and `SIGKILL` recovery gate |
 
 ---

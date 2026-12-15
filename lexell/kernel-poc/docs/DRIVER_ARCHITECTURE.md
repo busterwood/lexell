@@ -87,7 +87,7 @@ Instead, expose a minimal VFIO-style capability interface (**LexVFIO**) from Rin
 
 ## 3. Architectural Guardrails (Enforced on Every Commit)
 
-1. **Ring-0 Ceiling (`< 37,000 LOC`, revised from `< 35,000`):** Track total `kernel/*.lxl + boot/*.S + lib/*.lxl` LOC in CI/reviews; the deliberate +1.2k exception covers the protocol-agnostic Ring-3 block frontend, fail-closed boot/IOMMU/MMIO hardening, and waiter-lifetime fixes required by the second USB review (current `36,242` LOC). New vendor drivers still belong in Ring 3 via LexVFIO; any further growth needs an explicit architectural justification.
+1. **Ring-0 Ceiling (`< 37,000 LOC`, revised from `< 35,000`):** Track total `kernel/*.lxl + boot/*.S + lib/*.lxl` LOC in CI/reviews; the deliberate +1.2k exception covers the protocol-agnostic Ring-3 block frontend, fail-closed boot/IOMMU/MMIO hardening, and waiter-lifetime fixes required by the second USB review (current `36,280` LOC). New vendor drivers still belong in Ring 3 via LexVFIO; any further growth needs an explicit architectural justification.
 2. **Clean Message/Ring Driver Boundaries:** All storage/network/input drivers communicate with VFS/syscalls strictly through explicit ring submission + completion descriptors (`IoWaiter` / `SqEntry` / `CqEntry`).
 3. **Lock-Free PCIe ECAM (`MCFG`) Over Legacy `0xCF8`/`0xCFC`:** Prefer ECAM MMIO whenever `MCFG` is present (falling back to boot-time BSP `0xCF8`/`0xCFC` only on legacy `pc` machines without `MCFG`).
 4. **Strict Caching & Isolation Flags in `vm.lxl`:**

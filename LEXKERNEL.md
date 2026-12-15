@@ -10,7 +10,7 @@ Those everyday workarounds carry a huge hidden cost:
 - **One OS or driver bug crashes the whole machine** — with 30+ million lines of device drivers, filesystems, and core OS code sharing one giant pool of memory, a single bug takes down every app and user on the host.
 - **You pay for twice the servers you actually need** — production Linux fleets routinely add new servers at **50%–60% CPU** because beyond that point, internal lock contention and background disk writes cause customer response times to spike unpredictably.
 
-Fifty years ago, mainframes solved these exact problems because **rebooting was unacceptable and leaving half your hardware idle was unthinkable**. **LexKernel** brings those proven ideas to ordinary x86-64 servers in a clean, memory-safe kernel written in [Lexell](README.md) (**under 35,000 lines of core code**), without mainframe prices and without forcing you to rewrite your existing Linux programs. *(And when you run multiple servers, LexKernel pairs directly with **[LexPlex](LEXPLEX.md)** to replace Kubernetes and Docker in under 1 MB of RAM.)*
+Fifty years ago, mainframes solved these exact problems because **rebooting was unacceptable and leaving half your hardware idle was unthinkable**. **LexKernel** brings those proven ideas to ordinary x86-64 servers in a clean, memory-safe kernel written in [Lexell](README.md) (**under 37,000 lines of core code**), without mainframe prices and without forcing you to rewrite your existing Linux programs. *(And when you run multiple servers, LexKernel pairs directly with **[LexPlex](LEXPLEX.md)** to replace Kubernetes and Docker in under 1 MB of RAM.)*
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-compare-dark.svg">
@@ -59,7 +59,7 @@ sequenceDiagram
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
-  <img alt="Hardware cards fenced by CPU memory protection talking to restartable user-space driver apps above a tiny under-35,000-line core kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+  <img alt="Hardware cards fenced by CPU memory protection talking to restartable user-space driver apps above a tiny under-37,000-line core kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
 </picture>
 
 → *How it works under the hood:* **[Task-Only Fault Recovery & Shadow Pairs](lexell/docs/lexkernel/fault-isolation.md)** · **[Hardware-Fenced User-Space Drivers & Crash-Safe `ext4` Storage](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
@@ -137,7 +137,7 @@ When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPle
 | **OS or driver bug blast radius** | Whole server panics & drops all users | **1 task stopped**; drivers & `ext4` restart in milliseconds |
 | **Safe server CPU utilization** | Often capped at 50–60% to protect tail latency | **High utilization** via end-to-end SLA priority + 25% reserved SSD slots |
 | **Multi-core internal locks** | Thousands of contended spinlocks & mutexes | **Zero locks** (automatically verified on every build) |
-| **Core kernel codebase size** | 30,000,000+ lines in privileged kernel mode | **Under 35,000 lines** (`34,824` LOC; drivers & filesystems in user space) |
+| **Core kernel codebase size** | 30,000,000+ lines in privileged kernel mode | **Under 37,000 lines** (`36,280` LOC; drivers & filesystems in user space) |
 | **Post-quantum security** | Manual opt-in; classical crypto by default | **Mandatory Hybrid PQC (`ML-DSA-87` + `ML-KEM-1024`, CNSA 2.0 ready)** + fail-closed Ring-0 ACLs |
 | **Idle CPU wakeups** | Hundreds of timer ticks per second | **Zero wakeups/sec** (true tickless idle) |
 | **Cloud VM provisioning** | 10 – 30 s Python `cloud-init` boot scripts | **0.62 ms** built-in cloud provisioning |

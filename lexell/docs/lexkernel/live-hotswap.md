@@ -19,7 +19,7 @@ LexKernel eliminates sleeping kernel stacks completely, allowing the **entire ru
 Every time any CPU core in LexKernel reaches the top of `scheduleNext`:
 
 1. **Its single 16 KiB kernel stack is 100% empty.** Because LexKernel has **zero background kernel threads** and non-blocking state-machine completions, zero call frames from the old kernel binary exist anywhere on the core.
-2. **100% of persistent kernel state lives in `CoreLocal` (`45,088` bytes, `CORE_SCHEMA_V2`) + boot-carved slabs — with zero raw function pointers.** Automated ABI checks (`verify_abi.py`, `310` `_Static_assert`s) guarantee that no stale code addresses are cached inside `CoreLocal`, `Tcb`, `TcpSocket`, or `VfsNode` tables.
+2. **100% of persistent kernel state lives in `CoreLocal` (`45,720` bytes, `CORE_SCHEMA_V2`) + boot-carved slabs — with zero raw function pointers.** Automated ABI checks (`verify_abi.py`, `310` `_Static_assert`s) guarantee that no stale code addresses are cached inside `CoreLocal`, `Tcb`, `TcpSocket`, or `VfsNode` tables.
 
 ---
 

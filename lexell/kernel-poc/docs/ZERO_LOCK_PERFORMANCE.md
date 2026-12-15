@@ -146,7 +146,7 @@ Measured at **fixed 3.8 GHz (`cpu-boost off`)** on identical QEMU 11.1.3 KVM gue
 | **8A. `BusyBox` Pipeline** | 20 × `/bin/sh -c "cat /data.txt \| grep needle \| wc -l"` | 3.46 / 3.50 ms (P50 / P99) | **3.24 / 3.39 ms** (P50 / P99) | **9.3× speedup** (`32.23 → 3.46 ms`) via RO ELF cache + `PTE_DEMAND` |
 | **8B. Real `httpd.lxl`** | 50 × 4 KiB HTTP/1.1 GET over live VirtIO-Net TCP | **69 / 111 µs (`14,050 req/s`)** | 75 / 149 µs (`12,866 req/s`) | **Beats Linux** (`+9.2%` QPS, `38 µs` tighter P99) via TSO4 + delayed ACK |
 
-> **64-Core Scaling (`Milestone H2`):** Every per-core table scales to `MAX_CORES = 64` with boot-carved `Tcb` (`256`/core), `TcpSocket` (`512`/core = `32,768`/blade), and `VfsNode` (`480`/core) slabs keeping `CoreLocal = 45,088 B <= 64 KiB`, paired with an O(1) `2,048`-slot `1,024`-VIP hash table — proven live on **`-smp 16`** with `331` concurrent sockets and `512` VIP routes (**Gate 58**).
+> **64-Core Scaling (`Milestone H2`):** Every per-core table scales to `MAX_CORES = 64` with boot-carved `Tcb` (`256`/core), `TcpSocket` (`512`/core = `32,768`/blade), and `VfsNode` (`480`/core) slabs keeping `CoreLocal = 45,720 B <= 64 KiB`, paired with an O(1) `2,048`-slot `1,024`-VIP hash table — proven live on **`-smp 16`** with `331` concurrent sockets and `512` VIP routes (**Gate 58**).
 
 ---
 

@@ -304,7 +304,7 @@ Before compiling `lib/*.lxl` and `kernel/*.lxl`, inspect the Lexell compiler (`c
 - **Driver M3 (DONE — Gate 28 — Ring-3 IOMMU-Fenced Bare-Metal Intel `e1000e` NIC Driver):**
   - 100% Ring-3 Intel 82574L (`e1000e`) driver (`userspace/driver_m3_e1000e.c`, **0 `e1000e` LOC in Ring 0**) over LexVFIO + Core 1 app worker (`userspace/driver_m3_app.c`) exchanging RX/TX frames zero-copy via `SQE_F_GRANT_VFIO_DMA` (`GRANT_MODE_SHARE_RO`/`MOVE`), serving `6` live host UDP echoes across mid-stream `SIGKILL`/respawn (`faults=0`, `live_pages=27`, `0.43s`).
 - **Driver M4 (DONE — Gate 29 — Ring-3 xHCI USB 3.x Host Controller + HID/Mass Storage):**
-  - 100% Ring-3 xHCI USB 3.x host controller + USB HID boot keyboard + USB BOT mass storage (`userspace/driver_m4_xhci.c`, **0 USB LOC in Ring 0**) over LexVFIO on QEMU `q35` + `intel-iommu` + `qemu-xhci` (`33` MSI-X IRQs, `INQUIRY`/`READ(10)`/`WRITE(10)` verified on host `usb.img`, `faults=0`, `live_pages=27`, `0.54s`).
+  - 100% Ring-3 xHCI USB 3.x host controller + USB HID boot keyboard + USB BOT mass storage (`userspace/xhci_drv.c`) over LexVFIO on QEMU `q35` + `intel-iommu` + `qemu-xhci` (`33` MSI-X IRQs, `INQUIRY`/`READ(10)`/`WRITE(10)` verified on host `usb.img`, `faults=0`, `live_pages=27`, `0.54s`). Ring 0 contains only the generic protocol-agnostic `kernel/blk3*.lxl`/`shmpin.lxl` Ring-3 block frontend and TTY injection (no USB-specific block, hub, BOT/SCSI, or boot-identity code); see `test_usb_boot.py` for the newer multi-controller/nested-hub/fail-closed identity gate.
 
 ---
 

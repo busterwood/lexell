@@ -4,7 +4,7 @@
 
 Whether deployed on bare-metal blades or OpenStack/KVM cloud instances, traditional Linux images pay three operational taxes: periodic `250–1,000 Hz` idle timer interrupts that waste power and steal Turbo headroom, `10–30 second` Python `cloud-init` boot scripts, and massive host hypervisor stacks whenever hardware VM isolation is needed.
 
-LexKernel solves all three cleanly inside its `< 35,000`-LOC footprint.
+LexKernel solves all three cleanly inside its `< 37,000`-LOC footprint.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-cloud-power-dark.svg">

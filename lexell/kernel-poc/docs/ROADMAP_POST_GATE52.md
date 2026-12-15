@@ -8,7 +8,7 @@
 - Gate 54 (`99db9e4d`): Unmodified **PostgreSQL 18.7** (`initdb` + multi-process `postgres` + `psql` TCP ACID SQL, `4.66 s`, `192,597` syscalls, `e2fsck=0`, `live_pages=58`)
 - Gate 55 (in progress): Unmodified **Node.js 26.14** (V8 JIT + `libuv` + `http.createServer` + `crypto` + `fs.promises`, `200+` Linux syscalls)
 
-**Ring-0 Footprint & Approved Budget:** `31,543` LOC after Gate 54 against the **`< 35,000` LOC ceiling** (`3,457` LOC headroom remaining).
+**Ring-0 Footprint & Approved Budget:** `31,543` LOC after Gate 54 against the **`< 37,000` LOC ceiling** (`5,457` LOC headroom remaining; revised from `< 35,000` after the Ring-3 block frontend and USB hardening work).
 
 ---
 
@@ -28,7 +28,7 @@
 
 ---
 
-## 2. Non-Negotiable Guardrails (`< 35,000` Ring-0 LOC Ceiling)
+## 2. Non-Negotiable Guardrails (`< 37,000` Ring-0 LOC Ceiling)
 
 - **Keep TCP/IP, `epoll`, `VipRoutePage`, and `LexWire` in Ring 0 (`kernel/net.lxl` + `kernel/syscall_net.lxl`).** Do NOT extract TCP to a Ring-3 daemon (avoids double `CR3` switch + double SHM copies + `EPOLLET` lost-wakeup races).
 - **Keep Permanently in Ring 3:** Vendor NIC/USB/GPU drivers (`LexVFIO` + IOMMU), on-disk filesystems & page caches (`lexfsd`), VM device models (`lexvmm`), ACPI AML, and cluster orchestration (`lexplex`).
