@@ -1,6 +1,6 @@
 # LexPlex
 
-**Mainframe-grade zero downtime across 3 to 16 servers — without Kubernetes, Docker, or a dedicated platform team.**
+**Mainframe-grade zero downtime across a cluster of servers — without Kubernetes, Docker, or a dedicated platform team.**
 
 Most teams move from one server to a cluster for one simple reason: **they want their business to stay online when hardware fails or software needs updating.**
 
