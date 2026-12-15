@@ -669,6 +669,7 @@ def main() -> int:
         tmpdir = Path(tmp)
         kbuild = e2e.test_kernel_invariants(tmpdir)
         kernel_elf = kbuild / "iso_root" / "boot" / "kernel.elf"
+        e2e.assert_no_locks_or_mem_xchg(kernel_elf, label="bare_metal/kernel.elf")
 
         # 1. Verify igc_drv.c compiles cleanly with both host gcc and musl-gcc
         e2e.run_checked([

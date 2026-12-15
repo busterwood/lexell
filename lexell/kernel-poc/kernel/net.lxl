@@ -9,7 +9,9 @@ pub const GATEWAY_IP: u32 = 0x0a00_0202 // 10.0.2.2
 
 pub const LOOPBACK_IP: u32 = 0x7f00_0001 // 127.0.0.1
 
+pub const BOOT_SOCKETS: int  = 512
 pub const MAX_SOCKETS: int   = 512
+pub const MAX_SOCKETS_LIMIT: int = 16384
 pub const SOCK_MASK: int     = 511
 pub const SOCK_NONE: u16     = 0xffff
 pub const SOCK_BUF_SIZE: int = 65536
@@ -128,6 +130,11 @@ pub type TcpSocket = value record {
     pub rxBufPhys: u64
     pub txBufPhys: u64
     pub zcPhys: u64
+    pub epollNodeIdx: i32
+    pub epollCore: byte
+    pub peerCore: byte
+    pub reusePort: byte
+    pub reuseGroupPad: byte
 }
 
 pub type NetBridgeCtrl = extern value record {
@@ -191,17 +198,104 @@ pub type CoreNet = value record {
     pub hhdmBase: u64
     pub freeHead: u16
     pub freeInit: bool
+    pub sockCap: u16
+    pub sockMaxCap: u16
     pub vipTablePhys: u64
     pub sockLwPhys: u64
     pub slaBoostMask: [4]u64
+    pub extraSockDirPhys: u64
+    pub epollNotifyCount: u32
+    pub epollNotifyOverflow: byte
+    pub epollNotifySocks: [32]i32
 }
 
 pub fn (net: mut &CoreNet) sockets(): mut &[TcpSocket] {
-    return arch.virtSliceMut[TcpSocket](net.hhdmBase + net.socketsPhys, MAX_SOCKETS)
+    return arch.virtSliceMut[TcpSocket](net.hhdmBase + net.socketsPhys, BOOT_SOCKETS)
 }
 
 pub fn (net: &CoreNet) socketsRo(): &[TcpSocket] {
-    return arch.virtSliceMut[TcpSocket](net.hhdmBase + net.socketsPhys, MAX_SOCKETS)
+    return arch.virtSliceMut[TcpSocket](net.hhdmBase + net.socketsPhys, BOOT_SOCKETS)
+}
+
+pub fn (net: &CoreNet) sockLoopEnd(): int {
+    return if net.sockCap > u16(BOOT_SOCKETS) { int(net.sockCap) } else { BOOT_SOCKETS }
+}
+
+pub fn (net: mut &CoreNet) sockPtr(slot: int): mut &[TcpSocket] {
+    if slot < BOOT_SOCKETS {
+        let s = arch.virtSliceMut[TcpSocket](net.hhdmBase + net.socketsPhys, BOOT_SOCKETS)
+        return arch.virtSliceMut[TcpSocket](arch.addrOf[TcpSocket](&s[slot]), 1)
+    }
+    let dir = arch.virtSliceMut[u64](net.hhdmBase + net.extraSockDirPhys, 256)
+    let ch = (slot - BOOT_SOCKETS) >> 6
+    let s = arch.virtSliceMut[TcpSocket](net.hhdmBase + dir[ch], 64)
+    return arch.virtSliceMut[TcpSocket](arch.addrOf[TcpSocket](&s[(slot - BOOT_SOCKETS) & 63]), 1)
+}
+
+pub fn (net: &CoreNet) sockPtrRo(slot: int): &[TcpSocket] {
+    if slot < BOOT_SOCKETS {
+        let s = arch.virtSliceMut[TcpSocket](net.hhdmBase + net.socketsPhys, BOOT_SOCKETS)
+        return arch.virtSliceMut[TcpSocket](arch.addrOf[TcpSocket](&s[slot]), 1)
+    }
+    let dir = arch.virtSliceMut[u64](net.hhdmBase + net.extraSockDirPhys, 256)
+    let ch = (slot - BOOT_SOCKETS) >> 6
+    let s = arch.virtSliceMut[TcpSocket](net.hhdmBase + dir[ch], 64)
+    return arch.virtSliceMut[TcpSocket](arch.addrOf[TcpSocket](&s[(slot - BOOT_SOCKETS) & 63]), 1)
+}
+
+pub fn (net: mut &CoreNet) growSockets(pool: mut &pmm.FramePool, pm: arch.PhysMapper): bool {
+    let curCap = if net.sockCap >= u16(BOOT_SOCKETS) { int(net.sockCap) } else { BOOT_SOCKETS }
+    let maxCap = if net.sockMaxCap >= u16(BOOT_SOCKETS) { int(net.sockMaxCap) } else { BOOT_SOCKETS }
+    if curCap >= maxCap { return false }
+    if net.extraSockDirPhys == 0 {
+        match pool.allocZeroed(pm) {
+            Some(p) { net.extraSockDirPhys = p }
+            None    { return false }
+        }
+    }
+    let ch = (curCap - BOOT_SOCKETS) >> 6
+    if ch >= 256 { return false }
+    let chunkPhys = match pool.allocOrderZeroed(pm, 1) {
+        Some(p) { p }
+        None    { return false }
+    }
+    let dir = pm.sliceMut[u64](net.extraSockDirPhys, 256)
+    dir[ch] = chunkPhys
+    let sl = pm.sliceMut[TcpSocket](chunkPhys, 64)
+    for j in 0..64 {
+        sl[j] = emptySocket()
+        let gIdx = curCap + j
+        sl[j].nextFree = if j + 1 < 64 { u16(gIdx + 1) } else { net.freeHead }
+    }
+    net.freeHead = u16(curCap)
+    net.sockCap = u16(curCap + 64)
+    return true
+}
+
+pub fn (net: mut &CoreNet) reclaimDynamicSockets(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if net.activeCount != 0 || net.extraSockDirPhys == 0 { return }
+    let dir = pm.sliceMut[u64](net.extraSockDirPhys, 256)
+    for ch in 0..256 {
+        if dir[ch] != 0 { pool.freeOrder(pm, dir[ch], 1); dir[ch] = 0 }
+    }
+    pool.freeFrame(pm, net.extraSockDirPhys)
+    net.extraSockDirPhys = 0
+    net.sockCap = u16(BOOT_SOCKETS)
+    net.initSockets()
+}
+
+pub fn (net: mut &CoreNet) recordEpollNotify(sockIdx: int) {
+    if sockIdx < 0 { return }
+    let n = int(net.epollNotifyCount)
+    for i in 0..n {
+        if net.epollNotifySocks[i] == i32(sockIdx) { return }
+    }
+    if n < 32 {
+        net.epollNotifySocks[n] = i32(sockIdx)
+        net.epollNotifyCount = u32(n + 1)
+    } else {
+        net.epollNotifyOverflow = byte(1)
+    }
 }
 
 pub fn (net: mut &CoreNet) markSlaBoost(tcbIdx: byte) {
@@ -251,7 +345,12 @@ fn emptySocket(): TcpSocket {
         zcSeq: 0,
         rxBufPhys: 0,
         txBufPhys: 0,
-        zcPhys: 0
+        zcPhys: 0,
+        epollNodeIdx: -1,
+        epollCore: 0,
+        peerCore: 0xff,
+        reusePort: 0,
+        reuseGroupPad: 0
     }
 }
 
@@ -319,7 +418,10 @@ pub fn (net: mut &CoreNet) initSockets() {
     }
     net.freeHead = 0
     net.freeInit = true
+    net.sockCap = u16(BOOT_SOCKETS)
     net.slaBoostMask = [0; 4]
+    net.epollNotifyCount = 0
+    net.epollNotifyOverflow = 0
 }
 
 pub fn (net: mut &CoreNet) initOnBsp(
@@ -516,7 +618,7 @@ pub fn (net: mut &CoreNet) nextTcpIsn(): u32 {
 }
 
 pub fn (net: &CoreNet) rxRingPhys(sockIdx: int): u64 {
-    return net.socketsRo()[sockIdx].rxBufPhys
+    return net.sockPtrRo(sockIdx)[0].rxBufPhys
 }
 
 pub fn (net: mut &CoreNet) assignEphemeralPort(): u16 {
@@ -529,15 +631,16 @@ pub fn (net: mut &CoreNet) assignEphemeralPort(): u16 {
         if net.nextEphemeralPort >= 60000 { net.nextEphemeralPort = 40000 }
         return p
     }
-    for attempt in 0..MAX_SOCKETS + 1 {
+    let sEnd = net.sockLoopEnd()
+    for attempt in 0..sEnd + 1 {
         let p = net.nextEphemeralPort
         net.nextEphemeralPort += 1
         if net.nextEphemeralPort >= 60000 {
             net.nextEphemeralPort = 40000
         }
         var inUse = false
-        for i in 0..MAX_SOCKETS {
-            if net.sockets()[i].state != SOCK_FREE && net.sockets()[i].localPort == p {
+        for i in 0..sEnd {
+            if net.sockPtrRo(i)[0].state != SOCK_FREE && net.sockPtrRo(i)[0].localPort == p {
                 inUse = true
                 break
             }
@@ -549,21 +652,24 @@ pub fn (net: mut &CoreNet) assignEphemeralPort(): u16 {
     return net.nextEphemeralPort
 }
 
-fn (net: mut &CoreNet) allocSocketSlot(): int {
+fn (net: mut &CoreNet) allocSocketSlotGrow(pool: mut &pmm.FramePool, pm: arch.PhysMapper): int {
     if !net.freeInit { net.initSockets() }
+    if net.freeHead == SOCK_NONE {
+        if !net.growSockets(pool, pm) { return -1 }
+    }
     if net.freeHead == SOCK_NONE { return -1 }
     let i = int(net.freeHead)
-    net.freeHead = net.sockets()[i].nextFree
-    net.sockets()[i] = emptySocket()
+    net.freeHead = net.sockPtrRo(i)[0].nextFree
+    net.sockPtr(i)[0] = emptySocket()
     return i
 }
 
 fn (net: mut &CoreNet) ensureRxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int): u64 {
-    let cur = net.sockets()[sockIdx].rxBufPhys
+    let cur = net.sockPtrRo(sockIdx)[0].rxBufPhys
     if cur != 0 { return cur }
     match pool.allocOrder(pm, 4) {
         Some(p) {
-            net.sockets()[sockIdx].rxBufPhys = p
+            net.sockPtr(sockIdx)[0].rxBufPhys = p
             return p
         }
         None { return 0 }
@@ -571,11 +677,11 @@ fn (net: mut &CoreNet) ensureRxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMapper
 }
 
 fn (net: mut &CoreNet) ensureTxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int): u64 {
-    let cur = net.sockets()[sockIdx].txBufPhys
+    let cur = net.sockPtrRo(sockIdx)[0].txBufPhys
     if cur != 0 { return cur }
     match pool.allocOrder(pm, 4) {
         Some(p) {
-            net.sockets()[sockIdx].txBufPhys = p
+            net.sockPtr(sockIdx)[0].txBufPhys = p
             return p
         }
         None { return 0 }
@@ -587,11 +693,11 @@ pub fn (net: mut &CoreNet) allocSocketWithKind(
     pm: arch.PhysMapper,
     kind: byte
 ): int {
-    let i = net.allocSocketSlot()
+    let i = net.allocSocketSlotGrow(pool, pm)
     if i < 0 { return -1 }
-    net.sockets()[i].state    = SOCK_UNBOUND
-    net.sockets()[i].sockKind = kind
-    net.sockets()[i].refCount = byte(1)
+    net.sockPtr(i)[0].state    = SOCK_UNBOUND
+    net.sockPtr(i)[0].sockKind = kind
+    net.sockPtr(i)[0].refCount = byte(1)
     net.activeCount += 1
     return i
 }
@@ -603,12 +709,21 @@ pub fn (net: mut &CoreNet) allocSocket(
     return net.allocSocketWithKind(pool, pm, SOCK_KIND_TCP)
 }
 
+pub fn (net: mut &CoreNet) freeUnconnectedSocket(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int
+) {
+    net.freeSocketSlot(pool, pm, sockIdx)
+}
+
 fn (net: mut &CoreNet) freeSocketSlot(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     sockIdx: int
 ) {
-    if net.ready && !net.bridge.active && net.dev.ready && !net.sockets()[sockIdx].isLoopback && net.sockets()[sockIdx].sockKind == SOCK_KIND_TCP {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return }
+    if net.ready && !net.bridge.active && net.dev.ready && !net.sockPtrRo(sockIdx)[0].isLoopback && net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_TCP {
         var spins = 0
         while spins < 1_000_000 && (net.dev.txIdx -% net.dev.txLastUsedIdx) != 0 {
             net.dev.reclaimTx(pm)
@@ -616,19 +731,24 @@ fn (net: mut &CoreNet) freeSocketSlot(
             spins += 1
         }
     }
-    if net.sockets()[sockIdx].rxBufPhys != 0 {
-        pool.freeOrder(pm, net.sockets()[sockIdx].rxBufPhys, 4)
+    let rxP = net.sockPtrRo(sockIdx)[0].rxBufPhys
+    if rxP != 0 {
+        pool.freeOrder(pm, rxP, 4)
     }
-    if net.sockets()[sockIdx].txBufPhys != 0 {
-        pool.freeOrder(pm, net.sockets()[sockIdx].txBufPhys, 4)
+    let txP = net.sockPtrRo(sockIdx)[0].txBufPhys
+    if txP != 0 {
+        pool.freeOrder(pm, txP, 4)
     }
-    if net.sockets()[sockIdx].state != SOCK_FREE && net.activeCount > 0 {
+    if net.sockPtrRo(sockIdx)[0].state != SOCK_FREE && net.activeCount > 0 {
         net.activeCount -= 1
     }
-    net.sockets()[sockIdx] = emptySocket()
-    net.sockets()[sockIdx].nextFree = net.freeHead
+    net.sockPtr(sockIdx)[0] = emptySocket()
+    net.sockPtr(sockIdx)[0].nextFree = net.freeHead
     net.freeHead = u16(sockIdx)
     net.clearSockLw(pm, sockIdx)
+    if net.activeCount == 0 && net.extraSockDirPhys != 0 {
+        net.reclaimDynamicSockets(pool, pm)
+    }
 }
 
 pub fn emptyLw(): SockLw {
@@ -699,21 +819,21 @@ pub fn (net: &CoreNet) lookupVip(pm: arch.PhysMapper, vipIp: u32, vipPort: u16, 
 }
 
 pub fn (net: mut &CoreNet) setNoDelay(pm: arch.PhysMapper, sockIdx: int, on: bool) {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS { return }
-    net.sockets()[sockIdx].noDelay = on
-    if on && net.sockets()[sockIdx].ackPending && !net.sockets()[sockIdx].isLoopback && net.sockets()[sockIdx].sockKind == SOCK_KIND_TCP {
-        net.sockets()[sockIdx].ackPending = false
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return }
+    net.sockPtr(sockIdx)[0].noDelay = on
+    if on && net.sockPtrRo(sockIdx)[0].ackPending && !net.sockPtrRo(sockIdx)[0].isLoopback && net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_TCP {
+        net.sockPtr(sockIdx)[0].ackPending = false
         var empty: [1]byte = [0; 1]
         let _ = net.sendTcpSegment(pm, sockIdx, TCP_ACK, &empty[0..0])
     }
 }
 
 pub fn (net: mut &CoreNet) addSocketRef(sockIdx: int) {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return
     }
-    if net.sockets()[sockIdx].state != SOCK_FREE {
-        net.sockets()[sockIdx].refCount += 1
+    if net.sockPtrRo(sockIdx)[0].state != SOCK_FREE {
+        net.sockPtr(sockIdx)[0].refCount += 1
     }
 }
 
@@ -722,20 +842,20 @@ pub fn (net: mut &CoreNet) releaseSocket(
     pm: arch.PhysMapper,
     sockIdx: int
 ) {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    let sEnd = net.sockLoopEnd()
+    if sockIdx < 0 || sockIdx >= sEnd {
         return
     }
-    if net.sockets()[sockIdx].state == SOCK_FREE {
+    if net.sockPtrRo(sockIdx)[0].state == SOCK_FREE {
         return
     }
-    if net.sockets()[sockIdx].refCount > 1 {
-        net.sockets()[sockIdx].refCount -= 1
+    if net.sockPtrRo(sockIdx)[0].refCount > 1 {
+        net.sockPtr(sockIdx)[0].refCount -= 1
         return
     }
-    if net.sockets()[sockIdx].state == SOCK_LISTEN {
-        // Reclaim any unaccepted child sockets queued under this listener
-        for c in 0..MAX_SOCKETS {
-            if net.sockets()[c].listenParent == u16(sockIdx) && !net.sockets()[c].accepted && net.sockets()[c].state != SOCK_FREE {
+    if net.sockPtrRo(sockIdx)[0].state == SOCK_LISTEN {
+        for c in 0..sEnd {
+            if net.sockPtrRo(c)[0].listenParent == u16(sockIdx) && !net.sockPtrRo(c)[0].accepted && net.sockPtrRo(c)[0].state != SOCK_FREE {
                 net.detachPeerOnClose(c)
                 net.freeSocketSlot(pool, pm, c)
             }
@@ -760,19 +880,22 @@ pub fn (net: mut &CoreNet) createUnixPair(
         net.freeSocketSlot(pool, pm, s0)
         return false
     }
-    net.sockets()[s0].state    = SOCK_ESTABLISHED
-    net.sockets()[s0].peerSock = u16(s1)
-    net.sockets()[s1].state    = SOCK_ESTABLISHED
-    net.sockets()[s1].peerSock = u16(s0)
+    net.sockPtr(s0)[0].state    = SOCK_ESTABLISHED
+    net.sockPtr(s0)[0].peerSock = u16(s1)
+    net.sockPtr(s0)[0].peerCore = byte(0xff)
+    net.sockPtr(s1)[0].state    = SOCK_ESTABLISHED
+    net.sockPtr(s1)[0].peerSock = u16(s0)
+    net.sockPtr(s1)[0].peerCore = byte(0xff)
     outIdx0 = s0
     outIdx1 = s1
     return true
 }
 
 pub fn (net: &CoreNet) findReadyChild(listenIdx: int): int {
-    for i in 0..MAX_SOCKETS {
-        if net.socketsRo()[i].state == SOCK_FREE { continue }
-        let s = net.socketsRo()[i]
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let s = net.sockPtrRo(i)[0]
+        if s.state == SOCK_FREE { continue }
         if s.listenParent == u16(listenIdx) && !s.accepted &&
            (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) {
             return i
@@ -782,10 +905,10 @@ pub fn (net: &CoreNet) findReadyChild(listenIdx: int): int {
 }
 
 pub fn (net: &CoreNet) hasRxOrEof(sockIdx: int): bool {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return true
     }
-    let s = net.socketsRo()[sockIdx]
+    let s = net.sockPtrRo(sockIdx)[0]
     if s.rxTail != s.rxHead {
         return true
     }
@@ -793,18 +916,22 @@ pub fn (net: &CoreNet) hasRxOrEof(sockIdx: int): bool {
 }
 
 pub fn (net: &CoreNet) hasTxSpaceOrClosed(sockIdx: int): bool {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    let sEnd = net.sockLoopEnd()
+    if sockIdx < 0 || sockIdx >= sEnd {
         return true
     }
-    let s = net.socketsRo()[sockIdx]
+    let s = net.sockPtrRo(sockIdx)[0]
     if s.state == SOCK_FREE || s.state == SOCK_CLOSED {
         return true
     }
     if s.sockKind == SOCK_KIND_UNIX || s.isLoopback {
-        if s.peerSock == SOCK_NONE {
+        if s.peerCore != 0xff {
             return true
         }
-        let p = net.socketsRo()[int(s.peerSock) & SOCK_MASK]
+        if s.peerSock == SOCK_NONE || int(s.peerSock) >= sEnd {
+            return true
+        }
+        let p = net.sockPtrRo(int(s.peerSock))[0]
         if p.state == SOCK_FREE || p.state == SOCK_CLOSED {
             return true
         }
@@ -818,9 +945,10 @@ pub fn (net: &CoreNet) hasTxSpaceOrClosed(sockIdx: int): bool {
 
 pub fn (net: &CoreNet) hasPendingRetransmit(): bool {
     if !net.ready || net.activeCount == 0 { return false }
-    for i in 0..MAX_SOCKETS {
-        if net.socketsRo()[i].state == SOCK_FREE { continue }
-        let s = net.socketsRo()[i]
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let s = net.sockPtrRo(i)[0]
+        if s.state == SOCK_FREE { continue }
         if s.state == SOCK_SYN_SENT || ((s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) && s.txTimerActive) {
             return true
         }
@@ -837,12 +965,9 @@ fn (net: mut &CoreNet) writeEthIpHdr(
     proto: byte,
     totalIp: int
 ) {
-    var remoteIp: u32 = 0
-    if true {
-        let ro = net.socketsRo()
-        for i in 0..6 { hdr[i] = ro[sockIdx].remoteMac[i] }
-        remoteIp = ro[sockIdx].remoteIp
-    }
+    let ro = net.sockPtrRo(sockIdx)[0]
+    for i in 0..6 { hdr[i] = ro.remoteMac[i] }
+    let remoteIp = ro.remoteIp
     for i in 0..6 { hdr[6 + i] = net.mac[i] }
     putU16BE(hdr, 12, ETHERTYPE_IPV4)
     hdr[14] = 0x45; hdr[15] = tos
@@ -855,13 +980,13 @@ fn (net: mut &CoreNet) writeEthIpHdr(
 }
 
 fn (net: &CoreNet) writeTcpHdrAt(hdr: mut &[byte], off: int, sockIdx: int, flags: byte, seqNum: u32) {
-    let ro = net.socketsRo()
-    putU16BE(hdr, off + 0, ro[sockIdx].localPort)
-    putU16BE(hdr, off + 2, ro[sockIdx].remotePort)
+    let ro = net.sockPtrRo(sockIdx)[0]
+    putU16BE(hdr, off + 0, ro.localPort)
+    putU16BE(hdr, off + 2, ro.remotePort)
     putU32BE(hdr, off + 4, seqNum)
-    putU32BE(hdr, off + 8, ro[sockIdx].rcvNxt)
+    putU32BE(hdr, off + 8, ro.rcvNxt)
     hdr[off + 12] = 0x50; hdr[off + 13] = flags
-    let used = ro[sockIdx].rxTail -% ro[sockIdx].rxHead
+    let used = ro.rxTail -% ro.rxHead
     let free = if used >= u32(SOCK_BUF_SIZE) { u32(0) } else { u32(SOCK_BUF_SIZE) - used }
     let win  = if free > 65535 { u16(65535) } else { u16(free) }
     putU16BE(hdr, off + 14, win)
@@ -878,7 +1003,7 @@ fn (net: mut &CoreNet) txTcpPayload(
     ringOff: u32,
     plen: int
 ): bool {
-    let remoteIp = net.socketsRo()[sockIdx].remoteIp
+    let remoteIp = net.sockPtrRo(sockIdx)[0].remoteIp
     let lw     = net.getSockLw(pm, sockIdx)
     let isLw   = lw.lwEnabled != 0
     let hdrLen = if isLw { 78 } else { 54 }
@@ -927,12 +1052,12 @@ fn (net: mut &CoreNet) txTcpPayload(
     } else {
         virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth)
     }
-    if sentOk && (flags & TCP_ACK) != 0 { net.sockets()[sockIdx].ackPending = false }
+    if sentOk && (flags & TCP_ACK) != 0 { net.sockPtr(sockIdx)[0].ackPending = false }
     return sentOk
 }
 
 fn (net: mut &CoreNet) sendTcpSegment(pm: arch.PhysMapper, sockIdx: int, flags: byte, payload: &[byte]): bool {
-    return net.txTcpPayload(pm, sockIdx, flags, net.sockets()[sockIdx].sndNxt, payload, 0, 0, len(payload))
+    return net.txTcpPayload(pm, sockIdx, flags, net.sockPtrRo(sockIdx)[0].sndNxt, payload, 0, 0, len(payload))
 }
 
 fn (net: mut &CoreNet) sendTcpZeroCopyScatter(
@@ -949,22 +1074,22 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter(
     let gsoType: byte = if gso { virtio_net.VIRTIO_NET_HDR_GSO_TCPV4 } else { virtio_net.VIRTIO_NET_HDR_GSO_NONE }
     let gsoSize: u16  = if gso { 1460 } else { 0 }
     let csumTcpLen: u16 = if gso { 0 } else { u16(20 + payloadLen) }
-    putU16BE(mut &hdr[0..54], 50, tcpPseudoChecksum(net.guestIp, net.sockets()[sockIdx].remoteIp, csumTcpLen))
+    putU16BE(mut &hdr[0..54], 50, tcpPseudoChecksum(net.guestIp, net.sockPtrRo(sockIdx)[0].remoteIp, csumTcpLen))
     let sentOk = net.dev.txFrameScatter(
         pm, &hdr[0..54], payloadPhys, payloadLen,
         virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType, 54, gsoSize, 34, 16
     )
     if sentOk {
-        net.sockets()[sockIdx].ackPending = false
+        net.sockPtr(sockIdx)[0].ackPending = false
     }
     return sentOk
 }
 
 pub fn (net: &CoreNet) canZeroCopySend(pm: arch.PhysMapper, sockIdx: int, payloadLen: int): bool {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS || payloadLen <= 0 || payloadLen > 4096 {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() || payloadLen <= 0 || payloadLen > 4096 {
         return false
     }
-    let s = net.socketsRo()[sockIdx]
+    let s = net.sockPtrRo(sockIdx)[0]
     return s.sockKind == SOCK_KIND_TCP && !s.isLoopback && !net.isLwEnabled(pm, sockIdx) &&
         (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) &&
         !net.bridge.active && net.dev.txCsumOffload && net.dev.txTso4 &&
@@ -978,44 +1103,46 @@ pub fn (net: mut &CoreNet) tcpSendZeroCopyPhys(
     payloadPhys: u64,
     payloadLen: int
 ): i32 {
-    let segSeq = net.sockets()[sockIdx].sndNxt
+    let segSeq = net.sockPtrRo(sockIdx)[0].sndNxt
     if !net.sendTcpZeroCopyScatter(pm, sockIdx, segSeq, payloadPhys, payloadLen) {
         return -5
     }
-    net.sockets()[sockIdx].zcSeq         = segSeq
-    net.sockets()[sockIdx].zcLen         = u16(payloadLen)
-    net.sockets()[sockIdx].zcPhys        = payloadPhys
-    net.sockets()[sockIdx].zcPending     = true
-    net.sockets()[sockIdx].txRetries     = byte(0)
-    net.sockets()[sockIdx].txRetryTick   = net.tick
-    net.sockets()[sockIdx].txTimerActive = true
-    net.sockets()[sockIdx].sndNxt        = segSeq +% u32(payloadLen)
-    net.sockets()[sockIdx].sndWriteSeq   = net.sockets()[sockIdx].sndNxt
+    let curTick = net.tick
+    let s = net.sockPtr(sockIdx)
+    s[0].zcSeq         = segSeq
+    s[0].zcLen         = u16(payloadLen)
+    s[0].zcPhys        = payloadPhys
+    s[0].zcPending     = true
+    s[0].txRetries     = byte(0)
+    s[0].txRetryTick   = curTick
+    s[0].txTimerActive = true
+    s[0].sndNxt        = segSeq +% u32(payloadLen)
+    s[0].sndWriteSeq   = s[0].sndNxt
     return i32(payloadLen)
 }
 
 pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
-    let socks0 = net.socketsRo()
-    let txBufPhys = socks0[sockIdx].txBufPhys
-    if socks0[sockIdx].sockKind != SOCK_KIND_TCP || socks0[sockIdx].isLoopback || txBufPhys == 0 || socks0[sockIdx].zcPending {
+    let s0 = net.sockPtrRo(sockIdx)[0]
+    let txBufPhys = s0.txBufPhys
+    if s0.sockKind != SOCK_KIND_TCP || s0.isLoopback || txBufPhys == 0 || s0.zcPending {
         return
     }
-    let st = socks0[sockIdx].state
+    let st = s0.state
     if st != SOCK_ESTABLISHED && st != SOCK_CLOSE_WAIT {
         return
     }
-    let pw = socks0[sockIdx].peerWnd
+    let pw = s0.peerWnd
     let effWnd: u32 = if pw < 32768 { pw } else { 32768 }
     let isLw        = net.isLwEnabled(pm, sockIdx)
     let useTso4     = !net.bridge.active && net.dev.txCsumOffload && net.dev.txTso4 && !isLw
     let maxMss      = if isLw { u32(TCP_VIP_MSS) } else { u32(TCP_MAX_MSS) }
     var empty: [1]byte = [0; 1]
     while true {
-        let ro       = net.socketsRo()
-        let curNxt   = ro[sockIdx].sndNxt
-        let curUna   = ro[sockIdx].sndUna
-        let curWseq  = ro[sockIdx].sndWriteSeq
-        let curHead  = ro[sockIdx].txHead
+        let ro       = net.sockPtrRo(sockIdx)[0]
+        let curNxt   = ro.sndNxt
+        let curUna   = ro.sndUna
+        let curWseq  = ro.sndWriteSeq
+        let curHead  = ro.txHead
         let inFlight = curNxt -% curUna
         let unsent   = curWseq -% curNxt
         if unsent == 0 || inFlight >= effWnd {
@@ -1045,12 +1172,12 @@ pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
             }
         }
         let curTick = net.tick
-        let socks = net.sockets()
-        socks[sockIdx].sndNxt = curNxt +% stepU32
-        if !socks[sockIdx].txTimerActive {
-            socks[sockIdx].txTimerActive = true
-            socks[sockIdx].txRetryTick   = curTick
-            socks[sockIdx].txRetries     = 0
+        let sMut = net.sockPtr(sockIdx)
+        sMut[0].sndNxt = curNxt +% stepU32
+        if !sMut[0].txTimerActive {
+            sMut[0].txTimerActive = true
+            sMut[0].txRetryTick   = curTick
+            sMut[0].txRetries     = 0
         }
     }
 }
@@ -1076,19 +1203,50 @@ fn copyToPhysFast(pm: arch.PhysMapper, dstPhys: u64, src: &[byte], srcOff: int, 
 }
 
 fn (net: mut &CoreNet) detachPeerOnClose(sockIdx: int) {
-    let pIdxU16 = net.sockets()[sockIdx].peerSock
-    if pIdxU16 == SOCK_NONE {
+    let s = net.sockPtrRo(sockIdx)[0]
+    let pIdxU16 = s.peerSock
+    if pIdxU16 == SOCK_NONE || s.peerCore != 0xff {
+        net.sockPtr(sockIdx)[0].peerSock = SOCK_NONE
         return
     }
-    let pIdx = int(pIdxU16) & SOCK_MASK
-    if net.sockets()[pIdx].state != SOCK_FREE && net.sockets()[pIdx].peerSock == u16(sockIdx) {
-        net.sockets()[pIdx].peerFin  = true
-        net.sockets()[pIdx].peerSock = SOCK_NONE
-        if net.sockets()[pIdx].state == SOCK_ESTABLISHED {
-            net.sockets()[pIdx].state = SOCK_CLOSE_WAIT
+    let pIdx = int(pIdxU16)
+    if pIdx < net.sockLoopEnd() && net.sockPtrRo(pIdx)[0].state != SOCK_FREE && net.sockPtrRo(pIdx)[0].peerSock == u16(sockIdx) {
+        net.sockPtr(pIdx)[0].peerFin  = true
+        net.sockPtr(pIdx)[0].peerSock = SOCK_NONE
+        if net.sockPtrRo(pIdx)[0].state == SOCK_ESTABLISHED {
+            net.sockPtr(pIdx)[0].state = SOCK_CLOSE_WAIT
         }
+        net.recordEpollNotify(pIdx)
     }
-    net.sockets()[sockIdx].peerSock = SOCK_NONE
+    net.sockPtr(sockIdx)[0].peerSock = SOCK_NONE
+}
+
+pub fn (net: mut &CoreNet) pushRxRingBytes(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    data: &[byte]
+): i32 {
+    let sEnd = net.sockLoopEnd()
+    if sockIdx < 0 || sockIdx >= sEnd { return -9 }
+    let p = net.sockPtrRo(sockIdx)[0]
+    if p.state == SOCK_FREE || p.state == SOCK_CLOSED { return -32 }
+    let total = len(data)
+    if total == 0 { return 0 }
+    let used = p.rxTail -% p.rxHead
+    let free = if used >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(used) }
+    if free == 0 { return -11 }
+    let toCopy = if total < free { total } else { free }
+    let rxP = net.ensureRxBuf(pool, pm, sockIdx)
+    if rxP == 0 { return -12 }
+    let ring = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
+    let tail = p.rxTail
+    for i in 0..toCopy {
+        ring[int(tail +% u32(i)) & SOCK_BUF_MASK] = data[i]
+    }
+    net.sockPtr(sockIdx)[0].rxTail = tail +% u32(toCopy)
+    net.recordEpollNotify(sockIdx)
+    return i32(toCopy)
 }
 
 pub fn (net: mut &CoreNet) tcpQueueData(
@@ -1097,10 +1255,11 @@ pub fn (net: mut &CoreNet) tcpQueueData(
     sockIdx: int,
     data: &[byte]
 ): i32 {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    let sEnd = net.sockLoopEnd()
+    if sockIdx < 0 || sockIdx >= sEnd {
         return -9 // -EBADF
     }
-    let s = net.sockets()[sockIdx]
+    let s = net.sockPtrRo(sockIdx)[0]
     if s.state == SOCK_CLOSED || s.state == SOCK_FREE {
         if net.isSockStale(pm, sockIdx) { return -104 }
         return -32 // -EPIPE
@@ -1109,33 +1268,14 @@ pub fn (net: mut &CoreNet) tcpQueueData(
         return -107 // -ENOTCONN
     }
     if s.sockKind == SOCK_KIND_UNIX || s.isLoopback {
-        if s.peerSock == SOCK_NONE {
+        if s.peerCore != byte(0xff) {
+            return -107
+        }
+        if s.peerSock == SOCK_NONE || int(s.peerSock) >= sEnd {
             return -32 // -EPIPE
         }
-        let pIdx = int(s.peerSock) & SOCK_MASK
-        let p    = net.sockets()[pIdx]
-        if p.state == SOCK_FREE || p.state == SOCK_CLOSED {
-            return -32 // -EPIPE
-        }
-        let total = len(data)
-        if total == 0 {
-            return 0
-        }
-        let used = p.rxTail -% p.rxHead
-        let free = if used >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(used) }
-        if free == 0 {
-            return -11 // -EAGAIN
-        }
-        let toCopy = if total < free { total } else { free }
-        let rxP = net.ensureRxBuf(pool, pm, pIdx)
-        if rxP == 0 { return -12 }
-        let ring   = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-        let tail   = p.rxTail
-        for i in 0..toCopy {
-            ring[int(tail +% u32(i)) & SOCK_BUF_MASK] = data[i]
-        }
-        net.sockets()[pIdx].rxTail = tail +% u32(toCopy)
-        return i32(toCopy)
+        let res = net.pushRxRingBytes(pool, pm, int(s.peerSock), data)
+        return res
     }
     let txP = net.ensureTxBuf(pool, pm, sockIdx)
     if txP == 0 {
@@ -1159,7 +1299,7 @@ pub fn (net: mut &CoreNet) tcpQueueData(
     if toQueue > n1 {
         copyToPhysFast(pm, txP, data, n1, toQueue - n1)
     }
-    net.sockets()[sockIdx].sndWriteSeq = s.sndWriteSeq +% u32(toQueue)
+    net.sockPtr(sockIdx)[0].sndWriteSeq = s.sndWriteSeq +% u32(toQueue)
     return i32(toQueue)
 }
 
@@ -1177,30 +1317,32 @@ pub fn (net: mut &CoreNet) tcpSendData(
 }
 
 pub fn (net: mut &CoreNet) tcpClose(pm: arch.PhysMapper, sockIdx: int) {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return
     }
-    let st = net.sockets()[sockIdx].state
+    let st = net.sockPtrRo(sockIdx)[0].state
     if st == SOCK_ESTABLISHED || st == SOCK_CLOSE_WAIT {
-        if net.sockets()[sockIdx].sockKind == SOCK_KIND_UNIX || net.sockets()[sockIdx].isLoopback {
+        if net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_UNIX || net.sockPtrRo(sockIdx)[0].isLoopback {
             net.detachPeerOnClose(sockIdx)
-            net.sockets()[sockIdx].state = SOCK_CLOSED
-        } else if net.sockets()[sockIdx].sockKind == SOCK_KIND_TCP {
+            net.sockPtr(sockIdx)[0].state = SOCK_CLOSED
+        } else if net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_TCP {
             net.txDrain(pm, sockIdx)
             var empty: [1]byte = [0; 1]
             let _ = net.sendTcpSegment(pm, sockIdx, TCP_FIN | TCP_ACK, &empty[0..0])
-            net.sockets()[sockIdx].sndNxt = net.sockets()[sockIdx].sndNxt +% 1
-            net.sockets()[sockIdx].state  = SOCK_CLOSED
+            net.sockPtr(sockIdx)[0].sndNxt = net.sockPtrRo(sockIdx)[0].sndNxt +% 1
+            net.sockPtr(sockIdx)[0].state  = SOCK_CLOSED
         }
     }
 }
 
 pub fn (net: mut &CoreNet) maybeSendWindowAck(pm: arch.PhysMapper, sockIdx: int, prevFree: int, newFree: int) {
-    let ro = net.socketsRo()
-    if !ro[sockIdx].isLoopback && ro[sockIdx].sockKind == SOCK_KIND_TCP && ro[sockIdx].state == SOCK_ESTABLISHED &&
+    let ro = net.sockPtrRo(sockIdx)[0]
+    if !ro.isLoopback && ro.sockKind == SOCK_KIND_TCP && ro.state == SOCK_ESTABLISHED &&
        prevFree < 16384 && newFree >= 16384 {
         var empty: [1]byte = [0; 1]
         let _ = net.sendTcpSegment(pm, sockIdx, TCP_ACK, &empty[0..0])
+    } else if (ro.isLoopback || ro.sockKind == SOCK_KIND_UNIX) && ro.peerCore == byte(0xff) && ro.peerSock != SOCK_NONE && newFree > prevFree {
+        net.recordEpollNotify(int(ro.peerSock))
     }
 }
 
@@ -1209,29 +1351,22 @@ pub fn (net: mut &CoreNet) tcpRead(
     sockIdx: int,
     dst: mut &[byte]
 ): i32 {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return -9 // -EBADF
     }
-    var head: u32 = 0
-    var tail: u32 = 0
-    var avail: u32 = 0
-    var rxBuf: u64 = 0
-    if true {
-        let ro0 = net.socketsRo()
-        head = ro0[sockIdx].rxHead
-        tail = ro0[sockIdx].rxTail
-        avail = tail -% head
-        rxBuf = ro0[sockIdx].rxBufPhys
-        if avail == 0 {
-            let st = ro0[sockIdx].state
-            if st == SOCK_CLOSED && net.isSockStale(pm, sockIdx) { return -104 }
-            if ro0[sockIdx].peerFin || st == SOCK_CLOSE_WAIT || st == SOCK_CLOSED || st == SOCK_FREE {
-                return 0
-            }
-            return -11 // -EAGAIN
+    let ro0 = net.sockPtrRo(sockIdx)[0]
+    let head = ro0.rxHead
+    let tail = ro0.rxTail
+    let avail = tail -% head
+    let rxBuf = ro0.rxBufPhys
+    if avail == 0 {
+        let st = ro0.state
+        if st == SOCK_CLOSED && net.isSockStale(pm, sockIdx) { return -104 }
+        if ro0.peerFin || st == SOCK_CLOSE_WAIT || st == SOCK_CLOSED || st == SOCK_FREE {
+            return 0
         }
+        return -11 // -EAGAIN
     }
-    if avail == 0 { return -11 }
     let prevFree = if avail >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(avail) }
     let req  = len(dst)
     let take = if req < int(avail) { req } else { int(avail) }
@@ -1239,7 +1374,7 @@ pub fn (net: mut &CoreNet) tcpRead(
     for i in 0..take {
         dst[i] = ring[int(head +% u32(i)) & SOCK_BUF_MASK]
     }
-    net.sockets()[sockIdx].rxHead = head +% u32(take)
+    net.sockPtr(sockIdx)[0].rxHead = head +% u32(take)
     let newAvail = tail -% (head +% u32(take))
     let newFree  = if newAvail >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(newAvail) }
     net.maybeSendWindowAck(pm, sockIdx, prevFree, newFree)
@@ -1331,20 +1466,23 @@ pub fn (net: mut &CoreNet) tcpConnect(
     dstIp: u32,
     dstPort: u16
 ): i32 {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    let sEnd = net.sockLoopEnd()
+    if sockIdx < 0 || sockIdx >= sEnd {
         return -9 // -EBADF
     }
-    let s = net.sockets()[sockIdx]
+    let s = net.sockPtrRo(sockIdx)[0]
     if s.sockKind == SOCK_KIND_UDP {
-        if net.sockets()[sockIdx].localPort == 0 {
-            net.sockets()[sockIdx].localPort = net.assignEphemeralPort()
+        if s.localPort == 0 {
+            net.sockPtr(sockIdx)[0].localPort = net.assignEphemeralPort()
         }
-        let isLb = (dstIp == LOOPBACK_IP || dstIp == net.guestIp)
-        net.sockets()[sockIdx].remoteIp   = dstIp
-        net.sockets()[sockIdx].remotePort = dstPort
-        net.sockets()[sockIdx].isLoopback = isLb
-        net.sockets()[sockIdx].localIp    = if isLb { dstIp } else { net.guestIp }
-        net.sockets()[sockIdx].state      = SOCK_ESTABLISHED
+        let gIp = net.guestIp
+        let isLb = (dstIp == LOOPBACK_IP || dstIp == gIp)
+        let sMut = net.sockPtr(sockIdx)
+        sMut[0].remoteIp   = dstIp
+        sMut[0].remotePort = dstPort
+        sMut[0].isLoopback = isLb
+        sMut[0].localIp    = if isLb { dstIp } else { gIp }
+        sMut[0].state      = SOCK_ESTABLISHED
         return 0
     }
     if s.sockKind != SOCK_KIND_TCP {
@@ -1359,15 +1497,15 @@ pub fn (net: mut &CoreNet) tcpConnect(
     if dstPort == 0 {
         return -111 // -ECONNREFUSED
     }
-    if net.sockets()[sockIdx].localPort == 0 {
-        net.sockets()[sockIdx].localPort = net.assignEphemeralPort()
+    if net.sockPtrRo(sockIdx)[0].localPort == 0 {
+        net.sockPtr(sockIdx)[0].localPort = net.assignEphemeralPort()
     }
 
     // Loopback (127.0.0.1 or local guestIp)
     if dstIp == LOOPBACK_IP || dstIp == net.guestIp {
         var listenIdx: int = -1
-        for i in 0..MAX_SOCKETS {
-            let ls = net.sockets()[i]
+        for i in 0..sEnd {
+            let ls = net.sockPtrRo(i)[0]
             if ls.state == SOCK_LISTEN && ls.sockKind == SOCK_KIND_TCP && ls.localPort == dstPort &&
                (ls.localIp == 0 || ls.localIp == dstIp) {
                 listenIdx = i
@@ -1381,23 +1519,27 @@ pub fn (net: mut &CoreNet) tcpConnect(
         if childIdx < 0 {
             return -11 // -EAGAIN
         }
-        let cliPort = net.sockets()[sockIdx].localPort
-        net.sockets()[childIdx].state        = SOCK_ESTABLISHED
-        net.sockets()[childIdx].listenParent = u16(listenIdx)
-        net.sockets()[childIdx].accepted     = false
-        net.sockets()[childIdx].isLoopback   = true
-        net.sockets()[childIdx].peerSock     = u16(sockIdx)
-        net.sockets()[childIdx].localIp      = dstIp
-        net.sockets()[childIdx].localPort    = dstPort
-        net.sockets()[childIdx].remoteIp     = dstIp
-        net.sockets()[childIdx].remotePort   = cliPort
+        let cliPort = net.sockPtrRo(sockIdx)[0].localPort
+        let chMut = net.sockPtr(childIdx)
+        chMut[0].state        = SOCK_ESTABLISHED
+        chMut[0].listenParent = u16(listenIdx)
+        chMut[0].accepted     = false
+        chMut[0].isLoopback   = true
+        chMut[0].peerSock     = u16(sockIdx)
+        chMut[0].peerCore     = byte(0xff)
+        chMut[0].localIp      = dstIp
+        chMut[0].localPort    = dstPort
+        chMut[0].remoteIp     = dstIp
+        chMut[0].remotePort   = cliPort
 
-        net.sockets()[sockIdx].state      = SOCK_ESTABLISHED
-        net.sockets()[sockIdx].isLoopback = true
-        net.sockets()[sockIdx].peerSock   = u16(childIdx)
-        net.sockets()[sockIdx].localIp    = dstIp
-        net.sockets()[sockIdx].remoteIp   = dstIp
-        net.sockets()[sockIdx].remotePort = dstPort
+        let clMut = net.sockPtr(sockIdx)
+        clMut[0].state      = SOCK_ESTABLISHED
+        clMut[0].isLoopback = true
+        clMut[0].peerSock   = u16(childIdx)
+        clMut[0].peerCore   = byte(0xff)
+        clMut[0].localIp    = dstIp
+        clMut[0].remoteIp   = dstIp
+        clMut[0].remotePort = dstPort
         return 0
     }
 
@@ -1406,32 +1548,37 @@ pub fn (net: mut &CoreNet) tcpConnect(
         return -101 // -ENETUNREACH
     }
 
-    net.sockets()[sockIdx].localIp       = net.guestIp
-    net.sockets()[sockIdx].remoteIp      = dstIp
-    net.sockets()[sockIdx].remotePort    = dstPort
-    net.sockets()[sockIdx].isLoopback    = false
-    net.sockets()[sockIdx].state         = SOCK_SYN_SENT
-    let isn                            = net.nextTcpIsn()
-    net.sockets()[sockIdx].sndNxt        = isn
-    net.sockets()[sockIdx].sndUna        = isn
-    net.sockets()[sockIdx].sndWriteSeq   = isn
-    net.sockets()[sockIdx].txHead        = u32(0)
-    net.sockets()[sockIdx].peerWnd       = u32(65535)
+    let gIp = net.guestIp
+    let isn = net.nextTcpIsn()
     net.tick += 1
-    net.sockets()[sockIdx].synTick       = net.tick
-    net.sockets()[sockIdx].synRetries    = byte(0)
-    net.sockets()[sockIdx].synSent       = false
-    net.sockets()[sockIdx].txTimerActive = false
-    net.sockets()[sockIdx].zcPending     = false
+    let curTick = net.tick
+    if true {
+        let sMut = net.sockPtr(sockIdx)
+        sMut[0].localIp       = gIp
+        sMut[0].remoteIp      = dstIp
+        sMut[0].remotePort    = dstPort
+        sMut[0].isLoopback    = false
+        sMut[0].state         = SOCK_SYN_SENT
+        sMut[0].sndNxt        = isn
+        sMut[0].sndUna        = isn
+        sMut[0].sndWriteSeq   = isn
+        sMut[0].txHead        = u32(0)
+        sMut[0].peerWnd       = u32(65535)
+        sMut[0].synTick       = curTick
+        sMut[0].synRetries    = byte(0)
+        sMut[0].synSent       = false
+        sMut[0].txTimerActive = false
+        sMut[0].zcPending     = false
+    }
 
     let hop = net.nextHopIp(dstIp)
     var dstMac: [6]byte = [0; 6]
     if net.lookupArp(hop, mut &dstMac) {
-        for m in 0..6 { net.sockets()[sockIdx].remoteMac[m] = dstMac[m] }
+        for m in 0..6 { net.sockPtr(sockIdx)[0].remoteMac[m] = dstMac[m] }
         var empty: [1]byte = [0; 1]
         let _ = net.sendTcpSegment(pm, sockIdx, TCP_SYN, &empty[0..0])
-        net.sockets()[sockIdx].sndNxt  = net.sockets()[sockIdx].sndNxt +% 1
-        net.sockets()[sockIdx].synSent = true
+        net.sockPtr(sockIdx)[0].sndNxt  = net.sockPtrRo(sockIdx)[0].sndNxt +% 1
+        net.sockPtr(sockIdx)[0].synSent = true
     } else {
         net.sendArpRequest(pm, hop)
     }
@@ -1443,63 +1590,64 @@ pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
         return
     }
     var empty: [1]byte = [0; 1]
-    for i in 0..MAX_SOCKETS {
-        if net.sockets()[i].state == SOCK_FREE { continue }
-        let s = net.sockets()[i]
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let s = net.sockPtrRo(i)[0]
+        if s.state == SOCK_FREE { continue }
         if s.state == SOCK_SYN_SENT {
             if (net.tick -% s.synTick) >= 40 {
                 if s.synRetries >= 6 {
-                    net.sockets()[i].state    = SOCK_CLOSED
-                    net.sockets()[i].pendingErr       = byte(110) // ETIMEDOUT
+                    net.sockPtr(i)[0].state    = SOCK_CLOSED
+                    net.sockPtr(i)[0].pendingErr = byte(110) // ETIMEDOUT
                 } else {
-                    net.sockets()[i].synRetries += 1
-                    net.sockets()[i].synTick     = net.tick
+                    net.sockPtr(i)[0].synRetries += 1
+                    net.sockPtr(i)[0].synTick     = net.tick
                     let hop = net.nextHopIp(s.remoteIp)
                     var dstMac: [6]byte = [0; 6]
                     if !net.lookupArp(hop, mut &dstMac) {
                         net.sendArpRequest(pm, hop)
                     } else if !s.synSent {
-                        for m in 0..6 { net.sockets()[i].remoteMac[m] = dstMac[m] }
-                        net.sockets()[i].sndUna      = net.sockets()[i].sndNxt
-                        net.sockets()[i].sndWriteSeq = net.sockets()[i].sndNxt
+                        for m in 0..6 { net.sockPtr(i)[0].remoteMac[m] = dstMac[m] }
+                        net.sockPtr(i)[0].sndUna      = s.sndNxt
+                        net.sockPtr(i)[0].sndWriteSeq = s.sndNxt
                         let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
-                        net.sockets()[i].sndNxt  = net.sockets()[i].sndNxt +% 1
-                        net.sockets()[i].synSent = true
+                        net.sockPtr(i)[0].sndNxt  = s.sndNxt +% 1
+                        net.sockPtr(i)[0].synSent = true
                     } else {
-                        net.sockets()[i].sndNxt = net.sockets()[i].sndNxt -% 1
+                        net.sockPtr(i)[0].sndNxt = s.sndNxt -% 1
                         let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
-                        net.sockets()[i].sndNxt = net.sockets()[i].sndNxt +% 1
+                        net.sockPtr(i)[0].sndNxt = s.sndNxt
                     }
                 }
             }
         } else if (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) &&
                   s.sockKind == SOCK_KIND_TCP && !s.isLoopback {
             if s.ackPending && u16(net.tick & 0xffff) != s.ackTick {
-                net.sockets()[i].ackPending = false
+                net.sockPtr(i)[0].ackPending = false
                 let _ = net.sendTcpSegment(pm, i, TCP_ACK, &empty[0..0])
             }
             if s.txTimerActive {
                 if s.sndNxt == s.sndUna && !s.zcPending {
-                    net.sockets()[i].txTimerActive = false
-                    net.sockets()[i].txRetries     = byte(0)
+                    net.sockPtr(i)[0].txTimerActive = false
+                    net.sockPtr(i)[0].txRetries     = byte(0)
                 } else if (net.tick -% s.txRetryTick) >= 40 {
                     if s.txRetries >= 6 {
-                        net.sockets()[i].txTimerActive = false
-                        net.sockets()[i].zcPending     = false
-                        net.sockets()[i].state         = SOCK_CLOSED
-                        net.sockets()[i].pendingErr            = byte(110) // ETIMEDOUT
+                        net.sockPtr(i)[0].txTimerActive = false
+                        net.sockPtr(i)[0].zcPending     = false
+                        net.sockPtr(i)[0].state         = SOCK_CLOSED
+                        net.sockPtr(i)[0].pendingErr    = byte(110) // ETIMEDOUT
                     } else {
-                        net.sockets()[i].txRetries  += 1
-                        net.sockets()[i].txRetryTick = net.tick
+                        net.sockPtr(i)[0].txRetries  += 1
+                        net.sockPtr(i)[0].txRetryTick = net.tick
                         if s.zcPending {
                             let _ = net.sendTcpZeroCopyScatter(pm, i, s.zcSeq, s.zcPhys, int(s.zcLen))
                         } else if s.peerWnd == 0 && (s.sndWriteSeq -% s.sndUna) > 0 {
-                            net.sockets()[i].peerWnd = u32(1)
-                            net.sockets()[i].sndNxt  = s.sndUna
+                            net.sockPtr(i)[0].peerWnd = u32(1)
+                            net.sockPtr(i)[0].sndNxt  = s.sndUna
                             net.txDrain(pm, i)
-                            net.sockets()[i].peerWnd = u32(0)
+                            net.sockPtr(i)[0].peerWnd = u32(0)
                         } else {
-                            net.sockets()[i].sndNxt = s.sndUna
+                            net.sockPtr(i)[0].sndNxt = s.sndUna
                             net.txDrain(pm, i)
                         }
                     }
@@ -1511,9 +1659,10 @@ pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
 
 pub fn (net: &CoreNet) hasPendingAck(): bool {
     if !net.ready { return false }
-    for i in 0..MAX_SOCKETS {
-        if net.socketsRo()[i].state == SOCK_FREE { continue }
-        let s = net.socketsRo()[i]
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let s = net.sockPtrRo(i)[0]
+        if s.state == SOCK_FREE { continue }
         if (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) &&
            s.sockKind == SOCK_KIND_TCP && !s.isLoopback && s.ackPending {
             return true
@@ -1527,14 +1676,13 @@ fn (net: mut &CoreNet) udpSendToLoopback(
 ): i32 {
     let plen = len(data)
     var dstIdx: int = -1
-    if true {
-        let ro = net.socketsRo()
-        for i in 0..MAX_SOCKETS {
-            if ro[i].state != SOCK_FREE && ro[i].sockKind == SOCK_KIND_UDP && ro[i].localPort == dstPort &&
-               (ro[i].localIp == 0 || ro[i].localIp == dstIp) {
-                dstIdx = i
-                break
-            }
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let ro = net.sockPtrRo(i)[0]
+        if ro.state != SOCK_FREE && ro.sockKind == SOCK_KIND_UDP && ro.localPort == dstPort &&
+           (ro.localIp == 0 || ro.localIp == dstIp) {
+            dstIdx = i
+            break
         }
     }
     if dstIdx < 0 { return i32(plen) }
@@ -1543,12 +1691,12 @@ fn (net: mut &CoreNet) udpSendToLoopback(
     if rxP == 0 { return -12 }
     let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
     for i in 0..copyLen { ring[i] = data[i] }
-    let socks = net.sockets()
-    socks[dstIdx].rxHead     = 0
-    socks[dstIdx].rxTail     = u32(copyLen)
-    socks[dstIdx].udpSrcIp   = dstIp
-    socks[dstIdx].udpSrcPort = srcPort
-    socks[dstIdx].udpMsgLen  = u16(copyLen)
+    let sMut = net.sockPtr(dstIdx)
+    sMut[0].rxHead     = 0
+    sMut[0].rxTail     = u32(copyLen)
+    sMut[0].udpSrcIp   = dstIp
+    sMut[0].udpSrcPort = srcPort
+    sMut[0].udpMsgLen  = u16(copyLen)
     return i32(copyLen)
 }
 
@@ -1560,19 +1708,19 @@ pub fn (net: mut &CoreNet) udpSendTo(
     dstIp: u32,
     dstPort: u16
 ): i32 {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return -9 // -EBADF
     }
     if dstIp == 0 || dstPort == 0 {
         return -22 // -EINVAL
     }
-    if net.socketsRo()[sockIdx].sockKind != SOCK_KIND_UDP {
+    if net.sockPtrRo(sockIdx)[0].sockKind != SOCK_KIND_UDP {
         return -95 // -EOPNOTSUPP
     }
-    var srcPort = net.socketsRo()[sockIdx].localPort
+    var srcPort = net.sockPtrRo(sockIdx)[0].localPort
     if srcPort == 0 {
         srcPort = net.assignEphemeralPort()
-        net.sockets()[sockIdx].localPort = srcPort
+        net.sockPtr(sockIdx)[0].localPort = srcPort
     }
     let plen = len(data)
 
@@ -1663,27 +1811,29 @@ pub fn (net: mut &CoreNet) udpRecvFrom(
     srcIpOut: mut &u32,
     srcPortOut: mut &u16
 ): i32 {
-    if sockIdx < 0 || sockIdx >= MAX_SOCKETS {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return -9 // -EBADF
     }
-    if net.sockets()[sockIdx].sockKind != SOCK_KIND_UDP {
+    let s0 = net.sockPtrRo(sockIdx)[0]
+    if s0.sockKind != SOCK_KIND_UDP {
         return -95 // -EOPNOTSUPP
     }
-    if net.sockets()[sockIdx].rxTail == net.sockets()[sockIdx].rxHead {
+    if s0.rxTail == s0.rxHead {
         return -11 // -EAGAIN
     }
-    let avail = int(net.sockets()[sockIdx].udpMsgLen)
+    let avail = int(s0.udpMsgLen)
     let req   = len(dst)
     let take  = if req < avail { req } else { avail }
-    let ring  = pm.sliceMut[byte](net.rxRingPhys(sockIdx), SOCK_BUF_SIZE)
+    let ring  = pm.sliceMut[byte](s0.rxBufPhys, SOCK_BUF_SIZE)
     for i in 0..take {
         dst[i] = ring[i]
     }
-    srcIpOut   = net.sockets()[sockIdx].udpSrcIp
-    srcPortOut = net.sockets()[sockIdx].udpSrcPort
-    net.sockets()[sockIdx].udpMsgLen = u16(0)
-    net.sockets()[sockIdx].rxHead    = u32(0)
-    net.sockets()[sockIdx].rxTail    = u32(0)
+    srcIpOut   = s0.udpSrcIp
+    srcPortOut = s0.udpSrcPort
+    let sMut = net.sockPtr(sockIdx)
+    sMut[0].udpMsgLen = u16(0)
+    sMut[0].rxHead    = u32(0)
+    sMut[0].rxTail    = u32(0)
     return i32(take)
 }
 
@@ -1704,15 +1854,17 @@ fn (net: mut &CoreNet) handleArp(pm: arch.PhysMapper, frame: &[byte]) {
         var mac: [6]byte = [0; 6]
         if net.lookupArp(senderIp, mut &mac) {
             var empty: [1]byte = [0; 1]
-            for i in 0..MAX_SOCKETS {
-                if net.sockets()[i].state == SOCK_SYN_SENT && !net.sockets()[i].synSent &&
-                   net.nextHopIp(net.sockets()[i].remoteIp) == senderIp {
-                    for m in 0..6 { net.sockets()[i].remoteMac[m] = mac[m] }
-                    net.sockets()[i].sndUna = net.sockets()[i].sndNxt
+            let sEnd = net.sockLoopEnd()
+            for i in 0..sEnd {
+                let s = net.sockPtrRo(i)[0]
+                if s.state == SOCK_SYN_SENT && !s.synSent &&
+                   net.nextHopIp(s.remoteIp) == senderIp {
+                    for m in 0..6 { net.sockPtr(i)[0].remoteMac[m] = mac[m] }
+                    net.sockPtr(i)[0].sndUna = s.sndNxt
                     let _ = net.sendTcpSegment(pm, i, TCP_SYN, &empty[0..0])
-                    net.sockets()[i].sndNxt  = net.sockets()[i].sndNxt +% 1
-                    net.sockets()[i].synSent = true
-                    net.sockets()[i].synTick = net.tick
+                    net.sockPtr(i)[0].sndNxt  = s.sndNxt +% 1
+                    net.sockPtr(i)[0].synSent = true
+                    net.sockPtr(i)[0].synTick = net.tick
                 }
             }
         }
@@ -1818,13 +1970,12 @@ fn (net: mut &CoreNet) handleTcpSyn(
 ) {
     if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
         var listenIdx: int = -1
-        if true {
-            let ro = net.socketsRo()
-            for i in 0..MAX_SOCKETS {
-                if ro[i].state == SOCK_LISTEN && ro[i].sockKind == SOCK_KIND_TCP && ro[i].localPort == dstPort {
-                    listenIdx = i
-                    break
-                }
+        let sEnd = net.sockLoopEnd()
+        for i in 0..sEnd {
+            let ro = net.sockPtrRo(i)[0]
+            if ro.state == SOCK_LISTEN && ro.sockKind == SOCK_KIND_TCP && ro.localPort == dstPort {
+                listenIdx = i
+                break
             }
         }
         if listenIdx < 0 {
@@ -1838,7 +1989,7 @@ fn (net: mut &CoreNet) handleTcpSyn(
             }
             if lwQos == 1 { net.markSlaBoost(lLw.ownerTcb) }
         } else if lLw.lwEnabled != 0 { return }
-        let childIdx = net.allocSocketSlot()
+        let childIdx = net.allocSocketSlotGrow(pool, pm)
         if childIdx < 0 { return }
         net.clearSockLw(pm, childIdx)
         if lLw.lwEnabled != 0 {
@@ -1849,30 +2000,33 @@ fn (net: mut &CoreNet) handleTcpSyn(
         }
         let isn = net.nextTcpIsn()
         let guestIp = net.guestIp
+        let lNoDelay = net.sockPtrRo(listenIdx)[0].noDelay
         if true {
-            let socks = net.sockets()
-            socks[childIdx].state        = SOCK_SYN_RCVD
-            socks[childIdx].noDelay      = socks[listenIdx].noDelay
-            socks[childIdx].sockKind     = SOCK_KIND_TCP
-            socks[childIdx].listenParent = u16(listenIdx)
-            socks[childIdx].localIp      = guestIp
-            socks[childIdx].localPort    = dstPort
-            socks[childIdx].remotePort   = srcPort
-            socks[childIdx].remoteIp     = srcIp
+            let ch = net.sockPtr(childIdx)
+            ch[0].state        = SOCK_SYN_RCVD
+            ch[0].noDelay      = lNoDelay
+            ch[0].sockKind     = SOCK_KIND_TCP
+            ch[0].listenParent = u16(listenIdx)
+            ch[0].localIp      = guestIp
+            ch[0].localPort    = dstPort
+            ch[0].remotePort   = srcPort
+            ch[0].remoteIp     = srcIp
             for m in 0..6 {
-                socks[childIdx].remoteMac[m] = frame[6 + m]
+                ch[0].remoteMac[m] = frame[6 + m]
             }
-            socks[childIdx].rcvNxt      = seq +% 1
-            socks[childIdx].peerWnd     = u32(getU16BE(frame, tcpOff + 14))
-            socks[childIdx].sndNxt      = isn
-            socks[childIdx].sndUna      = isn
-            socks[childIdx].sndWriteSeq = isn
+            ch[0].rcvNxt      = seq +% 1
+            ch[0].peerWnd     = u32(getU16BE(frame, tcpOff + 14))
+            ch[0].sndNxt      = isn
+            ch[0].sndUna      = isn
+            ch[0].sndWriteSeq = isn
         }
         net.activeCount += 1
         net.tick += 1
         var empty: [1]byte = [0; 1]
         let _ = net.sendTcpSegment(pm, childIdx, TCP_SYN | TCP_ACK, &empty[0..0])
-        net.sockets()[childIdx].sndNxt = net.socketsRo()[childIdx].sndNxt +% 1
+        let nSnd = net.sockPtrRo(childIdx)[0].sndNxt +% 1
+        net.sockPtr(childIdx)[0].sndNxt = nSnd
+        net.recordEpollNotify(listenIdx)
     } else if fromLw {
         net.sendLwStaleNack(pm, srcIp, &frame[6..12], lwSvcId, lwGen)
     }
@@ -1884,36 +2038,39 @@ fn (net: mut &CoreNet) handleTcpEstablished(
 ) {
     if (flags & TCP_ACK) != 0 {
         var doDrain = false
+        var txFreed = false
         let curTick = net.tick
         if true {
-            let socks = net.sockets()
-            socks[matchIdx].peerWnd = u32(getU16BE(frame, tcpOff + 14))
-            let una = socks[matchIdx].sndUna
-            let nxt = socks[matchIdx].sndNxt
+            let s = net.sockPtr(matchIdx)
+            s[0].peerWnd = u32(getU16BE(frame, tcpOff + 14))
+            let una = s[0].sndUna
+            let nxt = s[0].sndNxt
             if (ack -% una) > 0 && (ack -% una) < 0x8000_0000 && (nxt -% ack) < 0x8000_0000 {
                 let acked = ack -% una
-                socks[matchIdx].sndUna = ack
-                socks[matchIdx].txHead = socks[matchIdx].txHead +% acked
-                if socks[matchIdx].zcPending {
-                    let endSeq = socks[matchIdx].zcSeq +% u32(socks[matchIdx].zcLen)
+                s[0].sndUna = ack
+                s[0].txHead = s[0].txHead +% acked
+                txFreed = true
+                if s[0].zcPending {
+                    let endSeq = s[0].zcSeq +% u32(s[0].zcLen)
                     if (ack -% endSeq) < 0x8000_0000 {
-                        socks[matchIdx].zcPending = false
-                        socks[matchIdx].zcPhys    = 0
+                        s[0].zcPending = false
+                        s[0].zcPhys    = 0
                     }
                 }
-                if socks[matchIdx].sndUna == socks[matchIdx].sndNxt && !socks[matchIdx].zcPending {
-                    socks[matchIdx].txTimerActive = false
-                    socks[matchIdx].txRetries     = 0
+                if s[0].sndUna == s[0].sndNxt && !s[0].zcPending {
+                    s[0].txTimerActive = false
+                    s[0].txRetries     = 0
                 } else {
-                    socks[matchIdx].txRetryTick   = curTick
-                    socks[matchIdx].txRetries     = 0
-                    socks[matchIdx].txTimerActive = true
+                    s[0].txRetryTick   = curTick
+                    s[0].txRetries     = 0
+                    s[0].txTimerActive = true
                 }
             }
-            if !socks[matchIdx].zcPending && socks[matchIdx].sndNxt != socks[matchIdx].sndWriteSeq {
+            if !s[0].zcPending && s[0].sndNxt != s[0].sndWriteSeq {
                 doDrain = true
             }
         }
+        if txFreed { net.recordEpollNotify(matchIdx) }
         if doDrain { net.txDrain(pm, matchIdx) }
     }
     var needAck = false
@@ -1921,12 +2078,12 @@ fn (net: mut &CoreNet) handleTcpEstablished(
         var toCopy: int = 0
         var tail: u32 = 0
         if true {
-            let ro = net.socketsRo()
-            if seq == ro[matchIdx].rcvNxt {
-                let used = ro[matchIdx].rxTail -% ro[matchIdx].rxHead
+            let ro = net.sockPtrRo(matchIdx)[0]
+            if seq == ro.rcvNxt {
+                let used = ro.rxTail -% ro.rxHead
                 let free = if used >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(used) }
                 toCopy = if payloadLen < free { payloadLen } else { free }
-                tail = ro[matchIdx].rxTail
+                tail = ro.rxTail
             } else {
                 needAck = true
             }
@@ -1938,30 +2095,32 @@ fn (net: mut &CoreNet) handleTcpEstablished(
             for i in 0..toCopy {
                 ring[int(tail +% u32(i)) & SOCK_BUF_MASK] = frame[payloadOff + i]
             }
-            let socks = net.sockets()
-            socks[matchIdx].rxTail = tail +% u32(toCopy)
-            socks[matchIdx].rcvNxt = socks[matchIdx].rcvNxt +% u32(toCopy)
+            let s = net.sockPtr(matchIdx)
+            s[0].rxTail = tail +% u32(toCopy)
+            s[0].rcvNxt = s[0].rcvNxt +% u32(toCopy)
+            net.recordEpollNotify(matchIdx)
         }
         let curTick = net.tick
-        let socks = net.sockets()
-        if socks[matchIdx].noDelay || socks[matchIdx].ackPending || payloadLen >= 1024 {
+        let s = net.sockPtr(matchIdx)
+        if s[0].noDelay || s[0].ackPending || payloadLen >= 1024 {
             needAck = true
         } else if !needAck {
-            socks[matchIdx].ackPending = true
-            socks[matchIdx].ackTick    = u16(curTick & 0xffff)
+            s[0].ackPending = true
+            s[0].ackTick    = u16(curTick & 0xffff)
         }
     }
     if (flags & TCP_FIN) != 0 {
-        let socks = net.sockets()
-        if socks[matchIdx].state == SOCK_ESTABLISHED && (seq +% u32(payloadLen)) == socks[matchIdx].rcvNxt {
-            socks[matchIdx].rcvNxt  = socks[matchIdx].rcvNxt +% 1
-            socks[matchIdx].peerFin = true
-            socks[matchIdx].state   = SOCK_CLOSE_WAIT
+        let s = net.sockPtr(matchIdx)
+        if s[0].state == SOCK_ESTABLISHED && (seq +% u32(payloadLen)) == s[0].rcvNxt {
+            s[0].rcvNxt  = s[0].rcvNxt +% 1
+            s[0].peerFin = true
+            s[0].state   = SOCK_CLOSE_WAIT
             needAck = true
+            net.recordEpollNotify(matchIdx)
         }
     }
     if needAck {
-        net.sockets()[matchIdx].ackPending = false
+        net.sockPtr(matchIdx)[0].ackPending = false
         var empty: [1]byte = [0; 1]
         let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &empty[0..0])
     }
@@ -1984,16 +2143,15 @@ fn (net: mut &CoreNet) handleTcp(
 
     // 1. Match active 4-tuple connection socket
     var matchIdx: int = -1
-    if true {
-        let socks = net.socketsRo()
-        for i in 0..MAX_SOCKETS {
-            let st = socks[i].state
-            if (st == SOCK_SYN_RCVD || st == SOCK_SYN_SENT || st == SOCK_ESTABLISHED || st == SOCK_CLOSE_WAIT) &&
-               socks[i].sockKind == SOCK_KIND_TCP && !socks[i].isLoopback &&
-               socks[i].localPort == dstPort && socks[i].remotePort == srcPort && socks[i].remoteIp == srcIp {
-                matchIdx = i
-                break
-            }
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let ro = net.sockPtrRo(i)[0]
+        let st = ro.state
+        if (st == SOCK_SYN_RCVD || st == SOCK_SYN_SENT || st == SOCK_ESTABLISHED || st == SOCK_CLOSE_WAIT) &&
+           ro.sockKind == SOCK_KIND_TCP && !ro.isLoopback &&
+           ro.localPort == dstPort && ro.remotePort == srcPort && ro.remoteIp == srcIp {
+            matchIdx = i
+            break
         }
     }
     if matchIdx < 0 {
@@ -2011,72 +2169,85 @@ fn (net: mut &CoreNet) handleTcp(
     var empty: [1]byte = [0; 1]
 
     if (flags & TCP_RST) != 0 {
-        let socks = net.sockets()
-        socks[matchIdx].pendingErr    = if socks[matchIdx].state == SOCK_SYN_SENT { 111 } else { 104 }
-        socks[matchIdx].txTimerActive = false
-        socks[matchIdx].zcPending     = false
-        socks[matchIdx].peerFin       = true
-        socks[matchIdx].state         = SOCK_CLOSED
+        let s = net.sockPtr(matchIdx)
+        s[0].pendingErr    = if s[0].state == SOCK_SYN_SENT { 111 } else { 104 }
+        s[0].txTimerActive = false
+        s[0].zcPending     = false
+        s[0].peerFin       = true
+        s[0].state         = SOCK_CLOSED
+        net.recordEpollNotify(matchIdx)
         return
     }
 
-    if net.socketsRo()[matchIdx].state == SOCK_SYN_SENT {
+    if net.sockPtrRo(matchIdx)[0].state == SOCK_SYN_SENT {
         var ackNow = false
         if true {
-            let socks = net.sockets()
+            let s = net.sockPtr(matchIdx)
             if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) &&
-               socks[matchIdx].synSent && ack == socks[matchIdx].sndNxt {
-                socks[matchIdx].sndUna      = ack
-                socks[matchIdx].sndWriteSeq = ack
-                socks[matchIdx].txHead      = 0
-                socks[matchIdx].rcvNxt      = seq +% 1
-                socks[matchIdx].peerWnd     = u32(getU16BE(frame, tcpOff + 14))
-                socks[matchIdx].state       = SOCK_ESTABLISHED
+               s[0].synSent && ack == s[0].sndNxt {
+                s[0].sndUna      = ack
+                s[0].sndWriteSeq = ack
+                s[0].txHead      = 0
+                s[0].rcvNxt      = seq +% 1
+                s[0].peerWnd     = u32(getU16BE(frame, tcpOff + 14))
+                s[0].state       = SOCK_ESTABLISHED
                 ackNow = true
             }
         }
-        if ackNow { let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &empty[0..0]) }
+        if ackNow {
+            let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &empty[0..0])
+            net.recordEpollNotify(matchIdx)
+        }
         return
     }
 
-    if net.socketsRo()[matchIdx].state == SOCK_SYN_RCVD {
+    if net.sockPtrRo(matchIdx)[0].state == SOCK_SYN_RCVD {
         var reSendSynAck = false
         var ok = false
+        var lp = SOCK_NONE
         if true {
-            let socks = net.sockets()
-            if (flags & TCP_ACK) != 0 && ack == socks[matchIdx].sndNxt {
-                socks[matchIdx].sndUna      = ack
-                socks[matchIdx].sndWriteSeq = ack
-                socks[matchIdx].txHead      = 0
-                socks[matchIdx].peerWnd     = u32(getU16BE(frame, tcpOff + 14))
-                socks[matchIdx].state       = SOCK_ESTABLISHED
+            let s = net.sockPtr(matchIdx)
+            if (flags & TCP_ACK) != 0 && ack == s[0].sndNxt {
+                s[0].sndUna      = ack
+                s[0].sndWriteSeq = ack
+                s[0].txHead      = 0
+                s[0].peerWnd     = u32(getU16BE(frame, tcpOff + 14))
+                s[0].state       = SOCK_ESTABLISHED
+                lp = s[0].listenParent
                 ok = true
-            } else if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 && (seq +% 1) == socks[matchIdx].rcvNxt {
-                socks[matchIdx].sndNxt = socks[matchIdx].sndNxt -% 1
+            } else if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 && (seq +% 1) == s[0].rcvNxt {
+                s[0].sndNxt = s[0].sndNxt -% 1
                 reSendSynAck = true
             }
         }
+        if ok {
+            net.recordEpollNotify(matchIdx)
+            if lp != SOCK_NONE { net.recordEpollNotify(int(lp)) }
+        }
         if reSendSynAck {
             let _ = net.sendTcpSegment(pm, matchIdx, TCP_SYN | TCP_ACK, &empty[0..0])
-            net.sockets()[matchIdx].sndNxt = net.socketsRo()[matchIdx].sndNxt +% 1
+            net.sockPtr(matchIdx)[0].sndNxt = net.sockPtrRo(matchIdx)[0].sndNxt +% 1
             return
         }
         if !ok { return }
     }
 
-    if net.socketsRo()[matchIdx].state == SOCK_ESTABLISHED || net.socketsRo()[matchIdx].state == SOCK_CLOSE_WAIT {
+    if net.sockPtrRo(matchIdx)[0].state == SOCK_ESTABLISHED || net.sockPtrRo(matchIdx)[0].state == SOCK_CLOSE_WAIT {
         net.handleTcpEstablished(pool, pm, frame, tcpOff, matchIdx, seq, ack, flags, payloadOff, payloadLen)
     }
 }
 
 fn (net: mut &CoreNet) handleLwStale(pool: mut &pmm.FramePool, pm: arch.PhysMapper, srcIp: u32, lwSvcId: u32, lwGen: u32) {
-    for i in 0..MAX_SOCKETS {
-        if net.sockets()[i].state != SOCK_FREE && net.sockets()[i].state != SOCK_CLOSED && !net.sockets()[i].isLoopback && net.sockets()[i].remoteIp == srcIp {
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let ro = net.sockPtrRo(i)[0]
+        if ro.state != SOCK_FREE && ro.state != SOCK_CLOSED && !ro.isLoopback && ro.remoteIp == srcIp {
             var lw = net.getSockLw(pm, i)
             if lw.lwEnabled != 0 && lw.lwServiceId == lwSvcId && lw.lwGen == lwGen {
                 lw.lwStale = 1; let _ = net.setSockLw(pool, pm, i, lw)
-                net.sockets()[i].txTimerActive = false; net.sockets()[i].zcPending = false
-                net.sockets()[i].peerFin = true; net.sockets()[i].state = SOCK_CLOSED
+                let s = net.sockPtr(i)
+                s[0].txTimerActive = false; s[0].zcPending = false
+                s[0].peerFin = true; s[0].state = SOCK_CLOSED
             }
         }
     }
@@ -2092,9 +2263,11 @@ fn (net: mut &CoreNet) handleUdp(pool: mut &pmm.FramePool, pm: arch.PhysMapper, 
     let payloadOff = udpOff + 8
 
     var dstIdx: int = -1
-    for i in 0..MAX_SOCKETS {
-        if net.sockets()[i].state != SOCK_FREE && net.sockets()[i].sockKind == SOCK_KIND_UDP &&
-           net.sockets()[i].localPort == dstPort && (net.sockets()[i].localIp == 0 || net.sockets()[i].localIp == net.guestIp) {
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let ro = net.sockPtrRo(i)[0]
+        if ro.state != SOCK_FREE && ro.sockKind == SOCK_KIND_UDP &&
+           ro.localPort == dstPort && (ro.localIp == 0 || ro.localIp == net.guestIp) {
             dstIdx = i; break
         }
     }
@@ -2108,11 +2281,13 @@ fn (net: mut &CoreNet) handleUdp(pool: mut &pmm.FramePool, pm: arch.PhysMapper, 
     for i in 0..copyLen {
         ring[i] = frame[payloadOff + i]
     }
-    net.sockets()[dstIdx].rxHead     = u32(0)
-    net.sockets()[dstIdx].rxTail     = u32(copyLen)
-    net.sockets()[dstIdx].udpSrcIp   = srcIp
-    net.sockets()[dstIdx].udpSrcPort = srcPort
-    net.sockets()[dstIdx].udpMsgLen  = u16(copyLen)
+    let s = net.sockPtr(dstIdx)
+    s[0].rxHead     = u32(0)
+    s[0].rxTail     = u32(copyLen)
+    s[0].udpSrcIp   = srcIp
+    s[0].udpSrcPort = srcPort
+    s[0].udpMsgLen  = u16(copyLen)
+    net.recordEpollNotify(dstIdx)
 }
 
 fn (net: mut &CoreNet) handleIpv4(pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte]) {

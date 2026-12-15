@@ -44,14 +44,14 @@
 .equ CL_MWAIT_EXPECTED,      300
 .equ CL_ARMED_DEADLINE_TSC,  304
 .equ CL_HHDM_BASE,           112
-.equ CL_LEXVM_TABLE_PHYS,    44936
-.equ CL_LEXVM_VMEXITS,       44944
-.equ CL_LEXVM_PENDING_EXIT,  44958
-.equ CL_FAST_CLK_VCPU_VA,    44976
-.equ CL_FAST_CLK_BOOT_NS,    44984
-.equ CL_FAST_CLK_LAST_NS,    44992
-.equ CL_SIG_FPU_HVA0,        45024
-.equ CL_SIG_FPU_HVA1,        45032
+.equ CL_LEXVM_TABLE_PHYS,    45072
+.equ CL_LEXVM_VMEXITS,       45080
+.equ CL_LEXVM_PENDING_EXIT,  45094
+.equ CL_FAST_CLK_VCPU_VA,    45112
+.equ CL_FAST_CLK_BOOT_NS,    45120
+.equ CL_FAST_CLK_LAST_NS,    45128
+.equ CL_SIG_FPU_HVA0,        45160
+.equ CL_SIG_FPU_HVA1,        45168
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0

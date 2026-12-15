@@ -420,7 +420,117 @@ fn runStep17Blk3Lifecycle(
     return 0
 }
 
-fn bspMain(
+fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    var fsPool = pmm.FramePool.init(core0.pool.bumpNext, core0.pool.bumpEnd)
+    fsPool.enableCow(pm)
+    if fsPool.refBase == 0 { return 1700 }
+    let liveBefore = fsPool.livePages()
+    let cr3Phys = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1700 } }
+    core0.lexfs.mounted = 0
+    core0.lexfs.waitHead = 0
+    core0.lexfs.waitTail = 0
+    core0.lexfs.waitCount = 0
+    core0.lexfs.reqSeq = 0
+    let shmBase: u64 = 0x0000_0040_0000
+    for p in 0..lexfs.LEXFS_SHM_PAGES {
+        let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Phys, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+            Ok(_) {}
+            Err(_) { return 1702 }
+        }
+    }
+    if !core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Phys, shmBase) { return 1703 }
+    var req = lexfs.emptyReq()
+    req.used = true
+    req.tcbIdx = 3
+    req.op = lexfs.OP_OPEN_CREATE
+    req.pathLen = 8
+    copyLit(mut &req.path, 0, "seed.txt")
+    if !core0.lexfs.enqueueWaiter(req) { return 1704 }
+    if !core0.lexfs.popWaiterToActive() { return 1705 }
+    lexfs.writeActiveReqToShm(mut &core0.lexfs, pm, core0.lexfs.active.op, 0, 2, 0, 0, 0x1a4, true)
+    let hdr = pm.sliceMut[lexfs.LexFsShmHdr](core0.lexfs.shmPhys[0], 1)
+    if hdr[0].magic != lexfs.LEXFS_SHM_MAGIC || hdr[0].op != lexfs.OP_OPEN_CREATE || hdr[0].pathLen != 8 { return 1706 }
+    var msg: [12]byte = [0; 12]
+    copyLit(mut &msg, 0, "LEXFS_HOST_1")
+    let p1 = pm.sliceMut[byte](core0.lexfs.shmPhys[1], 4096)
+    for i in 0..12 { p1[i] = msg[i] }
+    var out: [12]byte = [0; 12]
+    if lexfs.shmReadBytes(&core0.lexfs, pm, mut &out) != 12 { return 1707 }
+    if !uaccess.bytesEqStr(&out, "LEXFS_HOST_1") { return 1708 }
+    var st: [144]byte = [0; 144]
+    lexfs.fillStatBuf(11, 0x81a4, 4096, 1, mut &st)
+    if ring.getU64LE(&st, 8) != 11 || ring.getU32LE(&st, 24) != 0x81a4 || ring.getU64LE(&st, 48) != 4096 { return 1709 }
+    core0.lexfs.unpinShmPages(mut &fsPool, pm)
+    vm.freeUserAddressSpace(mut &fsPool, pm, cr3Phys)
+
+    let cr3Bad = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1711 } }
+    for p in 0..lexfs.LEXFS_SHM_PAGES {
+        let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1712 } }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Bad, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_) {}
+            Err(_) { return 1713 }
+        }
+    }
+    if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Bad, shmBase) { return 1714 }
+    let _f1 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Bad)
+
+    let cr3Huge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1715 } }
+    let hugePhys = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1716 } }
+    match vm.mapUserHugePage2M(mut &fsPool, pm, cr3Huge, shmBase, hugePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+        Ok(_) {}
+        Err(_) { return 1717 }
+    }
+    if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Huge, shmBase) { return 1718 }
+    let _f2 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Huge)
+
+    let cr3Alias = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1719 } }
+    var firstPhys: u64 = 0
+    for p in 0..lexfs.LEXFS_SHM_PAGES {
+        var pagePhys: u64 = 0
+        if p == 0 {
+            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1720 } }
+            firstPhys = pagePhys
+        } else if p == 16 {
+            if firstPhys == 0 { return 1721 }
+            pagePhys = firstPhys
+            fsPool.incRef(pm, pagePhys)
+        } else {
+            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1722 } }
+        }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Alias, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+            Ok(_) {}
+            Err(_) { return 1723 }
+        }
+    }
+    if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Alias, shmBase) { return 1724 }
+    let _f3 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Alias)
+
+    let bres = runStep17Blk3(core0, pm, mut &fsPool, shmBase, cr3Phys)
+    if bres != 0 { return bres }
+
+    core0.hasSerial = false
+    core0.fb.ready = false
+    core0.interactiveMode = false
+    core0.ttyRxHead = 0
+    core0.ttyRxTail = 0
+    core0.ttyLineCount = 0
+    for i in 0..300 {
+        sched.injectTtyByte(core0, pm, byte('a'))
+    }
+    if (core0.ttyRxTail -% core0.ttyRxHead) != 255 { return 1725 }
+    sched.injectTtyByte(core0, pm, byte(0x7f))
+    if (core0.ttyRxTail -% core0.ttyRxHead) != 254 { return 1726 }
+    core0.ttyRxHead = 0
+    core0.ttyRxTail = 0
+    core0.ttyLineCount = 0
+    core0.hasSerial = true
+
+    if fsPool.livePages() != liveBefore { return 1710 }
+    return 0
+}
+
+fn runSteps1to4(
     step: u32,
     core0: mut &tcb.CoreLocal,
     core1: mut &tcb.CoreLocal,
@@ -431,11 +541,9 @@ fn bspMain(
     elfSize: u64,
     db0Va: u64,
     db1Va: u64,
-    reportPhys: u64
+    pm: arch.PhysMapper,
+    rep: mut &[u64]
 ): i32 {
-    let pm  = arch.PhysMapper.new(hhdmBase)
-    let rep = pm.sliceMut[u64](reportPhys, 512)
-
     if step == 1 {
         // Stage 3: PMM + 4-level VM + real static ELF64 loader
         core0.coreId       = 0
@@ -682,7 +790,19 @@ fn bspMain(
         rep[REPORT_ARENA_PHYS] = attached.arenaPhysBase
         return 0
     }
+    return -1
+}
 
+fn runSteps5to6(
+    step: u32,
+    core0: mut &tcb.CoreLocal,
+    core1: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    hhdmBase: u64,
+    pm: arch.PhysMapper,
+    rep: mut &[u64]
+): i32 {
     if step == 5 {
         // Stage 5b: VirtIO completion on Core 1 posts CqEntry[0] and wakes parked native worker
         let ctrl = pm.sliceMut[lexring.RingCtrlPage](core1.nativeRing.ctrlPhys, 1)
@@ -704,8 +824,19 @@ fn bspMain(
         rep[REPORT_STAGE_DONE] = 5
         return 0
     }
+    return -1
+}
 
-    if step == 6 {
+fn runStep6(
+    core0: mut &tcb.CoreLocal,
+    core1: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    hhdmBase: u64,
+    pm: arch.PhysMapper,
+    rep: mut &[u64]
+): i32 {
+    if true {
         // Stage 6: Cross-core pipe direct rendezvous + buffered drain + backpressure + -EPIPE + EOF
         let packedPipe0 = core1.defaultPipeHandle
         let ctrl = pm.sliceMut[lexring.RingCtrlPage](core1.nativeRing.ctrlPhys, 1)
@@ -949,7 +1080,23 @@ fn bspMain(
         rep[REPORT_STAGE_DONE] = 6
         return 0
     }
+    return -1
+}
 
+fn runSteps7to8(
+    step: u32,
+    core0: mut &tcb.CoreLocal,
+    core1: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    hhdmBase: u64,
+    elfVaddr: u64,
+    elfSize: u64,
+    db0Va: u64,
+    db1Va: u64,
+    pm: arch.PhysMapper,
+    rep: mut &[u64]
+): i32 {
     if step == 7 {
         // Trigger a checked bounds trap to verify rt_kernel_panic fires cleanly
         var tiny: [4]byte = [0; 4]
@@ -1037,7 +1184,23 @@ fn bspMain(
 
         return 0
     }
+    return -1
+}
 
+fn runSteps9to16(
+    step: u32,
+    core0: mut &tcb.CoreLocal,
+    core1: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    hhdmBase: u64,
+    elfVaddr: u64,
+    elfSize: u64,
+    db0Va: u64,
+    db1Va: u64,
+    pm: arch.PhysMapper,
+    rep: mut &[u64]
+): i32 {
     if step == 9 {
         // Phase 8A: CoreVfs init + normalizePath + loadTarArchive + tmpfs create/write/grow/read/unlink zero-leak
         let baseline = core0.pool.livePages()
@@ -1188,7 +1351,7 @@ fn bspMain(
         let slaEnc   = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 5}
 
         for k in 0..24 {
-            let w = virtio_blk.IoWaiter.PosixTcb{tcbIdx: byte(k), byteLen: 4096, enclave: batchEnc}
+            let w = virtio_blk.IoWaiter.PosixTcb{tcbIdx: u16(k), byteLen: 4096, enclave: batchEnc}
             if !core1.blkQueue.trySubmit4k(pm, true, u64(k * 8), STAGE4_DATA_PHYS, w, batchEnc) {
                 return 1104
             }
@@ -1203,7 +1366,7 @@ fn bspMain(
 
         // 8 QOS_LATENCY_SLA requests must succeed into the 8 reserved slots (24..31)
         for k in 0..8 {
-            let ws = virtio_blk.IoWaiter.PosixTcb{tcbIdx: byte(24 + k), byteLen: 4096, enclave: slaEnc}
+            let ws = virtio_blk.IoWaiter.PosixTcb{tcbIdx: u16(24 + k), byteLen: 4096, enclave: slaEnc}
             if !core1.blkQueue.trySubmit4k(pm, false, u64((24 + k) * 8), STAGE4_DATA_PHYS, ws, slaEnc) {
                 return 1108
             }
@@ -1751,124 +1914,61 @@ fn bspMain(
         if badRes != -22 { return 1605 }
         return 0
     }
+    return -1
+}
 
-    if step == 17 {
-        var fsPool = pmm.FramePool.init(core0.pool.bumpNext, core0.pool.bumpEnd)
-        fsPool.enableCow(pm)
-        if fsPool.refBase == 0 { return 1700 }
-        let liveBefore = fsPool.livePages()
-        let cr3Phys = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1700 } }
-        core0.lexfs.mounted = 0
-        core0.lexfs.waitHead = 0
-        core0.lexfs.waitTail = 0
-        core0.lexfs.waitCount = 0
-        core0.lexfs.reqSeq = 0
-        let shmBase: u64 = 0x0000_0040_0000
-        for p in 0..lexfs.LEXFS_SHM_PAGES {
-            let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
-            match vm.mapUserPage(mut &fsPool, pm, cr3Phys, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
-                Ok(_) {}
-                Err(_) { return 1702 }
-            }
-        }
-        if !core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Phys, shmBase) { return 1703 }
-        var req = lexfs.emptyReq()
-        req.used = true
-        req.tcbIdx = 3
-        req.op = lexfs.OP_OPEN_CREATE
-        req.pathLen = 8
-        copyLit(mut &req.path, 0, "seed.txt")
-        if !core0.lexfs.enqueueWaiter(req) { return 1704 }
-        if !core0.lexfs.popWaiterToActive() { return 1705 }
-        lexfs.writeActiveReqToShm(mut &core0.lexfs, pm, core0.lexfs.active.op, 0, 2, 0, 0, 0x1a4, true)
-        let hdr = pm.sliceMut[lexfs.LexFsShmHdr](core0.lexfs.shmPhys[0], 1)
-        if hdr[0].magic != lexfs.LEXFS_SHM_MAGIC || hdr[0].op != lexfs.OP_OPEN_CREATE || hdr[0].pathLen != 8 { return 1706 }
-        var msg: [12]byte = [0; 12]
-        copyLit(mut &msg, 0, "LEXFS_HOST_1")
-        let p1 = pm.sliceMut[byte](core0.lexfs.shmPhys[1], 4096)
-        for i in 0..12 { p1[i] = msg[i] }
-        var out: [12]byte = [0; 12]
-        if lexfs.shmReadBytes(&core0.lexfs, pm, mut &out) != 12 { return 1707 }
-        if !uaccess.bytesEqStr(&out, "LEXFS_HOST_1") { return 1708 }
-        var st: [144]byte = [0; 144]
-        lexfs.fillStatBuf(11, 0x81a4, 4096, 1, mut &st)
-        if ring.getU64LE(&st, 8) != 11 || ring.getU32LE(&st, 24) != 0x81a4 || ring.getU64LE(&st, 48) != 4096 { return 1709 }
-        core0.lexfs.unpinShmPages(mut &fsPool, pm)
-        vm.freeUserAddressSpace(mut &fsPool, pm, cr3Phys)
-
-        // SHM pinning contract regressions: reject non-shared (COW-splittable),
-        // huge-page, and physical-alias mappings without leaking frames.
-        let cr3Bad = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1711 } }
-        for p in 0..lexfs.LEXFS_SHM_PAGES {
-            let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1712 } }
-            match vm.mapUserPage(mut &fsPool, pm, cr3Bad, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
-                Ok(_) {}
-                Err(_) { return 1713 }
-            }
-        }
-        if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Bad, shmBase) { return 1714 }
-        let _f1 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Bad)
-
-        let cr3Huge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1715 } }
-        let hugePhys = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1716 } }
-        match vm.mapUserHugePage2M(mut &fsPool, pm, cr3Huge, shmBase, hugePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
-            Ok(_) {}
-            Err(_) { return 1717 }
-        }
-        if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Huge, shmBase) { return 1718 }
-        let _f2 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Huge)
-
-        let cr3Alias = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1719 } }
-        var firstPhys: u64 = 0
-        for p in 0..lexfs.LEXFS_SHM_PAGES {
-            var pagePhys: u64 = 0
-            if p == 0 {
-                pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1720 } }
-                firstPhys = pagePhys
-            } else if p == 16 {
-                if firstPhys == 0 { return 1721 }
-                pagePhys = firstPhys
-                fsPool.incRef(pm, pagePhys)
-            } else {
-                pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1722 } }
-            }
-            match vm.mapUserPage(mut &fsPool, pm, cr3Alias, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
-                Ok(_) {}
-                Err(_) { return 1723 }
-            }
-        }
-        if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Alias, shmBase) { return 1724 }
-        let _f3 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Alias)
-
-        let bres = runStep17Blk3(core0, pm, mut &fsPool, shmBase, cr3Phys)
-        if bres != 0 { return bres }
-
-        // TTY input capacity policy: printable input is bounded at 255 bytes,
-        // while editing (backspace) still works when the ring is full.
-        core0.hasSerial = false
-        core0.fb.ready = false
-        core0.interactiveMode = false
-        core0.ttyRxHead = 0
-        core0.ttyRxTail = 0
-        core0.ttyLineCount = 0
-        for i in 0..300 {
-            sched.injectTtyByte(core0, pm, byte('a'))
-        }
-        if (core0.ttyRxTail -% core0.ttyRxHead) != 255 { return 1725 }
-        sched.injectTtyByte(core0, pm, byte(0x7f))
-        if (core0.ttyRxTail -% core0.ttyRxHead) != 254 { return 1726 }
-        core0.ttyRxHead = 0
-        core0.ttyRxTail = 0
-        core0.ttyLineCount = 0
-        core0.hasSerial = true
-
-        if fsPool.livePages() != liveBefore { return 1710 }
-        return 0
+fn bspMain(
+    step: u32,
+    core0: mut &tcb.CoreLocal,
+    core1: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    hhdmBase: u64,
+    elfVaddr: u64,
+    elfSize: u64,
+    db0Va: u64,
+    db1Va: u64,
+    reportPhys: u64
+): i32 {
+    let pm  = arch.PhysMapper.new(hhdmBase)
+    let rep = pm.sliceMut[u64](reportPhys, 512)
+    if step <= 4 {
+        return runSteps1to4(step, core0, core1, r01, r10, hhdmBase, elfVaddr, elfSize, db0Va, db1Va, pm, rep)
     }
+    if step == 5 {
+        return runSteps5to6(step, core0, core1, r01, r10, hhdmBase, pm, rep)
+    }
+    if step == 6 {
+        return runStep6(core0, core1, r01, r10, hhdmBase, pm, rep)
+    }
+    if step <= 8 {
+        return runSteps7to8(step, core0, core1, r01, r10, hhdmBase, elfVaddr, elfSize, db0Va, db1Va, pm, rep)
+    }
+    if step <= 16 {
+        return runSteps9to16(step, core0, core1, r01, r10, hhdmBase, elfVaddr, elfSize, db0Va, db1Va, pm, rep)
+    }
+
+    if step == 17 { return runStep17Impl(core0, pm) }
 
     if step == 18 { return runStep18(core0, pm) }
 
-    if step == 19 {
+    if step == 19 { return runStep19Impl(core0, pm, rep) }
+
+    if step == 20 { return runStep20(mut &r01) }
+
+    if step == 21 { return runStep21(core0, pm, KERNEL_CR3_PHYS) }
+    if step == 22 { return runStep22(core0, pm, KERNEL_CR3_PHYS) }
+    if step == 23 { return runStep23(core0, pm, KERNEL_CR3_PHYS) }
+    if step == 24 { return runStep24(core0, pm) }
+    if step == 25 { return runStep25(core0, pm) }
+    if step == 26 { return runStep26(core0, pm, mut &r01) }
+    if step == 27 { return runStep27(core0, pm) }
+
+    return 999
+}
+
+fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]): i32 {
+    if true {
         core0.cpuCount = 2
         core0.ticks = 5230
         core0.busyTicks = 1200
@@ -1963,18 +2063,7 @@ fn bspMain(
         }
         return 0
     }
-
-    if step == 20 { return runStep20(mut &r01) }
-
-    if step == 21 { return runStep21(core0, pm, KERNEL_CR3_PHYS) }
-    if step == 22 { return runStep22(core0, pm, KERNEL_CR3_PHYS) }
-    if step == 23 { return runStep23(core0, pm, KERNEL_CR3_PHYS) }
-    if step == 24 { return runStep24(core0, pm) }
-    if step == 25 { return runStep25(core0, pm) }
-    if step == 26 { return runStep26(core0, pm, mut &r01) }
-    if step == 27 { return runStep27(core0, pm) }
-
-    return 999
+    return 0
 }
 
 fn runStep18(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
@@ -2155,14 +2244,13 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     }
     // Close FD #149 -> auto-purges watch #149
     if fdops.closeFd(mut &core0, pm, 0, 149) != 0 { return 2218 }
-    let eIdx = int(core0.getFd(pm, 0, int(epfd)).targetIdx) & tcb.EPOLL_MASK
-    let watches = pm.sliceMut[tcb.EpollWatch](core0.epolls[eIdx].watchesPhys, tcb.MAX_EPOLL_WATCHES)
-    if watches[149].used { return 2219 }
+    let eIdx = int(core0.getFd(pm, 0, int(epfd)).targetIdx)
+    if core0.findEpollNodeForFd(pm, eIdx, i32(149)) >= 0 { return 2219 }
 
     fdops.closeAllFds(mut &core0, pm, 0)
     let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
     core0.tcbs()[0].regs.cr3 = u64(0)
-    if core0.tcbs()[0].extraFdsPhys != 0 || core0.epolls[eIdx].used || core0.epolls[eIdx].watchesPhys != 0 {
+    if core0.tcbs()[0].extraFdsPhys != 0 || core0.epollValid(eIdx) || core0.epollWatchActive != 0 || core0.epollWatchDirPhys != 0 {
         return 2220
     }
     if core0.pool.livePages() != baseLive { return 2221 }
@@ -2181,8 +2269,8 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     }
     core0.tcbs()[0].id = u16(10); core0.tcbs()[0].pgid = u16(10); core0.tcbs()[0].regs.cr3 = uCr3; core0.tcbs()[0].state = tcb.TaskState.Running
     core0.tcbs()[1].id = u16(11); core0.tcbs()[1].pgid = u16(11); core0.tcbs()[1].regs.cr3 = uCr3; core0.tcbs()[1].state = tcb.TaskState.Ready
-    core0.tcbs()[1].sigHandlers[28] = u64(0x1000)
-    core0.tcbs()[1].sigHandlers[2] = u64(0x1000)
+    core0.tcbs()[1].sigHandlers[27] = u64(0x1000)
+    core0.tcbs()[1].sigHandlers[1] = u64(0x1000)
     core0.tcbs()[1].sigPending = u64(0)
 
     let slot = pty.openMaster(mut &core0, pm)

@@ -22,7 +22,7 @@
 .global hotswap_header
 hotswap_header:
     .quad 0x4c584c4853574150      /* +0:  "LXLHSWAP" */
-    .long 2                       /* +8:  CORE_SCHEMA_V2 */
+    .long 3                       /* +8:  CORE_SCHEMA_V3 */
     .long 2                       /* +12: versionTag = 2 */
     .quad lxl_hotswap_enter       /* +16: enterRip */
     .quad syscall_entry           /* +24: syscallRip */
@@ -60,7 +60,7 @@ rt_kernel_panic:
     or  rax, rdx
     test rax, rax
     jz .Lv2_hard_panic
-    cmp dword ptr [rax + CL_SCHEMA_VERSION], 2
+    cmp dword ptr [rax + CL_SCHEMA_VERSION], 3
     jne .Lv2_hard_panic
     cmp qword ptr [rax + CL_KERNEL_RSP], 0
     je .Lv2_hard_panic

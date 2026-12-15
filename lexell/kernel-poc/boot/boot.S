@@ -36,12 +36,12 @@
 .equ CL_TCBS_PHYS,           312
 .equ CL_SOCKETS_PHYS,        320
 .equ CL_VFS_NODES_PHYS,      328
-.equ CL_APIC_IDS,            41296
-.equ TCB_SLAB_BYTES,         0x58000
+.equ CL_APIC_IDS,            41432
+.equ TCB_SLAB_BYTES,         0x80000
 .equ SOCK_SLAB_BYTES,        0x10000
 .equ VFS_SLAB_BYTES,         0x10000
 .equ FPU_SLAB_BYTES,         0x40000
-.equ SLAB_PER_CORE,          0xb8000
+.equ SLAB_PER_CORE,          0xe0000
 
 .equ REG_RAX,          0
 .equ REG_RBX,          8
@@ -946,18 +946,20 @@ _start_bsp:
     mov dword ptr [rbx + 88], r12d
 .Ldone_smp_count:
 
-    /* Dynamic N-core arena, SPSC rings & per-core TCB/Socket/VFS slabs from usablePhysBase */
+    /* Dynamic N-core arena, all-to-all N*(N-1)/2 SPSC ring pairs & per-core slabs */
     mov eax, dword ptr [rbx + 88]       /* cpuCount (1..64) */
     mov r12, rax
     mov r13, rax
     shl r13, 18                         /* coreBytes = cpuCount * 262144 */
     mov rcx, r12
     dec rcx
+    imul rcx, r12
+    shr rcx, 1                          /* numPairs = cpuCount * (cpuCount - 1) / 2 */
     test rcx, rcx
     jnz .Lhave_ring_cnt
     mov ecx, 1                          /* ensure >= 1 ring pair even on 1-CPU boot */
 .Lhave_ring_cnt:
-    imul rcx, rcx, 33024                /* ringBytes = max(cpuCount - 1, 1) * 33024 */
+    imul rcx, rcx, 33024                /* ringBytes = max(numPairs, 1) * 33024 */
     lea r14, [r13 + rcx + 4095]
     and r14, -4096                      /* ringsEndOff rounded up to 4096 */
     imul rax, r12, SLAB_PER_CORE        /* slabBytes = cpuCount * 480 KiB */
@@ -1187,7 +1189,7 @@ rt_kernel_panic:
     or  rax, rdx
     test rax, rax
     jz .Lhard_panic
-    cmp dword ptr [rax + CL_SCHEMA_VERSION], 2
+    cmp dword ptr [rax + CL_SCHEMA_VERSION], 3
     jne .Lhard_panic
     cmp qword ptr [rax + CL_KERNEL_RSP], 0
     je .Lhard_panic

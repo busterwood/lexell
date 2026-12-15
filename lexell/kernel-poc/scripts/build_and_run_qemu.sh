@@ -91,7 +91,14 @@ if grep -Eiq $'\t(.*[[:space:]])?lock\\b' "${BUILD_DIR}/kernel.disasm.txt"; then
     grep -Ein $'\t(.*[[:space:]])?lock\\b' "${BUILD_DIR}/kernel.disasm.txt" >&2 || true
     exit 1
 fi
-echo "VERIFIED: 0 atomic LOCK instructions in kernel.elf"
+if grep -Eiq '\bxchg[bwlq]?[[:space:]]+.*\(' "${BUILD_DIR}/kernel.disasm.txt" || \
+   grep -Eiq '\bxchg[[:space:]]+.*\[' "${BUILD_DIR}/kernel.disasm.txt"; then
+    echo "FAIL: unexpected memory-operand XCHG instruction found in kernel.elf!" >&2
+    grep -Ein '\bxchg[bwlq]?[[:space:]]+.*\(' "${BUILD_DIR}/kernel.disasm.txt" >&2 || true
+    grep -Ein '\bxchg[[:space:]]+.*\[' "${BUILD_DIR}/kernel.disasm.txt" >&2 || true
+    exit 1
+fi
+echo "VERIFIED: 0 atomic LOCK and 0 memory-operand XCHG instructions in kernel.elf"
 
 if grep -Eiq '\b[xyz]mm[0-9]+\b' "${BUILD_DIR}/kernel.disasm.txt"; then
     echo "FAIL: unexpected XMM/YMM/ZMM instruction found in kernel.elf!" >&2
