@@ -61,4 +61,4 @@ python3 lexell/kernel-poc/tests/test_bare_metal.py
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 ```
 
-*Next: [Linux Binary Compatibility (203 Syscalls) & Native Execution Tiers →](linux-compatibility.md)*
+*Next: [Linux Binary Compatibility (194 Syscalls) & Native Execution Tiers →](linux-compatibility.md)*

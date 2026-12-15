@@ -104,7 +104,7 @@ sequenceDiagram
 
 **How LexKernel solves it:** LexKernel runs **unmodified Linux x86-64 programs** out of the box alongside native Lexell applications, while cleanly preserving full 256-bit AVX2 vector state (`XSAVE64`) per user task so workloads like V8, Go, and Lexell's native **post-quantum lattice cryptography (`ML-DSA-87` & `ML-KEM-1024`)** run at full vector speed without ever touching SIMD registers inside the kernel. Today, every automated build boots and verifies unmodified **Go 1.27** web servers, multi-process **PostgreSQL 18.7** (`initdb`, `postgres`, and `psql` ACID transactions), **Node.js v26** (V8 JavaScript engine), **Python 3**, `bash`, `curl`, `sqlite3`, BusyBox, and native [LexDB](LEXDB.md) — reading and writing standard Linux `ext4` disks that mount cleanly on both LexKernel and Linux.
 
-→ *How it works under the hood:* **[Linux Binary Compatibility (203 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)**
+→ *How it works under the hood:* **[Linux Binary Compatibility (194 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Full Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 
 ---
 
@@ -181,6 +181,6 @@ python3 lexell/kernel-poc/tests/test_usb_boot.py
 3. **[End-to-End WLM SLA Priority & Reserved Hardware Disk Headroom](lexell/docs/lexkernel/sla-scheduling.md)**
 4. **[Zero-Lock Cores, Zero-Copy Page Grants, Chained I/O & Linux 7.3.6 Benchmarks](lexell/docs/lexkernel/zero-lock-io.md)**
 5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`) & Crash-Safe `ext4` Storage (`lexfsd`)](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
-6. **[Linux Binary Compatibility (203 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)**
+6. **[Linux Binary Compatibility (194 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization](lexell/docs/lexkernel/power-cloud-and-vm.md)**
 8. **[Full Verification & Live KVM Gate Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**

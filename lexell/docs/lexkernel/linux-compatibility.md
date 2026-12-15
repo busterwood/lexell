@@ -1,6 +1,6 @@
-# Linux Binary Compatibility (203 Syscalls) & Native Execution Tiers
+# Linux Binary Compatibility (194 Syscalls) & Native Execution Tiers
 
-*[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
+*[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md) · [Syscall Compatibility Map](syscall-compatibility.md)*
 
 Clean-slate operating systems almost always stall on an adoption cliff: teams cannot rewrite PostgreSQL, Node.js, Go microservices, Python scripts, and CLI tooling just to deploy on a safer kernel.
 
@@ -13,7 +13,7 @@ flowchart TB
         nat["Native Lexell Services (import lexkernel)<br/>(LexDB on LexRing • lexplex • lexctl • httpd.lxl • BusyBox • Taskman)"]
     end
 
-    lin -->|"203 Linux x86-64 syscalls + lexrun WLM wrapper<br/>(syscall / sysretq • 81 ns getpid)"| k
+    lin -->|"194 Linux x86-64 syscalls + lexrun WLM wrapper<br/>(syscall / sysretq • 81 ns getpid)"| k
     nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 I/O syscalls under load + Chained Pipelines)"| k
 
     k["LexKernel (36,280 LOC • Shared-Nothing 64-Core • 0 Locks • 16 KiB Stack/Core)"]
@@ -31,7 +31,7 @@ flowchart TB
 
 ## 1. Production Linux Runtimes Proven Live on Every Commit
 
-With **203 Linux x86-64 `SYS_*` calls** — including `clone3` multi-threading across cores, shared `CLONE_FILES`, `futex` timeouts, demand-paged `sigaltstack` + full `1024 B` `XSAVE64`/`XRSTOR64` AVX2 YMM signal & context-switch preservation, `PTE_SHARED` zero-copy cross-`fork()` memory, SysV `shmget`/`shmat`, `AF_UNIX` stream sockets, `epoll` (`EPOLLET`), `timerfd_*`, `memfd_create`, `64 GiB` `PROT_NONE` V8 JIT cages, `MADV_DONTNEED`, dynamic `PT_INTERP` (`ld-linux-x86-64.so.2`), real `uid`/`gid` credentials, and a rich `/proc` tree — unmodified production runtimes boot and pass automated end-to-end workloads:
+With **194 Linux x86-64 `SYS_*` calls** — including `clone3` multi-threading across cores, shared `CLONE_FILES`, `futex` timeouts, demand-paged `sigaltstack` + full `1024 B` `XSAVE64`/`XRSTOR64` AVX2 YMM signal & context-switch preservation, `PTE_SHARED` zero-copy cross-`fork()` memory, SysV `shmget`/`shmat`, `AF_UNIX` stream sockets, `epoll` (`EPOLLET`), `timerfd_*`, `memfd_create`, `64 GiB` `PROT_NONE` V8 JIT cages, `MADV_DONTNEED`, dynamic `PT_INTERP` (`ld-linux-x86-64.so.2`), real `uid`/`gid` credentials, and a rich `/proc` tree — unmodified production runtimes boot and pass automated end-to-end workloads:
 
 | Unmodified Software | Packaging | Automated Live KVM Verification |
 |---|---|---|
@@ -58,7 +58,8 @@ With **203 Linux x86-64 `SYS_*` calls** — including `clone3` multi-threading a
 
 ## 3. Trade-Offs & Boundaries
 
-- **Targeted server syscall surface (203 syscalls, not desktop legacy):** LexKernel implements the modern x86-64 server ABI needed by Go, JVM/V8-style JITs, PostgreSQL, Python, and POSIX tools — intentionally omitting legacy 32-bit `ia32` emulation, `io_uring` kernel complexity (native apps use simpler, lock-free `LexRing`), and Linux-specific `ebpf`/netfilter subsystems.
+- **Targeted server syscall surface (194 syscalls, not desktop legacy):** LexKernel implements the modern x86-64 server ABI needed by Go, JVM/V8-style JITs, PostgreSQL, Python, and POSIX tools — intentionally omitting legacy 32-bit `ia32` emulation, `io_uring` kernel complexity (native apps use simpler, lock-free `LexRing`), and Linux-specific `ebpf`/netfilter subsystems.
+- **Complete syscall map:** See **[LexKernel Linux x86-64 Syscall Compatibility Map](syscall-compatibility.md)** for all 386 Linux x86-64 ABI calls marked supported or unsupported, the `-ENOSYS` behavior on unhandled calls, known Lexell-native number collisions, and native alternatives (`LexRing`, `lexfsd`, `SYS_LEXELL_KEXEC_CORE`, etc.).
 
 ```bash
 python3 lexell/kernel-poc/tests/test_server_software.py

@@ -15,7 +15,7 @@ flowchart TB
         nat["Native Lexell Services (lxlc --native)<br/>(LexDB on LexRing • httpd • htop • Zero-Syscall LexRing • Channel Programs)"]
     end
 
-    lin -->|"203 Linux x86-64 syscalls<br/>(syscall / sysretq • 81–90 ns getpid)"| k
+    lin -->|"194 Linux x86-64 syscalls<br/>(syscall / sysretq • 81–90 ns getpid)"| k
     nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 syscalls under load)"| k
 
     k["LexKernel (Shared-Nothing • 0 Locks • 16 KiB Stack/Core • Acyclic < 12 KiB Verified)"]
@@ -33,7 +33,9 @@ flowchart TB
 
 ## What Linux & Lexell software already runs unmodified today?
 
-LexKernel implements **203 Linux x86-64 syscalls** (`clone3`, `timerfd_*`, `memfd_create`, SysV `shm*`, `PTE_SHARED` cross-`fork()` shared memory, `sigaltstack` + 512 B FXSAVE signal frames, `MADV_DONTNEED`, `TCP_NODELAY`/`SO_ERROR`, `capget`, `sysinfo`, `close_range`, `copy_file_range`, `256`-byte `LexFs` paths), static and dynamic (`PT_INTERP`) ELF64 loading up to `256 MiB`, `64 GiB` `PROT_NONE` virtual reservations + zero-copy `SHARE_RO` `mmap` and `2 MiB` `MAP_HUGETLB`, real per-TCB `uid`/`gid` credentials, full `/proc` virtual tree, **`64`-core SMP**, **`256` tasks & `512` sockets/core** (`32,768`/blade), **`544` FDs/process**, `256` `epoll` watches, `64 KiB` sliding-window TCP, `AF_UNIX` stream servers, and crash-safe Ring-3 `ext4`/`ext2` (`lexfsd`).
+LexKernel implements **194 Linux x86-64 syscalls** (`clone3`, `timerfd_*`, `memfd_create`, SysV `shm*`, `PTE_SHARED` cross-`fork()` shared memory, `sigaltstack` + 512 B FXSAVE signal frames, `MADV_DONTNEED`, `TCP_NODELAY`/`SO_ERROR`, `capget`, `sysinfo`, `close_range`, `copy_file_range`, `256`-byte `LexFs` paths), static and dynamic (`PT_INTERP`) ELF64 loading up to `256 MiB`, `64 GiB` `PROT_NONE` virtual reservations + zero-copy `SHARE_RO` `mmap` and `2 MiB` `MAP_HUGETLB`, real per-TCB `uid`/`gid` credentials, full `/proc` virtual tree, **`64`-core SMP**, **`256` tasks & `512` sockets/core** (`32,768`/blade), **`544` FDs/process**, `256` `epoll` watches, `64 KiB` sliding-window TCP, `AF_UNIX` stream servers, and crash-safe Ring-3 `ext4`/`ext2` (`lexfsd`).
+
+For all 386 Linux x86-64 ABI calls — supported/unsupported status, `-ENOSYS` behavior, number collisions, and native alternatives — see the **[LexKernel Linux x86-64 Syscall Compatibility Map](../../docs/lexkernel/syscall-compatibility.md)**.
 
 Every item below is tested automatically on live QEMU/KVM on every build:
 

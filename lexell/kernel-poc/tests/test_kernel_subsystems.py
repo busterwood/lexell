@@ -3160,6 +3160,16 @@ def main() -> int:
             return 1
         print(f"PASS F1 Host: userspace/lexfsd.c built cleanly ({lexfsd_elf.stat().st_size} bytes)")
 
+        # 3b. Verify the generated syscall compatibility map matches kernel dispatch.
+        doc_res = subprocess.run(
+            [sys.executable, str(KERNEL_POC / "tools" / "gen_syscall_compat.py"), "--check"],
+            capture_output=True, text=True, check=False,
+        )
+        if doc_res.returncode != 0:
+            print(f"FAIL: syscall compatibility map check:\n{doc_res.stdout}{doc_res.stderr}", file=sys.stderr)
+            return 1
+        print("PASS Syscall Host: compatibility map matches kernel/syscall.lxl and Linux x86-64 snapshot")
+
         # 4. Execute host integration test binary
         run_res = subprocess.run([str(host_bin), str(worker_elf)], check=False)
         return run_res.returncode
