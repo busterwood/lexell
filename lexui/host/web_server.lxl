@@ -1,0 +1,248 @@
+// web_server: built-in HTTPS/HTTP3 server for the LexUI web renderer.
+// Serves the embedded HTML/JS client, a binary LXWF frame stream, and a small
+// input endpoint that forwards browser events to the host loop.
+
+import "fs"
+import "net"
+import "os"
+import "proc"
+import "strings"
+import "task"
+import "tls"
+import "httpserver"
+import "./web_assets"
+import "./web_hub"
+
+pub type ServeJob = record {
+    ln: net.Listener
+    ctx: tls.Context
+    hub: task.Shared[web_hub.WebHub]
+}
+
+type App = record {
+    hub: task.Shared[web_hub.WebHub]
+}
+
+pub type Handle = record {
+    fut: task.Future[int]
+    pub addr: str
+    tmpDir: str
+}
+
+pub fn (h: mut &Handle) drop() {
+    if len(h.tmpDir) > 0 {
+        let _rm = fs.removeAll(&h.tmpDir)
+    }
+}
+
+fn formInt(f: &httpserver.Form, name: &str, def: int): int {
+    return match f.get(name) {
+        Some(v) { strings.parseIntOpt(&v).unwrapOr(def) }
+        None { def }
+    }
+}
+
+fn formStr(f: &httpserver.Form, name: &str): str {
+    return match f.get(name) {
+        Some(v) { v.clone() }
+        None { "" }
+    }
+}
+
+fn handleIndex(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    w.header("Content-Type", "text/html; charset=utf-8")
+    w.header("Cache-Control", "no-cache")
+    return w.write(&web_assets.INDEX_HTML)
+}
+
+fn handleAppJs(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    w.header("Content-Type", "text/javascript; charset=utf-8")
+    w.header("Cache-Control", "no-cache")
+    return w.write(&web_assets.APP_JS)
+}
+
+fn handleFavicon(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    w.status(204)
+    return Ok(Unit{})
+}
+
+fn handleStream(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    w.header("Content-Type", "application/octet-stream")
+    w.header("Cache-Control", "no-store")
+    var cid = 0
+    app.hub.with(fn(h: mut &web_hub.WebHub) { cid = web_hub.registerClient(h) })
+    let _fl = w.flush()
+    var alive = true
+    while alive {
+        var chunk: []byte = []
+        app.hub.with(fn(h: mut &web_hub.WebHub) { chunk = web_hub.takeClientBytes(h, cid) })
+        if len(chunk) > 0 {
+            match w.write(&chunk) {
+                Ok(_) {}
+                Err(_) { alive = false; break }
+            }
+            match w.flush() {
+                Ok(_) {}
+                Err(_) { alive = false; break }
+            }
+        }
+        match task.sleep(16) {
+            Ok(_) {}
+            Err(_) { alive = false }
+        }
+    }
+    app.hub.with(fn(h: mut &web_hub.WebHub) { web_hub.unregisterClient(h, cid) })
+    return Ok(Unit{})
+}
+
+fn handleInput(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    let form = match rq.form(2048) {
+        Ok(f) { f }
+        Err(e) { return Err(e) }
+    }
+    let typ = formStr(&form, "t")
+    if typ == "move" {
+        let inp = web_hub.WebInput{
+            kind: web_hub.INPUT_MOVE, x: i32(formInt(&form, "x", 0)),
+            y: i32(formInt(&form, "y", 0)), a: i32(0), b: i32(0),
+            c: u32(formInt(&form, "mods", 0) & 0xFFFF), text: ""
+        }
+        app.hub.with(fn(h: mut &web_hub.WebHub) { web_hub.pushInput(h, web_hub.cloneInput(&inp)) })
+        return w.text("ok")
+    }
+    if typ == "btn" {
+        let clicks = formInt(&form, "clicks", 1) & 0xFF
+        let mods = formInt(&form, "mods", 0) & 0xFFFF
+        let inp = web_hub.WebInput{
+            kind: web_hub.INPUT_BUTTON, x: i32(formInt(&form, "x", 0)),
+            y: i32(formInt(&form, "y", 0)), a: i32(formInt(&form, "btn", 1)),
+            b: i32(formInt(&form, "down", 0)),
+            c: u32((clicks << 16) | mods), text: ""
+        }
+        app.hub.with(fn(h: mut &web_hub.WebHub) { web_hub.pushInput(h, web_hub.cloneInput(&inp)) })
+        return w.text("ok")
+    }
+    if typ == "wheel" {
+        let dyQ16 = (formInt(&form, "dy", 0) * 65536) / 1000
+        let inp = web_hub.WebInput{
+            kind: web_hub.INPUT_SCROLL, x: i32(formInt(&form, "x", 0)),
+            y: i32(formInt(&form, "y", 0)), a: i32(0), b: i32(dyQ16),
+            c: u32(formInt(&form, "mods", 0) & 0xFFFF), text: ""
+        }
+        app.hub.with(fn(h: mut &web_hub.WebHub) { web_hub.pushInput(h, web_hub.cloneInput(&inp)) })
+        return w.text("ok")
+    }
+    if typ == "key" {
+        let inp = web_hub.WebInput{
+            kind: web_hub.INPUT_KEY, x: i32(0), y: i32(0),
+            a: i32(formInt(&form, "key", 0)),
+            b: i32(formInt(&form, "action", 1)),
+            c: u32(formInt(&form, "mods", 0) & 0xFFFF), text: ""
+        }
+        app.hub.with(fn(h: mut &web_hub.WebHub) { web_hub.pushInput(h, web_hub.cloneInput(&inp)) })
+        return w.text("ok")
+    }
+    if typ == "text" {
+        let inp = web_hub.WebInput{
+            kind: web_hub.INPUT_TEXT, x: i32(0), y: i32(0),
+            a: i32(0), b: i32(0), c: u32(0), text: formStr(&form, "text")
+        }
+        app.hub.with(fn(h: mut &web_hub.WebHub) { web_hub.pushInput(h, web_hub.cloneInput(&inp)) })
+        return w.text("ok")
+    }
+    return Err(httpserver.error(400, "unknown input type"))
+}
+
+fn serveTask(j: ServeJob): int {
+    let ServeJob{ln: ln, ctx: ctx, hub: hub} = move(j)
+    let app = App{hub: hub}
+    var r = httpserver.router[App]()
+    r.handle("GET /", handleIndex)
+    r.handle("GET /app.js", handleAppJs)
+    r.handle("GET /favicon.ico", handleFavicon)
+    r.handleWith("GET /stream", handleStream, httpserver.RouteOpts{deadlineMs: 0, maxBody: 1024})
+    r.handleWith("POST /api/input", handleInput, httpserver.RouteOpts{deadlineMs: 5000, maxBody: 2048})
+    var cfg = httpserver.defaults()
+    cfg.signals = false
+    cfg.logFd = -1
+    cfg.h2 = true
+    cfg.h3 = true
+    cfg.h3ExtendedConnect = false
+    cfg.maxConns = 64
+    cfg.maxConcurrentStreams = 64
+    cfg.drainMs = 1000
+    match httpserver.serveTls(ln, ctx, app, r, cfg) {
+        Ok(_) {}
+        Err(e) {
+            eprintln("lexui-host: web server stopped: " + e.toStr())
+        }
+    }
+    return 0
+}
+
+fn cleanupDir(dir: &str) {
+    let _rm = fs.removeAll(dir)
+}
+
+fn cleanupSuffix(dir: &str): str {
+    cleanupDir(dir)
+    return ""
+}
+
+fn makeCert(dir: &str) {
+    let _mk = fs.mkdirAll(dir)
+    var c = proc.command("openssl", [
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-keyout", dir + "/web.key", "-out", dir + "/web.pem",
+        "-days", "7", "-nodes", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"
+    ])
+    c.stdin = proc.Stdio.Null
+    match proc.output(&c) {
+        Ok(r) {
+            if !r.exit.ok() {
+                return
+            }
+        }
+        Err(_) {}
+    }
+}
+
+// Starts the TLS listener and spawns the cooperative HTTP/3 server task.
+// certFile/keyFile may be empty; a short-lived self-signed localhost cert is
+// then generated under the runtime directory.
+pub fn start(sc: mut &task.Scope, addr: &str, certFile: &str, keyFile: &str,
+             hub: &task.Shared[web_hub.WebHub]): Result[Handle, str] {
+    var cert = certFile.clone()
+    var key = keyFile.clone()
+    var tmpDir = ""
+    if len(cert) == 0 {
+        let base = os.envOr("XDG_RUNTIME_DIR", "/tmp")
+        tmpDir = base + "/lexui-web-" + os.pid().toStr()
+        let _rm = fs.removeAll(&tmpDir)
+        makeCert(&tmpDir)
+        cert = tmpDir + "/web.pem"
+        key = tmpDir + "/web.key"
+        if !fs.isFile(&cert) || !fs.isFile(&key) {
+            let _rm2 = fs.removeAll(&tmpDir)
+            return Err("could not generate a localhost TLS certificate (is openssl installed?)")
+        }
+    } else if len(key) == 0 {
+        key = cert.clone()
+    }
+    let ln = match net.listen(addr) {
+        Ok(l) { l }
+        Err(e) { return Err("listen " + addr + ": " + e.toStr() + cleanupSuffix(&tmpDir)) }
+    }
+    let bound = ln.localAddr()
+    var o = tls.defaults()
+    o.certFile = cert
+    o.keyFile = key
+    o.alpn = "h2,http/1.1"
+    let ctx = match tls.server(o) {
+        Ok(c) { c }
+        Err(e) { return Err("tls: " + e.toStr() + cleanupSuffix(&tmpDir)) }
+    }
+    let fut = sc.start(serveTask, ServeJob{ln: ln, ctx: ctx, hub: hub.share()})
+    return Ok(Handle{fut: fut, addr: bound, tmpDir: tmpDir})
+}

@@ -1,0 +1,178 @@
+// web_frame_headless: portable checks for the LexUI browser-frame codec,
+// hub fan-out/keyframe behavior, input queue, and Taskman read-only wrapper.
+
+import "os"
+import "../host/arena"
+import "../host/grid_vt"
+import "../host/vk_quads"
+import "../host/web_frame"
+import "../host/web_hub"
+import "../host/web_proto"
+import "../apps/taskman_types" as tt
+
+var gSigCalled: int = 0
+var gEffCalled: int = 0
+var gSvcCalled: int = 0
+var gStartupCalled: int = 0
+
+fn fail(msg: &str): never {
+    eprintln("web_frame_headless FAIL:")
+    eprintln(msg)
+    os.quit(1)
+}
+
+fn check(label: &str, cond: bool) {
+    if !cond { fail(label) }
+}
+
+fn u16At(b: &[byte], off: int): int {
+    return int(b[off]) | (int(b[off + 1]) << 8)
+}
+
+fn u32At(b: &[byte], off: int): int {
+    return int(b[off]) | (int(b[off + 1]) << 8) | (int(b[off + 2]) << 16) | (int(b[off + 3]) << 24)
+}
+
+fn u64At(b: &[byte], off: int): int {
+    var v = 0
+    var i = 0
+    while i < 8 {
+        v = v | (int(b[off + i]) << (i * 8))
+        i += 1
+    }
+    return v
+}
+
+fn fakeData(w: int, h: int, nInst: int, nAtlas: int): web_proto.FrameData {
+    var inst: []byte = []
+    var k = 0
+    while k < nInst {
+        var q: []byte = []
+        var j = 0
+        while j < 64 {
+            append(mut &q, byte((j + k) & 0xFF))
+            j += 1
+        }
+        for j2 in 0..64 { append(mut &inst, q[j2]) }
+        k += 1
+    }
+    var clips: []byte = []
+    for i in 0..4 { append(mut &clips, byte(0)) }
+    for i in 0..4 { append(mut &clips, byte(0)) }
+    for i in 0..4 { append(mut &clips, byte(w & 0xFF)) }
+    for i in 0..4 { append(mut &clips, byte(h & 0xFF)) }
+    var atlas: []web_proto.AtlasUpdate = []
+    for i in 0..nAtlas {
+        var px: []byte = [byte(1), byte(2), byte(3), byte(255), byte(4), byte(5), byte(6), byte(255)]
+        append(mut &atlas, web_proto.AtlasUpdate{x: 1 + i, y: 2, w: 1, h: 2, rgba: px})
+    }
+    return web_proto.FrameData{
+        width: w, height: h, bg: u32(0x001E1E2E),
+        instBytes: inst, clipBytes: clips, atlas: atlas, images: []
+    }
+}
+
+fn main() {
+    // 1. Capture from a VkFrameBuilder without a native backend.
+    var fb = vk_quads.newFrameBuilder()
+    fb.captureWeb = true
+    append(mut &fb.instances, vk_quads.GpuQuadInstance{
+        posX: 10, posY: 20, sizeW: 30, sizeH: 40,
+        u0: 0, v0: 0, u1: 0, v1: 0,
+        bgRgba: u32(0xFF112233), borderRgba: u32(0),
+        cornerRadPx: 0, borderWPx: 0,
+        clipTexSlot: u32(0), flags: u32(0), pad0: u32(0), pad1: u32(0)
+    })
+    append(mut &fb.clips, vk_quads.ClipRect{minX: 0.0f, minY: 0.0f, maxX: 1280.0f, maxY: 820.0f})
+    append(mut &fb.atlas.pending, vk_quads.AtlasUpload{
+        x: 3, y: 4, w: 2, h: 2, rgba: [byte(1), byte(2), byte(3), byte(4),
+                                      byte(5), byte(6), byte(7), byte(8),
+                                      byte(9), byte(10), byte(11), byte(12),
+                                      byte(13), byte(14), byte(15), byte(16)]
+    })
+    let cap = web_frame.capture(&fb, 1280, 820, u32(0x001E1E2E))
+    check("capture inst bytes", len(cap.instBytes) == 64)
+    check("capture clip bytes", len(cap.clipBytes) == 16)
+    check("capture atlas", len(cap.atlas) == 1 && len(cap.atlas[0].rgba) == 16)
+    check("capture fields", len(cap.images) == 0 && cap.width == 1280 && cap.height == 820)
+    check("capture bg", cap.bg == u32(0x001E1E2E))
+    // Instance field order is little-endian; posX=10 is the first i32.
+    check("capture posX", cap.instBytes[0] == byte(10) && cap.instBytes[1] == byte(0))
+    // Clip maxX=1280.0f = 0x44A00000 little-endian at byte 8.
+    check("capture clip maxX", cap.clipBytes[8] == byte(0) && cap.clipBytes[9] == byte(0) &&
+                               cap.clipBytes[10] == byte(0xA0) && cap.clipBytes[11] == byte(0x44))
+
+    // 2. Message header + payload exact sizes.
+    let msg = web_proto.encodeMessage(web_proto.KIND_DELTA, u64(7), 1280, 820, u32(0x001E1E2E),
+                                      &cap.instBytes, &cap.clipBytes, &cap.atlas, &cap.images)
+    check("magic", u32At(&msg, 0) == 0x4657584C)
+    check("version", u16At(&msg, 4) == 1)
+    check("kind", int(msg[6]) == web_proto.KIND_DELTA)
+    check("seq", u64At(&msg, 8) == 7)
+    check("width", u32At(&msg, 16) == 1280)
+    check("height", u32At(&msg, 20) == 820)
+    check("header quad count", u32At(&msg, 28) == 1)
+    check("header clip count", u32At(&msg, 32) == 1)
+    check("header atlas count", u32At(&msg, 36) == 1)
+    check("header image count", u32At(&msg, 40) == 0)
+    let payload = u32At(&msg, 44)
+    check("payload size", payload == 64 + 16 + 16 + 16)
+    check("message total", len(msg) == 48 + payload)
+
+    // 3. Hub fan-out: connected client gets delta, late client gets keyframe.
+    var hub = web_hub.newHub()
+    let c0 = web_hub.registerClient(mut &hub)
+    check("empty client initial", len(web_hub.takeClientBytes(mut &hub, c0)) == 0)
+    let d1 = fakeData(1280, 820, 1, 1)
+    web_hub.publish(mut &hub, &d1)
+    let delta = web_hub.takeClientBytes(mut &hub, c0)
+    check("delta non-empty", len(delta) > 48)
+    check("delta kind", int(delta[6]) == web_proto.KIND_DELTA)
+    check("delta seq", u64At(&delta, 8) == 1)
+    check("delta quads", u32At(&delta, 28) == 1)
+    check("delta one atlas", u32At(&delta, 36) == 1)
+    let c1 = web_hub.registerClient(mut &hub)
+    let key = web_hub.takeClientBytes(mut &hub, c1)
+    check("late client keyframe", len(key) > 48 && int(key[6]) == web_proto.KIND_KEYFRAME)
+    check("keyframe carries atlas", u32At(&key, 36) == 1)
+    let d2 = fakeData(1280, 820, 1, 1)
+    web_hub.publish(mut &hub, &d2)
+    let delta2 = web_hub.takeClientBytes(mut &hub, c0)
+    check("second delta seq", len(delta2) > 48 && u64At(&delta2, 8) == 2)
+    web_hub.unregisterClient(mut &hub, c1)
+    check("unregistered gets nothing", len(web_hub.takeClientBytes(mut &hub, c1)) == 0)
+
+    // 4. Input queue preserves pointer coordinates and text.
+    web_hub.pushInput(mut &hub, web_hub.WebInput{
+        kind: web_hub.INPUT_MOVE, x: i32(123), y: i32(456), a: i32(0), b: i32(0),
+        c: u32(1), text: ""
+    })
+    web_hub.pushInput(mut &hub, web_hub.WebInput{
+        kind: web_hub.INPUT_TEXT, x: i32(0), y: i32(0), a: i32(0), b: i32(0),
+        c: u32(0), text: "abc"
+    })
+    let ins = web_hub.drainInputs(mut &hub)
+    check("two inputs", len(ins) == 2)
+    check("move coords", ins[0].kind == web_hub.INPUT_MOVE && int(ins[0].x) == 123 && int(ins[0].y) == 456)
+    check("text input", ins[1].kind == web_hub.INPUT_TEXT && ins[1].text == "abc")
+    check("drain clears", len(web_hub.drainInputs(mut &hub)) == 0)
+
+    // 5. Taskman read-only ops reject every mutating operation, keep readers.
+    let ops = tt.TaskmanOps{
+        sample: box fn(): tt.SysSnapshot { panic("sample not called in test") },
+        sendSignal: box fn(_pid: int, _sig: int): Result[Unit, str] { gSigCalled += 1; return Ok(Unit{}) },
+        setEfficiency: box fn(_pid: int, _on: bool): Result[Unit, str] { gEffCalled += 1; return Ok(Unit{}) },
+        inspectProc: box fn(pid: int): str { return "inspected " + pid.toStr() },
+        serviceAction: box fn(_s: &str, _u: &str, _a: &str): Result[Unit, str] { gSvcCalled += 1; return Ok(Unit{}) },
+        serviceLogs: box fn(_s: &str, u: &str): str { return "logs " + u },
+        setStartupEnabled: box fn(_e: &tt.StartupEntry, _on: bool): Result[Unit, str] { gStartupCalled += 1; return Ok(Unit{}) }
+    }
+    let ro = tt.readOnlyOps(ops)
+    check("read-only signal", (ro.sendSignal)(1, 15).isErr() && gSigCalled == 0)
+    check("read-only efficiency", (ro.setEfficiency)(1, true).isErr() && gEffCalled == 0)
+    check("read-only service", (ro.serviceAction)("system", "sshd", "stop").isErr() && gSvcCalled == 0)
+    check("read-only inspect", (ro.inspectProc)(42) == "inspected 42")
+    check("read-only logs", (ro.serviceLogs)("system", "sshd") == "logs sshd")
+
+    println("PASS: web_frame_headless (LXWF codec, capture, hub, inputs, read-only)")
+}

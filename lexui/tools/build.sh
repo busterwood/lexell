@@ -6,6 +6,7 @@ if [ ! -x ./lexell/compiler/out/lxlc ]; then
     ./lexell/compiler/build.sh
 fi
 mkdir -p lexui/out
+python3 lexui/tools/gen_web_assets.py
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/host/main.lxl -O -o lexui/out/lexui-host
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/host/main.lxl -O -o lexui/out/lexui-host-headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_win64 lexui/host/main.lxl --target win64 -O -o lexui/out/lexui-host.exe
@@ -34,6 +35,7 @@ mkdir -p lexui/out
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tests/taskman_net_test.lxl -O -o lexui/out/taskman_net_test
 ./lexell/compiler/out/lxlc -L lexui/host/plat_linux lexui/tests/taskman_systemd_test.lxl -O -o lexui/out/taskman_systemd_test
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/taskman_ui_headless.lxl -O -o lexui/out/taskman_ui_headless
+./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/web_frame_headless.lxl -O -o lexui/out/web_frame_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec07_features_headless.lxl -O -o lexui/out/spec07_features_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec06_features_headless.lxl -O -o lexui/out/spec06_features_headless
 ./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexui/tests/spec06_h3_e2e_headless.lxl -O -o lexui/out/spec06_h3_e2e_headless

@@ -60,6 +60,44 @@ From the repository root:
 ./lexui/out/taskman --once   # Print a one-shot CLI summary and exit
 ```
 
+### Web monitoring over HTTP/3
+
+Taskman can expose the same live UI to a modern browser while keeping its native window:
+
+```sh
+./lexui/out/taskman --listen 127.0.0.1:8443
+# open https://127.0.0.1:8443/  (HTTP/3 preferred, HTTP/2/1.1 fallback)
+```
+
+The browser receives the host's exact 64-byte SDF quad instantiations, clip
+rectangles, glyph-atlas uploads and image uploads, and renders them with WebGL2
+using the same SDF shader as the native host — so the monitoring UI is visually
+identical to the desktop application (scaled to fit the browser window). The
+web mode is **read-only**: process signals, efficiency changes, service actions
+and startup toggles are rejected by `readOnlyOps`; navigation, search, theme
+switching, time-travel scrubbing, hover and process inspection remain live.
+
+- HTTPS is required for HTTP/3. On a local run without `--tls-cert`, Taskman
+  generates a short-lived localhost self-signed certificate with `openssl`
+  (browser certificate warning expected). For trusted local HTTPS use
+  `mkcert`/a local CA, or pass `--tls-cert PATH --tls-key PATH` (the host also
+  accepts `--listen ADDR` directly if you want to run it separately from an
+  already-built binary).
+- HTTP/3 uses UDP on the listener port; the same port also serves TCP TLS
+  (`h2,http/1.1`) and advertises `Alt-Svc: h3=":PORT"`. A browser's first visit
+  may use HTTP/2 and switch to HTTP/3 on a subsequent connection; keep both
+  TCP and UDP reachable. Bind to loopback for local use; this initial version
+  has no authentication, so do not expose it to an untrusted network.
+- `--read-only` disables the mutating operations without starting the web
+  listener; `--listen` cannot be combined with `--socket`.
+- Implementation: `lexui/host/web_proto.lxl` (LXWF framing), `web_frame.lxl`
+  (VkFrameBuilder capture), `web_hub.lxl` (shareable frame/input queues),
+  `web_server.lxl` (HTTPS + HTTP/3 server), `lexui/web/index.html` and
+  `lexui/web/app.js` (WebGL2 renderer), embedded by
+  `lexui/tools/gen_web_assets.py` into `lexui/host/web_assets.lxl`. The host
+  starts the server from its `--listen` option and feeds browser input events
+  into the normal host input path.
+
 ### CLI options
 
 ```text
@@ -105,4 +143,6 @@ LXL_CHECK=1 ./lexui/out/taskman_linux_test
 LXL_CHECK=1 ./lexui/out/taskman_net_test
 LXL_CHECK=1 ./lexui/out/taskman_systemd_test
 LXL_CHECK=1 ./lexui/out/taskman_ui_headless
+LXL_CHECK=1 ./lexui/out/web_frame_headless
+python3 lexui/tests/test_web_http3.py
 ```

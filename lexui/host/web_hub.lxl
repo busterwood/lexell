@@ -1,0 +1,179 @@
+// web_hub: shared state between the lexui-host render loop and HTTP server
+// tasks. It keeps the latest display list, cumulative atlas/image tiles for
+// reconnect keyframes, per-client pending byte queues, and a small input queue.
+
+import "./web_proto"
+
+pub const MAX_CLIENT_BYTES = 33554432 // 32 MiB pending before forcing a keyframe
+
+pub const INPUT_MOVE = 1
+pub const INPUT_BUTTON = 2
+pub const INPUT_SCROLL = 3
+pub const INPUT_KEY = 4
+pub const INPUT_TEXT = 5
+
+pub type WebInput = record {
+    pub kind: int
+    pub x: i32
+    pub y: i32
+    pub a: i32
+    pub b: i32
+    pub c: u32
+    pub text: str
+}
+
+pub type WebClient = record {
+    pub id: int
+    pub pending: []byte
+    pub done: bool
+}
+
+pub type WebHub = record {
+    pub nextClientId: int
+    pub clients: []WebClient
+    pub seq: u64
+    pub width: int
+    pub height: int
+    pub bg: u32
+    pub haveFrame: bool
+    pub latestInst: []byte
+    pub latestClip: []byte
+    pub atlasTiles: []web_proto.AtlasUpdate
+    pub imageTiles: []web_proto.ImageUpdate
+    pub inputs: []WebInput
+}
+
+pub fn newHub(): WebHub {
+    return WebHub{
+        nextClientId: 1, clients: [], seq: u64(0),
+        width: 0, height: 0, bg: u32(0), haveFrame: false,
+        latestInst: [], latestClip: [], atlasTiles: [], imageTiles: [],
+        inputs: []
+    }
+}
+
+fn buildKeyframe(h: &WebHub): []byte {
+    return web_proto.encodeMessage(web_proto.KIND_KEYFRAME, h.seq, h.width, h.height, h.bg,
+                                   &h.latestInst, &h.latestClip, &h.atlasTiles, &h.imageTiles)
+}
+
+fn findClient(h: &WebHub, id: int): int {
+    for i in 0..len(h.clients) {
+        if h.clients[i].id == id { return i }
+    }
+    return -1
+}
+
+pub fn registerClient(h: mut &WebHub): int {
+    var id = h.nextClientId
+    h.nextClientId += 1
+    var slot = -1
+    for i in 0..len(h.clients) {
+        if h.clients[i].done { slot = i; break }
+    }
+    var initial: []byte = []
+    if h.haveFrame { initial = buildKeyframe(h) }
+    if slot >= 0 {
+        h.clients[slot] = WebClient{id: id, pending: initial, done: false}
+    } else {
+        append(mut &h.clients, WebClient{id: id, pending: initial, done: false})
+    }
+    return id
+}
+
+pub fn unregisterClient(h: mut &WebHub, id: int) {
+    let idx = findClient(h, id)
+    if idx < 0 { return }
+    h.clients[idx].done = true
+    h.clients[idx].pending = []
+}
+
+pub fn takeClientBytes(h: mut &WebHub, id: int): []byte {
+    let idx = findClient(h, id)
+    if idx < 0 || h.clients[idx].done { return [] }
+    return replace(mut &h.clients[idx].pending, [])
+}
+
+pub fn cloneInput(inp: &WebInput): WebInput {
+    return WebInput{
+        kind: inp.kind, x: inp.x, y: inp.y, a: inp.a, b: inp.b, c: inp.c,
+        text: inp.text.clone()
+    }
+}
+
+pub fn pushInput(h: mut &WebHub, inp: WebInput) {
+    append(mut &h.inputs, inp)
+}
+
+pub fn drainInputs(h: mut &WebHub): []WebInput {
+    var out: []WebInput = []
+    for i in 0..len(h.inputs) {
+        let inp = &h.inputs[i]
+        append(mut &out, WebInput{
+            kind: inp.kind, x: inp.x, y: inp.y, a: inp.a, b: inp.b, c: inp.c,
+            text: inp.text.clone()
+        })
+    }
+    h.inputs = []
+    return out
+}
+
+fn updateAtlasTiles(h: mut &WebHub, updates: &[]web_proto.AtlasUpdate) {
+    for i in 0..len(updates) {
+        let u = &updates[i]
+        append(mut &h.atlasTiles, web_proto.AtlasUpdate{
+            x: u.x, y: u.y, w: u.w, h: u.h, rgba: web_proto.cloneBytes(&u.rgba)
+        })
+    }
+}
+
+fn updateImageTiles(h: mut &WebHub, updates: &[]web_proto.ImageUpdate) {
+    for i in 0..len(updates) {
+        let u = &updates[i]
+        var found = false
+        for j in 0..len(h.imageTiles) {
+            if h.imageTiles[j].idx == u.idx {
+                h.imageTiles[j].w = u.w
+                h.imageTiles[j].h = u.h
+                h.imageTiles[j].rgba = web_proto.cloneBytes(&u.rgba)
+                found = true
+                break
+            }
+        }
+        if !found {
+            append(mut &h.imageTiles, web_proto.ImageUpdate{
+                idx: u.idx, w: u.w, h: u.h, rgba: web_proto.cloneBytes(&u.rgba)
+            })
+        }
+    }
+}
+
+pub fn publish(h: mut &WebHub, data: &web_proto.FrameData) {
+    h.seq += u64(1)
+    h.width = data.width
+    h.height = data.height
+    h.bg = data.bg
+    h.latestInst = web_proto.cloneBytes(&data.instBytes)
+    h.latestClip = web_proto.cloneBytes(&data.clipBytes)
+    h.haveFrame = true
+    updateAtlasTiles(h, &data.atlas)
+    updateImageTiles(h, &data.images)
+
+    let delta = web_proto.encodeMessage(web_proto.KIND_DELTA, h.seq, h.width, h.height, h.bg,
+                                        &data.instBytes, &data.clipBytes,
+                                        &data.atlas, &data.images)
+    var key: []byte = []
+    var keyMade = false
+    for i in 0..len(h.clients) {
+        if h.clients[i].done { continue }
+        if len(h.clients[i].pending) + len(delta) > MAX_CLIENT_BYTES {
+            if !keyMade {
+                key = buildKeyframe(h)
+                keyMade = true
+            }
+            h.clients[i].pending = web_proto.cloneBytes(&key)
+        } else {
+            web_proto.appendBytes(mut &h.clients[i].pending, &delta)
+        }
+    }
+}
