@@ -9,8 +9,8 @@
 
 ## 1. Architectural Boundaries & Non-Negotiable Guardrails
 
-1. **Blast-Radius Cell Sizing (`3` to `16` Nodes per Cell):**
-   - A `LexPlex` cluster coordinates **3 to 16 servers** (physical bare-metal blades or OpenStack VMs) as a cohesive fault-tolerant cell. Across separate cells, systems share nothing except standard external HTTP/SQL protocols.
+1. **Blast-Radius Cluster Sizing (`3` to `16` Nodes per Cluster):**
+   - A `LexPlex` cluster coordinates **3 to 16 servers** (physical bare-metal blades or OpenStack VMs) as a cohesive fault-tolerant domain. Across separate clusters, systems share nothing except standard external HTTP/SQL protocols.
 2. **Embedded `lexdb_store` (`29.7K` LOC Closure), NOT the 202K-Line 3-Dialect SQL Server:**
    - `lexplex` embeds `lexdb_store.lxl` + `lexdb_page.lxl` + `lexdb_disk.lxl` + `lexdb_repl.lxl` directly (18 pure-Lexell modules, `< 400 KiB` compiled footprint, `< 4 MiB` RAM budget, pinned to `QOS_CRITICAL_SYS`).
    - Never co-locate application database tables inside the `lexplex.db` control instance. Full 3-dialect `LexDB` (`pgwire`/`TDS`/`TNS`) runs as an isolated **tenant workload** on top of the cluster.

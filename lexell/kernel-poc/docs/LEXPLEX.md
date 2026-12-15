@@ -14,18 +14,18 @@ Inspired by five decades of fault-tolerant mainframe engineering (such as Tandem
 
 ---
 
-## Why 3 to 16 servers per cell?
+## Why 3 to 16 servers per cluster?
 
 The `3–16` server range is an **intentional safety boundary**, not a limit on how big your infrastructure can grow:
 
 - **Why at least 3 servers:** To stay online safely if a machine dies, you need a majority vote (at least 2 of 3) so two halves of a cluster can never accidentally think they are both in charge.
-- **Why stop at 16 servers per cell:** Sixteen modern servers already pack **2,000–4,000+ CPU cores and tens of terabytes of RAM** — and because LexKernel runs safely near full CPU utilization, one 16-server cell does the work of a much larger Linux cluster. Meanwhile, giant 500-node Kubernetes clusters fail catastrophically when a single bad config push or control-plane bug takes down the whole fleet at once. Keeping each cell to 3–16 servers on one fast rack keeps the control plane tiny (`652 KiB`), elections instant (`7–8 ms`), and failures strictly contained.
-- **How you scale to hundreds or thousands of servers:** You don't stretch one cluster bigger — you run **multiple independent cells** side by side behind a standard load balancer. Because cells share zero control-plane state, an outage or bad rollout in Cell A can never touch Cell B.
+- **Why stop at 16 servers per cluster:** Sixteen modern servers already pack **2,000–4,000+ CPU cores and tens of terabytes of RAM** — and because LexKernel runs safely near full CPU utilization, one 16-server cluster does the work of a much larger Linux fleet. Meanwhile, giant 500-node Kubernetes clusters fail catastrophically when a single bad config push or control-plane bug takes down the whole fleet at once. Keeping each LexPlex cluster to 3–16 servers on one fast rack keeps the control plane tiny (`652 KiB`), elections instant (`7–8 ms`), and failures strictly contained.
+- **How you scale to hundreds or thousands of servers:** You don't stretch one cluster bigger — you run **multiple independent LexPlex clusters** side by side behind a standard load balancer. Because clusters share zero control-plane state, an outage or bad rollout in Cluster A can never touch Cluster B.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-cells-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-cells-light.svg">
-  <img alt="Side-by-side diagram contrasting a giant 500-node monolithic Kubernetes cluster with shared fate against independent 3 to 16 server LexPlex cells behind a standard external load balancer" src="../../docs/charts/lexkernel-plex-cells-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-clusters-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-plex-clusters-light.svg">
+  <img alt="Side-by-side diagram contrasting a giant 500-node monolithic Kubernetes cluster with shared fate against independent 3 to 16 server LexPlex clusters behind a standard external load balancer" src="../../docs/charts/lexkernel-plex-clusters-light.svg">
 </picture>
 
 ---
@@ -41,7 +41,7 @@ Traditional cluster databases like `etcd` burn gigabytes of RAM and constantly w
   <img alt="Comparison and bar charts contrasting Kubernetes + etcd (~1.2-1.5 GiB RAM, 1,000-3,000 ms elections) and K3s/Nomad (~300-500 MiB) against LexPlex's embedded Raft control plane (652 KiB RAM, 7-8 ms election, 0 idle disk writes)" src="../../docs/charts/lexkernel-plex-raft-compare-light.svg">
 </picture>
 
-- **Cluster state (saved safely across 3–5 voters + up to 11 learners):** Only real changes — which services should run, where they are placed, cluster membership, and approved kernel versions — are written to disk, protected by cryptographic server-to-server authentication. Cells grow dynamically from **3 to 16 servers** via single-step `Voter` + `Learner` joins (`POST /cluster/nodes`): keeping 3–5 voters preserves **`7–8 ms` elections** and sub-millisecond commits while additional servers join as authenticated learners with automatic promotion if a voter is decommissioned (**`652 KiB` RAM**, verified across **1,000 simulated crash & network-split runs** with zero corruption).
+- **Cluster state (saved safely across 3–5 voters + up to 11 learners):** Only real changes — which services should run, where they are placed, cluster membership, and approved kernel versions — are written to disk, protected by cryptographic server-to-server authentication. Clusters grow dynamically from **3 to 16 servers** via single-step `Voter` + `Learner` joins (`POST /cluster/nodes`): keeping 3–5 voters preserves **`7–8 ms` elections** and sub-millisecond commits while additional servers join as authenticated learners with automatic promotion if a voter is decommissioned (**`652 KiB` RAM**, verified across **1,000 simulated crash & network-split runs** with zero corruption).
 - **Live health & load (memory only):** Every 10 milliseconds, servers broadcast tiny health packets with their current CPU load and disk queue headroom — **zero disk writes** while running.
 - **Zero-trust control plane:** Every admin and peer control request on `:9442` must carry a fresh Ed25519 signature (`+/- 60 s` window + `4,096`-slot replay protection, parsed with strict typed JSON schemas), while Ring 0 blocks tenant containers from ever connecting to cluster management ports (`9440..9442` → `-EACCES`).
 
@@ -113,7 +113,7 @@ LexPlex asks you to pick one of **two clear rules per service**:
 
 Patching a Linux fleet normally means draining traffic off one machine at a time, rebooting it, waiting minutes for it to come back, and hoping nothing breaks.
 
-LexPlex rolls out kernel security updates across the cell **without rebooting a single server or dropping a single connection**:
+LexPlex rolls out kernel security updates across the cluster **without rebooting a single server or dropping a single connection**:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-plex-canary-dark.svg">

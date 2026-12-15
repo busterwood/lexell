@@ -38,7 +38,7 @@
 
 ## 3. Queued Engineering Tracks (Executed Immediately After Gate 55 Node.js)
 
-### Track 1 (Milestone S7A): De-Monolith `user/lexplex.lxl` & Dynamic `3..16`-Node Cell Membership
+### Track 1 (Milestone S7A): De-Monolith `user/lexplex.lxl` & Dynamic `3..16`-Node Cluster Membership
 - Extract `runProbe..runProbe52` and `persistentVipLoadLoop` (`L3421..4745`) out of `user/lexplex.lxl` into `user/lexplex_probe.lxl` (test-only driver); remove debug routes `POST /saturate` and `POST /run-client` from production `lexplex`.
 - Split `user/lexplex.lxl` (`4,982` LOC) into 7 focused modules: `lexplex.lxl`, `lexplex_conf.lxl`, `lexplex_gossip.lxl`, `lexplex_dns.lxl`, `lexplex_runtime.lxl`, `lexplex_ingress.lxl`, `lexplex_api.lxl`.
 - Parameterize `lexplex keygen --nodes N --base-ip <cidr>` ($3 \le N \le 16$) and implement single-step Raft `ConfChange` (`POST /cluster/nodes` -> `TREE_NODES`) with `3`- or `5`-node `Voter` quorum + authenticated `Learner` replicas for nodes `6..16` (with automatic promotion on voter decommission).
