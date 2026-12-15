@@ -49,6 +49,20 @@ Spec 06 adds the remote/enterprise surface:
 `./lexui/out/spec06_features_headless` and `./lexui/out/spec06_h3_e2e_headless`
 cover the primitives and live HTTP/3 protocol end to end.
 
+The browser-facing companion to the native remote protocol is built into
+`lexui-host`: `--listen HOST:PORT` serves an embedded HTML/WebGL2 client over
+HTTP/3 (with HTTP/2 and HTTP/1.1 fallback), streaming the host's exact SDF quad
+list and glyph atlas (`host/web_proto.lxl`, `web_frame.lxl`, `web_hub.lxl`,
+`web_server.lxl`, assets in `web/`). Taskman exposes it as a read-only mode:
+
+```sh
+./lexui/out/taskman --listen 127.0.0.1:8443   # open https://127.0.0.1:8443/
+```
+
+`lexui/out/web_frame_headless` checks the LXWF codec, hub keyframes, input queue
+and Taskman read-only wrapper; `python3 lexui/tests/test_web_http3.py` exercises
+HTTP/3 + HTTP/2 fallback against a live headless host.
+
 On Linux, install `lexui-host` alongside the app executables or somewhere on `PATH`. Then run `lexui_htop` or `lexui_lxa` directly. From a source build:
 
 ```sh
