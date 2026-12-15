@@ -114,20 +114,33 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
   <img alt="Contrasting a 500-server monolithic Kubernetes cluster with shared fate against independent 3-to-16-server LexPlex clusters behind a standard load balancer" src="lexell/docs/charts/lexkernel-plex-clusters-light.svg">
 </picture>
 
-→ *How it works under the hood:* **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-cells.md)**
+→ *How it works under the hood:* **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-clusters.md)**
 
 ---
 
-## 7. Multi-team autonomy & `lexctl` — without sidecars or `iptables`
+## 7. Developer experience, multi-team autonomy & `lexctl` — zero sidecars, zero `iptables`
 
-**The problem today:** Letting multiple product teams (`payments`, `checkout`, `risk`) share a cluster safely usually requires bolting on RBAC controllers, OIDC proxies, `iptables` NetworkPolicies, Vault sidecars, and separate CLI pipelines — and a misconfigured firewall rule can still expose an internal database.
+**The problem today:** Letting multiple product teams (`payments`, `checkout`, `risk`) share a cluster safely usually forces developers to maintain Dockerfiles, Helm charts, `NetworkPolicy` firewall YAML, Vault sidecars, and separate `kubectl`/`docker` toolchains — and one misconfigured rule can still expose an internal database.
 
-**How LexPlex solves it:** Central IT signs a quantum-safe **`TeamGrant`** giving each team its own memory cap, replica limit, QoS ceiling, and allowed cross-team connections. Teams deploy autonomously with **`lexctl up`** and a simple `lex.yaml` file (or import OCI tarballs with `lexctl import oci`):
+**How LexPlex solves it:** Central IT signs a quantum-safe **`TeamGrant`** giving each team its own memory cap, replica limit, QoS ceiling, and allowed cross-team connections. From there, product teams ship Go, Node.js, PostgreSQL, or native Lexell services in 3 commands using a plain 10-line `lex.yaml` and **`lexctl`**:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-devflow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-devflow-light.svg">
+  <img alt="Developer workflow from local Linux/macOS build through lex.yaml and lexctl up SHA-384 delta push to live 4 ms deploys and team-scoped status, top, logs, exec, and secrets" src="lexell/docs/charts/lexkernel-plex-devflow-light.svg">
+</picture>
+
 - **Fail-closed kernel isolation:** Every team service gets scoped DNS (`ledger-db.payments.lex`, `authorizer.payments.lex`) and Ring-0 O(1) bitmask checks. Unless both teams explicitly allow the connection, cross-team traffic fails immediately in the kernel with `-EACCES` — with **zero sidecars and zero firewall rules**.
-- **Shared RAM, private secrets:** Teams still share read-only runtime libraries in RAM (`444 KB` incremental RAM per extra container across teams) while per-team secrets stay AES-256-GCM encrypted in Raft and mounted read-only (`0400`) exclusively into the owning team's containers.
-- **Native developer SDK & CLI:** `lexctl` provides `up`, `status`, `top`, `logs`, `exec`, `secret`, `rollback`, `quota`, and `admin` workflows, while `import "lexkernel"` and `lexrun` expose WLM enclaves, verified chained I/O, and zero-copy grants with automatic POSIX fallback on developer laptops.
+- **Shared RAM, private secrets:** Teams still share read-only runtime libraries in RAM (**`444 KB`** incremental RAM per extra container across teams) while per-team secrets stay AES-256-GCM encrypted in Raft and mounted read-only (`0400`) exclusively into the owning team's containers.
+- **Native developer SDK & CLI:** `lexctl` provides `up`, `import oci`, `status`, `top`, `logs`, `exec`, `secret`, `rollback`, `quota`, and `admin` workflows, while `lexrun` and `import "lexkernel"` unlock WLM enclaves, verified chained I/O, and zero-copy grants with automatic POSIX fallback on developer laptops.
 
-→ *Full specification:* **[Hybrid Post-Quantum Security, Multi-Team Enclaves & `lexctl` DX](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-teams-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-teams-light.svg">
+  <img alt="Multi-team enclaves showing Central IT signed TeamGrants, payments team running Go authorizer and private PostgreSQL ledger-db, checkout team running Node.js allowed to authorizer and blocked in Ring 0 with -EACCES from ledger-db" src="lexell/docs/charts/lexkernel-plex-teams-light.svg">
+</picture>
+
+→ *Full developer walkthrough & examples:* **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
 
 ---
 
@@ -174,6 +187,6 @@ For systems and infrastructure engineers who want wire layouts, consensus invari
 3. **[Deduplicated Linux Containers, Memory Sharing & Multi-Tenant Isolation (`LexCAS`)](lexell/docs/lexplex/containers-and-lexcas.md)**
 4. **[Built-In DNS, Zero-Overlay Routing & Cross-Server Priority (`LexWire`)](lexell/docs/lexplex/networking-and-lexwire.md)**
 5. **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Zero-Trust Security](lexell/docs/lexplex/control-plane-and-security.md)**
-6. **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-cells.md)**
-7. **[Hybrid Post-Quantum Security, Multi-Team Enclaves & `lexctl` DX](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)**
+6. **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-clusters.md)**
+7. **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)** · *[Engineering Spec](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)*
 8. **[LexKernel Overview](LEXKERNEL.md)** & **[Full Verification Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)**

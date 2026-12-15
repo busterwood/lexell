@@ -1,0 +1,157 @@
+# Developer Experience, `lexctl` & Multi-Team Enclaves
+
+*[← Back to LexPlex Overview](../../../LEXPLEX.md) · [LexKernel Overview](../../../LEXKERNEL.md)*
+
+Most cloud platforms force application teams to become part-time infrastructure engineers — maintaining Dockerfiles, multi-hundred-megabyte base images, Helm charts, `NetworkPolicy` YAML, Vault sidecars, and separate `kubectl`/`docker`/`helm` toolchains just to deploy a Go API talking to PostgreSQL.
+
+**LexPlex** gives Central IT hard, kernel-enforced boundaries and gives product teams a **3-command workflow (`lexctl`)** that ships unmodified Go, Node.js, PostgreSQL, Python, or native Lexell services in milliseconds — with **zero Dockerfiles, zero sidecars, and zero `iptables` rules**.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-plex-devflow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexkernel-plex-devflow-light.svg">
+  <img alt="Developer Experience flowchart from local Linux/macOS build across 3 adoption rungs through lexctl up SHA-384 delta push to live 4 ms deploys and team-scoped operations" src="../charts/lexkernel-plex-devflow-light.svg">
+</picture>
+
+---
+
+## 1. Central IT Grants a Team Enclave (`TeamGrant`)
+
+Central IT owns the physical servers, Ring-0 kernel rollouts, and cluster capacity — without bottlenecking every application deployment. Once per team, an operator generates a post-quantum team keypair and signs a **`TeamGrant`** YAML with `operator_root` (`HYBRID_DSA87`):
+
+```yaml
+# payments-grant.yaml
+team: payments
+team_id: 1
+pub_key_file: ./keys/payments.pub
+max_memory: 384M
+max_replicas: 8
+max_tasks: 32
+max_qos: latency-sla           # Teams can never claim critical kernel QoS (0)
+uid_base: 20000                # Deterministic non-root UIDs 20000..20999
+allowed_ingress_ports: [8080]
+```
+
+```bash
+# Generate a post-quantum team keypair (HYBRID_DSA87 default, or --profile cnsa2-strict)
+lexctl admin keygen --team payments --out ./keys
+
+# Sign and commit the TeamGrant into Raft in one command
+lexctl admin grant issue -f payments-grant.yaml
+```
+
+From that moment on, the `payments` team deploys autonomously within its cryptographically enforced quota, QoS ceiling, and UID range — and Central IT can revoke a compromised team key cluster-wide in one Raft commit (`lexctl admin grant revoke payments`).
+
+---
+
+## 2. App Developers Ship in 3 Commands (`lex.yaml` + `lexctl`)
+
+Application teams never touch Dockerfiles, container registries, or cluster firewall rules. They describe their services in a plain `lex.yaml` file and ship with `lexctl`:
+
+```yaml
+# lex.yaml (team: payments)
+team: payments
+services:
+  - service: ledger-db
+    rootfs: ./rootfs/postgres-18
+    entry: /bin/app
+    port: 5432
+    qos: latency-sla
+    memory: 128M
+    visibility: private        # Only payments services can connect
+
+  - service: authorizer
+    rootfs: ./rootfs/go-authorizer
+    entry: /bin/app
+    port: 8080
+    qos: latency-sla
+    memory: 128M
+    visibility: [checkout]     # Explicitly exposed to the checkout team
+```
+
+```bash
+# 1. (Optional) Unpack any standard Linux OCI container tarball into a LexCAS rootfs
+lexctl import oci ./postgres-18.tar -o ./rootfs/postgres-18
+
+# 2. Store AES-256-GCM encrypted team secrets (mounted 0400 at /run/team-secrets/)
+lexctl secret set LEDGER_TOKEN pay-secret-9981
+
+# 3. Deploy: chunks locally (64 KiB SHA-384), uploads only missing delta blocks, rolls out
+lexctl up -f lex.yaml
+```
+
+### Everyday Team Operations (Strictly Scoped to Your Team)
+
+Every `lexctl` command authenticates with the team's `HYBRID_DSA87` key (or a fast 5-minute `HMAC-SHA-384` `POST /auth/session` token) and sees **only** that team's services, logs, secrets, and quota:
+
+```bash
+lexctl status                          # Team services, assigned VIPs & health
+lexctl top                             # Live TUI: WLM P50/P99 latency, replicas & quota
+lexctl logs authorizer -f              # Stream 256 KiB per-service stdout/stderr ring
+lexctl exec authorizer -- /bin/sh      # Run a command inside the service's ServiceCtx
+lexctl quota                           # Current RAM, replica & cert expiry headroom
+lexctl rollback authorizer             # Instant revert to previous LexCAS manifest
+```
+
+---
+
+## 3. Fail-Closed Multi-Team Isolation in Ring 0
+
+Suppose the **`checkout`** team deploys a Node.js v26 web service (`checkout-web.checkout.lex`) onto the exact same cluster as **`payments`**:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-plex-teams-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexkernel-plex-teams-light.svg">
+  <img alt="Multi-team enclaves showing Central IT signed TeamGrants, payments team running Go authorizer and private PostgreSQL ledger-db, checkout team running Node.js allowed to authorizer and blocked in Ring 0 with -EACCES from ledger-db, with 444 KiB SHARE_RO RAM sharing" src="../charts/lexkernel-plex-teams-light.svg">
+</picture>
+
+- **Automatic team-scoped DNS:** Every container receives `search <team>.lex svc.lex` in `/etc/resolv.conf`. Inside `payments`, `connect("ledger-db:5432")` resolves `ledger-db.payments.lex` automatically without colliding with another team's `ledger-db`.
+- **O(1) fail-closed Ring-0 VIP bitmask (`0` locks, `0` `iptables`):**
+  - `authorizer.payments.lex` declared `visibility: [checkout]` **and** `checkout`'s `TeamGrant` allows `authorizer.payments.lex` → Ring 0 sets bit `2` in `VipRouteEntry.allowedTeamsMask` → `checkout-web` gets **`200 OK`**.
+  - `ledger-db.payments.lex` is `visibility: private` → bit `2` is clear → `checkout-web` calling `connect("ledger-db.payments.lex:5432")` fails immediately inside Ring 0 with **`-EACCES` (`errno = 13`)**.
+  - Any tenant attempting raw non-VIP east-west traffic to cluster management ports (`9440..9442`) or node underlay ports (`30000..39999`) is likewise blocked in Ring 0 with **`-EACCES`**.
+- **Shared RAM, isolated secrets:** Both teams still share read-only `glibc`, Go, PostgreSQL, and Node.js pages in physical RAM via `LexCAS SHARE_RO` (**`444 KiB`** incremental RAM per extra container across teams), while `/run/team-secrets/` is decrypted only for the owning team (`mode 0400`, `uid = uidBase + svcIdx`).
+- **Audited policy rejections:** Any team attempting `qos: critical`, exceeding `max_memory`, reading another team's logs/secrets, or deploying into another team's namespace is rejected with **`403 Forbidden`** and emits a structured RFC 5424 `AUTH_REJECT` Syslog alert.
+
+---
+
+## 4. Three Progressive Developer Rungs (`Linux` → `lexrun` → `import "lexkernel"`)
+
+Developers adopt LexKernel capabilities at their own pace — without breaking local Linux or macOS development:
+
+1. **Rung 1 — Unmodified Linux binaries (zero code changes):** Ship standard Go, PostgreSQL, Node.js, Python, or C/C++ binaries straight via `lexctl up` or `lexctl import oci`.
+2. **Rung 2 — Zero-code WLM & sandbox opt-in (`lexrun`):** Wrap any existing binary with `lexrun` to attach an SLA enclave, memory limit, and dropped kernel capabilities without editing its source:
+   ```bash
+   lexrun --qos latency-sla --deadline-us 5000 --mem 512M --drop-caps -- /usr/bin/node app.js
+   ```
+3. **Rung 3 — Native Lexell SDK (`import "lexkernel"` with automatic POSIX fallback):** Write latency-critical services in Lexell using `lexell/lib/lexkernel.lxl`. On LexKernel (detected via `/proc/lexkernel`), calls invoke native `LexRing`, WLM enclaves, `SHARE_RO` page grants, and `LexLink` channels directly; on Linux/macOS laptops, the exact same code falls back transparently to standard POSIX I/O:
+   ```lxl
+   import "lexkernel" as lk
+
+   fn main(): int {
+       try lk.setEnclave(lk.QoS.LatencySla, u32(5000))
+       try lk.dropCaps(u64(0))
+       var ring = try lk.openRing(u32(0))
+       let page = try ring.readVerifiedBlock(diskFd, lba4k, expectedCrc32c, u16(0))
+       ...
+   }
+   ```
+
+---
+
+## 5. Verified Live Telemetry (Gates 62a & 62b)
+
+Every commit verifies the full multi-team developer workflow end-to-end inside a **live 3-VM KVM `LexPlex` cluster** driven directly by `/bin/lexctl` and `/bin/lexrun`:
+
+- **Polyglot multi-team stack via `lexctl up`:** Central IT issues `HYBRID_DSA87`-signed `TeamGrant`s for `payments` and `checkout`; `payments` deploys **PostgreSQL 18.7** (`81.5 MB` deduplicated, `69/1666` delta chunks) + **Go 1.27** `authorizer`; `checkout` deploys **Node.js `v26.14.0`** (`159.8 MB` deduplicated, `5/2448` delta chunks).
+- **Live Ring-0 enforcement:** `checkout-web` (Node.js) queries `authorizer.payments.lex:8080` → Go queries `ledger-db.payments.lex:5432` PostgreSQL and returns live rows (`200 OK`), while direct `connect()` from Node.js to `ledger-db.payments.lex:5432` returns **`EACCES`** immediately in Ring 0 (`secret_isolated: true`).
+- **CLI & cross-team RAM sharing:** Verified `lexctl status`, `top --once`, `quota`, `logs`, `exec authorizer -- /bin/app --whoami`, `admin nodes`, `403` + RFC 5424 `AUTH_REJECT` on `qos: critical` / over-quota / cross-team log & deploy probes, **`444 KiB`/extra container** cross-team `SHARE_RO` RAM (`7,941` pinned RO pages), **`0` leaked physical frames**, and `e2fsck -fn` clean on all 3 nodes.
+
+```bash
+# Run LexKernel SDK POSIX-fallback & memory-leak test (LXL_CHECK=1)
+LXL_CHECK=1 LXL_LIB=$PWD/lexell/lib lexell/compiler/out/lxlc lexell/tests/lexkernel_sdk_test.lxl -O --run
+
+# Run all 12 live multi-VM LexPlex cluster gates (including Gates 61, 62a & 62b)
+python3 lexell/kernel-poc/tests/test_lexplex_3node.py
+```
+
+*Next: [Embedded Raft Control Plane & Mandatory Post-Quantum Security →](control-plane-and-security.md)*

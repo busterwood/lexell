@@ -176,4 +176,4 @@ bash lexell/kernel-poc/scripts/run_interactive.sh
 5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`) & Crash-Safe `ext4` Storage (`lexfsd`)](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
 6. **[Linux Binary Compatibility (203 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization](lexell/docs/lexkernel/power-cloud-and-vm.md)**
-8. **[Full Verification & Live KVM Gate Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Hybrid PQC, Multi-Team Enclaves & `lexctl` Spec](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)**
+8. **[Full Verification & Live KVM Gate Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**

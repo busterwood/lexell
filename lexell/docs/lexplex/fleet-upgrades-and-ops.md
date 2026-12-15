@@ -18,35 +18,39 @@ Paired with [LexKernel's top-of-loop live hot-swap](../lexkernel/live-hotswap.md
 
 Every fleet kernel upgrade (`POST /kernel/rollout` / `lexplex ctl rollout`) executes a strict 4-stage safety protocol:
 
-1. **RAM-only root keys & Ed25519 verification:** Operator public/private seeds live strictly in volatile `tmpfs` (`/run/secrets`, `0` secret bytes ever written to `ext4`). Every candidate `kernel_v2.elf` image carries an detached Ed25519 operator signature verified by `lexplex` before staging; unsigned or tampered images are rejected immediately with `403 Forbidden`, increment `lexplex_auth_failures_total`, and emit a Syslog `AUTH_REJECT` alert.
+1. **RAM-only root keys & mandatory Hybrid PQC (`HYBRID_DSA87`) verification:** Operator public/private keys live strictly in volatile `tmpfs` (`/run/secrets`, `0` secret bytes ever written to `ext4`). Every candidate `kernel_v2.elf` carries a `HYBRID_DSA87` (`Ed25519 + ML-DSA-87`, or `CNSA2_MLDSA87` under `cnsa2-strict`) signature over `SHA-384(kernel_v2.elf)` (`ctx = "lexplex.kernel.v1"`). Tampering with either signature half or sending legacy `0x01` Ed25519 is rejected immediately with `403 Forbidden`, increments `lexplex_auth_failures_total`, and emits a Syslog `AUTH_REJECT` alert.
 2. **Stage 1 — Canary live hot-swap (`~1.7 ms`, `0` dropped sockets):** `lexplex` records Canary Node 1's baseline `/proc/ffdc` fault sequence counter (`writeSeq`), validates `HotSwapHeader` (`CORE_SCHEMA_V2` ABI compatibility), and triggers `SYS_LEXELL_KEXEC_CORE`. All cores on Node 1 roll onto `kernel_v2.elf` at an empty stack boundary in **`~1.7 ms`** while active TCP sockets, open files, and container PIDs remain untouched.
 3. **Stage 2 — Live `FFDC` soak gate (`~1.6 ms` auto-rollback on fault):** During the canary observation window under real traffic, `lexplex` watches `/proc/ffdc`. If the new kernel trips **even one** isolated Functional Recovery (`FRR`) task trap (`ffdc.writeSeq > baseline`), Canary Node 1 **automatically hot-swaps back to the known-good previous kernel in `~1.6 ms`**, emits a critical Syslog rollback alert, and aborts the cluster rollout — leaving Nodes 0 and 2 completely untouched.
 4. **Stage 3 — Sequential fleet completion:** Only after Canary Node 1 passes with `0` FFDC faults does the leader roll `kernel_v2.elf` across the remaining cluster servers one at a time.
 
 ---
 
-## 2. Single-Binary CLI (`lexplex`)
+## 2. Unified CLI (`lexctl`) for Central IT & App Teams
 
-There is no separate `kubectl`, `etcdctl`, `docker`, or `kubeadm` toolchain to synchronize. `lexplex` provides four built-in subcommands (`daemon`, `keygen`, `sign`, `ctl`) where every `ctl` command automatically signs requests with the operator's Ed25519 key:
+There is no separate `kubectl`, `etcdctl`, `docker`, or `helm` toolchain to synchronize. **`lexctl`** (`lexell/cmd/lexctl.lxl`) signs every command with mandatory `HYBRID_DSA87` (or `CNSA2_MLDSA87` under `--profile cnsa2-strict`) and cleanly separates Central IT infrastructure ops from app-team deployments:
 
 ```bash
-# Provision Ed25519 cluster & operator keys for up to 16 servers (5 voters + 11 learners)
-lexplex keygen --nodes 16 --base-ip 10.42.0.10 --out /run/secrets
+# Central IT — provision cluster & team post-quantum keys
+lexctl admin keygen --profile hybrid-pqc --nodes 16 --out /run/secrets
+lexctl admin keygen --team payments --out ./keys
 
-# Sign a newly compiled LexKernel ELF image offline
-lexplex sign --key /run/secrets/operator_root.seed --in kernel_v2.elf --out kernel_v2.sig
+# Central IT — grant a team enclave & inspect/drain cluster nodes
+lexctl admin grant issue -f payments-grant.yaml
+lexctl admin nodes
+lexctl admin drain 2
 
-# Query signed cluster health, Raft roles, and WLM load
-lexplex ctl status
-lexplex ctl nodes
+# Central IT — sign & canary hot-swap a new LexKernel ELF across the cluster
+lexctl admin kernel sign kernel_v2.elf
+lexctl admin kernel rollout kernel_v2.elf --version 0.2.0-lexplex-v2 --canary 1
 
-# Add a learner node or decommission a voter online (automatic learner promotion)
-lexplex ctl node-add 4 10.42.0.14 <ed25519-pub-hex> learner
-lexplex ctl node-remove 2
-
-# Reclaim unreferenced container manifests & chunks (preserving active + rollback versions)
-lexplex ctl cas-gc
+# App Teams — deploy, observe & debug strictly inside their own enclave
+lexctl up -f lex.yaml
+lexctl status && lexctl top
+lexctl logs authorizer -f
+lexctl exec authorizer -- /bin/sh
 ```
+
+→ *Full app-team walkthrough:* **[Developer Experience, `lexctl` & Multi-Team Enclaves](developer-experience-and-teams.md)**
 
 ---
 
