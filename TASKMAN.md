@@ -65,6 +65,7 @@ From the repository root:
 Taskman can expose the same live UI to a modern browser while keeping its native window:
 
 ```sh
+./lexui/tools/build.sh
 ./lexui/out/taskman --listen 127.0.0.1:8443
 # open https://127.0.0.1:8443/  (HTTP/3 preferred, HTTP/2/1.1 fallback)
 ```
@@ -76,20 +77,31 @@ identical to the desktop application (scaled to fit the browser window). The
 web mode is **read-only**: process signals, efficiency changes, service actions
 and startup toggles are rejected by `readOnlyOps`; navigation, search, theme
 switching, time-travel scrubbing, hover and process inspection remain live.
+`--listen` starts a private `lexui-host` and cannot be combined with `--socket`.
+`--read-only` applies the same mutating-action guard without starting the web
+listener.
 
-- HTTPS is required for HTTP/3. On a local run without `--tls-cert`, Taskman
-  generates a short-lived localhost self-signed certificate with `openssl`
-  (browser certificate warning expected). For trusted local HTTPS use
-  `mkcert`/a local CA, or pass `--tls-cert PATH --tls-key PATH` (the host also
-  accepts `--listen ADDR` directly if you want to run it separately from an
-  already-built binary).
+#### TLS, ports and startup
+
+- HTTPS/TLS 1.3 is required for HTTP/3. Without `--tls-cert`/`--tls-key`,
+  Taskman generates a short-lived self-signed certificate for `localhost` and
+  `127.0.0.1` with `openssl` under `$XDG_RUNTIME_DIR` (or `/tmp`); the browser
+  will show a certificate warning. For trusted local HTTPS use `mkcert`/a local
+  CA, or pass `--tls-cert PATH --tls-key PATH`. The generated certificate only
+  names `localhost`/`127.0.0.1`; listening on another address needs a
+  certificate with the matching SAN. Do not disable browser certificate
+  verification globally just to use this mode.
 - HTTP/3 uses UDP on the listener port; the same port also serves TCP TLS
   (`h2,http/1.1`) and advertises `Alt-Svc: h3=":PORT"`. A browser's first visit
   may use HTTP/2 and switch to HTTP/3 on a subsequent connection; keep both
-  TCP and UDP reachable. Bind to loopback for local use; this initial version
-  has no authentication, so do not expose it to an untrusted network.
-- `--read-only` disables the mutating operations without starting the web
-  listener; `--listen` cannot be combined with `--socket`.
+  TCP and UDP reachable so HTTP/2/1.1 fallback still works when UDP is blocked.
+- Every connected browser and the native window drive the same Taskman
+  instance and UI state: navigation, pause/time-travel, search and theme
+  changes are shared, not per-client. There is no session isolation.
+- The listener is stopped when Taskman (and its private host) exits. Closing
+  the native window exits Taskman; a clean exit removes the temporary
+  self-signed certificate directory. An unclean kill can leave the temporary
+  directory behind.
 - Implementation: `lexui/host/web_proto.lxl` (LXWF framing), `web_frame.lxl`
   (VkFrameBuilder capture), `web_hub.lxl` (shareable frame/input queues),
   `web_server.lxl` (HTTPS + HTTP/3 server), `lexui/web/index.html` and
@@ -97,6 +109,50 @@ switching, time-travel scrubbing, hover and process inspection remain live.
   `lexui/tools/gen_web_assets.py` into `lexui/host/web_assets.lxl`. The host
   starts the server from its `--listen` option and feeds browser input events
   into the normal host input path.
+
+#### Security implications
+
+**This mode is designed for local, trusted use. It has no authentication and
+no authorization; do not expose it to the internet or an untrusted network
+until auth, per-client sessions and network hardening are added.**
+
+- **Anyone who can reach the listener gets the monitoring data.** There are no
+  accounts, tokens, cookies, client certificates or access control. The frame
+  stream contains the Taskman view: hostname, OS/kernel, CPU/memory/disk/network/
+  GPU statistics, process PIDs/names/command lines/users/cgroups, service and
+  startup entries, and service logs when opened. The browser endpoint makes
+  that data readable to any client that can connect and fetch `/stream`.
+- **The input endpoint is unauthenticated.** `/api/input` accepts keyboard,
+  pointer and scroll events so the browser UI is interactive. There is no
+  CSRF token, Origin check or session binding. A web page in the same browser
+  (or any local/network client that can reach the port) may be able to send
+  requests to the loopback listener. Treat the browser profile and local
+  machine as trusted while the listener is running.
+- **Read-only is a mutation guard, not a confidentiality boundary.**
+  `readOnlyOps` rejects process signals, efficiency changes, service
+  start/stop/restart and startup toggles, and `--listen` enables it for the
+  whole Taskman instance (native window and browser alike). It does **not**
+  hide process details, command lines or service logs, and navigation, search,
+  pause/time-travel, theme changes and UI state changes remain available to
+  any connected client. A process running with more OS privileges (for example
+  root) will expose the telemetry that process can see.
+- **TLS without a trusted certificate is not identity.** The default
+  self-signed certificate provides encryption in transit but no trustworthy
+  server identity; browser warnings are expected. TLS does not protect data
+  after it reaches the browser, nor screenshots/recordings of the page.
+- **Network exposure:** bind to `127.0.0.1` for localhost access. Binding to
+  `0.0.0.0` or a LAN/WAN address exposes the unauthenticated listener to
+  everyone who can route to that port; keep TCP and UDP firewalled and do not
+  port-forward it. HTTP/3 runs on UDP and the fallback on TCP, so both matter.
+- **Browser-side requirements:** the renderer needs WebGL2 and JavaScript
+  served from the Taskman origin; it does not load third-party scripts. The
+  host still relies on the browser and its extensions treating the page and
+  TLS origin honestly.
+
+These gaps are intentional for the initial local monitoring mode; future
+internet-facing work needs authentication/authorization, per-client sessions,
+CSRF/Origin protection on `/api/input`, rate limiting/audit logging, and a
+trusted certificate with a deliberate exposure policy.
 
 ### CLI options
 
@@ -106,6 +162,10 @@ Usage: taskman [options]
   --delay MS      Sampling interval in milliseconds (default: 1000)
   --once          Take two samples 200ms apart, print summary, and exit
   --theme SLUG    Initial theme (auto, obsidian, nordic-paper, cupertino, ...)
+  --listen ADDR   Start a read-only web UI (HTTP/3, HTTP/2 fallback)
+  --tls-cert PATH Certificate for --listen (default: ephemeral localhost cert)
+  --tls-key PATH  Private key for --tls-cert
+  --read-only     Disable mutating actions without starting the web listener
   -h, --help      Show this help message
 ```
 

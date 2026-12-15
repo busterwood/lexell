@@ -63,6 +63,14 @@ list and glyph atlas (`host/web_proto.lxl`, `web_frame.lxl`, `web_hub.lxl`,
 and Taskman read-only wrapper; `python3 lexui/tests/test_web_http3.py` exercises
 HTTP/3 + HTTP/2 fallback against a live headless host.
 
+**Security:** the web listener is an unauthenticated local monitoring surface
+for trusted use (bind to loopback, e.g. `127.0.0.1`). Anyone who can reach the
+port can fetch the live UI frames and post `/api/input` events; there is no
+authentication, per-client session isolation, CSRF/Origin protection or
+trusted TLS identity by default, and read-only mode does not hide process
+details or logs. See [TASKMAN.md](../TASKMAN.md#security-implications)
+for the full usage and security model before exposing it beyond localhost.
+
 On Linux, install `lexui-host` alongside the app executables or somewhere on `PATH`. Then run `lexui_htop` or `lexui_lxa` directly. From a source build:
 
 ```sh
