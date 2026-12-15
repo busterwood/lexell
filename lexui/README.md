@@ -17,10 +17,12 @@ focused tile, `Super+H/J/K/L` changes focus, and `Super+1..9` switches
 workspaces. `Alt+Shift` acts as the Super modifier. LexUI app clients currently
 open as full-screen workspaces over the LexBar.
 
-For the bootable LexOS image build (`lexell/kernel-poc/scripts/build_lexos_image.sh`),
-`/etc/lexos.yaml` modes/`lexinit`, `lexpkg`/LexCAS, `/dev/input0` and `/dev/fb0`
-APIs, verification gates, and security/limitations, see
-**[LexOS & LexDesk docs](../lexell/kernel-poc/docs/LEXDESK.md)**.
+For screenshots, keybindings and build/boot instructions, see the top-level
+**[LexDesk](../LEXDESK.md)** document. For the bootable LexOS image build
+(`lexell/kernel-poc/scripts/build_lexos_image.sh`), `/etc/lexos.yaml`
+modes/`lexinit`, `lexpkg`/LexCAS, `/dev/input0` and `/dev/fb0` APIs,
+verification gates, and security/limitations, see the
+**[LexOS & LexDesk technical reference](../lexell/kernel-poc/docs/LEXDESK.md)**.
 
 ---
 

@@ -17,7 +17,7 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 **In active development.** The language and library APIs may change. You can try it today from a source checkout.
 
-[Performance](#performance) · [Concurrency](#concurrency-without-threads-or-locks) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexKernel](#lexkernel) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
+[Performance](#performance) · [Concurrency](#concurrency-without-threads-or-locks) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
 
 ## Performance
 
@@ -226,6 +226,10 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 [LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell in under 37,000 lines of code, with zero locks and zero background kernel threads. It applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (Go, PostgreSQL, Node.js, Python) alongside zero-syscall native Lexell services.
 
+## LexDesk
+
+[LexDesk](LEXDESK.md) is the native tiling desktop for [LexellKernel](LEXKERNEL.md) and the bootable **LexOS** image, with no SDL, Vulkan, X11 or Wayland. It renders a 28 px LexBar and workspaces `1–9` directly to `/dev/fb0`, runs PTY terminals (Lexell BusyBox ash) and native LexUI apps such as Taskman, LXA, SQL Studio and Htop, and supports multi-head UEFI GOP and DP MST hot-attach. [LEXDESK.md](LEXDESK.md) has screenshots, keybindings and build/boot instructions.
+
 ## LexPlex
 
 [LexPlex](LEXPLEX.md) is a `652 KB` multi-server cluster platform for 3 to 16 servers per cell that replaces Kubernetes, `etcd`, Docker, CoreDNS, and Envoy. Paired with [LexKernel](LEXKERNEL.md), it provides 2–4 ms automatic hot-standby failover on server power loss with zero lost committed transactions, ~1.7 ms zero-reboot canary OS rollouts with automatic rollback, 4 ms deduplicated Linux container deployments (`636 KB` incremental RAM per extra `glibc` container), and built-in DNS (`*.lex`) with cross-server priority routing.
@@ -265,6 +269,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [Pure-Lexell TLS & cryptography](lexell/design/crypto-tls.md) | Provenance (Go 1.27 / MIT Fiat-Crypto / BearSSL GHASH), RFC/Wycheproof/x509-limbo/Go/OpenSSL test & interop coverage, and security caveats. |
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
 | [LexKernel](LEXKERNEL.md) and [deep dives](lexell/docs/lexkernel/verification-and-gates.md) | Zero-reboot live kernel upgrades, task-level fault isolation, end-to-end SLA disk scheduling, user-space IOMMU drivers & `ext4`, and Linux binary compatibility. |
+| [LexDesk](LEXDESK.md) and [technical reference](lexell/kernel-poc/docs/LEXDESK.md) | Native tiling desktop on LexellKernel/LexOS: LexBar, workspaces, terminals, launcher, LexUI apps, multi-head GOP and DP MST hot-attach. |
 | [LexPlex](LEXPLEX.md) and [deep dives](lexell/docs/lexplex/failover-and-partitions.md) | Multi-server clustering without Kubernetes: 2–4 ms failover, canary kernel rollouts, `LexCAS` deduplicated containers, and `LexWire` DNS/VIP priority routing. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
 | [LexTerm](LEXTERM.md) and its [design](lexell/design/lexterm.md) | The GPU terminal: Kitty protocols, text rendering, configuration, keys and module layout. |

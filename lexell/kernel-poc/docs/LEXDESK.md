@@ -1,5 +1,9 @@
 # LexOS & LexDesk: Native Desktop on LexellKernel
 
+> For a user-facing overview with screenshots, build/boot instructions and
+> keybindings, see the top-level [LEXDESK.md](../../../LEXDESK.md). This page is
+> the technical reference.
+
 LexOS is a bootable UEFI/GPT image built from LexellKernel, a pure-Lexell PID 1
 (`lexinit`), and the native `LexUI` desktop (`lexui-host --desk`, "LexDesk").
 The desktop path has **no SDL, Vulkan, X11 or Wayland dependency**: it reads

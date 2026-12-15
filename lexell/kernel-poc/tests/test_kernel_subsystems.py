@@ -2201,6 +2201,15 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     let _sfd = fdops.allocAndSetFd(mut &core0, pm, 1, 0, tcb.FdEntry{kind: tcb.FD_PTY_SLAVE, flags: 2, targetIdx: 0, offset: 0})
 
     let uBytes = pm.sliceMut[byte](uPagePhys, 256)
+    // termios2 (glibc 2.42 tcsetattr) writes via TCSETS2/TCSETSW2/TCSETSF2.
+    ring.putU32LE(mut &uBytes, 0, 0x0100); ring.putU32LE(mut &uBytes, 4, 0x0005)
+    ring.putU32LE(mut &uBytes, 8, 0x00bf); ring.putU32LE(mut &uBytes, 12, 0x8a3b)
+    if pty.handleIoctl(mut &core0, pm, 1, 0, false, 0x402c_542b, 0x0040_0000) != 0 { return 2334 }
+    if pty.handleIoctl(mut &core0, pm, 1, 0, false, 0x402c_542c, 0x0040_0000) != 0 { return 2335 }
+    if pty.handleIoctl(mut &core0, pm, 1, 0, false, 0x402c_542d, 0x0040_0000) != 0 { return 2336 }
+    for k in 0..44 { uBytes[k] = 0 }
+    if pty.handleIoctl(mut &core0, pm, 1, 0, false, 0x802c_542a, 0x0040_0000) != 0 { return 2337 }
+    if ring.getU32LE(&uBytes, 12) != 0x8a3b { return 2338 }
     uBytes[0] = byte('h'); uBytes[1] = byte('i'); uBytes[2] = 10
     var wr: u32 = 0
     if pty.tryWriteUser(mut &core0, pm, 0, 0, true, 0x0040_0000, 3, mut &wr) != 3 { return 2309 }

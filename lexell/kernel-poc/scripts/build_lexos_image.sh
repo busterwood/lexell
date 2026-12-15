@@ -44,7 +44,8 @@ set -euo pipefail
 #   LXL_LIB       stdlib directory (default: <repo>/lexell/lib)
 #   MUSL_GCC      musl-gcc (default: musl-gcc)
 #   LIMINE_EFI    Limine BOOTX64.EFI (default: /usr/share/limine/BOOTX64.EFI)
-#   BUSYBOX_BIN   BusyBox binary for /usr/bin/busybox
+#   BUSYBOX_BIN   BusyBox binary for /usr/bin/busybox (default: compile
+#                 lexell/busybox/busybox.lxl with lxlc)
 #   KERNEL_ELF / LEXFSD_ELF / LEXINIT_ELF alternative to the matching flags
 #   LEXOS_ARTIFACT_DIRS  colon-separated extra directories searched for app binaries
 #   SKIP_DEPS=1   do not copy host dynamic-library dependencies into the rootfs
@@ -204,6 +205,8 @@ validate_image() {
         done
     fi
     for req in /etc/lexos.yaml /usr/bin/lxlc /usr/lib/lexell/lib/fs.lxl \
+               /usr/bin/eza /usr/bin/htop /usr/bin/zoxide \
+               /usr/bin/lexplex /usr/bin/lexui-host \
                /home/lex/.config/lexdesk/config.yaml /var/lexcas; do
         debugfs -R "stat ${req}" "${vdir}/part2.img" >/dev/null 2>&1 \
             || die "rootfs missing ${req}"
@@ -360,6 +363,47 @@ install_app() {
     fi
 }
 
+# Lexell command: use a prebuilt artifact if present, otherwise compile its
+# .lxl source (relative to the repo root) with lxlc.
+install_lxl_cmd() {
+    local outname="$1" relsrc="$2"; shift 2
+    local cand srcpath
+    if cand="$(artifact_candidate "$@")"; then
+        install_exe "${outname}" "${cand}"
+        return
+    fi
+    srcpath="${REPO_ROOT}/${relsrc}"
+    if [ -f "${srcpath}" ] && [ -x "${LEXELLC}" ]; then
+        if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${srcpath}" -L "${LXL_LIB}" -O \
+                -o "${WORK_DIR}/cmd_${outname}" >"${WORK_DIR}/${outname}_build.log" 2>&1; then
+            install_exe "${outname}" "${WORK_DIR}/cmd_${outname}"
+        else
+            echo "[lexos] WARN: ${relsrc} compile failed" >&2
+            tail -5 "${WORK_DIR}/${outname}_build.log" >&2 || true
+            skip_item "${outname}" "compile failed and no prebuilt binary"
+        fi
+    else
+        skip_item "${outname}" "binary not found and source/compiler unavailable"
+    fi
+}
+
+# LexUI app: compile the worktree's own source so the image matches this branch,
+# falling back to prebuilt artifacts when the compiler or source is unavailable.
+install_lexui_app() {
+    local outname="$1" relsrc="$2"; shift 2
+    local srcpath="${REPO_ROOT}/${relsrc}"
+    if [ -f "${srcpath}" ] && [ -x "${LEXELLC}" ]; then
+        if LXL_LIB="${LXL_LIB}" "${LEXELLC}" -L "${REPO_ROOT}/lexui/host/plat_lexkernel" -L "${LXL_LIB}" \
+                "${srcpath}" -O -o "${WORK_DIR}/lexui_${outname}" >"${WORK_DIR}/${outname}_build.log" 2>&1; then
+            install_exe "${outname}" "${WORK_DIR}/lexui_${outname}"
+            return
+        fi
+        echo "[lexos] WARN: ${relsrc} compile failed" >&2
+        tail -5 "${WORK_DIR}/${outname}_build.log" >&2 || true
+    fi
+    install_app "${outname}" "$@"
+}
+
 # Self-hosted lxlc + Lexell stdlib closure.
 if [ -x "${LEXELLC}" ]; then
     install_exe lxlc "${LEXELLC}" || skip_item "lxlc" "lxlc binary missing"
@@ -389,15 +433,19 @@ else
 fi
 
 # Lexell command binaries.
-for app in lxa lexdb sqlsh psql httpd eza zoxide jq cmark lexplex lexctl lexrun; do
-    install_app "${app}" "${app}"
+for app in lxa lexdb sqlsh psql httpd jq cmark lexctl lexrun; do
+    install_lxl_cmd "${app}" "lexell/cmd/${app}.lxl" "${app}"
 done
+install_lxl_cmd lexplex "lexell/kernel-poc/user/lexplex.lxl" lexplex
+install_lxl_cmd eza "lexell/cmd/eza.lxl" eza
+install_lxl_cmd htop "lexell/cmd/htop.lxl" htop
+install_lxl_cmd zoxide "lexell/cmd/zoxide.lxl" zoxide
 
 # LexUI apps (build.sh names the taskman executable "taskman").
-install_app lexui-host lexui-host-lexkernel lexui-host
-install_app lexui_taskman taskman-lexkernel lexui_taskman taskman
-install_app lexui_lxa lxa-lexkernel lexui_lxa
-install_app lexui_htop htop-lexkernel lexui_htop
+install_lexui_app lexui-host lexui/host/main.lxl lexui-host-lexkernel lexui-host
+install_lexui_app lexui_taskman lexui/apps/lexui_taskman.lxl taskman-lexkernel lexui_taskman taskman
+install_lexui_app lexui_lxa lexui/apps/lexui_lxa.lxl lxa-lexkernel lexui_lxa
+install_lexui_app lexui_htop lexui/apps/lexui_htop.lxl htop-lexkernel lexui_htop
 install_app sqlstudio sqlstudio
 
 # Ring-3 drivers + lexfsd userspace copy (boot module already in ESP).
@@ -468,11 +516,25 @@ if [ -f "${KERNEL_POC}/userspace/lexpoweroff.c" ] && command -v "${MUSL_GCC}" >/
     fi
 fi
 
-# BusyBox + all applet symlinks.
+# BusyBox (Lexell port) + hard-linked applets in /bin and /usr/bin.
 BUSYBOX_BIN="${BUSYBOX_BIN:-}"
 if [ -z "${BUSYBOX_BIN}" ]; then
+    if [ -f "${REPO_ROOT}/lexell/busybox/busybox.lxl" ] && [ -x "${LEXELLC}" ]; then
+        if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${REPO_ROOT}/lexell/busybox/busybox.lxl" \
+                -L "${LXL_LIB}" -O -o "${WORK_DIR}/busybox" >"${WORK_DIR}/busybox_build.log" 2>&1; then
+            BUSYBOX_BIN="${WORK_DIR}/busybox"
+            log "compiled Lexell BusyBox from lexell/busybox/busybox.lxl"
+        else
+            echo "[lexos] WARN: Lexell BusyBox compile failed; falling back to prebuilt BusyBox" >&2
+            tail -5 "${WORK_DIR}/busybox_build.log" >&2 || true
+        fi
+    fi
+fi
+if [ -z "${BUSYBOX_BIN}" ]; then
     BB_HOST="$(command -v busybox 2>/dev/null || true)"
-    for cand in "${BB_HOST}" "${REPO_ROOT}/../ref/busybox-dl/busybox/busybox" \
+    for cand in "${REPO_ROOT}/lexell/busybox/busybox" \
+                "${MAIN_ROOT:+${MAIN_ROOT}/lexell/busybox/busybox}" \
+                "${BB_HOST}" "${REPO_ROOT}/../ref/busybox-dl/busybox/busybox" \
                 "${REPO_ROOT}/../ref/busybox-dl/busybox/_install/bin/busybox" \
                 "${MAIN_ROOT:+${MAIN_ROOT}/../ref/busybox-dl/busybox/busybox}"; do
         if [ -n "${cand}" ] && [ -x "${cand}" ] && [ -f "${cand}" ]; then BUSYBOX_BIN="${cand}"; break; fi
@@ -480,23 +542,33 @@ if [ -z "${BUSYBOX_BIN}" ]; then
 fi
 if [ -n "${BUSYBOX_BIN}" ] && [ -x "${BUSYBOX_BIN}" ]; then
     cp -L "${BUSYBOX_BIN}" "${PART2_ROOT}/usr/bin/busybox"
-    cp -L "${BUSYBOX_BIN}" "${PART2_ROOT}/bin/busybox"
-    chmod 0755 "${PART2_ROOT}/usr/bin/busybox" "${PART2_ROOT}/bin/busybox"
-    for app in sh ash ls cat echo printf cp mv rm mkdir rmdir ln touch chmod chown \
-               find grep egrep fgrep sed awk cut sort uniq head tail wc tee tr xargs \
-               tar gzip gunzip zcat bzip2 bunzip2 xz unxz unzip vi less more ps kill \
-               killall sleep date uname hostname id whoami pwd env which basename \
-               dirname realpath readlink stat df du free uptime dmesg mount umount \
-               ip ifconfig route ping nc wget httpd telnet hexdump xxd od dd md5sum \
-               sha256sum base64 diff cmp test "[" true false yes seq expr bc dc \
-               mktemp nohup timeout top watch chgrp install mkfifo sync taskset lsof \
-               lsblk lsmod lspci lsscsi lsusb blkid fdisk sfdisk; do
-        [ -e "${PART2_ROOT}/usr/bin/${app}" ] || ln -s busybox "${PART2_ROOT}/usr/bin/${app}"
-        [ -e "${PART2_ROOT}/bin/${app}" ] || ln -s busybox "${PART2_ROOT}/bin/${app}"
-    done
-    log "+ busybox ($(basename "${BUSYBOX_BIN}") -> /usr/bin/busybox, applet symlinks)"
+    chmod 0755 "${PART2_ROOT}/usr/bin/busybox"
+    ln "${PART2_ROOT}/usr/bin/busybox" "${PART2_ROOT}/bin/busybox"
+    if [ "${BUSYBOX_BIN}" = "${WORK_DIR}/busybox" ]; then
+        BUSYBOX_APPS="$("${WORK_DIR}/busybox" --list 2>/dev/null || true)"
+    else
+        BUSYBOX_APPS="$("${BUSYBOX_BIN}" --list 2>/dev/null || true)"
+    fi
+    BUSYBOX_LINKS=0
+    if [ -n "${BUSYBOX_APPS}" ]; then
+        while IFS= read -r app; do
+            [ -n "${app}" ] || continue
+            if [ ! -e "${PART2_ROOT}/bin/${app}" ] && [ ! -L "${PART2_ROOT}/bin/${app}" ]; then
+                ln "${PART2_ROOT}/bin/busybox" "${PART2_ROOT}/bin/${app}"
+                BUSYBOX_LINKS=$((BUSYBOX_LINKS + 1))
+            fi
+            if [ ! -e "${PART2_ROOT}/usr/bin/${app}" ] && [ ! -L "${PART2_ROOT}/usr/bin/${app}" ]; then
+                ln "${PART2_ROOT}/bin/busybox" "${PART2_ROOT}/usr/bin/${app}"
+                BUSYBOX_LINKS=$((BUSYBOX_LINKS + 1))
+            fi
+        done <<<"${BUSYBOX_APPS}"
+        log "+ busybox ($(basename "${BUSYBOX_BIN}") -> /usr/bin/busybox, ${BUSYBOX_LINKS} hard-linked applets)"
+    else
+        echo "[lexos] WARN: BusyBox at ${BUSYBOX_BIN} --list failed; no applet links created" >&2
+        skip_item "busybox-applets" "--list produced no applets"
+    fi
 else
-    skip_item "busybox" "no host busybox or static busybox found"
+    skip_item "busybox" "no Lexell BusyBox build, prebuilt BusyBox, or host busybox found"
 fi
 
 # Cross-link /bin to every /usr/bin entry (binaries are real in /usr/bin).

@@ -190,4 +190,4 @@ python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
 6. **[Linux Binary Compatibility (194 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization](lexell/docs/lexkernel/power-cloud-and-vm.md)**
 8. **[Full Verification & Live KVM Gate Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
-9. **[LexOS & LexDesk: Native Desktop on LexellKernel](lexell/kernel-poc/docs/LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` PID 1, `lexpkg`/LexCAS, `/dev/fb0` + `/dev/input0`, and `--desk` keybindings.
+9. **[LexDesk & LexOS: Native Desktop on LexellKernel](LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` PID 1, `lexpkg`/LexCAS, `/dev/fb0` + `/dev/input0`, multi-head GOP/DP MST and `--desk` keybindings ([technical reference](lexell/kernel-poc/docs/LEXDESK.md)).
