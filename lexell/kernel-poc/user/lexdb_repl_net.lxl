@@ -7,8 +7,10 @@ import "io"
 import "binary"
 import "strings"
 import "time"
-import "crypto_ecc" as ecc
 import "crypto_hash" as ch
+import "crypto_pq" as pq
+import "crypto_hybrid" as hyb
+import "crypto_sym" as sym
 import "../../cmd/lexdb_base"
 import "../../cmd/lexdb_disk"
 import "../../cmd/lexdb_page"
@@ -44,6 +46,7 @@ pub const CAT_NODES: int      = 1
 pub const CAT_SERVICES: int   = 2
 pub const CAT_PLACEMENTS: int = 3
 pub const CAT_RELEASES: int   = 4
+pub const CAT_META: int       = 5
 
 pub const RAFT_HDR_SIZE: int = 24
 const WAL_MAGIC: int         = 0x52414654 // "RAFT"
@@ -89,9 +92,10 @@ pub type OutboundMsg = record {
 }
 
 pub type AuthConfig = record {
+    pub profile: hyb.CryptoProfile
     pub nodeId: int
     pub clusterPub: []byte
-    pub nodeSeed: []byte
+    pub nodeSigningKey: hyb.HybridSigningKey
     pub nodePub: []byte
     pub nodeCert: []byte
     pub peerPubs: [][]byte
@@ -101,9 +105,10 @@ pub fn (a: &AuthConfig) clone(): AuthConfig {
     var pp: [][]byte = []
     for p in &a.peerPubs { append(mut &pp, cloneBytes(p)) }
     return AuthConfig{
+        profile: a.profile,
         nodeId: a.nodeId,
         clusterPub: cloneBytes(&a.clusterPub),
-        nodeSeed: cloneBytes(&a.nodeSeed),
+        nodeSigningKey: a.nodeSigningKey.clone(),
         nodePub: cloneBytes(&a.nodePub),
         nodeCert: cloneBytes(&a.nodeCert),
         peerPubs: pp
@@ -116,6 +121,7 @@ fn treeKindToId(kind: int): int {
     if kind == CAT_NODES { return TREE_NODES }
     if kind == CAT_SERVICES { return TREE_SERVICES }
     if kind == CAT_RELEASES { return TREE_RELEASES }
+    if kind == CAT_META { return TREE_META }
     return TREE_PLACEMENTS
 }
 
@@ -330,7 +336,7 @@ pub fn decodeMsg(b: &[byte]): Result[RaftMsg, str] {
     return Err("unknown msg kind")
 }
 
-// ---- Ed25519 mutual peer authentication
+// ---- Hybrid PQC / CNSA 2.0 Mutual Peer Authentication & Encrypted :9440 Transport
 
 fn certMsg(nodeId: int, nodePub: &[byte]): []byte {
     var m: []byte = []
@@ -340,35 +346,30 @@ fn certMsg(nodeId: int, nodePub: &[byte]): []byte {
     return m
 }
 
-fn challengeMsg(peerId: int, nonceA: &[byte], nonceB: &[byte]): []byte {
+fn handshakeTranscript(roleTag: &str, clientId: int, serverId: int, nonceA: &[byte], nonceB: &[byte], ek: &[byte], ct: &[byte]): []byte {
     var m: []byte = []
-    let pfx = "LEXPLEX-AUTH:" + peerId.toStr() + ":"
+    let pfx = roleTag + ":" + clientId.toStr() + ":" + serverId.toStr() + ":"
     for i in 0..len(pfx) { append(mut &m, pfx[i]) }
     appendBytes(mut &m, nonceA)
     appendBytes(mut &m, nonceB)
+    appendBytes(mut &m, &ch.sha384(ek))
+    appendBytes(mut &m, &ch.sha384(ct))
     return m
 }
 
-pub fn makeNodeCert(rootSeed: &[byte], nodeId: int, nodePub: &[byte]): Result[[]byte, str] {
-    return ecc.ed25519Sign(rootSeed, &certMsg(nodeId, nodePub))
+pub fn makeNodeCertWithKey(rootKey: &hyb.HybridSigningKey, nodeId: int, nodePub: &[byte]): Result[[]byte, str] {
+    return rootKey.sign(&certMsg(nodeId, nodePub), hyb.CTX_NODECERT)
 }
 
-pub fn verifyNodeCert(clusterPub: &[byte], nodeId: int, nodePub: &[byte], cert: &[byte]): bool {
-    match ecc.ed25519Verify(clusterPub, &certMsg(nodeId, nodePub), cert) {
-        Ok(ok) { return ok }
-        Err(_) { return false }
-    }
+pub fn makeNodeCert(rootSeed: &[byte], profile: hyb.CryptoProfile, nodeId: int, nodePub: &[byte]): Result[[]byte, str] {
+    let rk = try hyb.hybridKeygenFromSeed(profile.sigSuite(), rootSeed)
+    return makeNodeCertWithKey(&rk, nodeId, nodePub)
 }
 
-pub fn makeAuthChallenge(seed: &[byte], signerId: int, nonceA: &[byte], nonceB: &[byte]): Result[[]byte, str] {
-    return ecc.ed25519Sign(seed, &challengeMsg(signerId, nonceA, nonceB))
-}
-
-pub fn verifyAuthChallenge(pubKey: &[byte], signerId: int, nonceA: &[byte], nonceB: &[byte], sig: &[byte]): bool {
-    match ecc.ed25519Verify(pubKey, &challengeMsg(signerId, nonceA, nonceB), sig) {
-        Ok(ok) { return ok }
-        Err(_) { return false }
-    }
+pub fn verifyNodeCert(profile: hyb.CryptoProfile, clusterPub: &[byte], nodeId: int, nodePub: &[byte], cert: &[byte]): bool {
+    if len(nodePub) < 1 || !profile.allowsSigSuite(nodePub[0]) { return false }
+    if len(nodePub) != hyb.expectedPkSize(nodePub[0]) { return false }
+    return hyb.hybridVerify(profile, clusterPub, &certMsg(nodeId, nodePub), cert, hyb.CTX_NODECERT)
 }
 
 pub fn bytesEq(a: &[byte], b: &[byte]): bool {
@@ -433,55 +434,204 @@ pub fn writeFrameTcp(w: &net.WriteHalf, body: &[byte]): Result[Unit, str] {
     }
 }
 
-pub fn authClientTcp(cfg: &AuthConfig, expectedPeerId: int, r: &net.ReadHalf, w: &net.WriteHalf): Result[int, str] {
-    let nonceA = try ch.randomBytes(16)
-    var hello: []byte = []
-    binary.appendU32LE(mut &hello, cfg.nodeId)
-    appendBytes(mut &hello, &cfg.nodePub)
-    appendBytes(mut &hello, &cfg.nodeCert)
-    appendBytes(mut &hello, &nonceA)
-    try writeFrameTcp(w, &hello)
-
-    let chal = try readFrameTcp(r, 3000)
-    if len(chal) != 4 + 32 + 64 + 16 + 64 { return Err("bad auth challenge len") }
-    let peerId = binary.readI32LE(&chal, 0)
-    if expectedPeerId >= 0 && peerId != expectedPeerId { return Err("peer id mismatch") }
-    if peerId < 0 || peerId >= len(cfg.peerPubs) || len(cfg.peerPubs[peerId]) != 32 { return Err("unknown peer id") }
-    let peerPub = &chal[4..36]
-    if !bytesEq(peerPub, &cfg.peerPubs[peerId]) { return Err("peer pubkey mismatch") }
-    if !verifyNodeCert(&cfg.clusterPub, peerId, peerPub, &chal[36..100]) { return Err("bad peer cert") }
-    let nonceB = &chal[100..116]
-    if !verifyAuthChallenge(peerPub, peerId, &nonceA, nonceB, &chal[116..180]) { return Err("bad peer auth sig") }
-
-    let sigA = try makeAuthChallenge(&cfg.nodeSeed, cfg.nodeId, nonceB, &nonceA)
-    try writeFrameTcp(w, &sigA)
-    return Ok(peerId)
+pub type PeerCipher = record {
+    pub gcm: sym.AesGcm
+    pub seq: u64
 }
 
-pub fn authServerTcp(cfg: &AuthConfig, r: &net.ReadHalf, w: &net.WriteHalf): Result[int, str] {
-    let hello = try readFrameTcp(r, 3000)
-    if len(hello) != 4 + 32 + 64 + 16 { return Err("bad auth hello len") }
-    let peerId = binary.readI32LE(&hello, 0)
-    if peerId < 0 || peerId >= len(cfg.peerPubs) || len(cfg.peerPubs[peerId]) != 32 { return Err("unknown peer id") }
-    let peerPub = &hello[4..36]
-    if !bytesEq(peerPub, &cfg.peerPubs[peerId]) { return Err("peer pubkey mismatch") }
-    if !verifyNodeCert(&cfg.clusterPub, peerId, peerPub, &hello[36..100]) { return Err("bad peer cert") }
-    let nonceA = &hello[100..116]
+pub type PeerSession = record {
+    pub peerId: int
+    pub send: PeerCipher
+    pub recv: PeerCipher
+}
 
+fn fillSeqNonceAndAad(seq: u64, dirByte: byte, nonceOut: mut &[byte], aadOut: mut &[byte]) {
+    nonceOut[0] = dirByte
+    nonceOut[1] = byte(0)
+    nonceOut[2] = byte(0)
+    nonceOut[3] = byte(0)
+    for b in 0..8 {
+        let v = byte((seq >> (b * 8)) & u64(0xff))
+        nonceOut[4 + b] = v
+        aadOut[b] = v
+    }
+}
+
+pub fn writeEncryptedFrame(w: &net.WriteHalf, cipher: mut &PeerCipher, dirByte: byte, plaintext: &[byte]): Result[Unit, str] {
+    if cipher.seq == ~u64(0) { return Err("raft aes-gcm seq exhausted") }
+    let seq = cipher.seq
+    cipher.seq += u64(1)
+    var nonce = array(12, byte(0))
+    var aad = array(8, byte(0))
+    fillSeqNonceAndAad(seq, dirByte, mut &nonce, mut &aad)
+    let n = len(plaintext)
+    var sealed = array(n + 16, byte(0))
+    var tag = array(16, byte(0))
+    try cipher.gcm.seal(&nonce, &aad, plaintext, mut &sealed, mut &tag)
+    for i in 0..16 { sealed[n + i] = tag[i] }
+    return writeFrameTcp(w, &sealed)
+}
+
+pub fn readEncryptedFrameIdle(r: &net.ReadHalf, cipher: mut &PeerCipher, dirByte: byte, idleMs: int): Result[Option[[]byte], str] {
+    let rawOpt = try readFrameTcpIdle(r, idleMs)
+    let sealed = match rawOpt {
+        Some(x) { x }
+        None { return Ok(None) }
+    }
+    if len(sealed) < 16 { return Err("short aes-gcm raft frame") }
+    if cipher.seq == ~u64(0) { return Err("raft aes-gcm seq exhausted") }
+    let seq = cipher.seq
+    cipher.seq += u64(1)
+    var nonce = array(12, byte(0))
+    var aad = array(8, byte(0))
+    fillSeqNonceAndAad(seq, dirByte, mut &nonce, mut &aad)
+    let ctLen = len(sealed) - 16
+    var pt = array(ctLen, byte(0))
+    if !cipher.gcm.open(&nonce, &aad, &sealed[0..ctLen], &sealed[ctLen..len(sealed)], mut &pt) {
+        return Err("aes-gcm auth failed")
+    }
+    return Ok(Some(pt))
+}
+
+fn readLenSlice(buf: &[byte], off: mut &int): Result[[]byte, str] {
+    if off + 2 > len(buf) { return Err("truncated length prefix") }
+    let n = binary.readU16LE(buf, off)
+    off += 2
+    if n < 0 || off + n > len(buf) { return Err("truncated field") }
+    let s = cloneBytes(&buf[off..off + n])
+    off += n
+    return Ok(s)
+}
+
+fn deriveRaftStreamKey(label: &str, kemSs: &[byte], nonceA: &[byte], nonceB: &[byte]): []byte {
+    var sp = pq.newShake256()
+    sp.write(label.bytes())
+    sp.write(kemSs)
+    sp.write(nonceA)
+    sp.write(nonceB)
+    var out = array(32, byte(0))
+    sp.read(mut &out)
+    return out
+}
+
+pub fn authClientTcp(cfg: &AuthConfig, expectedPeerId: int, r: &net.ReadHalf, w: &net.WriteHalf): Result[PeerSession, str] {
+    let nonceA = try ch.randomBytes(16)
+    let kemKp = try hyb.hybridKemKeygen(cfg.profile.kemSuite())
+    let ek = kemKp.pkBytes()
+
+    var hello: []byte = []
+    binary.appendU32LE(mut &hello, cfg.nodeId)
+    binary.appendU16LE(mut &hello, len(cfg.nodePub))
+    appendBytes(mut &hello, &cfg.nodePub)
+    binary.appendU16LE(mut &hello, len(cfg.nodeCert))
+    appendBytes(mut &hello, &cfg.nodeCert)
+    appendBytes(mut &hello, &nonceA)
+    binary.appendU16LE(mut &hello, len(ek))
+    appendBytes(mut &hello, &ek)
+    try writeFrameTcp(w, &hello)
+
+    let chal = try readFrameTcp(r, 5000)
+    if len(chal) < 4 { return Err("bad auth challenge len") }
+    let peerId = binary.readI32LE(&chal, 0)
+    if expectedPeerId >= 0 && peerId != expectedPeerId { return Err("peer id mismatch") }
+    if peerId < 0 || peerId >= len(cfg.peerPubs) || len(cfg.peerPubs[peerId]) < 1 {
+        return Err("unknown peer id")
+    }
+    var off = 4
+    let peerPub = try readLenSlice(&chal, mut &off)
+    let peerCert = try readLenSlice(&chal, mut &off)
+    if off + 16 > len(chal) { return Err("bad challenge nonce") }
+    let nonceB = cloneBytes(&chal[off..off + 16])
+    off += 16
+    let ct = try readLenSlice(&chal, mut &off)
+    let sigS = try readLenSlice(&chal, mut &off)
+    if off != len(chal) { return Err("trailing challenge bytes") }
+
+    if !bytesEq(&peerPub, &cfg.peerPubs[peerId]) { return Err("peer pubkey mismatch") }
+    if !verifyNodeCert(cfg.profile, &cfg.clusterPub, peerId, &peerPub, &peerCert) {
+        return Err("bad peer cert")
+    }
+    let srvTx = handshakeTranscript("LEXPLEX-RAFT-SRV", cfg.nodeId, peerId, &nonceA, &nonceB, &ek, &ct)
+    if !hyb.hybridVerify(cfg.profile, &peerPub, &srvTx, &sigS, hyb.CTX_NODECERT) {
+        return Err("bad peer auth sig")
+    }
+    let kemSs = try kemKp.decapsulate(cfg.profile, &ct)
+    let cliTx = handshakeTranscript("LEXPLEX-RAFT-CLI", cfg.nodeId, peerId, &nonceA, &nonceB, &ek, &ct)
+    let sigC = try cfg.nodeSigningKey.sign(&cliTx, hyb.CTX_NODECERT)
+
+    var proof: []byte = []
+    binary.appendU16LE(mut &proof, len(sigC))
+    appendBytes(mut &proof, &sigC)
+    try writeFrameTcp(w, &proof)
+
+    let kC2S = deriveRaftStreamKey("LEXPLEX-RAFT-C2S-V1", &kemSs, &nonceA, &nonceB)
+    let kS2C = deriveRaftStreamKey("LEXPLEX-RAFT-S2C-V1", &kemSs, &nonceA, &nonceB)
+    let sendGcm = try sym.newAesGcm(&kC2S)
+    let recvGcm = try sym.newAesGcm(&kS2C)
+    return Ok(PeerSession{
+        peerId: peerId,
+        send: PeerCipher{gcm: sendGcm, seq: u64(0)},
+        recv: PeerCipher{gcm: recvGcm, seq: u64(0)},
+    })
+}
+
+pub fn authServerTcp(cfg: &AuthConfig, r: &net.ReadHalf, w: &net.WriteHalf): Result[PeerSession, str] {
+    let hello = try readFrameTcp(r, 5000)
+    if len(hello) < 4 { return Err("bad auth hello len") }
+    let peerId = binary.readI32LE(&hello, 0)
+    if peerId < 0 || peerId >= len(cfg.peerPubs) || len(cfg.peerPubs[peerId]) < 1 {
+        return Err("unknown peer id")
+    }
+    var off = 4
+    let peerPub = try readLenSlice(&hello, mut &off)
+    let peerCert = try readLenSlice(&hello, mut &off)
+    if off + 16 > len(hello) { return Err("bad hello nonce") }
+    let nonceA = cloneBytes(&hello[off..off + 16])
+    off += 16
+    let ek = try readLenSlice(&hello, mut &off)
+    if off != len(hello) { return Err("trailing hello bytes") }
+
+    if !bytesEq(&peerPub, &cfg.peerPubs[peerId]) { return Err("peer pubkey mismatch") }
+    if !verifyNodeCert(cfg.profile, &cfg.clusterPub, peerId, &peerPub, &peerCert) {
+        return Err("bad peer cert")
+    }
+
+    let encRes = try hyb.hybridKemEncaps(cfg.profile, &ek)
     let nonceB = try ch.randomBytes(16)
-    let sigB = try makeAuthChallenge(&cfg.nodeSeed, cfg.nodeId, nonceA, &nonceB)
+    let srvTx = handshakeTranscript("LEXPLEX-RAFT-SRV", peerId, cfg.nodeId, &nonceA, &nonceB, &ek, &encRes.ciphertext)
+    let sigS = try cfg.nodeSigningKey.sign(&srvTx, hyb.CTX_NODECERT)
+
     var chal: []byte = []
     binary.appendU32LE(mut &chal, cfg.nodeId)
+    binary.appendU16LE(mut &chal, len(cfg.nodePub))
     appendBytes(mut &chal, &cfg.nodePub)
+    binary.appendU16LE(mut &chal, len(cfg.nodeCert))
     appendBytes(mut &chal, &cfg.nodeCert)
     appendBytes(mut &chal, &nonceB)
-    appendBytes(mut &chal, &sigB)
+    binary.appendU16LE(mut &chal, len(encRes.ciphertext))
+    appendBytes(mut &chal, &encRes.ciphertext)
+    binary.appendU16LE(mut &chal, len(sigS))
+    appendBytes(mut &chal, &sigS)
     try writeFrameTcp(w, &chal)
 
-    let proof = try readFrameTcp(r, 3000)
-    if len(proof) != 64 { return Err("bad auth proof len") }
-    if !verifyAuthChallenge(peerPub, peerId, &nonceB, nonceA, &proof) { return Err("bad peer proof sig") }
-    return Ok(peerId)
+    let proof = try readFrameTcp(r, 5000)
+    var pOff = 0
+    let sigC = try readLenSlice(&proof, mut &pOff)
+    if pOff != len(proof) { return Err("bad auth proof len") }
+    let cliTx = handshakeTranscript("LEXPLEX-RAFT-CLI", peerId, cfg.nodeId, &nonceA, &nonceB, &ek, &encRes.ciphertext)
+    if !hyb.hybridVerify(cfg.profile, &peerPub, &cliTx, &sigC, hyb.CTX_NODECERT) {
+        return Err("bad peer proof sig")
+    }
+
+    let kC2S = deriveRaftStreamKey("LEXPLEX-RAFT-C2S-V1", &encRes.sharedKey, &nonceA, &nonceB)
+    let kS2C = deriveRaftStreamKey("LEXPLEX-RAFT-S2C-V1", &encRes.sharedKey, &nonceA, &nonceB)
+    let sendGcm = try sym.newAesGcm(&kS2C)
+    let recvGcm = try sym.newAesGcm(&kC2S)
+    return Ok(PeerSession{
+        peerId: peerId,
+        send: PeerCipher{gcm: sendGcm, seq: u64(0)},
+        recv: PeerCipher{gcm: recvGcm, seq: u64(0)},
+    })
 }
 
 // ---- Data file & B+tree verification

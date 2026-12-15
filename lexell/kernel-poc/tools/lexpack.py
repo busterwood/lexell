@@ -14,7 +14,12 @@ CHUNK_SIZE = 65536
 MANIFEST_MAX_BYTES = 262144
 
 
-def pack_path(input_path: Path, out_cas_dir: Path, entry: str | None = None) -> dict:
+def pack_path(input_path: Path, out_cas_dir: Path, entry: str | None = None, hash_alg: str = "sha256") -> dict:
+    if hash_alg not in ("sha256", "sha384"):
+        raise ValueError(f"Unsupported hash_alg: {hash_alg}")
+    def digest_hex(b: bytes) -> str:
+        return hashlib.sha384(b).hexdigest() if hash_alg == "sha384" else hashlib.sha256(b).hexdigest()
+
     chunks_dir = out_cas_dir / "chunks"
     manifests_dir = out_cas_dir / "manifests"
     chunks_dir.mkdir(parents=True, exist_ok=True)
@@ -64,7 +69,7 @@ def pack_path(input_path: Path, out_cas_dir: Path, entry: str | None = None) -> 
         off = 0
         while off < len(data) or (len(data) == 0 and off == 0):
             chunk = data[off:off + CHUNK_SIZE]
-            digest = hashlib.sha256(chunk).hexdigest()
+            digest = digest_hex(chunk)
             cdir = chunks_dir / digest[:2]
             cpath = cdir / digest
             total_chunks += 1
@@ -86,7 +91,7 @@ def pack_path(input_path: Path, out_cas_dir: Path, entry: str | None = None) -> 
             "size": len(data),
         }
         if use_multi_schema:
-            entry_obj["fhash"] = hashlib.sha256(data).hexdigest()
+            entry_obj["fhash"] = digest_hex(data)
         entry_obj["chunks"] = file_chunks
         manifest_files.append(entry_obj)
 
@@ -95,10 +100,12 @@ def pack_path(input_path: Path, out_cas_dir: Path, entry: str | None = None) -> 
         manifest_obj: dict = {"v": 1, "entry": eff_entry, "files": manifest_files}
     else:
         manifest_obj = {"v": 1, "files": manifest_files}
+    if hash_alg == "sha384":
+        manifest_obj["hash_alg"] = "sha384"
     manifest_bytes = json.dumps(manifest_obj, separators=(",", ":")).encode("utf-8")
     if len(manifest_bytes) >= MANIFEST_MAX_BYTES:
         raise RuntimeError(f"LexManifest size {len(manifest_bytes)} >= {MANIFEST_MAX_BYTES} byte limit")
-    manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest_hash = digest_hex(manifest_bytes)
     (manifests_dir / manifest_hash).write_bytes(manifest_bytes)
 
     return {
@@ -122,6 +129,7 @@ def main() -> int:
     p_pack.add_argument("input", type=Path)
     p_pack.add_argument("cas_dir", type=Path)
     p_pack.add_argument("--entry", default=None, help="Container entrypoint path (default /bin/app for dirs)")
+    p_pack.add_argument("--hash-alg", default="sha256", choices=["sha256", "sha384"])
 
     p_dedup = sub.add_parser("verify-dedup", help="Pack two inputs and verify chunk deduplication")
     p_dedup.add_argument("input_a", type=Path)
@@ -130,7 +138,7 @@ def main() -> int:
 
     args = ap.parse_args()
     if args.cmd == "pack":
-        info = pack_path(args.input, args.cas_dir, entry=args.entry)
+        info = pack_path(args.input, args.cas_dir, entry=args.entry, hash_alg=args.hash_alg)
         print(json.dumps(info))
         return 0
     if args.cmd == "verify-dedup":

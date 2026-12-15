@@ -453,7 +453,7 @@ def verify_assembly_constants() -> None:
         "CL_HOTSWAP_TIMER_RIP": 208, "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
         "CL_TCBS_PHYS": 312, "CL_SOCKETS_PHYS": 320, "CL_VFS_NODES_PHYS": 328, "CL_APIC_IDS": 41296,
         "TCB_SLAB_BYTES": 0x58000, "SOCK_SLAB_BYTES": 0x10000, "VFS_SLAB_BYTES": 0x10000,
-        "SLAB_PER_CORE": 0x78000,
+        "FPU_SLAB_BYTES": 0x40000, "SLAB_PER_CORE": 0xb8000,
     }
     for k, v in expected_boot_cl.items():
         if boot_equs.get(k) != v:

@@ -10,6 +10,7 @@ import "binary"
 import "time"
 import "ffi"
 import "json"
+import "crypto_hash" as ch
 import "./lexplex_conf" as conf
 import "./lexplex_gossip" as gossip
 import "./lexplex_dns" as dns
@@ -122,18 +123,21 @@ pub fn wakeAllPeerBoxes(peerBoxes: &task.Shared[[]task.Shared[PeerOutbox]]) {
     }
 }
 
-// ---- TCP Peer Transport (9440) with Ed25519 Mutual Auth
+// ---- TCP Peer Transport (9440) with Hybrid PQC / CNSA 2.0 Mutual Auth + AES-256-GCM
 
 type PeerWriteArg = record {
     peerId: int
     gen: int
     w: net.WriteHalf
+    sendCipher: raft.PeerCipher
+    dirByte: byte
     box: task.Shared[PeerOutbox]
     stopFlag: task.Shared[conf.StopBox]
 }
 
 fn peerWriteLoop(arg: PeerWriteArg): int {
-    let PeerWriteArg{peerId: _, gen: myGen, w: w, box: box, stopFlag: stopFlag} = move(arg)
+    let PeerWriteArg{peerId: _, gen: myGen, w: w, sendCipher: scInit, dirByte: dirByte, box: box, stopFlag: stopFlag} = move(arg)
+    var sc = scInit
     while !conf.isStopping(&stopFlag) {
         var sendList: [][]byte = []
         var stale = false
@@ -154,7 +158,7 @@ fn peerWriteLoop(arg: PeerWriteArg): int {
             continue
         }
         for fr in &sendList {
-            if raft.writeFrameTcp(&w, fr).isErr() {
+            if raft.writeEncryptedFrame(&w, mut &sc, dirByte, fr).isErr() {
                 box.with(fn(o: mut &PeerOutbox) {
                     if o.gen == myGen { o.connected = false; o.gen += 1 }
                 })
@@ -171,10 +175,16 @@ fn servePeerConn(
     peerId: int,
     r: net.ReadHalf,
     w: net.WriteHalf,
+    session: raft.PeerSession,
+    isClient: bool,
     box: task.Shared[PeerOutbox],
     mbox: task.Shared[Mailbox],
     stopFlag: task.Shared[conf.StopBox]
 ) {
+    let raft.PeerSession{peerId: _, send: sendCipher, recv: recvInit} = move(session)
+    var recvCipher = recvInit
+    let sendDir = if isClient { byte(0x01) } else { byte(0x02) }
+    let recvDir = if isClient { byte(0x02) } else { byte(0x01) }
     var myGen = 0
     var allowed = true
     var wake: []task.Promise[Unit] = []
@@ -190,15 +200,20 @@ fn servePeerConn(
     if !allowed { return }
 
     var ws: []net.WriteHalf = [w]
+    var scs: []raft.PeerCipher = [sendCipher]
     task.scope(fn(s: mut &task.Scope) {
-        s.spawn(peerWriteLoop, PeerWriteArg{peerId: peerId, gen: myGen, w: pop(mut &ws), box: box.share(), stopFlag: stopFlag.share()})
+        s.spawn(peerWriteLoop, PeerWriteArg{
+            peerId: peerId, gen: myGen, w: pop(mut &ws),
+            sendCipher: pop(mut &scs), dirByte: sendDir,
+            box: box.share(), stopFlag: stopFlag.share()
+        })
         while !conf.isStopping(&stopFlag) {
             var stillAllowed = true
             box.with(fn(o: mut &PeerOutbox) { stillAllowed = o.allowed && o.gen == myGen })
             if !stillAllowed { break }
-            let fr = raft.readFrameTcpIdle(&r, 150)
+            let fr = raft.readEncryptedFrameIdle(&r, mut &recvCipher, recvDir, 150)
             if fr.isErr() {
-                eprintln("[peer " + peerId.toStr() + "] readFrameTcpIdle err: " + fr.unwrapErr())
+                eprintln("[peer " + peerId.toStr() + "] readEncryptedFrameIdle err: " + fr.unwrapErr())
                 break
             }
             match fr.unwrap() {
@@ -243,18 +258,19 @@ fn handleAcceptedPeer(arg: AcceptConnArg): int {
     let AcceptConnArg{c: c, auth: auth, boxes: boxes, mbox: mbox, stopFlag: stopFlag} = move(arg)
     let authSnap = cloneAuth(&auth)
     let net.Halves{read: r, write: w} = c.split()
-    let peerR = raft.authServerTcp(&authSnap, &r, &w)
-    if peerR.isErr() {
-        eprintln("[lexplex node " + authSnap.nodeId.toStr() + "] authServerTcp rejected: " + peerR.unwrapErr())
+    let sessR = raft.authServerTcp(&authSnap, &r, &w)
+    if sessR.isErr() {
+        eprintln("[lexplex node " + authSnap.nodeId.toStr() + "] authServerTcp rejected: " + sessR.unwrapErr())
         return 1
     }
-    let pid = peerR.unwrap()
+    var sessList: []raft.PeerSession = [sessR.unwrap()]
+    let pid = sessList[0].peerId
     var targetBox: []task.Shared[PeerOutbox] = []
     boxes.with(fn(pbs: mut &[]task.Shared[PeerOutbox]) {
         if pid >= 0 && pid < len(pbs) { append(mut &targetBox, pbs[pid].share()) }
     })
     if len(targetBox) > 0 {
-        servePeerConn(pid, r, w, pop(mut &targetBox), mbox, stopFlag)
+        servePeerConn(pid, r, w, pop(mut &sessList), false, pop(mut &targetBox), mbox, stopFlag)
     }
     return 0
 }
@@ -325,8 +341,8 @@ fn peerDialTask(arg: DialArg): int {
             Ok(c) {
                 let net.Halves{read: r, write: w} = c.split()
                 match raft.authClientTcp(&authSnap, pid, &r, &w) {
-                    Ok(_) {
-                        servePeerConn(pid, r, w, box.share(), mbox.share(), stopFlag.share())
+                    Ok(sess) {
+                        servePeerConn(pid, r, w, sess, true, box.share(), mbox.share(), stopFlag.share())
                     }
                     Err(e) {
                         eprintln("[lexplex node " + authSnap.nodeId.toStr() + "] authClientTcp(" + pid.toStr() + ") failed: " + e)
@@ -530,6 +546,31 @@ fn syncClusterMembership(
     }
 }
 
+fn syncGossipKeyFromStore(node: &raft.RaftNode, gossipSt: &task.Shared[gossip.GossipState]) {
+    match node.getCatalog(raft.CAT_META, "gossip_key") {
+        Some(val) {
+            var ep = 0
+            var kHex = ""
+            for part in strings.splitByte(&val, byte(',')) {
+                if strings.startsWith(&part, "epoch=") {
+                    ep = strings.parseIntOpt(&part[6..len(part)]).unwrapOr(0)
+                } else if strings.startsWith(&part, "key=") {
+                    kHex = part[4..len(part)].toStr()
+                }
+            }
+            if ep > 0 && len(kHex) == 64 {
+                match conf.parseHex(&kHex) {
+                    Ok(kb) {
+                        if len(kb) == 32 { gossip.setGossipKey(gossipSt, u32(ep), &kb) }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        None {}
+    }
+}
+
 pub fn raftActorLoop(arg: ActorArg): int {
     let ActorArg{cfg: cfg, host: host, mbox: mbox, gossip: gossipSt, dns: dnsSt, clusterPeers: cp, auth: auth, peerBoxes: peerBoxes, stopFlag: stopFlag} = move(arg)
     let startMs = time.monotonicNs() / 1000000
@@ -551,7 +592,11 @@ pub fn raftActorLoop(arg: ActorArg): int {
     node.heartbeatMs = 15
 
     var lastSyncedConfVer = node.confVersion
+    var lastSyncedApplied = u64(0)
+    var lastGossipRotateMs = 0
+    var gossipPropAtMs = -1
     syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
+    syncGossipKeyFromStore(&node, &gossipSt)
 
     var pending: []PendingProp = []
     while !conf.isStopping(&stopFlag) {
@@ -629,6 +674,35 @@ pub fn raftActorLoop(arg: ActorArg): int {
         if node.confVersion != lastSyncedConfVer {
             syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
             lastSyncedConfVer = node.confVersion
+        }
+        if node.lastApplied > lastSyncedApplied {
+            syncGossipKeyFromStore(&node, &gossipSt)
+            lastSyncedApplied = node.lastApplied
+        }
+        if node.role == raft.ROLE_LEADER {
+            var curEp: u32 = u32(0)
+            gossipSt.with(fn(g: mut &gossip.GossipState) { curEp = g.keyEpoch })
+            let needInitial = curEp == u32(0)
+            let needHourly = curEp > u32(0) && (nowMs - lastGossipRotateMs) >= 3600000
+            if (needInitial || needHourly) && (gossipPropAtMs < 0 || (nowMs - gossipPropAtMs) >= 500) {
+                match ch.randomBytes(32) {
+                    Ok(rk) {
+                        let nextEp = curEp + u32(1)
+                        let gVal = "epoch=" + int(nextEp).toStr() + ",key=" + conf.toHex(&rk)
+                        let gOps = [raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: "gossip_key", val: gVal}]
+                        if node.propose(&gOps, nowMs).isOk() {
+                            gossipPropAtMs = nowMs
+                            lastGossipRotateMs = nowMs
+                            pushPeerOutbox(&peerBoxes, mut &node)
+                        }
+                    }
+                    Err(_) {}
+                }
+            } else if !needInitial && !needHourly {
+                gossipPropAtMs = -1
+            }
+        } else {
+            gossipPropAtMs = -1
         }
 
         gossipSt.with(fn(g: mut &gossip.GossipState) {
@@ -773,6 +847,7 @@ pub type RuntimeState = record {
     pub casGcRootsRemovedTotal: int
     pub casGcChunksRemovedTotal: int
     pub casGcBytesFreedTotal: int
+    pub sessionHmacKey: []byte
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -1315,7 +1390,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                 match findClusterPeerIp(&cp, needRenewLeader) {
                     Some(lip) {
                         let lAddr = lip + ":" + cfg.httpPort.toStr()
-                        match conf.signedHttpCallFor(&lAddr, "GET", "/lease/renew", "", "peer", cfg.nodeId, &cfg.nodeSeed, 80) {
+                        match conf.signedHttpCallFor(&lAddr, "GET", "/lease/renew", "", "peer", cfg.nodeId, &cfg.nodeSigningKey, 80) {
                             Ok(resp) {
                                 if strings.indexOf(&resp, "\"ok\":true", 0) >= 0 { renewed = true }
                             }
@@ -1391,7 +1466,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                                 let _av2 = applyVipTable(&rt, &gossipSt)
                             } else {
                                 let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-                                let _vr = conf.signedHttpCallFor(&pAddr, "POST", "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSeed, 500)
+                                let _vr = conf.signedHttpCallFor(&pAddr, "POST", "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSigningKey, 500)
                             }
                         }
                         let tAfterVipNs = time.monotonicNs()

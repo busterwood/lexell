@@ -85,6 +85,8 @@ int main(void) {
     int is_gate56 = (stat("/etc/gate56", &st) == 0);
     int is_gate57 = (stat("/etc/gate57", &st) == 0);
     int is_gate59 = (stat("/etc/gate59", &st) == 0);
+    int is_gate61 = (stat("/etc/gate61", &st) == 0);
+    int is_gate61_cnsa2 = (stat("/etc/gate61_cnsa2", &st) == 0);
     if (is_gate59 && stat("/etc/gate59_gc.txt", &st) == 0) {
         (void)copy_file_sync("/etc/gate59_gc.txt", "/mnt/etc/gate59_gc.txt");
     }
@@ -120,8 +122,13 @@ int main(void) {
     pid_t daemon_pid = fork();
     if (daemon_pid < 0) return 4;
     if (daemon_pid == 0) {
-        char *const argv[] = { "/bin/lexplex", "--conf", "/mnt/etc/lexplex.conf", NULL };
-        execve("/bin/lexplex", argv, LEXPLEX_ENVP);
+        if (is_gate61_cnsa2) {
+            char *const argv[] = { "/bin/lexplex", "--conf", "/mnt/etc/lexplex.conf", "--crypto-profile=cnsa2-strict", NULL };
+            execve("/bin/lexplex", argv, LEXPLEX_ENVP);
+        } else {
+            char *const argv[] = { "/bin/lexplex", "--conf", "/mnt/etc/lexplex.conf", NULL };
+            execve("/bin/lexplex", argv, LEXPLEX_ENVP);
+        }
         fprintf(stderr, "[gate47_init] execve /bin/lexplex failed errno=%d\n", errno);
         _exit(127);
     }
@@ -132,7 +139,7 @@ int main(void) {
         probe_pid = fork();
         if (probe_pid < 0) return 5;
         if (probe_pid == 0) {
-            char *probe_flag = is_gate59 ? "--probe59" : (is_gate57 ? "--probe57" : (is_gate56 ? "--probe56" : (is_gate52 ? "--probe52" : (is_gate51 ? "--probe51" : (is_gate50 ? "--probe50" : (is_gate49 ? "--probe49" : (is_gate48 ? "--probe48" : "--probe")))))));
+            char *probe_flag = is_gate61_cnsa2 ? "--probe61-cnsa2" : (is_gate61 ? "--probe61" : (is_gate59 ? "--probe59" : (is_gate57 ? "--probe57" : (is_gate56 ? "--probe56" : (is_gate52 ? "--probe52" : (is_gate51 ? "--probe51" : (is_gate50 ? "--probe50" : (is_gate49 ? "--probe49" : (is_gate48 ? "--probe48" : "--probe")))))))));
             char *const argv[] = { "/bin/lexplex_probe", probe_flag, "--conf", "/mnt/etc/lexplex.conf", NULL };
             execve("/bin/lexplex_probe", argv, LEXPLEX_ENVP);
             fprintf(stderr, "[gate47_init] execve /bin/lexplex_probe %s failed errno=%d\n", probe_flag, errno);
@@ -153,6 +160,7 @@ int main(void) {
     }
 
     const char *exit_tag =
+        (is_gate61 || is_gate61_cnsa2) ? "GATE61_NODE_CLEAN_EXIT" :
         is_gate59 ? "GATE59_NODE_CLEAN_EXIT" :
         is_gate57 ? "GATE57_NODE_CLEAN_EXIT" :
         is_gate56 ? "GATE56_NODE_CLEAN_EXIT" :

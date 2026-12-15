@@ -37,7 +37,8 @@
 .equ TCB_SLAB_BYTES,         0x58000
 .equ SOCK_SLAB_BYTES,        0x10000
 .equ VFS_SLAB_BYTES,         0x10000
-.equ SLAB_PER_CORE,          0x78000
+.equ FPU_SLAB_BYTES,         0x40000
+.equ SLAB_PER_CORE,          0xb8000
 
 .equ REG_RAX,          0
 .equ REG_RBX,          8
@@ -991,8 +992,6 @@ _start_bsp:
     pop r9
     pop r8
 
-    lea rax, [r14 + 65536]
-    mov qword ptr [r14 + CL_FPU_POOL_PTR], rax
     mov byte ptr  [r14 + CL_BOOT_CORE_ID], r13b
     mov byte ptr  [r14 + CL_ACTIVE_IDX], 0xff
 
@@ -1003,6 +1002,9 @@ _start_bsp:
     mov qword ptr [r14 + CL_SOCKETS_PHYS], rax
     add rax, SOCK_SLAB_BYTES
     mov qword ptr [r14 + CL_VFS_NODES_PHYS], rax
+    add rax, VFS_SLAB_BYTES
+    add rax, qword ptr [rbx + 0]
+    mov qword ptr [r14 + CL_FPU_POOL_PTR], rax
 
     lea rsi, [rip + boot_apic_ids]
     lea rdi, [r14 + CL_APIC_IDS]

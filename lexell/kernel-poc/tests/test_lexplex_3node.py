@@ -45,6 +45,11 @@ def compile_lexplex_bins(work_dir: Path) -> tuple[Path, Path]:
             e2e.KERNEL_POC / "user" / "lexplex_probe.lxl",
             e2e.KERNEL_POC / "user" / "lexcas.lxl",
             e2e.KERNEL_POC / "user" / "lexdb_repl_net.lxl",
+            e2e.REPO_ROOT / "lexell" / "lib" / "crypto_pq.lxl",
+            e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl",
+            e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hash.lxl",
+            e2e.REPO_ROOT / "lexell" / "lib" / "crypto_sym.lxl",
+            e2e.REPO_ROOT / "lexell" / "lib" / "crypto_ecc.lxl",
             e2e.LXLC,
         ]
         + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lexdb*.lxl"))
@@ -89,7 +94,9 @@ class L2VirtualSwitch:
         self.total_frames = 0
         self.arp_frames = 0
         self.raft_tcp_9440 = 0
+        self.raft_plaintext_magic_seen = 0
         self.gossip_udp_9441 = 0
+        self.gossip_max_udp_len = 0
         self.http_tcp_9442 = 0
         self.lexwire_udp_9445 = 0
         self.lexwire_magic_ok = 0
@@ -138,11 +145,22 @@ class L2VirtualSwitch:
                 if proto == 6:
                     if sport == 9440 or dport == 9440:
                         self.raft_tcp_9440 += 1
+                        if len(frame) >= 14 + ihl + 20:
+                            tcp_doff = ((frame[14 + ihl + 12] >> 4) & 0x0F) * 4
+                            ip_tot = struct.unpack_from(">H", frame, 16)[0]
+                            t_off = 14 + ihl + tcp_doff
+                            t_end = min(len(frame), 14 + ip_tot)
+                            if t_end > t_off and (b"\x50\x52\x58\x4c" in frame[t_off:t_end] or b"\x50\x53\x59\x53" in frame[t_off:t_end]):
+                                self.raft_plaintext_magic_seen += 1
                     elif sport == 9442 or dport == 9442:
                         self.http_tcp_9442 += 1
                 elif proto == 17:
                     if sport == 9441 or dport == 9441:
                         self.gossip_udp_9441 += 1
+                        ip_tot = struct.unpack_from(">H", frame, 16)[0]
+                        u_plen = max(0, ip_tot - ihl - 8)
+                        if u_plen > self.gossip_max_udp_len:
+                            self.gossip_max_udp_len = u_plen
                     elif (sport == 5140 or dport == 5140) and len(frame) >= 14 + ihl + 8:
                         ip_tot = struct.unpack_from(">H", frame, 16)[0]
                         u_off = 14 + ihl + 8
@@ -2235,7 +2253,7 @@ def run_gate_56(tmpdir: Path, kbuild: Path) -> None:
     for ln in (conf_dir / "node3.conf").read_text().splitlines():
         if ln.startswith("peer=3,"):
             n3_pub = ln.split(",")[2].strip()
-    if len(n3_pub) != 64:
+    if len(n3_pub) < 64:
         raise RuntimeError(f"Gate 56B: failed to parse node3 pubHex from node3.conf")
 
     node_confs: list[bytes] = []
@@ -3161,6 +3179,253 @@ int main(int argc, char **argv) {
     )
 
 
+def _run_gate61_cluster(
+    tmpdir: Path,
+    kbuild: Path,
+    lexplex_bin: Path,
+    probe_bin: Path,
+    init_elf: Path,
+    host_libs: dict[str, Path],
+    cnsa2_strict: bool,
+) -> tuple[float, list[int], L2VirtualSwitch, list[str]]:
+    tag = "gate61_cnsa2" if cnsa2_strict else "gate61_hybrid"
+    gdir = tmpdir / tag
+    gdir.mkdir(parents=True, exist_ok=True)
+    conf_dir = gdir / "confs"
+    keygen_cmd = [str(lexplex_bin), "keygen", "--nodes", "3", "--base-ip", "10.42.0.11", str(conf_dir)]
+    if cnsa2_strict:
+        keygen_cmd.append("--crypto-profile=cnsa2-strict")
+    e2e.run_checked(keygen_cmd)
+
+    svc_elf = gdir / "lexplex_echo_svc.elf"
+    cli_elf = gdir / "lexplex_vip_client.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "lexplex_echo_svc.c"), "-o", str(svc_elf),
+    ])
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "lexplex_vip_client.c"), "-o", str(cli_elf),
+    ])
+
+    v2_elf: Path | None = None
+    rel_txt = ""
+    if not cnsa2_strict:
+        v2_elf = build_lexplex_hotswap_kernel(gdir / "build_v2", "0.2.0-lexplex-v2", "v2")
+        v2_sign = json.loads(e2e.run_checked([
+            str(lexplex_bin), "--sign", str(conf_dir / "operator_root.seed"), str(v2_elf),
+        ]).stdout.strip())
+        lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
+        v2_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(v2_elf), str(gdir / "cas_v2")]).stdout.strip())
+        rel_txt = f"v2_hash={v2_pack['manifest_hash']}\nv2_sig={v2_sign['sig']}\n"
+
+    sw = L2VirtualSwitch()
+    ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+    ext4_imgs: list[Path] = []
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[list[str]] = [[], [], []]
+
+    try:
+        for i in range(3):
+            ndir = gdir / f"node{i}"
+            boot_dir = ndir / "iso_root" / "boot"
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+            initrd_path = boot_dir / "initrd.tar"
+            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+                if i == 0:
+                    e2e.add_tar_bytes(tf, "bin/lexplex_probe", probe_bin.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/lexplex_echo_svc", svc_elf.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "bin/lexplex_vip_client", cli_elf.read_bytes(), 0o755)
+                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
+                    if v2_elf is not None:
+                        e2e.add_tar_bytes(tf, "etc/gate61_release.txt", rel_txt.encode(), 0o644)
+                        e2e.add_tar_bytes(tf, "boot/kernel_v2.elf", v2_elf.read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "etc/lexplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+                e2e.add_tar_bytes(tf, "etc/gate61_cnsa2" if cnsa2_strict else "etc/gate61", b"1\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+                for arcname, real_path in sorted(host_libs.items()):
+                    if arcname.endswith("ld-linux-x86-64.so.2"):
+                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                    else:
+                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+            (boot_dir / "limine.conf").write_text(
+                "timeout: 0\n\n"
+                "/LexellKernel\n"
+                "    protocol: limine\n"
+                "    kernel_path: boot():/boot/kernel.elf\n"
+                "    module_path: boot():/boot/lexfsd.elf\n"
+                "    module_cmdline: lexfsd\n"
+                "    module_path: boot():/boot/gate47_init.elf\n"
+                "    module_cmdline: gate47_init\n"
+                "    module_path: boot():/boot/initrd.tar\n"
+                "    module_cmdline: initrd\n"
+            )
+            iso_path = ndir / f"node{i}.iso"
+            e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+            ext4_img = ndir / f"ext4_node{i}.img"
+            ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"lexplex{i}", str(ext4_img)])
+            ext4_imgs.append(ext4_img)
+
+            cfg2_iso = build_config2_iso(ndir, i, ips[i])
+            cmd = [
+                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                "-cdrom", str(iso_path),
+            ]
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+
+        t0 = time.monotonic()
+
+        def reader_thr(idx: int, proc: subprocess.Popen[bytes]) -> None:
+            assert proc.stdout is not None
+            while True:
+                line_b = proc.stdout.readline()
+                if not line_b:
+                    break
+                logs[idx].append(line_b.decode("utf-8", errors="replace").replace("\r", ""))
+
+        thrs = [threading.Thread(target=reader_thr, args=(i, procs[i]), daemon=True) for i in range(3)]
+        for t in thrs:
+            t.start()
+
+        rcs: list[int] = [-1, -1, -1]
+        try:
+            deadline = time.monotonic() + 60.0
+            for i in range(3):
+                rem = max(1.0, deadline - time.monotonic())
+                rcs[i] = procs[i].wait(timeout=rem)
+                if rcs[i] != 33:
+                    raise RuntimeError(f"Gate 61 ({tag}) Node {i} exited with rc={rcs[i]} (expected 33)")
+        except Exception as exc:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for t in thrs:
+                t.join(timeout=1.0)
+            dump = "\n".join(f"=== Node {i} (rc={procs[i].poll()}) ===\n" + "".join(logs[i]) for i in range(3))
+            raise RuntimeError(f"{exc}\n{dump}") from exc
+        for t in thrs:
+            t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    full_logs = ["".join(l) for l in logs]
+    live_list: list[int] = []
+    for i in range(3):
+        if "GATE61_NODE_CLEAN_EXIT" not in full_logs[i]:
+            raise RuntimeError(f"Gate 61 ({tag}) Node {i} missing GATE61_NODE_CLEAN_EXIT:\n{full_logs[i]}")
+        mapped_matches = re.findall(
+            r"^\[core 0\] live hot-swap -> kernel v2 \(0xffffffff82000000, mapped (\d+) pages, 0 dropped tasks\)$",
+            full_logs[i],
+            re.MULTILINE,
+        )
+        total_mapped = sum(int(m) for m in mapped_matches)
+        m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
+        if not m_lp:
+            raise RuntimeError(f"Gate 61 ({tag}) Node {i} missing live_pages:\n{full_logs[i]}")
+        lp = int(m_lp.group(1))
+        live_list.append(lp)
+        if lp != 60 + total_mapped:
+            raise RuntimeError(f"Gate 61 ({tag}) Node {i} leaked frames: live_pages={lp} (expected {60 + total_mapped})\n{full_logs[i]}")
+
+    for i, img in enumerate(ext4_imgs):
+        fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
+        print(f"  [Gate 61 {tag} node{i} e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))
+
+    return elapsed, live_list, sw, full_logs
+
+
+def test_gate61_hybrid_pqc_and_cnsa2(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 61] Verifying Hybrid PQC (HYBRID_DSA87 + HYBRID_KEM1024 + AES-256-GCM) & CNSA 2.0 Strict Mode...")
+    g61_dir = tmpdir / "gate61_lexplex"
+    g61_dir.mkdir(parents=True, exist_ok=True)
+    lexplex_bin, probe_bin = compile_lexplex_bins(g61_dir)
+    host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin])
+
+    init_elf = g61_dir / "gate47_init.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"), "-o", str(init_elf),
+    ])
+
+    # 61A: CLI & keygen policy verification
+    bad_prof = subprocess.run(
+        [str(lexplex_bin), "keygen", "--crypto-profile=dev-legacy", str(g61_dir / "bad_kg")],
+        capture_output=True, text=True,
+    )
+    if bad_prof.returncode == 0:
+        raise RuntimeError("Gate 61A: --crypto-profile=dev-legacy unexpectedly succeeded")
+
+    hyb_kg = g61_dir / "kg_hyb"
+    e2e.run_checked([str(lexplex_bin), "keygen", str(hyb_kg)])
+    hyb_pub = bytes.fromhex((hyb_kg / "operator_root.pub").read_text().strip())
+    if len(hyb_pub) != 2625 or hyb_pub[0] != 0x03:
+        raise RuntimeError(f"Gate 61A: unexpected default operator_root.pub len={len(hyb_pub)} suite={hyb_pub[0]:#x}")
+
+    cnsa_kg = g61_dir / "kg_cnsa"
+    e2e.run_checked([str(lexplex_bin), "keygen", "--crypto-profile=cnsa2-strict", str(cnsa_kg)])
+    cnsa_pub = bytes.fromhex((cnsa_kg / "operator_root.pub").read_text().strip())
+    if len(cnsa_pub) != 2593 or cnsa_pub[0] != 0x04:
+        raise RuntimeError(f"Gate 61A: unexpected cnsa2 operator_root.pub len={len(cnsa_pub)} suite={cnsa_pub[0]:#x}")
+    print("  PASS Gate 61A (keygen policy: dev-legacy rejected, default=0x03 2625B, cnsa2-strict=0x04 2593B)")
+
+    # 61B: Live 3-VM hybrid-pqc cluster
+    el_h, live_h, sw_h, logs_h = _run_gate61_cluster(g61_dir, kbuild, lexplex_bin, probe_bin, init_elf, host_libs, False)
+    for marker in ("GATE61_GOSSIP_HMAC_PASS", "GATE61_SESSION_TOKEN_PASS", "GATE61_HYBRID_PASS"):
+        if marker not in logs_h[0]:
+            raise RuntimeError(f"Gate 61B Node 0 missing {marker}:\n{logs_h[0]}")
+    if sw_h.raft_tcp_9440 == 0 or sw_h.raft_plaintext_magic_seen != 0:
+        raise RuntimeError(f"Gate 61B wire check failed: raft_tcp={sw_h.raft_tcp_9440} plaintext_magic={sw_h.raft_plaintext_magic_seen}")
+    if sw_h.gossip_udp_9441 == 0 or sw_h.gossip_max_udp_len <= 0 or sw_h.gossip_max_udp_len >= 88:
+        raise RuntimeError(f"Gate 61B gossip wire len violation: count={sw_h.gossip_udp_9441} max_len={sw_h.gossip_max_udp_len}")
+    if not any("AUTH_REJECT" in s for s in sw_h.syslog_udp_5140):
+        raise RuntimeError(f"Gate 61B missing AUTH_REJECT syslog: {sw_h.syslog_udp_5140}")
+    print(
+        f"  PASS Gate 61B (Live 3-VM hybrid-pqc: HYBRID_DSA87 + HYBRID_KEM1024 + AES-256-GCM + HMAC-SHA-384 gossip): "
+        f"raft_frames={sw_h.raft_tcp_9440} (0 plaintext), gossip_max={sw_h.gossip_max_udp_len}B (<88B), "
+        f"live_pages={live_h}, elapsed={el_h:.2f}s"
+    )
+
+    # 61C: Live 3-VM cnsa2-strict cluster
+    el_c, live_c, sw_c, logs_c = _run_gate61_cluster(g61_dir, kbuild, lexplex_bin, probe_bin, init_elf, host_libs, True)
+    if "GATE61_CNSA2_PASS" not in logs_c[0]:
+        raise RuntimeError(f"Gate 61C Node 0 missing GATE61_CNSA2_PASS:\n{logs_c[0]}")
+    if sw_c.raft_tcp_9440 == 0 or sw_c.raft_plaintext_magic_seen != 0:
+        raise RuntimeError(f"Gate 61C wire check failed: raft_tcp={sw_c.raft_tcp_9440} plaintext_magic={sw_c.raft_plaintext_magic_seen}")
+    if sw_c.gossip_udp_9441 == 0 or sw_c.gossip_max_udp_len <= 0 or sw_c.gossip_max_udp_len >= 88:
+        raise RuntimeError(f"Gate 61C gossip wire len violation: count={sw_c.gossip_udp_9441} max_len={sw_c.gossip_max_udp_len}")
+    if not any("AUTH_REJECT" in s for s in sw_c.syslog_udp_5140):
+        raise RuntimeError(f"Gate 61C missing AUTH_REJECT syslog: {sw_c.syslog_udp_5140}")
+    print(
+        f"  PASS Gate 61C (Live 3-VM cnsa2-strict: CNSA2_MLDSA87 + CNSA2_MLKEM1024 + AES-256-GCM + SHA-384 LexCAS): "
+        f"raft_frames={sw_c.raft_tcp_9440} (0 plaintext), gossip_max={sw_c.gossip_max_udp_len}B (<88B), "
+        f"live_pages={live_c}, elapsed={el_c:.2f}s"
+    )
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -3178,9 +3443,10 @@ def main() -> int:
         run_gate_56(tmpdir, kbuild)
         run_gate_57(tmpdir, kbuild)
         run_gate_59(tmpdir, kbuild)
+        test_gate61_hybrid_pqc_and_cnsa2(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51, 52, 56, 57 & 59 (LEXPLEX MILESTONES S1..S8) PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59 & 61 (LEXPLEX MILESTONES S1..S9) PASSED!")
     let_unused = fuzz_line
     return 0
 

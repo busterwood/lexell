@@ -7,8 +7,12 @@ import "binary"
 import "time"
 import "ffi"
 import "strings"
+import "crypto_hash" as ch
 import "./lexplex_conf" as conf
 import "./lexdb_repl_net" as raft
+
+pub const GOSSIP_MAGIC_V2: int = 0x574c4d32 // "WLM2"
+pub const GOSSIP_PKT_SIZE: int = 84         // < 88 B: 64B payload + 4B epoch + 16B HMAC-SHA-384 tag
 
 pub type PeerGossip = value record {
     pub known: bool
@@ -35,6 +39,11 @@ pub type GossipState = record {
     pub myCommitIdx: u64
     pub myRemoved: bool
     pub stop: bool
+    pub keyEpoch: u32
+    pub macKey: []byte
+    pub prevKeyEpoch: u32
+    pub prevMacKey: []byte
+    pub authFailuresTotal: int
 }
 
 pub type GossipArg = record {
@@ -64,8 +73,21 @@ pub fn initGossipState(cfg: &conf.LexPlexConf): GossipState {
     }
     return GossipState{
         gossipCount: 0, peers: pgList, myRole: 0, myTerm: 0, myLeaderId: -1, myCommitIdx: 0,
-        myRemoved: false, stop: false
+        myRemoved: false, stop: false,
+        keyEpoch: u32(0), macKey: [], prevKeyEpoch: u32(0), prevMacKey: [], authFailuresTotal: 0
     }
+}
+
+pub fn setGossipKey(gossipSt: &task.Shared[GossipState], epoch: u32, key: &[byte]) {
+    if epoch == u32(0) || len(key) != 32 { return }
+    gossipSt.with(fn(g: mut &GossipState) {
+        if epoch > g.keyEpoch {
+            g.prevKeyEpoch = g.keyEpoch
+            g.prevMacKey = conf.cloneBytes(&g.macKey)
+            g.keyEpoch = epoch
+            g.macKey = conf.cloneBytes(key)
+        }
+    })
 }
 
 pub fn gossipTask(arg: GossipArg): int {
@@ -79,7 +101,7 @@ pub fn gossipTask(arg: GossipArg): int {
     let bcastOpt = udp.parseAddr(&(bcastIp + ":" + port.toStr()))
     if bcastOpt.isNone() { return 1 }
     let bcastAddr = bcastOpt.unwrap()
-    var pkt = array(64, byte(0))
+    var pkt = array(GOSSIP_PKT_SIZE, byte(0))
     var rbuf = array(128, byte(0))
     while !conf.isStopping(&stopFlag) {
         while true {
@@ -87,32 +109,52 @@ pub fn gossipTask(arg: GossipArg): int {
                 Ok(opt) {
                     match opt {
                         Some(dg) {
-                            if dg.n == 64 && binary.readU32LE(&rbuf, 0) == 0x574c4d31 {
-                                let sid = binary.readI32LE(&rbuf, 4)
-                                if sid >= 0 && sid < raft.MAX_CLUSTER_NODES {
-                                    let role = binary.readI32LE(&rbuf, 8)
-                                    let term = binary.readU64LE(&rbuf, 12)
-                                    let lid = binary.readI32LE(&rbuf, 20)
-                                    let cidx = binary.readU64LE(&rbuf, 24)
-                                    let bt = binary.readU64LE(&rbuf, 32)
-                                    let iw = binary.readU64LE(&rbuf, 40)
-                                    let sla = binary.readI32LE(&rbuf, 48)
-                                    let dma = binary.readI32LE(&rbuf, 52)
-                                    let up = binary.readU64LE(&rbuf, 56)
-                                    let now = time.monotonicNs() / 1000000
-                                    gossip.with(fn(g: mut &GossipState) {
-                                        if sid < len(g.peers) && g.peers[sid].known {
-                                            let nRole = g.peers[sid].nodeRole
-                                            g.gossipCount += 1
-                                            g.peers[sid] = PeerGossip{
-                                                known: true, alive: true, role: role, nodeRole: nRole,
-                                                term: term, leaderId: lid, commitIdx: cidx,
-                                                busyTicks: bt, idleWakeups: iw, wlmSlaDepth: sla, freeDmaSlots: dma,
-                                                uptimeMs: up, lastSeenMs: now
-                                            }
-                                        }
-                                    })
+                            if dg.n != GOSSIP_PKT_SIZE || binary.readU32LE(&rbuf, 0) != GOSSIP_MAGIC_V2 {
+                                gossip.with(fn(g: mut &GossipState) { g.authFailuresTotal += 1 })
+                                continue
+                            }
+                            let sid = binary.readI32LE(&rbuf, 4)
+                            let pktEpoch = u32(binary.readU32LE(&rbuf, 64))
+                            var verifyKey: []byte = []
+                            gossip.with(fn(g: mut &GossipState) {
+                                if pktEpoch > u32(0) && pktEpoch == g.keyEpoch && len(g.macKey) == 32 {
+                                    verifyKey = conf.cloneBytes(&g.macKey)
+                                } else if pktEpoch > u32(0) && pktEpoch == g.prevKeyEpoch && len(g.prevMacKey) == 32 {
+                                    verifyKey = conf.cloneBytes(&g.prevMacKey)
                                 }
+                            })
+                            var macOk = false
+                            if len(verifyKey) == 32 {
+                                let mac = ch.hmac(ch.HashAlg.Sha384, &verifyKey, &rbuf[0..68])
+                                macOk = ch.constantTimeEq(&mac[0..16], &rbuf[68..84])
+                            }
+                            if !macOk {
+                                gossip.with(fn(g: mut &GossipState) { g.authFailuresTotal += 1 })
+                                continue
+                            }
+                            if sid >= 0 && sid < raft.MAX_CLUSTER_NODES {
+                                let role = binary.readI32LE(&rbuf, 8)
+                                let term = binary.readU64LE(&rbuf, 12)
+                                let lid = binary.readI32LE(&rbuf, 20)
+                                let cidx = binary.readU64LE(&rbuf, 24)
+                                let bt = binary.readU64LE(&rbuf, 32)
+                                let iw = binary.readU64LE(&rbuf, 40)
+                                let sla = binary.readI32LE(&rbuf, 48)
+                                let dma = binary.readI32LE(&rbuf, 52)
+                                let up = binary.readU64LE(&rbuf, 56)
+                                let now = time.monotonicNs() / 1000000
+                                gossip.with(fn(g: mut &GossipState) {
+                                    if sid < len(g.peers) && g.peers[sid].known {
+                                        let nRole = g.peers[sid].nodeRole
+                                        g.gossipCount += 1
+                                        g.peers[sid] = PeerGossip{
+                                            known: true, alive: true, role: role, nodeRole: nRole,
+                                            term: term, leaderId: lid, commitIdx: cidx,
+                                            busyTicks: bt, idleWakeups: iw, wlmSlaDepth: sla, freeDmaSlots: dma,
+                                            uptimeMs: up, lastSeenMs: now
+                                        }
+                                    }
+                                })
                             }
                         }
                         None { break }
@@ -126,8 +168,12 @@ pub fn gossipTask(arg: GossipArg): int {
         let wakeI = conf.parseProcU64(&lk, "idle_wakeups=")
         let upMs = conf.parseProcU64(&lk, "ticks=")
         var myR = 0; var myT: u64 = 0; var myL = -1; var myC: u64 = 0; var removed = false
+        var sendEpoch: u32 = u32(0)
+        var sendKey: []byte = []
         gossip.with(fn(g: mut &GossipState) {
             myR = g.myRole; myT = g.myTerm; myL = g.myLeaderId; myC = g.myCommitIdx; removed = g.myRemoved
+            sendEpoch = g.keyEpoch
+            if len(g.macKey) == 32 { sendKey = conf.cloneBytes(&g.macKey) }
             if !removed && nodeId >= 0 && nodeId < len(g.peers) && g.peers[nodeId].known {
                 let myNRole = g.peers[nodeId].nodeRole
                 g.peers[nodeId] = PeerGossip{
@@ -138,8 +184,8 @@ pub fn gossipTask(arg: GossipArg): int {
                 }
             }
         })
-        if !removed {
-            binary.setU32LE(mut &pkt, 0, 0x574c4d31)
+        if !removed && sendEpoch > u32(0) && len(sendKey) == 32 {
+            binary.setU32LE(mut &pkt, 0, GOSSIP_MAGIC_V2)
             binary.setU32LE(mut &pkt, 4, nodeId)
             binary.setU32LE(mut &pkt, 8, myR)
             binary.setU64LE(mut &pkt, 12, int(myT))
@@ -150,6 +196,9 @@ pub fn gossipTask(arg: GossipArg): int {
             binary.setU32LE(mut &pkt, 48, 0)
             binary.setU32LE(mut &pkt, 52, 24)
             binary.setU64LE(mut &pkt, 56, int(upMs))
+            binary.setU32LE(mut &pkt, 64, int(sendEpoch))
+            let tag = ch.hmac(ch.HashAlg.Sha384, &sendKey, &pkt[0..68])
+            for k in 0..16 { pkt[68 + k] = tag[k] }
             let _sr = sock.trySend(&pkt, &bcastAddr)
         }
         let _sl = task.sleep(10)

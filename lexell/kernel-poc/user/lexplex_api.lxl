@@ -12,8 +12,9 @@ import "time"
 import "ffi"
 import "json"
 import "binary"
-import "crypto_ecc" as ecc
+import "base64" as b64
 import "crypto_hash" as ch
+import "crypto_hybrid" as hyb
 import "./lexplex_conf" as conf
 import "./lexplex_gossip" as gossip
 import "./lexplex_dns" as dns
@@ -216,7 +217,7 @@ fn applyKernelLocal(
         curSig = r.curSigHex.clone()
     })
 
-    if conf.verifySignedElf(&pinnedPub, elfBytes, sigHex).isErr() {
+    if conf.verifySignedElf(cfg.cryptoProfile, &pinnedPub, elfBytes, sigHex).isErr() {
         sendSyslogEvent(cfg, 34, "SECURITY_SIG_REJECT", &curVer, " reason=\"SIGNATURE_INVALID\"",
                         &("Rejected unsigned or tampered kernel artifact manifest=" + mhash))
         return ApplyRes{statusCode: 403, body: "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\",\"version\":\"" + curVer + "\"}\n"}
@@ -261,7 +262,7 @@ fn applyKernelLocal(
                 let rbElfR = io.read(&rbMres.binPath)
                 if rbElfR.isOk() {
                     let rbStr = rbElfR.unwrap()
-                    if conf.verifySignedElf(&pinnedPub, rbStr.bytes(), &rbSig).isOk() {
+                    if conf.verifySignedElf(cfg.cryptoProfile, &pinnedPub, rbStr.bytes(), &rbSig).isOk() {
                         let kxRb = execKernelKexec(rbStr.bytes(), "/tmp/kx_rb.elf")
                         if kxRb.isOk() {
                             rbUs = kxRb.unwrap()
@@ -444,7 +445,7 @@ fn syncVipRoutesToNode(cfg: &conf.LexPlexConf, rtSt: &task.Shared[rt.RuntimeStat
             generation: Some(ve.generation)
         }
         let vBody = json.encode(&vObj)
-        let _vr = conf.signedPostJson(&pAddr, "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSeed)
+        let _vr = conf.signedPostJson(&pAddr, "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSigningKey)
     }
 }
 
@@ -493,8 +494,8 @@ fn handlePostClusterNodes(
             return
         }
         let pubBytes = pubR.unwrap()
-        if len(pubBytes) != 32 {
-            conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid 32-byte pubHex\"}\n")
+        if len(pubBytes) < 1 || !cfg.cryptoProfile.allowsSigSuite(pubBytes[0]) || len(pubBytes) != hyb.expectedPkSize(pubBytes[0]) {
+            conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid pubHex for crypto_profile\"}\n")
             return
         }
         auth.with(fn(a: mut &raft.AuthConfig) {
@@ -628,7 +629,11 @@ fn handleGetMetrics(
     let ffdcSt = readFfdcStats()
     let nowMs = time.monotonicNs() / 1000000
     var alivePeers = 0
+    var gossipAuthFails = 0
+    var gossipEpoch: u32 = u32(0)
     gossipSt.with(fn(g: mut &gossip.GossipState) {
+        gossipAuthFails = g.authFailuresTotal
+        gossipEpoch = g.keyEpoch
         for i in 0..len(g.peers) {
             if !g.peers[i].known { continue }
             if i == cfg.nodeId || (g.peers[i].alive && (nowMs - g.peers[i].lastSeenMs) < 500) {
@@ -692,6 +697,12 @@ fn handleGetMetrics(
         "# HELP lexplex_auth_failures_total Total rejected control HTTP authentication requests\n" +
         "# TYPE lexplex_auth_failures_total counter\n" +
         "lexplex_auth_failures_total " + authFails.toStr() + "\n" +
+        "# HELP lexplex_gossip_auth_failures_total Total invalid or unauthenticated UDP :9441 gossip datagrams dropped\n" +
+        "# TYPE lexplex_gossip_auth_failures_total counter\n" +
+        "lexplex_gossip_auth_failures_total " + gossipAuthFails.toStr() + "\n" +
+        "# HELP lexplex_gossip_key_epoch Current Raft-distributed gossip HMAC-SHA-384 key epoch\n" +
+        "# TYPE lexplex_gossip_key_epoch gauge\n" +
+        "lexplex_gossip_key_epoch " + int(gossipEpoch).toStr() + "\n" +
         "# HELP lexplex_cas_gc_runs_total Total LexCAS mark-and-sweep GC runs\n" +
         "# TYPE lexplex_cas_gc_runs_total counter\n" +
         "lexplex_cas_gc_runs_total " + gcRuns.toStr() + "\n" +
@@ -722,6 +733,10 @@ fn handleKernelRollout(
     let mhash = req.manifestHash.clone()
     if !cas.isValidHash(&mhash) {
         conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid manifestHash\"}\n")
+        return
+    }
+    if cfg.cryptoProfile == hyb.CryptoProfile.Cnsa2Strict && !cas.isValidSha384Hash(&mhash) {
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
         return
     }
     let sigHex = req.sigHex.clone()
@@ -765,7 +780,7 @@ fn handleKernelRollout(
         pinnedPub = conf.cloneBytes(&r.operatorRootPub)
         curVer = if len(r.curKernelVer) > 0 { r.curKernelVer.clone() } else { readKernelRelease() }
     })
-    if conf.verifySignedElf(&pinnedPub, elfStr.bytes(), &sigHex).isErr() {
+    if conf.verifySignedElf(cfg.cryptoProfile, &pinnedPub, elfStr.bytes(), &sigHex).isErr() {
         sendSyslogEvent(cfg, 34, "SECURITY_SIG_REJECT", &curVer, " reason=\"SIGNATURE_INVALID\"",
                         &("Fleet rollout rejected unsigned/tampered artifact manifest=" + mhash))
         conf.httpReply(c, "403 Forbidden", &("{\"ok\":false,\"error\":\"SIGNATURE_INVALID\",\"version\":\"" + curVer + "\"}\n"))
@@ -812,7 +827,7 @@ fn handleKernelRollout(
         canaryBody = aRes.body
     } else {
         let cAddr = canaryIp + ":" + cfg.httpPort.toStr()
-        let cR = conf.signedHttpCallFor(&cAddr, "POST", "/kernel/apply", &applyPayload, "peer", cfg.nodeId, &cfg.nodeSeed, 10000)
+        let cR = conf.signedHttpCallFor(&cAddr, "POST", "/kernel/apply", &applyPayload, "peer", cfg.nodeId, &cfg.nodeSigningKey, 10000)
         if cR.isErr() {
             conf.httpReply(c, "502 Bad Gateway", &("{\"ok\":false,\"error\":\"canary apply failed: " + conf.jsonEscape(&cR.unwrapErr()) + "\"}\n"))
             return
@@ -896,7 +911,7 @@ fn handleKernelRollout(
             }
         } else {
             let nAddr = peer.ip + ":" + cfg.httpPort.toStr()
-            let nR = conf.signedHttpCallFor(&nAddr, "POST", "/kernel/apply", &cleanPayload, "peer", cfg.nodeId, &cfg.nodeSeed, 10000)
+            let nR = conf.signedHttpCallFor(&nAddr, "POST", "/kernel/apply", &cleanPayload, "peer", cfg.nodeId, &cfg.nodeSigningKey, 10000)
             if nR.isErr() {
                 conf.httpReply(c, "502 Bad Gateway", &("{\"ok\":false,\"error\":\"peer " + peer.id.toStr() + " apply failed\"}\n"))
                 return
@@ -941,6 +956,10 @@ fn handleDeploy(
     let mhash = req.manifestHash.clone()
     if len(name) == 0 || !cas.isValidHash(&mhash) {
         conf.httpReply(c, "400 Bad Request", "{\"error\":\"invalid name or manifestHash\"}\n")
+        return
+    }
+    if cfg.cryptoProfile == hyb.CryptoProfile.Cnsa2Strict && !cas.isValidSha384Hash(&mhash) {
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
         return
     }
     let vipStrRaw = conf.optStr(&req.vipIp)
@@ -1061,7 +1080,7 @@ fn handleDeploy(
         arg6: Some(arg6.clone())
     }
     let spBody = json.encode(&spReqObj)
-    let spR = conf.signedHttpCallFor(&tgtAddr, "POST", "/local/spawn", &spBody, "peer", cfg.nodeId, &cfg.nodeSeed, 30000)
+    let spR = conf.signedHttpCallFor(&tgtAddr, "POST", "/local/spawn", &spBody, "peer", cfg.nodeId, &cfg.nodeSigningKey, 30000)
     if spR.isErr() {
         conf.httpReply(c, "502 Bad Gateway", &("{\"error\":\"" + conf.jsonEscape(&spR.unwrapErr()) + "\"}\n")); return
     }
@@ -1118,7 +1137,7 @@ fn handleDeploy(
         let vBody = json.encode(&vReqObj)
         for peer in &peers {
             let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-            let _vr = conf.signedPostJson(&pAddr, "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSeed)
+            let _vr = conf.signedPostJson(&pAddr, "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSigningKey)
         }
     }
     if effRole == "Active" && pol == 1 && stbNode >= 0 {
@@ -1139,7 +1158,7 @@ fn handleDeploy(
         let lBody = json.encode(&lReqObj)
         for peer in &peers {
             let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-            let _lr = conf.signedPostJson(&pAddr, "/lease/init", &lBody, "peer", cfg.nodeId, &cfg.nodeSeed)
+            let _lr = conf.signedPostJson(&pAddr, "/lease/init", &lBody, "peer", cfg.nodeId, &cfg.nodeSigningKey)
         }
     }
 
@@ -1205,6 +1224,40 @@ fn nonceToSlot(nonce: &str): rt.NonceSlot {
     }
 }
 
+fn verifySessionToken(
+    rtSt: &task.Shared[rt.RuntimeState],
+    token: &str
+): bool {
+    let dot = strings.indexOf(token, ".", 0)
+    if dot <= 0 || dot + 1 >= len(token) { return false }
+    let payB64 = token[0..dot].toStr()
+    let tagHex = token[(dot + 1)..len(token)].toStr()
+    let tagBytes = match conf.parseHex(&tagHex) {
+        Ok(b) { b }
+        Err(_) { return false }
+    }
+    if len(tagBytes) != 32 { return false }
+    let payStr = match b64.decodeStrict(&payB64) {
+        Some(s) { s }
+        None { return false }
+    }
+    var sessKey: []byte = []
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        sessKey = conf.cloneBytes(&r.sessionHmacKey)
+    })
+    if len(sessKey) != 32 { return false }
+    let expected = ch.hmac(ch.HashAlg.Sha384, &sessKey, payStr.bytes())
+    if !ch.constantTimeEq(&expected[0..32], &tagBytes) { return false }
+    let parts = strings.splitByte(&payStr, byte(':'))
+    if len(parts) != 4 { return false }
+    let expSec = match strings.parseIntOpt(&parts[2]) {
+        Some(v) { v }
+        None { return false }
+    }
+    if time.unixSeconds() > expSec { return false }
+    return true
+}
+
 fn verifyControlAuth(
     c: &net.Conn,
     cfg: &conf.LexPlexConf,
@@ -1212,6 +1265,16 @@ fn verifyControlAuth(
     rtSt: &task.Shared[rt.RuntimeState],
     req: &conf.HttpRequest
 ): bool {
+    let isSessionMint = req.method == "POST" && req.path == "/auth/session"
+    if !isSessionMint && len(req.authSession) > 0 {
+        if verifySessionToken(rtSt, &req.authSession) {
+            return true
+        }
+        recordAuthRejection(cfg, rtSt, "SESSION_INVALID", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SESSION_INVALID\"}\n")
+        return false
+    }
+
     if len(req.authRole) == 0 || len(req.authTimestamp) == 0 || len(req.authNonce) == 0 || len(req.authSignature) == 0 {
         recordAuthRejection(cfg, rtSt, "MISSING_AUTH", &req.method, &req.path)
         conf.httpReply(c, "401 Unauthorized", "{\"ok\":false,\"error\":\"UNAUTHORIZED\"}\n")
@@ -1243,7 +1306,7 @@ fn verifyControlAuth(
                 pubKey = conf.cloneBytes(&a.peerPubs[nid])
             }
         })
-        if len(pubKey) != 32 {
+        if len(pubKey) < 1 || !cfg.cryptoProfile.allowsSigSuite(pubKey[0]) || len(pubKey) != hyb.expectedPkSize(pubKey[0]) {
             recordAuthRejection(cfg, rtSt, "UNKNOWN_PEER", &req.method, &req.path)
             conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"UNKNOWN_PEER\"}\n")
             return false
@@ -1290,24 +1353,21 @@ fn verifyControlAuth(
         return false
     }
 
-    let sigR = conf.parseHex(&req.authSignature)
+    let sigR = hyb.decodeBase64OrHex(&req.authSignature)
     if sigR.isErr() {
         recordAuthRejection(cfg, rtSt, "SIGNATURE_INVALID", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\"}\n")
         return false
     }
     let sigBytes = sigR.unwrap()
-    if len(sigBytes) != 64 {
-        recordAuthRejection(cfg, rtSt, "SIGNATURE_INVALID", &req.method, &req.path)
-        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\"}\n")
+    if len(sigBytes) < 1 || !cfg.cryptoProfile.allowsSigSuite(sigBytes[0]) {
+        recordAuthRejection(cfg, rtSt, "SUITE_REJECTED", &req.method, &req.path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SUITE_REJECTED\"}\n")
         return false
     }
     let canonical = conf.canonicalSignPayload(&req.method, &req.path, &req.authTimestamp, &req.authNonce, &req.body)
-    let sigOk = match ecc.ed25519Verify(&pubKey, canonical.bytes(), &sigBytes) {
-        Ok(valid) { valid }
-        Err(_) { false }
-    }
-    if !sigOk {
+    let sigValid = hyb.hybridVerify(cfg.cryptoProfile, &pubKey, canonical.bytes(), &sigBytes, hyb.CTX_API)
+    if !sigValid {
         recordAuthRejection(cfg, rtSt, "SIGNATURE_INVALID", &req.method, &req.path)
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"SIGNATURE_INVALID\"}\n")
         return false
@@ -1342,9 +1402,15 @@ fn extractRaftManifestHash(spec: &str): str {
     let idx = strings.indexOf(spec, "hash=", 0)
     if idx < 0 { return "" }
     let start = idx + 5
-    if start + 64 > len(spec) { return "" }
-    let cand = spec[start..(start + 64)].toStr()
-    return if cas.isValidHash(&cand) { cand } else { "" }
+    if start + 96 <= len(spec) {
+        let cand96 = spec[start..(start + 96)].toStr()
+        if cas.isValidSha384Hash(&cand96) { return cand96 }
+    }
+    if start + 64 <= len(spec) {
+        let cand64 = spec[start..(start + 64)].toStr()
+        if cas.isValidSha256Hash(&cand64) { return cand64 }
+    }
+    return ""
 }
 
 fn handlePostCasGc(
@@ -1425,6 +1491,21 @@ fn handleHttpClient(arg: HttpConnArg): int {
     )
     if !isPublic {
         if !verifyControlAuth(&c, &cfg, &auth, &rtSt, &req) { return 0 }
+    }
+
+    if method == "POST" && path == "/auth/session" {
+        var sessKey: []byte = []
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            sessKey = conf.cloneBytes(&r.sessionHmacKey)
+        })
+        let expSec = time.unixSeconds() + 300
+        let rnd = ch.randomBytes(8).unwrapOr([byte(0)])
+        let nodeStr = if len(req.authNode) > 0 { req.authNode.clone() } else { "0" }
+        let payload = req.authRole + ":" + nodeStr + ":" + expSec.toStr() + ":" + conf.toHex(&rnd)
+        let mac = ch.hmac(ch.HashAlg.Sha384, &sessKey, payload.bytes())
+        let token = b64.encode(&payload) + "." + conf.toHex(&mac[0..32])
+        conf.httpReply(&c, "200 OK", &("{\"ok\":true,\"token\":\"" + token + "\",\"expires_in\":300}\n"))
+        return 0
     }
 
     if method == "GET" && path == "/health" {
@@ -1573,6 +1654,53 @@ fn handleHttpClient(arg: HttpConnArg): int {
         handlePostCasGc(&c, &mbox, &dnsSt, &rtSt, &bodyStr)
         return 0
     }
+    if method == "POST" && (path == "/cas/manifest" || strings.startsWith(&path, "/cas/manifest/")) {
+        let manR = cas.parseManifest(&bodyStr)
+        if manR.isErr() {
+            conf.httpReply(&c, "400 Bad Request", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&manR.unwrapErr()) + "\"}\n"))
+            return 0
+        }
+        let man = manR.unwrap()
+        if cfg.cryptoProfile == hyb.CryptoProfile.Cnsa2Strict && man.hashAlg != "sha384" {
+            conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
+            return 0
+        }
+        cas.casInit("/mnt/var/lexcas")
+        let computed = if man.hashAlg == "sha384" { cas.sha384Hex(bodyStr.bytes()) } else { cas.sha256Hex(bodyStr.bytes()) }
+        if strings.startsWith(&path, "/cas/manifest/") {
+            let givenH = path[14..len(path)].toStr()
+            if givenH != computed {
+                conf.httpReply(&c, "400 Bad Request", "{\"ok\":false,\"error\":\"manifest hash mismatch\"}\n")
+                return 0
+            }
+        }
+        match cas.writeVerifiedManifest("/mnt/var/lexcas", &computed, bodyStr.bytes()) {
+            Ok(_) {
+                conf.httpReply(&c, "200 OK", &("{\"ok\":true,\"manifestHash\":\"" + computed + "\",\"hash_alg\":\"" + man.hashAlg + "\"}\n"))
+            }
+            Err(e) {
+                conf.httpReply(&c, "400 Bad Request", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n"))
+            }
+        }
+        return 0
+    }
+    if method == "POST" && strings.startsWith(&path, "/cas/chunk/") {
+        let h = path[11..len(path)].toStr()
+        if !cas.isValidHash(&h) {
+            conf.httpReply(&c, "400 Bad Request", "{\"ok\":false,\"error\":\"bad hash\"}\n")
+            return 0
+        }
+        if cfg.cryptoProfile == hyb.CryptoProfile.Cnsa2Strict && !cas.isValidSha384Hash(&h) {
+            conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
+            return 0
+        }
+        cas.casInit("/mnt/var/lexcas")
+        match cas.writeVerifiedChunk("/mnt/var/lexcas", &h, bodyStr.bytes()) {
+            Ok(_) { conf.httpReply(&c, "200 OK", &("{\"ok\":true,\"hash\":\"" + h + "\"}\n")) }
+            Err(e) { conf.httpReply(&c, "400 Bad Request", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
+        }
+        return 0
+    }
     if method == "GET" && strings.startsWith(&path, "/cas/manifest/") {
         let h = path[14..len(path)].toStr()
         if !cas.isValidHash(&h) { conf.httpReply(&c, "400 Bad Request", "{\"error\":\"bad hash\"}\n"); return 0 }
@@ -1605,6 +1733,10 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let mhash = reqObj.manifestHash.clone()
         if !cas.isValidHash(&mhash) {
             conf.httpReply(&c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid manifestHash\"}\n")
+            return 0
+        }
+        if cfg.cryptoProfile == hyb.CryptoProfile.Cnsa2Strict && !cas.isValidSha384Hash(&mhash) {
+            conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
             return 0
         }
         let sigHex = reqObj.sigHex.clone()
@@ -1704,6 +1836,10 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let cnt = conf.optInt(&spReq.count, 1)
         if !cas.isValidHash(&spReq.manifestHash) || tp < 0 || tp > 65535 || vp < 0 || vp > 65535 || cnt < 1 || cnt > 64 {
             conf.httpReply(&c, "400 Bad Request", "{\"error\":\"invalid spawn fields\"}\n")
+            return 0
+        }
+        if cfg.cryptoProfile == hyb.CryptoProfile.Cnsa2Strict && !cas.isValidSha384Hash(&spReq.manifestHash) {
+            conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
             return 0
         }
         match rt.spawnLocalService(cfg.nodeId, cfg.httpPort, &rtSt, &dnsSt, &spReq) {

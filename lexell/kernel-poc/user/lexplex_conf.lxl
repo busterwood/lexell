@@ -9,8 +9,8 @@ import "strings"
 import "time"
 import "json"
 import "ffi"
-import "crypto_ecc" as ecc
 import "crypto_hash" as ch
+import "crypto_hybrid" as hyb
 import "./lexdb_repl_net" as raft
 import "./lexcas" as cas
 
@@ -94,6 +94,7 @@ pub fn (p: &PeerConf) clone(): PeerConf {
 pub type LexPlexConf = record {
     pub nodeId: int
     pub nodeRole: byte
+    pub cryptoProfile: hyb.CryptoProfile
     pub ip: str
     pub netmask: str
     pub gateway: str
@@ -107,6 +108,7 @@ pub type LexPlexConf = record {
     pub clusterPub: []byte
     pub operatorRootPub: []byte
     pub nodeSeed: []byte
+    pub nodeSigningKey: hyb.HybridSigningKey
     pub nodePub: []byte
     pub nodeCert: []byte
     pub peers: []PeerConf
@@ -137,12 +139,13 @@ pub fn (c: &LexPlexConf) clone(): LexPlexConf {
     var ps: []PeerConf = []
     for p in &c.peers { append(mut &ps, p.clone()) }
     return LexPlexConf{
-        nodeId: c.nodeId, nodeRole: c.nodeRole, ip: c.ip.clone(), netmask: c.netmask.clone(),
+        nodeId: c.nodeId, nodeRole: c.nodeRole, cryptoProfile: c.cryptoProfile,
+        ip: c.ip.clone(), netmask: c.netmask.clone(),
         gateway: c.gateway.clone(), bcast: c.bcast.clone(), dbDir: c.dbDir.clone(),
         syslogAddr: c.syslogAddr.clone(), raftPort: c.raftPort, gossipPort: c.gossipPort,
         httpPort: c.httpPort, walCompact: c.walCompact,
         clusterPub: cloneBytes(&c.clusterPub), operatorRootPub: cloneBytes(&c.operatorRootPub),
-        nodeSeed: cloneBytes(&c.nodeSeed),
+        nodeSeed: cloneBytes(&c.nodeSeed), nodeSigningKey: c.nodeSigningKey.clone(),
         nodePub: cloneBytes(&c.nodePub), nodeCert: cloneBytes(&c.nodeCert), peers: ps
     }
 }
@@ -226,7 +229,7 @@ pub fn keygenVoterCount(numNodes: int): int {
     return 3
 }
 
-pub fn runKeygen(outDir: &str, numNodes: int, baseIp: &str): int {
+pub fn runKeygen(outDir: &str, numNodes: int, baseIp: &str, profile: hyb.CryptoProfile): int {
     if numNodes < 3 || numNodes > raft.MAX_CLUSTER_NODES {
         eprintln("keygen error: --nodes must be between 3 and 16")
         return 1
@@ -244,8 +247,10 @@ pub fn runKeygen(outDir: &str, numNodes: int, baseIp: &str): int {
     }
 
     let _mk = fs.mkdirAll(outDir)
-    let rootSeed = ch.randomBytes(32).unwrap()
-    let rootPub = ecc.ed25519PublicKey(&rootSeed).unwrap()
+    let suite = profile.sigSuite()
+    let rootSeed = ch.randomBytes(64).unwrap()
+    let rootKey = hyb.hybridKeygenFromSeed(suite, &rootSeed).unwrap()
+    let rootPub = rootKey.pkBytes()
     let rootPubHex = toHex(&rootPub)
     if io.write(&(outDir + "/operator_root.seed"), &(toHex(&rootSeed) + "\n")).isErr() {
         eprintln("keygen write failed: operator_root.seed")
@@ -264,9 +269,10 @@ pub fn runKeygen(outDir: &str, numNodes: int, baseIp: &str): int {
     var certs: []str = []
     var roles: []byte = []
     for i in 0..numNodes {
-        let ns = ch.randomBytes(32).unwrap()
-        let np = ecc.ed25519PublicKey(&ns).unwrap()
-        let nc = raft.makeNodeCert(&rootSeed, i, &np).unwrap()
+        let ns = ch.randomBytes(64).unwrap()
+        let nk = hyb.hybridKeygenFromSeed(suite, &ns).unwrap()
+        let np = nk.pkBytes()
+        let nc = raft.makeNodeCertWithKey(&rootKey, i, &np).unwrap()
         let seedPath = outDir + "/node" + i.toStr() + "_seed.key"
         if io.write(&seedPath, &(toHex(&ns) + "\n")).isErr() {
             eprintln("keygen write failed: " + seedPath)
@@ -277,9 +283,11 @@ pub fn runKeygen(outDir: &str, numNodes: int, baseIp: &str): int {
         append(mut &certs, toHex(&nc))
         append(mut &roles, if i < voterCap { ROLE_VOTER } else { ROLE_LEARNER })
     }
+    let profStr = profile.toStr()
     for i in 0..numNodes {
         var txt = "node_id=" + i.toStr() + "\n" +
                   "node_role=" + roleByteToStr(roles[i]) + "\n" +
+                  "crypto_profile=" + profStr + "\n" +
                   "ip=" + ips[i] + "\n" +
                   "netmask=255.255.255.0\n" +
                   "gateway=" + gw + "\n" +
@@ -357,70 +365,87 @@ pub fn emitGarp(ip: &str) {
     let _rc = cClose(fd)
 }
 
-pub fn readSecretKey32(path: &str): Result[[]byte, str] {
+pub fn readSecretKey(path: &str): Result[[]byte, str] {
     let rawR = io.read(path)
     if rawR.isErr() { return Err("read secret " + path + ": " + rawR.unwrapErr().toStr()) }
     let raw = rawR.unwrap()
     let rb = raw.bytes()
-    if len(rb) == 32 { return Ok(cloneBytes(rb)) }
+    if len(rb) == 32 || len(rb) == 64 { return Ok(cloneBytes(rb)) }
     let trimmed = strings.trim(&raw)
     let dec = try parseHex(&trimmed)
-    if len(dec) != 32 { return Err("bad 32-byte key in " + path) }
+    if len(dec) != 32 && len(dec) != 64 { return Err("bad 32/64-byte key in " + path) }
     return Ok(dec)
 }
 
-pub fn runSign(seedPath: &str, elfPath: &str): int {
-    let seedR = readSecretKey32(seedPath)
+pub fn readPubKeyBytes(path: &str): Result[[]byte, str] {
+    let rawR = io.read(path)
+    if rawR.isErr() { return Err("read pubkey " + path + ": " + rawR.unwrapErr().toStr()) }
+    let raw = rawR.unwrap()
+    let trimmed = strings.trim(&raw)
+    let dec = try parseHex(&trimmed)
+    if len(dec) < 1 || hyb.expectedPkSize(dec[0]) != len(dec) {
+        return Err("invalid hybrid/cnsa2 public key in " + path)
+    }
+    return Ok(dec)
+}
+
+pub fn runSign(seedPath: &str, elfPath: &str, profile: hyb.CryptoProfile): int {
+    let seedR = readSecretKey(seedPath)
     if seedR.isErr() {
         eprintln("sign seed error: " + seedR.unwrapErr())
         return 1
     }
     let seed = seedR.unwrap()
+    let keyR = hyb.hybridKeygenFromSeed(profile.sigSuite(), &seed)
+    if keyR.isErr() {
+        eprintln("sign key error: " + keyR.unwrapErr())
+        return 1
+    }
+    let key = keyR.unwrap()
     let elfR = io.read(elfPath)
     if elfR.isErr() {
         eprintln("sign elf read error: " + elfR.unwrapErr().toStr())
         return 1
     }
     let elfRaw = elfR.unwrap()
-    let shaHex = cas.sha256Hex(elfRaw.bytes())
-    let msg = "LEXKERNEL-KEXEC-V1:" + shaHex
-    let sigR = ecc.ed25519Sign(&seed, msg.bytes())
+    let shaHex = cas.sha384Hex(elfRaw.bytes())
+    let msg = "LEXKERNEL-KEXEC-V2:" + shaHex
+    let sigR = key.sign(msg.bytes(), hyb.CTX_KERNEL)
     if sigR.isErr() {
         eprintln("sign failed: " + sigR.unwrapErr())
         return 1
     }
     let sigHex = toHex(&sigR.unwrap())
-    println("{\"sha256\":\"" + shaHex + "\",\"sig\":\"" + sigHex + "\"}")
+    println("{\"sha384\":\"" + shaHex + "\",\"suite\":\"" + hyb.suiteName(profile.sigSuite()) + "\",\"sig\":\"" + sigHex + "\"}")
     return 0
 }
 
-pub fn verifySignedElf(pubKey: &[byte], elfBytes: &[byte], sigHex: &str): Result[str, str] {
-    if len(pubKey) != 32 { return Err("SIGNATURE_INVALID") }
-    let sigR = parseHex(sigHex)
+pub fn verifySignedElf(profile: hyb.CryptoProfile, pubKey: &[byte], elfBytes: &[byte], sigStr: &str): Result[str, str] {
+    if len(pubKey) < 1 || !profile.allowsSigSuite(pubKey[0]) { return Err("SIGNATURE_INVALID") }
+    let sigR = hyb.decodeBase64OrHex(sigStr)
     if sigR.isErr() { return Err("SIGNATURE_INVALID") }
     let sigBytes = sigR.unwrap()
-    if len(sigBytes) != 64 { return Err("SIGNATURE_INVALID") }
-    let shaHex = cas.sha256Hex(elfBytes)
-    let msg = "LEXKERNEL-KEXEC-V1:" + shaHex
-    match ecc.ed25519Verify(pubKey, msg.bytes(), &sigBytes) {
-        Ok(valid) {
-            if valid { return Ok(shaHex) }
-            return Err("SIGNATURE_INVALID")
-        }
-        Err(_) { return Err("SIGNATURE_INVALID") }
+    if len(sigBytes) < 1 || !profile.allowsSigSuite(sigBytes[0]) { return Err("SIGNATURE_INVALID") }
+    let shaHex = cas.sha384Hex(elfBytes)
+    let msg = "LEXKERNEL-KEXEC-V2:" + shaHex
+    if hyb.hybridVerify(profile, pubKey, msg.bytes(), &sigBytes, hyb.CTX_KERNEL) {
+        return Ok(shaHex)
     }
+    return Err("SIGNATURE_INVALID")
 }
 
-pub fn loadConf(path: &str): Result[LexPlexConf, str] {
+pub fn loadConf(path: &str, cliProfile: Option[hyb.CryptoProfile]): Result[LexPlexConf, str] {
     let txtR = io.read(path)
     if txtR.isErr() { return Err("read conf " + path + ": " + txtR.unwrapErr().toStr()) }
     let txt = txtR.unwrap()
     var cfg = LexPlexConf{
-        nodeId: 0, nodeRole: ROLE_VOTER, ip: "10.42.0.11", netmask: "255.255.255.0",
+        nodeId: 0, nodeRole: ROLE_VOTER, cryptoProfile: hyb.CryptoProfile.HybridPqc,
+        ip: "10.42.0.11", netmask: "255.255.255.0",
         gateway: "10.42.0.1", bcast: "10.42.0.255", dbDir: "/mnt/lexplex.db",
         syslogAddr: "10.42.0.11:5140", raftPort: 9440, gossipPort: 9441,
         httpPort: 9442, walCompact: 5,
-        clusterPub: [], operatorRootPub: [], nodeSeed: [], nodePub: [], nodeCert: [], peers: []
+        clusterPub: [], operatorRootPub: [], nodeSeed: [], nodeSigningKey: hyb.emptySigningKey(),
+        nodePub: [], nodeCert: [], peers: []
     }
     for rawLine in io.splitLines(&txt) {
         let line = strings.trim(&rawLine)
@@ -431,6 +456,7 @@ pub fn loadConf(path: &str): Result[LexPlexConf, str] {
         let v = strings.trim(&line[eq + 1..len(line)])
         if k == "node_id" { cfg.nodeId = strings.parseIntOpt(&v).unwrapOr(0) }
         else if k == "node_role" { cfg.nodeRole = if v == "learner" { ROLE_LEARNER } else { ROLE_VOTER } }
+        else if k == "crypto_profile" { cfg.cryptoProfile = try hyb.parseCryptoProfile(&v) }
         else if k == "ip" { cfg.ip = v.clone() }
         else if k == "netmask" { cfg.netmask = v.clone() }
         else if k == "gateway" { cfg.gateway = v.clone() }
@@ -456,19 +482,29 @@ pub fn loadConf(path: &str): Result[LexPlexConf, str] {
             }
         }
     }
+    match cliProfile {
+        Some(p) { cfg.cryptoProfile = p }
+        None {}
+    }
     if fs.exists("/run/secrets/operator_root.pub") {
-        let opPub = try readSecretKey32("/run/secrets/operator_root.pub")
+        let opPub = try readPubKeyBytes("/run/secrets/operator_root.pub")
         cfg.operatorRootPub = cloneBytes(&opPub)
         if len(cfg.clusterPub) == 0 { cfg.clusterPub = opPub }
-    } else if len(cfg.clusterPub) == 32 {
+    } else if len(cfg.clusterPub) > 0 {
         cfg.operatorRootPub = cloneBytes(&cfg.clusterPub)
     }
     if fs.exists("/run/secrets/node_seed.key") {
-        cfg.nodeSeed = try readSecretKey32("/run/secrets/node_seed.key")
+        cfg.nodeSeed = try readSecretKey("/run/secrets/node_seed.key")
     }
-    if len(cfg.operatorRootPub) != 32 { return Err("missing /run/secrets/operator_root.pub") }
-    if len(cfg.nodeSeed) != 32 { return Err("missing /run/secrets/node_seed.key") }
-    cfg.nodePub = try ecc.ed25519PublicKey(&cfg.nodeSeed)
+    if len(cfg.operatorRootPub) < 1 || !cfg.cryptoProfile.allowsSigSuite(cfg.operatorRootPub[0]) ||
+       len(cfg.operatorRootPub) != hyb.expectedPkSize(cfg.operatorRootPub[0]) {
+        return Err("missing or invalid /run/secrets/operator_root.pub for profile " + cfg.cryptoProfile.toStr())
+    }
+    if len(cfg.nodeSeed) != 32 && len(cfg.nodeSeed) != 64 {
+        return Err("missing /run/secrets/node_seed.key")
+    }
+    cfg.nodeSigningKey = try hyb.hybridKeygenFromSeed(cfg.cryptoProfile.sigSuite(), &cfg.nodeSeed)
+    cfg.nodePub = cfg.nodeSigningKey.pkBytes()
     return Ok(cfg)
 }
 
@@ -793,10 +829,10 @@ pub fn postJson(addr: &str, path: &str, body: &str): Result[str, str] {
     return Ok(httpBody(&r))
 }
 
-// ---- Ed25519 Control HTTP Signing Helpers
+// ---- Hybrid PQC / CNSA 2.0 Control HTTP Signing Helpers
 
 pub fn canonicalSignPayload(method: &str, path: &str, tsStr: &str, nonce: &str, body: &str): str {
-    return method + "\n" + path + "\n" + tsStr + "\n" + nonce + "\n" + cas.sha256Hex(body.bytes())
+    return method + "\n" + path + "\n" + tsStr + "\n" + nonce + "\n" + cas.sha384Hex(body.bytes())
 }
 
 pub fn makeNonce(): str {
@@ -811,14 +847,13 @@ pub fn buildSignedHttpRequest(
     body: &str,
     role: &str,
     nodeId: int,
-    seed: &[byte],
+    key: &hyb.HybridSigningKey,
     tsMs: int,
     nonce: &str
 ): Result[str, str] {
-    if len(seed) != 32 { return Err("bad 32-byte signing seed") }
     let tsStr = tsMs.toStr()
     let payload = canonicalSignPayload(method, path, &tsStr, nonce, body)
-    let sigBytes = try ecc.ed25519Sign(seed, payload.bytes())
+    let sigBytes = try key.sign(payload.bytes(), hyb.CTX_API)
     let sigHex = toHex(&sigBytes)
     var req = method + " " + path + " HTTP/1.1\r\n" +
               "Host: " + addr + "\r\n" +
@@ -843,12 +878,12 @@ pub fn signedHttpCallFor(
     body: &str,
     role: &str,
     nodeId: int,
-    seed: &[byte],
+    key: &hyb.HybridSigningKey,
     ms: int
 ): Result[str, str] {
     let tsMs = time.unixMillis()
     let nonce = makeNonce()
-    let req = try buildSignedHttpRequest(addr, method, path, body, role, nodeId, seed, tsMs, &nonce)
+    let req = try buildSignedHttpRequest(addr, method, path, body, role, nodeId, key, tsMs, &nonce)
     return httpCallFor(addr, &req, ms)
 }
 
@@ -858,9 +893,9 @@ pub fn signedPostJson(
     body: &str,
     role: &str,
     nodeId: int,
-    seed: &[byte]
+    key: &hyb.HybridSigningKey
 ): Result[str, str] {
-    let r = try signedHttpCallFor(addr, "POST", path, body, role, nodeId, seed, 3000)
+    let r = try signedHttpCallFor(addr, "POST", path, body, role, nodeId, key, 3000)
     return Ok(httpBody(&r))
 }
 
@@ -869,9 +904,20 @@ pub fn signedGet(
     path: &str,
     role: &str,
     nodeId: int,
-    seed: &[byte]
+    key: &hyb.HybridSigningKey
 ): Result[str, str] {
-    return signedHttpCallFor(addr, "GET", path, "", role, nodeId, seed, 2000)
+    return signedHttpCallFor(addr, "GET", path, "", role, nodeId, key, 2000)
+}
+
+pub fn sessionHttpCallFor(addr: &str, method: &str, path: &str, body: &str, sessionToken: &str, ms: int): Result[str, str] {
+    var req = method + " " + path + " HTTP/1.1\r\n" +
+              "Host: " + addr + "\r\n" +
+              "X-Lex-Session: " + sessionToken + "\r\n"
+    if method == "POST" || len(body) > 0 {
+        req += "Content-Type: application/json\r\nContent-Length: " + len(body).toStr() + "\r\n"
+    }
+    req += "Connection: close\r\n\r\n" + body
+    return httpCallFor(addr, &req, ms)
 }
 
 pub type HttpRequest = record {
@@ -883,6 +929,7 @@ pub type HttpRequest = record {
     pub authTimestamp: str
     pub authNonce: str
     pub authSignature: str
+    pub authSession: str
 }
 
 pub fn readHttpRequestEx(c: &net.Conn): Option[HttpRequest] {
@@ -906,7 +953,7 @@ pub fn readHttpRequestEx(c: &net.Conn): Option[HttpRequest] {
                 for k in 0..total { append(mut &overflow, sbuf[k]) }
             }
         } else {
-            if len(overflow) >= 16384 { break }
+            if len(overflow) >= 32768 { break }
             var chunk = array(4096, byte(0))
             let rr = c.readFor(mut &chunk, 2000)
             if rr.isErr() { return None }
@@ -929,6 +976,7 @@ pub fn readHttpRequestEx(c: &net.Conn): Option[HttpRequest] {
     var authTs = ""
     var authNonce = ""
     var authSig = ""
+    var authSession = ""
     for hl in io.splitLines(&headStr) {
         let colon = strings.indexOf(&hl, ":", 0)
         if colon <= 0 { continue }
@@ -953,6 +1001,7 @@ pub fn readHttpRequestEx(c: &net.Conn): Option[HttpRequest] {
         else if hname == "x-lex-timestamp" { authTs = hval }
         else if hname == "x-lex-nonce" { authNonce = hval }
         else if hname == "x-lex-signature" { authSig = hval }
+        else if hname == "x-lex-session" { authSession = hval }
     }
 
     var bodyStr = ""
@@ -1002,7 +1051,8 @@ pub fn readHttpRequestEx(c: &net.Conn): Option[HttpRequest] {
         authNode: authNode,
         authTimestamp: authTs,
         authNonce: authNonce,
-        authSignature: authSig
+        authSignature: authSig,
+        authSession: authSession
     })
 }
 

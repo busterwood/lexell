@@ -519,10 +519,13 @@ lxl_resume_tcb:
     mov qword ptr [rdi + CL_SIG_FPU_HVA0], 0
     mov r9, qword ptr [rdi + CL_SIG_FPU_HVA1]
     mov qword ptr [rdi + CL_SIG_FPU_HVA1], 0
-    mov rdx, qword ptr [rsi + TCB_FPU_PTR]
-    test rdx, rdx
+    mov rcx, qword ptr [rsi + TCB_FPU_PTR]
+    test rcx, rcx
     jz .Lno_sig_fpu
-    fxsave64 [rdx]
+    mov eax, 7
+    xor edx, edx
+    xsave64 [rcx]
+    mov rdx, rcx
     cld
     push rdi
     push rsi
@@ -556,30 +559,37 @@ lxl_resume_tcb:
     mov qword ptr [rdi + CL_LAST_FPU_TCB], 0
 .Lno_sig_fpu:
 
-    /* Lazy per-TCB FPU/SSE context save/restore (0 XMM registers touched) */
+    /* Lazy per-TCB FPU/SSE/AVX XSAVE context save/restore (0 XMM/YMM registers touched) */
     cmp rsi, qword ptr [rdi + CL_LAST_FPU_TCB]
     je .Lsame_fpu
 
-    mov rax, qword ptr [rdi + CL_LAST_FPU_TCB]
-    test rax, rax
+    mov r8, qword ptr [rdi + CL_LAST_FPU_TCB]
+    test r8, r8
     jz .Lload_new_fpu
-    mov rdx, qword ptr [rax + TCB_FPU_PTR]
-    test rdx, rdx
+    mov rcx, qword ptr [r8 + TCB_FPU_PTR]
+    test rcx, rcx
     jz .Lload_new_fpu
-    fxsave64 [rdx]
-    mov byte ptr [rax + TCB_FPU_USED], 1
+    mov eax, 7
+    xor edx, edx
+    xsave64 [rcx]
+    mov byte ptr [r8 + TCB_FPU_USED], 1
 
 .Lload_new_fpu:
-    mov rdx, qword ptr [rsi + TCB_FPU_PTR]
-    test rdx, rdx
+    mov rcx, qword ptr [rsi + TCB_FPU_PTR]
+    test rcx, rcx
     jz .Ldone_fpu
     cmp byte ptr [rsi + TCB_FPU_USED], 0
     je .Linit_new_fpu
-    fxrstor64 [rdx]
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [rcx]
     jmp .Ldone_fpu
 
 .Linit_new_fpu:
-    fninit
+    lea rcx, [rip + default_xsave_zero]
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [rcx]
     ldmxcsr dword ptr [rip + default_mxcsr]
 
 .Ldone_fpu:
@@ -783,14 +793,16 @@ lxl_acpi_poweroff:
 .align 16
 lxl_do_svm_vmrun:
     cli
-    mov rax, qword ptr [rdi + CL_LAST_FPU_TCB]
-    test rax, rax
+    mov r8, qword ptr [rdi + CL_LAST_FPU_TCB]
+    test r8, r8
     jz .Lsvm_fpu_clean
-    mov rdx, qword ptr [rax + TCB_FPU_PTR]
-    test rdx, rdx
+    mov rcx, qword ptr [r8 + TCB_FPU_PTR]
+    test rcx, rcx
     jz .Lsvm_clear_fpu
-    fxsave64 [rdx]
-    mov byte ptr [rax + TCB_FPU_USED], 1
+    mov eax, 7
+    xor edx, edx
+    xsave64 [rcx]
+    mov byte ptr [r8 + TCB_FPU_USED], 1
 .Lsvm_clear_fpu:
     mov qword ptr [rdi + CL_LAST_FPU_TCB], 0
 .Lsvm_fpu_clean:
@@ -868,3 +880,6 @@ lxl_do_svm_vmrun:
 .align 4
 default_mxcsr:
     .long 0x1f80
+.align 64
+default_xsave_zero:
+    .zero 576
