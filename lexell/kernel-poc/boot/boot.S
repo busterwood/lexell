@@ -8,6 +8,9 @@
 .extern isr_virtio_blk
 .extern isr_nvme_irq
 .extern isr_vfio_irq
+.extern isr_vfio_irq1
+.extern isr_vfio_irq2
+.extern isr_vfio_irq3
 .extern onUserFault
 
 /* CoreLocal & SavedRegs/Tcb offsets for Ring-3 exception isolation (must match trap.S & tcb.lxl) */
@@ -538,6 +541,18 @@ _start_bsp:
 
     mov rdi, 0x35
     lea rsi, [rip + isr_vfio_irq]
+    call set_idt_gate
+
+    mov rdi, 0x36
+    lea rsi, [rip + isr_vfio_irq1]
+    call set_idt_gate
+
+    mov rdi, 0x37
+    lea rsi, [rip + isr_vfio_irq2]
+    call set_idt_gate
+
+    mov rdi, 0x38
+    lea rsi, [rip + isr_vfio_irq3]
     call set_idt_gate
 
     /* Extract Limine responses into KernelBootInfo (+0..+159) */

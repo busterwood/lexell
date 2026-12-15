@@ -15,6 +15,11 @@ pub const SYS_LEXELL_TTY_INJECT: u64     = 478
 pub const USB_BLK_OP_NONE: u32  = 0
 pub const USB_BLK_OP_READ: u32  = 1
 pub const USB_BLK_OP_WRITE: u32 = 2
+pub const USB_BLK_OP_FLUSH: u32 = 3
+
+pub const USB_BLK_PHASE_DRAIN: byte = 0xfe
+pub const USB_BLK_MAX_PENDING: int = 4
+pub const USB_BLK_TIMEOUT_MS: u64 = 30000
 
 // Page 0 of the 17-page SHM region (shared ABI with userspace/xhci_drv.c).
 // Pages 1..16 hold a 64 KiB data window used for read/write payloads.
@@ -33,14 +38,31 @@ pub type UsbBlkShmHdr = extern value record {
     pub pad1: u32          // +52
 }
 
+pub type UsbBlkPending = value record {
+    pub used: bool
+    pub waiterTcbIdx: byte
+    pub waiterGen: u16
+    pub isWrite: bool
+    pub updateOffset: bool
+    pub isFlush: bool
+    pub pad0: byte
+    pub fd: u16
+    pub pad1: u16
+    pub userVa: u64
+    pub offset: u64
+    pub count: u64
+}
+
 pub type CoreUsbBlk = value record {
     pub attached: bool
+    pub gen: u16
     pub ownerTcbIdx: byte
     pub ownerGen: u16
     pub busy: bool
     pub waiterTcbIdx: byte
     pub waiterGen: u16
     pub isWrite: bool
+    pub isFlush: bool
     pub updateOffset: bool
     pub useRmW: bool
     pub fd: u16
@@ -56,16 +78,25 @@ pub type CoreUsbBlk = value record {
     pub chunkDelta: u32
     pub chunkUserLen: u32
     pub pad1: u32
+    pub deadlineTick: u64
+    pub pending: [4]UsbBlkPending
     pub shmPhys: [17]u64
 }
 
 pub fn (CoreUsbBlk) empty(): CoreUsbBlk {
+    let ep = UsbBlkPending{
+        used: false, waiterTcbIdx: 0, waiterGen: 0, isWrite: false,
+        updateOffset: false, isFlush: false, pad0: 0, fd: 0, pad1: 0,
+        userVa: 0, offset: 0, count: 0
+    }
     return CoreUsbBlk{
-        attached: false, ownerTcbIdx: 0, ownerGen: 0, busy: false,
-        waiterTcbIdx: 0, waiterGen: 0, isWrite: false, updateOffset: false,
-        useRmW: false, fd: 0, phase: 0, pad0: 0, userVa: 0, offset: 0,
-        count: 0, done: 0, reqSeq: 0, chunkOff: 0, chunkLen: 0, chunkDelta: 0,
-        chunkUserLen: 0, pad1: 0, shmPhys: [0; 17]
+        attached: false, gen: 0, ownerTcbIdx: 0, ownerGen: 0, busy: false,
+        waiterTcbIdx: 0xff, waiterGen: 0, isWrite: false, isFlush: false,
+        updateOffset: false, useRmW: false, fd: 0, phase: 0, pad0: 0, userVa: 0,
+        offset: 0, count: 0, done: 0, reqSeq: 0, chunkOff: 0, chunkLen: 0,
+        chunkDelta: 0, chunkUserLen: 0, pad1: 0, deadlineTick: 0,
+        pending: [ep; 4],
+        shmPhys: [0; 17]
     }
 }
 
@@ -95,17 +126,32 @@ pub fn (b: mut &CoreUsbBlk) pinShmPages(
     for p in 0..USB_BLK_SHM_PAGES {
         let va = shmVa + u64(p * 4096)
         let _d = vm.resolveDemandPage(pool, pm, cr3, va, true, false)
-        let _c = vm.resolveCowPage(pool, pm, cr3, va)
         match vm.lookupUserPte(pm, cr3, va) {
             Some(pte) {
+                if (pte & vm.PTE_HUGE) != 0 { return false }
                 if (pte & vm.PTE_MMIO) != 0 || (pte & vm.PTE_WRITABLE) == 0 { return false }
-                physArr[p] = pte & vm.PTE_ADDR_MASK
+                // The attached buffer must be a shared, non-COW mapping: a private
+                // mapping can be split into COW pages by fork, disconnecting the
+                // driver's virtual view from the pinned frames.
+                if (pte & vm.PTE_SHARED) == 0 || (pte & vm.PTE_COW) != 0 { return false }
+                let phys = pte & vm.PTE_ADDR_MASK
+                if !pool.ownsFrame(phys) { return false }
+                for q in 0..p {
+                    if physArr[q] == phys { return false }
+                }
+                physArr[p] = phys
             }
             None { return false }
         }
     }
     for p in 0..USB_BLK_SHM_PAGES {
-        pool.incRef(pm, physArr[p])
+        if !pool.tryIncRef(pm, physArr[p]) {
+            for q in 0..p {
+                pool.freeFrame(pm, physArr[q])
+                b.shmPhys[q] = 0
+            }
+            return false
+        }
         b.shmPhys[p] = physArr[p]
     }
     return true

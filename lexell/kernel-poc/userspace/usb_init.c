@@ -19,17 +19,10 @@
 #include <time.h>
 #include <unistd.h>
 
-static int read_ready_line(int fd, char *out, size_t max_len) {
-    size_t pos = 0;
-    while (pos + 1 < max_len) {
-        char ch = 0;
-        ssize_t r = read(fd, &ch, 1);
-        if (r <= 0) break;
-        out[pos++] = ch;
-        if (ch == '\n') break;
-    }
-    out[pos] = '\0';
-    return pos > 0 ? 0 : -1;
+static long mono_ms_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
 static void sleep_ms(long ms) {
@@ -37,6 +30,31 @@ static void sleep_ms(long ms) {
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (ms % 1000) * 1000000L;
     nanosleep(&ts, NULL);
+}
+
+static int read_ready_line(int fd, char *out, size_t max_len) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    size_t pos = 0;
+    long deadline = mono_ms_now() + 15000L;
+    while (pos + 1 < max_len) {
+        char ch = 0;
+        ssize_t r = read(fd, &ch, 1);
+        if (r > 0) {
+            out[pos++] = ch;
+            if (ch == '\n') break;
+            continue;
+        }
+        if (r == 0) break;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (mono_ms_now() >= deadline) break;
+            sleep_ms(5);
+            continue;
+        }
+        break;
+    }
+    out[pos] = '\0';
+    return pos > 0 ? 0 : -1;
 }
 
 static int read_first_line_file(const char *path, char *out, size_t max_len) {
@@ -69,6 +87,8 @@ int main(int argc, char **argv) {
         printf("[usb_init] FAIL: pipe errno=%d\n", errno);
         return 1;
     }
+    /* Do not leak the stop-pipe writer across exec into lexfsd/shell children. */
+    (void)fcntl(x_stop[1], F_SETFD, FD_CLOEXEC);
     pid_t xhci_pid = fork();
     if (xhci_pid < 0) {
         printf("[usb_init] FAIL: fork xhci_drv errno=%d\n", errno);
@@ -101,6 +121,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (fs_pid == 0) {
+        close(x_stop[1]);
         char *const fargv[] = { "/bin/lexfsd", "/dev/sda", NULL };
         execve("/bin/lexfsd", fargv, empty_env);
         printf("[usb_init] FAIL: execve(/bin/lexfsd) errno=%d\n", errno);
@@ -132,6 +153,7 @@ int main(int argc, char **argv) {
             printf("[usb_init] exec %s\n", exec_path);
             run_pid = fork();
             if (run_pid == 0) {
+                close(x_stop[1]);
                 char *const cargv[] = { exec_path, NULL };
                 char *const cenv[] = { "PATH=/mnt/bin:/bin", "HOME=/home", "TERM=linux", NULL };
                 execve(exec_path, cargv, cenv);
@@ -141,6 +163,7 @@ int main(int argc, char **argv) {
         } else if (access("/mnt/bin/busybox", X_OK) == 0) {
             run_pid = fork();
             if (run_pid == 0) {
+                close(x_stop[1]);
                 char *const sargv[] = { "busybox", "sh", NULL };
                 char *const senv[] = { "PATH=/mnt/bin:/bin", "HOME=/home", "TERM=linux", NULL };
                 execve("/mnt/bin/busybox", sargv, senv);
@@ -150,6 +173,7 @@ int main(int argc, char **argv) {
         } else if (access("/bin/mini_sh", X_OK) == 0) {
             run_pid = fork();
             if (run_pid == 0) {
+                close(x_stop[1]);
                 char *const sargv[] = { "/bin/mini_sh", NULL };
                 execve("/bin/mini_sh", sargv, empty_env);
                 _exit(127);
@@ -163,17 +187,33 @@ int main(int argc, char **argv) {
         child_status = 1;
     }
 
-    /* 4. Stop the daemons so the kernel exits cleanly when the session ends. */
-    close(x_stop[1]);
-    if (fs_pid > 0) {
-        kill(fs_pid, SIGTERM);
-        int st = 0;
-        (void)waitpid(fs_pid, &st, 0);
+    /* 4. Explicit shutdown ordering: stop and reap lexfsd while the block
+     * driver is still alive (so its final sync_tx(1) can flush), then close the
+     * stop-pipe writer to ask xhci_drv to release controllers, and reap it. */
+    int exit_rc = 0;
+    if (!mounted) exit_rc = 1;
+    if (run_pid > 0) {
+        if (!WIFEXITED(child_status)) exit_rc = 1;
+        else if (WEXITSTATUS(child_status) != 0) exit_rc = WEXITSTATUS(child_status);
     }
+    if (fs_pid > 0) {
+        (void)kill(fs_pid, SIGTERM);
+        int st = 0;
+        pid_t wr = waitpid(fs_pid, &st, 0);
+        if (wr != fs_pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            printf("[usb_init] FAIL: lexfsd exited abnormally st=0x%x\n", st);
+            exit_rc = 1;
+        }
+    }
+    close(x_stop[1]);
     if (xhci_pid > 0) {
         int st = 0;
-        (void)waitpid(xhci_pid, &st, 0);
+        pid_t wr = waitpid(xhci_pid, &st, 0);
+        if (wr != xhci_pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            printf("[usb_init] FAIL: xhci_drv exited abnormally st=0x%x\n", st);
+            exit_rc = 1;
+        }
     }
     printf("[usb_init] session complete\n");
-    return WIFEXITED(child_status) ? WEXITSTATUS(child_status) : 1;
+    return exit_rc;
 }

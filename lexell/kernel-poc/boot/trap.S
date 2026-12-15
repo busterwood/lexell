@@ -402,24 +402,28 @@ isr_nvme_irq:
     iretq
 
 /* =========================================================================
- * 3C. VECTOR 0x35: LEXVFIO RING-3 MSI-X FORWARDING (LXL_CQE_IRQ)
+ * 3C. VECTORS 0x35..0x38: LEXVFIO RING-3 MSI-X FORWARDING (LXL_CQE_IRQ)
+ * Each VFIO device slot gets a distinct LAPIC vector so kernel IRQ accounting
+ * and LXL_CQE_IRQ routing identify the exact controller/device.
  * ========================================================================= */
-.global isr_vfio_irq
+.macro VFIO_ISR_STUB vec, sym
+.global \sym
 .align 16
-isr_vfio_irq:
+\sym:
     test byte ptr [rsp + 8], 3
-    jnz .Lvfio_from_user
+    jnz .Lvfio_user\@
 
-    /* Fired during Ring 0 `sti; hlt; cli` idle wait: record pending flag, ACK EOI, return to scheduleNext */
+    /* Fired during Ring 0 `sti; hlt; cli` idle wait: record pending mask bit, ACK EOI, return to scheduleNext */
     push rax; push rcx; push rdx
     RDTSC_STORE
     inc qword ptr gs:[CL_VFIO_IRQS]
-    mov byte ptr gs:[CL_VFIO_IRQ_PENDING], 1
+    mov al, (1 << (\vec - 0x35))
+    or byte ptr gs:[CL_VFIO_IRQ_PENDING], al
     EOI_X2APIC
     pop rdx; pop rcx; pop rax
     iretq
 
-.Lvfio_from_user:
+.Lvfio_user\@:
     swapgs
     inc qword ptr gs:[CL_VFIO_IRQS]
     push r15
@@ -456,11 +460,17 @@ isr_vfio_irq:
     rdgsbase rdi
     mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
-    mov ecx, 0x35
+    mov ecx, \vec
     xor r8d, r8d
     xor r9d, r9d
     and rsp, -16
     call onUserFault
+.endm
+
+VFIO_ISR_STUB 0x35, isr_vfio_irq
+VFIO_ISR_STUB 0x36, isr_vfio_irq1
+VFIO_ISR_STUB 0x37, isr_vfio_irq2
+VFIO_ISR_STUB 0x38, isr_vfio_irq3
 
 /* =========================================================================
  * 4. RESUME TCB: lxl_resume_tcb(rdi = &CoreLocal, rsi = &Tcb): never

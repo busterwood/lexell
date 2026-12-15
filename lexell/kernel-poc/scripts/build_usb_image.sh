@@ -24,6 +24,7 @@ set -euo pipefail
 #   PART2_FSTYPE=ext4       ext4 or ext2
 #   KERNEL_ELF=...          reuse a built kernel.elf
 #   BUSYBOX_BIN=...         BusyBox binary for the rootfs /bin/busybox
+#   LIMINE_EFI=...          Limine BOOTX64.EFI path (auto-detected if unset)
 
 OUT_IMG="${1:-lexell-usb.img}"
 DISK_MB="${DISK_MB:-128}"
@@ -38,10 +39,19 @@ LEXELLC="${LEXELLC:-${REPO_ROOT}/lexell/compiler/out/lxlc}"
 AS="${AS:-as}"
 LD="${LD:-ld}"
 MUSL_GCC="${MUSL_GCC:-musl-gcc}"
-LIMINE_EFI="${LIMINE_EFI:-/usr/share/limine/BOOTX64.EFI}"
-
-if [ ! -f "${LIMINE_EFI}" ]; then
-    echo "ERROR: Missing Limine UEFI bootloader at ${LIMINE_EFI}" >&2
+LIMINE_EFI="${LIMINE_EFI:-}"
+if [ -z "${LIMINE_EFI}" ]; then
+    for cand in \
+        /usr/share/limine/BOOTX64.EFI \
+        /usr/share/limine/BOOTX64.EFI.efi \
+        /usr/lib/limine/BOOTX64.EFI \
+        /usr/local/share/limine/BOOTX64.EFI \
+        "${REPO_ROOT}/../limine/BOOTX64.EFI"; do
+        if [ -f "${cand}" ]; then LIMINE_EFI="${cand}"; break; fi
+    done
+fi
+if [ -z "${LIMINE_EFI}" ] || [ ! -f "${LIMINE_EFI}" ]; then
+    echo "ERROR: Missing Limine UEFI bootloader (set LIMINE_EFI=/path/to/BOOTX64.EFI)" >&2
     exit 1
 fi
 ESP_SECTORS=69632
@@ -84,7 +94,10 @@ cp "${WORK_DIR}/u_wc" "${INITRD_ROOT}/bin/wc"
 chmod 0755 "${ESP_ROOT}/boot/usb_init.elf" "${INITRD_ROOT}/bin/"*
 printf 'Welcome to LexellKernel USB\n' > "${INITRD_ROOT}/etc/motd"
 
-if [ -z "${BUSYBOX_BIN:-}" ]; then
+BUSYBOX_BIN="${BUSYBOX_BIN:-}"
+if [ "${USB_FORCE_MINI_SH:-0}" = "1" ]; then
+    BUSYBOX_BIN=""
+elif [ -z "${BUSYBOX_BIN}" ]; then
     if command -v busybox >/dev/null 2>&1; then
         BUSYBOX_BIN=$(command -v busybox)
     elif [ -x "${REPO_ROOT}/../ref/busybox-dl/busybox/busybox" ]; then
@@ -92,7 +105,63 @@ if [ -z "${BUSYBOX_BIN:-}" ]; then
     fi
 fi
 
+HAVE_BUSYBOX=0
 if [ -n "${BUSYBOX_BIN}" ] && [ -f "${BUSYBOX_BIN}" ]; then
+    if python3 - "${BUSYBOX_BIN}" "${INITRD_ROOT}" "${PART2_ROOT}" <<'PY2'
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+bb = Path(sys.argv[1])
+initrd = Path(sys.argv[2])
+rootfs = Path(sys.argv[3])
+res = subprocess.run(["ldd", str(bb)], capture_output=True, text=True, check=False)
+combined = (res.stdout or "") + (res.stderr or "")
+if res.returncode != 0 and "not a dynamic executable" not in combined and "statically linked" not in combined:
+    print(f"ldd failed for {bb}: {combined.strip()}", file=sys.stderr)
+    sys.exit(1)
+libs = []
+for line in res.stdout.splitlines():
+    line = line.strip()
+    if not line or "linux-vdso" in line:
+        continue
+    if "not found" in line:
+        print(f"unresolved BusyBox dependency: {line}", file=sys.stderr)
+        sys.exit(1)
+    if " => " in line:
+        _, rhs = line.split(" => ", 1)
+        path_str = rhs.split(" (", 1)[0].strip()
+    elif line.startswith("/"):
+        path_str = line.split(" (", 1)[0].strip()
+    else:
+        continue
+    if not path_str.startswith("/"):
+        print(f"cannot resolve BusyBox dependency: {line}", file=sys.stderr)
+        sys.exit(1)
+    src = Path(path_str).resolve()
+    if not src.is_file():
+        print(f"missing BusyBox dependency file: {path_str}", file=sys.stderr)
+        sys.exit(1)
+    libs.append((path_str, src))
+for path_str, src in libs:
+    if path_str.endswith("ld-linux-x86-64.so.2"):
+        dests = [initrd / "lib64" / "ld-linux-x86-64.so.2", rootfs / "lib64" / "ld-linux-x86-64.so.2"]
+    else:
+        rel = path_str.lstrip("/")
+        dests = [initrd / rel, rootfs / rel]
+    for dst in dests:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+PY2
+    then
+        HAVE_BUSYBOX=1
+    else
+        echo "[usb] WARN: BusyBox at ${BUSYBOX_BIN} is unusable (dependency validation failed); falling back to /bin/mini_sh" >&2
+    fi
+fi
+
+if [ "${HAVE_BUSYBOX}" -eq 1 ]; then
     cp "${BUSYBOX_BIN}" "${PART2_ROOT}/bin/busybox"
     chmod 0755 "${PART2_ROOT}/bin/busybox"
     for app in sh ash ls cat echo printf cp mv rm mkdir rmdir ln touch chmod chown \
@@ -106,41 +175,6 @@ if [ -n "${BUSYBOX_BIN}" ] && [ -f "${BUSYBOX_BIN}" ]; then
                lsblk lsmod lspci lsscsi lsusb blkid fdisk sfdisk; do
         ln -sf busybox "${PART2_ROOT}/bin/${app}"
     done
-    python3 - "${BUSYBOX_BIN}" "${INITRD_ROOT}" "${PART2_ROOT}" <<'PY2'
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-
-bb = Path(sys.argv[1])
-initrd = Path(sys.argv[2])
-rootfs = Path(sys.argv[3])
-res = subprocess.run(["ldd", str(bb)], capture_output=True, text=True, check=False)
-for line in res.stdout.splitlines():
-    line = line.strip()
-    if not line or "linux-vdso" in line:
-        continue
-    if " => " in line:
-        _, rhs = line.split(" => ", 1)
-        path_str = rhs.split(" (", 1)[0].strip()
-    elif line.startswith("/"):
-        path_str = line.split(" (", 1)[0].strip()
-    else:
-        continue
-    if not path_str.startswith("/"):
-        continue
-    src = Path(path_str).resolve()
-    if not src.is_file():
-        continue
-    if path_str.endswith("ld-linux-x86-64.so.2"):
-        dests = [initrd / "lib64" / "ld-linux-x86-64.so.2", rootfs / "lib64" / "ld-linux-x86-64.so.2"]
-    else:
-        rel = path_str.lstrip("/")
-        dests = [initrd / rel, rootfs / rel]
-    for dst in dests:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-PY2
     echo "[usb] BusyBox rootfs: ${BUSYBOX_BIN}"
 else
     echo "[usb] WARN: no BusyBox found; falling back to /bin/mini_sh" >&2
@@ -162,6 +196,20 @@ if [ -n "${USB_INIT_EXEC:-}" ]; then
 fi
 printf 'lexell-usb\n' > "${PART2_ROOT}/etc/hostname"
 printf 'Welcome to LexellKernel USB (persistent ext4 root on USB)\n' > "${PART2_ROOT}/home/welcome.txt"
+
+# Stable boot identity: the root partition's unique GPT GUID. The initrd
+# carries its on-disk byte representation so xhci_drv selects only the USB disk
+# that belongs to this booted image, never an unrelated attached disk.
+ROOT_PART_GUID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+ROOT_PART_GUID_RAW=$(python3 - "${ROOT_PART_GUID}" <<'PYGUID'
+import sys, uuid
+u = uuid.UUID(sys.argv[1])
+b = u.bytes
+raw = b[0:4][::-1] + b[4:6][::-1] + b[6:8][::-1] + b[8:16]
+print(raw.hex())
+PYGUID
+)
+printf '%s\n' "${ROOT_PART_GUID_RAW}" > "${INITRD_ROOT}/etc/usb_root_id"
 
 python3 - "${INITRD_ROOT}" "${ESP_ROOT}/boot/initrd.tar" <<'PY'
 import io
@@ -217,7 +265,7 @@ truncate -s "${DISK_MB}M" "${OUT_IMG}"
 sfdisk -q "${OUT_IMG}" <<EOF
 label: gpt
 start=2048, size=${ESP_SECTORS}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
-start=${PART2_START}, size=${PART2_SECTORS}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="LexellRoot"
+start=${PART2_START}, size=${PART2_SECTORS}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="LexellRoot", uuid=${ROOT_PART_GUID}
 EOF
 dd if="${WORK_DIR}/esp.img" of="${OUT_IMG}" bs=512 seek=2048 conv=notrunc status=none
 dd if="${WORK_DIR}/part2.img" of="${OUT_IMG}" bs=512 seek=${PART2_START} conv=notrunc status=none

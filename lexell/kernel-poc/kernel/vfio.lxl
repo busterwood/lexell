@@ -17,6 +17,7 @@ pub const VFIO_DMA_PAGES: int     = 16
 pub const VFIO_MAX_BAR_MAP: u64   = 262144
 pub const MAX_VFIO_DEVS: int      = 4
 pub const VFIO_MSIX_VECTOR: byte  = 0x35
+pub const VFIO_MSIX_VECTOR_MAX: byte = 0x38
 
 const PCI_CAP_ID_PCIE: byte = 0x10
 const PCI_CAP_ID_MSIX: byte = 0x11
@@ -424,13 +425,39 @@ pub fn (vf: mut &CoreVfio) claimDevice(
             break
         }
     }
+    var barMapped = false
     if ok {
         match vm.mapDeviceBarToUser(pool, pm, userCr3, bar0UserVa, bar0Phys, mapBarSize, false) {
-            Ok(_)  {}
+            Ok(_)  { barMapped = true }
             Err(_) { ok = false }
         }
     }
+
+    let domainId = u16(2 + slotIdx)
+    let dmaEnd = dmaIova + u64(VFIO_DMA_PAGES) * pmm.PAGE_SIZE
+    let devSid = (u16(bus) << 8) | (u16(dev) << 3) | u16(func)
+    if ok {
+        for r in 0..int(ac.rmrrCount) {
+            if ac.rmrrSeg[r] != 0 { continue }
+            let sc = ac.rmrrScope[r]
+            let matches = (sc == 0) || (sc == 1 && ac.rmrrBdfStart[r] == devSid) ||
+                          (sc == 2 && devSid >= ac.rmrrBdfStart[r] && devSid <= ac.rmrrBdfEnd[r])
+            if matches && (ac.rmrrLimit[r] < dmaIova || ac.rmrrBase[r] >= dmaEnd) {
+                let _ = iom.mapIdentityRange(pool, pm, slptRootPhys, ac.rmrrBase[r], ac.rmrrLimit[r])
+            }
+        }
+        if iom.attachDeviceSlpt(pool, pm, bus, dev, func, domainId, slptRootPhys) == false {
+            ok = false
+        }
+    }
     if !ok {
+        if barMapped {
+            var boff: u64 = 0
+            while boff < mapBarSize {
+                let _ = vm.unmapUserPage(pool, pm, userCr3, bar0UserVa + boff)
+                boff += pmm.PAGE_SIZE
+            }
+        }
         for p in 0..VFIO_DMA_PAGES {
             if p < mappedDma {
                 let _ = vm.unmapUserPage(pool, pm, userCr3, dmaUserVa + u64(p) * pmm.PAGE_SIZE)
@@ -443,25 +470,14 @@ pub fn (vf: mut &CoreVfio) claimDevice(
         if arch.readCr3() == userCr3 {
             arch.writeCr3(userCr3)
         }
-        return -12
+        return -19 // -ENODEV: translation domain not installed
     }
 
+    // Enable memory space + PCI bus mastering only after the IOMMU domain is
+    // installed and validated.
     let cmd = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, (cmd | 0x0006) | 0x0400)
 
-    let domainId = u16(2 + slotIdx)
-    let dmaEnd = dmaIova + u64(VFIO_DMA_PAGES) * pmm.PAGE_SIZE
-    let devSid = (u16(bus) << 8) | (u16(dev) << 3) | u16(func)
-    for r in 0..int(ac.rmrrCount) {
-        if ac.rmrrSeg[r] != 0 { continue }
-        let sc = ac.rmrrScope[r]
-        let matches = (sc == 0) || (sc == 1 && ac.rmrrBdfStart[r] == devSid) ||
-                      (sc == 2 && devSid >= ac.rmrrBdfStart[r] && devSid <= ac.rmrrBdfEnd[r])
-        if matches && (ac.rmrrLimit[r] < dmaIova || ac.rmrrBase[r] >= dmaEnd) {
-            let _ = iom.mapIdentityRange(pool, pm, slptRootPhys, ac.rmrrBase[r], ac.rmrrLimit[r])
-        }
-    }
-    iom.attachDeviceSlpt(pool, pm, bus, dev, func, domainId, slptRootPhys)
     if arch.readCr3() == userCr3 {
         arch.writeCr3(userCr3)
     }
@@ -589,7 +605,8 @@ pub fn (vf: mut &CoreVfio) bindIrq(
     }
 
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), msixCtrl | 0xc000_0000)
-    arch.programMsixVector(hhdmBase, msixTablePhys, u16(msixEntryIdx), targetApicId, VFIO_MSIX_VECTOR)
+    let slotVec = byte(int(VFIO_MSIX_VECTOR) + s)
+    arch.programMsixVector(hhdmBase, msixTablePhys, u16(msixEntryIdx), targetApicId, slotVec)
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), (msixCtrl | 0x8000_0000) & ~u32(0x4000_0000))
 
     vf.devs[s].msixTablePhys = msixTablePhys
@@ -822,10 +839,18 @@ fn appendHexVar(buf: mut &[byte], pos: int, v: u64): int {
     return p
 }
 
-pub fn (vf: &CoreVfio) formatProcPci(ac: mut &acpi.AcpiInfo, hhdmBase: u64, out: mut &[byte]): int {
+// Stream /proc/pci formatting starting at byte `startOff`: bytes that fall in
+// [startOff, startOff + len(out)) are written to `out`, and the total listing
+// length is returned so reads can paginate through arbitrarily large PCI trees.
+pub fn (vf: &CoreVfio) formatProcPciRange(
+    ac: mut &acpi.AcpiInfo,
+    hhdmBase: u64,
+    out: mut &[byte],
+    startOff: u64
+): u64 {
     var busMask: [32]byte = [0; 32]
     acpi.discoverActivePciBuses(ac, hhdmBase, mut &busMask)
-    var p = 0
+    var total: u64 = 0
     for bus in 0..256 {
         if (busMask[bus >> 3] & (byte(1) << (bus & 7))) == 0 {
             continue
@@ -860,30 +885,48 @@ pub fn (vf: &CoreVfio) formatProcPci(ac: mut &acpi.AcpiInfo, hhdmBase: u64, out:
                     "free"
                 }
 
-                p = appendStr(out, p, "bdf=")
-                p = appendHexFixed(out, p, u64(bus), 2)
-                p = appendStr(out, p, ":")
-                p = appendHexFixed(out, p, u64(slot), 2)
-                p = appendStr(out, p, ".")
-                p = appendHexFixed(out, p, u64(func), 1)
-                p = appendStr(out, p, " vendor=0x")
-                p = appendHexFixed(out, p, u64(id & 0xffff), 4)
-                p = appendStr(out, p, " device=0x")
-                p = appendHexFixed(out, p, u64((id >> 16) & 0xffff), 4)
-                p = appendStr(out, p, " class=0x")
-                p = appendHexFixed(out, p, u64(classRev >> 8), 6)
-                p = appendStr(out, p, " bar0=")
-                p = appendHexVar(out, p, bar0)
-                p = appendStr(out, p, if msixOff != 0 { " msix=1" } else { " msix=0" })
-                p = appendStr(out, p, if hasFlr { " flr=1" } else { " flr=0" })
-                p = appendStr(out, p, " owner=")
-                p = appendStr(out, p, ownerStr)
-                if p < len(out) {
-                    out[p] = byte('\n')
-                    p += 1
+                var line: [256]byte = [0; 256]
+                var lp = 0
+                lp = appendStr(mut &line, lp, "bdf=")
+                lp = appendHexFixed(mut &line, lp, u64(bus), 2)
+                lp = appendStr(mut &line, lp, ":")
+                lp = appendHexFixed(mut &line, lp, u64(slot), 2)
+                lp = appendStr(mut &line, lp, ".")
+                lp = appendHexFixed(mut &line, lp, u64(func), 1)
+                lp = appendStr(mut &line, lp, " vendor=0x")
+                lp = appendHexFixed(mut &line, lp, u64(id & 0xffff), 4)
+                lp = appendStr(mut &line, lp, " device=0x")
+                lp = appendHexFixed(mut &line, lp, u64((id >> 16) & 0xffff), 4)
+                lp = appendStr(mut &line, lp, " class=0x")
+                lp = appendHexFixed(mut &line, lp, u64(classRev >> 8), 6)
+                lp = appendStr(mut &line, lp, " bar0=")
+                lp = appendHexVar(mut &line, lp, bar0)
+                lp = appendStr(mut &line, lp, if msixOff != 0 { " msix=1" } else { " msix=0" })
+                lp = appendStr(mut &line, lp, if hasFlr { " flr=1" } else { " flr=0" })
+                lp = appendStr(mut &line, lp, " owner=")
+                lp = appendStr(mut &line, lp, ownerStr)
+                if lp < len(line) {
+                    line[lp] = byte('\n')
+                    lp += 1
                 }
+
+                let segStart = total
+                let segEnd = total + u64(lp)
+                if segEnd > startOff && segStart < startOff + u64(len(out)) {
+                    let from = if startOff > segStart { int(startOff - segStart) } else { 0 }
+                    let outOff = if segStart > startOff { int(segStart - startOff) } else { 0 }
+                    if outOff < len(out) && from < lp {
+                        let availOut = len(out) - outOff
+                        let availLine = lp - from
+                        let n = if availOut < availLine { availOut } else { availLine }
+                        for i in 0..n {
+                            out[outOff + i] = line[from + i]
+                        }
+                    }
+                }
+                total = segEnd
             }
         }
     }
-    return p
+    return total
 }

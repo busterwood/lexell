@@ -1613,7 +1613,7 @@ pub fn bspMain(
         let shmBase: u64 = 0x0000_0040_0000
         for p in 0..lexfs.LEXFS_SHM_PAGES {
             let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
-            match vm.mapUserPage(mut &fsPool, pm, cr3Phys, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+            match vm.mapUserPage(mut &fsPool, pm, cr3Phys, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
                 Ok(_) {}
                 Err(_) { return 1702 }
             }
@@ -1642,6 +1642,70 @@ pub fn bspMain(
         if ring.getU64LE(&st, 8) != 11 || ring.getU32LE(&st, 24) != 0x81a4 || ring.getU64LE(&st, 48) != 4096 { return 1709 }
         core0.lexfs.unpinShmPages(mut &fsPool, pm)
         vm.freeUserAddressSpace(mut &fsPool, pm, cr3Phys)
+
+        // SHM pinning contract regressions: reject non-shared (COW-splittable),
+        // huge-page, and physical-alias mappings without leaking frames.
+        let cr3Bad = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1711 } }
+        for p in 0..lexfs.LEXFS_SHM_PAGES {
+            let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1712 } }
+            match vm.mapUserPage(mut &fsPool, pm, cr3Bad, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+                Ok(_) {}
+                Err(_) { return 1713 }
+            }
+        }
+        if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Bad, shmBase) { return 1714 }
+        let _f1 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Bad)
+
+        let cr3Huge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1715 } }
+        let hugePhys = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1716 } }
+        match vm.mapUserHugePage2M(mut &fsPool, pm, cr3Huge, shmBase, hugePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+            Ok(_) {}
+            Err(_) { return 1717 }
+        }
+        if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Huge, shmBase) { return 1718 }
+        let _f2 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Huge)
+
+        let cr3Alias = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1719 } }
+        var firstPhys: u64 = 0
+        for p in 0..lexfs.LEXFS_SHM_PAGES {
+            var pagePhys: u64 = 0
+            if p == 0 {
+                pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1720 } }
+                firstPhys = pagePhys
+            } else if p == 16 {
+                if firstPhys == 0 { return 1721 }
+                pagePhys = firstPhys
+                fsPool.incRef(pm, pagePhys)
+            } else {
+                pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1722 } }
+            }
+            match vm.mapUserPage(mut &fsPool, pm, cr3Alias, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+                Ok(_) {}
+                Err(_) { return 1723 }
+            }
+        }
+        if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Alias, shmBase) { return 1724 }
+        let _f3 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Alias)
+
+        // TTY input capacity policy: printable input is bounded at 255 bytes,
+        // while editing (backspace) still works when the ring is full.
+        core0.hasSerial = false
+        core0.fb.ready = false
+        core0.interactiveMode = false
+        core0.ttyRxHead = 0
+        core0.ttyRxTail = 0
+        core0.ttyLineCount = 0
+        for i in 0..300 {
+            sched.injectTtyByte(core0, pm, byte('a'))
+        }
+        if (core0.ttyRxTail -% core0.ttyRxHead) != 255 { return 1725 }
+        sched.injectTtyByte(core0, pm, byte(0x7f))
+        if (core0.ttyRxTail -% core0.ttyRxHead) != 254 { return 1726 }
+        core0.ttyRxHead = 0
+        core0.ttyRxTail = 0
+        core0.ttyLineCount = 0
+        core0.hasSerial = true
+
         if fsPool.livePages() != liveBefore { return 1710 }
         return 0
     }

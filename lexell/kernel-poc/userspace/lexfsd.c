@@ -221,6 +221,7 @@ struct blk_batch_req {
 struct lexfs_state {
     int      dev_fd;
     int      use_blk_batch;
+    int      dev_stale;
     uint64_t part_offset;
     uint64_t dev_bytes;
 
@@ -289,11 +290,13 @@ static uint32_t g_cache_mb_cfg = DEFAULT_CACHE_MB;
 static struct lexfs_state G;
 
 static int raw_pread(uint64_t byte_off, void *buf, size_t len) {
+    if (G.dev_stale) return -EIO;
     size_t done = 0;
     while (done < len) {
         ssize_t r = pread(G.dev_fd, (uint8_t *)buf + done, len - done, (off_t)(byte_off + done));
         if (r <= 0) {
             if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && errno == ESTALE) G.dev_stale = 1;
             return -EIO;
         }
         done += (size_t)r;
@@ -302,11 +305,13 @@ static int raw_pread(uint64_t byte_off, void *buf, size_t len) {
 }
 
 static int raw_pwrite(uint64_t byte_off, const void *buf, size_t len) {
+    if (G.dev_stale) return -EIO;
     size_t done = 0;
     while (done < len) {
         ssize_t w = pwrite(G.dev_fd, (const uint8_t *)buf + done, len - done, (off_t)(byte_off + done));
         if (w <= 0) {
             if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && errno == ESTALE) G.dev_stale = 1;
             return -EIO;
         }
         done += (size_t)w;
@@ -336,6 +341,7 @@ static int blk_batch_submit(struct blk_batch_req *reqs, int count) {
             if (r < 0 && errno == ENOSYS) {
                 G.use_blk_batch = 0;
             } else {
+                if (r < 0 && errno == ESTALE) G.dev_stale = 1;
                 return -EIO;
             }
         }
@@ -1695,7 +1701,11 @@ static int sync_tx(int do_checkpoint) {
         int rc = flush_data_blocks();
         if (rc != 0) return rc;
     }
-    if (fsync(G.dev_fd) != 0) return -errno;
+    if (G.dev_stale) return -EIO;
+    if (fsync(G.dev_fd) != 0) {
+        if (errno == ESTALE) G.dev_stale = 1;
+        return -EIO;
+    }
     return 0;
 }
 
@@ -2845,7 +2855,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
-    uint8_t *shm = mmap(NULL, LEXFS_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *shm = mmap(NULL, LEXFS_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shm == MAP_FAILED) return 1;
     memset(shm, 0, LEXFS_SHM_SIZE);
 
@@ -2860,7 +2870,7 @@ int main(int argc, char **argv) {
     uint8_t *data_buf = shm + 4096;
 
     long rc = syscall(SYS_LEXELL_FS_POLL, handle, 0L);
-    while (!g_stop && rc > 0) {
+    while (!g_stop && rc > 0 && !G.dev_stale) {
         if (hdr->op == OP_SHUTDOWN) {
             handle_request(hdr, data_buf);
             break;
@@ -2869,7 +2879,18 @@ int main(int argc, char **argv) {
         rc = syscall(SYS_LEXELL_FS_POLL, handle, 1L);
     }
 
-    sync_tx(1);
+    if (G.dev_stale) {
+        printf("[lexfsd] FAIL: backing block device detached or replaced (stale); unmounting\n");
+        fflush(stdout);
+        close(G.dev_fd);
+        return 2;
+    }
+    int sync_rc = sync_tx(1);
     close(G.dev_fd);
+    if (G.dev_stale || sync_rc != 0) {
+        printf("[lexfsd] FAIL: final sync failed rc=%d stale=%d\n", sync_rc, G.dev_stale);
+        fflush(stdout);
+        return 1;
+    }
     return 0;
 }

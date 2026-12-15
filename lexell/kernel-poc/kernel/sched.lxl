@@ -485,27 +485,77 @@ fn usbBlkStatusToU64(st: i32): u64 {
     return u64(st)
 }
 
-fn usbBlkWakeWaiter(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, raxVal: u64) {
+// A parked USB block client is only safe to touch when the TCB still has the
+// expected generation, is still Waiting, and still carries WaitUsbBlk.
+fn usbBlkTaskWaiting(core: &tcb.CoreLocal, wIdx: int, wGen: u16): bool {
+    let idx = wIdx & tcb.TCB_MASK
+    if core.tcbsRo()[idx].generation != wGen { return false }
+    match core.tcbsRo()[idx].state {
+        tcb.TaskState.Waiting {}
+        else { return false }
+    }
+    match core.tcbsRo()[idx].cont {
+        tcb.SyscallCont.WaitUsbBlk {}
+        else { return false }
+    }
+    return true
+}
+
+fn usbBlkWaiterValid(core: &tcb.CoreLocal): bool {
+    if core.usbBlk.waiterTcbIdx == 0xff { return false }
+    return usbBlkTaskWaiting(core, int(core.usbBlk.waiterTcbIdx), core.usbBlk.waiterGen)
+}
+
+fn usbBlkAbandon(core: mut &tcb.CoreLocal) {
+    core.usbBlk.busy = false
+    core.usbBlk.phase = 0
+    core.usbBlk.useRmW = false
+    core.usbBlk.isFlush = false
+    core.usbBlk.deadlineTick = 0
+    core.usbBlk.waiterTcbIdx = 0xff
+    core.usbBlk.waiterGen = 0
+}
+
+// Wake the current request's parked client (after validating its TCB
+// generation/state/continuation) and release the single-request slot. Returns
+// true when a client was actually woken.
+fn usbBlkWakeStored(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, raxVal: u64): bool {
     let wIdx = int(core.usbBlk.waiterTcbIdx) & tcb.TCB_MASK
-    let wGen = core.usbBlk.waiterGen
     let upd  = core.usbBlk.updateOffset
     let fd   = int(core.usbBlk.fd)
     let done = core.usbBlk.done
     let off  = core.usbBlk.offset
-    if core.tcbsRo()[wIdx].generation == wGen {
+    var woke = false
+    if usbBlkWaiterValid(core) {
         if upd && done > 0 {
-            fdops.setFdOffset(core, pm, wIdx, fd, u32(off + done))
+            let fe = core.getFd(pm, wIdx, fd)
+            if fe.kind == tcb.FD_USB_BLK && fe.targetIdx == core.usbBlk.gen {
+                fdops.setFdOffset(core, pm, wIdx, fd, u32(off + done))
+            }
         }
         core.tcbs()[wIdx].cont     = tcb.SyscallCont.None
         core.tcbs()[wIdx].regs.rax = raxVal
         core.enqueueReady(byte(wIdx))
+        woke = true
     }
-    core.usbBlk.busy = false
-    core.usbBlk.phase = 0
-    core.usbBlk.useRmW = false
+    usbBlkAbandon(core)
+    return woke
 }
 
-fn usbBlkIssueNext(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+fn usbBlkIssueFlush(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    if core.usbBlk.shmPhys[0] == 0 { return false }
+    let hdr = pm.sliceMut[usbblk.UsbBlkShmHdr](core.usbBlk.shmPhys[0], 1)
+    hdr[0].op = usbblk.USB_BLK_OP_FLUSH
+    hdr[0].offset = 0
+    hdr[0].length = 0
+    hdr[0].status = 0
+    let seq = core.usbBlk.reqSeq +% 1
+    core.usbBlk.reqSeq = seq
+    arch.storeReleaseU32(mut &hdr[0].reqSeq, seq)
+    return true
+}
+
+fn usbBlkIssueNext(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64): bool {
     let ss = u64(core.usbBlk.sectorSize(pm))
     let rem = core.usbBlk.count - core.usbBlk.done
     let curOff = core.usbBlk.offset + core.usbBlk.done
@@ -518,6 +568,7 @@ fn usbBlkIssueNext(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
     core.usbBlk.chunkLen = u32(alignedLen)
     core.usbBlk.chunkDelta = delta
     core.usbBlk.chunkUserLen = u32(userLen)
+    if core.usbBlk.shmPhys[0] == 0 { return false }
     let hdr = pm.sliceMut[usbblk.UsbBlkShmHdr](core.usbBlk.shmPhys[0], 1)
     hdr[0].offset = alignedOff
     hdr[0].length = u32(alignedLen)
@@ -526,8 +577,6 @@ fn usbBlkIssueNext(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
     if isWrite {
         let fullAligned = delta == 0 && (userLen % ss) == 0
         if fullAligned {
-            let wIdx = int(core.usbBlk.waiterTcbIdx) & tcb.TCB_MASK
-            let cr3 = core.tcbsRo()[wIdx].regs.cr3
             if !core.usbBlk.copyUserToShm(pm, cr3, 0, core.usbBlk.userVa + core.usbBlk.done, int(userLen)) {
                 return false
             }
@@ -550,32 +599,106 @@ fn usbBlkIssueNext(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
     return true
 }
 
+// Begin the next queued USB block request, if any. Queued tasks remain parked
+// with WaitUsbBlk; stale generations/continuations are dropped safely.
+pub fn usbBlkTryStartNext(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    if core.usbBlk.busy || !core.usbBlk.attached { return false }
+    for s in 0..usbblk.USB_BLK_MAX_PENDING {
+        if !core.usbBlk.pending[s].used { continue }
+        let p = core.usbBlk.pending[s]
+        core.usbBlk.pending[s].used = false
+        if usbBlkTaskWaiting(core, int(p.waiterTcbIdx), p.waiterGen) == false { continue }
+        core.usbBlk.busy = true
+        core.usbBlk.waiterTcbIdx = p.waiterTcbIdx
+        core.usbBlk.waiterGen = p.waiterGen
+        core.usbBlk.isWrite = p.isWrite
+        core.usbBlk.isFlush = p.isFlush
+        core.usbBlk.updateOffset = p.updateOffset
+        core.usbBlk.useRmW = false
+        core.usbBlk.fd = p.fd
+        core.usbBlk.userVa = p.userVa
+        core.usbBlk.offset = p.offset
+        core.usbBlk.count = p.count
+        core.usbBlk.done = 0
+        core.usbBlk.phase = 0
+        core.usbBlk.deadlineTick = core.ticks + usbblk.USB_BLK_TIMEOUT_MS
+        if p.isFlush {
+            if usbBlkIssueFlush(core, pm) { return true }
+        } else {
+            let cr3 = core.tcbsRo()[int(p.waiterTcbIdx) & tcb.TCB_MASK].regs.cr3
+            if usbBlkIssueNext(core, pm, cr3) { return true }
+        }
+        let _w = usbBlkWakeStored(core, pm, ~u64(13)) // -EFAULT
+    }
+    return false
+}
+
+fn usbBlkComplete(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, raxVal: u64) {
+    let _w = usbBlkWakeStored(core, pm, raxVal)
+    let _n = usbBlkTryStartNext(core, pm)
+}
+
+// Called from the scheduler tick path: a server that never responds must not
+// wedge its client forever. The transfer slot stays draining until the stale
+// response arrives (or the server detaches) so a later request cannot race the
+// server's DMA into the shared window.
+pub fn usbBlkCheckTimeout(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, nowMs: u64) {
+    if !core.usbBlk.attached || !core.usbBlk.busy { return }
+    if core.usbBlk.phase == usbblk.USB_BLK_PHASE_DRAIN || core.usbBlk.deadlineTick == 0 { return }
+    if nowMs < core.usbBlk.deadlineTick { return }
+    let wIdx = int(core.usbBlk.waiterTcbIdx) & tcb.TCB_MASK
+    if usbBlkWaiterValid(core) {
+        core.tcbs()[wIdx].cont     = tcb.SyscallCont.None
+        core.tcbs()[wIdx].regs.rax = ~u64(109) // -ETIMEDOUT (-110)
+        core.enqueueReady(byte(wIdx))
+    }
+    core.usbBlk.phase = usbblk.USB_BLK_PHASE_DRAIN
+    core.usbBlk.deadlineTick = 0
+    core.usbBlk.waiterTcbIdx = 0xff
+    core.usbBlk.waiterGen = 0
+}
+
 pub fn pollUsbBlk(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper
 ) {
-    if !core.usbBlk.attached || !core.usbBlk.busy { return }
+    if !core.usbBlk.attached || !core.usbBlk.busy || core.usbBlk.shmPhys[0] == 0 { return }
     let hdr = pm.sliceMut[usbblk.UsbBlkShmHdr](core.usbBlk.shmPhys[0], 1)
     let resp = arch.loadAcquireU32(&hdr[0].respSeq)
     if resp != core.usbBlk.reqSeq { return }
+
+    // The server completed this request. If the client is gone or the request
+    // was cancelled/timed out, never touch its address space; just drain the
+    // slot and advance the queue.
+    if core.usbBlk.phase == usbblk.USB_BLK_PHASE_DRAIN || usbBlkWaiterValid(core) == false {
+        usbBlkAbandon(core)
+        let _n = usbBlkTryStartNext(core, pm)
+        return
+    }
+
+    let wIdx = int(core.usbBlk.waiterTcbIdx) & tcb.TCB_MASK
+    let cr3 = core.tcbsRo()[wIdx].regs.cr3
     let st = int(hdr[0].status)
     if st < 0 {
         let rax = if core.usbBlk.done > 0 { core.usbBlk.done } else { usbBlkStatusToU64(i32(st)) }
-        usbBlkWakeWaiter(core, pm, rax)
+        usbBlkComplete(core, pm, rax)
         return
     }
+    if core.usbBlk.isFlush {
+        usbBlkComplete(core, pm, u64(0))
+        return
+    }
+
     let isW = core.usbBlk.isWrite
     let phase = core.usbBlk.phase
-    let wIdx = int(core.usbBlk.waiterTcbIdx) & tcb.TCB_MASK
-    let cr3 = core.tcbsRo()[wIdx].regs.cr3
     let delta = int(core.usbBlk.chunkDelta)
     let userLen = int(core.usbBlk.chunkUserLen)
     let userVa = core.usbBlk.userVa + core.usbBlk.done
     if isW && core.usbBlk.useRmW && phase == 0 {
         if !core.usbBlk.copyUserToShm(pm, cr3, delta, userVa, userLen) {
-            usbBlkWakeWaiter(core, pm, ~u64(13))
+            usbBlkComplete(core, pm, if core.usbBlk.done > 0 { core.usbBlk.done } else { ~u64(13) })
             return
         }
         hdr[0].op = usbblk.USB_BLK_OP_WRITE
@@ -588,18 +711,137 @@ pub fn pollUsbBlk(
     }
     if !isW {
         if !core.usbBlk.copyShmToUser(mut &core.pool, pm, cr3, delta, userVa, userLen) {
-            usbBlkWakeWaiter(core, pm, ~u64(13))
+            usbBlkComplete(core, pm, if core.usbBlk.done > 0 { core.usbBlk.done } else { ~u64(13) })
             return
         }
     }
     core.usbBlk.done += u64(userLen)
     if core.usbBlk.done < core.usbBlk.count {
-        if !usbBlkIssueNext(core, pm) {
-            usbBlkWakeWaiter(core, pm, ~u64(13))
+        if !usbBlkIssueNext(core, pm, cr3) {
+            usbBlkComplete(core, pm, if core.usbBlk.done > 0 { core.usbBlk.done } else { ~u64(13) })
         }
         return
     }
-    usbBlkWakeWaiter(core, pm, core.usbBlk.done)
+    usbBlkComplete(core, pm, core.usbBlk.done)
+}
+
+fn usbBlkReject(core: mut &tcb.CoreLocal, idx: int, err: u64): never {
+    core.tcbs()[idx].regs.rax = err
+    proc.resumeActiveSlot(core, idx)
+}
+
+fn usbBlkEnqueue(
+    core: mut &tcb.CoreLocal,
+    idx: int,
+    fd: u64,
+    isWrite: bool,
+    updateOffset: bool,
+    isFlush: bool,
+    userVa: u64,
+    offset: u64,
+    count: u64
+): bool {
+    for s in 0..usbblk.USB_BLK_MAX_PENDING {
+        if !core.usbBlk.pending[s].used {
+            core.usbBlk.pending[s] = usbblk.UsbBlkPending{
+                used: true, waiterTcbIdx: byte(idx), waiterGen: core.tcbs()[idx].generation,
+                isWrite: isWrite, updateOffset: updateOffset, isFlush: isFlush,
+                pad0: 0, fd: u16(fd), pad1: 0, userVa: userVa, offset: offset, count: count
+            }
+            return true
+        }
+    }
+    return false
+}
+
+// Validate common USB block client state; returns false and outCode on error.
+fn usbBlkPrepareIo(
+    core: &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: u64,
+    isWrite: bool,
+    offset: u64,
+    count: u64,
+    updateOffset: bool,
+    nonBlock: bool,
+    outCode: mut &u64,
+    outToDo: mut &u64
+): bool {
+    if fd >= u64(tcb.MAX_FDS) {
+        outCode = ~u64(8) // -EBADF
+        return false
+    }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind != tcb.FD_USB_BLK {
+        outCode = ~u64(8) // -EBADF
+        return false
+    }
+    if fe.targetIdx != core.usbBlk.gen {
+        outCode = ~u64(115) // -ESTALE (-116)
+        return false
+    }
+    if !core.usbBlk.attached {
+        outCode = ~u64(4) // -EIO
+        return false
+    }
+    if byte(idx) == core.usbBlk.ownerTcbIdx && core.tcbsRo()[idx].generation == core.usbBlk.ownerGen {
+        outCode = ~u64(34) // -EDEADLK (-35)
+        return false
+    }
+    let cap = core.usbBlk.capacity(pm)
+    if offset >= cap {
+        outCode = if isWrite { ~u64(26) } else { u64(0) } // -EFBIG / EOF
+        return false
+    }
+    let remCap = cap - offset
+    let toDo = if count < remCap { count } else { remCap }
+    if toDo == 0 || count == 0 {
+        outCode = u64(0)
+        return false
+    }
+    // Sequential USB block I/O advances the 32-bit FD offset; positional
+    // pread/pwrite (updateOffset=false) carries a full 64-bit offset and is not
+    // limited here. Reject unrepresentable sequential offsets rather than
+    // truncating them and wrapping to the start of the device.
+    if updateOffset && (offset >= 0x1_0000_0000 || toDo > (0x1_0000_0000 - offset)) {
+        outCode = ~u64(26) // -EFBIG (-27)
+        return false
+    }
+    if nonBlock {
+        outCode = ~u64(10) // -EAGAIN (-11)
+        return false
+    }
+    outToDo = toDo
+    return true
+}
+
+fn usbBlkBeginIo(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: u64,
+    userVa: u64,
+    count: u64,
+    offset: u64,
+    isWrite: bool,
+    updateOffset: bool
+): bool {
+    core.usbBlk.busy = true
+    core.usbBlk.waiterTcbIdx = byte(idx)
+    core.usbBlk.waiterGen = core.tcbs()[idx].generation
+    core.usbBlk.isWrite = isWrite
+    core.usbBlk.isFlush = false
+    core.usbBlk.updateOffset = updateOffset
+    core.usbBlk.useRmW = false
+    core.usbBlk.fd = u16(fd)
+    core.usbBlk.userVa = userVa
+    core.usbBlk.offset = offset
+    core.usbBlk.count = count
+    core.usbBlk.done = 0
+    core.usbBlk.phase = 0
+    core.usbBlk.deadlineTick = core.ticks + usbblk.USB_BLK_TIMEOUT_MS
+    return usbBlkIssueNext(core, pm, core.tcbs()[idx].regs.cr3)
 }
 
 pub fn submitUsbBlkIo(
@@ -613,42 +855,92 @@ pub fn submitUsbBlkIo(
     userVa: u64,
     count: u64,
     offset: u64,
-    updateOffset: bool
+    updateOffset: bool,
+    nonBlock: bool
 ): never {
-    if !core.usbBlk.attached {
-        core.tcbs()[idx].regs.rax = ~u64(4) // -EIO
-        proc.resumeActiveSlot(core, idx)
+    var code: u64 = 0
+    var toDo: u64 = 0
+    if usbBlkPrepareIo(core, pm, idx, fd, isWrite, offset, count, updateOffset, nonBlock, mut &code, mut &toDo) == false {
+        usbBlkReject(core, idx, code)
     }
     if core.usbBlk.busy {
-        core.tcbs()[idx].regs.rax = ~u64(15) // -EBUSY
-        proc.resumeActiveSlot(core, idx)
+        if usbBlkEnqueue(core, idx, fd, isWrite, updateOffset, false, userVa, offset, toDo) == false {
+            usbBlkReject(core, idx, ~u64(15)) // -EBUSY (-16)
+        }
+        core.tcbs()[idx].state = tcb.TaskState.Waiting
+        core.tcbs()[idx].cont = tcb.SyscallCont.WaitUsbBlk
+        scheduleNext(core, txPeer, rxPeer)
     }
-    let cap = core.usbBlk.capacity(pm)
-    if offset >= cap {
-        core.tcbs()[idx].regs.rax = if isWrite { ~u64(27) } else { u64(0) }
-        proc.resumeActiveSlot(core, idx)
+    if usbBlkBeginIo(core, pm, idx, fd, userVa, toDo, offset, isWrite, updateOffset) == false {
+        let _w = usbBlkWakeStored(core, pm, ~u64(13)) // -EFAULT
+        usbBlkReject(core, idx, ~u64(13))
     }
-    let remCap = cap - offset
-    let toDo = if count < remCap { count } else { remCap }
-    if toDo == 0 || count == 0 {
-        core.tcbs()[idx].regs.rax = u64(0)
-        proc.resumeActiveSlot(core, idx)
+    core.tcbs()[idx].state = tcb.TaskState.Waiting
+    core.tcbs()[idx].cont = tcb.SyscallCont.WaitUsbBlk
+    scheduleNext(core, txPeer, rxPeer)
+}
+
+fn usbBlkPrepareFlush(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, outCode: mut &u64): bool {
+    if fd >= u64(tcb.MAX_FDS) {
+        outCode = ~u64(8) // -EBADF
+        return false
+    }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind != tcb.FD_USB_BLK {
+        outCode = ~u64(8)
+        return false
+    }
+    if fe.targetIdx != core.usbBlk.gen {
+        outCode = ~u64(115) // -ESTALE
+        return false
+    }
+    if !core.usbBlk.attached {
+        outCode = ~u64(4) // -EIO
+        return false
+    }
+    if byte(idx) == core.usbBlk.ownerTcbIdx && core.tcbsRo()[idx].generation == core.usbBlk.ownerGen {
+        outCode = ~u64(34) // -EDEADLK
+        return false
+    }
+    return true
+}
+
+pub fn submitUsbBlkFlush(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: u64
+): never {
+    var code: u64 = 0
+    if usbBlkPrepareFlush(core, pm, idx, fd, mut &code) == false {
+        usbBlkReject(core, idx, code)
+    }
+    if core.usbBlk.busy {
+        if usbBlkEnqueue(core, idx, fd, false, false, true, 0, 0, 0) == false {
+            usbBlkReject(core, idx, ~u64(15)) // -EBUSY
+        }
+        core.tcbs()[idx].state = tcb.TaskState.Waiting
+        core.tcbs()[idx].cont = tcb.SyscallCont.WaitUsbBlk
+        scheduleNext(core, txPeer, rxPeer)
     }
     core.usbBlk.busy = true
     core.usbBlk.waiterTcbIdx = byte(idx)
     core.usbBlk.waiterGen = core.tcbs()[idx].generation
-    core.usbBlk.isWrite = isWrite
-    core.usbBlk.updateOffset = updateOffset
+    core.usbBlk.isWrite = false
+    core.usbBlk.isFlush = true
+    core.usbBlk.updateOffset = false
+    core.usbBlk.useRmW = false
     core.usbBlk.fd = u16(fd)
-    core.usbBlk.userVa = userVa
-    core.usbBlk.offset = offset
-    core.usbBlk.count = toDo
+    core.usbBlk.offset = 0
+    core.usbBlk.count = 0
     core.usbBlk.done = 0
     core.usbBlk.phase = 0
-    if !usbBlkIssueNext(core, pm) {
-        core.usbBlk.busy = false
-        core.tcbs()[idx].regs.rax = ~u64(13) // -EFAULT
-        proc.resumeActiveSlot(core, idx)
+    core.usbBlk.deadlineTick = core.ticks + usbblk.USB_BLK_TIMEOUT_MS
+    if usbBlkIssueFlush(core, pm) == false {
+        let _w = usbBlkWakeStored(core, pm, ~u64(4)) // -EIO
+        usbBlkReject(core, idx, ~u64(4))
     }
     core.tcbs()[idx].state = tcb.TaskState.Waiting
     core.tcbs()[idx].cont = tcb.SyscallCont.WaitUsbBlk
@@ -723,7 +1015,7 @@ pub fn submitPosixBlkIo(
     if fe.kind == tcb.FD_USB_BLK {
         if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbs()[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
         if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbs()[idx].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
-        submitUsbBlkIo(core, txPeer, rxPeer, pm, idx, isWrite, fd, bufVa, count, offset, false)
+        submitUsbBlkIo(core, txPeer, rxPeer, pm, idx, isWrite, fd, bufVa, count, offset, false, (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0)
     }
     if fe.kind != tcb.FD_BLKDEV {
         core.tcbs()[idx].regs.rax = ~u64(21) // -EINVAL
@@ -939,9 +1231,7 @@ pub fn readFromFd(
     }
     if fe.kind == tcb.FD_USB_BLK {
         if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { return ~u64(8) }
-        if isNonBlock { return ~u64(10) }
-        if !canPark { return u64(0) }
-        submitUsbBlkIo(core, txPeer, rxPeer, pm, idx, false, fd, userVa, count, u64(fe.offset), true)
+        submitUsbBlkIo(core, txPeer, rxPeer, pm, idx, false, fd, userVa, count, u64(fe.offset), true, isNonBlock)
     }
 
     if fe.kind == tcb.FD_VFS_FILE {
@@ -1107,9 +1397,8 @@ pub fn writeToFd(
         return wrote
     }
     if fe.kind == tcb.FD_USB_BLK {
-        if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { return ~u64(10) }
-        if !canPark { return u64(0) }
-        submitUsbBlkIo(core, txPeer, rxPeer, pm, idx, true, fd, userVa, count, u64(fe.offset), true)
+        if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { return ~u64(8) }
+        submitUsbBlkIo(core, txPeer, rxPeer, pm, idx, true, fd, userVa, count, u64(fe.offset), true, (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0)
     }
 
     if fe.kind == tcb.FD_VFS_FILE {
@@ -1371,7 +1660,9 @@ pub fn onUserFault(
 ): never {
     if vec == 0xff { scheduleNextFromRecovery(core, txPeer, rxPeer) }
     if vec == 0xfe { onKernelSoftTrap(core, txPeer, rxPeer) }
-    if vec == 0x35 { onVfioIrqUser(core, txPeer, rxPeer) }
+    if vec >= 0x35 && vec <= u64(vfio.VFIO_MSIX_VECTOR_MAX) {
+        onVfioIrqUserVec(core, txPeer, rxPeer, byte(vec))
+    }
 
     let pm  = arch.PhysMapper.new(core.hhdmBase)
     let idx = int(core.activeIdx) & tcb.TCB_MASK
@@ -1505,20 +1796,31 @@ pub fn onVirtioBlkIrq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPe
     scheduleNext(core, txPeer, rxPeer)
 }
 
-pub fn onVfioIrq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing) {
+pub fn onVfioIrqMasked(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, mask: byte) {
     if core.coreId != 0 {
-        let _ = txPeer.tryPush(ring.KernelMsg.vfioIrq(core.coreId))
+        for s in 0..vfio.MAX_VFIO_DEVS {
+            if (mask & (byte(1) << s)) != 0 {
+                let vec = byte(int(vfio.VFIO_MSIX_VECTOR) + s)
+                let _ = txPeer.tryPush(ring.KernelMsg.vfioIrq(core.coreId, vec))
+            }
+        }
         return
     }
-    proc.onVfioIrqForCore(core, 0)
+    proc.onVfioIrqForCoreMask(core, 0, mask)
 }
 
-pub fn onVfioIrqUser(
+pub fn onVfioIrqUserVec(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
-    rxPeer: mut &ring.SpscRing
+    rxPeer: mut &ring.SpscRing,
+    vec: byte
 ): never {
-    onVfioIrq(core, txPeer)
+    if vec < vfio.VFIO_MSIX_VECTOR || vec > vfio.VFIO_MSIX_VECTOR_MAX {
+        if core.activeIdx != 0xff { core.enqueueReady(core.activeIdx) }
+        scheduleNext(core, txPeer, rxPeer)
+    }
+    let mask = byte(1) << int(vec - vfio.VFIO_MSIX_VECTOR)
+    onVfioIrqMasked(core, txPeer, mask)
     if core.activeIdx != 0xff {
         core.enqueueReady(core.activeIdx)
     }
@@ -1906,6 +2208,12 @@ fn processTtyInputByte(core: mut &tcb.CoreLocal, chIn: byte) {
         }
         return
     }
+    // Centralized full-buffer policy for every input source (serial, PS/2,
+    // HID injection): drop new printable bytes when 255 are queued, while
+    // editing (backspace) and cancellation (^C) were handled above.
+    if (core.ttyRxTail -% core.ttyRxHead) >= 255 {
+        return
+    }
     core.ttyRxBuf[int(core.ttyRxTail) & 255] = ch
     core.ttyRxTail = core.ttyRxTail +% 1
     if ch == byte('\n') {
@@ -1953,10 +2261,10 @@ pub fn injectTtyByte(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ch: byte) {
 
 fn pollSerialRx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     if !core.hasSerial { return }
-    while core.serial.hasRxByte() && (core.ttyRxTail -% core.ttyRxHead) < 255 {
+    while core.serial.hasRxByte() {
         processTtyInputByte(core, core.serial.readByte())
     }
-    while (core.ttyRxTail -% core.ttyRxHead) < 255 {
+    while true {
         let kch = core.kbd.pollAscii()
         if kch == 0 { break }
         processTtyInputByte(core, kch)
@@ -2041,6 +2349,11 @@ fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64): u64 {
         let nvAt = nowMs + 1
         if earliest == 0 || nvAt < earliest { earliest = nvAt }
     }
+    if core.usbBlk.attached && core.usbBlk.busy && core.usbBlk.deadlineTick != 0 &&
+       core.usbBlk.phase != usbblk.USB_BLK_PHASE_DRAIN {
+        let uAt = core.usbBlk.deadlineTick
+        if earliest == 0 || uAt < earliest { earliest = uAt }
+    }
     if core.net.hasPendingAck() {
         let ackAt = nowMs + 1
         if earliest == 0 || ackAt < earliest { earliest = ackAt }
@@ -2124,8 +2437,9 @@ pub fn scheduleNext(
             arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 1)
         }
         if core.vfioIrqPending != 0 {
+            let pendingMask = core.vfioIrqPending
             core.vfioIrqPending = 0
-            onVfioIrq(core, txPeer)
+            onVfioIrqMasked(core, txPeer, pendingMask)
         }
         let curTick = core.syncTicksFromTsc()
         let prevMaint = core.lastMaintTick
@@ -2168,6 +2482,7 @@ pub fn scheduleNext(
         completeNvmeCqs(core, txPeer, pm)
         if core.usbBlk.attached && core.usbBlk.busy {
             pollUsbBlk(core, txPeer, rxPeer, pm)
+            usbBlkCheckTimeout(core, pm, curTick)
         }
         if core.nativeRing.active {
             let nrOwnerEnc = core.tcbs()[int(core.nativeRing.ownerTcbIdx) & tcb.TCB_MASK].enclave

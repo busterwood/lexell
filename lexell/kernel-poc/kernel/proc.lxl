@@ -307,25 +307,71 @@ pub fn cleanupLexFsClient(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
 }
 
 
-pub fn releaseTaskUsbBlk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
-    if !core.usbBlk.attached { return }
-    if core.usbBlk.ownerTcbIdx != byte(idx) || core.usbBlk.ownerGen != core.tcbs()[idx].generation { return }
-    if core.usbBlk.busy {
-        let wIdx = int(core.usbBlk.waiterTcbIdx) & tcb.TCB_MASK
-        if core.tcbsRo()[wIdx].generation == core.usbBlk.waiterGen {
+fn usbBlkWakeTaskEio(core: mut &tcb.CoreLocal, tIdx: int, tGen: u16) {
+    let wIdx = tIdx & tcb.TCB_MASK
+    if core.tcbsRo()[wIdx].generation != tGen { return }
+    match core.tcbsRo()[wIdx].state {
+        tcb.TaskState.Waiting {}
+        else { return }
+    }
+    match core.tcbsRo()[wIdx].cont {
+        tcb.SyscallCont.WaitUsbBlk {
             core.tcbs()[wIdx].cont = tcb.SyscallCont.None
-            core.tcbs()[wIdx].regs.rax = ~u64(4)
+            core.tcbs()[wIdx].regs.rax = ~u64(4) // -EIO
             core.enqueueReady(byte(wIdx))
         }
+        else {}
+    }
+}
+
+// Clean up both owner departure and client (waiter / queued) departure. A
+// client that exits or execs while a request is outstanding is moved to DRAIN
+// so its freed address space is never touched when the response arrives.
+pub fn releaseTaskUsbBlk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    let tGen = core.tcbs()[idx].generation
+    // Drop any queued requests belonging to this task.
+    for s in 0..usbblk.USB_BLK_MAX_PENDING {
+        if core.usbBlk.pending[s].used &&
+           int(core.usbBlk.pending[s].waiterTcbIdx) == (idx & tcb.TCB_MASK) &&
+           core.usbBlk.pending[s].waiterGen == tGen {
+            core.usbBlk.pending[s].used = false
+        }
+    }
+    if !core.usbBlk.attached { return }
+    let isOwner = core.usbBlk.ownerTcbIdx == byte(idx) && core.usbBlk.ownerGen == tGen
+    if !isOwner {
+        if core.usbBlk.busy && int(core.usbBlk.waiterTcbIdx) == (idx & tcb.TCB_MASK) &&
+           core.usbBlk.waiterGen == tGen {
+            core.usbBlk.phase = usbblk.USB_BLK_PHASE_DRAIN
+            core.usbBlk.deadlineTick = 0
+            core.usbBlk.waiterTcbIdx = 0xff
+            core.usbBlk.waiterGen = 0
+        }
+        return
+    }
+    if core.usbBlk.busy {
+        usbBlkWakeTaskEio(core, int(core.usbBlk.waiterTcbIdx), core.usbBlk.waiterGen)
         core.usbBlk.busy = false
         core.usbBlk.phase = 0
         core.usbBlk.useRmW = false
+        core.usbBlk.isFlush = false
+        core.usbBlk.deadlineTick = 0
+        core.usbBlk.waiterTcbIdx = 0xff
+        core.usbBlk.waiterGen = 0
+    }
+    for s in 0..usbblk.USB_BLK_MAX_PENDING {
+        if core.usbBlk.pending[s].used {
+            usbBlkWakeTaskEio(core, int(core.usbBlk.pending[s].waiterTcbIdx), core.usbBlk.pending[s].waiterGen)
+            core.usbBlk.pending[s].used = false
+        }
     }
     core.usbBlk.unpinShmPages(mut &core.pool, pm)
     core.usbBlk.attached = false
     core.usbBlk.ownerTcbIdx = 0
     core.usbBlk.ownerGen = 0
     core.usbBlk.reqSeq = 0
+    core.usbBlk.gen = core.usbBlk.gen +% 1
+    if core.usbBlk.gen == 0 { core.usbBlk.gen = 1 }
 }
 
 pub fn releaseTaskNetBridge(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
@@ -565,27 +611,36 @@ pub fn wakeNativeRingOwnerIfParked(core: mut &tcb.CoreLocal) {
     }
 }
 
-pub fn onVfioIrqForCore(core: mut &tcb.CoreLocal, srcCore: byte) {
+pub fn onVfioIrqForSlot(core: mut &tcb.CoreLocal, srcCore: byte, slot: int) {
+    if slot < 0 || slot >= vfio.MAX_VFIO_DEVS { return }
+    if !core.vfio.devs[slot].inUse || !core.vfio.devs[slot].msixEnabled ||
+       core.vfio.devs[slot].targetCore != srcCore {
+        return
+    }
     let pm = arch.PhysMapper.new(core.hhdmBase)
-    for s in 0..vfio.MAX_VFIO_DEVS {
-        if core.vfio.devs[s].inUse && core.vfio.devs[s].msixEnabled && core.vfio.devs[s].targetCore == srcCore {
-            core.vfio.devs[s].irqCount += 1
-            if core.nativeRing.active && core.vfio.devs[s].ownerTcbIdx == core.nativeRing.ownerTcbIdx {
-                let handle = i32(u32(s) | (u32(core.vfio.devs[s].generation) << 16))
-                let _ = lexring.postNativeCqWithFlags(
-                    &core.nativeRing, pm, core.vfio.devs[s].irqCookie, handle, lexring.LXL_CQE_F_IRQ
-                )
-                let oIdx = int(core.nativeRing.ownerTcbIdx) & tcb.TCB_MASK
-                match core.tcbs()[oIdx].state {
-                    tcb.TaskState.Waiting {
-                        match core.tcbs()[oIdx].cont {
-                            tcb.SyscallCont.None { core.enqueueReady(core.nativeRing.ownerTcbIdx) }
-                            else {}
-                        }
-                    }
+    core.vfio.devs[slot].irqCount += 1
+    if core.nativeRing.active && core.vfio.devs[slot].ownerTcbIdx == core.nativeRing.ownerTcbIdx {
+        let handle = i32(u32(slot) | (u32(core.vfio.devs[slot].generation) << 16))
+        let _ = lexring.postNativeCqWithFlags(
+            &core.nativeRing, pm, core.vfio.devs[slot].irqCookie, handle, lexring.LXL_CQE_F_IRQ
+        )
+        let oIdx = int(core.nativeRing.ownerTcbIdx) & tcb.TCB_MASK
+        match core.tcbs()[oIdx].state {
+            tcb.TaskState.Waiting {
+                match core.tcbs()[oIdx].cont {
+                    tcb.SyscallCont.None { core.enqueueReady(core.nativeRing.ownerTcbIdx) }
                     else {}
                 }
             }
+            else {}
+        }
+    }
+}
+
+pub fn onVfioIrqForCoreMask(core: mut &tcb.CoreLocal, srcCore: byte, mask: byte) {
+    for s in 0..vfio.MAX_VFIO_DEVS {
+        if (mask & (byte(1) << s)) != 0 {
+            onVfioIrqForSlot(core, srcCore, s)
         }
     }
 }
@@ -1026,7 +1081,11 @@ pub fn handleInboundMsg(
         }
         ring.OP_VFIO_IRQ {
             if core.coreId == 0 {
-                onVfioIrqForCore(core, msg.senderCore)
+                let vec = ring.getU32LE(&msg.payload, 0)
+                if vec >= u32(vfio.VFIO_MSIX_VECTOR) && vec <= u32(vfio.VFIO_MSIX_VECTOR_MAX) {
+                    let mask = byte(1) << int(vec - u32(vfio.VFIO_MSIX_VECTOR))
+                    onVfioIrqForCoreMask(core, msg.senderCore, mask)
+                }
             }
         }
         else {}
@@ -1098,21 +1157,39 @@ pub fn drainUrgentTlb(core: mut &tcb.CoreLocal) {
         let seq = arch.loadAcquireU64(&core.tlbReqSeq[s])
         if seq != core.tlbSeenSeq[s] {
             let reqCr3 = core.tlbReqCr3[s]
-            if reqCr3 != 0 && core.hasPcid != 0 {
-                for t in 0..tcb.MAX_TCBS {
-                    if core.tcbs()[t].regs.cr3 == reqCr3 {
-                        core.tcbs()[t].pcidValid = byte(0)
-                    }
+            if reqCr3 == ~u64(0) {
+                // Broadcast kernel-mapping flush: invalidate non-global
+                // translations on this core for every PCID.
+                if core.hasPcid != 0 {
+                    for t in 0..tcb.MAX_TCBS { core.tcbs()[t].pcidValid = byte(0) }
                 }
-            }
-            if reqCr3 != 0 && arch.cr3Phys(core.activeCr3) == reqCr3 {
                 if core.activeIdx != 0xff {
-                    arch.writeCr3(reqCr3)
+                    let acr3 = core.tcbs()[int(core.activeIdx) & tcb.TCB_MASK].regs.cr3
+                    if acr3 != 0 { arch.writeCr3(acr3) }
+                    else if core.kernelCr3 != 0 { arch.writeCr3(core.kernelCr3); core.activeCr3 = core.kernelCr3 }
                 } else if core.kernelCr3 != 0 {
                     arch.writeCr3(core.kernelCr3)
                     core.activeCr3 = core.kernelCr3
-                } else {
-                    arch.writeCr3(reqCr3)
+                } else if core.activeCr3 != 0 {
+                    arch.writeCr3(core.activeCr3)
+                }
+            } else if reqCr3 != 0 {
+                if core.hasPcid != 0 {
+                    for t in 0..tcb.MAX_TCBS {
+                        if core.tcbs()[t].regs.cr3 == reqCr3 {
+                            core.tcbs()[t].pcidValid = byte(0)
+                        }
+                    }
+                }
+                if arch.cr3Phys(core.activeCr3) == reqCr3 {
+                    if core.activeIdx != 0xff {
+                        arch.writeCr3(reqCr3)
+                    } else if core.kernelCr3 != 0 {
+                        arch.writeCr3(core.kernelCr3)
+                        core.activeCr3 = core.kernelCr3
+                    } else {
+                        arch.writeCr3(reqCr3)
+                    }
                 }
             }
             core.tlbSeenSeq[s] = seq
@@ -1165,6 +1242,92 @@ pub fn performTlbShootdown(
         }
     }
     core.tlbShootdowns += 1
+}
+
+// Flush non-global TLB/paging-structure caches on every other core.
+fn broadcastTlbFlushAll(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+) {
+    if core.dynArenaBase == 0 { return }
+    let me = int(core.coreId) & tcb.CORE_MASK
+    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    core.tlbEpoch = core.tlbEpoch +% 1
+    if core.tlbEpoch == 0 { core.tlbEpoch = 1 }
+    let epoch = core.tlbEpoch
+    var targetMask: u64 = 0
+    for c in 0..nCpus {
+        if c == me { continue }
+        targetMask |= (u64(1) << c)
+        let dstCore = arch.virtSliceMut[tcb.CoreLocal](core.dynArenaBase + u64(c) * 262144, 1)
+        dstCore[0].tlbReqCr3[me] = ~u64(0)
+        arch.storeReleaseU64(mut &dstCore[0].tlbReqSeq[me], epoch)
+        arch.sendX2ApicIpi(core.apicIds[c], arch.IPI_WAKE_VECTOR)
+    }
+    if targetMask == 0 { return }
+    var ackedMask: u64 = 0
+    while ackedMask != targetMask {
+        drainUrgentTlb(core)
+        drainInboundSpsc(core, txPeer, rxPeer, pm)
+        for c in 0..nCpus {
+            let bit = u64(1) << c
+            if (targetMask & bit) != 0 && (ackedMask & bit) == 0 {
+                if arch.loadAcquireU64(&core.tlbAckSeq[c]) == epoch {
+                    ackedMask |= bit
+                }
+            }
+        }
+        if ackedMask != targetMask { arch.spinHint() }
+    }
+    core.tlbShootdowns += 1
+}
+
+// Propagate newly created upper-half kernel PML4 entries to every existing
+// user address space (including processes created before the mapping) and
+// flush stale paging-structure caches on all cores. Lower-level kernel tables
+// are shared by reference with user PML4s, so new PML4 entries are the only
+// hierarchy level that needs propagation.
+pub fn syncKernelMappings(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+) {
+    if core.kernelCr3 == 0 || core.dynArenaBase == 0 { return }
+    let kPhys = arch.cr3Phys(core.kernelCr3)
+    let kp = pm.sliceMut[u64](kPhys, 512)
+    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    var changedAny = false
+    for c in 0..nCpus {
+        let other = arch.virtSliceMut[tcb.CoreLocal](core.dynArenaBase + u64(c) * 262144, 1)
+        let tcbs = arch.virtSliceMut[tcb.Tcb](other[0].hhdmBase + other[0].tcbsPhys, tcb.MAX_TCBS)
+        for t in 0..tcb.MAX_TCBS {
+            let cr3 = arch.cr3Phys(tcbs[t].regs.cr3)
+            if cr3 == 0 || cr3 == kPhys { continue }
+            let up = pm.sliceMut[u64](cr3, 512)
+            var changed = false
+            for i in 256..512 {
+                if (up[i] & vm.PTE_PRESENT) == 0 && (kp[i] & vm.PTE_PRESENT) != 0 {
+                    up[i] = kp[i]
+                    changed = true
+                }
+            }
+            if changed { changedAny = true }
+        }
+    }
+    if core.hasPcid != 0 {
+        for t in 0..tcb.MAX_TCBS { core.tcbs()[t].pcidValid = byte(0) }
+    }
+    if core.activeIdx != 0xff {
+        let acr3 = core.tcbs()[int(core.activeIdx) & tcb.TCB_MASK].regs.cr3
+        if acr3 != 0 { arch.writeCr3(acr3) }
+    } else if core.kernelCr3 != 0 {
+        arch.writeCr3(core.kernelCr3)
+        core.activeCr3 = core.kernelCr3
+    }
+    if changedAny { broadcastTlbFlushAll(core, txPeer, rxPeer, pm) }
 }
 
 pub fn resumeActiveSlotDirect(core: mut &tcb.CoreLocal, masked: int): never {
