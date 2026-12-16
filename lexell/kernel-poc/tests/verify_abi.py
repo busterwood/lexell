@@ -117,6 +117,7 @@ ABI_SPECS = [
     ("SpscRing", "ring_SpscRing", 16512, None, {
         "f_head": 0,
         "f_cachedTail": 4,
+        "f_pendingBytePtr": 8,
         "f_tail": 64,
         "f_cachedHead": 68,
         "f_consumerSleeping": 72,
@@ -305,6 +306,8 @@ ABI_SPECS = [
         "f_sigFpuHva0": 43752,
         "f_sigFpuHva1": 43760,
         "f_inputIrqPending": 46296,
+        "f_inboundPendingReady": 46297,
+        "f_inboundPending": 46336,
         "f_input": 49152,
         "f_fbCount": 53280,
         "f_fbHeads": 53288,

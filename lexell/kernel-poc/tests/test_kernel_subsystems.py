@@ -46,6 +46,7 @@ import "./pty"
 import "./vm_ept"
 import "./blk3"
 import "./blk3_ops"
+import "./proc"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1705,6 +1706,7 @@ fn bspMain(
     if step == 25 { return runStep25(core0, pm) }
     if step == 26 { return runStep26(core0, pm, mut &r01) }
     if step == 27 { return runStep27(core0, pm) }
+    if step == 28 { return runStep28(core0, r01, r10, pm) }
 
     return 999
 }
@@ -2442,6 +2444,81 @@ fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.pool.livePages() != baseLive { return 2730 }
     return 0
 }
+
+fn runStep28(
+    core0: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+): i32 {
+    // Zero-lock pending-ring summary: SpscRing.pendingBytePtr + drainInboundSpsc fast 8-byte scan
+    let savedCpuCount = core0.cpuCount
+    let savedReady = core0.inboundPendingReady
+    let savedRx1 = core0.peerRxPtrs[1]
+    let savedRx11 = core0.peerRxPtrs[11]
+    let savedEpoch = core0.tlbEpoch
+    let savedAckCnt = core0.tlbAckCount
+    let savedApic01 = r01.consumerApicId
+    let savedApic10 = r10.consumerApicId
+
+    // Drain any stale messages from earlier steps
+    while true { match r01.tryPop() { Some(_) {} None { break } } }
+    while true { match r10.tryPop() { Some(_) {} None { break } } }
+
+    core0.coreId = 0
+    core0.cpuCount = 16
+    for j in 0..64 { core0.inboundPending[j] = byte(0) }
+    let pendBase = arch.addrOf[byte](&core0.inboundPending[0])
+    core0.peerRxPtrs[1] = arch.addrOf[ring.SpscRing](r10)
+    core0.peerRxPtrs[11] = arch.addrOf[ring.SpscRing](r01)
+    r10.consumerApicId = 0
+    r01.consumerApicId = 0
+    r10.pendingBytePtr = pendBase + u64(1)
+    r01.pendingBytePtr = pendBase + u64(11)
+    core0.tlbEpoch = 0x55aa_1234
+    core0.tlbAckCount = 0
+    core0.inboundPendingReady = byte(1)
+
+    // Cold scan: no pending bytes -> no messages drained
+    proc.drainInboundSpsc(core0, r01, r10, pm)
+    if core0.tlbAckCount != 0 { return 2801 }
+
+    // Push to peer 1 (word 0, lane 1) -> sets inboundPending[1] only
+    if !r10.tryPush(ring.KernelMsg.tlbAck(1, 0x55aa_1234)) { return 2802 }
+    if core0.inboundPending[1] != byte(1) { return 2803 }
+    if core0.inboundPending[11] != byte(0) { return 2804 }
+
+    // Push two chained messages to peer 11 (word 1, lane 3) -> sets inboundPending[11]
+    if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2805 }
+    if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2806 }
+    if core0.inboundPending[11] != byte(1) { return 2807 }
+
+    // Single drainInboundSpsc must drain both words, handle all 3 messages, and clear both bytes
+    proc.drainInboundSpsc(core0, r01, r10, pm)
+    if core0.tlbAckCount != 3 { return 2808 }
+    if core0.inboundPending[1] != byte(0) || core0.inboundPending[11] != byte(0) { return 2809 }
+    if !r10.isEmpty() || !r01.isEmpty() { return 2810 }
+
+    // Subsequent push after clear must re-arm pending byte and drain cleanly
+    if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2811 }
+    if core0.inboundPending[11] != byte(1) { return 2812 }
+    proc.drainInboundSpsc(core0, r01, r10, pm)
+    if core0.tlbAckCount != 4 { return 2813 }
+    if core0.inboundPending[11] != byte(0) || !r01.isEmpty() { return 2814 }
+
+    // Restore state
+    r10.pendingBytePtr = 0
+    r01.pendingBytePtr = 0
+    r01.consumerApicId = savedApic01
+    r10.consumerApicId = savedApic10
+    core0.peerRxPtrs[1] = savedRx1
+    core0.peerRxPtrs[11] = savedRx11
+    core0.tlbEpoch = savedEpoch
+    core0.tlbAckCount = savedAckCnt
+    core0.cpuCount = savedCpuCount
+    core0.inboundPendingReady = savedReady
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -2572,6 +2649,12 @@ int main(int argc, char **argv) {
 
     _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 46297, "CoreLocal.inboundPendingReady != 46297");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPending) == 46336, "CoreLocal.inboundPending != 46336");
+    _Static_assert((offsetof(struct __CORE_TYPE__, f_inboundPending) % 64) == 0, "CoreLocal.inboundPending not 64B aligned");
+    _Static_assert(sizeof(struct __RING_TYPE__) == 16512, "SpscRing sizeof != 16512");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_pendingBytePtr) == 8, "SpscRing.pendingBytePtr != 8");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_tail) == 64, "SpscRing.tail != 64");
     _Static_assert(sizeof(struct __CORE_TYPE__) <= 65536, "CoreLocal sizeof exceeded 65536");
     assert(g_core0.f_inCommitSection == 0);
     assert(g_core1.f_inCommitSection == 0);
@@ -2907,6 +2990,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 27 (Gate 62a VipRouteEntry/Team Fencing) failed rc=%d\\n", rc); return 1; }
     printf("PASS Gate 62a Host: VipRouteEntry 40B order-5 slab, fail-closed ACL bitmask & underlay port fencing (0 leaked frames)\\n");
+
+    /* ---- Step 28: Zero-Lock Pending-Ring Summary (cold-ring skip + multi-word u64 scan) ---- */
+    rc = bspMain(28, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 28 (Pending-Ring Summary) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Pending-Ring Summary Host: SpscRing.pendingBytePtr + 64B-aligned inboundPending 8-byte scan\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
