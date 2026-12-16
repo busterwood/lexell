@@ -431,8 +431,13 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.lexfs.waitHead = 0
     core0.lexfs.waitTail = 0
     core0.lexfs.waitCount = 0
+    core0.lexfs.activeMask = 0
     core0.lexfs.reqSeq = 0
+    core0.lexfs.chanPagesPhys = 0
+    core0.lexfs.chanPageCount = 0
     let shmBase: u64 = 0x0000_0040_0000
+    let pathArenaBase: u64 = 0x0000_0050_0000
+    let dataArenaBase: u64 = 0x0000_0060_0000
     for p in 0..lexfs.LEXFS_SHM_PAGES {
         let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
         match vm.mapUserPage(mut &fsPool, pm, cr3Phys, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
@@ -440,28 +445,49 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
             Err(_) { return 1702 }
         }
     }
+    let pathPhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
+    match vm.mapUserPage(mut &fsPool, pm, cr3Phys, pathArenaBase, pathPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 1702 }
+    }
+    let dataPhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
+    match vm.mapUserPage(mut &fsPool, pm, cr3Phys, dataArenaBase, dataPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 1702 }
+    }
     if !core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Phys, shmBase) { return 1703 }
+    core0.lexfs.pathArenaVa = pathArenaBase
+    core0.lexfs.dataArenaVa = dataArenaBase
     var req = lexfs.emptyReq()
     req.used = true
     req.tcbIdx = 3
     req.op = lexfs.OP_OPEN_CREATE
     req.pathLen = 8
     copyLit(mut &req.path, 0, "seed.txt")
-    if !core0.lexfs.enqueueWaiter(req) { return 1704 }
-    if !core0.lexfs.popWaiterToActive() { return 1705 }
-    lexfs.writeActiveReqToShm(mut &core0.lexfs, pm, core0.lexfs.active.op, 0, 2, 0, 0, 0x1a4, true)
-    let hdr = pm.sliceMut[lexfs.LexFsShmHdr](core0.lexfs.shmPhys[0], 1)
-    if hdr[0].magic != lexfs.LEXFS_SHM_MAGIC || hdr[0].op != lexfs.OP_OPEN_CREATE || hdr[0].pathLen != 8 { return 1706 }
+    if !core0.lexfs.pushWaiter(mut &fsPool, pm, &req, 3, 1, 0) { return 1704 }
+    var popped = lexfs.emptyReq()
+    var popProxy: u64 = 0
+    if !core0.lexfs.popWaiter(pm, mut &popped, mut &popProxy) { return 1705 }
+    let cSlot = core0.lexfs.allocChanSlot()
+    if cSlot != 0 { return 1705 }
+    let cs = core0.lexfs.chanState(pm)
+    cs.slots[cSlot] = popped
+    if !lexfs.writeSlotReqToShm(mut &core0.lexfs, mut &fsPool, pm, cSlot, cr3Phys, popped.op, 0, 2, 0, 0, 0x1a4, true, 0, 0, 0, 0) { return 1706 }
+    let hdr = core0.lexfs.slotHdr(pm, cSlot)
+    if hdr.magic != lexfs.LEXFS_SHM_MAGIC || hdr.version != lexfs.LEXFS_SHM_VERSION || hdr.op != lexfs.OP_OPEN_CREATE || hdr.pathLen != 8 { return 1706 }
     var msg: [12]byte = [0; 12]
     copyLit(mut &msg, 0, "LEXFS_HOST_1")
-    let p1 = pm.sliceMut[byte](core0.lexfs.shmPhys[1], 4096)
-    for i in 0..12 { p1[i] = msg[i] }
+    let dp = pm.sliceMut[byte](dataPhys, 4096)
+    for i in 0..12 { dp[i] = msg[i] }
     var out: [12]byte = [0; 12]
-    if lexfs.shmReadBytes(&core0.lexfs, pm, mut &out) != 12 { return 1707 }
+    if lexfs.slotDataReadBytes(&core0.lexfs, pm, cSlot, cr3Phys, mut &out) != 12 { return 1707 }
     if !uaccess.bytesEqStr(&out, "LEXFS_HOST_1") { return 1708 }
+    core0.lexfs.freeChanSlot(cSlot)
+    if core0.lexfs.activeMask != 0 { return 1708 }
     var st: [144]byte = [0; 144]
     lexfs.fillStatBuf(11, 0x81a4, 4096, 1, mut &st)
     if ring.getU64LE(&st, 8) != 11 || ring.getU32LE(&st, 24) != 0x81a4 || ring.getU64LE(&st, 48) != 4096 { return 1709 }
+    core0.lexfs.freeChanState(mut &fsPool, pm)
     core0.lexfs.unpinShmPages(mut &fsPool, pm)
     vm.freeUserAddressSpace(mut &fsPool, pm, cr3Phys)
 
@@ -492,7 +518,7 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
         if p == 0 {
             pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1720 } }
             firstPhys = pagePhys
-        } else if p == 16 {
+        } else if p == lexfs.LEXFS_SHM_PAGES - 1 {
             if firstPhys == 0 { return 1721 }
             pagePhys = firstPhys
             fsPool.incRef(pm, pagePhys)
@@ -2861,7 +2887,7 @@ int main(int argc, char **argv) {
     _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_peerTableVa) == 336, "CoreLocal.peerTableVa != 336");
-    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 42665, "CoreLocal.inboundPendingReady != 42665");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 36721, "CoreLocal.inboundPendingReady != 36721");
     _Static_assert(sizeof(struct __PEER_TYPE__) <= 24576, "CorePeerTable sizeof exceeded 24576");
     _Static_assert(offsetof(struct __PEER_TYPE__, f_inboundPending) == 18944, "CorePeerTable.inboundPending != 18944");
     _Static_assert((offsetof(struct __PEER_TYPE__, f_inboundPending) % 64) == 0, "CorePeerTable.inboundPending not 64B aligned");
@@ -3072,7 +3098,7 @@ int main(int argc, char **argv) {
                  hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 17 (CoreLexFs) failed rc=%d\\n", rc); return 1; }
-    printf("PASS F1 Host: CoreLexFs 64KiB SHM pin/unpin, waiter queue, shmReadBytes, fillStatBuf (0 leaked frames)\\n");
+    printf("PASS F1 Host: CoreLexFs 32-slot channel SHM pin/unpin, waiter queue, writeSlotReqToShm, slotDataReadBytes, fillStatBuf (0 leaked frames)\\n");
 
     /* ---- Step 18: Milestone D5 AMD-Vi 4-level v1 I/O Page-Table Layout & Zero-Leak ---- */
     rc = bspMain(18, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
