@@ -54,7 +54,29 @@ Switching from Obsidian to Nordic Paper changes the look of an app without resta
 
 ### What goes over the wire?
 
-Here's an illustrative exchange for a log viewer with a filter field and a result count. These are real operation names shown in readable form, not literal wire syntax: the [binary protocol](lexui/host/protocol_wire.lxl) batches operations into frames. Setup, styles, and fields unrelated to the example are omitted.
+The protocol is a vocabulary for **describing and updating a live interface**, not a language for writing the app itself. The [wire codec](lexui/host/protocol_wire.lxl) batches binary operations into frames. Most updates and events refer to a specific element by ID, so changing a label doesn't mean rebuilding the window.
+
+| Direction | Example commands | What they do |
+|---|---|---|
+| App → host | `Mount`, `Move`, `Unmount` | Add, reorder, or remove elements in the host's tree. A `Mount` carries the element kind, its place in the tree, and sizing rules. |
+| App → host | `DefineStyle`, `PatchBox`, `PatchText`, `PatchScroll` | Define a style or change an existing element's layout, text, or scroll settings. |
+| App → host | `PatchCanvas`, `PatchImageBlob`, `BindKeys` | Supply a vector draw list or an image, or register shortcuts for the host to handle. |
+| App → host | `OpenWindow`, `SetFocus`, `SetTheme` | Ask the host to open a window, focus a control, or switch its active theme. |
+| Host → app | `Action`, `InputChanged`, `Shortcut` | Report what the user did, such as clicking a control, editing a field, or invoking a bound shortcut. |
+| Host → app | `SurfaceInfo`, `VirtualRange` | Report the surface size, scale, and theme, or ask the app for the rows that fit the viewport plus a buffer. |
+| App ↔ host | `TermWriteVt` / `TermEvent` | Write VT bytes into an embedded terminal pane and receive terminal events. That stream belongs to the pane; it doesn't describe the rest of the UI. |
+| App ↔ host | `SetRoute` / `Navigate`, `StepUpAuth` / `AuthRefresh` | Exchange navigation and authentication messages for native remote sessions. |
+| Controller ↔ host | `InspectReq` / `InspectDump`, `InjectInput`, `SetViewport` | Inspect the retained tree and drive the host through its control socket. Injected input is for automation; ordinary apps receive input events. |
+
+**What's deliberately not in the app protocol:**
+
+- **No app logic or callbacks sent to the host.** The host can edit text and detect a click, but it doesn't know how to filter logs or save an invoice. The app does that when it receives the event.
+- **No HTML, CSS, JavaScript, or window screenshots needed to describe a view.** The app sends layout rules, not the final position of every widget. `PatchCanvas` can still carry coordinates *inside a chart*, and images are supported as content. Neither is a substitute for the control tree.
+- **No opcode for every widget.** There is no `MountDatePicker` or `MountCombobox`. The [widget library](lexui/client/lexui_widgets.lxl) builds these from boxes, inputs, scrolling regions, and overlays; the app side owns the calendar or selection state. A primitive belongs in the host when it needs fast local interaction, platform integration, or rendering support. See [Spec 07's design rule](lexui/specs/07.md#1-host-primitives-vs-client-compositions).
+
+#### Example: filtering a log viewer
+
+These exchanges use real operation names in readable form, not literal wire syntax. Setup, styles, and fields unrelated to the example are omitted.
 
 ```text
 App  → Host  Mount(id=10, parent=0,  kind=Box)                  // root column
