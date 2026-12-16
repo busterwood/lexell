@@ -140,10 +140,10 @@ def run_windows_gate(img: Path, tmpdir: Path) -> None:
         base.wait_serial(serial_path, "[lexdesk] window id=1 workspace=1 floating=false", 12.0, proc)
         time.sleep(0.6)
 
-        # 3. Launch Htop via Super+Space launcher -> H.
+        # 3. Launch Htop via Super+Space Omni-Palette -> type "htop" + Enter.
         mon.cmd("sendkey meta_l-spc 60")
-        time.sleep(0.25)
-        mon.cmd("sendkey h 25")
+        time.sleep(0.3)
+        base.type_text(mon, "htop\n")
         base.wait_serial(serial_path, "[lexdesk] launched lexui_htop", 10.0, proc)
         base.wait_serial(serial_path, "[lexdesk] window id=2 workspace=1 floating=false", 12.0, proc)
 

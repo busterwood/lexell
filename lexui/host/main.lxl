@@ -22,6 +22,7 @@ import "web"
 import "vk_backend"
 import "./arena"
 import "./desk"
+import "./desk_omni"
 import "./desk_theme"
 import "./grid_vt"
 import "./images"
@@ -30,6 +31,7 @@ import "./mux"
 import "./plat_types"
 import "./protocol_host"
 import "./protocol_wire"
+import "./screenshot"
 import "./themes"
 import "./uri"
 import "./web_hub"
@@ -390,6 +392,7 @@ type HostState = record {
     webEnabled: bool
     webHub: web.Hub
     deskMode: bool
+    deskReadyEmitted: bool
     desk: desk.DeskState
     deskTheme: desk_theme.DeskTheme
     deskCfg: desk_theme.DeskConfig
@@ -431,6 +434,9 @@ type HostState = record {
     scratchWinId: int
     quakeVisible: bool
     quakePaneIdx: int
+    lastTelemSec: int
+    lastToastTickNs: int
+    overlayMouseActive: bool
 }
 
 var gHostStates: []HostState = []
@@ -550,8 +556,20 @@ fn wsIsMonocle(st: &HostState, ws: int): bool {
     return ws >= 1 && ws <= 9 && ws < len(st.wsLayouts) && st.wsLayouts[ws].mode == mux.LAYOUT_MONOCLE
 }
 
+fn deskBarBottom(st: &HostState): bool {
+    return st.deskCfg.barPos == "bottom"
+}
+
 fn wsHideBar(st: &HostState, ws: int): bool {
+    if st.desk.barHidden { return true }
     return ws >= 1 && ws <= 9 && ws < len(st.wsLayouts) && st.wsLayouts[ws].fullscreenHideBar
+}
+
+fn wsHasLivePane(st: &HostState, ws: int): bool {
+    let ti = workspaceTab(st, ws)
+    if ti < 0 || ti >= len(st.mx.tabs) { return false }
+    let ap = st.mx.tabs[ti].activePane
+    return ap >= 0 && ap < len(st.mx.panes) && st.mx.panes[ap].alive
 }
 
 fn wsLayoutTag(st: &HostState, ws: int): str {
@@ -705,6 +723,14 @@ fn deskInspectWlm(host: &platform.PlatHost, st: mut &HostState) {
 fn quakeRectPt(hwPt: int, hhPt: int): desk.ContentRect {
     let qh = max(140, ((hhPt - desk.BAR_H_PT) * 42) / 100)
     return desk.ContentRect{xPt: 0, yPt: desk.BAR_H_PT, wPt: max(1, hwPt), hPt: min(max(1, hhPt - desk.BAR_H_PT), qh)}
+}
+
+fn quakeRectPtPos(hwPt: int, hhPt: int, barBottom: bool, hideBar: bool): desk.ContentRect {
+    let topY = if hideBar || barBottom { 0 } else { desk.BAR_H_PT }
+    let botInset = if hideBar || !barBottom { 0 } else { desk.BAR_H_PT }
+    let availH = max(1, hhPt - topY - botInset)
+    let qh = max(140, (availH * 42) / 100)
+    return desk.ContentRect{xPt: 0, yPt: topY, wPt: max(1, hwPt), hPt: min(availH, qh)}
 }
 
 fn scratchRectPt(hwPt: int, hhPt: int): desk.ContentRect {
@@ -945,19 +971,25 @@ fn headSizePtForWorkspace(st: &HostState, host: &platform.PlatHost, ws: int): []
     return [hwPt, hhPt]
 }
 
-fn clampFloatingWindow(w: mut &desk.DeskWindow, hwPt: int, hhPt: int) {
+fn clampFloatingWindowPos(w: mut &desk.DeskWindow, hwPt: int, hhPt: int, barBottom: bool, hideBar: bool) {
+    let topY = if hideBar || barBottom { 0 } else { desk.BAR_H_PT }
+    let botInset = if hideBar || !barBottom { 0 } else { desk.BAR_H_PT }
     let maxW = max(desk.MIN_WIN_W_PT, hwPt)
-    let maxH = max(desk.MIN_WIN_H_PT, hhPt - desk.BAR_H_PT)
+    let maxH = max(desk.MIN_WIN_H_PT, hhPt - topY - botInset)
     if w.wPt < desk.MIN_WIN_W_PT { w.wPt = desk.MIN_WIN_W_PT }
     if w.hPt < desk.MIN_WIN_H_PT { w.hPt = desk.MIN_WIN_H_PT }
     if w.wPt > maxW { w.wPt = maxW }
     if w.hPt > maxH { w.hPt = maxH }
     let maxX = max(0, hwPt - w.wPt)
-    let maxY = max(desk.BAR_H_PT, hhPt - w.hPt)
+    let maxY = max(topY, hhPt - botInset - w.hPt)
     if w.xPt < 0 { w.xPt = 0 }
     if w.xPt > maxX { w.xPt = maxX }
-    if w.yPt < desk.BAR_H_PT { w.yPt = desk.BAR_H_PT }
+    if w.yPt < topY { w.yPt = topY }
     if w.yPt > maxY { w.yPt = maxY }
+}
+
+fn clampFloatingWindow(w: mut &desk.DeskWindow, hwPt: int, hhPt: int) {
+    clampFloatingWindowPos(w, hwPt, hhPt, false, false)
 }
 
 fn cancelDeskDrags(st: mut &HostState) {
@@ -965,6 +997,7 @@ fn cancelDeskDrags(st: mut &HostState) {
     st.deskDragWinId = 0
     st.deskDragEdges = 0
     st.deskHoverResizeEdges = 0
+    st.overlayMouseActive = false
     st.draggingMasterWs = -1
     if st.mx.draggingSplitIdx >= 0 {
         if st.mx.draggingSplitIdx < len(st.mx.splits) {
@@ -1385,7 +1418,14 @@ fn deskCycleFocus(st: mut &HostState, delta: int) {
 
 fn deskHitWindowAt(st: &HostState, hi: int, ws: int, hwPt: int, hhPt: int, xPt: float, yPt: float): int {
     let hideBar = wsHideBar(st, ws)
-    if !hideBar && yPt < float(desk.BAR_H_PT) { return -1 }
+    let barBottom = deskBarBottom(st)
+    if !hideBar {
+        if barBottom {
+            if yPt >= float(max(0, hhPt - desk.BAR_H_PT)) { return -1 }
+        } else {
+            if yPt < float(desk.BAR_H_PT) { return -1 }
+        }
+    }
     if st.scratchVisible && hi == st.deskFocusHead {
         let swi = findDeskWinIdx(st, st.scratchWinId)
         if swi >= 0 && st.deskWins[swi].scratchpad {
@@ -1407,7 +1447,7 @@ fn deskHitWindowAt(st: &HostState, hi: int, ws: int, hwPt: int, hhPt: int, xPt: 
     var bestZ = -1
     for i in 0..len(st.deskWins) {
         if !st.deskWins[i].floating || !deskWinVisibleOnHead(st, hi, ws, i) { continue }
-        let fr = desk.effectiveWindowRectEx(&st.deskWins[i], false, hideBar, hwPt, hhPt)
+        let fr = desk.effectiveWindowRectPos(&st.deskWins[i], false, hideBar, barBottom, hwPt, hhPt)
         let hitEdge = !st.deskWins[i].maximized && desk.hitWindowResizeEdges(fr.xPt, fr.yPt, fr.wPt, fr.hPt, xPt, yPt) != 0
         let hitBody = xPt >= float(fr.xPt) && xPt < float(fr.xPt + fr.wPt) &&
                       yPt >= float(fr.yPt) && yPt < float(fr.yPt + fr.hPt)
@@ -1655,10 +1695,11 @@ fn renderHostFrame(st: mut &HostState, host: &platform.PlatHost, wantCap: &str, 
         if st.deskMode {
             vk_backend.syncOutputs(mut &st.bk[0], host)
             ensureHeadArenas(st)
+            deskSyncWorkspaceMeta(st, host)
             st.fb.captureWeb = false
             st.fb.deskMode = true
             let clockNow = time.unixSeconds()
-            let dStatus = st.desk.status.clone()
+            let barBottom = deskBarBottom(st)
             let headCount = min(st.deskHeadCount, len(st.headArenas))
             for hi in 0..headCount {
                 let hm = platform.plat_output_metrics(host, hi)
@@ -1696,9 +1737,10 @@ fn renderHostFrame(st: mut &HostState, host: &platform.PlatHost, wantCap: &str, 
                     st.cfg.background
                 }
 
-                // Clip workspace content below the 28pt LexBar (or y=0 in true fullscreen).
-                let clipTop = if hideBar { 0.0f } else { barHPx }
-                let _wsClip = st.fb.pushClip(0.0f, clipTop, float(hw), float(hh))
+                // Clip workspace content outside the 28pt LexBar (top, bottom, or hidden).
+                let clipTop = if hideBar || barBottom { 0.0f } else { barHPx }
+                let clipBot = if hideBar || !barBottom { float(hh) } else { max(1.0f, float(hh) - barHPx) }
+                let _wsClip = st.fb.pushClip(0.0f, clipTop, float(hw), clipBot)
                 if !(monocle && focusWinId > 0) {
                     let hRootIdx = st.headArenas[hi].lookup(st.mx.rootWidgetId)
                     vk_quads.emitArenaSubtreeAt(mut &st.fb, &st.headArenas[hi], hRootIdx, headScale,
@@ -1713,7 +1755,7 @@ fn renderHostFrame(st: mut &HostState, host: &platform.PlatHost, wantCap: &str, 
                         let fwi = findDeskWinIdx(st, focusWinId)
                         if fwi >= 0 && !st.deskWins[fwi].scratchpad &&
                            (st.deskWins[fwi].workspace == ws || (st.deskWins[fwi].pinned && isFocus)) {
-                            let fr = desk.effectiveWindowRectEx(&st.deskWins[fwi], true, hideBar, hwPt, hhPt)
+                            let fr = desk.effectiveWindowRectPos(&st.deskWins[fwi], true, hideBar, barBottom, hwPt, hhPt)
                             emitDeskWindowComposite(st, fwi, fr, headScale, false,
                                                     isFocus && !st.quakeVisible && !st.scratchVisible,
                                                     true, bellFlash, th, nowRender)
@@ -1725,7 +1767,7 @@ fn renderHostFrame(st: mut &HostState, host: &platform.PlatHost, wantCap: &str, 
                         if st.deskWins[wi].floating || !deskWinVisibleOnHead(st, hi, ws, wi) {
                             continue
                         }
-                        let fr = desk.effectiveWindowRectEx(&st.deskWins[wi], false, hideBar, hwPt, hhPt)
+                        let fr = desk.effectiveWindowRectPos(&st.deskWins[wi], false, hideBar, barBottom, hwPt, hhPt)
                         let wFocused = isFocus && !st.quakeVisible && !st.scratchVisible && focusWinId == st.deskWins[wi].id
                         emitDeskWindowComposite(st, wi, fr, headScale, false, wFocused, false, bellFlash, th, nowRender)
                     }
@@ -1750,7 +1792,7 @@ fn renderHostFrame(st: mut &HostState, host: &platform.PlatHost, wantCap: &str, 
                     }
                     for fi in 0..len(floatIdxs) {
                         let wi = floatIdxs[fi]
-                        let fr = desk.effectiveWindowRectEx(&st.deskWins[wi], false, hideBar, hwPt, hhPt)
+                        let fr = desk.effectiveWindowRectPos(&st.deskWins[wi], false, hideBar, barBottom, hwPt, hhPt)
                         let wFocused = isFocus && !st.quakeVisible && !st.scratchVisible && focusWinId == st.deskWins[wi].id
                         let wMax = st.deskWins[wi].maximized
                         emitDeskWindowComposite(st, wi, fr, headScale, true, wFocused, wMax, bellFlash, th, nowRender)
@@ -1774,7 +1816,7 @@ fn renderHostFrame(st: mut &HostState, host: &platform.PlatHost, wantCap: &str, 
                 // Quake drop-down terminal (42% height directly below LexBar on focused head).
                 if isFocus && st.quakeVisible && st.quakePaneIdx >= 0 &&
                    st.quakePaneIdx < len(st.mx.panes) && st.mx.panes[st.quakePaneIdx].alive {
-                    let qr = quakeRectPt(hwPt, hhPt)
+                    let qr = quakeRectPtPos(hwPt, hhPt, barBottom, hideBar)
                     emitOverlayPaneComposite(st, st.quakePaneIdx, qr, headScale, "Quake Terminal",
                                              true, bellFlash, th, nowRender)
                 }
@@ -1787,12 +1829,10 @@ fn renderHostFrame(st: mut &HostState, host: &platform.PlatHost, wantCap: &str, 
                 let hQos = if hTrust.valid { desk.qosBadgeText(hTrust.qosClass) } else { "INT" }
                 let hTrustTag = desk.trustBadgeText(hTrust)
                 let hTrustKind = desk.trustBadgeKind(hTrust)
-                desk.emitChromeThemedEx(mut &st.fb, mut &st.fsArr[0], hw, hh, headScale, ws,
-                                        &hTitle, &dStatus, clockNow,
-                                        st.desk.launcherOpen && isFocus,
-                                        &st.desk, st.desk.themePickerOpen && isFocus,
-                                        &hLayoutTag, &hQos, &hTrustTag, hTrustKind, hideBar,
-                                        &st.deskTheme, &st.deskCfg)
+                desk.emitChromeFull(mut &st.fb, mut &st.fsArr[0], hw, hh, headScale, ws,
+                                    &hTitle, clockNow, nowRender, isFocus, mut &st.desk,
+                                    &hLayoutTag, &hQos, &hTrustTag, hTrustKind, hideBar,
+                                    &st.deskTheme, &st.deskCfg)
                 vk_backend.syncAtlasAndImagesAllHeads(mut &st.bk[0], mut &st.fb)
                 vk_backend.presentHead(mut &st.bk[0], hi, &st.fb, actBg,
                                        isFocus, st.lastMouseX, st.lastMouseY)
@@ -2344,7 +2384,7 @@ fn main() {
     var initCols = max(1, (metrics.widthPx - 2 * padPx) / max(1, cellW))
     var initRows = max(1, (metrics.heightPx - int(float(tabH0Pt) * scale) - 2 * padPx) / max(1, cellH))
 
-    var notifier = lexterm_notify.newNotifier(cfg.notifications)
+    var notifier = lexterm_notify.newNotifier(if deskFlag { false } else { cfg.notifications })
     var grids: []grid_vt.GridState = []
     var mx = mux.newMuxState()
     var ar = arena.newArena()
@@ -2522,6 +2562,7 @@ fn main() {
         webEnabled: webOn,
         webHub: web.shareHub(&webHub),
         deskMode: deskFlag,
+        deskReadyEmitted: false,
         desk: desk.newDeskState(),
         deskTheme: initDeskTheme,
         deskCfg: initDeskCfg,
@@ -2562,7 +2603,10 @@ fn main() {
         scratchPaneIdx: -1,
         scratchWinId: 0,
         quakeVisible: false,
-        quakePaneIdx: -1
+        quakePaneIdx: -1,
+        lastTelemSec: time.unixSeconds(),
+        lastToastTickNs: 0,
+        overlayMouseActive: false
     }]
 
     gHostStates.with(fn(arr0: mut &[]HostState) {
@@ -2572,6 +2616,9 @@ fn main() {
             st0.proto.deskMode = deskFlag
             if deskFlag || sessionUid > 0 { st0.proto.requireToken = sessionToken.clone() }
             st0.desk.status = desk.statusText()
+            st0.desk.sessionUser = os.envOr("USER", "lex")
+            st0.desk.socketPath = socketPath.clone()
+            if deskFlag { desk.sampleTelemetry(mut &st0.desk) }
             if len(originArg) > 0 { st0.ar.setOrigin(&originArg, true, &sessionArg) }
             if srttMs > 0 { st0.ar.noteSrtt(srttMs) }
             if deskFlag {
@@ -2586,7 +2633,6 @@ fn main() {
         for hi in 0..outCount {
             eprintln("[lexdesk] output=" + hi.toStr() + " workspace=" + deskWs[hi].toStr())
         }
-        eprintln("[lexdesk] LEXDESK_READY")
     }
 
     task.scope(fn(sc: mut &task.Scope) {
@@ -2617,6 +2663,25 @@ fn main() {
                     }
                 }
                 if st.bellUntilNs > 0 && loopNs >= st.bellUntilNs { st.bellUntilNs = 0; st.dirty = true }
+                if st.deskMode {
+                    let nowSec = time.unixSeconds()
+                    if nowSec != st.lastTelemSec {
+                        st.lastTelemSec = nowSec
+                        desk.sampleTelemetry(mut &st.desk)
+                        st.dirty = true
+                    }
+                    if desk.tickOsdAndToasts(mut &st.desk, loopNs) {
+                        st.dirty = true
+                    }
+                    if desk.hasActiveTransientChrome(&st.desk) {
+                        if loopNs - st.lastToastTickNs >= 100000000 {
+                            st.lastToastTickNs = loopNs
+                            if len(st.desk.toasts) > 0 { st.dirty = true }
+                        }
+                    } else {
+                        st.lastToastTickNs = 0
+                    }
+                }
                 if smoke > 0 && st.frames >= smoke { st.running = false }
                 if !st.running {
                     keepGoing = false
@@ -3219,9 +3284,10 @@ fn collectVisibleLeafGeoms(st: &HostState, fh: int, ws: int, hwPt: int, hhPt: in
         }
     }
     let hideBar = wsHideBar(st, ws)
+    let barBottom = deskBarBottom(st)
     for wi in 0..len(st.deskWins) {
         if !deskWinVisibleOnHead(st, fh, ws, wi) { continue }
-        let fr = desk.effectiveWindowRectEx(&st.deskWins[wi], false, hideBar, hwPt, hhPt)
+        let fr = desk.effectiveWindowRectPos(&st.deskWins[wi], false, hideBar, barBottom, hwPt, hhPt)
         if fr.wPt > 0 && fr.hPt > 0 {
             append(mut &out, LeafGeom{
                 leaf: mux.leafDeskWin(st.deskWins[wi].id),
@@ -3399,6 +3465,7 @@ fn deskCycleLayoutMode(st: mut &HostState, ws: int) {
         if sc >= 0 { st.wsLayouts[ws].scrollActiveCol = sc }
     }
     st.desk.layoutTag = wsLayoutTag(st, st.desk.workspace)
+    desk.showOsd(mut &st.desk, &("Layout: " + mux.layoutModeName(nextMode)), time.monotonicNs())
     eprintln("[lexdesk] layout workspace=" + ws.toStr() + " mode=" + mux.layoutModeName(nextMode) +
              " tag=" + mux.layoutModeTag(nextMode))
     st.needRebuild = true
@@ -3718,7 +3785,7 @@ fn deskStowScratchpad(host: mut &platform.PlatHost, st: mut &HostState) {
             st.scratchPaneIdx = pi
             st.mx.syncWorkspaceLayout(mut &st.wsLayouts[ws], workspaceTab(st, ws))
             st.mx.activeTab = workspaceTab(st, ws)
-            if st.mx.activeTab < 0 && hasAliveDeskWinOnWs(st, ws) {
+            if !wsHasLivePane(st, ws) && hasAliveDeskWinOnWs(st, ws) {
                 restoreFocusAfterDeskWinRemoved(st, ws, 0)
             }
             syncDeskFocusToProto(st)
@@ -3836,7 +3903,7 @@ fn deskMoveFocusedToWorkspace(host: mut &platform.PlatHost, st: mut &HostState,
         }
         st.wsFocusWin[targetWs] = 0
         if dstTi >= 0 && dstTi < len(st.mx.tabs) { st.mx.tabs[dstTi].activePane = pi }
-        if workspaceTab(st, srcWs) < 0 && hasAliveDeskWinOnWs(st, srcWs) {
+        if !wsHasLivePane(st, srcWs) && hasAliveDeskWinOnWs(st, srcWs) {
             restoreFocusAfterDeskWinRemoved(st, srcWs, 0)
         }
         eprintln("[lexdesk] moved pane=" + pi.toStr() + " from=" + srcWs.toStr() +
@@ -4009,6 +4076,7 @@ fn deskApplyTheme(host: mut &platform.PlatHost, st: mut &HostState, slug: &str,
     if persist {
         st.deskCfg.theme = st.deskTheme.slug.clone()
         let _saved = desk_theme.saveDeskConfig(&st.deskCfg)
+        desk.showOsd(mut &st.desk, &("Theme: " + st.deskTheme.name), time.monotonicNs())
     }
     st.needRebuild = true
     st.needLayout = true
@@ -4085,8 +4153,560 @@ fn deskCycleWallpaper(st: mut &HostState) {
         return
     }
     if deskLoadWallpaperFile(st, &nextWp) {
-        st.deskCfg.wallpaper = nextWp
+        st.deskCfg.wallpaper = nextWp.clone()
         let _saved = desk_theme.saveDeskConfig(&st.deskCfg)
+        desk.showOsd(mut &st.desk, &("Wallpaper: " + fs.baseName(&nextWp)), time.monotonicNs())
+    }
+}
+
+// ---------------------------------------------------------------- Milestone C Chrome, Omni-Palette, Popups & Screenshots
+
+fn deskSyncWorkspaceMeta(st: mut &HostState, host: &platform.PlatHost) {
+    if len(st.desk.wsOccupied) < 10 { st.desk.wsOccupied = array(10, false) }
+    for w in 1..10 {
+        st.desk.wsOccupied[w] = wsHasLivePane(st, w) || hasAliveDeskWinOnWs(st, w)
+    }
+    let cnt = max(1, platform.plat_output_count(host))
+    st.desk.displayCount = cnt
+    let fm = platform.plat_output_metrics(host, if st.deskFocusHead >= 0 && st.deskFocusHead < cnt { st.deskFocusHead } else { 0 })
+    if cnt == 1 {
+        st.desk.displaySummary = "1x " + max(1, fm.widthPx).toStr() + "x" + max(1, fm.heightPx).toStr()
+    } else {
+        st.desk.displaySummary = cnt.toStr() + "x " + max(1, fm.widthPx).toStr() + "x" + max(1, fm.heightPx).toStr()
+    }
+    var rows: []str = []
+    for hi in 0..cnt {
+        let m = platform.plat_output_metrics(host, hi)
+        let hws = if hi < len(st.deskWorkspaces) && st.deskWorkspaces[hi] > 0 { st.deskWorkspaces[hi] } else { hi + 1 }
+        let tag = if hi == st.deskFocusHead { " *" } else { "" }
+        append(mut &rows, "Head " + hi.toStr() + ": " + max(1, m.widthPx).toStr() + "x" + max(1, m.heightPx).toStr() +
+                          "  WS " + hws.toStr() + tag)
+    }
+    st.desk.displayRows = rows
+}
+
+fn deskClosePopup(st: mut &HostState) {
+    st.desk.activePopup = desk.POPUP_NONE
+    st.desk.popupSelIdx = 0
+    st.desk.popupActions = []
+    st.desk.popupRectW = 0
+    st.desk.popupRectH = 0
+}
+
+fn deskCloseAllModals(st: mut &HostState) {
+    deskClosePopup(st)
+    st.desk.omni.open = false
+    st.desk.launcherOpen = false
+    st.desk.cheatsheet.open = false
+}
+
+fn deskTogglePopup(st: mut &HostState, kind: int, anchorX: int) {
+    if st.desk.activePopup == kind {
+        deskClosePopup(st)
+    } else {
+        deskCloseAllModals(st)
+        st.desk.activePopup = kind
+        st.desk.popupAnchorX = anchorX
+        st.desk.popupSelIdx = 0
+        eprintln("[lexdesk] popup open kind=" + kind.toStr())
+    }
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskToggleBarPos(st: mut &HostState) {
+    st.deskCfg.barPos = if st.deskCfg.barPos == "bottom" { "top" } else { "bottom" }
+    let _saved = desk_theme.saveDeskConfig(&st.deskCfg)
+    desk.showOsd(mut &st.desk, &("LexBar: " + st.deskCfg.barPos), time.monotonicNs())
+    eprintln("[lexdesk] bar_pos=" + st.deskCfg.barPos)
+    st.needRebuild = true
+    st.needLayout = true
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskToggleBarHidden(st: mut &HostState) {
+    st.desk.barHidden = !st.desk.barHidden
+    if st.desk.barHidden { deskClosePopup(st) }
+    desk.showOsd(mut &st.desk, if st.desk.barHidden { "LexBar: Hidden" } else { "LexBar: Shown" }, time.monotonicNs())
+    eprintln("[lexdesk] bar_hidden=" + (if st.desk.barHidden { "true" } else { "false" }))
+    st.needRebuild = true
+    st.needLayout = true
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskToggleDnd(st: mut &HostState) {
+    st.desk.dnd = !st.desk.dnd
+    desk.showOsd(mut &st.desk, if st.desk.dnd { "Do Not Disturb: ON" } else { "Do Not Disturb: OFF" }, time.monotonicNs())
+    eprintln("[lexdesk] dnd=" + (if st.desk.dnd { "true" } else { "false" }))
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskSetLayoutMode(st: mut &HostState, ws: int, mode: int) {
+    if ws < 1 || ws > 9 || ws >= len(st.wsLayouts) || mode < 0 || mode > 4 { return }
+    let oldMode = st.wsLayouts[ws].mode
+    if oldMode != mux.LAYOUT_MONOCLE { st.wsLayouts[ws].prevMode = oldMode }
+    st.wsLayouts[ws].mode = mode
+    st.wsLayouts[ws].fullscreenHideBar = false
+    let ti = workspaceTab(st, ws)
+    st.mx.syncWorkspaceLayout(mut &st.wsLayouts[ws], ti)
+    if mode == mux.LAYOUT_SCROLL {
+        let cur = deskCurrentLeaf(st, ws)
+        let sc = mux.findScrollColForLeaf(&st.wsLayouts[ws], cur)
+        if sc >= 0 { st.wsLayouts[ws].scrollActiveCol = sc }
+    }
+    st.desk.layoutTag = wsLayoutTag(st, st.desk.workspace)
+    desk.showOsd(mut &st.desk, &("Layout: " + mux.layoutModeName(mode)), time.monotonicNs())
+    eprintln("[lexdesk] layout workspace=" + ws.toStr() + " mode=" + mux.layoutModeName(mode) +
+             " tag=" + mux.layoutModeTag(mode))
+    st.needRebuild = true
+    st.needLayout = true
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskSpawnTerminalWithCmd(host: mut &platform.PlatHost, st: mut &HostState, cmdLine: &str) {
+    deskSpawnTerminal(host, st)
+    let pi = st.mx.activePaneIdx()
+    if pi >= 0 && pi < len(st.mx.panes) && st.mx.panes[pi].alive && len(cmdLine) > 0 {
+        let full = cmdLine + "\n"
+        sendPtyStr(host, st.mx.panes[pi].pty, &full, false)
+    }
+}
+
+fn deskOpenOmni(st: mut &HostState, appsOnly: bool) {
+    deskCloseAllModals(st)
+    var items: []desk_omni.OmniItem = []
+
+    // 1. Live Open DeskWindows + bounded DFS NodeArena headings/controls.
+    for wi in 0..len(st.deskWins) {
+        if !st.deskWins[wi].alive { continue }
+        let w = &st.deskWins[wi]
+        let t = if len(w.title) > 0 { w.title.clone() } else { "Window #" + w.id.toStr() }
+        let tr = desk.deskWinTrustInfo(w)
+        let qTag = if tr.valid { desk.qosBadgeText(tr.qosClass) } else { "INT" }
+        let tTag = desk.trustBadgeText(tr)
+        let badge = if len(tTag) > 0 { qTag + "/" + tTag } else { qTag }
+        append(mut &items, desk_omni.OmniItem{
+            kind: desk_omni.OMNI_WINDOW,
+            label: t.clone(),
+            sublabel: "WS " + w.workspace.toStr() + "  pid " + w.peerPid.toStr(),
+            badge: badge,
+            targetId: w.id,
+            auxId: u32(0),
+            actionKey: "win:" + w.id.toStr(),
+            score: 0
+        })
+        let cs = w.clientSlot
+        if cs >= 0 && cs < len(st.clientArenas) && w.rootId != u32(0) {
+            let hdrs = desk_omni.extractArenaHeadings(&st.clientArenas[cs], w.rootId, w.id, &t, 128, 8)
+            for hi in 0..len(hdrs) {
+                append(mut &items, hdrs[hi].clone())
+            }
+        }
+    }
+
+    // 2. Live Open PTY Terminals.
+    for ti in 0..len(st.mx.tabs) {
+        let ws = st.mx.tabs[ti].workspace
+        let ps = st.mx.tabPanes(ti)
+        for piIdx in 0..len(ps) {
+            let pi = ps[piIdx]
+            if pi < 0 || pi >= len(st.mx.panes) || !st.mx.panes[pi].alive { continue }
+            let gi = st.mx.panes[pi].gridIdx
+            var pTitle = "terminal #" + pi.toStr()
+            var pCwd = ""
+            if gi >= 0 && gi < len(st.grids) {
+                if len(st.grids[gi].term.title) > 0 { pTitle = st.grids[gi].term.title.clone() }
+                if len(st.grids[gi].term.cwd) > 0 { pCwd = st.grids[gi].term.cwd.clone() }
+            }
+            let sub = "WS " + ws.toStr() + (if len(pCwd) > 0 { "  " + pCwd } else { "" })
+            append(mut &items, desk_omni.OmniItem{
+                kind: desk_omni.OMNI_PANE,
+                label: pTitle,
+                sublabel: sub,
+                badge: "PTY",
+                targetId: pi,
+                auxId: u32(ws),
+                actionKey: "pane:" + pi.toStr(),
+                score: 0
+            })
+        }
+    }
+
+    // 3. Occupied Workspaces 1..9.
+    for w in 1..10 {
+        var winCount = 0
+        for wi in 0..len(st.deskWins) {
+            if st.deskWins[wi].alive && !st.deskWins[wi].scratchpad && st.deskWins[wi].workspace == w {
+                winCount += 1
+            }
+        }
+        var paneCount = 0
+        let ti = workspaceTab(st, w)
+        if ti >= 0 { paneCount = len(st.mx.tabPanes(ti)) }
+        if winCount > 0 || paneCount > 0 || w == st.desk.workspace {
+            append(mut &items, desk_omni.OmniItem{
+                kind: desk_omni.OMNI_WORKSPACE,
+                label: "Workspace " + w.toStr(),
+                sublabel: winCount.toStr() + " wins, " + paneCount.toStr() + " panes",
+                badge: "WS" + w.toStr(),
+                targetId: w,
+                auxId: u32(0),
+                actionKey: "ws:" + w.toStr(),
+                score: 0
+            })
+        }
+    }
+
+    // 4. Built-in Apps, discovered CLI tools, Themes, Layouts, Actions.
+    desk_omni.appendStandardItems(mut &items)
+
+    st.desk.omni.items = items
+    st.desk.omni.appsOnly = appsOnly
+    st.desk.omni.query = ""
+    st.desk.omni.selIdx = 0
+    st.desk.omni.scrollTop = 0
+    st.desk.omni.open = true
+    st.desk.launcherOpen = true
+    desk_omni.filterOmni(mut &st.desk.omni)
+    eprintln("[lexdesk] omni open items=" + len(st.desk.omni.items).toStr() +
+             " apps_only=" + (if appsOnly { "true" } else { "false" }))
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskJumpToWindow(host: mut &platform.PlatHost, st: mut &HostState, winId: int, focusWidget: u32) {
+    let wi = findDeskWinIdx(st, winId)
+    if wi < 0 { return }
+    if st.deskWins[wi].scratchpad {
+        st.quakeVisible = false
+        st.scratchWinId = winId
+        st.scratchVisible = true
+        if focusWidget != u32(0) {
+            let cs = st.deskWins[wi].clientSlot
+            if cs >= 0 && cs < len(st.clientArenas) {
+                st.clientArenas[cs].setFocus(focusWidget)
+            }
+        }
+        syncDeskFocusToProto(st)
+        eprintln("[lexdesk] omni jump scratchpad win=" + winId.toStr() + " widget=" + int(focusWidget).toStr())
+        st.needLayout = true
+        st.dirty = true
+        st.needImmediate = true
+        return
+    }
+    let ws = st.deskWins[wi].workspace
+    if ws >= 1 && ws <= 9 && ws != st.desk.workspace {
+        deskSwitchWorkspace(host, st, ws)
+    }
+    if ws >= 1 && ws <= 9 { st.wsFocusWin[ws] = winId }
+    if st.deskWins[wi].floating { raiseDeskWin(st, wi) }
+    if focusWidget != u32(0) {
+        let cs = st.deskWins[wi].clientSlot
+        if cs >= 0 && cs < len(st.clientArenas) {
+            st.clientArenas[cs].setFocus(focusWidget)
+        }
+    }
+    syncDeskFocusToProto(st)
+    eprintln("[lexdesk] omni jump win=" + winId.toStr() + " ws=" + ws.toStr() +
+             " widget=" + int(focusWidget).toStr())
+    st.needRebuild = true
+    st.needLayout = true
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskExecuteOmniSelection(host: mut &platform.PlatHost, st: mut &HostState) {
+    if len(st.desk.omni.filtered) == 0 {
+        st.desk.omni.open = false
+        st.desk.launcherOpen = false
+        st.dirty = true
+        return
+    }
+    let si = max(0, min(len(st.desk.omni.filtered) - 1, st.desk.omni.selIdx))
+    let item = st.desk.omni.items[st.desk.omni.filtered[si]].clone()
+    st.desk.omni.open = false
+    st.desk.launcherOpen = false
+
+    if item.kind == desk_omni.OMNI_WINDOW {
+        deskJumpToWindow(host, st, item.targetId, u32(0))
+        return
+    }
+    if item.kind == desk_omni.OMNI_HEADING {
+        deskJumpToWindow(host, st, item.targetId, item.auxId)
+        return
+    }
+    if item.kind == desk_omni.OMNI_PANE {
+        let pi = item.targetId
+        if pi < 0 || pi >= len(st.mx.panes) || !st.mx.panes[pi].alive {
+            st.dirty = true
+            st.needImmediate = true
+            return
+        }
+        let ws = int(item.auxId)
+        if ws >= 1 && ws <= 9 && ws != st.desk.workspace {
+            deskSwitchWorkspace(host, st, ws)
+        }
+        let ti = workspaceTab(st, st.desk.workspace)
+        var inTab = false
+        if ti >= 0 && ti < len(st.mx.tabs) {
+            let tps = st.mx.tabPanes(ti)
+            for tpi in 0..len(tps) {
+                if tps[tpi] == pi { inTab = true; break }
+            }
+        }
+        if inTab {
+            st.mx.tabs[ti].activePane = pi
+            st.mx.activeTab = ti
+            if st.desk.workspace >= 1 && st.desk.workspace <= 9 {
+                st.wsFocusWin[st.desk.workspace] = 0
+            }
+            syncDeskFocusToProto(st)
+            eprintln("[lexdesk] omni jump pane=" + pi.toStr() + " ws=" + st.desk.workspace.toStr())
+            st.needRebuild = true; st.needLayout = true
+        }
+        st.dirty = true; st.needImmediate = true
+        return
+    }
+    if item.kind == desk_omni.OMNI_WORKSPACE {
+        deskSwitchWorkspace(host, st, item.targetId)
+        return
+    }
+    let key = &item.actionKey
+    if strings.startsWith(key, "app:") {
+        let appName = key[4..len(key)].clone()
+        if appName == "terminal" { deskSpawnTerminal(host, st) }
+        else { deskLaunchApp(st, &appName) }
+        return
+    }
+    if strings.startsWith(key, "cli:") {
+        let tool = key[4..len(key)].clone()
+        deskSpawnTerminalWithCmd(host, st, &tool)
+        return
+    }
+    if strings.startsWith(key, "theme:") {
+        let slug = key[6..len(key)].clone()
+        deskApplyTheme(host, st, &slug, true, true)
+        return
+    }
+    if strings.startsWith(key, "layout:") {
+        let m = strings.parseIntOpt(key[7..len(key)]).unwrapOr(0)
+        deskSetLayoutMode(st, st.desk.workspace, m)
+        return
+    }
+    if key == "act:toggle_gaps" {
+        st.deskCfg.gaps = !st.deskCfg.gaps
+        let _saved = desk_theme.saveDeskConfig(&st.deskCfg)
+        desk.showOsd(mut &st.desk, if st.deskCfg.gaps { "Gaps: ON" } else { "Gaps: OFF" }, time.monotonicNs())
+        st.needRebuild = true; st.needLayout = true; st.dirty = true; st.needImmediate = true
+    } else if key == "act:cycle_wallpaper" {
+        deskCycleWallpaper(st)
+    } else if key == "act:toggle_bar_pos" {
+        deskToggleBarPos(st)
+    } else if key == "act:toggle_corners" {
+        st.deskCfg.corners = if st.deskCfg.corners == "sharp" { "rounded" } else { "sharp" }
+        let _saved = desk_theme.saveDeskConfig(&st.deskCfg)
+        desk.showOsd(mut &st.desk, &("Corners: " + st.deskCfg.corners), time.monotonicNs())
+        st.dirty = true; st.needImmediate = true
+    } else if key == "act:centered_single" {
+        deskToggleCenteredSingle(st)
+    } else if key == "act:screenshot_full" {
+        deskTakeScreenshot(host, st, false)
+    } else if key == "act:screenshot_win" {
+        deskTakeScreenshot(host, st, true)
+    } else if key == "act:cheatsheet" {
+        deskOpenCheatsheet(st)
+    } else if key == "act:toggle_dnd" {
+        deskToggleDnd(st)
+    } else if key == "act:power_menu" {
+        let fm = platform.plat_output_metrics(host, st.deskFocusHead)
+        deskTogglePopup(st, desk.POPUP_POWER, max(64, fm.widthPx - 64))
+    } else if key == "act:logout" {
+        eprintln("[lexdesk] logout requested")
+        st.running = false
+    }
+}
+
+fn deskOpenCheatsheet(st: mut &HostState) {
+    deskCloseAllModals(st)
+    st.desk.cheatsheet.query = ""
+    st.desk.cheatsheet.scrollTop = 0
+    st.desk.cheatsheet.open = true
+    desk_omni.filterCheatsheet(mut &st.desk.cheatsheet)
+    eprintln("[lexdesk] cheatsheet open entries=" + len(st.desk.cheatsheet.entries).toStr())
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskCloseCheatsheet(st: mut &HostState) {
+    st.desk.cheatsheet.open = false
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskTakeScreenshot(host: mut &platform.PlatHost, st: mut &HostState, focusedOnly: bool) {
+    if len(st.bk) == 0 { return }
+    let fh = if st.deskFocusHead >= 0 && st.deskFocusHead < st.deskHeadCount { st.deskFocusHead } else { 0 }
+    let hm = platform.plat_output_metrics(host, fh)
+    let headScale = headScaleOf(hm, st.scale)
+    let hwPt = if hm.widthPt > 0 { hm.widthPt } else { max(1, int(float(hm.widthPx) / headScale)) }
+    let hhPt = if hm.heightPt > 0 { hm.heightPt } else { max(1, int(float(hm.heightPx) / headScale)) }
+    let ws = if fh < len(st.deskWorkspaces) && st.deskWorkspaces[fh] > 0 { st.deskWorkspaces[fh] } else { st.desk.workspace }
+    let monocle = wsIsMonocle(st, ws)
+    let hideBar = wsHideBar(st, ws)
+    let barBottom = deskBarBottom(st)
+
+    var w = 0
+    var h = 0
+    var px = vk_backend.copyHeadPixelsBgrx(&st.bk[0], fh, mut &w, mut &h)
+    if w <= 0 || h <= 0 || len(px) < w * h {
+        eprintln("[lexdesk] screenshot skipped (no framebuffer pixels)")
+        return
+    }
+
+    // Respect POLICY_SCREEN_CAPTURE_PROTECT: redact any protected visible DeskWindow!
+    var redacts: []screenshot.RedactRect = []
+    let focusWinId = if ws >= 1 && ws <= 9 && ws < len(st.wsFocusWin) { st.wsFocusWin[ws] } else { 0 }
+    for wi in 0..len(st.deskWins) {
+        if !st.deskWins[wi].alive { continue }
+        let cs = st.deskWins[wi].clientSlot
+        if cs < 0 || cs >= len(st.clientArenas) { continue }
+        if !st.clientArenas[cs].policyEnabled(u32(arena.POLICY_SCREEN_CAPTURE_PROTECT)) { continue }
+        let isScratch = st.scratchVisible && st.deskWins[wi].scratchpad && st.deskWins[wi].id == st.scratchWinId
+        if !isScratch && !deskWinVisibleOnHead(st, fh, ws, wi) { continue }
+        if monocle && !isScratch && focusWinId != st.deskWins[wi].id { continue }
+        let isMono = monocle && focusWinId == st.deskWins[wi].id
+        let fr = if isScratch {
+            scratchRectPt(hwPt, hhPt)
+        } else {
+            desk.effectiveWindowRectPos(&st.deskWins[wi], isMono, hideBar, barBottom, hwPt, hhPt)
+        }
+        // Conservative floor/ceil pixel bounds matching snapPx so fractional HiDPI scales never leak a 1px edge.
+        let rx0 = min(int(vk_quads.snapPx(float(fr.xPt), headScale)), int(float(fr.xPt) * headScale))
+        let ry0 = min(int(vk_quads.snapPx(float(fr.yPt), headScale)), int(float(fr.yPt) * headScale))
+        let rx1 = max(int(vk_quads.snapPx(float(fr.xPt + fr.wPt), headScale)), int((float(fr.xPt + fr.wPt) * headScale).ceil()))
+        let ry1 = max(int(vk_quads.snapPx(float(fr.yPt + fr.hPt), headScale)), int((float(fr.yPt + fr.hPt) * headScale).ceil()))
+        append(mut &redacts, screenshot.RedactRect{
+            xPx: rx0, yPx: ry0, wPx: max(0, rx1 - rx0), hPx: max(0, ry1 - ry0)
+        })
+    }
+    if len(redacts) > 0 {
+        screenshot.redactPixelsBgrx(mut &px, w, h, &redacts, screenshot.DEFAULT_REDACT_BGRX)
+    }
+
+    var encW = w
+    var encH = h
+    var encPx = px
+    if focusedOnly {
+        var haveCrop = false
+        var cropFr = desk.ContentRect{xPt: 0, yPt: 0, wPt: 0, hPt: 0}
+        if st.scratchVisible && st.scratchWinId > 0 {
+            let swi = findDeskWinIdx(st, st.scratchWinId)
+            if swi >= 0 && st.deskWins[swi].scratchpad {
+                cropFr = scratchRectPt(hwPt, hhPt)
+                haveCrop = true
+            }
+        }
+        if !haveCrop {
+            let fwi = wsFocusedDeskWinIdx(st, ws)
+            if fwi >= 0 {
+                let isMono = monocle && focusWinId == st.deskWins[fwi].id
+                cropFr = desk.effectiveWindowRectPos(&st.deskWins[fwi], isMono, hideBar, barBottom, hwPt, hhPt)
+                haveCrop = true
+            }
+        }
+        if haveCrop {
+            let cx0 = int(vk_quads.snapPx(float(cropFr.xPt), headScale))
+            let cy0 = int(vk_quads.snapPx(float(cropFr.yPt), headScale))
+            let cx1 = int(vk_quads.snapPx(float(cropFr.xPt + cropFr.wPt), headScale))
+            let cy1 = int(vk_quads.snapPx(float(cropFr.yPt + cropFr.hPt), headScale))
+            var cw = 0
+            var ch = 0
+            let cropped = screenshot.cropPixelsBgrx(&encPx, encW, encH,
+                                                    cx0, cy0, max(1, cx1 - cx0), max(1, cy1 - cy0),
+                                                    mut &cw, mut &ch)
+            if cw > 0 && ch > 0 && len(cropped) == cw * ch {
+                encPx = cropped
+                encW = cw
+                encH = ch
+            }
+        }
+    }
+
+    let pngBytes = screenshot.encodePngBgrx(&encPx, encW, encH)
+    var homeDir = os.envOr("HOME", "")
+    if len(homeDir) == 0 { homeDir = "/mnt/home/lex" }
+    let picDir = homeDir + "/Pictures"
+    let ts = time.unixSeconds()
+    let nowNs = time.monotonicNs()
+    match screenshot.saveScreenshotAtomic(&picDir, "shot", ts, &pngBytes) {
+        Ok(savedPath) {
+            let base = fs.baseName(&savedPath)
+            desk.showOsd(mut &st.desk, "Screenshot saved", nowNs)
+            let _pushed = desk.pushToast(mut &st.desk, protocol_wire.NOTIFY_URGENCY_NORMAL, 4500,
+                                         "Screenshot saved", &base, nowNs)
+            eprintln("[lexdesk] screenshot saved path=" + savedPath + " bytes=" + len(pngBytes).toStr() +
+                     " size=" + encW.toStr() + "x" + encH.toStr())
+        }
+        Err(err) {
+            desk.showOsd(mut &st.desk, "Screenshot failed", nowNs)
+            eprintln("[lexdesk] screenshot failed: " + err)
+        }
+    }
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn deskExecutePopupAction(host: mut &platform.PlatHost, st: mut &HostState, act: &str, arg: int) {
+    deskClosePopup(st)
+    if act == "launch_taskman" {
+        deskLaunchApp(st, "lexui_taskman")
+    } else if act == "launch_htop" {
+        deskLaunchApp(st, "lexui_htop")
+    } else if act == "focus_head" {
+        let count = platform.plat_output_count(host)
+        if arg >= 0 && arg < count && arg < len(st.deskWorkspaces) {
+            st.deskFocusHead = arg
+            platform.plat_output_set_focus(host, arg)
+            st.desk.workspace = st.deskWorkspaces[arg]
+            st.desk.layoutTag = wsLayoutTag(st, st.desk.workspace)
+            syncWorkspaceApp(st)
+            syncDeskFocusToProto(st)
+            st.mx.activeTab = workspaceTab(st, st.desk.workspace)
+            st.needRebuild = true; st.needLayout = true
+        }
+    } else if act == "logout" {
+        eprintln("[lexdesk] logout via power popup")
+        st.running = false
+    } else if act == "toggle_bar_pos" {
+        deskToggleBarPos(st)
+    } else if act == "screenshot" {
+        deskTakeScreenshot(host, st, false)
+    } else if act == "poweroff" {
+        eprintln("[lexdesk] poweroff requested via power popup")
+        let cmd = proc.command("/bin/lexpoweroff", [])
+        match proc.start(&cmd) {
+            Ok(ch0) { var ch = ch0; let _p = ch.release() }
+            Err(e) { eprintln("[lexdesk] lexpoweroff failed: " + e.toStr()) }
+        }
+    }
+    st.dirty = true
+    st.needImmediate = true
+}
+
+fn drainProtoNotifs(st: mut &HostState, nowNs: int) {
+    if len(st.proto.pendingNotifs) == 0 { return }
+    let list = st.proto.pendingNotifs.clone()
+    st.proto.pendingNotifs = []
+    for i in 0..len(list) {
+        let n = &list[i]
+        let shown = desk.pushToast(mut &st.desk, n.urgency, n.timeoutMs, &n.title, &n.body, nowNs)
+        eprintln("[lexdesk] notify title=" + n.title + " urgency=" + n.urgency.toStr() +
+                 " shown=" + (if shown { "true" } else { "false" }))
+        st.dirty = true
     }
 }
 
@@ -4094,7 +4714,8 @@ fn deskHandleKey(host: mut &platform.PlatHost, st: mut &HostState, ev: plat_type
     if !st.deskMode { return false }
     let action = int(ev.c >> 16)
     if action == 3 {
-        return st.desk.themePickerOpen || st.desk.launcherOpen
+        return st.desk.themePickerOpen || st.desk.omni.open ||
+               st.desk.cheatsheet.open || st.desk.activePopup != desk.POPUP_NONE
     }
     let key = int(ev.a)
     let mods = int(ev.c & u32(0xFFFF))
@@ -4109,8 +4730,16 @@ fn deskHandleKey(host: mut &platform.PlatHost, st: mut &HostState, ev: plat_type
     var lower = key
     if lower >= 65 && lower <= 90 { lower += 32 }
 
-    // Interactive Theme Picker overlay (Super+Ctrl+T).
     let willEmitIme = key >= 32 && key < 127 && (mods & 0x300) == 0 && (mods & 0xC00) == 0
+
+    // PrintScreen (SDLK_PRINTSCREEN = 0x40000046): full screen or focused window with Super.
+    if key == 0x40000046 {
+        st.deskSwallowIme = false
+        deskTakeScreenshot(host, st, superDown)
+        return true
+    }
+
+    // Interactive Theme Picker overlay (Super+Ctrl+T).
     if st.desk.themePickerOpen {
         st.deskSwallowIme = willEmitIme
         let count = len(st.desk.themePickerSlugs)
@@ -4137,63 +4766,162 @@ fn deskHandleKey(host: mut &platform.PlatHost, st: mut &HostState, ev: plat_type
         return true
     }
 
-    // Handle Super+Ctrl+T / Super+Ctrl+Space BEFORE launcher single-key shortcuts.
+    // Live-indexed Omni-Palette (Super+Space / Super+Alt+Space).
+    if st.desk.omni.open {
+        if key == 0x1B || (mod && !ctrlDown && !shiftDown && key == 32) {
+            st.deskSwallowIme = willEmitIme
+            st.desk.omni.open = false
+            st.desk.launcherOpen = false
+            st.dirty = true
+            st.needImmediate = true
+            return true
+        }
+        if key == 0x0D {
+            st.deskSwallowIme = false
+            deskExecuteOmniSelection(host, st)
+            return true
+        }
+        if key == 0x08 || key == 0x7F {
+            st.deskSwallowIme = false
+            if len(st.desk.omni.query) > 0 {
+                st.desk.omni.query = st.desk.omni.query[0..(len(st.desk.omni.query) - 1)].clone()
+                desk_omni.filterOmni(mut &st.desk.omni)
+                st.dirty = true
+                st.needImmediate = true
+            }
+            return true
+        }
+        if ctrlDown && lower == 117 { // Ctrl+U clear query
+            st.deskSwallowIme = willEmitIme
+            st.desk.omni.query = ""
+            desk_omni.filterOmni(mut &st.desk.omni)
+            st.dirty = true
+            st.needImmediate = true
+            return true
+        }
+        if key == 0x40000051 || (key == 0x09 && !shiftDown) || (ctrlDown && lower == 110) { // Down / Tab / Ctrl+N
+            st.deskSwallowIme = willEmitIme
+            desk_omni.moveOmniSel(mut &st.desk.omni, 1)
+            st.dirty = true
+            st.needImmediate = true
+            return true
+        }
+        if key == 0x40000052 || (key == 0x09 && shiftDown) || (ctrlDown && lower == 112) { // Up / Shift+Tab / Ctrl+P
+            st.deskSwallowIme = willEmitIme
+            desk_omni.moveOmniSel(mut &st.desk.omni, -1)
+            st.dirty = true
+            st.needImmediate = true
+            return true
+        }
+        // Let plain printable characters flow into ImeCommit, but swallow Ctrl/Alt/Super chords!
+        st.deskSwallowIme = (ctrlDown || altDown || mod) && willEmitIme
+        return true
+    }
+
+    // Searchable Keybindings Cheatsheet (Super+K).
+    if st.desk.cheatsheet.open {
+        if key == 0x1B || (mod && !shiftDown && lower == 107) {
+            st.deskSwallowIme = willEmitIme
+            deskCloseCheatsheet(st)
+            return true
+        }
+        if key == 0x08 || key == 0x7F {
+            st.deskSwallowIme = false
+            if len(st.desk.cheatsheet.query) > 0 {
+                st.desk.cheatsheet.query = st.desk.cheatsheet.query[0..(len(st.desk.cheatsheet.query) - 1)].clone()
+                desk_omni.filterCheatsheet(mut &st.desk.cheatsheet)
+                st.dirty = true
+                st.needImmediate = true
+            }
+            return true
+        }
+        if key == 0x40000051 || key == 0x4000004E { // Down / PgDn
+            st.deskSwallowIme = false
+            let step = if key == 0x4000004E { 6 } else { 1 }
+            let maxTop = max(0, len(st.desk.cheatsheet.filtered) - 4)
+            st.desk.cheatsheet.scrollTop = min(maxTop, st.desk.cheatsheet.scrollTop + step)
+            st.dirty = true; st.needImmediate = true
+            return true
+        }
+        if key == 0x40000052 || key == 0x4000004B { // Up / PgUp
+            st.deskSwallowIme = false
+            let step = if key == 0x4000004B { 6 } else { 1 }
+            st.desk.cheatsheet.scrollTop = max(0, st.desk.cheatsheet.scrollTop - step)
+            st.dirty = true; st.needImmediate = true
+            return true
+        }
+        st.deskSwallowIme = (ctrlDown || altDown || mod) && willEmitIme
+        return true
+    }
+
+    // Anchored LexBar Popup Card (Esc dismisses; Up/Down/Enter navigates Power popup).
+    if st.desk.activePopup != desk.POPUP_NONE {
+        st.deskSwallowIme = willEmitIme
+        if key == 0x1B || (mod && key == 0x1B) {
+            deskClosePopup(st)
+            st.dirty = true; st.needImmediate = true
+            return true
+        }
+        if st.desk.activePopup == desk.POPUP_POWER {
+            if key == 0x40000051 || lower == 106 {
+                st.desk.popupSelIdx = (st.desk.popupSelIdx + 1) % 4
+                st.dirty = true; st.needImmediate = true
+                return true
+            }
+            if key == 0x40000052 || lower == 107 {
+                st.desk.popupSelIdx = (st.desk.popupSelIdx + 3) % 4
+                st.dirty = true; st.needImmediate = true
+                return true
+            }
+            if key == 0x0D && st.desk.popupSelIdx >= 0 && st.desk.popupSelIdx < len(st.desk.popupActions) {
+                let act = st.desk.popupActions[st.desk.popupSelIdx].action.clone()
+                let arg = st.desk.popupActions[st.desk.popupSelIdx].arg
+                deskExecutePopupAction(host, st, &act, arg)
+                return true
+            }
+        }
+        if !mod { return true }
+        deskClosePopup(st)
+    }
+
+    // Handle Super+Ctrl+T / Super+Ctrl+Space BEFORE general shortcuts.
     if mod && ctrlDown && lower == 116 { // Super+Ctrl+T: live Theme Picker
         st.deskSwallowIme = willEmitIme
+        deskCloseAllModals(st)
         deskOpenThemePicker(st)
         return true
     }
     if mod && ctrlDown && key == 32 { // Super+Ctrl+Space: cycle wallpaper
         st.deskSwallowIme = willEmitIme
-        st.desk.launcherOpen = false
+        deskCloseAllModals(st)
         deskCycleWallpaper(st)
         return true
     }
 
-    if st.desk.launcherOpen {
-        if key == 0x1B {
-            st.deskSwallowIme = willEmitIme
-            st.desk.launcherOpen = false; st.dirty = true; st.needImmediate = true
-            return true
-        }
-        if !mod && !ctrlDown {
-            if key == 0x0D {
-                st.deskSwallowIme = willEmitIme
-                st.desk.launcherOpen = false
-                deskSpawnTerminal(host, st)
-                return true
-            }
-            if lower == 116 {
-                st.deskSwallowIme = willEmitIme
-                st.desk.launcherOpen = false
-                deskLaunchApp(st, "lexui_taskman")
-                return true
-            }
-            if lower == 97 {
-                st.deskSwallowIme = willEmitIme
-                st.desk.launcherOpen = false
-                deskLaunchApp(st, "lexui_lxa")
-                return true
-            }
-            if lower == 115 {
-                st.deskSwallowIme = willEmitIme
-                st.desk.launcherOpen = false
-                deskLaunchApp(st, "sqlstudio")
-                return true
-            }
-            if lower == 104 {
-                st.deskSwallowIme = willEmitIme
-                st.desk.launcherOpen = false
-                deskLaunchApp(st, "lexui_htop")
-                return true
-            }
-        }
-        if !mod {
-            st.deskSwallowIme = willEmitIme
-            return true
-        }
-    }
     if !mod { st.deskSwallowIme = false; return false }
+    if key == 0x1B { // Super+Escape: toggle Power Popup
+        let fm = platform.plat_output_metrics(host, st.deskFocusHead)
+        deskTogglePopup(st, desk.POPUP_POWER, max(64, fm.widthPx - 64))
+        return true
+    }
+    if ctrlDown && lower == 100 { // Super+Ctrl+D: toggle Do Not Disturb
+        deskToggleDnd(st)
+        return true
+    }
+    if lower == 110 { // N: dismiss top toast / Ctrl+Shift+N: dismiss all toasts
+        if ctrlDown && hasShift {
+            if desk.dismissAllToasts(mut &st.desk) {
+                eprintln("[lexdesk] toasts dismissed=all")
+                st.dirty = true; st.needImmediate = true
+            }
+        } else {
+            if desk.dismissTopToast(mut &st.desk) {
+                eprintln("[lexdesk] toasts dismissed=top")
+                st.dirty = true; st.needImmediate = true
+            }
+        }
+        return true
+    }
     if ctrlDown && !hasShift && (key == 0x08 || key == 0x7F) { // Super+Ctrl+Backspace: centered single-window
         deskToggleCenteredSingle(st)
         return true
@@ -4201,6 +4929,7 @@ fn deskHandleKey(host: mut &platform.PlatHost, st: mut &HostState, ev: plat_type
     if shiftDown && (key == 0x08 || key == 0x7F) { // Super+Shift+Backspace: toggle gaps live
         st.deskCfg.gaps = !st.deskCfg.gaps
         let _saved = desk_theme.saveDeskConfig(&st.deskCfg)
+        desk.showOsd(mut &st.desk, if st.deskCfg.gaps { "Gaps: ON" } else { "Gaps: OFF" }, time.monotonicNs())
         eprintln("[lexdesk] gaps=" + (if st.deskCfg.gaps { "true" } else { "false" }))
         st.needRebuild = true
         st.needLayout = true
@@ -4254,8 +4983,9 @@ fn deskHandleKey(host: mut &platform.PlatHost, st: mut &HostState, ev: plat_type
         deskToggleQuake(host, st)
         return true
     }
-    if lower == 115 { // S: Scratchpad toggle / Super+Alt+S: stow/unstow
-        if hasAlt { deskStowScratchpad(host, st) }
+    if lower == 115 { // S: Scratchpad / Super+Alt+S: stow / Super+Shift+S: screenshot focused window
+        if hasShift { deskTakeScreenshot(host, st, true) }
+        else if hasAlt { deskStowScratchpad(host, st) }
         else { deskToggleScratchpad(host, st) }
         return true
     }
@@ -4360,7 +5090,11 @@ fn deskHandleKey(host: mut &platform.PlatHost, st: mut &HostState, ev: plat_type
         if hasShift { deskSwapDir(host, st, DIR_RIGHT) } else { deskFocusDir(host, st, DIR_RIGHT) }
         return true
     }
-    if lower == 107 || key == 0x40000052 { // K / Up
+    if lower == 107 && !hasShift { // Super+K: Keybindings Cheatsheet
+        deskOpenCheatsheet(st)
+        return true
+    }
+    if lower == 107 || key == 0x40000052 { // Shift+K / Up
         if hasShift { deskSwapDir(host, st, DIR_UP) } else { deskFocusDir(host, st, DIR_UP) }
         return true
     }
@@ -4377,10 +5111,14 @@ fn deskHandleKey(host: mut &platform.PlatHost, st: mut &HostState, ev: plat_type
         }
         return true
     }
-    if !ctrlDown && key == 32 { // Space: launcher palette
-        st.desk.launcherOpen = !st.desk.launcherOpen
-        st.dirty = true
-        st.needImmediate = true
+    if !ctrlDown && key == 32 { // Space: Omni-Palette / Alt+Space: Apps Launcher / Shift+Space: Toggle Bar
+        if hasShift {
+            deskToggleBarHidden(st)
+        } else if hasAlt {
+            deskOpenOmni(st, true)
+        } else {
+            deskOpenOmni(st, false)
+        }
         return true
     }
     if !ctrlDown && lower == 116 { // T: Taskman
@@ -4424,7 +5162,7 @@ fn deskWinContentRectOnHead(st: &HostState, host: &platform.PlatHost, wi: int): 
     }
     let monocle = wsIsMonocle(st, ws) && st.wsFocusWin[ws] == st.deskWins[wi].id
     let hideBar = wsHideBar(st, ws)
-    let fr = desk.effectiveWindowRectEx(&st.deskWins[wi], monocle, hideBar, hsz[0], hsz[1])
+    let fr = desk.effectiveWindowRectPos(&st.deskWins[wi], monocle, hideBar, deskBarBottom(st), hsz[0], hsz[1])
     return desk.contentRectFromFrame(fr.xPt, fr.yPt, fr.wPt, fr.hPt, st.deskWins[wi].floating && !monocle)
 }
 
@@ -4639,14 +5377,14 @@ fn deskHandleAppKey(host: mut &platform.PlatHost, st: mut &HostState,
     return true
 }
 
-fn overlayPaneHitOrigin(st: &HostState, hwPt: int, hhPt: int, headScale: float,
+fn overlayPaneHitOrigin(st: &HostState, ws: int, hwPt: int, hhPt: int, headScale: float,
                         xPt: float, yPt: float, requireInside: bool): []int {
     let borderPx = max(1.0f, vk_quads.snapPx(float(max(1, st.deskCfg.borderSize)), headScale))
     let hdrPx = vk_quads.snapPx(float(desk.TILED_TITLE_H_PT), headScale)
     let padPx = int(float(st.padPt) * headScale)
     if st.quakeVisible && st.quakePaneIdx >= 0 && st.quakePaneIdx < len(st.mx.panes) &&
        st.mx.panes[st.quakePaneIdx].alive {
-        let qr = quakeRectPt(hwPt, hhPt)
+        let qr = quakeRectPtPos(hwPt, hhPt, deskBarBottom(st), wsHideBar(st, ws))
         let inside = xPt >= float(qr.xPt) && xPt < float(qr.xPt + qr.wPt) &&
                      yPt >= float(qr.yPt) && yPt < float(qr.yPt + qr.hPt)
         if inside || !requireInside {
@@ -4677,8 +5415,18 @@ fn deskHandlePointerMove(host: mut &platform.PlatHost, st: mut &HostState,
     st.lastMouseX = pmx
     st.lastMouseY = pmy
     st.pointerMoved = true
-    if st.desk.themePickerOpen || st.desk.launcherOpen {
+    if st.desk.themePickerOpen || st.desk.cheatsheet.open || st.desk.activePopup != desk.POPUP_NONE {
         st.deskHoverResizeEdges = 0
+        return
+    }
+    if st.desk.omni.open {
+        st.deskHoverResizeEdges = 0
+        let hit = desk_omni.hitOmniPalettePx(&st.desk.omni, pmx, pmy)
+        if hit >= 0 && hit < len(st.desk.omni.filtered) && hit != st.desk.omni.selIdx {
+            st.desk.omni.selIdx = hit
+            st.dirty = true
+            st.needImmediate = true
+        }
         return
     }
     let fh = if st.deskFocusHead >= 0 && st.deskFocusHead < st.deskHeadCount { st.deskFocusHead } else { 0 }
@@ -4691,7 +5439,7 @@ fn deskHandlePointerMove(host: mut &platform.PlatHost, st: mut &HostState,
     let yPt = float(pmy) / headScale
 
     if st.deskDragMode == 0 && st.deskActiveWinId == 0 && st.mx.draggingSplitIdx < 0 && st.draggingMasterWs < 1 {
-        let ovHit = overlayPaneHitOrigin(st, hwPt, hhPt, headScale, xPt, yPt, true)
+        let ovHit = overlayPaneHitOrigin(st, ws, hwPt, hhPt, headScale, xPt, yPt, !st.overlayMouseActive)
         if len(ovHit) == 3 {
             let opi = ovHit[0]
             let ogi = st.mx.panes[opi].gridIdx
@@ -4706,10 +5454,14 @@ fn deskHandlePointerMove(host: mut &platform.PlatHost, st: mut &HostState,
     if st.deskDragMode == 1 {
         let wi = findDeskWinIdx(st, st.deskDragWinId)
         if wi >= 0 && st.deskWins[wi].floating && st.deskWins[wi].workspace == ws {
+            let hideBar = wsHideBar(st, ws)
+            let barBottom = deskBarBottom(st)
+            let minY = if hideBar || barBottom { 0 } else { desk.BAR_H_PT }
+            let botInset = if hideBar || !barBottom { 0 } else { desk.BAR_H_PT }
             let dx = int(xPt) - int(st.deskDragStartXPt)
             let dy = int(yPt) - int(st.deskDragStartYPt)
             let nx = max(0, min(max(0, hwPt - st.deskWins[wi].wPt), st.deskDragOrigX + dx))
-            let ny = max(desk.BAR_H_PT, min(max(desk.BAR_H_PT, hhPt - st.deskWins[wi].hPt), st.deskDragOrigY + dy))
+            let ny = max(minY, min(max(minY, hhPt - botInset - st.deskWins[wi].hPt), st.deskDragOrigY + dy))
             if nx != st.deskWins[wi].xPt || ny != st.deskWins[wi].yPt {
                 st.deskWins[wi].xPt = nx
                 st.deskWins[wi].yPt = ny
@@ -4726,6 +5478,11 @@ fn deskHandlePointerMove(host: mut &platform.PlatHost, st: mut &HostState,
     if st.deskDragMode == 2 {
         let wi = findDeskWinIdx(st, st.deskDragWinId)
         if wi >= 0 && st.deskWins[wi].floating && st.deskWins[wi].workspace == ws {
+            let hideBar = wsHideBar(st, ws)
+            let barBottom = deskBarBottom(st)
+            let topInset = if hideBar || barBottom { 0 } else { desk.BAR_H_PT }
+            let botInset = if hideBar || !barBottom { 0 } else { desk.BAR_H_PT }
+            let maxBottom = max(topInset + desk.MIN_WIN_H_PT, hhPt - botInset)
             let dx = int(xPt) - int(st.deskDragStartXPt)
             let dy = int(yPt) - int(st.deskDragStartYPt)
             let edges = st.deskDragEdges
@@ -4742,12 +5499,12 @@ fn deskHandlePointerMove(host: mut &platform.PlatHost, st: mut &HostState,
                 nw = max(desk.MIN_WIN_W_PT, min(hwPt - nx, st.deskDragOrigW + dx))
             }
             if (edges & desk.EDGE_TOP) != 0 {
-                let maxTop = min(max(desk.BAR_H_PT, hhPt - desk.MIN_WIN_H_PT), st.deskDragOrigY + st.deskDragOrigH - desk.MIN_WIN_H_PT)
-                ny = max(desk.BAR_H_PT, min(maxTop, st.deskDragOrigY + dy))
-                nh = max(desk.MIN_WIN_H_PT, min(hhPt - ny, st.deskDragOrigY + st.deskDragOrigH - ny))
+                let maxTop = min(max(topInset, maxBottom - desk.MIN_WIN_H_PT), st.deskDragOrigY + st.deskDragOrigH - desk.MIN_WIN_H_PT)
+                ny = max(topInset, min(maxTop, st.deskDragOrigY + dy))
+                nh = max(desk.MIN_WIN_H_PT, min(maxBottom - ny, st.deskDragOrigY + st.deskDragOrigH - ny))
             }
             if (edges & desk.EDGE_BOTTOM) != 0 {
-                nh = max(desk.MIN_WIN_H_PT, min(hhPt - ny, st.deskDragOrigH + dy))
+                nh = max(desk.MIN_WIN_H_PT, min(maxBottom - ny, st.deskDragOrigH + dy))
             }
             if nx != st.deskWins[wi].xPt || ny != st.deskWins[wi].yPt ||
                nw != st.deskWins[wi].wPt || nh != st.deskWins[wi].hPt {
@@ -4869,10 +5626,11 @@ fn deskHandlePointerMove(host: mut &platform.PlatHost, st: mut &HostState,
         let fr = if st.deskWins[hitWi].scratchpad {
             scratchRectPt(hwPt, hhPt)
         } else {
-            desk.effectiveWindowRectEx(&st.deskWins[hitWi], monocle, hideBar, hwPt, hhPt)
+            desk.effectiveWindowRectPos(&st.deskWins[hitWi], monocle, hideBar, deskBarBottom(st), hwPt, hhPt)
         }
         let contR = desk.contentRectFromFrame(fr.xPt, fr.yPt, fr.wPt, fr.hPt, (isFloat || st.deskWins[hitWi].scratchpad) && !monocle)
-        if isFloat && !isMax && !monocle && desk.hitWindowButton(fr.xPt, fr.yPt, fr.wPt, fr.hPt, true, xPt, yPt) == desk.WIN_BTN_NONE {
+        if isFloat && !isMax && !monocle && !st.deskWins[hitWi].scratchpad &&
+           desk.hitWindowButton(fr.xPt, fr.yPt, fr.wPt, fr.hPt, true, xPt, yPt) == desk.WIN_BTN_NONE {
             st.deskHoverResizeEdges = desk.hitWindowResizeEdges(fr.xPt, fr.yPt, fr.wPt, fr.hPt, xPt, yPt)
         }
         if cs >= 0 && cs < len(st.clientArenas) && rootId != u32(0) &&
@@ -4978,15 +5736,59 @@ fn deskHandlePointerButton(host: mut &platform.PlatHost, st: mut &HostState,
         st.needImmediate = true
         return
     }
-    if st.desk.launcherOpen {
+    if st.desk.omni.open {
         if down && button == 1 {
-            if !desk.hitLauncherCardPx(hm.widthPx, hm.heightPx, headScale, pmx, pmy) {
+            let hit = desk_omni.hitOmniPalettePx(&st.desk.omni, pmx, pmy)
+            if hit == -2 {
+                st.desk.omni.open = false
                 st.desk.launcherOpen = false
                 st.dirty = true
+            } else if hit >= 0 && hit < len(st.desk.omni.filtered) {
+                st.desk.omni.selIdx = hit
+                deskExecuteOmniSelection(host, st)
             }
         }
         st.needImmediate = true
         return
+    }
+    if st.desk.cheatsheet.open {
+        if down && button == 1 {
+            if !desk_omni.hitKeybindCheatsheetPx(&st.desk.cheatsheet, pmx, pmy) {
+                deskCloseCheatsheet(st)
+            }
+        }
+        st.needImmediate = true
+        return
+    }
+    if st.desk.activePopup != desk.POPUP_NONE {
+        if down && button == 1 {
+            let actIdx = desk.hitPopupActionPx(&st.desk, pmx, pmy)
+            if actIdx >= 0 && actIdx < len(st.desk.popupActions) {
+                let act = st.desk.popupActions[actIdx].action.clone()
+                let arg = st.desk.popupActions[actIdx].arg
+                deskExecutePopupAction(host, st, &act, arg)
+                return
+            }
+            if !desk.hitPopupCardPx(&st.desk, pmx, pmy) {
+                // Keep activePopup intact when clicking the LexBar so clicking the active
+                // popup's own slot toggles it OFF cleanly, and clicking another slot switches/closes.
+                let hideBar0 = wsHideBar(st, ws)
+                if !hideBar0 && desk.isPointInBarPx(hm.heightPx, headScale, deskBarBottom(st), pmy) {
+                    // Fall through to LexBar slot click handler below!
+                } else {
+                    deskClosePopup(st)
+                    st.dirty = true
+                    st.needImmediate = true
+                    return
+                }
+            } else {
+                st.needImmediate = true
+                return
+            }
+        } else {
+            st.needImmediate = true
+            return
+        }
     }
 
     if !down {
@@ -5097,7 +5899,12 @@ fn deskHandlePointerButton(host: mut &platform.PlatHost, st: mut &HostState,
             st.needImmediate = true
             return
         }
-        let ovRel = overlayPaneHitOrigin(st, hwPt, hhPt, headScale, xPt, yPt, false)
+        let ovRelIn = overlayPaneHitOrigin(st, ws, hwPt, hhPt, headScale, xPt, yPt, true)
+        var ovRel: []int = ovRelIn
+        if len(ovRel) == 0 && st.overlayMouseActive {
+            ovRel = overlayPaneHitOrigin(st, ws, hwPt, hhPt, headScale, xPt, yPt, false)
+        }
+        st.overlayMouseActive = false
         if len(ovRel) == 3 {
             let opi = ovRel[0]
             let ogi = st.mx.panes[opi].gridIdx
@@ -5118,21 +5925,55 @@ fn deskHandlePointerButton(host: mut &platform.PlatHost, st: mut &HostState,
     }
 
     // Button press (down == true).
+    // Click on a notification toast dismisses it cleanly.
+    if button == 1 {
+        let hitTid = desk.hitToastPx(&st.desk, pmx, pmy)
+        if hitTid > 0 {
+            let _d = desk.dismissToastById(mut &st.desk, hitTid)
+            st.dirty = true
+            st.needImmediate = true
+            return
+        }
+    }
+
     let hideBar = wsHideBar(st, ws)
-    if !hideBar && yPt < float(desk.BAR_H_PT) {
+    if !hideBar && desk.isPointInBarPx(hm.heightPx, headScale, deskBarBottom(st), pmy) {
         if button == 1 {
-            let pillWs = desk.hitWorkspacePillPx(pmx, pmy, headScale)
-            if pillWs >= 1 && pillWs <= 9 {
-                deskSwitchWorkspace(host, st, pillWs)
-            } else if desk.hitLayoutChipPx(pmx, pmy, headScale, st.cellW) {
-                deskCycleLayoutMode(st, ws)
-            } else {
-                let hTitle = headWorkspaceTitle(st, ws, true)
-                let hTrust = headTrustInfo(st, ws, true)
-                let hQos = if hTrust.valid { desk.qosBadgeText(hTrust.qosClass) } else { "INT" }
-                let hTrustTag = desk.trustBadgeText(hTrust)
-                if desk.hitWlmChipPx(hm.widthPx, pmx, pmy, headScale, st.cellW, &hTitle, &hQos, &hTrustTag) {
-                    deskInspectWlm(host, st)
+            let hadPopup = st.desk.activePopup != desk.POPUP_NONE
+            match desk.hitBarSlotPx(&st.desk, pmx, pmy) {
+                Some(slot) {
+                    let anchorX = slot.xPx + slot.wPx / 2
+                    if slot.kind == desk.BAR_SLOT_MENU {
+                        deskOpenOmni(st, false)
+                    } else if slot.kind > desk.BAR_SLOT_WS_BASE && slot.kind <= desk.BAR_SLOT_WS_BASE + 9 {
+                        if hadPopup { deskClosePopup(st); st.dirty = true }
+                        deskSwitchWorkspace(host, st, slot.arg)
+                    } else if slot.kind == desk.BAR_SLOT_LAYOUT {
+                        if hadPopup { deskClosePopup(st); st.dirty = true }
+                        deskCycleLayoutMode(st, ws)
+                    } else if slot.kind == desk.BAR_SLOT_WLM {
+                        if hadPopup { deskClosePopup(st); st.dirty = true }
+                        deskInspectWlm(host, st)
+                    } else if slot.kind == desk.BAR_SLOT_CLOCK {
+                        deskTogglePopup(st, desk.POPUP_CALENDAR, anchorX)
+                    } else if slot.kind == desk.BAR_SLOT_SYSTEM {
+                        deskTogglePopup(st, desk.POPUP_SYSTEM, anchorX)
+                    } else if slot.kind == desk.BAR_SLOT_DISPLAYS {
+                        deskTogglePopup(st, desk.POPUP_DISPLAYS, anchorX)
+                    } else if slot.kind == desk.BAR_SLOT_NETWORK {
+                        deskTogglePopup(st, desk.POPUP_NETWORK, anchorX)
+                    } else if slot.kind == desk.BAR_SLOT_POWER {
+                        deskTogglePopup(st, desk.POPUP_POWER, anchorX)
+                    } else if hadPopup {
+                        deskClosePopup(st)
+                        st.dirty = true
+                    }
+                }
+                None {
+                    if hadPopup {
+                        deskClosePopup(st)
+                        st.dirty = true
+                    }
                 }
             }
         }
@@ -5142,10 +5983,11 @@ fn deskHandlePointerButton(host: mut &platform.PlatHost, st: mut &HostState,
 
     // Intercept clicks inside visible Quake or standalone Scratchpad terminal overlays
     // before hit-testing underlying windows, dividers, or group tabs.
-    let ovPress = overlayPaneHitOrigin(st, hwPt, hhPt, headScale, xPt, yPt, true)
+    let ovPress = overlayPaneHitOrigin(st, ws, hwPt, hhPt, headScale, xPt, yPt, true)
     if len(ovPress) == 3 {
         let opi = ovPress[0]
         let ogi = st.mx.panes[opi].gridIdx
+        st.overlayMouseActive = true
         let _o = termGridPointerButton(host, st, ovPress[1], ovPress[2], Some(st.mx.panes[opi].pty),
                                        ogi, pmx, pmy, button, true, clicks, mstat)
         st.needImmediate = true
@@ -5166,7 +6008,7 @@ fn deskHandlePointerButton(host: mut &platform.PlatHost, st: mut &HostState,
         let fr = if isScratch {
             scratchRectPt(hwPt, hhPt)
         } else {
-            desk.effectiveWindowRectEx(&st.deskWins[hitWi], monocle, hideBar, hwPt, hhPt)
+            desk.effectiveWindowRectPos(&st.deskWins[hitWi], monocle, hideBar, deskBarBottom(st), hwPt, hhPt)
         }
         let contR = desk.contentRectFromFrame(fr.xPt, fr.yPt, fr.wPt, fr.hPt, (isFloat || isScratch) && !monocle)
 
@@ -5471,7 +6313,24 @@ fn deskHandlePointerScroll(host: mut &platform.PlatHost, st: mut &HostState, dyQ
         }
         return true
     }
-    if st.desk.launcherOpen { return true }
+    if st.desk.omni.open {
+        if dyQ16 != 0 {
+            let delta = if dyQ16 < 0 { 1 } else { -1 }
+            desk_omni.moveOmniSel(mut &st.desk.omni, delta)
+            st.dirty = true; st.needImmediate = true
+        }
+        return true
+    }
+    if st.desk.cheatsheet.open {
+        if dyQ16 != 0 {
+            let delta = if dyQ16 < 0 { 2 } else { -2 }
+            let maxTop = max(0, len(st.desk.cheatsheet.filtered) - 4)
+            st.desk.cheatsheet.scrollTop = max(0, min(maxTop, st.desk.cheatsheet.scrollTop + delta))
+            st.dirty = true; st.needImmediate = true
+        }
+        return true
+    }
+    if st.desk.activePopup != desk.POPUP_NONE { return true }
     let fh = if st.deskFocusHead >= 0 && st.deskFocusHead < st.deskHeadCount { st.deskFocusHead } else { 0 }
     let hm = platform.plat_output_metrics(host, fh)
     let headScale = headScaleOf(hm, st.scale)
@@ -5480,7 +6339,7 @@ fn deskHandlePointerScroll(host: mut &platform.PlatHost, st: mut &HostState, dyQ
     let ws = if fh < len(st.deskWorkspaces) && st.deskWorkspaces[fh] > 0 { st.deskWorkspaces[fh] } else { st.desk.workspace }
     let xPt = float(st.lastMouseX) / headScale
     let yPt = float(st.lastMouseY) / headScale
-    let ovScroll = overlayPaneHitOrigin(st, hwPt, hhPt, headScale, xPt, yPt, true)
+    let ovScroll = overlayPaneHitOrigin(st, ws, hwPt, hhPt, headScale, xPt, yPt, true)
     if len(ovScroll) == 3 {
         let opi = ovScroll[0]
         let ogi = st.mx.panes[opi].gridIdx
@@ -5748,9 +6607,14 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                         let n = res.n
                         let status = res.status
                         if n > 0 {
+                            let prevEmitted = st.notifier.emitted
                             st.grids[gi].feed(&rbuf[0..n], time.monotonicNs())
                             flushGridOutputs(host, ev.id, mut &st.grids[gi], pi,
                                              mut &st.notifier, st.cfg.bell, mut &st.bellUntilNs, loopNs)
+                            if st.deskMode && st.notifier.emitted > prevEmitted {
+                                let _pt = desk.pushToast(mut &st.desk, protocol_wire.NOTIFY_URGENCY_NORMAL, 5000,
+                                                         &st.notifier.lastTitle, &st.notifier.lastBody, loopNs)
+                            }
                             st.dirty = true
                             reads += 1
                             totalRead += n
@@ -5866,8 +6730,36 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                 let n = int(ev.c & u32(0xFFF))
                 let mods = int(ev.a)
                 if st.deskMode {
-                    if st.deskSwallowIme || st.desk.launcherOpen || st.desk.themePickerOpen {
+                    if st.deskSwallowIme || st.desk.themePickerOpen || st.desk.activePopup != desk.POPUP_NONE {
                         st.deskSwallowIme = false
+                        continue
+                    }
+                    if st.desk.omni.open {
+                        if off >= 0 && off + n <= len(textScratch) && n > 0 {
+                            var tmpm = ffi.alloc(n)
+                            for bi in 0..n { tmpm.set(bi, textScratch[off + bi]) }
+                            let txt = ffi.bytes(tmpm.ptr(), n)
+                            if len(st.desk.omni.query) + len(txt) <= 96 {
+                                st.desk.omni.query += &txt
+                                desk_omni.filterOmni(mut &st.desk.omni)
+                                st.dirty = true
+                                st.needImmediate = true
+                            }
+                        }
+                        continue
+                    }
+                    if st.desk.cheatsheet.open {
+                        if off >= 0 && off + n <= len(textScratch) && n > 0 {
+                            var tmpm = ffi.alloc(n)
+                            for bi in 0..n { tmpm.set(bi, textScratch[off + bi]) }
+                            let txt = ffi.bytes(tmpm.ptr(), n)
+                            if len(st.desk.cheatsheet.query) + len(txt) <= 64 {
+                                st.desk.cheatsheet.query += &txt
+                                desk_omni.filterCheatsheet(mut &st.desk.cheatsheet)
+                                st.dirty = true
+                                st.needImmediate = true
+                            }
+                        }
                         continue
                     }
                     if deskHandleImeCommit(host, st, textScratch, off, n, mods) { continue }
@@ -6522,7 +7414,11 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                         else if key == 45 || key == 0x40000058 { newPx -= 1 }
                         else { newPx = st.defaultFontPx }
                         newPx = max(6, min(72, newPx))
-                        if newPx != st.fontPx { let _rz = reloadHostFont(st, newPx) }
+                        if newPx != st.fontPx {
+                            if reloadHostFont(st, newPx) {
+                                desk.showOsd(mut &st.desk, &("Font: " + newPx.toStr() + "pt"), loopNs)
+                            }
+                        }
                     } else {
                         termGridHandleCommonKey(host, st, Some(st.mx.panes[pi].pty), gi, key, action, mods)
                     }
@@ -6739,7 +7635,9 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                     else { newPx = st.defaultFontPx }
                     newPx = max(6, min(72, newPx))
                     if newPx != st.fontPx {
-                        let _rz = reloadHostFont(st, newPx)
+                        if reloadHostFont(st, newPx) && st.deskMode {
+                            desk.showOsd(mut &st.desk, &("Font: " + newPx.toStr() + "pt"), loopNs)
+                        }
                     }
                 } else {
                     termGridHandleCommonKey(host, st, Some(st.mx.panes[pi].pty), gi, key, action, mods)
@@ -6807,6 +7705,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                         }
                     }
                     drainDeskProtoEvents(st, host)
+                    drainProtoNotifs(st, loopNs)
                 } else {
                     protocol_host.pollAndProcessClients(
                         mut &st.proto, host, ev.id, mut &st.ar, mut &st.fb,
@@ -6848,6 +7747,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                 protocol_host.onClientClosed(mut &st.proto, host, ev.id)
                 if st.deskMode {
                     drainDeskProtoEvents(st, host)
+                    drainProtoNotifs(st, loopNs)
                 } else {
                     syncWindowBackends(st, host)
                 }
@@ -6905,7 +7805,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
             st.needLayout = false
             st.modalDirtyGridResize = false
             ensureHeadArenas(st)
-            let topInsetPt = desk.BAR_H_PT
+            let barBottom = deskBarBottom(st)
             let headCount = min(st.deskHeadCount, len(st.headArenas))
             let gOut = deskOuterGapPt(st)
             let gIn = deskInnerGapPt(st)
@@ -6924,15 +7824,17 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                 let isFocusHead = hi == st.deskFocusHead
                 let monocle = wsIsMonocle(st, ws)
                 let hideBar = wsHideBar(st, ws)
+                let topInsetPt = if hideBar || barBottom { 0 } else { desk.BAR_H_PT }
+                let botInsetPt = if hideBar || !barBottom { 0 } else { desk.BAR_H_PT }
                 let focusWinId = if ws >= 1 && ws <= 9 && ws < len(st.wsFocusWin) { st.wsFocusWin[ws] } else { 0 }
                 let ti = workspaceTab(st, ws)
 
                 if ws >= 1 && ws <= 9 && ws < len(st.wsLayouts) {
                     st.mx.syncWorkspaceLayout(mut &st.wsLayouts[ws], ti)
-                    st.mx.rebuildWorkspaceArenaLayout(mut &st.headArenas[hi], ti, mut &st.wsLayouts[ws],
-                                                      hwPt, hhPt, topInsetPt, gOut, gIn,
-                                                      isFocusHead && !st.quakeVisible && !st.scratchVisible,
-                                                      focusWinId)
+                    st.mx.rebuildWorkspaceArenaLayoutEx(mut &st.headArenas[hi], ti, mut &st.wsLayouts[ws],
+                                                        hwPt, hhPt, topInsetPt, botInsetPt, gOut, gIn,
+                                                        isFocusHead && !st.quakeVisible && !st.scratchVisible,
+                                                        focusWinId)
                     patchGroupTabTitles(st, hi, ws)
                 } else {
                     st.mx.rebuildWorkspaceArenaEx(mut &st.headArenas[hi], ti, hwPt, hhPt, topInsetPt,
@@ -6946,7 +7848,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                                          headScale, headPadPx, st.cellW, st.cellH)
                 }
                 if isFocusHead && st.quakeVisible && st.quakePaneIdx >= 0 {
-                    syncOverlayPaneSize(host, st, st.quakePaneIdx, quakeRectPt(hwPt, hhPt), headScale, headPadPx)
+                    syncOverlayPaneSize(host, st, st.quakePaneIdx, quakeRectPtPos(hwPt, hhPt, barBottom, hideBar), headScale, headPadPx)
                 }
                 if isFocusHead && st.scratchVisible && st.scratchPaneIdx >= 0 {
                     let swi = findDeskWinIdx(st, st.scratchWinId)
@@ -6973,7 +7875,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                             }
                         }
                     } else if !st.deskWins[wi].maximized {
-                        clampFloatingWindow(mut &st.deskWins[wi], hwPt, hhPt)
+                        clampFloatingWindowPos(mut &st.deskWins[wi], hwPt, hhPt, barBottom, hideBar)
                     }
                 }
 
@@ -6995,7 +7897,7 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
                     let fr = if isScratchWin {
                         scratchRectPt(hwPt, hhPt)
                     } else {
-                        desk.effectiveWindowRectEx(&st.deskWins[wi], isMonocleWin, hideBar, hwPt, hhPt)
+                        desk.effectiveWindowRectPos(&st.deskWins[wi], isMonocleWin, hideBar, barBottom, hwPt, hhPt)
                     }
                     let contR = desk.contentRectFromFrame(fr.xPt, fr.yPt, fr.wPt, fr.hPt, isFloat && !isMonocleWin)
                     let cw = contR.wPt
@@ -7164,6 +8066,10 @@ fn stepHostLoop(st: mut &HostState, host: mut &platform.PlatHost,
     if st.dirty && paced && (!synced || len(wantCap) > 0) {
         renderHostFrame(st, host, wantCap, nowRender)
         st.pointerMoved = false
+        if st.deskMode && !st.deskReadyEmitted {
+            st.deskReadyEmitted = true
+            eprintln("[lexdesk] LEXDESK_READY")
+        }
     } else if st.pointerMoved && st.deskMode && len(st.bk) > 0 && !st.needLayout && !st.needRebuild && st.fb.deskMode {
         let okMove = vk_backend.moveDeskPointer(mut &st.bk[0], st.deskFocusHead, st.lastMouseX, st.lastMouseY)
         if okMove { st.pointerMoved = false }

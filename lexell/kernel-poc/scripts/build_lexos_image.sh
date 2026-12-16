@@ -375,7 +375,7 @@ for esp_elf in ("/boot/lexinit.elf", "/boot/lexfsd.elf"):
 core_bins = [
     "/bin/mini_sh", "/bin/lexpoweroff",
     "/usr/bin/busybox", "/usr/bin/lxlc",
-    "/usr/bin/lexui-host", "/usr/bin/lexui_taskman", "/usr/bin/lexui_htop",
+    "/usr/bin/lexui-host", "/usr/bin/lexui-ctl", "/usr/bin/lexui_taskman", "/usr/bin/lexui_htop",
     "/usr/bin/lexlogin",
     "/usr/bin/sqlstudio", "/usr/bin/lexpkg", "/usr/bin/lexrun",
     "/usr/bin/htop", "/usr/bin/eza", "/usr/bin/zoxide", "/usr/bin/cmark",
@@ -841,6 +841,7 @@ install_lxl_cmd zoxide "lexell/cmd/zoxide.lxl" zoxide
 
 # LexUI apps (build.sh names the taskman executable "taskman").
 install_lexui_app lexui-host lexui/host/main.lxl lexui-host-lexkernel lexui-host
+install_lexui_app lexui-ctl lexui/tools/lexui_ctl.lxl lexui-ctl-lexkernel lexui-ctl
 install_lexui_app lexui_taskman lexui/apps/lexui_taskman.lxl taskman-lexkernel lexui_taskman taskman
 install_lexui_app lexui_lxa lexui/apps/lexui_lxa.lxl lxa-lexkernel lexui_lxa
 install_lexui_app lexui_htop lexui/apps/lexui_htop.lxl htop-lexkernel lexui_htop

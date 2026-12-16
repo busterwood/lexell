@@ -44,6 +44,7 @@ pub const DESK_EV_SET_TITLE = 4
 const PREAUTH_MAX_RX_BYTES: int = 8192
 const AUTHED_MAX_RX_BYTES: int = 16 * 1024 * 1024
 const SHM_MAX_BYTES: int = 64 * 1024 * 1024
+pub const MAX_PENDING_NOTIFS: int = 64
 
 pub type DeskWinEvent = record {
     pub kind: int
@@ -63,6 +64,14 @@ pub type DeskSecondaryRoot = value record {
     pub rootId: u32
 }
 
+pub type HostNotif = record {
+    pub clientId: plat_types.ClientId
+    pub urgency: int
+    pub timeoutMs: int
+    pub title: str
+    pub body: str
+}
+
 pub type ClientConn = record {
     pub id: plat_types.ClientId
     pub isControl: bool
@@ -75,6 +84,9 @@ pub type ClientConn = record {
     pub rxPos: int
     pub txBuf: []byte
     pub ownedPtyIds: []plat_types.PtyId
+    pub notifWinStartNs: int
+    pub notifWinCount: int
+    pub workspaceBound: bool
 }
 
 pub type AppRootBinding = value record {
@@ -153,6 +165,7 @@ pub type ProtoHostState = record {
     pub deskEvents: []DeskWinEvent
     pub deskSecondaryRoots: []DeskSecondaryRoot
     pub closedClients: []ClosedClient
+    pub pendingNotifs: []HostNotif
 }
 
 pub type StepUpReq = value record {
@@ -205,7 +218,8 @@ pub fn newProtoHostState(): ProtoHostState {
         deskMode: false,
         deskEvents: [],
         deskSecondaryRoots: [],
-        closedClients: []
+        closedClients: [],
+        pendingNotifs: []
     }
 }
 
@@ -677,16 +691,20 @@ pub fn onClientConnected(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                          cid: plat_types.ClientId, isControl: bool, m: plat_types.SurfaceMetrics) {
     let needAuth = len(st.requireToken) > 0
     var ws = st.activeWorkspace
-    if !needAuth && !isControl {
+    var bound = isControl || !st.deskMode
+    if !needAuth && !isControl && !st.deskMode {
         ws = popPendingWorkspace(st)
+        bound = true
     }
     append(mut &st.clients, ClientConn{
         id: cid, isControl: isControl, open: true, authed: !needAuth, workspace: ws,
         clientSlot: -1, title: "",
-        rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: []
+        rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: [],
+        notifWinStartNs: 0, notifWinCount: 0,
+        workspaceBound: bound
     })
     if !needAuth && !isControl {
-        if ws == st.activeWorkspace { st.activeAppClientId = cid }
+        if !st.deskMode && ws == st.activeWorkspace { st.activeAppClientId = cid }
         sendSurfaceInfo(st, host, cid, m)
     }
 }
@@ -1395,9 +1413,12 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
             st.clients[curCi].authed = true
             eprintln("[lexdesk] auth ok cid=" + int(cid).toStr())
             if !isCtrl {
-                let ws = popPendingWorkspace(st)
-                st.clients[curCi].workspace = ws
-                if ws == st.activeWorkspace { st.activeAppClientId = cid }
+                if !st.deskMode {
+                    let ws = popPendingWorkspace(st)
+                    st.clients[curCi].workspace = ws
+                    st.clients[curCi].workspaceBound = true
+                    if ws == st.activeWorkspace { st.activeAppClientId = cid }
+                }
                 sendSurfaceInfo(st, host, cid, metrics)
             }
             let totalLen = len(st.clients[curCi].rxBuf)
@@ -1488,6 +1509,12 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 if st.deskMode {
                     if !isDeskSecondaryRoot(st, cid, id) {
                         let ciMount = findClientIdx(st, cid)
+                        if ciMount >= 0 && !st.clients[ciMount].workspaceBound {
+                            let bws = popPendingWorkspace(st)
+                            st.clients[ciMount].workspace = bws
+                            st.clients[ciMount].workspaceBound = true
+                            if bws == st.activeWorkspace { st.activeAppClientId = cid }
+                        }
                         let cws = if ciMount >= 0 { st.clients[ciMount].workspace } else { st.activeWorkspace }
                         let cslot = if ciMount >= 0 { st.clients[ciMount].clientSlot } else { -1 }
                         let ctitle = if ciMount >= 0 { st.clients[ciMount].title.clone() } else { "" }
@@ -1551,6 +1578,12 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             if wid > 0 {
                 if st.deskMode {
                     let ciOpen = findClientIdx(st, cid)
+                    if ciOpen >= 0 && !st.clients[ciOpen].workspaceBound {
+                        let bws = popPendingWorkspace(st)
+                        st.clients[ciOpen].workspace = bws
+                        st.clients[ciOpen].workspaceBound = true
+                        if bws == st.activeWorkspace { st.activeAppClientId = cid }
+                    }
                     let cws = if ciOpen >= 0 { st.clients[ciOpen].workspace } else { st.activeWorkspace }
                     let cslot = if ciOpen >= 0 { st.clients[ciOpen].clientSlot } else { -1 }
                     var keptSec: []DeskSecondaryRoot = []
@@ -2074,6 +2107,48 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 None { st.windowTitle = "bad lexui URI" }
             }
             st.needRender = true
+        } else if op == protocol_wire.OP_NOTIFY {
+            let syncSeq = rd.u32()
+            let urgency = rd.u8()
+            let timeoutMs = int(rd.u32())
+            let title = rd.str16()
+            let body = rd.str16()
+            if !rd.err {
+                var status = protocol_wire.STATUS_OK
+                let ci = findClientIdx(st, cid)
+                let isAuthed = ci >= 0 && st.clients[ci].authed
+                if !st.deskMode || !isAuthed || len(st.pendingNotifs) >= MAX_PENDING_NOTIFS ||
+                   len(title) == 0 || len(title) > 256 || len(body) > 512 {
+                    status = protocol_wire.STATUS_ERR
+                } else {
+                    let nowNs = time.monotonicNs()
+                    if st.clients[ci].notifWinStartNs == 0 ||
+                       nowNs - st.clients[ci].notifWinStartNs >= 1000000000 {
+                        st.clients[ci].notifWinStartNs = nowNs
+                        st.clients[ci].notifWinCount = 0
+                    }
+                    if st.clients[ci].notifWinCount >= 4 {
+                        status = protocol_wire.STATUS_ERR
+                    } else {
+                        st.clients[ci].notifWinCount += 1
+                        let effUrg = if urgency < 0 { 0 } else if urgency > 2 { 2 } else { urgency }
+                        let effTo = if timeoutMs <= 0 { 5000 } else { min(30000, max(500, timeoutMs)) }
+                        append(mut &st.pendingNotifs, HostNotif{
+                            clientId: cid, urgency: effUrg, timeoutMs: effTo,
+                            title: title, body: body
+                        })
+                        st.needRender = true
+                    }
+                }
+                if syncSeq > u32(0) {
+                    var ww = protocol_wire.newWireWriter()
+                    let msg = if status == protocol_wire.STATUS_OK { "OK" } else { "ERR" }
+                    ww.upInspectDump(syncSeq, status, &msg)
+                    let frame = ww.finishFrame()
+                    queueClientBytes(st, cid, &frame)
+                    flushClientTx(st, host, cid)
+                }
+            }
         } else if op == protocol_wire.OP_SET_THEME {
             let syncSeq = rd.u32()
             let mode = rd.u8()

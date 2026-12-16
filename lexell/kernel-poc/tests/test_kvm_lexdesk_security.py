@@ -485,6 +485,7 @@ def run_security_gate(img: Path, tmpdir: Path) -> None:
                     or "secprobefail" in base.normalize_ocr(text or "")
                 ),
                 timeout=10.0,
+                crop="640x240+0+36",
             )
             check("secprobeok" in base.normalize_ocr(ocr_sp or ""),
                   f"secprobe reported failure on terminal:\n{ocr_sp}")

@@ -48,32 +48,49 @@ static char *trim_ws(char *s) {
     return s;
 }
 
+static char *next_token(char **pp) {
+    char *p = *pp;
+    while (*p && is_ws(*p)) p++;
+    if (!*p) {
+        *pp = p;
+        return NULL;
+    }
+    char *tok = p;
+    char *w = p;
+    char q = 0;
+    while (*p && (q || !is_ws(*p))) {
+        if (q) {
+            if (*p == q) {
+                q = 0;
+                p++;
+            } else {
+                *w++ = *p++;
+            }
+        } else if (*p == '"' || *p == '\'') {
+            q = *p++;
+        } else {
+            *w++ = *p++;
+        }
+    }
+    if (*p) p++;
+    *w = '\0';
+    *pp = p;
+    return tok;
+}
+
 static int parse_cmd(char *text, struct cmd_spec *out) {
     memset(out, 0, sizeof(*out));
     char *p = text;
     while (*p) {
-        while (*p && is_ws(*p)) p++;
-        if (!*p) break;
-
-        char *tok = p;
-        while (*p && !is_ws(*p)) p++;
-        if (*p) {
-            *p = '\0';
-            p++;
-        }
+        char *tok = next_token(&p);
+        if (!tok) break;
 
         if (strcmp(tok, ">") == 0 || strcmp(tok, ">>") == 0) {
             int append = (tok[1] == '>');
-            while (*p && is_ws(*p)) p++;
-            if (!*p) {
+            char *target = next_token(&p);
+            if (!target) {
                 fprintf(stderr, "mini_sh: missing redirection target\n");
                 return -1;
-            }
-            char *target = p;
-            while (*p && !is_ws(*p)) p++;
-            if (*p) {
-                *p = '\0';
-                p++;
             }
             out->redir_path = target;
             out->redir_append = append;
