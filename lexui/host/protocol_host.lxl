@@ -32,12 +32,25 @@ pub type ShmSlot = record {
 pub type ClientConn = record {
     pub id: plat_types.ClientId
     pub isControl: bool
+    pub isPortal: bool
+    pub portalIdx: int
     pub open: bool
     pub workspace: int
     pub rxBuf: []byte
     pub rxPos: int
     pub txBuf: []byte
     pub ownedPtyIds: []plat_types.PtyId
+}
+
+pub type PortalConn = record {
+    pub clientId: plat_types.ClientId
+    pub containerId: u32
+    pub nsSalt: u32
+    pub styleOffset: int
+    pub childRootId: u32
+    pub active: bool
+    pub rawToNs: FastMap[u32, u32]
+    pub nsToRaw: FastMap[u32, u32]
 }
 
 pub type AppRootBinding = value record {
@@ -108,6 +121,7 @@ pub type ProtoHostState = record {
     pub dragScrollId: u32
     pub dragScrollGrabOffY: float
     pub pendingStepUps: []StepUpReq
+    pub portalConns: []PortalConn
     pub localSocket: str
 }
 
@@ -155,6 +169,7 @@ pub fn newProtoHostState(): ProtoHostState {
         dragScrollId: u32(0),
         dragScrollGrabOffY: 0.0f,
         pendingStepUps: [],
+        portalConns: [],
         localSocket: ""
     }
 }
@@ -183,6 +198,87 @@ fn findClientIdx(st: &ProtoHostState, cid: plat_types.ClientId): int {
         if st.clients[i].id == cid && st.clients[i].open { return i }
     }
     return -1
+}
+
+fn findPortalByClient(st: &ProtoHostState, cid: plat_types.ClientId): int {
+    for i in 0..len(st.portalConns) {
+        if st.portalConns[i].active && st.portalConns[i].clientId == cid { return i }
+    }
+    return -1
+}
+
+fn findPortalByContainer(st: &ProtoHostState, containerId: u32): int {
+    for i in 0..len(st.portalConns) {
+        if st.portalConns[i].active && st.portalConns[i].containerId == containerId { return i }
+    }
+    return -1
+}
+
+fn findPortalForMappedWidget(st: &ProtoHostState, mappedId: u32): int {
+    if mappedId == u32(0) { return -1 }
+    for i in 0..len(st.portalConns) {
+        if st.portalConns[i].active && st.portalConns[i].nsToRaw.has(&mappedId) { return i }
+    }
+    return -1
+}
+
+fn portalResolveId(st: mut &ProtoHostState, pIdx: int, ar: &arena.NodeArena, rawId: u32, createNew: bool): u32 {
+    if pIdx < 0 || pIdx >= len(st.portalConns) { return rawId }
+    if rawId == u32(0) { return u32(0) }
+    match st.portalConns[pIdx].rawToNs.find(&rawId) {
+        Some(ns) { return ns }
+        None {}
+    }
+    if !createNew { return u32(0) }
+    var ns = (rawId ^ st.portalConns[pIdx].nsSalt) *% u32(0x9E3779B1)
+    ns = ns ^ (ns >> 16)
+    if ns == u32(0) { ns = u32(1) }
+    while ns == u32(0) || ar.lookup(ns) != arena.NULL_IDX || st.portalConns[pIdx].nsToRaw.has(&ns) {
+        ns = ns +% u32(1)
+    }
+    st.portalConns[pIdx].rawToNs.put(rawId, ns)
+    st.portalConns[pIdx].nsToRaw.put(ns, rawId)
+    return ns
+}
+
+fn portalStyleId(st: &ProtoHostState, pIdx: int, rawStyleId: int): int {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || rawStyleId <= 0 { return rawStyleId }
+    return st.portalConns[pIdx].styleOffset + rawStyleId
+}
+
+fn extractUnixPortalPath(puri: &str): str {
+    match uri.parse(puri) {
+        Some(u) {
+            if u.isLocal() && len(u.socketPath) > 0 { return u.socketPath.clone() }
+        }
+        None {}
+    }
+    if strings.indexOf(puri, "lexui+unix://", 0) != 0 { return "" }
+    var rest = strings.substr(puri, 13, len(puri))
+    let q = strings.indexOf(&rest, "?", 0)
+    if q >= 0 { rest = strings.substr(&rest, 0, q) }
+    return rest
+}
+
+fn disconnectPortal(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                    ar: mut &arena.NodeArena, pIdx: int, detail: &str) {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || !st.portalConns[pIdx].active { return }
+    let cid = st.portalConns[pIdx].clientId
+    let contId = st.portalConns[pIdx].containerId
+    let childRoot = st.portalConns[pIdx].childRootId
+    st.portalConns[pIdx].active = false
+    st.portalConns[pIdx].childRootId = u32(0)
+    st.portalConns[pIdx].rawToNs.clear()
+    st.portalConns[pIdx].nsToRaw.clear()
+    if childRoot != u32(0) {
+        ar.unmount(childRoot)
+    }
+    ar.portalStatus(contId, arena.PORTAL_FAILED, detail)
+    let ci = findClientIdx(st, cid)
+    if ci >= 0 { st.clients[ci].open = false }
+    platform.plat_client_close(host, cid)
+    st.needLayout = true
+    st.needRender = true
 }
 
 const HEX_CHARS = "0123456789abcdef"
@@ -263,6 +359,17 @@ pub fn broadcastSurfaceInfo(st: mut &ProtoHostState, host: mut &platform.PlatHos
 
 pub fn sendActionUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                       id: u32, kind: int, mods: int) {
+    let pIdx = findPortalForMappedWidget(st, id)
+    if pIdx >= 0 {
+        let rawId = st.portalConns[pIdx].nsToRaw.getOr(&id, id)
+        let pcid = st.portalConns[pIdx].clientId
+        var ww = protocol_wire.newWireWriter()
+        ww.upAction(rawId, kind, mods)
+        let frame = ww.finishFrame()
+        queueClientBytes(st, pcid, &frame)
+        flushClientTx(st, host, pcid)
+        return
+    }
     if st.activeAppClientId == plat_types.NULL_ID { return }
     var ww = protocol_wire.newWireWriter()
     ww.upAction(id, kind, mods)
@@ -308,6 +415,17 @@ pub fn sendInputChangedUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHos
 
 pub fn sendInputChangedSeqUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                                id: u32, committed: bool, utf8: &str, editSeq: int) {
+    let pIdx = findPortalForMappedWidget(st, id)
+    if pIdx >= 0 {
+        let rawId = st.portalConns[pIdx].nsToRaw.getOr(&id, id)
+        let pcid = st.portalConns[pIdx].clientId
+        var ww = protocol_wire.newWireWriter()
+        ww.upInputChangedSeq(rawId, committed, utf8, editSeq)
+        let frame = ww.finishFrame()
+        queueClientBytes(st, pcid, &frame)
+        flushClientTx(st, host, pcid)
+        return
+    }
     if st.activeAppClientId == plat_types.NULL_ID { return }
     var ww = protocol_wire.newWireWriter()
     ww.upInputChangedSeq(id, committed, utf8, editSeq)
@@ -458,7 +576,7 @@ pub fn onClientConnected(st: mut &ProtoHostState, host: mut &platform.PlatHost,
         st.pendingAppWorkspaces = rest
     }
     append(mut &st.clients, ClientConn{
-        id: cid, isControl: isControl, open: true, workspace: ws,
+        id: cid, isControl: isControl, isPortal: false, portalIdx: -1, open: true, workspace: ws,
         rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: []
     })
     if !isControl {
@@ -488,7 +606,27 @@ pub fn setActiveWorkspace(st: mut &ProtoHostState, ws: int) {
     st.needRender = true
 }
 
+pub fn onClientClosedWithArena(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                               ar: mut &arena.NodeArena, cid: plat_types.ClientId) {
+    let pIdx = findPortalByClient(st, cid)
+    if pIdx >= 0 {
+        disconnectPortal(st, host, ar, pIdx, &"portal disconnected")
+        return
+    }
+    onClientClosed(st, host, cid)
+}
+
 pub fn onClientClosed(st: mut &ProtoHostState, host: mut &platform.PlatHost, cid: plat_types.ClientId) {
+    let pIdx = findPortalByClient(st, cid)
+    if pIdx >= 0 {
+        st.portalConns[pIdx].active = false
+        let ci0 = findClientIdx(st, cid)
+        if ci0 >= 0 { st.clients[ci0].open = false }
+        platform.plat_client_close(host, cid)
+        st.needLayout = true
+        st.needRender = true
+        return
+    }
     let ci = findClientIdx(st, cid)
     if ci >= 0 {
         st.clients[ci].open = false
@@ -617,14 +755,29 @@ fn hitTestSubtree(a: &arena.NodeArena, idx: u32, xPt: float, yPt: float): u32 {
     let clipped = (n.flags() & arena.NF_CLIP_CHILDREN) != 0 || n.kind() == arena.KIND_SCROLL
     if clipped && !inside { return u32(0) }
 
-    // Reverse child order so top-painted sibling wins
+    // Reverse child order (and reverse zIndex when any zIndex != 0) so top-painted sibling wins
     var children: []u32 = []
+    var needsZSort = false
+    let hasPos = len(a.posSpecs) > 0
     var c = n.firstChild
     while c != arena.NULL_IDX {
         if a.nodes[int(c)].kind() != arena.KIND_OVERLAY {
             append(mut &children, c)
+            if hasPos && a.nodeZIndex(c) != 0 { needsZSort = true }
         }
         c = a.nodes[int(c)].nextSibling
+    }
+    if needsZSort {
+        for ki in 1..len(children) {
+            let cur = children[ki]
+            let curZ = a.nodeZIndex(cur)
+            var j = ki - 1
+            while j >= 0 && a.nodeZIndex(children[j]) > curZ {
+                children[j + 1] = children[j]
+                j -= 1
+            }
+            children[j + 1] = cur
+        }
     }
     var i = len(children) - 1
     while i >= 0 {
@@ -1013,7 +1166,7 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
         } else {
             match res.status {
                 plat_types.IoStatus.Closed {
-                    onClientClosed(st, host, cid)
+                    onClientClosedWithArena(st, host, ar, cid)
                     return
                 }
                 else { break }
@@ -1031,7 +1184,7 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
             None { break }
         }
         if hdr.magicVer != protocol_wire.FRAME_MAGIC_VER {
-            onClientClosed(st, host, cid)
+            onClientClosedWithArena(st, host, ar, cid)
             return
         }
         let needEnd = rxPos + protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
@@ -1093,6 +1246,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                  cellW: int, cellH: int, lineH: int, scrollback: int,
                  fgColor: int, bgColor: int, cursorColor: int, palette: &[]int) {
     var pongSeqs: []u32 = []
+    let pIdx = findPortalByClient(st, cid)
     for _oi in 0..opCount {
         if rd.err || rd.avail() <= 0 { break }
         let op = rd.u8()
@@ -1100,21 +1254,30 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
         if op == protocol_wire.OP_DEFINE_STYLE {
             let sid = rd.u16()
             let sdef = rd.styleDef()
-            ar.defineStyle(sid, sdef)
+            ar.defineStyle(portalStyleId(st, pIdx, sid), sdef)
             st.needRender = true
         } else if op == protocol_wire.OP_MOUNT {
-            let id = rd.u32()
-            let parentId = rd.u32()
-            let prevSibId = rd.u32()
+            let rawId = rd.u32()
+            let rawParentId = rd.u32()
+            let rawPrevSibId = rd.u32()
             let kind = rd.u8()
             let flags = rd.u16()
-            let styleId = rd.u16()
+            let rawStyleId = rd.u16()
             let pad = rd.pad4()
             let gap = rd.u8()
             let sx = rd.axisSpec()
             let sy = rd.axisSpec()
+            let id = portalResolveId(st, pIdx, ar, rawId, true)
+            var parentId = portalResolveId(st, pIdx, ar, rawParentId, false)
+            var prevSibId = portalResolveId(st, pIdx, ar, rawPrevSibId, false)
+            let styleId = portalStyleId(st, pIdx, rawStyleId)
+            if pIdx >= 0 && rawParentId == u32(0) {
+                parentId = st.portalConns[pIdx].containerId
+                prevSibId = u32(0)
+                st.portalConns[pIdx].childRootId = id
+            }
             let _idx = ar.mount(id, parentId, prevSibId, kind, flags, styleId, pad, gap, sx, sy)
-            if parentId == u32(0) && kind != arena.KIND_OVERLAY && !isSecondaryWindowRoot(st, id) {
+            if pIdx < 0 && parentId == u32(0) && kind != arena.KIND_OVERLAY && !isSecondaryWindowRoot(st, id) {
                 let ciMount = findClientIdx(st, cid)
                 let cws = if ciMount >= 0 { st.clients[ciMount].workspace } else { st.activeWorkspace }
                 var kept: []AppRootBinding = []
@@ -1128,23 +1291,34 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_UNMOUNT {
-            let id = rd.u32()
-            ar.unmount(id)
-            var kept: []AppRootBinding = []
-            for b in st.appRoots { if b.rootId != id { append(mut &kept, b) } }
-            st.appRoots = kept
-            if st.appRootId == id { st.appRootId = u32(0) }
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
+            if id != u32(0) {
+                ar.unmount(id)
+                if pIdx < 0 {
+                    var kept: []AppRootBinding = []
+                    for b in st.appRoots { if b.rootId != id { append(mut &kept, b) } }
+                    st.appRoots = kept
+                    if st.appRootId == id { st.appRootId = u32(0) }
+                } else if st.portalConns[pIdx].childRootId == id {
+                    st.portalConns[pIdx].childRootId = u32(0)
+                }
+            }
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_MOVE {
-            let id = rd.u32()
-            let newParentId = rd.u32()
-            let prevSibId = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
+            let rawNewP = rd.u32()
+            let newParentId = if pIdx >= 0 && rawNewP == u32(0) {
+                st.portalConns[pIdx].containerId
+            } else {
+                portalResolveId(st, pIdx, ar, rawNewP, false)
+            }
+            let prevSibId = portalResolveId(st, pIdx, ar, rd.u32(), false)
             ar.moveNode(id, newParentId, prevSibId)
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_CLEAR_CHILDREN {
-            let parentId = rd.u32()
+            let parentId = portalResolveId(st, pIdx, ar, rd.u32(), false)
             ar.clearChildren(parentId)
             st.needLayout = true
             st.needRender = true
@@ -1218,11 +1392,11 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 }
             }
         } else if op == protocol_wire.OP_PATCH_BOX {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let mask = rd.u16()
             var sid = 0; var fl = 0; var pd = u32(0); var gp = 0
             var sx = arena.axisFit(); var sy = arena.axisFit()
-            if (mask & arena.PB_STYLE) != 0 { sid = rd.u16() }
+            if (mask & arena.PB_STYLE) != 0 { sid = portalStyleId(st, pIdx, rd.u16()) }
             if (mask & arena.PB_FLAGS) != 0 { fl = rd.u16() }
             if (mask & arena.PB_PAD) != 0 { pd = rd.pad4() }
             if (mask & arena.PB_GAP) != 0 { gp = rd.u8() }
@@ -1233,7 +1407,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_TEXT {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let txt = rd.str32()
             let ackSeq = rd.u16()
             // A stale echo of our own typing must not move the caret back.
@@ -1243,20 +1417,21 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 st.needRender = true
             }
         } else if op == protocol_wire.OP_PATCH_SPANS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let sc = rd.u16()
             var spans: []arena.TextSpan = []
             for _si in 0..sc {
                 let w0 = rd.u32()
                 let fg = rd.u32()
-                append(mut &spans, arena.TextSpan{word0: w0, fgRgba: fg})
+                let lid = rd.u64()
+                append(mut &spans, arena.TextSpan{word0: w0, fgRgba: fg, linkId: lid})
             }
             let txt = rd.str32()
             ar.patchSpans(id, &txt, &spans)
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_SCROLL {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let tot = int(rd.u32())
             let rh = rd.u16()
             let srow = rd.i32()
@@ -1264,8 +1439,8 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_OVERLAY {
-            let id = rd.u32()
-            let anc = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
+            let anc = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let pl = rd.u8()
             let ox = rd.i16()
             let oy = rd.i16()
@@ -1274,7 +1449,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_GRID_COLS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let nCols = rd.u8()
             let gFlags = rd.u8()
             let cGap = rd.u16()
@@ -1317,7 +1492,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 st.shmSlots[slotIdx].ptr = nullPtr()
             }
         } else if op == protocol_wire.OP_PATCH_IMAGE {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let slotIdx = rd.u16()
             let off = int(rd.u32())
             let wPx = rd.u16()
@@ -1334,13 +1509,13 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                         let pidx = ar.nodes[int(nIdx)].payloadIdx()
                         if pidx >= 0 && pidx < len(ar.images) { prevSlot = ar.images[pidx].texSlot }
                     }
-                    let assignedSlot = fb.uploadClientImage(prevSlot, wPx, hPx, rgba)
-                    ar.setImagePayload(id, assignedSlot, wPx, hPx, fmt)
+                    let rect = fb.uploadClientImageAtlas(prevSlot, wPx, hPx, rgba)
+                    ar.setImagePayloadUv(id, rect.texSlot, wPx, hPx, fmt, rect.u0, rect.v0, rect.u1, rect.v1)
                     st.needRender = true
                 }
             }
         } else if op == protocol_wire.OP_PATCH_CANVAS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let cflags = rd.u16()
             let lw = rd.f32()
             let lh = rd.f32()
@@ -1349,15 +1524,32 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_EXT_FLAGS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let andMask = rd.u32()
             let orMask = rd.u32()
             ar.patchExtFlags(id, andMask, orMask)
             st.needRender = true
         } else if op == protocol_wire.OP_SET_FOCUS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             ar.setFocus(id)
             st.needRender = true
+        } else if op == protocol_wire.OP_PATCH_POS {
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
+            let ox = rd.f32()
+            let oy = rd.f32()
+            let zi = rd.i16()
+            let pf = rd.u16()
+            ar.patchPos(id, ox, oy, zi, pf)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_DEFINE_FONT {
+            let fontId = rd.u16()
+            let ttfBytes = rd.bytes32()
+            if ar.defineFont(fontId, &ttfBytes) {
+                fb.syncCustomFonts(ar)
+                st.needLayout = true
+                st.needRender = true
+            }
         } else if op == protocol_wire.OP_SET_POLICY {
             let policy = rd.u32()
             let on = rd.u8() != 0
@@ -1371,21 +1563,24 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.windowTitle = ar.originKey() + ar.currentRoute()
             st.needRender = true
         } else if op == protocol_wire.OP_DEFINE_LINK {
-            let lid = rd.u16()
+            let lid = rd.u64()
             let target = rd.str16()
-            if strings.indexOf(&target, "entity:", 0) == 0 {
+            if strings.indexOf(&target, "app:", 0) == 0 {
+                let stripped = strings.substr(&target, 4, len(target))
+                ar.defineLink64(lid, arena.LINK_ROUTE, &stripped, "", "")
+            } else if strings.indexOf(&target, "entity:", 0) == 0 {
                 match uri.parseEntity(&target) {
-                    Some(e) { ar.defineLink(lid, arena.LINK_ENTITY, &target, &e.entityType, &e.entityValue) }
+                    Some(e) { ar.defineLink64(lid, arena.LINK_ENTITY, &target, &e.entityType, &e.entityValue) }
                     None {}
                 }
             } else if strings.indexOf(&target, "https://", 0) == 0 {
-                ar.defineLink(lid, arena.LINK_EXTERNAL, &target, "", "")
+                ar.defineLink64(lid, arena.LINK_EXTERNAL, &target, "", "")
             } else {
-                ar.defineLink(lid, arena.LINK_ROUTE, &target, "", "")
+                ar.defineLink64(lid, arena.LINK_ROUTE, &target, "", "")
             }
             st.needRender = true
         } else if op == protocol_wire.OP_MOUNT_PORTAL {
-            let containerId = rd.u32()
+            let containerId = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let _pflags = rd.u8()
             let puri = rd.str16()
             ar.markSandbox(containerId)
@@ -1394,10 +1589,56 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 Some(p) { originKey = p.originKey() }
                 None {}
             }
+            let prevPortal = findPortalByContainer(st, containerId)
+            if prevPortal >= 0 {
+                disconnectPortal(st, host, ar, prevPortal, &"replaced")
+            }
             ar.mountPortal(containerId, &puri, &originKey)
-            // No QUIC client or child-stream transport is linked in this tree;
-            // report the failure in place rather than blanking the parent.
-            ar.portalStatus(containerId, arena.PORTAL_FAILED, "portal transport unavailable")
+            if strings.indexOf(&puri, "lexui+unix://", 0) == 0 {
+                let sockPath = extractUnixPortalPath(&puri)
+                match platform.plat_connect_unix_client(host, &sockPath) {
+                    Ok(portalCid) {
+                        let newPIdx = len(st.portalConns)
+                        let salt = (containerId ^ u32(newPIdx + 1)) *% u32(0x9E3779B1)
+                        append(mut &st.portalConns, PortalConn{
+                            clientId: portalCid,
+                            containerId: containerId,
+                            nsSalt: if salt == u32(0) { u32(0x517CC1B7) } else { salt },
+                            styleOffset: 16384 + newPIdx * 1024,
+                            childRootId: u32(0),
+                            active: true,
+                            rawToNs: newFastMap[u32, u32](),
+                            nsToRaw: newFastMap[u32, u32]()
+                        })
+                        append(mut &st.clients, ClientConn{
+                            id: portalCid, isControl: false, isPortal: true, portalIdx: newPIdx,
+                            open: true, workspace: st.activeWorkspace,
+                            rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: []
+                        })
+                        ar.portalStatus(containerId, arena.PORTAL_READY, "connected")
+                        var pm = plat_types.SurfaceMetrics{
+                            winId: metrics.winId, widthPx: metrics.widthPx, heightPx: metrics.heightPx,
+                            widthPt: metrics.widthPt, heightPt: metrics.heightPt,
+                            scaleQ16: metrics.scaleQ16, darkMode: metrics.darkMode, themeId: metrics.themeId
+                        }
+                        let cIdx = ar.lookup(containerId)
+                        if cIdx != arena.NULL_IDX {
+                            let cw = int(ar.nodes[int(cIdx)].rw() + 0.5f)
+                            let ch = int(ar.nodes[int(cIdx)].rh() + 0.5f)
+                            if cw > 0 && ch > 0 {
+                                pm.widthPt = cw
+                                pm.heightPt = ch
+                            }
+                        }
+                        sendSurfaceInfo(st, host, portalCid, pm)
+                    }
+                    Err(errMsg) {
+                        ar.portalStatus(containerId, arena.PORTAL_FAILED, &errMsg)
+                    }
+                }
+            } else {
+                ar.portalStatus(containerId, arena.PORTAL_FAILED, "portal transport unavailable")
+            }
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_STEP_UP_AUTH {
@@ -1405,7 +1646,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             let acr = rd.str16()
             append(mut &st.pendingStepUps, StepUpReq{reqId: reqId, acr: acr})
         } else if op == protocol_wire.OP_PATCH_IMAGE_BLOB {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let fmt = rd.u8()
             let wPx = rd.u16()
             let hPx = rd.u16()
@@ -1423,8 +1664,8 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                         let ih = im.h
                         var rgba: []byte = []
                         for bi in 0..len(im.px) { append(mut &rgba, im.px[bi]) }
-                        let slot = fb.uploadClientImage(prevSlot, iw, ih, rgba)
-                        ar.setImagePayload(id, slot, iw, ih, fmt)
+                        let rect = fb.uploadClientImageAtlas(prevSlot, iw, ih, rgba)
+                        ar.setImagePayloadUv(id, rect.texSlot, iw, ih, fmt, rect.u0, rect.v0, rect.u1, rect.v1)
                         st.needRender = true
                     }
                 }

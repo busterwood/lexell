@@ -1,32 +1,34 @@
-// paint_lexui: VirtualRange-culled Display-List Emitter targeting LexUI 0x4C58.
-// Emits deduplicated StyleDefs, viewport-culled Boxes, OP_PATCH_SPANS rich prose
-// with route-prefixed "/lexweb/nav/<href>" OP_DEFINE_LINK targets (capped at 1..63
-// with automatic interactive button fallback), native LexUI form controls, inline
-// <svg>/<canvas> binary vector commands (OP_PATCH_CANVAS), and 6-slot viewport-gated
-// SHM GPU image texture bindings (BindShm / ReleaseShm).
+// paint_lexui: VirtualRange-culled Display-List Emitter targeting LexUI v2 (0x4C58).
+// Emits deduplicated StyleDefs with per-node fontFamilyId + @font-face OP_DEFINE_FONT,
+// viewport-culled Boxes with true OP_PATCH_POS positioned-child layout & zIndex,
+// OP_PATCH_SPANS RichSpans with unlimited 64-bit u64 OP_DEFINE_LINK targets, native
+// LexUI form controls, full SVG 1.1/2.0 Bezier/Arc vector commands (OP_PATCH_CANVAS),
+// pixel-smooth KIND_SCROLL, and 64-slot viewport-gated GPU atlas image bindings.
 
 import "math"
 import "strings"
 import "time"
+import "tui_gfx"
 import "../dom/arena_dom" as dom
-import "./css_parse" as css
 import "./cascade"
 import "./layout"
+import "./svg_compile"
 import "../../lexui/host/arena" as lex_arena
 import "../../lexui/host/protocol_wire"
 import "../../lexui/client/lexui"
 
 // ---------------------------------------------------------------- Constants & Public Types
 
-pub const MAX_IMAGE_SLOTS: int = 6
-pub const MAX_DEFINE_LINKS: int = 63
-pub const SCROLL_ROW_PT: int = 24
+pub const MAX_IMAGE_SLOTS: int = 64
+pub const SCROLL_ROW_PT: int = 1
 pub const NAV_ROUTE_PREFIX: str = "/lexweb/nav/"
 pub const IMG_BLOB_FMT_PNG: int = 1
 
 const ROOT_CANVAS_STYLE_ID: int = 40
 const TRANSPARENT_ROW_STYLE_ID: int = 41
 const BASE_LEXUI_STYLE_ID: int = 42
+const FIRST_CUSTOM_FONT_ID: int = 3
+const MAX_CUSTOM_FONT_ID: int = 255
 
 pub type ImageSlot = record {
     pub slot:      int
@@ -59,8 +61,10 @@ pub type PaintState = record {
     pub frameGen:       u64
     pub definedSty:     FastMap[int, int]
     pub nextLexSty:     int
-    pub linkMap:        FastMap[str, int]
-    pub nextLinkId:     int
+    pub fontMap:        FastMap[str, int]
+    pub nextFontId:     int
+    pub linkMap:        FastMap[str, u64]
+    pub nextLinkId:     u64
     pub imageSlots:     []ImageSlot
     pub imageAssets:    FastMap[u32, ImageAsset]
     pub imageBlobs:     FastMap[u32, ImageBlobAsset]
@@ -92,8 +96,10 @@ pub fn newPaintState(): PaintState {
         frameGen: u64(0),
         definedSty: newFastMap[int, int](),
         nextLexSty: BASE_LEXUI_STYLE_ID,
-        linkMap: newFastMap[str, int](),
-        nextLinkId: 1,
+        fontMap: newFastMap[str, int](),
+        nextFontId: FIRST_CUSTOM_FONT_ID,
+        linkMap: newFastMap[str, u64](),
+        nextLinkId: u64(1),
         imageSlots: [],
         imageAssets: newFastMap[u32, ImageAsset](),
         imageBlobs: newFastMap[u32, ImageBlobAsset](),
@@ -109,6 +115,34 @@ pub fn newPaintState(): PaintState {
         canvasBgCache: u32(0),
         canvasFgCache: u32(0)
     }
+}
+
+fn normalizeFontKey(raw: &str): str {
+    var s = strings.trim(raw)
+    if len(s) >= 2 {
+        let b0 = strByte(&s, 0)
+        let b1 = strByte(&s, len(s) - 1)
+        if (b0 == '"' && b1 == '"') || (b0 == '\'' && b1 == '\'') {
+            s = strings.trim(s[1..(len(s) - 1)])
+        }
+    }
+    return strings.toLowerAscii(&s)
+}
+
+pub fn (st: mut &PaintState) registerFont(ui: mut &lexui.Ui, familyName: &str, ttfBytes: &[byte]): int {
+    let key = normalizeFontKey(familyName)
+    if len(key) == 0 || len(ttfBytes) == 0 { return 0 }
+    match st.fontMap.find(&key) {
+        Some(existing) { return existing }
+        None {}
+    }
+    if st.nextFontId > MAX_CUSTOM_FONT_ID { return 0 }
+    let fid = st.nextFontId
+    st.nextFontId += 1
+    ui.defineFont(fid, ttfBytes)
+    st.fontMap.put(key, fid)
+    resetStyleCache(st)
+    return fid
 }
 
 pub fn (st: mut &PaintState) registerImageAsset(nodeId: u32, token: &str, byteLen: int, wPx: int, hPx: int, fmt: int) {
@@ -160,7 +194,17 @@ fn clampPadByte(v: float): int {
     return i
 }
 
-fn styleDefFromCss(s: cascade.ComputedStyle): lex_arena.StyleDef {
+fn clampZIndex(z: i32): int {
+    let zi = int(z)
+    if zi < -32767 { return -32767 }
+    if zi > 32767 { return 32767 }
+    return zi
+}
+
+fn styleDefFromCss(styles: &cascade.StyleTable, cssStyleId: u16, state: &PaintState): lex_arena.StyleDef {
+    let key = int(cssStyleId)
+    let idx = if key >= 0 && key < len(styles.styles) { key } else { 0 }
+    let s = styles.styles[idx]
     let bg = cssRgbaToLexui(s.bgRgba, s.opacity)
     var fg = cssRgbaToLexui(s.colorRgba, s.opacity)
     if fg == u32(0) { fg = lex_arena.rgbaColor(17, 17, 17, 255) }
@@ -189,7 +233,7 @@ fn styleDefFromCss(s: cascade.ComputedStyle): lex_arena.StyleDef {
     if bPt < 0 { bPt = 0 }
     if bPt > 32 { bPt = 32 }
 
-    return lex_arena.StyleDef{
+    let def = lex_arena.StyleDef{
         bgRgba: bg,
         fgRgba: fg,
         borderRgba: borderCol,
@@ -200,6 +244,12 @@ fn styleDefFromCss(s: cascade.ComputedStyle): lex_arena.StyleDef {
         fontSizePt: fs,
         fontFlags: fFlags
     }
+    let primary = normalizeFontKey(&cascade.fontFamilyPrimaryName(styles, cssStyleId))
+    let famId = match state.fontMap.find(&primary) {
+        Some(fid) { fid }
+        None { cascade.fontFamilyGeneric(styles, cssStyleId) }
+    }
+    return lex_arena.styleWithFontFamily(def, famId)
 }
 
 fn ensureLexStyle(ui: mut &lexui.Ui, styles: &cascade.StyleTable, state: mut &PaintState, cssStyleId: u16): int {
@@ -208,8 +258,7 @@ fn ensureLexStyle(ui: mut &lexui.Ui, styles: &cascade.StyleTable, state: mut &Pa
         Some(lexId) { return lexId }
         None {}
     }
-    let idx = if key < len(styles.styles) { key } else { 0 }
-    let def = styleDefFromCss(styles.styles[idx])
+    let def = styleDefFromCss(styles, cssStyleId, state)
     let lexId = state.nextLexSty
     state.nextLexSty += 1
     ui.defineStyle(lexId, def)
@@ -373,308 +422,7 @@ pub fn emitCanvasDrawText(b: mut &[]byte, x: float, y: float, alignByte: int, si
     for i in 0..n { append(mut &b, strByte(txt, i)) }
 }
 
-fn isNumSep(b: byte): bool {
-    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ','
-}
-
-fn parseFloatList(s: &str): []float {
-    let bs = strToBytes(s)
-    let n = len(bs)
-    var out: []float = []
-    var i = 0
-    while i < n {
-        while i < n && isNumSep(bs[i]) { i += 1 }
-        if i >= n { break }
-        var neg = false
-        if bs[i] == '-' { neg = true; i += 1 }
-        else if bs[i] == '+' { i += 1 }
-        var acc = 0.0f
-        var ok = false
-        while i < n && bs[i] >= '0' && bs[i] <= '9' {
-            acc = acc * 10.0f + float(int(bs[i]) - 48); ok = true; i += 1
-        }
-        if i < n && bs[i] == '.' {
-            i += 1
-            var sc = 0.1f
-            while i < n && bs[i] >= '0' && bs[i] <= '9' {
-                acc += float(int(bs[i]) - 48) * sc; sc *= 0.1f; ok = true; i += 1
-            }
-        }
-        if ok { append(mut &out, if neg { -acc } else { acc }) }
-        else { i += 1 }
-    }
-    return out
-}
-
-fn svgAttrFloat(a: &dom.DomArena, nid: u32, attrName: &str, fallback: float): float {
-    match a.getAttrByName(nid, attrName) {
-        None { return fallback }
-        Some(s) {
-            let nums = parseFloatList(&s)
-            if len(nums) > 0 { return nums[0] }
-            return fallback
-        }
-    }
-}
-
-fn svgAttrColor(a: &dom.DomArena, nid: u32, attrId: u16, currentCssRgba: u32, opacity: float, defaultCol: u32): u32 {
-    match a.getAttr(nid, attrId) {
-        None { return defaultCol }
-        Some(sl) {
-            let raw = a.sliceToStr(sl)
-            let trimmed = strings.trim(&raw)
-            let low = strings.toLowerAscii(&trimmed)
-            if low == "none" || low == "transparent" { return u32(0) }
-            if low == "currentcolor" { return cssRgbaToLexui(currentCssRgba, opacity) }
-            match css.parseColor(&low) {
-                Some(cssCol) { return cssRgbaToLexui(cssCol, opacity) }
-                None { return defaultCol }
-            }
-        }
-    }
-}
-
-fn compileSvgPathD(dStr: &str, strokeRgba: u32, fillRgba: u32, strokeW: float, cmds: mut &[]byte): int {
-    let bs = strToBytes(dStr)
-    let n = len(bs)
-    var i = 0
-    var curX = 0.0f
-    var curY = 0.0f
-    var startX = 0.0f
-    var startY = 0.0f
-    var subPts: []float = []
-    var ops = 0
-    var lastCmd = byte(0)
-
-    while i < n {
-        while i < n && isNumSep(bs[i]) { i += 1 }
-        if i >= n { break }
-        let b = bs[i]
-        var cmd = lastCmd
-        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
-            cmd = b
-            lastCmd = b
-            i += 1
-        }
-        if cmd == 'Z' || cmd == 'z' {
-            if len(subPts) >= 4 {
-                append(mut &subPts, startX); append(mut &subPts, startY)
-                if fillRgba != u32(0) && len(subPts) >= 6 {
-                    emitCanvasFillPolygon(mut &cmds, fillRgba, &subPts); ops += 1
-                }
-                if strokeRgba != u32(0) {
-                    emitCanvasStrokePolyline(mut &cmds, strokeRgba, strokeW, &subPts); ops += 1
-                }
-            }
-            subPts = []
-            curX = startX; curY = startY
-            continue
-        }
-        // Parse 1 or 2 numbers depending on command
-        var nums: []float = []
-        let need = if cmd == 'H' || cmd == 'h' || cmd == 'V' || cmd == 'v' { 1 } else { 2 }
-        while len(nums) < need && i < n {
-            while i < n && isNumSep(bs[i]) { i += 1 }
-            if i >= n { break }
-            let cb = bs[i]
-            if (cb >= 'A' && cb <= 'Z') || (cb >= 'a' && cb <= 'z') { break }
-            var neg = false
-            if cb == '-' { neg = true; i += 1 }
-            else if cb == '+' { i += 1 }
-            var acc = 0.0f
-            var ok = false
-            while i < n && bs[i] >= '0' && bs[i] <= '9' {
-                acc = acc * 10.0f + float(int(bs[i]) - 48); ok = true; i += 1
-            }
-            if i < n && bs[i] == '.' {
-                i += 1
-                var sc = 0.1f
-                while i < n && bs[i] >= '0' && bs[i] <= '9' {
-                    acc += float(int(bs[i]) - 48) * sc; sc *= 0.1f; ok = true; i += 1
-                }
-            }
-            if ok { append(mut &nums, if neg { -acc } else { acc }) }
-            else { i += 1; break }
-        }
-        if len(nums) < need { continue }
-
-        if cmd == 'M' || cmd == 'm' {
-            if len(subPts) >= 4 {
-                if fillRgba != u32(0) && len(subPts) >= 6 {
-                    emitCanvasFillPolygon(mut &cmds, fillRgba, &subPts); ops += 1
-                }
-                if strokeRgba != u32(0) {
-                    emitCanvasStrokePolyline(mut &cmds, strokeRgba, strokeW, &subPts); ops += 1
-                }
-            }
-            subPts = []
-            if cmd == 'M' { curX = nums[0]; curY = nums[1] }
-            else { curX += nums[0]; curY += nums[1] }
-            startX = curX; startY = curY
-            append(mut &subPts, curX); append(mut &subPts, curY)
-            lastCmd = if cmd == 'M' { 'L' } else { 'l' }
-        } else if cmd == 'L' || cmd == 'l' {
-            if cmd == 'L' { curX = nums[0]; curY = nums[1] }
-            else { curX += nums[0]; curY += nums[1] }
-            append(mut &subPts, curX); append(mut &subPts, curY)
-        } else if cmd == 'H' || cmd == 'h' {
-            if cmd == 'H' { curX = nums[0] } else { curX += nums[0] }
-            append(mut &subPts, curX); append(mut &subPts, curY)
-        } else if cmd == 'V' || cmd == 'v' {
-            if cmd == 'V' { curY = nums[0] } else { curY += nums[0] }
-            append(mut &subPts, curX); append(mut &subPts, curY)
-        }
-    }
-    if len(subPts) >= 4 {
-        if fillRgba != u32(0) && len(subPts) >= 6 {
-            emitCanvasFillPolygon(mut &cmds, fillRgba, &subPts); ops += 1
-        }
-        if strokeRgba != u32(0) {
-            emitCanvasStrokePolyline(mut &cmds, strokeRgba, strokeW, &subPts); ops += 1
-        }
-    }
-    return ops
-}
-
-type SvgCompileResult = record {
-    logicalW: float
-    logicalH: float
-    cmds:     []byte
-    ops:      int
-}
-
-fn compileSvgSubtree(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float): SvgCompileResult {
-    var logW = if boxW > 0.0f { boxW } else { 100.0f }
-    var logH = if boxH > 0.0f { boxH } else { 100.0f }
-    match a.getAttr(svgNodeId, dom.ATTR_VIEWBOX) {
-        Some(sl) {
-            let vbStr = a.sliceToStr(sl)
-            let nums = parseFloatList(&vbStr)
-            if len(nums) >= 4 && nums[2] > 0.0f && nums[3] > 0.0f {
-                logW = nums[2]
-                logH = nums[3]
-            }
-        }
-        None {}
-    }
-
-    var cmds: []byte = []
-    var ops = 0
-    var stack: []u32 = []
-    var ch = a.nodes[int(svgNodeId)].firstChild
-    while ch != dom.NONE_NODE {
-        append(mut &stack, ch)
-        ch = a.nodes[int(ch)].nextSibling
-    }
-
-    var qi = 0
-    while qi < len(stack) {
-        let nid = stack[qi]
-        qi += 1
-        let tag = a.nodes[int(nid)].tagOrKind
-        if tag == dom.TAG_G {
-            var gc = a.nodes[int(nid)].firstChild
-            while gc != dom.NONE_NODE {
-                append(mut &stack, gc)
-                gc = a.nodes[int(gc)].nextSibling
-            }
-            continue
-        }
-        let opAttr = svgAttrFloat(a, nid, "opacity", 1.0f)
-        let effOp = baseOpacity * opAttr
-        let defFill = cssRgbaToLexui(cssColorRgba, effOp)
-        let strokeW = svgAttrFloat(a, nid, "stroke-width", 1.5f)
-
-        if tag == dom.TAG_RECT {
-            let rx = svgAttrFloat(a, nid, "x", 0.0f)
-            let ry = svgAttrFloat(a, nid, "y", 0.0f)
-            let rw = svgAttrFloat(a, nid, "width", 0.0f)
-            let rh = svgAttrFloat(a, nid, "height", 0.0f)
-            let rad = svgAttrFloat(a, nid, "rx", 0.0f)
-            let fillCol = svgAttrColor(a, nid, dom.ATTR_FILL, cssColorRgba, effOp, defFill)
-            if rw > 0.0f && rh > 0.0f && fillCol != u32(0) {
-                emitCanvasFillRect(mut &cmds, rx, ry, rw, rh, rad, fillCol)
-                ops += 1
-            }
-        } else if tag == dom.TAG_CIRCLE {
-            let cx = svgAttrFloat(a, nid, "cx", 0.0f)
-            let cy = svgAttrFloat(a, nid, "cy", 0.0f)
-            let r = svgAttrFloat(a, nid, "r", 0.0f)
-            let fillCol = svgAttrColor(a, nid, dom.ATTR_FILL, cssColorRgba, effOp, defFill)
-            let strokeCol = svgAttrColor(a, nid, dom.ATTR_STROKE, cssColorRgba, effOp, u32(0))
-            if r > 0.0f && (fillCol != u32(0) || strokeCol != u32(0)) {
-                emitCanvasDrawCircle(mut &cmds, cx, cy, r, strokeW, fillCol, strokeCol)
-                ops += 1
-            }
-        } else if tag == dom.TAG_LINE {
-            let x1 = svgAttrFloat(a, nid, "x1", 0.0f)
-            let y1 = svgAttrFloat(a, nid, "y1", 0.0f)
-            let x2 = svgAttrFloat(a, nid, "x2", 0.0f)
-            let y2 = svgAttrFloat(a, nid, "y2", 0.0f)
-            let strokeCol = svgAttrColor(a, nid, dom.ATTR_STROKE, cssColorRgba, effOp, defFill)
-            if strokeCol != u32(0) {
-                let pts = [x1, y1, x2, y2]
-                emitCanvasStrokePolyline(mut &cmds, strokeCol, strokeW, &pts)
-                ops += 1
-            }
-        } else if tag == dom.TAG_POLYLINE {
-            match a.getAttrByName(nid, "points") {
-                Some(pStr) {
-                    let pts = parseFloatList(&pStr)
-                    let strokeCol = svgAttrColor(a, nid, dom.ATTR_STROKE, cssColorRgba, effOp, defFill)
-                    if len(pts) >= 4 && strokeCol != u32(0) {
-                        emitCanvasStrokePolyline(mut &cmds, strokeCol, strokeW, &pts)
-                        ops += 1
-                    }
-                }
-                None {}
-            }
-        } else if tag == dom.TAG_POLYGON {
-            match a.getAttrByName(nid, "points") {
-                Some(pStr) {
-                    let pts = parseFloatList(&pStr)
-                    let fillCol = svgAttrColor(a, nid, dom.ATTR_FILL, cssColorRgba, effOp, defFill)
-                    let strokeCol = svgAttrColor(a, nid, dom.ATTR_STROKE, cssColorRgba, effOp, u32(0))
-                    if len(pts) >= 6 && fillCol != u32(0) {
-                        emitCanvasFillPolygon(mut &cmds, fillCol, &pts)
-                        ops += 1
-                    }
-                    if len(pts) >= 4 && strokeCol != u32(0) {
-                        emitCanvasStrokePolyline(mut &cmds, strokeCol, strokeW, &pts)
-                        ops += 1
-                    }
-                }
-                None {}
-            }
-        } else if tag == dom.TAG_PATH {
-            match a.getAttr(nid, dom.ATTR_D) {
-                Some(dSl) {
-                    let dStr = a.sliceToStr(dSl)
-                    let strokeCol = svgAttrColor(a, nid, dom.ATTR_STROKE, cssColorRgba, effOp, u32(0))
-                    let fillCol = svgAttrColor(a, nid, dom.ATTR_FILL, cssColorRgba, effOp, u32(0))
-                    ops += compileSvgPathD(&dStr, strokeCol, fillCol, strokeW, mut &cmds)
-                }
-                None {}
-            }
-        } else if tag >= dom.TAG_CUSTOM {
-            // Handle SVG <text> (custom tag if not static)
-            let tn = a.tagName(tag)
-            if tn == "text" {
-                let tx = svgAttrFloat(a, nid, "x", 0.0f)
-                let ty = svgAttrFloat(a, nid, "y", 12.0f)
-                let fillCol = svgAttrColor(a, nid, dom.ATTR_FILL, cssColorRgba, effOp, defFill)
-                let txt = a.textContent(nid)
-                if len(txt) > 0 && fillCol != u32(0) {
-                    emitCanvasDrawText(mut &cmds, tx, ty, 0, 12, fillCol, &txt)
-                    ops += 1
-                }
-            }
-        }
-    }
-    return SvgCompileResult{logicalW: logW, logicalH: logH, cmds: cmds, ops: ops}
-}
-
-// ---------------------------------------------------------------- Viewport-Gated 6-Slot SHM Image Pool
+// ---------------------------------------------------------------- Viewport-Gated 64-Slot GPU Atlas Image Pool
 
 fn acquireImageSlot(ui: mut &lexui.Ui, state: mut &PaintState, nodeId: u32, asset: &ImageAsset): int {
     // 1. Reuse already-bound slot for this nodeId & token
@@ -738,7 +486,7 @@ fn releaseInvisibleImageSlots(ui: mut &lexui.Ui, state: mut &PaintState) {
     }
 }
 
-// ---------------------------------------------------------------- Rich Inline Spans & Route-Prefixed Links
+// ---------------------------------------------------------------- Rich Inline Spans & Unlimited 64-Bit Links
 
 fn routeLinkTarget(href: &str): str {
     if strings.indexOf(href, NAV_ROUTE_PREFIX, 0) == 0 {
@@ -747,48 +495,33 @@ fn routeLinkTarget(href: &str): str {
     return NAV_ROUTE_PREFIX + href.clone()
 }
 
-fn allocLinkId(ui: mut &lexui.Ui, state: mut &PaintState, href: &str, stats: mut &PaintStats): int {
+fn allocLinkId(ui: mut &lexui.Ui, state: mut &PaintState, href: &str, stats: mut &PaintStats): u64 {
     let route = routeLinkTarget(href)
     match state.linkMap.find(&route) {
         Some(existing) { return existing }
         None {}
     }
-    if state.nextLinkId > MAX_DEFINE_LINKS {
-        return -1 // caller falls back to interactive Box button!
-    }
     let lid = state.nextLinkId
-    state.nextLinkId += 1
-    ui.defineLink(lid, &route)
+    state.nextLinkId = state.nextLinkId +% u64(1)
+    if state.nextLinkId == u64(0) { state.nextLinkId = u64(1) }
+    ui.defineLink64(lid, &route)
     state.linkMap.put(route, lid)
     stats.linksEmitted += 1
     return lid
 }
 
-fn emitInlineLinkBtn(
-    ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable,
-    state: mut &PaintState, bx: layout.LayoutBox, boxId: u32, href: &str,
-    stats: mut &PaintStats
-) {
-    let lbl = strings.trim(&a.textContent(bx.nodeId))
-    if len(lbl) == 0 { return }
-    let lSty = ensureLexStyle(mut &ui, styles, mut &state, bx.styleId)
-    let btnId = ui.button(int(boxId) * 37 + 1, &lbl, lSty, lex_arena.packPad(0, 2, 0, 0), lex_arena.axisFit(), lex_arena.axisFit())
-    state.linkBtnTargets.put(btnId, routeLinkTarget(href))
-    stats.linksEmitted += 1
-}
-
 fn collectInlineRunsRec(
     ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable,
     tree: &layout.LayoutTree, state: mut &PaintState,
-    boxId: u32, linkId: int, firstBox: u32, parentStyleId: int, availW: float,
-    spans: mut &[]lexui.ClientSpan, runOrd: mut &int, stats: mut &PaintStats
+    boxId: u32, linkId: u64,
+    spans: mut &[]lexui.RichSpan, stats: mut &PaintStats
 ) {
     let bx = tree.boxes[int(boxId)]
     let st = styles.styles[int(bx.styleId)]
     var fg = cssRgbaToLexui(st.colorRgba, st.opacity)
     if fg == u32(0) { fg = lex_arena.rgbaColor(17, 17, 17, 255) }
 
-    // Nested <a> inside <span>, <b>, <small>, etc.: allocate route-prefixed linkId (or clickable fallback)!
+    // Nested <a> inside <span>, <b>, <small>, etc.: unlimited 64-bit u64 OP_DEFINE_LINK!
     var effLinkId = linkId
     if (bx.flags & layout.BF_IS_LINK) != byte(0) {
         let href = match a.getAttr(bx.nodeId, dom.ATTR_HREF) {
@@ -796,27 +529,13 @@ fn collectInlineRunsRec(
             None { "" }
         }
         if len(href) > 0 {
-            let lid = allocLinkId(mut &ui, mut &state, &href, mut &stats)
-            if lid > 0 {
-                effLinkId = lid
-            } else {
-                // >63 links in viewport: flush pending spans and emit inline clickable button fallback!
-                if len(spans) > 0 {
-                    let wSpec = if availW > 0.0f { lex_arena.axisFixed(max(1, clampPt(availW))) } else { lex_arena.axisGrow(1) }
-                    let _tid = ui.textSpansWrapped(int(firstBox) * 31 + runOrd, spans, parentStyleId, wSpec, lex_arena.axisFit())
-                    let _old = replace(spans, [])
-                    runOrd += 1
-                }
-                emitInlineLinkBtn(mut &ui, a, styles, mut &state, bx, boxId, &href, mut &stats)
-                return
-            }
+            effLinkId = allocLinkId(mut &ui, mut &state, &href, mut &stats)
         }
     }
 
     var fFlags = 0
     if st.fontWeight >= u16(600) { fFlags = fFlags | lex_arena.FONT_BOLD }
     if st.fontItalic { fFlags = fFlags | lex_arena.FONT_ITALIC }
-    if effLinkId > 0 { fFlags = fFlags | lexui.spanLink(effLinkId) }
 
     if bx.boxKind == layout.BOX_TEXT {
         let sl = a.textSlice(bx.nodeId)
@@ -825,21 +544,21 @@ fn collectInlineRunsRec(
         if len(clean) > 0 {
             let needSp = len(spans) > 0
             let piece = if needSp { " " + clean } else { clean }
-            append(spans, lexui.ClientSpan{text: piece, fgRgba: fg, fontFlags: fFlags})
+            append(spans, lexui.RichSpan{text: piece, fgRgba: fg, fontFlags: fFlags, linkId: effLinkId})
         }
         return
     }
 
     var ch = bx.firstChild
     while ch != layout.BOX_NONE {
-        collectInlineRunsRec(mut &ui, a, styles, tree, mut &state, ch, effLinkId, firstBox, parentStyleId, availW, spans, runOrd, mut &stats)
+        collectInlineRunsRec(mut &ui, a, styles, tree, mut &state, ch, effLinkId, spans, mut &stats)
         ch = tree.boxes[int(ch)].nextSibling
     }
 }
 
 fn collectTextRunsForBox(
     a: &dom.DomArena, styles: &cascade.StyleTable, tree: &layout.LayoutTree,
-    boxId: u32, linkId: int, spans: mut &[]lexui.ClientSpan
+    boxId: u32, linkId: u64, spans: mut &[]lexui.RichSpan
 ) {
     let bx = tree.boxes[int(boxId)]
     let st = styles.styles[int(bx.styleId)]
@@ -848,7 +567,6 @@ fn collectTextRunsForBox(
     var fFlags = 0
     if st.fontWeight >= u16(600) { fFlags = fFlags | lex_arena.FONT_BOLD }
     if st.fontItalic { fFlags = fFlags | lex_arena.FONT_ITALIC }
-    if linkId > 0 { fFlags = fFlags | lexui.spanLink(linkId) }
 
     if bx.boxKind == layout.BOX_TEXT {
         let sl = a.textSlice(bx.nodeId)
@@ -857,7 +575,7 @@ fn collectTextRunsForBox(
         if len(clean) > 0 {
             let needSp = len(spans) > 0
             let piece = if needSp { " " + clean } else { clean }
-            append(mut &spans, lexui.ClientSpan{text: piece, fgRgba: fg, fontFlags: fFlags})
+            append(mut &spans, lexui.RichSpan{text: piece, fgRgba: fg, fontFlags: fFlags, linkId: linkId})
         }
         return
     }
@@ -885,8 +603,84 @@ fn countSubtreeBoxes(tree: &layout.LayoutTree, boxId: u32): int {
 }
 
 fn isPureInlineBox(tree: &layout.LayoutTree, boxId: u32): bool {
-    let k = tree.boxes[int(boxId)].boxKind
-    return k == layout.BOX_TEXT || k == layout.BOX_INLINE
+    let bx = tree.boxes[int(boxId)]
+    if (bx.flags & (layout.BF_ABS | layout.BF_FIXED)) != byte(0) { return false }
+    if bx.boxKind == layout.BOX_TEXT { return true }
+    if bx.boxKind != layout.BOX_INLINE { return false }
+    var ch = bx.firstChild
+    while ch != layout.BOX_NONE {
+        if !isPureInlineBox(tree, ch) { return false }
+        ch = tree.boxes[int(ch)].nextSibling
+    }
+    return true
+}
+
+fn isSingleLineInlineRange(tree: &layout.LayoutTree, styles: &cascade.StyleTable, firstBox: u32, stopBox: u32, fontSizePx: float): bool {
+    var hasText = false
+    var cur = firstBox
+    while cur != stopBox && cur != layout.BOX_NONE {
+        var stack: []u32 = [cur]
+        while len(stack) > 0 {
+            let id = pop(mut &stack)
+            let b = tree.boxes[int(id)]
+            if b.boxKind == layout.BOX_TEXT {
+                hasText = true
+                let bst = styles.styles[int(b.styleId)]
+                let fs = fmaxPt(fontSizePx, bst.fontSizePx)
+                if b.lineCount > u16(1) { return false }
+                if b.h > fs * 2.3f { return false }
+            } else {
+                var ch = b.firstChild
+                while ch != layout.BOX_NONE {
+                    append(mut &stack, ch)
+                    ch = tree.boxes[int(ch)].nextSibling
+                }
+            }
+        }
+        cur = tree.boxes[int(cur)].nextSibling
+    }
+    return hasText
+}
+
+fn isSingleLineTextSubtree(tree: &layout.LayoutTree, styles: &cascade.StyleTable, boxId: u32): bool {
+    var cur = boxId
+    for _depth in 0..8 {
+        if cur == layout.BOX_NONE || int(cur) >= len(tree.boxes) { return false }
+        let b = tree.boxes[int(cur)]
+        let st = styles.styles[int(b.styleId)]
+        if (b.flags & layout.BF_CLIP) != byte(0) { return false }
+        if st.width.kind != cascade.LEN_AUTO && st.width.kind != cascade.LEN_NONE { return false }
+        if b.boxKind == layout.BOX_TEXT {
+            if st.whiteSpace == cascade.WS_NOWRAP || st.whiteSpace == cascade.WS_PRE { return true }
+            return b.lineCount <= u16(1) && b.h <= st.fontSizePx * 2.3f
+        }
+        if b.firstChild == layout.BOX_NONE { return false }
+        // Check if all children are pure inline
+        var allInline = true
+        var childCount = 0
+        var onlyFlowChild = layout.BOX_NONE
+        var ch = b.firstChild
+        while ch != layout.BOX_NONE {
+            let cb = tree.boxes[int(ch)]
+            if (cb.flags & (layout.BF_ABS | layout.BF_FIXED)) == byte(0) {
+                childCount += 1
+                onlyFlowChild = ch
+                if !isPureInlineBox(tree, ch) { allInline = false }
+            }
+            ch = cb.nextSibling
+        }
+        if childCount == 0 { return false }
+        if allInline {
+            if st.whiteSpace == cascade.WS_NOWRAP || st.whiteSpace == cascade.WS_PRE { return true }
+            return b.contentH <= st.fontSizePx * 2.4f && isSingleLineInlineRange(tree, styles, b.firstChild, layout.BOX_NONE, st.fontSizePx)
+        }
+        if childCount == 1 && onlyFlowChild != layout.BOX_NONE {
+            cur = onlyFlowChild
+        } else {
+            return false
+        }
+    }
+    return false
 }
 
 // ---------------------------------------------------------------- Recursive Virtualized Emitter
@@ -895,19 +689,27 @@ fn emitInlineRun(
     ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable,
     tree: &layout.LayoutTree, state: mut &PaintState,
     firstBox: u32, stopBox: u32, parentStyleId: int, availW: float,
-    stats: mut &PaintStats
+    useFitW: bool,
+    inheritedLinkId: u64, stats: mut &PaintStats
 ) {
-    var spans: []lexui.ClientSpan = []
+    var spans: []lexui.RichSpan = []
     var cur = firstBox
-    var runOrd = 0
     while cur != stopBox && cur != layout.BOX_NONE {
         let bx = tree.boxes[int(cur)]
-        collectInlineRunsRec(mut &ui, a, styles, tree, mut &state, cur, 0, firstBox, parentStyleId, availW, mut &spans, mut &runOrd, mut &stats)
+        collectInlineRunsRec(mut &ui, a, styles, tree, mut &state, cur, inheritedLinkId, mut &spans, mut &stats)
         cur = bx.nextSibling
     }
     if len(spans) > 0 {
-        let wSpec = if availW > 0.0f { lex_arena.axisFixed(max(1, clampPt(availW))) } else { lex_arena.axisGrow(1) }
-        let _tid = ui.textSpansWrapped(int(firstBox) * 31 + runOrd, &spans, parentStyleId, wSpec, lex_arena.axisFit())
+        if useFitW {
+            let _tid = ui.textRichSpans(int(firstBox) * 31, &spans, parentStyleId, lex_arena.axisFit(), lex_arena.axisFit())
+        } else {
+            let wSpec = if availW > 0.0f {
+                lex_arena.axisFixed(max(1, clampPt(availW)))
+            } else {
+                lex_arena.axisGrow(1)
+            }
+            let _tid = ui.textRichSpansWrapped(int(firstBox) * 31, &spans, parentStyleId, wSpec, lex_arena.axisFit())
+        }
     }
 }
 
@@ -982,20 +784,34 @@ fn sortBoxesByYThenX(tree: &layout.LayoutTree, arr: mut &[]u32) {
     }
 }
 
+fn emitPositionedChild(
+    ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable,
+    tree: &layout.LayoutTree, state: mut &PaintState,
+    parentBx: layout.LayoutBox, cid: u32, effScrollY: float, bandTop: float, bandBot: float,
+    inheritedLinkId: u64, stats: mut &PaintStats
+) {
+    let cb = tree.boxes[int(cid)]
+    let cwid = emitBoxNode(mut &ui, a, styles, tree, mut &state, cid, effScrollY, bandTop, bandBot, inheritedLinkId, false, mut &stats)
+    if cwid != u32(0) {
+        let chEffY = if (cb.flags & layout.BF_FIXED) != byte(0) { effScrollY + cb.y } else { cb.y }
+        ui.setAbsPos(cwid, cb.x - parentBx.x, chEffY - parentBx.y, clampZIndex(cb.zIndex))
+    }
+}
+
 fn emitBoxNode(
     ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable,
     tree: &layout.LayoutTree, state: mut &PaintState,
     boxId: u32, effScrollY: float, bandTop: float, bandBot: float,
-    stats: mut &PaintStats
-) {
-    if boxId == layout.BOX_NONE || int(boxId) >= len(tree.boxes) { return }
+    inheritedLinkId: u64, parentAllowsFitW: bool, stats: mut &PaintStats
+): u32 {
+    if boxId == layout.BOX_NONE || int(boxId) >= len(tree.boxes) { return u32(0) }
     let bx = tree.boxes[int(boxId)]
     let st = styles.styles[int(bx.styleId)]
     if st.visibility == cascade.VIS_HIDDEN || st.visibility == cascade.VIS_COLLAPSE {
         let cnt = countSubtreeBoxes(tree, boxId)
         stats.boxesTotal += cnt
         stats.boxesCulled += cnt
-        return
+        return u32(0)
     }
 
     // Sticky & Fixed viewport positioning adjustments
@@ -1024,7 +840,7 @@ fn emitBoxNode(
         let cnt = countSubtreeBoxes(tree, boxId)
         stats.boxesTotal += cnt
         stats.boxesCulled += cnt
-        return
+        return u32(0)
     }
 
     stats.boxesTotal += 1
@@ -1062,15 +878,17 @@ fn emitBoxNode(
             }
         }
         let pad = lex_arena.packPad(6, 6, 4, 4)
+        var wid = u32(0)
         if isBtn {
             let lbl = if len(val) > 0 { val } else { "Submit" }
-            let wid = ui.button(callTag, &lbl, lexSty, pad, sx, sy)
+            wid = ui.button(callTag, &lbl, lexSty, pad, sx, sy)
             state.buttonWidgets.put(wid, bx.nodeId)
         } else {
-            let wid = ui.input(callTag, &val, lexSty, pad, sx, sy)
+            wid = ui.input(callTag, &val, lexSty, pad, sx, sy)
             state.inputWidgets.put(wid, bx.nodeId)
         }
-        return
+        if bx.zIndex != i32(0) { ui.setZIndex(wid, clampZIndex(bx.zIndex)) }
+        return wid
     }
     if tag == dom.TAG_TEXTAREA {
         let val = match state.inputValues.get(&bx.nodeId) {
@@ -1079,13 +897,15 @@ fn emitBoxNode(
         }
         let wid = ui.inputMultilineWrap(callTag, &val, lexSty, lex_arena.packPad(6, 6, 4, 4), sx, sy)
         state.inputWidgets.put(wid, bx.nodeId)
-        return
+        if bx.zIndex != i32(0) { ui.setZIndex(wid, clampZIndex(bx.zIndex)) }
+        return wid
     }
     if tag == dom.TAG_BUTTON {
         let lbl = a.textContent(bx.nodeId)
         let wid = ui.button(callTag, &lbl, lexSty, lex_arena.packPad(8, 8, 4, 4), sx, sy)
         state.buttonWidgets.put(wid, bx.nodeId)
-        return
+        if bx.zIndex != i32(0) { ui.setZIndex(wid, clampZIndex(bx.zIndex)) }
+        return wid
     }
     if tag == dom.TAG_SELECT {
         var lbl = "Select"
@@ -1099,34 +919,91 @@ fn emitBoxNode(
         }
         let wid = ui.button(callTag, &lbl, lexSty, lex_arena.packPad(6, 6, 4, 4), sx, sy)
         state.buttonWidgets.put(wid, bx.nodeId)
-        return
+        if bx.zIndex != i32(0) { ui.setZIndex(wid, clampZIndex(bx.zIndex)) }
+        return wid
     }
 
-    // 2. Inline <svg> & <canvas> 2D Vector Commands (OP_PATCH_CANVAS)
+    // 2. Inline <svg> (compound multi-subpath winding/even-odd 2x HiDPI RGBA rasterizer + simple SVG OP_PATCH_CANVAS) & <canvas>
     if tag == dom.TAG_SVG {
-        let compiled = compileSvgSubtree(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h)
+        if svg_compile.svgHasCompoundPath(a, bx.nodeId) {
+            var hasBlob = false
+            var blobW = 0
+            var blobH = 0
+            var blobFmt = IMG_BLOB_FMT_PNG
+            let wantW = max(4, min(512, clampPt(bx.w) * 2))
+            let wantH = max(4, min(512, clampPt(bx.h) * 2))
+            match state.imageBlobs.find(&bx.nodeId) {
+                Some(blob) {
+                    if blob.wPx == wantW && blob.hPx == wantH {
+                        hasBlob = true
+                        blobW = blob.wPx
+                        blobH = blob.hPx
+                        blobFmt = blob.fmt
+                    }
+                }
+                None {}
+            }
+            if !hasBlob {
+                match svg_compile.rasterizeSvgSubtree(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, 2) {
+                    Some(img) {
+                        let pngData = tui_gfx.encodePng(&img)
+                        if len(pngData) > 0 {
+                            blobW = img.w
+                            blobH = img.h
+                            blobFmt = IMG_BLOB_FMT_PNG
+                            state.registerImageBlob(bx.nodeId, blobW, blobH, pngData)
+                            hasBlob = true
+                        }
+                    }
+                    None {}
+                }
+            }
+            if hasBlob {
+                let iid = ui.image(callTag, -1, 0, blobW, blobH, blobFmt, lexSty, sx, sy)
+                let needUpload = match state.uploadedBlobs.get(&bx.nodeId) {
+                    Some(prevId) { prevId != iid }
+                    None { true }
+                }
+                if needUpload {
+                    match state.imageBlobs.find(&bx.nodeId) {
+                        Some(blob) {
+                            ui.imageBlob(iid, blob.fmt, blob.wPx, blob.hPx, &blob.pngData)
+                            state.uploadedBlobs.put(bx.nodeId, iid)
+                        }
+                        None {}
+                    }
+                }
+                stats.imagesBound += 1
+                if bx.zIndex != i32(0) { ui.setZIndex(iid, clampZIndex(bx.zIndex)) }
+                return iid
+            }
+        }
+        let compiled = svg_compile.compileSvgSubtree(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h)
         stats.canvasOps += compiled.ops
-        let _cid = ui.canvas(callTag, lexSty, sx, sy, lex_arena.CF_SCALE_TO_BOX, compiled.logicalW, compiled.logicalH, &compiled.cmds)
-        return
+        let cid = ui.canvas(callTag, lexSty, sx, sy, lex_arena.CF_SCALE_TO_BOX, compiled.logicalW, compiled.logicalH, &compiled.cmds)
+        if bx.zIndex != i32(0) { ui.setZIndex(cid, clampZIndex(bx.zIndex)) }
+        return cid
     }
     if tag == dom.TAG_CANVAS {
+        var cid = u32(0)
         match state.canvasCmds.find(&bx.nodeId) {
             Some(cmds) {
                 stats.canvasOps += 1
-                let _cid = ui.canvas(callTag, lexSty, sx, sy, lex_arena.CF_SCALE_TO_BOX, bx.w, bx.h, cmds)
+                cid = ui.canvas(callTag, lexSty, sx, sy, lex_arena.CF_SCALE_TO_BOX, bx.w, bx.h, cmds)
             }
             None {
                 var fallbackCmds: []byte = []
                 let bg = if st.bgRgba != u32(0) { cssRgbaToLexui(st.bgRgba, st.opacity) } else { lex_arena.rgbaColor(240, 244, 248, 255) }
                 emitCanvasFillRect(mut &fallbackCmds, 0.0f, 0.0f, bx.w, bx.h, st.borderRadius, bg)
                 stats.canvasOps += 1
-                let _cid = ui.canvas(callTag, lexSty, sx, sy, lex_arena.CF_SCALE_TO_BOX, bx.w, bx.h, &fallbackCmds)
+                cid = ui.canvas(callTag, lexSty, sx, sy, lex_arena.CF_SCALE_TO_BOX, bx.w, bx.h, &fallbackCmds)
             }
         }
-        return
+        if bx.zIndex != i32(0) { ui.setZIndex(cid, clampZIndex(bx.zIndex)) }
+        return cid
     }
 
-    // 3. Viewport-gated <img> with 6-slot GPU SHM texture pool + in-band PNG ImageBlob fallback
+    // 3. Viewport-gated <img> with 64-slot GPU SHM atlas pool + in-band PNG ImageBlob fallback
     if tag == dom.TAG_IMG {
         var boundSlot = -1
         var imgW = clampPt(bx.w)
@@ -1152,8 +1029,9 @@ fn emitBoxNode(
         }
         if boundSlot >= 0 {
             stats.imagesBound += 1
-            let _iid = ui.image(callTag, boundSlot, 0, imgW, imgH, imgFmt, lexSty, sx, sy)
-            return
+            let iid = ui.image(callTag, boundSlot, 0, imgW, imgH, imgFmt, lexSty, sx, sy)
+            if bx.zIndex != i32(0) { ui.setZIndex(iid, clampZIndex(bx.zIndex)) }
+            return iid
         }
         // In-band decoded PNG blob path (works identically in plat_headless and plat_linux!)
         var hasBlob = false
@@ -1185,24 +1063,44 @@ fn emitBoxNode(
                 }
             }
             stats.imagesBound += 1
-            return
+            if bx.zIndex != i32(0) { ui.setZIndex(iid, clampZIndex(bx.zIndex)) }
+            return iid
         }
-        let _pid = ui.beginBox(callTag, 0, lexSty, u32(0), 0, sx, sy)
+        let pid = ui.beginBox(callTag, 0, lexSty, u32(0), 0, sx, sy)
         ui.endBox()
-        return
+        if bx.zIndex != i32(0) { ui.setZIndex(pid, clampZIndex(bx.zIndex)) }
+        return pid
     }
 
     // 4. Standalone Text box
     if bx.boxKind == layout.BOX_TEXT {
-        var spans: []lexui.ClientSpan = []
-        collectTextRunsForBox(a, styles, tree, boxId, 0, mut &spans)
+        var spans: []lexui.RichSpan = []
+        collectTextRunsForBox(a, styles, tree, boxId, inheritedLinkId, mut &spans)
         if len(spans) > 0 {
-            let _tid = ui.textSpansWrapped(callTag, &spans, lexSty, sx, lex_arena.axisFit())
+            let noWrap = st.whiteSpace == cascade.WS_NOWRAP || st.whiteSpace == cascade.WS_PRE
+            let fitText = noWrap || (parentAllowsFitW && bx.lineCount <= u16(1) && bx.h <= st.fontSizePx * 2.3f)
+            let tid = if fitText {
+                ui.textRichSpans(callTag, &spans, lexSty, lex_arena.axisFit(), lex_arena.axisFit())
+            } else {
+                ui.textRichSpansWrapped(callTag, &spans, lexSty, sx, lex_arena.axisFit())
+            }
+            if bx.zIndex != i32(0) { ui.setZIndex(tid, clampZIndex(bx.zIndex)) }
+            return tid
         }
-        return
+        return u32(0)
     }
 
     // 5. Container box (Block, Flex, Grid, Table, TableRow, TableCell, Inline)
+    var effLinkId = inheritedLinkId
+    if (bx.flags & layout.BF_IS_LINK) != byte(0) {
+        let href = match a.getAttr(bx.nodeId, dom.ATTR_HREF) {
+            Some(sl) { a.sliceToStr(sl) }
+            None { "" }
+        }
+        if len(href) > 0 {
+            effLinkId = allocLinkId(mut &ui, mut &state, &href, mut &stats)
+        }
+    }
     let isGrid = bx.boxKind == layout.BOX_GRID
     let isFlexRow = bx.boxKind == layout.BOX_FLEX && (st.flexDir == cascade.FLEX_ROW || st.flexDir == cascade.FLEX_ROW_REV)
     let isTableRow = bx.boxKind == layout.BOX_TABLE_ROW
@@ -1254,11 +1152,24 @@ fn emitBoxNode(
     } else {
         sy
     }
+    // Shrink-to-fit single-line nav/inline-block/flex items: let LexUI fit real @font-face text width cleanly!
+    let hasAutoW = st.width.kind == cascade.LEN_AUTO || st.width.kind == cascade.LEN_NONE
+    let notClipped = (bx.flags & layout.BF_CLIP) == byte(0)
+    let isInlineAtomic = st.display == cascade.DISP_INLINE_BLOCK || st.display == cascade.DISP_INLINE_FLEX
+    let selfAllowsFitW = hasAutoW && notClipped && (parentAllowsFitW || isInlineAtomic)
+    let fitSingleLine = selfAllowsFitW && isSingleLineTextSubtree(tree, styles, boxId)
+    let fitNavRow = isFlexRow && hasAutoW && notClipped && bx.w > 0.0f && bx.w < tree.viewportW * 0.95f
+    let sxContainer = if fitSingleLine || fitNavRow {
+        lex_arena.axisFitBounded(max(1, clampPt(bx.w)), 65000)
+    } else {
+        sx
+    }
 
-    let _bid = ui.beginBox(callTag, nodeFlags, lexSty, padPacked, 0, sx, syContainer)
+    let bid = ui.beginBox(callTag, nodeFlags, lexSty, padPacked, 0, sxContainer, syContainer)
+    if bx.zIndex != i32(0) { ui.setZIndex(bid, clampZIndex(bx.zIndex)) }
     let transpSty = ensureTransparentRowStyle(mut &ui, mut &state)
 
-    // Direct <a> container emitted as flex/grid/block item: preserve route-prefixed link spans
+    // Direct <a> container emitted as flex/grid/block item: preserve route-prefixed 64-bit link spans
     if (bx.flags & layout.BF_IS_LINK) != byte(0) && bx.firstChild != layout.BOX_NONE {
         var allInline = true
         var sc = bx.firstChild
@@ -1267,44 +1178,49 @@ fn emitBoxNode(
             sc = tree.boxes[int(sc)].nextSibling
         }
         if allInline {
-            let href = match a.getAttr(bx.nodeId, dom.ATTR_HREF) {
-                Some(sl) { a.sliceToStr(sl) }
-                None { "#" }
+            var lid = effLinkId
+            if lid == u64(0) {
+                lid = allocLinkId(mut &ui, mut &state, &"#", mut &stats)
             }
-            let lid = allocLinkId(mut &ui, mut &state, &href, mut &stats)
             var sc2 = bx.firstChild
             while sc2 != layout.BOX_NONE {
                 stats.boxesTotal += 1
                 stats.boxesVisible += 1
                 sc2 = tree.boxes[int(sc2)].nextSibling
             }
-            if lid > 0 {
-                var spans: []lexui.ClientSpan = []
-                collectTextRunsForBox(a, styles, tree, boxId, lid, mut &spans)
-                if len(spans) > 0 {
-                    let wSpec = if bx.contentW > 0.0f { lex_arena.axisFixed(max(1, clampPt(bx.contentW))) } else { lex_arena.axisGrow(1) }
-                    let _tid = ui.textSpansWrapped(callTag +% 19, &spans, lexSty, wSpec, lex_arena.axisFit())
+            var spans: []lexui.RichSpan = []
+            collectTextRunsForBox(a, styles, tree, boxId, lid, mut &spans)
+            if len(spans) > 0 {
+                let noWrap = st.whiteSpace == cascade.WS_NOWRAP || st.whiteSpace == cascade.WS_PRE
+                if fitSingleLine || noWrap {
+                    let _tid = ui.textRichSpans(callTag +% 19, &spans, lexSty, lex_arena.axisFit(), lex_arena.axisFit())
+                } else {
+                    let wSpec = if bx.contentW > 0.0f {
+                        lex_arena.axisFixed(max(1, clampPt(bx.contentW)))
+                    } else {
+                        lex_arena.axisGrow(1)
+                    }
+                    let _tid = ui.textRichSpansWrapped(callTag +% 19, &spans, lexSty, wSpec, lex_arena.axisFit())
                 }
-            } else {
-                let lbl = a.textContent(bx.nodeId)
-                let btnId = ui.button(callTag +% 29, &lbl, lexSty, lex_arena.packPad(4, 4, 2, 2), lex_arena.axisFit(), lex_arena.axisFit())
-                state.linkBtnTargets.put(btnId, routeLinkTarget(&href))
-                stats.linksEmitted += 1
             }
             ui.endBox()
-            return
+            return bid
         }
     }
 
     if isGrid {
-        // 2D CSS Grid: group visible children by computed y (2px tolerance) into explicit rows!
+        // 2D CSS Grid: group visible flow children by computed y (2px tolerance) into explicit rows;
+        // emit positioned (abs/fixed) children directly via OP_PATCH_POS!
         var visKids: []u32 = []
+        var absKids: []u32 = []
         var ch = bx.firstChild
         while ch != layout.BOX_NONE {
             if isBoxCulledOrHidden(tree, styles, ch, effScrollY, bandTop, bandBot) {
                 let cnt = countSubtreeBoxes(tree, ch)
                 stats.boxesTotal += cnt
                 stats.boxesCulled += cnt
+            } else if (tree.boxes[int(ch)].flags & (layout.BF_ABS | layout.BF_FIXED)) != byte(0) {
+                append(mut &absKids, ch)
             } else {
                 append(mut &visKids, ch)
             }
@@ -1343,30 +1259,41 @@ fn emitBoxNode(
                 if cb.x - curX > 1.0f {
                     let _hsp = ui.spacer(callTag +% (int(cid) * 131 + 7), lex_arena.axisFixed(clampPt(cb.x - curX)), lex_arena.axisFixed(1))
                 }
-                emitBoxNode(mut &ui, a, styles, tree, mut &state, cid, effScrollY, bandTop, bandBot, mut &stats)
-                if (cb.flags & (layout.BF_ABS | layout.BF_FIXED)) == byte(0) {
-                    curX = fmaxPt(curX, cb.x + cb.w)
-                }
+                let _cw = emitBoxNode(mut &ui, a, styles, tree, mut &state, cid, effScrollY, bandTop, bandBot, effLinkId, false, mut &stats)
+                curX = fmaxPt(curX, cb.x + cb.w)
             }
             ui.endBox()
             curY = fmaxPt(curY, rowBot)
             rowOrd += 1
         }
+        for ai in 0..len(absKids) {
+            emitPositionedChild(mut &ui, a, styles, tree, mut &state, bx, absKids[ai], effScrollY, bandTop, bandBot, effLinkId, mut &stats)
+        }
     } else if isRowContainer {
         // Row containers (BOX_FLEX row, BOX_TABLE_ROW): preserve exact horizontal offsets/gaps/justify-content!
-        // Since the row itself passed viewport culling, keep all non-hidden siblings in the row together.
+        // Emit positioned (abs/fixed) children directly via OP_PATCH_POS without disturbing row spacers.
         var visKids: []u32 = []
+        var absKids: []u32 = []
         var ch = bx.firstChild
         while ch != layout.BOX_NONE {
-            let cst = styles.styles[int(tree.boxes[int(ch)].styleId)]
+            let cb = tree.boxes[int(ch)]
+            let cst = styles.styles[int(cb.styleId)]
             if cst.visibility == cascade.VIS_HIDDEN || cst.visibility == cascade.VIS_COLLAPSE {
                 let cnt = countSubtreeBoxes(tree, ch)
                 stats.boxesTotal += cnt
                 stats.boxesCulled += cnt
+            } else if (cb.flags & (layout.BF_ABS | layout.BF_FIXED)) != byte(0) {
+                if isBoxCulledOrHidden(tree, styles, ch, effScrollY, bandTop, bandBot) {
+                    let cnt = countSubtreeBoxes(tree, ch)
+                    stats.boxesTotal += cnt
+                    stats.boxesCulled += cnt
+                } else {
+                    append(mut &absKids, ch)
+                }
             } else {
                 append(mut &visKids, ch)
             }
-            ch = tree.boxes[int(ch)].nextSibling
+            ch = cb.nextSibling
         }
         if isFlexRow && st.flexDir == cascade.FLEX_ROW_REV && len(visKids) > 1 {
             sortBoxesByX(tree, mut &visKids, 0, len(visKids))
@@ -1380,17 +1307,31 @@ fn emitBoxNode(
             if cb.x - curX > 1.0f {
                 let _hsp = ui.spacer(callTag +% (int(cid) * 131 + 3), lex_arena.axisFixed(clampPt(cb.x - curX)), lex_arena.axisFixed(1))
             }
-            emitBoxNode(mut &ui, a, styles, tree, mut &state, cid, effScrollY, rowBandTop, rowBandBot, mut &stats)
-            if (cb.flags & (layout.BF_ABS | layout.BF_FIXED)) == byte(0) {
-                curX = fmaxPt(curX, cb.x + cb.w)
-            }
+            let cst = styles.styles[int(cb.styleId)]
+            let childFitW = isFlexRow && cst.flexGrow <= 0.0f && cb.w < bx.contentW * 0.85f
+            let _cw = emitBoxNode(mut &ui, a, styles, tree, mut &state, cid, effScrollY, rowBandTop, rowBandBot, effLinkId, childFitW, mut &stats)
+            curX = fmaxPt(curX, cb.x + cb.w)
+        }
+        for ai in 0..len(absKids) {
+            emitPositionedChild(mut &ui, a, styles, tree, mut &state, bx, absKids[ai], effScrollY, rowBandTop, rowBandBot, effLinkId, mut &stats)
         }
     } else {
         // Column/block containers: preserve exact vertical margins/gaps and horizontal offsets (margin: 0 auto / <center>)!
+        // Positioned (abs/fixed) children bypass flow spacers and sit at exact coordinates via OP_PATCH_POS.
         var curY = bx.contentY
         var ch = bx.firstChild
         while ch != layout.BOX_NONE {
-            if !isFlexOrGrid && isPureInlineBox(tree, ch) {
+            let cb = tree.boxes[int(ch)]
+            if (cb.flags & (layout.BF_ABS | layout.BF_FIXED)) != byte(0) {
+                if isBoxCulledOrHidden(tree, styles, ch, effScrollY, bandTop, bandBot) {
+                    let cnt = countSubtreeBoxes(tree, ch)
+                    stats.boxesTotal += cnt
+                    stats.boxesCulled += cnt
+                } else {
+                    emitPositionedChild(mut &ui, a, styles, tree, mut &state, bx, ch, effScrollY, bandTop, bandBot, effLinkId, mut &stats)
+                }
+                ch = cb.nextSibling
+            } else if !isFlexOrGrid && isPureInlineBox(tree, ch) {
                 let runStart = ch
                 var runEnd = ch
                 var runTop = 1.0e20f
@@ -1408,11 +1349,12 @@ fn emitBoxNode(
                 if runTop < 1.0e19f && runTop - curY > 1.0f {
                     let _vsp = ui.spacer(callTag +% (int(runStart) * 131 + 5), lex_arena.axisFixed(1), lex_arena.axisFixed(clampPt(runTop - curY)))
                 }
-                emitInlineRun(mut &ui, a, styles, tree, mut &state, runStart, runEnd, lexSty, bx.contentW, mut &stats)
+                let noWrap = st.whiteSpace == cascade.WS_NOWRAP || st.whiteSpace == cascade.WS_PRE
+                let runFitW = noWrap || (fitSingleLine && isSingleLineInlineRange(tree, styles, runStart, runEnd, st.fontSizePx))
+                emitInlineRun(mut &ui, a, styles, tree, mut &state, runStart, runEnd, lexSty, bx.contentW, runFitW, effLinkId, mut &stats)
                 curY = fmaxPt(curY, runBot)
                 ch = runEnd
             } else {
-                let cb = tree.boxes[int(ch)]
                 if isBoxCulledOrHidden(tree, styles, ch, effScrollY, bandTop, bandBot) {
                     let cnt = countSubtreeBoxes(tree, ch)
                     stats.boxesTotal += cnt
@@ -1420,28 +1362,83 @@ fn emitBoxNode(
                     ch = cb.nextSibling
                     continue
                 }
-                if cb.y - curY > 1.0f {
-                    let _vsp = ui.spacer(callTag +% (int(ch) * 131 + 5), lex_arena.axisFixed(1), lex_arena.axisFixed(clampPt(cb.y - curY)))
+                // Group consecutive side-by-side flow siblings sharing the same horizontal row band
+                // (e.g. inline-block nav lists / floated columns) into ONE transparent horizontal row!
+                var rowKids: []u32 = [ch]
+                let refY = cb.y
+                var rowTop = cb.y
+                var rowBot = cb.y + cb.h
+                var prevX = cb.x
+                var prevRight = cb.x + cb.w
+                var scan = cb.nextSibling
+                while scan != layout.BOX_NONE {
+                    let sb = tree.boxes[int(scan)]
+                    if (sb.flags & (layout.BF_ABS | layout.BF_FIXED)) != byte(0) { break }
+                    if !isFlexOrGrid && isPureInlineBox(tree, scan) { break }
+                    if isBoxCulledOrHidden(tree, styles, scan, effScrollY, bandTop, bandBot) {
+                        let cnt = countSubtreeBoxes(tree, scan)
+                        stats.boxesTotal += cnt
+                        stats.boxesCulled += cnt
+                        scan = sb.nextSibling
+                        continue
+                    }
+                    let dy = if sb.y > refY { sb.y - refY } else { refY - sb.y }
+                    if dy <= 10.0f && sb.x >= prevRight - 4.0f && sb.x > prevX + 0.5f {
+                        append(mut &rowKids, scan)
+                        if sb.y < rowTop { rowTop = sb.y }
+                        if sb.y + sb.h > rowBot { rowBot = sb.y + sb.h }
+                        prevX = sb.x
+                        prevRight = fmaxPt(prevRight, sb.x + sb.w)
+                        scan = sb.nextSibling
+                    } else {
+                        break
+                    }
                 }
-                let dx = cb.x - bx.contentX
-                if dx > 1.0f {
+                if len(rowKids) > 1 {
+                    if rowTop - curY > 1.0f {
+                        let _vsp = ui.spacer(callTag +% (int(ch) * 131 + 5), lex_arena.axisFixed(1), lex_arena.axisFixed(clampPt(rowTop - curY)))
+                    }
+                    let rowBandTop = if rowTop < bandTop { rowTop } else { bandTop }
+                    let rowBandBot = fmaxPt(bandBot, rowBot)
                     let _hrow = ui.beginRow(callTag +% (int(ch) * 131 + 9), transpSty, u32(0), 0,
-                                            lex_arena.axisFixed(max(1, clampPt(bx.contentW))), lex_arena.axisFit())
-                    let _hsp = ui.spacer(callTag +% (int(ch) * 131 + 13), lex_arena.axisFixed(clampPt(dx)), lex_arena.axisFixed(1))
-                    emitBoxNode(mut &ui, a, styles, tree, mut &state, ch, effScrollY, bandTop, bandBot, mut &stats)
+                                            lex_arena.axisFitBounded(max(1, clampPt(bx.contentW)), 65000), lex_arena.axisFit())
+                    var curX = bx.contentX
+                    for rk in 0..len(rowKids) {
+                        let rcid = rowKids[rk]
+                        let rcb = tree.boxes[int(rcid)]
+                        if rcb.x - curX > 1.0f {
+                            let _hsp = ui.spacer(callTag +% (int(rcid) * 131 + 13), lex_arena.axisFixed(clampPt(rcb.x - curX)), lex_arena.axisFixed(1))
+                        }
+                        let itemFitW = rcb.w < bx.contentW * 0.85f
+                        let _cw = emitBoxNode(mut &ui, a, styles, tree, mut &state, rcid, effScrollY, rowBandTop, rowBandBot, effLinkId, itemFitW, mut &stats)
+                        curX = fmaxPt(curX, rcb.x + rcb.w)
+                    }
                     ui.endBox()
+                    curY = fmaxPt(curY, rowBot)
+                    ch = scan
                 } else {
-                    emitBoxNode(mut &ui, a, styles, tree, mut &state, ch, effScrollY, bandTop, bandBot, mut &stats)
-                }
-                if (cb.flags & (layout.BF_ABS | layout.BF_FIXED)) == byte(0) {
+                    if cb.y - curY > 1.0f {
+                        let _vsp = ui.spacer(callTag +% (int(ch) * 131 + 5), lex_arena.axisFixed(1), lex_arena.axisFixed(clampPt(cb.y - curY)))
+                    }
+                    let dx = cb.x - bx.contentX
+                    if dx > 1.0f {
+                        let _hrow = ui.beginRow(callTag +% (int(ch) * 131 + 9), transpSty, u32(0), 0,
+                                                lex_arena.axisFitBounded(max(1, clampPt(bx.contentW)), 65000), lex_arena.axisFit())
+                        let _hsp = ui.spacer(callTag +% (int(ch) * 131 + 13), lex_arena.axisFixed(clampPt(dx)), lex_arena.axisFixed(1))
+                        let _cw = emitBoxNode(mut &ui, a, styles, tree, mut &state, ch, effScrollY, bandTop, bandBot, effLinkId, fitSingleLine, mut &stats)
+                        ui.endBox()
+                    } else {
+                        let _cw = emitBoxNode(mut &ui, a, styles, tree, mut &state, ch, effScrollY, bandTop, bandBot, effLinkId, fitSingleLine, mut &stats)
+                    }
                     curY = fmaxPt(curY, cb.y + cb.h)
+                    ch = scan
                 }
-                ch = cb.nextSibling
             }
         }
     }
 
     ui.endBox()
+    return bid
 }
 
 // ---------------------------------------------------------------- Public Paint & Cache Purge API
@@ -1453,8 +1450,6 @@ pub fn paintViewport(
 ): PaintStats {
     let t0 = time.monotonicNs()
     state.frameGen = state.frameGen +% u64(1)
-    state.linkMap = newFastMap[str, int]()
-    state.nextLinkId = 1
     state.linkBtnTargets = newFastMap[u32, str]()
     state.inputWidgets = newFastMap[u32, u32]()
     state.buttonWidgets = newFastMap[u32, u32]()
@@ -1464,9 +1459,8 @@ pub fn paintViewport(
         linksEmitted: 0, imagesBound: 0, canvasOps: 0, paintNs: 0
     }
 
-    let vpW = max(1, clampPt(tree.viewportW))
     let vpH = max(1, clampPt(tree.viewportH))
-    let totalRows = max(1, int(tree.contentHeight / float(SCROLL_ROW_PT)) + 1)
+    let totalRows = max(1, clampPt(tree.contentHeight))
 
     // Query host VirtualRange if scroll widget was already mounted and caller passed scrollY == 0
     var effScrollY = scrollY
@@ -1494,7 +1488,7 @@ pub fn paintViewport(
         rootLexSty, u32(0), 0,
         lex_arena.axisGrow(1), lex_arena.axisGrow(1)
     )
-    let scrollRow = if effScrollY > 0.0f { int(effScrollY / float(SCROLL_ROW_PT)) } else { -1 }
+    let scrollRow = if effScrollY > 0.0f { clampPt(effScrollY) } else { -1 }
     state.scrollWidgetId = ui.beginScroll(
         lexui.tag(&"lexweb-scroll"),
         rootLexSty, u32(0), 0,
@@ -1507,7 +1501,7 @@ pub fn paintViewport(
     }
 
     if tree.rootBox != layout.BOX_NONE {
-        emitBoxNode(mut &ui, a, styles, tree, mut &state, tree.rootBox, effScrollY, bandTop, bandBot, mut &stats)
+        let _rw = emitBoxNode(mut &ui, a, styles, tree, mut &state, tree.rootBox, effScrollY, bandTop, bandBot, u64(0), false, mut &stats)
     }
 
     ui.endScroll()
@@ -1545,8 +1539,8 @@ pub fn purgePaintCaches(ui: mut &lexui.Ui, state: mut &PaintState) {
     state.canvasBgCache = u32(0)
     state.canvasFgCache = u32(0)
     state.transpStyReady = false
-    state.linkMap = newFastMap[str, int]()
-    state.nextLinkId = 1
+    state.linkMap = newFastMap[str, u64]()
+    state.nextLinkId = u64(1)
     state.linkBtnTargets = newFastMap[u32, str]()
     state.inputWidgets = newFastMap[u32, u32]()
     state.buttonWidgets = newFastMap[u32, u32]()

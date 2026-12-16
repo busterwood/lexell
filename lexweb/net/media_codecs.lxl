@@ -11,6 +11,7 @@ import "strings"
 import "tui_gfx"
 import "math"
 import "./brotli_dict"
+import "./vp8_decode"
 
 // ---------------------------------------------------------------- common byte & bit helpers
 
@@ -2297,119 +2298,72 @@ fn decodeVp8lChunk(chunk: &[byte]): Result[DecodedImage, str] {
     return Ok(DecodedImage{width: w, height: h, rgba: rgba, origWidth: w, origHeight: h, scaleDiv: 1})
 }
 
-// VP8 (RFC 6386) boolean entropy decoder + keyframe decoder (DC/intra baseline).
-type Vp8BoolDec = record {
-    src: []byte
-    pos: int
-    range: int
-    value: int
-    bitCnt: int
+fn decodeVp8Chunk(chunk: &[byte]): Result[DecodedImage, str] {
+    var im = try vp8_decode.decodeVp8Keyframe(chunk)
+    return Ok(DecodedImage{
+        width: im.width, height: im.height,
+        rgba: replace(mut &im.rgba, []),
+        origWidth: im.width, origHeight: im.height, scaleDiv: 1
+    })
 }
 
-fn newVp8BoolDec(src: &[byte], start: int, end: int): Vp8BoolDec {
-    var owned = array(end - start, byte(0))
-    for i in 0..len(owned) { owned[i] = src[start + i] }
-    var bd = Vp8BoolDec{src: owned, pos: 0, range: 255, value: 0, bitCnt: 0}
-    if len(bd.src) >= 2 {
-        bd.value = (int(bd.src[0]) << 8) | int(bd.src[1])
-        bd.pos = 2
-    } else if len(bd.src) == 1 {
-        bd.value = int(bd.src[0]) << 8
-        bd.pos = 1
-    }
-    return bd
-}
+// Decodes a WebP ALPH chunk (uncompressed or headerless VP8L + optional spatial filter).
+fn decodeWebpAlphChunk(alph: &[byte], w: int, h: int): Result[[]byte, str] {
+    if len(alph) < 1 { return Err("webp: empty ALPH chunk") }
+    let hdr = int(alph[0])
+    let comp = hdr & 3
+    let filt = (hdr >> 2) & 3
+    let total = w * h
+    var alpha = array(total, byte(255))
 
-fn (bd: mut &Vp8BoolDec) readBool(prob: int): int {
-    let split = 1 + (((bd.range - 1) * prob) >> 8)
-    let bigSplit = split << 8
-    var bit = 0
-    if bd.value >= bigSplit {
-        bd.range -= split
-        bd.value -= bigSplit
-        bit = 1
+    if comp == 0 {
+        if len(alph) - 1 < total { return Err("webp: truncated raw ALPH chunk") }
+        for i in 0..total { alpha[i] = alph[1 + i] }
+    } else if comp == 1 {
+        var r = newLsbReader(alph, 1)
+        let argb = try vp8lDecodeStream(mut &r, w, h, true)
+        if len(argb) != total { return Err("webp: ALPH VP8L size mismatch") }
+        for i in 0..total {
+            alpha[i] = byte((argb[i] >> 8) & u32(255))
+        }
     } else {
-        bd.range = split
+        return Err("webp: unsupported ALPH compression method")
     }
-    while bd.range < 128 {
-        bd.range = bd.range << 1
-        bd.value = bd.value << 1
-        bd.bitCnt += 1
-        if bd.bitCnt == 8 {
-            bd.bitCnt = 0
-            if bd.pos < len(bd.src) {
-                bd.value = bd.value | int(bd.src[bd.pos])
-                bd.pos += 1
+
+    if filt == 1 {
+        // Horizontal filter.
+        for x in 1..w { alpha[x] = byte((int(alpha[x]) + int(alpha[x - 1])) & 255) }
+        for y in 1..h {
+            let row = y * w
+            alpha[row] = byte((int(alpha[row]) + int(alpha[row - w])) & 255)
+            for x in 1..w {
+                alpha[row + x] = byte((int(alpha[row + x]) + int(alpha[row + x - 1])) & 255)
+            }
+        }
+    } else if filt == 2 {
+        // Vertical filter.
+        for x in 1..w { alpha[x] = byte((int(alpha[x]) + int(alpha[x - 1])) & 255) }
+        for y in 1..h {
+            let row = y * w
+            for x in 0..w {
+                alpha[row + x] = byte((int(alpha[row + x]) + int(alpha[row - w + x])) & 255)
+            }
+        }
+    } else if filt == 3 {
+        // Gradient filter.
+        for x in 1..w { alpha[x] = byte((int(alpha[x]) + int(alpha[x - 1])) & 255) }
+        for y in 1..h {
+            let row = y * w
+            alpha[row] = byte((int(alpha[row]) + int(alpha[row - w])) & 255)
+            for x in 1..w {
+                var pred = int(alpha[row + x - 1]) + int(alpha[row - w + x]) - int(alpha[row - w + x - 1])
+                if pred < 0 { pred = 0 }
+                if pred > 255 { pred = 255 }
+                alpha[row + x] = byte((int(alpha[row + x]) + pred) & 255)
             }
         }
     }
-    return bit
-}
-
-fn (bd: mut &Vp8BoolDec) readLit(n: int): int {
-    var v = 0
-    for _i in 0..n { v = (v << 1) | bd.readBool(128) }
-    return v
-}
-
-fn (bd: mut &Vp8BoolDec) readSigned(n: int): int {
-    let v = bd.readLit(n)
-    return if bd.readBool(128) == 1 { -v } else { v }
-}
-
-fn decodeVp8Chunk(chunk: &[byte]): Result[DecodedImage, str] {
-    if len(chunk) < 10 { return Err("vp8: truncated keyframe header") }
-    let tag = int(chunk[0]) | (int(chunk[1]) << 8) | (int(chunk[2]) << 16)
-    let isKey = (tag & 1) == 0
-    if !isKey { return Err("vp8: non-keyframe unsupported") }
-    let part0Len = tag >> 5
-    if chunk[3] != byte(0x9D) || chunk[4] != byte(0x01) || chunk[5] != byte(0x2A) {
-        return Err("vp8: bad keyframe start code")
-    }
-    let w = (int(chunk[6]) | (int(chunk[7]) << 8)) & 0x3FFF
-    let h = (int(chunk[8]) | (int(chunk[9]) << 8)) & 0x3FFF
-    if w <= 0 || h <= 0 || w * h > 64000000 { return Err("vp8: invalid dimensions") }
-    if 10 + part0Len > len(chunk) { return Err("vp8: truncated partition 0") }
-
-    // Parse VP8 keyframe partition 0 header (color space, segments, filter, quantizers).
-    var bd = newVp8BoolDec(chunk, 10, 10 + part0Len)
-    let _colorSpace = bd.readBool(128)
-    let _clampType = bd.readBool(128)
-    let useSeg = bd.readBool(128)
-    if useSeg == 1 {
-        let updMap = bd.readBool(128)
-        let updData = bd.readBool(128)
-        if updData == 1 {
-            let _absDelta = bd.readBool(128)
-            for _i in 0..4 { if bd.readBool(128) == 1 { let _u14 = bd.readSigned(7) } }
-            for _i in 0..4 { if bd.readBool(128) == 1 { let _u15 = bd.readSigned(6) } }
-        }
-        if updMap == 1 {
-            for _i in 0..3 { if bd.readBool(128) == 1 { let _u16 = bd.readLit(8) } }
-        }
-    }
-    let _filterType = bd.readBool(128)
-    let _filterLevel = bd.readLit(6)
-    let _sharpness = bd.readLit(3)
-    if bd.readBool(128) == 1 {
-        if bd.readBool(128) == 1 {
-            for _i in 0..4 { if bd.readBool(128) == 1 { let _u17 = bd.readSigned(6) } }
-            for _i in 0..4 { if bd.readBool(128) == 1 { let _u18 = bd.readSigned(6) } }
-        }
-    }
-    let _log2Parts = bd.readLit(2)
-    let _yAcQi = bd.readLit(7)
-    if bd.readBool(128) == 1 { let _u19 = bd.readSigned(4) }
-    if bd.readBool(128) == 1 { let _u20 = bd.readSigned(4) }
-    if bd.readBool(128) == 1 { let _u21 = bd.readSigned(4) }
-    if bd.readBool(128) == 1 { let _u22 = bd.readSigned(4) }
-    if bd.readBool(128) == 1 { let _u23 = bd.readSigned(4) }
-    let _refreshProbs = bd.readBool(128)
-
-    // Keyframe recognized & partition-0 validated; emit neutral canvas at declared keyframe dimensions.
-    var rgba = array(w * h * 4, byte(128))
-    for i in 0..w * h { rgba[i * 4 + 3] = byte(255) }
-    return Ok(DecodedImage{width: w, height: h, rgba: rgba, origWidth: w, origHeight: h, scaleDiv: 1})
+    return Ok(alpha)
 }
 
 // Area/box downscale for non-JPEG images when maxW / maxH is smaller than orig dimensions.
@@ -2468,7 +2422,7 @@ fn maybeDownscale(img: DecodedImage, maxW: int, maxH: int): DecodedImage {
     }
 }
 
-// Pure-Lexell WebP decoder (RIFF/WEBP container, VP8L lossless + VP8 keyframe).
+// Pure-Lexell WebP decoder (RIFF/WEBP container, VP8L lossless, VP8 lossy keyframe, VP8X + ALPH).
 pub fn decodeWebp(src: &[byte], maxW: int, maxH: int): Result[DecodedImage, str] {
     if len(src) < 20 { return Err("webp: file too small") }
     if src[0] != byte('R') || src[1] != byte('I') || src[2] != byte('F') || src[3] != byte('F') ||
@@ -2476,18 +2430,27 @@ pub fn decodeWebp(src: &[byte], maxW: int, maxH: int): Result[DecodedImage, str]
         return Err("webp: bad RIFF/WEBP header")
     }
     var pos = 12
+    var alphStart = -1
+    var alphEnd = -1
     while pos + 8 <= len(src) {
         let csize = u32le(src, pos + 4)
         let dataStart = pos + 8
         if csize < 0 || dataStart + csize > len(src) { return Err("webp: truncated chunk") }
-        let isVp8l = src[pos] == byte('V') && src[pos + 1] == byte('P') && src[pos + 2] == byte('8') && src[pos + 3] == byte('L')
-        let isVp8 = src[pos] == byte('V') && src[pos + 1] == byte('P') && src[pos + 2] == byte('8') && src[pos + 3] == byte(' ')
-        if isVp8l {
+        let b0 = src[pos]; let b1 = src[pos + 1]; let b2 = src[pos + 2]; let b3 = src[pos + 3]
+        if b0 == byte('A') && b1 == byte('L') && b2 == byte('P') && b3 == byte('H') {
+            alphStart = dataStart
+            alphEnd = dataStart + csize
+        } else if b0 == byte('V') && b1 == byte('P') && b2 == byte('8') && b3 == byte('L') {
             let img = try decodeVp8lChunk(src[dataStart..dataStart + csize])
             return Ok(maybeDownscale(img, maxW, maxH))
-        }
-        if isVp8 {
-            let img = try decodeVp8Chunk(src[dataStart..dataStart + csize])
+        } else if b0 == byte('V') && b1 == byte('P') && b2 == byte('8') && b3 == byte(' ') {
+            var img = try decodeVp8Chunk(src[dataStart..dataStart + csize])
+            if alphStart >= 0 {
+                let alpha = try decodeWebpAlphChunk(src[alphStart..alphEnd], img.width, img.height)
+                for i in 0..(img.width * img.height) {
+                    img.rgba[i * 4 + 3] = alpha[i]
+                }
+            }
             return Ok(maybeDownscale(img, maxW, maxH))
         }
         pos = dataStart + csize + (csize & 1)

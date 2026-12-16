@@ -60,6 +60,11 @@ pub type Store = record {
     casTotalBytes: int
 }
 
+pub type FormKV = value record {
+    pub name: str
+    pub value: str
+}
+
 type CookieRow = value record {
     name: str
     value: str
@@ -69,6 +74,7 @@ type CookieRow = value record {
     secure: bool
     httpOnly: bool
     sameSite: str
+    hostOnly: bool
 }
 
 // ------------------------------------------------------------ Byte / Hex helpers
@@ -103,6 +109,53 @@ pub fn sha256Hex(data: &[byte]): str {
     return strFromBytes(&out)
 }
 
+fn hexUpper(v: int): byte {
+    if v < 10 { return byte(48 + v) }
+    return byte(55 + v)
+}
+
+fn isFormSafeByte(b: byte): bool {
+    let c = int(b)
+    if c >= 48 && c <= 57 { return true }
+    if c >= 65 && c <= 90 { return true }
+    if c >= 97 && c <= 122 { return true }
+    return c == 42 || c == 45 || c == 46 || c == 95
+}
+
+fn appendFormEncoded(out: mut &[]byte, s: &str) {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let b = s[i]
+        if b == byte(32) {
+            append(out, byte(43))
+        } else if isFormSafeByte(b) {
+            append(out, b)
+        } else {
+            let v = int(b)
+            append(out, byte(37))
+            append(out, hexUpper((v >> 4) & 0x0F))
+            append(out, hexUpper(v & 0x0F))
+        }
+        i += 1
+    }
+}
+
+/// Serializes form key-value pairs as `application/x-www-form-urlencoded` (WHATWG URL §5.2).
+pub fn encodeFormUrlEncoded(pairs: &[]FormKV): str {
+    var out: []byte = []
+    let n = len(pairs)
+    var i = 0
+    while i < n {
+        if i > 0 { append(mut &out, byte(38)) }
+        appendFormEncoded(mut &out, &pairs[i].name)
+        append(mut &out, byte(61))
+        appendFormEncoded(mut &out, &pairs[i].value)
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
 // ------------------------------------------------------------ Schema & openStore
 
 const SCHEMA_SQL =
@@ -117,9 +170,11 @@ const SCHEMA_SQL =
     "  secure INTEGER NOT NULL," +
     "  http_only INTEGER NOT NULL," +
     "  same_site TEXT NOT NULL," +
+    "  host_only INTEGER NOT NULL DEFAULT 1," +
     "  PRIMARY KEY (top_site, origin, name, domain, path)" +
     ");" +
     "CREATE INDEX IF NOT EXISTS idx_cookies_partition ON cookies (top_site, origin);" +
+    "CREATE INDEX IF NOT EXISTS idx_cookies_top_site ON cookies (top_site);" +
     "CREATE TABLE IF NOT EXISTS local_storage (" +
     "  origin TEXT NOT NULL," +
     "  k TEXT NOT NULL," +
@@ -155,6 +210,40 @@ const SCHEMA_SQL =
     "  last_visit_sec INTEGER NOT NULL" +
     ");"
 
+fn ensureCookiesSchemaMigration(db: &sqlite.Db): Result[Unit, str] {
+    let emptyArgs: []sqlite.Value = []
+    let rows = match db.queryAll("PRAGMA table_info(cookies)", &emptyArgs) {
+        Ok(r) { r }
+        Err(e) { return Err("storage: pragma table_info(cookies) failed: " + e.toStr()) }
+    }
+    var hasHostOnly = false
+    let cnt = rows.rowCount()
+    var i = 0
+    while i < cnt {
+        match rows.text(i, 1) {
+            Ok(colName) {
+                if strings.toLowerAscii(&colName) == "host_only" {
+                    hasHostOnly = true
+                    break
+                }
+            }
+            Err(_) {}
+        }
+        i += 1
+    }
+    if !hasHostOnly {
+        match db.exec("ALTER TABLE cookies ADD COLUMN host_only INTEGER NOT NULL DEFAULT 1;") {
+            Ok(_) {}
+            Err(e) { return Err("storage: migrate cookies.host_only failed: " + e.toStr()) }
+        }
+    }
+    match db.exec("CREATE INDEX IF NOT EXISTS idx_cookies_top_site ON cookies (top_site);") {
+        Ok(_) {}
+        Err(e) { return Err("storage: create idx_cookies_top_site failed: " + e.toStr()) }
+    }
+    return Ok(Unit{})
+}
+
 pub fn openStore(dbPath: &str): Result[Store, str] {
     let db = match sqlite.open(dbPath) {
         Ok(d) { d }
@@ -170,6 +259,7 @@ pub fn openStore(dbPath: &str): Result[Store, str] {
         Ok(_) {}
         Err(e) { return Err("storage: schema failed: " + e.toStr()) }
     }
+    let _mig = try ensureCookiesSchemaMigration(&db)
     var casMap: SecureMap[str, []byte] = newSecureMap()
     var totalBytes = 0
     let emptyArgs: []sqlite.Value = []
@@ -306,11 +396,71 @@ fn extractHost(originOrUrl: &str): str {
     return strings.toLowerAscii(s[hStart..hEnd])
 }
 
+fn isIpHost(host: &str): bool {
+    let n = len(host)
+    if n == 0 { return false }
+    if host[0] == byte(91) { return true }
+    var hasDot = false
+    var i = 0
+    while i < n {
+        let c = int(host[i])
+        if c == 46 {
+            hasDot = true
+        } else if c < 48 || c > 57 {
+            return false
+        }
+        i += 1
+    }
+    return hasDot
+}
+
+fn isPublicSuffix(dom: &str): bool {
+    let d = strings.toLowerAscii(dom)
+    let n = len(d)
+    if n == 0 { return true }
+    if d[0] == byte(46) || d[n - 1] == byte(46) { return true }
+    var dots = 0
+    var firstDot = -1
+    var i = 0
+    while i < n {
+        if d[i] == byte(46) {
+            dots += 1
+            if firstDot < 0 { firstDot = i }
+        }
+        i += 1
+    }
+    // Single-label TLDs (com, org, net, io, gov, edu, uk, ...) are public suffixes.
+    if dots == 0 { return true }
+    if dots == 1 {
+        let sld = d[0..firstDot]
+        let tld = d[firstDot + 1..n]
+        if len(tld) == 2 {
+            if sld == "co" || sld == "com" || sld == "org" || sld == "net" ||
+               sld == "gov" || sld == "edu" || sld == "ac" || sld == "ne" ||
+               sld == "or" || sld == "go" || sld == "mil" || sld == "sch" ||
+               sld == "gob" || sld == "ltd" || sld == "plc" || sld == "me" ||
+               sld == "nic" || sld == "nom" || sld == "ind" || sld == "id" {
+                return true
+            }
+        }
+        if d == "github.io" || d == "gitlab.io" || d == "pages.dev" || d == "workers.dev" ||
+           d == "netlify.app" || d == "vercel.app" || d == "herokuapp.com" ||
+           d == "appspot.com" || d == "blogspot.com" || d == "cloudfront.net" ||
+           d == "amazonaws.com" || d == "azurewebsites.net" || d == "firebaseapp.com" ||
+           d == "web.app" {
+            return true
+        }
+    }
+    if dots == 2 && d == "s3.amazonaws.com" { return true }
+    return false
+}
+
 fn domainMatchesHost(host: &str, cookieDomain: &str): bool {
     let h = strings.toLowerAscii(host)
     let d = strings.toLowerAscii(cookieDomain)
     if len(d) == 0 || len(h) == 0 { return false }
     if h == d { return true }
+    if isIpHost(&h) || isIpHost(&d) { return false }
     let hLen = len(h)
     let dLen = len(d)
     if hLen > dLen && h[hLen - dLen - 1] == byte(46) && h[hLen - dLen..hLen] == d {
@@ -482,7 +632,13 @@ pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &
                     while len(domNorm) > 0 && domNorm[0] == byte(46) {
                         domNorm = domNorm[1..len(domNorm)].clone()
                     }
+                    if len(v) > 0 && len(domNorm) == 0 {
+                        return Err("storage: invalid cookie Domain attribute")
+                    }
                     if len(domNorm) > 0 {
+                        if isPublicSuffix(&domNorm) {
+                            return Err("storage: cookie Domain cannot be a public suffix")
+                        }
                         if !domainMatchesHost(&originHost, &domNorm) {
                             return Err("storage: cookie Domain does not match origin host")
                         }
@@ -538,20 +694,30 @@ pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &
         }
     }
 
-    // Expired cookie -> delete if present
+    let hostOnly = !hasDomainAttr
+
+    // Expired cookie -> delete if present (matches across subdomains within same top_site)
     if hasExpiry && expiresSec <= nowSec {
         let delArgs = [
             sqlite.Value.Text(topSite.clone()),
-            sqlite.Value.Text(origin.clone()),
             sqlite.Value.Text(name),
             sqlite.Value.Text(domain),
             sqlite.Value.Text(path),
         ]
-        match s.db.run("DELETE FROM cookies WHERE top_site = ? AND origin = ? AND name = ? AND domain = ? AND path = ?", &delArgs) {
+        match s.db.run("DELETE FROM cookies WHERE top_site = ? AND name = ? AND domain = ? AND path = ?", &delArgs) {
             Ok(_) { return Ok(true) }
             Err(e) { return Err("storage: delete cookie failed: " + e.toStr()) }
         }
     }
+
+    // RFC 6265 §5.3: replace any existing cookie with same (name, domain, path) in this top_site partition
+    let cleanArgs = [
+        sqlite.Value.Text(topSite.clone()),
+        sqlite.Value.Text(name.clone()),
+        sqlite.Value.Text(domain.clone()),
+        sqlite.Value.Text(path.clone()),
+    ]
+    let _cl = s.db.run("DELETE FROM cookies WHERE top_site = ? AND name = ? AND domain = ? AND path = ?", &cleanArgs)
 
     let insArgs = [
         sqlite.Value.Text(topSite.clone()),
@@ -564,8 +730,9 @@ pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &
         sqlite.Value.Int(if secure { 1 } else { 0 }),
         sqlite.Value.Int(if httpOnly { 1 } else { 0 }),
         sqlite.Value.Text(sameSite),
+        sqlite.Value.Int(if hostOnly { 1 } else { 0 }),
     ]
-    let sql = "INSERT OR REPLACE INTO cookies (top_site, origin, name, value, domain, path, expires_sec, secure, http_only, same_site) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let sql = "INSERT OR REPLACE INTO cookies (top_site, origin, name, value, domain, path, expires_sec, secure, http_only, same_site, host_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     match s.db.run(sql, &insArgs) {
         Ok(_) { return Ok(true) }
         Err(e) { return Err("storage: insert cookie failed: " + e.toStr()) }
@@ -576,18 +743,21 @@ pub fn (s: &Store) cookieHeaderForContext(
     topSite: &str, origin: &str, path: &str, isHttps: bool, includeHttpOnly: bool,
     isSameSiteCtx: bool, isTopLevelNav: bool, isSafeMethod: bool, nowSec: int
 ): str {
-    let originHost = extractHost(origin)
-    if len(originHost) == 0 { return "" }
+    let reqHost = extractHost(origin)
+    if len(reqHost) == 0 { return "" }
     let args = [
         sqlite.Value.Text(topSite.clone()),
-        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(reqHost.clone()),
     ]
-    let sql = "SELECT name, value, domain, path, expires_sec, secure, http_only, same_site FROM cookies WHERE top_site = ? AND origin = ? ORDER BY length(path) DESC, name ASC"
+    let sql = "SELECT name, value, domain, path, expires_sec, secure, http_only, same_site, host_only " +
+        "FROM cookies WHERE top_site = ? " +
+        "ORDER BY length(path) DESC, CASE WHEN domain = ? THEN 1 ELSE 0 END DESC, host_only DESC, length(domain) DESC, name ASC"
     let rows = match s.db.queryAll(sql, &args) {
         Ok(r) { r }
         Err(_) { return "" }
     }
     var out = ""
+    var seen: FastMap[str, bool] = newFastMap()
     let cnt = rows.rowCount()
     var i = 0
     while i < cnt {
@@ -599,6 +769,7 @@ pub fn (s: &Store) cookieHeaderForContext(
         let cSec = match rows.int(i, 5) { Ok(v) { v != 0 } Err(_) { false } }
         let cHttpOnly = match rows.int(i, 6) { Ok(v) { v != 0 } Err(_) { false } }
         let cSameSite = match rows.text(i, 7) { Ok(v) { v } Err(_) { "Lax" } }
+        let cHostOnly = match rows.int(i, 8) { Ok(v) { v != 0 } Err(_) { true } }
 
         var ok = true
         if cExp >= 0 && cExp <= nowSec { ok = false }
@@ -613,14 +784,24 @@ pub fn (s: &Store) cookieHeaderForContext(
                 if !isHttps || !cSec { ok = false }
             }
         }
-        if ok && !domainMatchesHost(&originHost, &cDom) { ok = false }
+        if ok {
+            if cHostOnly {
+                if reqHost != strings.toLowerAscii(&cDom) { ok = false }
+            } else {
+                if !domainMatchesHost(&reqHost, &cDom) { ok = false }
+            }
+        }
         if ok && !pathMatches(path, &cPath) { ok = false }
 
         if ok {
-            if len(out) > 0 { out += "; " }
-            out += cName
-            out += "="
-            out += cVal
+            let dedupKey = cName.clone() + "\n" + cPath
+            if !seen.has(&dedupKey) {
+                seen.put(dedupKey, true)
+                if len(out) > 0 { out += "; " }
+                out += cName
+                out += "="
+                out += cVal
+            }
         }
         i += 1
     }

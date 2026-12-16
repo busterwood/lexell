@@ -5,6 +5,7 @@ import "../net/storage"
 import "../net/ws"
 import "fs"
 import "net"
+import "sqlite"
 import "strings"
 import "task"
 import "time"
@@ -281,6 +282,124 @@ fn testStorage() {
     let _rm2 = fs.remove(&(dbPath + "-wal"))
     let _rm3 = fs.remove(&(dbPath + "-shm"))
     println("[storage] cookies, localStorage, HTTP cache, SHA-256 CAS & WAL persistence OK")
+}
+
+// ------------------------------------------------------------ 2a. RFC 6265 Subdomain SSO, Public Suffix, DB Migration & Form Encoding
+
+fn testSubdomainSsoMigrationAndFormEncoding() {
+    var st = storage.openStore(":memory:").unwrap()
+    let now = 1700000000
+
+    // 1. Google SSO subdomain cookie flow
+    check(st.setCookie("google.com", "https://accounts.google.com", "SID=abc; Domain=.google.com; Path=/; Secure; HttpOnly; SameSite=Lax", now).isOk(), "accounts.google.com sets Domain=.google.com SID")
+    check(st.setCookie("google.com", "https://accounts.google.com", "HOSTONLY=xyz; Path=/; Secure", now).isOk(), "accounts.google.com sets host-only cookie")
+
+    let mailCk = st.cookieHeader("google.com", "https://mail.google.com", "/mail/u/0/", true, true, now)
+    check(mailCk == "SID=abc", "mail.google.com receives SID=abc and NOT HOSTONLY: got " + mailCk)
+
+    let geminiCk = st.cookieHeader("google.com", "https://gemini.google.com", "/app", true, true, now)
+    check(geminiCk == "SID=abc", "gemini.google.com receives SID=abc and NOT HOSTONLY: got " + geminiCk)
+
+    let docsCk = st.cookieHeader("google.com", "https://docs.google.com", "/document", true, true, now)
+    check(docsCk == "SID=abc", "docs.google.com receives SID=abc: got " + docsCk)
+
+    let acctCk = st.cookieHeader("google.com", "https://accounts.google.com", "/ServiceLogin", true, true, now)
+    check(acctCk == "HOSTONLY=xyz; SID=abc", "accounts.google.com receives exact host-only before parent domain: got " + acctCk)
+
+    // Same-name deduplication: host-only on mail.google.com overrides parent-domain on same path
+    check(st.setCookie("google.com", "https://mail.google.com", "SID=mail_exact; Path=/; Secure", now).isOk(), "mail.google.com sets host-only SID")
+    let mailDedup = st.cookieHeader("google.com", "https://mail.google.com", "/", true, true, now)
+    check(mailDedup == "SID=mail_exact", "host-only SID takes precedence & deduplicates parent SID: got " + mailDedup)
+    let geminiStill = st.cookieHeader("google.com", "https://gemini.google.com", "/", true, true, now)
+    check(geminiStill == "SID=abc", "gemini.google.com still sees parent-domain SID=abc: got " + geminiStill)
+
+    // Cross-subdomain refresh updates parent-domain cookie cleanly (no duplicate rows)
+    check(st.setCookie("google.com", "https://docs.google.com", "SID=refreshed; Domain=.google.com; Path=/; Secure; HttpOnly; SameSite=Lax", now).isOk(), "docs.google.com refreshes parent SID")
+    let geminiRefreshed = st.cookieHeader("google.com", "https://gemini.google.com", "/", true, true, now)
+    check(geminiRefreshed == "SID=refreshed", "cross-subdomain refresh updated SID cleanly: got " + geminiRefreshed)
+
+    // 2. Public suffix supercookie rejection
+    check(st.setCookie("google.com", "https://accounts.google.com", "bad=1; Domain=.com; Path=/", now).isErr(), "reject Domain=.com supercookie")
+    check(st.setCookie("google.com", "https://accounts.google.com", "bad=1; Domain=com; Path=/", now).isErr(), "reject Domain=com supercookie")
+    check(st.setCookie("bbc.co.uk", "https://www.bbc.co.uk", "bad=1; Domain=.co.uk; Path=/", now).isErr(), "reject Domain=.co.uk supercookie")
+    check(st.setCookie("bbc.co.uk", "https://www.bbc.co.uk", "bad=1; Domain=co.uk; Path=/", now).isErr(), "reject Domain=co.uk supercookie")
+    check(st.setCookie("example.org", "https://a.example.org", "bad=1; Domain=.org; Path=/", now).isErr(), "reject Domain=.org")
+    check(st.setCookie("example.net", "https://a.example.net", "bad=1; Domain=.net; Path=/", now).isErr(), "reject Domain=.net")
+    check(st.setCookie("example.io", "https://a.example.io", "bad=1; Domain=.io; Path=/", now).isErr(), "reject Domain=.io")
+    check(st.setCookie("example.gov", "https://a.example.gov", "bad=1; Domain=.gov; Path=/", now).isErr(), "reject Domain=.gov")
+    check(st.setCookie("example.edu", "https://a.example.edu", "bad=1; Domain=.edu; Path=/", now).isErr(), "reject Domain=.edu")
+    check(st.setCookie("user.github.io", "https://user.github.io", "bad=1; Domain=.github.io; Path=/", now).isErr(), "reject Domain=.github.io")
+    check(st.setCookie("bbc.co.uk", "https://news.bbc.co.uk", "ok=1; Domain=.bbc.co.uk; Path=/", now).isOk(), "valid Domain=.bbc.co.uk accepted")
+    check(st.cookieHeader("bbc.co.uk", "https://www.bbc.co.uk", "/", true, true, now) == "ok=1", "www.bbc.co.uk receives .bbc.co.uk cookie")
+
+    // 3. Double-keyed 3P isolation STILL holds across top_site partitions
+    let evilEmbed = st.cookieHeader("evil.test", "https://mail.google.com", "/", true, true, now)
+    check(evilEmbed == "", "google.com SSO cookie MUST NOT leak when embedded under evil.test: got " + evilEmbed)
+
+    // 4. Legacy DB migration (cookies table without host_only column)
+    let migPath = "/tmp/lexweb_test_mig_" + time.monotonicNs().toStr() + ".sqlite"
+    match sqlite.open(&migPath) {
+        Ok(rawDb) {
+            let legacySchema =
+                "CREATE TABLE cookies (" +
+                "  top_site TEXT NOT NULL," +
+                "  origin TEXT NOT NULL," +
+                "  name TEXT NOT NULL," +
+                "  value TEXT NOT NULL," +
+                "  domain TEXT NOT NULL," +
+                "  path TEXT NOT NULL," +
+                "  expires_sec INTEGER NOT NULL," +
+                "  secure INTEGER NOT NULL," +
+                "  http_only INTEGER NOT NULL," +
+                "  same_site TEXT NOT NULL," +
+                "  PRIMARY KEY (top_site, origin, name, domain, path)" +
+                ");"
+            check(rawDb.exec(&legacySchema).isOk(), "create legacy cookies schema")
+            let insArgs = [
+                sqlite.Value.Text("legacy.example"),
+                sqlite.Value.Text("https://legacy.example"),
+                sqlite.Value.Text("legacy_sid"),
+                sqlite.Value.Text("kept_42"),
+                sqlite.Value.Text("legacy.example"),
+                sqlite.Value.Text("/"),
+                sqlite.Value.Int(now + 3600),
+                sqlite.Value.Int(1),
+                sqlite.Value.Int(1),
+                sqlite.Value.Text("Lax"),
+            ]
+            check(rawDb.run("INSERT INTO cookies (top_site, origin, name, value, domain, path, expires_sec, secure, http_only, same_site) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &insArgs).isOk(), "seed legacy cookie row")
+        }
+        Err(e) { check(false, "sqlite.open legacy db failed: " + e.toStr()) }
+    }
+    match storage.openStore(&migPath) {
+        Ok(migStoreVal) {
+            var migSt = migStoreVal
+            let kept = migSt.cookieHeader("legacy.example", "https://legacy.example", "/", true, true, now)
+            check(kept == "legacy_sid=kept_42", "migrated legacy cookie preserved: got " + kept)
+            let subNoLeak = migSt.cookieHeader("legacy.example", "https://sub.legacy.example", "/", true, true, now)
+            check(subNoLeak == "", "migrated legacy row defaults to host_only=1: got " + subNoLeak)
+            check(migSt.setCookie("legacy.example", "https://auth.legacy.example", "sso=yes; Domain=.legacy.example; Path=/; Secure", now).isOk(), "migrated DB accepts new SSO domain cookie")
+            let subGot = migSt.cookieHeader("legacy.example", "https://sub.legacy.example", "/", true, true, now)
+            check(subGot == "sso=yes", "migrated DB shares new SSO cookie across subdomains: got " + subGot)
+        }
+        Err(e) { check(false, "openStore migration failed: " + e) }
+    }
+    let _rmM1 = fs.remove(&migPath)
+    let _rmM2 = fs.remove(&(migPath + "-wal"))
+    let _rmM3 = fs.remove(&(migPath + "-shm"))
+
+    // 5. application/x-www-form-urlencoded serializer
+    let pairs = [
+        storage.FormKV{name: "q", value: "hello world"},
+        storage.FormKV{name: "a+b", value: "c&d=1%2"},
+        storage.FormKV{name: "safe", value: "AZaz09*-._"},
+    ]
+    let enc = storage.encodeFormUrlEncoded(&pairs)
+    check(enc == "q=hello+world&a%2Bb=c%26d%3D1%252&safe=AZaz09*-._", "encodeFormUrlEncoded exact match: got " + enc)
+    let emptyPairs: []storage.FormKV = []
+    check(storage.encodeFormUrlEncoded(&emptyPairs) == "", "encodeFormUrlEncoded empty pairs")
+
+    println("[storage] RFC 6265 subdomain SSO, public suffix rejection, legacy DB migration & form encoding OK")
 }
 
 // ------------------------------------------------------------ 2b. History & Fuzzy/Frecency tests
@@ -638,6 +757,7 @@ fn testWsLoopback() {
 fn main() {
     testFilterEngine()
     testStorage()
+    testSubdomainSsoMigrationAndFormEncoding()
     testHistoryAndFuzzy()
     testWebSocket()
     if FAILURES > 0 {

@@ -23,13 +23,16 @@ TESTS=(
     lexweb/tests/test_web_security.lxl
     lexweb/tests/test_dom_html5.lxl
     lexweb/tests/test_css_cascade.lxl
+    lexweb/tests/test_svg_and_css_modern.lxl
     lexweb/tests/test_layout_paint.lxl
+    lexui/tests/lexui_v2_features_headless.lxl
     lexweb/tests/test_js_gc.lxl
     lexweb/tests/test_js_parse.lxl
     lexweb/tests/test_js_vm.lxl
     lexweb/tests/test_lexjs_web_api.lxl
     lexweb/tests/test_media_wasm.lxl
     lexweb/tests/test_shell_headless.lxl
+    lexweb/tests/test_devtools_headless.lxl
     lexweb/tests/test_multiprocess_tab.lxl
 )
 
@@ -40,7 +43,7 @@ for t in "${TESTS[@]}"; do
     TEST_COUNT=$((TEST_COUNT + 1))
     echo ""
     echo "--- [$TEST_COUNT/${#TESTS[@]}] $t ---"
-    if grep -q 'lexui/' "$t"; then
+    if [[ "$t" == lexui/* ]] || grep -q 'lexui/' "$t"; then
         "$LXLC" -L lexui/host/plat_headless "$t" -O -o "$bin"
     else
         "$LXLC" "$t" -O -o "$bin"

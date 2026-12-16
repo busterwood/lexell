@@ -1,0 +1,636 @@
+// lexui_v2_features_headless: End-to-end verification of all 6 LexUI v2 upgrades:
+//   1. 20 simultaneous KIND_IMAGE nodes shelf-packed in 2048x2048 atlas (texSlot=2) + giant fallback
+//   2. 200+ distinct OP_DEFINE_LINK spans + 64-bit u64 linkIds (70000, 0x1_0000_0042) + app: routing
+//   3. OP_DEFINE_FONT uploading real TTF bytes + fontFamilyId (Sans/Mono/Serif/Custom)
+//   4. OP_PATCH_POS (POS_FLAG_ABS + zIndex layout, ascending paint order, reverse hit-testing)
+//   5. ui.pushId / popId sibling preservation (5 sibling buttons all survive in order)
+//   6. Pixel-smooth KIND_SCROLL (rowHPt == 1) + local lexui+unix:// OP_MOUNT_PORTAL
+
+import "io"
+import "math"
+import "os"
+import "strings"
+import "lexterm_font"
+import "../host/arena"
+import "../host/grid_vt"
+import "../host/layout_clay"
+import "../host/plat_types"
+import "../host/platform_headless"
+import "../host/protocol_host"
+import "../host/protocol_wire"
+import "../host/vk_quads"
+import "../host/widgets"
+import "../client/lexui"
+
+fn fail(msg: str): never {
+    eprintln("lexui_v2_features_headless FAIL: " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(label: &str, cond: bool) {
+    if !cond { fail("assert failed: " + label) }
+}
+
+fn assertEqInt(label: &str, got: int, want: int) {
+    if got != want { fail(label + ": expected " + want.toStr() + ", got " + got.toStr()) }
+}
+
+fn assertEqU64(label: &str, got: u64, want: u64) {
+    if got != want { fail(label + ": expected " + want.toStr() + ", got " + got.toStr()) }
+}
+
+fn assertEqStr(label: &str, got: &str, want: &str) {
+    if got != want { fail(label + ": expected '" + want + "', got '" + got + "'") }
+}
+
+fn assertNear(label: &str, got: float, want: float, eps: float) {
+    var d = got - want
+    if d < 0.0f { d = -d }
+    if d > eps { fail(label + ": expected " + want.toStr() + ", got " + got.toStr()) }
+}
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+fn makeSolidRgba(w: int, h: int, r: int, g: int, b: int): []byte {
+    var px: []byte = array(w * h * 4, byte(255))
+    var i = 0
+    while i < w * h * 4 {
+        px[i] = byte(r & 255)
+        px[i + 1] = byte(g & 255)
+        px[i + 2] = byte(b & 255)
+        px[i + 3] = byte(255)
+        i += 4
+    }
+    return px
+}
+
+fn pumpHost(host: mut &platform_headless.PlatHost, proto: mut &protocol_host.ProtoHostState,
+            ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+            grids: mut &[]grid_vt.GridState, ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+            metrics: mut &plat_types.SurfaceMetrics, pal: &[]int) {
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nev = platform_headless.plat_poll(host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..nev {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(proto, host, ev.id, ev.a != 0, metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(proto, host, ev.id, ar, fb,
+                    grids, ptyG, ptyW, u32(0), metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, pal)
+            }
+            plat_types.PlatformEventKind.ClientClosed {
+                protocol_host.onClientClosedWithArena(proto, host, ar, ev.id)
+            }
+            else {}
+        }
+    }
+    let tm = layout_clay.TextMetrics{charW: 8.0f, lineH: 16.0f}
+    if proto.appRootId != u32(0) {
+        let _ls = layout_clay.runLayoutForRoot(ar, ar.lookup(proto.appRootId),
+                                               float(metrics.widthPt), float(metrics.heightPt), tm)
+    }
+}
+
+fn sendClientBytes(host: mut &platform_headless.PlatHost, cid: plat_types.ClientId,
+                   bytes: &[byte], proto: mut &protocol_host.ProtoHostState,
+                   ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+                   grids: mut &[]grid_vt.GridState, ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+                   metrics: mut &plat_types.SurfaceMetrics, pal: &[]int) {
+    if len(bytes) == 0 { return }
+    platform_headless.headless_client_feed_rx(host, cid, bytes)
+    pumpHost(host, proto, ar, fb, grids, ptyG, ptyW, metrics, pal)
+}
+
+fn findAnySystemTtf(): []byte {
+    let cands = [
+        "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf"
+    ]
+    for i in 0..len(cands) {
+        match io.read(&cands[i]) {
+            Ok(raw) {
+                if len(raw) > 256 {
+                    return strToBytes(&raw)
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return []
+}
+
+fn testImageAtlas20() {
+    var init = platform_headless.plat_init(plat_types.WindowConfig{
+        title: "v2-img", widthPt: 1024, heightPt: 768, appId: "v2",
+        socketPath: "", controlSocket: "", headless: true
+    }).unwrap()
+    var metrics = init.metrics
+    var host = init.host
+    var proto = protocol_host.newProtoHostState()
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    let pal: []int = array(16, 0xCDD6F4)
+
+    let cid = platform_headless.headless_add_client(mut &host, false)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Register 20 distinct 32x32 RGBA images in SHM (20 * 4096 bytes)
+    let imgW = 32
+    let imgH = 32
+    let stride = imgW * imgH * 4
+    var shmBuf: []byte = []
+    for i in 0..20 {
+        let px = makeSolidRgba(imgW, imgH, (i * 12 + 10) & 255, (250 - i * 10) & 255, (i * 7 + 50) & 255)
+        for bi in 0..len(px) { append(mut &shmBuf, px[bi]) }
+    }
+    platform_headless.headless_shm_register(mut &host, &"/v2-img20", &shmBuf)
+
+    var ui = lexui.newHeadless()
+    ui.bindShm(0, len(shmBuf), &"/v2-img20")
+    ui.beginFrame()
+    let _root = ui.beginRow(lexui.tag(&"img-root"), 1, u32(0), 2, arena.axisFixed(1024), arena.axisFixed(768))
+    var imgIds: []u32 = []
+    for i in 0..20 {
+        ui.pushId(i)
+        let id = ui.image(lexui.tag(&"thumb"), 0, i * stride, imgW, imgH,
+                          protocol_wire.IMG_FMT_RGBA8, 0, arena.axisFixed(imgW), arena.axisFixed(imgH))
+        append(mut &imgIds, id)
+        ui.popId()
+    }
+    ui.endBox()
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    sendClientBytes(mut &host, cid, &down, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    assertEqInt(&"20 images packed in atlas", fb.imgAtlas.count, 20)
+    var prevU0: []float = []
+    var prevV0: []float = []
+    for i in 0..20 {
+        let idx = ar.lookup(imgIds[i])
+        assertTrue(&"img node exists", idx != arena.NULL_IDX)
+        let im = ar.images[ar.nodes[int(idx)].payloadIdx()]
+        assertEqInt(&"img texSlot == 2 (atlas)", im.texSlot, 2)
+        assertTrue(&"img u1 > u0", im.u1 > im.u0)
+        assertTrue(&"img v1 > v0", im.v1 > im.v0)
+        // Verify no duplicate/overlapping top-left UV across the 20 distinct images
+        for j in 0..len(prevU0) {
+            let same = (im.u0 == prevU0[j]) && (im.v0 == prevV0[j])
+            assertTrue(&"distinct UV rect per image", !same)
+        }
+        append(mut &prevU0, im.u0)
+        append(mut &prevV0, im.v0)
+        // Verify exact pixel color survived inside fb.imgAtlas.pixels
+        let ax = int(im.u0 * float(vk_quads.IMG_ATLAS_SIZE) + 0.5f)
+        let ay = int(im.v0 * float(vk_quads.IMG_ATLAS_SIZE) + 0.5f)
+        let off = (ay * vk_quads.IMG_ATLAS_SIZE + ax) * 4
+        assertEqInt(&"atlas red preserved", int(fb.imgAtlas.pixels[off]), (i * 12 + 10) & 255)
+        assertEqInt(&"atlas green preserved", int(fb.imgAtlas.pixels[off + 1]), (250 - i * 10) & 255)
+        assertEqInt(&"atlas blue preserved", int(fb.imgAtlas.pixels[off + 2]), (i * 7 + 50) & 255)
+    }
+
+    // Verify giant image (>1024px) falls back to dedicated slot 3..7 without clobbering slot 2
+    let giantPx = makeSolidRgba(1200, 4, 200, 100, 50)
+    let giantRect = fb.uploadClientImageAtlas(0, 1200, 4, giantPx)
+    assertTrue(&"giant image uses dedicated texSlot 3..7", giantRect.texSlot >= 3 && giantRect.texSlot <= 7)
+    assertNear(&"giant u0", giantRect.u0, 0.0f, 0.0001f)
+    assertNear(&"giant u1", giantRect.u1, 1.0f, 0.0001f)
+
+    // Verify flushImageAtlas emits one idx=0 PendingImage
+    fb.flushImageAtlas()
+    var foundAtlasPending = false
+    for pi in 0..len(fb.pendingImages) {
+        if fb.pendingImages[pi].idx == 0 {
+            assertEqInt(&"pending atlas w", fb.pendingImages[pi].w, 2048)
+            assertEqInt(&"pending atlas h", fb.pendingImages[pi].h, 2048)
+            foundAtlasPending = true
+        }
+    }
+    assertTrue(&"flushed atlas pending image", foundAtlasPending)
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: 1. 20 simultaneous KIND_IMAGE nodes shelf-packed in 2048x2048 atlas + giant fallback")
+}
+
+fn testLinks64AndAppRouting() {
+    var init = platform_headless.plat_init(plat_types.WindowConfig{
+        title: "v2-links", widthPt: 800, heightPt: 600, appId: "v2",
+        socketPath: "", controlSocket: "", headless: true
+    }).unwrap()
+    var metrics = init.metrics
+    var host = init.host
+    var proto = protocol_host.newProtoHostState()
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    let pal: []int = array(16, 0xCDD6F4)
+
+    let cid = platform_headless.headless_add_client(mut &host, false)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ui = lexui.newHeadless()
+    // 200 distinct links (1..200, well past old 63 cap!)
+    for i in 1..201 {
+        ui.defineLink(i, &("/page/" + i.toStr()))
+    }
+    // >16-bit linkId (70000) with app:https://... routing
+    let id70k = u64(70000)
+    ui.defineLink64(id70k, &"app:https://news.example.org/story/70000")
+    // >32-bit 64-bit linkId (0x1_0000_0042) with app:https://... routing
+    let id64 = (u64(1) << 32) | u64(0x42)
+    ui.defineLink64(id64, &"app:https://bbc.co.uk/news/64bit")
+    // Bare https:// stays LINK_EXTERNAL for existing desktop apps
+    let idExt = (u64(2) << 32) | u64(0x99)
+    ui.defineLink64(idExt, &"https://external.example.com/docs")
+
+    ui.beginFrame()
+    let _root = ui.beginCol(lexui.tag(&"lnk-root"), 1, u32(0), 4, arena.axisFixed(800), arena.axisFixed(600))
+    let spans200: []lexui.ClientSpan = [
+        lexui.ClientSpan{text: "Link #200 ", fgRgba: u32(0), fontFlags: lexui.spanLink(200)},
+        lexui.ClientSpan{text: "Link #70k", fgRgba: u32(0), fontFlags: lexui.spanLink(70000)}
+    ]
+    let t1 = ui.textSpans(lexui.tag(&"t-spans"), &spans200, 0, arena.axisFit(), arena.axisFit())
+    let richSpans: []lexui.RichSpan = [
+        lexui.RichSpan{text: "64bit App URL", fgRgba: u32(0), fontFlags: 0, linkId: id64},
+        lexui.RichSpan{text: " Ext URL", fgRgba: u32(0), fontFlags: 0, linkId: idExt}
+    ]
+    let t2 = ui.textRichSpans(lexui.tag(&"t-rich"), &richSpans, 0, arena.axisFit(), arena.axisFit())
+    ui.endBox()
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    sendClientBytes(mut &host, cid, &down, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Verify all 200 links survived
+    for i in 1..201 {
+        let ld = ar.linkById(i).unwrap()
+        assertEqInt(&"link kind route", ld.kind, arena.LINK_ROUTE)
+        assertEqStr(&"link target", &ld.target, &("/page/" + i.toStr()))
+    }
+    // Verify 70000 and 0x1_0000_0042 stripped "app:" and classified as LINK_ROUTE
+    let l70k = ar.linkById64(id70k).unwrap()
+    assertEqU64(&"70k id", l70k.linkId, id70k)
+    assertEqInt(&"70k kind route", l70k.kind, arena.LINK_ROUTE)
+    assertEqStr(&"70k stripped url", &l70k.target, &"https://news.example.org/story/70000")
+
+    let l64 = ar.linkById64(id64).unwrap()
+    assertEqU64(&"64-bit id", l64.linkId, id64)
+    assertEqInt(&"64-bit kind route", l64.kind, arena.LINK_ROUTE)
+    assertEqStr(&"64-bit stripped url", &l64.target, &"https://bbc.co.uk/news/64bit")
+
+    let lExt = ar.linkById64(idExt).unwrap()
+    assertEqInt(&"bare https stays external", lExt.kind, arena.LINK_EXTERNAL)
+    assertEqStr(&"bare https target", &lExt.target, &"https://external.example.com/docs")
+
+    // Verify TextSpan wire round-trip preserved 200, 70000, and 0x1_0000_0042
+    let tp1 = &ar.texts[ar.nodes[int(ar.lookup(t1))].payloadIdx()]
+    assertEqU64(&"span 0 linkId=200", tp1.spans[0].linkId, u64(200))
+    assertEqU64(&"span 1 linkId=70000", tp1.spans[1].linkId, id70k)
+    let tp2 = &ar.texts[ar.nodes[int(ar.lookup(t2))].payloadIdx()]
+    assertEqU64(&"rich span 0 64-bit linkId", tp2.spans[0].linkId, id64)
+    assertEqU64(&"rich span 1 64-bit ext linkId", tp2.spans[1].linkId, idExt)
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: 2. 200+ links + 64-bit u64 linkIds (70000, 0x1_0000_0042) + app:https:// routing")
+}
+
+fn testCustomFontsAndFamilies() {
+    let ttfBytes = findAnySystemTtf()
+    assertTrue(&"system TTF available for test", len(ttfBytes) > 256)
+
+    var init = platform_headless.plat_init(plat_types.WindowConfig{
+        title: "v2-fonts", widthPt: 800, heightPt: 600, appId: "v2",
+        socketPath: "", controlSocket: "", headless: true
+    }).unwrap()
+    var metrics = init.metrics
+    var host = init.host
+    var proto = protocol_host.newProtoHostState()
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    let pal: []int = array(16, 0xCDD6F4)
+
+    let cid = platform_headless.headless_add_client(mut &host, false)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ui = lexui.newHeadless()
+    ui.defineFont(3, &ttfBytes)
+    let baseSty = arena.StyleDef{
+        bgRgba: u32(0), fgRgba: arena.rgbColor(0xCDD6F4, 255), borderRgba: u32(0),
+        hoverBgRgba: u32(0), activeBgRgba: u32(0), radiusPt: 0, borderPt: 0,
+        fontSizePt: 16, fontFlags: 0
+    }
+    ui.defineStyle(10, arena.styleWithFontFamily(baseSty, arena.FONT_FAMILY_MONO))
+    ui.defineStyle(11, arena.styleWithFontFamily(baseSty, arena.FONT_FAMILY_SERIF))
+    ui.defineStyle(12, arena.styleWithFontFamily(baseSty, 3))
+
+    ui.beginFrame()
+    let rootId = ui.beginCol(lexui.tag(&"f-root"), 1, u32(0), 4, arena.axisFixed(800), arena.axisFixed(600))
+    let _tm = ui.text(lexui.tag(&"f-mono"), &"Monospace 123", 10, arena.axisFit(), arena.axisFit())
+    let _ts = ui.text(lexui.tag(&"f-serif"), &"Serif Heading", 11, arena.axisFit(), arena.axisFit())
+    let _tc = ui.text(lexui.tag(&"f-custom"), &"Custom WebFont", 12, arena.axisFit(), arena.axisFit())
+    ui.endBox()
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    sendClientBytes(mut &host, cid, &down, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    assertTrue(&"custom font 3 parsed & stored in arena", ar.hasCustomFont(3))
+    assertEqInt(&"style 10 family Mono", ar.getStyle(10).fontFamilyId(), arena.FONT_FAMILY_MONO)
+    assertEqInt(&"style 11 family Serif", ar.getStyle(11).fontFamilyId(), arena.FONT_FAMILY_SERIF)
+    assertEqInt(&"style 12 family Custom 3", ar.getStyle(12).fontFamilyId(), 3)
+
+    // Rasterize Mono, Serif, and Custom font glyphs into the shared glyph atlas!
+    var fsOpt = lexterm_font.loadSet(16, "", "", [])
+    assertTrue(&"loaded base FontSet", fsOpt.isSome())
+    var fs = fsOpt.unwrap()
+    vk_quads.initFbits()
+    let gMono = vk_quads.ensureGlyphForFamily(mut &fb, mut &fs, arena.FONT_FAMILY_MONO, 16, 65, lexterm_font.FontStyle.Regular)
+    let gSerif = vk_quads.ensureGlyphForFamily(mut &fb, mut &fs, arena.FONT_FAMILY_SERIF, 16, 65, lexterm_font.FontStyle.Regular)
+    let gCustom = vk_quads.ensureGlyphForFamily(mut &fb, mut &fs, 3, 16, 65, lexterm_font.FontStyle.Regular)
+    assertTrue(&"mono glyph rasterized", gMono.w > 0 && gMono.h > 0 && gMono.adv > 0)
+    assertTrue(&"serif glyph rasterized", gSerif.w > 0 && gSerif.h > 0 && gSerif.adv > 0)
+    assertTrue(&"custom glyph rasterized", gCustom.w > 0 && gCustom.h > 0 && gCustom.adv > 0)
+    assertTrue(&"mono & custom occupy distinct atlas slots", gMono.u0 != gCustom.u0 || gMono.v0 != gCustom.v0)
+
+    var shapers: []vk_quads.Shaper = []
+    var sFonts: []vk_quads.SizingFont = []
+    let th = vk_quads.VkTheme{bg: 0x1E1E2E, fg: 0xCDD6F4, cursor: 0xF5E0DC, selection: 0x45475A, progress: false, blinkOn: true, debugShape: false}
+    let _bg = vk_quads.buildFrameQuads(mut &fb, 800, 600, 1.0f, &ar, ar.lookup(rootId),
+                                       &grids, -1, 0, mut &fs, mut &shapers, mut &sFonts,
+                                       &"", &"", &[], &"", false, th)
+    assertTrue(&"emitted quads for multi-family text", len(fb.instances) > 20)
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: 3. OP_DEFINE_FONT + fontFamilyId (Sans/Mono/Serif/Custom) rasterization")
+}
+
+fn testAbsPosAndZIndex() {
+    var init = platform_headless.plat_init(plat_types.WindowConfig{
+        title: "v2-pos", widthPt: 600, heightPt: 400, appId: "v2",
+        socketPath: "", controlSocket: "", headless: true
+    }).unwrap()
+    var metrics = init.metrics
+    var host = init.host
+    var proto = protocol_host.newProtoHostState()
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    let pal: []int = array(16, 0xCDD6F4)
+
+    let cid = platform_headless.headless_add_client(mut &host, false)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    let colA = arena.rgbColor(0xFF0000, 255)
+    let colB = arena.rgbColor(0x00FF00, 255)
+    var ui = lexui.newHeadless()
+    ui.defineStyle(20, arena.StyleDef{
+        bgRgba: colA, fgRgba: u32(0), borderRgba: u32(0), hoverBgRgba: u32(0), activeBgRgba: u32(0),
+        radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+    ui.defineStyle(21, arena.StyleDef{
+        bgRgba: colB, fgRgba: u32(0), borderRgba: u32(0), hoverBgRgba: u32(0), activeBgRgba: u32(0),
+        radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+
+    ui.beginFrame()
+    let rootId = ui.beginCol(lexui.tag(&"pos-root"), 1, arena.packPad(10, 10, 10, 10), 0,
+                             arena.axisFixed(600), arena.axisFixed(400))
+    let flow1 = ui.beginBox(lexui.tag(&"flow-1"), 0, 2, u32(0), 0, arena.axisFixed(200), arena.axisFixed(30))
+    ui.endBox()
+    // Abs child A (earlier in DOM, HIGHER zIndex=10) with a nested child inside it!
+    let absA = ui.beginBox(lexui.tag(&"abs-a"), arena.NF_INTERACTIVE, 20, arena.packPad(5, 5, 5, 5), 0,
+                           arena.axisFixed(120), arena.axisFixed(60))
+    let absAChild = ui.beginBox(lexui.tag(&"abs-a-kid"), 0, 2, u32(0), 0, arena.axisFixed(40), arena.axisFixed(20))
+    ui.endBox()
+    ui.endBox()
+    ui.setAbsPos(absA, 50.0f, 40.0f, 10)
+
+    // Abs child B (later in DOM, LOWER zIndex=2) overlapping Abs child A!
+    let absB = ui.beginBox(lexui.tag(&"abs-b"), arena.NF_INTERACTIVE, 21, u32(0), 0,
+                           arena.axisFixed(120), arena.axisFixed(60))
+    ui.endBox()
+    ui.setAbsPos(absB, 50.0f, 40.0f, 2)
+
+    let flow2 = ui.beginBox(lexui.tag(&"flow-2"), 0, 2, u32(0), 0, arena.axisFixed(200), arena.axisFixed(30))
+    ui.endBox()
+    ui.endBox()
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    sendClientBytes(mut &host, cid, &down, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Flow children must skip POS_FLAG_ABS siblings completely!
+    let nF1 = ar.nodes[int(ar.lookup(flow1))]
+    let nF2 = ar.nodes[int(ar.lookup(flow2))]
+    assertNear(&"flow1 y", nF1.ry(), 10.0f, 0.1f)
+    assertNear(&"flow2 y immediately follows flow1", nF2.ry(), 40.0f, 0.1f)
+
+    // Abs children placed at (parent.rx + offX, parent.ry + offY), and subtree recurses!
+    let nA = ar.nodes[int(ar.lookup(absA))]
+    let nB = ar.nodes[int(ar.lookup(absB))]
+    let nAK = ar.nodes[int(ar.lookup(absAChild))]
+    assertNear(&"absA x", nA.rx(), 50.0f, 0.1f)
+    assertNear(&"absA y", nA.ry(), 40.0f, 0.1f)
+    assertNear(&"absB x", nB.rx(), 50.0f, 0.1f)
+    assertNear(&"absB y", nB.ry(), 40.0f, 0.1f)
+    assertNear(&"absA nested child x", nAK.rx(), 55.0f, 0.1f)
+    assertNear(&"absA nested child y", nAK.ry(), 45.0f, 0.1f)
+
+    // Reverse z-order hit-testing: absA (z=10) beats absB (z=2) at overlap point (80, 70)!
+    let hit = protocol_host.hitTestInteractiveTree(&ar, ar.lookup(rootId), 80.0f, 70.0f)
+    assertEqInt(&"higher zIndex wins hit-test", int(hit), int(absA))
+
+    // Ascending z-order paint order: colB (z=2) emitted BEFORE colA (z=10)!
+    var fs = lexterm_font.loadSet(14, "", "", []).unwrap()
+    var shapers: []vk_quads.Shaper = []
+    var sFonts: []vk_quads.SizingFont = []
+    let th = vk_quads.VkTheme{bg: 0x1E1E2E, fg: 0xCDD6F4, cursor: 0xF5E0DC, selection: 0x45475A, progress: false, blinkOn: true, debugShape: false}
+    let _bg = vk_quads.buildFrameQuads(mut &fb, 600, 400, 1.0f, &ar, ar.lookup(rootId),
+                                       &grids, -1, 0, mut &fs, mut &shapers, mut &sFonts,
+                                       &"", &"", &[], &"", false, th)
+    var idxA = -1
+    var idxB = -1
+    for qi in 0..len(fb.instances) {
+        if fb.instances[qi].bgRgba == colA { idxA = qi }
+        if fb.instances[qi].bgRgba == colB { idxB = qi }
+    }
+    assertTrue(&"both colored abs quads emitted", idxA >= 0 && idxB >= 0)
+    assertTrue(&"lower zIndex (B) painted before higher zIndex (A)", idxB < idxA)
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: 4. OP_PATCH_POS (POS_FLAG_ABS + zIndex layout, paint order, reverse hit-test)")
+}
+
+fn testPushIdSiblingPreservation() {
+    var init = platform_headless.plat_init(plat_types.WindowConfig{
+        title: "v2-pushid", widthPt: 600, heightPt: 200, appId: "v2",
+        socketPath: "", controlSocket: "", headless: true
+    }).unwrap()
+    var metrics = init.metrics
+    var host = init.host
+    var proto = protocol_host.newProtoHostState()
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    let pal: []int = array(16, 0xCDD6F4)
+
+    let cid = platform_headless.headless_add_client(mut &host, false)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ui = lexui.newHeadless()
+    ui.beginFrame()
+    let rowId = ui.beginRow(lexui.tag(&"pid-root"), 1, u32(0), 4, arena.axisFixed(600), arena.axisFixed(200))
+    var btnIds: []u32 = []
+    for i in 0..5 {
+        ui.pushId(i)
+        let bid = ui.button(lexui.tag(&"sib-btn"), &("Btn " + i.toStr()), 3,
+                            arena.packPad(6, 6, 4, 4), arena.axisFixed(80), arena.axisFixed(30))
+        append(mut &btnIds, bid)
+        ui.popId()
+    }
+    ui.endBox()
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    sendClientBytes(mut &host, cid, &down, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Verify all 5 IDs are pairwise distinct AND linked as 5 siblings in order 0..4!
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            assertTrue(&"pushId produced distinct IDs", btnIds[i] != btnIds[j])
+        }
+    }
+    let rowIdx = ar.lookup(rowId)
+    var cur = ar.nodes[int(rowIdx)].firstChild
+    var count = 0
+    while cur != arena.NULL_IDX {
+        assertEqInt(&"sibling order preserved", int(ar.nodes[int(cur)].widgetId), int(btnIds[count]))
+        count += 1
+        cur = ar.nodes[int(cur)].nextSibling
+    }
+    assertEqInt(&"all 5 sibling buttons survived", count, 5)
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: 5. ui.pushId/popId preserves all 5 sibling buttons with distinct IDs")
+}
+
+fn testPixelSmoothScrollAndUnixPortal() {
+    var init = platform_headless.plat_init(plat_types.WindowConfig{
+        title: "v2-scroll-portal", widthPt: 800, heightPt: 600, appId: "v2",
+        socketPath: "", controlSocket: "", headless: true
+    }).unwrap()
+    var metrics = init.metrics
+    var host = init.host
+    var proto = protocol_host.newProtoHostState()
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    let pal: []int = array(16, 0xCDD6F4)
+
+    let cid = platform_headless.headless_add_client(mut &host, false)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Register a reachable local portal socket in headless RAM registry
+    let portalSockPath = "/tmp/lexui_v2_test_portal.sock"
+    let portalCid = platform_headless.headless_register_portal_socket(mut &host, &portalSockPath)
+
+    var ui = lexui.newHeadless()
+    ui.beginFrame()
+    let rootId = ui.beginCol(lexui.tag(&"sp-root"), 1, u32(0), 4, arena.axisFixed(800), arena.axisFixed(600))
+    let scId = ui.beginScroll(lexui.tag(&"px-scroll"), 2, u32(0), 0,
+                              arena.axisFixed(400), arena.axisFixed(100), 1000, 1, -1)
+    let _scChild = ui.beginBox(lexui.tag(&"doc-body"), 0, 1, u32(0), 0, arena.axisFixed(400), arena.axisFixed(1000))
+    ui.endBox()
+    ui.endScroll()
+
+    let portalOkBox = ui.beginBox(lexui.tag(&"portal-ok"), 2, 0, u32(0), 0, arena.axisFixed(300), arena.axisFixed(200))
+    ui.endBox()
+    let portalFailBox = ui.beginBox(lexui.tag(&"portal-fail"), 2, 0, u32(0), 0, arena.axisFixed(300), arena.axisFixed(100))
+    ui.endBox()
+    ui.endBox()
+
+    ui.mountPortal(portalOkBox, &("lexui+unix://" + portalSockPath), 0)
+    ui.mountPortal(portalFailBox, &"lexui+unix:///tmp/no_such_portal_xyz.sock", 0)
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    sendClientBytes(mut &host, cid, &down, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // ── Pixel-smooth scroll checks ──
+    let r1 = widgets.scrollByPt(mut &ar, scId, 13.0f)
+    assertNear(&"scrollByPt 13px", widgets.scrollYOf(&ar, scId), 13.0f, 0.01f)
+    assertTrue(&"pixel scroll emits VirtualRange", r1.isSome())
+    let vr1 = r1.unwrap()
+    assertEqInt(&"pixel VirtualRange firstRow == 13", vr1.firstRow, 13)
+    assertEqInt(&"pixel VirtualRange overscan == 0", vr1.overscan, 0)
+
+    let r2 = widgets.applyInjectScroll(mut &ar, scId, -1, 7)
+    assertNear(&"applyInjectScroll +7px", widgets.scrollYOf(&ar, scId), 20.0f, 0.01f)
+    assertEqInt(&"pixel VirtualRange firstRow == 20", r2.unwrap().firstRow, 20)
+
+    let sk = widgets.handleScrollKey(mut &ar, ar.lookup(rootId), 50.0f, 50.0f, 0x40000051, 0)
+    assertTrue(&"Down arrow handled on pixel scroll", sk.handled)
+    assertNear(&"Down arrow smooth step +36px", widgets.scrollYOf(&ar, scId), 56.0f, 0.01f)
+
+    // ── Local Unix-socket portal checks ──
+    let pOk = ar.portalFor(portalOkBox).unwrap()
+    assertEqInt(&"reachable unix portal is PORTAL_READY", pOk.status, arena.PORTAL_READY)
+    let pFail = ar.portalFor(portalFailBox).unwrap()
+    assertEqInt(&"unreachable unix portal falls back to PORTAL_FAILED", pFail.status, arena.PORTAL_FAILED)
+
+    // Portal child mounts a tree using the EXACT SAME raw widget ID as parent's rootId!
+    var pww = protocol_wire.newWireWriter()
+    pww.opMount(rootId, u32(0), u32(0), arena.KIND_BOX, arena.NF_INTERACTIVE, 3,
+                u32(0), 0, arena.axisFixed(280), arena.axisFixed(180))
+    pww.opMount(u32(777), rootId, u32(0), arena.KIND_TEXT, 0, 0,
+                u32(0), 0, arena.axisFit(), arena.axisFit())
+    pww.opPatchText(u32(777), &"Inside Unix Portal")
+    let pFrame = pww.finishFrame()
+    sendClientBytes(mut &host, portalCid, &pFrame, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Parent root must be untouched AND portal container now has a namespaced child!
+    assertEqInt(&"appRootId untouched by portal", int(proto.appRootId), int(rootId))
+    let pBoxIdx = ar.lookup(portalOkBox)
+    let pChildIdx = ar.nodes[int(pBoxIdx)].firstChild
+    assertTrue(&"portal child mounted under containerId", pChildIdx != arena.NULL_IDX)
+    assertTrue(&"portal child widgetId namespaced (no collision with parent rootId)",
+               ar.nodes[int(pChildIdx)].widgetId != rootId)
+    let pGrandIdx = ar.nodes[int(pChildIdx)].firstChild
+    assertTrue(&"portal grandchild text mounted", pGrandIdx != arena.NULL_IDX)
+    let pTxt = &ar.texts[ar.nodes[int(pGrandIdx)].payloadIdx()].text
+    assertEqStr(&"portal text content", pTxt, &"Inside Unix Portal")
+
+    // Disconnect portal -> child subtree unmounts cleanly and status becomes PORTAL_FAILED
+    platform_headless.headless_client_close_ev(mut &host, portalCid)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let pAfter = ar.portalFor(portalOkBox).unwrap()
+    assertEqInt(&"disconnected portal transitions to PORTAL_FAILED", pAfter.status, arena.PORTAL_FAILED)
+    assertTrue(&"disconnected portal child unmounted", ar.nodes[int(ar.lookup(portalOkBox))].firstChild == arena.NULL_IDX)
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: 6. Pixel-smooth KIND_SCROLL (rowHPt=1) + lexui+unix:// OP_MOUNT_PORTAL")
+}
+
+fn main() {
+    testImageAtlas20()
+    testLinks64AndAppRouting()
+    testCustomFontsAndFamilies()
+    testAbsPosAndZIndex()
+    testPushIdSiblingPreservation()
+    testPixelSmoothScrollAndUnixPortal()
+    println("ALL lexui_v2_features_headless TESTS PASSED!")
+}
