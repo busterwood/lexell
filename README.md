@@ -270,7 +270,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
 | [LexKernel](LEXKERNEL.md) and [deep dives](lexell/docs/lexkernel/verification-and-gates.md) | Zero-reboot live kernel upgrades, task-level fault isolation, end-to-end SLA disk scheduling, user-space IOMMU drivers & `ext4`, and Linux binary compatibility. |
 | [LexDesk](LEXDESK.md) and [technical reference](lexell/kernel-poc/docs/LEXDESK.md) | Native tiling desktop on LexellKernel/LexOS: LexBar, workspaces, terminals, launcher, LexUI apps, multi-head GOP and DP MST hot-attach. |
-| [LexUI](LEXUI.md) | Desktop UI toolkit in practice: investigate a spike with Taskman, inspect processes with graphical Htop, or try the Workbench demo. |
+| [LexUI](LEXUI.md) | A graphical toolkit built around a display protocol: one app can run in a local window, in a headless test, or across the network. |
 | [LexPlex](LEXPLEX.md) and [deep dives](lexell/docs/lexplex/failover-and-partitions.md) | Multi-server clustering without Kubernetes: 2–4 ms failover, canary kernel rollouts, `LexCAS` deduplicated containers, and `LexWire` DNS/VIP priority routing. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
 | [LexTerm](LEXTERM.md) and its [design](lexell/design/lexterm.md) | The GPU terminal: Kitty protocols, text rendering, configuration, keys and module layout. |

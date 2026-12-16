@@ -1,91 +1,62 @@
 # LexUI
 
-**LexUI is the desktop UI toolkit behind Taskman, graphical Htop, and the LexDesk workspace.** Try it to find what slowed down your machine, browse processes with familiar Htop keys, or build a Lexell app without writing your own windowing, input, or rendering code.
+**What if a graphical app could talk to its display the way a command-line program talks to a terminal?** LexUI is a UI toolkit and a display protocol. Your program describes the interface and responds to events. A separate host handles the window, layout, input, and drawing. That split makes the same app easier to run locally, test without a window, or display over a network.
 
-[Try it on Linux](#try-it-on-linux) · [Build a desktop tool](#3-build-a-desktop-tool-without-building-a-windowing-stack)
+## The middle ground between terminal escapes and a browser
 
-## 1. Find what slowed down your machine with Taskman
+A terminal program can write text and a few escape sequences to say “move the cursor” or “use this color.” It doesn't need to know how to open a window or draw a glyph. In that sense, terminal output is a little like simple HTML: the program sends a description, and something else draws it. The difference is what you can describe. Terminal escapes mainly address a grid of cells; HTML can describe a tree of controls and content that lays itself out as the window changes.
 
-**The problem:** Your fans spin up or a build stalls, but the process that caused it is gone by the time you open a monitor. A live CPU number tells you what's happening now, not what happened a few seconds ago.
+For a tool that needs a resizable table, an editable field, and an interactive chart, the grid can be too restrictive. But writing a web frontend or tying the app to a desktop windowing API can be more machinery than the tool needs. LexUI takes the terminal's **program and display host** split and gives it an **HTML-like tree of elements**. It doesn't implement HTML, CSS, or JavaScript. It has its own small set of primitives for layout, text, input, scrolling, and drawing.
 
-**How Taskman helps:** Start on **Overview** to see which resource spiked. Open **CPU**, **Memory**, or another monitor in the sidebar to see a history graph above the processes using that resource. Click the spike to pause and move the graphs and tables back to that moment. Select a process to see its own 30-second history in the bottom drawer. **Resume Live** takes you back to the present.
+## An app is a program that speaks a protocol
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/taskman/taskman-overview-light.png">
-  <img alt="Taskman Overview with resource sparklines, a table ranked by recent usage, and a selected process's history in the bottom drawer" src="lexell/docs/taskman/taskman-overview-dark.png">
-</picture>
-
-*Start with Overview to pick a resource, then use its monitor to match a spike to a process.*
-
-![Taskman CPU monitor paused 21 seconds in the past, with a synchronized graph and the What's Using CPU table](lexell/docs/lexui/taskman-cpu-scrubbed.png)
-
-*In this sample, Taskman is paused 21 seconds back. The CPU graph and the process ranking both show that moment, with `burst-worker` at the top. Switch to **Logical Cores** if the whole-machine number looks low but a single-threaded job is still slow.*
-
-→ [More Taskman screenshots, shortcuts, and monitoring details](TASKMAN.md)
-
-## 2. Inspect a process without leaving the keyboard
-
-**The problem:** Sometimes you know what to look for. You want to find a process by name, check what started it, and get back to work without clicking through dashboards.
-
-**How graphical Htop helps:** You get CPU and memory meters next to a live process table, with the familiar Htop keys. Use **F3** to find a match without hiding other rows, **F4** to narrow the list, or **F5** to see parent and child processes. Press **Enter** on a row to inspect it. This is `lexui_htop`, the graphical app, not the console `htop` running in a terminal pane.
-
-![Graphical Htop with per-core CPU meters and a filtered process tree showing an indented child process](lexell/docs/lexui/htop-filtered-tree.png)
-
-*In this sample, **Filter** narrows the list to `svc_1` matches, and **Tree** shows which process is a child.* The same graphical app also [runs in a LexDesk workspace](LEXDESK.md#lexui-htop-app-superspace-then-h).
-
-→ [Htop options and keyboard controls](lexui/README.md) · [LexDesk launcher and workspaces](LEXDESK.md)
-
-## Try it on Linux
-
-From the repository root, build once and launch whichever app you want:
-
-```sh
-./lexui/tools/build.sh
-./lexui/out/taskman
-./lexui/out/lexui_htop
-```
-
-Each app starts a private `lexui-host` for its window. You don't need to start a background service. For a terminal snapshot instead, add `--once` to either command. To try a light theme, run `./lexui/out/taskman --theme nordic-paper` or `./lexui/tools/run_demo.sh htop --light`.
-
-### Keep Taskman open in a local browser tab
-
-If you prefer a browser tab to another desktop window, Taskman can mirror the same view. Start it with:
-
-```sh
-./lexui/out/taskman --listen 127.0.0.1:8443
-```
-
-Open <https://127.0.0.1:8443/> in a WebGL2-capable browser. Expect a certificate warning with the default self-signed certificate. You can switch tabs and scrub graphs, but the browser and native window share the same view state, and Taskman disables process and service actions in both.
-
-**Keep this on loopback and use it only from a trusted machine and browser.** The listener has no authentication: anyone who can reach it can read what Taskman displays, including process details, and send navigation or other input. The mutation guard does not protect the data. See [Taskman's browser setup and security notes](TASKMAN.md#security-implications).
-
-## 3. Build a desktop tool without building a windowing stack
-
-**The problem:** A useful tool may need a large table, charts that respond to the pointer, and a terminal pane. Those are expensive to build from scratch, especially if the app needs to work on more than one display backend.
-
-**How LexUI helps:** Your app describes its view and handles app events. The [client SDK](lexui/client/lexui.lxl) sends changes to `lexui-host`, which owns layout, rendering, and input. Text editing and chart crosshairs can respond in the host without waiting on the app, and long tables need to build only the visible rows plus a small buffer.
-
-Try `./lexui/tools/run_demo.sh workbench` and choose **Commands → Jump to Row #42000**. The table jumps there without building thousands of rows first. **Hide Term** gives the table the whole window; **Show Term** brings the terminal and its chart back.
-
-![LexUI Workbench with its million-row demo table on the left and a sparkline and embedded terminal on the right](lexell/docs/lexui/workbench.png)
-
-*Workbench uses sample data to show how a virtual table, a chart, and a terminal fit into one window.*
-
-For an app with more involved state, see the [graphical lxa client](lexui/apps/lexui_lxa.lxl), which brings coding sessions, diffs, and tool timelines into a desktop window (`./lexui/out/lexui_lxa`).
+Say you're building a log viewer. Your program knows how to read logs, apply a filter, and decide what a selected row means. It describes a search field and a list of rows; the host decides where they fit, handles focus and the caret, and draws them. When the filter changes, the host sends an input event back to your program. Your program updates the result list. The [client SDK](lexui/client/lexui.lxl) compares the new view with the old one and sends changes rather than resending the whole tree.
 
 ```mermaid
 flowchart LR
-    app[Your app: data and view] -->|UI changes| host[lexui-host: layout, rendering, input]
-    host -->|App events| app
-    host --> desktop[Linux or Windows window]
-    host --> desk[LexDesk framebuffer]
-    host --> ci[Headless test surface]
+    app[App: data and behavior] -->|Elements and updates| host[LexUI host: layout, input, drawing]
+    host -->|Input and actions| app
+    host --> window[Desktop window]
+    host --> test[Headless test surface]
 ```
 
-Linux ships the app examples above. The Windows x64 build includes the host and Workbench; LexKernel builds include Taskman, Htop, and lxa for use on [LexDesk](LEXDESK.md). Headless builds are for tests, not a desktop session.
+The app doesn't need a windowing or graphics API. It can ask which rows are visible and build just those plus a buffer. And the host can move a caret or draw a chart crosshair immediately, without asking the app where to put it. The design rule is to keep application decisions in the app and put display work and latency-sensitive interactions in the host.
 
-### Where to go next
+![Taskman showing a vector CPU chart, process table, and a row detail drawer](lexell/docs/lexui/taskman-cpu-scrubbed.png)
 
-- **Build a view:** Start with the [Workbench source](lexui/apps/lexui_workbench.lxl), the [client SDK](lexui/client/lexui.lxl), and [composite widgets](lexui/client/lexui_widgets.lxl). The [TEA runtime](lexui/client/lexui_tea.lxl) adds model/update/view, async commands, and modal state.
-- **Debug layout or automate an interaction:** Run `./lexui/tools/run_demo.sh workbench --ctrl`, then use the printed `lexui-ctl … inspect` command to see the live layout tree. [The control tool](lexui/tools/lexui_ctl.lxl) also drives clicks, keys, and scrolling in tests.
-- **Read about the protocol and test suites:** See the [LexUI developer notes](lexui/README.md), [Spec 07: canvas and widgets](lexui/specs/07.md), and [Spec 06: native remote sessions](lexui/specs/06.md). Native HTTP/3 remote sessions are a separate path from Taskman's shared browser mirror.
+*[Taskman](TASKMAN.md) shows what the same toolkit can compose: vector charts, a table, and a detail drawer. The app supplies the measurements; the host lays out and draws the view.*
+
+## Test the interface without watching the screen
+
+**The problem:** A UI test that clicks a fixed coordinate, sleeps, and compares a screenshot is hard to interpret and easy to break with a theme or window-size change.
+
+**What the split buys you:** The host retains the element tree, so a test can click a button by label, type into an input, resize the viewport, and inspect the resulting layout. [`lexui-ctl`](lexui/tools/lexui_ctl.lxl) can wait for the host to process the interaction instead of guessing how long to sleep. The same UI code can run against a headless host in CI, without a desktop session. You can still use screenshots to check appearance; you don't need them to check that a control worked.
+
+![Graphical Htop showing CPU meters, a filtered process tree, and keyboard shortcuts](lexell/docs/lexui/htop-filtered-tree.png)
+
+*Graphical Htop is an example: its [headless UI test](lexui/tests/htop_ui_headless.lxl) checks filtering, the process inspector, and responsive layout without reading pixels.*
+
+## Remote apps: do you need a remote desktop?
+
+If you need to run arbitrary existing desktop software remotely, a system like Citrix has a job to do. But if you're writing the app and only need to keep its data and logic on a server, why provision a remote desktop just to show one window?
+
+LexUI can carry the **same UI protocol** over a local Unix socket or over **HTTP/3**. The native host on your machine lays out and draws the remote app's interface. It receives element updates rather than a video of a remote desktop, and sends input and actions back. Moving a caret or a crosshair can stay local; a query against server data still takes a round trip. The app has to speak LexUI, and the endpoint needs a LexUI host. This is an alternative architecture for apps built that way, not a way to publish arbitrary desktop apps or a drop-in Citrix replacement.
+
+The [native remote specification](lexui/specs/06.md) covers transport, session resume, authentication, and clipboard policy. There's also a separate WebGL2 browser mirror for local monitoring. It shows a shared running view rather than providing a native remote session. The current mirror is unauthenticated; keep it on loopback in a trusted environment. See the [browser mirror security notes](TASKMAN.md#security-implications).
+
+## Try the toolkit
+
+From the repository root on Linux:
+
+```sh
+./lexui/tools/build.sh
+./lexui/tools/run_demo.sh workbench --ctrl
+```
+
+Open **Commands → Jump to Row #42000** to see a virtual table jump deep into a million-row demo dataset without creating all those rows. Run the `lexui-ctl … inspect` command printed by the launcher to see the same window as a layout tree.
+
+![LexUI Workbench showing a virtual table, a vector sparkline, and an embedded terminal pane](lexell/docs/lexui/workbench.png)
+
+*Workbench puts three kinds of UI in one host-rendered window: a virtual table, a vector chart, and a terminal pane.*
+
+Start with the [Workbench source](lexui/apps/lexui_workbench.lxl), [client SDK](lexui/client/lexui.lxl), or [composite widgets](lexui/client/lexui_widgets.lxl). See the [developer notes](lexui/README.md) for platform support and tests, or [Spec 07](lexui/specs/07.md) for the design boundary between host primitives and app-built controls.
