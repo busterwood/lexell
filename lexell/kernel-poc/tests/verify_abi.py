@@ -94,7 +94,9 @@ pub fn bspMain(
     c22: &ring.CloneThreadAckCmd,
     c23: &ring.HotswapCoreCmd,
     c24: &ring.HotswapAckCmd,
-    c25: &ring.VfioIrqCmd
+    c25: &ring.VfioIrqCmd,
+    c26: &ring.FdProxyReqCmd,
+    c27: &ring.FdProxyAckCmd
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
@@ -108,7 +110,8 @@ pub fn bspMain(
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
         u64(c16.callerSlot) + c17.head + c18.cr3 + c19.cr3 + c20.epoch +
-        c21.childRsp + c22.result + c23.enterRip + u64(c24.coreId) + u64(c25.vec)
+        c21.childRsp + c22.result + c23.enterRip + u64(c24.coreId) + u64(c25.vec) +
+        c26.cr3 + c27.retRax
 }
 """
 
@@ -182,6 +185,8 @@ ABI_SPECS = [
     ("VfioIrqCmd", "ring_VfioIrqCmd", None, 48, {
         "f_vec": 0,
     }),
+    ("FdProxyReqCmd", "ring_FdProxyReqCmd", 48, 48, {}),
+    ("FdProxyAckCmd", "ring_FdProxyAckCmd", None, 48, {}),
     ("SpscRing", "ring_SpscRing", 16512, None, {
         "f_head": 0,
         "f_cachedTail": 4,
