@@ -33,6 +33,11 @@ set -euo pipefail
 #   --initrd PATH          extra tar entries merged into the generated initrd.tar
 #   --rootfs-dir DIR       overlay a rootfs directory onto the generated ext4 tree
 #   --lexcfg-conffile PATH content for the LEXCFG FAT partition config files
+#   --mst-kernel PATH      bundle LexLPAR MST Linux kernel (/usr/lib/lexos/lpar/vmlinuz)
+#   --mst-initrd PATH      bundle LexLPAR MST initramfs (/usr/lib/lexos/lpar/initrd.cpio.gz)
+#   --mst-vfio-bdf BDF     pin iGPU PCI BDF in /etc/lexos.yaml (e.g. 0000:c1:00.0)
+#   --with-mst-appliance DIR  pick up DIR/mst-vmlinuz and DIR/mst-initrd.cpio.gz
+#   --build-mst-initrd     build mst-initrd.cpio.gz via build_mst_appliance.sh --initrd-only
 #   --fbsim                add a test-only fbsim module (simulated 2nd GOP head)
 #   --diag-pause           pause before LexDesk until a key is pressed; add native-video diagnostic entry
 #   --check                validate an existing --out image and exit
@@ -69,6 +74,11 @@ LEXINIT_ELF="${LEXINIT_ELF:-}"
 INITRD="${INITRD:-}"
 ROOTFS_EXTRA=""
 LEXCFG_CONFFILE=""
+MST_KERNEL="${MST_KERNEL:-}"
+MST_INITRD="${MST_INITRD:-}"
+MST_VFIO_BDF="${MST_VFIO_BDF:-}"
+MST_APPLIANCE_DIR=""
+BUILD_MST_INITRD=0
 CHECK_ONLY=0
 FBSIM=0
 DIAG_PAUSE=0
@@ -104,6 +114,15 @@ while [ $# -gt 0 ]; do
         --rootfs-dir=*) ROOTFS_EXTRA="${1#*=}"; shift ;;
         --lexcfg-conffile) [ $# -ge 2 ] || die "--lexcfg-conffile needs a value"; LEXCFG_CONFFILE="$2"; shift 2 ;;
         --lexcfg-conffile=*) LEXCFG_CONFFILE="${1#*=}"; shift ;;
+        --mst-kernel) [ $# -ge 2 ] || die "--mst-kernel needs a value"; MST_KERNEL="$2"; shift 2 ;;
+        --mst-kernel=*) MST_KERNEL="${1#*=}"; shift ;;
+        --mst-initrd) [ $# -ge 2 ] || die "--mst-initrd needs a value"; MST_INITRD="$2"; shift 2 ;;
+        --mst-initrd=*) MST_INITRD="${1#*=}"; shift ;;
+        --mst-vfio-bdf) [ $# -ge 2 ] || die "--mst-vfio-bdf needs a value"; MST_VFIO_BDF="$2"; shift 2 ;;
+        --mst-vfio-bdf=*) MST_VFIO_BDF="${1#*=}"; shift ;;
+        --with-mst-appliance) [ $# -ge 2 ] || die "--with-mst-appliance needs a value"; MST_APPLIANCE_DIR="$2"; shift 2 ;;
+        --with-mst-appliance=*) MST_APPLIANCE_DIR="${1#*=}"; shift ;;
+        --build-mst-initrd) BUILD_MST_INITRD=1; shift ;;
         --fbsim) FBSIM=1; shift ;;
         --diag-pause) DIAG_PAUSE=1; shift ;;
         --check) CHECK_ONLY=1; shift ;;
@@ -214,7 +233,7 @@ validate_image() {
 
     # Verify initrd.tar has zero .so / ld-linux* files and all core binaries are static ELFs.
     python3 - "${vdir}/part1.img" "${vdir}/part2.img" "${vdir}" <<'PYCHECK' || die "static ELF / initrd validation failed"
-import io, os, struct, subprocess, sys, tarfile
+import gzip, io, os, struct, subprocess, sys, tarfile
 from pathlib import Path
 
 p1 = Path(sys.argv[1]).read_bytes()
@@ -365,6 +384,76 @@ if failures:
         print(f"[lexos] FAIL: {f}", file=sys.stderr)
     raise SystemExit(1)
 print(f"[lexos] static ELF check: {checked + 2}/{len(core_bins) + 2} core binaries verified static (0 PT_INTERP)")
+
+# 4. Verify optional MST LPAR appliance artifacts if configured in /etc/lexos.yaml
+yaml_tmp = vdir / "chk_lexos.yaml"
+r = subprocess.run(["debugfs", "-R", f"dump /etc/lexos.yaml {yaml_tmp}", p2], capture_output=True, text=True)
+if r.returncode == 0 and yaml_tmp.exists():
+    mst_k = ""
+    mst_i = ""
+    for ln in yaml_tmp.read_text(errors="replace").splitlines():
+        s = ln.strip()
+        if s.startswith("mst_kernel:"):
+            mst_k = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("mst_initrd:"):
+            mst_i = s.split(":", 1)[1].strip().strip('"').strip("'")
+    yaml_tmp.unlink(missing_ok=True)
+    if mst_k or mst_i:
+        if not mst_k or not mst_i:
+            raise SystemExit(f"incomplete MST LPAR config in /etc/lexos.yaml: mst_kernel={mst_k!r} mst_initrd={mst_i!r}")
+        k_tmp = vdir / "chk_mst_vmlinuz"
+        i_tmp = vdir / "chk_mst_initrd"
+        rk = subprocess.run(["debugfs", "-R", f"dump {mst_k} {k_tmp}", p2], capture_output=True, text=True)
+        ri = subprocess.run(["debugfs", "-R", f"dump {mst_i} {i_tmp}", p2], capture_output=True, text=True)
+        if rk.returncode != 0 or not k_tmp.exists() or k_tmp.stat().st_size == 0:
+            raise SystemExit(f"rootfs missing or empty MST kernel {mst_k}")
+        if ri.returncode != 0 or not i_tmp.exists() or i_tmp.stat().st_size == 0:
+            raise SystemExit(f"rootfs missing or empty MST initrd {mst_i}")
+        k_bytes = k_tmp.read_bytes()
+        k_size = len(k_bytes)
+        i_bytes = i_tmp.read_bytes()
+        k_tmp.unlink(missing_ok=True)
+        i_tmp.unlink(missing_ok=True)
+        if k_size < 0x268 or k_bytes[0x1fe:0x200] != b"\x55\xaa" or k_bytes[0x202:0x206] != b"HdrS":
+            raise SystemExit(f"MST kernel {mst_k} is not a valid Linux x86-64 bzImage (missing 0x55aa/HdrS)")
+        try:
+            raw_cpio = gzip.decompress(i_bytes)
+        except Exception as e:
+            raise SystemExit(f"MST initrd {mst_i} invalid gzip: {e}")
+        pos = 0
+        cpio_entries = {}
+        saw_trailer = False
+        while pos + 110 <= len(raw_cpio):
+            if raw_cpio[pos:pos + 6] != b"070701":
+                raise SystemExit(f"MST initrd {mst_i} bad cpio newc magic at {pos}")
+            mode = int(raw_cpio[pos + 14:pos + 22], 16)
+            fsize = int(raw_cpio[pos + 54:pos + 62], 16)
+            nsize = int(raw_cpio[pos + 94:pos + 102], 16)
+            nstart = pos + 110
+            nend = nstart + nsize
+            dstart = (nend + 3) & ~3
+            dend = dstart + fsize
+            if nend > len(raw_cpio) or dend > len(raw_cpio):
+                raise SystemExit(f"MST initrd {mst_i} truncated cpio entry at offset {pos}")
+            name = raw_cpio[nstart:nend].rstrip(b"\x00").decode("utf-8", errors="replace")
+            if name == "TRAILER!!!":
+                saw_trailer = True
+                break
+            cpio_entries[name] = (mode, raw_cpio[dstart:dend])
+            pos = (dend + 3) & ~3
+        if not saw_trailer:
+            raise SystemExit(f"MST initrd {mst_i} missing CPIO TRAILER!!!")
+        if "init" not in cpio_entries:
+            raise SystemExit(f"MST initrd {mst_i} missing /init")
+        init_mode, init_data = cpio_entries["init"]
+        if (init_mode & 0o111) == 0:
+            raise SystemExit(f"MST initrd {mst_i} /init is not executable (mode={oct(init_mode)})")
+        if has_pt_interp(init_data):
+            raise SystemExit(f"MST initrd {mst_i} /init has PT_INTERP (not static)")
+        e_machine, = struct.unpack_from("<H", init_data, 18)
+        if e_machine != 62:
+            raise SystemExit(f"MST initrd {mst_i} /init e_machine={e_machine}, expected 62 (x86_64)")
+        print(f"[lexos] MST LPAR appliance check: clean ({mst_k}={k_size}B bzImage, {mst_i}={len(i_bytes)}B, /init static x86_64 ELF)")
 PYCHECK
 
     debugfs -R "ls -l /usr/bin" "${vdir}/part2.img" >"${vdir}/usrbin.ls" 2>/dev/null
@@ -385,6 +474,32 @@ if [ -n "${LEXINIT_ELF}" ] && [ ! -f "${LEXINIT_ELF}" ]; then die "--lexinit-elf
 if [ -n "${INITRD}" ] && [ ! -f "${INITRD}" ]; then die "--initrd not found: ${INITRD}"; fi
 if [ -n "${ROOTFS_EXTRA}" ] && [ ! -d "${ROOTFS_EXTRA}" ]; then die "--rootfs-dir not a directory: ${ROOTFS_EXTRA}"; fi
 if [ -n "${LEXCFG_CONFFILE}" ] && [ ! -f "${LEXCFG_CONFFILE}" ]; then die "--lexcfg-conffile not found: ${LEXCFG_CONFFILE}"; fi
+if [ -n "${MST_APPLIANCE_DIR}" ]; then
+    [ -d "${MST_APPLIANCE_DIR}" ] || die "--with-mst-appliance not a directory: ${MST_APPLIANCE_DIR}"
+    MST_FOUND_ANY=0
+    if [ -f "${MST_APPLIANCE_DIR}/mst-vmlinuz" ]; then
+        MST_FOUND_ANY=1
+        if [ -z "${MST_KERNEL}" ]; then MST_KERNEL="${MST_APPLIANCE_DIR}/mst-vmlinuz"; fi
+    fi
+    if [ -f "${MST_APPLIANCE_DIR}/mst-initrd.cpio.gz" ]; then
+        MST_FOUND_ANY=1
+        if [ -z "${MST_INITRD}" ]; then MST_INITRD="${MST_APPLIANCE_DIR}/mst-initrd.cpio.gz"; fi
+    fi
+    if [ "${MST_FOUND_ANY}" -eq 0 ]; then
+        die "--with-mst-appliance '${MST_APPLIANCE_DIR}' contains neither mst-vmlinuz nor mst-initrd.cpio.gz"
+    fi
+fi
+if [ "${BUILD_MST_INITRD}" -eq 1 ] && [ -z "${MST_INITRD}" ]; then
+    log "building MST appliance initramfs via build_mst_appliance.sh --initrd-only"
+    bash "${SCRIPT_DIR}/build_mst_appliance.sh" --initrd-only --out-dir "${WORK_DIR}/mst-appliance" \
+        || die "build_mst_appliance.sh --initrd-only failed"
+    MST_INITRD="${WORK_DIR}/mst-appliance/mst-initrd.cpio.gz"
+fi
+if [ -n "${MST_KERNEL}" ] && [ ! -f "${MST_KERNEL}" ]; then die "--mst-kernel not found: ${MST_KERNEL}"; fi
+if [ -n "${MST_INITRD}" ] && [ ! -f "${MST_INITRD}" ]; then die "--mst-initrd not found: ${MST_INITRD}"; fi
+if [ -n "${MST_VFIO_BDF}" ] && [[ ! "${MST_VFIO_BDF}" =~ ^([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]]; then
+    die "invalid --mst-vfio-bdf '${MST_VFIO_BDF}' (expected BB:DD.F or SSSS:BB:DD.F)"
+fi
 
 ESP_ROOT="${WORK_DIR}/esp"
 PART2_ROOT="${WORK_DIR}/rootfs"
@@ -672,7 +787,7 @@ fi
 
 # LexLPAR VMM launcher (optional MST micro-VM; only iGPU BDF passes via LexVFIO).
 if [ -f "${KERNEL_POC}/userspace/lexvmm.c" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
-    if "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexvmm.c" -o "${PART2_ROOT}/usr/bin/lexvmm" \
+    if "${MUSL_GCC}" -static -O2 -I"${KERNEL_POC}/userspace" "${KERNEL_POC}/userspace/lexvmm.c" -o "${PART2_ROOT}/usr/bin/lexvmm" \
             >"${WORK_DIR}/lexvmm_build.log" 2>&1; then
         chmod 0755 "${PART2_ROOT}/usr/bin/lexvmm"
         log "+ /usr/bin/lexvmm (static)"
@@ -681,6 +796,25 @@ if [ -f "${KERNEL_POC}/userspace/lexvmm.c" ] && command -v "${MUSL_GCC}" >/dev/n
     fi
 else
     skip_item "lexvmm" "lexvmm.c or musl-gcc missing"
+fi
+
+# Optional headless LexLPAR DP 1.4 MST appliance artifacts.
+MST_BUNDLED=0
+if [ -n "${MST_KERNEL}" ] || [ -n "${MST_INITRD}" ]; then
+    mkdir -p "${PART2_ROOT}/usr/lib/lexos/lpar"
+    if [ -n "${MST_KERNEL}" ]; then
+        cp "${MST_KERNEL}" "${PART2_ROOT}/usr/lib/lexos/lpar/vmlinuz"
+        chmod 0644 "${PART2_ROOT}/usr/lib/lexos/lpar/vmlinuz"
+        log "+ /usr/lib/lexos/lpar/vmlinuz (${MST_KERNEL})"
+    fi
+    if [ -n "${MST_INITRD}" ]; then
+        cp "${MST_INITRD}" "${PART2_ROOT}/usr/lib/lexos/lpar/initrd.cpio.gz"
+        chmod 0644 "${PART2_ROOT}/usr/lib/lexos/lpar/initrd.cpio.gz"
+        log "+ /usr/lib/lexos/lpar/initrd.cpio.gz (${MST_INITRD})"
+    fi
+    if [ -f "${PART2_ROOT}/usr/lib/lexos/lpar/vmlinuz" ] && [ -f "${PART2_ROOT}/usr/lib/lexos/lpar/initrd.cpio.gz" ]; then
+        MST_BUNDLED=1
+    fi
 fi
 
 # Static ACPI S5 poweroff helper for lexinit.
@@ -1063,6 +1197,13 @@ mode: ${RESOLVED_MODE}
 keymap: us
 font: ${FONT_PATH}
 font_size_px: 16
+$(if [ "${MST_BUNDLED}" -eq 1 ]; then
+    printf 'mst_kernel: /usr/lib/lexos/lpar/vmlinuz\n'
+    printf 'mst_initrd: /usr/lib/lexos/lpar/initrd.cpio.gz\n'
+    if [ -n "${MST_VFIO_BDF}" ]; then
+        printf 'mst_vfio_bdf: "%s"\n' "${MST_VFIO_BDF}"
+    fi
+fi)
 network:
   dhcp: true
 services:
@@ -1183,6 +1324,9 @@ echo "  kernel: ${KERNEL_SOURCE}"
 echo "  lexinit: ${LEXINIT_SOURCE}"
 echo "  lexfsd: ${LEXFSD_ELF:-userspace/lexfsd.c (musl-gcc -static)}"
 echo "  fonts: ${FONT_PATH}"
+if [ "${MST_BUNDLED}" -eq 1 ]; then
+    echo "  mst_appliance: /usr/lib/lexos/lpar/{vmlinuz,initrd.cpio.gz}${MST_VFIO_BDF:+ (vfio_bdf=${MST_VFIO_BDF})}"
+fi
 if [ "${#SKIPPED[@]}" -gt 0 ]; then
     echo "  SKIPPED (${#SKIPPED[@]}): ${SKIPPED[*]}"
 else
