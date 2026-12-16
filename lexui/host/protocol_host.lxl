@@ -41,6 +41,10 @@ pub const DESK_EV_OPEN_WINDOW = 2
 pub const DESK_EV_CLOSE_WINDOW = 3
 pub const DESK_EV_SET_TITLE = 4
 
+const PREAUTH_MAX_RX_BYTES: int = 8192
+const AUTHED_MAX_RX_BYTES: int = 16 * 1024 * 1024
+const SHM_MAX_BYTES: int = 64 * 1024 * 1024
+
 pub type DeskWinEvent = record {
     pub kind: int
     pub clientId: plat_types.ClientId
@@ -63,6 +67,7 @@ pub type ClientConn = record {
     pub id: plat_types.ClientId
     pub isControl: bool
     pub open: bool
+    pub authed: bool
     pub workspace: int
     pub clientSlot: int
     pub title: str
@@ -143,6 +148,7 @@ pub type ProtoHostState = record {
     pub dragScrollGrabOffY: float
     pub pendingStepUps: []StepUpReq
     pub localSocket: str
+    pub requireToken: str
     pub deskMode: bool
     pub deskEvents: []DeskWinEvent
     pub deskSecondaryRoots: []DeskSecondaryRoot
@@ -195,6 +201,7 @@ pub fn newProtoHostState(): ProtoHostState {
         dragScrollGrabOffY: 0.0f,
         pendingStepUps: [],
         localSocket: "",
+        requireToken: "",
         deskMode: false,
         deskEvents: [],
         deskSecondaryRoots: [],
@@ -211,6 +218,18 @@ pub fn clientSlotFor(st: &ProtoHostState, cid: plat_types.ClientId): int {
     let ci = findClientIdx(st, cid)
     if ci >= 0 { return st.clients[ci].clientSlot }
     return -1
+}
+
+pub fn isClientAuthed(st: &ProtoHostState, cid: plat_types.ClientId): bool {
+    let ci = findClientIdx(st, cid)
+    if ci >= 0 { return st.clients[ci].authed }
+    return false
+}
+
+pub fn isClientControl(st: &ProtoHostState, cid: plat_types.ClientId): bool {
+    let ci = findClientIdx(st, cid)
+    if ci >= 0 { return st.clients[ci].isControl }
+    return false
 }
 
 pub fn clientWorkspaceFor(st: &ProtoHostState, cid: plat_types.ClientId): int {
@@ -347,7 +366,7 @@ pub fn sendSurfaceInfo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
 pub fn broadcastSurfaceInfo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                             m: plat_types.SurfaceMetrics) {
     for i in 0..len(st.clients) {
-        if st.clients[i].open && !st.clients[i].isControl {
+        if st.clients[i].open && st.clients[i].authed && !st.clients[i].isControl {
             var ww = protocol_wire.newWireWriter()
             ww.upSurfaceTheme(int(m.winId), m.widthPt, m.heightPt, m.scaleQ16, m.themeId, m.darkMode)
             let frame = ww.finishFrame()
@@ -621,23 +640,42 @@ pub fn sendWindowCloseReqUpOp(st: mut &ProtoHostState, host: mut &platform.PlatH
     sendWindowCloseReqUpOpTo(st, host, st.activeAppClientId, winId)
 }
 
+fn constTimeEq(a: &str, b: &str): bool {
+    let la = len(a)
+    let lb = len(b)
+    if lb == 0 { return la == 0 }
+    var diff = la ^ lb
+    for i in 0..lb {
+        let ca = if la > 0 { int(a[i % la]) } else { 0 }
+        diff |= ca ^ int(b[i])
+    }
+    return diff == 0
+}
+
+fn popPendingWorkspace(st: mut &ProtoHostState): int {
+    if len(st.pendingAppWorkspaces) == 0 { return st.activeWorkspace }
+    let ws = st.pendingAppWorkspaces[0]
+    var rest: []int = []
+    for i in 1..len(st.pendingAppWorkspaces) {
+        append(mut &rest, st.pendingAppWorkspaces[i])
+    }
+    st.pendingAppWorkspaces = rest
+    return ws
+}
+
 pub fn onClientConnected(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                          cid: plat_types.ClientId, isControl: bool, m: plat_types.SurfaceMetrics) {
+    let needAuth = len(st.requireToken) > 0
     var ws = st.activeWorkspace
-    if !isControl && len(st.pendingAppWorkspaces) > 0 {
-        ws = st.pendingAppWorkspaces[0]
-        var rest: []int = []
-        for i in 1..len(st.pendingAppWorkspaces) {
-            append(mut &rest, st.pendingAppWorkspaces[i])
-        }
-        st.pendingAppWorkspaces = rest
+    if !needAuth && !isControl {
+        ws = popPendingWorkspace(st)
     }
     append(mut &st.clients, ClientConn{
-        id: cid, isControl: isControl, open: true, workspace: ws,
+        id: cid, isControl: isControl, open: true, authed: !needAuth, workspace: ws,
         clientSlot: -1, title: "",
         rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: []
     })
-    if !isControl {
+    if !needAuth && !isControl {
         if ws == st.activeWorkspace { st.activeAppClientId = cid }
         sendSurfaceInfo(st, host, cid, m)
     }
@@ -1227,10 +1265,58 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
     let ci = findClientIdx(st, cid)
     if ci < 0 { return }
     while true {
+        let curCi = findClientIdx(st, cid)
+        if curCi < 0 { break }
+        let isAuthed = st.clients[curCi].authed
+        let pending = len(st.clients[curCi].rxBuf) - st.clients[curCi].rxPos
+        if !isAuthed {
+            var wantRead = 0
+            if pending < protocol_wire.FRAME_HEADER_BYTES {
+                wantRead = protocol_wire.FRAME_HEADER_BYTES - pending
+            } else {
+                let hdrOptPre = protocol_wire.peekFrameHeader(&st.clients[curCi].rxBuf, st.clients[curCi].rxPos)
+                match hdrOptPre {
+                    Some(hp) {
+                        if hp.magicVer != protocol_wire.FRAME_MAGIC_VER {
+                            eprintln("[lexdesk] auth reject token cid=" + int(cid).toStr())
+                            onClientClosed(st, host, cid)
+                            return
+                        }
+                        if int(hp.payloadBytes) > 4096 || (protocol_wire.FRAME_HEADER_BYTES + int(hp.payloadBytes)) > PREAUTH_MAX_RX_BYTES {
+                            eprintln("[lexdesk] rx overflow cid=" + int(cid).toStr())
+                            onClientClosed(st, host, cid)
+                            return
+                        }
+                        let needPre = protocol_wire.FRAME_HEADER_BYTES + int(hp.payloadBytes)
+                        if pending >= needPre { break }
+                        wantRead = needPre - pending
+                    }
+                    None { break }
+                }
+            }
+            let res = platform.plat_client_read(host, cid, mut &st.tmpRx[0..wantRead])
+            if res.n > 0 {
+                for k in 0..res.n {
+                    append(mut &st.clients[curCi].rxBuf, st.tmpRx[k])
+                }
+                continue
+            } else {
+                match res.status {
+                    plat_types.IoStatus.Closed {
+                        onClientClosed(st, host, cid)
+                        return
+                    }
+                    else { break }
+                }
+            }
+        }
         let res = platform.plat_client_read(host, cid, mut &st.tmpRx)
         if res.n > 0 {
-            let curCi = findClientIdx(st, cid)
-            if curCi < 0 { break }
+            if pending + res.n > AUTHED_MAX_RX_BYTES {
+                eprintln("[lexdesk] rx overflow cid=" + int(cid).toStr())
+                onClientClosed(st, host, cid)
+                return
+            }
             for k in 0..res.n {
                 append(mut &st.clients[curCi].rxBuf, st.tmpRx[k])
             }
@@ -1255,6 +1341,19 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
             None { break }
         }
         if hdr.magicVer != protocol_wire.FRAME_MAGIC_VER {
+            if !st.clients[curCi].authed {
+                eprintln("[lexdesk] auth reject token cid=" + int(cid).toStr())
+            }
+            onClientClosed(st, host, cid)
+            return
+        }
+        if !st.clients[curCi].authed && int(hdr.payloadBytes) > 4096 {
+            eprintln("[lexdesk] auth reject token cid=" + int(cid).toStr())
+            onClientClosed(st, host, cid)
+            return
+        }
+        if int(hdr.payloadBytes) > AUTHED_MAX_RX_BYTES {
+            eprintln("[lexdesk] rx overflow cid=" + int(cid).toStr())
             onClientClosed(st, host, cid)
             return
         }
@@ -1262,13 +1361,48 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
         if needEnd > len(st.clients[curCi].rxBuf) { break }
 
         let isCtrl = st.clients[curCi].isControl
+        let wasAuthed = st.clients[curCi].authed
         var rd = protocol_wire.newWireReader(&st.clients[curCi].rxBuf,
                                              rxPos + protocol_wire.FRAME_HEADER_BYTES, needEnd)
         st.clients[curCi].rxPos = needEnd
 
-        applyFrameOps(st, host, cid, isCtrl, mut &rd, int(hdr.opCount), ar, fb, grids,
-                      ptyOutIdx, ptyWidgets, fallbackRootId, metrics, cellW, cellH, lineH,
-                      scrollback, fgColor, bgColor, cursorColor, palette)
+        if !wasAuthed {
+            var authOk = false
+            if hdr.opCount == u32(1) && rd.avail() >= 3 {
+                let firstOp = rd.u8()
+                if firstOp == protocol_wire.OP_AUTH_HELLO {
+                    let tok = rd.str16()
+                    if !rd.err && rd.avail() == 0 && constTimeEq(&tok, &st.requireToken) {
+                        authOk = true
+                    }
+                }
+            }
+            if !authOk {
+                eprintln("[lexdesk] auth reject token cid=" + int(cid).toStr())
+                onClientClosed(st, host, cid)
+                return
+            }
+            st.clients[curCi].authed = true
+            eprintln("[lexdesk] auth ok cid=" + int(cid).toStr())
+            if !isCtrl {
+                let ws = popPendingWorkspace(st)
+                st.clients[curCi].workspace = ws
+                if ws == st.activeWorkspace { st.activeAppClientId = cid }
+                sendSurfaceInfo(st, host, cid, metrics)
+            }
+            let totalLen = len(st.clients[curCi].rxBuf)
+            if needEnd >= totalLen {
+                st.clients[curCi].rxBuf = []
+                st.clients[curCi].rxPos = 0
+            }
+            // Return so main.lxl can allocate the client's arena slot before
+            // processing any subsequent buffered frames.
+            return
+        } else {
+            applyFrameOps(st, host, cid, isCtrl, mut &rd, int(hdr.opCount), ar, fb, grids,
+                          ptyOutIdx, ptyWidgets, fallbackRootId, metrics, cellW, cellH, lineH,
+                          scrollback, fgColor, bgColor, cursorColor, palette)
+        }
 
         if !st.deskMode && !isCtrl && st.activeAppClientId != plat_types.NULL_ID {
             let effRoot = if st.appRootId != u32(0) { st.appRootId } else { fallbackRootId }
@@ -1321,7 +1455,9 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
         if rd.err || rd.avail() <= 0 { break }
         let op = rd.u8()
 
-        if op == protocol_wire.OP_DEFINE_STYLE {
+        if op == protocol_wire.OP_AUTH_HELLO {
+            let _tok = rd.str16()
+        } else if op == protocol_wire.OP_DEFINE_STYLE {
             let sid = rd.u16()
             let sdef = rd.styleDef()
             ar.defineStyle(sid, sdef)
@@ -1593,6 +1729,10 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             let slotIdx = rd.u16()
             let byteLen = int(rd.u32())
             let tok = rd.str8()
+            if byteLen <= 0 || byteLen > SHM_MAX_BYTES {
+                eprintln("lexui-host: BindShm rejected invalid length: " + byteLen.toStr())
+                continue
+            }
             var targetIdx = findShmSlot(st, cid, slotIdx)
             if targetIdx >= 0 {
                 platform.plat_shm_unmap(host, st.shmSlots[targetIdx].shmId)

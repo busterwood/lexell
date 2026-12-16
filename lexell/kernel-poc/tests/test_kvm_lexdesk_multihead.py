@@ -185,7 +185,7 @@ def phase_a_dual_gop(tmpdir: Path) -> None:
     work = tmpdir / "dual"
     work.mkdir(parents=True)
     print("[MultiHead A] Building 512 MiB image with simulated 2nd GOP head...")
-    img = base.build_image(work, fbsim=True)
+    img = base.build_image(work, fbsim=True, extra_args=["--autologin", "root"])
     print("[MultiHead A] Booting dual-head LexDesk...")
     proc, mon, serial_path, serial_f = start_qemu(img, work, "dual")
     try:
@@ -354,7 +354,7 @@ def phase_b_mst_hot_attach(tmpdir: Path) -> None:
     work = tmpdir / "mst"
     work.mkdir(parents=True)
     print("[MultiHead B] Building 512 MiB single-head image for MST hot-attach...")
-    img = base.build_image(work, fbsim=False)
+    img = base.build_image(work, fbsim=False, extra_args=["--autologin", "root"])
     print("[MultiHead B] Booting single-head LexDesk, then publishing LexLink descriptors...")
     proc, mon, serial_path, serial_f = start_qemu(img, work, "mst")
     try:

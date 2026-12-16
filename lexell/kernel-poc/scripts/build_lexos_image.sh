@@ -40,6 +40,9 @@ set -euo pipefail
 #   --build-mst-initrd     build mst-initrd.cpio.gz via build_mst_appliance.sh --initrd-only
 #   --fbsim                add a test-only fbsim module (simulated 2nd GOP head)
 #   --diag-pause           pause before LexDesk until a key is pressed; add native-video diagnostic entry
+#   --require-login        disable autologin; lexlogin prompts interactively on framebuffer
+#   --autologin USER       autologin user for desktop images (default: lex)
+#   --user-pass PASS       password hashed into /etc/shadow for user lex (default: lex)
 #   --check                validate an existing --out image and exit
 #   -h, --help             show this help
 #
@@ -82,6 +85,9 @@ BUILD_MST_INITRD=0
 CHECK_ONLY=0
 FBSIM=0
 DIAG_PAUSE=0
+REQUIRE_LOGIN=0
+AUTOLOGIN_USER="lex"
+USER_PASS="lex"
 SKIPPED=()
 
 usage() { sed -n '4,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
@@ -125,6 +131,11 @@ while [ $# -gt 0 ]; do
         --build-mst-initrd) BUILD_MST_INITRD=1; shift ;;
         --fbsim) FBSIM=1; shift ;;
         --diag-pause) DIAG_PAUSE=1; shift ;;
+        --require-login) REQUIRE_LOGIN=1; shift ;;
+        --autologin) [ $# -ge 2 ] || die "--autologin needs a value"; AUTOLOGIN_USER="$2"; REQUIRE_LOGIN=0; shift 2 ;;
+        --autologin=*) AUTOLOGIN_USER="${1#*=}"; REQUIRE_LOGIN=0; shift ;;
+        --user-pass) [ $# -ge 2 ] || die "--user-pass needs a value"; USER_PASS="$2"; shift 2 ;;
+        --user-pass=*) USER_PASS="${1#*=}"; shift ;;
         --check) CHECK_ONLY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
@@ -144,6 +155,9 @@ fi
 case "$MODE" in auto|desktop|server) ;; *) die "invalid --mode '$MODE' (expected auto|desktop|server)" ;; esac
 if [[ ! "$RESOLUTION" =~ ^[0-9]+x[0-9]+x[0-9]+$ ]]; then
     die "invalid --resolution '$RESOLUTION' (expected WxHxB, e.g. 1920x1080x32)"
+fi
+if [[ ! "$AUTOLOGIN_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    die "invalid --autologin user '$AUTOLOGIN_USER'"
 fi
 
 export LXL_LIB="${LXL_LIB:-${REPO_ROOT}/lexell/lib}"
@@ -223,10 +237,11 @@ validate_image() {
             fi
         done
     fi
-    for req in /etc/lexos.yaml /usr/bin/lxlc /usr/lib/lexell/lib/fs.lxl \
+    for req in /etc/lexos.yaml /etc/passwd /etc/group /etc/shadow \
+               /usr/bin/lxlc /usr/lib/lexell/lib/fs.lxl \
                /usr/bin/eza /usr/bin/htop /usr/bin/zoxide \
-               /usr/bin/lexplex /usr/bin/lexui-host \
-               /home/lex/.config/lexdesk/config.yaml /var/lexcas; do
+               /usr/bin/lexplex /usr/bin/lexui-host /usr/bin/lexlogin \
+               /home/lex/.config/lexdesk/config.yaml /home/guest /var/lexcas; do
         debugfs -R "stat ${req}" "${vdir}/part2.img" >/dev/null 2>&1 \
             || die "rootfs missing ${req}"
     done
@@ -356,6 +371,7 @@ core_bins = [
     "/bin/mini_sh", "/bin/lexpoweroff",
     "/usr/bin/busybox", "/usr/bin/lxlc",
     "/usr/bin/lexui-host", "/usr/bin/lexui_taskman", "/usr/bin/lexui_htop",
+    "/usr/bin/lexlogin",
     "/usr/bin/sqlstudio", "/usr/bin/lexpkg", "/usr/bin/lexrun",
     "/usr/bin/htop", "/usr/bin/eza", "/usr/bin/zoxide", "/usr/bin/cmark",
     "/usr/bin/lexctl", "/usr/bin/jq", "/usr/bin/psql", "/usr/bin/httpd",
@@ -384,6 +400,91 @@ if failures:
         print(f"[lexos] FAIL: {f}", file=sys.stderr)
     raise SystemExit(1)
 print(f"[lexos] static ELF check: {checked + 2}/{len(core_bins) + 2} core binaries verified static (0 PT_INTERP)")
+
+# 3b. Verify full-tree ext4 multi-user ownership & permissions via debugfs ls -p
+import re
+from collections import deque
+
+def debugfs_ls_p(img_path, dir_spec):
+    r = subprocess.run(["debugfs", "-R", f"ls -p {dir_spec}", img_path], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"debugfs ls -p {dir_spec} failed: {r.stderr}")
+    bad_err = [ln for ln in r.stderr.splitlines() if ln.strip() and not re.match(r"^debugfs\s+\d", ln.strip())]
+    if bad_err:
+        raise SystemExit(f"debugfs ls -p {dir_spec} stderr error: {bad_err}")
+    ents = []
+    for ln in r.stdout.splitlines():
+        if not ln.startswith("/") or not ln.endswith("/"):
+            continue
+        parts = ln.split("/")
+        # /<ino>/<mode_oct>/<uid>/<gid>/<name>/<size>/
+        if len(parts) < 8:
+            continue
+        ino = int(parts[1])
+        mode = int(parts[2], 8)
+        uid = int(parts[3])
+        gid = int(parts[4])
+        name = "/".join(parts[5:-2])
+        ents.append((ino, mode, uid, gid, name))
+    return ents
+
+def check_ext4_stat(path, exp_uid, exp_gid, exp_mode=None):
+    r = subprocess.run(["debugfs", "-R", f"stat {path}", p2], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"debugfs stat {path} failed")
+    out = r.stdout
+    m_ug = re.search(r"User:\s*(\d+)\s+Group:\s*(\d+)", out)
+    m_md = re.search(r"Mode:\s*0([0-7]+)", out)
+    if not m_ug or not m_md:
+        raise SystemExit(f"could not parse debugfs stat for {path}:\n{out}")
+    uid, gid = int(m_ug.group(1)), int(m_ug.group(2))
+    mode = int(m_md.group(1), 8)
+    if uid != exp_uid or gid != exp_gid:
+        raise SystemExit(f"{path} owner is {uid}:{gid}, expected {exp_uid}:{exp_gid}")
+    if exp_mode is not None and (mode & 0o7777) != exp_mode:
+        raise SystemExit(f"{path} mode is {oct(mode & 0o7777)}, expected {oct(exp_mode)}")
+
+# Walk entire ext4 tree by inode (never following symlinks) and verify every inode's uid/gid.
+visited_dirs = set()
+checked_inodes = {}
+q = deque([("/", 2)])
+while q:
+    cur_path, cur_ino = q.popleft()
+    if cur_ino in visited_dirs:
+        continue
+    visited_dirs.add(cur_ino)
+    for ino, mode, uid, gid, name in debugfs_ls_p(p2, f"<{cur_ino}>"):
+        if name == "..":
+            continue
+        if name == ".":
+            rel = cur_path
+        else:
+            rel = ("/" + name) if cur_path == "/" else (cur_path + "/" + name)
+        if rel == "/home/lex" or rel.startswith("/home/lex/"):
+            exp_u, exp_g = 1000, 1000
+        elif rel == "/home/guest" or rel.startswith("/home/guest/"):
+            exp_u, exp_g = 1001, 1001
+        else:
+            exp_u, exp_g = 0, 0
+        if uid != exp_u or gid != exp_g:
+            raise SystemExit(
+                f"ext4 ownership violation: {rel} (inode {ino}, mode {oct(mode)}) "
+                f"owned by {uid}:{gid}, expected {exp_u}:{exp_g}"
+            )
+        checked_inodes[ino] = rel
+        if name != "." and (mode & 0o170000) == 0o040000:
+            q.append((rel, ino))
+
+check_ext4_stat("/etc/shadow", 0, 0, 0o600)
+check_ext4_stat("/root", 0, 0, 0o700)
+check_ext4_stat("/home/lex", 1000, 1000, 0o750)
+check_ext4_stat("/home/guest", 1001, 1001, 0o700)
+check_ext4_stat("/tmp", 0, 0, 0o1777)
+check_ext4_stat("/usr/bin/lexlogin", 0, 0)
+print(
+    f"[lexos] ext4 ownership check: {len(checked_inodes)}/{len(checked_inodes)} inodes verified "
+    "(/etc/shadow=0600 0:0, /root=0700 0:0, /home/lex=0750 1000:1000, /home/guest=0700 1001:1001, all system=0:0)"
+)
 
 # 4. Verify optional MST LPAR appliance artifacts if configured in /etc/lexos.yaml
 yaml_tmp = vdir / "chk_lexos.yaml"
@@ -507,7 +608,7 @@ LEXCFG_ROOT="${WORK_DIR}/lexcfg"
 mkdir -p "${ESP_ROOT}/EFI/BOOT" "${ESP_ROOT}/boot" "${LEXCFG_ROOT}"
 mkdir -p \
     "${PART2_ROOT}/bin" "${PART2_ROOT}/usr/bin" "${PART2_ROOT}/usr/lib/lexell/lib" \
-    "${PART2_ROOT}/etc" "${PART2_ROOT}/home/lex/.config/lexdesk" \
+    "${PART2_ROOT}/etc" "${PART2_ROOT}/home/lex/.config/lexdesk" "${PART2_ROOT}/home/guest" \
     "${PART2_ROOT}/usr/share/fonts" \
     "${PART2_ROOT}/var/lexcas/chunks" "${PART2_ROOT}/var/lexcas/manifests" \
     "${PART2_ROOT}/var/lexcas/bin" "${PART2_ROOT}/var/lexcas/r" \
@@ -825,6 +926,20 @@ if [ -f "${KERNEL_POC}/userspace/lexpoweroff.c" ] && command -v "${MUSL_GCC}" >/
     else
         skip_item "lexpoweroff" "compile failed"
     fi
+fi
+
+# Native framebuffer login manager (/usr/bin/lexlogin).
+if [ -f "${KERNEL_POC}/userspace/lexlogin.c" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+    if "${MUSL_GCC}" -static -O2 -Wall -Wextra -Werror "${KERNEL_POC}/userspace/lexlogin.c" \
+            -o "${PART2_ROOT}/usr/bin/lexlogin" >"${WORK_DIR}/lexlogin_build.log" 2>&1; then
+        chmod 0755 "${PART2_ROOT}/usr/bin/lexlogin"
+        log "+ /usr/bin/lexlogin (static)"
+    else
+        tail -10 "${WORK_DIR}/lexlogin_build.log" >&2 || true
+        die "lexlogin.c compile failed"
+    fi
+else
+    die "lexlogin.c or musl-gcc missing"
 fi
 
 # BusyBox (Lexell port) + hard-linked applets in /bin and /usr/bin.
@@ -1235,7 +1350,7 @@ services:
       - desktop
       - server
   - name: lexdesk
-    cmd: /usr/bin/lexui-host --desk
+    cmd: $(if [ "${REQUIRE_LOGIN}" -eq 1 ]; then printf '/usr/bin/lexlogin --require-login'; else printf '/usr/bin/lexlogin --autologin %s' "${AUTOLOGIN_USER}"; fi)
     critical: true
     respawn: true
     qos: latency-sla
@@ -1244,8 +1359,36 @@ services:
 EOF
 
 printf 'lexos\n' > "${PART2_ROOT}/etc/hostname"
-printf 'root:x:0:0:root:/root:/bin/sh\nlex:x:1000:1000:Lex:/home/lex:/bin/sh\n' > "${PART2_ROOT}/etc/passwd"
-printf 'root:x:0:\nlex:x:1000:\n' > "${PART2_ROOT}/etc/group"
+cat > "${PART2_ROOT}/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/sh
+lex:x:1000:1000:Lex:/mnt/home/lex:/bin/sh
+guest:x:1001:1001:Guest:/mnt/home/guest:/bin/sh
+EOF
+cat > "${PART2_ROOT}/etc/group" <<'EOF'
+root:x:0:
+lex:x:1000:
+guest:x:1001:
+EOF
+python3 - "${PART2_ROOT}/etc/shadow" "${USER_PASS}" <<'PYSHADOW'
+import hashlib, os, sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+user_pass = sys.argv[2]
+iters = 10000
+
+def mk_entry(user: str, password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters, dklen=32)
+    return f"{user}:$lexpbkdf2${iters}${salt.hex()}${dk.hex()}:19000:0:99999:7:::\n"
+
+lines = [
+    "root:!:19000:0:99999:7:::\n",
+    mk_entry("lex", user_pass),
+    mk_entry("guest", "guest"),
+]
+out.write_text("".join(lines), encoding="utf-8")
+PYSHADOW
 printf 'NAME="LexOS"\nID=lexos\nPRETTY_NAME="LexOS (LexellKernel + LexDesk)"\n' > "${PART2_ROOT}/etc/os-release"
 printf '{"packages":[]}\n' > "${PART2_ROOT}/var/lexcas/installed.json"
 
@@ -1278,9 +1421,12 @@ fi
 
 find "${PART2_ROOT}" -type d -exec chmod 0755 {} +
 chmod 1777 "${PART2_ROOT}/tmp"
+chmod 0700 "${PART2_ROOT}/root" "${PART2_ROOT}/home/guest"
+chmod 0750 "${PART2_ROOT}/home/lex"
 find "${PART2_ROOT}/usr/bin" "${PART2_ROOT}/bin" -maxdepth 1 -type f -exec chmod 0755 {} +
 find "${PART2_ROOT}/etc" "${PART2_ROOT}/home" "${PART2_ROOT}/usr/share" "${PART2_ROOT}/var/lexcas" \
     -type f -exec chmod 0644 {} + 2>/dev/null || true
+chmod 0600 "${PART2_ROOT}/etc/shadow"
 
 # ---- Build partitions and GPT image -----------------------------------------
 PART1_MB=64
@@ -1299,6 +1445,97 @@ python3 "${SCRIPT_DIR}/make_fat32_esp.py" "${WORK_DIR}/part1.img" "${PART1_MB}" 
 log "building rootfs (${PART2_MB} MiB ext4 4 KiB journaled)"
 mke2fs -q -t ext4 -b 4096 -L LexOSRoot -d "${PART2_ROOT}" "${WORK_DIR}/part2.img" "${PART2_MB}M"
 truncate -s "${PART2_MB}M" "${WORK_DIR}/part2.img"
+
+# Rootless ext4 ownership & mode fixup by raw inode number (mke2fs -d copies build host UID/GID;
+# using <ino> via `debugfs ls -p` guarantees symlinks are NEVER dereferenced).
+python3 - "${WORK_DIR}/part2.img" "${WORK_DIR}/debugfs_chown.cmds" <<'PYCHOWN'
+import re, subprocess, sys
+from collections import deque
+from pathlib import Path
+
+img_path = sys.argv[1]
+cmd_out = Path(sys.argv[2])
+
+def ls_p(ino_num: int):
+    r = subprocess.run(["debugfs", "-R", f"ls -p <{ino_num}>", img_path], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"debugfs ls -p <{ino_num}> failed: {r.stderr}")
+    bad = [ln for ln in r.stderr.splitlines() if ln.strip() and not re.match(r"^debugfs\s+\d", ln.strip())]
+    if bad:
+        raise SystemExit(f"debugfs ls -p <{ino_num}> stderr: {bad}")
+    out = []
+    for ln in r.stdout.splitlines():
+        if not ln.startswith("/") or not ln.endswith("/"):
+            continue
+        parts = ln.split("/")
+        if len(parts) < 8:
+            continue
+        ino = int(parts[1])
+        mode = int(parts[2], 8)
+        name = "/".join(parts[5:-2])
+        out.append((ino, mode, name))
+    return out
+
+inode_owner: dict[int, tuple[int, int]] = {}
+inode_mode: dict[int, str] = {}
+visited_dirs: set[int] = set()
+q = deque([("/", 2)])
+
+while q:
+    cur_path, cur_ino = q.popleft()
+    if cur_ino in visited_dirs:
+        continue
+    visited_dirs.add(cur_ino)
+    for ino, mode, name in ls_p(cur_ino):
+        if name == "..":
+            continue
+        rel = cur_path if name == "." else (("/" + name) if cur_path == "/" else (cur_path + "/" + name))
+        if rel == "/home/lex" or rel.startswith("/home/lex/"):
+            uid, gid = 1000, 1000
+        elif rel == "/home/guest" or rel.startswith("/home/guest/"):
+            uid, gid = 1001, 1001
+        else:
+            uid, gid = 0, 0
+        # If an inode is hardlinked both outside and inside /home/*, system ownership (0:0) wins.
+        if ino not in inode_owner or (uid == 0 and gid == 0):
+            inode_owner[ino] = (uid, gid)
+        if rel == "/etc/shadow":
+            inode_mode[ino] = "0100600"
+        elif rel == "/root":
+            inode_mode[ino] = "040700"
+        elif rel == "/home/lex":
+            inode_mode[ino] = "040750"
+        elif rel == "/home/guest":
+            inode_mode[ino] = "040700"
+        elif rel == "/tmp":
+            inode_mode[ino] = "041777"
+        elif rel == "/lost+found":
+            inode_mode[ino] = "040700"
+        if name != "." and (mode & 0o170000) == 0o040000:
+            q.append((rel, ino))
+
+cmds = []
+for ino in sorted(inode_owner):
+    uid, gid = inode_owner[ino]
+    cmds.append(f"sif <{ino}> uid {uid}")
+    cmds.append(f"sif <{ino}> gid {gid}")
+    if ino in inode_mode:
+        cmds.append(f"sif <{ino}> mode {inode_mode[ino]}")
+
+cmd_out.write_text("\n".join(cmds) + "\n", encoding="utf-8")
+PYCHOWN
+debugfs -w -f "${WORK_DIR}/debugfs_chown.cmds" "${WORK_DIR}/part2.img" >/dev/null 2>"${WORK_DIR}/debugfs_chown.err" \
+    || { cat "${WORK_DIR}/debugfs_chown.err" >&2; die "debugfs ownership fixup failed"; }
+python3 - "${WORK_DIR}/debugfs_chown.err" <<'PYCHKERR' || die "debugfs ownership fixup reported errors"
+import re, sys
+from pathlib import Path
+lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+bad = [ln for ln in lines if ln.strip() and not re.match(r"^debugfs\s+\d", ln.strip())]
+if bad:
+    for b in bad:
+        print(f"[lexos] debugfs error: {b}", file=sys.stderr)
+    raise SystemExit(1)
+PYCHKERR
 log "building LEXCFG (${PART3_MB} MiB FAT32, GPT name LEXCFG)"
 python3 "${SCRIPT_DIR}/make_fat32_esp.py" "${WORK_DIR}/part3.img" "${PART3_MB}" "${LEXCFG_ROOT}" allow-small "LEXCFG" \
     2>/dev/null

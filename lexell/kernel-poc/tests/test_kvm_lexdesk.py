@@ -358,7 +358,7 @@ def wait_screen_ocr(mon: HmpMonitor, tmpdir: Path, tag: str, predicate,
     )
 
 
-def build_image(tmpdir: Path, fbsim: bool = False) -> Path:
+def build_image(tmpdir: Path, fbsim: bool = False, extra_args: list[str] | None = None) -> Path:
     img = tmpdir / "lexos.img"
     kbuild = tmpdir / "kbuild"
     env = os.environ.copy()
@@ -373,6 +373,8 @@ def build_image(tmpdir: Path, fbsim: bool = False) -> Path:
     ]
     if fbsim:
         args.append("--fbsim")
+    if extra_args:
+        args.extend(extra_args)
     res = subprocess.run(
         args,
         cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL,
