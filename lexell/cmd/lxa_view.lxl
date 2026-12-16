@@ -19,6 +19,7 @@ import "tui_svg"
 import "markdown" as md
 import "json"
 import "strings"
+import "task"
 import "./lxa_core"
 import "./lxa_store"
 import "./lxa_diff"
@@ -44,6 +45,9 @@ const PROMPT_HEAD = 8
 const INLINE_IMG_MAX_ROWS = 14
 const THUMB_MAX_COLS = 56
 const THUMB_MAX_ROWS = 12
+// Thumbnails are decoded lazily, at most this many pixels on a side.
+const THUMB_PX_W = 320
+const THUMB_PX_H = 240
 
 pub type Kind = value closed { Prompt; Text; Reasoning; Call; Message; Note; Divider; Mark }
 
@@ -165,7 +169,7 @@ pub type Transcript = record {
     mediaRoot: str
     images: []lxa_image.ImageSource
     itemImages: FastMap[int, []lxa_image.ImageSource]
-    thumbs: FastMap[str, ThumbPreview]
+    thumbs: task.Shared[FastMap[str, ThumbPreview]]
     pub termCaps: term.Caps
 }
 
@@ -180,7 +184,7 @@ pub fn newTranscript(th: &tui.Theme, color: tui.Rgb, view: int): Transcript {
     return Transcript{theme: th.clone(), color: color, view: view, items: [], calls: newFastMap(), seen: newFastMap(),
         shown: [], msgNo: [], messages: 0, liveText: "", liveReasoning: "", liveVersion: 0, lastSeq: 0, liveOpen: false, lastReply: 0,
         blocks: [], exShown: 0, exFirst: 0, exBlock: -1, hasGridFlag: false, hasDiagramFlag: false,
-        blobStore: None, mediaRoot: "", images: [], itemImages: newFastMap(), thumbs: newFastMap(),
+        blobStore: None, mediaRoot: "", images: [], itemImages: newFastMap(), thumbs: task.shared(newFastMap()),
         termCaps: term.defaultCaps()}
 }
 
@@ -215,8 +219,6 @@ pub fn (t: mut &Transcript) setMedia(st: &Option[lxa_store.Store], root: &str) {
         if it.kind == Kind.Text && !t.itemImages.has(&it.id) { append(mut &pending, it.clone()) }
     }
     for it in &pending { t.scanMarkdownImages(it) }
-    let existing = t.images.clone()
-    for src in &existing { t.cacheThumb(src) }
 }
 
 // ---- building from entries
@@ -1477,20 +1479,23 @@ fn (t: &Transcript) itemImageBoxes(sIdx: int, width: int, useCache: bool, scroll
     var rowsList: []int = []
     var totalImgLines = 0
     for ii in 0..len(imgs) {
-        let ck = thumbKey(&imgs[ii])
         var cols = 0
         var rows = 0
-        if avail >= 4 && t.thumbs.has(&ck) {
-            let p = t.thumbs.getOr(&ck, ThumbPreview{w: 0, h: 0, img: tui_gfx.Image{w: 0, h: 0, rgba: []}})
-            if t.termCaps.kitty || t.termCaps.sixel {
-                let sz = lxa_image.graphicBoxSize(p.w, p.h, avail, INLINE_IMG_MAX_ROWS, t.termCaps)
-                cols = sz.cols
-                rows = sz.rows
-            } else {
-                var mc = THUMB_MAX_COLS
-                if avail < mc { mc = avail }
-                cols = mc
-                rows = lxa_image.halfBlockRows(p.img.w, p.img.h, mc, THUMB_MAX_ROWS)
+        if avail >= 4 {
+            match t.thumbOf(&imgs[ii]) {
+                Some(p) {
+                    if t.termCaps.kitty || t.termCaps.sixel {
+                        let sz = lxa_image.graphicBoxSize(p.w, p.h, avail, INLINE_IMG_MAX_ROWS, t.termCaps)
+                        cols = sz.cols
+                        rows = sz.rows
+                    } else {
+                        var mc = THUMB_MAX_COLS
+                        if avail < mc { mc = avail }
+                        cols = mc
+                        rows = lxa_image.halfBlockRows(p.img.w, p.img.h, mc, THUMB_MAX_ROWS)
+                    }
+                }
+                None {}
             }
         }
         append(mut &colsList, cols)
@@ -1693,14 +1698,35 @@ fn thumbKey(src: &lxa_image.ImageSource): str {
     return if len(src.blob) > 0 { "b:" + src.blob } else { "p:" + src.path }
 }
 
-fn (t: mut &Transcript) cacheThumb(src: &lxa_image.ImageSource) {
+// The thumbnail of src, decoded on first use (when the row is rendered) and
+// cached. A failed decode is cached as an empty entry so it is not retried on
+// every draw. Never called while loading entries.
+fn (t: &Transcript) thumbOf(src: &lxa_image.ImageSource): Option[ThumbPreview] {
     let ck = thumbKey(src)
-    if t.thumbs.has(&ck) { return }
-    let loaded = lxa_image.decodeSource(&t.blobStore, src)
-    if len(loaded.err) > 0 || loaded.img.w <= 0 || loaded.img.h <= 0 { return }
-    let fitted = tui_gfx.fitSize(loaded.img.w, loaded.img.h, 320, 240)
-    let small = tui_gfx.resize(&loaded.img, fitted.cols, fitted.rows)
-    t.thumbs.put(ck, ThumbPreview{w: loaded.img.w, h: loaded.img.h, img: small})
+    var seen = false
+    var hit: Option[ThumbPreview] = None
+    t.thumbs.with(fn(m: mut &FastMap[str, ThumbPreview]) {
+        if m.has(&ck) {
+            seen = true
+            let p = m.getOr(&ck, ThumbPreview{w: 0, h: 0, img: tui_gfx.Image{w: 0, h: 0, rgba: []}})
+            if p.w > 0 && p.h > 0 { hit = Some(p.clone()) }
+        }
+    })
+    if seen { return hit }
+    let loaded = lxa_image.decodeFitted(&t.blobStore, src, THUMB_PX_W, THUMB_PX_H)
+    var thumb = ThumbPreview{w: 0, h: 0, img: tui_gfx.Image{w: 0, h: 0, rgba: []}}
+    if len(loaded.err) == 0 && loaded.img.w > 0 && loaded.img.h > 0 {
+        var w = loaded.origW
+        var h = loaded.origH
+        if w <= 0 { w = loaded.img.w }
+        if h <= 0 { h = loaded.img.h }
+        thumb = ThumbPreview{w: w, h: h, img: loaded.img.clone()}
+    }
+    t.thumbs.with(fn(m: mut &FastMap[str, ThumbPreview]) {
+        m.put(ck.clone(), thumb.clone())
+    })
+    if thumb.w > 0 && thumb.h > 0 { return Some(thumb) }
+    return None
 }
 
 fn (t: mut &Transcript) registerImage(itemId: int, src: &lxa_image.ImageSource) {
@@ -1714,7 +1740,6 @@ fn (t: mut &Transcript) registerImage(itemId: int, src: &lxa_image.ImageSource) 
         append(mut &list, src.clone())
         t.itemImages.put(itemId, list)
     }
-    t.cacheThumb(src)
 }
 
 fn mdNodeText(doc: &md.Doc, id: int): str {
@@ -1767,24 +1792,23 @@ fn (t: mut &Transcript) scanMarkdownImages(it: &Item) {
 fn (t: &Transcript) appendImageBlock(src: &lxa_image.ImageSource, width: int, indent: &tui_text.Line,
         bg: tui.Rgb, showHeader: bool, out: mut &[]tui_text.Line) {
     let th = &t.theme
-    let ck = thumbKey(src)
-    let hasThumb = t.thumbs.has(&ck)
+    let thumb = t.thumbOf(src)
     if showHeader {
         var hdr = indent.clone()
         hdr.fill = bg
         hdr.add("🖼 ", tui.Style.of(th.accent, bg))
         hdr.add(&src.name, tui.Style.of(th.text, bg))
-        if hasThumb {
-            let p = t.thumbs.getOr(&ck, ThumbPreview{w: 0, h: 0, img: tui_gfx.Image{w: 0, h: 0, rgba: []}})
-            hdr.add(&$" · {p.w}×{p.h}", tui.Style.of(th.textMuted, bg))
-        } else if len(src.note) > 0 {
-            hdr.add(&(" · " + src.note), tui.Style.of(th.textMuted, bg))
+        match &thumb {
+            Some(p) { hdr.add(&$" · {p.w}×{p.h}", tui.Style.of(th.textMuted, bg)) }
+            None { if len(src.note) > 0 { hdr.add(&(" · " + src.note), tui.Style.of(th.textMuted, bg)) } }
         }
         hdr.add("  [image]", tui.Style.of(th.accent, bg))
         append(out, tui_text.truncateLine(&hdr, width))
     }
-    if !hasThumb { return }
-    let p = t.thumbs.getOr(&ck, ThumbPreview{w: 0, h: 0, img: tui_gfx.Image{w: 0, h: 0, rgba: []}})
+    let p = match thumb {
+        Some(x) { x }
+        None { return }
+    }
     let avail = width - indent.width()
     if avail < 4 { return }
     if t.termCaps.kitty || t.termCaps.sixel {
