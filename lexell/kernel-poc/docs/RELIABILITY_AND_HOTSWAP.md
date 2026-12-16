@@ -1,8 +1,8 @@
-# Zero-Downtime Reliability: FRR, FFDC, Shadow Pairs & Live Hot-Swap
+# Zero-Downtime Reliability: FRR, FFDC, Ring-3 `lexinit` Supervision & Live Hot-Swap
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md)*
 
-Most modern server stacks treat operating system crashes and kernel upgrades as unavoidable facts of life — compensating with load balancers, redundant clusters, and rolling reboots. LexKernel borrows three battle-tested ideas from IBM z/OS and Tandem NonStop so individual servers stay up through both **software faults** and **kernel upgrades**.
+Most modern server stacks treat operating system crashes and kernel upgrades as unavoidable facts of life — compensating with load balancers, redundant clusters, and rolling reboots. LexKernel combines **Ring-0 `FRR`/`FFDC`**, **Ring-3 `lexinit` supervision** (heartbeat watchdogs, crash-loop breakers & sibling guardian), and **millisecond live kernel hot-swap** so individual servers stay up through both **software faults** and **kernel upgrades** while keeping failover policy out of Ring 0.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-frr-hotswap-dark.svg">
@@ -49,20 +49,16 @@ seq=1 core=0 tick=5 trap=12 qos=2 pid=3 gen=2 sys=459 rip=0x0000000000401e9d whe
 
 ---
 
-## 2. Tandem-Style Shadow Process Pairs (`ENCLAVE_F_SHADOW_PAIR`)
+## 2. Ring-3 Supervision: `lexinit` Watchdog, Crash-Loop Breaker & Sibling Guardian
 
-Even when the OS survives a task crash, a mission-critical stateful service still wants instant failover. LexKernel builds Tandem NonStop-style process pairs directly into the kernel's completion ring:
+Even when the OS survives a task crash via Ring-0 FRR/FFDC, single-host daemons need stall detection, bounded restart policies, and supervisor self-monitoring. Rather than bloating Ring 0 with failover policy, LexKernel runs supervision strictly in Ring 3 (`userspace/lexinit.lxl`, **`0` Ring-0 LOC**):
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-shadow-pairs-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/charts/lexkernel-shadow-pairs-light.svg">
-  <img alt="Tandem-style shadow process pairs diagram showing Core 1 primary teeing OP_SHADOW_CQE checkpoints over lock-free Ring1To0 to Core 0 hot standby and promoting with 0 ms tick failover on crash" src="../../docs/charts/lexkernel-shadow-pairs-light.svg">
-</picture>
+1. **Per-Service Heartbeat Watchdog (`watchdog_ms`):** Supervised services update their heartbeat file (`LEXINIT_WATCHDOG_PATH`). If a worker hangs or misses its deadline, `lexinit` escalates through `SIGTERM → SIGKILL → respawn` automatically.
+2. **Crash-Loop Circuit Breaker (`max_restarts` / `restart_window_ms`):** Halts runaway crash loops cleanly inside the configured window instead of burning CPU in an infinite respawn storm.
+3. **Atomic `/run/lexinit/status`:** Exposes live per-service health, restart counts, and watchdog state via atomic rename so monitors never observe torn files.
+4. **Mutual-Supervision Sibling Guardian (`lexinit --guardian`):** Watches PID 1 `lexinit` itself and writes `guardian.alert` on supervisor loss — verified end-to-end by `test_lexdesk_lexinit.py`.
 
-1. A primary service on Core 1 sets the `ENCLAVE_F_SHADOW_PAIR` flag via `SYS_LEXELL_SET_ENCLAVE (452)`.
-2. Every completion posted to the primary's ring is **deterministically teed** (`OP_SHADOW_CQE`) across a lock-free SPSC ring to a hot standby replica on Core 0 waiting in `SYS_LEXELL_SHADOW_RECV (455)`.
-3. If the primary suffers a fatal Ring-3 fault (`#PF`, `#GP`, `#UD`) or a Ring-0 FRR soft-trap, Core 1 immediately pushes `OP_SHADOW_PROMOTE` before tearing down the primary.
-4. The standby on Core 0 promotes to primary with the exact last committed sequence number — verified live on KVM (**Gate 19A**) with **`failover_ms=0`**.
+*(For multi-server failover across physical power loss, pair single-host `lexinit` supervision with LexPlex `FenceOnLeaseExpiry` for `2–4 ms` cross-node hot-standby promotion.)*
 
 ---
 
@@ -70,7 +66,7 @@ Even when the OS survives a task crash, a mission-critical stateful service stil
 
 Every time a LexKernel core enters `scheduleNext`, two architectural guarantees hold:
 1. **Its single 16 KiB kernel stack is 100% empty.** No function frames from old kernel code exist anywhere on the core.
-2. **100% of kernel state lives in `CoreLocal` with zero raw function pointers** (verified automatically by `verify_abi.py`) and an explicit `schemaVersion: u32`.
+2. **100% of kernel state lives in `CoreLocal` (`45,472 B <= 64 KiB`, `CORE_SCHEMA_V3`) + boot-carved slabs with zero raw function pointers** (verified automatically by `verify_abi.py`) and an explicit `schemaVersion: u32`. Live kernel version, hot-swap counter, and schema are readable via `/proc/lexkernel` (`kernel_ver`, `hotswaps`, `schema`).
 
 That makes live kernel upgrades remarkably simple and deterministic:
 1. Map the newly compiled `kernel_v2.elf` into higher-half memory (`0xffffffff82000000`), visible immediately across every process's shared upper-half PML4.
@@ -82,4 +78,4 @@ Verified live on KVM (**Gate 19B**): a running process observed `uname().release
 
 ---
 
-*Next: [Zero-Lock Performance: Shared-Nothing Cores, WLM Enclaves, Channel Programs & Page Grants →](ZERO_LOCK_PERFORMANCE.md)*
+*Next: [Zero-Lock Performance: 255-Core NUMA Islands, EEVDF WLM & `LexRing` I/O →](ZERO_LOCK_PERFORMANCE.md)*

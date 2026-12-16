@@ -31,10 +31,7 @@ QUIET_ENOSYS = {239, 425}
 NATIVE_DESCRIPTIONS = {
     "SYS_LEXELL_SETUP_RINGS": "Attach per-task LexRing SQ/CQ rings and the 2 MiB DMA arena.",
     "SYS_LEXELL_PARK": "Sleep until a LexRing completion, network frame, or block request arrives.",
-    "SYS_LEXELL_SET_ENCLAVE": "Set the task's WLM QoS enclave, deadline, and shadow-pair flags.",
-    "SYS_LEXELL_RECV_GRANT": "Receive a page grant into the task's address space.",
-    "SYS_LEXELL_RELEASE_GRANT": "Release received grant pages.",
-    "SYS_LEXELL_SHADOW_RECV": "Receive shadow-pair checkpoint events from a primary task.",
+    "SYS_LEXELL_SET_ENCLAVE": "Set the task's WLM QoS enclave, deadline, and trace flags.",
     "SYS_LEXELL_KEXEC_CORE": "Live hot-swap the current core to a signed same-schema kernel.",
     "SYS_LEXELL_KICK": "Submit/poll or wait on a LexRing chain.",
     "SYS_LEXELL_TEST_SOFT_TRAP": "Kernel self-test soft-trap fault-injection helper.",
@@ -53,10 +50,7 @@ NATIVE_DESCRIPTIONS = {
     "SYS_LEXELL_SET_VIP_TABLE": "Install a LexWire virtual-IP routing table.",
     "SYS_LEXELL_SET_SERVICE_CTX": "Configure per-task service/tenant context, identity, and memory limits.",
     "SYS_LEXELL_NETDEV_ATTACH": "Attach a Ring-3 NIC driver to the Ring-0 L2 frame bridge.",
-    "SYS_LEXELL_BLK3_ATTACH": "Attach a generic Ring-3 block backend to the Ring-3 block frontend.",
-    "SYS_LEXELL_BLK3_KICK": "Kick/poll the generic Ring-3 block frontend.",
     "SYS_LEXELL_TTY_INJECT": "Inject a byte into the TTY (used by Ring-3 HID drivers).",
-    "SYS_LEXELL_INPUT_PUSH": "Push a batch of 16-byte input events into /dev/input0 (Ring-3 HID drivers).",
 }
 
 # Additional guidance for unsupported Linux calls. The default behavior for an
@@ -96,8 +90,8 @@ LINUX_ALTERNATIVES = {
     "init_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
     "finit_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
     "delete_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
-    "process_vm_readv": "Share memory through `mmap`/`PTE_SHARED` or page grants (`SYS_LEXELL_RECV_GRANT` 453).",
-    "process_vm_writev": "Share memory through `mmap`/`PTE_SHARED` or page grants (`SYS_LEXELL_RECV_GRANT` 453).",
+    "process_vm_readv": "Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319).",
+    "process_vm_writev": "Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319).",
     "futex_waitv": "Use `futex` (202), which is supported.",
     "futex_wake": "Use `futex` (202), which is supported.",
     "futex_wait": "Use `futex` (202), which is supported.",
@@ -107,9 +101,8 @@ LINUX_ALTERNATIVES = {
     "pidfd_send_signal": "No pidfd ABI; use PIDs with `kill`/`tgkill` (62/234) and `wait4` (61).",
     "pidfd_open": "No pidfd ABI; use PIDs with `wait4` (61) and signals.",
     "pidfd_getfd": "No pidfd file-descriptor transfer ABI.",
-    "memfd_secret": "`memfd_create` (319) is supported; secretmem is not.",
-    "seccomp": "No seccomp filter ABI; use irreversible capability drops (`SYS_LEXELL_DROP_CAPS` 468) and LexPlex/LexCAS isolation.",
-    "bpf": "No eBPF subsystem is implemented.",
+    "memfd_secret": "`memfd_create` (319) is supported (including `MFD_ALLOW_SEALING` and `F_ADD_SEALS`/`F_GET_SEALS`); secretmem is not.",
+    "bpf": "No eBPF subsystem is implemented (`seccomp` 317 classic BPF filters are supported).",
     "perf_event_open": "No perf-event ABI is implemented.",
     "userfaultfd": "No userfaultfd ABI is implemented.",
     "landlock_create_ruleset": "No Landlock ABI; isolation uses LexPlex/LexCAS teams and per-task capabilities.",
@@ -131,6 +124,13 @@ LINUX_ALTERNATIVES = {
 
 SUPPORTED_NOTES = {
     "arch_prctl": "Handled by the Linux ABI dispatcher (`ARCH_SET_FS`; other sub-ops return `-EINVAL`).",
+    "seccomp": "Handled by the Linux ABI dispatcher (`SECCOMP_SET_MODE_STRICT`, stacked cBPF `SECCOMP_SET_MODE_FILTER`, `SECCOMP_GET_ACTION_AVAIL`, plus `prctl(PR_SET_SECCOMP/PR_GET_SECCOMP)`).",
+    "memfd_create": "Handled by the Linux ABI dispatcher (`MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `fcntl(F_ADD_SEALS/F_GET_SEALS)` with `F_SEAL_SEAL|SHRINK|GROW|WRITE|FUTURE_WRITE`).",
+    "sendmsg": "Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET` binary framing, plus `SOL_SOCKET`/`SCM_RIGHTS` FD passing).",
+    "recvmsg": "Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_CTRUNC`, `SOL_SOCKET`/`SCM_RIGHTS`, `MSG_CMSG_CLOEXEC`).",
+    "sendfile": "Handled by the Linux ABI dispatcher (4 KiB scratch transfers for VFS file→file, file→`/dev/null`, and file→TCP/UNIX stream socket).",
+    "setpriority": "Handled by the Linux ABI dispatcher; maps Linux nice values (`-20..19`) directly to WLM `EnclaveTag` QoS (`<0` → `QOS_LATENCY_SLA`, `0..9` → `QOS_INTERACTIVE`, `>=10` → `QOS_BATCH_BG`).",
+    "ioprio_set": "Handled by the Linux ABI dispatcher; maps `IOPRIO_CLASS_RT`/`BE`/`IDLE` directly to WLM `EnclaveTag` QoS (`RT` → `QOS_LATENCY_SLA`, `BE 6..7`/`IDLE` → `QOS_BATCH_BG`).",
 }
 
 
@@ -264,7 +264,7 @@ def render() -> str:
         "- **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, "
         "overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked "
         "*Not supported (number collision)*: calling one invokes the Lexell-native "
-        "handler, not `-ENOSYS`. (Linux `458` and `464` have no Lexell handler and do "
+        "handler, not `-ENOSYS`. (Linux `453`, `454`, `455`, `458`, and `464` have no Lexell handler and do "
         "return `-ENOSYS`.)",
         "- Linux 32-bit `ia32` emulation is not implemented; this map covers the "
         "x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter "

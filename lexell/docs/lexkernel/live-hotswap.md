@@ -19,7 +19,7 @@ LexKernel eliminates sleeping kernel stacks completely, allowing the **entire ru
 Every time any CPU core in LexKernel reaches the top of `scheduleNext`:
 
 1. **Its single 16 KiB kernel stack is 100% empty.** Because LexKernel has **zero background kernel threads** and non-blocking state-machine completions, zero call frames from the old kernel binary exist anywhere on the core.
-2. **100% of persistent kernel state lives in `CoreLocal` (`45,720` bytes, `CORE_SCHEMA_V2`) + boot-carved slabs — with zero raw function pointers.** Automated ABI checks (`verify_abi.py`, `310` `_Static_assert`s) guarantee that no stale code addresses are cached inside `CoreLocal`, `Tcb`, `TcpSocket`, or `VfsNode` tables.
+2. **100% of persistent kernel state lives in `CoreLocal` (`45,472` bytes `<= 64 KiB`, `CORE_SCHEMA_V3`) + boot-carved slabs (`CorePeerTable = 21,032 B`, `Tcb = 2,048 B`, `EevdfEnt = 32 B`, `LexFsShmHdr = 640 B`) — with zero raw function pointers.** Automated ABI checks (`verify_abi.py`) guarantee that no stale code addresses are cached inside `CoreLocal`, `Tcb`, `TcpSocket`, or `VfsNode` tables. Live kernel version, hot-swap count, and ABI schema are exposed directly via `/proc/lexkernel` (`kernel_ver`, `hotswaps`, `schema`).
 
 ---
 
@@ -45,7 +45,7 @@ Compiled with `lxlc --kernel --emit-obj -O` (which statically rejects call-graph
 
 ## 4. Trade-Offs & Boundaries
 
-- **Same-schema vs. cross-schema changes:** Any security patch, protocol optimization, or syscall addition that preserves `CoreLocal`'s `CORE_SCHEMA_V2` struct layout hot-swaps live in `~1 ms`. Architectural upgrades that rearrange `CoreLocal` fields increment `schemaVersion`; `SYS_LEXELL_KEXEC_CORE` cleanly refuses incompatible schemas (`-EINVAL`) so operators roll nodes sequentially via [LexPlex](../lexplex/fleet-upgrades-and-ops.md) instead.
+- **Same-schema vs. cross-schema changes:** Any security patch, protocol optimization, or syscall addition that preserves `CoreLocal`'s `CORE_SCHEMA_V3` struct layout hot-swaps live in `~1 ms` (incrementing `hotswaps` and updating `kernel_ver` in `/proc/lexkernel`). Architectural upgrades that rearrange `CoreLocal` fields increment `schemaVersion`; `SYS_LEXELL_KEXEC_CORE` cleanly refuses incompatible schemas (`-EINVAL`) so operators roll nodes sequentially via [LexPlex](../lexplex/fleet-upgrades-and-ops.md) instead.
 
 ---
 
@@ -60,4 +60,4 @@ Compiled with `lxlc --kernel --emit-obj -O` (which statically rejects call-graph
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 ```
 
-*Next: [Task-Only Fault Isolation (`FRR` / `FFDC`) & Tandem-Style Shadow Pairs →](fault-isolation.md)*
+*Next: [Task-Only Fault Isolation (`FRR` / `FFDC`) & Ring-3 `lexinit` Supervision →](fault-isolation.md)*

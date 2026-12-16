@@ -16,10 +16,8 @@ import "./syscall"
 import "./iommu"
 import "./vfio"
 import "./acpi"
-import "./blk3"
-import "./input"
-import "./fb"
-import "./lpar"
+import "./virt_mod"
+import "./desktop_mod"
 
 const TIMER_VECTOR: byte  = 0x20
 const APIC_1MS_COUNT: u32 = 62_500
@@ -38,7 +36,7 @@ fn loadBootElf(
         return Err("invalid ELF header or PT_INTERP")
     }
     if ilen == 0 {
-        return elf.loadStaticElfSeeded(mut &core.pool, pm, kernelCr3, modBytes, argv0, seed)
+        return elf.loadStaticElfSeeded(mut &core.pool, pm, kernelCr3, modBytes, argv0, seed, core.vdsoVvarPhys, core.vdsoCodePhys)
     }
 
     var normInterp: [64]byte = [0; 64]
@@ -70,7 +68,7 @@ fn loadBootElf(
     if core.vfs.nodes()[iIdx].isInitrd {
         let interpBytes = arch.bootModuleSlice(core.vfs.nodes()[iIdx].dataAddr, u64(core.vfs.nodes()[iIdx].size))
         match elf.loadDynamicElfArgvEnvpSeeded(
-            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0, seed
+            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0, seed, core.vdsoVvarPhys, core.vdsoCodePhys
         ) {
             Ok(l)  { return Ok(l) }
             Err(_) { return Err("dynamic ELF load failed") }
@@ -78,7 +76,7 @@ fn loadBootElf(
     } else {
         let interpBytes = pm.sliceMut[byte](core.vfs.nodes()[iIdx].dataAddr, int(core.vfs.nodes()[iIdx].size))
         match elf.loadDynamicElfArgvEnvpSeeded(
-            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0, seed
+            mut &core.pool, pm, kernelCr3, modBytes, interpBytes, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0, seed, core.vdsoVvarPhys, core.vdsoCodePhys
         ) {
             Ok(l)  { return Ok(l) }
             Err(_) { return Err("dynamic ELF load failed") }
@@ -88,9 +86,7 @@ fn loadBootElf(
 
 fn bootWriteStr(core: mut &tcb.CoreLocal, s: &str) {
     core.serial.writeStr(s)
-    if core.fb.ready {
-        core.fb.writeStr(s)
-    }
+    desktop_mod.fbWriteStr(core, s)
 }
 
 fn bootWriteU64(core: mut &tcb.CoreLocal, v: u64) {
@@ -111,7 +107,7 @@ fn bootWriteU64(core: mut &tcb.CoreLocal, v: u64) {
         }
         var i = n - 1
         while i >= 0 {
-            core.fb.writeByte(tmp[i])
+            desktop_mod.fbWriteByte(core, tmp[i])
             i -= 1
         }
     }
@@ -134,20 +130,23 @@ fn bootWriteHex64(core: mut &tcb.CoreLocal, v: u64) {
     }
     for i in start..16 {
         core.serial.writeByte(tmp[i])
-        if core.fb.ready { core.fb.writeByte(tmp[i]) }
+        desktop_mod.fbWriteByte(core, tmp[i])
     }
 }
 
 fn initPowerAndTsc(core: mut &tcb.CoreLocal, info: &tcb.BootInfo, pmTimerPort: u16) {
-    if core.apicIds[0] == 0 && info.apicIds[0] != 0 {
-        for c in 0..4 {
-            core.apicIds[c] = info.apicIds[c]
+    if core.hasPeers() {
+        let mp = arch.virtSliceMut[tcb.CorePeerTable](core.peerTableVa, 1)
+        if mp[0].apicIds[0] == 0 && info.apicIds[0] != 0 {
+            for c in 0..4 {
+                mp[0].apicIds[c] = info.apicIds[c]
+            }
+        } else if mp[0].apicIds[0] == 0 && info.bspApicId != 0 {
+            mp[0].apicIds[0] = u32(info.bspApicId)
+            mp[0].apicIds[1] = u32(info.ap1ApicId)
+            mp[0].apicIds[2] = u32(info.ap2ApicId)
+            mp[0].apicIds[3] = u32(info.ap3ApicId)
         }
-    } else if core.apicIds[0] == 0 && info.bspApicId != 0 {
-        core.apicIds[0] = u32(info.bspApicId)
-        core.apicIds[1] = u32(info.ap1ApicId)
-        core.apicIds[2] = u32(info.ap2ApicId)
-        core.apicIds[3] = u32(info.ap3ApicId)
     }
     core.hvKind = info.hvKind
     core.kvmFeatures = info.kvmFeatures
@@ -227,27 +226,7 @@ fn initPowerAndTsc(core: mut &tcb.CoreLocal, info: &tcb.BootInfo, pmTimerPort: u
         core.nextQuantumTsc = 0
     }
     core.ticklessEnabled = 1
-    core.svmCapable      = info.svmCapable
-    core.vmxCapable      = if (info.cpuid1Ecx & (u32(1) << 5)) != 0 { 1 } else { 0 }
-    core.catCapable      = info.catCapable
-    core.catCosCount     = info.catCosCount
-    core.lexVmHsavePhys   = 0
-    core.lexVmTablePhys   = 0
-    core.lexVmExits     = 0
-    core.lexVmActiveCount = 0
-    core.lexVmPendingExit = 0
-    core.lexVmCurCos      = 0
-    if core.catCapable != 0 && core.catCosCount >= 3 && info.catCbmLen >= 2 {
-        let cbmBits = if info.catCbmLen > 32 { 32 } else { int(info.catCbmLen) }
-        let fullMask: u64 = if cbmBits == 32 { 0xffff_ffff } else { (u64(1) << cbmBits) - 1 }
-        let half = cbmBits / 2
-        let lowerMask: u64 = (u64(1) << half) - 1
-        let upperMask: u64 = fullMask & (~lowerMask)
-        arch.wrmsr(arch.MSR_IA32_L3_MASK_0, fullMask)
-        arch.wrmsr(arch.MSR_IA32_L3_MASK_1, upperMask)
-        arch.wrmsr(arch.MSR_IA32_L3_MASK_2, lowerMask)
-        arch.wrmsr(arch.MSR_IA32_PQR_ASSOC, 0)
-    }
+    virt_mod.initCore(core, info)
     let _ = core.syncTicksFromTsc()
 }
 
@@ -259,33 +238,89 @@ fn initPeerMeshAndCaps(
     nCpus: int
 ) {
     let me = int(core.coreId)
-    for j in 0..tcb.MAX_CORES {
-        if j != me && j < nCpus && info.dynRingBase != 0 {
-            let txPtr = info.dynRingBase + ring.ringOffsetBytes(me, j, nCpus)
-            let rxPtr = info.dynRingBase + ring.ringOffsetBytes(j, me, nCpus)
-            core.peerTxPtrs[j] = txPtr
-            core.peerRxPtrs[j] = rxPtr
-            let txR = arch.virtSliceMut[ring.SpscRing](txPtr, 1)
-            txR[0].consumerApicId = 0x8000_0000 | core.apicIds[j]
-            let rxR = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
-            rxR[0].consumerApicId = 0x8000_0000 | core.apicIds[me]
-        } else {
-            core.peerTxPtrs[j] = 0
-            core.peerRxPtrs[j] = 0
+    core.dynPeerBase = info.dynPeerBase
+    core.peerStride  = if info.peerStride == 0 { u32(tcb.PEER_TABLE_STRIDE) } else { info.peerStride }
+    core.ringStride  = if info.ringStride == 0 { u32(16512) } else { info.ringStride }
+    let rStride: u64 = u64(core.ringStride)
+    let rMask: u32   = if info.ringSlots > 0 { info.ringSlots - 1 } else { u32(255) }
+    core.inboundPendingReady = byte(0)
+    if core.hasPeers() {
+        let mp = arch.virtSliceMut[tcb.CorePeerTable](core.peerTableVa, 1)
+        for j in 0..256 {
+            mp[0].inboundPending[j] = byte(0)
         }
-    }
-    if me == 0 && nCpus > 1 {
-        if core.peerTxPtrs[1] == 0 { core.peerTxPtrs[1] = arch.addrOf[ring.SpscRing](txLegacy) }
-        if core.peerRxPtrs[1] == 0 { core.peerRxPtrs[1] = arch.addrOf[ring.SpscRing](rxLegacy) }
-    } else if me == 1 {
-        if core.peerTxPtrs[0] == 0 { core.peerTxPtrs[0] = arch.addrOf[ring.SpscRing](txLegacy) }
-        if core.peerRxPtrs[0] == 0 { core.peerRxPtrs[0] = arch.addrOf[ring.SpscRing](rxLegacy) }
+        let pendBase = arch.addrOf[byte](&mp[0].inboundPending[0])
+        let pendOff  = pendBase - core.peerTableVa
+        for j in 0..tcb.MAX_CORES {
+            if j != me && j < nCpus && info.dynRingBase != 0 {
+                let txPtr = info.dynRingBase + ring.ringOffsetBytesWithStride(me, j, nCpus, rStride)
+                let rxPtr = info.dynRingBase + ring.ringOffsetBytesWithStride(j, me, nCpus, rStride)
+                mp[0].peerTxPtrs[j] = txPtr
+                mp[0].peerRxPtrs[j] = rxPtr
+                let txR = arch.virtSliceMut[ring.SpscRing](txPtr, 1)
+                txR[0].ringMask = rMask
+                txR[0].consumerApicId = 0x8000_0000 | mp[0].apicIds[j]
+                if core.dynPeerBase != 0 {
+                    txR[0].pendingBytePtr = core.dynPeerBase + u64(j) * u64(core.peerStride) + pendOff + u64(me)
+                }
+                let rxR = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
+                rxR[0].ringMask = rMask
+                rxR[0].consumerApicId = 0x8000_0000 | mp[0].apicIds[me]
+                rxR[0].pendingBytePtr = pendBase + u64(j)
+                mp[0].inboundPending[j] = byte(1)
+            } else {
+                mp[0].peerTxPtrs[j] = 0
+                mp[0].peerRxPtrs[j] = 0
+            }
+        }
+        if me == 0 && nCpus > 1 {
+            if mp[0].peerTxPtrs[1] == 0 {
+                mp[0].peerTxPtrs[1] = arch.addrOf[ring.SpscRing](txLegacy)
+                txLegacy.ringMask = rMask
+                if core.dynPeerBase != 0 {
+                    txLegacy.pendingBytePtr = core.dynPeerBase + u64(1) * u64(core.peerStride) + pendOff + u64(0)
+                }
+            }
+            if mp[0].peerRxPtrs[1] == 0 {
+                mp[0].peerRxPtrs[1] = arch.addrOf[ring.SpscRing](rxLegacy)
+                rxLegacy.ringMask = rMask
+                rxLegacy.pendingBytePtr = pendBase + u64(1)
+                mp[0].inboundPending[1] = byte(1)
+            }
+        } else if me == 1 {
+            if mp[0].peerTxPtrs[0] == 0 {
+                mp[0].peerTxPtrs[0] = arch.addrOf[ring.SpscRing](txLegacy)
+                txLegacy.ringMask = rMask
+                if core.dynPeerBase != 0 {
+                    txLegacy.pendingBytePtr = core.dynPeerBase + pendOff + u64(1)
+                }
+            }
+            if mp[0].peerRxPtrs[0] == 0 {
+                mp[0].peerRxPtrs[0] = arch.addrOf[ring.SpscRing](rxLegacy)
+                rxLegacy.ringMask = rMask
+                rxLegacy.pendingBytePtr = pendBase
+                mp[0].inboundPending[0] = byte(1)
+            }
+        }
+        arch.mfence()
+        core.inboundPendingReady = byte(1)
     }
     core.activeTcbIdx       = 0xffff
     core.tcbCap             = u16(tcb.BOOT_TCBS)
     core.tcbHighWater       = 0
     core.tcbDirPhys         = 0
     core.schedQueuesPhys    = 0
+    core.eevdfVclock        = 0
+    core.eevdfTotalWeight   = 0
+    core.eevdfPicks         = 0
+    core.eevdfPreempts      = 0
+    core.eevdfDirPhys       = 0
+    core.eevdfReadyCount    = 0
+    core.eevdfReadyCap      = u32(tcb.BOOT_TCBS)
+    core.eevdfContinueSlotPlus1 = 0
+    core.eevdfPreemptCandPlus1  = 0
+    core.eevdfDonations         = 0
+    for ph in 0..16 { core.pipePeerHints[ph] = 0 }
     core.extraSvcDirPhys    = 0
     core.reusePortTablePhys = 0
     core.reusePortCount     = 0
@@ -311,6 +346,10 @@ fn initPeerMeshAndCaps(
     core.epollWatchNextBump = 0
     core.epollCap           = 0
     core.epollNumChunks     = 0
+    core.sockEpollExtraCount = 0
+    core.sockEpollExtraPad   = 0
+    core.sockEpollExtraPhys  = 0
+    core.nextExecCore        = 0
     for p in 0..16 {
         core.pipeEpollNode[p] = i32(-1)
         core.pipeEpollCore[p] = byte(0)
@@ -319,6 +358,138 @@ fn initPeerMeshAndCaps(
         core.efdEpollNode[e] = i32(-1)
         core.efdEpollCore[e] = byte(0)
     }
+}
+
+fn considerNumaInterval(
+    sr: &acpi.SratInfo,
+    uBaseRaw: u64,
+    uEndRaw: u64,
+    bestBase: mut &[u64],
+    bestLen: mut &[u64]
+) {
+    let uBase = (uBaseRaw + 4095) & pmm.PAGE_MASK
+    let uEnd  = uEndRaw & pmm.PAGE_MASK
+    if uEnd <= uBase { return }
+    let nMem = if int(sr.numaMemCount) > acpi.MAX_NUMA_MEM_RANGES { acpi.MAX_NUMA_MEM_RANGES } else { int(sr.numaMemCount) }
+    for m in 0..nMem {
+        let nd = int(sr.numaMemNode[m])
+        if nd < 0 || nd >= 16 { continue }
+        let mBase = sr.numaMemBase[m]
+        let mEnd  = mBase + sr.numaMemLen[m]
+        let iBase = if uBase > mBase { uBase } else { mBase }
+        let iEnd  = if uEnd < mEnd { uEnd } else { mEnd }
+        let aBase = (iBase + 4095) & pmm.PAGE_MASK
+        let aEnd  = iEnd & pmm.PAGE_MASK
+        if aEnd > aBase {
+            let span = aEnd - aBase
+            if span > bestLen[nd] {
+                bestBase[nd] = aBase
+                bestLen[nd]  = span
+            }
+        }
+    }
+}
+
+fn initNumaTopologyAndPools(
+    core: mut &tcb.CoreLocal,
+    info: &tcb.BootInfo,
+    nCpus: int
+): bool {
+    if !core.hasPeers() {
+        core.numaNodeCount = u16(1)
+        core.numaNode = u16(0)
+        core.l3Group = u16(0)
+        return false
+    }
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](core.peerTableVa, 1)
+    let nNodes = if mp[0].srat.numaNodeCount == 0 { u16(1) } else { mp[0].srat.numaNodeCount }
+    core.numaNodeCount = nNodes
+    for c in 0..tcb.MAX_CORES {
+        if c < nCpus {
+            let nd = mp[0].srat.numaNodeForApic(mp[0].apicIds[c])
+            mp[0].coreNumaNode[c] = nd
+            mp[0].coreL3Group[c] = if info.l3Shift < 32 {
+                u16(mp[0].apicIds[c] >> int(info.l3Shift))
+            } else {
+                nd
+            }
+        } else {
+            mp[0].coreNumaNode[c] = 0
+            mp[0].coreL3Group[c] = 0
+        }
+        mp[0].corePoolStart[c] = 0
+        mp[0].corePoolEnd[c]   = 0
+    }
+    core.numaNode = mp[0].coreNumaNode[0]
+    core.l3Group  = mp[0].coreL3Group[0]
+
+    var numaAssigned = false
+    if nNodes > 1 && info.memmapRespVaddr != 0 && mp[0].srat.numaMemCount > 0 {
+        var bestBase: [16]u64 = [0; 16]
+        var bestLen: [16]u64  = [0; 16]
+        let resp = arch.virtSlice[u64](info.memmapRespVaddr, 3)
+        let eCount = if resp[1] > 256 { 256 } else { int(resp[1]) }
+        let ePtrsVa = resp[2]
+        if eCount > 0 && ePtrsVa != 0 {
+            let ePtrs = arch.virtSlice[u64](ePtrsVa, eCount)
+            let carvedStart = info.carvedPhysBase
+            let carvedEnd   = info.usablePhysBase
+            for i in 0..eCount {
+                if ePtrs[i] == 0 { continue }
+                let ent = arch.virtSlice[u64](ePtrs[i], 3)
+                if ent[2] != 0 { continue } // LIMINE_MEMMAP_USABLE == 0
+                let eBase = ent[0]
+                let eEnd  = eBase + ent[1]
+                if eEnd <= eBase { continue }
+                if carvedEnd > carvedStart && eBase < carvedEnd && eEnd > carvedStart {
+                    if eBase < carvedStart {
+                        considerNumaInterval(&mp[0].srat, eBase, carvedStart, mut &bestBase, mut &bestLen)
+                    }
+                    if eEnd > carvedEnd {
+                        considerNumaInterval(&mp[0].srat, carvedEnd, eEnd, mut &bestBase, mut &bestLen)
+                    }
+                } else {
+                    considerNumaInterval(&mp[0].srat, eBase, eEnd, mut &bestBase, mut &bestLen)
+                }
+            }
+        }
+        let maxNodes = if int(nNodes) > 16 { 16 } else { int(nNodes) }
+        for nd in 0..maxNodes {
+            var nodeCores = 0
+            for c in 0..nCpus {
+                if int(mp[0].coreNumaNode[c]) == nd { nodeCores += 1 }
+            }
+            if nodeCores == 0 || bestLen[nd] < u64(nodeCores) * 2 * 1024 * 1024 { continue }
+            let sliceLen = (bestLen[nd] / u64(nodeCores)) & pmm.PAGE_MASK
+            var idxInNode = 0
+            for c in 0..nCpus {
+                if int(mp[0].coreNumaNode[c]) != nd { continue }
+                let st = bestBase[nd] + u64(idxInNode) * sliceLen
+                let en = if idxInNode + 1 == nodeCores { bestBase[nd] + bestLen[nd] } else { st + sliceLen }
+                mp[0].corePoolStart[c] = st
+                mp[0].corePoolEnd[c]   = en
+                idxInNode += 1
+            }
+        }
+        var allOk = true
+        for c in 0..nCpus {
+            if mp[0].corePoolEnd[c] <= mp[0].corePoolStart[c] + 65536 {
+                allOk = false
+                break
+            }
+        }
+        numaAssigned = allOk
+    }
+    if !numaAssigned {
+        for c in 0..nCpus {
+            var st: u64 = 0
+            var en: u64 = 0
+            computeCorePhysRange(info.usablePhysBase, info.usablePhysLen, c, nCpus, mut &st, mut &en)
+            mp[0].corePoolStart[c] = st
+            mp[0].corePoolEnd[c]   = en
+        }
+    }
+    return numaAssigned
 }
 
 // Core 0 (BSP): Initializes COM1 + optional FB, splits physical RAM across N cores, sets up VirtIO/NVMe/Net,
@@ -346,7 +517,8 @@ fn initBspCore(
     let nCpus = if info.cpuCount == 0 { 1 } else if info.cpuCount > u32(tcb.MAX_CORES) { tcb.MAX_CORES } else { int(info.cpuCount) }
     core.cpuCount     = byte(nCpus)
     core.nextThreadCore = 0
-    core.sharedCr3Mask = 0
+    core.sharedCr3Mask = tcb.CoreMask.empty()
+    core.hotswapAckedMask = tcb.CoreMask.empty()
     core.hhdmBase     = info.hhdmBase
     core.kernelCr3    = info.kernelCr3
     core.dynArenaBase = info.dynArenaBase
@@ -362,14 +534,6 @@ fn initBspCore(
     if core.hasPge != 0 && info.kernelCr3 != 0 {
         vm.markKernelMappingsGlobal(pm, info.kernelCr3)
     }
-    if nCpus >= 2 && info.dynArenaBase != 0 {
-        let ap1 = arch.virtSliceMut[tcb.CoreLocal](info.dynArenaBase + 262144, 1)
-        for _w in 0..50_000_000 {
-            if arch.loadAcquireU64(&ap1[0].lastTsc) != 0 { break }
-            arch.spinHint()
-        }
-    }
-    arch.storeReleaseU64(mut &core.bootTsc, arch.rdtsc())
     core.mod0Vaddr    = info.mod0Vaddr
     core.mod0Size     = info.mod0Size
     core.mod1Vaddr    = info.mod1Vaddr
@@ -384,42 +548,7 @@ fn initBspCore(
     core.rxRingPtr    = arch.addrOf[ring.SpscRing](rxFromCore1)
     initPeerMeshAndCaps(core, info, txToCore1, rxFromCore1, nCpus)
     core.serial       = uart.Uart16550.initCom1()
-    core.fb.initRaw(info.fbAddr, info.fbWidth, info.fbHeight, info.fbPitch, info.fbBpp)
-    core.fbCount = 0
-    core.lpar = lpar.empty()
-    for hi in 0..fb.MAX_FB_HEADS {
-        core.fbHeads[hi] = fb.emptyHead()
-    }
-    if core.fb.ready {
-        core.fbHeads[0] = fb.FbHead{
-            addr: info.fbAddr, width: info.fbWidth, height: info.fbHeight,
-            pitch: info.fbPitch, bpp: info.fbBpp,
-            redShift: 16, greenShift: 8, blueShift: 0,
-            ready: true, consoleOwned: false, pad0: 0, origSize: info.fbPitch * info.fbHeight
-        }
-        core.fbCount = 1
-    }
-    let infoHeads = if info.fbCount > u32(fb.MAX_FB_HEADS) { u32(fb.MAX_FB_HEADS) } else { info.fbCount }
-    var hcount: u32 = 0
-    for hi in 0..int(infoHeads) {
-        let hinfo = &info.fbHeads[hi]
-        if hinfo.physBase != 0 && hinfo.width >= 8 && hinfo.height >= 10 &&
-           hinfo.pitch >= hinfo.width * 3 && (hinfo.bpp == 32 || hinfo.bpp == 24) {
-            var hh = fb.FbHead{
-                addr: hinfo.physBase, width: hinfo.width, height: hinfo.height,
-                pitch: hinfo.pitch, bpp: hinfo.bpp,
-                redShift: hinfo.redShift, greenShift: hinfo.greenShift, blueShift: hinfo.blueShift,
-                ready: false, consoleOwned: false, pad0: 0, origSize: hinfo.pitch * hinfo.height
-            }
-            hh.ready = hh.good()
-            if hh.ready {
-                core.fbHeads[hi] = hh
-                hcount = u32(hi + 1)
-            }
-        }
-    }
-    if hcount > 0 { core.fbCount = hcount }
-    core.fbHeads[0].consoleOwned = false
+    desktop_mod.initHeads(core, info)
     core.vfs.hhdmBase = info.hhdmBase
     core.vfs.nodesPhys = core.vfsNodesPhys
     core.vfs.init()
@@ -440,31 +569,62 @@ fn initBspCore(
         bootWriteStr(core, ")\n")
     }
 
-    // Partition usable physical RAM across `nCpus` cores via shared `computeCorePhysRange`.
-    // Carve Core 0's permanent 32 KiB path scratch + 8 KiB MountTable before FramePool.init
-    // so boot live_pages stays unchanged (0 permanent PMM debt).
-    var startPhys: u64 = 0
-    var endPhys: u64   = 0
-    computeCorePhysRange(info.usablePhysBase, info.usablePhysLen, 0, nCpus, mut &startPhys, mut &endPhys)
-    let spPhys       = startPhys
-    let mtPhys       = startPhys + 32768
-    let ioapicPtPhys = startPhys + 40960
-    core.pool        = pmm.FramePool.init(startPhys + 45056, endPhys)
-    core.pool.enableCow(pm)
-    if info.fbSimCount != 0 && core.fbCount < 2 {
-        match core.pool.allocOrderZeroed(pm, 9) {
-            Some(p) {
-                var sim = fb.FbHead{
-                    addr: info.hhdmBase + p, width: 640, height: 400, pitch: 640 * 4,
-                    bpp: 32, redShift: 16, greenShift: 8, blueShift: 0,
-                    ready: true, consoleOwned: false, pad0: 0, origSize: u32(2 * 1024 * 1024)
-                }
-                core.fbHeads[1] = sim
-                core.fbCount = 2
-                bootWriteStr(core, "[core 0] fbsim: simulated /dev/fb1 640x400x32\n")
-            }
-            None {}
+    // Carve Core 0's permanent 36 KiB path scratch + 8 KiB MountTable + 4 KiB IOAPIC PT before FramePool.init.
+    // Run HHDM root prep + ACPI/SRAT discovery BEFORE slicing NUMA-local pools and releasing APs via bootTsc.
+    let spPhys       = info.usablePhysBase
+    let mtPhys       = spPhys + 36864
+    let ioapicPtPhys = spPhys + 45056
+    core.pool        = pmm.FramePool.init(spPhys + 49152, info.usablePhysBase + info.usablePhysLen)
+    vm.ensureKernelHhdmRoots(mut &core.pool, pm, info.kernelCr3, info.hhdmBase)
+    let bspPeersVa = core.peerTableVa
+    if bspPeersVa != 0 {
+        let bp = arch.virtSliceMut[tcb.CorePeerTable](bspPeersVa, 1)
+        core.acpi.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.rsdpPhys, mut &bp[0].srat)
+    }
+    let numaPoolsActive = initNumaTopologyAndPools(core, info, nCpus)
+    if bspPeersVa != 0 {
+        let bp = arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)
+        let c0Start = bp[0].corePoolStart[0]
+        let c0End   = bp[0].corePoolEnd[0]
+        if c0Start == info.usablePhysBase && c0End > core.pool.bumpNext + 65536 {
+            core.pool.bumpEnd = c0End
+        } else if c0End > c0Start + 65536 {
+            core.pool = pmm.FramePool.init(c0Start, c0End)
         }
+    }
+    core.pool.enableCow(pm)
+    if nCpus >= 2 && info.dynArenaBase != 0 {
+        let ap1 = arch.virtSliceMut[tcb.CoreLocal](info.dynArenaBase + 262144, 1)
+        for _w in 0..50_000_000 {
+            if arch.loadAcquireU64(&ap1[0].lastTsc) != 0 { break }
+            arch.spinHint()
+        }
+    }
+    arch.storeReleaseU64(mut &core.bootTsc, arch.rdtsc())
+    if (numaPoolsActive || core.numaNodeCount > 1) && bspPeersVa != 0 {
+        let bp = arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)
+        bootWriteStr(core, "[core 0] numa: nodes=")
+        bootWriteU64(core, u64(core.numaNodeCount))
+        bootWriteStr(core, " local_pools=")
+        bootWriteU64(core, if numaPoolsActive { 1 } else { 0 })
+        bootWriteStr(core, " l3_shift=")
+        bootWriteU64(core, u64(info.l3Shift))
+        let printCpus = if nCpus > 16 { 16 } else { nCpus }
+        for c in 0..printCpus {
+            bootWriteStr(core, " c")
+            bootWriteU64(core, u64(c))
+            bootWriteStr(core, "=n")
+            bootWriteU64(core, u64(bp[0].coreNumaNode[c]))
+            bootWriteStr(core, "[")
+            bootWriteHex64(core, bp[0].corePoolStart[c])
+            bootWriteStr(core, "..")
+            bootWriteHex64(core, bp[0].corePoolEnd[c])
+            bootWriteStr(core, ")")
+        }
+        bootWriteStr(core, "\n")
+    }
+    if desktop_mod.initSimHead(core, pm, info) {
+        bootWriteStr(core, "[core 0] fbsim: simulated /dev/fb1 640x400x32\n")
     }
     for hi in 0..int(core.fbCount) {
         if core.fbHeads[hi].ready {
@@ -483,24 +643,19 @@ fn initBspCore(
             bootWriteStr(core, "\n")
         }
     }
-    vm.ensureKernelHhdmRoots(mut &core.pool, pm, info.kernelCr3, info.hhdmBase)
-    let spW = pm.sliceMut[u64](spPhys, 4096)
-    for w in 0..4096 { spW[w] = 0 }
+    let spW = pm.sliceMut[u64](spPhys, 4608)
+    for w in 0..4608 { spW[w] = 0 }
     let mtW = pm.sliceMut[u64](mtPhys, 1024)
     for w in 0..1024 { mtW[w] = 0 }
     core.pathScratchPhys = spPhys
     vfs.initMountTable(mtPhys, pm, info.mod3Vaddr != 0 && info.mod3Size > 0)
     arch.storeReleaseU64(mut &core.mountTablePhys, mtPhys)
 
-    core.acpi.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.rsdpPhys)
     core.acpi.enablePowerButton()
     core.vfio.initEmpty()
-    core.blk3 = blk3.CoreBlk3.empty()
-    core.vfio.bspApicId = core.apicIds[0]
+    core.vfio.bspApicId = if bspPeersVa != 0 { arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds[0] } else { u32(info.bspApicId) }
     core.vfio.cpuCount  = byte(nCpus)
-    for c in 0..tcb.MAX_CORES {
-        core.vfio.apicIds[c] = core.apicIds[c]
-    }
+    core.vfio.apicIdsPtr = bspPeersVa
     var pciBusMask: [32]byte = [0; 32]
     acpi.discoverActivePciBuses(mut &core.acpi, info.hhdmBase, mut &pciBusMask)
     let _iommuOk = core.iommu.initMultiWithAcpi(
@@ -597,17 +752,21 @@ fn initBspCore(
 
     arch.initSyscallMsrs()
     initPowerAndTsc(core, info, u16(core.acpi.pmTimerPort & 0xffff))
+    let apic0: u32 = if bspPeersVa != 0 { arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds[0] } else { u32(info.bspApicId) }
+    let apic1: u32 = if bspPeersVa != 0 { arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds[1] } else { u32(info.ap1ApicId) }
     if core.acpi.ioapicPhys != 0 {
         vm.seedKernelMmioPt(pm, info.kernelCr3, core.acpi.ioapicPhys, ioapicPtPhys)
         match vm.mapKernelMmioRange(mut &core.pool, pm, info.kernelCr3, core.acpi.ioapicPhys, 0x1000) {
             Ok(_) {
-                let routed = input.routeIrq(core.hhdmBase + core.acpi.ioapicPhys, core.apicIds[0])
-                let hasWheel = input.initPs2(mut &core.input)
-                bootWriteStr(core, "[core 0] input: /dev/input0 ps2 irq1+irq12 routed=")
-                bootWriteU64(core, if routed { 1 } else { 0 })
-                bootWriteStr(core, " wheel=")
-                bootWriteU64(core, if hasWheel { 1 } else { 0 })
-                bootWriteStr(core, "\n")
+                var routed = false
+                var hasWheel = false
+                if desktop_mod.initPs2(core, core.hhdmBase + core.acpi.ioapicPhys, apic0, mut &routed, mut &hasWheel) {
+                    bootWriteStr(core, "[core 0] ps2: /dev/ps2raw irq1+irq12 routed=")
+                    bootWriteU64(core, if routed { 1 } else { 0 })
+                    bootWriteStr(core, " wheel=")
+                    bootWriteU64(core, if hasWheel { 1 } else { 0 })
+                    bootWriteStr(core, "\n")
+                }
             }
             Err(_) {}
         }
@@ -616,6 +775,37 @@ fn initBspCore(
         let cmosSec = arch.readCmosUnixSec()
         if cmosSec != 0 {
             core.wallEpochOffsetNs = int(cmosSec * 1_000_000_000)
+        }
+    }
+    core.vdsoVvarPhys = 0
+    core.vdsoCodePhys = 0
+    if info.vdsoVvarVaddr != 0 && info.vdsoCodeVaddr != 0 {
+        match vm.lookupKernelPhysAny(pm, info.kernelCr3, info.vdsoVvarVaddr) {
+            Some(vp) { core.vdsoVvarPhys = vp }
+            None     {}
+        }
+        match vm.lookupKernelPhysAny(pm, info.kernelCr3, info.vdsoCodeVaddr) {
+            Some(cp) { core.vdsoCodePhys = cp }
+            None     {}
+        }
+        if core.vdsoVvarPhys != 0 && core.vdsoCodePhys != 0 {
+            if core.pvclockActive != 0 && core.pvclockVcpuVa != 0 {
+                elf.syncVdsoFromPvclock(
+                    pm, core.vdsoVvarPhys, core.pvclockVcpuVa, core.pvclockWallVa, core.pvclockBootNs,
+                    core.wallClockSet, core.wallEpochOffsetNs, core.wallSlewPpm, true
+                )
+            } else if core.tscPerMs != 0 {
+                let mult = (u64(1_000_000) << 32) / core.tscPerMs
+                var realSec: u64 = 0
+                var realNsec: u64 = 0
+                var rFlags: u64 = 1
+                if core.wallEpochOffsetNs >= 0 {
+                    realSec = u64(core.wallEpochOffsetNs) / 1_000_000_000
+                    realNsec = u64(core.wallEpochOffsetNs) % 1_000_000_000
+                    rFlags = 3
+                }
+                elf.writeVdsoVvar(pm, core.vdsoVvarPhys, core.bootTsc, mult, 0, 0, 0, realSec, realNsec, rFlags, 0)
+            }
         }
     }
     bootWriteStr(core, "[core 0] tickless ")
@@ -654,7 +844,7 @@ fn initBspCore(
     // Initialize multi-queue PCIe VirtIO-Blk (vq[0] -> Core 0, vq[1] -> Core 1)
     var q1Info = virtio_blk.QueueHandoffInfo{page0Phys: 0, page1Phys: 0, doorbellVaddr: 0, queueIndex: 1}
     match virtio_blk.initDualQueuesInPlace(
-        mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, core.apicIds[0], core.apicIds[1],
+        mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, apic0, apic1,
         mut &core.blkQueue, mut &q1Info
     ) {
         Ok(_) {
@@ -687,7 +877,7 @@ fn initBspCore(
         }
     }
 
-    if core.net.initOnBsp(mut &core.pool, pm, info.hhdmBase, info.kernelCr3, mut &core.acpi, core.apicIds[0], core.cpuCount, core.apicIds[1]) {
+    if core.net.initOnBsp(mut &core.pool, pm, info.hhdmBase, info.kernelCr3, mut &core.acpi, apic0, core.cpuCount, apic1) {
         core.net.isnSeed = uaccess.nextRand64(mut &core.rngState, arch.rdtsc())
         core.vfio.markRing0Claimed(core.net.dev.pciDev, 0)
         core.netMqPairs = core.net.dev.mqPairs
@@ -725,7 +915,7 @@ fn initBspCore(
     core.vfio.liveUsb = core.vfs.find("/etc/usb_root_id".bytes()) >= 0
     if core.vfio.liveUsb {
         bootWriteStr(core, "[core 0] USB boot: NVMe init and storage VFIO claims disabled\n")
-    } else if core.nvme.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, core.cpuCount, &core.apicIds) {
+    } else if bspPeersVa != 0 && core.nvme.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, core.cpuCount, &arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds) {
         core.vfio.markRing0ClaimedBdf(core.nvme.pciBus, core.nvme.pciDev, core.nvme.pciFunc)
         if core.nvme.queuesDirPhys != 0 {
             let dir = pm.sliceMut[u64](core.nvme.queuesDirPhys, 128)
@@ -893,6 +1083,8 @@ fn initAp1Core(
     core.bootTsc = arch.rdtsc()
     core.coreId    = myCoreId
     core.cpuCount  = byte(nCpus)
+    core.sharedCr3Mask = tcb.CoreMask.empty()
+    core.hotswapAckedMask = tcb.CoreMask.empty()
     core.hasSerial = false
     core.activeIdx = 0xff
     core.schemaVersion = tcb.CORE_SCHEMA_V3
@@ -934,7 +1126,6 @@ fn initAp1Core(
     initPeerMeshAndCaps(core, info, txToCore0, rxFromCore0, nCpus)
     core.iommu     = iommu.CoreIommu.empty()
     core.vfio.initEmpty()
-    core.blk3 = blk3.CoreBlk3.empty()
     core.vfs.hhdmBase = info.hhdmBase
     core.vfs.nodesPhys = core.vfsNodesPhys
     core.vfs.init()
@@ -947,18 +1138,53 @@ fn initAp1Core(
 
     var startPhys: u64 = 0
     var endPhys: u64   = 0
-    computeCorePhysRange(info.usablePhysBase, info.usablePhysLen, int(myCoreId), nCpus, mut &startPhys, mut &endPhys)
+    core.numaNodeCount = u16(1)
+    core.numaNode      = u16(0)
+    core.l3Group       = u16(0)
+    if info.dynArenaBase != 0 {
+        let bsp = arch.virtSlice[tcb.CoreLocal](info.dynArenaBase, 1)
+        core.numaNodeCount = bsp[0].numaNodeCount
+        if bsp[0].peerTableVa != 0 {
+            let bspPeers = arch.virtSlice[tcb.CorePeerTable](bsp[0].peerTableVa, 1)
+            core.numaNode = bspPeers[0].coreNumaNode[int(myCoreId)]
+            core.l3Group  = bspPeers[0].coreL3Group[int(myCoreId)]
+            if core.hasPeers() {
+                let myPeers = core.peers()
+                for c in 0..nCpus {
+                    myPeers[0].coreNumaNode[c] = bspPeers[0].coreNumaNode[c]
+                    myPeers[0].coreL3Group[c]  = bspPeers[0].coreL3Group[c]
+                }
+            }
+            startPhys = bspPeers[0].corePoolStart[int(myCoreId)]
+            endPhys   = bspPeers[0].corePoolEnd[int(myCoreId)]
+        }
+    }
+    if endPhys <= startPhys + 65536 {
+        computeCorePhysRange(info.usablePhysBase, info.usablePhysLen, int(myCoreId), nCpus, mut &startPhys, mut &endPhys)
+    }
     let spPhys = startPhys
-    core.pool  = pmm.FramePool.init(startPhys + 32768, endPhys)
+    core.pool  = pmm.FramePool.init(startPhys + 36864, endPhys)
     let pm     = arch.PhysMapper.new(info.hhdmBase)
     core.pool.enableCow(pm)
-    let spW = pm.sliceMut[u64](spPhys, 4096)
-    for w in 0..4096 { spW[w] = 0 }
+    let spW = pm.sliceMut[u64](spPhys, 4608)
+    for w in 0..4608 { spW[w] = 0 }
     core.pathScratchPhys = spPhys
     let _mtAp = core.getMountTablePhys()
 
     arch.initSyscallMsrs()
     initPowerAndTsc(core, info, 0)
+    core.vdsoVvarPhys = 0
+    core.vdsoCodePhys = 0
+    if info.vdsoVvarVaddr != 0 && info.vdsoCodeVaddr != 0 {
+        match vm.lookupKernelPhysAny(pm, info.kernelCr3, info.vdsoVvarVaddr) {
+            Some(vp) { core.vdsoVvarPhys = vp }
+            None     {}
+        }
+        match vm.lookupKernelPhysAny(pm, info.kernelCr3, info.vdsoCodeVaddr) {
+            Some(cp) { core.vdsoCodePhys = cp }
+            None     {}
+        }
+    }
 
     let _bootLog = txToCore0.tryPush(ring.KernelMsg.log(myCoreId, 0, "AP online on independent 16 KiB stack"))
 
@@ -984,7 +1210,7 @@ fn initAp1Core(
 
         let modBytes = arch.bootModuleSlice(info.mod1Vaddr, info.mod1Size)
         let workerSeed = uaccess.nextRand64(mut &core.rngState, arch.rdtsc())
-        match elf.loadStaticElfSeeded(mut &core.pool, pm, info.kernelCr3, modBytes, "lexell_ring_worker", workerSeed) {
+        match elf.loadStaticElfSeeded(mut &core.pool, pm, info.kernelCr3, modBytes, "lexell_ring_worker", workerSeed, core.vdsoVvarPhys, core.vdsoCodePhys) {
             Ok(loaded) {
                 sched.spawnLoadedElf(core, 0, loaded)
                 sched.setExecPath(core, 0, "lexell_ring_worker")

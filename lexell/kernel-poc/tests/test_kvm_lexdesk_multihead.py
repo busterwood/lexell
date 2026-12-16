@@ -93,6 +93,13 @@ def ppm_pixel(px: bytes, w: int, x: int, y: int) -> tuple[int, int, int]:
     return px[off], px[off + 1], px[off + 2]
 
 
+# 5-slot LexBar (Milestone C) places the accent "LEX" menu button at x=6..42/45,
+# followed by 20px workspace pills with 2px gaps starting at x=46..49 (pillY=3..25).
+# Sampling the top background band (y=6) at x=57/79/101 hits pure pill fill for
+# cellW in 8..10 without colliding with the menu trigger or centered digit glyphs.
+PILL1_X, PILL2_X, PILL3_X, PILL_Y = 57, 79, 101, 6
+
+
 def is_accent_rgb(px: tuple[int, int, int]) -> bool:
     # Matches Tokyo Night (0x7aa2f7 -> ~116,154,234) and Catppuccin (0x89b4fa -> ~128,168,233) active pill accent.
     return px[2] >= 200 and px[1] >= 140 and px[0] >= 100 and (px[2] - px[0]) >= 60
@@ -223,15 +230,15 @@ def phase_a_dual_gop(tmpdir: Path) -> None:
         shot0 = work / "fb0_screen.ppm"
         sw, sh, spx = base.capture_screen(mon, shot0)
         check((sw, sh) == (w0, h0), f"QEMU screen is {sw}x{sh}, expected fb0 {w0}x{h0}")
-        check(is_accent_rgb(ppm_pixel(spx, sw, 10, 12)),
-              f"fb0 active pill 1 not accent: {ppm_pixel(spx, sw, 10, 12)}")
-        check(not is_accent_rgb(ppm_pixel(spx, sw, 35, 12)),
+        check(is_accent_rgb(ppm_pixel(spx, sw, PILL1_X, PILL_Y)),
+              f"fb0 active pill 1 not accent: {ppm_pixel(spx, sw, PILL1_X, PILL_Y)}")
+        check(not is_accent_rgb(ppm_pixel(spx, sw, PILL2_X, PILL_Y)),
               "fb0 pill 2 unexpectedly active")
         raw1 = pmemsave_raw(mon, p1, pitch1 * h1, work / "fb1.raw")
-        check(not is_accent(pixel_bgrx(raw1, pitch1, 10, 12)),
+        check(not is_accent(pixel_bgrx(raw1, pitch1, PILL1_X, PILL_Y)),
               "fb1 pill 1 unexpectedly active")
-        check(is_accent(pixel_bgrx(raw1, pitch1, 35, 12)),
-              f"fb1 active pill 2 not accent: {pixel_bgrx(raw1, pitch1, 35, 12)}")
+        check(is_accent(pixel_bgrx(raw1, pitch1, PILL2_X, PILL_Y)),
+              f"fb1 active pill 2 not accent: {pixel_bgrx(raw1, pitch1, PILL2_X, PILL_Y)}")
         print("  fb0 renders Workspace 1 (pill 1 accent), fb1 renders Workspace 2 (pill 2 accent)")
 
         # Independent per-monitor tile trees: type unique marker on fb0 (ws1).
@@ -285,16 +292,16 @@ def phase_a_dual_gop(tmpdir: Path) -> None:
         time.sleep(0.5)
         # Workspaces swapped: fb0 shows ws2 (BETAW2), fb1 shows ws1 (resized to 640x400).
         raw1b, ocr1b = ocr_bgrx(mon, p1, w1, h1, pitch1, work, "fb1_after_move")
-        check(is_accent(pixel_bgrx(raw1b, pitch1, 10, 12)),
-              f"fb1 did not switch to active pill 1 after move: {pixel_bgrx(raw1b, pitch1, 10, 12)}")
-        check(not is_accent(pixel_bgrx(raw1b, pitch1, 35, 12)),
+        check(is_accent(pixel_bgrx(raw1b, pitch1, PILL1_X, PILL_Y)),
+              f"fb1 did not switch to active pill 1 after move: {pixel_bgrx(raw1b, pitch1, PILL1_X, PILL_Y)}")
+        check(not is_accent(pixel_bgrx(raw1b, pitch1, PILL2_X, PILL_Y)),
               "fb1 pill 2 still active after move")
         shot0_sw = work / "fb0_after_move.ppm"
         sw_s, sh_s, spx_s = base.capture_screen(mon, shot0_sw)
-        check(not is_accent_rgb(ppm_pixel(spx_s, sw_s, 10, 12)),
+        check(not is_accent_rgb(ppm_pixel(spx_s, sw_s, PILL1_X, PILL_Y)),
               "fb0 pill 1 still active after move")
-        check(is_accent_rgb(ppm_pixel(spx_s, sw_s, 35, 12)),
-              f"fb0 did not switch to active pill 2 after move: {ppm_pixel(spx_s, sw_s, 35, 12)}")
+        check(is_accent_rgb(ppm_pixel(spx_s, sw_s, PILL2_X, PILL_Y)),
+              f"fb0 did not switch to active pill 2 after move: {ppm_pixel(spx_s, sw_s, PILL2_X, PILL_Y)}")
         if base.OCR_AVAILABLE:
             ocr0_sw = base.ocr_ppm(shot0_sw, work, "fb0_after_move") or ""
             check("beta" in base.normalize_ocr(ocr0_sw) and "alpha" not in base.normalize_ocr(ocr0_sw),
@@ -322,9 +329,9 @@ def phase_a_dual_gop(tmpdir: Path) -> None:
         base.wait_serial(serial_path, "[lexdesk] remapped output=1 480x320 pitch=1920", 10.0, proc)
         time.sleep(0.5)
         raw1_fbm = pmemsave_raw(mon, p1, 480 * 320 * 4, work / "fb1_480x320.raw")
-        check(is_accent(pixel_bgrx(raw1_fbm, 480 * 4, 10, 12)),
-              f"fb1 pill 1 not accent after FBIOPUT_VSCREENINFO 480x320: {pixel_bgrx(raw1_fbm, 480 * 4, 10, 12)}")
-        check(not is_accent(pixel_bgrx(raw1_fbm, 480 * 4, 35, 12)),
+        check(is_accent(pixel_bgrx(raw1_fbm, 480 * 4, PILL1_X, PILL_Y)),
+              f"fb1 pill 1 not accent after FBIOPUT_VSCREENINFO 480x320: {pixel_bgrx(raw1_fbm, 480 * 4, PILL1_X, PILL_Y)}")
+        check(not is_accent(pixel_bgrx(raw1_fbm, 480 * 4, PILL2_X, PILL_Y)),
               "fb1 pill 2 unexpectedly active after FBIOPUT_VSCREENINFO 480x320")
         print("  FBIOPUT_VSCREENINFO live mode-change verified on /dev/fb1 (640x400 -> 480x320)")
 
@@ -381,10 +388,10 @@ def phase_b_mst_hot_attach(tmpdir: Path) -> None:
         raw1 = pmemsave_raw(mon, phys1, 640 * 400 * 4, work / "mst_head1.raw")
         nz = sum(1 for b in raw1 if b != 0)
         print(f"  hot-attached head1 phys=0x{phys1:x} nonzero_bytes={nz}")
-        check(not is_accent(pixel_bgrx(raw1, 640 * 4, 10, 12)),
+        check(not is_accent(pixel_bgrx(raw1, 640 * 4, PILL1_X, PILL_Y)),
               "hot-attached head 1 pill 1 unexpectedly active")
-        check(is_accent(pixel_bgrx(raw1, 640 * 4, 35, 12)),
-              f"hot-attached head 1 workspace 2 not rendered: {pixel_bgrx(raw1, 640 * 4, 35, 12)}")
+        check(is_accent(pixel_bgrx(raw1, 640 * 4, PILL2_X, PILL_Y)),
+              f"hot-attached head 1 workspace 2 not rendered: {pixel_bgrx(raw1, 640 * 4, PILL2_X, PILL_Y)}")
         print("  LexDesk hot-attached MST outputs 1/2 live and composited Workspace 2 into linear scanout")
 
         # Leak gate: modeset_helper samples live_pages three times across
@@ -444,10 +451,10 @@ def phase_b_mst_hot_attach(tmpdir: Path) -> None:
         base.type_text(mon, "echo DELTA8\n")
         time.sleep(0.6)
         raw1_mc, ocr1_mc = wait_bgrx_ocr(mon, phys1_mc, 800, 480, 800 * 4, work, "mst_head1_800x480", "delta", timeout=8.0)
-        check(not is_accent(pixel_bgrx(raw1_mc, 800 * 4, 10, 12)),
+        check(not is_accent(pixel_bgrx(raw1_mc, 800 * 4, PILL1_X, PILL_Y)),
               "mode-changed head 1 pill 1 unexpectedly active")
-        check(is_accent(pixel_bgrx(raw1_mc, 800 * 4, 35, 12)),
-              f"mode-changed head 1 pill 2 not accent: {pixel_bgrx(raw1_mc, 800 * 4, 35, 12)}")
+        check(is_accent(pixel_bgrx(raw1_mc, 800 * 4, PILL2_X, PILL_Y)),
+              f"mode-changed head 1 pill 2 not accent: {pixel_bgrx(raw1_mc, 800 * 4, PILL2_X, PILL_Y)}")
         # Verify the newly expanded right region (x=760 > old 640) is actively painted in LexBar.
         right_bar_px = pixel_bgrx(raw1_mc, 800 * 4, 760, 12)
         check(right_bar_px != (0, 0, 0), f"mode-changed head 1 right bar x=760 is blank: {right_bar_px}")
@@ -478,12 +485,12 @@ def phase_b_mst_hot_attach(tmpdir: Path) -> None:
         # Verify surviving head 2 kept its own workspace 3 (pill 3 active, NOT scrambled to ws 2!).
         time.sleep(0.4)
         raw2_post = pmemsave_raw(mon, phys2, 480 * 320 * 4, work / "mst_head2_post_detach.raw")
-        check(not is_accent(pixel_bgrx(raw2_post, 480 * 4, 10, 12)),
+        check(not is_accent(pixel_bgrx(raw2_post, 480 * 4, PILL1_X, PILL_Y)),
               "surviving head 2 pill 1 unexpectedly active after head 1 detach")
-        check(not is_accent(pixel_bgrx(raw2_post, 480 * 4, 35, 12)),
+        check(not is_accent(pixel_bgrx(raw2_post, 480 * 4, PILL2_X, PILL_Y)),
               "surviving head 2 scrambled to workspace 2 after head 1 detach")
-        check(is_accent(pixel_bgrx(raw2_post, 480 * 4, 60, 12)),
-              f"surviving head 2 lost workspace 3 (pill 3) after head 1 detach: {pixel_bgrx(raw2_post, 480 * 4, 60, 12)}")
+        check(is_accent(pixel_bgrx(raw2_post, 480 * 4, PILL3_X, PILL_Y)),
+              f"surviving head 2 lost workspace 3 (pill 3) after head 1 detach: {pixel_bgrx(raw2_post, 480 * 4, PILL3_X, PILL_Y)}")
         print(f"  live head detach verified: output=1 detached, surviving head 2 preserved workspace 3, "
               f"frames reclaimed ({mc_vals[-1]} -> {det_vals[-1]}), steady ({det_vals[-2]} -> {det_vals[-1]})")
 

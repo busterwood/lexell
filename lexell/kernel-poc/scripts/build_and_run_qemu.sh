@@ -2,25 +2,43 @@
 set -euo pipefail
 
 # Build & QEMU test harness for LexellKernel 2-Core PoC
-# Usage: build_and_run_qemu.sh [--link-only] [--emit-c|--emit-obj]
+# Usage: build_and_run_qemu.sh [--link-only] [--emit-c|--emit-obj] [--profile full|server]
 
 LINK_ONLY=0
 EMIT_C=0
-for arg in "$@"; do
-    case "$arg" in
+PROFILE="full"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         --link-only) LINK_ONLY=1 ;;
         --emit-c)    EMIT_C=1 ;;
         --emit-obj)  EMIT_C=0 ;;
+        --profile)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "Missing argument for --profile (expected full or server)" >&2
+                exit 2
+            fi
+            PROFILE="$1"
+            ;;
+        --profile=*)
+            PROFILE="${1#--profile=}"
+            ;;
         -h|--help)
-            echo "Usage: $0 [--link-only] [--emit-c|--emit-obj]"
+            echo "Usage: $0 [--link-only] [--emit-c|--emit-obj] [--profile full|server]"
             exit 0
             ;;
         *)
-            echo "Unknown option: $arg" >&2
+            echo "Unknown option: $1" >&2
             exit 2
             ;;
     esac
+    shift
 done
+
+if [ "${PROFILE}" != "full" ] && [ "${PROFILE}" != "server" ]; then
+    echo "Unknown profile: ${PROFILE} (expected full or server)" >&2
+    exit 2
+fi
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 KERNEL_POC=$(cd -- "$SCRIPT_DIR/.." && pwd)
@@ -67,12 +85,25 @@ echo "[3/6] Assembling x86_64 Limine bootstrap & single-stack trap stubs..."
 "${AS}" --64 boot/boot.S -o "${BUILD_DIR}/boot.o"
 "${AS}" --64 boot/trap.S -o "${BUILD_DIR}/trap.o"
 
+KERNEL_ENTRY="kernel/boot.lxl"
+if [ "${PROFILE}" = "server" ]; then
+    SRC_STAGE="${BUILD_DIR}/src_server"
+    rm -rf "${SRC_STAGE}"
+    mkdir -p "${SRC_STAGE}"
+    cp kernel/*.lxl "${SRC_STAGE}/"
+    rm -f "${SRC_STAGE}/lexvm.lxl" "${SRC_STAGE}/vm_ept.lxl" \
+          "${SRC_STAGE}/fb.lxl" "${SRC_STAGE}/lpar.lxl" "${SRC_STAGE}/ps2.lxl"
+    cp kernel/profiles/server/virt_mod.lxl "${SRC_STAGE}/virt_mod.lxl"
+    cp kernel/profiles/server/desktop_mod.lxl "${SRC_STAGE}/desktop_mod.lxl"
+    KERNEL_ENTRY="${SRC_STAGE}/boot.lxl"
+fi
+
 if [ "${EMIT_C}" -eq 0 ]; then
-    echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-obj -O, zero-GCC)..."
-    "${LEXELLC}" kernel/boot.lxl --kernel --emit-obj -O -L lib -o "${BUILD_DIR}/lexell_kernel.o"
+    echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-obj -O, profile=${PROFILE}, zero-GCC)..."
+    "${LEXELLC}" "${KERNEL_ENTRY}" --kernel --emit-obj -O -L lib -o "${BUILD_DIR}/lexell_kernel.o"
 else
-    echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-c GPR-only mode)..."
-    "${LEXELLC}" kernel/boot.lxl --kernel --emit-c -L lib > "${BUILD_DIR}/lexell_kernel.c"
+    echo "[4/6] Compiling Lexell kernel modules (--kernel --emit-c GPR-only mode, profile=${PROFILE})..."
+    "${LEXELLC}" "${KERNEL_ENTRY}" --kernel --emit-c -L lib > "${BUILD_DIR}/lexell_kernel.c"
     "${CC}" -m64 -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
         -fcf-protection=none -mno-red-zone -mgeneral-regs-only -mcmodel=kernel \
         -c "${BUILD_DIR}/lexell_kernel.c" -o "${BUILD_DIR}/lexell_kernel.o"
@@ -131,6 +162,15 @@ for req_sym in "${REQ_SYMS[@]}"; do
     fi
 done
 echo "VERIFIED: all ${#REQ_SYMS[@]} required symbols exported in kernel.elf"
+
+if [ "${PROFILE}" = "server" ]; then
+    ALL_SYMS=$("${NM}" -P --defined-only "${ISO_ROOT}/boot/kernel.elf")
+    if grep -E '^[^ ]*_(lexvm|vm_ept|fb|lpar|ps2)_[^ ]*[[:space:]]+[Tt][[:space:]]' <<<"${ALL_SYMS}"; then
+        echo "FAIL: server profile kernel.elf unexpectedly contains excluded virt/desktop symbols!" >&2
+        exit 1
+    fi
+    echo "VERIFIED: 0 lexvm/vm_ept/fb/lpar/ps2 functions in server profile kernel.elf"
+fi
 
 if [ "${LINK_ONLY}" -eq 1 ]; then
     echo "PASS: Full kernel --link-only verification complete (${ISO_ROOT}/boot/kernel.elf)"

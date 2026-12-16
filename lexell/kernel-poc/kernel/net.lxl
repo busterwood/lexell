@@ -144,7 +144,7 @@ pub fn (s: &TcpSocket) unixPeerGid(): u32 { return s.sndWriteSeq }
 pub fn (s: &TcpSocket) unixOwnUid(): u32  { return s.localIp }
 pub fn (s: &TcpSocket) unixOwnGid(): u32  { return s.remoteIp }
 pub fn (s: &TcpSocket) unixMode(): u32    { return s.synTick }
-pub fn (s: &TcpSocket) unixOwnPid(): u32  { return s.udpSrcIp }
+pub fn (s: &TcpSocket) unixOwnPid(): u32  { return s.txRetryTick }
 
 pub fn (s: mut &TcpSocket) setUnixPeerCred(pid: u32, uid: u32, gid: u32) {
     s.sndNxt      = pid
@@ -159,7 +159,7 @@ pub fn (s: mut &TcpSocket) setUnixOwner(uid: u32, gid: u32, mode: u32) {
 }
 
 pub fn (s: mut &TcpSocket) setUnixOwnPid(pid: u32) {
-    s.udpSrcIp = pid
+    s.txRetryTick = pid
 }
 
 pub type NetBridgeCtrl = extern value record {
@@ -701,7 +701,7 @@ fn (net: mut &CoreNet) allocSocketSlotGrow(pool: mut &pmm.FramePool, pm: arch.Ph
     return i
 }
 
-fn (net: mut &CoreNet) ensureRxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int): u64 {
+pub fn (net: mut &CoreNet) ensureRxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int): u64 {
     let cur = net.sockPtrRo(sockIdx)[0].rxBufPhys
     if cur != 0 { return cur }
     match pool.allocOrder(pm, 4) {
@@ -785,6 +785,7 @@ fn (net: mut &CoreNet) freeSocketSlot(
     if txP != 0 {
         pool.freeOrder(pm, txP, 4)
     }
+    if net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_UNIX && net.sockPtrRo(sockIdx)[0].zcPhys != 0 { pool.freeFrame(pm, net.sockPtrRo(sockIdx)[0].zcPhys) }
     if net.sockPtrRo(sockIdx)[0].state != SOCK_FREE && net.activeCount > 0 {
         net.activeCount -= 1
     }
@@ -963,7 +964,7 @@ pub fn (net: &CoreNet) hasRxOrEof(sockIdx: int): bool {
         return true
     }
     let s = net.sockPtrRo(sockIdx)[0]
-    if s.rxTail != s.rxHead {
+    if s.rxTail != s.rxHead || (s.sockKind == SOCK_KIND_UNIX && s.reusePort == 1 && s.udpMsgLen != 0) {
         return true
     }
     return s.peerFin || s.state == SOCK_CLOSE_WAIT || s.state == SOCK_CLOSED || s.state == SOCK_FREE
@@ -980,7 +981,7 @@ pub fn (net: &CoreNet) hasTxSpaceOrClosed(sockIdx: int): bool {
     }
     if s.sockKind == SOCK_KIND_UNIX || s.isLoopback {
         if s.peerCore != 0xff {
-            return true
+            return (s.sndWriteSeq -% s.sndUna) < u32(SOCK_BUF_SIZE)
         }
         if s.peerSock == SOCK_NONE || int(s.peerSock) >= sEnd {
             return true
@@ -989,7 +990,7 @@ pub fn (net: &CoreNet) hasTxSpaceOrClosed(sockIdx: int): bool {
         if p.state == SOCK_FREE || p.state == SOCK_CLOSED {
             return true
         }
-        return (p.rxTail -% p.rxHead) < u32(SOCK_BUF_SIZE)
+        return (p.rxTail -% p.rxHead) < u32(SOCK_BUF_SIZE) && (p.sockKind != SOCK_KIND_UNIX || p.reusePort == 0 || p.udpMsgLen < 64)
     }
     if s.sockKind == SOCK_KIND_TCP {
         return (s.sndWriteSeq -% s.sndUna) < u32(SOCK_BUF_SIZE)
@@ -1457,6 +1458,36 @@ pub fn (net: mut &CoreNet) tcpRead(
     return i32(take)
 }
 
+pub fn (net: &CoreNet) tcpPeek(
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    dst: mut &[byte],
+    skipOff: u32
+): i32 {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return -9 }
+    let ro0 = net.sockPtrRo(sockIdx)[0]
+    let head = ro0.rxHead
+    let tail = ro0.rxTail
+    let avail = tail -% head
+    if avail == 0 {
+        let st = ro0.state
+        if st == SOCK_CLOSED && net.isSockStale(pm, sockIdx) { return -104 }
+        if st == SOCK_UNBOUND || st == SOCK_BOUND || st == SOCK_LISTEN { return -107 }
+        if ro0.peerFin || st == SOCK_CLOSE_WAIT || st == SOCK_CLOSED || st == SOCK_FREE { return 0 }
+        return -11
+    }
+    if skipOff >= avail { return 0 }
+    let rem = int(avail - skipOff)
+    let req = len(dst)
+    let take = if req < rem { req } else { rem }
+    let ring = pm.sliceMut[byte](ro0.rxBufPhys, SOCK_BUF_SIZE)
+    let base = head +% skipOff
+    for i in 0..take {
+        dst[i] = ring[int(base +% u32(i)) & SOCK_BUF_MASK]
+    }
+    return i32(take)
+}
+
 fn (net: &CoreNet) isBcastIp(ip: u32): bool {
     return ip == 0xffff_ffff || (net.netmask != 0 && ip == (net.guestIp | ~net.netmask))
 }
@@ -1780,50 +1811,10 @@ fn (net: mut &CoreNet) udpSendToLoopback(
     return i32(copyLen)
 }
 
-pub fn (net: mut &CoreNet) udpSendTo(
-    pool: mut &pmm.FramePool,
-    pm: arch.PhysMapper,
-    sockIdx: int,
-    data: &[byte],
-    dstIp: u32,
-    dstPort: u16
+fn (net: mut &CoreNet) udpSendPacketExt(
+    pm: arch.PhysMapper, data: &[byte], dstMac: &[byte], srcPort: u16, dstIp: u32, dstPort: u16
 ): i32 {
-    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
-        return -9 // -EBADF
-    }
-    if dstIp == 0 || dstPort == 0 {
-        return -22 // -EINVAL
-    }
-    if net.sockPtrRo(sockIdx)[0].sockKind != SOCK_KIND_UDP {
-        return -95 // -EOPNOTSUPP
-    }
-    var srcPort = net.sockPtrRo(sockIdx)[0].localPort
-    if srcPort == 0 {
-        srcPort = net.assignEphemeralPort()
-        net.sockPtr(sockIdx)[0].localPort = srcPort
-    }
-    let plen = len(data)
-
-    // Loopback UDP
-    if dstIp == LOOPBACK_IP || dstIp == net.guestIp {
-        return net.udpSendToLoopback(pool, pm, data, srcPort, dstIp, dstPort)
-    }
-
-    // External UDP over virtio-net-pci
-    if !net.ready {
-        return -101 // -ENETUNREACH
-    }
-    let hop = net.nextHopIp(dstIp)
-    var dstMac: [6]byte = [0; 6]
-    if !net.lookupArp(hop, mut &dstMac) {
-        net.sendArpRequest(pm, hop)
-        for attempt in 0..2000 {
-            let _ = net.poll(pool, pm)
-            if net.lookupArp(hop, mut &dstMac) { break }
-            arch.spinHint()
-        }
-        if !net.lookupArp(hop, mut &dstMac) { return -11 }
-    }
+    let plen     = len(data)
     let totalUdp = 8 + plen
     let totalIp  = 20 + totalUdp
     let totalEth = 14 + totalIp
@@ -1882,6 +1873,52 @@ pub fn (net: mut &CoreNet) udpSendTo(
         return -5 // -EIO
     }
     return i32(plen)
+}
+
+pub fn (net: mut &CoreNet) udpSendTo(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    data: &[byte],
+    dstIp: u32,
+    dstPort: u16
+): i32 {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
+        return -9 // -EBADF
+    }
+    if dstIp == 0 || dstPort == 0 {
+        return -22 // -EINVAL
+    }
+    if net.sockPtrRo(sockIdx)[0].sockKind != SOCK_KIND_UDP {
+        return -95 // -EOPNOTSUPP
+    }
+    var srcPort = net.sockPtrRo(sockIdx)[0].localPort
+    if srcPort == 0 {
+        srcPort = net.assignEphemeralPort()
+        net.sockPtr(sockIdx)[0].localPort = srcPort
+    }
+
+    // Loopback UDP
+    if dstIp == LOOPBACK_IP || dstIp == net.guestIp {
+        return net.udpSendToLoopback(pool, pm, data, srcPort, dstIp, dstPort)
+    }
+
+    // External UDP over virtio-net-pci
+    if !net.ready {
+        return -101 // -ENETUNREACH
+    }
+    let hop = net.nextHopIp(dstIp)
+    var dstMac: [6]byte = [0; 6]
+    if !net.lookupArp(hop, mut &dstMac) {
+        net.sendArpRequest(pm, hop)
+        for attempt in 0..2000 {
+            let _ = net.poll(pool, pm)
+            if net.lookupArp(hop, mut &dstMac) { break }
+            arch.spinHint()
+        }
+        if !net.lookupArp(hop, mut &dstMac) { return -11 }
+    }
+    return net.udpSendPacketExt(pm, data, &dstMac, srcPort, dstIp, dstPort)
 }
 
 pub fn (net: mut &CoreNet) udpRecvFrom(

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import os
@@ -87,6 +88,7 @@ def run_qemu_iso(
     *,
     timeout: int = 60,
     smp: int = 2,
+    mem: str = "512M",
     cpu: str = "host",
     extra_args: tuple[str, ...] | list[str] = (),
 ) -> tuple[int, str]:
@@ -95,7 +97,7 @@ def run_qemu_iso(
         "-enable-kvm",
         "-cpu", cpu,
         "-smp", str(smp),
-        "-m", "512M",
+        "-m", mem,
         "-serial", "stdio",
         "-no-reboot",
         "-display", "none",
@@ -1596,7 +1598,7 @@ def test_gate16_outbound_net_and_ext2_subdirs(tmpdir: Path, kbuild: Path) -> Non
 
 
 def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 17] Running Phase B Milestones B1 (WLM Tiered Scheduler) & B2 (Chained SQ Channel Programs)...")
+    print("[Gate 17] Running Phase B Milestone B1 (WLM Tiered Scheduler + 8-Slot SSD Headroom)...")
 
     # --- 17A: WLM Tiered Scheduler + SYS_LEXELL_SET_ENCLAVE (452) ---
     g17a_dir = tmpdir / "gate17a_wlm"
@@ -1631,7 +1633,14 @@ def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
     if rc_a != 33:
         raise RuntimeError(f"Gate 17A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
 
-    for marker in ("WLM_SLA_PASS", "[core 0] process exited cleanly with status 0"):
+    for marker in (
+        "[phase15_wlm @ core 0] PASS: nice/ioprio -> WLM EnclaveTag + /proc/self/enclave + /proc/lexkernel verified",
+        "[phase15_wlm @ core 0] PASS: EEVDF weighted CPU share verified",
+        "[phase15_wlm @ core 0] PASS: IPC weight donation verified",
+        "[phase15_wlm @ core 0] PASS: sendfile(tcp_sock, vfs_file, off=123, 20357 B) verified",
+        "WLM_SLA_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
         if marker not in log_a:
             raise RuntimeError(f"Missing marker {marker!r} in Gate 17A log:\n{log_a}")
 
@@ -1652,159 +1661,6 @@ def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
     print(
         f"  PASS Gate 17A (WLM): QEMU exit=33, ticks={ticks_a}, syscalls={syscalls_a}, "
         f"preempts={preempts_a}, virtio_irqs={virqs_a}, live_pages={live_a} (== 22), elapsed={elapsed_a:.2f}s"
-    )
-
-    # --- 17B: Chained SQ Channel Programs (BLK_READ_4K -> VERIFY_CRC32C -> PIPE_WRITE) ---
-    g17b_dir = tmpdir / "gate17b_channel"
-    iso_root_b = g17b_dir / "iso_root"
-    boot_dir_b = iso_root_b / "boot"
-    boot_dir_b.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_b / "kernel.elf")
-
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "channel_sink.c"),
-        "-o", str(boot_dir_b / "channel_sink.elf"),
-    ])
-    run_checked([
-        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
-        str(KERNEL_POC / "userspace" / "channel_worker.c"),
-        "-o", str(boot_dir_b / "channel_worker.elf"),
-    ])
-
-    (boot_dir_b / "limine.conf").write_text(
-        "timeout: 0\n\n"
-        "/LexellKernel\n"
-        "    protocol: limine\n"
-        "    kernel_path: boot():/boot/kernel.elf\n"
-        "    module_path: boot():/boot/channel_sink.elf\n"
-        "    module_cmdline: channel_sink\n"
-        "    module_path: boot():/boot/channel_worker.elf\n"
-        "    module_cmdline: channel_worker\n"
-    )
-
-    disk_b = g17b_dir / "disk.raw"
-    blocks = bytearray(1024 * 1024)
-    for b in range(16):
-        base = b * 4096
-        for i in range(4096):
-            blocks[base + i] = (b * 37 + i * 13 + 7) & 0xff
-    disk_b.write_bytes(bytes(blocks))
-
-    iso_b = g17b_dir / "kernel.iso"
-    build_limine_iso(iso_root_b, iso_b)
-
-    t_start_b = time.monotonic()
-    rc_b, log_b = run_qemu_iso(iso_b, disk_b, timeout=60)
-    elapsed_b = time.monotonic() - t_start_b
-    if rc_b != 33:
-        raise RuntimeError(f"Gate 17B QEMU exited with status {rc_b} (expected 33)\n{log_b}")
-
-    for marker in (
-        "CHANNEL_CHAIN_PASS",
-        "corrupt_aborted=-74",
-        "io_syscalls=0",
-        "[core 0] process exited cleanly with status 0",
-    ):
-        if marker not in log_b:
-            raise RuntimeError(f"Missing marker {marker!r} in Gate 17B log:\n{log_b}")
-
-    tel_b = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
-        log_b,
-        re.MULTILINE,
-    )
-    if not tel_b:
-        raise RuntimeError(f"Missing telemetry line in Gate 17B log:\n{log_b}")
-    ticks_b, syscalls_b, preempts_b, virqs_b, live_b = (int(x) for x in tel_b.groups())
-    if live_b != 22:
-        raise RuntimeError(f"Gate 17B leaked physical frames! Expected live_pages == 22, got {live_b}\n{log_b}")
-
-    for line in log_b.splitlines():
-        if line.strip():
-            print(f"  {line}")
-    print(
-        f"  PASS Gate 17B (Channel): QEMU exit=33, ticks={ticks_b}, syscalls={syscalls_b}, "
-        f"preempts={preempts_b}, virtio_irqs={virqs_b}, live_pages={live_b} (== 22), elapsed={elapsed_b:.2f}s"
-    )
-
-
-def test_gate18_zero_copy_grant_ipc(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 18] Running Phase B Milestone B3 (Zero-Copy Arena Page Transfer IPC: SHARE_RO + MOVE)...")
-    g18_dir = tmpdir / "gate18_grant"
-    iso_root = g18_dir / "iso_root"
-    boot_dir = iso_root / "boot"
-    boot_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
-
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "grant_consumer.c"),
-        "-o", str(boot_dir / "grant_consumer.elf"),
-    ])
-    run_checked([
-        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
-        str(KERNEL_POC / "userspace" / "grant_producer.c"),
-        "-o", str(boot_dir / "grant_producer.elf"),
-    ])
-
-    (boot_dir / "limine.conf").write_text(
-        "timeout: 0\n\n"
-        "/LexellKernel\n"
-        "    protocol: limine\n"
-        "    kernel_path: boot():/boot/kernel.elf\n"
-        "    module_path: boot():/boot/grant_consumer.elf\n"
-        "    module_cmdline: grant_consumer\n"
-        "    module_path: boot():/boot/grant_producer.elf\n"
-        "    module_cmdline: grant_producer\n"
-    )
-
-    disk = g18_dir / "disk.raw"
-    blocks = bytearray(1024 * 1024)
-    for b in range(24):
-        base = b * 4096
-        for i in range(4096):
-            blocks[base + i] = (b * 37 + i * 13 + 7) & 0xff
-    disk.write_bytes(bytes(blocks))
-
-    iso_path = g18_dir / "kernel.iso"
-    build_limine_iso(iso_root, iso_path)
-
-    t_start = time.monotonic()
-    rc, log = run_qemu_iso(iso_path, disk, timeout=60)
-    elapsed_s = time.monotonic() - t_start
-    if rc != 33:
-        raise RuntimeError(f"Gate 18 QEMU exited with status {rc} (expected 33)\n{log}")
-
-    required_markers = (
-        "[grant_producer @ core 1] PASS: share_ro=65536 move=32768 io_syscalls=0 setup_syscalls=1",
-        "sig=11 vec=14",
-        "cr2=0x0000610000000000",
-        "[grant_consumer @ core 0] PASS: share_ro_sigsegv=1 move_rw=1 zero_copy=1",
-        "PHASE_B3_GATE18_PASS",
-        "[core 0] process exited cleanly with status 0",
-    )
-    for marker in required_markers:
-        if marker not in log:
-            raise RuntimeError(f"Missing marker {marker!r} in Gate 18 log:\n{log}")
-
-    tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
-        log,
-        re.MULTILINE,
-    )
-    if not tel_m:
-        raise RuntimeError(f"Missing telemetry line in Gate 18 log:\n{log}")
-    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages != 22:
-        raise RuntimeError(f"Gate 18 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
-
-    for line in log.splitlines():
-        if line.strip():
-            print(f"  {line}")
-    print(
-        f"  PASS Gate 18 (Grant IPC): QEMU exit=33, ticks={ticks}, syscalls={syscalls}, "
-        f"preempts={preempts}, virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
     )
 
 
@@ -1845,84 +1701,8 @@ def build_hotswap_kernel_v2(v2_dir: Path) -> Path:
     return v2_elf
 
 
-def test_gate19_shadow_pair_and_hotswap(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 19] Running Phase B Milestone B4 (Tandem Shadow Process Pairs + Live Per-Core Kernel Hot-Swap)...")
-
-    # --- 19A: Tandem Shadow Process Pair ---
-    g19a_dir = tmpdir / "gate19a_shadow"
-    iso_root_a = g19a_dir / "iso_root"
-    boot_dir_a = iso_root_a / "boot"
-    boot_dir_a.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_a / "kernel.elf")
-
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "shadow_standby.c"),
-        "-o", str(boot_dir_a / "shadow_standby.elf"),
-    ])
-    run_checked([
-        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
-        str(KERNEL_POC / "userspace" / "shadow_primary.c"),
-        "-o", str(boot_dir_a / "shadow_primary.elf"),
-    ])
-
-    (boot_dir_a / "limine.conf").write_text(
-        "timeout: 0\n\n"
-        "/LexellKernel\n"
-        "    protocol: limine\n"
-        "    kernel_path: boot():/boot/kernel.elf\n"
-        "    module_path: boot():/boot/shadow_standby.elf\n"
-        "    module_cmdline: shadow_standby\n"
-        "    module_path: boot():/boot/shadow_primary.elf\n"
-        "    module_cmdline: shadow_primary\n"
-    )
-
-    disk_a = g19a_dir / "disk.raw"
-    blocks = bytearray(1024 * 1024)
-    for b in range(16):
-        base = b * 4096
-        for i in range(4096):
-            blocks[base + i] = (b * 37 + i * 13 + 7) & 0xff
-    disk_a.write_bytes(bytes(blocks))
-
-    iso_a = g19a_dir / "kernel.iso"
-    build_limine_iso(iso_root_a, iso_a)
-
-    t_start_a = time.monotonic()
-    rc_a, log_a = run_qemu_iso(iso_a, disk_a, timeout=60)
-    elapsed_a = time.monotonic() - t_start_a
-    if rc_a != 33:
-        raise RuntimeError(f"Gate 19A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
-
-    for marker in (
-        "[shadow_primary @ core 1] 4 checkpoints teed (io_syscalls=0), triggering fault!",
-        "[core 1] user fault killed task",
-        "[shadow_standby @ core 0] PASS: mirrored=4 last_seq=4 trap=14",
-        "resumed_tx=4",
-        "SHADOW_PAIR_PASS",
-        "[core 0] process exited cleanly with status 0",
-    ):
-        if marker not in log_a:
-            raise RuntimeError(f"Missing marker {marker!r} in Gate 19A log:\n{log_a}")
-
-    tel_a = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
-        log_a,
-        re.MULTILINE,
-    )
-    if not tel_a:
-        raise RuntimeError(f"Missing telemetry line in Gate 19A log:\n{log_a}")
-    ticks_a, syscalls_a, preempts_a, virqs_a, live_a = (int(x) for x in tel_a.groups())
-    if live_a != 22:
-        raise RuntimeError(f"Gate 19A leaked physical frames! Expected live_pages == 22, got {live_a}\n{log_a}")
-
-    for line in log_a.splitlines():
-        if line.strip():
-            print(f"  {line}")
-    print(
-        f"  PASS Gate 19A (Shadow Pair): QEMU exit=33, ticks={ticks_a}, syscalls={syscalls_a}, "
-        f"preempts={preempts_a}, virtio_irqs={virqs_a}, live_pages={live_a} (== 22), elapsed={elapsed_a:.2f}s"
-    )
+def test_gate19_hotswap(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 19B] Running Phase B Milestone B4 (Live Per-Core Kernel Hot-Swap)...")
 
     # --- 19B: Live Per-Core Kernel Hot-Swap ---
     g19b_dir = tmpdir / "gate19b_hotswap"
@@ -2716,142 +2496,7 @@ def test_gate23_curl_and_self_hotswap(tmpdir: Path, kbuild: Path) -> None:
 
 
 def test_gate24_phase19(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 24] Running Phase 19 (Zero-Syscall NetRing Chain + WLM P99 Bench + Zero-Drop HTTP Hot-Swap)...")
-
-    # --- 24A: Live Chained Disk-to-Network Channel Server (LXL_OP_NET_RECV + BLK_READ_4K -> CRC32C -> NET_SEND) ---
-    g24a_dir = tmpdir / "gate24a_netring"
-    iso_root_a = g24a_dir / "iso_root"
-    boot_dir_a = iso_root_a / "boot"
-    boot_dir_a.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_a / "kernel.elf")
-
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "phase19_netring_server.c"),
-        "-o", str(boot_dir_a / "phase19_netring_server.elf"),
-    ])
-
-    (boot_dir_a / "limine.conf").write_text(
-        "timeout: 0\n\n"
-        "/LexellKernel\n"
-        "    protocol: limine\n"
-        "    kernel_path: boot():/boot/kernel.elf\n"
-        "    module_path: boot():/boot/phase19_netring_server.elf\n"
-        "    module_cmdline: phase19_netring_server\n"
-    )
-
-    disk_a = g24a_dir / "disk.raw"
-    blocks_a = bytearray(1024 * 1024)
-    blk0_expected = bytes(((0 * 37 + i * 13 + 7) & 0xff) for i in range(4096))
-    blocks_a[0:4096] = blk0_expected
-    disk_a.write_bytes(bytes(blocks_a))
-
-    iso_a = g24a_dir / "kernel.iso"
-    build_limine_iso(iso_root_a, iso_a)
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port_a = probe.getsockname()[1]
-
-    cmd_a = [
-        QEMU,
-        "-enable-kvm",
-        "-cpu", "host",
-        "-smp", "2",
-        "-m", "512M",
-        "-serial", "stdio",
-        "-no-reboot",
-        "-display", "none",
-        "-monitor", "none",
-        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        "-drive", f"file={disk_a},if=none,id=nvm,format=raw",
-        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
-        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port_a}-:8082",
-        "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
-        "-cdrom", str(iso_a),
-    ]
-
-    t_start_a = time.monotonic()
-    proc_a = subprocess.Popen(
-        cmd_a,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    log_lines_a: list[str] = []
-    listen_ev_a = threading.Event()
-
-    def reader_a() -> None:
-        assert proc_a.stdout is not None
-        for line in proc_a.stdout:
-            clean = line.replace("\r", "")
-            log_lines_a.append(clean)
-            if "[phase19_netring @ core 0] listening on 0.0.0.0:8082" in clean:
-                listen_ev_a.set()
-
-    thr_a = threading.Thread(target=reader_a, daemon=True)
-    thr_a.start()
-    rx_bytes = b""
-    try:
-        if not listen_ev_a.wait(timeout=30.0):
-            raise RuntimeError("Timed out waiting for Gate 24A server banner\n" + "".join(log_lines_a))
-
-        with socket.create_connection(("127.0.0.1", port_a), timeout=10.0) as s:
-            s.settimeout(10.0)
-            s.sendall(b"GET_BLOCK_0")
-            chunks: list[bytes] = []
-            while True:
-                data = s.recv(4096)
-                if not data:
-                    break
-                chunks.append(data)
-            rx_bytes = b"".join(chunks)
-
-        rc_a = proc_a.wait(timeout=30)
-        thr_a.join(timeout=5.0)
-    finally:
-        if proc_a.poll() is None:
-            proc_a.kill()
-            proc_a.wait(timeout=5)
-            thr_a.join(timeout=2.0)
-
-    elapsed_a = time.monotonic() - t_start_a
-    log_a = "".join(log_lines_a)
-    if rc_a != 33:
-        raise RuntimeError(f"Gate 24A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
-    if len(rx_bytes) != 4096 or rx_bytes != blk0_expected:
-        raise RuntimeError(
-            f"Gate 24A host received {len(rx_bytes)} bytes (expected 4096 exact blk0 bytes, "
-            f"0 corrupt bytes from aborted chain)\n{log_a}"
-        )
-    for marker in (
-        "[phase19_netring @ core 0] net_recv=11 corrupt_aborted=-74 chain_sent=4096 io_syscalls=0 setup_syscalls=1",
-        "PHASE19_NETRING_PASS",
-        "[core 0] process exited cleanly with status 0",
-    ):
-        if marker not in log_a:
-            raise RuntimeError(f"Missing marker {marker!r} in Gate 24A log:\n{log_a}")
-
-    tel_a = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
-        log_a,
-        re.MULTILINE,
-    )
-    if not tel_a:
-        raise RuntimeError(f"Missing telemetry line in Gate 24A log:\n{log_a}")
-    ticks_a, syscalls_a, preempts_a, virqs_a, live_a = (int(x) for x in tel_a.groups())
-    if live_a != 58:
-        raise RuntimeError(f"Gate 24A leaked physical frames! Expected live_pages == 58, got {live_a}\n{log_a}")
-    for line in log_a.splitlines():
-        if line.strip():
-            print(f"  {line}")
-    print(
-        f"  PASS Gate 24A (Zero-Syscall NetRing Chain): QEMU exit=33, host_rx=4096 B (exact), "
-        f"ticks={ticks_a}, syscalls={syscalls_a}, preempts={preempts_a}, virtio_irqs={virqs_a}, "
-        f"live_pages={live_a} (== 58), elapsed={elapsed_a:.2f}s"
-    )
+    print("[Gate 24] Running Phase 19 (WLM P99 Bench + Zero-Drop HTTP Hot-Swap)...")
 
     # --- 24B: Live WLM P99 Latency Benchmark Under 100% Batch Saturation ---
     g24b_dir = tmpdir / "gate24b_wlm_bench"
@@ -3419,7 +3064,7 @@ def test_gate27_driver_m2(tmpdir: Path, kbuild: Path) -> None:
 
 
 def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 28] Testing Driver M3 (Ring-3 IOMMU-fenced Intel 82574L e1000e over LexVFIO + zero-copy grants + kill/respawn)...")
+    print("[Gate 28] Testing Driver M3 (Ring-3 IOMMU-fenced Intel 82574L e1000e over LexVFIO + kill/respawn)...")
     g28_dir = tmpdir / "gate28_driver_m3"
     iso_root = g28_dir / "iso_root"
     boot_dir = iso_root / "boot"
@@ -3431,11 +3076,6 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
         str(KERNEL_POC / "userspace" / "driver_m3_e1000e.c"),
         "-o", str(boot_dir / "driver_m3_e1000e.elf"),
     ])
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "driver_m3_app.c"),
-        "-o", str(boot_dir / "driver_m3_app.elf"),
-    ])
 
     (boot_dir / "limine.conf").write_text(
         "timeout: 0\n\n"
@@ -3444,8 +3084,6 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
         "    kernel_path: boot():/boot/kernel.elf\n"
         "    module_path: boot():/boot/driver_m3_e1000e.elf\n"
         "    module_cmdline: driver_m3_e1000e\n"
-        "    module_path: boot():/boot/driver_m3_app.elf\n"
-        "    module_cmdline: driver_m3_app\n"
     )
 
     disk_img = g28_dir / "disk.raw"
@@ -3565,7 +3203,7 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
         "owner=free",
         "[driver_m3_e1000e] READY ",
         "[driver_m3_e1000e] RESPAWNED ",
-        "[driver_m3_app @ core 1] PASS: processed=6 zero-copy VFIO->App->Driver grants",
+        "[driver_m3_e1000e @ core 0] batch2 done:",
         "DRIVER_M3_GATE28_PASS",
         "[core 0] process exited cleanly with status 0",
     ):
@@ -3589,7 +3227,7 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
         if line.strip():
             print(f"  {line}")
     print(
-        f"  PASS Gate 28 (Driver M3 Ring-3 e1000e over LexVFIO): 6 live UDP echoes + zero-copy grants + "
+        f"  PASS Gate 28 (Driver M3 Ring-3 e1000e over LexVFIO): 6 live UDP echoes + "
         f"SIGKILL/FLR/respawn verified, live_pages={live_pages}, elapsed={elapsed:.2f}s"
     )
 
@@ -3693,98 +3331,6 @@ def test_gate29_driver_m4_xhci(tmpdir: Path, kbuild: Path) -> None:
     print(
         f"  PASS Gate 29 (Driver M4 Ring-3 xHCI + HID + BOT Mass Storage over LexVFIO): "
         f"host LBA 1 verified, live_pages={live_pages}, elapsed={elapsed:.2f}s"
-    )
-
-
-def test_gate30_grant_microbench(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 30] Running Dedicated Per-Grant Microsecond Microbenchmark (SHARE_RO 64 KiB x 100 + MOVE 32 KiB x 32)...")
-    g30_dir = tmpdir / "gate30_grant_microbench"
-    iso_root = g30_dir / "iso_root"
-    boot_dir = iso_root / "boot"
-    boot_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
-
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "bench_grant_consumer.c"),
-        "-o", str(boot_dir / "bench_grant_consumer.elf"),
-    ])
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "bench_grant_producer.c"),
-        "-o", str(boot_dir / "bench_grant_producer.elf"),
-    ])
-
-    (boot_dir / "limine.conf").write_text(
-        "timeout: 0\n\n"
-        "/LexellKernel\n"
-        "    protocol: limine\n"
-        "    kernel_path: boot():/boot/kernel.elf\n"
-        "    module_path: boot():/boot/bench_grant_consumer.elf\n"
-        "    module_cmdline: bench_grant_consumer\n"
-        "    module_path: boot():/boot/bench_grant_producer.elf\n"
-        "    module_cmdline: bench_grant_producer\n"
-    )
-
-    disk = g30_dir / "disk.raw"
-    disk.write_bytes(bytes(1024 * 1024))
-    iso_path = g30_dir / "kernel.iso"
-    build_limine_iso(iso_root, iso_path)
-
-    t_start = time.monotonic()
-    rc, log = run_qemu_iso(iso_path, disk, timeout=60)
-    elapsed_s = time.monotonic() - t_start
-    if rc != 33:
-        raise RuntimeError(f"Gate 30 QEMU exited with status {rc} (expected 33)\n{log}")
-
-    for marker in (
-        "[core 1] native worker exited cleanly",
-        "[core 0] process exited cleanly with status 0",
-    ):
-        if marker not in log:
-            raise RuntimeError(f"Missing marker {marker!r} in Gate 30 log:\n{log}")
-
-    bench_m = re.search(
-        r"^GRANT_BENCH_PASS\s+"
-        r"share_ro_64k_p50_us=(\d+)\s+share_ro_64k_p99_us=(\d+)\s+"
-        r"share_ro_64k_min_us=(\d+)\s+share_ro_64k_avg_ns=(\d+)\s+"
-        r"move_32k_p50_us=(\d+)\s+move_32k_p99_us=(\d+)\s+"
-        r"move_32k_min_us=(\d+)\s+move_32k_avg_ns=(\d+)\s+copies=(\d+)\b",
-        log,
-        re.MULTILINE,
-    )
-    if not bench_m:
-        raise RuntimeError(f"Gate 30 missing GRANT_BENCH_PASS line:\n{log}")
-    (
-        s_p50, s_p99, s_min, s_avg_ns,
-        m_p50, m_p99, m_min, m_avg_ns, copies,
-    ) = (int(x) for x in bench_m.groups())
-
-    if copies != 0:
-        raise RuntimeError(f"Gate 30 expected copies=0, got {copies}\n{log}")
-    if not (0 < s_p50 < 500) or not (0 < m_p50 < 500):
-        raise RuntimeError(
-            f"Gate 30 grant p50 out of bounds (<500us): share_ro={s_p50}us, move={m_p50}us\n{log}"
-        )
-
-    tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
-        log,
-        re.MULTILINE,
-    )
-    if not tel_m:
-        raise RuntimeError(f"Missing telemetry line in Gate 30 log:\n{log}")
-    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages != 22:
-        raise RuntimeError(f"Gate 30 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
-
-    for line in log.splitlines():
-        if line.strip():
-            print(f"  {line}")
-    print(
-        f"  PASS Gate 30 (Grant Microbench): share_ro_64k=({s_p50}/{s_p99}us, min={s_min}us, avg={s_avg_ns}ns), "
-        f"move_32k=({m_p50}/{m_p99}us, min={m_min}us, avg={m_avg_ns}ns), copies={copies}, "
-        f"live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
     )
 
 
@@ -5874,59 +5420,522 @@ def test_gate46_lexvm_nested_svm_lexlink(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate_numa_topology(tmpdir: Path, kbuild: Path) -> None:
+    """Live 2-node QEMU -numa KVM test: SRAT parsing, NUMA-local RAM pools, /proc/cores & locality-aware pthreads."""
+    print("[Gate NUMA] Running live 2-node NUMA KVM guest (-smp 4, 2x256M nodes)...")
+    musl_gcc = shutil.which("musl-gcc")
+    if not musl_gcc:
+        raise RuntimeError("musl-gcc not found for Gate NUMA")
+
+    work = tmpdir / "gate_numa"
+    work.mkdir(parents=True, exist_ok=True)
+    src = work / "numa_test.c"
+    src.write_text(
+        r'''#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static atomic_int g_counter = 0;
+
+static void *worker(void *arg) {
+    int id = *(int *)arg;
+    for (int i = 0; i < 2000; i++) {
+        atomic_fetch_add_explicit(&g_counter, 1, memory_order_relaxed);
+    }
+    return (void *)(long)(id + 100);
+}
+
+static int read_all(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    return (int)n;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    char lk[2048], cores[4096], acpi[1024];
+    if (read_all("/proc/lexkernel", lk, sizeof(lk)) <= 0) {
+        fprintf(stderr, "FAIL: read /proc/lexkernel\n");
+        return 1;
+    }
+    if (!strstr(lk, "cpus=4 ") || !strstr(lk, "numa_nodes=2")) {
+        fprintf(stderr, "FAIL: /proc/lexkernel missing cpus=4 / numa_nodes=2:\n%s\n", lk);
+        return 1;
+    }
+    if (read_all("/proc/acpi", acpi, sizeof(acpi)) <= 0 || !strstr(acpi, "numa_nodes=2")) {
+        fprintf(stderr, "FAIL: /proc/acpi missing numa_nodes=2:\n%s\n", acpi);
+        return 1;
+    }
+    if (read_all("/proc/cores", cores, sizeof(cores)) <= 0) {
+        fprintf(stderr, "FAIL: read /proc/cores\n");
+        return 1;
+    }
+    printf("=== /proc/cores ===\n%s", cores);
+
+    /* Parse all 4 core lines: cores 0-1 on numa=0, cores 2-3 on numa=1, all with total_pages > 0 */
+    int seen_mask = 0;
+    char *line = cores;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        int cid = -1, apic = -1, numa = -1, l3 = -1;
+        unsigned long long tot_pg = 0;
+        if (sscanf(line, "core=%d apic=%d numa=%d l3=%d", &cid, &apic, &numa, &l3) == 4) {
+            char *tp = strstr(line, "total_pages=");
+            if (tp) tot_pg = strtoull(tp + 12, NULL, 10);
+            if (cid < 0 || cid >= 4 || tot_pg == 0) {
+                fprintf(stderr, "FAIL: bad core line: %s\n", line);
+                return 1;
+            }
+            int exp_numa = (cid < 2) ? 0 : 1;
+            if (numa != exp_numa) {
+                fprintf(stderr, "FAIL: core=%d numa=%d expected=%d\n", cid, numa, exp_numa);
+                return 1;
+            }
+            seen_mask |= (1 << cid);
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    if (seen_mask != 0xf) {
+        fprintf(stderr, "FAIL: /proc/cores seen_mask=0x%x (expected 0xf)\n", seen_mask);
+        return 1;
+    }
+
+    pthread_t th[2];
+    int ids[2] = { 1, 2 };
+    for (int i = 0; i < 2; i++) {
+        if (pthread_create(&th[i], NULL, worker, &ids[i]) != 0) {
+            fprintf(stderr, "FAIL: pthread_create %d\n", i);
+            return 1;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        void *rv = NULL;
+        if (pthread_join(th[i], &rv) != 0 || (long)rv != (ids[i] + 100)) {
+            fprintf(stderr, "FAIL: pthread_join %d\n", i);
+            return 1;
+        }
+    }
+    int final_cnt = atomic_load(&g_counter);
+    if (final_cnt != 4000) {
+        fprintf(stderr, "FAIL: counter=%d expected=4000\n", final_cnt);
+        return 1;
+    }
+    printf("[numa_test @ 2-node] PASS: cpus=4 numa_nodes=2 cores=0..3 verified pthreads=2 counter=%d\n", final_cnt);
+    return 0;
+}
+'''
+    )
+    elf_path = work / "numa_test.elf"
+    run_checked([musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-pthread", str(src), "-o", str(elf_path)])
+
+    iso_root = work / "iso_root"
+    shutil.copytree(kbuild / "iso_root", iso_root)
+    shutil.copy2(elf_path, iso_root / "boot" / "hello_wc_musl.elf")
+    (iso_root / "boot" / "limine.conf").write_text(
+        "timeout: 0\nserial: yes\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hello_wc_musl.elf\n"
+    )
+    iso_path = work / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_path = work / "nvm.img"
+    disk_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        disk_path,
+        timeout=90,
+        smp=4,
+        extra_args=[
+            "-object", "memory-backend-ram,id=m0,size=256M",
+            "-object", "memory-backend-ram,id=m1,size=256M",
+            "-numa", "node,nodeid=0,cpus=0-1,memdev=m0",
+            "-numa", "node,nodeid=1,cpus=2-3,memdev=m1",
+        ],
+    )
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate NUMA QEMU exited with status {rc} (expected 33)\n{log}")
+    for marker in (
+        "[core 0] numa: nodes=2 local_pools=1",
+        "[numa_test @ 2-node] PASS: cpus=4 numa_nodes=2 cores=0..3 verified pthreads=2 counter=4000",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate NUMA log:\n{log}")
+
+    # Verify strictly disjoint NUMA-local pool ranges: cores 0-1 in [0..256M), cores 2-3 in [256M..512M)
+    numa_line_m = re.search(r"^\[core 0\] numa:.*$", log, re.MULTILINE)
+    if not numa_line_m:
+        raise RuntimeError(f"Missing [core 0] numa: summary line:\n{log}")
+    numa_line = numa_line_m.group(0)
+    ranges = re.findall(r"c(\d+)=n(\d+)\[0x([0-9a-f]+)\.\.0x([0-9a-f]+)\)", numa_line)
+    if len(ranges) != 4:
+        raise RuntimeError(f"Expected 4 core ranges in NUMA log line, got {ranges!r}:\n{numa_line}")
+    parsed = [(int(c), int(n), int(s, 16), int(e, 16)) for c, n, s, e in ranges]
+    for c, n, s, e in parsed:
+        if e <= s + 0x10000:
+            raise RuntimeError(f"Core {c} pool range too small: [{hex(s)}..{hex(e)})")
+        if c < 2:
+            if n != 0 or e > 0x1000_0000:
+                raise RuntimeError(f"Core {c} not in Node 0 [0..256M): n={n} [{hex(s)}..{hex(e)})")
+        else:
+            if n != 1 or s < 0x1000_0000 or e > 0x2000_0000:
+                raise RuntimeError(f"Core {c} not in Node 1 [256M..512M): n={n} [{hex(s)}..{hex(e)})")
+    # Pairwise disjointness check
+    for i in range(len(parsed)):
+        for j in range(i + 1, len(parsed)):
+            _, _, s1, e1 = parsed[i]
+            _, _, s2, e2 = parsed[j]
+            if s1 < e2 and s2 < e1:
+                raise RuntimeError(f"Overlapping NUMA pools: {parsed[i]} vs {parsed[j]}")
+
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate NUMA log:\n{log}")
+    live_pages = int(tel.group(5))
+    if live_pages != 22:
+        raise RuntimeError(f"Gate NUMA leaked frames: live_pages={live_pages} (expected 22)\n{log}")
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  PASS Gate NUMA (2-Node SRAT + Disjoint Local Pools + /proc/cores): live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
+
+
+def test_gate_smp72(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate SMP72] Running live 72-vCPU KVM guest (>64 cores, adaptive 64-slot SPSC rings, CoreMask[4]u64)...")
+    work = tmpdir / "gate_smp72"
+    work.mkdir(parents=True, exist_ok=True)
+    musl_gcc = MUSL_GCC
+
+    src = work / "smp72_test.c"
+    src.write_text(
+        r'''#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile int g_counter = 0;
+static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void *worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 500; i++) {
+        pthread_mutex_lock(&g_mtx);
+        g_counter++;
+        pthread_mutex_unlock(&g_mtx);
+    }
+    return NULL;
+}
+
+static int read_all(const char *path, char *buf, int cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int off = 0;
+    while (off < cap - 1) {
+        ssize_t n = read(fd, buf + off, (size_t)(cap - 1 - off));
+        if (n <= 0) break;
+        off += (int)n;
+    }
+    close(fd);
+    buf[off] = 0;
+    return off;
+}
+
+int main(void) {
+    static char lk[4096];
+    static char cores[16384];
+    int nlk = read_all("/proc/lexkernel", lk, sizeof(lk));
+    int nc = read_all("/proc/cores", cores, sizeof(cores));
+    if (nlk <= 0 || nc <= 0) {
+        fprintf(stderr, "FAIL: read /proc nlk=%d nc=%d\n", nlk, nc);
+        return 1;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) {
+        fprintf(stderr, "FAIL: sched_getaffinity\n");
+        return 2;
+    }
+    int aff = CPU_COUNT(&set);
+    int lines = 0;
+    for (int i = 0; i < nc; i++) {
+        if (cores[i] == '\n') lines++;
+    }
+    int has_cpus72 = strstr(lk, "cpus=72") != NULL;
+    int has_rs64   = strstr(lk, "ring_slots=64") != NULL;
+    int has_c0     = strstr(cores, "core=0 ") != NULL;
+    int has_c71    = strstr(cores, "core=71 ") != NULL;
+
+    pthread_t th[16];
+    for (int i = 0; i < 16; i++) {
+        if (pthread_create(&th[i], NULL, worker, NULL) != 0) {
+            fprintf(stderr, "FAIL: pthread_create %d\n", i);
+            return 3;
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        if (pthread_join(th[i], NULL) != 0) {
+            fprintf(stderr, "FAIL: pthread_join %d\n", i);
+            return 4;
+        }
+    }
+    printf("[smp72 @ 72-core] aff=%d lines=%d cpus72=%d rs64=%d c0=%d c71=%d counter=%d\n",
+           aff, lines, has_cpus72, has_rs64, has_c0, has_c71, g_counter);
+    if (aff != 72 || lines != 72 || !has_cpus72 || !has_rs64 || !has_c0 || !has_c71 || g_counter != 8000) {
+        fprintf(stderr, "FAIL: lk=%s\n", lk);
+        return 5;
+    }
+    printf("GATE_SMP72_PASS\n");
+    return 0;
+}
+'''
+    )
+    elf_path = work / "smp72_test.elf"
+    run_checked([musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-pthread", str(src), "-o", str(elf_path)])
+
+    iso_root = work / "iso_root"
+    shutil.copytree(kbuild / "iso_root", iso_root)
+    shutil.copy2(elf_path, iso_root / "boot" / "hello_wc_musl.elf")
+    (iso_root / "boot" / "limine.conf").write_text(
+        "timeout: 0\nserial: yes\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hello_wc_musl.elf\n"
+    )
+    iso_path = work / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_path = work / "nvm.img"
+    disk_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=120, smp=72, mem="1024M")
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate SMP72 QEMU exited with status {rc} (expected 33)\n{log}")
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 72 x 16 KiB stacks, 0 kworkers)",
+        "[core 1] AP online on independent 16 KiB stack",
+        "[core 71] AP online on independent 16 KiB stack",
+        "[smp72 @ 72-core] aff=72 lines=72 cpus72=1 rs64=1 c0=1 c71=1 counter=8000",
+        "GATE_SMP72_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate SMP72 log:\n{log}")
+    ap_online = sum(1 for l in log.splitlines() if "AP online on independent 16 KiB stack" in l)
+    if ap_online != 71:
+        raise RuntimeError(f"Expected 71 APs online, got {ap_online}\n{log}")
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\s+futex=(\d+)\s+tlb_shootdowns=(\d+)",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate SMP72 log:\n{log}")
+    live_pages, futex_cnt, tlb_cnt = int(tel.group(5)), int(tel.group(6)), int(tel.group(7))
+    if live_pages != 22 or futex_cnt <= 0 or tlb_cnt <= 0:
+        raise RuntimeError(f"Gate SMP72 invariant failure: live_pages={live_pages} (exp 22), futex={futex_cnt}, tlb={tlb_cnt}\n{log}")
+    print(f"  PASS Gate SMP72 (72-vCPU Live KVM): 72 cores online (71 APs), ring_slots=64, /proc/cores=72 lines, counter=8000, futex={futex_cnt}, tlb={tlb_cnt}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
+
+
+def test_gate_resmgr(tmpdir: Path, kbuild: Path) -> None:
+    """Live KVM Gate RESMGR: QNX-style Generic Ring-3 Resource Manager over 32-slot SHM channel."""
+    print("[Gate RESMGR] Running live 2-vCPU KVM Ring-3 Resource Manager test (/dev/lexres_test)...")
+    musl_gcc = shutil.which("musl-gcc")
+    if not musl_gcc:
+        raise RuntimeError("musl-gcc not found for Gate RESMGR")
+
+    work = tmpdir / "gate_resmgr"
+    work.mkdir(parents=True, exist_ok=True)
+    elf_path = work / "resmgr_test.elf"
+    run_checked([
+        musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        str(KERNEL_POC / "userspace" / "resmgr_test.c"),
+        "-o", str(elf_path),
+    ])
+
+    iso_root = work / "iso_root"
+    shutil.copytree(kbuild / "iso_root", iso_root)
+    shutil.copy2(elf_path, iso_root / "boot" / "hello_wc_musl.elf")
+    (iso_root / "boot" / "limine.conf").write_text(
+        "timeout: 0\nserial: yes\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hello_wc_musl.elf\n"
+    )
+    iso_path = work / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_path = work / "nvm.img"
+    disk_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=90, smp=2)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate RESMGR QEMU exited with status {rc} (expected 33)\n{log}")
+    for marker in (
+        "[resmgrd] mounted /dev/lexres_test",
+        "[resmgr_client] PASS open+fstat(S_IFCHR)+O_NONBLOCK(-EAGAIN)+write/read",
+        "[resmgr_client] PASS ioctl(_IOC_NONE=42, _IOW/_IOR, _IOWR=65/42, -ENOTTY)",
+        "[resmgr_client] PASS poll() async wakeup (async-event-1)",
+        "[resmgr_client] PASS epoll_wait() async wakeup (async-event-2)",
+        "[resmgr_ap] PASS cross-core ioctl+epoll+read",
+        "[resmgrd] clean shutdown",
+        "GATE RESMGR PASS: /dev/lexres_test open+fstat+rw+ioctl+poll+epoll+ap+cleanup OK",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate RESMGR log:\n{log}")
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate RESMGR log:\n{log}")
+    live_pages = int(tel.group(5))
+    if live_pages != 22:
+        raise RuntimeError(f"Gate RESMGR frame leak: live_pages={live_pages} (expected 22)\n{log}")
+    print(f"  PASS Gate RESMGR (Live KVM): /dev/lexres_test open+fstat+rw+ioctl+poll+epoll+cross-core-ap+cleanup OK, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description="LexellKernel live QEMU/KVM E2E verification suite")
+    ap.add_argument(
+        "--only",
+        default="",
+        help="Comma-separated list of gates to run (e.g. invariants,2,4,15,17,24,25a,numa,smp72)",
+    )
+    args = ap.parse_args()
+    only = {tok.strip().lower() for tok in args.only.split(",") if tok.strip()} if args.only else None
+
+    def want(*names: str) -> bool:
+        return only is None or any(n.lower() in only for n in names)
+
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
         tmpdir = Path(tmp)
-        test_gate0_and_gate1()
+        if want("0", "1", "gate0", "gate1", "abi", "subsystems"):
+            test_gate0_and_gate1()
         kbuild = test_kernel_invariants(tmpdir)
-        test_gates_3_5_6_streaming(tmpdir, kbuild)
-        test_gates_2_4_compat_preempt(tmpdir, kbuild)
-        test_gate7_process_lifecycle(tmpdir, kbuild)
-        test_gate8_shell_vfs_and_native_lexell(tmpdir, kbuild)
-        test_gate9_lxlc_on_lexellkernel(tmpdir, kbuild)
-        test_gate10_persistent_ext2(tmpdir, kbuild)
-        test_gate11_4core_pthreads_futex(tmpdir, kbuild)
-        test_gate12_virtio_net_http(tmpdir, kbuild)
-        test_gate13_dynamic_elf_and_host_apps(tmpdir, kbuild)
-        test_gate14_epoll_nonblock_signals(tmpdir, kbuild)
-        test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
-        test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
-        test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
-        test_gate18_zero_copy_grant_ipc(tmpdir, kbuild)
-        test_gate19_shadow_pair_and_hotswap(tmpdir, kbuild)
-        test_gate20_native_lexell_app(tmpdir, kbuild)
-        test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
-        test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
-        test_gate23_curl_and_self_hotswap(tmpdir, kbuild)
-        test_gate24_phase19(tmpdir, kbuild)
-        test_gate25_phase20(tmpdir, kbuild)
-        test_gate26_driver_m1(tmpdir, kbuild)
-        test_gate27_driver_m2(tmpdir, kbuild)
-        test_gate28_driver_m3_e1000e(tmpdir, kbuild)
-        test_gate29_driver_m4_xhci(tmpdir, kbuild)
-        test_gate30_grant_microbench(tmpdir, kbuild)
-        test_gate31_appliance_supervisor_dhcp(tmpdir, kbuild)
-        test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
-        test_gate33_frr_commit_fence(tmpdir, kbuild)
-        test_gate34_ring3_ext4_jbd2(tmpdir, kbuild)
-        test_gate35_amd_vi_iommu(tmpdir, kbuild)
-        g36_summary = test_gate36_lexell_busybox_on_ext4(tmpdir, kbuild)
-        test_gate37_c_busybox_on_ext4(tmpdir, kbuild, g36_summary)
-        test_gate38_procfs_and_htop(tmpdir, kbuild)
-        test_gate39_tickless_idle(tmpdir, kbuild)
-        test_gate40_lexdb_and_httpd(tmpdir, kbuild)
-        test_gate41_ring3_fs_cache_and_share_ro(tmpdir, kbuild)
-        test_gate42_security_buddy_hugepage_pcid(tmpdir, kbuild)
-        test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
-        test_gate44_cloud_guest_openstack(tmpdir, kbuild)
-        test_gate45_pty_and_lextaskman(tmpdir, kbuild)
-        test_gate46_lexvm_nested_svm_lexlink(tmpdir, kbuild)
+        if want("3", "5", "6", "streaming"):
+            test_gates_3_5_6_streaming(tmpdir, kbuild)
+        if want("2", "4", "preempt"):
+            test_gates_2_4_compat_preempt(tmpdir, kbuild)
+        if want("7"):
+            test_gate7_process_lifecycle(tmpdir, kbuild)
+        if want("8"):
+            test_gate8_shell_vfs_and_native_lexell(tmpdir, kbuild)
+        if want("9"):
+            test_gate9_lxlc_on_lexellkernel(tmpdir, kbuild)
+        if want("10"):
+            test_gate10_persistent_ext2(tmpdir, kbuild)
+        if want("11"):
+            test_gate11_4core_pthreads_futex(tmpdir, kbuild)
+        if want("12"):
+            test_gate12_virtio_net_http(tmpdir, kbuild)
+        if want("13"):
+            test_gate13_dynamic_elf_and_host_apps(tmpdir, kbuild)
+        if want("14"):
+            test_gate14_epoll_nonblock_signals(tmpdir, kbuild)
+        if want("15"):
+            test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
+        if want("16"):
+            test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
+        if want("17", "wlm", "eevdf"):
+            test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
+        if want("19"):
+            test_gate19_hotswap(tmpdir, kbuild)
+        if want("20"):
+            test_gate20_native_lexell_app(tmpdir, kbuild)
+        if want("21"):
+            test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
+        if want("22"):
+            test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
+        if want("23"):
+            test_gate23_curl_and_self_hotswap(tmpdir, kbuild)
+        if want("24", "24b"):
+            test_gate24_phase19(tmpdir, kbuild)
+        if want("25", "25a"):
+            test_gate25_phase20(tmpdir, kbuild)
+        if want("26"):
+            test_gate26_driver_m1(tmpdir, kbuild)
+        if want("27"):
+            test_gate27_driver_m2(tmpdir, kbuild)
+        if want("28"):
+            test_gate28_driver_m3_e1000e(tmpdir, kbuild)
+        if want("29"):
+            test_gate29_driver_m4_xhci(tmpdir, kbuild)
+        if want("31"):
+            test_gate31_appliance_supervisor_dhcp(tmpdir, kbuild)
+        if want("32"):
+            test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
+        if want("33"):
+            test_gate33_frr_commit_fence(tmpdir, kbuild)
+        if want("34"):
+            test_gate34_ring3_ext4_jbd2(tmpdir, kbuild)
+        if want("35"):
+            test_gate35_amd_vi_iommu(tmpdir, kbuild)
+        if want("36", "37"):
+            g36_summary = test_gate36_lexell_busybox_on_ext4(tmpdir, kbuild)
+            if want("37"):
+                test_gate37_c_busybox_on_ext4(tmpdir, kbuild, g36_summary)
+        if want("38"):
+            test_gate38_procfs_and_htop(tmpdir, kbuild)
+        if want("39"):
+            test_gate39_tickless_idle(tmpdir, kbuild)
+        if want("40"):
+            test_gate40_lexdb_and_httpd(tmpdir, kbuild)
+        if want("41"):
+            test_gate41_ring3_fs_cache_and_share_ro(tmpdir, kbuild)
+        if want("42"):
+            test_gate42_security_buddy_hugepage_pcid(tmpdir, kbuild)
+        if want("43"):
+            test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
+        if want("44"):
+            test_gate44_cloud_guest_openstack(tmpdir, kbuild)
+        if want("45"):
+            test_gate45_pty_and_lextaskman(tmpdir, kbuild)
+        if want("46"):
+            test_gate46_lexvm_nested_svm_lexlink(tmpdir, kbuild)
+        if want("numa"):
+            test_gate_numa_topology(tmpdir, kbuild)
+        if want("smp72"):
+            test_gate_smp72(tmpdir, kbuild)
+        if want("resmgr"):
+            test_gate_resmgr(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-46) PASSED!")
+    if only is None:
+        print("ALL LIVE KVM E2E GATES (0-46) PASSED!")
+    else:
+        print(f"SELECTED LIVE KVM E2E GATES ({','.join(sorted(only))}) PASSED!")
     return 0
 
 

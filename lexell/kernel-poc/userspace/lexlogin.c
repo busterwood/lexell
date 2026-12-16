@@ -1384,6 +1384,34 @@ static int run_session(const struct passwd_entry *pw,
     return 0;
 }
 
+static uint16_t ps2_scancode_to_evdev(uint8_t base, int ext) {
+    if (ext) {
+        if (base == 0x1c) return 96; /* KPENTER */
+        return 0;
+    }
+    if (base == 0x01) return 1;
+    if (base >= 0x02 && base <= 0x0b) return (uint16_t)base;
+    if (base == 0x0c) return 12;
+    if (base == 0x0d) return 13;
+    if (base == 0x0e) return 14;
+    if (base == 0x0f) return 15;
+    if (base >= 0x10 && base <= 0x19) return (uint16_t)base;
+    if (base == 0x1a) return 26;
+    if (base == 0x1b) return 27;
+    if (base == 0x1c) return 28;
+    if (base >= 0x1e && base <= 0x26) return (uint16_t)base;
+    if (base == 0x27) return 39;
+    if (base == 0x28) return 40;
+    if (base == 0x29) return 41;
+    if (base == 0x2b) return 43;
+    if (base >= 0x2c && base <= 0x32) return (uint16_t)base;
+    if (base == 0x33) return 51;
+    if (base == 0x34) return 52;
+    if (base == 0x35) return 53;
+    if (base == 0x39) return 57;
+    return 0;
+}
+
 static int run_interactive_greeter(const char *fb_path, const char *input_path,
                                    const char *passwd_path, const char *shadow_path) {
     while (!g_stop) {
@@ -1416,6 +1444,9 @@ static int run_interactive_greeter(const char *fb_path, const char *input_path,
         fprintf(stderr, "[lexlogin] greeter ready fb=%dx%d\n", fb.w, fb.h);
         fflush(stderr);
 
+        int ps2_e0 = 0;
+        int ps2_shift = 0;
+
         while (!g_stop && !logged_in) {
             struct pollfd pfd;
             pfd.fd = in_fd;
@@ -1427,15 +1458,28 @@ static int run_interactive_greeter(const char *fb_path, const char *input_path,
             int need_redraw = 0;
             int submit = 0;
             for (;;) {
-                struct lex_input_event ev;
-                ssize_t n = read(in_fd, &ev, sizeof(ev));
-                if (n < (ssize_t)sizeof(ev)) break;
-                if (ev.kind != LEX_INPUT_KEY_DOWN) continue;
+                uint8_t pair[2];
+                ssize_t n = read(in_fd, pair, sizeof(pair));
+                if (n < 2) break;
+                if (pair[0] != 0) continue; /* ignore mouse bytes on login screen */
+                uint8_t sc = pair[1];
+                if (sc == 0xe0) { ps2_e0 = 1; continue; }
+                int ext = ps2_e0;
+                ps2_e0 = 0;
+                int pressed = (sc & 0x80) == 0;
+                uint8_t base = sc & 0x7f;
+                if (!ext && (base == 0x2a || base == 0x36)) {
+                    ps2_shift = pressed;
+                    continue;
+                }
+                if (!pressed) continue;
+                uint16_t code = ps2_scancode_to_evdev(base, ext);
+                if (code == 0) continue;
 
-                if (ev.code == 15) { /* KEY_TAB */
+                if (code == 15) { /* KEY_TAB */
                     focus = 1 - focus;
                     need_redraw = 1;
-                } else if (ev.code == 28 || ev.code == 96) { /* KEY_ENTER / KPENTER */
+                } else if (code == 28 || code == 96) { /* KEY_ENTER / KPENTER */
                     if (focus == 0) {
                         if (ulen > 0) {
                             focus = 1;
@@ -1445,7 +1489,7 @@ static int run_interactive_greeter(const char *fb_path, const char *input_path,
                         submit = 1;
                         break;
                     }
-                } else if (ev.code == 14) { /* KEY_BACKSPACE */
+                } else if (code == 14) { /* KEY_BACKSPACE */
                     if (focus == 0 && ulen > 0) {
                         username[--ulen] = '\0';
                         need_redraw = 1;
@@ -1453,7 +1497,7 @@ static int run_interactive_greeter(const char *fb_path, const char *input_path,
                         password[--plen] = '\0';
                         need_redraw = 1;
                     }
-                } else if (ev.code == 1) { /* KEY_ESC */
+                } else if (code == 1) { /* KEY_ESC */
                     if (focus == 0) {
                         ulen = 0;
                         username[0] = '\0';
@@ -1463,7 +1507,7 @@ static int run_interactive_greeter(const char *fb_path, const char *input_path,
                     }
                     need_redraw = 1;
                 } else {
-                    char ch = evdev_to_ascii(ev.code, (ev.mods & LEX_MOD_SHIFT) != 0);
+                    char ch = evdev_to_ascii(code, ps2_shift);
                     if (ch != 0) {
                         if (focus == 0 && ulen + 1 < sizeof(username)) {
                             username[ulen++] = ch;
@@ -1814,7 +1858,7 @@ static int run_selftest(void) {
 int main(int argc, char **argv) {
     const char *autologin_user = NULL;
     const char *fb_path        = "/dev/fb0";
-    const char *input_path     = "/dev/input0";
+    const char *input_path     = "/dev/ps2raw";
     const char *shadow_path    = "/mnt/etc/shadow";
     const char *passwd_path    = "/mnt/etc/passwd";
     int require_login          = 0;

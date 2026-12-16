@@ -2119,18 +2119,401 @@ def test_gate66_openjdk21_hotspot(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+GATE67_LAUNCHER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SYS_LEXELL_SET_SERVICE_CTX
+#define SYS_LEXELL_SET_SERVICE_CTX 474
+#endif
+#define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
+#define SVC_ISO_PROC   1
+#define SVC_ISO_SIGNAL 2
+#define SVC_ISO_NET    4
+
+struct lexell_svc_ctx_ext {
+    uint32_t service_id;
+    uint32_t service_gen;
+    uint32_t virtual_ip;
+    uint16_t wire_port;
+    uint16_t logical_port;
+    uint32_t mem_limit_pages;
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t max_tasks;
+    uint16_t isolation_flags;
+    uint16_t aux_port;
+    uint16_t team_id;
+};
+
+static char *const DOTNET_ENVP[] = {
+    "PATH=/app:/bin:/usr/bin",
+    "HOME=/tmp",
+    "LD_LIBRARY_PATH=/app:/usr/lib:/lib",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+    "DOTNET_EnableDiagnostics=0",
+    "DOTNET_CLI_TELEMETRY_OPTOUT=1",
+    NULL
+};
+
+static int read_live_pages(long *out_pages) {
+    int fd = open("/proc/lexkernel", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "live_pages=");
+    if (!p) return -1;
+    *out_pages = strtol(p + 11, NULL, 10);
+    return 0;
+}
+
+static void dump_ffdc(void) {
+    int ffd = open("/proc/ffdc", O_RDONLY);
+    if (ffd >= 0) {
+        char fbuf[4096];
+        ssize_t fn = read(ffd, fbuf, sizeof(fbuf) - 1);
+        if (fn > 0) {
+            fbuf[fn] = 0;
+            fprintf(stderr, "[ffdc]\n%s\n", fbuf);
+        }
+        close(ffd);
+    }
+}
+
+static int apply_svc_ctx(uint32_t service_id, uint32_t uid, uint16_t team_id,
+                         uint16_t wire_port, uint16_t logical_port, const char *root_dir) {
+    struct lexell_svc_ctx_ext ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.service_id = service_id;
+    ext.service_gen = 1;
+    ext.wire_port = wire_port;
+    ext.logical_port = logical_port;
+    ext.mem_limit_pages = 131072; /* 512 MiB */
+    ext.uid = uid;
+    ext.gid = uid;
+    ext.max_tasks = 192;
+    ext.isolation_flags = SVC_ISO_PROC | SVC_ISO_SIGNAL | SVC_ISO_NET;
+    ext.team_id = team_id;
+    if (syscall(SYS_LEXELL_SET_SERVICE_CTX, SVC_CTX_EXT_MAGIC, &ext, sizeof(ext), 0, 0) != 0) {
+        fprintf(stderr, "[gate67] SYS_LEXELL_SET_SERVICE_CTX(svc=%u) failed errno=%d\n", service_id, errno);
+        return -1;
+    }
+    if (chroot(root_dir) != 0) {
+        fprintf(stderr, "[gate67] chroot(%s) failed errno=%d\n", root_dir, errno);
+        return -1;
+    }
+    if (chdir("/") != 0) {
+        fprintf(stderr, "[gate67] chdir(/) failed errno=%d\n", errno);
+        return -1;
+    }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    struct stat st;
+    int mounted = 0;
+    for (int i = 0; i < 400; i++) {
+        if (stat("/mnt/lost+found", &st) == 0 &&
+            stat("/mnt/svc_dotnet/app/dotnet10_kestrel_srv", &st) == 0 &&
+            stat("/mnt/svc_dotnet/app/libcoreclr.so", &st) == 0) {
+            mounted = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!mounted) {
+        fprintf(stderr, "[gate67] timeout waiting for /mnt/svc_dotnet/app/dotnet10_kestrel_srv\n");
+        return 1;
+    }
+
+    long live_before = -1;
+    (void)read_live_pages(&live_before);
+
+    printf("[gate67 @ core 0] launching ServiceCtx(6701, uid=1000, mem=512MiB, chroot=/mnt/svc_dotnet) /app/dotnet10_kestrel_srv\n");
+    pid_t srv_pid = fork();
+    if (srv_pid < 0) return 2;
+    if (srv_pid == 0) {
+        if (apply_svc_ctx(6701, 1000, 1, 8084, 8447, "/mnt/svc_dotnet") != 0) _exit(125);
+        char *const argv[] = { "/app/dotnet10_kestrel_srv", NULL };
+        execve("/app/dotnet10_kestrel_srv", argv, DOTNET_ENVP);
+        fprintf(stderr, "[gate67] execve /app/dotnet10_kestrel_srv server failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    printf("[gate67 @ core 0] launching ServiceCtx(6702, uid=1001, mem=512MiB, chroot=/mnt/svc_dotnet) /app/dotnet10_kestrel_srv --client\n");
+    pid_t cli_pid = fork();
+    if (cli_pid < 0) { kill(srv_pid, SIGKILL); return 3; }
+    if (cli_pid == 0) {
+        if (apply_svc_ctx(6702, 1001, 2, 0, 0, "/mnt/svc_dotnet") != 0) _exit(125);
+        char *const argv[] = { "/app/dotnet10_kestrel_srv", "--client", NULL };
+        execve("/app/dotnet10_kestrel_srv", argv, DOTNET_ENVP);
+        fprintf(stderr, "[gate67] execve /app/dotnet10_kestrel_srv --client failed errno=%d\n", errno);
+        _exit(127);
+    }
+
+    int srv_done = 0, cli_done = 0;
+    int wst_srv = 0, wst_cli = 0;
+    while (!srv_done || !cli_done) {
+        int wst = 0;
+        pid_t p = waitpid(-1, &wst, 0);
+        if (p < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "[gate67] waitpid failed errno=%d\n", errno);
+            break;
+        }
+        if (p == cli_pid) {
+            cli_done = 1;
+            wst_cli = wst;
+            if (!WIFEXITED(wst_cli) || WEXITSTATUS(wst_cli) != 0) {
+                fprintf(stderr, "[gate67] dotnet10_kestrel_srv --client failed: 0x%x\n", wst_cli);
+                dump_ffdc();
+                if (!srv_done) {
+                    kill(srv_pid, SIGKILL);
+                    waitpid(srv_pid, &wst_srv, 0);
+                }
+                return 4;
+            }
+        } else if (p == srv_pid) {
+            srv_done = 1;
+            wst_srv = wst;
+            if (!WIFEXITED(wst_srv) || WEXITSTATUS(wst_srv) != 0) {
+                fprintf(stderr, "[gate67] dotnet10_kestrel_srv server failed: 0x%x\n", wst_srv);
+                dump_ffdc();
+                if (!cli_done) {
+                    kill(cli_pid, SIGKILL);
+                    waitpid(cli_pid, &wst_cli, 0);
+                }
+                return 5;
+            }
+        }
+    }
+
+    long live_after = -1;
+    (void)read_live_pages(&live_after);
+    printf("[gate67 @ core 0] live_before=%ld live_after=%ld\n", live_before, live_after);
+    printf("[gate67 @ core 0] ALL GATE 67 CHECKS PASSED!\n");
+    return 0;
+}
+"""
+
+
+def compile_dotnet10_kestrel_srv() -> Path:
+    project_dir = LANG_APPS_DIR / "dotnet10_kestrel_srv"
+    pub_dir = Path("/tmp/dotnet10_kestrel_srv_pub")
+    if pub_dir.exists():
+        shutil.rmtree(pub_dir)
+    t0 = time.monotonic()
+    e2e.run_checked(
+        [
+            "dotnet", "publish",
+            "-c", "Release",
+            "-r", "linux-x64",
+            "--self-contained", "true",
+            "-p:PublishSingleFile=false",
+            "-o", str(pub_dir),
+        ],
+        cwd=project_dir,
+    )
+    for req in ("dotnet10_kestrel_srv", "libcoreclr.so", "libclrjit.so"):
+        if not (pub_dir / req).exists():
+            raise RuntimeError(f"Expected published .NET 10 artifact missing: {pub_dir / req}")
+    total_sz = sum(p.stat().st_size for p in pub_dir.rglob("*") if p.is_file())
+    print(f"  [Gate 67] Published unmodified .NET 10 Kestrel self-contained app ({total_sz // (1024 * 1024)} MiB) in {time.monotonic() - t0:.2f}s")
+    return pub_dir
+
+
+def prepare_dotnet10_rootfs(
+    svc_dotnet_root: Path,
+    pub_dir: Path,
+    tls_bundle: TlsBundle,
+    cas_dir: Path | None = None,
+) -> tuple[dict[str, Path], Path, dict | None]:
+    libssl = Path("/usr/lib/libssl.so.3")
+    libcrypto = Path("/usr/lib/libcrypto.so.3")
+    for p in (libssl, libcrypto):
+        if not p.exists():
+            raise RuntimeError(f"Missing OpenSSL 3 library required by .NET 10: {p}")
+
+    pub_sos = sorted(pub_dir.glob("*.so"))
+    dotnet_libs, ld_linux_real, pack_info = build_wave2_rootfs(
+        svc_dotnet_root,
+        app_bins={
+            "usr/lib/libssl.so.3": libssl,
+            "usr/lib/libcrypto.so.3": libcrypto,
+        },
+        tls_bundle=tls_bundle,
+        extra_dirs=("mnt/data",),
+        extra_ldd_bins=[pub_dir / "dotnet10_kestrel_srv", *pub_sos],
+        extra_trees={"app": pub_dir},
+        cas_dir=cas_dir,
+        entry="/app/dotnet10_kestrel_srv",
+    )
+    return dotnet_libs, ld_linux_real, pack_info
+
+
+def test_gate67_dotnet10_kestrel(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 67] Booting unmodified .NET 10 (CoreCLR + RyuJIT + Server GC + ASP.NET Core Kestrel TLS 1.3 + ext4)...")
+    g67_dir = tmpdir / "gate67_dotnet10"
+    iso_root = g67_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    ext4_root = g67_dir / "ext4_root"
+    svc_dotnet_root = ext4_root / "svc_dotnet"
+    tls_dir = g67_dir / "tls"
+    cas_dir = g67_dir / "lexcas"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    ext4_root.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+
+    pub_dir = compile_dotnet10_kestrel_srv()
+    tls_bundle = generate_tls13_bundle(tls_dir, common_name="localhost")
+    dotnet_libs, ld_linux_real, pack_info = prepare_dotnet10_rootfs(
+        svc_dotnet_root, pub_dir, tls_bundle, cas_dir=cas_dir
+    )
+    print(
+        f"  [Gate 67] .NET 10 CoreCLR rootfs + OpenSSL 3 + TLS 1.3 CA bundle packaged via lexpack: "
+        f"libs={sorted(dotnet_libs.keys())} manifest={pack_info['manifest_hash'][:12]}... "
+        f"files={pack_info['files']} chunks={pack_info['total_chunks']}"
+    )
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", ld_linux_real.read_bytes(), 0o755)
+        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+
+    launcher_c = g67_dir / "gate67_launcher.c"
+    launcher_c.write_text(GATE67_LAUNCHER_C)
+    launcher_elf = boot_dir / "gate67_launcher.elf"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(launcher_c), "-o", str(launcher_elf),
+    ])
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/gate67_launcher.elf\n"
+        "    module_cmdline: gate67_launcher\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = g67_dir / "ext4_384m.img"
+    build_ext4_image_from_dir(ext4_root, ext4_img, size_mb=384, label="gate67")
+
+    iso_path = g67_dir / "kernel.iso"
+    e2e.build_limine_iso(iso_root, iso_path)
+
+    cmd = [
+        e2e.QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "8",
+        "-m", "2048M",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={ext4_img},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        "-cdrom", str(iso_path),
+    ]
+    t0 = time.monotonic()
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")).replace("\r", "")
+        err_s = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")).replace("\r", "")
+        raise RuntimeError(f"Gate 67 QEMU timed out after 120s:\n{out_s}\n[qemu stderr]\n{err_s}") from exc
+    elapsed = time.monotonic() - t0
+    log = res.stdout.replace("\r", "")
+    if res.stderr.strip():
+        log += "\n[qemu stderr]\n" + res.stderr.replace("\r", "")
+
+    if res.returncode != 33:
+        raise RuntimeError(f"Gate 67 QEMU exited with {res.returncode} (expected 33)\n{log}")
+
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 8 x 16 KiB stacks, 0 kworkers)",
+        "[dotnet10_srv] listening http=127.0.0.1:8084 https=127.0.0.1:8447 runtime=.NET 10.",
+        "[dotnet10_client] GATE67_DOTNET10_CLIENT_PASS total=1000 ok=1000 http=500 https_tls13=500 ext4_ops=50 server_gc=1",
+        "[dotnet10_srv] clean shutdown",
+        "[gate67 @ core 0] ALL GATE 67 CHECKS PASSED!",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing Gate 67 marker {marker!r}:\n{log}")
+
+    pass_m = re.search(
+        r"GATE67_DOTNET10_CLIENT_PASS\s+total=1000\s+ok=1000\s+http=500\s+https_tls13=500\s+"
+        r"ext4_ops=50\s+server_gc=1\s+gen2=(\d+)\s+cpus=(\d+)",
+        log,
+    )
+    if not pass_m:
+        raise RuntimeError(f"Missing or malformed Gate 67 pass stats in log:\n{log}")
+    gen2, cpus = (int(pass_m.group(i)) for i in range(1, 3))
+    if gen2 < 1 or cpus < 4:
+        raise RuntimeError(f"Gate 67 invariant failed: gen2={gen2} cpus={cpus}")
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Missing telemetry line in Gate 67 log:\n{log}")
+    live_pages = int(tel_m.group(5))
+    if live_pages > 64:
+        raise RuntimeError(f"Gate 67 leaked physical frames! live_pages={live_pages}\n{log}")
+
+    fsck_out = run_e2fsck(ext4_img, "Gate 67")
+
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  [Gate 67 e2fsck -fn] {fsck_out}")
+    print(
+        f"  PASS Gate 67 (Unmodified .NET 10 CoreCLR + RyuJIT + Server GC + ASP.NET Core Kestrel TLS 1.3 + ext4): "
+        f"1000/1000 reqs (500 HTTP + 500 TLS 1.3), ext4_ops=50, gen2={gen2}, cpus={cpus}, "
+        f"live_pages={live_pages}, e2fsck=0, elapsed={elapsed:.2f}s"
+    )
+
+
 GATES = {
     "64": test_gate64_rust_tokio_axum_rustls,
     "65a": test_gate65a_ruby_yjit_openssl,
     "65b": test_gate65b_python314_asyncio_sqlite,
     "65": test_gate65_ruby_and_python_lexcas,
     "66": test_gate66_openjdk21_hotspot,
+    "67": test_gate67_dotnet10_kestrel,
 }
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="LexellKernel Wave-2 Language & Ecosystem Gates")
-    ap.add_argument("--gate", type=str, default=None, help="Specific gate to run (e.g. 64, 65a, 65b, 65, 66)")
+    ap.add_argument("--gate", type=str, default=None, help="Specific gate to run (e.g. 64, 65a, 65b, 65, 66, 67)")
     args = ap.parse_args()
 
     if args.gate is not None:
@@ -2140,7 +2523,7 @@ def main() -> int:
             return 2
         selected = [g]
     else:
-        selected = ["64", "65a", "65b", "65", "66"]
+        selected = ["64", "65a", "65b", "65", "66", "67"]
 
     with tempfile.TemporaryDirectory(prefix="lexell-lang-test-") as td:
         tmpdir = Path(td)

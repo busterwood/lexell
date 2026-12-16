@@ -20,11 +20,10 @@ const SYS_PREAD64: int = 17
 pub const SYS_LEXELL_SETUP_RINGS: int     = 450
 pub const SYS_LEXELL_PARK: int            = 451
 pub const SYS_LEXELL_SET_ENCLAVE: int     = 452
-pub const SYS_LEXELL_RECV_GRANT: int      = 453
-pub const SYS_LEXELL_RELEASE_GRANT: int   = 454
-pub const SYS_LEXELL_SHADOW_RECV: int     = 455
 pub const SYS_LEXELL_KEXEC_CORE: int      = 456
 pub const SYS_LEXELL_KICK: int            = 457
+pub const SYS_LEXELL_FS_MOUNT: int        = 465
+pub const SYS_LEXELL_FS_POLL: int         = 466
 pub const SYS_LEXELL_DROP_CAPS: int       = 468
 pub const SYS_LEXELL_VM_CREATE: int       = 469
 pub const SYS_LEXELL_VM_MAP_MEM: int      = 470
@@ -32,6 +31,14 @@ pub const SYS_LEXELL_VM_RUN: int          = 471
 pub const SYS_LEXELL_VM_DESTROY: int      = 472
 pub const SYS_LEXELL_SET_VIP_TABLE: int   = 473
 pub const SYS_LEXELL_SET_SERVICE_CTX: int = 474
+
+// Ring-3 Resource Manager / LexFS 32-slot SHM ABI constants
+pub const LEXFS_MOUNT_F_RESMGR: u32    = 1
+pub const LEXFS_MOUNT_F_V4: u32        = 4
+pub const LEXFS_OP_IOCTL: u32          = 29
+pub const LEXFS_OP_POLL: u32           = 30
+pub const LEXFS_WAKE_F_POLL_READY: u64 = 0x8000_0000_0000_0000
+pub const LEXFS_POLL_CURSOR_VALID: u64 = 0x10000
 
 // Capabilities (Tcb.caps)
 pub const CAP_SYS_HOTSWAP: u64 = 1
@@ -47,7 +54,6 @@ pub const ARENA_SLOTS: int           = 512
 pub const ARENA_BYTES: int           = 2097152
 pub const USER_RING_VADDR: u64       = 0x0000600000000000
 pub const USER_ARENA_VADDR: u64      = 0x0000600000200000
-pub const USER_GRANT_RX_VADDR: u64   = 0x0000610000000000
 
 const SQ_RING_SIZE: u32        = 64
 const SQ_RING_MASK: u32        = 63
@@ -55,13 +61,7 @@ const CQ_RING_SIZE: u32        = 256
 const CQ_RING_MASK: u32        = 255
 
 const LXL_OP_BLK_READ_4K: u32   = 1
-const LXL_OP_VERIFY_CRC32C: u32 = 5
-const LXL_OP_GRANT_PAGES: u32   = 6
-const LXL_OP_NET_SEND: u32      = 8
 
-const GRANT_MODE_SHARE_RO: u32  = 0
-const SQE_F_IO_LINK: u32        = 1
-const SQE_F_PASS_LEN: u32       = 2
 const LXL_KICK_F_WAIT_ONE: int  = 1
 
 const EINVAL: int  = 22
@@ -351,7 +351,7 @@ fn (r: mut &Ring) waitCqe(tag: u64): i32 {
 
 /// Reads a 4 KiB block at `lba4k`, verifies its Castagnoli CRC32C against `expectedCrc32c`,
 /// and returns the verified 4096-byte page.
-/// Uses LXL_OP_BLK_READ_4K + LXL_OP_VERIFY_CRC32C on LexellKernel block devices,
+/// Uses LXL_OP_BLK_READ_4K + user-space CRC32C on LexellKernel block devices,
 /// or pread + CRC32C verification on regular files / POSIX hosts.
 pub fn (r: mut &Ring) readVerifiedBlock(
     fd: int,
@@ -366,14 +366,16 @@ pub fn (r: mut &Ring) readVerifiedBlock(
         let arenaOff = u32(bufSlot) * u32(PAGE_SIZE)
         let tag = r.nextTag
         r.nextTag += u64(1)
-        r.pushSqe(LXL_OP_BLK_READ_4K, u32(0), arenaOff, u32(PAGE_SIZE), lba4k * u64(8), tag, SQE_F_IO_LINK)
-        r.pushSqe(LXL_OP_VERIFY_CRC32C, u32(0), arenaOff, u32(PAGE_SIZE), u64(expectedCrc32c), tag, u32(0))
+        r.pushSqe(LXL_OP_BLK_READ_4K, u32(0), arenaOff, u32(PAGE_SIZE), lba4k * u64(8), tag, u32(0))
         let _k = cSyscall(SYS_LEXELL_KICK, LXL_KICK_F_WAIT_ONE, 1, 0, 0, 0)
         let res = r.waitCqe(tag)
         if res < i32(0) { return Err(-int(res)) }
         let arenaP = intToPtr(r.ringBase + u64(0x200000) + u64(arenaOff))
         var out = array(PAGE_SIZE, byte(0))
         for i in 0..PAGE_SIZE { out[i] = ffi.peek(arenaP, i) }
+        if crc32c(&out) != expectedCrc32c {
+            return Err(EBADMSG)
+        }
         return Ok(out)
     }
     let page = try readAllPread(fd, lba4k)
@@ -385,7 +387,6 @@ pub fn (r: mut &Ring) readVerifiedBlock(
 }
 
 /// Reads a 4 KiB page from `diskFd` at `lba4k`, verifies `expectedCrc32c`, and writes it to `sockFd`.
-/// On LexellKernel block devices, executes zero-copy LXL_OP_BLK_READ_4K -> LXL_OP_VERIFY_CRC32C -> LXL_OP_NET_SEND.
 pub fn (r: mut &Ring) sendVerifiedFilePage(
     diskFd: int,
     lba4k: u64,
@@ -395,52 +396,8 @@ pub fn (r: mut &Ring) sendVerifiedFilePage(
     if !r.open || sockFd < 0 {
         return Err(EINVAL)
     }
-    if r.isKernel && (diskFd < 0 || fdIsBlockDev(diskFd)) {
-        let tag = r.nextTag
-        r.nextTag += u64(1)
-        r.pushSqe(LXL_OP_BLK_READ_4K, u32(0), u32(0), u32(PAGE_SIZE), lba4k * u64(8), tag, SQE_F_IO_LINK)
-        r.pushSqe(LXL_OP_VERIFY_CRC32C, u32(0), u32(0), u32(PAGE_SIZE), u64(expectedCrc32c), tag, SQE_F_IO_LINK)
-        r.pushSqe(LXL_OP_NET_SEND, u32(sockFd), u32(0), u32(0), u64(0), tag, SQE_F_PASS_LEN)
-        let _k = cSyscall(SYS_LEXELL_KICK, LXL_KICK_F_WAIT_ONE, 1, 0, 0, 0)
-        let res = r.waitCqe(tag)
-        if res < i32(0) { return Err(-int(res)) }
-        return Ok(Unit{})
-    }
     let page = try r.readVerifiedBlock(diskFd, lba4k, expectedCrc32c, u16(0))
     return writeAllFd(sockFd, &page)
-}
-
-/// Zero-copy SHARE_RO page grant handle.
-pub type Grant = value record {
-    pub addr: u64
-}
-
-/// Shares `pageAlignedBuf` read-only (`GRANT_MODE_SHARE_RO`) with `targetPid`.
-/// Length must be a positive multiple of 4096 bytes (<= 256 KiB).
-pub fn shareReadOnly(targetPid: int, pageAlignedBuf: &[byte]): Result[u64, int] {
-    let n = len(pageAlignedBuf)
-    if targetPid <= 0 || n <= 0 || (n % PAGE_SIZE) != 0 || n > 64 * PAGE_SIZE {
-        return Err(EINVAL)
-    }
-    if !isLexellKernel() {
-        return Ok(USER_GRANT_RX_VADDR)
-    }
-    var r = try openRing(u32(0))
-    let arenaP = intToPtr(r.ringBase + u64(0x200000))
-    for i in 0..n {
-        ffi.poke(arenaP, i, pageAlignedBuf[i])
-    }
-    let tag = r.nextTag
-    r.nextTag += u64(1)
-    let sectorArg = (u64(GRANT_MODE_SHARE_RO) << 32) | (u64(targetPid) & u64(0xffffffff))
-    r.pushSqe(LXL_OP_GRANT_PAGES, u32(0), u32(0), u32(n), sectorArg, tag, u32(0))
-    let _k = cSyscall(SYS_LEXELL_KICK, 0, 0, 0, 0, 0)
-    r.close()
-    return Ok(USER_GRANT_RX_VADDR)
-}
-
-pub fn (Grant) shareReadOnly(targetPid: int, pageAlignedBuf: &[byte]): Result[u64, int] {
-    return shareReadOnly(targetPid, pageAlignedBuf)
 }
 
 /// Zero-copy LexLink inter-LexVM channel (with clean POSIX ring-buffer fallback).

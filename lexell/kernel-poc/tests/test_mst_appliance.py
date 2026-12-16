@@ -303,7 +303,7 @@ def test_build_lexos_image_integration(td: Path, initrd_path: Path) -> None:
     )
     check(r_chk.returncode == 0, f"build_lexos_image.sh --check failed:\n{r_chk.stdout}\n{r_chk.stderr}")
     check("initrd.tar check: clean" in r_chk.stdout and "0 .so/ld-linux" in r_chk.stdout, r_chk.stdout)
-    check("static ELF check: 25/25 core binaries verified static (0 PT_INTERP)" in r_chk.stdout, r_chk.stdout)
+    check("static ELF check: 27/27 core binaries verified static (0 PT_INTERP)" in r_chk.stdout, r_chk.stdout)
     check("MST LPAR appliance check: clean" in r_chk.stdout, r_chk.stdout)
 
     # Extract partition 2 and feed its real /etc/lexos.yaml + /usr/lib/lexos/lpar/* into its real lexinit --test!

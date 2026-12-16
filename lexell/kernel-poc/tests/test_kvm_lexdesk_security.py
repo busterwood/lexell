@@ -15,7 +15,7 @@ Suite B (Unprivileged Desktop Session, Sandbox, FD Isolation & Display Auth):
        - PR_GET_NO_NEW_PRIVS == 1, SYS_LEXELL_GET_SANDBOX == 0x0f
        - setuid(0) -> EPERM, kill(1, SIGTERM) -> EPERM
        - open(/mnt/etc/shadow) -> EACCES
-       - open(/dev/input0, /dev/fb0, /dev/lexlink0, /dev/vda) -> EACCES/EPERM
+       - open(/dev/ps2raw, /dev/fb0, /dev/lexlink0, /dev/vda) -> EACCES/EPERM
        - /run/user/1000/lexui.sock & lexui.token stat mode 0600, uid=1000, gid=1000
        - Zero leaked privileged FDs in child terminal (fd 3..63 closed, no FB ioctl)
        - Connecting to /run/user/1000/lexui.sock with wrong or missing LEXUI_TOKEN
@@ -224,7 +224,7 @@ int main(void) {
     } else {
         plog("OK: open(/mnt/etc/shadow) -> EACCES\n");
     }
-    check_dev_denied("/dev/input0", O_RDONLY);
+    check_dev_denied("/dev/ps2raw", O_RDONLY);
     check_dev_denied("/dev/fb0", O_RDWR);
     check_dev_denied("/dev/lexlink0", O_RDONLY);
     check_dev_denied("/dev/vda", O_RDONLY);

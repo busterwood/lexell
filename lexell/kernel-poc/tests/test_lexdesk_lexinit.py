@@ -254,6 +254,360 @@ def test_self_tests(exe: Path, td: Path) -> None:
           " args=9 respawn=true qos=batch" in out, out)
     check("[lexinit] mst kernel=/usr/lib/lexos/lpar/vmlinuz initrd=/usr/lib/lexos/lpar/initrd vfio_bdf=" in out, out)
 
+    # 6. Watchdog, crash-loop breaker, and guardian YAML fields + CLI/env flags.
+    cfg4 = td / "resilience.yaml"
+    cfg4.write_text(
+        "hostname: resilient\n"
+        "mode: server\n"
+        "guardian: true\n"
+        "guardian_timeout_ms: 2500\n"
+        "services:\n"
+        "  - name: hb_svc\n"
+        "    cmd: [\"/bin/true\"]\n"
+        "    respawn: true\n"
+        "    qos: critical\n"
+        "    watchdog_ms: 400\n"
+        "    watchdog_grace_ms: 800\n"
+        "    max_restarts: 3\n"
+        "    restart_window_ms: 15000\n"
+        "  - name: plain_svc\n"
+        "    cmd: [\"/bin/true\"]\n"
+        "    respawn: false\n"
+    )
+    out = run_test(
+        exe,
+        LEXINIT_ROOT=str(root),
+        LEXINIT_CONFIG=str(cfg4),
+        LEXINIT_FB=str(nofb),
+        LEXINIT_PROC_PCI=str(nopci),
+        LEXINIT_CMDLINE="",
+    )
+    check("[lexinit] guardian=true timeout_ms=2500" in out, out)
+    check("service hb_svc " in out and "watchdog_ms=400 max_restarts=3 restart_window_ms=15000" in out, out)
+    check("plan hb_svc " in out and "watchdog_ms=400 max_restarts=3 restart_window_ms=15000" in out, out)
+    check("plan plain_svc " in out and "watchdog_ms=0 max_restarts=0 restart_window_ms=60000" in out, out)
+
+    # LEXINIT_NO_GUARDIAN=1 disables guardian even if YAML sets guardian: true.
+    out_nog = run_test(
+        exe,
+        LEXINIT_ROOT=str(root),
+        LEXINIT_CONFIG=str(cfg4),
+        LEXINIT_FB=str(nofb),
+        LEXINIT_PROC_PCI=str(nopci),
+        LEXINIT_NO_GUARDIAN="1",
+    )
+    check("[lexinit] guardian=false timeout_ms=2500" in out_nog, out_nog)
+
+
+def parse_status(status_path: Path) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Parse /run/lexinit/status into (supervisor_kv, {service_name: kv})."""
+    sup: dict[str, str] = {}
+    svcs: dict[str, dict[str, str]] = {}
+    if not status_path.exists():
+        return sup, svcs
+    for line in status_path.read_text().splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        if parts[0] == "supervisor":
+            for tok in parts[1:]:
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    sup[k] = v
+        elif parts[0].startswith("service="):
+            kv: dict[str, str] = {}
+            for tok in parts:
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    kv[k] = v
+            if "service" in kv:
+                svcs[kv["service"]] = kv
+    return sup, svcs
+
+
+def stop_supervisor(p: subprocess.Popen[str]) -> str:
+    p.send_signal(signal.SIGTERM)
+    try:
+        out, _ = p.communicate(timeout=6)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, _ = p.communicate()
+        raise AssertionError("lexinit supervisor did not shut down after SIGTERM:\n" + out)
+    check(p.returncode == 0, f"lexinit supervisor rc={p.returncode}\n{out}")
+    return out
+
+
+def test_watchdog_hung_service(exe: Path, td: Path) -> None:
+    root = td / "wd_root"
+    (root / "etc").mkdir(parents=True)
+    (root / "run").mkdir(parents=True)
+    marker = td / "hangonce.count"
+    write_exec(
+        root / "bin" / "hangonce",
+        f"""#!/usr/bin/env python3
+import os, signal, time
+from pathlib import Path
+
+hb_path = os.environ.get("LEXINIT_WATCHDOG_PATH", "")
+hb_ms = os.environ.get("LEXINIT_WATCHDOG_MS", "")
+assert hb_path and hb_ms == "400", f"missing watchdog env: {{hb_path!r}} {{hb_ms!r}}"
+
+marker = Path({str(marker)!r})
+run_no = int(marker.read_text().strip()) + 1 if marker.exists() else 1
+marker.write_text(str(run_no))
+
+if run_no == 1:
+    # Ignore SIGTERM so lexinit must escalate to SIGKILL.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path(hb_path).write_text("1\\n")
+    time.sleep(0.1)
+    Path(hb_path).write_text("2\\n")
+    while True:
+        time.sleep(1.0)
+else:
+    seq = 10
+    while True:
+        seq += 1
+        Path(hb_path).write_text(f"{{seq}}\\n")
+        time.sleep(0.1)
+""",
+    )
+    cfg = td / "wd.yaml"
+    cfg.write_text(
+        "hostname: wdtest\n"
+        "mode: server\n"
+        "guardian: false\n"
+        "services:\n"
+        "  - name: hangonce\n"
+        "    cmd: [\"/bin/hangonce\"]\n"
+        "    respawn: true\n"
+        "    watchdog_ms: 400\n"
+        "    max_restarts: 3\n"
+        "    restart_window_ms: 60000\n"
+    )
+    env = base_env(
+        LEXINIT_ROOT=str(root),
+        LEXINIT_RUN_DIR=str(root / "run"),
+        LEXINIT_CONFIG=str(cfg),
+        LEXINIT_FB=str(td / "nofb"),
+        LEXINIT_PROC_PCI=str(td / "nopci"),
+        LEXINIT_CMDLINE="",
+    )
+    p = subprocess.Popen([str(exe)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    status_path = root / "run" / "lexinit" / "status"
+    try:
+        recovered_pid = 0
+        deadline = time.monotonic() + 7.0
+        while time.monotonic() < deadline:
+            check(p.poll() is None, "lexinit exited early during watchdog test")
+            _, svcs = parse_status(status_path)
+            s = svcs.get("hangonce", {})
+            if s.get("wd_kills") == "1" and s.get("restarts") == "1" and s.get("state") == "running" and int(s.get("pid", "0")) > 0:
+                recovered_pid = int(s["pid"])
+                break
+            time.sleep(0.05)
+        check(recovered_pid > 0, f"hangonce did not recover; status:\n{status_path.read_text() if status_path.exists() else '(missing)'}")
+
+        # Let recovered service run past another watchdog window to prove heartbeats keep it alive.
+        time.sleep(0.7)
+        _, svcs2 = parse_status(status_path)
+        s2 = svcs2.get("hangonce", {})
+        check(s2.get("wd_kills") == "1", f"unexpected extra watchdog kill after recovery: {s2}")
+        check(s2.get("restarts") == "1", f"unexpected extra restart after recovery: {s2}")
+        check(s2.get("state") == "running", f"expected running after recovery: {s2}")
+        check(int(s2.get("pid", "0")) == recovered_pid, f"recovered pid changed: {s2}")
+        check(0 <= int(s2.get("hb_age_ms", "-1")) < 400, f"stale hb_age_ms after recovery: {s2}")
+    finally:
+        out = stop_supervisor(p)
+
+    check("[lexinit] watchdog timeout for hangonce pid=" in out and "sending SIGTERM" in out, out)
+    check("[lexinit] watchdog escalating SIGKILL for hangonce pid=" in out, out)
+    check("[lexinit] hangonce exited pid=" in out and "signal=9" in out, out)
+    check("[lexinit] respawn hangonce scheduled in 1000ms" in out, out)
+
+
+def test_crash_loop_breaker(exe: Path, td: Path) -> None:
+    root = td / "cl_root"
+    (root / "etc").mkdir(parents=True)
+    (root / "run").mkdir(parents=True)
+    runs_file = td / "flapper.runs"
+    write_exec(
+        root / "bin" / "flapper",
+        f"#!/bin/sh\necho x >> {runs_file}\nexit 1\n",
+    )
+    cfg = td / "cl.yaml"
+    cfg.write_text(
+        "hostname: cltest\n"
+        "mode: server\n"
+        "guardian: false\n"
+        "services:\n"
+        "  - name: flapper\n"
+        "    cmd: [\"/bin/flapper\"]\n"
+        "    respawn: true\n"
+        "    max_restarts: 2\n"
+        "    restart_window_ms: 60000\n"
+    )
+    env = base_env(
+        LEXINIT_ROOT=str(root),
+        LEXINIT_RUN_DIR=str(root / "run"),
+        LEXINIT_CONFIG=str(cfg),
+        LEXINIT_FB=str(td / "nofb"),
+        LEXINIT_PROC_PCI=str(td / "nopci"),
+        LEXINIT_CMDLINE="",
+    )
+    p = subprocess.Popen([str(exe)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    status_path = root / "run" / "lexinit" / "status"
+    try:
+        tripped = False
+        deadline = time.monotonic() + 7.0
+        while time.monotonic() < deadline:
+            check(p.poll() is None, "lexinit exited early during crash-loop test")
+            _, svcs = parse_status(status_path)
+            s = svcs.get("flapper", {})
+            if s.get("state") == "crash_loop" and s.get("pid") == "0" and s.get("restarts") == "2":
+                tripped = True
+                break
+            time.sleep(0.05)
+        check(tripped, f"flapper did not trip crash_loop; status:\n{status_path.read_text() if status_path.exists() else '(missing)'}")
+
+        # Wait past another backoff interval and confirm zero further respawns.
+        time.sleep(1.3)
+        run_count = len(runs_file.read_text().splitlines())
+        check(run_count == 3, f"expected exactly 3 launches (1 initial + 2 respawns), got {run_count}")
+        _, svcs2 = parse_status(status_path)
+        check(svcs2.get("flapper", {}).get("state") == "crash_loop", f"state changed after trip: {svcs2}")
+    finally:
+        out = stop_supervisor(p)
+
+    check("[lexinit] crash-loop breaker tripped for flapper (2 restarts in 60000ms)" in out, out)
+
+
+def test_mutual_guardian(exe: Path, td: Path) -> None:
+    # Part 1: Supervisor spawns sibling guardian and immediately respawns it if killed.
+    root = td / "gd_root"
+    (root / "etc").mkdir(parents=True)
+    (root / "run").mkdir(parents=True)
+    write_exec(root / "bin" / "sleeper", "#!/bin/sh\nexec sleep 30\n")
+    cfg = td / "gd.yaml"
+    cfg.write_text(
+        "hostname: gdtest\n"
+        "mode: server\n"
+        "guardian: true\n"
+        "services:\n"
+        "  - name: sleeper\n"
+        "    cmd: [\"/bin/sleeper\"]\n"
+        "    respawn: true\n"
+    )
+    env = base_env(
+        LEXINIT_ROOT=str(root),
+        LEXINIT_RUN_DIR=str(root / "run"),
+        LEXINIT_CONFIG=str(cfg),
+        LEXINIT_FB=str(td / "nofb"),
+        LEXINIT_PROC_PCI=str(td / "nopci"),
+        LEXINIT_GUARDIAN_TIMEOUT_MS="2000",
+        LEXINIT_CMDLINE="",
+    )
+    p = subprocess.Popen([str(exe)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    status_path = root / "run" / "lexinit" / "status"
+    alert_path = root / "run" / "lexinit" / "guardian.alert"
+    g1 = 0
+    g2 = 0
+    try:
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            sup, _ = parse_status(status_path)
+            if int(sup.get("guardian_pid", "0")) > 0:
+                g1 = int(sup["guardian_pid"])
+                break
+            time.sleep(0.05)
+        check(g1 > 0, f"guardian did not start; status:\n{status_path.read_text() if status_path.exists() else '(missing)'}")
+        os.kill(g1, 0)
+
+        # Kill guardian with SIGKILL and verify lexinit immediately respawns a replacement.
+        os.kill(g1, signal.SIGKILL)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            sup, _ = parse_status(status_path)
+            cand = int(sup.get("guardian_pid", "0"))
+            if cand > 0 and cand != g1:
+                g2 = cand
+                break
+            time.sleep(0.05)
+        check(g2 > 0 and g2 != g1, f"guardian was not respawned after SIGKILL of {g1}")
+        os.kill(g2, 0)
+        check(not alert_path.exists(), f"unexpected guardian.alert during healthy run: {alert_path}")
+    finally:
+        out = stop_supervisor(p)
+
+    check(f"[lexinit] guardian exited pid={g1} signal=9; respawning" in out, out)
+    check(f"[lexinit] spawned guardian pid={g2}" in out, out)
+    check(f"[lexinit] guardian stopped pid={g2}" in out, out)
+    # Confirm guardian is gone after clean supervisor shutdown.
+    try:
+        os.kill(g2, 0)
+        raise AssertionError(f"guardian pid={g2} still alive after supervisor shutdown")
+    except ProcessLookupError:
+        pass
+
+    # Part 2: Standalone --guardian detects heartbeat stall, recovery, and target death.
+    gdir = td / "guardian_standalone"
+    gdir.mkdir(parents=True)
+    hb_file = gdir / "supervisor.hb"
+    hb_file.write_text("1\n")
+    st_alert = gdir / "guardian.alert"
+    st_log = gdir / "guardian.log"
+    dummy = subprocess.Popen(["/bin/sleep", "30"])
+    gp = subprocess.Popen(
+        [
+            str(exe),
+            "--guardian", str(dummy.pid),
+            "--hb", str(hb_file),
+            "--timeout-ms", "300",
+            "--alert", str(st_alert),
+            "--log", str(st_log),
+        ],
+        env=base_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        # Wait for stall alert without touching hb_file.
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            if st_alert.exists() and "alert=supervisor_stalled" in st_alert.read_text():
+                break
+            time.sleep(0.05)
+        check(st_alert.exists(), "guardian did not write stall alert")
+        stall_txt = st_alert.read_text()
+        check("alert=supervisor_stalled" in stall_txt and f"supervisor_pid={dummy.pid}" in stall_txt, stall_txt)
+
+        # Refresh heartbeat and confirm recovery is logged.
+        hb_file.write_text("2\n")
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if st_log.exists() and "heartbeat recovered" in st_log.read_text():
+                break
+            time.sleep(0.05)
+        check(st_log.exists() and "heartbeat recovered" in st_log.read_text(), "guardian did not log heartbeat recovery")
+
+        # Kill target supervisor and verify guardian emits dead alert and exits cleanly (rc=0, no leaks).
+        dummy.kill()
+        dummy.wait(timeout=3)
+        gout, _ = gp.communicate(timeout=3)
+        check(gp.returncode == 0, f"guardian rc={gp.returncode}\n{gout}")
+        dead_txt = st_alert.read_text()
+        check("alert=supervisor_dead" in dead_txt and f"supervisor_pid={dummy.pid}" in dead_txt, dead_txt)
+        check(f"[lexguardian] alert: supervisor pid={dummy.pid} heartbeat_stalled" in gout, gout)
+        check(f"[lexguardian] alert: supervisor pid={dummy.pid} exited" in gout, gout)
+    finally:
+        if dummy.poll() is None:
+            dummy.kill()
+            dummy.wait()
+        if gp.poll() is None:
+            gp.kill()
+            gp.wait()
+
 
 def test_live_supervisor(exe: Path, td: Path) -> None:
     root = td / "live_root"
@@ -331,12 +685,18 @@ def test_live_supervisor(exe: Path, td: Path) -> None:
     log_file = root / "var" / "log" / "lexinit.log"
     check(log_file.exists(), "missing /var/log/lexinit.log")
     check("[lexinit] LEXDESK_READY" in log_file.read_text(), "log missing desktop ready")
+    status_file = root / "run" / "lexinit" / "status"
+    check(status_file.exists(), "missing /run/lexinit/status")
+    status_txt = status_file.read_text()
+    check("supervisor pid=" in status_txt and "mode=desktop" in status_txt, status_txt)
+    check("service=sleeper " in status_txt and "service=oneshot " in status_txt, status_txt)
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="lexinit_test_") as tdn:
         td = Path(tdn)
         exe = td / "lexinit"
+        exe_opt = td / "lexinit_opt"
         env = os.environ.copy()
         env["LXL_LIB"] = str(LXL_LIB)
         r = subprocess.run(
@@ -351,9 +711,25 @@ def main() -> int:
             print(f"FAIL compile rc={r.returncode}\n{r.stdout}\n{r.stderr}", file=sys.stderr)
             return 1
         assert_static_elf(exe)
+        # Also verify the optimized LexOS image build flags (--native -O -L ...).
+        r_opt = subprocess.run(
+            [str(LXLC), str(SOURCE), "--native", "-O", "-L", str(LXL_LIB), "-o", str(exe_opt)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if r_opt.returncode != 0:
+            print(f"FAIL compile -O rc={r_opt.returncode}\n{r_opt.stdout}\n{r_opt.stderr}", file=sys.stderr)
+            return 1
+        assert_static_elf(exe_opt)
         test_self_tests(exe, td)
         test_live_supervisor(exe, td)
-        print("PASS lexdesk lexinit: static ELF + --test self-tests + host supervisor")
+        test_watchdog_hung_service(exe, td)
+        test_crash_loop_breaker(exe, td)
+        test_mutual_guardian(exe, td)
+        print("PASS lexdesk lexinit: static ELF (-O) + --test + supervisor + watchdog + crash-loop + guardian")
     return 0
 
 

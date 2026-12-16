@@ -3,23 +3,32 @@ import "arch"
 import "./pmm"
 import "./tcb"
 import "./uaccess"
+import "./vm"
 
 pub const MEMFD_MAX_PAGES: int = 512
 pub const MEMFD_MAX_BYTES: u64 = 512 * 4096
+pub const MFD_CLOEXEC: u64          = 0x01
+pub const MFD_ALLOW_SEALING: u64    = 0x02
+pub const MFD_NOEXEC_SEAL: u64      = 0x08
+pub const MFD_EXEC: u64             = 0x10
+pub const F_SEAL_SEAL: byte         = 0x01
+pub const F_SEAL_SHRINK: byte       = 0x02
+pub const F_SEAL_GROW: byte         = 0x04
+pub const F_SEAL_WRITE: byte        = 0x08
+pub const F_SEAL_FUTURE_WRITE: byte = 0x10
+pub const F_SEAL_ALL: byte          = 0x1f
 
 pub type MemFdSlot = value record {
     pub used: bool
     pub refCount: byte
     pub flags: byte
-    pub pad: byte
+    pub seals: byte
     pub numPages: u32
     pub size: u64
     pub frameListPhys: u64
 }
 
-fn emptySlot(): MemFdSlot {
-    return MemFdSlot{ used: false, refCount: 0, flags: 0, pad: 0, numPages: 0, size: 0, frameListPhys: 0 }
-}
+fn emptySlot(): MemFdSlot { return MemFdSlot{ used: false, refCount: 0, flags: 0, seals: 0, numPages: 0, size: 0, frameListPhys: 0 } }
 
 fn ensureTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
     if core.memfdTablePhys != 0 { return true }
@@ -57,33 +66,59 @@ fn ensurePages(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, mIdx: int, needPag
 }
 
 pub fn sysCreate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, nameVa: u64, flags: u64): int {
-    if nameVa == 0 { return -14 } // -EFAULT
-    if (flags & ~u64(0x1b)) != 0 { return -22 } // -EINVAL
+    if nameVa == 0 { return -14 }
+    if (flags & ~u64(0x1b)) != 0 { return -22 }
     var nameBuf: [64]byte = [0; 64]
     if uaccess.copyCStringFromUser(pm, core.tcbPtr(idx)[0].regs.cr3, nameVa, mut &nameBuf) < 0 {
-        // Check if string was merely >= 64 chars vs bad pointer: probe byte 0
         var peek: [1]byte = [0; 1]
         if !uaccess.copyFromUser(pm, core.tcbPtr(idx)[0].regs.cr3, nameVa, mut &peek) { return -14 }
     }
     if !ensureTable(core, pm) { return -12 }
     let slots = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)
     var slot = -1
-    for i in 0..tcb.MAX_MEMFDS {
-        if !slots[i].used { slot = i; break }
-    }
-    if slot < 0 { return -24 } // -EMFILE
-    slots[slot] = MemFdSlot{
-        used: true, refCount: 1, flags: byte(flags & 0xff), pad: 0,
-        numPages: 0, size: 0, frameListPhys: 0
-    }
+    for i in 0..tcb.MAX_MEMFDS { if !slots[i].used { slot = i; break } }
+    if slot < 0 { return -24 }
+    let s0: byte = if (flags & MFD_ALLOW_SEALING) == 0 { F_SEAL_SEAL } else { 0 }
+    slots[slot] = MemFdSlot{ used: true, refCount: 1, flags: byte(flags & 0xff), seals: s0, numPages: 0, size: 0, frameListPhys: 0 }
     return slot
+}
+
+pub fn getSeals(core: &tcb.CoreLocal, pm: arch.PhysMapper, mIdxRaw: int): u64 {
+    if core.memfdTablePhys == 0 { return ~u64(8) }
+    let s = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)[mIdxRaw & tcb.MEMFD_MASK]
+    return if s.used { u64(s.seals) } else { ~u64(8) }
+}
+
+fn scanMemfdTasks(core: &tcb.CoreLocal, pm: arch.PhysMapper, flPhys: u64, nPages: int, markRo: bool): bool {
+    if flPhys == 0 || nPages <= 0 { return false }
+    let kCr3 = arch.cr3Phys(core.kernelCr3)
+    for t in 0..core.tcbLoopEnd() {
+        match core.tcbPtrRo(t)[0].state { tcb.TaskState.Free, tcb.TaskState.Zombie { continue } else {} }
+        let tcr3 = arch.cr3Phys(core.tcbPtrRo(t)[0].regs.cr3)
+        if tcr3 != 0 && tcr3 != kCr3 && (core.fdOwner(t) == t || arch.cr3Phys(core.tcbPtrRo(core.fdOwner(t))[0].regs.cr3) != tcr3) &&
+           vm.hasWritableSharedAnyFrame(pm, tcr3, flPhys, nPages, markRo) { return true }
+    }
+    return false
+}
+
+pub fn addSeals(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, mIdxRaw: int, newSeals: u64): u64 {
+    if (newSeals & ~u64(F_SEAL_ALL)) != 0 { return ~u64(21) }
+    if core.memfdTablePhys == 0 { return ~u64(8) }
+    let mIdx = mIdxRaw & tcb.MEMFD_MASK
+    let slots = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)
+    if !slots[mIdx].used { return ~u64(8) }
+    if (slots[mIdx].seals & F_SEAL_SEAL) != 0 { return ~u64(0) }
+    let addB = byte(newSeals & u64(F_SEAL_ALL))
+    if (addB & F_SEAL_WRITE) != 0 && (slots[mIdx].seals & F_SEAL_WRITE) == 0 && scanMemfdTasks(core, pm, slots[mIdx].frameListPhys, int(slots[mIdx].numPages), false) { return ~u64(15) }
+    if (addB & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 { let _ = scanMemfdTasks(core, pm, slots[mIdx].frameListPhys, int(slots[mIdx].numPages), true) }
+    slots[mIdx].seals |= addB
+    return 0
 }
 
 pub fn sizeOf(core: &tcb.CoreLocal, pm: arch.PhysMapper, mIdxRaw: int): u64 {
     if core.memfdTablePhys == 0 { return 0 }
-    let mIdx = mIdxRaw & tcb.MEMFD_MASK
-    let slots = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)
-    return if slots[mIdx].used { slots[mIdx].size } else { 0 }
+    let s = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)[mIdxRaw & tcb.MEMFD_MASK]
+    return if s.used { s.size } else { 0 }
 }
 
 pub fn readFdCr3(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, mIdxRaw: int, offset: u64, userVa: u64, count: u64): u64 {
@@ -129,18 +164,18 @@ pub fn readFdCr3(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, mIdxRa
     return done
 }
 
-pub fn readFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, mIdxRaw: int, offset: u64, userVa: u64, count: u64): u64 {
-    return readFdCr3(core, pm, core.tcbPtr(idx)[0].regs.cr3, mIdxRaw, offset, userVa, count)
-}
+pub fn readFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, mIdxRaw: int, offset: u64, userVa: u64, count: u64): u64 { return readFdCr3(core, pm, core.tcbPtr(idx)[0].regs.cr3, mIdxRaw, offset, userVa, count) }
 
 pub fn writeFdCr3(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, mIdxRaw: int, offset: u64, userVa: u64, count: u64): u64 {
-    if count == 0 { return 0 }
     if core.memfdTablePhys == 0 { return ~u64(8) }
     let mIdx = mIdxRaw & tcb.MEMFD_MASK
     let slots = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)
     if !slots[mIdx].used { return ~u64(8) }
+    if (slots[mIdx].seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 { return ~u64(0) }
+    if count == 0 { return 0 }
     if offset >= MEMFD_MAX_BYTES || count > MEMFD_MAX_BYTES - offset { return ~u64(27) } // -ENOSPC
     let endOff = offset + count
+    if endOff > slots[mIdx].size && (slots[mIdx].seals & F_SEAL_GROW) != 0 { return ~u64(0) }
     let needPages = int((endOff + 4095) >> 12)
     if !ensurePages(core, pm, mIdx, needPages) { return ~u64(11) }
     let frames = pm.sliceMut[u64](slots[mIdx].frameListPhys, MEMFD_MAX_PAGES)
@@ -161,9 +196,7 @@ pub fn writeFdCr3(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, mIdxR
     return done
 }
 
-pub fn writeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, mIdxRaw: int, offset: u64, userVa: u64, count: u64): u64 {
-    return writeFdCr3(core, pm, core.tcbPtr(idx)[0].regs.cr3, mIdxRaw, offset, userVa, count)
-}
+pub fn writeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, mIdxRaw: int, offset: u64, userVa: u64, count: u64): u64 { return writeFdCr3(core, pm, core.tcbPtr(idx)[0].regs.cr3, mIdxRaw, offset, userVa, count) }
 
 pub fn ftruncateFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, mIdxRaw: int, length: u64): u64 {
     if core.memfdTablePhys == 0 { return ~u64(8) }
@@ -172,6 +205,8 @@ pub fn ftruncateFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, mIdxRaw: int, 
     let slots = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)
     if !slots[mIdx].used { return ~u64(8) }
     let oldSize  = slots[mIdx].size
+    let s = slots[mIdx].seals
+    if (s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 || (length < oldSize && (s & F_SEAL_SHRINK) != 0) || (length > oldSize && (s & F_SEAL_GROW) != 0) { return ~u64(0) }
     let newPages = int((length + 4095) >> 12)
     let curPages = int(slots[mIdx].numPages)
     if newPages > curPages {
@@ -201,6 +236,7 @@ pub fn getFrameForMmap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, mIdxRaw: i
     let slots = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)
     if !slots[mIdx].used { return 0 }
     if pageIdx >= int(slots[mIdx].numPages) {
+        if (slots[mIdx].seals & F_SEAL_GROW) != 0 && pageIdx >= int((slots[mIdx].size + 4095) >> 12) { return 0 }
         if !ensurePages(core, pm, mIdx, pageIdx + 1) { return 0 }
     }
     let frames = pm.sliceMut[u64](slots[mIdx].frameListPhys, MEMFD_MAX_PAGES)
@@ -209,8 +245,8 @@ pub fn getFrameForMmap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, mIdxRaw: i
 
 pub fn addRef(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, mIdxRaw: int) {
     if core.memfdTablePhys == 0 { return }
-    let mIdx = mIdxRaw & tcb.MEMFD_MASK
     let slots = pm.sliceMut[MemFdSlot](core.memfdTablePhys, tcb.MAX_MEMFDS)
+    let mIdx = mIdxRaw & tcb.MEMFD_MASK
     if slots[mIdx].used { slots[mIdx].refCount += 1 }
 }
 

@@ -8,20 +8,20 @@
 ## Summary
 
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
-- **Supported:** `209` (54.1%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
-- **Not supported:** `177` (45.9%) — no Linux ABI handler.
-- **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
-- **Linux numbers shadowed by Lexell-native syscalls:** `21` (450, 451, 452, 453, 454, 455, 456, 457, 459, 460, 461, 462, 463, 465, 466, 467, 468, 469, 470, 471, 472).
+- **Supported:** `216` (56.0%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
+- **Not supported:** `170` (44.0%) — no Linux ABI handler.
+- **Lexell-native syscalls:** `22` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
+- **Linux numbers shadowed by Lexell-native syscalls:** `18` (450, 451, 452, 456, 457, 459, 460, 461, 462, 463, 465, 466, 467, 468, 469, 470, 471, 472).
 
 ## How to read the map
 
 - **Supported** means the number has a dispatch arm in `kernel/syscall.lxl` (`onSyscallTrap`) or a helper it calls. Some supported handlers implement a subset of Linux flags/options; check the handler when a program depends on an unusual option.
 - **Not supported** means there is no Linux ABI handler. Unless the row names a native alternative, there is no automatic fallback: it returns `-ENOSYS` (errno `38`), logs `[core 0] -ENOSYS sysno=<n>` to the serial console, and resumes the task.
 - **Serial logging is suppressed** for `get_mempolicy` (239) and `io_uring_setup` (425); both still return `-ENOSYS`.
-- **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked *Not supported (number collision)*: calling one invokes the Lexell-native handler, not `-ENOSYS`. (Linux `458` and `464` have no Lexell handler and do return `-ENOSYS`.)
+- **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked *Not supported (number collision)*: calling one invokes the Lexell-native handler, not `-ENOSYS`. (Linux `453`, `454`, `455`, `458`, and `464` have no Lexell handler and do return `-ENOSYS`.)
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
-## Supported Linux ABI calls (209)
+## Supported Linux ABI calls (216)
 
 The dispatched Linux syscalls in number order. The full table below maps every Linux x86-64 ABI number, including unsupported calls and their behavior.
 
@@ -43,11 +43,12 @@ sethostname, gettid, setxattr, lsetxattr, fsetxattr, getxattr, lgetxattr, fgetxa
 llistxattr, flistxattr, removexattr, lremovexattr, fremovexattr, tkill, time, futex,
 sched_setaffinity, sched_getaffinity, epoll_create, getdents64, set_tid_address, fadvise64,
 clock_settime, clock_gettime, clock_getres, clock_nanosleep, exit_group, epoll_wait, epoll_ctl,
-tgkill, openat, mkdirat, fchownat, newfstatat, unlinkat, renameat, linkat, symlinkat, readlinkat,
-fchmodat, faccessat, pselect6, ppoll, set_robust_list, get_robust_list, sync_file_range, utimensat,
-epoll_pwait, signalfd, timerfd_create, eventfd, fallocate, timerfd_settime, timerfd_gettime,
-accept4, signalfd4, eventfd2, epoll_create1, dup3, pipe2, preadv, pwritev, prlimit64, getcpu,
-renameat2, getrandom, memfd_create, membarrier, copy_file_range, preadv2, pwritev2, statx, rseq,
+tgkill, ioprio_set, ioprio_get, inotify_init, inotify_add_watch, inotify_rm_watch, openat, mkdirat,
+fchownat, newfstatat, unlinkat, renameat, linkat, symlinkat, readlinkat, fchmodat, faccessat,
+pselect6, ppoll, set_robust_list, get_robust_list, sync_file_range, utimensat, epoll_pwait,
+signalfd, timerfd_create, eventfd, fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4,
+eventfd2, epoll_create1, dup3, pipe2, inotify_init1, preadv, pwritev, prlimit64, getcpu, renameat2,
+seccomp, getrandom, memfd_create, membarrier, copy_file_range, preadv2, pwritev2, statx, rseq,
 clone3, close_range, faccessat2
 ```
 
@@ -97,14 +98,14 @@ clone3, close_range, faccessat2
 | 37 | `alarm` | Supported | Handled by the Linux ABI dispatcher. |
 | 38 | `setitimer` | Supported | Handled by the Linux ABI dispatcher. |
 | 39 | `getpid` | Supported | Handled by the Linux ABI dispatcher. |
-| 40 | `sendfile` | Supported | Handled by the Linux ABI dispatcher. |
+| 40 | `sendfile` | Supported | Handled by the Linux ABI dispatcher (4 KiB scratch transfers for VFS file→file, file→`/dev/null`, and file→TCP/UNIX stream socket). |
 | 41 | `socket` | Supported | Handled by the Linux ABI dispatcher. |
 | 42 | `connect` | Supported | Handled by the Linux ABI dispatcher. |
 | 43 | `accept` | Supported | Handled by the Linux ABI dispatcher. |
 | 44 | `sendto` | Supported | Handled by the Linux ABI dispatcher. |
 | 45 | `recvfrom` | Supported | Handled by the Linux ABI dispatcher. |
-| 46 | `sendmsg` | Supported | Handled by the Linux ABI dispatcher. |
-| 47 | `recvmsg` | Supported | Handled by the Linux ABI dispatcher. |
+| 46 | `sendmsg` | Supported | Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET` binary framing, plus `SOL_SOCKET`/`SCM_RIGHTS` FD passing). |
+| 47 | `recvmsg` | Supported | Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_CTRUNC`, `SOL_SOCKET`/`SCM_RIGHTS`, `MSG_CMSG_CLOEXEC`). |
 | 48 | `shutdown` | Supported | Handled by the Linux ABI dispatcher. |
 | 49 | `bind` | Supported | Handled by the Linux ABI dispatcher. |
 | 50 | `listen` | Supported | Handled by the Linux ABI dispatcher. |
@@ -203,7 +204,7 @@ clone3, close_range, faccessat2
 | 138 | `fstatfs` | Supported | Handled by the Linux ABI dispatcher. |
 | 139 | `sysfs` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=139`. |
 | 140 | `getpriority` | Supported | Handled by the Linux ABI dispatcher. |
-| 141 | `setpriority` | Supported | Handled by the Linux ABI dispatcher. |
+| 141 | `setpriority` | Supported | Handled by the Linux ABI dispatcher; maps Linux nice values (`-20..19`) directly to WLM `EnclaveTag` QoS (`<0` → `QOS_LATENCY_SLA`, `0..9` → `QOS_INTERACTIVE`, `>=10` → `QOS_BATCH_BG`). |
 | 142 | `sched_setparam` | Supported | Handled by the Linux ABI dispatcher. |
 | 143 | `sched_getparam` | Supported | Handled by the Linux ABI dispatcher. |
 | 144 | `sched_setscheduler` | Supported | Handled by the Linux ABI dispatcher. |
@@ -263,7 +264,7 @@ clone3, close_range, faccessat2
 | 198 | `lremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 | 199 | `fremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 200–299 (49/100 supported)
+### Syscalls 200–299 (55/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -318,11 +319,11 @@ clone3, close_range, faccessat2
 | 248 | `add_key` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=248`. |
 | 249 | `request_key` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=249`. |
 | 250 | `keyctl` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=250`. |
-| 251 | `ioprio_set` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=251`. |
-| 252 | `ioprio_get` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=252`. |
-| 253 | `inotify_init` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=253`. |
-| 254 | `inotify_add_watch` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=254`. |
-| 255 | `inotify_rm_watch` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=255`. |
+| 251 | `ioprio_set` | Supported | Handled by the Linux ABI dispatcher; maps `IOPRIO_CLASS_RT`/`BE`/`IDLE` directly to WLM `EnclaveTag` QoS (`RT` → `QOS_LATENCY_SLA`, `BE 6..7`/`IDLE` → `QOS_BATCH_BG`). |
+| 252 | `ioprio_get` | Supported | Handled by the Linux ABI dispatcher. |
+| 253 | `inotify_init` | Supported | Handled by the Linux ABI dispatcher. |
+| 254 | `inotify_add_watch` | Supported | Handled by the Linux ABI dispatcher. |
+| 255 | `inotify_rm_watch` | Supported | Handled by the Linux ABI dispatcher. |
 | 256 | `migrate_pages` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=256`. No NUMA policy ABI is implemented. |
 | 257 | `openat` | Supported | Handled by the Linux ABI dispatcher. |
 | 258 | `mkdirat` | Supported | Handled by the Linux ABI dispatcher. |
@@ -361,14 +362,14 @@ clone3, close_range, faccessat2
 | 291 | `epoll_create1` | Supported | Handled by the Linux ABI dispatcher. |
 | 292 | `dup3` | Supported | Handled by the Linux ABI dispatcher. |
 | 293 | `pipe2` | Supported | Handled by the Linux ABI dispatcher. |
-| 294 | `inotify_init1` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=294`. |
+| 294 | `inotify_init1` | Supported | Handled by the Linux ABI dispatcher. |
 | 295 | `preadv` | Supported | Handled by the Linux ABI dispatcher. |
 | 296 | `pwritev` | Supported | Handled by the Linux ABI dispatcher. |
 | 297 | `rt_tgsigqueueinfo` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=297`. |
 | 298 | `perf_event_open` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=298`. No perf-event ABI is implemented. |
 | 299 | `recvmmsg` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=299`. |
 
-### Syscalls 300–399 (11/37 supported)
+### Syscalls 300–399 (12/37 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -382,18 +383,18 @@ clone3, close_range, faccessat2
 | 307 | `sendmmsg` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=307`. |
 | 308 | `setns` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=308`. |
 | 309 | `getcpu` | Supported | Handled by the Linux ABI dispatcher. |
-| 310 | `process_vm_readv` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=310`. Share memory through `mmap`/`PTE_SHARED` or page grants (`SYS_LEXELL_RECV_GRANT` 453). |
-| 311 | `process_vm_writev` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=311`. Share memory through `mmap`/`PTE_SHARED` or page grants (`SYS_LEXELL_RECV_GRANT` 453). |
+| 310 | `process_vm_readv` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=310`. Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319). |
+| 311 | `process_vm_writev` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=311`. Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319). |
 | 312 | `kcmp` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=312`. |
 | 313 | `finit_module` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=313`. No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456). |
 | 314 | `sched_setattr` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=314`. |
 | 315 | `sched_getattr` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=315`. |
 | 316 | `renameat2` | Supported | Handled by the Linux ABI dispatcher. |
-| 317 | `seccomp` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=317`. No seccomp filter ABI; use irreversible capability drops (`SYS_LEXELL_DROP_CAPS` 468) and LexPlex/LexCAS isolation. |
+| 317 | `seccomp` | Supported | Handled by the Linux ABI dispatcher (`SECCOMP_SET_MODE_STRICT`, stacked cBPF `SECCOMP_SET_MODE_FILTER`, `SECCOMP_GET_ACTION_AVAIL`, plus `prctl(PR_SET_SECCOMP/PR_GET_SECCOMP)`). |
 | 318 | `getrandom` | Supported | Handled by the Linux ABI dispatcher. |
-| 319 | `memfd_create` | Supported | Handled by the Linux ABI dispatcher. |
+| 319 | `memfd_create` | Supported | Handled by the Linux ABI dispatcher (`MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `fcntl(F_ADD_SEALS/F_GET_SEALS)` with `F_SEAL_SEAL|SHRINK|GROW|WRITE|FUTURE_WRITE`). |
 | 320 | `kexec_file_load` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=320`. Live kernel replacement uses signed `SYS_LEXELL_KEXEC_CORE` (456) via LexPlex operators. |
-| 321 | `bpf` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=321`. No eBPF subsystem is implemented. |
+| 321 | `bpf` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=321`. No eBPF subsystem is implemented (`seccomp` 317 classic BPF filters are supported). |
 | 322 | `execveat` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=322`. |
 | 323 | `userfaultfd` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=323`. No userfaultfd ABI is implemented. |
 | 324 | `membarrier` | Supported | Handled by the Linux ABI dispatcher. |
@@ -437,15 +438,15 @@ clone3, close_range, faccessat2
 | 444 | `landlock_create_ruleset` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=444`. No Landlock ABI; isolation uses LexPlex/LexCAS teams and per-task capabilities. |
 | 445 | `landlock_add_rule` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=445`. No Landlock ABI; isolation uses LexPlex/LexCAS teams and per-task capabilities. |
 | 446 | `landlock_restrict_self` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=446`. No Landlock ABI; isolation uses LexPlex/LexCAS teams and per-task capabilities. |
-| 447 | `memfd_secret` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=447`. `memfd_create` (319) is supported; secretmem is not. |
+| 447 | `memfd_secret` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=447`. `memfd_create` (319) is supported (including `MFD_ALLOW_SEALING` and `F_ADD_SEALS`/`F_GET_SEALS`); secretmem is not. |
 | 448 | `process_mrelease` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=448`. No process_mrelease ABI is implemented. |
 | 449 | `futex_waitv` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=449`. Use `futex` (202), which is supported. |
 | 450 | `set_mempolicy_home_node` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_SETUP_RINGS`; invokes that handler, not Linux ABI (no `-ENOSYS`). |
 | 451 | `cachestat` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_PARK`; invokes that handler, not Linux ABI (no `-ENOSYS`). |
 | 452 | `fchmodat2` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_SET_ENCLAVE`; invokes that handler, not Linux ABI (no `-ENOSYS`). Use `fchmodat` (268), which is supported. |
-| 453 | `map_shadow_stack` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_RECV_GRANT`; invokes that handler, not Linux ABI (no `-ENOSYS`). |
-| 454 | `futex_wake` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_RELEASE_GRANT`; invokes that handler, not Linux ABI (no `-ENOSYS`). Use `futex` (202), which is supported. |
-| 455 | `futex_wait` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_SHADOW_RECV`; invokes that handler, not Linux ABI (no `-ENOSYS`). Use `futex` (202), which is supported. |
+| 453 | `map_shadow_stack` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=453`. |
+| 454 | `futex_wake` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=454`. Use `futex` (202), which is supported. |
+| 455 | `futex_wait` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=455`. Use `futex` (202), which is supported. |
 | 456 | `futex_requeue` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_KEXEC_CORE`; invokes that handler, not Linux ABI (no `-ENOSYS`). Use `futex` (202), which is supported. |
 | 457 | `statmount` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_KICK`; invokes that handler, not Linux ABI (no `-ENOSYS`). No mount-information API; storage is managed by Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465). |
 | 458 | `listmount` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=458`. No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465). |
@@ -472,10 +473,7 @@ These numbers are LexellKernel's own ABI, not Linux syscalls. They are dispatche
 |---:|---|---|---|
 | 450 | `SYS_LEXELL_SETUP_RINGS` | Attach per-task LexRing SQ/CQ rings and the 2 MiB DMA arena. | `set_mempolicy_home_node` |
 | 451 | `SYS_LEXELL_PARK` | Sleep until a LexRing completion, network frame, or block request arrives. | `cachestat` |
-| 452 | `SYS_LEXELL_SET_ENCLAVE` | Set the task's WLM QoS enclave, deadline, and shadow-pair flags. | `fchmodat2` |
-| 453 | `SYS_LEXELL_RECV_GRANT` | Receive a page grant into the task's address space. | `map_shadow_stack` |
-| 454 | `SYS_LEXELL_RELEASE_GRANT` | Release received grant pages. | `futex_wake` |
-| 455 | `SYS_LEXELL_SHADOW_RECV` | Receive shadow-pair checkpoint events from a primary task. | `futex_wait` |
+| 452 | `SYS_LEXELL_SET_ENCLAVE` | Set the task's WLM QoS enclave, deadline, and trace flags. | `fchmodat2` |
 | 456 | `SYS_LEXELL_KEXEC_CORE` | Live hot-swap the current core to a signed same-schema kernel. | `futex_requeue` |
 | 457 | `SYS_LEXELL_KICK` | Submit/poll or wait on a LexRing chain. | `statmount` |
 | 459 | `SYS_LEXELL_TEST_SOFT_TRAP` | Kernel self-test soft-trap fault-injection helper. | `lsm_get_self_attr` |
@@ -494,10 +492,7 @@ These numbers are LexellKernel's own ABI, not Linux syscalls. They are dispatche
 | 473 | `SYS_LEXELL_SET_VIP_TABLE` | Install a LexWire virtual-IP routing table. | — |
 | 474 | `SYS_LEXELL_SET_SERVICE_CTX` | Configure per-task service/tenant context, identity, and memory limits. | — |
 | 475 | `SYS_LEXELL_NETDEV_ATTACH` | Attach a Ring-3 NIC driver to the Ring-0 L2 frame bridge. | — |
-| 476 | `SYS_LEXELL_BLK3_ATTACH` | Attach a generic Ring-3 block backend to the Ring-3 block frontend. | — |
-| 477 | `SYS_LEXELL_BLK3_KICK` | Kick/poll the generic Ring-3 block frontend. | — |
 | 478 | `SYS_LEXELL_TTY_INJECT` | Inject a byte into the TTY (used by Ring-3 HID drivers). | — |
-| 479 | `SYS_LEXELL_INPUT_PUSH` | Push a batch of 16-byte input events into /dev/input0 (Ring-3 HID drivers). | — |
 
 ## Verification
 

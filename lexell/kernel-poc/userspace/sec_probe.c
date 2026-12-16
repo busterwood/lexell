@@ -420,7 +420,7 @@ static void test_dev_and_pty(void) {
         g_fails = 0;
         CHECK(setresgid(1000, 1000, 1000) == 0, "dev setresgid");
         CHECK(setresuid(1000, 1000, 1000) == 0, "dev setresuid");
-        CHECK_ERR(open("/dev/input0", O_RDONLY), EACCES, "u1000 /dev/input0 EACCES");
+        CHECK_ERR(open("/dev/ps2raw", O_RDONLY), EACCES, "u1000 /dev/ps2raw EACCES");
         CHECK_ERR(open("/dev/fb0", O_RDWR), EACCES, "u1000 /dev/fb0 O_RDWR EACCES");
         CHECK_ERR(open("/dev/fb0", O_RDONLY), EACCES, "u1000 /dev/fb0 O_RDONLY EACCES");
         CHECK_ERR(open("/dev/lexlink0", O_RDONLY), EACCES, "u1000 /dev/lexlink0 EACCES");
@@ -429,28 +429,29 @@ static void test_dev_and_pty(void) {
     }
     wait_child_ok(p1, "dev_unpriv");
 
-    /* Pre-opened /dev/fb0 and /dev/input0 acquired as root STILL allow mmap after dropping privs */
+    /* Pre-opened /dev/fb0 and /dev/ps2raw acquired as root STILL work after dropping privs */
     pid_t p2 = fork();
     CHECK(p2 >= 0, "fork dev hw_auth");
     if (p2 == 0) {
         g_fails = 0;
         int fb_fd = open("/dev/fb0", O_RDWR);
-        int in_fd = open("/dev/input0", O_RDONLY);
+        int in_fd = open("/dev/ps2raw", O_RDONLY | O_NONBLOCK);
         int ll_fd = open("/dev/lexlink0", O_RDONLY);
-        CHECK(in_fd >= 0, "root open /dev/input0");
+        CHECK(in_fd >= 0, "root open /dev/ps2raw");
         CHECK(ll_fd >= 0, "root open /dev/lexlink0");
 
         CHECK(setresgid(1000, 1000, 1000) == 0, "hw_auth setresgid");
         CHECK(setresuid(1000, 1000, 1000) == 0, "hw_auth setresuid");
 
         /* Confirm fresh opens are now denied */
-        CHECK_ERR(open("/dev/input0", O_RDONLY), EACCES, "re-open /dev/input0 denied after drop");
+        CHECK_ERR(open("/dev/ps2raw", O_RDONLY), EACCES, "re-open /dev/ps2raw denied after drop");
         CHECK_ERR(open("/dev/lexlink0", O_RDONLY), EACCES, "re-open /dev/lexlink0 denied after drop");
 
-        /* Confirm retained pre-opened input0 FD still mmaps cleanly */
-        void *in_map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, in_fd, 0);
-        CHECK(in_map != MAP_FAILED, "retained /dev/input0 FD still allows mmap after priv drop");
-        if (in_map != MAP_FAILED) munmap(in_map, 4096);
+        /* Confirm retained pre-opened /dev/ps2raw FD still allows non-blocking read after priv drop */
+        uint8_t pbuf[4];
+        errno = 0;
+        ssize_t pr = read(in_fd, pbuf, sizeof(pbuf));
+        CHECK(pr >= 0 || errno == EAGAIN, "retained /dev/ps2raw FD still allows read after priv drop");
 
         if (fb_fd >= 0) {
             CHECK_ERR(open("/dev/fb0", O_RDWR), EACCES, "re-open /dev/fb0 denied after drop");
@@ -781,7 +782,7 @@ static void test_adversarial_regressions(pid_t parent_pid) {
     }
     unlink("/mnt/hl_a"); unlink("/mnt/hl_b");
 
-    /* 7e. O_RDONLY /dev/fb0 & /dev/input0 mmap + mprotect write/exec upgrade must fail with EACCES */
+    /* 7e. O_RDONLY /dev/fb0 mmap + mprotect write/exec upgrade & /dev/ps2raw O_RDWR must fail with EACCES */
     int fb_ro = open("/dev/fb0", O_RDONLY);
     if (fb_ro >= 0) {
         errno = 0;
@@ -797,17 +798,7 @@ static void test_adversarial_regressions(pid_t parent_pid) {
         }
         close(fb_ro);
     }
-    int in_ro = open("/dev/input0", O_RDONLY);
-    if (in_ro >= 0) {
-        void *im = mmap(NULL, 4096, PROT_READ, MAP_SHARED, in_ro, 0);
-        CHECK(im != MAP_FAILED, "O_RDONLY /dev/input0 PROT_READ MAP_SHARED ok");
-        if (im != MAP_FAILED) {
-            CHECK_ERR(mprotect(im, 4096, PROT_READ | PROT_WRITE), EACCES, "mprotect RO /dev/input0 -> RW EACCES");
-            CHECK_ERR(mprotect(im, 4096, PROT_READ | PROT_EXEC), EACCES, "mprotect RO /dev/input0 -> RX EACCES");
-            munmap(im, 4096);
-        }
-        close(in_ro);
-    }
+    CHECK_ERR(open("/dev/ps2raw", O_RDWR), EACCES, "/dev/ps2raw O_RDWR denied EACCES");
 
     /* 7f. Chroot openat(dirfd, "../../..") escape test (both VFS and LexFS) */
     mkdir("/tmp/sec_jail", 0755);

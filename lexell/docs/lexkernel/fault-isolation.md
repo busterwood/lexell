@@ -1,10 +1,10 @@
-# Task-Only Fault Isolation (`FRR` / `FFDC`) & Tandem-Style Shadow Pairs
+# Task-Only Fault Isolation (`FRR` / `FFDC`) & Ring-3 `lexinit` Supervision
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
 
 In a monolithic C kernel, hundreds of threads mutate shared global structures under nested spinlocks. When an unexpected bounds bug or null dereference fires inside a syscall path, the kernel cannot tell which locks are half-mutated — so its only safe choice is `panic()`, crashing the entire physical machine and every tenant on it.
 
-LexKernel borrows **Functional Recovery Routines (`FRR`)** and **First-Failure Data Capture (`FFDC`)** from IBM z/OS, and **Shadow Process Pairs** from Tandem NonStop, so a software fault stops **one request** instead of the server.
+LexKernel combines **Functional Recovery Routines (`FRR`)** and **First-Failure Data Capture (`FFDC`)** in Ring 0 with **Ring-3 `lexinit` supervision** (heartbeat watchdogs, crash-loop breakers, and a mutual-supervision sibling guardian) so a software fault stops **one request** instead of the server, while keeping failover policy cleanly out of Ring 0.
 
 ---
 
@@ -43,37 +43,34 @@ seq=0 core=0 tick=3 trap=3 qos=2 pid=2 gen=0 sys=459 rip=0x0000000000401e9d wher
 
 ---
 
-## 2. Tandem-Style Shadow Process Pairs (`ENCLAVE_F_SHADOW_PAIR`)
+## 2. Ring-3 Supervision: `lexinit` Heartbeat Watchdog, Crash-Loop Breaker & Sibling Guardian
 
-Isolating a crash to one process keeps the server alive, but critical stateful workers also want sub-millisecond continuity:
+Isolating a crash to one task keeps the kernel alive; keeping single-host services healthy without bloating Ring 0 belongs in **Ring-3 supervision** (`userspace/lexinit.lxl`, **`0` Ring-0 LOC**):
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-shadow-pairs-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../charts/lexkernel-shadow-pairs-light.svg">
-  <img alt="Tandem-style shadow process pairs diagram showing Core 1 primary mirroring completion ring entries over a lock-free queue to a Core 0 hot standby for sub-millisecond failover" src="../charts/lexkernel-shadow-pairs-light.svg">
-</picture>
+- **Per-Service Heartbeat Watchdog (`watchdog_ms`):** Supervised services touch the heartbeat path exposed via `LEXINIT_WATCHDOG_PATH`. If a service deadlocks or stops beating within `watchdog_ms`, `lexinit` escalates cleanly through `SIGTERM → SIGKILL → respawn` to recover stalled workers automatically.
+- **Crash-Loop Circuit Breaker (`max_restarts` / `restart_window_ms`):** Prevents runaway restart storms by tripping a bounded breaker when a service fails repeatedly inside its configured window, rather than burning CPU in an infinite respawn loop.
+- **Atomic Live Status (`/run/lexinit/status`):** Publishes atomic supervision snapshots so operators and probes inspect service state, restart counts, and watchdog status without partial reads.
+- **Mutual-Supervision Sibling Guardian (`lexinit --guardian`):** A dedicated sibling guardian monitors PID 1 `lexinit` itself and writes `guardian.alert` on supervisor failure, closing the single-host supervision loop entirely in user space.
 
-1. A primary worker on Core 1 registers `ENCLAVE_F_SHADOW_PAIR` (`SYS_LEXELL_SET_ENCLAVE = 452`).
-2. Every completion posted to the primary's ring is deterministically teed (`OP_SHADOW_CQE`) across a lock-free SPSC queue to a warm standby process on Core 0 parked in `SYS_LEXELL_SHADOW_RECV (455)`.
-3. If the primary hits either a user-space crash (`SIGSEGV` / `#GP`) or a Ring-0 FRR trap, Core 1 emits `OP_SHADOW_PROMOTE` during task teardown.
-4. The standby on Core 0 takes over at the exact last committed sequence number within **the same scheduler tick (`failover_ms = 0`)**.
+*(For multi-server resilience when an entire physical host loses power, pair Ring-3 `lexinit` with [LexPlex `FenceOnLeaseExpiry`](../lexplex/failover-and-partitions.md) for `2–4 ms` cross-server hot-standby failover.)*
 
 ---
 
 ## 3. Trade-Offs & Boundaries
 
 - **Mid-commit safety fence (`inCommitSection == 1`):** LexKernel never gambles with half-written core tables. Around brief in-place slab/table mutations, kernel code sets `CoreLocal.inCommitSection = 1`. If an assertion ever fired inside that narrow window, LexKernel flushes FFDC and cleanly fences that core (`[FFDC TAINTED]`) rather than resuming potentially inconsistent state.
-- **Single-machine vs. hardware power loss:** Cross-core Shadow Pairs protect against software/task crashes in `< 1 ms` on one host; pair with [LexPlex `FenceOnLeaseExpiry`](../lexplex/failover-and-partitions.md) for `2–4 ms` cross-server failover when an entire physical blade loses power.
+- **Single-machine vs. hardware power loss:** Ring-0 `FRR`/`FFDC` + Ring-3 `lexinit` watchdogs and guardians keep single-host software faults isolated and self-healing without kernel policy bloat; pair with [LexPlex `FenceOnLeaseExpiry`](../lexplex/failover-and-partitions.md) for `2–4 ms` cross-server failover when an entire physical blade loses power.
 
 ---
 
-## 4. Verified Live Telemetry (Gates 15, 19A & 33)
+## 4. Verified Live Telemetry (Gates 15 & 33 + `test_lexdesk_lexinit.py`)
 
 - **Gates 15 & 33 (`FRR` + `inCommitSection`):** Injected Ring-0 index-out-of-bounds traps and panics cleanly killed only the offending task (`SIGABRT`, downstream pipe `EOF`, `0` leaked physical frames, `live_pages == 22`) while sibling processes continued uninterrupted; injected mid-commit traps deterministically fenced the core with `[FFDC TAINTED]`.
-- **Gate 19A (Shadow Pair Promotion):** Hard crash of Core 1 primary promoted Core 0 hot standby at the exact sequence boundary with **`failover_ms = 0`**.
+- **Ring-3 Supervision (`test_lexdesk_lexinit.py`):** Verified per-service `watchdog_ms` stall recovery (`SIGTERM → SIGKILL → respawn`), `max_restarts`/`restart_window_ms` crash-loop breaking, atomic `/run/lexinit/status`, and mutual-supervision `lexinit --guardian` + `guardian.alert`.
 
 ```bash
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
 ```
 
-*Next: [End-to-End WLM SLA Priority & Reserved Hardware Disk Headroom →](sla-scheduling.md)*
+*Next: [End-to-End WLM EEVDF Scheduling, IPC Weight Donation & Reserved SSD Headroom →](sla-scheduling.md)*

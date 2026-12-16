@@ -2,32 +2,32 @@
 #include <assert.h>
 #include <stdarg.h>
 #include <unistd.h>
-static long capture(long number, ...);
-#define syscall capture
+struct input_event;
+static long capture_syscall(long number, ...);
+static void capture_input(const struct input_event *events, size_t n);
+#define syscall capture_syscall
+#define XHCI_HID_TEST_HOOK(ev, n) capture_input((ev), (n))
 #define main xhci_driver_main
 #include "../userspace/xhci_drv.c"
 #undef main
+#undef XHCI_HID_TEST_HOOK
 #undef syscall
 
 static struct input_event captured[32];
 static size_t count;
 static long tty;
-static long capture(long number, ...) {
+static void capture_input(const struct input_event *events, size_t n) {
+    assert(count + n <= 32);
+    memcpy(captured + count, events, n * sizeof(*events));
+    count += n;
+}
+static long capture_syscall(long number, ...) {
     va_list args;
     va_start(args, number);
-    size_t bytes = 0;
-    if (number == SYS_LEXELL_INPUT_PUSH) {
-        struct input_event *events = va_arg(args, struct input_event *);
-        bytes = va_arg(args, size_t);
-        assert(bytes % 16 == 0 && count + bytes / 16 <= 32);
-        memcpy(captured + count, events, bytes);
-        count += bytes / 16;
-    } else {
-        assert(number == SYS_LEXELL_TTY_INJECT);
-        tty = va_arg(args, long);
-    }
+    assert(number == SYS_LEXELL_TTY_INJECT);
+    tty = va_arg(args, long);
     va_end(args);
-    return bytes;
+    return 0;
 }
 
 int main(void) {

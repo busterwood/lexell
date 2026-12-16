@@ -1,4 +1,4 @@
-/* boot/boot.S -- Freestanding x86_64 Limine dynamic N-core (up to 64) bootstrap for LexellKernel */
+/* boot/boot.S -- Freestanding x86_64 Limine dynamic N-core (up to 255) bootstrap for LexellKernel */
 .intel_syntax noprefix
 
 .extern bspMain
@@ -13,6 +13,8 @@
 .extern isr_vfio_irq3
 .extern isr_i8042
 .extern onUserFault
+.extern lex_vvar_page
+.extern lex_vdso_page
 
 /* CoreLocal & SavedRegs/Tcb offsets for Ring-3 exception isolation (must match trap.S & tcb.lxl) */
 .equ CL_KERNEL_RSP,    8
@@ -37,7 +39,8 @@
 .equ CL_TCBS_PHYS,           312
 .equ CL_SOCKETS_PHYS,        320
 .equ CL_VFS_NODES_PHYS,      328
-.equ CL_APIC_IDS,            41432
+.equ CL_PEER_TABLE_VA,       336
+.equ PEER_TABLE_STRIDE,      24576
 .equ TCB_SLAB_BYTES,         0x80000
 .equ SOCK_SLAB_BYTES,        0x10000
 .equ VFS_SLAB_BYTES,         0x10000
@@ -175,7 +178,7 @@ idt_table:
 
 .align 64
 boot_apic_ids:
-    .skip 256
+    .skip 1024
 
 /* =========================================================================
  * 4. BOOT HELPERS & ENTRY POINTS
@@ -576,8 +579,14 @@ _start_bsp:
     and rax, -4096
     mov qword ptr [rbx + 8], rax        /* kernelCr3 */
 
+    lea rax, [rip + lex_vvar_page]
+    mov qword ptr [rbx + 440], rax      /* vdsoVvarVaddr */
+    lea rax, [rip + lex_vdso_page]
+    mov qword ptr [rbx + 448], rax      /* vdsoCodeVaddr */
+
     /* Scan Limine memmap for largest USABLE (type == 0) region */
     mov rax, qword ptr [rip + limine_memmap_resp]
+    mov qword ptr [rbx + 392], rax      /* memmapRespVaddr */
     test rax, rax
     jz .Ldone_memmap
     mov rcx, qword ptr [rax + 8]        /* entry_count */
@@ -602,6 +611,7 @@ _start_bsp:
 .Lsave_mm:
     mov qword ptr [rbx + 16], r9        /* usablePhysBase */
     mov qword ptr [rbx + 24], r8        /* usablePhysLen */
+    mov qword ptr [rbx + 400], r9       /* carvedPhysBase (orig base before arena carve) */
 .Ldone_memmap:
 
     /* Extract Limine boot modules (mod0/mod1/mod2 + optional mod3 "lexfsd") */
@@ -925,6 +935,66 @@ _start_bsp:
     jz .Lsvm_probe_done
     mov byte ptr [r14 + 254], 1         /* svmCapable */
 .Lsvm_probe_done:
+    /* Probe L3/CCD cache sharing shift via CPUID 0x04 (Intel) or 0x8000001D (AMD) -> l3Shift (+408) */
+    mov byte ptr [r14 + 408], 0xff
+    mov eax, 0x80000000
+    xor ecx, ecx
+    cpuid
+    mov r9d, eax                        /* max ext leaf */
+    cmp r15d, 4
+    jb .Ll3_try_amd
+    xor r8d, r8d                        /* subleaf index */
+.Ll3_intel_loop:
+    mov eax, 4
+    mov ecx, r8d
+    cpuid
+    mov edx, eax
+    and edx, 0x1f                       /* cache type */
+    jz .Ll3_try_amd
+    mov edx, eax
+    shr edx, 5
+    and edx, 7                          /* cache level */
+    cmp edx, 3
+    je .Ll3_found
+    inc r8d
+    cmp r8d, 16
+    jl .Ll3_intel_loop
+.Ll3_try_amd:
+    cmp r9d, 0x8000001d
+    jb .Ll3_probe_done
+    xor r8d, r8d
+.Ll3_amd_loop:
+    mov eax, 0x8000001d
+    mov ecx, r8d
+    cpuid
+    mov edx, eax
+    and edx, 0x1f
+    jz .Ll3_probe_done
+    mov edx, eax
+    shr edx, 5
+    and edx, 7
+    cmp edx, 3
+    je .Ll3_found
+    inc r8d
+    cmp r8d, 16
+    jl .Ll3_amd_loop
+    jmp .Ll3_probe_done
+.Ll3_found:
+    shr eax, 14
+    and eax, 0xfff
+    inc eax                             /* maxSharing = ((EAX >> 14) & 0xfff) + 1 */
+    xor cl, cl
+    mov edx, 1
+.Ll3_shift_loop:
+    cmp edx, eax
+    jae .Ll3_store
+    shl edx, 1
+    inc cl
+    cmp cl, 16
+    jb .Ll3_shift_loop
+.Ll3_store:
+    mov byte ptr [r14 + 408], cl        /* l3Shift */
+.Ll3_probe_done:
     /* Harvest 256 bits of hardware TRNG entropy (RDSEED/RDRAND + RDTSC) into hwEntropy[0..3] (+216..247) */
     xor r8d, r8d
 .Lentropy_loop:
@@ -962,7 +1032,7 @@ _start_bsp:
     jl .Lentropy_loop
     pop rbx
 
-    /* Pass 1: Count CPUs (clamped 1..64) and record LAPIC IDs */
+    /* Pass 1: Count CPUs (clamped 1..255) and record LAPIC IDs */
     mov dword ptr [rbx + 88], 1
     mov rax, qword ptr [rip + limine_smp_resp]
     test rax, rax
@@ -979,7 +1049,7 @@ _start_bsp:
     mov r12d, 1                         /* discovered cpuCount (BSP = 1) */
     lea r11, [rip + boot_apic_ids]
 .Lcount_ap:
-    cmp r12d, 64
+    cmp r12d, 255
     jge .Lsave_smp_count
     mov r10, qword ptr [r8 + r9 * 8]
     mov eax, dword ptr [r10 + 4]        /* lapic_id */
@@ -1011,10 +1081,19 @@ _start_bsp:
     mov dword ptr [rbx + 88], r12d
 .Ldone_smp_count:
 
-    /* Dynamic N-core arena, all-to-all N*(N-1)/2 SPSC ring pairs & per-core slabs */
-    mov eax, dword ptr [rbx + 88]       /* cpuCount (1..64) */
+    /* Dynamic N-core arena, adaptive all-to-all N*(N-1)/2 SPSC rings, CorePeerTables & per-core slabs */
+    mov eax, dword ptr [rbx + 88]       /* cpuCount (1..255) */
     mov r12, rax
-    mov r13, rax
+    mov dword ptr [rbx + 428], 256      /* ringSlots = 256 for <= 64 cores */
+    mov r11d, 16512                     /* ringStride = 128 + 256 * 64 */
+    cmp r12d, 64
+    jbe .Lring_stride_ok
+    mov dword ptr [rbx + 428], 64       /* ringSlots = 64 for 65..255 cores */
+    mov r11d, 4224                      /* ringStride = 128 + 64 * 64 */
+.Lring_stride_ok:
+    mov dword ptr [rbx + 432], r11d     /* BootInfo.ringStride */
+    mov dword ptr [rbx + 424], PEER_TABLE_STRIDE
+    mov r13, r12
     shl r13, 18                         /* coreBytes = cpuCount * 262144 */
     mov rcx, r12
     dec rcx
@@ -1024,11 +1103,14 @@ _start_bsp:
     jnz .Lhave_ring_cnt
     mov ecx, 1                          /* ensure >= 1 ring pair even on 1-CPU boot */
 .Lhave_ring_cnt:
-    imul rcx, rcx, 33024                /* ringBytes = max(numPairs, 1) * 33024 */
+    lea rax, [r11 + r11]                /* pairStride = 2 * ringStride */
+    imul rcx, rax                       /* ringBytes = max(numPairs, 1) * pairStride */
     lea r14, [r13 + rcx + 4095]
     and r14, -4096                      /* ringsEndOff rounded up to 4096 */
+    imul rax, r12, PEER_TABLE_STRIDE    /* peerBytes = cpuCount * 24576 (4096-aligned) */
+    lea rdx, [r14 + rax]                /* peersEndOff (4096-aligned) */
     imul rax, r12, SLAB_PER_CORE        /* slabBytes = cpuCount * 480 KiB */
-    lea r10, [r14 + rax]                /* totalCarved (4096-aligned) */
+    lea r10, [rdx + rax]                /* totalCarved (4096-aligned) */
 
     mov r15, qword ptr [rbx + 16]       /* dynPhys = usablePhysBase */
     add qword ptr [rbx + 16], r10       /* usablePhysBase += totalCarved */
@@ -1039,17 +1121,19 @@ _start_bsp:
     mov qword ptr [rbx + 96], r8        /* info.dynArenaBase */
     lea r9, [r8 + r13]                  /* r9 = dynRingBase */
     mov qword ptr [rbx + 104], r9       /* info.dynRingBase */
+    lea rax, [r8 + r14]                 /* dynPeerBase = dynArenaBase + ringsEndOff */
+    mov qword ptr [rbx + 416], rax      /* info.dynPeerBase */
 
-    /* Zero entire carved arena + SPSC rings + per-core slabs */
+    /* Zero entire carved arena + SPSC rings + peer tables + per-core slabs */
     mov rdi, r8
     mov rcx, r10
     shr rcx, 3
     xor eax, eax
     rep stosq
 
-    add r15, r14                        /* r15 = dynSlabPhys = dynPhys + ringsEndOff */
+    add r15, rdx                        /* r15 = dynSlabPhys = dynPhys + peersEndOff */
 
-    /* Initialize per-core GDT, GDTR, TSS, fpuPoolPtr, slabs, apicIds, bootCoreId, activeIdx, tx/rx ring ptrs */
+    /* Initialize per-core GDT, GDTR, TSS, fpuPoolPtr, slabs, peerTableVa/apicIds, bootCoreId, activeIdx, tx/rx rings */
     xor r13d, r13d                      /* k = 0 */
 .Linit_core_loop:
     mov r14, r13
@@ -1088,25 +1172,35 @@ _start_bsp:
     add rax, qword ptr [rbx + 0]
     mov qword ptr [r14 + CL_FPU_POOL_PTR], rax
 
+    imul rdi, r13, PEER_TABLE_STRIDE
+    add rdi, qword ptr [rbx + 416]      /* peerTable(k) */
+    mov qword ptr [r14 + CL_PEER_TABLE_VA], rdi
     lea rsi, [rip + boot_apic_ids]
-    lea rdi, [r14 + CL_APIC_IDS]
-    mov ecx, 32
+    mov ecx, 128                        /* 1024 B = 256 u32 APIC IDs */
     rep movsq
 
+    mov edx, dword ptr [rbx + 432]      /* ringStride */
+    mov r10d, dword ptr [rbx + 428]     /* ringSlots */
+    dec r10d                            /* ringMask */
     test r13, r13
     jz .Linit_core0_rings
     mov rax, r13
     dec rax
-    imul rax, rax, 33024
+    lea rcx, [rdx + rdx]                /* pairStride = 2 * ringStride */
+    imul rax, rcx
     add rax, r9                         /* Ring0ToK */
-    lea rcx, [rax + 16512]              /* RingKTo0 */
+    lea rcx, [rax + rdx]                /* RingKTo0 */
     mov qword ptr [r14 + CL_TX_RING_PTR], rcx
     mov qword ptr [r14 + CL_RX_RING_PTR], rax
+    mov dword ptr [rax + 16], r10d      /* Ring0ToK.ringMask */
+    mov dword ptr [rcx + 16], r10d      /* RingKTo0.ringMask */
     jmp .Lnext_init_core
 .Linit_core0_rings:
     mov qword ptr [r14 + CL_TX_RING_PTR], r9
-    lea rcx, [r9 + 16512]
+    lea rcx, [r9 + rdx]
     mov qword ptr [r14 + CL_RX_RING_PTR], rcx
+    mov dword ptr [r9 + 16], r10d       /* Ring0To1.ringMask */
+    mov dword ptr [rcx + 16], r10d      /* Ring1To0.ringMask */
 .Lnext_init_core:
     inc r13
     cmp r13, r12
@@ -1153,7 +1247,8 @@ _start_bsp:
     /* bspMain(mut &CoreLocal(0), mut &Ring0To1, mut &Ring1To0, &KernelBootInfo) */
     mov rdi, qword ptr [rbx + 96]
     mov rsi, qword ptr [rbx + 104]
-    lea rdx, [rsi + 16512]
+    mov eax, dword ptr [rbx + 432]      /* ringStride */
+    lea rdx, [rsi + rax]
     mov rcx, rbx
     and rsp, -16
     call bspMain

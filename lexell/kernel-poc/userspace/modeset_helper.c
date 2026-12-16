@@ -567,12 +567,13 @@ static int simulate_mode(const struct helper_cfg *cfg) {
         log_lexlink_descriptors(tx.path);
     }
     if (cfg->once) {
-        /* Let LexDesk hot-attach + composite frames; then verify steady-state
-         * physical frame usage does not grow between subsequent intervals. */
+        /* Let LexDesk hot-attach + warm up its 1 Hz telemetry/sparkline cycle,
+         * then verify steady-state physical frame usage does not grow across a
+         * full subsequent interval. */
         log_live_pages();
-        usleep(800000);
+        usleep(1200000);
         log_live_pages();
-        usleep(800000);
+        usleep(1200000);
         log_live_pages();
         close(tx.fd);
         return 0;

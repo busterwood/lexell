@@ -5,7 +5,7 @@ Verifies all six bare-metal blockers end-to-end with ZERO virtio-blk & ZERO virt
   1. Full ECAM PCIe enumeration (NVMe on Bus 01 / RP1, e1000e on Bus 02 / RP2) in /proc/pci.
   2. Ring-3 lexfsd auto-probing /dev/nvme0n1 -> mounting real GPT Partition 2 ext4,
      batched per-core NVMe DMA (SYS_LEXELL_BLK_BATCH), and lexring LXL_OP_BLK_READ_4K
-     + LXL_OP_VERIFY_CRC32C (LXL_KICK_F_WAIT_ONE) over NVMe.
+     (LXL_KICK_F_WAIT_ONE) + user-space hardware crc32q verification over NVMe.
   3. Ring-3 IOMMU-fenced e1000e_drv --bridge attached via SYS_LEXELL_NETDEV_ATTACH (475)
      -> live GARP (interface + VIP failover), UDP SNTP, UDP echo, and HTTP/1.1 TCP server
      verified on the raw L2 Ethernet wire with zero virtio-net.
@@ -73,7 +73,6 @@ GATE60_PROBE_C = r"""
 #define SIOCLEXGARP            0x89F0UL
 
 #define LXL_OP_BLK_READ_4K     1U
-#define LXL_OP_VERIFY_CRC32C   5U
 #define LXL_KICK_F_WAIT_ONE    1U
 #define SQ_MASK                63U
 #define CQ_MASK                255U
@@ -162,6 +161,20 @@ static int net_cfg_eth0(const char *ip_s, const char *mask_s, const char *gw_s, 
     return 0;
 }
 
+static uint32_t crc32c_hw(const uint8_t *buf, size_t len) {
+    uint64_t acc = 0xffffffffULL;
+    const uint64_t *w = (const uint64_t *)buf;
+    size_t nw = len / 8U;
+    for (size_t i = 0; i < nw; i++) {
+        __asm__ volatile("crc32q %1, %0" : "+r"(acc) : "rm"(w[i]));
+    }
+    uint32_t c = (uint32_t)acc;
+    for (size_t i = nw * 8U; i < len; i++) {
+        __asm__ volatile("crc32b %1, %0" : "+r"(c) : "rm"(buf[i]));
+    }
+    return c ^ 0xffffffffU;
+}
+
 static int wait_for_cq(volatile struct RingCtrlPage *ctrl, volatile struct CqEntry *cq,
                        uint32_t expected_idx, int32_t *out_res) {
     for (int spin = 0; spin < 500; spin++) {
@@ -242,7 +255,7 @@ int main(void) {
     close(rfd);
     printf("[gate60] lexfsd_nvme_ext4_ok=1\n");
 
-    /* 3. Verify direct SYS_LEXELL_BLK_BATCH (467) & lexring (LXL_OP_BLK_READ_4K + LXL_OP_VERIFY_CRC32C) on /dev/nvme0n1 */
+    /* 3. Verify direct SYS_LEXELL_BLK_BATCH (467) & lexring (LXL_OP_BLK_READ_4K + user-space crc32q) on /dev/nvme0n1 */
     int nfd = open("/dev/nvme0n1", O_RDONLY);
     if (nfd < 0) { printf("[gate60] FAIL open(/dev/nvme0n1) errno=%d\n", errno); return 1; }
     uint8_t *batch_buf = (uint8_t *)aligned_alloc(4096, 8192);
@@ -287,22 +300,12 @@ int main(void) {
         return 1;
     }
 
-    volatile struct SqEntry *e1 = &sq[sqt & SQ_MASK];
-    memset((void *)e1, 0, sizeof(*e1));
-    e1->opcode = LXL_OP_VERIFY_CRC32C;
-    e1->arenaOffset = 0U;
-    e1->byteLen = 4096U;
-    e1->sectorOrArg = (uint64_t)expected_crc;
-    e1->coroPtr = 0xB102ULL;
-    sqt++;
-    __atomic_store_n(&ctrl->sqTail, sqt, __ATOMIC_RELEASE);
-
-    int32_t res1 = -1;
-    if (wait_for_cq(ctrl, cq, 1U, &res1) != 0 || res1 != 4096) {
-        printf("[gate60] FAIL lexring LXL_OP_VERIFY_CRC32C res=%d\n", res1);
+    uint32_t got_crc = crc32c_hw(arena_mem, 4096U);
+    if (got_crc != expected_crc) {
+        printf("[gate60] FAIL user-space crc32q mismatch got=0x%08x expected=0x%08x\n", got_crc, expected_crc);
         return 1;
     }
-    printf("[gate60] nvme_batch_and_lexring_ok=1 crc=0x%08x\n", expected_crc);
+    printf("[gate60] nvme_batch_and_lexring_ok=1 crc=0x%08x\n", got_crc);
 
     /* 4. Check CMOS RTC seeded CLOCK_REALTIME without pvclock */
     struct timespec ts_boot;

@@ -1,21 +1,21 @@
 # LexKernel
 
-**Mainframe uptime, zero-reboot security upgrades, and twice the usable capacity per server — on standard x86-64 hardware running your existing Linux software.**
+**Mainframe-inspired uptime, microkernel modularity, and zero-reboot security upgrades — on standard x86-64 hardware running your existing Linux software.**
 
-Linux powers most of the internet because it runs everywhere — and because engineering teams have learned to work around its limits by **buying twice as many servers as they need, rebooting machines for updates, and building sprawling clusters to survive crashes**.
+Linux powers most of the internet because it runs everywhere — and because engineering teams have learned to work around its limits by **rebooting servers for kernel updates, keeping generous headroom against tail-latency spikes, and building sprawling clusters to absorb single-driver crashes**.
 
-Those everyday workarounds carry a huge hidden cost:
+Those everyday workarounds carry a real operational cost:
 
 - **Security updates force downtime and reboots** — patching a traditional OS kernel means draining active users off the server, rebooting, and waiting minutes for apps and caches to warm back up.
-- **One OS or driver bug crashes the whole machine** — with 30+ million lines of device drivers, filesystems, and core OS code sharing one giant pool of memory, a single bug takes down every app and user on the host.
-- **You pay for twice the servers you actually need** — production Linux fleets routinely add new servers at **50%–60% CPU** because beyond that point, internal lock contention and background disk writes cause customer response times to spike unpredictably.
+- **One OS or driver bug crashes the whole machine** — with 30+ million lines of device drivers, filesystems, and core OS code sharing one privileged address space, a single bug takes down every app and user on the host.
+- **Background I/O and lock contention spike tail latency** — when backups, log compaction, or analytics jobs saturate disk queues and shared kernel locks, foreground response times degrade unpredictably.
 
-Fifty years ago, mainframes solved these exact problems because **rebooting was unacceptable and leaving half your hardware idle was unthinkable**. **LexKernel** brings those proven ideas to ordinary x86-64 servers in a clean, memory-safe kernel written in [Lexell](README.md) (**~48,000 lines of core code**, permanently capped under `50,000` LOC), without mainframe prices and without forcing you to rewrite your existing Linux programs. *(And when you run multiple servers, LexKernel pairs directly with **[LexPlex](LEXPLEX.md)** to replace Kubernetes and Docker in under 1 MB of RAM.)*
+**LexKernel** combines two proven operating-system traditions — **mainframe-style fault containment and workload prioritization** with **modular microkernel isolation and self-healing user-space services** — in a clean, memory-safe kernel written in [Lexell](README.md) (**under 50,000 lines of core code**), while still running your existing Linux programs unmodified. *(And when you run multiple servers, LexKernel pairs directly with **[LexPlex](LEXPLEX.md)** to replace Kubernetes and Docker in under 1 MB of RAM.)*
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-compare-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-compare-light.svg">
-  <img alt="Comparison of Traditional Monolithic Linux vs LexKernel across live upgrades, fault isolation, lock-free scaling, usable server capacity, and driver safety" src="lexell/docs/charts/lexkernel-compare-light.svg">
+  <img alt="Comparison of Traditional Monolithic Linux vs LexKernel across fault containment, live upgrades, lock-free scaling, background load, pluggable drivers, and service recovery" src="lexell/docs/charts/lexkernel-compare-light.svg">
 </picture>
 
 ---
@@ -24,7 +24,7 @@ Fifty years ago, mainframes solved these exact problems because **rebooting was 
 
 **The problem today:** Patching a Linux kernel is risky and disruptive. Because hundreds of internal background threads sit paused mid-task inside old kernel code, live-patching is fragile — so operations teams drain customer traffic and reboot servers instead.
 
-**How LexKernel solves it:** LexKernel runs **zero background kernel threads**. Between requests, every CPU core returns to a completely clean slate with all state stored in one compact, version-checked table. To apply a security update, LexKernel verifies the **post-quantum cryptographic signature** (`Ed25519 + ML-DSA-87` by default, or pure `ML-DSA-87` in CNSA 2.0 strict mode, over `SHA-384`), loads the new kernel into memory, and rolls CPU cores onto it one by one in **~1 millisecond** — **zero reboot, zero dropped web requests, zero closed files or database connections**.
+**How LexKernel solves it:** LexKernel runs **zero background kernel threads**. Between requests, every CPU core returns to a completely clean slate with all state stored in one compact, version-checked table. To apply a security update, LexKernel verifies the **post-quantum cryptographic signature**, loads the new kernel into memory, and rolls CPU cores onto it one by one in **~1 millisecond** — **zero reboot, zero dropped web requests, zero closed files or database connections**.
 
 ```mermaid
 sequenceDiagram
@@ -34,7 +34,7 @@ sequenceDiagram
 
     Note over App: Actively serving web & database traffic...
     App->>C0: Apply post-quantum signed OS update (v2)
-    C0->>C0: Verify ML-DSA-87 + Ed25519 signature & ABI
+    C0->>C0: Verify post-quantum signature & ABI
     C0->>C1: Switch Core 1 cleanly between tasks
     C1-->>C0: Core 1 now running v2
     C0->>C0: Switch Core 0 cleanly between tasks
@@ -46,84 +46,83 @@ sequenceDiagram
 
 ---
 
-## 2. An OS or driver bug stops one request — never the whole server
+## 2. Modular, self-healing user-space services — a bug stops one service, never the server
 
-**The problem today:** Over 70% of Linux is device drivers and filesystem code running inside the most privileged part of the operating system. If a single bug triggers anywhere inside a network driver, disk parser, or system call, the entire server panics and drops every connected user.
+**The problem today:** Over 70% of Linux is device drivers and filesystem code running inside the most privileged part of the operating system. If a single bug triggers anywhere inside a network driver, USB controller, or filesystem, the entire server panics and drops every connected user.
 
-**How LexKernel solves it:** Three layers of fault isolation keep the machine online:
-- **Isolated CPU cores:** Every CPU core operates as an independent island with its own memory pool. If an unexpected error occurs while handling a request, LexKernel saves a complete diagnostic snapshot, terminates **only that one task**, and keeps every other user and application running.
-- **Sub-millisecond hot-standby processes:** Critical services can mirror their progress to a live shadow partner on another core that takes over instantly if the primary crashes.
-- **Restartable user-space drivers & filesystems:** Complex hardware drivers (network cards, USB) and standard Linux `ext4` disk storage run *outside* the core kernel as ordinary, hardware-fenced applications. If a driver or filesystem ever crashes, LexKernel restarts it in milliseconds, replays any pending disk journal entries, and stays online.
-- **Fail-closed kernel network fencing:** Multi-team services are isolated directly in Ring 0 with per-route access bitmasks (`-EACCES` on unauthorized cross-team or management traffic) — zero firewall rule bloat and zero proxy sidecars.
+**How LexKernel solves it:** Complex subsystems live *outside* the kernel as ordinary, restartable user-space services, backed by four layers of containment:
+
+- **Pluggable user-space resource managers:** Filesystems (`ext4`), USB storage, input decoding, and custom devices register paths cleanly into the normal POSIX namespace behind one uniform, pipelined shared-memory channel — even stacking on top of each other (such as user-space `ext4` running over user-space USB storage) without adding bloat to the core kernel.
+- **Hardware-fenced drivers:** Network cards, USB controllers, and storage devices talk to their user-space drivers through a CPU hardware memory fence (IOMMU) that physically blocks any misbehaving card from touching the OS or other applications.
+- **Self-healing supervision in user space:** Rather than cramming failover policy into the kernel, the system supervisor watches every service with active heartbeats, restarts crashed or stalled drivers in milliseconds, breaks crash loops automatically, and runs alongside a sibling guardian that monitors the supervisor itself.
+- **Task-only kernel fault recovery & modular builds:** Every CPU core operates as an independent island; an unexpected kernel fault records a diagnostic snapshot and stops **only that one task**. Headless server builds also strip out desktop and virtualization modules completely.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
-  <img alt="Hardware cards fenced by CPU memory protection talking to restartable user-space driver apps above a tiny under-50,000-line core kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
+  <img alt="Hardware cards fenced by CPU memory protection talking to restartable user-space driver and filesystem processes above a compact core kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
 </picture>
 
-→ *How it works under the hood:* **[Task-Only Fault Recovery & Shadow Pairs](lexell/docs/lexkernel/fault-isolation.md)** · **[Hardware-Fenced User-Space Drivers & Crash-Safe `ext4` Storage](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
+→ *How it works under the hood:* **[Task-Only Fault Isolation & Ring-3 Supervision](lexell/docs/lexkernel/fault-isolation.md)** · **[Hardware-Fenced Drivers, Pluggable Resource Managers & Crash-Safe `ext4`](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
 
 ---
 
-## 3. Cut your server bill in half — predictable speed even at high load
+## 3. Predictable tail latency even under heavy background load
 
-**The problem today:** Most cloud fleets buy twice as many servers as their average traffic requires so CPUs hover around 50% utilization. Why? Because as soon as a background backup, log compaction, or analytics job kicks in, it floods the solid-state drive queue — forcing urgent customer requests to wait behind bulk background writes.
+**The problem today:** On mixed workloads, foreground response times often spike well before a server runs out of CPU — a background backup, build, or compaction job floods the SSD hardware queue, or starves a shared filesystem process, leaving urgent customer requests stuck behind bulk work.
 
-**How LexKernel solves it:** Every piece of work in LexKernel carries an explicit **Service-Level Priority** (*Critical*, *Latency-Sensitive*, *Interactive*, or *Background*) all the way from the application down to the physical storage drive. LexKernel **permanently reserves 25% of hardware SSD slots** exclusively for urgent requests — so even when background jobs run flat-out at 100%, customer response times stay fast and predictable.
+**How LexKernel solves it:** Priorities follow work end-to-end from the application across user-space servers all the way down to flash silicon:
+
+- **Fair deadline scheduling:** Every task runs under a lock-free per-core fair-deadline scheduler (`EEVDF`) unified with explicit service classes (*Critical*, *Latency-Sensitive*, *Interactive*, and *Background*) and standard Linux priorities — giving urgent work fast response times without starving background jobs.
+- **Automatic priority inheritance across services:** When an urgent request calls into a user-space filesystem, device manager, or local server, its scheduling weight temporarily travels with the request so background traffic can never cause priority inversion inside user-space OS services.
+- **Reserved hardware SSD headroom:** Out of every storage queue, **25% of hardware slots remain permanently reserved** for urgent requests — keeping foreground P99 latency steady even while background jobs saturate disk and CPU at 100%.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-wlm-dma-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-wlm-dma-light.svg">
-  <img alt="Priority queues and 25% permanently reserved hardware SSD slots keeping customer tail latency flat even under 100% background disk saturation" src="lexell/docs/charts/lexkernel-wlm-dma-light.svg">
+  <img alt="Per-core EEVDF scheduling, priority inheritance, and 25% permanently reserved hardware SSD slots keeping foreground tail latency flat under 100% background saturation" src="lexell/docs/charts/lexkernel-wlm-dma-light.svg">
 </picture>
 
-→ *How it works under the hood:* **[End-to-End SLA Priority & Reserved Hardware Disk Headroom](lexell/docs/lexkernel/sla-scheduling.md)**
+→ *How it works under the hood:* **[End-to-End WLM EEVDF Scheduling, IPC Weight Donation & Reserved SSD Headroom](lexell/docs/lexkernel/sla-scheduling.md)**
 
 ---
 
-## 4. Over 3× faster multi-core scaling — zero internal locks, zero wasted copies
+## 4. Zero-lock scaling across modern multi-socket servers
 
-**The problem today:** As servers add more CPU cores, traditional kernels spend more and more time waiting on internal locks (`spinlocks` and `mutexes`) and copying data back and forth between applications and the OS on every disk read and network send.
+**The problem today:** As servers grow to dozens or hundreds of CPU cores across multiple NUMA sockets, traditional kernels spend increasing time contending on internal spinlocks, bouncing cache lines across sockets, and polling idle queues.
 
-**How LexKernel solves it:** Every LexKernel build is automatically verified to contain **zero CPU lock instructions**. Cores coordinate through fast, lock-free message queues and pass large buffers between applications by **sharing physical memory pages directly (zero bytes copied)**. High-throughput apps like [LexDB](LEXDB.md) can even submit a complete *read from disk → verify data checksum → send to network* pipeline in a single step without crossing back and forth across the OS boundary. In head-to-head virtual machine benchmarks at fixed 3.8 GHz, LexKernel scales **3.3× faster across cores than Linux 7.3.6** and runs [LexDB](LEXDB.md) OLTP queries **22% faster**.
+**How LexKernel solves it:** Every LexKernel build is automatically verified to contain **zero internal CPU locks**. Up to **255 CPU cores** each operate as an independent shared-nothing island backed by their own local NUMA memory pool, coordinating through lock-free peer queues with a compact pending-work summary so cores never waste cycles polling quiet peers. Fast user-space timekeeping, automatic cross-core process spreading, zero-copy read-only cache sharing, and direct DMA I/O rings keep throughput high — letting unmodified **`.NET 10` Kestrel workloads already run faster than on Linux 7.3.6** (`1.15×` faster workload time) on identical KVM hardware.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
-  <img alt="Head-to-head benchmark chart at fixed 3.8 GHz comparing LexKernel vs Linux 7.3.6 on cross-core IPC, verified disk-to-network serving, and tail latency under disk saturation" src="lexell/docs/charts/lexkernel-bench-vs-linux-light.svg">
-</picture>
-
-→ *How it works under the hood:* **[Zero-Lock Cores, Zero-Copy Memory Sharing, Chained I/O & Linux 7.3.6 Benchmarks](lexell/docs/lexkernel/zero-lock-io.md)**
+→ *How it works under the hood:* **[Zero-Lock 255-Core NUMA Scaling, Zero-Copy Sharing & `LexRing` I/O](lexell/docs/lexkernel/zero-lock-io.md)**
 
 ---
 
 ## 5. Run your existing Linux software today — no rewrites required
 
-**The problem today:** Experimental operating systems almost always fail an obvious real-world test: nobody wants to throw away years of battle-tested applications, databases, and tools just to get a better kernel.
+**The problem today:** Clean-slate microkernels and experimental operating systems almost always stumble on the same real-world obstacle: nobody wants to rewrite years of battle-tested applications, runtimes, and databases just to adopt a better OS.
 
-**How LexKernel solves it:** LexKernel runs **unmodified Linux x86-64 programs** out of the box alongside native Lexell applications, while cleanly preserving full 256-bit AVX2 vector state (`XSAVE64`) and Linux `ucontext_t` `SIGSEGV` register recovery per user task so workloads like **Rust (`tokio`/`axum`/`rustls`)**, **OpenJDK 21 LTS (HotSpot C1/C2 + G1GC + Virtual Threads)**, **Ruby 3.4 `--yjit`**, **Python 3.14 (`asyncio` + `sqlite3`)**, **Git 2.56 (`git-remote-https` TLS 1.3 + `git-http-backend`)**, **Go 1.27**, multi-process **PostgreSQL 18.7**, **Node.js v26** (V8 JavaScript engine), `bash`, `curl`, `sqlite3`, BusyBox, and native [LexDB](LEXDB.md) run at full speed without touching SIMD registers inside the kernel — reading and writing standard Linux `ext4` disks (with `flock`/`fcntl` byte-range locks and `xattr`) that mount cleanly on both LexKernel and Linux.
+**How LexKernel solves it:** LexKernel runs **unmodified Linux x86-64 binaries** out of the box alongside native Lexell applications — including **Rust**, **OpenJDK 21 LTS**, **.NET 10**, **Ruby 3.4**, **Python 3.14**, **Git**, **Go**, **PostgreSQL**, **Node.js**, **SQLite**, `bash`, `curl`, and BusyBox — reading and writing standard Linux `ext4` disks that mount cleanly on both LexKernel and Linux.
 
-→ *How it works under the hood:* **[Linux Binary Compatibility (209 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Full Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
+→ *How it works under the hood:* **[Linux Binary Compatibility (216 Syscalls) & Benchmarks vs. Linux 7.3.6](lexell/docs/lexkernel/linux-compatibility.md)** · **[Full Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 
 ---
 
-## 6. Silent idle CPUs, `< 1 ms` cloud startup & built-in virtual machines
+## 6. Silent idle CPUs, sub-millisecond cloud startup & built-in virtual machines
 
-**The problem today:** Standard cloud servers waste energy waking idle CPU cores hundreds of times per second just to run timer checks, spend **10 to 30 seconds** running Python startup scripts before a new cloud VM can accept traffic, and require heavy software stacks to host virtual machines.
+**The problem today:** Standard cloud servers wake idle CPU cores hundreds of times per second just to check timers, spend 10 to 30 seconds running cloud startup scripts before accepting traffic, and require heavy extra stacks to host isolated virtual machines.
 
 **How LexKernel solves it:**
-- **Zero wakeups when idle:** Idle CPU cores turn off periodic timers completely (**0 wakeups per second**), saving datacenter power and leaving maximum thermal Turbo headroom for busy cores while waking in under half a millisecond when traffic arrives.
+- **Zero wakeups when idle:** Idle CPU cores turn off periodic timers completely (**0 wakeups per second**), saving datacenter power and preserving thermal Turbo headroom for busy cores while waking in under half a millisecond when traffic arrives.
 - **Sub-millisecond cloud boot:** Built-in cloud setup configures networking, hostnames, and hardware randomness in **0.62 milliseconds** — and flushes disks cleanly on cloud power-down signals.
-- **Built-in lightweight virtualization:** Hosts isolated hardware virtual machines directly with memory-speed (`9–13 µs`) guest-to-host communication.
+- **Optional built-in virtualization:** Hosts isolated hardware virtual machines with memory-speed guest-to-host communication (and compiles out completely in headless server builds).
 
-→ *How it works under the hood:* **[Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization](lexell/docs/lexkernel/power-cloud-and-vm.md)**
+→ *How it works under the hood:* **[Tickless Idle, Sub-Millisecond Cloud Boot, Server Profile & Built-In `LexVM`](lexell/docs/lexkernel/power-cloud-and-vm.md)**
 
 ---
 
 ## Running more than one server? Meet LexPlex
 
-When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPlex](LEXPLEX.md)** builds directly on LexKernel to replace Kubernetes, Docker, `etcd`, CoreDNS, and Envoy in a single **`652 KB` daemon** — adding **2–4 ms automatic server failover**, **zero-reboot post-quantum signed canary OS rollouts**, **4 ms deduplicated Linux container deployments**, **mandatory post-quantum cryptography (`Ed25519 + ML-DSA-87`, `X25519 + ML-KEM-1024`, plus one-switch `cnsa2-strict` CNSA 2.0 mode)**, and **built-in `*.lex` DNS with cross-server priority routing**.
+When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPlex](LEXPLEX.md)** builds directly on LexKernel to replace Kubernetes, Docker, `etcd`, CoreDNS, and Envoy in a single **`652 KB` daemon** — adding **2–4 ms automatic server failover**, **zero-reboot post-quantum signed canary OS rollouts**, **4 ms deduplicated Linux container deployments**, **mandatory post-quantum cryptography**, and **built-in `*.lex` DNS with cross-server priority routing**.
 
 → **[Explore LexPlex (Top-Level Cluster Overview)](LEXPLEX.md)**
 
@@ -134,48 +133,41 @@ When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPle
 | What matters in production | Traditional Monolithic Linux | LexKernel |
 |---|---|---|
 | **OS kernel security updates** | Drain traffic & reboot (or fragile livepatch) | **~1 ms post-quantum signed live update** (`0` dropped requests, `0` reboot) |
-| **OS or driver bug blast radius** | Whole server panics & drops all users | **1 task stopped**; drivers & `ext4` restart in milliseconds |
-| **Safe server CPU utilization** | Often capped at 50–60% to protect tail latency | **High utilization** via end-to-end SLA priority + 25% reserved SSD slots |
-| **Multi-core internal locks** | Thousands of contended spinlocks & mutexes | **Zero locks** (automatically verified on every build) |
-| **Core kernel codebase size** | 30,000,000+ lines in privileged kernel mode | **Under 50,000 lines** (`48,635` LOC; drivers & filesystems in user space) |
-| **Post-quantum security** | Manual opt-in; classical crypto by default | **Mandatory Hybrid PQC (`ML-DSA-87` + `ML-KEM-1024`, CNSA 2.0 ready)** + fail-closed Ring-0 ACLs |
+| **OS or driver bug blast radius** | Whole server panics & drops all users | **1 task stopped**; user-space drivers & `ext4` restart in milliseconds |
+| **Driver & filesystem architecture** | 30M+ lines of privileged kernel code | **Pluggable user-space resource managers** above a `< 50,000`-line core |
+| **Service health & recovery** | External tools; crashed kernel drivers need reboot | **Self-healing user-space watchdog & guardian** recover stalled services in ms |
+| **Tail latency under background load** | Requires careful tuning to avoid queue stalls | **Bounded P99 under saturation** via EEVDF + priority inheritance + 25% reserved SSD slots |
+| **Multi-core internal locks** | Thousands of contended spinlocks & mutexes | **Zero locks** (NUMA-aware scaling up to `255` cores, verified every build) |
+| **Post-quantum security** | Manual opt-in; classical crypto by default | **Mandatory Hybrid PQC** + fail-closed kernel network fencing |
 | **Idle CPU wakeups** | Hundreds of timer ticks per second | **Zero wakeups/sec** (true tickless idle) |
 | **Cloud VM provisioning** | 10 – 30 s Python `cloud-init` boot scripts | **0.62 ms** built-in cloud provisioning |
-| **Existing Linux applications** | Native | **Unmodified Linux x86-64 binaries** (Rust, Go, Ruby, Python, OpenJDK, PostgreSQL, Node.js) |
+| **Existing Linux applications** | Native | **Unmodified Linux x86-64 binaries** (.NET 10, OpenJDK, Rust, Go, PostgreSQL, Node.js, Python, Ruby) |
 
 ---
 
 ## Try it yourself
 
-Every commit compiles directly with Lexell (`0` GCC required for the kernel) and runs **67+ live virtual-machine verification gates** (plus native LexDesk/USB/multi-head gates) and **8 head-to-head benchmark suites against Linux 7.3.6**:
+Every commit compiles directly with Lexell (`0` GCC required for the kernel) and runs a full suite of live QEMU/KVM verification gates and head-to-head runtime benchmarks against Linux 7.3.6:
 
 ```bash
-# Run all 47 single-server live QEMU/KVM verification gates (Gates 0–46)
+# Run single-server live QEMU/KVM verification gates (core, NUMA, 72-vCPU, resource managers)
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 
-# Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-core scaling tests (Gates 53–55, 58)
+# Run unmodified Go, PostgreSQL, Node.js & 16-core scaling tests
 python3 lexell/kernel-poc/tests/test_server_software.py
 
-# Run bare-metal PCIe NVMe + hardware-fenced Intel Ethernet driver test (Gate 60)
+# Run bare-metal PCIe NVMe + hardware-fenced Intel Ethernet driver test
 python3 lexell/kernel-poc/tests/test_bare_metal.py
 
-# Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites (fixed 3.8 GHz)
-python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
+# Run 8-runtime head-to-head LexKernel vs. Linux 7.3.6 KVM benchmarks
+python3 lexell/kernel-poc/benchmarks/run_runtimes_vs_linux.py
 
-# Build a bootable 64-bit UEFI disk image & boot an interactive console
-bash lexell/kernel-poc/scripts/build_uefi_disk.sh /tmp/lexell-os.img
-bash lexell/kernel-poc/scripts/run_interactive.sh
-
-# Build a pure-UEFI USB stick image (persistent ext4 rootfs + BusyBox shell +
-# USB hub/HID keyboard + xHCI BOT mass-storage /dev/sda) and test it in OVMF
+# Build and test a pure-UEFI USB stick image (stacked user-space ext4 over user-space USB storage)
 bash lexell/kernel-poc/scripts/build_usb_image.sh /tmp/lexell-usb.img
 python3 lexell/kernel-poc/tests/test_usb_boot.py
 
-# Build and validate a bootable LexOS desktop image (LexDesk native /dev/fb0 + /dev/input0)
-bash lexell/kernel-poc/scripts/build_lexos_image.sh \
-  --size 512M --mode desktop --resolution 1280x800x32 --out /tmp/lexos.img
-bash lexell/kernel-poc/scripts/build_lexos_image.sh --check --out /tmp/lexos.img
-python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
+# Test the LexOS supervisor (watchdog, crash-loop protection & sibling guardian)
+python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
 ```
 
 ---
@@ -183,11 +175,11 @@ python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
 ## Engineering Deep Dives (Level 2)
 
 1. **[Millisecond Live Kernel Hot-Swap & In-Guest Self-Compilation](lexell/docs/lexkernel/live-hotswap.md)**
-2. **[Task-Only Fault Isolation (`FRR` / `FFDC`) & Tandem-Style Shadow Pairs](lexell/docs/lexkernel/fault-isolation.md)**
-3. **[End-to-End WLM SLA Priority & Reserved Hardware Disk Headroom](lexell/docs/lexkernel/sla-scheduling.md)**
-4. **[Zero-Lock Cores, Zero-Copy Page Grants, Chained I/O & Linux 7.3.6 Benchmarks](lexell/docs/lexkernel/zero-lock-io.md)**
-5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`) & Crash-Safe `ext4` Storage (`lexfsd`)](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
-6. **[Linux Binary Compatibility (209 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
-7. **[Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization](lexell/docs/lexkernel/power-cloud-and-vm.md)**
-8. **[Full Verification & Live KVM Gate Matrix (Gates 0–66 + LexDesk)](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
-9. **[LexDesk & LexOS: Native Desktop on LexellKernel](LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` PID 1, `lexpkg`/LexCAS, `/dev/fb0` + `/dev/input0`, multi-head GOP/DP MST and `--desk` keybindings ([technical reference](lexell/kernel-poc/docs/LEXDESK.md)).
+2. **[Task-Only Fault Isolation (`FRR` / `FFDC`) & Ring-3 `lexinit` Supervision](lexell/docs/lexkernel/fault-isolation.md)**
+3. **[End-to-End WLM EEVDF Scheduling, IPC Weight Donation & Reserved SSD Headroom](lexell/docs/lexkernel/sla-scheduling.md)**
+4. **[Zero-Lock 255-Core NUMA Scaling, Zero-Copy Sharing & `LexRing` I/O](lexell/docs/lexkernel/zero-lock-io.md)**
+5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`), Generic Resource Manager & Crash-Safe `ext4`](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
+6. **[Linux Binary Compatibility (216 Syscalls) & Runtime Benchmarks](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
+7. **[Tickless Idle, Sub-Millisecond Cloud Boot, Modular Server Profile & Built-In `LexVM`](lexell/docs/lexkernel/power-cloud-and-vm.md)**
+8. **[Full Verification & Live KVM Gate Matrix](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
+9. **[LexDesk & LexOS: Native Desktop on LexellKernel](LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` supervisor, `lexpkg`/LexCAS, user-space input & multi-head display ([technical reference](lexell/kernel-poc/docs/LEXDESK.md)).

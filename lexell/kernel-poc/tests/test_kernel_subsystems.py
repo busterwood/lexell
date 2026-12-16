@@ -31,7 +31,7 @@ import "./uart"
 import "./wlm"
 import "./sched"
 import "./vfs"
-import "./kbd"
+import "./ps2"
 import "./fb"
 import "./uaccess"
 import "./iommu"
@@ -44,8 +44,8 @@ import "./net"
 import "./syscall_net"
 import "./pty"
 import "./vm_ept"
-import "./blk3"
-import "./blk3_ops"
+import "./shmpin"
+import "./proc"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -270,153 +270,86 @@ fn runStep10(
     return 0
 }
 
-pub fn runStep17Blk3(
-    core0: mut &tcb.CoreLocal,
+pub fn runStep17ShmPin(
     pm: arch.PhysMapper,
     fsPool: mut &pmm.FramePool,
-    shmBase: u64,
-    cr3Phys: u64
+    shmBase: u64
 ): i32 {
-    // USB-block / generic Ring-3 block frontend SHM contract regressions
-    // (exercise core.blk3.pinShm directly, not the LexFS pin helper).
-    core0.blk3.resetEmpty()
-    let cr3Blk = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1730 } }
-    for p in 0..blk3.BLK3_SHM_PAGES {
+    // Shared-SHM page pinning security contract regressions
+    // (exercise shmpin.pinSharedPages / shmpin.unpinSharedPages directly).
+    let shmPages: int = 17
+    var physArr: [17]u64 = [0; 17]
+
+    // 1. Valid 17-page writable+shared window pins and unpins cleanly.
+    let cr3Ok = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1730 } }
+    for p in 0..shmPages {
         let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1731 } }
-        match vm.mapUserPage(mut &fsPool, pm, cr3Blk, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+        match vm.mapUserPage(mut &fsPool, pm, cr3Ok, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
             Ok(_) {}
             Err(_) { return 1732 }
         }
     }
-    if !core0.blk3.pinShm(mut &fsPool, pm, cr3Blk, shmBase) { return 1733 }
-    if core0.blk3.shmPhys[0] == 0 { return 1734 }
-    core0.blk3.unpinShm(mut &fsPool, pm)
-    let _f4 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Blk)
+    if !shmpin.pinSharedPages(mut &fsPool, pm, cr3Ok, shmBase, shmPages, mut &physArr) { return 1733 }
+    if physArr[0] == 0 || physArr[shmPages - 1] == 0 { return 1734 }
+    shmpin.unpinSharedPages(mut &fsPool, pm, mut &physArr, shmPages)
+    if physArr[0] != 0 || physArr[shmPages - 1] != 0 { return 1734 }
+    let _f4 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Ok)
 
-    let cr3BlkPriv = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1735 } }
-    for p in 0..blk3.BLK3_SHM_PAGES {
+    // 2. Reject private (non-PTE_SHARED) mapping.
+    let cr3Priv = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1735 } }
+    for p in 0..shmPages {
         let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1736 } }
-        match vm.mapUserPage(mut &fsPool, pm, cr3BlkPriv, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        match vm.mapUserPage(mut &fsPool, pm, cr3Priv, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
             Ok(_) {}
             Err(_) { return 1737 }
         }
     }
-    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkPriv, shmBase) { return 1738 }
-    let _f5 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkPriv)
+    if shmpin.pinSharedPages(mut &fsPool, pm, cr3Priv, shmBase, shmPages, mut &physArr) { return 1738 }
+    let _f5 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Priv)
 
-    let cr3BlkHuge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1739 } }
-    let hugeB = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1740 } }
-    match vm.mapUserHugePage2M(mut &fsPool, pm, cr3BlkHuge, shmBase, hugeB, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
-        Ok(_) {}
-        Err(_) { return 1741 }
-    }
-    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkHuge, shmBase) { return 1742 }
-    let _f6 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkHuge)
-
-    let cr3BlkAlias = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1743 } }
-    var blkFirst: u64 = 0
-    for p in 0..blk3.BLK3_SHM_PAGES {
-        var pagePhys: u64 = 0
-        if p == 0 {
-            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1744 } }
-            blkFirst = pagePhys
-        } else if p == 16 {
-            pagePhys = blkFirst
-            fsPool.incRef(pm, pagePhys)
-        } else {
-            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1745 } }
-        }
-        match vm.mapUserPage(mut &fsPool, pm, cr3BlkAlias, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
-            Ok(_) {}
-            Err(_) { return 1746 }
-        }
-    }
-    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkAlias, shmBase) { return 1747 }
-    let _f7 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkAlias)
-    let lres = runStep17Blk3Lifecycle(core0, pm, mut &fsPool, cr3Phys)
-    if lres != 0 { return lres }
-    return 0
-}
-
-fn runStep17Blk3Lifecycle(
-    core0: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    fsPool: mut &pmm.FramePool,
-    cr3Phys: u64
-): i32 {
-    let _ = cr3Phys
-    let shmBase: u64 = 0x0000_0040_0000
-    let cr3Win = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1748 } }
-    for p in 0..blk3.BLK3_SHM_PAGES {
-        let phys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1749 } }
-        match vm.mapUserPage(mut &fsPool, pm, cr3Win, shmBase + u64(p * 4096), phys,
-                             vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+    // 3. Reject non-writable (read-only PTE_SHARED) mapping.
+    let cr3Ro = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1748 } }
+    for p in 0..shmPages {
+        let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1749 } }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Ro, shmBase + u64(p * 4096), pagePhys, vm.PTE_NX | vm.PTE_SHARED) {
             Ok(_) {}
             Err(_) { return 1750 }
         }
     }
-    core0.blk3.resetEmpty()
-    if !core0.blk3.pinShm(mut &fsPool, pm, cr3Win, shmBase) { return 1751 }
-    core0.blk3.attached = true
-    core0.blk3.shmVa = shmBase
-    core0.blk3.shmCr3 = cr3Win
-    let tO = 249
-    let tA = 250
-    let tB = 251
-    core0.blk3.ownerTcbIdx = byte(tO)
-    core0.blk3.ownerGen = u16(9)
-    core0.tcbs()[tO].generation = u16(9)
-    core0.tcbs()[tO].state = tcb.TaskState.Running
-    core0.tcbs()[tO].regs.cr3 = cr3Win
-    let bhdr = pm.sliceMut[blk3.Blk3ShmHdr](core0.blk3.shmPhys[0], 1)
-    bhdr[0].magic = blk3.BLK3_SHM_MAGIC
-    bhdr[0].version = blk3.BLK3_SHM_VERSION
-    bhdr[0].sectorSize = 512
-    bhdr[0].capacityBytes = 0x2_0000_0000
-    core0.tcbs()[tA].generation = u16(7)
-    core0.tcbs()[tA].state = tcb.TaskState.Waiting
-    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
-    core0.tcbs()[tA].regs.cr3 = cr3Win
-    core0.tcbs()[tA].fds[3] = tcb.FdEntry{kind: tcb.FD_BLK3, flags: 0, targetIdx: u16(1), offset: 0xffff_fe00}
-    core0.tcbs()[tB].generation = u16(8)
-    core0.tcbs()[tB].state = tcb.TaskState.Waiting
-    core0.tcbs()[tB].cont = tcb.SyscallCont.WaitBlk3
-    core0.tcbs()[tB].regs.cr3 = cr3Win
-    core0.tcbs()[tB].fds[3] = tcb.FdEntry{kind: tcb.FD_BLK3, flags: 0, targetIdx: u16(2), offset: 0}
-    var reqB = blk3.emptyReq()
-    reqB.waiterTcbIdx = byte(tA); reqB.waiterGen = u16(7); reqB.sequential = true
-    reqB.fdToken = u16(1); reqB.fd = u16(3); reqB.count = 512; reqB.cr3 = cr3Win
-    if !blk3_ops.enqueueReq(core0, reqB) { return 1752 }
-    if blk3_ops.tryStartNext(core0, pm) { return 1753 }
-    if core0.tcbs()[tA].regs.rax != ~u64(26) { return 1754 }
-    core0.tcbs()[tA].state = tcb.TaskState.Waiting
-    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
-    reqB.count = 511
-    if !blk3_ops.enqueueReq(core0, reqB) { return 1755 }
-    if !blk3_ops.tryStartNext(core0, pm) { return 1756 }
-    if core0.blk3.phase != blk3.BLK3_PHASE_WAIT || core0.blk3.active.waiterTcbIdx != byte(tA) { return 1757 }
-    if bhdr[0].length != 511 || bhdr[0].offset != 0xffff_fe00 { return 1758 }
-    core0.blk3.phase = blk3.BLK3_PHASE_IDLE
-    core0.blk3.active = blk3.emptyReq()
-    core0.tcbs()[tA].state = tcb.TaskState.Waiting
-    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
-    var r1 = blk3.emptyReq()
-    r1.waiterTcbIdx = byte(tA); r1.waiterGen = u16(7); r1.fdToken = u16(1); r1.fd = u16(3); r1.count = 512; r1.cr3 = cr3Win
-    var r2 = blk3.emptyReq()
-    r2.waiterTcbIdx = byte(tB); r2.waiterGen = u16(8); r2.fdToken = u16(2); r2.fd = u16(3); r2.count = 512; r2.offset = 512; r2.cr3 = cr3Win
-    if !blk3_ops.enqueueReq(core0, r1) || !blk3_ops.enqueueReq(core0, r2) { return 1759 }
-    if !blk3_ops.tryStartNext(core0, pm) { return 1760 }
-    if core0.blk3.active.waiterTcbIdx != byte(tA) { return 1761 }
-    core0.blk3.unpinShm(mut &fsPool, pm)
-    core0.blk3.resetEmpty()
-    let _f8 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Win)
-    core0.tcbs()[tO].state = tcb.TaskState.Free
-    core0.tcbs()[tA].state = tcb.TaskState.Free
-    core0.tcbs()[tA].cont = tcb.SyscallCont.None
-    core0.tcbs()[tA].fds[3] = fdops.emptyFd()
-    core0.tcbs()[tB].state = tcb.TaskState.Free
-    core0.tcbs()[tB].cont = tcb.SyscallCont.None
-    core0.tcbs()[tB].fds[3] = fdops.emptyFd()
+    if shmpin.pinSharedPages(mut &fsPool, pm, cr3Ro, shmBase, shmPages, mut &physArr) { return 1751 }
+    let _fRo = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Ro)
+
+    // 4. Reject 2 MiB huge-page mapping.
+    let cr3Huge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1739 } }
+    let hugeB = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1740 } }
+    match vm.mapUserHugePage2M(mut &fsPool, pm, cr3Huge, shmBase, hugeB, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+        Ok(_) {}
+        Err(_) { return 1741 }
+    }
+    if shmpin.pinSharedPages(mut &fsPool, pm, cr3Huge, shmBase, shmPages, mut &physArr) { return 1742 }
+    let _f6 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Huge)
+
+    // 5. Reject duplicate/aliased physical frame within the pinned window.
+    let cr3Alias = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1743 } }
+    var firstPhys: u64 = 0
+    for p in 0..shmPages {
+        var pagePhys: u64 = 0
+        if p == 0 {
+            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1744 } }
+            firstPhys = pagePhys
+        } else if p == 16 {
+            pagePhys = firstPhys
+            fsPool.incRef(pm, pagePhys)
+        } else {
+            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1745 } }
+        }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Alias, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+            Ok(_) {}
+            Err(_) { return 1746 }
+        }
+    }
+    if shmpin.pinSharedPages(mut &fsPool, pm, cr3Alias, shmBase, shmPages, mut &physArr) { return 1747 }
+    let _f7 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Alias)
     return 0
 }
 
@@ -430,8 +363,13 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.lexfs.waitHead = 0
     core0.lexfs.waitTail = 0
     core0.lexfs.waitCount = 0
+    core0.lexfs.activeMask = 0
     core0.lexfs.reqSeq = 0
+    core0.lexfs.chanPagesPhys = 0
+    core0.lexfs.chanPageCount = 0
     let shmBase: u64 = 0x0000_0040_0000
+    let pathArenaBase: u64 = 0x0000_0050_0000
+    let dataArenaBase: u64 = 0x0000_0060_0000
     for p in 0..lexfs.LEXFS_SHM_PAGES {
         let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
         match vm.mapUserPage(mut &fsPool, pm, cr3Phys, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
@@ -439,28 +377,49 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
             Err(_) { return 1702 }
         }
     }
+    let pathPhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
+    match vm.mapUserPage(mut &fsPool, pm, cr3Phys, pathArenaBase, pathPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 1702 }
+    }
+    let dataPhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1701 } }
+    match vm.mapUserPage(mut &fsPool, pm, cr3Phys, dataArenaBase, dataPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 1702 }
+    }
     if !core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Phys, shmBase) { return 1703 }
+    core0.lexfs.pathArenaVa = pathArenaBase
+    core0.lexfs.dataArenaVa = dataArenaBase
     var req = lexfs.emptyReq()
     req.used = true
     req.tcbIdx = 3
     req.op = lexfs.OP_OPEN_CREATE
     req.pathLen = 8
     copyLit(mut &req.path, 0, "seed.txt")
-    if !core0.lexfs.enqueueWaiter(req) { return 1704 }
-    if !core0.lexfs.popWaiterToActive() { return 1705 }
-    lexfs.writeActiveReqToShm(mut &core0.lexfs, pm, core0.lexfs.active.op, 0, 2, 0, 0, 0x1a4, true)
-    let hdr = pm.sliceMut[lexfs.LexFsShmHdr](core0.lexfs.shmPhys[0], 1)
-    if hdr[0].magic != lexfs.LEXFS_SHM_MAGIC || hdr[0].op != lexfs.OP_OPEN_CREATE || hdr[0].pathLen != 8 { return 1706 }
+    if !core0.lexfs.pushWaiter(mut &fsPool, pm, &req, 3, 1, 0) { return 1704 }
+    var popped = lexfs.emptyReq()
+    var popProxy: u64 = 0
+    if !core0.lexfs.popWaiter(pm, mut &popped, mut &popProxy) { return 1705 }
+    let cSlot = core0.lexfs.allocChanSlot()
+    if cSlot != 0 { return 1705 }
+    let cs = core0.lexfs.chanState(pm)
+    cs.slots[cSlot] = popped
+    if !lexfs.writeSlotReqToShm(mut &core0.lexfs, mut &fsPool, pm, cSlot, cr3Phys, popped.op, 0, 2, 0, 0, 0x1a4, true, 0, 0, 0, 0) { return 1706 }
+    let hdr = core0.lexfs.slotHdr(pm, cSlot)
+    if hdr.magic != lexfs.LEXFS_SHM_MAGIC || hdr.version != lexfs.LEXFS_SHM_VERSION || hdr.op != lexfs.OP_OPEN_CREATE || hdr.pathLen != 8 { return 1706 }
     var msg: [12]byte = [0; 12]
     copyLit(mut &msg, 0, "LEXFS_HOST_1")
-    let p1 = pm.sliceMut[byte](core0.lexfs.shmPhys[1], 4096)
-    for i in 0..12 { p1[i] = msg[i] }
+    let dp = pm.sliceMut[byte](dataPhys, 4096)
+    for i in 0..12 { dp[i] = msg[i] }
     var out: [12]byte = [0; 12]
-    if lexfs.shmReadBytes(&core0.lexfs, pm, mut &out) != 12 { return 1707 }
+    if lexfs.slotDataReadBytes(&core0.lexfs, pm, cSlot, cr3Phys, mut &out) != 12 { return 1707 }
     if !uaccess.bytesEqStr(&out, "LEXFS_HOST_1") { return 1708 }
+    core0.lexfs.freeChanSlot(cSlot)
+    if core0.lexfs.activeMask != 0 { return 1708 }
     var st: [144]byte = [0; 144]
     lexfs.fillStatBuf(11, 0x81a4, 4096, 1, mut &st)
     if ring.getU64LE(&st, 8) != 11 || ring.getU32LE(&st, 24) != 0x81a4 || ring.getU64LE(&st, 48) != 4096 { return 1709 }
+    core0.lexfs.freeChanState(mut &fsPool, pm)
     core0.lexfs.unpinShmPages(mut &fsPool, pm)
     vm.freeUserAddressSpace(mut &fsPool, pm, cr3Phys)
 
@@ -491,7 +450,7 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
         if p == 0 {
             pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1720 } }
             firstPhys = pagePhys
-        } else if p == 16 {
+        } else if p == lexfs.LEXFS_SHM_PAGES - 1 {
             if firstPhys == 0 { return 1721 }
             pagePhys = firstPhys
             fsPool.incRef(pm, pagePhys)
@@ -506,7 +465,7 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Alias, shmBase) { return 1724 }
     let _f3 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Alias)
 
-    let bres = runStep17Blk3(core0, pm, mut &fsPool, shmBase, cr3Phys)
+    let bres = runStep17ShmPin(pm, mut &fsPool, shmBase)
     if bres != 0 { return bres }
 
     core0.hasSerial = false
@@ -781,8 +740,7 @@ fn runSteps1to4(
         }
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
 
-        var noSockMap: [32]byte = [0xff; 32]
-        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
         if ctrl[0].sqHead != 1 { return 415 }
         if core1.blkQueue.availIdx != 1 { return 416 }
 
@@ -882,8 +840,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        var noSockMap: [32]byte = [0xff; 32]
-        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         // Core 0 pops OP_PIPE_WRITE from r10 -> direct rendezvous into POSIX_READER_PHYS
         let wMsg = match r10.tryPop() { Some(m) { m } None { return 607 } }
@@ -926,7 +883,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let wMsg2 = match r10.tryPop() { Some(m) { m } None { return 616 } }
         var woken2: u32 = 0
@@ -963,7 +920,7 @@ fn runStep6(
             }
             sqT = sqT +% 1
             arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
             let wm = match r10.tryPop() { Some(m) { m } None { return 623 } }
             var wb: u32 = 0
@@ -989,7 +946,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let wm17 = match r10.tryPop() { Some(m) { m } None { return 627 } }
         var wb17: u32 = 0
@@ -1036,7 +993,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let badMsg = match r10.tryPop() { Some(m) { m } None { return 638 } }
         var wbBad: u32 = 0
@@ -1068,7 +1025,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, wlm.EnclaveTag.defaultInteractive(), mut &core1.net, &noSockMap)
+        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let eofMsg = match r10.tryPop() { Some(m) { m } None { return 644 } }
         if eofMsg.opcode != ring.OP_PIPE_EOF { return 645 }
@@ -1339,14 +1296,8 @@ fn runSteps9to16(
     }
 
     if step == 11 {
-        // Phase B (B1 + B2): CRC32C test vector, VirtIO 8-slot headroom, Tiered WLM rings + 32ms floor, and SQE_F_IO_LINK chain
-        // 1. Castagnoli CRC32C test vector: "123456789" -> 0xe3069283
-        let tv: &str = "123456789"
-        if lexring.crc32cBytes(tv.bytes()) != 0xe306_9283 {
-            return 1101
-        }
-
-        // 2. VirtIO-Blk 8-slot DMA headroom reservation
+        // Phase B (B1): VirtIO 8-slot headroom & Tiered WLM rings + 32ms starvation floor
+        // 1. VirtIO-Blk 8-slot DMA headroom reservation
         let hqP0 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1102 } }
         let hqP1 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1103 } }
         initQueueDescriptors(pm, hqP0)
@@ -1382,12 +1333,25 @@ fn runSteps9to16(
             return 1110
         }
 
-        // 3. Tiered CoreLocal run rings + 32 ms starvation floor
+        // 3. Per-core EEVDF scheduler ordering + zero batch starvation + CRITICAL_SYS priority
         while true {
             match core0.popReady() { Some(_) {} None { break } }
         }
         core0.ticks = 10
         core0.lastBatchRunTick = 10
+        core0.eevdfVclock = 0
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(11)
+        core0.eevdfResetSlot(12)
+        core0.eevdfResetSlot(13)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[11].state = tcb.TaskState.Free
+        core0.tcbs()[12].state = tcb.TaskState.Free
+        core0.tcbs()[13].state = tcb.TaskState.Free
+        core0.tcbs()[10].niceVal = i32(0)
+        core0.tcbs()[11].niceVal = i32(0)
+        core0.tcbs()[12].niceVal = i32(0)
+        core0.tcbs()[13].niceVal = i32(0)
         core0.tcbs()[10].enclave = batchEnc
         core0.tcbs()[11].enclave = wlm.EnclaveTag.defaultInteractive()
         core0.tcbs()[12].enclave = slaEnc
@@ -1398,183 +1362,48 @@ fn runSteps9to16(
         core0.enqueueReady(12)
         core0.enqueueReady(13)
 
-        match core0.popReady() { Some(s) { if s != 12 { return 1111 } } None { return 1112 } }
-        match core0.popReady() { Some(s) { if s != 13 { return 1113 } } None { return 1114 } }
+        // Strict QoS virtual-deadline order: CRITICAL_SYS (13) -> LATENCY_SLA (12) -> INTERACTIVE (11) -> BATCH_BG (10)
+        match core0.popReady() { Some(s) { if s != 13 { return 1111 } } None { return 1112 } }
+        match core0.popReady() { Some(s) { if s != 12 { return 1113 } } None { return 1114 } }
         match core0.popReady() { Some(s) { if s != 11 { return 1115 } } None { return 1116 } }
         match core0.popReady() { Some(s) { if s != 10 { return 1117 } } None { return 1118 } }
         match core0.popReady() { Some(_) { return 1119 } None {} }
 
-        // Starvation floor check: < 32 ms favors interRing; >= 32 ms promotes batchRing (unless critRing non-empty)
+        // Zero starvation check: interactive (w=1024, slice=4) vs batch (w=128, slice=8)
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(11)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[11].state = tcb.TaskState.Free
         core0.enqueueReady(10)
         core0.enqueueReady(11)
-        core0.ticks = 41
-        match core0.popReady() { Some(s) { if s != 11 { return 1120 } } None { return 1121 } }
-        core0.enqueueReady(11)
-        core0.ticks = 42
-        match core0.popReady() { Some(s) { if s != 10 { return 1122 } } None { return 1123 } }
-        if core0.lastBatchRunTick != 42 { return 1124 }
-        match core0.popReady() { Some(s) { if s != 11 { return 1125 } } None { return 1126 } }
+        var b1Inter = 0
+        var b1Batch = 0
+        for tk in 0..36 {
+            core0.ticks = u64(11 + tk)
+            match core0.popReady() {
+                Some(s) {
+                    if s == 11 { b1Inter += 1 }
+                    else if s == 10 { b1Batch += 1 }
+                    else { return 1120 }
+                    core0.eevdfAccountTick(u16(s), 1)
+                    core0.enqueueReady(s)
+                }
+                None { return 1121 }
+            }
+        }
+        while true { match core0.popReady() { Some(_) {} None { break } } }
+        if b1Batch == 0 || b1Inter <= b1Batch * 4 { return 1122 }
 
-        // Even after >= 32 ms, critRing always beats batchRing!
+        // QOS_LATENCY_SLA always beats QOS_BATCH_BG on fresh wakeup
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(12)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[12].state = tcb.TaskState.Free
         core0.enqueueReady(10)
         core0.enqueueReady(12)
         core0.ticks = 100
         match core0.popReady() { Some(s) { if s != 12 { return 1127 } } None { return 1128 } }
         match core0.popReady() { Some(s) { if s != 10 { return 1129 } } None { return 1130 } }
-
-        // 4. Chained SQ channel program: BLK_READ_4K -> VERIFY_CRC32C -> PIPE_WRITE & -EBADMSG abort
-        match pipe.CorePipe.initInPlace(mut &core0.pipes[1], mut &core0.pool, pm, 2) {
-            Ok(_)  {}
-            Err(_) { return 1131 }
-        }
-        let chainPipeHandle: u32 = (u32(2) << 16) | 1
-
-        // Reset core1.blkQueue to clean queue for chain test
-        let cqP0 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1132 } }
-        let cqP1 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1133 } }
-        initQueueDescriptors(pm, cqP0)
-        core1.blkQueue.initFromHandoff(cqP0, cqP1, db1Va, 1)
-
-        // Drain any leftover messages on r10/r01
-        while true { match r10.tryPop() { Some(_) {} None { break } } }
-        while true { match r01.tryPop() { Some(_) {} None { break } } }
-
-        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core1.nativeRing.ctrlPhys, 1)
-        let sq   = pm.sliceMut[lexring.SqEntry](core1.nativeRing.sqPhys, lexring.SQ_RING_SIZE)
-        let cq   = pm.sliceMut[lexring.CqEntry](core1.nativeRing.cqPhys, lexring.CQ_RING_SIZE)
-
-        let arenaOff: u32 = 30 * 4096
-        let blkData = pm.sliceMut[byte](core1.nativeRing.arenaPhysBase + u64(arenaOff), 4096)
-        for i in 0..4096 { blkData[i] = byte((i * 17 + 5) & 0xff) }
-        let goodCrc = lexring.crc32cBytes(blkData)
-
-        var sqT = ctrl[0].sqTail
-        let cqBefore = ctrl[0].cqTail
-        // Chain 1: valid 3-SQE chain
-        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_BLK_READ_4K,
-            handleIdx: 0,
-            arenaOffset: arenaOff,
-            byteLen: 4096,
-            sectorOrArg: 8,
-            coroPtr: 0xc001_0001,
-            enclave: slaEnc,
-            flags: lexring.SQE_F_IO_LINK,
-            pad: [0; 24]
-        }
-        sqT = sqT +% 1
-        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_VERIFY_CRC32C,
-            handleIdx: 0,
-            arenaOffset: arenaOff,
-            byteLen: 4096,
-            sectorOrArg: u64(goodCrc),
-            coroPtr: 0xc001_0001,
-            enclave: slaEnc,
-            flags: lexring.SQE_F_IO_LINK,
-            pad: [0; 24]
-        }
-        sqT = sqT +% 1
-        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_PIPE_WRITE,
-            handleIdx: chainPipeHandle,
-            arenaOffset: arenaOff,
-            byteLen: 4096,
-            sectorOrArg: 0,
-            coroPtr: 0xc001_0001,
-            enclave: slaEnc,
-            flags: 0,
-            pad: [0; 24]
-        }
-        sqT = sqT +% 1
-        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-
-        // Drain submits SQE[0] only and stalls chain until VirtIO IRQ completes
-        var noSockMap: [32]byte = [0xff; 32]
-        let _wc0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, slaEnc, mut &core1.net, &noSockMap)
-        if !core1.nativeRing.chainStalled { return 1134 }
-        if ctrl[0].sqHead != (sqT -% 2) { return 1135 }
-
-        // Simulate VirtIO completion of slot 0
-        let statusArr = pm.sliceMut[byte](cqP0 + virtio_blk.OFF_STATUS, virtio_blk.MAX_SLOTS)
-        let usedHdr   = pm.sliceMut[u16](cqP1, 2)
-        let usedRing  = pm.sliceMut[virtio_blk.VirtqUsedElem](cqP1 + 4, virtio_blk.QUEUE_SIZE)
-        statusArr[0] = 0
-        usedRing[0] = virtio_blk.VirtqUsedElem{id: 0, len: 4096}
-        usedHdr[1] = 1
-
-        sched.completeVirtioUsedRing(core1, r10, pm)
-        if core1.nativeRing.chainStalled { return 1136 }
-        if ctrl[0].sqHead != sqT { return 1137 }
-        if ctrl[0].cqTail != cqBefore { return 1138 } // No intermediate CQE emitted!
-
-        // Core 0 must have received OP_PIPE_WRITE
-        let pipeMsg = match r10.tryPop() { Some(m) { m } None { return 1139 } }
-        if pipeMsg.opcode != ring.OP_PIPE_WRITE { return 1140 }
-        var wbChain: u32 = 0
-        let _wk = core0.pipes[1].onRemoteWrite(pm, r01, pipeMsg.senderCore, pipeMsg.decodePipeWrite(), mut &wbChain)
-        if core0.pipes[1].bufferedBytes() != 4096 { return 1141 }
-        let ackChain = match r01.tryPop() { Some(m) { m } None { return 1142 } }
-        if ackChain.opcode != ring.OP_PIPE_ACK { return 1143 }
-        let _pcq = lexring.postNativeCq(&core1.nativeRing, pm, ring.getU64LE(&ackChain.payload, 0), ring.getI32LE(&ackChain.payload, 8))
-        if ctrl[0].cqTail != (cqBefore +% 1) { return 1144 }
-        if cq[int(cqBefore) & lexring.CQ_RING_MASK].result != 4096 { return 1145 }
-
-        // Chain 2: corrupt CRC32C -> aborts at SQE[1] with -74 (-EBADMSG) and skips SQE[2] PIPE_WRITE!
-        let cqBeforeBad = ctrl[0].cqTail
-        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_BLK_READ_4K,
-            handleIdx: 0,
-            arenaOffset: arenaOff,
-            byteLen: 4096,
-            sectorOrArg: 8,
-            coroPtr: 0xc001_bad1,
-            enclave: slaEnc,
-            flags: lexring.SQE_F_IO_LINK,
-            pad: [0; 24]
-        }
-        sqT = sqT +% 1
-        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_VERIFY_CRC32C,
-            handleIdx: 0,
-            arenaOffset: arenaOff,
-            byteLen: 4096,
-            sectorOrArg: u64(goodCrc ^ 0xffff_ffff),
-            coroPtr: 0xc001_bad1,
-            enclave: slaEnc,
-            flags: lexring.SQE_F_IO_LINK,
-            pad: [0; 24]
-        }
-        sqT = sqT +% 1
-        sq[int(sqT) & lexring.SQ_RING_MASK] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_PIPE_WRITE,
-            handleIdx: chainPipeHandle,
-            arenaOffset: arenaOff,
-            byteLen: 4096,
-            sectorOrArg: 0,
-            coroPtr: 0xc001_bad1,
-            enclave: slaEnc,
-            flags: 0,
-            pad: [0; 24]
-        }
-        sqT = sqT +% 1
-        arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-
-        let _wc1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, mut &core1.pool, pm, slaEnc, mut &core1.net, &noSockMap)
-        statusArr[0] = 0
-        usedRing[1] = virtio_blk.VirtqUsedElem{id: 0, len: 4096}
-        usedHdr[1] = 2
-
-        sched.completeVirtioUsedRing(core1, r10, pm)
-        if ctrl[0].sqHead != sqT { return 1146 }
-        if core1.nativeRing.abortChain { return 1147 }
-        if ctrl[0].cqTail != (cqBeforeBad +% 1) { return 1148 }
-        let badCqe = cq[int(cqBeforeBad) & lexring.CQ_RING_MASK]
-        if badCqe.coroPtr != 0xc001_bad1 || badCqe.result != -74 { return 1149 }
-        match r10.tryPop() {
-            Some(_) { return 1150 } // SQE[2] PIPE_WRITE must NOT have executed!
-            None    {}
-        }
 
         return 0
     }
@@ -1656,132 +1485,33 @@ fn runSteps9to16(
         return 0
     }
 
-    if step == 13 {
-        // Phase 19: LXL_OP_NET_RECV + LXL_OP_NET_SEND + pollPendingNetRecv over socket pair
-        var s0: int = -1
-        var s1: int = -1
-        if !core0.net.createUnixPair(mut &core0.pool, pm, mut &s0, mut &s1) { return 1301 }
-        var sockMap: [256]byte = [0xff; 256]
-        sockMap[4] = byte(s0)
-        sockMap[5] = byte(s1)
-
-        let nrCr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
-            Ok(c)  { c }
-            Err(_) { return 1302 }
-        }
-        var nr = match lexring.setupRingsForTask(mut &core0.pool, pm, nrCr3, 0, 0) {
-            Ok(r)  { r }
-            Err(_) { return 1303 }
-        }
-        let ctrl = pm.sliceMut[lexring.RingCtrlPage](nr.ctrlPhys, 1)
-        let sq   = pm.sliceMut[lexring.SqEntry](nr.sqPhys, lexring.SQ_RING_SIZE)
-        let cq   = pm.sliceMut[lexring.CqEntry](nr.cqPhys, lexring.CQ_RING_SIZE)
-        let enc  = wlm.EnclaveTag.defaultInteractive()
-
-        // 13a. Post LXL_OP_NET_RECV on fd=5 before data arrives -> parks waiter
-        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
-        sq[0] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_NET_RECV,
-            handleIdx: 5,
-            arenaOffset: 0x0000,
-            byteLen: 64,
-            sectorOrArg: 0,
-            coroPtr: 0x1901,
-            enclave: enc,
-            flags: 0,
-            pad: [0; 24]
-        }
-        arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
-        if lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, mut &core0.pool, pm, enc, mut &core0.net, &sockMap) {
-            return 1304
-        }
-        if !nr.netRecvWaiting { return 1305 }
-        if ctrl[0].cqTail != 0 { return 1306 }
-
-        // 13b. Send 11 bytes via LXL_OP_NET_SEND on fd=4 -> pollPendingNetRecv delivers to fd=5!
-        let txSlice = pm.sliceMut[byte](nr.arenaPhysBase + 0x1000, 11)
-        let msgStr: &str = "GET_BLOCK_0"
-        let msg = msgStr.bytes()
-        for i in 0..11 {
-            txSlice[i] = msg[i]
-        }
-        sq[1] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_NET_SEND,
-            handleIdx: 4,
-            arenaOffset: 0x1000,
-            byteLen: 11,
-            sectorOrArg: 0,
-            coroPtr: 0x1902,
-            enclave: enc,
-            flags: 0,
-            pad: [0; 24]
-        }
-        arch.storeReleaseU32(mut &ctrl[0].sqTail, 2)
-        if !lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, mut &core0.pool, pm, enc, mut &core0.net, &sockMap) {
-            return 1307
-        }
-        if ctrl[0].cqTail != 1 { return 1308 }
-        if cq[0].coroPtr != 0x1902 || cq[0].result != 11 { return 1309 }
-
-        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
-        if !lexring.pollPendingNetRecv(mut &nr, mut &core0.net, mut &core0.pool, pm) { return 1310 }
-        if nr.netRecvWaiting { return 1311 }
-        if ctrl[0].cqTail != 2 { return 1312 }
-        if cq[1].coroPtr != 0x1901 || cq[1].result != 11 { return 1313 }
-
-        let rxSlice = pm.sliceMut[byte](nr.arenaPhysBase + 0x0000, 11)
-        for i in 0..11 {
-            if rxSlice[i] != msg[i] { return 1314 }
-        }
-
-        // 13c. Invalid FD -> -EBADF (-9)
-        sq[2] = lexring.SqEntry{
-            opcode: lexring.LXL_OP_NET_SEND,
-            handleIdx: 7,
-            arenaOffset: 0x1000,
-            byteLen: 4,
-            sectorOrArg: 0,
-            coroPtr: 0x1903,
-            enclave: enc,
-            flags: 0,
-            pad: [0; 24]
-        }
-        arch.storeReleaseU32(mut &ctrl[0].sqTail, 3)
-        let _wb = lexring.drainNativeSq(mut &nr, mut &core0.blkQueue, r01, mut &core0.pool, pm, enc, mut &core0.net, &sockMap)
-        if ctrl[0].cqTail != 3 { return 1315 }
-        if cq[2].coroPtr != 0x1903 || cq[2].result != -9 { return 1316 }
-
-        nr.reset()
-        core0.net.releaseSocket(mut &core0.pool, pm, s0)
-        core0.net.releaseSocket(mut &core0.pool, pm, s1)
-        let _freedNr = vm.freeUserAddressSpace(mut &core0.pool, pm, nrCr3)
-        return 0
-    }
-
     if step == 14 {
-        // Phase 20: CoreKbd.translateScancode (Shift, Ctrl-C, Enter, Backspace, symbols) & CoreFb.glyphRow
-        var k = kbd.CoreKbd{shiftHeld: false, ctrlHeld: false, e0Prefix: false, pad: [0; 5], keysRead: 0}
-        if k.translateScancode(0x1e) != byte('a') { return 1401 }
-        if k.translateScancode(0x9e) != 0 { return 1402 } // break ignored
-        if k.translateScancode(0x2a) != 0 { return 1403 } // LShift make
-        if k.translateScancode(0x1e) != byte('A') { return 1404 }
-        if k.translateScancode(0x02) != byte('!') { return 1405 } // Shift+1
-        if k.translateScancode(0x35) != byte('?') { return 1406 } // Shift+/
-        if k.translateScancode(0xaa) != 0 { return 1407 } // LShift break
-        if k.translateScancode(0x02) != byte('1') { return 1408 }
-        if k.translateScancode(0x1d) != 0 { return 1409 } // LCtrl make
-        if k.translateScancode(0x2e) != 0x03 { return 1410 } // Ctrl-C
-        if k.translateScancode(0x9d) != 0 { return 1411 } // LCtrl break
-        if k.translateScancode(0x1c) != byte('\\n') { return 1412 } // Enter
-        if k.translateScancode(0x0e) != 0x08 { return 1413 } // Backspace
-        if k.keysRead != 8 { return 1414 }
+        // Phase 20: CorePs2 raw byte ring (push/pop/wrap/overflow) & CoreFb.glyphRow
+        var ps2r = tcb.CorePs2{head: 0, tail: 0, mouseHasWheel: 1, pad: [0; 7], buf: [0; 128]}
+        if ps2.hasData(&ps2r) { return 1401 }
+        ps2.pushPair(mut &ps2r, ps2.PS2_SRC_KBD, 0x1e)
+        ps2.pushPair(mut &ps2r, ps2.PS2_SRC_MOUSE4, 0x08)
+        if !ps2.hasData(&ps2r) { return 1402 }
+        var s0: byte = 0
+        var b0: byte = 0
+        if !ps2.popPair(mut &ps2r, mut &s0, mut &b0) || s0 != ps2.PS2_SRC_KBD || b0 != 0x1e { return 1403 }
+        if !ps2.popPair(mut &ps2r, mut &s0, mut &b0) || s0 != ps2.PS2_SRC_MOUSE4 || b0 != 0x08 { return 1404 }
+        if ps2.hasData(&ps2r) || ps2.popPair(mut &ps2r, mut &s0, mut &b0) { return 1405 }
+        // Fill past 64-pair capacity and verify wraparound & drop-on-full
+        for i in 0..70 {
+            ps2.pushPair(mut &ps2r, byte(i & 1), byte(i))
+        }
+        for i in 0..64 {
+            if !ps2.popPair(mut &ps2r, mut &s0, mut &b0) || s0 != byte(i & 1) || b0 != byte(i) { return 1406 }
+        }
+        if ps2.hasData(&ps2r) { return 1407 }
 
         var fbInst = core0.fb
-        if fb.CoreFb.glyphRow(byte(' '), 0) != 0x00 { return 1420 }
-        if fb.CoreFb.glyphRow(byte('A'), 0) != 0x18 { return 1421 }
-        if fb.CoreFb.glyphRow(byte('A'), 4) != 0x7e { return 1422 }
-        if fb.CoreFb.glyphRow(byte('0'), 0) != 0x3c { return 1423 }
-        if fb.CoreFb.glyphRow(byte('#'), 2) != 0x7f { return 1424 }
+        if fb.glyphRow(byte(' '), 0) != 0x00 { return 1420 }
+        if fb.glyphRow(byte('A'), 0) != 0x18 { return 1421 }
+        if fb.glyphRow(byte('A'), 4) != 0x7e { return 1422 }
+        if fb.glyphRow(byte('0'), 0) != 0x3c { return 1423 }
+        if fb.glyphRow(byte('#'), 2) != 0x7f { return 1424 }
 
         // Render a string into a 32x20x32 synthetic framebuffer (2560 B <= 1 page) and verify pixels + /proc/fb
         var fbPhys: u64 = 0
@@ -1790,12 +1520,12 @@ fn runSteps9to16(
             None { return 1424 }
         }
         let fbVa = pm.hhdmBase + fbPhys
-        fbInst.initRaw(fbVa, 32, 20, 32 * 4, 32)
+        fb.initRaw(mut &fbInst, fbVa, 32, 20, 32 * 4, 32)
         if !fbInst.ready || fbInst.cols != 4 || fbInst.rows != 2 {
             core0.pool.freeFrame(pm, fbPhys)
             return 1425
         }
-        fbInst.writeStr("A\\n")
+        fb.writeStr(mut &fbInst, "A\\n")
         if fbInst.charsDrawn != 1 || fbInst.curX != 0 || fbInst.curY != 1 {
             core0.pool.freeFrame(pm, fbPhys)
             return 1426
@@ -1807,7 +1537,7 @@ fn runSteps9to16(
             return 1427
         }
         var sbuf: [128]byte = [0; 128]
-        let slen = fbInst.formatStatus(mut &sbuf)
+        let slen = fb.formatStatus(&fbInst, mut &sbuf)
         core0.pool.freeFrame(pm, fbPhys)
         if slen != 81 ||
            !uaccess.bytesEqStr(&sbuf[0..56], "width=32 height=20 bpp=32 pitch=128 r=16 g=8 b=0 smem=0x") ||
@@ -1969,6 +1699,12 @@ fn bspMain(
     if step == 25 { return runStep25(core0, pm) }
     if step == 26 { return runStep26(core0, pm, mut &r01) }
     if step == 27 { return runStep27(core0, pm) }
+    if step == 28 { return runStep28(core0, r01, r10, pm) }
+    if step == 29 { return runStep29(core0, pm) }
+    if step == 30 { return runStep30(core0, r01, r10, pm) }
+    if step == 31 { return runStep31(core0, pm) }
+    if step == 32 { return runStep32(core0, pm) }
+    if step == 33 { return runStep33(core0, pm) }
 
     return 999
 }
@@ -1982,6 +1718,17 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.idleWakeups = 450
         core0.syscallsHandled = 300
         core0.timerPreempts = 120
+        core0.kernelVersion = 1
+        core0.hotswapCount = 0
+        core0.schemaVersion = 3
+        core0.critHead = 0; core0.critTail = 1
+        core0.interHead = 0; core0.interTail = 2
+        core0.batchHead = 0; core0.batchTail = 3
+        core0.eevdfPicks = 0
+        core0.eevdfPreempts = 0
+        core0.eevdfVclock = 0
+        core0.eevdfResetSlot(0)
+        core0.eevdfResetSlot(1)
         core0.nextPid = 4
         core0.dynArenaBase = 0
         for t in 0..tcb.MAX_TCBS {
@@ -1997,6 +1744,10 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.tcbs()[0].utimeTicks = u32(250)
         core0.tcbs()[0].brkBase = u64(0x400000)
         core0.tcbs()[0].brkCurrent = u64(0x410000)
+        core0.tcbs()[0].enclave = wlm.EnclaveTag.defaultInteractive()
+        core0.tcbs()[0].niceVal = i32(0)
+        core0.tcbs()[0].ioprioVal = u16(0)
+        core0.tcbs()[0].caps = u64(0x1234)
         core0.tcbs()[0].execPathLen = u16(9)
         copyLit(mut &core0.tcbs()[0].execPath, 0, "/bin/init")
 
@@ -2009,6 +1760,9 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.tcbs()[1].utimeTicks = u32(140)
         core0.tcbs()[1].brkBase = u64(0x500000)
         core0.tcbs()[1].brkCurrent = u64(0x520000)
+        core0.tcbs()[1].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 5}
+        core0.tcbs()[1].niceVal = i32(0)
+        core0.tcbs()[1].ioprioVal = u16(0)
         core0.tcbs()[1].execPathLen = u16(9)
         copyLit(mut &core0.tcbs()[1].execPath, 0, "/bin/htop")
 
@@ -2021,11 +1775,15 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         if mPidDir.kind != procfs.PROC_MATCH_PID_DIR || mPidDir.pid != 2 { return 1903 }
         let mPidStat = procfs.lookupPath(core0, 0, "/proc/2/stat".bytes())
         if mPidStat.kind != procfs.PROC_MATCH_P_FILE || mPidStat.subkind != procfs.PROC_P_STAT { return 1904 }
+        let mPidEnc = procfs.lookupPath(core0, 0, "/proc/1/enclave".bytes())
+        if mPidEnc.kind != procfs.PROC_MATCH_P_FILE || mPidEnc.subkind != procfs.PROC_P_ENCLAVE { return 1912 }
         let mDead = procfs.lookupPath(core0, 0, "/proc/99/stat".bytes())
         if mDead.kind != procfs.PROC_MATCH_NONE { return 1905 }
         var exp: [64]byte = [0; 64]
         let elen = procfs.expandSelfPath(2, "/proc/self/status".bytes(), mut &exp, true)
         if elen != 14 || !uaccess.bytesEqStr(&exp[0..elen], "/proc/2/status") { return 1906 }
+        let elen2 = procfs.expandSelfPath(1, "/proc/self/enclave".bytes(), mut &exp, true)
+        if elen2 != 15 || !uaccess.bytesEqStr(&exp[0..elen2], "/proc/1/enclave") { return 1913 }
 
         // Verify getdents on /proc and /proc/2 (zero-leak)
         let baseline = core0.pool.livePages()
@@ -2044,8 +1802,8 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         if dRootLen == 0 || dRootLen > 4096 { return 1909 }
         let dRootSlice = pm.sliceMut[byte](dirPhys, 4096)
         // Copy /proc dirents to STAGE4_DATA_PHYS + 13824 for C inspection
-        let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 16384)
-        for i in 0..16384 { out[i] = 0 }
+        let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 18432)
+        for i in 0..18432 { out[i] = 0 }
         for i in 0..int(dRootLen) { out[13824 + i] = dRootSlice[i] }
         core0.tcbs()[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 2, offset: 0}
         let dPidLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
@@ -2064,7 +1822,9 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         let l6 = procfs.formatFile(core0, procfs.PROC_P_STATUS, 2, mut &out[9216..10752])
         let l7 = procfs.formatFile(core0, procfs.PROC_P_STATM, 2, mut &out[10752..12288])
         let l8 = procfs.formatFile(core0, procfs.PROC_P_CMDLINE, 2, mut &out[12288..13824])
-        if l0 <= 0 || l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0 || l6 <= 0 || l7 <= 0 || l8 <= 0 {
+        let l9 = procfs.formatFile(core0, procfs.PROC_P_ENCLAVE, 1, mut &out[16384..17920])
+        core0.critTail = 0; core0.interTail = 0; core0.batchTail = 0
+        if l0 <= 0 || l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0 || l6 <= 0 || l7 <= 0 || l8 <= 0 || l9 <= 0 {
             return 1907
         }
         return 0
@@ -2608,16 +2368,17 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     if ac.rmrrScope[1] != 2 || ac.rmrrBdfStart[1] != 0x0200 || ac.rmrrBdfEnd[1] != 0x0207 { return 2608 }
 
     // 4. u32 x2APIC IDs > 255
-    let oldA0 = core0.apicIds[0]
-    let oldA1 = core0.apicIds[1]
+    let mp = core0.peers()
+    let oldA0 = mp[0].apicIds[0]
+    let oldA1 = mp[0].apicIds[1]
     let oldCons = rTest.consumerApicId
-    core0.apicIds[0] = 0x0123
-    core0.apicIds[1] = 0x1042
-    rTest.consumerApicId = 0x8000_0000 | core0.apicIds[1]
-    let apicOk = core0.apicIds[0] == 0x0123 && core0.apicIds[1] == 0x1042 &&
+    mp[0].apicIds[0] = 0x0123
+    mp[0].apicIds[1] = 0x1042
+    rTest.consumerApicId = 0x8000_0000 | mp[0].apicIds[1]
+    let apicOk = mp[0].apicIds[0] == 0x0123 && mp[0].apicIds[1] == 0x1042 &&
                  (rTest.consumerApicId & 0x7fff_ffff) == 0x1042
-    core0.apicIds[0] = oldA0
-    core0.apicIds[1] = oldA1
+    mp[0].apicIds[0] = oldA0
+    mp[0].apicIds[1] = oldA1
     rTest.consumerApicId = oldCons
     if !apicOk { return 2614 }
     return 0
@@ -2706,6 +2467,791 @@ fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.pool.livePages() != baseLive { return 2730 }
     return 0
 }
+
+fn runStep28(
+    core0: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+): i32 {
+    // Zero-lock pending-ring summary: SpscRing.pendingBytePtr + drainInboundSpsc fast 8-byte scan
+    if !core0.hasPeers() { return 2800 }
+    let pva = core0.peerTableVa
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](pva, 1)
+    let savedCpuCount = core0.cpuCount
+    let savedReady = core0.inboundPendingReady
+    let savedRx1 = mp[0].peerRxPtrs[1]
+    let savedRx11 = mp[0].peerRxPtrs[11]
+    let savedEpoch = core0.tlbEpoch
+    let savedAckCnt = core0.tlbAckCount
+    let savedApic01 = r01.consumerApicId
+    let savedApic10 = r10.consumerApicId
+
+    // Drain any stale messages from earlier steps
+    while true { match r01.tryPop() { Some(_) {} None { break } } }
+    while true { match r10.tryPop() { Some(_) {} None { break } } }
+
+    core0.coreId = 0
+    core0.cpuCount = 16
+    for j in 0..256 { mp[0].inboundPending[j] = byte(0) }
+    let pendBase = arch.addrOf[byte](&mp[0].inboundPending[0])
+    mp[0].peerRxPtrs[1] = arch.addrOf[ring.SpscRing](r10)
+    mp[0].peerRxPtrs[11] = arch.addrOf[ring.SpscRing](r01)
+    r10.consumerApicId = 0
+    r01.consumerApicId = 0
+    r10.pendingBytePtr = pendBase + u64(1)
+    r01.pendingBytePtr = pendBase + u64(11)
+    core0.tlbEpoch = 0x55aa_1234
+    core0.tlbAckCount = 0
+    core0.inboundPendingReady = byte(1)
+
+    // Cold scan: no pending bytes -> no messages drained
+    proc.drainInboundSpsc(core0, r01, r10, pm)
+    if core0.tlbAckCount != 0 { return 2801 }
+
+    // Push to peer 1 (word 0, lane 1) -> sets inboundPending[1] only
+    if !r10.tryPush(ring.KernelMsg.tlbAck(1, 0x55aa_1234)) { return 2802 }
+    if mp[0].inboundPending[1] != byte(1) { return 2803 }
+    if mp[0].inboundPending[11] != byte(0) { return 2804 }
+
+    // Push two chained messages to peer 11 (word 1, lane 3) -> sets inboundPending[11]
+    if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2805 }
+    if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2806 }
+    if mp[0].inboundPending[11] != byte(1) { return 2807 }
+
+    // Single drainInboundSpsc must drain both words, handle all 3 messages, and clear both bytes
+    proc.drainInboundSpsc(core0, r01, r10, pm)
+    if core0.tlbAckCount != 3 { return 2808 }
+    if mp[0].inboundPending[1] != byte(0) || mp[0].inboundPending[11] != byte(0) { return 2809 }
+    if !r10.isEmpty() || !r01.isEmpty() { return 2810 }
+
+    // Subsequent push after clear must re-arm pending byte and drain cleanly
+    if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2811 }
+    if mp[0].inboundPending[11] != byte(1) { return 2812 }
+    proc.drainInboundSpsc(core0, r01, r10, pm)
+    if core0.tlbAckCount != 4 { return 2813 }
+    if mp[0].inboundPending[11] != byte(0) || !r01.isEmpty() { return 2814 }
+
+    // Restore state
+    r10.pendingBytePtr = 0
+    r01.pendingBytePtr = 0
+    r01.consumerApicId = savedApic01
+    r10.consumerApicId = savedApic10
+    mp[0].peerRxPtrs[1] = savedRx1
+    mp[0].peerRxPtrs[11] = savedRx11
+    core0.tlbEpoch = savedEpoch
+    core0.tlbAckCount = savedAckCnt
+    core0.cpuCount = savedCpuCount
+    core0.inboundPendingReady = savedReady
+    return 0
+}
+
+fn runStep29(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 29: Synthetic ACPI SRAT (2 NUMA nodes, 4 CPUs: LAPIC Type-0 + x2APIC Type-2, 2 Memory Type-1) + /proc/cores
+    // Total length = 48 (hdr) + 16 + 16 + 24 + 24 + 40 + 40 = 208 bytes
+    var tbl: [208]byte = [0; 208]
+    copyLit(mut &tbl, 0, "SRAT")
+    ring.putU32LE(mut &tbl, 4, 208)
+    tbl[8] = 3
+    // Type 0 (LAPIC Affinity): APIC 0 -> node 0 (off 48, len 16)
+    tbl[48] = 0; tbl[49] = 16; tbl[50] = 0; tbl[51] = 0; ring.putU32LE(mut &tbl, 52, 1)
+    // Type 0 (LAPIC Affinity): APIC 1 -> node 0 (off 64, len 16)
+    tbl[64] = 0; tbl[65] = 16; tbl[66] = 0; tbl[67] = 1; ring.putU32LE(mut &tbl, 68, 1)
+    // Type 2 (x2APIC Affinity): APIC 2 -> node 1 (off 80, len 24)
+    tbl[80] = 2; tbl[81] = 24; ring.putU32LE(mut &tbl, 84, 1); ring.putU32LE(mut &tbl, 88, 2); ring.putU32LE(mut &tbl, 92, 1)
+    // Type 2 (x2APIC Affinity): APIC 3 -> node 1 (off 104, len 24)
+    tbl[104] = 2; tbl[105] = 24; ring.putU32LE(mut &tbl, 108, 1); ring.putU32LE(mut &tbl, 112, 3); ring.putU32LE(mut &tbl, 116, 1)
+    // Type 1 (Memory Affinity): node 0 [0x100000, +255 MiB) (off 128, len 40)
+    tbl[128] = 1; tbl[129] = 40; ring.putU32LE(mut &tbl, 130, 0)
+    ring.putU64LE(mut &tbl, 136, u64(0x0010_0000)); ring.putU64LE(mut &tbl, 144, u64(0x0ff0_0000))
+    ring.putU32LE(mut &tbl, 156, 1)
+    // Type 1 (Memory Affinity): node 1 [0x10000000, +256 MiB) (off 168, len 40)
+    tbl[168] = 1; tbl[169] = 40; ring.putU32LE(mut &tbl, 170, 1)
+    ring.putU64LE(mut &tbl, 176, u64(0x1000_0000)); ring.putU64LE(mut &tbl, 184, u64(0x1000_0000))
+    ring.putU32LE(mut &tbl, 196, 1)
+    // Compute checksum at byte 9
+    var sum: u32 = 0
+    for i in 0..208 { sum = sum +% u32(tbl[i]) }
+    tbl[9] = byte((256 - (sum & 0xff)) & 0xff)
+
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](core0.peerTableVa, 1)
+    mp[0].srat.reset()
+    acpi.parseSrat(mut &mp[0].srat, &tbl)
+    if mp[0].srat.numaNodeCount != 2 || mp[0].srat.numaCpuCount != 4 || mp[0].srat.numaMemCount != 2 { return 2901 }
+    if mp[0].srat.numaNodeForApic(0) != 0 || mp[0].srat.numaNodeForApic(1) != 0 { return 2902 }
+    if mp[0].srat.numaNodeForApic(2) != 1 || mp[0].srat.numaNodeForApic(3) != 1 { return 2903 }
+    if mp[0].srat.numaNodeForApic(99) != 0 { return 2904 }
+    if mp[0].srat.numaMemBase[0] != u64(0x0010_0000) || mp[0].srat.numaMemNode[0] != 0 { return 2905 }
+    if mp[0].srat.numaMemBase[1] != u64(0x1000_0000) || mp[0].srat.numaMemNode[1] != 1 { return 2906 }
+
+    // Verify /proc/cores lookup and formatting
+    let mCores = procfs.lookupPath(core0, 0, "/proc/cores".bytes())
+    if mCores.kind != procfs.PROC_MATCH_G_FILE || mCores.subkind != procfs.PROC_G_CORES { return 2907 }
+    let savedCpus = core0.cpuCount
+    let savedNodes = core0.numaNodeCount
+    core0.coreId = 0
+    core0.cpuCount = 4
+    core0.numaNodeCount = 2
+    for c in 0..4 {
+        mp[0].apicIds[c] = u32(c)
+        mp[0].coreNumaNode[c] = mp[0].srat.numaNodeForApic(u32(c))
+        mp[0].coreL3Group[c] = mp[0].srat.numaNodeForApic(u32(c))
+    }
+    let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 2048)
+    for i in 0..2048 { out[i] = 0 }
+    let clen = procfs.formatFile(core0, procfs.PROC_G_CORES, 0, mut &out[0..2048])
+    core0.cpuCount = savedCpus
+    core0.numaNodeCount = savedNodes
+    if clen <= 0 { return 2908 }
+    return 0
+}
+
+fn runStep30(
+    core0: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+): i32 {
+    // Step 30: MAX_CORES=255 scale tests (CoreMask, 64-slot adaptive SpscRing, high-word pending scan, 128-CPU SRAT)
+    // 1. CoreMask across all 4 u64 words (bits 0, 63, 64, 127, 199, 254)
+    var m1 = tcb.CoreMask.empty()
+    if m1.any() { return 3001 }
+    m1.set(0); m1.set(63); m1.set(64); m1.set(127); m1.set(199); m1.set(254)
+    m1.set(-1); m1.set(255) // out-of-range sentinel ignored
+    if !m1.any() { return 3002 }
+    if !m1.test(0) || !m1.test(63) || !m1.test(64) || !m1.test(127) || !m1.test(199) || !m1.test(254) { return 3003 }
+    if m1.test(1) || m1.test(65) || m1.test(255) { return 3004 }
+    var m2 = tcb.CoreMask.empty()
+    m2.set(64); m2.set(254)
+    if !m1.containsAll(&m2) || m2.containsAll(&m1) { return 3005 }
+    m1.andNot(&m2)
+    if m1.test(64) || m1.test(254) || !m1.test(199) { return 3006 }
+    m1.orWith(&m2)
+    if !m1.test(64) || !m1.test(254) { return 3007 }
+    m1.clear(199)
+    if m1.test(199) { return 3008 }
+
+    // 2. Adaptive 64-slot SpscRing (ringMask = 63) fill/overflow/wraparound FIFO check
+    while true { match r10.tryPop() { Some(_) {} None { break } } }
+    let savedMask10 = r10.ringMask
+    let savedApic10 = r10.consumerApicId
+    let savedPb10   = r10.pendingBytePtr
+    r10.ringMask = 63
+    r10.consumerApicId = 0
+    r10.pendingBytePtr = 0
+    for i in 0..64 {
+        if !r10.tryPush(ring.KernelMsg.tlbAck(byte(i), u64(1000 + i))) { return 3010 }
+    }
+    if r10.tryPush(ring.KernelMsg.tlbAck(99, 9999)) { return 3011 }
+    for i in 0..32 {
+        match r10.tryPop() {
+            Some(msg) { if ring.getU64LE(&msg.payload, 0) != u64(1000 + i) { return 3012 } }
+            None { return 3013 }
+        }
+    }
+    for i in 64..96 {
+        if !r10.tryPush(ring.KernelMsg.tlbAck(byte(i), u64(1000 + i))) { return 3014 }
+    }
+    if r10.tryPush(ring.KernelMsg.tlbAck(99, 9999)) { return 3015 }
+    for i in 32..96 {
+        match r10.tryPop() {
+            Some(msg) { if ring.getU64LE(&msg.payload, 0) != u64(1000 + i) { return 3016 } }
+            None { return 3017 }
+        }
+    }
+    if !r10.isEmpty() { return 3018 }
+    r10.ringMask = savedMask10
+    r10.consumerApicId = savedApic10
+    r10.pendingBytePtr = savedPb10
+
+    // 3. ringOffsetBytesWithStride for 128 and 255 cores (ringStride = 4224)
+    let o01 = ring.ringOffsetBytesWithStride(0, 1, 255, 4224)
+    let o10 = ring.ringOffsetBytesWithStride(1, 0, 255, 4224)
+    let oLastLo = ring.ringOffsetBytesWithStride(253, 254, 255, 4224)
+    let oLastHi = ring.ringOffsetBytesWithStride(254, 253, 255, 4224)
+    let total255 = oLastHi + 4224
+    if o01 != 0 || o10 != 4224 || oLastHi != oLastLo + 4224 { return 3019 }
+    // 255*254/2 * 8448 = 273,588,480 bytes (~261 MiB)
+    if total255 != u64(273588480) { return 3020 }
+
+    // 4. High-word inboundPending scan (sender cores 70 [word 8] and 200 [word 25] with cpuCount=255)
+    let pva = core0.peerTableVa
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](pva, 1)
+    let savedCpuCount = core0.cpuCount
+    let savedReady = core0.inboundPendingReady
+    let savedEpoch = core0.tlbEpoch
+    let savedAckCnt = core0.tlbAckCount
+    while true { match r01.tryPop() { Some(_) {} None { break } } }
+    for j in 0..256 { mp[0].inboundPending[j] = byte(0) }
+    let pendBase = arch.addrOf[byte](&mp[0].inboundPending[0])
+    mp[0].peerRxPtrs[70] = arch.addrOf[ring.SpscRing](r10)
+    mp[0].peerRxPtrs[200] = arch.addrOf[ring.SpscRing](r01)
+    r10.consumerApicId = 0; r01.consumerApicId = 0
+    r10.pendingBytePtr = pendBase + u64(70)
+    r01.pendingBytePtr = pendBase + u64(200)
+    core0.coreId = 0; core0.cpuCount = 255
+    core0.tlbEpoch = 0x77bb_5678; core0.tlbAckCount = 0
+    core0.inboundPendingReady = byte(1)
+    if !r10.tryPush(ring.KernelMsg.tlbAck(70, 0x77bb_5678)) { return 3021 }
+    if !r01.tryPush(ring.KernelMsg.tlbAck(200, 0x77bb_5678)) { return 3022 }
+    if mp[0].inboundPending[70] != byte(1) || mp[0].inboundPending[200] != byte(1) { return 3023 }
+    proc.drainInboundSpsc(core0, r01, r10, pm)
+    if core0.tlbAckCount != 2 || mp[0].inboundPending[70] != byte(0) || mp[0].inboundPending[200] != byte(0) { return 3024 }
+    r10.pendingBytePtr = 0; r01.pendingBytePtr = 0
+    mp[0].peerRxPtrs[70] = 0; mp[0].peerRxPtrs[200] = 0
+    core0.cpuCount = savedCpuCount; core0.inboundPendingReady = savedReady
+    core0.tlbEpoch = savedEpoch; core0.tlbAckCount = savedAckCnt
+
+    // 5. SRAT with 128 x2APIC CPUs across 4 NUMA nodes (0..31->n0, 32..63->n1, 64..95->n2, 96..127->n3)
+    // Total length = 48 + 128 * 24 = 3120 bytes (placed in STAGE4_DATA_PHYS to keep stack small)
+    let tbl = pm.sliceMut[byte](STAGE4_DATA_PHYS, 3120)
+    for i in 0..3120 { tbl[i] = 0 }
+    tbl[0] = byte('S'); tbl[1] = byte('R'); tbl[2] = byte('A'); tbl[3] = byte('T')
+    ring.putU32LE(tbl, 4, 3120)
+    tbl[8] = 3
+    for c in 0..128 {
+        let off = 48 + c * 24
+        tbl[off] = 2; tbl[off + 1] = 24
+        ring.putU32LE(tbl, off + 4, u32(c >> 5))
+        ring.putU32LE(tbl, off + 8, u32(c))
+        ring.putU32LE(tbl, off + 12, 1)
+    }
+    mp[0].srat.reset()
+    acpi.parseSrat(mut &mp[0].srat, tbl)
+    if mp[0].srat.numaNodeCount != 4 || mp[0].srat.numaCpuCount != 128 { return 3025 }
+    if mp[0].srat.numaNodeForApic(0) != 0 || mp[0].srat.numaNodeForApic(31) != 0 { return 3026 }
+    if mp[0].srat.numaNodeForApic(32) != 1 || mp[0].srat.numaNodeForApic(63) != 1 { return 3027 }
+    if mp[0].srat.numaNodeForApic(64) != 2 || mp[0].srat.numaNodeForApic(95) != 2 { return 3028 }
+    if mp[0].srat.numaNodeForApic(96) != 3 || mp[0].srat.numaNodeForApic(127) != 3 { return 3029 }
+    return 0
+}
+
+fn runStep31(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Dedicated EEVDF Host Test:
+    // (a) Weighted fairness (QOS_INTERACTIVE vs QOS_BATCH_BG + nice 0 vs nice 5)
+    // (b) Latency / short-slice deadline preference on wakeup
+    // (c) Work-conserving lone QOS_BATCH_BG
+    // (d) QOS_CRITICAL_SYS prompt dispatch + dynamic slot (>= 256) zero-leak
+    let baseline = core0.pool.livePages()
+    while true { match core0.popReady() { Some(_) {} None { break } } }
+    core0.eevdfVclock = 0
+    core0.eevdfPicks = 0
+    core0.eevdfPreempts = 0
+    core0.eevdfTotalWeight = 0
+    core0.eevdfContinueSlotPlus1 = 0
+    core0.eevdfPreemptCandPlus1 = 0
+
+    // Verify weight table monotonicity and exact powers of two at nice=0
+    let wCrit  = wlm.baseWeightFor(wlm.EnclaveTag.criticalSys(), 0)
+    let wSla0  = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 0}, 0)
+    let wSlaN5 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 0}, -5)
+    let wInt0  = wlm.baseWeightFor(wlm.EnclaveTag.defaultInteractive(), 0)
+    let wInt5  = wlm.baseWeightFor(wlm.EnclaveTag.defaultInteractive(), 5)
+    let wBat0  = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 0)
+    let wBat10 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 10)
+    let wBat19 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 19)
+    if wCrit != 16384 || wSla0 != 4096 || wInt0 != 1024 || wBat0 != 128 { return 3101 }
+    if !(wCrit > wSlaN5 && wSlaN5 > wSla0 && wSla0 > wInt0 && wInt0 > wInt5 && wInt5 > wBat0 && wBat0 > wBat10 && wBat10 > wBat19) {
+        return 3102
+    }
+
+    // (a1) Weighted fairness: INTERACTIVE (slot 20, w=1024) vs BATCH_BG (slot 21, w=128) over 180 ticks -> ~8:1
+    for sl in 20..24 {
+        core0.eevdfResetSlot(u16(sl))
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].niceVal = i32(0)
+    }
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    var interTicks = 0
+    var batchTicks = 0
+    for tk in 0..180 {
+        core0.ticks = u64(1000 + tk)
+        match core0.popReadySlot() {
+            Some(s) {
+                if s == 20 { interTicks += 1 }
+                else if s == 21 { batchTicks += 1 }
+                else { return 3103 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3104 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    // Expected ~160 interactive : ~20 batch (8:1 ratio), zero starvation
+    if batchTicks < 16 || batchTicks > 24 || interTicks < 156 || interTicks > 164 {
+        return 3105
+    }
+    if core0.eevdfPicks < 180 || core0.eevdfPreempts == 0 { return 3106 }
+
+    // (a2) Nice weight modulation within QOS_INTERACTIVE: nice=0 (w=1024) vs nice=5 (w=525) over 150 ticks -> ~2:1
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(21)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[20].niceVal = i32(0)
+    core0.tcbs()[21].niceVal = i32(5)
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    var n0Ticks = 0
+    var n5Ticks = 0
+    for tk in 0..150 {
+        core0.ticks = u64(2000 + tk)
+        match core0.popReadySlot() {
+            Some(s) {
+                if s == 20 { n0Ticks += 1 }
+                else if s == 21 { n5Ticks += 1 }
+                else { return 3107 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3108 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    // Expected ~99 : ~51 (~1.95:1)
+    if n0Ticks < 88 || n0Ticks > 112 || n5Ticks < 38 || n5Ticks > 62 {
+        return 3109
+    }
+
+    // (b) Latency / short-slice deadline preference: newly woken QOS_LATENCY_SLA preempts mid-slice QOS_INTERACTIVE
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(22)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[20].niceVal = i32(0)
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[22].state = tcb.TaskState.Waiting
+    core0.tcbs()[22].niceVal = i32(0)
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 2}
+    core0.enqueueReadySlot(20)
+    // Run interactive for 5 ticks so it is mid-slice (tick 1 of its 2nd 4-tick slice)
+    for tk in 0..5 {
+        match core0.popReadySlot() {
+            Some(s) {
+                if s != 20 { return 3110 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3111 }
+        }
+    }
+    // Now wake QOS_LATENCY_SLA (Waiting -> Ready); it must immediately preempt mid-slice interactive!
+    let preBefore = core0.eevdfPreempts
+    core0.enqueueReadySlot(22)
+    match core0.popReadySlot() {
+        Some(s) { if s != 22 { return 3112 } }
+        None    { return 3113 }
+    }
+    if core0.eevdfPreempts != preBefore + 1 { return 3114 }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (c) Work-conserving behavior: lone QOS_BATCH_BG runs 50/50 ticks
+    core0.eevdfResetSlot(21)
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.tcbs()[21].niceVal = i32(19)
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(21)
+    for tk in 0..50 {
+        match core0.popReadySlot() {
+            Some(s) {
+                if s != 21 { return 3115 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3116 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (d) QOS_CRITICAL_SYS prompt dispatch under saturation + dynamic slot (>= 256) zero-leak
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(22)
+    core0.eevdfResetSlot(23)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[22].state = tcb.TaskState.Free
+    core0.tcbs()[23].state = tcb.TaskState.Free
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 1}
+    core0.tcbs()[23].enclave = wlm.EnclaveTag.criticalSys()
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(22)
+    core0.enqueueReadySlot(23)
+    match core0.popReadySlot() { Some(s) { if s != 23 { return 3117 } } None { return 3118 } }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // Dynamic slot (>= 256) test with schedQueuesPhys + eevdfDirPhys + reclaimDynamicTcbSlabs zero-leak
+    let savedMaxCap = core0.tcbMaxCap
+    let savedActiveCnt = core0.activeTaskCount
+    core0.tcbMaxCap = u16(512)
+    core0.activeTaskCount = u32(0)
+    if !core0.ensureTcbSlot(pm, 260) { return 3119 }
+    if core0.schedQueuesPhys == 0 || core0.eevdfDirPhys == 0 { return 3120 }
+    core0.tcbPtr(260)[0].state = tcb.TaskState.Free
+    core0.tcbPtr(260)[0].niceVal = i32(0)
+    core0.tcbPtr(260)[0].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 1}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(260)
+    match core0.popReadySlot() { Some(s) { if s != 260 { return 3121 } } None { return 3122 } }
+    core0.eevdfAccountTick(260, 1)
+    core0.tcbPtr(260)[0].state = tcb.TaskState.Free
+    core0.eevdfRemoveSlot(260)
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    for sl in 20..24 {
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.eevdfResetSlot(u16(sl))
+    }
+    core0.reclaimDynamicTcbSlabs(pm)
+    core0.tcbMaxCap = savedMaxCap
+    core0.activeTaskCount = savedActiveCnt
+    if core0.schedQueuesPhys != 0 || core0.eevdfDirPhys != 0 { return 3123 }
+    if core0.pool.livePages() != baseline { return 3124 }
+    return 0
+}
+
+fn runStep32(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 32: IPC Weight / Enclave Donation Host Test
+    // (a) Direct eevdfDonateTo boosts QOS_BATCH_BG server above QOS_INTERACTIVE hog & eevdfClearDonation unwinds
+    // (b) Exact leak-proof eevdfSyncLexFsDonation across local + remote cross-core callers & full drain to 0
+    // (c) Lease-bounded eevdfDonateLeaseTo auto-expires after N ticks even without reply
+    // (d) /proc/<pid>/enclave + /proc/lexkernel telemetry + 0 leaked frames
+    let baseline = core0.pool.livePages()
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    core0.eevdfVclock = 0
+    core0.eevdfTotalWeight = 0
+    core0.eevdfContinueSlotPlus1 = 0
+    core0.eevdfPreemptCandPlus1 = 0
+    let donStart = core0.eevdfDonations
+
+    for sl in 20..24 {
+        core0.eevdfResetSlot(u16(sl))
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].niceVal = i32(0)
+        core0.tcbs()[sl].id = u16(3200 + sl)
+        core0.tcbs()[sl].generation = u16(10 + sl)
+        core0.tcbs()[sl].cont = tcb.SyscallCont.None
+    }
+
+    // (a) Direct donation: slot 20 = INTERACTIVE hog (w=1024), slot 21 = BATCH_BG server (w=128)
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    // Run 6 ticks so INTERACTIVE runs 4 ticks, BATCH_BG runs 1 tick (vruntime=8192), then INTERACTIVE runs 1 tick mid-slice (vruntime=5120)
+    for _tk in 0..6 {
+        match core0.popReadySlot() {
+            Some(s) {
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3202 }
+        }
+    }
+    // Verify BATCH_BG server (vruntime=8192) is behind INTERACTIVE hog (vruntime=5120) before donation
+    if core0.eevdfEntPtrRo(21)[0].vruntime <= core0.eevdfEntPtrRo(20)[0].vruntime { return 3201 }
+    if core0.eevdfTotalWeight != u64(1024 + 128) { return 3203 }
+
+    // Boost BATCH_BG server with QOS_LATENCY_SLA donor (w=4096, slice=2)
+    core0.eevdfDonateTo(21, u64(wlm.WLM_WEIGHT_SLA), wlm.WLM_SLICE_SLA)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) { return 3204 }
+    if core0.eevdfSlotWeight(21) != u64(4096) || core0.eevdfSlotSlice(21) != u16(2) { return 3205 }
+    if core0.eevdfTotalWeight != u64(1024 + 4096) { return 3206 }
+    if core0.eevdfDonations != donStart + 1 { return 3207 }
+
+    // Boosted server must beat mid-slice interactive hog immediately
+    match core0.popReadySlot() {
+        Some(s) {
+            if s != 21 { return 3208 }
+            core0.eevdfAccountTick(s, 1)
+            core0.enqueueReadySlot(s)
+        }
+        None { return 3209 }
+    }
+
+    // Clear donation -> restores base weight=128, slice=8, totalWeight=1152
+    core0.eevdfClearDonation(21)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) { return 3210 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3211 }
+    if core0.eevdfTotalWeight != u64(1024 + 128) { return 3212 }
+    match core0.popReadySlot() {
+        Some(s) { if s != 20 { return 3213 } }
+        None    { return 3214 }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (b) Exact leak-proof eevdfSyncLexFsDonation across local + cross-core callers
+    if !core0.lexfs.ensureChanState(mut &core0.pool, pm) { return 3215 }
+    core0.lexfs.mounted = byte(1)
+    core0.lexfs.serverTcbIdx = byte(21)
+    core0.lexfs.serverGen = core0.tcbs()[21].generation
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.enqueueReadySlot(21)
+
+    // Local callers: slot 22 (LATENCY_SLA, w=4096, sl=2) & slot 23 (INTERACTIVE, w=1024, sl=4)
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 2}
+    core0.tcbs()[22].state = tcb.TaskState.Waiting
+    core0.tcbs()[22].cont = tcb.SyscallCont.LexFsClientWait
+    core0.tcbs()[23].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[23].state = tcb.TaskState.Waiting
+    core0.tcbs()[23].cont = tcb.SyscallCont.LexFsClientWait
+
+    let cs0 = core0.lexfs.allocChanSlot()
+    let cs1 = core0.lexfs.allocChanSlot()
+    if cs0 < 0 || cs1 < 0 { return 3216 }
+    let ch = pm.sliceMut[lexfs.LexFsChanState](core0.lexfs.chanPagesPhys, 1)
+    ch[0].slots[cs0] = lexfs.emptyReq()
+    ch[0].slots[cs0].used = true
+    ch[0].slots[cs0].tcbIdx = byte(22)
+    ch[0].slots[cs0].clientGen = core0.tcbs()[22].generation
+    ch[0].slots[cs1] = lexfs.emptyReq()
+    ch[0].slots[cs1].used = true
+    ch[0].slots[cs1].tcbIdx = byte(23)
+    ch[0].slots[cs1].clientGen = core0.tcbs()[23].generation
+
+    // Also push a cross-core remote caller waiter with weight=5096, slice=1
+    var remReq = lexfs.emptyReq()
+    remReq.used = true
+    remReq.proxyCorePlus1 = byte(2)
+    remReq.donorWeight = u16(5096)
+    remReq.donorSlice = u16(1)
+    if !core0.lexfs.pushWaiterRemote(mut &core0.pool, pm, &remReq, u16(1), u64(0x10001)) { return 3217 }
+
+    // Step b1: remote 5096 wins max
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(5096 - 128) || core0.eevdfSlotSlice(21) != u16(1) { return 3218 }
+
+    // Step b2: pop remote waiter -> drops cleanly to local SLA 4096 (slice=2)
+    var popped = lexfs.emptyReq()
+    var popMeta: u64 = 0
+    if !core0.lexfs.popWaiter(pm, mut &popped, mut &popMeta) { return 3219 }
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfSlotSlice(21) != u16(2) { return 3220 }
+
+    // Format /proc/<pid>/enclave while boosted and verify it contains donated=3968
+    let encBuf = pm.sliceMut[byte](STAGE4_DATA_PHYS, 1024)
+    for i in 0..1024 { encBuf[i] = 0 }
+    let eLen = procfs.formatFile(core0, procfs.PROC_P_ENCLAVE, core0.tcbs()[21].id, mut &encBuf[0..1024])
+    if eLen <= 0 { return 3221 }
+
+    // Step b3: complete SLA slot -> drops cleanly to local INTERACTIVE 1024 (slice=4)
+    ch[0].slots[cs0].used = false
+    core0.lexfs.freeChanSlot(cs0)
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(1024 - 128) || core0.eevdfSlotSlice(21) != u16(4) { return 3222 }
+
+    // Step b4: complete last slot -> drains to exact 0
+    ch[0].slots[cs1].used = false
+    core0.lexfs.freeChanSlot(cs1)
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) { return 3223 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3224 }
+
+    core0.lexfs.freeChanState(mut &core0.pool, pm)
+    core0.lexfs.mounted = byte(0)
+
+    // (c) Lease-bounded donation auto-expires cleanly after 3 ticks even without reply
+    core0.eevdfDonateLeaseTo(21, u64(wlm.WLM_WEIGHT_SLA), wlm.WLM_SLICE_SLA, u16(3))
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(3) { return 3225 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(2) { return 3226 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(1) { return 3227 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(0) { return 3228 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3229 }
+
+    // Format /proc/lexkernel into STAGE4_DATA_PHYS + 1024 for C driver substring assertions
+    let lkBuf = pm.sliceMut[byte](STAGE4_DATA_PHYS + 1024, 2048)
+    for i in 0..2048 { lkBuf[i] = 0 }
+    let lkLen = procfs.formatFile(core0, procfs.PROC_G_LEXKERNEL, 0, mut &lkBuf[0..2048])
+    if lkLen <= 0 { return 3230 }
+
+    // Cleanup all test slots and verify zero leaked frames
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    for sl in 20..24 {
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].cont = tcb.SyscallCont.None
+        core0.eevdfResetSlot(u16(sl))
+    }
+    if core0.eevdfTotalWeight != 0 { return 3231 }
+    if core0.pool.livePages() != baseline { return 3232 }
+    return 0
+}
+
+fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 33: Ring-3 Resource Manager Host Test
+    // (a) /dev/lexres_test mount registration & longest-prefix match (/dev root still -EBUSY)
+    // (b) OP_IOCTL header/data arena packing & round-trip copy
+    // (c) LEXFS_WAKE_F_POLL_READY readiness cache, OP_POLL inflight dedup & epoll wakeup
+    // (d) Clean unmount, immediate re-mount without lexfsId collision & 0 leaked frames
+    let savedPool = core0.pool
+    let prevMt = core0.mountTablePhys
+    var fsPool = pmm.FramePool.init(savedPool.bumpNext, savedPool.bumpEnd)
+    fsPool.enableCow(pm)
+    if fsPool.refBase == 0 { return 3300 }
+    core0.pool = fsPool
+    let baseline = core0.pool.livePages()
+
+    // Allocate temporary 2-page MountTable and 8-page scratch for resolvePath
+    let mtPhys = match core0.pool.allocContiguousZeroed(pm, 2) {
+        Some(p) { p }
+        None    { return 3301 }
+    }
+    let scPhys = match core0.pool.allocContiguousZeroed(pm, 8) {
+        Some(p) { p }
+        None    { return 3302 }
+    }
+    vfs.initMountTable(mtPhys, pm, false)
+    core0.mountTablePhys = mtPhys
+
+    // (a) /dev root must return -EBUSY (-16), while /dev/lexres_test mounts cleanly
+    let devRoot: &str = "/dev"
+    if vfs.mountRegisterLexFs(mtPhys, pm, devRoot.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4) != -16 {
+        return 3303
+    }
+    let devRes: &str = "/dev/lexres_test"
+    let lid = vfs.mountRegisterLexFs(mtPhys, pm, devRes.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4)
+    if lid < 0 { return 3304 }
+
+    var me = vfs.emptyMountEntry()
+    if !vfs.mountLookupLongest(mtPhys, pm, devRes.bytes(), mut &me) { return 3305 }
+    if me.kind != vfs.MOUNT_LEXFS || i32(me.lexfsId) != lid || (me.flags & lexfs.LEXFS_MOUNT_F_RESMGR) == 0 || me.pathLen != u16(16) {
+        return 3306
+    }
+    let devSub: &str = "/dev/lexres_test/ctl"
+    if !vfs.mountLookupLongest(mtPhys, pm, devSub.bytes(), mut &me) || me.kind != vfs.MOUNT_LEXFS || i32(me.lexfsId) != lid {
+        return 3307
+    }
+    let devNull: &str = "/dev/null"
+    if !vfs.mountLookupLongest(mtPhys, pm, devNull.bytes(), mut &me) || me.kind != vfs.MOUNT_DEVTMPFS {
+        return 3308
+    }
+    // resolvePath must resolve /dev/lexres_test without an initramfs/devtmpfs VfsNode
+    var resOut: [64]byte = [0; 64]
+    let rlen = core0.vfs.resolvePath(pm, scPhys, devRes.bytes(), true, true, mtPhys, mut &resOut)
+    if rlen != 16 { return 3309 }
+
+    // (b) Extra CoreLexFs slot 1 + SHM + OP_IOCTL packing + data arena copy
+    if !core0.ensureLexFsSlot(pm, 1) { return 3310 }
+    let cr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
+        Ok(c)  { c }
+        Err(_) { return 3311 }
+    }
+    let shmVa: u64    = 0x0000_5000_0000
+    let dataVa: u64   = 0x0000_5010_0000
+    let clientVa: u64 = 0x0000_5020_0000
+    for p in 0..lexfs.LEXFS_SHM_PAGES {
+        let f = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3312 } }
+        match vm.mapUserPage(mut &core0.pool, pm, cr3, shmVa + u64(p) * pmm.PAGE_SIZE, f, vm.PTE_WRITABLE | vm.PTE_SHARED | vm.PTE_NX) {
+            Ok(_) {}
+            Err(_) { return 3312 }
+        }
+    }
+    let dataF = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3313 } }
+    match vm.mapUserPage(mut &core0.pool, pm, cr3, dataVa, dataF, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 3313 }
+    }
+    let cliF = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3314 } }
+    match vm.mapUserPage(mut &core0.pool, pm, cr3, clientVa, cliF, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 3314 }
+    }
+
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core0.lexfsSlotVa(1), 1)
+    if !fss[0].pinShmPages(mut &core0.pool, pm, cr3, shmVa) { return 3315 }
+    if !fss[0].ensureChanState(mut &core0.pool, pm) { return 3316 }
+    fss[0].mounted = byte(1)
+    fss[0].lexfsId = byte(lid)
+    fss[0].mountFlags = byte(lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4)
+    fss[0].dataArenaVa = dataVa
+    fss[0].serverTcbIdx = byte(21)
+    core0.tcbs()[21].regs.cr3 = cr3
+
+    // Pack an _IOWR ioctl payload (8 bytes: 0x11223344, 0x55667788) and copy into slot 0 data arena
+    var inPay: [8]byte = [0; 8]
+    ring.putU32LE(mut &inPay, 0, 0x11223344)
+    ring.putU32LE(mut &inPay, 4, 0x55667788)
+    if !uaccess.copyToUser(mut &core0.pool, pm, cr3, clientVa, &inPay) { return 3317 }
+    let cSlot = fss[0].allocChanSlot()
+    if cSlot != 0 { return 3318 }
+    if !lexfs.slotDataCopyUser(&fss[0], mut &core0.pool, pm, cSlot, cr3, cr3, clientVa, 8, false, scPhys) { return 3319 }
+    let iocCmd: u64 = 0xc0084c04 // _IOWR('L', 4, uint64_t)
+    if !lexfs.writeSlotReqToShm(mut &fss[0], mut &core0.pool, pm, cSlot, cr3, lexfs.OP_IOCTL, 2, 42, iocCmd, 8, 3, false, 100, 0, 3, clientVa) {
+        return 3320
+    }
+    let sh = fss[0].slotHdr(pm, cSlot)
+    if sh.op != lexfs.OP_IOCTL || sh.ino != 42 || sh.offset != iocCmd || sh.length != 8 || sh.mode != 3 {
+        return 3321
+    }
+    var gotPay: [8]byte = [0; 8]
+    if lexfs.slotDataReadBytes(&fss[0], pm, cSlot, cr3, mut &gotPay) != 8 { return 3322 }
+    if ring.getU32LE(&gotPay, 0) != 0x11223344 || ring.getU32LE(&gotPay, 4) != 0x55667788 { return 3323 }
+    fss[0].freeChanSlot(cSlot)
+
+    // (c) Readiness cache, OP_POLL inflight dedup & LEXFS_WAKE_F_POLL_READY + epoll notification
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != 0 { return 3324 }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)
+    if !lexfs.resPollTryMarkInflight(mut &cs[0], 42) { return 3325 }
+    if lexfs.resPollTryMarkInflight(mut &cs[0], 42) { return 3326 } // dedup must reject 2nd inflight
+    lexfs.resPollClearInflight(mut &cs[0], 42)
+
+    let epIdx = core0.allocEpollSlot(pm)
+    if epIdx < 0 { return 3327 }
+    let wNode = core0.allocEpollWatch(pm)
+    if wNode < 0 { return 3328 }
+    let rid: u32 = fdops.LEXFS_RES_RID_FLAG | (u32(1) << 24) | (u32(lid) << 16) | u32(42)
+    core0.epollWatchPtr(pm, wNode)[0].resKind = tcb.FD_LEXFS_FILE
+    core0.epollWatchPtr(pm, wNode)[0].ownerCore = byte(0)
+    core0.epollWatchPtr(pm, wNode)[0].events = fdops.POLLIN
+    core0.epollWatchPtr(pm, wNode)[0].resId = rid
+    core0.linkEpollInstNode(pm, epIdx, wNode)
+    let wGen = core0.epollWatchPtr(pm, wNode)[0].watchGen
+    fdops.attachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    if core0.epollPtr(pm, epIdx)[0].readyHead >= 0 { return 3329 }
+
+    // Push LEXFS_WAKE_F_POLL_READY token with POLLIN | POLLOUT for ino=42
+    let tok: u64 = lexfs.LEXFS_WAKE_F_POLL_READY | (u64(fdops.POLLIN | fdops.POLLOUT) << 32) | u64(42)
+    if (tok & lexfs.LEXFS_WAKE_F_POLL_READY) == 0 { return 3330 }
+    let wIno = u32(tok & 0xffff_ffff)
+    let wRev = u16((tok >> 32) & 0xffff)
+    lexfs.resReadySet(mut &cs[0], wIno, wRev)
+    fdops.notifyLexFsResEpoll(core0, pm, 1, wIno, u32(wRev))
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != (fdops.POLLIN | fdops.POLLOUT) { return 3331 }
+    if core0.epollPtr(pm, epIdx)[0].readyHead != wNode { return 3332 }
+
+    // (d) Clean unmount & immediate re-mount without lexfsId collision + 0 leaked frames
+    fdops.detachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    core0.unlinkAndFreeEpollNode(pm, wNode)
+    core0.epollPtr(pm, epIdx)[0].used = false
+    core0.epollPtr(pm, epIdx)[0].refCount = byte(0)
+    core0.maybeFreeEpollChunks(pm)
+
+    proc.cleanupLexFsServer(core0, pm, 21)
+    if core0.extraLexFsSlots[0] != 0 { return 3333 }
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != (fdops.POLLHUP | fdops.POLLERR) { return 3334 }
+    if !vfs.mountLookupLongest(mtPhys, pm, devRes.bytes(), mut &me) || me.kind != vfs.MOUNT_DEVTMPFS { return 3335 }
+
+    // Re-mount /dev/lexres_test immediately and verify clean registration + unregister
+    let lid2 = vfs.mountRegisterLexFs(mtPhys, pm, devRes.bytes(), 0, 1, 2, lexfs.LEXFS_MOUNT_F_RESMGR)
+    if lid2 < 0 { return 3336 }
+    vfs.mountUnregisterLexFs(mtPhys, pm, byte(lid2), false)
+
+    // Free CR3, scratch, and MountTable; verify 0 leaked frames
+    core0.tcbs()[21].regs.cr3 = u64(0)
+    let _fcr3 = vm.freeUserAddressSpace(mut &core0.pool, pm, cr3)
+    for p in 0..8 { core0.pool.freeFrame(pm, scPhys + u64(p) * pmm.PAGE_SIZE) }
+    for p in 0..2 { core0.pool.freeFrame(pm, mtPhys + u64(p) * pmm.PAGE_SIZE) }
+    core0.mountTablePhys = prevMt
+    let leakCheck = core0.pool.livePages()
+    core0.pool = savedPool
+    if leakCheck != baseline { return 3337 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -2777,6 +3323,8 @@ extern int32_t bspMain(
 
 static struct __CORE_TYPE__ g_core0;
 static struct __CORE_TYPE__ g_core1;
+static struct __PEER_TYPE__ g_peers0;
+static struct __PEER_TYPE__ g_peers1;
 static struct __RING_TYPE__ g_ring0to1;
 static struct __RING_TYPE__ g_ring1to0;
 
@@ -2831,11 +3379,24 @@ int main(int argc, char **argv) {
 
     memset(&g_core0, 0, sizeof(g_core0));
     memset(&g_core1, 0, sizeof(g_core1));
+    memset(&g_peers0, 0, sizeof(g_peers0));
+    memset(&g_peers1, 0, sizeof(g_peers1));
     memset(&g_ring0to1, 0, sizeof(g_ring0to1));
     memset(&g_ring1to0, 0, sizeof(g_ring1to0));
+    g_core0.f_peerTableVa = (uint64_t)(uintptr_t)&g_peers0;
+    g_core1.f_peerTableVa = (uint64_t)(uintptr_t)&g_peers1;
 
     _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_peerTableVa) == 336, "CoreLocal.peerTableVa != 336");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 36073, "CoreLocal.inboundPendingReady != 36073");
+    _Static_assert(sizeof(struct __PEER_TYPE__) <= 24576, "CorePeerTable sizeof exceeded 24576");
+    _Static_assert(offsetof(struct __PEER_TYPE__, f_inboundPending) == 18944, "CorePeerTable.inboundPending != 18944");
+    _Static_assert((offsetof(struct __PEER_TYPE__, f_inboundPending) % 64) == 0, "CorePeerTable.inboundPending not 64B aligned");
+    _Static_assert(sizeof(struct __RING_TYPE__) == 16512, "SpscRing sizeof != 16512");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_pendingBytePtr) == 8, "SpscRing.pendingBytePtr != 8");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_ringMask) == 16, "SpscRing.ringMask != 16");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_tail) == 64, "SpscRing.tail != 64");
     _Static_assert(sizeof(struct __CORE_TYPE__) <= 65536, "CoreLocal sizeof exceeded 65536");
     assert(g_core0.f_inCommitSection == 0);
     assert(g_core1.f_inCommitSection == 0);
@@ -2999,12 +3560,12 @@ int main(int argc, char **argv) {
     if (rc != 0) { fprintf(stderr, "Step 10 failed rc=%d\\n", rc); return 1; }
     printf("PASS Rung 1A VFS (rename/chmod/truncateTo/128KiB zero-leak) + vm.detachUserPage + envp ELF\\n");
 
-    /* ---- Step 11: Phase B (B1 + B2): CRC32C, VirtIO 8-slot headroom, Tiered WLM rings, SQE_F_IO_LINK ---- */
+    /* ---- Step 11: Phase B (B1): VirtIO 8-slot headroom & Tiered WLM rings ---- */
     rc = bspMain(11, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
                  hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 11 failed rc=%d\\n", rc); return 1; }
-    printf("PASS Phase B B1+B2: crc32c(\\"123456789\\")==0xe3069283, 8-slot DMA headroom, tiered WLM + 32ms floor, SQE_F_IO_LINK & -EBADMSG\\n");
+    printf("PASS Phase B B1: 8-slot DMA headroom, EEVDF QoS ordering & zero batch starvation\\n");
 
     /* ---- Step 12: Phase 17 COW cloneUserAddressSpace + resolveCowPage + refcount zero-leak ---- */
     rc = bspMain(12, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
@@ -3013,19 +3574,12 @@ int main(int argc, char **argv) {
     if (rc != 0) { fprintf(stderr, "Step 12 failed rc=%d\\n", rc); return 1; }
     printf("PASS Phase 17 COW: cloneUserAddressSpace shared-frame refcounting + resolveCowPage + zero-leak\\n");
 
-    /* ---- Step 13: Phase 19 LXL_OP_NET_RECV / LXL_OP_NET_SEND + pollPendingNetRecv ---- */
-    rc = bspMain(13, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
-                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
-                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
-    if (rc != 0) { fprintf(stderr, "Step 13 failed rc=%d\\n", rc); return 1; }
-    printf("PASS Phase 19 NetRing: LXL_OP_NET_RECV + pollPendingNetRecv + LXL_OP_NET_SEND + -EBADF\\n");
-
-    /* ---- Step 14: Phase 20 CoreKbd.translateScancode & CoreFb.glyphRow/initRaw/writeStr/formatStatus ---- */
+    /* ---- Step 14: Phase 20 CorePs2 raw ring & CoreFb.glyphRow/initRaw/writeStr/formatStatus ---- */
     rc = bspMain(14, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
                  hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 14 failed rc=%d\\n", rc); return 1; }
-    printf("PASS Phase 20 Kbd+Fb: Set-1 scancodes (Shift/Ctrl-C/Enter/BS) + 8x8 glyphRow + pixel render + /proc/fb\\n");
+    printf("PASS Phase 20 Ps2+Fb: CorePs2 raw 64-pair ring + 8x8 glyphRow + pixel render + /proc/fb\\n");
 
     /* ---- Step 15: Driver M2 VT-d 3/4-level SLPT zero-leak & VFIO GRANT_MODE_MOVE revocation ---- */
     rc = bspMain(15, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
@@ -3046,7 +3600,7 @@ int main(int argc, char **argv) {
                  hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 17 (CoreLexFs) failed rc=%d\\n", rc); return 1; }
-    printf("PASS F1 Host: CoreLexFs 64KiB SHM pin/unpin, waiter queue, shmReadBytes, fillStatBuf (0 leaked frames)\\n");
+    printf("PASS F1 Host: CoreLexFs 32-slot channel SHM pin/unpin, waiter queue, writeSlotReqToShm, slotDataReadBytes, fillStatBuf (0 leaked frames)\\n");
 
     /* ---- Step 18: Milestone D5 AMD-Vi 4-level v1 I/O Page-Table Layout & Zero-Leak ---- */
     rc = bspMain(18, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
@@ -3071,6 +3625,7 @@ int main(int argc, char **argv) {
         const char *p_pstatus = p_base + 9216;
         const char *p_pstatm = p_base + 10752;
         const char *p_pcmd = p_base + 12288;
+        const char *p_penc = p_base + 16384;
 
         assert(strstr(p_stat, "cpu  120 0 23 903 0 0 0 0 0 0\\n") != NULL);
         assert(strstr(p_stat, "cpu0 120 0 23 380 0 0 0 0 0 0\\n") != NULL);
@@ -3080,7 +3635,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -3090,35 +3645,37 @@ int main(int argc, char **argv) {
         assert(fields == 52);
         assert(strstr(p_pstatus, "Name:\\thtop\\nState:\\tS (sleeping)\\nTgid:\\t2\\nPid:\\t2\\nPPid:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "VmSize:\\t640 kB\\nVmRSS:\\t640 kB\\nThreads:\\t1\\n") != NULL);
+        assert(strstr(p_pstatus, "Qos:\\t1\\nEnclave:\\tlatency-sla\\n") != NULL);
+        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\neevdf: weight=1024 slice=4 vruntime=0 vdeadline=0 base_weight=1024 donated=0\\n") != NULL);
         assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
         assert(strcmp(p_pcmd, "/bin/htop") == 0);
         /* Verify /proc & /proc/2 getdents64 dirent names */
-        const char *req_root[] = { ".", "..", "stat", "meminfo", "loadavg", "uptime", "lexkernel", "ffdc", "acpi", "pci", "fb", "self", "1", "2" };
+        const char *req_root[] = { ".", "..", "stat", "meminfo", "loadavg", "uptime", "lexkernel", "ffdc", "acpi", "pci", "fb", "self", "cores", "1", "2" };
         const uint8_t *d_root = (const uint8_t *)(p_base + 13824);
         int seen_root = 0;
         for (int off = 0; off < 1536; ) {
             uint16_t rl = (uint16_t)d_root[off + 16] | ((uint16_t)d_root[off + 17] << 8);
             if (rl == 0) break;
             const char *nm = (const char *)(d_root + off + 19);
-            for (int k = 0; k < 14; k++) {
+            for (int k = 0; k < 15; k++) {
                 if (strcmp(nm, req_root[k]) == 0) seen_root |= (1 << k);
             }
             off += rl;
         }
-        assert(seen_root == ((1 << 14) - 1));
-        const char *req_pid[] = { ".", "..", "stat", "statm", "cmdline", "status" };
+        assert(seen_root == ((1 << 15) - 1));
+        const char *req_pid[] = { ".", "..", "stat", "statm", "cmdline", "status", "enclave" };
         const uint8_t *d_pid = (const uint8_t *)(p_base + 15360);
         int seen_pid = 0;
         for (int off = 0; off < 1024; ) {
             uint16_t rl = (uint16_t)d_pid[off + 16] | ((uint16_t)d_pid[off + 17] << 8);
             if (rl == 0) break;
             const char *nm = (const char *)(d_pid + off + 19);
-            for (int k = 0; k < 6; k++) {
+            for (int k = 0; k < 7; k++) {
                 if (strcmp(nm, req_pid[k]) == 0) seen_pid |= (1 << k);
             }
             off += rl;
         }
-        assert(seen_pid == ((1 << 6) - 1));
+        assert(seen_pid == ((1 << 7) - 1));
     }
     printf("PASS G1 Host: /proc/stat, meminfo, uptime, loadavg, lexkernel, /proc/<pid>/* (52 fields) + getdents64 + lookup/self\\n");
 
@@ -3178,6 +3735,66 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 27 (Gate 62a VipRouteEntry/Team Fencing) failed rc=%d\\n", rc); return 1; }
     printf("PASS Gate 62a Host: VipRouteEntry 40B order-5 slab, fail-closed ACL bitmask & underlay port fencing (0 leaked frames)\\n");
+
+    /* ---- Step 28: Zero-Lock Pending-Ring Summary (cold-ring skip + multi-word u64 scan) ---- */
+    rc = bspMain(28, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 28 (Pending-Ring Summary) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Pending-Ring Summary Host: SpscRing.pendingBytePtr + 64B-aligned inboundPending 8-byte scan\\n");
+
+    /* ---- Step 29: ACPI SRAT Parser (LAPIC/x2APIC + Memory Affinity) + /proc/cores ---- */
+    rc = bspMain(29, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 29 (SRAT + /proc/cores) failed rc=%d\\n", rc); return 1; }
+    {
+        const char *p_cores = (const char *)(ram + STAGE4_DATA_PHYS);
+        assert(strstr(p_cores, "core=0 apic=0 numa=0 l3=0 ") != NULL);
+        assert(strstr(p_cores, "core=1 apic=1 numa=0 l3=0 ") != NULL);
+        assert(strstr(p_cores, "core=2 apic=2 numa=1 l3=1 ") != NULL);
+        assert(strstr(p_cores, "core=3 apic=3 numa=1 l3=1 ") != NULL);
+        assert(strstr(p_cores, "total_pages=") != NULL);
+        assert(strstr(p_cores, "tlb_shootdowns=") != NULL);
+    }
+    printf("PASS NUMA SRAT Host: parseSrat (2 nodes, LAPIC+x2APIC+Mem) + numaNodeForApic + /proc/cores\\n");
+
+    /* ---- Step 30: MAX_CORES=255 Scale (CoreMask, 64-slot SpscRing, high-word pending scan, 128-CPU SRAT) ---- */
+    rc = bspMain(30, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 30 (MAX_CORES=255 scale) failed rc=%d\\n", rc); return 1; }
+    printf("PASS 255-Core Scale Host: CoreMask[4]u64, adaptive 64-slot SpscRing (261 MiB @ 255c), high-word pending scan & 128-CPU SRAT\\n");
+
+    /* ---- Step 31: Per-Core EEVDF Scheduler (weighted fairness, nice, SLA preemption, work-conserving, dynamic slots zero-leak) ---- */
+    rc = bspMain(31, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 31 (EEVDF Scheduler) failed rc=%d\\n", rc); return 1; }
+    printf("PASS EEVDF Host: weighted fairness (8:1 inter/batch, ~2:1 nice 0/5), SLA wakeup preemption, work-conserving batch, CRITICAL_SYS & dynamic slots (0 leaked frames)\\n");
+
+    /* ---- Step 32: IPC Weight / Enclave Donation (eevdfDonateTo, eevdfSyncLexFsDonation, lease expiry, telemetry) ---- */
+    rc = bspMain(32, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 32 (IPC Weight Donation) failed rc=%d\\n", rc); return 1; }
+    {
+        const char *enc_s = (const char *)(ram + STAGE4_DATA_PHYS);
+        const char *lk_s  = (const char *)(ram + STAGE4_DATA_PHYS + 1024);
+        assert(strstr(enc_s, "weight=4096 slice=2 vruntime=") != NULL);
+        assert(strstr(enc_s, "base_weight=128 donated=3968") != NULL);
+        assert(strstr(lk_s, "eevdf_donations=") != NULL);
+        const char *dp = strstr(lk_s, "eevdf_donations=");
+        assert(dp != NULL && strtoull(dp + 16, NULL, 10) >= 3ULL);
+    }
+    printf("PASS IPC Donation Host: BATCH_BG server boosted to SLA (4096) beats INTERACTIVE hog, exact CoreLexFs sync & drain to 0, 3-tick lease auto-expiry, /proc telemetry (0 leaked frames)\\n");
+
+    /* ---- Step 33: Ring-3 Resource Manager Host Test ---- */
+    rc = bspMain(33, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 33 (Ring-3 Resource Manager) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Ring-3 ResMgr Host: /dev/lexres_test prefix mount (/dev -EBUSY), OP_IOCTL packing, LEXFS_WAKE_F_POLL_READY + epoll wake, clean unmount/remount (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
@@ -3286,11 +3903,13 @@ def main() -> int:
 
         c_src = patch_port_io(emit.stdout)
         core_type = find_one(r"\bstruct\s+(S\d+_tcb_CoreLocal)\b", c_src, "CoreLocal")
+        peer_type = find_one(r"\bstruct\s+(S\d+_tcb_CorePeerTable)\b", c_src, "CorePeerTable")
         ring_type = find_one(r"\bstruct\s+(S\d+_ring_SpscRing)\b", c_src, "SpscRing")
 
         driver = (
             HOST_C_DRIVER
             .replace("__CORE_TYPE__", core_type)
+            .replace("__PEER_TYPE__", peer_type)
             .replace("__RING_TYPE__", ring_type)
         )
 

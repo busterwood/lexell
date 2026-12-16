@@ -2620,10 +2620,18 @@ static int test_multi_mount_and_ap(void) {
         close(p_up[0]); close(p_dn[1]);
         cpu_set_t set; CPU_ZERO(&set); CPU_SET(1, &set);
         if (sched_setaffinity(0, sizeof(set), &set) != 0) _exit(10);
-        uint8_t *shm = mmap(NULL, 19 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        if (shm == MAP_FAILED) _exit(11);
-        memset(shm, 0, 19 * 4096);
-        long h = syscall(SYS_LEXELL_FS_MOUNT, "/var/ap_mnt", shm, 3L);
+        uint8_t *shm = mmap(NULL, 7 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        uint8_t *pa  = mmap(NULL, 32 * 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t *da  = mmap(NULL, 32 * 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t *bw  = mmap(NULL, 32 * 2 * 1024 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t *br  = mmap(NULL, 32 * 2 * 1024 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (shm == MAP_FAILED || pa == MAP_FAILED || da == MAP_FAILED || bw == MAP_FAILED || br == MAP_FAILED) _exit(11);
+        memset(shm, 0, 7 * 4096);
+        *(uint64_t *)(shm + 664) = (uint64_t)(uintptr_t)pa;
+        *(uint64_t *)(shm + 672) = (uint64_t)(uintptr_t)da;
+        *(uint64_t *)(shm + 680) = (uint64_t)(uintptr_t)bw;
+        *(uint64_t *)(shm + 688) = (uint64_t)(uintptr_t)br;
+        long h = syscall(SYS_LEXELL_FS_MOUNT, "/var/ap_mnt", shm, 4L);
         if (h <= 0) {
             fprintf(stderr, "[gate63a @ ap1] SYS_LEXELL_FS_MOUNT failed h=%ld errno=%d\n", h, errno);
             _exit(12);
