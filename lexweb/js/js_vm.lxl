@@ -21,11 +21,13 @@ pub type DomPropSetHook = fn(mut &JsVm, u32, &str, js_value.JsVal): Result[bool,
 pub type DomMethodHook = fn(mut &JsVm, u32, &str, &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal]
 pub type LazyCompileHook = fn(mut &js_value.JsHeap, u32): Result[bool, str]
 pub type ModuleLoaderHook = fn(mut &JsVm, &str, &str): Result[str, str]
+pub type ModuleResolverHook = fn(mut &JsVm, &str, &str): Result[str, str]
 
 const RNG_SEED: u64 = 0x9E3779B97F4A7C15; const RNG_MULT: u64 = 0x2545F4914F6CDD1D
 const SIGN32_U64: u64 = 0x0000000080000000
 const MAX_CALL_DEPTH: int = 512; const DEFAULT_MAX_OPS: int = 5000000
 const DEFAULT_DEADLINE_NS: int = 50000000; const DEFAULT_MAX_HEAP_BYTES: int = 256 * 1024 * 1024
+pub const MAX_TURN_IO_CREDIT_NS: int = 5000000000 // 5s max network I/O credit per JS turn
 const MAX_DENSE_ARRAY_LEN: int = 1048576      // 1M elements (8 MiB) dense cap
 const MAX_ALLOC_BYTES: int = 16777216         // 16 MiB single string/buffer cap
 const MAX_APPLY_ARGS: int = 65536             // 64K arguments cap for apply/Reflect
@@ -193,7 +195,11 @@ const NAT_DOM_METHOD_BASE: int = -100000
 
 type CallFrame = value record {
     protoIdx: u32; closureObjIdx: u32; base: int; regCount: int; ip: int; retReg: int
-    isConstruct: bool; constructObj: js_value.JsVal; newTarget: js_value.JsVal; asyncPromiseIdx: u32; tryBase: int; genObjIdx: u32
+    isConstruct: bool; constructObj: js_value.JsVal; newTarget: js_value.JsVal; asyncPromiseIdx: u32; tryBase: int; genObjIdx: u32; moduleCtxIdx: int
+}
+
+type ModuleCtx = record {
+    expObjIdx: u32; metaObjIdx: u32; url: str; cacheKey: str
 }
 
 type Microtask = value record {
@@ -205,7 +211,7 @@ type IterStep = value record { val: js_value.JsVal; done: bool }
 
 type SuspendedAsync = record {
     protoIdx: u32; closureObjIdx: u32; ip: int; awaitDestReg: int
-    savedRegs: []js_value.JsVal; savedTries: []js_value.JsTryEntry; asyncPromiseIdx: u32; alive: bool; genObjIdx: u32; checkObj: bool
+    savedRegs: []js_value.JsVal; savedTries: []js_value.JsTryEntry; asyncPromiseIdx: u32; alive: bool; genObjIdx: u32; checkObj: bool; moduleCtxIdx: int
 }
 
 pub type JsVm = record {
@@ -240,7 +246,8 @@ pub type JsVm = record {
     regexCache: FastMap[str, int]; regexPool: []regex.Regex
     typeofStrs: []js_value.JsVal
     symbolDescs: FastMap[u32, str]; symbolRegistry: SecureMap[str, u32]; symbolKeyFor: FastMap[u32, str]
-    moduleCache: SecureMap[str, u32]; moduleLoader: Option[ModuleLoaderHook]; currentModuleUrl: str
+    moduleCache: SecureMap[str, u32]; moduleLoader: Option[ModuleLoaderHook]; moduleResolver: Option[ModuleResolverHook]; currentModuleUrl: str; moduleLoadDepth: int; moduleContexts: []ModuleCtx
+    pub turnIoCreditNs: int
 
     pub lazyCompile: Option[LazyCompileHook]
     pub hostDispatcher: Option[NativeCallback]
@@ -472,7 +479,7 @@ pub fn newVm(): JsVm {
         propPrivFields: pPrivFields, propPrivStaticInits: pPrivStaticInits,
         constPropCache: newFastMap(), domMethodCache: newFastMap(), tmplSiteCache: newFastMap(), regexCache: newFastMap(), regexPool: [], typeofStrs: typeofStrs,
         symbolDescs: symDescs, symbolRegistry: newSecureMap(), symbolKeyFor: newFastMap(),
-        moduleCache: newSecureMap(), moduleLoader: None, currentModuleUrl: "",
+        moduleCache: newSecureMap(), moduleLoader: None, moduleResolver: None, currentModuleUrl: "", moduleLoadDepth: 0, moduleContexts: [], turnIoCreditNs: 0,
         lazyCompile: None, hostDispatcher: None, domPropGet: None, domPropSet: None, domMethodHook: None,
         maxOpsPerTurn: DEFAULT_MAX_OPS, turnDeadlineNs: DEFAULT_DEADLINE_NS,
         maxHeapBytes: DEFAULT_MAX_HEAP_BYTES, opsExecuted: 0, turnStartNs: 0,
@@ -592,7 +599,7 @@ fn (vm: mut &JsVm) installBuiltins() {
     vm.defMethod(vm.errorProtoIdx, "toString", NAT_ERR_TO_STR)
 
     let conObj = vm.heap.newPlainObj(vm.objectProtoIdx)
-    vm.defMethodSpec(conObj, "log:246|warn:247|error:248")
+    vm.defMethodSpec(conObj, "log:246|info:246|debug:246|trace:246|dir:246|table:246|group:246|groupCollapsed:246|groupEnd:246|time:246|timeEnd:246|clear:246|warn:247|error:248")
     vm.heap.setProp(g, vm.heap.internProp("console"), js_value.valObj(conObj))
 
     // Built-in [Symbol.iterator] on Array, String, Map, Set, TypedArray & iterator prototype
@@ -765,10 +772,40 @@ pub fn (vm: mut &JsVm) setModuleLoader(cb: ModuleLoaderHook) {
     vm.moduleLoader = Some(cb)
 }
 
-pub fn (vm: mut &JsVm) evalModule(src: &str, moduleUrl: &str): Result[js_value.JsVal, str] {
+pub fn (vm: mut &JsVm) setModuleResolver(cb: ModuleResolverHook) {
+    vm.moduleResolver = Some(cb)
+}
+
+pub fn (vm: &JsVm) findCachedModule(key: &str): Option[u32] {
+    return match vm.moduleCache.find(key) { Some(v) { Some(v) } None { None } }
+}
+
+pub fn (vm: mut &JsVm) clearModuleCache() {
+    vm.moduleCache.clear()
+    vm.moduleContexts = []
+    vm.currentModuleUrl = ""
+    vm.moduleLoadDepth = 0
+}
+
+pub fn (vm: mut &JsVm) creditTurnIoNs(elapsedNs: int) {
+    if elapsedNs <= 0 { return }
+    let avail = MAX_TURN_IO_CREDIT_NS - vm.turnIoCreditNs
+    if avail <= 0 { return }
+    let add = if elapsedNs < avail { elapsedNs } else { avail }
+    vm.turnIoCreditNs += add
+    vm.turnStartNs += add
+}
+
+pub fn (vm: mut &JsVm) runModuleProto(protoIdx: u32, moduleUrl: &str, cacheKey: &str): Result[js_value.JsVal, str] {
+    if len(cacheKey) > 0 {
+        match vm.moduleCache.find(cacheKey) {
+            Some(existing) { return Ok(js_value.valObj(existing)) }
+            None {}
+        }
+    }
     let expObj = vm.heap.newPlainObj(vm.objectProtoIdx)
     vm.heap.setProp(expObj, vm.propSymToStringTag, vm.heap.newStr("Module"))
-    vm.moduleCache.put(moduleUrl.clone(), expObj)
+    if len(cacheKey) > 0 { vm.moduleCache.put(cacheKey.clone(), expObj) }
 
     let pExp = vm.heap.internProp("__lexjs_exports__")
     let pMeta = vm.heap.internProp("__import_meta__")
@@ -778,28 +815,46 @@ pub fn (vm: mut &JsVm) evalModule(src: &str, moduleUrl: &str): Result[js_value.J
 
     let metaObj = vm.heap.newPlainObj(vm.objectProtoIdx)
     vm.heap.setProp(metaObj, vm.heap.internProp("url"), vm.heap.newStr(moduleUrl))
+    let rm = len(vm.tempRoots)
+    append(mut &vm.tempRoots, prevExp)
+    append(mut &vm.tempRoots, prevMeta)
+    append(mut &vm.tempRoots, js_value.valObj(expObj))
+    append(mut &vm.tempRoots, js_value.valObj(metaObj))
+
+    let mCtxIdx = len(vm.moduleContexts)
+    append(mut &vm.moduleContexts, ModuleCtx{
+        expObjIdx: expObj, metaObjIdx: metaObj, url: moduleUrl.clone(), cacheKey: cacheKey.clone()
+    })
+
     vm.heap.setProp(vm.globalObjIdx, pExp, js_value.valObj(expObj))
     vm.heap.setProp(vm.globalObjIdx, pMeta, js_value.valObj(metaObj))
     vm.currentModuleUrl = moduleUrl.clone()
 
-    let bs = strBytes(src)
-    let compileRes = js_parse.compileScript(mut &vm.heap, &bs, u16(0), false)
     var runErr = ""
-    match compileRes {
-        Ok(protoIdx) {
-            match vm.runProto(protoIdx) {
-                Ok(_) {}
-                Err(e) { runErr = e }
-            }
-        }
+    match vm.runProtoWithModuleCtx(protoIdx, mCtxIdx) {
+        Ok(_) {}
         Err(e) { runErr = e }
     }
 
     vm.heap.setProp(vm.globalObjIdx, pExp, prevExp)
     vm.heap.setProp(vm.globalObjIdx, pMeta, prevMeta)
     vm.currentModuleUrl = prevUrl
-    if len(runErr) > 0 { return Err(runErr) }
+    vm.popTempRootsTo(rm)
+    if len(runErr) > 0 {
+        if len(cacheKey) > 0 { let _rm = vm.moduleCache.remove(cacheKey) }
+        return Err(runErr)
+    }
     return Ok(js_value.valObj(expObj))
+}
+
+pub fn (vm: mut &JsVm) evalModuleBytes(src: &[byte], moduleUrl: &str, roBufId: u16, lazy: bool): Result[js_value.JsVal, str] {
+    let protoIdx = try js_parse.compileModule(mut &vm.heap, src, roBufId, lazy)
+    return vm.runModuleProto(protoIdx, moduleUrl, moduleUrl)
+}
+
+pub fn (vm: mut &JsVm) evalModule(src: &str, moduleUrl: &str): Result[js_value.JsVal, str] {
+    let bs = strBytes(src)
+    return vm.evalModuleBytes(&bs, moduleUrl, u16(0), false)
 }
 
 pub fn (vm: mut &JsVm) setHostDispatcher(cb: NativeCallback) { vm.hostDispatcher = Some(cb) }
@@ -1577,7 +1632,7 @@ fn (vm: mut &JsVm) hasPropCore(objVal: js_value.JsVal, pid: u32, keyVal: js_valu
             return Ok(true)
         } else if ck == js_value.OBJ_HOST {
             let aux = vm.heap.objects[ci].auxIdx; let pname = vm.heap.propNames[int(pid)].clone()
-            match vm.domPropGet { Some(hook) { let res = try hook(vm, aux, &pname); if res != js_value.JS_HOLE { return Ok(true) } } None {} }
+            match vm.domPropGet { Some(hook) { let res = try hook(vm, aux, &pname); if res != js_value.JS_HOLE && res != js_value.JS_UNDEF { return Ok(true) } } None {} }
         }
         if vm.heap.hasOwnProp(cur, pid) { return Ok(true) }
         cur = vm.heap.objects[ci].protoIdx; d += 1
@@ -2778,7 +2833,7 @@ fn (vm: mut &JsVm) promiseThen(pObjIdx: u32, onFul: js_value.JsVal, onRej: js_va
 
 pub fn (vm: mut &JsVm) drainMicrotasks(): Result[int, str] {
     if vm.turnDepth == 0 {
-        vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
+        vm.turnStartNs = time.monotonicNs(); vm.turnIoCreditNs = 0; vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
     }
     vm.turnDepth += 1
     var count = 0
@@ -2847,25 +2902,68 @@ fn (vm: mut &JsVm) resumeSuspendedAsync(sIdx: int, val: js_value.JsVal, isReject
     let destReg = vm.suspendedAsyncs[sIdx].awaitDestReg
     let gObjIdx = vm.suspendedAsyncs[sIdx].genObjIdx
     let needObj = vm.suspendedAsyncs[sIdx].checkObj
+    let mCtxIdx = vm.suspendedAsyncs[sIdx].moduleCtxIdx
     append(mut &vm.frames, CallFrame{
         protoIdx: vm.suspendedAsyncs[sIdx].protoIdx, closureObjIdx: vm.suspendedAsyncs[sIdx].closureObjIdx,
         base: base, regCount: nRegs, ip: vm.suspendedAsyncs[sIdx].ip, retReg: -1,
-        isConstruct: false, constructObj: js_value.JS_UNDEF, newTarget: js_value.JS_UNDEF, asyncPromiseIdx: asyncProm, tryBase: tryBase, genObjIdx: gObjIdx
+        isConstruct: false, constructObj: js_value.JS_UNDEF, newTarget: js_value.JS_UNDEF, asyncPromiseIdx: asyncProm, tryBase: tryBase, genObjIdx: gObjIdx, moduleCtxIdx: mCtxIdx
     })
     vm.suspendedAsyncs[sIdx].savedRegs = []; vm.suspendedAsyncs[sIdx].savedTries = []
+    var hasModCtx = false
+    var pExp = u32(0); var pMeta = u32(0)
+    var prevExp = js_value.JS_UNDEF; var prevMeta = js_value.JS_UNDEF; var prevUrl = ""
+    let modRm = len(vm.tempRoots)
+    if mCtxIdx >= 0 && mCtxIdx < len(vm.moduleContexts) {
+        hasModCtx = true
+        pExp = vm.heap.internProp("__lexjs_exports__")
+        pMeta = vm.heap.internProp("__import_meta__")
+        prevExp = vm.heap.getProp(vm.globalObjIdx, pExp)
+        prevMeta = vm.heap.getProp(vm.globalObjIdx, pMeta)
+        prevUrl = vm.currentModuleUrl.clone()
+        append(mut &vm.tempRoots, prevExp); append(mut &vm.tempRoots, prevMeta)
+        vm.heap.setProp(vm.globalObjIdx, pExp, js_value.valObj(vm.moduleContexts[mCtxIdx].expObjIdx))
+        vm.heap.setProp(vm.globalObjIdx, pMeta, js_value.valObj(vm.moduleContexts[mCtxIdx].metaObjIdx))
+        vm.currentModuleUrl = vm.moduleContexts[mCtxIdx].url.clone()
+    }
+    var outRes: Result[js_value.JsVal, js_value.JsVal] = Ok(js_value.JS_UNDEF)
+    var modFailed = false
     if isReject {
         if !vm.unwindException(val, minDepth) {
             vm.completeGenObj(gObjIdx)
-            vm.settlePromise(asyncProm, val, true); return Ok(js_value.valObj(asyncProm))
+            vm.settlePromise(asyncProm, val, true)
+            modFailed = true
+            outRes = Ok(js_value.valObj(asyncProm))
+        } else {
+            outRes = vm.execLoop(minDepth)
+            if outRes.isErr() { modFailed = true }
         }
     } else if needObj && !js_value.isObj(val) {
         let te = vm.typeErr("Iterator result is not an object")
         if !vm.unwindException(te, minDepth) {
             vm.completeGenObj(gObjIdx)
-            vm.settlePromise(asyncProm, te, true); return Ok(js_value.valObj(asyncProm))
+            vm.settlePromise(asyncProm, te, true)
+            modFailed = true
+            outRes = Ok(js_value.valObj(asyncProm))
+        } else {
+            outRes = vm.execLoop(minDepth)
+            if outRes.isErr() { modFailed = true }
         }
-    } else { vm.regs[base + destReg] = val }
-    return vm.execLoop(minDepth)
+    } else {
+        vm.regs[base + destReg] = val
+        outRes = vm.execLoop(minDepth)
+        if outRes.isErr() { modFailed = true }
+    }
+    if hasModCtx {
+        vm.heap.setProp(vm.globalObjIdx, pExp, prevExp)
+        vm.heap.setProp(vm.globalObjIdx, pMeta, prevMeta)
+        vm.currentModuleUrl = prevUrl
+        if modFailed && len(vm.moduleContexts[mCtxIdx].cacheKey) > 0 {
+            let ck = vm.moduleContexts[mCtxIdx].cacheKey.clone()
+            let _rm = vm.moduleCache.remove(&ck)
+        }
+        vm.popTempRootsTo(modRm)
+    }
+    return outRes
 }
 
 fn (vm: mut &JsVm) makeIterResult(val: js_value.JsVal, done: bool): js_value.JsVal {
@@ -2927,7 +3025,7 @@ fn (vm: mut &JsVm) stepGenerator(thisVal: js_value.JsVal, mode: int, arg: js_val
     append(mut &vm.frames, CallFrame{
         protoIdx: vm.heap.generators[gIdx].protoIdx, closureObjIdx: vm.heap.generators[gIdx].closureObjIdx,
         base: base, regCount: nRegs, ip: vm.heap.generators[gIdx].ip, retReg: -1,
-        isConstruct: false, constructObj: js_value.JS_UNDEF, newTarget: vm.heap.generators[gIdx].newTarget, asyncPromiseIdx: asyncProm, tryBase: tryBase, genObjIdx: gObjIdx
+        isConstruct: false, constructObj: js_value.JS_UNDEF, newTarget: vm.heap.generators[gIdx].newTarget, asyncPromiseIdx: asyncProm, tryBase: tryBase, genObjIdx: gObjIdx, moduleCtxIdx: -1
     })
     vm.heap.generators[gIdx].savedRegs = []; vm.heap.generators[gIdx].savedTries = []
     vm.heap.generators[gIdx].state = js_value.GEN_EXECUTING
@@ -3034,7 +3132,7 @@ fn (vm: mut &JsVm) pushFrame(protoIdx: u32, closureObjIdx: u32, thisVal: js_valu
     append(mut &vm.frames, CallFrame{
         protoIdx: protoIdx, closureObjIdx: closureObjIdx, base: base, regCount: rCount,
         ip: 0, retReg: retReg, isConstruct: isConstruct, constructObj: constructObj, newTarget: newTarget,
-        asyncPromiseIdx: asyncProm, tryBase: len(vm.tryStack), genObjIdx: js_value.NO_IDX
+        asyncPromiseIdx: asyncProm, tryBase: len(vm.tryStack), genObjIdx: js_value.NO_IDX, moduleCtxIdx: -1
     })
     return Ok(true)
 }
@@ -3085,14 +3183,15 @@ fn (vm: mut &JsVm) checkQuota(): bool {
     return true
 }
 
-pub fn (vm: mut &JsVm) runProto(protoIdx: u32): Result[js_value.JsVal, str] {
+fn (vm: mut &JsVm) runProtoWithModuleCtx(protoIdx: u32, moduleCtxIdx: int): Result[js_value.JsVal, str] {
     if vm.turnDepth == 0 {
-        vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
+        vm.turnStartNs = time.monotonicNs(); vm.turnIoCreditNs = 0; vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
     }
     vm.turnDepth += 1
     let minDepth = len(vm.frames)
     match vm.pushFrame(protoIdx, js_value.NO_IDX, js_value.valObj(vm.globalObjIdx), &[], -1, false, js_value.JS_UNDEF, js_value.JS_UNDEF) {
-        Ok(_) {} Err(exc) { vm.turnDepth -= 1; return Err(vm.valToStr(exc)) }
+        Ok(_) { if moduleCtxIdx >= 0 && len(vm.frames) > minDepth { vm.frames[len(vm.frames) - 1].moduleCtxIdx = moduleCtxIdx } }
+        Err(exc) { vm.turnDepth -= 1; return Err(vm.valToStr(exc)) }
     }
     let res = vm.execLoop(minDepth)
     vm.turnDepth -= 1
@@ -3102,9 +3201,13 @@ pub fn (vm: mut &JsVm) runProto(protoIdx: u32): Result[js_value.JsVal, str] {
     }
 }
 
+pub fn (vm: mut &JsVm) runProto(protoIdx: u32): Result[js_value.JsVal, str] {
+    return vm.runProtoWithModuleCtx(protoIdx, -1)
+}
+
 pub fn (vm: mut &JsVm) callVal(fnVal: js_value.JsVal, thisVal: js_value.JsVal, args: &[js_value.JsVal]): Result[js_value.JsVal, str] {
     if vm.turnDepth == 0 {
-        vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
+        vm.turnStartNs = time.monotonicNs(); vm.turnIoCreditNs = 0; vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
     }
     vm.turnDepth += 1
     let res = vm.callValRaw(fnVal, thisVal, args)
@@ -3916,7 +4019,7 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                             vm.regTop = need
                             append(mut &vm.frames, CallFrame{
                                 protoIdx: targetProto, closureObjIdx: calObjIdx, base: newBase, regCount: rCount,
-                                ip: 0, retReg: base + a, isConstruct: isNew, constructObj: cObj, newTarget: effNt, asyncPromiseIdx: asyncProm, tryBase: len(vm.tryStack), genObjIdx: js_value.NO_IDX
+                                ip: 0, retReg: base + a, isConstruct: isNew, constructObj: cObj, newTarget: effNt, asyncPromiseIdx: asyncProm, tryBase: len(vm.tryStack), genObjIdx: js_value.NO_IDX, moduleCtxIdx: -1
                             })
                             curDepth = len(vm.frames) - 1; pIdx = int(targetProto); base = newBase; ip = 0; codeLen = len(vm.heap.protos[pIdx].code)
                             continue
@@ -3984,7 +4087,7 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                         let sIdx = len(vm.suspendedAsyncs)
                         append(mut &vm.suspendedAsyncs, SuspendedAsync{
                             protoIdx: f.protoIdx, closureObjIdx: f.closureObjIdx, ip: ip, awaitDestReg: a,
-                            savedRegs: savedRegs, savedTries: savedTries, asyncPromiseIdx: asyncProm, alive: true, genObjIdx: f.genObjIdx, checkObj: awCheckObj
+                            savedRegs: savedRegs, savedTries: savedTries, asyncPromiseIdx: asyncProm, alive: true, genObjIdx: f.genObjIdx, checkObj: awCheckObj, moduleCtxIdx: f.moduleCtxIdx
                         })
                         append(mut &vm.heap.promises[pAux].onFulfilled, js_value.valInt(i32(sIdx)))
                         append(mut &vm.heap.promises[pAux].onRejected, js_value.valInt(i32(sIdx)))
@@ -7926,22 +8029,39 @@ fn (vm: mut &JsVm) callIntlBuiltin(natId: int, thisVal: js_value.JsVal, args: &[
 // ---------------------------------------------------------------- Builtin Iterators & ES Module Runtime
 
 fn (vm: mut &JsVm) resolveModuleSync(spec: &str): Result[js_value.JsVal, js_value.JsVal] {
-    match vm.moduleCache.find(spec) {
+    let curUrl = vm.currentModuleUrl.clone()
+    var resolved = spec.clone()
+    match vm.moduleResolver {
+        Some(resFn) {
+            match resFn(vm, spec, &curUrl) {
+                Ok(u) { resolved = u }
+                Err(e) { return Err(vm.makeError("TypeError", "Cannot resolve module '" + spec.clone() + "': " + e)) }
+            }
+        }
+        None {}
+    }
+    match vm.moduleCache.find(&resolved) {
         Some(expObjIdx) { return Ok(js_value.valObj(expObjIdx)) }
         None {}
     }
+    if vm.moduleLoadDepth >= 64 {
+        return Err(vm.makeError("RangeError", "Maximum module import depth (64) exceeded for '" + resolved + "'"))
+    }
     match vm.moduleLoader {
         Some(loader) {
-            let curUrl = vm.currentModuleUrl.clone()
-            match loader(vm, spec, &curUrl) {
+            vm.moduleLoadDepth += 1
+            var outRes: Result[js_value.JsVal, js_value.JsVal] = Err(js_value.JS_UNDEF)
+            match loader(vm, &resolved, &curUrl) {
                 Ok(src) {
-                    match vm.evalModule(&src, spec) {
-                        Ok(nsVal) { return Ok(nsVal) }
-                        Err(e) { return Err(vm.makeError("Error", &e)) }
+                    match vm.evalModule(&src, &resolved) {
+                        Ok(nsVal) { outRes = Ok(nsVal) }
+                        Err(e) { outRes = Err(vm.makeError("Error", &e)) }
                     }
                 }
-                Err(e) { return Err(vm.makeError("Error", "Failed to load module '" + spec.clone() + "': " + e)) }
+                Err(e) { outRes = Err(vm.makeError("Error", "Failed to load module '" + resolved.clone() + "': " + e)) }
             }
+            vm.moduleLoadDepth -= 1
+            return outRes
         }
         None { return Err(vm.makeError("Error", "Cannot resolve module '" + spec.clone() + "'")) }
     }
@@ -8274,10 +8394,13 @@ fn (vm: mut &JsVm) callModuleIterBuiltin(natId: int, thisVal: js_value.JsVal, ar
     if natId == NAT_MODULE_IMPORT_DYNAMIC {
         let spec = vm.valToStr(argOrUndef(args, 0))
         let pObj = vm.heap.allocPromise(vm.promiseProtoIdx)
+        let rm = len(vm.tempRoots)
+        append(mut &vm.tempRoots, js_value.valObj(pObj))
         match vm.resolveModuleSync(&spec) {
             Ok(nsVal) { vm.settlePromise(pObj, nsVal, false) }
             Err(exc) { vm.settlePromise(pObj, exc, true) }
         }
+        vm.popTempRootsTo(rm)
         return Ok(js_value.valObj(pObj))
     }
     return Ok(js_value.JS_UNDEF)
@@ -8285,7 +8408,13 @@ fn (vm: mut &JsVm) callModuleIterBuiltin(natId: int, thisVal: js_value.JsVal, ar
 
 // ---------------------------------------------------------------- GC & Background Tab Trim
 
-fn (vm: mut &JsVm) popTempRootsTo(mark: int) {
+pub fn (vm: mut &JsVm) pushTempRoot(v: js_value.JsVal): int {
+    let m = len(vm.tempRoots)
+    append(mut &vm.tempRoots, v)
+    return m
+}
+
+pub fn (vm: mut &JsVm) popTempRootsTo(mark: int) {
     while len(vm.tempRoots) > mark { let _d = pop(mut &vm.tempRoots) }
 }
 
@@ -8325,6 +8454,10 @@ fn (vm: &JsVm) buildGcRoots(extraDomFnSlots: &[u32]): js_gc.GcRoots {
     for i in 0..vm.domMethodCache.size() { append(mut &roots.extraVals, js_value.valObj(vm.domMethodCache.valAt(i))) }
     for i in 0..vm.tmplSiteCache.size() { append(mut &roots.extraVals, js_value.valObj(vm.tmplSiteCache.valAt(i))) }
     for i in 0..vm.moduleCache.size() { append(mut &roots.extraVals, js_value.valObj(vm.moduleCache.valAt(i))) }
+    for i in 0..len(vm.moduleContexts) {
+        append(mut &roots.extraVals, js_value.valObj(vm.moduleContexts[i].expObjIdx))
+        append(mut &roots.extraVals, js_value.valObj(vm.moduleContexts[i].metaObjIdx))
+    }
     for i in 0..vm.heap.propDescs.size() {
         let pd = vm.heap.propDescs.valAt(i)
         if pd.getter != js_value.JS_UNDEF { append(mut &roots.extraVals, pd.getter) }
@@ -8379,7 +8512,10 @@ pub fn (vm: mut &JsVm) trimForBackground(extraDomFnSlots: &[u32]): js_gc.GcStats
     if len(vm.internalClassFns) == 0 { vm.internalClassFns = [] }
     var anyAs = false
     for i in 0..len(vm.suspendedAsyncs) { if vm.suspendedAsyncs[i].alive { anyAs = true; break } }
-    if !anyAs { vm.suspendedAsyncs = [] }
+    if !anyAs {
+        vm.suspendedAsyncs = []
+        if len(vm.frames) == 0 { vm.moduleContexts = [] }
+    }
     let roots = vm.buildGcRoots(extraDomFnSlots)
     let st = js_gc.trimForBackground(mut &vm.heap, &roots)
     vm.sweepDeadPropDescs()

@@ -20,6 +20,8 @@ import "./security"
 import "./storage"
 
 pub const MAX_DECODE_BODY: int = 67108864 // 64 MiB safety cap
+pub const MAX_DATA_URI_DECODED: int = 2097152 // 2 MiB safety cap for data: URIs
+pub const MAX_DATA_URI_INPUT: int = 8388608 // 8 MiB raw input cap for data: URIs
 pub const MAX_REDIRECTS: int = 10
 pub const DEFAULT_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) LexWeb/1.0 Chrome/131.0.0.0 Safari/537.36"
 
@@ -477,6 +479,17 @@ pub fn newOfflineBroker(dbPath: &str): Result[NetBroker, str] { return newBroker
 
 pub fn newLiveBroker(dbPath: &str): Result[NetBroker, str] { return newBrokerInternal(dbPath, true) }
 
+/// Lightweight placeholder broker (0 EasyList rules, in-memory store) for O(1) swap slots.
+pub fn newStubBroker(): Result[NetBroker, str] {
+    let store = try storage.openStore(":memory:")
+    return Ok(NetBroker{
+        filter: filter.newFilterEngine(), store: store, warc: None, client: buildHttpClient(),
+        liveMode: false, userAgent: DEFAULT_USER_AGENT,
+        requestsTotal: 0, blockedCount: 0, cacheHits: 0, warcHits: 0,
+        bytesDelivered: 0, blockTimeNs: 0,
+    })
+}
+
 pub fn (b: mut &NetBroker) loadWarc(path: &str): Result[int, str] {
     let arc = try loadWarc(path)
     let cnt = arc.recordCount()
@@ -893,6 +906,127 @@ fn (b: mut &NetBroker) fetchLiveCore[S: ChunkSink](
     return Err("net_broker: unreachable redirect loop")
 }
 
+pub type DataUriResult = record {
+    pub contentType: str
+    pub body: []byte
+}
+
+fn dataHexNibble(b: byte): int {
+    if b >= byte(48) && b <= byte(57) { return int(b) - 48 }
+    if b >= byte(65) && b <= byte(70) { return int(b) - 55 }
+    if b >= byte(97) && b <= byte(102) { return int(b) - 87 }
+    return -1
+}
+
+fn dataB64Val(b: byte): int {
+    if b >= byte(65) && b <= byte(90) { return int(b) - 65 }
+    if b >= byte(97) && b <= byte(122) { return int(b) - 71 }
+    if b >= byte(48) && b <= byte(57) { return int(b) + 4 }
+    if b == byte(43) || b == byte(45) { return 62 }
+    if b == byte(47) || b == byte(95) { return 63 }
+    return -1
+}
+
+/// Decodes an RFC 2397 `data:[<mediatype>][;base64],<data>` URI with strict input (8 MiB) & decoded (2 MiB) caps.
+pub fn decodeDataUri(uri: &str): Result[DataUriResult, str] {
+    let rawLen = len(uri)
+    if rawLen > MAX_DATA_URI_INPUT { return Err("net_broker: data URI exceeds MAX_DATA_URI_INPUT") }
+    if rawLen < 5 || !strings.equalFoldAscii(&uri[0..5], "data:") {
+        return Err("net_broker: invalid data URI scheme")
+    }
+    let hashPos = strings.indexOfByte(uri, byte('#'), 5)
+    let n = if hashPos >= 0 { hashPos } else { rawLen }
+    let comma = strings.indexOfByte(uri, byte(','), 5)
+    if comma < 0 || comma >= n { return Err("net_broker: data URI missing comma") }
+    var meta = strings.trim(&uri[5..comma])
+    for mi in 0..len(meta) {
+        let mb = strByte(&meta, mi)
+        if mb == byte(10) || mb == byte(13) { return Err("net_broker: CR/LF not allowed in data URI mediatype") }
+    }
+    var isBase64 = false
+    let lastSemi = strings.lastIndexOfByte(&meta, byte(';'))
+    if lastSemi >= 0 {
+        let tail = strings.trim(&meta[lastSemi + 1..len(meta)])
+        if strings.equalFoldAscii(&tail, "base64") {
+            isBase64 = true
+            meta = strings.trim(&meta[0..lastSemi])
+        }
+    }
+    let contentType = if len(meta) == 0 {
+        "text/plain;charset=US-ASCII"
+    } else if strByte(&meta, 0) == byte(';') {
+        "text/plain" + meta
+    } else {
+        meta
+    }
+    let dataStart = comma + 1
+    var out: []byte = []
+    if !isBase64 {
+        var i = dataStart
+        while i < n {
+            var b = strByte(uri, i)
+            if b == byte('%') && i + 2 < n {
+                let h1 = dataHexNibble(strByte(uri, i + 1))
+                let h2 = dataHexNibble(strByte(uri, i + 2))
+                if h1 >= 0 && h2 >= 0 {
+                    b = byte((h1 << 4) | h2)
+                    i += 3
+                } else { i += 1 }
+            } else { i += 1 }
+            if len(&out) >= MAX_DATA_URI_DECODED {
+                return Err("net_broker: data URI exceeds MAX_DATA_URI_DECODED")
+            }
+            append(mut &out, b)
+        }
+        return Ok(DataUriResult{contentType: contentType, body: out})
+    }
+    // Forgiving base64 (percent-decoding %XX first, ignoring ASCII whitespace, validating padding, capped at 2 MiB)
+    var q0 = 0; var q1 = 0; var q2 = 0; var q3 = 0; var qLen = 0; var padCount = 0
+    var i = dataStart
+    while i < n {
+        var b = strByte(uri, i)
+        if b == byte('%') && i + 2 < n {
+            let h1 = dataHexNibble(strByte(uri, i + 1))
+            let h2 = dataHexNibble(strByte(uri, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                b = byte((h1 << 4) | h2)
+                i += 3
+            } else { i += 1 }
+        } else { i += 1 }
+        if b == byte(32) || b == byte(9) || b == byte(10) || b == byte(12) || b == byte(13) { continue }
+        if b == byte('=') { padCount += 1; continue }
+        if padCount > 0 { return Err("net_broker: unexpected character after base64 padding") }
+        let v = dataB64Val(b)
+        if v < 0 { return Err("net_broker: invalid base64 character in data URI") }
+        if qLen == 0 { q0 = v; qLen = 1 }
+        else if qLen == 1 { q1 = v; qLen = 2 }
+        else if qLen == 2 { q2 = v; qLen = 3 }
+        else {
+            q3 = v
+            if len(&out) + 3 > MAX_DATA_URI_DECODED {
+                return Err("net_broker: data URI exceeds MAX_DATA_URI_DECODED")
+            }
+            append(mut &out, byte((q0 << 2) | (q1 >> 4)))
+            append(mut &out, byte(((q1 & 15) << 4) | (q2 >> 2)))
+            append(mut &out, byte(((q2 & 3) << 6) | q3))
+            qLen = 0
+        }
+    }
+    if qLen == 1 { return Err("net_broker: truncated base64 data URI") }
+    if padCount > 0 && !((qLen == 2 && padCount == 2) || (qLen == 3 && padCount == 1)) {
+        return Err("net_broker: invalid base64 padding in data URI")
+    }
+    if qLen == 2 {
+        if len(&out) + 1 > MAX_DATA_URI_DECODED { return Err("net_broker: data URI exceeds MAX_DATA_URI_DECODED") }
+        append(mut &out, byte((q0 << 2) | (q1 >> 4)))
+    } else if qLen == 3 {
+        if len(&out) + 2 > MAX_DATA_URI_DECODED { return Err("net_broker: data URI exceeds MAX_DATA_URI_DECODED") }
+        append(mut &out, byte((q0 << 2) | (q1 >> 4)))
+        append(mut &out, byte(((q1 & 15) << 4) | (q2 >> 2)))
+    }
+    return Ok(DataUriResult{contentType: contentType, body: out})
+}
+
 fn (b: mut &NetBroker) fetchWithPolicyCore[S: ChunkSink](
     reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts, streamEnabled: bool, sink: mut &S
 ): Result[FetchResult, str] {
@@ -911,6 +1045,21 @@ fn (b: mut &NetBroker) fetchWithPolicyCore[S: ChunkSink](
             status: 204, blocked: true, fromCache: false, fromWarc: false,
             finalUrl: reqUrl.clone(),
             contentType: "", etag: "", headers: [], roBody: ro,
+        })
+    }
+
+    // 1b. Inline RFC 2397 data: URIs (decoded locally after EasyList with strict 8 MiB input / 2 MiB decoded cap)
+    if len(reqUrl) >= 5 && strings.equalFoldAscii(&reqUrl[0..5], "data:") {
+        let dec = try decodeDataUri(reqUrl)
+        if streamEnabled && len(&dec.body) > 0 { sink.onChunk(&dec.body) }
+        let ro = try shm.newRoBufFromBytes(&dec.body, "lexweb-data")
+        b.bytesDelivered += len(&dec.body)
+        return Ok(FetchResult{
+            status: 200, blocked: false, fromCache: false, fromWarc: false,
+            finalUrl: reqUrl.clone(),
+            contentType: dec.contentType.clone(), etag: "",
+            headers: [proto.Header{name: "content-type", value: dec.contentType.clone()}],
+            roBody: ro,
         })
     }
 

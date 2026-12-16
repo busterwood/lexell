@@ -2,6 +2,7 @@
 
 import "math"
 import "os"
+import "strings"
 import "time"
 import "../js/js_value"
 import "../js/js_parse"
@@ -1152,6 +1153,99 @@ fn testWave4ReviewHardening() {
     println("PASS: Wave 4 review hardening (encodeURI/decodeURI, destruct target, CESU-8, tagged template cache, try/finally, Proxy ctor, rest __proto__)")
 }
 
+fn relTestResolver(vm: mut &js_vm.JsVm, spec: &str, referrer: &str): Result[str, str] {
+    let _v = vm
+    if strings.startsWith(spec, "https://") { return Ok(spec.clone()) }
+    var dir = referrer.clone()
+    let sl = strings.lastIndexOfByte(&dir, byte('/'))
+    if sl >= 0 { dir = dir[0..sl + 1].clone() }
+    if strings.startsWith(spec, "./") { return Ok(dir + spec[2..len(spec)].clone()) }
+    if strings.startsWith(spec, "../") {
+        let upDir = if len(dir) > 1 { dir[0..len(dir) - 1].clone() } else { dir.clone() }
+        let sl2 = strings.lastIndexOfByte(&upDir, byte('/'))
+        let parent = if sl2 >= 0 { upDir[0..sl2 + 1].clone() } else { "" }
+        return Ok(parent + spec[3..len(spec)].clone())
+    }
+    return Err("unmapped: " + spec.clone())
+}
+
+fn relTestLoader(vm: mut &js_vm.JsVm, resolved: &str, referrer: &str): Result[str, str] {
+    let _v = vm; let _r = referrer
+    if resolved == "https://ex.test/app/dep.js" {
+        return Ok("globalThis.depRuns = (globalThis.depRuns || 0) + 1; import { shared } from '../shared.js'; export const val = shared + 7;")
+    }
+    if resolved == "https://ex.test/shared.js" {
+        return Ok("globalThis.sharedRuns = (globalThis.sharedRuns || 0) + 1; export const shared = 35;")
+    }
+    if resolved == "https://ex.test/cyc/a.js" {
+        return Ok("export let aVal = 10; import * as b from './b.js'; export const sum = aVal + b.bVal;")
+    }
+    if resolved == "https://ex.test/cyc/b.js" {
+        return Ok("export let bVal = 20; import * as a from './a.js'; export const sawA = a.aVal;")
+    }
+    if strings.startsWith(resolved, "https://ex.test/deep/m") {
+        // Chain m0 -> m1 -> ... -> m70 to verify depth cap (64)
+        let numStr = resolved[22..len(resolved) - 3].clone()
+        var n = 0
+        for i in 0..len(numStr) { n = n * 10 + (int(strByte(&numStr, i)) - 48) }
+        return Ok("import './m" + intToStr(n + 1) + ".js'; export const k = " + intToStr(n) + ";")
+    }
+    return Err("not found: " + resolved.clone())
+}
+
+fn testRelativeModulesCachingCyclesAndTla() {
+    var vm = js_vm.newVm()
+    vm.setModuleResolver(relTestResolver)
+    vm.setModuleLoader(relTestLoader)
+
+    // Pre-evaluate shared.js and verify relative ./dep.js + ../shared.js resolve & cache (run once)
+    let entrySrc =
+        "import { val } from './dep.js';\n" +
+        "import { val as val2 } from 'https://ex.test/app/dep.js';\n" +
+        "import { shared } from '../shared.js';\n" +
+        "const awaited = await Promise.resolve(val + val2 + shared);\n" +
+        "export const total = awaited;\n"
+    let entryNs = vm.evalModule(&entrySrc, "https://ex.test/app/index.js").unwrap()
+    let eIdx = js_value.asIdx(entryNs)
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(eIdx, vm.heap.internProp("total")))), 119, "relative ./ & ../ + TLA == 119")
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("depRuns")))), 1, "dep.js cached and executed once")
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("sharedRuns")))), 1, "shared.js cached and executed once")
+
+    // Circular import safety: a.js <-> b.js terminates cleanly with live exports
+    let cycNs = vm.evalModule("import { sum } from './a.js'; export const out = sum;", "https://ex.test/cyc/main.js").unwrap()
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(js_value.asIdx(cycNs), vm.heap.internProp("out")))), 30, "circular import a<->b resolved safely")
+
+    // Depth cap (> 64 nested unique modules returns RangeError, no stack overflow)
+    let deepRes = vm.evalModule("import './m0.js';", "https://ex.test/deep/root.js")
+    assertTrue(deepRes.isErr(), "deep module chain > 64 rejected by depth cap")
+
+    // Deferred top-level await preserves module exports & import.meta across async suspension
+    let _prep = evalJsOk(mut &vm, "globalThis.__resA = null; globalThis.__pA = new Promise(r => { globalThis.__resA = r; });", "prepTla")
+    let modANs = vm.evalModule(
+        "const v = await globalThis.__pA; export const afterAwait = v; export const u = import.meta.url;",
+        "https://ex.test/tla/a.js"
+    ).unwrap()
+    let modBNs = vm.evalModule("export const other = 'B';", "https://ex.test/tla/b.js").unwrap()
+    let _trig = evalJsOk(mut &vm, "globalThis.__resA(777);", "resolveTla")
+    let _dr = vm.drainMicrotasks().unwrap()
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(js_value.asIdx(modANs), vm.heap.internProp("afterAwait")))), 777, "suspended TLA exported into own expObj")
+    assertEqStr(&vm.valToStr(vm.heap.getProp(js_value.asIdx(modANs), vm.heap.internProp("u"))), "https://ex.test/tla/a.js", "suspended TLA preserved own import.meta.url")
+    assertTrue(vm.heap.getProp(js_value.asIdx(modBNs), vm.heap.internProp("afterAwait")) == js_value.JS_UNDEF, "suspended TLA did not leak into sibling module B")
+
+    // Failed module eval removes stale cache entry
+    let badRes = vm.evalModule("throw new Error('boom');", "https://ex.test/fail.js")
+    assertTrue(badRes.isErr(), "failing module returned Err")
+    assertTrue(vm.findCachedModule("https://ex.test/fail.js").isNone(), "failed module evicted from moduleCache")
+
+    // Capped turn I/O credit
+    vm.turnIoCreditNs = 0
+    let startBefore = vm.turnStartNs
+    vm.creditTurnIoNs(99999999999)
+    assertEqInt(vm.turnIoCreditNs, js_vm.MAX_TURN_IO_CREDIT_NS, "turnIoCreditNs capped at MAX_TURN_IO_CREDIT_NS")
+    assertEqInt(vm.turnStartNs - startBefore, js_vm.MAX_TURN_IO_CREDIT_NS, "turnStartNs credit bounded by cap")
+    println("PASS: ES Modules relative resolution (./, ../), caching, circular safety, depth cap & top-level await")
+}
+
 fn main() {
     testArithmeticAndStrings()
     testFib25()
@@ -1168,6 +1262,7 @@ fn main() {
     testGettersSettersAndDescriptors()
     testIntlEssentials()
     testEsModulesRuntime()
+    testRelativeModulesCachingCyclesAndTla()
     testRegexUnicodeEscapes()
     testWave2ConformanceSemantics()
     testWave2ReviewHardening()
