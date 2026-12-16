@@ -241,7 +241,12 @@ validate_image() {
                /usr/bin/lxlc /usr/lib/lexell/lib/fs.lxl \
                /usr/bin/eza /usr/bin/htop /usr/bin/zoxide \
                /usr/bin/lexplex /usr/bin/lexui-host /usr/bin/lexlogin \
-               /home/lex/.config/lexdesk/config.yaml /home/guest /var/lexcas; do
+               /usr/share/lexdesk/backgrounds/tokyo-night/1-default.qoi \
+               /usr/share/lexdesk/backgrounds/tokyo-night/2-alt.qoi \
+               /usr/share/lexdesk/backgrounds/flexoki-light/1-default.qoi \
+               /home/lex/.config/lexdesk/config.yaml \
+               /home/lex/.config/lexdesk/config.toml \
+               /home/guest /var/lexcas; do
         debugfs -R "stat ${req}" "${vdir}/part2.img" >/dev/null 2>&1 \
             || die "rootfs missing ${req}"
     done
@@ -1304,6 +1309,15 @@ if [ -n "${FONT_PATH}" ] && [ -f "${PART2_ROOT}${FONT_PATH}" ]; then
     cp -f "${PART2_ROOT}${FONT_PATH}" "${PART2_ROOT}/usr/share/fonts/TTF/DejaVuSansMono.ttf"
 fi
 
+# ---- Rootfs: curated LexDesk QOI wallpapers ---------------------------------
+if [ -f "${SCRIPT_DIR}/gen_lexdesk_wallpapers.py" ]; then
+    mkdir -p "${PART2_ROOT}/usr/share/lexdesk/backgrounds" "${PART2_ROOT}/usr/share/lexdesk/themes"
+    python3 "${SCRIPT_DIR}/gen_lexdesk_wallpapers.py" \
+        --out "${PART2_ROOT}/usr/share/lexdesk/backgrounds" \
+        || die "gen_lexdesk_wallpapers.py failed"
+    log "+ /usr/share/lexdesk/backgrounds ($(find "${PART2_ROOT}/usr/share/lexdesk/backgrounds" -type f -name '*.qoi' | wc -l) QOI wallpapers)"
+fi
+
 # ---- Rootfs: /etc, /home/lex, /var/lexcas -----------------------------------
 cat > "${PART2_ROOT}/etc/lexos.yaml" <<EOF
 # LexOS system configuration (consumed by lexinit and the desktop session)
@@ -1403,16 +1417,31 @@ if [ -f "${KERNEL_POC}/userspace/hello_lexell.lxl" ]; then
 fi
 cat > "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml" <<EOF
 # LexDesk user configuration
-theme: dark
+theme: tokyo-night
 mode: ${RESOLVED_MODE}
 font: ${FONT_PATH}
 fontSize: 16
 shell: /bin/sh
 EOF
+cat > "${PART2_ROOT}/home/lex/.config/lexdesk/config.toml" <<'EOF'
+# LexDesk appearance configuration
+theme = "tokyo-night"
+wallpaper = ""
+corners = "sharp"
+gaps = true
+gaps_in = 5
+gaps_out = 10
+border_size = 2
+bar_pos = "top"
+bar_bg = "opaque"
+window_opacity = "opaque"
+animations = true
+EOF
 chmod 0644 "${PART2_ROOT}/etc/lexos.yaml" "${PART2_ROOT}/etc/usb_root_id" "${PART2_ROOT}/etc/hostname" \
     "${PART2_ROOT}/etc/passwd" "${PART2_ROOT}/etc/group" "${PART2_ROOT}/etc/os-release" \
     "${PART2_ROOT}/var/lexcas/installed.json" "${PART2_ROOT}/home/lex/welcome.txt" \
-    "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml"
+    "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml" \
+    "${PART2_ROOT}/home/lex/.config/lexdesk/config.toml"
 
 if [ -n "${ROOTFS_EXTRA}" ]; then
     cp -a "${ROOTFS_EXTRA}/." "${PART2_ROOT}/"
