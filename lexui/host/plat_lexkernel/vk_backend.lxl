@@ -23,9 +23,13 @@ pub type HeadTarget = record {
     idx: int
     fd: i32
     ptr: ptr
+    mappedLen: int
     w: int
     h: int
     pitch: int
+    generation: int
+    path: str
+    mmapOff: int
     rs: fb_raster.RasterState
 }
 
@@ -61,10 +65,57 @@ pub fn newVkBackend(win: ptr, host: &platform.PlatHost, vsync: bool): VkBackend 
     return bk
 }
 
+fn cloneImagesFromHead0(bk: &VkBackend, dst: mut &fb_raster.RasterState) {
+    if len(bk.heads) == 0 { return }
+    let srcImgs = &bk.heads[0].rs.images
+    for i in 0..len(srcImgs) {
+        append(mut &dst.images, fb_raster.ImageBuf{
+            idx: srcImgs[i].idx,
+            w: srcImgs[i].w,
+            h: srcImgs[i].h,
+            rgba: srcImgs[i].rgba.clone()
+        })
+    }
+}
+
 pub fn syncOutputs(bk: mut &VkBackend, host: &platform.PlatHost) {
     let n = platform.plat_output_count(host)
-    if n <= len(bk.heads) { return }
-    for hi in len(bk.heads)..n {
+
+    // 1. Unmap and remove any detached heads that are no longer present in host.
+    var bi = 0
+    while bi < len(bk.heads) {
+        var stillPresent = false
+        for hi in 0..n {
+            let g = platform.plat_output_geometry(host, hi)
+            let hIdx = int(g[0])
+            let hPath = platform.plat_output_buffer_path(host, hi)
+            let hOff = platform.plat_output_mmap_offset(host, hi)
+            if bk.heads[bi].idx == hIdx && bk.heads[bi].mmapOff == hOff && bk.heads[bi].path == hPath {
+                stillPresent = true
+                break
+            }
+        }
+        if !stillPresent {
+            if !isNull(bk.heads[bi].ptr) && bk.heads[bi].mappedLen > 0 {
+                let _u = cMunmap(bk.heads[bi].ptr, bk.heads[bi].mappedLen)
+                bk.heads[bi].ptr = nullPtr()
+                bk.heads[bi].mappedLen = 0
+            }
+            if bk.heads[bi].fd >= 0 {
+                let _c = cClose(bk.heads[bi].fd)
+                bk.heads[bi].fd = -1
+            }
+            for j in bi..(len(bk.heads) - 1) {
+                swap(mut &bk.heads, j, j + 1)
+            }
+            let _dead = pop(mut &bk.heads)
+            continue
+        }
+        bi += 1
+    }
+
+    // 2. Align surviving heads, remap mode-changed heads, and map newly attached heads.
+    for hi in 0..n {
         let g = platform.plat_output_geometry(host, hi)
         let idx = int(g[0])
         let w = max(1, int(g[2]))
@@ -73,34 +124,109 @@ pub fn syncOutputs(bk: mut &VkBackend, host: &platform.PlatHost) {
         if pitch < w * 4 { pitch = w * 4 }
         let path = platform.plat_output_buffer_path(host, hi)
         let off = platform.plat_output_mmap_offset(host, hi)
+        let gen = platform.plat_output_generation(host, hi)
+
+        var found = -1
+        for ei in 0..len(bk.heads) {
+            if bk.heads[ei].idx == idx && bk.heads[ei].mmapOff == off && bk.heads[ei].path == path {
+                found = ei
+                break
+            }
+        }
+        if found >= 0 {
+            if found != hi && hi < len(bk.heads) {
+                swap(mut &bk.heads, found, hi)
+                found = hi
+            }
+            let needsRemap = gen != bk.heads[found].generation ||
+                             w != bk.heads[found].w ||
+                             h != bk.heads[found].h ||
+                             pitch != bk.heads[found].pitch ||
+                             isNull(bk.heads[found].ptr)
+            if needsRemap {
+                if !isNull(bk.heads[found].ptr) && bk.heads[found].mappedLen > 0 {
+                    let _u = cMunmap(bk.heads[found].ptr, bk.heads[found].mappedLen)
+                    bk.heads[found].ptr = nullPtr()
+                    bk.heads[found].mappedLen = 0
+                }
+                if bk.heads[found].fd >= 0 {
+                    let _c = cClose(bk.heads[found].fd)
+                    bk.heads[found].fd = -1
+                }
+                let mapLen = pitch * h
+                let fd = openPath(&path, O_RDWR, 0)
+                if fd >= 0 {
+                    let addr = cMmap(nullPtr(), mapLen, 3, 1, fd, off)
+                    if !isNull(addr) && ptrToInt(addr) != -1 {
+                        bk.heads[found].fd = fd
+                        bk.heads[found].ptr = addr
+                        bk.heads[found].mappedLen = mapLen
+                        bk.heads[found].w = w
+                        bk.heads[found].h = h
+                        bk.heads[found].pitch = pitch
+                        bk.heads[found].generation = gen
+                        fb_raster.resize(mut &bk.heads[found].rs, w, h)
+                        for ti in 0..len(bk.heads[found].rs.hashes) {
+                            bk.heads[found].rs.hashes[ti] = u64(0)
+                        }
+                        bk.heads[found].rs.ptrValid = false
+                        if w * 4 > len(bk.rowBytes) {
+                            bk.rowBytes = array(w * 4, byte(0))
+                        }
+                        eprintln("[lexdesk] remapped output=" + hi.toStr() + " " + w.toStr() + "x" + h.toStr() + " pitch=" + pitch.toStr())
+                    } else {
+                        let _c2 = cClose(fd)
+                    }
+                }
+            }
+            continue
+        }
+
+        let mapLen = pitch * h
         let fd = openPath(&path, O_RDWR, 0)
-        if fd < 0 { continue }
-        let addr = cMmap(nullPtr(), pitch * h, 3, 1, fd, off)
+        if fd < 0 {
+            append(mut &bk.heads, HeadTarget{
+                idx: idx, fd: i32(-1), ptr: nullPtr(), mappedLen: 0,
+                w: w, h: h, pitch: pitch, generation: 0,
+                path: path, mmapOff: off, rs: fb_raster.newRasterState(1, 1)
+            })
+            continue
+        }
+        let addr = cMmap(nullPtr(), mapLen, 3, 1, fd, off)
         if isNull(addr) || ptrToInt(addr) == -1 {
             let _k2 = cClose(fd)
+            append(mut &bk.heads, HeadTarget{
+                idx: idx, fd: i32(-1), ptr: nullPtr(), mappedLen: 0,
+                w: w, h: h, pitch: pitch, generation: 0,
+                path: path, mmapOff: off, rs: fb_raster.newRasterState(1, 1)
+            })
             continue
         }
         var rs = fb_raster.newRasterState(w, h)
         if len(bk.heads) > 0 {
             let atlas = bk.heads[0].rs.atlas.clone()
             rs.atlas = atlas
+            cloneImagesFromHead0(bk, mut &rs)
         }
         if w * 4 > len(bk.rowBytes) {
             bk.rowBytes = array(w * 4, byte(0))
         }
         append(mut &bk.heads, HeadTarget{
-            idx: idx, fd: fd, ptr: addr, w: w, h: h, pitch: pitch, rs: rs
+            idx: idx, fd: fd, ptr: addr, mappedLen: mapLen,
+            w: w, h: h, pitch: pitch, generation: gen,
+            path: path, mmapOff: off, rs: rs
         })
         eprintln("[lexdesk] mapped output=" + hi.toStr() + " " + w.toStr() + "x" + h.toStr() + " pitch=" + pitch.toStr())
     }
-    if len(bk.heads) > 0 { bk.attached = true }
+    bk.attached = len(bk.heads) > 0
 }
 
 pub fn closeVkBackend(bk: mut &VkBackend, win: ptr) {
     for hi in 0..len(bk.heads) {
-        if !isNull(bk.heads[hi].ptr) {
-            let _k3 = cMunmap(bk.heads[hi].ptr, bk.heads[hi].pitch * bk.heads[hi].h)
+        if !isNull(bk.heads[hi].ptr) && bk.heads[hi].mappedLen > 0 {
+            let _k3 = cMunmap(bk.heads[hi].ptr, bk.heads[hi].mappedLen)
             bk.heads[hi].ptr = nullPtr()
+            bk.heads[hi].mappedLen = 0
         }
         if bk.heads[hi].fd >= 0 {
             let _k4 = cClose(bk.heads[hi].fd)
@@ -125,7 +251,7 @@ pub fn closeBackendWindow(bk: mut &VkBackend, win: ptr) {
 }
 
 fn fbPaintCursorRect(bk: mut &VkBackend, hi: int, x: int, y: int, draw: bool) {
-    if !bk.attached || hi < 0 || hi >= len(bk.heads) { return }
+    if !bk.attached || hi < 0 || hi >= len(bk.heads) || isNull(bk.heads[hi].ptr) { return }
     let w = bk.heads[hi].w
     let h = bk.heads[hi].h
     let pitch = bk.heads[hi].pitch
@@ -195,18 +321,20 @@ fn fbPlaceCursor(bk: mut &VkBackend, hi: int, x: int, y: int) {
 pub fn moveDeskPointer(bk: mut &VkBackend, focusHead: int, x: int, y: int): bool {
     if !bk.attached || len(bk.heads) == 0 { return false }
     let hi = if focusHead >= 0 && focusHead < len(bk.heads) { focusHead } else { 0 }
-    let rs = &bk.heads[hi].rs
-    if rs.ptrValid {
-        let ox = rs.ptrX
-        let oy = rs.ptrY
-        fbPaintCursorRect(mut &bk, hi, ox, oy, false)
+    for oi in 0..len(bk.heads) {
+        if bk.heads[oi].rs.ptrValid {
+            let ox = bk.heads[oi].rs.ptrX
+            let oy = bk.heads[oi].rs.ptrY
+            fbPaintCursorRect(mut &bk, oi, ox, oy, false)
+            bk.heads[oi].rs.ptrValid = false
+        }
     }
     fbPlaceCursor(mut &bk, hi, x, y)
     return true
 }
 
 fn flushHead(bk: mut &VkBackend, hi: int) {
-    if !bk.attached || hi < 0 || hi >= len(bk.heads) { return }
+    if !bk.attached || hi < 0 || hi >= len(bk.heads) || isNull(bk.heads[hi].ptr) { return }
     let w = bk.heads[hi].w
     let hh = bk.heads[hi].h
     let pitch = bk.heads[hi].pitch
@@ -239,6 +367,43 @@ fn flushHead(bk: mut &VkBackend, hi: int) {
             let _k4 = cMemcpy(dst, &bk.rowBytes[0..rowLen], rowLen)
             ry += 1
         }
+    }
+}
+
+pub fn syncAtlasAndImagesAllHeads(bk: mut &VkBackend, fb: mut &vk_quads.VkFrameBuilder) {
+    if !bk.attached || len(bk.heads) == 0 {
+        fb.atlas.pending = []
+        fb.pendingImages = []
+        return
+    }
+    let hasAtlas = len(fb.atlas.pending) > 0
+    let hasImgs = len(fb.pendingImages) > 0
+    if !hasAtlas && !hasImgs { return }
+    for hi in 0..len(bk.heads) {
+        if hasAtlas {
+            fb_raster.uploadAtlas(mut &bk.heads[hi].rs, &fb.atlas.pending)
+        }
+        if hasImgs {
+            fb_raster.uploadImages(mut &bk.heads[hi].rs, &fb.pendingImages)
+        }
+    }
+    fb.atlas.pending = []
+    fb.pendingImages = []
+}
+
+pub fn presentHead(bk: mut &VkBackend, hi: int, fb: &vk_quads.VkFrameBuilder,
+                   actBg: int, drawCursor: bool, mouseX: int, mouseY: int) {
+    if !bk.attached || hi < 0 || hi >= len(bk.heads) || isNull(bk.heads[hi].ptr) { return }
+    let _k5 = fb_raster.renderFrame(mut &bk.heads[hi].rs, fb, actBg)
+    if bk.heads[hi].rs.ptrValid {
+        let ox = bk.heads[hi].rs.ptrX
+        let oy = bk.heads[hi].rs.ptrY
+        fbPaintCursorRect(mut &bk, hi, ox, oy, false)
+        bk.heads[hi].rs.ptrValid = false
+    }
+    flushHead(mut &bk, hi)
+    if drawCursor {
+        fbPlaceCursor(mut &bk, hi, mouseX, mouseY)
     }
 }
 

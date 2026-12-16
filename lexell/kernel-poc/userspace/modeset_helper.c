@@ -495,17 +495,142 @@ static int drm_mode(int once) {
     return 0;
 }
 
+static int simulate_set_mode(uint32_t head, uint32_t w, uint32_t h) {
+    if (w < 8 || h < 10 || w > 16384 || h > 16384) {
+        fprintf(stderr, "modeset_helper: invalid mode %ux%u (must be 8..16384 x 10..16384)\n", w, h);
+        return 2;
+    }
+    int lfd = open(LEXLINK_DISPLAY_DEVICE, O_RDWR);
+    if (lfd < 0) {
+        fprintf(stderr, "modeset_helper: open(%s) failed errno=%d\n", LEXLINK_DISPLAY_DEVICE, errno);
+        return 1;
+    }
+    struct lexlink_head_desc d = {
+        .head_idx = head, .width = w, .height = h, .pitch = w * 4,
+        .host_phys_base = 0, .flags = LEXLINK_FLAG_ALLOC, .seq = 0
+    };
+    if (publish_desc(lfd, &d) != 0) {
+        close(lfd);
+        return 1;
+    }
+    printf("[modeset_helper] simulate mode-change head=%u %ux%u pitch=%u\n", head, w, h, w * 4);
+    fflush(stdout);
+    log_lexlink_descriptors();
+    log_live_pages();
+    usleep(800000);
+    log_live_pages();
+    usleep(800000);
+    log_live_pages();
+    close(lfd);
+    return 0;
+}
+
+static int simulate_detach_head(uint32_t head) {
+    int lfd = open(LEXLINK_DISPLAY_DEVICE, O_RDWR);
+    if (lfd < 0) {
+        fprintf(stderr, "modeset_helper: open(%s) failed errno=%d\n", LEXLINK_DISPLAY_DEVICE, errno);
+        return 1;
+    }
+    struct lexlink_head_desc d = {
+        .head_idx = head, .width = 0, .height = 0, .pitch = 0,
+        .host_phys_base = 0, .flags = LEXLINK_FLAG_DETACH, .seq = 0
+    };
+    if (publish_desc(lfd, &d) != 0) {
+        close(lfd);
+        return 1;
+    }
+    printf("[modeset_helper] simulate detach head=%u\n", head);
+    fflush(stdout);
+    log_lexlink_descriptors();
+    log_live_pages();
+    usleep(800000);
+    log_live_pages();
+    usleep(800000);
+    log_live_pages();
+    close(lfd);
+    return 0;
+}
+
+static int fb_set_mode(uint32_t fb_idx, uint32_t w, uint32_t h) {
+    if (w < 8 || h < 10 || w > 16384 || h > 16384) {
+        fprintf(stderr, "modeset_helper: invalid fb mode %ux%u (must be 8..16384 x 10..16384)\n", w, h);
+        return 2;
+    }
+    char path[32];
+    snprintf(path, sizeof(path), "/dev/fb%u", fb_idx);
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        fprintf(stderr, "modeset_helper: open(%s) failed errno=%d\n", path, errno);
+        return 1;
+    }
+    uint32_t vinfo[40];
+    memset(vinfo, 0, sizeof(vinfo));
+    if (ioctl(fd, 0x4600, vinfo) != 0) {
+        fprintf(stderr, "modeset_helper: FBIOGET_VSCREENINFO(%s) failed errno=%d\n", path, errno);
+        close(fd);
+        return 1;
+    }
+    vinfo[0] = w;
+    vinfo[1] = h;
+    vinfo[2] = w;
+    vinfo[3] = h;
+    if (ioctl(fd, 0x4601, vinfo) != 0) {
+        fprintf(stderr, "modeset_helper: FBIOPUT_VSCREENINFO(%s) failed errno=%d\n", path, errno);
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    printf("[modeset_helper] fb mode-change %s %ux%u\n", path, w, h);
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int sim = 0, once = 0, live = 0;
+    int do_sim_mode = 0, do_sim_detach = 0, do_fb_mode = 0;
+    uint32_t arg_head = 0, arg_w = 0, arg_h = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--simulate") == 0) sim = 1;
         else if (strcmp(argv[i], "--once") == 0) once = 1;
         else if (strcmp(argv[i], "--live-pages") == 0) live = 1;
-        else if (strcmp(argv[i], "--help") == 0) {
-            printf("usage: modeset_helper [--simulate] [--once] [--live-pages]\n");
+        else if (strcmp(argv[i], "--simulate-mode") == 0) {
+            if (i + 3 >= argc) {
+                fprintf(stderr, "modeset_helper: --simulate-mode requires HEAD W H\n");
+                return 2;
+            }
+            do_sim_mode = 1;
+            arg_head = (uint32_t)strtoul(argv[i + 1], NULL, 0);
+            arg_w = (uint32_t)strtoul(argv[i + 2], NULL, 0);
+            arg_h = (uint32_t)strtoul(argv[i + 3], NULL, 0);
+            i += 3;
+        } else if (strcmp(argv[i], "--simulate-detach") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "modeset_helper: --simulate-detach requires HEAD\n");
+                return 2;
+            }
+            do_sim_detach = 1;
+            arg_head = (uint32_t)strtoul(argv[i + 1], NULL, 0);
+            i += 1;
+        } else if (strcmp(argv[i], "--fb-mode") == 0) {
+            if (i + 3 >= argc) {
+                fprintf(stderr, "modeset_helper: --fb-mode requires FB W H\n");
+                return 2;
+            }
+            do_fb_mode = 1;
+            arg_head = (uint32_t)strtoul(argv[i + 1], NULL, 0);
+            arg_w = (uint32_t)strtoul(argv[i + 2], NULL, 0);
+            arg_h = (uint32_t)strtoul(argv[i + 3], NULL, 0);
+            i += 3;
+        } else if (strcmp(argv[i], "--help") == 0) {
+            printf("usage: modeset_helper [--simulate] [--once] [--live-pages]\n"
+                   "                      [--simulate-mode HEAD W H] [--simulate-detach HEAD]\n"
+                   "                      [--fb-mode FB W H]\n");
             return 0;
         }
     }
     if (live) { log_live_pages(); return 0; }
+    if (do_sim_mode) return simulate_set_mode(arg_head, arg_w, arg_h);
+    if (do_sim_detach) return simulate_detach_head(arg_head);
+    if (do_fb_mode) return fb_set_mode(arg_head, arg_w, arg_h);
     return sim ? simulate_mode(once) : drm_mode(once);
 }

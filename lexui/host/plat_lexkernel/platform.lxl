@@ -127,6 +127,8 @@ pub type OutputHead = record {
     pub mmapOff: int
     pub fromLink: bool
     pub seq: int
+    pub phys: str
+    pub generation: int
     pub ready: bool
 }
 
@@ -235,7 +237,8 @@ fn probeHeads(): []OutputHead {
         }
         append(mut &out, OutputHead{
             idx: idx, fd: fd, w: w, h: h, pitch: pitch, x0: 0,
-            path: path, mmapOff: 0, fromLink: false, seq: 0, ready: true
+            path: path, mmapOff: 0, fromLink: false, seq: 0,
+            phys: "", generation: 1, ready: true
         })
     }
     var x = 0
@@ -449,12 +452,79 @@ pub fn plat_output_mmap_offset(host: &PlatHost, idx: int): int {
     return 0
 }
 
+pub fn plat_output_generation(host: &PlatHost, idx: int): int {
+    if idx >= 0 && idx < len(host.heads) { return host.heads[idx].generation }
+    return 0
+}
+
+fn recomputeVirtualDesktop(host: mut &PlatHost) {
+    var x = 0
+    for i in 0..len(host.heads) {
+        host.heads[i].x0 = x
+        x += host.heads[i].w
+    }
+    if len(host.heads) > 0 {
+        host.totalW = x
+        host.fbW = host.heads[0].w
+        host.fbH = host.heads[0].h
+        host.fbPitch = host.heads[0].pitch
+        if host.mouseX < 0 { host.mouseX = 0 }
+        if host.mouseX >= host.totalW { host.mouseX = max(0, host.totalW - 1) }
+        host.focusHead = outputAtX(host, host.mouseX)
+        if host.focusHead < 0 { host.focusHead = 0 }
+        if host.focusHead >= len(host.heads) { host.focusHead = len(host.heads) - 1 }
+        let fh = host.focusHead
+        let hh = host.heads[fh].h
+        if host.mouseY < 0 { host.mouseY = 0 }
+        if host.mouseY >= hh { host.mouseY = max(0, hh - 1) }
+        if len(host.windows) > 0 {
+            host.windows[0].metrics.widthPx = host.heads[fh].w
+            host.windows[0].metrics.heightPx = host.heads[fh].h
+            host.windows[0].metrics.widthPt = host.heads[fh].w
+            host.windows[0].metrics.heightPt = host.heads[fh].h
+        }
+    } else {
+        host.totalW = host.fbW
+        host.focusHead = 0
+    }
+}
 
 pub fn plat_poll_output_links(host: mut &PlatHost): bool {
+    var changed = false
+
+    // 1. Re-probe non-link /dev/fbN heads for FBIOPUT_VSCREENINFO mode changes.
+    for i in 0..len(host.heads) {
+        if host.heads[i].fromLink || host.heads[i].fd < 0 { continue }
+        var viBuf: []byte = array(160, 0)
+        if ioctlWinsize(host.heads[i].fd, int(FBIOGET_VSCREENINFO), mut &viBuf) == 0 {
+            let nw = int(viBuf[0]) | (int(viBuf[1]) << 8) | (int(viBuf[2]) << 16) | (int(viBuf[3]) << 24)
+            let nh = int(viBuf[4]) | (int(viBuf[5]) << 8) | (int(viBuf[6]) << 16) | (int(viBuf[7]) << 24)
+            if nw >= 8 && nh >= 10 {
+                var npitch = nw * 4
+                var fiBuf: []byte = array(80, 0)
+                if ioctlWinsize(host.heads[i].fd, int(FBIOGET_FSCREENINFO), mut &fiBuf) == 0 {
+                    let pl = int(fiBuf[48]) | (int(fiBuf[49]) << 8) | (int(fiBuf[50]) << 16) | (int(fiBuf[51]) << 24)
+                    if pl >= nw * 3 { npitch = pl }
+                }
+                if nw != host.heads[i].w || nh != host.heads[i].h || npitch != host.heads[i].pitch {
+                    host.heads[i].w = nw
+                    host.heads[i].h = nh
+                    host.heads[i].pitch = npitch
+                    host.heads[i].generation += 1
+                    eprintln("[lexdesk] mode-change output=" + i.toStr() + " " +
+                             nw.toStr() + "x" + nh.toStr() + " pitch=" + npitch.toStr() +
+                             " seq=" + host.heads[i].generation.toStr())
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // 2. Poll /dev/lexlink0 for hot-attach, mode-change, and detach.
     match io.read("/dev/lexlink0") {
-        Err(_) { return false }
+        Err(_) {}
         Ok(text) {
-            var added = false
+            var seenMask = 0
             let lines = io.splitLines(&text)
             for li in 0..len(lines) {
                 let line = &lines[li]
@@ -464,6 +534,7 @@ pub fn plat_poll_output_links(host: mut &PlatHost): bool {
                 var h = 0
                 var pitch = 0
                 var seq = 0
+                var phys = ""
                 for tok in strings.fields(line) {
                     if strings.startsWith(&tok, "head=") {
                         hIdx = strings.parseIntOpt(&strings.substr(&tok, 5, len(&tok))).unwrapOr(-1)
@@ -473,31 +544,76 @@ pub fn plat_poll_output_links(host: mut &PlatHost): bool {
                         h = strings.parseIntOpt(&strings.substr(&tok, 7, len(&tok))).unwrapOr(0)
                     } else if strings.startsWith(&tok, "pitch=") {
                         pitch = strings.parseIntOpt(&strings.substr(&tok, 6, len(&tok))).unwrapOr(0)
+                    } else if strings.startsWith(&tok, "phys=") {
+                        phys = strings.substr(&tok, 5, len(&tok))
                     } else if strings.startsWith(&tok, "seq=") {
                         seq = strings.parseIntOpt(&strings.substr(&tok, 4, len(&tok))).unwrapOr(0)
                     }
                 }
-                if hIdx < 0 || w <= 0 || h <= 0 || pitch < w * 4 { continue }
-                var exists = false
+                if hIdx < 0 || hIdx >= 16 || w <= 0 || h <= 0 || pitch < w * 4 { continue }
+                seenMask |= (1 << hIdx)
+                var foundIdx = -1
                 for ei in 0..len(host.heads) {
                     if host.heads[ei].fromLink && host.heads[ei].idx == hIdx {
-                        host.heads[ei].seq = seq
-                        exists = true
+                        foundIdx = ei
                         break
                     }
                 }
-                if exists { continue }
+                if foundIdx >= 0 {
+                    let modeChanged = seq != host.heads[foundIdx].seq ||
+                                      w != host.heads[foundIdx].w ||
+                                      h != host.heads[foundIdx].h ||
+                                      pitch != host.heads[foundIdx].pitch ||
+                                      phys != host.heads[foundIdx].phys
+                    if modeChanged {
+                        host.heads[foundIdx].w = w
+                        host.heads[foundIdx].h = h
+                        host.heads[foundIdx].pitch = pitch
+                        host.heads[foundIdx].seq = seq
+                        host.heads[foundIdx].phys = phys
+                        host.heads[foundIdx].generation += 1
+                        eprintln("[lexdesk] mode-change output=" + foundIdx.toStr() + " " +
+                                 w.toStr() + "x" + h.toStr() + " pitch=" + pitch.toStr() +
+                                 " seq=" + seq.toStr())
+                        changed = true
+                    }
+                    continue
+                }
                 append(mut &host.heads, OutputHead{
                     idx: hIdx, fd: i32(-1), w: w, h: h, pitch: pitch, x0: host.totalW,
                     path: "/dev/lexlink0", mmapOff: hIdx * 4096,
-                    fromLink: true, seq: seq, ready: true
+                    fromLink: true, seq: seq, phys: phys, generation: 1, ready: true
                 })
-                host.totalW += w
-                added = true
+                changed = true
             }
-            return added
+
+            var di = 0
+            while di < len(host.heads) {
+                if host.heads[di].fromLink {
+                    let slot = host.heads[di].idx
+                    if slot < 0 || slot >= 16 || (seenMask & (1 << slot)) == 0 {
+                        eprintln("[lexdesk] detach output=" + di.toStr())
+                        if host.heads[di].fd >= 0 {
+                            let _c = cClose(host.heads[di].fd)
+                            host.heads[di].fd = -1
+                        }
+                        for j in di..(len(host.heads) - 1) {
+                            swap(mut &host.heads, j, j + 1)
+                        }
+                        let _dead = pop(mut &host.heads)
+                        changed = true
+                        continue
+                    }
+                }
+                di += 1
+            }
         }
     }
+
+    if changed {
+        recomputeVirtualDesktop(host)
+    }
+    return changed
 }
 
 pub fn plat_output_metrics(host: &PlatHost, idx: int): plat_types.SurfaceMetrics {
