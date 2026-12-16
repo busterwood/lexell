@@ -3348,14 +3348,16 @@ void* lxllib_peek_ptr(const void* p, int64_t i) { return ((void* const*)p)[i]; }
 void lxllib_poke_ptr(void* p, int64_t i, void* q) { ((void**)p)[i] = q; }
 void lxllib_copy_in(void* dst, int64_t at, const void* src, int64_t n) { memcpy((char*)dst + at, src, (size_t)n); }
 void lxllib_copy_out(void* dst, const void* src, int64_t at, int64_t n) { memcpy(dst, (const char*)src + at, (size_t)n); }
+static int64_t rt_now_cached;
+static uint32_t rt_exp_skips;
+static int64_t rt_wall_sec_cached, rt_wall_sec_mono;
 int64_t lxl_clock_ns(int64_t which) {
     rt_ts t;
     rt_clock(which ? 1 : 0, &t);
-    return (int64_t)t.s * 1000000000 + t.ns;
+    int64_t ns = (int64_t)t.s * 1000000000 + t.ns;
+    if (which) { rt_now_cached = ns; rt_exp_skips = 0; }
+    return ns;
 }
-static int64_t rt_now_cached;
-static uint32_t rt_exp_skips, rt_after_skips;
-static int64_t rt_wall_sec_cached, rt_wall_sec_mono;
 int64_t lxllib_clock_coarse_sec(void) {
     int64_t now = rt_now_cached;
     if (!rt_wall_sec_cached || !now || (uint64_t)(now - rt_wall_sec_mono) > 20000000ULL) {
@@ -3539,11 +3541,10 @@ __attribute__((noinline)) static int64_t rt_mono(void) {
     int64_t ns = (int64_t)t.s * 1000000000 + t.ns;
     rt_now_cached = ns;
     rt_exp_skips = 0;
-    rt_after_skips = 0;
     return ns;
 }
 static int64_t rt_after(int64_t ms) {
-    int64_t now = (ms >= 1000 && rt_now_cached && ++rt_after_skips < 32) ? rt_now_cached : rt_mono();
+    int64_t now = rt_mono();
     if (ms <= 0) return now;
     return ms >= (RT_NEVER - 1 - now) / 1000000 ? RT_NEVER - 1 : now + ms * 1000000;
 }
