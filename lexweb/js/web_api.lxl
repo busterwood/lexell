@@ -587,10 +587,13 @@ type WebEnv = record {
     currentUrl: str
     origin: str
     layoutTree: Option[layout.LayoutTree]
+    gridResolved: FastMap[u32, layout.GridTrackResolved]
     computedStyles: Option[cascade.StyleTable]
     lastStyledDoc: u32
+    lastLayoutDoc: u32
     externalSheets: []css_parse.Stylesheet
     stylesDirty: bool
+    layoutDirty: bool
     focusedNodeId: u32
     namedWindowProps: []u32
     eventTargets: []EventTargetState
@@ -623,8 +626,11 @@ type WebEnv = record {
     tableMethodsObjIdx: u32
     iframeDocs: FastMap[u32, int]
     iframeWindows: FastMap[u32, int]
+    xmlDocs: FastMap[u32, str]
     nsOverrides: FastMap[u32, str]
     traversalInstalled: bool
+    onDomRemoveFn: js_value.JsVal
+    pendingDomRemovals: []DomRemoveNote
     upgradedNodes: FastMap[u32, bool]
     ceReactions: []CeReaction
     ceReactionDepth: int
@@ -976,7 +982,7 @@ fn statusTextForCode(code: int): str {
 }
 
 fn isWsByte(b: byte): bool {
-    return b == byte(' ') || b == byte('\t') || b == byte('\n') || b == byte('\r')
+    return b == byte(' ') || b == byte('\t') || b == byte('\n') || b == byte('\r') || b == byte(0x0c)
 }
 
 fn splitClassTokens(s: &str): []str {
@@ -987,7 +993,12 @@ fn splitClassTokens(s: &str): []str {
         while i < n && isWsByte(strByte(s, i)) { i += 1 }
         let start = i
         while i < n && !isWsByte(strByte(s, i)) { i += 1 }
-        if i > start { append(mut &out, strings.substr(s, start, i)) }
+        if i > start {
+            let tok = strings.substr(s, start, i)
+            var dup = false
+            for k in 0..len(out) { if out[k] == tok { dup = true; break } }
+            if !dup { append(mut &out, tok) }
+        }
     }
     return out
 }
@@ -1161,6 +1172,9 @@ fn copySubtreeInto(dst: mut &dom.DomArena, src: &dom.DomArena, srcId: u32, dstPa
         let txt = src.sliceToStr(src.textSlice(srcId))
         let sl = dst.allocMutStr(&txt)
         newId = dst.allocComment(sl)
+    } else if sn.tagOrKind == dom.KIND_DOCTYPE {
+        let txt = src.sliceToStr(src.textSlice(srcId))
+        newId = dst.allocDoctype(dst.allocMutStr(&txt))
     } else if sn.tagOrKind == dom.KIND_DOC_FRAGMENT {
         newId = dst.allocDocFragment()
     } else if sn.tagOrKind >= dom.TAG_FIRST {
@@ -1610,7 +1624,7 @@ fn pipeIndexOf(tbl: &str, key: &str): int {
     return -1
 }
 
-const DOM_METHODS_PIPE: str = "|getElementById|querySelector|querySelectorAll|getElementsByTagName|getElementsByClassName|getElementsByTagNameNS|createElement|createElementNS|createTextNode|createDocumentFragment|createComment|createProcessingInstruction|createEvent|importNode|adoptNode|getAttribute|setAttribute|removeAttribute|hasAttribute|getAttributeNS|setAttributeNS|removeAttributeNS|hasAttributeNS|hasAttributes|getAttributeNames|appendChild|insertBefore|removeChild|replaceChild|append|prepend|before|after|replaceWith|remove|matches|closest|addEventListener|removeEventListener|dispatchEvent|getBoundingClientRect|focus|blur|click|attachShadow|attachInternals|assignedNodes|assignedElements|getRootNode|getContext|contains|cloneNode|compareDocumentPosition|isEqualNode|isSameNode|normalize|insertAdjacentElement|insertAdjacentHTML|insertAdjacentText|appendData|insertData|deleteData|replaceData|substringData|webkitMatchesSelector|setHTMLUnsafe|hasChildNodes|toggleAttribute|play|pause|canPlayType|load|"
+const DOM_METHODS_PIPE: str = "|getElementById|querySelector|querySelectorAll|getElementsByTagName|getElementsByClassName|getElementsByTagNameNS|createElement|createElementNS|createTextNode|createDocumentFragment|createComment|createProcessingInstruction|createEvent|importNode|adoptNode|getAttribute|setAttribute|removeAttribute|hasAttribute|getAttributeNS|setAttributeNS|removeAttributeNS|hasAttributeNS|hasAttributes|getAttributeNames|appendChild|insertBefore|removeChild|replaceChild|append|prepend|before|after|replaceWith|remove|matches|closest|addEventListener|removeEventListener|dispatchEvent|getBoundingClientRect|focus|blur|click|attachShadow|attachInternals|assignedNodes|assignedElements|getRootNode|getContext|contains|cloneNode|compareDocumentPosition|isEqualNode|isSameNode|normalize|insertAdjacentElement|insertAdjacentHTML|insertAdjacentText|appendData|insertData|deleteData|replaceData|substringData|webkitMatchesSelector|setHTMLUnsafe|hasChildNodes|toggleAttribute|play|pause|canPlayType|load|add|open|write|writeln|close|getSVGDocument|"
 
 fn isKnownDomMethod(name: &str): bool {
     if len(name) == 0 || len(name) > 32 || hasPipeDelim(name) { return false }
@@ -1894,10 +1908,56 @@ fn getOrCreateStyleSheet(vm: mut &js_vm.JsVm, env: mut &WebEnv, styleNodeId: u32
     vm.heap.setProp(sheet, vm.heap.internProp("media"), js_value.valObj(mediaObj))
     vm.heap.setProp(sheet, vm.heap.internProp("cssRules"), js_value.valObj(rulesArr))
     vm.heap.setProp(sheet, vm.heap.internProp("rules"), js_value.valObj(rulesArr))
+    vm.heap.setProp(sheet, vm.heap.internProp("ownerNode"), js_value.valDomNode(styleNodeId))
+    vm.heap.setProp(sheet, vm.heap.internProp("href"), js_value.JS_NULL)
     vm.heap.setProp(sheet, vm.heap.internProp("disabled"), js_value.JS_FALSE)
     let sv = js_value.valObj(sheet)
     env.styleSheets.put(styleNodeId, sheet)
     return sv
+}
+
+fn syncStyleSheetRules(vm: mut &js_vm.JsVm, env: mut &WebEnv, styleNodeId: u32) {
+    match env.styleSheets.get(&styleNodeId) {
+        Some(sheet) {
+            let rv = vm.heap.getProp(sheet, vm.heap.internProp("cssRules"))
+            if js_value.isObj(rv) {
+                let roi = int(js_value.asIdx(rv))
+                let cssText = env.arena.textContent(styleNodeId)
+                let parts = splitTopLevelCssRules(&cssText)
+                var nextEls: []js_value.JsVal = withCapacity(len(parts))
+                for pi in 0..len(parts) {
+                    let pr = isValidRuleSingle(&parts[pi])
+                    if pr.ok {
+                        let rObj = makeCssRuleObj(vm, &pr)
+                        append(mut &nextEls, js_value.valObj(rObj))
+                    }
+                }
+                vm.heap.objects[roi].elements = nextEls
+            }
+        }
+        None {}
+    }
+}
+
+fn syncOwnerStyleFromCssRules(vm: mut &js_vm.JsVm, env: mut &WebEnv, sheetVal: js_value.JsVal, roi: int) {
+    let ownV = vm.heap.getProp(js_value.asIdx(sheetVal), vm.heap.internProp("ownerNode"))
+    if !js_value.isDomNode(ownV) { return }
+    let ownId = js_value.asIdx(ownV)
+    if !isValidNode(env, ownId) || env.arena.nodes[int(ownId)].tagOrKind != dom.TAG_STYLE { return }
+    let ctPid = vm.heap.internProp("cssText")
+    var sb = ""
+    let nEls = len(vm.heap.objects[roi].elements)
+    for k in 0..nEls {
+        let el = vm.heap.objects[roi].elements[k]
+        if js_value.isObj(el) {
+            let tv = vm.heap.getProp(js_value.asIdx(el), ctPid)
+            if js_value.isStr(tv) {
+                if len(&sb) > 0 { sb = sb + "\n" }
+                sb = sb + vm.valToStr(tv)
+            }
+        }
+    }
+    env.arena.setTextContent(ownId, &sb)
 }
 
 fn collectDocStyleNodesRec(a: &dom.DomArena, nodeId: u32, includeShadow: bool, out: mut &[]u32) {
@@ -2008,15 +2068,60 @@ fn isTableMethodForKind(kind: u16, pname: &str): bool {
     return false
 }
 
-fn installTraversalAndRange(vm: mut &js_vm.JsVm, docProtoIdx: u32, tableObjIdx: u32): bool {
+type DomRemoveNote = value record {
+    parentId: u32
+    childId: u32
+    idx: i32
+}
+
+fn queueDomRemove(env: mut &WebEnv, parentId: u32, childId: u32) {
+    if !env.traversalInstalled || !js_value.isObj(env.onDomRemoveFn) { return }
+    if !isValidNode(env, parentId) || !isValidNode(env, childId) { return }
+    if env.arena.nodes[int(childId)].parent != parentId { return }
+    var idx = 0
+    var cur = env.arena.nodes[int(parentId)].firstChild
+    while cur != dom.NONE_NODE && cur != childId {
+        idx += 1
+        cur = env.arena.nodes[int(cur)].nextSibling
+    }
+    append(mut &env.pendingDomRemovals, DomRemoveNote{parentId: parentId, childId: childId, idx: i32(idx)})
+}
+
+fn flushDomRemovals(vm: mut &js_vm.JsVm) {
+    var notes: []DomRemoveNote = []
+    var fnV = js_value.JS_UNDEF
+    var eb = takeActiveEnv()
+    if len(eb) > 0 && len(eb[0].pendingDomRemovals) > 0 {
+        let emptyN: []DomRemoveNote = []
+        notes = replace(mut &eb[0].pendingDomRemovals, emptyN)
+        fnV = eb[0].onDomRemoveFn
+    }
+    putActiveEnv(eb)
+    if len(notes) == 0 || !js_value.isObj(fnV) { return }
+    for i in 0..len(notes) {
+        let nt = notes[i]
+        let ca: []js_value.JsVal = [js_value.valDomNode(nt.parentId), js_value.valDomNode(nt.childId), js_value.valInt(nt.idx)]
+        let _r = vm.callValRaw(fnV, js_value.JS_UNDEF, &ca)
+    }
+}
+
+fn installTraversalAndRange(vm: mut &js_vm.JsVm, docProtoIdx: u32, tableObjIdx: u32): js_value.JsVal {
     let src = "(function(D,E){" +
+        "var _liveIters=[],_liveRanges=[];" +
         "function _ac(n,w,f){if(!n||!(w&(1<<(n.nodeType-1))))return 3;if(!f)return 1;return Number(typeof f==='function'?f(n):(f.acceptNode?f.acceptNode(n):1));}" +
         "function _np(n,r){if(n.firstChild)return n.firstChild;while(n&&n!==r){if(n.nextSibling)return n.nextSibling;n=n.parentNode;}return null;}" +
+        "function _npOut(n,r){while(n&&n!==r){if(n.nextSibling)return n.nextSibling;n=n.parentNode;}return null;}" +
         "function _pp(n,r){if(n===r)return null;if(n.previousSibling){n=n.previousSibling;while(n.lastChild)n=n.lastChild;return n;}return n.parentNode;}" +
-        "D.createNodeIterator=function(r,w,f){if(!r)throw new TypeError();var s=w===undefined?0xFFFFFFFF:(w>>>0),fl=f||null,ref=r,bf=true;" +
-        "return{root:r,whatToShow:s,filter:fl,expandEntityReferences:false,get referenceNode(){return ref;},get pointerBeforeReferenceNode(){return bf;},detach:function(){}," +
-        "nextNode:function(){var n=ref,b=bf;while(true){if(!b){n=_np(n,r);if(!n)return null;}else b=false;if(!r.contains(n)&&n!==r)return null;if(_ac(n,s,fl)===1){ref=n;bf=false;return n;}}}," +
-        "previousNode:function(){var n=ref,b=bf;while(true){if(b){n=_pp(n,r);if(!n)return null;}else b=true;if(_ac(n,s,fl)===1){ref=n;bf=true;return n;}}}};};" +
+        "function _incAnc(a,b){return a===b||(a&&b&&a.contains&&a.contains(b));}" +
+        "var _onRm=function(p,nd,idx){" +
+        "for(var i=0;i<_liveIters.length;i++){var it=_liveIters[i];if(!_incAnc(nd,it._ref)||nd===it.root||!_incAnc(it.root,p))continue;if(it._bf){var nx=p.childNodes[idx]||_npOut(p,it.root);if(nx){it._ref=nx;continue;}it._bf=false;}var pr=idx>0?p.childNodes[idx-1]:null;if(pr){while(pr.lastChild)pr=pr.lastChild;it._ref=pr;}else it._ref=p;}" +
+        "for(var j=0;j<_liveRanges.length;j++){var rg=_liveRanges[j];if(_incAnc(nd,rg.startContainer)){rg.startContainer=p;rg.startOffset=idx;}else if(rg.startContainer===p&&rg.startOffset>idx)rg.startOffset--;" +
+        "if(_incAnc(nd,rg.endContainer)){rg.endContainer=p;rg.endOffset=idx;}else if(rg.endContainer===p&&rg.endOffset>idx)rg.endOffset--;}};" +
+        "D.createNodeIterator=function(r,w,f){if(!r)throw new TypeError();var s=w===undefined?0xFFFFFFFF:(w>>>0),fl=f||null;" +
+        "var it={root:r,whatToShow:s,filter:fl,expandEntityReferences:false,_ref:r,_bf:true,_active:false,get referenceNode(){return it._ref;},get pointerBeforeReferenceNode(){return it._bf;},detach:function(){}," +
+        "nextNode:function(){if(it._active)throw new DOMException('Active','InvalidStateError');it._active=true;try{var n=it._ref,b=it._bf;while(true){if(!b){n=_np(n,r);if(!n)return null;}else b=false;var pr=it._ref,pb=it._bf;it._ref=n;it._bf=false;var res;try{res=_ac(n,s,fl);}catch(e){if(it._ref===n){it._ref=pr;it._bf=pb;}throw e;}if(res===1)return n;n=it._ref;b=it._bf;}}finally{it._active=false;}}," +
+        "previousNode:function(){if(it._active)throw new DOMException('Active','InvalidStateError');it._active=true;try{var n=it._ref,b=it._bf;while(true){if(b){n=_pp(n,r);if(!n)return null;}else b=true;var pr=it._ref,pb=it._bf;it._ref=n;it._bf=true;var res;try{res=_ac(n,s,fl);}catch(e){if(it._ref===n){it._ref=pr;it._bf=pb;}throw e;}if(res===1)return n;n=it._ref;b=it._bf;}}finally{it._active=false;}}};" +
+        "if(_liveIters.length<64)_liveIters.push(it);return it;};" +
         "D.createTreeWalker=function(r,w,f){if(!r)throw new TypeError();var s=w===undefined?0xFFFFFFFF:(w>>>0),fl=f||null,tw={root:r,whatToShow:s,filter:fl,currentNode:r,expandEntityReferences:false};" +
         "function tc(fr){var n=fr?tw.currentNode.firstChild:tw.currentNode.lastChild;while(n){var res=_ac(n,s,fl);if(res===1){tw.currentNode=n;return n;}if(res===3){var c=fr?n.firstChild:n.lastChild;if(c){n=c;continue;}}while(n){var sb=fr?n.nextSibling:n.previousSibling;if(sb){n=sb;break;}var p=n.parentNode;if(!p||p===r||p===tw.currentNode)return null;n=p;}}return null;}" +
         "function ts(nx){var n=tw.currentNode;if(n===r)return null;while(true){var sb=nx?n.nextSibling:n.previousSibling;while(sb){n=sb;var res=_ac(n,s,fl);if(res===1){tw.currentNode=n;return n;}sb=nx?n.firstChild:n.lastChild;if(res===2||!sb)sb=nx?n.nextSibling:n.previousSibling;}n=n.parentNode;if(!n||n===r||_ac(n,s,fl)===1)return null;}}" +
@@ -2026,9 +2131,16 @@ fn installTraversalAndRange(vm: mut &js_vm.JsVm, docProtoIdx: u32, tableObjIdx: 
         "tw.previousNode=function(){var n=tw.currentNode;while(n!==r){var sb=n.previousSibling;while(sb){n=sb;var res=_ac(n,s,fl);while(res!==2&&n.lastChild){n=n.lastChild;res=_ac(n,s,fl);}if(res===1){tw.currentNode=n;return n;}sb=n.previousSibling;}if(n===r||!n.parentNode)return null;n=n.parentNode;if(_ac(n,s,fl)===1){tw.currentNode=n;return n;}}return null;};return tw;};" +
         "function _nl(n){return(n.nodeType===3||n.nodeType===8)?n.data.length:n.childNodes.length;}function _ix(n){var i=0,p=n.previousSibling;while(p){i++;p=p.previousSibling;}return i;}" +
         "function _cp(a,oa,b,ob){if(a===b)return oa<ob?-1:(oa>ob?1:0);var p=a.compareDocumentPosition(b);if(p&16){var c=b;while(c.parentNode!==a)c=c.parentNode;return _ix(c)<oa?1:-1;}if(p&8){var c2=a;while(c2.parentNode!==b)c2=c2.parentNode;return _ix(c2)<ob?-1:1;}return(p&4)?-1:1;}" +
-        "function _ca(a,b){if(a===b)return a;var q=[];for(var p=a;p;p=p.parentNode)q.push(p);for(var u=b;u;u=u.parentNode)for(var i=0;i<q.length;i++)if(q[i]===u)return u;return a;}" +
+        "function _ca(a,b){if(a===b)return a;var q=[];for(var p=a;p;p=p.parentNode)q.push(p);for(var u=b;u;u=u.parentNode)for(var i=0;i<q.length;i++)if(q[i]===u)return u;return null;}" +
+        "function _ext(doc,sc,so,ec,eo){var fr=doc.createDocumentFragment();if(sc===ec){if(so===eo)return fr;if(sc.nodeType===3||sc.nodeType===8){var s=sc.substringData(so,eo-so);sc.deleteData(so,eo-so);fr.appendChild(sc.nodeType===3?doc.createTextNode(s):doc.createComment(s));}else for(var i=so;i<eo;i++)fr.appendChild(sc.childNodes[so]);return fr;}" +
+        "var a=_ca(sc,ec);if(!a)return fr;var fp=null,lp=null;if(!_incAnc(sc,ec)){var x=sc;while(x&&x.parentNode!==a)x=x.parentNode;fp=x;}if(!_incAnc(ec,sc)){var y=ec;while(y&&y.parentNode!==a)y=y.parentNode;lp=y;}" +
+        "var cs=[];for(var ci=0;ci<a.childNodes.length;ci++){var ch=a.childNodes[ci];if(ch!==fp&&ch!==lp&&_cp(ch,0,sc,so)>=0&&_cp(ch,_nl(ch),ec,eo)<=0)cs.push(ch);}" +
+        "if(fp){if(fp.nodeType===3||fp.nodeType===8){var s1=fp.substringData(so,fp.data.length-so);fp.deleteData(so,fp.data.length-so);fr.appendChild(fp.nodeType===3?doc.createTextNode(s1):doc.createComment(s1));}else{var cl1=fp.cloneNode(false);cl1.appendChild(_ext(doc,sc,so,fp,_nl(fp)));fr.appendChild(cl1);}}" +
+        "for(var mi=0;mi<cs.length;mi++)fr.appendChild(cs[mi]);" +
+        "if(lp){if(lp.nodeType===3||lp.nodeType===8){var s2=lp.substringData(0,eo);lp.deleteData(0,eo);fr.appendChild(lp.nodeType===3?doc.createTextNode(s2):doc.createComment(s2));}else{var cl2=lp.cloneNode(false);cl2.appendChild(_ext(doc,lp,0,ec,eo));fr.appendChild(cl2);}}" +
+        "return fr;}" +
         "function _mr(doc){var r={startContainer:doc,startOffset:0,endContainer:doc,endOffset:0," +
-        "get collapsed(){return r.startContainer===r.endContainer&&r.startOffset===r.endOffset;},get commonAncestorContainer(){return _ca(r.startContainer,r.endContainer);}," +
+        "get collapsed(){return r.startContainer===r.endContainer&&r.startOffset===r.endOffset;},get commonAncestorContainer(){return _ca(r.startContainer,r.endContainer)||r.startContainer;}," +
         "setStart:function(n,o){if(!n)throw new TypeError();if(o<0||o>_nl(n))throw new DOMException('Offset','IndexSizeError');r.startContainer=n;r.startOffset=o;if(_cp(r.startContainer,r.startOffset,r.endContainer,r.endOffset)>0){r.endContainer=n;r.endOffset=o;}}," +
         "setEnd:function(n,o){if(!n)throw new TypeError();if(o<0||o>_nl(n))throw new DOMException('Offset','IndexSizeError');r.endContainer=n;r.endOffset=o;if(_cp(r.startContainer,r.startOffset,r.endContainer,r.endOffset)>0){r.startContainer=n;r.startOffset=o;}}," +
         "setStartBefore:function(n){if(!n||!n.parentNode)throw new DOMException('P','InvalidNodeTypeError');r.setStart(n.parentNode,_ix(n));},setStartAfter:function(n){if(!n||!n.parentNode)throw new DOMException('P','InvalidNodeTypeError');r.setStart(n.parentNode,_ix(n)+1);}," +
@@ -2037,11 +2149,13 @@ fn installTraversalAndRange(vm: mut &js_vm.JsVm, docProtoIdx: u32, tableObjIdx: 
         "collapse:function(s){if(s){r.endContainer=r.startContainer;r.endOffset=r.startOffset;}else{r.startContainer=r.endContainer;r.startOffset=r.endOffset;}},detach:function(){}," +
         "cloneRange:function(){var c=_mr(doc);c.startContainer=r.startContainer;c.startOffset=r.startOffset;c.endContainer=r.endContainer;c.endOffset=r.endOffset;return c;}," +
         "compareBoundaryPoints:function(h,s){return _cp(h===0||h===3?r.startContainer:r.endContainer,h===0||h===3?r.startOffset:r.endOffset,h===0||h===1?s.startContainer:s.endContainer,h===0||h===1?s.startOffset:s.endOffset);}," +
-        "deleteContents:function(){if(r.collapsed)return;if(r.startContainer===r.endContainer){var c=r.startContainer;if(c.nodeType===3||c.nodeType===8)c.deleteData(r.startOffset,r.endOffset-r.startOffset);else for(var i=r.endOffset-1;i>=r.startOffset;i--)c.removeChild(c.childNodes[i]);r.collapse(true);return;}var a=r.commonAncestorContainer;if(r.startContainer.nodeType===3||r.startContainer.nodeType===8)r.startContainer.deleteData(r.startOffset,r.startContainer.data.length-r.startOffset);if(r.endContainer.nodeType===3||r.endContainer.nodeType===8)r.endContainer.deleteData(0,r.endOffset);var rm=[],u=_np(r.startContainer,a);while(u&&u!==r.endContainer){var nx=_np(u,a);if(!u.contains(r.endContainer))rm.push(u);u=nx;}for(var k=0;k<rm.length;k++)if(rm[k].parentNode)rm[k].parentNode.removeChild(rm[k]);r.collapse(true);}," +
-        "extractContents:function(){var fr=doc.createDocumentFragment();if(r.collapsed)return fr;if(r.startContainer===r.endContainer){var c=r.startContainer;if(c.nodeType===3||c.nodeType===8){var s=c.substringData(r.startOffset,r.endOffset-r.startOffset);c.deleteData(r.startOffset,r.endOffset-r.startOffset);fr.appendChild(c.nodeType===3?doc.createTextNode(s):doc.createComment(s));}else for(var i=r.startOffset;i<r.endOffset;i++)fr.appendChild(c.childNodes[r.startOffset]);r.collapse(true);return fr;}var a=r.commonAncestorContainer,cs=a.childNodes;for(var i=0;i<cs.length;i++){var ch=cs[i];if(_cp(ch,0,r.startContainer,r.startOffset)>=0&&_cp(ch,_nl(ch),r.endContainer,r.endOffset)<=0){fr.appendChild(ch);}}r.collapse(true);return fr;}," +
-        "cloneContents:function(){var fr=doc.createDocumentFragment();if(r.collapsed)return fr;if(r.startContainer===r.endContainer){var c=r.startContainer;if(c.nodeType===3||c.nodeType===8){var s=c.substringData(r.startOffset,r.endOffset-r.startOffset);fr.appendChild(c.nodeType===3?doc.createTextNode(s):doc.createComment(s));}else for(var i=r.startOffset;i<r.endOffset;i++)fr.appendChild(c.childNodes[i].cloneNode(true));return fr;}var a=r.commonAncestorContainer,cs=a.childNodes;for(var i=0;i<cs.length;i++){var ch=cs[i];if(_cp(ch,0,r.startContainer,r.startOffset)>=0&&_cp(ch,_nl(ch),r.endContainer,r.endOffset)<=0)fr.appendChild(ch.cloneNode(true));}return fr;}," +
-        "insertNode:function(nd){var c=r.startContainer,o=r.startOffset;if(c.nodeType===3){var rs=c.data.slice(o);c.data=c.data.slice(0,o);var p=c.parentNode,t2=doc.createTextNode(rs);p.insertBefore(t2,c.nextSibling);p.insertBefore(nd,t2);}else c.insertBefore(nd,c.childNodes[o]||null);}," +
-        "toString:function(){if(r.collapsed)return '';if(r.startContainer===r.endContainer&&r.startContainer.nodeType===3)return r.startContainer.data.slice(r.startOffset,r.endOffset);var out='',a=r.commonAncestorContainer,st=(r.startContainer.nodeType===3||r.startContainer.nodeType===8)?r.startContainer:(r.startContainer.childNodes[r.startOffset]||_np(r.startContainer,a)),en=(r.endContainer.nodeType===3||r.endContainer.nodeType===8)?r.endContainer:(r.endContainer.childNodes[r.endOffset]||null);for(var u=st;u&&u!==en;u=_np(u,a)){if(u.nodeType===3){var s=u===r.startContainer?r.startOffset:0,e=u===r.endContainer?r.endOffset:u.data.length;out+=u.data.slice(s,e);}if(u===r.endContainer)break;}return out;}};return r;}" +
+        "deleteContents:function(){if(r.collapsed)return;if(r.startContainer===r.endContainer){var c=r.startContainer;if(c.nodeType===3||c.nodeType===8)c.deleteData(r.startOffset,r.endOffset-r.startOffset);else for(var i=r.endOffset-1;i>=r.startOffset;i--)c.removeChild(c.childNodes[i]);r.collapse(true);return;}var a=_ca(r.startContainer,r.endContainer);if(!a)return;if(r.startContainer.nodeType===3||r.startContainer.nodeType===8)r.startContainer.deleteData(r.startOffset,r.startContainer.data.length-r.startOffset);if(r.endContainer.nodeType===3||r.endContainer.nodeType===8)r.endContainer.deleteData(0,r.endOffset);var rm=[],u=_np(r.startContainer,a);while(u&&u!==r.endContainer){var nx=_np(u,a);if(!u.contains(r.endContainer))rm.push(u);u=nx;}for(var k=0;k<rm.length;k++)if(rm[k].parentNode)rm[k].parentNode.removeChild(rm[k]);r.collapse(true);}," +
+        "extractContents:function(){if(r.collapsed)return doc.createDocumentFragment();var sc=r.startContainer,so=r.startOffset,ec=r.endContainer,eo=r.endOffset,a=_ca(sc,ec);if(!a)return doc.createDocumentFragment();" +
+        "var nn=sc,no=so;if(!_incAnc(sc,ec)){var x=sc;while(x&&x.parentNode!==a)x=x.parentNode;if(x){nn=a;no=_ix(x)+1;}}var fr=_ext(doc,sc,so,ec,eo);r.startContainer=r.endContainer=nn;r.startOffset=r.endOffset=no;return fr;}," +
+        "cloneContents:function(){var fr=doc.createDocumentFragment();if(r.collapsed)return fr;if(r.startContainer===r.endContainer){var c=r.startContainer;if(c.nodeType===3||c.nodeType===8){var s=c.substringData(r.startOffset,r.endOffset-r.startOffset);fr.appendChild(c.nodeType===3?doc.createTextNode(s):doc.createComment(s));}else for(var i=r.startOffset;i<r.endOffset;i++)fr.appendChild(c.childNodes[i].cloneNode(true));return fr;}var a=_ca(r.startContainer,r.endContainer);if(!a)return fr;var cs=a.childNodes;for(var i=0;i<cs.length;i++){var ch=cs[i];if(_cp(ch,0,r.startContainer,r.startOffset)>=0&&_cp(ch,_nl(ch),r.endContainer,r.endOffset)<=0)fr.appendChild(ch.cloneNode(true));}return fr;}," +
+        "insertNode:function(nd){if(!nd)throw new TypeError();var c=r.startContainer,o=r.startOffset,nk=nd.nodeType===11?nd.childNodes.length:1;if(c.nodeType===3){var p=c.parentNode;if(!p||nd===p||_incAnc(nd,p)||nd.nodeType===9)throw new DOMException('H','HierarchyRequestError');var rs=c.data.slice(o),oldEndSame=r.endContainer===c,oldEo=r.endOffset;c.data=c.data.slice(0,o);var t2=doc.createTextNode(rs);p.insertBefore(t2,c.nextSibling);p.insertBefore(nd,t2);var ni=_ix(c)+1;r.startContainer=p;r.startOffset=ni;if(oldEndSame){r.endContainer=t2;r.endOffset=Math.max(0,oldEo-o);}else if(r.endContainer===p&&r.endOffset>=ni)r.endOffset+=nk+1;}else{var ref=c.childNodes[o]||null;c.insertBefore(nd,ref);if(r.collapsed){r.endContainer=c;r.endOffset=o+nk;}}}," +
+        "surroundContents:function(np){if(!np)throw new TypeError();var sc=r.startContainer,ec=r.endContainer,a=_ca(sc,ec);if(!a)throw new DOMException('Bad','InvalidStateError');if(sc!==ec&&(sc.nodeType!==3||ec.nodeType!==3)){if((sc.nodeType!==3&&!_incAnc(sc,ec))||(ec.nodeType!==3&&!_incAnc(ec,sc)))throw new DOMException('Bad boundary','InvalidStateError');}if(sc!==ec){var x=sc;while(x&&x!==a){if(x.nodeType!==3&&!_incAnc(x,ec))throw new DOMException('Partial','InvalidStateError');x=x.parentNode;}var y=ec;while(y&&y!==a){if(y.nodeType!==3&&!_incAnc(y,sc))throw new DOMException('Partial','InvalidStateError');y=y.parentNode;}}if(np.nodeType===9||np.nodeType===10||np.nodeType===11)throw new DOMException('NodeType','InvalidNodeTypeError');var insP=sc.nodeType===3?sc.parentNode:sc;if(!insP||np===insP||_incAnc(np,insP))throw new DOMException('Hierarchy','HierarchyRequestError');var fr=r.extractContents();while(np.firstChild)np.removeChild(np.firstChild);r.insertNode(np);np.appendChild(fr);r.selectNode(np);}," +
+        "toString:function(){if(r.collapsed)return '';if(r.startContainer===r.endContainer&&r.startContainer.nodeType===3)return r.startContainer.data.slice(r.startOffset,r.endOffset);if(r.startContainer===r.endContainer&&r.startContainer.nodeType===8)return '';var out='',a=_ca(r.startContainer,r.endContainer);if(!a)return '';var st=(r.startContainer.nodeType===3||r.startContainer.nodeType===8)?r.startContainer:(r.startContainer.childNodes[r.startOffset]||_np(r.startContainer,a)),en=(r.endContainer.nodeType===3||r.endContainer.nodeType===8)?r.endContainer:(r.endContainer.childNodes[r.endOffset]||null);for(var u=st;u&&u!==en;u=_np(u,a)){if(u.nodeType===3){var s=u===r.startContainer?r.startOffset:0,e=u===r.endContainer?r.endOffset:u.data.length;out+=u.data.slice(s,e);}if(u===r.endContainer)break;}return out;}};if(_liveRanges.length<64)_liveRanges.push(r);return r;}" +
         "D.createRange=function(){return _mr(this);};" +
         "E.createTHead=function(){var h=this.tHead;if(!h){h=this.ownerDocument.createElement('thead');this.insertBefore(h,this.firstChild);}return h;};" +
         "E.deleteTHead=function(){var h=this.tHead;if(h)h.parentNode.removeChild(h);};" +
@@ -2049,10 +2163,11 @@ fn installTraversalAndRange(vm: mut &js_vm.JsVm, docProtoIdx: u32, tableObjIdx: 
         "E.deleteTFoot=function(){var f=this.tFoot;if(f)f.parentNode.removeChild(f);};" +
         "E.createCaption=function(){var c=this.caption;if(!c){c=this.ownerDocument.createElement('caption');this.insertBefore(c,this.firstChild);}return c;};" +
         "E.deleteCaption=function(){var c=this.caption;if(c)c.parentNode.removeChild(c);};" +
-        "E.insertRow=function(idx){var i=idx===undefined?-1:idx,rs=this.rows,tr=this.ownerDocument.createElement('tr');if(i<-1||i>rs.length)throw new DOMException('Idx','IndexSizeError');if(this.tagName==='TABLE'){var tb=this.tBodies[0];if(!tb){tb=this.ownerDocument.createElement('tbody');this.appendChild(tb);}if(i===-1||i===rs.length)tb.appendChild(tr);else rs[i].parentNode.insertBefore(tr,rs[i]);}else{if(i===-1||i===rs.length)this.appendChild(tr);else this.insertBefore(tr,rs[i]);}return tr;};" +
+        "E.insertRow=function(idx){var i=idx===undefined?-1:idx,rs=this.rows,tr=this.ownerDocument.createElement('tr');if(i<-1||i>rs.length)throw new DOMException('Idx','IndexSizeError');if(this.tagName==='TABLE'){if(i===-1||i===rs.length){var tb=this.tBodies[0];if(!tb){tb=this.ownerDocument.createElement('tbody');this.appendChild(tb);}tb.appendChild(tr);}else rs[i].parentNode.insertBefore(tr,rs[i]);}else{if(i===-1||i===rs.length)this.appendChild(tr);else this.insertBefore(tr,rs[i]);}return tr;};" +
         "E.deleteRow=function(idx){var rs=this.rows,i=idx===-1?rs.length-1:idx;if(i<0||i>=rs.length)throw new DOMException('Idx','IndexSizeError');rs[i].parentNode.removeChild(rs[i]);};" +
         "E.insertCell=function(idx){var i=idx===undefined?-1:idx,cs=this.cells,td=this.ownerDocument.createElement('td');if(i<-1||i>cs.length)throw new DOMException('Idx','IndexSizeError');if(i===-1||i===cs.length)this.appendChild(td);else this.insertBefore(td,cs[i]);return td;};" +
         "E.deleteCell=function(idx){var cs=this.cells,i=idx===-1?cs.length-1:idx;if(i<0||i>=cs.length)throw new DOMException('Idx','IndexSizeError');this.removeChild(cs[i]);};" +
+        "return _onRm;" +
         "})"
     let bs = strToBytes(&src)
     match js_parse.compileScript(mut &vm.heap, &bs, u16(0), true) {
@@ -2060,12 +2175,12 @@ fn installTraversalAndRange(vm: mut &js_vm.JsVm, docProtoIdx: u32, tableObjIdx: 
             match vm.runProto(p) {
                 Ok(fnVal) {
                     let args: []js_value.JsVal = [js_value.valObj(docProtoIdx), js_value.valObj(tableObjIdx)]
-                    match vm.callValRaw(fnVal, js_value.JS_UNDEF, &args) { Ok(_) { return true } Err(_) { return false } }
+                    match vm.callValRaw(fnVal, js_value.JS_UNDEF, &args) { Ok(rv) { return rv } Err(_) { return js_value.JS_UNDEF } }
                 }
-                Err(_) { return false }
+                Err(_) { return js_value.JS_UNDEF }
             }
         }
-        Err(_) { return false }
+        Err(_) { return js_value.JS_UNDEF }
     }
 }
 
@@ -2159,14 +2274,67 @@ fn domNodePropGetTableOrForm(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32,
         }
         return Some(if pname == "length" { js_value.valInt(i32(len(vm.heap.objects[int(arr)].elements))) } else { js_value.valObj(arr) })
     }
+    if kind == dom.TAG_SELECT && (pname == "options" || pname == "selectedIndex") {
+        let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, 4)
+        var selIdx = -1
+        var optIdx = 0
+        var cur = nextInSubtree(&env.arena, nodeId, nodeId)
+        while cur != dom.NONE_NODE {
+            if env.arena.nodes[int(cur)].tagOrKind == dom.TAG_OPTION {
+                append(mut &vm.heap.objects[int(arr)].elements, js_value.valDomNode(cur))
+                if env.arena.getAttrByName(cur, "selected").isSome() { selIdx = optIdx }
+                optIdx += 1
+            }
+            cur = nextInSubtree(&env.arena, nodeId, cur)
+        }
+        if pname == "selectedIndex" {
+            if selIdx < 0 && optIdx > 0 { selIdx = 0 }
+            return Some(js_value.valInt(i32(selIdx)))
+        }
+        return Some(js_value.valObj(arr))
+    }
+    if kind == dom.TAG_OPTION && (pname == "defaultSelected" || pname == "selected") {
+        return Some(js_value.valBool(env.arena.getAttrByName(nodeId, "selected").isSome()))
+    }
+    if kind == dom.TAG_LABEL && pname == "htmlFor" {
+        let s = match env.arena.getAttrByName(nodeId, "for") { Some(v) { v } None { "" } }
+        return Some(vm.heap.newStr(&s))
+    }
+    if kind == dom.TAG_META && pname == "httpEquiv" {
+        let s = match env.arena.getAttrByName(nodeId, "http-equiv") { Some(v) { v } None { "" } }
+        return Some(vm.heap.newStr(&s))
+    }
+    if kind == dom.TAG_OBJECT && pname == "data" {
+        let raw = match env.arena.getAttrByName(nodeId, "data") { Some(v) { v } None { "" } }
+        if len(&raw) == 0 { return Some(vm.heap.newStr("")) }
+        let res = match whatwg_url.parse(&raw, &env.currentUrl) { Ok(u) { u.href.clone() } Err(_) { raw } }
+        return Some(vm.heap.newStr(&res))
+    }
+    if kind == dom.TAG_OBJECT && pname == "contentDocument" {
+        return Some(js_value.valDomNode(ensureIframeDoc(env, nodeId)))
+    }
     return None
 }
 
 fn roundCssInt(v: float): js_value.JsVal { return js_value.valInt(i32(int(v + (if v >= 0.0f { 0.5f } else { -0.5f })))) }
 
-fn domNodePropGetOffset(env: &WebEnv, nodeId: u32, pname: &str): Option[js_value.JsVal] {
-    let oi = pipeIndexOf("offsetWidth|offsetHeight|clientWidth|clientHeight|clientLeft|clientTop|offsetParent|offsetLeft|offsetTop", pname)
+fn subtreeScrollExtent(tree: &layout.LayoutTree, bid: u32, maxR: mut &float, maxB: mut &float) {
+    var ch = tree.boxes[int(bid)].firstChild
+    while ch != layout.BOX_NONE && int(ch) < len(tree.boxes) {
+        let cb = tree.boxes[int(ch)]
+        if cb.x + cb.w > maxR { maxR = cb.x + cb.w }
+        if cb.y + cb.h > maxB { maxB = cb.y + cb.h }
+        if (cb.flags & layout.BF_CLIP) == byte(0) {
+            subtreeScrollExtent(tree, ch, mut &maxR, mut &maxB)
+        }
+        ch = cb.nextSibling
+    }
+}
+
+fn domNodePropGetOffset(env: mut &WebEnv, nodeId: u32, pname: &str): Option[js_value.JsVal] {
+    let oi = pipeIndexOf("offsetWidth|offsetHeight|clientWidth|clientHeight|clientLeft|clientTop|offsetParent|offsetLeft|offsetTop|scrollWidth|scrollHeight", pname)
     if oi < 0 { return None }
+    ensureLayout(env)
     match &env.layoutTree {
         Some(tree) {
             let bid = env.arena.nodes[int(nodeId)].layoutBoxId
@@ -2174,21 +2342,38 @@ fn domNodePropGetOffset(env: &WebEnv, nodeId: u32, pname: &str): Option[js_value
                 let bx = tree.boxes[int(bid)]; let bd = nodeBorders(env, bx.styleId)
                 if oi == 0 { return Some(roundCssInt(bx.w)) }
                 if oi == 1 { return Some(roundCssInt(bx.h)) }
-                if oi == 2 { let cw = bx.w - bd[0] - bd[1]; return Some(roundCssInt(if cw > 0.0f { cw } else { 0.0f })) }
-                if oi == 3 { let ch = bx.h - bd[2] - bd[3]; return Some(roundCssInt(if ch > 0.0f { ch } else { 0.0f })) }
+                let cw = if bx.w - bd[0] - bd[1] > 0.0f { bx.w - bd[0] - bd[1] } else { 0.0f }
+                let ch = if bx.h - bd[2] - bd[3] > 0.0f { bx.h - bd[2] - bd[3] } else { 0.0f }
+                if oi == 2 { return Some(roundCssInt(cw)) }
+                if oi == 3 { return Some(roundCssInt(ch)) }
                 if oi == 4 { return Some(roundCssInt(bd[0])) }
                 if oi == 5 { return Some(roundCssInt(bd[2])) }
+                if oi == 9 || oi == 10 {
+                    let padX0 = bx.x + bd[0]; let padY0 = bx.y + bd[2]
+                    var maxR = padX0 + cw; var maxB = padY0 + ch
+                    subtreeScrollExtent(tree, bid, mut &maxR, mut &maxB)
+                    return Some(roundCssInt(if oi == 9 { maxR - padX0 } else { maxB - padY0 }))
+                }
                 var opId = dom.NONE_NODE; var refX = 0.0f; var refY = 0.0f; var p = env.arena.nodes[int(nodeId)].parent
                 while isValidNode(env, p) {
                     let pk = env.arena.nodes[int(p)].tagOrKind
-                    if pk == dom.TAG_BODY || pk == dom.TAG_HTML { break }
-                    var isOp = pk == dom.TAG_TABLE || pk == dom.TAG_TD || pk == dom.TAG_TH
-                    if !isOp {
-                        match &env.computedStyles {
-                            Some(stbl) { let psid = int(env.arena.nodes[int(p)].styleId); if psid >= 0 && psid < len(stbl.styles) && stbl.styles[psid].position != cascade.POS_STATIC { isOp = true } }
-                            None {}
-                        }
+                    if pk == dom.TAG_HTML { break }
+                    var isPos = false
+                    match &env.computedStyles {
+                        Some(stbl) { let psid = int(env.arena.nodes[int(p)].styleId); if psid >= 0 && psid < len(stbl.styles) && stbl.styles[psid].position != cascade.POS_STATIC { isPos = true } }
+                        None {}
                     }
+                    if pk == dom.TAG_BODY {
+                        opId = p
+                        if isPos {
+                            let pbid = env.arena.nodes[int(p)].layoutBoxId
+                            if pbid != layout.BOX_NONE && int(pbid) < len(tree.boxes) {
+                                let pb = tree.boxes[int(pbid)]; let pbd = nodeBorders(env, pb.styleId); refX = pb.x + pbd[0]; refY = pb.y + pbd[2]
+                            }
+                        }
+                        break
+                    }
+                    let isOp = isPos || pk == dom.TAG_TABLE || pk == dom.TAG_TD || pk == dom.TAG_TH
                     if isOp {
                         opId = p; let pbid = env.arena.nodes[int(p)].layoutBoxId
                         if pbid != layout.BOX_NONE && int(pbid) < len(tree.boxes) {
@@ -2247,6 +2432,20 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
 
     // Document-specific properties
     if isDoc {
+        if pname == "characterSet" || pname == "charset" || pname == "inputEncoding" {
+            return Ok(vm.heap.newStr("UTF-8"))
+        }
+        if pname == "compatMode" { return Ok(vm.heap.newStr("CSS1Compat")) }
+        if pname == "contentType" {
+            match env.xmlDocs.get(&nodeId) {
+                Some(ct) { return Ok(vm.heap.newStr(&ct)) }
+                None { return Ok(vm.heap.newStr("text/html")) }
+            }
+        }
+        if pname == "URL" || pname == "documentURI" {
+            if nodeId != env.docId { return Ok(vm.heap.newStr("about:blank")) }
+            return Ok(vm.heap.newStr(&env.currentUrl))
+        }
         if pname == "createNodeIterator" || pname == "createTreeWalker" || pname == "createRange" {
             return Ok(vm.heap.getProp(env.docProtoIdx, vm.heap.internProp(pname)))
         }
@@ -2255,8 +2454,9 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
             let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, 4)
             var cur = nextInSubtree(&env.arena, nodeId, nodeId)
             while cur != dom.NONE_NODE {
-                if env.arena.nodes[int(cur)].tagOrKind == wantTag {
-                    if wantTag != dom.TAG_A || env.arena.getAttrByName(cur, "href").isSome() {
+                let ck = env.arena.nodes[int(cur)].tagOrKind
+                if ck == wantTag || (pname == "links" && ck == dom.TAG_AREA) {
+                    if pname != "links" || env.arena.getAttrByName(cur, "href").isSome() {
                         let nv = js_value.valDomNode(cur)
                         append(mut &vm.heap.objects[int(arr)].elements, nv)
                         match env.arena.getAttrByName(cur, "name") { Some(nm) { if len(nm) > 0 { vm.heap.setProp(arr, vm.heap.internProp(&nm), nv) } } None {} }
@@ -2315,7 +2515,7 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
             return Ok(js_value.valObj(arr))
         }
         if pname == "title" {
-            if nodeId == env.docId && env.titleNodeId != dom.NONE_NODE {
+            if nodeId == env.docId && env.titleNodeId != dom.NONE_NODE && isNodeConnected(&env.arena, env.docId, env.titleNodeId) {
                 let t = env.arena.textContent(env.titleNodeId)
                 return Ok(vm.heap.newStr(&t))
             }
@@ -2339,7 +2539,6 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
             let ck = env.broker[0].store.cookieHeader(&topSite, &env.origin, "/", isHttps, false, nowSec)
             return Ok(vm.heap.newStr(&ck))
         }
-        if pname == "URL" || pname == "documentURI" { return Ok(vm.heap.newStr(&env.currentUrl)) }
         if pname == "location" { return Ok(allocHostObj(vm, HOST_LOCATION, 0)) }
         if pname == "defaultView" {
             if nodeId == env.docId { return Ok(js_value.valObj(vm.globalObjIdx)) }
@@ -2456,8 +2655,20 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
     }
     if pname == "disabled" { return Ok(js_value.valBool(env.arena.getAttr(nodeId, dom.ATTR_DISABLED).isSome())) }
     if pname == "width" || pname == "height" {
+        match env.arena.getAttrByName(nodeId, pname) {
+            Some(v) {
+                match math.parse(&strings.trim(&v)) { Some(fv) { return Ok(js_value.valNum(fv)) } None {} }
+            }
+            None {}
+        }
+        if kind == dom.TAG_IMG {
+            let cs = compStylePropStr(env, nodeId, pname)
+            if strings.endsWith(&cs, "px") {
+                match math.parse(&cs[0..(len(&cs) - 2)]) { Some(fv) { return Ok(js_value.valNum(fv)) } None {} }
+            }
+        }
         let defV = if kind == dom.TAG_CANVAS { if pname == "width" { 300.0f } else { 150.0f } } else { 0.0f }
-        return Ok(js_value.valNum(parseAttrFloatOr(&env.arena, nodeId, pname, defV)))
+        return Ok(js_value.valNum(defV))
     }
     if kind == dom.TAG_VIDEO || kind == dom.TAG_AUDIO {
         let vs = getVideoState(env, nodeId, true, env.arena.getAttrByName(nodeId, "muted").isSome(), 0)
@@ -2506,7 +2717,14 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
     if pname == "mode" && isShadow {
         return Ok(vm.heap.newStr(if (env.arena.nodes[int(nodeId)].flags & dom.FLAG_SHADOW_OPEN) != u16(0) { "open" } else { "closed" }))
     }
-    if pname == "ownerDocument" { return Ok(if isDoc { js_value.JS_NULL } else { js_value.valDomNode(env.docId) }) }
+    if pname == "ownerDocument" {
+        if isDoc { return Ok(js_value.JS_NULL) }
+        let rd = dom.rootOfNode(&env.arena, nodeId)
+        if rd != dom.NONE_NODE && env.arena.nodes[int(rd)].tagOrKind == dom.KIND_DOCUMENT {
+            return Ok(js_value.valDomNode(rd))
+        }
+        return Ok(js_value.valDomNode(env.docId))
+    }
 
     // Tree navigation properties
     if pname == "parentNode" { return Ok(if isShadow { js_value.JS_NULL } else { nodeOrNull(env.arena.nodes[int(nodeId)].parent) }) }
@@ -2614,6 +2832,9 @@ fn domNodePropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname
                     return Ok(true)
                 }
             }
+            if pname == "data" && kind == dom.TAG_OBJECT {
+                let s = vm.valToStr(val); env.arena.setAttrStr(nodeId, "data", &s); return Ok(true)
+            }
             if pname == "textContent" || pname == "innerText" || pname == "nodeValue" || pname == "data" {
                 let s = if val == js_value.JS_NULL { "" } else { vm.valToStr(val) }
                 if (pname == "nodeValue" || pname == "data") && kind != dom.KIND_TEXT && kind != dom.KIND_COMMENT {
@@ -2621,14 +2842,14 @@ fn domNodePropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname
                 }
                 env.arena.setTextContent(nodeId, &s)
                 if kind == dom.TAG_STYLE {
-                    let _rmS = env.styleSheets.remove(&nodeId)
+                    syncStyleSheetRules(vm, env, nodeId)
                     env.stylesDirty = true
                 } else if kind == dom.KIND_TEXT {
                     let p = env.arena.nodes[int(nodeId)].parent
                     if p != dom.NONE_NODE && env.arena.nodes[int(p)].tagOrKind == dom.TAG_STYLE {
-                        let _rmS = env.styleSheets.remove(&p)
-                        env.stylesDirty = true
+                        syncStyleSheetRules(vm, env, p)
                     }
+                    env.stylesDirty = true
                 }
                 if kind == dom.KIND_TEXT || kind == dom.KIND_COMMENT {
                     env.events.recordMutation(&env.arena, events.MutationRecord{
@@ -2648,12 +2869,13 @@ fn domNodePropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname
                 while ch != dom.NONE_NODE {
                     let nxt = env.arena.nodes[int(ch)].nextSibling
                     if pConn { enqueueSubtreeCe(env, ch, byte(2), pendingUpgrades) }
+                    queueDomRemove(env, nodeId, ch)
                     let _rm = env.arena.removeChild(nodeId, ch)
                     recordChildListMut(env, nodeId, dom.NONE_NODE, ch)
                     ch = nxt
                 }
                 parseHtmlFragmentInto(env, nodeId, dom.NONE_NODE, &htmlStr, false, pendingUpgrades, false)
-            } else if pname == "id" || pname == "className" {
+            } else if pname == "id" || pname == "className" || pname == "classList" {
                 let isId = pname == "id"
                 let aid = if isId { dom.ATTR_ID } else { dom.ATTR_CLASS }
                 let anm = if isId { "id" } else { "class" }
@@ -2669,16 +2891,26 @@ fn domNodePropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname
             } else if pname == "value" {
                 let s = vm.valToStr(val)
                 env.formValues.put(nodeId, s.clone())
-                env.arena.setAttrStr(nodeId, "value", &s)
+                if kind != dom.TAG_INPUT && kind != dom.TAG_TEXTAREA {
+                    env.arena.setAttrStr(nodeId, "value", &s)
+                }
                 env.stylesDirty = true
                 return Ok(true)
             } else if pname == "checked" {
                 let b = js_value.isTruthy(val, &vm.heap)
-                env.formChecked.put(nodeId, b)
-                if b { env.arena.setAttrStr(nodeId, "checked", "") }
-                else { let _rm = env.arena.removeAttr(nodeId, dom.ATTR_CHECKED) }
+                let _prevR = setInputCheckedState(env, nodeId, b)
+                return Ok(true)
+            } else if kind == dom.TAG_OPTION && (pname == "defaultSelected" || pname == "selected") {
+                if js_value.isTruthy(val, &vm.heap) { env.arena.setAttrStr(nodeId, "selected", "") }
+                else { let aid = env.arena.resolveAttrIdForNode(nodeId, "selected"); let _rm = env.arena.removeAttr(nodeId, aid) }
                 env.stylesDirty = true
                 return Ok(true)
+            } else if kind == dom.TAG_LABEL && pname == "htmlFor" {
+                let s = vm.valToStr(val); env.arena.setAttrStr(nodeId, "for", &s); env.stylesDirty = true; return Ok(true)
+            } else if kind == dom.TAG_META && pname == "httpEquiv" {
+                let s = vm.valToStr(val); env.arena.setAttrStr(nodeId, "http-equiv", &s); return Ok(true)
+            } else if kind == dom.TAG_OBJECT && pname == "data" {
+                let s = vm.valToStr(val); env.arena.setAttrStr(nodeId, "data", &s); return Ok(true)
             } else if pname == "disabled" || pname == "hidden" {
                 let b = js_value.isTruthy(val, &vm.heap)
                 if b { env.arena.setAttrStr(nodeId, pname, "") }
@@ -2719,12 +2951,68 @@ fn domNodePropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname
             return Ok(true)
 }
 
+fn findFormOwner(a: &dom.DomArena, nodeId: u32): u32 {
+    var p = a.nodes[int(nodeId)].parent
+    while p != dom.NONE_NODE {
+        if a.nodes[int(p)].tagOrKind == dom.TAG_FORM { return p }
+        p = a.nodes[int(p)].parent
+    }
+    return dom.NONE_NODE
+}
+
+fn setInputCheckedState(env: mut &WebEnv, nodeId: u32, b: bool): u32 {
+    var prevCheckedId = dom.NONE_NODE
+    if !isValidNode(env, nodeId) { return prevCheckedId }
+    env.formChecked.put(nodeId, b)
+    env.arena.nodes[int(nodeId)].flags |= dom.FLAG_CHECKED_DIRTY
+    if b { env.arena.nodes[int(nodeId)].flags |= dom.FLAG_CHECKED_VAL }
+    else { env.arena.nodes[int(nodeId)].flags &= ~dom.FLAG_CHECKED_VAL }
+    if b && env.arena.nodes[int(nodeId)].tagOrKind == dom.TAG_INPUT {
+        let tp = match env.arena.getAttrByName(nodeId, "type") { Some(v) { strings.toLowerAscii(&v) } None { "text" } }
+        if tp == "radio" {
+            let nm = match env.arena.getAttrByName(nodeId, "name") { Some(v) { v } None { "" } }
+            if len(&nm) > 0 {
+                let myForm = findFormOwner(&env.arena, nodeId)
+                let root = if myForm != dom.NONE_NODE { myForm } else { dom.rootOfNode(&env.arena, nodeId) }
+                var cur = nextInSubtree(&env.arena, root, root)
+                while cur != dom.NONE_NODE {
+                    if cur != nodeId && env.arena.nodes[int(cur)].tagOrKind == dom.TAG_INPUT {
+                        let ctp = match env.arena.getAttrByName(cur, "type") { Some(v) { strings.toLowerAscii(&v) } None { "text" } }
+                        if ctp == "radio" && findFormOwner(&env.arena, cur) == myForm {
+                            match env.arena.getAttrByName(cur, "name") {
+                                Some(cnm) {
+                                    if cnm == nm {
+                                        let wasCur = match env.formChecked.get(&cur) {
+                                            Some(cb) { cb }
+                                            None { env.arena.getAttr(cur, dom.ATTR_CHECKED).isSome() }
+                                        }
+                                        if wasCur { prevCheckedId = cur }
+                                        env.formChecked.put(cur, false)
+                                        env.arena.nodes[int(cur)].flags |= dom.FLAG_CHECKED_DIRTY
+                                        env.arena.nodes[int(cur)].flags &= ~dom.FLAG_CHECKED_VAL
+                                    }
+                                }
+                                None {}
+                            }
+                        }
+                    }
+                    cur = nextInSubtree(&env.arena, root, cur)
+                }
+            }
+        }
+    }
+    env.stylesDirty = true
+    return prevCheckedId
+}
+
 fn domNodePropSet(vm: mut &js_vm.JsVm, nodeId: u32, pname: &str, val: js_value.JsVal): Result[bool, js_value.JsVal] {
     var pendingUpgrades: []u32 = []
     var envBox = takeActiveEnv()
     let res = if len(envBox) > 0 { domNodePropSetInner(vm, mut &envBox[0], nodeId, pname, val, mut &pendingUpgrades) } else { Ok(true) }
     let hasCe = len(envBox) > 0 && len(envBox[0].ceReactions) > 0
+    let hasRm = len(envBox) > 0 && len(envBox[0].pendingDomRemovals) > 0
     putActiveEnv(envBox)
+    if hasRm { flushDomRemovals(vm) }
     if len(pendingUpgrades) > 0 || hasCe { upgradeNodesList(vm, &pendingUpgrades) }
     return res
 }
@@ -2867,30 +3155,65 @@ fn dispatchJsEventOnNode(vm: mut &js_vm.JsVm, targetNodeId: u32, evObjVal: js_va
         var matchedPassive: []bool = []
         var matchedOnce: []bool = []
         var stopped = false
+        var idlHandlerSlot = js_value.NO_IDX
         var envBox1 = takeActiveEnv()
         if len(envBox1) > 0 {
             let env = mut &envBox1[0]
             if env.jsEvents[evIdx].propagationStopped { stopped = true }
-            else if (env.arena.nodes[int(curNode)].flags & dom.FLAG_HAS_LISTENERS) != u16(0) {
-                env.jsEvents[evIdx].targetId = curTarget
-                env.jsEvents[evIdx].currentTargetId = curNode
-                env.jsEvents[evIdx].phase = if curNode == curTarget { events.PHASE_AT_TARGET } else { phase }
-                for li in 0..len(env.events.listeners) {
-                    let l = env.events.listeners[li]
-                    if (l.flags & events.LISTENER_REMOVED) != u16(0) { continue }
-                    if l.nodeId != curNode || l.eventTypeId != evTypeId { continue }
-                    let isCap = (l.flags & events.LISTENER_CAPTURE) != u16(0)
-                    if phase == events.PHASE_CAPTURING && !isCap { continue }
-                    if phase == events.PHASE_BUBBLING && isCap { continue }
-                    append(mut &matchedIdx, li)
-                    append(mut &matchedSlots, l.jsFnSlot)
-                    append(mut &matchedPassive, (l.flags & events.LISTENER_PASSIVE) != u16(0))
-                    append(mut &matchedOnce, (l.flags & events.LISTENER_ONCE) != u16(0))
+            else {
+                let hasList = (env.arena.nodes[int(curNode)].flags & dom.FLAG_HAS_LISTENERS) != u16(0)
+                if phase == events.PHASE_BUBBLING {
+                    let onProp = "on" + env.jsEvents[evIdx].evType.clone()
+                    let onPid = vm.heap.internProp(&onProp)
+                    let ek = (u64(curNode) << 32) | u64(onPid)
+                    for ei in 0..len(env.domExpandos) {
+                        if env.domExpandos[ei].key == ek && js_value.isObj(env.domExpandos[ei].val) {
+                            let slot = js_value.asIdx(env.domExpandos[ei].val)
+                            let okind = vm.heap.objects[int(slot)].kind
+                            if okind == js_value.OBJ_CLOSURE || okind == js_value.OBJ_NATIVE_FN || okind == js_value.OBJ_PROXY {
+                                idlHandlerSlot = slot
+                            }
+                            break
+                        }
+                    }
+                }
+                if hasList || idlHandlerSlot != js_value.NO_IDX {
+                    env.jsEvents[evIdx].targetId = curTarget
+                    env.jsEvents[evIdx].currentTargetId = curNode
+                    env.jsEvents[evIdx].phase = if curNode == curTarget { events.PHASE_AT_TARGET } else { phase }
+                }
+                if hasList {
+                    for li in 0..len(env.events.listeners) {
+                        let l = env.events.listeners[li]
+                        if (l.flags & events.LISTENER_REMOVED) != u16(0) { continue }
+                        if l.nodeId != curNode || l.eventTypeId != evTypeId { continue }
+                        let isCap = (l.flags & events.LISTENER_CAPTURE) != u16(0)
+                        if phase == events.PHASE_CAPTURING && !isCap { continue }
+                        if phase == events.PHASE_BUBBLING && isCap { continue }
+                        append(mut &matchedIdx, li)
+                        append(mut &matchedSlots, l.jsFnSlot)
+                        append(mut &matchedPassive, (l.flags & events.LISTENER_PASSIVE) != u16(0))
+                        append(mut &matchedOnce, (l.flags & events.LISTENER_ONCE) != u16(0))
+                    }
                 }
             }
         } else { stopped = true }
         putActiveEnv(envBox1)
         if stopped { break }
+
+        if idlHandlerSlot != js_value.NO_IDX {
+            let hRes = invokeJsEventListener(vm, idlHandlerSlot, js_value.valDomNode(curNode), evObjVal)
+            match hRes {
+                Ok(rv) {
+                    if rv == js_value.JS_FALSE {
+                        var ebF = takeActiveEnv()
+                        if len(ebF) > 0 && evIdx < len(ebF[0].jsEvents) && ebF[0].jsEvents[evIdx].cancelable { ebF[0].jsEvents[evIdx].defaultPrevented = true }
+                        putActiveEnv(ebF)
+                    }
+                }
+                Err(exc) { thrownErr = Some(exc); break }
+            }
+        }
 
         for mi in 0..len(matchedSlots) {
             var immStop = false
@@ -2940,36 +3263,53 @@ fn domNodeMethodCall(vm: mut &js_vm.JsVm, nodeId: u32, mname: &str, args: &[js_v
         return Ok(js_value.valBool(ok))
     }
     if mname == "click" {
+        var isDisabled = false
         var isToggleable = false
         var wasChecked = false
+        var prevRadioId = dom.NONE_NODE
+        var submitFormId = dom.NONE_NODE
         var envBoxCk = takeActiveEnv()
-        if len(envBoxCk) > 0 && isValidNode(&envBoxCk[0], nodeId) && envBoxCk[0].arena.nodes[int(nodeId)].tagOrKind == dom.TAG_INPUT {
-            let tp = match envBoxCk[0].arena.getAttrByName(nodeId, "type") { Some(v) { strings.toLowerAscii(&v) } None { "text" } }
-            if tp == "checkbox" || tp == "radio" {
-                isToggleable = true
-                wasChecked = match envBoxCk[0].formChecked.get(&nodeId) {
-                    Some(b) { b }
-                    None { envBoxCk[0].arena.getAttr(nodeId, dom.ATTR_CHECKED).isSome() }
+        if len(envBoxCk) > 0 && isValidNode(&envBoxCk[0], nodeId) {
+            let k = envBoxCk[0].arena.nodes[int(nodeId)].tagOrKind
+            if k == dom.TAG_INPUT || k == dom.TAG_BUTTON {
+                if envBoxCk[0].arena.getAttrByName(nodeId, "disabled").isSome() {
+                    isDisabled = true
+                } else {
+                    let defT = if k == dom.TAG_BUTTON { "submit" } else { "text" }
+                    let tp = match envBoxCk[0].arena.getAttrByName(nodeId, "type") { Some(v) { strings.toLowerAscii(&v) } None { defT.clone() } }
+                    if k == dom.TAG_INPUT && (tp == "checkbox" || tp == "radio") {
+                        isToggleable = true
+                        wasChecked = match envBoxCk[0].formChecked.get(&nodeId) {
+                            Some(b) { b }
+                            None { envBoxCk[0].arena.getAttr(nodeId, dom.ATTR_CHECKED).isSome() }
+                        }
+                        let nextC = if tp == "radio" { true } else { !wasChecked }
+                        prevRadioId = setInputCheckedState(mut &envBoxCk[0], nodeId, nextC)
+                    } else if tp == "submit" {
+                        submitFormId = findFormOwner(&envBoxCk[0].arena, nodeId)
+                    }
                 }
-                let nextC = if tp == "radio" { true } else { !wasChecked }
-                envBoxCk[0].formChecked.put(nodeId, nextC)
-                if nextC { envBoxCk[0].arena.setAttrStr(nodeId, "checked", "") }
-                else { let _rm = envBoxCk[0].arena.removeAttr(nodeId, dom.ATTR_CHECKED) }
-                envBoxCk[0].stylesDirty = true
             }
         }
         putActiveEnv(envBoxCk)
+        if isDisabled { return Ok(js_value.JS_UNDEF) }
         let evVal = createHostEvent(vm, "click", true, true, true, js_value.JS_UNDEF)
         let notCanceled = try dispatchJsEventOnNode(vm, nodeId, evVal)
         if isToggleable && !notCanceled {
             var envBoxRv = takeActiveEnv()
             if len(envBoxRv) > 0 {
-                envBoxRv[0].formChecked.put(nodeId, wasChecked)
-                if wasChecked { envBoxRv[0].arena.setAttrStr(nodeId, "checked", "") }
-                else { let _rm = envBoxRv[0].arena.removeAttr(nodeId, dom.ATTR_CHECKED) }
-                envBoxRv[0].stylesDirty = true
+                if isValidNode(&envBoxRv[0], nodeId) {
+                    let _r = setInputCheckedState(mut &envBoxRv[0], nodeId, wasChecked)
+                }
+                if prevRadioId != dom.NONE_NODE && isValidNode(&envBoxRv[0], prevRadioId) {
+                    let _r2 = setInputCheckedState(mut &envBoxRv[0], prevRadioId, true)
+                }
             }
             putActiveEnv(envBoxRv)
+        }
+        if notCanceled && submitFormId != dom.NONE_NODE {
+            let subEv = createHostEvent(vm, "submit", true, true, false, js_value.JS_UNDEF)
+            let _sOk = try dispatchJsEventOnNode(vm, submitFormId, subEv)
         }
         return Ok(js_value.JS_UNDEF)
     }
@@ -2977,7 +3317,9 @@ fn domNodeMethodCall(vm: mut &js_vm.JsVm, nodeId: u32, mname: &str, args: &[js_v
     var envBox = takeActiveEnv()
     let res = if len(envBox) > 0 { domNodeMethodCallInner(vm, mut &envBox[0], nodeId, mname, args, mut &pendingUpgrades) } else { Ok(js_value.JS_UNDEF) }
     let hasCe = len(envBox) > 0 && len(envBox[0].ceReactions) > 0
+    let hasRm = len(envBox) > 0 && len(envBox[0].pendingDomRemovals) > 0
     putActiveEnv(envBox)
+    if hasRm { flushDomRemovals(vm) }
     if len(pendingUpgrades) > 0 || hasCe { upgradeNodesList(vm, &pendingUpgrades) }
     return res
 }
@@ -3078,6 +3420,28 @@ fn checkInsertValid(vm: mut &js_vm.JsVm, env: &WebEnv, parentId: u32, cid: u32):
        ck == dom.KIND_DOCUMENT || ck == dom.KIND_SHADOW_ROOT || env.arena.isInclusiveAncestor(cid, parentId) {
         return Err(makeDomException(vm, "HierarchyRequestError", "The operation would yield an incorrect node tree.", 3))
     }
+    if pk == dom.KIND_DOCUMENT {
+        if ck == dom.KIND_TEXT {
+            return Err(makeDomException(vm, "HierarchyRequestError", "Cannot insert Text into Document.", 3))
+        }
+        if ck >= dom.TAG_FIRST {
+            var ch = env.arena.nodes[int(parentId)].firstChild
+            while ch != dom.NONE_NODE {
+                if ch != cid && env.arena.nodes[int(ch)].tagOrKind >= dom.TAG_FIRST {
+                    return Err(makeDomException(vm, "HierarchyRequestError", "Document already has a document element.", 3))
+                }
+                ch = env.arena.nodes[int(ch)].nextSibling
+            }
+        } else if ck == dom.KIND_DOCTYPE {
+            var ch = env.arena.nodes[int(parentId)].firstChild
+            while ch != dom.NONE_NODE {
+                if ch != cid && env.arena.nodes[int(ch)].tagOrKind == dom.KIND_DOCTYPE {
+                    return Err(makeDomException(vm, "HierarchyRequestError", "Document already has a doctype.", 3))
+                }
+                ch = env.arena.nodes[int(ch)].nextSibling
+            }
+        }
+    }
     return Ok(true)
 }
 
@@ -3087,6 +3451,7 @@ fn insertNodeOrFrag(env: mut &WebEnv, parentId: u32, cid: u32, refNode: u32, pen
         var fc = env.arena.nodes[int(cid)].firstChild
         while fc != dom.NONE_NODE {
             let nxt = env.arena.nodes[int(fc)].nextSibling
+            queueDomRemove(env, cid, fc)
             if refNode != dom.NONE_NODE { env.arena.insertBefore(parentId, fc, refNode) } else { env.arena.appendChild(parentId, fc) }
             recordChildListMut(env, parentId, fc, dom.NONE_NODE)
             if willConn { enqueueSubtreeCe(env, fc, byte(1), pendingUpgrades) }
@@ -3094,6 +3459,8 @@ fn insertNodeOrFrag(env: mut &WebEnv, parentId: u32, cid: u32, refNode: u32, pen
             fc = nxt
         }
     } else {
+        let oldP = env.arena.nodes[int(cid)].parent
+        if oldP != dom.NONE_NODE { queueDomRemove(env, oldP, cid) }
         let wasConn = isNodeConnected(&env.arena, env.docId, cid)
         if wasConn { enqueueSubtreeCe(env, cid, byte(2), pendingUpgrades) }
         if refNode != dom.NONE_NODE { env.arena.insertBefore(parentId, cid, refNode) } else { env.arena.appendChild(parentId, cid) }
@@ -3334,6 +3701,7 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 let _ok = try checkInsertValid(vm, env, nodeId, cid)
                 insertNodeOrFrag(env, nodeId, cid, dom.NONE_NODE, pendingUpgrades)
                 env.arena.propagateBloom(nodeId)
+                if env.arena.nodes[int(nodeId)].tagOrKind == dom.TAG_STYLE { syncStyleSheetRules(vm, env, nodeId) }
                 retVal = args[0]; handled = true
             }
             if !handled && mname == "insertBefore" {
@@ -3349,6 +3717,7 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 if cid != refId {
                     insertNodeOrFrag(env, nodeId, cid, refId, pendingUpgrades)
                     env.arena.propagateBloom(nodeId)
+                    if env.arena.nodes[int(nodeId)].tagOrKind == dom.TAG_STYLE { syncStyleSheetRules(vm, env, nodeId) }
                 }
                 retVal = args[0]; handled = true
             }
@@ -3358,9 +3727,11 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 }
                 let cid = js_value.asIdx(args[0])
                 let wasConn = isNodeConnected(&env.arena, env.docId, cid)
-                if !isValidNode(env, cid) || !env.arena.removeChild(nodeId, cid) {
+                if !isValidNode(env, cid) || env.arena.nodes[int(cid)].parent != nodeId {
                     return Err(makeDomException(vm, "NotFoundError", "The node to be removed is not a child of this node.", 8))
                 }
+                queueDomRemove(env, nodeId, cid)
+                let _rmOk = env.arena.removeChild(nodeId, cid)
                 if wasConn { enqueueSubtreeCe(env, cid, byte(2), pendingUpgrades) }
                 recordChildListMut(env, nodeId, dom.NONE_NODE, cid)
                 return Ok(args[0])
@@ -3377,6 +3748,7 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 if newId != oldId {
                     let oldWasConn = isNodeConnected(&env.arena, env.docId, oldId)
                     insertNodeOrFrag(env, nodeId, newId, oldId, pendingUpgrades)
+                    queueDomRemove(env, nodeId, oldId)
                     let _rm = env.arena.removeChild(nodeId, oldId)
                     if oldWasConn { enqueueSubtreeCe(env, oldId, byte(2), pendingUpgrades) }
                     env.arena.propagateBloom(nodeId)
@@ -3409,6 +3781,7 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 let p = env.arena.nodes[int(nodeId)].parent
                 if p != dom.NONE_NODE {
                     let wasConn = isNodeConnected(&env.arena, env.docId, nodeId)
+                    queueDomRemove(env, p, nodeId)
                     let _rm = env.arena.removeChild(p, nodeId)
                     if wasConn { enqueueSubtreeCe(env, nodeId, byte(2), pendingUpgrades) }
                     recordChildListMut(env, p, dom.NONE_NODE, nodeId)
@@ -3435,6 +3808,7 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                         insertNodeOrFrag(env, p, cid, refNode, pendingUpgrades)
                     }
                     if mname == "replaceWith" && !argIsNodeInList(args, nodeId) && env.arena.nodes[int(nodeId)].parent == p {
+                        queueDomRemove(env, p, nodeId)
                         let _rm = env.arena.removeChild(p, nodeId)
                         recordChildListMut(env, p, dom.NONE_NODE, nodeId)
                     }
@@ -3651,13 +4025,17 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 return Ok(js_value.JS_UNDEF)
             }
             if !handled && mname == "getBoundingClientRect" {
+                ensureLayout(env)
                 var rx = 0.0f; var ry = 0.0f; var rw = 0.0f; var rh = 0.0f
                 match &env.layoutTree {
                     Some(tree) {
                         let bid = env.arena.nodes[int(nodeId)].layoutBoxId
-                        if bid != u32(0) {
+                        if bid != u32(0) && int(bid) < len(tree.boxes) {
                             let rc = layout.boxRect(tree, bid)
                             rx = rc.x; ry = rc.y; rw = rc.w; rh = rc.h
+                        } else {
+                            rw = parseAttrFloatOr(&env.arena, nodeId, "width", 0.0f)
+                            rh = parseAttrFloatOr(&env.arena, nodeId, "height", 0.0f)
                         }
                     }
                     None {
@@ -3675,6 +4053,94 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 vm.heap.setProp(o, vm.heap.internProp("right"), js_value.valNum(rx + rw))
                 vm.heap.setProp(o, vm.heap.internProp("bottom"), js_value.valNum(ry + rh))
                 return Ok(js_value.valObj(o))
+            }
+            if !handled && mname == "add" && env.arena.nodes[int(nodeId)].tagOrKind == dom.TAG_SELECT {
+                if len(args) > 0 && js_value.isDomNode(args[0]) {
+                    let optId = js_value.asIdx(args[0])
+                    let _ok = try checkInsertValid(vm, env, nodeId, optId)
+                    var refId = dom.NONE_NODE
+                    if len(args) >= 2 && js_value.isDomNode(args[1]) {
+                        let candRef = js_value.asIdx(args[1])
+                        if isValidNode(env, candRef) && env.arena.nodes[int(candRef)].parent == nodeId {
+                            refId = candRef
+                        }
+                    }
+                    if optId != refId {
+                        insertNodeOrFrag(env, nodeId, optId, refId, pendingUpgrades)
+                        env.arena.propagateBloom(nodeId)
+                    }
+                }
+                return Ok(js_value.JS_UNDEF)
+            }
+            if !handled && mname == "getSVGDocument" {
+                let k = env.arena.nodes[int(nodeId)].tagOrKind
+                if k == dom.TAG_IFRAME || k == dom.TAG_OBJECT || k == dom.TAG_EMBED {
+                    return Ok(js_value.valDomNode(ensureIframeDoc(env, nodeId)))
+                }
+                return Ok(js_value.JS_NULL)
+            }
+            if !handled && (mname == "open" || mname == "write" || mname == "writeln" || mname == "close") && env.arena.nodes[int(nodeId)].tagOrKind == dom.KIND_DOCUMENT {
+                if env.xmlDocs.has(&nodeId) {
+                    return Err(makeDomException(vm, "InvalidStateError", "Only HTML documents support open/write/close.", 11))
+                }
+                if mname == "open" {
+                    var ch = env.arena.nodes[int(nodeId)].firstChild
+                    while ch != dom.NONE_NODE {
+                        let nxt = env.arena.nodes[int(ch)].nextSibling
+                        queueDomRemove(env, nodeId, ch)
+                        let _rm = env.arena.removeChild(nodeId, ch)
+                        ch = nxt
+                    }
+                    if nodeId == env.docId {
+                        env.htmlId = dom.NONE_NODE; env.headId = dom.NONE_NODE
+                        env.bodyId = dom.NONE_NODE; env.titleNodeId = dom.NONE_NODE
+                    }
+                    env.stylesDirty = true
+                    return Ok(js_value.valDomNode(nodeId))
+                }
+                if mname == "write" || mname == "writeln" {
+                    var buf = ""
+                    for ai in 0..len(args) { buf = buf + vm.valToStr(args[ai]) }
+                    if mname == "writeln" { buf = buf + "\n" }
+                    if env.arena.nodes[int(nodeId)].firstChild == dom.NONE_NODE {
+                        var tmp = dom.newArena()
+                        let pr = html5.parseHtmlStr(mut &tmp, &buf)
+                        var ch = tmp.nodes[int(pr.docId)].firstChild
+                        while ch != dom.NONE_NODE {
+                            let _cp = copySubtreeInto(mut &env.arena, &tmp, ch, nodeId, pendingUpgrades, &env.customElements)
+                            ch = tmp.nodes[int(ch)].nextSibling
+                        }
+                    } else {
+                        // Inline document.write() during parsing: insert after document.currentScript or at end of body
+                        let csPid = vm.heap.internProp("currentScript")
+                        let csEk = (u64(nodeId) << 32) | u64(csPid)
+                        var insParent = dom.NONE_NODE
+                        var insRef = dom.NONE_NODE
+                        for ei in 0..len(env.domExpandos) {
+                            if env.domExpandos[ei].key == csEk && js_value.isDomNode(env.domExpandos[ei].val) {
+                                let csId = js_value.asIdx(env.domExpandos[ei].val)
+                                if isValidNode(env, csId) && env.arena.nodes[int(csId)].parent != dom.NONE_NODE && dom.rootOfNode(&env.arena, csId) == nodeId {
+                                    insParent = env.arena.nodes[int(csId)].parent
+                                    insRef = env.arena.nodes[int(csId)].nextSibling
+                                }
+                                break
+                            }
+                        }
+                        if insParent == dom.NONE_NODE {
+                            var cur = nextInSubtree(&env.arena, nodeId, nodeId)
+                            while cur != dom.NONE_NODE {
+                                if env.arena.nodes[int(cur)].tagOrKind == dom.TAG_BODY { insParent = cur; break }
+                                cur = nextInSubtree(&env.arena, nodeId, cur)
+                            }
+                        }
+                        if insParent != dom.NONE_NODE {
+                            parseHtmlFragmentInto(env, insParent, insRef, &buf, false, pendingUpgrades, false)
+                        }
+                    }
+                    env.arena.propagateBloom(nodeId)
+                    env.stylesDirty = true
+                }
+                return Ok(js_value.JS_UNDEF)
             }
             if !handled && mname == "focus" { env.focusedNodeId = nodeId; return Ok(js_value.JS_UNDEF) }
             if !handled && mname == "blur" {
@@ -3814,6 +4280,106 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
 
 // ---------------------------------------------------------------- style / dataset / classList
 
+fn lookupInlinePair(pairs: &[HeaderPair], name: &str): str {
+    for i in 0..len(pairs) { if pairs[i].name == name { return pairs[i].value.clone() } }
+    return ""
+}
+
+fn setInlinePair(pairs: mut &[]HeaderPair, name: &str, val: &str) {
+    for i in 0..len(pairs) {
+        if pairs[i].name == name { pairs[i].value = val.clone(); return }
+    }
+    if len(val) > 0 { append(mut &pairs, HeaderPair{name: name.clone(), value: val.clone()}) }
+}
+
+fn serializeFlexShorthand(pairs: &[HeaderPair]): str {
+    let fg = lookupInlinePair(pairs, "flex-grow")
+    let fs = lookupInlinePair(pairs, "flex-shrink")
+    let fb = lookupInlinePair(pairs, "flex-basis")
+    if len(&fg) == 0 || len(&fs) == 0 || len(&fb) == 0 { return "" }
+    if fg == fs && fs == fb && (fg == "initial" || fg == "inherit" || fg == "unset" || fg == "revert" || fg == "revert-layer") {
+        return fg
+    }
+    return fg + " " + fs + " " + fb
+}
+
+fn isValidFlexBasisTok(t: &str): bool {
+    if t == "auto" || t == "content" || t == "fit-content" || t == "min-content" || t == "max-content" || t == "0" { return true }
+    if strings.startsWith(t, "calc(") || strings.startsWith(t, "min(") || strings.startsWith(t, "max(") || strings.startsWith(t, "clamp(") { return true }
+    if len(t) == 0 || strByte(t, 0) == byte('-') { return false }
+    let d = css_parse.parsePropertyDecls("flex-basis", t, false)
+    return len(d) > 0
+}
+
+fn canonFlexBasisTok(t: &str): str {
+    if t == "0" { return "0px" }
+    return t.clone()
+}
+
+fn tryExpandFlexShorthand(pairs: mut &[]HeaderPair, rawV: &str): bool {
+    let v = strings.trim(rawV)
+    if len(&v) == 0 {
+        setInlinePair(pairs, "flex-grow", ""); setInlinePair(pairs, "flex-shrink", ""); setInlinePair(pairs, "flex-basis", "")
+        return true
+    }
+    let lo = strings.toLowerAscii(&v)
+    if lo == "inherit" || lo == "initial" || lo == "unset" || lo == "revert" || lo == "revert-layer" {
+        setInlinePair(pairs, "flex-grow", &lo); setInlinePair(pairs, "flex-shrink", &lo); setInlinePair(pairs, "flex-basis", &lo)
+        return true
+    }
+    if lo == "none" {
+        setInlinePair(pairs, "flex-grow", "0"); setInlinePair(pairs, "flex-shrink", "0"); setInlinePair(pairs, "flex-basis", "auto")
+        return true
+    }
+    if lo == "auto" {
+        setInlinePair(pairs, "flex-grow", "1"); setInlinePair(pairs, "flex-shrink", "1"); setInlinePair(pairs, "flex-basis", "auto")
+        return true
+    }
+    // Split top-level space tokens (respecting parentheses)
+    var toks: []str = []
+    var i = 0; let n = len(&lo)
+    while i < n {
+        while i < n && (strByte(&lo, i) == byte(' ') || strByte(&lo, i) == byte(9) || strByte(&lo, i) == byte(10)) { i += 1 }
+        if i >= n { break }
+        let s0 = i; var dep = 0
+        while i < n {
+            let c = strByte(&lo, i)
+            if c == byte('(') { dep += 1 } else if c == byte(')') && dep > 0 { dep -= 1 }
+            else if dep == 0 && (c == byte(' ') || c == byte(9) || c == byte(10)) { break }
+            i += 1
+        }
+        append(mut &toks, strings.substr(&lo, s0, i))
+    }
+    if len(toks) == 0 || len(toks) > 3 { return false }
+    var hasGrow = false; var growS = "1"
+    var hasShrink = false; var shrinkS = "1"
+    var hasBasis = false; var basisS = "0%"
+    for ti in 0..len(toks) {
+        let t = &toks[ti]
+        match math.parse(t) {
+            Some(nv) {
+                if nv < 0.0f { return false }
+                let ns = formatFixedTrim(nv, 4)
+                if !hasGrow {
+                    if hasBasis && ti > 1 { return false }
+                    hasGrow = true; growS = ns
+                } else if !hasShrink {
+                    if ti != (if hasBasis { 2 } else { 1 }) { return false }
+                    hasShrink = true; shrinkS = ns
+                } else { return false }
+            }
+            None {
+                if hasBasis || !isValidFlexBasisTok(t) { return false }
+                hasBasis = true; basisS = canonFlexBasisTok(t)
+            }
+        }
+    }
+    setInlinePair(pairs, "flex-grow", &growS)
+    setInlinePair(pairs, "flex-shrink", &shrinkS)
+    setInlinePair(pairs, "flex-basis", &basisS)
+    return true
+}
+
 fn stylePropGet(vm: mut &js_vm.JsVm, env: &WebEnv, nodeId: u32, pname: &str): js_value.JsVal {
     if pname == "cssText" {
         let s = match env.arena.getAttrByName(nodeId, "style") { Some(v) { v } None { "" } }
@@ -3823,6 +4389,7 @@ fn stylePropGet(vm: mut &js_vm.JsVm, env: &WebEnv, nodeId: u32, pname: &str): js
     let raw = match env.arena.getAttrByName(nodeId, "style") { Some(v) { v } None { "" } }
     let pairs = parseInlineStyleMap(&raw)
     let k = camelToKebab(pname)
+    if k == "flex" { return vm.heap.newStr(&serializeFlexShorthand(&pairs)) }
     for i in 0..len(pairs) {
         if pairs[i].name == k { return vm.heap.newStr(&pairs[i].value) }
     }
@@ -3845,12 +4412,14 @@ fn canonicalizeInlineStyleVal(k: &str, rawVal: &str): Option[str] {
     if isColorPropName(k) {
         if lo == "currentcolor" || lo == "transparent" { return Some(lo) }
         if css_parse.isSystemColorName(&lo) { return Some(lo) }
-        if strings.startsWith(&lo, "light-dark(") || strings.startsWith(&lo, "color-mix(") ||
-           strings.startsWith(&lo, "lab(") || strings.startsWith(&lo, "lch(") ||
+        if strings.startsWith(&lo, "lab(") || strings.startsWith(&lo, "lch(") ||
            strings.startsWith(&lo, "oklab(") || strings.startsWith(&lo, "oklch(") ||
-           strings.startsWith(&lo, "color(") || strings.startsWith(&lo, "alpha(") ||
-           strings.startsWith(&lo, "contrast-color(") || strings.startsWith(&lo, "color-layers(") {
-            return Some(v)
+           strings.startsWith(&lo, "color(") {
+            return css_parse.canonicalizeCssColor4(&v)
+        }
+        if strings.startsWith(&lo, "light-dark(") {
+            if strByte(&lo, len(&lo) - 1) == byte(')') && strings.contains(&lo, ",") { return Some(v) }
+            return None
         }
         match css_parse.parseColor(&v) {
             Some(rgba) { return Some(css_parse.formatCssColor(rgba)) }
@@ -3912,6 +4481,32 @@ fn ensureComputedStyles(env: mut &WebEnv) {
     env.computedStyles = Some(stbl)
     env.lastStyledDoc = env.docId
     env.stylesDirty = false
+    env.layoutDirty = true
+}
+
+fn ensureLayout(env: mut &WebEnv) {
+    if env.layoutTree.isSome() && env.computedStyles.isNone() && len(env.externalSheets) == 0 { return }
+    ensureComputedStyles(env)
+    if !env.layoutDirty && env.layoutTree.isSome() && env.lastLayoutDoc == env.docId { return }
+    var vpW = 800.0f
+    var vpH = 600.0f
+    match &env.layoutTree {
+        Some(lt) { if lt.viewportW > 0.0f { vpW = lt.viewportW }; if lt.viewportH > 0.0f { vpH = lt.viewportH } }
+        None {}
+    }
+    let noneSt: Option[cascade.StyleTable] = None
+    let stOpt = replace(mut &env.computedStyles, noneSt)
+    match &stOpt {
+        Some(stbl) {
+            var res = layout.computeLayoutWithGrid(mut &env.arena, stbl, vpW, vpH)
+            env.gridResolved = replace(mut &res.gridResolved, newFastMap[u32, layout.GridTrackResolved]())
+            env.layoutTree = Some(res.tree)
+            env.lastLayoutDoc = env.docId
+            env.layoutDirty = false
+        }
+        None {}
+    }
+    env.computedStyles = stOpt
 }
 
 fn formatCssPx(px: float): str {
@@ -3928,7 +4523,7 @@ fn formatLenValCss(lv: cascade.LenVal): str {
     return formatCssPx(lv.px)
 }
 
-const MODELED_COMP_PROPS: str = "color|background-color|border-color|border-top-color|border-right-color|border-bottom-color|border-left-color|display|position|visibility|opacity|z-index|font-size|font-weight|margin|padding|margin-top|margin-right|margin-bottom|margin-left|padding-top|padding-right|padding-bottom|padding-left|border-top-width|border-right-width|border-bottom-width|border-left-width|width|height|min-width|max-width|min-height|max-height|top|right|bottom|left|flex-grow|flex-shrink|flex-basis|row-gap|column-gap|flex-direction|flex-wrap|justify-content|align-content|align-items|align-self|justify-items|justify-self|white-space|direction|text-transform|cursor|grid-auto-flow|grid-auto-columns|grid-auto-rows|grid-column-start|grid-column-end|grid-row-start|grid-row-end|color-scheme|box-sizing|float"
+const MODELED_COMP_PROPS: str = "color|background-color|border-color|border-top-color|border-right-color|border-bottom-color|border-left-color|display|position|visibility|opacity|z-index|font-size|font-weight|margin|padding|margin-top|margin-right|margin-bottom|margin-left|padding-top|padding-right|padding-bottom|padding-left|border-top-width|border-right-width|border-bottom-width|border-left-width|width|height|min-width|max-width|min-height|max-height|top|right|bottom|left|flex|flex-grow|flex-shrink|flex-basis|order|row-gap|column-gap|flex-direction|flex-wrap|justify-content|align-content|align-items|align-self|justify-items|justify-self|white-space|direction|text-transform|cursor|grid-auto-flow|grid-auto-columns|grid-auto-rows|grid-column-start|grid-column-end|grid-row-start|grid-row-end|grid-template-columns|grid-template-rows|color-scheme|box-sizing|float"
 
 fn isModeledCompProp(p: &str): bool {
     return strings.startsWith(p, "--") || pipeIndexOf(MODELED_COMP_PROPS, p) >= 0
@@ -3945,22 +4540,47 @@ fn compStylePropStr(env: mut &WebEnv, nodeId: u32, propKebab: &str): str {
     let rootDoc = dom.rootOfNode(&env.arena, nodeId)
     let targetDoc = if rootDoc != env.docId && isValidNode(env, rootDoc) && env.arena.nodes[int(rootDoc)].tagOrKind == dom.KIND_DOCUMENT { rootDoc } else { env.docId }
     if targetDoc != env.docId {
-        if env.stylesDirty || env.computedStyles.isNone() || env.lastStyledDoc != targetDoc {
-            var styleNodes: []u32 = []
-            collectDocStyleNodesRec(&env.arena, targetDoc, true, mut &styleNodes)
-            var sheets: []css_parse.Stylesheet = []
-            for i in 0..len(styleNodes) {
-                let txt = env.arena.textContent(styleNodes[i])
-                if len(txt) > 0 { append(mut &sheets, css_parse.parseStylesheet(&txt, css_parse.ORIGIN_AUTHOR)) }
+        // Compute iframe viewport dimensions from owning <iframe> style/attrs (e.g. Acid3 Test 46)
+        var subW = 300.0f
+        var subH = 150.0f
+        for ii in 0..env.iframeDocs.size() {
+            if u32(env.iframeDocs.valAt(ii)) == targetDoc {
+                let ifNode = env.iframeDocs.keyAt(ii)
+                subW = 0.0f; subH = 0.0f
+                match env.arena.getAttrByName(ifNode, "style") {
+                    Some(stRaw) {
+                        let ps = parseInlineStyleMap(&stRaw)
+                        for pi in 0..len(ps) {
+                            if ps[pi].name == "width" && strings.endsWith(&ps[pi].value, "px") {
+                                match math.parse(&ps[pi].value[0..(len(&ps[pi].value) - 2)]) { Some(v) { subW = v } None {} }
+                            } else if ps[pi].name == "height" && strings.endsWith(&ps[pi].value, "px") {
+                                match math.parse(&ps[pi].value[0..(len(&ps[pi].value) - 2)]) { Some(v) { subH = v } None {} }
+                            }
+                        }
+                    }
+                    None {}
+                }
+                break
             }
-            env.arena.propagateBloom(targetDoc)
-            env.computedStyles = Some(cascade.computeStyles(mut &env.arena, &sheets, cascade.MediaEnv{viewportW: 800.0f, viewportH: 600.0f, darkMode: false}))
-            env.lastStyledDoc = targetDoc
-            env.stylesDirty = false
         }
+        var styleNodes: []u32 = []
+        collectDocStyleNodesRec(&env.arena, targetDoc, true, mut &styleNodes)
+        var sheets: []css_parse.Stylesheet = []
+        for i in 0..len(styleNodes) {
+            let txt = env.arena.textContent(styleNodes[i])
+            if len(txt) > 0 { append(mut &sheets, css_parse.parseStylesheet(&txt, css_parse.ORIGIN_AUTHOR)) }
+        }
+        env.arena.propagateBloom(targetDoc)
+        env.computedStyles = Some(cascade.computeStyles(mut &env.arena, &sheets, cascade.MediaEnv{viewportW: subW, viewportH: subH, darkMode: false}))
+        env.lastStyledDoc = targetDoc
+        env.stylesDirty = false
     } else {
         if env.lastStyledDoc != env.docId { env.stylesDirty = true }
-        ensureComputedStyles(env)
+        if propKebab == "width" || propKebab == "height" || propKebab == "grid-template-columns" || propKebab == "grid-template-rows" {
+            ensureLayout(env)
+        } else {
+            ensureComputedStyles(env)
+        }
         env.lastStyledDoc = env.docId
     }
     match &env.computedStyles {
@@ -3998,6 +4618,17 @@ fn pipeNth(idx: byte, tbl: &str, fallback: &str): str {
 fn compStyleFromStruct(env: &WebEnv, nodeId: u32, st: cascade.ComputedStyle, propKebab: &str): str {
     let ci = pipeIndexOf("color|background-color|border-top-color|border-right-color|border-bottom-color|border-left-color|border-color", propKebab)
     if ci >= 0 {
+        let rawSt = match env.arena.getAttrByName(nodeId, "style") { Some(v) { v } None { "" } }
+        if len(&rawSt) > 0 {
+            let pairs = parseInlineStyleMap(&rawSt)
+            let iv = lookupInlinePair(&pairs, propKebab)
+            if len(&iv) > 0 {
+                match css_parse.canonicalizeCssColor4(&iv) {
+                    Some(c4) { return c4 }
+                    None {}
+                }
+            }
+        }
         let rgba = if ci == 0 { st.colorRgba } else if ci == 1 { st.bgRgba } else if ci == 2 { st.borderTopRgba }
                    else if ci == 3 { st.borderRightRgba } else if ci == 4 { st.borderBottomRgba }
                    else if ci == 5 { st.borderLeftRgba } else { st.borderRgba }
@@ -4010,14 +4641,36 @@ fn compStyleFromStruct(env: &WebEnv, nodeId: u32, st: cascade.ComputedStyle, pro
     if propKebab == "z-index" { return if st.zIndex == cascade.Z_INDEX_AUTO { "auto" } else { intToStr(int(st.zIndex)) } }
     if propKebab == "white-space" { return pipeNth(st.whiteSpace, "normal|nowrap|pre|pre-wrap|pre-line", "normal") }
     if propKebab == "text-transform" { return pipeNth(st.textTransform, "none|uppercase|lowercase|capitalize", "none") }
-    if propKebab == "cursor" { return pipeNth(st.cursor, "auto|default|pointer|text|move|not-allowed|grab|none", "auto") }
+    if propKebab == "cursor" { return pipeNth(st.cursor, "auto|default|pointer|text|move|not-allowed|grab|none|context-menu|help|progress|wait|cell|crosshair|vertical-text|alias|copy|no-drop|all-scroll|col-resize|row-resize|n-resize|e-resize|s-resize|w-resize|ne-resize|nw-resize|se-resize|sw-resize|ew-resize|ns-resize|nesw-resize|nwse-resize|zoom-in|zoom-out", "auto") }
     if propKebab == "direction" { return if st.directionRtl { "rtl" } else { "ltr" } }
     if propKebab == "flex-direction" { return pipeNth(st.flexDir, "row|row-reverse|column|column-reverse", "row") }
     if propKebab == "flex-wrap" { return pipeNth(st.flexWrap, "nowrap|wrap|wrap-reverse", "nowrap") }
-    if propKebab == "justify-content" || propKebab == "align-content" { return pipeNth(if propKebab == "justify-content" { st.justifyContent } else { st.alignContent }, "flex-start|flex-end|center|space-between|space-around|space-evenly|stretch|normal", "normal") }
+    if propKebab == "justify-content" || propKebab == "align-content" { return pipeNth(if propKebab == "justify-content" { st.justifyContent } else { st.alignContent }, "flex-start|flex-end|center|space-between|space-around|space-evenly|stretch|normal|start|end", "normal") }
     if propKebab == "align-items" || propKebab == "justify-items" { return pipeNth(if propKebab == "align-items" { st.alignItems } else { st.justifyItems }, "stretch|flex-start|flex-end|center|baseline", "normal") }
     if propKebab == "align-self" || propKebab == "justify-self" { return pipeNth(if propKebab == "align-self" { st.alignSelf } else { st.justifySelf }, "auto|stretch|flex-start|flex-end|center|baseline", "auto") }
-    if propKebab == "grid-auto-flow" { return if st.gridAutoFlow == cascade.GRID_FLOW_COL { "column" } else { "row" } }
+    if propKebab == "grid-auto-flow" { return pipeNth(st.gridAutoFlow, "row|column|row dense|column dense", "row") }
+    if propKebab == "grid-template-columns" || propKebab == "grid-template-rows" {
+        if st.display == cascade.DISP_GRID || st.display == cascade.DISP_INLINE_GRID {
+            match env.gridResolved.get(&nodeId) {
+                Some(gr) {
+                    let arr = if propKebab == "grid-template-columns" { &gr.cols } else { &gr.rows }
+                    if len(arr) == 0 { return "none" }
+                    var sb = ""
+                    for gi in 0..len(arr) {
+                        if gi > 0 { sb = sb + " " }
+                        sb = sb + formatCssPx(arr[gi])
+                    }
+                    return sb
+                }
+                None {}
+            }
+        }
+        return "none"
+    }
+    if propKebab == "flex" {
+        return formatFixedTrim(st.flexGrow, 4) + " " + formatFixedTrim(st.flexShrink, 4) + " " + formatLenValCss(st.flexBasis)
+    }
+    if propKebab == "order" { return intToStr(int(st.order)) }
     if propKebab == "grid-column-start" { return if st.gridColStart != i32(0) { intToStr(int(st.gridColStart)) } else { "auto" } }
     if propKebab == "grid-column-end" { return if st.gridColEnd != i32(0) { intToStr(int(st.gridColEnd)) } else if st.gridColSpan > i32(1) { "span " + intToStr(int(st.gridColSpan)) } else { "auto" } }
     if propKebab == "grid-row-start" { return if st.gridRowStart != i32(0) { intToStr(int(st.gridRowStart)) } else { "auto" } }
@@ -4026,6 +4679,23 @@ fn compStyleFromStruct(env: &WebEnv, nodeId: u32, st: cascade.ComputedStyle, pro
     if propKebab == "font-weight" { return intToStr(int(st.fontWeight)) }
     if propKebab == "margin" { return formatFourEdges(st.marginT, st.marginR, st.marginB, st.marginL) }
     if propKebab == "padding" { return formatFourEdges(st.paddingT, st.paddingR, st.paddingB, st.paddingL) }
+    if propKebab == "width" || propKebab == "height" {
+        if st.display != cascade.DISP_NONE && st.display != cascade.DISP_INLINE {
+            match &env.layoutTree {
+                Some(tree) {
+                    let bid = env.arena.nodes[int(nodeId)].layoutBoxId
+                    if bid != layout.BOX_NONE && int(bid) < len(tree.boxes) {
+                        let bx = tree.boxes[int(bid)]
+                        if propKebab == "width" {
+                            return formatCssPx(if st.boxSizing == cascade.BOX_BORDER { bx.w } else { bx.contentW })
+                        }
+                        return formatCssPx(if st.boxSizing == cascade.BOX_BORDER { bx.h } else { bx.contentH })
+                    }
+                }
+                None {}
+            }
+        }
+    }
     let li = pipeIndexOf("margin-top|margin-right|margin-bottom|margin-left|padding-top|padding-right|padding-bottom|padding-left|width|height|min-width|max-width|min-height|max-height|top|right|bottom|left|flex-basis|grid-auto-columns|grid-auto-rows", propKebab)
     if li >= 0 {
         let lenVals: []cascade.LenVal = [st.marginT, st.marginR, st.marginB, st.marginL, st.paddingT, st.paddingR, st.paddingB, st.paddingL, st.width, st.height, st.minWidth, st.maxWidth, st.minHeight, st.maxHeight, st.top, st.right, st.bottom, st.left, st.flexBasis, st.gridAutoCol, st.gridAutoRow]
@@ -4073,6 +4743,13 @@ fn stylePropSet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &str,
     var pairs = parseInlineStyleMap(&raw)
     let k = if strings.startsWith(pname, "--") { pname.clone() } else { camelToKebab(pname) }
     let rawV = vm.valToStr(val)
+    if k == "flex" {
+        if !tryExpandFlexShorthand(mut &pairs, &rawV) { return true }
+        let nextRaw = formatInlineStyleMap(&pairs)
+        env.arena.setAttrStr(nodeId, "style", &nextRaw)
+        env.stylesDirty = true
+        return true
+    }
     let canon = match canonicalizeInlineStyleVal(&k, &rawV) {
         Some(cv) { cv }
         None { return true }
@@ -4094,11 +4771,19 @@ fn styleMethodCall(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mname: &s
     let raw = match env.arena.getAttrByName(nodeId, "style") { Some(v) { v } None { "" } }
     var pairs = parseInlineStyleMap(&raw)
     if mname == "getPropertyValue" {
+        if k == "flex" { return vm.heap.newStr(&serializeFlexShorthand(&pairs)) }
         for i in 0..len(pairs) { if pairs[i].name == k { return vm.heap.newStr(&pairs[i].value) } }
         return vm.heap.newStr("")
     }
     if mname == "setProperty" {
         let rawV = vm.valToStr(argAt(args, 1))
+        if k == "flex" {
+            if !tryExpandFlexShorthand(mut &pairs, &rawV) { return js_value.JS_UNDEF }
+            let out = formatInlineStyleMap(&pairs)
+            env.arena.setAttrStr(nodeId, "style", &out)
+            env.stylesDirty = true
+            return js_value.JS_UNDEF
+        }
         let canon = match canonicalizeInlineStyleVal(&k, &rawV) {
             Some(cv) { cv }
             None { return js_value.JS_UNDEF }
@@ -4112,6 +4797,14 @@ fn styleMethodCall(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mname: &s
         return js_value.JS_UNDEF
     }
     if mname == "removeProperty" {
+        if k == "flex" {
+            let oldV = serializeFlexShorthand(&pairs)
+            setInlinePair(mut &pairs, "flex-grow", ""); setInlinePair(mut &pairs, "flex-shrink", ""); setInlinePair(mut &pairs, "flex-basis", "")
+            let out = formatInlineStyleMap(&pairs)
+            env.arena.setAttrStr(nodeId, "style", &out)
+            env.stylesDirty = true
+            return vm.heap.newStr(&oldV)
+        }
         var oldV = ""
         for i in 0..len(pairs) { if pairs[i].name == k { oldV = pairs[i].value.clone(); pairs[i].value = ""; break } }
         let out = formatInlineStyleMap(&pairs)
@@ -4122,67 +4815,130 @@ fn styleMethodCall(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mname: &s
     return js_value.JS_UNDEF
 }
 
-fn classListMethodCall(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mname: &str, args: &[js_value.JsVal]): js_value.JsVal {
-    let raw = match env.arena.getAttrByName(nodeId, "class") { Some(v) { v } None { "" } }
+fn validateDomToken(vm: mut &js_vm.JsVm, tok: &str): Result[bool, js_value.JsVal] {
+    if len(tok) == 0 {
+        return Err(makeDomException(vm, "SyntaxError", "The token provided must not be empty.", 12))
+    }
+    for i in 0..len(tok) {
+        if isWsByte(strByte(tok, i)) {
+            return Err(makeDomException(vm, "InvalidCharacterError", "The token provided contains HTML space characters.", 5))
+        }
+    }
+    return Ok(true)
+}
+
+fn commitClassAttr(env: mut &WebEnv, nodeId: u32, next: &str) {
+    let oldSl = match env.arena.getAttr(nodeId, dom.ATTR_CLASS) { Some(sl) { sl } None { dom.emptySlice() } }
+    env.arena.setAttrStr(nodeId, "class", next)
+    env.arena.propagateBloom(nodeId)
+    recordAttrMut(env, nodeId, dom.ATTR_CLASS, oldSl)
+    env.stylesDirty = true
+}
+
+fn classListMethodCall(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mname: &str, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
+    let rawOpt = env.arena.getAttrByName(nodeId, "class")
+    let hadAttr = rawOpt.isSome()
+    let raw = match rawOpt { Some(v) { v } None { "" } }
+    if mname == "toString" { return Ok(vm.heap.newStr(&raw)) }
     var toks = splitClassTokens(&raw)
+    if mname == "item" {
+        let nf = vm.toNumber(argAt(args, 0))
+        if nf.isNaN() || nf.isInf() { return Ok(if len(toks) > 0 { vm.heap.newStr(&toks[0]) } else { js_value.JS_NULL }) }
+        if nf < 0.0f || nf >= float(len(toks)) { return Ok(js_value.JS_NULL) }
+        let idx = int(nf.trunc())
+        if idx < 0 || idx >= len(toks) { return Ok(js_value.JS_NULL) }
+        return Ok(vm.heap.newStr(&toks[idx]))
+    }
     if mname == "contains" {
         let c = vm.valToStr(argAt(args, 0))
-        for i in 0..len(toks) { if toks[i] == c { return js_value.JS_TRUE } }
-        return js_value.JS_FALSE
+        for i in 0..len(toks) { if toks[i] == c { return Ok(js_value.JS_TRUE) } }
+        return Ok(js_value.JS_FALSE)
     }
     if mname == "add" {
+        var toAdd: []str = []
         for ai in 0..len(args) {
-            let c = strings.trim(&vm.valToStr(args[ai]))
-            if len(c) == 0 { continue }
-            var exists = false
-            for i in 0..len(toks) { if toks[i] == c { exists = true; break } }
-            if !exists { append(mut &toks, c) }
+            let c = vm.valToStr(args[ai])
+            let _v = try validateDomToken(vm, &c)
+            append(mut &toAdd, c)
         }
-        let next = joinWithSpace(&toks)
-        env.arena.setAttrStr(nodeId, "class", &next)
-        env.arena.propagateBloom(nodeId)
-        env.stylesDirty = true
-        return js_value.JS_UNDEF
+        for ai in 0..len(toAdd) {
+            let c = &toAdd[ai]
+            var exists = false
+            for i in 0..len(toks) { if &toks[i] == c { exists = true; break } }
+            if !exists { append(mut &toks, c.clone()) }
+        }
+        if hadAttr || len(toks) > 0 {
+            let next = joinWithSpace(&toks)
+            commitClassAttr(env, nodeId, &next)
+        }
+        return Ok(js_value.JS_UNDEF)
     }
     if mname == "remove" {
+        var toRem: []str = []
+        for ai in 0..len(args) {
+            let c = vm.valToStr(args[ai])
+            let _v = try validateDomToken(vm, &c)
+            append(mut &toRem, c)
+        }
         var kept: []str = []
         for i in 0..len(toks) {
             var drop = false
-            for ai in 0..len(args) {
-                if toks[i] == vm.valToStr(args[ai]) { drop = true; break }
-            }
+            for ai in 0..len(toRem) { if toks[i] == toRem[ai] { drop = true; break } }
             if !drop { append(mut &kept, toks[i].clone()) }
         }
-        let next = joinWithSpace(&kept)
-        env.arena.setAttrStr(nodeId, "class", &next)
-        env.arena.propagateBloom(nodeId)
-        env.stylesDirty = true
-        return js_value.JS_UNDEF
+        if hadAttr || len(kept) > 0 {
+            let next = joinWithSpace(&kept)
+            commitClassAttr(env, nodeId, &next)
+        }
+        return Ok(js_value.JS_UNDEF)
     }
     if mname == "toggle" {
-        let c = strings.trim(&vm.valToStr(argAt(args, 0)))
-        if len(c) == 0 { return js_value.JS_FALSE }
+        let c = vm.valToStr(argAt(args, 0))
+        let _v = try validateDomToken(vm, &c)
         var foundIdx = -1
         for i in 0..len(toks) { if toks[i] == c { foundIdx = i; break } }
         let hasForce = len(args) >= 2 && args[1] != js_value.JS_UNDEF
         let wantAdd = if hasForce { js_value.isTruthy(args[1], &vm.heap) } else { foundIdx < 0 }
-        if wantAdd && foundIdx < 0 {
-            append(mut &toks, c)
-            let next = joinWithSpace(&toks)
-            env.arena.setAttrStr(nodeId, "class", &next)
-            env.arena.propagateBloom(nodeId)
-            env.stylesDirty = true
-        } else if !wantAdd && foundIdx >= 0 {
+        if wantAdd {
+            if foundIdx < 0 {
+                append(mut &toks, c)
+                let next = joinWithSpace(&toks)
+                commitClassAttr(env, nodeId, &next)
+            }
+            return Ok(js_value.JS_TRUE)
+        }
+        if foundIdx >= 0 {
             var kept: []str = []
             for i in 0..len(toks) { if i != foundIdx { append(mut &kept, toks[i].clone()) } }
             let next = joinWithSpace(&kept)
-            env.arena.setAttrStr(nodeId, "class", &next)
-            env.arena.propagateBloom(nodeId)
-            env.stylesDirty = true
+            commitClassAttr(env, nodeId, &next)
         }
-        return js_value.valBool(wantAdd)
+        return Ok(js_value.JS_FALSE)
     }
-    return js_value.JS_UNDEF
+    if mname == "replace" {
+        let oldT = vm.valToStr(argAt(args, 0))
+        let newT = vm.valToStr(argAt(args, 1))
+        let _v1 = try validateDomToken(vm, &oldT)
+        let _v2 = try validateDomToken(vm, &newT)
+        var foundIdx = -1
+        for i in 0..len(toks) { if toks[i] == oldT { foundIdx = i; break } }
+        if foundIdx < 0 { return Ok(js_value.JS_FALSE) }
+        var outT: []str = []
+        var placedNew = false
+        for i in 0..len(toks) {
+            let cur = if i == foundIdx { &newT } else { &toks[i] }
+            if cur == &newT {
+                if !placedNew { append(mut &outT, newT.clone()); placedNew = true }
+            } else {
+                append(mut &outT, cur.clone())
+            }
+        }
+        let next = joinWithSpace(&outT)
+        commitClassAttr(env, nodeId, &next)
+        return Ok(js_value.JS_TRUE)
+    }
+    if mname == "supports" { return Err(vm.makeError("TypeError", "DOMTokenList has no supported tokens.")) }
+    return Ok(js_value.JS_UNDEF)
 }
 
 // ---------------------------------------------------------------- Canvas 2D -> Native OP_PATCH_CANVAS
@@ -6407,10 +7163,15 @@ fn domPropGetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &s
                 }
             }
             if tag == HOST_CLASSLIST {
-                if pname == "add" || pname == "remove" || pname == "toggle" || pname == "contains" || pname == "item" { return Ok(js_value.JS_HOLE) }
+                if pname == "add" || pname == "remove" || pname == "toggle" || pname == "contains" || pname == "item" || pname == "replace" || pname == "toString" || pname == "supports" { return Ok(js_value.JS_HOLE) }
                 let raw = match env.arena.getAttrByName(u32(id), "class") { Some(v) { v } None { "" } }
                 if pname == "value" { return Ok(vm.heap.newStr(&raw)) }
-                if pname == "length" { return Ok(js_value.valInt(i32(len(splitClassTokens(&raw))))) }
+                let toks = splitClassTokens(&raw)
+                if pname == "length" { return Ok(js_value.valInt(i32(len(toks)))) }
+                match strings.parseInt(pname) {
+                    Ok(idx) { if idx >= 0 && idx < len(toks) { return Ok(vm.heap.newStr(&toks[idx])) } }
+                    Err(_) {}
+                }
                 return Ok(js_value.JS_UNDEF)
             }
             if tag == HOST_CANVAS2D { return Ok(canvasPropGet(vm, env, id, pname)) }
@@ -6589,7 +7350,7 @@ fn domPropGetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &s
                 if pname == "AT_TARGET" { return Ok(js_value.valInt(i32(2))) }
                 if pname == "BUBBLING_PHASE" { return Ok(js_value.valInt(i32(3))) }
                 if pname == "preventDefault" || pname == "stopPropagation" || pname == "stopImmediatePropagation" ||
-                   pname == "composedPath" || pname == "initEvent" || pname == "initCustomEvent" { return Ok(js_value.JS_HOLE) }
+                   pname == "composedPath" || pname == "initEvent" || pname == "initCustomEvent" || pname == "initUIEvent" || pname == "initMouseEvent" { return Ok(js_value.JS_HOLE) }
                 return Ok(js_value.JS_UNDEF)
             }
             if tag == HOST_WASM_NS {
@@ -6838,9 +7599,10 @@ fn domPropGetHook(vm: mut &js_vm.JsVm, auxIdx: u32, pname: &str): Result[js_valu
         putActiveEnv(envB0)
     }
     if needBootstrap && docP != js_value.NO_IDX && tblP != js_value.NO_IDX && !vmQuotaHit(vm) {
-        if installTraversalAndRange(vm, docP, tblP) {
+        let rmFn = installTraversalAndRange(vm, docP, tblP)
+        if js_value.isObj(rmFn) {
             var envB1 = takeActiveEnv()
-            if len(envB1) > 0 { envB1[0].traversalInstalled = true }
+            if len(envB1) > 0 { envB1[0].traversalInstalled = true; envB1[0].onDomRemoveFn = rmFn }
             putActiveEnv(envB1)
         }
     }
@@ -6858,12 +7620,18 @@ fn domPropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &s
                 let attrName = "data-" + camelToKebab(pname)
                 let s = vm.valToStr(val)
                 env.arena.setAttrStr(u32(id), &attrName, &s)
+                env.stylesDirty = true
                 return Ok(true)
             }
             if tag == HOST_CLASSLIST && pname == "value" {
-                let s = vm.valToStr(val)
-                env.arena.setAttrStr(u32(id), "class", &s)
-                env.arena.propagateBloom(u32(id))
+                let nid = u32(id)
+                if isValidNode(env, nid) {
+                    let s = vm.valToStr(val)
+                    let oldOpt = env.arena.getAttr(nid, dom.ATTR_CLASS)
+                    let oldStr = match oldOpt { Some(v) { env.arena.sliceToStr(v) } None { "" } }
+                    commitClassAttr(env, nid, &s)
+                    enqueueCeAttr(env, nid, "class", &oldStr, &s, oldOpt.isSome(), true)
+                }
                 return Ok(true)
             }
             if tag == HOST_CANVAS2D { return Ok(canvasPropSet(vm, env, id, pname, val)) }
@@ -6944,7 +7712,9 @@ fn domPropSetHook(vm: mut &js_vm.JsVm, auxIdx: u32, pname: &str, val: js_value.J
     if (auxIdx & HOST_MASK) == HOST_DOM_NODE { return domNodePropSet(vm, auxIdx, pname, val) }
     var envBox = takeActiveEnv()
     let res = if len(envBox) > 0 { domPropSetInner(vm, mut &envBox[0], auxIdx, pname, val) } else { Ok(false) }
+    let hasCe = len(envBox) > 0 && len(envBox[0].ceReactions) > 0
     putActiveEnv(envBox)
+    if hasCe { let emptyU: []u32 = []; upgradeNodesList(vm, &emptyU) }
     return res
 }
 
@@ -7414,7 +8184,7 @@ fn domMethodHook(vm: mut &js_vm.JsVm, auxIdx: u32, mname: &str, args: &[js_value
 fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, mname: &str, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
             if tag == HOST_STYLE { return Ok(styleMethodCall(vm, env, u32(id), mname, args)) }
             if tag == HOST_COMP_STYLE { return Ok(compStyleMethodCall(vm, env, u32(id), mname, args)) }
-            if tag == HOST_CLASSLIST { return Ok(classListMethodCall(vm, env, u32(id), mname, args)) }
+            if tag == HOST_CLASSLIST { return classListMethodCall(vm, env, u32(id), mname, args) }
             if tag == HOST_CANVAS2D { return Ok(canvasMethodCall(vm, env, id, mname, args)) }
             if tag == HOST_STORAGE { return Ok(storageMethodCall(vm, env, id != 0, mname, args)) }
             if tag == HOST_LOCATION {
@@ -8822,12 +9592,14 @@ fn hostNativeDispatchExtra(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                     append(mut &nextEls, js_value.valObj(rObj))
                     for k in idx..curLen { append(mut &nextEls, vm.heap.objects[roi].elements[k]) }
                     vm.heap.objects[roi].elements = nextEls
+                    syncOwnerStyleFromCssRules(vm, env, thisVal, roi)
                     env.stylesDirty = true
                     return Ok(js_value.valInt(i32(idx)))
                 }
                 var nextEls: []js_value.JsVal = withCapacity(curLen - 1)
                 for k in 0..curLen { if k != idx { append(mut &nextEls, vm.heap.objects[roi].elements[k]) } }
                 vm.heap.objects[roi].elements = nextEls
+                syncOwnerStyleFromCssRules(vm, env, thisVal, roi)
                 env.stylesDirty = true
                 return Ok(js_value.JS_UNDEF)
             }
@@ -8853,17 +9625,37 @@ fn hostNativeDispatchExtra(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                 return Ok(js_value.valDomNode(d))
             }
             if hostId == HF_IMPL_CREATE_DOC {
-                let d = env.arena.allocDocument()
-                if len(args) >= 3 && js_value.isDomNode(args[2]) {
-                    env.arena.appendChild(d, js_value.asIdx(args[2]))
-                }
-                if len(args) >= 2 && !js_value.isNullish(args[1]) {
-                    let qn = vm.valToStr(args[1])
-                    if len(qn) > 0 {
-                        let tag = env.arena.internTag(&qn)
-                        let el = env.arena.allocElement(tag, u16(0))
-                        env.arena.appendChild(d, el)
+                let nsStr = if len(args) >= 1 && !js_value.isNullish(args[0]) { vm.valToStr(args[0]) } else { "" }
+                let qn = if len(args) >= 2 && !js_value.isNullish(args[1]) { vm.valToStr(args[1]) } else { "" }
+                var dtId = dom.NONE_NODE
+                if len(args) >= 3 && !js_value.isNullish(args[2]) {
+                    if !js_value.isDomNode(args[2]) || env.arena.nodes[int(js_value.asIdx(args[2]))].tagOrKind != dom.KIND_DOCTYPE {
+                        return Err(vm.makeError("TypeError", "Failed to execute 'createDocument': parameter 3 is not of type 'DocumentType'."))
                     }
+                    dtId = js_value.asIdx(args[2])
+                }
+                if len(&qn) > 0 { let _ok = try validateNsQname(vm, &nsStr, &qn, true) }
+                let d = env.arena.allocDocument()
+                let ct = if nsStr == "http://www.w3.org/1999/xhtml" { "application/xhtml+xml" }
+                         else if nsStr == "http://www.w3.org/2000/svg" { "image/svg+xml" }
+                         else { "application/xml" }
+                env.xmlDocs.put(d, ct)
+                if dtId != dom.NONE_NODE {
+                    let oldP = env.arena.nodes[int(dtId)].parent
+                    if oldP != dom.NONE_NODE { let _rm = env.arena.removeChild(oldP, dtId) }
+                    env.arena.appendChild(d, dtId)
+                }
+                if len(&qn) > 0 {
+                    let col = strings.indexOfByte(&qn, byte(':'), 0)
+                    let pfx = if col > 0 { qn[0..col].clone() } else { "" }
+                    let lnm = if col > 0 { qn[(col + 1)..len(&qn)].clone() } else { qn.clone() }
+                    let extra = if nsStr == "http://www.w3.org/2000/svg" { dom.FLAG_SVG_NS }
+                                else if nsStr == "http://www.w3.org/1998/Math/MathML" { dom.FLAG_MATHML_NS }
+                                else { u16(0) }
+                    let tag = if nsStr == "http://www.w3.org/1999/xhtml" { env.arena.internTag(&lnm) } else { env.arena.internTagExact(&lnm) }
+                    let el = env.arena.allocElement(tag, extra)
+                    env.nsOverrides.put(el, nsStr.clone() + "\x01" + pfx + "\x01" + lnm)
+                    env.arena.appendChild(d, el)
                 }
                 return Ok(js_value.valDomNode(d))
             }
@@ -9336,13 +10128,14 @@ fn invokeEventMethod(vm: mut &js_vm.JsVm, env: mut &WebEnv, eid: int, mname: &st
         env.jsEvents[eid].immediateStopped = true
     } else if mname == "composedPath" {
         return buildEventComposedPath(vm, env, eid)
-    } else if mname == "initEvent" || mname == "initCustomEvent" {
+    } else if mname == "initEvent" || mname == "initCustomEvent" || mname == "initUIEvent" || mname == "initMouseEvent" {
         let et = vm.valToStr(argAt(args, 0))
         env.jsEvents[eid].evType = et.clone()
         env.jsEvents[eid].eventTypeId = env.events.internEventType(&et)
         env.jsEvents[eid].bubbles = js_value.isTruthy(argAt(args, 1), &vm.heap)
         env.jsEvents[eid].cancelable = js_value.isTruthy(argAt(args, 2), &vm.heap)
         if mname == "initCustomEvent" && len(args) >= 4 { env.jsEvents[eid].detail = args[3] }
+        else if (mname == "initUIEvent" || mname == "initMouseEvent") && len(args) >= 5 { env.jsEvents[eid].detail = args[4] }
         env.jsEvents[eid].defaultPrevented = false
         env.jsEvents[eid].propagationStopped = false
         env.jsEvents[eid].immediateStopped = false
@@ -9595,7 +10388,7 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
         arena: arena, events: events.newEventRegistry(), broker: brokers,
         docId: pr.docId, htmlId: pr.htmlId, headId: pr.headId, bodyId: pr.bodyId, titleNodeId: pr.titleNodeId,
         readyState: "complete", currentUrl: pageUrl.clone(), origin: orig,
-        layoutTree: None, computedStyles: None, lastStyledDoc: pr.docId, externalSheets: [], stylesDirty: true, focusedNodeId: dom.NONE_NODE,
+        layoutTree: None, gridResolved: newFastMap[u32, layout.GridTrackResolved](), computedStyles: None, lastStyledDoc: pr.docId, lastLayoutDoc: dom.NONE_NODE, externalSheets: [], stylesDirty: true, layoutDirty: true, focusedNodeId: dom.NONE_NODE,
         namedWindowProps: [], eventTargets: [],
         whenDefinedPending: [],
         lastCapturedResolve: js_value.JS_UNDEF,
@@ -9618,9 +10411,12 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
         docProtoIdx: domProtos.docProtoIdx,
         tableMethodsObjIdx: vm.heap.newPlainObj(vm.objectProtoIdx),
         iframeDocs: newFastMap[u32, int](),
+        xmlDocs: newFastMap[u32, str](),
         iframeWindows: newFastMap[u32, int](),
         nsOverrides: newFastMap[u32, str](),
         traversalInstalled: false,
+        onDomRemoveFn: js_value.JS_UNDEF,
+        pendingDomRemovals: [],
         upgradedNodes: newFastMap[u32, bool](), ceReactions: [], ceReactionDepth: 0, fragNodes: newFastMap[u32, bool](),
         formValues: newFastMap[u32, str](), formChecked: newFastMap[u32, bool](),
         canvasContexts: [], canvasNodeToCtx: newFastMap[u32, int](),
@@ -9674,7 +10470,18 @@ pub fn (rt: &WebRuntime) events(): &events.EventRegistry { return &rt.env[0].eve
 pub fn (rt: mut &WebRuntime) eventsMut(): mut &events.EventRegistry { return mut &rt.env[0].events }
 pub fn (rt: &WebRuntime) broker(): &net_broker.NetBroker { return &rt.env[0].broker[0] }
 pub fn (rt: mut &WebRuntime) brokerMut(): mut &net_broker.NetBroker { return mut &rt.env[0].broker[0] }
-pub fn (rt: mut &WebRuntime) setLayoutTree(tree: layout.LayoutTree) { rt.env[0].layoutTree = Some(tree) }
+pub fn (rt: mut &WebRuntime) setLayoutTree(tree: layout.LayoutTree) {
+    rt.env[0].layoutTree = Some(tree)
+    rt.env[0].lastLayoutDoc = rt.env[0].docId
+    rt.env[0].layoutDirty = false
+}
+pub fn (rt: mut &WebRuntime) setLayoutResult(res: layout.LayoutResult) {
+    var r = res
+    rt.env[0].gridResolved = replace(mut &r.gridResolved, newFastMap[u32, layout.GridTrackResolved]())
+    rt.env[0].layoutTree = Some(r.tree)
+    rt.env[0].lastLayoutDoc = rt.env[0].docId
+    rt.env[0].layoutDirty = false
+}
 pub fn (rt: mut &WebRuntime) setStyleTable(tbl: cascade.StyleTable) {
     rt.env[0].computedStyles = Some(tbl)
     rt.env[0].lastStyledDoc = rt.env[0].docId
@@ -9747,10 +10554,11 @@ pub fn (rt: mut &WebRuntime) loadHtml(htmlBytes: &[byte], pageUrl: &str): html5.
     e.historyIdx = 0
     e.canvasContexts = []; e.canvasNodeToCtx.clear()
     e.upgradedNodes.clear(); e.formValues.clear(); e.formChecked.clear()
-    e.iframeDocs.clear(); e.iframeWindows.clear(); e.nsOverrides.clear()
+    e.iframeDocs.clear(); e.iframeWindows.clear(); e.nsOverrides.clear(); e.xmlDocs.clear()
+    e.traversalInstalled = false; e.onDomRemoveFn = js_value.JS_UNDEF; e.pendingDomRemovals = []
     e.fragNodes.clear(); e.domExpandos = []
     e.ceReactions = []; e.ceReactionDepth = 0
-    e.lastStyledDoc = pr.docId
+    e.lastStyledDoc = pr.docId; e.lastLayoutDoc = dom.NONE_NODE
     e.wasmModules = []; e.wasmInstances = []; e.wasmExportFns = []
     e.mediaSources = []; e.sourceBuffers = []
     e.blobUrls.clear(); e.blobObjUrls.clear(); e.videoStates = []
@@ -9761,6 +10569,8 @@ pub fn (rt: mut &WebRuntime) loadHtml(htmlBytes: &[byte], pageUrl: &str): html5.
     e.computedStyles = None
     e.stylesDirty = true
     e.layoutTree = None
+    e.gridResolved = newFastMap[u32, layout.GridTrackResolved]()
+    e.layoutDirty = true
     e.externalSheets = []
     e.jsEvents = []
     e.eventTargets = []
@@ -10286,6 +11096,7 @@ fn (rt: mut &WebRuntime) collectLiveDomRoots(): []u32 {
     if e.tableMethodsObjIdx != js_value.NO_IDX { append(mut &domSlots, e.tableMethodsObjIdx) }
     for i in 0..e.iframeWindows.size() { append(mut &domSlots, u32(e.iframeWindows.valAt(i))) }
     append(mut &rt.vm.timerCallbacks, e.domImplObj)
+    append(mut &rt.vm.timerCallbacks, e.onDomRemoveFn)
     for i in 0..len(e.jsEvents) {
         append(mut &rt.vm.timerCallbacks, e.jsEvents[i].detail)
         append(mut &rt.vm.timerCallbacks, e.jsEvents[i].data)
@@ -10412,9 +11223,11 @@ pub fn (rt: mut &WebRuntime) trimForBackground(): js_gc.GcStats {
     e.pendingUpgradeNodes = []
     e.namedWindowProps = []
     e.layoutTree = None
+    e.gridResolved = newFastMap[u32, layout.GridTrackResolved]()
     e.computedStyles = None
     e.lastStyledDoc = dom.NONE_NODE
     e.stylesDirty = true
+    e.layoutDirty = true
     if e.hostTaskHead >= len(e.hostTasks) { e.hostTasks = []; e.hostTaskHead = 0 }
     var anyActiveEv = false
     for i in 0..len(e.jsEvents) { if e.jsEvents[i].phase != events.PHASE_NONE { anyActiveEv = true; break } }
