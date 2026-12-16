@@ -47,10 +47,10 @@ type Token = value record { kind: byte; start: int; length: int; line: u32; hadN
 type LexMark = value record { pos: int; line: u32; tok: Token }
 type RegexSpan = value record { patStart: int; patLen: int; flagsStart: int; flagsLen: int }
 type PreScanResult = value record { endPos: int; endLine: u32; ok: bool; mayCapture: bool; hasSpread: bool; commaCount: int }
-type LocalVar = value record { name: str; reg: byte; depth: int; isConst: bool; isCaptured: bool; isSpilled: bool }
+type LocalVar = value record { name: str; reg: byte; depth: int; isConst: bool; isCaptured: bool; isSpilled: bool; isLex: bool; isTdz: bool }
 type TryFinallyCtx = value record { finPos: int; finLine: u32 }
-type DestructParam = value record { pos: int; line: u32; reg: byte; hasDefault: bool; defPos: int; defLine: u32 }
-type LVal = value record { kind: byte; reg: byte; objReg: byte; keyReg: byte; idx: u16 }
+type DestructParam = value record { pos: int; line: u32; reg: byte; hasDefault: bool; defPos: int; defLine: u32; name: str }
+type LVal = value record { kind: byte; reg: byte; objReg: byte; keyReg: byte; idx: u16; isConst: bool; isTdz: bool; isEvalOrArgs: bool; idStart: int; idLen: int; idEsc: bool }
 
 type LoopCtx = record {
     isSwitch: bool; label: str; scopeDepth: int; tryDepth: int
@@ -64,6 +64,8 @@ type FnCompiler = record {
     icSlots: []js_value.IcSlot; upvalDescs: []u32; lineTable: []u32
     locals: []LocalVar; scopeDepth: int; scopeBaseRegs: []int; nextReg: int; maxReg: int; spillReg: byte
     tryDepth: int; loops: []LoopCtx; finStack: []TryFinallyCtx; pendingLabel: str
+    allowSuperCall: bool; allowSuperProp: bool; disallowArgs: bool; inStaticBlock: bool; inFormalParams: bool; hasNonSimpleParams: bool
+    paramNames: []str
 }
 
 type Parser = record {
@@ -71,10 +73,12 @@ type Parser = record {
     mutSrcBase: int; hasMutSrc: bool
     pos: int; line: u32; tok: Token
     fns: []FnCompiler; curFn: int; err: str; hasErr: bool
-    nextClassId: int; classIdStack: []int
+    nextClassId: int; classIdStack: []int; privScopes: []FastMap[str, bool]
+    pendingFnName: u32; lastWasAnonFn: bool
 }
 
-fn lvNone(): LVal { return LVal{kind: LV_NONE, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: u16(0)} }
+fn lvNone(): LVal { return LVal{kind: LV_NONE, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: u16(0), isConst: false, isTdz: false, isEvalOrArgs: false, idStart: 0, idLen: 0, idEsc: false} }
+fn (p: mut &Parser) takeFnName(): u32 { let nm = p.pendingFnName; p.pendingFnName = js_value.NO_IDX; return nm }
 fn isKeywordOrIdent(k: byte): bool { return k == TK_IDENT || (k >= TK_VAR && k <= TK_DEBUGGER) }
 fn isAssignOp(k: byte): bool { return k >= TK_ASSIGN && k <= TK_NULLISH_EQ }
 fn isDigit(b: byte): bool { return b >= byte(48) && b <= byte(57) }
@@ -998,22 +1002,74 @@ fn (p: mut &Parser) skipUntilBalanced(src: &[byte], stopA: byte, stopB: byte) {
 
 // ---------------------------------------------------------------- FnCompiler, Regs, Emitters & Scopes
 
+fn isStrictReservedWord(nm: &str): bool {
+    return nm == "implements" || nm == "interface" || nm == "let" || nm == "package" ||
+           nm == "private" || nm == "protected" || nm == "public" || nm == "static" || nm == "yield"
+}
+
+fn (p: mut &Parser) checkIdentReserved(nm: &str, isStrict: bool) {
+    let fl = p.fns[p.curFn].flags
+    if isStrict && isStrictReservedWord(nm) { p.fail("Unexpected strict mode reserved word '" + nm.clone() + "'"); return }
+    if (fl & js_value.FUNC_FLAG_GEN) != u16(0) && nm == "yield" { p.fail("Unexpected 'yield' identifier in generator"); return }
+    if ((fl & js_value.FUNC_FLAG_ASYNC) != u16(0) || p.fns[p.curFn].inStaticBlock) && nm == "await" { p.fail("Unexpected 'await' identifier") }
+}
+
+fn (p: mut &Parser) checkBindingIdent(src: &[byte], t: Token, isLex: bool, forceStrict: bool) {
+    if t.kind != TK_IDENT && t.kind != TK_LET { p.fail("Unexpected keyword as binding identifier"); return }
+    let nm = tokStr(src, t)
+    let isStrict = forceStrict || (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0)
+    if isLex && nm == "let" { p.fail("'let' is disallowed as a lexically bound name"); return }
+    if isStrict && (nm == "eval" || nm == "arguments") { p.fail("Unexpected strict mode reserved word '" + nm + "'"); return }
+    p.checkIdentReserved(&nm, isStrict)
+}
+
+fn (p: mut &Parser) checkRefIdent(src: &[byte], t: Token) {
+    let nm = tokStr(src, t)
+    p.checkIdentReserved(&nm, (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0))
+    if p.fns[p.curFn].disallowArgs && nm == "arguments" { p.fail("'arguments' is not allowed in class field initializer or static block") }
+}
+
+fn (p: mut &Parser) checkAssignIdent(src: &[byte], t: Token) {
+    p.checkRefIdent(src, t)
+    if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) && (tokEq(src, t, "eval") || tokEq(src, t, "arguments")) {
+        p.fail("Assignment to '" + tokStr(src, t) + "' in strict mode")
+    }
+}
+
 fn newFnCompiler(protoIdx: u32, namePropId: u32, flags: u16, isScript: bool): FnCompiler {
+    let isDerived = (flags & js_value.FUNC_FLAG_DERIVED) != u16(0)
+    let isMethodOrCtor = (flags & (js_value.FUNC_FLAG_METHOD | js_value.FUNC_FLAG_CLASS_CTOR)) != u16(0)
     return FnCompiler{
         protoIdx: protoIdx, namePropId: namePropId, paramCount: u16(0), fnLength: u16(0), flags: flags, isScript: isScript,
         code: withCapacity(32), hoistCode: [], consts: [], constMap: newFastMap(), strConstMap: newFastMap(),
         icSlots: [], upvalDescs: [], lineTable: withCapacity(32), locals: [], scopeDepth: 0, scopeBaseRegs: [],
-        nextReg: 1, maxReg: 1, spillReg: byte(0), tryDepth: 0, loops: [], finStack: [], pendingLabel: ""
+        nextReg: 1, maxReg: 1, spillReg: byte(0), tryDepth: 0, loops: [], finStack: [], pendingLabel: "",
+        allowSuperCall: isDerived, allowSuperProp: isMethodOrCtor, disallowArgs: false, inStaticBlock: false,
+        inFormalParams: false, hasNonSimpleParams: false, paramNames: []
     }
 }
 
 fn (p: mut &Parser) pushFn(h: mut &js_value.JsHeap, namePropId: u32, flags: u16, isScript: bool): u32 {
+    var effFlags = flags
+    var inhSuperCall = false; var inhSuperProp = false; var inhDisArgs = false
+    if p.curFn >= 0 {
+        if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) { effFlags |= js_value.FUNC_FLAG_STRICT }
+        if (effFlags & js_value.FUNC_FLAG_ARROW) != u16(0) {
+            inhSuperCall = p.fns[p.curFn].allowSuperCall
+            inhSuperProp = p.fns[p.curFn].allowSuperProp
+            inhDisArgs = p.fns[p.curFn].disallowArgs
+        }
+    }
     let protoIdx = h.addProto(js_value.FuncProto{
-        namePropId: namePropId, paramCount: u16(0), fnLength: u16(0), regCount: u16(1), flags: flags,
+        namePropId: namePropId, paramCount: u16(0), fnLength: u16(0), regCount: u16(1), flags: effFlags,
         srcBufId: p.roBufId, srcOff: u32(0), srcLen: u32(0),
         code: [], consts: [], icSlots: [], upvalDescs: [], lineTable: []
     })
-    append(mut &p.fns, newFnCompiler(protoIdx, namePropId, flags, isScript))
+    var fc = newFnCompiler(protoIdx, namePropId, effFlags, isScript)
+    if (effFlags & js_value.FUNC_FLAG_ARROW) != u16(0) {
+        fc.allowSuperCall = inhSuperCall; fc.allowSuperProp = inhSuperProp; fc.disallowArgs = inhDisArgs
+    }
+    append(mut &p.fns, fc)
     p.curFn = len(p.fns) - 1
     return protoIdx
 }
@@ -1238,32 +1294,99 @@ fn (p: mut &Parser) endScope() {
     p.fns[fi].nextReg = highest
 }
 
+fn (p: mut &Parser) checkStrictTarget(lv: LVal) {
+    if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) && lv.isEvalOrArgs {
+        p.fail("Invalid assignment or update target in strict mode")
+    }
+}
+
+fn (p: mut &Parser) checkAccessorParams(h: &js_value.JsHeap, pid: u32, mKind: byte) {
+    let pc = h.protos[int(pid)].paramCount
+    let hasR = (h.protos[int(pid)].flags & js_value.FUNC_FLAG_REST) != u16(0)
+    if mKind == byte(2) && (pc != u16(0) || hasR) { p.fail("Getter must not have any formal parameters") }
+    if mKind == byte(3) && (pc != u16(1) || hasR) { p.fail("Setter must have exactly one formal parameter") }
+}
+
+fn (p: mut &Parser) skipBalancedTok(src: &[byte]): bool {
+    let k = p.tok.kind
+    let oCh = if k == TK_LBRACE { byte(123) } else if k == TK_LPAREN { byte(40) } else { byte(91) }
+    let cCh = if k == TK_LBRACE { byte(125) } else if k == TK_LPAREN { byte(41) } else { byte(93) }
+    let sk = p.fastSkipBalanced(src, p.tok.start, p.tok.line, oCh, cCh, false)
+    if !sk.ok { return false }
+    p.pos = sk.endPos; p.line = sk.endLine; p.nextToken(src)
+    return true
+}
+
 fn (p: mut &Parser) ensureSpillReg(): byte {
     let fi = p.curFn
     if p.fns[fi].spillReg != byte(0) { return p.fns[fi].spillReg }
     let sr = p.allocReg()
     p.fns[fi].spillReg = sr
-    append(mut &p.fns[fi].locals, LocalVar{name: "__lexjs_spill__", reg: sr, depth: 0, isConst: false, isCaptured: false, isSpilled: false})
+    p.insertDepth0Local(LocalVar{name: "__lexjs_spill__", reg: sr, depth: 0, isConst: false, isCaptured: false, isSpilled: false, isLex: false, isTdz: false})
     p.emitHoist(js_value.packABx(js_value.OP_NEW_OBJ, sr, u16(0)))
     return sr
 }
 
-fn (p: mut &Parser) declareLocal(name: &str, isConst: bool): byte {
-    let fi = p.curFn
-    let depth = p.fns[fi].scopeDepth
+fn (p: mut &Parser) declareLocalEx(name: &str, isConst: bool, isLex: bool, useHoist: bool): byte {
+    let fi = p.curFn; let depth = p.fns[fi].scopeDepth
     var i = len(p.fns[fi].locals) - 1
     while i >= 0 && p.fns[fi].locals[i].depth == depth {
-        if p.fns[fi].locals[i].name == name { return p.fns[fi].locals[i].reg }
+        if p.fns[fi].locals[i].name == name {
+            if isLex { p.fail("Identifier '" + name.clone() + "' has already been declared") }
+            return p.fns[fi].locals[i].reg
+        }
         i -= 1
     }
     if p.fns[fi].nextReg >= 180 {
         let sr = p.ensureSpillReg()
-        append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: sr, depth: depth, isConst: isConst, isCaptured: false, isSpilled: true})
+        append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: sr, depth: depth, isConst: isConst, isCaptured: false, isSpilled: true, isLex: isLex, isTdz: false})
         return sr
     }
     let r = p.allocReg()
-    append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: depth, isConst: isConst, isCaptured: false, isSpilled: false})
+    append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: depth, isConst: isConst, isCaptured: false, isSpilled: false, isLex: isLex, isTdz: isLex})
+    if isLex {
+        if useHoist { p.emitHoist(js_value.packABC(js_value.OP_TDZ, r, byte(0), byte(0))) }
+        else { p.emit3(js_value.OP_TDZ, r, byte(0), byte(0)) }
+    }
     return r
+}
+
+fn (p: mut &Parser) declareLocal(name: &str, isConst: bool): byte { return p.declareLocalEx(name, isConst, false, false) }
+fn (p: mut &Parser) declareLexTdz(name: &str, isConst: bool, useHoist: bool): byte { return p.declareLocalEx(name, isConst, true, useHoist) }
+
+fn (p: mut &Parser) clearLocalTdz(name: &str) {
+    let fi = p.curFn; let depth = p.fns[fi].scopeDepth; let nLoops = len(p.fns[fi].loops)
+    if nLoops > 0 && p.fns[fi].loops[nLoops - 1].isSwitch && p.fns[fi].loops[nLoops - 1].scopeDepth == depth { return }
+    var i = len(p.fns[fi].locals) - 1
+    while i >= 0 && p.fns[fi].locals[i].depth == depth {
+        if p.fns[fi].locals[i].name == name { p.fns[fi].locals[i].isTdz = false; return }
+        i -= 1
+    }
+}
+
+fn (p: &Parser) findLocalAtDepth(name: &str, depth: int): int {
+    let fi = p.curFn; var i = len(p.fns[fi].locals) - 1
+    while i >= 0 && p.fns[fi].locals[i].depth >= depth {
+        if p.fns[fi].locals[i].depth == depth && p.fns[fi].locals[i].name == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn cloneLocal(e: &LocalVar): LocalVar {
+    return LocalVar{name: e.name.clone(), reg: e.reg, depth: e.depth, isConst: e.isConst, isCaptured: e.isCaptured, isSpilled: e.isSpilled, isLex: e.isLex, isTdz: e.isTdz}
+}
+
+fn (p: mut &Parser) insertDepth0Local(lv: LocalVar) {
+    let fi = p.curFn; var pos = len(p.fns[fi].locals)
+    while pos > 0 && p.fns[fi].locals[pos - 1].depth > 0 { pos -= 1 }
+    if pos == len(p.fns[fi].locals) { append(mut &p.fns[fi].locals, lv); return }
+    let old = replace(mut &p.fns[fi].locals, [])
+    var nextLocs: []LocalVar = withCapacity(len(old) + 1)
+    for i in 0..pos { append(mut &nextLocs, cloneLocal(&old[i])) }
+    append(mut &nextLocs, lv)
+    for i in pos..len(old) { append(mut &nextLocs, cloneLocal(&old[i])) }
+    p.fns[fi].locals = nextLocs
 }
 
 fn (p: mut &Parser) declareVarLocal(name: &str): byte {
@@ -1273,11 +1396,11 @@ fn (p: mut &Parser) declareVarLocal(name: &str): byte {
     }
     if p.fns[fi].nextReg >= 180 {
         let sr = p.ensureSpillReg()
-        append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: sr, depth: 0, isConst: false, isCaptured: false, isSpilled: true})
+        p.insertDepth0Local(LocalVar{name: name.clone(), reg: sr, depth: 0, isConst: false, isCaptured: false, isSpilled: true, isLex: false, isTdz: false})
         return sr
     }
     let r = p.allocReg()
-    append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: 0, isConst: false, isCaptured: false, isSpilled: false})
+    p.insertDepth0Local(LocalVar{name: name.clone(), reg: r, depth: 0, isConst: false, isCaptured: false, isSpilled: false, isLex: false, isTdz: false})
     return r
 }
 
@@ -1319,18 +1442,21 @@ fn (p: mut &Parser) resolveUpval(fi: int, name: &str): int {
             }
         }
         p.fns[parent].locals[locIdx].isCaptured = true
-        return int(p.addUpvalDesc(fi, u32(0x80000000) | u32(p.fns[parent].locals[locIdx].reg)))
+        let cFlag = if p.fns[parent].locals[locIdx].isConst { 0x20000000 } else { 0 }
+        return int(p.addUpvalDesc(fi, u32(0x80000000) | u32(p.fns[parent].locals[locIdx].reg))) | cFlag
     }
     let pUv = p.resolveUpval(parent, name)
     if pUv < 0 { return -1 }
     let isSp = (pUv & 0x40000000) != 0
-    let rawUv = pUv & 0x3FFFFFFF
+    let isC = (pUv & 0x20000000) != 0
+    let rawUv = pUv & 0x1FFFFFFF
     let idx = int(p.addUpvalDesc(fi, u32(rawUv)))
-    return if isSp { idx | 0x40000000 } else { idx }
+    return idx | (if isSp { 0x40000000 } else { 0 }) | (if isC { 0x20000000 } else { 0 })
 }
 
 fn (p: mut &Parser) resolveIdent(h: mut &js_value.JsHeap, src: &[byte], t: Token): LVal {
     let name = tokStr(src, t)
+    let isEA = name == "eval" || name == "arguments"
     let fi = p.curFn
     let locIdx = p.findLocalIn(fi, &name)
     if locIdx >= 0 {
@@ -1340,27 +1466,32 @@ fn (p: mut &Parser) resolveIdent(h: mut &js_value.JsHeap, src: &[byte], t: Token
                 p.fns[fi].flags |= js_value.FUNC_FLAG_ARGS
             }
         }
-        if p.fns[fi].locals[locIdx].isSpilled {
+        let loc = &p.fns[fi].locals[locIdx]
+        let locReg = loc.reg; let locConst = loc.isConst; let locTdz = loc.isTdz; let locSpilled = loc.isSpilled
+        if locSpilled {
             let cIdx = p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape)
-            return LVal{kind: LV_PROP, reg: byte(0), objReg: p.fns[fi].locals[locIdx].reg, keyReg: byte(0), idx: cIdx}
+            return LVal{kind: LV_PROP, reg: byte(0), objReg: locReg, keyReg: byte(0), idx: cIdx, isConst: locConst, isTdz: false, isEvalOrArgs: isEA, idStart: t.start, idLen: t.length, idEsc: t.hasEscape}
         }
-        return LVal{kind: LV_LOCAL, reg: p.fns[fi].locals[locIdx].reg, objReg: byte(0), keyReg: byte(0), idx: u16(0)}
+        return LVal{kind: LV_LOCAL, reg: locReg, objReg: byte(0), keyReg: byte(0), idx: u16(0), isConst: locConst, isTdz: locTdz, isEvalOrArgs: isEA, idStart: t.start, idLen: t.length, idEsc: t.hasEscape}
     }
     let uv = p.resolveUpval(fi, &name)
     if uv >= 0 {
+        let isC = (uv & 0x20000000) != 0
         if (uv & 0x40000000) != 0 {
             let cIdx = p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape)
-            return LVal{kind: LV_UPVAL_PROP, reg: byte(uv & 0xFF), objReg: byte(0), keyReg: byte(0), idx: cIdx}
+            return LVal{kind: LV_UPVAL_PROP, reg: byte(uv & 0xFF), objReg: byte(0), keyReg: byte(0), idx: cIdx, isConst: isC, isTdz: false, isEvalOrArgs: isEA, idStart: t.start, idLen: t.length, idEsc: t.hasEscape}
         }
-        return LVal{kind: LV_UPVAL, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: u16(uv)}
+        return LVal{kind: LV_UPVAL, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: u16(uv & 0x1FFFFFFF), isConst: isC, isTdz: false, isEvalOrArgs: isEA, idStart: t.start, idLen: t.length, idEsc: t.hasEscape}
     }
     let cIdx = p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape)
-    return LVal{kind: LV_GLOBAL, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: cIdx}
+    return LVal{kind: LV_GLOBAL, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: cIdx, isConst: false, isTdz: false, isEvalOrArgs: isEA, idStart: t.start, idLen: t.length, idEsc: t.hasEscape}
 }
 
 fn (p: mut &Parser) emitLoadLVal(lv: LVal, dst: byte) {
-    if lv.kind == LV_LOCAL { if dst != lv.reg { p.emit3(js_value.OP_MOV, dst, lv.reg, byte(0)) } }
-    else if lv.kind == LV_UPVAL { p.emitBx(js_value.OP_GET_UPVAL, dst, lv.idx) }
+    if lv.kind == LV_LOCAL {
+        if lv.isTdz { p.emit3(js_value.OP_TDZ, lv.reg, byte(1), byte(0)) }
+        if dst != lv.reg { p.emit3(js_value.OP_MOV, dst, lv.reg, byte(0)) }
+    } else if lv.kind == LV_UPVAL { p.emitBx(js_value.OP_GET_UPVAL, dst, lv.idx) }
     else if lv.kind == LV_UPVAL_PROP {
         p.emitBx(js_value.OP_GET_UPVAL, dst, u16(lv.reg))
         p.emitPropIc(js_value.OP_GET_PROP_IC, dst, dst, byte(0), lv.idx)
@@ -1371,19 +1502,31 @@ fn (p: mut &Parser) emitLoadLVal(lv: LVal, dst: byte) {
 }
 
 fn (p: mut &Parser) emitStoreLVal(lv: LVal, valReg: byte) {
-    if lv.kind == LV_LOCAL { if lv.reg != valReg { p.emit3(js_value.OP_MOV, lv.reg, valReg, byte(0)) } }
-    else if lv.kind == LV_UPVAL { p.emitBx(js_value.OP_SET_UPVAL, valReg, lv.idx) }
-    else if lv.kind == LV_UPVAL_PROP {
+    if lv.kind == LV_LOCAL {
+        if lv.isTdz { p.emit3(js_value.OP_TDZ, lv.reg, byte(1), byte(0)) }
+        if lv.isConst { p.emit3(js_value.OP_TDZ, byte(0), byte(2), byte(0)); return }
+        if lv.reg != valReg { p.emit3(js_value.OP_MOV, lv.reg, valReg, byte(0)) }
+    } else if lv.kind == LV_UPVAL {
+        if lv.isConst {
+            let m = p.regMark(); let tmp = p.allocReg()
+            p.emitBx(js_value.OP_GET_UPVAL, tmp, lv.idx)
+            p.emit3(js_value.OP_TDZ, byte(0), byte(2), byte(0))
+            p.freeRegs(m); return
+        }
+        p.emitBx(js_value.OP_SET_UPVAL, valReg, lv.idx)
+    } else if lv.kind == LV_UPVAL_PROP {
+        if lv.isConst { p.emit3(js_value.OP_TDZ, byte(0), byte(2), byte(0)); return }
         let m = p.regMark(); let tmp = p.allocReg()
         p.emitBx(js_value.OP_GET_UPVAL, tmp, u16(lv.reg))
         p.emitPropIc(js_value.OP_SET_PROP_IC, tmp, valReg, byte(0), lv.idx)
         p.freeRegs(m)
-    }
-    else if lv.kind == LV_GLOBAL {
+    } else if lv.kind == LV_GLOBAL {
         let fl = if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) { byte(0) } else { byte(1) }
         p.emitPropIc(js_value.OP_SET_GLOBAL_IC, valReg, fl, byte(0), lv.idx)
-    } else if lv.kind == LV_PROP { p.emitPropIc(js_value.OP_SET_PROP_IC, lv.objReg, valReg, byte(0), lv.idx) }
-    else if lv.kind == LV_ELEM { p.emit3(js_value.OP_SET_ELEM, lv.objReg, lv.keyReg, valReg) }
+    } else if lv.kind == LV_PROP {
+        if lv.isConst { p.emit3(js_value.OP_TDZ, byte(0), byte(2), byte(0)); return }
+        p.emitPropIc(js_value.OP_SET_PROP_IC, lv.objReg, valReg, byte(0), lv.idx)
+    } else if lv.kind == LV_ELEM { p.emit3(js_value.OP_SET_ELEM, lv.objReg, lv.keyReg, valReg) }
 }
 
 fn (p: mut &Parser) expect(src: &[byte], k: byte, what: &str) {
@@ -1396,7 +1539,7 @@ fn (p: mut &Parser) consumeSemi(src: &[byte]) {
 
 // ---------------------------------------------------------------- Destructuring Patterns
 
-fn (p: mut &Parser) emitDefaultCheck(h: mut &js_value.JsHeap, src: &[byte], valReg: byte) {
+fn (p: mut &Parser) emitDefaultCheckNamed(h: mut &js_value.JsHeap, src: &[byte], valReg: byte, nameId: u32) {
     let mark = p.regMark()
     let uReg = p.allocReg()
     let cReg = p.allocReg()
@@ -1404,14 +1547,20 @@ fn (p: mut &Parser) emitDefaultCheck(h: mut &js_value.JsHeap, src: &[byte], valR
     p.emit3(js_value.OP_STRICT_EQ, cReg, valReg, uReg)
     let skip = p.emitJmp(js_value.OP_JMP_IF_FALSE, cReg, i32(0))
     p.freeRegs(mark)
+    p.pendingFnName = nameId
     p.parseAssignExpr(h, src, valReg, false)
     p.patchJump(skip, p.curPc())
 }
 
+fn (p: mut &Parser) emitDefaultCheck(h: mut &js_value.JsHeap, src: &[byte], valReg: byte) {
+    p.emitDefaultCheckNamed(h, src, valReg, js_value.NO_IDX)
+}
+
 fn (p: mut &Parser) bindIdentTok(h: mut &js_value.JsHeap, src: &[byte], t: Token, valReg: byte, declKind: byte) {
-    if declKind == byte(0) { p.emitStoreLVal(p.resolveIdent(h, src, t), valReg); return }
+    if declKind == byte(0) { p.checkAssignIdent(src, t); p.emitStoreLVal(p.resolveIdent(h, src, t), valReg); return }
+    p.checkBindingIdent(src, t, declKind == byte(2) || declKind == byte(3), false)
     let name = tokStr(src, t)
-    if declKind == byte(1) && p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0 {
+    if declKind == byte(1) && p.fns[p.curFn].isScript {
         p.emitPropIc(js_value.OP_SET_GLOBAL_IC, valReg, byte(1), byte(0), p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape))
         return
     }
@@ -1419,6 +1568,7 @@ fn (p: mut &Parser) bindIdentTok(h: mut &js_value.JsHeap, src: &[byte], t: Token
     if p.isLocalSpilled(&name) {
         p.emitPropIc(js_value.OP_SET_PROP_IC, r, valReg, byte(0), p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape))
     } else if r != valReg { p.emit3(js_value.OP_MOV, r, valReg, byte(0)) }
+    if declKind == byte(2) || declKind == byte(3) { p.clearLocalTdz(&name) }
 }
 
 fn (p: mut &Parser) bindPatternTarget(h: mut &js_value.JsHeap, src: &[byte], valReg: byte, declKind: byte) {
@@ -1445,8 +1595,8 @@ fn (p: mut &Parser) bindPatternWithDefault(h: mut &js_value.JsHeap, src: &[byte]
         return
     }
     if isKeywordOrIdent(p.tok.kind) {
-        let t = p.tok; p.nextToken(src)
-        if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.emitDefaultCheck(h, src, valReg) }
+        let t = p.tok; let tName = tokStr(src, t); p.nextToken(src)
+        if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.emitDefaultCheckNamed(h, src, valReg, h.internProp(&tName)) }
         p.bindIdentTok(h, src, t, valReg, declKind)
         return
     }
@@ -1483,7 +1633,7 @@ fn (p: mut &Parser) parseDestructPattern(h: mut &js_value.JsHeap, src: &[byte], 
                 p.patchJump(exitJmp, p.curPc())
                 p.bindPatternTarget(h, src, restReg, declKind)
                 p.freeRegs(mark)
-                if p.tok.kind == TK_COMMA { p.nextToken(src) }
+                if p.tok.kind == TK_COMMA { p.fail("Rest element may not have a trailing comma") }
                 break
             }
             let elemReg = p.allocReg()
@@ -1501,6 +1651,11 @@ fn (p: mut &Parser) parseDestructPattern(h: mut &js_value.JsHeap, src: &[byte], 
     }
     if p.tok.kind == TK_LBRACE {
         p.nextToken(src)
+        if p.tok.kind == TK_RBRACE {
+            let nm = p.regMark(); let chk = p.allocReg()
+            p.emitPropIc(js_value.OP_GET_PROP_IC, chk, srcReg, byte(0), p.addStrConst(h, "__proto__"))
+            p.freeRegs(nm)
+        }
         while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr {
             let mark = p.regMark()
             if p.tok.kind == TK_SPREAD {
@@ -1511,7 +1666,7 @@ fn (p: mut &Parser) parseDestructPattern(h: mut &js_value.JsHeap, src: &[byte], 
                 p.emitObjAssign(h, emptyObj, srcReg, restReg)
                 p.bindPatternTarget(h, src, restReg, declKind)
                 p.freeRegs(mark)
-                if p.tok.kind == TK_COMMA { p.nextToken(src) }
+                if p.tok.kind == TK_COMMA { p.fail("Rest element may not have a trailing comma") }
                 break
             }
             let valReg = p.allocReg()
@@ -1528,14 +1683,17 @@ fn (p: mut &Parser) parseDestructPattern(h: mut &js_value.JsHeap, src: &[byte], 
                 let kt = p.tok
                 let propC = if kt.kind == TK_STR {
                     p.addSpanStrConst(h, src, kt.start + 1, kt.length - 2, kt.hasEscape)
-                } else { p.addSpanStrConst(h, src, kt.start, kt.length, false) }
+                } else { p.addSpanStrConst(h, src, kt.start, kt.length, kt.hasEscape) }
                 p.nextToken(src)
                 p.emitPropIc(js_value.OP_GET_PROP_IC, valReg, srcReg, byte(0), propC)
                 if p.tok.kind == TK_COLON {
                     p.nextToken(src)
                     p.bindPatternWithDefault(h, src, valReg, declKind)
                 } else {
-                    if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.emitDefaultCheck(h, src, valReg) }
+                    if p.tok.kind == TK_ASSIGN {
+                        let kNm = tokStr(src, kt)
+                        p.nextToken(src); p.emitDefaultCheckNamed(h, src, valReg, h.internProp(&kNm))
+                    }
                     p.bindIdentTok(h, src, kt, valReg, declKind)
                 }
             }
@@ -1589,7 +1747,12 @@ fn countParamsInSpan(src: &[byte], openPos: int, endPos: int): u16 {
 
 /// Attempts lazy pre-scan for `(params) { ... }` or `(params) => { ... }`. Returns protoIdx or NO_IDX.
 fn (p: mut &Parser) tryLazyPreScan(h: mut &js_value.JsHeap, src: &[byte], namePropId: u32, flags: u16, isArrow: bool): u32 {
-    if !p.lazy || p.tok.kind != TK_LPAREN { return js_value.NO_IDX }
+    if !p.lazy || p.tok.kind != TK_LPAREN || len(p.privScopes) > 0 { return js_value.NO_IDX }
+    var effFlags = flags
+    if p.curFn >= 0 {
+        if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) { effFlags |= js_value.FUNC_FLAG_STRICT }
+        if isArrow && (p.fns[p.curFn].allowSuperCall || p.fns[p.curFn].allowSuperProp || p.fns[p.curFn].disallowArgs) { return js_value.NO_IDX }
+    }
     let fnStart = p.tok.start
     let paramSkip = p.fastSkipBalanced(src, fnStart, p.tok.line, byte(40), byte(41), false)
     if !paramSkip.ok { return js_value.NO_IDX }
@@ -1612,7 +1775,7 @@ fn (p: mut &Parser) tryLazyPreScan(h: mut &js_value.JsHeap, src: &[byte], namePr
     let pCount = countParamsInSpan(src, fnStart, paramSkip.endPos)
     let protoIdx = h.addProto(js_value.FuncProto{
         namePropId: namePropId, paramCount: pCount, fnLength: pCount, regCount: u16(int(pCount) + 1),
-        flags: flags | js_value.FUNC_FLAG_LAZY, srcBufId: p.roBufId, srcOff: u32(0), srcLen: u32(0),
+        flags: effFlags | js_value.FUNC_FLAG_LAZY, srcBufId: p.roBufId, srcOff: u32(0), srcLen: u32(0),
         code: [], consts: [], icSlots: [], upvalDescs: [], lineTable: []
     })
     p.recordLazySource(h, src, protoIdx, fnStart, bodySkip.endPos - fnStart)
@@ -1620,203 +1783,372 @@ fn (p: mut &Parser) tryLazyPreScan(h: mut &js_value.JsHeap, src: &[byte], namePr
     return protoIdx
 }
 
-fn (p: mut &Parser) hoistDestructNames(src: &[byte], closeKind: byte) {
-    // Best-effort extraction of top-level destructuring binding identifiers (`const {a, b: c} = ...`, `const [x, y] = ...`)
+fn (p: mut &Parser) emitScriptVarHoist(h: mut &js_value.JsHeap, name: &str) {
+    let cIdx = p.addStrConst(h, name)
+    let ic = p.addIcSlot()
+    p.emitHoist(js_value.packABC(js_value.OP_SET_GLOBAL_IC, byte(0), byte(2), byte(0)))
+    p.emitHoist(packIcWord(cIdx, ic))
+}
+
+fn (p: mut &Parser) hoistBoundName(h: mut &js_value.JsHeap, nm: &str, declMode: byte, useHoist: bool) {
+    if declMode == byte(1) {
+        if p.fns[p.curFn].isScript { p.emitScriptVarHoist(h, nm) } else { let _r = p.declareVarLocal(nm) }
+    } else { let _r = p.declareLexTdz(nm, declMode == byte(3), useHoist) }
+}
+
+fn (p: mut &Parser) skipInitExpr(src: &[byte], endTok: byte, stopAtComma: bool) {
+    p.nextToken(src); var ar = true; var pCtrl = false; var pDot = false
+    while p.tok.kind != TK_EOF && p.tok.kind != endTok && p.tok.kind != TK_SEMI && (!stopAtComma || p.tok.kind != TK_COMMA) && !p.hasErr {
+        let ik = p.tok.kind
+        if p.tok.hadNewline && !ar {
+            if !stopAtComma || ik == TK_VAR || ik == TK_LET || ik == TK_CONST || ik == TK_FUNCTION || ik == TK_CLASS || ik == TK_RETURN || ik == TK_IF || ik == TK_FOR || ik == TK_WHILE || ik == TK_SWITCH || ik == TK_TRY || ik == TK_THROW { break }
+        }
+        if ik == TK_LBRACE || ik == TK_LPAREN || ik == TK_LBRACK {
+            let wCtrl = ik == TK_LPAREN && pCtrl && !pDot
+            if !p.skipBalancedTok(src) { break }
+            ar = (ik == TK_LBRACE) || wCtrl; pCtrl = false; pDot = false; continue
+        }
+        if ik == TK_TMPL_HEAD { p.skipTemplateFromHead(src); ar = false; pCtrl = false; pDot = false; continue }
+        if (ik == TK_SLASH || ik == TK_SLASH_EQ) && ar { let _re = p.lexRegexLiteral(src); ar = false; pCtrl = false; pDot = false; continue }
+        pCtrl = !pDot && (ik == TK_IF || ik == TK_WHILE || ik == TK_FOR)
+        ar = if pDot { false } else { tokAllowsRegexAfter(src, p.tok) }
+        pDot = ik == TK_DOT || ik == TK_QDOT; p.nextToken(src)
+    }
+}
+
+fn (p: mut &Parser) hoistDestructTarget(h: mut &js_value.JsHeap, src: &[byte], declMode: byte, useHoist: bool, depth: int) {
+    if p.tok.kind == TK_LBRACE { p.hoistDestructNames(h, src, TK_RBRACE, declMode, useHoist, depth + 1) }
+    else if p.tok.kind == TK_LBRACK { p.hoistDestructNames(h, src, TK_RBRACK, declMode, useHoist, depth + 1) }
+    else if p.tok.kind == TK_IDENT || p.tok.kind == TK_LET { let nm = tokStr(src, p.tok); p.hoistBoundName(h, &nm, declMode, useHoist); p.nextToken(src) }
+}
+
+fn (p: mut &Parser) hoistDestructNames(h: mut &js_value.JsHeap, src: &[byte], closeKind: byte, declMode: byte, useHoist: bool, depth: int) {
+    if depth > 256 { p.fail("Maximum nesting depth exceeded"); return }
     p.nextToken(src)
     while p.tok.kind != closeKind && p.tok.kind != TK_EOF && !p.hasErr {
         let k = p.tok.kind
         if k == TK_SPREAD { p.nextToken(src); continue }
-        if k == TK_LBRACE { p.hoistDestructNames(src, TK_RBRACE); continue }
-        if k == TK_LBRACK { p.hoistDestructNames(src, TK_RBRACK); continue }
-        if k == TK_IDENT {
-            let nm = tokStr(src, p.tok)
-            p.nextToken(src)
-            if p.tok.kind == TK_COLON {
-                p.nextToken(src)
-                if p.tok.kind == TK_IDENT {
-                    let alias = tokStr(src, p.tok)
-                    let _r = p.declareVarLocal(&alias)
-                    p.nextToken(src)
-                } else if p.tok.kind == TK_LBRACE {
-                    p.hoistDestructNames(src, TK_RBRACE)
-                } else if p.tok.kind == TK_LBRACK {
-                    p.hoistDestructNames(src, TK_RBRACK)
-                }
-            } else {
-                let _r = p.declareVarLocal(&nm)
-            }
-            if p.tok.kind == TK_ASSIGN {
-                // Skip default value until ',' or closeKind
-                p.nextToken(src)
-                while p.tok.kind != TK_COMMA && p.tok.kind != closeKind && p.tok.kind != TK_EOF && !p.hasErr {
-                    let dk = p.tok.kind
-                    if dk == TK_LBRACE || dk == TK_LPAREN || dk == TK_LBRACK {
-                        let oCh = if dk == TK_LBRACE { byte(123) } else if dk == TK_LPAREN { byte(40) } else { byte(91) }
-                        let cCh = if dk == TK_LBRACE { byte(125) } else if dk == TK_LPAREN { byte(41) } else { byte(93) }
-                        let sk = p.fastSkipBalanced(src, p.tok.start, p.tok.line, oCh, cCh, false)
-                        if !sk.ok { return }
-                        p.pos = sk.endPos; p.line = sk.endLine; p.nextToken(src); continue
-                    }
-                    if dk == TK_TMPL_HEAD { p.skipTemplateFromHead(src); continue }
-                    p.nextToken(src)
-                }
-            }
+        if k == TK_LBRACE || (k == TK_LBRACK && closeKind != TK_RBRACE) { p.hoistDestructNames(h, src, if k == TK_LBRACE { TK_RBRACE } else { TK_RBRACK }, declMode, useHoist, depth + 1); continue }
+        if (k == TK_LBRACK && closeKind == TK_RBRACE) || k == TK_IDENT || k == TK_LET || (closeKind == TK_RBRACE && (k == TK_STR || k == TK_NUM)) {
+            let nm = if k == TK_IDENT || k == TK_LET { tokStr(src, p.tok) } else { "" }
+            if k == TK_LBRACK { if !p.skipBalancedTok(src) { return } } else { p.nextToken(src) }
+            if p.tok.kind == TK_COLON { p.nextToken(src); p.hoistDestructTarget(h, src, declMode, useHoist, depth) }
+            else if len(nm) > 0 { p.hoistBoundName(h, &nm, declMode, useHoist) }
+            if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.skipUntilBalanced(src, TK_COMMA, closeKind) }
             if p.tok.kind == TK_COMMA { p.nextToken(src) }
             continue
         }
-        if k == TK_LPAREN {
-            let sk = p.fastSkipBalanced(src, p.tok.start, p.tok.line, byte(40), byte(41), false)
-            if !sk.ok { return }
-            p.pos = sk.endPos; p.line = sk.endLine; p.nextToken(src); continue
-        }
+        if k == TK_LPAREN { if !p.skipBalancedTok(src) { return }; continue }
         if k == TK_TMPL_HEAD { p.skipTemplateFromHead(src); continue }
         p.nextToken(src)
     }
     if p.tok.kind == closeKind { p.nextToken(src) }
 }
 
-fn (p: mut &Parser) hoistFunctionDecls(src: &[byte]) {
-    let mark = p.saveMark()
-    let hoistVars = !p.fns[p.curFn].isScript
-    var allowsRegex = true
-    var prevWasCtrl = false
-    var prevWasDot = false
-    while p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE && !p.hasErr {
+fn (p: mut &Parser) hoistVarsDeep(h: mut &js_value.JsHeap, src: &[byte], endTok: byte, depth: int) {
+    if depth > 256 { p.fail("Maximum nesting depth exceeded"); return }
+    var allowsRegex = true; var prevWasCtrl = false; var prevWasDot = false; var prevK = TK_SEMI
+    while p.tok.kind != TK_EOF && p.tok.kind != endTok && !p.hasErr {
         let k = p.tok.kind
-        if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK {
-            let oCh = if k == TK_LBRACE { byte(123) } else if k == TK_LPAREN { byte(40) } else { byte(91) }
-            let cCh = if k == TK_LBRACE { byte(125) } else if k == TK_LPAREN { byte(41) } else { byte(93) }
-            let wasCtrl = k == TK_LPAREN && prevWasCtrl && !prevWasDot
-            let skip = p.fastSkipBalanced(src, p.tok.start, p.tok.line, oCh, cCh, false)
-            if !skip.ok { break }
-            p.pos = skip.endPos; p.line = skip.endLine; p.nextToken(src)
-            allowsRegex = (k == TK_LBRACE) || wasCtrl
-            prevWasCtrl = false; prevWasDot = false; continue
-        }
-        if k == TK_TMPL_HEAD {
-            p.skipTemplateFromHead(src)
-            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; continue
-        }
-        if (k == TK_SLASH || k == TK_SLASH_EQ) && allowsRegex {
-            let _re = p.lexRegexLiteral(src)
-            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; continue
-        }
-        if (k == TK_FUNCTION || (hoistVars && k == TK_CLASS)) && !prevWasDot {
+        if k == TK_FUNCTION || k == TK_CLASS {
+            let isStmtFn = k == TK_FUNCTION && !prevWasDot && (prevK == TK_SEMI || prevK == TK_LBRACE || prevK == TK_RBRACE || prevK == TK_ELSE || prevK == TK_COLON || (p.tok.hadNewline && !allowsRegex))
             p.nextToken(src)
-            if k == TK_FUNCTION && p.tok.kind == TK_STAR { p.nextToken(src) }
-            if p.tok.kind == TK_IDENT { let nm = tokStr(src, p.tok); let _r = p.declareVarLocal(&nm) }
-            allowsRegex = false; prevWasCtrl = false; prevWasDot = false
-            p.nextToken(src); continue
-        }
-        if hoistVars && !prevWasDot && (k == TK_VAR || k == TK_LET || k == TK_CONST) {
-            // Pre-declare top-level var/let/const bindings in this function scope so earlier
-            // closures (e.g. Webpack 5 `n.d(t, { A: () => re })`) capture them as upvalues
-            // instead of resolving them as globals!
-            p.nextToken(src)
-            while p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE && !p.hasErr {
-                if p.tok.kind == TK_IDENT {
+            let isGen = k == TK_FUNCTION && p.tok.kind == TK_STAR
+            if isGen { p.nextToken(src) }
+            if p.tok.kind == TK_IDENT {
+                if isStmtFn && !isGen && depth > 0 && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) == u16(0) {
                     let nm = tokStr(src, p.tok)
-                    let _r = p.declareVarLocal(&nm)
-                    p.nextToken(src)
-                } else if p.tok.kind == TK_LBRACE {
-                    p.hoistDestructNames(src, TK_RBRACE)
-                } else if p.tok.kind == TK_LBRACK {
-                    p.hoistDestructNames(src, TK_RBRACK)
-                } else {
-                    break
+                    p.hoistBoundName(h, &nm, byte(1), true)
                 }
-                if p.tok.kind == TK_ASSIGN {
-                    p.nextToken(src)
-                    var ar = true
-                    var pCtrl = false
-                    var pDot = false
-                    while p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE && p.tok.kind != TK_SEMI && p.tok.kind != TK_COMMA && !p.hasErr {
-                        let ik = p.tok.kind
-                        if p.tok.hadNewline && !ar && (ik == TK_VAR || ik == TK_LET || ik == TK_CONST || ik == TK_FUNCTION || ik == TK_CLASS || ik == TK_RETURN || ik == TK_IF || ik == TK_FOR || ik == TK_WHILE || ik == TK_SWITCH || ik == TK_TRY || ik == TK_THROW) {
-                            break
-                        }
-                        if ik == TK_LBRACE || ik == TK_LPAREN || ik == TK_LBRACK {
-                            let oCh = if ik == TK_LBRACE { byte(123) } else if ik == TK_LPAREN { byte(40) } else { byte(91) }
-                            let cCh = if ik == TK_LBRACE { byte(125) } else if ik == TK_LPAREN { byte(41) } else { byte(93) }
-                            let wCtrl = ik == TK_LPAREN && pCtrl && !pDot
-                            let sk = p.fastSkipBalanced(src, p.tok.start, p.tok.line, oCh, cCh, false)
-                            if !sk.ok { break }
-                            p.pos = sk.endPos; p.line = sk.endLine; p.nextToken(src)
-                            ar = (ik == TK_LBRACE) || wCtrl
-                            pCtrl = false; pDot = false; continue
-                        }
-                        if ik == TK_TMPL_HEAD { p.skipTemplateFromHead(src); ar = false; pCtrl = false; pDot = false; continue }
-                        if (ik == TK_SLASH || ik == TK_SLASH_EQ) && ar { let _re = p.lexRegexLiteral(src); ar = false; pCtrl = false; pDot = false; continue }
-                        pCtrl = !pDot && (ik == TK_IF || ik == TK_WHILE || ik == TK_FOR)
-                        ar = if pDot { false } else { tokAllowsRegexAfter(src, p.tok) }
-                        pDot = ik == TK_DOT
-                        p.nextToken(src)
-                    }
-                }
-                if p.tok.kind == TK_COMMA {
-                    p.nextToken(src)
-                    continue
-                }
+                p.nextToken(src)
+            }
+            if k == TK_FUNCTION && p.tok.kind == TK_LPAREN { if !p.skipBalancedTok(src) { break } }
+            if k == TK_CLASS && p.tok.kind == TK_EXTENDS {
+                while p.tok.kind != TK_LBRACE && p.tok.kind != TK_EOF { p.nextToken(src) }
+            }
+            if p.tok.kind == TK_LBRACE { if !p.skipBalancedTok(src) { break } }
+            allowsRegex = true; prevWasCtrl = false; prevWasDot = false; prevK = TK_RBRACE; continue
+        }
+        if k == TK_ARROW {
+            p.nextToken(src)
+            if p.tok.kind == TK_LBRACE { if !p.skipBalancedTok(src) { break } }
+            allowsRegex = true; prevWasCtrl = false; prevWasDot = false; prevK = TK_RBRACE; continue
+        }
+        if k == TK_LBRACE {
+            p.nextToken(src); p.hoistVarsDeep(h, src, TK_RBRACE, depth + 1)
+            if p.tok.kind == TK_RBRACE { p.nextToken(src) }
+            allowsRegex = true; prevWasCtrl = false; prevWasDot = false; prevK = TK_RBRACE; continue
+        }
+        if k == TK_LPAREN && prevWasCtrl && !prevWasDot {
+            p.nextToken(src); p.hoistVarsDeep(h, src, TK_RPAREN, depth + 1)
+            if p.tok.kind == TK_RPAREN { p.nextToken(src) }
+            allowsRegex = true; prevWasCtrl = false; prevWasDot = false; prevK = TK_RPAREN; continue
+        }
+        if k == TK_LPAREN || k == TK_LBRACK {
+            if !p.skipBalancedTok(src) { break }
+            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; prevK = TK_RPAREN; continue
+        }
+        if k == TK_TMPL_HEAD { p.skipTemplateFromHead(src); allowsRegex = false; prevWasCtrl = false; prevWasDot = false; prevK = TK_STR; continue }
+        if (k == TK_SLASH || k == TK_SLASH_EQ) && allowsRegex { let _re = p.lexRegexLiteral(src); allowsRegex = false; prevWasCtrl = false; prevWasDot = false; prevK = TK_STR; continue }
+        if k == TK_VAR && !prevWasDot {
+            p.nextToken(src)
+            while p.tok.kind != TK_EOF && p.tok.kind != endTok && !p.hasErr {
+                if p.tok.kind == TK_IDENT || p.tok.kind == TK_LET {
+                    let nm = tokStr(src, p.tok); p.hoistBoundName(h, &nm, byte(1), true); p.nextToken(src)
+                } else if p.tok.kind == TK_LBRACE { p.hoistDestructNames(h, src, TK_RBRACE, byte(1), true, depth + 1) }
+                else if p.tok.kind == TK_LBRACK { p.hoistDestructNames(h, src, TK_RBRACK, byte(1), true, depth + 1) }
+                else { break }
+                if p.tok.kind == TK_ASSIGN { p.skipInitExpr(src, endTok, true) }
+                if p.tok.kind == TK_COMMA { p.nextToken(src); continue }
                 break
             }
-            allowsRegex = true; prevWasCtrl = false; prevWasDot = false
-            continue
+            allowsRegex = true; prevWasCtrl = false; prevWasDot = false; prevK = TK_SEMI; continue
         }
         prevWasCtrl = !prevWasDot && (k == TK_IF || k == TK_WHILE || k == TK_FOR || (k == TK_IDENT && tokEq(src, p.tok, "with")))
         allowsRegex = if prevWasDot { false } else { tokAllowsRegexAfter(src, p.tok) }
-        prevWasDot = k == TK_DOT
+        prevWasDot = k == TK_DOT || k == TK_QDOT
+        prevK = k
         p.nextToken(src)
     }
+}
+
+fn (p: mut &Parser) hoistBlockDecls(h: mut &js_value.JsHeap, src: &[byte], isTopScope: bool) {
+    let mark = p.saveMark()
+    let isScr = p.fns[p.curFn].isScript
+    if isTopScope {
+        p.hoistVarsDeep(h, src, TK_RBRACE, 0)
+        p.restoreMark(mark)
+    }
+    var allowsRegex = true; var prevWasCtrl = false; var prevWasDot = false; var atStmtStart = true
+    var seen = newFastMap[str, byte]()
+    if isTopScope {
+        for pi in 0..len(p.fns[p.curFn].paramNames) {
+            seen.put(p.fns[p.curFn].paramNames[pi].clone(), byte(1))
+        }
+    }
+    while p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE && !p.hasErr {
+        let k = p.tok.kind
+        if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK {
+            let wasCtrl = k == TK_LPAREN && prevWasCtrl && !prevWasDot
+            if !p.skipBalancedTok(src) { break }
+            allowsRegex = (k == TK_LBRACE) || wasCtrl
+            atStmtStart = (k == TK_LBRACE) || wasCtrl
+            prevWasCtrl = false; prevWasDot = false; continue
+        }
+        if k == TK_TMPL_HEAD { p.skipTemplateFromHead(src); allowsRegex = false; prevWasCtrl = false; prevWasDot = false; atStmtStart = false; continue }
+        if (k == TK_SLASH || k == TK_SLASH_EQ) && allowsRegex { let _re = p.lexRegexLiteral(src); allowsRegex = false; prevWasCtrl = false; prevWasDot = false; atStmtStart = false; continue }
+        if k == TK_CASE || k == TK_DEFAULT {
+            p.nextToken(src)
+            while p.tok.kind != TK_COLON && p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE {
+                let ck = p.tok.kind
+                if ck == TK_LBRACE || ck == TK_LPAREN || ck == TK_LBRACK { if !p.skipBalancedTok(src) { break }; continue }
+                p.nextToken(src)
+            }
+            if p.tok.kind == TK_COLON { p.nextToken(src) }
+            allowsRegex = true; prevWasCtrl = false; prevWasDot = false; atStmtStart = true; continue
+        }
+        if atStmtStart && k == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "async") {
+            let nxt = p.peekNextToken(src)
+            if !nxt.hadNewline && nxt.kind == TK_FUNCTION {
+                p.nextToken(src); p.nextToken(src)
+                if p.tok.kind == TK_STAR { p.nextToken(src) }
+                if p.tok.kind == TK_IDENT {
+                    let nm = tokStr(src, p.tok)
+                    let prevKind = seen.getOr(&nm, byte(0))
+                    if prevKind == byte(2) || (!isTopScope && prevKind == byte(1)) { p.fail("Identifier '" + nm + "' has already been declared"); break }
+                    if !isTopScope { seen.put(nm.clone(), byte(2)); let _r = p.declareLocal(&nm, false) }
+                    else if !isScr { let _r = p.declareVarLocal(&nm) }
+                    p.nextToken(src)
+                }
+                allowsRegex = false; prevWasCtrl = false; prevWasDot = false; atStmtStart = false; continue
+            }
+        }
+        if atStmtStart && k == TK_FUNCTION && !prevWasDot {
+            p.nextToken(src)
+            let isGen = p.tok.kind == TK_STAR
+            if isGen { p.nextToken(src) }
+            if p.tok.kind == TK_IDENT {
+                let nm = tokStr(src, p.tok)
+                let prevKind = seen.getOr(&nm, byte(0))
+                if prevKind == byte(2) || (!isTopScope && isGen && prevKind == byte(1)) { p.fail("Identifier '" + nm + "' has already been declared"); break }
+                if !isTopScope {
+                    if isGen || (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) {
+                        seen.put(nm.clone(), byte(2)); let _r = p.declareLocal(&nm, false)
+                    } else { seen.put(nm.clone(), byte(1)) }
+                } else if !isScr { let _r = p.declareVarLocal(&nm) }
+                p.nextToken(src)
+            }
+            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; atStmtStart = false; continue
+        }
+        if atStmtStart && k == TK_CLASS && !prevWasDot {
+            p.nextToken(src)
+            if p.tok.kind == TK_IDENT {
+                let nm = tokStr(src, p.tok)
+                if seen.getOr(&nm, byte(0)) != byte(0) { p.fail("Identifier '" + nm + "' has already been declared"); break }
+                seen.put(nm.clone(), byte(2))
+                if !(isTopScope && isScr) { let _r = p.declareLexTdz(&nm, false, isTopScope) }
+                p.nextToken(src)
+            }
+            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; atStmtStart = false; continue
+        }
+        let isLetDecl = atStmtStart && k == TK_LET && !prevWasDot && (p.peekNextKind(src) == TK_IDENT || p.peekNextKind(src) == TK_LBRACK || p.peekNextKind(src) == TK_LBRACE || p.peekNextKind(src) == TK_LET)
+        if atStmtStart && !prevWasDot && (k == TK_VAR || isLetDecl || k == TK_CONST) {
+            let declMode = if k == TK_VAR { byte(1) } else if k == TK_LET { byte(2) } else { byte(3) }
+            p.nextToken(src)
+            while p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE && !p.hasErr {
+                if p.tok.kind == TK_IDENT || p.tok.kind == TK_LET {
+                    let nm = tokStr(src, p.tok)
+                    let prevKind = seen.getOr(&nm, byte(0))
+                    if declMode == byte(1) {
+                        if prevKind == byte(2) { p.fail("Identifier '" + nm + "' has already been declared"); break }
+                        seen.put(nm.clone(), byte(1))
+                    } else {
+                        if prevKind != byte(0) { p.fail("Identifier '" + nm + "' has already been declared"); break }
+                        seen.put(nm.clone(), byte(2))
+                        let _r = p.declareLexTdz(&nm, declMode == byte(3), isTopScope)
+                    }
+                    p.nextToken(src)
+                } else if p.tok.kind == TK_LBRACE {
+                    if declMode != byte(1) { p.hoistDestructNames(h, src, TK_RBRACE, declMode, isTopScope, 0) }
+                    else if !p.skipBalancedTok(src) { break }
+                } else if p.tok.kind == TK_LBRACK {
+                    if declMode != byte(1) { p.hoistDestructNames(h, src, TK_RBRACK, declMode, isTopScope, 0) }
+                    else if !p.skipBalancedTok(src) { break }
+                } else { break }
+                if p.tok.kind == TK_ASSIGN { p.skipInitExpr(src, TK_RBRACE, true) }
+                if p.tok.kind == TK_COMMA { p.nextToken(src); continue }
+                break
+            }
+            allowsRegex = true; prevWasCtrl = false; prevWasDot = false; atStmtStart = true; continue
+        }
+        let prevK = k
+        let prevAllows = if prevWasDot { false } else { tokAllowsRegexAfter(src, p.tok) }
+        prevWasCtrl = !prevWasDot && (k == TK_IF || k == TK_WHILE || k == TK_FOR || (k == TK_IDENT && tokEq(src, p.tok, "with")))
+        allowsRegex = prevAllows
+        let wasDot = k == TK_DOT || k == TK_QDOT
+        prevWasDot = wasDot
+        p.nextToken(src)
+        let prevEndsLine = !prevAllows || prevK == TK_RETURN || prevK == TK_THROW || prevK == TK_BREAK || prevK == TK_CONTINUE
+        atStmtStart = (prevK == TK_SEMI || prevK == TK_ELSE || prevK == TK_DO || prevK == TK_TRY || prevK == TK_FINALLY) || (p.tok.hadNewline && !wasDot && prevEndsLine && prevK != TK_EXPORT)
+    }
     p.restoreMark(mark)
+}
+
+fn (p: mut &Parser) hoistFunctionDecls(h: mut &js_value.JsHeap, src: &[byte]) {
+    p.hoistBlockDecls(h, src, true)
+}
+
+fn (p: mut &Parser) recordParamName(src: &[byte], t: Token, seen: mut &FastMap[str, bool], hasDup: mut &bool) {
+    p.checkBindingIdent(src, t, false, false)
+    let nm = tokStr(src, t)
+    if seen.has(&nm) { hasDup = true } else { seen.put(nm.clone(), true); append(mut &p.fns[p.curFn].paramNames, nm) }
+}
+
+fn (p: mut &Parser) collectParamTarget(src: &[byte], seen: mut &FastMap[str, bool], hasDup: mut &bool, depth: int) {
+    if p.tok.kind == TK_LBRACE { p.collectParamPatNames(src, TK_RBRACE, seen, hasDup, depth + 1) }
+    else if p.tok.kind == TK_LBRACK { p.collectParamPatNames(src, TK_RBRACK, seen, hasDup, depth + 1) }
+    else if isKeywordOrIdent(p.tok.kind) { p.recordParamName(src, p.tok, seen, hasDup); p.nextToken(src) }
+}
+
+fn (p: mut &Parser) collectParamPatNames(src: &[byte], closeKind: byte, seen: mut &FastMap[str, bool], hasDup: mut &bool, depth: int) {
+    if depth > 256 { p.fail("Maximum nesting depth exceeded"); return }
+    p.nextToken(src)
+    while p.tok.kind != closeKind && p.tok.kind != TK_EOF && !p.hasErr {
+        let k = p.tok.kind
+        if k == TK_SPREAD {
+            p.nextToken(src); p.collectParamTarget(src, seen, hasDup, depth)
+            if p.tok.kind == TK_COMMA { p.fail("Rest element may not have a trailing comma"); return }
+            break
+        }
+        if k == TK_LBRACE || (k == TK_LBRACK && closeKind != TK_RBRACE) { p.collectParamPatNames(src, if k == TK_LBRACE { TK_RBRACE } else { TK_RBRACK }, seen, hasDup, depth + 1); continue }
+        if (k == TK_LBRACK && closeKind == TK_RBRACE) || k == TK_IDENT || k == TK_LET || (closeKind == TK_RBRACE && (k == TK_STR || k == TK_NUM)) {
+            let t0 = p.tok
+            if k == TK_LBRACK { if !p.skipBalancedTok(src) { return } } else { p.nextToken(src) }
+            if p.tok.kind == TK_COLON { p.nextToken(src); p.collectParamTarget(src, seen, hasDup, depth) }
+            else if t0.kind == TK_IDENT || t0.kind == TK_LET { p.recordParamName(src, t0, seen, hasDup) }
+            if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.skipUntilBalanced(src, TK_COMMA, closeKind) }
+            if p.tok.kind == TK_COMMA { p.nextToken(src) }
+            continue
+        }
+        if k == TK_LPAREN { if !p.skipBalancedTok(src) { return }; continue }
+        if k == TK_TMPL_HEAD { p.skipTemplateFromHead(src); continue }
+        p.nextToken(src)
+    }
+    if p.tok.kind == closeKind { p.nextToken(src) }
 }
 
 fn (p: mut &Parser) parseParamList(src: &[byte]): []DestructParam {
     p.expect(src, TK_LPAREN, "'('")
     var dparams: []DestructParam = []
     var paramCount = 0; var seenDefOrRest = false; var restName = ""; var hasRest = false
+    var hasRestPat = false; var restPatPos = 0; var restPatLine = u32(0)
+    var hasNonSimple = false; var hasDup = false
+    var seenParams = newFastMap[str, bool]()
     while p.tok.kind != TK_RPAREN && p.tok.kind != TK_EOF && !p.hasErr {
         if p.tok.kind == TK_SPREAD {
-            p.nextToken(src); seenDefOrRest = true; hasRest = true
-            if isKeywordOrIdent(p.tok.kind) { restName = tokStr(src, p.tok); p.nextToken(src) }
-            else { p.fail("expected rest parameter name") }
-            if p.tok.kind == TK_COMMA { p.nextToken(src) }
+            p.nextToken(src); seenDefOrRest = true; hasRest = true; hasNonSimple = true
+            if p.tok.kind == TK_LBRACE || p.tok.kind == TK_LBRACK {
+                let closeK = if p.tok.kind == TK_LBRACE { TK_RBRACE } else { TK_RBRACK }
+                restPatPos = p.tok.start; restPatLine = p.tok.line; hasRestPat = true
+                let patMark = p.saveMark()
+                p.collectParamPatNames(src, closeK, mut &seenParams, mut &hasDup, 0)
+                p.restoreMark(patMark)
+                if !p.skipBalancedTok(src) { p.fail("unterminated rest parameter pattern"); break }
+            } else if isKeywordOrIdent(p.tok.kind) {
+                p.checkBindingIdent(src, p.tok, false, false)
+                restName = tokStr(src, p.tok)
+                if seenParams.has(&restName) { hasDup = true } else { seenParams.put(restName.clone(), true); append(mut &p.fns[p.curFn].paramNames, restName.clone()) }
+                p.nextToken(src)
+            } else { p.fail("expected rest parameter name") }
+            if p.tok.kind == TK_COMMA || p.tok.kind == TK_ASSIGN { p.fail("Rest parameter must be last formal parameter") }
             break
         }
         if p.tok.kind == TK_LBRACE || p.tok.kind == TK_LBRACK {
+            hasNonSimple = true
             let pReg = p.allocReg()
-            let openCh = if p.tok.kind == TK_LBRACE { byte(123) } else { byte(91) }
-            let closeCh = if p.tok.kind == TK_LBRACE { byte(125) } else { byte(93) }
+            let closeK = if p.tok.kind == TK_LBRACE { TK_RBRACE } else { TK_RBRACK }
             let patPos = p.tok.start; let patLine = p.tok.line
-            let skip = p.fastSkipBalanced(src, patPos, patLine, openCh, closeCh, false)
-            if !skip.ok { p.fail("unterminated parameter pattern"); break }
-            p.pos = skip.endPos; p.line = skip.endLine; p.nextToken(src)
+            let patMark = p.saveMark()
+            p.collectParamPatNames(src, closeK, mut &seenParams, mut &hasDup, 0)
+            p.restoreMark(patMark)
+            if !p.skipBalancedTok(src) { p.fail("unterminated parameter pattern"); break }
             var hasDef = false; var defPos = 0; var defLine = u32(0)
             if p.tok.kind == TK_ASSIGN {
                 seenDefOrRest = true; hasDef = true; p.nextToken(src)
                 defPos = p.tok.start; defLine = p.tok.line
                 p.skipUntilBalanced(src, TK_COMMA, TK_RPAREN)
             } else if !seenDefOrRest { paramCount += 1 }
-            append(mut &dparams, DestructParam{pos: patPos, line: patLine, reg: pReg, hasDefault: hasDef, defPos: defPos, defLine: defLine})
+            append(mut &dparams, DestructParam{pos: patPos, line: patLine, reg: pReg, hasDefault: hasDef, defPos: defPos, defLine: defLine, name: ""})
         } else if isKeywordOrIdent(p.tok.kind) {
+            p.checkBindingIdent(src, p.tok, false, false)
             let nm = tokStr(src, p.tok)
+            if seenParams.has(&nm) { hasDup = true } else { seenParams.put(nm.clone(), true); append(mut &p.fns[p.curFn].paramNames, nm.clone()) }
             let pReg = p.declareLocal(&nm, false)
             p.nextToken(src)
             if p.tok.kind == TK_ASSIGN {
-                seenDefOrRest = true; p.nextToken(src)
+                seenDefOrRest = true; hasNonSimple = true; p.nextToken(src)
                 let defPos = p.tok.start; let defLine = p.tok.line
                 p.skipUntilBalanced(src, TK_COMMA, TK_RPAREN)
-                append(mut &dparams, DestructParam{pos: -1, line: u32(0), reg: pReg, hasDefault: true, defPos: defPos, defLine: defLine})
+                append(mut &dparams, DestructParam{pos: -1, line: u32(0), reg: pReg, hasDefault: true, defPos: defPos, defLine: defLine, name: nm})
             } else if !seenDefOrRest { paramCount += 1 }
         } else { p.fail("expected parameter"); break }
         if p.tok.kind == TK_COMMA { p.nextToken(src) } else { break }
     }
     p.expect(src, TK_RPAREN, "')'")
+    p.fns[p.curFn].hasNonSimpleParams = hasNonSimple
+    let fFl = p.fns[p.curFn].flags
+    if hasDup && (hasNonSimple || (fFl & (js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_ARROW | js_value.FUNC_FLAG_METHOD)) != u16(0)) {
+        p.fail("Duplicate parameter name not allowed in this context")
+    }
     let totalFormal = p.fns[p.curFn].nextReg - 1
     p.fns[p.curFn].fnLength = u16(paramCount)
     p.fns[p.curFn].paramCount = u16(if paramCount < totalFormal { totalFormal } else { paramCount })
     if hasRest {
         p.fns[p.curFn].flags |= js_value.FUNC_FLAG_REST
-        let _rr = p.declareLocal(&restName, false)
+        if hasRestPat {
+            let restReg = p.allocReg()
+            append(mut &dparams, DestructParam{pos: restPatPos, line: restPatLine, reg: restReg, hasDefault: false, defPos: 0, defLine: u32(0), name: ""})
+        } else { let _rr = p.declareLocal(&restName, false) }
     }
     if !p.fns[p.curFn].isScript && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_ARROW) == u16(0) && p.findLocalIn(p.curFn, "arguments") < 0 {
         let _ar = p.declareLocal("arguments", false)
@@ -1824,15 +2156,78 @@ fn (p: mut &Parser) parseParamList(src: &[byte]): []DestructParam {
     return dparams
 }
 
+fn (p: mut &Parser) clearParamRegTdz(r: byte) {
+    let fi = p.curFn
+    for li in 0..len(p.fns[fi].locals) { if p.fns[fi].locals[li].reg == r { p.fns[fi].locals[li].isTdz = false } }
+}
+
 fn (p: mut &Parser) emitParamDefaultsAndDestruct(h: mut &js_value.JsHeap, src: &[byte], dparams: &[DestructParam]) {
     if len(dparams) == 0 { return }
-    let saved = p.saveMark()
-    for i in 0..len(dparams) {
-        let dp = dparams[i]
-        if dp.hasDefault { p.pos = dp.defPos; p.line = dp.defLine; p.nextToken(src); p.emitDefaultCheck(h, src, dp.reg) }
-        if dp.pos >= 0 { p.pos = dp.pos; p.line = dp.line; p.nextToken(src); p.parseDestructPattern(h, src, dp.reg, byte(2)) }
+    let fi = p.curFn; let pCount = int(p.fns[fi].paramCount)
+    let hasRest = (p.fns[fi].flags & js_value.FUNC_FLAG_REST) != u16(0)
+    let totalSaved = pCount + (if hasRest { 1 } else { 0 })
+    let tMark = p.regMark(); let tmpBase = p.allocRegs(totalSaved)
+    for k in 0..totalSaved {
+        let pReg = byte(1 + k)
+        p.emit3(js_value.OP_MOV, tmpBase + byte(k), pReg, byte(0))
+        p.emit3(js_value.OP_TDZ, pReg, byte(0), byte(0))
     }
-    p.restoreMark(saved)
+    for li in 0..len(p.fns[fi].locals) {
+        let lr = int(p.fns[fi].locals[li].reg)
+        if lr >= 1 && lr <= totalSaved { p.fns[fi].locals[li].isTdz = true }
+    }
+    let saved = p.saveMark(); p.fns[fi].inFormalParams = true; var di = 0
+    for k in 0..pCount {
+        let pReg = byte(1 + k)
+        if di < len(dparams) && dparams[di].reg == pReg {
+            let dp = &dparams[di]; di += 1
+            if dp.hasDefault {
+                p.pos = dp.defPos; p.line = dp.defLine; p.nextToken(src)
+                let dnId = if len(dp.name) > 0 { h.internProp(&dp.name) } else { js_value.NO_IDX }
+                p.emitDefaultCheckNamed(h, src, tmpBase + byte(k), dnId)
+            }
+            p.emit3(js_value.OP_MOV, pReg, tmpBase + byte(k), byte(0)); p.clearParamRegTdz(pReg)
+            if dp.pos >= 0 { p.pos = dp.pos; p.line = dp.line; p.nextToken(src); p.parseDestructPattern(h, src, pReg, byte(2)) }
+        } else { p.emit3(js_value.OP_MOV, pReg, tmpBase + byte(k), byte(0)); p.clearParamRegTdz(pReg) }
+    }
+    if hasRest {
+        let restReg = byte(1 + pCount)
+        p.emit3(js_value.OP_MOV, restReg, tmpBase + byte(pCount), byte(0)); p.clearParamRegTdz(restReg)
+        if di < len(dparams) && dparams[di].reg == restReg && dparams[di].pos >= 0 {
+            p.pos = dparams[di].pos; p.line = dparams[di].line; p.nextToken(src); p.parseDestructPattern(h, src, restReg, byte(2))
+        }
+    }
+    p.fns[fi].inFormalParams = false; p.restoreMark(saved); p.freeRegs(tMark)
+}
+
+fn (p: mut &Parser) checkDirectiveStrict(src: &[byte]) {
+    let m = p.saveMark()
+    while p.tok.kind == TK_STR {
+        let isUseStrict = !p.tok.hasEscape && (tokEq(src, p.tok, "\"use strict\"") || tokEq(src, p.tok, "'use strict'"))
+        p.nextToken(src)
+        if p.tok.kind == TK_SEMI || p.tok.hadNewline || p.tok.kind == TK_RBRACE || p.tok.kind == TK_EOF {
+            if isUseStrict {
+                if p.fns[p.curFn].hasNonSimpleParams {
+                    p.fail("Illegal 'use strict' directive in function with non-simple parameter list")
+                    break
+                }
+                p.fns[p.curFn].flags |= js_value.FUNC_FLAG_STRICT
+                // Re-validate simple parameter names now that function is strict
+                var seenP = newFastMap[str, bool]()
+                for pi in 0..len(p.fns[p.curFn].paramNames) {
+                    let pn = p.fns[p.curFn].paramNames[pi].clone()
+                    if seenP.has(&pn) { p.fail("Duplicate parameter name not allowed in strict mode"); break }
+                    seenP.put(pn.clone(), true)
+                    if pn == "eval" || pn == "arguments" || isStrictReservedWord(&pn) {
+                        p.fail("Unexpected strict mode parameter name '" + pn + "'"); break
+                    }
+                }
+                break
+            }
+            if p.tok.kind == TK_SEMI { p.nextToken(src) }
+        } else { break }
+    }
+    p.restoreMark(m)
 }
 
 fn (p: mut &Parser) parseFunctionFromParams(h: mut &js_value.JsHeap, src: &[byte], namePropId: u32, flags: u16, allowLazy: bool): u32 {
@@ -1843,39 +2238,44 @@ fn (p: mut &Parser) parseFunctionFromParams(h: mut &js_value.JsHeap, src: &[byte
     let _pid = p.pushFn(h, namePropId, flags, false)
     let dparams = p.parseParamList(src)
     p.expect(src, TK_LBRACE, "'{'")
+    p.checkDirectiveStrict(src)
     p.emitParamDefaultsAndDestruct(h, src, &dparams)
     if (flags & js_value.FUNC_FLAG_GEN) != u16(0) {
         p.emit3(js_value.OP_YIELD, byte(0), byte(0), byte(2))
     }
-    p.hoistFunctionDecls(src)
+    p.hoistFunctionDecls(h, src)
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, src) }
     p.expect(src, TK_RBRACE, "'}'")
     return p.finishFn(h)
 }
 
-fn (p: mut &Parser) parseArrowFunction(h: mut &js_value.JsHeap, src: &[byte], isAsync: bool, singleParam: bool): u32 {
+fn (p: mut &Parser) parseArrowFunction(h: mut &js_value.JsHeap, src: &[byte], isAsync: bool, singleParam: bool, namePropId: u32): u32 {
     let flags = js_value.FUNC_FLAG_ARROW | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) })
     if !singleParam {
-        let lazyIdx = p.tryLazyPreScan(h, src, js_value.NO_IDX, flags, true)
+        let lazyIdx = p.tryLazyPreScan(h, src, namePropId, flags, true)
         if lazyIdx != js_value.NO_IDX { return lazyIdx }
     }
-    let _pid = p.pushFn(h, js_value.NO_IDX, flags, false)
+    let _pid = p.pushFn(h, namePropId, flags, false)
     var dparams: []DestructParam = []
     if singleParam {
+        p.checkBindingIdent(src, p.tok, false, false)
         let nm = tokStr(src, p.tok)
+        append(mut &p.fns[p.curFn].paramNames, nm.clone())
         let _pr = p.declareLocal(&nm, false)
         p.fns[p.curFn].paramCount = u16(1)
         p.fns[p.curFn].fnLength = u16(1)
         p.nextToken(src)
     } else { dparams = p.parseParamList(src) }
     p.expect(src, TK_ARROW, "'=>'")
-    p.emitParamDefaultsAndDestruct(h, src, &dparams)
     if p.tok.kind == TK_LBRACE {
         p.nextToken(src)
-        p.hoistFunctionDecls(src)
+        p.checkDirectiveStrict(src)
+        p.emitParamDefaultsAndDestruct(h, src, &dparams)
+        p.hoistFunctionDecls(h, src)
         while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, src) }
         p.expect(src, TK_RBRACE, "'}'")
     } else {
+        p.emitParamDefaultsAndDestruct(h, src, &dparams)
         let resReg = p.allocReg()
         p.parseAssignExpr(h, src, resReg, false)
         p.emit3(js_value.OP_RET, resReg, byte(0), byte(0))
@@ -1891,7 +2291,14 @@ fn (p: mut &Parser) parseExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, 
 }
 
 fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, noIn: bool) {
-    if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "yield") && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_GEN) != u16(0) {
+    let _lv = p.parseAssignExprRetLVal(h, src, dst, noIn)
+}
+
+fn (p: mut &Parser) parseAssignExprRetLVal(h: mut &js_value.JsHeap, src: &[byte], dst: byte, noIn: bool): LVal {
+    let hintName = p.takeFnName()
+    p.lastWasAnonFn = false
+    if p.tok.kind == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "yield") && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_GEN) != u16(0) {
+        if p.fns[p.curFn].inFormalParams { p.fail("Yield expression not allowed in formal parameter") }
         p.nextToken(src)
         var isStar = false
         if !p.tok.hadNewline && p.tok.kind == TK_STAR { isStar = true; p.nextToken(src) }
@@ -1913,7 +2320,7 @@ fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: 
             p.emitSBx(js_value.OP_JMP, byte(0), i32(loopStart - (p.curPc() + 1)))
             p.patchJump(exitJmp, p.curPc())
             p.freeRegs(ym)
-            return
+            return lvNone()
         }
         let ym = p.regMark(); let vReg = p.allocReg()
         if !p.tok.hadNewline && p.tok.kind != TK_SEMI && p.tok.kind != TK_RBRACE && p.tok.kind != TK_RPAREN && p.tok.kind != TK_RBRACK && p.tok.kind != TK_COMMA && p.tok.kind != TK_COLON && p.tok.kind != TK_EOF {
@@ -1921,13 +2328,14 @@ fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: 
         } else { p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0)) }
         p.emit3(js_value.OP_YIELD, dst, vReg, byte(0))
         p.freeRegs(ym)
-        return
+        return lvNone()
     }
     if p.tok.kind == TK_IDENT {
         let nxt = p.peekNextToken(src)
         if nxt.kind == TK_ARROW && !nxt.hadNewline {
-            p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, false, true)))
-            return
+            p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, false, true, hintName)))
+            p.lastWasAnonFn = true
+            return lvNone()
         }
     }
     if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "async") {
@@ -1937,19 +2345,22 @@ fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: 
             if nxt.kind == TK_IDENT {
                 let nxt2 = p.peekNextToken(src)
                 if !nxt2.hadNewline && nxt2.kind == TK_ARROW {
-                    p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, true, true)))
-                    return
+                    p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, true, true, hintName)))
+                    p.lastWasAnonFn = true
+                    return lvNone()
                 }
             } else if p.isArrowParen(src) {
-                p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, true, false)))
-                return
+                p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, true, false, hintName)))
+                p.lastWasAnonFn = true
+                return lvNone()
             }
             p.restoreMark(m)
         }
     }
     if p.tok.kind == TK_LPAREN && p.isArrowParen(src) {
-        p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, false, false)))
-        return
+        p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, false, false, hintName)))
+        p.lastWasAnonFn = true
+        return lvNone()
     }
     if (p.tok.kind == TK_LBRACK && p.isDestructAssign(src, byte(91), byte(93))) ||
        (p.tok.kind == TK_LBRACE && p.isDestructAssign(src, byte(123), byte(125))) {
@@ -1962,21 +2373,31 @@ fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: 
         p.parseAssignExpr(h, src, dst, noIn)
         let afterRhs = p.saveMark()
         p.restoreMark(patMark); p.parseDestructPattern(h, src, dst, byte(0)); p.restoreMark(afterRhs)
-        return
+        return lvNone()
     }
 
     let lvMark = p.regMark()
+    p.pendingFnName = hintName
     let lv = p.parseCondExpr(h, src, dst, noIn)
+    p.pendingFnName = js_value.NO_IDX
     let op = p.tok.kind
-    if !isAssignOp(op) { p.freeRegs(lvMark); return }
-    if lv.kind == LV_NONE { p.fail("invalid assignment target"); p.freeRegs(lvMark); return }
+    if !isAssignOp(op) { p.freeRegs(lvMark); return lv }
+    p.lastWasAnonFn = false
+    if lv.kind == LV_NONE { p.fail("invalid assignment target"); p.freeRegs(lvMark); return lvNone() }
+    p.checkStrictTarget(lv)
     p.nextToken(src)
 
+    var assignNameId = js_value.NO_IDX
+    if lv.idLen > 0 && (op == TK_ASSIGN || op == TK_AND_EQ || op == TK_OR_EQ || op == TK_NULLISH_EQ) {
+        let anm = tokStr(src, Token{kind: TK_IDENT, start: lv.idStart, length: lv.idLen, line: u32(0), hadNewline: false, hasEscape: lv.idEsc})
+        assignNameId = h.internProp(&anm)
+    }
     if op == TK_ASSIGN {
+        p.pendingFnName = assignNameId
         p.parseAssignExpr(h, src, dst, noIn)
         p.emitStoreLVal(lv, dst)
         p.freeRegs(lvMark)
-        return
+        return lvNone()
     }
     if op == TK_AND_EQ || op == TK_OR_EQ || op == TK_NULLISH_EQ {
         var skip = 0
@@ -1987,11 +2408,12 @@ fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: 
             skip = p.emitJmp(js_value.OP_JMP, byte(0), i32(0))
             p.patchJump(doRhs, p.curPc())
         }
+        p.pendingFnName = assignNameId
         p.parseAssignExpr(h, src, dst, noIn)
         p.emitStoreLVal(lv, dst)
         p.patchJump(skip, p.curPc())
         p.freeRegs(lvMark)
-        return
+        return lvNone()
     }
     let rhsMark = p.regMark()
     let rhsReg = p.allocReg()
@@ -2012,11 +2434,13 @@ fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: 
     p.freeRegs(rhsMark)
     p.emitStoreLVal(lv, dst)
     p.freeRegs(lvMark)
+    return lvNone()
 }
 
 fn (p: mut &Parser) parseCondExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, noIn: bool): LVal {
     let lv = p.parseBinary(h, src, dst, 1, noIn)
     if p.tok.kind != TK_QUESTION { return lv }
+    p.pendingFnName = js_value.NO_IDX
     p.nextToken(src)
     let elseJmp = p.emitJmp(js_value.OP_JMP_IF_FALSE, dst, i32(0))
     p.parseAssignExpr(h, src, dst, false)
@@ -2025,6 +2449,7 @@ fn (p: mut &Parser) parseCondExpr(h: mut &js_value.JsHeap, src: &[byte], dst: by
     p.patchJump(elseJmp, p.curPc())
     p.parseAssignExpr(h, src, dst, noIn)
     p.patchJump(endJmp, p.curPc())
+    p.lastWasAnonFn = false
     return lvNone()
 }
 
@@ -2078,6 +2503,7 @@ fn (p: mut &Parser) parseBinary(h: mut &js_value.JsHeap, src: &[byte], dst: byte
     let lhsStart = p.curPc()
     var lv = lvNone()
     if p.tok.kind == TK_HASH_IDENT && !noIn && minPrec <= 7 && p.peekNextKind(src) == TK_IN {
+        p.checkPrivNameInScope(src, p.tok)
         let ht = p.tok; p.nextToken(src)
         p.emitBx(js_value.OP_LOAD_CONST, dst, p.addPrivStrConst(h, src, ht))
     } else {
@@ -2087,7 +2513,7 @@ fn (p: mut &Parser) parseBinary(h: mut &js_value.JsHeap, src: &[byte], dst: byte
         let op = p.tok.kind
         let prec = binaryPrec(op, noIn)
         if prec < minPrec { break }
-        lv = lvNone()
+        lv = lvNone(); p.pendingFnName = js_value.NO_IDX; p.lastWasAnonFn = false
         p.nextToken(src)
         if op == TK_NULLISH {
             let doRhs = p.emitJmp(js_value.OP_JMP_IF_NULLISH, dst, i32(0))
@@ -2095,12 +2521,14 @@ fn (p: mut &Parser) parseBinary(h: mut &js_value.JsHeap, src: &[byte], dst: byte
             p.patchJump(doRhs, p.curPc())
             let _r = p.parseBinary(h, src, dst, prec + 1, noIn)
             p.patchJump(skip, p.curPc())
+            p.lastWasAnonFn = false
             continue
         }
         if op == TK_OR || op == TK_AND {
             let skip = p.emitJmp(if op == TK_OR { js_value.OP_JMP_IF_TRUE } else { js_value.OP_JMP_IF_FALSE }, dst, i32(0))
             let _r = p.parseBinary(h, src, dst, prec + 1, noIn)
             p.patchJump(skip, p.curPc())
+            p.lastWasAnonFn = false
             continue
         }
         let nextPrec = if op == TK_POW { prec } else { prec + 1 }
@@ -2128,20 +2556,38 @@ fn (p: mut &Parser) parseBinary(h: mut &js_value.JsHeap, src: &[byte], dst: byte
         }
         p.emit3(binaryOpcode(op), dst, lhsReg, rhsReg)
         p.freeRegs(mark)
+        p.lastWasAnonFn = false
     }
     return lv
 }
 
 fn (p: mut &Parser) parseUnary(h: mut &js_value.JsHeap, src: &[byte], dst: byte): LVal {
     let k = p.tok.kind
-    if k == TK_BANG || k == TK_TILDE || k == TK_MINUS || k == TK_TYPEOF || k == TK_VOID {
+    if k == TK_TYPEOF || k == TK_BANG || k == TK_TILDE || k == TK_MINUS || k == TK_VOID || k == TK_PLUS || k == TK_DELETE || k == TK_INC || k == TK_DEC || (k == TK_IDENT && tokEq(src, p.tok, "await")) {
+        p.pendingFnName = js_value.NO_IDX
+    }
+    if k == TK_TYPEOF {
+        p.nextToken(src)
+        let codeStart = len(p.fns[p.curFn].code)
+        let lv = p.parseUnary(h, src, dst)
+        if lv.kind == LV_GLOBAL && len(p.fns[p.curFn].code) == codeStart + 2 {
+            let w0 = p.fns[p.curFn].code[codeStart]
+            if js_value.opOf(w0) == js_value.OP_GET_GLOBAL_IC {
+                p.fns[p.curFn].code[codeStart] = js_value.packABC(js_value.OP_GET_GLOBAL_IC, js_value.regA(w0), byte(1), js_value.regC(w0))
+            }
+        }
+        p.emit3(js_value.OP_TYPEOF, dst, dst, byte(0))
+        p.lastWasAnonFn = false
+        return lvNone()
+    }
+    if k == TK_BANG || k == TK_TILDE || k == TK_MINUS || k == TK_VOID {
         p.nextToken(src)
         let _u = p.parseUnary(h, src, dst)
         if k == TK_BANG { p.emit3(js_value.OP_NOT, dst, dst, byte(0)) }
         else if k == TK_TILDE { p.emit3(js_value.OP_BIT_NOT, dst, dst, byte(0)) }
         else if k == TK_MINUS { p.emit3(js_value.OP_NEG, dst, dst, byte(0)) }
-        else if k == TK_TYPEOF { p.emit3(js_value.OP_TYPEOF, dst, dst, byte(0)) }
         else { p.emit3(js_value.OP_LOAD_UNDEF, dst, byte(0), byte(0)) }
+        p.lastWasAnonFn = false
         return lvNone()
     }
     if k == TK_PLUS {
@@ -2151,12 +2597,17 @@ fn (p: mut &Parser) parseUnary(h: mut &js_value.JsHeap, src: &[byte], dst: byte)
         p.emitSBx(js_value.OP_LOAD_INT, z, i32(0))
         p.emit3(js_value.OP_SUB, dst, dst, z)
         p.freeRegs(mark)
+        p.lastWasAnonFn = false
         return lvNone()
     }
     if k == TK_DELETE {
         p.nextToken(src)
         let mark = p.regMark()
         let lv = p.parseUnary(h, src, dst)
+        if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) &&
+           (lv.kind == LV_LOCAL || lv.kind == LV_UPVAL || lv.kind == LV_GLOBAL || lv.kind == LV_UPVAL_PROP) {
+            p.fail("Delete of an unqualified identifier in strict mode")
+        }
         if lv.kind == LV_PROP {
             let kReg = p.allocReg()
             p.emitBx(js_value.OP_LOAD_CONST, kReg, lv.idx)
@@ -2164,27 +2615,29 @@ fn (p: mut &Parser) parseUnary(h: mut &js_value.JsHeap, src: &[byte], dst: byte)
         } else if lv.kind == LV_ELEM { p.emit3(js_value.OP_DEL_PROP, dst, lv.objReg, lv.keyReg) }
         else { p.emit3(js_value.OP_LOAD_TRUE, dst, byte(0), byte(0)) }
         p.freeRegs(mark)
+        p.lastWasAnonFn = false
         return lvNone()
     }
-    if k == TK_IDENT && tokEq(src, p.tok, "await") {
-        let nxt = p.peekNextKind(src)
-        if nxt != TK_SEMI && nxt != TK_COMMA && nxt != TK_RPAREN && nxt != TK_RBRACK && nxt != TK_RBRACE && nxt != TK_EOF && !isAssignOp(nxt) {
-            p.nextToken(src)
-            let _u = p.parseUnary(h, src, dst)
-            p.emit3(js_value.OP_AWAIT, dst, dst, byte(0))
-            return lvNone()
-        }
+    if k == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "await") && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_ASYNC) != u16(0) {
+        if p.fns[p.curFn].inFormalParams { p.fail("Await expression not allowed in formal parameter") }
+        p.nextToken(src)
+        let _u = p.parseUnary(h, src, dst)
+        p.emit3(js_value.OP_AWAIT, dst, dst, byte(0))
+        p.lastWasAnonFn = false
+        return lvNone()
     }
     if k == TK_INC || k == TK_DEC {
         p.nextToken(src)
         let mark = p.regMark()
         let lv = p.parseUnary(h, src, dst)
         if lv.kind == LV_NONE { p.fail("invalid prefix update target"); p.freeRegs(mark); return lvNone() }
+        p.checkStrictTarget(lv)
         let one = p.allocReg()
         p.emitSBx(js_value.OP_LOAD_INT, one, i32(1))
         p.emit3(if k == TK_INC { js_value.OP_ADD } else { js_value.OP_SUB }, dst, dst, one)
         p.emitStoreLVal(lv, dst)
         p.freeRegs(mark)
+        p.lastWasAnonFn = false
         return lvNone()
     }
     return p.parsePostfix(h, src, dst)
@@ -2244,9 +2697,13 @@ fn (p: mut &Parser) parseCallArgs(h: mut &js_value.JsHeap, src: &[byte], baseReg
 fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byte): LVal {
     var isNew = false
     if p.tok.kind == TK_NEW {
+        p.pendingFnName = js_value.NO_IDX
         p.nextToken(src)
         if p.tok.kind == TK_DOT {
-            p.nextToken(src); if isKeywordOrIdent(p.tok.kind) { p.nextToken(src) }
+            p.nextToken(src)
+            if p.fns[p.curFn].isScript { p.fail("new.target expression is not allowed here") }
+            if p.tok.hasEscape || !tokEq(src, p.tok, "target") { p.fail("expected 'target' after 'new.'") }
+            if isKeywordOrIdent(p.tok.kind) { p.nextToken(src) }
             let ntMark = p.regMark(); let ntBase = p.allocReg()
             p.emitPropIc(js_value.OP_GET_GLOBAL_IC, ntBase, byte(0), byte(0), p.addInternalGlobalConst(h, "__new_target__"))
             p.emit3(js_value.OP_CALL, dst, ntBase, byte(0))
@@ -2262,13 +2719,18 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
     if p.tok.kind == TK_SUPER {
         p.nextToken(src)
         if p.tok.kind == TK_DOT {
+            if !p.fns[p.curFn].allowSuperProp { p.fail("'super' property access unexpected here") }
+            if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_DERIVED) != u16(0) { p.emit3(js_value.OP_TDZ, byte(0), byte(3), byte(0)) }
             p.nextToken(src)
+            if p.tok.kind == TK_HASH_IDENT { p.fail("Private fields cannot be accessed on super") }
             let propC = if p.tok.kind == TK_HASH_IDENT { p.addPrivStrConst(h, src, p.tok) }
                         else { p.addSpanStrConst(h, src, p.tok.start, p.tok.length, p.tok.hasEscape) }
             p.nextToken(src)
             p.emitPropIc(js_value.OP_SUPER_GET, dst, byte(0), byte(0), propC)
             hasThisObj = true; thisObjReg = byte(0)
         } else if p.tok.kind == TK_LBRACK {
+            if !p.fns[p.curFn].allowSuperProp { p.fail("'super' property access unexpected here") }
+            if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_DERIVED) != u16(0) { p.emit3(js_value.OP_TDZ, byte(0), byte(3), byte(0)) }
             p.nextToken(src)
             let sMark = p.regMark(); let sBase = p.allocRegs(3)
             p.emitPropIc(js_value.OP_GET_GLOBAL_IC, sBase, byte(0), byte(0), p.addInternalGlobalConst(h, "__super_get_elem__"))
@@ -2279,11 +2741,12 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
             p.freeRegs(sMark)
             hasThisObj = true; thisObjReg = byte(0)
         } else if p.tok.kind == TK_LPAREN {
+            if !p.fns[p.curFn].allowSuperCall { p.fail("'super' call unexpected here") }
             let cMark = p.regMark(); let base = p.allocReg()
             p.emitPropIc(js_value.OP_GET_GLOBAL_IC, base, byte(0), byte(0), p.addInternalGlobalConst(h, "__super_call__"))
             p.parseCallArgs(h, src, base, false, false, dst)
             p.freeRegs(cMark)
-        } else { p.emit3(js_value.OP_LOAD_UNDEF, dst, byte(0), byte(0)) }
+        } else { p.fail("'super' keyword unexpected here") }
     } else {
         lv = p.parsePrimary(h, src, dst)
     }
@@ -2316,27 +2779,28 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
                 p.parseExpr(h, src, chainKeyReg, false)
                 p.expect(src, TK_RBRACK, "']'")
                 if p.tok.kind == TK_ASSIGN && len(optJmps) == 0 && !isNew {
-                    lv = LVal{kind: LV_ELEM, reg: byte(0), objReg: chainObjReg, keyReg: chainKeyReg, idx: u16(0)}
-                    hasThisObj = false; break
+                    lv = LVal{kind: LV_ELEM, reg: byte(0), objReg: chainObjReg, keyReg: chainKeyReg, idx: u16(0), isConst: false, isTdz: false, isEvalOrArgs: false, idStart: 0, idLen: 0, idEsc: false}
+                    hasThisObj = false; p.lastWasAnonFn = false; break
                 }
                 p.emit3(js_value.OP_GET_ELEM, dst, chainObjReg, chainKeyReg)
-                hasThisObj = true; thisObjReg = chainObjReg
-                lv = if len(optJmps) == 0 { LVal{kind: LV_ELEM, reg: byte(0), objReg: chainObjReg, keyReg: chainKeyReg, idx: u16(0)} } else { lvNone() }
+                hasThisObj = true; thisObjReg = chainObjReg; p.lastWasAnonFn = false
+                lv = if len(optJmps) == 0 { LVal{kind: LV_ELEM, reg: byte(0), objReg: chainObjReg, keyReg: chainKeyReg, idx: u16(0), isConst: false, isTdz: false, isEvalOrArgs: false, idStart: 0, idLen: 0, idEsc: false} } else { lvNone() }
                 continue
             }
             if !isOpt { p.nextToken(src) }
             if !isKeywordOrIdent(p.tok.kind) && p.tok.kind != TK_HASH_IDENT { p.fail("expected property name"); break }
+            if p.tok.kind == TK_HASH_IDENT { p.checkPrivNameInScope(src, p.tok) }
             let propC = if p.tok.kind == TK_HASH_IDENT { p.addPrivStrConst(h, src, p.tok) }
                         else { p.addSpanStrConst(h, src, p.tok.start, p.tok.length, p.tok.hasEscape) }
             p.nextToken(src)
             p.emit3(js_value.OP_MOV, chainObjReg, dst, byte(0))
             if p.tok.kind == TK_ASSIGN && len(optJmps) == 0 && !isNew {
-                lv = LVal{kind: LV_PROP, reg: byte(0), objReg: chainObjReg, keyReg: byte(0), idx: propC}
-                hasThisObj = false; break
+                lv = LVal{kind: LV_PROP, reg: byte(0), objReg: chainObjReg, keyReg: byte(0), idx: propC, isConst: false, isTdz: false, isEvalOrArgs: false, idStart: 0, idLen: 0, idEsc: false}
+                hasThisObj = false; p.lastWasAnonFn = false; break
             }
             p.emitPropIc(js_value.OP_GET_PROP_IC, dst, chainObjReg, byte(0), propC)
-            hasThisObj = true; thisObjReg = chainObjReg
-            lv = if len(optJmps) == 0 { LVal{kind: LV_PROP, reg: byte(0), objReg: chainObjReg, keyReg: byte(0), idx: propC} } else { lvNone() }
+            hasThisObj = true; thisObjReg = chainObjReg; p.lastWasAnonFn = false
+            lv = if len(optJmps) == 0 { LVal{kind: LV_PROP, reg: byte(0), objReg: chainObjReg, keyReg: byte(0), idx: propC, isConst: false, isTdz: false, isEvalOrArgs: false, idStart: 0, idLen: 0, idEsc: false} } else { lvNone() }
             continue
         }
         if k == TK_LPAREN {
@@ -2350,7 +2814,7 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
                 if hasThisObj { p.emit3(js_value.OP_MOV, base + byte(1), thisObjReg, byte(0)) }
                 p.parseCallArgs(h, src, base, hasThisObj, false, dst)
             }
-            p.freeRegs(cMark); hasThisObj = false; lv = lvNone(); continue
+            p.freeRegs(cMark); hasThisObj = false; lv = lvNone(); p.lastWasAnonFn = false; continue
         }
         if k == TK_TMPL_NO_SUB || k == TK_TMPL_HEAD {
             let cMark = p.regMark()
@@ -2382,7 +2846,7 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
                 }
             }
             p.emit3(if hasThisObj { js_value.OP_CALL_METHOD } else { js_value.OP_CALL }, dst, base, byte(argc))
-            p.freeRegs(cMark); hasThisObj = false; lv = lvNone(); continue
+            p.freeRegs(cMark); hasThisObj = false; lv = lvNone(); p.lastWasAnonFn = false; continue
         }
         break
     }
@@ -2391,7 +2855,7 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
         let cMark = p.regMark(); let base = p.allocReg()
         p.emit3(js_value.OP_MOV, base, dst, byte(0))
         p.emit3(js_value.OP_NEW_CALL, dst, base, byte(0))
-        p.freeRegs(cMark); lv = lvNone()
+        p.freeRegs(cMark); lv = lvNone(); p.lastWasAnonFn = false
     }
     if len(optJmps) > 0 {
         let skipUndef = p.emitJmp(js_value.OP_JMP, byte(0), i32(0))
@@ -2403,16 +2867,18 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
     if (p.tok.kind == TK_INC || p.tok.kind == TK_DEC) && !p.tok.hadNewline {
         let opK = p.tok.kind; p.nextToken(src)
         if lv.kind == LV_NONE { p.fail("invalid postfix update target"); return lvNone() }
+        p.checkStrictTarget(lv)
         let mark = p.regMark(); let one = p.allocReg(); let nw = p.allocReg()
         p.emitSBx(js_value.OP_LOAD_INT, one, i32(1))
         p.emit3(if opK == TK_INC { js_value.OP_ADD } else { js_value.OP_SUB }, nw, dst, one)
         p.emitStoreLVal(lv, nw)
-        p.freeRegs(mark); return lvNone()
+        p.freeRegs(mark); p.lastWasAnonFn = false; return lvNone()
     }
     return lv
 }
 
 fn (p: mut &Parser) parsePrimary(h: mut &js_value.JsHeap, src: &[byte], dst: byte): LVal {
+    let hint = p.takeFnName()
     let k = p.tok.kind
     if k == TK_NUM || k == TK_BIGINT {
         let t = p.tok; p.nextToken(src)
@@ -2433,7 +2899,11 @@ fn (p: mut &Parser) parsePrimary(h: mut &js_value.JsHeap, src: &[byte], dst: byt
     if k == TK_FALSE { p.nextToken(src); p.emit3(js_value.OP_LOAD_FALSE, dst, byte(0), byte(0)); return lvNone() }
     if k == TK_NULL { p.nextToken(src); p.emit3(js_value.OP_LOAD_NULL, dst, byte(0), byte(0)); return lvNone() }
     if k == TK_THIS {
-        p.nextToken(src); if dst != byte(0) { p.emit3(js_value.OP_MOV, dst, byte(0), byte(0)) }; return lvNone()
+        p.nextToken(src)
+        if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_DERIVED) != u16(0) {
+            p.emit3(js_value.OP_TDZ, byte(0), byte(3), byte(0))
+        }
+        if dst != byte(0) { p.emit3(js_value.OP_MOV, dst, byte(0), byte(0)) }; return lvNone()
     }
     if k == TK_SLASH || k == TK_SLASH_EQ {
         let re = p.lexRegexLiteral(src)
@@ -2472,17 +2942,27 @@ fn (p: mut &Parser) parsePrimary(h: mut &js_value.JsHeap, src: &[byte], dst: byt
         }
         return lvNone()
     }
-    if k == TK_LPAREN { p.nextToken(src); p.parseExpr(h, src, dst, false); p.expect(src, TK_RPAREN, "')'"); return lvNone() }
+    if k == TK_LPAREN {
+        p.nextToken(src)
+        p.pendingFnName = hint
+        let innerLv = p.parseAssignExprRetLVal(h, src, dst, false)
+        let innerAnon = p.lastWasAnonFn
+        var hasComma = false
+        while p.tok.kind == TK_COMMA && !p.hasErr { hasComma = true; p.nextToken(src); p.parseAssignExpr(h, src, dst, false) }
+        p.expect(src, TK_RPAREN, "')'")
+        p.lastWasAnonFn = !hasComma && innerAnon
+        return if hasComma { lvNone() } else { innerLv }
+    }
     if k == TK_LBRACK { p.parseArrayLiteral(h, src, dst); return lvNone() }
     if k == TK_LBRACE { p.parseObjectLiteral(h, src, dst); return lvNone() }
-    if k == TK_FUNCTION { p.parseFunctionExpr(h, src, dst, false); return lvNone() }
-    if k == TK_CLASS { p.parseClassExpr(h, src, dst); return lvNone() }
+    if k == TK_FUNCTION { p.parseFunctionExpr(h, src, dst, false, hint); return lvNone() }
+    if k == TK_CLASS { p.parseClassExpr(h, src, dst, hint); return lvNone() }
     if k == TK_IMPORT {
         p.nextToken(src)
         if p.tok.kind == TK_DOT {
             p.nextToken(src)
             if isKeywordOrIdent(p.tok.kind) { p.nextToken(src) }
-            p.emitPropIc(js_value.OP_GET_GLOBAL_IC, dst, byte(0), byte(0), p.addStrConst(h, "__import_meta__"))
+            p.emitPropIc(js_value.OP_GET_GLOBAL_IC, dst, byte(1), byte(0), p.addStrConst(h, "__import_meta__"))
             return lvNone()
         }
         if p.tok.kind == TK_LPAREN {
@@ -2494,11 +2974,12 @@ fn (p: mut &Parser) parsePrimary(h: mut &js_value.JsHeap, src: &[byte], dst: byt
         p.fail("expected '(' or '.' after import"); return lvNone()
     }
     if k == TK_IDENT || k == TK_LET {
-        if k == TK_IDENT && tokEq(src, p.tok, "async") {
+        if k == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "async") {
             let nxt = p.peekNextToken(src)
-            if !nxt.hadNewline && nxt.kind == TK_FUNCTION { p.nextToken(src); p.parseFunctionExpr(h, src, dst, true); return lvNone() }
+            if !nxt.hadNewline && nxt.kind == TK_FUNCTION { p.nextToken(src); p.parseFunctionExpr(h, src, dst, true, hint); return lvNone() }
         }
         let idTok = p.tok; p.nextToken(src)
+        p.checkRefIdent(src, idTok)
         let lv = p.resolveIdent(h, src, idTok)
         if lv.kind == LV_GLOBAL && tokEq(src, idTok, "undefined") {
             p.emit3(js_value.OP_LOAD_UNDEF, dst, byte(0), byte(0)); return lv
@@ -2580,10 +3061,10 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
             continue
         }
         var isAsync = false; var isGen = false; var mKind = byte(0)
-        if p.tok.kind == TK_IDENT {
-            let nxt = p.peekNextKind(src)
+        if p.tok.kind == TK_IDENT && !p.tok.hasEscape {
+            let nxtTok = p.peekNextToken(src); let nxt = nxtTok.kind
             if nxt != TK_COLON && nxt != TK_COMMA && nxt != TK_RBRACE && nxt != TK_LPAREN {
-                if tokEq(src, p.tok, "async") { isAsync = true; p.nextToken(src) }
+                if !nxtTok.hadNewline && tokEq(src, p.tok, "async") { isAsync = true; p.nextToken(src) }
                 else if tokEq(src, p.tok, "get") { mKind = byte(2); p.nextToken(src) }
                 else if tokEq(src, p.tok, "set") { mKind = byte(3); p.nextToken(src) }
             }
@@ -2595,11 +3076,15 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
             let vReg = p.allocReg()
             if p.tok.kind == TK_LPAREN {
                 let fl = js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
-                p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)))
+                let pid = p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)
+                p.checkAccessorParams(h, pid, mKind)
+                p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(pid))
+                p.emit3(js_value.OP_SET_FN_NAME, vReg, kReg, mKind)
                 if mKind == byte(2) || mKind == byte(3) { p.emitDefineComputedAccessor(h, dst, kReg, vReg, mKind) }
                 else { p.emit3(js_value.OP_SET_ELEM, dst, kReg, vReg) }
             } else {
                 p.expect(src, TK_COLON, "':'"); p.parseAssignExpr(h, src, vReg, false)
+                if p.lastWasAnonFn { p.emit3(js_value.OP_SET_FN_NAME, vReg, kReg, byte(0)) }
                 p.emit3(js_value.OP_SET_ELEM, dst, kReg, vReg)
             }
             p.freeRegs(mark)
@@ -2622,12 +3107,17 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
             var fnNameId = nameId
             if mKind == byte(2) { let gn = "get " + kName; fnNameId = h.internProp(&gn) }
             else if mKind == byte(3) { let sn = "set " + kName; fnNameId = h.internProp(&sn) }
-            p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFunctionFromParams(h, src, fnNameId, fl, true)))
+            let pid = p.parseFunctionFromParams(h, src, fnNameId, fl, true)
+            p.checkAccessorParams(h, pid, mKind)
+            p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(pid))
             p.emitPropIc(js_value.OP_DEFINE_METHOD, dst, vReg, mKind, propC)
         } else if p.tok.kind == TK_COLON {
-            p.nextToken(src); p.parseAssignExpr(h, src, vReg, false)
+            p.nextToken(src)
+            if kName != "__proto__" { p.pendingFnName = nameId }
+            p.parseAssignExpr(h, src, vReg, false)
             p.emitPropIc(js_value.OP_SET_PROP_IC, dst, vReg, byte(0), propC)
         } else {
+            p.checkRefIdent(src, kt)
             p.emitLoadLVal(p.resolveIdent(h, src, kt), vReg)
             p.emitPropIc(js_value.OP_SET_PROP_IC, dst, vReg, byte(0), propC)
         }
@@ -2637,18 +3127,26 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
     p.expect(src, TK_RBRACE, "'}'")
 }
 
-fn (p: mut &Parser) parseFunctionExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, isAsync: bool) {
+fn (p: mut &Parser) parseFunctionExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, isAsync: bool, hintName: u32) {
     p.expect(src, TK_FUNCTION, "'function'")
     var fl = if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }
     if p.tok.kind == TK_STAR { fl |= js_value.FUNC_FLAG_GEN; p.nextToken(src) }
-    var nameId = js_value.NO_IDX
-    if p.tok.kind == TK_IDENT { let nm = tokStr(src, p.tok); nameId = h.internProp(&nm); p.nextToken(src) }
+    var nameId = hintName
+    var wasAnon = true
+    if p.tok.kind == TK_IDENT || p.tok.kind == TK_LET {
+        p.checkBindingIdent(src, p.tok, false, false)
+        let nm = tokStr(src, p.tok); nameId = h.internProp(&nm); wasAnon = false; p.nextToken(src)
+    }
     p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseFunctionFromParams(h, src, nameId, fl, true)))
+    p.lastWasAnonFn = wasAnon
 }
 
-fn (p: mut &Parser) parseFieldInitFn(h: mut &js_value.JsHeap, src: &[byte]): u32 {
+fn (p: mut &Parser) parseFieldInitFn(h: mut &js_value.JsHeap, src: &[byte], fieldNameId: u32): u32 {
     let _pid = p.pushFn(h, js_value.NO_IDX, js_value.FUNC_FLAG_STRICT, false)
+    p.fns[p.curFn].disallowArgs = true
+    p.fns[p.curFn].allowSuperProp = true
     let r = p.allocReg()
+    p.pendingFnName = fieldNameId
     p.parseAssignExpr(h, src, r, false)
     p.emit3(js_value.OP_RET, r, byte(0), byte(0))
     return p.finishFn(h)
@@ -2666,8 +3164,37 @@ fn (p: mut &Parser) emitClassHelperCall(h: mut &js_value.JsHeap, tag: &str, dst:
     p.freeRegs(m)
 }
 
+fn (p: mut &Parser) checkPrivNameInScope(src: &[byte], t: Token) {
+    let nm = tokStr(src, t)
+    for i in 0..len(p.privScopes) {
+        if p.privScopes[i].has(&nm) { return }
+    }
+    p.fail("Private field '" + nm + "' must be declared in an enclosing class")
+}
+
+fn (p: mut &Parser) scanClassPrivNames(src: &[byte]): FastMap[str, bool] {
+    let mark = p.saveMark()
+    var out = newFastMap[str, bool]()
+    var prevWasDot = false
+    while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr {
+        let k = p.tok.kind
+        if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK {
+            if !p.skipBalancedTok(src) { break }
+            prevWasDot = false; continue
+        }
+        if k == TK_TMPL_HEAD { p.skipTemplateFromHead(src); prevWasDot = false; continue }
+        if k == TK_ASSIGN { p.skipInitExpr(src, TK_RBRACE, false); prevWasDot = false; continue }
+        if k == TK_HASH_IDENT && !prevWasDot && p.peekNextKind(src) != TK_IN { out.put(tokStr(src, p.tok), true) }
+        prevWasDot = k == TK_DOT || k == TK_QDOT
+        p.nextToken(src)
+    }
+    p.restoreMark(mark)
+    return out
+}
+
 fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: byte, nameId: u32, hasSuper: bool, superReg: byte, deferStaticInits: bool): bool {
     p.expect(src, TK_LBRACE, "'{'")
+    append(mut &p.privScopes, p.scanClassPrivNames(src))
     let clsId = p.nextClassId; p.nextClassId += 1
     append(mut &p.classIdStack, clsId)
     let defFlags = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_CLASS_CTOR |
@@ -2702,19 +3229,24 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
     p.freeRegs(setupMark)
 
     var actualCtor = defCtorIdx
+    var hasCtor = false
     var hasStaticInits = false
+    var privNames = newFastMap[str, int]()
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr {
         if p.tok.kind == TK_SEMI { p.nextToken(src); continue }
         var isStatic = false; var isAsync = false; var isGen = false; var mKind = byte(0)
-        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "static") {
+        if p.tok.kind == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "static") {
             let nxt = p.peekNextKind(src)
             if nxt == TK_LBRACE {
                 // ES2022 class static initialization block: static { ... }
                 p.nextToken(src)
                 let blkMark = p.regMark()
                 let _spid = p.pushFn(h, js_value.NO_IDX, js_value.FUNC_FLAG_STRICT, false)
+                p.fns[p.curFn].inStaticBlock = true
+                p.fns[p.curFn].disallowArgs = true
+                p.fns[p.curFn].allowSuperProp = true
                 p.expect(src, TK_LBRACE, "'{'")
-                p.hoistFunctionDecls(src)
+                p.hoistFunctionDecls(h, src)
                 while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, src) }
                 p.expect(src, TK_RBRACE, "'}'")
                 let blkProto = p.finishFn(h)
@@ -2729,12 +3261,12 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
             }
             if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE { isStatic = true; mKind = byte(1); p.nextToken(src) }
         }
-        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "async") {
+        if p.tok.kind == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "async") {
             let nxtTok = p.peekNextToken(src)
             let nxt = nxtTok.kind
             if !nxtTok.hadNewline && nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE { isAsync = true; p.nextToken(src) }
         }
-        if p.tok.kind == TK_IDENT && (tokEq(src, p.tok, "get") || tokEq(src, p.tok, "set")) {
+        if p.tok.kind == TK_IDENT && !p.tok.hasEscape && (tokEq(src, p.tok, "get") || tokEq(src, p.tok, "set")) {
             let nxt = p.peekNextKind(src)
             if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE {
                 mKind = if tokEq(src, p.tok, "get") { byte(2) } else { byte(3) }; p.nextToken(src)
@@ -2750,18 +3282,23 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
             let mReg = p.allocReg()
             if p.tok.kind == TK_LPAREN {
                 let fl = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
-                p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)))
+                let pid = p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)
+                p.checkAccessorParams(h, pid, mKind)
+                p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(pid))
+                p.emit3(js_value.OP_SET_FN_NAME, mReg, kReg, if mKind == byte(2) || mKind == byte(3) { mKind } else { byte(0) })
                 let kindReg = p.allocReg(); let tmp = p.allocReg()
                 p.emitSBx(js_value.OP_LOAD_INT, kindReg, i32(int(mKind)))
                 p.emitClassHelperCall(h, "__cls_comp__", tmp, targetObj, kReg, mReg, kindReg, 4)
             } else {
+                if isAsync || isGen || mKind == byte(2) || mKind == byte(3) { p.fail("Expected '(' for class method") }
                 if p.tok.kind == TK_ASSIGN {
                     p.nextToken(src)
-                    p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(p.parseFieldInitFn(h, src)))
+                    p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(p.parseFieldInitFn(h, src, js_value.NO_IDX)))
                 } else {
                     p.emit3(js_value.OP_LOAD_UNDEF, mReg, byte(0), byte(0))
                 }
-                p.consumeSemi(src)
+                if p.tok.kind == TK_SEMI { p.nextToken(src) }
+                else if p.tok.kind != TK_RBRACE && !p.tok.hadNewline { p.fail("Expected ';' or newline after class field") }
                 let tmp = p.allocReg()
                 if isStatic {
                     let fls = p.allocReg(); p.emit3(js_value.OP_LOAD_FALSE, fls, byte(0), byte(0))
@@ -2788,13 +3325,31 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
                      else { p.addSpanStrConst(h, src, mt.start, mt.length, mt.hasEscape) }
         p.nextToken(src)
 
+        if isStatic && mName == "prototype" && p.tok.kind == TK_LPAREN { p.fail("Classes may not have a static method named 'prototype'") }
+        if mt.kind == TK_HASH_IDENT {
+            if mName == "#constructor" { p.fail("Classes may not have a private element named '#constructor'") }
+            let curBit = if p.tok.kind == TK_LPAREN && mKind == byte(2) { if isStatic { 8 } else { 2 } }
+                         else if p.tok.kind == TK_LPAREN && mKind == byte(3) { if isStatic { 16 } else { 4 } }
+                         else { 1 }
+            let prev = privNames.getOr(&mName, 0)
+            if prev != 0 {
+                let validPair = (prev == 2 && curBit == 4) || (prev == 4 && curBit == 2) || (prev == 8 && curBit == 16) || (prev == 16 && curBit == 8)
+                if !validPair { p.fail("Duplicate private identifier '" + mName + "'") }
+            }
+            privNames.put(mName.clone(), prev | curBit)
+        }
+
         if p.tok.kind == TK_LPAREN {
-            if !isStatic && mKind == byte(0) && !isAsync && !isGen && mName == "constructor" {
+            if !isStatic && mName == "constructor" {
+                if isAsync || isGen || mKind == byte(2) || mKind == byte(3) { p.fail("Class constructor may not be an accessor, generator, or async method") }
+                if hasCtor { p.fail("A class may only have one constructor") }
+                hasCtor = true
                 let cFl = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_CLASS_CTOR | (if hasSuper { js_value.FUNC_FLAG_DERIVED } else { u16(0) })
                 actualCtor = p.parseFunctionFromParams(h, src, nameId, cFl, true)
             } else {
                 let fl = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
                 let pid = p.parseFunctionFromParams(h, src, mNameId, fl, true)
+                p.checkAccessorParams(h, pid, mKind)
                 let mReg = p.allocReg()
                 p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(pid))
                 if mt.kind == TK_HASH_IDENT && !isStatic {
@@ -2808,15 +3363,18 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
                 }
             }
         } else {
+            if isAsync || isGen || mKind == byte(2) || mKind == byte(3) { p.fail("Expected '(' for class method") }
+            if mName == "constructor" { p.fail("Classes may not have a field named 'constructor'") }
             let kReg = p.allocReg(); let vReg = p.allocReg(); let tmp = p.allocReg()
             p.emitBx(js_value.OP_LOAD_CONST, kReg, mPropC)
             if p.tok.kind == TK_ASSIGN {
                 p.nextToken(src)
-                p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFieldInitFn(h, src)))
+                p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFieldInitFn(h, src, mNameId)))
             } else {
                 p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0))
             }
-            p.consumeSemi(src)
+            if p.tok.kind == TK_SEMI { p.nextToken(src) }
+            else if p.tok.kind != TK_RBRACE && !p.tok.hadNewline { p.fail("Expected ';' or newline after class field") }
             if isStatic {
                 let fls = p.allocReg(); p.emit3(js_value.OP_LOAD_FALSE, fls, byte(0), byte(0))
                 p.emitClassHelperCall(h, "__cls_stinit__", tmp, dst, kReg, vReg, fls, 4)
@@ -2829,6 +3387,7 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
         p.freeRegs(mMark)
     }
     let _popCls = pop(mut &p.classIdStack)
+    let _popPriv = pop(mut &p.privScopes)
     p.expect(src, TK_RBRACE, "'}'")
     p.fns[p.curFn].code[ctorPc] = js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(actualCtor))
     if hasStaticInits && !deferStaticInits {
@@ -2839,10 +3398,13 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
     return hasStaticInits
 }
 
-fn (p: mut &Parser) parseClassExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte) {
+fn (p: mut &Parser) parseClassExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, hintName: u32) {
     p.expect(src, TK_CLASS, "'class'")
-    var nameId = js_value.NO_IDX; var innerName = ""; var hasInner = false
-    if p.tok.kind == TK_IDENT { innerName = tokStr(src, p.tok); nameId = h.internProp(&innerName); hasInner = true; p.nextToken(src) }
+    var nameId = hintName; var innerName = ""; var hasInner = false
+    if p.tok.kind == TK_IDENT || p.tok.kind == TK_LET {
+        p.checkBindingIdent(src, p.tok, true, true)
+        innerName = tokStr(src, p.tok); nameId = h.internProp(&innerName); hasInner = true; p.nextToken(src)
+    }
     let mark = p.regMark(); var hasSuper = false; var superReg = byte(0)
     if p.tok.kind == TK_EXTENDS { p.nextToken(src); hasSuper = true; superReg = p.allocReg(); let _u = p.parseUnary(h, src, superReg) }
     if hasInner {
@@ -2855,6 +3417,7 @@ fn (p: mut &Parser) parseClassExpr(h: mut &js_value.JsHeap, src: &[byte], dst: b
         let _hs = p.parseClassBody(h, src, dst, nameId, hasSuper, superReg, false)
     }
     p.freeRegs(mark)
+    p.lastWasAnonFn = !hasInner
 }
 
 // ---------------------------------------------------------------- Statements
@@ -2885,6 +3448,7 @@ fn (p: mut &Parser) emitActiveFinallies(h: mut &js_value.JsHeap, src: &[byte]) {
 
 fn (p: mut &Parser) parseBlock(h: mut &js_value.JsHeap, src: &[byte]) {
     p.expect(src, TK_LBRACE, "'{'"); p.beginScope()
+    p.hoistBlockDecls(h, src, false)
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, src) }
     p.expect(src, TK_RBRACE, "'}'"); p.endScope()
 }
@@ -2901,30 +3465,59 @@ fn (p: mut &Parser) parseVarDecl(h: mut &js_value.JsHeap, src: &[byte], declKind
             p.pos = skip.endPos; p.line = skip.endLine; p.nextToken(src)
             let mark = p.regMark(); let initReg = p.allocReg()
             if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, initReg, !allowIn) }
-            else { p.emit3(js_value.OP_LOAD_UNDEF, initReg, byte(0), byte(0)) }
+            else {
+                if declKind == byte(3) { p.fail("Missing initializer in const declaration"); p.freeRegs(mark); return }
+                p.emit3(js_value.OP_LOAD_UNDEF, initReg, byte(0), byte(0))
+            }
             let afterInit = p.saveMark()
             p.restoreMark(patMark); p.parseDestructPattern(h, src, initReg, declKind); p.restoreMark(afterInit)
             p.freeRegs(mark)
         } else if isKeywordOrIdent(p.tok.kind) {
-            let idTok = p.tok; let nm = tokStr(src, idTok); p.nextToken(src)
-            if declKind == byte(1) && p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0 {
-                let mark = p.regMark(); let vReg = p.allocReg()
-                if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, vReg, !allowIn) }
-                else { p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0)) }
-                p.emitPropIc(js_value.OP_SET_GLOBAL_IC, vReg, byte(1), byte(0), p.addSpanStrConst(h, src, idTok.start, idTok.length, false))
-                p.freeRegs(mark)
+            let idTok = p.tok
+            p.checkBindingIdent(src, idTok, declKind == byte(2) || declKind == byte(3), false)
+            let nm = tokStr(src, idTok); let nmId = h.internProp(&nm); p.nextToken(src)
+            if declKind == byte(1) && p.fns[p.curFn].isScript {
+                if p.tok.kind == TK_ASSIGN {
+                    let mark = p.regMark(); let vReg = p.allocReg()
+                    p.nextToken(src); p.pendingFnName = nmId; p.parseAssignExpr(h, src, vReg, !allowIn)
+                    p.emitPropIc(js_value.OP_SET_GLOBAL_IC, vReg, byte(1), byte(0), p.addSpanStrConst(h, src, idTok.start, idTok.length, idTok.hasEscape))
+                    p.freeRegs(mark)
+                } else {
+                    p.emitPropIc(js_value.OP_SET_GLOBAL_IC, byte(0), byte(2), byte(0), p.addSpanStrConst(h, src, idTok.start, idTok.length, idTok.hasEscape))
+                }
             } else {
-                let r = if declKind == byte(1) { p.declareVarLocal(&nm) } else { p.declareLocal(&nm, declKind == byte(3)) }
+                var r = byte(0)
+                if declKind == byte(1) { r = p.declareVarLocal(&nm) }
+                else {
+                    let existing = p.findLocalAtDepth(&nm, p.fns[p.curFn].scopeDepth)
+                    if existing >= 0 { r = p.fns[p.curFn].locals[existing].reg }
+                    else { r = p.declareLexTdz(&nm, declKind == byte(3), false) }
+                }
                 if p.isLocalSpilled(&nm) {
                     let mark = p.regMark(); let vReg = p.allocReg()
-                    if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, vReg, !allowIn) }
+                    if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.pendingFnName = nmId; p.parseAssignExpr(h, src, vReg, !allowIn) }
+                    else if declKind == byte(3) { p.fail("Missing initializer in const declaration"); p.freeRegs(mark); return }
                     else { p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0)) }
                     p.emitPropIc(js_value.OP_SET_PROP_IC, r, vReg, byte(0), p.addSpanStrConst(h, src, idTok.start, idTok.length, idTok.hasEscape))
                     p.freeRegs(mark)
                 } else {
-                    if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, r, !allowIn) }
-                    else { p.emit3(js_value.OP_LOAD_UNDEF, r, byte(0), byte(0)) }
+                    if p.tok.kind == TK_ASSIGN {
+                        p.nextToken(src)
+                        if declKind == byte(2) || declKind == byte(3) {
+                            let mark = p.regMark(); let tmp = p.allocReg()
+                            p.pendingFnName = nmId; p.parseAssignExpr(h, src, tmp, !allowIn)
+                            p.emit3(js_value.OP_MOV, r, tmp, byte(0))
+                            p.freeRegs(mark)
+                        } else {
+                            p.pendingFnName = nmId; p.parseAssignExpr(h, src, r, !allowIn)
+                        }
+                    } else if declKind == byte(3) {
+                        p.fail("Missing initializer in const declaration"); return
+                    } else if declKind != byte(1) {
+                        p.emit3(js_value.OP_LOAD_UNDEF, r, byte(0), byte(0))
+                    }
                 }
+                if declKind == byte(2) || declKind == byte(3) { p.clearLocalTdz(&nm) }
             }
         } else { p.fail("expected variable name"); return }
         if p.tok.kind == TK_COMMA { p.nextToken(src) } else { break }
@@ -2936,12 +3529,17 @@ fn (p: mut &Parser) parseFunctionDecl(h: mut &js_value.JsHeap, src: &[byte], isA
     var fl = if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }
     if p.tok.kind == TK_STAR { fl |= js_value.FUNC_FLAG_GEN; p.nextToken(src) }
     if !isKeywordOrIdent(p.tok.kind) { p.fail("expected function name"); return }
-    let nameTok = p.tok; let nm = tokStr(src, nameTok); let nameId = h.internProp(&nm)
+    let nameTok = p.tok
+    p.checkBindingIdent(src, nameTok, false, false)
+    let nm = tokStr(src, nameTok); let nameId = h.internProp(&nm)
     p.nextToken(src)
 
     let isTopScript = p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0
+    let isBlockLex = p.fns[p.curFn].scopeDepth > 0 && (isAsync || (fl & js_value.FUNC_FLAG_GEN) != u16(0) || (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0))
     var localReg = byte(0)
-    if !isTopScript { localReg = p.declareVarLocal(&nm) }
+    if !isTopScript {
+        localReg = if isBlockLex { p.declareLocal(&nm, false) } else { p.declareVarLocal(&nm) }
+    }
     let pid = p.parseFunctionFromParams(h, src, nameId, fl, true)
 
     if isTopScript {
@@ -2966,7 +3564,9 @@ fn (p: mut &Parser) parseFunctionDecl(h: mut &js_value.JsHeap, src: &[byte], isA
 fn (p: mut &Parser) parseClassDecl(h: mut &js_value.JsHeap, src: &[byte]) {
     p.expect(src, TK_CLASS, "'class'")
     if !isKeywordOrIdent(p.tok.kind) { p.fail("expected class name"); return }
-    let nameTok = p.tok; let nm = tokStr(src, nameTok); let nameId = h.internProp(&nm)
+    let nameTok = p.tok
+    p.checkBindingIdent(src, nameTok, true, true)
+    let nm = tokStr(src, nameTok); let nameId = h.internProp(&nm)
     p.nextToken(src)
 
     let isTop = p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0
@@ -2975,12 +3575,14 @@ fn (p: mut &Parser) parseClassDecl(h: mut &js_value.JsHeap, src: &[byte]) {
     var dst = byte(0)
     if isTop { dst = p.allocReg() }
     else {
-        let r = p.declareLocal(&nm, false)
+        let existing = p.findLocalAtDepth(&nm, p.fns[p.curFn].scopeDepth)
+        let r = if existing >= 0 { p.fns[p.curFn].locals[existing].reg } else { p.declareLexTdz(&nm, false, false) }
         if p.isLocalSpilled(&nm) { spilled = true; spillTarget = r; dst = p.allocReg() } else { dst = r }
     }
     var hasSuper = false; var superReg = byte(0)
     if p.tok.kind == TK_EXTENDS { p.nextToken(src); hasSuper = true; superReg = p.allocReg(); let _u = p.parseUnary(h, src, superReg) }
     let hasSt = p.parseClassBody(h, src, dst, nameId, hasSuper, superReg, true)
+    if !isTop { p.clearLocalTdz(&nm) }
     if isTop {
         p.emitPropIc(js_value.OP_SET_GLOBAL_IC, dst, byte(1), byte(0), p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape))
     } else if spilled {
@@ -3041,8 +3643,23 @@ fn (p: mut &Parser) parseForStmt(h: mut &js_value.JsHeap, src: &[byte]) {
 
     if isForIn || isForOf {
         p.nextToken(src)
+        if isForOf && declKind == byte(0) && !isForAwait && lhsMark.tok.kind == TK_IDENT && !lhsMark.tok.hasEscape && tokEq(src, lhsMark.tok, "async") {
+            p.fail("The left-hand side of a for-of loop may not be 'async'")
+        }
+        if declKind == byte(2) || declKind == byte(3) {
+            let exprMark = p.saveMark()
+            p.restoreMark(lhsMark)
+            if p.tok.kind == TK_LBRACE { p.hoistDestructNames(h, src, TK_RBRACE, declKind, false, 0) }
+            else if p.tok.kind == TK_LBRACK { p.hoistDestructNames(h, src, TK_RBRACK, declKind, false, 0) }
+            else if isKeywordOrIdent(p.tok.kind) {
+                p.checkBindingIdent(src, p.tok, true, false)
+                let lnm = tokStr(src, p.tok)
+                let _r = p.declareLexTdz(&lnm, declKind == byte(3), false)
+            }
+            p.restoreMark(exprMark)
+        }
         let iterObjReg = p.allocReg()
-        p.parseExpr(h, src, iterObjReg, false)
+        if isForOf { p.parseAssignExpr(h, src, iterObjReg, false) } else { p.parseExpr(h, src, iterObjReg, false) }
         p.expect(src, TK_RPAREN, "')'")
         let afterHeader = p.saveMark()
         let iterReg = p.allocReg(); let valReg = p.allocReg(); let doneReg = p.allocReg()
@@ -3057,7 +3674,7 @@ fn (p: mut &Parser) parseForStmt(h: mut &js_value.JsHeap, src: &[byte]) {
             exitJmp = p.emitJmp(js_value.OP_JMP_IF_TRUE, doneReg, i32(0))
         }
         p.restoreMark(lhsMark); p.parseDestructPattern(h, src, valReg, declKind); p.restoreMark(afterHeader)
-        p.parseStatement(h, src)
+        p.parseSubStatement(h, src, false)
         p.patchLoopContinues(loopStart)
         p.emitSBx(js_value.OP_JMP, byte(0), i32(loopStart - (p.curPc() + 1)))
         p.patchJump(exitJmp, p.curPc())
@@ -3086,7 +3703,7 @@ fn (p: mut &Parser) parseForStmt(h: mut &js_value.JsHeap, src: &[byte]) {
     p.expect(src, TK_RPAREN, "')'")
 
     p.pushLoop(false, -1)
-    p.parseStatement(h, src)
+    p.parseSubStatement(h, src, false)
     let afterBody = p.saveMark()
     p.patchLoopContinues(p.curPc())
     let fiLoop = p.curFn
@@ -3112,7 +3729,7 @@ fn (p: mut &Parser) parseSwitchStmt(h: mut &js_value.JsHeap, src: &[byte]) {
     p.expect(src, TK_SWITCH, "'switch'"); p.expect(src, TK_LPAREN, "'('")
     let mark = p.regMark(); let discReg = p.allocReg()
     p.parseExpr(h, src, discReg, false); p.expect(src, TK_RPAREN, "')'"); p.expect(src, TK_LBRACE, "'{'")
-    p.beginScope(); p.pushLoop(true, -1)
+    p.beginScope(); p.hoistBlockDecls(h, src, false); p.pushLoop(true, -1)
     var prevMiss = -1; var prevBody = false; var hasDef = false; var defPc = -1
 
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr {
@@ -3131,6 +3748,7 @@ fn (p: mut &Parser) parseSwitchStmt(h: mut &js_value.JsHeap, src: &[byte]) {
                 p.parseStatement(h, src)
             }
         } else if p.tok.kind == TK_DEFAULT {
+            if hasDef { p.fail("More than one default clause in switch statement"); break }
             p.nextToken(src); p.expect(src, TK_COLON, "':'")
             let fall = if prevBody { p.emitJmp(js_value.OP_JMP, byte(0), i32(0)) } else { -1 }
             let missOver = p.emitJmp(js_value.OP_JMP, byte(0), i32(0))
@@ -3336,18 +3954,19 @@ fn (p: mut &Parser) parseExportStmt(h: mut &js_value.JsHeap, src: &[byte]) {
                     p.freeRegs(m); return
                 }
             }
-            p.parseFunctionExpr(h, src, r, false)
+            p.parseFunctionExpr(h, src, r, false, h.internProp("default"))
             p.emitSetExport(h, "default", r); p.freeRegs(m); p.consumeSemi(src); return
         }
         if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "async") && p.peekNextKind(src) == TK_FUNCTION {
             p.nextToken(src)
-            p.parseFunctionExpr(h, src, r, true)
+            p.parseFunctionExpr(h, src, r, true, h.internProp("default"))
             p.emitSetExport(h, "default", r); p.freeRegs(m); p.consumeSemi(src); return
         }
         if p.tok.kind == TK_CLASS {
-            p.parseClassExpr(h, src, r)
+            p.parseClassExpr(h, src, r, h.internProp("default"))
             p.emitSetExport(h, "default", r); p.freeRegs(m); p.consumeSemi(src); return
         }
+        p.pendingFnName = h.internProp("default")
         p.parseAssignExpr(h, src, r, false)
         p.emitSetExport(h, "default", r)
         p.freeRegs(m); p.consumeSemi(src); return
@@ -3443,7 +4062,7 @@ fn (p: mut &Parser) parseExportStmt(h: mut &js_value.JsHeap, src: &[byte]) {
         if p.tok.kind == TK_STAR { p.nextToken(src) }
         if isKeywordOrIdent(p.tok.kind) { declGlobalName = tokStr(src, p.tok) }
         p.restoreMark(saveM)
-    } else if dk == TK_VAR && p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0 {
+    } else if dk == TK_VAR || dk == TK_LET || dk == TK_CONST {
         let saveM = p.saveMark(); p.nextToken(src)
         if isKeywordOrIdent(p.tok.kind) { declGlobalName = tokStr(src, p.tok) }
         p.restoreMark(saveM)
@@ -3454,12 +4073,31 @@ fn (p: mut &Parser) parseExportStmt(h: mut &js_value.JsHeap, src: &[byte]) {
         let nm = p.fns[p.curFn].locals[li].name.clone()
         p.emitSetExport(h, &nm, p.fns[p.curFn].locals[li].reg)
     }
-    if len(declGlobalName) > 0 && p.findLocalIn(p.curFn, &declGlobalName) < 0 {
-        let m = p.regMark(); let r = p.allocReg()
-        p.emitPropIc(js_value.OP_GET_GLOBAL_IC, r, byte(0), byte(0), p.addStrConst(h, &declGlobalName))
-        p.emitSetExport(h, &declGlobalName, r)
-        p.freeRegs(m)
+    if len(declGlobalName) > 0 {
+        let li = p.findLocalIn(p.curFn, &declGlobalName)
+        if li >= 0 && li < beforeLocs {
+            p.emitSetExport(h, &declGlobalName, p.fns[p.curFn].locals[li].reg)
+        } else if li < 0 {
+            let m = p.regMark(); let r = p.allocReg()
+            p.emitPropIc(js_value.OP_GET_GLOBAL_IC, r, byte(0), byte(0), p.addStrConst(h, &declGlobalName))
+            p.emitSetExport(h, &declGlobalName, r)
+            p.freeRegs(m)
+        }
     }
+}
+
+fn (p: mut &Parser) parseSubStatement(h: mut &js_value.JsHeap, src: &[byte], allowSloppyFn: bool) {
+    let k = p.tok.kind
+    let isLetDecl = k == TK_LET && (p.peekNextKind(src) == TK_IDENT || p.peekNextKind(src) == TK_LBRACK || p.peekNextKind(src) == TK_LBRACE || p.peekNextKind(src) == TK_LET)
+    if k == TK_CONST || k == TK_CLASS || isLetDecl { p.fail("Lexical declaration cannot appear in a single-statement context"); return }
+    if k == TK_FUNCTION && (p.peekNextKind(src) == TK_STAR || (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) || !allowSloppyFn) {
+        p.fail("Function declaration cannot appear in a single-statement context"); return
+    }
+    if k == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "async") {
+        let nxt = p.peekNextToken(src)
+        if !nxt.hadNewline && nxt.kind == TK_FUNCTION { p.fail("Async function declaration cannot appear in a single-statement context"); return }
+    }
+    p.parseStatement(h, src)
 }
 
 fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
@@ -3477,7 +4115,7 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
     if k == TK_VAR { p.parseVarDecl(h, src, byte(1), true); p.consumeSemi(src); return }
     if k == TK_LET {
         let nxt = p.peekNextKind(src)
-        if nxt == TK_IDENT || nxt == TK_LBRACK || nxt == TK_LBRACE {
+        if nxt == TK_IDENT || nxt == TK_LBRACK || nxt == TK_LBRACE || nxt == TK_LET {
             p.parseVarDecl(h, src, byte(2), true); p.consumeSemi(src); return
         }
     }
@@ -3493,23 +4131,28 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
     if k == TK_SWITCH { p.parseSwitchStmt(h, src); return }
     if k == TK_FOR { p.parseForStmt(h, src); return }
 
-    if k == TK_IDENT && tokEq(src, p.tok, "with") && p.peekNextKind(src) == TK_LPAREN {
+    if k == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "with") && p.peekNextKind(src) == TK_LPAREN {
+        if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) {
+            p.fail("Strict mode code may not include a with statement"); return
+        }
         p.nextToken(src); p.expect(src, TK_LPAREN, "'('")
         let m = p.regMark(); let r = p.allocReg()
         p.parseExpr(h, src, r, false); p.expect(src, TK_RPAREN, "')'"); p.freeRegs(m)
-        p.parseStatement(h, src); return
+        p.parseSubStatement(h, src, false); return
     }
-    if k == TK_IDENT && tokEq(src, p.tok, "async") {
+    if k == TK_IDENT && !p.tok.hasEscape && tokEq(src, p.tok, "async") {
         let nxt = p.peekNextToken(src)
         if !nxt.hadNewline && nxt.kind == TK_FUNCTION { p.nextToken(src); p.parseFunctionDecl(h, src, true); return }
     }
-    if k == TK_IDENT && p.peekNextKind(src) == TK_COLON {
-        let lbl = tokStr(src, p.tok); p.nextToken(src); p.nextToken(src)
+    if (k == TK_IDENT || k == TK_LET) && p.peekNextKind(src) == TK_COLON {
+        let lblTok = p.tok
+        p.checkRefIdent(src, lblTok)
+        let lbl = tokStr(src, lblTok); p.nextToken(src); p.nextToken(src)
         let nk = p.tok.kind
         let isLoopOrSwitchOrBlock = nk == TK_FOR || nk == TK_WHILE || nk == TK_DO || nk == TK_SWITCH || nk == TK_LBRACE
         p.fns[p.curFn].pendingLabel = lbl
         if !isLoopOrSwitchOrBlock { p.pushLoop(true, -1) }
-        p.parseStatement(h, src)
+        p.parseSubStatement(h, src, true)
         if !isLoopOrSwitchOrBlock { p.popLoopAndPatchBreaks() }
         p.fns[p.curFn].pendingLabel = ""; return
     }
@@ -3518,11 +4161,11 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
         let m = p.regMark(); let cReg = p.allocReg()
         p.parseExpr(h, src, cReg, false); p.expect(src, TK_RPAREN, "')'")
         let elseJmp = p.emitJmp(js_value.OP_JMP_IF_FALSE, cReg, i32(0)); p.freeRegs(m)
-        p.parseStatement(h, src)
+        p.parseSubStatement(h, src, true)
         if p.tok.kind == TK_ELSE {
             p.nextToken(src)
             let endJmp = p.emitJmp(js_value.OP_JMP, byte(0), i32(0))
-            p.patchJump(elseJmp, p.curPc()); p.parseStatement(h, src); p.patchJump(endJmp, p.curPc())
+            p.patchJump(elseJmp, p.curPc()); p.parseSubStatement(h, src, true); p.patchJump(endJmp, p.curPc())
         } else { p.patchJump(elseJmp, p.curPc()) }
         return
     }
@@ -3531,14 +4174,14 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
         let m = p.regMark(); let cReg = p.allocReg()
         p.parseExpr(h, src, cReg, false); p.expect(src, TK_RPAREN, "')'")
         let exitJmp = p.emitJmp(js_value.OP_JMP_IF_FALSE, cReg, i32(0)); p.freeRegs(m)
-        p.pushLoop(false, loopStart); p.parseStatement(h, src)
+        p.pushLoop(false, loopStart); p.parseSubStatement(h, src, false)
         p.patchLoopContinues(loopStart)
         p.emitSBx(js_value.OP_JMP, byte(0), i32(loopStart - (p.curPc() + 1)))
         p.patchJump(exitJmp, p.curPc()); p.popLoopAndPatchBreaks(); return
     }
     if k == TK_DO {
         p.nextToken(src); let loopStart = p.curPc(); p.pushLoop(false, -1)
-        p.parseStatement(h, src); p.expect(src, TK_WHILE, "'while'"); p.expect(src, TK_LPAREN, "'('")
+        p.parseSubStatement(h, src, false); p.expect(src, TK_WHILE, "'while'"); p.expect(src, TK_LPAREN, "'('")
         p.patchLoopContinues(p.curPc())
         let m = p.regMark(); let cReg = p.allocReg()
         p.parseExpr(h, src, cReg, false); p.expect(src, TK_RPAREN, "')'")
@@ -3546,6 +4189,7 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
         p.freeRegs(m); p.popLoopAndPatchBreaks(); p.consumeSemi(src); return
     }
     if k == TK_RETURN {
+        if p.fns[p.curFn].isScript || p.fns[p.curFn].inStaticBlock { p.fail("Illegal return statement"); return }
         p.nextToken(src)
         let m = p.regMark(); let retReg = p.allocReg()
         if p.tok.kind == TK_SEMI || p.tok.kind == TK_RBRACE || p.tok.kind == TK_EOF || p.tok.hadNewline {
@@ -3562,14 +4206,16 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
         p.freeRegs(m); return
     }
     if k == TK_THROW {
-        p.nextToken(src); let m = p.regMark(); let er = p.allocReg()
+        p.nextToken(src)
+        if p.tok.hadNewline { p.fail("Illegal newline after throw"); return }
+        let m = p.regMark(); let er = p.allocReg()
         p.parseExpr(h, src, er, false); p.emit3(js_value.OP_THROW, er, byte(0), byte(0))
         p.freeRegs(m); p.consumeSemi(src); return
     }
     if k == TK_BREAK || k == TK_CONTINUE {
         let isBrk = k == TK_BREAK; p.nextToken(src)
         var lbl = ""
-        if p.tok.kind == TK_IDENT && !p.tok.hadNewline { lbl = tokStr(src, p.tok); p.nextToken(src) }
+        if (p.tok.kind == TK_IDENT || p.tok.kind == TK_LET) && !p.tok.hadNewline { p.checkRefIdent(src, p.tok); lbl = tokStr(src, p.tok); p.nextToken(src) }
         p.consumeSemi(src)
         let fi = p.curFn; var li = len(p.fns[fi].loops) - 1
         while li >= 0 {
@@ -3588,9 +4234,6 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
         p.fail(if isBrk { "illegal break statement" } else { "illegal continue statement" }); return
     }
 
-    if k == TK_STR && len(p.fns[p.curFn].code) == 0 && (tokEq(src, p.tok, "\"use strict\"") || tokEq(src, p.tok, "'use strict'")) {
-        p.fns[p.curFn].flags |= js_value.FUNC_FLAG_STRICT
-    }
     let m = p.regMark(); let dst = p.allocReg()
     p.parseExpr(h, src, dst, false)
     if p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0 &&
@@ -3608,11 +4251,13 @@ pub fn compileScript(h: mut &js_value.JsHeap, src: &[byte], roBufId: u16, lazy: 
     var p = Parser{
         srcLen: len(src), roBufId: roBufId, roBaseOff: 0, lazy: lazy, mutSrcBase: 0, hasMutSrc: false,
         pos: 0, line: u32(1), tok: Token{kind: TK_EOF, start: 0, length: 0, line: u32(1), hadNewline: false, hasEscape: false},
-        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: []
+        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: [], privScopes: [], pendingFnName: js_value.NO_IDX, lastWasAnonFn: false
     }
     let scriptName = h.internProp("<script>")
     let _rp = p.pushFn(h, scriptName, u16(0), true)
     p.nextToken(src)
+    p.checkDirectiveStrict(src)
+    p.hoistFunctionDecls(h, src)
     while p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, src) }
     let rootIdx = p.finishFn(h)
     if p.hasErr { return Err(p.err) }
@@ -3646,7 +4291,7 @@ pub fn compileLazy(h: mut &js_value.JsHeap, protoIdx: u32): Result[bool, str] {
         srcLen: srcLen, roBufId: srcBufId, roBaseOff: if srcBufId > u16(0) { srcOff } else { 0 },
         lazy: true, mutSrcBase: 0, hasMutSrc: false, pos: 0, line: u32(1),
         tok: Token{kind: TK_EOF, start: 0, length: 0, line: u32(1), hadNewline: false, hasEscape: false},
-        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: []
+        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: [], privScopes: [], pendingFnName: js_value.NO_IDX, lastWasAnonFn: false
     }
     let cleanFlags = flags & (~js_value.FUNC_FLAG_LAZY)
     append(mut &p.fns, newFnCompiler(protoIdx, namePropId, cleanFlags, false))
@@ -3655,11 +4300,12 @@ pub fn compileLazy(h: mut &js_value.JsHeap, protoIdx: u32): Result[bool, str] {
     let dparams = p.parseParamList(&sliceBytes)
     if (cleanFlags & js_value.FUNC_FLAG_ARROW) != u16(0) { p.expect(&sliceBytes, TK_ARROW, "'=>'") }
     p.expect(&sliceBytes, TK_LBRACE, "'{'")
+    p.checkDirectiveStrict(&sliceBytes)
     p.emitParamDefaultsAndDestruct(h, &sliceBytes, &dparams)
     if (cleanFlags & js_value.FUNC_FLAG_GEN) != u16(0) {
         p.emit3(js_value.OP_YIELD, byte(0), byte(0), byte(2))
     }
-    p.hoistFunctionDecls(&sliceBytes)
+    p.hoistFunctionDecls(h, &sliceBytes)
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, &sliceBytes) }
     p.expect(&sliceBytes, TK_RBRACE, "'}'")
     let _fin = p.finishFn(h)
@@ -3704,6 +4350,7 @@ fn opName(op: byte): str {
     if op == js_value.OP_FOR_IN_INIT { return "FOR_IN_INIT" }; if op == js_value.OP_FOR_IN_NEXT { return "FOR_IN_NEXT" }
     if op == js_value.OP_DEFINE_METHOD { return "DEFINE_METHOD" }; if op == js_value.OP_SUPER_GET { return "SUPER_GET" }
     if op == js_value.OP_YIELD { return "YIELD" }
+    if op == js_value.OP_TDZ { return "TDZ" }; if op == js_value.OP_SET_FN_NAME { return "SET_FN_NAME" }
     return "UNKNOWN(" + intToStr(int(op)) + ")"
 }
 
