@@ -4266,6 +4266,7 @@ int main(int argc, char **argv) {
     if (path_arena == MAP_FAILED || data_arena == MAP_FAILED || bulk_wr == MAP_FAILED || bulk_rd == MAP_FAILED) {
         return 1;
     }
+    memset(path_arena, 0, (size_t)LEXFS_CHAN_SLOTS * LEXFS_PATH_SLOT_SPAN);
 
     struct lexfs_chan_ctrl *ctrl = (struct lexfs_chan_ctrl *)(shm + 640);
     ctrl->path_arena_va = (uint64_t)(uintptr_t)path_arena;

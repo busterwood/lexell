@@ -13,6 +13,8 @@
 .extern isr_vfio_irq3
 .extern isr_i8042
 .extern onUserFault
+.extern lex_vvar_page
+.extern lex_vdso_page
 
 /* CoreLocal & SavedRegs/Tcb offsets for Ring-3 exception isolation (must match trap.S & tcb.lxl) */
 .equ CL_KERNEL_RSP,    8
@@ -575,6 +577,11 @@ _start_bsp:
     mov rax, cr3
     and rax, -4096
     mov qword ptr [rbx + 8], rax        /* kernelCr3 */
+
+    lea rax, [rip + lex_vvar_page]
+    mov qword ptr [rbx + 392], rax      /* vdsoVvarVaddr */
+    lea rax, [rip + lex_vdso_page]
+    mov qword ptr [rbx + 400], rax      /* vdsoCodeVaddr */
 
     /* Scan Limine memmap for largest USABLE (type == 0) region */
     mov rax, qword ptr [rip + limine_memmap_resp]

@@ -224,7 +224,7 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 ## LexKernel
 
-[LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell in under 50,000 lines of code (`49,976` LOC), with zero locks and zero background kernel threads. It applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (Rust, Ruby, Python, OpenJDK, .NET 10, Git, Go, PostgreSQL, Node.js, plus multi-process browser sandboxes with sealed `memfd`, `SOCK_SEQPACKET`/`SCM_RIGHTS`, and `seccomp-bpf`) alongside zero-syscall native Lexell services.
+[LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell in ~52,000 lines of code (`51,955` LOC), with zero locks and zero background kernel threads. It applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (Rust, Ruby, Python, OpenJDK, .NET 10, Git, Go, PostgreSQL, Node.js, plus multi-process browser sandboxes with sealed `memfd`, `SOCK_SEQPACKET`/`SCM_RIGHTS`, and `seccomp-bpf`) alongside zero-syscall native Lexell services.
 
 ## LexDesk
 

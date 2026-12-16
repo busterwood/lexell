@@ -326,6 +326,89 @@ fn popNextUnixAuxFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, q: mut &[u64]
     return false
 }
 
+fn closeSocketResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, auxQ: mut &[u64], qt: mut &int) {
+    if sIdx < core.net.sockLoopEnd() {
+        let ro = core.net.sockPtrRo(sIdx)[0]
+        if ro.refCount <= 1 {
+            if ro.epollNodeIdx >= 0 {
+                core.net.sockPtr(sIdx)[0].epollNodeIdx = i32(-1)
+                unlinkClosedSockWatch(core, pm, ro.epollNodeIdx, ro.epollCore, ro.epollGen)
+            }
+            if (ro.reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 && core.sockEpollExtraPhys != 0 {
+                core.net.sockPtr(sIdx)[0].reuseGroupPad &= ~tcb.SOCK_HAS_MULTI_EPOLL
+                let tbl = pm.sliceMut[tcb.SockEpollExtra](core.sockEpollExtraPhys, tcb.SOCK_EPOLL_EXTRA_SLOTS)
+                for ei in 0..tcb.SOCK_EPOLL_EXTRA_SLOTS {
+                    if tbl[ei].used != 0 && int(tbl[ei].sockIdx) == sIdx {
+                        let e = tbl[ei]; tbl[ei].used = byte(0)
+                        if core.sockEpollExtraCount > 0 { core.sockEpollExtraCount -= 1 }
+                        unlinkClosedSockWatch(core, pm, e.epollNodeIdx, e.epollCore, e.epollGen)
+                    }
+                }
+                if core.sockEpollExtraCount == 0 { core.freeSockEpollExtra(pm) }
+            }
+            if ro.state == net.SOCK_LISTEN && ro.sockKind == net.SOCK_KIND_TCP && core.cpuCount > 1 {
+                core.regReusePortLocal(pm, core.coreId, u16(sIdx), ro.localPort, false)
+                var rp: [48]byte = [0; 48]
+                rp[0] = byte(0)
+                rp[1] = core.coreId
+                ring.putU16LE(mut &rp, 2, ro.localPort)
+                ring.putU16LE(mut &rp, 4, u16(sIdx))
+                let rm = ring.msgWithPayload(ring.OP_REUSEPORT_REG, core.coreId, byte(6), rp)
+                for j in 0..int(core.cpuCount) {
+                    if j != int(core.coreId) { let _ = core.pushPeerMsg(byte(j), rm) }
+                }
+            }
+            if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) && ro.peerSock != net.SOCK_NONE {
+                var fp: [48]byte = [0; 48]
+                fp[0] = byte(0)
+                ring.putU16LE(mut &fp, 2, ro.peerSock)
+                ring.putU16LE(mut &fp, 4, ro.zcLen)
+                let _ = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(6), fp))
+            }
+            if ro.sockKind == net.SOCK_KIND_UNIX { detachUnixAuxToQ(core, sIdx, auxQ, qt) }
+        }
+    }
+    core.net.releaseSocket(mut &core.pool, pm, sIdx)
+}
+
+fn closeEpollResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) {
+    if !core.epollValid(eIdx) || !core.epollPtr(pm, eIdx)[0].used { return }
+    if core.epollPtr(pm, eIdx)[0].refCount > 1 {
+        core.epollPtr(pm, eIdx)[0].refCount -= 1
+        return
+    }
+    while true {
+        let head = core.epollPtr(pm, eIdx)[0].instHead
+        if head < 0 { break }
+        let wn = core.epollWatchPtr(pm, head)[0]
+        let rk = wn.resKind
+        let oc = wn.ownerCore
+        let rid = int(wn.resId)
+        if oc == core.coreId {
+            if rk == tcb.FD_SOCKET {
+                core.detachSockEpollWatcher(pm, rid, core.coreId, head, u16(0))
+            } else if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && rid < 16 && core.pipeEpollNode[rid] == head {
+                core.pipeEpollNode[rid] = i32(-1)
+            } else if rk == tcb.FD_EVENTFD && rid < 32 && core.efdEpollNode[rid] == head {
+                core.efdEpollNode[rid] = i32(-1)
+            }
+        } else if rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE {
+            var up: [48]byte = [0; 48]
+            up[0] = byte(3)
+            up[1] = core.coreId
+            up[2] = rk
+            ring.putU32LE(mut &up, 4, u32(head))
+            ring.putU32LE(mut &up, 8, u32(rid))
+            ring.putU16LE(mut &up, 12, wn.watchGen)
+            let _ = core.pushPeerMsg(oc, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), up))
+        }
+        core.unlinkAndFreeEpollNode(pm, head)
+    }
+    core.epollPtr(pm, eIdx)[0].used = false
+    core.epollPtr(pm, eIdx)[0].refCount = byte(0)
+    core.maybeFreeEpollChunks(pm)
+}
+
 pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0: byte, targetIdx0: u16) {
     var kind = kind0; var targetIdx = targetIdx0
     var auxQ: [4]u64 = [0; 4]; var qh = 0; var qt = 0; var curB = 0; var curK = 0
@@ -367,87 +450,9 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
             notifyPipeEpoll(core, pm, pIdx)
         }
     } else if kind == tcb.FD_SOCKET {
-        let sIdx = int(targetIdx)
-        if sIdx < core.net.sockLoopEnd() {
-            let ro = core.net.sockPtrRo(sIdx)[0]
-            if ro.refCount <= 1 {
-                if ro.epollNodeIdx >= 0 {
-                    core.net.sockPtr(sIdx)[0].epollNodeIdx = i32(-1)
-                    unlinkClosedSockWatch(core, pm, ro.epollNodeIdx, ro.epollCore, ro.epollGen)
-                }
-                if (ro.reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 && core.sockEpollExtraPhys != 0 {
-                    core.net.sockPtr(sIdx)[0].reuseGroupPad &= ~tcb.SOCK_HAS_MULTI_EPOLL
-                    let tbl = pm.sliceMut[tcb.SockEpollExtra](core.sockEpollExtraPhys, tcb.SOCK_EPOLL_EXTRA_SLOTS)
-                    for ei in 0..tcb.SOCK_EPOLL_EXTRA_SLOTS {
-                        if tbl[ei].used != 0 && int(tbl[ei].sockIdx) == sIdx {
-                            let e = tbl[ei]; tbl[ei].used = byte(0)
-                            if core.sockEpollExtraCount > 0 { core.sockEpollExtraCount -= 1 }
-                            unlinkClosedSockWatch(core, pm, e.epollNodeIdx, e.epollCore, e.epollGen)
-                        }
-                    }
-                    if core.sockEpollExtraCount == 0 { core.freeSockEpollExtra(pm) }
-                }
-                if ro.state == net.SOCK_LISTEN && ro.sockKind == net.SOCK_KIND_TCP && core.cpuCount > 1 {
-                    core.regReusePortLocal(pm, core.coreId, u16(sIdx), ro.localPort, false)
-                    var rp: [48]byte = [0; 48]
-                    rp[0] = byte(0)
-                    rp[1] = core.coreId
-                    ring.putU16LE(mut &rp, 2, ro.localPort)
-                    ring.putU16LE(mut &rp, 4, u16(sIdx))
-                    let rm = ring.msgWithPayload(ring.OP_REUSEPORT_REG, core.coreId, byte(6), rp)
-                    for j in 0..int(core.cpuCount) {
-                        if j != int(core.coreId) { let _ = core.pushPeerMsg(byte(j), rm) }
-                    }
-                }
-                if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) && ro.peerSock != net.SOCK_NONE {
-                    var fp: [48]byte = [0; 48]
-                    fp[0] = byte(0)
-                    ring.putU16LE(mut &fp, 2, ro.peerSock)
-                    ring.putU16LE(mut &fp, 4, ro.zcLen)
-                    let _ = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(6), fp))
-                }
-                if ro.sockKind == net.SOCK_KIND_UNIX { detachUnixAuxToQ(core, sIdx, mut &auxQ, mut &qt) }
-            }
-        }
-        core.net.releaseSocket(mut &core.pool, pm, sIdx)
+        closeSocketResource(core, pm, int(targetIdx), mut &auxQ, mut &qt)
     } else if kind == tcb.FD_EPOLL {
-        let eIdx = int(targetIdx)
-        if core.epollValid(eIdx) && core.epollPtr(pm, eIdx)[0].used {
-            if core.epollPtr(pm, eIdx)[0].refCount > 1 {
-                core.epollPtr(pm, eIdx)[0].refCount -= 1
-            } else {
-                while true {
-                    let head = core.epollPtr(pm, eIdx)[0].instHead
-                    if head < 0 { break }
-                    let wn = core.epollWatchPtr(pm, head)[0]
-                    let rk = wn.resKind
-                    let oc = wn.ownerCore
-                    let rid = int(wn.resId)
-                    if oc == core.coreId {
-                        if rk == tcb.FD_SOCKET {
-                            core.detachSockEpollWatcher(pm, rid, core.coreId, head, u16(0))
-                        } else if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && rid < 16 && core.pipeEpollNode[rid] == head {
-                            core.pipeEpollNode[rid] = i32(-1)
-                        } else if rk == tcb.FD_EVENTFD && rid < 32 && core.efdEpollNode[rid] == head {
-                            core.efdEpollNode[rid] = i32(-1)
-                        }
-                    } else if rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE {
-                        var up: [48]byte = [0; 48]
-                        up[0] = byte(3)
-                        up[1] = core.coreId
-                        up[2] = rk
-                        ring.putU32LE(mut &up, 4, u32(head))
-                        ring.putU32LE(mut &up, 8, u32(rid))
-                        ring.putU16LE(mut &up, 12, wn.watchGen)
-                        let _ = core.pushPeerMsg(oc, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), up))
-                    }
-                    core.unlinkAndFreeEpollNode(pm, head)
-                }
-                core.epollPtr(pm, eIdx)[0].used = false
-                core.epollPtr(pm, eIdx)[0].refCount = byte(0)
-                core.maybeFreeEpollChunks(pm)
-            }
-        }
+        closeEpollResource(core, pm, int(targetIdx))
     } else if kind == tcb.FD_EVENTFD {
         let eIdx = int(targetIdx) & tcb.EVENTFD_MASK
         if core.eventfds[eIdx].used {
@@ -2457,6 +2462,15 @@ pub fn sysUnlink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     if res == 0 {
         if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
         if core.vfsRoCachePhys != 0 { elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys) }
+        if core.coreId == 0 && core.cpuCount > 1 && int(nlen) > 0 && int(nlen) <= 45 {
+            var vp: [48]byte = [0; 48]
+            vp[0] = if expectDir { byte(3) } else { byte(2) }
+            vp[1] = byte(nlen)
+            vp[2] = byte(0)
+            for k in 0..int(nlen) { vp[3 + k] = normSlice[k] }
+            let vmMsg = ring.msgWithPayload(ring.OP_VFS_SYNC, core.coreId, byte(3 + int(nlen)), vp)
+            for j in 1..int(core.cpuCount) { let _ = core.pushPeerMsg(byte(j), vmMsg) }
+        }
     }
     return if res < 0 { 0 -% u64(-res) } else { 0 }
 }
@@ -2896,6 +2910,7 @@ pub fn sysClockSettime(
     core.wallSlewBaseMonoNs = monoNs
     core.wallSlewPpm        = 0
     core.wallClockSet       = 1
+    elf.updateVdsoWallOffset(pm, core.vdsoVvarPhys, core.wallEpochOffsetNs, core.wallSlewPpm)
     return 0
 }
 
@@ -3163,6 +3178,61 @@ pub fn vfsReadToUser(
     return done
 }
 
+fn vfsWritePagedFromUser(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64,
+    nodeIdx: int, startOff: u32, userVa: u64, count: u64, outNewOff: mut &u32
+): u64 {
+    if !core.vfs.nodes()[nodeIdx].isPaged {
+        let up = core.vfs.upgradeToPaged(mut &core.pool, pm, nodeIdx)
+        if up < 0 {
+            outNewOff = startOff
+            return 0 -% u64(-up)
+        }
+    }
+    var done: u64 = 0
+    var writeOff = startOff
+    while done < count {
+        let pIdx = int(writeOff >> 12)
+        let pOff = int(writeOff & u32(0xfff))
+        let rem  = count - done
+        let availP = u64(4096 - pOff)
+        let step = if rem < availP { int(rem) } else { int(availP) }
+        let framePhys = core.vfs.getOrAllocPagedFrame(mut &core.pool, pm, nodeIdx, pIdx)
+        if framePhys == 0 {
+            outNewOff = writeOff
+            if done > 0 {
+                if writeOff > core.vfs.nodes()[nodeIdx].size { core.vfs.nodes()[nodeIdx].size = writeOff }
+                let capAligned = (writeOff + u32(4095)) & ~u32(4095)
+                if capAligned > core.vfs.nodes()[nodeIdx].capBytes { core.vfs.nodes()[nodeIdx].capBytes = capAligned }
+                return done
+            }
+            return ~u64(27) // -ENOSPC
+        }
+        let dstPage = pm.sliceMut[byte](framePhys, 4096)
+        if !uaccess.copyFromUser(pm, cr3, userVa + done, mut &dstPage[pOff..(pOff + step)]) {
+            outNewOff = writeOff
+            if done > 0 {
+                if writeOff > core.vfs.nodes()[nodeIdx].size { core.vfs.nodes()[nodeIdx].size = writeOff }
+                return done
+            }
+            return ~u64(13) // -EFAULT
+        }
+        writeOff += u32(step)
+        done     += u64(step)
+    }
+    if writeOff > core.vfs.nodes()[nodeIdx].size {
+        core.vfs.nodes()[nodeIdx].size = writeOff
+    }
+    let capAligned = (writeOff + u32(4095)) & ~u32(4095)
+    if capAligned > core.vfs.nodes()[nodeIdx].capBytes {
+        core.vfs.nodes()[nodeIdx].capBytes = capAligned
+    }
+    if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
+    if core.vfsRoCachePhys != 0 { elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys) }
+    outNewOff = writeOff
+    return done
+}
+
 pub fn vfsWriteFromUser(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -3211,55 +3281,7 @@ pub fn vfsWriteFromUser(
         }
     }
     if core.vfs.nodes()[nodeIdx].isPaged || endPos > u64(vfs.TMPFS_CONTIG_LIMIT) {
-        if !core.vfs.nodes()[nodeIdx].isPaged {
-            let up = core.vfs.upgradeToPaged(mut &core.pool, pm, nodeIdx)
-            if up < 0 {
-                outNewOff = startOff
-                return 0 -% u64(-up)
-            }
-        }
-        var done: u64 = 0
-        var writeOff = startOff
-        while done < count {
-            let pIdx = int(writeOff >> 12)
-            let pOff = int(writeOff & u32(0xfff))
-            let rem  = count - done
-            let availP = u64(4096 - pOff)
-            let step = if rem < availP { int(rem) } else { int(availP) }
-            let framePhys = core.vfs.getOrAllocPagedFrame(mut &core.pool, pm, nodeIdx, pIdx)
-            if framePhys == 0 {
-                outNewOff = writeOff
-                if done > 0 {
-                    if writeOff > core.vfs.nodes()[nodeIdx].size { core.vfs.nodes()[nodeIdx].size = writeOff }
-                    let capAligned = (writeOff + u32(4095)) & ~u32(4095)
-                    if capAligned > core.vfs.nodes()[nodeIdx].capBytes { core.vfs.nodes()[nodeIdx].capBytes = capAligned }
-                    return done
-                }
-                return ~u64(27) // -ENOSPC
-            }
-            let dstPage = pm.sliceMut[byte](framePhys, 4096)
-            if !uaccess.copyFromUser(pm, cr3, userVa + done, mut &dstPage[pOff..(pOff + step)]) {
-                outNewOff = writeOff
-                if done > 0 {
-                    if writeOff > core.vfs.nodes()[nodeIdx].size { core.vfs.nodes()[nodeIdx].size = writeOff }
-                    return done
-                }
-                return ~u64(13) // -EFAULT
-            }
-            writeOff += u32(step)
-            done     += u64(step)
-        }
-        if writeOff > core.vfs.nodes()[nodeIdx].size {
-            core.vfs.nodes()[nodeIdx].size = writeOff
-        }
-        let capAligned = (writeOff + u32(4095)) & ~u32(4095)
-        if capAligned > core.vfs.nodes()[nodeIdx].capBytes {
-            core.vfs.nodes()[nodeIdx].capBytes = capAligned
-        }
-        if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
-        if core.vfsRoCachePhys != 0 { elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys) }
-        outNewOff = writeOff
-        return done
+        return vfsWritePagedFromUser(core, pm, cr3, nodeIdx, startOff, userVa, count, outNewOff)
     }
     let kbuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(7) * 4096, 4096)
     var done: u64 = 0
