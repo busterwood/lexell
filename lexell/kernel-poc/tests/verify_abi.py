@@ -69,7 +69,32 @@ pub fn bspMain(
     z2: &vfs.VfsNode,
     sc: &tcb.ServiceCtx,
     cm: &tcb.CoreMask,
-    cp: &tcb.CorePeerTable
+    cp: &tcb.CorePeerTable,
+    c01: &ring.PipeWriteCmd,
+    c02: &ring.PipeAckCmd,
+    c03: &ring.VqHandoffCmd,
+    c04: &ring.SpawnThreadACmd,
+    c05: &ring.SpawnThreadBCmd,
+    c06: &ring.SpawnThreadCCmd,
+    c07: &ring.FutexWaitCmd,
+    c08: &ring.FutexWakeCmd,
+    c09: &ring.FutexRequeueCmd,
+    c10: &ring.FutexWakeTcbCmd,
+    c11: &ring.FutexWakeOpCmd,
+    c12: &ring.FutexRequeueAddCmd,
+    c13: &ring.FutexRequeueBarrierCmd,
+    c14: &ring.FutexRequeueNotifyCmd,
+    c15: &ring.FutexCancelCmd,
+    c16: &ring.GetRobustReqCmd,
+    c17: &ring.GetRobustAckCmd,
+    c18: &ring.ThreadExitedCmd,
+    c19: &ring.TlbShootdownCmd,
+    c20: &ring.TlbAckCmd,
+    c21: &ring.CloneThreadReqCmd,
+    c22: &ring.CloneThreadAckCmd,
+    c23: &ring.HotswapCoreCmd,
+    c24: &ring.HotswapAckCmd,
+    c25: &ring.VfioIrqCmd
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
@@ -78,7 +103,12 @@ pub fn bspMain(
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
         v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
-        cm.words[0] + u64(cp.apicIds[0])
+        cm.words[0] + u64(cp.apicIds[0]) +
+        c01.physSrc + c02.coroPtr + c03.page0Phys + c04.rip + c05.rbx + c06.rdi +
+        c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
+        c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
+        u64(c16.callerSlot) + c17.head + c18.cr3 + c19.cr3 + c20.epoch +
+        c21.childRsp + c22.result + c23.enterRip + u64(c24.coreId) + u64(c25.vec)
 }
 """
 
@@ -116,6 +146,41 @@ ABI_SPECS = [
         "f_tick": 8,
         "f_enclave": 12,
         "f_payload": 16,
+    }),
+    ("PipeWriteCmd", "ring_PipeWriteCmd", None, 48, {}),
+    ("PipeAckCmd", "ring_PipeAckCmd", None, 48, {
+        "f_coroPtr": 0,
+        "f_res": 8,
+    }),
+    ("VqHandoffCmd", "ring_VqHandoffCmd", None, 48, {}),
+    ("SpawnThreadACmd", "ring_SpawnThreadACmd", None, 48, {}),
+    ("SpawnThreadBCmd", "ring_SpawnThreadBCmd", None, 48, {}),
+    ("SpawnThreadCCmd", "ring_SpawnThreadCCmd", None, 48, {}),
+    ("FutexWaitCmd", "ring_FutexWaitCmd", None, 48, {}),
+    ("FutexWakeCmd", "ring_FutexWakeCmd", None, 48, {}),
+    ("FutexRequeueCmd", "ring_FutexRequeueCmd", None, 48, {}),
+    ("FutexWakeTcbCmd", "ring_FutexWakeTcbCmd", None, 48, {}),
+    ("FutexWakeOpCmd", "ring_FutexWakeOpCmd", None, 48, {}),
+    ("FutexRequeueAddCmd", "ring_FutexRequeueAddCmd", None, 48, {}),
+    ("FutexRequeueBarrierCmd", "ring_FutexRequeueBarrierCmd", None, 48, {}),
+    ("FutexRequeueNotifyCmd", "ring_FutexRequeueNotifyCmd", None, 48, {}),
+    ("FutexCancelCmd", "ring_FutexCancelCmd", None, 48, {
+        "f_tcbIdx": 0,
+        "f_waitSeq": 4,
+    }),
+    ("GetRobustReqCmd", "ring_GetRobustReqCmd", None, 48, {}),
+    ("GetRobustAckCmd", "ring_GetRobustAckCmd", None, 48, {}),
+    ("ThreadExitedCmd", "ring_ThreadExitedCmd", None, 48, {}),
+    ("TlbShootdownCmd", "ring_TlbShootdownCmd", None, 48, {}),
+    ("TlbAckCmd", "ring_TlbAckCmd", None, 48, {
+        "f_epoch": 0,
+    }),
+    ("CloneThreadReqCmd", "ring_CloneThreadReqCmd", None, 48, {}),
+    ("CloneThreadAckCmd", "ring_CloneThreadAckCmd", None, 48, {}),
+    ("HotswapCoreCmd", "ring_HotswapCoreCmd", None, 48, {}),
+    ("HotswapAckCmd", "ring_HotswapAckCmd", None, 48, {}),
+    ("VfioIrqCmd", "ring_VfioIrqCmd", None, 48, {
+        "f_vec": 0,
     }),
     ("SpscRing", "ring_SpscRing", 16512, None, {
         "f_head": 0,
