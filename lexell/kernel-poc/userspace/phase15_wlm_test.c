@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +20,15 @@
 #define SYS_LEXELL_SET_ENCLAVE 452
 #define SYS_LEXELL_DROP_CAPS   468
 #define QOS_LATENCY_SLA        1
+#define QOS_INTERACTIVE        2
 #define QOS_BATCH_BG           3
+
+static volatile sig_atomic_t g_eevdf_stop = 0;
+
+static void on_eevdf_stop(int sig) {
+    (void)sig;
+    g_eevdf_stop = 1;
+}
 
 static int read_text_file(const char *path, char *buf, size_t cap) {
     int fd = open(path, O_RDONLY);
@@ -93,7 +102,9 @@ static int test_linux_priority_wlm(void) {
         !strstr(enc_buf, "qos: 3 (batch-bg)\n") ||
         !strstr(enc_buf, "nice: 19\n") ||
         !strstr(enc_buf, "ioprio: 0x4004\n") ||
-        !strstr(enc_buf, "vip: 0.0.0.0\n")) {
+        !strstr(enc_buf, "vip: 0.0.0.0\n") ||
+        !strstr(enc_buf, "weight=33 slice=8 vruntime=") ||
+        !strstr(enc_buf, " vdeadline=")) {
         fprintf(stderr, "FAIL: /proc/self/enclave mismatch for nice=19:\n%s\n", enc_buf);
         return 1;
     }
@@ -115,7 +126,9 @@ static int test_linux_priority_wlm(void) {
     if (read_text_file("/proc/self/enclave", enc_buf, sizeof(enc_buf)) <= 0 ||
         !strstr(enc_buf, "qos: 1 (latency-sla)\n") ||
         !strstr(enc_buf, "nice: -5\n") ||
-        !strstr(enc_buf, "ioprio: 0x4004\n")) {
+        !strstr(enc_buf, "ioprio: 0x4004\n") ||
+        !strstr(enc_buf, "weight=5096 slice=2 vruntime=") ||
+        !strstr(enc_buf, " vdeadline=")) {
         fprintf(stderr, "FAIL: /proc/self/enclave mismatch for nice=-5:\n%s\n", enc_buf);
         return 1;
     }
@@ -190,11 +203,107 @@ static int test_linux_priority_wlm(void) {
     if (read_text_file("/proc/lexkernel", lk_buf, sizeof(lk_buf)) <= 0 ||
         !strstr(lk_buf, "kernel_ver=1 ") ||
         !strstr(lk_buf, "hotswaps=0 ") ||
-        !strstr(lk_buf, "wlm_dma_reserved=8")) {
+        !strstr(lk_buf, "wlm_dma_reserved=8") ||
+        !strstr(lk_buf, "eevdf_picks=") ||
+        !strstr(lk_buf, "eevdf_preempts=") ||
+        !strstr(lk_buf, "eevdf_vclock=")) {
         fprintf(stderr, "FAIL: /proc/lexkernel telemetry mismatch:\n%s\n", lk_buf);
         return 1;
     }
-    printf("[phase15_wlm @ core 0] PASS: nice/ioprio -> WLM EnclaveTag + /proc/self/enclave + /proc/lexkernel verified\n");
+    char *ep = strstr(lk_buf, "eevdf_picks=");
+    unsigned long long picks = ep ? strtoull(ep + 12, NULL, 10) : 0ULL;
+    if (picks == 0ULL) {
+        fprintf(stderr, "FAIL: expected eevdf_picks > 0 in /proc/lexkernel:\n%s\n", lk_buf);
+        return 1;
+    }
+    printf("[phase15_wlm @ core 0] PASS: nice/ioprio -> WLM EnclaveTag + /proc/self/enclave + /proc/lexkernel verified (eevdf_picks=%llu)\n", picks);
+    return 0;
+}
+
+static int test_eevdf_weighted_share(void) {
+    int ready_pfd[2];
+    int inter_pfd[2];
+    int batch_pfd[2];
+    if (pipe(ready_pfd) != 0 || pipe(inter_pfd) != 0 || pipe(batch_pfd) != 0) {
+        fprintf(stderr, "FAIL: pipe for eevdf weighted share\n");
+        return 1;
+    }
+
+    pid_t pids[2];
+    for (int role = 0; role < 2; role++) {
+        pid_t pid = fork();
+        if (pid < 0) return 1;
+        if (pid == 0) {
+            close(ready_pfd[0]);
+            close(inter_pfd[0]);
+            close(batch_pfd[0]);
+            int out_fd = (role == 0) ? inter_pfd[1] : batch_pfd[1];
+            close((role == 0) ? batch_pfd[1] : inter_pfd[1]);
+
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = on_eevdf_stop;
+            sigaction(SIGTERM, &sa, NULL);
+
+            int qos = (role == 0) ? QOS_INTERACTIVE : QOS_BATCH_BG;
+            if (syscall(SYS_LEXELL_SET_ENCLAVE, qos, 0, 0) != 0) _exit(50 + role);
+
+            char mark = (role == 0) ? 'I' : 'B';
+            if (write(ready_pfd[1], &mark, 1) != 1) _exit(60 + role);
+            close(ready_pfd[1]);
+
+            uint64_t iters = 0;
+            volatile uint64_t acc = 0;
+            while (!g_eevdf_stop) {
+                for (int k = 0; k < 2000; k++) {
+                    acc += (uint64_t)k;
+                }
+                iters++;
+            }
+            (void)acc;
+            if (write(out_fd, &iters, sizeof(iters)) != (ssize_t)sizeof(iters)) _exit(70 + role);
+            close(out_fd);
+            _exit(0);
+        }
+        pids[role] = pid;
+    }
+    close(ready_pfd[1]);
+    close(inter_pfd[1]);
+    close(batch_pfd[1]);
+
+    for (int r = 0; r < 2; r++) {
+        char ch = 0;
+        if (read(ready_pfd[0], &ch, 1) != 1) return 1;
+    }
+    close(ready_pfd[0]);
+
+    struct timespec win = {0, 150000000L}; /* 150 ms */
+    nanosleep(&win, NULL);
+
+    kill(pids[0], SIGTERM);
+    kill(pids[1], SIGTERM);
+
+    uint64_t inter_iters = 0, batch_iters = 0;
+    if (read(inter_pfd[0], &inter_iters, sizeof(inter_iters)) != (ssize_t)sizeof(inter_iters)) return 1;
+    if (read(batch_pfd[0], &batch_iters, sizeof(batch_iters)) != (ssize_t)sizeof(batch_iters)) return 1;
+    close(inter_pfd[0]);
+    close(batch_pfd[0]);
+
+    for (int r = 0; r < 2; r++) {
+        int st = 0;
+        if (waitpid(pids[r], &st, 0) != pids[r] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            fprintf(stderr, "FAIL: eevdf share child %d status=0x%x\n", r, st);
+            return 1;
+        }
+    }
+
+    if (batch_iters == 0 || inter_iters < batch_iters * 3ULL) {
+        fprintf(stderr, "FAIL: EEVDF weighted share out of bounds: inter=%llu batch=%llu\n",
+                (unsigned long long)inter_iters, (unsigned long long)batch_iters);
+        return 1;
+    }
+    printf("[phase15_wlm @ core 0] PASS: EEVDF weighted CPU share verified (inter=%llu batch=%llu)\n",
+           (unsigned long long)inter_iters, (unsigned long long)batch_iters);
     return 0;
 }
 
@@ -427,6 +536,7 @@ int main(void) {
     printf("[phase15_wlm @ core 0] PASS: SLA child completed 20 sleep+pread64+yield iters in %lld ms; 2 batch spinners finished with 0 starvation\n",
            sla_ms);
     if (test_linux_priority_wlm() != 0) return 1;
+    if (test_eevdf_weighted_share() != 0) return 1;
     if (test_sendfile_to_tcp_socket() != 0) return 1;
     printf("WLM_SLA_PASS\n");
     return 0;

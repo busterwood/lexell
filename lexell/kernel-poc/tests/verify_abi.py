@@ -68,6 +68,7 @@ pub fn bspMain(
     y3: &net.VipRouteEntry,
     z2: &vfs.VfsNode,
     sc: &tcb.ServiceCtx,
+    ee: &tcb.EevdfEnt,
     cm: &tcb.CoreMask,
     cp: &tcb.CorePeerTable,
     c01: &ring.PipeWriteCmd,
@@ -105,7 +106,7 @@ pub fn bspMain(
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
         v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
-        cm.words[0] + u64(cp.apicIds[0]) +
+        ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) +
         c01.physSrc + c02.coroPtr + c03.page0Phys + c04.rip + c05.rbx + c06.rdi +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
@@ -282,7 +283,19 @@ ABI_SPECS = [
         "f_fsBase": 144,
         "f_cr3": 152,
     }),
-    ("Tcb", "tcb_Tcb", None, None, {
+    ("EevdfEnt", "tcb_EevdfEnt", 32, None, {
+        "f_vruntime": 0,
+        "f_vdeadline": 8,
+        "f_sliceTicks": 16,
+        "f_baseWeight": 18,
+        "f_donatedWeight": 20,
+        "f_readyPos": 22,
+        "f_inReady": 24,
+        "f_runTicksInSlice": 25,
+        "f_qosTier": 26,
+        "f_initialized": 27,
+    }),
+    ("Tcb", "tcb_Tcb", 2048, 2048, {
         "f_regs": 0,
         "f_entryMode": 160,
         "f_fpuUsed": 161,

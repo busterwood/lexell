@@ -1401,12 +1401,25 @@ fn runSteps9to16(
             return 1110
         }
 
-        // 3. Tiered CoreLocal run rings + 32 ms starvation floor
+        // 3. Per-core EEVDF scheduler ordering + zero batch starvation + CRITICAL_SYS priority
         while true {
             match core0.popReady() { Some(_) {} None { break } }
         }
         core0.ticks = 10
         core0.lastBatchRunTick = 10
+        core0.eevdfVclock = 0
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(11)
+        core0.eevdfResetSlot(12)
+        core0.eevdfResetSlot(13)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[11].state = tcb.TaskState.Free
+        core0.tcbs()[12].state = tcb.TaskState.Free
+        core0.tcbs()[13].state = tcb.TaskState.Free
+        core0.tcbs()[10].niceVal = i32(0)
+        core0.tcbs()[11].niceVal = i32(0)
+        core0.tcbs()[12].niceVal = i32(0)
+        core0.tcbs()[13].niceVal = i32(0)
         core0.tcbs()[10].enclave = batchEnc
         core0.tcbs()[11].enclave = wlm.EnclaveTag.defaultInteractive()
         core0.tcbs()[12].enclave = slaEnc
@@ -1417,24 +1430,43 @@ fn runSteps9to16(
         core0.enqueueReady(12)
         core0.enqueueReady(13)
 
-        match core0.popReady() { Some(s) { if s != 12 { return 1111 } } None { return 1112 } }
-        match core0.popReady() { Some(s) { if s != 13 { return 1113 } } None { return 1114 } }
+        // Strict QoS virtual-deadline order: CRITICAL_SYS (13) -> LATENCY_SLA (12) -> INTERACTIVE (11) -> BATCH_BG (10)
+        match core0.popReady() { Some(s) { if s != 13 { return 1111 } } None { return 1112 } }
+        match core0.popReady() { Some(s) { if s != 12 { return 1113 } } None { return 1114 } }
         match core0.popReady() { Some(s) { if s != 11 { return 1115 } } None { return 1116 } }
         match core0.popReady() { Some(s) { if s != 10 { return 1117 } } None { return 1118 } }
         match core0.popReady() { Some(_) { return 1119 } None {} }
 
-        // Starvation floor check: < 32 ms favors interRing; >= 32 ms promotes batchRing (unless critRing non-empty)
+        // Zero starvation check: interactive (w=1024, slice=4) vs batch (w=128, slice=8)
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(11)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[11].state = tcb.TaskState.Free
         core0.enqueueReady(10)
         core0.enqueueReady(11)
-        core0.ticks = 41
-        match core0.popReady() { Some(s) { if s != 11 { return 1120 } } None { return 1121 } }
-        core0.enqueueReady(11)
-        core0.ticks = 42
-        match core0.popReady() { Some(s) { if s != 10 { return 1122 } } None { return 1123 } }
-        if core0.lastBatchRunTick != 42 { return 1124 }
-        match core0.popReady() { Some(s) { if s != 11 { return 1125 } } None { return 1126 } }
+        var b1Inter = 0
+        var b1Batch = 0
+        for tk in 0..36 {
+            core0.ticks = u64(11 + tk)
+            match core0.popReady() {
+                Some(s) {
+                    if s == 11 { b1Inter += 1 }
+                    else if s == 10 { b1Batch += 1 }
+                    else { return 1120 }
+                    core0.eevdfAccountTick(u16(s), 1)
+                    core0.enqueueReady(s)
+                }
+                None { return 1121 }
+            }
+        }
+        while true { match core0.popReady() { Some(_) {} None { break } } }
+        if b1Batch == 0 || b1Inter <= b1Batch * 4 { return 1122 }
 
-        // Even after >= 32 ms, critRing always beats batchRing!
+        // QOS_LATENCY_SLA always beats QOS_BATCH_BG on fresh wakeup
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(12)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[12].state = tcb.TaskState.Free
         core0.enqueueReady(10)
         core0.enqueueReady(12)
         core0.ticks = 100
@@ -1738,6 +1770,7 @@ fn bspMain(
     if step == 28 { return runStep28(core0, r01, r10, pm) }
     if step == 29 { return runStep29(core0, pm) }
     if step == 30 { return runStep30(core0, r01, r10, pm) }
+    if step == 31 { return runStep31(core0, pm) }
 
     return 999
 }
@@ -1757,6 +1790,11 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.critHead = 0; core0.critTail = 1
         core0.interHead = 0; core0.interTail = 2
         core0.batchHead = 0; core0.batchTail = 3
+        core0.eevdfPicks = 0
+        core0.eevdfPreempts = 0
+        core0.eevdfVclock = 0
+        core0.eevdfResetSlot(0)
+        core0.eevdfResetSlot(1)
         core0.nextPid = 4
         core0.dynArenaBase = 0
         for t in 0..tcb.MAX_TCBS {
@@ -2753,6 +2791,193 @@ fn runStep30(
     if mp[0].srat.numaNodeForApic(96) != 3 || mp[0].srat.numaNodeForApic(127) != 3 { return 3029 }
     return 0
 }
+
+fn runStep31(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Dedicated EEVDF Host Test:
+    // (a) Weighted fairness (QOS_INTERACTIVE vs QOS_BATCH_BG + nice 0 vs nice 5)
+    // (b) Latency / short-slice deadline preference on wakeup
+    // (c) Work-conserving lone QOS_BATCH_BG
+    // (d) QOS_CRITICAL_SYS prompt dispatch + dynamic slot (>= 256) zero-leak
+    let baseline = core0.pool.livePages()
+    while true { match core0.popReady() { Some(_) {} None { break } } }
+    core0.eevdfVclock = 0
+    core0.eevdfPicks = 0
+    core0.eevdfPreempts = 0
+    core0.eevdfTotalWeight = 0
+    core0.eevdfContinueSlotPlus1 = 0
+    core0.eevdfPreemptCandPlus1 = 0
+
+    // Verify weight table monotonicity and exact powers of two at nice=0
+    let wCrit  = wlm.baseWeightFor(wlm.EnclaveTag.criticalSys(), 0)
+    let wSla0  = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 0}, 0)
+    let wSlaN5 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 0}, -5)
+    let wInt0  = wlm.baseWeightFor(wlm.EnclaveTag.defaultInteractive(), 0)
+    let wInt5  = wlm.baseWeightFor(wlm.EnclaveTag.defaultInteractive(), 5)
+    let wBat0  = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 0)
+    let wBat10 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 10)
+    let wBat19 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 19)
+    if wCrit != 16384 || wSla0 != 4096 || wInt0 != 1024 || wBat0 != 128 { return 3101 }
+    if !(wCrit > wSlaN5 && wSlaN5 > wSla0 && wSla0 > wInt0 && wInt0 > wInt5 && wInt5 > wBat0 && wBat0 > wBat10 && wBat10 > wBat19) {
+        return 3102
+    }
+
+    // (a1) Weighted fairness: INTERACTIVE (slot 20, w=1024) vs BATCH_BG (slot 21, w=128) over 180 ticks -> ~8:1
+    for sl in 20..24 {
+        core0.eevdfResetSlot(u16(sl))
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].niceVal = i32(0)
+    }
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    var interTicks = 0
+    var batchTicks = 0
+    for tk in 0..180 {
+        core0.ticks = u64(1000 + tk)
+        match core0.popReadySlot() {
+            Some(s) {
+                if s == 20 { interTicks += 1 }
+                else if s == 21 { batchTicks += 1 }
+                else { return 3103 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3104 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    // Expected ~160 interactive : ~20 batch (8:1 ratio), zero starvation
+    if batchTicks < 16 || batchTicks > 24 || interTicks < 156 || interTicks > 164 {
+        return 3105
+    }
+    if core0.eevdfPicks < 180 || core0.eevdfPreempts == 0 { return 3106 }
+
+    // (a2) Nice weight modulation within QOS_INTERACTIVE: nice=0 (w=1024) vs nice=5 (w=525) over 150 ticks -> ~2:1
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(21)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[20].niceVal = i32(0)
+    core0.tcbs()[21].niceVal = i32(5)
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    var n0Ticks = 0
+    var n5Ticks = 0
+    for tk in 0..150 {
+        core0.ticks = u64(2000 + tk)
+        match core0.popReadySlot() {
+            Some(s) {
+                if s == 20 { n0Ticks += 1 }
+                else if s == 21 { n5Ticks += 1 }
+                else { return 3107 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3108 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    // Expected ~99 : ~51 (~1.95:1)
+    if n0Ticks < 88 || n0Ticks > 112 || n5Ticks < 38 || n5Ticks > 62 {
+        return 3109
+    }
+
+    // (b) Latency / short-slice deadline preference: newly woken QOS_LATENCY_SLA preempts mid-slice QOS_INTERACTIVE
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(22)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[20].niceVal = i32(0)
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[22].state = tcb.TaskState.Waiting
+    core0.tcbs()[22].niceVal = i32(0)
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 2}
+    core0.enqueueReadySlot(20)
+    // Run interactive for 5 ticks so it is mid-slice (tick 1 of its 2nd 4-tick slice)
+    for tk in 0..5 {
+        match core0.popReadySlot() {
+            Some(s) {
+                if s != 20 { return 3110 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3111 }
+        }
+    }
+    // Now wake QOS_LATENCY_SLA (Waiting -> Ready); it must immediately preempt mid-slice interactive!
+    let preBefore = core0.eevdfPreempts
+    core0.enqueueReadySlot(22)
+    match core0.popReadySlot() {
+        Some(s) { if s != 22 { return 3112 } }
+        None    { return 3113 }
+    }
+    if core0.eevdfPreempts != preBefore + 1 { return 3114 }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (c) Work-conserving behavior: lone QOS_BATCH_BG runs 50/50 ticks
+    core0.eevdfResetSlot(21)
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.tcbs()[21].niceVal = i32(19)
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(21)
+    for tk in 0..50 {
+        match core0.popReadySlot() {
+            Some(s) {
+                if s != 21 { return 3115 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3116 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (d) QOS_CRITICAL_SYS prompt dispatch under saturation + dynamic slot (>= 256) zero-leak
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(22)
+    core0.eevdfResetSlot(23)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[22].state = tcb.TaskState.Free
+    core0.tcbs()[23].state = tcb.TaskState.Free
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 1}
+    core0.tcbs()[23].enclave = wlm.EnclaveTag.criticalSys()
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(22)
+    core0.enqueueReadySlot(23)
+    match core0.popReadySlot() { Some(s) { if s != 23 { return 3117 } } None { return 3118 } }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // Dynamic slot (>= 256) test with schedQueuesPhys + eevdfDirPhys + reclaimDynamicTcbSlabs zero-leak
+    let savedMaxCap = core0.tcbMaxCap
+    let savedActiveCnt = core0.activeTaskCount
+    core0.tcbMaxCap = u16(512)
+    core0.activeTaskCount = u32(0)
+    if !core0.ensureTcbSlot(pm, 260) { return 3119 }
+    if core0.schedQueuesPhys == 0 || core0.eevdfDirPhys == 0 { return 3120 }
+    core0.tcbPtr(260)[0].state = tcb.TaskState.Free
+    core0.tcbPtr(260)[0].niceVal = i32(0)
+    core0.tcbPtr(260)[0].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 1}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(260)
+    match core0.popReadySlot() { Some(s) { if s != 260 { return 3121 } } None { return 3122 } }
+    core0.eevdfAccountTick(260, 1)
+    core0.tcbPtr(260)[0].state = tcb.TaskState.Free
+    core0.eevdfRemoveSlot(260)
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    for sl in 20..24 {
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.eevdfResetSlot(u16(sl))
+    }
+    core0.reclaimDynamicTcbSlabs(pm)
+    core0.tcbMaxCap = savedMaxCap
+    core0.activeTaskCount = savedActiveCnt
+    if core0.schedQueuesPhys != 0 || core0.eevdfDirPhys != 0 { return 3123 }
+    if core0.pool.livePages() != baseline { return 3124 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -3066,7 +3291,7 @@ int main(int argc, char **argv) {
                  hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 11 failed rc=%d\\n", rc); return 1; }
-    printf("PASS Phase B B1: 8-slot DMA headroom, tiered WLM + 32ms floor\\n");
+    printf("PASS Phase B B1: 8-slot DMA headroom, EEVDF QoS ordering & zero batch starvation\\n");
 
     /* ---- Step 12: Phase 17 COW cloneUserAddressSpace + resolveCowPage + refcount zero-leak ---- */
     rc = bspMain(12, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
@@ -3136,7 +3361,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -3147,7 +3372,7 @@ int main(int argc, char **argv) {
         assert(strstr(p_pstatus, "Name:\\thtop\\nState:\\tS (sleeping)\\nTgid:\\t2\\nPid:\\t2\\nPPid:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "VmSize:\\t640 kB\\nVmRSS:\\t640 kB\\nThreads:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "Qos:\\t1\\nEnclave:\\tlatency-sla\\n") != NULL);
-        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\n") != NULL);
+        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\neevdf: weight=1024 slice=4 vruntime=0 vdeadline=0\\n") != NULL);
         assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
         assert(strcmp(p_pcmd, "/bin/htop") == 0);
         /* Verify /proc & /proc/2 getdents64 dirent names */
@@ -3266,6 +3491,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 30 (MAX_CORES=255 scale) failed rc=%d\\n", rc); return 1; }
     printf("PASS 255-Core Scale Host: CoreMask[4]u64, adaptive 64-slot SpscRing (261 MiB @ 255c), high-word pending scan & 128-CPU SRAT\\n");
+
+    /* ---- Step 31: Per-Core EEVDF Scheduler (weighted fairness, nice, SLA preemption, work-conserving, dynamic slots zero-leak) ---- */
+    rc = bspMain(31, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 31 (EEVDF Scheduler) failed rc=%d\\n", rc); return 1; }
+    printf("PASS EEVDF Host: weighted fairness (8:1 inter/batch, ~2:1 nice 0/5), SLA wakeup preemption, work-conserving batch, CRITICAL_SYS & dynamic slots (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
