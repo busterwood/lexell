@@ -2317,7 +2317,7 @@ def audit_site(
     issues: List[str] = []
     warns: List[str] = []
 
-    if ins["content_boxes"] < 2 or ins["visible_text_words"] == 0:
+    if (ins["content_boxes"] + ins["canvas_nodes"]) < 2 or ins["visible_text_words"] == 0:
         issues.append("blank/empty content tree")
     if ins["leak_count"] > 0:
         sample = ins["leak_samples"][0]
