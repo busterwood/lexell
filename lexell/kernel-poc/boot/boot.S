@@ -40,6 +40,7 @@
 .equ CL_SOCKETS_PHYS,        320
 .equ CL_VFS_NODES_PHYS,      328
 .equ CL_PEER_TABLE_VA,       336
+.equ CL_IN_USER_MODE,        37352
 .equ PEER_TABLE_STRIDE,      24576
 .equ TCB_SLAB_BYTES,         0x80000
 .equ SOCK_SLAB_BYTES,        0x10000
@@ -447,6 +448,7 @@ isr_exception_common:
 
 .Lexc_from_user:
     swapgs
+    mov dword ptr gs:[CL_IN_USER_MODE], 0
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]
 
@@ -917,15 +919,22 @@ _start_bsp:
     mov byte ptr [r14 + 255], dl        /* catCosCount */
     mov byte ptr [r14 + 134], 1         /* catCapable */
 .Lsec_flags_done:
-    /* Probe AMD-V SVM (0x80000001 ECX[2]) + 4-level NPT (0x8000000A EDX[0]) */
+    /* Probe RDTSCP (0x80000001 EDX[27]) + AMD-V SVM (0x80000001 ECX[2]) + 4-level NPT (0x8000000A EDX[0]) */
     mov eax, 0x80000000
     xor ecx, ecx
     cpuid
-    cmp eax, 0x8000000a
+    mov r8d, eax
+    cmp r8d, 0x80000001
     jb .Lsvm_probe_done
     mov eax, 0x80000001
     xor ecx, ecx
     cpuid
+    test edx, (1 << 27)
+    jz .Lno_rdtscp_flag
+    mov byte ptr [r14 + 409], 1         /* hasRdtscp */
+.Lno_rdtscp_flag:
+    cmp r8d, 0x8000000a
+    jb .Lsvm_probe_done
     test ecx, (1 << 2)
     jz .Lsvm_probe_done
     mov eax, 0x8000000a

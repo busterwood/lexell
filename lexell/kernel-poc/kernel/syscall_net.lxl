@@ -463,6 +463,8 @@ pub fn sysConnect(
                 core.net.sockPtr(sIdx)[0].localIp    = dstIp
                 core.net.sockPtr(sIdx)[0].remoteIp   = dstIp
                 core.net.sockPtr(sIdx)[0].remotePort = dstPort
+                core.net.sockPtr(sIdx)[0].zcPhys     = u64(0)
+                let cRx = core.net.ensureRxBuf(mut &core.pool, pm, sIdx)
                 var cp: [48]byte = [0; 48]
                 cp[0] = byte(0)
                 ring.putU16LE(mut &cp, 2, u16(sIdx))
@@ -470,7 +472,8 @@ pub fn sysConnect(
                 ring.putU16LE(mut &cp, 6, dstPort)
                 ring.putU16LE(mut &cp, 8, core.net.sockPtrRo(sIdx)[0].ackTick)
                 ring.putU16LE(mut &cp, 10, core.net.sockPtrRo(sIdx)[0].localPort)
-                let _u3 = core.pushPeerMsg(tCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(12), cp))
+                ring.putU64LE(mut &cp, 16, cRx)
+                let _u3 = core.pushPeerMsg(tCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(24), cp))
                 if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 {
                     return Some(~u64(114))
                 }
@@ -799,10 +802,28 @@ pub fn sockShutdownCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int
     core.net.sockPtr(sIdx)[0].reuseGroupPad |= byte(2)
     if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) && ro.peerSock != net.SOCK_NONE {
         var fp: [48]byte = [0; 48]
-        fp[0] = byte(0)
-        ring.putU16LE(mut &fp, 2, ro.peerSock)
-        ring.putU16LE(mut &fp, 4, ro.zcLen)
-        let _u6 = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(6), fp))
+        if ro.state == net.SOCK_SYN_SENT && ro.sockKind == net.SOCK_KIND_TCP && ro.isLoopback {
+            let defRx = core.net.sockPtrRo(sIdx)[0].rxBufPhys
+            core.net.sockPtr(sIdx)[0].rxBufPhys = u64(0)
+            core.net.sockPtr(sIdx)[0].zcPhys    = u64(0)
+            fp[0] = byte(4)
+            ring.putU16LE(mut &fp, 2, u16(sIdx))
+            ring.putU16LE(mut &fp, 4, ro.ackTick)
+            ring.putU64LE(mut &fp, 8, defRx)
+            let _u6 = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), fp))
+        } else {
+            var defRx: u64 = 0
+            if ro.sockKind == net.SOCK_KIND_TCP && ro.isLoopback {
+                defRx = core.net.sockPtrRo(sIdx)[0].rxBufPhys
+                core.net.sockPtr(sIdx)[0].rxBufPhys = u64(0)
+                core.net.sockPtr(sIdx)[0].zcPhys    = u64(0)
+            }
+            fp[0] = byte(0)
+            ring.putU16LE(mut &fp, 2, ro.peerSock)
+            ring.putU16LE(mut &fp, 4, ro.zcLen)
+            ring.putU64LE(mut &fp, 8, defRx)
+            let _u6 = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), fp))
+        }
         core.net.sockPtr(sIdx)[0].peerCore = byte(0xff)
         core.net.sockPtr(sIdx)[0].peerSock = net.SOCK_NONE
     }
@@ -1019,6 +1040,26 @@ fn queueDataOrCrossCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: 
             let avail = if inFlight >= u32(net.SOCK_BUF_SIZE) { 0 } else { net.SOCK_BUF_SIZE - int(inFlight) }
             if avail == 0 { return -11 }
             let take = if len(data) < avail { len(data) } else { avail }
+            if ro.sockKind == net.SOCK_KIND_TCP && ro.isLoopback && ro.zcPhys != 0 && take > 0 {
+                let writeOff = int(ro.sndWriteSeq & u32(net.SOCK_BUF_MASK))
+                let firstCap = net.SOCK_BUF_SIZE - writeOff
+                let n1 = if take < firstCap { take } else { firstCap }
+                let dst1 = pm.sliceMut[byte](ro.zcPhys + u64(writeOff), n1)
+                for i in 0..n1 { dst1[i] = data[i] }
+                if take > n1 {
+                    let n2 = take - n1
+                    let dst2 = pm.sliceMut[byte](ro.zcPhys, n2)
+                    for i in 0..n2 { dst2[i] = data[n1 + i] }
+                }
+                core.net.sockPtr(sockIdx)[0].sndWriteSeq = ro.sndWriteSeq +% u32(take)
+                var lp: [48]byte = [0; 48]
+                ring.putU16LE(mut &lp, 0, ro.peerSock)
+                lp[2] = byte(2)
+                ring.putU16LE(mut &lp, 6, ro.zcLen)
+                ring.putU32LE(mut &lp, 8, u32(take))
+                let _uDirect = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_DATA, core.coreId, byte(12), lp))
+                return i32(take)
+            }
             let sent = sendLoopbackSliceCrossCore(core, pm, ro.peerCore, ro.peerSock, ro.zcLen, &data[0..take])
             if sent > 0 { core.net.sockPtr(sockIdx)[0].sndWriteSeq = ro.sndWriteSeq +% u32(sent) }
             return sent
@@ -1051,6 +1092,29 @@ fn tcpWriteCrossCoreLoopback(
     let avail: u64 = if inFlight >= u32(net.SOCK_BUF_SIZE) { 0 } else { u64(u32(net.SOCK_BUF_SIZE) - inFlight) }
     if avail == 0 { return ~u64(10) }
     let lim = if count < avail { count } else { avail }
+    if ro.sockKind == net.SOCK_KIND_TCP && ro.isLoopback && ro.zcPhys != 0 {
+        let writeOff = int(ro.sndWriteSeq & u32(net.SOCK_BUF_MASK))
+        let firstCap = net.SOCK_BUF_SIZE - writeOff
+        let n1 = if int(lim) < firstCap { int(lim) } else { firstCap }
+        let dst1 = pm.sliceMut[byte](ro.zcPhys + u64(writeOff), n1)
+        if !uaccess.copyFromUser(pm, cr3, userVa, mut &dst1) { return ~u64(13) }
+        var done: u64 = u64(n1)
+        if int(lim) > n1 {
+            let n2 = int(lim) - n1
+            let dst2 = pm.sliceMut[byte](ro.zcPhys, n2)
+            if uaccess.copyFromUser(pm, cr3, userVa + u64(n1), mut &dst2) {
+                done += u64(n2)
+            }
+        }
+        core.net.sockPtr(sockIdx)[0].sndWriteSeq = ro.sndWriteSeq +% u32(done)
+        var lp: [48]byte = [0; 48]
+        ring.putU16LE(mut &lp, 0, ro.peerSock)
+        lp[2] = byte(2)
+        ring.putU16LE(mut &lp, 6, ro.zcLen)
+        ring.putU32LE(mut &lp, 8, u32(done))
+        let _uDirect = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_DATA, core.coreId, byte(12), lp))
+        return done
+    }
     if lim <= 36 {
         var ibuf: [36]byte = [0; 36]
         if !uaccess.copyFromUser(pm, cr3, userVa, mut &ibuf[0..int(lim)]) { return ~u64(13) }
@@ -2550,7 +2614,15 @@ fn initSelectProxyChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
     return 0
 }
 
-pub fn nextPollBatch(ps: mut &PollProxyState, outCore: mut &byte, outCount: mut &u16, outA1: mut &u64, outA2: mut &u64): bool {
+pub fn nextPollBatch(
+    ps: mut &PollProxyState,
+    outCore: mut &byte,
+    outCount: mut &u16,
+    outA1: mut &u64,
+    outA2: mut &u64,
+    outA3: mut &u64,
+    outCanBlock: mut &bool
+): bool {
     let n = int(ps.chunkLen)
     var targetCorePlus1: u32 = 0
     for i in 0..n {
@@ -2565,6 +2637,7 @@ pub fn nextPollBatch(ps: mut &PollProxyState, outCore: mut &byte, outCount: mut 
     var cnt: int = 0
     var a1: u64 = 0
     var a2: u64 = 0
+    var a3: u64 = 0
     for i in 0..n {
         let m = ps.meta[i]
         if (m >> 24) == targetCorePlus1 {
@@ -2574,14 +2647,28 @@ pub fn nextPollBatch(ps: mut &PollProxyState, outCore: mut &byte, outCount: mut 
             else if cnt == 1 { a1 |= (w << 32) }
             else if cnt == 2 { a2 |= w }
             else { a2 |= (w << 32) }
+            let rawReq: u16 = if ps.isSelect != 0 {
+                (if (ps.reqEvs[i] & 1) != 0 { u16(1) } else { u16(0) }) |
+                (if (ps.reqEvs[i] & 2) != 0 { u16(4) } else { u16(0) })
+            } else {
+                ps.reqEvs[i]
+            }
+            a3 |= u64(rawReq) << (cnt * 16)
             ps.meta[i] = u32(0)
             cnt += 1
             if cnt == 4 { break }
         }
     }
+    let singleChunk = if ps.isSelect != 0 {
+        ps.baseEntry >= ps.nfds
+    } else {
+        ps.baseEntry == 0 && u32(ps.chunkLen) >= ps.nfds
+    }
+    outCanBlock = (ps.isImm == 0) && (ps.timedOut == 0) && (ps.readyCount == 0) && (ps.hasReady == 0) && singleChunk && (cnt == n) && (cnt > 0)
     outCount = u16(cnt)
     outA1 = a1
     outA2 = a2
+    outA3 = a3
     ps.batchCount = u16(cnt)
     return true
 }
@@ -2661,6 +2748,7 @@ pub fn finishPollChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
         }
     }
     if ps.baseEntry < ps.nfds {
+        ps.hasReady = byte(1)
         let irc = initSelectProxyChunk(core, pm, idx, ps, ps.baseEntry)
         if irc < 0 { return irc }
         return 1
@@ -4096,6 +4184,8 @@ pub fn proxySockConnect(
             core.net.sockPtr(sIdx)[0].localIp    = dstIp
             core.net.sockPtr(sIdx)[0].remoteIp   = dstIp
             core.net.sockPtr(sIdx)[0].remotePort = dstPort
+            core.net.sockPtr(sIdx)[0].zcPhys     = u64(0)
+            let cRx = core.net.ensureRxBuf(mut &core.pool, pm, sIdx)
             var cp: [48]byte = [0; 48]
             cp[0] = byte(0)
             ring.putU16LE(mut &cp, 2, u16(sIdx))
@@ -4103,7 +4193,8 @@ pub fn proxySockConnect(
             ring.putU16LE(mut &cp, 6, dstPort)
             ring.putU16LE(mut &cp, 8, core.net.sockPtrRo(sIdx)[0].ackTick)
             ring.putU16LE(mut &cp, 10, core.net.sockPtrRo(sIdx)[0].localPort)
-            let _u33 = core.pushPeerMsg(tCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(12), cp))
+            ring.putU64LE(mut &cp, 16, cRx)
+            let _u33 = core.pushPeerMsg(tCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(24), cp))
             return 1 // in progress
         }
     }

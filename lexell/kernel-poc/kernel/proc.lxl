@@ -788,7 +788,12 @@ pub fn wakeNativeRingOwnerIfParked(core: mut &tcb.CoreLocal) {
     if !core.nativeRing.active { return }
     let oIdx = int(core.nativeRing.ownerTcbIdx)
     match core.tcbPtr(oIdx)[0].state {
-        tcb.TaskState.Waiting { core.enqueueReadySlot(u16(core.nativeRing.ownerTcbIdx)) }
+        tcb.TaskState.Waiting {
+            match core.tcbPtr(oIdx)[0].cont {
+                tcb.SyscallCont.None { core.enqueueReadySlot(u16(core.nativeRing.ownerTcbIdx)) }
+                else {}
+            }
+        }
         tcb.TaskState.Free    { core.enqueueReadySlot(u16(core.nativeRing.ownerTcbIdx)) }
         else {}
     }
@@ -1589,6 +1594,30 @@ fn tryRunProxyWaiter(
     let op = u16(w.fdOp)
     let cr3 = w.cr3
     let timedOut = (w.deadlineTick != 0 && now >= w.deadlineTick)
+    if op == ring.FD_OP_POLL {
+        let cnt = if w.lenOrFlags > 4 { 4 } else { int(w.lenOrFlags) }
+        var packed: u64 = 0
+        var anyMatch = false
+        for k in 0..cnt {
+            let word = if k == 0 { u32(w.arg1 & 0xffff_ffff) }
+                       else if k == 1 { u32(w.arg1 >> 32) }
+                       else if k == 2 { u32(w.arg2 & 0xffff_ffff) }
+                       else { u32(w.arg2 >> 32) }
+            let rk = byte((word >> 16) & 0xff)
+            let rid = u16(word & 0xffff)
+            let rev = fdops.fdPollEventsByRes(core, pm, 0, rk, rid, u32(0))
+            packed |= u64(rev & 0xffff) << (k * 16)
+            let reqEv = u32((w.arg3 >> (k * 16)) & 0xffff)
+            if (rev & (reqEv | fdops.POLLERR | fdops.POLLHUP | fdops.POLLNVAL)) != 0 {
+                anyMatch = true
+            }
+        }
+        if anyMatch || timedOut {
+            sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, packed, 0)
+            return true
+        }
+        return false
+    }
     if op == ring.FD_OP_EPOLL_WAIT {
         let l0 = w.arg3
         let res = syscall_net.proxyTryEpollWait(core, pm, cr3, l0, int(w.fdOrResId), w.arg1, w.lenOrFlags)
@@ -1964,6 +1993,7 @@ fn proxyNonSockWrite(
             var wb: u32 = 0
             match core.pipes[pIdx].localWrite(pm, physPage + pageOff, clampLen, mut &wb) {
                 Some(rTcb) {
+                    core.tcbPtr(int(rTcb))[0].cont     = tcb.SyscallCont.None
                     core.tcbPtr(int(rTcb))[0].regs.rax = u64(wb)
                     core.enqueueReadySlot(rTcb)
                 }
@@ -2621,8 +2651,11 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         return
     }
     if fdOp == ring.FD_OP_POLL {
+        let rawCnt = cmd.lenOrFlags & 0x7fff_ffff
+        let cnt = if rawCnt > 4 { 4 } else { int(rawCnt) }
+        let canBlock = (cmd.lenOrFlags & 0x8000_0000) != 0 && cmd.fdOrResId > 0
         var packed: u64 = 0
-        let cnt = if cmd.lenOrFlags > 4 { 4 } else { int(cmd.lenOrFlags) }
+        var anyMatch = false
         for k in 0..cnt {
             let word = if k == 0 { u32(cmd.arg1 & 0xffff_ffff) }
                        else if k == 1 { u32(cmd.arg1 >> 32) }
@@ -2632,6 +2665,22 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
             let rid = u16(word & 0xffff)
             let rev = fdops.fdPollEventsByRes(core, pm, 0, rk, rid, u32(0))
             packed |= u64(rev & 0xffff) << (k * 16)
+            if canBlock {
+                let reqEv = u32((cmd.arg3 >> (k * 16)) & 0xffff)
+                if (rev & (reqEv | fdops.POLLERR | fdops.POLLHUP | fdops.POLLNVAL)) != 0 {
+                    anyMatch = true
+                }
+            }
+        }
+        if canBlock && !anyMatch {
+            let now = arch.loadAcquireU64(&core.ticks)
+            let dl = now +% u64(cmd.fdOrResId)
+            if enqueueProxyWaiter(
+                core, pm, senderCore, cmd.callerSlot, cmd.seq, ring.FD_OP_POLL, 0,
+                cmd.fdOrResId, u32(cnt), 0, cmd.arg1, cmd.arg2, cmd.arg3, dl
+            ) {
+                return
+            }
         }
         sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, packed, 0)
         return
@@ -3052,7 +3101,22 @@ fn advanceRemotePollOrFinish(
         var cnt: u16 = 0
         var a1: u64 = 0
         var a2: u64 = 0
-        if syscall_net.nextPollBatch(mut &ps[0], mut &tc, mut &cnt, mut &a1, mut &a2) {
+        var a3: u64 = 0
+        var canBlock = false
+        if syscall_net.nextPollBatch(mut &ps[0], mut &tc, mut &cnt, mut &a1, mut &a2, mut &a3, mut &canBlock) {
+            var waitMs: u32 = 0
+            if canBlock {
+                let dl = ps[0].deadlineTick
+                if dl == 0 {
+                    waitMs = u32(20)
+                } else {
+                    let now = arch.loadAcquireU64(&core.ticks)
+                    if dl > now {
+                        let rem = dl - now
+                        waitMs = if rem > 20 { u32(20) } else { u32(rem) }
+                    }
+                }
+            }
             let seq = core.fdProxySeq
             core.fdProxySeq = seq +% 1
             core.tcbPtr(idx)[0].proxyReqSeq   = seq
@@ -3062,16 +3126,24 @@ fn advanceRemotePollOrFinish(
                 userBufVa: bPhys, userBufVa2: 0, reqOp: ring.FD_OP_POLL, outLen: 0, dirWriteToUser: false
             }
             core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+            let fl = u32(cnt) | (if waitMs > 0 { u32(0x8000_0000) } else { u32(0) })
             sendToCore(core, txPeer, tc, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
-                cr3: 0, arg1: a1, arg2: a2, arg3: 0,
-                seq: seq, fdOrResId: 0, lenOrFlags: u32(cnt), callerSlot: u16(idx), fdOp: ring.FD_OP_POLL
+                cr3: 0, arg1: a1, arg2: a2, arg3: a3,
+                seq: seq, fdOrResId: waitMs, lenOrFlags: fl, callerSlot: u16(idx), fdOp: ring.FD_OP_POLL
             }))
             return None
+        }
+        let nowTicks = arch.loadAcquireU64(&core.ticks)
+        if ps[0].deadlineTick != 0 && nowTicks >= ps[0].deadlineTick {
+            ps[0].timedOut = byte(1)
         }
         let fc = syscall_net.finishPollChunk(core, pm, idx, mut &ps[0])
         if fc == 1 { continue }
         let res = if fc < 0 { fc } else { int(ps[0].readyCount) }
-        let isDone = (res != 0) || (ps[0].isImm != 0) || (ps[0].timedOut != 0)
+        let pendSig = core.tcbPtrRo(idx)[0].sigPending & (~core.tcbPtrRo(idx)[0].sigMask | (u64(1) << 8))
+        let isImm = ps[0].isImm != 0
+        let isTmo = ps[0].timedOut != 0
+        let isDone = (res != 0) || isImm || isTmo || (pendSig != 0)
         let isSel = ps[0].isSelect != 0
         let nfd = ps[0].nfds
         let u0 = ps[0].userVa0
@@ -3081,7 +3153,7 @@ fn advanceRemotePollOrFinish(
         core.pool.freeFrame(pm, bPhys)
         core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
         if isDone {
-            let retVal = if res < 0 { 0 -% u64(-res) } else { u64(res) }
+            let retVal = if res < 0 { 0 -% u64(-res) } else if res == 0 && !isImm && !isTmo && pendSig != 0 { ~u64(3) } else { u64(res) }
             core.tcbPtr(idx)[0].proxyAux = u64(0)
             core.tcbPtr(idx)[0].cont = tcb.SyscallCont.None
             if fromAck {
@@ -3846,13 +3918,16 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
     if isAck == 0 {
         let cGen = ring.getU16LE(&msg.payload, 8)
         let cLocalPort = ring.getU16LE(&msg.payload, 10)
+        let cRx = if msg.payloadLen >= 24 { ring.getU64LE(&msg.payload, 16) } else { u64(0) }
         let li = int(lSock)
         var ok = false
         var childIdx: int = -1
         var chGen: u16 = 0
+        var chRx: u64 = 0
         if li < core.net.sockLoopEnd() && core.net.sockPtrRo(li)[0].state == net.SOCK_LISTEN {
             childIdx = core.net.allocSocketWithKind(mut &core.pool, pm, net.SOCK_KIND_TCP)
             if childIdx >= 0 {
+                chRx = core.net.ensureRxBuf(mut &core.pool, pm, childIdx)
                 let ch = core.net.sockPtr(childIdx)
                 chGen                = ch[0].ackTick
                 ch[0].state        = net.SOCK_ESTABLISHED
@@ -3862,6 +3937,7 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
                 ch[0].peerCore     = msg.senderCore
                 ch[0].peerSock     = cSock
                 ch[0].zcLen        = cGen
+                ch[0].zcPhys       = cRx
                 ch[0].localIp      = net.LOOPBACK_IP
                 ch[0].localPort    = port
                 ch[0].remoteIp     = net.LOOPBACK_IP
@@ -3879,7 +3955,8 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
         ring.putU16LE(mut &ackP, 6, port)
         ring.putU16LE(mut &ackP, 8, chGen)
         ring.putU16LE(mut &ackP, 10, cGen)
-        sendToCore(core, txPeer, msg.senderCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(12), ackP))
+        ring.putU64LE(mut &ackP, 16, chRx)
+        sendToCore(core, txPeer, msg.senderCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(24), ackP))
         if ok {
             fdops.notifySocketEpoll(core, pm, li)
             wakeNetAcceptWaiter(core, pm, li)
@@ -3888,6 +3965,7 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
     }
     let chGen = ring.getU16LE(&msg.payload, 8)
     let cGen  = ring.getU16LE(&msg.payload, 10)
+    let chRx  = if msg.payloadLen >= 24 { ring.getU64LE(&msg.payload, 16) } else { u64(0) }
     let ci = int(cSock)
     if ci < core.net.sockLoopEnd() {
         let roC = core.net.sockPtrRo(ci)[0]
@@ -3897,7 +3975,7 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
                 fp[0] = byte(0)
                 ring.putU16LE(mut &fp, 2, lSock)
                 ring.putU16LE(mut &fp, 4, chGen)
-                sendToCore(core, txPeer, msg.senderCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(6), fp))
+                sendToCore(core, txPeer, msg.senderCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), fp))
             }
             return
         }
@@ -3908,6 +3986,7 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
             cl[0].peerCore   = msg.senderCore
             cl[0].peerSock   = lSock
             cl[0].zcLen      = chGen
+            cl[0].zcPhys     = chRx
             cl[0].localIp    = net.LOOPBACK_IP
             cl[0].remoteIp   = net.LOOPBACK_IP
             cl[0].remotePort = port
@@ -3917,8 +3996,12 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
             fdops.notifySocketEpoll(core, pm, ci)
             wakeNetConnectWaiter(core, cSock, 0)
         } else {
-            core.net.sockPtr(ci)[0].pendingErr = byte(111)
-            core.net.sockPtr(ci)[0].state = net.SOCK_CLOSED
+            let cl = core.net.sockPtr(ci)
+            cl[0].pendingErr = byte(111)
+            cl[0].state      = net.SOCK_CLOSED
+            cl[0].peerCore   = byte(0xff)
+            cl[0].peerSock   = net.SOCK_NONE
+            cl[0].zcPhys     = u64(0)
             fdops.notifySocketEpoll(core, pm, ci)
             wakeNetConnectWaiter(core, cSock, ~u64(110))
         }
@@ -3934,7 +4017,13 @@ fn handleLoopbackDataMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
                 core.net.sockPtrRo(dSock)[0].state != net.SOCK_FREE &&
                 core.net.sockPtrRo(dSock)[0].state != net.SOCK_CLOSED &&
                 (tGen == 0 || core.net.sockPtrRo(dSock)[0].ackTick == tGen)
-    if mode == 0 {
+    if mode == 2 {
+        let dLen32 = ring.getU32LE(&msg.payload, 8)
+        if valid && dLen32 > 0 && dLen32 <= u32(net.SOCK_BUF_SIZE) && core.net.sockPtrRo(dSock)[0].rxBufPhys != 0 {
+            let sp = core.net.sockPtr(dSock)
+            sp[0].rxTail = sp[0].rxTail +% dLen32
+        }
+    } else if mode == 0 {
         if valid && dLen > 0 && dLen <= 36 {
             let _u19 = core.net.pushRxRingBytes(mut &core.pool, pm, dSock, &msg.payload[8..(8 + dLen)])
         }
@@ -3957,11 +4046,43 @@ fn handleLoopbackDataMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
     }
 }
 
-fn handleLoopbackFinMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: ring.KernelMsg) {
+fn handleLoopbackFinMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
     let isAck = msg.payload[0]
     if isAck == 1 {
         let pg = ring.getU64LE(&msg.payload, 8)
         if pg != 0 { core.pool.freeFrame(pm, pg) }
+        return
+    }
+    if isAck == 3 {
+        let defRx = ring.getU64LE(&msg.payload, 8)
+        if defRx != 0 { core.pool.freeOrder(pm, defRx, 4) }
+        return
+    }
+    if isAck == 4 {
+        let cSock = ring.getU16LE(&msg.payload, 2)
+        let cGen  = ring.getU16LE(&msg.payload, 4)
+        let defRx = if msg.payloadLen >= 16 { ring.getU64LE(&msg.payload, 8) } else { u64(0) }
+        for i in 0..core.net.sockLoopEnd() {
+            let ro = core.net.sockPtrRo(i)[0]
+            if ro.state != net.SOCK_FREE && ro.isLoopback && ro.sockKind == net.SOCK_KIND_TCP &&
+               ro.peerCore == msg.senderCore && ro.peerSock == cSock && (cGen == 0 || ro.zcLen == cGen) {
+                let sp = core.net.sockPtr(i)
+                sp[0].peerFin  = true
+                sp[0].peerSock = net.SOCK_NONE
+                sp[0].peerCore = byte(0xff)
+                sp[0].zcPhys   = u64(0)
+                if sp[0].state == net.SOCK_ESTABLISHED { sp[0].state = net.SOCK_CLOSE_WAIT }
+                fdops.notifySocketEpoll(core, pm, i)
+                wakeNetRecvWaiter(core, pm, i)
+                wakeNetSendWaiter(core, pm, i)
+            }
+        }
+        if defRx != 0 {
+            var rp: [48]byte = [0; 48]
+            rp[0] = byte(3)
+            ring.putU64LE(mut &rp, 8, defRx)
+            sendToCore(core, txPeer, msg.senderCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), rp))
+        }
         return
     }
     if isAck == 2 {
@@ -3981,21 +4102,28 @@ fn handleLoopbackFinMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: ring
     let shutWrOnly = msg.payload[1] != 0
     let dSock = int(ring.getU16LE(&msg.payload, 2))
     let tGen  = ring.getU16LE(&msg.payload, 4)
+    let defRx = if msg.payloadLen >= 16 { ring.getU64LE(&msg.payload, 8) } else { u64(0) }
     if dSock < core.net.sockLoopEnd() {
         let ro = core.net.sockPtrRo(dSock)[0]
-        if ro.state == net.SOCK_FREE || (tGen != 0 && ro.ackTick != tGen) {
-            return
+        if ro.state != net.SOCK_FREE && (tGen == 0 || ro.ackTick == tGen) {
+            let sp = core.net.sockPtr(dSock)
+            sp[0].peerFin  = true
+            if !shutWrOnly {
+                sp[0].peerSock = net.SOCK_NONE
+                sp[0].peerCore = byte(0xff)
+                if sp[0].sockKind == net.SOCK_KIND_TCP { sp[0].zcPhys = u64(0) }
+            }
+            if sp[0].state == net.SOCK_ESTABLISHED { sp[0].state = net.SOCK_CLOSE_WAIT }
+            fdops.notifySocketEpoll(core, pm, dSock)
+            wakeNetRecvWaiter(core, pm, dSock)
+            wakeNetSendWaiter(core, pm, dSock)
         }
-        let sp = core.net.sockPtr(dSock)
-        sp[0].peerFin  = true
-        if !shutWrOnly {
-            sp[0].peerSock = net.SOCK_NONE
-            sp[0].peerCore = byte(0xff)
-        }
-        if sp[0].state == net.SOCK_ESTABLISHED { sp[0].state = net.SOCK_CLOSE_WAIT }
-        fdops.notifySocketEpoll(core, pm, dSock)
-        wakeNetRecvWaiter(core, pm, dSock)
-        wakeNetSendWaiter(core, pm, dSock)
+    }
+    if defRx != 0 {
+        var rp: [48]byte = [0; 48]
+        rp[0] = byte(3)
+        ring.putU64LE(mut &rp, 8, defRx)
+        sendToCore(core, txPeer, msg.senderCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), rp))
     }
 }
 
@@ -4456,6 +4584,7 @@ pub fn handleInboundMsg(
             match core.pipes[pIdx].onRemoteWrite(pm, txPeer, msg.senderCore, cmd, mut &wokenBytes) {
                 Some(readerTcbIdx) {
                     let slot = int(readerTcbIdx)
+                    core.tcbPtr(slot)[0].cont     = tcb.SyscallCont.None
                     core.tcbPtr(slot)[0].regs.rax = u64(wokenBytes)
                     core.enqueueReadySlot(readerTcbIdx)
                 }
@@ -4468,6 +4597,7 @@ pub fn handleInboundMsg(
             match core.pipes[pIdx].onRemoteCloseWrite() {
                 Some(readerTcbIdx) {
                     let slot = int(readerTcbIdx)
+                    core.tcbPtr(slot)[0].cont     = tcb.SyscallCont.None
                     core.tcbPtr(slot)[0].regs.rax = u64(0)
                     core.enqueueReadySlot(readerTcbIdx)
                 }
@@ -4521,11 +4651,15 @@ pub fn handleInboundMsg(
         }
         ring.OP_FUTEX_WAIT {
             let cmd      = msg.decodeFutexWait()
+            let b        = tcb.futexBucket(cmd.physAddr)
+            core.futexBucketCounts[b] += 1
+            arch.mfence()
             let pagePhys = cmd.physAddr & pmm.PAGE_MASK
             let words    = pm.sliceMut[u32](pagePhys, 1024)
             let curVal   = arch.loadAcquireU32(&words[int(cmd.physAddr & 0xfff) >> 2])
-            if curVal == cmd.expected && addFutexWaiter(core, msg.senderCore, u16(cmd.tcbIdx & 0xffff), cmd.physAddr, cmd.bitset, cmd.waitSeq) {
-            } else {
+            let added    = (curVal == cmd.expected) && addFutexWaiter(core, msg.senderCore, u16(cmd.tcbIdx & 0xffff), cmd.physAddr, cmd.bitset, cmd.waitSeq)
+            core.futexBucketCounts[b] -= 1
+            if !added {
                 sendToCore(core, txPeer, msg.senderCore, ring.KernelMsg.futexWakeTcb(cmd.tcbIdx, -11, cmd.waitSeq))
             }
         }
@@ -4918,7 +5052,7 @@ pub fn handleInboundMsg(
         }
         ring.OP_LOOPBACK_CONN   { handleLoopbackConnMsg(core, txPeer, pm, msg) }
         ring.OP_LOOPBACK_DATA   { handleLoopbackDataMsg(core, txPeer, pm, msg) }
-        ring.OP_LOOPBACK_FIN    { handleLoopbackFinMsg(core, pm, msg) }
+        ring.OP_LOOPBACK_FIN    { handleLoopbackFinMsg(core, txPeer, pm, msg) }
         ring.OP_EPOLL_NOTIFY {
             let subOp  = msg.payload[0]
             let nIdx   = i32(ring.getU32LE(&msg.payload, 4))
@@ -5149,7 +5283,14 @@ fn drainOneSpscRing(
     while true {
         match rxRing.tryPop() {
             Some(msg) { handleInboundMsg(core, txPeer, pm, msg) }
-            None { break }
+            None {
+                if arch.loadAcquireU32(&rxRing.consumerBusyKicked) != 0 {
+                    arch.storeReleaseU32(mut &rxRing.consumerBusyKicked, 0)
+                    arch.mfence()
+                    if !rxRing.isEmpty() { continue }
+                }
+                break
+            }
         }
     }
 }
@@ -5292,8 +5433,40 @@ pub fn resumeActiveSlotDirect(core: mut &tcb.CoreLocal, masked: int): never {
     arch.resumeTcbRaw(coreAddr, tcbAddr)
 }
 
+fn hasPendingInboundFast(core: &tcb.CoreLocal): bool {
+    if core.rxRingPtr == 0 { return false }
+    if core.inboundPendingReady != 0 && core.hasPeers() {
+        let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+        let pendBase = arch.addrOf[byte](&core.peersRo()[0].inboundPending[0])
+        let nWords = (nCpus + 7) >> 3
+        for w in 0..nWords {
+            let wordSlot = arch.virtSlice[u64](pendBase + u64(w) * 8, 1)
+            if arch.loadAcquireU64(&wordSlot[0]) != 0 { return true }
+        }
+        return false
+    }
+    let rxPeer = arch.virtSlice[ring.SpscRing](core.rxRingPtr, 1)
+    if !rxPeer[0].isEmpty() { return true }
+    if !core.hasPeers() { return false }
+    let me = int(core.coreId)
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    let mp = core.peersRo()
+    for c in 0..nCpus {
+        if c != me && mp[0].peerRxPtrs[c] != 0 {
+            let rxC = arch.virtSlice[ring.SpscRing](mp[0].peerRxPtrs[c], 1)
+            if !rxC[0].isEmpty() { return true }
+        }
+    }
+    return false
+}
+
 pub fn resumeActiveSlot(core: mut &tcb.CoreLocal, slotIdx: int): never {
     let masked = slotIdx
+    if hasPendingInboundFast(core) {
+        core.setActiveSlot(masked)
+        core.tcbPtr(masked)[0].state = tcb.TaskState.Running
+        arch.resumeTcbRaw(arch.addrOf[tcb.CoreLocal](core), u64(5))
+    }
     let pend   = core.tcbPtr(masked)[0].sigPending
     if pend != 0 {
         let eff = pend & (~core.tcbPtr(masked)[0].sigMask | (u64(1) << 8))
@@ -6017,11 +6190,15 @@ fn forkChildProcess(
     let parentCr3 = core.tcbPtr(idx)[0].regs.cr3
     var childCr3: u64 = 0
     core.inCommitSection = 1
+    if core.pool.refBase != 0 {
+        vm.splitPrivateHugePages(mut &core.pool, pm, parentCr3)
+    }
     match vm.cloneUserAddressSpace(mut &core.pool, pm, core.kernelCr3, parentCr3) {
         Ok(c) {
             childCr3 = c
             if core.pool.refBase != 0 {
                 flushLocalCr3(core, parentCr3)
+                mm.performTlbShootdownForTask(core, core.fdOwner(idx), parentCr3)
             }
         }
         Err(_) {
@@ -7183,6 +7360,11 @@ pub fn terminateTask(
 
 fn shutdownTelemetryAndExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     reclaimCoreSlabsIfIdle(core, pm)
+    if core.proxyWaitersPhys != 0 {
+        core.proxyWaiterCount = 0
+        core.pool.freeFrame(pm, core.proxyWaitersPhys)
+        core.proxyWaitersPhys = 0
+    }
     elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys)
     elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys)
     shm.cleanupAll(core, pm)
@@ -7233,6 +7415,9 @@ pub fn finishTaskOnly(
         var spin = 0
         while spin < 50000 {
             drainInboundSpsc(core, txPeer, rxPeer, pm)
+            if core.proxyWaiterCount > 0 {
+                serviceProxyWaiters(core, txPeer, pm, arch.loadAcquireU64(&core.ticks))
+            }
             arch.spinHint()
             spin += 1
         }
@@ -7358,6 +7543,14 @@ pub fn exitRobustList(
     }
 }
 
+fn loadRemoteFutexBucketCount(core: &tcb.CoreLocal, ownerCore: byte, bucket: int): u16 {
+    let oc = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase + u64(ownerCore) * 262144, 1)
+    let base = arch.addrOf[u16](&oc[0].futexBucketCounts[0])
+    let wordPtr = arch.virtSlice[u32](base + u64((bucket >> 1) * 4), 1)
+    let w = arch.loadAcquireU32(&wordPtr[0])
+    return if (bucket & 1) == 0 { u16(w & 0xffff) } else { u16((w >> 16) & 0xffff) }
+}
+
 pub fn handleFutexOption(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -7429,23 +7622,32 @@ pub fn handleFutexOption(
         }
         let wSeq = nextFutexSeq(core)
         if owner1 == core.coreId {
+            let b = tcb.futexBucket(phys1)
+            core.futexBucketCounts[b] += 1
+            arch.mfence()
             let words = pm.sliceMut[u32](pagePhys1, 1024)
             let curVal = arch.loadAcquireU32(&words[int(a1 & 0xfff) >> 2])
-            if curVal != u32(a3 & 0xffff_ffff) { return Some(~u64(10)) }
-            if immediateTimeout { return Some(~u64(109)) }
-            if !addFutexWaiter(core, core.coreId, u16(idx), phys1, bitset, wSeq) { return Some(~u64(10)) }
+            if curVal != u32(a3 & 0xffff_ffff) {
+                core.futexBucketCounts[b] -= 1
+                return Some(~u64(10))
+            }
+            if immediateTimeout {
+                core.futexBucketCounts[b] -= 1
+                return Some(~u64(109))
+            }
+            let added = addFutexWaiter(core, core.coreId, u16(idx), phys1, bitset, wSeq)
+            core.futexBucketCounts[b] -= 1
+            if !added { return Some(~u64(10)) }
             core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
             core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitFutex{
                 physAddr: phys1, deadlineTick: deadline, ownerCore: owner1, waitSeq: wSeq
             }
             return None
         } else {
-            if immediateTimeout {
-                let words = pm.sliceMut[u32](pagePhys1, 1024)
-                let curVal = arch.loadAcquireU32(&words[int(a1 & 0xfff) >> 2])
-                if curVal != u32(a3 & 0xffff_ffff) { return Some(~u64(10)) }
-                return Some(~u64(109))
-            }
+            let words = pm.sliceMut[u32](pagePhys1, 1024)
+            let curVal = arch.loadAcquireU32(&words[int(a1 & 0xfff) >> 2])
+            if curVal != u32(a3 & 0xffff_ffff) { return Some(~u64(10)) }
+            if immediateTimeout { return Some(~u64(109)) }
             core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
             core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitFutex{
                 physAddr: phys1, deadlineTick: deadline, ownerCore: owner1, waitSeq: wSeq
@@ -7462,6 +7664,12 @@ pub fn handleFutexOption(
         if maxWake == 0 { return Some(0) }
         if owner1 == core.coreId {
             return Some(u64(futexWakeBitset(core, txPeer, phys1, maxWake, bitset)))
+        }
+        if core.dynArenaBase != 0 {
+            arch.mfence()
+            if loadRemoteFutexBucketCount(core, owner1, tcb.futexBucket(phys1)) == 0 {
+                return Some(0)
+            }
         }
         let wSeq = nextFutexSeq(core)
         core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting

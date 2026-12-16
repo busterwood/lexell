@@ -1229,6 +1229,7 @@ pub fn readFromFd(
             syscall_net.clearEpollEdgeByEventFd(core, pm, eIdx, 1)
         }
         fdops.notifyEventFdEpoll(core, pm, eIdx)
+        if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
         return 8
     }
 
@@ -1424,6 +1425,7 @@ pub fn readFromFd(
                 pipe.PipeReadResult.ParkCaller {
                     if totalRead > 0 || !canPark { break }
                     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+                    core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitPipeRead
                     arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
                 }
             }
@@ -1480,6 +1482,7 @@ pub fn writeToFd(
             syscall_net.clearEpollEdgeByEventFd(core, pm, eIdx, 1)
         }
         fdops.notifyEventFdEpoll(core, pm, eIdx)
+        if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
         return 8
     }
 
@@ -1556,6 +1559,9 @@ pub fn writeToFd(
                 if res == ~u64(10) || syscall_net.isSocketTxFull(core, sIdx) {
                     syscall_net.clearEpollEdge(core, pm, fd, 4)
                 }
+                if core.proxyWaiterCount > 0 && res < 0xffff_ffff_ffff_f000 && res > 0 {
+                    proc.serviceProxyWaiters(core, txPeer, pm, core.ticks)
+                }
                 return res
             }
             None      { arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core)) }
@@ -1604,6 +1610,7 @@ pub fn writeToFd(
             match core.pipes[pIdx].localWrite(pm, physPage + pageOff, clampLen, mut &wb) {
                 Some(rTcb) {
                     let rSlot = int(rTcb)
+                    core.tcbPtr(rSlot)[0].cont     = tcb.SyscallCont.None
                     core.tcbPtr(rSlot)[0].regs.rax = u64(wb)
                     core.enqueueReadySlot(rTcb)
                 }
@@ -1942,6 +1949,7 @@ pub fn onUserFault(
 ): never {
     if vec == 0xff { scheduleNextFromRecovery(core, txPeer, rxPeer) }
     if vec == 0xfe { onKernelSoftTrap(core, txPeer, rxPeer) }
+    if vec == 0x21 { onIpiPreempt(core, txPeer, rxPeer) }
     if vec >= 0x35 && vec <= u64(vfio.VFIO_MSIX_VECTOR_MAX) {
         onVfioIrqUserVec(core, txPeer, rxPeer, byte(vec))
     }
@@ -1973,8 +1981,75 @@ pub fn onTimerPreempt(
     scheduleNext(core, txPeer, rxPeer)
 }
 
-pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal) {
+pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal): u32 {
     proc.drainUrgentTlb(core)
+    if core.activeTcbPtr == 0 || core.rxRingPtr == 0 {
+        return u32(0)
+    }
+    let rxPeer = arch.virtSlice[ring.SpscRing](core.rxRingPtr, 1)
+    if anyInboundPending(core, &rxPeer[0]) {
+        return u32(1)
+    }
+    return u32(0)
+}
+
+pub fn onIpiPreempt(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): never {
+    core.inCommitSection = 0
+    let aSlot = core.activeSlot()
+    let pm = arch.PhysMapper.new(core.hhdmBase)
+    let curTick = core.syncTicksFromTsc()
+    let hadReadyBefore = core.hasAnyReady()
+    proc.drainUrgentTlb(core)
+    proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+    var lexfsWoken = false
+    for lxSlot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+        if lxSlot > 0 && core.extraLexFsSlots[lxSlot - 1] == 0 { continue }
+        let mMounted = core.lexfsPtrRo(lxSlot).mounted
+        if mMounted != 0 {
+            let mWc   = core.lexfsPtrRo(lxSlot).waitCount
+            let mMask = core.lexfsPtrRo(lxSlot).activeMask
+            let mSd   = core.lexfsPtrRo(lxSlot).shuttingDown
+            let mSs   = core.lexfsPtrRo(lxSlot).shutdownSent
+            let readyWork = (mWc > 0 && mMask != 0xffff_ffff) || (mSd != 0 && mSs == 0)
+            if readyWork && pumpLexFsQueue(core, pm, lxSlot) {
+                proc.wakeLexFsServerIfParked(core, lxSlot)
+                lexfsWoken = true
+            }
+        }
+    }
+    if core.proxyWaiterCount > 0 {
+        proc.serviceProxyWaiters(core, txPeer, pm, curTick)
+    }
+    serviceEventWaiters(core, txPeer, pm, curTick)
+    let wokeFreshTask = lexfsWoken || (!hadReadyBefore && core.hasAnyReady())
+    if aSlot >= 0 && !wokeFreshTask && core.activeSlot() == aSlot && core.pendingExitGroupFlag == 0 {
+        var stillRunning = false
+        match core.tcbPtrRo(aSlot)[0].state {
+            tcb.TaskState.Running { stillRunning = true }
+            else {}
+        }
+        if stillRunning {
+            let pend = core.tcbPtrRo(aSlot)[0].sigPending
+            if pend == 0 || (pend & (~core.tcbPtrRo(aSlot)[0].sigMask | (u64(1) << 8))) == 0 {
+                proc.resumeActiveSlotDirect(core, aSlot)
+            }
+        }
+    }
+    core.clearActiveSlot()
+    core.activeTcbPtr = 0
+    if aSlot >= 0 {
+        match core.tcbPtrRo(aSlot)[0].state {
+            tcb.TaskState.Running, tcb.TaskState.Ready {
+                core.enqueueReadySlot(u16(aSlot))
+            }
+            else {}
+        }
+    }
+    scheduleNext(core, txPeer, rxPeer)
 }
 
 // Entry from trap.S `isr_virtio_blk` (Vector 0x30 MSI-X completion while in Ring 3)

@@ -56,6 +56,7 @@
 .equ CL_PENDING_INVLPG_CR3,  37208
 .equ CL_PENDING_INVLPG_CNT,  37216
 .equ CL_PENDING_INVLPG_VA,   37224
+.equ CL_IN_USER_MODE,        37352
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -104,6 +105,7 @@ syscall_entry:
     cmp rax, 228
     je .Lfast_clk_check
 .Lnormal_syscall:
+    mov dword ptr gs:[CL_IN_USER_MODE], 0
     mov qword ptr gs:[CL_SCRATCH_RSP], rsp
     mov rsp, qword ptr gs:[CL_KERNEL_RSP]
     mov qword ptr gs:[CL_LAST_SYSCALL_NO], rax
@@ -241,6 +243,7 @@ isr_apic_timer:
 
 .Ltimer_from_user:
     swapgs
+    mov dword ptr gs:[CL_IN_USER_MODE], 0
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]
 
@@ -294,6 +297,7 @@ isr_ipi_wake:
     iretq
 .Lipi_wake_from_user:
     swapgs
+    mov dword ptr gs:[CL_IN_USER_MODE], 0
     push rbp
     push rax
     push rcx
@@ -310,6 +314,7 @@ isr_ipi_wake:
     mov rbp, rsp
     and rsp, -16
     call onIpiWakeFromUser
+    mov r10d, eax
     rdgsbase rdi
     mov ecx, dword ptr [rdi + CL_PENDING_INVLPG_CNT]
     test ecx, ecx
@@ -328,6 +333,9 @@ isr_ipi_wake:
     cmp r8d, ecx
     jb .Lipi_invlpg_loop
 .Lipi_no_invlpg:
+    test r10d, r10d
+    jnz .Lipi_preempt_user
+    mov dword ptr gs:[CL_IN_USER_MODE], 1
     mov rsp, rbp
     pop r11
     pop r10
@@ -341,6 +349,52 @@ isr_ipi_wake:
     pop rbp
     swapgs
     iretq
+.Lipi_preempt_user:
+    mov rsp, rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    pop rbp
+    push r15
+    mov r15, qword ptr gs:[CL_ACTIVE_TCB]
+    mov qword ptr [r15 + REG_RAX], rax
+    mov qword ptr [r15 + REG_RBX], rbx
+    mov qword ptr [r15 + REG_RCX], rcx
+    mov qword ptr [r15 + REG_RDX], rdx
+    mov qword ptr [r15 + REG_RSI], rsi
+    mov qword ptr [r15 + REG_RDI], rdi
+    mov qword ptr [r15 + REG_RBP], rbp
+    mov qword ptr [r15 + REG_R8],  r8
+    mov qword ptr [r15 + REG_R9],  r9
+    mov qword ptr [r15 + REG_R10], r10
+    mov qword ptr [r15 + REG_R11], r11
+    mov qword ptr [r15 + REG_R12], r12
+    mov qword ptr [r15 + REG_R13], r13
+    mov qword ptr [r15 + REG_R14], r14
+    pop rax
+    mov qword ptr [r15 + REG_R15], rax
+    mov rax, qword ptr [rsp + 0]
+    mov qword ptr [r15 + REG_RIP], rax
+    mov rax, qword ptr [rsp + 16]
+    mov qword ptr [r15 + REG_RFLAGS], rax
+    mov rax, qword ptr [rsp + 24]
+    mov qword ptr [r15 + REG_RSP], rax
+    mov byte ptr  [r15 + TCB_ENTRY_MODE], 0 /* MODE_IRET = 0 */
+    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+    rdgsbase rdi
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    mov ecx, 0x21
+    xor r8d, r8d
+    xor r9d, r9d
+    and rsp, -16
+    call onUserFault
 
 /* =========================================================================
  * 3. VECTOR 0x30: PER-CORE VIRTIO-BLK MSI-X COMPLETION
@@ -360,6 +414,7 @@ isr_virtio_blk:
 
 .Lvirtio_from_user:
     swapgs
+    mov dword ptr gs:[CL_IN_USER_MODE], 0
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]
 
@@ -447,6 +502,7 @@ isr_nvme_irq:
 
 .Lvfio_user\@:
     swapgs
+    mov dword ptr gs:[CL_IN_USER_MODE], 0
     inc qword ptr gs:[CL_VFIO_IRQS]
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]
@@ -534,6 +590,8 @@ lxl_resume_tcb:
     je lxl_acpi_poweroff
     cmp rsi, 4
     je lxl_do_svm_vmrun
+    cmp rsi, 5
+    je lxl_drain_and_resume
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
 
     mov ecx, dword ptr [rdi + CL_PENDING_INVLPG_CNT]
@@ -729,7 +787,7 @@ lxl_resume_tcb:
     mov ecx, 0x000006e0
     wrmsr
 .Lskip_arm_deadline:
-
+    mov dword ptr [rdi + CL_IN_USER_MODE], 1
     cmp byte ptr [rsi + TCB_ENTRY_MODE], 1
     je .Lexit_via_sysret
 
@@ -801,6 +859,18 @@ lxl_recover_to_scheduler:
     mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
     mov rcx, 0xff
+    xor r8d, r8d
+    xor r9d, r9d
+    and rsp, -16
+    call onUserFault
+
+.align 16
+lxl_drain_and_resume:
+    cli
+    mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    mov rcx, 0x21
     xor r8d, r8d
     xor r9d, r9d
     and rsp, -16
@@ -1312,6 +1382,24 @@ lex_vdso_page:
 
 .balign 16, 0x90
 .Lvdso_getcpu:
+    lea r8, [rip + .Lvdso_start - 4096]
+    test byte ptr [r8 + 64], 4
+    jz .Lvdso_getcpu_sys
+    rdtscp
+    test rdi, rdi
+    jz .Lvdso_getcpu_node
+    mov eax, ecx
+    and eax, 0xfff
+    mov dword ptr [rdi], eax
+.Lvdso_getcpu_node:
+    test rsi, rsi
+    jz .Lvdso_getcpu_ok
+    shr ecx, 12
+    mov dword ptr [rsi], ecx
+.Lvdso_getcpu_ok:
+    xor eax, eax
+    ret
+.Lvdso_getcpu_sys:
     mov eax, 309
     syscall
     ret

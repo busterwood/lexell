@@ -1121,7 +1121,7 @@ static int run_bench(void) {
 static char *const LEXDB_ENVP_LEX[] = {
     "PATH=/bin:/usr/bin",
     "HOME=/tmp",
-    "LD_LIBRARY_PATH=/lib:/usr/lib",
+    "LD_LIBRARY_PATH=/mnt/lexdb/usr/lib:/mnt/lexdb/lib:/lib:/usr/lib",
     "LXL_URING=0",
     "LXL_LEXRING=1",
     "LXL_HELPERS=0",
@@ -1136,7 +1136,7 @@ static char *const LEXDB_ENVP_LEX[] = {
 static char *const LEXDB_ENVP_LINUX[] = {
     "PATH=/bin:/usr/bin",
     "HOME=/tmp",
-    "LD_LIBRARY_PATH=/lib:/usr/lib",
+    "LD_LIBRARY_PATH=/mnt/lexdb/usr/lib:/mnt/lexdb/lib:/lib:/usr/lib",
     "LXL_URING=0",
     "LXL_LEXRING=0",
     "LXL_HELPERS=0",
@@ -1160,6 +1160,7 @@ static char *const RUST_ENVP[] = {
 static int run_bench(void) {
     if (!g_is_linux) {
         if (wait_lexkernel_mnt("/mnt/svc_rust/bin/rust_tokio_srv") != 0) return 1;
+        if (wait_lexkernel_mnt("/mnt/lexdb/bin/lexdb") != 0) return 1;
     }
     if (mkdir("/mnt/db", 0755) != 0 && errno != EEXIST) return 2;
     if (prepare_linux_chroot("/mnt/svc_rust") != 0) return 2;
@@ -1171,9 +1172,9 @@ static int run_bench(void) {
     pid_t db_pid = fork();
     if (db_pid < 0) return 3;
     if (db_pid == 0) {
-        char *const argv[] = { "/bin/lexdb", "/mnt/db", "127.0.0.1:5432", NULL };
-        execve("/bin/lexdb", argv, g_is_linux ? LEXDB_ENVP_LINUX : LEXDB_ENVP_LEX);
-        fprintf(stderr, "[rust_tokio] execve /bin/lexdb errno=%d\n", errno);
+        char *const argv[] = { "/mnt/lexdb/bin/lexdb", "/mnt/db", "127.0.0.1:5432", NULL };
+        execve("/mnt/lexdb/bin/lexdb", argv, g_is_linux ? LEXDB_ENVP_LINUX : LEXDB_ENVP_LEX);
+        fprintf(stderr, "[rust_tokio] execve /mnt/lexdb/bin/lexdb errno=%d\n", errno);
         _exit(127);
     }
 
@@ -1353,7 +1354,7 @@ static int run_bench(void) {
 static char *const LEXDB_ENVP_LEX[] = {
     "PATH=/bin:/usr/bin",
     "HOME=/tmp",
-    "LD_LIBRARY_PATH=/lib:/usr/lib",
+    "LD_LIBRARY_PATH=/mnt/lexdb/usr/lib:/mnt/lexdb/lib:/lib:/usr/lib",
     "LXL_URING=0",
     "LXL_LEXRING=1",
     "LXL_HELPERS=0",
@@ -1368,7 +1369,7 @@ static char *const LEXDB_ENVP_LEX[] = {
 static char *const LEXDB_ENVP_LINUX[] = {
     "PATH=/bin:/usr/bin",
     "HOME=/tmp",
-    "LD_LIBRARY_PATH=/lib:/usr/lib",
+    "LD_LIBRARY_PATH=/mnt/lexdb/usr/lib:/mnt/lexdb/lib:/lib:/usr/lib",
     "LXL_URING=0",
     "LXL_LEXRING=0",
     "LXL_HELPERS=0",
@@ -1392,6 +1393,7 @@ static char *const JAVA_ENVP[] = {
 static int run_bench(void) {
     if (!g_is_linux) {
         if (wait_lexkernel_mnt("/mnt/svc_java/usr/lib/jvm/java-21-openjdk/bin/java") != 0) return 1;
+        if (wait_lexkernel_mnt("/mnt/lexdb/bin/lexdb") != 0) return 1;
     }
     if (mkdir("/mnt/db", 0755) != 0 && errno != EEXIST) return 2;
     if (prepare_linux_chroot("/mnt/svc_java") != 0) return 2;
@@ -1403,9 +1405,9 @@ static int run_bench(void) {
     pid_t db_pid = fork();
     if (db_pid < 0) return 3;
     if (db_pid == 0) {
-        char *const argv[] = { "/bin/lexdb", "/mnt/db", "127.0.0.1:5432", NULL };
-        execve("/bin/lexdb", argv, g_is_linux ? LEXDB_ENVP_LINUX : LEXDB_ENVP_LEX);
-        fprintf(stderr, "[openjdk21] execve /bin/lexdb errno=%d\n", errno);
+        char *const argv[] = { "/mnt/lexdb/bin/lexdb", "/mnt/db", "127.0.0.1:5432", NULL };
+        execve("/mnt/lexdb/bin/lexdb", argv, g_is_linux ? LEXDB_ENVP_LINUX : LEXDB_ENVP_LEX);
+        fprintf(stderr, "[openjdk21] execve /mnt/lexdb/bin/lexdb errno=%d\n", errno);
         _exit(127);
     }
 
@@ -1851,20 +1853,20 @@ def build_node26_bundle(work_dir: Path, kernel_elf: Path, lexfsd_elf: Path, laun
     )
 
 
-def _lexdb_initrd_entries(lexdb_bin: Path, ld_linux_real: Path) -> tuple[dict[str, tuple[bytes, int]], dict[str, str]]:
+def _stage_lexdb_on_ext4(ext4_root: Path, lexdb_bin: Path) -> None:
+    lexdb_root = ext4_root / "lexdb"
+    (lexdb_root / "bin").mkdir(parents=True, exist_ok=True)
+    dst_bin = lexdb_root / "bin" / "lexdb"
+    shutil.copy2(lexdb_bin, dst_bin)
+    os.chmod(dst_bin, 0o755)
     lexdb_libs = e2e.collect_host_ldd_libs([lexdb_bin])
-    files: dict[str, tuple[bytes, int]] = {
-        "bin/lexdb": (lexdb_bin.read_bytes(), 0o755),
-        "etc/passwd": (b"root:x:0:0:root:/root:/bin/sh\n", 0o644),
-        "etc/group": (b"root:x:0:\n", 0o644),
-        "usr/lib/ld-linux-x86-64.so.2": (ld_linux_real.read_bytes(), 0o755),
-    }
     for arcname, real_path in sorted(lexdb_libs.items()):
         if arcname.endswith("ld-linux-x86-64.so.2"):
             continue
-        files[arcname] = (real_path.read_bytes(), 0o755)
-    symlinks = {"lib64/ld-linux-x86-64.so.2": "../usr/lib/ld-linux-x86-64.so.2"}
-    return files, symlinks
+        dst = lexdb_root / arcname
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_path, dst)
+        os.chmod(dst, 0o755)
 
 
 def _minimal_initrd_entries(ld_linux_real: Path) -> tuple[dict[str, tuple[bytes, int]], dict[str, str]]:
@@ -1892,12 +1894,13 @@ def build_rust_tokio_bundle(
         tls_bundle=tls_bundle,
     )
     (svc_root / "sys").mkdir(parents=True, exist_ok=True)
+    _stage_lexdb_on_ext4(ext4_root, lexdb_bin)
 
     master_ext4 = work_dir / "master.img"
     tlang.build_ext4_image_from_dir(ext4_root, master_ext4, size_mb=128, label="b_rust")
 
     launcher_elf = compile_launcher("BENCH_RUST_TOKIO", work_dir / "bench_rust.elf", launcher_src)
-    files, symlinks = _lexdb_initrd_entries(lexdb_bin, ld_linux_real)
+    files, symlinks = _minimal_initrd_entries(ld_linux_real)
     initrd_tar, linux_initrd = build_initrd_tar_and_cpio(work_dir, launcher_elf, files, symlinks)
     lex_iso = make_lex_iso(work_dir, kernel_elf, lexfsd_elf, launcher_elf, "bench_rust", initrd_tar)
 
@@ -1995,12 +1998,13 @@ def build_openjdk21_bundle(
     tls_bundle = tlang.generate_tls13_bundle(tls_dir, common_name="localhost")
     _, ld_linux_real, _ = tlang.prepare_openjdk21_rootfs(svc_root, java_work, tls_bundle, tls_dir, jar_path)
     (svc_root / "sys").mkdir(parents=True, exist_ok=True)
+    _stage_lexdb_on_ext4(ext4_root, lexdb_bin)
 
     master_ext4 = work_dir / "master.img"
     tlang.build_ext4_image_from_dir(ext4_root, master_ext4, size_mb=192, label="b_java21")
 
     launcher_elf = compile_launcher("BENCH_OPENJDK21", work_dir / "bench_java21.elf", launcher_src)
-    files, symlinks = _lexdb_initrd_entries(lexdb_bin, ld_linux_real)
+    files, symlinks = _minimal_initrd_entries(ld_linux_real)
     initrd_tar, linux_initrd = build_initrd_tar_and_cpio(work_dir, launcher_elf, files, symlinks)
     lex_iso = make_lex_iso(work_dir, kernel_elf, lexfsd_elf, launcher_elf, "bench_java21", initrd_tar)
 
