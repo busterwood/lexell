@@ -4225,8 +4225,9 @@ int main(int argc, char **argv) {
             close(probe);
             dev = "/dev/vda";
         } else if (access("/etc/usb_root_id", R_OK) == 0) {
-            /* USB-booted LexOS: lexinit starts xhci_drv, which attaches the
-             * boot stick as /dev/sda (Ring-3 blk3 backend). Wait for it. */
+            /* USB-booted LexOS: lexinit starts xhci_drv, which mounts the
+             * boot stick at /dev/sda via the generic Ring-3 Resource Manager
+             * (LEXFS_MOUNT_F_RESMGR). Wait for it. */
             printf("[lexfsd] waiting for USB boot block device /dev/sda\n");
             fflush(stdout);
             for (int i = 0; i < 800; i++) {

@@ -159,7 +159,7 @@ int main(void) {
     if (br != 512 || memcmp(sec, "EFI PART", 8) != 0) return fail("GPT header read");
     printf("[usb_probe] blockdev=ok size=%lld gpt=ok\n", (long long)st.st_size);
 
-    /* Explicit block flush path (SYS_FSYNC -> BLK3_OP_FLUSH). */
+    /* Explicit block flush path (SYS_FSYNC -> Ring-3 Resource Manager OP_FSYNC). */
     if (fsync(bfd) != 0) return fail("raw fsync/flush");
 
     uint64_t total_sectors = (uint64_t)st.st_size / 512ULL;

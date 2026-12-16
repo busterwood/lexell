@@ -22,7 +22,7 @@ How does a network card or USB controller driver run as an ordinary unprivileged
 2. **Zero-Syscall MSI-X Interrupts & Lock-Free L2 TCP Bridge:** Hardware MSI-X interrupts deliver `LXL_CQE_IRQ` directly into the driver's shared `lexring` completion queue, and `SYS_LEXELL_NETDEV_ATTACH (475)` wires user-space Ethernet drivers (Intel `e1000e` 1GbE, Intel I225/I226 `igc` 2.5GbE, USB 3.x `xHCI`) straight into LexKernel's Ring-0 TCP/IP and `LexWire` stack via lock-free L2 rings.
 3. **PCIe FLR Self-Healing:** If a user-space driver crashes, Ring 0 automatically triggers a PCIe Function-Level Reset (`FLR`), clears IOMMU mappings with zero leaked frames, and lets `lexinit` respawn the driver in milliseconds.
 
-The USB subsystem follows the same boundary: `xhci_drv` owns xHCI, hub enumeration, HID input, BOT/SCSI mass storage, and fail-closed GPT boot identity in Ring 3. For `/dev/sda`, Ring 0 contains only a protocol-agnostic Ring-3 block frontend (`kernel/blk3.lxl`, `kernel/blk3_ops.lxl`, `kernel/shmpin.lxl`) shared with `lexfsd`'s `ext4` path — no USB-specific block state or USB protocol logic.
+The USB subsystem follows the same boundary: `xhci_drv` owns xHCI, hub enumeration, HID input, BOT/SCSI mass storage, and fail-closed GPT boot identity in Ring 3. It exposes `/dev/sda` directly through the generic Ring-3 Resource Manager (`SYS_LEXELL_FS_MOUNT` with `LEXFS_MOUNT_F_RESMGR`, sharing `kernel/lexfs.lxl` and `kernel/shmpin.lxl` with `lexfsd`'s `ext4` path) — zero USB-specific or bespoke Ring-3 block bridge code in Ring 0.
 
 ---
 

@@ -10,7 +10,7 @@
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
 - **Supported:** `216` (56.0%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
 - **Not supported:** `170` (44.0%) — no Linux ABI handler.
-- **Lexell-native syscalls:** `24` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
+- **Lexell-native syscalls:** `22` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `18` (450, 451, 452, 456, 457, 459, 460, 461, 462, 463, 465, 466, 467, 468, 469, 470, 471, 472).
 
 ## How to read the map
@@ -492,8 +492,6 @@ These numbers are LexellKernel's own ABI, not Linux syscalls. They are dispatche
 | 473 | `SYS_LEXELL_SET_VIP_TABLE` | Install a LexWire virtual-IP routing table. | — |
 | 474 | `SYS_LEXELL_SET_SERVICE_CTX` | Configure per-task service/tenant context, identity, and memory limits. | — |
 | 475 | `SYS_LEXELL_NETDEV_ATTACH` | Attach a Ring-3 NIC driver to the Ring-0 L2 frame bridge. | — |
-| 476 | `SYS_LEXELL_BLK3_ATTACH` | Attach a generic Ring-3 block backend to the Ring-3 block frontend. | — |
-| 477 | `SYS_LEXELL_BLK3_KICK` | Kick/poll the generic Ring-3 block frontend. | — |
 | 478 | `SYS_LEXELL_TTY_INJECT` | Inject a byte into the TTY (used by Ring-3 HID drivers). | — |
 
 ## Verification

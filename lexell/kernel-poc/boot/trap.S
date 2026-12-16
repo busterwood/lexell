@@ -52,7 +52,7 @@
 .equ CL_FAST_CLK_LAST_NS,    34256
 .equ CL_SIG_FPU_HVA0,        34288
 .equ CL_SIG_FPU_HVA1,        34296
-.equ CL_INPUT_IRQ_PENDING,   36704
+.equ CL_INPUT_IRQ_PENDING,   36072
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0

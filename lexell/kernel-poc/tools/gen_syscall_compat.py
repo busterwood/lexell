@@ -50,8 +50,6 @@ NATIVE_DESCRIPTIONS = {
     "SYS_LEXELL_SET_VIP_TABLE": "Install a LexWire virtual-IP routing table.",
     "SYS_LEXELL_SET_SERVICE_CTX": "Configure per-task service/tenant context, identity, and memory limits.",
     "SYS_LEXELL_NETDEV_ATTACH": "Attach a Ring-3 NIC driver to the Ring-0 L2 frame bridge.",
-    "SYS_LEXELL_BLK3_ATTACH": "Attach a generic Ring-3 block backend to the Ring-3 block frontend.",
-    "SYS_LEXELL_BLK3_KICK": "Kick/poll the generic Ring-3 block frontend.",
     "SYS_LEXELL_TTY_INJECT": "Inject a byte into the TTY (used by Ring-3 HID drivers).",
 }
 
