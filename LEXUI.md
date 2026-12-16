@@ -1,12 +1,20 @@
 # LexUI
 
-**What if a graphical app could talk to its display the way a command-line program talks to a terminal?** LexUI is a UI toolkit and a display protocol. Your program describes the interface and responds to events. A separate host handles the window, layout, input, and drawing. That split makes the same app easier to run locally, test without a window, or display over a network.
+**Send controls, not pixels. Run the app here or on a server.** LexUI is a graphical toolkit built around a two-way protocol: the app sends a tree of controls and updates; the host draws it and sends events back.
+
+- **Build the tool, not the windowing stack.** The host lays out the controls, handles input, and switches themes. The app decides what happens when you click or type.
+- **Run the app remotely without streaming a desktop.** The same protocol works over HTTP/3; the UI is laid out and drawn on your machine, where the caret can move without waiting for the server.
+- **Test what the UI does, not what the pixels look like.** Click a control by label and inspect the resulting tree in a headless test.
+
+![Taskman showing a vector CPU chart, process table, and a row detail drawer](lexell/docs/lexui/taskman-cpu-scrubbed.png)
+
+*In [Taskman](TASKMAN.md), the app supplies the measurements. The LexUI host lays out and draws the charts, table, and detail drawer.*
+
+[See the messages on the wire](#what-goes-over-the-wire) · [How remote apps work](#remote-apps-do-you-need-a-remote-desktop) · [Try the demo](#try-the-toolkit)
 
 ## The middle ground between terminal escapes and a browser
 
-A terminal program can write text and a few escape sequences to say “move the cursor” or “use this color.” It doesn't need to know how to open a window or draw a glyph. In that sense, terminal output is a little like simple HTML: the program sends a description, and something else draws it. The difference is what you can describe. Terminal escapes mainly address a grid of cells; HTML can describe a tree of controls and content that lays itself out as the window changes.
-
-For a tool that needs a resizable table, an editable field, and an interactive chart, the grid can be too restrictive. But writing a web frontend or tying the app to a desktop windowing API can be more machinery than the tool needs. LexUI takes the terminal's **program and display host** split and gives it an **HTML-like tree of elements**. It doesn't implement HTML, CSS, or JavaScript. It has its own small set of primitives for layout, text, input, scrolling, and drawing.
+A terminal app can say “move the cursor” or “use this color” without knowing how to draw a glyph. What if it could say “give this table the rest of the window” instead? LexUI keeps the terminal's split between the program and its display, but replaces the cell grid with an HTML-like tree of controls. The host can lay out a resizable table, edit a field, and draw an interactive chart without being a browser or running JavaScript.
 
 X11 already let applications run on one machine and display on another. Its core protocol deals in windows, drawing, and input events; the application's toolkit generally owns widget layout. Display PostScript moved drawing to the display server by sending PostScript programs, but those programs described marks on the screen, not controls. LexUI moves the boundary up a level: the host knows that an element is a text field, not just where to draw its letters. That lets it edit text locally and expose the field to a test.
 
@@ -63,10 +71,6 @@ App  → Host  PatchText(id=100, text="09:41 Service started")
 ```
 
 Here the app builds rows 0–39, not a million elements. As the viewport moves, the host reports the new range and the app can keep the overlapping rows and send just the changes.
-
-![Taskman showing a vector CPU chart, process table, and a row detail drawer](lexell/docs/lexui/taskman-cpu-scrubbed.png)
-
-*[Taskman](TASKMAN.md) shows what the same toolkit can compose: vector charts, a table, and a detail drawer. The app supplies the measurements; the host lays out and draws the view.*
 
 ## Test the interface without watching the screen
 
