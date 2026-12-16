@@ -58,11 +58,11 @@ type LoopCtx = record {
 }
 
 type FnCompiler = record {
-    protoIdx: u32; namePropId: u32; paramCount: u16; flags: u16; isScript: bool
+    protoIdx: u32; namePropId: u32; paramCount: u16; fnLength: u16; flags: u16; isScript: bool
     code: []u32; hoistCode: []u32; consts: []js_value.JsVal
     constMap: FastMap[u64, u16]; strConstMap: FastMap[str, u16]
     icSlots: []js_value.IcSlot; upvalDescs: []u32; lineTable: []u32
-    locals: []LocalVar; scopeDepth: int; nextReg: int; maxReg: int; spillReg: byte
+    locals: []LocalVar; scopeDepth: int; scopeBaseRegs: []int; nextReg: int; maxReg: int; spillReg: byte
     tryDepth: int; loops: []LoopCtx; finStack: []TryFinallyCtx; pendingLabel: str
 }
 
@@ -71,6 +71,7 @@ type Parser = record {
     mutSrcBase: int; hasMutSrc: bool
     pos: int; line: u32; tok: Token
     fns: []FnCompiler; curFn: int; err: str; hasErr: bool
+    nextClassId: int; classIdStack: []int
 }
 
 fn lvNone(): LVal { return LVal{kind: LV_NONE, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: u16(0)} }
@@ -999,16 +1000,16 @@ fn (p: mut &Parser) skipUntilBalanced(src: &[byte], stopA: byte, stopB: byte) {
 
 fn newFnCompiler(protoIdx: u32, namePropId: u32, flags: u16, isScript: bool): FnCompiler {
     return FnCompiler{
-        protoIdx: protoIdx, namePropId: namePropId, paramCount: u16(0), flags: flags, isScript: isScript,
+        protoIdx: protoIdx, namePropId: namePropId, paramCount: u16(0), fnLength: u16(0), flags: flags, isScript: isScript,
         code: withCapacity(32), hoistCode: [], consts: [], constMap: newFastMap(), strConstMap: newFastMap(),
-        icSlots: [], upvalDescs: [], lineTable: withCapacity(32), locals: [], scopeDepth: 0,
+        icSlots: [], upvalDescs: [], lineTable: withCapacity(32), locals: [], scopeDepth: 0, scopeBaseRegs: [],
         nextReg: 1, maxReg: 1, spillReg: byte(0), tryDepth: 0, loops: [], finStack: [], pendingLabel: ""
     }
 }
 
 fn (p: mut &Parser) pushFn(h: mut &js_value.JsHeap, namePropId: u32, flags: u16, isScript: bool): u32 {
     let protoIdx = h.addProto(js_value.FuncProto{
-        namePropId: namePropId, paramCount: u16(0), regCount: u16(1), flags: flags,
+        namePropId: namePropId, paramCount: u16(0), fnLength: u16(0), regCount: u16(1), flags: flags,
         srcBufId: p.roBufId, srcOff: u32(0), srcLen: u32(0),
         code: [], consts: [], icSlots: [], upvalDescs: [], lineTable: []
     })
@@ -1042,6 +1043,7 @@ fn (p: mut &Parser) finishFn(h: mut &js_value.JsHeap): u32 {
     let idx = int(fc.protoIdx)
     h.protos[idx].namePropId = fc.namePropId
     h.protos[idx].paramCount = fc.paramCount
+    h.protos[idx].fnLength = fc.fnLength
     h.protos[idx].regCount = u16(fc.maxReg)
     h.protos[idx].flags = (fc.flags & (~js_value.FUNC_FLAG_LAZY)) | js_value.FUNC_FLAG_COMPILED
     h.protos[idx].code = finalCode
@@ -1117,6 +1119,26 @@ fn (p: mut &Parser) addConst(v: js_value.JsVal): u16 {
     return idx
 }
 
+fn privKeyStr(name: &str): str {
+    var out = ""
+    out.addByte(byte(1))
+    out += "priv:" + name.clone()
+    return out
+}
+
+fn (p: mut &Parser) addPrivStrConst(h: mut &js_value.JsHeap, src: &[byte], t: Token): u16 {
+    let raw = tokStr(src, t)
+    let cid = if len(p.classIdStack) > 0 { p.classIdStack[len(p.classIdStack) - 1] } else { 0 }
+    let scoped = intToStr(cid) + ":" + raw
+    let pk = privKeyStr(&scoped)
+    return p.addStrConst(h, &pk)
+}
+
+fn (p: mut &Parser) addInternalGlobalConst(h: mut &js_value.JsHeap, tag: &str): u16 {
+    let pk = privKeyStr(tag)
+    return p.addStrConst(h, &pk)
+}
+
 fn (p: mut &Parser) addStrConst(h: mut &js_value.JsHeap, s: &str): u16 {
     if js_value.canShortStr(s) { return p.addConst(js_value.valShortStr(s)) }
     let fi = p.curFn
@@ -1188,7 +1210,11 @@ fn (p: mut &Parser) emitObjAssign(h: mut &js_value.JsHeap, dstObj: byte, srcObj:
     p.freeRegs(mark)
 }
 
-fn (p: mut &Parser) beginScope() { p.fns[p.curFn].scopeDepth += 1 }
+fn (p: mut &Parser) beginScope() {
+    let fi = p.curFn
+    p.fns[fi].scopeDepth += 1
+    append(mut &p.fns[fi].scopeBaseRegs, p.fns[fi].nextReg)
+}
 
 fn (p: mut &Parser) endScope() {
     let fi = p.curFn
@@ -1201,6 +1227,10 @@ fn (p: mut &Parser) endScope() {
     if minCap < 256 { p.emit3(js_value.OP_CLOSE_UPVAL, byte(minCap), byte(0), byte(0)) }
     p.fns[fi].scopeDepth = depth - 1
     var highest = 1 + int(p.fns[fi].paramCount)
+    if len(p.fns[fi].scopeBaseRegs) > 0 {
+        let saved = pop(mut &p.fns[fi].scopeBaseRegs)
+        if saved > highest { highest = saved }
+    }
     for i in 0..len(p.fns[fi].locals) {
         let r1 = int(p.fns[fi].locals[i].reg) + 1
         if r1 > highest { highest = r1 }
@@ -1427,33 +1457,45 @@ fn (p: mut &Parser) parseDestructPattern(h: mut &js_value.JsHeap, src: &[byte], 
     if p.hasErr { return }
     if p.tok.kind == TK_LBRACK {
         p.nextToken(src)
-        var idx = 0
+        let itMark = p.regMark()
+        let itReg = p.allocReg()
+        let doneReg = p.allocReg()
+        p.emit3(js_value.OP_ITER_INIT, itReg, srcReg, byte(0))
         while p.tok.kind != TK_RBRACK && p.tok.kind != TK_EOF && !p.hasErr {
-            if p.tok.kind == TK_COMMA { idx += 1; p.nextToken(src); continue }
+            if p.tok.kind == TK_COMMA {
+                let tmp = p.allocReg()
+                p.emit3(js_value.OP_ITER_NEXT, tmp, itReg, doneReg)
+                p.freeRegs(int(tmp))
+                p.nextToken(src); continue
+            }
             let mark = p.regMark()
             if p.tok.kind == TK_SPREAD {
                 p.nextToken(src)
                 let restReg = p.allocReg()
-                let fnReg = p.allocRegs(3)
-                p.emitPropIc(js_value.OP_GET_PROP_IC, fnReg, srcReg, byte(0), p.addStrConst(h, "slice"))
-                p.emit3(js_value.OP_MOV, fnReg + byte(1), srcReg, byte(0))
-                p.emitLoadIntOrNum(fnReg + byte(2), idx)
-                p.emit3(js_value.OP_CALL_METHOD, restReg, fnReg, byte(1))
+                p.emit3(js_value.OP_NEW_ARR, restReg, byte(0), byte(0))
+                let elemTmp = p.allocReg()
+                let lenC = p.addStrConst(h, "length")
+                let loopPc = p.curPc()
+                p.emit3(js_value.OP_ITER_NEXT, elemTmp, itReg, doneReg)
+                let exitJmp = p.emitJmp(js_value.OP_JMP_IF_TRUE, doneReg, i32(0))
+                p.emitArrPush(h, restReg, elemTmp, lenC)
+                p.emitSBx(js_value.OP_JMP, byte(0), i32(loopPc - (p.curPc() + 1)))
+                p.patchJump(exitJmp, p.curPc())
                 p.bindPatternTarget(h, src, restReg, declKind)
                 p.freeRegs(mark)
                 if p.tok.kind == TK_COMMA { p.nextToken(src) }
                 break
             }
             let elemReg = p.allocReg()
-            let idxReg = p.allocReg()
-            p.emitLoadIntOrNum(idxReg, idx)
-            p.emit3(js_value.OP_GET_ELEM, elemReg, srcReg, idxReg)
-            p.freeRegs(int(idxReg))
+            p.emit3(js_value.OP_ITER_NEXT, elemReg, itReg, doneReg)
+            let notDoneJmp = p.emitJmp(js_value.OP_JMP_IF_FALSE, doneReg, i32(0))
+            p.emit3(js_value.OP_LOAD_UNDEF, elemReg, byte(0), byte(0))
+            p.patchJump(notDoneJmp, p.curPc())
             p.bindPatternWithDefault(h, src, elemReg, declKind)
             p.freeRegs(mark)
-            idx += 1
             if p.tok.kind == TK_COMMA { p.nextToken(src) } else { break }
         }
+        p.freeRegs(itMark)
         p.expect(src, TK_RBRACK, "']'")
         return
     }
@@ -1532,8 +1574,8 @@ fn countParamsInSpan(src: &[byte], openPos: int, endPos: int): u16 {
         let b = src[i]
         if b == byte(32) || b == byte(9) || b == byte(10) || b == byte(13) { i += 1; continue }
         if depth == 0 {
-            if b == byte(61) { break }
-            if b == byte(46) && i + 2 < endPos && src[i + 1] == byte(46) && src[i + 2] == byte(46) { break }
+            if b == byte(61) { saw = false; break }
+            if b == byte(46) && i + 2 < endPos && src[i + 1] == byte(46) && src[i + 2] == byte(46) { saw = false; break }
             if b == byte(44) { if saw { count += 1; saw = false }; i += 1; continue }
         }
         if b == byte(40) || b == byte(91) || b == byte(123) { depth += 1; saw = true }
@@ -1569,7 +1611,7 @@ fn (p: mut &Parser) tryLazyPreScan(h: mut &js_value.JsHeap, src: &[byte], namePr
     if !bodySkip.ok || bodySkip.mayCapture { return js_value.NO_IDX }
     let pCount = countParamsInSpan(src, fnStart, paramSkip.endPos)
     let protoIdx = h.addProto(js_value.FuncProto{
-        namePropId: namePropId, paramCount: pCount, regCount: u16(int(pCount) + 1),
+        namePropId: namePropId, paramCount: pCount, fnLength: pCount, regCount: u16(int(pCount) + 1),
         flags: flags | js_value.FUNC_FLAG_LAZY, srcBufId: p.roBufId, srcOff: u32(0), srcLen: u32(0),
         code: [], consts: [], icSlots: [], upvalDescs: [], lineTable: []
     })
@@ -1742,7 +1784,6 @@ fn (p: mut &Parser) parseParamList(src: &[byte]): []DestructParam {
         }
         if p.tok.kind == TK_LBRACE || p.tok.kind == TK_LBRACK {
             let pReg = p.allocReg()
-            if !seenDefOrRest { paramCount += 1 }
             let openCh = if p.tok.kind == TK_LBRACE { byte(123) } else { byte(91) }
             let closeCh = if p.tok.kind == TK_LBRACE { byte(125) } else { byte(93) }
             let patPos = p.tok.start; let patLine = p.tok.line
@@ -1754,7 +1795,7 @@ fn (p: mut &Parser) parseParamList(src: &[byte]): []DestructParam {
                 seenDefOrRest = true; hasDef = true; p.nextToken(src)
                 defPos = p.tok.start; defLine = p.tok.line
                 p.skipUntilBalanced(src, TK_COMMA, TK_RPAREN)
-            }
+            } else if !seenDefOrRest { paramCount += 1 }
             append(mut &dparams, DestructParam{pos: patPos, line: patLine, reg: pReg, hasDefault: hasDef, defPos: defPos, defLine: defLine})
         } else if isKeywordOrIdent(p.tok.kind) {
             let nm = tokStr(src, p.tok)
@@ -1771,6 +1812,7 @@ fn (p: mut &Parser) parseParamList(src: &[byte]): []DestructParam {
     }
     p.expect(src, TK_RPAREN, "')'")
     let totalFormal = p.fns[p.curFn].nextReg - 1
+    p.fns[p.curFn].fnLength = u16(paramCount)
     p.fns[p.curFn].paramCount = u16(if paramCount < totalFormal { totalFormal } else { paramCount })
     if hasRest {
         p.fns[p.curFn].flags |= js_value.FUNC_FLAG_REST
@@ -1802,6 +1844,9 @@ fn (p: mut &Parser) parseFunctionFromParams(h: mut &js_value.JsHeap, src: &[byte
     let dparams = p.parseParamList(src)
     p.expect(src, TK_LBRACE, "'{'")
     p.emitParamDefaultsAndDestruct(h, src, &dparams)
+    if (flags & js_value.FUNC_FLAG_GEN) != u16(0) {
+        p.emit3(js_value.OP_YIELD, byte(0), byte(0), byte(2))
+    }
     p.hoistFunctionDecls(src)
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, src) }
     p.expect(src, TK_RBRACE, "'}'")
@@ -1820,6 +1865,7 @@ fn (p: mut &Parser) parseArrowFunction(h: mut &js_value.JsHeap, src: &[byte], is
         let nm = tokStr(src, p.tok)
         let _pr = p.declareLocal(&nm, false)
         p.fns[p.curFn].paramCount = u16(1)
+        p.fns[p.curFn].fnLength = u16(1)
         p.nextToken(src)
     } else { dparams = p.parseParamList(src) }
     p.expect(src, TK_ARROW, "'=>'")
@@ -1847,10 +1893,34 @@ fn (p: mut &Parser) parseExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, 
 fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, noIn: bool) {
     if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "yield") && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_GEN) != u16(0) {
         p.nextToken(src)
-        if !p.tok.hadNewline && p.tok.kind == TK_STAR { p.nextToken(src) }
+        var isStar = false
+        if !p.tok.hadNewline && p.tok.kind == TK_STAR { isStar = true; p.nextToken(src) }
+        if isStar {
+            let ym = p.regMark()
+            let srcReg = p.allocReg(); let itReg = p.allocReg(); let doneReg = p.allocReg(); let dummyReg = p.allocReg()
+            let isAsyncGen = (p.fns[p.curFn].flags & js_value.FUNC_FLAG_ASYNC) != u16(0)
+            p.parseAssignExpr(h, src, srcReg, noIn)
+            p.emit3(js_value.OP_ITER_INIT, itReg, srcReg, if isAsyncGen { byte(1) } else { byte(0) })
+            let loopStart = p.curPc()
+            var exitJmp = 0
+            if isAsyncGen {
+                exitJmp = p.emitAsyncIterStep(h, itReg, dst, doneReg, true)
+            } else {
+                p.emit3(js_value.OP_ITER_NEXT, dst, itReg, doneReg)
+                exitJmp = p.emitJmp(js_value.OP_JMP_IF_TRUE, doneReg, i32(0))
+            }
+            p.emit3(js_value.OP_YIELD, dummyReg, dst, byte(0))
+            p.emitSBx(js_value.OP_JMP, byte(0), i32(loopStart - (p.curPc() + 1)))
+            p.patchJump(exitJmp, p.curPc())
+            p.freeRegs(ym)
+            return
+        }
+        let ym = p.regMark(); let vReg = p.allocReg()
         if !p.tok.hadNewline && p.tok.kind != TK_SEMI && p.tok.kind != TK_RBRACE && p.tok.kind != TK_RPAREN && p.tok.kind != TK_RBRACK && p.tok.kind != TK_COMMA && p.tok.kind != TK_COLON && p.tok.kind != TK_EOF {
-            p.parseAssignExpr(h, src, dst, noIn)
-        } else { p.emit3(js_value.OP_LOAD_UNDEF, dst, byte(0), byte(0)) }
+            p.parseAssignExpr(h, src, vReg, noIn)
+        } else { p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0)) }
+        p.emit3(js_value.OP_YIELD, dst, vReg, byte(0))
+        p.freeRegs(ym)
         return
     }
     if p.tok.kind == TK_IDENT {
@@ -1989,9 +2059,30 @@ fn binaryOpcode(k: byte): byte {
     return js_value.OP_ADD
 }
 
+fn (p: mut &Parser) emitAsyncIterStep(h: mut &js_value.JsHeap, itReg: byte, valReg: byte, doneReg: byte, awaitVal: bool): int {
+    let sm = p.regMark()
+    let fnReg = p.allocReg(); let argReg = p.allocReg(); let stepReg = p.allocReg()
+    p.emitPropIc(js_value.OP_GET_PROP_IC, fnReg, itReg, byte(0), p.addStrConst(h, "next"))
+    p.emit3(js_value.OP_MOV, argReg, itReg, byte(0))
+    p.emit3(js_value.OP_CALL_METHOD, stepReg, fnReg, byte(0))
+    p.emit3(js_value.OP_AWAIT, stepReg, stepReg, byte(0))
+    p.emitPropIc(js_value.OP_GET_PROP_IC, doneReg, stepReg, byte(0), p.addStrConst(h, "done"))
+    p.emitPropIc(js_value.OP_GET_PROP_IC, valReg, stepReg, byte(0), p.addStrConst(h, "value"))
+    p.freeRegs(sm)
+    let exitJmp = p.emitJmp(js_value.OP_JMP_IF_TRUE, doneReg, i32(0))
+    if awaitVal { p.emit3(js_value.OP_AWAIT, valReg, valReg, byte(0)) }
+    return exitJmp
+}
+
 fn (p: mut &Parser) parseBinary(h: mut &js_value.JsHeap, src: &[byte], dst: byte, minPrec: int, noIn: bool): LVal {
     let lhsStart = p.curPc()
-    var lv = p.parseUnary(h, src, dst)
+    var lv = lvNone()
+    if p.tok.kind == TK_HASH_IDENT && !noIn && minPrec <= 7 && p.peekNextKind(src) == TK_IN {
+        let ht = p.tok; p.nextToken(src)
+        p.emitBx(js_value.OP_LOAD_CONST, dst, p.addPrivStrConst(h, src, ht))
+    } else {
+        lv = p.parseUnary(h, src, dst)
+    }
     while !p.hasErr {
         let op = p.tok.kind
         let prec = binaryPrec(op, noIn)
@@ -2156,7 +2247,10 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
         p.nextToken(src)
         if p.tok.kind == TK_DOT {
             p.nextToken(src); if isKeywordOrIdent(p.tok.kind) { p.nextToken(src) }
-            p.emit3(js_value.OP_LOAD_UNDEF, dst, byte(0), byte(0))
+            let ntMark = p.regMark(); let ntBase = p.allocReg()
+            p.emitPropIc(js_value.OP_GET_GLOBAL_IC, ntBase, byte(0), byte(0), p.addInternalGlobalConst(h, "__new_target__"))
+            p.emit3(js_value.OP_CALL, dst, ntBase, byte(0))
+            p.freeRegs(ntMark)
             return lvNone()
         }
         isNew = true
@@ -2169,15 +2263,25 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
         p.nextToken(src)
         if p.tok.kind == TK_DOT {
             p.nextToken(src)
-            let propC = p.addSpanStrConst(h, src, p.tok.start, p.tok.length, false)
+            let propC = if p.tok.kind == TK_HASH_IDENT { p.addPrivStrConst(h, src, p.tok) }
+                        else { p.addSpanStrConst(h, src, p.tok.start, p.tok.length, p.tok.hasEscape) }
             p.nextToken(src)
             p.emitPropIc(js_value.OP_SUPER_GET, dst, byte(0), byte(0), propC)
             hasThisObj = true; thisObjReg = byte(0)
+        } else if p.tok.kind == TK_LBRACK {
+            p.nextToken(src)
+            let sMark = p.regMark(); let sBase = p.allocRegs(3)
+            p.emitPropIc(js_value.OP_GET_GLOBAL_IC, sBase, byte(0), byte(0), p.addInternalGlobalConst(h, "__super_get_elem__"))
+            p.emit3(js_value.OP_MOV, sBase + byte(1), byte(0), byte(0))
+            p.parseExpr(h, src, sBase + byte(2), false)
+            p.expect(src, TK_RBRACK, "']'")
+            p.emit3(js_value.OP_CALL, dst, sBase, byte(2))
+            p.freeRegs(sMark)
+            hasThisObj = true; thisObjReg = byte(0)
         } else if p.tok.kind == TK_LPAREN {
-            let cMark = p.regMark(); let base = p.allocRegs(2)
-            p.emitPropIc(js_value.OP_SUPER_GET, base, byte(0), byte(0), p.addStrConst(h, "constructor"))
-            p.emit3(js_value.OP_MOV, base + byte(1), byte(0), byte(0))
-            p.parseCallArgs(h, src, base, true, false, dst)
+            let cMark = p.regMark(); let base = p.allocReg()
+            p.emitPropIc(js_value.OP_GET_GLOBAL_IC, base, byte(0), byte(0), p.addInternalGlobalConst(h, "__super_call__"))
+            p.parseCallArgs(h, src, base, false, false, dst)
             p.freeRegs(cMark)
         } else { p.emit3(js_value.OP_LOAD_UNDEF, dst, byte(0), byte(0)) }
     } else {
@@ -2222,7 +2326,8 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
             }
             if !isOpt { p.nextToken(src) }
             if !isKeywordOrIdent(p.tok.kind) && p.tok.kind != TK_HASH_IDENT { p.fail("expected property name"); break }
-            let propC = p.addSpanStrConst(h, src, p.tok.start, p.tok.length, p.tok.hasEscape)
+            let propC = if p.tok.kind == TK_HASH_IDENT { p.addPrivStrConst(h, src, p.tok) }
+                        else { p.addSpanStrConst(h, src, p.tok.start, p.tok.length, p.tok.hasEscape) }
             p.nextToken(src)
             p.emit3(js_value.OP_MOV, chainObjReg, dst, byte(0))
             if p.tok.kind == TK_ASSIGN && len(optJmps) == 0 && !isNew {
@@ -2372,11 +2477,6 @@ fn (p: mut &Parser) parsePrimary(h: mut &js_value.JsHeap, src: &[byte], dst: byt
     if k == TK_LBRACE { p.parseObjectLiteral(h, src, dst); return lvNone() }
     if k == TK_FUNCTION { p.parseFunctionExpr(h, src, dst, false); return lvNone() }
     if k == TK_CLASS { p.parseClassExpr(h, src, dst); return lvNone() }
-    if k == TK_HASH_IDENT {
-        let t = p.tok; p.nextToken(src)
-        p.emitBx(js_value.OP_LOAD_CONST, dst, p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape))
-        return lvNone()
-    }
     if k == TK_IMPORT {
         p.nextToken(src)
         if p.tok.kind == TK_DOT {
@@ -2494,7 +2594,7 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
             p.parseAssignExpr(h, src, kReg, false); p.expect(src, TK_RBRACK, "']'")
             let vReg = p.allocReg()
             if p.tok.kind == TK_LPAREN {
-                let fl = (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
+                let fl = js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
                 p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)))
                 if mKind == byte(2) || mKind == byte(3) { p.emitDefineComputedAccessor(h, dst, kReg, vReg, mKind) }
                 else { p.emit3(js_value.OP_SET_ELEM, dst, kReg, vReg) }
@@ -2518,8 +2618,11 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
 
         let vReg = p.allocReg()
         if p.tok.kind == TK_LPAREN {
-            let fl = (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
-            p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFunctionFromParams(h, src, nameId, fl, true)))
+            let fl = js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
+            var fnNameId = nameId
+            if mKind == byte(2) { let gn = "get " + kName; fnNameId = h.internProp(&gn) }
+            else if mKind == byte(3) { let sn = "set " + kName; fnNameId = h.internProp(&sn) }
+            p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFunctionFromParams(h, src, fnNameId, fl, true)))
             p.emitPropIc(js_value.OP_DEFINE_METHOD, dst, vReg, mKind, propC)
         } else if p.tok.kind == TK_COLON {
             p.nextToken(src); p.parseAssignExpr(h, src, vReg, false)
@@ -2543,25 +2646,63 @@ fn (p: mut &Parser) parseFunctionExpr(h: mut &js_value.JsHeap, src: &[byte], dst
     p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseFunctionFromParams(h, src, nameId, fl, true)))
 }
 
-fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: byte, nameId: u32, hasSuper: bool, superReg: byte) {
+fn (p: mut &Parser) parseFieldInitFn(h: mut &js_value.JsHeap, src: &[byte]): u32 {
+    let _pid = p.pushFn(h, js_value.NO_IDX, js_value.FUNC_FLAG_STRICT, false)
+    let r = p.allocReg()
+    p.parseAssignExpr(h, src, r, false)
+    p.emit3(js_value.OP_RET, r, byte(0), byte(0))
+    return p.finishFn(h)
+}
+
+fn (p: mut &Parser) emitClassHelperCall(h: mut &js_value.JsHeap, tag: &str, dst: byte, a1: byte, a2: byte, a3: byte, a4: byte, argc: int) {
+    let m = p.regMark()
+    let base = p.allocRegs(1 + argc)
+    p.emitPropIc(js_value.OP_GET_GLOBAL_IC, base, byte(0), byte(0), p.addInternalGlobalConst(h, tag))
+    if argc >= 1 { p.emit3(js_value.OP_MOV, base + byte(1), a1, byte(0)) }
+    if argc >= 2 { p.emit3(js_value.OP_MOV, base + byte(2), a2, byte(0)) }
+    if argc >= 3 { p.emit3(js_value.OP_MOV, base + byte(3), a3, byte(0)) }
+    if argc >= 4 { p.emit3(js_value.OP_MOV, base + byte(4), a4, byte(0)) }
+    p.emit3(js_value.OP_CALL, dst, base, byte(argc))
+    p.freeRegs(m)
+}
+
+fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: byte, nameId: u32, hasSuper: bool, superReg: byte, deferStaticInits: bool): bool {
     p.expect(src, TK_LBRACE, "'{'")
-    let defCtorIdx = p.pushFn(h, nameId, js_value.FUNC_FLAG_STRICT, false)
-    p.emit3(js_value.OP_RET, byte(0), byte(0), byte(0))
+    let clsId = p.nextClassId; p.nextClassId += 1
+    append(mut &p.classIdStack, clsId)
+    let defFlags = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_CLASS_CTOR |
+        (if hasSuper { js_value.FUNC_FLAG_DERIVED | js_value.FUNC_FLAG_REST } else { u16(0) })
+    let defCtorIdx = p.pushFn(h, nameId, defFlags, false)
+    if hasSuper {
+        let rArgs = p.declareLocal("__super_args__", false)
+        let cBase = p.allocRegs(2)
+        let resReg = p.allocReg()
+        p.emitPropIc(js_value.OP_GET_GLOBAL_IC, cBase, byte(0), byte(0), p.addInternalGlobalConst(h, "__super_apply__"))
+        p.emit3(js_value.OP_MOV, cBase + byte(1), rArgs, byte(0))
+        p.emit3(js_value.OP_CALL, resReg, cBase, byte(1))
+        p.emit3(js_value.OP_RET, resReg, byte(0), byte(0))
+    } else {
+        p.emit3(js_value.OP_RET, byte(0), byte(0), byte(0))
+    }
     let _fin = p.finishFn(h)
 
     let mark = p.regMark(); let protoReg = p.allocReg()
-    if hasSuper {
-        let spReg = p.allocReg()
-        p.emitPropIc(js_value.OP_GET_PROP_IC, spReg, superReg, byte(0), p.addStrConst(h, "prototype"))
-        p.emitBx(js_value.OP_NEW_OBJ, protoReg, u16(int(spReg) + 1))
-        p.freeRegs(int(spReg))
-    } else { p.emitBx(js_value.OP_NEW_OBJ, protoReg, u16(0)) }
-
+    p.emitBx(js_value.OP_NEW_OBJ, protoReg, u16(0))
     let ctorPc = p.emitWord(js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(defCtorIdx)))
-    p.emitPropIc(js_value.OP_SET_PROP_IC, dst, protoReg, byte(0), p.addStrConst(h, "prototype"))
-    p.emitPropIc(js_value.OP_SET_PROP_IC, protoReg, dst, byte(0), p.addStrConst(h, "constructor"))
+    let setupMark = p.regMark()
+    let hasSuperReg = p.allocReg(); let sValReg = p.allocReg(); let tmpSetup = p.allocReg()
+    if hasSuper {
+        p.emit3(js_value.OP_LOAD_TRUE, hasSuperReg, byte(0), byte(0))
+        p.emit3(js_value.OP_MOV, sValReg, superReg, byte(0))
+    } else {
+        p.emit3(js_value.OP_LOAD_FALSE, hasSuperReg, byte(0), byte(0))
+        p.emit3(js_value.OP_LOAD_UNDEF, sValReg, byte(0), byte(0))
+    }
+    p.emitClassHelperCall(h, "__cls_setup__", tmpSetup, dst, hasSuperReg, sValReg, protoReg, 4)
+    p.freeRegs(setupMark)
 
     var actualCtor = defCtorIdx
+    var hasStaticInits = false
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr {
         if p.tok.kind == TK_SEMI { p.nextToken(src); continue }
         var isStatic = false; var isAsync = false; var isGen = false; var mKind = byte(0)
@@ -2577,19 +2718,21 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
                 while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, src) }
                 p.expect(src, TK_RBRACE, "'}'")
                 let blkProto = p.finishFn(h)
-                let callBase = p.allocRegs(2)
-                let resReg = p.allocReg()
-                p.emitBx(js_value.OP_NEW_CLOSURE, callBase, u16(blkProto))
-                p.emit3(js_value.OP_MOV, callBase + byte(1), dst, byte(0))
-                p.emit3(js_value.OP_CALL_METHOD, resReg, callBase, byte(0))
+                let kUndef = p.allocReg(); let blkReg = p.allocReg(); let isBlkReg = p.allocReg(); let tmp = p.allocReg()
+                p.emit3(js_value.OP_LOAD_UNDEF, kUndef, byte(0), byte(0))
+                p.emitBx(js_value.OP_NEW_CLOSURE, blkReg, u16(blkProto))
+                p.emit3(js_value.OP_LOAD_TRUE, isBlkReg, byte(0), byte(0))
+                p.emitClassHelperCall(h, "__cls_stinit__", tmp, dst, kUndef, blkReg, isBlkReg, 4)
+                hasStaticInits = true
                 p.freeRegs(blkMark)
                 continue
             }
             if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE { isStatic = true; mKind = byte(1); p.nextToken(src) }
         }
         if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "async") {
-            let nxt = p.peekNextKind(src)
-            if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE { isAsync = true; p.nextToken(src) }
+            let nxtTok = p.peekNextToken(src)
+            let nxt = nxtTok.kind
+            if !nxtTok.hadNewline && nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE { isAsync = true; p.nextToken(src) }
         }
         if p.tok.kind == TK_IDENT && (tokEq(src, p.tok, "get") || tokEq(src, p.tok, "set")) {
             let nxt = p.peekNextKind(src)
@@ -2606,16 +2749,28 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
             p.parseAssignExpr(h, src, kReg, false); p.expect(src, TK_RBRACK, "']'")
             let mReg = p.allocReg()
             if p.tok.kind == TK_LPAREN {
-                let fl = js_value.FUNC_FLAG_STRICT | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
+                let fl = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
                 p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)))
-                if mKind == byte(2) || mKind == byte(3) { p.emitDefineComputedAccessor(h, targetObj, kReg, mReg, mKind) }
-                else { p.emit3(js_value.OP_SET_ELEM, targetObj, kReg, mReg) }
-            } else if p.tok.kind == TK_ASSIGN {
-                p.nextToken(src); p.parseAssignExpr(h, src, mReg, false); p.consumeSemi(src)
-                p.emit3(js_value.OP_SET_ELEM, targetObj, kReg, mReg)
+                let kindReg = p.allocReg(); let tmp = p.allocReg()
+                p.emitSBx(js_value.OP_LOAD_INT, kindReg, i32(int(mKind)))
+                p.emitClassHelperCall(h, "__cls_comp__", tmp, targetObj, kReg, mReg, kindReg, 4)
             } else {
-                p.emit3(js_value.OP_LOAD_UNDEF, mReg, byte(0), byte(0)); p.consumeSemi(src)
-                p.emit3(js_value.OP_SET_ELEM, targetObj, kReg, mReg)
+                if p.tok.kind == TK_ASSIGN {
+                    p.nextToken(src)
+                    p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(p.parseFieldInitFn(h, src)))
+                } else {
+                    p.emit3(js_value.OP_LOAD_UNDEF, mReg, byte(0), byte(0))
+                }
+                p.consumeSemi(src)
+                let tmp = p.allocReg()
+                if isStatic {
+                    let fls = p.allocReg(); p.emit3(js_value.OP_LOAD_FALSE, fls, byte(0), byte(0))
+                    p.emitClassHelperCall(h, "__cls_stinit__", tmp, dst, kReg, mReg, fls, 4)
+                    hasStaticInits = true
+                } else {
+                    let kZero = p.allocReg(); p.emitSBx(js_value.OP_LOAD_INT, kZero, i32(0))
+                    p.emitClassHelperCall(h, "__cls_field__", tmp, dst, kReg, mReg, kZero, 4)
+                }
             }
             p.freeRegs(mMark); continue
         }
@@ -2625,42 +2780,80 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
             p.fail("expected class member name"); p.freeRegs(mMark); break
         }
         let mName = if mt.kind == TK_STR { decodeJsString(src, mt.start + 1, mt.length - 2) } else { tokStr(src, mt) }
-        let mNameId = h.internProp(&mName)
-        let mPropC = if mt.kind == TK_STR { p.addSpanStrConst(h, src, mt.start + 1, mt.length - 2, mt.hasEscape) }
+        var mNameId = h.internProp(&mName)
+        if mKind == byte(2) { let gn = "get " + mName; mNameId = h.internProp(&gn) }
+        else if mKind == byte(3) { let sn = "set " + mName; mNameId = h.internProp(&sn) }
+        let mPropC = if mt.kind == TK_HASH_IDENT { p.addPrivStrConst(h, src, mt) }
+                     else if mt.kind == TK_STR { p.addSpanStrConst(h, src, mt.start + 1, mt.length - 2, mt.hasEscape) }
                      else { p.addSpanStrConst(h, src, mt.start, mt.length, mt.hasEscape) }
         p.nextToken(src)
 
         if p.tok.kind == TK_LPAREN {
-            let fl = js_value.FUNC_FLAG_STRICT | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
-            if !isStatic && mKind == byte(0) && mName == "constructor" {
-                actualCtor = p.parseFunctionFromParams(h, src, nameId, fl, true)
+            if !isStatic && mKind == byte(0) && !isAsync && !isGen && mName == "constructor" {
+                let cFl = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_CLASS_CTOR | (if hasSuper { js_value.FUNC_FLAG_DERIVED } else { u16(0) })
+                actualCtor = p.parseFunctionFromParams(h, src, nameId, cFl, true)
             } else {
+                let fl = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
                 let pid = p.parseFunctionFromParams(h, src, mNameId, fl, true)
                 let mReg = p.allocReg()
                 p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(pid))
-                p.emitPropIc(js_value.OP_DEFINE_METHOD, targetObj, mReg, mKind, mPropC)
+                if mt.kind == TK_HASH_IDENT && !isStatic {
+                    let kReg = p.allocReg(); let kindReg = p.allocReg(); let tmp = p.allocReg()
+                    p.emitBx(js_value.OP_LOAD_CONST, kReg, mPropC)
+                    let pmKind = if mKind == byte(2) || mKind == byte(3) { int(mKind) } else { 1 }
+                    p.emitSBx(js_value.OP_LOAD_INT, kindReg, i32(pmKind))
+                    p.emitClassHelperCall(h, "__cls_field__", tmp, dst, kReg, mReg, kindReg, 4)
+                } else {
+                    p.emitPropIc(js_value.OP_DEFINE_METHOD, targetObj, mReg, mKind | byte(16), mPropC)
+                }
             }
         } else {
-            let vReg = p.allocReg()
-            if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, vReg, false) }
-            else { p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0)) }
+            let kReg = p.allocReg(); let vReg = p.allocReg(); let tmp = p.allocReg()
+            p.emitBx(js_value.OP_LOAD_CONST, kReg, mPropC)
+            if p.tok.kind == TK_ASSIGN {
+                p.nextToken(src)
+                p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFieldInitFn(h, src)))
+            } else {
+                p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0))
+            }
             p.consumeSemi(src)
-            p.emitPropIc(js_value.OP_SET_PROP_IC, targetObj, vReg, byte(0), mPropC)
+            if isStatic {
+                let fls = p.allocReg(); p.emit3(js_value.OP_LOAD_FALSE, fls, byte(0), byte(0))
+                p.emitClassHelperCall(h, "__cls_stinit__", tmp, dst, kReg, vReg, fls, 4)
+                hasStaticInits = true
+            } else {
+                let kZero = p.allocReg(); p.emitSBx(js_value.OP_LOAD_INT, kZero, i32(0))
+                p.emitClassHelperCall(h, "__cls_field__", tmp, dst, kReg, vReg, kZero, 4)
+            }
         }
         p.freeRegs(mMark)
     }
+    let _popCls = pop(mut &p.classIdStack)
     p.expect(src, TK_RBRACE, "'}'")
     p.fns[p.curFn].code[ctorPc] = js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(actualCtor))
+    if hasStaticInits && !deferStaticInits {
+        let tmp = p.allocReg()
+        p.emitClassHelperCall(h, "__cls_stexec__", tmp, dst, byte(0), byte(0), byte(0), 1)
+    }
     p.freeRegs(mark)
+    return hasStaticInits
 }
 
 fn (p: mut &Parser) parseClassExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte) {
     p.expect(src, TK_CLASS, "'class'")
-    var nameId = js_value.NO_IDX
-    if p.tok.kind == TK_IDENT { let nm = tokStr(src, p.tok); nameId = h.internProp(&nm); p.nextToken(src) }
+    var nameId = js_value.NO_IDX; var innerName = ""; var hasInner = false
+    if p.tok.kind == TK_IDENT { innerName = tokStr(src, p.tok); nameId = h.internProp(&innerName); hasInner = true; p.nextToken(src) }
     let mark = p.regMark(); var hasSuper = false; var superReg = byte(0)
     if p.tok.kind == TK_EXTENDS { p.nextToken(src); hasSuper = true; superReg = p.allocReg(); let _u = p.parseUnary(h, src, superReg) }
-    p.parseClassBody(h, src, dst, nameId, hasSuper, superReg)
+    if hasInner {
+        p.beginScope()
+        let innerReg = p.declareLocal(&innerName, true)
+        let _hs = p.parseClassBody(h, src, innerReg, nameId, hasSuper, superReg, false)
+        if innerReg != dst { p.emit3(js_value.OP_MOV, dst, innerReg, byte(0)) }
+        p.endScope()
+    } else {
+        let _hs = p.parseClassBody(h, src, dst, nameId, hasSuper, superReg, false)
+    }
     p.freeRegs(mark)
 }
 
@@ -2787,14 +2980,18 @@ fn (p: mut &Parser) parseClassDecl(h: mut &js_value.JsHeap, src: &[byte]) {
     }
     var hasSuper = false; var superReg = byte(0)
     if p.tok.kind == TK_EXTENDS { p.nextToken(src); hasSuper = true; superReg = p.allocReg(); let _u = p.parseUnary(h, src, superReg) }
-    p.parseClassBody(h, src, dst, nameId, hasSuper, superReg)
+    let hasSt = p.parseClassBody(h, src, dst, nameId, hasSuper, superReg, true)
     if isTop {
         p.emitPropIc(js_value.OP_SET_GLOBAL_IC, dst, byte(1), byte(0), p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape))
-        p.freeRegs(mark)
     } else if spilled {
         p.emitPropIc(js_value.OP_SET_PROP_IC, spillTarget, dst, byte(0), p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape))
-        p.freeRegs(mark)
     }
+    if hasSt {
+        let tmp = p.allocReg()
+        p.emitClassHelperCall(h, "__cls_stexec__", tmp, dst, byte(0), byte(0), byte(0), 1)
+    }
+    if isTop || spilled { p.freeRegs(mark) }
+    else if hasSuper { p.freeRegs(int(superReg)) }
 }
 
 fn (p: mut &Parser) pushLoop(isSwitch: bool, continuePc: int) {
@@ -2822,7 +3019,8 @@ fn (p: mut &Parser) patchLoopContinues(targetPc: int) {
 
 fn (p: mut &Parser) parseForStmt(h: mut &js_value.JsHeap, src: &[byte]) {
     p.expect(src, TK_FOR, "'for'")
-    if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "await") { p.nextToken(src) }
+    var isForAwait = false
+    if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "await") { isForAwait = true; p.nextToken(src) }
     p.expect(src, TK_LPAREN, "'('")
     p.beginScope()
 
@@ -2848,11 +3046,16 @@ fn (p: mut &Parser) parseForStmt(h: mut &js_value.JsHeap, src: &[byte]) {
         p.expect(src, TK_RPAREN, "')'")
         let afterHeader = p.saveMark()
         let iterReg = p.allocReg(); let valReg = p.allocReg(); let doneReg = p.allocReg()
-        p.emit3(if isForOf { js_value.OP_ITER_INIT } else { js_value.OP_FOR_IN_INIT }, iterReg, iterObjReg, byte(0))
+        p.emit3(if isForOf { js_value.OP_ITER_INIT } else { js_value.OP_FOR_IN_INIT }, iterReg, iterObjReg, if isForOf && isForAwait { byte(1) } else { byte(0) })
         let loopStart = p.curPc()
         p.pushLoop(false, loopStart)
-        p.emit3(if isForOf { js_value.OP_ITER_NEXT } else { js_value.OP_FOR_IN_NEXT }, valReg, iterReg, doneReg)
-        let exitJmp = p.emitJmp(js_value.OP_JMP_IF_TRUE, doneReg, i32(0))
+        var exitJmp = 0
+        if isForOf && isForAwait {
+            exitJmp = p.emitAsyncIterStep(h, iterReg, valReg, doneReg, true)
+        } else {
+            p.emit3(if isForOf { js_value.OP_ITER_NEXT } else { js_value.OP_FOR_IN_NEXT }, valReg, iterReg, doneReg)
+            exitJmp = p.emitJmp(js_value.OP_JMP_IF_TRUE, doneReg, i32(0))
+        }
         p.restoreMark(lhsMark); p.parseDestructPattern(h, src, valReg, declKind); p.restoreMark(afterHeader)
         p.parseStatement(h, src)
         p.patchLoopContinues(loopStart)
@@ -3405,7 +3608,7 @@ pub fn compileScript(h: mut &js_value.JsHeap, src: &[byte], roBufId: u16, lazy: 
     var p = Parser{
         srcLen: len(src), roBufId: roBufId, roBaseOff: 0, lazy: lazy, mutSrcBase: 0, hasMutSrc: false,
         pos: 0, line: u32(1), tok: Token{kind: TK_EOF, start: 0, length: 0, line: u32(1), hadNewline: false, hasEscape: false},
-        fns: [], curFn: -1, err: "", hasErr: false
+        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: []
     }
     let scriptName = h.internProp("<script>")
     let _rp = p.pushFn(h, scriptName, u16(0), true)
@@ -3443,7 +3646,7 @@ pub fn compileLazy(h: mut &js_value.JsHeap, protoIdx: u32): Result[bool, str] {
         srcLen: srcLen, roBufId: srcBufId, roBaseOff: if srcBufId > u16(0) { srcOff } else { 0 },
         lazy: true, mutSrcBase: 0, hasMutSrc: false, pos: 0, line: u32(1),
         tok: Token{kind: TK_EOF, start: 0, length: 0, line: u32(1), hadNewline: false, hasEscape: false},
-        fns: [], curFn: -1, err: "", hasErr: false
+        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: []
     }
     let cleanFlags = flags & (~js_value.FUNC_FLAG_LAZY)
     append(mut &p.fns, newFnCompiler(protoIdx, namePropId, cleanFlags, false))
@@ -3453,6 +3656,9 @@ pub fn compileLazy(h: mut &js_value.JsHeap, protoIdx: u32): Result[bool, str] {
     if (cleanFlags & js_value.FUNC_FLAG_ARROW) != u16(0) { p.expect(&sliceBytes, TK_ARROW, "'=>'") }
     p.expect(&sliceBytes, TK_LBRACE, "'{'")
     p.emitParamDefaultsAndDestruct(h, &sliceBytes, &dparams)
+    if (cleanFlags & js_value.FUNC_FLAG_GEN) != u16(0) {
+        p.emit3(js_value.OP_YIELD, byte(0), byte(0), byte(2))
+    }
     p.hoistFunctionDecls(&sliceBytes)
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, &sliceBytes) }
     p.expect(&sliceBytes, TK_RBRACE, "'}'")
@@ -3497,6 +3703,7 @@ fn opName(op: byte): str {
     if op == js_value.OP_AWAIT { return "AWAIT" }; if op == js_value.OP_SPREAD_PUSH { return "SPREAD_PUSH" }
     if op == js_value.OP_FOR_IN_INIT { return "FOR_IN_INIT" }; if op == js_value.OP_FOR_IN_NEXT { return "FOR_IN_NEXT" }
     if op == js_value.OP_DEFINE_METHOD { return "DEFINE_METHOD" }; if op == js_value.OP_SUPER_GET { return "SUPER_GET" }
+    if op == js_value.OP_YIELD { return "YIELD" }
     return "UNKNOWN(" + intToStr(int(op)) + ")"
 }
 
