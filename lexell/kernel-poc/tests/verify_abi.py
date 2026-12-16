@@ -248,7 +248,7 @@ ABI_SPECS = [
         "f_ringSlots": 428,
         "f_ringStride": 432,
     }),
-    ("FbHeadInfo", "fb_FbHeadInfo", 32, None, {
+    ("FbHeadInfo", "tcb_FbHeadInfo", 32, None, {
         "f_physBase": 0,
         "f_width": 8,
         "f_height": 12,

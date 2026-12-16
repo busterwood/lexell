@@ -1523,7 +1523,7 @@ fn runSteps9to16(
 
     if step == 14 {
         // Phase 20: CorePs2 raw byte ring (push/pop/wrap/overflow) & CoreFb.glyphRow
-        var ps2r = ps2.CorePs2{head: 0, tail: 0, mouseHasWheel: 1, pad: [0; 7], buf: [0; 128]}
+        var ps2r = tcb.CorePs2{head: 0, tail: 0, mouseHasWheel: 1, pad: [0; 7], buf: [0; 128]}
         if ps2.hasData(&ps2r) { return 1401 }
         ps2.pushPair(mut &ps2r, ps2.PS2_SRC_KBD, 0x1e)
         ps2.pushPair(mut &ps2r, ps2.PS2_SRC_MOUSE4, 0x08)
@@ -1543,11 +1543,11 @@ fn runSteps9to16(
         if ps2.hasData(&ps2r) { return 1407 }
 
         var fbInst = core0.fb
-        if fb.CoreFb.glyphRow(byte(' '), 0) != 0x00 { return 1420 }
-        if fb.CoreFb.glyphRow(byte('A'), 0) != 0x18 { return 1421 }
-        if fb.CoreFb.glyphRow(byte('A'), 4) != 0x7e { return 1422 }
-        if fb.CoreFb.glyphRow(byte('0'), 0) != 0x3c { return 1423 }
-        if fb.CoreFb.glyphRow(byte('#'), 2) != 0x7f { return 1424 }
+        if fb.glyphRow(byte(' '), 0) != 0x00 { return 1420 }
+        if fb.glyphRow(byte('A'), 0) != 0x18 { return 1421 }
+        if fb.glyphRow(byte('A'), 4) != 0x7e { return 1422 }
+        if fb.glyphRow(byte('0'), 0) != 0x3c { return 1423 }
+        if fb.glyphRow(byte('#'), 2) != 0x7f { return 1424 }
 
         // Render a string into a 32x20x32 synthetic framebuffer (2560 B <= 1 page) and verify pixels + /proc/fb
         var fbPhys: u64 = 0
@@ -1556,12 +1556,12 @@ fn runSteps9to16(
             None { return 1424 }
         }
         let fbVa = pm.hhdmBase + fbPhys
-        fbInst.initRaw(fbVa, 32, 20, 32 * 4, 32)
+        fb.initRaw(mut &fbInst, fbVa, 32, 20, 32 * 4, 32)
         if !fbInst.ready || fbInst.cols != 4 || fbInst.rows != 2 {
             core0.pool.freeFrame(pm, fbPhys)
             return 1425
         }
-        fbInst.writeStr("A\\n")
+        fb.writeStr(mut &fbInst, "A\\n")
         if fbInst.charsDrawn != 1 || fbInst.curX != 0 || fbInst.curY != 1 {
             core0.pool.freeFrame(pm, fbPhys)
             return 1426
@@ -1573,7 +1573,7 @@ fn runSteps9to16(
             return 1427
         }
         var sbuf: [128]byte = [0; 128]
-        let slen = fbInst.formatStatus(mut &sbuf)
+        let slen = fb.formatStatus(&fbInst, mut &sbuf)
         core0.pool.freeFrame(pm, fbPhys)
         if slen != 81 ||
            !uaccess.bytesEqStr(&sbuf[0..56], "width=32 height=20 bpp=32 pitch=128 r=16 g=8 b=0 smem=0x") ||
