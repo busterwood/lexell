@@ -390,8 +390,11 @@ fn closeEpollResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) 
                 core.pipeEpollNode[rid] = i32(-1)
             } else if rk == tcb.FD_EVENTFD && rid < 32 && core.efdEpollNode[rid] == head {
                 core.efdEpollNode[rid] = i32(-1)
+            } else if rk == tcb.FD_LEXFS_FILE && (wn.resId & LEXFS_RES_RID_FLAG) != 0 {
+                detachLexFsResEpoll(core, pm, wn.resId, core.coreId, head, u16(0))
             }
-        } else if rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE {
+        } else if rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE ||
+                  (rk == tcb.FD_LEXFS_FILE && (wn.resId & LEXFS_RES_RID_FLAG) != 0) {
             var up: [48]byte = [0; 48]
             up[0] = byte(3)
             up[1] = core.coreId
@@ -985,15 +988,149 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
     return POLLIN | POLLOUT
 }
 
+pub const LEXFS_RES_RID_FLAG: u32 = 0x0080_0000
+
+pub fn lexfsPollEventsByLid(core: &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32): u32 {
+    let mtPhys = core.mountTablePhys
+    if mtPhys == 0 {
+        return POLLIN | POLLOUT
+    }
+    var me = vfs.emptyMountEntry()
+    if !vfs.mountLookupLexFsById(mtPhys, pm, lid, mut &me) {
+        return POLLHUP | POLLERR
+    }
+    if (me.flags & lexfs.LEXFS_MOUNT_F_RESMGR) == 0 {
+        return POLLIN | POLLOUT
+    }
+    if me.active != vfs.MOUNT_ACTIVE {
+        return POLLHUP | POLLERR
+    }
+    if me.ownerCore != core.coreId {
+        return 0
+    }
+    let oSlot = int(me.ownerSlot)
+    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
+        return POLLHUP | POLLERR
+    }
+    let fs = core.lexfsPtrRo(oSlot)
+    if fs.mounted == 0 || fs.chanPagesPhys == 0 {
+        return POLLHUP | POLLERR
+    }
+    let cs = &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    var mask: u16 = 0
+    if lexfs.resReadyLookup(cs, ino, mut &mask) {
+        return u32(mask)
+    }
+    return 0
+}
+
+pub fn lexfsPollEventsByRid(core: &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32): u32 {
+    if (rid & LEXFS_RES_RID_FLAG) == 0 {
+        return POLLIN | POLLOUT
+    }
+    let lid = byte((rid >> 16) & 7)
+    let ino = rid & 0xffff
+    return lexfsPollEventsByLid(core, pm, lid, ino)
+}
+
+pub fn enqueueLexFsResPollNotify(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, oSlot: int, ino: u32, wantedEvents: u32) {
+    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
+        return
+    }
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(oSlot), 1)
+    if fss[0].mounted == 0 || (fss[0].mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) == 0 || fss[0].chanPagesPhys == 0 {
+        return
+    }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)
+    if !lexfs.resPollTryMarkInflight(mut &cs[0], ino) {
+        return
+    }
+    if core.pathScratchPhys == 0 {
+        lexfs.resPollClearInflight(mut &cs[0], ino)
+        return
+    }
+    let reqPhys = core.pathScratchPhys + u64(8) * 4096
+    let rw = pm.sliceMut[u64](reqPhys, 80)
+    for z in 0..80 { rw[z] = u64(0) }
+    let reqSl = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+    reqSl[0].used = true
+    reqSl[0].tcbIdx = byte(0xff)
+    reqSl[0].reqKind = lexfs.REQ_POLL
+    reqSl[0].op = lexfs.OP_POLL
+    reqSl[0].ino = ino
+    reqSl[0].flags = wantedEvents
+    reqSl[0].lexfsId = fss[0].lexfsId
+    reqSl[0].ownerCore = core.coreId
+    reqSl[0].ownerSlot = byte(oSlot)
+    if !fss[0].pushWaiter(mut &core.pool, pm, &reqSl[0], byte(0xff), u16(0), u64(0)) {
+        lexfs.resPollClearInflight(mut &cs[0], ino)
+    }
+}
+
+pub fn enqueueLexFsResPollNotifyByLid(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32, wantedEvents: u32) {
+    let mtPhys = core.getMountTablePhys()
+    if mtPhys == 0 { return }
+    var me = vfs.emptyMountEntry()
+    if !vfs.mountLookupLexFsById(mtPhys, pm, lid, mut &me) { return }
+    if me.active != vfs.MOUNT_ACTIVE || (me.flags & lexfs.LEXFS_MOUNT_F_RESMGR) == 0 || me.ownerCore != core.coreId {
+        return
+    }
+    enqueueLexFsResPollNotify(core, pm, int(me.ownerSlot), ino, wantedEvents)
+}
+
+pub fn attachLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32, epC: byte, epN: i32, wGen: u16) {
+    if (rid & LEXFS_RES_RID_FLAG) == 0 { return }
+    let oSlot = int((rid >> 24) & 0xff)
+    let ino = rid & 0xffff
+    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
+        return
+    }
+    let fs = core.lexfsPtrRo(oSlot)
+    if fs.mounted == 0 || fs.chanPagesPhys == 0 { return }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+    lexfs.resEpollAttach(mut &cs[0], ino, epC, epN, wGen)
+}
+
+pub fn detachLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32, epC: byte, epN: i32, wGen: u16) {
+    if (rid & LEXFS_RES_RID_FLAG) == 0 { return }
+    let oSlot = int((rid >> 24) & 0xff)
+    let ino = rid & 0xffff
+    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
+        return
+    }
+    let fs = core.lexfsPtrRo(oSlot)
+    if fs.chanPagesPhys == 0 { return }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+    lexfs.resEpollDetach(mut &cs[0], ino, epC, epN, wGen)
+}
+
+pub fn notifyLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, ino: u32, rev: u32) {
+    if slot < 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS || (slot > 0 && core.extraLexFsSlots[slot - 1] == 0) {
+        return
+    }
+    let fs = core.lexfsPtrRo(slot)
+    if fs.chanPagesPhys == 0 { return }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+    for i in 0..lexfs.LEXFS_RES_EPOLL_WATCHERS {
+        let w = cs[0].resEpollWatches[i]
+        if w.used != 0 && (ino == 0 || w.ino == ino) {
+            notifyEpollTargetWithRev(core, pm, w.epollNodeIdx, w.epollCore, w.watchGen, rev)
+        }
+    }
+}
+
 pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32): u32 {
     if fd < 0 || fd >= i32(tcb.MAX_FDS) {
         return POLLNVAL
     }
     let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_LEXFS_FILE {
+        return lexfsPollEventsByLid(core, pm, (fe.flags >> 5) & 7, u32(fe.targetIdx))
+    }
     return fdPollEventsByRes(core, pm, idx, fe.kind, fe.targetIdx, fe.offset)
 }
 
-fn notifyEpollTargetWithRev(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
+pub fn notifyEpollTargetWithRev(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
     if epN < 0 { return }
     if epC == core.coreId {
         if core.epollWatchDirPhys == 0 { return }

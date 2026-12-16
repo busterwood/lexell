@@ -5761,6 +5761,68 @@ int main(void) {
     print(f"  PASS Gate SMP72 (72-vCPU Live KVM): 72 cores online (71 APs), ring_slots=64, /proc/cores=72 lines, counter=8000, futex={futex_cnt}, tlb={tlb_cnt}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
 
 
+def test_gate_resmgr(tmpdir: Path, kbuild: Path) -> None:
+    """Live KVM Gate RESMGR: QNX-style Generic Ring-3 Resource Manager over 32-slot SHM channel."""
+    print("[Gate RESMGR] Running live 2-vCPU KVM Ring-3 Resource Manager test (/dev/lexres_test)...")
+    musl_gcc = shutil.which("musl-gcc")
+    if not musl_gcc:
+        raise RuntimeError("musl-gcc not found for Gate RESMGR")
+
+    work = tmpdir / "gate_resmgr"
+    work.mkdir(parents=True, exist_ok=True)
+    elf_path = work / "resmgr_test.elf"
+    run_checked([
+        musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        str(KERNEL_POC / "userspace" / "resmgr_test.c"),
+        "-o", str(elf_path),
+    ])
+
+    iso_root = work / "iso_root"
+    shutil.copytree(kbuild / "iso_root", iso_root)
+    shutil.copy2(elf_path, iso_root / "boot" / "hello_wc_musl.elf")
+    (iso_root / "boot" / "limine.conf").write_text(
+        "timeout: 0\nserial: yes\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hello_wc_musl.elf\n"
+    )
+    iso_path = work / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_path = work / "nvm.img"
+    disk_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=90, smp=2)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate RESMGR QEMU exited with status {rc} (expected 33)\n{log}")
+    for marker in (
+        "[resmgrd] mounted /dev/lexres_test",
+        "[resmgr_client] PASS open+fstat(S_IFCHR)+O_NONBLOCK(-EAGAIN)+write/read",
+        "[resmgr_client] PASS ioctl(_IOC_NONE=42, _IOW/_IOR, _IOWR=65/42, -ENOTTY)",
+        "[resmgr_client] PASS poll() async wakeup (async-event-1)",
+        "[resmgr_client] PASS epoll_wait() async wakeup (async-event-2)",
+        "[resmgr_ap] PASS cross-core ioctl+epoll+read",
+        "[resmgrd] clean shutdown",
+        "GATE RESMGR PASS: /dev/lexres_test open+fstat+rw+ioctl+poll+epoll+ap+cleanup OK",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate RESMGR log:\n{log}")
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate RESMGR log:\n{log}")
+    live_pages = int(tel.group(5))
+    if live_pages != 22:
+        raise RuntimeError(f"Gate RESMGR frame leak: live_pages={live_pages} (expected 22)\n{log}")
+    print(f"  PASS Gate RESMGR (Live KVM): /dev/lexres_test open+fstat+rw+ioctl+poll+epoll+cross-core-ap+cleanup OK, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="LexellKernel live QEMU/KVM E2E verification suite")
     ap.add_argument(
@@ -5864,6 +5926,8 @@ def main() -> int:
             test_gate_numa_topology(tmpdir, kbuild)
         if want("smp72"):
             test_gate_smp72(tmpdir, kbuild)
+        if want("resmgr"):
+            test_gate_resmgr(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")

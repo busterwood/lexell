@@ -1772,6 +1772,7 @@ fn bspMain(
     if step == 30 { return runStep30(core0, r01, r10, pm) }
     if step == 31 { return runStep31(core0, pm) }
     if step == 32 { return runStep32(core0, pm) }
+    if step == 33 { return runStep33(core0, pm) }
 
     return 999
 }
@@ -3148,6 +3149,177 @@ fn runStep32(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.pool.livePages() != baseline { return 3232 }
     return 0
 }
+
+fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 33: Ring-3 Resource Manager Host Test
+    // (a) /dev/lexres_test mount registration & longest-prefix match (/dev root still -EBUSY)
+    // (b) OP_IOCTL header/data arena packing & round-trip copy
+    // (c) LEXFS_WAKE_F_POLL_READY readiness cache, OP_POLL inflight dedup & epoll wakeup
+    // (d) Clean unmount, immediate re-mount without lexfsId collision & 0 leaked frames
+    let savedPool = core0.pool
+    let prevMt = core0.mountTablePhys
+    var fsPool = pmm.FramePool.init(savedPool.bumpNext, savedPool.bumpEnd)
+    fsPool.enableCow(pm)
+    if fsPool.refBase == 0 { return 3300 }
+    core0.pool = fsPool
+    let baseline = core0.pool.livePages()
+
+    // Allocate temporary 2-page MountTable and 8-page scratch for resolvePath
+    let mtPhys = match core0.pool.allocContiguousZeroed(pm, 2) {
+        Some(p) { p }
+        None    { return 3301 }
+    }
+    let scPhys = match core0.pool.allocContiguousZeroed(pm, 8) {
+        Some(p) { p }
+        None    { return 3302 }
+    }
+    vfs.initMountTable(mtPhys, pm, false)
+    core0.mountTablePhys = mtPhys
+
+    // (a) /dev root must return -EBUSY (-16), while /dev/lexres_test mounts cleanly
+    let devRoot: &str = "/dev"
+    if vfs.mountRegisterLexFs(mtPhys, pm, devRoot.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4) != -16 {
+        return 3303
+    }
+    let devRes: &str = "/dev/lexres_test"
+    let lid = vfs.mountRegisterLexFs(mtPhys, pm, devRes.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4)
+    if lid < 0 { return 3304 }
+
+    var me = vfs.emptyMountEntry()
+    if !vfs.mountLookupLongest(mtPhys, pm, devRes.bytes(), mut &me) { return 3305 }
+    if me.kind != vfs.MOUNT_LEXFS || i32(me.lexfsId) != lid || (me.flags & lexfs.LEXFS_MOUNT_F_RESMGR) == 0 || me.pathLen != u16(16) {
+        return 3306
+    }
+    let devSub: &str = "/dev/lexres_test/ctl"
+    if !vfs.mountLookupLongest(mtPhys, pm, devSub.bytes(), mut &me) || me.kind != vfs.MOUNT_LEXFS || i32(me.lexfsId) != lid {
+        return 3307
+    }
+    let devNull: &str = "/dev/null"
+    if !vfs.mountLookupLongest(mtPhys, pm, devNull.bytes(), mut &me) || me.kind != vfs.MOUNT_DEVTMPFS {
+        return 3308
+    }
+    // resolvePath must resolve /dev/lexres_test without an initramfs/devtmpfs VfsNode
+    var resOut: [64]byte = [0; 64]
+    let rlen = core0.vfs.resolvePath(pm, scPhys, devRes.bytes(), true, true, mtPhys, mut &resOut)
+    if rlen != 16 { return 3309 }
+
+    // (b) Extra CoreLexFs slot 1 + SHM + OP_IOCTL packing + data arena copy
+    if !core0.ensureLexFsSlot(pm, 1) { return 3310 }
+    let cr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
+        Ok(c)  { c }
+        Err(_) { return 3311 }
+    }
+    let shmVa: u64    = 0x0000_5000_0000
+    let dataVa: u64   = 0x0000_5010_0000
+    let clientVa: u64 = 0x0000_5020_0000
+    for p in 0..lexfs.LEXFS_SHM_PAGES {
+        let f = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3312 } }
+        match vm.mapUserPage(mut &core0.pool, pm, cr3, shmVa + u64(p) * pmm.PAGE_SIZE, f, vm.PTE_WRITABLE | vm.PTE_SHARED | vm.PTE_NX) {
+            Ok(_) {}
+            Err(_) { return 3312 }
+        }
+    }
+    let dataF = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3313 } }
+    match vm.mapUserPage(mut &core0.pool, pm, cr3, dataVa, dataF, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 3313 }
+    }
+    let cliF = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3314 } }
+    match vm.mapUserPage(mut &core0.pool, pm, cr3, clientVa, cliF, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 3314 }
+    }
+
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core0.lexfsSlotVa(1), 1)
+    if !fss[0].pinShmPages(mut &core0.pool, pm, cr3, shmVa) { return 3315 }
+    if !fss[0].ensureChanState(mut &core0.pool, pm) { return 3316 }
+    fss[0].mounted = byte(1)
+    fss[0].lexfsId = byte(lid)
+    fss[0].mountFlags = byte(lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4)
+    fss[0].dataArenaVa = dataVa
+    fss[0].serverTcbIdx = byte(21)
+    core0.tcbs()[21].regs.cr3 = cr3
+
+    // Pack an _IOWR ioctl payload (8 bytes: 0x11223344, 0x55667788) and copy into slot 0 data arena
+    var inPay: [8]byte = [0; 8]
+    ring.putU32LE(mut &inPay, 0, 0x11223344)
+    ring.putU32LE(mut &inPay, 4, 0x55667788)
+    if !uaccess.copyToUser(mut &core0.pool, pm, cr3, clientVa, &inPay) { return 3317 }
+    let cSlot = fss[0].allocChanSlot()
+    if cSlot != 0 { return 3318 }
+    if !lexfs.slotDataCopyUser(&fss[0], mut &core0.pool, pm, cSlot, cr3, cr3, clientVa, 8, false, scPhys) { return 3319 }
+    let iocCmd: u64 = 0xc0084c04 // _IOWR('L', 4, uint64_t)
+    if !lexfs.writeSlotReqToShm(mut &fss[0], mut &core0.pool, pm, cSlot, cr3, lexfs.OP_IOCTL, 2, 42, iocCmd, 8, 3, false, 100, 0, 3, clientVa) {
+        return 3320
+    }
+    let sh = fss[0].slotHdr(pm, cSlot)
+    if sh.op != lexfs.OP_IOCTL || sh.ino != 42 || sh.offset != iocCmd || sh.length != 8 || sh.mode != 3 {
+        return 3321
+    }
+    var gotPay: [8]byte = [0; 8]
+    if lexfs.slotDataReadBytes(&fss[0], pm, cSlot, cr3, mut &gotPay) != 8 { return 3322 }
+    if ring.getU32LE(&gotPay, 0) != 0x11223344 || ring.getU32LE(&gotPay, 4) != 0x55667788 { return 3323 }
+    fss[0].freeChanSlot(cSlot)
+
+    // (c) Readiness cache, OP_POLL inflight dedup & LEXFS_WAKE_F_POLL_READY + epoll notification
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != 0 { return 3324 }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)
+    if !lexfs.resPollTryMarkInflight(mut &cs[0], 42) { return 3325 }
+    if lexfs.resPollTryMarkInflight(mut &cs[0], 42) { return 3326 } // dedup must reject 2nd inflight
+    lexfs.resPollClearInflight(mut &cs[0], 42)
+
+    let epIdx = core0.allocEpollSlot(pm)
+    if epIdx < 0 { return 3327 }
+    let wNode = core0.allocEpollWatch(pm)
+    if wNode < 0 { return 3328 }
+    let rid: u32 = fdops.LEXFS_RES_RID_FLAG | (u32(1) << 24) | (u32(lid) << 16) | u32(42)
+    core0.epollWatchPtr(pm, wNode)[0].resKind = tcb.FD_LEXFS_FILE
+    core0.epollWatchPtr(pm, wNode)[0].ownerCore = byte(0)
+    core0.epollWatchPtr(pm, wNode)[0].events = fdops.POLLIN
+    core0.epollWatchPtr(pm, wNode)[0].resId = rid
+    core0.linkEpollInstNode(pm, epIdx, wNode)
+    let wGen = core0.epollWatchPtr(pm, wNode)[0].watchGen
+    fdops.attachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    if core0.epollPtr(pm, epIdx)[0].readyHead >= 0 { return 3329 }
+
+    // Push LEXFS_WAKE_F_POLL_READY token with POLLIN | POLLOUT for ino=42
+    let tok: u64 = lexfs.LEXFS_WAKE_F_POLL_READY | (u64(fdops.POLLIN | fdops.POLLOUT) << 32) | u64(42)
+    if (tok & lexfs.LEXFS_WAKE_F_POLL_READY) == 0 { return 3330 }
+    let wIno = u32(tok & 0xffff_ffff)
+    let wRev = u16((tok >> 32) & 0xffff)
+    lexfs.resReadySet(mut &cs[0], wIno, wRev)
+    fdops.notifyLexFsResEpoll(core0, pm, 1, wIno, u32(wRev))
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != (fdops.POLLIN | fdops.POLLOUT) { return 3331 }
+    if core0.epollPtr(pm, epIdx)[0].readyHead != wNode { return 3332 }
+
+    // (d) Clean unmount & immediate re-mount without lexfsId collision + 0 leaked frames
+    fdops.detachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    core0.unlinkAndFreeEpollNode(pm, wNode)
+    core0.epollPtr(pm, epIdx)[0].used = false
+    core0.epollPtr(pm, epIdx)[0].refCount = byte(0)
+    core0.maybeFreeEpollChunks(pm)
+
+    proc.cleanupLexFsServer(core0, pm, 21)
+    if core0.extraLexFsSlots[0] != 0 { return 3333 }
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != (fdops.POLLHUP | fdops.POLLERR) { return 3334 }
+    if !vfs.mountLookupLongest(mtPhys, pm, devRes.bytes(), mut &me) || me.kind != vfs.MOUNT_DEVTMPFS { return 3335 }
+
+    // Re-mount /dev/lexres_test immediately and verify clean registration + unregister
+    let lid2 = vfs.mountRegisterLexFs(mtPhys, pm, devRes.bytes(), 0, 1, 2, lexfs.LEXFS_MOUNT_F_RESMGR)
+    if lid2 < 0 { return 3336 }
+    vfs.mountUnregisterLexFs(mtPhys, pm, byte(lid2), false)
+
+    // Free CR3, scratch, and MountTable; verify 0 leaked frames
+    core0.tcbs()[21].regs.cr3 = u64(0)
+    let _fcr3 = vm.freeUserAddressSpace(mut &core0.pool, pm, cr3)
+    for p in 0..8 { core0.pool.freeFrame(pm, scPhys + u64(p) * pmm.PAGE_SIZE) }
+    for p in 0..2 { core0.pool.freeFrame(pm, mtPhys + u64(p) * pmm.PAGE_SIZE) }
+    core0.mountTablePhys = prevMt
+    let leakCheck = core0.pool.livePages()
+    core0.pool = savedPool
+    if leakCheck != baseline { return 3337 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -3684,6 +3856,13 @@ int main(int argc, char **argv) {
         assert(dp != NULL && strtoull(dp + 16, NULL, 10) >= 3ULL);
     }
     printf("PASS IPC Donation Host: BATCH_BG server boosted to SLA (4096) beats INTERACTIVE hog, exact CoreLexFs sync & drain to 0, 3-tick lease auto-expiry, /proc telemetry (0 leaked frames)\\n");
+
+    /* ---- Step 33: Ring-3 Resource Manager Host Test ---- */
+    rc = bspMain(33, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 33 (Ring-3 Resource Manager) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Ring-3 ResMgr Host: /dev/lexres_test prefix mount (/dev -EBUSY), OP_IOCTL packing, LEXFS_WAKE_F_POLL_READY + epoll wake, clean unmount/remount (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
