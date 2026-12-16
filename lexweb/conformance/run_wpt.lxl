@@ -165,11 +165,18 @@ fn resolveWptPath(wptDir: &str, testRelPath: &str, refPath: &str): str {
     if strings.startsWith(&clean, "http://") || strings.startsWith(&clean, "https://") || strings.startsWith(&clean, "//") {
         return ""
     }
+    let baseDir = fs.clean(wptDir)
+    var resolved = ""
     if strByte(&clean, 0) == byte(47) {
-        return fs.clean(&fs.join(wptDir, &clean[1..len(clean)]))
+        resolved = fs.clean(&fs.join(&baseDir, &clean[1..len(clean)]))
+    } else {
+        let testDir = fs.dirName(testRelPath)
+        resolved = fs.clean(&fs.join(&fs.join(&baseDir, &testDir), &clean))
     }
-    let testDir = fs.dirName(testRelPath)
-    return fs.clean(&fs.join(&fs.join(wptDir, &testDir), &clean))
+    if resolved != baseDir && !strings.startsWith(&resolved, &(baseDir + "/")) {
+        return ""
+    }
+    return resolved
 }
 
 fn displayName(d: byte): str {
@@ -1088,7 +1095,8 @@ fn collectStylesheetsRec(
     nid: u32,
     wptDir: &str,
     relPath: &str,
-    out: mut &[]css.Stylesheet
+    out: mut &[]css.Stylesheet,
+    extOut: mut &[]css.Stylesheet
 ) {
     if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return }
     let kind = a.nodes[int(nid)].tagOrKind
@@ -1127,7 +1135,9 @@ fn collectStylesheetsRec(
                                     match io.read(&fp) {
                                         Ok(cssTxt) {
                                             if len(cssTxt) > 0 {
-                                                append(mut &out, css.parseStylesheet(&cssTxt, css.ORIGIN_AUTHOR))
+                                                let parsed = css.parseStylesheet(&cssTxt, css.ORIGIN_AUTHOR)
+                                                append(mut &extOut, parsed.clone())
+                                                append(mut &out, parsed)
                                             }
                                         }
                                         Err(_) {}
@@ -1142,9 +1152,13 @@ fn collectStylesheetsRec(
             None {}
         }
     }
+    if (a.nodes[int(nid)].flags & dom.FLAG_HAS_SHADOW) != u16(0) {
+        let sr = a.getShadowRoot(nid)
+        if sr != dom.NONE_NODE { collectStylesheetsRec(a, sr, wptDir, relPath, mut &out, mut &extOut) }
+    }
     var c = a.nodes[int(nid)].firstChild
     while c != dom.NONE_NODE {
-        collectStylesheetsRec(a, c, wptDir, relPath, mut &out)
+        collectStylesheetsRec(a, c, wptDir, relPath, mut &out, mut &extOut)
         c = a.nodes[int(c)].nextSibling
     }
 }
@@ -1184,6 +1198,132 @@ fn collectScriptsRec(a: &dom.DomArena, nid: u32, out: mut &[]ScriptEntry) {
     while c != dom.NONE_NODE {
         collectScriptsRec(a, c, mut &out)
         c = a.nodes[int(c)].nextSibling
+    }
+}
+
+fn collectIframeSrcsRec(a: &dom.DomArena, nid: u32, out: mut &[]str) {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return }
+    let kind = a.nodes[int(nid)].tagOrKind
+    if kind == dom.TAG_TEMPLATE { return }
+    if kind == dom.TAG_IFRAME {
+        match a.getAttrByName(nid, "src") {
+            Some(s) {
+                let st = strings.trim(&s)
+                if len(st) > 0 { append(mut &out, st) }
+            }
+            None {}
+        }
+        return
+    }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        collectIframeSrcsRec(a, c, mut &out)
+        c = a.nodes[int(c)].nextSibling
+    }
+}
+
+fn runChildIframeAndPostMessages(parentRt: mut &web_api.WebRuntime, wptDir: &str, parentRelPath: &str, iframeSrc: &str, maxOps: int) {
+    let fullPath = resolveWptPath(wptDir, parentRelPath, iframeSrc)
+    if len(fullPath) == 0 || !fs.isFile(&fullPath) { return }
+    let lo = strings.toLowerAscii(&fullPath)
+    if !strings.endsWith(&lo, ".html") && !strings.endsWith(&lo, ".htm") { return }
+    var html = ""
+    match io.read(&fullPath) { Ok(s) { html = s } Err(_) { return } }
+    let childRel = if strings.startsWith(&fullPath, wptDir) && len(fullPath) > len(wptDir) + 1 {
+        fullPath[(len(wptDir) + 1)..len(fullPath)].clone()
+    } else { iframeSrc.clone() }
+    let pageUrl = "http://web-platform.test:8000/" + childRel.clone()
+    let rtRes = web_api.newWebRuntime(&pageUrl)
+    if rtRes.isErr() { return }
+    var crt = match rtRes { Ok(r) { r } Err(_) { return } }
+    crt.vm.maxOpsPerTurn = maxOps
+    crt.vm.turnDeadlineNs = DEFAULT_TURN_DEADLINE_NS
+
+    let pr = crt.loadHtmlStr(&html, &pageUrl)
+    let docId = pr.docId
+    doCascadeAndLayout(mut &crt, docId, wptDir, &childRel, false)
+
+    let _br = crt.evalStr(`
+        globalThis.__wptOutbox = [];
+        window.parent = {
+            postMessage: function(msg) {
+                try { globalThis.__wptOutbox.push(JSON.stringify(msg)); } catch (e) {}
+            }
+        };
+        if (typeof document.write !== 'function') {
+            document.write = function(s) {
+                try { if (document.body) document.body.insertAdjacentHTML('beforeend', String(s)); } catch (e) {}
+            };
+        }
+        document.close = function() {};
+    `)
+
+    var scripts: []ScriptEntry = []
+    collectScriptsRec(crt.arena(), docId, mut &scripts)
+    for si in 0..len(scripts) {
+        let sc = &scripts[si]
+        if len(sc.src) > 0 {
+            let sp = resolveWptPath(wptDir, &childRel, &sc.src)
+            if len(sp) > 0 && fs.isFile(&sp) {
+                match io.read(&sp) {
+                    Ok(code) { let _r = crt.evalStr(&code); let _dm = crt.drainMicrotasks() }
+                    Err(_) {}
+                }
+            }
+        } else if len(sc.inlineCode) > 0 {
+            let _r = crt.evalStr(&sc.inlineCode)
+            let _dm = crt.drainMicrotasks()
+        }
+    }
+
+    let bodyId = findBodyNode(crt.arena(), docId)
+    if bodyId != dom.NONE_NODE {
+        match crt.arena().getAttrByName(bodyId, "onload") {
+            Some(ol) {
+                let olt = strings.trim(&ol)
+                if len(olt) > 0 { let _r = crt.evalStr(&olt); let _dm = crt.drainMicrotasks() }
+            }
+            None {}
+        }
+    }
+    let _ev = crt.evalStr("try { if (typeof window.onload === 'function') window.onload(); document.dispatchEvent(new Event('DOMContentLoaded')); window.dispatchEvent(new Event('load')); } catch (e) {}")
+    let _dm0 = crt.drainMicrotasks()
+
+    // Drain setTimeout/setInterval steps (up to 500ms virtual gap per step, e.g. Acid3's 100-step timer loop)
+    let deadline = time.monotonicNs() + 1200000000
+    var vNow = 0
+    for _tick in 0..200 {
+        if time.monotonicNs() >= deadline { break }
+        match crt.nextTimerDeadlineMs() {
+            Some(due) {
+                if due > vNow + 500 { break }
+                vNow = if due > vNow { due } else { vNow + 25 }
+            }
+            None { break }
+        }
+        let fired = match crt.tickTimers(vNow) { Ok(n) { n } Err(_) { 0 } }
+        let _dm = crt.drainMicrotasks()
+        if fired == 0 && crt.nextTimerDeadlineMs().isNone() { break }
+    }
+
+    // Deliver all posted messages to parent window
+    let cg = crt.vm.globalObjIdx
+    let obVal = crt.vm.heap.getProp(cg, crt.vm.heap.internProp("__wptOutbox"))
+    if js_value.isObj(obVal) {
+        let oi = int(js_value.asIdx(obVal))
+        let nMsg = len(crt.vm.heap.objects[oi].elements)
+        for mi in 0..nMsg {
+            let msgJson = crt.vm.valToStr(crt.vm.heap.objects[oi].elements[mi])
+            let pg = parentRt.vm.globalObjIdx
+            parentRt.vm.heap.setProp(pg, parentRt.vm.heap.internProp("__wptMsgJson"), parentRt.vm.heap.newStr(&msgJson))
+            let _d = parentRt.evalStr(`
+                try {
+                    var __m = JSON.parse(globalThis.__wptMsgJson);
+                    window.dispatchEvent(new MessageEvent('message', { data: __m }));
+                } catch (e) {}
+            `)
+            let _dm = parentRt.drainMicrotasks()
+        }
     }
 }
 
@@ -1365,7 +1505,9 @@ fn injectCheckLayoutMetrics(rt: mut &web_api.WebRuntime, styles: &cas.StyleTable
 
 fn doCascadeAndLayout(rt: mut &web_api.WebRuntime, docId: u32, wptDir: &str, relPath: &str, withCheckLayout: bool) {
     var sheets: []css.Stylesheet = []
-    collectStylesheetsRec(rt.arena(), docId, wptDir, relPath, mut &sheets)
+    var extSheets: []css.Stylesheet = []
+    collectStylesheetsRec(rt.arena(), docId, wptDir, relPath, mut &sheets, mut &extSheets)
+    rt.setExternalSheets(extSheets)
     rt.arenaMut().propagateBloom(docId)
     let env = cas.MediaEnv{viewportW: VIEWPORT_W, viewportH: VIEWPORT_H, darkMode: false}
     let styles = cas.computeStyles(rt.arenaMut(), &sheets, env)
@@ -1373,6 +1515,7 @@ fn doCascadeAndLayout(rt: mut &web_api.WebRuntime, docId: u32, wptDir: &str, rel
     if withCheckLayout {
         injectCheckLayoutMetrics(mut &rt, &styles, &tree)
     }
+    rt.setStyleTable(styles)
     rt.setLayoutTree(tree)
 }
 
@@ -1514,6 +1657,15 @@ fn runHtmlTestFile(wptDir: &str, relPath: &str, maxOps: int): FileRunOutcome {
     // Tick any 0ms/short timers once for async_test / requestAnimationFrame
     let _tk = rt.tickTimers(100)
     let _dm2 = rt.drainMicrotasks()
+
+    // Execute local WPT child iframes when parent listens for postMessage (e.g. Acid3 numbered-tests.html)
+    if strings.contains(&html, "\"message\"") || strings.contains(&html, "'message'") {
+        var iframeSrcs: []str = []
+        collectIframeSrcsRec(rt.arena(), docId, mut &iframeSrcs)
+        for fi in 0..len(iframeSrcs) {
+            runChildIframeAndPostMessages(mut &rt, wptDir, relPath, &iframeSrcs[fi], maxOps)
+        }
+    }
 
     // Finalize harness & collect results
     let _fin = rt.evalStr("__wptFinalize();")
