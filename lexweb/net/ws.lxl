@@ -1,0 +1,664 @@
+// ws: Pure-Lexell RFC 6455 WebSocket client (ws:// and wss://) for LexWeb.
+// Implements handshake key derivation, masked client frame encoding,
+// 7/16/64-bit frame decoding, fragmentation reassembly, and Ping->Pong replies.
+
+import "base64"
+import "binary"
+import "crypto_hash"
+import "net"
+import "strings"
+import "tls"
+import "url"
+
+pub const OP_CONT = 0
+pub const OP_TEXT = 1
+pub const OP_BINARY = 2
+pub const OP_CLOSE = 8
+pub const OP_PING = 9
+pub const OP_PONG = 10
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const MAX_FRAME_PAYLOAD = 67108864 // 64 MiB safety cap
+
+pub type DecodedWsFrame = value record {
+    pub fin: bool
+    pub opcode: int
+    pub masked: bool
+    pub payload: []byte
+    pub consumed: int
+}
+
+pub type WsMsg = value record {
+    pub opcode: int
+    pub text: str
+    pub data: []byte
+    pub closeCode: int
+}
+
+type WsStream = value closed {
+    Tcp(net.Conn)
+    Tls(tls.Conn)
+    Gone
+}
+
+pub type WsConn = record {
+    stream: WsStream
+    readBuf: []byte
+    readPos: int
+    isClosed: bool
+}
+
+// ------------------------------------------------------------ RFC 6455 key & framing
+
+pub fn computeAcceptKey(clientKey: &str): str {
+    let combined = clientKey.clone() + WS_GUID
+    let digest = crypto_hash.sha1(combined.bytes())
+    let raw = strFromBytes(&digest)
+    return base64.encode(&raw)
+}
+
+fn isValidOpcode(op: int): bool {
+    if op == OP_CONT || op == OP_TEXT || op == OP_BINARY { return true }
+    if op == OP_CLOSE || op == OP_PING || op == OP_PONG { return true }
+    return false
+}
+
+fn isControlOpcode(op: int): bool {
+    return (op & 0x08) != 0
+}
+
+fn randomMaskKey(): Result[u32, str] {
+    match crypto_hash.randomBytes(4) {
+        Ok(bs) {
+            let v = (u32(bs[0]) << 24) | (u32(bs[1]) << 16) | (u32(bs[2]) << 8) | u32(bs[3])
+            return Ok(v)
+        }
+        Err(e) { return Err("ws: random mask failed: " + e) }
+    }
+}
+
+pub fn encodeClientFrame(opcode: int, payload: &[byte], fin: bool, maskKey: u32): []byte {
+    let plen = len(payload)
+    let hdrLen = if plen < 126 { 6 } else if plen <= 65535 { 8 } else { 14 }
+    var out = array(hdrLen + plen, byte(0))
+
+    let b0 = (if fin { 0x80 } else { 0 }) | (opcode & 0x0F)
+    out[0] = byte(b0)
+
+    var off = 2
+    if plen < 126 {
+        out[1] = byte(0x80 | plen)
+    } else if plen <= 65535 {
+        out[1] = byte(0x80 | 126)
+        out[2] = byte((plen >> 8) & 0xFF)
+        out[3] = byte(plen & 0xFF)
+        off = 4
+    } else {
+        out[1] = byte(0x80 | 127)
+        let ulen = u64(plen)
+        out[2] = byte((ulen >> 56) & u64(0xFF))
+        out[3] = byte((ulen >> 48) & u64(0xFF))
+        out[4] = byte((ulen >> 40) & u64(0xFF))
+        out[5] = byte((ulen >> 32) & u64(0xFF))
+        out[6] = byte((ulen >> 24) & u64(0xFF))
+        out[7] = byte((ulen >> 16) & u64(0xFF))
+        out[8] = byte((ulen >> 8) & u64(0xFF))
+        out[9] = byte(ulen & u64(0xFF))
+        off = 10
+    }
+
+    let m0 = byte((maskKey >> 24) & u32(0xFF))
+    let m1 = byte((maskKey >> 16) & u32(0xFF))
+    let m2 = byte((maskKey >> 8) & u32(0xFF))
+    let m3 = byte(maskKey & u32(0xFF))
+    out[off] = m0
+    out[off + 1] = m1
+    out[off + 2] = m2
+    out[off + 3] = m3
+    off += 4
+
+    let mask = [m0, m1, m2, m3]
+    var i = 0
+    while i < plen {
+        out[off + i] = payload[i] ^ mask[i & 3]
+        i += 1
+    }
+    return out
+}
+
+pub fn encodeServerFrame(opcode: int, payload: &[byte], fin: bool): []byte {
+    let plen = len(payload)
+    let hdrLen = if plen < 126 { 2 } else if plen <= 65535 { 4 } else { 10 }
+    var out = array(hdrLen + plen, byte(0))
+    out[0] = byte((if fin { 0x80 } else { 0 }) | (opcode & 0x0F))
+
+    var off = 2
+    if plen < 126 {
+        out[1] = byte(plen)
+    } else if plen <= 65535 {
+        out[1] = byte(126)
+        out[2] = byte((plen >> 8) & 0xFF)
+        out[3] = byte(plen & 0xFF)
+        off = 4
+    } else {
+        out[1] = byte(127)
+        let ulen = u64(plen)
+        out[2] = byte((ulen >> 56) & u64(0xFF))
+        out[3] = byte((ulen >> 48) & u64(0xFF))
+        out[4] = byte((ulen >> 40) & u64(0xFF))
+        out[5] = byte((ulen >> 32) & u64(0xFF))
+        out[6] = byte((ulen >> 24) & u64(0xFF))
+        out[7] = byte((ulen >> 16) & u64(0xFF))
+        out[8] = byte((ulen >> 8) & u64(0xFF))
+        out[9] = byte(ulen & u64(0xFF))
+        off = 10
+    }
+    var i = 0
+    while i < plen {
+        out[off + i] = payload[i]
+        i += 1
+    }
+    return out
+}
+
+pub fn decodeFrame(buf: &[byte]): Result[Option[DecodedWsFrame], str] {
+    let avail = len(buf)
+    if avail < 2 { return Ok(None) }
+
+    let b0 = int(buf[0])
+    let b1 = int(buf[1])
+    let fin = (b0 & 0x80) != 0
+    let rsv = b0 & 0x70
+    let opcode = b0 & 0x0F
+    if rsv != 0 {
+        return Err("ws: non-zero RSV bits")
+    }
+    if !isValidOpcode(opcode) {
+        return Err("ws: invalid opcode")
+    }
+
+    let masked = (b1 & 0x80) != 0
+    let len7 = b1 & 0x7F
+
+    var pos = 2
+    var payloadLen = len7
+    if len7 == 126 {
+        if avail < 4 { return Ok(None) }
+        payloadLen = binary.readU16BE(buf, 2)
+        pos = 4
+    } else if len7 == 127 {
+        if avail < 10 { return Ok(None) }
+        let len64 = binary.readU64BE(buf, 2)
+        let msbMask: u64 = 0x8000000000000000
+        if (len64 & msbMask) != u64(0) {
+            return Err("ws: 64-bit payload length has MSB set")
+        }
+        if len64 > u64(MAX_FRAME_PAYLOAD) {
+            return Err("ws: payload exceeds maximum frame size")
+        }
+        payloadLen = int(len64)
+        pos = 10
+    }
+
+    if isControlOpcode(opcode) {
+        if !fin { return Err("ws: fragmented control frame") }
+        if payloadLen > 125 { return Err("ws: control frame payload > 125 bytes") }
+    }
+    if payloadLen > MAX_FRAME_PAYLOAD {
+        return Err("ws: payload exceeds maximum frame size")
+    }
+
+    let maskBytes = if masked { 4 } else { 0 }
+    let totalNeeded = pos + maskBytes + payloadLen
+    if avail < totalNeeded { return Ok(None) }
+
+    var payload = array(payloadLen, byte(0))
+    if masked {
+        let m0 = buf[pos]
+        let m1 = buf[pos + 1]
+        let m2 = buf[pos + 2]
+        let m3 = buf[pos + 3]
+        let mask = [m0, m1, m2, m3]
+        let pStart = pos + 4
+        var i = 0
+        while i < payloadLen {
+            payload[i] = buf[pStart + i] ^ mask[i & 3]
+            i += 1
+        }
+    } else {
+        var i = 0
+        while i < payloadLen {
+            payload[i] = buf[pos + i]
+            i += 1
+        }
+    }
+
+    return Ok(Some(DecodedWsFrame{
+        fin: fin,
+        opcode: opcode,
+        masked: masked,
+        payload: payload,
+        consumed: totalNeeded,
+    }))
+}
+
+// ------------------------------------------------------------ Transport helpers
+
+fn (s: &WsStream) isTls(): bool {
+    match s {
+        WsStream.Tls(_) { return true }
+        else { return false }
+    }
+}
+
+fn (s: mut &WsStream) takeTls(): tls.Conn {
+    match replace(s, WsStream.Gone) {
+        WsStream.Tls(t) { return t }
+        else { panic("ws: not a TLS stream") }
+    }
+}
+
+fn (s: mut &WsStream) putTls(t: tls.Conn) {
+    let old = replace(s, WsStream.Tls(t))
+}
+
+fn (s: mut &WsStream) readBytes(dst: mut &[byte]): Result[int, str] {
+    if s.isTls() {
+        var t = s.takeTls()
+        let r = t.read(dst)
+        s.putTls(t)
+        match r {
+            Ok(n) { return Ok(n) }
+            Err(e) { return Err("ws: tls read failed: " + e.toStr()) }
+        }
+    }
+    match s {
+        WsStream.Tcp(c) {
+            match c.read(dst) {
+                Ok(n) { return Ok(n) }
+                Err(e) { return Err("ws: tcp read failed: " + e.toStr()) }
+            }
+        }
+        else { return Err("ws: stream is closed") }
+    }
+}
+
+fn (s: mut &WsStream) writeBytes(data: &[byte]): Result[Unit, str] {
+    if s.isTls() {
+        var t = s.takeTls()
+        let r = t.write(data)
+        s.putTls(t)
+        match r {
+            Ok(_) { return Ok(Unit{}) }
+            Err(e) { return Err("ws: tls write failed: " + e.toStr()) }
+        }
+    }
+    match s {
+        WsStream.Tcp(c) {
+            match c.write(data) {
+                Ok(_) { return Ok(Unit{}) }
+                Err(e) { return Err("ws: tcp write failed: " + e.toStr()) }
+            }
+        }
+        else { return Err("ws: stream is closed") }
+    }
+}
+
+fn (s: mut &WsStream) closeStream() {
+    match replace(s, WsStream.Gone) {
+        WsStream.Tcp(c) { c.close() }
+        WsStream.Tls(t) { let _c = t.close() }
+        WsStream.Gone {}
+    }
+}
+
+// ------------------------------------------------------------ Handshake & WsConn
+
+fn findHeaderEnd(buf: &[byte]): int {
+    let n = len(buf)
+    var i = 0
+    while i + 3 < n {
+        if buf[i] == byte(13) && buf[i + 1] == byte(10) && buf[i + 2] == byte(13) && buf[i + 3] == byte(10) {
+            return i + 4
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn headerHasToken(val: &str, tokenLower: &str): bool {
+    let parts = strings.split(val, ",")
+    var i = 0
+    while i < len(parts) {
+        let t = strings.toLowerAscii(&strings.trimLeft(&strings.trimRight(parts[i])))
+        if t == tokenLower { return true }
+        i += 1
+    }
+    return false
+}
+
+fn validateHandshake(headerBytes: &[byte], expectedAccept: &str): Result[Unit, str] {
+    let hdrText = strFromBytes(headerBytes)
+    var it = strings.lines(&hdrText)
+    let statusLine = match it.next() {
+        Some(l) { l.clone() }
+        None { return Err("ws: empty handshake response") }
+    }
+    // Expect "HTTP/1.1 101 ..."
+    let parts = strings.fields(&statusLine)
+    if len(parts) < 2 || parts[1] != "101" {
+        return Err("ws: handshake rejected, status line: " + statusLine)
+    }
+    var gotUpgrade = false
+    var gotConnection = false
+    var gotAccept = false
+
+    while true {
+        match it.next() {
+            Some(line) {
+                let trimmed = strings.trimRight(line)
+                if len(trimmed) == 0 { break }
+                let colon = strings.indexOfByte(&trimmed, byte(58), 0)
+                if colon > 0 {
+                    let k = strings.toLowerAscii(&strings.trimRight(trimmed[0..colon]))
+                    let v = strings.trimLeft(&strings.trimRight(trimmed[colon + 1..len(trimmed)]))
+                    if k == "upgrade" && strings.equalFoldAscii(&v, "websocket") {
+                        gotUpgrade = true
+                    } else if k == "connection" && headerHasToken(&v, "upgrade") {
+                        gotConnection = true
+                    } else if k == "sec-websocket-accept" && v == expectedAccept {
+                        gotAccept = true
+                    }
+                }
+            }
+            None { break }
+        }
+    }
+    if !gotUpgrade { return Err("ws: missing Upgrade: websocket header") }
+    if !gotConnection { return Err("ws: missing Connection: Upgrade header") }
+    if !gotAccept { return Err("ws: Sec-WebSocket-Accept mismatch") }
+    return Ok(Unit{})
+}
+
+pub fn connect(wsUrl: &str, origin: &str): Result[WsConn, str] {
+    var isTls = false
+    var mappedUrl = ""
+    if len(wsUrl) >= 5 && strings.equalFoldAscii(wsUrl[0..5], "ws://") {
+        mappedUrl = "http://" + wsUrl[5..len(wsUrl)].clone()
+    } else if len(wsUrl) >= 6 && strings.equalFoldAscii(wsUrl[0..6], "wss://") {
+        isTls = true
+        mappedUrl = "https://" + wsUrl[6..len(wsUrl)].clone()
+    } else {
+        return Err("ws: URL must start with ws:// or wss://")
+    }
+
+    let u = match url.parse(&mappedUrl) {
+        Ok(parsed) { parsed }
+        Err(e) { return Err("ws: invalid URL: " + e.toStr()) }
+    }
+    let hostPort = u.hostPort()
+    let sock = match net.dial(&hostPort) {
+        Ok(c) { c }
+        Err(e) { return Err("ws: dial failed: " + e.toStr()) }
+    }
+
+    var stream = WsStream.Gone
+    if isTls {
+        let ctxRes = tls.client(tls.defaults())
+        match ctxRes {
+            Ok(ctx) {
+                match ctx.connect(sock, &u.host) {
+                    Ok(tc) { stream = WsStream.Tls(tc) }
+                    Err(e) { return Err("ws: tls handshake failed: " + e.toStr()) }
+                }
+            }
+            Err(e) {
+                sock.close()
+                return Err("ws: tls client init failed: " + e.toStr())
+            }
+        }
+    } else {
+        stream = WsStream.Tcp(sock)
+    }
+
+    var nonce: []byte = []
+    match crypto_hash.randomBytes(16) {
+        Ok(b) { nonce = b }
+        Err(e) {
+            stream.closeStream()
+            return Err("ws: random nonce failed: " + e)
+        }
+    }
+    let nonceStr = strFromBytes(&nonce)
+    let clientKey = base64.encode(&nonceStr)
+    let expectedAccept = computeAcceptKey(&clientKey)
+
+    var req = "GET " + u.target() + " HTTP/1.1\r\n"
+    req += "Host: " + u.authority() + "\r\n"
+    req += "Upgrade: websocket\r\n"
+    req += "Connection: Upgrade\r\n"
+    req += "Sec-WebSocket-Key: " + clientKey + "\r\n"
+    req += "Sec-WebSocket-Version: 13\r\n"
+    if len(origin) > 0 {
+        req += "Origin: " + origin.clone() + "\r\n"
+    }
+    req += "\r\n"
+
+    match stream.writeBytes(req.bytes()) {
+        Ok(_) {}
+        Err(e) {
+            stream.closeStream()
+            return Err(e)
+        }
+    }
+
+    var buf: []byte = []
+    var tmp = array(4096, byte(0))
+    var hdrEnd = -1
+    while hdrEnd < 0 {
+        if len(buf) > 16384 {
+            stream.closeStream()
+            return Err("ws: handshake response headers too large")
+        }
+        var n = 0
+        match stream.readBytes(mut &tmp) {
+            Ok(got) { n = got }
+            Err(e) {
+                stream.closeStream()
+                return Err(e)
+            }
+        }
+        if n == 0 {
+            stream.closeStream()
+            return Err("ws: EOF during handshake")
+        }
+        var i = 0
+        while i < n {
+            append(mut &buf, tmp[i])
+            i += 1
+        }
+        hdrEnd = findHeaderEnd(&buf)
+    }
+
+    match validateHandshake(buf[0..hdrEnd], &expectedAccept) {
+        Ok(_) {}
+        Err(e) {
+            stream.closeStream()
+            return Err(e)
+        }
+    }
+
+    // Keep any bytes received after the HTTP handshake headers
+    var leftover: []byte = []
+    var k = hdrEnd
+    while k < len(buf) {
+        append(mut &leftover, buf[k])
+        k += 1
+    }
+
+    return Ok(WsConn{
+        stream: stream,
+        readBuf: leftover,
+        readPos: 0,
+        isClosed: false,
+    })
+}
+
+fn (ws: mut &WsConn) sendFrame(opcode: int, payload: &[byte], fin: bool): Result[Unit, str] {
+    if ws.isClosed { return Err("ws: connection closed") }
+    let maskKey = try randomMaskKey()
+    let frame = encodeClientFrame(opcode, payload, fin, maskKey)
+    return ws.stream.writeBytes(&frame)
+}
+
+pub fn (ws: mut &WsConn) sendText(text: &str): Result[Unit, str] {
+    return ws.sendFrame(OP_TEXT, text.bytes(), true)
+}
+
+pub fn (ws: mut &WsConn) sendBinary(data: &[byte]): Result[Unit, str] {
+    return ws.sendFrame(OP_BINARY, data, true)
+}
+
+pub fn (ws: mut &WsConn) sendPing(data: &[byte]): Result[Unit, str] {
+    return ws.sendFrame(OP_PING, data, true)
+}
+
+fn (ws: mut &WsConn) compactReadBuf() {
+    if ws.readPos == 0 { return }
+    let rem = len(ws.readBuf) - ws.readPos
+    if rem <= 0 {
+        ws.readBuf = []
+        ws.readPos = 0
+        return
+    }
+    var next = array(rem, byte(0))
+    var i = 0
+    while i < rem {
+        next[i] = ws.readBuf[ws.readPos + i]
+        i += 1
+    }
+    ws.readBuf = next
+    ws.readPos = 0
+}
+
+fn (ws: mut &WsConn) readNextFrame(): Result[DecodedWsFrame, str] {
+    var tmp = array(4096, byte(0))
+    while true {
+        if ws.readPos < len(ws.readBuf) {
+            let slice = ws.readBuf[ws.readPos..len(ws.readBuf)]
+            match decodeFrame(slice) {
+                Ok(optFrame) {
+                    match optFrame {
+                        Some(fr) {
+                            ws.readPos += fr.consumed
+                            if ws.readPos >= len(ws.readBuf) {
+                                ws.readBuf = []
+                                ws.readPos = 0
+                            } else if ws.readPos > 8192 {
+                                ws.compactReadBuf()
+                            }
+                            return Ok(fr)
+                        }
+                        None {}
+                    }
+                }
+                Err(e) { return Err(e) }
+            }
+        }
+        let n = try ws.stream.readBytes(mut &tmp)
+        if n == 0 {
+            return Err("ws: unexpected EOF")
+        }
+        var i = 0
+        while i < n {
+            append(mut &ws.readBuf, tmp[i])
+            i += 1
+        }
+    }
+    return Err("ws: unreachable")
+}
+
+pub fn (ws: mut &WsConn) recv(): Result[WsMsg, str] {
+    if ws.isClosed { return Err("ws: connection closed") }
+    var assembling = false
+    var msgOpcode = 0
+    var msgBuf: []byte = []
+
+    while true {
+        var fr = try ws.readNextFrame()
+        if fr.opcode == OP_PING {
+            // Auto-reply with masked Pong containing the same payload
+            let _pr = ws.sendFrame(OP_PONG, &fr.payload, true)
+            continue
+        }
+        if fr.opcode == OP_PONG {
+            continue
+        }
+        if fr.opcode == OP_CLOSE {
+            var code = 1005
+            var reason = ""
+            if len(fr.payload) >= 2 {
+                code = binary.readU16BE(&fr.payload, 0)
+                if len(fr.payload) > 2 {
+                    reason = strFromBytes(fr.payload[2..len(fr.payload)])
+                }
+            }
+            if !ws.isClosed {
+                let _cr = ws.sendFrame(OP_CLOSE, &fr.payload, true)
+                ws.isClosed = true
+                ws.stream.closeStream()
+            }
+            let closeData = replace(mut &fr.payload, [])
+            return Ok(WsMsg{
+                opcode: OP_CLOSE,
+                text: reason,
+                data: closeData,
+                closeCode: code,
+            })
+        }
+        if fr.opcode == OP_CONT {
+            if !assembling {
+                return Err("ws: unexpected continuation frame")
+            }
+            var i = 0
+            while i < len(fr.payload) {
+                append(mut &msgBuf, fr.payload[i])
+                i += 1
+            }
+            if fr.fin {
+                let txt = if msgOpcode == OP_TEXT { strFromBytes(&msgBuf) } else { "" }
+                return Ok(WsMsg{opcode: msgOpcode, text: txt, data: msgBuf, closeCode: 0})
+            }
+        } else {
+            if assembling {
+                return Err("ws: new data frame while fragmented message in progress")
+            }
+            if fr.fin {
+                let txt = if fr.opcode == OP_TEXT { strFromBytes(&fr.payload) } else { "" }
+                let finData = replace(mut &fr.payload, [])
+                return Ok(WsMsg{opcode: fr.opcode, text: txt, data: finData, closeCode: 0})
+            }
+            assembling = true
+            msgOpcode = fr.opcode
+            msgBuf = replace(mut &fr.payload, [])
+        }
+    }
+    return Err("ws: unreachable")
+}
+
+pub fn (ws: mut &WsConn) close(code: int, reason: &str): Result[Unit, str] {
+    if ws.isClosed { return Ok(Unit{}) }
+    let rBytes = reason.bytes()
+    var payload = array(2 + len(rBytes), byte(0))
+    payload[0] = byte((code >> 8) & 0xFF)
+    payload[1] = byte(code & 0xFF)
+    var i = 0
+    while i < len(rBytes) {
+        payload[2 + i] = rBytes[i]
+        i += 1
+    }
+    let res = ws.sendFrame(OP_CLOSE, &payload, true)
+    ws.isClosed = true
+    ws.stream.closeStream()
+    return res
+}

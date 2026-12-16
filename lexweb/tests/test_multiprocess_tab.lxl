@@ -1,0 +1,443 @@
+// test_multiprocess_tab: End-to-end Phase 4 WebAssembly + MSE + Shell JS/Canvas2D +
+// Real Multi-Process Sandboxed `lexweb-tab` <-> `lexweb-net` (AF_UNIX + SCM_RIGHTS SHARE_RO)
+// Integration Test Suite.
+//
+// Verifies:
+//   1. WebAssembly JS API (validate, compile, instantiate, live linear memory Int32Array/Uint32Array views,
+//      bidirectional JS <-> WASM memory mutation, memory.grow, direct callable exports)
+//   2. <video> + MediaSource + SourceBuffer (media_worker fMP4 ISO BMFF demuxing + URL.createObjectURL)
+//   3. All 5 Tier-4 Corpus WARC pages booting via WebRuntime with 0 uncaught JS exceptions
+//   4. shell_ui JS execution + Canvas 2D OP_PATCH_CANVAS + DevTools consoleLog + cross-tab CAS sharing
+//   5. Real 3-process architecture (Shell <-> sandboxed lexweb-tab <-> lexweb-net over AF_UNIX SCM_RIGHTS):
+//      - MSG_NAVIGATE (remote SHARE_RO HTML/CSS/JS/WASM + EasyList blocking + remote CAS)
+//      - LexUI 0x4C58 retained display-list frame (MSG_DISPLAY_FRAME) + metadata (MSG_TAB_STATE)
+//      - MSG_INPUT_EVENT (click + scroll re-layout + updated display frame)
+//      - MSG_BLUR_TRIM (background trim + QoS demotion + post-trim RSS <= 8 MiB!)
+//      - MSG_SHUTDOWN (clean exit code 0 with 0 leaks under LXL_CHECK=1 in all processes)
+
+import "fs"
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "../css/paint_lexui" as paint
+import "../ipc/proto"
+import "../ipc/shm"
+import "../js/web_api"
+import "../net/net_broker"
+import "../shell/shell_ui"
+import "../../lexui/client/lexui"
+
+var CHECKS: int = 0
+var FAILURES: int = 0
+
+fn fail(msg: &str): never {
+    eprintln("FAIL(test_multiprocess_tab): " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    CHECKS += 1
+    if !cond {
+        eprintln("FAIL: " + msg)
+        FAILURES += 1
+    }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    CHECKS += 1
+    if got != want {
+        eprintln("FAIL: " + msg + " (got=" + intToStr(got) + ", want=" + intToStr(want) + ")")
+        FAILURES += 1
+    }
+}
+
+fn assertEqStr(got: &str, want: &str, msg: &str) {
+    CHECKS += 1
+    if got != want {
+        eprintln("FAIL: " + msg + " (got='" + got.clone() + "', want='" + want.clone() + "')")
+        FAILURES += 1
+    }
+}
+
+fn parseIntArg(s: &str): int {
+    var acc = 0
+    for i in 0..len(s) {
+        let c = strByte(s, i)
+        if c >= byte('0') && c <= byte('9') { acc = acc * 10 + int(c - byte('0')) }
+    }
+    return acc
+}
+
+// Child mode: dedicated `lexweb-net` OS process serving a WARC over AF_UNIX SCM_RIGHTS
+fn runNetWorkerChild(netFd: int, warcPath: &str) {
+    var broker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { fail("net-worker newOfflineBroker: " + e) }
+    }
+    match broker.loadWarc(warcPath) {
+        Ok(_) {}
+        Err(e) { fail("net-worker loadWarc: " + e) }
+    }
+    let res = broker.serveUnixSocket(netFd)
+    shm.closeFd(netFd)
+    match res {
+        Ok(_) {}
+        Err(e) { fail("net-worker serveUnixSocket: " + e) }
+    }
+}
+
+// ================================================================ 1. Direct WebAssembly + Live Memory & MSE API Tests
+
+fn testWebAssemblyAndMseApis() {
+    println("[1/4] Testing WebAssembly JS bindings (validate, instantiate, live memory) & <video>/MSE...")
+    var rt = match web_api.newWebRuntime("https://media.lexweb.test/mse-player") {
+        Ok(r) { r }
+        Err(e) { fail("newWebRuntime: " + e) }
+    }
+    let _cnt = match rt.brokerMut().loadWarc("lexweb/corpus/warc/html5-video-mse.warc") {
+        Ok(n) { n }
+        Err(e) { fail("loadWarc html5-video-mse: " + e) }
+    }
+    let _pr = rt.loadHtmlStr(
+        "<!DOCTYPE html><html><body><video id=\"v\" width=\"260\" height=\"152\"></video></body></html>",
+        "https://media.lexweb.test/mse-player"
+    )
+
+    let jsRes = rt.evalStr(`
+        globalThis.__wasmOut = '';
+        globalThis.__mseOut = '';
+        const bad = new Uint8Array([1, 2, 3, 4]);
+        const badValid = WebAssembly.validate(bad);
+
+        fetch('/assets/module.wasm')
+          .then((r) => r.arrayBuffer())
+          .then((buf) => {
+            const okValid = WebAssembly.validate(buf);
+            return WebAssembly.instantiate(buf, {}).then((res) => {
+              const exp = res.instance.exports;
+              const liveI32 = new Int32Array(exp.memory.buffer);
+              const liveU32 = new Uint32Array(exp.memory.buffer, 0, 4);
+              const v0 = exp.demux_crc(1337, 42);
+              const v1 = exp.pts_rescale(v0);
+              const m0 = liveI32[0];
+              const u0 = liveU32[0];
+              // Also verify JS -> WASM live memory write visibility + memory.grow
+              liveI32[1] = 123456;
+              const prevPages = exp.memory.grow(1);
+              const afterLen = exp.memory.buffer.byteLength;
+              const afterRead = new Int32Array(exp.memory.buffer)[1];
+              globalThis.__wasmOut = [badValid, okValid, v0, v1, m0, u0, prevPages, afterLen, afterRead].join('|');
+            });
+          });
+
+        const ms = new MediaSource();
+        const supp = MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"');
+        const blobUrl = URL.createObjectURL(ms);
+        const v = document.getElementById('v');
+        v.src = blobUrl;
+        const sb = ms.addSourceBuffer('video/mp4');
+        fetch('/media/init-seg0.mp4')
+          .then((r) => r.arrayBuffer())
+          .then((seg) => {
+            sb.appendBuffer(seg);
+            ms.endOfStream();
+            return v.play().then(() => {
+              globalThis.__mseOut = [
+                supp, v.canPlayType('video/mp4'), v.paused, v.readyState,
+                sb.queuedFrames, sb.parsedBoxCount, ms.readyState, seg.byteLength
+              ].join('|');
+            });
+          });
+        'ok';
+    `)
+    assertTrue(jsRes.isOk(), "WASM + MSE test script executed without exception")
+    let _dm = rt.drainMicrotasks()
+
+    let wOut = match rt.evalStr("globalThis.__wasmOut") {
+        Ok(v) { rt.vm.valToStr(v) }
+        Err(e) { fail("read __wasmOut: " + e) }
+    }
+    let mOut = match rt.evalStr("globalThis.__mseOut") {
+        Ok(v) { rt.vm.valToStr(v) }
+        Err(e) { fail("read __mseOut: " + e) }
+    }
+
+    assertTrue(strings.startsWith(&wOut, "false|true|"), "WebAssembly.validate distinguishes invalid vs valid wasm (" + wOut.clone() + ")")
+    assertTrue(strings.contains(&wOut, "|1|131072|123456"), "WASM live memory view + JS write + memory.grow(1) preserved bytes (" + wOut.clone() + ")")
+    assertTrue(strings.startsWith(&mOut, "true|probably|false|4|1|"), "MediaSource + SourceBuffer + <video> fMP4 demuxed (" + mOut.clone() + ")")
+    assertTrue(strings.contains(&mOut, "|ended|"), "MediaSource.endOfStream transitioned readyState to ended")
+    assertEqInt(rt.wasmInstanceCount(), 1, "WebRuntime tracks 1 live WasmInstance")
+    assertTrue(rt.mseBufferedFrames() >= 1, "WebRuntime tracks >= 1 buffered fMP4 video frame")
+    println("  WASM output: " + wOut)
+    println("  MSE  output: " + mOut)
+}
+
+// ================================================================ 2. All 5 Tier-4 Corpus WARC Pages via WebRuntime
+
+fn testAllFiveTier4CorpusPages() {
+    println("[2/4] Booting all 5 Tier-4 corpus WARC pages via WebRuntime...")
+    let warcs: []str = [
+        "lexweb/corpus/warc/cloudflare-turnstile.warc",
+        "lexweb/corpus/warc/html5-video-mse.warc",
+        "lexweb/corpus/warc/canvas-wasm-editor.warc",
+        "lexweb/corpus/warc/sqlite-wasm.warc",
+        "lexweb/corpus/warc/codec-wasm-bench.warc"
+    ]
+    let urls: []str = [
+        "https://challenges.cloudflare.com/turnstile/demo",
+        "https://media.lexweb.test/mse-player",
+        "https://wasm.lexweb.test/canvas-editor",
+        "https://sqlite.org/wasm/demo",
+        "https://wasm.lexweb.test/codec-bench"
+    ]
+    let fn0Names: []str = ["compute_token", "demux_crc", "invert_rgba", "page_checksum", "dct_butterfly"]
+    let fn1Names: []str = ["verify_nonce", "pts_rescale", "blend_pixel", "btree_probe", "sad_block"]
+    let expectMse: []bool = [false, true, false, false, true]
+
+    for i in 0..len(warcs) {
+        var rt = match web_api.newWebRuntime(&urls[i]) {
+            Ok(r) { r }
+            Err(e) { fail("newWebRuntime T4: " + e) }
+        }
+        let rep = match rt.loadWarcPage(&warcs[i], &urls[i]) {
+            Ok(r) { r }
+            Err(e) { fail("loadWarcPage " + warcs[i].clone() + ": " + e) }
+        }
+        assertEqInt(len(rep.errors), 0, "Zero uncaught JS exceptions on " + warcs[i].clone())
+        assertTrue(rep.scriptsExecuted >= 5, "Executed >= 5 scripts on " + warcs[i].clone())
+        assertTrue(rep.scriptsBlocked >= 3, "EasyList blocked >= 3 trackers on " + warcs[i].clone())
+        assertEqInt(rt.wasmInstanceCount(), 1, "Instantiated 1 WASM module on " + warcs[i].clone())
+
+        let resNode = rt.arena().queryById("wasm-result")
+        assertTrue(resNode != u32(0), "#wasm-result node present on " + warcs[i].clone())
+        let resText = rt.arena().textContent(resNode)
+        assertTrue(strings.contains(&resText, &(fn0Names[i].clone() + "=")),
+                   "WASM fn0 executed on " + warcs[i].clone() + " (" + resText.clone() + ")")
+        assertTrue(strings.contains(&resText, &(fn1Names[i].clone() + "=")),
+                   "WASM fn1 executed on " + warcs[i].clone() + " (" + resText.clone() + ")")
+        assertTrue(strings.contains(&resText, "mem0="),
+                   "WASM linear memory read via Uint32Array on " + warcs[i].clone())
+
+        if expectMse[i] {
+            let mseAttr = rt.arena().getAttrByName(resNode, "data-mse-bytes")
+            assertTrue(mseAttr.isSome(), "fMP4 MSE data-mse-bytes set on " + warcs[i].clone())
+        } else {
+            // Non-MSE Tier-4 sites render Canvas 2D on #spa-canvas
+            let cNodes = rt.canvasNodeIds()
+            assertTrue(len(cNodes) >= 1 && len(rt.canvasCommands(cNodes[0])) > 0,
+                       "Canvas 2D commands emitted on " + warcs[i].clone())
+        }
+        println("  T4 OK [" + intToStr(i + 1) + "/5] " + urls[i].clone() + " -> " + resText)
+    }
+}
+
+// ================================================================ 3. Shell UI JS + Canvas2D + DevTools + Cross-Tab CAS
+
+fn testShellUiJsCanvasAndCas() {
+    println("[3/4] Testing shell_ui JS execution, Canvas 2D paint wiring, DevTools consoleLog & cross-tab CAS...")
+    var ui = lexui.newHeadless()
+    lexui.setInstanceSalt(7777)
+    shell_ui.initStyles(mut &ui)
+    var app = match shell_ui.newShellApp(false, "lexweb/corpus/warc") {
+        Ok(a) { a }
+        Err(e) { fail("newShellApp: " + e) }
+    }
+
+    // Tab 1: load canvas-wasm-editor.warc (populates shared CAS + draws Canvas 2D + executes WASM)
+    shell_ui.loadWarcInTab(mut &app, mut &ui, 0, "lexweb/corpus/warc/canvas-wasm-editor.warc")
+    assertTrue(app.tabs[0].scriptsExecuted >= 5, "shell_ui Tab 1 executed >= 5 scripts")
+    assertTrue(app.tabs[0].paintState.canvasCmds.size() >= 1, "shell_ui wired WebRuntime.canvasCommands into paintState")
+    let resNode = app.tabs[0].dom.queryById("wasm-result")
+    let resTxt = app.tabs[0].dom.textContent(resNode)
+    assertTrue(strings.contains(&resTxt, "invert_rgba="), "shell_ui Tab 1 DOM updated by Tier-4 WASM (" + resTxt.clone() + ")")
+
+    // Tab 2: open cloudflare-turnstile.warc -> MUST hit cross-tab SHA-256 CAS in shared NetBroker!
+    let t2 = shell_ui.openTab(mut &app, mut &ui, "warc://cloudflare-turnstile", 1000)
+    assertTrue(app.tabs[t2].scriptsExecuted >= 5, "shell_ui Tab 2 executed >= 5 scripts")
+    assertTrue(app.tabs[t2].casHits >= 2, "shell_ui Tab 2 shared SHA-256 CAS hits >= 2 via ShellApp.broker (got " + intToStr(app.tabs[t2].casHits) + ")")
+
+    // Verify 30s background trim invokes rt.trimForBackground() cleanly
+    let trimmed = shell_ui.checkBackgroundTrim(mut &app, mut &ui, 32000)
+    assertEqInt(trimmed, 1, "shell_ui trimmed unfocused Tab 1 including WebRuntime.trimForBackground()")
+    assertTrue(app.tabs[0].trimmedForBg, "Tab 1 marked trimmedForBg")
+    println("  shell_ui OK: Tab1 canvasCmds=" + intToStr(app.tabs[0].paintState.canvasCmds.size()) +
+            " Tab2 cross-tab CAS hits=" + intToStr(app.tabs[t2].casHits))
+}
+
+// ================================================================ 4. Real 3-Process Sandboxed lexweb-tab <-> lexweb-net
+
+fn testMultiProcessSandboxedTab() {
+    println("[4/4] Spawning real sandboxed lexweb-tab <-> lexweb-net over AF_UNIX SCM_RIGHTS...")
+    let tabBin = if fs.isFile("lexweb/out/lexweb-tab") { "lexweb/out/lexweb-tab" } else { "/tmp/lexweb-tab" }
+    if !fs.isFile(&tabBin) {
+        fail("lexweb-tab binary not found at lexweb/out/lexweb-tab or /tmp/lexweb-tab; compile lexweb/tab/lexweb_tab.lxl first")
+    }
+
+    let ctrlSp = match shm.socketPair() {
+        Ok(p) { p }
+        Err(e) { fail("ctrl socketPair: " + e) }
+    }
+    let netSp = match shm.socketPair() {
+        Ok(p) { p }
+        Err(e) { fail("net socketPair: " + e) }
+    }
+
+    // 1. Spawn real `lexweb-net` worker process serving cloudflare-turnstile.warc over netSp.a
+    assertTrue(shm.clearCloexec(netSp.a), "clearCloexec on netSp.a")
+    let selfExe = os.argv()[0].clone()
+    let netCmd = proc.command(&selfExe, [
+        "--net-worker", intToStr(netSp.a), "lexweb/corpus/warc/cloudflare-turnstile.warc"
+    ])
+    var netChild = match proc.start(&netCmd) {
+        Ok(c) { c }
+        Err(e) { fail("spawn net-worker: " + e.toStr()) }
+    }
+    shm.closeFd(netSp.a)
+
+    // 2. Spawn real sandboxed `lexweb-tab` worker process inheriting ctrlSp.b and netSp.b
+    assertTrue(shm.clearCloexec(ctrlSp.b), "clearCloexec on ctrlSp.b")
+    assertTrue(shm.clearCloexec(netSp.b), "clearCloexec on netSp.b")
+    let tabCmd = proc.command(tabBin, [
+        "--sandbox",
+        "--origin", "https://challenges.cloudflare.com",
+        "--ctrl-fd", intToStr(ctrlSp.b),
+        "--net-fd", intToStr(netSp.b)
+    ])
+    var tabChild = match proc.start(&tabCmd) {
+        Ok(c) { c }
+        Err(e) { fail("spawn lexweb-tab: " + e.toStr()) }
+    }
+    shm.closeFd(ctrlSp.b)
+    shm.closeFd(netSp.b)
+
+    // 3. Send MSG_NAVIGATE over ctrlSp.a -> expect MSG_DISPLAY_FRAME (LexUI 0x4C58) + MSG_TAB_STATE
+    let navPl = proto.encodeNavigateReq(&proto.NavigateReq{
+        url: "https://challenges.cloudflare.com/turnstile/demo",
+        viewportW: u16(1280), viewportH: u16(800)
+    })
+    let _wNav = match proto.writeFrame(ctrlSp.a, &proto.Frame{
+        msgType: proto.MSG_NAVIGATE, reqId: u32(1), payload: navPl
+    }) {
+        Ok(n) { n }
+        Err(e) { fail("write MSG_NAVIGATE: " + e) }
+    }
+
+    let dfFrame = match proto.readFrame(ctrlSp.a) {
+        Ok(f) { f }
+        Err(e) { fail("read MSG_DISPLAY_FRAME: " + e) }
+    }
+    assertEqInt(int(dfFrame.msgType), int(proto.MSG_DISPLAY_FRAME), "First reply is MSG_DISPLAY_FRAME")
+    let df = match proto.decodeDisplayFrame(&dfFrame.payload) {
+        Ok(d) { d }
+        Err(e) { fail("decodeDisplayFrame: " + e) }
+    }
+    assertEqInt(int(df.frameSeq), 1, "Initial display frameSeq == 1")
+    assertTrue(len(df.wireBytes) > 200, "Display frame wireBytes non-empty (" + intToStr(len(df.wireBytes)) + " B)")
+    assertEqInt(int(df.wireBytes[0]), 0x58, "Display frame starts with LexUI magic lo 0x58")
+    assertEqInt(int(df.wireBytes[1]), 0x4C, "Display frame starts with LexUI magic hi 0x4C (0x4C58)")
+
+    let stFrame1 = match proto.readFrame(ctrlSp.a) {
+        Ok(f) { f }
+        Err(e) { fail("read MSG_TAB_STATE 1: " + e) }
+    }
+    assertEqInt(int(stFrame1.msgType), int(proto.MSG_TAB_STATE), "Second reply is MSG_TAB_STATE")
+    let st1 = match proto.decodeTabState(&stFrame1.payload) {
+        Ok(s) { s }
+        Err(e) { fail("decodeTabState 1: " + e) }
+    }
+    assertEqStr(&st1.origin, "https://challenges.cloudflare.com", "Tab worker origin locked")
+    assertTrue(int(st1.domNodes) > 50, "Tab worker parsed full DOM (" + intToStr(int(st1.domNodes)) + " nodes)")
+    assertTrue(int(st1.blockedTrackers) >= 3, "lexweb-net blocked >= 3 trackers over IPC (" + intToStr(int(st1.blockedTrackers)) + ")")
+    assertTrue(int(st1.scriptsExecuted) >= 5, "Sandboxed tab executed >= 5 scripts + WASM (" + intToStr(int(st1.scriptsExecuted)) + ")")
+    assertTrue(!st1.trimmed, "Active tab not trimmed")
+
+    // 4. Send MSG_INPUT_EVENT (click + scroll) -> expect updated MSG_DISPLAY_FRAME (seq 2) + MSG_TAB_STATE
+    let inpPl = proto.encodeInputEvent(&proto.InputEventMsg{
+        kind: proto.INPUT_SCROLL, widgetId: u32(0), nodeId: u32(0), x: i32(0), y: i32(120), text: ""
+    })
+    let _wInp = match proto.writeFrame(ctrlSp.a, &proto.Frame{
+        msgType: proto.MSG_INPUT_EVENT, reqId: u32(2), payload: inpPl
+    }) {
+        Ok(n) { n }
+        Err(e) { fail("write MSG_INPUT_EVENT: " + e) }
+    }
+    let dfFrame2 = match proto.readFrame(ctrlSp.a) {
+        Ok(f) { f }
+        Err(e) { fail("read MSG_DISPLAY_FRAME 2: " + e) }
+    }
+    let df2 = match proto.decodeDisplayFrame(&dfFrame2.payload) {
+        Ok(d) { d }
+        Err(e) { fail("decodeDisplayFrame 2: " + e) }
+    }
+    assertEqInt(int(df2.frameSeq), 2, "Post-input display frameSeq == 2")
+    let _stFrame2 = match proto.readFrame(ctrlSp.a) {
+        Ok(f) { f }
+        Err(e) { fail("read MSG_TAB_STATE 2: " + e) }
+    }
+
+    // 5. Send MSG_BLUR_TRIM -> verify trimmed == true and post-trim background RSS <= 8 MiB (8192 KiB)!
+    let _wTrim = match proto.writeFrame(ctrlSp.a, &proto.Frame{
+        msgType: proto.MSG_BLUR_TRIM, reqId: u32(3), payload: []
+    }) {
+        Ok(n) { n }
+        Err(e) { fail("write MSG_BLUR_TRIM: " + e) }
+    }
+    let stFrame3 = match proto.readFrame(ctrlSp.a) {
+        Ok(f) { f }
+        Err(e) { fail("read MSG_TAB_STATE 3: " + e) }
+    }
+    assertEqInt(int(stFrame3.msgType), int(proto.MSG_TAB_STATE), "Blur trim replies with MSG_TAB_STATE")
+    let st3 = match proto.decodeTabState(&stFrame3.payload) {
+        Ok(s) { s }
+        Err(e) { fail("decodeTabState 3: " + e) }
+    }
+    assertTrue(st3.trimmed, "MSG_BLUR_TRIM marked tab trimmed == true")
+    assertTrue(int(st3.rssKiB) > 0 && int(st3.rssKiB) <= 8192,
+               "Sandboxed background tab post-trim RSS <= 8 MiB (got " + intToStr(int(st3.rssKiB)) + " KiB = " +
+               math.fixed(float(int(st3.rssKiB)) / 1024.0f, 2) + " MiB)")
+
+    // 6. Send MSG_SHUTDOWN -> verify clean exit code 0 (and 0 leaks under LXL_CHECK=1!) in both child processes
+    let _wShut = match proto.writeFrame(ctrlSp.a, &proto.Frame{
+        msgType: proto.MSG_SHUTDOWN, reqId: u32(4), payload: []
+    }) {
+        Ok(n) { n }
+        Err(e) { fail("write MSG_SHUTDOWN: " + e) }
+    }
+    shm.closeFd(ctrlSp.a)
+
+    let tabExit = match tabChild.wait(here()) {
+        Ok(ex) { ex }
+        Err(e) { fail("wait lexweb-tab: " + e.toStr()) }
+    }
+    assertTrue(tabExit.ok(), "Sandboxed lexweb-tab exited cleanly with code 0 (" + tabExit.toStr() + ")")
+
+    let netExit = match netChild.wait(here()) {
+        Ok(ex) { ex }
+        Err(e) { fail("wait lexweb-net: " + e.toStr()) }
+    }
+    assertTrue(netExit.ok(), "lexweb-net exited cleanly with code 0 (" + netExit.toStr() + ")")
+
+    println("  Multi-process OK: active_rss=" + math.fixed(float(int(st1.rssKiB)) / 1024.0f, 2) +
+            " MiB -> post_trim_bg_rss=" + math.fixed(float(int(st3.rssKiB)) / 1024.0f, 2) +
+            " MiB (" + intToStr(int(st3.rssKiB)) + " KiB), display_wire=" + intToStr(len(df.wireBytes)) + "B")
+}
+
+fn main() {
+    let args = os.arguments()
+    if len(args) >= 3 && args[0] == "--net-worker" {
+        runNetWorkerChild(parseIntArg(&args[1]), &args[2])
+        return
+    }
+
+    testWebAssemblyAndMseApis()
+    testAllFiveTier4CorpusPages()
+    testShellUiJsCanvasAndCas()
+    testMultiProcessSandboxedTab()
+
+    if FAILURES > 0 {
+        eprintln("FAILED: " + intToStr(FAILURES) + " / " + intToStr(CHECKS) + " checks failed")
+        os.quit(1)
+    }
+    println("\n=== test_multiprocess_tab: " + intToStr(CHECKS) + "/" + intToStr(CHECKS) + " checks passed! ===")
+}

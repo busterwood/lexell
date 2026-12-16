@@ -1,0 +1,712 @@
+// storage: Origin-partitioned SQLite storage & SHA-256 Content-Addressed
+// Bytecode Cache (CAS) for LexWeb.
+// Cookies are double-keyed by (topSite, origin) to block cross-site tracking.
+
+import "crypto_hash"
+import "sqlite"
+import "strings"
+import "time"
+
+pub type CachedEntry = value record {
+    pub status: int
+    pub contentType: str
+    pub etag: str
+    pub headersJson: str
+    pub body: []byte
+    pub expiresSec: int
+}
+
+pub type CasStats = value record {
+    pub hits: int
+    pub misses: int
+    pub entries: int
+    pub totalBytes: int
+}
+
+pub type Store = record {
+    db: sqlite.Db
+    casIndex: SecureMap[str, []byte]
+    casHits: int
+    casMisses: int
+    casTotalBytes: int
+}
+
+type CookieRow = value record {
+    name: str
+    value: str
+    domain: str
+    path: str
+    expiresSec: int
+    secure: bool
+    httpOnly: bool
+    sameSite: str
+}
+
+// ------------------------------------------------------------ Byte / Hex helpers
+
+fn copyBytes(src: &[byte]): []byte {
+    let n = len(src)
+    var out = array(n, byte(0))
+    var i = 0
+    while i < n {
+        out[i] = src[i]
+        i += 1
+    }
+    return out
+}
+
+fn hexDigit(v: int): byte {
+    if v < 10 { return byte(48 + v) }
+    return byte(87 + v)
+}
+
+pub fn sha256Hex(data: &[byte]): str {
+    let digest = crypto_hash.sha256(data)
+    let n = len(digest)
+    var out = array(n * 2, byte(0))
+    var i = 0
+    while i < n {
+        let b = int(digest[i])
+        out[i * 2] = hexDigit((b >> 4) & 0x0F)
+        out[i * 2 + 1] = hexDigit(b & 0x0F)
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
+// ------------------------------------------------------------ Schema & openStore
+
+const SCHEMA_SQL =
+    "CREATE TABLE IF NOT EXISTS cookies (" +
+    "  top_site TEXT NOT NULL," +
+    "  origin TEXT NOT NULL," +
+    "  name TEXT NOT NULL," +
+    "  value TEXT NOT NULL," +
+    "  domain TEXT NOT NULL," +
+    "  path TEXT NOT NULL," +
+    "  expires_sec INTEGER NOT NULL," +
+    "  secure INTEGER NOT NULL," +
+    "  http_only INTEGER NOT NULL," +
+    "  same_site TEXT NOT NULL," +
+    "  PRIMARY KEY (top_site, origin, name, domain, path)" +
+    ");" +
+    "CREATE INDEX IF NOT EXISTS idx_cookies_partition ON cookies (top_site, origin);" +
+    "CREATE TABLE IF NOT EXISTS local_storage (" +
+    "  origin TEXT NOT NULL," +
+    "  k TEXT NOT NULL," +
+    "  v TEXT NOT NULL," +
+    "  PRIMARY KEY (origin, k)" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS http_cache (" +
+    "  partition_key TEXT NOT NULL," +
+    "  url TEXT NOT NULL," +
+    "  status INTEGER NOT NULL," +
+    "  content_type TEXT NOT NULL," +
+    "  etag TEXT NOT NULL," +
+    "  headers_json TEXT NOT NULL," +
+    "  body BLOB NOT NULL," +
+    "  expires_sec INTEGER NOT NULL," +
+    "  PRIMARY KEY (partition_key, url)" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS bytecode_cas (" +
+    "  sha256 TEXT PRIMARY KEY," +
+    "  bytecode BLOB NOT NULL," +
+    "  size_bytes INTEGER NOT NULL," +
+    "  created_sec INTEGER NOT NULL" +
+    ");"
+
+pub fn openStore(dbPath: &str): Result[Store, str] {
+    let db = match sqlite.open(dbPath) {
+        Ok(d) { d }
+        Err(e) { return Err("storage: open sqlite failed: " + e.toStr()) }
+    }
+    if dbPath != ":memory:" && len(dbPath) > 0 {
+        match db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;") {
+            Ok(_) {}
+            Err(e) { return Err("storage: pragma failed: " + e.toStr()) }
+        }
+    }
+    match db.exec(&SCHEMA_SQL) {
+        Ok(_) {}
+        Err(e) { return Err("storage: schema failed: " + e.toStr()) }
+    }
+    var casMap: SecureMap[str, []byte] = newSecureMap()
+    var totalBytes = 0
+    let emptyArgs: []sqlite.Value = []
+    match db.queryAll("SELECT sha256, bytecode FROM bytecode_cas", &emptyArgs) {
+        Ok(rows) {
+            let cnt = rows.rowCount()
+            var i = 0
+            while i < cnt {
+                let kRes = rows.text(i, 0)
+                let bRes = rows.bytes(i, 1)
+                match kRes {
+                    Ok(k) {
+                        match bRes {
+                            Ok(raw) {
+                                let bs = copyBytes(raw.bytes())
+                                totalBytes += len(bs)
+                                casMap.put(k, bs)
+                            }
+                            Err(_) {}
+                        }
+                    }
+                    Err(_) {}
+                }
+                i += 1
+            }
+        }
+        Err(_) {}
+    }
+    return Ok(Store{
+        db: db,
+        casIndex: casMap,
+        casHits: 0,
+        casMisses: 0,
+        casTotalBytes: totalBytes,
+    })
+}
+
+// ------------------------------------------------------------ Cookie parsing & matching
+
+fn trimWs(s: &str): str {
+    return strings.trimLeft(&strings.trimRight(s))
+}
+
+fn extractHost(originOrUrl: &str): str {
+    let s = trimWs(originOrUrl)
+    let n = len(s)
+    if n == 0 { return "" }
+    var start = 0
+    var i = 0
+    while i + 2 < n {
+        if s[i] == byte(58) && s[i + 1] == byte(47) && s[i + 2] == byte(47) {
+            start = i + 3
+            break
+        }
+        if s[i] == byte(47) { break }
+        i += 1
+    }
+    var end = n
+    var j = start
+    while j < n {
+        let c = s[j]
+        if c == byte(47) || c == byte(63) || c == byte(35) {
+            end = j
+            break
+        }
+        j += 1
+    }
+    var hStart = start
+    var hEnd = end
+    if hStart < hEnd && s[hStart] == byte(91) {
+        var k = hStart + 1
+        while k < hEnd && s[k] != byte(93) { k += 1 }
+        if k < hEnd { hEnd = k + 1 }
+    } else {
+        var k = hStart
+        while k < hEnd {
+            if s[k] == byte(58) {
+                hEnd = k
+                break
+            }
+            k += 1
+        }
+    }
+    return strings.toLowerAscii(s[hStart..hEnd])
+}
+
+fn domainMatchesHost(host: &str, cookieDomain: &str): bool {
+    let h = strings.toLowerAscii(host)
+    let d = strings.toLowerAscii(cookieDomain)
+    if len(d) == 0 || len(h) == 0 { return false }
+    if h == d { return true }
+    let hLen = len(h)
+    let dLen = len(d)
+    if hLen > dLen && h[hLen - dLen - 1] == byte(46) && h[hLen - dLen..hLen] == d {
+        return true
+    }
+    return false
+}
+
+fn pathMatches(reqPath: &str, cookiePath: &str): bool {
+    let rp = if len(reqPath) == 0 { "/" } else { reqPath.clone() }
+    let cp = if len(cookiePath) == 0 { "/" } else { cookiePath.clone() }
+    if rp == cp { return true }
+    let rLen = len(rp)
+    let cLen = len(cp)
+    if rLen < cLen { return false }
+    if rp[0..cLen] != cp { return false }
+    if cp[cLen - 1] == byte(47) { return true }
+    return rp[cLen] == byte(47)
+}
+
+fn parseMonth(mon: &str): int {
+    let m = strings.toLowerAscii(mon)
+    if len(m) < 3 { return 0 }
+    let p = m[0..3]
+    if p == "jan" { return 1 }
+    if p == "feb" { return 2 }
+    if p == "mar" { return 3 }
+    if p == "apr" { return 4 }
+    if p == "may" { return 5 }
+    if p == "jun" { return 6 }
+    if p == "jul" { return 7 }
+    if p == "aug" { return 8 }
+    if p == "sep" { return 9 }
+    if p == "oct" { return 10 }
+    if p == "nov" { return 11 }
+    if p == "dec" { return 12 }
+    return 0
+}
+
+fn parseHms(hms: &str): Option[int] {
+    let parts = strings.split(hms, ":")
+    if len(parts) != 3 { return None }
+    let hRes = strings.parseInt(parts[0])
+    let mRes = strings.parseInt(parts[1])
+    let sRes = strings.parseInt(parts[2])
+    let hh = match hRes { Ok(v) { v } Err(_) { return None } }
+    let mm = match mRes { Ok(v) { v } Err(_) { return None } }
+    let ss = match sRes { Ok(v) { v } Err(_) { return None } }
+    if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 { return None }
+    return Some(hh * 3600 + mm * 60 + ss)
+}
+
+// Parses HTTP-date (RFC 1123 / RFC 850 / asctime) into Unix seconds UTC.
+fn parseHttpDate(raw: &str): Option[int] {
+    let s = trimWs(raw)
+    if len(s) == 0 { return None }
+    let cleaned = strings.replaceAll(&strings.replaceAll(&s, ",", " "), "-", " ")
+    let toks = strings.fields(&cleaned)
+    let nt = len(toks)
+    if nt < 4 { return None }
+
+    var day = 0
+    var month = 0
+    var year = 0
+    var timeSec = -1
+
+    // Scan tokens for month name, HH:MM:SS, day, and year
+    var i = 0
+    while i < nt {
+        let tok = toks[i]
+        if strings.indexOfByte(tok, byte(58), 0) >= 0 {
+            match parseHms(tok) {
+                Some(ts) { timeSec = ts }
+                None {}
+            }
+        } else {
+            let m = parseMonth(tok)
+            if m > 0 && month == 0 {
+                month = m
+            } else {
+                match strings.parseInt(tok) {
+                    Ok(num) {
+                        if day == 0 && num >= 1 && num <= 31 && len(tok) <= 2 {
+                            day = num
+                        } else if year == 0 && num >= 0 {
+                            year = num
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        i += 1
+    }
+    if year >= 0 && year < 70 { year += 2000 }
+    if year >= 70 && year < 100 { year += 1900 }
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || timeSec < 0 {
+        return None
+    }
+    let dt = time.Date{year: year, month: month, day: day}
+    if !dt.valid() { return None }
+    let days = time.daysOfDate(dt)
+    return Some(days * 86400 + timeSec)
+}
+
+fn hasInvalidCookieNameChar(name: &str): bool {
+    if len(name) == 0 { return true }
+    var i = 0
+    while i < len(name) {
+        let c = int(name[i])
+        if c <= 32 || c >= 127 || c == 59 || c == 61 { return true }
+        i += 1
+    }
+    return false
+}
+
+pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &str, nowSec: int): Result[bool, str] {
+    let originHost = extractHost(origin)
+    if len(originHost) == 0 {
+        return Err("storage: invalid origin for setCookie")
+    }
+    let parts = strings.split(setCookieHeader, ";")
+    if len(parts) == 0 {
+        return Err("storage: empty Set-Cookie header")
+    }
+    let firstPart = trimWs(parts[0])
+    let eqIdx = strings.indexOfByte(&firstPart, byte(61), 0)
+    if eqIdx <= 0 {
+        return Err("storage: malformed Set-Cookie name=value")
+    }
+    let name = trimWs(firstPart[0..eqIdx])
+    let val = trimWs(firstPart[eqIdx + 1..len(firstPart)])
+    if hasInvalidCookieNameChar(&name) {
+        return Err("storage: invalid cookie name")
+    }
+
+    var domain = originHost.clone()
+    var path = "/"
+    var expiresSec = -1
+    var hasMaxAge = false
+    var hasExpiry = false
+    var secure = false
+    var httpOnly = false
+    var sameSite = "Lax"
+
+    var i = 1
+    while i < len(parts) {
+        let attr = trimWs(parts[i])
+        if len(attr) > 0 {
+            let aEq = strings.indexOfByte(&attr, byte(61), 0)
+            if aEq < 0 {
+                let low = strings.toLowerAscii(&attr)
+                if low == "secure" {
+                    secure = true
+                } else if low == "httponly" {
+                    httpOnly = true
+                }
+            } else {
+                let k = strings.toLowerAscii(&trimWs(attr[0..aEq]))
+                let v = trimWs(attr[aEq + 1..len(attr)])
+                if k == "path" {
+                    if len(v) > 0 && v[0] == byte(47) {
+                        path = v
+                    }
+                } else if k == "domain" {
+                    var domNorm = strings.toLowerAscii(&v)
+                    while len(domNorm) > 0 && domNorm[0] == byte(46) {
+                        domNorm = domNorm[1..len(domNorm)].clone()
+                    }
+                    if len(domNorm) > 0 {
+                        if !domainMatchesHost(&originHost, &domNorm) {
+                            return Err("storage: cookie Domain does not match origin host")
+                        }
+                        domain = domNorm
+                    }
+                } else if k == "max-age" {
+                    match strings.parseInt(&v) {
+                        Ok(ma) {
+                            hasMaxAge = true
+                            hasExpiry = true
+                            expiresSec = nowSec + ma
+                        }
+                        Err(_) {}
+                    }
+                } else if k == "expires" {
+                    if !hasMaxAge {
+                        match parseHttpDate(&v) {
+                            Some(ts) {
+                                hasExpiry = true
+                                expiresSec = ts
+                            }
+                            None {}
+                        }
+                    }
+                } else if k == "samesite" {
+                    let sv = strings.toLowerAscii(&v)
+                    if sv == "strict" {
+                        sameSite = "Strict"
+                    } else if sv == "none" {
+                        sameSite = "None"
+                    } else {
+                        sameSite = "Lax"
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Expired cookie -> delete if present
+    if hasExpiry && expiresSec <= nowSec {
+        let delArgs = [
+            sqlite.Value.Text(topSite.clone()),
+            sqlite.Value.Text(origin.clone()),
+            sqlite.Value.Text(name),
+            sqlite.Value.Text(domain),
+            sqlite.Value.Text(path),
+        ]
+        match s.db.run("DELETE FROM cookies WHERE top_site = ? AND origin = ? AND name = ? AND domain = ? AND path = ?", &delArgs) {
+            Ok(_) { return Ok(true) }
+            Err(e) { return Err("storage: delete cookie failed: " + e.toStr()) }
+        }
+    }
+
+    let insArgs = [
+        sqlite.Value.Text(topSite.clone()),
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(name),
+        sqlite.Value.Text(val),
+        sqlite.Value.Text(domain),
+        sqlite.Value.Text(path),
+        sqlite.Value.Int(expiresSec),
+        sqlite.Value.Int(if secure { 1 } else { 0 }),
+        sqlite.Value.Int(if httpOnly { 1 } else { 0 }),
+        sqlite.Value.Text(sameSite),
+    ]
+    let sql = "INSERT OR REPLACE INTO cookies (top_site, origin, name, value, domain, path, expires_sec, secure, http_only, same_site) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    match s.db.run(sql, &insArgs) {
+        Ok(_) { return Ok(true) }
+        Err(e) { return Err("storage: insert cookie failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) cookieHeader(topSite: &str, origin: &str, path: &str, isHttps: bool, includeHttpOnly: bool, nowSec: int): str {
+    let originHost = extractHost(origin)
+    if len(originHost) == 0 { return "" }
+    let args = [
+        sqlite.Value.Text(topSite.clone()),
+        sqlite.Value.Text(origin.clone()),
+    ]
+    let sql = "SELECT name, value, domain, path, expires_sec, secure, http_only, same_site FROM cookies WHERE top_site = ? AND origin = ? ORDER BY length(path) DESC, name ASC"
+    let rows = match s.db.queryAll(sql, &args) {
+        Ok(r) { r }
+        Err(_) { return "" }
+    }
+    var out = ""
+    let cnt = rows.rowCount()
+    var i = 0
+    while i < cnt {
+        let cName = match rows.text(i, 0) { Ok(v) { v } Err(_) { "" } }
+        let cVal = match rows.text(i, 1) { Ok(v) { v } Err(_) { "" } }
+        let cDom = match rows.text(i, 2) { Ok(v) { v } Err(_) { "" } }
+        let cPath = match rows.text(i, 3) { Ok(v) { v } Err(_) { "/" } }
+        let cExp = match rows.int(i, 4) { Ok(v) { v } Err(_) { -1 } }
+        let cSec = match rows.int(i, 5) { Ok(v) { v != 0 } Err(_) { false } }
+        let cHttpOnly = match rows.int(i, 6) { Ok(v) { v != 0 } Err(_) { false } }
+
+        var ok = true
+        if cExp >= 0 && cExp <= nowSec { ok = false }
+        if ok && cSec && !isHttps { ok = false }
+        if ok && cHttpOnly && !includeHttpOnly { ok = false }
+        if ok && !domainMatchesHost(&originHost, &cDom) { ok = false }
+        if ok && !pathMatches(path, &cPath) { ok = false }
+
+        if ok {
+            if len(out) > 0 { out += "; " }
+            out += cName
+            out += "="
+            out += cVal
+        }
+        i += 1
+    }
+    return out
+}
+
+// ------------------------------------------------------------ Origin-partitioned localStorage
+
+pub fn (s: &Store) lsGet(origin: &str, key: &str): Option[str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(key.clone()),
+    ]
+    match s.db.queryAll("SELECT v FROM local_storage WHERE origin = ? AND k = ?", &args) {
+        Ok(rows) {
+            if rows.rowCount() == 0 { return None }
+            match rows.text(0, 0) {
+                Ok(v) { return Some(v) }
+                Err(_) { return None }
+            }
+        }
+        Err(_) { return None }
+    }
+}
+
+pub fn (s: mut &Store) lsSet(origin: &str, key: &str, val: &str): Result[bool, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(key.clone()),
+        sqlite.Value.Text(val.clone()),
+    ]
+    match s.db.run("INSERT OR REPLACE INTO local_storage (origin, k, v) VALUES (?, ?, ?)", &args) {
+        Ok(_) { return Ok(true) }
+        Err(e) { return Err("storage: lsSet failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) lsRemove(origin: &str, key: &str): Result[bool, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(key.clone()),
+    ]
+    match s.db.run("DELETE FROM local_storage WHERE origin = ? AND k = ?", &args) {
+        Ok(n) { return Ok(n > 0) }
+        Err(e) { return Err("storage: lsRemove failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) lsClear(origin: &str): Result[bool, str] {
+    let args = [sqlite.Value.Text(origin.clone())]
+    match s.db.run("DELETE FROM local_storage WHERE origin = ?", &args) {
+        Ok(_) { return Ok(true) }
+        Err(e) { return Err("storage: lsClear failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) lsKeys(origin: &str): []str {
+    var out: []str = []
+    let args = [sqlite.Value.Text(origin.clone())]
+    match s.db.queryAll("SELECT k FROM local_storage WHERE origin = ? ORDER BY k ASC", &args) {
+        Ok(rows) {
+            let cnt = rows.rowCount()
+            var i = 0
+            while i < cnt {
+                match rows.text(i, 0) {
+                    Ok(k) { append(mut &out, k) }
+                    Err(_) {}
+                }
+                i += 1
+            }
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+// ------------------------------------------------------------ Partitioned HTTP Cache
+
+pub fn (s: mut &Store) cachePut(
+    partitionKey: &str,
+    urlStr: &str,
+    status: int,
+    contentType: &str,
+    etag: &str,
+    headersJson: &str,
+    body: &[byte],
+    expiresSec: int
+): Result[bool, str] {
+    let bodyBlob = strFromBytes(body)
+    let args = [
+        sqlite.Value.Text(partitionKey.clone()),
+        sqlite.Value.Text(urlStr.clone()),
+        sqlite.Value.Int(status),
+        sqlite.Value.Text(contentType.clone()),
+        sqlite.Value.Text(etag.clone()),
+        sqlite.Value.Text(headersJson.clone()),
+        sqlite.Value.Bytes(bodyBlob),
+        sqlite.Value.Int(expiresSec),
+    ]
+    let sql = "INSERT OR REPLACE INTO http_cache (partition_key, url, status, content_type, etag, headers_json, body, expires_sec) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    match s.db.run(sql, &args) {
+        Ok(_) { return Ok(true) }
+        Err(e) { return Err("storage: cachePut failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) cacheGet(partitionKey: &str, urlStr: &str, nowSec: int): Option[CachedEntry] {
+    let args = [
+        sqlite.Value.Text(partitionKey.clone()),
+        sqlite.Value.Text(urlStr.clone()),
+    ]
+    let sql = "SELECT status, content_type, etag, headers_json, body, expires_sec FROM http_cache WHERE partition_key = ? AND url = ?"
+    let rows = match s.db.queryAll(sql, &args) {
+        Ok(r) { r }
+        Err(_) { return None }
+    }
+    if rows.rowCount() == 0 { return None }
+    let exp = match rows.int(0, 5) { Ok(v) { v } Err(_) { return None } }
+    if exp > 0 && exp <= nowSec {
+        return None
+    }
+    let st = match rows.int(0, 0) { Ok(v) { v } Err(_) { return None } }
+    let ct = match rows.text(0, 1) { Ok(v) { v } Err(_) { "" } }
+    let et = match rows.text(0, 2) { Ok(v) { v } Err(_) { "" } }
+    let hj = match rows.text(0, 3) { Ok(v) { v } Err(_) { "{}" } }
+    let rawBody = match rows.bytes(0, 4) { Ok(v) { v } Err(_) { "" } }
+    return Some(CachedEntry{
+        status: st,
+        contentType: ct,
+        etag: et,
+        headersJson: hj,
+        body: copyBytes(rawBody.bytes()),
+        expiresSec: exp,
+    })
+}
+
+// ------------------------------------------------------------ SHA-256 Content-Addressed Bytecode Cache (CAS)
+
+pub fn (s: mut &Store) casLookup(sourceSha256: &str): Option[[]byte] {
+    let key = strings.toLowerAscii(sourceSha256)
+    var foundMem = false
+    var memCopy: []byte = []
+    match s.casIndex.find(&key) {
+        Some(bufRef) {
+            foundMem = true
+            memCopy = copyBytes(bufRef)
+        }
+        None {}
+    }
+    if foundMem {
+        s.casHits += 1
+        return Some(memCopy)
+    }
+    let args = [sqlite.Value.Text(key.clone())]
+    match s.db.queryAll("SELECT bytecode FROM bytecode_cas WHERE sha256 = ?", &args) {
+        Ok(rows) {
+            if rows.rowCount() > 0 {
+                match rows.bytes(0, 0) {
+                    Ok(raw) {
+                        let bs = copyBytes(raw.bytes())
+                        let ret = copyBytes(&bs)
+                        s.casTotalBytes += len(bs)
+                        s.casIndex.put(key, bs)
+                        s.casHits += 1
+                        return Some(ret)
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+    s.casMisses += 1
+    return None
+}
+
+pub fn (s: mut &Store) casStore(sourceSha256: &str, bytecode: &[byte]): Result[bool, str] {
+    let key = strings.toLowerAscii(sourceSha256)
+    let blob = strFromBytes(bytecode)
+    let sz = len(bytecode)
+    let now = time.unixSeconds()
+    let args = [
+        sqlite.Value.Text(key.clone()),
+        sqlite.Value.Bytes(blob),
+        sqlite.Value.Int(sz),
+        sqlite.Value.Int(now),
+    ]
+    match s.db.run("INSERT OR REPLACE INTO bytecode_cas (sha256, bytecode, size_bytes, created_sec) VALUES (?, ?, ?, ?)", &args) {
+        Ok(_) {}
+        Err(e) { return Err("storage: casStore failed: " + e.toStr()) }
+    }
+    var prevSz = 0
+    match s.casIndex.find(&key) {
+        Some(prev) { prevSz = len(prev) }
+        None {}
+    }
+    s.casTotalBytes -= prevSz
+    s.casIndex.put(key, copyBytes(bytecode))
+    s.casTotalBytes += sz
+    return Ok(true)
+}
+
+pub fn (s: &Store) casStats(): CasStats {
+    return CasStats{
+        hits: s.casHits,
+        misses: s.casMisses,
+        entries: s.casIndex.size(),
+        totalBytes: s.casTotalBytes,
+    }
+}

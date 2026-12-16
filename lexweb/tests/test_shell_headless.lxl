@@ -1,0 +1,371 @@
+// test_shell_headless: End-to-end headless LexUI host verification for LexWeb
+// Phase 1 Browser Chrome UI & Tab/Portal Manager (`lexweb/shell/shell_ui.lxl`).
+//
+// Verifies:
+//   1. Corpus WARC rendering (`wikipedia.warc`) + S-line UP_INSPECT_DUMP (omnibox, tab title, Shield badge, content)
+//   2. Multi-tab workflow (`+` new tab, omnibox input `warc://hacker-news`, tab switching)
+//   3. 30s unfocused background tab lifecycle trim (`trimmedForBg`, `nextWakeupMs == -1` quiescent 0 wakeups/sec, refocus relayout)
+//   4. DevTools Inspector drawer toggle (button + F12 shortcut) & S-line dump metrics
+//   5. Bookmarks, theme toggle, download shelf status bar, and OP_MOUNT_PORTAL (`lexui://`)
+//   6. Tab crash simulation -> native Crash Card -> click Reload Tab -> clean recovery
+//   7. UP_NAVIGATE `/lexweb/nav/<href>` relative URL resolution + Back/Forward history + Ctrl+W tab close
+
+import "os"
+import "strings"
+import "../shell/shell_ui"
+import "../../lexui/host/arena" as lex_arena
+import "../../lexui/host/grid_vt"
+import "../../lexui/host/layout_clay"
+import "../../lexui/host/plat_types"
+import "../../lexui/host/platform_headless"
+import "../../lexui/host/protocol_host"
+import "../../lexui/host/protocol_wire"
+import "../../lexui/host/vk_quads"
+import "../../lexui/client/lexui"
+
+fn fail(msg: &str): never {
+    eprintln("FAIL(test_shell_headless): " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    if !cond { fail(msg) }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    if got != want {
+        fail(msg + " (got " + intToStr(got) + ", want " + intToStr(want) + ")")
+    }
+}
+
+fn assertEqStr(got: &str, want: &str, msg: &str) {
+    if got != want {
+        fail(msg + " (got \"" + got.clone() + "\", want \"" + want.clone() + "\")")
+    }
+}
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+type HeadlessRig = record {
+    host: platform_headless.PlatHost
+    metrics: plat_types.SurfaceMetrics
+    ar: lex_arena.NodeArena
+    fb: vk_quads.VkFrameBuilder
+    grids: []grid_vt.GridState
+    ptyG: FastMap[int, int]
+    ptyW: FastMap[int, u32]
+    proto: protocol_host.ProtoHostState
+    pal: []int
+    appCid: plat_types.ClientId
+    ctrlCid: plat_types.ClientId
+    syncSeq: u32
+}
+
+fn newHeadlessRig(): HeadlessRig {
+    let cfg = plat_types.WindowConfig{
+        title: "LexWeb-Shell-Headless", widthPt: 1280, heightPt: 800,
+        appId: "lexweb-shell-test", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail(&("plat_init: " + e)) }
+    }
+    let initMetrics = initRes.metrics
+    let pal: []int = [0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE]
+    var rig = HeadlessRig{
+        host: initRes.host,
+        metrics: initMetrics,
+        ar: lex_arena.newArena(),
+        fb: vk_quads.newFrameBuilder(),
+        grids: [],
+        ptyG: newFastMap[int, int](),
+        ptyW: newFastMap[int, u32](),
+        proto: protocol_host.newProtoHostState(),
+        pal: pal,
+        appCid: plat_types.NULL_ID,
+        ctrlCid: plat_types.NULL_ID,
+        syncSeq: u32(1)
+    }
+    rig.appCid = platform_headless.headless_add_client(mut &rig.host, false)
+    rig.ctrlCid = platform_headless.headless_add_client(mut &rig.host, true)
+    pumpHost(mut &rig)
+    return rig
+}
+
+fn pumpHost(rig: mut &HeadlessRig) {
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nev = platform_headless.plat_poll(mut &rig.host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..nev {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(mut &rig.proto, mut &rig.host, ev.id, ev.a != 0, rig.metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(mut &rig.proto, mut &rig.host, ev.id, mut &rig.ar, mut &rig.fb,
+                    mut &rig.grids, mut &rig.ptyG, mut &rig.ptyW, u32(0), mut &rig.metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, &rig.pal)
+            }
+            else {}
+        }
+    }
+    let tm = layout_clay.TextMetrics{charW: 8.0f, lineH: 16.0f}
+    if rig.proto.appRootId != u32(0) {
+        let _ls = layout_clay.runLayoutForRoot(mut &rig.ar, rig.ar.lookup(rig.proto.appRootId),
+                                               float(rig.metrics.widthPt), float(rig.metrics.heightPt), tm)
+    }
+}
+
+fn syncRoundTrip(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, nowMs: int) {
+    // 1. Pull any upstream events from host -> client
+    let up = platform_headless.headless_client_take_tx(mut &rig.host, rig.appCid)
+    if len(up) > 0 {
+        ui.feedUpstreamBytes(&up)
+        shell_ui.handleEvents(mut &ui, mut &app, nowMs)
+    }
+    // 2. Render frame -> commit -> feed host
+    shell_ui.renderFrame(mut &ui, mut &app, nowMs)
+    let _ok = ui.commitFrame()
+    ui.clearFrameEvents()
+    let down = ui.takeDownstreamBytes()
+    if len(down) > 0 {
+        platform_headless.headless_client_feed_rx(mut &rig.host, rig.appCid, &down)
+        pumpHost(mut &rig)
+    }
+}
+
+fn inspectDump(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, nowMs: int): str {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInspectReq(seq, 0, u32(0), 0, 0)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+
+    // Answer host Ping barrier if pending
+    let up = platform_headless.headless_client_take_tx(mut &rig.host, rig.appCid)
+    if len(up) > 0 {
+        ui.feedUpstreamBytes(&up)
+        shell_ui.renderFrame(mut &ui, mut &app, nowMs)
+        let _ok = ui.commitFrame()
+        ui.clearFrameEvents()
+        let dn = ui.takeDownstreamBytes()
+        if len(dn) > 0 {
+            platform_headless.headless_client_feed_rx(mut &rig.host, rig.appCid, &dn)
+            pumpHost(mut &rig)
+        }
+    }
+
+    let raw = platform_headless.headless_client_take_tx(mut &rig.host, rig.ctrlCid)
+    var pos = 0
+    var dump = ""
+    while pos + protocol_wire.FRAME_HEADER_BYTES <= len(raw) {
+        let h = protocol_wire.peekFrameHeader(&raw, pos).unwrap()
+        let end = pos + protocol_wire.FRAME_HEADER_BYTES + int(h.payloadBytes)
+        var rd = protocol_wire.newWireReader(&raw, pos + protocol_wire.FRAME_HEADER_BYTES, end)
+        for _oi in 0..int(h.opCount) {
+            if rd.avail() <= 0 || rd.err { break }
+            let op = rd.u8()
+            if op == protocol_wire.UP_INSPECT_DUMP {
+                let _sq = rd.u32()
+                let _st = rd.u8()
+                dump = rd.str32()
+            }
+        }
+        pos = end
+    }
+    return dump
+}
+
+fn injectClick(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, widgetId: u32, nowMs: int) {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInjectAction(seq, widgetId, protocol_wire.ACTION_CLICK, 0)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+}
+
+fn injectInputCommit(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, inputId: u32, text: &str, nowMs: int) {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInjectInput(seq, inputId, 1, 1, text)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+}
+
+fn injectKey(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, keycode: u32, mods: int, nowMs: int) {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInjectKey(seq, 0, keycode, 1, mods)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+}
+
+fn main() {
+    var rig = newHeadlessRig()
+    var ui = lexui.newHeadless()
+    lexui.setInstanceSalt(4242)
+    shell_ui.initStyles(mut &ui)
+
+    var app = match shell_ui.newShellApp(false, &"lexweb/corpus/warc") {
+        Ok(a) { a }
+        Err(e) { fail(&("newShellApp: " + e)) }
+    }
+
+    var nowMs = 100000
+
+    // ── 1. Load real corpus WARC site (wikipedia.warc) and inspect S-line dump ──
+    shell_ui.loadWarcInTab(mut &app, mut &ui, 0, &"lexweb/corpus/warc/wikipedia.warc")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+
+    assertEqStr(&app.tabs[0].url, &"https://en.wikipedia.org/wiki/Web_browser", "Tab 1 URL is Wikipedia")
+    assertTrue(app.totalBlockedTrackers >= 3, "EasyList Shield blocked >= 3 trackers on wikipedia.warc")
+    assertEqInt(shell_ui.nextWakeupMs(&app, nowMs), -1, "Single active tab has 0 quiescent wakeups (timeout -1)")
+
+    let dump1 = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(len(dump1) > 200, "S-line dump non-empty for wikipedia.warc")
+    assertTrue(strings.contains(&dump1, &"Input"), "S-line dump contains Omnibox Input")
+    assertTrue(strings.contains(&dump1, &"en.wikipedia.org/wiki/Web_browser"), "S-line dump contains Wikipedia URL in omnibox")
+    assertTrue(strings.contains(&dump1, &"Wikipedia"), "S-line dump contains Wikipedia tab title & page content")
+    assertTrue(strings.contains(&dump1, &"Shield: ") && strings.contains(&dump1, &"blocked"), "S-line dump contains Shield tracker badge")
+    assertTrue(strings.contains(&dump1, &"Scroll"), "S-line dump contains viewport Scroll display list")
+    println("PASS: 1. Wikipedia WARC rendered & verified via S-line UP_INSPECT_DUMP (blocked=" + intToStr(app.totalBlockedTrackers) + ")")
+
+    // ── 2. Open 2nd Tab (`+` button), navigate via Omnibox to `warc://hacker-news` ──
+    nowMs += 500
+    injectClick(mut &rig, mut &ui, mut &app, app.newTabBtnId, nowMs)
+    assertEqInt(len(app.tabs), 2, "Clicking '+' opened 2nd tab")
+    assertEqInt(app.activeTabIdx, 1, "2nd tab is now active")
+    assertTrue(!app.tabs[0].focused, "Tab 1 is unfocused")
+    assertTrue(app.tabs[0].blurStartMs == nowMs, "Tab 1 recorded blurStartMs")
+
+    nowMs += 500
+    injectInputCommit(mut &rig, mut &ui, mut &app, app.omniboxId, &"warc://hacker-news", nowMs)
+    assertEqStr(&app.tabs[1].url, &"https://news.ycombinator.com/", "Omnibox warc://hacker-news resolved to Hacker News")
+    let dump2 = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dump2, &"Hacker News"), "S-line dump contains Hacker News tab & page content")
+    assertTrue(strings.contains(&dump2, &"news.ycombinator.com"), "S-line dump contains HN URL in omnibox")
+    println("PASS: 2. Second tab opened via '+' & navigated to hacker-news.warc via Omnibox")
+
+    // ── 3. 30s Unfocused Background Tab Lifecycle Trim & Refocus Relayout ──
+    let remBefore = shell_ui.nextWakeupMs(&app, nowMs)
+    assertTrue(remBefore > 0 && remBefore <= 30000, "nextWakeupMs schedules exact 30s trim deadline for Tab 1")
+    assertTrue(!app.tabs[0].trimmedForBg, "Tab 1 not yet trimmed before 30s")
+
+    // Advance virtual clock past 30s (30000 ms)
+    nowMs += 30500
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.tabs[0].trimmedForBg, "Tab 1 trimmedForBg == true after 30s unfocused")
+    assertEqInt(len(app.tabs[0].layoutTree.boxes), 0, "Tab 1 dropped offscreen LayoutTree buffers")
+    assertTrue(!app.tabs[1].trimmedForBg, "Active Tab 2 remained untrimmed")
+    assertEqInt(shell_ui.nextWakeupMs(&app, nowMs), -1, "After bg trim, nextWakeupMs == -1 (0 quiescent wakeups/sec!)")
+
+    // Switch back to Tab 1 via tab button click -> verifies transparent relayout!
+    nowMs += 200
+    injectClick(mut &rig, mut &ui, mut &app, app.tabBtnIds[0], nowMs)
+    assertEqInt(app.activeTabIdx, 0, "Switched back to Tab 1")
+    assertTrue(!app.tabs[0].trimmedForBg, "Tab 1 restored from background trim on refocus")
+    assertTrue(len(app.tabs[0].layoutTree.boxes) > 20, "Tab 1 transparently re-laid out on refocus")
+    println("PASS: 3. 30s background trim, 0 quiescent wakeups (-1), & transparent refocus relayout")
+
+    // ── 4. DevTools Inspector Drawer Toggle (Button + Close + F12 Shortcut) ──
+    nowMs += 200
+    assertTrue(!app.showDevTools, "DevTools initially closed")
+    injectClick(mut &rig, mut &ui, mut &app, app.devToolsBtnId, nowMs)
+    assertTrue(app.showDevTools, "Clicking Inspect opened DevTools drawer")
+    let dumpDt = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpDt, &"DevTools Inspector"), "S-line dump contains DevTools Inspector header")
+    assertTrue(strings.contains(&dumpDt, &"DOM Nodes:"), "S-line dump contains DOM Nodes metric")
+    assertTrue(strings.contains(&dumpDt, &"Unique Styles:"), "S-line dump contains Unique Styles metric")
+    assertTrue(strings.contains(&dumpDt, &"Trackers Blocked:"), "S-line dump contains Trackers Blocked metric")
+    assertTrue(strings.contains(&dumpDt, &"Console Log:"), "S-line dump contains Console Log section")
+
+    // Close via drawer close button, then re-toggle via F12 (57375)
+    injectClick(mut &rig, mut &ui, mut &app, app.devToolsCloseBtnId, nowMs)
+    assertTrue(!app.showDevTools, "DevTools closed via 'x' button")
+    injectKey(mut &rig, mut &ui, mut &app, u32(57375), 0, nowMs)
+    assertTrue(app.showDevTools, "F12 shortcut reopened DevTools")
+    injectKey(mut &rig, mut &ui, mut &app, u32(57375), 0, nowMs)
+    assertTrue(!app.showDevTools, "F12 shortcut closed DevTools")
+    println("PASS: 4. DevTools Inspector drawer verified via button, S-line dump, & F12 shortcut")
+
+    // ── 5. Bookmarks, Downloads Status Bar, Theme Toggle, & OP_MOUNT_PORTAL ──
+    let bmBefore = len(app.bookmarks)
+    injectClick(mut &rig, mut &ui, mut &app, app.bookmarkStarBtnId, nowMs)
+    assertEqInt(len(app.bookmarks), bmBefore + 1, "Star button bookmarked current page")
+
+    shell_ui.addDownload(mut &app, &"spec.pdf", &"https://example.org/spec.pdf", 65536, 65536, true)
+    let themeBefore = app.themeId
+    injectClick(mut &rig, mut &ui, mut &app, app.themeBtnId, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.themeId != themeBefore, "Theme toggle switched LexUI theme")
+    let dumpDl = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpDl, &"DL: spec.pdf"), "Status bar displays download shelf chip")
+
+    // External Portal mount test on Tab 2
+    injectClick(mut &rig, mut &ui, mut &app, app.tabBtnIds[1], nowMs)
+    injectInputCommit(mut &rig, mut &ui, mut &app, app.omniboxId, &"lexui://portal.internal/dashboard", nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.tabs[1].useExternalPortal && app.tabs[1].portalMounted, "lexui:// tab mounted external portal")
+    assertTrue(rig.ar.portalFor(app.viewportContainerId).isSome(), "Headless host registered OP_MOUNT_PORTAL on viewport container")
+    // Switch back to Tab 1 (Wikipedia)
+    injectClick(mut &rig, mut &ui, mut &app, app.tabBtnIds[0], nowMs)
+    println("PASS: 5. Bookmarks, theme toggle, download shelf, & OP_MOUNT_PORTAL verified")
+
+    // ── 6. Tab Crash Simulation -> Native Crash Card -> Reload Recovery ──
+    nowMs += 200
+    shell_ui.simulateTabCrash(mut &app, mut &ui, 0, &"SIGSEGV in renderer sandbox")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.tabs[0].crashed, "Tab 1 marked crashed")
+    assertTrue(app.crashReloadBtnId != u32(0), "Native Crash Card emitted Reload Tab button")
+    let dumpCrash = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpCrash, &"Aw, Snap! Tab Crashed"), "S-line dump contains Crash Card title")
+    assertTrue(strings.contains(&dumpCrash, &"SIGSEGV in renderer sandbox"), "S-line dump contains crash reason")
+    assertTrue(strings.contains(&dumpCrash, &"Reload Tab"), "S-line dump contains Reload Tab button")
+
+    // Click Reload Tab -> verifies recovery!
+    nowMs += 200
+    injectClick(mut &rig, mut &ui, mut &app, app.crashReloadBtnId, nowMs)
+    assertTrue(!app.tabs[0].crashed, "Clicking Reload Tab revived crashed tab")
+    assertTrue(app.tabs[0].dom.nodeCount() > 50, "Revived tab reloaded Wikipedia DOM")
+    let dumpRevived = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(!strings.contains(&dumpRevived, &"Aw, Snap!"), "Crash Card unmounted after reload")
+    assertTrue(strings.contains(&dumpRevived, &"Wikipedia"), "Wikipedia content restored after reload")
+    println("PASS: 6. Native Crash Card & Reload Tab recovery verified")
+
+    // ── 7. UP_NAVIGATE `/lexweb/nav/<href>` Link Click + Back/Forward + Ctrl+W ──
+    nowMs += 200
+    protocol_host.sendNavigateUpOp(mut &rig.proto, mut &rig.host, 0, &"/lexweb/nav/HTML_specification")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqStr(&app.tabs[0].url, &"https://en.wikipedia.org/wiki/HTML_specification",
+                "UP_NAVIGATE resolved relative link against active tab URL")
+    assertEqStr(&app.omniboxText, &"https://en.wikipedia.org/wiki/HTML_specification",
+                "Omnibox updated after UP_NAVIGATE")
+
+    // Back button returns to Web_browser; Forward button returns to HTML_specification
+    injectClick(mut &rig, mut &ui, mut &app, app.backBtnId, nowMs)
+    assertEqStr(&app.tabs[0].url, &"https://en.wikipedia.org/wiki/Web_browser", "Back button navigated to previous history entry")
+    injectClick(mut &rig, mut &ui, mut &app, app.fwdBtnId, nowMs)
+    assertEqStr(&app.tabs[0].url, &"https://en.wikipedia.org/wiki/HTML_specification", "Forward button navigated forward in history")
+
+    // Ctrl+W (mods 0x40 in SDL host input -> KMOD_CTRL) closes current tab
+    assertEqInt(len(app.tabs), 2, "2 tabs open before Ctrl+W")
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('w')), 0x40, nowMs)
+    assertEqInt(len(app.tabs), 1, "Ctrl+W closed active tab cleanly")
+    println("PASS: 7. UP_NAVIGATE relative link navigation, Back/Forward history, & Ctrl+W verified")
+
+    platform_headless.plat_shutdown(mut &rig.host)
+    println("ALL test_shell_headless TESTS PASSED!")
+}

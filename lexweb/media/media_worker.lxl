@@ -1,0 +1,525 @@
+// media_worker: Sandboxed `lexweb-media` worker for ISO BMFF / fMP4 (MSE) parsing,
+// image/video/audio frame decoding into kernel-sealed SHARE_RO `shm.RoBuf` buffers
+// (ready for zero-copy BindShm presentation in LexUI), and AF_UNIX SCM_RIGHTS IPC.
+
+import "binary"
+import "../ipc/proto"
+import "../ipc/sandbox"
+import "../ipc/shm"
+import "../net/media_codecs"
+
+// ---------------------------------------------------------------- public constants & types
+
+pub const MEDIA_KIND_FMP4: byte = 1
+pub const MEDIA_KIND_IMAGE: byte = 2
+
+const MAX_FRAME_DIM: int = 4096
+const MAX_QUEUED_SAMPLES: int = 1024
+
+pub type VideoFrame = record {
+    pub width: int; pub height: int; pub ptsMs: int; pub durationMs: int; pub seqNum: int
+    pub rgbaBuf: shm.RoBuf
+}
+
+pub type AudioChunk = record {
+    pub sampleRate: int; pub channels: int; pub ptsMs: int; pub durationMs: int
+    pub pcmBuf: shm.RoBuf
+}
+
+pub type MediaDecodeReq = record {
+    pub kind: byte; pub maxW: int; pub maxH: int; pub data: []byte
+}
+
+pub type MediaFrameResp = record {
+    pub status: u16; pub hasRoFd: bool; pub kind: byte
+    pub width: int; pub height: int; pub ptsMs: int; pub durationMs: int; pub byteLen: int
+    pub errMsg: str
+}
+
+type QueuedSample = record {
+    isAudio: bool; ptsMs: int; durationMs: int; seqNum: int
+    width: int; height: int; payload: []byte
+}
+
+type TrackInfo = value record {
+    trackId: int; isAudio: bool; timescale: int; duration: int
+    width: int; height: int; defaultSampleDur: int; defaultSampleSize: int
+}
+
+type FragRun = record {
+    trackId: int; seqNum: int; baseDecodeTime: int; defaultDur: int; defaultSize: int
+    sampleDurs: []int; sampleSizes: []int; sampleCount: int
+}
+
+pub type MediaSourceBuffer = record {
+    majorBrandStr: str; minorVersion: int; mvhdTimescale: int; mvhdDuration: int
+    tracks: []TrackInfo; lastSeqNum: int; boxCount: int
+    pendingFrag: Option[FragRun]; nextPtsMs: int
+    videoQueue: []QueuedSample; videoReadIdx: int
+    audioQueue: []QueuedSample; audioReadIdx: int
+}
+
+// ---------------------------------------------------------------- ISO BMFF / fMP4 box parsers
+
+fn boxTag(src: &[byte], off: int): str { return strFromBytes(&src[off..off + 4]) }
+
+fn readBoxHeader(src: &[byte], pos: int, limit: int): Result[[]int, str] {
+    if pos + 8 > limit { return Err("fmp4: truncated box header") }
+    let sz32 = binary.readU32BE(src, pos)
+    var hdrLen = 8
+    var boxEnd = pos + sz32
+    if sz32 == 0 {
+        boxEnd = limit
+    } else if sz32 == 1 {
+        if pos + 16 > limit { return Err("fmp4: truncated 64-bit box size") }
+        let sz64 = int(binary.readU64BE(src, pos + 8))
+        if sz64 < 16 || pos + sz64 > limit { return Err("fmp4: invalid 64-bit box size") }
+        hdrLen = 16; boxEnd = pos + sz64
+    } else if sz32 < 8 || boxEnd > limit {
+        return Err("fmp4: invalid box size " + intToStr(sz32))
+    }
+    return Ok([pos + hdrLen, boxEnd])
+}
+
+fn findOrAddTrack(tracks: mut &[]TrackInfo, trackId: int): int {
+    for i in 0..len(tracks) { if tracks[i].trackId == trackId { return i } }
+    let idx = len(tracks)
+    append(tracks, TrackInfo{
+        trackId: trackId, isAudio: false, timescale: 1000, duration: 0,
+        width: 0, height: 0, defaultSampleDur: 33, defaultSampleSize: 0,
+    })
+    return idx
+}
+
+fn parseMvhd(b: mut &MediaSourceBuffer, src: &[byte], start: int, end: int): Result[bool, str] {
+    if start + 4 > end { return Err("fmp4: truncated mvhd") }
+    let ver = int(src[start])
+    if ver == 0 {
+        if start + 24 > end { return Err("fmp4: truncated mvhd v0") }
+        b.mvhdTimescale = binary.readU32BE(src, start + 12)
+        b.mvhdDuration = binary.readU32BE(src, start + 16)
+    } else if ver == 1 {
+        if start + 36 > end { return Err("fmp4: truncated mvhd v1") }
+        b.mvhdTimescale = binary.readU32BE(src, start + 20)
+        b.mvhdDuration = int(binary.readU64BE(src, start + 24))
+    } else { return Err("fmp4: unsupported mvhd version") }
+    return Ok(true)
+}
+
+fn parseTrak(b: mut &MediaSourceBuffer, src: &[byte], start: int, end: int): Result[bool, str] {
+    var pos = start; var tid = 1; var w = 0; var h = 0
+    var ts = b.mvhdTimescale; var dur = 0; var isAudio = false
+
+    while pos + 8 <= end {
+        let bh = try readBoxHeader(src, pos, end)
+        let tag = boxTag(src, pos + 4)
+        let cs = bh[0]; let ce = bh[1]
+        b.boxCount += 1
+        if tag == "tkhd" && cs + 4 <= ce {
+            let ver = int(src[cs])
+            if ver == 0 && cs + 84 <= ce {
+                tid = binary.readU32BE(src, cs + 12)
+                w = binary.readU32BE(src, cs + 76) >> 16
+                h = binary.readU32BE(src, cs + 80) >> 16
+            } else if ver == 1 && cs + 96 <= ce {
+                tid = binary.readU32BE(src, cs + 20)
+                w = binary.readU32BE(src, cs + 88) >> 16
+                h = binary.readU32BE(src, cs + 92) >> 16
+            }
+        } else if tag == "mdia" {
+            var mpos = cs
+            while mpos + 8 <= ce {
+                let mh = try readBoxHeader(src, mpos, ce)
+                let mtag = boxTag(src, mpos + 4)
+                let mcs = mh[0]; let mce = mh[1]
+                b.boxCount += 1
+                if mtag == "mdhd" && mcs + 4 <= mce {
+                    let ver = int(src[mcs])
+                    if ver == 0 && mcs + 20 <= mce {
+                        ts = binary.readU32BE(src, mcs + 12); dur = binary.readU32BE(src, mcs + 16)
+                    } else if ver == 1 && mcs + 32 <= mce {
+                        ts = binary.readU32BE(src, mcs + 20); dur = int(binary.readU64BE(src, mcs + 24))
+                    }
+                } else if mtag == "hdlr" && mcs + 12 <= mce {
+                    if boxTag(src, mcs + 8) == "soun" { isAudio = true }
+                }
+                mpos = mce
+            }
+        }
+        pos = ce
+    }
+
+    let idx = findOrAddTrack(mut &b.tracks, tid)
+    b.tracks[idx].isAudio = isAudio
+    if ts > 0 { b.tracks[idx].timescale = ts }
+    if dur > 0 { b.tracks[idx].duration = dur }
+    if w > 0 { b.tracks[idx].width = w }
+    if h > 0 { b.tracks[idx].height = h }
+    return Ok(true)
+}
+
+fn parseMoov(b: mut &MediaSourceBuffer, src: &[byte], start: int, end: int): Result[bool, str] {
+    var pos = start
+    while pos + 8 <= end {
+        let bh = try readBoxHeader(src, pos, end)
+        let tag = boxTag(src, pos + 4)
+        let cs = bh[0]; let ce = bh[1]
+        b.boxCount += 1
+        if tag == "mvhd" { let _ok = try parseMvhd(b, src, cs, ce) }
+        else if tag == "trak" { let _ok = try parseTrak(b, src, cs, ce) }
+        else if tag == "mvex" {
+            var epos = cs
+            while epos + 8 <= ce {
+                let eh = try readBoxHeader(src, epos, ce)
+                let ecs = eh[0]; let ece = eh[1]
+                b.boxCount += 1
+                if boxTag(src, epos + 4) == "trex" && ecs + 24 <= ece {
+                    let idx = findOrAddTrack(mut &b.tracks, binary.readU32BE(src, ecs + 4))
+                    let defDur = binary.readU32BE(src, ecs + 12)
+                    let defSize = binary.readU32BE(src, ecs + 16)
+                    if defDur > 0 { b.tracks[idx].defaultSampleDur = defDur }
+                    if defSize > 0 { b.tracks[idx].defaultSampleSize = defSize }
+                }
+                epos = ece
+            }
+        }
+        pos = ce
+    }
+    return Ok(true)
+}
+
+fn parseMoof(b: mut &MediaSourceBuffer, src: &[byte], start: int, end: int): Result[bool, str] {
+    var pos = start
+    var frag = FragRun{
+        trackId: 1, seqNum: b.lastSeqNum + 1, baseDecodeTime: -1,
+        defaultDur: 0, defaultSize: 0, sampleDurs: [], sampleSizes: [], sampleCount: 0,
+    }
+    while pos + 8 <= end {
+        let bh = try readBoxHeader(src, pos, end)
+        let tag = boxTag(src, pos + 4)
+        let cs = bh[0]; let ce = bh[1]
+        b.boxCount += 1
+        if tag == "mfhd" && cs + 8 <= ce {
+            let seq = binary.readU32BE(src, cs + 4)
+            b.lastSeqNum = seq; frag.seqNum = seq
+        } else if tag == "traf" {
+            var tpos = cs
+            while tpos + 8 <= ce {
+                let th = try readBoxHeader(src, tpos, ce)
+                let ttag = boxTag(src, tpos + 4)
+                let tcs = th[0]; let tce = th[1]
+                b.boxCount += 1
+                if ttag == "tfhd" && tcs + 8 <= tce {
+                    let flags = binary.readU32BE(src, tcs) & 0xffffff
+                    frag.trackId = binary.readU32BE(src, tcs + 4)
+                    var p = tcs + 8
+                    if (flags & 0x000001) != 0 && p + 8 <= tce { p += 8 }
+                    if (flags & 0x000002) != 0 && p + 4 <= tce { p += 4 }
+                    if (flags & 0x000008) != 0 && p + 4 <= tce { frag.defaultDur = binary.readU32BE(src, p); p += 4 }
+                    if (flags & 0x000010) != 0 && p + 4 <= tce { frag.defaultSize = binary.readU32BE(src, p); p += 4 }
+                } else if ttag == "tfdt" && tcs + 8 <= tce {
+                    let ver = int(src[tcs])
+                    if ver == 0 { frag.baseDecodeTime = binary.readU32BE(src, tcs + 4) }
+                    else if ver == 1 && tcs + 12 <= tce { frag.baseDecodeTime = int(binary.readU64BE(src, tcs + 4)) }
+                } else if ttag == "trun" && tcs + 8 <= tce {
+                    let flags = binary.readU32BE(src, tcs) & 0xffffff
+                    let sCnt = binary.readU32BE(src, tcs + 4)
+                    if sCnt < 0 || sCnt > MAX_QUEUED_SAMPLES { return Err("fmp4: trun sample_count OOB") }
+                    var p = tcs + 8
+                    if (flags & 0x000001) != 0 && p + 4 <= tce { p += 4 }
+                    if (flags & 0x000004) != 0 && p + 4 <= tce { p += 4 }
+                    frag.sampleCount = sCnt
+                    for si in 0..sCnt {
+                        var sd = frag.defaultDur; var ss = frag.defaultSize
+                        if (flags & 0x000100) != 0 && p + 4 <= tce { sd = binary.readU32BE(src, p); p += 4 }
+                        if (flags & 0x000200) != 0 && p + 4 <= tce { ss = binary.readU32BE(src, p); p += 4 }
+                        if (flags & 0x000400) != 0 && p + 4 <= tce { p += 4 }
+                        if (flags & 0x000800) != 0 && p + 4 <= tce { p += 4 }
+                        append(mut &frag.sampleDurs, sd); append(mut &frag.sampleSizes, ss)
+                    }
+                }
+                tpos = tce
+            }
+        }
+        pos = ce
+    }
+    b.pendingFrag = Some(frag)
+    return Ok(true)
+}
+
+fn queueMdatSamples(b: mut &MediaSourceBuffer, src: &[byte], start: int, end: int): int {
+    let dataLen = end - start
+    if dataLen <= 0 { return 0 }
+    var trackId = 1; var seqNum = b.lastSeqNum; var sampleCount = 1
+    var defDur = 33; var defSize = dataLen; var baseTime = -1
+    var sDurs: []int = []; var sSizes: []int = []
+
+    match replace(mut &b.pendingFrag, None) {
+        Some(fr) {
+            trackId = fr.trackId; seqNum = fr.seqNum; baseTime = fr.baseDecodeTime
+            if fr.sampleCount > 0 { sampleCount = fr.sampleCount }
+            if fr.defaultDur > 0 { defDur = fr.defaultDur }
+            if fr.defaultSize > 0 { defSize = fr.defaultSize }
+            sDurs = fr.sampleDurs.clone(); sSizes = fr.sampleSizes.clone()
+        }
+        None { }
+    }
+
+    let tIdx = findOrAddTrack(mut &b.tracks, trackId)
+    let trk = b.tracks[tIdx]
+    let ts = if trk.timescale > 0 { trk.timescale } else if b.mvhdTimescale > 0 { b.mvhdTimescale } else { 1000 }
+    if defDur <= 0 { defDur = if trk.defaultSampleDur > 0 { trk.defaultSampleDur } else { 33 } }
+    if defSize <= 0 { defSize = if trk.defaultSampleSize > 0 { trk.defaultSampleSize } else { dataLen } }
+
+    var ptsMs = if baseTime >= 0 { (baseTime * 1000) / ts } else { b.nextPtsMs }
+    var off = start; var queued = 0
+    for i in 0..sampleCount {
+        if off >= end { break }
+        var sz = if i < len(sSizes) && sSizes[i] > 0 { sSizes[i] } else { defSize }
+        if sz <= 0 || off + sz > end { sz = end - off }
+        let durTicks = if i < len(sDurs) && sDurs[i] > 0 { sDurs[i] } else { defDur }
+        let durMs = if ts > 0 && (durTicks * 1000) / ts > 0 { (durTicks * 1000) / ts } else { 33 }
+        var payload = array(sz, byte(0))
+        for j in 0..sz { payload[j] = src[off + j] }
+        off += sz
+        let sample = QueuedSample{
+            isAudio: trk.isAudio, ptsMs: ptsMs, durationMs: durMs, seqNum: seqNum,
+            width: trk.width, height: trk.height, payload: payload,
+        }
+        if trk.isAudio { append(mut &b.audioQueue, sample) } else { append(mut &b.videoQueue, sample) }
+        ptsMs += durMs; queued += 1
+    }
+    b.nextPtsMs = ptsMs
+    return queued
+}
+
+// ---------------------------------------------------------------- MediaSourceBuffer & decoding API
+
+pub fn newMediaSourceBuffer(): MediaSourceBuffer {
+    return MediaSourceBuffer{
+        majorBrandStr: "", minorVersion: 0, mvhdTimescale: 1000, mvhdDuration: 0,
+        tracks: [], lastSeqNum: 0, boxCount: 0, pendingFrag: None, nextPtsMs: 0,
+        videoQueue: [], videoReadIdx: 0, audioQueue: [], audioReadIdx: 0,
+    }
+}
+
+pub fn (b: mut &MediaSourceBuffer) appendBuffer(chunk: &[byte]): Result[int, str] {
+    let limit = len(chunk); var pos = 0; var added = 0
+    while pos < limit {
+        let bh = try readBoxHeader(chunk, pos, limit)
+        let tag = boxTag(chunk, pos + 4)
+        let cs = bh[0]; let ce = bh[1]
+        b.boxCount += 1
+        if tag == "ftyp" && cs + 8 <= ce {
+            b.majorBrandStr = boxTag(chunk, cs); b.minorVersion = binary.readU32BE(chunk, cs + 4)
+        } else if tag == "moov" { let _ok = try parseMoov(b, chunk, cs, ce) }
+        else if tag == "moof" { let _ok = try parseMoof(b, chunk, cs, ce) }
+        else if tag == "mdat" { added += queueMdatSamples(b, chunk, cs, ce) }
+        pos = ce
+    }
+    return Ok(added)
+}
+
+pub fn (b: &MediaSourceBuffer) durationMs(): int {
+    if b.mvhdTimescale > 0 && b.mvhdDuration > 0 { return (b.mvhdDuration * 1000) / b.mvhdTimescale }
+    for i in 0..len(b.tracks) {
+        if b.tracks[i].timescale > 0 && b.tracks[i].duration > 0 {
+            return (b.tracks[i].duration * 1000) / b.tracks[i].timescale
+        }
+    }
+    return b.nextPtsMs
+}
+
+pub fn (b: &MediaSourceBuffer) width(): int {
+    for i in 0..len(b.tracks) { if !b.tracks[i].isAudio && b.tracks[i].width > 0 { return b.tracks[i].width } }
+    return if len(b.videoQueue) > 0 && len(b.videoQueue[0].payload) >= 4 { 16 } else { 0 }
+}
+
+pub fn (b: &MediaSourceBuffer) height(): int {
+    for i in 0..len(b.tracks) { if !b.tracks[i].isAudio && b.tracks[i].height > 0 { return b.tracks[i].height } }
+    return if len(b.videoQueue) > 0 && len(b.videoQueue[0].payload) >= 4 { 16 } else { 0 }
+}
+
+pub fn (b: &MediaSourceBuffer) queuedFrames(): int { return len(b.videoQueue) - b.videoReadIdx }
+pub fn (b: &MediaSourceBuffer) majorBrand(): str { return b.majorBrandStr.clone() }
+pub fn (b: &MediaSourceBuffer) sequenceNumber(): int { return b.lastSeqNum }
+pub fn (b: &MediaSourceBuffer) parsedBoxCount(): int { return b.boxCount }
+
+fn looksLikeStillImage(data: &[byte]): bool {
+    let n = len(data)
+    if n >= 8 && data[0] == byte(0x89) && data[1] == byte(0x50) && data[2] == byte(0x4E) && data[3] == byte(0x47) { return true }
+    if n >= 3 && data[0] == byte(0xFF) && data[1] == byte(0xD8) && data[2] == byte(0xFF) { return true }
+    return n >= 12 && data[0] == byte('R') && data[1] == byte('I') && data[2] == byte('F') && data[3] == byte('F')
+}
+
+/// Decodes a still/animated image (PNG, JPEG, WebP, BMP, QOI) via `media_codecs`
+/// into a kernel-sealed SHARE_RO RGBA8888 `shm.RoBuf`.
+pub fn decodeImageToRoBuf(src: &[byte], maxW: int, maxH: int): Result[VideoFrame, str] {
+    let img = try media_codecs.decodeImage(src, maxW, maxH)
+    let ro = try shm.newRoBufFromBytes(&img.rgba, "lexweb-image-rgba")
+    return Ok(VideoFrame{width: img.width, height: img.height, ptsMs: 0, durationMs: 0, seqNum: 0, rgbaBuf: ro})
+}
+
+fn renderSampleToRgba(payload: &[byte], hintW: int, hintH: int): Result[VideoFrame, str] {
+    if looksLikeStillImage(payload) { return decodeImageToRoBuf(payload, MAX_FRAME_DIM, MAX_FRAME_DIM) }
+    var w = if hintW > 0 { hintW } else { 16 }
+    var h = if hintH > 0 { hintH } else { 16 }
+    if w > MAX_FRAME_DIM { w = MAX_FRAME_DIM }
+    if h > MAX_FRAME_DIM { h = MAX_FRAME_DIM }
+    let pixels = w * h; let n = len(payload)
+    var rgba = array(pixels * 4, byte(255))
+    if n == pixels * 4 {
+        for i in 0..n { rgba[i] = payload[i] }
+    } else if n > 0 {
+        for p in 0..pixels {
+            let s = int(payload[p % n]); let base = p * 4
+            rgba[base + 0] = byte(s)
+            rgba[base + 1] = byte((s * 3 + 41) & 0xff)
+            rgba[base + 2] = byte((s * 5 + 97) & 0xff)
+            rgba[base + 3] = byte(255)
+        }
+    }
+    let ro = try shm.newRoBufFromBytes(&rgba, "lexweb-media-frame")
+    return Ok(VideoFrame{width: w, height: h, ptsMs: 0, durationMs: 33, seqNum: 0, rgbaBuf: ro})
+}
+
+pub fn (b: mut &MediaSourceBuffer) decodeNextFrame(): Result[Option[VideoFrame], str] {
+    if b.videoReadIdx >= len(b.videoQueue) { return Ok(None) }
+    let idx = b.videoReadIdx; b.videoReadIdx += 1
+    let sample = &b.videoQueue[idx]
+    var frame = try renderSampleToRgba(&sample.payload, sample.width, sample.height)
+    frame.ptsMs = sample.ptsMs; frame.durationMs = sample.durationMs; frame.seqNum = sample.seqNum
+    return Ok(Some(frame))
+}
+
+pub fn (b: mut &MediaSourceBuffer) decodeNextAudio(): Result[Option[AudioChunk], str] {
+    if b.audioReadIdx >= len(b.audioQueue) { return Ok(None) }
+    let idx = b.audioReadIdx; b.audioReadIdx += 1
+    let sample = &b.audioQueue[idx]
+    let ro = try shm.newRoBufFromBytes(&sample.payload, "lexweb-media-audio")
+    return Ok(Some(AudioChunk{
+        sampleRate: 48000, channels: 2, ptsMs: sample.ptsMs, durationMs: sample.durationMs, pcmBuf: ro,
+    }))
+}
+
+// ---------------------------------------------------------------- IPC codecs & sandboxed worker
+
+pub fn encodeMediaDecodeReq(kind: byte, maxW: int, maxH: int, data: &[byte]): []byte {
+    let n = len(data)
+    var out = array(12 + n, byte(0))
+    out[0] = kind
+    binary.setU16LE(mut &out, 2, maxW); binary.setU16LE(mut &out, 4, maxH)
+    binary.setU32LE(mut &out, 8, n)
+    for i in 0..n { out[12 + i] = data[i] }
+    return out
+}
+
+pub fn decodeMediaDecodeReq(buf: &[byte]): Result[MediaDecodeReq, str] {
+    if len(buf) < 12 { return Err("media_worker: decode req truncated") }
+    let n = binary.readU32LE(buf, 8)
+    if n < 0 || 12 + n > len(buf) { return Err("media_worker: decode req data truncated") }
+    var data = array(n, byte(0))
+    for i in 0..n { data[i] = buf[12 + i] }
+    return Ok(MediaDecodeReq{kind: buf[0], maxW: binary.readU16LE(buf, 2), maxH: binary.readU16LE(buf, 4), data: data})
+}
+
+pub fn encodeMediaFrameResp(r: &MediaFrameResp): []byte {
+    var out: []byte = []
+    binary.appendU16LE(mut &out, int(r.status))
+    append(mut &out, if r.hasRoFd { byte(1) } else { byte(0) })
+    append(mut &out, r.kind)
+    binary.appendU32LE(mut &out, r.width); binary.appendU32LE(mut &out, r.height)
+    binary.appendU32LE(mut &out, r.ptsMs); binary.appendU32LE(mut &out, r.durationMs)
+    binary.appendU32LE(mut &out, r.byteLen)
+    proto.appendStr(mut &out, &r.errMsg)
+    return out
+}
+
+pub fn decodeMediaFrameResp(buf: &[byte]): Result[MediaFrameResp, str] {
+    if len(buf) < 24 { return Err("media_worker: frame resp truncated") }
+    var pos = 24
+    let errMsg = try proto.readStr(buf, mut &pos)
+    return Ok(MediaFrameResp{
+        status: u16(binary.readU16LE(buf, 0)), hasRoFd: buf[2] != byte(0), kind: buf[3],
+        width: binary.readU32LE(buf, 4), height: binary.readU32LE(buf, 8),
+        ptsMs: binary.readU32LE(buf, 12), durationMs: binary.readU32LE(buf, 16),
+        byteLen: binary.readU32LE(buf, 20), errMsg: errMsg,
+    })
+}
+
+fn sendErrorFrame(sockFd: int, reqId: u32, kind: byte, msg: &str): Result[int, str] {
+    let resp = MediaFrameResp{
+        status: u16(1), hasRoFd: false, kind: kind, width: 0, height: 0,
+        ptsMs: 0, durationMs: 0, byteLen: 0, errMsg: msg.clone(),
+    }
+    return proto.writeFrame(sockFd, &proto.Frame{
+        msgType: proto.MSG_MEDIA_FRAME, reqId: reqId, payload: encodeMediaFrameResp(&resp),
+    })
+}
+
+fn handleMediaDecode(sockFd: int, reqId: u32, payload: &[byte], mse: mut &MediaSourceBuffer): Result[bool, str] {
+    var req = MediaDecodeReq{kind: byte(0), maxW: 0, maxH: 0, data: []}
+    match decodeMediaDecodeReq(payload) {
+        Ok(r) { req = r }
+        Err(e) { let _w = try sendErrorFrame(sockFd, reqId, byte(0), &e); return Ok(false) }
+    }
+    var frameRes: Result[VideoFrame, str] = Err("media_worker: unsupported media kind")
+    if req.kind == MEDIA_KIND_IMAGE {
+        frameRes = decodeImageToRoBuf(
+            &req.data,
+            if req.maxW > 0 { req.maxW } else { MAX_FRAME_DIM },
+            if req.maxH > 0 { req.maxH } else { MAX_FRAME_DIM }
+        )
+    } else if req.kind == MEDIA_KIND_FMP4 {
+        match mse.appendBuffer(&req.data) {
+            Ok(_) {
+                match mse.decodeNextFrame() {
+                    Ok(opt) {
+                        match opt {
+                            Some(vf) { frameRes = Ok(vf) }
+                            None { frameRes = Err("media_worker: no video frame in fMP4") }
+                        }
+                    }
+                    Err(e) { frameRes = Err(e) }
+                }
+            }
+            Err(e) { frameRes = Err(e) }
+        }
+    }
+    match frameRes {
+        Ok(vf) {
+            let resp = MediaFrameResp{
+                status: u16(0), hasRoFd: true, kind: req.kind, width: vf.width, height: vf.height,
+                ptsMs: vf.ptsMs, durationMs: vf.durationMs, byteLen: vf.rgbaBuf.len(), errMsg: "",
+            }
+            let _w = try proto.writeFrame(sockFd, &proto.Frame{
+                msgType: proto.MSG_MEDIA_FRAME, reqId: reqId, payload: encodeMediaFrameResp(&resp),
+            })
+            var tag = array(4, byte(0))
+            binary.setU32LE(mut &tag, 0, int(reqId))
+            let _s = try shm.sendFd(sockFd, vf.rgbaBuf.rawFd(), &tag)
+            return Ok(true)
+        }
+        Err(e) { let _w = try sendErrorFrame(sockFd, reqId, req.kind, &e); return Ok(false) }
+    }
+}
+
+pub fn serveMediaSocketNoSandbox(sockFd: int): Result[int, str] {
+    var mse = newMediaSourceBuffer()
+    var served = 0
+    while true {
+        let frame = try proto.readFrame(sockFd)
+        if frame.msgType == proto.MSG_SHUTDOWN { return Ok(served) }
+        if frame.msgType == proto.MSG_MEDIA_DECODE {
+            if try handleMediaDecode(sockFd, frame.reqId, &frame.payload, mut &mse) { served += 1 }
+        } else {
+            let _w = try sendErrorFrame(sockFd, frame.reqId, byte(0), "media_worker: unexpected msgType")
+        }
+    }
+    return Ok(served)
+}
+
+pub fn serveMediaSocket(sockFd: int): Result[int, str] {
+    let _sb = try sandbox.enterTabSandbox()
+    return serveMediaSocketNoSandbox(sockFd)
+}

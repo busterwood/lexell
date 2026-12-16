@@ -1,0 +1,1223 @@
+// html5: Spec-compliant WHATWG HTML5 tokenizer & tree builder (strict standards mode,
+// zero quirks mode) with AVX2 vector[byte] fast scanning, zero-copy SHARE_RO slices,
+// full 2,125 WHATWG named + numeric entity decoding, implicit tag auto-closing,
+// table synthesis/foster parenting, adoption agency for misnested formatting tags,
+// and foreign SVG/CDATA handling.
+
+import "markdown_entities" as ents
+import "./arena_dom" as dom
+import "../ipc/shm"
+
+type VB = vector[byte]
+
+const MAX_OPEN_DEPTH: int = 512
+
+// ---------------------------------------------------------------- Public result types
+
+pub type StylesheetLink = value record {
+    pub nodeId: u32
+    pub href:   dom.StrSlice
+    pub media:  dom.StrSlice
+}
+
+pub type MetaEntry = value record {
+    pub nodeId:  u32
+    pub name:    dom.StrSlice
+    pub content: dom.StrSlice
+    pub charset: dom.StrSlice
+}
+
+pub type ParseResult = record {
+    pub docId:       u32
+    pub htmlId:      u32
+    pub headId:      u32
+    pub bodyId:      u32
+    pub titleNodeId: u32
+    pub hasDoctype:  bool
+    pub styleNodes:  []u32
+    pub scriptNodes: []u32
+    pub stylesheets: []StylesheetLink
+    pub metas:       []MetaEntry
+    pub nodeCount:   int
+}
+
+type TextScan = value record {
+    end:    int
+    hasAmp: bool
+}
+
+// ---------------------------------------------------------------- Byte & AVX2 scanners
+
+fn isWs(b: byte): bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == byte(0x0c)
+}
+
+fn isAlpha(b: byte): bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn isAlnum(b: byte): bool {
+    return isAlpha(b) || (b >= '0' && b <= '9')
+}
+
+fn lowerB(b: byte): byte {
+    if b >= 'A' && b <= 'Z' { return byte(int(b) + 32) }
+    return b
+}
+
+fn isAllWs(src: &[byte], a: int, b: int): bool {
+    var i = a
+    while i < b {
+        if !isWs(src[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+/// AVX2 32-byte scan for '<' and '&' simultaneously in text runs.
+fn scanTextRun(src: &[byte], start: int, n: int): TextScan {
+    let vLt = VB.splat('<')
+    let vAmp = VB.splat('&')
+    var hasAmp = false
+    var i = start
+    while i + 32 <= n {
+        let v = VB.load(src, i)
+        let mLt = (v == vLt).bitmask()
+        let mAmp = (v == vAmp).bitmask()
+        if mLt != u64(0) {
+            let stop = int(mLt.trailingZeros())
+            if mAmp != u64(0) && int(mAmp.trailingZeros()) < stop {
+                hasAmp = true
+            }
+            return TextScan{end: i + stop, hasAmp: hasAmp}
+        }
+        if mAmp != u64(0) {
+            hasAmp = true
+        }
+        i += 32
+    }
+    while i < n {
+        let b = src[i]
+        if b == '<' { return TextScan{end: i, hasAmp: hasAmp} }
+        if b == '&' { hasAmp = true }
+        i += 1
+    }
+    return TextScan{end: n, hasAmp: hasAmp}
+}
+
+/// AVX2 32-byte scan for closing quote and '&' simultaneously in quoted attributes.
+fn scanQuotedAttr(src: &[byte], start: int, n: int, quote: byte): TextScan {
+    let vQ = VB.splat(quote)
+    let vAmp = VB.splat('&')
+    var hasAmp = false
+    var i = start
+    while i + 32 <= n {
+        let v = VB.load(src, i)
+        let mQ = (v == vQ).bitmask()
+        let mAmp = (v == vAmp).bitmask()
+        if mQ != u64(0) {
+            let stop = int(mQ.trailingZeros())
+            if mAmp != u64(0) && int(mAmp.trailingZeros()) < stop {
+                hasAmp = true
+            }
+            return TextScan{end: i + stop, hasAmp: hasAmp}
+        }
+        if mAmp != u64(0) {
+            hasAmp = true
+        }
+        i += 32
+    }
+    while i < n {
+        let b = src[i]
+        if b == quote { return TextScan{end: i, hasAmp: hasAmp} }
+        if b == '&' { hasAmp = true }
+        i += 1
+    }
+    return TextScan{end: n, hasAmp: hasAmp}
+}
+
+fn scanUnquotedAttr(src: &[byte], start: int, n: int): TextScan {
+    var hasAmp = false
+    var i = start
+    while i < n {
+        let b = src[i]
+        if isWs(b) || b == '>' { break }
+        if b == '&' { hasAmp = true }
+        i += 1
+    }
+    return TextScan{end: i, hasAmp: hasAmp}
+}
+
+fn matchAsciiLowerAt(src: &[byte], pos: int, n: int, lit: &str): bool {
+    let m = len(lit)
+    if pos + m > n { return false }
+    for k in 0..m {
+        if lowerB(src[pos + k]) != strByte(lit, k) { return false }
+    }
+    return true
+}
+
+/// AVX2-accelerated scan for rawtext/RCDATA closing tag `</tagName...>`
+fn scanRawEnd(src: &[byte], start: int, n: int, tagLit: &str): int {
+    let m = len(tagLit)
+    let vLt = VB.splat('<')
+    var i = start
+    while i < n {
+        while i + 32 <= n {
+            let v = VB.load(src, i)
+            let mask = (v == vLt).bitmask()
+            if mask == u64(0) {
+                i += 32
+                continue
+            }
+            i += int(mask.trailingZeros())
+            break
+        }
+        while i < n && src[i] != '<' { i += 1 }
+        if i >= n { return n }
+        if i + 2 + m <= n && src[i + 1] == '/' && matchAsciiLowerAt(src, i + 2, n, tagLit) {
+            let after = i + 2 + m
+            if after >= n { return i }
+            let cb = src[after]
+            if isWs(cb) || cb == '>' || cb == '/' {
+                return i
+            }
+        }
+        i += 1
+    }
+    return n
+}
+
+/// AVX2-accelerated scan for `-->` closing an HTML comment.
+fn scanCommentEnd(src: &[byte], start: int, n: int): int {
+    let vGt = VB.splat('>')
+    var i = start
+    // Handle abrupt-closing `<!-->` and `<!--->`
+    if i < n && src[i] == '>' { return i }
+    if i + 1 < n && src[i] == '-' && src[i + 1] == '>' { return i + 1 }
+    while i < n {
+        while i + 32 <= n {
+            let v = VB.load(src, i)
+            let mask = (v == vGt).bitmask()
+            if mask == u64(0) {
+                i += 32
+                continue
+            }
+            i += int(mask.trailingZeros())
+            break
+        }
+        while i < n && src[i] != '>' { i += 1 }
+        if i >= n { return n }
+        if i >= start + 2 && src[i - 1] == '-' && src[i - 2] == '-' {
+            return i - 2
+        }
+        if i >= start + 3 && src[i - 1] == '!' && src[i - 2] == '-' && src[i - 3] == '-' {
+            return i - 3
+        }
+        i += 1
+    }
+    return n
+}
+
+/// AVX2-accelerated scan for `]]>` closing a CDATA section.
+fn scanCdataEnd(src: &[byte], start: int, n: int): int {
+    let vGt = VB.splat('>')
+    var i = start
+    while i < n {
+        while i + 32 <= n {
+            let v = VB.load(src, i)
+            let mask = (v == vGt).bitmask()
+            if mask == u64(0) {
+                i += 32
+                continue
+            }
+            i += int(mask.trailingZeros())
+            break
+        }
+        while i < n && src[i] != '>' { i += 1 }
+        if i >= n { return n }
+        if i >= start + 2 && src[i - 1] == ']' && src[i - 2] == ']' {
+            return i - 2
+        }
+        i += 1
+    }
+    return n
+}
+
+// ---------------------------------------------------------------- WHATWG Entity Decoding
+
+const C1_MAP: []int = [
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
+]
+
+fn sanitizeCodepoint(cp: int): int {
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return 0xFFFD
+    }
+    if cp >= 0x80 && cp <= 0x9F {
+        return C1_MAP[cp - 0x80]
+    }
+    return cp
+}
+
+fn appendUtf8(pool: mut &[]byte, cp: int) {
+    if cp < 0x80 {
+        append(mut &pool, byte(cp))
+    } else if cp < 0x800 {
+        append(mut &pool, byte(0xC0 | (cp >> 6)))
+        append(mut &pool, byte(0x80 | (cp & 0x3F)))
+    } else if cp < 0x10000 {
+        append(mut &pool, byte(0xE0 | (cp >> 12)))
+        append(mut &pool, byte(0x80 | ((cp >> 6) & 0x3F)))
+        append(mut &pool, byte(0x80 | (cp & 0x3F)))
+    } else {
+        append(mut &pool, byte(0xF0 | (cp >> 18)))
+        append(mut &pool, byte(0x80 | ((cp >> 12) & 0x3F)))
+        append(mut &pool, byte(0x80 | ((cp >> 6) & 0x3F)))
+        append(mut &pool, byte(0x80 | (cp & 0x3F)))
+    }
+}
+
+fn cmpBytesStr(bs: &[byte], off: int, n: int, s: &str): int {
+    let sn = len(s)
+    let mn = if n < sn { n } else { sn }
+    for i in 0..mn {
+        let a = bs[off + i]
+        let b = strByte(s, i)
+        if a != b { return if a < b { -1 } else { 1 } }
+    }
+    if n < sn { return -1 }
+    if n > sn { return 1 }
+    return 0
+}
+
+fn lookupNamedEntity(src: &[byte], a: int, n: int): int {
+    var lo = 0
+    var hi = ents.COUNT
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let c = cmpBytesStr(src, a, n, &ents.NAMES[mid])
+        if c == 0 { return mid }
+        if c > 0 { lo = mid + 1 } else { hi = mid }
+    }
+    return -1
+}
+
+/// Decodes HTML5 entities from src[start..end] into arena.mutPool, returning StrSlice.
+fn decodeEntities(arena: mut &dom.DomArena, src: &[byte], start: int, end: int, inAttr: bool): dom.StrSlice {
+    let outOff = len(arena.mutPool)
+    var i = start
+    while i < end {
+        if src[i] != '&' {
+            append(mut &arena.mutPool, src[i])
+            i += 1
+            continue
+        }
+        var j = i + 1
+        if j >= end {
+            append(mut &arena.mutPool, '&')
+            i += 1
+            continue
+        }
+        if src[j] == '#' {
+            j += 1
+            var cp = 0
+            var digits = 0
+            if j < end && (src[j] == 'x' || src[j] == 'X') {
+                j += 1
+                while j < end {
+                    let b = src[j]
+                    var d = -1
+                    if b >= '0' && b <= '9' { d = int(b) - int('0') }
+                    else if b >= 'a' && b <= 'f' { d = int(b) - int('a') + 10 }
+                    else if b >= 'A' && b <= 'F' { d = int(b) - int('A') + 10 }
+                    if d < 0 { break }
+                    if cp <= 0x10FFFF { cp = (cp << 4) + d }
+                    digits += 1
+                    j += 1
+                }
+            } else {
+                while j < end && src[j] >= '0' && src[j] <= '9' {
+                    if cp <= 0x10FFFF { cp = cp * 10 + (int(src[j]) - int('0')) }
+                    digits += 1
+                    j += 1
+                }
+            }
+            if digits > 0 {
+                if j < end && src[j] == ';' { j += 1 }
+                appendUtf8(mut &arena.mutPool, sanitizeCodepoint(cp))
+                i = j
+                continue
+            }
+            append(mut &arena.mutPool, '&')
+            i += 1
+            continue
+        }
+        // Named entity
+        let nameStart = j
+        while j < end && isAlnum(src[j]) && (j - nameStart) < 32 { j += 1 }
+        let nameLen = j - nameStart
+        if nameLen > 0 && j < end && src[j] == ';' {
+            let idx = lookupNamedEntity(src, nameStart, nameLen)
+            if idx >= 0 {
+                appendUtf8(mut &arena.mutPool, ents.CP1[idx])
+                if ents.CP2[idx] != 0 {
+                    appendUtf8(mut &arena.mutPool, ents.CP2[idx])
+                }
+                i = j + 1
+                continue
+            }
+        }
+        // Legacy semicolon-less entities (amp, lt, gt, quot, nbsp, copy, reg)
+        if nameLen >= 2 && nameLen <= 4 {
+            let nextBlocked = inAttr && j < end && (src[j] == '=' || isAlnum(src[j]))
+            if !nextBlocked {
+                var legacyCp = 0
+                if nameLen == 2 {
+                    if cmpBytesStr(src, nameStart, 2, "lt") == 0 { legacyCp = 60 }
+                    else if cmpBytesStr(src, nameStart, 2, "gt") == 0 { legacyCp = 62 }
+                } else if nameLen == 3 {
+                    if cmpBytesStr(src, nameStart, 3, "amp") == 0 { legacyCp = 38 }
+                    else if cmpBytesStr(src, nameStart, 3, "reg") == 0 { legacyCp = 174 }
+                } else if nameLen == 4 {
+                    if cmpBytesStr(src, nameStart, 4, "quot") == 0 { legacyCp = 34 }
+                    else if cmpBytesStr(src, nameStart, 4, "nbsp") == 0 { legacyCp = 160 }
+                    else if cmpBytesStr(src, nameStart, 4, "copy") == 0 { legacyCp = 169 }
+                }
+                if legacyCp != 0 {
+                    appendUtf8(mut &arena.mutPool, legacyCp)
+                    i = j
+                    continue
+                }
+            }
+        }
+        append(mut &arena.mutPool, '&')
+        i += 1
+    }
+    let outLen = len(arena.mutPool) - outOff
+    return dom.StrSlice{bufId: u16(0), flags: dom.SLICE_FLAG_DECODED, off: u32(outOff), len: u32(outLen)}
+}
+
+fn makeTextSlice(arena: mut &dom.DomArena, bufId: u16, src: &[byte], start: int, end: int, hasAmp: bool, inAttr: bool): dom.StrSlice {
+    let n = end - start
+    if n <= 0 { return dom.emptySlice() }
+    if hasAmp {
+        return decodeEntities(mut &arena, src, start, end, inAttr)
+    }
+    if bufId > u16(0) {
+        return dom.StrSlice{bufId: bufId, flags: u16(0), off: u32(start), len: u32(n)}
+    }
+    return arena.allocMutBytes(src, start, n)
+}
+
+// ---------------------------------------------------------------- HTML5 Tag Classification
+
+fn isVoidTag(t: u16): bool {
+    return t == dom.TAG_AREA || t == dom.TAG_BASE || t == dom.TAG_BR || t == dom.TAG_COL ||
+           t == dom.TAG_EMBED || t == dom.TAG_HR || t == dom.TAG_IMG || t == dom.TAG_INPUT ||
+           t == dom.TAG_LINK || t == dom.TAG_META || t == dom.TAG_PARAM || t == dom.TAG_SOURCE ||
+           t == dom.TAG_TRACK || t == dom.TAG_WBR
+}
+
+fn isRawTextTag(t: u16): bool {
+    return t == dom.TAG_SCRIPT || t == dom.TAG_STYLE || t == dom.TAG_IFRAME || t == dom.TAG_NOSCRIPT
+}
+
+fn isRcdataTag(t: u16): bool {
+    return t == dom.TAG_TITLE || t == dom.TAG_TEXTAREA
+}
+
+fn rawTagName(t: u16): str {
+    if t == dom.TAG_SCRIPT { return "script" }
+    if t == dom.TAG_STYLE { return "style" }
+    if t == dom.TAG_TITLE { return "title" }
+    if t == dom.TAG_TEXTAREA { return "textarea" }
+    if t == dom.TAG_IFRAME { return "iframe" }
+    if t == dom.TAG_NOSCRIPT { return "noscript" }
+    return ""
+}
+
+fn isHeadingTag(t: u16): bool {
+    return t >= dom.TAG_H1 && t <= dom.TAG_H6
+}
+
+fn isClosesP(t: u16): bool {
+    return t == dom.TAG_ADDRESS || t == dom.TAG_ARTICLE || t == dom.TAG_ASIDE ||
+           t == dom.TAG_BLOCKQUOTE || t == dom.TAG_DETAILS || t == dom.TAG_DIALOG ||
+           t == dom.TAG_DIV || t == dom.TAG_DL || t == dom.TAG_FIELDSET ||
+           t == dom.TAG_FIGCAPTION || t == dom.TAG_FIGURE || t == dom.TAG_FOOTER ||
+           t == dom.TAG_FORM || isHeadingTag(t) || t == dom.TAG_HEADER ||
+           t == dom.TAG_HGROUP || t == dom.TAG_HR || t == dom.TAG_MAIN ||
+           t == dom.TAG_MENU || t == dom.TAG_NAV || t == dom.TAG_OL ||
+           t == dom.TAG_P || t == dom.TAG_PRE || t == dom.TAG_SECTION ||
+           t == dom.TAG_TABLE || t == dom.TAG_UL
+}
+
+fn isFormattingTag(t: u16): bool {
+    return t == dom.TAG_B || t == dom.TAG_I || t == dom.TAG_U || t == dom.TAG_S ||
+           t == dom.TAG_STRONG || t == dom.TAG_EM || t == dom.TAG_SMALL || t == dom.TAG_BIG ||
+           t == dom.TAG_CODE || t == dom.TAG_FONT || t == dom.TAG_A
+}
+
+fn isHeadOnlyTag(t: u16): bool {
+    return t == dom.TAG_TITLE || t == dom.TAG_META || t == dom.TAG_LINK ||
+           t == dom.TAG_BASE || t == dom.TAG_STYLE || t == dom.TAG_SCRIPT
+}
+
+fn isTableContainerTag(t: u16): bool {
+    return t == dom.TAG_TABLE || t == dom.TAG_THEAD || t == dom.TAG_TBODY ||
+           t == dom.TAG_TFOOT || t == dom.TAG_TR
+}
+
+fn isTableAllowedChild(t: u16): bool {
+    return t == dom.TAG_CAPTION || t == dom.TAG_COLGROUP || t == dom.TAG_COL ||
+           t == dom.TAG_THEAD || t == dom.TAG_TBODY || t == dom.TAG_TFOOT ||
+           t == dom.TAG_TR || t == dom.TAG_TD || t == dom.TAG_TH ||
+           t == dom.TAG_SCRIPT || t == dom.TAG_STYLE || t == dom.TAG_TEMPLATE
+}
+
+fn isScopeBarrier(t: u16): bool {
+    return t == dom.TAG_HTML || t == dom.TAG_TABLE || t == dom.TAG_TEMPLATE ||
+           t == dom.TAG_TD || t == dom.TAG_TH || t == dom.TAG_CAPTION || t == dom.TAG_SVG
+}
+
+fn hasStylesheetToken(src: &[byte], start: int, end: int): bool {
+    var i = start
+    while i < end {
+        while i < end && isWs(src[i]) { i += 1 }
+        let s0 = i
+        while i < end && !isWs(src[i]) { i += 1 }
+        if i - s0 == 10 && matchAsciiLowerAt(src, s0, end, "stylesheet") {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- Tree Builder State
+
+type TreeBuilder = record {
+    docId:        u32
+    htmlId:       u32
+    headId:       u32
+    bodyId:       u32
+    titleNodeId:  u32
+    hasDoctype:   bool
+    inBody:       bool
+    svgDepth:     int
+    openNodes:    []u32
+    openTags:     []u16
+    styleNodes:   []u32
+    scriptNodes:  []u32
+    stylesheets:  []StylesheetLink
+    metas:        []MetaEntry
+}
+
+fn newBuilder(arena: mut &dom.DomArena): TreeBuilder {
+    let docId = arena.allocDocument()
+    return TreeBuilder{
+        docId: docId,
+        htmlId: dom.NONE_NODE,
+        headId: dom.NONE_NODE,
+        bodyId: dom.NONE_NODE,
+        titleNodeId: dom.NONE_NODE,
+        hasDoctype: false,
+        inBody: false,
+        svgDepth: 0,
+        openNodes: withCapacity(32),
+        openTags: withCapacity(32),
+        styleNodes: [],
+        scriptNodes: [],
+        stylesheets: [],
+        metas: []
+    }
+}
+
+fn (tb: &TreeBuilder) topNode(): u32 {
+    let k = len(tb.openNodes)
+    if k == 0 { return tb.docId }
+    return tb.openNodes[k - 1]
+}
+
+fn (tb: &TreeBuilder) topTag(): u16 {
+    let k = len(tb.openTags)
+    if k == 0 { return dom.KIND_DOCUMENT }
+    return tb.openTags[k - 1]
+}
+
+fn (tb: mut &TreeBuilder) pushOpen(nodeId: u32, tag: u16) {
+    if len(tb.openNodes) < MAX_OPEN_DEPTH {
+        append(mut &tb.openNodes, nodeId)
+        append(mut &tb.openTags, tag)
+    }
+}
+
+fn (tb: mut &TreeBuilder) popOpen(): u16 {
+    if len(tb.openNodes) == 0 { return dom.KIND_NONE }
+    let _n = pop(mut &tb.openNodes)
+    let t = pop(mut &tb.openTags)
+    if t == dom.TAG_SVG && tb.svgDepth > 0 { tb.svgDepth -= 1 }
+    return t
+}
+
+fn (tb: mut &TreeBuilder) ensureHtml(arena: mut &dom.DomArena) {
+    if tb.htmlId != dom.NONE_NODE { return }
+    let id = arena.allocElement(dom.TAG_HTML, u16(0))
+    arena.appendChild(tb.docId, id)
+    tb.htmlId = id
+    tb.pushOpen(id, dom.TAG_HTML)
+}
+
+fn (tb: mut &TreeBuilder) ensureHead(arena: mut &dom.DomArena) {
+    tb.ensureHtml(mut &arena)
+    if tb.headId != dom.NONE_NODE { return }
+    let id = arena.allocElement(dom.TAG_HEAD, u16(0))
+    arena.appendChild(tb.htmlId, id)
+    tb.headId = id
+    tb.pushOpen(id, dom.TAG_HEAD)
+}
+
+fn (tb: mut &TreeBuilder) ensureBody(arena: mut &dom.DomArena) {
+    tb.ensureHtml(mut &arena)
+    if tb.headId == dom.NONE_NODE {
+        let hid = arena.allocElement(dom.TAG_HEAD, u16(0))
+        arena.appendChild(tb.htmlId, hid)
+        tb.headId = hid
+    } else if tb.topTag() == dom.TAG_HEAD {
+        let _p = tb.popOpen()
+    }
+    if tb.bodyId == dom.NONE_NODE {
+        let bid = arena.allocElement(dom.TAG_BODY, u16(0))
+        arena.appendChild(tb.htmlId, bid)
+        tb.bodyId = bid
+        tb.pushOpen(bid, dom.TAG_BODY)
+    }
+    tb.inBody = true
+}
+
+fn (tb: &TreeBuilder) findInScope(target: u16): int {
+    var i = len(tb.openTags) - 1
+    while i >= 0 {
+        let t = tb.openTags[i]
+        if t == target { return i }
+        if isScopeBarrier(t) { return -1 }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: &TreeBuilder) findInListScope(target: u16): int {
+    var i = len(tb.openTags) - 1
+    while i >= 0 {
+        let t = tb.openTags[i]
+        if t == target { return i }
+        if isScopeBarrier(t) || t == dom.TAG_UL || t == dom.TAG_OL || t == dom.TAG_MENU {
+            return -1
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: &TreeBuilder) findInTableScope(target: u16): int {
+    var i = len(tb.openTags) - 1
+    while i >= 0 {
+        let t = tb.openTags[i]
+        if t == target { return i }
+        if t == dom.TAG_TABLE || t == dom.TAG_HTML || t == dom.TAG_TEMPLATE { return -1 }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: mut &TreeBuilder) closeToIndex(idx: int) {
+    while len(tb.openTags) > idx {
+        let _p = tb.popOpen()
+    }
+}
+
+fn (tb: mut &TreeBuilder) closeOpenP() {
+    let idx = tb.findInScope(dom.TAG_P)
+    if idx >= 0 { tb.closeToIndex(idx) }
+}
+
+fn (tb: mut &TreeBuilder) closeOpenTableCells() {
+    var i = len(tb.openTags) - 1
+    while i >= 0 {
+        let t = tb.openTags[i]
+        if t == dom.TAG_TD || t == dom.TAG_TH {
+            tb.closeToIndex(i)
+            return
+        }
+        if t == dom.TAG_TR || t == dom.TAG_TABLE || t == dom.TAG_TBODY || t == dom.TAG_THEAD || t == dom.TAG_TFOOT {
+            return
+        }
+        i -= 1
+    }
+}
+
+fn (tb: &TreeBuilder) findNearestTable(): int {
+    var i = len(tb.openTags) - 1
+    while i >= 0 {
+        let t = tb.openTags[i]
+        if t == dom.TAG_TABLE { return i }
+        if t == dom.TAG_TEMPLATE { return -1 }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: mut &TreeBuilder) insertNode(arena: mut &dom.DomArena, nodeId: u32, tag: u16) {
+    // Foster parenting inside table containers for non-table content
+    if tb.svgDepth == 0 && isTableContainerTag(tb.topTag()) && !isTableAllowedChild(tag) {
+        let tIdx = tb.findNearestTable()
+        if tIdx >= 0 {
+            let tableId = tb.openNodes[tIdx]
+            let tp = arena.nodes[int(tableId)].parent
+            if tp != dom.NONE_NODE {
+                arena.insertBefore(tp, nodeId, tableId)
+                return
+            }
+        }
+    }
+    arena.appendChild(tb.topNode(), nodeId)
+}
+
+fn (tb: mut &TreeBuilder) insertText(arena: mut &dom.DomArena, slice: dom.StrSlice, allWs: bool) {
+    if slice.len == u32(0) { return }
+    if !tb.inBody {
+        if allWs { return }
+        tb.ensureBody(mut &arena)
+    }
+    let parent = tb.topNode()
+    let pt = tb.topTag()
+    if tb.svgDepth == 0 && isTableContainerTag(pt) && !allWs {
+        let tIdx = tb.findNearestTable()
+        if tIdx >= 0 {
+            let tableId = tb.openNodes[tIdx]
+            let tp = arena.nodes[int(tableId)].parent
+            if tp != dom.NONE_NODE {
+                let tn = arena.allocText(slice)
+                arena.insertBefore(tp, tn, tableId)
+                return
+            }
+        }
+    }
+    let tn = arena.allocText(slice)
+    arena.appendChild(parent, tn)
+}
+
+/// Adoption Agency for misnested inline formatting tags (e.g. <b><i>x</b>y</i>).
+fn (tb: mut &TreeBuilder) handleFormattingEndTag(arena: mut &dom.DomArena, tag: u16) {
+    let idx = tb.findInScope(tag)
+    if idx < 0 { return }
+    if idx == len(tb.openTags) - 1 {
+        let _p = tb.popOpen()
+        return
+    }
+    // Collect any inner formatting tags above `idx` to reopen after popping `tag`
+    var reopenTags: []u16 = []
+    var k = idx + 1
+    while k < len(tb.openTags) {
+        let inner = tb.openTags[k]
+        if isFormattingTag(inner) {
+            append(mut &reopenTags, inner)
+        }
+        k += 1
+    }
+    tb.closeToIndex(idx)
+    for r in 0..len(reopenTags) {
+        let rt = reopenTags[r]
+        let cloneId = arena.allocElement(rt, u16(0))
+        arena.appendChild(tb.topNode(), cloneId)
+        tb.pushOpen(cloneId, rt)
+    }
+}
+
+fn (tb: mut &TreeBuilder) handleEndTag(arena: mut &dom.DomArena, tag: u16) {
+    if tag == dom.TAG_HTML || tag == dom.TAG_BODY {
+        return
+    }
+    if tag == dom.TAG_HEAD {
+        if tb.topTag() == dom.TAG_HEAD {
+            let _p = tb.popOpen()
+        }
+        return
+    }
+    if tb.svgDepth > 0 {
+        var i = len(tb.openTags) - 1
+        while i >= 0 {
+            if tb.openTags[i] == tag {
+                tb.closeToIndex(i)
+                return
+            }
+            if tb.openTags[i] == dom.TAG_SVG { break }
+            i -= 1
+        }
+        return
+    }
+    if isFormattingTag(tag) {
+        tb.handleFormattingEndTag(mut &arena, tag)
+        return
+    }
+    if tag == dom.TAG_P {
+        let idx = tb.findInScope(dom.TAG_P)
+        if idx >= 0 { tb.closeToIndex(idx) }
+        return
+    }
+    if tag == dom.TAG_LI {
+        let idx = tb.findInListScope(dom.TAG_LI)
+        if idx >= 0 { tb.closeToIndex(idx) }
+        return
+    }
+    if tag == dom.TAG_TABLE {
+        let idx = tb.findInTableScope(dom.TAG_TABLE)
+        if idx >= 0 { tb.closeToIndex(idx) }
+        return
+    }
+    if tag == dom.TAG_TR || tag == dom.TAG_TD || tag == dom.TAG_TH ||
+       tag == dom.TAG_THEAD || tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT ||
+       tag == dom.TAG_CAPTION || tag == dom.TAG_COLGROUP {
+        let idx = tb.findInTableScope(tag)
+        if idx >= 0 { tb.closeToIndex(idx) }
+        return
+    }
+    // General end tag: search open stack up to scope barrier
+    var i = len(tb.openTags) - 1
+    while i >= 0 {
+        let t = tb.openTags[i]
+        if t == tag {
+            tb.closeToIndex(i)
+            return
+        }
+        if t == dom.TAG_HTML || t == dom.TAG_BODY { return }
+        i -= 1
+    }
+}
+
+fn (tb: mut &TreeBuilder) applyImplicitRules(arena: mut &dom.DomArena, tag: u16) {
+    if tb.svgDepth > 0 { return }
+
+    if tag == dom.TAG_HTML {
+        return
+    }
+    if tag == dom.TAG_HEAD {
+        tb.ensureHtml(mut &arena)
+        return
+    }
+    if tag == dom.TAG_BODY {
+        tb.ensureHtml(mut &arena)
+        if tb.headId == dom.NONE_NODE {
+            let hid = arena.allocElement(dom.TAG_HEAD, u16(0))
+            arena.appendChild(tb.htmlId, hid)
+            tb.headId = hid
+        } else if tb.topTag() == dom.TAG_HEAD {
+            let _p = tb.popOpen()
+        }
+        return
+    }
+    if !tb.inBody {
+        if isHeadOnlyTag(tag) {
+            tb.ensureHead(mut &arena)
+            return
+        }
+        tb.ensureBody(mut &arena)
+    }
+
+    if isClosesP(tag) {
+        tb.closeOpenP()
+    }
+    if isHeadingTag(tag) && isHeadingTag(tb.topTag()) {
+        let _p = tb.popOpen()
+    }
+    if tag == dom.TAG_LI {
+        let liIdx = tb.findInListScope(dom.TAG_LI)
+        if liIdx >= 0 { tb.closeToIndex(liIdx) }
+    } else if tag == dom.TAG_DT || tag == dom.TAG_DD {
+        var i = len(tb.openTags) - 1
+        while i >= 0 {
+            let t = tb.openTags[i]
+            if t == dom.TAG_DT || t == dom.TAG_DD {
+                tb.closeToIndex(i)
+                break
+            }
+            if t == dom.TAG_DL || isScopeBarrier(t) { break }
+            i -= 1
+        }
+    } else if tag == dom.TAG_OPTION {
+        if tb.topTag() == dom.TAG_OPTION { let _p = tb.popOpen() }
+    } else if tag == dom.TAG_OPTGROUP {
+        if tb.topTag() == dom.TAG_OPTION { let _p = tb.popOpen() }
+        if tb.topTag() == dom.TAG_OPTGROUP { let _p = tb.popOpen() }
+    } else if tag == dom.TAG_THEAD || tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT ||
+              tag == dom.TAG_CAPTION || tag == dom.TAG_COLGROUP {
+        let tblIdx = tb.findNearestTable()
+        if tblIdx >= 0 { tb.closeToIndex(tblIdx + 1) }
+    } else if tag == dom.TAG_COL {
+        if tb.topTag() == dom.TAG_TABLE {
+            let cg = arena.allocElement(dom.TAG_COLGROUP, u16(0))
+            arena.appendChild(tb.topNode(), cg)
+            tb.pushOpen(cg, dom.TAG_COLGROUP)
+        }
+    } else if tag == dom.TAG_TR {
+        tb.closeOpenTableCells()
+        if tb.topTag() == dom.TAG_TR { let _p = tb.popOpen() }
+        if tb.topTag() == dom.TAG_TABLE {
+            let tbd = arena.allocElement(dom.TAG_TBODY, u16(0))
+            arena.appendChild(tb.topNode(), tbd)
+            tb.pushOpen(tbd, dom.TAG_TBODY)
+        }
+    } else if tag == dom.TAG_TD || tag == dom.TAG_TH {
+        tb.closeOpenTableCells()
+        if tb.topTag() == dom.TAG_TABLE {
+            let tbd = arena.allocElement(dom.TAG_TBODY, u16(0))
+            arena.appendChild(tb.topNode(), tbd)
+            tb.pushOpen(tbd, dom.TAG_TBODY)
+        }
+        let tt = tb.topTag()
+        if tt == dom.TAG_TBODY || tt == dom.TAG_THEAD || tt == dom.TAG_TFOOT {
+            let tr = arena.allocElement(dom.TAG_TR, u16(0))
+            arena.appendChild(tb.topNode(), tr)
+            tb.pushOpen(tr, dom.TAG_TR)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Main Tokenizer + Tree Builder
+
+/// Zero-copy WHATWG HTML5 parser (strict standards mode).
+/// When `bufId > 0`, unmodified text and attribute values point directly into `bufId` with 0 mutPool bytes.
+pub fn parseHtml(arena: mut &dom.DomArena, bufId: u16, src: &[byte]): ParseResult {
+    let n = len(src)
+    var tb = newBuilder(mut &arena)
+    var pos = 0
+
+    // Skip UTF-8 BOM if present
+    if n >= 3 && src[0] == byte(0xEF) && src[1] == byte(0xBB) && src[2] == byte(0xBF) {
+        pos = 3
+    }
+
+    while pos < n {
+        if src[pos] != '<' {
+            let scan = scanTextRun(src, pos, n)
+            let sl = makeTextSlice(mut &arena, bufId, src, pos, scan.end, scan.hasAmp, false)
+            let allWs = if scan.hasAmp { false } else { isAllWs(src, pos, scan.end) }
+            tb.insertText(mut &arena, sl, allWs)
+            pos = scan.end
+            continue
+        }
+
+        // Starts with '<'
+        if pos + 1 >= n {
+            let sl = makeTextSlice(mut &arena, bufId, src, pos, n, false, false)
+            tb.insertText(mut &arena, sl, false)
+            break
+        }
+
+        let next = src[pos + 1]
+
+        // Comment, DOCTYPE, CDATA, or bogus declaration: <! ...
+        if next == '!' {
+            if pos + 3 < n && src[pos + 2] == '-' && src[pos + 3] == '-' {
+                let cStart = pos + 4
+                let cEnd = scanCommentEnd(src, cStart, n)
+                let sl = makeTextSlice(mut &arena, bufId, src, cStart, cEnd, false, false)
+                let cid = arena.allocComment(sl)
+                arena.appendChild(tb.topNode(), cid)
+                // Advance past `-->` or `--!>` or `>`
+                var after = cEnd
+                while after < n && src[after] != '>' { after += 1 }
+                pos = if after < n { after + 1 } else { n }
+                continue
+            }
+            if matchAsciiLowerAt(src, pos + 2, n, "doctype") {
+                var endDt = pos + 9
+                while endDt < n && src[endDt] != '>' { endDt += 1 }
+                tb.hasDoctype = true
+                let dtSlice = makeTextSlice(mut &arena, bufId, src, pos + 2, endDt, false, false)
+                let dtNode = arena.allocDoctype(dtSlice)
+                arena.appendChild(tb.docId, dtNode)
+                pos = if endDt < n { endDt + 1 } else { n }
+                continue
+            }
+            if tb.svgDepth > 0 && pos + 9 <= n && matchAsciiLowerAt(src, pos + 2, n, "[cdata[") {
+                let cdStart = pos + 9
+                let cdEnd = scanCdataEnd(src, cdStart, n)
+                let sl = makeTextSlice(mut &arena, bufId, src, cdStart, cdEnd, false, false)
+                tb.insertText(mut &arena, sl, false)
+                pos = if cdEnd + 3 <= n { cdEnd + 3 } else { n }
+                continue
+            }
+            // Bogus comment
+            var endBogus = pos + 2
+            while endBogus < n && src[endBogus] != '>' { endBogus += 1 }
+            pos = if endBogus < n { endBogus + 1 } else { n }
+            continue
+        }
+
+        // Processing instruction / bogus comment: <? ... >
+        if next == '?' {
+            var endPi = pos + 2
+            while endPi < n && src[endPi] != '>' { endPi += 1 }
+            pos = if endPi < n { endPi + 1 } else { n }
+            continue
+        }
+
+        // End tag: </tagName ... >
+        if next == '/' {
+            var i = pos + 2
+            if i < n && isAlpha(src[i]) {
+                let tStart = i
+                while i < n && !isWs(src[i]) && src[i] != '>' && src[i] != '/' { i += 1 }
+                let tag = arena.internTagBytes(src, tStart, i - tStart)
+                while i < n && src[i] != '>' { i += 1 }
+                pos = if i < n { i + 1 } else { n }
+                tb.handleEndTag(mut &arena, tag)
+            } else {
+                // Bogus end tag
+                while i < n && src[i] != '>' { i += 1 }
+                pos = if i < n { i + 1 } else { n }
+            }
+            continue
+        }
+
+        // Not a valid tag start -> literal '<' text
+        if !isAlpha(next) {
+            let sl = makeTextSlice(mut &arena, bufId, src, pos, pos + 1, false, false)
+            tb.insertText(mut &arena, sl, false)
+            pos += 1
+            continue
+        }
+
+        // Start tag: <tagName attrs... [/]>
+        let tStart = pos + 1
+        var i = tStart
+        while i < n && !isWs(src[i]) && src[i] != '>' && src[i] != '/' { i += 1 }
+        let tLen = i - tStart
+        let tag = arena.internTagBytes(src, tStart, tLen)
+        let isCustom = dom.isCustomTagBytes(src, tStart, tLen)
+
+        tb.applyImplicitRules(mut &arena, tag)
+
+        // Reuse existing html/head/body nodes if duplicate tag appears
+        var nodeId = dom.NONE_NODE
+        var reusedRoot = false
+        if tag == dom.TAG_HTML && tb.htmlId != dom.NONE_NODE {
+            nodeId = tb.htmlId
+            reusedRoot = true
+        } else if tag == dom.TAG_HEAD && tb.headId != dom.NONE_NODE {
+            nodeId = tb.headId
+            reusedRoot = true
+        } else if tag == dom.TAG_BODY && tb.bodyId != dom.NONE_NODE {
+            nodeId = tb.bodyId
+            reusedRoot = true
+        } else {
+            var extraFlags = u16(0)
+            if isCustom { extraFlags |= dom.FLAG_IS_CUSTOM }
+            if tb.svgDepth > 0 || tag == dom.TAG_SVG { extraFlags |= dom.FLAG_SVG_NS }
+            nodeId = arena.allocElement(tag, extraFlags)
+            if tag == dom.TAG_HTML {
+                arena.appendChild(tb.docId, nodeId)
+                tb.htmlId = nodeId
+            } else if tag == dom.TAG_HEAD {
+                arena.appendChild(tb.htmlId, nodeId)
+                tb.headId = nodeId
+            } else if tag == dom.TAG_BODY {
+                arena.appendChild(tb.htmlId, nodeId)
+                tb.bodyId = nodeId
+                tb.inBody = true
+            } else {
+                tb.insertNode(mut &arena, nodeId, tag)
+            }
+        }
+
+        // Track link/meta info directly during attribute loop (zero extra lookup!)
+        var linkIsStylesheet = false
+        var linkHref = dom.emptySlice()
+        var linkMedia = dom.emptySlice()
+        var metaName = dom.emptySlice()
+        var metaContent = dom.emptySlice()
+        var metaCharset = dom.emptySlice()
+        var selfClosing = false
+
+        // Parse attributes
+        while i < n {
+            while i < n && isWs(src[i]) { i += 1 }
+            if i >= n { break }
+            if src[i] == '>' {
+                i += 1
+                break
+            }
+            if src[i] == '/' {
+                if i + 1 < n && src[i + 1] == '>' {
+                    selfClosing = true
+                    i += 2
+                    break
+                }
+                i += 1
+                continue
+            }
+            let aStart = i
+            while i < n && !isWs(src[i]) && src[i] != '=' && src[i] != '>' && src[i] != '/' { i += 1 }
+            let aLen = i - aStart
+            if aLen == 0 {
+                i += 1
+                continue
+            }
+            let attrId = arena.internAttrBytes(src, aStart, aLen)
+
+            while i < n && isWs(src[i]) { i += 1 }
+            var valSlice = dom.emptySlice()
+            var rawValStart = 0
+            var rawValEnd = 0
+            var rawValHasAmp = false
+            if i < n && src[i] == '=' {
+                i += 1
+                while i < n && isWs(src[i]) { i += 1 }
+                if i < n && (src[i] == '"' || src[i] == '\'') {
+                    let q = src[i]
+                    i += 1
+                    let vStart = i
+                    let vScan = scanQuotedAttr(src, vStart, n, q)
+                    rawValStart = vStart
+                    rawValEnd = vScan.end
+                    rawValHasAmp = vScan.hasAmp
+                    valSlice = makeTextSlice(mut &arena, bufId, src, vStart, vScan.end, vScan.hasAmp, true)
+                    i = if vScan.end < n { vScan.end + 1 } else { n }
+                } else {
+                    let vStart = i
+                    let vScan = scanUnquotedAttr(src, vStart, n)
+                    rawValStart = vStart
+                    rawValEnd = vScan.end
+                    rawValHasAmp = vScan.hasAmp
+                    valSlice = makeTextSlice(mut &arena, bufId, src, vStart, vScan.end, vScan.hasAmp, true)
+                    i = vScan.end
+                }
+            }
+
+            // Per HTML5 spec: duplicate attributes on the same element are ignored (first wins)
+            if arena.getAttr(nodeId, attrId).isNone() {
+                arena.addAttrFast(nodeId, attrId, valSlice)
+                if attrId == dom.ATTR_ID && valSlice.len > u32(0) {
+                    if !rawValHasAmp {
+                        arena.indexIdFromBytes(nodeId, src, rawValStart, rawValEnd - rawValStart)
+                    } else {
+                        arena.indexIdIfDoc(nodeId, valSlice)
+                    }
+                }
+                if tag == dom.TAG_LINK {
+                    if attrId == dom.ATTR_REL && !rawValHasAmp && hasStylesheetToken(src, rawValStart, rawValEnd) {
+                        linkIsStylesheet = true
+                    } else if attrId == dom.ATTR_HREF {
+                        linkHref = valSlice
+                    } else if attrId == dom.ATTR_MEDIA {
+                        linkMedia = valSlice
+                    }
+                } else if tag == dom.TAG_META {
+                    if attrId == dom.ATTR_NAME { metaName = valSlice }
+                    else if attrId == dom.ATTR_CONTENT { metaContent = valSlice }
+                    else if attrId == dom.ATTR_CHARSET { metaCharset = valSlice }
+                }
+            }
+        }
+        pos = i
+
+        // Record collected metadata/resource nodes
+        if tag == dom.TAG_LINK && linkIsStylesheet && linkHref.len > u32(0) {
+            append(mut &tb.stylesheets, StylesheetLink{nodeId: nodeId, href: linkHref, media: linkMedia})
+        } else if tag == dom.TAG_META && (metaName.len > u32(0) || metaCharset.len > u32(0)) {
+            append(mut &tb.metas, MetaEntry{nodeId: nodeId, name: metaName, content: metaContent, charset: metaCharset})
+        } else if tag == dom.TAG_STYLE {
+            append(mut &tb.styleNodes, nodeId)
+        } else if tag == dom.TAG_SCRIPT {
+            append(mut &tb.scriptNodes, nodeId)
+        } else if tag == dom.TAG_TITLE && tb.titleNodeId == dom.NONE_NODE {
+            tb.titleNodeId = nodeId
+        }
+
+        if reusedRoot { continue }
+
+        // Foreign SVG self-closing or HTML void elements don't push onto open stack
+        let isVoid = if tb.svgDepth > 0 { selfClosing } else { isVoidTag(tag) || (tag == dom.TAG_SVG && selfClosing) }
+        if isVoid { continue }
+
+        // Rawtext (<script>, <style>, <iframe>, <noscript>) & RCDATA (<title>, <textarea>)
+        if tb.svgDepth == 0 && (isRawTextTag(tag) || isRcdataTag(tag)) {
+            let rName = rawTagName(tag)
+            let rEnd = scanRawEnd(src, pos, n, &rName)
+            if rEnd > pos {
+                var rSlice = dom.emptySlice()
+                if isRcdataTag(tag) {
+                    // Check for '&' via fast scan
+                    var rHasAmp = false
+                    for k in pos..rEnd {
+                        if src[k] == '&' { rHasAmp = true; break }
+                    }
+                    rSlice = makeTextSlice(mut &arena, bufId, src, pos, rEnd, rHasAmp, false)
+                } else {
+                    // Rawtext: NEVER decode entities! Always zero-copy when bufId > 0!
+                    rSlice = makeTextSlice(mut &arena, bufId, src, pos, rEnd, false, false)
+                }
+                let tn = arena.allocText(rSlice)
+                arena.appendChild(nodeId, tn)
+            }
+            // Skip closing tag `</tag...>` if present
+            if rEnd < n {
+                var closeEnd = rEnd + 2 + len(rName)
+                while closeEnd < n && src[closeEnd] != '>' { closeEnd += 1 }
+                pos = if closeEnd < n { closeEnd + 1 } else { n }
+            } else {
+                pos = n
+            }
+            continue
+        }
+
+        if tag == dom.TAG_SVG { tb.svgDepth += 1 }
+        tb.pushOpen(nodeId, tag)
+    }
+
+    // Ensure minimal standards tree even on empty input
+    tb.ensureBody(mut &arena)
+
+    let emptyU32A: []u32 = []
+    let emptyU32B: []u32 = []
+    let emptySs: []StylesheetLink = []
+    let emptyMs: []MetaEntry = []
+    return ParseResult{
+        docId: tb.docId,
+        htmlId: tb.htmlId,
+        headId: tb.headId,
+        bodyId: tb.bodyId,
+        titleNodeId: tb.titleNodeId,
+        hasDoctype: tb.hasDoctype,
+        styleNodes: replace(mut &tb.styleNodes, emptyU32A),
+        scriptNodes: replace(mut &tb.scriptNodes, emptyU32B),
+        stylesheets: replace(mut &tb.stylesheets, emptySs),
+        metas: replace(mut &tb.metas, emptyMs),
+        nodeCount: arena.nodeCount()
+    }
+}
+
+/// Parses an owned byte buffer, registering it into `arena` for zero-copy slices (`bufId > 0`).
+pub fn parseHtmlOwned(arena: mut &dom.DomArena, src: []byte): ParseResult {
+    let bufId = arena.nextBufId()
+    let res = parseHtml(mut &arena, bufId, &src)
+    let _registered = arena.registerBytes(src)
+    return res
+}
+
+/// Parses an HTML string into `arena` with zero-copy byte buffer ownership.
+pub fn parseHtmlStr(arena: mut &dom.DomArena, html: &str): ParseResult {
+    return parseHtmlOwned(mut &arena, strToBytes(html))
+}
+
+/// Parses a sealed SHARE_RO `shm.RoBuf`, registering it directly into `arena` for zero-copy CoW slices.
+pub fn parseHtmlRoBuf(arena: mut &dom.DomArena, buf: shm.RoBuf): ParseResult {
+    let n = buf.len()
+    let scanCopy = if n > 0 { buf.sliceCopy(0, n) } else { [] }
+    let bufId = arena.registerRoBuf(buf)
+    return parseHtml(mut &arena, bufId, &scanCopy)
+}

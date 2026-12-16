@@ -1,0 +1,1442 @@
+// wasm_vm: Pure-Lexell WebAssembly 1.0 MVP Binary Decoder, Validator, and
+// Single-Pass Pre-Decoded Bytecode Interpreter (zero JIT, zero unsafe).
+//
+// Performance design:
+// - Single linear pass on load decodes all LEB128 immediates into compact 16-byte
+//   `WasmInsn` value records, computes per-function `maxStack`, and pre-resolves every
+//   structured control-flow branch target into a flat `[]u32` jump table.
+// - Zero runtime block scanning, zero runtime label stack, zero runtime LEB128 decoding.
+// - Unboxed flat `[]int` operand+local stack (all i32/i64/f32/f64 values fit in 64 bits;
+//   i32 values stay canonically sign-extended so signed ops/comparisons need zero masking).
+// - Flat `match op` jump-table dispatch with deterministic fuel/op quota (`maxOps`).
+
+import "binary"
+import "math"
+
+// ---------------------------------------------------------------- public types & constants
+
+pub const WASM_PAGE_SIZE: int = 65536
+pub const DEFAULT_MAX_OPS: int = 100000000
+const MAX_CALL_DEPTH: int = 1024
+const MAX_MEM_PAGES_CAP: int = 4096
+const MAX_FUNC_LOCALS: int = 65536
+const INT64_MIN: int = 1 << 63
+
+pub const VAL_I32: byte = 0x7F
+pub const VAL_I64: byte = 0x7E
+pub const VAL_F32: byte = 0x7D
+pub const VAL_F64: byte = 0x7C
+
+pub type WasmVal = value closed {
+    I32(i32)
+    I64(int)
+    F32(float)
+    F64(float)
+}
+
+pub type HostImportFn = fn(mut &WasmInstance, &[WasmVal]): Result[[]WasmVal, str]
+
+pub type HostImport = record {
+    pub module: str
+    pub name: str
+    pub handler: HostImportFn
+}
+
+// ---------------------------------------------------------------- internal IR & metadata
+
+const EXTERN_FUNC: byte = 0x00; const EXTERN_TABLE: byte = 0x01
+const EXTERN_MEM: byte = 0x02;  const EXTERN_GLOBAL: byte = 0x03
+const CTRL_FUNC: byte = 0; const CTRL_BLOCK: byte = 1
+const CTRL_LOOP: byte = 2; const CTRL_IF: byte = 3
+
+const OP_BR_UNCOND: u16 = 0x100   // else -> end unconditional jump
+const OP_RETURN_IF: u16 = 0x101   // br_if targeting function root
+const OP_BR_IF_FAST: u16 = 0x102  // br_if with arity==0 && dropCount==0
+
+type FuncType = record { params: []byte; results: []byte }
+type WasmInsn = value record { op: u16; flags: u16; immA: u32; immB: int }
+type BrTarget = value record { targetPc: u32; dropCount: u32; arity: u16; isReturn: bool }
+type BrRange = value record { start: u32; count: u32; defIdx: u32 }
+type WasmGlobal = value record { valType: byte; mutable: bool; val: int }
+type ExportEntry = value record { kind: byte; index: u32 }
+type CallFrame = value record { funcIdx: int; pc: int; bp: int; callerSp: int; numResults: int }
+type InitExpr = value record { val: int; valType: byte; isGlobal: bool; globalIdx: u32 }
+
+type WasmFunc = record {
+    typeIdx: u32; numParams: int; numResults: int; numLocals: int; maxStack: int
+    code: []WasmInsn; jumpTable: []u32; brTargets: []BrTarget; brRanges: []BrRange
+}
+
+type ImportFuncSlot = record {
+    module: str; name: str; typeIdx: u32; hasHandler: bool; handler: Option[HostImportFn]
+}
+
+type ElemSeg = record { offsetVal: int; isGlobal: bool; globalIdx: u32; funcIndices: []u32 }
+type DataSeg = record { offsetVal: int; isGlobal: bool; globalIdx: u32; bytes: []byte }
+
+type CtrlFrame = record {
+    kind: byte; startPc: u32; entryDepth: int; paramCount: int; resultCount: int; arity: int
+    ifJumpIdx: int; elseJumpIdx: int; hasElse: bool; outerUnreachable: bool
+    jumpPatches: []int; brPatches: []int
+}
+
+pub type WasmInstance = record {
+    types: []FuncType; importedFuncs: []ImportFuncSlot; funcs: []WasmFunc
+    globals: []WasmGlobal; exports: SecureMap[str, ExportEntry]; exportOrder: []str
+    hasMem: bool; mem: []byte; memMinPages: int; memMaxPages: int
+    hasTable: bool; table: []int; tableMax: int
+    hasStart: bool; startFunc: u32
+    stack: []int; sp: int; frames: []CallFrame
+    maxOps: int; opsCount: int
+}
+
+// ---------------------------------------------------------------- low-level bit & math helpers
+
+fn sext32(v: int): int { return (v << 32) >> 32 }
+fn sext8(v: int): int { return (v << 56) >> 56 }
+fn sext16(v: int): int { return (v << 48) >> 48 }
+fn isValType(b: byte): bool { return b == VAL_I32 || b == VAL_I64 || b == VAL_F32 || b == VAL_F64 }
+
+fn intToU64(x: int): u64 {
+    return u64(x & 0xffffffff) | (u64((x >> 32) & 0xffffffff) << 32)
+}
+
+fn u64ToInt(x: u64): int {
+    return int(x & u64(0xffffffff)) | (int((x >> 32) & u64(0xffffffff)) << 32)
+}
+
+fn clz32(v: int): int {
+    var u = v & 0xffffffff
+    if u == 0 { return 32 }
+    var n = 0
+    if (u & 0xffff0000) == 0 { n += 16; u = u << 16 }
+    if (u & 0xff000000) == 0 { n += 8; u = u << 8 }
+    if (u & 0xf0000000) == 0 { n += 4; u = u << 4 }
+    if (u & 0xc0000000) == 0 { n += 2; u = u << 2 }
+    if (u & 0x80000000) == 0 { n += 1 }
+    return n
+}
+
+fn ctz32(v: int): int {
+    var u = v & 0xffffffff
+    if u == 0 { return 32 }
+    var n = 0
+    if (u & 0x0000ffff) == 0 { n += 16; u = u >> 16 }
+    if (u & 0x000000ff) == 0 { n += 8; u = u >> 8 }
+    if (u & 0x0000000f) == 0 { n += 4; u = u >> 4 }
+    if (u & 0x00000003) == 0 { n += 2; u = u >> 2 }
+    if (u & 0x00000001) == 0 { n += 1 }
+    return n
+}
+
+fn popcnt32(v: int): int {
+    var u = v & 0xffffffff
+    var c = 0
+    while u != 0 { u = u & (u - 1); c += 1 }
+    return c
+}
+
+fn clz64(v: int): int {
+    if v == 0 { return 64 }
+    let hi = (v >> 32) & 0xffffffff
+    return if hi != 0 { clz32(hi) } else { 32 + clz32(v & 0xffffffff) }
+}
+
+fn ctz64(v: int): int {
+    if v == 0 { return 64 }
+    let lo = v & 0xffffffff
+    return if lo != 0 { ctz32(lo) } else { 32 + ctz32((v >> 32) & 0xffffffff) }
+}
+
+fn popcnt64(v: int): int { return popcnt32(v & 0xffffffff) + popcnt32((v >> 32) & 0xffffffff) }
+
+fn rotl32(a: int, b: int): int {
+    let s = b & 31
+    if s == 0 { return sext32(a) }
+    let u = a & 0xffffffff
+    return sext32(((u << s) | (u >> (32 - s))) & 0xffffffff)
+}
+
+fn rotr32(a: int, b: int): int {
+    let s = b & 31
+    if s == 0 { return sext32(a) }
+    let u = a & 0xffffffff
+    return sext32(((u >> s) | (u << (32 - s))) & 0xffffffff)
+}
+
+fn rotl64(a: int, b: int): int {
+    let s = b & 63
+    if s == 0 { return a }
+    let u = intToU64(a)
+    return u64ToInt((u << s) | (u >> (64 - s)))
+}
+
+fn rotr64(a: int, b: int): int {
+    let s = b & 63
+    if s == 0 { return a }
+    let u = intToU64(a)
+    return u64ToInt((u >> s) | (u << (64 - s)))
+}
+
+fn wasmMinFloat(a: float, b: float): float {
+    if a.isNaN() || b.isNaN() { return math.nan() }
+    if a == 0.0f && b == 0.0f {
+        return if math.bitsOf(a) < 0 || math.bitsOf(b) < 0 { -0.0f } else { 0.0f }
+    }
+    return if a < b { a } else { b }
+}
+
+fn wasmMaxFloat(a: float, b: float): float {
+    if a.isNaN() || b.isNaN() { return math.nan() }
+    if a == 0.0f && b == 0.0f {
+        return if math.bitsOf(a) < 0 && math.bitsOf(b) < 0 { -0.0f } else { 0.0f }
+    }
+    return if a > b { a } else { b }
+}
+
+fn u64ToFloat(v: int): float {
+    if v >= 0 { return float(v) }
+    let u = intToU64(v)
+    return float(int((u >> 1) | (u & u64(1)))) * 2.0f
+}
+
+fn truncToI32S(x: float): Result[int, str] {
+    if x.isNaN() { return Err("wasm trap: invalid conversion to integer") }
+    let t = x.trunc()
+    if t < -2147483648.0f || t > 2147483647.0f { return Err("wasm trap: integer overflow") }
+    return Ok(sext32(int(t)))
+}
+
+fn truncToI32U(x: float): Result[int, str] {
+    if x.isNaN() { return Err("wasm trap: invalid conversion to integer") }
+    let t = x.trunc()
+    if t < 0.0f || t > 4294967295.0f { return Err("wasm trap: integer overflow") }
+    return Ok(sext32(int(t)))
+}
+
+fn truncToI64S(x: float): Result[int, str] {
+    if x.isNaN() { return Err("wasm trap: invalid conversion to integer") }
+    let t = x.trunc()
+    if t < -9223372036854775808.0f || t >= 9223372036854775808.0f { return Err("wasm trap: integer overflow") }
+    return Ok(int(t))
+}
+
+fn truncToI64U(x: float): Result[int, str] {
+    if x.isNaN() { return Err("wasm trap: invalid conversion to integer") }
+    let t = x.trunc()
+    if t < 0.0f || t >= 18446744073709551616.0f { return Err("wasm trap: integer overflow") }
+    if t < 9223372036854775808.0f { return Ok(int(t)) }
+    return Ok(int(t - 9223372036854775808.0f) | INT64_MIN)
+}
+
+fn funcTypesEqual(a: &FuncType, b: &FuncType): bool {
+    if len(a.params) != len(b.params) || len(a.results) != len(b.results) { return false }
+    for i in 0..len(a.params) { if a.params[i] != b.params[i] { return false } }
+    for i in 0..len(a.results) { if a.results[i] != b.results[i] { return false } }
+    return true
+}
+
+fn unboxVal(v: WasmVal, expected: byte): Result[int, str] {
+    return match v {
+        WasmVal.I32(x) { if expected != VAL_I32 { Err("wasm: arg type mismatch") } else { Ok(sext32(int(x))) } }
+        WasmVal.I64(x) { if expected != VAL_I64 { Err("wasm: arg type mismatch") } else { Ok(x) } }
+        WasmVal.F32(x) { if expected != VAL_F32 { Err("wasm: arg type mismatch") } else { Ok(math.bitsOf32Int(x)) } }
+        WasmVal.F64(x) { if expected != VAL_F64 { Err("wasm: arg type mismatch") } else { Ok(math.bitsOf(x)) } }
+    }
+}
+
+fn boxVal(raw: int, vt: byte): WasmVal {
+    if vt == VAL_I32 { return WasmVal.I32(i32(sext32(raw))) }
+    if vt == VAL_I64 { return WasmVal.I64(raw) }
+    if vt == VAL_F32 { return WasmVal.F32(math.fromBits32Int(raw)) }
+    return WasmVal.F64(math.fromBits(raw))
+}
+
+// ---------------------------------------------------------------- LEB128 & binary reader
+
+fn readByte(src: &[byte], pos: mut &int, end: int): Result[byte, str] {
+    if pos >= end { return Err("wasm: unexpected EOF") }
+    let b = src[pos]; pos += 1
+    return Ok(b)
+}
+
+fn readUleb32(src: &[byte], pos: mut &int, end: int): Result[int, str] {
+    var result = 0
+    var shift = 0
+    for i in 0..5 {
+        if pos >= end { return Err("wasm: truncated uleb32") }
+        let b = int(src[pos]); pos += 1
+        if i == 4 && (b & 0xf0) != 0 { return Err("wasm: uleb32 overflow") }
+        result |= (b & 0x7f) << shift
+        if (b & 0x80) == 0 { return Ok(result) }
+        shift += 7
+    }
+    return Err("wasm: uleb32 too long")
+}
+
+fn readSleb32(src: &[byte], pos: mut &int, end: int): Result[int, str] {
+    var result = 0
+    var shift = 0
+    for i in 0..5 {
+        if pos >= end { return Err("wasm: truncated sleb32") }
+        let b = int(src[pos]); pos += 1
+        if i == 4 {
+            if (b & 0x80) != 0 { return Err("wasm: sleb32 too long") }
+            let signBit = (b & 0x08) != 0
+            let upper = b & 0x70
+            if (!signBit && upper != 0) || (signBit && upper != 0x70) { return Err("wasm: sleb32 overflow") }
+        }
+        result |= (b & 0x7f) << shift
+        shift += 7
+        if (b & 0x80) == 0 {
+            if shift < 32 && (b & 0x40) != 0 { result |= (~0) << shift }
+            return Ok(sext32(result))
+        }
+    }
+    return Err("wasm: sleb32 too long")
+}
+
+fn readSleb64(src: &[byte], pos: mut &int, end: int): Result[int, str] {
+    var result = 0
+    var shift = 0
+    for i in 0..10 {
+        if pos >= end { return Err("wasm: truncated sleb64") }
+        let b = int(src[pos]); pos += 1
+        if i == 9 && b != 0x00 && b != 0x7f { return Err("wasm: sleb64 overflow") }
+        result |= (b & 0x7f) << shift
+        shift += 7
+        if (b & 0x80) == 0 {
+            if shift < 64 && (b & 0x40) != 0 { result |= (~0) << shift }
+            return Ok(result)
+        }
+    }
+    return Err("wasm: sleb64 too long")
+}
+
+fn readName(src: &[byte], pos: mut &int, end: int): Result[str, str] {
+    let n = try readUleb32(src, pos, end)
+    if n < 0 || pos + n > end { return Err("wasm: truncated name string") }
+    let s = strFromBytes(&src[pos..pos + n])
+    pos += n
+    return Ok(s)
+}
+
+fn readLimits(src: &[byte], pos: mut &int, end: int, capMax: int): Result[[]int, str] {
+    let flags = try readByte(src, pos, end)
+    if flags != byte(0x00) && flags != byte(0x01) { return Err("wasm: invalid limits flags") }
+    let minVal = try readUleb32(src, pos, end)
+    if minVal > capMax { return Err("wasm: limits min exceeds cap") }
+    var maxVal = capMax
+    if flags == byte(0x01) {
+        maxVal = try readUleb32(src, pos, end)
+        if maxVal < minVal || maxVal > capMax { return Err("wasm: invalid limits max") }
+    }
+    return Ok([minVal, maxVal])
+}
+
+fn readInitExpr(src: &[byte], pos: mut &int, end: int, globals: &[WasmGlobal]): Result[InitExpr, str] {
+    let op = try readByte(src, pos, end)
+    var out = InitExpr{val: 0, valType: VAL_I32, isGlobal: false, globalIdx: u32(0)}
+    if op == byte(0x41) {
+        out.val = try readSleb32(src, pos, end); out.valType = VAL_I32
+    } else if op == byte(0x42) {
+        out.val = try readSleb64(src, pos, end); out.valType = VAL_I64
+    } else if op == byte(0x43) {
+        if pos + 4 > end { return Err("wasm: truncated f32 init expr") }
+        out.val = binary.readU32LE(src, pos); pos += 4; out.valType = VAL_F32
+    } else if op == byte(0x44) {
+        if pos + 8 > end { return Err("wasm: truncated f64 init expr") }
+        out.val = binary.readI64LE(src, pos); pos += 8; out.valType = VAL_F64
+    } else if op == byte(0x23) {
+        let gIdx = try readUleb32(src, pos, end)
+        if gIdx >= len(globals) { return Err("wasm: init expr global index out of bounds") }
+        out.val = globals[gIdx].val; out.valType = globals[gIdx].valType
+        out.isGlobal = true; out.globalIdx = u32(gIdx)
+    } else {
+        return Err("wasm: unsupported init expr opcode 0x" + intToStr(int(op)))
+    }
+    if (try readByte(src, pos, end)) != byte(0x0B) { return Err("wasm: init expr missing end") }
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------- single-pass bytecode decoder & jump-table builder
+
+fn decodeFuncBody(
+    src: &[byte], bodyStart: int, bodyEnd: int, typeIdx: u32,
+    types: &[FuncType], allFuncTypeIdxs: &[u32], globals: &[WasmGlobal],
+    hasMem: bool, hasTable: bool
+): Result[WasmFunc, str] {
+    var pos = bodyStart
+    let fnType = &types[int(typeIdx)]
+    let numParams = len(fnType.params)
+    let numResults = len(fnType.results)
+
+    let localGroupCount = try readUleb32(src, mut &pos, bodyEnd)
+    var numLocals = numParams
+    for lg in 0..localGroupCount {
+        let cnt = try readUleb32(src, mut &pos, bodyEnd)
+        let vt = try readByte(src, mut &pos, bodyEnd)
+        if !isValType(vt) { return Err("wasm: invalid local value type") }
+        if cnt > MAX_FUNC_LOCALS || numLocals + cnt > MAX_FUNC_LOCALS { return Err("wasm: too many locals") }
+        numLocals += cnt
+    }
+
+    var code: []WasmInsn = []
+    var jumpTable: []u32 = []
+    var brTargets: []BrTarget = []
+    var brRanges: []BrRange = []
+    var ctrl: []CtrlFrame = []
+    append(mut &ctrl, CtrlFrame{
+        kind: CTRL_FUNC, startPc: u32(0), entryDepth: 0, paramCount: 0,
+        resultCount: numResults, arity: numResults, ifJumpIdx: -1, elseJumpIdx: -1,
+        hasElse: false, outerUnreachable: false, jumpPatches: [], brPatches: [],
+    })
+
+    var curDepth = 0
+    var maxStack = numResults + 4
+    var unreachable = false
+    let totalFuncs = len(allFuncTypeIdxs)
+    let totalGlobals = len(globals)
+
+    while pos < bodyEnd {
+        let op = int(src[pos]); pos += 1
+
+        if op == 0x00 { // unreachable
+            append(mut &code, WasmInsn{op: u16(0x00), flags: u16(0), immA: u32(0), immB: 0})
+            unreachable = true
+            continue
+        }
+        if op == 0x01 { continue } // nop
+        if op == 0x02 || op == 0x03 || op == 0x04 { // block, loop, if
+            let btByte = try readByte(src, mut &pos, bodyEnd)
+            var bParams = 0; var bResults = 0
+            if btByte == byte(0x40) { }
+            else if isValType(btByte) { bResults = 1 }
+            else {
+                pos -= 1
+                let tidx = try readSleb32(src, mut &pos, bodyEnd)
+                if tidx < 0 || tidx >= len(types) { return Err("wasm: invalid block type") }
+                bParams = len(types[tidx].params); bResults = len(types[tidx].results)
+            }
+            if op == 0x04 && !unreachable {
+                if curDepth < 1 { return Err("wasm: stack underflow on if") }
+                curDepth -= 1
+            }
+            if !unreachable && curDepth < bParams { return Err("wasm: stack underflow on block params") }
+            let entryDepth = if unreachable { 0 } else { curDepth - bParams }
+            var ifJIdx = -1
+            if op == 0x04 {
+                ifJIdx = len(jumpTable)
+                append(mut &jumpTable, u32(0))
+                append(mut &code, WasmInsn{op: u16(0x04), flags: u16(0), immA: u32(ifJIdx), immB: 0})
+            }
+            let cKind = if op == 0x02 { CTRL_BLOCK } else if op == 0x03 { CTRL_LOOP } else { CTRL_IF }
+            append(mut &ctrl, CtrlFrame{
+                kind: cKind, startPc: u32(len(code)), entryDepth: entryDepth,
+                paramCount: bParams, resultCount: bResults,
+                arity: if op == 0x03 { bParams } else { bResults },
+                ifJumpIdx: ifJIdx, elseJumpIdx: -1, hasElse: false,
+                outerUnreachable: unreachable, jumpPatches: [], brPatches: [],
+            })
+            continue
+        }
+        if op == 0x05 { // else
+            if len(ctrl) == 0 { return Err("wasm: unexpected else") }
+            let topIdx = len(ctrl) - 1
+            if ctrl[topIdx].kind != CTRL_IF || ctrl[topIdx].hasElse { return Err("wasm: else without if") }
+            let eJIdx = len(jumpTable)
+            append(mut &jumpTable, u32(0))
+            append(mut &code, WasmInsn{op: OP_BR_UNCOND, flags: u16(0), immA: u32(eJIdx), immB: 0})
+            jumpTable[ctrl[topIdx].ifJumpIdx] = u32(len(code))
+            ctrl[topIdx].elseJumpIdx = eJIdx
+            ctrl[topIdx].hasElse = true
+            curDepth = ctrl[topIdx].entryDepth + ctrl[topIdx].paramCount
+            unreachable = ctrl[topIdx].outerUnreachable
+            continue
+        }
+        if op == 0x0B { // end
+            if len(ctrl) == 0 { return Err("wasm: unexpected end") }
+            let frame = pop(mut &ctrl)
+            let endPc = u32(len(code))
+            if frame.kind == CTRL_IF {
+                if frame.hasElse { jumpTable[frame.elseJumpIdx] = endPc }
+                else {
+                    if frame.paramCount != frame.resultCount { return Err("wasm: if without else arity mismatch") }
+                    jumpTable[frame.ifJumpIdx] = endPc
+                }
+            }
+            for i in 0..len(frame.jumpPatches) { jumpTable[frame.jumpPatches[i]] = endPc }
+            for i in 0..len(frame.brPatches) { brTargets[frame.brPatches[i]].targetPc = endPc }
+            if frame.kind == CTRL_FUNC {
+                append(mut &code, WasmInsn{op: u16(0x0F), flags: u16(numResults), immA: u32(0), immB: 0})
+                if pos != bodyEnd { return Err("wasm: trailing bytes after function end") }
+                break
+            }
+            curDepth = frame.entryDepth + frame.resultCount
+            if curDepth > maxStack { maxStack = curDepth }
+            unreachable = frame.outerUnreachable
+            continue
+        }
+        if op == 0x0C || op == 0x0D { // br, br_if
+            let depth = try readUleb32(src, mut &pos, bodyEnd)
+            if depth >= len(ctrl) { return Err("wasm: branch depth out of bounds") }
+            let tIdx = len(ctrl) - 1 - depth
+            if op == 0x0D && !unreachable {
+                if curDepth < 1 { return Err("wasm: stack underflow on br_if") }
+                curDepth -= 1
+            }
+            let arity = ctrl[tIdx].arity
+            var dropCnt = 0
+            if !unreachable {
+                dropCnt = curDepth - ctrl[tIdx].entryDepth - arity
+                if dropCnt < 0 { return Err("wasm: stack underflow on branch") }
+            }
+            if ctrl[tIdx].kind == CTRL_FUNC {
+                if op == 0x0C {
+                    append(mut &code, WasmInsn{op: u16(0x0F), flags: u16(numResults), immA: u32(0), immB: 0})
+                    unreachable = true
+                } else {
+                    append(mut &code, WasmInsn{op: OP_RETURN_IF, flags: u16(numResults), immA: u32(0), immB: 0})
+                }
+                continue
+            }
+            let jIdx = len(jumpTable)
+            if ctrl[tIdx].kind == CTRL_LOOP { append(mut &jumpTable, ctrl[tIdx].startPc) }
+            else { append(mut &jumpTable, u32(0)); append(mut &ctrl[tIdx].jumpPatches, jIdx) }
+            if op == 0x0C {
+                append(mut &code, WasmInsn{op: u16(0x0C), flags: u16(arity), immA: u32(jIdx), immB: dropCnt})
+                unreachable = true
+            } else if arity == 0 && dropCnt == 0 {
+                append(mut &code, WasmInsn{op: OP_BR_IF_FAST, flags: u16(0), immA: u32(jIdx), immB: 0})
+            } else {
+                append(mut &code, WasmInsn{op: u16(0x0D), flags: u16(arity), immA: u32(jIdx), immB: dropCnt})
+            }
+            continue
+        }
+        if op == 0x0E { // br_table
+            let tblCount = try readUleb32(src, mut &pos, bodyEnd)
+            if tblCount > 65536 { return Err("wasm: br_table too large") }
+            if !unreachable {
+                if curDepth < 1 { return Err("wasm: stack underflow on br_table") }
+                curDepth -= 1
+            }
+            let startIdx = len(brTargets)
+            for bi in 0..tblCount + 1 {
+                let d = try readUleb32(src, mut &pos, bodyEnd)
+                if d >= len(ctrl) { return Err("wasm: br_table depth out of bounds") }
+                let tIdx = len(ctrl) - 1 - d
+                let arity = ctrl[tIdx].arity
+                var dropCnt = 0
+                if !unreachable {
+                    dropCnt = curDepth - ctrl[tIdx].entryDepth - arity
+                    if dropCnt < 0 { return Err("wasm: br_table stack underflow") }
+                }
+                let isRet = ctrl[tIdx].kind == CTRL_FUNC
+                let btIdx = len(brTargets)
+                append(mut &brTargets, BrTarget{
+                    targetPc: if ctrl[tIdx].kind == CTRL_LOOP { ctrl[tIdx].startPc } else { u32(0) },
+                    dropCount: u32(dropCnt), arity: u16(arity), isReturn: isRet,
+                })
+                if !isRet && ctrl[tIdx].kind != CTRL_LOOP { append(mut &ctrl[tIdx].brPatches, btIdx) }
+            }
+            let rIdx = len(brRanges)
+            append(mut &brRanges, BrRange{start: u32(startIdx), count: u32(tblCount), defIdx: u32(startIdx + tblCount)})
+            append(mut &code, WasmInsn{op: u16(0x0E), flags: u16(0), immA: u32(rIdx), immB: 0})
+            unreachable = true
+            continue
+        }
+        if op == 0x0F { // return
+            if !unreachable && curDepth < numResults { return Err("wasm: stack underflow on return") }
+            append(mut &code, WasmInsn{op: u16(0x0F), flags: u16(numResults), immA: u32(0), immB: 0})
+            unreachable = true
+            continue
+        }
+        if op == 0x10 { // call
+            let fIdx = try readUleb32(src, mut &pos, bodyEnd)
+            if fIdx >= totalFuncs { return Err("wasm: call function index out of bounds") }
+            let cType = &types[int(allFuncTypeIdxs[fIdx])]
+            if !unreachable {
+                if curDepth < len(cType.params) { return Err("wasm: stack underflow on call") }
+                curDepth = curDepth - len(cType.params) + len(cType.results)
+                if curDepth > maxStack { maxStack = curDepth }
+            }
+            append(mut &code, WasmInsn{op: u16(0x10), flags: u16(0), immA: u32(fIdx), immB: 0})
+            continue
+        }
+        if op == 0x11 { // call_indirect
+            let tIdx = try readUleb32(src, mut &pos, bodyEnd)
+            if (try readByte(src, mut &pos, bodyEnd)) != byte(0x00) { return Err("wasm: call_indirect reserved != 0") }
+            if !hasTable || tIdx >= len(types) { return Err("wasm: invalid call_indirect") }
+            let cType = &types[tIdx]
+            if !unreachable {
+                if curDepth < len(cType.params) + 1 { return Err("wasm: stack underflow on call_indirect") }
+                curDepth = curDepth - len(cType.params) - 1 + len(cType.results)
+                if curDepth > maxStack { maxStack = curDepth }
+            }
+            append(mut &code, WasmInsn{op: u16(0x11), flags: u16(0), immA: u32(tIdx), immB: 0})
+            continue
+        }
+        if op == 0x1A { // drop
+            if !unreachable { if curDepth < 1 { return Err("wasm: underflow drop") }; curDepth -= 1 }
+            append(mut &code, WasmInsn{op: u16(0x1A), flags: u16(0), immA: u32(0), immB: 0})
+            continue
+        }
+        if op == 0x1B { // select
+            if !unreachable { if curDepth < 3 { return Err("wasm: underflow select") }; curDepth -= 2 }
+            append(mut &code, WasmInsn{op: u16(0x1B), flags: u16(0), immA: u32(0), immB: 0})
+            continue
+        }
+        if op == 0x20 || op == 0x21 || op == 0x22 { // local.get / set / tee
+            let lIdx = try readUleb32(src, mut &pos, bodyEnd)
+            if lIdx >= numLocals { return Err("wasm: local index out of bounds") }
+            if !unreachable {
+                if op == 0x20 { curDepth += 1; if curDepth > maxStack { maxStack = curDepth } }
+                else if op == 0x21 { if curDepth < 1 { return Err("wasm: underflow local.set") }; curDepth -= 1 }
+                else if curDepth < 1 { return Err("wasm: underflow local.tee") }
+            }
+            append(mut &code, WasmInsn{op: u16(op), flags: u16(0), immA: u32(lIdx), immB: 0})
+            continue
+        }
+        if op == 0x23 || op == 0x24 { // global.get / global.set
+            let gIdx = try readUleb32(src, mut &pos, bodyEnd)
+            if gIdx >= totalGlobals { return Err("wasm: global index out of bounds") }
+            if op == 0x24 && !globals[gIdx].mutable { return Err("wasm: global.set on immutable global") }
+            if !unreachable {
+                if op == 0x23 { curDepth += 1; if curDepth > maxStack { maxStack = curDepth } }
+                else { if curDepth < 1 { return Err("wasm: underflow global.set") }; curDepth -= 1 }
+            }
+            append(mut &code, WasmInsn{op: u16(op), flags: u16(0), immA: u32(gIdx), immB: 0})
+            continue
+        }
+        if op >= 0x28 && op <= 0x3E { // memory loads/stores
+            if !hasMem { return Err("wasm: memory op without memory") }
+            let align = try readUleb32(src, mut &pos, bodyEnd)
+            let offset = try readUleb32(src, mut &pos, bodyEnd)
+            let maxAlign = if op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31 || op == 0x3A || op == 0x3C { 0 }
+                else if op == 0x2E || op == 0x2F || op == 0x32 || op == 0x33 || op == 0x3B || op == 0x3D { 1 }
+                else if op == 0x29 || op == 0x2B || op == 0x37 || op == 0x39 { 3 }
+                else { 2 }
+            if align > maxAlign { return Err("wasm: memory alignment exceeds natural width") }
+            if !unreachable {
+                if op <= 0x35 { if curDepth < 1 { return Err("wasm: underflow load") } }
+                else { if curDepth < 2 { return Err("wasm: underflow store") }; curDepth -= 2 }
+            }
+            append(mut &code, WasmInsn{op: u16(op), flags: u16(0), immA: u32(offset), immB: 0})
+            continue
+        }
+        if op == 0x3F || op == 0x40 { // memory.size / memory.grow
+            if !hasMem { return Err("wasm: memory op without memory") }
+            if (try readByte(src, mut &pos, bodyEnd)) != byte(0x00) { return Err("wasm: memory reserved != 0") }
+            if !unreachable {
+                if op == 0x3F { curDepth += 1; if curDepth > maxStack { maxStack = curDepth } }
+                else if curDepth < 1 { return Err("wasm: underflow memory.grow") }
+            }
+            append(mut &code, WasmInsn{op: u16(op), flags: u16(0), immA: u32(0), immB: 0})
+            continue
+        }
+        if op >= 0x41 && op <= 0x44 { // constants
+            var cval = 0
+            if op == 0x41 { cval = try readSleb32(src, mut &pos, bodyEnd) }
+            else if op == 0x42 { cval = try readSleb64(src, mut &pos, bodyEnd) }
+            else if op == 0x43 {
+                if pos + 4 > bodyEnd { return Err("wasm: truncated f32.const") }
+                cval = binary.readU32LE(src, pos); pos += 4
+            } else {
+                if pos + 8 > bodyEnd { return Err("wasm: truncated f64.const") }
+                cval = binary.readI64LE(src, pos); pos += 8
+            }
+            if !unreachable { curDepth += 1; if curDepth > maxStack { maxStack = curDepth } }
+            append(mut &code, WasmInsn{op: u16(op), flags: u16(0), immA: u32(0), immB: cval})
+            continue
+        }
+        if op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7B) ||
+           (op >= 0x8B && op <= 0x91) || (op >= 0x99 && op <= 0x9F) || (op >= 0xA7 && op <= 0xC4) {
+            if !unreachable && curDepth < 1 { return Err("wasm: stack underflow on unary op") }
+            append(mut &code, WasmInsn{op: u16(op), flags: u16(0), immA: u32(0), immB: 0})
+            continue
+        }
+        if (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x66) || (op >= 0x6A && op <= 0x78) ||
+           (op >= 0x7C && op <= 0x8A) || (op >= 0x92 && op <= 0x98) || (op >= 0xA0 && op <= 0xA6) {
+            if !unreachable { if curDepth < 2 { return Err("wasm: underflow binary op") }; curDepth -= 1 }
+            append(mut &code, WasmInsn{op: u16(op), flags: u16(0), immA: u32(0), immB: 0})
+            continue
+        }
+        return Err("wasm: unsupported opcode 0x" + intToStr(op))
+    }
+
+    if len(ctrl) != 0 { return Err("wasm: unclosed control block in function body") }
+    return Ok(WasmFunc{
+        typeIdx: typeIdx, numParams: numParams, numResults: numResults, numLocals: numLocals,
+        maxStack: maxStack + 8, code: code, jumpTable: jumpTable, brTargets: brTargets, brRanges: brRanges,
+    })
+}
+
+// ---------------------------------------------------------------- module parser, validator & instantiation
+
+fn parseAndInstantiate(bytes: &[byte], imports: &[HostImport], execStart: bool): Result[WasmInstance, str] {
+    let n = len(bytes)
+    if n < 8 { return Err("wasm: binary shorter than 8-byte header") }
+    if bytes[0] != byte(0x00) || bytes[1] != byte(0x61) || bytes[2] != byte(0x73) || bytes[3] != byte(0x6D) {
+        return Err("wasm: invalid magic header")
+    }
+    if bytes[4] != byte(0x01) || bytes[5] != byte(0x00) || bytes[6] != byte(0x00) || bytes[7] != byte(0x00) {
+        return Err("wasm: unsupported version")
+    }
+
+    var pos = 8; var lastSecId = 0
+    var types: []FuncType = []; var importedFuncs: []ImportFuncSlot = []
+    var definedFuncTypeIdxs: []u32 = []; var allFuncTypeIdxs: []u32 = []
+    var funcs: []WasmFunc = []; var globals: []WasmGlobal = []
+    var exports = newSecureMap[str, ExportEntry](); var exportOrder: []str = []
+    var elemSegs: []ElemSeg = []; var dataSegs: []DataSeg = []
+    var hasMem = false; var memMinPages = 0; var memMaxPages = MAX_MEM_PAGES_CAP
+    var hasTable = false; var tableMin = 0; var tableMax = 65536
+    var hasStart = false; var startFunc = u32(0); var sawCodeSec = false
+
+    while pos < n {
+        let secId = int(bytes[pos]); pos += 1
+        let secSize = try readUleb32(bytes, mut &pos, n)
+        if secSize < 0 || pos + secSize > n { return Err("wasm: section length out of bounds") }
+        let secEnd = pos + secSize
+        if secId != 0 {
+            if secId > 11 { return Err("wasm: unknown section id " + intToStr(secId)) }
+            if secId <= lastSecId { return Err("wasm: sections out of order") }
+            lastSecId = secId
+        }
+
+        if secId == 0 {
+            let _cname = try readName(bytes, mut &pos, secEnd)
+            pos = secEnd
+        } else if secId == 1 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            for ti in 0..cnt {
+                if (try readByte(bytes, mut &pos, secEnd)) != byte(0x60) { return Err("wasm: invalid type form") }
+                let pCnt = try readUleb32(bytes, mut &pos, secEnd)
+                var params: []byte = []
+                for pi in 0..pCnt {
+                    let pt = try readByte(bytes, mut &pos, secEnd)
+                    if !isValType(pt) { return Err("wasm: invalid param type") }
+                    append(mut &params, pt)
+                }
+                let rCnt = try readUleb32(bytes, mut &pos, secEnd)
+                var results: []byte = []
+                for ri in 0..rCnt {
+                    let rt = try readByte(bytes, mut &pos, secEnd)
+                    if !isValType(rt) { return Err("wasm: invalid result type") }
+                    append(mut &results, rt)
+                }
+                append(mut &types, FuncType{params: params, results: results})
+            }
+        } else if secId == 2 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            for ii in 0..cnt {
+                let modName = try readName(bytes, mut &pos, secEnd)
+                let fieldName = try readName(bytes, mut &pos, secEnd)
+                let kind = try readByte(bytes, mut &pos, secEnd)
+                if kind == EXTERN_FUNC {
+                    let tIdx = try readUleb32(bytes, mut &pos, secEnd)
+                    if tIdx >= len(types) { return Err("wasm: import func type out of bounds") }
+                    var foundH: Option[HostImportFn] = None
+                    var hasH = false
+                    for h in 0..len(imports) {
+                        if imports[h].module == modName && imports[h].name == fieldName {
+                            foundH = Some(imports[h].handler); hasH = true; break
+                        }
+                    }
+                    append(mut &importedFuncs, ImportFuncSlot{
+                        module: modName, name: fieldName, typeIdx: u32(tIdx), hasHandler: hasH, handler: foundH,
+                    })
+                    append(mut &allFuncTypeIdxs, u32(tIdx))
+                } else if kind == EXTERN_TABLE {
+                    if (try readByte(bytes, mut &pos, secEnd)) != byte(0x70) { return Err("wasm: bad table elemtype") }
+                    let lim = try readLimits(bytes, mut &pos, secEnd, 65536)
+                    if hasTable { return Err("wasm: multiple tables") }
+                    hasTable = true; tableMin = lim[0]; tableMax = lim[1]
+                } else if kind == EXTERN_MEM {
+                    let lim = try readLimits(bytes, mut &pos, secEnd, 65536)
+                    if hasMem { return Err("wasm: multiple memories") }
+                    hasMem = true; memMinPages = lim[0]; memMaxPages = lim[1]
+                } else if kind == EXTERN_GLOBAL {
+                    let vt = try readByte(bytes, mut &pos, secEnd)
+                    let mb = try readByte(bytes, mut &pos, secEnd)
+                    if !isValType(vt) || (mb != byte(0x00) && mb != byte(0x01)) { return Err("wasm: bad import global") }
+                    append(mut &globals, WasmGlobal{valType: vt, mutable: mb == byte(0x01), val: 0})
+                } else { return Err("wasm: invalid import kind") }
+            }
+        } else if secId == 3 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            for fi in 0..cnt {
+                let tIdx = try readUleb32(bytes, mut &pos, secEnd)
+                if tIdx >= len(types) { return Err("wasm: func type index out of bounds") }
+                append(mut &definedFuncTypeIdxs, u32(tIdx))
+                append(mut &allFuncTypeIdxs, u32(tIdx))
+            }
+        } else if secId == 4 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            if cnt > 1 || (cnt == 1 && hasTable) { return Err("wasm: multiple tables") }
+            for tbi in 0..cnt {
+                if (try readByte(bytes, mut &pos, secEnd)) != byte(0x70) { return Err("wasm: bad table elemtype") }
+                let lim = try readLimits(bytes, mut &pos, secEnd, 65536)
+                hasTable = true; tableMin = lim[0]; tableMax = lim[1]
+            }
+        } else if secId == 5 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            if cnt > 1 || (cnt == 1 && hasMem) { return Err("wasm: multiple memories") }
+            for mi in 0..cnt {
+                let lim = try readLimits(bytes, mut &pos, secEnd, 65536)
+                hasMem = true; memMinPages = lim[0]; memMaxPages = lim[1]
+            }
+        } else if secId == 6 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            for gi in 0..cnt {
+                let vt = try readByte(bytes, mut &pos, secEnd)
+                let mb = try readByte(bytes, mut &pos, secEnd)
+                if !isValType(vt) || (mb != byte(0x00) && mb != byte(0x01)) { return Err("wasm: invalid global") }
+                let init = try readInitExpr(bytes, mut &pos, secEnd, &globals)
+                if init.valType != vt { return Err("wasm: global init type mismatch") }
+                append(mut &globals, WasmGlobal{valType: vt, mutable: mb == byte(0x01), val: init.val})
+            }
+        } else if secId == 7 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            let totalFuncs = len(allFuncTypeIdxs)
+            for exi in 0..cnt {
+                let name = try readName(bytes, mut &pos, secEnd)
+                let kind = try readByte(bytes, mut &pos, secEnd)
+                let idx = try readUleb32(bytes, mut &pos, secEnd)
+                if exports.has(&name) { return Err("wasm: duplicate export: " + name) }
+                if kind == EXTERN_FUNC { if idx >= totalFuncs { return Err("wasm: export func OOB") } }
+                else if kind == EXTERN_TABLE { if !hasTable || idx != 0 { return Err("wasm: export table OOB") } }
+                else if kind == EXTERN_MEM { if !hasMem || idx != 0 { return Err("wasm: export mem OOB") } }
+                else if kind == EXTERN_GLOBAL { if idx >= len(globals) { return Err("wasm: export global OOB") } }
+                else { return Err("wasm: invalid export kind") }
+                let nameKey = name.clone()
+                exports.put(nameKey, ExportEntry{kind: kind, index: u32(idx)})
+                append(mut &exportOrder, name)
+            }
+        } else if secId == 8 {
+            let fIdx = try readUleb32(bytes, mut &pos, secEnd)
+            if fIdx >= len(allFuncTypeIdxs) { return Err("wasm: start func OOB") }
+            let st = &types[int(allFuncTypeIdxs[fIdx])]
+            if len(st.params) != 0 || len(st.results) != 0 { return Err("wasm: start signature must be ()->()") }
+            hasStart = true; startFunc = u32(fIdx)
+        } else if secId == 9 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            let totalFuncs = len(allFuncTypeIdxs)
+            for eli in 0..cnt {
+                let tblIdx = try readUleb32(bytes, mut &pos, secEnd)
+                if !hasTable || tblIdx != 0 { return Err("wasm: elem table index invalid") }
+                let offExpr = try readInitExpr(bytes, mut &pos, secEnd, &globals)
+                if offExpr.valType != VAL_I32 { return Err("wasm: elem offset must be i32") }
+                let fCnt = try readUleb32(bytes, mut &pos, secEnd)
+                var fIdxs: []u32 = []
+                for efi in 0..fCnt {
+                    let fi = try readUleb32(bytes, mut &pos, secEnd)
+                    if fi >= totalFuncs { return Err("wasm: elem func index OOB") }
+                    append(mut &fIdxs, u32(fi))
+                }
+                append(mut &elemSegs, ElemSeg{
+                    offsetVal: offExpr.val, isGlobal: offExpr.isGlobal,
+                    globalIdx: offExpr.globalIdx, funcIndices: fIdxs,
+                })
+            }
+        } else if secId == 10 {
+            sawCodeSec = true
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            if cnt != len(definedFuncTypeIdxs) { return Err("wasm: code count != function count") }
+            for ci in 0..cnt {
+                let bodySize = try readUleb32(bytes, mut &pos, secEnd)
+                if bodySize < 1 || pos + bodySize > secEnd { return Err("wasm: body size OOB") }
+                let bodyEnd = pos + bodySize
+                let wf = try decodeFuncBody(
+                    bytes, pos, bodyEnd, definedFuncTypeIdxs[ci],
+                    &types, &allFuncTypeIdxs, &globals, hasMem, hasTable
+                )
+                append(mut &funcs, wf)
+                pos = bodyEnd
+            }
+        } else if secId == 11 {
+            let cnt = try readUleb32(bytes, mut &pos, secEnd)
+            for di in 0..cnt {
+                let memIdx = try readUleb32(bytes, mut &pos, secEnd)
+                if !hasMem || memIdx != 0 { return Err("wasm: data mem index invalid") }
+                let offExpr = try readInitExpr(bytes, mut &pos, secEnd, &globals)
+                if offExpr.valType != VAL_I32 { return Err("wasm: data offset must be i32") }
+                let dLen = try readUleb32(bytes, mut &pos, secEnd)
+                if dLen < 0 || pos + dLen > secEnd { return Err("wasm: data segment truncated") }
+                var segBytes = array(dLen, byte(0))
+                for k in 0..dLen { segBytes[k] = bytes[pos + k] }
+                pos += dLen
+                append(mut &dataSegs, DataSeg{
+                    offsetVal: offExpr.val, isGlobal: offExpr.isGlobal,
+                    globalIdx: offExpr.globalIdx, bytes: segBytes,
+                })
+            }
+        }
+        if pos != secEnd { return Err("wasm: trailing bytes in section " + intToStr(secId)) }
+    }
+
+    if len(definedFuncTypeIdxs) > 0 && !sawCodeSec { return Err("wasm: missing code section") }
+
+    var mem: []byte = []
+    if hasMem {
+        if memMinPages > MAX_MEM_PAGES_CAP { return Err("wasm: initial memory exceeds cap") }
+        mem = array(memMinPages * WASM_PAGE_SIZE, byte(0))
+    }
+    for i in 0..len(dataSegs) {
+        let seg = &dataSegs[i]
+        let off = (if seg.isGlobal { globals[int(seg.globalIdx)].val } else { seg.offsetVal }) & 0xffffffff
+        if off + len(seg.bytes) > len(mem) { return Err("wasm: data segment OOB") }
+        for j in 0..len(seg.bytes) { mem[off + j] = seg.bytes[j] }
+    }
+
+    var table: []int = []
+    if hasTable { table = array(tableMin, -1) }
+    for i in 0..len(elemSegs) {
+        let seg = &elemSegs[i]
+        let off = (if seg.isGlobal { globals[int(seg.globalIdx)].val } else { seg.offsetVal }) & 0xffffffff
+        if off + len(seg.funcIndices) > len(table) { return Err("wasm: elem segment OOB") }
+        for j in 0..len(seg.funcIndices) { table[off + j] = int(seg.funcIndices[j]) }
+    }
+
+    var inst = WasmInstance{
+        types: types, importedFuncs: importedFuncs, funcs: funcs, globals: globals,
+        exports: exports, exportOrder: exportOrder, hasMem: hasMem, mem: mem,
+        memMinPages: memMinPages, memMaxPages: memMaxPages, hasTable: hasTable,
+        table: table, tableMax: tableMax, hasStart: hasStart, startFunc: startFunc,
+        stack: array(4096, 0), sp: 0, frames: [], maxOps: DEFAULT_MAX_OPS, opsCount: 0,
+    }
+    if execStart && inst.hasStart { let _r = try inst.invokeFuncIndex(int(inst.startFunc), &[]) }
+    return Ok(inst)
+}
+
+// ---------------------------------------------------------------- public instantiation & inspection API
+
+pub fn validate(bytes: &[byte]): bool {
+    return match parseAndInstantiate(bytes, &[], false) { Ok(_) { true } Err(_) { false } }
+}
+
+pub fn instantiate(bytes: &[byte]): Result[WasmInstance, str] {
+    return parseAndInstantiate(bytes, &[], true)
+}
+
+pub fn instantiateWithImports(bytes: &[byte], imports: &[HostImport]): Result[WasmInstance, str] {
+    return parseAndInstantiate(bytes, imports, true)
+}
+
+pub fn (inst: mut &WasmInstance) setMaxOps(maxOps: int) { inst.maxOps = maxOps; inst.opsCount = 0 }
+pub fn (inst: &WasmInstance) opsUsed(): int { return inst.opsCount }
+pub fn (inst: &WasmInstance) memorySizePages(): int { return len(inst.mem) / WASM_PAGE_SIZE }
+pub fn (inst: &WasmInstance) memoryByteLen(): int { return len(inst.mem) }
+pub fn (inst: &WasmInstance) hasMemory(): bool { return inst.hasMem }
+
+pub fn (inst: &WasmInstance) exportKind(name: &str): int {
+    return match inst.exports.get(name) { Some(ex) { int(ex.kind) } None { -1 } }
+}
+
+pub fn (inst: &WasmInstance) exportFuncParamTypes(name: &str): []byte {
+    match inst.exports.get(name) {
+        Some(ex) {
+            if ex.kind != EXTERN_FUNC { return [] }
+            let ti = inst.funcTypeIdx(int(ex.index))
+            if ti >= 0 && ti < len(inst.types) {
+                var out: []byte = withCapacity(len(inst.types[ti].params))
+                for i in 0..len(inst.types[ti].params) { append(mut &out, inst.types[ti].params[i]) }
+                return out
+            }
+            return []
+        }
+        None { return [] }
+    }
+}
+
+pub fn (inst: mut &WasmInstance) growMemory(delta: int): int {
+    if !inst.hasMem || delta < 0 { return -1 }
+    let curPages = len(inst.mem) / WASM_PAGE_SIZE
+    let capPages = if inst.memMaxPages < MAX_MEM_PAGES_CAP { inst.memMaxPages } else { MAX_MEM_PAGES_CAP }
+    if delta > capPages || curPages + delta > capPages { return -1 }
+    if delta > 0 {
+        let oldLen = len(inst.mem)
+        var nextMem = array((curPages + delta) * WASM_PAGE_SIZE, byte(0))
+        for i in 0..oldLen { nextMem[i] = inst.mem[i] }
+        inst.mem = nextMem
+    }
+    return curPages
+}
+
+pub fn (inst: &WasmInstance) exportNames(): []str {
+    var out: []str = []
+    for i in 0..len(inst.exportOrder) { append(mut &out, inst.exportOrder[i].clone()) }
+    return out
+}
+
+pub fn (inst: &WasmInstance) readMemory(off: int, length: int): Result[[]byte, str] {
+    if !inst.hasMem { return Err("wasm: module has no linear memory") }
+    if off < 0 || length < 0 || off + length > len(inst.mem) { return Err("wasm: readMemory OOB") }
+    var out = array(length, byte(0))
+    for i in 0..length { out[i] = inst.mem[off + i] }
+    return Ok(out)
+}
+
+pub fn (inst: mut &WasmInstance) writeMemory(off: int, data: &[byte]): Result[bool, str] {
+    if !inst.hasMem { return Err("wasm: module has no linear memory") }
+    let length = len(data)
+    if off < 0 || off + length > len(inst.mem) { return Err("wasm: writeMemory OOB") }
+    for i in 0..length { inst.mem[off + i] = data[i] }
+    return Ok(true)
+}
+
+pub fn (inst: &WasmInstance) getGlobal(name: &str): Result[WasmVal, str] {
+    match inst.exports.get(name) {
+        Some(ex) {
+            if ex.kind != EXTERN_GLOBAL { return Err("wasm: export is not a global: " + name.clone()) }
+            let g = inst.globals[int(ex.index)]
+            return Ok(boxVal(g.val, g.valType))
+        }
+        None { return Err("wasm: export not found: " + name.clone()) }
+    }
+}
+
+pub fn (inst: mut &WasmInstance) callExport(name: &str, args: &[WasmVal]): Result[[]WasmVal, str] {
+    var fIdx = -1
+    match inst.exports.get(name) {
+        Some(ex) {
+            if ex.kind != EXTERN_FUNC { return Err("wasm: export is not a function: " + name.clone()) }
+            fIdx = int(ex.index)
+        }
+        None { return Err("wasm: export not found: " + name.clone()) }
+    }
+    return inst.invokeFuncIndex(fIdx, args)
+}
+
+// ---------------------------------------------------------------- single-pass bytecode interpreter
+
+fn ensureStackCap(stack: mut &[]int, need: int) {
+    if need <= len(stack) { return }
+    var cap = len(stack)
+    if cap < 4096 { cap = 4096 }
+    while cap < need { cap = cap * 2 }
+    var grown = array(cap, 0)
+    for i in 0..len(stack) { grown[i] = stack[i] }
+    let _old = replace(stack, grown)
+}
+
+fn (inst: &WasmInstance) funcTypeIdx(funcIdx: int): int {
+    let nImp = len(inst.importedFuncs)
+    return if funcIdx < nImp { int(inst.importedFuncs[funcIdx].typeIdx) } else { int(inst.funcs[funcIdx - nImp].typeIdx) }
+}
+
+fn (inst: mut &WasmInstance) invokeFuncIndex(funcIdx: int, args: &[WasmVal]): Result[[]WasmVal, str] {
+    let nImp = len(inst.importedFuncs)
+    if funcIdx < 0 || funcIdx >= nImp + len(inst.funcs) { return Err("wasm: func index OOB") }
+    let tIdx = inst.funcTypeIdx(funcIdx)
+    let paramTypes = inst.types[tIdx].params.clone()
+    let resultTypes = inst.types[tIdx].results.clone()
+    if len(args) != len(paramTypes) { return Err("wasm: wrong argument count") }
+
+    if funcIdx < nImp {
+        if !inst.importedFuncs[funcIdx].hasHandler {
+            return Err("wasm: missing import " + inst.importedFuncs[funcIdx].module + "." + inst.importedFuncs[funcIdx].name)
+        }
+        match inst.importedFuncs[funcIdx].handler {
+            Some(handler) { return handler(inst, args) }
+            None { return Err("wasm: missing import handler") }
+        }
+    }
+
+    let baseDepth = len(inst.frames)
+    let savedSp = inst.sp
+    let defIdx = funcIdx - nImp
+    let numLocals = inst.funcs[defIdx].numLocals
+    ensureStackCap(mut &inst.stack, savedSp + numLocals + inst.funcs[defIdx].maxStack + 16)
+
+    for i in 0..len(args) { inst.stack[savedSp + i] = try unboxVal(args[i], paramTypes[i]) }
+    for i in len(args)..numLocals { inst.stack[savedSp + i] = 0 }
+
+    inst.sp = savedSp + numLocals
+    append(mut &inst.frames, CallFrame{
+        funcIdx: defIdx, pc: 0, bp: savedSp, callerSp: savedSp, numResults: len(resultTypes),
+    })
+
+    match inst.runLoop(baseDepth) {
+        Ok(_) { }
+        Err(msg) {
+            while len(inst.frames) > baseDepth { let _f = pop(mut &inst.frames) }
+            inst.sp = savedSp
+            return Err(msg)
+        }
+    }
+
+    var results: []WasmVal = []
+    for i in 0..len(resultTypes) { append(mut &results, boxVal(inst.stack[savedSp + i], resultTypes[i])) }
+    inst.sp = savedSp
+    return Ok(results)
+}
+
+fn (inst: mut &WasmInstance) runLoop(baseDepth: int): Result[bool, str] {
+    let nImp = len(inst.importedFuncs)
+    let maxOps = inst.maxOps
+    var ops = inst.opsCount
+
+    var fTop = len(inst.frames) - 1
+    var curFuncIdx = inst.frames[fTop].funcIdx
+    var pc = inst.frames[fTop].pc
+    var bp = inst.frames[fTop].bp
+    var sp = inst.sp
+
+    while true {
+        ops += 1
+        if ops > maxOps {
+            inst.opsCount = ops; inst.sp = sp
+            return Err("wasm trap: fuel exhausted (" + intToStr(maxOps) + " ops)")
+        }
+
+        let ins = inst.funcs[curFuncIdx].code[pc]
+        pc += 1
+        let op = int(ins.op)
+
+        match op {
+            // ---- Control flow ----
+            0x00 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: unreachable executed") }
+            0x04 { // if
+                sp -= 1
+                if inst.stack[sp] == 0 { pc = int(inst.funcs[curFuncIdx].jumpTable[int(ins.immA)]) }
+            }
+            0x100 { pc = int(inst.funcs[curFuncIdx].jumpTable[int(ins.immA)]) } // else -> end
+            0x102 { // OP_BR_IF_FAST (arity==0, dropCount==0)
+                sp -= 1
+                if inst.stack[sp] != 0 { pc = int(inst.funcs[curFuncIdx].jumpTable[int(ins.immA)]) }
+            }
+            0x0C, 0x0D { // br / br_if
+                var take = true
+                if op == 0x0D { sp -= 1; take = inst.stack[sp] != 0 }
+                if take {
+                    let arity = int(ins.flags); let dropCnt = ins.immB
+                    if dropCnt > 0 {
+                        if arity == 0 { sp -= dropCnt }
+                        else if arity == 1 { let v = inst.stack[sp - 1]; sp -= dropCnt; inst.stack[sp - 1] = v }
+                        else {
+                            let dst = sp - dropCnt - arity; let src = sp - arity
+                            for i in 0..arity { inst.stack[dst + i] = inst.stack[src + i] }
+                            sp -= dropCnt
+                        }
+                    }
+                    pc = int(inst.funcs[curFuncIdx].jumpTable[int(ins.immA)])
+                }
+            }
+            0x0E { // br_table
+                sp -= 1
+                let sel = inst.stack[sp] & 0xffffffff
+                let rng = inst.funcs[curFuncIdx].brRanges[int(ins.immA)]
+                let btIdx = if sel < int(rng.count) { int(rng.start) + sel } else { int(rng.defIdx) }
+                let bt = inst.funcs[curFuncIdx].brTargets[btIdx]
+                if bt.isReturn {
+                    let fr = pop(mut &inst.frames)
+                    let nRes = fr.numResults
+                    if nRes > 0 {
+                        let src = sp - nRes
+                        for i in 0..nRes { inst.stack[fr.callerSp + i] = inst.stack[src + i] }
+                    }
+                    sp = fr.callerSp + nRes
+                    if len(inst.frames) == baseDepth { inst.opsCount = ops; inst.sp = sp; return Ok(true) }
+                    fTop = len(inst.frames) - 1; curFuncIdx = inst.frames[fTop].funcIdx
+                    pc = inst.frames[fTop].pc; bp = inst.frames[fTop].bp
+                } else {
+                    let arity = int(bt.arity); let dropCnt = int(bt.dropCount)
+                    if dropCnt > 0 {
+                        if arity == 0 { sp -= dropCnt }
+                        else if arity == 1 { let v = inst.stack[sp - 1]; sp -= dropCnt; inst.stack[sp - 1] = v }
+                        else {
+                            let dst = sp - dropCnt - arity; let src = sp - arity
+                            for i in 0..arity { inst.stack[dst + i] = inst.stack[src + i] }
+                            sp -= dropCnt
+                        }
+                    }
+                    pc = int(bt.targetPc)
+                }
+            }
+            0x0F, 0x101 { // return / return_if
+                var doRet = true
+                if op == 0x101 { sp -= 1; doRet = inst.stack[sp] != 0 }
+                if doRet {
+                    let fr = pop(mut &inst.frames)
+                    let nRes = fr.numResults
+                    if nRes > 0 {
+                        let src = sp - nRes
+                        for i in 0..nRes { inst.stack[fr.callerSp + i] = inst.stack[src + i] }
+                    }
+                    sp = fr.callerSp + nRes
+                    if len(inst.frames) == baseDepth { inst.opsCount = ops; inst.sp = sp; return Ok(true) }
+                    fTop = len(inst.frames) - 1; curFuncIdx = inst.frames[fTop].funcIdx
+                    pc = inst.frames[fTop].pc; bp = inst.frames[fTop].bp
+                }
+            }
+            0x10, 0x11 { // call / call_indirect
+                var targetFuncIdx = int(ins.immA)
+                if op == 0x11 {
+                    sp -= 1
+                    let elemIdx = inst.stack[sp] & 0xffffffff
+                    if elemIdx >= len(inst.table) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: undefined element") }
+                    let fi = inst.table[elemIdx]
+                    if fi < 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: uninitialized element") }
+                    if !funcTypesEqual(&inst.types[inst.funcTypeIdx(fi)], &inst.types[int(ins.immA)]) {
+                        inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: indirect call type mismatch")
+                    }
+                    targetFuncIdx = fi
+                }
+                if targetFuncIdx < nImp {
+                    if !inst.importedFuncs[targetFuncIdx].hasHandler {
+                        inst.opsCount = ops; inst.sp = sp
+                        return Err("wasm: missing import " + inst.importedFuncs[targetFuncIdx].module + "." + inst.importedFuncs[targetFuncIdx].name)
+                    }
+                    let tIdx = int(inst.importedFuncs[targetFuncIdx].typeIdx)
+                    let pTypes = inst.types[tIdx].params.clone()
+                    let rTypes = inst.types[tIdx].results.clone()
+                    let argBase = sp - len(pTypes)
+                    var argVals: []WasmVal = []
+                    for i in 0..len(pTypes) { append(mut &argVals, boxVal(inst.stack[argBase + i], pTypes[i])) }
+                    sp = argBase; inst.frames[fTop].pc = pc; inst.opsCount = ops; inst.sp = sp
+                    let resVals = match inst.importedFuncs[targetFuncIdx].handler {
+                        Some(handler) { try handler(inst, &argVals) }
+                        None { return Err("wasm: missing import handler") }
+                    }
+                    if len(resVals) != len(rTypes) { return Err("wasm: import returned wrong arity") }
+                    ops = inst.opsCount; sp = inst.sp
+                    ensureStackCap(mut &inst.stack, sp + len(rTypes) + 64)
+                    for i in 0..len(rTypes) { inst.stack[sp] = try unboxVal(resVals[i], rTypes[i]); sp += 1 }
+                } else {
+                    if len(inst.frames) >= MAX_CALL_DEPTH {
+                        inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: call stack exhausted")
+                    }
+                    let calleeIdx = targetFuncIdx - nImp
+                    let nP = inst.funcs[calleeIdx].numParams
+                    let nL = inst.funcs[calleeIdx].numLocals
+                    let nR = inst.funcs[calleeIdx].numResults
+                    let newBp = sp - nP
+                    inst.frames[fTop].pc = pc
+                    ensureStackCap(mut &inst.stack, newBp + nL + inst.funcs[calleeIdx].maxStack + 16)
+                    for i in nP..nL { inst.stack[newBp + i] = 0 }
+                    sp = newBp + nL
+                    append(mut &inst.frames, CallFrame{funcIdx: calleeIdx, pc: 0, bp: newBp, callerSp: newBp, numResults: nR})
+                    fTop = len(inst.frames) - 1; curFuncIdx = calleeIdx; pc = 0; bp = newBp
+                }
+            }
+
+            // ---- Parametric & variables ----
+            0x1A { sp -= 1 } // drop
+            0x1B { sp -= 2; if inst.stack[sp + 1] == 0 { inst.stack[sp - 1] = inst.stack[sp] } } // select
+            0x20 { inst.stack[sp] = inst.stack[bp + int(ins.immA)]; sp += 1 } // local.get
+            0x21 { sp -= 1; inst.stack[bp + int(ins.immA)] = inst.stack[sp] } // local.set
+            0x22 { inst.stack[bp + int(ins.immA)] = inst.stack[sp - 1] }      // local.tee
+            0x23 { inst.stack[sp] = inst.globals[int(ins.immA)].val; sp += 1 } // global.get
+            0x24 { sp -= 1; inst.globals[int(ins.immA)].val = inst.stack[sp] } // global.set
+
+            // ---- Linear memory loads/stores & grow ----
+            0x28 { let ea = (inst.stack[sp - 1] & 0xffffffff) + int(ins.immA); if ea + 4 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.stack[sp - 1] = binary.readI32LE(&inst.mem, ea) }
+            0x29, 0x2B { let ea = (inst.stack[sp - 1] & 0xffffffff) + int(ins.immA); if ea + 8 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.stack[sp - 1] = binary.readI64LE(&inst.mem, ea) }
+            0x2A, 0x35 { let ea = (inst.stack[sp - 1] & 0xffffffff) + int(ins.immA); if ea + 4 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.stack[sp - 1] = binary.readU32LE(&inst.mem, ea) }
+            0x2C, 0x30 { let ea = (inst.stack[sp - 1] & 0xffffffff) + int(ins.immA); if ea + 1 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.stack[sp - 1] = sext8(int(inst.mem[ea])) }
+            0x2D, 0x31 { let ea = (inst.stack[sp - 1] & 0xffffffff) + int(ins.immA); if ea + 1 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.stack[sp - 1] = int(inst.mem[ea]) }
+            0x2E, 0x32 { let ea = (inst.stack[sp - 1] & 0xffffffff) + int(ins.immA); if ea + 2 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.stack[sp - 1] = binary.readI16LE(&inst.mem, ea) }
+            0x2F, 0x33 { let ea = (inst.stack[sp - 1] & 0xffffffff) + int(ins.immA); if ea + 2 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.stack[sp - 1] = binary.readU16LE(&inst.mem, ea) }
+            0x34 { let ea = (inst.stack[sp - 1] & 0xffffffff) + int(ins.immA); if ea + 4 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.stack[sp - 1] = binary.readI32LE(&inst.mem, ea) }
+            0x36, 0x38, 0x3E { sp -= 2; let ea = (inst.stack[sp] & 0xffffffff) + int(ins.immA); if ea + 4 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; binary.setU32LE(mut &inst.mem, ea, inst.stack[sp + 1]) }
+            0x37, 0x39 { sp -= 2; let ea = (inst.stack[sp] & 0xffffffff) + int(ins.immA); if ea + 8 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; binary.setU64LE(mut &inst.mem, ea, inst.stack[sp + 1]) }
+            0x3A, 0x3C { sp -= 2; let ea = (inst.stack[sp] & 0xffffffff) + int(ins.immA); if ea + 1 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; inst.mem[ea] = byte(inst.stack[sp + 1] & 0xff) }
+            0x3B, 0x3D { sp -= 2; let ea = (inst.stack[sp] & 0xffffffff) + int(ins.immA); if ea + 2 > len(inst.mem) { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: OOB memory") }; binary.setU16LE(mut &inst.mem, ea, inst.stack[sp + 1]) }
+            0x3F { inst.stack[sp] = len(inst.mem) / WASM_PAGE_SIZE; sp += 1 }
+            0x40 {
+                let delta = inst.stack[sp - 1] & 0xffffffff
+                let curPages = len(inst.mem) / WASM_PAGE_SIZE
+                let capPages = if inst.memMaxPages < MAX_MEM_PAGES_CAP { inst.memMaxPages } else { MAX_MEM_PAGES_CAP }
+                if delta > capPages || curPages + delta > capPages { inst.stack[sp - 1] = -1 }
+                else {
+                    if delta > 0 {
+                        let oldLen = len(inst.mem)
+                        var nextMem = array((curPages + delta) * WASM_PAGE_SIZE, byte(0))
+                        for i in 0..oldLen { nextMem[i] = inst.mem[i] }
+                        inst.mem = nextMem
+                    }
+                    inst.stack[sp - 1] = curPages
+                }
+            }
+
+            // ---- Constants ----
+            0x41, 0x42, 0x43, 0x44 { inst.stack[sp] = ins.immB; sp += 1 }
+
+            // ---- i32 comparisons & arithmetic ----
+            0x45 { inst.stack[sp - 1] = if inst.stack[sp - 1] == 0 { 1 } else { 0 } }
+            0x46 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] == inst.stack[sp] { 1 } else { 0 } }
+            0x47 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] != inst.stack[sp] { 1 } else { 0 } }
+            0x48 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] < inst.stack[sp] { 1 } else { 0 } }
+            0x49 { sp -= 1; inst.stack[sp - 1] = if (inst.stack[sp - 1] & 0xffffffff) < (inst.stack[sp] & 0xffffffff) { 1 } else { 0 } }
+            0x4A { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] > inst.stack[sp] { 1 } else { 0 } }
+            0x4B { sp -= 1; inst.stack[sp - 1] = if (inst.stack[sp - 1] & 0xffffffff) > (inst.stack[sp] & 0xffffffff) { 1 } else { 0 } }
+            0x4C { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] <= inst.stack[sp] { 1 } else { 0 } }
+            0x4D { sp -= 1; inst.stack[sp - 1] = if (inst.stack[sp - 1] & 0xffffffff) <= (inst.stack[sp] & 0xffffffff) { 1 } else { 0 } }
+            0x4E { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] >= inst.stack[sp] { 1 } else { 0 } }
+            0x4F { sp -= 1; inst.stack[sp - 1] = if (inst.stack[sp - 1] & 0xffffffff) >= (inst.stack[sp] & 0xffffffff) { 1 } else { 0 } }
+            0x67 { inst.stack[sp - 1] = clz32(inst.stack[sp - 1]) }
+            0x68 { inst.stack[sp - 1] = ctz32(inst.stack[sp - 1]) }
+            0x69 { inst.stack[sp - 1] = popcnt32(inst.stack[sp - 1]) }
+            0x6A { sp -= 1; inst.stack[sp - 1] = sext32(inst.stack[sp - 1] +% inst.stack[sp]) }
+            0x6B { sp -= 1; inst.stack[sp - 1] = sext32(inst.stack[sp - 1] -% inst.stack[sp]) }
+            0x6C { sp -= 1; inst.stack[sp - 1] = sext32(inst.stack[sp - 1] *% inst.stack[sp]) }
+            0x6D {
+                sp -= 1; let a = inst.stack[sp - 1]; let b = inst.stack[sp]
+                if b == 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer divide by zero") }
+                if a == -2147483648 && b == -1 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer overflow") }
+                inst.stack[sp - 1] = sext32(a / b)
+            }
+            0x6E {
+                sp -= 1; let bu = inst.stack[sp] & 0xffffffff
+                if bu == 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer divide by zero") }
+                inst.stack[sp - 1] = sext32((inst.stack[sp - 1] & 0xffffffff) / bu)
+            }
+            0x6F {
+                sp -= 1; let a = inst.stack[sp - 1]; let b = inst.stack[sp]
+                if b == 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer divide by zero") }
+                inst.stack[sp - 1] = if a == -2147483648 && b == -1 { 0 } else { sext32(a % b) }
+            }
+            0x70 {
+                sp -= 1; let bu = inst.stack[sp] & 0xffffffff
+                if bu == 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer divide by zero") }
+                inst.stack[sp - 1] = sext32((inst.stack[sp - 1] & 0xffffffff) % bu)
+            }
+            0x71 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] & inst.stack[sp] }
+            0x72 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] | inst.stack[sp] }
+            0x73 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] ^ inst.stack[sp] }
+            0x74 { sp -= 1; inst.stack[sp - 1] = sext32(inst.stack[sp - 1] << (inst.stack[sp] & 31)) }
+            0x75 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] >> (inst.stack[sp] & 31) }
+            0x76 { sp -= 1; inst.stack[sp - 1] = sext32((inst.stack[sp - 1] & 0xffffffff) >> (inst.stack[sp] & 31)) }
+            0x77 { sp -= 1; inst.stack[sp - 1] = rotl32(inst.stack[sp - 1], inst.stack[sp]) }
+            0x78 { sp -= 1; inst.stack[sp - 1] = rotr32(inst.stack[sp - 1], inst.stack[sp]) }
+
+            // ---- i64 comparisons & arithmetic ----
+            0x50 { inst.stack[sp - 1] = if inst.stack[sp - 1] == 0 { 1 } else { 0 } }
+            0x51 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] == inst.stack[sp] { 1 } else { 0 } }
+            0x52 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] != inst.stack[sp] { 1 } else { 0 } }
+            0x53 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] < inst.stack[sp] { 1 } else { 0 } }
+            0x54 { sp -= 1; inst.stack[sp - 1] = if intToU64(inst.stack[sp - 1]) < intToU64(inst.stack[sp]) { 1 } else { 0 } }
+            0x55 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] > inst.stack[sp] { 1 } else { 0 } }
+            0x56 { sp -= 1; inst.stack[sp - 1] = if intToU64(inst.stack[sp - 1]) > intToU64(inst.stack[sp]) { 1 } else { 0 } }
+            0x57 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] <= inst.stack[sp] { 1 } else { 0 } }
+            0x58 { sp -= 1; inst.stack[sp - 1] = if intToU64(inst.stack[sp - 1]) <= intToU64(inst.stack[sp]) { 1 } else { 0 } }
+            0x59 { sp -= 1; inst.stack[sp - 1] = if inst.stack[sp - 1] >= inst.stack[sp] { 1 } else { 0 } }
+            0x5A { sp -= 1; inst.stack[sp - 1] = if intToU64(inst.stack[sp - 1]) >= intToU64(inst.stack[sp]) { 1 } else { 0 } }
+            0x79 { inst.stack[sp - 1] = clz64(inst.stack[sp - 1]) }
+            0x7A { inst.stack[sp - 1] = ctz64(inst.stack[sp - 1]) }
+            0x7B { inst.stack[sp - 1] = popcnt64(inst.stack[sp - 1]) }
+            0x7C { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] +% inst.stack[sp] }
+            0x7D { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] -% inst.stack[sp] }
+            0x7E { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] *% inst.stack[sp] }
+            0x7F {
+                sp -= 1; let a = inst.stack[sp - 1]; let b = inst.stack[sp]
+                if b == 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer divide by zero") }
+                if a == INT64_MIN && b == -1 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer overflow") }
+                inst.stack[sp - 1] = a / b
+            }
+            0x80 {
+                sp -= 1; let b = inst.stack[sp]
+                if b == 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer divide by zero") }
+                inst.stack[sp - 1] = u64ToInt(intToU64(inst.stack[sp - 1]) / intToU64(b))
+            }
+            0x81 {
+                sp -= 1; let a = inst.stack[sp - 1]; let b = inst.stack[sp]
+                if b == 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer divide by zero") }
+                inst.stack[sp - 1] = if a == INT64_MIN && b == -1 { 0 } else { a % b }
+            }
+            0x82 {
+                sp -= 1; let b = inst.stack[sp]
+                if b == 0 { inst.opsCount = ops; inst.sp = sp; return Err("wasm trap: integer divide by zero") }
+                inst.stack[sp - 1] = u64ToInt(intToU64(inst.stack[sp - 1]) % intToU64(b))
+            }
+            0x83 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] & inst.stack[sp] }
+            0x84 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] | inst.stack[sp] }
+            0x85 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] ^ inst.stack[sp] }
+            0x86 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] << (inst.stack[sp] & 63) }
+            0x87 { sp -= 1; inst.stack[sp - 1] = inst.stack[sp - 1] >> (inst.stack[sp] & 63) }
+            0x88 { sp -= 1; inst.stack[sp - 1] = u64ToInt(intToU64(inst.stack[sp - 1]) >> (inst.stack[sp] & 63)) }
+            0x89 { sp -= 1; inst.stack[sp - 1] = rotl64(inst.stack[sp - 1], inst.stack[sp]) }
+            0x8A { sp -= 1; inst.stack[sp - 1] = rotr64(inst.stack[sp - 1], inst.stack[sp]) }
+
+            // ---- f32 comparisons & math ----
+            0x5B { sp -= 1; inst.stack[sp - 1] = if math.fromBits32Int(inst.stack[sp - 1]) == math.fromBits32Int(inst.stack[sp]) { 1 } else { 0 } }
+            0x5C { sp -= 1; inst.stack[sp - 1] = if math.fromBits32Int(inst.stack[sp - 1]) != math.fromBits32Int(inst.stack[sp]) { 1 } else { 0 } }
+            0x5D { sp -= 1; inst.stack[sp - 1] = if math.fromBits32Int(inst.stack[sp - 1]) < math.fromBits32Int(inst.stack[sp]) { 1 } else { 0 } }
+            0x5E { sp -= 1; inst.stack[sp - 1] = if math.fromBits32Int(inst.stack[sp - 1]) > math.fromBits32Int(inst.stack[sp]) { 1 } else { 0 } }
+            0x5F { sp -= 1; inst.stack[sp - 1] = if math.fromBits32Int(inst.stack[sp - 1]) <= math.fromBits32Int(inst.stack[sp]) { 1 } else { 0 } }
+            0x60 { sp -= 1; inst.stack[sp - 1] = if math.fromBits32Int(inst.stack[sp - 1]) >= math.fromBits32Int(inst.stack[sp]) { 1 } else { 0 } }
+            0x8B { inst.stack[sp - 1] = inst.stack[sp - 1] & 0x7fffffff }
+            0x8C { inst.stack[sp - 1] = (inst.stack[sp - 1] ^ 0x80000000) & 0xffffffff }
+            0x8D { inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]).ceil()) }
+            0x8E { inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]).floor()) }
+            0x8F { inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]).trunc()) }
+            0x90 { inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]).roundEven()) }
+            0x91 { inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]).sqrt()) }
+            0x92 { sp -= 1; inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]) + math.fromBits32Int(inst.stack[sp])) }
+            0x93 { sp -= 1; inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]) - math.fromBits32Int(inst.stack[sp])) }
+            0x94 { sp -= 1; inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]) * math.fromBits32Int(inst.stack[sp])) }
+            0x95 { sp -= 1; inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits32Int(inst.stack[sp - 1]) / math.fromBits32Int(inst.stack[sp])) }
+            0x96 { sp -= 1; inst.stack[sp - 1] = math.bitsOf32Int(wasmMinFloat(math.fromBits32Int(inst.stack[sp - 1]), math.fromBits32Int(inst.stack[sp]))) }
+            0x97 { sp -= 1; inst.stack[sp - 1] = math.bitsOf32Int(wasmMaxFloat(math.fromBits32Int(inst.stack[sp - 1]), math.fromBits32Int(inst.stack[sp]))) }
+            0x98 { sp -= 1; inst.stack[sp - 1] = (inst.stack[sp - 1] & 0x7fffffff) | (inst.stack[sp] & 0x80000000) }
+
+            // ---- f64 comparisons & math ----
+            0x61 { sp -= 1; inst.stack[sp - 1] = if math.fromBits(inst.stack[sp - 1]) == math.fromBits(inst.stack[sp]) { 1 } else { 0 } }
+            0x62 { sp -= 1; inst.stack[sp - 1] = if math.fromBits(inst.stack[sp - 1]) != math.fromBits(inst.stack[sp]) { 1 } else { 0 } }
+            0x63 { sp -= 1; inst.stack[sp - 1] = if math.fromBits(inst.stack[sp - 1]) < math.fromBits(inst.stack[sp]) { 1 } else { 0 } }
+            0x64 { sp -= 1; inst.stack[sp - 1] = if math.fromBits(inst.stack[sp - 1]) > math.fromBits(inst.stack[sp]) { 1 } else { 0 } }
+            0x65 { sp -= 1; inst.stack[sp - 1] = if math.fromBits(inst.stack[sp - 1]) <= math.fromBits(inst.stack[sp]) { 1 } else { 0 } }
+            0x66 { sp -= 1; inst.stack[sp - 1] = if math.fromBits(inst.stack[sp - 1]) >= math.fromBits(inst.stack[sp]) { 1 } else { 0 } }
+            0x99 { inst.stack[sp - 1] = inst.stack[sp - 1] & 0x7fffffffffffffff }
+            0x9A { inst.stack[sp - 1] = inst.stack[sp - 1] ^ INT64_MIN }
+            0x9B { inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]).ceil()) }
+            0x9C { inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]).floor()) }
+            0x9D { inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]).trunc()) }
+            0x9E { inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]).roundEven()) }
+            0x9F { inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]).sqrt()) }
+            0xA0 { sp -= 1; inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]) + math.fromBits(inst.stack[sp])) }
+            0xA1 { sp -= 1; inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]) - math.fromBits(inst.stack[sp])) }
+            0xA2 { sp -= 1; inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]) * math.fromBits(inst.stack[sp])) }
+            0xA3 { sp -= 1; inst.stack[sp - 1] = math.bitsOf(math.fromBits(inst.stack[sp - 1]) / math.fromBits(inst.stack[sp])) }
+            0xA4 { sp -= 1; inst.stack[sp - 1] = math.bitsOf(wasmMinFloat(math.fromBits(inst.stack[sp - 1]), math.fromBits(inst.stack[sp]))) }
+            0xA5 { sp -= 1; inst.stack[sp - 1] = math.bitsOf(wasmMaxFloat(math.fromBits(inst.stack[sp - 1]), math.fromBits(inst.stack[sp]))) }
+            0xA6 { sp -= 1; inst.stack[sp - 1] = (inst.stack[sp - 1] & 0x7fffffffffffffff) | (inst.stack[sp] & INT64_MIN) }
+
+            // ---- Conversions & reinterpretations ----
+            0xA7 { inst.stack[sp - 1] = sext32(inst.stack[sp - 1]) }
+            0xA8 { inst.stack[sp - 1] = try truncToI32S(math.fromBits32Int(inst.stack[sp - 1])) }
+            0xA9 { inst.stack[sp - 1] = try truncToI32U(math.fromBits32Int(inst.stack[sp - 1])) }
+            0xAA { inst.stack[sp - 1] = try truncToI32S(math.fromBits(inst.stack[sp - 1])) }
+            0xAB { inst.stack[sp - 1] = try truncToI32U(math.fromBits(inst.stack[sp - 1])) }
+            0xAC { inst.stack[sp - 1] = sext32(inst.stack[sp - 1]) }
+            0xAD { inst.stack[sp - 1] = inst.stack[sp - 1] & 0xffffffff }
+            0xAE { inst.stack[sp - 1] = try truncToI64S(math.fromBits32Int(inst.stack[sp - 1])) }
+            0xAF { inst.stack[sp - 1] = try truncToI64U(math.fromBits32Int(inst.stack[sp - 1])) }
+            0xB0 { inst.stack[sp - 1] = try truncToI64S(math.fromBits(inst.stack[sp - 1])) }
+            0xB1 { inst.stack[sp - 1] = try truncToI64U(math.fromBits(inst.stack[sp - 1])) }
+            0xB2 { inst.stack[sp - 1] = math.bitsOf32Int(float(sext32(inst.stack[sp - 1]))) }
+            0xB3 { inst.stack[sp - 1] = math.bitsOf32Int(float(inst.stack[sp - 1] & 0xffffffff)) }
+            0xB4 { inst.stack[sp - 1] = math.bitsOf32Int(float(inst.stack[sp - 1])) }
+            0xB5 { inst.stack[sp - 1] = math.bitsOf32Int(u64ToFloat(inst.stack[sp - 1])) }
+            0xB6 { inst.stack[sp - 1] = math.bitsOf32Int(math.fromBits(inst.stack[sp - 1])) }
+            0xB7 { inst.stack[sp - 1] = math.bitsOf(float(sext32(inst.stack[sp - 1]))) }
+            0xB8 { inst.stack[sp - 1] = math.bitsOf(float(inst.stack[sp - 1] & 0xffffffff)) }
+            0xB9 { inst.stack[sp - 1] = math.bitsOf(float(inst.stack[sp - 1])) }
+            0xBA { inst.stack[sp - 1] = math.bitsOf(u64ToFloat(inst.stack[sp - 1])) }
+            0xBB { inst.stack[sp - 1] = math.bitsOf(math.fromBits32Int(inst.stack[sp - 1])) }
+            0xBC { inst.stack[sp - 1] = sext32(inst.stack[sp - 1]) }
+            0xBD { }
+            0xBE { inst.stack[sp - 1] = inst.stack[sp - 1] & 0xffffffff }
+            0xBF { }
+            0xC0, 0xC2 { inst.stack[sp - 1] = sext8(inst.stack[sp - 1]) }
+            0xC1, 0xC3 { inst.stack[sp - 1] = sext16(inst.stack[sp - 1]) }
+            0xC4 { inst.stack[sp - 1] = sext32(inst.stack[sp - 1]) }
+            else {
+                inst.opsCount = ops; inst.sp = sp
+                return Err("wasm trap: unimplemented opcode 0x" + intToStr(op))
+            }
+        }
+    }
+    return Ok(true)
+}

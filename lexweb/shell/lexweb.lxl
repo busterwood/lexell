@@ -1,0 +1,223 @@
+// lexweb: Native multi-process LexWeb Browser binary built on LexUI + shell_ui.
+// Connects to `lexui-host` via launch_linux (Linux Vulkan/Wayland/X11) or runs
+// deterministically with `--headless`. Pure event-driven main loop guarantees
+// 0 quiescent wakeups/sec when idle.
+
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "../../lexui/client/launch_linux"
+import "../../lexui/client/lexui"
+import "../../lexui/host/themes"
+import "../ipc/shm"
+import "./shell_ui"
+
+type LexwebCli = value record {
+    pub sockPath: str
+    pub initialUrl: str
+    pub warcPath: str
+    pub corpusDir: str
+    pub themeId: int
+    pub headless: bool
+    pub offline: bool
+    pub help: bool
+}
+
+fn die(msg: &str): never {
+    eprintln("lexweb: " + msg)
+    os.quit(1)
+}
+
+fn printHelp() {
+    println("Usage: lexweb [options] [URL]")
+    println("  --socket PATH      Connect to an existing lexui-host socket")
+    println("  --url URL          Initial URL to open (http://, https://, warc://<slug>, about:blank)")
+    println("  --warc FILE        Load an ISO 28500 WARC/1.1 archive into the initial tab")
+    println("  --corpus-dir DIR   Directory for warc://<slug> lookup (default: lexweb/corpus/warc)")
+    println("  --theme SLUG       Initial LexUI theme (" + themes.themeSlugsHelp() + ")")
+    println("  --offline          Disable live network fetches (WARC/cache only)")
+    println("  --headless         Render initial page headlessly, print summary, and exit")
+    println("  -h, --help         Show this help message")
+}
+
+fn parseCli(args: &[]str): Result[LexwebCli, str] {
+    var cfg = LexwebCli{
+        sockPath: os.envOr("LEXUI_SOCKET", ""),
+        initialUrl: "",
+        warcPath: "",
+        corpusDir: "lexweb/corpus/warc",
+        themeId: -1,
+        headless: false,
+        offline: false,
+        help: false
+    }
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if a == "-h" || a == "--help" {
+            cfg.help = true
+            return Ok(cfg)
+        } else if a == "--headless" {
+            cfg.headless = true
+        } else if a == "--offline" {
+            cfg.offline = true
+        } else if a == "--socket" {
+            if i + 1 >= len(args) { return Err("--socket requires a PATH") }
+            i += 1
+            cfg.sockPath = args[i].clone()
+        } else if strings.startsWith(a, &"--socket=") {
+            cfg.sockPath = a[9..len(a)].clone()
+        } else if a == "--url" {
+            if i + 1 >= len(args) { return Err("--url requires a URL") }
+            i += 1
+            cfg.initialUrl = args[i].clone()
+        } else if strings.startsWith(a, &"--url=") {
+            cfg.initialUrl = a[6..len(a)].clone()
+        } else if a == "--warc" {
+            if i + 1 >= len(args) { return Err("--warc requires a FILE path") }
+            i += 1
+            cfg.warcPath = args[i].clone()
+        } else if strings.startsWith(a, &"--warc=") {
+            cfg.warcPath = a[7..len(a)].clone()
+        } else if a == "--corpus-dir" {
+            if i + 1 >= len(args) { return Err("--corpus-dir requires a DIR") }
+            i += 1
+            cfg.corpusDir = args[i].clone()
+        } else if strings.startsWith(a, &"--corpus-dir=") {
+            cfg.corpusDir = a[13..len(a)].clone()
+        } else if a == "--theme" {
+            if i + 1 >= len(args) { return Err("--theme requires a slug") }
+            i += 1
+            let tid = themes.parseThemeArg(&args[i])
+            if tid < 0 && args[i] != "auto" {
+                return Err("unknown theme: " + args[i])
+            }
+            cfg.themeId = tid
+        } else if strings.startsWith(a, &"--theme=") {
+            let slug = a[8..len(a)].clone()
+            let tid = themes.parseThemeArg(&slug)
+            if tid < 0 && slug != "auto" {
+                return Err("unknown theme: " + slug)
+            }
+            cfg.themeId = tid
+        } else if !strings.startsWith(a, &"-") && len(cfg.initialUrl) == 0 {
+            cfg.initialUrl = a.clone()
+        } else {
+            return Err("unknown argument: " + a.clone())
+        }
+        i += 1
+    }
+    return Ok(cfg)
+}
+
+fn loadInitialTarget(app: mut &shell_ui.ShellApp, ui: mut &lexui.Ui, cfg: &LexwebCli) {
+    if len(cfg.warcPath) > 0 {
+        shell_ui.loadWarcInTab(app, ui, 0, &cfg.warcPath)
+    }
+    if len(cfg.initialUrl) > 0 {
+        shell_ui.navigateTab(app, ui, 0, &cfg.initialUrl)
+    }
+}
+
+fn runHeadless(cfg: &LexwebCli) {
+    var ui = lexui.newHeadless()
+    lexui.setInstanceSalt(os.pid())
+    shell_ui.initStyles(mut &ui)
+    let live = !cfg.offline && len(cfg.warcPath) == 0
+    var app = match shell_ui.newShellApp(live, &cfg.corpusDir) {
+        Ok(a) { a }
+        Err(e) { die(&e) }
+    }
+    if cfg.themeId >= 0 { app.pendingThemeId = cfg.themeId }
+
+    loadInitialTarget(mut &app, mut &ui, cfg)
+    let nowMs = time.monotonicNs() / 1000000
+    shell_ui.renderFrame(mut &ui, mut &app, nowMs)
+    let _ok = ui.commitFrame()
+    let wire = ui.takeDownstreamBytes()
+
+    let tab = &app.tabs[app.activeTabIdx]
+    let rssMib = float(shm.currentRssKiB()) / 1024.0f
+    println("LexWeb headless ready: title=\"" + tab.title.clone() + "\" url=" + tab.url.clone())
+    println("  dom_nodes=" + intToStr(tab.dom.nodeCount()) +
+            " styles=" + intToStr(len(tab.styles.styles)) +
+            " boxes=" + intToStr(len(tab.layoutTree.boxes)) +
+            " layout_ms=" + math.fixed(tab.lastLayoutMs, 2) +
+            " blocked=" + intToStr(app.totalBlockedTrackers) +
+            " wire_bytes=" + intToStr(len(wire)) +
+            " rss_mib=" + math.fixed(rssMib, 1))
+}
+
+fn main() {
+    let args = os.arguments()
+    let cfg = match parseCli(&args) {
+        Ok(c) { c }
+        Err(e) { die(&e) }
+    }
+    if cfg.help {
+        printHelp()
+        return
+    }
+    if cfg.headless {
+        runHeadless(&cfg)
+        return
+    }
+
+    var ownedHost: Option[proc.Child] = None
+    var ui = match launch_linux.connect(&cfg.sockPath, mut &ownedHost) {
+        Ok(u) { u }
+        Err(e) { die(&e) }
+    }
+    lexui.setInstanceSalt(os.pid())
+    shell_ui.initStyles(mut &ui)
+    ui.setWindowTitle(&"LexWeb")
+
+    let live = !cfg.offline && len(cfg.warcPath) == 0
+    let appRes = shell_ui.newShellApp(live, &cfg.corpusDir)
+    if appRes.isErr() {
+        let e = appRes.unwrapErr()
+        launch_linux.close(mut &ui, mut &ownedHost)
+        die(&e)
+    }
+    var app = appRes.unwrap()
+    if cfg.themeId >= 0 { app.pendingThemeId = cfg.themeId }
+
+    loadInitialTarget(mut &app, mut &ui, &cfg)
+
+    let initMs = time.monotonicNs() / 1000000
+    var lastTitle = app.tabs[app.activeTabIdx].title.clone() + " — LexWeb"
+    ui.setWindowTitle(&lastTitle)
+    shell_ui.renderFrame(mut &ui, mut &app, initMs)
+    if !ui.commitFrame() {
+        launch_linux.close(mut &ui, mut &ownedHost)
+        die(&"initial commitFrame failed")
+    }
+
+    // Pure event-driven loop: blocks indefinitely (-1) when quiescent (0 wakeups/sec),
+    // waking only for upstream LexUI events or an exact 30s background tab trim deadline.
+    while !ui.isClosed && !ui.closeRequested {
+        let nowMs = time.monotonicNs() / 1000000
+        let waitMs = shell_ui.nextWakeupMs(&app, nowMs)
+        let got = ui.pumpUpstream(waitMs)
+        if ui.isClosed || ui.closeRequested { break }
+
+        let afterMs = time.monotonicNs() / 1000000
+        let trimmed = shell_ui.checkBackgroundTrim(mut &app, mut &ui, afterMs)
+        if got || trimmed > 0 {
+            shell_ui.handleEvents(mut &ui, mut &app, afterMs)
+            if app.quitRequested { break }
+            let wantTitle = app.tabs[app.activeTabIdx].title.clone() + " — LexWeb"
+            if wantTitle != lastTitle {
+                lastTitle = wantTitle
+                ui.setWindowTitle(&lastTitle)
+            }
+            shell_ui.renderFrame(mut &ui, mut &app, afterMs)
+            if !ui.commitFrame() { break }
+            ui.clearFrameEvents()
+        }
+    }
+
+    launch_linux.close(mut &ui, mut &ownedHost)
+}

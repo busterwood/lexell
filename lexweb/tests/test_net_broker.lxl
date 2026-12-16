@@ -1,0 +1,399 @@
+// test_net_broker: Unit and integration tests for lexweb/net/net_broker.
+// Covers ISO 28500 WARC/1.1 zero-copy indexing, EasyList ad/tracker blocking,
+// Content-Encoding (br & gzip) decompression, double-keyed cookies & HTTP cache,
+// sealed SHARE_RO delivery, CAS/localStorage delegation, and serveUnixSocket IPC
+// roundtrip with SCM_RIGHTS zero-copy FD passing.
+
+import "binary"
+import "os"
+import "strings"
+import "zlib"
+import "../ipc/proto"
+import "../ipc/shm"
+import "../net/filter"
+import "../net/media_codecs"
+import "../net/net_broker"
+
+extern "c" fn sysWrite(fd: int, buf: &[byte], n: int): int as "lxllib_write"
+
+const EPERM: int = 1
+
+fn fail(msg: &str): never {
+    println("FAIL: " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    if !cond { fail(msg) }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    if got != want {
+        fail(msg + " (got " + intToStr(got) + ", want " + intToStr(want) + ")")
+    }
+}
+
+fn assertEqStr(got: &str, want: &str, msg: &str) {
+    if got != want {
+        fail(msg + " (got '" + got + "', want '" + want + "')")
+    }
+}
+
+fn buildWarcResponse(uri: &str, statusLine: &str, extraHeaders: &str, body: &[byte]): []byte {
+    let httpHead = statusLine.clone() + "\r\n" + extraHeaders.clone() +
+        "Content-Length: " + intToStr(len(body)) + "\r\n\r\n"
+    let headBytes = strToBytes(&httpHead)
+    let payloadLen = len(headBytes) + len(body)
+
+    let warcHead = "WARC/1.1\r\n" +
+        "WARC-Type: response\r\n" +
+        "WARC-Target-URI: " + uri.clone() + "\r\n" +
+        "Content-Type: application/http; msgtype=response\r\n" +
+        "Content-Length: " + intToStr(payloadLen) + "\r\n\r\n"
+    let wBytes = strToBytes(&warcHead)
+
+    var out: []byte = []
+    for i in 0..len(wBytes) { append(mut &out, wBytes[i]) }
+    for i in 0..len(headBytes) { append(mut &out, headBytes[i]) }
+    for i in 0..len(body) { append(mut &out, body[i]) }
+    append(mut &out, byte(13))
+    append(mut &out, byte(10))
+    append(mut &out, byte(13))
+    append(mut &out, byte(10))
+    return out
+}
+
+fn appendAll(dst: mut &[]byte, src: &[byte]) {
+    for i in 0..len(src) { append(dst, src[i]) }
+}
+
+fn testSyntheticWarcEncodingsCacheAndCookies() {
+    let htmlPlain = "<!doctype html><html><body><h1>LexWeb Broker</h1></body></html>"
+    let cssPlain = "body { margin: 0; background: #101418; color: #f0f4f8; }"
+    let jsPlain = "console.log('brotli-compressed-script-ok');"
+
+    // Compress CSS with gzip
+    let cssGzStr = match zlib.gzip(cssPlain) {
+        Ok(s) { s }
+        Err(e) { fail("zlib.gzip failed: " + e.toStr()) }
+    }
+    let cssGzBytes = strToBytes(&cssGzStr)
+
+    // Compress JS with Brotli via BrotliCodec
+    let brCodec = media_codecs.brotliHttpCodec()
+    let jsBrStr = match brCodec.encode(jsPlain) {
+        Ok(s) { s }
+        Err(e) { fail("brotli encode failed: " + e) }
+    }
+    let jsBrBytes = strToBytes(&jsBrStr)
+
+    var warcBytes: []byte = []
+    let htmlBytes = strToBytes(htmlPlain)
+    appendAll(mut &warcBytes, &buildWarcResponse(
+        "https://example.test/index.html",
+        "HTTP/1.1 200 OK",
+        "Content-Type: text/html; charset=utf-8\r\n" +
+        "Cache-Control: public, max-age=3600\r\n" +
+        "ETag: \"v1-html\"\r\n" +
+        "Set-Cookie: sid=abc123; Path=/; HttpOnly; Secure\r\n",
+        &htmlBytes
+    ))
+    appendAll(mut &warcBytes, &buildWarcResponse(
+        "https://example.test/style.css",
+        "HTTP/1.1 200 OK",
+        "Content-Type: text/css; charset=utf-8\r\n" +
+        "Content-Encoding: gzip\r\n" +
+        "Cache-Control: public, max-age=600\r\n",
+        &cssGzBytes
+    ))
+    appendAll(mut &warcBytes, &buildWarcResponse(
+        "https://example.test/app.js",
+        "HTTP/1.1 200 OK",
+        "Content-Type: application/javascript; charset=utf-8\r\n" +
+        "Content-Encoding: br\r\n" +
+        "Cache-Control: no-store\r\n",
+        &jsBrBytes
+    ))
+    let trackerBody = strToBytes("window.__ads = true;")
+    appendAll(mut &warcBytes, &buildWarcResponse(
+        "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+        "HTTP/1.1 200 OK",
+        "Content-Type: application/javascript\r\n",
+        &trackerBody
+    ))
+
+    var broker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { fail("newOfflineBroker: " + e) }
+    }
+    let loaded = match broker.loadWarcBytes(warcBytes) {
+        Ok(n) { n }
+        Err(e) { fail("loadWarcBytes: " + e) }
+    }
+    assertEqInt(loaded, 4, "synthetic WARC record count")
+
+    // 1. HTML fetch: unblocked, sealed SHARE_RO, sets cookie & populates cache
+    let rHtml = match broker.fetch("https://example.test/index.html", "https://example.test", filter.RES_DOCUMENT, "GET") {
+        Ok(r) { r }
+        Err(e) { fail("fetch html: " + e) }
+    }
+    assertTrue(!rHtml.blocked, "html not blocked")
+    assertTrue(rHtml.fromWarc, "html fromWarc")
+    assertTrue(!rHtml.fromCache, "html first fetch not fromCache")
+    assertEqInt(rHtml.status, 200, "html status 200")
+    assertTrue(rHtml.roBody.isSealedRo(), "html roBody sealed RO")
+    assertEqStr(&rHtml.roBody.strSlice(0, rHtml.roBody.len()), htmlPlain, "html body exact match")
+    assertEqStr(&rHtml.etag, "\"v1-html\"", "html etag")
+
+    // Kernel seal check on RoBuf fd
+    let probe = strToBytes("X")
+    let wr = sysWrite(rHtml.roBody.rawFd(), &probe, 1)
+    assertEqInt(wr, -EPERM, "write to sealed RoBuf fd must return -EPERM")
+
+    // Cookie must be double-keyed to example.test topSite only
+    let ckOwn = broker.store.cookieHeader("example.test", "https://example.test", "/", true, true, 1700000000)
+    assertEqStr(&ckOwn, "sid=abc123", "cookie stored for own topSite")
+    let ckOther = broker.store.cookieHeader("other.test", "https://example.test", "/", true, true, 1700000000)
+    assertEqStr(&ckOther, "", "cookie must not leak across topSite partitions")
+
+    // Second GET of index.html must hit partitioned HTTP cache
+    let rHtml2 = match broker.fetch("https://example.test/index.html", "https://example.test", filter.RES_DOCUMENT, "GET") {
+        Ok(r) { r }
+        Err(e) { fail("fetch html cached: " + e) }
+    }
+    assertTrue(rHtml2.fromCache, "second html GET must hit cache")
+    assertTrue(rHtml2.roBody.isSealedRo(), "cached html roBody sealed RO")
+    assertEqStr(&rHtml2.roBody.strSlice(0, rHtml2.roBody.len()), htmlPlain, "cached html body match")
+
+    // 2. Gzip CSS fetch & decode
+    let rCss = match broker.fetch("https://example.test/style.css", "https://example.test", filter.RES_STYLESHEET, "GET") {
+        Ok(r) { r }
+        Err(e) { fail("fetch gzip css: " + e) }
+    }
+    assertTrue(!rCss.blocked, "css not blocked")
+    assertTrue(rCss.roBody.isSealedRo(), "css roBody sealed RO")
+    assertEqStr(&rCss.roBody.strSlice(0, rCss.roBody.len()), cssPlain, "gzip decoded css match")
+
+    // 3. Brotli JS fetch & decode (no-store must NOT cache)
+    let rJs = match broker.fetch("https://example.test/app.js", "https://example.test", filter.RES_SCRIPT, "GET") {
+        Ok(r) { r }
+        Err(e) { fail("fetch br js: " + e) }
+    }
+    assertTrue(!rJs.blocked, "js not blocked")
+    assertTrue(rJs.roBody.isSealedRo(), "js roBody sealed RO")
+    assertEqStr(&rJs.roBody.strSlice(0, rJs.roBody.len()), jsPlain, "brotli decoded js match")
+
+    let rJs2 = match broker.fetch("https://example.test/app.js", "https://example.test", filter.RES_SCRIPT, "GET") {
+        Ok(r) { r }
+        Err(e) { fail("fetch br js 2: " + e) }
+    }
+    assertTrue(!rJs2.fromCache && rJs2.fromWarc, "no-store js must bypass cache")
+
+    // 4. EasyList blocking (all 3 known trackers blocked with status 204)
+    let trackers = [
+        "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+        "https://www.google-analytics.com/analytics.js",
+        "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+    ]
+    var ti = 0
+    while ti < len(trackers) {
+        let rBlk = match broker.fetch(&trackers[ti], "https://example.test", filter.RES_SCRIPT, "GET") {
+            Ok(r) { r }
+            Err(e) { fail("fetch tracker: " + e) }
+        }
+        assertTrue(rBlk.blocked, "tracker must be blocked: " + trackers[ti].clone())
+        assertEqInt(rBlk.status, 204, "blocked tracker status 204")
+        assertEqInt(rBlk.roBody.len(), 0, "blocked tracker empty roBody")
+        assertTrue(rBlk.roBody.isSealedRo(), "blocked tracker roBody sealed")
+        ti += 1
+    }
+
+    let st = broker.stats()
+    assertEqInt(st.blockedCount, 3, "blockedCount == 3")
+    assertEqInt(st.cacheHits, 1, "cacheHits == 1")
+    assertEqInt(st.warcHits, 4, "warcHits == 4")
+}
+
+fn testRealCorpusWarcBrAndGzip() {
+    var broker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { fail("newOfflineBroker corpus: " + e) }
+    }
+    let cnt = match broker.loadWarc("lexweb/corpus/warc/amazon.warc") {
+        Ok(n) { n }
+        Err(e) { fail("loadWarc amazon.warc: " + e) }
+    }
+    assertTrue(cnt >= 10, "amazon.warc should have >= 10 response records")
+
+    let uris = broker.warcUris()
+    var sawCss = false
+    var sawJs = false
+    var blockedCnt = 0
+    var i = 0
+    while i < len(uris) {
+        let u = &uris[i]
+        let rType = if strings.endsWith(u, ".js") { filter.RES_SCRIPT }
+            else if strings.endsWith(u, ".css") { filter.RES_STYLESHEET }
+            else { filter.RES_OTHER }
+        let res = match broker.fetch(u, "https://www.amazon.com", rType, "GET") {
+            Ok(r) { r }
+            Err(e) { fail("amazon.warc fetch " + u.clone() + ": " + e) }
+        }
+        assertTrue(res.roBody.isSealedRo(), "amazon asset sealed RO")
+        if res.blocked {
+            blockedCnt += 1
+        } else {
+            assertTrue(res.roBody.len() > 0, "amazon allowed asset non-empty: " + u.clone())
+            if strings.contains(&res.contentType, "text/css") { sawCss = true }
+            if strings.contains(&res.contentType, "javascript") { sawJs = true }
+        }
+        i += 1
+    }
+    assertTrue(sawCss && sawJs, "amazon.warc must decode both CSS (gzip/br) and JS")
+    assertTrue(blockedCnt >= 3, "amazon.warc must block at least 3 trackers")
+}
+
+fn testServeUnixSocketIpcRoundtrip() {
+    var broker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { fail("ipc broker: " + e) }
+    }
+    let _cnt = match broker.loadWarc("lexweb/corpus/warc/wikipedia.warc") {
+        Ok(n) { n }
+        Err(e) { fail("ipc loadWarc wikipedia: " + e) }
+    }
+
+    let sp = match shm.socketPair() {
+        Ok(p) { p }
+        Err(e) { fail("socketPair: " + e) }
+    }
+
+    // Queue 6 IPC requests onto sp.a, ending with MSG_SHUTDOWN:
+    //  req 1: FETCH_REQ allowed HTML (wikipedia main page -> expects FETCH_RESP + SCM_RIGHTS sealed RoBuf)
+    //  req 2: FETCH_REQ blocked tracker (adsbygoogle -> expects status 204, blocked=true, hasRoFd=false)
+    //  req 3: CAS_STORE bytecode
+    //  req 4: CAS_LOOKUP bytecode
+    //  req 5: STORAGE_REQ SET localStorage
+    //  req 6: STORAGE_REQ GET localStorage
+    //  req 7: SHUTDOWN
+    let req1 = proto.Frame{
+        msgType: proto.MSG_FETCH_REQ,
+        reqId: u32(101),
+        payload: net_broker.encodeFetchReq("GET", "https://en.wikipedia.org/wiki/Web_browser", "https://en.wikipedia.org", filter.RES_DOCUMENT),
+    }
+    let req2 = proto.Frame{
+        msgType: proto.MSG_FETCH_REQ,
+        reqId: u32(102),
+        payload: net_broker.encodeFetchReq("GET", "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://en.wikipedia.org", filter.RES_SCRIPT),
+    }
+    let bc = [byte(0x4C), byte(0x57), byte(0x01), byte(0xFF), byte(0x2A)]
+    let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let req3 = proto.Frame{
+        msgType: proto.MSG_CAS_STORE,
+        reqId: u32(103),
+        payload: net_broker.encodeCasStore(sha, &bc),
+    }
+    let req4 = proto.Frame{
+        msgType: proto.MSG_CAS_LOOKUP,
+        reqId: u32(104),
+        payload: net_broker.encodeCasLookup(sha),
+    }
+    let req5 = proto.Frame{
+        msgType: proto.MSG_STORAGE_REQ,
+        reqId: u32(105),
+        payload: net_broker.encodeStorageReq(net_broker.STORAGE_OP_SET, "https://en.wikipedia.org", "theme", "dark"),
+    }
+    let req6 = proto.Frame{
+        msgType: proto.MSG_STORAGE_REQ,
+        reqId: u32(106),
+        payload: net_broker.encodeStorageReq(net_broker.STORAGE_OP_GET, "https://en.wikipedia.org", "theme", ""),
+    }
+    let req7 = proto.Frame{
+        msgType: proto.MSG_SHUTDOWN,
+        reqId: u32(107),
+        payload: [],
+    }
+
+    let _w1 = match proto.writeFrame(sp.a, &req1) { Ok(n) { n } Err(e) { fail("w1: " + e) } }
+    let _w2 = match proto.writeFrame(sp.a, &req2) { Ok(n) { n } Err(e) { fail("w2: " + e) } }
+    let _w3 = match proto.writeFrame(sp.a, &req3) { Ok(n) { n } Err(e) { fail("w3: " + e) } }
+    let _w4 = match proto.writeFrame(sp.a, &req4) { Ok(n) { n } Err(e) { fail("w4: " + e) } }
+    let _w5 = match proto.writeFrame(sp.a, &req5) { Ok(n) { n } Err(e) { fail("w5: " + e) } }
+    let _w6 = match proto.writeFrame(sp.a, &req6) { Ok(n) { n } Err(e) { fail("w6: " + e) } }
+    let _w7 = match proto.writeFrame(sp.a, &req7) { Ok(n) { n } Err(e) { fail("w7: " + e) } }
+
+    // Serve all queued frames on server end sp.b until MSG_SHUTDOWN
+    match broker.serveUnixSocket(sp.b) {
+        Ok(_) {}
+        Err(e) { fail("serveUnixSocket: " + e) }
+    }
+
+    // Read resp 1 (allowed HTML) + SCM_RIGHTS sealed RoBuf FD
+    let f1 = match proto.readFrame(sp.a) { Ok(f) { f } Err(e) { fail("r1: " + e) } }
+    assertEqInt(int(f1.msgType), int(proto.MSG_FETCH_RESP), "f1 msgType")
+    assertEqInt(int(f1.reqId), 101, "f1 reqId")
+    let fr1 = match proto.decodeFetchResp(&f1.payload) { Ok(r) { r } Err(e) { fail("dec fr1: " + e) } }
+    assertEqInt(int(fr1.status), 200, "fr1 status 200")
+    assertTrue(!fr1.blocked, "fr1 not blocked")
+    assertTrue(fr1.hasRoFd, "fr1 hasRoFd")
+    assertTrue(int(fr1.bodyLen) > 100, "fr1 bodyLen > 100")
+
+    let rxFd = match shm.recvFd(sp.a, 16) { Ok(r) { r } Err(e) { fail("recvFd fr1: " + e) } }
+    assertEqInt(len(rxFd.tag), 4, "SCM_RIGHTS tag len 4")
+    assertEqInt(binary.readU32LE(&rxFd.tag, 0), 101, "SCM_RIGHTS tag reqId 101")
+    var mapped = match shm.mapRoFd(rxFd.fd, int(fr1.bodyLen)) {
+        Ok(b) { b }
+        Err(e) { fail("mapRoFd fr1: " + e) }
+    }
+    assertTrue(mapped.isSealedRo(), "IPC received RoBuf must be sealed RO")
+    let htmlStr = mapped.strSlice(0, mapped.len())
+    assertTrue(strings.contains(&htmlStr, "Wikipedia") || strings.contains(&htmlStr, "<html"), "IPC HTML content valid")
+
+    // Read resp 2 (blocked tracker)
+    let f2 = match proto.readFrame(sp.a) { Ok(f) { f } Err(e) { fail("r2: " + e) } }
+    assertEqInt(int(f2.msgType), int(proto.MSG_FETCH_RESP), "f2 msgType")
+    assertEqInt(int(f2.reqId), 102, "f2 reqId")
+    let fr2 = match proto.decodeFetchResp(&f2.payload) { Ok(r) { r } Err(e) { fail("dec fr2: " + e) } }
+    assertEqInt(int(fr2.status), 204, "fr2 status 204")
+    assertTrue(fr2.blocked, "fr2 blocked")
+    assertTrue(!fr2.hasRoFd, "fr2 hasRoFd == false")
+
+    // Read resp 3 (CAS_STORE)
+    let f3 = match proto.readFrame(sp.a) { Ok(f) { f } Err(e) { fail("r3: " + e) } }
+    assertEqInt(int(f3.msgType), int(proto.MSG_CAS_RESULT), "f3 msgType")
+    assertEqInt(int(f3.payload[0]), 1, "CAS_STORE ok == 1")
+
+    // Read resp 4 (CAS_LOOKUP)
+    let f4 = match proto.readFrame(sp.a) { Ok(f) { f } Err(e) { fail("r4: " + e) } }
+    assertEqInt(int(f4.msgType), int(proto.MSG_CAS_RESULT), "f4 msgType")
+    assertEqInt(int(f4.payload[0]), 1, "CAS_LOOKUP found == 1")
+    assertEqInt(binary.readU32LE(&f4.payload, 1), 5, "CAS_LOOKUP len == 5")
+    assertEqInt(int(f4.payload[5]), 0x4C, "CAS_LOOKUP byte 0")
+    assertEqInt(int(f4.payload[9]), 0x2A, "CAS_LOOKUP byte 4")
+
+    // Read resp 5 (STORAGE SET)
+    let f5 = match proto.readFrame(sp.a) { Ok(f) { f } Err(e) { fail("r5: " + e) } }
+    assertEqInt(int(f5.msgType), int(proto.MSG_STORAGE_RESP), "f5 msgType")
+    assertEqInt(int(f5.payload[0]), 1, "STORAGE SET ok == 1")
+
+    // Read resp 6 (STORAGE GET)
+    let f6 = match proto.readFrame(sp.a) { Ok(f) { f } Err(e) { fail("r6: " + e) } }
+    assertEqInt(int(f6.msgType), int(proto.MSG_STORAGE_RESP), "f6 msgType")
+    assertEqInt(int(f6.payload[0]), 1, "STORAGE GET found == 1")
+    var gpos = 1
+    let gotVal = match proto.readStr(&f6.payload, mut &gpos) {
+        Ok(s) { s }
+        Err(e) { fail("STORAGE GET readStr: " + e) }
+    }
+    assertEqStr(&gotVal, "dark", "STORAGE GET value == dark")
+
+    shm.closeFd(sp.a)
+    shm.closeFd(sp.b)
+}
+
+fn main() {
+    testSyntheticWarcEncodingsCacheAndCookies()
+    testRealCorpusWarcBrAndGzip()
+    testServeUnixSocketIpcRoundtrip()
+    println("ALL NET_BROKER & IPC TESTS PASSED")
+}

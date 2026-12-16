@@ -1,0 +1,2414 @@
+// layout: High-performance CSS Box / Inline / Flexbox / 2D Grid / Table Layout Engine.
+// Uses a flat cache-aligned LayoutBox value-record slab, zero-allocation TextLine
+// word-wrapping slices, cached O(1) ASCII FontMetrics (optional tui_ttf backing),
+// relative/absolute/fixed/sticky positioning, replaced element sizing, hitTest,
+// and bounding-box IoU verification.
+
+import "math"
+import "tui_ttf"
+import "../dom/arena_dom" as dom
+import "./css_parse" as css
+import "./cascade"
+
+// ---------------------------------------------------------------- Constants & Public Types
+
+pub const BOX_NONE: u32 = 0
+
+pub const BOX_BLOCK:      byte = 0
+pub const BOX_INLINE:     byte = 1
+pub const BOX_TEXT:       byte = 2
+pub const BOX_FLEX:       byte = 3
+pub const BOX_GRID:       byte = 4
+pub const BOX_REPLACED:   byte = 5
+pub const BOX_TABLE:      byte = 6
+pub const BOX_TABLE_ROW:  byte = 7
+pub const BOX_TABLE_CELL: byte = 8
+
+pub const BF_STICKY:     byte = 1
+pub const BF_FIXED:      byte = 2
+pub const BF_ABS:        byte = 4
+pub const BF_CLIP:       byte = 8
+pub const BF_HAS_BG:     byte = 16
+pub const BF_HAS_BORDER: byte = 32
+pub const BF_IS_LINK:    byte = 64
+
+pub type Rect = value record {
+    pub x: float
+    pub y: float
+    pub w: float
+    pub h: float
+}
+
+/// Flat cache-aligned layout box stored contiguously in LayoutTree.boxes.
+pub type LayoutBox = value record {
+    pub nodeId:      u32
+    pub parentBox:   u32
+    pub firstChild:  u32
+    pub nextSibling: u32
+    pub styleId:     u16
+    pub boxKind:     byte
+    pub flags:       byte
+    pub x:           float
+    pub y:           float
+    pub w:           float
+    pub h:           float
+    pub contentX:    float
+    pub contentY:    float
+    pub contentW:    float
+    pub contentH:    float
+    pub baselineY:   float
+    pub lineStart:   u32
+    pub lineCount:   u16
+    pub zIndex:      i32
+}
+
+/// Zero-allocation wrapped text run referencing byte slice [textOff..textOff+textLen] in DomNode text.
+pub type TextLine = value record {
+    pub textOff: u32
+    pub textLen: u32
+    pub x:       float
+    pub y:       float
+    pub w:       float
+    pub h:       float
+}
+
+pub type LayoutTree = record {
+    pub boxes:         []LayoutBox
+    pub lines:         []TextLine
+    pub contentHeight: float
+    pub viewportW:     float
+    pub viewportH:     float
+    pub rootBox:       u32
+}
+
+// ---------------------------------------------------------------- Fast O(1) ASCII FontMetrics Cache
+
+type AsciiWidthEntry = record {
+    pxSize: int
+    isMono: bool
+    widths: []float // length 128
+}
+
+pub type FontMetrics = record {
+    hasTtf:  bool
+    ttfFont: tui_ttf.TtfFont
+    cache:   []AsciiWidthEntry
+}
+
+pub fn newFontMetrics(): FontMetrics {
+    return FontMetrics{
+        hasTtf: false,
+        ttfFont: tui_ttf.emptyFont(),
+        cache: []
+    }
+}
+
+pub fn newFontMetricsWithTtf(font: tui_ttf.TtfFont): FontMetrics {
+    return FontMetrics{
+        hasTtf: true,
+        ttfFont: font,
+        cache: []
+    }
+}
+
+fn defaultCharFactor(c: int): float {
+    if c == 32 { return 0.28f }
+    if c == 105 || c == 108 || c == 73 || c == 46 || c == 44 || c == 58 || c == 59 || c == 33 || c == 124 || c == 39 {
+        return 0.28f
+    }
+    if c == 102 || c == 106 || c == 114 || c == 116 || c == 40 || c == 41 || c == 91 || c == 93 || c == 45 {
+        return 0.36f
+    }
+    if c == 109 || c == 119 || c == 77 || c == 87 {
+        return 0.80f
+    }
+    if c >= 65 && c <= 90 {
+        return 0.65f
+    }
+    if c >= 48 && c <= 57 {
+        return 0.56f
+    }
+    return 0.54f
+}
+
+fn buildAsciiWidths(fm: &FontMetrics, pxSize: int, isMono: bool): []float {
+    var w = array(128, float(pxSize) * 0.55f)
+    if isMono {
+        let adv = float(pxSize) * 0.60f
+        for c in 0..128 { w[c] = adv }
+        return w
+    }
+    if fm.hasTtf {
+        for c in 32..127 {
+            let adv = fm.ttfFont.advancePx(c, pxSize)
+            if adv > 0 {
+                w[c] = float(adv)
+            } else {
+                w[c] = float(pxSize) * defaultCharFactor(c)
+            }
+        }
+        return w
+    }
+    let fs = float(pxSize)
+    for c in 0..128 {
+        w[c] = fs * defaultCharFactor(c)
+    }
+    return w
+}
+
+fn (fm: mut &FontMetrics) tableIdxFor(fontSizePx: float, isMono: bool): int {
+    var px = int(fontSizePx + 0.5f)
+    if px < 6 { px = 6 }
+    if px > 128 { px = 128 }
+    for i in 0..len(fm.cache) {
+        if fm.cache[i].pxSize == px && fm.cache[i].isMono == isMono {
+            return i
+        }
+    }
+    let idx = len(fm.cache)
+    let ws = buildAsciiWidths(fm, px, isMono)
+    append(mut &fm.cache, AsciiWidthEntry{pxSize: px, isMono: isMono, widths: ws})
+    return idx
+}
+
+fn (fm: mut &FontMetrics) measureSliceRange(
+    a: &dom.DomArena, sl: dom.StrSlice, start: int, endIdx: int,
+    fontSizePx: float, isMono: bool
+): float {
+    if endIdx <= start { return 0.0f }
+    let tidx = fm.tableIdxFor(fontSizePx, isMono)
+    let widths = &fm.cache[tidx].widths
+    let nonAsciiW = fontSizePx * 0.62f
+    var total = 0.0f
+    var i = start
+    while i < endIdx {
+        let b = a.sliceByteAt(sl, i)
+        if b < byte(128) {
+            total += widths[int(b)]
+            i += 1
+        } else {
+            // Advance one UTF-8 codepoint
+            total += nonAsciiW
+            if (b & byte(0xE0)) == byte(0xC0) { i += 2 }
+            else if (b & byte(0xF0)) == byte(0xE0) { i += 3 }
+            else if (b & byte(0xF8)) == byte(0xF0) { i += 4 }
+            else { i += 1 }
+        }
+    }
+    return total
+}
+
+fn (fm: mut &FontMetrics) measureStr(s: &str, fontSizePx: float, isMono: bool): float {
+    let n = len(s)
+    if n == 0 { return 0.0f }
+    let tidx = fm.tableIdxFor(fontSizePx, isMono)
+    let widths = &fm.cache[tidx].widths
+    let nonAsciiW = fontSizePx * 0.62f
+    var total = 0.0f
+    var i = 0
+    while i < n {
+        let b = strByte(s, i)
+        if b < byte(128) {
+            total += widths[int(b)]
+            i += 1
+        } else {
+            total += nonAsciiW
+            if (b & byte(0xE0)) == byte(0xC0) { i += 2 }
+            else if (b & byte(0xF0)) == byte(0xE0) { i += 3 }
+            else if (b & byte(0xF8)) == byte(0xF0) { i += 4 }
+            else { i += 1 }
+        }
+    }
+    return total
+}
+
+// ---------------------------------------------------------------- Internal Layout Context & Helpers
+
+type PositionedItem = value record {
+    nodeId:     u32
+    parentBox:  u32
+    cbX:        float
+    cbY:        float
+    cbW:        float
+    cbH:        float
+    staticX:    float
+    staticY:    float
+}
+
+type LayoutCtx = record {
+    tree:      LayoutTree
+    lastChild: []u32
+    fm:        FontMetrics
+    vw:        float
+    vh:        float
+    absQueue:  []PositionedItem
+}
+
+fn emptyBox(): LayoutBox {
+    return LayoutBox{
+        nodeId: dom.NONE_NODE, parentBox: BOX_NONE, firstChild: BOX_NONE, nextSibling: BOX_NONE,
+        styleId: u16(0), boxKind: BOX_BLOCK, flags: byte(0),
+        x: 0.0f, y: 0.0f, w: 0.0f, h: 0.0f,
+        contentX: 0.0f, contentY: 0.0f, contentW: 0.0f, contentH: 0.0f,
+        baselineY: 0.0f, lineStart: u32(0), lineCount: u16(0), zIndex: i32(0)
+    }
+}
+
+fn newLayoutCtx(nodeCap: int, vw: float, vh: float, fm: FontMetrics): LayoutCtx {
+    var boxes: []LayoutBox = withCapacity(nodeCap + 1)
+    append(mut &boxes, emptyBox())
+    var lc: []u32 = withCapacity(nodeCap + 1)
+    append(mut &lc, BOX_NONE)
+    let lines: []TextLine = withCapacity(nodeCap)
+    return LayoutCtx{
+        tree: LayoutTree{
+            boxes: boxes,
+            lines: lines,
+            contentHeight: 0.0f,
+            viewportW: vw,
+            viewportH: vh,
+            rootBox: BOX_NONE
+        },
+        lastChild: lc,
+        fm: fm,
+        vw: vw,
+        vh: vh,
+        absQueue: []
+    }
+}
+
+fn fmax(a: float, b: float): float { return if a > b { a } else { b } }
+fn fmin(a: float, b: float): float { return if a < b { a } else { b } }
+
+fn isWs(b: byte): bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == byte(0x0c)
+}
+
+fn isWhitespaceOnlyText(a: &dom.DomArena, nodeId: u32): bool {
+    let sl = a.textSlice(nodeId)
+    let n = int(sl.len)
+    if n == 0 { return true }
+    for i in 0..n {
+        if !isWs(a.sliceByteAt(sl, i)) { return false }
+    }
+    return true
+}
+
+fn isMonoStyle(styles: &cascade.StyleTable, st: cascade.ComputedStyle): bool {
+    let idx = int(st.fontFamilyIdx)
+    if idx <= 0 || idx >= len(styles.fontFamilies) { return false }
+    let fam = &styles.fontFamilies[idx]
+    let n = len(fam)
+    if n < 4 { return false }
+    // Check substring "mono" or "code" or "courier" case-insensitively
+    for i in 0..(n - 3) {
+        let b0 = strByte(fam, i)
+        let l0 = if b0 >= 'A' && b0 <= 'Z' { byte(int(b0) + 32) } else { b0 }
+        if l0 == 'm' {
+            let b1 = strByte(fam, i + 1); let b2 = strByte(fam, i + 2); let b3 = strByte(fam, i + 3)
+            let l1 = if b1 >= 'A' && b1 <= 'Z' { byte(int(b1) + 32) } else { b1 }
+            let l2 = if b2 >= 'A' && b2 <= 'Z' { byte(int(b2) + 32) } else { b2 }
+            let l3 = if b3 >= 'A' && b3 <= 'Z' { byte(int(b3) + 32) } else { b3 }
+            if l1 == 'o' && l2 == 'n' && l3 == 'o' { return true }
+        }
+    }
+    return false
+}
+
+fn effectiveLineHeight(st: cascade.ComputedStyle): float {
+    if st.lineHeightPx > 0.0f { return st.lineHeightPx }
+    return st.fontSizePx * 1.25f
+}
+
+fn computeBoxFlags(a: &dom.DomArena, nodeId: u32, st: cascade.ComputedStyle): byte {
+    var fl = byte(0)
+    if st.position == cascade.POS_STICKY { fl = fl | BF_STICKY }
+    else if st.position == cascade.POS_FIXED { fl = fl | BF_FIXED }
+    else if st.position == cascade.POS_ABSOLUTE { fl = fl | BF_ABS }
+    if st.overflowX == cascade.OVF_HIDDEN || st.overflowX == cascade.OVF_SCROLL || st.overflowX == cascade.OVF_CLIP ||
+       st.overflowY == cascade.OVF_HIDDEN || st.overflowY == cascade.OVF_SCROLL || st.overflowY == cascade.OVF_CLIP {
+        fl = fl | BF_CLIP
+    }
+    if (st.bgRgba & u32(0xFF)) != u32(0) { fl = fl | BF_HAS_BG }
+    if st.borderT > 0.0f || st.borderR > 0.0f || st.borderB > 0.0f || st.borderL > 0.0f {
+        fl = fl | BF_HAS_BORDER
+    }
+    if nodeId != dom.NONE_NODE && a.nodes[int(nodeId)].tagOrKind == dom.TAG_A {
+        fl = fl | BF_IS_LINK
+    }
+    return fl
+}
+
+fn isReplacedTag(tag: u16): bool {
+    return tag == dom.TAG_IMG || tag == dom.TAG_SVG || tag == dom.TAG_CANVAS ||
+           tag == dom.TAG_VIDEO || tag == dom.TAG_INPUT || tag == dom.TAG_TEXTAREA ||
+           tag == dom.TAG_SELECT || tag == dom.TAG_BUTTON || tag == dom.TAG_IFRAME
+}
+
+fn parseFloatSlice(a: &dom.DomArena, sl: dom.StrSlice): Option[float] {
+    let n = int(sl.len)
+    if n == 0 { return None }
+    var i = 0
+    while i < n && isWs(a.sliceByteAt(sl, i)) { i += 1 }
+    var neg = false
+    if i < n && a.sliceByteAt(sl, i) == '-' { neg = true; i += 1 }
+    var acc = 0.0f
+    var hasDigit = false
+    while i < n {
+        let b = a.sliceByteAt(sl, i)
+        if b >= '0' && b <= '9' {
+            acc = acc * 10.0f + float(int(b) - 48)
+            hasDigit = true
+            i += 1
+        } else { break }
+    }
+    if i < n && a.sliceByteAt(sl, i) == '.' {
+        i += 1
+        var scale = 0.1f
+        while i < n {
+            let b = a.sliceByteAt(sl, i)
+            if b >= '0' && b <= '9' {
+                acc += float(int(b) - 48) * scale
+                scale *= 0.1f
+                hasDigit = true
+                i += 1
+            } else { break }
+        }
+    }
+    if !hasDigit { return None }
+    return Some(if neg { -acc } else { acc })
+}
+
+fn parseIntAttr(a: &dom.DomArena, nodeId: u32, attrId: u16, fallback: int): int {
+    match a.getAttr(nodeId, attrId) {
+        Some(sl) {
+            match parseFloatSlice(a, sl) {
+                Some(v) { return int(v) }
+                None { return fallback }
+            }
+        }
+        None { return fallback }
+    }
+}
+
+fn parseSvgViewBoxSize(a: &dom.DomArena, nodeId: u32): Rect {
+    match a.getAttr(nodeId, dom.ATTR_VIEWBOX) {
+        None { return Rect{x: 0.0f, y: 0.0f, w: 0.0f, h: 0.0f} }
+        Some(sl) {
+            let s = a.sliceToStr(sl)
+            let bs = strToBytes(&s)
+            let n = len(bs)
+            var nums: []float = []
+            var i = 0
+            while i < n && len(nums) < 4 {
+                while i < n && (isWs(bs[i]) || bs[i] == ',') { i += 1 }
+                var neg = false
+                if i < n && bs[i] == '-' { neg = true; i += 1 }
+                var acc = 0.0f
+                var ok = false
+                while i < n && bs[i] >= '0' && bs[i] <= '9' {
+                    acc = acc * 10.0f + float(int(bs[i]) - 48); ok = true; i += 1
+                }
+                if i < n && bs[i] == '.' {
+                    i += 1
+                    var sc = 0.1f
+                    while i < n && bs[i] >= '0' && bs[i] <= '9' {
+                        acc += float(int(bs[i]) - 48) * sc; sc *= 0.1f; ok = true; i += 1
+                    }
+                }
+                if ok { append(mut &nums, if neg { -acc } else { acc }) }
+                else { break }
+            }
+            if len(nums) == 4 {
+                return Rect{x: nums[0], y: nums[1], w: nums[2], h: nums[3]}
+            }
+            return Rect{x: 0.0f, y: 0.0f, w: 0.0f, h: 0.0f}
+        }
+    }
+}
+
+fn intrinsicReplacedSize(ctx: mut &LayoutCtx, a: &dom.DomArena, styles: &cascade.StyleTable, nodeId: u32, st: cascade.ComputedStyle): Rect {
+    let tag = a.nodes[int(nodeId)].tagOrKind
+    var attrW = -1.0f
+    var attrH = -1.0f
+    match a.getAttr(nodeId, dom.ATTR_WIDTH) {
+        Some(sl) {
+            match parseFloatSlice(a, sl) { Some(v) { if v >= 0.0f { attrW = v } } None {} }
+        }
+        None {}
+    }
+    match a.getAttr(nodeId, dom.ATTR_HEIGHT) {
+        Some(sl) {
+            match parseFloatSlice(a, sl) { Some(v) { if v >= 0.0f { attrH = v } } None {} }
+        }
+        None {}
+    }
+    if tag == dom.TAG_SVG && (attrW < 0.0f || attrH < 0.0f) {
+        let vb = parseSvgViewBoxSize(a, nodeId)
+        if attrW < 0.0f && vb.w > 0.0f { attrW = vb.w }
+        if attrH < 0.0f && vb.h > 0.0f { attrH = vb.h }
+    }
+    if attrW >= 0.0f && attrH >= 0.0f {
+        return Rect{x: 0.0f, y: 0.0f, w: attrW, h: attrH}
+    }
+    if attrW >= 0.0f && st.aspectRatio > 0.0f {
+        return Rect{x: 0.0f, y: 0.0f, w: attrW, h: attrW / st.aspectRatio}
+    }
+    if attrH >= 0.0f && st.aspectRatio > 0.0f {
+        return Rect{x: 0.0f, y: 0.0f, w: attrH * st.aspectRatio, h: attrH}
+    }
+    let mono = isMonoStyle(styles, st)
+    let lh = effectiveLineHeight(st)
+    if tag == dom.TAG_INPUT {
+        var isCheck = false
+        match a.getAttr(nodeId, dom.ATTR_TYPE) {
+            Some(sl) {
+                if a.sliceEqStr(sl, "checkbox") || a.sliceEqStr(sl, "radio") { isCheck = true }
+            }
+            None {}
+        }
+        if isCheck {
+            return Rect{x: 0.0f, y: 0.0f, w: if attrW >= 0.0f { attrW } else { 16.0f }, h: if attrH >= 0.0f { attrH } else { 16.0f }}
+        }
+        let dw = if attrW >= 0.0f { attrW } else { 180.0f }
+        let dh = if attrH >= 0.0f { attrH } else { fmax(28.0f, lh + 10.0f) }
+        return Rect{x: 0.0f, y: 0.0f, w: dw, h: dh}
+    }
+    if tag == dom.TAG_TEXTAREA {
+        return Rect{x: 0.0f, y: 0.0f, w: if attrW >= 0.0f { attrW } else { 240.0f }, h: if attrH >= 0.0f { attrH } else { 80.0f }}
+    }
+    if tag == dom.TAG_SELECT {
+        return Rect{x: 0.0f, y: 0.0f, w: if attrW >= 0.0f { attrW } else { 140.0f }, h: if attrH >= 0.0f { attrH } else { fmax(28.0f, lh + 8.0f) }}
+    }
+    if tag == dom.TAG_BUTTON {
+        let txt = a.textContent(nodeId)
+        let tw = ctx.fm.measureStr(&txt, st.fontSizePx, mono)
+        let bw = fmax(48.0f, tw + 20.0f)
+        let bh = fmax(28.0f, lh + 10.0f)
+        return Rect{x: 0.0f, y: 0.0f, w: if attrW >= 0.0f { attrW } else { bw }, h: if attrH >= 0.0f { attrH } else { bh }}
+    }
+    // img / canvas / svg / video / iframe defaults
+    let defW = if attrW >= 0.0f { attrW } else { 300.0f }
+    let defH = if attrH >= 0.0f { attrH } else { 150.0f }
+    return Rect{x: 0.0f, y: 0.0f, w: defW, h: defH}
+}
+
+fn allocBox(ctx: mut &LayoutCtx, domArena: mut &dom.DomArena, parentBox: u32, nodeId: u32, styleId: u16, kind: byte, flags: byte, zIndex: i32): u32 {
+    let bid = u32(len(ctx.tree.boxes))
+    var bx = emptyBox()
+    bx.nodeId = nodeId
+    bx.parentBox = parentBox
+    bx.styleId = styleId
+    bx.boxKind = kind
+    bx.flags = flags
+    bx.zIndex = zIndex
+    append(mut &ctx.tree.boxes, bx)
+    append(mut &ctx.lastChild, BOX_NONE)
+    if parentBox != BOX_NONE {
+        let prev = ctx.lastChild[int(parentBox)]
+        if prev != BOX_NONE {
+            ctx.tree.boxes[int(prev)].nextSibling = bid
+        } else {
+            ctx.tree.boxes[int(parentBox)].firstChild = bid
+        }
+        ctx.lastChild[int(parentBox)] = bid
+    }
+    if nodeId != dom.NONE_NODE && int(nodeId) < len(domArena.nodes) {
+        domArena.nodes[int(nodeId)].layoutBoxId = bid
+        domArena.nodes[int(nodeId)].flags = domArena.nodes[int(nodeId)].flags & (~dom.FLAG_DIRTY_LAYOUT)
+    }
+    return bid
+}
+
+fn shiftSubtree(tree: mut &LayoutTree, boxId: u32, dx: float, dy: float) {
+    if boxId == BOX_NONE || (dx == 0.0f && dy == 0.0f) { return }
+    var stack: []u32 = [boxId]
+    while len(stack) > 0 {
+        let cur = pop(mut &stack)
+        let idx = int(cur)
+        tree.boxes[idx].x += dx
+        tree.boxes[idx].y += dy
+        tree.boxes[idx].contentX += dx
+        tree.boxes[idx].contentY += dy
+        tree.boxes[idx].baselineY += dy
+        let lc = int(tree.boxes[idx].lineCount)
+        if lc > 0 {
+            let ls = int(tree.boxes[idx].lineStart)
+            for li in ls..(ls + lc) {
+                tree.lines[li].x += dx
+                tree.lines[li].y += dy
+            }
+        }
+        var ch = tree.boxes[idx].firstChild
+        while ch != BOX_NONE {
+            append(mut &stack, ch)
+            ch = tree.boxes[int(ch)].nextSibling
+        }
+    }
+}
+
+fn isDefiniteLen(l: cascade.LenVal): bool {
+    return l.kind != cascade.LEN_AUTO && l.kind != cascade.LEN_NONE
+}
+
+fn resolveEdge(l: cascade.LenVal, refW: float, vw: float, vh: float): float {
+    if !isDefiniteLen(l) { return 0.0f }
+    return l.resolve(refW, vw, vh)
+}
+
+fn borderWFromSpec(specVal: float, st: cascade.ComputedStyle, padL: float, padR: float): float {
+    if st.boxSizing == cascade.BOX_BORDER {
+        return fmax(0.0f, specVal)
+    }
+    return fmax(0.0f, specVal) + padL + padR + st.borderL + st.borderR
+}
+
+fn borderHFromSpec(specVal: float, st: cascade.ComputedStyle, padT: float, padB: float): float {
+    if st.boxSizing == cascade.BOX_BORDER {
+        return fmax(0.0f, specVal)
+    }
+    return fmax(0.0f, specVal) + padT + padB + st.borderT + st.borderB
+}
+
+fn clampBorderW(w: float, st: cascade.ComputedStyle, refW: float, vw: float, vh: float, padL: float, padR: float): float {
+    var r = w
+    if isDefiniteLen(st.maxWidth) {
+        let mx = borderWFromSpec(st.maxWidth.resolve(refW, vw, vh), st, padL, padR)
+        if r > mx { r = mx }
+    }
+    if isDefiniteLen(st.minWidth) {
+        let mn = borderWFromSpec(st.minWidth.resolve(refW, vw, vh), st, padL, padR)
+        if r < mn { r = mn }
+    }
+    return fmax(0.0f, r)
+}
+
+fn clampBorderH(h: float, st: cascade.ComputedStyle, refH: float, vw: float, vh: float, padT: float, padB: float): float {
+    var r = h
+    if isDefiniteLen(st.maxHeight) {
+        let mx = borderHFromSpec(st.maxHeight.resolve(refH, vw, vh), st, padT, padB)
+        if r > mx { r = mx }
+    }
+    if isDefiniteLen(st.minHeight) {
+        let mn = borderHFromSpec(st.minHeight.resolve(refH, vw, vh), st, padT, padB)
+        if r < mn { r = mn }
+    }
+    return fmax(0.0f, r)
+}
+
+fn isBlockLevelDisplay(disp: byte): bool {
+    return disp == cascade.DISP_BLOCK || disp == cascade.DISP_FLEX ||
+           disp == cascade.DISP_GRID || disp == cascade.DISP_TABLE ||
+           disp == cascade.DISP_LIST_ITEM || disp == cascade.DISP_TABLE_ROW
+}
+
+fn isOutOfFlow(st: cascade.ComputedStyle): bool {
+    return st.position == cascade.POS_ABSOLUTE || st.position == cascade.POS_FIXED
+}
+
+fn boxKindForNode(a: &dom.DomArena, nodeId: u32, st: cascade.ComputedStyle): byte {
+    let tag = a.nodes[int(nodeId)].tagOrKind
+    if tag == dom.KIND_TEXT { return BOX_TEXT }
+    if isReplacedTag(tag) { return BOX_REPLACED }
+    if st.display == cascade.DISP_FLEX || st.display == cascade.DISP_INLINE_FLEX { return BOX_FLEX }
+    if st.display == cascade.DISP_GRID || st.display == cascade.DISP_INLINE_GRID { return BOX_GRID }
+    if st.display == cascade.DISP_TABLE || tag == dom.TAG_TABLE { return BOX_TABLE }
+    if st.display == cascade.DISP_TABLE_ROW || tag == dom.TAG_TR { return BOX_TABLE_ROW }
+    if st.display == cascade.DISP_TABLE_CELL || tag == dom.TAG_TD || tag == dom.TAG_TH { return BOX_TABLE_CELL }
+    if st.display == cascade.DISP_INLINE { return BOX_INLINE }
+    return BOX_BLOCK
+}
+
+fn applyRelativeAndTransform(ctx: mut &LayoutCtx, boxId: u32, st: cascade.ComputedStyle, cbW: float, cbH: float) {
+    var dx = st.translateX
+    var dy = st.translateY
+    if st.position == cascade.POS_RELATIVE {
+        if isDefiniteLen(st.left) {
+            dx += st.left.resolve(cbW, ctx.vw, ctx.vh)
+        } else if isDefiniteLen(st.right) {
+            dx -= st.right.resolve(cbW, ctx.vw, ctx.vh)
+        }
+        if isDefiniteLen(st.top) {
+            dy += st.top.resolve(cbH, ctx.vw, ctx.vh)
+        } else if isDefiniteLen(st.bottom) {
+            dy -= st.bottom.resolve(cbH, ctx.vw, ctx.vh)
+        }
+    }
+    if dx != 0.0f || dy != 0.0f {
+        shiftSubtree(mut &ctx.tree, boxId, dx, dy)
+    }
+}
+
+// ---------------------------------------------------------------- Inline Formatting Context
+
+type InlineLineItem = value record {
+    boxId:   u32
+    lineIdx: int // >= 0 if single TextLine inside a BOX_TEXT, -1 if whole box
+}
+
+type InlineState = record {
+    startX:    float
+    availW:    float
+    penX:      float
+    lineY:     float
+    lineH:     float
+    maxRight:  float
+    textAlign: byte
+    lineItems: []InlineLineItem
+}
+
+fn flushInlineLine(ctx: mut &LayoutCtx, is: mut &InlineState) {
+    let usedW = is.penX - is.startX
+    if usedW > is.maxRight { is.maxRight = usedW }
+    if len(is.lineItems) > 0 && is.availW > usedW {
+        var shiftX = 0.0f
+        if is.textAlign == cascade.ALIGN_CENTER {
+            shiftX = (is.availW - usedW) * 0.5f
+        } else if is.textAlign == cascade.ALIGN_RIGHT {
+            shiftX = is.availW - usedW
+        }
+        if shiftX > 0.0f {
+            for i in 0..len(is.lineItems) {
+                let it = is.lineItems[i]
+                if it.lineIdx >= 0 {
+                    ctx.tree.lines[it.lineIdx].x += shiftX
+                } else {
+                    shiftSubtree(mut &ctx.tree, it.boxId, shiftX, 0.0f)
+                }
+            }
+        }
+    }
+    is.lineItems = []
+    if is.lineH > 0.0f {
+        is.lineY += is.lineH
+    }
+    is.penX = is.startX
+    is.lineH = 0.0f
+}
+
+fn layoutTextInline(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    parentBox: u32, nodeId: u32, is: mut &InlineState
+) {
+    let sl = a.textSlice(nodeId)
+    let n = int(sl.len)
+    if n == 0 { return }
+    let sid = a.nodes[int(nodeId)].styleId
+    let st = styles.styles[int(sid)]
+    let mono = isMonoStyle(styles, st)
+    let lh = effectiveLineHeight(st)
+    let preserveWs = st.whiteSpace == cascade.WS_PRE || st.whiteSpace == cascade.WS_PRE_WRAP
+    let noWrap = st.whiteSpace == cascade.WS_NOWRAP || st.whiteSpace == cascade.WS_PRE
+
+    if !preserveWs && isWhitespaceOnlyText(a, nodeId) {
+        if is.penX > is.startX {
+            let spW = ctx.fm.measureStr(" ", st.fontSizePx, mono)
+            if is.penX + spW <= is.startX + is.availW || noWrap {
+                is.penX += spW
+            }
+        }
+        return
+    }
+
+    let boxId = allocBox(mut &ctx, mut &a, parentBox, nodeId, sid, BOX_TEXT, byte(0), st.zIndex)
+    let lineStart = u32(len(ctx.tree.lines))
+    var lineCount = 0
+    var minX = 1.0e30f
+    var minY = 1.0e30f
+    var maxX = -1.0e30f
+    var maxY = -1.0e30f
+
+    let spW = ctx.fm.measureStr(" ", st.fontSizePx, mono)
+    var i = 0
+    if preserveWs {
+        while i < n {
+            let segStart = i
+            while i < n && a.sliceByteAt(sl, i) != '\n' { i += 1 }
+            let segEnd = i
+            let segW = ctx.fm.measureSliceRange(a, sl, segStart, segEnd, st.fontSizePx, mono)
+            if !noWrap && is.penX > is.startX && is.penX + segW > is.startX + is.availW {
+                flushInlineLine(mut &ctx, mut &is)
+            }
+            if lh > is.lineH { is.lineH = lh }
+            let lx = is.penX
+            let ly = is.lineY
+            let lIdx = len(ctx.tree.lines)
+            append(mut &ctx.tree.lines, TextLine{
+                textOff: u32(segStart), textLen: u32(segEnd - segStart),
+                x: lx, y: ly, w: segW, h: lh
+            })
+            append(mut &is.lineItems, InlineLineItem{boxId: boxId, lineIdx: lIdx})
+            lineCount += 1
+            if lx < minX { minX = lx }
+            if ly < minY { minY = ly }
+            if lx + segW > maxX { maxX = lx + segW }
+            if ly + lh > maxY { maxY = ly + lh }
+            is.penX += segW
+            if i < n && a.sliceByteAt(sl, i) == '\n' {
+                i += 1
+                flushInlineLine(mut &ctx, mut &is)
+            }
+        }
+    } else {
+        // Collapsing whitespace + greedy word wrapping into contiguous TextLine slices!
+        var curLineOff = -1
+        var curLineEnd = -1
+        var curLineX = is.penX
+        var curLineW = 0.0f
+        var needSpace = false
+
+        while i < n {
+            let hadLeadingWs = isWs(a.sliceByteAt(sl, i))
+            while i < n && isWs(a.sliceByteAt(sl, i)) { i += 1 }
+            if i >= n { break }
+            let wStart = i
+            while i < n && !isWs(a.sliceByteAt(sl, i)) { i += 1 }
+            let wEnd = i
+            let wordW = ctx.fm.measureSliceRange(a, sl, wStart, wEnd, st.fontSizePx, mono)
+
+            var leadGap = 0.0f
+            if curLineOff >= 0 {
+                leadGap = spW
+            } else if hadLeadingWs && is.penX > is.startX {
+                leadGap = spW
+            }
+
+            if !noWrap && (is.penX + leadGap + wordW > is.startX + is.availW) && (is.penX > is.startX || curLineOff >= 0) {
+                if curLineOff >= 0 {
+                    let lIdx = len(ctx.tree.lines)
+                    append(mut &ctx.tree.lines, TextLine{
+                        textOff: u32(curLineOff), textLen: u32(curLineEnd - curLineOff),
+                        x: curLineX, y: is.lineY, w: curLineW, h: lh
+                    })
+                    append(mut &is.lineItems, InlineLineItem{boxId: boxId, lineIdx: lIdx})
+                    lineCount += 1
+                    if curLineX < minX { minX = curLineX }
+                    if is.lineY < minY { minY = is.lineY }
+                    if curLineX + curLineW > maxX { maxX = curLineX + curLineW }
+                    if is.lineY + lh > maxY { maxY = is.lineY + lh }
+                    curLineOff = -1
+                    curLineEnd = -1
+                    curLineW = 0.0f
+                }
+                if lh > is.lineH { is.lineH = lh }
+                flushInlineLine(mut &ctx, mut &is)
+                leadGap = 0.0f
+            }
+
+            if lh > is.lineH { is.lineH = lh }
+            if curLineOff < 0 {
+                if leadGap > 0.0f { is.penX += leadGap }
+                curLineX = is.penX
+                curLineOff = wStart
+                curLineEnd = wEnd
+                curLineW = wordW
+                is.penX += wordW
+            } else {
+                curLineEnd = wEnd
+                curLineW += leadGap + wordW
+                is.penX += leadGap + wordW
+            }
+            needSpace = i < n && isWs(a.sliceByteAt(sl, i))
+        }
+        if curLineOff >= 0 {
+            let lIdx = len(ctx.tree.lines)
+            append(mut &ctx.tree.lines, TextLine{
+                textOff: u32(curLineOff), textLen: u32(curLineEnd - curLineOff),
+                x: curLineX, y: is.lineY, w: curLineW, h: lh
+            })
+            append(mut &is.lineItems, InlineLineItem{boxId: boxId, lineIdx: lIdx})
+            lineCount += 1
+            if curLineX < minX { minX = curLineX }
+            if is.lineY < minY { minY = is.lineY }
+            if curLineX + curLineW > maxX { maxX = curLineX + curLineW }
+            if is.lineY + lh > maxY { maxY = is.lineY + lh }
+        }
+        if needSpace && is.penX > is.startX && is.penX + spW <= is.startX + is.availW {
+            is.penX += spW
+        }
+    }
+
+    if lineCount > 0 {
+        let bw = fmax(0.0f, maxX - minX)
+        let bh = fmax(0.0f, maxY - minY)
+        ctx.tree.boxes[int(boxId)].x = minX
+        ctx.tree.boxes[int(boxId)].y = minY
+        ctx.tree.boxes[int(boxId)].w = bw
+        ctx.tree.boxes[int(boxId)].h = bh
+        ctx.tree.boxes[int(boxId)].contentX = minX
+        ctx.tree.boxes[int(boxId)].contentY = minY
+        ctx.tree.boxes[int(boxId)].contentW = bw
+        ctx.tree.boxes[int(boxId)].contentH = bh
+        ctx.tree.boxes[int(boxId)].baselineY = minY + st.fontSizePx * 0.82f
+        ctx.tree.boxes[int(boxId)].lineStart = lineStart
+        ctx.tree.boxes[int(boxId)].lineCount = u16(lineCount)
+    } else {
+        ctx.tree.boxes[int(boxId)].x = is.penX
+        ctx.tree.boxes[int(boxId)].y = is.lineY
+        ctx.tree.boxes[int(boxId)].contentX = is.penX
+        ctx.tree.boxes[int(boxId)].contentY = is.lineY
+    }
+}
+
+fn layoutInlineElement(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    parentBox: u32, nodeId: u32, cbX: float, cbY: float, cbW: float, cbH: float,
+    is: mut &InlineState
+) {
+    let tag = a.nodes[int(nodeId)].tagOrKind
+    if tag == dom.KIND_TEXT {
+        layoutTextInline(mut &ctx, mut &a, styles, parentBox, nodeId, mut &is)
+        return
+    }
+    if tag < dom.TAG_FIRST { return }
+    let sid = a.nodes[int(nodeId)].styleId
+    let st = styles.styles[int(sid)]
+    if st.display == cascade.DISP_NONE { return }
+    if isOutOfFlow(st) {
+        append(mut &ctx.absQueue, PositionedItem{
+            nodeId: nodeId, parentBox: parentBox,
+            cbX: cbX, cbY: cbY, cbW: cbW, cbH: cbH,
+            staticX: is.penX, staticY: is.lineY
+        })
+        return
+    }
+    if tag == dom.TAG_BR {
+        let lh = effectiveLineHeight(st)
+        if lh > is.lineH { is.lineH = lh }
+        flushInlineLine(mut &ctx, mut &is)
+        return
+    }
+
+    // Atomic inline-block / inline-flex / inline-grid / replaced element
+    if isReplacedTag(tag) || st.display == cascade.DISP_INLINE_BLOCK ||
+       st.display == cascade.DISP_INLINE_FLEX || st.display == cascade.DISP_INLINE_GRID {
+        let mL = resolveEdge(st.marginL, is.availW, ctx.vw, ctx.vh)
+        let mR = resolveEdge(st.marginR, is.availW, ctx.vw, ctx.vh)
+        let mT = resolveEdge(st.marginT, is.availW, ctx.vw, ctx.vh)
+        let mB = resolveEdge(st.marginB, is.availW, ctx.vw, ctx.vh)
+        let bid = layoutElement(mut &ctx, mut &a, styles, parentBox, nodeId, is.penX + mL, is.lineY + mT, is.availW, cbH, false, -1.0f, -1.0f)
+        if bid != BOX_NONE {
+            let bw = ctx.tree.boxes[int(bid)].w
+            let bh = ctx.tree.boxes[int(bid)].h
+            let outerW = mL + bw + mR
+            let outerH = mT + bh + mB
+            if is.penX > is.startX && is.penX + outerW > is.startX + is.availW {
+                flushInlineLine(mut &ctx, mut &is)
+                let dx = (is.penX + mL) - ctx.tree.boxes[int(bid)].x
+                let dy = (is.lineY + mT) - ctx.tree.boxes[int(bid)].y
+                shiftSubtree(mut &ctx.tree, bid, dx, dy)
+            }
+            if outerH > is.lineH { is.lineH = outerH }
+            is.penX += outerW
+            append(mut &is.lineItems, InlineLineItem{boxId: bid, lineIdx: -1})
+        }
+        return
+    }
+
+    // Regular inline container (<span>, <a>, <strong>, <em>, <code>, <label>, etc.)
+    let padL = resolveEdge(st.paddingL, is.availW, ctx.vw, ctx.vh)
+    let padR = resolveEdge(st.paddingR, is.availW, ctx.vw, ctx.vh)
+    let padT = resolveEdge(st.paddingT, is.availW, ctx.vw, ctx.vh)
+    let padB = resolveEdge(st.paddingB, is.availW, ctx.vw, ctx.vh)
+    let mL = resolveEdge(st.marginL, is.availW, ctx.vw, ctx.vh)
+    let mR = resolveEdge(st.marginR, is.availW, ctx.vw, ctx.vh)
+
+    is.penX += mL + padL + st.borderL
+    let startPenX = is.penX
+    let startLineY = is.lineY
+    let bid = allocBox(mut &ctx, mut &a, parentBox, nodeId, sid, BOX_INLINE, computeBoxFlags(a, nodeId, st), st.zIndex)
+
+    var ch = a.nodes[int(nodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        layoutInlineElement(mut &ctx, mut &a, styles, bid, ch, cbX, cbY, cbW, cbH, mut &is)
+        ch = a.nodes[int(ch)].nextSibling
+    }
+
+    // Compute inline box bounds from its children
+    var minX = 1.0e30f; var minY = 1.0e30f; var maxX = -1.0e30f; var maxY = -1.0e30f
+    var anyChild = false
+    var cBox = ctx.tree.boxes[int(bid)].firstChild
+    while cBox != BOX_NONE {
+        let cb = ctx.tree.boxes[int(cBox)]
+        if cb.w > 0.0f || cb.h > 0.0f {
+            anyChild = true
+            if cb.x < minX { minX = cb.x }
+            if cb.y < minY { minY = cb.y }
+            if cb.x + cb.w > maxX { maxX = cb.x + cb.w }
+            if cb.y + cb.h > maxY { maxY = cb.y + cb.h }
+        }
+        cBox = cb.nextSibling
+    }
+    let lh = effectiveLineHeight(st)
+    if anyChild {
+        ctx.tree.boxes[int(bid)].x = minX - padL - st.borderL
+        ctx.tree.boxes[int(bid)].y = minY - padT - st.borderT
+        ctx.tree.boxes[int(bid)].w = (maxX - minX) + padL + padR + st.borderL + st.borderR
+        ctx.tree.boxes[int(bid)].h = (maxY - minY) + padT + padB + st.borderT + st.borderB
+        ctx.tree.boxes[int(bid)].contentX = minX
+        ctx.tree.boxes[int(bid)].contentY = minY
+        ctx.tree.boxes[int(bid)].contentW = maxX - minX
+        ctx.tree.boxes[int(bid)].contentH = maxY - minY
+        ctx.tree.boxes[int(bid)].baselineY = minY + st.fontSizePx * 0.82f
+    } else {
+        ctx.tree.boxes[int(bid)].x = startPenX - padL - st.borderL
+        ctx.tree.boxes[int(bid)].y = startLineY
+        ctx.tree.boxes[int(bid)].w = padL + padR + st.borderL + st.borderR
+        ctx.tree.boxes[int(bid)].h = lh + padT + padB + st.borderT + st.borderB
+        ctx.tree.boxes[int(bid)].contentX = startPenX
+        ctx.tree.boxes[int(bid)].contentY = startLineY + padT + st.borderT
+        ctx.tree.boxes[int(bid)].contentW = 0.0f
+        ctx.tree.boxes[int(bid)].contentH = lh
+        ctx.tree.boxes[int(bid)].baselineY = startLineY + st.fontSizePx * 0.82f
+    }
+    is.penX += padR + st.borderR + mR
+}
+
+// ---------------------------------------------------------------- Intrinsic Width Measurement (for Flex/Grid/Inline-Block/Table)
+
+fn measureNodeIntrinsicW(ctx: mut &LayoutCtx, a: &dom.DomArena, styles: &cascade.StyleTable, nodeId: u32, availW: float): float {
+    let tag = a.nodes[int(nodeId)].tagOrKind
+    if tag == dom.KIND_TEXT {
+        let sl = a.textSlice(nodeId)
+        if isWhitespaceOnlyText(a, nodeId) { return 0.0f }
+        let st = styles.styles[int(a.nodes[int(nodeId)].styleId)]
+        return ctx.fm.measureSliceRange(a, sl, 0, int(sl.len), st.fontSizePx, isMonoStyle(styles, st))
+    }
+    if tag < dom.TAG_FIRST { return 0.0f }
+    let st = styles.styles[int(a.nodes[int(nodeId)].styleId)]
+    if st.display == cascade.DISP_NONE { return 0.0f }
+
+    let padL = resolveEdge(st.paddingL, availW, ctx.vw, ctx.vh)
+    let padR = resolveEdge(st.paddingR, availW, ctx.vw, ctx.vh)
+    let hChrome = padL + padR + st.borderL + st.borderR
+
+    if isDefiniteLen(st.width) {
+        let bw = borderWFromSpec(st.width.resolve(availW, ctx.vw, ctx.vh), st, padL, padR)
+        return clampBorderW(bw, st, availW, ctx.vw, ctx.vh, padL, padR)
+    }
+    if isReplacedTag(tag) {
+        let intr = intrinsicReplacedSize(mut &ctx, a, styles, nodeId, st)
+        return clampBorderW(intr.w, st, availW, ctx.vw, ctx.vh, padL, padR)
+    }
+
+    // Measure children
+    let isRowFlex = (st.display == cascade.DISP_FLEX || st.display == cascade.DISP_INLINE_FLEX) &&
+                    (st.flexDir == cascade.FLEX_ROW || st.flexDir == cascade.FLEX_ROW_REV)
+    var sumW = 0.0f
+    var maxW = 0.0f
+    var itemCnt = 0
+    var inlineRunW = 0.0f
+    var ch = a.nodes[int(nodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        let ck = a.nodes[int(ch)].tagOrKind
+        if ck == dom.KIND_TEXT {
+            if !isWhitespaceOnlyText(a, ch) {
+                let cw = measureNodeIntrinsicW(mut &ctx, a, styles, ch, availW)
+                if isRowFlex {
+                    if itemCnt > 0 { sumW += st.colGapPx }
+                    sumW += cw
+                    itemCnt += 1
+                } else {
+                    inlineRunW += cw
+                    if inlineRunW > maxW { maxW = inlineRunW }
+                }
+            }
+        } else if ck >= dom.TAG_FIRST {
+            let cst = styles.styles[int(a.nodes[int(ch)].styleId)]
+            if cst.display != cascade.DISP_NONE && !isOutOfFlow(cst) {
+                let cmL = resolveEdge(cst.marginL, availW, ctx.vw, ctx.vh)
+                let cmR = resolveEdge(cst.marginR, availW, ctx.vw, ctx.vh)
+                let cw = measureNodeIntrinsicW(mut &ctx, a, styles, ch, availW) + cmL + cmR
+                if isRowFlex {
+                    if itemCnt > 0 { sumW += st.colGapPx }
+                    sumW += cw
+                    itemCnt += 1
+                } else if isBlockLevelDisplay(cst.display) {
+                    inlineRunW = 0.0f
+                    if cw > maxW { maxW = cw }
+                } else {
+                    inlineRunW += cw
+                    if inlineRunW > maxW { maxW = inlineRunW }
+                }
+            }
+        }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    let contentW = if isRowFlex { sumW } else { fmax(maxW, inlineRunW) }
+    return clampBorderW(contentW + hChrome, st, availW, ctx.vw, ctx.vh, padL, padR)
+}
+
+// ---------------------------------------------------------------- Block Formatting Context
+
+fn layoutBlockChildren(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    boxId: u32, nodeId: u32, st: cascade.ComputedStyle,
+    contentX: float, contentY: float, contentW: float, cbH: float,
+    cbX: float, cbY: float, cbW: float
+): float {
+    var curY = contentY
+    var prevMarginB = 0.0f
+    var hasPrevBlock = false
+
+    var ch = a.nodes[int(nodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        let ck = a.nodes[int(ch)].tagOrKind
+        if ck == dom.KIND_COMMENT || ck == dom.KIND_DOCTYPE {
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+        if ck == dom.KIND_TEXT && isWhitespaceOnlyText(a, ch) {
+            let pst = styles.styles[int(a.nodes[int(ch)].styleId)]
+            if pst.whiteSpace != cascade.WS_PRE && pst.whiteSpace != cascade.WS_PRE_WRAP {
+                ch = a.nodes[int(ch)].nextSibling
+                continue
+            }
+        }
+
+        var isBlockChild = false
+        var childOutOfFlow = false
+        if ck >= dom.TAG_FIRST {
+            let cst = styles.styles[int(a.nodes[int(ch)].styleId)]
+            if cst.display == cascade.DISP_NONE {
+                ch = a.nodes[int(ch)].nextSibling
+                continue
+            }
+            if isOutOfFlow(cst) {
+                childOutOfFlow = true
+            } else if isBlockLevelDisplay(cst.display) || ck == dom.TAG_HR {
+                isBlockChild = true
+            }
+        }
+
+        if childOutOfFlow {
+            append(mut &ctx.absQueue, PositionedItem{
+                nodeId: ch, parentBox: boxId,
+                cbX: cbX, cbY: cbY, cbW: cbW, cbH: cbH,
+                staticX: contentX, staticY: curY
+            })
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+
+        if isBlockChild {
+            let cst = styles.styles[int(a.nodes[int(ch)].styleId)]
+            let mT = resolveEdge(cst.marginT, contentW, ctx.vw, ctx.vh)
+            let mB = resolveEdge(cst.marginB, contentW, ctx.vw, ctx.vh)
+            if hasPrevBlock {
+                // Collapse positive adjacent sibling vertical margins
+                if prevMarginB >= 0.0f && mT >= 0.0f {
+                    curY += fmax(prevMarginB, mT)
+                } else {
+                    curY += prevMarginB + mT
+                }
+            } else {
+                curY += mT
+            }
+
+            let mLAuto = cst.marginL.kind == cascade.LEN_AUTO
+            let mRAuto = cst.marginR.kind == cascade.LEN_AUTO
+            var mL = resolveEdge(cst.marginL, contentW, ctx.vw, ctx.vh)
+            var mR = resolveEdge(cst.marginR, contentW, ctx.vw, ctx.vh)
+
+            let bid = layoutElement(mut &ctx, mut &a, styles, boxId, ch, contentX + mL, curY, fmax(0.0f, contentW - mL - mR), cbH, true, -1.0f, -1.0f)
+            if bid != BOX_NONE {
+                let bw = ctx.tree.boxes[int(bid)].w
+                let bh = ctx.tree.boxes[int(bid)].h
+                // margin: auto horizontal centering!
+                if (mLAuto || mRAuto) && bw < contentW {
+                    var targetX = contentX + mL
+                    if mLAuto && mRAuto {
+                        targetX = contentX + (contentW - bw) * 0.5f
+                    } else if mLAuto {
+                        targetX = contentX + (contentW - bw - mR)
+                    }
+                    let shiftX = targetX - ctx.tree.boxes[int(bid)].x
+                    if shiftX != 0.0f {
+                        shiftSubtree(mut &ctx.tree, bid, shiftX, 0.0f)
+                    }
+                }
+                curY += bh
+                prevMarginB = mB
+                hasPrevBlock = true
+            }
+            ch = a.nodes[int(ch)].nextSibling
+        } else {
+            // Inline run: gather consecutive inline / text / replaced children
+            if hasPrevBlock {
+                curY += prevMarginB
+                prevMarginB = 0.0f
+                hasPrevBlock = false
+            }
+            var inlineSt = InlineState{
+                startX: contentX,
+                availW: contentW,
+                penX: contentX,
+                lineY: curY,
+                lineH: 0.0f,
+                maxRight: 0.0f,
+                textAlign: st.textAlign,
+                lineItems: []
+            }
+            while ch != dom.NONE_NODE {
+                let ik = a.nodes[int(ch)].tagOrKind
+                if ik >= dom.TAG_FIRST {
+                    let ist = styles.styles[int(a.nodes[int(ch)].styleId)]
+                    if ist.display == cascade.DISP_NONE {
+                        ch = a.nodes[int(ch)].nextSibling
+                        continue
+                    }
+                    if !isOutOfFlow(ist) && (isBlockLevelDisplay(ist.display) || ik == dom.TAG_HR) {
+                        break
+                    }
+                }
+                if ik != dom.KIND_COMMENT && ik != dom.KIND_DOCTYPE {
+                    layoutInlineElement(mut &ctx, mut &a, styles, boxId, ch, cbX, cbY, cbW, cbH, mut &inlineSt)
+                }
+                ch = a.nodes[int(ch)].nextSibling
+            }
+            if inlineSt.penX > inlineSt.startX || len(inlineSt.lineItems) > 0 || inlineSt.lineH > 0.0f {
+                flushInlineLine(mut &ctx, mut &inlineSt)
+            }
+            curY = inlineSt.lineY
+        }
+    }
+
+    if hasPrevBlock { curY += prevMarginB }
+    return fmax(0.0f, curY - contentY)
+}
+
+// ---------------------------------------------------------------- CSS Flexbox Layout
+
+type FlexItem = value record {
+    nodeId:     u32
+    boxId:      u32
+    baseMain:   float
+    mainSize:   float
+    crossSize:  float
+    marginMainS:float
+    marginMainE:float
+    marginCrossS:float
+    marginCrossE:float
+    grow:       float
+    shrink:     float
+    minMain:    float
+    maxMain:    float
+    hasDefCross:bool
+    isReplaced: bool
+    alignSelf:  byte
+    lineIdx:    int
+}
+
+fn resolveItemAlign(containerAlign: byte, itemSelf: byte): byte {
+    if itemSelf == cascade.SELF_AUTO { return containerAlign }
+    if itemSelf == cascade.SELF_STRETCH { return cascade.ITEMS_STRETCH }
+    if itemSelf == cascade.SELF_START { return cascade.ITEMS_START }
+    if itemSelf == cascade.SELF_END { return cascade.ITEMS_END }
+    if itemSelf == cascade.SELF_CENTER { return cascade.ITEMS_CENTER }
+    return cascade.ITEMS_BASELINE
+}
+
+fn layoutFlex(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    boxId: u32, nodeId: u32, st: cascade.ComputedStyle,
+    contentX: float, contentY: float, contentW: float, contentH: float, hasDefH: bool,
+    cbX: float, cbY: float, cbW: float, cbH: float
+): float {
+    let isRow = st.flexDir == cascade.FLEX_ROW || st.flexDir == cascade.FLEX_ROW_REV
+    let isRev = st.flexDir == cascade.FLEX_ROW_REV || st.flexDir == cascade.FLEX_COL_REV
+    let mainGap = if isRow { st.colGapPx } else { st.rowGapPx }
+    let crossGap = if isRow { st.rowGapPx } else { st.colGapPx }
+    let canWrap = st.flexWrap != cascade.WRAP_NOWRAP
+
+    // 1. Collect in-flow flex items (skip whitespace-only text nodes!)
+    var items: []FlexItem = []
+    var ch = a.nodes[int(nodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        let ck = a.nodes[int(ch)].tagOrKind
+        if ck == dom.KIND_COMMENT || ck == dom.KIND_DOCTYPE {
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+        if ck == dom.KIND_TEXT {
+            if isWhitespaceOnlyText(a, ch) {
+                ch = a.nodes[int(ch)].nextSibling
+                continue
+            }
+            // Anonymous flex item for non-empty text
+            let tst = styles.styles[int(a.nodes[int(ch)].styleId)]
+            let tw = measureNodeIntrinsicW(mut &ctx, a, styles, ch, contentW)
+            let th = effectiveLineHeight(tst)
+            append(mut &items, FlexItem{
+                nodeId: ch, boxId: BOX_NONE,
+                baseMain: if isRow { tw } else { th },
+                mainSize: if isRow { tw } else { th },
+                crossSize: if isRow { th } else { tw },
+                marginMainS: 0.0f, marginMainE: 0.0f, marginCrossS: 0.0f, marginCrossE: 0.0f,
+                grow: 0.0f, shrink: 1.0f, minMain: 0.0f, maxMain: 1.0e20f,
+                hasDefCross: false, isReplaced: false, alignSelf: cascade.SELF_AUTO, lineIdx: 0
+            })
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+        if ck < dom.TAG_FIRST {
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+        let cst = styles.styles[int(a.nodes[int(ch)].styleId)]
+        if cst.display == cascade.DISP_NONE {
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+        if isOutOfFlow(cst) {
+            append(mut &ctx.absQueue, PositionedItem{
+                nodeId: ch, parentBox: boxId,
+                cbX: cbX, cbY: cbY, cbW: cbW, cbH: cbH,
+                staticX: contentX, staticY: contentY
+            })
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+
+        let mL = resolveEdge(cst.marginL, contentW, ctx.vw, ctx.vh)
+        let mR = resolveEdge(cst.marginR, contentW, ctx.vw, ctx.vh)
+        let mT = resolveEdge(cst.marginT, contentW, ctx.vw, ctx.vh)
+        let mB = resolveEdge(cst.marginB, contentW, ctx.vw, ctx.vh)
+        let padL = resolveEdge(cst.paddingL, contentW, ctx.vw, ctx.vh)
+        let padR = resolveEdge(cst.paddingR, contentW, ctx.vw, ctx.vh)
+        let padT = resolveEdge(cst.paddingT, contentW, ctx.vw, ctx.vh)
+        let padB = resolveEdge(cst.paddingB, contentW, ctx.vw, ctx.vh)
+        let repl = isReplacedTag(ck)
+
+        var baseMain = 0.0f
+        var minMain = 0.0f
+        var maxMain = 1.0e20f
+        var hasDefCross = false
+        var crossInit = 0.0f
+
+        if isRow {
+            if isDefiniteLen(cst.flexBasis) {
+                baseMain = borderWFromSpec(cst.flexBasis.resolve(contentW, ctx.vw, ctx.vh), cst, padL, padR)
+            } else if isDefiniteLen(cst.width) {
+                baseMain = borderWFromSpec(cst.width.resolve(contentW, ctx.vw, ctx.vh), cst, padL, padR)
+            } else {
+                baseMain = measureNodeIntrinsicW(mut &ctx, a, styles, ch, contentW)
+                if baseMain > contentW && cst.flexShrink > 0.0f { baseMain = contentW }
+            }
+            if isDefiniteLen(cst.minWidth) {
+                minMain = borderWFromSpec(cst.minWidth.resolve(contentW, ctx.vw, ctx.vh), cst, padL, padR)
+            } else if repl && cst.overflowX == cascade.OVF_VISIBLE {
+                minMain = baseMain
+            }
+            if isDefiniteLen(cst.maxWidth) { maxMain = borderWFromSpec(cst.maxWidth.resolve(contentW, ctx.vw, ctx.vh), cst, padL, padR) }
+            hasDefCross = isDefiniteLen(cst.height)
+            if hasDefCross {
+                crossInit = borderHFromSpec(cst.height.resolve(if hasDefH { contentH } else { ctx.vh }, ctx.vw, ctx.vh), cst, padT, padB)
+            } else if repl {
+                crossInit = intrinsicReplacedSize(mut &ctx, a, styles, ch, cst).h
+                hasDefCross = true
+            }
+        } else {
+            // Column flex: cross axis is X, main axis is Y
+            hasDefCross = isDefiniteLen(cst.width)
+            let effAlign = resolveItemAlign(st.alignItems, cst.alignSelf)
+            if hasDefCross {
+                crossInit = borderWFromSpec(cst.width.resolve(contentW, ctx.vw, ctx.vh), cst, padL, padR)
+            } else if repl {
+                crossInit = intrinsicReplacedSize(mut &ctx, a, styles, ch, cst).w
+                hasDefCross = true
+            } else if effAlign == cascade.ITEMS_STRETCH {
+                crossInit = fmax(0.0f, contentW - mL - mR)
+            } else {
+                crossInit = fmin(contentW, measureNodeIntrinsicW(mut &ctx, a, styles, ch, contentW))
+            }
+            crossInit = clampBorderW(crossInit, cst, contentW, ctx.vw, ctx.vh, padL, padR)
+
+            if isDefiniteLen(cst.flexBasis) {
+                baseMain = borderHFromSpec(cst.flexBasis.resolve(if hasDefH { contentH } else { 0.0f }, ctx.vw, ctx.vh), cst, padT, padB)
+            } else if isDefiniteLen(cst.height) {
+                baseMain = borderHFromSpec(cst.height.resolve(if hasDefH { contentH } else { ctx.vh }, ctx.vw, ctx.vh), cst, padT, padB)
+            } else if repl {
+                baseMain = intrinsicReplacedSize(mut &ctx, a, styles, ch, cst).h
+            } else {
+                // Will be measured by laying out child at crossInit
+                baseMain = -1.0f
+            }
+            if isDefiniteLen(cst.minHeight) {
+                minMain = borderHFromSpec(cst.minHeight.resolve(if hasDefH { contentH } else { ctx.vh }, ctx.vw, ctx.vh), cst, padT, padB)
+            } else if repl && cst.overflowY == cascade.OVF_VISIBLE && baseMain >= 0.0f {
+                minMain = baseMain
+            }
+            if isDefiniteLen(cst.maxHeight) { maxMain = borderHFromSpec(cst.maxHeight.resolve(if hasDefH { contentH } else { ctx.vh }, ctx.vw, ctx.vh), cst, padT, padB) }
+        }
+
+        if baseMain >= 0.0f {
+            if baseMain < minMain { baseMain = minMain }
+            if baseMain > maxMain { baseMain = maxMain }
+        }
+        append(mut &items, FlexItem{
+            nodeId: ch, boxId: BOX_NONE,
+            baseMain: baseMain, mainSize: baseMain, crossSize: crossInit,
+            marginMainS: if isRow { mL } else { mT },
+            marginMainE: if isRow { mR } else { mB },
+            marginCrossS: if isRow { mT } else { mL },
+            marginCrossE: if isRow { mB } else { mR },
+            grow: cst.flexGrow, shrink: cst.flexShrink,
+            minMain: minMain, maxMain: maxMain,
+            hasDefCross: hasDefCross, isReplaced: repl,
+            alignSelf: cst.alignSelf, lineIdx: 0
+        })
+        ch = a.nodes[int(ch)].nextSibling
+    }
+
+    let nItems = len(items)
+    if nItems == 0 { return 0.0f }
+
+    // For column flex items with auto height (baseMain < 0), pre-layout them to obtain intrinsic height!
+    if !isRow {
+        for i in 0..nItems {
+            if items[i].baseMain < 0.0f {
+                let bid = layoutElement(mut &ctx, mut &a, styles, boxId, items[i].nodeId, contentX, contentY, contentW, cbH, false, items[i].crossSize, -1.0f)
+                items[i].boxId = bid
+                let mh = if bid != BOX_NONE { ctx.tree.boxes[int(bid)].h } else { 0.0f }
+                var clamped = mh
+                if clamped < items[i].minMain { clamped = items[i].minMain }
+                if clamped > items[i].maxMain { clamped = items[i].maxMain }
+                items[i].baseMain = clamped
+                items[i].mainSize = clamped
+            }
+        }
+    }
+
+    // 2. Partition into flex lines
+    let availMain = if isRow { contentW } else { if hasDefH { contentH } else { 1.0e20f } }
+    var lineStarts: []int = [0]
+    var lineEnds: []int = []
+    if canWrap && availMain < 1.0e18f {
+        var accMain = 0.0f
+        var cntOnLine = 0
+        for i in 0..nItems {
+            let itemOuter = items[i].baseMain + items[i].marginMainS + items[i].marginMainE
+            let gapAdd = if cntOnLine > 0 { mainGap } else { 0.0f }
+            if cntOnLine > 0 && accMain + gapAdd + itemOuter > availMain + 0.01f {
+                append(mut &lineEnds, i)
+                append(mut &lineStarts, i)
+                accMain = itemOuter
+                cntOnLine = 1
+            } else {
+                accMain += gapAdd + itemOuter
+                cntOnLine += 1
+            }
+        }
+        append(mut &lineEnds, nItems)
+    } else {
+        append(mut &lineEnds, nItems)
+    }
+
+    // 3. Resolve flexible main sizes & layout each line
+    let nLines = len(lineStarts)
+    var crossCursor = if isRow { contentY } else { contentX }
+    var totalMainExtent = 0.0f
+
+    for li in 0..nLines {
+        let sIdx = lineStarts[li]
+        let eIdx = lineEnds[li]
+        let cnt = eIdx - sIdx
+        if cnt <= 0 { continue }
+
+        let gapsTotal = if cnt > 1 { mainGap * float(cnt - 1) } else { 0.0f }
+        let hasBoundedMain = isRow || hasDefH
+        if hasBoundedMain {
+            var frozen = array(cnt, false)
+            for _iter in 0..4 {
+                var sumOuter = gapsTotal
+                var sumGrow = 0.0f
+                var sumShrinkScaled = 0.0f
+                for i in sIdx..eIdx {
+                    sumOuter += items[i].mainSize + items[i].marginMainS + items[i].marginMainE
+                    if !frozen[i - sIdx] {
+                        sumGrow += items[i].grow
+                        sumShrinkScaled += items[i].shrink * fmax(1.0f, items[i].baseMain)
+                    }
+                }
+                let freeSpace = availMain - sumOuter
+                var anyClamped = false
+                if freeSpace > 0.01f && sumGrow > 0.0f {
+                    for i in sIdx..eIdx {
+                        let k = i - sIdx
+                        if !frozen[k] && items[i].grow > 0.0f {
+                            var sz = items[i].mainSize + freeSpace * (items[i].grow / sumGrow)
+                            if sz < items[i].minMain { sz = items[i].minMain; frozen[k] = true; anyClamped = true }
+                            if sz > items[i].maxMain { sz = items[i].maxMain; frozen[k] = true; anyClamped = true }
+                            items[i].mainSize = sz
+                        }
+                    }
+                } else if freeSpace < -0.01f && sumShrinkScaled > 0.0f {
+                    for i in sIdx..eIdx {
+                        let k = i - sIdx
+                        if !frozen[k] && items[i].shrink > 0.0f {
+                            let frac = (items[i].shrink * fmax(1.0f, items[i].baseMain)) / sumShrinkScaled
+                            var sz = items[i].mainSize + freeSpace * frac
+                            if sz < items[i].minMain { sz = items[i].minMain; frozen[k] = true; anyClamped = true }
+                            if sz > items[i].maxMain { sz = items[i].maxMain; frozen[k] = true; anyClamped = true }
+                            items[i].mainSize = sz
+                        }
+                    }
+                }
+                if !anyClamped { break }
+            }
+        }
+
+        // Lay out items (if not already pre-laid-out) & find line cross size
+        var lineCross = 0.0f
+        var usedMain = gapsTotal
+        for i in sIdx..eIdx {
+            usedMain += items[i].mainSize + items[i].marginMainS + items[i].marginMainE
+            if isRow {
+                let forcedH = if items[i].hasDefCross { items[i].crossSize } else { -1.0f }
+                let bid = if a.nodes[int(items[i].nodeId)].tagOrKind == dom.KIND_TEXT {
+                    layoutFlexTextItem(mut &ctx, mut &a, styles, boxId, items[i].nodeId, contentX, crossCursor, items[i].mainSize)
+                } else {
+                    layoutElement(mut &ctx, mut &a, styles, boxId, items[i].nodeId, contentX, crossCursor, contentW, cbH, false, items[i].mainSize, forcedH)
+                }
+                items[i].boxId = bid
+                let bh = if bid != BOX_NONE { ctx.tree.boxes[int(bid)].h } else { 0.0f }
+                items[i].crossSize = bh
+                let outerC = bh + items[i].marginCrossS + items[i].marginCrossE
+                if outerC > lineCross { lineCross = outerC }
+            } else {
+                if items[i].boxId == BOX_NONE {
+                    let bid = if a.nodes[int(items[i].nodeId)].tagOrKind == dom.KIND_TEXT {
+                        layoutFlexTextItem(mut &ctx, mut &a, styles, boxId, items[i].nodeId, crossCursor, contentY, items[i].crossSize)
+                    } else {
+                        layoutElement(mut &ctx, mut &a, styles, boxId, items[i].nodeId, crossCursor, contentY, contentW, cbH, false, items[i].crossSize, items[i].mainSize)
+                    }
+                    items[i].boxId = bid
+                } else if items[i].mainSize != items[i].baseMain {
+                    // Update height if flex-grow/shrink changed it
+                    let bid = items[i].boxId
+                    if bid != BOX_NONE {
+                        ctx.tree.boxes[int(bid)].h = items[i].mainSize
+                    }
+                }
+                let bid = items[i].boxId
+                let bw = if bid != BOX_NONE { ctx.tree.boxes[int(bid)].w } else { items[i].crossSize }
+                items[i].crossSize = bw
+                let outerC = bw + items[i].marginCrossS + items[i].marginCrossE
+                if outerC > lineCross { lineCross = outerC }
+            }
+        }
+
+        // Single-line container with definite cross size stretches lineCross to container cross size!
+        if nLines == 1 {
+            if isRow && hasDefH {
+                lineCross = contentH
+            } else if !isRow {
+                lineCross = contentW
+            }
+        }
+
+        // Justify-content distribution along main axis
+        let remMain = if hasBoundedMain { fmax(0.0f, availMain - usedMain) } else { 0.0f }
+        var startOff = 0.0f
+        var extraGap = 0.0f
+        if st.justifyContent == cascade.JUSTIFY_END {
+            startOff = remMain
+        } else if st.justifyContent == cascade.JUSTIFY_CENTER {
+            startOff = remMain * 0.5f
+        } else if st.justifyContent == cascade.JUSTIFY_BETWEEN {
+            if cnt > 1 { extraGap = remMain / float(cnt - 1) }
+        } else if st.justifyContent == cascade.JUSTIFY_AROUND {
+            let step = remMain / float(cnt)
+            startOff = step * 0.5f
+            extraGap = step
+        } else if st.justifyContent == cascade.JUSTIFY_EVENLY {
+            let step = remMain / float(cnt + 1)
+            startOff = step
+            extraGap = step
+        }
+
+        var mainPos = (if isRow { contentX } else { contentY }) + startOff
+        for k in 0..cnt {
+            let idx = if isRev { eIdx - 1 - k } else { sIdx + k }
+            let it = items[idx]
+            mainPos += it.marginMainS
+
+            // Cross-axis alignment
+            let effAlign = resolveItemAlign(st.alignItems, it.alignSelf)
+            var itemCross = it.crossSize
+            var crossOff = it.marginCrossS
+            let availCross = lineCross - it.marginCrossS - it.marginCrossE
+            if effAlign == cascade.ITEMS_STRETCH && !it.hasDefCross && !it.isReplaced && availCross > itemCross {
+                itemCross = availCross
+                if it.boxId != BOX_NONE {
+                    if isRow {
+                        ctx.tree.boxes[int(it.boxId)].h = itemCross
+                        let cst = styles.styles[int(ctx.tree.boxes[int(it.boxId)].styleId)]
+                        let pT = resolveEdge(cst.paddingT, contentW, ctx.vw, ctx.vh)
+                        let pB = resolveEdge(cst.paddingB, contentW, ctx.vw, ctx.vh)
+                        ctx.tree.boxes[int(it.boxId)].contentH = fmax(0.0f, itemCross - pT - pB - cst.borderT - cst.borderB)
+                    } else {
+                        ctx.tree.boxes[int(it.boxId)].w = itemCross
+                    }
+                }
+            } else if effAlign == cascade.ITEMS_CENTER {
+                crossOff = it.marginCrossS + (availCross - itemCross) * 0.5f
+            } else if effAlign == cascade.ITEMS_END {
+                crossOff = lineCross - it.marginCrossE - itemCross
+            }
+
+            if it.boxId != BOX_NONE {
+                let targetX = if isRow { mainPos } else { crossCursor + crossOff }
+                let targetY = if isRow { crossCursor + crossOff } else { mainPos }
+                let dx = targetX - ctx.tree.boxes[int(it.boxId)].x
+                let dy = targetY - ctx.tree.boxes[int(it.boxId)].y
+                if dx != 0.0f || dy != 0.0f {
+                    shiftSubtree(mut &ctx.tree, it.boxId, dx, dy)
+                }
+            }
+            mainPos += it.mainSize + it.marginMainE + mainGap + extraGap
+        }
+
+        if usedMain > totalMainExtent { totalMainExtent = usedMain }
+        crossCursor += lineCross + (if li + 1 < nLines { crossGap } else { 0.0f })
+    }
+
+    if isRow {
+        return fmax(0.0f, crossCursor - contentY)
+    }
+    return totalMainExtent
+}
+
+fn layoutFlexTextItem(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    parentBox: u32, nodeId: u32, x: float, y: float, maxW: float
+): u32 {
+    var inlineSt = InlineState{
+        startX: x, availW: fmax(1.0f, maxW), penX: x, lineY: y, lineH: 0.0f,
+        maxRight: 0.0f, textAlign: cascade.ALIGN_LEFT, lineItems: []
+    }
+    layoutTextInline(mut &ctx, mut &a, styles, parentBox, nodeId, mut &inlineSt)
+    return a.nodes[int(nodeId)].layoutBoxId
+}
+
+// ---------------------------------------------------------------- 2D CSS Grid Layout
+
+type GridItem = value record {
+    nodeId:   u32
+    boxId:    u32
+    colStart: int
+    colSpan:  int
+    rowStart: int
+    rowSpan:  int
+    hasDefH:  bool
+    isRepl:   bool
+    alignSelf:byte
+}
+
+fn resolveGridTrackList(
+    tracks: &[css.GridTrack], availSize: float, gap: float, hasDefAvail: bool
+): []float {
+    let n = len(tracks)
+    if n == 0 { return [] }
+    let gaps = if n > 1 { gap * float(n - 1) } else { 0.0f }
+    let freeAvail = fmax(0.0f, availSize - gaps)
+    var sizes = array(n, 0.0f)
+    var totalFr = 0.0f
+    var used = 0.0f
+    var autoCount = 0
+
+    for i in 0..n {
+        let tr = tracks[i]
+        if tr.kind == css.TRACK_PX {
+            sizes[i] = fmax(0.0f, tr.val)
+            used += sizes[i]
+        } else if tr.kind == css.TRACK_PCT {
+            sizes[i] = if hasDefAvail { fmax(0.0f, availSize * tr.val / 100.0f) } else { 0.0f }
+            used += sizes[i]
+        } else if tr.kind == css.TRACK_FR {
+            totalFr += fmax(0.0f, tr.val)
+        } else if tr.kind == css.TRACK_MINMAX {
+            var mn = 0.0f
+            if tr.minKind == css.TRACK_PX { mn = fmax(0.0f, tr.val) }
+            else if tr.minKind == css.TRACK_PCT && hasDefAvail { mn = fmax(0.0f, availSize * tr.val / 100.0f) }
+            sizes[i] = mn
+            used += mn
+            if tr.maxKind == css.TRACK_FR {
+                totalFr += fmax(0.0f, tr.maxVal)
+            } else if tr.maxKind == css.TRACK_PX && tr.maxVal > mn {
+                autoCount += 1
+            } else if tr.maxKind == css.TRACK_AUTO {
+                autoCount += 1
+            }
+        } else {
+            autoCount += 1
+        }
+    }
+
+    let rem = fmax(0.0f, freeAvail - used)
+    if totalFr > 0.0f && rem > 0.0f {
+        let unitFr = rem / totalFr
+        for i in 0..n {
+            let tr = tracks[i]
+            if tr.kind == css.TRACK_FR {
+                sizes[i] = unitFr * fmax(0.0f, tr.val)
+            } else if tr.kind == css.TRACK_MINMAX && tr.maxKind == css.TRACK_FR {
+                let want = unitFr * fmax(0.0f, tr.maxVal)
+                if want > sizes[i] { sizes[i] = want }
+            }
+        }
+    } else if autoCount > 0 && rem > 0.0f && hasDefAvail {
+        let share = rem / float(autoCount)
+        for i in 0..n {
+            let tr = tracks[i]
+            if tr.kind == css.TRACK_AUTO {
+                sizes[i] = share
+            } else if tr.kind == css.TRACK_MINMAX {
+                if tr.maxKind == css.TRACK_PX {
+                    sizes[i] = fmin(tr.maxVal, sizes[i] + share)
+                } else if tr.maxKind == css.TRACK_AUTO {
+                    sizes[i] += share
+                }
+            }
+        }
+    }
+    return sizes
+}
+
+fn gridSlotFree(occ: &[bool], nCols: int, row: int, col: int, rSpan: int, cSpan: int): bool {
+    if col + cSpan > nCols { return false }
+    for r in row..(row + rSpan) {
+        for c in col..(col + cSpan) {
+            let idx = r * nCols + c
+            if idx < len(occ) && occ[idx] { return false }
+        }
+    }
+    return true
+}
+
+fn gridMarkOcc(occ: mut &[]bool, nCols: int, row: int, col: int, rSpan: int, cSpan: int) {
+    let need = (row + rSpan) * nCols
+    while len(occ) < need { append(mut &occ, false) }
+    for r in row..(row + rSpan) {
+        for c in col..(col + cSpan) {
+            occ[r * nCols + c] = true
+        }
+    }
+}
+
+fn layoutGrid(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    boxId: u32, nodeId: u32, st: cascade.ComputedStyle,
+    contentX: float, contentY: float, contentW: float, contentH: float, hasDefH: bool,
+    cbX: float, cbY: float, cbW: float, cbH: float
+): float {
+    let colGap = st.colGapPx
+    let rowGap = st.rowGapPx
+
+    // 1. Resolve column tracks
+    var colWidths: []float = []
+    if st.gridColsIdx > u32(0) && int(st.gridColsIdx) < len(styles.gridTracks) &&
+       len(styles.gridTracks[int(st.gridColsIdx)].tracks) > 0 {
+        colWidths = resolveGridTrackList(&styles.gridTracks[int(st.gridColsIdx)].tracks, contentW, colGap, true)
+    } else {
+        colWidths = [contentW]
+    }
+    let nCols = max(1, len(colWidths))
+
+    // 2. Collect grid items (skip whitespace-only text)
+    var items: []GridItem = []
+    var ch = a.nodes[int(nodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        let ck = a.nodes[int(ch)].tagOrKind
+        if ck == dom.KIND_COMMENT || ck == dom.KIND_DOCTYPE {
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+        if ck == dom.KIND_TEXT && isWhitespaceOnlyText(a, ch) {
+            ch = a.nodes[int(ch)].nextSibling
+            continue
+        }
+        if ck >= dom.TAG_FIRST {
+            let cst = styles.styles[int(a.nodes[int(ch)].styleId)]
+            if cst.display == cascade.DISP_NONE {
+                ch = a.nodes[int(ch)].nextSibling
+                continue
+            }
+            if isOutOfFlow(cst) {
+                append(mut &ctx.absQueue, PositionedItem{
+                    nodeId: ch, parentBox: boxId,
+                    cbX: cbX, cbY: cbY, cbW: cbW, cbH: cbH,
+                    staticX: contentX, staticY: contentY
+                })
+                ch = a.nodes[int(ch)].nextSibling
+                continue
+            }
+            let cStart = if cst.gridColStart > i32(0) { int(cst.gridColStart) - 1 } else { -1 }
+            var cSpan = if cst.gridColSpan > i32(0) { int(cst.gridColSpan) } else { 1 }
+            if cSpan > nCols { cSpan = nCols }
+            let rStart = if cst.gridRowStart > i32(0) { int(cst.gridRowStart) - 1 } else { -1 }
+            let rSpan = if cst.gridRowSpan > i32(0) { int(cst.gridRowSpan) } else { 1 }
+            append(mut &items, GridItem{
+                nodeId: ch, boxId: BOX_NONE,
+                colStart: cStart, colSpan: cSpan, rowStart: rStart, rowSpan: rSpan,
+                hasDefH: isDefiniteLen(cst.height), isRepl: isReplacedTag(ck),
+                alignSelf: cst.alignSelf
+            })
+        } else if ck == dom.KIND_TEXT {
+            append(mut &items, GridItem{
+                nodeId: ch, boxId: BOX_NONE,
+                colStart: -1, colSpan: 1, rowStart: -1, rowSpan: 1,
+                hasDefH: false, isRepl: false, alignSelf: cascade.SELF_AUTO
+            })
+        }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+
+    let nItems = len(items)
+    if nItems == 0 { return 0.0f }
+
+    // 3. Place explicit items first, then auto-place remaining items
+    var occ: []bool = []
+    var maxRows = 1
+    for i in 0..nItems {
+        if items[i].colStart >= 0 && items[i].rowStart >= 0 {
+            var c0 = items[i].colStart
+            if c0 >= nCols { c0 = nCols - 1 }
+            if c0 + items[i].colSpan > nCols { items[i].colSpan = nCols - c0 }
+            items[i].colStart = c0
+            gridMarkOcc(mut &occ, nCols, items[i].rowStart, c0, items[i].rowSpan, items[i].colSpan)
+            if items[i].rowStart + items[i].rowSpan > maxRows { maxRows = items[i].rowStart + items[i].rowSpan }
+        }
+    }
+    var curR = 0
+    var curC = 0
+    for i in 0..nItems {
+        if items[i].colStart >= 0 && items[i].rowStart >= 0 { continue }
+        if items[i].colStart >= 0 {
+            var c0 = items[i].colStart
+            if c0 >= nCols { c0 = nCols - 1 }
+            if c0 + items[i].colSpan > nCols { items[i].colSpan = nCols - c0 }
+            var r0 = 0
+            while !gridSlotFree(&occ, nCols, r0, c0, items[i].rowSpan, items[i].colSpan) { r0 += 1 }
+            items[i].colStart = c0
+            items[i].rowStart = r0
+            gridMarkOcc(mut &occ, nCols, r0, c0, items[i].rowSpan, items[i].colSpan)
+            if r0 + items[i].rowSpan > maxRows { maxRows = r0 + items[i].rowSpan }
+        } else if items[i].rowStart >= 0 {
+            let r0 = items[i].rowStart
+            var c0 = 0
+            while c0 < nCols && !gridSlotFree(&occ, nCols, r0, c0, items[i].rowSpan, items[i].colSpan) { c0 += 1 }
+            if c0 >= nCols { c0 = 0 }
+            items[i].colStart = c0
+            gridMarkOcc(mut &occ, nCols, r0, c0, items[i].rowSpan, items[i].colSpan)
+            if r0 + items[i].rowSpan > maxRows { maxRows = r0 + items[i].rowSpan }
+        } else {
+            while !gridSlotFree(&occ, nCols, curR, curC, items[i].rowSpan, items[i].colSpan) {
+                curC += 1
+                if curC >= nCols { curC = 0; curR += 1 }
+            }
+            items[i].colStart = curC
+            items[i].rowStart = curR
+            gridMarkOcc(mut &occ, nCols, curR, curC, items[i].rowSpan, items[i].colSpan)
+            if curR + items[i].rowSpan > maxRows { maxRows = curR + items[i].rowSpan }
+            curC += items[i].colSpan
+            if curC >= nCols { curC = 0; curR += 1 }
+        }
+    }
+
+    // 4. Precompute column X positions
+    var colX = array(nCols, contentX)
+    var cx = contentX
+    for c in 0..nCols {
+        colX[c] = cx
+        cx += colWidths[c] + colGap
+    }
+
+    // 5. Resolve explicit row tracks (if any), else initialize to 0 for auto-sizing
+    var rowHeights = array(maxRows, 0.0f)
+    if st.gridRowsIdx > u32(0) && int(st.gridRowsIdx) < len(styles.gridTracks) &&
+       len(styles.gridTracks[int(st.gridRowsIdx)].tracks) > 0 {
+        let resolvedRows = resolveGridTrackList(&styles.gridTracks[int(st.gridRowsIdx)].tracks, contentH, rowGap, hasDefH)
+        for r in 0..min(maxRows, len(resolvedRows)) {
+            rowHeights[r] = resolvedRows[r]
+        }
+    }
+
+    // 6. Lay out each grid item at its spanned column width, update row heights
+    for i in 0..nItems {
+        let c0 = items[i].colStart
+        let cSpan = items[i].colSpan
+        var cellW = 0.0f
+        for c in c0..(c0 + cSpan) {
+            if c < nCols { cellW += colWidths[c] }
+        }
+        if cSpan > 1 { cellW += colGap * float(cSpan - 1) }
+
+        var bid = BOX_NONE
+        if a.nodes[int(items[i].nodeId)].tagOrKind == dom.KIND_TEXT {
+            bid = layoutFlexTextItem(mut &ctx, mut &a, styles, boxId, items[i].nodeId, colX[c0], contentY, cellW)
+        } else {
+            let cst = styles.styles[int(a.nodes[int(items[i].nodeId)].styleId)]
+            let mL = resolveEdge(cst.marginL, cellW, ctx.vw, ctx.vh)
+            let mR = resolveEdge(cst.marginR, cellW, ctx.vw, ctx.vh)
+            let itemW = if isDefiniteLen(cst.width) || items[i].isRepl { -1.0f } else { fmax(0.0f, cellW - mL - mR) }
+            bid = layoutElement(mut &ctx, mut &a, styles, boxId, items[i].nodeId, colX[c0] + mL, contentY, cellW, cbH, false, itemW, -1.0f)
+        }
+        items[i].boxId = bid
+        if bid != BOX_NONE {
+            let cst = styles.styles[int(ctx.tree.boxes[int(bid)].styleId)]
+            let mT = resolveEdge(cst.marginT, cellW, ctx.vw, ctx.vh)
+            let mB = resolveEdge(cst.marginB, cellW, ctx.vw, ctx.vh)
+            let outerH = ctx.tree.boxes[int(bid)].h + mT + mB
+            let r0 = items[i].rowStart
+            let rSpan = items[i].rowSpan
+            if rSpan == 1 {
+                if outerH > rowHeights[r0] { rowHeights[r0] = outerH }
+            } else {
+                var spanH = rowGap * float(rSpan - 1)
+                for r in r0..(r0 + rSpan) { spanH += rowHeights[r] }
+                if outerH > spanH {
+                    rowHeights[r0 + rSpan - 1] += outerH - spanH
+                }
+            }
+        }
+    }
+
+    // 7. Compute row Y positions & shift items to final (colX, rowY)
+    var rowY = array(maxRows, contentY)
+    var ry = contentY
+    for r in 0..maxRows {
+        rowY[r] = ry
+        ry += rowHeights[r] + (if r + 1 < maxRows { rowGap } else { 0.0f })
+    }
+
+    for i in 0..nItems {
+        let bid = items[i].boxId
+        if bid == BOX_NONE { continue }
+        let r0 = items[i].rowStart
+        let c0 = items[i].colStart
+        let cst = styles.styles[int(ctx.tree.boxes[int(bid)].styleId)]
+        let mT = resolveEdge(cst.marginT, contentW, ctx.vw, ctx.vh)
+        let targetY = rowY[r0] + mT
+        let dy = targetY - ctx.tree.boxes[int(bid)].y
+        if dy != 0.0f {
+            shiftSubtree(mut &ctx.tree, bid, 0.0f, dy)
+        }
+    }
+
+    return fmax(0.0f, ry - contentY)
+}
+
+// ---------------------------------------------------------------- CSS Table Layout
+
+fn collectTableRows(a: &dom.DomArena, styles: &cascade.StyleTable, parentId: u32, outRows: mut &[]u32) {
+    var ch = a.nodes[int(parentId)].firstChild
+    while ch != dom.NONE_NODE {
+        let tag = a.nodes[int(ch)].tagOrKind
+        if tag >= dom.TAG_FIRST {
+            let st = styles.styles[int(a.nodes[int(ch)].styleId)]
+            if st.display != cascade.DISP_NONE {
+                if tag == dom.TAG_TR || st.display == cascade.DISP_TABLE_ROW {
+                    append(mut &outRows, ch)
+                } else if tag == dom.TAG_THEAD || tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT {
+                    collectTableRows(a, styles, ch, mut &outRows)
+                }
+            }
+        }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+}
+
+fn layoutTable(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    boxId: u32, nodeId: u32, st: cascade.ComputedStyle,
+    contentX: float, contentY: float, contentW: float, contentH: float, hasDefH: bool
+): float {
+    var rows: []u32 = []
+    collectTableRows(a, styles, nodeId, mut &rows)
+    let nRows = len(rows)
+    if nRows == 0 { return 0.0f }
+
+    // 1. Collect cells per row & determine max column count
+    var maxCols = 1
+    var rowCells: [][]u32 = []
+    var rowSpans: [][]int = []
+    for ri in 0..nRows {
+        var cells: []u32 = []
+        var spans: []int = []
+        var colSum = 0
+        var ch = a.nodes[int(rows[ri])].firstChild
+        while ch != dom.NONE_NODE {
+            let tag = a.nodes[int(ch)].tagOrKind
+            if tag == dom.TAG_TD || tag == dom.TAG_TH ||
+               (tag >= dom.TAG_FIRST && styles.styles[int(a.nodes[int(ch)].styleId)].display == cascade.DISP_TABLE_CELL) {
+                let cst = styles.styles[int(a.nodes[int(ch)].styleId)]
+                if cst.display != cascade.DISP_NONE {
+                    let cs = max(1, parseIntAttr(a, ch, dom.ATTR_COLSPAN, 1))
+                    append(mut &cells, ch)
+                    append(mut &spans, cs)
+                    colSum += cs
+                }
+            }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+        if colSum > maxCols { maxCols = colSum }
+        append(mut &rowCells, cells)
+        append(mut &rowSpans, spans)
+    }
+
+    // 2. Measure preferred column widths
+    var colPref = array(maxCols, 24.0f)
+    for ri in 0..nRows {
+        var colIdx = 0
+        for ci in 0..len(rowCells[ri]) {
+            let sp = rowSpans[ri][ci]
+            if sp == 1 && colIdx < maxCols {
+                let cw = measureNodeIntrinsicW(mut &ctx, a, styles, rowCells[ri][ci], contentW)
+                if cw > colPref[colIdx] { colPref[colIdx] = cw }
+            }
+            colIdx += sp
+        }
+    }
+
+    // Scale column widths to fill table contentW
+    var sumPref = 0.0f
+    for c in 0..maxCols { sumPref += colPref[c] }
+    var colW = array(maxCols, contentW / float(maxCols))
+    if sumPref > 0.0f {
+        let scale = contentW / sumPref
+        for c in 0..maxCols { colW[c] = colPref[c] * scale }
+    }
+    var colX = array(maxCols, contentX)
+    var cx = contentX
+    for c in 0..maxCols {
+        colX[c] = cx
+        cx += colW[c]
+    }
+
+    // 3. Lay out rows and cells
+    var curY = contentY
+    var rowBoxIds: []u32 = []
+    var rowHeights: []float = []
+    for ri in 0..nRows {
+        let rNode = rows[ri]
+        let rSid = a.nodes[int(rNode)].styleId
+        let rSt = styles.styles[int(rSid)]
+        let rBox = allocBox(mut &ctx, mut &a, boxId, rNode, rSid, BOX_TABLE_ROW, computeBoxFlags(a, rNode, rSt), rSt.zIndex)
+        append(mut &rowBoxIds, rBox)
+
+        var rowH = 0.0f
+        if isDefiniteLen(rSt.height) {
+            rowH = rSt.height.resolve(if hasDefH { contentH } else { ctx.vh }, ctx.vw, ctx.vh)
+        }
+        var colIdx = 0
+        var cellBoxIds: []u32 = []
+        for ci in 0..len(rowCells[ri]) {
+            let cNode = rowCells[ri][ci]
+            let sp = rowSpans[ri][ci]
+            var wSpan = 0.0f
+            for k in 0..sp {
+                if colIdx + k < maxCols { wSpan += colW[colIdx + k] }
+            }
+            let xPos = if colIdx < maxCols { colX[colIdx] } else { contentX }
+            let cBox = layoutElement(mut &ctx, mut &a, styles, rBox, cNode, xPos, curY, wSpan, contentH, false, wSpan, -1.0f)
+            append(mut &cellBoxIds, cBox)
+            if cBox != BOX_NONE {
+                let chH = ctx.tree.boxes[int(cBox)].h
+                if chH > rowH { rowH = chH }
+            }
+            colIdx += sp
+        }
+        if rowH <= 0.0f { rowH = effectiveLineHeight(rSt) }
+
+        // Equalize all cells in the row to rowH
+        for ci in 0..len(cellBoxIds) {
+            let cBox = cellBoxIds[ci]
+            if cBox != BOX_NONE {
+                ctx.tree.boxes[int(cBox)].h = rowH
+            }
+        }
+        ctx.tree.boxes[int(rBox)].x = contentX
+        ctx.tree.boxes[int(rBox)].y = curY
+        ctx.tree.boxes[int(rBox)].w = contentW
+        ctx.tree.boxes[int(rBox)].h = rowH
+        ctx.tree.boxes[int(rBox)].contentX = contentX
+        ctx.tree.boxes[int(rBox)].contentY = curY
+        ctx.tree.boxes[int(rBox)].contentW = contentW
+        ctx.tree.boxes[int(rBox)].contentH = rowH
+        append(mut &rowHeights, rowH)
+        curY += rowH
+    }
+
+    // If table has definite height larger than natural sum, distribute extra height evenly across rows
+    let natH = curY - contentY
+    if hasDefH && contentH > natH && nRows > 0 {
+        let extraPerRow = (contentH - natH) / float(nRows)
+        var accDy = 0.0f
+        for ri in 0..nRows {
+            let rBox = rowBoxIds[ri]
+            if accDy > 0.0f {
+                shiftSubtree(mut &ctx.tree, rBox, 0.0f, accDy)
+            }
+            let newH = rowHeights[ri] + extraPerRow
+            ctx.tree.boxes[int(rBox)].h = newH
+            ctx.tree.boxes[int(rBox)].contentH = newH
+            var cBox = ctx.tree.boxes[int(rBox)].firstChild
+            while cBox != BOX_NONE {
+                ctx.tree.boxes[int(cBox)].h = newH
+                cBox = ctx.tree.boxes[int(cBox)].nextSibling
+            }
+            accDy += extraPerRow
+        }
+        return contentH
+    }
+    return fmax(0.0f, natH)
+}
+
+// ---------------------------------------------------------------- Core Element Layout Dispatcher
+
+fn layoutElement(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    parentBox: u32, nodeId: u32, x: float, y: float, availW: float, availH: float,
+    fillAvailW: bool, forcedBorderW: float, forcedBorderH: float
+): u32 {
+    let tag = a.nodes[int(nodeId)].tagOrKind
+    if tag < dom.TAG_FIRST { return BOX_NONE }
+    let sid = a.nodes[int(nodeId)].styleId
+    let st = styles.styles[int(sid)]
+    if st.display == cascade.DISP_NONE { return BOX_NONE }
+
+    let padL = resolveEdge(st.paddingL, availW, ctx.vw, ctx.vh)
+    let padR = resolveEdge(st.paddingR, availW, ctx.vw, ctx.vh)
+    let padT = resolveEdge(st.paddingT, availW, ctx.vw, ctx.vh)
+    let padB = resolveEdge(st.paddingB, availW, ctx.vw, ctx.vh)
+    let hChrome = padL + padR + st.borderL + st.borderR
+    let vChrome = padT + padB + st.borderT + st.borderB
+
+    let kind = boxKindForNode(a, nodeId, st)
+    let flags = computeBoxFlags(a, nodeId, st)
+    let bid = allocBox(mut &ctx, mut &a, parentBox, nodeId, sid, kind, flags, st.zIndex)
+
+    // 1. Resolve border-box width
+    var borderW = 0.0f
+    var hasDefW = false
+    if forcedBorderW >= 0.0f {
+        borderW = forcedBorderW
+        hasDefW = true
+    } else if isDefiniteLen(st.width) {
+        borderW = borderWFromSpec(st.width.resolve(availW, ctx.vw, ctx.vh), st, padL, padR)
+        hasDefW = true
+    } else if kind == BOX_REPLACED {
+        let intr = intrinsicReplacedSize(mut &ctx, a, styles, nodeId, st)
+        borderW = intr.w
+        hasDefW = true
+    } else if fillAvailW && isBlockLevelDisplay(st.display) {
+        borderW = fmax(0.0f, availW)
+        hasDefW = true
+    } else {
+        borderW = fmin(availW, measureNodeIntrinsicW(mut &ctx, a, styles, nodeId, availW))
+    }
+    borderW = clampBorderW(borderW, st, availW, ctx.vw, ctx.vh, padL, padR)
+
+    // 2. Resolve definite height (if any)
+    var hasDefH = false
+    var borderH = 0.0f
+    if forcedBorderH >= 0.0f {
+        borderH = forcedBorderH
+        hasDefH = true
+    } else if isDefiniteLen(st.height) {
+        let refH = if availH > 0.0f { availH } else { ctx.vh }
+        borderH = borderHFromSpec(st.height.resolve(refH, ctx.vw, ctx.vh), st, padT, padB)
+        hasDefH = true
+    } else if kind == BOX_REPLACED {
+        let intr = intrinsicReplacedSize(mut &ctx, a, styles, nodeId, st)
+        if st.aspectRatio > 0.0f && hasDefW {
+            borderH = borderW / st.aspectRatio
+        } else {
+            borderH = intr.h
+        }
+        hasDefH = true
+    } else if st.aspectRatio > 0.0f && hasDefW {
+        borderH = borderW / st.aspectRatio
+        hasDefH = true
+    }
+
+    // Also handle width derived from aspect-ratio when height is definite & width auto
+    if !hasDefW && hasDefH && st.aspectRatio > 0.0f {
+        borderW = clampBorderW(borderH * st.aspectRatio, st, availW, ctx.vw, ctx.vh, padL, padR)
+    }
+
+    let contentX = x + st.borderL + padL
+    let contentY = y + st.borderT + padT
+    let contentW = fmax(0.0f, borderW - hChrome)
+    let defContentH = if hasDefH { fmax(0.0f, borderH - vChrome) } else { 0.0f }
+
+    // Containing block for absolute descendants
+    let isPositioned = st.position != cascade.POS_STATIC
+    let cbX = if isPositioned { x + st.borderL } else { 0.0f }
+    let cbY = if isPositioned { y + st.borderT } else { 0.0f }
+    let cbW = if isPositioned { fmax(0.0f, borderW - st.borderL - st.borderR) } else { ctx.vw }
+    let cbH = if isPositioned && hasDefH { fmax(0.0f, borderH - st.borderT - st.borderB) } else { ctx.vh }
+
+    // 3. Layout children according to formatting context
+    let absMark = len(ctx.absQueue)
+    var measuredContentH = 0.0f
+    if kind == BOX_REPLACED {
+        measuredContentH = defContentH
+    } else if tag == dom.TAG_HR {
+        measuredContentH = 0.0f
+    } else if kind == BOX_FLEX {
+        measuredContentH = layoutFlex(mut &ctx, mut &a, styles, bid, nodeId, st, contentX, contentY, contentW, defContentH, hasDefH, cbX, cbY, cbW, cbH)
+    } else if kind == BOX_GRID {
+        measuredContentH = layoutGrid(mut &ctx, mut &a, styles, bid, nodeId, st, contentX, contentY, contentW, defContentH, hasDefH, cbX, cbY, cbW, cbH)
+    } else if kind == BOX_TABLE {
+        measuredContentH = layoutTable(mut &ctx, mut &a, styles, bid, nodeId, st, contentX, contentY, contentW, defContentH, hasDefH)
+    } else {
+        measuredContentH = layoutBlockChildren(mut &ctx, mut &a, styles, bid, nodeId, st, contentX, contentY, contentW, if hasDefH { defContentH } else { availH }, cbX, cbY, cbW)
+    }
+
+    // 4. Finalize border-box height
+    var finalH = if hasDefH { borderH } else { measuredContentH + vChrome }
+    finalH = clampBorderH(finalH, st, if availH > 0.0f { availH } else { ctx.vh }, ctx.vw, ctx.vh, padT, padB)
+    let finalContentH = fmax(0.0f, finalH - vChrome)
+
+    ctx.tree.boxes[int(bid)].x = x
+    ctx.tree.boxes[int(bid)].y = y
+    ctx.tree.boxes[int(bid)].w = borderW
+    ctx.tree.boxes[int(bid)].h = finalH
+    ctx.tree.boxes[int(bid)].contentX = contentX
+    ctx.tree.boxes[int(bid)].contentY = contentY
+    ctx.tree.boxes[int(bid)].contentW = contentW
+    ctx.tree.boxes[int(bid)].contentH = finalContentH
+    ctx.tree.boxes[int(bid)].baselineY = contentY + st.fontSizePx * 0.82f
+
+    // 5. Resolve absolute descendants queued inside this positioned containing block
+    if isPositioned && len(ctx.absQueue) > absMark {
+        let finalCbX = x + st.borderL
+        let finalCbY = y + st.borderT
+        let finalCbW = fmax(0.0f, borderW - st.borderL - st.borderR)
+        let finalCbH = fmax(0.0f, finalH - st.borderT - st.borderB)
+        var kept: []PositionedItem = []
+        var toPlace: []PositionedItem = []
+        for qi in 0..len(ctx.absQueue) {
+            let item = ctx.absQueue[qi]
+            if qi >= absMark && styles.styles[int(a.nodes[int(item.nodeId)].styleId)].position == cascade.POS_ABSOLUTE {
+                var p = item
+                p.cbX = finalCbX; p.cbY = finalCbY; p.cbW = finalCbW; p.cbH = finalCbH
+                append(mut &toPlace, p)
+            } else {
+                append(mut &kept, item)
+            }
+        }
+        ctx.absQueue = kept
+        for pi in 0..len(toPlace) {
+            layoutOutOfFlowItem(mut &ctx, mut &a, styles, toPlace[pi])
+        }
+    }
+
+    // 6. Apply relative offset & 2D translate transform
+    applyRelativeAndTransform(mut &ctx, bid, st, availW, availH)
+    return bid
+}
+
+fn layoutOutOfFlowItem(ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable, item: PositionedItem) {
+    let st = styles.styles[int(a.nodes[int(item.nodeId)].styleId)]
+    let isFixed = st.position == cascade.POS_FIXED
+    let cbX = if isFixed { 0.0f } else { item.cbX }
+    let cbY = if isFixed { 0.0f } else { item.cbY }
+    let cbW = if isFixed { ctx.vw } else { item.cbW }
+    let cbH = if isFixed { ctx.vh } else { item.cbH }
+
+    let mL = resolveEdge(st.marginL, cbW, ctx.vw, ctx.vh)
+    let mR = resolveEdge(st.marginR, cbW, ctx.vw, ctx.vh)
+    let mT = resolveEdge(st.marginT, cbW, ctx.vw, ctx.vh)
+    let mB = resolveEdge(st.marginB, cbW, ctx.vw, ctx.vh)
+    let hasL = isDefiniteLen(st.left)
+    let hasR = isDefiniteLen(st.right)
+    let hasT = isDefiniteLen(st.top)
+    let hasB = isDefiniteLen(st.bottom)
+
+    var forcedW = -1.0f
+    if !isDefiniteLen(st.width) && hasL && hasR {
+        let lPx = st.left.resolve(cbW, ctx.vw, ctx.vh)
+        let rPx = st.right.resolve(cbW, ctx.vw, ctx.vh)
+        forcedW = fmax(0.0f, cbW - lPx - rPx - mL - mR)
+    }
+    var forcedH = -1.0f
+    if !isDefiniteLen(st.height) && hasT && hasB {
+        let tPx = st.top.resolve(cbH, ctx.vw, ctx.vh)
+        let bPx = st.bottom.resolve(cbH, ctx.vw, ctx.vh)
+        forcedH = fmax(0.0f, cbH - tPx - bPx - mT - mB)
+    }
+
+    let initX = if hasL { cbX + st.left.resolve(cbW, ctx.vw, ctx.vh) + mL } else { item.staticX + mL }
+    let initY = if hasT { cbY + st.top.resolve(cbH, ctx.vw, ctx.vh) + mT } else { item.staticY + mT }
+
+    let bid = layoutElement(mut &ctx, mut &a, styles, item.parentBox, item.nodeId, initX, initY, cbW, cbH, false, forcedW, forcedH)
+    if bid != BOX_NONE {
+        var dx = 0.0f
+        var dy = 0.0f
+        if !hasL && hasR {
+            let rPx = st.right.resolve(cbW, ctx.vw, ctx.vh)
+            let targetX = cbX + cbW - rPx - mR - ctx.tree.boxes[int(bid)].w
+            dx = targetX - ctx.tree.boxes[int(bid)].x
+        }
+        if !hasT && hasB {
+            let bPx = st.bottom.resolve(cbH, ctx.vw, ctx.vh)
+            let targetY = cbY + cbH - bPx - mB - ctx.tree.boxes[int(bid)].h
+            dy = targetY - ctx.tree.boxes[int(bid)].y
+        }
+        if dx != 0.0f || dy != 0.0f {
+            shiftSubtree(mut &ctx.tree, bid, dx, dy)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Public Entry Points
+
+fn findRootElement(a: &dom.DomArena): u32 {
+    for i in 1..len(a.nodes) {
+        if a.nodes[i].tagOrKind == dom.TAG_HTML { return u32(i) }
+    }
+    for i in 1..len(a.nodes) {
+        if a.nodes[i].tagOrKind == dom.TAG_BODY { return u32(i) }
+    }
+    for i in 1..len(a.nodes) {
+        if a.nodes[i].tagOrKind >= dom.TAG_FIRST { return u32(i) }
+    }
+    return dom.NONE_NODE
+}
+
+pub fn computeLayoutWithMetrics(
+    a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    viewportW: float, viewportH: float, fm: FontMetrics
+): LayoutTree {
+    var ctx = newLayoutCtx(len(a.nodes), viewportW, viewportH, fm)
+    // Reset stale layoutBoxIds
+    for i in 1..len(a.nodes) {
+        a.nodes[i].layoutBoxId = BOX_NONE
+    }
+
+    let rootElem = findRootElement(a)
+    if rootElem != dom.NONE_NODE {
+        let rBox = layoutElement(mut &ctx, mut &a, styles, BOX_NONE, rootElem, 0.0f, 0.0f, viewportW, viewportH, true, -1.0f, -1.0f)
+        ctx.tree.rootBox = rBox
+    }
+
+    // Drain remaining fixed / root-absolute items against the viewport initial containing block
+    while len(ctx.absQueue) > 0 {
+        var batch: []PositionedItem = []
+        let emptyQ: []PositionedItem = []
+        batch = replace(mut &ctx.absQueue, emptyQ)
+        for i in 0..len(batch) {
+            var it = batch[i]
+            it.cbX = 0.0f; it.cbY = 0.0f; it.cbW = viewportW; it.cbH = viewportH
+            layoutOutOfFlowItem(mut &ctx, mut &a, styles, it)
+        }
+    }
+
+    // Compute total document contentHeight
+    var maxBot = 0.0f
+    for i in 1..len(ctx.tree.boxes) {
+        let bx = ctx.tree.boxes[i]
+        if (bx.flags & BF_FIXED) == byte(0) {
+            let bot = bx.y + bx.h
+            if bot > maxBot { maxBot = bot }
+        }
+    }
+    ctx.tree.contentHeight = fmax(viewportH, maxBot)
+    return ctx.tree
+}
+
+pub fn computeLayout(
+    a: mut &dom.DomArena, styles: &cascade.StyleTable,
+    viewportW: float, viewportH: float
+): LayoutTree {
+    return computeLayoutWithMetrics(mut &a, styles, viewportW, viewportH, newFontMetrics())
+}
+
+// ---------------------------------------------------------------- Hit Testing & IoU Verification
+
+fn pointInBox(b: LayoutBox, x: float, y: float): bool {
+    return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+}
+
+fn hitTestSubtree(tree: &LayoutTree, boxId: u32, x: float, y: float): u32 {
+    if boxId == BOX_NONE || int(boxId) >= len(tree.boxes) { return dom.NONE_NODE }
+    let b = tree.boxes[int(boxId)]
+    let inside = pointInBox(b, x, y)
+    if !inside && (b.flags & BF_CLIP) != byte(0) {
+        return dom.NONE_NODE
+    }
+
+    // Gather children so we can test in reverse paint order (highest zIndex first, then last sibling)
+    var children: []u32 = []
+    var ch = b.firstChild
+    while ch != BOX_NONE {
+        append(mut &children, ch)
+        ch = tree.boxes[int(ch)].nextSibling
+    }
+    let nc = len(children)
+    if nc > 1 {
+        // Stable insertion sort by ascending zIndex (so reverse scan tests highest zIndex first)
+        for i in 1..nc {
+            let cur = children[i]
+            let curZ = tree.boxes[int(cur)].zIndex
+            var j = i - 1
+            while j >= 0 && tree.boxes[int(children[j])].zIndex > curZ {
+                children[j + 1] = children[j]
+                j -= 1
+            }
+            children[j + 1] = cur
+        }
+    }
+    var idx = nc - 1
+    while idx >= 0 {
+        let hit = hitTestSubtree(tree, children[idx], x, y)
+        if hit != dom.NONE_NODE { return hit }
+        idx -= 1
+    }
+    if inside && b.nodeId != dom.NONE_NODE {
+        return b.nodeId
+    }
+    return dom.NONE_NODE
+}
+
+/// Returns the deepest DOM nodeId under page coordinates (x, y), or dom.NONE_NODE.
+pub fn hitTest(tree: &LayoutTree, x: float, y: float): u32 {
+    if tree.rootBox == BOX_NONE { return dom.NONE_NODE }
+    return hitTestSubtree(tree, tree.rootBox, x, y)
+}
+
+/// Computes Intersection-over-Union (IoU in [0.0, 1.0]) between two bounding rectangles.
+pub fn computeBoxIoU(a: &Rect, b: &Rect): float {
+    let ax2 = a.x + fmax(0.0f, a.w)
+    let ay2 = a.y + fmax(0.0f, a.h)
+    let bx2 = b.x + fmax(0.0f, b.w)
+    let by2 = b.y + fmax(0.0f, b.h)
+
+    let areaA = fmax(0.0f, a.w) * fmax(0.0f, a.h)
+    let areaB = fmax(0.0f, b.w) * fmax(0.0f, b.h)
+
+    let ix1 = fmax(a.x, b.x)
+    let iy1 = fmax(a.y, b.y)
+    let ix2 = fmin(ax2, bx2)
+    let iy2 = fmin(ay2, by2)
+    let iw = fmax(0.0f, ix2 - ix1)
+    let ih = fmax(0.0f, iy2 - iy1)
+    let inter = iw * ih
+    let unionArea = areaA + areaB - inter
+    if unionArea <= 0.0f {
+        if a.x == b.x && a.y == b.y { return 1.0f }
+        return 0.0f
+    }
+    return inter / unionArea
+}
+
+pub fn boxRect(tree: &LayoutTree, boxId: u32): Rect {
+    if boxId == BOX_NONE || int(boxId) >= len(tree.boxes) {
+        return Rect{x: 0.0f, y: 0.0f, w: 0.0f, h: 0.0f}
+    }
+    let b = tree.boxes[int(boxId)]
+    return Rect{x: b.x, y: b.y, w: b.w, h: b.h}
+}
