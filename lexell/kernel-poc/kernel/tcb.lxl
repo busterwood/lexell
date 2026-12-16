@@ -650,17 +650,18 @@ pub fn zeroServiceCtx(): ServiceCtx {
 }
 
 pub type EevdfEnt = extern value record {
-    pub vruntime: u64         // +0
-    pub vdeadline: u64        // +8
-    pub sliceTicks: u16       // +16
-    pub baseWeight: u16       // +18
-    pub donatedWeight: u16    // +20 (reserved for Step 2, initialized to 0)
-    pub readyPos: u16         // +22 (index in readySlots for O(1) swap-remove)
-    pub inReady: byte         // +24 (1 if currently in per-core ready list)
-    pub runTicksInSlice: byte // +25 (ticks consumed in current slice)
-    pub qosTier: byte         // +26 (0=crit/sla, 1=inter, 2=batch)
-    pub initialized: byte     // +27 (1 once vruntime initialized)
-    pub pad: u32              // +28..31
+    pub vruntime: u64          // +0
+    pub vdeadline: u64         // +8
+    pub sliceTicks: u16        // +16
+    pub baseWeight: u16        // +18
+    pub donatedWeight: u16     // +20
+    pub readyPos: u16          // +22 (index in readySlots for O(1) swap-remove)
+    pub inReady: byte          // +24 (1 if currently in per-core ready list)
+    pub runTicksInSlice: byte  // +25 (ticks consumed in current slice)
+    pub qosTier: byte          // +26 (0=crit/sla, 1=inter, 2=batch)
+    pub initialized: byte      // +27 (1 once vruntime initialized)
+    pub donatedSlice: u16      // +28 (0 = none; tightened slice while boosted)
+    pub donatedLeaseTicks: u16 // +30 (0 = persistent/none; >0 = remaining lease ticks)
 }
 
 // Prefix offsets +0..+79 MUST match trap.S `.equ CL_*` constants!
@@ -931,6 +932,8 @@ pub type CoreLocal = extern value record {
     pub padEevdf: u32
     pub eevdfReadySlots: [256]u16
     pub eevdfEnts: [256]EevdfEnt
+    pub eevdfDonations: u64
+    pub pipePeerHints: [16]u64
 }
 
 pub fn (c: &CoreLocal) hasPeers(): bool {
@@ -1290,6 +1293,24 @@ fn (c: mut &CoreLocal) eevdfAddReadySlot(slot: u16, qos: byte, effW: u64) {
     c.eevdfEntPtr(int(slot))[0] = er
 }
 
+fn effSliceOf(baseSlice: u16, donatedSlice: u16): u16 {
+    if donatedSlice > 0 && donatedSlice < baseSlice {
+        return donatedSlice
+    }
+    return baseSlice
+}
+
+fn (c: &CoreLocal) eevdfMinReadyVruntime(): u64 {
+    let cnt = int(c.eevdfReadyCount)
+    if cnt == 0 { return c.eevdfVclock }
+    var mv = c.eevdfEntPtrRo(int(c.readySlotGet(0)))[0].vruntime
+    for k in 1..cnt {
+        let vr = c.eevdfEntPtrRo(int(c.readySlotGet(k)))[0].vruntime
+        if vr < mv { mv = vr }
+    }
+    return mv
+}
+
 pub fn (c: mut &CoreLocal) eevdfRemoveSlot(slot: u16) {
     let s = int(slot)
     if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
@@ -1300,12 +1321,16 @@ pub fn (c: mut &CoreLocal) eevdfRemoveSlot(slot: u16) {
         let pos = int(er.readyPos)
         if pos < int(c.eevdfReadyCount) && c.readySlotGet(pos) == slot {
             c.eevdfRemoveReadyAt(pos)
+            er = c.eevdfEntPtrRo(s)[0]
         } else {
             er.inReady = 0
             er.readyPos = 0
-            c.eevdfEntPtr(s)[0] = er
         }
     }
+    er.donatedWeight = 0
+    er.donatedSlice = 0
+    er.donatedLeaseTicks = 0
+    c.eevdfEntPtr(s)[0] = er
 }
 
 pub fn (c: mut &CoreLocal) eevdfResetSlot(slot: u16) {
@@ -1315,7 +1340,7 @@ pub fn (c: mut &CoreLocal) eevdfResetSlot(slot: u16) {
     c.eevdfEntPtr(s)[0] = EevdfEnt{
         vruntime: 0, vdeadline: 0, sliceTicks: 0, baseWeight: 0,
         donatedWeight: 0, readyPos: 0, inReady: 0, runTicksInSlice: 0,
-        qosTier: 0, initialized: 0, pad: 0
+        qosTier: 0, initialized: 0, donatedSlice: 0, donatedLeaseTicks: 0
     }
 }
 
@@ -1330,6 +1355,7 @@ pub fn (c: mut &CoreLocal) eevdfRefreshSlot(slot: u16) {
     var er = c.eevdfEntPtrRo(s)[0]
     let oldEffW = wlm.effWeightOf(er.baseWeight, er.donatedWeight)
     let newEffW = wlm.effWeightOf(newBaseW, er.donatedWeight)
+    let effSl = effSliceOf(newSlice, er.donatedSlice)
     if er.inReady != 0 {
         if c.eevdfTotalWeight >= oldEffW {
             c.eevdfTotalWeight = (c.eevdfTotalWeight - oldEffW) + newEffW
@@ -1358,10 +1384,24 @@ pub fn (c: mut &CoreLocal) eevdfRefreshSlot(slot: u16) {
     er.baseWeight = newBaseW
     er.sliceTicks = newSlice
     if er.initialized != 0 {
-        let vslice = wlm.vdelta(u64(newSlice), newEffW)
+        let vslice = wlm.vdelta(u64(effSl), newEffW)
         er.vdeadline = er.vruntime + vslice
     }
     c.eevdfEntPtr(s)[0] = er
+}
+
+pub fn (c: &CoreLocal) eevdfSlotBaseWeight(slot: int): u64 {
+    let enc = c.tcbPtrRo(slot)[0].enclave
+    let niceV = c.tcbPtrRo(slot)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    if slot >= BOOT_TCBS && c.eevdfDirPhys == 0 { return u64(baseW) }
+    let er = c.eevdfEntPtrRo(slot)[0]
+    return if er.baseWeight != 0 { u64(er.baseWeight) } else { u64(baseW) }
+}
+
+pub fn (c: &CoreLocal) eevdfSlotDonatedWeight(slot: int): u16 {
+    if slot >= BOOT_TCBS && c.eevdfDirPhys == 0 { return u16(0) }
+    return c.eevdfEntPtrRo(slot)[0].donatedWeight
 }
 
 pub fn (c: &CoreLocal) eevdfSlotWeight(slot: int): u64 {
@@ -1376,9 +1416,300 @@ pub fn (c: &CoreLocal) eevdfSlotWeight(slot: int): u64 {
 
 pub fn (c: &CoreLocal) eevdfSlotSlice(slot: int): u16 {
     let enc = c.tcbPtrRo(slot)[0].enclave
-    if slot >= BOOT_TCBS && c.eevdfDirPhys == 0 { return wlm.sliceTicksFor(enc) }
+    let baseSl = wlm.sliceTicksFor(enc)
+    if slot >= BOOT_TCBS && c.eevdfDirPhys == 0 { return baseSl }
     let er = c.eevdfEntPtrRo(slot)[0]
-    return if er.sliceTicks != 0 { er.sliceTicks } else { wlm.sliceTicksFor(enc) }
+    let sl = if er.sliceTicks != 0 { er.sliceTicks } else { baseSl }
+    return effSliceOf(sl, er.donatedSlice)
+}
+
+fn (c: mut &CoreLocal) eevdfApplyDonation(
+    serverSlot: u16,
+    newDonatedW: u16,
+    newDonatedSlice: u16,
+    newLeaseTicks: u16,
+    countEvent: bool
+) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbLoopEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    let baseSl = wlm.sliceTicksFor(enc)
+    var er = c.eevdfEntPtrRo(s)[0]
+    let oldBaseW = if er.baseWeight != 0 { er.baseWeight } else { baseW }
+    let oldDonW = er.donatedWeight
+    let oldDonSl = er.donatedSlice
+    let oldEffW = wlm.effWeightOf(oldBaseW, oldDonW)
+
+    var clampedDonW: u16 = u16(0)
+    if u64(baseW) < wlm.WLM_WEIGHT_MAX {
+        let maxD = wlm.WLM_WEIGHT_MAX - u64(baseW)
+        clampedDonW = if u64(newDonatedW) > maxD { u16(maxD) } else { newDonatedW }
+    }
+    let clampedDonSl: u16 = if clampedDonW == 0 { u16(0) } else { newDonatedSlice }
+    let clampedLease: u16 = if clampedDonW == 0 { u16(0) } else { newLeaseTicks }
+    let newEffW = wlm.effWeightOf(baseW, clampedDonW)
+    let effSl = effSliceOf(baseSl, clampedDonSl)
+
+    let raised = (clampedDonW > oldDonW) ||
+        (clampedDonW > 0 && clampedDonSl > 0 && (oldDonSl == 0 || clampedDonSl < oldDonSl))
+    let lowered = (clampedDonW < oldDonW) ||
+        (clampedDonW > 0 && clampedDonSl != oldDonSl && !raised)
+
+    if er.inReady != 0 && newEffW != oldEffW {
+        if c.eevdfTotalWeight >= oldEffW {
+            c.eevdfTotalWeight = (c.eevdfTotalWeight - oldEffW) + newEffW
+        } else {
+            c.eevdfTotalWeight = newEffW
+        }
+    }
+
+    er.baseWeight = baseW
+    er.sliceTicks = baseSl
+    er.donatedWeight = clampedDonW
+    er.donatedSlice = clampedDonSl
+    er.donatedLeaseTicks = clampedLease
+
+    let newVslice = wlm.vdelta(u64(effSl), newEffW)
+    if er.initialized != 0 {
+        if clampedDonW > 0 {
+            if raised {
+                let minV = c.eevdfMinReadyVruntime()
+                let eligV = if minV < c.eevdfVclock { minV } else { c.eevdfVclock }
+                var clampedVr = false
+                if er.vruntime > eligV {
+                    er.vruntime = eligV
+                    clampedVr = true
+                }
+                let candVd = er.vruntime + newVslice
+                if clampedVr || candVd < er.vdeadline {
+                    er.vdeadline = candVd
+                }
+            } else if lowered {
+                er.vdeadline = er.vruntime + newVslice
+                if c.eevdfContinueSlotPlus1 == serverSlot + 1 { c.eevdfContinueSlotPlus1 = 0 }
+            }
+        } else {
+            er.vdeadline = er.vruntime + newVslice
+            if c.eevdfContinueSlotPlus1 == serverSlot + 1 { c.eevdfContinueSlotPlus1 = 0 }
+        }
+    }
+
+    c.eevdfEntPtr(s)[0] = er
+    if countEvent && clampedDonW > 0 {
+        c.eevdfDonations += 1
+    }
+}
+
+pub fn (c: mut &CoreLocal) eevdfDonateTo(serverSlot: u16, donorEffWeight: u64, donorSlice: u16) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbLoopEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    match c.tcbPtrRo(s)[0].state {
+        TaskState.Free, TaskState.Zombie { return }
+        else {}
+    }
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    if donorEffWeight <= u64(baseW) { return }
+    let rawDelta = donorEffWeight - u64(baseW)
+    let maxDelta = if u64(baseW) < wlm.WLM_WEIGHT_MAX { wlm.WLM_WEIGHT_MAX - u64(baseW) } else { u64(0) }
+    let needDelta = u16(if rawDelta > maxDelta { maxDelta } else { rawDelta })
+    if needDelta == 0 { return }
+    let er = c.eevdfEntPtrRo(s)[0]
+    let targetW = if needDelta > er.donatedWeight { needDelta } else { er.donatedWeight }
+    let targetSl = if donorSlice > 0 && (er.donatedSlice == 0 || donorSlice < er.donatedSlice) {
+        donorSlice
+    } else {
+        er.donatedSlice
+    }
+    c.eevdfApplyDonation(serverSlot, targetW, targetSl, u16(0), true)
+}
+
+pub fn (c: mut &CoreLocal) eevdfDonateLeaseTo(serverSlot: u16, donorEffWeight: u64, donorSlice: u16, leaseTicks: u16) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbLoopEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    match c.tcbPtrRo(s)[0].state {
+        TaskState.Free, TaskState.Zombie { return }
+        else {}
+    }
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    if donorEffWeight <= u64(baseW) { return }
+    let rawDelta = donorEffWeight - u64(baseW)
+    let maxDelta = if u64(baseW) < wlm.WLM_WEIGHT_MAX { wlm.WLM_WEIGHT_MAX - u64(baseW) } else { u64(0) }
+    let needDelta = u16(if rawDelta > maxDelta { maxDelta } else { rawDelta })
+    if needDelta == 0 { return }
+    let er = c.eevdfEntPtrRo(s)[0]
+    // Do not clobber an active persistent (non-lease) donation with a decaying lease.
+    if er.donatedWeight > 0 && er.donatedLeaseTicks == 0 {
+        return
+    }
+    let targetW = if needDelta > er.donatedWeight { needDelta } else { er.donatedWeight }
+    let targetSl = if donorSlice > 0 && (er.donatedSlice == 0 || donorSlice < er.donatedSlice) {
+        donorSlice
+    } else {
+        er.donatedSlice
+    }
+    let effLease = if leaseTicks == 0 { u16(4) } else { leaseTicks }
+    let targetLease = if effLease > er.donatedLeaseTicks { effLease } else { er.donatedLeaseTicks }
+    c.eevdfApplyDonation(serverSlot, targetW, targetSl, targetLease, true)
+}
+
+pub fn (c: mut &CoreLocal) eevdfClearDonation(serverSlot: u16) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbLoopEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    let er = c.eevdfEntPtrRo(s)[0]
+    if er.donatedWeight == 0 && er.donatedSlice == 0 && er.donatedLeaseTicks == 0 { return }
+    c.eevdfApplyDonation(serverSlot, u16(0), u16(0), u16(0), false)
+}
+
+pub fn (c: mut &CoreLocal) eevdfClearLeaseDonation(serverSlot: u16) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbLoopEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    let er = c.eevdfEntPtrRo(s)[0]
+    if er.donatedLeaseTicks == 0 { return }
+    c.eevdfApplyDonation(serverSlot, u16(0), u16(0), u16(0), false)
+}
+
+fn (c: &CoreLocal) extractLexFsReqDonor(req: &lexfs.LexFsReq, outW: mut &u64, outSl: mut &u16) {
+    outW = 0
+    outSl = 0
+    if !req.used { return }
+    if req.proxyCorePlus1 == 0 {
+        if req.tcbIdx == 0xff { return }
+        let ci = int(req.tcbIdx)
+        if ci < 0 || ci >= c.tcbLoopEnd() { return }
+        if c.tcbPtrRo(ci)[0].generation != req.clientGen { return }
+        match c.tcbPtrRo(ci)[0].state {
+            TaskState.Waiting {
+                match c.tcbPtrRo(ci)[0].cont {
+                    SyscallCont.LexFsClientWait {
+                        outW = c.eevdfSlotWeight(ci)
+                        outSl = c.eevdfSlotSlice(ci)
+                    }
+                    else {}
+                }
+            }
+            else {}
+        }
+        return
+    }
+    // Cross-core or remote-proxied LexFS request
+    outW = if req.donorWeight != 0 { u64(req.donorWeight) } else { u64(wlm.WLM_WEIGHT_INTER) }
+    outSl = if req.donorSlice != 0 { req.donorSlice } else { wlm.WLM_SLICE_INTER }
+}
+
+pub fn (c: mut &CoreLocal) eevdfSyncLexFsDonation(fs: &lexfs.CoreLexFs, pm: arch.PhysMapper) {
+    if fs.mounted == 0 { return }
+    let sIdx = int(fs.serverTcbIdx)
+    if sIdx < 0 || sIdx >= c.tcbLoopEnd() { return }
+    if c.tcbPtrRo(sIdx)[0].generation != fs.serverGen { return }
+    match c.tcbPtrRo(sIdx)[0].state {
+        TaskState.Free, TaskState.Zombie { return }
+        else {}
+    }
+    let srvEnc = c.tcbPtrRo(sIdx)[0].enclave
+    let srvNice = c.tcbPtrRo(sIdx)[0].niceVal
+    let baseW = wlm.baseWeightFor(srvEnc, srvNice)
+    var maxDonorW: u64 = 0
+    var minDonorSl: u16 = 0
+    if fs.chanPagesPhys != 0 {
+        let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+        let aMask = fs.activeMask
+        if aMask != 0 {
+            for cSlot in 0..lexfs.LEXFS_CHAN_SLOTS {
+                if (aMask & (u32(1) << cSlot)) == 0 { continue }
+                var dw: u64 = 0
+                var dsl: u16 = 0
+                c.extractLexFsReqDonor(&cs[0].slots[cSlot], mut &dw, mut &dsl)
+                if dw > u64(baseW) {
+                    if dw > maxDonorW { maxDonorW = dw }
+                    if dsl > 0 && (minDonorSl == 0 || dsl < minDonorSl) { minDonorSl = dsl }
+                }
+            }
+        }
+        let wc = int(fs.waitCount)
+        if wc > 0 {
+            let wh = int(fs.waitHead)
+            let lim = if wc > lexfs.LEXFS_CHAN_WAITERS { lexfs.LEXFS_CHAN_WAITERS } else { wc }
+            for k in 0..lim {
+                let wi = (wh + k) & (lexfs.LEXFS_CHAN_WAITERS - 1)
+                var dw: u64 = 0
+                var dsl: u16 = 0
+                c.extractLexFsReqDonor(&cs[0].waiters[wi], mut &dw, mut &dsl)
+                if dw > u64(baseW) {
+                    if dw > maxDonorW { maxDonorW = dw }
+                    if dsl > 0 && (minDonorSl == 0 || dsl < minDonorSl) { minDonorSl = dsl }
+                }
+            }
+        }
+    }
+    let oldEr = c.eevdfEntPtrRo(sIdx)[0]
+    if maxDonorW > u64(baseW) {
+        let rawDelta = maxDonorW - u64(baseW)
+        let maxDelta = if u64(baseW) < wlm.WLM_WEIGHT_MAX { wlm.WLM_WEIGHT_MAX - u64(baseW) } else { u64(0) }
+        let targetDonW = u16(if rawDelta > maxDelta { maxDelta } else { rawDelta })
+        let isNewBoost = targetDonW > oldEr.donatedWeight
+        c.eevdfApplyDonation(u16(sIdx), targetDonW, minDonorSl, u16(0), isNewBoost)
+    } else if oldEr.donatedWeight != 0 && oldEr.donatedLeaseTicks == 0 {
+        c.eevdfClearDonation(u16(sIdx))
+    }
+}
+
+pub fn (c: mut &CoreLocal) eevdfSyncLexFsSlot(slot: int, pm: arch.PhysMapper) {
+    if slot < 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS { return }
+    if slot > 0 && c.extraLexFsSlots[slot - 1] == 0 { return }
+    let fss = arch.virtSlice[lexfs.CoreLexFs](c.lexfsSlotVa(slot), 1)
+    c.eevdfSyncLexFsDonation(&fss[0], pm)
+}
+
+pub fn (c: mut &CoreLocal) recordPipeReader(pIdx: int, idx: int) {
+    if idx < 0 || idx >= c.tcbLoopEnd() { return }
+    let pi = pIdx & pipe.PIPE_MASK
+    let hint = (u64(c.tcbPtrRo(idx)[0].generation) << 16) | u64((idx + 1) & 0xffff)
+    c.pipePeerHints[pi] = (c.pipePeerHints[pi] & 0xffff_ffff_0000_0000) | hint
+}
+
+pub fn (c: mut &CoreLocal) recordPipeWriter(pIdx: int, idx: int) {
+    if idx < 0 || idx >= c.tcbLoopEnd() { return }
+    let pi = pIdx & pipe.PIPE_MASK
+    let hint = (u64(c.tcbPtrRo(idx)[0].generation) << 16) | u64((idx + 1) & 0xffff)
+    c.pipePeerHints[pi] = (c.pipePeerHints[pi] & 0x0000_0000_ffff_ffff) | (hint << 32)
+}
+
+pub fn (c: mut &CoreLocal) donateToPipePeer(pIdx: int, callerIdx: int, toWriter: bool) {
+    let pi = pIdx & pipe.PIPE_MASK
+    let packed = if toWriter { u32(c.pipePeerHints[pi] >> 32) } else { u32(c.pipePeerHints[pi] & 0xffff_ffff) }
+    let pSlotP1 = int(packed & 0xffff)
+    if pSlotP1 == 0 { return }
+    let pSlot = pSlotP1 - 1
+    let pGen = u16((packed >> 16) & 0xffff)
+    if pSlot == callerIdx || pSlot < 0 || pSlot >= c.tcbLoopEnd() { return }
+    if c.tcbPtrRo(pSlot)[0].generation != pGen { return }
+    let dW = c.eevdfSlotWeight(callerIdx)
+    let dSl = c.eevdfSlotSlice(callerIdx)
+    let lease: u16 = if dSl < 4 { u16(8) } else if dSl * 2 > 16 { u16(16) } else { dSl * 2 }
+    c.eevdfDonateLeaseTo(u16(pSlot), dW, dSl, lease)
+}
+
+pub fn (c: mut &CoreLocal) clearPipePeerLease(pIdx: int, peerIsWriter: bool) {
+    let pi = pIdx & pipe.PIPE_MASK
+    let packed = if peerIsWriter { u32(c.pipePeerHints[pi] >> 32) } else { u32(c.pipePeerHints[pi] & 0xffff_ffff) }
+    let pSlotP1 = int(packed & 0xffff)
+    if pSlotP1 == 0 { return }
+    let pSlot = pSlotP1 - 1
+    let pGen = u16((packed >> 16) & 0xffff)
+    if pSlot < 0 || pSlot >= c.tcbLoopEnd() { return }
+    if c.tcbPtrRo(pSlot)[0].generation != pGen { return }
+    c.eevdfClearLeaseDonation(u16(pSlot))
 }
 
 pub fn (c: mut &CoreLocal) eevdfAccountTick(slot: u16, dtTicks: u64) {
@@ -1390,8 +1721,9 @@ pub fn (c: mut &CoreLocal) eevdfAccountTick(slot: u16, dtTicks: u64) {
     var er = c.eevdfEntPtrRo(s)[0]
     er.baseWeight = baseW
     er.sliceTicks = slTicks
-    let effW = wlm.effWeightOf(baseW, er.donatedWeight)
-    let vslice = wlm.vdelta(u64(slTicks), effW)
+    var effW = wlm.effWeightOf(baseW, er.donatedWeight)
+    var effSl = effSliceOf(slTicks, er.donatedSlice)
+    var vslice = wlm.vdelta(u64(effSl), effW)
     if er.initialized == 0 {
         er.vruntime = c.eevdfVclock
         er.vdeadline = er.vruntime + vslice
@@ -1405,7 +1737,30 @@ pub fn (c: mut &CoreLocal) eevdfAccountTick(slot: u16, dtTicks: u64) {
     let totalW = if er.inReady != 0 { c.eevdfTotalWeight } else { c.eevdfTotalWeight + effW }
     c.eevdfVclock += wlm.vdelta(dtTicks, totalW)
 
-    if er.vruntime >= er.vdeadline || u16(er.runTicksInSlice) >= slTicks {
+    var leaseExpired = false
+    if er.donatedLeaseTicks > 0 {
+        if u64(er.donatedLeaseTicks) <= dtTicks {
+            let oldEffW = effW
+            er.donatedLeaseTicks = 0
+            er.donatedWeight = 0
+            er.donatedSlice = 0
+            effW = u64(baseW)
+            effSl = slTicks
+            vslice = wlm.vdelta(u64(effSl), effW)
+            if er.inReady != 0 && effW != oldEffW {
+                if c.eevdfTotalWeight >= oldEffW {
+                    c.eevdfTotalWeight = (c.eevdfTotalWeight - oldEffW) + effW
+                } else {
+                    c.eevdfTotalWeight = effW
+                }
+            }
+            leaseExpired = true
+        } else {
+            er.donatedLeaseTicks = u16(u64(er.donatedLeaseTicks) - dtTicks)
+        }
+    }
+
+    if leaseExpired || er.vruntime >= er.vdeadline || u16(er.runTicksInSlice) >= effSl {
         er.vdeadline = er.vruntime + vslice
         er.runTicksInSlice = 0
         c.eevdfContinueSlotPlus1 = 0
@@ -1419,7 +1774,8 @@ pub fn (c: mut &CoreLocal) eevdfAccountTick(slot: u16, dtTicks: u64) {
 pub fn (c: mut &CoreLocal) eevdfPrepareIrqPreempt(slot: u16) {
     let s = int(slot)
     let er = c.eevdfEntPtrRo(s)[0]
-    if er.initialized != 0 && er.vruntime < er.vdeadline && u16(er.runTicksInSlice) < er.sliceTicks {
+    let effSl = effSliceOf(er.sliceTicks, er.donatedSlice)
+    if er.initialized != 0 && er.vruntime < er.vdeadline && u16(er.runTicksInSlice) < effSl {
         c.eevdfContinueSlotPlus1 = slot + 1
     } else {
         c.eevdfContinueSlotPlus1 = 0
@@ -1437,7 +1793,8 @@ pub fn (c: mut &CoreLocal) eevdfOnYield(slot: u16) {
     er.baseWeight = baseW
     er.sliceTicks = slTicks
     let effW = wlm.effWeightOf(baseW, er.donatedWeight)
-    let vslice = wlm.vdelta(u64(slTicks), effW)
+    let effSl = effSliceOf(slTicks, er.donatedSlice)
+    let vslice = wlm.vdelta(u64(effSl), effW)
     let step = wlm.vdelta(1, effW)
     if er.initialized == 0 {
         er.vruntime = c.eevdfVclock + step
@@ -1473,7 +1830,8 @@ pub fn (c: mut &CoreLocal) enqueueReadySlot(slot: u16) {
     er.baseWeight = baseW
     er.sliceTicks = slTicks
     let effW = wlm.effWeightOf(baseW, er.donatedWeight)
-    let vslice = wlm.vdelta(u64(slTicks), effW)
+    let effSl = effSliceOf(slTicks, er.donatedSlice)
+    let vslice = wlm.vdelta(u64(effSl), effW)
 
     var isRequeue = false
     var isWakeup = false
@@ -1486,14 +1844,24 @@ pub fn (c: mut &CoreLocal) enqueueReadySlot(slot: u16) {
 
     let curV = c.eevdfVclock
     if er.initialized == 0 || (!isRequeue && !isWakeup) {
-        er.vruntime = curV
+        var initV = curV
+        if er.donatedWeight > 0 {
+            let mv = c.eevdfMinReadyVruntime()
+            if mv < initV { initV = mv }
+        }
+        er.vruntime = initV
         er.vdeadline = er.vruntime + vslice
         er.runTicksInSlice = 0
         er.initialized = 1
     } else if isWakeup {
         // Clamp waking task lag so sleepers get prompt low-latency deadlines
         // without hoarding arbitrary virtual-time credit.
-        if er.vruntime < curV {
+        if er.donatedWeight > 0 {
+            let mv = c.eevdfMinReadyVruntime()
+            let eligV = if mv < curV { mv } else { curV }
+            if er.vruntime > eligV { er.vruntime = eligV }
+            if er.vruntime < curV && er.vruntime < eligV { er.vruntime = eligV }
+        } else if er.vruntime < curV {
             er.vruntime = curV
         } else if er.vruntime > curV + vslice {
             er.vruntime = curV + vslice

@@ -13,6 +13,7 @@
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -389,6 +390,198 @@ static long long elapsed_ms(struct timespec a, struct timespec b) {
            (long long)(b.tv_nsec - a.tv_nsec) / 1000000LL;
 }
 
+static unsigned long long parse_u64_key(const char *buf, const char *key) {
+    const char *p = strstr(buf, key);
+    if (!p) return ~0ULL;
+    return strtoull(p + strlen(key), NULL, 10);
+}
+
+static int test_ipc_weight_donation(void) {
+    const char *sock_path = "/tmp/wlm_donate.sock";
+    unlink(sock_path);
+
+    int srv_ready[2];
+    int hog_ready[2];
+    int res_pipe[2];
+    if (pipe(srv_ready) != 0 || pipe(hog_ready) != 0 || pipe(res_pipe) != 0) {
+        fprintf(stderr, "FAIL: pipe for ipc weight donation\n");
+        return 1;
+    }
+
+    /* 1. Spawn QOS_BATCH_BG Ring-3 echo server on a local UNIX socket */
+    pid_t srv_pid = fork();
+    if (srv_pid < 0) return 1;
+    if (srv_pid == 0) {
+        close(srv_ready[0]);
+        close(hog_ready[0]); close(hog_ready[1]);
+        close(res_pipe[0]);  close(res_pipe[1]);
+        if (syscall(SYS_LEXELL_SET_ENCLAVE, QOS_BATCH_BG, 0, 0) != 0) _exit(80);
+
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (lfd < 0) _exit(81);
+        struct sockaddr_un su;
+        memset(&su, 0, sizeof(su));
+        su.sun_family = AF_UNIX;
+        strncpy(su.sun_path, sock_path, sizeof(su.sun_path) - 1);
+        if (bind(lfd, (struct sockaddr *)&su, sizeof(su)) != 0 || listen(lfd, 4) != 0) {
+            close(lfd);
+            _exit(82);
+        }
+        char ok = 'S';
+        if (write(srv_ready[1], &ok, 1) != 1) _exit(83);
+        close(srv_ready[1]);
+
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) { close(lfd); _exit(84); }
+        for (;;) {
+            uint64_t seq = 0;
+            ssize_t rn = recv(cfd, &seq, sizeof(seq), 0);
+            if (rn != (ssize_t)sizeof(seq) || seq == ~0ULL) break;
+            volatile uint64_t acc = 0;
+            for (int k = 0; k < 40000; k++) acc += (uint64_t)k;
+            (void)acc;
+            char enc_buf[1024];
+            uint64_t obs_don = 0;
+            if (read_text_file("/proc/self/enclave", enc_buf, sizeof(enc_buf)) > 0) {
+                unsigned long long dv = parse_u64_key(enc_buf, "donated=");
+                if (dv != ~0ULL) obs_don = (uint64_t)dv;
+            }
+            if (send(cfd, &obs_don, sizeof(obs_don), 0) != (ssize_t)sizeof(obs_don)) break;
+        }
+        close(cfd);
+        close(lfd);
+        _exit(0);
+    }
+    close(srv_ready[1]);
+    char smark = 0;
+    if (read(srv_ready[0], &smark, 1) != 1 || smark != 'S') return 1;
+    close(srv_ready[0]);
+
+    /* 2. Spawn 2 saturating QOS_INTERACTIVE CPU hogs on the same core */
+    pid_t hog_pids[2];
+    for (int h = 0; h < 2; h++) {
+        pid_t pid = fork();
+        if (pid < 0) return 1;
+        if (pid == 0) {
+            close(hog_ready[0]);
+            close(res_pipe[0]); close(res_pipe[1]);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = on_eevdf_stop;
+            sigaction(SIGTERM, &sa, NULL);
+            if (syscall(SYS_LEXELL_SET_ENCLAVE, QOS_INTERACTIVE, 0, 0) != 0) _exit(85 + h);
+            char hm = 'H';
+            if (write(hog_ready[1], &hm, 1) != 1) _exit(87 + h);
+            close(hog_ready[1]);
+            volatile uint64_t acc = 0;
+            while (!g_eevdf_stop) {
+                for (int k = 0; k < 5000; k++) acc += (uint64_t)k;
+            }
+            (void)acc;
+            _exit(0);
+        }
+        hog_pids[h] = pid;
+    }
+    close(hog_ready[1]);
+    for (int h = 0; h < 2; h++) {
+        char hm = 0;
+        if (read(hog_ready[0], &hm, 1) != 1 || hm != 'H') return 1;
+    }
+    close(hog_ready[0]);
+
+    /* 3. Spawn QOS_LATENCY_SLA client performing 8 RPCs against the QOS_BATCH_BG server */
+    pid_t cli_pid = fork();
+    if (cli_pid < 0) return 1;
+    if (cli_pid == 0) {
+        close(res_pipe[0]);
+        if (syscall(SYS_LEXELL_SET_ENCLAVE, QOS_LATENCY_SLA, 0, 0) != 0) _exit(90);
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) _exit(91);
+        struct sockaddr_un su;
+        memset(&su, 0, sizeof(su));
+        su.sun_family = AF_UNIX;
+        strncpy(su.sun_path, sock_path, sizeof(su.sun_path) - 1);
+        if (connect(fd, (struct sockaddr *)&su, sizeof(su)) != 0) { close(fd); _exit(92); }
+
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        uint64_t max_obs_don = 0;
+        for (uint64_t seq = 1; seq <= 8; seq++) {
+            uint64_t resp_don = 0;
+            if (send(fd, &seq, sizeof(seq), 0) != (ssize_t)sizeof(seq)) _exit(93);
+            if (recv(fd, &resp_don, sizeof(resp_don), 0) != (ssize_t)sizeof(resp_don)) _exit(94);
+            if (resp_don > max_obs_don) max_obs_don = resp_don;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long long ms = elapsed_ms(t0, t1);
+
+        /* Verify server's donated weight unwound back to 0 immediately after requests finished */
+        char spath[64];
+        char enc_buf[1024];
+        snprintf(spath, sizeof(spath), "/proc/%d/enclave", (int)srv_pid);
+        unsigned long long post_don = ~0ULL;
+        if (read_text_file(spath, enc_buf, sizeof(enc_buf)) > 0) {
+            post_don = parse_u64_key(enc_buf, "donated=");
+        }
+
+        uint64_t fin = ~0ULL;
+        (void)send(fd, &fin, sizeof(fin), 0);
+        close(fd);
+
+        uint64_t out[3] = {(uint64_t)ms, max_obs_don, (uint64_t)post_don};
+        if (write(res_pipe[1], out, sizeof(out)) != (ssize_t)sizeof(out)) _exit(95);
+        close(res_pipe[1]);
+        _exit(0);
+    }
+    close(res_pipe[1]);
+
+    uint64_t res[3] = {0, 0, ~0ULL};
+    if (read(res_pipe[0], res, sizeof(res)) != (ssize_t)sizeof(res)) return 1;
+    close(res_pipe[0]);
+
+    for (int h = 0; h < 2; h++) kill(hog_pids[h], SIGTERM);
+
+    int st = 0;
+    if (waitpid(cli_pid, &st, 0) != cli_pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        fprintf(stderr, "FAIL: donation client status=0x%x\n", st);
+        return 1;
+    }
+    if (waitpid(srv_pid, &st, 0) != srv_pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        fprintf(stderr, "FAIL: donation server status=0x%x\n", st);
+        return 1;
+    }
+    for (int h = 0; h < 2; h++) {
+        if (waitpid(hog_pids[h], &st, 0) != hog_pids[h] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            fprintf(stderr, "FAIL: donation hog %d status=0x%x\n", h, st);
+            return 1;
+        }
+    }
+    unlink(sock_path);
+
+    char lk_buf[2048];
+    if (read_text_file("/proc/lexkernel", lk_buf, sizeof(lk_buf)) <= 0) {
+        fprintf(stderr, "FAIL: reading /proc/lexkernel after donation test\n");
+        return 1;
+    }
+    unsigned long long eevdf_dons = parse_u64_key(lk_buf, "eevdf_donations=");
+    long long rpc_ms = (long long)res[0];
+    unsigned long long max_obs_don = (unsigned long long)res[1];
+    unsigned long long post_don = (unsigned long long)res[2];
+
+    if (eevdf_dons == ~0ULL || eevdf_dons == 0ULL) {
+        fprintf(stderr, "FAIL: expected eevdf_donations > 0 in /proc/lexkernel:\n%s\n", lk_buf);
+        return 1;
+    }
+    if (max_obs_don < 3000ULL || post_don != 0ULL || rpc_ms > 250) {
+        fprintf(stderr, "FAIL: IPC donation metrics out of bounds: max_obs_don=%llu post_don=%llu rpc_ms=%lld eevdf_dons=%llu\n",
+                max_obs_don, post_don, rpc_ms, eevdf_dons);
+        return 1;
+    }
+    printf("[phase15_wlm @ core 0] PASS: IPC weight donation verified (donated=%llu -> %llu, eevdf_donations=%llu, 8 RPCs under saturation in %lld ms)\n",
+           max_obs_don, post_don, eevdf_dons, rpc_ms);
+    return 0;
+}
+
 static void die(const char *msg) {
     fprintf(stderr, "FAIL: %s (errno=%d)\n", msg, errno);
     exit(1);
@@ -537,6 +730,7 @@ int main(void) {
            sla_ms);
     if (test_linux_priority_wlm() != 0) return 1;
     if (test_eevdf_weighted_share() != 0) return 1;
+    if (test_ipc_weight_donation() != 0) return 1;
     if (test_sendfile_to_tcp_socket() != 0) return 1;
     printf("WLM_SLA_PASS\n");
     return 0;

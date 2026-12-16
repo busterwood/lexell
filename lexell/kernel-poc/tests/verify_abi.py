@@ -294,6 +294,8 @@ ABI_SPECS = [
         "f_runTicksInSlice": 25,
         "f_qosTier": 26,
         "f_initialized": 27,
+        "f_donatedSlice": 28,
+        "f_donatedLeaseTicks": 30,
     }),
     ("Tcb", "tcb_Tcb", 2048, 2048, {
         "f_regs": 0,

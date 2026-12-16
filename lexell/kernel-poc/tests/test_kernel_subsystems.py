@@ -1771,6 +1771,7 @@ fn bspMain(
     if step == 29 { return runStep29(core0, pm) }
     if step == 30 { return runStep30(core0, r01, r10, pm) }
     if step == 31 { return runStep31(core0, pm) }
+    if step == 32 { return runStep32(core0, pm) }
 
     return 999
 }
@@ -2978,6 +2979,175 @@ fn runStep31(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.pool.livePages() != baseline { return 3124 }
     return 0
 }
+
+fn runStep32(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 32: IPC Weight / Enclave Donation Host Test
+    // (a) Direct eevdfDonateTo boosts QOS_BATCH_BG server above QOS_INTERACTIVE hog & eevdfClearDonation unwinds
+    // (b) Exact leak-proof eevdfSyncLexFsDonation across local + remote cross-core callers & full drain to 0
+    // (c) Lease-bounded eevdfDonateLeaseTo auto-expires after N ticks even without reply
+    // (d) /proc/<pid>/enclave + /proc/lexkernel telemetry + 0 leaked frames
+    let baseline = core0.pool.livePages()
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    core0.eevdfVclock = 0
+    core0.eevdfTotalWeight = 0
+    core0.eevdfContinueSlotPlus1 = 0
+    core0.eevdfPreemptCandPlus1 = 0
+    let donStart = core0.eevdfDonations
+
+    for sl in 20..24 {
+        core0.eevdfResetSlot(u16(sl))
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].niceVal = i32(0)
+        core0.tcbs()[sl].id = u16(3200 + sl)
+        core0.tcbs()[sl].generation = u16(10 + sl)
+        core0.tcbs()[sl].cont = tcb.SyscallCont.None
+    }
+
+    // (a) Direct donation: slot 20 = INTERACTIVE hog (w=1024), slot 21 = BATCH_BG server (w=128)
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    // Run 6 ticks so INTERACTIVE runs 4 ticks, BATCH_BG runs 1 tick (vruntime=8192), then INTERACTIVE runs 1 tick mid-slice (vruntime=5120)
+    for _tk in 0..6 {
+        match core0.popReadySlot() {
+            Some(s) {
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3202 }
+        }
+    }
+    // Verify BATCH_BG server (vruntime=8192) is behind INTERACTIVE hog (vruntime=5120) before donation
+    if core0.eevdfEntPtrRo(21)[0].vruntime <= core0.eevdfEntPtrRo(20)[0].vruntime { return 3201 }
+    if core0.eevdfTotalWeight != u64(1024 + 128) { return 3203 }
+
+    // Boost BATCH_BG server with QOS_LATENCY_SLA donor (w=4096, slice=2)
+    core0.eevdfDonateTo(21, u64(wlm.WLM_WEIGHT_SLA), wlm.WLM_SLICE_SLA)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) { return 3204 }
+    if core0.eevdfSlotWeight(21) != u64(4096) || core0.eevdfSlotSlice(21) != u16(2) { return 3205 }
+    if core0.eevdfTotalWeight != u64(1024 + 4096) { return 3206 }
+    if core0.eevdfDonations != donStart + 1 { return 3207 }
+
+    // Boosted server must beat mid-slice interactive hog immediately
+    match core0.popReadySlot() {
+        Some(s) {
+            if s != 21 { return 3208 }
+            core0.eevdfAccountTick(s, 1)
+            core0.enqueueReadySlot(s)
+        }
+        None { return 3209 }
+    }
+
+    // Clear donation -> restores base weight=128, slice=8, totalWeight=1152
+    core0.eevdfClearDonation(21)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) { return 3210 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3211 }
+    if core0.eevdfTotalWeight != u64(1024 + 128) { return 3212 }
+    match core0.popReadySlot() {
+        Some(s) { if s != 20 { return 3213 } }
+        None    { return 3214 }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (b) Exact leak-proof eevdfSyncLexFsDonation across local + cross-core callers
+    if !core0.lexfs.ensureChanState(mut &core0.pool, pm) { return 3215 }
+    core0.lexfs.mounted = byte(1)
+    core0.lexfs.serverTcbIdx = byte(21)
+    core0.lexfs.serverGen = core0.tcbs()[21].generation
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.enqueueReadySlot(21)
+
+    // Local callers: slot 22 (LATENCY_SLA, w=4096, sl=2) & slot 23 (INTERACTIVE, w=1024, sl=4)
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 2}
+    core0.tcbs()[22].state = tcb.TaskState.Waiting
+    core0.tcbs()[22].cont = tcb.SyscallCont.LexFsClientWait
+    core0.tcbs()[23].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[23].state = tcb.TaskState.Waiting
+    core0.tcbs()[23].cont = tcb.SyscallCont.LexFsClientWait
+
+    let cs0 = core0.lexfs.allocChanSlot()
+    let cs1 = core0.lexfs.allocChanSlot()
+    if cs0 < 0 || cs1 < 0 { return 3216 }
+    let ch = pm.sliceMut[lexfs.LexFsChanState](core0.lexfs.chanPagesPhys, 1)
+    ch[0].slots[cs0] = lexfs.emptyReq()
+    ch[0].slots[cs0].used = true
+    ch[0].slots[cs0].tcbIdx = byte(22)
+    ch[0].slots[cs0].clientGen = core0.tcbs()[22].generation
+    ch[0].slots[cs1] = lexfs.emptyReq()
+    ch[0].slots[cs1].used = true
+    ch[0].slots[cs1].tcbIdx = byte(23)
+    ch[0].slots[cs1].clientGen = core0.tcbs()[23].generation
+
+    // Also push a cross-core remote caller waiter with weight=5096, slice=1
+    var remReq = lexfs.emptyReq()
+    remReq.used = true
+    remReq.proxyCorePlus1 = byte(2)
+    remReq.donorWeight = u16(5096)
+    remReq.donorSlice = u16(1)
+    if !core0.lexfs.pushWaiterRemote(mut &core0.pool, pm, &remReq, u16(1), u64(0x10001)) { return 3217 }
+
+    // Step b1: remote 5096 wins max
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(5096 - 128) || core0.eevdfSlotSlice(21) != u16(1) { return 3218 }
+
+    // Step b2: pop remote waiter -> drops cleanly to local SLA 4096 (slice=2)
+    var popped = lexfs.emptyReq()
+    var popMeta: u64 = 0
+    if !core0.lexfs.popWaiter(pm, mut &popped, mut &popMeta) { return 3219 }
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfSlotSlice(21) != u16(2) { return 3220 }
+
+    // Format /proc/<pid>/enclave while boosted and verify it contains donated=3968
+    let encBuf = pm.sliceMut[byte](STAGE4_DATA_PHYS, 1024)
+    for i in 0..1024 { encBuf[i] = 0 }
+    let eLen = procfs.formatFile(core0, procfs.PROC_P_ENCLAVE, core0.tcbs()[21].id, mut &encBuf[0..1024])
+    if eLen <= 0 { return 3221 }
+
+    // Step b3: complete SLA slot -> drops cleanly to local INTERACTIVE 1024 (slice=4)
+    ch[0].slots[cs0].used = false
+    core0.lexfs.freeChanSlot(cs0)
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(1024 - 128) || core0.eevdfSlotSlice(21) != u16(4) { return 3222 }
+
+    // Step b4: complete last slot -> drains to exact 0
+    ch[0].slots[cs1].used = false
+    core0.lexfs.freeChanSlot(cs1)
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) { return 3223 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3224 }
+
+    core0.lexfs.freeChanState(mut &core0.pool, pm)
+    core0.lexfs.mounted = byte(0)
+
+    // (c) Lease-bounded donation auto-expires cleanly after 3 ticks even without reply
+    core0.eevdfDonateLeaseTo(21, u64(wlm.WLM_WEIGHT_SLA), wlm.WLM_SLICE_SLA, u16(3))
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(3) { return 3225 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(2) { return 3226 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(1) { return 3227 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(0) { return 3228 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3229 }
+
+    // Format /proc/lexkernel into STAGE4_DATA_PHYS + 1024 for C driver substring assertions
+    let lkBuf = pm.sliceMut[byte](STAGE4_DATA_PHYS + 1024, 2048)
+    for i in 0..2048 { lkBuf[i] = 0 }
+    let lkLen = procfs.formatFile(core0, procfs.PROC_G_LEXKERNEL, 0, mut &lkBuf[0..2048])
+    if lkLen <= 0 { return 3230 }
+
+    // Cleanup all test slots and verify zero leaked frames
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    for sl in 20..24 {
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].cont = tcb.SyscallCont.None
+        core0.eevdfResetSlot(u16(sl))
+    }
+    if core0.eevdfTotalWeight != 0 { return 3231 }
+    if core0.pool.livePages() != baseline { return 3232 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -3361,7 +3531,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -3372,7 +3542,7 @@ int main(int argc, char **argv) {
         assert(strstr(p_pstatus, "Name:\\thtop\\nState:\\tS (sleeping)\\nTgid:\\t2\\nPid:\\t2\\nPPid:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "VmSize:\\t640 kB\\nVmRSS:\\t640 kB\\nThreads:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "Qos:\\t1\\nEnclave:\\tlatency-sla\\n") != NULL);
-        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\neevdf: weight=1024 slice=4 vruntime=0 vdeadline=0\\n") != NULL);
+        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\neevdf: weight=1024 slice=4 vruntime=0 vdeadline=0 base_weight=1024 donated=0\\n") != NULL);
         assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
         assert(strcmp(p_pcmd, "/bin/htop") == 0);
         /* Verify /proc & /proc/2 getdents64 dirent names */
@@ -3498,6 +3668,22 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 31 (EEVDF Scheduler) failed rc=%d\\n", rc); return 1; }
     printf("PASS EEVDF Host: weighted fairness (8:1 inter/batch, ~2:1 nice 0/5), SLA wakeup preemption, work-conserving batch, CRITICAL_SYS & dynamic slots (0 leaked frames)\\n");
+
+    /* ---- Step 32: IPC Weight / Enclave Donation (eevdfDonateTo, eevdfSyncLexFsDonation, lease expiry, telemetry) ---- */
+    rc = bspMain(32, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 32 (IPC Weight Donation) failed rc=%d\\n", rc); return 1; }
+    {
+        const char *enc_s = (const char *)(ram + STAGE4_DATA_PHYS);
+        const char *lk_s  = (const char *)(ram + STAGE4_DATA_PHYS + 1024);
+        assert(strstr(enc_s, "weight=4096 slice=2 vruntime=") != NULL);
+        assert(strstr(enc_s, "base_weight=128 donated=3968") != NULL);
+        assert(strstr(lk_s, "eevdf_donations=") != NULL);
+        const char *dp = strstr(lk_s, "eevdf_donations=");
+        assert(dp != NULL && strtoull(dp + 16, NULL, 10) >= 3ULL);
+    }
+    printf("PASS IPC Donation Host: BATCH_BG server boosted to SLA (4096) beats INTERACTIVE hog, exact CoreLexFs sync & drain to 0, 3-tick lease auto-expiry, /proc telemetry (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
