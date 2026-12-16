@@ -7,10 +7,12 @@
 LexOS is a bootable UEFI/GPT image built from LexellKernel, a pure-Lexell PID 1
 (`lexinit`), and the native `LexUI` desktop (`lexui-host --desk`, "LexDesk").
 The desktop path has **no SDL, Vulkan, X11 or Wayland dependency**: it reads
-`/dev/input0`, writes `/dev/fb0` .. `/dev/fb3` through write-combining mappings,
-and renders with the pure-Lexell tile-hash SDF rasterizer. Multi-head GOP
-surfaces are supported natively, and DP 1.4 MST hubs can be hot-attached
-through the `LexLink` display channel (`/dev/lexlink0` + `modeset_helper`).
+PS/2 raw bytes from `/dev/ps2raw` (decoded in Ring 3 by `ps2_decode.lxl`) and
+USB HID events from `/run/lexinput.sock`, writes `/dev/fb0` .. `/dev/fb3`
+through write-combining mappings, and renders with the pure-Lexell tile-hash
+SDF rasterizer. Multi-head GOP surfaces are supported natively, and DP 1.4 MST
+hubs can be hot-attached through the `LexLink` display channel (`/dev/lexlink0`
++ `modeset_helper`).
 
 ## Image layout and boot flow
 
@@ -91,6 +93,13 @@ services:
   `lexinit` only spawns the appliance when they are provided.
 - Services can match PCI devices (`pci_class`, `pci_vendor_device`), be gated by
   `enabled_in`, and are respawned with backoff unless `respawn: false`.
+- **Ring-3 supervision (`0` Ring-0 LOC):** Services may configure
+  `watchdog_ms` (heartbeat path exposed via `LEXINIT_WATCHDOG_PATH`) for
+  automatic `SIGTERM → SIGKILL → respawn` stall recovery, plus `max_restarts` /
+  `restart_window_ms` crash-loop breaking. `lexinit` publishes atomic
+  supervision snapshots to `/run/lexinit/status`, and pairs with a
+  mutual-supervision sibling guardian (`lexinit --guardian` + `guardian.alert`),
+  all verified by `test_lexdesk_lexinit.py`.
 - A configured `lexfsd` service is skipped because the kernel already boots
   `lexfsd.elf` as mod3 owning `/mnt`; spawning another owner would duplicate the
   mount.
@@ -177,32 +186,25 @@ manifests and restores bin links swept by LexCAS GC.
 - `lexui/host/plat_lexkernel/vk_backend.lxl` writes only dirty tiles into the
   mapped framebuffer; there is no GPU acceleration or vsync in this path.
 
-### `/dev/input0`
+### Ring-3 PS/2 (`/dev/ps2raw`) & USB HID (`/run/lexinput.sock`) input
 
-- `kernel/input.lxl` exposes a 256-entry ring of 16-byte `LexInputEvent`
-  records (`kind`, `mods`, `code: u16`, `xOrCp: i32`, `yOrWheel: i32`, `msec:
-  u32`) in Core 0's `CoreLocal`. PS/2 IRQ1 (keyboard) and IRQ12 (mouse) are
-  routed through the IOAPIC; `/dev/input0` supports `read`, `write`, `epoll`,
-  and a read-only `MAP_SHARED` 8 KiB `mmap` of the ring.
-- Event kinds: `1` key down, `2` key up, `3` mouse relative motion, `4` mouse
-  absolute, `5` mouse buttons, `6` wheel. `code` is a Linux evdev key code for
-  keys or the button bitmask (1 left, 2 right, 4 middle) for kind 5. `mods`
-  bits: `1` shift, `2` ctrl, `4` alt, `8` super.
-- Ring-3 injection: `write(/dev/input0)` or `SYS_LEXELL_INPUT_PUSH (479)`
-  accepts batches of 16-byte events (multiple of 16, ≤ 4096 bytes, kind 1..6).
-  Both write access and the push syscall require `CAP_HW_VFIO` and `euid == 0`.
-- `plat_lexkernel/platform.lxl` converts evdev codes and modifier bits to the
-  SDL-compatible modifier mask used by LexUI (shift `0x1`, ctrl `0x40`, alt
-  `0x100`, super `0x400`) and emits key/pointer/IME-commit events; printable
-  shifted characters are committed as text.
+- Ring 0 keeps only a tiny 122-LOC raw PS/2 byte stream in `kernel/ps2.lxl`
+  (`/dev/ps2raw`, compiled out cleanly under `--profile server` via
+  `desktop_mod.lxl`). PS/2 IRQ1 (keyboard) and IRQ12 (mouse) deliver raw bytes
+  into `/dev/ps2raw`, and all scancode/packet state-machine decoding lives in
+  Ring 3 inside `lexui/host/plat_lexkernel/ps2_decode.lxl`.
+- `lexui/host/plat_lexkernel/platform.lxl` reads both `/dev/ps2raw` (through
+  `ps2_decode.lxl`) and the Ring-3 Unix socket `/run/lexinput.sock` (used by
+  `xhci_drv --desktop-input` for USB HID keyboards and mice), converting evdev
+  codes and modifier bits to LexUI key/pointer/IME-commit events.
 
 ### USB desktop input
 
 On desktop USB images the initrd contains `/etc/desktop_input`. `lexinit`
 starts `xhci_drv --require-boot-id --desktop-input` before mounting the USB
-root. The driver sends key transitions and mouse events to `/dev/input0`
-instead of duplicating keystrokes on the console. Without `--desktop-input`
-the driver retains keyboard-to-TTY behavior.
+root. The driver streams key transitions and mouse events directly to Ring-3
+`/run/lexinput.sock` instead of duplicating keystrokes on the console. Without
+`--desktop-input` the driver retains keyboard-to-TTY behavior.
 
 Connect one USB HID boot keyboard and a separate USB HID boot mouse before
 booting. They can share a controller with the boot stick. The driver handles
@@ -352,9 +354,9 @@ pixel-difference and color-signature checks.
 - **Single-user kiosk session:** `lexinit`, `lexdesk`, terminals and apps run
   under the same root session with no login manager, account separation,
   seccomp/namespace sandbox, or display-server authentication. Any process able
-  to connect to `/run/lexui.sock` can drive the desktop IPC; `/dev/fb0` mmap and
-  input injection require `CAP_HW_VFIO` + root, but read-only `/dev/input0` and
-  the framebuffer are shared by the session. Run only trusted applications.
+  to connect to `/run/lexui.sock` or `/run/lexinput.sock` can drive the desktop
+  IPC; `/dev/fb0` mmap requires `CAP_HW_VFIO`, while `/dev/ps2raw` and the
+  framebuffer are shared by the root session. Run only trusted applications.
 - **Package trust:** `lexpkg` verifies content hashes against the bundle
   manifest (`sha256`/`sha384`) but does not enforce signed bundles, a trust
   root, or repository authentication; `--root`/`--bindir` are caller-controlled.

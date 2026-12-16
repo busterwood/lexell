@@ -4,7 +4,7 @@
 
 Whether deployed on bare-metal blades or OpenStack/KVM cloud instances, traditional Linux images pay three operational taxes: periodic `250–1,000 Hz` idle timer interrupts that waste power and steal Turbo headroom, `10–30 second` Python `cloud-init` boot scripts, and massive host hypervisor stacks whenever hardware VM isolation is needed.
 
-LexKernel solves all three cleanly inside its `< 37,000`-LOC footprint.
+LexKernel solves all three cleanly inside its compact **`48,217` code LOC** footprint (or **`46,698` code LOC** in headless `--profile server` mode).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-cloud-power-dark.svg">
@@ -39,12 +39,13 @@ When a workload requires full hardware virtual-machine isolation (such as runnin
 
 ---
 
-## 4. Trade-Offs & Boundaries
+## 4. Modular Headless Server Profile (`--profile server`) & Trade-Offs
 
+- **Clean module boundaries (`virt_mod.lxl` & `desktop_mod.lxl`):** Operators running headless cloud or bare-metal servers that do not need in-kernel virtualization (`lexvm.lxl`, `vm_ept.lxl`) or desktop console devices (`fb.lxl`, `lpar.lxl`, `ps2.lxl`) can build with **`--profile server`** (`46,698` code LOC). Excluded virt and desktop modules compile out completely (`0` excluded functions in `kernel.elf`) while preserving the exact same `CoreLocal` (`45,472 B`) and `BootInfo` ABI (`0` `LOCK`, `0` mem-`xchg`, `0` XMM/YMM/ZMM).
 - **CPU virtualization extensions:** `LexVM` currently targets AMD-V (`SVM` + `NPT`, verified live on Ryzen/EPYC KVM in Gate 46), with Intel VT-x (`VMX` + `EPT`) following the exact same Ring-3 `lexvmm` architecture.
 
 ```bash
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 ```
 
-*Next: [Full Verification & Live KVM Gate Matrix (Gates 0–60) →](verification-and-gates.md)*
+*Next: [Full Verification & Live KVM Gate Matrix →](verification-and-gates.md)*
