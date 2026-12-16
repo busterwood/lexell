@@ -21,6 +21,16 @@
 #define QOS_LATENCY_SLA        1
 #define QOS_BATCH_BG           3
 
+static int read_text_file(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    return (int)n;
+}
+
 static int read_self_qos(void) {
     int fd = open("/proc/self/status", O_RDONLY);
     if (fd < 0) return -1;
@@ -77,6 +87,21 @@ static int test_linux_priority_wlm(void) {
         fprintf(stderr, "FAIL: nice=19 gp=%ld qos=%d stat=(%d,%d)\n", gp, read_self_qos(), pr, ni);
         return 1;
     }
+    char enc_buf[1024];
+    char st_buf[1024];
+    if (read_text_file("/proc/self/enclave", enc_buf, sizeof(enc_buf)) <= 0 ||
+        !strstr(enc_buf, "qos: 3 (batch-bg)\n") ||
+        !strstr(enc_buf, "nice: 19\n") ||
+        !strstr(enc_buf, "ioprio: 0x4004\n") ||
+        !strstr(enc_buf, "vip: 0.0.0.0\n")) {
+        fprintf(stderr, "FAIL: /proc/self/enclave mismatch for nice=19:\n%s\n", enc_buf);
+        return 1;
+    }
+    if (read_text_file("/proc/self/status", st_buf, sizeof(st_buf)) <= 0 ||
+        !strstr(st_buf, "Qos:\t3\nEnclave:\tbatch-bg\n")) {
+        fprintf(stderr, "FAIL: /proc/self/status Enclave mismatch for nice=19:\n%s\n", st_buf);
+        return 1;
+    }
 
     if (syscall(SYS_setpriority, 0, 0, -5) != 0) {
         fprintf(stderr, "FAIL: setpriority(-5) errno=%d\n", errno);
@@ -85,6 +110,18 @@ static int test_linux_priority_wlm(void) {
     gp = syscall(SYS_getpriority, 0, 0);
     if (gp != 25 || read_self_qos() != 1 || read_self_stat_nice(&pr, &ni) != 0 || pr != 15 || ni != -5) {
         fprintf(stderr, "FAIL: nice=-5 gp=%ld qos=%d stat=(%d,%d)\n", gp, read_self_qos(), pr, ni);
+        return 1;
+    }
+    if (read_text_file("/proc/self/enclave", enc_buf, sizeof(enc_buf)) <= 0 ||
+        !strstr(enc_buf, "qos: 1 (latency-sla)\n") ||
+        !strstr(enc_buf, "nice: -5\n") ||
+        !strstr(enc_buf, "ioprio: 0x4004\n")) {
+        fprintf(stderr, "FAIL: /proc/self/enclave mismatch for nice=-5:\n%s\n", enc_buf);
+        return 1;
+    }
+    if (read_text_file("/proc/self/status", st_buf, sizeof(st_buf)) <= 0 ||
+        !strstr(st_buf, "Qos:\t1\nEnclave:\tlatency-sla\n")) {
+        fprintf(stderr, "FAIL: /proc/self/status Enclave mismatch for nice=-5:\n%s\n", st_buf);
         return 1;
     }
 
@@ -101,6 +138,11 @@ static int test_linux_priority_wlm(void) {
     if (syscall(SYS_ioprio_set, 1, 0, (3L << 13) | 0L) != 0 ||
         syscall(SYS_ioprio_get, 1, 0) != ((3L << 13) | 0L) || read_self_qos() != 3) {
         fprintf(stderr, "FAIL: ioprio IDLE -> BATCH_BG failed\n");
+        return 1;
+    }
+    if (read_text_file("/proc/self/enclave", enc_buf, sizeof(enc_buf)) <= 0 ||
+        !strstr(enc_buf, "ioprio: 0x6000\n") || !strstr(enc_buf, "qos: 3 (batch-bg)\n")) {
+        fprintf(stderr, "FAIL: /proc/self/enclave mismatch for ioprio IDLE:\n%s\n", enc_buf);
         return 1;
     }
     if (syscall(SYS_ioprio_set, 1, 0, (1L << 13) | 0L) != 0 ||
@@ -144,7 +186,15 @@ static int test_linux_priority_wlm(void) {
         fprintf(stderr, "FAIL: unpriv priority check failed status=0x%x\n", ust);
         return 1;
     }
-    printf("[phase15_wlm @ core 0] PASS: nice/ioprio -> WLM EnclaveTag verified\n");
+    char lk_buf[2048];
+    if (read_text_file("/proc/lexkernel", lk_buf, sizeof(lk_buf)) <= 0 ||
+        !strstr(lk_buf, "kernel_ver=1 ") ||
+        !strstr(lk_buf, "hotswaps=0 ") ||
+        !strstr(lk_buf, "wlm_dma_reserved=8")) {
+        fprintf(stderr, "FAIL: /proc/lexkernel telemetry mismatch:\n%s\n", lk_buf);
+        return 1;
+    }
+    printf("[phase15_wlm @ core 0] PASS: nice/ioprio -> WLM EnclaveTag + /proc/self/enclave + /proc/lexkernel verified\n");
     return 0;
 }
 

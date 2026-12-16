@@ -1632,7 +1632,7 @@ def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Gate 17A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
 
     for marker in (
-        "[phase15_wlm @ core 0] PASS: nice/ioprio -> WLM EnclaveTag verified",
+        "[phase15_wlm @ core 0] PASS: nice/ioprio -> WLM EnclaveTag + /proc/self/enclave + /proc/lexkernel verified",
         "[phase15_wlm @ core 0] PASS: sendfile(tcp_sock, vfs_file, off=123, 20357 B) verified",
         "WLM_SLA_PASS",
         "[core 0] process exited cleanly with status 0",

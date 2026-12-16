@@ -1720,6 +1720,12 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.idleWakeups = 450
         core0.syscallsHandled = 300
         core0.timerPreempts = 120
+        core0.kernelVersion = 1
+        core0.hotswapCount = 0
+        core0.schemaVersion = 3
+        core0.critHead = 0; core0.critTail = 1
+        core0.interHead = 0; core0.interTail = 2
+        core0.batchHead = 0; core0.batchTail = 3
         core0.nextPid = 4
         core0.dynArenaBase = 0
         for t in 0..tcb.MAX_TCBS {
@@ -1735,6 +1741,10 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.tcbs()[0].utimeTicks = u32(250)
         core0.tcbs()[0].brkBase = u64(0x400000)
         core0.tcbs()[0].brkCurrent = u64(0x410000)
+        core0.tcbs()[0].enclave = wlm.EnclaveTag.defaultInteractive()
+        core0.tcbs()[0].niceVal = i32(0)
+        core0.tcbs()[0].ioprioVal = u16(0)
+        core0.tcbs()[0].caps = u64(0x1234)
         core0.tcbs()[0].execPathLen = u16(9)
         copyLit(mut &core0.tcbs()[0].execPath, 0, "/bin/init")
 
@@ -1747,6 +1757,9 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.tcbs()[1].utimeTicks = u32(140)
         core0.tcbs()[1].brkBase = u64(0x500000)
         core0.tcbs()[1].brkCurrent = u64(0x520000)
+        core0.tcbs()[1].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 5}
+        core0.tcbs()[1].niceVal = i32(0)
+        core0.tcbs()[1].ioprioVal = u16(0)
         core0.tcbs()[1].execPathLen = u16(9)
         copyLit(mut &core0.tcbs()[1].execPath, 0, "/bin/htop")
 
@@ -1759,11 +1772,15 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         if mPidDir.kind != procfs.PROC_MATCH_PID_DIR || mPidDir.pid != 2 { return 1903 }
         let mPidStat = procfs.lookupPath(core0, 0, "/proc/2/stat".bytes())
         if mPidStat.kind != procfs.PROC_MATCH_P_FILE || mPidStat.subkind != procfs.PROC_P_STAT { return 1904 }
+        let mPidEnc = procfs.lookupPath(core0, 0, "/proc/1/enclave".bytes())
+        if mPidEnc.kind != procfs.PROC_MATCH_P_FILE || mPidEnc.subkind != procfs.PROC_P_ENCLAVE { return 1912 }
         let mDead = procfs.lookupPath(core0, 0, "/proc/99/stat".bytes())
         if mDead.kind != procfs.PROC_MATCH_NONE { return 1905 }
         var exp: [64]byte = [0; 64]
         let elen = procfs.expandSelfPath(2, "/proc/self/status".bytes(), mut &exp, true)
         if elen != 14 || !uaccess.bytesEqStr(&exp[0..elen], "/proc/2/status") { return 1906 }
+        let elen2 = procfs.expandSelfPath(1, "/proc/self/enclave".bytes(), mut &exp, true)
+        if elen2 != 15 || !uaccess.bytesEqStr(&exp[0..elen2], "/proc/1/enclave") { return 1913 }
 
         // Verify getdents on /proc and /proc/2 (zero-leak)
         let baseline = core0.pool.livePages()
@@ -1782,8 +1799,8 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         if dRootLen == 0 || dRootLen > 4096 { return 1909 }
         let dRootSlice = pm.sliceMut[byte](dirPhys, 4096)
         // Copy /proc dirents to STAGE4_DATA_PHYS + 13824 for C inspection
-        let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 16384)
-        for i in 0..16384 { out[i] = 0 }
+        let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 18432)
+        for i in 0..18432 { out[i] = 0 }
         for i in 0..int(dRootLen) { out[13824 + i] = dRootSlice[i] }
         core0.tcbs()[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 2, offset: 0}
         let dPidLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
@@ -1802,7 +1819,9 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         let l6 = procfs.formatFile(core0, procfs.PROC_P_STATUS, 2, mut &out[9216..10752])
         let l7 = procfs.formatFile(core0, procfs.PROC_P_STATM, 2, mut &out[10752..12288])
         let l8 = procfs.formatFile(core0, procfs.PROC_P_CMDLINE, 2, mut &out[12288..13824])
-        if l0 <= 0 || l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0 || l6 <= 0 || l7 <= 0 || l8 <= 0 {
+        let l9 = procfs.formatFile(core0, procfs.PROC_P_ENCLAVE, 1, mut &out[16384..17920])
+        core0.critTail = 0; core0.interTail = 0; core0.batchTail = 0
+        if l0 <= 0 || l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0 || l6 <= 0 || l7 <= 0 || l8 <= 0 || l9 <= 0 {
             return 1907
         }
         return 0
@@ -2883,6 +2902,7 @@ int main(int argc, char **argv) {
         const char *p_pstatus = p_base + 9216;
         const char *p_pstatm = p_base + 10752;
         const char *p_pcmd = p_base + 12288;
+        const char *p_penc = p_base + 16384;
 
         assert(strstr(p_stat, "cpu  120 0 23 903 0 0 0 0 0 0\\n") != NULL);
         assert(strstr(p_stat, "cpu0 120 0 23 380 0 0 0 0 0 0\\n") != NULL);
@@ -2892,7 +2912,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -2902,6 +2922,8 @@ int main(int argc, char **argv) {
         assert(fields == 52);
         assert(strstr(p_pstatus, "Name:\\thtop\\nState:\\tS (sleeping)\\nTgid:\\t2\\nPid:\\t2\\nPPid:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "VmSize:\\t640 kB\\nVmRSS:\\t640 kB\\nThreads:\\t1\\n") != NULL);
+        assert(strstr(p_pstatus, "Qos:\\t1\\nEnclave:\\tlatency-sla\\n") != NULL);
+        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\n") != NULL);
         assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
         assert(strcmp(p_pcmd, "/bin/htop") == 0);
         /* Verify /proc & /proc/2 getdents64 dirent names */
@@ -2918,19 +2940,19 @@ int main(int argc, char **argv) {
             off += rl;
         }
         assert(seen_root == ((1 << 14) - 1));
-        const char *req_pid[] = { ".", "..", "stat", "statm", "cmdline", "status" };
+        const char *req_pid[] = { ".", "..", "stat", "statm", "cmdline", "status", "enclave" };
         const uint8_t *d_pid = (const uint8_t *)(p_base + 15360);
         int seen_pid = 0;
         for (int off = 0; off < 1024; ) {
             uint16_t rl = (uint16_t)d_pid[off + 16] | ((uint16_t)d_pid[off + 17] << 8);
             if (rl == 0) break;
             const char *nm = (const char *)(d_pid + off + 19);
-            for (int k = 0; k < 6; k++) {
+            for (int k = 0; k < 7; k++) {
                 if (strcmp(nm, req_pid[k]) == 0) seen_pid |= (1 << k);
             }
             off += rl;
         }
-        assert(seen_pid == ((1 << 6) - 1));
+        assert(seen_pid == ((1 << 7) - 1));
     }
     printf("PASS G1 Host: /proc/stat, meminfo, uptime, loadavg, lexkernel, /proc/<pid>/* (52 fields) + getdents64 + lookup/self\\n");
 
