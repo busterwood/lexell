@@ -632,45 +632,14 @@ pub fn drainNativeSqForCore(
     pm: arch.PhysMapper,
     ownerEnclave: wlm.EnclaveTag
 ): bool {
-    var fdSockMap: [256]byte = [0xff; 256]
-    if core.nativeRing.active {
-        let oIdx  = int(core.nativeRing.ownerTcbIdx)
-        let fIdx  = core.fdOwner(oIdx)
-        let fdLim = if core.tcbPtr(fIdx)[0].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
-        for fd in 0..fdLim {
-            let fe = core.getFd(pm, oIdx, fd)
-            if fe.kind == tcb.FD_SOCKET {
-                fdSockMap[fd] = byte(fe.targetIdx & 0xff)
-            }
-        }
-    }
     return lexring.drainNativeSqWithNvme(
         mut &core.nativeRing,
         mut &core.blkQueue,
         mut &core.nvme,
         txPeer,
-        mut &core.pool,
         pm,
-        ownerEnclave,
-        mut &core.net,
-        &fdSockMap
+        ownerEnclave
     )
-}
-
-pub fn serviceNativeRingNetAndSq(
-    core: mut &tcb.CoreLocal,
-    txPeer: mut &ring.SpscRing,
-    pm: arch.PhysMapper,
-    ownerEnclave: wlm.EnclaveTag
-): bool {
-    var wake = false
-    if lexring.pollPendingNetRecv(mut &core.nativeRing, mut &core.net, mut &core.pool, pm) {
-        wake = true
-    }
-    if drainNativeSqForCore(core, txPeer, pm, ownerEnclave) {
-        wake = true
-    }
-    return wake
 }
 
 pub fn kickAndWaitOne(
@@ -691,9 +660,6 @@ pub fn kickAndWaitOne(
     if core.net.ready {
         core.net.reclaimEthTx(pm)
         let _ = core.net.poll(mut &core.pool, pm)
-    }
-    if core.nativeRing.netRecvWaiting {
-        let _ = lexring.pollPendingNetRecv(mut &core.nativeRing, mut &core.net, mut &core.pool, pm)
     }
     let _ = drainNativeSqForCore(core, txPeer, pm, core.tcbPtr(idx)[0].enclave)
     if (flags & lexring.LXL_KICK_F_WAIT_ONE) == 0 {
@@ -736,7 +702,7 @@ pub fn kickAndWaitOne(
                 completeVirtioUsedRing(core, txPeer, pm)
                 if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait { break }
             }
-            if core.blkQueue.freeSlotMask == 0xffff_ffff && !core.nativeRing.chainStalled { break }
+            if core.blkQueue.freeSlotMask == 0xffff_ffff { break }
             arch.spinHint()
             spins = spins +% 1
             if (spins & 127) == 0 && (arch.rdtsc() -% startTsc) >= maxCycles { break }
@@ -755,7 +721,7 @@ pub fn kickAndWaitOne(
                 completeNvmeCqs(core, txPeer, pm)
                 if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait { break }
             }
-            if core.nvme.freeSlotMask == 0xffff_ffff && !core.nativeRing.chainStalled { break }
+            if core.nvme.freeSlotMask == 0xffff_ffff { break }
             arch.spinHint()
             spins = spins +% 1
             if (spins & 127) == 0 && (arch.rdtsc() -% startTsc) >= maxCycles { break }
@@ -1973,8 +1939,7 @@ fn dispatchBlkIoWaiter(
     okStatus: bool,
     syncErrSlot: int,
     isNvme: bool
-): bool {
-    var needDrain = false
+) {
     match waiter {
         virtio_blk.IoWaiter.PosixTcb(tcbIdx, byteLen, _) {
             let idx = int(tcbIdx)
@@ -1982,23 +1947,10 @@ fn dispatchBlkIoWaiter(
             core.tcbPtr(idx)[0].regs.rax = if okStatus { u64(byteLen) } else { ~u64(4) }
             core.enqueueReadySlot(tcbIdx)
         }
-        virtio_blk.IoWaiter.NativeRing(coroPtr, byteLen, _, linked) {
+        virtio_blk.IoWaiter.NativeRing(coroPtr, byteLen, _) {
             let res: i32 = if okStatus { i32(byteLen) } else { -5 }
-            if linked {
-                core.nativeRing.chainStalled = false
-                if res < 0 {
-                    core.nativeRing.abortChain = true
-                    if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
-                        proc.wakeNativeRingOwnerIfParked(core)
-                    }
-                } else {
-                    core.nativeRing.lastChainLen = byteLen
-                    needDrain = true
-                }
-            } else {
-                if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
-                    proc.wakeNativeRingOwnerIfParked(core)
-                }
+            if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
+                proc.wakeNativeRingOwnerIfParked(core)
             }
         }
         virtio_blk.IoWaiter.RemoteNvmeProxy(callerCore, callerSlot, reqSeq) {
@@ -2019,7 +1971,6 @@ fn dispatchBlkIoWaiter(
             }
         }
     }
-    return needDrain
 }
 
 pub fn completeNvmeCqs(
@@ -2049,7 +2000,7 @@ pub fn completeNvmeCqs(
         let waiter = core.nvme.waiters[slot]
         core.nvme.waiters[slot] = virtio_blk.IoWaiter.Empty
         core.nvme.freeSlotMask |= (u32(1) << slot)
-        let _d = dispatchBlkIoWaiter(core, txPeer, pm, waiter, okStatus, slot, true)
+        dispatchBlkIoWaiter(core, txPeer, pm, waiter, okStatus, slot, true)
     }
     if processed {
         let cqDbMult = u64(2 * core.nvme.localQid + 1)
@@ -2146,16 +2097,7 @@ pub fn completeVirtioUsedRing(
         let waiter = core.blkQueue.waiters[slot]
         core.blkQueue.waiters[slot] = virtio_blk.IoWaiter.Empty
         core.blkQueue.freeSlotMask |= (u32(1) << slot)
-        if dispatchBlkIoWaiter(core, txPeer, pm, waiter, okStatus, slot, false) {
-            let nrOwnerEnc = if core.nativeRing.active {
-                core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
-            } else {
-                wlm.EnclaveTag.defaultInteractive()
-            }
-            if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
-                proc.wakeNativeRingOwnerIfParked(core)
-            }
-        }
+        dispatchBlkIoWaiter(core, txPeer, pm, waiter, okStatus, slot, false)
     }
 
     if core.nativeRing.active {
@@ -2787,7 +2729,7 @@ pub fn scheduleNext(
         }
         if core.nativeRing.active {
             let nrOwnerEnc = core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
-            if serviceNativeRingNetAndSq(core, txPeer, pm, nrOwnerEnc) {
+            if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
                 proc.wakeNativeRingOwnerIfParked(core)
             }
         }

@@ -27,14 +27,11 @@
 #define QOS_BATCH_BG           3L
 
 #define LXL_OP_BLK_READ_4K     1U
-#define LXL_OP_VERIFY_CRC32C   5U
-#define SQE_F_IO_LINK          (1U << 0)
 
 #define SQ_MASK                63U
 #define CQ_MASK                255U
 
 #define LXDB_MAGIC             0x4C584442U
-#define CRC_TRAILER_SENTINEL   0xFFFFFFFFFFFFFFFFULL
 #define N_PAGES                2048U
 #define TUPLES_PER_PAGE        250U
 #define N_WARMUP               16U
@@ -288,16 +285,16 @@ int main(void) {
         sq_push_nokick(ctrl, sq, (struct SqEntry){
             .opcode = LXL_OP_BLK_READ_4K, .arenaOffset = 0x1000U, .byteLen = 4096U,
             .sectorOrArg = (uint64_t)pg_id * 8ULL, .coroPtr = tag,
-            .qosClass = 1, .deadlineTicks = 5, .flags = SQE_F_IO_LINK
-        });
-        sq_push_nokick(ctrl, sq, (struct SqEntry){
-            .opcode = LXL_OP_VERIFY_CRC32C, .arenaOffset = 0x1000U, .byteLen = 4088U,
-            .sectorOrArg = CRC_TRAILER_SENTINEL, .coroPtr = tag,
             .qosClass = 1, .deadlineTicks = 5, .flags = 0
         });
         struct CqEntry cqe = cq_wait_kick(ctrl, cq);
-        if (cqe.result != 4088) {
+        if (cqe.result != 4096) {
             fprintf(stderr, "FAIL: warmup cqe.result=%d\n", cqe.result);
+            return 6;
+        }
+        const struct LxdbPage *pg = (const struct LxdbPage *)(arena + 0x1000U);
+        if (hw_crc32c(pg, 4088) != pg->crc32c) {
+            fprintf(stderr, "FAIL: warmup crc mismatch\n");
             return 6;
         }
     }
@@ -317,20 +314,19 @@ int main(void) {
         sq_push_nokick(ctrl, sq, (struct SqEntry){
             .opcode = LXL_OP_BLK_READ_4K, .arenaOffset = 0x1000U, .byteLen = 4096U,
             .sectorOrArg = (uint64_t)pg_id * 8ULL, .coroPtr = tag,
-            .qosClass = 1, .deadlineTicks = 5, .flags = SQE_F_IO_LINK
-        });
-        sq_push_nokick(ctrl, sq, (struct SqEntry){
-            .opcode = LXL_OP_VERIFY_CRC32C, .arenaOffset = 0x1000U, .byteLen = 4088U,
-            .sectorOrArg = CRC_TRAILER_SENTINEL, .coroPtr = tag,
             .qosClass = 1, .deadlineTicks = 5, .flags = 0
         });
         struct CqEntry cqe = cq_wait_kick(ctrl, cq);
-        if (cqe.coroPtr != tag || cqe.result != 4088) {
+        if (cqe.coroPtr != tag || cqe.result != 4096) {
             fprintf(stderr, "FAIL: lookup iter=%u res=%d\n", i, cqe.result);
             return 7;
         }
         uint64_t got_val = 0;
         const struct LxdbPage *pg = (const struct LxdbPage *)(arena + 0x1000U);
+        if (hw_crc32c(pg, 4088) != pg->crc32c) {
+            fprintf(stderr, "FAIL: lookup crc mismatch iter=%u pg=%u\n", i, pg_id);
+            return 7;
+        }
         if (bsearch_page(pg, target_key, &got_val) != 0 || got_val != expected_val(target_key)) {
             fprintf(stderr, "FAIL: lookup tuple mismatch iter=%u pg=%u\n", i, pg_id);
             return 8;
@@ -349,21 +345,20 @@ int main(void) {
             sq_push_nokick(ctrl, sq, (struct SqEntry){
                 .opcode = LXL_OP_BLK_READ_4K, .arenaOffset = aoff, .byteLen = 4096U,
                 .sectorOrArg = (uint64_t)(base_pg + k) * 8ULL, .coroPtr = tag,
-                .qosClass = 1, .deadlineTicks = 5, .flags = SQE_F_IO_LINK
-            });
-            sq_push_nokick(ctrl, sq, (struct SqEntry){
-                .opcode = LXL_OP_VERIFY_CRC32C, .arenaOffset = aoff, .byteLen = 4088U,
-                .sectorOrArg = CRC_TRAILER_SENTINEL, .coroPtr = tag,
                 .qosClass = 1, .deadlineTicks = 5, .flags = 0
             });
         }
         for (uint32_t k = 0; k < 4U; k++) {
             struct CqEntry cqe = cq_wait_kick(ctrl, cq);
-            if (cqe.result != 4088) {
+            if (cqe.result != 4096) {
                 fprintf(stderr, "FAIL: scan iter=%u step=%u res=%d\n", i, k, cqe.result);
                 return 9;
             }
             const struct LxdbPage *pg = (const struct LxdbPage *)(arena + (k + 1U) * 0x1000U);
+            if (hw_crc32c(pg, 4088) != pg->crc32c) {
+                fprintf(stderr, "FAIL: scan crc mismatch iter=%u k=%u\n", i, k);
+                return 9;
+            }
             uint64_t key = (uint64_t)(base_pg + k) * TUPLES_PER_PAGE + (i % TUPLES_PER_PAGE);
             uint64_t got_val = 0;
             if (bsearch_page(pg, key, &got_val) != 0 || got_val != expected_val(key)) {
