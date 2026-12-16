@@ -481,7 +481,8 @@ def run_qemu(img: Path, tmpdir: Path) -> tuple[int, str, float, dict[str, float 
         if ocr0 is not None:
             norm = normalize_ocr(ocr0)
             check("lexdesk" in norm, f"LexBar OCR missing LEXDESK:\n{ocr0}")
-            check("sla" in norm, f"LexBar OCR missing SLA badge:\n{ocr0}")
+            check(any(q in norm for q in ("sys", "sla", "int", "bg")),
+                  f"LexBar OCR missing live WLM QoS badge:\n{ocr0}")
 
             bar_text = ocr_ppm(shot0, tmpdir, "bar0_crop",
                                crop=f"{w}x40+0+0", psm=7, scale="300%")

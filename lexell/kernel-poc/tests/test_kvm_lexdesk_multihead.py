@@ -93,11 +93,9 @@ def ppm_pixel(px: bytes, w: int, x: int, y: int) -> tuple[int, int, int]:
     return px[off], px[off + 1], px[off + 2]
 
 
-ACCENT_RGB = (128, 168, 233)
-
-
 def is_accent_rgb(px: tuple[int, int, int]) -> bool:
-    return abs(px[0] - ACCENT_RGB[0]) <= 8 and abs(px[1] - ACCENT_RGB[1]) <= 8 and abs(px[2] - ACCENT_RGB[2]) <= 8
+    # Matches Tokyo Night (0x7aa2f7 -> ~116,154,234) and Catppuccin (0x89b4fa -> ~128,168,233) active pill accent.
+    return px[2] >= 200 and px[1] >= 140 and px[0] >= 100 and (px[2] - px[0]) >= 60
 
 
 def pixel_bgrx(raw: bytes, pitch: int, x: int, y: int) -> tuple[int, int, int]:
@@ -106,11 +104,9 @@ def pixel_bgrx(raw: bytes, pitch: int, x: int, y: int) -> tuple[int, int, int]:
     return raw[off], raw[off + 1], raw[off + 2]
 
 
-ACCENT = (233, 168, 128)  # 0x89b4fa@235 over bar bg, BGRX bytes
-
-
 def is_accent(px: tuple[int, int, int]) -> bool:
-    return abs(px[0] - ACCENT[0]) <= 8 and abs(px[1] - ACCENT[1]) <= 8 and abs(px[2] - ACCENT[2]) <= 8
+    # BGRX byte order: (B, G, R)
+    return px[0] >= 200 and px[1] >= 140 and px[2] >= 100 and (px[0] - px[2]) >= 60
 
 
 def shutdown_and_fsck(proc, mon, serial_path: Path, img: Path, tmpdir: Path) -> str:
