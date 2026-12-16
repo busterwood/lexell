@@ -1,0 +1,905 @@
+// security: Fetch/HTML Web Security Policy enforcement for LexWeb.
+// Covers CORS (Fetch Standard), Content Security Policy (CSP Level 2/3 with
+// nonce & SHA-256/384/512 inline hashes), Active Mixed Content blocking,
+// X-Frame-Options, X-Content-Type-Options (nosniff), Cross-Origin-Resource-Policy
+// (CORP), Referrer-Policy, Fetch Metadata (Sec-Fetch-*), and Subresource Integrity (SRI).
+// Zero-allocation fast paths on same-origin, same-site, mixed-content, and header checks.
+
+import "base64"
+import "crypto_hash"
+import "strings"
+import "./filter"
+
+pub type HeaderKV = value record {
+    pub name: str
+    pub value: str
+}
+
+pub const CSP_DEFAULT_SRC: int     = 0
+pub const CSP_SCRIPT_SRC: int      = 1
+pub const CSP_STYLE_SRC: int       = 2
+pub const CSP_IMG_SRC: int         = 3
+pub const CSP_CONNECT_SRC: int     = 4
+pub const CSP_FONT_SRC: int        = 5
+pub const CSP_MEDIA_SRC: int       = 6
+pub const CSP_FRAME_ANCESTORS: int = 7
+pub const CSP_BASE_URI: int        = 8
+pub const CSP_OBJECT_SRC: int      = 9
+pub const CSP_DIR_COUNT: int       = 10
+
+const SRC_SCHEME: int = 1
+const SRC_HOST: int   = 2
+const SRC_NONCE: int  = 3
+const SRC_SHA256: int = 4
+const SRC_SHA384: int = 5
+const SRC_SHA512: int = 6
+
+// ------------------------------------------------------------ Zero-alloc ASCII & URL span helpers
+
+fn toLowByte(b: byte): byte {
+    return if b >= byte(65) && b <= byte(90) { byte(int(b) + 32) } else { b }
+}
+
+fn isWsByte(b: byte): bool {
+    return b == byte(32) || b == byte(9) || b == byte(13) || b == byte(10)
+}
+
+fn eqSpanFold(a: &str, aS: int, aE: int, b: &str, bS: int, bE: int): bool {
+    let n = aE - aS
+    if n != bE - bS { return false }
+    for i in 0..n {
+        if toLowByte(a[aS + i]) != toLowByte(b[bS + i]) { return false }
+    }
+    return true
+}
+
+fn eqSpanLit(s: &str, start: int, end: int, litLower: &str): bool {
+    let n = end - start
+    if n != len(litLower) { return false }
+    for i in 0..n {
+        if toLowByte(s[start + i]) != litLower[i] { return false }
+    }
+    return true
+}
+
+fn trimStart(s: &str, start: int, end: int): int {
+    var i = start
+    while i < end && isWsByte(s[i]) { i += 1 }
+    return i
+}
+
+fn trimEnd(s: &str, start: int, end: int): int {
+    var e = end
+    while e > start && isWsByte(s[e - 1]) { e -= 1 }
+    return e
+}
+
+type UrlSpan = value record {
+    valid: bool
+    opaque: bool
+    scS: int
+    scE: int
+    hS: int
+    hE: int
+    port: int
+    pS: int
+    pE: int
+}
+
+fn invalidSpan(): UrlSpan {
+    return UrlSpan{valid: false, opaque: true, scS: 0, scE: 0, hS: 0, hE: 0, port: 0, pS: 0, pE: 0}
+}
+
+fn defaultPortForSpan(s: &str, scS: int, scE: int): int {
+    if eqSpanLit(s, scS, scE, "http") || eqSpanLit(s, scS, scE, "ws") { return 80 }
+    if eqSpanLit(s, scS, scE, "https") || eqSpanLit(s, scS, scE, "wss") { return 443 }
+    return 0
+}
+
+fn parsePortSpan(raw: &str, start: int, end: int): int {
+    if start >= end { return -2 }
+    var p = 0
+    for i in start..end {
+        let b = raw[i]
+        if b < byte(48) || b > byte(57) { return -2 }
+        p = p * 10 + int(b - byte(48))
+        if p > 65535 { return -2 }
+    }
+    return p
+}
+
+fn parseUrlSpan(raw: &str): UrlSpan {
+    let s0 = trimStart(raw, 0, len(raw))
+    let e0 = trimEnd(raw, s0, len(raw))
+    if s0 >= e0 { return invalidSpan() }
+    if eqSpanLit(raw, s0, e0, "null") {
+        return UrlSpan{valid: true, opaque: true, scS: s0, scE: e0, hS: 0, hE: 0, port: 0, pS: 0, pE: 0}
+    }
+    var colon = -1
+    for i in s0..e0 {
+        let c = raw[i]
+        if c == byte(58) { colon = i; break }
+        if c == byte(47) || c == byte(63) || c == byte(35) { break }
+    }
+    if colon <= s0 { return invalidSpan() }
+    if colon + 2 >= e0 || raw[colon + 1] != byte(47) || raw[colon + 2] != byte(47) {
+        return UrlSpan{valid: true, opaque: true, scS: s0, scE: colon, hS: 0, hE: 0, port: 0, pS: colon + 1, pE: e0}
+    }
+    let authS = colon + 3
+    var authE = e0
+    for p in authS..e0 {
+        let c = raw[p]
+        if c == byte(47) || c == byte(63) || c == byte(35) { authE = p; break }
+    }
+    var hS = authS
+    for a in authS..authE { if raw[a] == byte(64) { hS = a + 1 } }
+    var hE = authE
+    var port = -1
+    if hS < authE && raw[hS] == byte(91) {
+        var k = hS + 1
+        while k < authE && raw[k] != byte(93) { k += 1 }
+        if k >= authE { return invalidSpan() }
+        hE = k + 1
+        if hE < authE && raw[hE] == byte(58) {
+            port = parsePortSpan(raw, hE + 1, authE)
+            if port < 0 { return invalidSpan() }
+        }
+    } else {
+        for k in hS..authE {
+            if raw[k] == byte(58) {
+                hE = k
+                port = parsePortSpan(raw, k + 1, authE)
+                if port < 0 { return invalidSpan() }
+                break
+            }
+        }
+    }
+    if hE <= hS { return invalidSpan() }
+    if port < 0 { port = defaultPortForSpan(raw, s0, colon) }
+    var pE = authE
+    if authE < e0 && raw[authE] == byte(47) {
+        var pe = authE
+        while pe < e0 && raw[pe] != byte(63) && raw[pe] != byte(35) { pe += 1 }
+        pE = pe
+    }
+    return UrlSpan{valid: true, opaque: false, scS: s0, scE: colon, hS: hS, hE: hE, port: port, pS: authE, pE: pE}
+}
+
+fn isIpHostSpan(s: &str, hS: int, hE: int): bool {
+    if hE <= hS { return false }
+    if s[hS] == byte(91) { return true }
+    for i in hS..hE {
+        let c = s[i]
+        if !(c == byte(46) || (c >= byte(48) && c <= byte(57))) { return false }
+    }
+    return true
+}
+
+fn siteStartInHost(s: &str, hS: int, hE: int): int {
+    if isIpHostSpan(s, hS, hE) { return hS }
+    var end = hE
+    if end > hS && s[end - 1] == byte(46) { end -= 1 }
+    var dot1 = -1; var dot2 = -1; var dot3 = -1
+    var i = end - 1
+    while i >= hS {
+        if s[i] == byte(46) {
+            if dot1 < 0 { dot1 = i } else if dot2 < 0 { dot2 = i } else { dot3 = i; break }
+        }
+        i -= 1
+    }
+    if dot1 < 0 { return hS }
+    let sldS = if dot2 < 0 { hS } else { dot2 + 1 }
+    if end - (dot1 + 1) == 2 && (
+        eqSpanLit(s, sldS, dot1, "co") || eqSpanLit(s, sldS, dot1, "com") ||
+        eqSpanLit(s, sldS, dot1, "org") || eqSpanLit(s, sldS, dot1, "net") ||
+        eqSpanLit(s, sldS, dot1, "gov") || eqSpanLit(s, sldS, dot1, "ac") ||
+        eqSpanLit(s, sldS, dot1, "edu") || eqSpanLit(s, sldS, dot1, "ne") ||
+        eqSpanLit(s, sldS, dot1, "or")
+    ) {
+        return if dot3 >= 0 { dot3 + 1 } else { hS }
+    }
+    return sldS
+}
+
+pub fn isSameOrigin(a: &str, b: &str): bool {
+    let ua = parseUrlSpan(a)
+    let ub = parseUrlSpan(b)
+    if !ua.valid || !ub.valid || ua.opaque || ub.opaque || ua.port != ub.port { return false }
+    return eqSpanFold(a, ua.scS, ua.scE, b, ub.scS, ub.scE) && eqSpanFold(a, ua.hS, ua.hE, b, ub.hS, ub.hE)
+}
+
+pub fn isSameSite(urlA: &str, urlB: &str): bool {
+    let ua = parseUrlSpan(urlA)
+    let ub = parseUrlSpan(urlB)
+    if !ua.valid || !ub.valid || ua.opaque || ub.opaque { return false }
+    if !eqSpanFold(urlA, ua.scS, ua.scE, urlB, ub.scS, ub.scE) { return false }
+    var aE = ua.hE; if aE > ua.hS && urlA[aE - 1] == byte(46) { aE -= 1 }
+    var bE = ub.hE; if bE > ub.hS && urlB[bE - 1] == byte(46) { bE -= 1 }
+    return eqSpanFold(urlA, siteStartInHost(urlA, ua.hS, aE), aE, urlB, siteStartInHost(urlB, ub.hS, bE), bE)
+}
+
+pub fn originOf(u: &str): str {
+    let sp = parseUrlSpan(u)
+    if !sp.valid || sp.opaque { return "null" }
+    let sc = strings.toLowerAscii(u[sp.scS..sp.scE])
+    let host = strings.toLowerAscii(u[sp.hS..sp.hE])
+    let defP = defaultPortForSpan(u, sp.scS, sp.scE)
+    if sp.port > 0 && sp.port != defP { return sc + "://" + host + ":" + intToStr(sp.port) }
+    return sc + "://" + host
+}
+
+pub fn registrableSiteOf(u: &str): str {
+    let sp = parseUrlSpan(u)
+    if !sp.valid || sp.opaque { return "" }
+    var hE = sp.hE; if hE > sp.hS && u[hE - 1] == byte(46) { hE -= 1 }
+    return strings.toLowerAscii(u[siteStartInHost(u, sp.hS, hE)..hE])
+}
+
+pub fn hostOf(u: &str): str {
+    let sp = parseUrlSpan(u)
+    return if sp.valid && !sp.opaque { strings.toLowerAscii(u[sp.hS..sp.hE]) } else { "" }
+}
+
+pub fn upgradeHttpToHttps(u: &str): str {
+    let sp = parseUrlSpan(u)
+    if sp.valid && !sp.opaque && eqSpanLit(u, sp.scS, sp.scE, "http") {
+        return "https" + u[sp.scE..len(u)].clone()
+    }
+    return u.clone()
+}
+
+fn isLoopbackSpan(s: &str, hS: int, hE: int): bool {
+    if eqSpanLit(s, hS, hE, "localhost") || eqSpanLit(s, hS, hE, "127.0.0.1") ||
+        eqSpanLit(s, hS, hE, "[::1]") || eqSpanLit(s, hS, hE, "::1") { return true }
+    if hE - hS > 10 && eqSpanLit(s, hE - 10, hE, ".localhost") { return true }
+    return hE - hS >= 7 && s[hS] == byte(49) && s[hS + 1] == byte(50) && s[hS + 2] == byte(55) &&
+        s[hS + 3] == byte(46) && isIpHostSpan(s, hS, hE)
+}
+
+// ------------------------------------------------------------ CORS Policy Engine (Fetch Standard)
+
+pub fn isCorsSimpleMethod(method: &str): bool {
+    let s = trimStart(method, 0, len(method))
+    let e = trimEnd(method, s, len(method))
+    return eqSpanLit(method, s, e, "get") || eqSpanLit(method, s, e, "head") || eqSpanLit(method, s, e, "post")
+}
+
+fn isLangHeaderSafe(val: &str): bool {
+    if len(val) > 128 { return false }
+    for i in 0..len(val) {
+        let c = int(val[i])
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            c == 32 || c == 42 || c == 44 || c == 45 || c == 46 || c == 59 || c == 61
+        if !ok { return false }
+    }
+    return true
+}
+
+fn hasCorsUnsafeByte(val: &str): bool {
+    for i in 0..len(val) {
+        let c = int(val[i])
+        if (c < 0x20 && c != 0x09) || c == 0x7F { return true }
+        if c == 0x22 || c == 0x28 || c == 0x29 || c == 0x3A || c == 0x3C || c == 0x3E ||
+            c == 0x3F || c == 0x40 || c == 0x5B || c == 0x5C || c == 0x5D || c == 0x7B || c == 0x7D { return true }
+    }
+    return false
+}
+
+pub fn isCorsSimpleHeader(name: &str, value: &str): bool {
+    let ns = trimStart(name, 0, len(name))
+    let ne = trimEnd(name, ns, len(name))
+    if eqSpanLit(name, ns, ne, "accept") { return len(value) <= 128 && !hasCorsUnsafeByte(value) }
+    if eqSpanLit(name, ns, ne, "accept-language") || eqSpanLit(name, ns, ne, "content-language") {
+        return isLangHeaderSafe(value)
+    }
+    if eqSpanLit(name, ns, ne, "content-type") {
+        if len(value) > 128 || hasCorsUnsafeByte(value) { return false }
+        var semi = len(value)
+        for i in 0..len(value) { if value[i] == byte(59) { semi = i; break } }
+        let ms = trimStart(value, 0, semi)
+        let me = trimEnd(value, ms, semi)
+        return eqSpanLit(value, ms, me, "application/x-www-form-urlencoded") ||
+            eqSpanLit(value, ms, me, "multipart/form-data") || eqSpanLit(value, ms, me, "text/plain")
+    }
+    return false
+}
+
+pub fn needsCorsPreflight(method: &str, reqHeaders: &[]HeaderKV): bool {
+    if !isCorsSimpleMethod(method) { return true }
+    for i in 0..len(reqHeaders) {
+        if !isCorsSimpleHeader(&reqHeaders[i].name, &reqHeaders[i].value) { return true }
+    }
+    return false
+}
+
+fn findHeaderIdx(hdrs: &[]HeaderKV, nameLower: &str): int {
+    for i in 0..len(hdrs) {
+        let h = &hdrs[i].name
+        let s = trimStart(h, 0, len(h))
+        let e = trimEnd(h, s, len(h))
+        if eqSpanLit(h, s, e, nameLower) { return i }
+    }
+    return -1
+}
+
+fn checkAcaoAndAcac(pageOrigin: &str, withCredentials: bool, respHeaders: &[]HeaderKV): Result[bool, str] {
+    let acaoIdx = findHeaderIdx(respHeaders, "access-control-allow-origin")
+    if acaoIdx < 0 { return Err("CORS blocked: missing Access-Control-Allow-Origin header") }
+    let raw = &respHeaders[acaoIdx].value
+    let aS = trimStart(raw, 0, len(raw))
+    let aE = trimEnd(raw, aS, len(raw))
+    if aE <= aS { return Err("CORS blocked: empty Access-Control-Allow-Origin header") }
+    if aE - aS == 1 && raw[aS] == byte(42) {
+        if withCredentials { return Err("CORS blocked: wildcard Access-Control-Allow-Origin not allowed with credentials") }
+        return Ok(true)
+    }
+    let pS = trimStart(pageOrigin, 0, len(pageOrigin))
+    let pE = trimEnd(pageOrigin, pS, len(pageOrigin))
+    let origOk = if eqSpanLit(pageOrigin, pS, pE, "null") { raw[aS..aE] == "null" } else { isSameOrigin(pageOrigin, raw[aS..aE]) }
+    if !origOk { return Err("CORS blocked: Access-Control-Allow-Origin mismatch") }
+    if withCredentials {
+        let acacIdx = findHeaderIdx(respHeaders, "access-control-allow-credentials")
+        if acacIdx < 0 { return Err("CORS blocked: missing Access-Control-Allow-Credentials: true") }
+        let cv = &respHeaders[acacIdx].value
+        let cS = trimStart(cv, 0, len(cv))
+        let cE = trimEnd(cv, cS, len(cv))
+        if cv[cS..cE] != "true" { return Err("CORS blocked: Access-Control-Allow-Credentials must be 'true'") }
+    }
+    return Ok(true)
+}
+
+pub fn checkCorsResponse(pageOrigin: &str, reqUrl: &str, withCredentials: bool, respHeaders: &[]HeaderKV): Result[bool, str] {
+    if isSameOrigin(pageOrigin, reqUrl) { return Ok(true) }
+    return checkAcaoAndAcac(pageOrigin, withCredentials, respHeaders)
+}
+
+fn headerListContainsToken(hdrs: &[]HeaderKV, headerNameLower: &str, target: &str, allowWild: bool): bool {
+    let tS = trimStart(target, 0, len(target))
+    let tE = trimEnd(target, tS, len(target))
+    for hi in 0..len(hdrs) {
+        let hn = &hdrs[hi].name
+        let hS = trimStart(hn, 0, len(hn))
+        if eqSpanLit(hn, hS, trimEnd(hn, hS, len(hn)), headerNameLower) {
+            let hv = &hdrs[hi].value
+            let n = len(hv)
+            var p = 0
+            while p <= n {
+                var q = p
+                while q < n && hv[q] != byte(44) { q += 1 }
+                let ts = trimStart(hv, p, q)
+                let te = trimEnd(hv, ts, q)
+                if te > ts {
+                    if allowWild && te - ts == 1 && hv[ts] == byte(42) { return true }
+                    if eqSpanFold(hv, ts, te, target, tS, tE) { return true }
+                }
+                p = q + 1
+            }
+        }
+    }
+    return false
+}
+
+pub fn checkCorsPreflightResponse(
+    pageOrigin: &str, method: &str, reqHeaders: &[]HeaderKV, withCredentials: bool, respHeaders: &[]HeaderKV
+): Result[bool, str] {
+    let _ok = try checkAcaoAndAcac(pageOrigin, withCredentials, respHeaders)
+    if !isCorsSimpleMethod(method) && !headerListContainsToken(respHeaders, "access-control-allow-methods", method, !withCredentials) {
+        return Err("CORS preflight blocked: method '" + method.clone() + "' not in Access-Control-Allow-Methods")
+    }
+    for i in 0..len(reqHeaders) {
+        if !isCorsSimpleHeader(&reqHeaders[i].name, &reqHeaders[i].value) {
+            let hn = &reqHeaders[i].name
+            let ns = trimStart(hn, 0, len(hn))
+            let canWild = !withCredentials && !eqSpanLit(hn, ns, trimEnd(hn, ns, len(hn)), "authorization")
+            if !headerListContainsToken(respHeaders, "access-control-allow-headers", hn, canWild) {
+                return Err("CORS preflight blocked: header '" + hn.clone() + "' not in Access-Control-Allow-Headers")
+            }
+        }
+    }
+    return Ok(true)
+}
+
+// ------------------------------------------------------------ Content Security Policy (CSP Level 2/3)
+
+pub type CspSource = value record {
+    pub kind: int
+    pub scheme: str
+    pub host: str
+    pub port: int
+    pub path: str
+    pub value: str
+    pub wildcardSub: bool
+}
+
+pub type CspDirective = record {
+    pub present: bool
+    pub allowNone: bool
+    pub allowSelf: bool
+    pub allowAny: bool
+    pub unsafeInline: bool
+    pub unsafeEval: bool
+    pub hasNonceOrHash: bool
+    pub sources: []CspSource
+}
+
+pub type CspPolicy = record {
+    pub active: bool
+    pub pageOrigin: str
+    pub upgradeInsecureRequests: bool
+    pub directives: []CspDirective
+    pub extraPolicies: []CspPolicy
+}
+
+fn newEmptyDirective(): CspDirective {
+    return CspDirective{
+        present: false, allowNone: false, allowSelf: false, allowAny: false,
+        unsafeInline: false, unsafeEval: false, hasNonceOrHash: false, sources: []
+    }
+}
+
+fn cloneDirective(d: &CspDirective): CspDirective {
+    var srcs: []CspSource = withCapacity(len(d.sources))
+    for i in 0..len(d.sources) {
+        let s = &d.sources[i]
+        append(mut &srcs, CspSource{
+            kind: s.kind, scheme: s.scheme.clone(), host: s.host.clone(),
+            port: s.port, path: s.path.clone(), value: s.value.clone(), wildcardSub: s.wildcardSub
+        })
+    }
+    return CspDirective{
+        present: d.present, allowNone: d.allowNone, allowSelf: d.allowSelf, allowAny: d.allowAny,
+        unsafeInline: d.unsafeInline, unsafeEval: d.unsafeEval, hasNonceOrHash: d.hasNonceOrHash, sources: srcs
+    }
+}
+
+fn cloneSinglePolicy(p: &CspPolicy): CspPolicy {
+    var dirs: []CspDirective = withCapacity(len(p.directives))
+    for i in 0..len(p.directives) { append(mut &dirs, cloneDirective(&p.directives[i])) }
+    return CspPolicy{
+        active: p.active, pageOrigin: p.pageOrigin.clone(),
+        upgradeInsecureRequests: p.upgradeInsecureRequests, directives: dirs, extraPolicies: []
+    }
+}
+
+pub fn emptyCsp(pageOrigin: &str): CspPolicy {
+    var dirs: []CspDirective = withCapacity(CSP_DIR_COUNT)
+    for _i in 0..CSP_DIR_COUNT { append(mut &dirs, newEmptyDirective()) }
+    return CspPolicy{active: false, pageOrigin: originOf(pageOrigin), upgradeInsecureRequests: false, directives: dirs, extraPolicies: []}
+}
+
+fn directiveIndex(name: &str): int {
+    if name == "default-src" { return CSP_DEFAULT_SRC }
+    if name == "script-src" { return CSP_SCRIPT_SRC }
+    if name == "style-src" { return CSP_STYLE_SRC }
+    if name == "img-src" { return CSP_IMG_SRC }
+    if name == "connect-src" { return CSP_CONNECT_SRC }
+    if name == "font-src" { return CSP_FONT_SRC }
+    if name == "media-src" { return CSP_MEDIA_SRC }
+    if name == "frame-ancestors" { return CSP_FRAME_ANCESTORS }
+    if name == "base-uri" { return CSP_BASE_URI }
+    if name == "object-src" { return CSP_OBJECT_SRC }
+    return -1
+}
+
+fn parseHostSource(tok: &str): Option[CspSource] {
+    var pos = 0; let n = len(tok); var scheme = ""
+    let sep = strings.indexOf(tok, "://", 0)
+    if sep > 0 { scheme = strings.toLowerAscii(tok[0..sep]); pos = sep + 3 }
+    var pathS = n
+    for k in pos..n { if tok[k] == byte(47) { pathS = k; break } }
+    let path = if pathS < n { tok[pathS..n].clone() } else { "" }
+    var hostE = pathS; var port = 0; var inBr = false
+    for k in pos..pathS {
+        let ch = tok[k]
+        if ch == byte(91) { inBr = true } else if ch == byte(93) { inBr = false }
+        else if ch == byte(58) && !inBr {
+            hostE = k
+            let pStr = tok[k + 1..pathS]
+            if pStr == "*" { port = -1 } else {
+                let pv = parsePortSpan(tok, k + 1, pathS)
+                if pv < 0 { return None }
+                port = pv
+            }
+            break
+        }
+    }
+    if hostE <= pos { return None }
+    var hostRaw = strings.toLowerAscii(tok[pos..hostE])
+    var wild = false
+    if len(hostRaw) > 2 && hostRaw[0] == byte(42) && hostRaw[1] == byte(46) {
+        wild = true; hostRaw = hostRaw[2..len(hostRaw)].clone()
+    }
+    if len(hostRaw) == 0 { return None }
+    return Some(CspSource{kind: SRC_HOST, scheme: scheme, host: hostRaw, port: port, path: path, value: "", wildcardSub: wild})
+}
+
+fn addCspToken(d: mut &CspDirective, tok: &str) {
+    let tLow = strings.toLowerAscii(tok)
+    let n = len(tok)
+    if tLow == "'none'" { d.allowNone = true; return }
+    if tLow == "'self'" { d.allowSelf = true; return }
+    if tLow == "'unsafe-inline'" { d.unsafeInline = true; return }
+    if tLow == "'unsafe-eval'" { d.unsafeEval = true; return }
+    if tok == "*" { d.allowAny = true; return }
+    if n > 8 && tok[n - 1] == byte(39) {
+        if tLow[0..7] == "'nonce-" {
+            d.hasNonceOrHash = true
+            append(mut &d.sources, CspSource{kind: SRC_NONCE, scheme: "", host: "", port: 0, path: "", value: tok[7..n - 1].clone(), wildcardSub: false})
+            return
+        }
+        if n > 9 {
+            var hKind = 0
+            if tLow[0..8] == "'sha256-" { hKind = SRC_SHA256 }
+            else if tLow[0..8] == "'sha384-" { hKind = SRC_SHA384 }
+            else if tLow[0..8] == "'sha512-" { hKind = SRC_SHA512 }
+            if hKind > 0 {
+                d.hasNonceOrHash = true
+                append(mut &d.sources, CspSource{kind: hKind, scheme: "", host: "", port: 0, path: "", value: tok[8..n - 1].clone(), wildcardSub: false})
+                return
+            }
+        }
+    }
+    if len(tLow) >= 2 && tLow[len(tLow) - 1] == byte(58) && strings.indexOf(&tLow, "/", 0) < 0 {
+        append(mut &d.sources, CspSource{kind: SRC_SCHEME, scheme: tLow[0..len(tLow) - 1].clone(), host: "", port: 0, path: "", value: "", wildcardSub: false})
+    } else if !(n >= 2 && tok[0] == byte(39) && tok[n - 1] == byte(39)) {
+        match parseHostSource(tok) { Some(hs) { append(mut &d.sources, hs) } None {} }
+    }
+}
+
+fn parseSingleCsp(policyStr: &str, pageOrigin: &str): CspPolicy {
+    var pol = emptyCsp(pageOrigin)
+    let trimmed = strings.trim(policyStr)
+    if len(trimmed) == 0 { return pol }
+    pol.active = true
+    let parts = strings.split(&trimmed, ";")
+    for pi in 0..len(parts) {
+        let seg = strings.trim(parts[pi])
+        if len(seg) == 0 { continue }
+        let toks = strings.fields(&seg)
+        if len(toks) == 0 { continue }
+        let dName = strings.toLowerAscii(toks[0])
+        if dName == "upgrade-insecure-requests" { pol.upgradeInsecureRequests = true; continue }
+        let dIdx = directiveIndex(&dName)
+        if dIdx >= 0 && !pol.directives[dIdx].present {
+            pol.directives[dIdx].present = true
+            for ti in 1..len(toks) { addCspToken(mut &pol.directives[dIdx], toks[ti]) }
+        }
+    }
+    return pol
+}
+
+pub fn mergeCsp(a: &CspPolicy, b: &CspPolicy): CspPolicy {
+    if !a.active {
+        var cpB = cloneSinglePolicy(b)
+        for bi in 0..len(b.extraPolicies) { append(mut &cpB.extraPolicies, cloneSinglePolicy(&b.extraPolicies[bi])) }
+        return cpB
+    }
+    if !b.active {
+        var cpA = cloneSinglePolicy(a)
+        for ai in 0..len(a.extraPolicies) { append(mut &cpA.extraPolicies, cloneSinglePolicy(&a.extraPolicies[ai])) }
+        return cpA
+    }
+    var out = cloneSinglePolicy(a)
+    out.upgradeInsecureRequests = a.upgradeInsecureRequests || b.upgradeInsecureRequests
+    for ai in 0..len(a.extraPolicies) { append(mut &out.extraPolicies, cloneSinglePolicy(&a.extraPolicies[ai])) }
+    append(mut &out.extraPolicies, cloneSinglePolicy(b))
+    for bi in 0..len(b.extraPolicies) { append(mut &out.extraPolicies, cloneSinglePolicy(&b.extraPolicies[bi])) }
+    return out
+}
+
+pub fn parseCsp(headerVal: &str, pageOrigin: &str): CspPolicy {
+    let trimmed = strings.trim(headerVal)
+    if len(trimmed) == 0 { return emptyCsp(pageOrigin) }
+    let policies = strings.split(&trimmed, ",")
+    if len(policies) == 1 { return parseSingleCsp(&trimmed, pageOrigin) }
+    var acc = emptyCsp(pageOrigin)
+    for i in 0..len(policies) {
+        let p = parseSingleCsp(policies[i], pageOrigin)
+        if p.active { acc = mergeCsp(&acc, &p) }
+    }
+    return acc
+}
+
+fn effectiveDirectiveIdx(p: &CspPolicy, directive: int): int {
+    if directive < 0 || directive >= len(p.directives) { return -1 }
+    if p.directives[directive].present { return directive }
+    if directive == CSP_FRAME_ANCESTORS || directive == CSP_BASE_URI { return -1 }
+    return if p.directives[CSP_DEFAULT_SRC].present { CSP_DEFAULT_SRC } else { -1 }
+}
+
+fn schemeMatchesCsp(srcScheme: &str, targetUrl: &str, tS: int, tE: int): bool {
+    if eqSpanLit(targetUrl, tS, tE, srcScheme) { return true }
+    if srcScheme == "http" && eqSpanLit(targetUrl, tS, tE, "https") { return true }
+    return srcScheme == "ws" && eqSpanLit(targetUrl, tS, tE, "wss")
+}
+
+fn hostSourceMatches(src: &CspSource, pageOrigin: &str, targetUrl: &str, u: &UrlSpan): bool {
+    if u.opaque { return false }
+    if len(src.scheme) > 0 {
+        if !schemeMatchesCsp(&src.scheme, targetUrl, u.scS, u.scE) { return false }
+    } else {
+        let po = parseUrlSpan(pageOrigin)
+        if po.valid && !po.opaque {
+            let pSc = strings.toLowerAscii(pageOrigin[po.scS..po.scE])
+            if !schemeMatchesCsp(&pSc, targetUrl, u.scS, u.scE) { return false }
+        }
+    }
+    let hLen = u.hE - u.hS; let sLen = len(src.host)
+    if src.wildcardSub {
+        if hLen <= sLen + 1 || targetUrl[u.hE - sLen - 1] != byte(46) { return false }
+        if !eqSpanLit(targetUrl, u.hE - sLen, u.hE, &src.host) { return false }
+    } else if !eqSpanLit(targetUrl, u.hS, u.hE, &src.host) { return false }
+    if src.port > 0 {
+        if u.port != src.port { return false }
+    } else if src.port == 0 {
+        let defP = defaultPortForSpan(targetUrl, u.scS, u.scE)
+        if defP > 0 && u.port != defP { return false }
+    }
+    if len(src.path) > 0 {
+        let pLen = u.pE - u.pS; let spLen = len(src.path)
+        if pLen <= 0 { if src.path != "/" { return false } }
+        else if src.path[spLen - 1] == byte(47) {
+            if pLen < spLen { return false }
+            for pi in 0..spLen { if targetUrl[u.pS + pi] != src.path[pi] { return false } }
+        } else {
+            if pLen != spLen { return false }
+            for pi in 0..spLen { if targetUrl[u.pS + pi] != src.path[pi] { return false } }
+        }
+    }
+    return true
+}
+
+fn singlePolicyAllowsUrl(p: &CspPolicy, directive: int, targetUrl: &str): bool {
+    if !p.active { return true }
+    let dIdx = effectiveDirectiveIdx(p, directive)
+    if dIdx < 0 { return true }
+    let d = &p.directives[dIdx]
+    if d.allowNone { return false }
+    if d.allowSelf && isSameOrigin(&p.pageOrigin, targetUrl) { return true }
+    let u = parseUrlSpan(targetUrl)
+    if !u.valid { return false }
+    if d.allowAny && !u.opaque && (
+        eqSpanLit(targetUrl, u.scS, u.scE, "http") || eqSpanLit(targetUrl, u.scS, u.scE, "https") ||
+        eqSpanLit(targetUrl, u.scS, u.scE, "ws") || eqSpanLit(targetUrl, u.scS, u.scE, "wss")
+    ) { return true }
+    for i in 0..len(d.sources) {
+        let s = &d.sources[i]
+        if s.kind == SRC_SCHEME && schemeMatchesCsp(&s.scheme, targetUrl, u.scS, u.scE) { return true }
+        if s.kind == SRC_HOST && hostSourceMatches(s, &p.pageOrigin, targetUrl, &u) { return true }
+    }
+    return false
+}
+
+pub fn (p: &CspPolicy) allowsUrl(directive: int, targetUrl: &str): bool {
+    if !p.active { return true }
+    if !singlePolicyAllowsUrl(p, directive, targetUrl) { return false }
+    for i in 0..len(p.extraPolicies) {
+        if !singlePolicyAllowsUrl(&p.extraPolicies[i], directive, targetUrl) { return false }
+    }
+    return true
+}
+
+fn b64Eq(a: &str, b: &str): bool {
+    return len(a) == len(b) && crypto_hash.constantTimeEq(a.bytes(), b.bytes())
+}
+
+fn singlePolicyAllowsInlineScript(p: &CspPolicy, scriptBytes: &[byte], nonceAttr: &str): bool {
+    if !p.active { return true }
+    let dIdx = effectiveDirectiveIdx(p, CSP_SCRIPT_SRC)
+    if dIdx < 0 { return true }
+    let d = &p.directives[dIdx]
+    if d.allowNone { return false }
+    if !d.hasNonceOrHash && d.unsafeInline { return true }
+    if !d.hasNonceOrHash { return false }
+    var b256 = ""; var b384 = ""; var b512 = ""
+    for i in 0..len(d.sources) {
+        let s = &d.sources[i]
+        if s.kind == SRC_NONCE && len(nonceAttr) > 0 && b64Eq(nonceAttr, &s.value) { return true }
+        if s.kind == SRC_SHA256 {
+            if len(b256) == 0 { let d2 = crypto_hash.sha256(scriptBytes); b256 = base64.encode(&strFromBytes(&d2)) }
+            if b64Eq(&s.value, &b256) { return true }
+        } else if s.kind == SRC_SHA384 {
+            if len(b384) == 0 { let d3 = crypto_hash.sha384(scriptBytes); b384 = base64.encode(&strFromBytes(&d3)) }
+            if b64Eq(&s.value, &b384) { return true }
+        } else if s.kind == SRC_SHA512 {
+            if len(b512) == 0 { let d5 = crypto_hash.sha512(scriptBytes); b512 = base64.encode(&strFromBytes(&d5)) }
+            if b64Eq(&s.value, &b512) { return true }
+        }
+    }
+    return false
+}
+
+pub fn (p: &CspPolicy) allowsInlineScript(scriptBytes: &[byte], nonceAttr: &str): bool {
+    if !p.active { return true }
+    if !singlePolicyAllowsInlineScript(p, scriptBytes, nonceAttr) { return false }
+    for i in 0..len(p.extraPolicies) {
+        if !singlePolicyAllowsInlineScript(&p.extraPolicies[i], scriptBytes, nonceAttr) { return false }
+    }
+    return true
+}
+
+pub fn (p: &CspPolicy) allowsEval(): bool {
+    if !p.active { return true }
+    let dIdx = effectiveDirectiveIdx(p, CSP_SCRIPT_SRC)
+    if dIdx >= 0 && (p.directives[dIdx].allowNone || !p.directives[dIdx].unsafeEval) { return false }
+    for i in 0..len(p.extraPolicies) {
+        let eIdx = effectiveDirectiveIdx(&p.extraPolicies[i], CSP_SCRIPT_SRC)
+        if eIdx >= 0 && (p.extraPolicies[i].directives[eIdx].allowNone || !p.extraPolicies[i].directives[eIdx].unsafeEval) { return false }
+    }
+    return true
+}
+
+pub fn (p: &CspPolicy) allowsFrameAncestor(parentOrigin: &str): bool {
+    return p.allowsUrl(CSP_FRAME_ANCESTORS, parentOrigin)
+}
+
+pub fn (p: &CspPolicy) shouldUpgradeInsecure(): bool { return p.active && p.upgradeInsecureRequests }
+
+// ------------------------------------------------------------ Active Mixed Content Blocking
+
+pub fn checkMixedContent(pageUrl: &str, targetUrl: &str, resType: int): Result[bool, str] {
+    let pu = parseUrlSpan(pageUrl)
+    if !pu.valid || pu.opaque || !eqSpanLit(pageUrl, pu.scS, pu.scE, "https") { return Ok(true) }
+    let tu = parseUrlSpan(targetUrl)
+    if !tu.valid || tu.opaque { return Ok(true) }
+    if !eqSpanLit(targetUrl, tu.scS, tu.scE, "http") && !eqSpanLit(targetUrl, tu.scS, tu.scE, "ws") { return Ok(true) }
+    if isLoopbackSpan(targetUrl, tu.hS, tu.hE) { return Ok(true) }
+    if resType == filter.RES_SCRIPT || resType == filter.RES_STYLESHEET || resType == filter.RES_XHR ||
+        resType == filter.RES_WEBSOCKET || resType == filter.RES_SUBDOCUMENT || resType == filter.RES_FONT {
+        return Err("mixed content blocked: active insecure resource " + targetUrl.clone())
+    }
+    return Ok(true)
+}
+
+// ------------------------------------------------------------ Response Hardening Headers
+
+pub fn checkXFrameOptions(headerVal: &str, targetOrigin: &str, parentOrigin: &str): Result[bool, str] {
+    let s = trimStart(headerVal, 0, len(headerVal))
+    let e = trimEnd(headerVal, s, len(headerVal))
+    if e <= s { return Ok(true) }
+    if eqSpanLit(headerVal, s, e, "deny") { return Err("X-Frame-Options: DENY blocks framing") }
+    if eqSpanLit(headerVal, s, e, "sameorigin") {
+        if isSameOrigin(targetOrigin, parentOrigin) { return Ok(true) }
+        return Err("X-Frame-Options: SAMEORIGIN blocks cross-origin framing")
+    }
+    return Ok(true)
+}
+
+fn isJsMimeType(m: &str, s: int, e: int): bool {
+    return eqSpanLit(m, s, e, "text/javascript") || eqSpanLit(m, s, e, "application/javascript") ||
+        eqSpanLit(m, s, e, "application/ecmascript") || eqSpanLit(m, s, e, "application/x-javascript") ||
+        eqSpanLit(m, s, e, "application/x-ecmascript") || eqSpanLit(m, s, e, "text/ecmascript") ||
+        eqSpanLit(m, s, e, "text/x-javascript") || eqSpanLit(m, s, e, "text/x-ecmascript") ||
+        eqSpanLit(m, s, e, "text/jscript") || eqSpanLit(m, s, e, "text/livescript") ||
+        eqSpanLit(m, s, e, "text/javascript1.0") || eqSpanLit(m, s, e, "text/javascript1.1") ||
+        eqSpanLit(m, s, e, "text/javascript1.2") || eqSpanLit(m, s, e, "text/javascript1.3") ||
+        eqSpanLit(m, s, e, "text/javascript1.4") || eqSpanLit(m, s, e, "text/javascript1.5")
+}
+
+pub fn checkNoSniff(respHeaders: &[]HeaderKV, resType: int): Result[bool, str] {
+    if resType != filter.RES_SCRIPT && resType != filter.RES_STYLESHEET { return Ok(true) }
+    let xIdx = findHeaderIdx(respHeaders, "x-content-type-options")
+    if xIdx < 0 { return Ok(true) }
+    let xv = &respHeaders[xIdx].value
+    let xs = trimStart(xv, 0, len(xv))
+    if !eqSpanLit(xv, xs, trimEnd(xv, xs, len(xv)), "nosniff") { return Ok(true) }
+
+    let ctIdx = findHeaderIdx(respHeaders, "content-type")
+    if ctIdx < 0 { return Err("nosniff blocked: missing Content-Type header") }
+    let cv = &respHeaders[ctIdx].value
+    var semi = len(cv)
+    for i in 0..len(cv) { if cv[i] == byte(59) { semi = i; break } }
+    let ms = trimStart(cv, 0, semi); let me = trimEnd(cv, ms, semi)
+    if resType == filter.RES_SCRIPT && !isJsMimeType(cv, ms, me) {
+        return Err("nosniff blocked: non-JavaScript Content-Type '" + cv[ms..me].clone() + "' for script")
+    }
+    if resType == filter.RES_STYLESHEET && !eqSpanLit(cv, ms, me, "text/css") {
+        return Err("nosniff blocked: non-CSS Content-Type '" + cv[ms..me].clone() + "' for stylesheet")
+    }
+    return Ok(true)
+}
+
+pub fn checkCorp(respHeaders: &[]HeaderKV, pageOrigin: &str, reqUrl: &str): Result[bool, str] {
+    let idx = findHeaderIdx(respHeaders, "cross-origin-resource-policy")
+    if idx < 0 { return Ok(true) }
+    let cv = &respHeaders[idx].value
+    let cs = trimStart(cv, 0, len(cv)); let ce = trimEnd(cv, cs, len(cv))
+    if eqSpanLit(cv, cs, ce, "same-origin") {
+        if isSameOrigin(pageOrigin, reqUrl) { return Ok(true) }
+        return Err("CORP blocked: Cross-Origin-Resource-Policy: same-origin")
+    }
+    if eqSpanLit(cv, cs, ce, "same-site") {
+        if isSameSite(pageOrigin, reqUrl) { return Ok(true) }
+        return Err("CORP blocked: Cross-Origin-Resource-Policy: same-site")
+    }
+    return Ok(true)
+}
+
+// ------------------------------------------------------------ Referrer Policy & Fetch Metadata
+
+fn stripUrlForReferer(raw: &str, sp: &UrlSpan): str {
+    var end = len(raw)
+    for i in sp.scE + 3..end { if raw[i] == byte(35) { end = i; break } }
+    return strings.toLowerAscii(raw[sp.scS..sp.scE]) + "://" + raw[sp.hS..end].clone()
+}
+
+pub fn computeReferer(policy: &str, pageUrl: &str, targetUrl: &str): str {
+    let ps = trimStart(policy, 0, len(policy)); let pe = trimEnd(policy, ps, len(policy))
+    if eqSpanLit(policy, ps, pe, "no-referrer") { return "" }
+    let pu = parseUrlSpan(pageUrl)
+    if !pu.valid || pu.opaque { return "" }
+    let pHttps = eqSpanLit(pageUrl, pu.scS, pu.scE, "https")
+    if !pHttps && !eqSpanLit(pageUrl, pu.scS, pu.scE, "http") { return "" }
+    let tu = parseUrlSpan(targetUrl)
+    let isDowngrade = pHttps && tu.valid && !tu.opaque && eqSpanLit(targetUrl, tu.scS, tu.scE, "http")
+    let sameOrig = isSameOrigin(pageUrl, targetUrl)
+
+    if eqSpanLit(policy, ps, pe, "unsafe-url") { return stripUrlForReferer(pageUrl, &pu) }
+    if eqSpanLit(policy, ps, pe, "no-referrer-when-downgrade") { return if isDowngrade { "" } else { stripUrlForReferer(pageUrl, &pu) } }
+    if eqSpanLit(policy, ps, pe, "same-origin") { return if sameOrig { stripUrlForReferer(pageUrl, &pu) } else { "" } }
+    if eqSpanLit(policy, ps, pe, "origin") { return originOf(pageUrl) + "/" }
+    if eqSpanLit(policy, ps, pe, "strict-origin") { return if isDowngrade { "" } else { originOf(pageUrl) + "/" } }
+    if eqSpanLit(policy, ps, pe, "origin-when-cross-origin") { return if sameOrig { stripUrlForReferer(pageUrl, &pu) } else { originOf(pageUrl) + "/" } }
+    // Modern default: strict-origin-when-cross-origin
+    if sameOrig { return stripUrlForReferer(pageUrl, &pu) }
+    return if isDowngrade { "" } else { originOf(pageUrl) + "/" }
+}
+
+pub fn secFetchSite(pageUrl: &str, targetUrl: &str): str {
+    if len(pageUrl) == 0 { return "none" }
+    if isSameOrigin(pageUrl, targetUrl) { return "same-origin" }
+    return if isSameSite(pageUrl, targetUrl) { "same-site" } else { "cross-site" }
+}
+
+pub fn secFetchDest(resType: int): str {
+    if resType == filter.RES_DOCUMENT { return "document" }
+    if resType == filter.RES_SCRIPT { return "script" }
+    if resType == filter.RES_STYLESHEET { return "style" }
+    if resType == filter.RES_IMAGE { return "image" }
+    if resType == filter.RES_FONT { return "font" }
+    if resType == filter.RES_MEDIA { return "media" }
+    if resType == filter.RES_SUBDOCUMENT { return "iframe" }
+    return "empty"
+}
+
+// ------------------------------------------------------------ Subresource Integrity (SRI)
+
+type SriToken = value record {
+    priority: int
+    digest: str
+}
+
+pub fn verifySri(integrityAttr: &str, body: &[byte]): Result[bool, str] {
+    let trimmed = strings.trim(integrityAttr)
+    if len(trimmed) == 0 { return Ok(true) }
+    let toks = strings.fields(&trimmed)
+    var parsed: []SriToken = []
+    var maxPrio = 0
+    for i in 0..len(toks) {
+        let tok = toks[i]
+        let dash = strings.indexOfByte(tok, byte(45), 0)
+        if dash > 0 && dash + 1 < len(tok) {
+            let alg = strings.toLowerAscii(tok[0..dash])
+            let qIdx = strings.indexOfByte(tok, byte(63), dash + 1)
+            let endIdx = if qIdx > dash { qIdx } else { len(tok) }
+            let b64 = tok[dash + 1..endIdx]
+            if len(b64) > 0 {
+                var prio = 0
+                if alg == "sha256" { prio = 1 } else if alg == "sha384" { prio = 2 } else if alg == "sha512" { prio = 3 }
+                if prio > 0 {
+                    if prio > maxPrio { maxPrio = prio }
+                    append(mut &parsed, SriToken{priority: prio, digest: b64.clone()})
+                }
+            }
+        }
+    }
+    if len(parsed) == 0 { return Ok(true) }
+    let digestBytes = if maxPrio == 3 { crypto_hash.sha512(body) }
+        else if maxPrio == 2 { crypto_hash.sha384(body) }
+        else { crypto_hash.sha256(body) }
+    let actualB64 = base64.encode(&strFromBytes(&digestBytes))
+    for j in 0..len(parsed) {
+        if parsed[j].priority == maxPrio && b64Eq(&parsed[j].digest, &actualB64) { return Ok(true) }
+    }
+    return Err("SRI integrity check failed: digest mismatch")
+}

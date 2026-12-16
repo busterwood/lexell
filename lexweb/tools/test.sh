@@ -20,6 +20,7 @@ TESTS=(
     lexweb/tests/test_net_core.lxl
     lexweb/tests/test_media_codecs.lxl
     lexweb/tests/test_net_broker.lxl
+    lexweb/tests/test_web_security.lxl
     lexweb/tests/test_dom_html5.lxl
     lexweb/tests/test_css_cascade.lxl
     lexweb/tests/test_layout_paint.lxl

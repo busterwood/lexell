@@ -1,0 +1,602 @@
+// test_web_security: Comprehensive HTTP & Web Security Policy test suite + benchmark.
+// Covers CORS (Fetch Standard), CSP Level 2/3 (nonces, SHA-256/384/512, <meta>, merge),
+// SameSite & __Host-/__Secure- cookies + HttpOnly isolation, HSTS + Active Mixed Content,
+// X-Frame-Options, nosniff, CORP, Referrer-Policy, Sec-Fetch-*, SRI, compromised-tab
+// broker origin pinning (serveUnixSocketPinned), and a 10,000-iter -O micro-benchmark.
+
+import "base64"
+import "crypto_hash"
+import "os"
+import "strings"
+import "time"
+import "../ipc/proto"
+import "../ipc/shm"
+import "../js/web_api"
+import "../net/filter"
+import "../net/net_broker"
+import "../net/security"
+import "../net/storage"
+
+var CHECKS: int = 0
+var FAILURES: int = 0
+
+fn fail(msg: &str): never {
+    println("FAIL: " + msg.clone())
+    os.quit(1)
+}
+
+fn check(cond: bool, msg: &str) {
+    CHECKS += 1
+    if !cond {
+        println("FAIL: " + msg.clone())
+        FAILURES += 1
+    }
+}
+
+fn checkEqStr(got: &str, want: &str, msg: &str) {
+    CHECKS += 1
+    if got != want {
+        println("FAIL: " + msg.clone() + " (got='" + got.clone() + "', want='" + want.clone() + "')")
+        FAILURES += 1
+    }
+}
+
+fn checkEqInt(got: int, want: int, msg: &str) {
+    CHECKS += 1
+    if got != want {
+        println("FAIL: " + msg.clone() + " (got=" + intToStr(got) + ", want=" + intToStr(want) + ")")
+        FAILURES += 1
+    }
+}
+
+fn appendAll(dst: mut &[]byte, src: &[byte]) {
+    for i in 0..len(src) { append(dst, src[i]) }
+}
+
+fn buildWarcResp(uri: &str, statusLine: &str, extraHeaders: &str, bodyStr: &str): []byte {
+    let body = strToBytes(bodyStr)
+    let httpHead = statusLine.clone() + "\r\n" + extraHeaders.clone() +
+        "Content-Length: " + intToStr(len(body)) + "\r\n\r\n"
+    let headBytes = strToBytes(&httpHead)
+    let payloadLen = len(headBytes) + len(body)
+    let warcHead = "WARC/1.1\r\nWARC-Type: response\r\nWARC-Target-URI: " + uri.clone() +
+        "\r\nContent-Type: application/http; msgtype=response\r\nContent-Length: " +
+        intToStr(payloadLen) + "\r\n\r\n"
+    let wBytes = strToBytes(&warcHead)
+    var out: []byte = []
+    appendAll(mut &out, &wBytes)
+    appendAll(mut &out, &headBytes)
+    appendAll(mut &out, &body)
+    append(mut &out, byte(13)); append(mut &out, byte(10))
+    append(mut &out, byte(13)); append(mut &out, byte(10))
+    return out
+}
+
+// ------------------------------------------------------------ 1. CORS Policy & JS fetch()
+
+fn testCorsPolicyAndJsFetch() {
+    println("[1/7] Testing CORS Policy Engine & JS fetch() enforcement...")
+
+    // Origin & Site helpers
+    check(security.isSameOrigin("https://App.Example.Test/a", "https://app.example.test:443/b"), "same-origin default port + case")
+    check(!security.isSameOrigin("https://app.example.test", "http://app.example.test"), "scheme mismatch is cross-origin")
+    check(!security.isSameOrigin("https://app.example.test:8443", "https://app.example.test"), "port mismatch is cross-origin")
+    check(!security.isSameOrigin("null", "null"), "opaque null origin never same-origin")
+    check(security.isSameSite("https://a.example.co.uk/1", "https://b.example.co.uk/2"), "same-site co.uk subdomains")
+    check(!security.isSameSite("https://a.example.co.uk/1", "https://a.other.co.uk/2"), "different eTLD+1 co.uk is cross-site")
+    check(!security.isSameSite("https://a.example.com", "http://a.example.com"), "schemeful same-site rejects http vs https")
+
+    // Simple methods & headers + preflight detection
+    check(security.isCorsSimpleMethod("GET") && security.isCorsSimpleMethod("head") && security.isCorsSimpleMethod("POST"), "GET/HEAD/POST simple")
+    check(!security.isCorsSimpleMethod("PUT") && !security.isCorsSimpleMethod("DELETE") && !security.isCorsSimpleMethod("PATCH"), "PUT/DELETE/PATCH non-simple")
+    check(security.isCorsSimpleHeader("Accept", "application/json, */*;q=0.8"), "Accept simple")
+    check(security.isCorsSimpleHeader("Accept-Language", "en-US, en;q=0.9"), "Accept-Language simple")
+    check(security.isCorsSimpleHeader("Content-Type", "text/plain; charset=utf-8"), "text/plain simple")
+    check(security.isCorsSimpleHeader("Content-Type", "application/x-www-form-urlencoded"), "form-urlencoded simple")
+    check(security.isCorsSimpleHeader("Content-Type", "multipart/form-data; boundary=xyz"), "multipart simple")
+    check(!security.isCorsSimpleHeader("Content-Type", "application/json"), "application/json requires preflight")
+    check(!security.isCorsSimpleHeader("Authorization", "Bearer tok"), "Authorization requires preflight")
+    check(!security.isCorsSimpleHeader("X-Custom", "1"), "X-Custom requires preflight")
+
+    let simpleHdrs = [security.HeaderKV{name: "Accept", value: "*/*"}, security.HeaderKV{name: "Content-Type", value: "text/plain"}]
+    let customHdrs = [security.HeaderKV{name: "Content-Type", value: "application/json"}, security.HeaderKV{name: "X-Auth", value: "1"}]
+    check(!security.needsCorsPreflight("POST", &simpleHdrs), "simple POST needs no preflight")
+    check(security.needsCorsPreflight("PUT", &simpleHdrs), "PUT needs preflight")
+    check(security.needsCorsPreflight("POST", &customHdrs), "JSON+custom header needs preflight")
+
+    // checkCorsResponse
+    let emptyHdrs: []security.HeaderKV = []
+    check(security.checkCorsResponse("https://app.test", "https://app.test/api", true, &emptyHdrs).isOk(), "same-origin allowed without ACAO")
+    check(security.checkCorsResponse("https://app.test", "https://api.other.test/x", false, &emptyHdrs).isErr(), "cross-origin without ACAO blocked")
+
+    let wildHdrs = [security.HeaderKV{name: "Access-Control-Allow-Origin", value: "*"}]
+    check(security.checkCorsResponse("https://app.test", "https://api.other.test/x", false, &wildHdrs).isOk(), "ACAO:* allowed without credentials")
+    check(security.checkCorsResponse("https://app.test", "https://api.other.test/x", true, &wildHdrs).isErr(), "ACAO:* REJECTED with credentials")
+
+    let exactNoCred = [security.HeaderKV{name: "Access-Control-Allow-Origin", value: "https://app.test"}]
+    check(security.checkCorsResponse("https://app.test", "https://api.other.test/x", false, &exactNoCred).isOk(), "exact ACAO allowed without creds")
+    check(security.checkCorsResponse("https://app.test", "https://api.other.test/x", true, &exactNoCred).isErr(), "exact ACAO without ACAC:true rejected with creds")
+
+    let exactWithCred = [
+        security.HeaderKV{name: "Access-Control-Allow-Origin", value: "https://app.test"},
+        security.HeaderKV{name: "Access-Control-Allow-Credentials", value: "true"},
+    ]
+    check(security.checkCorsResponse("https://app.test", "https://api.other.test/x", true, &exactWithCred).isOk(), "exact ACAO + ACAC:true allowed")
+
+    // checkCorsPreflightResponse
+    let pfOk = [
+        security.HeaderKV{name: "Access-Control-Allow-Origin", value: "https://app.test"},
+        security.HeaderKV{name: "Access-Control-Allow-Credentials", value: "true"},
+        security.HeaderKV{name: "Access-Control-Allow-Methods", value: "GET, POST, PUT"},
+        security.HeaderKV{name: "Access-Control-Allow-Headers", value: "Content-Type, X-Auth"},
+    ]
+    check(security.checkCorsPreflightResponse("https://app.test", "PUT", &customHdrs, true, &pfOk).isOk(), "valid CORS preflight passes")
+    check(security.checkCorsPreflightResponse("https://app.test", "DELETE", &customHdrs, true, &pfOk).isErr(), "disallowed method fails preflight")
+    let badReqHdrs = [security.HeaderKV{name: "X-Forbidden", value: "1"}]
+    check(security.checkCorsPreflightResponse("https://app.test", "POST", &badReqHdrs, true, &pfOk).isErr(), "disallowed header fails preflight")
+    let authHdr = [security.HeaderKV{name: "Authorization", value: "Bearer abc"}]
+    let pfWildHdr = [
+        security.HeaderKV{name: "Access-Control-Allow-Origin", value: "*"},
+        security.HeaderKV{name: "Access-Control-Allow-Headers", value: "*"},
+    ]
+    check(security.checkCorsPreflightResponse("https://app.test", "GET", &authHdr, false, &pfWildHdr).isErr(), "wildcard ACAH must NOT cover Authorization")
+
+    // End-to-end JS fetch() CORS enforcement inside WebRuntime
+    var warc: []byte = []
+    appendAll(mut &warc, &buildWarcResp("https://app.example.test/api/me", "HTTP/1.1 200 OK", "Content-Type: application/json\r\n", "{\"ok\":1}"))
+    appendAll(mut &warc, &buildWarcResp("https://api.other.test/private", "HTTP/1.1 200 OK", "Content-Type: application/json\r\n", "{\"secret\":42}"))
+    appendAll(mut &warc, &buildWarcResp("https://api.other.test/public", "HTTP/1.1 200 OK", "Content-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n", "{\"pub\":true}"))
+    appendAll(mut &warc, &buildWarcResp("https://api.other.test/authed", "HTTP/1.1 200 OK", "Content-Type: application/json\r\nAccess-Control-Allow-Origin: https://app.example.test\r\nAccess-Control-Allow-Credentials: true\r\n", "{\"user\":\"alice\"}"))
+
+    var rt = web_api.newWebRuntime("https://app.example.test/index.html").unwrap()
+    check(rt.brokerMut().loadWarcBytes(warc).isOk(), "load CORS WARC")
+    let js =
+        "var results = {};\n" +
+        "fetch('/api/me').then(r => r.json()).then(d => { results.same = d.ok; });\n" +
+        "fetch('https://api.other.test/private').then(() => { results.priv = 'BAD'; }).catch(e => { results.priv = String(e); });\n" +
+        "fetch('https://api.other.test/public').then(r => r.json()).then(d => { results.pub = d.pub; });\n" +
+        "fetch('https://api.other.test/public', { credentials: 'include' }).then(() => { results.wildCred = 'BAD'; }).catch(e => { results.wildCred = String(e); });\n" +
+        "fetch('https://api.other.test/authed', { credentials: 'include' }).then(r => r.json()).then(d => { results.authed = d.user; });\n"
+    check(rt.evalStr(js).isOk(), "eval CORS fetch JS")
+    let _dm = rt.drainMicrotasks()
+
+    let rSame = rt.vm.valToStr(rt.evalStr("String(results.same)").unwrap())
+    let rPriv = rt.vm.valToStr(rt.evalStr("String(results.priv)").unwrap())
+    let rPub = rt.vm.valToStr(rt.evalStr("String(results.pub)").unwrap())
+    let rWildCred = rt.vm.valToStr(rt.evalStr("String(results.wildCred)").unwrap())
+    let rAuthed = rt.vm.valToStr(rt.evalStr("String(results.authed)").unwrap())
+
+    checkEqStr(&rSame, "1", "JS same-origin fetch succeeds")
+    check(strings.contains(&rPriv, "CORS blocked"), "JS cross-origin without ACAO rejects with CORS blocked: got " + rPriv)
+    checkEqStr(&rPub, "true", "JS cross-origin ACAO:* without credentials succeeds")
+    check(strings.contains(&rWildCred, "CORS blocked"), "JS cross-origin ACAO:* with credentials:include rejects: got " + rWildCred)
+    checkEqStr(&rAuthed, "alice", "JS cross-origin exact ACAO + ACAC:true succeeds")
+}
+
+// ------------------------------------------------------------ 2. Content Security Policy (CSP Level 2/3)
+
+fn testCspPolicy() {
+    println("[2/7] Testing CSP Level 2/3 (nonces, SHA-256/384/512, frame-ancestors, <meta>, merge)...")
+
+    let orig = "https://app.example.test"
+    let p1 = security.parseCsp("default-src 'self'; img-src 'self' data: https:; frame-ancestors 'self' https://portal.example.test", orig)
+    check(p1.allowsUrl(security.CSP_SCRIPT_SRC, "https://app.example.test/main.js"), "default-src 'self' allows same-origin script")
+    check(!p1.allowsUrl(security.CSP_SCRIPT_SRC, "https://evil.test/xss.js"), "default-src 'self' blocks cross-origin script")
+    check(p1.allowsUrl(security.CSP_IMG_SRC, "data:image/png;base64,AAAA"), "img-src data: allowed")
+    check(p1.allowsUrl(security.CSP_IMG_SRC, "https://cdn.other.test/a.png"), "img-src https: allowed")
+    check(!p1.allowsUrl(security.CSP_IMG_SRC, "http://insecure.test/a.png"), "img-src https: blocks http:")
+    check(p1.allowsFrameAncestor("https://app.example.test"), "frame-ancestors 'self' allowed")
+    check(p1.allowsFrameAncestor("https://portal.example.test"), "frame-ancestors explicit host allowed")
+    check(!p1.allowsFrameAncestor("https://clickjacker.evil"), "frame-ancestors blocks clickjacker")
+
+    // frame-ancestors does NOT fall back to default-src
+    let pNoFa = security.parseCsp("default-src 'none'", orig)
+    check(pNoFa.allowsFrameAncestor("https://anywhere.test"), "frame-ancestors must not fall back to default-src")
+
+    // Nonce + SHA-256/384/512 inline script hashes + wildcard host
+    let inlineGood = strToBytes("window.__cspOk = 42;")
+    let inlineBad = strToBytes("window.__cspOk = 99;")
+    let d256 = crypto_hash.sha256(&inlineGood)
+    let h256 = base64.encode(&strFromBytes(&d256))
+    let d384 = crypto_hash.sha384(&inlineGood)
+    let h384 = base64.encode(&strFromBytes(&d384))
+    let d512 = crypto_hash.sha512(&inlineGood)
+    let h512 = base64.encode(&strFromBytes(&d512))
+
+    let cspHdr = "default-src 'self'; script-src 'unsafe-inline' 'nonce-abc123' 'sha256-" + h256 +
+        "' https://cdn.example.com *.trusted.org; connect-src 'self' https://api.example.com; upgrade-insecure-requests"
+    let p2 = security.parseCsp(&cspHdr, orig)
+    check(p2.shouldUpgradeInsecure(), "upgrade-insecure-requests parsed")
+    check(p2.allowsInlineScript(&inlineGood, "abc123"), "matching nonce allowed")
+    check(p2.allowsInlineScript(&inlineGood, ""), "matching sha256 inline hash allowed")
+    check(!p2.allowsInlineScript(&inlineBad, ""), "tampered inline script blocked (unsafe-inline ignored when nonce/hash present!)")
+    check(!p2.allowsInlineScript(&inlineBad, "wrong-nonce"), "wrong nonce blocked")
+    check(p2.allowsUrl(security.CSP_SCRIPT_SRC, "https://cdn.example.com/lib.js"), "explicit host source allowed")
+    check(p2.allowsUrl(security.CSP_SCRIPT_SRC, "https://sub.trusted.org/a.js"), "wildcard *.trusted.org allows subdomain")
+    check(!p2.allowsUrl(security.CSP_SCRIPT_SRC, "https://trusted.org/a.js"), "wildcard *.trusted.org blocks bare apex")
+    check(p2.allowsUrl(security.CSP_CONNECT_SRC, "https://api.example.com/v1"), "connect-src allows api.example.com")
+    check(!p2.allowsUrl(security.CSP_CONNECT_SRC, "https://exfil.evil/steal"), "connect-src blocks exfil.evil")
+
+    // SHA-384 and SHA-512 inline hashes
+    let p384 = security.parseCsp(&("script-src 'sha384-" + h384 + "'"), orig)
+    check(p384.allowsInlineScript(&inlineGood, ""), "sha384 inline script allowed")
+    check(!p384.allowsInlineScript(&inlineBad, ""), "sha384 tampered script blocked")
+    let p512 = security.parseCsp(&("script-src 'sha512-" + h512 + "'"), orig)
+    check(p512.allowsInlineScript(&inlineGood, ""), "sha512 inline script allowed")
+    check(!p512.allowsInlineScript(&inlineBad, ""), "sha512 tampered script blocked")
+
+    // mergeCsp intersection (both policies must allow)
+    let mA = security.parseCsp("script-src 'self' https://a.test https://both.test", orig)
+    let mB = security.parseCsp("script-src 'self' https://b.test https://both.test; upgrade-insecure-requests", orig)
+    let merged = security.mergeCsp(&mA, &mB)
+    check(merged.allowsUrl(security.CSP_SCRIPT_SRC, "https://both.test/ok.js"), "mergeCsp allows intersection")
+    check(!merged.allowsUrl(security.CSP_SCRIPT_SRC, "https://a.test/only-a.js"), "mergeCsp blocks source missing from policy B")
+    check(!merged.allowsUrl(security.CSP_SCRIPT_SRC, "https://b.test/only-b.js"), "mergeCsp blocks source missing from policy A")
+    check(merged.shouldUpgradeInsecure(), "mergeCsp preserves upgrade-insecure-requests")
+
+    // <meta http-equiv="Content-Security-Policy"> auto-parsing + evalScriptWithSecurity + connect-src in WebRuntime
+    var rt = web_api.newWebRuntime("https://app.example.test/page.html").unwrap()
+    let html = "<!doctype html><html><head>" +
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'nonce-xyz789' 'sha256-" + h256 + "'; connect-src 'self'\">" +
+        "</head><body></body></html>"
+    let _pr = rt.loadHtmlStr(&html, "https://app.example.test/page.html")
+    check(rt.csp().active, "<meta> CSP activated on WebRuntime")
+    check(rt.evalScriptWithSecurity(&inlineGood, u16(0), false, true, "", "xyz789", "").isOk(), "evalScriptWithSecurity allows valid nonce")
+    check(rt.evalScriptWithSecurity(&inlineGood, u16(0), false, true, "", "", "").isOk(), "evalScriptWithSecurity allows valid sha256 hash")
+    check(rt.evalScriptWithSecurity(&inlineBad, u16(0), false, true, "", "bad", "").isErr(), "evalScriptWithSecurity blocks bad nonce+hash")
+
+    // JS fetch() blocked by connect-src 'self'
+    check(rt.evalStr("var cspErr = ''; fetch('https://evil.test/leak').catch(e => { cspErr = String(e); });").isOk(), "eval CSP fetch")
+    let _dm = rt.drainMicrotasks()
+    let cspErr = rt.vm.valToStr(rt.evalStr("cspErr").unwrap())
+    check(strings.contains(&cspErr, "CSP blocked connect-src"), "JS fetch blocked by CSP connect-src: got " + cspErr)
+}
+
+// ------------------------------------------------------------ 3. SameSite, Prefixes & HttpOnly
+
+fn testSameSitePrefixesAndHttpOnly() {
+    println("[3/7] Testing SameSite=Strict/Lax/None, __Host-/__Secure- prefixes & HttpOnly JS isolation...")
+
+    var st = storage.openStore(":memory:").unwrap()
+    let now = 1700000000
+
+    // SameSite=None without Secure MUST be rejected
+    check(st.setCookie("app.test", "https://app.test", "bad=1; SameSite=None; Path=/", now).isErr(), "SameSite=None without Secure rejected")
+    check(st.setCookie("app.test", "https://app.test", "okNone=1; SameSite=None; Secure; Path=/", now).isOk(), "SameSite=None with Secure accepted")
+
+    // __Secure- prefix rules
+    check(st.setCookie("app.test", "http://app.test", "__Secure-tok=1; Secure; Path=/", now).isErr(), "__Secure- over HTTP rejected")
+    check(st.setCookie("app.test", "https://app.test", "__Secure-tok=1; Path=/", now).isErr(), "__Secure- without Secure rejected")
+    check(st.setCookie("app.test", "https://app.test", "__Secure-tok=1; Secure; Path=/", now).isOk(), "__Secure- over HTTPS with Secure accepted")
+
+    // __Host- prefix rules
+    check(st.setCookie("app.test", "https://app.test", "__Host-id=1; Secure; Path=/; Domain=app.test", now).isErr(), "__Host- with Domain rejected")
+    check(st.setCookie("app.test", "https://app.test", "__Host-id=1; Secure; Path=/sub", now).isErr(), "__Host- with Path=/sub rejected")
+    check(st.setCookie("app.test", "http://app.test", "__Host-id=1; Secure; Path=/", now).isErr(), "__Host- over HTTP rejected")
+    check(st.setCookie("app.test", "https://app.test", "__Host-id=1; Secure; Path=/", now).isOk(), "__Host- valid accepted")
+
+    // SameSite send filtering (Strict, Lax, None)
+    var st2 = storage.openStore(":memory:").unwrap()
+    check(st2.setCookie("bank.test", "https://bank.test", "s_strict=1; SameSite=Strict; Path=/", now).isOk(), "set Strict")
+    check(st2.setCookie("bank.test", "https://bank.test", "s_lax=2; SameSite=Lax; Path=/", now).isOk(), "set Lax")
+    check(st2.setCookie("bank.test", "https://bank.test", "s_none=3; SameSite=None; Secure; Path=/", now).isOk(), "set None")
+
+    let sameSiteAll = st2.cookieHeaderForContext("bank.test", "https://bank.test", "/", true, true, true, false, false, now)
+    check(strings.contains(&sameSiteAll, "s_strict=1") && strings.contains(&sameSiteAll, "s_lax=2") && strings.contains(&sameSiteAll, "s_none=3"),
+        "same-site context sends Strict+Lax+None: got " + sameSiteAll)
+
+    let crossTopGet = st2.cookieHeaderForContext("bank.test", "https://bank.test", "/", true, true, false, true, true, now)
+    check(!strings.contains(&crossTopGet, "s_strict=1"), "cross-site top-level GET strips Strict")
+    check(strings.contains(&crossTopGet, "s_lax=2") && strings.contains(&crossTopGet, "s_none=3"), "cross-site top-level GET sends Lax+None")
+
+    let crossTopPost = st2.cookieHeaderForContext("bank.test", "https://bank.test", "/", true, true, false, true, false, now)
+    check(!strings.contains(&crossTopPost, "s_strict=1") && !strings.contains(&crossTopPost, "s_lax=2"), "cross-site POST strips Strict+Lax")
+    check(strings.contains(&crossTopPost, "s_none=3"), "cross-site POST sends SameSite=None;Secure")
+
+    let crossSubGet = st2.cookieHeaderForContext("bank.test", "https://bank.test", "/", true, true, false, false, true, now)
+    check(!strings.contains(&crossSubGet, "s_strict=1") && !strings.contains(&crossSubGet, "s_lax=2"), "cross-site subresource strips Strict+Lax")
+    check(strings.contains(&crossSubGet, "s_none=3"), "cross-site subresource sends None;Secure")
+
+    // HttpOnly hidden from JS document.cookie
+    var rt = web_api.newWebRuntime("https://bank.test/dashboard").unwrap()
+    check(rt.brokerMut().store.setCookie("bank.test", "https://bank.test", "session=topsecret; HttpOnly; Secure; Path=/", now).isOk(), "set HttpOnly cookie")
+    check(rt.brokerMut().store.setCookie("bank.test", "https://bank.test", "theme=dark; Path=/", now).isOk(), "set non-HttpOnly cookie")
+    let jsCk = rt.vm.valToStr(rt.evalStr("document.cookie").unwrap())
+    check(!strings.contains(&jsCk, "topsecret"), "document.cookie MUST NOT expose HttpOnly cookie")
+    check(strings.contains(&jsCk, "theme=dark"), "document.cookie exposes non-HttpOnly cookie: got " + jsCk)
+    let _setAttempt = rt.evalStr("document.cookie = 'forged=1; HttpOnly; Path=/';")
+    let jsCk2 = rt.vm.valToStr(rt.evalStr("document.cookie").unwrap())
+    check(!strings.contains(&jsCk2, "forged"), "JS document.cookie cannot set HttpOnly cookie")
+}
+
+// ------------------------------------------------------------ 4. HSTS & Mixed Content
+
+fn testHstsAndMixedContent() {
+    println("[4/7] Testing HSTS (includeSubDomains, max-age=0) & Active Mixed Content blocking...")
+
+    var st = storage.openStore(":memory:").unwrap()
+    let now = 1700000000
+
+    // Ignored over HTTP
+    let rHttp = st.hstsRecord("example.com", "max-age=31536000; includeSubDomains", false, now).unwrap()
+    check(!rHttp && !st.hstsShouldUpgrade("example.com", now), "HSTS ignored over plain HTTP")
+
+    // Recorded over HTTPS with includeSubDomains
+    check(st.hstsRecord("example.com", "max-age=31536000; includeSubDomains", true, now).unwrap(), "HSTS recorded over HTTPS")
+    check(st.hstsShouldUpgrade("example.com", now + 100), "HSTS upgrades apex")
+    check(st.hstsShouldUpgrade("sub.example.com", now + 100), "HSTS upgrades subdomain when includeSubDomains set")
+    check(st.hstsShouldUpgrade("a.b.example.com", now + 100), "HSTS upgrades nested subdomain")
+    check(!st.hstsShouldUpgrade("other.com", now + 100), "HSTS does not upgrade unrelated host")
+    check(!st.hstsShouldUpgrade("sub.example.com", now + 31536001), "HSTS expires after max-age")
+
+    // max-age=0 deletes entry
+    check(st.hstsRecord("example.com", "max-age=0", true, now + 200).unwrap(), "HSTS max-age=0 deletes")
+    check(!st.hstsShouldUpgrade("example.com", now + 201), "HSTS no longer upgrades after max-age=0")
+
+    // End-to-end NetBroker HSTS upgrade from HTTPS response -> http://sub.hsts.test upgraded to https://
+    var warc: []byte = []
+    appendAll(mut &warc, &buildWarcResp("https://hsts.test/", "HTTP/1.1 200 OK",
+        "Content-Type: text/html\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\n", "<h1>HSTS</h1>"))
+    appendAll(mut &warc, &buildWarcResp("https://sub.hsts.test/app.js", "HTTP/1.1 200 OK",
+        "Content-Type: application/javascript\r\n", "console.log('upgraded-https');"))
+    var broker = net_broker.newOfflineBroker(":memory:").unwrap()
+    check(broker.loadWarcBytes(warc).isOk(), "load HSTS WARC")
+    check(broker.fetch("https://hsts.test/", "https://hsts.test", filter.RES_DOCUMENT, "GET").isOk(), "fetch apex HTTPS sets HSTS")
+    let subRes = broker.fetch("http://sub.hsts.test/app.js", "https://hsts.test", filter.RES_SCRIPT, "GET")
+    check(subRes.isOk(), "http://sub.hsts.test/app.js auto-upgraded to https:// via HSTS!")
+    let subBody = subRes.unwrap().roBody.strSlice(0, 30)
+    check(strings.contains(&subBody, "upgraded-https"), "HSTS upgraded payload delivered")
+
+    // Mixed Content Blocking
+    check(security.checkMixedContent("https://secure.test/", "http://cdn.insecure.test/a.js", filter.RES_SCRIPT).isErr(), "HTTPS blocks HTTP script")
+    check(security.checkMixedContent("https://secure.test/", "http://cdn.insecure.test/a.css", filter.RES_STYLESHEET).isErr(), "HTTPS blocks HTTP stylesheet")
+    check(security.checkMixedContent("https://secure.test/", "http://api.insecure.test/data", filter.RES_XHR).isErr(), "HTTPS blocks HTTP XHR")
+    check(security.checkMixedContent("https://secure.test/", "ws://chat.insecure.test/ws", filter.RES_WEBSOCKET).isErr(), "HTTPS blocks WS websocket")
+    check(security.checkMixedContent("https://secure.test/", "http://frame.insecure.test/", filter.RES_SUBDOCUMENT).isErr(), "HTTPS blocks HTTP iframe")
+    check(security.checkMixedContent("https://secure.test/", "http://fonts.insecure.test/a.woff2", filter.RES_FONT).isErr(), "HTTPS blocks HTTP font")
+    check(security.checkMixedContent("https://secure.test/", "http://localhost:8080/dev.js", filter.RES_SCRIPT).isOk(), "HTTPS allows loopback localhost")
+    check(security.checkMixedContent("https://secure.test/", "http://127.0.0.1:3000/api", filter.RES_XHR).isOk(), "HTTPS allows loopback 127.0.0.1")
+    check(security.checkMixedContent("https://secure.test/", "http://img.insecure.test/pic.png", filter.RES_IMAGE).isOk(), "passive mixed image allowed")
+    check(security.checkMixedContent("http://plain.test/", "http://cdn.plain.test/a.js", filter.RES_SCRIPT).isOk(), "HTTP page allows HTTP script")
+}
+
+// ------------------------------------------------------------ 5. Hardening Headers, Referer, Fetch Metadata & SRI
+
+fn testHardeningRefererAndSri() {
+    println("[5/7] Testing X-Frame-Options, nosniff, CORP, Referrer-Policy, Sec-Fetch-* & SRI...")
+
+    // X-Frame-Options
+    check(security.checkXFrameOptions("DENY", "https://a.test", "https://a.test").isErr(), "XFO: DENY blocks even same-origin")
+    check(security.checkXFrameOptions("SAMEORIGIN", "https://a.test", "https://a.test/embed").isOk(), "XFO: SAMEORIGIN allows same-origin")
+    check(security.checkXFrameOptions("SAMEORIGIN", "https://a.test", "https://evil.test").isErr(), "XFO: SAMEORIGIN blocks cross-origin")
+
+    // X-Content-Type-Options: nosniff
+    let badScriptHdrs = [
+        security.HeaderKV{name: "X-Content-Type-Options", value: "nosniff"},
+        security.HeaderKV{name: "Content-Type", value: "text/plain; charset=utf-8"},
+    ]
+    let goodScriptHdrs = [
+        security.HeaderKV{name: "X-Content-Type-Options", value: "nosniff"},
+        security.HeaderKV{name: "Content-Type", value: "application/javascript; charset=utf-8"},
+    ]
+    let goodCssHdrs = [
+        security.HeaderKV{name: "X-Content-Type-Options", value: "nosniff"},
+        security.HeaderKV{name: "Content-Type", value: "text/css"},
+    ]
+    check(security.checkNoSniff(&badScriptHdrs, filter.RES_SCRIPT).isErr(), "nosniff blocks text/plain as script")
+    check(security.checkNoSniff(&goodScriptHdrs, filter.RES_SCRIPT).isOk(), "nosniff allows application/javascript as script")
+    check(security.checkNoSniff(&badScriptHdrs, filter.RES_STYLESHEET).isErr(), "nosniff blocks text/plain as stylesheet")
+    check(security.checkNoSniff(&goodCssHdrs, filter.RES_STYLESHEET).isOk(), "nosniff allows text/css as stylesheet")
+
+    // CORP
+    let corpSameOrig = [security.HeaderKV{name: "Cross-Origin-Resource-Policy", value: "same-origin"}]
+    let corpSameSite = [security.HeaderKV{name: "Cross-Origin-Resource-Policy", value: "same-site"}]
+    let corpCross = [security.HeaderKV{name: "Cross-Origin-Resource-Policy", value: "cross-origin"}]
+    check(security.checkCorp(&corpSameOrig, "https://a.example.test", "https://a.example.test/res").isOk(), "CORP same-origin allows same-origin")
+    check(security.checkCorp(&corpSameOrig, "https://a.example.test", "https://b.example.test/res").isErr(), "CORP same-origin blocks cross-origin subdomain")
+    check(security.checkCorp(&corpSameSite, "https://a.example.test", "https://b.example.test/res").isOk(), "CORP same-site allows subdomain")
+    check(security.checkCorp(&corpSameSite, "https://a.example.test", "https://other.test/res").isErr(), "CORP same-site blocks cross-site")
+    check(security.checkCorp(&corpCross, "https://a.example.test", "https://other.test/res").isOk(), "CORP cross-origin allows all")
+
+    // Referrer-Policy
+    let pUrl = "https://app.example.test/secret/path?tok=123#frag"
+    let sameTarget = "https://app.example.test/next"
+    let crossHttps = "https://partner.other.test/landing"
+    let crossHttp = "http://downgrade.other.test/plain"
+    checkEqStr(&security.computeReferer("no-referrer", pUrl, sameTarget), "", "no-referrer")
+    checkEqStr(&security.computeReferer("origin", pUrl, sameTarget), "https://app.example.test/", "origin")
+    checkEqStr(&security.computeReferer("same-origin", pUrl, sameTarget), "https://app.example.test/secret/path?tok=123", "same-origin strips fragment")
+    checkEqStr(&security.computeReferer("same-origin", pUrl, crossHttps), "", "same-origin omits cross-origin")
+    checkEqStr(&security.computeReferer("strict-origin-when-cross-origin", pUrl, sameTarget), "https://app.example.test/secret/path?tok=123", "default full same-origin")
+    checkEqStr(&security.computeReferer("strict-origin-when-cross-origin", pUrl, crossHttps), "https://app.example.test/", "default origin-only cross-origin HTTPS")
+    checkEqStr(&security.computeReferer("strict-origin-when-cross-origin", pUrl, crossHttp), "", "default omits on HTTPS->HTTP downgrade")
+    checkEqStr(&security.computeReferer("strict-origin", pUrl, crossHttp), "", "strict-origin omits downgrade")
+    checkEqStr(&security.computeReferer("no-referrer-when-downgrade", pUrl, crossHttp), "", "no-referrer-when-downgrade omits downgrade")
+    checkEqStr(&security.computeReferer("unsafe-url", pUrl, crossHttp), "https://app.example.test/secret/path?tok=123", "unsafe-url sends full even on downgrade")
+
+    // Fetch Metadata (Sec-Fetch-*)
+    checkEqStr(&security.secFetchSite("", crossHttps), "none", "secFetchSite none")
+    checkEqStr(&security.secFetchSite(pUrl, sameTarget), "same-origin", "secFetchSite same-origin")
+    checkEqStr(&security.secFetchSite(pUrl, "https://sub.example.test/x"), "same-site", "secFetchSite same-site")
+    checkEqStr(&security.secFetchSite(pUrl, crossHttps), "cross-site", "secFetchSite cross-site")
+    checkEqStr(&security.secFetchDest(filter.RES_DOCUMENT), "document", "secFetchDest document")
+    checkEqStr(&security.secFetchDest(filter.RES_SCRIPT), "script", "secFetchDest script")
+    checkEqStr(&security.secFetchDest(filter.RES_STYLESHEET), "style", "secFetchDest style")
+    checkEqStr(&security.secFetchDest(filter.RES_IMAGE), "image", "secFetchDest image")
+    checkEqStr(&security.secFetchDest(filter.RES_FONT), "font", "secFetchDest font")
+    checkEqStr(&security.secFetchDest(filter.RES_MEDIA), "media", "secFetchDest media")
+    checkEqStr(&security.secFetchDest(filter.RES_SUBDOCUMENT), "iframe", "secFetchDest iframe")
+    checkEqStr(&security.secFetchDest(filter.RES_XHR), "empty", "secFetchDest empty")
+
+    // Subresource Integrity (SRI): sha256, sha384, sha512 + tamper rejection + strongest alg precedence
+    let payload = strToBytes("export function add(a,b){return a+b;}")
+    let tampered = strToBytes("export function add(a,b){return a-b;}")
+    let s256 = base64.encode(&strFromBytes(&crypto_hash.sha256(&payload)))
+    let s384 = base64.encode(&strFromBytes(&crypto_hash.sha384(&payload)))
+    let s512 = base64.encode(&strFromBytes(&crypto_hash.sha512(&payload)))
+
+    check(security.verifySri(&("sha256-" + s256), &payload).isOk(), "SRI sha256 passes")
+    check(security.verifySri(&("sha256-" + s256), &tampered).isErr(), "SRI sha256 rejects tampered body")
+    check(security.verifySri(&("sha384-" + s384), &payload).isOk(), "SRI sha384 passes")
+    check(security.verifySri(&("sha384-" + s384), &tampered).isErr(), "SRI sha384 rejects tampered body")
+    check(security.verifySri(&("sha512-" + s512), &payload).isOk(), "SRI sha512 passes")
+    check(security.verifySri(&("sha512-" + s512), &tampered).isErr(), "SRI sha512 rejects tampered body")
+    // Strongest algorithm (sha512) MUST pass even if weaker sha256 matches
+    check(security.verifySri(&("sha256-" + s256 + " sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="), &payload).isErr(),
+        "SRI strongest algorithm (sha512) failure rejects despite valid sha256")
+    check(security.verifySri(&("sha256-BAD sha512-" + s512), &payload).isOk(),
+        "SRI strongest algorithm (sha512) match passes")
+}
+
+// ------------------------------------------------------------ 6. Compromised Tab Defense (serveUnixSocketPinned)
+
+fn testCompromisedTabPinnedBroker() {
+    println("[6/7] Testing Broker-Side Pinned Tab Origin Enforcement (serveUnixSocketPinned)...")
+
+    var warc: []byte = []
+    appendAll(mut &warc, &buildWarcResp("https://evil.test/index.html", "HTTP/1.1 200 OK", "Content-Type: text/html\r\n", "<h1>Evil Tab</h1>"))
+    appendAll(mut &warc, &buildWarcResp("https://bank.test/api/balance", "HTTP/1.1 200 OK", "Content-Type: application/json\r\n", "{\"balance\":999999}"))
+    appendAll(mut &warc, &buildWarcResp("https://bank.test/private.js", "HTTP/1.1 200 OK",
+        "Content-Type: application/javascript\r\nCross-Origin-Resource-Policy: same-origin\r\n", "const secretKey = 12345;"))
+
+    var broker = net_broker.newOfflineBroker(":memory:").unwrap()
+    check(broker.loadWarcBytes(warc).isOk(), "load pinned broker WARC")
+    check(broker.lsSet("https://bank.test", "secret_token", "BANK-9999").isOk(), "seed bank.test localStorage")
+
+    let sp = shm.socketPair().unwrap()
+
+    // Attack 1: Compromised evil.test tab tries to READ https://bank.test localStorage
+    let _w1 = proto.writeFrame(sp.a, &proto.Frame{
+        msgType: proto.MSG_STORAGE_REQ, reqId: u32(1),
+        payload: net_broker.encodeStorageReq(net_broker.STORAGE_OP_GET, "https://bank.test", "secret_token", ""),
+    }).unwrap()
+    // Attack 2: Compromised evil.test tab tries to OVERWRITE https://bank.test localStorage
+    let _w2 = proto.writeFrame(sp.a, &proto.Frame{
+        msgType: proto.MSG_STORAGE_REQ, reqId: u32(2),
+        payload: net_broker.encodeStorageReq(net_broker.STORAGE_OP_SET, "https://bank.test", "secret_token", "PWNED"),
+    }).unwrap()
+    // Legitimate 3: evil.test tab writes & reads its OWN localStorage
+    let _w3 = proto.writeFrame(sp.a, &proto.Frame{
+        msgType: proto.MSG_STORAGE_REQ, reqId: u32(3),
+        payload: net_broker.encodeStorageReq(net_broker.STORAGE_OP_SET, "https://evil.test", "k", "mine"),
+    }).unwrap()
+    // Attack 4: Compromised evil.test tab FORGES pageOrigin="https://bank.test" on XHR to https://bank.test/api/balance
+    let _w4 = proto.writeFrame(sp.a, &proto.Frame{
+        msgType: proto.MSG_FETCH_REQ, reqId: u32(4),
+        payload: net_broker.encodeFetchReq("GET", "https://bank.test/api/balance", "https://bank.test", filter.RES_XHR),
+    }).unwrap()
+    // Attack 5: Compromised evil.test tab FORGES pageOrigin="https://bank.test" on CORP:same-origin script
+    let _w5 = proto.writeFrame(sp.a, &proto.Frame{
+        msgType: proto.MSG_FETCH_REQ, reqId: u32(5),
+        payload: net_broker.encodeFetchReq("GET", "https://bank.test/private.js", "https://bank.test", filter.RES_SCRIPT),
+    }).unwrap()
+    // Legitimate 6: evil.test tab fetches its own page
+    let _w6 = proto.writeFrame(sp.a, &proto.Frame{
+        msgType: proto.MSG_FETCH_REQ, reqId: u32(6),
+        payload: net_broker.encodeFetchReq("GET", "https://evil.test/index.html", "https://evil.test", filter.RES_DOCUMENT),
+    }).unwrap()
+    let _w7 = proto.writeFrame(sp.a, &proto.Frame{msgType: proto.MSG_SHUTDOWN, reqId: u32(7), payload: []}).unwrap()
+
+    let handled = broker.serveUnixSocketPinned(sp.b, "https://evil.test").unwrap()
+    checkEqInt(handled, 6, "serveUnixSocketPinned handled 6 requests")
+
+    // Verify Reply 1 (cross-origin lsGet DENIED)
+    let r1 = proto.readFrame(sp.a).unwrap()
+    checkEqInt(int(r1.payload[0]), 0, "cross-origin lsGet denied (status=0)")
+    var p1 = 1
+    let err1 = proto.readStr(&r1.payload, mut &p1).unwrap()
+    checkEqStr(&err1, "security: cross-origin storage access denied", "cross-origin lsGet error message")
+
+    // Verify Reply 2 (cross-origin lsSet DENIED + bank data intact!)
+    let r2 = proto.readFrame(sp.a).unwrap()
+    checkEqInt(int(r2.payload[0]), 0, "cross-origin lsSet denied (status=0)")
+    let bankVal = broker.lsGet("https://bank.test", "secret_token").unwrap()
+    checkEqStr(&bankVal, "BANK-9999", "bank.test localStorage untouched after attack")
+
+    // Verify Reply 3 (same-origin evil.test lsSet ALLOWED)
+    let r3 = proto.readFrame(sp.a).unwrap()
+    checkEqInt(int(r3.payload[0]), 1, "same-origin evil.test lsSet allowed")
+
+    // Verify Reply 4 (forged pageOrigin XHR to bank.test BLOCKED by broker CORS!)
+    let r4 = proto.readFrame(sp.a).unwrap()
+    let fr4 = proto.decodeFetchResp(&r4.payload).unwrap()
+    checkEqInt(int(fr4.status), 403, "forged XHR denied with 403")
+    check(fr4.blocked && !fr4.hasRoFd, "forged XHR blocked and no RO FD leaked")
+    check(len(fr4.headers) > 0 && strings.contains(&fr4.headers[0].value, "CORS blocked"), "forged XHR reports CORS blocked")
+
+    // Verify Reply 5 (forged pageOrigin CORP:same-origin script BLOCKED!)
+    let r5 = proto.readFrame(sp.a).unwrap()
+    let fr5 = proto.decodeFetchResp(&r5.payload).unwrap()
+    checkEqInt(int(fr5.status), 403, "forged CORP script denied with 403")
+    check(fr5.blocked && !fr5.hasRoFd, "forged CORP script blocked and no RO FD leaked")
+    check(len(fr5.headers) > 0 && strings.contains(&fr5.headers[0].value, "CORP blocked"), "forged CORP script reports CORP blocked")
+
+    // Verify Reply 6 (legitimate evil.test fetch ALLOWED with sealed RO FD)
+    let r6 = proto.readFrame(sp.a).unwrap()
+    let fr6 = proto.decodeFetchResp(&r6.payload).unwrap()
+    checkEqInt(int(fr6.status), 200, "legitimate evil.test fetch returns 200")
+    check(!fr6.blocked && fr6.hasRoFd, "legitimate evil.test fetch delivers RO FD")
+    let rx6 = shm.recvFd(sp.a, 16).unwrap()
+    var mapped6 = shm.mapRoFd(rx6.fd, int(fr6.bodyLen)).unwrap()
+    let body6 = mapped6.strSlice(0, mapped6.len())
+    checkEqStr(&body6, "<h1>Evil Tab</h1>", "legitimate evil.test body matches")
+
+    shm.closeFd(sp.a)
+    shm.closeFd(sp.b)
+}
+
+// ------------------------------------------------------------ 7. Performance Micro-Benchmark (-O)
+
+fn testSecurityBenchmark() {
+    println("[7/7] Running -O Security Policy Micro-Benchmark (10,000 CORS+CSP+MixedContent+Referer checks)...")
+
+    let pageUrl = "https://app.example.test/dashboard/home?tab=1"
+    let pageOrig = "https://app.example.test"
+    let sameUrl = "https://app.example.test/api/v1/feed"
+    let crossUrl = "https://cdn.example.com/js/bundle.js"
+    let csp = security.parseCsp("default-src 'self'; script-src 'self' https://cdn.example.com; connect-src 'self' https://api.example.com", pageOrig)
+    let corsHdrs = [security.HeaderKV{name: "Access-Control-Allow-Origin", value: "https://app.example.test"}]
+
+    // Warm up
+    var w = 0
+    while w < 500 {
+        let _c = security.checkCorsResponse(pageOrig, sameUrl, false, &corsHdrs)
+        let _p = csp.allowsUrl(security.CSP_SCRIPT_SRC, crossUrl)
+        let _m = security.checkMixedContent(pageUrl, crossUrl, filter.RES_SCRIPT)
+        let _r = security.computeReferer("strict-origin-when-cross-origin", pageUrl, crossUrl)
+        w += 1
+    }
+
+    let iters = 10000
+    var passCnt = 0
+    let t0 = time.monotonicNs()
+    for i in 0..iters {
+        let target = if (i & 1) == 0 { &sameUrl } else { &crossUrl }
+        if security.checkCorsResponse(&pageOrig, target, false, &corsHdrs).isOk() { passCnt += 1 }
+        if csp.allowsUrl(security.CSP_SCRIPT_SRC, target) { passCnt += 1 }
+        if security.checkMixedContent(&pageUrl, target, filter.RES_SCRIPT).isOk() { passCnt += 1 }
+        let refVal = security.computeReferer("strict-origin-when-cross-origin", &pageUrl, target)
+        if len(refVal) > 0 { passCnt += 1 }
+    }
+    let dtNs = time.monotonicNs() - t0
+    let totalChecks = iters * 4
+    let nsPerBundle = dtNs / iters
+    let nsPerCheck = dtNs / totalChecks
+    println($"  Security Benchmark (-O): {iters} bundles ({totalChecks} checks) in {dtNs / 1000} us -> {nsPerCheck} ns/check ({nsPerBundle} ns/bundle, passed={passCnt})")
+    checkEqInt(passCnt, totalChecks, "all benchmark checks passed")
+}
+
+fn main() {
+    testCorsPolicyAndJsFetch()
+    testCspPolicy()
+    testSameSitePrefixesAndHttpOnly()
+    testHstsAndMixedContent()
+    testHardeningRefererAndSri()
+    testCompromisedTabPinnedBroker()
+    testSecurityBenchmark()
+    if FAILURES > 0 {
+        println($"FAIL: {FAILURES} failures out of {CHECKS} checks")
+        os.quit(1)
+    }
+    println($"=== test_web_security: {CHECKS}/{CHECKS} checks passed ===")
+}

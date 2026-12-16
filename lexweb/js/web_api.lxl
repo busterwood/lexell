@@ -25,6 +25,7 @@ import "../media/media_worker"
 import "../media/wasm_vm"
 import "../net/filter"
 import "../net/net_broker"
+import "../net/security"
 import "../net/storage"
 import "../net/ws"
 import "./js_value"
@@ -184,6 +185,7 @@ type XhrState = record {
     method: str
     url: str
     reqHeaders: []HeaderPair
+    withCredentials: bool
     readyState: int
     status: int
     statusText: str
@@ -359,6 +361,8 @@ type WebEnv = record {
     videoStates: FastMap[u32, VideoElemState]
     netFd: int
     nextNetReqId: u32
+    csp: security.CspPolicy
+    referrerPolicy: str
 }
 
 pub type WebRuntime = record {
@@ -994,7 +998,10 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
             if len(env.broker) == 0 { return Ok(vm.heap.newStr("")) }
             let nowSec = if env.virtualNowMs > 0 { env.virtualNowMs / 1000 } else { time.unixSeconds() }
             let isHttps = strings.startsWith(&env.currentUrl, "https://")
-            let ck = env.broker[0].store.cookieHeader(&env.origin, &env.origin, "/", isHttps, false, nowSec)
+            let topS = security.registrableSiteOf(&env.origin)
+            let topSite = if len(topS) > 0 { topS } else { env.origin.clone() }
+            // HttpOnly cookies are NEVER exposed to JS document.cookie (includeHttpOnly = false)
+            let ck = env.broker[0].store.cookieHeader(&topSite, &env.origin, "/", isHttps, false, nowSec)
             return Ok(vm.heap.newStr(&ck))
         }
         if pname == "URL" || pname == "documentURI" { return Ok(vm.heap.newStr(&env.currentUrl)) }
@@ -1258,8 +1265,13 @@ fn domNodePropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname
                 if pname == "cookie" {
                     if len(env.broker) > 0 {
                         let s = vm.valToStr(val)
-                        let nowSec = if env.virtualNowMs > 0 { env.virtualNowMs / 1000 } else { time.unixSeconds() }
-                        let _r = env.broker[0].store.setCookie(&env.origin, &env.origin, &s, nowSec)
+                        // RFC 6265: non-HTTP API (document.cookie) cannot set HttpOnly cookies
+                        if !strings.contains(&strings.toLowerAscii(&s), "httponly") {
+                            let nowSec = if env.virtualNowMs > 0 { env.virtualNowMs / 1000 } else { time.unixSeconds() }
+                            let topS = security.registrableSiteOf(&env.origin)
+                            let topSite = if len(topS) > 0 { topS } else { env.origin.clone() }
+                            let _r = env.broker[0].store.setCookie(&topSite, &env.origin, &s, nowSec)
+                        }
                     }
                     return Ok(true)
                 }
@@ -2355,16 +2367,60 @@ fn netFdFetchRaw(netFd: int, reqId: u32, method: &str, reqUrl: &str, pageOrigin:
     })
 }
 
-fn envFetch(env: mut &WebEnv, resolved: &str, resType: int, method: &str): Result[net_broker.FetchResult, str] {
+fn envFetchWithOpts(env: mut &WebEnv, resolved: &str, resType: int, opts: &net_broker.FetchOpts): Result[net_broker.FetchResult, str] {
+    var effUrl = resolved.clone()
+    if env.csp.shouldUpgradeInsecure() && strings.startsWith(&strings.toLowerAscii(&effUrl), "http://") {
+        effUrl = security.upgradeHttpToHttps(&effUrl)
+    }
+    if resType == filter.RES_XHR {
+        if !env.csp.allowsUrl(security.CSP_CONNECT_SRC, &effUrl) {
+            return Err("CSP blocked connect-src: " + effUrl)
+        }
+    } else if resType == filter.RES_SCRIPT {
+        if !env.csp.allowsUrl(security.CSP_SCRIPT_SRC, &effUrl) {
+            return Err("CSP blocked script-src: " + effUrl)
+        }
+    }
+    let _mc = try security.checkMixedContent(&env.currentUrl, &effUrl, resType)
+
     if env.netFd >= 0 {
         let rid = env.nextNetReqId
         env.nextNetReqId = env.nextNetReqId +% u32(1)
-        return netFdFetchRaw(env.netFd, rid, method, resolved, &env.origin, resType)
+        let res = try netFdFetchRaw(env.netFd, rid, &opts.method, &effUrl, &env.origin, resType)
+        if res.blocked && res.status == 403 {
+            for hi in 0..len(res.headers) {
+                if strings.equalFoldAscii(&res.headers[hi].name, "x-lexweb-error") {
+                    return Err(res.headers[hi].value.clone())
+                }
+            }
+            return Err("security: request blocked by broker")
+        }
+        if opts.enforceSecurity && opts.mode == net_broker.MODE_CORS && !security.isSameOrigin(&env.currentUrl, &effUrl) {
+            var secHdrs: []security.HeaderKV = withCapacity(len(res.headers))
+            for hi in 0..len(res.headers) {
+                append(mut &secHdrs, security.HeaderKV{name: res.headers[hi].name.clone(), value: res.headers[hi].value.clone()})
+            }
+            let _cors = try security.checkCorsResponse(&env.origin, &effUrl, opts.credentials == net_broker.CRED_INCLUDE, &secHdrs)
+        }
+        return Ok(res)
     }
     if len(env.broker) > 0 {
-        return env.broker[0].fetch(resolved, &env.origin, resType, method)
+        return env.broker[0].fetchWithPolicy(&effUrl, &env.currentUrl, resType, opts)
     }
     return Err("no network broker available")
+}
+
+fn envFetch(env: mut &WebEnv, resolved: &str, resType: int, method: &str): Result[net_broker.FetchResult, str] {
+    let opts = net_broker.FetchOpts{
+        method: if len(method) > 0 { method.clone() } else { "GET" },
+        mode: net_broker.MODE_CORS,
+        credentials: net_broker.CRED_SAME_ORIGIN,
+        extraHeaders: [],
+        referrerPolicy: env.referrerPolicy.clone(),
+        enforceSecurity: true,
+        isTopLevelNav: false,
+    }
+    return envFetchWithOpts(env, resolved, resType, &opts)
 }
 
 fn netFdStorageOp(netFd: int, reqId: u32, op: byte, origin: &str, key: &str, val: &str): Option[str] {
@@ -2388,9 +2444,11 @@ fn netFdStorageOp(netFd: int, reqId: u32, op: byte, origin: &str, key: &str, val
     }
 }
 
-fn doFetchIntoResponse(vm: mut &js_vm.JsVm, env: mut &WebEnv, reqUrl: &str, method: &str): Result[js_value.JsVal, str] {
+fn doFetchIntoResponseOpts(
+    vm: mut &js_vm.JsVm, env: mut &WebEnv, reqUrl: &str, opts: &net_broker.FetchOpts
+): Result[js_value.JsVal, str] {
     let resolved = resolveAgainstUrl(&env.currentUrl, reqUrl)
-    let fetchRes = envFetch(env, &resolved, filter.RES_XHR, method)
+    let fetchRes = envFetchWithOpts(env, &resolved, filter.RES_XHR, opts)
     match fetchRes {
         Ok(res) {
             let bl = res.roBody.len()
@@ -2803,6 +2861,7 @@ fn domPropGetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &s
                 if pname == "status" { return Ok(js_value.valInt(i32(env.xhrs[id].status))) }
                 if pname == "statusText" { return Ok(vm.heap.newStr(&env.xhrs[id].statusText)) }
                 if pname == "responseText" || pname == "response" { return Ok(vm.heap.newStr(&env.xhrs[id].responseText)) }
+                if pname == "withCredentials" { return Ok(js_value.valBool(env.xhrs[id].withCredentials)) }
                 if pname == "open" || pname == "send" || pname == "setRequestHeader" || pname == "getResponseHeader" || pname == "abort" {
                     return Ok(js_value.JS_HOLE)
                 }
@@ -2930,6 +2989,12 @@ fn domPropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &s
                 else { env.sessionStore.put(pname.clone(), v) }
                 return Ok(true)
             }
+            if tag == HOST_XHR && pname == "withCredentials" {
+                if id >= 0 && id < len(env.xhrs) {
+                    env.xhrs[id].withCredentials = js_value.isTruthy(val, &vm.heap)
+                }
+                return Ok(true)
+            }
             if tag == HOST_LOCATION && pname == "href" {
                 let nextUrl = resolveAgainstUrl(&env.currentUrl, &vm.valToStr(val))
                 env.currentUrl = nextUrl
@@ -3019,7 +3084,23 @@ fn domMethodHook(vm: mut &js_vm.JsVm, auxIdx: u32, mname: &str, args: &[js_value
                 xhrObjIdx = env.xhrs[id].objIdx
                 let resolved = resolveAgainstUrl(&env.currentUrl, &env.xhrs[id].url)
                 let meth = env.xhrs[id].method.clone()
-                match envFetch(env, &resolved, filter.RES_XHR, &meth) {
+                var reqHdrs: []security.HeaderKV = []
+                for hi in 0..len(env.xhrs[id].reqHeaders) {
+                    append(mut &reqHdrs, security.HeaderKV{
+                        name: env.xhrs[id].reqHeaders[hi].name.clone(),
+                        value: env.xhrs[id].reqHeaders[hi].value.clone()
+                    })
+                }
+                let xOpts = net_broker.FetchOpts{
+                    method: meth,
+                    mode: net_broker.MODE_CORS,
+                    credentials: if env.xhrs[id].withCredentials { net_broker.CRED_INCLUDE } else { net_broker.CRED_SAME_ORIGIN },
+                    extraHeaders: reqHdrs,
+                    referrerPolicy: env.referrerPolicy.clone(),
+                    enforceSecurity: true,
+                    isTopLevelNav: false,
+                }
+                match envFetchWithOpts(env, &resolved, filter.RES_XHR, &xOpts) {
                     Ok(res) {
                         let bl = res.roBody.len()
                         let txt = if bl > 0 { res.roBody.strSlice(0, bl) } else { "" }
@@ -3569,11 +3650,51 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, a
             if hostId == HF_FETCH {
                 let reqUrl = vm.valToStr(argAt(args, 0))
                 var method = "GET"
+                var mode = net_broker.MODE_CORS
+                var creds = net_broker.CRED_SAME_ORIGIN
+                var extraHdrs: []security.HeaderKV = []
                 if len(args) >= 2 && js_value.isObj(args[1]) {
-                    let mv = vm.heap.getProp(js_value.asIdx(args[1]), vm.heap.internProp("method"))
+                    let oi = js_value.asIdx(args[1])
+                    let mv = vm.heap.getProp(oi, vm.heap.internProp("method"))
                     if js_value.isStr(mv) { method = strings.toUpperAscii(&vm.heap.strToLex(mv)) }
+                    let modeV = vm.heap.getProp(oi, vm.heap.internProp("mode"))
+                    if js_value.isStr(modeV) {
+                        let ms = strings.toLowerAscii(&vm.heap.strToLex(modeV))
+                        if ms == "no-cors" { mode = net_broker.MODE_NO_CORS }
+                        else if ms == "same-origin" { mode = net_broker.MODE_SAME_ORIGIN }
+                        else if ms == "cors" { mode = net_broker.MODE_CORS }
+                    }
+                    let credV = vm.heap.getProp(oi, vm.heap.internProp("credentials"))
+                    if js_value.isStr(credV) {
+                        let cs = strings.toLowerAscii(&vm.heap.strToLex(credV))
+                        if cs == "include" { creds = net_broker.CRED_INCLUDE }
+                        else if cs == "omit" { creds = net_broker.CRED_OMIT }
+                        else if cs == "same-origin" { creds = net_broker.CRED_SAME_ORIGIN }
+                    }
+                    let hdrV = vm.heap.getProp(oi, vm.heap.internProp("headers"))
+                    if js_value.isObj(hdrV) {
+                        let hoi = js_value.asIdx(hdrV)
+                        let sid = int(vm.heap.objects[int(hoi)].shapeId)
+                        let pm = &vm.heap.shapes[sid].propMap
+                        for hi in 0..pm.size() {
+                            let pid = pm.keyAt(hi)
+                            let sl = int(pm.valAt(hi))
+                            let hv = vm.heap.objects[int(hoi)].slots[sl]
+                            if hv != js_value.JS_HOLE {
+                                append(mut &extraHdrs, security.HeaderKV{
+                                    name: vm.heap.propNames[int(pid)].clone(),
+                                    value: vm.valToStr(hv)
+                                })
+                            }
+                        }
+                    }
                 }
-                match doFetchIntoResponse(vm, env, &reqUrl, &method) {
+                let fOpts = net_broker.FetchOpts{
+                    method: method, mode: mode, credentials: creds,
+                    extraHeaders: extraHdrs, referrerPolicy: env.referrerPolicy.clone(),
+                    enforceSecurity: true, isTopLevelNav: false,
+                }
+                match doFetchIntoResponseOpts(vm, env, &reqUrl, &fOpts) {
                     Ok(respVal) { return Ok(makeResolvedPromise(vm, respVal)) }
                     Err(e) { return Ok(makeRejectedPromise(vm, makeJsError(vm, "TypeError", &e))) }
                 }
@@ -3583,6 +3704,7 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, a
                 let objVal = allocHostObj(vm, HOST_XHR, xid)
                 append(mut &env.xhrs, XhrState{
                     objIdx: js_value.asIdx(objVal), method: "GET", url: "", reqHeaders: [],
+                    withCredentials: false,
                     readyState: 0, status: 0, statusText: "", responseText: "", respHeaders: []
                 })
                 return Ok(objVal)
@@ -3590,12 +3712,22 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, a
             if hostId == HF_EVENTSOURCE_CTOR {
                 let rawUrl = vm.valToStr(argAt(args, 0))
                 let resolved = resolveAgainstUrl(&env.currentUrl, &rawUrl)
+                var esCreds = net_broker.CRED_SAME_ORIGIN
+                if len(args) >= 2 && js_value.isObj(args[1]) {
+                    let wc = vm.heap.getProp(js_value.asIdx(args[1]), vm.heap.internProp("withCredentials"))
+                    if js_value.isTruthy(wc, &vm.heap) { esCreds = net_broker.CRED_INCLUDE }
+                }
                 let esId = len(env.eventSources)
                 let objVal = allocHostObj(vm, HOST_EVENTSOURCE, esId)
                 var dec = sse.newDecoder()
                 var pending: []sse.Event = []
                 var readySt = 0
-                match envFetch(env, &resolved, filter.RES_XHR, "GET") {
+                let esOpts = net_broker.FetchOpts{
+                    method: "GET", mode: net_broker.MODE_CORS, credentials: esCreds,
+                    extraHeaders: [], referrerPolicy: env.referrerPolicy.clone(),
+                    enforceSecurity: true, isTopLevelNav: false,
+                }
+                match envFetchWithOpts(env, &resolved, filter.RES_XHR, &esOpts) {
                     Ok(res) {
                         let bl = res.roBody.len()
                         let bodyStr = if bl > 0 { res.roBody.strSlice(0, bl) } else { "" }
@@ -4179,7 +4311,9 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
         mediaSources: [], sourceBuffers: [],
         blobUrls: newSecureMap[str, int](),
         videoStates: newFastMap[u32, VideoElemState](),
-        netFd: netFd, nextNetReqId: u32(1)
+        netFd: netFd, nextNetReqId: u32(1),
+        csp: security.emptyCsp(&orig),
+        referrerPolicy: "strict-origin-when-cross-origin",
     }
     return WebRuntime{vm: vm, env: [env], casHits: 0, casMisses: 0, scriptsCompiled: 0}
 }
@@ -4232,6 +4366,12 @@ pub fn (rt: &WebRuntime) consoleLog(): []str {
 pub fn (rt: mut &WebRuntime) clearConsoleLog() { rt.vm.consoleLog = [] }
 
 pub fn (rt: mut &WebRuntime) setNetFd(fd: int) { rt.env[0].netFd = fd }
+pub fn (rt: mut &WebRuntime) setCspHeader(headerVal: &str) {
+    let parsed = security.parseCsp(headerVal, &rt.env[0].origin)
+    rt.env[0].csp = security.mergeCsp(&rt.env[0].csp, &parsed)
+}
+pub fn (rt: &WebRuntime) csp(): &security.CspPolicy { return &rt.env[0].csp }
+pub fn (rt: mut &WebRuntime) setReferrerPolicy(policy: &str) { rt.env[0].referrerPolicy = policy.clone() }
 
 pub fn (rt: &WebRuntime) wasmInstanceCount(): int { return len(rt.env[0].wasmInstances) }
 
@@ -4267,6 +4407,39 @@ pub fn (rt: mut &WebRuntime) loadHtml(htmlBytes: &[byte], pageUrl: &str): html5.
     e.wasmModules = []; e.wasmInstances = []; e.wasmExportFns = []
     e.mediaSources = []; e.sourceBuffers = []
     e.blobUrls.clear(); e.videoStates.clear()
+    e.csp = security.emptyCsp(&e.origin)
+    e.referrerPolicy = "strict-origin-when-cross-origin"
+    // Auto-parse <meta http-equiv="Content-Security-Policy"> and <meta name="referrer">
+    for ni in 0..len(e.arena.nodes) {
+        if e.arena.nodes[ni].tagOrKind == dom.TAG_META {
+            let nid = u32(ni)
+            match e.arena.getAttrByName(nid, "http-equiv") {
+                Some(heq) {
+                    if strings.equalFoldAscii(&strings.trim(&heq), "content-security-policy") {
+                        match e.arena.getAttrByName(nid, "content") {
+                            Some(cVal) {
+                                let mp = security.parseCsp(&cVal, &e.origin)
+                                e.csp = security.mergeCsp(&e.csp, &mp)
+                            }
+                            None {}
+                        }
+                    }
+                }
+                None {}
+            }
+            match e.arena.getAttrByName(nid, "name") {
+                Some(nm) {
+                    if strings.equalFoldAscii(&strings.trim(&nm), "referrer") {
+                        match e.arena.getAttrByName(nid, "content") {
+                            Some(cVal) { e.referrerPolicy = strings.trim(&cVal) }
+                            None {}
+                        }
+                    }
+                }
+                None {}
+            }
+        }
+    }
     rt.vm.heap.setProp(rt.vm.globalObjIdx, rt.vm.heap.internProp("document"), js_value.valDomNode(pr.docId))
     return pr
 }
@@ -4418,6 +4591,26 @@ pub fn (rt: mut &WebRuntime) evalScript(src: &[byte], roBufId: u16, useCas: bool
         }
     }
     return runRes
+}
+
+/// Evaluates a script with CSP (`script-src`, nonce/hash) and SRI (`integrity="..."`) enforcement.
+pub fn (rt: mut &WebRuntime) evalScriptWithSecurity(
+    src: &[byte], roBufId: u16, useCas: bool, isInline: bool,
+    scriptUrl: &str, nonceAttr: &str, integrityAttr: &str
+): Result[js_value.JsVal, str] {
+    if isInline {
+        if !rt.env[0].csp.allowsInlineScript(src, nonceAttr) {
+            return Err("CSP blocked inline script")
+        }
+    } else {
+        if len(scriptUrl) > 0 && !rt.env[0].csp.allowsUrl(security.CSP_SCRIPT_SRC, scriptUrl) {
+            return Err("CSP blocked external script: " + scriptUrl.clone())
+        }
+        if len(integrityAttr) > 0 {
+            let _sri = try security.verifySri(integrityAttr, src)
+        }
+    }
+    return rt.evalScript(src, roBufId, useCas)
 }
 
 pub fn (rt: mut &WebRuntime) evalStr(code: &str): Result[js_value.JsVal, str] {
@@ -4579,6 +4772,14 @@ pub fn (rt: mut &WebRuntime) loadWarcPage(warcPath: &str, pageUrl: &str): Result
     let htmlBytes = mainRes.roBody.sliceCopy(0, mainRes.roBody.len())
 
     let pr = rt.loadHtml(&htmlBytes, pageUrl)
+    // Apply HTTP Content-Security-Policy response headers on top of any <meta> CSP
+    for hi in 0..len(mainRes.headers) {
+        if strings.equalFoldAscii(&mainRes.headers[hi].name, "content-security-policy") {
+            rt.setCspHeader(&mainRes.headers[hi].value)
+        } else if strings.equalFoldAscii(&mainRes.headers[hi].name, "referrer-policy") {
+            rt.setReferrerPolicy(&mainRes.headers[hi].value)
+        }
+    }
     var scriptsExec = 0
     var scriptsBlocked = 0
     var errors: []str = []
@@ -4589,6 +4790,8 @@ pub fn (rt: mut &WebRuntime) loadWarcPage(warcPath: &str, pageUrl: &str): Result
         let sNode = pr.scriptNodes[si]
         let srcAttr = rt.env[0].arena.getAttrByName(sNode, "src")
         let typeAttr = rt.env[0].arena.getAttrByName(sNode, "type")
+        let nonceAttr = match rt.env[0].arena.getAttrByName(sNode, "nonce") { Some(v) { v } None { "" } }
+        let integrityAttr = match rt.env[0].arena.getAttrByName(sNode, "integrity") { Some(v) { v } None { "" } }
         let inlineCode = if srcAttr.isNone() { rt.env[0].arena.textContent(sNode) } else { "" }
         match &typeAttr {
             Some(tp) {
@@ -4599,7 +4802,14 @@ pub fn (rt: mut &WebRuntime) loadWarcPage(warcPath: &str, pageUrl: &str): Result
         }
         match srcAttr {
             Some(rawSrc) {
-                let resolved = resolveAgainstUrl(pageUrl, &rawSrc)
+                var resolved = resolveAgainstUrl(pageUrl, &rawSrc)
+                if rt.env[0].csp.shouldUpgradeInsecure() && strings.startsWith(&strings.toLowerAscii(&resolved), "http://") {
+                    resolved = security.upgradeHttpToHttps(&resolved)
+                }
+                if !rt.env[0].csp.allowsUrl(security.CSP_SCRIPT_SRC, &resolved) {
+                    scriptsBlocked += 1
+                    continue
+                }
                 match rt.env[0].broker[0].fetch(&resolved, &pageOrig, filter.RES_SCRIPT, "GET") {
                     Ok(res) {
                         if res.blocked {
@@ -4608,6 +4818,16 @@ pub fn (rt: mut &WebRuntime) loadWarcPage(warcPath: &str, pageUrl: &str): Result
                             let bl = res.roBody.len()
                             if bl > 0 {
                                 let codeBytes = res.roBody.sliceCopy(0, bl)
+                                if len(integrityAttr) > 0 {
+                                    match security.verifySri(&integrityAttr, &codeBytes) {
+                                        Ok(_) {}
+                                        Err(se) {
+                                            scriptsBlocked += 1
+                                            append(mut &errors, resolved + ": " + se)
+                                            continue
+                                        }
+                                    }
+                                }
                                 let roId = rt.vm.heap.addRoBuf(res.roBody)
                                 match rt.evalScript(&codeBytes, roId, true) {
                                     Ok(_) { scriptsExec += 1 }
@@ -4622,9 +4842,13 @@ pub fn (rt: mut &WebRuntime) loadWarcPage(warcPath: &str, pageUrl: &str): Result
             None {
                 if len(strings.trim(&inlineCode)) > 0 {
                     let bs = strToBytes(&inlineCode)
-                    match rt.evalScript(&bs, u16(0), false) {
-                        Ok(_) { scriptsExec += 1 }
-                        Err(e) { append(mut &errors, "<inline>: " + e) }
+                    if !rt.env[0].csp.allowsInlineScript(&bs, &nonceAttr) {
+                        scriptsBlocked += 1
+                    } else {
+                        match rt.evalScript(&bs, u16(0), false) {
+                            Ok(_) { scriptsExec += 1 }
+                            Err(e) { append(mut &errors, "<inline>: " + e) }
+                        }
                     }
                 }
             }

@@ -16,6 +16,7 @@ import "../ipc/proto"
 import "../ipc/shm"
 import "./filter"
 import "./media_codecs"
+import "./security"
 import "./storage"
 
 pub const MAX_DECODE_BODY: int = 67108864 // 64 MiB safety cap
@@ -24,6 +25,37 @@ pub const STORAGE_OP_GET: byte = 1
 pub const STORAGE_OP_SET: byte = 2
 pub const STORAGE_OP_REMOVE: byte = 3
 pub const STORAGE_OP_CLEAR: byte = 4
+
+pub const MODE_CORS: int        = 1
+pub const MODE_NO_CORS: int     = 2
+pub const MODE_SAME_ORIGIN: int = 3
+pub const MODE_NAVIGATE: int    = 4
+
+pub const CRED_OMIT: int        = 0
+pub const CRED_SAME_ORIGIN: int = 1
+pub const CRED_INCLUDE: int     = 2
+
+pub type FetchOpts = record {
+    pub method: str
+    pub mode: int
+    pub credentials: int
+    pub extraHeaders: []security.HeaderKV
+    pub referrerPolicy: str
+    pub enforceSecurity: bool
+    pub isTopLevelNav: bool
+}
+
+pub fn defaultFetchOpts(method: &str): FetchOpts {
+    return FetchOpts{
+        method: if len(method) > 0 { method.clone() } else { "GET" },
+        mode: MODE_NO_CORS,
+        credentials: CRED_SAME_ORIGIN,
+        extraHeaders: [],
+        referrerPolicy: "strict-origin-when-cross-origin",
+        enforceSecurity: true,
+        isTopLevelNav: false,
+    }
+}
 
 // ------------------------------------------------------------ ISO 28500 WARC/1.1 Zero-Copy Index
 
@@ -251,6 +283,7 @@ pub fn (w: &WarcArchive) recordAt(idx: int): &WarcRecord { return &w.records[idx
 
 type UrlMeta = value record {
     origin: str
+    host: str
     topSite: str
     path: str
     isHttps: bool
@@ -290,11 +323,11 @@ fn parseUrlMeta(uStr: &str, fallbackOrigin: &str): UrlMeta {
             var origin = scheme + "://" + host
             if u.port > 0 && !u.isDefaultPort() { origin = origin + ":" + intToStr(u.port) }
             let path = if len(u.path) > 0 { u.path.clone() } else { "/" }
-            return UrlMeta{origin: origin, topSite: registrableSite(&host), path: path, isHttps: scheme == "https"}
+            return UrlMeta{origin: origin, host: host.clone(), topSite: registrableSite(&host), path: path, isHttps: scheme == "https"}
         }
         Err(_) {
             let fb = if len(fallbackOrigin) > 0 { fallbackOrigin.clone() } else { "null" }
-            return UrlMeta{origin: fb.clone(), topSite: fb, path: "/", isHttps: false}
+            return UrlMeta{origin: fb.clone(), host: "", topSite: fb, path: "/", isHttps: false}
         }
     }
 }
@@ -518,12 +551,91 @@ fn (b: mut &NetBroker) fetchFromWarc(
     }))
 }
 
+fn protoHeadersToSec(hdrs: &[]proto.Header): []security.HeaderKV {
+    var out: []security.HeaderKV = withCapacity(len(hdrs))
+    for i in 0..len(hdrs) {
+        append(mut &out, security.HeaderKV{name: hdrs[i].name.clone(), value: hdrs[i].value.clone()})
+    }
+    return out
+}
+
+fn (b: mut &NetBroker) recordHstsHeaders(host: &str, respHeaders: &[]proto.Header, isHttps: bool, nowSec: int) {
+    if !isHttps || len(host) == 0 { return }
+    for i in 0..len(respHeaders) {
+        if strings.equalFoldAscii(&respHeaders[i].name, "strict-transport-security") {
+            let _r = b.store.hstsRecord(host, &respHeaders[i].value, true, nowSec)
+        }
+    }
+}
+
+fn validateResponseSecurity(
+    respHeaders: &[]proto.Header, pageUrl: &str, effectiveUrl: &str, resType: int, opts: &FetchOpts
+): Result[bool, str] {
+    if !opts.enforceSecurity { return Ok(true) }
+    let secHdrs = protoHeadersToSec(respHeaders)
+    let _ns = try security.checkNoSniff(&secHdrs, resType)
+    if len(pageUrl) > 0 {
+        let pageOrig = security.originOf(pageUrl)
+        let _corp = try security.checkCorp(&secHdrs, &pageOrig, effectiveUrl)
+        if opts.mode == MODE_CORS && !security.isSameOrigin(pageUrl, effectiveUrl) {
+            let _cors = try security.checkCorsResponse(&pageOrig, effectiveUrl, opts.credentials == CRED_INCLUDE, &secHdrs)
+        }
+    }
+    return Ok(true)
+}
+
+fn (b: mut &NetBroker) runLiveCorsPreflight(
+    effectiveUrl: &str, pageOrig: &str, methodUpper: &str,
+    extraHeaders: &[]security.HeaderKV, withCredentials: bool, secSite: &str
+): Result[bool, str] {
+    var rq = http.request("OPTIONS", effectiveUrl)
+    rq.header("Origin", pageOrig)
+    rq.header("Access-Control-Request-Method", methodUpper)
+    var reqHdrList = ""
+    for i in 0..len(extraHeaders) {
+        if !security.isCorsSimpleHeader(&extraHeaders[i].name, &extraHeaders[i].value) {
+            if len(reqHdrList) > 0 { reqHdrList += ", " }
+            reqHdrList += strings.toLowerAscii(&extraHeaders[i].name)
+        }
+    }
+    if len(reqHdrList) > 0 { rq.header("Access-Control-Request-Headers", &reqHdrList) }
+    rq.header("Sec-Fetch-Site", secSite)
+    rq.header("Sec-Fetch-Mode", "cors")
+    rq.header("Sec-Fetch-Dest", "empty")
+    let resp = match b.client.send(&rq) {
+        Ok(r) { r }
+        Err(e) { return Err("CORS preflight network error: " + e.toStr()) }
+    }
+    let st = resp.status
+    var preHdrs: []security.HeaderKV = []
+    for hi in 0..resp.headers.size() {
+        let hl = resp.headers.line(hi)
+        append(mut &preHdrs, security.HeaderKV{name: hl.name.clone(), value: hl.value.clone()})
+    }
+    let _disc = resp.discard(65536)
+    if st < 200 || st >= 300 {
+        return Err("CORS preflight blocked: non-2xx status " + intToStr(st))
+    }
+    return security.checkCorsPreflightResponse(pageOrig, methodUpper, extraHeaders, withCredentials, &preHdrs)
+}
+
 fn (b: mut &NetBroker) fetchLive(
-    reqUrl: &str, methodUpper: &str, topSite: &str, reqOrigin: &str,
-    partitionKey: &str, cookieHdr: &str, nowSec: int
+    reqUrl: &str, methodUpper: &str, topSite: &str, reqOrigin: &str, reqHost: &str, isHttps: bool,
+    partitionKey: &str, cookieHdr: &str, pageOrig: &str, referer: &str,
+    secSite: &str, secMode: &str, secDest: &str, extraHeaders: &[]security.HeaderKV, nowSec: int
 ): Result[FetchResult, str] {
     var rq = http.request(methodUpper, reqUrl)
     if len(cookieHdr) > 0 { rq.header("Cookie", cookieHdr) }
+    if len(pageOrig) > 0 && pageOrig != "null" && (secMode == "cors" || (methodUpper != "GET" && methodUpper != "HEAD")) {
+        rq.header("Origin", pageOrig)
+    }
+    if len(referer) > 0 { rq.header("Referer", referer) }
+    if len(secSite) > 0 { rq.header("Sec-Fetch-Site", secSite) }
+    if len(secMode) > 0 { rq.header("Sec-Fetch-Mode", secMode) }
+    if len(secDest) > 0 { rq.header("Sec-Fetch-Dest", secDest) }
+    for ei in 0..len(extraHeaders) {
+        rq.header(&extraHeaders[ei].name, &extraHeaders[ei].value)
+    }
     let resp = match b.client.send(&rq) {
         Ok(r) { r }
         Err(e) { return Err("net_broker: live fetch failed: " + e.toStr()) }
@@ -548,6 +660,7 @@ fn (b: mut &NetBroker) fetchLive(
         Err(e) { return Err("net_broker: read body failed: " + e.toStr()) }
     }
 
+    b.recordHstsHeaders(reqHost, &respHeaders, isHttps, nowSec)
     b.storeCookiesAndCache(reqUrl, methodUpper, status, &contentType, &etag, &cacheControl,
         &setCookies, &respHeaders, &bodyBytes, topSite, reqOrigin, partitionKey, nowSec)
 
@@ -559,15 +672,17 @@ fn (b: mut &NetBroker) fetchLive(
     })
 }
 
-/// Fetches `reqUrl` through the EasyList firewall, partitioned HTTP cache, double-keyed
-/// cookies, WARC offline index or live HTTP/1.1+H2+H3 client, Content-Encoding decoder,
-/// and seals the payload into a zero-copy `SHARE_RO` `shm.RoBuf`.
-pub fn (b: mut &NetBroker) fetch(reqUrl: &str, pageOrigin: &str, resType: int, method: &str): Result[FetchResult, str] {
+/// Policy-enforcing fetch pipeline: EasyList -> HSTS upgrade -> Mixed Content ->
+/// Origin/Referer/Sec-Fetch-* + SameSite cookies -> CORS preflight -> Cache/WARC/Live ->
+/// HSTS record + nosniff + CORP + CORS response validation.
+pub fn (b: mut &NetBroker) fetchWithPolicy(
+    reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts
+): Result[FetchResult, str] {
     b.requestsTotal += 1
 
     // 1. EasyList / uBlock firewall FIRST (< 1 us)
     let t0 = time.monotonicNs()
-    let decision = b.filter.shouldBlock(reqUrl, pageOrigin, resType)
+    let decision = b.filter.shouldBlock(reqUrl, pageUrl, resType)
     b.blockTimeNs += (time.monotonicNs() - t0)
 
     if decision.blocked {
@@ -580,39 +695,113 @@ pub fn (b: mut &NetBroker) fetch(reqUrl: &str, pageOrigin: &str, resType: int, m
         })
     }
 
-    let methodUpper = if len(method) > 0 { strings.toUpperAscii(method) } else { "GET" }
-    let reqMeta = parseUrlMeta(reqUrl, pageOrigin)
-    let pageMeta = parseUrlMeta(pageOrigin, &reqMeta.origin)
+    let nowSec = time.unixSeconds()
+    let methodUpper = if len(opts.method) > 0 { strings.toUpperAscii(&opts.method) } else { "GET" }
+
+    // 2. HSTS http:// -> https:// upgrade
+    var effectiveUrl = reqUrl.clone()
+    let rawHost = security.hostOf(reqUrl)
+    if len(rawHost) > 0 && strings.startsWith(&strings.toLowerAscii(reqUrl), "http://") {
+        if b.store.hstsShouldUpgrade(&rawHost, nowSec) {
+            effectiveUrl = security.upgradeHttpToHttps(reqUrl)
+        }
+    }
+
+    // 3. Same-origin mode & Active Mixed Content check
+    if opts.enforceSecurity && len(pageUrl) > 0 {
+        if opts.mode == MODE_SAME_ORIGIN && !security.isSameOrigin(pageUrl, &effectiveUrl) {
+            return Err("security: cross-origin request blocked in same-origin mode")
+        }
+        let _mc = try security.checkMixedContent(pageUrl, &effectiveUrl, resType)
+    }
+
+    let reqMeta = parseUrlMeta(&effectiveUrl, pageUrl)
+    let pageMeta = parseUrlMeta(pageUrl, &reqMeta.origin)
     let topSite = if len(pageMeta.topSite) > 0 { pageMeta.topSite.clone() } else { reqMeta.topSite.clone() }
     let partitionKey = topSite + "|" + reqMeta.origin
-    let nowSec = time.unixSeconds()
 
-    // 2. Partitioned HTTP cache lookup for GET
-    if methodUpper == "GET" {
-        match b.store.cacheGet(&partitionKey, reqUrl, nowSec) {
+    let pageOrig = if len(pageUrl) > 0 { security.originOf(pageUrl) } else { "" }
+    let sameOrig = len(pageUrl) == 0 || security.isSameOrigin(pageUrl, &effectiveUrl)
+    let sameSite = len(pageUrl) == 0 || security.isSameSite(pageUrl, &effectiveUrl)
+    let isSafeMethod = methodUpper == "GET" || methodUpper == "HEAD" || methodUpper == "OPTIONS"
+
+    // 4. Partitioned HTTP cache lookup for GET (still validates response security headers!)
+    if methodUpper == "GET" && len(opts.extraHeaders) == 0 {
+        match b.store.cacheGet(&partitionKey, &effectiveUrl, nowSec) {
             Some(entry) {
+                let hdrs = parseHeadersJson(&entry.headersJson)
+                let _vs = try validateResponseSecurity(&hdrs, pageUrl, &effectiveUrl, resType, opts)
                 b.cacheHits += 1
                 b.bytesDelivered += len(entry.body)
                 let ro = try shm.newRoBufFromBytes(&entry.body, "lexweb-cache")
                 return Ok(FetchResult{
                     status: entry.status, blocked: false, fromCache: true, fromWarc: false,
                     contentType: entry.contentType.clone(), etag: entry.etag.clone(),
-                    headers: parseHeadersJson(&entry.headersJson), roBody: ro,
+                    headers: hdrs, roBody: ro,
                 })
             }
             None {}
         }
     }
 
-    // 3. Double-keyed cookies + WARC offline lookup
-    let cookieHdr = b.store.cookieHeader(&topSite, &reqMeta.origin, &reqMeta.path, reqMeta.isHttps, true, nowSec)
-    match try b.fetchFromWarc(reqUrl, &methodUpper, &topSite, &reqMeta.origin, &partitionKey, nowSec) {
-        Some(res) { return Ok(res) }
+    // 5. SameSite-enforced double-keyed cookies & Fetch Metadata
+    let sendCreds = opts.credentials == CRED_INCLUDE || (opts.credentials == CRED_SAME_ORIGIN && sameOrig)
+    let cookieHdr = if sendCreds {
+        b.store.cookieHeaderForContext(
+            &topSite, &reqMeta.origin, &reqMeta.path, reqMeta.isHttps, true,
+            sameSite, opts.isTopLevelNav, isSafeMethod, nowSec
+        )
+    } else { "" }
+
+    let secSite = security.secFetchSite(pageUrl, &effectiveUrl)
+    let secDest = security.secFetchDest(resType)
+    let secMode = if opts.mode == MODE_CORS { "cors" }
+        else if opts.mode == MODE_NO_CORS { "no-cors" }
+        else if opts.mode == MODE_SAME_ORIGIN { "same-origin" }
+        else { "navigate" }
+    let referer = security.computeReferer(&opts.referrerPolicy, pageUrl, &effectiveUrl)
+
+    // 6. WARC offline lookup
+    match try b.fetchFromWarc(&effectiveUrl, &methodUpper, &topSite, &reqMeta.origin, &partitionKey, nowSec) {
+        Some(res) {
+            b.recordHstsHeaders(&reqMeta.host, &res.headers, reqMeta.isHttps, nowSec)
+            let _vs = try validateResponseSecurity(&res.headers, pageUrl, &effectiveUrl, resType, opts)
+            return Ok(res)
+        }
         None {}
     }
 
-    if !b.liveMode { return Err("net_broker: URL not found in offline WARC: " + reqUrl.clone()) }
-    return b.fetchLive(reqUrl, &methodUpper, &topSite, &reqMeta.origin, &partitionKey, &cookieHdr, nowSec)
+    if !b.liveMode { return Err("net_broker: URL not found in offline WARC: " + effectiveUrl) }
+
+    // 7. Live CORS preflight if needed
+    if opts.enforceSecurity && opts.mode == MODE_CORS && !sameOrig && len(pageUrl) > 0 {
+        if security.needsCorsPreflight(&methodUpper, &opts.extraHeaders) {
+            let _pf = try b.runLiveCorsPreflight(&effectiveUrl, &pageOrig, &methodUpper, &opts.extraHeaders, opts.credentials == CRED_INCLUDE, &secSite)
+        }
+    }
+
+    let liveRes = try b.fetchLive(
+        &effectiveUrl, &methodUpper, &topSite, &reqMeta.origin, &reqMeta.host, reqMeta.isHttps,
+        &partitionKey, &cookieHdr, &pageOrig, &referer, &secSite, &secMode, &secDest, &opts.extraHeaders, nowSec
+    )
+    let _vs2 = try validateResponseSecurity(&liveRes.headers, pageUrl, &effectiveUrl, resType, opts)
+    return Ok(liveRes)
+}
+
+/// Fetches `reqUrl` through the EasyList firewall, HSTS, Mixed Content, partitioned HTTP cache,
+/// SameSite double-keyed cookies, WARC offline index or live HTTP/1.1+H2+H3 client,
+/// Content-Encoding decoder, nosniff/CORP hardening, and seals the payload into a zero-copy `SHARE_RO` `shm.RoBuf`.
+pub fn (b: mut &NetBroker) fetch(reqUrl: &str, pageOrigin: &str, resType: int, method: &str): Result[FetchResult, str] {
+    let opts = FetchOpts{
+        method: if len(method) > 0 { method.clone() } else { "GET" },
+        mode: if resType == filter.RES_DOCUMENT { MODE_NAVIGATE } else { MODE_NO_CORS },
+        credentials: CRED_INCLUDE,
+        extraHeaders: [],
+        referrerPolicy: "strict-origin-when-cross-origin",
+        enforceSecurity: true,
+        isTopLevelNav: resType == filter.RES_DOCUMENT,
+    }
+    return b.fetchWithPolicy(reqUrl, pageOrigin, resType, &opts)
 }
 
 // ------------------------------------------------------------ CAS & localStorage delegation
@@ -625,6 +814,9 @@ pub fn (b: mut &NetBroker) lsSet(origin: &str, key: &str, val: &str): Result[boo
 pub fn (b: mut &NetBroker) lsRemove(origin: &str, key: &str): Result[bool, str] { return b.store.lsRemove(origin, key) }
 pub fn (b: mut &NetBroker) lsClear(origin: &str): Result[bool, str] { return b.store.lsClear(origin) }
 pub fn (b: &NetBroker) lsKeys(origin: &str): []str { return b.store.lsKeys(origin) }
+pub fn (b: mut &NetBroker) recordVisit(urlStr: &str, title: &str, nowSec: int): Result[bool, str] { return b.store.recordVisit(urlStr, title, nowSec) }
+pub fn (b: &NetBroker) searchHistory(query: &str, maxResults: int, nowSec: int): []storage.SuggestMatch { return b.store.searchHistory(query, maxResults, nowSec) }
+pub fn (b: &NetBroker) historyCount(): int { return b.store.historyCount() }
 
 // ------------------------------------------------------------ AF_UNIX IPC Server & Codecs
 
@@ -665,15 +857,36 @@ fn writeReply(sockFd: int, msgType: u16, reqId: u32, payload: []byte): Result[Un
     return Ok(Unit{})
 }
 
-fn handleFetchIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte]): Result[Unit, str] {
+fn handleFetchIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte], pinnedOrigin: &str): Result[Unit, str] {
     var pos = 0
     let method = try proto.readStr(payload, mut &pos)
     let reqUrl = try proto.readStr(payload, mut &pos)
-    let pageOrigin = try proto.readStr(payload, mut &pos)
+    let clientOrigin = try proto.readStr(payload, mut &pos)
     if pos + 4 > len(payload) { return Err("net_broker ipc: truncated FETCH_REQ resType") }
     let resType = binary.readU32LE(payload, pos)
 
-    match b.fetch(&reqUrl, &pageOrigin, resType, &method) {
+    var fetchRes: Result[FetchResult, str] = Err("uninitialized")
+    if len(pinnedOrigin) > 0 {
+        // Compromised tab defense: ignore client-supplied pageOrigin; force pinnedOrigin + CORS/Mixed-Content/CORP!
+        let mode = if resType == filter.RES_XHR { MODE_CORS }
+            else if resType == filter.RES_DOCUMENT { MODE_NAVIGATE }
+            else { MODE_NO_CORS }
+        let creds = if resType == filter.RES_XHR { CRED_SAME_ORIGIN } else { CRED_INCLUDE }
+        let opts = FetchOpts{
+            method: if len(method) > 0 { method.clone() } else { "GET" },
+            mode: mode,
+            credentials: creds,
+            extraHeaders: [],
+            referrerPolicy: "strict-origin-when-cross-origin",
+            enforceSecurity: true,
+            isTopLevelNav: resType == filter.RES_DOCUMENT,
+        }
+        fetchRes = b.fetchWithPolicy(&reqUrl, pinnedOrigin, resType, &opts)
+    } else {
+        fetchRes = b.fetch(&reqUrl, &clientOrigin, resType, &method)
+    }
+
+    match fetchRes {
         Ok(rVal) {
             var res = rVal
             let hasFd = !res.blocked && res.roBody.rawFd() >= 0
@@ -691,10 +904,14 @@ fn handleFetchIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte]):
             return Ok(Unit{})
         }
         Err(msg) {
+            let isSecErr = strings.contains(&msg, "CORS") || strings.contains(&msg, "CORP") ||
+                strings.contains(&msg, "mixed content") || strings.contains(&msg, "nosniff") ||
+                strings.contains(&msg, "security:")
             var errHdrs: []proto.Header = []
             append(mut &errHdrs, proto.Header{name: "X-LexWeb-Error", value: msg})
             let respPayload = proto.encodeFetchResp(&proto.FetchResp{
-                status: u16(502), blocked: false, hasRoFd: false, bodyLen: u64(0), headers: errHdrs,
+                status: u16(if isSecErr { 403 } else { 502 }), blocked: isSecErr,
+                hasRoFd: false, bodyLen: u64(0), headers: errHdrs,
             })
             return writeReply(sockFd, proto.MSG_FETCH_RESP, reqId, respPayload)
         }
@@ -731,13 +948,21 @@ fn handleCasStoreIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte
     return writeReply(sockFd, proto.MSG_CAS_RESULT, reqId, out)
 }
 
-fn handleStorageIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte]): Result[Unit, str] {
+fn handleStorageIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte], pinnedOrigin: &str): Result[Unit, str] {
     if len(payload) < 1 { return Err("net_broker ipc: empty STORAGE_REQ") }
     let op = payload[0]
     var pos = 1
     let origin = try proto.readStr(payload, mut &pos)
     let key = try proto.readStr(payload, mut &pos)
     let val = try proto.readStr(payload, mut &pos)
+
+    // Broker-side pinned origin defense: reject cross-origin localStorage access from compromised tab!
+    if len(pinnedOrigin) > 0 && !security.isSameOrigin(&origin, pinnedOrigin) {
+        var denied: []byte = []
+        append(mut &denied, byte(0))
+        proto.appendStr(mut &denied, "security: cross-origin storage access denied")
+        return writeReply(sockFd, proto.MSG_STORAGE_RESP, reqId, denied)
+    }
 
     var out: []byte = []
     if op == STORAGE_OP_GET {
@@ -767,27 +992,40 @@ fn handleStorageIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte]
     return writeReply(sockFd, proto.MSG_STORAGE_RESP, reqId, out)
 }
 
-/// Serves framed `ipc/proto` requests over `sockFd` until `MSG_SHUTDOWN` or EOF.
-/// Delivers allowed fetch bodies zero-copy via `shm.sendFd` (`SCM_RIGHTS` sealed memfd).
-pub fn (b: mut &NetBroker) serveUnixSocket(sockFd: int): Result[Unit, str] {
+/// Serves framed `ipc/proto` requests over `sockFd` with broker-side origin pinning.
+/// When `pinnedOrigin` is non-empty, cross-origin `MSG_STORAGE_REQ` is denied and
+/// `MSG_FETCH_REQ` forces `pageOrigin = pinnedOrigin` with full CORS/Mixed-Content/CORP checks.
+pub fn (b: mut &NetBroker) serveUnixSocketPinned(sockFd: int, pinnedOrigin: &str): Result[int, str] {
+    var handled = 0
     while true {
         let frame = match proto.readFrame(sockFd) {
             Ok(f) { f }
-            Err(msg) { return if strings.contains(&msg, "eof") { Ok(Unit{}) } else { Err(msg) } }
+            Err(msg) { return if strings.contains(&msg, "eof") { Ok(handled) } else { Err(msg) } }
         }
         if frame.msgType == proto.MSG_SHUTDOWN {
-            return Ok(Unit{})
+            return Ok(handled)
         } else if frame.msgType == proto.MSG_FETCH_REQ {
-            let _u = try handleFetchIpc(b, sockFd, frame.reqId, &frame.payload)
+            let _u = try handleFetchIpc(b, sockFd, frame.reqId, &frame.payload, pinnedOrigin)
+            handled += 1
         } else if frame.msgType == proto.MSG_CAS_LOOKUP {
             let _u = try handleCasLookupIpc(b, sockFd, frame.reqId, &frame.payload)
+            handled += 1
         } else if frame.msgType == proto.MSG_CAS_STORE {
             let _u = try handleCasStoreIpc(b, sockFd, frame.reqId, &frame.payload)
+            handled += 1
         } else if frame.msgType == proto.MSG_STORAGE_REQ {
-            let _u = try handleStorageIpc(b, sockFd, frame.reqId, &frame.payload)
+            let _u = try handleStorageIpc(b, sockFd, frame.reqId, &frame.payload, pinnedOrigin)
+            handled += 1
         } else {
             return Err("net_broker ipc: unsupported msgType " + proto.msgTypeName(frame.msgType))
         }
     }
+    return Ok(handled)
+}
+
+/// Serves framed `ipc/proto` requests over `sockFd` until `MSG_SHUTDOWN` or EOF.
+/// Delivers allowed fetch bodies zero-copy via `shm.sendFd` (`SCM_RIGHTS` sealed memfd).
+pub fn (b: mut &NetBroker) serveUnixSocket(sockFd: int): Result[Unit, str] {
+    let _n = try b.serveUnixSocketPinned(sockFd, "")
     return Ok(Unit{})
 }

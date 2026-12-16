@@ -23,9 +23,38 @@ pub type CasStats = value record {
     pub totalBytes: int
 }
 
+type HstsEntry = value record {
+    expiresSec: int
+    includeSubDomains: bool
+}
+
+pub type HistoryEntry = record {
+    pub url: str
+    pub title: str
+    pub visitCount: int
+    pub lastVisitSec: int
+}
+
+pub type SuggestMatch = record {
+    pub url: str
+    pub title: str
+    pub score: int
+    pub visitCount: int
+    pub isBookmark: bool
+}
+
+type TopHit = value record {
+    idx: int
+    score: int
+    lastVisitSec: int
+}
+
 pub type Store = record {
     db: sqlite.Db
     casIndex: SecureMap[str, []byte]
+    hstsCache: FastMap[str, HstsEntry]
+    historyItems: []HistoryEntry
+    historyIdx: FastMap[str, int]
     casHits: int
     casMisses: int
     casTotalBytes: int
@@ -113,6 +142,17 @@ const SCHEMA_SQL =
     "  bytecode BLOB NOT NULL," +
     "  size_bytes INTEGER NOT NULL," +
     "  created_sec INTEGER NOT NULL" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS hsts (" +
+    "  host TEXT PRIMARY KEY," +
+    "  expires_sec INTEGER NOT NULL," +
+    "  include_subdomains INTEGER NOT NULL" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS history (" +
+    "  url TEXT PRIMARY KEY," +
+    "  title TEXT NOT NULL," +
+    "  visit_count INTEGER NOT NULL," +
+    "  last_visit_sec INTEGER NOT NULL" +
     ");"
 
 pub fn openStore(dbPath: &str): Result[Store, str] {
@@ -158,9 +198,59 @@ pub fn openStore(dbPath: &str): Result[Store, str] {
         }
         Err(_) {}
     }
+    var hstsMap: FastMap[str, HstsEntry] = newFastMap()
+    match db.queryAll("SELECT host, expires_sec, include_subdomains FROM hsts", &emptyArgs) {
+        Ok(rows) {
+            let hCnt = rows.rowCount()
+            var hi = 0
+            while hi < hCnt {
+                match rows.text(hi, 0) {
+                    Ok(h) {
+                        let exp = match rows.int(hi, 1) { Ok(v) { v } Err(_) { 0 } }
+                        let sub = match rows.int(hi, 2) { Ok(v) { v != 0 } Err(_) { false } }
+                        hstsMap.put(h, HstsEntry{expiresSec: exp, includeSubDomains: sub})
+                    }
+                    Err(_) {}
+                }
+                hi += 1
+            }
+        }
+        Err(_) {}
+    }
+    var histItems: []HistoryEntry = []
+    var histMap: FastMap[str, int] = newFastMap()
+    match db.queryAll("SELECT url, title, visit_count, last_visit_sec FROM history ORDER BY last_visit_sec DESC", &emptyArgs) {
+        Ok(rows) {
+            let nHist = rows.rowCount()
+            var hi2 = 0
+            while hi2 < nHist {
+                match rows.text(hi2, 0) {
+                    Ok(u) {
+                        let t = match rows.text(hi2, 1) { Ok(v) { v } Err(_) { "" } }
+                        let vc = match rows.int(hi2, 2) { Ok(v) { v } Err(_) { 1 } }
+                        let lv = match rows.int(hi2, 3) { Ok(v) { v } Err(_) { 0 } }
+                        let idx = len(histItems)
+                        histMap.put(u.clone(), idx)
+                        append(mut &histItems, HistoryEntry{
+                            url: u,
+                            title: t,
+                            visitCount: vc,
+                            lastVisitSec: lv,
+                        })
+                    }
+                    Err(_) {}
+                }
+                hi2 += 1
+            }
+        }
+        Err(_) {}
+    }
     return Ok(Store{
         db: db,
         casIndex: casMap,
+        hstsCache: hstsMap,
+        historyItems: histItems,
+        historyIdx: histMap,
         casHits: 0,
         casMisses: 0,
         casTotalBytes: totalBytes,
@@ -358,6 +448,7 @@ pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &
     }
 
     var domain = originHost.clone()
+    var hasDomainAttr = false
     var path = "/"
     var expiresSec = -1
     var hasMaxAge = false
@@ -365,6 +456,7 @@ pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &
     var secure = false
     var httpOnly = false
     var sameSite = "Lax"
+    let isHttpsOrigin = strings.startsWith(&strings.toLowerAscii(&trimWs(origin)), "https://")
 
     var i = 1
     while i < len(parts) {
@@ -395,6 +487,7 @@ pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &
                             return Err("storage: cookie Domain does not match origin host")
                         }
                         domain = domNorm
+                        hasDomainAttr = true
                     }
                 } else if k == "max-age" {
                     match strings.parseInt(&v) {
@@ -428,6 +521,21 @@ pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &
             }
         }
         i += 1
+    }
+
+    // RFC 6265bis SameSite=None & Cookie Prefix validation
+    if sameSite == "None" && !secure {
+        return Err("storage: SameSite=None cookie requires Secure attribute")
+    }
+    if strings.startsWith(&name, "__Secure-") {
+        if !secure || !isHttpsOrigin {
+            return Err("storage: __Secure- cookie requires Secure attribute and HTTPS origin")
+        }
+    }
+    if strings.startsWith(&name, "__Host-") {
+        if !secure || !isHttpsOrigin || hasDomainAttr || path != "/" {
+            return Err("storage: __Host- cookie requires Secure, HTTPS, no Domain, and Path=/")
+        }
     }
 
     // Expired cookie -> delete if present
@@ -464,7 +572,10 @@ pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &
     }
 }
 
-pub fn (s: &Store) cookieHeader(topSite: &str, origin: &str, path: &str, isHttps: bool, includeHttpOnly: bool, nowSec: int): str {
+pub fn (s: &Store) cookieHeaderForContext(
+    topSite: &str, origin: &str, path: &str, isHttps: bool, includeHttpOnly: bool,
+    isSameSiteCtx: bool, isTopLevelNav: bool, isSafeMethod: bool, nowSec: int
+): str {
     let originHost = extractHost(origin)
     if len(originHost) == 0 { return "" }
     let args = [
@@ -487,11 +598,21 @@ pub fn (s: &Store) cookieHeader(topSite: &str, origin: &str, path: &str, isHttps
         let cExp = match rows.int(i, 4) { Ok(v) { v } Err(_) { -1 } }
         let cSec = match rows.int(i, 5) { Ok(v) { v != 0 } Err(_) { false } }
         let cHttpOnly = match rows.int(i, 6) { Ok(v) { v != 0 } Err(_) { false } }
+        let cSameSite = match rows.text(i, 7) { Ok(v) { v } Err(_) { "Lax" } }
 
         var ok = true
         if cExp >= 0 && cExp <= nowSec { ok = false }
         if ok && cSec && !isHttps { ok = false }
         if ok && cHttpOnly && !includeHttpOnly { ok = false }
+        if ok {
+            if cSameSite == "Strict" {
+                if !isSameSiteCtx { ok = false }
+            } else if cSameSite == "Lax" {
+                if !isSameSiteCtx && !(isTopLevelNav && isSafeMethod) { ok = false }
+            } else if cSameSite == "None" {
+                if !isHttps || !cSec { ok = false }
+            }
+        }
         if ok && !domainMatchesHost(&originHost, &cDom) { ok = false }
         if ok && !pathMatches(path, &cPath) { ok = false }
 
@@ -504,6 +625,114 @@ pub fn (s: &Store) cookieHeader(topSite: &str, origin: &str, path: &str, isHttps
         i += 1
     }
     return out
+}
+
+pub fn (s: &Store) cookieHeader(topSite: &str, origin: &str, path: &str, isHttps: bool, includeHttpOnly: bool, nowSec: int): str {
+    return s.cookieHeaderForContext(topSite, origin, path, isHttps, includeHttpOnly, true, true, true, nowSec)
+}
+
+// ------------------------------------------------------------ HSTS (Strict-Transport-Security)
+
+fn stripQuotes(s: &str): str {
+    let t = trimWs(s)
+    if len(t) >= 2 && t[0] == byte(34) && t[len(t) - 1] == byte(34) {
+        return t[1..len(t) - 1].clone()
+    }
+    return t
+}
+
+pub fn (s: mut &Store) hstsRecord(host: &str, headerVal: &str, isHttps: bool, nowSec: int): Result[bool, str] {
+    // RFC 6797: HSTS headers MUST ONLY be processed over secure (HTTPS) transport
+    if !isHttps { return Ok(false) }
+    var h = strings.toLowerAscii(&trimWs(host))
+    while len(h) > 0 && h[len(h) - 1] == byte(46) { h = h[0..len(h) - 1].clone() }
+    if len(h) == 0 { return Err("storage: empty host for HSTS") }
+
+    var hasMaxAge = false
+    var maxAge = -1
+    var includeSub = false
+    let parts = strings.split(headerVal, ";")
+    var i = 0
+    while i < len(parts) {
+        let dir = trimWs(parts[i])
+        if len(dir) > 0 {
+            let eqIdx = strings.indexOfByte(&dir, byte(61), 0)
+            if eqIdx < 0 {
+                if strings.toLowerAscii(&dir) == "includesubdomains" {
+                    includeSub = true
+                }
+            } else {
+                let k = strings.toLowerAscii(&trimWs(dir[0..eqIdx]))
+                let v = stripQuotes(dir[eqIdx + 1..len(dir)])
+                if k == "max-age" {
+                    match strings.parseInt(&v) {
+                        Ok(secs) {
+                            if secs >= 0 {
+                                hasMaxAge = true
+                                maxAge = secs
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if !hasMaxAge {
+        return Err("storage: HSTS header missing valid max-age")
+    }
+    if maxAge == 0 {
+        let delArgs = [sqlite.Value.Text(h.clone())]
+        match s.db.run("DELETE FROM hsts WHERE host = ?", &delArgs) {
+            Ok(_) {
+                let _rm = s.hstsCache.remove(&h)
+                return Ok(true)
+            }
+            Err(e) { return Err("storage: hsts delete failed: " + e.toStr()) }
+        }
+    }
+    let exp = nowSec + maxAge
+    let insArgs = [
+        sqlite.Value.Text(h.clone()),
+        sqlite.Value.Int(exp),
+        sqlite.Value.Int(if includeSub { 1 } else { 0 }),
+    ]
+    match s.db.run("INSERT OR REPLACE INTO hsts (host, expires_sec, include_subdomains) VALUES (?, ?, ?)", &insArgs) {
+        Ok(_) {
+            s.hstsCache.put(h, HstsEntry{expiresSec: exp, includeSubDomains: includeSub})
+            return Ok(true)
+        }
+        Err(e) { return Err("storage: hsts insert failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) hstsShouldUpgrade(host: &str, nowSec: int): bool {
+    var h = strings.toLowerAscii(&trimWs(host))
+    while len(h) > 0 && h[len(h) - 1] == byte(46) { h = h[0..len(h) - 1].clone() }
+    if len(h) == 0 { return false }
+
+    match s.hstsCache.get(&h) {
+        Some(ent) {
+            if ent.expiresSec > nowSec { return true }
+        }
+        None {}
+    }
+    // Walk parent domains checking includeSubDomains
+    var pos = 0
+    while pos < len(h) {
+        let dot = strings.indexOfByte(&h, byte(46), pos)
+        if dot < 0 || dot + 1 >= len(h) { break }
+        let parent = h[dot + 1..len(h)].clone()
+        match s.hstsCache.get(&parent) {
+            Some(ent) {
+                if ent.expiresSec > nowSec && ent.includeSubDomains { return true }
+            }
+            None {}
+        }
+        pos = dot + 1
+    }
+    return false
 }
 
 // ------------------------------------------------------------ Origin-partitioned localStorage
@@ -709,4 +938,333 @@ pub fn (s: &Store) casStats(): CasStats {
         entries: s.casIndex.size(),
         totalBytes: s.casTotalBytes,
     }
+}
+
+// ------------------------------------------------------------ Persistent Browsing History & Fuzzy Frecency Matcher
+
+fn asciiLowerByte(b: byte): int {
+    let c = int(b)
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn isWordBoundary(b: byte): bool {
+    let c = int(b)
+    return c == 47 || c == 46 || c == 45 || c == 95 || c == 32 ||
+           c == 58 || c == 63 || c == 38 || c == 61 || c == 35
+}
+
+fn hostStartOffset(text: &str): int {
+    let n = len(text)
+    var off = 0
+    // Skip scheme:// (e.g. https://, http://, warc://, lexui://)
+    let lim = min(n - 2, 16)
+    var i = 0
+    while i < lim {
+        if text[i] == byte(58) && text[i + 1] == byte(47) && text[i + 2] == byte(47) {
+            off = i + 3
+            break
+        }
+        if text[i] == byte(47) || text[i] == byte(32) { break }
+        i += 1
+    }
+    // Skip optional www.
+    if off + 4 <= n &&
+       asciiLowerByte(text[off]) == 119 &&
+       asciiLowerByte(text[off + 1]) == 119 &&
+       asciiLowerByte(text[off + 2]) == 119 &&
+       text[off + 3] == byte(46) {
+        off += 4
+    }
+    return off
+}
+
+fn startsWithFoldAt(text: &str, pos: int, query: &str, qStart: int, qEnd: int): bool {
+    let qLen = qEnd - qStart
+    if pos + qLen > len(text) { return false }
+    var k = 0
+    while k < qLen {
+        if asciiLowerByte(text[pos + k]) != asciiLowerByte(query[qStart + k]) {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+fn findSubstrFold(text: &str, startPos: int, query: &str, qStart: int, qEnd: int): int {
+    let qLen = qEnd - qStart
+    let tLen = len(text)
+    if qLen <= 0 || startPos + qLen > tLen { return -1 }
+    let firstQ = asciiLowerByte(query[qStart])
+    let lim = tLen - qLen
+    var i = startPos
+    while i <= lim {
+        if asciiLowerByte(text[i]) == firstQ {
+            var k = 1
+            var ok = true
+            while k < qLen {
+                if asciiLowerByte(text[i + k]) != asciiLowerByte(query[qStart + k]) {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn subseqScoreFrom(query: &str, qStart: int, qEnd: int, text: &str, startPos: int): int {
+    let tLen = len(text)
+    var ti = startPos
+    var qi = qStart
+    var score = 0
+    var prevTi = -2
+    var streak = 0
+    var firstTi = -1
+    while qi < qEnd {
+        let qc = asciiLowerByte(query[qi])
+        var found = -1
+        var scan = ti
+        while scan < tLen {
+            if asciiLowerByte(text[scan]) == qc {
+                found = scan
+                break
+            }
+            scan += 1
+        }
+        if found < 0 { return 0 }
+        if firstTi < 0 { firstTi = found }
+        score += 15
+        if found == prevTi + 1 {
+            streak += 1
+            score += 20 * min(streak, 6)
+        } else {
+            streak = 0
+            if prevTi >= 0 {
+                let gap = found - prevTi - 1
+                score -= min(gap, 12)
+            }
+        }
+        if found == startPos || (found > 0 && isWordBoundary(text[found - 1])) {
+            score += 30
+        } else if found > 0 && text[found] >= byte(65) && text[found] <= byte(90) &&
+                  text[found - 1] >= byte(97) && text[found - 1] <= byte(122) {
+            score += 25
+        }
+        prevTi = found
+        ti = found + 1
+        qi += 1
+    }
+    if firstTi >= startPos {
+        score += max(0, 30 - (firstTi - startPos))
+    }
+    return max(1, score)
+}
+
+fn scoreSingleTerm(query: &str, qStart: int, qEnd: int, text: &str, hostOff: int): int {
+    if qStart >= qEnd || len(text) == 0 { return 0 }
+    let sFull = subseqScoreFrom(query, qStart, qEnd, text, 0)
+    if sFull == 0 { return 0 }
+    var best = sFull
+    if hostOff > 0 && hostOff < len(text) {
+        let sHost = subseqScoreFrom(query, qStart, qEnd, text, hostOff)
+        if sHost > 0 {
+            best = sHost + 60
+        } else if !startsWithFoldAt(text, 0, query, qStart, min(qEnd, qStart + 2)) {
+            best = max(1, sFull / 4)
+        }
+    }
+    // Exact prefix bonus on URL or host (after scheme:// / www.)
+    if startsWithFoldAt(text, 0, query, qStart, qEnd) ||
+       (hostOff > 0 && startsWithFoldAt(text, hostOff, query, qStart, qEnd)) {
+        best += 400
+    }
+    // Exact contiguous substring bonus
+    var subPos = -1
+    if hostOff > 0 && hostOff < len(text) {
+        subPos = findSubstrFold(text, hostOff, query, qStart, qEnd)
+    }
+    if subPos < 0 {
+        subPos = findSubstrFold(text, 0, query, qStart, qEnd)
+    }
+    if subPos >= 0 {
+        best += 200
+        if subPos == 0 || subPos == hostOff || (subPos > 0 && isWordBoundary(text[subPos - 1])) {
+            best += 40
+        }
+        let rel = if subPos >= hostOff { subPos - hostOff } else { subPos }
+        best += max(0, 40 - rel)
+    }
+    return best
+}
+
+/// Fast allocation-free case-insensitive fuzzy + prefix + substring scorer.
+/// Returns 0 if `query` does not match `text` as a subsequence (or all space-separated tokens).
+pub fn fuzzyScore(query: &str, text: &str): int {
+    var qStart = 0
+    var qEnd = len(query)
+    while qStart < qEnd && (query[qStart] == byte(32) || query[qStart] == byte(9)) { qStart += 1 }
+    while qEnd > qStart && (query[qEnd - 1] == byte(32) || query[qEnd - 1] == byte(9)) { qEnd -= 1 }
+    if qStart >= qEnd || len(text) == 0 { return 0 }
+
+    let hostOff = hostStartOffset(text)
+    let wholeScore = scoreSingleTerm(query, qStart, qEnd, text, hostOff)
+
+    // Check if query has internal whitespace -> multi-token AND match
+    var hasSpace = false
+    var si = qStart
+    while si < qEnd {
+        if query[si] == byte(32) || query[si] == byte(9) { hasSpace = true; break }
+        si += 1
+    }
+    if !hasSpace { return wholeScore }
+
+    var tokSum = 0
+    var p = qStart
+    var tokCount = 0
+    while p < qEnd {
+        while p < qEnd && (query[p] == byte(32) || query[p] == byte(9)) { p += 1 }
+        if p >= qEnd { break }
+        var e = p
+        while e < qEnd && query[e] != byte(32) && query[e] != byte(9) { e += 1 }
+        let ts = scoreSingleTerm(query, p, e, text, hostOff)
+        if ts == 0 { return wholeScore }
+        tokSum += ts
+        tokCount += 1
+        p = e
+    }
+    if tokCount <= 1 { return wholeScore }
+    let avgTok = tokSum / tokCount + (tokCount - 1) * 40
+    return max(wholeScore, avgTok)
+}
+
+fn recencyBonus(lastVisitSec: int, nowSec: int): int {
+    let age = max(0, nowSec - lastVisitSec)
+    if age <= 3600 { return 120 }
+    if age <= 86400 { return 80 }
+    if age <= 604800 { return 45 }
+    if age <= 2592000 { return 20 }
+    return 5
+}
+
+pub fn (s: mut &Store) recordVisit(urlStr: &str, title: &str, nowSec: int): Result[bool, str] {
+    let u = trimWs(urlStr)
+    if len(u) == 0 { return Ok(false) }
+    if strings.toLowerAscii(&u) == "about:blank" { return Ok(false) }
+    let cleanTitle = trimWs(title)
+
+    var existingIdx = -1
+    match s.historyIdx.find(&u) {
+        Some(idx) { existingIdx = idx }
+        None {}
+    }
+
+    var newCount = 1
+    var newTitle = cleanTitle.clone()
+    if existingIdx >= 0 {
+        newCount = s.historyItems[existingIdx].visitCount + 1
+        if len(newTitle) == 0 {
+            newTitle = s.historyItems[existingIdx].title.clone()
+        }
+    }
+
+    let args = [
+        sqlite.Value.Text(u.clone()),
+        sqlite.Value.Text(newTitle.clone()),
+        sqlite.Value.Int(newCount),
+        sqlite.Value.Int(nowSec),
+    ]
+    let sql = "INSERT OR REPLACE INTO history (url, title, visit_count, last_visit_sec) VALUES (?, ?, ?, ?)"
+    match s.db.run(sql, &args) {
+        Ok(_) {}
+        Err(e) { return Err("storage: recordVisit failed: " + e.toStr()) }
+    }
+
+    if existingIdx >= 0 {
+        s.historyItems[existingIdx].title = newTitle
+        s.historyItems[existingIdx].visitCount = newCount
+        s.historyItems[existingIdx].lastVisitSec = nowSec
+    } else {
+        let idx = len(s.historyItems)
+        s.historyIdx.put(u.clone(), idx)
+        append(mut &s.historyItems, HistoryEntry{
+            url: u,
+            title: newTitle,
+            visitCount: newCount,
+            lastVisitSec: nowSec,
+        })
+    }
+    return Ok(true)
+}
+
+pub fn (s: &Store) historyCount(): int {
+    return len(s.historyItems)
+}
+
+pub fn (s: &Store) searchHistory(query: &str, maxResults: int, nowSec: int): []SuggestMatch {
+    if maxResults <= 0 || len(s.historyItems) == 0 { return [] }
+    let q = trimWs(query)
+    let emptyQ = len(q) == 0
+
+    var top: []TopHit = withCapacity(maxResults)
+    let n = len(s.historyItems)
+    var i = 0
+    while i < n {
+        let ent = &s.historyItems[i]
+        var sc = 0
+        if emptyQ {
+            sc = 1 + ent.visitCount * 25 + recencyBonus(ent.lastVisitSec, nowSec)
+        } else {
+            let uSc = fuzzyScore(&q, &ent.url)
+            let tSc = if len(ent.title) > 0 { fuzzyScore(&q, &ent.title) } else { 0 }
+            let bestF = max(uSc, tSc)
+            if bestF > 0 {
+                let both = if uSc > 0 && tSc > 0 { 25 } else { 0 }
+                sc = bestF + both + ent.visitCount * 25 + recencyBonus(ent.lastVisitSec, nowSec)
+            }
+        }
+        if sc > 0 {
+            let curLen = len(top)
+            if curLen < maxResults ||
+               sc > top[curLen - 1].score ||
+               (sc == top[curLen - 1].score && ent.lastVisitSec > top[curLen - 1].lastVisitSec) {
+                let hit = TopHit{idx: i, score: sc, lastVisitSec: ent.lastVisitSec}
+                if curLen < maxResults {
+                    append(mut &top, hit)
+                } else {
+                    top[curLen - 1] = hit
+                }
+                var k = len(top) - 1
+                while k > 0 {
+                    let prev = top[k - 1]
+                    let cur = top[k]
+                    if cur.score > prev.score || (cur.score == prev.score && cur.lastVisitSec > prev.lastVisitSec) {
+                        top[k - 1] = cur
+                        top[k] = prev
+                        k -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    var out: []SuggestMatch = withCapacity(len(top))
+    for ti in 0..len(top) {
+        let ent = &s.historyItems[top[ti].idx]
+        append(mut &out, SuggestMatch{
+            url: ent.url.clone(),
+            title: ent.title.clone(),
+            score: top[ti].score,
+            visitCount: ent.visitCount,
+            isBookmark: false,
+        })
+    }
+    return out
 }
