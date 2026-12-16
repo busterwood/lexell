@@ -159,6 +159,7 @@ pub type ImgAtlas = record {
     pub dirty: bool
     pub overflowed: bool
     pub count: int
+    pub liveCount: int
     pub epoch: int
     pub pixels: []byte
     pub cache: FastMap[u64, ImgAtlasRect]
@@ -167,6 +168,7 @@ pub type ImgAtlas = record {
 pub type VkFrameBuilder = record {
     pub atlas: Atlas
     pub imgAtlas: ImgAtlas
+    pub imgAtlasExtra: []ImgAtlas
     pub nextDedicatedImgIdx: int
     pub monoLoaded: bool
     pub monoFaces: []tui_ttf.TtfFont
@@ -242,7 +244,7 @@ fn emptyAsciiAtlas(): []AtlasEntry {
 fn newImgAtlas(): ImgAtlas {
     return ImgAtlas{
         size: IMG_ATLAS_SIZE, x: 1, y: 1, rowH: 0,
-        dirty: false, overflowed: false, count: 0, epoch: 0,
+        dirty: false, overflowed: false, count: 0, liveCount: 0, epoch: 0,
         pixels: [], cache: newFastMap[u64, ImgAtlasRect]()
     }
 }
@@ -256,6 +258,7 @@ pub fn newFrameBuilder(): VkFrameBuilder {
                      ascii: emptyAsciiAtlas(),
                      pending: []},
         imgAtlas: newImgAtlas(),
+        imgAtlasExtra: [],
         nextDedicatedImgIdx: 0,
         monoLoaded: false,
         monoFaces: [],
@@ -740,96 +743,202 @@ pub fn resetImageAtlas(ia: mut &ImgAtlas) {
     ia.y = 1
     ia.rowH = 0
     ia.count = 0
+    ia.liveCount = 0
     ia.epoch += 1
     ia.overflowed = false
     ia.cache.clear()
     let n = ia.size * ia.size * 4
     if len(ia.pixels) == n {
         for i in 0..n { ia.pixels[i] = byte(0) }
-    } else {
+    } else if len(ia.pixels) > 0 {
         ia.pixels = array(n, byte(0))
     }
+    ia.dirty = len(ia.pixels) > 0
+}
+
+fn tryPackIntoAtlasPage(ia: mut &ImgAtlas, texSlot: int, key: u64, w: int, h: int, rgba: &[byte]): Option[ImgAtlasRect] {
+    let sz = ia.size
+    if ia.count > 0 && ia.liveCount <= 0 {
+        resetImageAtlas(ia)
+    }
+    var nx = ia.x
+    var ny = ia.y
+    var nRowH = ia.rowH
+    if nx + w + 1 > sz {
+        nx = 1
+        ny += nRowH + 1
+        nRowH = 0
+    }
+    if ny + h + 1 > sz {
+        return None
+    }
+    if len(ia.pixels) == 0 {
+        ia.pixels = array(sz * sz * 4, byte(0))
+    }
+    let dx = nx
+    let dy = ny
+    let dstStride = sz * 4
+    let srcStride = w * 4
+    for row in 0..h {
+        let dstBase = (dy + row) * dstStride + dx * 4
+        let srcBase = row * srcStride
+        for k in 0..srcStride {
+            ia.pixels[dstBase + k] = rgba[srcBase + k]
+        }
+    }
+    ia.x = dx + w + 1
+    ia.y = dy
+    ia.rowH = if h > nRowH { h } else { nRowH }
+    ia.count += 1
+    ia.liveCount += 1
     ia.dirty = true
+    let fsz = float(sz)
+    let rect = ImgAtlasRect{
+        texSlot: texSlot,
+        u0: float(dx) / fsz,
+        v0: float(dy) / fsz,
+        u1: float(dx + w) / fsz,
+        v1: float(dy + h) / fsz,
+        x: dx, y: dy, w: w, h: h
+    }
+    ia.cache.put(key, rect)
+    return Some(rect)
+}
+
+fn downscaleRgbaHalf(w: int, h: int, rgba: &[byte]): []byte {
+    let nw = max(1, w / 2)
+    let nh = max(1, h / 2)
+    var out = array(nw * nh * 4, byte(0))
+    for y in 0..nh {
+        let sy = min(h - 1, y * 2)
+        for x in 0..nw {
+            let sx = min(w - 1, x * 2)
+            let si = (sy * w + sx) * 4
+            let di = (y * nw + x) * 4
+            out[di] = rgba[si]
+            out[di + 1] = rgba[si + 1]
+            out[di + 2] = rgba[si + 2]
+            out[di + 3] = rgba[si + 3]
+        }
+    }
+    return out
+}
+
+pub fn (fb: mut &VkFrameBuilder) releaseClientImageSlot(texSlot: int) {
+    if texSlot == 2 {
+        if fb.imgAtlas.liveCount > 0 { fb.imgAtlas.liveCount -= 1 }
+        if fb.imgAtlas.liveCount == 0 && fb.imgAtlas.count > 0 {
+            resetImageAtlas(mut &fb.imgAtlas)
+        }
+        return
+    }
+    let eIdx = texSlot - 3
+    if eIdx >= 0 && eIdx < len(fb.imgAtlasExtra) {
+        if fb.imgAtlasExtra[eIdx].liveCount > 0 { fb.imgAtlasExtra[eIdx].liveCount -= 1 }
+        if fb.imgAtlasExtra[eIdx].liveCount == 0 && fb.imgAtlasExtra[eIdx].count > 0 {
+            resetImageAtlas(mut &fb.imgAtlasExtra[eIdx])
+        }
+    }
 }
 
 pub fn (fb: mut &VkFrameBuilder) uploadClientImageAtlas(prevSlot: int, w: int, h: int, rgba: []byte): ImgAtlasRect {
     if w > 0 && h > 0 && w <= IMG_ATLAS_MAX_DIM && h <= IMG_ATLAS_MAX_DIM && len(rgba) >= w * h * 4 {
         let key = hashImageRgba(w, h, &rgba)
+        // 1. Check hash cache across Page 0 (texSlot 2) and Extra Pages 1..4 (texSlot 3..6)
+        var hitPage = -1
+        var hitRect = ImgAtlasRect{texSlot: 0, u0: 0.0f, v0: 0.0f, u1: 0.0f, v1: 0.0f, x: 0, y: 0, w: 0, h: 0}
         match fb.imgAtlas.cache.find(&key) {
             Some(existing) {
                 if existing.w == w && existing.h == h {
-                    return existing
+                    hitPage = 0
+                    hitRect = existing
                 }
             }
             None {}
         }
-        let sz = fb.imgAtlas.size
-        if len(fb.imgAtlas.pixels) == 0 {
-            fb.imgAtlas.pixels = array(sz * sz * 4, byte(0))
+        if hitPage == 0 {
+            fb.imgAtlas.liveCount += 1
+            return hitRect
         }
-        if fb.imgAtlas.x + w + 1 > sz {
-            fb.imgAtlas.x = 1
-            fb.imgAtlas.y += fb.imgAtlas.rowH + 1
-            fb.imgAtlas.rowH = 0
-        }
-        if fb.imgAtlas.y + h + 1 > sz {
-            fb.imgAtlas.overflowed = true
-            resetImageAtlas(mut &fb.imgAtlas)
-        }
-        let dx = fb.imgAtlas.x
-        let dy = fb.imgAtlas.y
-        let dstStride = sz * 4
-        let srcStride = w * 4
-        for row in 0..h {
-            let dstBase = (dy + row) * dstStride + dx * 4
-            let srcBase = row * srcStride
-            for k in 0..srcStride {
-                fb.imgAtlas.pixels[dstBase + k] = rgba[srcBase + k]
+        for pi in 0..len(fb.imgAtlasExtra) {
+            match fb.imgAtlasExtra[pi].cache.find(&key) {
+                Some(existing) {
+                    if existing.w == w && existing.h == h {
+                        hitPage = pi + 1
+                        hitRect = existing
+                    }
+                }
+                None {}
+            }
+            if hitPage > 0 {
+                fb.imgAtlasExtra[pi].liveCount += 1
+                return hitRect
             }
         }
-        fb.imgAtlas.x += w + 1
-        if h > fb.imgAtlas.rowH { fb.imgAtlas.rowH = h }
-        fb.imgAtlas.count += 1
-        fb.imgAtlas.dirty = true
-        let fsz = float(sz)
-        let rect = ImgAtlasRect{
-            texSlot: 2,
-            u0: float(dx) / fsz,
-            v0: float(dy) / fsz,
-            u1: float(dx + w) / fsz,
-            v1: float(dy + h) / fsz,
-            x: dx, y: dy, w: w, h: h
+        // 2. Try shelf-packing into Page 0, then Extra Pages 1..4 (5 pages x 2048x2048 = 20 MP!)
+        //    Never wipe a page that still holds live images!
+        var curW = w
+        var curH = h
+        var curRgba = rgba
+        var curKey = key
+        for attempt in 0..3 {
+            match tryPackIntoAtlasPage(mut &fb.imgAtlas, 2, curKey, curW, curH, &curRgba) {
+                Some(r) { return r }
+                None {}
+            }
+            for pi in 0..4 {
+                if pi >= len(fb.imgAtlasExtra) {
+                    append(mut &fb.imgAtlasExtra, newImgAtlas())
+                }
+                match tryPackIntoAtlasPage(mut &fb.imgAtlasExtra[pi], 3 + pi, curKey, curW, curH, &curRgba) {
+                    Some(r) { return r }
+                    None {}
+                }
+            }
+            // All 5 atlas pages (20 MP) are full of live images: box-downscale incoming image 2x
+            // to pack into remaining shelf gaps rather than wiping above-the-fold hero images!
+            if curW <= 32 || curH <= 32 { break }
+            curRgba = downscaleRgbaHalf(curW, curH, &curRgba)
+            curW = max(1, curW / 2)
+            curH = max(1, curH / 2)
+            curKey = hashImageRgba(curW, curH, &curRgba)
         }
-        fb.imgAtlas.cache.put(key, rect)
-        return rect
+        // Final non-destructive fallback: dedicated slot 7 (idx 5)
+        append(mut &fb.pendingImages, PendingImage{idx: 5, w: curW, h: curH, rgba: curRgba})
+        return ImgAtlasRect{
+            texSlot: 7, u0: 0.0f, v0: 0.0f, u1: 1.0f, v1: 1.0f, x: 0, y: 0, w: curW, h: curH
+        }
     }
-    // Dedicated slot fallback (texSlot 3..7) for giant images (>1024px wide or tall).
-    var idx = if prevSlot >= 3 && prevSlot <= 7 { prevSlot - 2 } else { -1 }
-    if idx < 1 || idx > 5 {
-        idx = 1 + (fb.nextDedicatedImgIdx % 5)
-        fb.nextDedicatedImgIdx += 1
-    }
-    append(mut &fb.pendingImages, PendingImage{idx: idx, w: w, h: h, rgba: rgba})
+    // Dedicated slot fallback (texSlot 7, idx 5) for giant images (>1024px wide or tall)
+    // so they never collide with multi-page atlas slots 2..6.
+    append(mut &fb.pendingImages, PendingImage{idx: 5, w: w, h: h, rgba: rgba})
     return ImgAtlasRect{
-        texSlot: 2 + idx, u0: 0.0f, v0: 0.0f, u1: 1.0f, v1: 1.0f, x: 0, y: 0, w: w, h: h
+        texSlot: 7, u0: 0.0f, v0: 0.0f, u1: 1.0f, v1: 1.0f, x: 0, y: 0, w: w, h: h
     }
 }
 
-pub fn (fb: mut &VkFrameBuilder) flushImageAtlas() {
-    if !fb.imgAtlas.dirty || len(fb.imgAtlas.pixels) == 0 { return }
-    let sz = fb.imgAtlas.size
+fn flushOneImageAtlasPage(pending: mut &[]PendingImage, ia: mut &ImgAtlas, texIdx: int) {
+    if !ia.dirty || len(ia.pixels) == 0 { return }
+    let sz = ia.size
     var replaced = false
-    for i in 0..len(fb.pendingImages) {
-        if fb.pendingImages[i].idx == 0 {
-            fb.pendingImages[i] = PendingImage{idx: 0, w: sz, h: sz, rgba: fb.imgAtlas.pixels.clone()}
+    for i in 0..len(pending) {
+        if pending[i].idx == texIdx {
+            pending[i] = PendingImage{idx: texIdx, w: sz, h: sz, rgba: ia.pixels.clone()}
             replaced = true
             break
         }
     }
     if !replaced {
-        append(mut &fb.pendingImages, PendingImage{idx: 0, w: sz, h: sz, rgba: fb.imgAtlas.pixels.clone()})
+        append(pending, PendingImage{idx: texIdx, w: sz, h: sz, rgba: ia.pixels.clone()})
     }
-    fb.imgAtlas.dirty = false
+    ia.dirty = false
+}
+
+pub fn (fb: mut &VkFrameBuilder) flushImageAtlas() {
+    flushOneImageAtlasPage(mut &fb.pendingImages, mut &fb.imgAtlas, 0)
+    for pi in 0..len(fb.imgAtlasExtra) {
+        flushOneImageAtlasPage(mut &fb.pendingImages, mut &fb.imgAtlasExtra[pi], 1 + pi)
+    }
 }
 
 pub fn (fb: mut &VkFrameBuilder) uploadClientImage(prevSlot: int, w: int, h: int, rgba: []byte): int {
