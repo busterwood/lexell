@@ -10,7 +10,7 @@ import "./js_value"
 
 const TK_EOF: byte = 0; const TK_IDENT: byte = 1; const TK_NUM: byte = 2; const TK_BIGINT: byte = 3
 const TK_STR: byte = 4; const TK_TMPL_NO_SUB: byte = 5; const TK_TMPL_HEAD: byte = 6
-const TK_TMPL_MIDDLE: byte = 7; const TK_TMPL_TAIL: byte = 8
+const TK_TMPL_MIDDLE: byte = 7; const TK_TMPL_TAIL: byte = 8; const TK_HASH_IDENT: byte = 9
 
 const TK_LPAREN: byte = 10; const TK_RPAREN: byte = 11; const TK_LBRACE: byte = 12; const TK_RBRACE: byte = 13
 const TK_LBRACK: byte = 14; const TK_RBRACK: byte = 15; const TK_SEMI: byte = 16; const TK_COMMA: byte = 17
@@ -41,13 +41,13 @@ const TK_EXTENDS: byte = 98; const TK_TRUE: byte = 99; const TK_FALSE: byte = 10
 const TK_IMPORT: byte = 102; const TK_EXPORT: byte = 103; const TK_DEBUGGER: byte = 104
 
 const LV_NONE: byte = 0; const LV_LOCAL: byte = 1; const LV_UPVAL: byte = 2
-const LV_GLOBAL: byte = 3; const LV_PROP: byte = 4; const LV_ELEM: byte = 5
+const LV_GLOBAL: byte = 3; const LV_PROP: byte = 4; const LV_ELEM: byte = 5; const LV_UPVAL_PROP: byte = 6
 
 type Token = value record { kind: byte; start: int; length: int; line: u32; hadNewline: bool; hasEscape: bool }
 type LexMark = value record { pos: int; line: u32; tok: Token }
 type RegexSpan = value record { patStart: int; patLen: int; flagsStart: int; flagsLen: int }
-type PreScanResult = value record { endPos: int; endLine: u32; ok: bool; mayCapture: bool }
-type LocalVar = value record { name: str; reg: byte; depth: int; isConst: bool; isCaptured: bool }
+type PreScanResult = value record { endPos: int; endLine: u32; ok: bool; mayCapture: bool; hasSpread: bool; commaCount: int }
+type LocalVar = value record { name: str; reg: byte; depth: int; isConst: bool; isCaptured: bool; isSpilled: bool }
 type TryFinallyCtx = value record { finPos: int; finLine: u32 }
 type DestructParam = value record { pos: int; line: u32; reg: byte; hasDefault: bool; defPos: int; defLine: u32 }
 type LVal = value record { kind: byte; reg: byte; objReg: byte; keyReg: byte; idx: u16 }
@@ -62,7 +62,7 @@ type FnCompiler = record {
     code: []u32; hoistCode: []u32; consts: []js_value.JsVal
     constMap: FastMap[u64, u16]; strConstMap: FastMap[str, u16]
     icSlots: []js_value.IcSlot; upvalDescs: []u32; lineTable: []u32
-    locals: []LocalVar; scopeDepth: int; nextReg: int; maxReg: int
+    locals: []LocalVar; scopeDepth: int; nextReg: int; maxReg: int; spillReg: byte
     tryDepth: int; loops: []LoopCtx; finStack: []TryFinallyCtx; pendingLabel: str
 }
 
@@ -169,6 +169,25 @@ fn classifyKeyword(src: &[byte], start: int, n: int): byte {
 
 // ---------------------------------------------------------------- Zero-Copy Lexer
 
+fn hexByteStr(b: byte): str {
+    let hex = "0123456789ABCDEF"
+    var s = "0x"
+    s.addByte(strByte(hex, int(b >> 4)))
+    s.addByte(strByte(hex, int(b & byte(0xF))))
+    return s
+}
+
+fn srcSnippet(src: &[byte], pos: int, n: int): str {
+    let lo = if pos - 16 > 0 { pos - 16 } else { 0 }
+    let hi = if pos + 24 < n { pos + 24 } else { n }
+    var out = ""
+    for i in lo..hi {
+        let c = src[i]
+        if c >= byte(32) && c < byte(127) { out.addByte(c) } else { out.addByte(byte(' ')) }
+    }
+    return out
+}
+
 fn (p: mut &Parser) fail(msg: &str) {
     if !p.hasErr {
         p.hasErr = true
@@ -178,8 +197,14 @@ fn (p: mut &Parser) fail(msg: &str) {
 
 fn (p: &Parser) saveMark(): LexMark { return LexMark{pos: p.pos, line: p.line, tok: p.tok} }
 fn (p: mut &Parser) restoreMark(m: LexMark) { p.pos = m.pos; p.line = m.line; p.tok = m.tok }
-fn tokStr(src: &[byte], t: Token): str { return if t.length <= 0 { "" } else { strFromBytes(&src[t.start .. t.start + t.length]) } }
-fn tokEq(src: &[byte], t: Token, s: &str): bool { return sliceEqAscii(src, t.start, t.length, s) }
+fn tokStr(src: &[byte], t: Token): str {
+    if t.length <= 0 { return "" }
+    if t.hasEscape && (t.kind == TK_IDENT || t.kind == TK_HASH_IDENT) {
+        return decodeJsString(src, t.start, t.length)
+    }
+    return strFromBytes(&src[t.start .. t.start + t.length])
+}
+fn tokEq(src: &[byte], t: Token, s: &str): bool { return !t.hasEscape && sliceEqAscii(src, t.start, t.length, s) }
 
 fn (p: mut &Parser) scanStringBody(src: &[byte], quote: byte): bool {
     var hasEsc = false
@@ -234,9 +259,28 @@ fn (p: mut &Parser) scanTemplatePart(src: &[byte], isHead: bool, hadNl: bool) {
     p.tok = Token{kind: TK_EOF, start: p.pos, length: 0, line: p.line, hadNewline: hadNl, hasEscape: false}
 }
 
+fn scanIdentEscape(src: &[byte], pos: int, n: int): int {
+    if pos + 1 >= n || src[pos] != byte(92) || src[pos + 1] != byte(117) { return -1 }
+    if pos + 2 < n && src[pos + 2] == byte(123) {
+        var i = pos + 3
+        var digits = 0
+        while i < n && src[i] != byte(125) {
+            if hexVal(src[i]) < 0 { return -1 }
+            digits += 1; i += 1
+        }
+        if digits > 0 && i < n && src[i] == byte(125) { return i + 1 }
+        return -1
+    }
+    if pos + 5 < n && hexVal(src[pos + 2]) >= 0 && hexVal(src[pos + 3]) >= 0 && hexVal(src[pos + 4]) >= 0 && hexVal(src[pos + 5]) >= 0 {
+        return pos + 6
+    }
+    return -1
+}
+
 fn (p: mut &Parser) nextToken(src: &[byte]) {
     let n = p.srcLen
     var hadNl = false
+    let startedAtZero = p.pos == 0
     while p.pos < n {
         let b = src[p.pos]
         if b == byte(32) || b == byte(9) || b == byte(11) || b == byte(12) { p.pos += 1; continue }
@@ -244,6 +288,15 @@ fn (p: mut &Parser) nextToken(src: &[byte]) {
         if b == byte(13) {
             p.pos += 1; if p.pos < n && src[p.pos] == byte(10) { p.pos += 1 }
             p.line += u32(1); hadNl = true; continue
+        }
+        if b == byte(0xEF) && p.pos + 2 < n && src[p.pos + 1] == byte(0xBB) && src[p.pos + 2] == byte(0xBF) {
+            p.pos += 3; continue
+        }
+        if b == byte(0xC2) && p.pos + 1 < n && src[p.pos + 1] == byte(0xA0) {
+            p.pos += 2; continue
+        }
+        if b == byte(0xE2) && p.pos + 2 < n && src[p.pos + 1] == byte(0x80) && (src[p.pos + 2] == byte(0xA8) || src[p.pos + 2] == byte(0xA9)) {
+            p.pos += 3; p.line += u32(1); hadNl = true; continue
         }
         if b == byte(47) && p.pos + 1 < n {
             let b1 = src[p.pos + 1]
@@ -264,6 +317,16 @@ fn (p: mut &Parser) nextToken(src: &[byte]) {
                 continue
             }
         }
+        if b == byte(60) && p.pos + 3 < n && src[p.pos + 1] == byte(33) && src[p.pos + 2] == byte(45) && src[p.pos + 3] == byte(45) {
+            p.pos += 4
+            while p.pos < n && src[p.pos] != byte(10) && src[p.pos] != byte(13) { p.pos += 1 }
+            continue
+        }
+        if (hadNl || startedAtZero) && b == byte(45) && p.pos + 2 < n && src[p.pos + 1] == byte(45) && src[p.pos + 2] == byte(62) {
+            p.pos += 3
+            while p.pos < n && src[p.pos] != byte(10) && src[p.pos] != byte(13) { p.pos += 1 }
+            continue
+        }
         if b == byte(35) && p.pos == 0 && p.pos + 1 < n && src[1] == byte(33) {
             p.pos += 2; while p.pos < n && src[p.pos] != byte(10) && src[p.pos] != byte(13) { p.pos += 1 }; continue
         }
@@ -278,11 +341,36 @@ fn (p: mut &Parser) nextToken(src: &[byte]) {
     let startLine = p.line
     let b = src[p.pos]
 
-    if isIdentStart(b) {
-        p.pos += 1
-        while p.pos < n && isIdentCont(src[p.pos]) { p.pos += 1 }
+    if b == byte(35) && p.pos + 1 < n {
+        let nb = src[p.pos + 1]
+        if isIdentStart(nb) || scanIdentEscape(src, p.pos + 1, n) > 0 {
+            p.pos += 1
+            var hasEsc = false
+            while p.pos < n {
+                if isIdentCont(src[p.pos]) { p.pos += 1 }
+                else if src[p.pos] == byte(92) {
+                    let ep = scanIdentEscape(src, p.pos, n)
+                    if ep > 0 { hasEsc = true; p.pos = ep } else { break }
+                } else { break }
+            }
+            p.tok = Token{kind: TK_HASH_IDENT, start: start, length: p.pos - start, line: startLine, hadNewline: hadNl, hasEscape: hasEsc}
+            return
+        }
+    }
+
+    if isIdentStart(b) || (b == byte(92) && scanIdentEscape(src, p.pos, n) > 0) {
+        var hasEsc = false
+        if b == byte(92) { p.pos = scanIdentEscape(src, p.pos, n); hasEsc = true } else { p.pos += 1 }
+        while p.pos < n {
+            if isIdentCont(src[p.pos]) { p.pos += 1 }
+            else if src[p.pos] == byte(92) {
+                let ep = scanIdentEscape(src, p.pos, n)
+                if ep > 0 { hasEsc = true; p.pos = ep } else { break }
+            } else { break }
+        }
         let tlen = p.pos - start
-        p.tok = Token{kind: classifyKeyword(src, start, tlen), start: start, length: tlen, line: startLine, hadNewline: hadNl, hasEscape: false}
+        let k = if hasEsc { TK_IDENT } else { classifyKeyword(src, start, tlen) }
+        p.tok = Token{kind: k, start: start, length: tlen, line: startLine, hadNewline: hadNl, hasEscape: hasEsc}
         return
     }
 
@@ -399,7 +487,9 @@ fn (p: mut &Parser) nextToken(src: &[byte]) {
             } else if b2 == byte(61) { p.pos += 2; k = TK_SHR_EQ } else { p.pos += 1; k = TK_SHR }
         } else if b1 == byte(61) { p.pos += 1; k = TK_GE } else { k = TK_GT }
     } else {
-        p.fail("unexpected character")
+        var chStr = ""
+        if b >= byte(32) && b < byte(127) { chStr.addByte(b) } else { chStr = "?" }
+        p.fail("unexpected character '" + chStr + "' (" + hexByteStr(b) + ") near \"" + srcSnippet(src, start, n) + "\"")
         k = TK_EOF
     }
     p.tok = Token{kind: k, start: start, length: p.pos - start, line: startLine, hadNewline: hadNl, hasEscape: false}
@@ -549,79 +639,280 @@ fn (p: &Parser) matchesEnclosingLocal(src: &[byte], start: int, length: int): bo
     return false
 }
 
+const DELIM_PAREN: byte = 1; const DELIM_CTRL_PAREN: byte = 2
+const DELIM_BRACK: byte = 3; const DELIM_BRACE: byte = 4; const DELIM_TMPL: byte = 5
+
+fn isCtrlParenKw(src: &[byte], start: int, n: int): bool {
+    if n == 2 { return sliceEqAscii(src, start, n, "if") }
+    if n == 3 { return sliceEqAscii(src, start, n, "for") }
+    if n == 4 { return sliceEqAscii(src, start, n, "with") }
+    if n == 5 { return sliceEqAscii(src, start, n, "while") }
+    return false
+}
+
+fn isRegexPreKw(src: &[byte], start: int, n: int): bool {
+    if n == 2 { return sliceEqAscii(src, start, n, "in") || sliceEqAscii(src, start, n, "of") || sliceEqAscii(src, start, n, "do") }
+    if n == 3 { return sliceEqAscii(src, start, n, "new") }
+    if n == 4 { return sliceEqAscii(src, start, n, "case") || sliceEqAscii(src, start, n, "void") || sliceEqAscii(src, start, n, "else") }
+    if n == 5 { return sliceEqAscii(src, start, n, "throw") || sliceEqAscii(src, start, n, "await") || sliceEqAscii(src, start, n, "yield") }
+    if n == 6 { return sliceEqAscii(src, start, n, "return") || sliceEqAscii(src, start, n, "typeof") || sliceEqAscii(src, start, n, "delete") }
+    if n == 10 { return sliceEqAscii(src, start, n, "instanceof") }
+    return false
+}
+
+fn scanTemplateChunkRaw(src: &[byte], n: int, i: mut &int, ln: mut &u32): bool {
+    while i < n {
+        let sb = src[i]
+        if sb == byte(92) {
+            i += 1
+            if i < n {
+                if src[i] == byte(10) { ln += u32(1) }
+                else if src[i] == byte(13) { ln += u32(1); if i + 1 < n && src[i + 1] == byte(10) { i += 1 } }
+                i += 1
+            }
+            continue
+        }
+        if sb == byte(96) { i += 1; return false }
+        if sb == byte(36) && i + 1 < n && src[i + 1] == byte(123) { i += 2; return true }
+        if sb == byte(10) { ln += u32(1) }
+        i += 1
+    }
+    return false
+}
+
 fn (p: &Parser) fastSkipBalanced(src: &[byte], openPos: int, openLine: u32, openCh: byte, closeCh: byte, checkOuter: bool): PreScanResult {
     let n = p.srcLen
     var i = openPos + 1
     var ln = openLine
-    var depth = 1
     var mayCap = false
-    while i < n && depth > 0 {
+    var hasSpread = false
+    var commas = 0
+    var allowsRegex = true
+    var prevWasCtrlKw = false
+    var prevWasDot = false
+    var atLineStart = false
+    let initDelim = if openCh == byte(40) { DELIM_PAREN } else if openCh == byte(91) { DELIM_BRACK } else { DELIM_BRACE }
+    var stack: []byte = withCapacity(16)
+    append(mut &stack, initDelim)
+
+    while i < n && len(stack) > 0 {
         let b = src[i]
-        if b == openCh { depth += 1; i += 1 }
-        else if b == closeCh {
-            depth -= 1; i += 1
-            if depth == 0 { return PreScanResult{endPos: i, endLine: ln, ok: true, mayCapture: mayCap} }
-        } else if b == byte(10) { ln += u32(1); i += 1 }
-        else if b == byte(34) || b == byte(39) || b == byte(96) {
-            let q = b; i += 1; var tmplBrace = 0
-            while i < n {
-                let sb = src[i]; i += 1
-                if sb == byte(92) { if i < n { if src[i] == byte(10) { ln += u32(1) }; i += 1 }; continue }
-                if sb == byte(10) { ln += u32(1) }
-                if q == byte(96) {
-                    if sb == byte(36) && i < n && src[i] == byte(123) { tmplBrace += 1; i += 1 }
-                    else if tmplBrace > 0 {
-                        if sb == byte(123) { tmplBrace += 1 }
-                        else if sb == byte(125) { tmplBrace -= 1 }
-                        else if checkOuter && !mayCap && isIdentStart(sb) {
-                            let idStart = i - 1
-                            while i < n && isIdentCont(src[i]) { i += 1 }
-                            if p.matchesEnclosingLocal(src, idStart, i - idStart) { mayCap = true }
-                        }
-                    } else if sb == byte(96) { break }
-                } else if sb == q { break }
+        if b == byte(32) || b == byte(9) || b == byte(11) || b == byte(12) { i += 1; continue }
+        if b == byte(10) { ln += u32(1); i += 1; atLineStart = true; continue }
+        if b == byte(13) {
+            i += 1; if i < n && src[i] == byte(10) { i += 1 }
+            ln += u32(1); atLineStart = true; continue
+        }
+        if b == byte(0xEF) && i + 2 < n && src[i + 1] == byte(0xBB) && src[i + 2] == byte(0xBF) { i += 3; continue }
+        if b == byte(0xC2) && i + 1 < n && src[i + 1] == byte(0xA0) { i += 2; continue }
+        if b == byte(0xE2) && i + 2 < n && src[i + 1] == byte(0x80) && (src[i + 2] == byte(0xA8) || src[i + 2] == byte(0xA9)) {
+            i += 3; ln += u32(1); atLineStart = true; continue
+        }
+
+        // Line / block comments and regex vs division
+        if b == byte(47) {
+            if i + 1 < n && src[i + 1] == byte(47) {
+                i += 2; while i < n && src[i] != byte(10) && src[i] != byte(13) { i += 1 }; continue
             }
-        } else if b == byte(47) && i + 1 < n {
-            let b1 = src[i + 1]
-            if b1 == byte(47) { i += 2; while i < n && src[i] != byte(10) && src[i] != byte(13) { i += 1 } }
-            else if b1 == byte(42) {
+            if i + 1 < n && src[i + 1] == byte(42) {
                 i += 2
                 while i + 1 < n {
                     if src[i] == byte(42) && src[i + 1] == byte(47) { i += 2; break }
-                    if src[i] == byte(10) { ln += u32(1) }
+                    if src[i] == byte(10) { ln += u32(1); atLineStart = true }
                     i += 1
                 }
-            } else {
-                var prev = byte(0); var pi = i - 1
-                while pi >= openPos {
-                    let pb = src[pi]
-                    if pb != byte(32) && pb != byte(9) && pb != byte(10) && pb != byte(13) { prev = pb; break }
-                    pi -= 1
+                continue
+            }
+            if allowsRegex {
+                i += 1; var inCls = false
+                while i < n {
+                    let rb = src[i]
+                    if rb == byte(92) {
+                        i += 1; if i < n && src[i] != byte(10) && src[i] != byte(13) { i += 1 }
+                        continue
+                    }
+                    if rb == byte(91) { inCls = true; i += 1; continue }
+                    if rb == byte(93) { inCls = false; i += 1; continue }
+                    if rb == byte(47) && !inCls {
+                        i += 1
+                        while i < n && isIdentCont(src[i]) { i += 1 }
+                        break
+                    }
+                    if rb == byte(10) || rb == byte(13) { break }
+                    i += 1
                 }
-                let isRe = prev == byte(0) || prev == byte(40) || prev == byte(91) || prev == byte(123) ||
-                           prev == byte(44) || prev == byte(59) || prev == byte(58) || prev == byte(61) ||
-                           prev == byte(33) || prev == byte(38) || prev == byte(124) || prev == byte(63) ||
-                           prev == byte(43) || prev == byte(45) || prev == byte(42) || prev == byte(126)
-                if isRe {
-                    i += 1; var inCls = false
-                    while i < n {
-                        let rb = src[i]
-                        if rb == byte(92) { i += 2; continue }
-                        if rb == byte(91) { inCls = true; i += 1; continue }
-                        if rb == byte(93) { inCls = false; i += 1; continue }
-                        if rb == byte(47) && !inCls { i += 1; break }
-                        if rb == byte(10) || rb == byte(13) { break }
+                allowsRegex = false; prevWasCtrlKw = false; prevWasDot = false; atLineStart = false
+                continue
+            }
+            if i + 1 < n && src[i + 1] == byte(61) { i += 2 } else { i += 1 }
+            allowsRegex = true; prevWasCtrlKw = false; prevWasDot = false; atLineStart = false
+            continue
+        }
+
+        // HTML comments <!-- and line-start -->
+        if b == byte(60) && i + 3 < n && src[i + 1] == byte(33) && src[i + 2] == byte(45) && src[i + 3] == byte(45) {
+            i += 4; while i < n && src[i] != byte(10) && src[i] != byte(13) { i += 1 }; continue
+        }
+        if atLineStart && b == byte(45) && i + 2 < n && src[i + 1] == byte(45) && src[i + 2] == byte(62) {
+            i += 3; while i < n && src[i] != byte(10) && src[i] != byte(13) { i += 1 }; continue
+        }
+
+        atLineStart = false
+
+        // Strings
+        if b == byte(34) || b == byte(39) {
+            let q = b; i += 1
+            while i < n {
+                let sb = src[i]; i += 1
+                if sb == byte(92) {
+                    if i < n {
+                        if src[i] == byte(10) { ln += u32(1) }
+                        else if src[i] == byte(13) { ln += u32(1); if i + 1 < n && src[i + 1] == byte(10) { i += 1 } }
                         i += 1
                     }
-                } else { i += 1 }
+                    continue
+                }
+                if sb == q { break }
+                if sb == byte(10) || sb == byte(13) { break }
             }
-        } else if checkOuter && !mayCap && isIdentStart(b) {
-            let idStart = i; i += 1
-            while i < n && isIdentCont(src[i]) { i += 1 }
-            if p.matchesEnclosingLocal(src, idStart, i - idStart) { mayCap = true }
-        } else { i += 1 }
+            allowsRegex = false; prevWasCtrlKw = false; prevWasDot = false
+            continue
+        }
+
+        // Template literals (supports arbitrarily nested ${...} with regexes/strings/templates)
+        if b == byte(96) {
+            i += 1
+            if scanTemplateChunkRaw(src, n, mut &i, mut &ln) {
+                append(mut &stack, DELIM_TMPL)
+                allowsRegex = true
+            } else {
+                allowsRegex = false
+            }
+            prevWasCtrlKw = false; prevWasDot = false
+            continue
+        }
+
+        // Delimiters
+        if b == byte(40) {
+            append(mut &stack, if prevWasCtrlKw && !prevWasDot { DELIM_CTRL_PAREN } else { DELIM_PAREN })
+            i += 1; allowsRegex = true; prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+        if b == byte(41) {
+            let popped = pop(mut &stack)
+            i += 1
+            if len(stack) == 0 {
+                return PreScanResult{endPos: i, endLine: ln, ok: closeCh == byte(41), mayCapture: mayCap, hasSpread: hasSpread, commaCount: commas}
+            }
+            allowsRegex = popped == DELIM_CTRL_PAREN
+            prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+        if b == byte(91) {
+            append(mut &stack, DELIM_BRACK)
+            i += 1; allowsRegex = true; prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+        if b == byte(93) {
+            let _popped = pop(mut &stack)
+            i += 1
+            if len(stack) == 0 {
+                return PreScanResult{endPos: i, endLine: ln, ok: closeCh == byte(93), mayCapture: mayCap, hasSpread: hasSpread, commaCount: commas}
+            }
+            allowsRegex = false; prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+        if b == byte(123) {
+            append(mut &stack, DELIM_BRACE)
+            i += 1; allowsRegex = true; prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+        if b == byte(125) {
+            let popped = pop(mut &stack)
+            i += 1
+            if len(stack) == 0 {
+                return PreScanResult{endPos: i, endLine: ln, ok: closeCh == byte(125), mayCapture: mayCap, hasSpread: hasSpread, commaCount: commas}
+            }
+            if popped == DELIM_TMPL {
+                if scanTemplateChunkRaw(src, n, mut &i, mut &ln) {
+                    append(mut &stack, DELIM_TMPL)
+                    allowsRegex = true
+                } else {
+                    allowsRegex = false
+                }
+            } else {
+                allowsRegex = true
+            }
+            prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+
+        // Private identifiers (#name)
+        if b == byte(35) && i + 1 < n && (isIdentStart(src[i + 1]) || scanIdentEscape(src, i + 1, n) > 0) {
+            i += 1
+            while i < n {
+                if isIdentCont(src[i]) { i += 1 }
+                else if src[i] == byte(92) { let ep = scanIdentEscape(src, i, n); if ep > 0 { i = ep } else { break } }
+                else { break }
+            }
+            allowsRegex = false; prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+
+        // Identifiers & keywords (including \u escapes)
+        if isIdentStart(b) || (b == byte(92) && scanIdentEscape(src, i, n) > 0) {
+            let idStart = i
+            var hadEsc = false
+            if b == byte(92) { i = scanIdentEscape(src, i, n); hadEsc = true } else { i += 1 }
+            while i < n {
+                if isIdentCont(src[i]) { i += 1 }
+                else if src[i] == byte(92) { let ep = scanIdentEscape(src, i, n); if ep > 0 { hadEsc = true; i = ep } else { break } }
+                else { break }
+            }
+            let idLen = i - idStart
+            if checkOuter && !mayCap && !prevWasDot && p.matchesEnclosingLocal(src, idStart, idLen) { mayCap = true }
+            if !prevWasDot && !hadEsc {
+                if isCtrlParenKw(src, idStart, idLen) { prevWasCtrlKw = true; allowsRegex = false }
+                else if isRegexPreKw(src, idStart, idLen) { prevWasCtrlKw = false; allowsRegex = true }
+                else { prevWasCtrlKw = false; allowsRegex = false }
+            } else {
+                prevWasCtrlKw = false; allowsRegex = false
+            }
+            prevWasDot = false; continue
+        }
+
+        // Numbers & BigInts
+        if isDigit(b) {
+            i += 1
+            while i < n && (isIdentCont(src[i]) || src[i] == byte(46)) {
+                if (src[i] == byte(101) || src[i] == byte(69)) && i + 1 < n && (src[i + 1] == byte(43) || src[i + 1] == byte(45)) { i += 2 }
+                else { i += 1 }
+            }
+            allowsRegex = false; prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+
+        // Dot / Spread / Number starting with dot
+        if b == byte(46) {
+            if i + 2 < n && src[i + 1] == byte(46) && src[i + 2] == byte(46) {
+                if len(stack) == 1 { hasSpread = true }
+                i += 3; allowsRegex = true; prevWasCtrlKw = false; prevWasDot = false; continue
+            }
+            if i + 1 < n && isDigit(src[i + 1]) {
+                i += 2
+                while i < n && isIdentCont(src[i]) {
+                    if (src[i] == byte(101) || src[i] == byte(69)) && i + 1 < n && (src[i + 1] == byte(43) || src[i + 1] == byte(45)) { i += 2 }
+                    else { i += 1 }
+                }
+                allowsRegex = false; prevWasCtrlKw = false; prevWasDot = false; continue
+            }
+            i += 1; allowsRegex = false; prevWasCtrlKw = false; prevWasDot = true; continue
+        }
+
+        // ++ / -- vs + / -
+        if (b == byte(43) || b == byte(45)) && i + 1 < n && src[i + 1] == b {
+            i += 2; allowsRegex = false; prevWasCtrlKw = false; prevWasDot = false; continue
+        }
+
+        // Comma at top level
+        if b == byte(44) && len(stack) == 1 { commas += 1 }
+
+        // All other operators & punctuators allow a following regex literal
+        i += 1; allowsRegex = true; prevWasCtrlKw = false; prevWasDot = false
     }
-    return PreScanResult{endPos: i, endLine: ln, ok: false, mayCapture: mayCap}
+    return PreScanResult{endPos: i, endLine: ln, ok: false, mayCapture: mayCap, hasSpread: hasSpread, commaCount: commas}
 }
 
 fn (p: &Parser) isArrowParen(src: &[byte]): bool {
@@ -648,12 +939,58 @@ fn (p: mut &Parser) peekNextToken(src: &[byte]): Token {
 
 fn (p: mut &Parser) peekNextKind(src: &[byte]): byte { return p.peekNextToken(src).kind }
 
+fn (p: mut &Parser) skipTemplateFromHead(src: &[byte]) {
+    // Current token is TK_TMPL_HEAD; p.pos is right after "${".
+    while true {
+        let skip = p.fastSkipBalanced(src, p.pos - 1, p.line, byte(123), byte(125), false)
+        if !skip.ok { p.pos = p.srcLen; p.nextToken(src); return }
+        p.pos = skip.endPos; p.line = skip.endLine
+        var i = p.pos; var ln = p.line
+        let hasMore = scanTemplateChunkRaw(src, p.srcLen, mut &i, mut &ln)
+        p.pos = i; p.line = ln
+        if !hasMore { p.nextToken(src); return }
+    }
+}
+
+fn tokAllowsRegexAfter(src: &[byte], t: Token): bool {
+    let k = t.kind
+    if k == TK_IDENT { return isRegexPreKw(src, t.start, t.length) }
+    if k == TK_NUM || k == TK_BIGINT || k == TK_STR || k == TK_TMPL_NO_SUB || k == TK_TMPL_TAIL ||
+       k == TK_HASH_IDENT || k == TK_TRUE || k == TK_FALSE || k == TK_NULL || k == TK_THIS ||
+       k == TK_SUPER || k == TK_RBRACK || k == TK_RPAREN || k == TK_INC || k == TK_DEC || k == TK_DOT {
+        return false
+    }
+    return true
+}
+
 fn (p: mut &Parser) skipUntilBalanced(src: &[byte], stopA: byte, stopB: byte) {
-    var d = 0
+    var allowsRegex = true
+    var prevWasCtrl = false
+    var prevWasDot = false
     while p.tok.kind != TK_EOF {
-        if d == 0 && (p.tok.kind == stopA || p.tok.kind == stopB) { break }
-        if p.tok.kind == TK_LPAREN || p.tok.kind == TK_LBRACK || p.tok.kind == TK_LBRACE { d += 1 }
-        else if p.tok.kind == TK_RPAREN || p.tok.kind == TK_RBRACK || p.tok.kind == TK_RBRACE { d -= 1 }
+        let k = p.tok.kind
+        if k == stopA || k == stopB { break }
+        if k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE {
+            let oCh = if k == TK_LPAREN { byte(40) } else if k == TK_LBRACK { byte(91) } else { byte(123) }
+            let cCh = if k == TK_LPAREN { byte(41) } else if k == TK_LBRACK { byte(93) } else { byte(125) }
+            let wasCtrl = k == TK_LPAREN && prevWasCtrl && !prevWasDot
+            let skip = p.fastSkipBalanced(src, p.tok.start, p.tok.line, oCh, cCh, false)
+            if !skip.ok { p.pos = p.srcLen; p.nextToken(src); break }
+            p.pos = skip.endPos; p.line = skip.endLine; p.nextToken(src)
+            allowsRegex = (k == TK_LBRACE) || wasCtrl
+            prevWasCtrl = false; prevWasDot = false; continue
+        }
+        if k == TK_TMPL_HEAD {
+            p.skipTemplateFromHead(src)
+            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; continue
+        }
+        if (k == TK_SLASH || k == TK_SLASH_EQ) && allowsRegex {
+            let _re = p.lexRegexLiteral(src)
+            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; continue
+        }
+        prevWasCtrl = !prevWasDot && (k == TK_IF || k == TK_WHILE || k == TK_FOR || (k == TK_IDENT && tokEq(src, p.tok, "with")))
+        allowsRegex = if prevWasDot { false } else { tokAllowsRegexAfter(src, p.tok) }
+        prevWasDot = k == TK_DOT
         p.nextToken(src)
     }
 }
@@ -665,7 +1002,7 @@ fn newFnCompiler(protoIdx: u32, namePropId: u32, flags: u16, isScript: bool): Fn
         protoIdx: protoIdx, namePropId: namePropId, paramCount: u16(0), flags: flags, isScript: isScript,
         code: withCapacity(32), hoistCode: [], consts: [], constMap: newFastMap(), strConstMap: newFastMap(),
         icSlots: [], upvalDescs: [], lineTable: withCapacity(32), locals: [], scopeDepth: 0,
-        nextReg: 1, maxReg: 1, tryDepth: 0, loops: [], finStack: [], pendingLabel: ""
+        nextReg: 1, maxReg: 1, spillReg: byte(0), tryDepth: 0, loops: [], finStack: [], pendingLabel: ""
     }
 }
 
@@ -871,6 +1208,16 @@ fn (p: mut &Parser) endScope() {
     p.fns[fi].nextReg = highest
 }
 
+fn (p: mut &Parser) ensureSpillReg(): byte {
+    let fi = p.curFn
+    if p.fns[fi].spillReg != byte(0) { return p.fns[fi].spillReg }
+    let sr = p.allocReg()
+    p.fns[fi].spillReg = sr
+    append(mut &p.fns[fi].locals, LocalVar{name: "__lexjs_spill__", reg: sr, depth: 0, isConst: false, isCaptured: false, isSpilled: false})
+    p.emitHoist(js_value.packABx(js_value.OP_NEW_OBJ, sr, u16(0)))
+    return sr
+}
+
 fn (p: mut &Parser) declareLocal(name: &str, isConst: bool): byte {
     let fi = p.curFn
     let depth = p.fns[fi].scopeDepth
@@ -879,8 +1226,13 @@ fn (p: mut &Parser) declareLocal(name: &str, isConst: bool): byte {
         if p.fns[fi].locals[i].name == name { return p.fns[fi].locals[i].reg }
         i -= 1
     }
+    if p.fns[fi].nextReg >= 180 {
+        let sr = p.ensureSpillReg()
+        append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: sr, depth: depth, isConst: isConst, isCaptured: false, isSpilled: true})
+        return sr
+    }
     let r = p.allocReg()
-    append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: depth, isConst: isConst, isCaptured: false})
+    append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: depth, isConst: isConst, isCaptured: false, isSpilled: false})
     return r
 }
 
@@ -889,9 +1241,19 @@ fn (p: mut &Parser) declareVarLocal(name: &str): byte {
     for i in 0..len(p.fns[fi].locals) {
         if p.fns[fi].locals[i].depth == 0 && p.fns[fi].locals[i].name == name { return p.fns[fi].locals[i].reg }
     }
+    if p.fns[fi].nextReg >= 180 {
+        let sr = p.ensureSpillReg()
+        append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: sr, depth: 0, isConst: false, isCaptured: false, isSpilled: true})
+        return sr
+    }
     let r = p.allocReg()
-    append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: 0, isConst: false, isCaptured: false})
+    append(mut &p.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: 0, isConst: false, isCaptured: false, isSpilled: false})
     return r
+}
+
+fn (p: &Parser) isLocalSpilled(name: &str): bool {
+    let idx = p.findLocalIn(p.curFn, name)
+    return idx >= 0 && p.fns[p.curFn].locals[idx].isSpilled
 }
 
 fn (p: &Parser) findLocalIn(fi: int, name: &str): int {
@@ -913,11 +1275,22 @@ fn (p: mut &Parser) resolveUpval(fi: int, name: &str): int {
     let parent = fi - 1
     let locIdx = p.findLocalIn(parent, name)
     if locIdx >= 0 {
+        if p.fns[parent].locals[locIdx].isSpilled {
+            let sIdx = p.findLocalIn(parent, "__lexjs_spill__")
+            if sIdx >= 0 {
+                p.fns[parent].locals[sIdx].isCaptured = true
+                return int(p.addUpvalDesc(fi, u32(0x80000000) | u32(p.fns[parent].locals[sIdx].reg))) | 0x40000000
+            }
+        }
         p.fns[parent].locals[locIdx].isCaptured = true
         return int(p.addUpvalDesc(fi, u32(0x80000000) | u32(p.fns[parent].locals[locIdx].reg)))
     }
     let pUv = p.resolveUpval(parent, name)
-    return if pUv >= 0 { int(p.addUpvalDesc(fi, u32(pUv))) } else { -1 }
+    if pUv < 0 { return -1 }
+    let isSp = (pUv & 0x40000000) != 0
+    let rawUv = pUv & 0x3FFFFFFF
+    let idx = int(p.addUpvalDesc(fi, u32(rawUv)))
+    return if isSp { idx | 0x40000000 } else { idx }
 }
 
 fn (p: mut &Parser) resolveIdent(h: mut &js_value.JsHeap, src: &[byte], t: Token): LVal {
@@ -925,17 +1298,31 @@ fn (p: mut &Parser) resolveIdent(h: mut &js_value.JsHeap, src: &[byte], t: Token
     let fi = p.curFn
     let locIdx = p.findLocalIn(fi, &name)
     if locIdx >= 0 {
+        if p.fns[fi].locals[locIdx].isSpilled {
+            let cIdx = p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape)
+            return LVal{kind: LV_PROP, reg: byte(0), objReg: p.fns[fi].locals[locIdx].reg, keyReg: byte(0), idx: cIdx}
+        }
         return LVal{kind: LV_LOCAL, reg: p.fns[fi].locals[locIdx].reg, objReg: byte(0), keyReg: byte(0), idx: u16(0)}
     }
     let uv = p.resolveUpval(fi, &name)
-    if uv >= 0 { return LVal{kind: LV_UPVAL, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: u16(uv)} }
-    let cIdx = p.addSpanStrConst(h, src, t.start, t.length, false)
+    if uv >= 0 {
+        if (uv & 0x40000000) != 0 {
+            let cIdx = p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape)
+            return LVal{kind: LV_UPVAL_PROP, reg: byte(uv & 0xFF), objReg: byte(0), keyReg: byte(0), idx: cIdx}
+        }
+        return LVal{kind: LV_UPVAL, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: u16(uv)}
+    }
+    let cIdx = p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape)
     return LVal{kind: LV_GLOBAL, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: cIdx}
 }
 
 fn (p: mut &Parser) emitLoadLVal(lv: LVal, dst: byte) {
     if lv.kind == LV_LOCAL { if dst != lv.reg { p.emit3(js_value.OP_MOV, dst, lv.reg, byte(0)) } }
     else if lv.kind == LV_UPVAL { p.emitBx(js_value.OP_GET_UPVAL, dst, lv.idx) }
+    else if lv.kind == LV_UPVAL_PROP {
+        p.emitBx(js_value.OP_GET_UPVAL, dst, u16(lv.reg))
+        p.emitPropIc(js_value.OP_GET_PROP_IC, dst, dst, byte(0), lv.idx)
+    }
     else if lv.kind == LV_GLOBAL { p.emitPropIc(js_value.OP_GET_GLOBAL_IC, dst, byte(0), byte(0), lv.idx) }
     else if lv.kind == LV_PROP { p.emitPropIc(js_value.OP_GET_PROP_IC, dst, lv.objReg, byte(0), lv.idx) }
     else if lv.kind == LV_ELEM { p.emit3(js_value.OP_GET_ELEM, dst, lv.objReg, lv.keyReg) }
@@ -944,6 +1331,12 @@ fn (p: mut &Parser) emitLoadLVal(lv: LVal, dst: byte) {
 fn (p: mut &Parser) emitStoreLVal(lv: LVal, valReg: byte) {
     if lv.kind == LV_LOCAL { if lv.reg != valReg { p.emit3(js_value.OP_MOV, lv.reg, valReg, byte(0)) } }
     else if lv.kind == LV_UPVAL { p.emitBx(js_value.OP_SET_UPVAL, valReg, lv.idx) }
+    else if lv.kind == LV_UPVAL_PROP {
+        let m = p.regMark(); let tmp = p.allocReg()
+        p.emitBx(js_value.OP_GET_UPVAL, tmp, u16(lv.reg))
+        p.emitPropIc(js_value.OP_SET_PROP_IC, tmp, valReg, byte(0), lv.idx)
+        p.freeRegs(m)
+    }
     else if lv.kind == LV_GLOBAL {
         let fl = if (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0) { byte(0) } else { byte(1) }
         p.emitPropIc(js_value.OP_SET_GLOBAL_IC, valReg, fl, byte(0), lv.idx)
@@ -977,11 +1370,13 @@ fn (p: mut &Parser) bindIdentTok(h: mut &js_value.JsHeap, src: &[byte], t: Token
     if declKind == byte(0) { p.emitStoreLVal(p.resolveIdent(h, src, t), valReg); return }
     let name = tokStr(src, t)
     if declKind == byte(1) && p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0 {
-        p.emitPropIc(js_value.OP_SET_GLOBAL_IC, valReg, byte(1), byte(0), p.addSpanStrConst(h, src, t.start, t.length, false))
+        p.emitPropIc(js_value.OP_SET_GLOBAL_IC, valReg, byte(1), byte(0), p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape))
         return
     }
     let r = if declKind == byte(1) { p.declareVarLocal(&name) } else { p.declareLocal(&name, declKind == byte(3)) }
-    if r != valReg { p.emit3(js_value.OP_MOV, r, valReg, byte(0)) }
+    if p.isLocalSpilled(&name) {
+        p.emitPropIc(js_value.OP_SET_PROP_IC, r, valReg, byte(0), p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape))
+    } else if r != valReg { p.emit3(js_value.OP_MOV, r, valReg, byte(0)) }
 }
 
 fn (p: mut &Parser) bindPatternTarget(h: mut &js_value.JsHeap, src: &[byte], valReg: byte, declKind: byte) {
@@ -1173,17 +1568,39 @@ fn (p: mut &Parser) tryLazyPreScan(h: mut &js_value.JsHeap, src: &[byte], namePr
 
 fn (p: mut &Parser) hoistFunctionDecls(src: &[byte]) {
     let mark = p.saveMark()
+    var allowsRegex = true
+    var prevWasCtrl = false
+    var prevWasDot = false
     while p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE && !p.hasErr {
-        if p.tok.kind == TK_LBRACE {
-            let skip = p.fastSkipBalanced(src, p.tok.start, p.tok.line, byte(123), byte(125), false)
+        let k = p.tok.kind
+        if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK {
+            let oCh = if k == TK_LBRACE { byte(123) } else if k == TK_LPAREN { byte(40) } else { byte(91) }
+            let cCh = if k == TK_LBRACE { byte(125) } else if k == TK_LPAREN { byte(41) } else { byte(93) }
+            let wasCtrl = k == TK_LPAREN && prevWasCtrl && !prevWasDot
+            let skip = p.fastSkipBalanced(src, p.tok.start, p.tok.line, oCh, cCh, false)
             if !skip.ok { break }
-            p.pos = skip.endPos; p.line = skip.endLine; p.nextToken(src); continue
+            p.pos = skip.endPos; p.line = skip.endLine; p.nextToken(src)
+            allowsRegex = (k == TK_LBRACE) || wasCtrl
+            prevWasCtrl = false; prevWasDot = false; continue
         }
-        if p.tok.kind == TK_FUNCTION {
+        if k == TK_TMPL_HEAD {
+            p.skipTemplateFromHead(src)
+            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; continue
+        }
+        if (k == TK_SLASH || k == TK_SLASH_EQ) && allowsRegex {
+            let _re = p.lexRegexLiteral(src)
+            allowsRegex = false; prevWasCtrl = false; prevWasDot = false; continue
+        }
+        if k == TK_FUNCTION && !prevWasDot {
             p.nextToken(src)
             if p.tok.kind == TK_STAR { p.nextToken(src) }
             if p.tok.kind == TK_IDENT { let nm = tokStr(src, p.tok); let _r = p.declareVarLocal(&nm) }
+            allowsRegex = false; prevWasCtrl = false; prevWasDot = false
+            p.nextToken(src); continue
         }
+        prevWasCtrl = !prevWasDot && (k == TK_IF || k == TK_WHILE || k == TK_FOR || (k == TK_IDENT && tokEq(src, p.tok, "with")))
+        allowsRegex = if prevWasDot { false } else { tokAllowsRegexAfter(src, p.tok) }
+        prevWasDot = k == TK_DOT
         p.nextToken(src)
     }
     p.restoreMark(mark)
@@ -1303,7 +1720,15 @@ fn (p: mut &Parser) parseExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, 
 }
 
 fn (p: mut &Parser) parseAssignExpr(h: mut &js_value.JsHeap, src: &[byte], dst: byte, noIn: bool) {
-    if p.tok.kind == TK_IDENT && !tokEq(src, p.tok, "async") {
+    if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "yield") && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_GEN) != u16(0) {
+        p.nextToken(src)
+        if !p.tok.hadNewline && p.tok.kind == TK_STAR { p.nextToken(src) }
+        if !p.tok.hadNewline && p.tok.kind != TK_SEMI && p.tok.kind != TK_RBRACE && p.tok.kind != TK_RPAREN && p.tok.kind != TK_RBRACK && p.tok.kind != TK_COMMA && p.tok.kind != TK_COLON && p.tok.kind != TK_EOF {
+            p.parseAssignExpr(h, src, dst, noIn)
+        } else { p.emit3(js_value.OP_LOAD_UNDEF, dst, byte(0), byte(0)) }
+        return
+    }
+    if p.tok.kind == TK_IDENT {
         let nxt = p.peekNextToken(src)
         if nxt.kind == TK_ARROW && !nxt.hadNewline {
             p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, false, true)))
@@ -1550,17 +1975,9 @@ fn (p: mut &Parser) parseUnary(h: mut &js_value.JsHeap, src: &[byte], dst: byte)
 }
 
 fn (p: mut &Parser) parseCallArgs(h: mut &js_value.JsHeap, src: &[byte], baseReg: byte, isMethod: bool, isNew: bool, dst: byte) {
+    let lpPos = p.tok.start; let lpLine = p.tok.line
     p.expect(src, TK_LPAREN, "'('")
-    var hasSpread = false
-    let scanMark = p.saveMark(); var depth = 0
-    while p.tok.kind != TK_EOF {
-        if depth == 0 && p.tok.kind == TK_RPAREN { break }
-        if depth == 0 && p.tok.kind == TK_SPREAD { hasSpread = true; break }
-        if p.tok.kind == TK_LPAREN || p.tok.kind == TK_LBRACK || p.tok.kind == TK_LBRACE { depth += 1 }
-        else if p.tok.kind == TK_RPAREN || p.tok.kind == TK_RBRACK || p.tok.kind == TK_RBRACE { depth -= 1 }
-        p.nextToken(src)
-    }
-    p.restoreMark(scanMark)
+    let hasSpread = p.fastSkipBalanced(src, lpPos, lpLine, byte(40), byte(41), false).hasSpread
 
     if !hasSpread {
         var argc = 0
@@ -1679,8 +2096,8 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
                 continue
             }
             if !isOpt { p.nextToken(src) }
-            if !isKeywordOrIdent(p.tok.kind) { p.fail("expected property name"); break }
-            let propC = p.addSpanStrConst(h, src, p.tok.start, p.tok.length, false)
+            if !isKeywordOrIdent(p.tok.kind) && p.tok.kind != TK_HASH_IDENT { p.fail("expected property name"); break }
+            let propC = p.addSpanStrConst(h, src, p.tok.start, p.tok.length, p.tok.hasEscape)
             p.nextToken(src)
             p.emit3(js_value.OP_MOV, chainObjReg, dst, byte(0))
             if p.tok.kind == TK_ASSIGN && len(optJmps) == 0 && !isNew {
@@ -1830,8 +2247,29 @@ fn (p: mut &Parser) parsePrimary(h: mut &js_value.JsHeap, src: &[byte], dst: byt
     if k == TK_LBRACE { p.parseObjectLiteral(h, src, dst); return lvNone() }
     if k == TK_FUNCTION { p.parseFunctionExpr(h, src, dst, false); return lvNone() }
     if k == TK_CLASS { p.parseClassExpr(h, src, dst); return lvNone() }
-    if k == TK_IDENT {
-        if tokEq(src, p.tok, "async") {
+    if k == TK_HASH_IDENT {
+        let t = p.tok; p.nextToken(src)
+        p.emitBx(js_value.OP_LOAD_CONST, dst, p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape))
+        return lvNone()
+    }
+    if k == TK_IMPORT {
+        p.nextToken(src)
+        if p.tok.kind == TK_DOT {
+            p.nextToken(src)
+            if isKeywordOrIdent(p.tok.kind) { p.nextToken(src) }
+            p.emitPropIc(js_value.OP_GET_GLOBAL_IC, dst, byte(0), byte(0), p.addStrConst(h, "__import_meta__"))
+            return lvNone()
+        }
+        if p.tok.kind == TK_LPAREN {
+            let mark = p.regMark(); let base = p.allocReg()
+            p.emitPropIc(js_value.OP_GET_GLOBAL_IC, base, byte(0), byte(0), p.addStrConst(h, "__lexjs_dynamic_import__"))
+            p.parseCallArgs(h, src, base, false, false, dst)
+            p.freeRegs(mark); return lvNone()
+        }
+        p.fail("expected '(' or '.' after import"); return lvNone()
+    }
+    if k == TK_IDENT || k == TK_LET {
+        if k == TK_IDENT && tokEq(src, p.tok, "async") {
             let nxt = p.peekNextToken(src)
             if !nxt.hadNewline && nxt.kind == TK_FUNCTION { p.nextToken(src); p.parseFunctionExpr(h, src, dst, true); return lvNone() }
         }
@@ -1843,22 +2281,14 @@ fn (p: mut &Parser) parsePrimary(h: mut &js_value.JsHeap, src: &[byte], dst: byt
         if p.tok.kind != TK_ASSIGN { p.emitLoadLVal(lv, dst) }
         return lv
     }
-    p.fail("unexpected token in expression"); p.nextToken(src); return lvNone()
+    p.fail("unexpected token in expression near \"" + srcSnippet(src, p.tok.start, p.srcLen) + "\""); p.nextToken(src); return lvNone()
 }
 
 fn (p: mut &Parser) parseArrayLiteral(h: mut &js_value.JsHeap, src: &[byte], dst: byte) {
+    let lbPos = p.tok.start; let lbLine = p.tok.line
     p.expect(src, TK_LBRACK, "'['")
-    var hasSpread = false; var est = 0
-    let m = p.saveMark(); var depth = 0
-    while p.tok.kind != TK_EOF {
-        if depth == 0 && p.tok.kind == TK_RBRACK { break }
-        if depth == 0 && p.tok.kind == TK_SPREAD { hasSpread = true; break }
-        if depth == 0 && p.tok.kind == TK_COMMA { est += 1 }
-        if p.tok.kind == TK_LPAREN || p.tok.kind == TK_LBRACK || p.tok.kind == TK_LBRACE { depth += 1 }
-        else if p.tok.kind == TK_RPAREN || p.tok.kind == TK_RBRACK || p.tok.kind == TK_RBRACE { depth -= 1 }
-        p.nextToken(src)
-    }
-    p.restoreMark(m)
+    let arrInfo = p.fastSkipBalanced(src, lbPos, lbLine, byte(91), byte(93), false)
+    let hasSpread = arrInfo.hasSpread; let est = arrInfo.commaCount
 
     if !hasSpread && est < 32 {
         let mark = p.regMark(); let base = byte(mark); var cnt = 0
@@ -1890,6 +2320,26 @@ fn (p: mut &Parser) parseArrayLiteral(h: mut &js_value.JsHeap, src: &[byte], dst
     p.expect(src, TK_RBRACK, "']'")
 }
 
+fn (p: mut &Parser) emitDefineComputedAccessor(h: mut &js_value.JsHeap, targetObj: byte, keyReg: byte, fnReg: byte, mKind: byte) {
+    let mark = p.regMark()
+    let descReg = p.allocReg()
+    p.emitBx(js_value.OP_NEW_OBJ, descReg, u16(0))
+    let ak = if mKind == byte(2) { "get" } else { "set" }
+    p.emitPropIc(js_value.OP_SET_PROP_IC, descReg, fnReg, byte(0), p.addStrConst(h, ak))
+    let tReg = p.allocReg()
+    p.emit3(js_value.OP_LOAD_TRUE, tReg, byte(0), byte(0))
+    p.emitPropIc(js_value.OP_SET_PROP_IC, descReg, tReg, byte(0), p.addStrConst(h, "enumerable"))
+    p.emitPropIc(js_value.OP_SET_PROP_IC, descReg, tReg, byte(0), p.addStrConst(h, "configurable"))
+    let cBase = p.allocRegs(5)
+    p.emitPropIc(js_value.OP_GET_GLOBAL_IC, cBase + byte(1), byte(0), byte(0), p.addStrConst(h, "Object"))
+    p.emitPropIc(js_value.OP_GET_PROP_IC, cBase, cBase + byte(1), byte(0), p.addStrConst(h, "defineProperty"))
+    p.emit3(js_value.OP_MOV, cBase + byte(2), targetObj, byte(0))
+    p.emit3(js_value.OP_MOV, cBase + byte(3), keyReg, byte(0))
+    p.emit3(js_value.OP_MOV, cBase + byte(4), descReg, byte(0))
+    p.emit3(js_value.OP_CALL_METHOD, tReg, cBase, byte(3))
+    p.freeRegs(mark)
+}
+
 fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], dst: byte) {
     p.expect(src, TK_LBRACE, "'{'")
     p.emitBx(js_value.OP_NEW_OBJ, dst, u16(0))
@@ -1904,7 +2354,7 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
             if p.tok.kind == TK_COMMA { p.nextToken(src) } else { break }
             continue
         }
-        var isAsync = false; var mKind = byte(0)
+        var isAsync = false; var isGen = false; var mKind = byte(0)
         if p.tok.kind == TK_IDENT {
             let nxt = p.peekNextKind(src)
             if nxt != TK_COLON && nxt != TK_COMMA && nxt != TK_RBRACE && nxt != TK_LPAREN {
@@ -1913,15 +2363,20 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
                 else if tokEq(src, p.tok, "set") { mKind = byte(3); p.nextToken(src) }
             }
         }
+        if p.tok.kind == TK_STAR { isGen = true; p.nextToken(src) }
         if p.tok.kind == TK_LBRACK {
             p.nextToken(src); let kReg = p.allocReg()
             p.parseAssignExpr(h, src, kReg, false); p.expect(src, TK_RBRACK, "']'")
             let vReg = p.allocReg()
             if p.tok.kind == TK_LPAREN {
-                let fl = if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }
+                let fl = (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
                 p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)))
-            } else { p.expect(src, TK_COLON, "':'"); p.parseAssignExpr(h, src, vReg, false) }
-            p.emit3(js_value.OP_SET_ELEM, dst, kReg, vReg)
+                if mKind == byte(2) || mKind == byte(3) { p.emitDefineComputedAccessor(h, dst, kReg, vReg, mKind) }
+                else { p.emit3(js_value.OP_SET_ELEM, dst, kReg, vReg) }
+            } else {
+                p.expect(src, TK_COLON, "':'"); p.parseAssignExpr(h, src, vReg, false)
+                p.emit3(js_value.OP_SET_ELEM, dst, kReg, vReg)
+            }
             p.freeRegs(mark)
             if p.tok.kind == TK_COMMA { p.nextToken(src) } else { break }
             continue
@@ -1931,14 +2386,14 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
             p.fail("expected property key in object literal"); p.freeRegs(mark); break
         }
         let propC = if kt.kind == TK_STR { p.addSpanStrConst(h, src, kt.start + 1, kt.length - 2, kt.hasEscape) }
-                    else { p.addSpanStrConst(h, src, kt.start, kt.length, false) }
+                    else { p.addSpanStrConst(h, src, kt.start, kt.length, kt.hasEscape) }
         let kName = if kt.kind == TK_STR { decodeJsString(src, kt.start + 1, kt.length - 2) } else { tokStr(src, kt) }
         let nameId = h.internProp(&kName)
         p.nextToken(src)
 
         let vReg = p.allocReg()
         if p.tok.kind == TK_LPAREN {
-            let fl = if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }
+            let fl = (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
             p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFunctionFromParams(h, src, nameId, fl, true)))
             p.emitPropIc(js_value.OP_DEFINE_METHOD, dst, vReg, mKind, propC)
         } else if p.tok.kind == TK_COLON {
@@ -1984,22 +2439,40 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
     var actualCtor = defCtorIdx
     while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr {
         if p.tok.kind == TK_SEMI { p.nextToken(src); continue }
-        var isStatic = false; var isAsync = false; var mKind = byte(0)
+        var isStatic = false; var isAsync = false; var isGen = false; var mKind = byte(0)
         if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "static") {
             let nxt = p.peekNextKind(src)
-            if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI { isStatic = true; mKind = byte(1); p.nextToken(src) }
+            if nxt == TK_LBRACE {
+                // ES2022 class static initialization block: static { ... }
+                p.nextToken(src)
+                let blkMark = p.regMark()
+                let _spid = p.pushFn(h, js_value.NO_IDX, js_value.FUNC_FLAG_STRICT, false)
+                p.expect(src, TK_LBRACE, "'{'")
+                p.hoistFunctionDecls(src)
+                while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr { p.parseStatement(h, src) }
+                p.expect(src, TK_RBRACE, "'}'")
+                let blkProto = p.finishFn(h)
+                let callBase = p.allocRegs(2)
+                let resReg = p.allocReg()
+                p.emitBx(js_value.OP_NEW_CLOSURE, callBase, u16(blkProto))
+                p.emit3(js_value.OP_MOV, callBase + byte(1), dst, byte(0))
+                p.emit3(js_value.OP_CALL_METHOD, resReg, callBase, byte(0))
+                p.freeRegs(blkMark)
+                continue
+            }
+            if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE { isStatic = true; mKind = byte(1); p.nextToken(src) }
         }
         if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "async") {
             let nxt = p.peekNextKind(src)
-            if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI { isAsync = true; p.nextToken(src) }
+            if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE { isAsync = true; p.nextToken(src) }
         }
         if p.tok.kind == TK_IDENT && (tokEq(src, p.tok, "get") || tokEq(src, p.tok, "set")) {
             let nxt = p.peekNextKind(src)
-            if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI {
+            if nxt != TK_LPAREN && nxt != TK_ASSIGN && nxt != TK_SEMI && nxt != TK_RBRACE {
                 mKind = if tokEq(src, p.tok, "get") { byte(2) } else { byte(3) }; p.nextToken(src)
             }
         }
-        if p.tok.kind == TK_STAR { p.nextToken(src) }
+        if p.tok.kind == TK_STAR { isGen = true; p.nextToken(src) }
 
         let mMark = p.regMark()
         let targetObj = if isStatic { dst } else { protoReg }
@@ -2008,26 +2481,32 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
             p.parseAssignExpr(h, src, kReg, false); p.expect(src, TK_RBRACK, "']'")
             let mReg = p.allocReg()
             if p.tok.kind == TK_LPAREN {
-                let fl = js_value.FUNC_FLAG_STRICT | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) })
+                let fl = js_value.FUNC_FLAG_STRICT | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
                 p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)))
-            } else if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, mReg, false); p.consumeSemi(src) }
-            else { p.emit3(js_value.OP_LOAD_UNDEF, mReg, byte(0), byte(0)); p.consumeSemi(src) }
-            p.emit3(js_value.OP_SET_ELEM, targetObj, kReg, mReg)
+                if mKind == byte(2) || mKind == byte(3) { p.emitDefineComputedAccessor(h, targetObj, kReg, mReg, mKind) }
+                else { p.emit3(js_value.OP_SET_ELEM, targetObj, kReg, mReg) }
+            } else if p.tok.kind == TK_ASSIGN {
+                p.nextToken(src); p.parseAssignExpr(h, src, mReg, false); p.consumeSemi(src)
+                p.emit3(js_value.OP_SET_ELEM, targetObj, kReg, mReg)
+            } else {
+                p.emit3(js_value.OP_LOAD_UNDEF, mReg, byte(0), byte(0)); p.consumeSemi(src)
+                p.emit3(js_value.OP_SET_ELEM, targetObj, kReg, mReg)
+            }
             p.freeRegs(mMark); continue
         }
 
         let mt = p.tok
-        if !isKeywordOrIdent(mt.kind) && mt.kind != TK_STR && mt.kind != TK_NUM {
+        if !isKeywordOrIdent(mt.kind) && mt.kind != TK_STR && mt.kind != TK_NUM && mt.kind != TK_HASH_IDENT {
             p.fail("expected class member name"); p.freeRegs(mMark); break
         }
         let mName = if mt.kind == TK_STR { decodeJsString(src, mt.start + 1, mt.length - 2) } else { tokStr(src, mt) }
         let mNameId = h.internProp(&mName)
         let mPropC = if mt.kind == TK_STR { p.addSpanStrConst(h, src, mt.start + 1, mt.length - 2, mt.hasEscape) }
-                     else { p.addSpanStrConst(h, src, mt.start, mt.length, false) }
+                     else { p.addSpanStrConst(h, src, mt.start, mt.length, mt.hasEscape) }
         p.nextToken(src)
 
         if p.tok.kind == TK_LPAREN {
-            let fl = js_value.FUNC_FLAG_STRICT | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) })
+            let fl = js_value.FUNC_FLAG_STRICT | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
             if !isStatic && mKind == byte(0) && mName == "constructor" {
                 actualCtor = p.parseFunctionFromParams(h, src, nameId, fl, true)
             } else {
@@ -2073,10 +2552,16 @@ fn (p: mut &Parser) emitActiveFinallies(h: mut &js_value.JsHeap, src: &[byte]) {
     for i in 0..n { append(mut &fins, p.fns[fi].finStack[i]) }
     let saved = p.saveMark(); var idx = n - 1
     while idx >= 0 {
+        // Pop active finally from finStack while emitting it so a `return` inside
+        // `finally` never infinitely recurses on the same finally block!
+        var curStack: []TryFinallyCtx = []
+        for k in 0..idx { append(mut &curStack, fins[k]) }
+        p.fns[fi].finStack = curStack
         p.pos = fins[idx].finPos; p.line = fins[idx].finLine; p.nextToken(src)
         p.parseBlock(h, src)
         idx -= 1
     }
+    p.fns[fi].finStack = fins
     p.restoreMark(saved)
 }
 
@@ -2112,8 +2597,16 @@ fn (p: mut &Parser) parseVarDecl(h: mut &js_value.JsHeap, src: &[byte], declKind
                 p.freeRegs(mark)
             } else {
                 let r = if declKind == byte(1) { p.declareVarLocal(&nm) } else { p.declareLocal(&nm, declKind == byte(3)) }
-                if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, r, !allowIn) }
-                else { p.emit3(js_value.OP_LOAD_UNDEF, r, byte(0), byte(0)) }
+                if p.isLocalSpilled(&nm) {
+                    let mark = p.regMark(); let vReg = p.allocReg()
+                    if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, vReg, !allowIn) }
+                    else { p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0)) }
+                    p.emitPropIc(js_value.OP_SET_PROP_IC, r, vReg, byte(0), p.addSpanStrConst(h, src, idTok.start, idTok.length, idTok.hasEscape))
+                    p.freeRegs(mark)
+                } else {
+                    if p.tok.kind == TK_ASSIGN { p.nextToken(src); p.parseAssignExpr(h, src, r, !allowIn) }
+                    else { p.emit3(js_value.OP_LOAD_UNDEF, r, byte(0), byte(0)) }
+                }
             }
         } else { p.fail("expected variable name"); return }
         if p.tok.kind == TK_COMMA { p.nextToken(src) } else { break }
@@ -2135,11 +2628,16 @@ fn (p: mut &Parser) parseFunctionDecl(h: mut &js_value.JsHeap, src: &[byte], isA
 
     if isTopScript {
         if p.fns[p.curFn].maxReg < 2 { p.fns[p.curFn].maxReg = 2 }
-        let cIdx = p.addSpanStrConst(h, src, nameTok.start, nameTok.length, false)
+        let cIdx = p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape)
         let ic = p.addIcSlot()
         p.emitHoist(js_value.packABx(js_value.OP_NEW_CLOSURE, byte(1), u16(pid)))
         p.emitHoist(js_value.packABC(js_value.OP_SET_GLOBAL_IC, byte(1), byte(1), byte(0)))
         p.emitHoist(packIcWord(cIdx, ic))
+    } else if p.isLocalSpilled(&nm) {
+        let m = p.regMark(); let tmp = p.allocReg()
+        p.emitBx(js_value.OP_NEW_CLOSURE, tmp, u16(pid))
+        p.emitPropIc(js_value.OP_SET_PROP_IC, localReg, tmp, byte(0), p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape))
+        p.freeRegs(m)
     } else if p.fns[p.curFn].scopeDepth == 0 {
         p.emitHoist(js_value.packABx(js_value.OP_NEW_CLOSURE, localReg, u16(pid)))
     } else {
@@ -2155,12 +2653,21 @@ fn (p: mut &Parser) parseClassDecl(h: mut &js_value.JsHeap, src: &[byte]) {
 
     let isTop = p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0
     let mark = p.regMark()
-    let dst = if isTop { p.allocReg() } else { p.declareLocal(&nm, false) }
+    var spilled = false; var spillTarget = byte(0)
+    var dst = byte(0)
+    if isTop { dst = p.allocReg() }
+    else {
+        let r = p.declareLocal(&nm, false)
+        if p.isLocalSpilled(&nm) { spilled = true; spillTarget = r; dst = p.allocReg() } else { dst = r }
+    }
     var hasSuper = false; var superReg = byte(0)
     if p.tok.kind == TK_EXTENDS { p.nextToken(src); hasSuper = true; superReg = p.allocReg(); let _u = p.parseUnary(h, src, superReg) }
     p.parseClassBody(h, src, dst, nameId, hasSuper, superReg)
     if isTop {
-        p.emitPropIc(js_value.OP_SET_GLOBAL_IC, dst, byte(1), byte(0), p.addSpanStrConst(h, src, nameTok.start, nameTok.length, false))
+        p.emitPropIc(js_value.OP_SET_GLOBAL_IC, dst, byte(1), byte(0), p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape))
+        p.freeRegs(mark)
+    } else if spilled {
+        p.emitPropIc(js_value.OP_SET_PROP_IC, spillTarget, dst, byte(0), p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape))
         p.freeRegs(mark)
     }
 }
@@ -2389,57 +2896,242 @@ fn (p: mut &Parser) parseTryStmt(h: mut &js_value.JsHeap, src: &[byte]) {
     p.freeRegs(mark)
 }
 
-fn (p: mut &Parser) parseImportStmt(src: &[byte]) {
+fn (p: mut &Parser) emitLoadModule(h: mut &js_value.JsHeap, specConst: u16, dst: byte) {
+    let m = p.regMark()
+    let base = p.allocRegs(2)
+    p.emitPropIc(js_value.OP_GET_GLOBAL_IC, base, byte(0), byte(0), p.addStrConst(h, "__lexjs_import__"))
+    p.emitBx(js_value.OP_LOAD_CONST, base + byte(1), specConst)
+    p.emit3(js_value.OP_CALL, dst, base, byte(1))
+    p.freeRegs(m)
+}
+
+fn (p: mut &Parser) emitSetExport(h: mut &js_value.JsHeap, exportName: &str, valReg: byte) {
+    let m = p.regMark()
+    let expObj = p.allocReg()
+    p.emitPropIc(js_value.OP_GET_GLOBAL_IC, expObj, byte(0), byte(0), p.addStrConst(h, "__lexjs_exports__"))
+    p.emitPropIc(js_value.OP_SET_PROP_IC, expObj, valReg, byte(0), p.addStrConst(h, exportName))
+    p.freeRegs(m)
+}
+
+fn (p: mut &Parser) skipImportAttrs(src: &[byte]) {
+    if p.tok.kind == TK_IDENT && (tokEq(src, p.tok, "with") || tokEq(src, p.tok, "assert")) {
+        let nxt = p.peekNextKind(src)
+        if nxt == TK_LBRACE {
+            p.nextToken(src)
+            let skip = p.fastSkipBalanced(src, p.tok.start, p.tok.line, byte(123), byte(125), false)
+            if skip.ok { p.pos = skip.endPos; p.line = skip.endLine; p.nextToken(src) }
+        }
+    }
+}
+
+fn (p: mut &Parser) parseImportStmt(h: mut &js_value.JsHeap, src: &[byte]) {
     p.expect(src, TK_IMPORT, "'import'")
-    if p.tok.kind == TK_STR { p.nextToken(src); p.consumeSemi(src); return }
+    if p.tok.kind == TK_STR {
+        let specC = p.addSpanStrConst(h, src, p.tok.start + 1, p.tok.length - 2, p.tok.hasEscape)
+        p.nextToken(src); p.skipImportAttrs(src); p.consumeSemi(src)
+        let m = p.regMark(); let tmp = p.allocReg()
+        p.emitLoadModule(h, specC, tmp)
+        p.freeRegs(m); return
+    }
+    var defReg = byte(0); var hasDef = false
+    var nsReg = byte(0); var hasNs = false
+    var impNames: []str = []
+    var locRegs: []byte = []
     while p.tok.kind != TK_EOF && !p.hasErr {
         if p.tok.kind == TK_STAR {
             p.nextToken(src)
             if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "as") { p.nextToken(src) }
             if isKeywordOrIdent(p.tok.kind) {
-                let nm = tokStr(src, p.tok); let r = p.declareLocal(&nm, true)
-                p.emit3(js_value.OP_LOAD_UNDEF, r, byte(0), byte(0)); p.nextToken(src)
+                let nm = tokStr(src, p.tok); nsReg = p.declareLocal(&nm, true); hasNs = true; p.nextToken(src)
             }
         } else if p.tok.kind == TK_LBRACE {
             p.nextToken(src)
             while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr {
-                var ln = tokStr(src, p.tok); p.nextToken(src)
-                if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "as") { p.nextToken(src); ln = tokStr(src, p.tok); p.nextToken(src) }
-                let r = p.declareLocal(&ln, true); p.emit3(js_value.OP_LOAD_UNDEF, r, byte(0), byte(0))
+                let impNm = if p.tok.kind == TK_STR { decodeJsString(src, p.tok.start + 1, p.tok.length - 2) } else { tokStr(src, p.tok) }
+                p.nextToken(src)
+                var locNm = impNm.clone()
+                if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "as") { p.nextToken(src); locNm = tokStr(src, p.tok); p.nextToken(src) }
+                let r = p.declareLocal(&locNm, true)
+                append(mut &impNames, impNm); append(mut &locRegs, r)
                 if p.tok.kind == TK_COMMA { p.nextToken(src) } else { break }
             }
             p.expect(src, TK_RBRACE, "'}'")
         } else if p.tok.kind == TK_IDENT && !tokEq(src, p.tok, "from") {
-            let nm = tokStr(src, p.tok); let r = p.declareLocal(&nm, true)
-            p.emit3(js_value.OP_LOAD_UNDEF, r, byte(0), byte(0)); p.nextToken(src)
+            let nm = tokStr(src, p.tok); defReg = p.declareLocal(&nm, true); hasDef = true; p.nextToken(src)
         }
         if p.tok.kind == TK_COMMA { p.nextToken(src); continue }
         break
     }
-    if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "from") { p.nextToken(src); if p.tok.kind == TK_STR { p.nextToken(src) } }
-    p.consumeSemi(src)
+    var hasSpec = false; var specC = u16(0)
+    if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "from") {
+        p.nextToken(src)
+        if p.tok.kind == TK_STR {
+            specC = p.addSpanStrConst(h, src, p.tok.start + 1, p.tok.length - 2, p.tok.hasEscape)
+            hasSpec = true; p.nextToken(src)
+        }
+    }
+    p.skipImportAttrs(src); p.consumeSemi(src)
+    let m = p.regMark(); let modReg = p.allocReg()
+    if hasSpec { p.emitLoadModule(h, specC, modReg) } else { p.emit3(js_value.OP_LOAD_UNDEF, modReg, byte(0), byte(0)) }
+    if hasNs { p.emit3(js_value.OP_MOV, nsReg, modReg, byte(0)) }
+    if hasDef { p.emitPropIc(js_value.OP_GET_PROP_IC, defReg, modReg, byte(0), p.addStrConst(h, "default")) }
+    for i in 0..len(impNames) {
+        p.emitPropIc(js_value.OP_GET_PROP_IC, locRegs[i], modReg, byte(0), p.addStrConst(h, &impNames[i]))
+    }
+    p.freeRegs(m)
 }
 
 fn (p: mut &Parser) parseExportStmt(h: mut &js_value.JsHeap, src: &[byte]) {
     p.expect(src, TK_EXPORT, "'export'")
     if p.tok.kind == TK_DEFAULT {
         p.nextToken(src)
-        if p.tok.kind == TK_FUNCTION || p.tok.kind == TK_CLASS { p.parseStatement(h, src); return }
-        let m = p.regMark(); let r = p.allocReg(); p.parseAssignExpr(h, src, r, false); p.freeRegs(m); p.consumeSemi(src); return
+        let m = p.regMark(); let r = p.allocReg()
+        if p.tok.kind == TK_FUNCTION {
+            let nxt = p.peekNextToken(src)
+            if nxt.kind == TK_IDENT || (nxt.kind == TK_STAR && p.peekNextKind(src) == TK_STAR) {
+                // Check if named function decl vs anonymous function expr
+                let saveM = p.saveMark(); p.nextToken(src)
+                if p.tok.kind == TK_STAR { p.nextToken(src) }
+                let hasName = p.tok.kind == TK_IDENT
+                let fnName = if hasName { tokStr(src, p.tok) } else { "" }
+                p.restoreMark(saveM)
+                if hasName {
+                    p.parseFunctionDecl(h, src, false)
+                    let lv = p.resolveIdent(h, src, Token{kind: TK_IDENT, start: 0, length: 0, line: p.tok.line, hadNewline: false, hasEscape: false})
+                    let _d = lv
+                    let locIdx = p.findLocalIn(p.curFn, &fnName)
+                    if locIdx >= 0 { p.emitSetExport(h, "default", p.fns[p.curFn].locals[locIdx].reg) }
+                    else {
+                        p.emitPropIc(js_value.OP_GET_GLOBAL_IC, r, byte(0), byte(0), p.addStrConst(h, &fnName))
+                        p.emitSetExport(h, "default", r)
+                    }
+                    p.freeRegs(m); return
+                }
+            }
+            p.parseFunctionExpr(h, src, r, false)
+            p.emitSetExport(h, "default", r); p.freeRegs(m); p.consumeSemi(src); return
+        }
+        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "async") && p.peekNextKind(src) == TK_FUNCTION {
+            p.nextToken(src)
+            p.parseFunctionExpr(h, src, r, true)
+            p.emitSetExport(h, "default", r); p.freeRegs(m); p.consumeSemi(src); return
+        }
+        if p.tok.kind == TK_CLASS {
+            p.parseClassExpr(h, src, r)
+            p.emitSetExport(h, "default", r); p.freeRegs(m); p.consumeSemi(src); return
+        }
+        p.parseAssignExpr(h, src, r, false)
+        p.emitSetExport(h, "default", r)
+        p.freeRegs(m); p.consumeSemi(src); return
     }
     if p.tok.kind == TK_STAR {
         p.nextToken(src)
-        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "as") { p.nextToken(src); p.nextToken(src) }
-        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "from") { p.nextToken(src); if p.tok.kind == TK_STR { p.nextToken(src) } }
-        p.consumeSemi(src); return
+        var asNs = ""
+        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "as") {
+            p.nextToken(src)
+            asNs = if p.tok.kind == TK_STR { decodeJsString(src, p.tok.start + 1, p.tok.length - 2) } else { tokStr(src, p.tok) }
+            p.nextToken(src)
+        }
+        var specC = u16(0); var hasSpec = false
+        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "from") {
+            p.nextToken(src)
+            if p.tok.kind == TK_STR {
+                specC = p.addSpanStrConst(h, src, p.tok.start + 1, p.tok.length - 2, p.tok.hasEscape)
+                hasSpec = true; p.nextToken(src)
+            }
+        }
+        p.skipImportAttrs(src); p.consumeSemi(src)
+        if hasSpec {
+            let m = p.regMark(); let modReg = p.allocReg()
+            p.emitLoadModule(h, specC, modReg)
+            if len(asNs) > 0 { p.emitSetExport(h, &asNs, modReg) }
+            else {
+                let expObj = p.allocReg()
+                p.emitPropIc(js_value.OP_GET_GLOBAL_IC, expObj, byte(0), byte(0), p.addStrConst(h, "__lexjs_exports__"))
+                p.emitObjAssign(h, expObj, modReg, expObj)
+            }
+            p.freeRegs(m)
+        }
+        return
     }
     if p.tok.kind == TK_LBRACE {
-        let skip = p.fastSkipBalanced(src, p.tok.start, p.tok.line, byte(123), byte(125), false)
-        if skip.ok { p.pos = skip.endPos; p.line = skip.endLine; p.nextToken(src) }
-        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "from") { p.nextToken(src); if p.tok.kind == TK_STR { p.nextToken(src) } }
-        p.consumeSemi(src); return
+        p.nextToken(src)
+        var localNames: []str = []; var exportNames: []str = []
+        while p.tok.kind != TK_RBRACE && p.tok.kind != TK_EOF && !p.hasErr {
+            let ln = if p.tok.kind == TK_STR { decodeJsString(src, p.tok.start + 1, p.tok.length - 2) } else { tokStr(src, p.tok) }
+            p.nextToken(src)
+            var en = ln.clone()
+            if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "as") {
+                p.nextToken(src)
+                en = if p.tok.kind == TK_STR { decodeJsString(src, p.tok.start + 1, p.tok.length - 2) } else { tokStr(src, p.tok) }
+                p.nextToken(src)
+            }
+            append(mut &localNames, ln); append(mut &exportNames, en)
+            if p.tok.kind == TK_COMMA { p.nextToken(src) } else { break }
+        }
+        p.expect(src, TK_RBRACE, "'}'")
+        var hasFrom = false; var specC = u16(0)
+        if p.tok.kind == TK_IDENT && tokEq(src, p.tok, "from") {
+            p.nextToken(src)
+            if p.tok.kind == TK_STR {
+                specC = p.addSpanStrConst(h, src, p.tok.start + 1, p.tok.length - 2, p.tok.hasEscape)
+                hasFrom = true; p.nextToken(src)
+            }
+        }
+        p.skipImportAttrs(src); p.consumeSemi(src)
+        let m = p.regMark(); let vReg = p.allocReg()
+        if hasFrom {
+            let modReg = p.allocReg()
+            p.emitLoadModule(h, specC, modReg)
+            for i in 0..len(localNames) {
+                p.emitPropIc(js_value.OP_GET_PROP_IC, vReg, modReg, byte(0), p.addStrConst(h, &localNames[i]))
+                p.emitSetExport(h, &exportNames[i], vReg)
+            }
+        } else {
+            for i in 0..len(localNames) {
+                let locIdx = p.findLocalIn(p.curFn, &localNames[i])
+                if locIdx >= 0 { p.emitSetExport(h, &exportNames[i], p.fns[p.curFn].locals[locIdx].reg) }
+                else {
+                    let uv = p.resolveUpval(p.curFn, &localNames[i])
+                    if uv >= 0 { p.emitBx(js_value.OP_GET_UPVAL, vReg, u16(uv)) }
+                    else { p.emitPropIc(js_value.OP_GET_GLOBAL_IC, vReg, byte(0), byte(0), p.addStrConst(h, &localNames[i])) }
+                    p.emitSetExport(h, &exportNames[i], vReg)
+                }
+            }
+        }
+        p.freeRegs(m); return
+    }
+    // export const/let/var/function/async function/class
+    let beforeLocs = len(p.fns[p.curFn].locals)
+    var declGlobalName = ""
+    let dk = p.tok.kind
+    if dk == TK_FUNCTION || dk == TK_CLASS {
+        let saveM = p.saveMark(); p.nextToken(src)
+        if dk == TK_FUNCTION && p.tok.kind == TK_STAR { p.nextToken(src) }
+        if isKeywordOrIdent(p.tok.kind) { declGlobalName = tokStr(src, p.tok) }
+        p.restoreMark(saveM)
+    } else if dk == TK_IDENT && tokEq(src, p.tok, "async") && p.peekNextKind(src) == TK_FUNCTION {
+        let saveM = p.saveMark(); p.nextToken(src); p.nextToken(src)
+        if p.tok.kind == TK_STAR { p.nextToken(src) }
+        if isKeywordOrIdent(p.tok.kind) { declGlobalName = tokStr(src, p.tok) }
+        p.restoreMark(saveM)
+    } else if dk == TK_VAR && p.fns[p.curFn].isScript && p.fns[p.curFn].scopeDepth == 0 {
+        let saveM = p.saveMark(); p.nextToken(src)
+        if isKeywordOrIdent(p.tok.kind) { declGlobalName = tokStr(src, p.tok) }
+        p.restoreMark(saveM)
     }
     p.parseStatement(h, src)
+    let afterLocs = len(p.fns[p.curFn].locals)
+    for li in beforeLocs..afterLocs {
+        let nm = p.fns[p.curFn].locals[li].name.clone()
+        p.emitSetExport(h, &nm, p.fns[p.curFn].locals[li].reg)
+    }
+    if len(declGlobalName) > 0 && p.findLocalIn(p.curFn, &declGlobalName) < 0 {
+        let m = p.regMark(); let r = p.allocReg()
+        p.emitPropIc(js_value.OP_GET_GLOBAL_IC, r, byte(0), byte(0), p.addStrConst(h, &declGlobalName))
+        p.emitSetExport(h, &declGlobalName, r)
+        p.freeRegs(m)
+    }
 }
 
 fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
@@ -2447,25 +3139,51 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
     let k = p.tok.kind
     if k == TK_SEMI { p.nextToken(src); return }
     if k == TK_DEBUGGER { p.nextToken(src); p.consumeSemi(src); return }
-    if k == TK_LBRACE { p.parseBlock(h, src); return }
+    if k == TK_LBRACE {
+        let hasLbl = len(p.fns[p.curFn].pendingLabel) > 0
+        if hasLbl { p.pushLoop(true, -1) }
+        p.parseBlock(h, src)
+        if hasLbl { p.popLoopAndPatchBreaks() }
+        return
+    }
     if k == TK_VAR { p.parseVarDecl(h, src, byte(1), true); p.consumeSemi(src); return }
-    if k == TK_LET { p.parseVarDecl(h, src, byte(2), true); p.consumeSemi(src); return }
+    if k == TK_LET {
+        let nxt = p.peekNextKind(src)
+        if nxt == TK_IDENT || nxt == TK_LBRACK || nxt == TK_LBRACE {
+            p.parseVarDecl(h, src, byte(2), true); p.consumeSemi(src); return
+        }
+    }
     if k == TK_CONST { p.parseVarDecl(h, src, byte(3), true); p.consumeSemi(src); return }
     if k == TK_FUNCTION { p.parseFunctionDecl(h, src, false); return }
     if k == TK_CLASS { p.parseClassDecl(h, src); return }
-    if k == TK_IMPORT { p.parseImportStmt(src); return }
+    if k == TK_IMPORT {
+        let nxt = p.peekNextKind(src)
+        if nxt != TK_LPAREN && nxt != TK_DOT { p.parseImportStmt(h, src); return }
+    }
     if k == TK_EXPORT { p.parseExportStmt(h, src); return }
     if k == TK_TRY { p.parseTryStmt(h, src); return }
     if k == TK_SWITCH { p.parseSwitchStmt(h, src); return }
     if k == TK_FOR { p.parseForStmt(h, src); return }
 
+    if k == TK_IDENT && tokEq(src, p.tok, "with") && p.peekNextKind(src) == TK_LPAREN {
+        p.nextToken(src); p.expect(src, TK_LPAREN, "'('")
+        let m = p.regMark(); let r = p.allocReg()
+        p.parseExpr(h, src, r, false); p.expect(src, TK_RPAREN, "')'"); p.freeRegs(m)
+        p.parseStatement(h, src); return
+    }
     if k == TK_IDENT && tokEq(src, p.tok, "async") {
         let nxt = p.peekNextToken(src)
         if !nxt.hadNewline && nxt.kind == TK_FUNCTION { p.nextToken(src); p.parseFunctionDecl(h, src, true); return }
     }
     if k == TK_IDENT && p.peekNextKind(src) == TK_COLON {
         let lbl = tokStr(src, p.tok); p.nextToken(src); p.nextToken(src)
-        p.fns[p.curFn].pendingLabel = lbl; p.parseStatement(h, src); p.fns[p.curFn].pendingLabel = ""; return
+        let nk = p.tok.kind
+        let isLoopOrSwitchOrBlock = nk == TK_FOR || nk == TK_WHILE || nk == TK_DO || nk == TK_SWITCH || nk == TK_LBRACE
+        p.fns[p.curFn].pendingLabel = lbl
+        if !isLoopOrSwitchOrBlock { p.pushLoop(true, -1) }
+        p.parseStatement(h, src)
+        if !isLoopOrSwitchOrBlock { p.popLoopAndPatchBreaks() }
+        p.fns[p.curFn].pendingLabel = ""; return
     }
     if k == TK_IF {
         p.nextToken(src); p.expect(src, TK_LPAREN, "'('")
