@@ -102,7 +102,7 @@ sequenceDiagram
 
 **The problem today:** Experimental operating systems almost always fail an obvious real-world test: nobody wants to throw away years of battle-tested applications, databases, and tools just to get a better kernel.
 
-**How LexKernel solves it:** LexKernel runs **unmodified Linux x86-64 programs** out of the box alongside native Lexell applications, while cleanly preserving full 256-bit AVX2 vector state (`XSAVE64`) and Linux `ucontext_t` `SIGSEGV` register recovery per user task so workloads like **Rust (`tokio`/`axum`/`rustls`)**, **OpenJDK 21 LTS (HotSpot C1/C2 + G1GC + Virtual Threads)**, **.NET 10 (`CoreCLR` + RyuJIT + Server GC + ASP.NET Core Kestrel)**, **Ruby 3.4 `--yjit`**, **Python 3.14 (`asyncio` + `sqlite3`)**, **Git 2.56 (`git-remote-https` TLS 1.3 + `git-http-backend`)**, **Go 1.27**, multi-process **PostgreSQL 18.7**, **Node.js v26** (V8 JavaScript engine), `bash`, `curl`, `sqlite3`, BusyBox, and native [LexDB](LEXDB.md) run at full speed without touching SIMD registers inside the kernel — reading and writing standard Linux `ext4` disks (with `flock`/`fcntl` byte-range locks and `xattr`) that mount cleanly on both LexKernel and Linux.
+**How LexKernel solves it:** LexKernel runs **unmodified Linux x86-64 programs** out of the box alongside native Lexell applications, while cleanly preserving full 256-bit AVX2 vector state (`XSAVE64`) and Linux `ucontext_t` `SIGSEGV` register recovery per user task so workloads like **Rust (`tokio`/`axum`/`rustls`)**, **OpenJDK 21 LTS (HotSpot C1/C2 + G1GC + Virtual Threads)**, **.NET 10 (`CoreCLR` + RyuJIT + Server GC + ASP.NET Core Kestrel)**, **Ruby 3.4 `--yjit`**, **Python 3.14 (`asyncio` + `sqlite3`)**, **Git 2.56 (`git-remote-https` TLS 1.3 + `git-http-backend`)**, **Go 1.27**, multi-process **PostgreSQL 18.7**, **Node.js v26** (V8 JavaScript engine), `bash`, `curl`, `sqlite3`, BusyBox, and native [LexDB](LEXDB.md) run cleanly without touching SIMD registers inside the kernel — reading and writing standard Linux `ext4` disks (with `flock`/`fcntl` byte-range locks and `xattr`) that mount cleanly on both LexKernel and Linux. All 8 major unmodified runtimes are benchmarked head-to-head against Linux `7.3.6` on identical KVM hardware in **[Linux Binary Compatibility — Head-to-Head Runtime Benchmarks](lexell/docs/lexkernel/linux-compatibility.md#2-head-to-head-runtime-benchmarks-vs-linux-736-fixed-38-ghz)** (currently `1.42×–3.98×` baseline vs. Linux `7.3.6`, actively being optimized).
 
 → *How it works under the hood:* **[Linux Binary Compatibility (214 Syscalls) & Native Execution Tiers](lexell/docs/lexkernel/linux-compatibility.md)** · **[Full Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 
@@ -159,8 +159,9 @@ python3 lexell/kernel-poc/tests/test_server_software.py
 # Run bare-metal PCIe NVMe + hardware-fenced Intel Ethernet driver test (Gate 60)
 python3 lexell/kernel-poc/tests/test_bare_metal.py
 
-# Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites (fixed 3.8 GHz)
+# Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites + 8-runtime comparison (fixed 3.8 GHz)
 python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
+python3 lexell/kernel-poc/benchmarks/run_runtimes_vs_linux.py
 
 # Build a bootable 64-bit UEFI disk image & boot an interactive console
 bash lexell/kernel-poc/scripts/build_uefi_disk.sh /tmp/lexell-os.img

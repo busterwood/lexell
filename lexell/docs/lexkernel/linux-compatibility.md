@@ -49,7 +49,26 @@ With **214 Linux x86-64 `SYS_*` calls** — including true multi-core `clone3` /
 
 ---
 
-## 2. Three Progressive Developer Rungs
+## 2. Head-to-Head Runtime Benchmarks vs. Linux 7.3.6 (Fixed 3.8 GHz)
+
+Every unmodified runtime above is benchmarked apples-to-apples against **Linux `7.3.6`** on identical QEMU 11.1.3 / KVM virtual hardware (`-enable-kvm -cpu host`, fixed **3.8 GHz** `performance` governor with CPU boost off, identical `virtio-blk-pci` `ext4` disk images, and a single dual-OS static `musl` launcher applying matching `chroot` / UID / `cgroup2` `memory.max` caps), median of 3 runs via [`run_runtimes_vs_linux.py`](../../kernel-poc/benchmarks/run_runtimes_vs_linux.py) ([`runtime_results_latest.json`](../../kernel-poc/benchmarks/runtime_results_latest.json)):
+
+| Unmodified Runtime Workload | VM Config | LexKernel Workload (ms) | Linux 7.3.6 Workload (ms) | Workload Ratio | LexKernel Total VM (ms) | Linux 7.3.6 Total VM (ms) | Total VM Ratio |
+|---|---|---:|---:|---|---:|---:|---|
+| **OpenJDK 21 LTS** (G1GC + VThreads + 1,000 HTTP/TLS 1.3 + 240 NPE + LexDB) | 8 vCPU / 2048M | 4,362.0 | 3,082.1 | `1.42×` slower | 6,204.3 | 3,808.8 | `1.63×` slower |
+| **Rust** (`tokio` + `axum` + `rustls` TLS 1.3, 500 reqs + LexDB) | 4 vCPU / 1024M | 599.2 | 336.6 | `1.78×` slower | 2,328.8 | 1,038.2 | `2.24×` slower |
+| **Go 1.27.4** (`net/http` 500 reqs) | 4 vCPU / 1024M | 63.4 | 24.2 | `2.62×` slower | 725.3 | 675.3 | `1.07×` slower |
+| **Node.js v26.14** (V8 JIT + HTTP + SHA-256 + `fs.promises`) | 4 vCPU / 1536M | 373.4 | 118.2 | `3.16×` slower | 1,079.8 | 771.2 | `1.40×` slower |
+| **Python 3.14.10** (`asyncio` + OpenSSL 3.5 TLS 1.3 + `sqlite3`, 200 reqs) | 4 vCPU / 1024M | 1,386.1 | 423.9 | `3.27×` slower | 2,106.1 | 1,092.8 | `1.93×` slower |
+| **PostgreSQL 18.7** (`initdb` + `postgres` + `psql` ACID SQL) | 4 vCPU / 1024M | 2,049.5 | 615.7 | `3.33×` slower | 2,972.6 | 1,312.0 | `2.27×` slower |
+| **Ruby 3.4 `--yjit`** (200 HTTP/TLS 1.3 + `flock`) | 4 vCPU / 1024M | 933.4 | 270.1 | `3.46×` slower | 1,604.9 | 931.8 | `1.72×` slower |
+| **`.NET 10.0.14`** (Kestrel + Server GC + 1,000 HTTP/TLS 1.3 + 50 `ext4`) | 8 vCPU / 2048M | 3,579.2 | 898.6 | `3.98×` slower | 4,314.6 | 1,568.9 | `2.75×` slower |
+
+*Baseline transparency note:* While native LexRing services beat Linux (`LexDB` OLTP **+22% faster**, zero-copy grants **2.8–5.0× faster**, disk-to-net **1.8× faster** — see [Zero-Lock I/O & Linux 7.3.6 Benchmarks](zero-lock-io.md)), unmodified Linux runtimes currently run `1.42×–3.98×` slower than Linux `7.3.6` in pure workload time. The measured drivers are eager full-file `mmap` + unbatched Ring-3 `lexfsd` reads on cold startup (`.NET 10`, `Node.js`, `Ruby`, `Python`), synchronous `lexfsd` `ext4` writes (`PostgreSQL`, `sqlite3`), multi-core JIT `mprotect` TLB shootdowns, and cross-core loopback TCP/epoll proxy hops (`Go`, `Rust`, `OpenJDK 21` tail variance) — active optimization targets tracked directly against this suite.
+
+---
+
+## 3. Three Progressive Developer Rungs
 
 1. **Rung 1 — Unmodified Linux binaries (Day 1):** Package existing Go, Node.js, Python, or PostgreSQL Linux services straight via **`lexctl up`** or **`lexctl import oci`** (`4 ms` deduplicated deploys, `2–4 ms` failover, zero-reboot host patching) with **zero source-code changes**.
 2. **Rung 2 — Zero-code WLM & sandbox opt-in (`lexrun`):** Wrap any unmodified Linux binary with **`lexrun`** to attach a WLM SLA enclave, memory cap, and dropped kernel capabilities without touching source code:
@@ -62,7 +81,7 @@ With **214 Linux x86-64 `SYS_*` calls** — including true multi-core `clone3` /
 
 ---
 
-## 3. Trade-Offs & Boundaries
+## 4. Trade-Offs & Boundaries
 
 - **Targeted server & sandbox syscall surface (214 syscalls, not desktop legacy):** LexKernel implements the modern x86-64 server and process-sandbox ABI needed by Rust, Ruby, Python, OpenJDK, .NET CoreCLR, Git, Go, V8, PostgreSQL, browser renderers (`memfd` sealing, `SOCK_SEQPACKET`, `SCM_RIGHTS`, `seccomp-bpf`), and POSIX tools — intentionally omitting legacy 32-bit `ia32` emulation, `io_uring` kernel complexity (native apps use simpler, lock-free `LexRing`), and Linux-specific `ebpf`/netfilter subsystems.
 - **Complete syscall map:** See **[LexKernel Linux x86-64 Syscall Compatibility Map](syscall-compatibility.md)** for all 386 Linux x86-64 ABI calls marked supported or unsupported, the `-ENOSYS` behavior on unhandled calls, known Lexell-native number collisions, and native alternatives (`LexRing`, `lexfsd`, `SYS_LEXELL_KEXEC_CORE`, etc.).
@@ -71,6 +90,8 @@ With **214 Linux x86-64 `SYS_*` calls** — including true multi-core `clone3` /
 python3 lexell/kernel-poc/tests/test_server_software.py
 python3 lexell/kernel-poc/tests/test_languages.py
 python3 lexell/kernel-poc/tests/test_git.py
+python3 lexell/kernel-poc/tests/test_browser_sandbox.py
+python3 lexell/kernel-poc/benchmarks/run_runtimes_vs_linux.py
 ```
 
 *Next: [Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization →](power-cloud-and-vm.md)*

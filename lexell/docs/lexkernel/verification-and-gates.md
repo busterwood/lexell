@@ -80,6 +80,7 @@ python3 lexell/kernel-poc/tests/test_bare_metal.py
 python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
 python3 lexell/kernel-poc/tests/test_kvm_lexdesk_multihead.py
 
-# 11. Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites (fixed 3.8 GHz)
+# 11. Run all 8 head-to-head LexKernel vs. Linux 7.3.6 KVM benchmark suites + 8-runtime comparison (fixed 3.8 GHz)
 python3 lexell/kernel-poc/benchmarks/run_vs_linux.py
+python3 lexell/kernel-poc/benchmarks/run_runtimes_vs_linux.py
 ```
