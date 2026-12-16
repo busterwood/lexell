@@ -79,7 +79,13 @@ fetch_wpt() {
         /css/css-flexbox \
         /css/css-grid \
         /css/CSS2/floats \
+        /css/css-variables \
+        /css/css-color \
         /dom/nodes \
+        /dom/events \
+        /shadow-dom \
+        /custom-elements \
+        /acid \
         /css/support/parsing-testcommon.js \
         /css/support/computed-testcommon.js \
         /css/support/shorthand-testcommon.js \
